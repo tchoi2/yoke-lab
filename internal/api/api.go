@@ -1,0 +1,438 @@
+package api
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"github.com/google/uuid"
+	"github.com/tchoi2/tawl/internal/engine"
+	"github.com/tchoi2/tawl/internal/sessionmanager"
+	"github.com/tchoi2/tawl/internal/store"
+)
+
+type Server struct {
+	mgr      *sessionmanager.Manager
+	sockPath string
+	httpSrv  *http.Server
+	listener net.Listener
+}
+
+func NewServer(mgr *sessionmanager.Manager, sockPath string) *Server {
+	s := &Server{mgr: mgr, sockPath: sockPath}
+	s.httpSrv = &http.Server{Handler: s.Handler()}
+	return s
+}
+
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/status", s.handleStatus)
+	mux.HandleFunc("GET /v1/sessions", s.handleListSessions)
+	mux.HandleFunc("POST /v1/sessions", s.handleCreateSession)
+	mux.HandleFunc("GET /v1/sessions/{id}", s.handleInspectSession)
+	mux.HandleFunc("POST /v1/sessions/{id}/submissions", s.handleSubmit)
+	mux.HandleFunc("POST /v1/sessions/{id}/cancel", s.handleCancel)
+	mux.HandleFunc("POST /v1/sessions/{id}/compact", s.handleCompact)
+	mux.HandleFunc("POST /v1/sessions/{id}/archive", s.handleArchive)
+	mux.HandleFunc("GET /v1/sessions/{id}/events", s.handleEventsSSE)
+	mux.HandleFunc("GET /v1/schedules", s.handleListSchedules)
+	mux.HandleFunc("POST /v1/schedules", s.handleAddSchedule)
+	mux.HandleFunc("DELETE /v1/schedules/{id}", s.handleDeleteSchedule)
+	return mux
+}
+
+func (s *Server) StartUnixSocket() error {
+	if err := os.MkdirAll(filepath.Dir(s.sockPath), 0o700); err != nil {
+		return err
+	}
+	_ = os.Remove(s.sockPath)
+	ln, err := net.Listen("unix", s.sockPath)
+	if err != nil {
+		return fmt.Errorf("listen unix %s: %w", s.sockPath, err)
+	}
+	if err := os.Chmod(s.sockPath, 0o600); err != nil {
+		_ = ln.Close()
+		return err
+	}
+	s.listener = ln
+	go func() {
+		_ = s.httpSrv.Serve(ln)
+	}()
+	return nil
+}
+
+func (s *Server) Close() error {
+	if s.httpSrv != nil {
+		_ = s.httpSrv.Close()
+	}
+	if s.sockPath != "" {
+		_ = os.Remove(s.sockPath)
+	}
+	return nil
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeErr(w http.ResponseWriter, code int, err error) {
+	writeJSON(w, code, map[string]string{"error": err.Error()})
+}
+
+func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.mgr.Status())
+}
+
+func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
+	incArch := r.URL.Query().Get("archived") == "1" || r.URL.Query().Get("archived") == "true"
+	rows, err := s.mgr.ListSessions(incArch)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	if rows == nil {
+		rows = []store.SessionIndexRow{}
+	}
+	writeJSON(w, http.StatusOK, rows)
+}
+
+func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
+	var req sessionmanager.CreateSessionReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	meta, err := s.mgr.CreateSession(req, false)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, meta)
+}
+
+type InspectResponse struct {
+	Session  store.SessionIndexRow `json:"session"`
+	Messages []store.Message       `json:"messages"`
+}
+
+func (s *Server) handleInspectSession(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	tail := 50
+	if t, err := strconv.Atoi(r.URL.Query().Get("tail")); err == nil && t > 0 {
+		tail = t
+	}
+	row, msgs, err := s.mgr.InspectSession(id, tail)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	if msgs == nil {
+		msgs = []store.Message{}
+	}
+	writeJSON(w, http.StatusOK, InspectResponse{Session: row, Messages: msgs})
+}
+
+type SubmitRequest struct {
+	Content      string             `json:"content"`
+	DeliveryMode store.DeliveryMode `json:"delivery_mode"`
+	Source       string             `json:"source,omitempty"`
+}
+
+func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req SubmitRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if strings.TrimSpace(req.Content) == "" {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("content must not be empty"))
+		return
+	}
+	src := req.Source
+	if src == "" {
+		src = "api"
+	}
+	if err := s.mgr.Submit(id, req.DeliveryMode, src, req.Content, nil); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]string{"status": "accepted", "mode": string(req.DeliveryMode)})
+}
+
+func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := s.mgr.CancelRun(id); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "cancelled"})
+}
+
+func (s *Server) handleCompact(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct {
+		Mode string `json:"mode"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	if err := s.mgr.CompactSession(r.Context(), id, req.Mode); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "compacted"})
+}
+
+func (s *Server) handleArchive(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := s.mgr.ArchiveSession(id); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "archived"})
+}
+
+func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+	ch, unsub, err := s.mgr.Subscribe(id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	defer unsub()
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.WriteHeader(http.StatusOK)
+	_, _ = fmt.Fprintf(w, ": connected to %s\n\n", id)
+	flusher.Flush()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case ev, open := <-ch:
+			if !open {
+				return
+			}
+			b, _ := json.Marshal(ev)
+			_, _ = fmt.Fprintf(w, "event: tawl\ndata: %s\n\n", string(b))
+			flusher.Flush()
+		}
+	}
+}
+
+func (s *Server) handleListSchedules(w http.ResponseWriter, r *http.Request) {
+	sid := r.URL.Query().Get("session_id")
+	list, err := s.mgr.DaemonStore().ListSchedules(sid)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	if list == nil {
+		list = []store.Schedule{}
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (s *Server) handleAddSchedule(w http.ResponseWriter, r *http.Request) {
+	var sc store.Schedule
+	if err := json.NewDecoder(r.Body).Decode(&sc); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if sc.SessionID == "" || sc.Name == "" {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("session_id and name are required"))
+		return
+	}
+	if sc.ID == "" {
+		sc.ID = "sch_" + strings.ReplaceAll(uuid.NewString()[:8], "-", "")
+	}
+	sc.Enabled = true
+	if err := s.mgr.DaemonStore().AddSchedule(sc); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, sc)
+}
+
+func (s *Server) handleDeleteSchedule(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := s.mgr.DaemonStore().DeleteSchedule(id); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+// --- Typed Go Client over api.sock ---
+
+type Client struct {
+	sockPath string
+	http     *http.Client
+}
+
+func NewClient(sockPath string) *Client {
+	return &Client{
+		sockPath: sockPath,
+		http: &http.Client{
+			Transport: &http.Transport{
+				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+					var d net.Dialer
+					return d.DialContext(ctx, "unix", sockPath)
+				},
+			},
+		},
+	}
+}
+
+func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, respOut any) error {
+	var body io.Reader
+	if reqBody != nil {
+		b, err := json.Marshal(reqBody)
+		if err != nil {
+			return err
+		}
+		body = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, "http://tawl.sock"+path, body)
+	if err != nil {
+		return err
+	}
+	if reqBody != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return fmt.Errorf("connect to api.sock (%s): %w (is `tawl serve` running?)", c.sockPath, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 400 {
+		var errObj map[string]string
+		_ = json.NewDecoder(resp.Body).Decode(&errObj)
+		if msg := errObj["error"]; msg != "" {
+			return fmt.Errorf("%s", msg)
+		}
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	if respOut != nil {
+		return json.NewDecoder(resp.Body).Decode(respOut)
+	}
+	return nil
+}
+
+func (c *Client) Status(ctx context.Context) (sessionmanager.ManagerStatus, error) {
+	var st sessionmanager.ManagerStatus
+	err := c.doJSON(ctx, http.MethodGet, "/v1/status", nil, &st)
+	return st, err
+}
+
+func (c *Client) ListSessions(ctx context.Context, includeArchived bool) ([]store.SessionIndexRow, error) {
+	var out []store.SessionIndexRow
+	q := "/v1/sessions"
+	if includeArchived {
+		q += "?archived=1"
+	}
+	err := c.doJSON(ctx, http.MethodGet, q, nil, &out)
+	return out, err
+}
+
+func (c *Client) CreateSession(ctx context.Context, req sessionmanager.CreateSessionReq) (store.SessionMeta, error) {
+	var meta store.SessionMeta
+	err := c.doJSON(ctx, http.MethodPost, "/v1/sessions", req, &meta)
+	return meta, err
+}
+
+func (c *Client) InspectSession(ctx context.Context, id string, tail int) (InspectResponse, error) {
+	var out InspectResponse
+	err := c.doJSON(ctx, http.MethodGet, fmt.Sprintf("/v1/sessions/%s?tail=%d", url.PathEscape(id), tail), nil, &out)
+	return out, err
+}
+
+func (c *Client) Submit(ctx context.Context, id string, mode store.DeliveryMode, source, content string) error {
+	return c.doJSON(ctx, http.MethodPost, fmt.Sprintf("/v1/sessions/%s/submissions", url.PathEscape(id)), SubmitRequest{
+		Content:      content,
+		DeliveryMode: mode,
+		Source:       source,
+	}, nil)
+}
+
+func (c *Client) Cancel(ctx context.Context, id string) error {
+	return c.doJSON(ctx, http.MethodPost, fmt.Sprintf("/v1/sessions/%s/cancel", url.PathEscape(id)), nil, nil)
+}
+
+func (c *Client) Compact(ctx context.Context, id, mode string) error {
+	return c.doJSON(ctx, http.MethodPost, fmt.Sprintf("/v1/sessions/%s/compact", url.PathEscape(id)), map[string]string{"mode": mode}, nil)
+}
+
+func (c *Client) Archive(ctx context.Context, id string) error {
+	return c.doJSON(ctx, http.MethodPost, fmt.Sprintf("/v1/sessions/%s/archive", url.PathEscape(id)), nil, nil)
+}
+
+func (c *Client) ListSchedules(ctx context.Context, sessionID string) ([]store.Schedule, error) {
+	var out []store.Schedule
+	q := "/v1/schedules"
+	if sessionID != "" {
+		q += "?session_id=" + url.QueryEscape(sessionID)
+	}
+	err := c.doJSON(ctx, http.MethodGet, q, nil, &out)
+	return out, err
+}
+
+func (c *Client) AddSchedule(ctx context.Context, sc store.Schedule) (store.Schedule, error) {
+	var out store.Schedule
+	err := c.doJSON(ctx, http.MethodPost, "/v1/schedules", sc, &out)
+	return out, err
+}
+
+func (c *Client) DeleteSchedule(ctx context.Context, id string) error {
+	return c.doJSON(ctx, http.MethodDelete, "/v1/schedules/"+url.PathEscape(id), nil, nil)
+}
+
+// StreamEvents streams live SSE events over api.sock (used by `tawl sessions attach <id>`).
+func (c *Client) StreamEvents(ctx context.Context, sessionID string, onEvent func(engine.Event)) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://tawl.sock/v1/sessions/%s/events", url.PathEscape(sessionID)), nil)
+	if err != nil {
+		return err
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("SSE HTTP %d", resp.StatusCode)
+	}
+	sc := bufio.NewScanner(resp.Body)
+	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for sc.Scan() {
+		line := sc.Text()
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		raw := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		var ev engine.Event
+		if json.Unmarshal([]byte(raw), &ev) == nil {
+			onEvent(ev)
+		}
+	}
+	return sc.Err()
+}

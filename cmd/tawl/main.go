@@ -1,0 +1,574 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/tchoi2/tawl/internal/acp"
+	"github.com/tchoi2/tawl/internal/api"
+	"github.com/tchoi2/tawl/internal/config"
+	"github.com/tchoi2/tawl/internal/engine"
+	"github.com/tchoi2/tawl/internal/install"
+	"github.com/tchoi2/tawl/internal/provider"
+	"github.com/tchoi2/tawl/internal/sessionmanager"
+	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/tawl/internal/templates"
+	"github.com/tchoi2/tawl/internal/tui"
+	"github.com/tchoi2/tawl/internal/web"
+)
+
+func main() {
+	if err := run(os.Args[1:]); err != nil {
+		fmt.Fprintf(os.Stderr, "tawl: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func run(args []string) error {
+	if len(args) > 0 {
+		switch args[0] {
+		case "serve", "service-run":
+			return cmdServe(args[1:])
+		case "sessions", "session":
+			return cmdSessions(args[1:])
+		case "acp":
+			return cmdACP(args[1:])
+		case "install":
+			return cmdInstall(args[1:])
+		}
+	}
+	return cmdDirectOrREPL(args)
+}
+
+func cmdDirectOrREPL(args []string) error {
+	fs := flag.NewFlagSet("tawl", flag.ContinueOnError)
+	cfgPath := fs.String("config", "", "Path to config.toml")
+	sessID := fs.String("session", "", "Session ID (creates or resumes durable SQLite session)")
+	promptStr := fs.String("prompt", "", "Run one-shot non-interactive turn and exit")
+	outSchemaPath := fs.String("output-schema", "", "JSON schema file for structured batch output")
+	steerFlag := fs.Bool("steer", false, "Inject prompt as mid-turn steer on session")
+	parkFlag := fs.Bool("message", false, "Park message in session inbox without starting a run")
+	modelFlag := fs.String("model", "", "Override Gemini model")
+	cwdFlag := fs.String("cwd", "", "Working directory (default: current directory)")
+	reloadFlag := fs.Bool("reload-prompt", true, "Reload MEMORY.md changes before each run")
+	memFileFlag := fs.String("memory-file", "MEMORY.md", "External memory file path")
+	compactPct := fs.Int("compact-percent", 0, "Auto-compaction context window percentage")
+	compactTok := fs.Int("compact-tokens", 0, "Auto-compaction token ceiling")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		return err
+	}
+	if *modelFlag != "" {
+		cfg.Model = *modelFlag
+	}
+	cfg.ReloadPrompt = *reloadFlag
+	cfg.MemoryFile = *memFileFlag
+	if *compactPct > 0 {
+		cfg.CompactPercent = *compactPct
+	}
+	if *compactTok > 0 {
+		cfg.CompactTokens = *compactTok
+	}
+	cfg.Normalize()
+
+	cwd := *cwdFlag
+	if cwd == "" {
+		cwd, _ = os.Getwd()
+	}
+	cwd, _ = filepath.Abs(cwd)
+
+	id := *sessID
+	if id == "" {
+		id = "cli_" + strings.ReplaceAll(uuid.NewString()[:8], "-", "")
+	}
+
+	// If --steer or --message is passed and tawl serve is running, route seamlessly via api.sock!
+	if (*steerFlag || *parkFlag) && *sessID != "" {
+		mode := store.DeliveryFollowUp
+		if *steerFlag {
+			mode = store.DeliverySteer
+		} else if *parkFlag {
+			mode = store.DeliveryPark
+		}
+		if _, statErr := os.Stat(cfg.SocketPath); statErr == nil {
+			cli := api.NewClient(cfg.SocketPath)
+			if serr := cli.Submit(context.Background(), id, mode, "cli", *promptStr); serr == nil {
+				fmt.Printf("Submitted (%s) to daemon session %s\n", mode, id)
+				return nil
+			}
+		}
+	}
+
+	// Open session.db and acquire singleton lease in-process
+	st, err := store.OpenSessionStore(cfg.SessionDBPath(id))
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	holderID := "cli_" + uuid.NewString()
+	if err := st.AcquireLease(holderID, "cli", 30*time.Second); err != nil {
+		if errors.Is(err, store.ErrLeaseHeld) {
+			return fmt.Errorf("%w — session %q is active in `tawl serve`; use `tawl sessions attach %s` or `tawl sessions send %s ...`", err, id, id, id)
+		}
+		return err
+	}
+	defer func() { _ = st.ReleaseLease(holderID) }()
+	_, _ = st.RecoverInterruptedRuns()
+
+	meta, err := st.InitOrLoadMeta(store.SessionMeta{
+		ID:    id,
+		Title: filepath.Base(cwd),
+		Kind:  store.KindStandard,
+		Cwd:   cwd,
+		Model: cfg.Model,
+	})
+	if err != nil {
+		return err
+	}
+
+	if *parkFlag && *promptStr != "" {
+		_, err := st.EnqueueSubmission(store.DeliveryPark, "cli", *promptStr, nil)
+		return err
+	}
+
+	prov := provider.NewGeminiProvider(cfg.GeminiAPIKey, cfg.GeminiBase)
+	eng := engine.New(meta.ID, meta.Cwd, meta.Kind, cfg, st, prov, nil)
+
+	// One-shot batch / shell-driven durable session mode
+	if *promptStr != "" {
+		var schemaBytes json.RawMessage
+		if *outSchemaPath != "" {
+			b, rerr := os.ReadFile(*outSchemaPath)
+			if rerr != nil {
+				return rerr
+			}
+			schemaBytes = json.RawMessage(b)
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+
+		streamed := false
+		if len(schemaBytes) == 0 {
+			eng.OnEvent = func(ev engine.Event) {
+				if ev.Type == engine.EventTextDelta {
+					streamed = true
+					fmt.Print(ev.Text)
+				}
+			}
+		}
+		out, rerr := eng.RunRootTurn(ctx, engine.TurnParams{
+			TriggerSource: "batch",
+			DirectPrompt:  *promptStr,
+			OutputSchema:  schemaBytes,
+		})
+		if rerr != nil {
+			return rerr
+		}
+		if !streamed || len(schemaBytes) > 0 {
+			fmt.Println(out.FinalText)
+		} else {
+			fmt.Println()
+		}
+		return nil
+	}
+
+	// Interactive Inline TUI REPL
+	return tui.RunLocalREPL(context.Background(), eng, st, meta)
+}
+
+func cmdServe(args []string) error {
+	fs := flag.NewFlagSet("tawl serve", flag.ContinueOnError)
+	cfgPath := fs.String("config", "", "Path to config.toml")
+	listen := fs.String("listen", "", "HTTP Web UI listen address (e.g. 127.0.0.1:7070 or 192.168.1.157:7070)")
+	sock := fs.String("socket", "", "Unix socket path for api.sock")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		return err
+	}
+	if *listen != "" {
+		cfg.ListenAddr = *listen
+	}
+	if *sock != "" {
+		cfg.SocketPath = *sock
+	}
+	cfg.Normalize()
+
+	dstore, err := store.OpenDaemonStore(cfg.DaemonDBPath())
+	if err != nil {
+		return err
+	}
+	defer dstore.Close()
+
+	prov := provider.NewGeminiProvider(cfg.GeminiAPIKey, cfg.GeminiBase)
+	mgr, err := sessionmanager.New(cfg, dstore, prov)
+	if err != nil {
+		return err
+	}
+	defer mgr.Close()
+
+	apiSrv := api.NewServer(mgr, cfg.SocketPath)
+	if err := apiSrv.StartUnixSocket(); err != nil {
+		return err
+	}
+	defer apiSrv.Close()
+
+	webSrv, err := web.NewServer(cfg, mgr, apiSrv)
+	if err != nil {
+		return err
+	}
+	if err := webSrv.Start(); err != nil {
+		return err
+	}
+	defer webSrv.Close()
+
+	fmt.Printf("⚡ TAWL server listening:\n  Web UI   : http://%s\n  API Sock : %s\n  Data Dir : %s\n", cfg.ListenAddr, cfg.SocketPath, cfg.DataDir)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	<-ctx.Done()
+	fmt.Println("\nShutting down TAWL cleanly...")
+	return nil
+}
+
+func cmdACP(args []string) error {
+	fs := flag.NewFlagSet("tawl acp", flag.ContinueOnError)
+	cfgPath := fs.String("config", "", "Path to config.toml")
+	cwd := fs.String("cwd", "", "Default workspace directory")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		return err
+	}
+	prov := provider.NewGeminiProvider(cfg.GeminiAPIKey, cfg.GeminiBase)
+	srv := acp.NewServer(cfg, prov, *cwd, os.Stdout)
+	return srv.Serve(context.Background(), os.Stdin)
+}
+
+func cmdInstall(args []string) error {
+	fs := flag.NewFlagSet("tawl install", flag.ContinueOnError)
+	userMode := fs.Bool("user", true, "Install systemd --user unit (pass --user=false for /etc/systemd/system)")
+	listen := fs.String("listen", "", "Override Web UI listen address in config.toml")
+	dryRun := fs.Bool("dry-run", false, "Print generated systemd unit without writing")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	res, err := install.Install(install.Options{
+		UserMode:   *userMode,
+		ListenAddr: *listen,
+		DryRun:     *dryRun,
+	})
+	if err != nil {
+		return err
+	}
+	if *dryRun {
+		fmt.Print(res)
+	} else {
+		fmt.Printf("Installed & enabled systemd unit: %s\n", res)
+	}
+	return nil
+}
+
+func cmdSessions(args []string) error {
+	cfg, err := config.Load("")
+	if err != nil {
+		return err
+	}
+	cli := api.NewClient(cfg.SocketPath)
+	ctx := context.Background()
+
+	if len(args) == 0 || args[0] == "list" || args[0] == "ls" {
+		fs := flag.NewFlagSet("sessions list", flag.ContinueOnError)
+		all := fs.Bool("all", false, "Include archived sessions")
+		asJSON := fs.Bool("json", false, "Output JSON")
+		if len(args) > 0 {
+			_ = fs.Parse(args[1:])
+		}
+		rows, err := cli.ListSessions(ctx, *all)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			b, _ := json.MarshalIndent(rows, "", "  ")
+			fmt.Println(string(b))
+			return nil
+		}
+		fmt.Printf("%-22s %-10s %-12s %-6s %-10s %s\n", "ID", "KIND", "STATUS", "RUNS", "COST", "TITLE / BRANCH")
+		for _, r := range rows {
+			tb := r.Title
+			if r.WorktreeBranch != "" {
+				tb += " [" + r.WorktreeBranch + "]"
+			}
+			fmt.Printf("%-22s %-10s %-12s %-6d $%-9.4f %s\n", r.ID, r.Kind, r.ActiveStatus, r.TotalRuns, r.TotalCostUSD, tb)
+		}
+		return nil
+	}
+
+	switch args[0] {
+	case "status":
+		st, err := cli.Status(ctx)
+		if err != nil {
+			return err
+		}
+		b, _ := json.MarshalIndent(st, "", "  ")
+		fmt.Println(string(b))
+		return nil
+
+	case "create":
+		fs := flag.NewFlagSet("sessions create", flag.ContinueOnError)
+		id := fs.String("id", "", "Session ID slug")
+		title := fs.String("title", "", "Session title")
+		cwd := fs.String("cwd", "", "Working directory")
+		tmpl := fs.String("template", "", "Bot template (e.g. chief-of-staff)")
+		model := fs.String("model", "", "Model override")
+		wt := fs.Bool("worktree", false, "Create isolated git worktree")
+		prompt := fs.String("prompt", "", "Initial prompt")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		workDir := *cwd
+		if workDir == "" {
+			workDir, _ = os.Getwd()
+		}
+		t := *title
+		if t == "" {
+			if *tmpl != "" {
+				t = *tmpl
+			} else {
+				t = filepath.Base(workDir)
+			}
+		}
+		// Allow stamping offline too if daemon isn't running? Route via daemon first; hint if offline.
+		meta, err := cli.CreateSession(ctx, sessionmanager.CreateSessionReq{
+			ID:            *id,
+			Title:         t,
+			Template:      *tmpl,
+			Cwd:           workDir,
+			Model:         *model,
+			Worktree:      *wt,
+			InitialPrompt: *prompt,
+		})
+		if err != nil {
+			// If user only asked to stamp a template offline without daemon, stamp directory helpfully!
+			if *tmpl != "" && strings.Contains(err.Error(), "api.sock") {
+				_, serr := templates.Stamp(*tmpl, workDir)
+				if serr == nil {
+					fmt.Printf("Stamped template %q in %s (start `tawl serve` to register session & schedules)\n", *tmpl, workDir)
+					return nil
+				}
+			}
+			return err
+		}
+		fmt.Printf("Created session %s (kind=%s, cwd=%s, branch=%s)\n", meta.ID, meta.Kind, meta.Cwd, meta.WorktreeBranch)
+		return nil
+
+	case "send":
+		fs := flag.NewFlagSet("sessions send", flag.ContinueOnError)
+		steer := fs.Bool("steer", false, "Steer at next step of active run")
+		park := fs.Bool("message", false, "Park message without starting run")
+		followUp := fs.Bool("follow-up", false, "Queue follow-up turn (default)")
+		// Support flags either before or after positional <id> <text>
+		var pos []string
+		var flagArgs []string
+		for _, a := range args[1:] {
+			if strings.HasPrefix(a, "-") {
+				flagArgs = append(flagArgs, a)
+			} else {
+				pos = append(pos, a)
+			}
+		}
+		if err := fs.Parse(flagArgs); err != nil {
+			return err
+		}
+		if len(pos) < 2 {
+			return errors.New("usage: tawl sessions send <id> <message> [--follow-up | --steer | --message]")
+		}
+		_ = *followUp
+		mode := store.DeliveryFollowUp
+		if *steer {
+			mode = store.DeliverySteer
+		} else if *park {
+			mode = store.DeliveryPark
+		}
+		msg := strings.Join(pos[1:], " ")
+		if err := cli.Submit(ctx, pos[0], mode, "cli", msg); err != nil {
+			return err
+		}
+		fmt.Printf("Submitted (%s) to %s\n", mode, pos[0])
+		return nil
+
+	case "attach":
+		if len(args) < 2 {
+			return errors.New("usage: tawl sessions attach <id>")
+		}
+		return tui.RunAttachREPL(ctx, cli, args[1])
+
+	case "inspect":
+		fs := flag.NewFlagSet("sessions inspect", flag.ContinueOnError)
+		tail := fs.Int("tail", 10, "Number of tail messages")
+		asJSON := fs.Bool("json", false, "Output JSON")
+		var pos []string
+		var flagArgs []string
+		for _, a := range args[1:] {
+			if strings.HasPrefix(a, "-") {
+				flagArgs = append(flagArgs, a)
+			} else {
+				pos = append(pos, a)
+			}
+		}
+		_ = fs.Parse(flagArgs)
+		if len(pos) < 1 {
+			return errors.New("usage: tawl sessions inspect <id> [--tail N] [--json]")
+		}
+		res, err := cli.InspectSession(ctx, pos[0], *tail)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			b, _ := json.MarshalIndent(res, "", "  ")
+			fmt.Println(string(b))
+			return nil
+		}
+		fmt.Printf("Session: %s (%s) | kind=%s | status=%s | runs=%d | cost=$%.4f\nCWD: %s\n",
+			res.Session.ID, res.Session.Title, res.Session.Kind, res.Session.ActiveStatus, res.Session.TotalRuns, res.Session.TotalCostUSD, res.Session.Cwd)
+		for _, m := range res.Messages {
+			fmt.Printf("\n[%s @ %s]\n", strings.ToUpper(m.Role), m.CreatedAt)
+			for _, p := range m.Parts {
+				if p.FunctionCall != nil {
+					fmt.Printf("  -> %s(%s)\n", p.FunctionCall.Name, string(p.FunctionCall.Args))
+				} else if p.FunctionResponse != nil {
+					fmt.Printf("  <- %s: %v\n", p.FunctionResponse.Name, p.FunctionResponse.Response["output"])
+				} else if !p.Thought && p.Text != "" {
+					fmt.Println(p.Text)
+				}
+			}
+		}
+		return nil
+
+	case "cancel":
+		if len(args) < 2 {
+			return errors.New("usage: tawl sessions cancel <id>")
+		}
+		return cli.Cancel(ctx, args[1])
+
+	case "compact":
+		if len(args) < 2 {
+			return errors.New("usage: tawl sessions compact <id>")
+		}
+		return cli.Compact(ctx, args[1], "")
+
+	case "archive":
+		if len(args) < 2 {
+			return errors.New("usage: tawl sessions archive <id>")
+		}
+		return cli.Archive(ctx, args[1])
+
+	case "schedule":
+		return cmdSchedule(ctx, cli, args[1:])
+
+	default:
+		return fmt.Errorf("unknown sessions subcommand %q", args[0])
+	}
+}
+
+func cmdSchedule(ctx context.Context, cli *api.Client, args []string) error {
+	if len(args) == 0 || args[0] == "list" || args[0] == "ls" {
+		sid := ""
+		if len(args) > 1 {
+			sid = args[1]
+		}
+		list, err := cli.ListSchedules(ctx, sid)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("%-14s %-16s %-16s %-8s %-7s %s\n", "ID", "SESSION", "NAME", "EVERY", "TARGET", "LAST STATUS")
+		for _, sc := range list {
+			fmt.Printf("%-14s %-16s %-16s %-8s %-7s %s\n",
+				sc.ID, sc.SessionID, sc.Name, fmt.Sprintf("%ds", sc.EverySec), sc.TargetMode, sc.LastStatus)
+		}
+		return nil
+	}
+
+	switch args[0] {
+	case "add":
+		fs := flag.NewFlagSet("schedule add", flag.ContinueOnError)
+		name := fs.String("name", "heartbeat", "Schedule name")
+		every := fs.String("every", "15m", "Cadence duration >= 5m (e.g. 15m, 2h)")
+		hours := fs.String("hours", "", "Active hours window (e.g. 08:00-23:00)")
+		checkCmd := fs.String("check", "", "Shell pre-check command (empty stdout = 0 tokens)")
+		target := fs.String("target", "fresh", "Target mode: fresh | main")
+		prompt := fs.String("prompt", "", "Prompt when triggered")
+		var pos []string
+		var flagArgs []string
+		for i := 1; i < len(args); i++ {
+			a := args[i]
+			if strings.HasPrefix(a, "-") {
+				flagArgs = append(flagArgs, a)
+				if !strings.Contains(a, "=") && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+					i++
+					flagArgs = append(flagArgs, args[i])
+				}
+			} else {
+				pos = append(pos, a)
+			}
+		}
+		if err := fs.Parse(flagArgs); err != nil {
+			return err
+		}
+		if len(pos) < 1 {
+			return errors.New("usage: tawl sessions schedule add <session-id> --name NAME --every 15m [--hours 08:00-22:00] [--check CMD] [--target fresh|main] [--prompt TEXT]")
+		}
+		dur, err := time.ParseDuration(*every)
+		if err != nil {
+			return fmt.Errorf("invalid --every duration %q: %w", *every, err)
+		}
+		sec := int(dur.Seconds())
+		if sec < 300 {
+			sec = 300
+		}
+		sc, err := cli.AddSchedule(ctx, store.Schedule{
+			SessionID:   pos[0],
+			Name:        *name,
+			EverySec:    sec,
+			HoursWindow: *hours,
+			CheckCmd:    *checkCmd,
+			TargetMode:  *target,
+			Prompt:      *prompt,
+			Enabled:     true,
+		})
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Added schedule %s on session %s (every %ds -> %s)\n", sc.ID, sc.SessionID, sc.EverySec, sc.TargetMode)
+		return nil
+
+	case "rm", "delete":
+		if len(args) < 2 {
+			return errors.New("usage: tawl sessions schedule rm <schedule-id>")
+		}
+		return cli.DeleteSchedule(ctx, args[1])
+
+	default:
+		return fmt.Errorf("unknown schedule subcommand %q", args[0])
+	}
+}

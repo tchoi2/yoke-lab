@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TAWL — Agentic Control Plane</title>
+  <script src="https://unpkg.com/htmx.org@2.0.4"></script>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+  <script type="module">
+    import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+    mermaid.initialize({ startOnLoad: false, theme: 'dark' });
+    window.tawlRenderRich = async function(root) {
+      const el = root || document.body;
+      if (window.renderMathInElement) {
+        window.renderMathInElement(el, {
+          delimiters: [
+            {left: '$$', right: '$$', display: true},
+            {left: '$', right: '$', display: false}
+          ],
+          throwOnError: false
+        });
+      }
+      const blocks = el.querySelectorAll('pre code.language-mermaid, .mermaid-src');
+      for (const b of blocks) {
+        const div = document.createElement('div');
+        div.className = 'mermaid';
+        div.textContent = b.textContent;
+        b.closest('pre') ? b.closest('pre').replaceWith(div) : b.replaceWith(div);
+      }
+      try { await mermaid.run({ querySelector: '.mermaid:not([data-processed])' }); } catch (_) {}
+    };
+    document.addEventListener('DOMContentLoaded', () => window.tawlRenderRich());
+    document.body?.addEventListener('htmx:afterSwap', (e) => window.tawlRenderRich(e.detail.target));
+  </script>
+  <style>
+    :root {
+      --bg: #0d1117; --panel: #161b22; --card: #1f2530; --border: #30363d;
+      --text: #e6edf3; --muted: #8b949e; --accent: #58a6ff; --green: #3fb950;
+      --amber: #d29922; --red: #f85149; --purple: #bc8cff;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); height: 100vh; display: flex; overflow: hidden; }
+    aside { width: 320px; background: var(--panel); border-right: 1px solid var(--border); display: flex; flex-direction: column; flex-shrink: 0; }
+    main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+    .brand { padding: 14px 16px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; }
+    .brand h1 { margin: 0; font-size: 16px; letter-spacing: 0.8px; color: #fff; }
+    .pill { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: #21262d; border: 1px solid var(--border); color: var(--muted); }
+    .status-bar { padding: 8px 16px; font-size: 11px; color: var(--muted); border-bottom: 1px solid var(--border); background: #11161d; display: flex; gap: 10px; flex-wrap: wrap; }
+    .sidebar-sec { padding: 12px; border-bottom: 1px solid var(--border); }
+    .session-list { flex: 1; overflow-y: auto; padding: 8px; }
+    .sess-item { display: block; padding: 10px 12px; border-radius: 8px; margin-bottom: 6px; text-decoration: none; color: var(--text); border: 1px solid transparent; background: #131820; }
+    .sess-item:hover, .sess-item.active { border-color: var(--accent); background: var(--card); }
+    .sess-top { display: flex; justify-content: space-between; align-items: center; font-size: 13px; font-weight: 600; }
+    .sess-sub { font-size: 11px; color: var(--muted); margin-top: 4px; display: flex; gap: 6px; flex-wrap: wrap; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; margin-right: 5px; background: var(--muted); }
+    .dot.running { background: var(--green); box-shadow: 0 0 8px var(--green); }
+    .dot.interrupted, .dot.failed { background: var(--red); }
+    input, select, textarea, button { font-family: inherit; font-size: 12px; color: var(--text); background: #0d1117; border: 1px solid var(--border); border-radius: 6px; padding: 7px 9px; }
+    button { cursor: pointer; background: #21262d; font-weight: 600; }
+    button.primary { background: #1f6feb; border-color: #388bfd; color: #fff; }
+    button:hover { filter: brightness(1.12); }
+    .session-header { padding: 12px 20px; background: var(--panel); border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+    .messages { flex: 1; overflow-y: auto; padding: 20px; display: flex; flex-direction: column; gap: 14px; }
+    .msg { padding: 12px 16px; border-radius: 10px; border: 1px solid var(--border); background: var(--panel); max-width: 920px; line-height: 1.55; font-size: 13.5px; white-space: pre-wrap; word-break: break-word; }
+    .msg.user { background: #162030; border-color: #264066; align-self: flex-end; min-width: 260px; }
+    .msg.model { background: var(--panel); align-self: flex-start; width: 100%; }
+    .msg.compaction_summary { border-color: var(--purple); background: #1b1626; }
+    .role-tag { font-size: 10px; font-weight: 700; text-transform: uppercase; color: var(--muted); margin-bottom: 6px; letter-spacing: 0.6px; }
+    details.tool-box { margin: 8px 0; background: #0d1117; border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+    details.tool-box summary { cursor: pointer; color: var(--accent); font-weight: 600; }
+    .composer { padding: 14px 20px; background: var(--panel); border-top: 1px solid var(--border); }
+    .composer form { display: flex; flex-direction: column; gap: 8px; max-width: 920px; }
+    .composer textarea { width: 100%; min-height: 68px; resize: vertical; font-size: 13px; }
+    .composer-controls { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .mode-group label { font-size: 12px; margin-right: 10px; cursor: pointer; color: var(--muted); }
+    .mode-group input:checked + span { color: var(--accent); font-weight: 700; }
+    .sched-card { font-size: 11px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; margin-top: 6px; background: #0d1117; }
+  </style>
+</head>
+<body>
+  <aside>
+    <div class="brand">
+      <h1>⚡ TAWL</h1>
+      <span class="pill">v0.3</span>
+    </div>
+    <div class="status-bar" hx-get="/ui/status" hx-trigger="every 4s" hx-swap="innerHTML">
+      {{template "status_partial" .Status}}
+    </div>
+
+    <div class="sidebar-sec">
+      <details>
+        <summary style="cursor:pointer;font-size:12px;font-weight:700;color:var(--accent);">+ New Session / Bot</summary>
+        <form action="/ui/sessions/create" method="POST" style="display:flex;flex-direction:column;gap:6px;margin-top:8px;">
+          <input name="title" placeholder="Session title (e.g. Auth Worker)" required />
+          <input name="id" placeholder="Optional ID slug (e.g. cos)" />
+          <input name="cwd" placeholder="Working dir (default: server cwd)" value="{{.DefaultCwd}}" />
+          <select name="template">
+            <option value="">Standard / Coding Session</option>
+            <option value="chief-of-staff">Bot Template: chief-of-staff</option>
+          </select>
+          <label style="font-size:11px;color:var(--muted);"><input type="checkbox" name="worktree" value="1" /> Isolate in git worktree (tawl/&lt;id&gt;)</label>
+          <textarea name="prompt" rows="2" placeholder="Optional initial prompt..."></textarea>
+          <button type="submit" class="primary">Create Session</button>
+        </form>
+      </details>
+    </div>
+
+    <div style="padding:8px 12px 0 12px;display:flex;justify-content:space-between;font-size:11px;">
+      <a href="/?archived=0" style="color:{{if not .ShowArchived}}var(--accent){{else}}var(--muted){{end}};text-decoration:none;font-weight:600;">Active Sessions</a>
+      <a href="/?archived=1" style="color:{{if .ShowArchived}}var(--accent){{else}}var(--muted){{end}};text-decoration:none;">Include Archived</a>
+    </div>
+
+    <div class="session-list" id="session-list" hx-get="/ui/sessions-list?archived={{if .ShowArchived}}1{{else}}0{{end}}&active={{.ActiveID}}" hx-trigger="every 4s" hx-swap="innerHTML">
+      {{template "sessions_partial" .}}
+    </div>
+  </aside>
+
+  <main>
+    {{if .Selected}}
+      <div class="session-header">
+        <div>
+          <div style="font-size:15px;font-weight:700;">
+            <span class="dot {{.Selected.ActiveStatus}}"></span>{{if .Selected.Title}}{{.Selected.Title}}{{else}}{{.Selected.ID}}{{end}}
+            <span class="pill">{{.Selected.Kind}}</span>
+            {{if .Selected.WorktreeBranch}}<span class="pill" style="color:var(--green);">🌿 {{.Selected.WorktreeBranch}}</span>{{end}}
+          </div>
+          <div style="font-size:11px;color:var(--muted);margin-top:3px;">
+            ID: <code>{{.Selected.ID}}</code> &bull; CWD: <code>{{.Selected.Cwd}}</code> &bull; Model: <code>{{.Selected.Model}}</code> &bull; Cost: ${{printf "%.4f" .Selected.TotalCostUSD}}
+          </div>
+        </div>
+        <div style="display:flex;gap:6px;">
+          <button hx-post="/v1/sessions/{{.Selected.ID}}/compact" hx-swap="none" title="Flush MEMORY.md & summarize older turns">Compact</button>
+          <button hx-post="/v1/sessions/{{.Selected.ID}}/cancel" hx-swap="none" style="color:var(--amber);">Cancel Run</button>
+          <form action="/ui/sessions/{{.Selected.ID}}/archive" method="POST" style="margin:0;">
+            <button type="submit" style="color:var(--red);">Archive</button>
+          </form>
+        </div>
+      </div>
+
+      <div class="messages" id="messages-pane">
+        {{range .Messages}}
+          <div class="msg {{.Role}}">
+            <div class="role-tag">{{.Role}} &bull; {{.CreatedAt}}</div>
+            {{- range .Parts -}}
+              {{- if .Thought -}}
+                <details class="tool-box"><summary>💭 Reasoning</summary>{{.Text}}</details>
+              {{- else if .FunctionCall -}}
+                <details class="tool-box"><summary>🔧 {{.FunctionCall.Name}}</summary>{{printf "%s" .FunctionCall.Args}}</details>
+              {{- else if .FunctionResponse -}}
+                <details class="tool-box"><summary>📎 {{.FunctionResponse.Name}} result</summary>{{index .FunctionResponse.Response "output"}}</details>
+              {{- else if .Text -}}
+                <div>{{.Text}}</div>
+              {{- end -}}
+            {{- end -}}
+          </div>
+        {{end}}
+        <div id="live-stream-card" class="msg model" style="display:none;border-color:var(--accent);">
+          <div class="role-tag" style="color:var(--green);">⚡ Live Stream</div>
+          <div id="live-tools"></div>
+          <div id="live-text"></div>
+        </div>
+      </div>
+
+      <div class="composer">
+        <form id="send-form" hx-post="/ui/sessions/{{.Selected.ID}}/send" hx-swap="none" hx-on::after-request="this.reset()">
+          <textarea name="content" id="composer-input" placeholder="Send prompt, mid-turn steer, or parked note... (Ctrl+Enter to submit)" required></textarea>
+          <div class="composer-controls">
+            <div class="mode-group">
+              <label><input type="radio" name="mode" value="follow_up" checked /> <span>Queue (follow_up)</span></label>
+              <label><input type="radio" name="mode" value="steer" /> <span>Steer (--steer next step)</span></label>
+              <label><input type="radio" name="mode" value="park" /> <span>Park (--message, 0 wake)</span></label>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <details>
+                <summary style="cursor:pointer;font-size:11px;color:var(--muted);">⏱ Schedules ({{len .Schedules}})</summary>
+                <div style="position:absolute;bottom:75px;right:24px;width:360px;background:var(--card);border:1px solid var(--border);border-radius:8px;padding:12px;z-index:20;">
+                  <div style="font-weight:700;font-size:12px;margin-bottom:6px;">Cheap Schedules (&gt;=5m)</div>
+                  {{range .Schedules}}
+                    <div class="sched-card">
+                      <strong>{{.Name}}</strong> (every {{.EverySec}}s &rarr; <code>{{.TargetMode}}</code>)<br/>
+                      {{if .CheckCmd}}<code>check: {{.CheckCmd}}</code><br/>{{end}}
+                      <span style="color:var(--green);">last: {{if .LastStatus}}{{.LastStatus}}{{else}}never{{end}}</span>
+                    </div>
+                  {{else}}
+                    <div style="font-size:11px;color:var(--muted);">No schedules attached.</div>
+                  {{end}}
+                </div>
+              </details>
+              <button type="submit" class="primary">Send &crarr;</button>
+            </div>
+          </div>
+        </form>
+      </div>
+
+      <script>
+        (function() {
+          const pane = document.getElementById('messages-pane');
+          const liveCard = document.getElementById('live-stream-card');
+          const liveText = document.getElementById('live-text');
+          const liveTools = document.getElementById('live-tools');
+          pane.scrollTop = pane.scrollHeight;
+
+          const input = document.getElementById('composer-input');
+          input.addEventListener('keydown', (e) => {
+            if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+              e.preventDefault();
+              document.getElementById('send-form').requestSubmit();
+            }
+          });
+
+          const es = new EventSource('/v1/sessions/{{.Selected.ID}}/events');
+          es.addEventListener('tawl', (e) => {
+            const ev = JSON.parse(e.data);
+            if (ev.type === 'run_start') {
+              liveCard.style.display = 'block';
+              liveText.textContent = '';
+              liveTools.innerHTML = '';
+            } else if (ev.type === 'text_delta') {
+              liveCard.style.display = 'block';
+              liveText.textContent += ev.text;
+              pane.scrollTop = pane.scrollHeight;
+            } else if (ev.type === 'tool_start') {
+              liveCard.style.display = 'block';
+              const d = document.createElement('div');
+              d.style.cssText = 'font-size:11px;color:#58a6ff;margin:4px 0;';
+              d.textContent = '▶ Running ' + ev.tool_name + ' ...';
+              liveTools.appendChild(d);
+            } else if (ev.type === 'run_end' || ev.type === 'error') {
+              window.location.reload();
+            }
+          });
+        })();
+      </script>
+    {{else}}
+      <div style="margin:auto;text-align:center;color:var(--muted);max-width:440px;padding:24px;">
+        <h2 style="color:#fff;">TAWL Multi-Session Control Plane</h2>
+        <p style="font-size:13px;line-height:1.6;">Select a session on the left or create a <strong>chief-of-staff</strong> bot or isolated <strong>git worktree</strong> coding worker to get started.</p>
+      </div>
+    {{end}}
+  </main>
+</body>
+</html>
+
+{{define "status_partial"}}
+  <span>LLM: <strong>{{.ModelInFlight}}/{{.ModelLimit}}</strong></span>
+  <span>Bot Share: <strong>{{.APIShareUsed}}/{{.APIModelShare}}</strong></span>
+  <span>Tools: <strong>{{.ToolInFlight}}/{{.ToolLimit}}</strong></span>
+  <span>Today: <strong style="color:var(--green);">${{printf "%.3f" .TodaySpendUSD}}</strong></span>
+{{end}}
+
+{{define "sessions_partial"}}
+  {{range .Sessions}}
+    <a class="sess-item {{if eq .ID $.ActiveID}}active{{end}}" href="/?session={{.ID}}{{if $.ShowArchived}}&archived=1{{end}}">
+      <div class="sess-top">
+        <span><span class="dot {{.ActiveStatus}}"></span>{{if .Title}}{{.Title}}{{else}}{{.ID}}{{end}}</span>
+        <span class="pill">{{.Kind}}</span>
+      </div>
+      <div class="sess-sub">
+        <span>{{.ID}}</span>
+        <span>&bull; {{.ActiveStatus}}</span>
+        {{if .WorktreeBranch}}<span style="color:var(--green);">🌿 {{.WorktreeBranch}}</span>{{end}}
+      </div>
+    </a>
+  {{else}}
+    <div style="padding:14px;font-size:12px;color:var(--muted);">No sessions yet.</div>
+  {{end}}
+{{end}}

@@ -1,0 +1,9 @@
+/bin/
+/tawl
+*.db
+*.db-shm
+*.db-wal
+*.test
+*.out
+.DS_Store
+.env

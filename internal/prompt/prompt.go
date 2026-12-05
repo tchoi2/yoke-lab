@@ -1,0 +1,255 @@
+package prompt
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/tchoi2/tawl/internal/store"
+)
+
+type SkillEntry struct {
+	Name        string
+	Description string
+	Path        string
+}
+
+type Assembled struct {
+	SystemPrompt   string
+	MemoryContent  string
+	MemorySHA256   string
+	MemoryFilePath string
+	Skills         []SkillEntry
+}
+
+const defaultBasePrompt = `You are TAWL, a disciplined, autonomous software engineering and workflow agent.
+Operate directly using your built-in tools (read, write, edit, bash, view_image).
+- Read relevant slices of files before modifying them.
+- Keep bash commands focused; redirect huge outputs to files if needed.
+- If skills are listed below and one matches the task, read its SKILL.md first.`
+
+// Assemble builds the immutable session prefix:
+// 1. .tawl/SYSTEM.md (overrides base prompt when present)
+// 2. Hierarchical AGENTS.md / CLAUDE.md walking up from cwd to filesystem root
+// 3. Compact lazy skill index (name, description, path ONLY)
+// 4. Baseline MEMORY.md snapshot (when memoryFile is configured and exists)
+func Assemble(cwd string, kind store.SessionKind, memoryFile string) Assembled {
+	var sections []string
+
+	sysOverride := filepath.Join(cwd, ".tawl", "SYSTEM.md")
+	if b, err := os.ReadFile(sysOverride); err == nil && strings.TrimSpace(string(b)) != "" {
+		sections = append(sections, strings.TrimSpace(string(b)))
+	} else {
+		base := defaultBasePrompt
+		if kind == store.KindWorker {
+			base += "\n\n[WORKER SESSION CONCISENESS RULE]\nYour parent session receives at most 2,000 bytes of your final reply. Keep your final message concise (< 1,500 chars): summarize status, branch/commit, files changed, verification results, and any blockers."
+		}
+		sections = append(sections, base)
+	}
+
+	// Walk up directory tree for AGENTS.md and CLAUDE.md (root-down order)
+	for _, doc := range collectUpwardDocs(cwd) {
+		sections = append(sections, fmt.Sprintf("<context_rules path=%q>\n%s\n</context_rules>", doc.path, doc.body))
+	}
+
+	// Compact lazy skill index
+	skills := DiscoverSkills(cwd)
+	if len(skills) > 0 {
+		var sb strings.Builder
+		sb.WriteString("<available_skills>\nThe following skills are indexed lazily. Use `read` on a skill's SKILL.md path ONLY when relevant:\n")
+		for _, sk := range skills {
+			sb.WriteString(fmt.Sprintf("- %s (%s): %s\n", sk.Name, sk.Path, sk.Description))
+		}
+		sb.WriteString("</available_skills>")
+		sections = append(sections, sb.String())
+	}
+
+	var out Assembled
+	out.Skills = skills
+	if memoryFile != "" {
+		memPath := memoryFile
+		if !filepath.IsAbs(memPath) {
+			memPath = filepath.Join(cwd, memPath)
+		}
+		out.MemoryFilePath = memPath
+		if mb, err := os.ReadFile(memPath); err == nil && len(mb) > 0 {
+			sum := sha256.Sum256(mb)
+			out.MemorySHA256 = hex.EncodeToString(sum[:])
+			out.MemoryContent = string(mb)
+			sections = append(sections, fmt.Sprintf("<memory memory_file_path=%q>\n%s\n</memory>", memoryFile, strings.TrimSpace(out.MemoryContent)))
+		} else {
+			sections = append(sections, fmt.Sprintf("<memory memory_file_path=%q status=\"empty\" />", memoryFile))
+		}
+	}
+
+	out.SystemPrompt = strings.Join(sections, "\n\n")
+	return out
+}
+
+// MemoryTailDelta checks if memoryFile changed on disk relative to lastSeenSHA256.
+// Injecting changes at the tail preserves 100% of Gemini's prefix cache on prior conversation turns!
+func MemoryTailDelta(cwd, memoryFile, lastSeenSHA256 string) (deltaBlock string, newSHA256 string) {
+	if memoryFile == "" {
+		return "", lastSeenSHA256
+	}
+	memPath := memoryFile
+	if !filepath.IsAbs(memPath) {
+		memPath = filepath.Join(cwd, memPath)
+	}
+	mb, err := os.ReadFile(memPath)
+	if err != nil {
+		return "", lastSeenSHA256
+	}
+	sum := sha256.Sum256(mb)
+	h := hex.EncodeToString(sum[:])
+	if h == lastSeenSHA256 {
+		return "", h
+	}
+	block := fmt.Sprintf("<memory_reloaded memory_file_path=%q>\n%s\n</memory_reloaded>\n\n", memoryFile, strings.TrimSpace(string(mb)))
+	return block, h
+}
+
+type pathDoc struct {
+	path string
+	body string
+}
+
+func collectUpwardDocs(cwd string) []pathDoc {
+	abs, err := filepath.Abs(cwd)
+	if err != nil {
+		return nil
+	}
+	var dirs []string
+	cur := abs
+	for {
+		dirs = append(dirs, cur)
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	// Reverse to root-down so inner directories override outer directories naturally
+	var docs []pathDoc
+	for i := len(dirs) - 1; i >= 0; i-- {
+		d := dirs[i]
+		for _, name := range []string{"AGENTS.md", "CLAUDE.md"} {
+			p := filepath.Join(d, name)
+			if b, err := os.ReadFile(p); err == nil && strings.TrimSpace(string(b)) != "" {
+				docs = append(docs, pathDoc{path: p, body: strings.TrimSpace(string(b))})
+			}
+		}
+	}
+	return docs
+}
+
+// DiscoverSkills scans .tawl/skills, upward .agents/skills, and ~/.gemini/config/skills.json for SKILL.md frontmatter.
+func DiscoverSkills(cwd string) []SkillEntry {
+	var roots []string
+	abs, err := filepath.Abs(cwd)
+	if err == nil {
+		cur := abs
+		for {
+			roots = append(roots, filepath.Join(cur, ".tawl", "skills"))
+			roots = append(roots, filepath.Join(cur, ".agents", "skills"))
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				break
+			}
+			cur = parent
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		roots = append(roots, filepath.Join(home, ".tawl", "skills"))
+		skillsJSON := filepath.Join(home, ".gemini", "config", "skills.json")
+		if b, err := os.ReadFile(skillsJSON); err == nil {
+			var cfg struct {
+				Entries []struct {
+					Path string `json:"path"`
+				} `json:"entries"`
+			}
+			if json.Unmarshal(b, &cfg) == nil {
+				for _, e := range cfg.Entries {
+					p := e.Path
+					if strings.HasPrefix(p, "~/") {
+						p = filepath.Join(home, p[2:])
+					}
+					roots = append(roots, p)
+				}
+			}
+		}
+	}
+
+	seen := make(map[string]SkillEntry)
+	for _, r := range roots {
+		entries, err := os.ReadDir(r)
+		if err != nil {
+			continue
+		}
+		for _, ent := range entries {
+			if !ent.IsDir() {
+				continue
+			}
+			skFile := filepath.Join(r, ent.Name(), "SKILL.md")
+			name, desc, ok := parseSkillFrontmatter(skFile, ent.Name())
+			if ok {
+				if _, exists := seen[name]; !exists {
+					seen[name] = SkillEntry{Name: name, Description: desc, Path: skFile}
+				}
+			}
+		}
+	}
+	out := make([]SkillEntry, 0, len(seen))
+	for _, v := range seen {
+		out = append(out, v)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+func parseSkillFrontmatter(path, fallbackName string) (string, string, bool) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", "", false
+	}
+	txt := string(b)
+	name := fallbackName
+	desc := ""
+	if strings.HasPrefix(txt, "---\n") {
+		end := strings.Index(txt[4:], "\n---")
+		if end >= 0 {
+			fm := txt[4 : 4+end]
+			lines := strings.Split(fm, "\n")
+			for i := 0; i < len(lines); i++ {
+				ln := strings.TrimSpace(lines[i])
+				if strings.HasPrefix(ln, "name:") {
+					name = strings.Trim(strings.TrimSpace(strings.TrimPrefix(ln, "name:")), `"'`)
+				} else if strings.HasPrefix(ln, "description:") {
+					val := strings.TrimSpace(strings.TrimPrefix(ln, "description:"))
+					if val == ">-" || val == ">" || val == "|" {
+						var dparts []string
+						for i+1 < len(lines) && (strings.HasPrefix(lines[i+1], " ") || strings.HasPrefix(lines[i+1], "\t")) {
+							i++
+							dparts = append(dparts, strings.TrimSpace(lines[i]))
+						}
+						desc = strings.Join(dparts, " ")
+					} else {
+						desc = strings.Trim(val, `"'`)
+					}
+				}
+			}
+		}
+	}
+	if desc == "" {
+		desc = "Domain skill instructions"
+	}
+	if len(desc) > 220 {
+		desc = desc[:217] + "..."
+	}
+	return name, desc, true
+}
