@@ -41,4 +41,15 @@ func TestAssembleAndTailDelta(t *testing.T) {
 	if !strings.Contains(delta2, "Updated memory v2") || h2 == h {
 		t.Fatalf("expected memory_reloaded block, got %q", delta2)
 	}
+
+	// Subagents (AssembleSubagent) and KindWorker in a bot dir must NOT inherit the bot's .tawl/SYSTEM.md persona!
+	_ = os.WriteFile(filepath.Join(sub, ".tawl", "session.json"), []byte(`{"name":"CoS"}`), 0o600)
+	subAsm := AssembleSubagent(sub)
+	if strings.Contains(subAsm.SystemPrompt, "Custom CoS System Prompt") {
+		t.Fatalf("subagent must not inherit parent bot SYSTEM.md: %s", subAsm.SystemPrompt)
+	}
+	workerAsm := Assemble(sub, store.KindWorker, "")
+	if strings.Contains(workerAsm.SystemPrompt, "Custom CoS System Prompt") {
+		t.Fatalf("worker in bot dir must not inherit bot SYSTEM.md: %s", workerAsm.SystemPrompt)
+	}
 }

@@ -707,7 +707,7 @@
 
     <div class="nav-scroll" id="session-list"
          hx-get="/ui/sessions-list?archived={{if .ShowArchived}}1{{else}}0{{end}}&active={{.ActiveID}}"
-         hx-trigger="every 3s" hx-swap="innerHTML">
+         hx-trigger="every 3s, refreshSessionList from:body" hx-swap="innerHTML">
       {{template "sessions_partial" .}}
     </div>
 
@@ -1912,6 +1912,22 @@
       el.innerHTML = renderMarkdown(raw);
     });
     if (window.tawlRenderMermaid) window.tawlRenderMermaid(document.body);
+    document.querySelectorAll('details.tool-pill[data-call-id]').forEach(el => {
+      const ioText = el.querySelector('.tool-io-box')?.textContent || '';
+      const m = ioText.match(/Created worker session "([^"]+)"/);
+      if (m && m[1] && !el.querySelector('.open-child-link')) {
+        const sumEl = el.querySelector('summary');
+        if (sumEl) {
+          const a = document.createElement('a');
+          a.href = '/?session=' + encodeURIComponent(m[1]);
+          a.className = 'badge green open-child-link';
+          a.style.cssText = 'text-decoration:none;flex-shrink:0;';
+          a.textContent = '↗ Open session';
+          a.onclick = (ev) => ev.stopPropagation();
+          sumEl.appendChild(a);
+        }
+      }
+    });
 
     function toolIconJS(name) {
       switch (name) {
@@ -2048,6 +2064,19 @@
       if (outWrap && outputText) {
         outWrap.textContent = '\n\nOutput:\n' + outputText;
       }
+      const m = outputText && outputText.match(/Created worker session "([^"]+)"/);
+      if (m && m[1] && !el.querySelector('.open-child-link')) {
+        const sumEl = el.querySelector('summary');
+        if (sumEl) {
+          const a = document.createElement('a');
+          a.href = '/?session=' + encodeURIComponent(m[1]);
+          a.className = 'badge green open-child-link';
+          a.style.cssText = 'text-decoration:none;flex-shrink:0;';
+          a.textContent = '↗ Open session';
+          a.onclick = (ev) => ev.stopPropagation();
+          sumEl.appendChild(a);
+        }
+      }
     }
 
     // Hydrate any in-flight steps immediately if page was opened/refreshed mid-turn!
@@ -2086,6 +2115,7 @@
           pane.scrollTop = pane.scrollHeight;
         }
       } else if (ev.type === 'run_start') {
+        document.body.dispatchEvent(new CustomEvent('refreshSessionList'));
         window.tawlSessionRunning = true;
         runStartMs = Date.now();
         liveMdRaw = '';
@@ -2143,6 +2173,9 @@
         }
       } else if (ev.type === 'tool_end') {
         finishLiveToolCard(ev.call_id, ev.is_error, ev.text || '', ev.duration_ms || 0);
+        if (ev.tool_name && ev.tool_name.startsWith('session_')) {
+          document.body.dispatchEvent(new CustomEvent('refreshSessionList'));
+        }
         const prefix = ev.agent_role ? `[${ev.agent_role}] ` : '';
         setLiveStatus(`${prefix}completed ${ev.tool_name} — thinking...`);
       } else if (ev.type === 'run_end' || ev.type === 'error') {

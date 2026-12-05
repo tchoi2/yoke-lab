@@ -139,7 +139,7 @@ func (r *Registry) Specs() []provider.ToolSpec {
 			})
 			specs = append(specs, provider.ToolSpec{
 				Name:        "spawn_agent",
-				Description: "Run an isolated in-session child subagent (defaults to parent's model & effort unless overridden) and return its concise final answer (<=8KB).",
+				Description: "Run an ephemeral in-session helper subagent (does NOT create a visible sidebar session or separate DB; defaults to parent's model & effort) and return its concise final answer (<=8KB). Prefer session_create when spawning standalone workers, architecture reviews, or coding tasks that should appear as sessions in the sidebar.",
 				Parameters:  subParams,
 			})
 		}

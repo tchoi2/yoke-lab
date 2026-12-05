@@ -767,8 +767,8 @@ func (e *Engine) RunSubagentAtDepth(ctx context.Context, parentAgentID string, d
 		}
 	}
 
-	asm := prompt.Assemble(e.Cwd, store.KindWorker, "")
-	subSys := fmt.Sprintf("You are a focused TAWL subagent (Role: %s, Depth: %d/%d). Answer concisely with findings.\n\n%s", role, depth, sc.MaxDepth, asm.SystemPrompt)
+	asm := prompt.AssembleSubagent(e.Cwd)
+	subSys := fmt.Sprintf("You are a focused TAWL subagent (Role: %s, Depth: %d/%d). Operate directly with your available tools (read, bash, etc.) and answer concisely with concrete findings.\n\n%s", role, depth, sc.MaxDepth, asm.SystemPrompt)
 	snapID, err := e.Store.CreateConfigSnapshot(store.ConfigSnapshot{
 		ID:             "snap_" + strings.ReplaceAll(uuid.NewString()[:10], "-", ""),
 		Model:          sc.Model,

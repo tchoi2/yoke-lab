@@ -53,11 +53,16 @@ func Assemble(cwd string, kind store.SessionKind, memoryFile string) Assembled {
 	var sections []string
 
 	sysOverride := filepath.Join(cwd, ".tawl", "SYSTEM.md")
-	if b, err := os.ReadFile(sysOverride); err == nil && strings.TrimSpace(string(b)) != "" {
-		sections = append(sections, strings.TrimSpace(string(b)))
-	} else if b2, err2 := os.ReadFile(filepath.Join(cwd, ".awl", "SYSTEM.md")); err2 == nil && strings.TrimSpace(string(b2)) != "" {
-		sections = append(sections, strings.TrimSpace(string(b2)))
-	} else {
+	_, isBotDirErr := os.Stat(filepath.Join(cwd, ".tawl", "session.json"))
+	skipBotPersona := (kind == store.KindWorker && isBotDirErr == nil)
+	if !skipBotPersona {
+		if b, err := os.ReadFile(sysOverride); err == nil && strings.TrimSpace(string(b)) != "" {
+			sections = append(sections, strings.TrimSpace(string(b)))
+		} else if b2, err2 := os.ReadFile(filepath.Join(cwd, ".awl", "SYSTEM.md")); err2 == nil && strings.TrimSpace(string(b2)) != "" {
+			sections = append(sections, strings.TrimSpace(string(b2)))
+		}
+	}
+	if len(sections) == 0 {
 		base := defaultBasePrompt
 		if kind == store.KindWorker {
 			base += "\n\n[WORKER SESSION CONCISENESS RULE]\nYour parent session receives at most 2,000 bytes of your final reply. Begin your final answer with `done: ...`, `partial: ...`, or `blocked: ...` and keep it concise (< 1,500 chars)."
@@ -115,6 +120,29 @@ func Assemble(cwd string, kind store.SessionKind, memoryFile string) Assembled {
 
 	out.SystemPrompt = strings.Join(sections, "\n\n")
 	return out
+}
+
+// AssembleSubagent builds a clean worker prompt for in-session `spawn_agent` calls without inheriting any parent bot `.tawl/SYSTEM.md` persona.
+func AssembleSubagent(cwd string) Assembled {
+	var sections []string
+	sections = append(sections, defaultBasePrompt)
+	for _, doc := range collectUpwardDocs(cwd) {
+		sections = append(sections, fmt.Sprintf("<context_rules path=%q>\n%s\n</context_rules>", doc.path, doc.body))
+	}
+	skills := DiscoverSkills(cwd)
+	if len(skills) > 0 {
+		var sb strings.Builder
+		sb.WriteString("<available_skills>\nThe following skills are indexed lazily. Use `read` on a skill's SKILL.md path ONLY when relevant:\n")
+		for _, sk := range skills {
+			sb.WriteString(fmt.Sprintf("- %s (%s): %s\n", sk.Name, sk.Path, sk.Description))
+		}
+		sb.WriteString("</available_skills>")
+		sections = append(sections, sb.String())
+	}
+	return Assembled{
+		SystemPrompt: strings.Join(sections, "\n\n"),
+		Skills:       skills,
+	}
 }
 
 // MemoryTailDelta checks if memoryFile(s) changed on disk relative to lastSeenSHA256.
