@@ -49,9 +49,49 @@ func run(args []string) error {
 			return cmdInstall(args[1:])
 		case "web":
 			return cmdWeb(args[1:])
+		case "models":
+			return cmdModels()
+		case "providers":
+			return cmdProviders()
 		}
 	}
 	return cmdDirectOrREPL(args)
+}
+
+func cmdModels() error {
+	cfg, err := config.Load("")
+	if err != nil {
+		return err
+	}
+	rtr := provider.NewRouter(cfg)
+	models := rtr.CatalogModels()
+	fmt.Printf("%-30s %-10s %-8s %-7s %-24s %s\n", "MODEL ID", "PROVIDER", "CONTEXT", "READY", "EFFORTS", "LABEL")
+	for _, m := range models {
+		ready := "no"
+		if m.Available {
+			ready = "yes"
+		}
+		fmt.Printf("%-30s %-10s %-8s %-7s %-24s %s\n",
+			m.ID, m.Provider, fmt.Sprintf("%dk", (m.ContextWindow+500)/1000), ready, strings.Join(m.Efforts, ","), m.Label)
+	}
+	return nil
+}
+
+func cmdProviders() error {
+	cfg, err := config.Load("")
+	if err != nil {
+		return err
+	}
+	rtr := provider.NewRouter(cfg)
+	fmt.Printf("%-14s %-10s %-7s %-42s %s\n", "PROVIDER", "KIND", "READY", "BASE URL", "DETAIL")
+	for _, p := range rtr.ProviderStatuses() {
+		ready := "no"
+		if p.Configured {
+			ready = "yes"
+		}
+		fmt.Printf("%-14s %-10s %-7s %-42s %s\n", p.Name, p.Kind, ready, p.BaseURL, p.Detail)
+	}
+	return nil
 }
 
 func cmdWeb(args []string) error {
@@ -250,7 +290,11 @@ func cmdDirectOrREPL(args []string) error {
 		return err
 	}
 
-	prov := provider.NewGeminiProvider(cfg.GeminiAPIKey, cfg.GeminiBase)
+	prov := provider.NewRouter(cfg)
+	if *modelFlag == "" {
+		scfg.Model = prov.PreferredModel(cfg.Model)
+		_ = st.SaveSessionConfig(scfg)
+	}
 	eng := engine.New(meta.ID, meta.Cwd, meta.Kind, cfg, st, prov, nil)
 
 	// One-shot batch / shell-driven durable session mode
@@ -326,7 +370,7 @@ func cmdServe(args []string) error {
 	}
 	defer dstore.Close()
 
-	prov := provider.NewGeminiProvider(cfg.GeminiAPIKey, cfg.GeminiBase)
+	prov := provider.NewRouter(cfg)
 	mgr, err := sessionmanager.New(cfg, dstore, prov)
 	if err != nil {
 		return err
@@ -368,7 +412,7 @@ func cmdACP(args []string) error {
 	if err != nil {
 		return err
 	}
-	prov := provider.NewGeminiProvider(cfg.GeminiAPIKey, cfg.GeminiBase)
+	prov := provider.NewRouter(cfg)
 	srv := acp.NewServer(cfg, prov, *cwd, os.Stdout)
 	return srv.Serve(context.Background(), os.Stdin)
 }
@@ -526,9 +570,14 @@ func cmdSessions(args []string) error {
 		// Support flags either before or after positional <id> <text>
 		var pos []string
 		var flagArgs []string
-		for _, a := range args[1:] {
+		for i := 1; i < len(args); i++ {
+			a := args[i]
 			if strings.HasPrefix(a, "-") {
 				flagArgs = append(flagArgs, a)
+				if (a == "-tail" || a == "--tail") && i+1 < len(args) {
+					i++
+					flagArgs = append(flagArgs, args[i])
+				}
 			} else {
 				pos = append(pos, a)
 			}
@@ -565,9 +614,14 @@ func cmdSessions(args []string) error {
 		asJSON := fs.Bool("json", false, "Output JSON")
 		var pos []string
 		var flagArgs []string
-		for _, a := range args[1:] {
+		for i := 1; i < len(args); i++ {
+			a := args[i]
 			if strings.HasPrefix(a, "-") {
 				flagArgs = append(flagArgs, a)
+				if (a == "-tail" || a == "--tail") && i+1 < len(args) {
+					i++
+					flagArgs = append(flagArgs, args[i])
+				}
 			} else {
 				pos = append(pos, a)
 			}

@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/tchoi2/tawl/internal/config"
 	"github.com/tchoi2/tawl/internal/store"
 )
 
@@ -76,6 +77,72 @@ func TestGeminiStreamRetryAndThoughtSignature(t *testing.T) {
 	}
 	if eff := EffectiveCompactTokens(1_048_576, 90, 500_000); eff != 500_000 {
 		t.Fatalf("expected effective compact tokens 500000, got %d", eff)
+	}
+}
+
+func TestOpenAIVLLMRoutingAndDiscovery(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintln(w, `{"object":"list","data":[{"id":"qwen3.8-27b","context_window":262144,"status":{"value":"loaded"}}]}`)
+		case "/v1/chat/completions":
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprintln(w, `data: {"choices":[{"index":0,"delta":{"reasoning":"analyzing..."}}]}`)
+			fmt.Fprintln(w)
+			fmt.Fprintln(w, `data: {"choices":[{"index":0,"delta":{"content":"Local OK!"}}]}`)
+			fmt.Fprintln(w)
+			fmt.Fprintln(w, `data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read","arguments":"{\"path\":\"a.txt\"}"}}]}}]}`)
+			fmt.Fprintln(w)
+			fmt.Fprintln(w, `data: {"choices":[],"usage":{"prompt_tokens":120,"completion_tokens":30}}`)
+			fmt.Fprintln(w)
+			fmt.Fprintln(w, `data: [DONE]`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := config.Default()
+	cfg.GeminiAPIKey = ""
+	cfg.LocalBase = srv.URL + "/v1"
+	cfg.LocalAPIKey = "local-ai-lab"
+	cfg.Models = []config.ModelConfig{
+		{ID: "custom/my-finetune", Provider: "local", Label: "My Finetune", ContextWindow: 131072, Efforts: []string{"high"}},
+	}
+
+	rtr := NewRouter(cfg)
+	// When GEMINI_API_KEY is empty and local vLLM is online, PreferredModel must pick local/qwen3.8-27b!
+	if got := rtr.PreferredModel("gemini-4-neon"); got != "local/qwen3.8-27b" {
+		t.Fatalf("expected PreferredModel fallback to local/qwen3.8-27b, got %q", got)
+	}
+	models := rtr.CatalogModels()
+	foundCustom := false
+	for _, m := range models {
+		if m.ID == "custom/my-finetune" {
+			foundCustom = true
+		}
+	}
+	if !foundCustom {
+		t.Fatalf("expected custom [[models]] entry in CatalogModels")
+	}
+
+	var thoughts, text string
+	res, err := rtr.GenerateStream(context.Background(), GenerateRequest{
+		Model:  "local/qwen3.8-27b",
+		Effort: "high",
+		Messages: []store.Message{
+			{Role: "user", Parts: []store.MessagePart{{Text: "hello"}}},
+		},
+	}, StreamCallbacks{
+		OnThoughtDelta: func(d string) { thoughts += d },
+		OnTextDelta:    func(d string) { text += d },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if thoughts != "analyzing..." || text != "Local OK!" || len(res.Parts) != 3 || res.Parts[2].FunctionCall.Name != "read" {
+		t.Fatalf("unexpected vLLM router output: thoughts=%q text=%q parts=%+v", thoughts, text, res.Parts)
 	}
 }
 

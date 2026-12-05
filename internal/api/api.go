@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/tchoi2/tawl/internal/config"
 	"github.com/tchoi2/tawl/internal/engine"
 	"github.com/tchoi2/tawl/internal/provider"
 	"github.com/tchoi2/tawl/internal/sessionmanager"
@@ -39,6 +40,8 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/status", s.handleStatus)
 	mux.HandleFunc("GET /v1/models", s.handleModels)
+	mux.HandleFunc("GET /v1/providers", s.handleProviders)
+	mux.HandleFunc("POST /v1/providers/keys", s.handleSaveProviderKeys)
 	mux.HandleFunc("GET /v1/sessions", s.handleListSessions)
 	mux.HandleFunc("POST /v1/sessions", s.handleCreateSession)
 	mux.HandleFunc("GET /v1/sessions/{id}", s.handleInspectSession)
@@ -103,7 +106,42 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, provider.BuiltinModels)
+	writeJSON(w, http.StatusOK, s.mgr.CatalogModels())
+}
+
+func (s *Server) handleProviders(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.mgr.ProviderStatuses())
+}
+
+func (s *Server) handleSaveProviderKeys(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		GeminiAPIKey    string `json:"gemini_api_key"`
+		AnthropicAPIKey string `json:"anthropic_api_key"`
+		OpenAIAPIKey    string `json:"openai_api_key"`
+		LocalAPIKey     string `json:"local_api_key"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	updates := map[string]string{}
+	if req.GeminiAPIKey != "" {
+		updates["GEMINI_API_KEY"] = req.GeminiAPIKey
+	}
+	if req.AnthropicAPIKey != "" {
+		updates["ANTHROPIC_API_KEY"] = req.AnthropicAPIKey
+	}
+	if req.OpenAIAPIKey != "" {
+		updates["OPENAI_API_KEY"] = req.OpenAIAPIKey
+	}
+	if req.LocalAPIKey != "" {
+		updates["LOCAL_API_KEY"] = req.LocalAPIKey
+	}
+	if err := config.SaveEnvSecrets(updates); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.mgr.ProviderStatuses())
 }
 
 func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
@@ -141,8 +179,10 @@ type InspectResponse struct {
 	Inbox            store.SessionInbox        `json:"inbox"`
 	Schedules        []store.Schedule          `json:"schedules"`
 	Messages         []store.Message           `json:"messages"`
+	FailedRuns       map[string]string         `json:"failed_runs,omitempty"`
 	Pending          []store.Submission        `json:"pending,omitempty"`
 	Models           []provider.ModelSpec      `json:"models,omitempty"`
+	Providers        []provider.ProviderStatus `json:"providers,omitempty"`
 	ContextWindow    int                       `json:"context_window,omitempty"`
 	EffectiveCompact int                       `json:"effective_compact,omitempty"`
 }
@@ -166,8 +206,10 @@ func (s *Server) handleInspectSession(w http.ResponseWriter, r *http.Request) {
 		Inbox:            d.Inbox,
 		Schedules:        d.Schedules,
 		Messages:         d.Messages,
+		FailedRuns:       d.FailedRuns,
 		Pending:          d.Inbox.Queued,
 		Models:           d.Models,
+		Providers:        d.Providers,
 		ContextWindow:    d.ContextWindow,
 		EffectiveCompact: d.EffectiveCompact,
 	})
@@ -446,6 +488,18 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, r
 		return json.NewDecoder(resp.Body).Decode(respOut)
 	}
 	return nil
+}
+
+func (c *Client) ListModels(ctx context.Context) ([]provider.ModelSpec, error) {
+	var out []provider.ModelSpec
+	err := c.doJSON(ctx, http.MethodGet, "/v1/models", nil, &out)
+	return out, err
+}
+
+func (c *Client) ListProviders(ctx context.Context) ([]provider.ProviderStatus, error) {
+	var out []provider.ProviderStatus
+	err := c.doJSON(ctx, http.MethodGet, "/v1/providers", nil, &out)
+	return out, err
 }
 
 func (c *Client) Status(ctx context.Context) (sessionmanager.ManagerStatus, error) {

@@ -252,7 +252,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		ArchivedList: archivedList,
 		ShowArchived: showArch,
 		ActiveID:     activeID,
-		Models:       provider.BuiltinModels,
+		Models:       s.mgr.CatalogModels(),
 		DefaultCwd:   cwd,
 	}
 	if activeID != "" {

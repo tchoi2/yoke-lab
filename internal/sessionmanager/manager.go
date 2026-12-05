@@ -95,7 +95,9 @@ type FullSessionDetails struct {
 	Inbox            store.SessionInbox        `json:"inbox"`
 	Schedules        []store.Schedule          `json:"schedules"`
 	Messages         []store.Message           `json:"messages"`
+	FailedRuns       map[string]string         `json:"failed_runs,omitempty"`
 	Models           []provider.ModelSpec      `json:"models"`
+	Providers        []provider.ProviderStatus `json:"providers"`
 	ContextWindow    int                       `json:"context_window"`
 	EffectiveCompact int                       `json:"effective_compact"`
 }
@@ -172,6 +174,27 @@ func (m *Manager) Close() {
 		_ = a.store.ReleaseLease(m.holderID)
 		_ = a.store.Close()
 	}
+}
+
+func (m *Manager) CatalogModels() []provider.ModelSpec {
+	if cp, ok := m.prov.(provider.CatalogProvider); ok {
+		return cp.CatalogModels()
+	}
+	return provider.BuiltinModels
+}
+
+func (m *Manager) ProviderStatuses() []provider.ProviderStatus {
+	if cp, ok := m.prov.(provider.CatalogProvider); ok {
+		return cp.ProviderStatuses()
+	}
+	return nil
+}
+
+func (m *Manager) preferredDefaultModel() string {
+	if cp, ok := m.prov.(provider.CatalogProvider); ok {
+		return cp.PreferredModel(m.cfg.Model)
+	}
+	return m.cfg.Model
 }
 
 func (m *Manager) Status() ManagerStatus {
@@ -541,11 +564,12 @@ func (m *Manager) CreateSession(req CreateSessionReq, fromAgentAPI bool) (store.
 
 	model := req.Model
 	if model == "" {
-		model = m.cfg.Model
+		model = m.preferredDefaultModel()
 	}
-	effort := provider.NormalizeEffort(model, req.Effort)
+	catalog := m.CatalogModels()
+	effort := provider.NormalizeEffort(model, req.Effort, catalog)
 	if req.Effort == "" && m.cfg.Effort != "" {
-		effort = provider.NormalizeEffort(model, m.cfg.Effort)
+		effort = provider.NormalizeEffort(model, m.cfg.Effort, catalog)
 	}
 
 	scfg := store.DefaultSessionConfig(model)
@@ -773,14 +797,15 @@ func (m *Manager) UpdateSessionConfig(sessionID string, patch SessionConfigPatch
 	if err != nil {
 		return store.SessionConfig{}, err
 	}
+	catalog := m.CatalogModels()
 	cur, _ := act.store.GetSessionConfig()
 	if patch.Model != nil && strings.TrimSpace(*patch.Model) != "" {
 		cur.Model = strings.TrimSpace(*patch.Model)
 	}
 	if patch.Effort != nil && strings.TrimSpace(*patch.Effort) != "" {
-		cur.Effort = provider.NormalizeEffort(cur.Model, *patch.Effort)
+		cur.Effort = provider.NormalizeEffort(cur.Model, *patch.Effort, catalog)
 	} else {
-		cur.Effort = provider.NormalizeEffort(cur.Model, cur.Effort)
+		cur.Effort = provider.NormalizeEffort(cur.Model, cur.Effort, catalog)
 	}
 	if patch.CompactMode != nil {
 		cur.CompactMode = *patch.CompactMode
@@ -981,7 +1006,9 @@ func (m *Manager) InspectSessionFull(sessionID string, tail int) (FullSessionDet
 		Inbox:            inbox,
 		Schedules:        scheds,
 		Messages:         msgs,
-		Models:           provider.BuiltinModels,
+		FailedRuns:       st.FailedRunErrors(),
+		Models:           m.CatalogModels(),
+		Providers:        m.ProviderStatuses(),
 		ContextWindow:    win,
 		EffectiveCompact: effTok,
 	}, nil
@@ -1274,8 +1301,12 @@ func (m *Manager) evalSchedulesOnce(now time.Time) {
 		if !sc.Enabled || !withinHoursWindow(now, sc.HoursWindow) {
 			continue
 		}
-		if sc.LastRunAt != "" {
-			last, perr := time.Parse(time.RFC3339Nano, sc.LastRunAt)
+		refTimeStr := sc.LastRunAt
+		if refTimeStr == "" {
+			refTimeStr = sc.CreatedAt
+		}
+		if refTimeStr != "" {
+			last, perr := time.Parse(time.RFC3339Nano, refTimeStr)
 			if perr == nil && now.Sub(last) < time.Duration(sc.EverySec)*time.Second {
 				continue
 			}

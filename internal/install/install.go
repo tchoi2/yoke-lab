@@ -102,30 +102,21 @@ daily_budget_usd = 0.0
 	return os.WriteFile(cfgPath, []byte(sample), 0o600)
 }
 
-// SyncEnvSecrets persists GEMINI_API_KEY / GOOGLE_API_KEY from caller env into ~/.config/tawl/env (0600)
+// SyncEnvSecrets persists provider API keys from caller env into ~/.config/tawl/env (0600)
 // so systemd --user tawl.service automatically inherits keys exported in an interactive shell.
 func SyncEnvSecrets() bool {
 	envPath := config.DefaultEnvPath()
 	existing := config.ReadEnvFile(envPath)
-	changed := false
-	for _, k := range []string{"GEMINI_API_KEY", "GOOGLE_API_KEY"} {
+	updates := map[string]string{}
+	for _, k := range []string{"GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "LOCAL_API_KEY"} {
 		if v := strings.TrimSpace(os.Getenv(k)); v != "" && existing[k] != v {
-			existing[k] = v
-			changed = true
+			updates[k] = v
 		}
 	}
-	if !changed {
+	if len(updates) == 0 {
 		return false
 	}
-	_ = os.MkdirAll(filepath.Dir(envPath), 0o700)
-	var b strings.Builder
-	b.WriteString("# Managed by TAWL (0600)\n")
-	for _, k := range []string{"GEMINI_API_KEY", "GOOGLE_API_KEY"} {
-		if v := existing[k]; v != "" {
-			fmt.Fprintf(&b, "%s=%s\n", k, v)
-		}
-	}
-	_ = os.WriteFile(envPath, []byte(b.String()), 0o600)
+	_ = config.SaveEnvSecrets(updates)
 	return true
 }
 

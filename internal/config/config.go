@@ -13,6 +13,24 @@ import (
 	"github.com/BurntSushi/toml"
 )
 
+type ProviderConfig struct {
+	Name      string `toml:"name" json:"name"` // e.g. "local", "openrouter", "groq"
+	Kind      string `toml:"kind" json:"kind"` // "gemini" | "openai" | "anthropic"
+	BaseURL   string `toml:"base_url" json:"base_url"`
+	APIKey    string `toml:"api_key" json:"-"`
+	APIKeyEnv string `toml:"api_key_env" json:"api_key_env,omitempty"`
+}
+
+type ModelConfig struct {
+	ID               string   `toml:"id" json:"id"`
+	Provider         string   `toml:"provider" json:"provider"`
+	Label            string   `toml:"label" json:"label"`
+	ContextWindow    int      `toml:"context_window" json:"context_window"`
+	DefaultMaxOutput int      `toml:"default_max_output" json:"default_max_output"`
+	Efforts          []string `toml:"efforts" json:"efforts"`
+	DefaultEffort    string   `toml:"default_effort" json:"default_effort"`
+}
+
 // Config holds global daemon, session, provider, and admission-control settings.
 type Config struct {
 	// Paths & Transport
@@ -26,10 +44,18 @@ type Config struct {
 	AllowedHosts []string `toml:"allowed_hosts"`
 
 	// Model & Provider Defaults
-	Model        string `toml:"model"`
-	Effort       string `toml:"effort"`
-	GeminiAPIKey string `toml:"gemini_api_key"`
-	GeminiBase   string `toml:"gemini_base_url"`
+	Model           string           `toml:"model"`
+	Effort          string           `toml:"effort"`
+	GeminiAPIKey    string           `toml:"gemini_api_key"`
+	GeminiBase      string           `toml:"gemini_base_url"`
+	OpenAIAPIKey    string           `toml:"openai_api_key"`
+	OpenAIBase      string           `toml:"openai_base_url"`
+	AnthropicAPIKey string           `toml:"anthropic_api_key"`
+	AnthropicBase   string           `toml:"anthropic_base_url"`
+	LocalAPIKey     string           `toml:"local_api_key"`
+	LocalBase       string           `toml:"local_base_url"`
+	Providers       []ProviderConfig `toml:"providers"`
+	Models          []ModelConfig    `toml:"models"`
 
 	// Prompt, Compaction & Lifecycle Defaults
 	ReloadPrompt   bool   `toml:"reload_prompt"`
@@ -85,6 +111,12 @@ func Default() Config {
 		Effort:                "high",
 		GeminiAPIKey:          apiKey,
 		GeminiBase:            "https://generativelanguage.googleapis.com/v1beta",
+		OpenAIAPIKey:          os.Getenv("OPENAI_API_KEY"),
+		OpenAIBase:            "https://api.openai.com/v1",
+		AnthropicAPIKey:       os.Getenv("ANTHROPIC_API_KEY"),
+		AnthropicBase:         "https://api.anthropic.com",
+		LocalAPIKey:           "local-ai-lab",
+		LocalBase:             "http://127.0.0.1:8000/v1",
 		ReloadPrompt:          true,
 		MemoryFile:            "MEMORY.md",
 		CompactMode:           "harness",
@@ -116,6 +148,45 @@ func DefaultConfigPath() string {
 // DefaultEnvPath returns ~/.config/tawl/env alongside DefaultConfigPath().
 func DefaultEnvPath() string {
 	return filepath.Join(filepath.Dir(DefaultConfigPath()), "env")
+}
+
+// SaveEnvSecrets merges non-empty secret key-value pairs into ~/.config/tawl/env (0600).
+func SaveEnvSecrets(updates map[string]string) error {
+	envPath := DefaultEnvPath()
+	existing := ReadEnvFile(envPath)
+	for k, v := range updates {
+		k = strings.TrimSpace(k)
+		v = strings.TrimSpace(v)
+		if k == "" {
+			continue
+		}
+		if v == "__CLEAR__" {
+			delete(existing, k)
+		} else if v != "" {
+			existing[k] = v
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(envPath), 0o700); err != nil {
+		return err
+	}
+	var b strings.Builder
+	b.WriteString("# Managed by TAWL (0600)\n")
+	for _, k := range []string{"GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "LOCAL_API_KEY"} {
+		if v := existing[k]; v != "" {
+			fmt.Fprintf(&b, "%s=%s\n", k, v)
+		}
+	}
+	for k, v := range existing {
+		switch k {
+		case "GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "LOCAL_API_KEY":
+			continue
+		default:
+			if v != "" {
+				fmt.Fprintf(&b, "%s=%s\n", k, v)
+			}
+		}
+	}
+	return os.WriteFile(envPath, []byte(b.String()), 0o600)
 }
 
 // ReadEnvFile reads KEY=VALUE pairs from path (ignoring # comments).
@@ -211,10 +282,39 @@ func Load(path string) (Config, error) {
 			cfg.GeminiAPIKey = v
 		}
 	}
+	if cfg.OpenAIAPIKey == "" {
+		cfg.OpenAIAPIKey = envMap["OPENAI_API_KEY"]
+	}
+	if cfg.AnthropicAPIKey == "" {
+		cfg.AnthropicAPIKey = envMap["ANTHROPIC_API_KEY"]
+	}
+	if v := envMap["LOCAL_API_KEY"]; v != "" {
+		cfg.LocalAPIKey = v
+	}
+
 	if v := os.Getenv("GEMINI_API_KEY"); v != "" {
 		cfg.GeminiAPIKey = v
 	} else if v := os.Getenv("GOOGLE_API_KEY"); v != "" && cfg.GeminiAPIKey == "" {
 		cfg.GeminiAPIKey = v
+	}
+	if v := os.Getenv("OPENAI_API_KEY"); v != "" {
+		cfg.OpenAIAPIKey = v
+	}
+	if v := os.Getenv("ANTHROPIC_API_KEY"); v != "" {
+		cfg.AnthropicAPIKey = v
+	}
+	if v := os.Getenv("LOCAL_API_KEY"); v != "" {
+		cfg.LocalAPIKey = v
+	}
+	for i := range cfg.Providers {
+		p := &cfg.Providers[i]
+		if p.APIKey == "" && p.APIKeyEnv != "" {
+			if v := os.Getenv(p.APIKeyEnv); v != "" {
+				p.APIKey = v
+			} else if v := envMap[p.APIKeyEnv]; v != "" {
+				p.APIKey = v
+			}
+		}
 	}
 	if v := os.Getenv("TAWL_SOCKET"); v != "" {
 		cfg.SocketPath = v

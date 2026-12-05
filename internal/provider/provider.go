@@ -38,7 +38,23 @@ type GenerateResult struct {
 	CostUSD      float64
 }
 
+type ProviderStatus struct {
+	Name       string `json:"name"`       // "local", "gemini", "anthropic", "openai", or custom
+	Kind       string `json:"kind"`       // "openai" | "gemini" | "anthropic"
+	BaseURL    string `json:"base_url"`
+	Configured bool   `json:"configured"` // true if API key is present or local server reachable
+	Detail     string `json:"detail,omitempty"`
+}
+
 type Provider interface {
 	GenerateStream(ctx context.Context, req GenerateRequest, cb StreamCallbacks) (GenerateResult, error)
 	ContextWindow(model string) int
+}
+
+// CatalogProvider is an optional extension implemented by RouterProvider to expose dynamic models & provider health.
+type CatalogProvider interface {
+	Provider
+	CatalogModels() []ModelSpec
+	ProviderStatuses() []ProviderStatus
+	PreferredModel(configuredDefault string) string
 }

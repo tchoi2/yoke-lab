@@ -580,3 +580,26 @@ stateDiagram-v2
   * **Left Sidebar**: 4-bucket hierarchy (`Pinned` with CoS pinned by default, `Needs Attention`, `Running`, `Recent`).
   * **Composer**: Model/Context (`1049k`) + Effort (`xhigh`, etc.) selectors directly left of Send; sending a message while a session is already working queues it with an immediate post-send **`⚡ Steer`** promotion button.
   * **Toggleable Right Session Details Pane**: Rename, Pin/Unpin, Mark Unread, Copy ID, Archive, Usage Details, Inbox (`Answered Requests` + `Delivered Messages`), Settings (with live `Effective: 500k tokens (out of 1049k window)` readout), and Schedules.
+
+### 9.3 Multi-Provider Router & Config-Driven Model Catalog (`v0.5`)
+`RouterProvider` (`internal/provider/router.go`) dispatches requests across four provider families while keeping `store`, `engine`, `sessionmanager`, `tui`, and `web` 100% provider-agnostic:
+1. **`local` (`OpenAIProvider` / `llama-swap` + `vLLM`)**: Auto-discovers live models and context windows (`262k`) from `http://127.0.0.1:8000/v1/models` (`local/qwen3.8-27b ●`, `local/qwen3-moe`, `local/qwen3-coder`), streams `delta.reasoning` + `delta.tool_calls`, controls Qwen3 thinking via `chat_template_kwargs.enable_thinking`, and serves as automatic zero-key fallback when cloud API keys are unset.
+2. **`gemini` (`GeminiProvider`)**: Native Google Generative Language SSE (`thinkingConfig.thinkingLevel` `minimal..xhigh` on Gemini 3/4, `thinkingBudget` on Gemini 2.5, lossless `thoughtSignature` preservation).
+3. **`anthropic` (`AnthropicProvider`)**: Native `/v1/messages` SSE (`claude-opus-4-6`, `claude-sonnet-4-6`) with extended `thinking` (`budget_tokens`), `signature_delta` preservation, and `tool_use` / `tool_result` blocks.
+4. **`openai` & Custom `[[providers]]` / `[[models]]` in `~/.config/tawl/config.toml`**:
+
+```toml
+[[providers]]
+name = "openrouter"
+kind = "openai"
+base_url = "https://openrouter.ai/api/v1"
+api_key_env = "OPENROUTER_API_KEY"
+
+[[models]]
+id = "openrouter/deepseek/deepseek-r1"
+provider = "openrouter"
+label = "DeepSeek R1"
+context_window = 163840
+efforts = ["medium", "high"]
+default_effort = "high"
+```

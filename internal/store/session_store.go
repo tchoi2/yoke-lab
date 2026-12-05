@@ -1127,6 +1127,22 @@ func (s *SessionStore) LastRunFailed() bool {
 	return err == nil && st == string(RunStateFailed)
 }
 
+func (s *SessionStore) FailedRunErrors() map[string]string {
+	out := make(map[string]string)
+	rows, err := s.db.Query(`SELECT id, error_message FROM runs WHERE agent_id = 'root' AND state = 'failed' AND error_message <> ''`)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, msg string
+		if rows.Scan(&id, &msg) == nil && id != "" {
+			out[id] = msg
+		}
+	}
+	return out
+}
+
 // --- TIER 3: STEPS (pending -> started -> completing -> settled) ---
 
 func (s *SessionStore) CreateStep(runID, agentID string, stepIdx int, kind StepKind, policy RepairPolicy, callID, toolName, detailJSON string) (int64, error) {
