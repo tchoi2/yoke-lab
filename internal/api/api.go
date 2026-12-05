@@ -214,6 +214,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 
 type InspectResponse struct {
 	Session          store.SessionIndexRow     `json:"session"`
+	SessionDBPath    string                    `json:"session_db_path,omitempty"`
 	Config           store.SessionConfig       `json:"config"`
 	Derived          store.DerivedSessionState `json:"derived"`
 	Usage            store.SessionUsage        `json:"usage"`
@@ -243,6 +244,7 @@ func (s *Server) handleInspectSession(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, InspectResponse{
 		Session:          d.Session,
+		SessionDBPath:    d.SessionDBPath,
 		Config:           d.Config,
 		Derived:          d.Derived,
 		Usage:            d.Usage,

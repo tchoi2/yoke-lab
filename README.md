@@ -7,7 +7,9 @@
 - **Multi-Provider Router**: Native SSE clients for **Google Gemini** (`minimal..xhigh` thinking), **Anthropic Claude**, **OpenAI**, and **Local `vLLM` / `llama-swap`**, plus custom `[[providers]]` and `[[models]]` in `config.toml`.
 - **Plain-Directory Bot Templates**: Templates live in `~/tawl/templates/<name>`. Creating a bot (`+ Add bot` in Web UI, `/add-bot` in TUI, or `tawl bots create`) copies the template into `~/tawl/bots/<slug>`, runs `git init` + initial commit, pins the session with `.tawl/session.json` schedules, and dispatches `first_message`.
 
-## Quick Start
+## Quick Start & Prerequisites
+
+- **Prerequisites**: **Go 1.23+** (to build) and **`git`** (for bot/worktree repos). **No extra Python/Node/CLI libraries are required** for Markdown, LaTeX math, or Mermaid diagrams — `marked.js`, `DOMPurify`, and `HTMX` are embedded directly inside the `tawl` binary (`//go:embed`), with KaTeX + Mermaid 11 loaded automatically in the browser.
 
 ```bash
 # 1. Build & install single static binary
@@ -22,15 +24,16 @@ tawl setup
 tawl web
 ```
 
-## Filesystem Layout
+## Filesystem & SQLite Layout
 
 | Path | Purpose |
 | :--- | :--- |
+| `~/.local/share/tawl/sessions/<id>/session.db` | **Per-session WAL SQLite DB** (append-only `submissions`, `runs`, `steps`, `messages`, `session_config`, `blobs`) |
+| `~/.local/share/tawl/daemon.db` | Global control-plane SQLite DB (`sessions_index`, `schedules`, `rate_events`, `usage_ledger`) |
 | `~/.config/tawl/config.toml` | Server limits, compaction defaults (`900k` sessions/subagents), custom `[[providers]]` & `[[models]]` |
 | `~/.config/tawl/env` | `0600` secret file (`GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `LOCAL_API_KEY`) |
-| `~/.local/share/tawl/` | `daemon.db` (session index, schedules, usage) + `sessions/<id>/session.db` + `worktrees/<id>/` |
 | `~/tawl/templates/<name>/` | Plain-directory bot templates (`chief-of-staff` materialized on boot; edit to override or add sibling dirs) |
-| `~/tawl/bots/<slug>/` | Git-initialized bot workspaces (`MEMORY.md`, `HEARTBEAT.md`, `check.sh`, `.tawl/session.json`, `.tawl/SYSTEM.md`) |
+| `~/tawl/bots/<slug>/` | Default git-initialized bot workspaces (or any custom directory passed when creating a bot) |
 
 ## CLI & Synced TUI Reference
 

@@ -10,33 +10,30 @@
       document.documentElement.setAttribute('data-theme', saved);
     })();
   </script>
-  <script src="https://unpkg.com/htmx.org@2.0.4"></script>
+  <script src="/static/htmx.min.js"></script>
+  <script src="/static/marked.min.js"></script>
+  <script src="/static/purify.min.js"></script>
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
-  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
-  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
   <script type="module">
     import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
-    window.tawlRenderRich = async function(root) {
+    window.__mermaid = mermaid;
+    window.tawlRenderMermaid = async function(root) {
+      if (!window.__mermaid) return;
       const theme = document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'neutral';
-      mermaid.initialize({ startOnLoad: false, theme });
+      window.__mermaid.initialize({ startOnLoad: false, theme, securityLevel: 'strict' });
       const el = root || document.body;
-      if (window.renderMathInElement) {
-        window.renderMathInElement(el, {
-          delimiters: [{left: '$$', right: '$$', display: true}, {left: '$', right: '$', display: false}],
-          throwOnError: false
-        });
-      }
-      const blocks = el.querySelectorAll('pre code.language-mermaid, .mermaid-src');
+      const blocks = el.querySelectorAll('pre code.language-mermaid');
       for (const b of blocks) {
         const div = document.createElement('div');
         div.className = 'mermaid';
+        div.style.cssText = 'margin:10px 0;padding:12px;background:var(--card);border:1px solid var(--border);border-radius:10px;overflow-x:auto;';
         div.textContent = b.textContent;
         b.closest('pre') ? b.closest('pre').replaceWith(div) : b.replaceWith(div);
       }
-      try { await mermaid.run({ querySelector: '.mermaid:not([data-processed])' }); } catch (_) {}
+      try { await window.__mermaid.run({ querySelector: '.mermaid:not([data-processed])' }); } catch (_) {}
     };
-    document.addEventListener('DOMContentLoaded', () => window.tawlRenderRich());
-    document.body?.addEventListener('htmx:afterSwap', (e) => window.tawlRenderRich(e.detail.target));
+    window.tawlRenderMermaid(document.body);
   </script>
   <style>
     /* Claude.ai Warm Paper (Light Default) & Warm Charcoal (Dark) Design System */
@@ -848,7 +845,7 @@
                   </details>
                 {{end}}
                 {{range .ModelTexts}}
-                  <div class="md-body js-md" data-raw-md="{{.}}">{{.}}</div>
+                  <div class="md-body js-md"><script type="application/json" class="md-src">{{json .}}</script></div>
                 {{end}}
               </div>
             {{end}}
@@ -983,6 +980,13 @@
         <button type="button" class="sm-btn danger" onclick="archiveSession()">
           Archive
         </button>
+      </div>
+      <div style="margin-top:9px;padding-top:8px;border-top:1px solid var(--border);font-size:11px;color:var(--muted);display:flex;flex-direction:column;gap:4px;">
+        <div style="word-break:break-all;"><strong>Dir:</strong> <code>{{.Details.Session.Cwd}}</code></div>
+        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:6px;">
+          <div style="word-break:break-all;"><strong>SQLite:</strong> <code>{{.Details.SessionDBPath}}</code></div>
+          <button type="button" class="icon-btn" style="padding:1px 6px;font-size:10.5px;flex-shrink:0;" id="copy-db-btn" onclick="copyTextValue({{json .Details.SessionDBPath}}, 'copy-db-btn')">Copy</button>
+        </div>
       </div>
       <div id="action-error-banner" class="toast-banner"></div>
     </div>
@@ -1729,6 +1733,16 @@
     window.togglePin = (pinned) => patchMeta({ pinned });
     window.toggleUnread = (unread) => patchMeta({ unread });
 
+    window.copyTextValue = async function(val, btnId) {
+      try { await navigator.clipboard.writeText(val); } catch (_) {}
+      const btn = document.getElementById(btnId);
+      if (btn) {
+        const orig = btn.textContent;
+        btn.textContent = '✓';
+        setTimeout(() => btn.textContent = orig, 1200);
+      }
+    };
+
     window.copySessionID = async function(id) {
       try { await navigator.clipboard.writeText(id); } catch (_) {}
       const btn = document.getElementById('copy-id-btn');
@@ -1821,105 +1835,83 @@
       if (r.ok) window.location.reload();
     };
 
-    // Lightweight, dependency-free Markdown -> safe HTML renderer (tables, fenced code, headings, lists, inline formatting)
+    // Full GFM Markdown (marked.min.js) + DOMPurify + Currency-Safe KaTeX + Mermaid 11 pipeline!
     function escHtml(s) {
       return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
     }
-    function renderInlineMd(s) {
-      let out = escHtml(s);
-      out = out.replace(/`([^`]+)`/g, '<code>$1</code>');
-      out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-      out = out.replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, '$1<em>$2</em>');
-      out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+|\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener" style="color:var(--accent);">$1</a>');
-      return out;
+
+    if (window.marked) {
+      window.marked.setOptions({ gfm: true, breaks: true });
     }
+
+    function renderLatexExpr(expr, displayMode) {
+      if (window.katex && typeof window.katex.renderToString === 'function') {
+        try {
+          return window.katex.renderToString(expr.trim(), { displayMode, throwOnError: false });
+        } catch (_) {}
+      }
+      return displayMode ? `<pre><code>${escHtml(expr)}</code></pre>` : `<code>${escHtml(expr)}</code>`;
+    }
+
     function renderMarkdown(raw) {
       if (!raw) return '';
-      const lines = String(raw).replace(/\r\n/g, '\n').split('\n');
-      let html = '';
-      let inCode = false, codeBuf = [];
-      let inUL = false, inOL = false;
-      let tableBuf = [];
+      let src = String(raw);
 
-      const flushLists = () => {
-        if (inUL) { html += '</ul>'; inUL = false; }
-        if (inOL) { html += '</ol>'; inOL = false; }
-      };
-      const flushTable = () => {
-        if (tableBuf.length === 0) return;
-        if (tableBuf.length >= 2 && /^\s*\|?[\s:-]+\|/.test(tableBuf[1])) {
-          const splitRow = (r) => r.trim().replace(/^\||\|$/g, '').split('|').map(c => c.trim());
-          const headers = splitRow(tableBuf[0]);
-          html += '<table><thead><tr>' + headers.map(h => '<th>' + renderInlineMd(h) + '</th>').join('') + '</tr></thead><tbody>';
-          for (let i = 2; i < tableBuf.length; i++) {
-            const cells = splitRow(tableBuf[i]);
-            html += '<tr>' + cells.map(c => '<td>' + renderInlineMd(c) + '</td>').join('') + '</tr>';
-          }
-          html += '</tbody></table>';
-        } else {
-          tableBuf.forEach(r => { html += '<p>' + renderInlineMd(r) + '</p>'; });
-        }
-        tableBuf = [];
+      // 1. Temporarily shield fenced code blocks & inline `code` spans so math extraction never touches code!
+      const codeHolders = [];
+      src = src.replace(/```[\s\S]*?```|`[^`\n]+`/g, (m) => {
+        const idx = codeHolders.push(m) - 1;
+        return `\x00TAWLCODE${idx}\x00`;
+      });
+
+      // 2. Extract genuine LaTeX blocks BEFORE Markdown runs (protects _subscripts_ & *operators*, and NEVER touches $13,731.25 currency!)
+      const mathHolders = [];
+      const stashMath = (expr, display) => {
+        const idx = mathHolders.push(renderLatexExpr(expr, display)) - 1;
+        return `@@TAWLMATH${idx}@@`;
       };
 
-      for (let i = 0; i < lines.length; i++) {
-        const line = lines[i];
-        if (line.trim().startsWith('```')) {
-          flushLists(); flushTable();
-          if (!inCode) { inCode = true; codeBuf = []; }
-          else { html += '<pre><code>' + escHtml(codeBuf.join('\n')) + '</code></pre>'; inCode = false; }
-          continue;
+      // Display math: $$...$$ and \[...\]
+      src = src.replace(/\$\$([\s\S]+?)\$\$/g, (_, expr) => stashMath(expr, true));
+      src = src.replace(/\\\[([\s\S]+?)\\\]/g, (_, expr) => stashMath(expr, true));
+      // Explicit inline math: \(...\)
+      src = src.replace(/\\\(([^\n]+?)\\\)/g, (_, expr) => stashMath(expr, false));
+      // Single-dollar inline math $...$:
+      // Strict currency guard rejects "$13,731.25 ... $4,237.18" because:
+      //  - closing $ cannot be followed by a digit/letter (which happens whenever a 2nd "$4,237" appears later!)
+      //  - inner cannot start with currency digits followed by space/punctuation/markdown ("13,731.25** ...")
+      //  - inner cannot contain "**" markdown bold markers or span newlines
+      src = src.replace(/(^|[^\\$A-Za-z0-9])\$([^\s$][^$\n]{0,160}?[^\s$]|\S)\$(?![0-9A-Za-z])/g, (full, pre, inner) => {
+        if (inner.includes('**') || /^\d[\d,.]*(\s|[a-zA-Z).,;:!?*%]|$)/.test(inner)) {
+          return full; // Currency amount — keep untouched!
         }
-        if (inCode) { codeBuf.push(line); continue; }
+        return pre + stashMath(inner, false);
+      });
 
-        if (line.trim().startsWith('|') && line.trim().endsWith('|')) {
-          flushLists();
-          tableBuf.push(line);
-          continue;
-        } else {
-          flushTable();
-        }
+      // 3. Restore code blocks before Marked parses GFM tables, nested lists, bold+code, links, and ```mermaid``` blocks
+      src = src.replace(/\x00TAWLCODE(\d+)\x00/g, (_, i) => codeHolders[Number(i)]);
 
-        const trimmed = line.trim();
-        if (!trimmed) { flushLists(); continue; }
-        if (/^---+$/.test(trimmed)) { flushLists(); html += '<hr style="border:none;border-top:1px solid var(--border);margin:10px 0;"/>'; continue; }
-        const hMatch = trimmed.match(/^(#{1,4})\s+(.*)$/);
-        if (hMatch) {
-          flushLists();
-          const lvl = hMatch[1].length;
-          html += `<h${lvl}>${renderInlineMd(hMatch[2])}</h${lvl}>`;
-          continue;
-        }
-        if (trimmed.startsWith('> ')) {
-          flushLists();
-          html += '<blockquote>' + renderInlineMd(trimmed.slice(2)) + '</blockquote>';
-          continue;
-        }
-        const ulMatch = line.match(/^\s*[-*]\s+(.*)$/);
-        if (ulMatch) {
-          if (inOL) { html += '</ol>'; inOL = false; }
-          if (!inUL) { html += '<ul>'; inUL = true; }
-          html += '<li>' + renderInlineMd(ulMatch[1]) + '</li>';
-          continue;
-        }
-        const olMatch = line.match(/^\s*\d+\.\s+(.*)$/);
-        if (olMatch) {
-          if (inUL) { html += '</ul>'; inUL = false; }
-          if (!inOL) { html += '<ol>'; inOL = true; }
-          html += '<li>' + renderInlineMd(olMatch[1]) + '</li>';
-          continue;
-        }
-        flushLists();
-        html += '<p>' + renderInlineMd(line) + '</p>';
+      let html = window.marked ? window.marked.parse(src) : `<p>${escHtml(src)}</p>`;
+      if (window.DOMPurify) {
+        html = window.DOMPurify.sanitize(html, { ADD_ATTR: ['target', 'rel'] });
       }
-      if (inCode) html += '<pre><code>' + escHtml(codeBuf.join('\n')) + '</code></pre>';
-      flushLists(); flushTable();
+
+      // 4. Substitute pre-rendered KaTeX HTML back into place
+      html = html.replace(/@@TAWLMATH(\d+)@@/g, (_, i) => mathHolders[Number(i)] || '');
       return html;
     }
 
     document.querySelectorAll('.js-md').forEach(el => {
-      el.innerHTML = renderMarkdown(el.dataset.rawMd || el.textContent);
+      const srcScript = el.querySelector('script.md-src');
+      let raw = '';
+      if (srcScript) {
+        try { raw = JSON.parse(srcScript.textContent); } catch (_) { raw = srcScript.textContent; }
+      } else {
+        raw = el.dataset.rawMd || el.textContent;
+      }
+      el.innerHTML = renderMarkdown(raw);
     });
+    if (window.tawlRenderMermaid) window.tawlRenderMermaid(document.body);
 
     function toolIconJS(name) {
       switch (name) {
@@ -2129,6 +2121,9 @@
         setLiveStatus('Writing response...');
         liveMdRaw += ev.text || '';
         liveText.innerHTML = renderMarkdown(liveMdRaw);
+        if (liveMdRaw.includes('```mermaid') && window.tawlRenderMermaid) {
+          window.tawlRenderMermaid(liveText);
+        }
         pane.scrollTop = pane.scrollHeight;
       } else if (ev.type === 'tool_start') {
         window.tawlSessionRunning = true;

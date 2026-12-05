@@ -22,7 +22,7 @@ import (
 	"github.com/tchoi2/tawl/internal/templates"
 )
 
-//go:embed templates/*.html
+//go:embed templates/*.html static/*
 var templateFS embed.FS
 
 type Server struct {
@@ -85,6 +85,7 @@ func NewServer(cfg config.Config, mgr *sessionmanager.Manager, apiSrv *api.Serve
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
+	mux.Handle("GET /static/", http.FileServerFS(templateFS))
 	mux.Handle("/v1/", s.apiSrv.Handler())
 	mux.HandleFunc("GET /{$}", s.handleIndex)
 	mux.HandleFunc("GET /ui/status", s.handleStatusPartial)

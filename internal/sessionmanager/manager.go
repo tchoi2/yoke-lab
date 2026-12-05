@@ -90,6 +90,7 @@ type ManagerStatus struct {
 
 type FullSessionDetails struct {
 	Session          store.SessionIndexRow     `json:"session"`
+	SessionDBPath    string                    `json:"session_db_path"`
 	Config           store.SessionConfig       `json:"config"`
 	Derived          store.DerivedSessionState `json:"derived"`
 	Usage            store.SessionUsage        `json:"usage"`
@@ -1073,6 +1074,7 @@ func (m *Manager) InspectSessionFull(sessionID string, tail int) (FullSessionDet
 
 	return FullSessionDetails{
 		Session:          row,
+		SessionDBPath:    m.cfg.SessionDBPath(sessionID),
 		Config:           sc,
 		Derived:          derived,
 		Usage:            usage,
