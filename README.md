@@ -1,34 +1,81 @@
-# TAWL — Agentic Workflow Loop
+# TAWL — Terminal Agentic Workflow Loop
 
-**TAWL** is a single-binary **Go** agentic workflow runtime, inline scrollback-preserving TUI, and multi-session control plane ("harness of harnesses").
+**TAWL** is a single-binary **Go** (`CGO_ENABLED=0`) agentic runtime, Claude-style Web UI, inline scrollback-preserving TUI, and multi-session control plane ("harness of harnesses").
 
-* **Single Static Binary (`CGO_ENABLED=0`)**: Typing `tawl` automatically installs & starts the persistent `systemd --user` control plane (`tawl.service`), serves the live Web UI, seeds the default `chief-of-staff` (`cos`) bot & schedules, and opens the **Daemon-Synced Inline TUI** sharing 100% of sessions and live SSE streams with the Web UI.
-* **Durable Per-Session SQLite State Machine**: One WAL-mode SQLite database per session (`modernc.org/sqlite`) with singleton lease locking, atomic step checkpoints, and **passive crash recovery** (side-effecting tools never silently replay after a crash or restart).
-* **Zero-Build Server-Rendered Web UI**: Go `html/template` + HTMX + SSE + KaTeX + Mermaid, safe over localhost, LAN, and WireGuard via `CrossOriginProtection`, private-subnet guards, and DNS-rebinding `Host` allowlisting.
-* **Discipline-First Context Management**: 5 leaf core tools (`read`, `write`, `edit`, `bash`, `view_image`), `32 KB / 2,048-line` bounded outputs, `CLI + SKILL.md` lazy skills (zero upfront MCP schema bloat), isolated `git worktree` coding workers (`<= 2 KB` completion notices), zero-token shell gates (`check.sh`), and throwaway LLM heartbeats (`HEARTBEAT_OK`).
+- **Zero-Ceremony Daemon + Synced TUI/Web**: Typing `tawl` auto-installs and starts `systemd --user` `tawl.service`, serves the Light/Dark Web UI, materializes `~/tawl/templates/chief-of-staff`, and attaches an inline TUI synced in real time with the Web UI over SSE + `api.sock`.
+- **SQLite-Enforced 3-Tier Append-Only State Machine**: 1 WAL SQLite DB per session (`modernc.org/sqlite`) with `BEFORE DELETE` triggers, `submissions` $\to$ `runs` $\to$ `steps`, derived `settled` archive guards, and passive crash recovery (side-effecting tools never silently replay).
+- **Multi-Provider Router**: Native SSE clients for **Google Gemini** (`minimal..xhigh` thinking), **Anthropic Claude**, **OpenAI**, and **Local `vLLM` / `llama-swap`**, plus custom `[[providers]]` and `[[models]]` in `config.toml`.
+- **Plain-Directory Bot Templates**: Templates live in `~/tawl/templates/<name>`. Creating a bot (`+ Add bot` in Web UI, `/add-bot` in TUI, or `tawl bots create`) copies the template into `~/tawl/bots/<slug>`, runs `git init` + initial commit, pins the session with `.tawl/session.json` schedules, and dispatches `first_message`.
 
 ## Quick Start
 
 ```bash
-# 1. Start systemd control plane + Web UI + open synced TUI
-GEMINI_API_KEY=... tawl
+# 1. Build & install single static binary
+CGO_ENABLED=0 go build -o ~/.local/bin/tawl ./cmd/tawl
 
-# 2. Inside TUI (100% synced in real time with Web UI):
-#    /sessions (/ls)       List & refresh all Web UI / daemon sessions
-#    /switch <id|#> (/s)   Switch active session by ID or [number]
-#    /new [title]          Create a new session (appears immediately in Web UI)
-#    /worktree [title]     Create an isolated git-worktree coding session
-#    /bot                  Switch to Chief-of-Staff (cos) bot
-#    /steer <msg> (!<msg>) Inject mid-turn steer before next model step
-#    /park <msg>           Park a 0-token note for next run
-#    /web                  Print Web UI deep-link URL
+# 2. Start systemd daemon + Web UI + synced TUI
+tawl
 
-# 3. Print Web UI URLs or inspect from CLI
+# 3. Configure cloud API keys (or click "🔑 Add API Keys" in the Web UI)
+#    Keys are verified (0 tokens) and saved to ~/.config/tawl/env (0600)
+tawl setup
 tawl web
-tawl sessions list
-tawl -session cos -prompt "Park note for morning review" --message
 ```
 
-## Documentation
+## Filesystem Layout
 
-* **[Architecture & Design Specification (`DESIGN.md`)](DESIGN.md)** — Full system architecture, Mermaid diagrams, SQLite schema, passive crash recovery state machine, scheduling & admission control, compaction, and bot templates.
+| Path | Purpose |
+| :--- | :--- |
+| `~/.config/tawl/config.toml` | Server limits, compaction defaults (`900k` sessions/subagents), custom `[[providers]]` & `[[models]]` |
+| `~/.config/tawl/env` | `0600` secret file (`GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `LOCAL_API_KEY`) |
+| `~/.local/share/tawl/` | `daemon.db` (session index, schedules, usage) + `sessions/<id>/session.db` + `worktrees/<id>/` |
+| `~/tawl/templates/<name>/` | Plain-directory bot templates (`chief-of-staff` materialized on boot; edit to override or add sibling dirs) |
+| `~/tawl/bots/<slug>/` | Git-initialized bot workspaces (`MEMORY.md`, `HEARTBEAT.md`, `check.sh`, `.tawl/session.json`, `.tawl/SYSTEM.md`) |
+
+## CLI & Synced TUI Reference
+
+```bash
+# Bots & Templates
+tawl bots templates                                         # List templates in ~/tawl/templates/<name>
+tawl bots create --id ops-cos --template chief-of-staff     # Copy to ~/tawl/bots/ops-cos, git init + commit, send first_message
+
+# Sessions & Orchestration
+tawl sessions ls [--all]                                    # List active (or archived) sessions
+tawl create --title "Auth refactor" --worktree              # Ad-hoc / isolated git-worktree session (900k compact)
+tawl sessions send <id> "Use stdlib net/http" --steer       # Delivery modes: --follow-up (default) | --steer | --message (park)
+tawl sessions inspect <id> --tail 10                        # Inspect state, limits, inbox & recent messages
+tawl sessions resume <id> | cancel <id> | archive <id>      # Archive requires settled state (0 open runs/steps/submissions)
+
+# Models, Providers & Headless Modes
+tawl models                                                 # Catalog models, context windows & readiness
+tawl providers                                              # Provider health & base URLs
+tawl -prompt "Summarize git diff" [-output-schema s.json]   # One-shot headless batch mode
+tawl acp                                                    # Agent Client Protocol JSON-RPC 2.0 server over stdio
+```
+
+Inside `tawl` (Synced TUI): `/sessions` (`/ls`), `/switch <id|#>`, `/new [title]`, `/add-bot [slug] [tmpl]`, `/worktree [title]`, `/bot`, `/model <id> [effort]`, `/steer [msg]`, `/park <msg>`, `/details`, `/resume`, `/compact`, `/archive`, `/keys`, `/web`, `/exit`.
+
+## Custom Providers & Bot Templates
+
+Add any OpenAI- or Anthropic-compatible endpoint to `~/.config/tawl/config.toml`:
+
+```toml
+[[providers]]
+name = "openrouter"
+kind = "openai" # "openai" | "anthropic" | "gemini"
+base_url = "https://openrouter.ai/api/v1"
+api_key_env = "OPENROUTER_API_KEY"
+
+[[models]]
+id = "openrouter/deepseek/deepseek-r1"
+provider = "openrouter"
+label = "DeepSeek R1"
+context_window = 163840
+efforts = ["medium", "high"]
+```
+
+Create a new bot template by adding `~/tawl/templates/<my-bot>/.tawl/session.json` alongside `.tawl/SYSTEM.md` and `MEMORY.md` — it immediately appears in **`+ Add bot`** and `tawl bots templates`.
+
+## Architecture
+
+See **[DESIGN.md](DESIGN.md)** for the full architecture specification, Mermaid state/sequence diagrams, append-only SQLite invariants, admission control semaphores, and Chief-of-Staff protocol.
