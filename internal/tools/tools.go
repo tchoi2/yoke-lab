@@ -31,6 +31,7 @@ type SessionController interface {
 	ListSessionsSummary(ctx context.Context, includeArchived bool) (string, error)
 	InspectSessionSummary(ctx context.Context, sessionID string, tailMessages int) (string, error)
 	CancelSessionRun(ctx context.Context, sessionID string) error
+	ArchiveTargetSession(ctx context.Context, sessionID string) error
 }
 
 // ExecOutput captures the result of a single tool call.
@@ -124,6 +125,26 @@ func (r *Registry) Specs() []provider.ToolSpec {
 			})
 		}
 
+		if r.Sessions != nil {
+			specs = append(specs,
+				provider.ToolSpec{
+					Name:        "session_list",
+					Description: "List active (and optionally archived) sessions managed by TAWL.",
+					Parameters:  json.RawMessage(`{"type":"object","properties":{"include_archived":{"type":"boolean"}}}`),
+				},
+				provider.ToolSpec{
+					Name:        "session_read",
+					Description: "Read status and recent messages/logs of another session (<=16KB).",
+					Parameters:  json.RawMessage(`{"type":"object","properties":{"session_id":{"type":"string"},"tail_messages":{"type":"integer"}},"required":["session_id"]}`),
+				},
+				provider.ToolSpec{
+					Name:        "session_inspect",
+					Description: "Inspect status and recent messages of another session (<=16KB).",
+					Parameters:  json.RawMessage(`{"type":"object","properties":{"session_id":{"type":"string"},"tail_messages":{"type":"integer"}},"required":["session_id"]}`),
+				},
+			)
+		}
+
 		if r.Sessions != nil && !r.ReadOnly {
 			specs = append(specs,
 				provider.ToolSpec{
@@ -137,18 +158,28 @@ func (r *Registry) Specs() []provider.ToolSpec {
 					Parameters:  json.RawMessage(`{"type":"object","properties":{"session_id":{"type":"string"},"message":{"type":"string"},"mode":{"type":"string","enum":["follow_up","steer","park"]}},"required":["session_id","message"]}`),
 				},
 				provider.ToolSpec{
-					Name:        "session_list",
-					Description: "List active (and optionally archived) sessions managed by TAWL.",
-					Parameters:  json.RawMessage(`{"type":"object","properties":{"include_archived":{"type":"boolean"}}}`),
+					Name:        "session_message",
+					Description: "Deliver a non-starting note (park) or mid-turn steer (steer=true) to another session without starting an extra idle turn.",
+					Parameters:  json.RawMessage(`{"type":"object","properties":{"session_id":{"type":"string"},"message":{"type":"string"},"steer":{"type":"boolean","description":"If true, interrupt/steer active run; default false (park)"}},"required":["session_id","message"]}`),
 				},
 				provider.ToolSpec{
-					Name:        "session_inspect",
-					Description: "Inspect status and recent messages of another session (<=16KB).",
-					Parameters:  json.RawMessage(`{"type":"object","properties":{"session_id":{"type":"string"},"tail_messages":{"type":"integer"}},"required":["session_id"]}`),
+					Name:        "session_followup",
+					Description: "Queue a follow-up request on another session that wakes/starts a new turn.",
+					Parameters:  json.RawMessage(`{"type":"object","properties":{"session_id":{"type":"string"},"message":{"type":"string"}},"required":["session_id","message"]}`),
+				},
+				provider.ToolSpec{
+					Name:        "session_stop",
+					Description: "Stop/cancel the active run of a session.",
+					Parameters:  json.RawMessage(`{"type":"object","properties":{"session_id":{"type":"string"}},"required":["session_id"]}`),
 				},
 				provider.ToolSpec{
 					Name:        "session_cancel",
 					Description: "Cancel the active run of a session.",
+					Parameters:  json.RawMessage(`{"type":"object","properties":{"session_id":{"type":"string"}},"required":["session_id"]}`),
+				},
+				provider.ToolSpec{
+					Name:        "session_archive",
+					Description: "Archive a settled worker session (refuses if any run/step/submission is still active or paused).",
 					Parameters:  json.RawMessage(`{"type":"object","properties":{"session_id":{"type":"string"}},"required":["session_id"]}`),
 				},
 			)
@@ -462,6 +493,9 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 		}, nil
 
 	case "session_send":
+		if r.ReadOnly {
+			return ExecOutput{}, errors.New("session_send is disabled in read-only mode")
+		}
 		if r.Sessions == nil {
 			return ExecOutput{}, errors.New("session_send requires an active TAWL server")
 		}
@@ -484,6 +518,49 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 		}
 		return ExecOutput{OutputText: fmt.Sprintf("Delivered (%s) message to session %s", mode, args.SessionID)}, nil
 
+	case "session_message":
+		if r.ReadOnly {
+			return ExecOutput{}, errors.New("session_message is disabled in read-only mode")
+		}
+		if r.Sessions == nil {
+			return ExecOutput{}, errors.New("session_message requires an active TAWL server")
+		}
+		var args struct {
+			SessionID string `json:"session_id"`
+			Message   string `json:"message"`
+			Steer     bool   `json:"steer"`
+		}
+		if err := json.Unmarshal(rawArgs, &args); err != nil || args.SessionID == "" || args.Message == "" {
+			return ExecOutput{}, errors.New("session_message requires 'session_id' and 'message'")
+		}
+		mode := store.DeliveryPark
+		if args.Steer {
+			mode = store.DeliverySteer
+		}
+		if err := r.Sessions.SendToSession(ctx, args.SessionID, args.Message, mode); err != nil {
+			return ExecOutput{}, err
+		}
+		return ExecOutput{OutputText: fmt.Sprintf("Delivered (%s) message to session %s", mode, args.SessionID)}, nil
+
+	case "session_followup":
+		if r.ReadOnly {
+			return ExecOutput{}, errors.New("session_followup is disabled in read-only mode")
+		}
+		if r.Sessions == nil {
+			return ExecOutput{}, errors.New("session_followup requires an active TAWL server")
+		}
+		var args struct {
+			SessionID string `json:"session_id"`
+			Message   string `json:"message"`
+		}
+		if err := json.Unmarshal(rawArgs, &args); err != nil || args.SessionID == "" || args.Message == "" {
+			return ExecOutput{}, errors.New("session_followup requires 'session_id' and 'message'")
+		}
+		if err := r.Sessions.SendToSession(ctx, args.SessionID, args.Message, store.DeliveryFollowUp); err != nil {
+			return ExecOutput{}, err
+		}
+		return ExecOutput{OutputText: fmt.Sprintf("Queued follow_up request on session %s", args.SessionID)}, nil
+
 	case "session_list":
 		if r.Sessions == nil {
 			return ExecOutput{}, errors.New("session_list requires an active TAWL server")
@@ -498,16 +575,16 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 		}
 		return ExecOutput{OutputText: txt}, nil
 
-	case "session_inspect":
+	case "session_inspect", "session_read":
 		if r.Sessions == nil {
-			return ExecOutput{}, errors.New("session_inspect requires an active TAWL server")
+			return ExecOutput{}, fmt.Errorf("%s requires an active TAWL server", name)
 		}
 		var args struct {
 			SessionID    string `json:"session_id"`
 			TailMessages int    `json:"tail_messages"`
 		}
 		if err := json.Unmarshal(rawArgs, &args); err != nil || args.SessionID == "" {
-			return ExecOutput{}, errors.New("session_inspect requires 'session_id'")
+			return ExecOutput{}, fmt.Errorf("%s requires 'session_id'", name)
 		}
 		if args.TailMessages <= 0 {
 			args.TailMessages = 5
@@ -524,20 +601,41 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 		}
 		return ExecOutput{OutputText: txt}, nil
 
-	case "session_cancel":
+	case "session_cancel", "session_stop":
+		if r.ReadOnly {
+			return ExecOutput{}, fmt.Errorf("%s is disabled in read-only mode", name)
+		}
 		if r.Sessions == nil {
-			return ExecOutput{}, errors.New("session_cancel requires an active TAWL server")
+			return ExecOutput{}, fmt.Errorf("%s requires an active TAWL server", name)
 		}
 		var args struct {
 			SessionID string `json:"session_id"`
 		}
 		if err := json.Unmarshal(rawArgs, &args); err != nil || args.SessionID == "" {
-			return ExecOutput{}, errors.New("session_cancel requires 'session_id'")
+			return ExecOutput{}, fmt.Errorf("%s requires 'session_id'", name)
 		}
 		if err := r.Sessions.CancelSessionRun(ctx, args.SessionID); err != nil {
 			return ExecOutput{}, err
 		}
-		return ExecOutput{OutputText: fmt.Sprintf("Cancelled active run on session %s", args.SessionID)}, nil
+		return ExecOutput{OutputText: fmt.Sprintf("Stopped active run on session %s", args.SessionID)}, nil
+
+	case "session_archive":
+		if r.ReadOnly {
+			return ExecOutput{}, errors.New("session_archive is disabled in read-only mode")
+		}
+		if r.Sessions == nil {
+			return ExecOutput{}, errors.New("session_archive requires an active TAWL server")
+		}
+		var args struct {
+			SessionID string `json:"session_id"`
+		}
+		if err := json.Unmarshal(rawArgs, &args); err != nil || args.SessionID == "" {
+			return ExecOutput{}, errors.New("session_archive requires 'session_id'")
+		}
+		if err := r.Sessions.ArchiveTargetSession(ctx, args.SessionID); err != nil {
+			return ExecOutput{}, err
+		}
+		return ExecOutput{OutputText: fmt.Sprintf("Archived settled session %s", args.SessionID)}, nil
 
 	default:
 		return ExecOutput{}, fmt.Errorf("unknown tool %q", name)
@@ -557,6 +655,9 @@ func (r *Registry) runBashBounded(ctx context.Context, callID, command, cwd stri
 
 	cmd := exec.Command("bash", "-c", command)
 	cmd.Dir = cwd
+	if r.SessionID != "" {
+		cmd.Env = append(os.Environ(), "TAWL_SESSION_ID="+r.SessionID, "AWL_SESSION_ID="+r.SessionID)
+	}
 	cmd.Stdout = pw
 	cmd.Stderr = pw
 	configureProcessGroup(cmd)

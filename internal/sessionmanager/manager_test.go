@@ -36,6 +36,7 @@ func (m *mockProvider) GenerateStream(ctx context.Context, req provider.Generate
 
 func TestWorktreeWorkerNoticeHeartbeatAndNoDeadlock(t *testing.T) {
 	tmp := t.TempDir()
+	t.Setenv("TAWL_HOME", tmp)
 	cfg := config.Default()
 	cfg.DataDir = filepath.Join(tmp, "data")
 	cfg.ToolLimit = 1 // Deliberately 1 to prove spawn_agent does NOT deadlock leaf tool_limit!

@@ -765,7 +765,7 @@ func RunSyncedTUI(ctx context.Context, cli *api.Client, opts SyncedTUIOptions) e
 			return nil
 
 		case line == "/help":
-			_, _ = fmt.Fprintf(out, "%sCommands:\n  /keys [prov key]        Interactive API key setup wizard (or `/keys gemini AIza...`)\n  /sessions (/ls)         List Pinned, Needs Attention, Running & Recent sessions\n  /switch <id|#> (/s)     Switch active session by ID or [number]\n  /new [title]            Create new session synced with Web UI\n  /worktree [title]       Create git-worktree isolated session\n  /bot                    Switch to Chief-of-Staff (cos) bot\n  /model <id> [effort]    Change model & effort (e.g. /model gemini-4-neon xhigh)\n  /effort <lvl>           Change effort (minimal|low|medium|high|xhigh)\n  /details (/inbox)       Show session Usage, Inbox, Limits & Effective Compaction\n  /rename <title>         Rename current session\n  /pin | /unpin | /unread Pin, unpin, or mark session unread\n  /resume                 Resume a paused session\n  /steer [msg]            Promote queued message to steer (or send mid-turn steer)\n  /park <msg>             Park 0-token note for next run\n  /cancel                 Stop active run / settle paused session\n  /compact                Run 2-stage MEMORY.md flush + compaction\n  /archive                Archive current settled session\n  /web                    Print Web UI URL for current session\n  /status                 Show daemon semaphores & daily spend\n  /exit                   Close TUI (daemon & Web UI stay running)%s\n\n", ansiDim, ansiReset)
+			_, _ = fmt.Fprintf(out, "%sCommands:\n  /keys [prov key]        Interactive API key setup wizard (or `/keys gemini AIza...`)\n  /sessions (/ls)         List Pinned, Needs Attention, Running & Recent sessions\n  /switch <id|#> (/s)     Switch active session by ID or [number]\n  /new [title]            Create new session synced with Web UI (900k compact)\n  /add-bot [slug] [tmpl]  Create new bot in ~/tawl/bots/<slug> (git init + first message)\n  /worktree [title]       Create git-worktree isolated session\n  /bot                    Switch to Chief-of-Staff (cos) bot\n  /model <id> [effort]    Change model & effort (e.g. /model gemini-4-neon xhigh)\n  /effort <lvl>           Change effort (minimal|low|medium|high|xhigh)\n  /details (/inbox)       Show session Usage, Inbox, Limits & Effective Compaction\n  /rename <title>         Rename current session\n  /pin | /unpin | /unread Pin, unpin, or mark session unread\n  /resume                 Resume a paused session\n  /steer [msg]            Promote queued message to steer (or send mid-turn steer)\n  /park <msg>             Park 0-token note for next run\n  /cancel                 Stop active run / settle paused session\n  /compact                Run 2-stage MEMORY.md flush + compaction\n  /archive                Archive current settled session\n  /web                    Print Web UI URL for current session\n  /status                 Show daemon semaphores & daily spend\n  /exit                   Close TUI (daemon & Web UI stay running)%s\n\n", ansiDim, ansiReset)
 			continue
 
 		case line == "/keys" || line == "/setup" || line == "/auth":
@@ -932,6 +932,32 @@ func RunSyncedTUI(ctx context.Context, cli *api.Client, opts SyncedTUIOptions) e
 				vp.PrintCommittedLine(fmt.Sprintf("%sWorktree create failed: %v%s", ansiRed, cerr, ansiReset))
 				continue
 			}
+			sessions, _ = cli.ListSessions(ctx, false)
+			_ = switchTo(meta.ID)
+			continue
+
+		case line == "/add-bot" || strings.HasPrefix(line, "/add-bot "):
+			parts := strings.Fields(strings.TrimPrefix(line, "/add-bot"))
+			slug := ""
+			tmpl := "chief-of-staff"
+			if len(parts) >= 1 {
+				slug = parts[0]
+			}
+			if len(parts) >= 2 {
+				tmpl = parts[1]
+			}
+			meta, cerr := cli.CreateSession(ctx, sessionmanager.CreateSessionReq{
+				ID:               slug,
+				Kind:             store.KindBot,
+				Template:         tmpl,
+				Model:            opts.Model,
+				SendFirstMessage: true,
+			})
+			if cerr != nil {
+				vp.PrintCommittedLine(fmt.Sprintf("%sCreate bot failed: %v%s", ansiRed, cerr, ansiReset))
+				continue
+			}
+			vp.PrintCommittedLine(fmt.Sprintf("%s✓ Provisioned bot %s in %s (git init + initial commit + first message)%s", ansiGreen, meta.ID, meta.Cwd, ansiReset))
 			sessions, _ = cli.ListSessions(ctx, false)
 			_ = switchTo(meta.ID)
 			continue

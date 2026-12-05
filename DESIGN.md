@@ -603,3 +603,12 @@ context_window = 163840
 efforts = ["medium", "high"]
 default_effort = "high"
 ```
+
+### 9.4 Plain-Directory Bot Templates & `New Bot` Provisioning (`v0.6`)
+* **Plain-Directory Templates (`$HOME/tawl/templates/<name>`)**:
+  * Built-in `chief-of-staff` is materialized automatically to `$HOME/tawl/templates/chief-of-staff`. Editing files in `$HOME/tawl/templates/<name>` overrides the built-in template, and adding new sibling directories registers new bot templates immediately in the Web UI (`+ Add bot`), TUI (`/add-bot`), and CLI (`tawl bots templates`).
+* **`New Bot` Provisioning (`$HOME/tawl/bots/<slug>`)**:
+  * Recursively copies `$HOME/tawl/templates/<name>` into `$HOME/tawl/bots/<slug>`, initializes a clean Git repository (`git init -b main` + initial commit), creates a **pinned** session applying `.tawl/session.json` (`reload_prompt: true`, `memory_files: ["MEMORY.md"]`, `compact_tokens: 500000`, `compaction_mode: "harness"`, `15m check` + `2h heartbeat`), and immediately dispatches `first_message` (`"Read MEMORY.md Introduce yourself briefly and ask me for the missing facts."`).
+* **Split Compaction Thresholds**:
+  * Chief-of-Staff bots use `500k` (`500,000` tokens, `harness` mode) per `.tawl/session.json`, whereas ad-hoc sessions, worker sessions, and in-session `spawn_agent` subagents default to `900k` (`900,000` tokens / `90%`, configurable via `compact_tokens` and `subagent_compact_tokens`).
+

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 
@@ -81,6 +82,9 @@ func TestGeminiStreamRetryAndThoughtSignature(t *testing.T) {
 }
 
 func TestOpenAIVLLMRoutingAndDiscovery(t *testing.T) {
+	t.Setenv("TAWL_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("GOOGLE_API_KEY", "")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/models":

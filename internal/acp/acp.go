@@ -134,11 +134,10 @@ func (s *Server) closeAll() {
 
 func (s *Server) openOrLoad(id, cwd string) (*acpSession, error) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if existing, ok := s.sessions[id]; ok {
-		s.mu.Unlock()
 		return existing, nil
 	}
-	s.mu.Unlock()
 
 	if cwd == "" {
 		cwd = s.defaultCwd
@@ -176,9 +175,7 @@ func (s *Server) openOrLoad(id, cwd string) (*acpSession, error) {
 		})
 	}
 	as := &acpSession{id: meta.ID, st: st, eng: eng}
-	s.mu.Lock()
 	s.sessions[meta.ID] = as
-	s.mu.Unlock()
 	return as, nil
 }
 

@@ -5,9 +5,13 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/tchoi2/tawl/internal/api"
 	"github.com/tchoi2/tawl/internal/config"
@@ -25,6 +29,7 @@ func (noopProv) GenerateStream(context.Context, provider.GenerateRequest, provid
 
 func TestAPISocketAndWebSecurityGuards(t *testing.T) {
 	tmp := t.TempDir()
+	t.Setenv("TAWL_HOME", tmp)
 	cfg := config.Default()
 	cfg.DataDir = filepath.Join(tmp, "data")
 	cfg.SocketPath = filepath.Join(tmp, "api.sock")
@@ -86,8 +91,12 @@ func TestAPISocketAndWebSecurityGuards(t *testing.T) {
 
 	for _, want := range []string{
 		`data-theme="light"`,
+		`Add session`,
+		`Add bot`,
+		`Chief of staff, plans with you, tracks your work, starts worker sessions and tells you what needs you`,
 		`Gemini Neon 4 (1049k)`,
-		`Effective: 500k tokens (out of 1049k window)`,
+		`Effective: 900k tokens (out of 1049k window)`,
+		`Worker / Subagent default: 900k tokens (90%)`,
 		`Pinned`,
 		`Recent`,
 		`Answered Requests`,
@@ -98,6 +107,58 @@ func TestAPISocketAndWebSecurityGuards(t *testing.T) {
 		if !strings.Contains(html, want) {
 			t.Fatalf("expected Web UI HTML to contain %q", want)
 		}
+	}
+
+	// Verify Chief-of-Staff session uses 500k effective compaction!
+	cosResp, err := http.Get(ts.URL + "/?session=cos")
+	if err != nil || cosResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK on /?session=cos, got %v / %v", cosResp, err)
+	}
+	cosBytes, _ := io.ReadAll(cosResp.Body)
+	_ = cosResp.Body.Close()
+	if !strings.Contains(string(cosBytes), `Effective: 500k tokens (out of 1049k window)`) {
+		t.Fatalf("expected cos bot session to show Effective: 500k tokens (out of 1049k window)")
+	}
+
+	// Verify Web UI `New Bot` (+ Add bot) copies into bots/<slug>, runs git init + commit, pins, and sends first_message!
+	noRedirectClient := &http.Client{
+		CheckRedirect: func(req *http.Request, via []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	botForm := url.Values{
+		"is_bot":   {"1"},
+		"template": {"chief-of-staff"},
+		"title":    {"Ops Chief"},
+		"id":       {"ops-cos"},
+		"model":    {"gemini-4-neon"},
+		"effort":   {"high"},
+	}
+	botResp, err := noRedirectClient.PostForm(ts.URL+"/ui/sessions/create", botForm)
+	if err != nil || botResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("expected 303 redirect creating bot, got %v / %v", botResp, err)
+	}
+	_ = botResp.Body.Close()
+
+	botRepo := filepath.Join(tmp, "bots", "ops-cos")
+	if _, err := os.Stat(filepath.Join(botRepo, ".tawl", "session.json")); err != nil {
+		t.Fatalf("expected bots/ops-cos/.tawl/session.json: %v", err)
+	}
+	if gitOut, gerr := exec.Command("git", "-C", botRepo, "log", "-n", "1", "--oneline").CombinedOutput(); gerr != nil || !strings.Contains(string(gitOut), "initialize chief-of-staff") {
+		t.Fatalf("expected initial git commit in bots/ops-cos, got %v / %s", gerr, string(gitOut))
+	}
+
+	// Wait briefly for first_message turn ("Read MEMORY.md Introduce yourself briefly...") to complete on noopProv
+	deadline := time.Now().Add(2 * time.Second)
+	sawFirstMsg := false
+	for time.Now().Before(deadline) {
+		det, derr := mgr.InspectSessionFull("ops-cos", 10)
+		if derr == nil && det.Session.Pinned && det.Config.CompactTokens == 500_000 && len(det.Schedules) == 2 && len(det.Messages) >= 2 {
+			sawFirstMsg = true
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !sawFirstMsg {
+		t.Fatalf("expected ops-cos bot to be pinned with 500k compact, 2 schedules, and answered first_message")
 	}
 
 	// Evil DNS-rebound Host header MUST return 403!

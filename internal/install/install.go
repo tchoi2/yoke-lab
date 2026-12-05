@@ -13,6 +13,8 @@ import (
 	"github.com/tchoi2/tawl/internal/api"
 	"github.com/tchoi2/tawl/internal/config"
 	"github.com/tchoi2/tawl/internal/sessionmanager"
+	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/tawl/internal/templates"
 )
 
 type Options struct {
@@ -82,12 +84,13 @@ listen_addr = %q
 model = %q
 effort = %q
 
-# Prompt, Compaction & Lifecycle
+# Prompt, Compaction & Lifecycle (900k default for sessions/workers/subagents; CoS bot uses 500k)
 reload_prompt = true
 memory_file = "MEMORY.md"
 compact_mode = "harness"
 compact_percent = 90
-compact_tokens = 500000
+compact_tokens = 900000
+subagent_compact_tokens = 900000
 archive_after = "720h"
 
 # Server Capacity & Loop Breakers
@@ -144,6 +147,7 @@ func Install(opts Options) (string, error) {
 	if err := ensureConfigFile(cfg, config.DefaultConfigPath()); err != nil {
 		return "", err
 	}
+	_ = templates.EnsureBuiltinTemplatesOnDisk()
 	SyncEnvSecrets()
 
 	var unitPath string
@@ -195,6 +199,7 @@ func EnsureDaemonRunning(ctx context.Context, cfg config.Config) (DaemonBootInfo
 	SyncEnvSecrets()
 	_ = os.MkdirAll(cfg.SessionsDir(), 0o700)
 	_ = ensureConfigFile(cfg, config.DefaultConfigPath())
+	_ = templates.EnsureBuiltinTemplatesOnDisk()
 
 	home, _ := os.UserHomeDir()
 	userUnitPath := filepath.Join(home, ".config", "systemd", "user", "tawl.service")
@@ -311,11 +316,20 @@ func ensureSeedSession(ctx context.Context, cli *api.Client, cfg config.Config) 
 	if err != nil || len(list) > 0 {
 		return
 	}
-	cosDir := filepath.Join(cfg.DataDir, "workspaces", "cos")
+	sendFirst := false
+	if models, merr := cli.ListModels(cCtx); merr == nil {
+		for _, m := range models {
+			if m.Available {
+				sendFirst = true
+				break
+			}
+		}
+	}
 	_, _ = cli.CreateSession(cCtx, sessionmanager.CreateSessionReq{
-		ID:       "cos",
-		Title:    "Chief of Staff",
-		Template: "chief-of-staff",
-		Cwd:      cosDir,
+		ID:               "cos",
+		Title:            "Chief of Staff",
+		Kind:             store.KindBot,
+		Template:         "chief-of-staff",
+		SendFirstMessage: sendFirst,
 	})
 }

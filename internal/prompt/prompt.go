@@ -1,6 +1,7 @@
 package prompt
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -33,21 +34,33 @@ Operate directly using your built-in tools (read, write, edit, bash, view_image)
 - Keep bash commands focused; redirect huge outputs to files if needed.
 - If skills are listed below and one matches the task, read its SKILL.md first.`
 
+const MaxMemoryPromptBytes = 16 * 1024 // 16 KB prompt cap on MEMORY.md
+
+func capMemoryPrompt(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) <= MaxMemoryPromptBytes {
+		return s
+	}
+	return s[:MaxMemoryPromptBytes] + "\n...[MEMORY.md truncated at 16 KB prompt cap — prune older items to memory/YYYY-MM-DD.md]..."
+}
+
 // Assemble builds the immutable session prefix:
 // 1. .tawl/SYSTEM.md (overrides base prompt when present)
 // 2. Hierarchical AGENTS.md / CLAUDE.md walking up from cwd to filesystem root
 // 3. Compact lazy skill index (name, description, path ONLY)
-// 4. Baseline MEMORY.md snapshot (when memoryFile is configured and exists)
+// 4. Baseline MEMORY.md snapshot (when memoryFile is configured and exists, capped at 16 KB)
 func Assemble(cwd string, kind store.SessionKind, memoryFile string) Assembled {
 	var sections []string
 
 	sysOverride := filepath.Join(cwd, ".tawl", "SYSTEM.md")
 	if b, err := os.ReadFile(sysOverride); err == nil && strings.TrimSpace(string(b)) != "" {
 		sections = append(sections, strings.TrimSpace(string(b)))
+	} else if b2, err2 := os.ReadFile(filepath.Join(cwd, ".awl", "SYSTEM.md")); err2 == nil && strings.TrimSpace(string(b2)) != "" {
+		sections = append(sections, strings.TrimSpace(string(b2)))
 	} else {
 		base := defaultBasePrompt
 		if kind == store.KindWorker {
-			base += "\n\n[WORKER SESSION CONCISENESS RULE]\nYour parent session receives at most 2,000 bytes of your final reply. Keep your final message concise (< 1,500 chars): summarize status, branch/commit, files changed, verification results, and any blockers."
+			base += "\n\n[WORKER SESSION CONCISENESS RULE]\nYour parent session receives at most 2,000 bytes of your final reply. Begin your final answer with `done: ...`, `partial: ...`, or `blocked: ...` and keep it concise (< 1,500 chars)."
 		}
 		sections = append(sections, base)
 	}
@@ -71,19 +84,32 @@ func Assemble(cwd string, kind store.SessionKind, memoryFile string) Assembled {
 
 	var out Assembled
 	out.Skills = skills
-	if memoryFile != "" {
-		memPath := memoryFile
-		if !filepath.IsAbs(memPath) {
-			memPath = filepath.Join(cwd, memPath)
+	if strings.TrimSpace(memoryFile) != "" {
+		var combinedHashInput strings.Builder
+		for _, rawPart := range strings.Split(memoryFile, ",") {
+			mf := strings.TrimSpace(rawPart)
+			if mf == "" {
+				continue
+			}
+			memPath := mf
+			if !filepath.IsAbs(memPath) {
+				memPath = filepath.Join(cwd, memPath)
+			}
+			if out.MemoryFilePath == "" {
+				out.MemoryFilePath = memPath
+			}
+			if mb, err := os.ReadFile(memPath); err == nil && len(mb) > 0 {
+				combinedHashInput.Write(mb)
+				capped := capMemoryPrompt(string(mb))
+				out.MemoryContent = capped
+				sections = append(sections, fmt.Sprintf("<memory memory_file_path=%q>\n%s\n</memory>", mf, capped))
+			} else {
+				sections = append(sections, fmt.Sprintf("<memory memory_file_path=%q status=\"empty\" />", mf))
+			}
 		}
-		out.MemoryFilePath = memPath
-		if mb, err := os.ReadFile(memPath); err == nil && len(mb) > 0 {
-			sum := sha256.Sum256(mb)
+		if combinedHashInput.Len() > 0 {
+			sum := sha256.Sum256([]byte(combinedHashInput.String()))
 			out.MemorySHA256 = hex.EncodeToString(sum[:])
-			out.MemoryContent = string(mb)
-			sections = append(sections, fmt.Sprintf("<memory memory_file_path=%q>\n%s\n</memory>", memoryFile, strings.TrimSpace(out.MemoryContent)))
-		} else {
-			sections = append(sections, fmt.Sprintf("<memory memory_file_path=%q status=\"empty\" />", memoryFile))
 		}
 	}
 
@@ -91,27 +117,39 @@ func Assemble(cwd string, kind store.SessionKind, memoryFile string) Assembled {
 	return out
 }
 
-// MemoryTailDelta checks if memoryFile changed on disk relative to lastSeenSHA256.
-// Injecting changes at the tail preserves 100% of Gemini's prefix cache on prior conversation turns!
+// MemoryTailDelta checks if memoryFile(s) changed on disk relative to lastSeenSHA256.
+// Injecting changes at the tail preserves 100% of prefix cache on prior conversation turns!
 func MemoryTailDelta(cwd, memoryFile, lastSeenSHA256 string) (deltaBlock string, newSHA256 string) {
-	if memoryFile == "" {
+	if strings.TrimSpace(memoryFile) == "" {
 		return "", lastSeenSHA256
 	}
-	memPath := memoryFile
-	if !filepath.IsAbs(memPath) {
-		memPath = filepath.Join(cwd, memPath)
+	var combined bytes.Buffer
+	var blocks []string
+	for _, rawPart := range strings.Split(memoryFile, ",") {
+		mf := strings.TrimSpace(rawPart)
+		if mf == "" {
+			continue
+		}
+		memPath := mf
+		if !filepath.IsAbs(memPath) {
+			memPath = filepath.Join(cwd, memPath)
+		}
+		mb, err := os.ReadFile(memPath)
+		if err != nil {
+			continue
+		}
+		combined.Write(mb)
+		blocks = append(blocks, fmt.Sprintf("<memory_reloaded memory_file_path=%q>\n%s\n</memory_reloaded>", mf, capMemoryPrompt(string(mb))))
 	}
-	mb, err := os.ReadFile(memPath)
-	if err != nil {
+	if combined.Len() == 0 {
 		return "", lastSeenSHA256
 	}
-	sum := sha256.Sum256(mb)
+	sum := sha256.Sum256(combined.Bytes())
 	h := hex.EncodeToString(sum[:])
 	if h == lastSeenSHA256 {
 		return "", h
 	}
-	block := fmt.Sprintf("<memory_reloaded memory_file_path=%q>\n%s\n</memory_reloaded>\n\n", memoryFile, strings.TrimSpace(string(mb)))
-	return block, h
+	return strings.Join(blocks, "\n") + "\n\n", h
 }
 
 type pathDoc struct {

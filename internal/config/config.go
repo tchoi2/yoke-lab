@@ -58,12 +58,13 @@ type Config struct {
 	Models          []ModelConfig    `toml:"models"`
 
 	// Prompt, Compaction & Lifecycle Defaults
-	ReloadPrompt   bool   `toml:"reload_prompt"`
-	MemoryFile     string `toml:"memory_file"`
-	CompactMode    string `toml:"compact_mode"`    // "harness" | "native"
-	CompactPercent int    `toml:"compact_percent"` // default 90
-	CompactTokens  int    `toml:"compact_tokens"`  // default 500000
-	ArchiveAfter   string `toml:"archive_after"`   // default "720h" (30d); "0" disables idle auto-archive
+	ReloadPrompt          bool   `toml:"reload_prompt"`
+	MemoryFile            string `toml:"memory_file"`
+	CompactMode           string `toml:"compact_mode"`            // "harness" | "native"
+	CompactPercent        int    `toml:"compact_percent"`         // default 90
+	CompactTokens         int    `toml:"compact_tokens"`          // default 900000 (900k for sessions/workers; CoS bot uses 500k)
+	SubagentCompactTokens int    `toml:"subagent_compact_tokens"` // default 900000 (900k for in-session subagents)
+	ArchiveAfter          string `toml:"archive_after"`           // default "720h" (30d); "0" disables idle auto-archive
 
 	// Admission Control & Loop Breakers
 	ModelLimit            int     `toml:"model_limit"`             // default 8
@@ -121,7 +122,8 @@ func Default() Config {
 		MemoryFile:            "MEMORY.md",
 		CompactMode:           "harness",
 		CompactPercent:        90,
-		CompactTokens:         500000,
+		CompactTokens:         900000,
+		SubagentCompactTokens: 900000,
 		ArchiveAfter:          "720h",
 		ModelLimit:            8,
 		APIModelShare:         5,
@@ -358,7 +360,10 @@ func (c *Config) Normalize() {
 		c.CompactPercent = 90
 	}
 	if c.CompactTokens < 4096 {
-		c.CompactTokens = 500000
+		c.CompactTokens = 900000
+	}
+	if c.SubagentCompactTokens < 4096 {
+		c.SubagentCompactTokens = 900000
 	}
 	if c.CompactMode != "native" {
 		c.CompactMode = "harness"

@@ -19,6 +19,7 @@ import (
 	"github.com/tchoi2/tawl/internal/provider"
 	"github.com/tchoi2/tawl/internal/sessionmanager"
 	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/tawl/internal/templates"
 )
 
 //go:embed templates/*.html
@@ -191,18 +192,22 @@ func (s *Server) hostAndAuthGuard(next http.Handler) http.Handler {
 }
 
 type indexViewData struct {
-	Status           sessionmanager.ManagerStatus
-	Sessions         []store.SessionIndexRow
-	Groups           store.SidebarGroups
-	ArchivedList     []store.SessionIndexRow
-	ShowArchived     bool
-	ActiveID         string
-	Details          *sessionmanager.FullSessionDetails
-	Models           []provider.ModelSpec
-	Providers        []provider.ProviderStatus
-	AnyProviderReady bool
-	AnyCloudKeySet   bool
-	DefaultCwd       string
+	Status                sessionmanager.ManagerStatus
+	Sessions              []store.SessionIndexRow
+	Groups                store.SidebarGroups
+	ArchivedList          []store.SessionIndexRow
+	ShowArchived          bool
+	ActiveID              string
+	Details               *sessionmanager.FullSessionDetails
+	Models                []provider.ModelSpec
+	Templates             []templates.TemplateInfo
+	TemplatesDir          string
+	BotsDir               string
+	SubagentCompactTokens int
+	Providers             []provider.ProviderStatus
+	AnyProviderReady      bool
+	AnyCloudKeySet        bool
+	DefaultCwd            string
 }
 
 func splitArchived(rows []store.SessionIndexRow) (active []store.SessionIndexRow, archived []store.SessionIndexRow) {
@@ -258,18 +263,26 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	subCompact := s.cfg.SubagentCompactTokens
+	if subCompact <= 0 {
+		subCompact = 900_000
+	}
 	data := indexViewData{
-		Status:           s.mgr.Status(),
-		Sessions:         activeList,
-		Groups:           groups,
-		ArchivedList:     archivedList,
-		ShowArchived:     showArch,
-		ActiveID:         activeID,
-		Models:           s.mgr.CatalogModels(),
-		Providers:        provs,
-		AnyProviderReady: anyReady,
-		AnyCloudKeySet:   anyCloud,
-		DefaultCwd:       cwd,
+		Status:                s.mgr.Status(),
+		Sessions:              activeList,
+		Groups:                groups,
+		ArchivedList:          archivedList,
+		ShowArchived:          showArch,
+		ActiveID:              activeID,
+		Models:                s.mgr.CatalogModels(),
+		Templates:             s.mgr.ListTemplates(),
+		TemplatesDir:          templates.UserTemplatesDir(),
+		BotsDir:               templates.UserBotsDir(),
+		SubagentCompactTokens: subCompact,
+		Providers:             provs,
+		AnyProviderReady:      anyReady,
+		AnyCloudKeySet:        anyCloud,
+		DefaultCwd:            cwd,
 	}
 	if activeID != "" {
 		if det, err := s.mgr.InspectSessionFull(activeID, 150); err == nil {
@@ -302,16 +315,25 @@ func (s *Server) handleSessionsPartial(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleUICreate(w http.ResponseWriter, r *http.Request) {
 	_ = r.ParseForm()
-	meta, err := s.mgr.CreateSession(sessionmanager.CreateSessionReq{
-		ID:            strings.TrimSpace(r.FormValue("id")),
-		Title:         strings.TrimSpace(r.FormValue("title")),
-		Cwd:           strings.TrimSpace(r.FormValue("cwd")),
-		Template:      strings.TrimSpace(r.FormValue("template")),
-		Model:         strings.TrimSpace(r.FormValue("model")),
-		Effort:        strings.TrimSpace(r.FormValue("effort")),
-		Worktree:      r.FormValue("worktree") == "1",
-		InitialPrompt: strings.TrimSpace(r.FormValue("prompt")),
-	}, false)
+	isBot := r.FormValue("is_bot") == "1"
+	req := sessionmanager.CreateSessionReq{
+		ID:               strings.TrimSpace(r.FormValue("id")),
+		Title:            strings.TrimSpace(r.FormValue("title")),
+		Cwd:              strings.TrimSpace(r.FormValue("cwd")),
+		Template:         strings.TrimSpace(r.FormValue("template")),
+		Model:            strings.TrimSpace(r.FormValue("model")),
+		Effort:           strings.TrimSpace(r.FormValue("effort")),
+		Worktree:         !isBot && r.FormValue("worktree") == "1",
+		InitialPrompt:    strings.TrimSpace(r.FormValue("prompt")),
+		SendFirstMessage: isBot,
+	}
+	if isBot {
+		req.Kind = store.KindBot
+		if req.Template == "" {
+			req.Template = "chief-of-staff"
+		}
+	}
+	meta, err := s.mgr.CreateSession(req, false)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return

@@ -21,6 +21,7 @@ import (
 	"github.com/tchoi2/tawl/internal/provider"
 	"github.com/tchoi2/tawl/internal/sessionmanager"
 	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/tawl/internal/templates"
 )
 
 type Server struct {
@@ -40,6 +41,7 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/status", s.handleStatus)
 	mux.HandleFunc("GET /v1/models", s.handleModels)
+	mux.HandleFunc("GET /v1/templates", s.handleTemplates)
 	mux.HandleFunc("GET /v1/providers", s.handleProviders)
 	mux.HandleFunc("POST /v1/providers/keys", s.handleSaveProviderKeys)
 	mux.HandleFunc("GET /v1/sessions", s.handleListSessions)
@@ -107,6 +109,10 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.mgr.CatalogModels())
+}
+
+func (s *Server) handleTemplates(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.mgr.ListTemplates())
 }
 
 func (s *Server) handleProviders(w http.ResponseWriter, r *http.Request) {
@@ -528,6 +534,12 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, r
 func (c *Client) ListModels(ctx context.Context) ([]provider.ModelSpec, error) {
 	var out []provider.ModelSpec
 	err := c.doJSON(ctx, http.MethodGet, "/v1/models", nil, &out)
+	return out, err
+}
+
+func (c *Client) ListTemplates(ctx context.Context) ([]templates.TemplateInfo, error) {
+	var out []templates.TemplateInfo
+	err := c.doJSON(ctx, http.MethodGet, "/v1/templates", nil, &out)
 	return out, err
 }
 

@@ -41,6 +41,8 @@ func run(args []string) error {
 			return cmdServe(args[1:])
 		case "sessions", "session":
 			return cmdSessions(args[1:])
+		case "bots", "bot", "templates":
+			return cmdBots(args[0], args[1:])
 		case "create":
 			return cmdSessions(append([]string{"create"}, args[1:]...))
 		case "acp":
@@ -133,6 +135,62 @@ func cmdProviders() error {
 		fmt.Printf("%-14s %-10s %-7s %-42s %s\n", p.Name, p.Kind, ready, p.BaseURL, p.Detail)
 	}
 	return nil
+}
+
+func cmdBots(verb string, args []string) error {
+	cfg, err := config.Load("")
+	if err != nil {
+		return err
+	}
+	ctx := context.Background()
+	if _, err := install.EnsureDaemonRunning(ctx, cfg); err != nil {
+		return err
+	}
+	cli := api.NewClient(cfg.SocketPath)
+
+	if verb == "templates" || len(args) == 0 || args[0] == "templates" || args[0] == "list" || args[0] == "ls" {
+		tmpls, err := cli.ListTemplates(ctx)
+		if err != nil {
+			tmpls = templates.ListTemplates()
+		}
+		fmt.Printf("Templates directory: %s  |  Bots directory: %s\n\n", templates.UserTemplatesDir(), templates.UserBotsDir())
+		fmt.Printf("%-18s %-18s %-8s %-12s %s\n", "TEMPLATE ID", "NAME", "COMPACT", "MODE", "DESCRIPTION")
+		for _, t := range tmpls {
+			fmt.Printf("%-18s %-18s %-8s %-12s %s\n",
+				t.ID, t.Manifest.Name, fmt.Sprintf("%dk", t.Manifest.CompactTokens/1000), t.Manifest.CompactionMode, t.Manifest.Description)
+		}
+		return nil
+	}
+
+	if args[0] == "create" || args[0] == "new" || args[0] == "add" {
+		fs := flag.NewFlagSet("bots create", flag.ContinueOnError)
+		id := fs.String("id", "", "Bot slug (creates ~/tawl/bots/<slug>)")
+		title := fs.String("title", "", "Bot display title")
+		tmpl := fs.String("template", "chief-of-staff", "Template name under ~/tawl/templates/<name>")
+		model := fs.String("model", "", "Model override")
+		effort := fs.String("effort", "", "Effort override")
+		prompt := fs.String("prompt", "", "Override first_message from .tawl/session.json")
+		noFirst := fs.Bool("no-first-message", false, "Skip sending first_message automatically")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		meta, err := cli.CreateSession(ctx, sessionmanager.CreateSessionReq{
+			ID:               *id,
+			Title:            *title,
+			Kind:             store.KindBot,
+			Template:         *tmpl,
+			Model:            *model,
+			Effort:           *effort,
+			InitialPrompt:    *prompt,
+			SendFirstMessage: !*noFirst,
+		})
+		if err != nil {
+			return err
+		}
+		fmt.Printf("✓ Created pinned bot %q (template=%s, repo=%s)\n", meta.ID, meta.Template, meta.Cwd)
+		return nil
+	}
+	return fmt.Errorf("unknown bots subcommand %q (try: `tawl bots templates` or `tawl bots create --id ops-cos --template chief-of-staff`)", args[0])
 }
 
 func cmdWeb(args []string) error {

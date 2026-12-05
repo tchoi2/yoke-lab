@@ -107,6 +107,7 @@ func New(sessionID, cwd string, kind store.SessionKind, cfg config.Config, st *s
 	e.lastMemSHA256 = asm.MemorySHA256
 
 	reg := tools.NewRegistry(sessionID, cwd, st)
+	reg.ReadOnly = (kind == store.KindHeartbeat)
 	reg.Subagents = depthSubagentAdapter{eng: e, parentID: "root", depth: 0}
 	reg.Sessions = sc
 	reg.OnBashChunk = func(callID, chunk string) {
@@ -166,7 +167,7 @@ func classifyStepForTool(toolName string) (store.StepKind, store.RepairPolicy) {
 	switch toolName {
 	case "spawn_agent":
 		return store.StepKindSpawn, store.RepairNever
-	case "read", "view_image", "session_list", "session_inspect":
+	case "read", "view_image", "session_list", "session_inspect", "session_read":
 		return store.StepKindTool, store.RepairSafe
 	default:
 		return store.StepKindTool, store.RepairNever
@@ -587,9 +588,80 @@ func (e *Engine) executeAgentLoop(
 		if _, err := e.Store.AppendMessage(agentID, runID, step, turnGroupID, "user", respParts); err != nil {
 			return out, err
 		}
+
+		// Auto-compact mid-turn if prompt tokens crossed threshold:
+		// - root sessions use session config (e.g. 500k on Chief of Staff, 900k / 90% on worker & standard sessions)
+		// - in-session subagents use SubagentCompactTokens (default 900k / 90%, configurable)
+		if allowSteerAndCompact && compact.ShouldCompact(lastPromptTokens, e.Provider.ContextWindow(sc.Model), sc.CompactPercent, sc.CompactTokens) {
+			_ = e.CompactNow(ctx, runID, sc.CompactMode, lastPromptTokens)
+		} else if agentID != "root" && !strings.HasPrefix(agentID, "flush_") {
+			subCompactTok := e.Cfg.SubagentCompactTokens
+			if subCompactTok <= 0 {
+				subCompactTok = 900_000
+			}
+			if compact.ShouldCompact(lastPromptTokens, e.Provider.ContextWindow(sc.Model), 90, subCompactTok) {
+				_ = e.compactSubagentNow(ctx, agentID, runID, sc, lastPromptTokens)
+			}
+		}
 	}
 
 	return out, fmt.Errorf("exceeded max tool rounds (%d) in single turn", maxSteps)
+}
+
+func (e *Engine) compactSubagentNow(ctx context.Context, agentID, runID string, sc store.SessionConfig, tokBefore int) error {
+	msgs, err := e.Store.ListActiveMessages(agentID)
+	if err != nil {
+		return err
+	}
+	toCompact, _ := compact.SelectTurnAlignedCut(msgs, 2)
+	if len(toCompact) == 0 {
+		return nil
+	}
+	compStepID, _ := e.Store.CreateStep(runID, agentID, 0, store.StepKindCompaction, store.RepairSafe, "", "", `{"mode":"subagent_900k"}`)
+	_ = e.Store.TransitionStep(compStepID, store.StepStateStarted, 0, 0, 0, 0, "")
+
+	sumPrompt := compact.BuildSummaryPrompt(e.Cwd, toCompact, "")
+	var rel func()
+	if e.Hooks.AcquireModelSlot != nil {
+		r, serr := e.Hooks.AcquireModelSlot(ctx, true)
+		if serr != nil {
+			_ = e.Store.TransitionStep(compStepID, store.StepStateSettled, 0, 0, 0, 0, serr.Error())
+			return serr
+		}
+		rel = r
+	}
+	genRes, err := e.Provider.GenerateStream(ctx, provider.GenerateRequest{
+		Model:           sc.Model,
+		Effort:          "medium",
+		MaxOutputTokens: sc.MaxOutputTokens,
+		TimeoutSec:      sc.ProviderTimeoutSec,
+		SystemPrompt:    "You are TAWL's subagent context compactor. Produce a concise, lossless technical state summary.",
+		Messages:        []store.Message{{Role: "user", Parts: []store.MessagePart{{Text: sumPrompt}}}},
+	}, provider.StreamCallbacks{})
+	if rel != nil {
+		rel()
+	}
+	if err != nil {
+		_ = e.Store.TransitionStep(compStepID, store.StepStateSettled, 0, 0, 0, 0, err.Error())
+		return err
+	}
+	var sumText strings.Builder
+	for _, p := range genRes.Parts {
+		if !p.Thought {
+			sumText.WriteString(p.Text)
+		}
+	}
+	var ids []int64
+	for _, m := range toCompact {
+		ids = append(ids, m.ID)
+	}
+	if err := e.Store.RecordCompaction(agentID, runID, "harness", ids, strings.TrimSpace(sumText.String()), tokBefore, genRes.OutputTokens, false); err != nil {
+		_ = e.Store.TransitionStep(compStepID, store.StepStateSettled, 0, 0, 0, 0, err.Error())
+		return err
+	}
+	_ = e.Store.TransitionStep(compStepID, store.StepStateCompleting, genRes.InputTokens, genRes.CachedTokens, genRes.OutputTokens, genRes.CostUSD, "")
+	_ = e.Store.TransitionStep(compStepID, store.StepStateSettled, genRes.InputTokens, genRes.CachedTokens, genRes.OutputTokens, genRes.CostUSD, "")
+	return nil
 }
 
 // RunSubagent runs a depth-1 child subagent from root.

@@ -565,18 +565,24 @@
       <button class="icon-btn" onclick="toggleTheme()" id="theme-btn" title="Toggle Light / Dark theme">☾ Dark</button>
     </div>
 
-    <details style="margin: 0 12px 6px 12px;">
-      <summary class="new-chat-btn" style="margin:0;list-style:none;">
-        <span style="color:var(--accent);font-weight:700;font-size:15px;">+</span> New session
-      </summary>
-      <form action="/ui/sessions/create" method="POST" style="background:var(--card);border:1px solid var(--border);border-radius:12px;padding:10px;margin-top:6px;display:flex;flex-direction:column;gap:7px;box-shadow:var(--shadow);">
+    <div style="margin: 0 12px 6px 12px;">
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
+        <button type="button" class="new-chat-btn" style="margin:0;padding:8px 10px;justify-content:center;font-size:12.5px;" onclick="toggleAddSessionForm()">
+          <span style="color:var(--accent);font-weight:700;font-size:14px;">+</span> Add session
+        </button>
+        <button type="button" class="new-chat-btn" style="margin:0;padding:8px 10px;justify-content:center;font-size:12.5px;border-color:var(--accent);background:var(--accent-soft);" onclick="openBotModal()">
+          <span style="color:var(--accent);font-weight:700;font-size:14px;">+</span> Add bot
+        </button>
+      </div>
+
+      <form id="add-session-form" action="/ui/sessions/create" method="POST" style="display:none;background:var(--card);border:1px solid var(--border);border-radius:12px;padding:10px;margin-top:6px;flex-direction:column;gap:7px;box-shadow:var(--shadow);">
+        <div style="display:flex;justify-content:space-between;align-items:center;font-size:11.5px;font-weight:600;color:var(--muted);">
+          <span>New Ad-hoc / Worker Session (900k compact)</span>
+          <button type="button" class="icon-btn" style="padding:1px 6px;" onclick="toggleAddSessionForm()">&times;</button>
+        </div>
         <input class="field-input" name="title" placeholder="Session title (e.g. Refactor API)" required />
         <input class="field-input" name="id" placeholder="Optional ID slug" />
         <input class="field-input" name="cwd" placeholder="Working directory" value="{{.DefaultCwd}}" />
-        <select class="field-input" name="template">
-          <option value="">Standard / Ad-hoc Session</option>
-          <option value="chief-of-staff">Bot: Chief of Staff (pinned)</option>
-        </select>
         <div class="field-grid">
           <select class="field-input" name="model">
             {{range .Models}}
@@ -596,7 +602,7 @@
         <textarea class="field-input" name="prompt" rows="2" placeholder="Optional opening prompt..."></textarea>
         <button type="submit" class="send-btn" style="justify-content:center;">Create Session</button>
       </form>
-    </details>
+    </div>
 
     <div class="nav-scroll" id="session-list"
          hx-get="/ui/sessions-list?archived={{if .ShowArchived}}1{{else}}0{{end}}&active={{.ActiveID}}"
@@ -940,8 +946,11 @@
           <input type="number" id="cfg-compact-pct" class="field-input" min="10" max="100" value="{{.Details.Config.CompactPercent}}" oninput="recalcEffectiveCompact()" />
         </div>
       </div>
-      <div id="effective-compact-readout" style="font-size:11.5px;color:var(--accent);font-weight:500;margin:-2px 0 10px 0;">
+      <div id="effective-compact-readout" style="font-size:11.5px;color:var(--accent);font-weight:500;margin:-2px 0 4px 0;">
         Effective: {{fmtK .Details.EffectiveCompact}} tokens (out of {{fmtK .Details.ContextWindow}} window)
+      </div>
+      <div style="font-size:11px;color:var(--muted);margin:0 0 10px 0;">
+        Worker / Subagent default: {{fmtK .SubagentCompactTokens}} tokens (90%)
       </div>
 
       <div class="field-grid">
@@ -1070,6 +1079,83 @@
   </aside>
   {{end}}
 
+  <!-- NEW BOT PROVISIONING MODAL (+ Add bot) -->
+  <div class="modal-backdrop" id="bot-modal" onclick="if(event.target===this)closeBotModal()">
+    <div class="modal-card" style="max-width:540px;">
+      <div style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:8px;">
+        <div>
+          <div style="font-family:Georgia,serif;font-size:21px;font-weight:600;">New Bot</div>
+          <div style="font-size:12px;color:var(--muted);margin-top:2px;">
+            Copies template from <code>{{.TemplatesDir}}/&lt;name&gt;</code> into <code>bots/&lt;slug&gt;</code>, runs <code>git init</code> + initial commit, pins session with <code>.tawl/session.json</code> schedules, and sends its first message.
+          </div>
+        </div>
+        <button type="button" class="icon-btn" onclick="closeBotModal()" style="font-size:16px;">&times;</button>
+      </div>
+
+      <form action="/ui/sessions/create" method="POST" style="display:flex;flex-direction:column;gap:10px;margin-top:10px;">
+        <input type="hidden" name="is_bot" value="1" />
+
+        <div class="field-lbl" style="margin-bottom:0;">
+          <span>Bot Template (plain directory under <code>{{.TemplatesDir}}</code>)</span>
+          <select id="bot-template-select" name="template" class="field-input" onchange="onBotTemplateChange()">
+            {{range .Templates}}
+              <option value="{{.ID}}">{{.Manifest.Name}} ({{.ID}})</option>
+            {{end}}
+          </select>
+        </div>
+
+        <div id="bot-template-preview" style="background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:10px 12px;font-size:12px;">
+          <div id="bot-tmpl-desc" style="color:var(--text);font-weight:500;margin-bottom:6px;"></div>
+          <div id="bot-tmpl-meta" style="display:flex;gap:6px;flex-wrap:wrap;font-size:11px;color:var(--muted);"></div>
+        </div>
+
+        <div class="field-grid">
+          <div class="field-lbl" style="margin-bottom:0;">
+            <span>Bot Display Name</span>
+            <input id="bot-title-input" class="field-input" name="title" placeholder="Chief of Staff" oninput="syncBotSlugPreview()" required />
+          </div>
+          <div class="field-lbl" style="margin-bottom:0;">
+            <span>Bot Slug (<code>bots/&lt;slug&gt;</code>)</span>
+            <input id="bot-slug-input" class="field-input" name="id" placeholder="e.g. cos or ops-cos" oninput="syncBotSlugPreview()" />
+          </div>
+        </div>
+        <div id="bot-repo-preview" style="font-size:11.5px;color:var(--accent);margin-top:-4px;">
+          Repo: <code>{{.BotsDir}}/chief-of-staff</code> (<code>git init</code> + initial commit)
+        </div>
+
+        <div class="field-grid">
+          <div class="field-lbl" style="margin-bottom:0;">
+            <span>Model</span>
+            <select class="field-input" name="model">
+              {{range .Models}}
+                <option value="{{.ID}}">{{.Label}}</option>
+              {{end}}
+            </select>
+          </div>
+          <div class="field-lbl" style="margin-bottom:0;">
+            <span>Effort</span>
+            <select class="field-input" name="effort">
+              <option value="high" selected>high</option>
+              <option value="xhigh">xhigh</option>
+              <option value="medium">medium</option>
+              <option value="low">low</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="field-lbl" style="margin-bottom:0;">
+          <span>First Message (from <code>.tawl/session.json</code>, sent immediately on create)</span>
+          <textarea id="bot-first-msg" class="field-input" name="prompt" rows="2"></textarea>
+        </div>
+
+        <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px;">
+          <button type="button" class="sm-btn" onclick="closeBotModal()">Cancel</button>
+          <button type="submit" class="send-btn">Create Bot &amp; Send First Message</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <!-- FIRST-TIME / ON-DEMAND PROVIDER & API KEYS SETUP MODAL -->
   <div class="modal-backdrop {{if not .AnyProviderReady}}open{{end}}" id="keys-modal" onclick="if(event.target===this)closeKeysModal()">
     <div class="modal-card">
@@ -1121,6 +1207,72 @@
   </div>
 
   <script>
+    const BOT_TEMPLATES = {{json .Templates}};
+    const BOTS_DIR = {{json .BotsDir}};
+
+    function toggleAddSessionForm() {
+      const f = document.getElementById('add-session-form');
+      if (!f) return;
+      f.style.display = (f.style.display === 'none' || !f.style.display) ? 'flex' : 'none';
+    }
+
+    function slugifyJS(s) {
+      return (s || '').toLowerCase().trim().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 28) || 'bot';
+    }
+
+    function syncBotSlugPreview() {
+      const slugVal = document.getElementById('bot-slug-input')?.value?.trim();
+      const titleVal = document.getElementById('bot-title-input')?.value?.trim();
+      const slug = slugVal ? slugifyJS(slugVal) : slugifyJS(titleVal || 'chief-of-staff');
+      const el = document.getElementById('bot-repo-preview');
+      if (el) {
+        el.innerHTML = 'Repo: <code>' + BOTS_DIR + '/' + slug + '</code> (<code>git init</code> + initial commit)';
+      }
+    }
+
+    function onBotTemplateChange() {
+      const sel = document.getElementById('bot-template-select');
+      if (!sel) return;
+      const t = (BOT_TEMPLATES || []).find(x => x.id === sel.value) || (BOT_TEMPLATES || [])[0];
+      if (!t || !t.manifest) return;
+      const m = t.manifest;
+      const descEl = document.getElementById('bot-tmpl-desc');
+      if (descEl) descEl.textContent = m.description || m.name || t.id;
+      const metaEl = document.getElementById('bot-tmpl-meta');
+      if (metaEl) {
+        const mem = (m.memory_files || []).join(', ') || 'MEMORY.md';
+        const compK = Math.round((m.compact_tokens || 500000) / 1000) + 'k';
+        const scheds = (m.schedules || []).map(s => s.name + ' (' + (s.every || (s.every_sec + 's')) + ' -> ' + s.target_mode + ')').join(', ') || 'none';
+        metaEl.innerHTML =
+          '<span class="badge green">pinned</span>' +
+          '<span class="badge">reload_prompt: ' + (m.reload_prompt ? 'true' : 'false') + '</span>' +
+          '<span class="badge">memory: ' + mem + '</span>' +
+          '<span class="badge">compact: ' + compK + ' (' + (m.compaction_mode || 'harness') + ')</span>' +
+          '<span class="badge">schedules: ' + scheds + '</span>';
+      }
+      const titleInput = document.getElementById('bot-title-input');
+      if (titleInput && (!titleInput.dataset.touched || !titleInput.value)) {
+        titleInput.value = m.name || t.id;
+      }
+      const firstMsg = document.getElementById('bot-first-msg');
+      if (firstMsg) {
+        firstMsg.value = m.first_message || '';
+      }
+      syncBotSlugPreview();
+    }
+
+    function openBotModal() {
+      const modal = document.getElementById('bot-modal');
+      if (!modal) return;
+      onBotTemplateChange();
+      modal.classList.add('open');
+      setTimeout(() => document.getElementById('bot-slug-input')?.focus(), 40);
+    }
+
+    function closeBotModal() {
+      document.getElementById('bot-modal')?.classList.remove('open');
+    }
+
     function openKeysModal(focusProvider, customHint) {
       const modal = document.getElementById('keys-modal');
       if (!modal) return;
@@ -1302,7 +1454,7 @@
     function recalcEffectiveCompact() {
       const spec = selectedModelSpec();
       const win = spec.context_window || 1048576;
-      const tok = parseInt(document.getElementById('cfg-compact-tokens')?.value || '500000', 10);
+      const tok = parseInt(document.getElementById('cfg-compact-tokens')?.value || '900000', 10);
       const pct = parseInt(document.getElementById('cfg-compact-pct')?.value || '90', 10);
       const byPct = Math.floor((win * Math.min(100, Math.max(10, pct))) / 100);
       const eff = (tok > 0 && tok < byPct) ? tok : byPct;

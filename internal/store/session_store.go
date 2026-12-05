@@ -68,7 +68,7 @@ CREATE TABLE IF NOT EXISTS session_config (
     model                TEXT NOT NULL DEFAULT 'gemini-4-neon',
     effort               TEXT NOT NULL DEFAULT 'high',
     compact_mode         TEXT NOT NULL DEFAULT 'harness' CHECK (compact_mode IN ('harness', 'native')),
-    compact_tokens       INTEGER NOT NULL DEFAULT 500000 CHECK (compact_tokens >= 4096),
+    compact_tokens       INTEGER NOT NULL DEFAULT 900000 CHECK (compact_tokens >= 4096),
     compact_percent      INTEGER NOT NULL DEFAULT 90 CHECK (compact_percent BETWEEN 10 AND 100),
     reload_prompt        INTEGER NOT NULL DEFAULT 1 CHECK (reload_prompt IN (0, 1)),
     memory_file          TEXT NOT NULL DEFAULT 'MEMORY.md',

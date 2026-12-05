@@ -38,6 +38,7 @@ type CreateSessionReq struct {
 	Pinned             *bool             `json:"pinned,omitempty"`
 	Worktree           bool              `json:"worktree"`
 	InitialPrompt      string            `json:"prompt,omitempty"`
+	SendFirstMessage   bool              `json:"send_first_message,omitempty"`
 	MaxDepth           int               `json:"max_depth,omitempty"`
 	MaxAgents          int               `json:"max_agents,omitempty"`
 	MaxLeafTools       int               `json:"max_leaf_tools,omitempty"`
@@ -140,6 +141,7 @@ type Manager struct {
 
 func New(cfg config.Config, daemon *store.DaemonStore, prov provider.Provider) (*Manager, error) {
 	cfg.Normalize()
+	_ = templates.EnsureBuiltinTemplatesOnDisk()
 	if err := os.MkdirAll(cfg.SessionsDir(), 0o700); err != nil {
 		return nil, err
 	}
@@ -181,6 +183,10 @@ func (m *Manager) CatalogModels() []provider.ModelSpec {
 		return cp.CatalogModels()
 	}
 	return provider.BuiltinModels
+}
+
+func (m *Manager) ListTemplates() []templates.TemplateInfo {
+	return templates.ListTemplates()
 }
 
 func (m *Manager) ProviderStatuses() []provider.ProviderStatus {
@@ -529,26 +535,62 @@ func (m *Manager) CreateSession(req CreateSessionReq, fromAgentAPI bool) (store.
 		}
 	}
 
+	isBot := req.Kind == store.KindBot || (req.Kind == "" && strings.TrimSpace(req.Template) != "")
+
 	id := strings.TrimSpace(req.ID)
 	if id == "" {
-		prefix := slugify(req.Title)
-		id = fmt.Sprintf("%s-%s", prefix, strings.ReplaceAll(uuid.NewString()[:6], "-", ""))
+		if isBot {
+			base := req.Title
+			if strings.TrimSpace(base) == "" {
+				base = req.Template
+			}
+			candidate := slugify(base)
+			_, dbErr := os.Stat(m.cfg.SessionDBPath(candidate))
+			_, dirErr := os.Stat(filepath.Join(templates.UserBotsDir(), candidate))
+			if os.IsNotExist(dbErr) && os.IsNotExist(dirErr) {
+				id = candidate
+			} else {
+				id = fmt.Sprintf("%s-%s", candidate, strings.ReplaceAll(uuid.NewString()[:6], "-", ""))
+			}
+		} else {
+			prefix := slugify(req.Title)
+			id = fmt.Sprintf("%s-%s", prefix, strings.ReplaceAll(uuid.NewString()[:6], "-", ""))
+		}
 	}
-	cwd := req.Cwd
+
+	cwd := strings.TrimSpace(req.Cwd)
 	if cwd == "" {
-		cwd, _ = os.Getwd()
+		if isBot {
+			cwd = filepath.Join(templates.UserBotsDir(), id)
+		} else {
+			cwd, _ = os.Getwd()
+		}
+	} else if strings.HasPrefix(cwd, "~/") {
+		if home, herr := os.UserHomeDir(); herr == nil {
+			cwd = filepath.Join(home, cwd[2:])
+		}
 	}
 	if absCwd, err := filepath.Abs(cwd); err == nil {
 		cwd = absCwd
 	}
 
 	var defaultSchedules []templates.DefaultSchedule
-	if req.Template != "" {
-		scheds, terr := templates.Stamp(req.Template, cwd)
+	var botManifest *templates.SessionManifest
+	if isBot || strings.TrimSpace(req.Template) != "" {
+		tmplName := strings.TrimSpace(req.Template)
+		if tmplName == "" {
+			tmplName = "chief-of-staff"
+		}
+		req.Template = tmplName
+		manifest, scheds, terr := templates.ProvisionBot(tmplName, cwd)
 		if terr != nil {
 			return store.SessionMeta{}, terr
 		}
+		botManifest = &manifest
 		defaultSchedules = scheds
+		if strings.TrimSpace(req.Title) == "" {
+			req.Title = manifest.Name
+		}
 	}
 
 	kind := req.Kind
@@ -556,8 +598,11 @@ func (m *Manager) CreateSession(req CreateSessionReq, fromAgentAPI bool) (store.
 		kind = templates.KindForTemplate(req.Template)
 	}
 
-	// Chief-of-Staff (CoS) session is pinned by default!
+	// Bots (e.g. Chief-of-Staff) are pinned by default per .tawl/session.json!
 	pinned := kind == store.KindBot || req.Template == "chief-of-staff" || id == "cos"
+	if botManifest != nil {
+		pinned = botManifest.Pinned
+	}
 	if req.Pinned != nil {
 		pinned = *req.Pinned
 	}
@@ -579,6 +624,24 @@ func (m *Manager) CreateSession(req CreateSessionReq, fromAgentAPI bool) (store.
 	scfg.CompactTokens = m.cfg.CompactTokens
 	scfg.ReloadPrompt = m.cfg.ReloadPrompt
 	scfg.MemoryFile = m.cfg.MemoryFile
+
+	// Apply .tawl/session.json settings when creating a bot from template
+	if botManifest != nil {
+		scfg.ReloadPrompt = botManifest.ReloadPrompt
+		if len(botManifest.MemoryFiles) > 0 {
+			scfg.MemoryFile = strings.Join(botManifest.MemoryFiles, ",")
+		}
+		if botManifest.CompactTokens > 0 {
+			scfg.CompactTokens = botManifest.CompactTokens
+		}
+		if botManifest.CompactPercent > 0 {
+			scfg.CompactPercent = botManifest.CompactPercent
+		}
+		if botManifest.CompactionMode != "" {
+			scfg.CompactMode = botManifest.CompactionMode
+		}
+	}
+
 	if req.CompactMode != "" {
 		scfg.CompactMode = req.CompactMode
 	}
@@ -609,7 +672,7 @@ func (m *Manager) CreateSession(req CreateSessionReq, fromAgentAPI bool) (store.
 	scfg.Normalize()
 
 	wtPath, wtBranch := "", ""
-	if req.Worktree {
+	if req.Worktree && !isBot {
 		if p, br, werr := m.createGitWorktree(cwd, id); werr == nil {
 			wtPath = p
 			wtBranch = br
@@ -650,19 +713,26 @@ func (m *Manager) CreateSession(req CreateSessionReq, fromAgentAPI bool) (store.
 
 	for _, ds := range defaultSchedules {
 		_ = m.daemon.AddSchedule(store.Schedule{
-			ID:         "sch_" + strings.ReplaceAll(uuid.NewString()[:8], "-", ""),
-			SessionID:  meta.ID,
-			Name:       ds.Name,
-			EverySec:   ds.EverySec,
-			CheckCmd:   ds.CheckCmd,
-			TargetMode: ds.TargetMode,
-			Prompt:     ds.Prompt,
-			Enabled:    true,
+			ID:          "sch_" + strings.ReplaceAll(uuid.NewString()[:8], "-", ""),
+			SessionID:   meta.ID,
+			Name:        ds.Name,
+			EverySec:    ds.EverySec,
+			HoursWindow: ds.HoursWindow,
+			CheckCmd:    ds.CheckCmd,
+			TargetMode:  ds.TargetMode,
+			Prompt:      ds.Prompt,
+			Enabled:     true,
 		})
 	}
 
-	if strings.TrimSpace(req.InitialPrompt) != "" {
-		_, _ = m.Submit(meta.ID, store.DeliveryFollowUp, "create", req.InitialPrompt, nil)
+	firstPrompt := strings.TrimSpace(req.InitialPrompt)
+	src := "create"
+	if firstPrompt == "" && req.SendFirstMessage && botManifest != nil && strings.TrimSpace(botManifest.FirstMessage) != "" {
+		firstPrompt = strings.TrimSpace(botManifest.FirstMessage)
+		src = "bot_first_message"
+	}
+	if firstPrompt != "" {
+		_, _ = m.Submit(meta.ID, store.DeliveryFollowUp, src, firstPrompt, nil)
 	} else {
 		m.syncActorIndex(act)
 	}
@@ -1088,6 +1158,10 @@ func (m *Manager) CancelSessionRun(ctx context.Context, sessionID string) error 
 	return m.CancelRun(sessionID)
 }
 
+func (m *Manager) ArchiveTargetSession(ctx context.Context, sessionID string) error {
+	return m.ArchiveSession(sessionID)
+}
+
 // --- Cheap Scheduler & Idle Auto-Archive Loop (-archive-after default 720h = 30d) ---
 
 func (m *Manager) schedulerLoop() {
@@ -1192,9 +1266,15 @@ func (m *Manager) TriggerScheduleNow(sc store.Schedule) {
 		cctx, cancel := context.WithTimeout(m.ctx, 30*time.Second)
 		cmd := exec.CommandContext(cctx, "bash", "-c", sc.CheckCmd)
 		cmd.Dir = parentIdx.Cwd
-		out, _ := cmd.CombinedOutput()
+		out, cmdErr := cmd.CombinedOutput()
 		cancel()
 		checkStdout = strings.TrimSpace(string(out))
+		if cmdErr != nil {
+			failPrompt := fmt.Sprintf("Check %q failed (%v).\n\n<check_output>\n%s\n</check_output>", sc.Name, cmdErr, checkStdout)
+			_, _ = m.Submit(sc.SessionID, store.DeliveryFollowUp, "schedule:"+sc.Name, failPrompt, nil)
+			_ = m.daemon.UpdateScheduleState(sc.ID, "", nowStr, "check_failed")
+			return
+		}
 		if checkStdout == "" {
 			_ = m.daemon.UpdateScheduleState(sc.ID, "", nowStr, "empty_ok (0 tokens)")
 			return

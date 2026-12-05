@@ -141,7 +141,7 @@ func DefaultSessionConfig(model string) SessionConfig {
 		Model:              model,
 		Effort:             "high",
 		CompactMode:        "harness",
-		CompactTokens:      500_000,
+		CompactTokens:      900_000,
 		CompactPercent:     90,
 		ReloadPrompt:       true,
 		MemoryFile:         "MEMORY.md",
@@ -166,7 +166,7 @@ func (c *SessionConfig) Normalize() {
 		c.CompactMode = "harness"
 	}
 	if c.CompactTokens < 4096 {
-		c.CompactTokens = 500_000
+		c.CompactTokens = 900_000
 	}
 	if c.CompactPercent < 10 || c.CompactPercent > 100 {
 		c.CompactPercent = 90
