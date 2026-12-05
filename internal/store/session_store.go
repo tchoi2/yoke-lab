@@ -1533,3 +1533,34 @@ func (s *SessionStore) SettlePausedOrInterrupted(queueContinuation bool) (int, e
 func (s *SessionStore) RecoverInterruptedRuns() (int, error) {
 	return s.SettlePausedOrInterrupted(false)
 }
+
+// ActiveToolSteps returns all root & subagent tool executions started during any currently active run,
+// plus the start timestamp of the active root run so mid-turn UI loads have full context.
+func (s *SessionStore) ActiveToolSteps() ([]ActiveToolStep, string) {
+	var runStartedAt string
+	_ = s.db.QueryRow(`SELECT COALESCE(MIN(started_at), '') FROM runs WHERE state IN ('active', 'settling')`).Scan(&runStartedAt)
+	if runStartedAt == "" {
+		return nil, ""
+	}
+	rows, err := s.db.Query(`
+		SELECT t.call_id, t.agent_id, a.role, t.tool_name, t.args_json, t.status, t.output_text, t.duration_ms, t.started_at
+		FROM tool_executions t
+		JOIN agents a ON a.id = t.agent_id
+		WHERE t.started_at >= ?
+		ORDER BY t.rowid ASC`, runStartedAt)
+	if err != nil {
+		return nil, runStartedAt
+	}
+	defer rows.Close()
+	var out []ActiveToolStep
+	for rows.Next() {
+		var st ActiveToolStep
+		if rows.Scan(&st.CallID, &st.AgentID, &st.AgentRole, &st.ToolName, &st.ArgsJSON, &st.Status, &st.OutputText, &st.DurationMs, &st.StartedAt) == nil {
+			if len(st.OutputText) > 4096 {
+				st.OutputText = st.OutputText[:4096] + "\n...[truncated]..."
+			}
+			out = append(out, st)
+		}
+	}
+	return out, runStartedAt
+}

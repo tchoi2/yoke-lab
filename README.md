@@ -36,8 +36,8 @@ tawl web
 
 ```bash
 # Bots & Templates
-tawl bots templates                                         # List templates in ~/tawl/templates/<name>
-tawl bots create --id ops-cos --template chief-of-staff     # Copy to ~/tawl/bots/ops-cos, git init + commit, send first_message
+tawl bots templates                                                       # List templates in ~/tawl/templates/<name>
+tawl bots create --id ops-cos --dir ~/tawl/bots/ops-cos --template chief-of-staff # Copy template to dir, git init + commit, send first_message
 
 # Sessions & Orchestration
 tawl sessions ls [--all]                                    # List active (or archived) sessions

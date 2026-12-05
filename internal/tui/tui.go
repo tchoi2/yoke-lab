@@ -3,6 +3,7 @@ package tui
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -210,6 +211,35 @@ func (v *InlineViewport) redrawinnerLocked() {
 	v.drawnLines = len(frame)
 }
 
+func summarizeToolArgsTUI(name, raw string) string {
+	var m map[string]any
+	if json.Unmarshal([]byte(raw), &m) == nil {
+		for _, k := range []string{"command", "path", "role", "title", "session_id", "prompt"} {
+			if v, ok := m[k].(string); ok && strings.TrimSpace(v) != "" {
+				s := strings.ReplaceAll(strings.TrimSpace(v), "\n", " ")
+				if len(s) > 76 {
+					s = s[:76] + "..."
+				}
+				if name == "spawn_agent" && k == "role" {
+					if p, pok := m["prompt"].(string); pok && p != "" {
+						ps := strings.ReplaceAll(strings.TrimSpace(p), "\n", " ")
+						if len(ps) > 56 {
+							ps = ps[:56] + "..."
+						}
+						return fmt.Sprintf("[%s] %s", s, ps)
+					}
+				}
+				return s
+			}
+		}
+	}
+	s := strings.ReplaceAll(raw, "\n", " ")
+	if len(s) > 76 {
+		s = s[:76] + "..."
+	}
+	return s
+}
+
 func renderEventToViewport(vp *InlineViewport, ev engine.Event, model string) {
 	switch ev.Type {
 	case engine.EventSubmission:
@@ -228,18 +258,31 @@ func renderEventToViewport(vp *InlineViewport, ev engine.Event, model string) {
 		vp.SetStatus(fmt.Sprintf("✍️  [%s] streaming...", model))
 		vp.AppendDelta(ev.Text)
 	case engine.EventToolStart:
-		argPreview := strings.ReplaceAll(ev.ToolArgs, "\n", " ")
-		if len(argPreview) > 72 {
-			argPreview = argPreview[:72] + "..."
+		prefix := ""
+		if ev.AgentRole != "" {
+			prefix = fmt.Sprintf("%s  ↳ [%s]%s ", ansiDim, ev.AgentRole, ansiReset)
 		}
-		vp.PrintCommittedLine(fmt.Sprintf("%s🔧 %s%s %s%s%s", ansiCyan, ev.ToolName, ansiReset, ansiDim, argPreview, ansiReset))
-		vp.SetStatus(fmt.Sprintf("▶ running %s...", ev.ToolName))
+		argPreview := summarizeToolArgsTUI(ev.ToolName, ev.ToolArgs)
+		vp.PrintCommittedLine(fmt.Sprintf("%s%s🔧 %s%s %s%s%s", prefix, ansiCyan, ev.ToolName, ansiReset, ansiDim, argPreview, ansiReset))
+		if ev.AgentRole != "" {
+			vp.SetStatus(fmt.Sprintf("▶ [%s] %s %s", ev.AgentRole, ev.ToolName, argPreview))
+		} else {
+			vp.SetStatus(fmt.Sprintf("▶ %s %s", ev.ToolName, argPreview))
+		}
 	case engine.EventToolEnd:
+		prefix := "  "
+		if ev.AgentRole != "" {
+			prefix = fmt.Sprintf("    %s[%s]%s ", ansiDim, ev.AgentRole, ansiReset)
+		}
 		icon := ansiGreen + "✓" + ansiReset
 		if ev.IsError {
 			icon = ansiRed + "✗" + ansiReset
 		}
-		vp.PrintCommittedLine(fmt.Sprintf("  %s %s completed", icon, ev.ToolName))
+		durStr := ""
+		if ev.DurationMs > 0 {
+			durStr = fmt.Sprintf(" (%dms)", ev.DurationMs)
+		}
+		vp.PrintCommittedLine(fmt.Sprintf("%s%s %s%s", prefix, icon, ev.ToolName, durStr))
 		vp.SetStatus(fmt.Sprintf("⚡ [%s] continuing...", model))
 	case engine.EventCompact:
 		vp.PrintCommittedLine(fmt.Sprintf("%s📦 %s%s", ansiYellow, ev.Text, ansiReset))
@@ -939,15 +982,24 @@ func RunSyncedTUI(ctx context.Context, cli *api.Client, opts SyncedTUIOptions) e
 		case line == "/add-bot" || strings.HasPrefix(line, "/add-bot "):
 			parts := strings.Fields(strings.TrimPrefix(line, "/add-bot"))
 			slug := ""
+			botDir := ""
 			tmpl := "chief-of-staff"
 			if len(parts) >= 1 {
 				slug = parts[0]
 			}
 			if len(parts) >= 2 {
-				tmpl = parts[1]
+				if strings.Contains(parts[1], "/") || strings.HasPrefix(parts[1], "~") || strings.HasPrefix(parts[1], ".") {
+					botDir = parts[1]
+					if len(parts) >= 3 {
+						tmpl = parts[2]
+					}
+				} else {
+					tmpl = parts[1]
+				}
 			}
 			meta, cerr := cli.CreateSession(ctx, sessionmanager.CreateSessionReq{
 				ID:               slug,
+				Cwd:              botDir,
 				Kind:             store.KindBot,
 				Template:         tmpl,
 				Model:            opts.Model,

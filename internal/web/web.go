@@ -191,6 +191,228 @@ func (s *Server) hostAndAuthGuard(next http.Handler) http.Handler {
 	})
 }
 
+type ThoughtView struct {
+	Preview string
+	Text    string
+}
+
+type ToolCallView struct {
+	ID         string
+	Name       string
+	Icon       string
+	Summary    string
+	ArgsPretty string
+	Output     string
+	HasOutput  bool
+	IsError    bool
+}
+
+type TranscriptBlock struct {
+	Kind        string // "user" | "summary" | "model"
+	CreatedAt   string
+	RunID       string
+	UserTexts   []string
+	FailedError string
+	SummaryText string
+	Thoughts    []ThoughtView
+	Tools       []ToolCallView
+	ModelTexts  []string
+}
+
+func summarizeToolCall(name string, raw json.RawMessage) (icon string, summary string, pretty string) {
+	icon = "🔧"
+	switch name {
+	case "bash":
+		icon = "⚡"
+	case "read":
+		icon = "📄"
+	case "write":
+		icon = "📝"
+	case "edit":
+		icon = "✏️"
+	case "view_image":
+		icon = "🖼️"
+	case "spawn_agent":
+		icon = "🤖"
+	case "session_create":
+		icon = "🌿"
+	case "session_list", "session_read", "session_inspect", "session_send", "session_message", "session_followup", "session_stop", "session_cancel", "session_archive":
+		icon = "🔗"
+	}
+
+	var m map[string]any
+	if json.Unmarshal(raw, &m) == nil {
+		if b, err := json.MarshalIndent(m, "", "  "); err == nil {
+			pretty = string(b)
+		}
+		clip := func(s string, max int) string {
+			s = strings.Join(strings.Fields(s), " ")
+			if len(s) > max {
+				return s[:max] + "…"
+			}
+			return s
+		}
+		switch name {
+		case "bash":
+			if cmd, ok := m["command"].(string); ok && cmd != "" {
+				summary = clip(cmd, 88)
+			}
+		case "read", "write", "edit", "view_image":
+			if p, ok := m["path"].(string); ok && p != "" {
+				summary = p
+				if sl, ok1 := m["start_line"].(float64); ok1 && sl > 0 {
+					if el, ok2 := m["end_line"].(float64); ok2 && el > 0 {
+						summary = fmt.Sprintf("%s (L%d–%d)", p, int(sl), int(el))
+					} else {
+						summary = fmt.Sprintf("%s (from L%d)", p, int(sl))
+					}
+				}
+			}
+		case "spawn_agent":
+			role, _ := m["role"].(string)
+			pr, _ := m["prompt"].(string)
+			if role != "" && pr != "" {
+				summary = fmt.Sprintf("[%s] %s", role, clip(pr, 74))
+			} else if role != "" {
+				summary = "[" + role + "]"
+			} else {
+				summary = clip(pr, 84)
+			}
+		case "session_create":
+			t, _ := m["title"].(string)
+			c, _ := m["cwd"].(string)
+			if t != "" && c != "" {
+				summary = fmt.Sprintf("%s (%s)", t, c)
+			} else {
+				summary = t
+			}
+		default:
+			if sid, ok := m["session_id"].(string); ok && sid != "" {
+				summary = sid
+			}
+		}
+	}
+	if pretty == "" {
+		pretty = string(raw)
+	}
+	return icon, summary, pretty
+}
+
+func oneLineThoughtPreview(s string) string {
+	for _, line := range strings.Split(strings.TrimSpace(s), "\n") {
+		l := strings.TrimSpace(strings.TrimLeft(line, "#*- "))
+		if l != "" {
+			if len(l) > 84 {
+				return l[:84] + "…"
+			}
+			return l
+		}
+	}
+	return ""
+}
+
+func buildTranscript(msgs []store.Message, failedRuns map[string]string) []TranscriptBlock {
+	var blocks []TranscriptBlock
+	toolIdx := map[string]*struct{ bIdx, tIdx int }{}
+
+	for _, m := range msgs {
+		switch m.Role {
+		case "compaction_summary":
+			var sb strings.Builder
+			for _, p := range m.Parts {
+				if p.Text != "" {
+					sb.WriteString(p.Text)
+				}
+			}
+			blocks = append(blocks, TranscriptBlock{
+				Kind:        "summary",
+				CreatedAt:   m.CreatedAt,
+				SummaryText: sb.String(),
+			})
+
+		case "user":
+			var userTexts []string
+			for _, p := range m.Parts {
+				if p.FunctionResponse != nil {
+					outStr := ""
+					if v, ok := p.FunctionResponse.Response["output"].(string); ok {
+						outStr = v
+					} else if v, ok := p.FunctionResponse.Response["error"].(string); ok {
+						outStr = v
+					}
+					isErr, _ := p.FunctionResponse.Response["is_error"].(bool)
+					if ref, exists := toolIdx[p.FunctionResponse.ID]; exists {
+						tc := &blocks[ref.bIdx].Tools[ref.tIdx]
+						tc.Output = outStr
+						tc.HasOutput = true
+						tc.IsError = isErr
+					}
+				} else if strings.TrimSpace(p.Text) != "" {
+					// Strip internal <memory_reloaded> wrapper if present so user chat bubble stays clean
+					txt := p.Text
+					if idx := strings.LastIndex(txt, "</memory_reloaded>"); idx >= 0 {
+						txt = strings.TrimSpace(txt[idx+len("</memory_reloaded>"):])
+					}
+					if txt != "" {
+						userTexts = append(userTexts, txt)
+					}
+				}
+			}
+			if len(userTexts) > 0 {
+				errStr := ""
+				if failedRuns != nil {
+					errStr = failedRuns[m.RunID]
+				}
+				blocks = append(blocks, TranscriptBlock{
+					Kind:        "user",
+					CreatedAt:   m.CreatedAt,
+					RunID:       m.RunID,
+					UserTexts:   userTexts,
+					FailedError: errStr,
+				})
+			}
+
+		case "model":
+			// Merge consecutive model steps of the same turn so multi-step tool runs read as one cohesive turn!
+			var target *TranscriptBlock
+			if len(blocks) > 0 && blocks[len(blocks)-1].Kind == "model" && blocks[len(blocks)-1].RunID == m.RunID {
+				target = &blocks[len(blocks)-1]
+			} else {
+				blocks = append(blocks, TranscriptBlock{
+					Kind:      "model",
+					CreatedAt: m.CreatedAt,
+					RunID:     m.RunID,
+				})
+				target = &blocks[len(blocks)-1]
+			}
+			bIdx := len(blocks) - 1
+
+			for _, p := range m.Parts {
+				if p.Thought && strings.TrimSpace(p.Text) != "" {
+					target.Thoughts = append(target.Thoughts, ThoughtView{
+						Preview: oneLineThoughtPreview(p.Text),
+						Text:    strings.TrimSpace(p.Text),
+					})
+				} else if p.FunctionCall != nil {
+					ic, sum, pretty := summarizeToolCall(p.FunctionCall.Name, p.FunctionCall.Args)
+					target.Tools = append(target.Tools, ToolCallView{
+						ID:         p.FunctionCall.ID,
+						Name:       p.FunctionCall.Name,
+						Icon:       ic,
+						Summary:    sum,
+						ArgsPretty: pretty,
+					})
+					tIdx := len(target.Tools) - 1
+					toolIdx[p.FunctionCall.ID] = &struct{ bIdx, tIdx int }{bIdx: bIdx, tIdx: tIdx}
+				} else if !p.Thought && strings.TrimSpace(p.Text) != "" {
+					target.ModelTexts = append(target.ModelTexts, p.Text)
+				}
+			}
+		}
+	}
+	return blocks
+}
+
 type indexViewData struct {
 	Status                sessionmanager.ManagerStatus
 	Sessions              []store.SessionIndexRow
@@ -199,6 +421,7 @@ type indexViewData struct {
 	ShowArchived          bool
 	ActiveID              string
 	Details               *sessionmanager.FullSessionDetails
+	Transcript            []TranscriptBlock
 	Models                []provider.ModelSpec
 	Templates             []templates.TemplateInfo
 	TemplatesDir          string
@@ -287,6 +510,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	if activeID != "" {
 		if det, err := s.mgr.InspectSessionFull(activeID, 150); err == nil {
 			data.Details = &det
+			data.Transcript = buildTranscript(det.Messages, det.FailedRuns)
 		}
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")

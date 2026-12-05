@@ -220,6 +220,8 @@ type InspectResponse struct {
 	Inbox            store.SessionInbox        `json:"inbox"`
 	Schedules        []store.Schedule          `json:"schedules"`
 	Messages         []store.Message           `json:"messages"`
+	ActiveSteps      []store.ActiveToolStep    `json:"active_steps,omitempty"`
+	ActiveRunStart   string                    `json:"active_run_start,omitempty"`
 	FailedRuns       map[string]string         `json:"failed_runs,omitempty"`
 	Pending          []store.Submission        `json:"pending,omitempty"`
 	Models           []provider.ModelSpec      `json:"models,omitempty"`
@@ -247,6 +249,8 @@ func (s *Server) handleInspectSession(w http.ResponseWriter, r *http.Request) {
 		Inbox:            d.Inbox,
 		Schedules:        d.Schedules,
 		Messages:         d.Messages,
+		ActiveSteps:      d.ActiveSteps,
+		ActiveRunStart:   d.ActiveRunStart,
 		FailedRuns:       d.FailedRuns,
 		Pending:          d.Inbox.Queued,
 		Models:           d.Models,

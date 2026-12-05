@@ -120,15 +120,20 @@ func TestAPISocketAndWebSecurityGuards(t *testing.T) {
 		t.Fatalf("expected cos bot session to show Effective: 500k tokens (out of 1049k window)")
 	}
 
-	// Verify Web UI `New Bot` (+ Add bot) copies into bots/<slug>, runs git init + commit, pins, and sends first_message!
+	// Verify Web UI `New Bot` (+ Add bot) accepts explicit Bot Directory input, runs git init + commit, pins, and sends first_message!
+	if !strings.Contains(html, `id="bot-cwd-input"`) {
+		t.Fatalf("expected New Bot modal to render editable bot-cwd-input directory field")
+	}
 	noRedirectClient := &http.Client{
 		CheckRedirect: func(req *http.Request, via []*http.Request) error { return http.ErrUseLastResponse },
 	}
+	customBotRepo := filepath.Join(tmp, "custom-bots", "ops-cos")
 	botForm := url.Values{
 		"is_bot":   {"1"},
 		"template": {"chief-of-staff"},
 		"title":    {"Ops Chief"},
 		"id":       {"ops-cos"},
+		"cwd":      {customBotRepo},
 		"model":    {"gemini-4-neon"},
 		"effort":   {"high"},
 	}
@@ -138,12 +143,11 @@ func TestAPISocketAndWebSecurityGuards(t *testing.T) {
 	}
 	_ = botResp.Body.Close()
 
-	botRepo := filepath.Join(tmp, "bots", "ops-cos")
-	if _, err := os.Stat(filepath.Join(botRepo, ".tawl", "session.json")); err != nil {
-		t.Fatalf("expected bots/ops-cos/.tawl/session.json: %v", err)
+	if _, err := os.Stat(filepath.Join(customBotRepo, ".tawl", "session.json")); err != nil {
+		t.Fatalf("expected custom-bots/ops-cos/.tawl/session.json: %v", err)
 	}
-	if gitOut, gerr := exec.Command("git", "-C", botRepo, "log", "-n", "1", "--oneline").CombinedOutput(); gerr != nil || !strings.Contains(string(gitOut), "initialize chief-of-staff") {
-		t.Fatalf("expected initial git commit in bots/ops-cos, got %v / %s", gerr, string(gitOut))
+	if gitOut, gerr := exec.Command("git", "-C", customBotRepo, "log", "-n", "1", "--oneline").CombinedOutput(); gerr != nil || !strings.Contains(string(gitOut), "initialize chief-of-staff") {
+		t.Fatalf("expected initial git commit in custom-bots/ops-cos, got %v / %s", gerr, string(gitOut))
 	}
 
 	// Wait briefly for first_message turn ("Read MEMORY.md Introduce yourself briefly...") to complete on noopProv

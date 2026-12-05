@@ -40,12 +40,14 @@ type Event struct {
 	SubmissionID int64     `json:"submission_id,omitempty"`
 	RunID        string    `json:"run_id,omitempty"`
 	AgentID      string    `json:"agent_id,omitempty"`
+	AgentRole    string    `json:"agent_role,omitempty"`
 	Source       string    `json:"source,omitempty"`
 	DeliveryMode string    `json:"delivery_mode,omitempty"`
 	Text         string    `json:"text,omitempty"`
 	CallID       string    `json:"call_id,omitempty"`
 	ToolName     string    `json:"tool_name,omitempty"`
 	ToolArgs     string    `json:"tool_args,omitempty"`
+	DurationMs   int64     `json:"duration_ms,omitempty"`
 	IsError      bool      `json:"is_error,omitempty"`
 	InputTokens  int       `json:"input_tokens,omitempty"`
 	CachedTokens int       `json:"cached_tokens,omitempty"`
@@ -86,6 +88,7 @@ type Engine struct {
 	lastMemSHA256 string
 	toolReg       *tools.Registry
 	activeAgents  atomic.Int32
+	agentRoles    sync.Map
 }
 
 func New(sessionID, cwd string, kind store.SessionKind, cfg config.Config, st *store.SessionStore, prov provider.Provider, sc tools.SessionController) *Engine {
@@ -132,11 +135,26 @@ func (e *Engine) activeSessionConfig() store.SessionConfig {
 	return sc
 }
 
+func (e *Engine) roleForAgent(agentID string) string {
+	if agentID == "" || agentID == "root" {
+		return ""
+	}
+	if v, ok := e.agentRoles.Load(agentID); ok {
+		if s, ok2 := v.(string); ok2 {
+			return s
+		}
+	}
+	return agentID
+}
+
 func (e *Engine) emit(ev Event) {
 	if e.OnEvent == nil {
 		return
 	}
 	ev.SessionID = e.SessionID
+	if ev.AgentRole == "" && ev.AgentID != "" && ev.AgentID != "root" {
+		ev.AgentRole = e.roleForAgent(ev.AgentID)
+	}
 	if ev.Timestamp == "" {
 		ev.Timestamp = time.Now().UTC().Format(time.RFC3339Nano)
 	}
@@ -405,7 +423,7 @@ func (e *Engine) executeAgentLoop(
 				}
 			},
 			OnThoughtDelta: func(d string) {
-				if agentID == "root" {
+				if !strings.HasPrefix(agentID, "flush_") {
 					e.emit(Event{Type: EventThoughtDelta, RunID: runID, AgentID: agentID, Text: d})
 				}
 			},
@@ -476,7 +494,7 @@ func (e *Engine) executeAgentLoop(
 				_ = e.Store.TransitionStep(sid, store.StepStateSettled, 0, 0, 0, 0, err.Error())
 				return out, err
 			}
-			if agentID == "root" {
+			if !strings.HasPrefix(agentID, "flush_") {
 				e.emit(Event{Type: EventToolStart, RunID: runID, AgentID: agentID, CallID: c.ID, ToolName: c.Name, ToolArgs: string(c.Args)})
 			}
 		}
@@ -554,8 +572,12 @@ func (e *Engine) executeAgentLoop(
 				_ = e.Store.RecordToolDone(fc.ID, st, execOut.OutputText, execOut.SpillPath, execOut.IsTruncated, dur)
 				_ = e.Store.TransitionStep(stepID, store.StepStateSettled, 0, 0, 0, 0, errTxt)
 
-				if agentID == "root" {
-					e.emit(Event{Type: EventToolEnd, RunID: runID, AgentID: agentID, CallID: fc.ID, ToolName: fc.Name, Text: execOut.OutputText, IsError: execOut.IsError})
+				if !strings.HasPrefix(agentID, "flush_") {
+					preview := execOut.OutputText
+					if len(preview) > 4096 {
+						preview = preview[:4096] + "\n...[truncated]..."
+					}
+					e.emit(Event{Type: EventToolEnd, RunID: runID, AgentID: agentID, CallID: fc.ID, ToolName: fc.Name, Text: preview, DurationMs: dur, IsError: execOut.IsError})
 				}
 				results[i] = callResult{idx: i, out: execOut}
 			}(idx, c, stepIDs[idx])
@@ -694,6 +716,8 @@ func (e *Engine) RunSubagentAtDepth(ctx context.Context, parentAgentID string, d
 	defer e.activeAgents.Add(-1)
 
 	subID := "sub_" + strings.ReplaceAll(uuid.NewString()[:10], "-", "")
+	e.agentRoles.Store(subID, role)
+	defer e.agentRoles.Delete(subID)
 	if err := e.Store.EnsureAgentAtDepth(subID, parentAgentID, depth, role, taskPrompt); err != nil {
 		return "", err
 	}
@@ -701,6 +725,9 @@ func (e *Engine) RunSubagentAtDepth(ctx context.Context, parentAgentID string, d
 
 	subReg := tools.NewRegistry(e.SessionID, e.Cwd, e.Store)
 	subReg.ReadOnly = readOnly
+	subReg.OnBashChunk = func(callID, chunk string) {
+		e.emit(Event{Type: EventToolChunk, AgentID: subID, AgentRole: role, CallID: callID, ToolName: "bash", Text: chunk})
+	}
 	if depth < sc.MaxDepth {
 		subReg.Subagents = depthSubagentAdapter{eng: e, parentID: subID, depth: depth}
 	}

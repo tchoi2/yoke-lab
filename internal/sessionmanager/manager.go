@@ -96,6 +96,8 @@ type FullSessionDetails struct {
 	Inbox            store.SessionInbox        `json:"inbox"`
 	Schedules        []store.Schedule          `json:"schedules"`
 	Messages         []store.Message           `json:"messages"`
+	ActiveSteps      []store.ActiveToolStep    `json:"active_steps,omitempty"`
+	ActiveRunStart   string                    `json:"active_run_start,omitempty"`
 	FailedRuns       map[string]string         `json:"failed_runs,omitempty"`
 	Models           []provider.ModelSpec      `json:"models"`
 	Providers        []provider.ProviderStatus `json:"providers"`
@@ -1067,6 +1069,7 @@ func (m *Manager) InspectSessionFull(sessionID string, tail int) (FullSessionDet
 	}
 	win := m.prov.ContextWindow(sc.Model)
 	effTok := provider.EffectiveCompactTokens(win, sc.CompactPercent, sc.CompactTokens)
+	activeSteps, activeStart := st.ActiveToolSteps()
 
 	return FullSessionDetails{
 		Session:          row,
@@ -1076,6 +1079,8 @@ func (m *Manager) InspectSessionFull(sessionID string, tail int) (FullSessionDet
 		Inbox:            inbox,
 		Schedules:        scheds,
 		Messages:         msgs,
+		ActiveSteps:      activeSteps,
+		ActiveRunStart:   activeStart,
 		FailedRuns:       st.FailedRunErrors(),
 		Models:           m.CatalogModels(),
 		Providers:        m.ProviderStatuses(),

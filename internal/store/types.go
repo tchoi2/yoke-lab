@@ -216,6 +216,18 @@ type SessionUsage struct {
 	TotalCostUSD float64 `json:"total_cost_usd"`
 }
 
+type ActiveToolStep struct {
+	CallID     string `json:"call_id"`
+	AgentID    string `json:"agent_id"`
+	AgentRole  string `json:"agent_role"`
+	ToolName   string `json:"tool_name"`
+	ArgsJSON   string `json:"args_json"`
+	Status     string `json:"status"` // "IN_FLIGHT" | "COMPLETED" | "ERROR"
+	OutputText string `json:"output_text,omitempty"`
+	DurationMs int64  `json:"duration_ms,omitempty"`
+	StartedAt  string `json:"started_at"`
+}
+
 type SessionIndexRow struct {
 	SessionMeta
 	Model         string  `json:"model"`

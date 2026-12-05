@@ -293,9 +293,70 @@
       width: 100%;
       padding: 4px 2px;
       font-size: 15px;
-      line-height: 1.68;
-      white-space: pre-wrap;
+      line-height: 1.66;
       word-break: break-word;
+    }
+    .md-body { line-height: 1.66; font-size: 15px; }
+    .md-body p { margin: 0 0 10px 0; }
+    .md-body p:last-child { margin-bottom: 0; }
+    .md-body h1, .md-body h2, .md-body h3, .md-body h4 {
+      margin: 14px 0 6px 0;
+      line-height: 1.3;
+      font-weight: 600;
+    }
+    .md-body h1 { font-size: 19px; }
+    .md-body h2 { font-size: 17px; }
+    .md-body h3 { font-size: 15.5px; }
+    .md-body ul, .md-body ol { margin: 4px 0 10px 20px; padding: 0; }
+    .md-body li { margin: 3px 0; }
+    .md-body code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12.5px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      padding: 1px 5px;
+      border-radius: 5px;
+    }
+    .md-body pre {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      overflow-x: auto;
+      margin: 8px 0 12px 0;
+    }
+    .md-body pre code {
+      background: none;
+      border: none;
+      padding: 0;
+      font-size: 12.5px;
+    }
+    .md-body table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 10px 0 12px 0;
+      font-size: 13px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+    }
+    .md-body th, .md-body td {
+      border: 1px solid var(--border);
+      padding: 6px 10px;
+      text-align: left;
+      vertical-align: top;
+    }
+    .md-body th {
+      background: var(--panel);
+      font-weight: 600;
+      font-size: 12px;
+    }
+    .md-body blockquote {
+      margin: 8px 0;
+      padding: 4px 12px;
+      border-left: 3px solid var(--accent);
+      color: var(--muted);
     }
     .msg-summary {
       background: var(--accent-soft);
@@ -303,6 +364,7 @@
       border-radius: 12px;
       padding: 12px 16px;
       font-size: 13px;
+      white-space: pre-wrap;
     }
     .msg-meta {
       font-size: 11px;
@@ -313,19 +375,61 @@
       gap: 6px;
     }
     details.tool-pill {
-      margin: 8px 0;
+      margin: 5px 0;
       background: var(--panel);
       border: 1px solid var(--border);
       border-radius: 10px;
-      padding: 7px 12px;
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 12px;
+      padding: 6px 11px;
+      font-size: 12.5px;
       color: var(--muted);
     }
     details.tool-pill summary {
       cursor: pointer;
       font-weight: 500;
       color: var(--text);
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      list-style: none;
+    }
+    details.tool-pill summary::-webkit-details-marker { display: none; }
+    .tool-sum-arg {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11.5px;
+      color: var(--muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      flex: 1;
+      min-width: 0;
+    }
+    .tool-io-box {
+      margin-top: 7px;
+      padding-top: 7px;
+      border-top: 1px solid var(--border);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11.5px;
+      white-space: pre-wrap;
+      max-height: 300px;
+      overflow-y: auto;
+      color: var(--text);
+    }
+    .subagent-children {
+      margin: 5px 0 3px 14px;
+      padding-left: 10px;
+      border-left: 2px solid var(--border-strong);
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    @keyframes tawlPulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.45; transform: scale(0.92); }
+    }
+    .spin-spark {
+      display: inline-block;
+      color: var(--accent);
+      animation: tawlPulse 1.2s ease-in-out infinite;
     }
 
     /* Post-Send Queued / Steer Banner Card */
@@ -696,54 +800,84 @@
             </div>
           {{end}}
 
-          {{range .Details.Messages}}
-            {{if eq .Role "user"}}
-              <div class="msg-user">
-                {{- range .Parts -}}
-                  {{- if .FunctionResponse -}}
-                    <details class="tool-pill"><summary>📎 {{.FunctionResponse.Name}} output</summary>{{index .FunctionResponse.Response "output"}}</details>
-                  {{- else if .Text -}}
-                    <div>{{.Text}}</div>
-                  {{- end -}}
-                {{- end -}}
-              </div>
-              {{- $errMsg := index $.Details.FailedRuns .RunID -}}
-              {{- if $errMsg -}}
+          {{range .Transcript}}
+            {{if eq .Kind "user"}}
+              {{range .UserTexts}}
+                <div class="msg-user">{{.}}</div>
+              {{end}}
+              {{if .FailedError}}
                 <div style="background:var(--red-soft);border:1px solid var(--red);border-radius:12px;padding:10px 14px;font-size:13px;color:var(--red);display:flex;justify-content:space-between;align-items:center;gap:12px;">
-                  <div>
-                    <strong>⚠ Turn failed:</strong> {{$errMsg}}
-                  </div>
+                  <div><strong>⚠ Turn failed:</strong> {{.FailedError}}</div>
                   <button type="button" class="sm-btn" style="flex-shrink:0;"
-                          onclick="retryPrompt({{range .Parts}}{{if .Text}}{{json .Text}}{{end}}{{end}})">
+                          onclick="retryPrompt({{if .UserTexts}}{{json (index .UserTexts 0)}}{{else}}''{{end}})">
                     ↻ Retry
                   </button>
                 </div>
-              {{- end -}}
-            {{else if eq .Role "compaction_summary"}}
+              {{end}}
+            {{else if eq .Kind "summary"}}
               <div class="msg-summary">
                 <div class="msg-meta" style="color:var(--accent);font-weight:600;">📦 Compacted Context Summary &bull; {{.CreatedAt}}</div>
-                {{- range .Parts -}}{{if .Text}}<div>{{.Text}}</div>{{end}}{{- end -}}
+                <div>{{.SummaryText}}</div>
               </div>
             {{else}}
               <div class="msg-model">
-                {{- range .Parts -}}
-                  {{- if .Thought -}}
-                    <details class="tool-pill"><summary>💭 Thinking</summary>{{.Text}}</details>
-                  {{- else if .FunctionCall -}}
-                    <details class="tool-pill"><summary>🔧 {{.FunctionCall.Name}}</summary>{{printf "%s" .FunctionCall.Args}}</details>
-                  {{- else if .Text -}}
-                    <div>{{.Text}}</div>
-                  {{- end -}}
-                {{- end -}}
+                {{range .Thoughts}}
+                  <details class="tool-pill">
+                    <summary>
+                      <span>💭</span>
+                      <span style="font-weight:600;">Thinking</span>
+                      {{if .Preview}}<span class="tool-sum-arg">— {{.Preview}}</span>{{end}}
+                    </summary>
+                    <div class="tool-io-box">{{.Text}}</div>
+                  </details>
+                {{end}}
+                {{range .Tools}}
+                  <details class="tool-pill" data-call-id="{{.ID}}">
+                    <summary>
+                      <span style="color:{{if .IsError}}var(--red){{else if .HasOutput}}var(--green){{else}}var(--accent){{end}};font-weight:700;">
+                        {{if .IsError}}✗{{else if .HasOutput}}✓{{else}}⏳{{end}}
+                      </span>
+                      <span>{{.Icon}} <strong>{{.Name}}</strong></span>
+                      {{if .Summary}}<span class="tool-sum-arg">{{.Summary}}</span>{{end}}
+                    </summary>
+                    <div class="tool-io-box"><strong>Input:</strong>
+{{.ArgsPretty}}{{if .HasOutput}}
+
+<strong>Output:</strong>
+{{.Output}}{{end}}</div>
+                  </details>
+                {{end}}
+                {{range .ModelTexts}}
+                  <div class="md-body js-md" data-raw-md="{{.}}">{{.}}</div>
+                {{end}}
               </div>
             {{end}}
           {{end}}
 
-          <!-- Live Streaming Card -->
-          <div id="live-stream-card" class="msg-model" style="display:none;padding:12px 16px;background:var(--card);border:1px solid var(--border);border-radius:14px;">
-            <div class="msg-meta" style="color:var(--accent);font-weight:600;">✶ Working...</div>
+          <!-- Live Streaming Card (Rich Step-by-Step Progress, Subagent Tree, Thinking & Live Bash Output!) -->
+          <div id="live-stream-card" class="msg-model" style="display:{{if eq .Details.Session.ActiveStatus "running"}}block{{else}}none{{end}};padding:12px 16px;background:var(--card);border:1px solid var(--border-strong);border-radius:14px;box-shadow:var(--shadow);">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:6px;">
+              <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+                <span class="spin-spark" style="font-size:15px;">✶</span>
+                <span id="live-status-label" style="font-size:13px;font-weight:600;color:var(--accent);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+                  Working...
+                </span>
+                <span id="live-elapsed" style="font-size:11.5px;color:var(--muted);font-variant-numeric:tabular-nums;"></span>
+              </div>
+              <button type="button" class="sm-btn danger" style="padding:3px 9px;font-size:11.5px;flex-shrink:0;" onclick="cancelSession()" title="Stop active run">
+                ⏹ Stop
+              </button>
+            </div>
+            <details id="live-thought-pill" class="tool-pill" style="display:none;">
+              <summary>
+                <span>💭</span>
+                <span style="font-weight:600;">Thinking</span>
+                <span id="live-thought-preview" class="tool-sum-arg"></span>
+              </summary>
+              <div id="live-thought-body" class="tool-io-box"></div>
+            </details>
             <div id="live-tools"></div>
-            <div id="live-text"></div>
+            <div id="live-text" class="md-body" style="margin-top:8px;"></div>
           </div>
 
           <!-- Queued Submissions (with Post-Send "Steer" button when session is working!) -->
@@ -1112,15 +1246,17 @@
         <div class="field-grid">
           <div class="field-lbl" style="margin-bottom:0;">
             <span>Bot Display Name</span>
-            <input id="bot-title-input" class="field-input" name="title" placeholder="Chief of Staff" oninput="syncBotSlugPreview()" required />
+            <input id="bot-title-input" class="field-input" name="title" placeholder="Chief of Staff" oninput="this.dataset.touched='1';syncBotSlugPreview()" required />
           </div>
           <div class="field-lbl" style="margin-bottom:0;">
-            <span>Bot Slug (<code>bots/&lt;slug&gt;</code>)</span>
+            <span>Bot Slug (Session ID)</span>
             <input id="bot-slug-input" class="field-input" name="id" placeholder="e.g. cos or ops-cos" oninput="syncBotSlugPreview()" />
           </div>
         </div>
-        <div id="bot-repo-preview" style="font-size:11.5px;color:var(--accent);margin-top:-4px;">
-          Repo: <code>{{.BotsDir}}/chief-of-staff</code> (<code>git init</code> + initial commit)
+
+        <div class="field-lbl" style="margin-bottom:0;">
+          <span>Bot Directory (where <code>MEMORY.md</code>, <code>memory/</code>, <code>check.sh</code> &amp; git repo are stored)</span>
+          <input id="bot-cwd-input" class="field-input" name="cwd" placeholder="{{.BotsDir}}/chief-of-staff" oninput="this.dataset.touched='1'" required />
         </div>
 
         <div class="field-grid">
@@ -1224,9 +1360,9 @@
       const slugVal = document.getElementById('bot-slug-input')?.value?.trim();
       const titleVal = document.getElementById('bot-title-input')?.value?.trim();
       const slug = slugVal ? slugifyJS(slugVal) : slugifyJS(titleVal || 'chief-of-staff');
-      const el = document.getElementById('bot-repo-preview');
-      if (el) {
-        el.innerHTML = 'Repo: <code>' + BOTS_DIR + '/' + slug + '</code> (<code>git init</code> + initial commit)';
+      const cwdInput = document.getElementById('bot-cwd-input');
+      if (cwdInput && !cwdInput.dataset.touched) {
+        cwdInput.value = BOTS_DIR + '/' + slug;
       }
     }
 
@@ -1264,6 +1400,8 @@
     function openBotModal() {
       const modal = document.getElementById('bot-modal');
       if (!modal) return;
+      const cwdInput = document.getElementById('bot-cwd-input');
+      if (cwdInput) delete cwdInput.dataset.touched;
       onBotTemplateChange();
       modal.classList.add('open');
       setTimeout(() => document.getElementById('bot-slug-input')?.focus(), 40);
@@ -1683,6 +1821,263 @@
       if (r.ok) window.location.reload();
     };
 
+    // Lightweight, dependency-free Markdown -> safe HTML renderer (tables, fenced code, headings, lists, inline formatting)
+    function escHtml(s) {
+      return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    }
+    function renderInlineMd(s) {
+      let out = escHtml(s);
+      out = out.replace(/`([^`]+)`/g, '<code>$1</code>');
+      out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+      out = out.replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, '$1<em>$2</em>');
+      out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+|\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener" style="color:var(--accent);">$1</a>');
+      return out;
+    }
+    function renderMarkdown(raw) {
+      if (!raw) return '';
+      const lines = String(raw).replace(/\r\n/g, '\n').split('\n');
+      let html = '';
+      let inCode = false, codeBuf = [];
+      let inUL = false, inOL = false;
+      let tableBuf = [];
+
+      const flushLists = () => {
+        if (inUL) { html += '</ul>'; inUL = false; }
+        if (inOL) { html += '</ol>'; inOL = false; }
+      };
+      const flushTable = () => {
+        if (tableBuf.length === 0) return;
+        if (tableBuf.length >= 2 && /^\s*\|?[\s:-]+\|/.test(tableBuf[1])) {
+          const splitRow = (r) => r.trim().replace(/^\||\|$/g, '').split('|').map(c => c.trim());
+          const headers = splitRow(tableBuf[0]);
+          html += '<table><thead><tr>' + headers.map(h => '<th>' + renderInlineMd(h) + '</th>').join('') + '</tr></thead><tbody>';
+          for (let i = 2; i < tableBuf.length; i++) {
+            const cells = splitRow(tableBuf[i]);
+            html += '<tr>' + cells.map(c => '<td>' + renderInlineMd(c) + '</td>').join('') + '</tr>';
+          }
+          html += '</tbody></table>';
+        } else {
+          tableBuf.forEach(r => { html += '<p>' + renderInlineMd(r) + '</p>'; });
+        }
+        tableBuf = [];
+      };
+
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        if (line.trim().startsWith('```')) {
+          flushLists(); flushTable();
+          if (!inCode) { inCode = true; codeBuf = []; }
+          else { html += '<pre><code>' + escHtml(codeBuf.join('\n')) + '</code></pre>'; inCode = false; }
+          continue;
+        }
+        if (inCode) { codeBuf.push(line); continue; }
+
+        if (line.trim().startsWith('|') && line.trim().endsWith('|')) {
+          flushLists();
+          tableBuf.push(line);
+          continue;
+        } else {
+          flushTable();
+        }
+
+        const trimmed = line.trim();
+        if (!trimmed) { flushLists(); continue; }
+        if (/^---+$/.test(trimmed)) { flushLists(); html += '<hr style="border:none;border-top:1px solid var(--border);margin:10px 0;"/>'; continue; }
+        const hMatch = trimmed.match(/^(#{1,4})\s+(.*)$/);
+        if (hMatch) {
+          flushLists();
+          const lvl = hMatch[1].length;
+          html += `<h${lvl}>${renderInlineMd(hMatch[2])}</h${lvl}>`;
+          continue;
+        }
+        if (trimmed.startsWith('> ')) {
+          flushLists();
+          html += '<blockquote>' + renderInlineMd(trimmed.slice(2)) + '</blockquote>';
+          continue;
+        }
+        const ulMatch = line.match(/^\s*[-*]\s+(.*)$/);
+        if (ulMatch) {
+          if (inOL) { html += '</ol>'; inOL = false; }
+          if (!inUL) { html += '<ul>'; inUL = true; }
+          html += '<li>' + renderInlineMd(ulMatch[1]) + '</li>';
+          continue;
+        }
+        const olMatch = line.match(/^\s*\d+\.\s+(.*)$/);
+        if (olMatch) {
+          if (inUL) { html += '</ul>'; inUL = false; }
+          if (!inOL) { html += '<ol>'; inOL = true; }
+          html += '<li>' + renderInlineMd(olMatch[1]) + '</li>';
+          continue;
+        }
+        flushLists();
+        html += '<p>' + renderInlineMd(line) + '</p>';
+      }
+      if (inCode) html += '<pre><code>' + escHtml(codeBuf.join('\n')) + '</code></pre>';
+      flushLists(); flushTable();
+      return html;
+    }
+
+    document.querySelectorAll('.js-md').forEach(el => {
+      el.innerHTML = renderMarkdown(el.dataset.rawMd || el.textContent);
+    });
+
+    function toolIconJS(name) {
+      switch (name) {
+        case 'bash': return '⚡';
+        case 'read': return '📄';
+        case 'write': return '📝';
+        case 'edit': return '✏️';
+        case 'view_image': return '🖼️';
+        case 'spawn_agent': return '🤖';
+        case 'session_create': return '🌿';
+        default: return name && name.startsWith('session_') ? '🔗' : '🔧';
+      }
+    }
+    function summarizeToolJS(name, rawArgs) {
+      let m = null;
+      try { m = typeof rawArgs === 'string' ? JSON.parse(rawArgs) : rawArgs; } catch (_) {}
+      const clip = (s, n) => {
+        const clean = String(s || '').replace(/\s+/g, ' ').trim();
+        return clean.length > n ? clean.slice(0, n) + '…' : clean;
+      };
+      if (m && typeof m === 'object') {
+        if (name === 'bash' && m.command) return clip(m.command, 88);
+        if ((name === 'read' || name === 'write' || name === 'edit' || name === 'view_image') && m.path) {
+          let s = m.path;
+          if (m.start_line) s += m.end_line ? ` (L${m.start_line}–${m.end_line})` : ` (from L${m.start_line})`;
+          return s;
+        }
+        if (name === 'spawn_agent') {
+          const r = m.role ? `[${m.role}] ` : '';
+          return r + clip(m.prompt || '', 72);
+        }
+        if (name === 'session_create') return clip((m.title || '') + (m.cwd ? ` (${m.cwd})` : ''), 84);
+        if (m.session_id) return m.session_id + (m.message ? ' · ' + clip(m.message, 52) : '');
+      }
+      return clip(rawArgs || '', 80);
+    }
+
+    const ACTIVE_STEPS_INIT = {{json .Details.ActiveSteps}};
+    const ACTIVE_RUN_START = {{json .Details.ActiveRunStart}};
+    let runStartMs = ACTIVE_RUN_START ? Date.parse(ACTIVE_RUN_START) : (window.tawlSessionRunning ? Date.now() : 0);
+    let liveMdRaw = '';
+    let liveThoughtRaw = '';
+    let activeSpawnCardBody = null;
+
+    const statusLabelEl = document.getElementById('live-status-label');
+    const elapsedEl = document.getElementById('live-elapsed');
+    const thoughtPill = document.getElementById('live-thought-pill');
+    const thoughtPreview = document.getElementById('live-thought-preview');
+    const thoughtBody = document.getElementById('live-thought-body');
+
+    setInterval(() => {
+      if (!window.tawlSessionRunning || !runStartMs || !elapsedEl) {
+        if (elapsedEl) elapsedEl.textContent = '';
+        return;
+      }
+      const sec = Math.max(0, Math.floor((Date.now() - runStartMs) / 1000));
+      const mm = Math.floor(sec / 60);
+      const ss = sec % 60;
+      elapsedEl.textContent = mm > 0 ? `${mm}m ${ss}s` : `${ss}s`;
+    }, 500);
+
+    function setLiveStatus(txt) {
+      if (statusLabelEl && txt) statusLabelEl.textContent = txt;
+    }
+
+    function upsertLiveToolCard(ev) {
+      const callId = ev.call_id || ('call_' + Math.random().toString(36).slice(2, 8));
+      const isSub = ev.agent_id && ev.agent_id !== 'root';
+      const roleTag = ev.agent_role ? `[${ev.agent_role}] ` : '';
+      const summary = summarizeToolJS(ev.tool_name, ev.tool_args);
+      const icon = toolIconJS(ev.tool_name);
+
+      // Skip duplicating a root tool card if SSR Transcript already rendered it above
+      if (!isSub && document.querySelector(`.msg-model:not(#live-stream-card) details[data-call-id="${CSS.escape(callId)}"]`)) {
+        if (ev.tool_name === 'spawn_agent') {
+          const existing = document.querySelector(`.msg-model:not(#live-stream-card) details[data-call-id="${CSS.escape(callId)}"]`);
+          let subWrap = existing.querySelector('.subagent-children');
+          if (!subWrap) {
+            subWrap = document.createElement('div');
+            subWrap.className = 'subagent-children';
+            existing.appendChild(subWrap);
+            existing.open = true;
+          }
+          activeSpawnCardBody = subWrap;
+        }
+        return;
+      }
+
+      let el = document.getElementById('live-call-' + callId);
+      if (!el) {
+        el = document.createElement('details');
+        el.className = 'tool-pill';
+        el.id = 'live-call-' + callId;
+        let prettyArgs = ev.tool_args || '';
+        try { prettyArgs = JSON.stringify(JSON.parse(prettyArgs), null, 2); } catch (_) {}
+
+        el.innerHTML = `
+          <summary>
+            <span class="call-state" style="color:var(--accent);font-weight:700;">⏳</span>
+            <span>${isSub ? '<span style="color:var(--muted);">↳ ' + escHtml(roleTag) + '</span>' : ''}${icon} <strong>${escHtml(ev.tool_name)}</strong></span>
+            <span class="tool-sum-arg">${escHtml(summary)}</span>
+            <span class="call-dur" style="font-size:11px;color:var(--faint);flex-shrink:0;"></span>
+          </summary>
+          <div class="subagent-children" style="display:none;"></div>
+          <div class="tool-io-box"><strong>Input:</strong>\n${escHtml(prettyArgs)}<span class="call-out-wrap"></span></div>`;
+
+        if (isSub && activeSpawnCardBody) {
+          activeSpawnCardBody.style.display = 'flex';
+          activeSpawnCardBody.appendChild(el);
+        } else {
+          liveTools.appendChild(el);
+        }
+        if (ev.tool_name === 'spawn_agent') {
+          el.open = true;
+          activeSpawnCardBody = el.querySelector('.subagent-children');
+        }
+      }
+      return el;
+    }
+
+    function finishLiveToolCard(callId, isErr, outputText, durMs) {
+      const el = document.getElementById('live-call-' + callId) || document.querySelector(`details[data-call-id="${CSS.escape(callId)}"]`);
+      if (!el) return;
+      const st = el.querySelector('.call-state');
+      if (st) {
+        st.textContent = isErr ? '✗' : '✓';
+        st.style.color = isErr ? 'var(--red)' : 'var(--green)';
+      }
+      const dur = el.querySelector('.call-dur');
+      if (dur && durMs > 0) {
+        dur.textContent = durMs >= 1000 ? (durMs / 1000).toFixed(1) + 's' : durMs + 'ms';
+      }
+      const outWrap = el.querySelector('.call-out-wrap');
+      if (outWrap && outputText) {
+        outWrap.textContent = '\n\nOutput:\n' + outputText;
+      }
+    }
+
+    // Hydrate any in-flight steps immediately if page was opened/refreshed mid-turn!
+    if (Array.isArray(ACTIVE_STEPS_INIT) && ACTIVE_STEPS_INIT.length > 0) {
+      liveCard.style.display = 'block';
+      ACTIVE_STEPS_INIT.forEach(st => {
+        upsertLiveToolCard({
+          call_id: st.call_id,
+          agent_id: st.agent_id,
+          agent_role: st.agent_role,
+          tool_name: st.tool_name,
+          tool_args: st.args_json
+        });
+        if (st.status && st.status !== 'IN_FLIGHT') {
+          finishLiveToolCard(st.call_id, st.status === 'ERROR', st.output_text || '', st.duration_ms || 0);
+        } else {
+          const prefix = st.agent_role && st.agent_role !== 'root' ? `[${st.agent_role}] ` : '';
+          setLiveStatus(`Running ${prefix}${st.tool_name}: ${summarizeToolJS(st.tool_name, st.args_json)}`);
+        }
+      });
+    }
+
     // Live SSE Stream (syncs Web UI <-> TUI in real time!)
     const es = new EventSource('/v1/sessions/' + encodeURIComponent(SESSION_ID) + '/events');
     es.addEventListener('tawl', (e) => {
@@ -1700,23 +2095,61 @@
         }
       } else if (ev.type === 'run_start') {
         window.tawlSessionRunning = true;
+        runStartMs = Date.now();
+        liveMdRaw = '';
+        liveThoughtRaw = '';
+        activeSpawnCardBody = null;
         syncRunningButtonState();
         liveCard.style.display = 'block';
-        liveText.textContent = '';
+        setLiveStatus('Thinking...');
+        if (thoughtPill) thoughtPill.style.display = 'none';
+        if (thoughtBody) thoughtBody.textContent = '';
+        if (thoughtPreview) thoughtPreview.textContent = '';
+        liveText.innerHTML = '';
         liveTools.innerHTML = '';
         pane.scrollTop = pane.scrollHeight;
-      } else if (ev.type === 'text_delta') {
+      } else if (ev.type === 'thought_delta') {
         window.tawlSessionRunning = true;
+        if (!runStartMs) runStartMs = Date.now();
         syncRunningButtonState();
         liveCard.style.display = 'block';
-        liveText.textContent += ev.text;
+        const prefix = ev.agent_role ? `[${ev.agent_role}] ` : '';
+        liveThoughtRaw += ev.text || '';
+        if (thoughtPill) thoughtPill.style.display = 'block';
+        if (thoughtBody) thoughtBody.textContent = liveThoughtRaw;
+        const lines = liveThoughtRaw.trim().split('\n').filter(Boolean);
+        const lastLine = (lines[lines.length - 1] || '').replace(/^[#*-]+\s*/, '').slice(0, 84);
+        if (thoughtPreview && lastLine) thoughtPreview.textContent = '— ' + prefix + lastLine;
+        setLiveStatus(prefix ? `${prefix}thinking...` : 'Thinking...');
+      } else if (ev.type === 'text_delta') {
+        window.tawlSessionRunning = true;
+        if (!runStartMs) runStartMs = Date.now();
+        syncRunningButtonState();
+        liveCard.style.display = 'block';
+        setLiveStatus('Writing response...');
+        liveMdRaw += ev.text || '';
+        liveText.innerHTML = renderMarkdown(liveMdRaw);
         pane.scrollTop = pane.scrollHeight;
       } else if (ev.type === 'tool_start') {
+        window.tawlSessionRunning = true;
+        if (!runStartMs) runStartMs = Date.now();
         liveCard.style.display = 'block';
-        const d = document.createElement('div');
-        d.style.cssText = 'font-size:12px;color:var(--accent);margin:4px 0;';
-        d.textContent = '🔧 ' + ev.tool_name + ' ...';
-        liveTools.appendChild(d);
+        const prefix = ev.agent_role ? `[${ev.agent_role}] ` : '';
+        const sum = summarizeToolJS(ev.tool_name, ev.tool_args);
+        setLiveStatus(`Running ${prefix}${ev.tool_name}: ${sum}`);
+        upsertLiveToolCard(ev);
+        pane.scrollTop = pane.scrollHeight;
+      } else if (ev.type === 'tool_chunk') {
+        const el = document.getElementById('live-call-' + ev.call_id);
+        const outWrap = el?.querySelector('.call-out-wrap');
+        if (outWrap && ev.text) {
+          if (!outWrap.textContent) outWrap.textContent = '\n\nLive Output:\n';
+          if (outWrap.textContent.length < 8192) outWrap.textContent += ev.text;
+        }
+      } else if (ev.type === 'tool_end') {
+        finishLiveToolCard(ev.call_id, ev.is_error, ev.text || '', ev.duration_ms || 0);
+        const prefix = ev.agent_role ? `[${ev.agent_role}] ` : '';
+        setLiveStatus(`${prefix}completed ${ev.tool_name} — thinking...`);
       } else if (ev.type === 'run_end' || ev.type === 'error') {
         window.tawlSessionRunning = false;
         window.location.reload();

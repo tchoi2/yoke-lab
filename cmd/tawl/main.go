@@ -164,8 +164,10 @@ func cmdBots(verb string, args []string) error {
 
 	if args[0] == "create" || args[0] == "new" || args[0] == "add" {
 		fs := flag.NewFlagSet("bots create", flag.ContinueOnError)
-		id := fs.String("id", "", "Bot slug (creates ~/tawl/bots/<slug>)")
+		id := fs.String("id", "", "Bot slug")
 		title := fs.String("title", "", "Bot display title")
+		dir := fs.String("dir", "", "Directory to store bot files (default ~/tawl/bots/<slug>)")
+		cwd := fs.String("cwd", "", "Alias for --dir")
 		tmpl := fs.String("template", "chief-of-staff", "Template name under ~/tawl/templates/<name>")
 		model := fs.String("model", "", "Model override")
 		effort := fs.String("effort", "", "Effort override")
@@ -174,9 +176,14 @@ func cmdBots(verb string, args []string) error {
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
+		botDir := strings.TrimSpace(*dir)
+		if botDir == "" {
+			botDir = strings.TrimSpace(*cwd)
+		}
 		meta, err := cli.CreateSession(ctx, sessionmanager.CreateSessionReq{
 			ID:               *id,
 			Title:            *title,
+			Cwd:              botDir,
 			Kind:             store.KindBot,
 			Template:         *tmpl,
 			Model:            *model,
