@@ -39,15 +39,17 @@ type CreateSessionReq struct {
 }
 
 type ManagerStatus struct {
-	ModelInFlight   int     `json:"model_in_flight"`
-	ModelLimit      int     `json:"model_limit"`
-	APIShareUsed    int     `json:"api_share_used"`
-	APIModelShare   int     `json:"api_model_share"`
-	ToolInFlight    int     `json:"tool_in_flight"`
-	ToolLimit       int     `json:"tool_limit"`
-	TodaySpendUSD   float64 `json:"today_spend_usd"`
-	DailyBudgetUSD  float64 `json:"daily_budget_usd"`
-	ActiveSessions  int     `json:"active_sessions"`
+	ListenAddr     string   `json:"listen_addr,omitempty"`
+	WebURLs        []string `json:"web_urls,omitempty"`
+	ModelInFlight  int      `json:"model_in_flight"`
+	ModelLimit     int      `json:"model_limit"`
+	APIShareUsed   int      `json:"api_share_used"`
+	APIModelShare  int      `json:"api_model_share"`
+	ToolInFlight   int      `json:"tool_in_flight"`
+	ToolLimit      int      `json:"tool_limit"`
+	TodaySpendUSD  float64  `json:"today_spend_usd"`
+	DailyBudgetUSD float64  `json:"daily_budget_usd"`
+	ActiveSessions int      `json:"active_sessions"`
 }
 
 type sessionActor struct {
@@ -124,6 +126,8 @@ func (m *Manager) Status() ManagerStatus {
 	actCnt := len(m.actors)
 	m.mu.Unlock()
 	return ManagerStatus{
+		ListenAddr:     m.cfg.ListenAddr,
+		WebURLs:        m.cfg.WebURLs(),
 		ModelInFlight:  len(m.modelSem),
 		ModelLimit:     m.cfg.ModelLimit,
 		APIShareUsed:   len(m.apiShareSem),
@@ -557,6 +561,26 @@ func (m *Manager) Submit(sessionID string, mode store.DeliveryMode, source, cont
 	if _, err := act.store.EnqueueSubmission(effectiveMode, source, content, attachments); err != nil {
 		return err
 	}
+	act.meta.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	runs, cost := act.store.SessionTotals()
+	stStr := "idle"
+	if busy {
+		stStr = "running"
+	}
+	_ = m.daemon.UpsertSessionIndex(store.SessionIndexRow{
+		SessionMeta:  act.meta,
+		ActiveStatus: stStr,
+		TotalRuns:    runs,
+		TotalCostUSD: cost,
+	})
+	act.broadcast(engine.Event{
+		Type:         engine.EventSubmission,
+		SessionID:    sessionID,
+		Source:       source,
+		DeliveryMode: string(effectiveMode),
+		Text:         content,
+		Timestamp:    act.meta.UpdatedAt,
+	})
 	if effectiveMode == store.DeliveryFollowUp {
 		act.wake()
 	}
@@ -643,6 +667,23 @@ func (m *Manager) InspectSession(sessionID string, tail int) (store.SessionIndex
 	defer st.Close()
 	msgs, merr := st.ListRecentMessages("root", tail)
 	return row, msgs, merr
+}
+
+func (m *Manager) PendingSubmissions(sessionID string) []store.Submission {
+	m.mu.Lock()
+	act, ok := m.actors[sessionID]
+	m.mu.Unlock()
+	if ok {
+		subs, _ := act.store.ListPendingSubmissions()
+		return subs
+	}
+	st, err := store.OpenSessionStore(m.cfg.SessionDBPath(sessionID))
+	if err != nil {
+		return nil
+	}
+	defer st.Close()
+	subs, _ := st.ListPendingSubmissions()
+	return subs
 }
 
 func (m *Manager) DaemonStore() *store.DaemonStore { return m.daemon }

@@ -444,6 +444,31 @@ func (s *SessionStore) HasPendingFollowUp() bool {
 	return cnt > 0
 }
 
+func (s *SessionStore) ListPendingSubmissions() ([]Submission, error) {
+	rows, err := s.db.Query(`
+		SELECT id, delivery_mode, source, content, attachments, created_at
+		FROM submissions
+		WHERE status = 'pending'
+		ORDER BY id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Submission
+	for rows.Next() {
+		var sub Submission
+		var modeStr, attStr string
+		if err := rows.Scan(&sub.ID, &modeStr, &sub.Source, &sub.Content, &attStr, &sub.CreatedAt); err != nil {
+			return nil, err
+		}
+		sub.DeliveryMode = DeliveryMode(modeStr)
+		_ = json.Unmarshal([]byte(attStr), &sub.Attachments)
+		sub.Status = "pending"
+		out = append(out, sub)
+	}
+	return out, rows.Err()
+}
+
 func (s *SessionStore) StartRun(r Run) error {
 	r.StartedAt = nowUTC()
 	_, err := s.db.Exec(`

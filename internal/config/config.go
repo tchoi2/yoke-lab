@@ -1,10 +1,13 @@
 package config
 
 import (
+	"bufio"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 
 	"github.com/BurntSushi/toml"
 )
@@ -72,7 +75,7 @@ func Default() Config {
 	return Config{
 		DataDir:               dataDir,
 		SocketPath:            sockPath,
-		ListenAddr:            "127.0.0.1:7070",
+		ListenAddr:            "0.0.0.0:7070",
 		AuthToken:             os.Getenv("TAWL_AUTH_TOKEN"),
 		AllowedHosts:          []string{"localhost", "127.0.0.1", "::1"},
 		Model:                 "gemini-2.5-pro",
@@ -105,6 +108,84 @@ func DefaultConfigPath() string {
 	return filepath.Join(home, ".config", "tawl", "config.toml")
 }
 
+// DefaultEnvPath returns ~/.config/tawl/env alongside DefaultConfigPath().
+func DefaultEnvPath() string {
+	return filepath.Join(filepath.Dir(DefaultConfigPath()), "env")
+}
+
+// ReadEnvFile reads KEY=VALUE pairs from path (ignoring # comments).
+func ReadEnvFile(path string) map[string]string {
+	out := make(map[string]string)
+	f, err := os.Open(path)
+	if err != nil {
+		return out
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		ln := strings.TrimSpace(sc.Text())
+		if ln == "" || strings.HasPrefix(ln, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(ln, "=")
+		if !ok {
+			continue
+		}
+		k = strings.TrimSpace(k)
+		v = strings.Trim(strings.TrimSpace(v), `"'`)
+		if k != "" {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// WebURLs returns user-friendly HTTP URLs for the configured ListenAddr (localhost + real LAN/VPN interfaces).
+func (c Config) WebURLs() []string {
+	host, port, err := net.SplitHostPort(c.ListenAddr)
+	if err != nil {
+		return []string{"http://" + c.ListenAddr}
+	}
+	if host != "" && host != "0.0.0.0" && host != "::" {
+		return []string{fmt.Sprintf("http://%s:%s", host, port)}
+	}
+	urls := []string{fmt.Sprintf("http://127.0.0.1:%s", port)}
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return urls
+	}
+	seen := map[string]bool{"127.0.0.1": true}
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		name := strings.ToLower(iface.Name)
+		if strings.HasPrefix(name, "docker") || strings.HasPrefix(name, "br-") || strings.HasPrefix(name, "veth") {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			ipNet, ok := a.(*net.IPNet)
+			if !ok || ipNet.IP == nil {
+				continue
+			}
+			ip4 := ipNet.IP.To4()
+			if ip4 == nil {
+				continue
+			}
+			s := ip4.String()
+			if !seen[s] {
+				seen[s] = true
+				urls = append(urls, fmt.Sprintf("http://%s:%s", s, port))
+			}
+		}
+	}
+	return urls
+}
+
 // Load reads config from path (if it exists), layering over Default() and env overrides.
 func Load(path string) (Config, error) {
 	cfg := Default()
@@ -116,7 +197,15 @@ func Load(path string) (Config, error) {
 			return cfg, fmt.Errorf("decode config %s: %w", path, err)
 		}
 	}
-	// Environment variable overrides take highest priority when set
+	// Environment file (~/.config/tawl/env) fallback + process env overrides
+	envMap := ReadEnvFile(filepath.Join(filepath.Dir(path), "env"))
+	if cfg.GeminiAPIKey == "" {
+		if v := envMap["GEMINI_API_KEY"]; v != "" {
+			cfg.GeminiAPIKey = v
+		} else if v := envMap["GOOGLE_API_KEY"]; v != "" {
+			cfg.GeminiAPIKey = v
+		}
+	}
 	if v := os.Getenv("GEMINI_API_KEY"); v != "" {
 		cfg.GeminiAPIKey = v
 	} else if v := os.Getenv("GOOGLE_API_KEY"); v != "" && cfg.GeminiAPIKey == "" {

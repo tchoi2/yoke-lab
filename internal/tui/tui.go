@@ -7,14 +7,18 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"golang.org/x/term"
 
 	"github.com/tchoi2/tawl/internal/api"
 	"github.com/tchoi2/tawl/internal/engine"
+	"github.com/tchoi2/tawl/internal/sessionmanager"
 	"github.com/tchoi2/tawl/internal/store"
 )
 
@@ -207,6 +211,14 @@ func (v *InlineViewport) redrawinnerLocked() {
 
 func renderEventToViewport(vp *InlineViewport, ev engine.Event, model string) {
 	switch ev.Type {
+	case engine.EventSubmission:
+		if ev.Source != "tui" {
+			tag := fmt.Sprintf("👤 [%s • %s]", ev.Source, ev.DeliveryMode)
+			if ev.DeliveryMode == string(store.DeliveryPark) {
+				tag = fmt.Sprintf("📌 [parked via %s]", ev.Source)
+			}
+			vp.PrintCommittedLine(fmt.Sprintf("%s%s%s %s", ansiCyan, tag, ansiReset, ev.Text))
+		}
 	case engine.EventRunStart:
 		vp.SetStatus(fmt.Sprintf("⚡ [%s] thinking...", model))
 	case engine.EventThoughtDelta:
@@ -325,42 +337,412 @@ func RunLocalREPL(ctx context.Context, eng *engine.Engine, st *store.SessionStor
 	}
 }
 
-// RunAttachREPL attaches the inline TUI live to a daemon-managed session over api.sock SSE,
-// supporting real-time concurrent typing (`Enter` = follow_up, `/steer <msg>` or `!<msg>` = live mid-turn steer!).
-func RunAttachREPL(ctx context.Context, cli *api.Client, sessionID string) error {
-	info, err := cli.InspectSession(ctx, sessionID, 10)
+type SyncedTUIOptions struct {
+	SessionID string
+	Cwd       string
+	Model     string
+	ModeLabel string
+	SockPath  string
+	WebURLs   []string
+	In        io.Reader
+	Out       io.Writer
+}
+
+func formatSessionTable(out io.Writer, rows []store.SessionIndexRow, activeID string) {
+	_, _ = fmt.Fprintf(out, "%sSynced Sessions (%d):%s\n", ansiBold, len(rows), ansiReset)
+	for i, r := range rows {
+		marker := "  "
+		color := ""
+		endColor := ""
+		if r.ID == activeID {
+			marker = ansiGreen + "▶ " + ansiReset
+			color = ansiBold
+			endColor = ansiReset
+		}
+		title := r.Title
+		if title == "" {
+			title = r.ID
+		}
+		wt := ""
+		if r.WorktreeBranch != "" {
+			wt = fmt.Sprintf(" %s[%s]%s", ansiGreen, r.WorktreeBranch, ansiReset)
+		}
+		_, _ = fmt.Fprintf(out, "%s[%d] %s%-20s%s %-8s %-9s runs:%-3d $%-7.4f %s%s\n",
+			marker, i+1, color, r.ID, endColor, r.Kind, r.ActiveStatus, r.TotalRuns, r.TotalCostUSD, title, wt)
+	}
+}
+
+func renderTranscriptCatchup(out io.Writer, info api.InspectResponse) {
+	s := info.Session
+	title := s.Title
+	if title == "" {
+		title = s.ID
+	}
+	_, _ = fmt.Fprintf(out, "\n%s━━━ Session: %s (%s) • kind=%s • status=%s • model=%s • cwd=%s ━━━%s\n",
+		ansiCyan, s.ID, title, s.Kind, s.ActiveStatus, s.Model, s.Cwd, ansiReset)
+
+	if len(info.Messages) == 0 && len(info.Pending) == 0 {
+		_, _ = fmt.Fprintf(out, "%s(Empty session — messages sent here or in Web UI sync live in real time)%s\n", ansiDim, ansiReset)
+	}
+	for _, m := range info.Messages {
+		switch m.Role {
+		case "user":
+			for _, p := range m.Parts {
+				if p.Text != "" {
+					_, _ = fmt.Fprintf(out, "%s👤 user:%s %s\n", ansiBold, ansiReset, p.Text)
+				}
+			}
+		case "compaction_summary":
+			for _, p := range m.Parts {
+				if p.Text != "" {
+					_, _ = fmt.Fprintf(out, "%s📦 [compacted context summary]%s\n", ansiYellow, ansiReset)
+				}
+			}
+		case "model":
+			for _, p := range m.Parts {
+				if p.FunctionCall != nil {
+					argPreview := strings.ReplaceAll(string(p.FunctionCall.Args), "\n", " ")
+					if len(argPreview) > 68 {
+						argPreview = argPreview[:68] + "..."
+					}
+					_, _ = fmt.Fprintf(out, "%s🔧 %s%s %s%s%s\n", ansiCyan, p.FunctionCall.Name, ansiReset, ansiDim, argPreview, ansiReset)
+				} else if !p.Thought && strings.TrimSpace(p.Text) != "" {
+					_, _ = fmt.Fprintf(out, "%s🤖 assistant:%s %s\n", ansiGreen, ansiReset, p.Text)
+				}
+			}
+		}
+	}
+	for _, sub := range info.Pending {
+		_, _ = fmt.Fprintf(out, "%s📌 [queued %s via %s]:%s %s\n", ansiYellow, sub.DeliveryMode, sub.Source, ansiReset, sub.Content)
+	}
+	_, _ = fmt.Fprintln(out)
+}
+
+// RunSyncedTUI connects the inline TUI directly to the persistent TAWL daemon over api.sock,
+// keeping sessions, history, parked notes, and live token streams 100% synced with the Web UI.
+func RunSyncedTUI(ctx context.Context, cli *api.Client, opts SyncedTUIOptions) error {
+	in := opts.In
+	if in == nil {
+		in = os.Stdin
+	}
+	out := opts.Out
+	if out == nil {
+		out = os.Stdout
+	}
+	vp := NewInlineViewport(out)
+
+	sigWinch := make(chan os.Signal, 1)
+	signal.Notify(sigWinch, syscall.SIGWINCH)
+	defer signal.Stop(sigWinch)
+	go func() {
+		for range sigWinch {
+			vp.RefreshSize()
+		}
+	}()
+
+	cwd := opts.Cwd
+	if cwd == "" {
+		cwd, _ = os.Getwd()
+	}
+
+	modeLbl := opts.ModeLabel
+	if modeLbl == "" {
+		modeLbl = "daemon connected"
+	}
+	_, _ = fmt.Fprintf(out, "%s⚡ TAWL Control Plane%s (%s)\n", ansiBold, ansiReset, modeLbl)
+	if len(opts.WebURLs) > 0 {
+		_, _ = fmt.Fprintf(out, "   %sWeb UI :%s %s\n", ansiDim, ansiReset, strings.Join(opts.WebURLs, "  •  "))
+	}
+	if opts.SockPath != "" {
+		_, _ = fmt.Fprintf(out, "   %sSocket :%s %s\n", ansiDim, ansiReset, opts.SockPath)
+	}
+	_, _ = fmt.Fprintf(out, "   %sCommands: /sessions, /switch <id|#>, /new [title], /worktree [title], /bot, /steer <msg>, /park <msg>, /cancel, /compact, /web, /exit%s\n\n", ansiDim, ansiReset)
+
+	sessions, err := cli.ListSessions(ctx, false)
 	if err != nil {
 		return err
 	}
-	vp := NewInlineViewport(os.Stdout)
-	fmt.Printf("%s⚡ Attached to TAWL Session %s%s (%s | model=%s)\n", ansiBold, info.Session.ID, ansiReset, info.Session.Cwd, info.Session.Model)
-	fmt.Printf("%sLive mid-turn input: Enter = queue follow_up | !<text> or /steer <text> = steer next step | /park <text> | /cancel | /detach%s\n\n", ansiDim, ansiReset)
 
-	sseCtx, cancelSSE := context.WithCancel(ctx)
-	defer cancelSSE()
-	go func() {
-		_ = cli.StreamEvents(sseCtx, sessionID, func(ev engine.Event) {
-			renderEventToViewport(vp, ev, info.Session.Model)
-		})
+	targetID := strings.TrimSpace(opts.SessionID)
+	if targetID != "" {
+		found := false
+		for _, s := range sessions {
+			if s.ID == targetID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			meta, cerr := cli.CreateSession(ctx, sessionmanager.CreateSessionReq{
+				ID:    targetID,
+				Title: filepath.Base(cwd),
+				Cwd:   cwd,
+				Model: opts.Model,
+			})
+			if cerr != nil {
+				return cerr
+			}
+			targetID = meta.ID
+			sessions, _ = cli.ListSessions(ctx, false)
+		}
+	} else {
+		if len(sessions) > 0 {
+			targetID = sessions[0].ID
+		} else {
+			meta, cerr := cli.CreateSession(ctx, sessionmanager.CreateSessionReq{
+				Title: filepath.Base(cwd),
+				Cwd:   cwd,
+				Model: opts.Model,
+			})
+			if cerr != nil {
+				return cerr
+			}
+			targetID = meta.ID
+			sessions, _ = cli.ListSessions(ctx, false)
+		}
+	}
+
+	formatSessionTable(out, sessions, targetID)
+
+	var stateMu sync.Mutex
+	activeID := targetID
+	activeModel := opts.Model
+	var cancelSSE context.CancelFunc
+	streamGen := 0
+	runActive := false
+	var runDoneCh chan struct{}
+
+	switchTo := func(id string) error {
+		info, ierr := cli.InspectSession(ctx, id, 30)
+		if ierr != nil {
+			return ierr
+		}
+		stateMu.Lock()
+		if cancelSSE != nil {
+			cancelSSE()
+		}
+		streamGen++
+		myGen := streamGen
+		activeID = info.Session.ID
+		activeModel = info.Session.Model
+		runActive = info.Session.ActiveStatus == "running"
+		sCtx, sCancel := context.WithCancel(ctx)
+		cancelSSE = sCancel
+		stateMu.Unlock()
+
+		renderTranscriptCatchup(out, info)
+
+		readyCh := make(chan struct{})
+		var readyOnce sync.Once
+		markReady := func() { readyOnce.Do(func() { close(readyCh) }) }
+
+		go func() {
+			for {
+				err := cli.StreamEventsReady(sCtx, id, markReady, func(ev engine.Event) {
+					stateMu.Lock()
+					if myGen != streamGen {
+						stateMu.Unlock()
+						return
+					}
+					mdl := activeModel
+					switch ev.Type {
+					case engine.EventRunStart:
+						runActive = true
+					case engine.EventRunEnd, engine.EventError:
+						runActive = false
+						if runDoneCh != nil {
+							select {
+							case <-runDoneCh:
+							default:
+								close(runDoneCh)
+							}
+						}
+					}
+					stateMu.Unlock()
+					renderEventToViewport(vp, ev, mdl)
+				})
+				markReady()
+				if sCtx.Err() != nil || err == nil {
+					return
+				}
+				time.Sleep(250 * time.Millisecond)
+			}
+		}()
+
+		select {
+		case <-readyCh:
+		case <-time.After(500 * time.Millisecond):
+		case <-ctx.Done():
+		}
+		return nil
+	}
+
+	defer func() {
+		stateMu.Lock()
+		if cancelSSE != nil {
+			cancelSSE()
+		}
+		stateMu.Unlock()
 	}()
 
-	scanner := bufio.NewScanner(os.Stdin)
-	for scanner.Scan() {
+	if err := switchTo(targetID); err != nil {
+		return err
+	}
+
+	if in == os.Stdin {
+		sigInt := make(chan os.Signal, 1)
+		signal.Notify(sigInt, os.Interrupt)
+		defer signal.Stop(sigInt)
+		go func() {
+			for range sigInt {
+				stateMu.Lock()
+				aid := activeID
+				busy := runActive
+				stateMu.Unlock()
+				if busy && aid != "" {
+					_ = cli.Cancel(ctx, aid)
+					vp.PrintCommittedLine(fmt.Sprintf("%s⏹ Sent cancel to session %s%s", ansiYellow, aid, ansiReset))
+				} else {
+					_, _ = fmt.Fprintf(out, "\n%s(Type /exit or Ctrl+D to close TUI; tawl.service keeps running)%s\n[%s]> ", ansiDim, ansiReset, aid)
+				}
+			}
+		}()
+	}
+
+	scanner := bufio.NewScanner(in)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+
+	for {
+		stateMu.Lock()
+		curID := activeID
+		stateMu.Unlock()
+		_, _ = fmt.Fprintf(out, "%s[%s]> %s", ansiBold, curID, ansiReset)
+		if !scanner.Scan() {
+			_, _ = fmt.Fprintln(out)
+			return nil
+		}
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" {
 			continue
 		}
-		if line == "/detach" || line == "/exit" || line == "/quit" {
+
+		switch {
+		case line == "/exit" || line == "/quit" || line == "/detach":
 			return nil
-		}
-		if line == "/cancel" {
-			_ = cli.Cancel(ctx, sessionID)
+
+		case line == "/help":
+			_, _ = fmt.Fprintf(out, "%sCommands:\n  /sessions (/ls)         Refresh & list all Web UI / daemon sessions\n  /switch <id|#> (/s)     Switch active session by ID or [number]\n  /new [title]            Create new session synced with Web UI\n  /worktree [title]       Create git-worktree isolated session\n  /bot                    Switch to Chief-of-Staff (cos) bot\n  /steer <msg> (!<msg>)   Steer active run before next model step\n  /park <msg>             Park 0-token note for next run\n  /cancel                 Cancel active run\n  /compact                Run 2-stage MEMORY.md flush + compaction\n  /archive                Archive current session\n  /web                    Print Web UI URL for current session\n  /status                 Show daemon semaphores & daily spend\n  /exit                   Close TUI (daemon & Web UI stay running)%s\n\n", ansiDim, ansiReset)
+			continue
+
+		case line == "/sessions" || line == "/ls":
+			fresh, lerr := cli.ListSessions(ctx, false)
+			if lerr != nil {
+				vp.PrintCommittedLine(fmt.Sprintf("%sError: %v%s", ansiRed, lerr, ansiReset))
+				continue
+			}
+			sessions = fresh
+			formatSessionTable(out, sessions, curID)
+			_, _ = fmt.Fprintln(out)
+			continue
+
+		case strings.HasPrefix(line, "/switch ") || strings.HasPrefix(line, "/s "):
+			arg := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(line, "/switch "), "/s "))
+			fresh, lerr := cli.ListSessions(ctx, false)
+			if lerr == nil {
+				sessions = fresh
+			}
+			pick := arg
+			if idx, nerr := strconv.Atoi(arg); nerr == nil && idx >= 1 && idx <= len(sessions) {
+				pick = sessions[idx-1].ID
+			}
+			if serr := switchTo(pick); serr != nil {
+				vp.PrintCommittedLine(fmt.Sprintf("%sSwitch failed: %v%s", ansiRed, serr, ansiReset))
+			}
+			continue
+
+		case line == "/new" || strings.HasPrefix(line, "/new "):
+			title := strings.TrimSpace(strings.TrimPrefix(line, "/new"))
+			if title == "" {
+				title = filepath.Base(cwd)
+			}
+			meta, cerr := cli.CreateSession(ctx, sessionmanager.CreateSessionReq{
+				Title: title,
+				Cwd:   cwd,
+				Model: opts.Model,
+			})
+			if cerr != nil {
+				vp.PrintCommittedLine(fmt.Sprintf("%sCreate failed: %v%s", ansiRed, cerr, ansiReset))
+				continue
+			}
+			sessions, _ = cli.ListSessions(ctx, false)
+			_ = switchTo(meta.ID)
+			continue
+
+		case line == "/worktree" || strings.HasPrefix(line, "/worktree "):
+			title := strings.TrimSpace(strings.TrimPrefix(line, "/worktree"))
+			if title == "" {
+				title = "worker-" + filepath.Base(cwd)
+			}
+			meta, cerr := cli.CreateSession(ctx, sessionmanager.CreateSessionReq{
+				Title:    title,
+				Cwd:      cwd,
+				Model:    opts.Model,
+				Worktree: true,
+			})
+			if cerr != nil {
+				vp.PrintCommittedLine(fmt.Sprintf("%sWorktree create failed: %v%s", ansiRed, cerr, ansiReset))
+				continue
+			}
+			sessions, _ = cli.ListSessions(ctx, false)
+			_ = switchTo(meta.ID)
+			continue
+
+		case line == "/bot":
+			if serr := switchTo("cos"); serr != nil {
+				vp.PrintCommittedLine(fmt.Sprintf("%sSwitch to cos failed: %v%s", ansiRed, serr, ansiReset))
+			}
+			continue
+
+		case line == "/web":
+			for _, u := range opts.WebURLs {
+				_, _ = fmt.Fprintf(out, "🌐 %s/?session=%s\n", strings.TrimRight(u, "/"), curID)
+			}
+			_, _ = fmt.Fprintln(out)
+			continue
+
+		case line == "/status":
+			st, serr := cli.Status(ctx)
+			if serr != nil {
+				vp.PrintCommittedLine(fmt.Sprintf("%sStatus error: %v%s", ansiRed, serr, ansiReset))
+				continue
+			}
+			_, _ = fmt.Fprintf(out, "LLM slots: %d/%d | Bot share: %d/%d | Leaf tools: %d/%d | Active sessions: %d | Today spend: $%.4f\n\n",
+				st.ModelInFlight, st.ModelLimit, st.APIShareUsed, st.APIModelShare, st.ToolInFlight, st.ToolLimit, st.ActiveSessions, st.TodaySpendUSD)
+			continue
+
+		case line == "/cancel":
+			_ = cli.Cancel(ctx, curID)
+			continue
+
+		case line == "/compact":
+			_ = cli.Compact(ctx, curID, "")
+			continue
+
+		case line == "/archive":
+			if aerr := cli.Archive(ctx, curID); aerr != nil {
+				vp.PrintCommittedLine(fmt.Sprintf("%sArchive error: %v%s", ansiRed, aerr, ansiReset))
+				continue
+			}
+			vp.PrintCommittedLine(fmt.Sprintf("%sArchived session %s%s", ansiDim, curID, ansiReset))
+			sessions, _ = cli.ListSessions(ctx, false)
+			if len(sessions) > 0 {
+				_ = switchTo(sessions[0].ID)
+			} else {
+				return nil
+			}
 			continue
 		}
-		if line == "/compact" {
-			_ = cli.Compact(ctx, sessionID, "")
-			continue
-		}
+
 		mode := store.DeliveryFollowUp
 		content := line
 		if strings.HasPrefix(line, "!") {
@@ -369,15 +751,43 @@ func RunAttachREPL(ctx context.Context, cli *api.Client, sessionID string) error
 		} else if strings.HasPrefix(line, "/steer ") {
 			mode = store.DeliverySteer
 			content = strings.TrimSpace(strings.TrimPrefix(line, "/steer "))
-		} else if strings.HasPrefix(line, "/park ") {
+		} else if strings.HasPrefix(line, "/park ") || strings.HasPrefix(line, "/message ") {
 			mode = store.DeliveryPark
-			content = strings.TrimSpace(strings.TrimPrefix(line, "/park "))
+			content = strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(line, "/park "), "/message "))
 		}
-		if err := cli.Submit(ctx, sessionID, mode, "tui_attach", content); err != nil {
+
+		stateMu.Lock()
+		wasBusy := runActive
+		var waitCh chan struct{}
+		if mode == store.DeliveryFollowUp && !wasBusy {
+			waitCh = make(chan struct{})
+			runDoneCh = waitCh
+		}
+		stateMu.Unlock()
+
+		if err := cli.Submit(ctx, curID, mode, "tui", content); err != nil {
 			vp.PrintCommittedLine(fmt.Sprintf("%sSubmit error: %v%s", ansiRed, err, ansiReset))
-		} else {
-			vp.PrintCommittedLine(fmt.Sprintf("%s↳ [%s] %s%s", ansiDim, mode, content, ansiReset))
+			continue
+		}
+		if mode == store.DeliveryPark {
+			vp.PrintCommittedLine(fmt.Sprintf("%s📌 Parked for next run (synced to Web UI — 0 tokens spent)%s\n", ansiDim, ansiReset))
+			continue
+		}
+		if mode == store.DeliverySteer && wasBusy {
+			vp.PrintCommittedLine(fmt.Sprintf("%s↳ [steer queued for next step]%s", ansiDim, ansiReset))
+			continue
+		}
+		if waitCh != nil {
+			select {
+			case <-waitCh:
+			case <-ctx.Done():
+				return nil
+			}
 		}
 	}
-	return nil
+}
+
+// RunAttachREPL attaches the inline TUI live to a daemon-managed session over api.sock.
+func RunAttachREPL(ctx context.Context, cli *api.Client, sessionID string) error {
+	return RunSyncedTUI(ctx, cli, SyncedTUIOptions{SessionID: sessionID})
 }

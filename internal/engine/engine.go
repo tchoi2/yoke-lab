@@ -21,6 +21,7 @@ import (
 type EventType string
 
 const (
+	EventSubmission   EventType = "submission"
 	EventRunStart     EventType = "run_start"
 	EventTextDelta    EventType = "text_delta"
 	EventThoughtDelta EventType = "thought_delta"
@@ -37,6 +38,8 @@ type Event struct {
 	SessionID    string    `json:"session_id"`
 	RunID        string    `json:"run_id,omitempty"`
 	AgentID      string    `json:"agent_id,omitempty"`
+	Source       string    `json:"source,omitempty"`
+	DeliveryMode string    `json:"delivery_mode,omitempty"`
 	Text         string    `json:"text,omitempty"`
 	CallID       string    `json:"call_id,omitempty"`
 	ToolName     string    `json:"tool_name,omitempty"`

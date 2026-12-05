@@ -156,6 +156,12 @@
             {{- end -}}
           </div>
         {{end}}
+        {{range .Pending}}
+          <div class="msg user" style="border-style:dashed;border-color:var(--amber);">
+            <div class="role-tag" style="color:var(--amber);">📌 queued ({{.DeliveryMode}} via {{.Source}}) &bull; {{.CreatedAt}}</div>
+            <div>{{.Content}}</div>
+          </div>
+        {{end}}
         <div id="live-stream-card" class="msg model" style="display:none;border-color:var(--accent);">
           <div class="role-tag" style="color:var(--green);">⚡ Live Stream</div>
           <div id="live-tools"></div>
@@ -213,7 +219,23 @@
           const es = new EventSource('/v1/sessions/{{.Selected.ID}}/events');
           es.addEventListener('tawl', (e) => {
             const ev = JSON.parse(e.data);
-            if (ev.type === 'run_start') {
+            if (ev.type === 'submission') {
+              const card = document.createElement('div');
+              card.className = 'msg user';
+              if (ev.delivery_mode === 'park') {
+                card.style.borderStyle = 'dashed';
+                card.style.borderColor = 'var(--amber)';
+              }
+              const tag = document.createElement('div');
+              tag.className = 'role-tag';
+              tag.textContent = (ev.delivery_mode === 'park' ? '📌 parked' : '👤 ' + (ev.source || 'user')) + ' (' + ev.delivery_mode + ')';
+              const body = document.createElement('div');
+              body.textContent = ev.text || '';
+              card.appendChild(tag);
+              card.appendChild(body);
+              pane.insertBefore(card, liveCard);
+              pane.scrollTop = pane.scrollHeight;
+            } else if (ev.type === 'run_start') {
               liveCard.style.display = 'block';
               liveText.textContent = '';
               liveTools.innerHTML = '';

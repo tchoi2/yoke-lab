@@ -45,19 +45,38 @@ func run(args []string) error {
 			return cmdACP(args[1:])
 		case "install":
 			return cmdInstall(args[1:])
+		case "web":
+			return cmdWeb(args[1:])
 		}
 	}
 	return cmdDirectOrREPL(args)
 }
 
+func cmdWeb(args []string) error {
+	cfg, err := config.Load("")
+	if err != nil {
+		return err
+	}
+	boot, err := install.EnsureDaemonRunning(context.Background(), cfg)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("⚡ TAWL Control Plane (%s)\n", boot.Mode)
+	for _, u := range boot.WebURLs {
+		fmt.Printf("  🌐 %s\n", u)
+	}
+	return nil
+}
+
 func cmdDirectOrREPL(args []string) error {
 	fs := flag.NewFlagSet("tawl", flag.ContinueOnError)
 	cfgPath := fs.String("config", "", "Path to config.toml")
-	sessID := fs.String("session", "", "Session ID (creates or resumes durable SQLite session)")
+	sessID := fs.String("session", "", "Session ID (attaches or creates session synced with Web UI)")
 	promptStr := fs.String("prompt", "", "Run one-shot non-interactive turn and exit")
 	outSchemaPath := fs.String("output-schema", "", "JSON schema file for structured batch output")
 	steerFlag := fs.Bool("steer", false, "Inject prompt as mid-turn steer on session")
 	parkFlag := fs.Bool("message", false, "Park message in session inbox without starting a run")
+	standaloneFlag := fs.Bool("standalone", false, "Run isolated in-process session without starting systemd daemon")
 	modelFlag := fs.String("model", "", "Override Gemini model")
 	cwdFlag := fs.String("cwd", "", "Working directory (default: current directory)")
 	reloadFlag := fs.Bool("reload-prompt", true, "Reload MEMORY.md changes before each run")
@@ -91,26 +110,104 @@ func cmdDirectOrREPL(args []string) error {
 	}
 	cwd, _ = filepath.Abs(cwd)
 
+	// Default Interactive Mode (`tawl` or `tawl -session <id>`):
+	// 1. Auto-starts systemd `tawl.service` (or background daemon) + Web UI + schedules
+	// 2. Opens the live Daemon-Synced TUI sharing 100% of sessions with the Web UI!
+	if !*standaloneFlag && *promptStr == "" {
+		ctx := context.Background()
+		boot, berr := install.EnsureDaemonRunning(ctx, cfg)
+		if berr != nil {
+			return berr
+		}
+		cli := api.NewClient(cfg.SocketPath)
+		return tui.RunSyncedTUI(ctx, cli, tui.SyncedTUIOptions{
+			SessionID: *sessID,
+			Cwd:       cwd,
+			Model:     cfg.Model,
+			ModeLabel: boot.Mode,
+			SockPath:  cfg.SocketPath,
+			WebURLs:   boot.WebURLs,
+		})
+	}
+
+	// Shell-driven durable session against the live daemon (`tawl -session <id> -prompt "..." [--steer|--message]`)
+	if !*standaloneFlag && *sessID != "" && *outSchemaPath == "" {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		if _, berr := install.EnsureDaemonRunning(ctx, cfg); berr != nil {
+			return berr
+		}
+		cli := api.NewClient(cfg.SocketPath)
+		if _, ierr := cli.InspectSession(ctx, *sessID, 1); ierr != nil {
+			if _, cerr := cli.CreateSession(ctx, sessionmanager.CreateSessionReq{
+				ID:    *sessID,
+				Title: filepath.Base(cwd),
+				Cwd:   cwd,
+				Model: cfg.Model,
+			}); cerr != nil {
+				return cerr
+			}
+		}
+		if *steerFlag || *parkFlag {
+			mode := store.DeliverySteer
+			if *parkFlag {
+				mode = store.DeliveryPark
+			}
+			if serr := cli.Submit(ctx, *sessID, mode, "cli", *promptStr); serr != nil {
+				return serr
+			}
+			fmt.Printf("Submitted (%s) to session %s\n", mode, *sessID)
+			return nil
+		}
+
+		doneCh := make(chan error, 1)
+		readyCh := make(chan struct{})
+		sCtx, sCancel := context.WithCancel(ctx)
+		defer sCancel()
+		go func() {
+			_ = cli.StreamEventsReady(sCtx, *sessID, func() {
+				select {
+				case <-readyCh:
+				default:
+					close(readyCh)
+				}
+			}, func(ev engine.Event) {
+				switch ev.Type {
+				case engine.EventTextDelta:
+					fmt.Print(ev.Text)
+				case engine.EventRunEnd:
+					select {
+					case doneCh <- nil:
+					default:
+					}
+				case engine.EventError:
+					select {
+					case doneCh <- errors.New(ev.Text):
+					default:
+					}
+				}
+			})
+		}()
+		select {
+		case <-readyCh:
+		case <-time.After(500 * time.Millisecond):
+		}
+		if serr := cli.Submit(ctx, *sessID, store.DeliveryFollowUp, "cli", *promptStr); serr != nil {
+			return serr
+		}
+		select {
+		case rerr := <-doneCh:
+			fmt.Println()
+			return rerr
+		case <-ctx.Done():
+			_ = cli.Cancel(context.Background(), *sessID)
+			return ctx.Err()
+		}
+	}
+
 	id := *sessID
 	if id == "" {
 		id = "cli_" + strings.ReplaceAll(uuid.NewString()[:8], "-", "")
-	}
-
-	// If --steer or --message is passed and tawl serve is running, route seamlessly via api.sock!
-	if (*steerFlag || *parkFlag) && *sessID != "" {
-		mode := store.DeliveryFollowUp
-		if *steerFlag {
-			mode = store.DeliverySteer
-		} else if *parkFlag {
-			mode = store.DeliveryPark
-		}
-		if _, statErr := os.Stat(cfg.SocketPath); statErr == nil {
-			cli := api.NewClient(cfg.SocketPath)
-			if serr := cli.Submit(context.Background(), id, mode, "cli", *promptStr); serr == nil {
-				fmt.Printf("Submitted (%s) to daemon session %s\n", mode, id)
-				return nil
-			}
-		}
 	}
 
 	// Open session.db and acquire singleton lease in-process
@@ -294,8 +391,11 @@ func cmdSessions(args []string) error {
 	if err != nil {
 		return err
 	}
-	cli := api.NewClient(cfg.SocketPath)
 	ctx := context.Background()
+	if _, err := install.EnsureDaemonRunning(ctx, cfg); err != nil {
+		return err
+	}
+	cli := api.NewClient(cfg.SocketPath)
 
 	if len(args) == 0 || args[0] == "list" || args[0] == "ls" {
 		fs := flag.NewFlagSet("sessions list", flag.ContinueOnError)

@@ -96,6 +96,11 @@ func (s *Server) Close() error {
 	return nil
 }
 
+func isCGNAT(ip net.IP) bool {
+	ip4 := ip.To4()
+	return ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127
+}
+
 func (s *Server) isTrustedIP(remoteAddr string) bool {
 	host, _, err := net.SplitHostPort(remoteAddr)
 	if err != nil {
@@ -105,7 +110,10 @@ func (s *Server) isTrustedIP(remoteAddr string) bool {
 	if ip == nil {
 		return false
 	}
-	if ip.IsLoopback() || ip.IsPrivate() && len(s.cidrs) == 0 && s.cfg.AuthToken == "" {
+	if ip.IsLoopback() {
+		return true
+	}
+	if len(s.cidrs) == 0 && (ip.IsPrivate() || isCGNAT(ip)) {
 		return true
 	}
 	for _, n := range s.cidrs {
@@ -125,15 +133,19 @@ func (s *Server) hostAndAuthGuard(next http.Handler) http.Handler {
 		}
 		reqHost = strings.ToLower(strings.Trim(reqHost, "[]"))
 		if !s.hosts[reqHost] {
-			// Also allow direct private/WireGuard IP literals when connecting by IP
-			if ip := net.ParseIP(reqHost); ip == nil || (!ip.IsLoopback() && !ip.IsPrivate()) {
+			// Also allow direct private/WireGuard/Tailscale IP literals when connecting by IP
+			if ip := net.ParseIP(reqHost); ip == nil || (!ip.IsLoopback() && !ip.IsPrivate() && !isCGNAT(ip)) {
 				http.Error(w, "Forbidden Host header (DNS rebinding guard)", http.StatusForbidden)
 				return
 			}
 		}
 
-		// 2. Optional AuthToken enforcement when client IP is not in TrustedCIDRs / loopback
-		if s.cfg.AuthToken != "" && !s.isTrustedIP(r.RemoteAddr) {
+		// 2. Network boundary & AuthToken enforcement
+		if !s.isTrustedIP(r.RemoteAddr) {
+			if s.cfg.AuthToken == "" {
+				http.Error(w, "Forbidden untrusted client IP", http.StatusForbidden)
+				return
+			}
 			if qTok := r.URL.Query().Get("token"); qTok != "" && subtle.ConstantTimeCompare([]byte(qTok), []byte(s.cfg.AuthToken)) == 1 {
 				http.SetCookie(w, &http.Cookie{
 					Name:     "tawl_auth",
@@ -165,6 +177,7 @@ type indexViewData struct {
 	ActiveID     string
 	Selected     *store.SessionIndexRow
 	Messages     []store.Message
+	Pending      []store.Submission
 	Schedules    []store.Schedule
 	DefaultCwd   string
 }
@@ -193,6 +206,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		if row, msgs, err := s.mgr.InspectSession(activeID, 120); err == nil {
 			data.Selected = &row
 			data.Messages = msgs
+			data.Pending = s.mgr.PendingSubmissions(activeID)
 			data.Schedules, _ = s.mgr.DaemonStore().ListSchedules(activeID)
 		}
 	}

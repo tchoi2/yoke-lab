@@ -125,6 +125,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 type InspectResponse struct {
 	Session  store.SessionIndexRow `json:"session"`
 	Messages []store.Message       `json:"messages"`
+	Pending  []store.Submission    `json:"pending,omitempty"`
 }
 
 func (s *Server) handleInspectSession(w http.ResponseWriter, r *http.Request) {
@@ -141,7 +142,8 @@ func (s *Server) handleInspectSession(w http.ResponseWriter, r *http.Request) {
 	if msgs == nil {
 		msgs = []store.Message{}
 	}
-	writeJSON(w, http.StatusOK, InspectResponse{Session: row, Messages: msgs})
+	pending := s.mgr.PendingSubmissions(id)
+	writeJSON(w, http.StatusOK, InspectResponse{Session: row, Messages: msgs, Pending: pending})
 }
 
 type SubmitRequest struct {
@@ -407,8 +409,13 @@ func (c *Client) DeleteSchedule(ctx context.Context, id string) error {
 	return c.doJSON(ctx, http.MethodDelete, "/v1/schedules/"+url.PathEscape(id), nil, nil)
 }
 
-// StreamEvents streams live SSE events over api.sock (used by `tawl sessions attach <id>`).
+// StreamEvents streams live SSE events over api.sock.
 func (c *Client) StreamEvents(ctx context.Context, sessionID string, onEvent func(engine.Event)) error {
+	return c.StreamEventsReady(ctx, sessionID, nil, onEvent)
+}
+
+// StreamEventsReady streams live SSE events and invokes onReady once the server SSE subscription is active.
+func (c *Client) StreamEventsReady(ctx context.Context, sessionID string, onReady func(), onEvent func(engine.Event)) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://tawl.sock/v1/sessions/%s/events", url.PathEscape(sessionID)), nil)
 	if err != nil {
 		return err
@@ -420,6 +427,9 @@ func (c *Client) StreamEvents(ctx context.Context, sessionID string, onEvent fun
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("SSE HTTP %d", resp.StatusCode)
+	}
+	if onReady != nil {
+		onReady()
 	}
 	sc := bufio.NewScanner(resp.Body)
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)

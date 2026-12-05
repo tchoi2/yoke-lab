@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/tchoi2/tawl/internal/config"
 	"github.com/tchoi2/tawl/internal/store"
 )
 
@@ -219,9 +220,20 @@ func buildGeminiPayload(req GenerateRequest) ([]byte, error) {
 	return json.Marshal(wire)
 }
 
+func (g *GeminiProvider) resolveAPIKey() string {
+	if g.apiKey != "" {
+		return g.apiKey
+	}
+	if cfg, err := config.Load(""); err == nil && cfg.GeminiAPIKey != "" {
+		return cfg.GeminiAPIKey
+	}
+	return ""
+}
+
 func (g *GeminiProvider) GenerateStream(ctx context.Context, req GenerateRequest, cb StreamCallbacks) (GenerateResult, error) {
-	if g.apiKey == "" {
-		return GenerateResult{}, errors.New("GEMINI_API_KEY is not set")
+	apiKey := g.resolveAPIKey()
+	if apiKey == "" {
+		return GenerateResult{}, errors.New("GEMINI_API_KEY is not set (export GEMINI_API_KEY=... or set gemini_api_key in ~/.config/tawl/config.toml)")
 	}
 	model := req.Model
 	if model == "" {
@@ -245,7 +257,7 @@ func (g *GeminiProvider) GenerateStream(ctx context.Context, req GenerateRequest
 			}
 		}
 
-		res, retryable, err := g.doStreamOnce(ctx, endpoint, model, bodyBytes, cb)
+		res, retryable, err := g.doStreamOnce(ctx, apiKey, endpoint, model, bodyBytes, cb)
 		if err == nil {
 			return res, nil
 		}
@@ -257,14 +269,14 @@ func (g *GeminiProvider) GenerateStream(ctx context.Context, req GenerateRequest
 	return GenerateResult{}, lastErr
 }
 
-func (g *GeminiProvider) doStreamOnce(ctx context.Context, endpoint, model string, bodyBytes []byte, cb StreamCallbacks) (GenerateResult, bool, error) {
+func (g *GeminiProvider) doStreamOnce(ctx context.Context, apiKey, endpoint, model string, bodyBytes []byte, cb StreamCallbacks) (GenerateResult, bool, error) {
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
 	if err != nil {
 		return GenerateResult{}, false, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "text/event-stream")
-	httpReq.Header.Set("x-goog-api-key", g.apiKey)
+	httpReq.Header.Set("x-goog-api-key", apiKey)
 
 	resp, err := g.httpClient.Do(httpReq)
 	if err != nil {
