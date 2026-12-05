@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -17,7 +18,7 @@ import (
 
 type noopProv struct{}
 
-func (noopProv) ContextWindow(string) int { return 200_000 }
+func (noopProv) ContextWindow(string) int { return 1_048_576 }
 func (noopProv) GenerateStream(context.Context, provider.GenerateRequest, provider.StreamCallbacks) (provider.GenerateResult, error) {
 	return provider.GenerateResult{Parts: []store.MessagePart{{Text: "ok"}}}, nil
 }
@@ -46,18 +47,27 @@ func TestAPISocketAndWebSecurityGuards(t *testing.T) {
 	}
 	defer apiSrv.Close()
 
-	// 1. Test api.sock Client round-trip
 	cli := api.NewClient(cfg.SocketPath)
+	_, err = cli.CreateSession(context.Background(), sessionmanager.CreateSessionReq{
+		ID:       "cos",
+		Title:    "Chief of Staff",
+		Template: "chief-of-staff",
+		Cwd:      filepath.Join(tmp, "cos"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	meta, err := cli.CreateSession(context.Background(), sessionmanager.CreateSessionReq{
-		ID:    "ui-test",
-		Title: "Web Test",
-		Cwd:   tmp,
+		ID:     "ui-test",
+		Title:  "Web Test",
+		Cwd:    tmp,
+		Model:  "gemini-4-neon",
+		Effort: "xhigh",
 	})
 	if err != nil || meta.ID != "ui-test" {
 		t.Fatalf("api.sock create failed: %v", err)
 	}
 
-	// 2. Test Web UI SSR + DNS Rebinding Host Guard + Cross-Origin CSRF Protection!
 	webSrv, err := NewServer(cfg, mgr, apiSrv)
 	if err != nil {
 		t.Fatal(err)
@@ -65,12 +75,30 @@ func TestAPISocketAndWebSecurityGuards(t *testing.T) {
 	ts := httptest.NewServer(webSrv.Handler())
 	defer ts.Close()
 
-	// Valid localhost GET / renders session!
+	// Verify SSR renders Claude-style Light default, Pinned + Recent groups, Gemini Neon 4 (1049k), and Right Details Pane!
 	resp, err := http.Get(ts.URL + "/?session=ui-test")
 	if err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 OK on Web UI, got %v / %v", resp, err)
 	}
+	bodyBytes, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
+	html := string(bodyBytes)
+
+	for _, want := range []string{
+		`data-theme="light"`,
+		`Gemini Neon 4 (1049k)`,
+		`Effective: 500k tokens (out of 1049k window)`,
+		`Pinned`,
+		`Recent`,
+		`Answered Requests`,
+		`Delivered Messages`,
+		`Copy ID`,
+		`Schedules (`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("expected Web UI HTML to contain %q", want)
+		}
+	}
 
 	// Evil DNS-rebound Host header MUST return 403!
 	evilReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/", nil)

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/BurntSushi/toml"
 )
@@ -26,15 +27,17 @@ type Config struct {
 
 	// Model & Provider Defaults
 	Model        string `toml:"model"`
+	Effort       string `toml:"effort"`
 	GeminiAPIKey string `toml:"gemini_api_key"`
 	GeminiBase   string `toml:"gemini_base_url"`
 
-	// Prompt & Compaction Defaults
+	// Prompt, Compaction & Lifecycle Defaults
 	ReloadPrompt   bool   `toml:"reload_prompt"`
 	MemoryFile     string `toml:"memory_file"`
 	CompactMode    string `toml:"compact_mode"`    // "harness" | "native"
 	CompactPercent int    `toml:"compact_percent"` // default 90
-	CompactTokens  int    `toml:"compact_tokens"`  // default 160000
+	CompactTokens  int    `toml:"compact_tokens"`  // default 500000
+	ArchiveAfter   string `toml:"archive_after"`   // default "720h" (30d); "0" disables idle auto-archive
 
 	// Admission Control & Loop Breakers
 	ModelLimit            int     `toml:"model_limit"`             // default 8
@@ -78,14 +81,16 @@ func Default() Config {
 		ListenAddr:            "0.0.0.0:7070",
 		AuthToken:             os.Getenv("TAWL_AUTH_TOKEN"),
 		AllowedHosts:          []string{"localhost", "127.0.0.1", "::1"},
-		Model:                 "gemini-2.5-pro",
+		Model:                 "gemini-4-neon",
+		Effort:                "high",
 		GeminiAPIKey:          apiKey,
 		GeminiBase:            "https://generativelanguage.googleapis.com/v1beta",
 		ReloadPrompt:          true,
 		MemoryFile:            "MEMORY.md",
 		CompactMode:           "harness",
 		CompactPercent:        90,
-		CompactTokens:         160000,
+		CompactTokens:         500000,
+		ArchiveAfter:          "720h",
 		ModelLimit:            8,
 		APIModelShare:         5,
 		ToolLimit:             16,
@@ -253,11 +258,33 @@ func (c *Config) Normalize() {
 		c.CompactPercent = 90
 	}
 	if c.CompactTokens < 4096 {
-		c.CompactTokens = 160000
+		c.CompactTokens = 500000
 	}
 	if c.CompactMode != "native" {
 		c.CompactMode = "harness"
 	}
+	if c.Effort == "" {
+		c.Effort = "high"
+	}
+	if strings.TrimSpace(c.ArchiveAfter) == "" {
+		c.ArchiveAfter = "720h"
+	}
+}
+
+// ArchiveAfterDuration parses ArchiveAfter ("720h" -> 30d; "0" / "off" -> 0 disabled).
+func (c Config) ArchiveAfterDuration() time.Duration {
+	v := strings.TrimSpace(strings.ToLower(c.ArchiveAfter))
+	if v == "" {
+		return 720 * time.Hour
+	}
+	if v == "0" || v == "0s" || v == "0h" || v == "off" || v == "false" || v == "disabled" {
+		return 0
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d < 0 {
+		return 720 * time.Hour
+	}
+	return d
 }
 
 // SessionsDir returns <DataDir>/sessions.

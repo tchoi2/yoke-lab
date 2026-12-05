@@ -59,4 +59,31 @@ func TestGeminiStreamRetryAndThoughtSignature(t *testing.T) {
 	if res.InputTokens != 1000 || res.CachedTokens != 800 || res.OutputTokens != 80 {
 		t.Fatalf("unexpected usage: %+v", res)
 	}
+
+	// Verify Gemini 4 Neon + xhigh wire payload & EffectiveCompactTokens calculation
+	wireBytes, err := buildGeminiPayload(GenerateRequest{
+		Model:           "gemini-4-neon",
+		Effort:          "xhigh",
+		MaxOutputTokens: 65536,
+		Messages:        []store.Message{{Role: "user", Parts: []store.MessagePart{{Text: "solve"}}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wireStr := string(wireBytes)
+	if want := `"thinkingLevel":"xhigh"`; !containsStr(wireStr, want) {
+		t.Fatalf("expected %s in wire payload, got %s", want, wireStr)
+	}
+	if eff := EffectiveCompactTokens(1_048_576, 90, 500_000); eff != 500_000 {
+		t.Fatalf("expected effective compact tokens 500000, got %d", eff)
+	}
+}
+
+func containsStr(haystack, needle string) bool {
+	for i := 0; i+len(needle) <= len(haystack); i++ {
+		if haystack[i:i+len(needle)] == needle {
+			return true
+		}
+	}
+	return false
 }

@@ -525,3 +525,58 @@ tawl/
 ├── README.md
 └── DESIGN.md
 ```
+
+
+---
+
+## 9. v0.4 Specification — SQLite 3-Tier Append-Only State Machine, Per-Session Limits & Claude-Style UI
+
+### 9.1 Explicit SQLite-Enforced 3-Tier State Machine
+Every table in `session.db` is strictly **append-only** (`PRAGMA recursive_triggers = ON` + `BEFORE DELETE` triggers blocking both `DELETE` and `INSERT OR REPLACE`, plus `BEFORE UPDATE` triggers freezing any row once `settled_seq IS NOT NULL`). A monotonic `events_seq` table stamps `created_seq`, `cancel_requested_seq`, and `settled_seq`.
+
+```mermaid
+stateDiagram-v2
+    state "Tier 1: submissions (sub_queued)" as T1 {
+        [*] --> sub_queued: request / compact / message / report
+        sub_queued --> sub_running: claim request/compact
+        sub_running --> answered: settled_seq set
+        sub_running --> sub_failed: settled_seq set
+        sub_running --> sub_cancelled: settled_seq set
+        sub_queued --> delivered: message (steer/note) or report
+        sub_queued --> staled: settled_seq set
+        sub_queued --> withdrawn: settled_seq set
+    }
+
+    state "Tier 2: runs (UNIQUE runs_live per agent)" as T2 {
+        [*] --> active: StartRun (dirty=1)
+        active --> settling: cancel_requested_seq / draining
+        active --> succeeded: normal finish (settled_seq)
+        settling --> succeeded: settled_seq set
+        settling --> failed: settled_seq set
+        settling --> cancelled: settled_seq set
+    }
+
+    state "Tier 3: steps (steps_open + repair_policy)" as T3 {
+        [*] --> pending: model / tool / spawn / wait / compaction / finalization
+        pending --> started: dirty=1
+        started --> completing: execution done
+        completing --> settled: settled_seq set
+    }
+```
+
+* **Derived Session State (`session_meta` has NO `state` column)**:
+  * `running`: live runner driving open `runs_live` / `steps_open`.
+  * `paused`: unfinished `runs_live` / `steps_open` in SQLite with no active runner (after server crash/restart) $\to$ waits for explicit **Resume** (repairs `repair_policy = 'safe'` steps and fences `repair_policy = 'never'` steps with `INTERRUPTED_BY_RESTART`).
+  * `idle`: `0` live runs and `0` open steps.
+* **Settled Archive Invariant (`trg_archive_requires_settled`)**:
+  * Enforced both in Go and by a SQLite `BEFORE UPDATE OF archived ON session_meta` trigger: archiving requires `0` live runs, `0` open steps, and `0` `queued`/`running` submissions; otherwise SQLite aborts with `"Archive needs a settled session. Stop or finish its work first"`.
+* **Idle & Throwaway Auto-Archive**:
+  * `-archive-after` defaults to `720h` (`30 days`, `0` disables); `tawl service-run` preserves the default so unpinned `settled` sessions inactive for 30 days auto-archive.
+  * `--target fresh` schedule runs auto-archive immediately upon settling.
+
+### 9.2 Per-Session SQLite Config, Reasoning Effort & UI Surfaces
+* **Per-Session `session_config`**: Persists `model` (default `gemini-4-neon`), `effort` (`minimal` / `low` / `medium` / `high` / `xhigh` via `thinkingConfig.thinkingLevel`), `compact_mode`, `compact_tokens` (`500,000`), `compact_percent` (`90%`), `reload_prompt`, `memory_file`, `compact_prompt_path` (`.tawl/COMPACT.md`), `max_tool_rounds` (`1024`), `provider_timeout_sec` (`600s`), `max_output_tokens` (`65536`), and per-session concurrency/nesting limits (`max_depth=3`, `max_agents=4`, `max_leaf_tools=8`).
+* **Claude.ai Light/Dark Web UI (`default: light`) & Synced TUI**:
+  * **Left Sidebar**: 4-bucket hierarchy (`Pinned` with CoS pinned by default, `Needs Attention`, `Running`, `Recent`).
+  * **Composer**: Model/Context (`1049k`) + Effort (`xhigh`, etc.) selectors directly left of Send; sending a message while a session is already working queues it with an immediate post-send **`⚡ Steer`** promotion button.
+  * **Toggleable Right Session Details Pane**: Rename, Pin/Unpin, Mark Unread, Copy ID, Archive, Usage Details, Inbox (`Answered Requests` + `Delivered Messages`), Settings (with live `Effective: 500k tokens (out of 1049k window)` readout), and Schedules.

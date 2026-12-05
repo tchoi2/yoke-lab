@@ -3,15 +3,20 @@ package web
 import (
 	"crypto/subtle"
 	"embed"
+	"encoding/json"
 	"fmt"
 	"html/template"
+	"math"
 	"net"
 	"net/http"
 	"os"
 	"strings"
+	"time"
 
+	"github.com/google/uuid"
 	"github.com/tchoi2/tawl/internal/api"
 	"github.com/tchoi2/tawl/internal/config"
+	"github.com/tchoi2/tawl/internal/provider"
 	"github.com/tchoi2/tawl/internal/sessionmanager"
 	"github.com/tchoi2/tawl/internal/store"
 )
@@ -29,8 +34,26 @@ type Server struct {
 	httpSrv *http.Server
 }
 
+func formatK(tokens int) string {
+	if tokens >= 1000 {
+		return fmt.Sprintf("%dk", int(math.Round(float64(tokens)/1000.0)))
+	}
+	return fmt.Sprintf("%d", tokens)
+}
+
 func NewServer(cfg config.Config, mgr *sessionmanager.Manager, apiSrv *api.Server) (*Server, error) {
-	t, err := template.ParseFS(templateFS, "templates/*.html")
+	funcs := template.FuncMap{
+		"fmtK": formatK,
+		"add":  func(a, b int) int { return a + b },
+		"json": func(v any) template.JS {
+			b, _ := json.Marshal(v)
+			return template.JS(b)
+		},
+		"dictRow": func(r store.SessionIndexRow, activeID string, showArch bool) map[string]any {
+			return map[string]any{"Row": r, "ActiveID": activeID, "ShowArchived": showArch}
+		},
+	}
+	t, err := template.New("").Funcs(funcs).ParseFS(templateFS, "templates/*.html")
 	if err != nil {
 		return nil, err
 	}
@@ -59,7 +82,6 @@ func NewServer(cfg config.Config, mgr *sessionmanager.Manager, apiSrv *api.Serve
 	return s, nil
 }
 
-// Handler returns the HTTP handler wrapped in DNS-Rebinding Host guard, Go CrossOriginProtection (CSRF), and optional token/CIDR auth.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("/v1/", s.apiSrv.Handler())
@@ -69,6 +91,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /ui/sessions/create", s.handleUICreate)
 	mux.HandleFunc("POST /ui/sessions/{id}/send", s.handleUISend)
 	mux.HandleFunc("POST /ui/sessions/{id}/archive", s.handleUIArchive)
+	mux.HandleFunc("POST /ui/sessions/{id}/schedules", s.handleUIAddSchedule)
 
 	cop := http.NewCrossOriginProtection()
 	return s.hostAndAuthGuard(cop.Handler(mux))
@@ -126,21 +149,18 @@ func (s *Server) isTrustedIP(remoteAddr string) bool {
 
 func (s *Server) hostAndAuthGuard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// 1. Strict Host header validation (blocks DNS rebinding attacks!)
 		reqHost := r.Host
 		if h, _, err := net.SplitHostPort(reqHost); err == nil {
 			reqHost = h
 		}
 		reqHost = strings.ToLower(strings.Trim(reqHost, "[]"))
 		if !s.hosts[reqHost] {
-			// Also allow direct private/WireGuard/Tailscale IP literals when connecting by IP
 			if ip := net.ParseIP(reqHost); ip == nil || (!ip.IsLoopback() && !ip.IsPrivate() && !isCGNAT(ip)) {
 				http.Error(w, "Forbidden Host header (DNS rebinding guard)", http.StatusForbidden)
 				return
 			}
 		}
 
-		// 2. Network boundary & AuthToken enforcement
 		if !s.isTrustedIP(r.RemoteAddr) {
 			if s.cfg.AuthToken == "" {
 				http.Error(w, "Forbidden untrusted client IP", http.StatusForbidden)
@@ -173,13 +193,24 @@ func (s *Server) hostAndAuthGuard(next http.Handler) http.Handler {
 type indexViewData struct {
 	Status       sessionmanager.ManagerStatus
 	Sessions     []store.SessionIndexRow
+	Groups       store.SidebarGroups
+	ArchivedList []store.SessionIndexRow
 	ShowArchived bool
 	ActiveID     string
-	Selected     *store.SessionIndexRow
-	Messages     []store.Message
-	Pending      []store.Submission
-	Schedules    []store.Schedule
+	Details      *sessionmanager.FullSessionDetails
+	Models       []provider.ModelSpec
 	DefaultCwd   string
+}
+
+func splitArchived(rows []store.SessionIndexRow) (active []store.SessionIndexRow, archived []store.SessionIndexRow) {
+	for _, r := range rows {
+		if r.Archived {
+			archived = append(archived, r)
+		} else {
+			active = append(active, r)
+		}
+	}
+	return active, archived
 }
 
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
@@ -188,26 +219,45 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	showArch := r.URL.Query().Get("archived") == "1"
-	sessions, _ := s.mgr.ListSessions(showArch)
 	activeID := r.URL.Query().Get("session")
-	if activeID == "" && len(sessions) > 0 {
-		activeID = sessions[0].ID
+
+	// Clear unread badge when clicking into an unread session from the sidebar (?read=1)
+	if activeID != "" && r.URL.Query().Get("read") == "1" {
+		f := false
+		_, _ = s.mgr.UpdateSessionMeta(activeID, sessionmanager.SessionMetaPatch{Unread: &f})
+	}
+
+	allSessions, _ := s.mgr.ListSessions(showArch)
+	activeList, archivedList := splitArchived(allSessions)
+	groups := store.GroupSessionsForSidebar(activeList)
+
+	if activeID == "" {
+		switch {
+		case len(groups.Pinned) > 0:
+			activeID = groups.Pinned[0].ID
+		case len(groups.NeedsAttention) > 0:
+			activeID = groups.NeedsAttention[0].ID
+		case len(groups.Running) > 0:
+			activeID = groups.Running[0].ID
+		case len(groups.Recent) > 0:
+			activeID = groups.Recent[0].ID
+		}
 	}
 
 	cwd, _ := os.Getwd()
 	data := indexViewData{
 		Status:       s.mgr.Status(),
-		Sessions:     sessions,
+		Sessions:     activeList,
+		Groups:       groups,
+		ArchivedList: archivedList,
 		ShowArchived: showArch,
 		ActiveID:     activeID,
+		Models:       provider.BuiltinModels,
 		DefaultCwd:   cwd,
 	}
 	if activeID != "" {
-		if row, msgs, err := s.mgr.InspectSession(activeID, 120); err == nil {
-			data.Selected = &row
-			data.Messages = msgs
-			data.Pending = s.mgr.PendingSubmissions(activeID)
-			data.Schedules, _ = s.mgr.DaemonStore().ListSchedules(activeID)
+		if det, err := s.mgr.InspectSessionFull(activeID, 150); err == nil {
+			data.Details = &det
 		}
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -221,9 +271,12 @@ func (s *Server) handleStatusPartial(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSessionsPartial(w http.ResponseWriter, r *http.Request) {
 	showArch := r.URL.Query().Get("archived") == "1"
-	sessions, _ := s.mgr.ListSessions(showArch)
+	allSessions, _ := s.mgr.ListSessions(showArch)
+	activeList, archivedList := splitArchived(allSessions)
 	data := indexViewData{
-		Sessions:     sessions,
+		Sessions:     activeList,
+		Groups:       store.GroupSessionsForSidebar(activeList),
+		ArchivedList: archivedList,
 		ShowArchived: showArch,
 		ActiveID:     r.URL.Query().Get("active"),
 	}
@@ -238,6 +291,8 @@ func (s *Server) handleUICreate(w http.ResponseWriter, r *http.Request) {
 		Title:         strings.TrimSpace(r.FormValue("title")),
 		Cwd:           strings.TrimSpace(r.FormValue("cwd")),
 		Template:      strings.TrimSpace(r.FormValue("template")),
+		Model:         strings.TrimSpace(r.FormValue("model")),
+		Effort:        strings.TrimSpace(r.FormValue("effort")),
 		Worktree:      r.FormValue("worktree") == "1",
 		InitialPrompt: strings.TrimSpace(r.FormValue("prompt")),
 	}, false)
@@ -256,17 +311,68 @@ func (s *Server) handleUISend(w http.ResponseWriter, r *http.Request) {
 	if mode != store.DeliverySteer && mode != store.DeliveryPark {
 		mode = store.DeliveryFollowUp
 	}
+	mdl := strings.TrimSpace(r.FormValue("model"))
+	eff := strings.TrimSpace(r.FormValue("effort"))
+	if mdl != "" || eff != "" {
+		var patch sessionmanager.SessionConfigPatch
+		if mdl != "" {
+			patch.Model = &mdl
+		}
+		if eff != "" {
+			patch.Effort = &eff
+		}
+		_, _ = s.mgr.UpdateSessionConfig(id, patch)
+	}
+
+	var subID int64
 	if content != "" {
-		if err := s.mgr.Submit(id, mode, "web", content, nil); err != nil {
+		var err error
+		subID, err = s.mgr.Submit(id, mode, "web", content, nil)
+		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 	}
-	w.WriteHeader(http.StatusNoContent)
+	if r.Header.Get("HX-Request") == "true" || strings.Contains(r.Header.Get("Accept"), "application/json") {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(w).Encode(map[string]any{"submission_id": subID, "mode": string(mode)})
+		return
+	}
+	http.Redirect(w, r, "/?session="+id, http.StatusSeeOther)
 }
 
 func (s *Server) handleUIArchive(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	_ = s.mgr.ArchiveSession(id)
+	if err := s.mgr.ArchiveSession(id); err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
 	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+func (s *Server) handleUIAddSchedule(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	_ = r.ParseForm()
+	name := strings.TrimSpace(r.FormValue("name"))
+	if name == "" {
+		name = "heartbeat"
+	}
+	everyStr := strings.TrimSpace(r.FormValue("every"))
+	dur, err := time.ParseDuration(everyStr)
+	if err != nil || dur < 5*time.Minute {
+		dur = 15 * time.Minute
+	}
+	_ = s.mgr.DaemonStore().AddSchedule(store.Schedule{
+		ID:          "sch_" + strings.ReplaceAll(uuid.NewString()[:8], "-", ""),
+		SessionID:   id,
+		Name:        name,
+		EverySec:    int(dur.Seconds()),
+		HoursWindow: strings.TrimSpace(r.FormValue("hours")),
+		CheckCmd:    strings.TrimSpace(r.FormValue("check_cmd")),
+		TargetMode:  strings.TrimSpace(r.FormValue("target_mode")),
+		Prompt:      strings.TrimSpace(r.FormValue("prompt")),
+		Enabled:     true,
+	})
+	http.Redirect(w, r, "/?session="+id, http.StatusSeeOther)
 }

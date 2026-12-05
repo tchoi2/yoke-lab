@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -36,6 +37,7 @@ const (
 type Event struct {
 	Type         EventType `json:"type"`
 	SessionID    string    `json:"session_id"`
+	SubmissionID int64     `json:"submission_id,omitempty"`
 	RunID        string    `json:"run_id,omitempty"`
 	AgentID      string    `json:"agent_id,omitempty"`
 	Source       string    `json:"source,omitempty"`
@@ -58,6 +60,16 @@ type SemaphoreHooks struct {
 	AcquireLeafToolSlot func(ctx context.Context) (release func(), err error)
 }
 
+type depthSubagentAdapter struct {
+	eng      *Engine
+	parentID string
+	depth    int
+}
+
+func (a depthSubagentAdapter) RunSubagent(ctx context.Context, role, prompt string, readOnly bool) (string, error) {
+	return a.eng.RunSubagentAtDepth(ctx, a.parentID, a.depth+1, role, prompt, readOnly)
+}
+
 type Engine struct {
 	SessionID         string
 	Cwd               string
@@ -73,6 +85,7 @@ type Engine struct {
 	cachedPrefix  string
 	lastMemSHA256 string
 	toolReg       *tools.Registry
+	activeAgents  atomic.Int32
 }
 
 func New(sessionID, cwd string, kind store.SessionKind, cfg config.Config, st *store.SessionStore, prov provider.Provider, sc tools.SessionController) *Engine {
@@ -85,18 +98,37 @@ func New(sessionID, cwd string, kind store.SessionKind, cfg config.Config, st *s
 		Provider:          prov,
 		SessionController: sc,
 	}
-	asm := prompt.Assemble(cwd, kind, cfg.MemoryFile)
+	memFile := cfg.MemoryFile
+	if scfg, err := st.GetSessionConfig(); err == nil && scfg.MemoryFile != "" {
+		memFile = scfg.MemoryFile
+	}
+	asm := prompt.Assemble(cwd, kind, memFile)
 	e.cachedPrefix = asm.SystemPrompt
 	e.lastMemSHA256 = asm.MemorySHA256
 
 	reg := tools.NewRegistry(sessionID, cwd, st)
-	reg.Subagents = e
+	reg.Subagents = depthSubagentAdapter{eng: e, parentID: "root", depth: 0}
 	reg.Sessions = sc
 	reg.OnBashChunk = func(callID, chunk string) {
 		e.emit(Event{Type: EventToolChunk, CallID: callID, ToolName: "bash", Text: chunk})
 	}
 	e.toolReg = reg
 	return e
+}
+
+func (e *Engine) activeSessionConfig() store.SessionConfig {
+	if sc, err := e.Store.GetSessionConfig(); err == nil {
+		return sc
+	}
+	sc := store.DefaultSessionConfig(e.Cfg.Model)
+	sc.CompactMode = e.Cfg.CompactMode
+	sc.CompactPercent = e.Cfg.CompactPercent
+	sc.CompactTokens = e.Cfg.CompactTokens
+	sc.ReloadPrompt = e.Cfg.ReloadPrompt
+	sc.MemoryFile = e.Cfg.MemoryFile
+	sc.MaxLeafTools = e.Cfg.PerSessionConcurrency
+	sc.Normalize()
+	return sc
 }
 
 func (e *Engine) emit(ev Event) {
@@ -116,8 +148,8 @@ func (e *Engine) isNonInteractive() bool {
 
 type TurnParams struct {
 	TriggerSource string
-	DirectPrompt  string          // Used in one-shot batch/CLI when not pre-queued in submissions
-	OutputSchema  json.RawMessage // Optional JSON schema for batch mode
+	DirectPrompt  string
+	OutputSchema  json.RawMessage
 	MaxSteps      int
 }
 
@@ -130,25 +162,42 @@ type TurnOutcome struct {
 	CostUSD      float64
 }
 
-// RunRootTurn executes one serial root turn, draining follow_up + parked submissions and handling live steer injections.
+func classifyStepForTool(toolName string) (store.StepKind, store.RepairPolicy) {
+	switch toolName {
+	case "spawn_agent":
+		return store.StepKindSpawn, store.RepairNever
+	case "read", "view_image", "session_list", "session_inspect":
+		return store.StepKindTool, store.RepairSafe
+	default:
+		return store.StepKindTool, store.RepairNever
+	}
+}
+
+// RunRootTurn executes one serial root turn on the 3-tier state machine (submissions -> runs -> steps).
 func (e *Engine) RunRootTurn(ctx context.Context, params TurnParams) (TurnOutcome, error) {
 	runID := "run_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
+	sc := e.activeSessionConfig()
 
-	// 1. Collect inbound user submissions
+	// 1. Collect inbound submissions (request -> running; message/report -> delivered)
 	var userTexts []string
 	var blobHashes []string
 	trigger := params.TriggerSource
 	if params.DirectPrompt != "" {
-		userTexts = append(userTexts, params.DirectPrompt)
-		if trigger == "" {
-			trigger = "direct"
-		}
+		// Record direct batch prompt into Tier-1 submissions so every turn is audited in submissions!
+		_, _ = e.Store.EnqueueTypedSubmission("root", store.SubKindRequest, store.DeliveryFollowUp,
+			func() string {
+				if trigger != "" {
+					return trigger
+				}
+				return "direct"
+			}(), params.DirectPrompt, nil)
 	}
-	drained, err := e.Store.DrainSubmissions(runID, store.DeliveryFollowUp, store.DeliveryPark, store.DeliverySteer)
+
+	claimed, err := e.Store.ClaimTurnSubmissions(runID, store.DeliveryFollowUp, store.DeliveryReport, store.DeliveryPark, store.DeliverySteer)
 	if err != nil {
 		return TurnOutcome{}, err
 	}
-	for _, sub := range drained {
+	for _, sub := range claimed {
 		userTexts = append(userTexts, sub.Content)
 		blobHashes = append(blobHashes, sub.Attachments...)
 		if trigger == "" {
@@ -169,8 +218,8 @@ func (e *Engine) RunRootTurn(ctx context.Context, params TurnParams) (TurnOutcom
 	e.mu.Unlock()
 
 	memDelta := ""
-	if e.Cfg.ReloadPrompt && e.Cfg.MemoryFile != "" {
-		delta, newHash := prompt.MemoryTailDelta(e.Cwd, e.Cfg.MemoryFile, prevMemHash)
+	if sc.ReloadPrompt && sc.MemoryFile != "" {
+		delta, newHash := prompt.MemoryTailDelta(e.Cwd, sc.MemoryFile, prevMemHash)
 		if delta != "" {
 			memDelta = delta
 			e.mu.Lock()
@@ -183,15 +232,21 @@ func (e *Engine) RunRootTurn(ctx context.Context, params TurnParams) (TurnOutcom
 
 	snapID, err := e.Store.CreateConfigSnapshot(store.ConfigSnapshot{
 		ID:             "snap_" + strings.ReplaceAll(uuid.NewString()[:12], "-", ""),
-		Model:          e.Cfg.Model,
+		Model:          sc.Model,
+		Effort:         sc.Effort,
 		Cwd:            e.Cwd,
-		MemoryFilePath: e.Cfg.MemoryFile,
-		ReloadPrompt:   e.Cfg.ReloadPrompt,
-		CompactMode:    e.Cfg.CompactMode,
-		CompactPercent: e.Cfg.CompactPercent,
-		CompactTokens:  e.Cfg.CompactTokens,
+		MemoryFilePath: sc.MemoryFile,
+		ReloadPrompt:   sc.ReloadPrompt,
+		CompactMode:    sc.CompactMode,
+		CompactPercent: sc.CompactPercent,
+		CompactTokens:  sc.CompactTokens,
+		MaxToolRounds:  sc.MaxToolRounds,
+		MaxDepth:       sc.MaxDepth,
+		MaxAgents:      sc.MaxAgents,
+		MaxLeafTools:   sc.MaxLeafTools,
 	}, []byte(sysPrompt), nil)
 	if err != nil {
+		_ = e.Store.SettleRunSubmissions(runID, store.SubStateFailed, err.Error())
 		return TurnOutcome{}, err
 	}
 
@@ -202,6 +257,7 @@ func (e *Engine) RunRootTurn(ctx context.Context, params TurnParams) (TurnOutcom
 		TriggerSource:    trigger,
 		OutputSchema:     string(params.OutputSchema),
 	}); err != nil {
+		_ = e.Store.SettleRunSubmissions(runID, store.SubStateFailed, err.Error())
 		return TurnOutcome{}, err
 	}
 	_ = e.Store.UpdateAgentStatus("root", "running", "")
@@ -217,23 +273,43 @@ func (e *Engine) RunRootTurn(ctx context.Context, params TurnParams) (TurnOutcom
 	}
 	initParts = append(initParts, store.MessagePart{Text: combinedUser})
 	if _, err := e.Store.AppendMessage("root", runID, 0, tg, "user", initParts); err != nil {
-		_ = e.Store.FinishRun(runID, store.RunFailed, err.Error())
+		_ = e.Store.MarkRunSettling(runID, false)
+		_ = e.Store.FinishRun(runID, store.RunStateFailed, err.Error())
+		_ = e.Store.SettleRunSubmissions(runID, store.SubStateFailed, err.Error())
 		return TurnOutcome{}, err
 	}
 
-	outcome, runErr := e.executeAgentLoop(ctx, "root", runID, tg, sysPrompt, e.toolReg, params.OutputSchema, params.MaxSteps, true)
+	maxRounds := params.MaxSteps
+	if maxRounds <= 0 {
+		maxRounds = sc.MaxToolRounds
+	}
+
+	outcome, runErr := e.executeAgentLoop(ctx, "root", runID, tg, sysPrompt, sc, e.toolReg, params.OutputSchema, maxRounds, true)
 	if runErr != nil {
-		status := store.RunFailed
-		if errors.Is(runErr, context.Canceled) {
-			status = store.RunCancelled
+		isCancel := errors.Is(runErr, context.Canceled)
+		_ = e.Store.MarkRunSettling(runID, isCancel)
+		termRun := store.RunStateFailed
+		termSub := store.SubStateFailed
+		if isCancel {
+			termRun = store.RunStateCancelled
+			termSub = store.SubStateCancelled
 		}
-		_ = e.Store.FinishRun(runID, status, runErr.Error())
-		_ = e.Store.UpdateAgentStatus("root", string(status), "")
+		_ = e.Store.FinishRun(runID, termRun, runErr.Error())
+		_ = e.Store.SettleRunSubmissions(runID, termSub, runErr.Error())
+		_ = e.Store.UpdateAgentStatus("root", string(termRun), "")
 		e.emit(Event{Type: EventError, RunID: runID, AgentID: "root", Text: runErr.Error(), IsError: true})
 		return outcome, runErr
 	}
 
-	_ = e.Store.FinishRun(runID, store.RunCompleted, "")
+	// Finalization step (pending -> started -> completing -> settled)
+	if finID, ferr := e.Store.CreateStep(runID, "root", 0, store.StepKindFinalization, store.RepairSafe, "", "", `{}`); ferr == nil {
+		_ = e.Store.TransitionStep(finID, store.StepStateStarted, 0, 0, 0, 0, "")
+		_ = e.Store.TransitionStep(finID, store.StepStateCompleting, 0, 0, 0, 0, "")
+		_ = e.Store.TransitionStep(finID, store.StepStateSettled, 0, 0, 0, 0, "")
+	}
+	_ = e.Store.MarkRunSettling(runID, false)
+	_ = e.Store.FinishRun(runID, store.RunStateSucceeded, "")
+	_ = e.Store.SettleRunSubmissions(runID, store.SubStateAnswered, outcome.FinalText)
 	_ = e.Store.UpdateAgentStatus("root", "idle", outcome.FinalText)
 	e.emit(Event{
 		Type:         EventRunEnd,
@@ -253,13 +329,14 @@ func (e *Engine) executeAgentLoop(
 	agentID, runID string,
 	turnGroupID int64,
 	sysPrompt string,
+	sc store.SessionConfig,
 	reg *tools.Registry,
 	outputSchema json.RawMessage,
 	maxSteps int,
 	allowSteerAndCompact bool,
 ) (TurnOutcome, error) {
 	if maxSteps <= 0 {
-		maxSteps = 64
+		maxSteps = 1024
 	}
 	out := TurnOutcome{RunID: runID}
 	lastPromptTokens := 0
@@ -269,9 +346,14 @@ func (e *Engine) executeAgentLoop(
 			return out, err
 		}
 
-		// 1. Drain any mid-run --steer (or parked) messages before calling the model!
+		// Reload live SessionConfig so mid-session model/effort/compaction tweaks apply immediately!
+		if liveCfg, cerr := e.Store.GetSessionConfig(); cerr == nil {
+			sc = liveCfg
+		}
+
+		// 1. Drain any mid-run --steer, promoted Steer, or parked/report notes before calling the model!
 		if allowSteerAndCompact && step > 0 {
-			steers, _ := e.Store.DrainSubmissions(runID, store.DeliverySteer, store.DeliveryPark)
+			steers, _ := e.Store.DrainSubmissions(runID, store.DeliverySteer, store.DeliveryPark, store.DeliveryReport)
 			if len(steers) > 0 {
 				var texts []string
 				for _, st := range steers {
@@ -286,13 +368,15 @@ func (e *Engine) executeAgentLoop(
 			return out, err
 		}
 
-		_ = e.Store.UpsertStepCheckpoint(runID, step, store.PhaseModelInFlight, 0, 0, 0, 0)
+		// 2. Tier-3 Model Step (repair_policy = 'safe')
+		modelStepID, _ := e.Store.CreateStep(runID, agentID, step, store.StepKindModel, store.RepairSafe, "", "", fmt.Sprintf(`{"model":%q,"effort":%q}`, sc.Model, sc.Effort))
+		_ = e.Store.TransitionStep(modelStepID, store.StepStateStarted, 0, 0, 0, 0, "")
 
-		// 2. Acquire stream-scoped model_limit (NEVER held during tool execution!)
 		var releaseModel func()
 		if e.Hooks.AcquireModelSlot != nil {
 			rel, serr := e.Hooks.AcquireModelSlot(ctx, e.isNonInteractive())
 			if serr != nil {
+				_ = e.Store.TransitionStep(modelStepID, store.StepStateSettled, 0, 0, 0, 0, serr.Error())
 				return out, serr
 			}
 			releaseModel = rel
@@ -304,12 +388,15 @@ func (e *Engine) executeAgentLoop(
 		}
 
 		genRes, genErr := e.Provider.GenerateStream(ctx, provider.GenerateRequest{
-			Model:        e.Cfg.Model,
-			SystemPrompt: sysPrompt,
-			Messages:     msgs,
-			BlobResolver: e.Store.GetBlob,
-			Tools:        toolSpecs,
-			OutputSchema: outputSchema,
+			Model:           sc.Model,
+			Effort:          sc.Effort,
+			MaxOutputTokens: sc.MaxOutputTokens,
+			TimeoutSec:      sc.ProviderTimeoutSec,
+			SystemPrompt:    sysPrompt,
+			Messages:        msgs,
+			BlobResolver:    e.Store.GetBlob,
+			Tools:           toolSpecs,
+			OutputSchema:    outputSchema,
 		}, provider.StreamCallbacks{
 			OnTextDelta: func(d string) {
 				if agentID == "root" {
@@ -326,8 +413,11 @@ func (e *Engine) executeAgentLoop(
 			releaseModel()
 		}
 		if genErr != nil {
+			_ = e.Store.TransitionStep(modelStepID, store.StepStateSettled, 0, 0, 0, 0, genErr.Error())
 			return out, genErr
 		}
+
+		_ = e.Store.TransitionStep(modelStepID, store.StepStateCompleting, genRes.InputTokens, genRes.CachedTokens, genRes.OutputTokens, genRes.CostUSD, "")
 
 		lastPromptTokens = genRes.InputTokens
 		out.InputTokens += genRes.InputTokens
@@ -335,14 +425,15 @@ func (e *Engine) executeAgentLoop(
 		out.OutputTokens += genRes.OutputTokens
 		out.CostUSD += genRes.CostUSD
 		_ = e.Store.AddRunUsage(runID, genRes.InputTokens, genRes.CachedTokens, genRes.OutputTokens, genRes.CostUSD)
-		_ = e.Store.UpsertStepCheckpoint(runID, step, store.PhaseModelCommitted, genRes.InputTokens, genRes.CachedTokens, genRes.OutputTokens, genRes.CostUSD)
 
 		if len(genRes.Parts) == 0 {
 			genRes.Parts = []store.MessagePart{{Text: ""}}
 		}
 		if _, err := e.Store.AppendMessage(agentID, runID, step, turnGroupID, "model", genRes.Parts); err != nil {
+			_ = e.Store.TransitionStep(modelStepID, store.StepStateSettled, 0, 0, 0, 0, err.Error())
 			return out, err
 		}
+		_ = e.Store.TransitionStep(modelStepID, store.StepStateSettled, genRes.InputTokens, genRes.CachedTokens, genRes.OutputTokens, genRes.CostUSD, "")
 
 		var calls []store.FunctionCall
 		var stepText strings.Builder
@@ -354,19 +445,34 @@ func (e *Engine) executeAgentLoop(
 			}
 		}
 
-		// 3. No tool calls -> turn is complete!
+		// 3. No tool calls -> check if a steer arrived mid-stream before concluding!
 		if len(calls) == 0 {
+			if allowSteerAndCompact {
+				steers, _ := e.Store.DrainSubmissions(runID, store.DeliverySteer)
+				if len(steers) > 0 {
+					var texts []string
+					for _, st := range steers {
+						texts = append(texts, fmt.Sprintf("<user_steer source=%q>\n%s\n</user_steer>", st.Source, st.Content))
+					}
+					_, _ = e.Store.AppendMessage(agentID, runID, step, turnGroupID, "user", []store.MessagePart{{Text: strings.Join(texts, "\n")}})
+					continue
+				}
+			}
 			out.FinalText = stepText.String()
-			if allowSteerAndCompact && compact.ShouldCompact(lastPromptTokens, e.Provider.ContextWindow(e.Cfg.Model), e.Cfg.CompactPercent, e.Cfg.CompactTokens) {
-				_ = e.CompactNow(ctx, runID, e.Cfg.CompactMode, lastPromptTokens)
+			if allowSteerAndCompact && compact.ShouldCompact(lastPromptTokens, e.Provider.ContextWindow(sc.Model), sc.CompactPercent, sc.CompactTokens) {
+				_ = e.CompactNow(ctx, runID, sc.CompactMode, lastPromptTokens)
 			}
 			return out, nil
 		}
 
-		// 4. Execute tool calls concurrently up to PerSessionConcurrency, recording IN_FLIGHT BEFORE execution!
-		_ = e.Store.UpsertStepCheckpoint(runID, step, store.PhaseToolsInFlight, 0, 0, 0, 0)
-		for _, c := range calls {
+		// 4. Create Tier-3 Steps (pending) & RecordToolInFlight BEFORE executing any tool!
+		stepIDs := make([]int64, len(calls))
+		for i, c := range calls {
+			sk, pol := classifyStepForTool(c.Name)
+			sid, _ := e.Store.CreateStep(runID, agentID, step, sk, pol, c.ID, c.Name, string(c.Args))
+			stepIDs[i] = sid
 			if err := e.Store.RecordToolInFlight(c.ID, runID, agentID, step, c.Name, string(c.Args)); err != nil {
+				_ = e.Store.TransitionStep(sid, store.StepStateSettled, 0, 0, 0, 0, err.Error())
 				return out, err
 			}
 			if agentID == "root" {
@@ -379,62 +485,86 @@ func (e *Engine) executeAgentLoop(
 			out tools.ExecOutput
 		}
 		results := make([]callResult, len(calls))
-		perSessSem := make(chan struct{}, e.Cfg.PerSessionConcurrency)
+		leafLimit := sc.MaxLeafTools
+		if leafLimit < 1 {
+			leafLimit = 4
+		}
+		perSessLeafSem := make(chan struct{}, leafLimit)
+
 		var wg sync.WaitGroup
 		var firstSemErr error
 		var errMu sync.Mutex
 
 		for idx, c := range calls {
 			wg.Add(1)
-			go func(i int, fc store.FunctionCall) {
+			go func(i int, fc store.FunctionCall, stepID int64) {
 				defer wg.Done()
-				select {
-				case perSessSem <- struct{}{}:
-					defer func() { <-perSessSem }()
-				case <-ctx.Done():
-					errMu.Lock()
-					if firstSemErr == nil {
-						firstSemErr = ctx.Err()
-					}
-					errMu.Unlock()
-					return
-				}
 
-				// Acquire global leaf tool_limit ONLY for the 5 OS I/O tools (NEVER for spawn_agent / session_*)!
-				var relLeaf func()
-				if tools.IsLeafOSTool(fc.Name) && e.Hooks.AcquireLeafToolSlot != nil {
-					rel, lerr := e.Hooks.AcquireLeafToolSlot(ctx)
-					if lerr != nil {
+				// Per-session `leaf` concurrency cap applies ONLY to the 5 leaf OS tools (never spawn_agent / session_* -> 0 deadlocks!)
+				var relSessLeaf func()
+				var relGlobalLeaf func()
+				if tools.IsLeafOSTool(fc.Name) {
+					select {
+					case perSessLeafSem <- struct{}{}:
+						relSessLeaf = func() { <-perSessLeafSem }
+					case <-ctx.Done():
+						_ = e.Store.TransitionStep(stepID, store.StepStateSettled, 0, 0, 0, 0, ctx.Err().Error())
 						errMu.Lock()
 						if firstSemErr == nil {
-							firstSemErr = lerr
+							firstSemErr = ctx.Err()
 						}
 						errMu.Unlock()
 						return
 					}
-					relLeaf = rel
+					if e.Hooks.AcquireLeafToolSlot != nil {
+						rel, lerr := e.Hooks.AcquireLeafToolSlot(ctx)
+						if lerr != nil {
+							relSessLeaf()
+							_ = e.Store.TransitionStep(stepID, store.StepStateSettled, 0, 0, 0, 0, lerr.Error())
+							errMu.Lock()
+							if firstSemErr == nil {
+								firstSemErr = lerr
+							}
+							errMu.Unlock()
+							return
+						}
+						relGlobalLeaf = rel
+					}
 				}
 
+				_ = e.Store.TransitionStep(stepID, store.StepStateStarted, 0, 0, 0, 0, "")
 				t0 := time.Now()
 				execOut := reg.Execute(ctx, fc.ID, fc.Name, fc.Args)
 				dur := time.Since(t0).Milliseconds()
-				if relLeaf != nil {
-					relLeaf()
+				if relGlobalLeaf != nil {
+					relGlobalLeaf()
+				}
+				if relSessLeaf != nil {
+					relSessLeaf()
 				}
 
+				_ = e.Store.TransitionStep(stepID, store.StepStateCompleting, 0, 0, 0, 0, "")
 				st := store.ToolCompleted
+				errTxt := ""
 				if execOut.IsError {
 					st = store.ToolError
+					errTxt = execOut.OutputText
 				}
 				_ = e.Store.RecordToolDone(fc.ID, st, execOut.OutputText, execOut.SpillPath, execOut.IsTruncated, dur)
+				_ = e.Store.TransitionStep(stepID, store.StepStateSettled, 0, 0, 0, 0, errTxt)
+
 				if agentID == "root" {
 					e.emit(Event{Type: EventToolEnd, RunID: runID, AgentID: agentID, CallID: fc.ID, ToolName: fc.Name, Text: execOut.OutputText, IsError: execOut.IsError})
 				}
 				results[i] = callResult{idx: i, out: execOut}
-			}(idx, c)
+			}(idx, c, stepIDs[idx])
 		}
 		wg.Wait()
 		if firstSemErr != nil {
+			// Ensure any remaining unstarted steps settle cleanly on cancellation
+			for _, sid := range stepIDs {
+				_ = e.Store.TransitionStep(sid, store.StepStateSettled, 0, 0, 0, 0, firstSemErr.Error())
+			}
 			return out, firstSemErr
 		}
 
@@ -457,32 +587,66 @@ func (e *Engine) executeAgentLoop(
 		if _, err := e.Store.AppendMessage(agentID, runID, step, turnGroupID, "user", respParts); err != nil {
 			return out, err
 		}
-		_ = e.Store.UpsertStepCheckpoint(runID, step, store.PhaseStepDone, 0, 0, 0, 0)
 	}
 
-	return out, fmt.Errorf("exceeded max steps (%d) in single turn", maxSteps)
+	return out, fmt.Errorf("exceeded max tool rounds (%d) in single turn", maxSteps)
 }
 
-// RunSubagent implements tools.SubagentRunner: isolated child context window inside the same session.db.
+// RunSubagent runs a depth-1 child subagent from root.
 func (e *Engine) RunSubagent(ctx context.Context, role, taskPrompt string, readOnly bool) (string, error) {
+	return e.RunSubagentAtDepth(ctx, "root", 1, role, taskPrompt, readOnly)
+}
+
+// RunSubagentAtDepth enforces per-session `depth` (max nesting depth, root=0) and `agents` (max concurrent in-session agents).
+func (e *Engine) RunSubagentAtDepth(ctx context.Context, parentAgentID string, depth int, role, taskPrompt string, readOnly bool) (string, error) {
+	sc := e.activeSessionConfig()
+	if depth > sc.MaxDepth {
+		return "", fmt.Errorf("subagent depth limit exceeded: requested depth %d > session max_depth %d", depth, sc.MaxDepth)
+	}
+
+	// Enforce per-session max concurrent subagents (`agents` limit) with spin-free backoff wait
+	for {
+		cur := e.activeAgents.Load()
+		if int(cur) < sc.MaxAgents {
+			if e.activeAgents.CompareAndSwap(cur, cur+1) {
+				break
+			}
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+	defer e.activeAgents.Add(-1)
+
 	subID := "sub_" + strings.ReplaceAll(uuid.NewString()[:10], "-", "")
-	if err := e.Store.EnsureAgent(subID, "root", role, taskPrompt); err != nil {
+	if err := e.Store.EnsureAgentAtDepth(subID, parentAgentID, depth, role, taskPrompt); err != nil {
 		return "", err
 	}
 	_ = e.Store.UpdateAgentStatus(subID, "running", "")
 
 	subReg := tools.NewRegistry(e.SessionID, e.Cwd, e.Store)
 	subReg.ReadOnly = readOnly
+	if depth < sc.MaxDepth {
+		subReg.Subagents = depthSubagentAdapter{eng: e, parentID: subID, depth: depth}
+	}
 
 	asm := prompt.Assemble(e.Cwd, store.KindWorker, "")
-	subSys := fmt.Sprintf("You are a focused TAWL subagent (Role: %s). Answer concisely with findings.\n\n%s", role, asm.SystemPrompt)
+	subSys := fmt.Sprintf("You are a focused TAWL subagent (Role: %s, Depth: %d/%d). Answer concisely with findings.\n\n%s", role, depth, sc.MaxDepth, asm.SystemPrompt)
 	snapID, err := e.Store.CreateConfigSnapshot(store.ConfigSnapshot{
 		ID:             "snap_" + strings.ReplaceAll(uuid.NewString()[:10], "-", ""),
-		Model:          e.Cfg.Model,
+		Model:          sc.Model,
+		Effort:         sc.Effort,
 		Cwd:            e.Cwd,
-		CompactMode:    e.Cfg.CompactMode,
-		CompactPercent: e.Cfg.CompactPercent,
-		CompactTokens:  e.Cfg.CompactTokens,
+		CompactMode:    sc.CompactMode,
+		CompactPercent: sc.CompactPercent,
+		CompactTokens:  sc.CompactTokens,
+		MaxToolRounds:  sc.MaxToolRounds,
+		MaxDepth:       sc.MaxDepth,
+		MaxAgents:      sc.MaxAgents,
+		MaxLeafTools:   sc.MaxLeafTools,
 	}, []byte(subSys), nil)
 	if err != nil {
 		return "", err
@@ -495,19 +659,42 @@ func (e *Engine) RunSubagent(ctx context.Context, role, taskPrompt string, readO
 	tg := e.Store.NextTurnGroupID(subID)
 	_, _ = e.Store.AppendMessage(subID, subRunID, 0, tg, "user", []store.MessagePart{{Text: taskPrompt}})
 
-	outcome, err := e.executeAgentLoop(ctx, subID, subRunID, tg, subSys, subReg, nil, 24, false)
+	subMaxRounds := 64
+	if sc.MaxToolRounds < subMaxRounds {
+		subMaxRounds = sc.MaxToolRounds
+	}
+	outcome, err := e.executeAgentLoop(ctx, subID, subRunID, tg, subSys, sc, subReg, nil, subMaxRounds, false)
 	if err != nil {
-		_ = e.Store.FinishRun(subRunID, store.RunFailed, err.Error())
+		_ = e.Store.MarkRunSettling(subRunID, errors.Is(err, context.Canceled))
+		_ = e.Store.FinishRun(subRunID, store.RunStateFailed, err.Error())
 		_ = e.Store.UpdateAgentStatus(subID, "failed", err.Error())
 		return "", err
 	}
-	_ = e.Store.FinishRun(subRunID, store.RunCompleted, "")
+	_ = e.Store.MarkRunSettling(subRunID, false)
+	_ = e.Store.FinishRun(subRunID, store.RunStateSucceeded, "")
 	_ = e.Store.UpdateAgentStatus(subID, "completed", outcome.FinalText)
+
+	// Record subagent completion report in Tier-1 submissions (queued -> delivered) so Inbox tracks it!
+	repSummary := outcome.FinalText
+	if len(repSummary) > 240 {
+		repSummary = repSummary[:240] + "..."
+	}
+	if repID, rerr := e.Store.EnqueueTypedSubmission(parentAgentID, store.SubKindReport, store.DeliveryReport, "subagent:"+role, fmt.Sprintf("[%s] %s", role, repSummary), nil); rerr == nil {
+		if seq, serr := e.Store.NextSeq("report_delivered"); serr == nil {
+			_, _ = e.Store.DB().Exec(`UPDATE submissions SET state = 'delivered', consumed_run = ?, settled_seq = ?, settled_at = ? WHERE id = ?`,
+				subRunID, seq, time.Now().UTC().Format(time.RFC3339Nano), repID)
+		}
+	}
+
 	return outcome.FinalText, nil
 }
 
-// CompactNow executes TAWL's two-stage harness compaction (Memory Flush -> Turn-Aligned Summary -> Prefix Re-Anchor).
+// CompactNow executes TAWL's two-stage harness compaction inside a Tier-3 'compaction' step.
 func (e *Engine) CompactNow(ctx context.Context, runID, mode string, tokBefore int) error {
+	sc := e.activeSessionConfig()
+	if mode == "" {
+		mode = sc.CompactMode
+	}
 	msgs, err := e.Store.ListActiveMessages("root")
 	if err != nil {
 		return err
@@ -517,37 +704,56 @@ func (e *Engine) CompactNow(ctx context.Context, runID, mode string, tokBefore i
 		return nil
 	}
 
+	var compStepID int64
+	if runID != "" {
+		compStepID, _ = e.Store.CreateStep(runID, "root", 0, store.StepKindCompaction, store.RepairSafe, "", "", fmt.Sprintf(`{"mode":%q}`, mode))
+		_ = e.Store.TransitionStep(compStepID, store.StepStateStarted, 0, 0, 0, 0, "")
+	}
+
 	memFlushed := false
-	// Stage 1: Memory Flush (restricted to read, write, edit ONLY) when harness mode + memory file configured
-	if mode != "native" && e.Cfg.MemoryFile != "" {
+	if mode != "native" && sc.MemoryFile != "" {
 		flushID := "flush_" + strings.ReplaceAll(uuid.NewString()[:8], "-", "")
-		_ = e.Store.EnsureAgent(flushID, "root", "compactor_flush", "memory flush")
+		_ = e.Store.EnsureAgentAtDepth(flushID, "root", 1, "compactor_flush", "memory flush")
 		flushReg := tools.NewRegistry(e.SessionID, e.Cwd, e.Store)
 		flushReg.FlushOnly = true
-		// Copy existing readHashes so flush can edit MEMORY.md after reading
 		tg := e.Store.NextTurnGroupID(flushID)
-		_, _ = e.Store.AppendMessage(flushID, runID, 0, tg, "user", []store.MessagePart{{Text: compact.BuildMemoryFlushPrompt(e.Cwd, e.Cfg.MemoryFile)}})
-		e.mu.Lock()
-		sysP := e.cachedPrefix
-		e.mu.Unlock()
-		if _, ferr := e.executeAgentLoop(ctx, flushID, runID, tg, sysP, flushReg, nil, 8, false); ferr == nil {
-			memFlushed = true
+		flushRunID := "run_" + flushID
+		snapID, serr := e.Store.CreateConfigSnapshot(store.ConfigSnapshot{
+			ID: "snap_" + flushID, Model: sc.Model, Effort: sc.Effort, Cwd: e.Cwd,
+			CompactMode: mode, CompactPercent: sc.CompactPercent, CompactTokens: sc.CompactTokens,
+		}, []byte("memory flush"), nil)
+		if serr == nil && e.Store.StartRun(store.Run{ID: flushRunID, AgentID: flushID, ConfigSnapshotID: snapID, TriggerSource: "compact_flush"}) == nil {
+			_, _ = e.Store.AppendMessage(flushID, flushRunID, 0, tg, "user", []store.MessagePart{{Text: compact.BuildMemoryFlushPrompt(e.Cwd, sc.MemoryFile, sc.CompactPromptPath)}})
+			e.mu.Lock()
+			sysP := e.cachedPrefix
+			e.mu.Unlock()
+			if _, ferr := e.executeAgentLoop(ctx, flushID, flushRunID, tg, sysP, sc, flushReg, nil, 8, false); ferr == nil {
+				memFlushed = true
+				_ = e.Store.FinishRun(flushRunID, store.RunStateSucceeded, "")
+			} else {
+				_ = e.Store.FinishRun(flushRunID, store.RunStateFailed, ferr.Error())
+			}
 		}
 	}
 
-	// Stage 2: Summarize toCompact segment
-	sumPrompt := compact.BuildSummaryPrompt(e.Cwd, toCompact)
+	sumPrompt := compact.BuildSummaryPrompt(e.Cwd, toCompact, sc.CompactPromptPath)
 	var rel func()
 	if e.Hooks.AcquireModelSlot != nil {
 		r, serr := e.Hooks.AcquireModelSlot(ctx, true)
 		if serr != nil {
+			if compStepID > 0 {
+				_ = e.Store.TransitionStep(compStepID, store.StepStateSettled, 0, 0, 0, 0, serr.Error())
+			}
 			return serr
 		}
 		rel = r
 	}
 	genRes, err := e.Provider.GenerateStream(ctx, provider.GenerateRequest{
-		Model:        e.Cfg.Model,
-		SystemPrompt: "You are TAWL's context compactor. Produce a concise, lossless technical state summary.",
+		Model:           sc.Model,
+		Effort:          "medium",
+		MaxOutputTokens: sc.MaxOutputTokens,
+		TimeoutSec:      sc.ProviderTimeoutSec,
+		SystemPrompt:    "You are TAWL's context compactor. Produce a concise, lossless technical state summary.",
 		Messages: []store.Message{
 			{Role: "user", Parts: []store.MessagePart{{Text: sumPrompt}}},
 		},
@@ -556,6 +762,9 @@ func (e *Engine) CompactNow(ctx context.Context, runID, mode string, tokBefore i
 		rel()
 	}
 	if err != nil {
+		if compStepID > 0 {
+			_ = e.Store.TransitionStep(compStepID, store.StepStateSettled, 0, 0, 0, 0, err.Error())
+		}
 		return err
 	}
 
@@ -570,16 +779,30 @@ func (e *Engine) CompactNow(ctx context.Context, runID, mode string, tokBefore i
 		ids = append(ids, m.ID)
 	}
 	if err := e.Store.RecordCompaction("root", runID, mode, ids, strings.TrimSpace(sumText.String()), tokBefore, genRes.OutputTokens, memFlushed); err != nil {
+		if compStepID > 0 {
+			_ = e.Store.TransitionStep(compStepID, store.StepStateSettled, 0, 0, 0, 0, err.Error())
+		}
 		return err
 	}
+	if compStepID > 0 {
+		_ = e.Store.TransitionStep(compStepID, store.StepStateCompleting, genRes.InputTokens, genRes.CachedTokens, genRes.OutputTokens, genRes.CostUSD, "")
+		_ = e.Store.TransitionStep(compStepID, store.StepStateSettled, genRes.InputTokens, genRes.CachedTokens, genRes.OutputTokens, genRes.CostUSD, "")
+	}
 
-	// Re-anchor fresh MEMORY.md into cachedPrefix now that prefix reset!
-	asm := prompt.Assemble(e.Cwd, e.Kind, e.Cfg.MemoryFile)
+	asm := prompt.Assemble(e.Cwd, e.Kind, sc.MemoryFile)
 	e.mu.Lock()
 	e.cachedPrefix = asm.SystemPrompt
 	e.lastMemSHA256 = asm.MemorySHA256
 	e.mu.Unlock()
 
-	e.emit(Event{Type: EventCompact, RunID: runID, AgentID: "root", Text: fmt.Sprintf("Compacted %d messages (memory_flushed=%v)", len(ids), memFlushed)})
+	e.emit(Event{
+		Type:         EventCompact,
+		RunID:        runID,
+		AgentID:      "root",
+		Text:         fmt.Sprintf("Compacted %d messages (%s mode, memory_flushed=%v)", len(ids), mode, memFlushed),
+		InputTokens:  genRes.InputTokens,
+		OutputTokens: genRes.OutputTokens,
+		CostUSD:      genRes.CostUSD,
+	})
 	return nil
 }

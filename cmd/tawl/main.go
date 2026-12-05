@@ -41,6 +41,8 @@ func run(args []string) error {
 			return cmdServe(args[1:])
 		case "sessions", "session":
 			return cmdSessions(args[1:])
+		case "create":
+			return cmdSessions(append([]string{"create"}, args[1:]...))
 		case "acp":
 			return cmdACP(args[1:])
 		case "install":
@@ -227,13 +229,18 @@ func cmdDirectOrREPL(args []string) error {
 	defer func() { _ = st.ReleaseLease(holderID) }()
 	_, _ = st.RecoverInterruptedRuns()
 
+	scfg := store.DefaultSessionConfig(cfg.Model)
+	scfg.Effort = cfg.Effort
+	scfg.ReloadPrompt = cfg.ReloadPrompt
+	scfg.MemoryFile = cfg.MemoryFile
+	scfg.CompactPercent = cfg.CompactPercent
+	scfg.CompactTokens = cfg.CompactTokens
 	meta, err := st.InitOrLoadMeta(store.SessionMeta{
 		ID:    id,
 		Title: filepath.Base(cwd),
 		Kind:  store.KindStandard,
 		Cwd:   cwd,
-		Model: cfg.Model,
-	})
+	}, scfg)
 	if err != nil {
 		return err
 	}
@@ -291,8 +298,9 @@ func cmdDirectOrREPL(args []string) error {
 func cmdServe(args []string) error {
 	fs := flag.NewFlagSet("tawl serve", flag.ContinueOnError)
 	cfgPath := fs.String("config", "", "Path to config.toml")
-	listen := fs.String("listen", "", "HTTP Web UI listen address (e.g. 127.0.0.1:7070 or 192.168.1.157:7070)")
+	listen := fs.String("listen", "", "HTTP Web UI listen address (e.g. 0.0.0.0:7070)")
 	sock := fs.String("socket", "", "Unix socket path for api.sock")
+	archiveAfter := fs.String("archive-after", "", "Auto-archive settled unpinned idle sessions after duration (default 720h = 30d; 0 disables)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -306,6 +314,9 @@ func cmdServe(args []string) error {
 	}
 	if *sock != "" {
 		cfg.SocketPath = *sock
+	}
+	if *archiveAfter != "" {
+		cfg.ArchiveAfter = *archiveAfter
 	}
 	cfg.Normalize()
 
@@ -440,9 +451,17 @@ func cmdSessions(args []string) error {
 		title := fs.String("title", "", "Session title")
 		cwd := fs.String("cwd", "", "Working directory")
 		tmpl := fs.String("template", "", "Bot template (e.g. chief-of-staff)")
-		model := fs.String("model", "", "Model override")
+		model := fs.String("model", "", "Model override (e.g. gemini-4-neon)")
+		effort := fs.String("effort", "", "Thinking effort (minimal|low|medium|high|xhigh)")
+		pin := fs.Bool("pin", false, "Pin session in sidebar")
 		wt := fs.Bool("worktree", false, "Create isolated git worktree")
 		prompt := fs.String("prompt", "", "Initial prompt")
+		depth := fs.Int("depth", 0, "Max nesting depth for in-session subagents (root=0, default 3)")
+		agents := fs.Int("agents", 0, "Max concurrently running in-session agents (default 4)")
+		leaf := fs.Int("leaf", 0, "Max concurrent leaf OS tool calls (default 8)")
+		maxRounds := fs.Int("max-rounds", 0, "Max tool rounds per turn (default 1024)")
+		timeoutSec := fs.Int("timeout", 0, "Provider timeout seconds (default 600)")
+		maxOutput := fs.Int("max-output", 0, "Max output tokens (default 65536)")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
@@ -458,18 +477,29 @@ func cmdSessions(args []string) error {
 				t = filepath.Base(workDir)
 			}
 		}
-		// Allow stamping offline too if daemon isn't running? Route via daemon first; hint if offline.
+		var pinPtr *bool
+		if *pin {
+			v := true
+			pinPtr = &v
+		}
 		meta, err := cli.CreateSession(ctx, sessionmanager.CreateSessionReq{
-			ID:            *id,
-			Title:         t,
-			Template:      *tmpl,
-			Cwd:           workDir,
-			Model:         *model,
-			Worktree:      *wt,
-			InitialPrompt: *prompt,
+			ID:                 *id,
+			Title:              t,
+			Template:           *tmpl,
+			Cwd:                workDir,
+			Model:              *model,
+			Effort:             *effort,
+			Pinned:             pinPtr,
+			Worktree:           *wt,
+			InitialPrompt:      *prompt,
+			MaxDepth:           *depth,
+			MaxAgents:          *agents,
+			MaxLeafTools:       *leaf,
+			MaxToolRounds:      *maxRounds,
+			ProviderTimeoutSec: *timeoutSec,
+			MaxOutputTokens:    *maxOutput,
 		})
 		if err != nil {
-			// If user only asked to stamp a template offline without daemon, stamp directory helpfully!
 			if *tmpl != "" && strings.Contains(err.Error(), "api.sock") {
 				_, serr := templates.Stamp(*tmpl, workDir)
 				if serr == nil {
@@ -478,6 +508,12 @@ func cmdSessions(args []string) error {
 				}
 			}
 			return err
+		}
+		if det, ierr := cli.InspectSession(ctx, meta.ID, 1); ierr == nil {
+			fmt.Printf("Created session %s (kind=%s, pinned=%v, model=%s, effort=%s, cwd=%s, branch=%s)\n  SQLite limits: depth=%d agents=%d leaf=%d max_rounds=%d timeout=%ds max_output=%d\n",
+				meta.ID, meta.Kind, meta.Pinned, det.Config.Model, det.Config.Effort, meta.Cwd, meta.WorktreeBranch,
+				det.Config.MaxDepth, det.Config.MaxAgents, det.Config.MaxLeafTools, det.Config.MaxToolRounds, det.Config.ProviderTimeoutSec, det.Config.MaxOutputTokens)
+			return nil
 		}
 		fmt.Printf("Created session %s (kind=%s, cwd=%s, branch=%s)\n", meta.ID, meta.Kind, meta.Cwd, meta.WorktreeBranch)
 		return nil
@@ -549,8 +585,12 @@ func cmdSessions(args []string) error {
 			fmt.Println(string(b))
 			return nil
 		}
-		fmt.Printf("Session: %s (%s) | kind=%s | status=%s | runs=%d | cost=$%.4f\nCWD: %s\n",
-			res.Session.ID, res.Session.Title, res.Session.Kind, res.Session.ActiveStatus, res.Session.TotalRuns, res.Session.TotalCostUSD, res.Session.Cwd)
+		fmt.Printf("Session: %s (%s) | kind=%s | state=%s (settled=%v) | pinned=%v | unread=%v\nModel: %s (%s) | CWD: %s\nUsage: runs=%d | in=%d | out=%d | cache_read=%d | cost=$%.4f\nLimits: depth=%d | agents=%d | leaf=%d | max_rounds=%d | timeout=%ds | max_output=%d\nCompaction: mode=%s | tokens=%d | pct=%d%% -> Effective: %dk (out of %dk window)\n",
+			res.Session.ID, res.Session.Title, res.Session.Kind, res.Derived.UIState, res.Derived.IsSettled, res.Session.Pinned, res.Session.Unread,
+			res.Config.Model, res.Config.Effort, res.Session.Cwd,
+			res.Usage.TotalRuns, res.Usage.InputTokens, res.Usage.OutputTokens, res.Usage.CachedTokens, res.Usage.TotalCostUSD,
+			res.Config.MaxDepth, res.Config.MaxAgents, res.Config.MaxLeafTools, res.Config.MaxToolRounds, res.Config.ProviderTimeoutSec, res.Config.MaxOutputTokens,
+			res.Config.CompactMode, res.Config.CompactTokens, res.Config.CompactPercent, res.EffectiveCompact/1000, (res.ContextWindow+500)/1000)
 		for _, m := range res.Messages {
 			fmt.Printf("\n[%s @ %s]\n", strings.ToUpper(m.Role), m.CreatedAt)
 			for _, p := range m.Parts {
@@ -564,6 +604,12 @@ func cmdSessions(args []string) error {
 			}
 		}
 		return nil
+
+	case "resume":
+		if len(args) < 2 {
+			return errors.New("usage: tawl sessions resume <id>")
+		}
+		return cli.Resume(ctx, args[1])
 
 	case "cancel":
 		if len(args) < 2 {

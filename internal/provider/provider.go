@@ -19,12 +19,15 @@ type StreamCallbacks struct {
 }
 
 type GenerateRequest struct {
-	Model        string
-	SystemPrompt string
-	Messages     []store.Message
-	BlobResolver func(sha256 string) (mimeType string, data []byte, err error)
-	Tools        []ToolSpec
-	OutputSchema json.RawMessage
+	Model           string
+	Effort          string
+	MaxOutputTokens int
+	TimeoutSec      int
+	SystemPrompt    string
+	Messages        []store.Message
+	BlobResolver    func(sha256 string) (mimeType string, data []byte, err error)
+	Tools           []ToolSpec
+	OutputSchema    json.RawMessage
 }
 
 type GenerateResult struct {

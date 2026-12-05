@@ -348,28 +348,54 @@ type SyncedTUIOptions struct {
 	Out       io.Writer
 }
 
-func formatSessionTable(out io.Writer, rows []store.SessionIndexRow, activeID string) {
-	_, _ = fmt.Fprintf(out, "%sSynced Sessions (%d):%s\n", ansiBold, len(rows), ansiReset)
-	for i, r := range rows {
-		marker := "  "
-		color := ""
-		endColor := ""
-		if r.ID == activeID {
-			marker = ansiGreen + "▶ " + ansiReset
-			color = ansiBold
-			endColor = ansiReset
+func formatSessionTable(out io.Writer, rows []store.SessionIndexRow, activeID string) []store.SessionIndexRow {
+	groups := store.GroupSessionsForSidebar(rows)
+	var ordered []store.SessionIndexRow
+
+	printBucket := func(header, color string, list []store.SessionIndexRow) {
+		if len(list) == 0 {
+			return
 		}
-		title := r.Title
-		if title == "" {
-			title = r.ID
+		_, _ = fmt.Fprintf(out, "%s%s (%d):%s\n", color, header, len(list), ansiReset)
+		for _, r := range list {
+			ordered = append(ordered, r)
+			idx := len(ordered)
+			marker := "  "
+			rowBold, rowEnd := "", ""
+			if r.ID == activeID {
+				marker = ansiGreen + "▶ " + ansiReset
+				rowBold, rowEnd = ansiBold, ansiReset
+			}
+			title := r.Title
+			if title == "" {
+				title = r.ID
+			}
+			badges := ""
+			if r.Pinned {
+				badges += " 📌"
+			}
+			if r.Unread {
+				badges += " ●unread"
+			}
+			if r.ParentSessionID != "" {
+				badges += fmt.Sprintf(" %s(←%s)%s", ansiDim, r.ParentSessionID, ansiReset)
+			}
+			if r.WorktreeBranch != "" {
+				badges += fmt.Sprintf(" %s[%s]%s", ansiGreen, r.WorktreeBranch, ansiReset)
+			}
+			_, _ = fmt.Fprintf(out, "%s[%d] %s%-18s%s %-8s %-8s %-14s $%-7.4f %s%s\n",
+				marker, idx, rowBold, r.ID, rowEnd, r.Kind, r.ActiveStatus, r.Model+"/"+r.Effort, r.TotalCostUSD, title, badges)
 		}
-		wt := ""
-		if r.WorktreeBranch != "" {
-			wt = fmt.Sprintf(" %s[%s]%s", ansiGreen, r.WorktreeBranch, ansiReset)
-		}
-		_, _ = fmt.Fprintf(out, "%s[%d] %s%-20s%s %-8s %-9s runs:%-3d $%-7.4f %s%s\n",
-			marker, i+1, color, r.ID, endColor, r.Kind, r.ActiveStatus, r.TotalRuns, r.TotalCostUSD, title, wt)
 	}
+
+	printBucket("📌 Pinned", ansiBold, groups.Pinned)
+	printBucket("⚠  Needs Attention", ansiYellow, groups.NeedsAttention)
+	printBucket("▶  Running", ansiGreen, groups.Running)
+	printBucket("🕒 Recent", ansiBold, groups.Recent)
+	if len(ordered) == 0 {
+		_, _ = fmt.Fprintf(out, "%sNo active sessions.%s\n", ansiDim, ansiReset)
+	}
+	return ordered
 }
 
 func renderTranscriptCatchup(out io.Writer, info api.InspectResponse) {
@@ -378,8 +404,15 @@ func renderTranscriptCatchup(out io.Writer, info api.InspectResponse) {
 	if title == "" {
 		title = s.ID
 	}
-	_, _ = fmt.Fprintf(out, "\n%s━━━ Session: %s (%s) • kind=%s • status=%s • model=%s • cwd=%s ━━━%s\n",
-		ansiCyan, s.ID, title, s.Kind, s.ActiveStatus, s.Model, s.Cwd, ansiReset)
+	settledStr := "settled"
+	if !s.IsSettled {
+		settledStr = "unsettled"
+	}
+	_, _ = fmt.Fprintf(out, "\n%s━━━ Session: %s (%s) • kind=%s • state=%s (%s) • model=%s (%s) • cwd=%s ━━━%s\n",
+		ansiCyan, s.ID, title, s.Kind, s.ActiveStatus, settledStr, info.Config.Model, info.Config.Effort, s.Cwd, ansiReset)
+	if s.ActiveStatus == "paused" {
+		_, _ = fmt.Fprintf(out, "%s⏸ Session is PAUSED with unfinished run/steps after restart. Type /resume to continue or /cancel to settle.%s\n", ansiYellow, ansiReset)
+	}
 
 	if len(info.Messages) == 0 && len(info.Pending) == 0 {
 		_, _ = fmt.Fprintf(out, "%s(Empty session — messages sent here or in Web UI sync live in real time)%s\n", ansiDim, ansiReset)
@@ -502,7 +535,10 @@ func RunSyncedTUI(ctx context.Context, cli *api.Client, opts SyncedTUIOptions) e
 		}
 	}
 
-	formatSessionTable(out, sessions, targetID)
+	ordered := formatSessionTable(out, sessions, targetID)
+	if targetID == "" && len(ordered) > 0 {
+		targetID = ordered[0].ID
+	}
 
 	var stateMu sync.Mutex
 	activeID := targetID
@@ -631,7 +667,7 @@ func RunSyncedTUI(ctx context.Context, cli *api.Client, opts SyncedTUIOptions) e
 			return nil
 
 		case line == "/help":
-			_, _ = fmt.Fprintf(out, "%sCommands:\n  /sessions (/ls)         Refresh & list all Web UI / daemon sessions\n  /switch <id|#> (/s)     Switch active session by ID or [number]\n  /new [title]            Create new session synced with Web UI\n  /worktree [title]       Create git-worktree isolated session\n  /bot                    Switch to Chief-of-Staff (cos) bot\n  /steer <msg> (!<msg>)   Steer active run before next model step\n  /park <msg>             Park 0-token note for next run\n  /cancel                 Cancel active run\n  /compact                Run 2-stage MEMORY.md flush + compaction\n  /archive                Archive current session\n  /web                    Print Web UI URL for current session\n  /status                 Show daemon semaphores & daily spend\n  /exit                   Close TUI (daemon & Web UI stay running)%s\n\n", ansiDim, ansiReset)
+			_, _ = fmt.Fprintf(out, "%sCommands:\n  /sessions (/ls)         List Pinned, Needs Attention, Running & Recent sessions\n  /switch <id|#> (/s)     Switch active session by ID or [number]\n  /new [title]            Create new session synced with Web UI\n  /worktree [title]       Create git-worktree isolated session\n  /bot                    Switch to Chief-of-Staff (cos) bot\n  /model <id> [effort]    Change model & effort (e.g. /model gemini-4-neon xhigh)\n  /effort <lvl>           Change effort (minimal|low|medium|high|xhigh)\n  /details (/inbox)       Show session Usage, Inbox, Limits & Effective Compaction\n  /rename <title>         Rename current session\n  /pin | /unpin | /unread Pin, unpin, or mark session unread\n  /resume                 Resume a paused session\n  /steer [msg]            Promote queued message to steer (or send mid-turn steer)\n  /park <msg>             Park 0-token note for next run\n  /cancel                 Stop active run / settle paused session\n  /compact                Run 2-stage MEMORY.md flush + compaction\n  /archive                Archive current settled session\n  /web                    Print Web UI URL for current session\n  /status                 Show daemon semaphores & daily spend\n  /exit                   Close TUI (daemon & Web UI stay running)%s\n\n", ansiDim, ansiReset)
 			continue
 
 		case line == "/sessions" || line == "/ls":
@@ -641,7 +677,7 @@ func RunSyncedTUI(ctx context.Context, cli *api.Client, opts SyncedTUIOptions) e
 				continue
 			}
 			sessions = fresh
-			formatSessionTable(out, sessions, curID)
+			ordered = formatSessionTable(out, sessions, curID)
 			_, _ = fmt.Fprintln(out)
 			continue
 
@@ -650,13 +686,90 @@ func RunSyncedTUI(ctx context.Context, cli *api.Client, opts SyncedTUIOptions) e
 			fresh, lerr := cli.ListSessions(ctx, false)
 			if lerr == nil {
 				sessions = fresh
+				ordered = storeFlattenSidebar(sessions)
 			}
 			pick := arg
-			if idx, nerr := strconv.Atoi(arg); nerr == nil && idx >= 1 && idx <= len(sessions) {
-				pick = sessions[idx-1].ID
+			if idx, nerr := strconv.Atoi(arg); nerr == nil && idx >= 1 && idx <= len(ordered) {
+				pick = ordered[idx-1].ID
 			}
 			if serr := switchTo(pick); serr != nil {
 				vp.PrintCommittedLine(fmt.Sprintf("%sSwitch failed: %v%s", ansiRed, serr, ansiReset))
+			}
+			continue
+
+		case strings.HasPrefix(line, "/model "):
+			fields := strings.Fields(strings.TrimPrefix(line, "/model "))
+			if len(fields) >= 1 {
+				mdl := fields[0]
+				patch := sessionmanager.SessionConfigPatch{Model: &mdl}
+				if len(fields) >= 2 {
+					eff := fields[1]
+					patch.Effort = &eff
+				}
+				if sc, perr := cli.PatchSessionConfig(ctx, curID, patch); perr == nil {
+					stateMu.Lock()
+					activeModel = sc.Model
+					stateMu.Unlock()
+					vp.PrintCommittedLine(fmt.Sprintf("%s✓ Updated model=%s effort=%s%s", ansiGreen, sc.Model, sc.Effort, ansiReset))
+				}
+			}
+			continue
+
+		case strings.HasPrefix(line, "/effort "):
+			eff := strings.TrimSpace(strings.TrimPrefix(line, "/effort "))
+			if sc, perr := cli.PatchSessionConfig(ctx, curID, sessionmanager.SessionConfigPatch{Effort: &eff}); perr == nil {
+				vp.PrintCommittedLine(fmt.Sprintf("%s✓ Updated effort=%s (model=%s)%s", ansiGreen, sc.Effort, sc.Model, ansiReset))
+			}
+			continue
+
+		case strings.HasPrefix(line, "/rename "):
+			title := strings.TrimSpace(strings.TrimPrefix(line, "/rename "))
+			if _, perr := cli.PatchSessionMeta(ctx, curID, sessionmanager.SessionMetaPatch{Title: &title}); perr == nil {
+				vp.PrintCommittedLine(fmt.Sprintf("%s✓ Renamed to %q%s", ansiGreen, title, ansiReset))
+			}
+			continue
+
+		case line == "/pin" || line == "/unpin":
+			p := line == "/pin"
+			_, _ = cli.PatchSessionMeta(ctx, curID, sessionmanager.SessionMetaPatch{Pinned: &p})
+			vp.PrintCommittedLine(fmt.Sprintf("%s✓ Pinned=%v%s", ansiGreen, p, ansiReset))
+			continue
+
+		case line == "/unread":
+			u := true
+			_, _ = cli.PatchSessionMeta(ctx, curID, sessionmanager.SessionMetaPatch{Unread: &u})
+			vp.PrintCommittedLine(fmt.Sprintf("%s✓ Marked unread%s", ansiGreen, ansiReset))
+			continue
+
+		case line == "/details" || line == "/inbox" || line == "/usage":
+			if info, ierr := cli.InspectSession(ctx, curID, 5); ierr == nil {
+				_, _ = fmt.Fprintf(out, "%sUsage:%s runs=%d | in=%d | out=%d | cache_read=%d | cost=$%.4f\n",
+					ansiBold, ansiReset, info.Usage.TotalRuns, info.Usage.InputTokens, info.Usage.OutputTokens, info.Usage.CachedTokens, info.Usage.TotalCostUSD)
+				_, _ = fmt.Fprintf(out, "%sSettings:%s model=%s effort=%s | compact=%s (%d tok / %d%% -> Effective: %dk out of %dk) | rounds=%d timeout=%ds max_out=%d\n",
+					ansiBold, ansiReset, info.Config.Model, info.Config.Effort, info.Config.CompactMode, info.Config.CompactTokens, info.Config.CompactPercent,
+					info.EffectiveCompact/1000, (info.ContextWindow+500)/1000, info.Config.MaxToolRounds, info.Config.ProviderTimeoutSec, info.Config.MaxOutputTokens)
+				_, _ = fmt.Fprintf(out, "%sLimits:%s depth=%d | agents=%d | leaf=%d | state=%s (settled=%v)\n",
+					ansiBold, ansiReset, info.Config.MaxDepth, info.Config.MaxAgents, info.Config.MaxLeafTools, info.Derived.UIState, info.Derived.IsSettled)
+				_, _ = fmt.Fprintf(out, "%sInbox:%s queued=%d | answered_requests=%d | delivered_messages=%d\n\n",
+					ansiBold, ansiReset, len(info.Inbox.Queued), len(info.Inbox.AnsweredRequests), len(info.Inbox.DeliveredMessages))
+			}
+			continue
+
+		case line == "/resume":
+			if rerr := cli.Resume(ctx, curID); rerr != nil {
+				vp.PrintCommittedLine(fmt.Sprintf("%sResume error: %v%s", ansiRed, rerr, ansiReset))
+			} else {
+				vp.PrintCommittedLine(fmt.Sprintf("%s▶ Resumed session %s%s", ansiGreen, curID, ansiReset))
+			}
+			continue
+
+		case line == "/steer":
+			// Promote most recent queued submission into an immediate mid-turn steer!
+			if info, ierr := cli.InspectSession(ctx, curID, 1); ierr == nil && len(info.Inbox.Queued) > 0 {
+				lastSub := info.Inbox.Queued[len(info.Inbox.Queued)-1]
+				if serr := cli.PromoteSteer(ctx, curID, lastSub.ID); serr == nil {
+					vp.PrintCommittedLine(fmt.Sprintf("%s⚡ Steered queued message #%d into active turn%s", ansiGreen, lastSub.ID, ansiReset))
+				}
 			}
 			continue
 
@@ -785,6 +898,16 @@ func RunSyncedTUI(ctx context.Context, cli *api.Client, opts SyncedTUIOptions) e
 			}
 		}
 	}
+}
+
+func storeFlattenSidebar(rows []store.SessionIndexRow) []store.SessionIndexRow {
+	g := store.GroupSessionsForSidebar(rows)
+	var out []store.SessionIndexRow
+	out = append(out, g.Pinned...)
+	out = append(out, g.NeedsAttention...)
+	out = append(out, g.Running...)
+	out = append(out, g.Recent...)
+	return out
 }
 
 // RunAttachREPL attaches the inline TUI live to a daemon-managed session over api.sock.

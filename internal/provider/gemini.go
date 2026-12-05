@@ -41,7 +41,7 @@ func NewGeminiProvider(apiKey, baseURL string) *GeminiProvider {
 }
 
 func (g *GeminiProvider) ContextWindow(model string) int {
-	return 1_048_576
+	return LookupModel(model).ContextWindow
 }
 
 // EstimateCostUSD computes USD cost using Gemini tiered pricing (<200k vs >200k + cached discount).
@@ -105,9 +105,17 @@ type geminiToolDeclWire struct {
 	FunctionDeclarations []ToolSpec `json:"functionDeclarations"`
 }
 
+type geminiThinkingConfigWire struct {
+	ThinkingLevel   string `json:"thinkingLevel,omitempty"`
+	ThinkingBudget  *int   `json:"thinkingBudget,omitempty"`
+	IncludeThoughts bool   `json:"includeThoughts,omitempty"`
+}
+
 type geminiGenConfigWire struct {
-	ResponseMimeType string          `json:"responseMimeType,omitempty"`
-	ResponseSchema   json.RawMessage `json:"responseSchema,omitempty"`
+	MaxOutputTokens  int                       `json:"maxOutputTokens,omitempty"`
+	ResponseMimeType string                    `json:"responseMimeType,omitempty"`
+	ResponseSchema   json.RawMessage           `json:"responseSchema,omitempty"`
+	ThinkingConfig   *geminiThinkingConfigWire `json:"thinkingConfig,omitempty"`
 }
 
 type geminiRequestWire struct {
@@ -211,11 +219,45 @@ func buildGeminiPayload(req GenerateRequest) ([]byte, error) {
 	if len(req.Tools) > 0 {
 		wire.Tools = []geminiToolDeclWire{{FunctionDeclarations: req.Tools}}
 	}
+
+	var genCfg geminiGenConfigWire
+	hasGenCfg := false
+	if req.MaxOutputTokens > 0 {
+		genCfg.MaxOutputTokens = req.MaxOutputTokens
+		hasGenCfg = true
+	}
 	if len(req.OutputSchema) > 0 {
-		wire.GenerationConfig = &geminiGenConfigWire{
-			ResponseMimeType: "application/json",
-			ResponseSchema:   req.OutputSchema,
+		genCfg.ResponseMimeType = "application/json"
+		genCfg.ResponseSchema = req.OutputSchema
+		hasGenCfg = true
+	}
+	if strings.TrimSpace(req.Effort) != "" {
+		eff := NormalizeEffort(req.Model, req.Effort)
+		mdl := strings.ToLower(req.Model)
+		if strings.HasPrefix(mdl, "gemini-2.5") {
+			budget := 8192
+			switch eff {
+			case "minimal":
+				budget = 1024
+			case "low":
+				budget = 4096
+			case "high", "xhigh":
+				budget = 24576
+			}
+			genCfg.ThinkingConfig = &geminiThinkingConfigWire{
+				ThinkingBudget:  &budget,
+				IncludeThoughts: true,
+			}
+		} else {
+			genCfg.ThinkingConfig = &geminiThinkingConfigWire{
+				ThinkingLevel:   eff,
+				IncludeThoughts: true,
+			}
 		}
+		hasGenCfg = true
+	}
+	if hasGenCfg {
+		wire.GenerationConfig = &genCfg
 	}
 	return json.Marshal(wire)
 }
@@ -237,8 +279,14 @@ func (g *GeminiProvider) GenerateStream(ctx context.Context, req GenerateRequest
 	}
 	model := req.Model
 	if model == "" {
-		model = "gemini-2.5-pro"
+		model = "gemini-4-neon"
 	}
+	if req.TimeoutSec > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(req.TimeoutSec)*time.Second)
+		defer cancel()
+	}
+	req.Model = model
 	bodyBytes, err := buildGeminiPayload(req)
 	if err != nil {
 		return GenerateResult{}, fmt.Errorf("encode gemini payload: %w", err)

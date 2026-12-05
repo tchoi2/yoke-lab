@@ -80,13 +80,15 @@ data_dir = %q
 socket_path = %q
 listen_addr = %q
 model = %q
+effort = %q
 
-# Prompt & Compaction
+# Prompt, Compaction & Lifecycle
 reload_prompt = true
 memory_file = "MEMORY.md"
 compact_mode = "harness"
 compact_percent = 90
-compact_tokens = 160000
+compact_tokens = 500000
+archive_after = "720h"
 
 # Server Capacity & Loop Breakers
 model_limit = 8
@@ -96,7 +98,7 @@ per_session_concurrency = 4
 api_create_limit = 20
 api_message_limit = 60
 daily_budget_usd = 0.0
-`, cfg.DataDir, cfg.SocketPath, cfg.ListenAddr, cfg.Model)
+`, cfg.DataDir, cfg.SocketPath, cfg.ListenAddr, cfg.Model, cfg.Effort)
 	return os.WriteFile(cfgPath, []byte(sample), 0o600)
 }
 

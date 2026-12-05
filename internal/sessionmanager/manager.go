@@ -27,20 +27,55 @@ const MaxNoticeBytes = 2048
 var ErrDailyBudgetExceeded = errors.New("daily non-interactive USD budget exceeded")
 
 type CreateSessionReq struct {
-	ID              string            `json:"id,omitempty"`
-	Title           string            `json:"title"`
-	Kind            store.SessionKind `json:"kind,omitempty"`
-	ParentSessionID string            `json:"parent_session_id,omitempty"`
-	Template        string            `json:"template,omitempty"`
-	Cwd             string            `json:"cwd"`
-	Model           string            `json:"model,omitempty"`
-	Worktree        bool              `json:"worktree"`
-	InitialPrompt   string            `json:"prompt,omitempty"`
+	ID                 string            `json:"id,omitempty"`
+	Title              string            `json:"title"`
+	Kind               store.SessionKind `json:"kind,omitempty"`
+	ParentSessionID    string            `json:"parent_session_id,omitempty"`
+	Template           string            `json:"template,omitempty"`
+	Cwd                string            `json:"cwd"`
+	Model              string            `json:"model,omitempty"`
+	Effort             string            `json:"effort,omitempty"`
+	Pinned             *bool             `json:"pinned,omitempty"`
+	Worktree           bool              `json:"worktree"`
+	InitialPrompt      string            `json:"prompt,omitempty"`
+	MaxDepth           int               `json:"max_depth,omitempty"`
+	MaxAgents          int               `json:"max_agents,omitempty"`
+	MaxLeafTools       int               `json:"max_leaf_tools,omitempty"`
+	MaxToolRounds      int               `json:"max_tool_rounds,omitempty"`
+	ProviderTimeoutSec int               `json:"provider_timeout_sec,omitempty"`
+	MaxOutputTokens    int               `json:"max_output_tokens,omitempty"`
+	CompactMode        string            `json:"compact_mode,omitempty"`
+	CompactTokens      int               `json:"compact_tokens,omitempty"`
+	CompactPercent     int               `json:"compact_percent,omitempty"`
+}
+
+type SessionMetaPatch struct {
+	Title  *string `json:"title,omitempty"`
+	Pinned *bool   `json:"pinned,omitempty"`
+	Unread *bool   `json:"unread,omitempty"`
+}
+
+type SessionConfigPatch struct {
+	Model              *string `json:"model,omitempty"`
+	Effort             *string `json:"effort,omitempty"`
+	CompactMode        *string `json:"compact_mode,omitempty"`
+	CompactTokens      *int    `json:"compact_tokens,omitempty"`
+	CompactPercent     *int    `json:"compact_percent,omitempty"`
+	ReloadPrompt       *bool   `json:"reload_prompt,omitempty"`
+	MemoryFile         *string `json:"memory_file,omitempty"`
+	CompactPromptPath  *string `json:"compact_prompt_path,omitempty"`
+	MaxToolRounds      *int    `json:"max_tool_rounds,omitempty"`
+	ProviderTimeoutSec *int    `json:"provider_timeout_sec,omitempty"`
+	MaxOutputTokens    *int    `json:"max_output_tokens,omitempty"`
+	MaxDepth           *int    `json:"max_depth,omitempty"`
+	MaxAgents          *int    `json:"max_agents,omitempty"`
+	MaxLeafTools       *int    `json:"max_leaf_tools,omitempty"`
 }
 
 type ManagerStatus struct {
 	ListenAddr     string   `json:"listen_addr,omitempty"`
 	WebURLs        []string `json:"web_urls,omitempty"`
+	ArchiveAfter   string   `json:"archive_after,omitempty"`
 	ModelInFlight  int      `json:"model_in_flight"`
 	ModelLimit     int      `json:"model_limit"`
 	APIShareUsed   int      `json:"api_share_used"`
@@ -52,20 +87,38 @@ type ManagerStatus struct {
 	ActiveSessions int      `json:"active_sessions"`
 }
 
+type FullSessionDetails struct {
+	Session          store.SessionIndexRow     `json:"session"`
+	Config           store.SessionConfig       `json:"config"`
+	Derived          store.DerivedSessionState `json:"derived"`
+	Usage            store.SessionUsage        `json:"usage"`
+	Inbox            store.SessionInbox        `json:"inbox"`
+	Schedules        []store.Schedule          `json:"schedules"`
+	Messages         []store.Message           `json:"messages"`
+	Models           []provider.ModelSpec      `json:"models"`
+	ContextWindow    int                       `json:"context_window"`
+	EffectiveCompact int                       `json:"effective_compact"`
+}
+
 type sessionActor struct {
 	meta   store.SessionMeta
 	store  *store.SessionStore
 	eng    *engine.Engine
 	wakeCh chan struct{}
 
-	mu         sync.Mutex
-	running    bool
-	cancelRun  context.CancelFunc
+	mu          sync.Mutex
+	running     bool
+	cancelRun   context.CancelFunc
 	lastOutcome engine.TurnOutcome
-	subs       map[chan engine.Event]struct{}
+	subs        map[chan engine.Event]struct{}
 }
 
-// Manager orchestrates multiple durable session actors, semaphores, schedules, git worktrees, and notices.
+func (a *sessionActor) isRunning() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.running
+}
+
 type Manager struct {
 	cfg      config.Config
 	daemon   *store.DaemonStore
@@ -128,6 +181,7 @@ func (m *Manager) Status() ManagerStatus {
 	return ManagerStatus{
 		ListenAddr:     m.cfg.ListenAddr,
 		WebURLs:        m.cfg.WebURLs(),
+		ArchiveAfter:   m.cfg.ArchiveAfter,
 		ModelInFlight:  len(m.modelSem),
 		ModelLimit:     m.cfg.ModelLimit,
 		APIShareUsed:   len(m.apiShareSem),
@@ -179,6 +233,37 @@ func (m *Manager) acquireLeafToolSlot(ctx context.Context) (func(), error) {
 	}
 }
 
+func (m *Manager) syncActorIndex(act *sessionActor) store.SessionIndexRow {
+	meta, err := act.store.GetMeta()
+	if err == nil {
+		act.mu.Lock()
+		act.meta = meta
+		act.mu.Unlock()
+	} else {
+		meta = act.meta
+	}
+	sc, _ := act.store.GetSessionConfig()
+	ds := act.store.DeriveState(act.isRunning())
+	usage := act.store.UsageTotals()
+	failed := act.store.LastRunFailed()
+
+	row := store.SessionIndexRow{
+		SessionMeta:   meta,
+		Model:         sc.Model,
+		Effort:        sc.Effort,
+		ActiveStatus:  ds.UIState,
+		IsSettled:     ds.IsSettled,
+		LastRunFailed: failed,
+		TotalRuns:     usage.TotalRuns,
+		InputTokens:   usage.InputTokens,
+		CachedTokens:  usage.CachedTokens,
+		OutputTokens:  usage.OutputTokens,
+		TotalCostUSD:  usage.TotalCostUSD,
+	}
+	_ = m.daemon.UpsertSessionIndex(row)
+	return row
+}
+
 func (m *Manager) recoverExistingSessions() error {
 	rows, err := m.daemon.ListSessions(false)
 	if err != nil {
@@ -210,18 +295,18 @@ func (m *Manager) ensureActor(id string) (*sessionActor, error) {
 		_ = st.Close()
 		return nil, err
 	}
-	// Passive Crash Recovery: never replay side-effecting IN_FLIGHT tools!
-	recovered, _ := st.RecoverInterruptedRuns()
 	meta, err := st.GetMeta()
 	if err != nil {
 		_ = st.Close()
 		return nil, err
 	}
 
-	return m.registerActor(meta, st, recovered > 0), nil
+	// Note: Do NOT auto-replay or auto-wipe unfinished runs/steps on startup!
+	// If liveRuns > 0 or openSteps > 0 with no runner, DeriveState(false) == "paused" -> awaits explicit Resume!
+	return m.registerActor(meta, st), nil
 }
 
-func (m *Manager) registerActor(meta store.SessionMeta, st *store.SessionStore, wasInterrupted bool) *sessionActor {
+func (m *Manager) registerActor(meta store.SessionMeta, st *store.SessionStore) *sessionActor {
 	m.mu.Lock()
 	if existing, ok := m.actors[meta.ID]; ok {
 		m.mu.Unlock()
@@ -229,10 +314,15 @@ func (m *Manager) registerActor(meta store.SessionMeta, st *store.SessionStore, 
 		return existing
 	}
 
+	sc, _ := st.GetSessionConfig()
 	sessCfg := m.cfg
-	if meta.Model != "" {
-		sessCfg.Model = meta.Model
+	if sc.Model != "" {
+		sessCfg.Model = sc.Model
 	}
+	if sc.Effort != "" {
+		sessCfg.Effort = sc.Effort
+	}
+
 	act := &sessionActor{
 		meta:   meta,
 		store:  st,
@@ -249,23 +339,13 @@ func (m *Manager) registerActor(meta store.SessionMeta, st *store.SessionStore, 
 	m.actors[meta.ID] = act
 	m.mu.Unlock()
 
-	initStatus := "idle"
-	if wasInterrupted {
-		initStatus = "interrupted"
-	}
-	runs, cost := st.SessionTotals()
-	_ = m.daemon.UpsertSessionIndex(store.SessionIndexRow{
-		SessionMeta:  meta,
-		ActiveStatus: initStatus,
-		TotalRuns:    runs,
-		TotalCostUSD: cost,
-	})
+	row := m.syncActorIndex(act)
 
 	m.wg.Add(1)
 	go m.runActorLoop(act)
 
-	// Only auto-wake if NOT passively interrupted (passive recovery waits for explicit user/schedule input)
-	if !wasInterrupted && st.HasPendingFollowUp() {
+	// Only auto-wake if session is 'idle' (NOT 'paused' awaiting explicit Resume!)
+	if row.ActiveStatus == "idle" && st.HasPendingFollowUp() {
 		act.wake()
 	}
 	return act
@@ -319,15 +399,26 @@ func (m *Manager) runActorLoop(act *sessionActor) {
 		case <-leaseTicker.C:
 			_ = act.store.AcquireLease(m.holderID, "serve", 30*time.Second)
 		case <-act.wakeCh:
-			for act.store.HasPendingFollowUp() && m.ctx.Err() == nil {
+			for m.ctx.Err() == nil {
+				// Never start a new turn if session has paused/orphaned runs awaiting Resume!
+				if ds := act.store.DeriveState(false); ds.UIState == "paused" {
+					m.syncActorIndex(act)
+					break
+				}
+				if !act.store.HasPendingFollowUp() {
+					break
+				}
+
 				runCtx, cancelRun := context.WithCancel(m.ctx)
 				act.mu.Lock()
 				act.running = true
 				act.cancelRun = cancelRun
 				act.mu.Unlock()
 
-				runs, cost := act.store.SessionTotals()
-				_ = m.daemon.UpdateSessionStatus(act.meta.ID, "running", runs, cost)
+				sc, _ := act.store.GetSessionConfig()
+				row := m.syncActorIndex(act)
+				row.ActiveStatus = "running"
+				_ = m.daemon.UpsertSessionIndex(row)
 
 				outcome, err := act.eng.RunRootTurn(runCtx, engine.TurnParams{})
 				cancelRun()
@@ -338,19 +429,14 @@ func (m *Manager) runActorLoop(act *sessionActor) {
 				act.lastOutcome = outcome
 				act.mu.Unlock()
 
-				runs, cost = act.store.SessionTotals()
-				endStatus := "idle"
-				if err != nil && !errors.Is(err, context.Canceled) {
-					endStatus = "failed"
-				}
-				_ = m.daemon.UpdateSessionStatus(act.meta.ID, endStatus, runs, cost)
+				m.syncActorIndex(act)
 
 				if outcome.InputTokens > 0 || outcome.OutputTokens > 0 {
 					_ = m.daemon.RecordUsage(store.UsageRecord{
 						SessionID:       act.meta.ID,
 						ParentSessionID: act.meta.ParentSessionID,
 						Kind:            act.meta.Kind,
-						Model:           act.meta.Model,
+						Model:           sc.Model,
 						InputTokens:     outcome.InputTokens,
 						CachedTokens:    outcome.CachedTokens,
 						OutputTokens:    outcome.OutputTokens,
@@ -358,7 +444,6 @@ func (m *Manager) runActorLoop(act *sessionActor) {
 					})
 				}
 
-				// Deliver <= 2KB worker completion notice when a worker turn finishes!
 				if act.meta.Kind == store.KindWorker && act.meta.ParentSessionID != "" && outcome.RunID != "" {
 					m.deliverWorkerNotice(act.meta, outcome, err)
 				}
@@ -367,7 +452,6 @@ func (m *Manager) runActorLoop(act *sessionActor) {
 	}
 }
 
-// FormatBoundedNotice enforces TAWL's <= 2KB cross-session notice invariant using head (600B) + tail (1100B) preservation.
 func FormatBoundedNotice(header, sessionID, body string) string {
 	full := strings.TrimSpace(header + "\n" + strings.TrimSpace(body))
 	if len(full) <= MaxNoticeBytes {
@@ -397,7 +481,7 @@ func (m *Manager) deliverWorkerNotice(meta store.SessionMeta, outcome engine.Tur
 	}
 	header := fmt.Sprintf("[WORKER %s: %s (%s%s)]", statusLabel, meta.ID, meta.Title, branchInfo)
 	notice := FormatBoundedNotice(header, meta.ID, body)
-	_ = m.Submit(meta.ParentSessionID, store.DeliveryFollowUp, "worker_notice", notice, nil)
+	_, _ = m.SubmitTyped(meta.ParentSessionID, store.SubKindReport, store.DeliveryReport, "worker_notice:"+meta.ID, notice, nil)
 }
 
 var nonSlugRE = regexp.MustCompile(`[^a-z0-9-]+`)
@@ -422,7 +506,7 @@ func (m *Manager) CreateSession(req CreateSessionReq, fromAgentAPI bool) (store.
 		}
 	}
 
-	id := req.ID
+	id := strings.TrimSpace(req.ID)
 	if id == "" {
 		prefix := slugify(req.Title)
 		id = fmt.Sprintf("%s-%s", prefix, strings.ReplaceAll(uuid.NewString()[:6], "-", ""))
@@ -431,8 +515,7 @@ func (m *Manager) CreateSession(req CreateSessionReq, fromAgentAPI bool) (store.
 	if cwd == "" {
 		cwd, _ = os.Getwd()
 	}
-	absCwd, err := filepath.Abs(cwd)
-	if err == nil {
+	if absCwd, err := filepath.Abs(cwd); err == nil {
 		cwd = absCwd
 	}
 
@@ -449,12 +532,58 @@ func (m *Manager) CreateSession(req CreateSessionReq, fromAgentAPI bool) (store.
 	if kind == "" {
 		kind = templates.KindForTemplate(req.Template)
 	}
+
+	// Chief-of-Staff (CoS) session is pinned by default!
+	pinned := kind == store.KindBot || req.Template == "chief-of-staff" || id == "cos"
+	if req.Pinned != nil {
+		pinned = *req.Pinned
+	}
+
 	model := req.Model
 	if model == "" {
 		model = m.cfg.Model
 	}
+	effort := provider.NormalizeEffort(model, req.Effort)
+	if req.Effort == "" && m.cfg.Effort != "" {
+		effort = provider.NormalizeEffort(model, m.cfg.Effort)
+	}
 
-	// Automatic git worktree isolation for parallel coding workers!
+	scfg := store.DefaultSessionConfig(model)
+	scfg.Effort = effort
+	scfg.CompactMode = m.cfg.CompactMode
+	scfg.CompactPercent = m.cfg.CompactPercent
+	scfg.CompactTokens = m.cfg.CompactTokens
+	scfg.ReloadPrompt = m.cfg.ReloadPrompt
+	scfg.MemoryFile = m.cfg.MemoryFile
+	if req.CompactMode != "" {
+		scfg.CompactMode = req.CompactMode
+	}
+	if req.CompactTokens > 0 {
+		scfg.CompactTokens = req.CompactTokens
+	}
+	if req.CompactPercent > 0 {
+		scfg.CompactPercent = req.CompactPercent
+	}
+	if req.MaxDepth > 0 {
+		scfg.MaxDepth = req.MaxDepth
+	}
+	if req.MaxAgents > 0 {
+		scfg.MaxAgents = req.MaxAgents
+	}
+	if req.MaxLeafTools > 0 {
+		scfg.MaxLeafTools = req.MaxLeafTools
+	}
+	if req.MaxToolRounds > 0 {
+		scfg.MaxToolRounds = req.MaxToolRounds
+	}
+	if req.ProviderTimeoutSec > 0 {
+		scfg.ProviderTimeoutSec = req.ProviderTimeoutSec
+	}
+	if req.MaxOutputTokens > 0 {
+		scfg.MaxOutputTokens = req.MaxOutputTokens
+	}
+	scfg.Normalize()
+
 	wtPath, wtBranch := "", ""
 	if req.Worktree {
 		if p, br, werr := m.createGitWorktree(cwd, id); werr == nil {
@@ -486,14 +615,14 @@ func (m *Manager) CreateSession(req CreateSessionReq, fromAgentAPI bool) (store.
 		Cwd:             cwd,
 		WorktreePath:    wtPath,
 		WorktreeBranch:  wtBranch,
-		Model:           model,
-	})
+		Pinned:          pinned,
+	}, scfg)
 	if err != nil {
 		_ = st.Close()
 		return store.SessionMeta{}, err
 	}
 
-	act := m.registerActor(meta, st, false)
+	act := m.registerActor(meta, st)
 
 	for _, ds := range defaultSchedules {
 		_ = m.daemon.AddSchedule(store.Schedule{
@@ -509,8 +638,9 @@ func (m *Manager) CreateSession(req CreateSessionReq, fromAgentAPI bool) (store.
 	}
 
 	if strings.TrimSpace(req.InitialPrompt) != "" {
-		_, _ = act.store.EnqueueSubmission(store.DeliveryFollowUp, "create", req.InitialPrompt, nil)
-		act.wake()
+		_, _ = m.Submit(meta.ID, store.DeliveryFollowUp, "create", req.InitialPrompt, nil)
+	} else {
+		m.syncActorIndex(act)
 	}
 	return meta, nil
 }
@@ -523,7 +653,6 @@ func (m *Manager) createGitWorktree(repoDir, sessionID string) (string, string, 
 		return "", "", err
 	}
 	repoRoot := strings.TrimSpace(string(out))
-	// Ensure repository has at least one commit
 	if err := exec.Command("git", "-C", repoRoot, "rev-parse", "--verify", "HEAD").Run(); err != nil {
 		return "", "", err
 	}
@@ -540,53 +669,180 @@ func (m *Manager) createGitWorktree(repoDir, sessionID string) (string, string, 
 	return wtDir, branch, nil
 }
 
-func (m *Manager) Submit(sessionID string, mode store.DeliveryMode, source, content string, attachments []string) error {
+func (m *Manager) Submit(sessionID string, mode store.DeliveryMode, source, content string, attachments []string) (int64, error) {
+	return m.SubmitTyped(sessionID, "", mode, source, content, attachments)
+}
+
+func (m *Manager) SubmitTyped(sessionID string, explicitKind store.SubmissionKind, mode store.DeliveryMode, source, content string, attachments []string) (int64, error) {
 	act, err := m.ensureActor(sessionID)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if mode == "" {
 		mode = store.DeliveryFollowUp
 	}
-	act.mu.Lock()
-	busy := act.running
-	act.mu.Unlock()
+	busy := act.isRunning()
 
-	// If session is idle and user sends --steer, treat it asfollow_up so a run starts immediately!
 	effectiveMode := mode
 	if mode == store.DeliverySteer && !busy {
 		effectiveMode = store.DeliveryFollowUp
 	}
 
-	if _, err := act.store.EnqueueSubmission(effectiveMode, source, content, attachments); err != nil {
-		return err
+	// Clear unread when user actively submits from web/tui/cli
+	if source == "web" || source == "tui" || source == "cli" {
+		f := false
+		_, _ = act.store.UpdateMetaFields(nil, nil, &f)
+	} else if strings.HasPrefix(source, "session_send") || strings.HasPrefix(source, "worker_notice") || strings.HasPrefix(source, "heartbeat_notice") {
+		t := true
+		_, _ = act.store.UpdateMetaFields(nil, nil, &t)
 	}
-	act.meta.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
-	runs, cost := act.store.SessionTotals()
-	stStr := "idle"
-	if busy {
-		stStr = "running"
+
+	subID, err := act.store.EnqueueTypedSubmission("root", explicitKind, effectiveMode, source, content, attachments)
+	if err != nil {
+		return 0, err
 	}
-	_ = m.daemon.UpsertSessionIndex(store.SessionIndexRow{
-		SessionMeta:  act.meta,
-		ActiveStatus: stStr,
-		TotalRuns:    runs,
-		TotalCostUSD: cost,
-	})
+
+	m.syncActorIndex(act)
 	act.broadcast(engine.Event{
 		Type:         engine.EventSubmission,
 		SessionID:    sessionID,
+		SubmissionID: subID,
 		Source:       source,
 		DeliveryMode: string(effectiveMode),
 		Text:         content,
-		Timestamp:    act.meta.UpdatedAt,
+		Timestamp:    time.Now().UTC().Format(time.RFC3339Nano),
 	})
-	if effectiveMode == store.DeliveryFollowUp {
+
+	if effectiveMode == store.DeliveryFollowUp || effectiveMode == store.DeliveryReport {
+		act.wake()
+	}
+	return subID, nil
+}
+
+// PromoteSubmissionToSteer converts an already-queued message into a mid-turn steer when user clicks "Steer"!
+func (m *Manager) PromoteSubmissionToSteer(sessionID string, subID int64) error {
+	act, err := m.ensureActor(sessionID)
+	if err != nil {
+		return err
+	}
+	if act.isRunning() {
+		if err := act.store.PromoteSubmissionToSteer(subID); err != nil {
+			return err
+		}
+	}
+	m.syncActorIndex(act)
+	act.broadcast(engine.Event{
+		Type:         engine.EventSubmission,
+		SessionID:    sessionID,
+		SubmissionID: subID,
+		Source:       "steer_promote",
+		DeliveryMode: string(store.DeliverySteer),
+		Text:         "Promoted queued message to immediate mid-turn Steer",
+	})
+	if !act.isRunning() {
 		act.wake()
 	}
 	return nil
 }
 
+func (m *Manager) WithdrawSubmission(sessionID string, subID int64) error {
+	act, err := m.ensureActor(sessionID)
+	if err != nil {
+		return err
+	}
+	if err := act.store.WithdrawSubmission(subID); err != nil {
+		return err
+	}
+	m.syncActorIndex(act)
+	return nil
+}
+
+func (m *Manager) UpdateSessionMeta(sessionID string, patch SessionMetaPatch) (store.SessionIndexRow, error) {
+	act, err := m.ensureActor(sessionID)
+	if err != nil {
+		return store.SessionIndexRow{}, err
+	}
+	if _, err := act.store.UpdateMetaFields(patch.Title, patch.Pinned, patch.Unread); err != nil {
+		return store.SessionIndexRow{}, err
+	}
+	return m.syncActorIndex(act), nil
+}
+
+func (m *Manager) UpdateSessionConfig(sessionID string, patch SessionConfigPatch) (store.SessionConfig, error) {
+	act, err := m.ensureActor(sessionID)
+	if err != nil {
+		return store.SessionConfig{}, err
+	}
+	cur, _ := act.store.GetSessionConfig()
+	if patch.Model != nil && strings.TrimSpace(*patch.Model) != "" {
+		cur.Model = strings.TrimSpace(*patch.Model)
+	}
+	if patch.Effort != nil && strings.TrimSpace(*patch.Effort) != "" {
+		cur.Effort = provider.NormalizeEffort(cur.Model, *patch.Effort)
+	} else {
+		cur.Effort = provider.NormalizeEffort(cur.Model, cur.Effort)
+	}
+	if patch.CompactMode != nil {
+		cur.CompactMode = *patch.CompactMode
+	}
+	if patch.CompactTokens != nil && *patch.CompactTokens > 0 {
+		cur.CompactTokens = *patch.CompactTokens
+	}
+	if patch.CompactPercent != nil && *patch.CompactPercent > 0 {
+		cur.CompactPercent = *patch.CompactPercent
+	}
+	if patch.ReloadPrompt != nil {
+		cur.ReloadPrompt = *patch.ReloadPrompt
+	}
+	if patch.MemoryFile != nil {
+		cur.MemoryFile = strings.TrimSpace(*patch.MemoryFile)
+	}
+	if patch.CompactPromptPath != nil {
+		cur.CompactPromptPath = strings.TrimSpace(*patch.CompactPromptPath)
+	}
+	if patch.MaxToolRounds != nil && *patch.MaxToolRounds > 0 {
+		cur.MaxToolRounds = *patch.MaxToolRounds
+	}
+	if patch.ProviderTimeoutSec != nil && *patch.ProviderTimeoutSec >= 5 {
+		cur.ProviderTimeoutSec = *patch.ProviderTimeoutSec
+	}
+	if patch.MaxOutputTokens != nil && *patch.MaxOutputTokens >= 256 {
+		cur.MaxOutputTokens = *patch.MaxOutputTokens
+	}
+	if patch.MaxDepth != nil && *patch.MaxDepth >= 0 {
+		cur.MaxDepth = *patch.MaxDepth
+	}
+	if patch.MaxAgents != nil && *patch.MaxAgents >= 1 {
+		cur.MaxAgents = *patch.MaxAgents
+	}
+	if patch.MaxLeafTools != nil && *patch.MaxLeafTools >= 1 {
+		cur.MaxLeafTools = *patch.MaxLeafTools
+	}
+	if err := act.store.SaveSessionConfig(cur); err != nil {
+		return store.SessionConfig{}, err
+	}
+	m.syncActorIndex(act)
+	return cur, nil
+}
+
+// ResumeSession explicitly repairs/fences paused runs & open steps and resumes execution!
+func (m *Manager) ResumeSession(sessionID string) error {
+	act, err := m.ensureActor(sessionID)
+	if err != nil {
+		return err
+	}
+	if act.isRunning() {
+		return nil
+	}
+	if _, err := act.store.SettlePausedOrInterrupted(true); err != nil {
+		return err
+	}
+	m.syncActorIndex(act)
+	act.wake()
+	return nil
+}
+
+// CancelRun cancels a live run or settles a paused/queued session so it can reach settled state.
 func (m *Manager) CancelRun(sessionID string) error {
 	act, err := m.ensureActor(sessionID)
 	if err != nil {
@@ -594,10 +850,15 @@ func (m *Manager) CancelRun(sessionID string) error {
 	}
 	act.mu.Lock()
 	cancel := act.cancelRun
+	busy := act.running
 	act.mu.Unlock()
-	if cancel != nil {
+	if busy && cancel != nil {
 		cancel()
+		return nil
 	}
+	// If session was in 'paused' state (unfinished DB run/step with no runner), settle it cleanly!
+	_, _ = act.store.SettlePausedOrInterrupted(false)
+	m.syncActorIndex(act)
 	return nil
 }
 
@@ -607,16 +868,25 @@ func (m *Manager) CompactSession(ctx context.Context, sessionID, mode string) er
 		return err
 	}
 	if mode == "" {
-		mode = m.cfg.CompactMode
+		sc, _ := act.store.GetSessionConfig()
+		mode = sc.CompactMode
 	}
-	return act.eng.CompactNow(ctx, "", mode, 0)
+	err = act.eng.CompactNow(ctx, "", mode, 0)
+	m.syncActorIndex(act)
+	return err
 }
 
+// ArchiveSession enforces the strict Settled invariant: refuses with ErrArchiveRequiresSettled if ANY work is live, paused, or queued!
 func (m *Manager) ArchiveSession(sessionID string) error {
 	act, err := m.ensureActor(sessionID)
 	if err == nil {
-		_ = m.CancelRun(sessionID)
-		_ = act.store.SetArchived(true)
+		ds := act.store.DeriveState(act.isRunning())
+		if !ds.IsSettled {
+			return store.ErrArchiveRequiresSettled
+		}
+		if err := act.store.SetArchived(true); err != nil {
+			return err
+		}
 		if act.meta.WorktreePath != "" {
 			pruneCleanWorktree(act.meta.WorktreePath)
 		}
@@ -633,7 +903,7 @@ func pruneCleanWorktree(wtPath string) {
 	stCmd := exec.Command("git", "-C", wtPath, "status", "--porcelain")
 	out, err := stCmd.Output()
 	if err != nil || len(bytes.TrimSpace(out)) != 0 {
-		return // Keep dirty worktrees untouched so uncommitted work is never lost!
+		return
 	}
 	commonCmd := exec.Command("git", "-C", wtPath, "rev-parse", "--git-common-dir")
 	cOut, err := commonCmd.Output()
@@ -649,41 +919,80 @@ func (m *Manager) ListSessions(includeArchived bool) ([]store.SessionIndexRow, e
 }
 
 func (m *Manager) InspectSession(sessionID string, tail int) (store.SessionIndexRow, []store.Message, error) {
-	row, err := m.daemon.GetSessionIndex(sessionID)
+	d, err := m.InspectSessionFull(sessionID, tail)
 	if err != nil {
 		return store.SessionIndexRow{}, nil, err
 	}
+	return d.Session, d.Messages, nil
+}
+
+func (m *Manager) InspectSessionFull(sessionID string, tail int) (FullSessionDetails, error) {
+	if tail <= 0 {
+		tail = 120
+	}
+	row, err := m.daemon.GetSessionIndex(sessionID)
+	if err != nil {
+		return FullSessionDetails{}, err
+	}
+
+	var st *store.SessionStore
+	closeAfter := false
+	hasRunner := false
+
 	m.mu.Lock()
 	act, ok := m.actors[sessionID]
 	m.mu.Unlock()
 	if ok {
-		msgs, merr := act.store.ListRecentMessages("root", tail)
-		return row, msgs, merr
+		st = act.store
+		hasRunner = act.isRunning()
+		row = m.syncActorIndex(act)
+	} else {
+		opened, oerr := store.OpenSessionStore(m.cfg.SessionDBPath(sessionID))
+		if oerr != nil {
+			return FullSessionDetails{}, oerr
+		}
+		st = opened
+		closeAfter = true
 	}
-	st, err := store.OpenSessionStore(m.cfg.SessionDBPath(sessionID))
-	if err != nil {
-		return row, nil, err
+	if closeAfter {
+		defer st.Close()
 	}
-	defer st.Close()
-	msgs, merr := st.ListRecentMessages("root", tail)
-	return row, msgs, merr
+
+	sc, _ := st.GetSessionConfig()
+	derived := st.DeriveState(hasRunner)
+	usage := st.UsageTotals()
+	inbox := st.GetInbox(25)
+	msgs, _ := st.ListRecentMessages("root", tail)
+	if msgs == nil {
+		msgs = []store.Message{}
+	}
+	scheds, _ := m.daemon.ListSchedules(sessionID)
+	if scheds == nil {
+		scheds = []store.Schedule{}
+	}
+	win := m.prov.ContextWindow(sc.Model)
+	effTok := provider.EffectiveCompactTokens(win, sc.CompactPercent, sc.CompactTokens)
+
+	return FullSessionDetails{
+		Session:          row,
+		Config:           sc,
+		Derived:          derived,
+		Usage:            usage,
+		Inbox:            inbox,
+		Schedules:        scheds,
+		Messages:         msgs,
+		Models:           provider.BuiltinModels,
+		ContextWindow:    win,
+		EffectiveCompact: effTok,
+	}, nil
 }
 
 func (m *Manager) PendingSubmissions(sessionID string) []store.Submission {
-	m.mu.Lock()
-	act, ok := m.actors[sessionID]
-	m.mu.Unlock()
-	if ok {
-		subs, _ := act.store.ListPendingSubmissions()
-		return subs
-	}
-	st, err := store.OpenSessionStore(m.cfg.SessionDBPath(sessionID))
+	d, err := m.InspectSessionFull(sessionID, 1)
 	if err != nil {
 		return nil
 	}
-	defer st.Close()
-	subs, _ := st.ListPendingSubmissions()
-	return subs
+	return d.Inbox.Queued
 }
 
 func (m *Manager) DaemonStore() *store.DaemonStore { return m.daemon }
@@ -707,7 +1016,8 @@ func (m *Manager) SendToSession(ctx context.Context, sessionID, message string, 
 	if err := m.daemon.CheckAndRecordRate("api_message", m.cfg.APIMessageLimitHourly); err != nil {
 		return err
 	}
-	return m.Submit(sessionID, mode, "session_send", message, nil)
+	_, err := m.Submit(sessionID, mode, "session_send", message, nil)
+	return err
 }
 
 func (m *Manager) ListSessionsSummary(ctx context.Context, includeArchived bool) (string, error) {
@@ -718,8 +1028,8 @@ func (m *Manager) ListSessionsSummary(ctx context.Context, includeArchived bool)
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("Sessions (%d):\n", len(rows)))
 	for _, r := range rows {
-		sb.WriteString(fmt.Sprintf("- %s | kind=%s | status=%s | runs=%d | cost=$%.4f | title=%q | branch=%s | updated=%s\n",
-			r.ID, r.Kind, r.ActiveStatus, r.TotalRuns, r.TotalCostUSD, r.Title, r.WorktreeBranch, r.UpdatedAt))
+		sb.WriteString(fmt.Sprintf("- %s | kind=%s | status=%s | settled=%v | runs=%d | cost=$%.4f | title=%q | branch=%s\n",
+			r.ID, r.Kind, r.ActiveStatus, r.IsSettled, r.TotalRuns, r.TotalCostUSD, r.Title, r.WorktreeBranch))
 	}
 	return sb.String(), nil
 }
@@ -730,8 +1040,8 @@ func (m *Manager) InspectSessionSummary(ctx context.Context, sessionID string, t
 		return "", err
 	}
 	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("Session %s (%s) — kind=%s status=%s cwd=%s branch=%s runs=%d cost=$%.4f\n",
-		row.ID, row.Title, row.Kind, row.ActiveStatus, row.Cwd, row.WorktreeBranch, row.TotalRuns, row.TotalCostUSD))
+	sb.WriteString(fmt.Sprintf("Session %s (%s) — kind=%s status=%s settled=%v cwd=%s branch=%s runs=%d cost=$%.4f\n",
+		row.ID, row.Title, row.Kind, row.ActiveStatus, row.IsSettled, row.Cwd, row.WorktreeBranch, row.TotalRuns, row.TotalCostUSD))
 	for _, msg := range msgs {
 		sb.WriteString(fmt.Sprintf("\n[%s @ %s]\n", msg.Role, msg.CreatedAt))
 		for _, p := range msg.Parts {
@@ -751,7 +1061,7 @@ func (m *Manager) CancelSessionRun(ctx context.Context, sessionID string) error 
 	return m.CancelRun(sessionID)
 }
 
-// --- Cheap Scheduler Loop (check.sh 0-token gate + --target fresh HEARTBEAT_OK silent archive) ---
+// --- Cheap Scheduler & Idle Auto-Archive Loop (-archive-after default 720h = 30d) ---
 
 func (m *Manager) schedulerLoop() {
 	defer m.wg.Done()
@@ -762,10 +1072,42 @@ func (m *Manager) schedulerLoop() {
 		select {
 		case <-m.ctx.Done():
 			return
-		case <-ticker.C:
-			m.evalSchedulesOnce(time.Now())
+		case now := <-ticker.C:
+			m.evalSchedulesOnce(now)
+			_ = m.RunIdleAutoArchive(now)
 		}
 	}
+}
+
+// RunIdleAutoArchive archives unpinned, settled sessions that have had zero activity for >= cfg.ArchiveAfterDuration().
+func (m *Manager) RunIdleAutoArchive(now time.Time) int {
+	maxIdle := m.cfg.ArchiveAfterDuration()
+	if maxIdle <= 0 {
+		return 0
+	}
+	rows, err := m.daemon.ListSessions(false)
+	if err != nil {
+		return 0
+	}
+	cutoff := now.Add(-maxIdle)
+	archivedCount := 0
+	for _, r := range rows {
+		if r.Pinned {
+			continue
+		}
+		ts, perr := time.Parse(time.RFC3339Nano, r.UpdatedAt)
+		if perr != nil {
+			continue
+		}
+		if ts.After(cutoff) {
+			continue
+		}
+		// ArchiveSession strictly checks DeriveState().IsSettled and refuses if anything is live, paused, or queued!
+		if err := m.ArchiveSession(r.ID); err == nil {
+			archivedCount++
+		}
+	}
+	return archivedCount
 }
 
 func withinHoursWindow(now time.Time, window string) bool {
@@ -801,22 +1143,15 @@ func withinHoursWindow(now time.Time, window string) bool {
 	return curM >= startM || curM <= endM
 }
 
-// TriggerScheduleNow executes a single schedule evaluation (used by schedulerLoop and tests).
 func (m *Manager) TriggerScheduleNow(sc store.Schedule) {
 	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
 
-	// 1. Single-flight check: skip if previous active_session_id is still running
 	if sc.ActiveSessionID != "" {
 		m.mu.Lock()
 		hbAct, ok := m.actors[sc.ActiveSessionID]
 		m.mu.Unlock()
-		if ok {
-			hbAct.mu.Lock()
-			busy := hbAct.running
-			hbAct.mu.Unlock()
-			if busy {
-				return
-			}
+		if ok && hbAct.isRunning() {
+			return
 		}
 	}
 
@@ -825,7 +1160,6 @@ func (m *Manager) TriggerScheduleNow(sc store.Schedule) {
 		return
 	}
 
-	// 2. Shell gate (--check CMD): empty stdout == 0 LLM tokens spent!
 	checkStdout := ""
 	if strings.TrimSpace(sc.CheckCmd) != "" {
 		cctx, cancel := context.WithTimeout(m.ctx, 30*time.Second)
@@ -849,17 +1183,13 @@ func (m *Manager) TriggerScheduleNow(sc store.Schedule) {
 	}
 
 	if sc.TargetMode == "main" {
-		_ = m.Submit(sc.SessionID, store.DeliveryFollowUp, "schedule:"+sc.Name, promptText, nil)
+		_, _ = m.Submit(sc.SessionID, store.DeliveryFollowUp, "schedule:"+sc.Name, promptText, nil)
 		_ = m.daemon.UpdateScheduleState(sc.ID, "", nowStr, "queued_main")
 		return
 	}
 
-	// 3. --target fresh: Parent-Idle Gate! Skip/defer if parent CoS is currently running or already has pending follow_ups!
 	if parentAct, perr := m.ensureActor(sc.SessionID); perr == nil {
-		parentAct.mu.Lock()
-		parentBusy := parentAct.running
-		parentAct.mu.Unlock()
-		if parentBusy || parentAct.store.HasPendingFollowUp() {
+		if parentAct.isRunning() || parentAct.store.HasPendingFollowUp() {
 			_ = m.daemon.UpdateScheduleState(sc.ID, "", nowStr, "deferred_parent_busy")
 			return
 		}
@@ -871,6 +1201,7 @@ func (m *Manager) TriggerScheduleNow(sc store.Schedule) {
 	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
+		f := false
 		hbMeta, cerr := m.CreateSession(CreateSessionReq{
 			ID:              hbID,
 			Title:           "Heartbeat: " + sc.Name,
@@ -878,6 +1209,8 @@ func (m *Manager) TriggerScheduleNow(sc store.Schedule) {
 			ParentSessionID: sc.SessionID,
 			Cwd:             parentIdx.Cwd,
 			Model:           parentIdx.Model,
+			Effort:          parentIdx.Effort,
+			Pinned:          &f,
 			Worktree:        false,
 		}, false)
 		if cerr != nil {
@@ -889,23 +1222,31 @@ func (m *Manager) TriggerScheduleNow(sc store.Schedule) {
 			return
 		}
 
+		hbAct.mu.Lock()
+		hbAct.running = true
+		hbAct.mu.Unlock()
 		outcome, rerr := hbAct.eng.RunRootTurn(m.ctx, engine.TurnParams{
 			TriggerSource: "schedule:" + sc.Name,
 			DirectPrompt:  promptText,
 		})
+		hbAct.mu.Lock()
+		hbAct.running = false
+		hbAct.mu.Unlock()
+
 		if outcome.InputTokens > 0 || outcome.OutputTokens > 0 {
 			_ = m.daemon.RecordUsage(store.UsageRecord{
 				SessionID:       hbMeta.ID,
 				ParentSessionID: sc.SessionID,
 				Kind:            store.KindHeartbeat,
-				Model:           hbMeta.Model,
+				Model:           parentIdx.Model,
 				InputTokens:     outcome.InputTokens,
 				CachedTokens:    outcome.CachedTokens,
 				OutputTokens:    outcome.OutputTokens,
 				CostUSD:         outcome.CostUSD,
 			})
 		}
-		// Always auto-archive throwaway heartbeat session!
+
+		// Every --target fresh scheduled run is auto-archived immediately when it ends (settled)!
 		_ = m.ArchiveSession(hbMeta.ID)
 
 		if rerr != nil {
@@ -914,13 +1255,12 @@ func (m *Manager) TriggerScheduleNow(sc store.Schedule) {
 		}
 		reply := strings.TrimSpace(outcome.FinalText)
 		if reply == "HEARTBEAT_OK" || reply == "" {
-			// Silent discard — 0 bytes injected into main CoS session!
 			_ = m.daemon.UpdateScheduleState(sc.ID, "", time.Now().UTC().Format(time.RFC3339Nano), "HEARTBEAT_OK (0 CoS tokens)")
 			return
 		}
 
 		notice := FormatBoundedNotice(fmt.Sprintf("[HEARTBEAT NOTICE: %s]", sc.Name), hbMeta.ID, reply)
-		_ = m.Submit(sc.SessionID, store.DeliveryFollowUp, "heartbeat_notice", notice, nil)
+		_, _ = m.SubmitTyped(sc.SessionID, store.SubKindReport, store.DeliveryReport, "heartbeat_notice:"+sc.Name, notice, nil)
 		_ = m.daemon.UpdateScheduleState(sc.ID, "", time.Now().UTC().Format(time.RFC3339Nano), "notified_parent")
 	}()
 }
@@ -935,10 +1275,9 @@ func (m *Manager) evalSchedulesOnce(now time.Time) {
 			continue
 		}
 		if sc.LastRunAt != "" {
-			if lastT, perr := time.Parse(time.RFC3339Nano, sc.LastRunAt); perr == nil {
-				if now.Sub(lastT) < time.Duration(sc.EverySec)*time.Second {
-					continue
-				}
+			last, perr := time.Parse(time.RFC3339Nano, sc.LastRunAt)
+			if perr == nil && now.Sub(last) < time.Duration(sc.EverySec)*time.Second {
+				continue
 			}
 		}
 		m.TriggerScheduleNow(sc)

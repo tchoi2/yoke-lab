@@ -17,6 +17,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/tchoi2/tawl/internal/engine"
+	"github.com/tchoi2/tawl/internal/provider"
 	"github.com/tchoi2/tawl/internal/sessionmanager"
 	"github.com/tchoi2/tawl/internal/store"
 )
@@ -37,10 +38,16 @@ func NewServer(mgr *sessionmanager.Manager, sockPath string) *Server {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/status", s.handleStatus)
+	mux.HandleFunc("GET /v1/models", s.handleModels)
 	mux.HandleFunc("GET /v1/sessions", s.handleListSessions)
 	mux.HandleFunc("POST /v1/sessions", s.handleCreateSession)
 	mux.HandleFunc("GET /v1/sessions/{id}", s.handleInspectSession)
+	mux.HandleFunc("PATCH /v1/sessions/{id}", s.handlePatchSessionMeta)
+	mux.HandleFunc("PATCH /v1/sessions/{id}/config", s.handlePatchSessionConfig)
 	mux.HandleFunc("POST /v1/sessions/{id}/submissions", s.handleSubmit)
+	mux.HandleFunc("POST /v1/sessions/{id}/submissions/{subID}/steer", s.handleSteerSubmission)
+	mux.HandleFunc("POST /v1/sessions/{id}/submissions/{subID}/withdraw", s.handleWithdrawSubmission)
+	mux.HandleFunc("POST /v1/sessions/{id}/resume", s.handleResume)
 	mux.HandleFunc("POST /v1/sessions/{id}/cancel", s.handleCancel)
 	mux.HandleFunc("POST /v1/sessions/{id}/compact", s.handleCompact)
 	mux.HandleFunc("POST /v1/sessions/{id}/archive", s.handleArchive)
@@ -95,6 +102,10 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.mgr.Status())
 }
 
+func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, provider.BuiltinModels)
+}
+
 func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	incArch := r.URL.Query().Get("archived") == "1" || r.URL.Query().Get("archived") == "true"
 	rows, err := s.mgr.ListSessions(incArch)
@@ -123,9 +134,17 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 }
 
 type InspectResponse struct {
-	Session  store.SessionIndexRow `json:"session"`
-	Messages []store.Message       `json:"messages"`
-	Pending  []store.Submission    `json:"pending,omitempty"`
+	Session          store.SessionIndexRow     `json:"session"`
+	Config           store.SessionConfig       `json:"config"`
+	Derived          store.DerivedSessionState `json:"derived"`
+	Usage            store.SessionUsage        `json:"usage"`
+	Inbox            store.SessionInbox        `json:"inbox"`
+	Schedules        []store.Schedule          `json:"schedules"`
+	Messages         []store.Message           `json:"messages"`
+	Pending          []store.Submission        `json:"pending,omitempty"`
+	Models           []provider.ModelSpec      `json:"models,omitempty"`
+	ContextWindow    int                       `json:"context_window,omitempty"`
+	EffectiveCompact int                       `json:"effective_compact,omitempty"`
 }
 
 func (s *Server) handleInspectSession(w http.ResponseWriter, r *http.Request) {
@@ -134,22 +153,62 @@ func (s *Server) handleInspectSession(w http.ResponseWriter, r *http.Request) {
 	if t, err := strconv.Atoi(r.URL.Query().Get("tail")); err == nil && t > 0 {
 		tail = t
 	}
-	row, msgs, err := s.mgr.InspectSession(id, tail)
+	d, err := s.mgr.InspectSessionFull(id, tail)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, err)
 		return
 	}
-	if msgs == nil {
-		msgs = []store.Message{}
+	writeJSON(w, http.StatusOK, InspectResponse{
+		Session:          d.Session,
+		Config:           d.Config,
+		Derived:          d.Derived,
+		Usage:            d.Usage,
+		Inbox:            d.Inbox,
+		Schedules:        d.Schedules,
+		Messages:         d.Messages,
+		Pending:          d.Inbox.Queued,
+		Models:           d.Models,
+		ContextWindow:    d.ContextWindow,
+		EffectiveCompact: d.EffectiveCompact,
+	})
+}
+
+func (s *Server) handlePatchSessionMeta(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var patch sessionmanager.SessionMetaPatch
+	if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
 	}
-	pending := s.mgr.PendingSubmissions(id)
-	writeJSON(w, http.StatusOK, InspectResponse{Session: row, Messages: msgs, Pending: pending})
+	row, err := s.mgr.UpdateSessionMeta(id, patch)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, row)
+}
+
+func (s *Server) handlePatchSessionConfig(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var patch sessionmanager.SessionConfigPatch
+	if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	cfg, err := s.mgr.UpdateSessionConfig(id, patch)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, cfg)
 }
 
 type SubmitRequest struct {
 	Content      string             `json:"content"`
 	DeliveryMode store.DeliveryMode `json:"delivery_mode"`
 	Source       string             `json:"source,omitempty"`
+	Model        string             `json:"model,omitempty"`
+	Effort       string             `json:"effort,omitempty"`
 }
 
 func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
@@ -163,15 +222,63 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("content must not be empty"))
 		return
 	}
+	if req.Model != "" || req.Effort != "" {
+		var patch sessionmanager.SessionConfigPatch
+		if req.Model != "" {
+			patch.Model = &req.Model
+		}
+		if req.Effort != "" {
+			patch.Effort = &req.Effort
+		}
+		_, _ = s.mgr.UpdateSessionConfig(id, patch)
+	}
 	src := req.Source
 	if src == "" {
 		src = "api"
 	}
-	if err := s.mgr.Submit(id, req.DeliveryMode, src, req.Content, nil); err != nil {
+	subID, err := s.mgr.Submit(id, req.DeliveryMode, src, req.Content, nil)
+	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	writeJSON(w, http.StatusAccepted, map[string]string{"status": "accepted", "mode": string(req.DeliveryMode)})
+	writeJSON(w, http.StatusAccepted, map[string]any{"status": "accepted", "mode": string(req.DeliveryMode), "submission_id": subID})
+}
+
+func (s *Server) handleSteerSubmission(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	subID, err := strconv.ParseInt(r.PathValue("subID"), 10, 64)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if err := s.mgr.PromoteSubmissionToSteer(id, subID); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "steered"})
+}
+
+func (s *Server) handleWithdrawSubmission(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	subID, err := strconv.ParseInt(r.PathValue("subID"), 10, 64)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if err := s.mgr.WithdrawSubmission(id, subID); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "withdrawn"})
+}
+
+func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := s.mgr.ResumeSession(id); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "resumed"})
 }
 
 func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
@@ -199,7 +306,7 @@ func (s *Server) handleCompact(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleArchive(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if err := s.mgr.ArchiveSession(id); err != nil {
-		writeErr(w, http.StatusBadRequest, err)
+		writeErr(w, http.StatusConflict, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "archived"})
@@ -369,12 +476,36 @@ func (c *Client) InspectSession(ctx context.Context, id string, tail int) (Inspe
 	return out, err
 }
 
+func (c *Client) PatchSessionMeta(ctx context.Context, id string, patch sessionmanager.SessionMetaPatch) (store.SessionIndexRow, error) {
+	var out store.SessionIndexRow
+	err := c.doJSON(ctx, http.MethodPatch, "/v1/sessions/"+url.PathEscape(id), patch, &out)
+	return out, err
+}
+
+func (c *Client) PatchSessionConfig(ctx context.Context, id string, patch sessionmanager.SessionConfigPatch) (store.SessionConfig, error) {
+	var out store.SessionConfig
+	err := c.doJSON(ctx, http.MethodPatch, "/v1/sessions/"+url.PathEscape(id)+"/config", patch, &out)
+	return out, err
+}
+
 func (c *Client) Submit(ctx context.Context, id string, mode store.DeliveryMode, source, content string) error {
 	return c.doJSON(ctx, http.MethodPost, fmt.Sprintf("/v1/sessions/%s/submissions", url.PathEscape(id)), SubmitRequest{
 		Content:      content,
 		DeliveryMode: mode,
 		Source:       source,
 	}, nil)
+}
+
+func (c *Client) PromoteSteer(ctx context.Context, id string, subID int64) error {
+	return c.doJSON(ctx, http.MethodPost, fmt.Sprintf("/v1/sessions/%s/submissions/%d/steer", url.PathEscape(id), subID), nil, nil)
+}
+
+func (c *Client) WithdrawSubmission(ctx context.Context, id string, subID int64) error {
+	return c.doJSON(ctx, http.MethodPost, fmt.Sprintf("/v1/sessions/%s/submissions/%d/withdraw", url.PathEscape(id), subID), nil, nil)
+}
+
+func (c *Client) Resume(ctx context.Context, id string) error {
+	return c.doJSON(ctx, http.MethodPost, fmt.Sprintf("/v1/sessions/%s/resume", url.PathEscape(id)), nil, nil)
 }
 
 func (c *Client) Cancel(ctx context.Context, id string) error {
@@ -409,12 +540,10 @@ func (c *Client) DeleteSchedule(ctx context.Context, id string) error {
 	return c.doJSON(ctx, http.MethodDelete, "/v1/schedules/"+url.PathEscape(id), nil, nil)
 }
 
-// StreamEvents streams live SSE events over api.sock.
 func (c *Client) StreamEvents(ctx context.Context, sessionID string, onEvent func(engine.Event)) error {
 	return c.StreamEventsReady(ctx, sessionID, nil, onEvent)
 }
 
-// StreamEventsReady streams live SSE events and invokes onReady once the server SSE subscription is active.
 func (c *Client) StreamEventsReady(ctx context.Context, sessionID string, onReady func(), onEvent func(engine.Event)) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://tawl.sock/v1/sessions/%s/events", url.PathEscape(sessionID)), nil)
 	if err != nil {

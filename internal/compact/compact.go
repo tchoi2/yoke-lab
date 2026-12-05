@@ -71,8 +71,15 @@ func SelectTurnAlignedCut(msgs []store.Message, keepTurnGroups int) (toCompact [
 	return toCompact, toKeep
 }
 
-func LoadCompactGuide(cwd string) string {
-	p := filepath.Join(cwd, ".tawl", "COMPACT.md")
+func LoadCompactGuide(cwd string, customPath ...string) string {
+	rel := ".tawl/COMPACT.md"
+	if len(customPath) > 0 && strings.TrimSpace(customPath[0]) != "" {
+		rel = strings.TrimSpace(customPath[0])
+	}
+	p := rel
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(cwd, p)
+	}
 	if b, err := os.ReadFile(p); err == nil && strings.TrimSpace(string(b)) != "" {
 		return strings.TrimSpace(string(b))
 	}
@@ -80,8 +87,8 @@ func LoadCompactGuide(cwd string) string {
 }
 
 // BuildMemoryFlushPrompt builds Stage 1 of harness compaction: flushing durable state to MEMORY.md and memory/YYYY-MM-DD.md.
-func BuildMemoryFlushPrompt(cwd, memoryFile string) string {
-	guide := LoadCompactGuide(cwd)
+func BuildMemoryFlushPrompt(cwd, memoryFile string, customPath ...string) string {
+	guide := LoadCompactGuide(cwd, customPath...)
 	todayLog := filepath.Join("memory", time.Now().Format("2006-01-02")+".md")
 	return fmt.Sprintf(`[PRE-COMPACTION MEMORY FLUSH]
 Context compaction is starting. Before older turns are summarized, persist any durable state, active workers, lessons learned, or open tasks using write/edit to %q (and append daily notes to %q if appropriate).
@@ -91,8 +98,8 @@ When finished updating memory files (or if no file edits are needed), reply brie
 }
 
 // BuildSummaryPrompt builds Stage 2 of harness compaction over a transcript render of toCompact.
-func BuildSummaryPrompt(cwd string, toCompact []store.Message) string {
-	guide := LoadCompactGuide(cwd)
+func BuildSummaryPrompt(cwd string, toCompact []store.Message, customPath ...string) string {
+	guide := LoadCompactGuide(cwd, customPath...)
 	var sb strings.Builder
 	sb.WriteString("[COMPACTION SUMMARY REQUEST]\n")
 	sb.WriteString(guide)

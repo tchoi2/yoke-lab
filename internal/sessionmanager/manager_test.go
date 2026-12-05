@@ -119,6 +119,16 @@ func TestWorktreeWorkerNoticeHeartbeatAndNoDeadlock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if !cosMeta.Pinned {
+		t.Fatal("expected chief-of-staff (cos) session to be pinned by default")
+	}
+	cosDetails, err := mgr.InspectSessionFull("cos", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cosDetails.Config.MaxToolRounds != 1024 || cosDetails.Config.MaxDepth != 3 || cosDetails.Config.MaxAgents != 4 || cosDetails.Config.MaxLeafTools != 8 {
+		t.Fatalf("unexpected default per-session limits: %+v", cosDetails.Config)
+	}
 	if _, err := os.Stat(filepath.Join(cosDir, "HEARTBEAT.md")); err != nil {
 		t.Fatalf("chief-of-staff template missing HEARTBEAT.md: %v", err)
 	}
@@ -198,5 +208,26 @@ func TestWorktreeWorkerNoticeHeartbeatAndNoDeadlock(t *testing.T) {
 	}
 	if _, err := os.Stat(wrkMeta.WorktreePath); !os.IsNotExist(err) {
 		t.Fatalf("expected clean worktree %s to be pruned on archive", wrkMeta.WorktreePath)
+	}
+
+	// 6. Test idle auto-archive (-archive-after default 720h = 30d): archives settled unpinned idle sessions, preserves pinned CoS!
+	idleMeta, err := mgr.CreateSession(CreateSessionReq{
+		ID:           "stale-idle",
+		Title:        "Stale Adhoc Session",
+		Cwd:          tmp,
+		MaxDepth:     2,
+		MaxAgents:    2,
+		MaxLeafTools: 4,
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := mgr.RunIdleAutoArchive(time.Now().UTC().Add(721 * time.Hour)); n != 1 {
+		t.Fatalf("expected 1 stale unpinned session auto-archived after 721h, got %d", n)
+	}
+	staleIdx, _ := dstore.GetSessionIndex(idleMeta.ID)
+	cosIdx, _ := dstore.GetSessionIndex("cos")
+	if !staleIdx.Archived || cosIdx.Archived {
+		t.Fatalf("expected stale-idle archived and pinned cos preserved: stale=%+v cos=%+v", staleIdx, cosIdx)
 	}
 }

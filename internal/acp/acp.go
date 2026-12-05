@@ -162,8 +162,7 @@ func (s *Server) openOrLoad(id, cwd string) (*acpSession, error) {
 		Title: "ACP Session",
 		Kind:  store.KindStandard,
 		Cwd:   cwd,
-		Model: s.cfg.Model,
-	})
+	}, store.DefaultSessionConfig(s.cfg.Model))
 	if err != nil {
 		_ = st.Close()
 		return nil, err

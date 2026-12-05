@@ -23,10 +23,18 @@ CREATE TABLE IF NOT EXISTS sessions_index (
     cwd               TEXT NOT NULL,
     worktree_path     TEXT NOT NULL DEFAULT '',
     worktree_branch   TEXT NOT NULL DEFAULT '',
-    model             TEXT NOT NULL,
+    model             TEXT NOT NULL DEFAULT 'gemini-4-neon',
+    effort            TEXT NOT NULL DEFAULT 'high',
+    pinned            INTEGER NOT NULL DEFAULT 0,
+    unread            INTEGER NOT NULL DEFAULT 0,
     archived          INTEGER NOT NULL DEFAULT 0,
     active_status     TEXT NOT NULL DEFAULT 'idle',
+    is_settled        INTEGER NOT NULL DEFAULT 1,
+    last_run_failed   INTEGER NOT NULL DEFAULT 0,
     total_runs        INTEGER NOT NULL DEFAULT 0,
+    input_tokens      INTEGER NOT NULL DEFAULT 0,
+    cached_tokens     INTEGER NOT NULL DEFAULT 0,
+    output_tokens     INTEGER NOT NULL DEFAULT 0,
     total_cost_usd    REAL NOT NULL DEFAULT 0.0,
     created_at        TEXT NOT NULL,
     updated_at        TEXT NOT NULL
@@ -71,7 +79,6 @@ CREATE TABLE IF NOT EXISTS usage_ledger (
 CREATE INDEX IF NOT EXISTS idx_usage_day ON usage_ledger(day);
 `
 
-// DaemonStore manages control-plane tables in <data_dir>/daemon.db.
 type DaemonStore struct {
 	path string
 	db   *sql.DB
@@ -91,6 +98,20 @@ func OpenDaemonStore(dbPath string) (*DaemonStore, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate daemon schema: %w", err)
 	}
+	// Backfill new columns safely if upgrading an older daemon.db
+	alterCols := []string{
+		`ALTER TABLE sessions_index ADD COLUMN effort TEXT NOT NULL DEFAULT 'high'`,
+		`ALTER TABLE sessions_index ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE sessions_index ADD COLUMN unread INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE sessions_index ADD COLUMN is_settled INTEGER NOT NULL DEFAULT 1`,
+		`ALTER TABLE sessions_index ADD COLUMN last_run_failed INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE sessions_index ADD COLUMN input_tokens INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE sessions_index ADD COLUMN cached_tokens INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE sessions_index ADD COLUMN output_tokens INTEGER NOT NULL DEFAULT 0`,
+	}
+	for _, stmt := range alterCols {
+		_, _ = db.Exec(stmt)
+	}
 	return &DaemonStore{path: dbPath, db: db}, nil
 }
 
@@ -102,12 +123,14 @@ func (d *DaemonStore) Close() error {
 }
 
 func (d *DaemonStore) UpsertSessionIndex(row SessionIndexRow) error {
-	arch := 0
-	if row.Archived {
-		arch = 1
-	}
 	if row.ActiveStatus == "" {
 		row.ActiveStatus = "idle"
+	}
+	if row.Model == "" {
+		row.Model = "gemini-4-neon"
+	}
+	if row.Effort == "" {
+		row.Effort = "high"
 	}
 	if row.UpdatedAt == "" {
 		row.UpdatedAt = nowUTC()
@@ -116,46 +139,71 @@ func (d *DaemonStore) UpsertSessionIndex(row SessionIndexRow) error {
 		row.CreatedAt = row.UpdatedAt
 	}
 	_, err := d.db.Exec(`
-		INSERT INTO sessions_index (id, title, kind, parent_session_id, template, cwd, worktree_path, worktree_branch, model, archived, active_status, total_runs, total_cost_usd, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO sessions_index (
+			id, title, kind, parent_session_id, template, cwd, worktree_path, worktree_branch,
+			model, effort, pinned, unread, archived, active_status, is_settled, last_run_failed,
+			total_runs, input_tokens, cached_tokens, output_tokens, total_cost_usd, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			title = excluded.title,
 			worktree_path = excluded.worktree_path,
 			worktree_branch = excluded.worktree_branch,
 			model = excluded.model,
+			effort = excluded.effort,
+			pinned = excluded.pinned,
+			unread = excluded.unread,
 			archived = excluded.archived,
 			active_status = excluded.active_status,
+			is_settled = excluded.is_settled,
+			last_run_failed = excluded.last_run_failed,
 			total_runs = excluded.total_runs,
+			input_tokens = excluded.input_tokens,
+			cached_tokens = excluded.cached_tokens,
+			output_tokens = excluded.output_tokens,
 			total_cost_usd = excluded.total_cost_usd,
 			updated_at = excluded.updated_at`,
 		row.ID, row.Title, string(row.Kind), row.ParentSessionID, row.Template, row.Cwd,
-		row.WorktreePath, row.WorktreeBranch, row.Model, arch, row.ActiveStatus,
-		row.TotalRuns, row.TotalCostUSD, row.CreatedAt, row.UpdatedAt,
-	)
-	return err
-}
-
-func (d *DaemonStore) UpdateSessionStatus(id, activeStatus string, totalRuns int, totalCost float64) error {
-	_, err := d.db.Exec(`
-		UPDATE sessions_index SET active_status = ?, total_runs = ?, total_cost_usd = ?, updated_at = ? WHERE id = ?`,
-		activeStatus, totalRuns, totalCost, nowUTC(), id,
+		row.WorktreePath, row.WorktreeBranch, row.Model, row.Effort,
+		boolInt(row.Pinned), boolInt(row.Unread), boolInt(row.Archived),
+		row.ActiveStatus, boolInt(row.IsSettled), boolInt(row.LastRunFailed),
+		row.TotalRuns, row.InputTokens, row.CachedTokens, row.OutputTokens, row.TotalCostUSD,
+		row.CreatedAt, row.UpdatedAt,
 	)
 	return err
 }
 
 func (d *DaemonStore) SetSessionArchived(id string, archived bool) error {
-	arch := 0
-	if archived {
-		arch = 1
-	}
-	_, err := d.db.Exec(`UPDATE sessions_index SET archived = ?, updated_at = ? WHERE id = ?`, arch, nowUTC(), id)
+	_, err := d.db.Exec(`UPDATE sessions_index SET archived = ?, updated_at = ? WHERE id = ?`, boolInt(archived), nowUTC(), id)
 	return err
 }
 
+const sessionIndexSelectCols = `
+	id, title, kind, parent_session_id, template, cwd, worktree_path, worktree_branch,
+	model, effort, pinned, unread, archived, active_status, is_settled, last_run_failed,
+	total_runs, input_tokens, cached_tokens, output_tokens, total_cost_usd, created_at, updated_at`
+
+func scanSessionIndexRow(scanner interface{ Scan(...any) error }) (SessionIndexRow, error) {
+	var r SessionIndexRow
+	var kindStr string
+	var pinned, unread, arch, settled, failed int
+	err := scanner.Scan(
+		&r.ID, &r.Title, &kindStr, &r.ParentSessionID, &r.Template, &r.Cwd,
+		&r.WorktreePath, &r.WorktreeBranch, &r.Model, &r.Effort,
+		&pinned, &unread, &arch, &r.ActiveStatus, &settled, &failed,
+		&r.TotalRuns, &r.InputTokens, &r.CachedTokens, &r.OutputTokens, &r.TotalCostUSD,
+		&r.CreatedAt, &r.UpdatedAt,
+	)
+	r.Kind = SessionKind(kindStr)
+	r.Pinned = pinned != 0
+	r.Unread = unread != 0
+	r.Archived = arch != 0
+	r.IsSettled = settled != 0
+	r.LastRunFailed = failed != 0
+	return r, err
+}
+
 func (d *DaemonStore) ListSessions(includeArchived bool) ([]SessionIndexRow, error) {
-	q := `
-		SELECT id, title, kind, parent_session_id, template, cwd, worktree_path, worktree_branch, model, archived, active_status, total_runs, total_cost_usd, created_at, updated_at
-		FROM sessions_index`
+	q := `SELECT ` + sessionIndexSelectCols + ` FROM sessions_index`
 	if !includeArchived {
 		q += ` WHERE archived = 0`
 	}
@@ -168,36 +216,20 @@ func (d *DaemonStore) ListSessions(includeArchived bool) ([]SessionIndexRow, err
 	defer rows.Close()
 	var out []SessionIndexRow
 	for rows.Next() {
-		var r SessionIndexRow
-		var kindStr string
-		var arch int
-		if err := rows.Scan(&r.ID, &r.Title, &kindStr, &r.ParentSessionID, &r.Template, &r.Cwd, &r.WorktreePath, &r.WorktreeBranch, &r.Model, &arch, &r.ActiveStatus, &r.TotalRuns, &r.TotalCostUSD, &r.CreatedAt, &r.UpdatedAt); err != nil {
-			return nil, err
+		r, serr := scanSessionIndexRow(rows)
+		if serr != nil {
+			return nil, serr
 		}
-		r.Kind = SessionKind(kindStr)
-		r.Archived = arch != 0
 		out = append(out, r)
 	}
 	return out, rows.Err()
 }
 
 func (d *DaemonStore) GetSessionIndex(id string) (SessionIndexRow, error) {
-	var r SessionIndexRow
-	var kindStr string
-	var arch int
-	err := d.db.QueryRow(`
-		SELECT id, title, kind, parent_session_id, template, cwd, worktree_path, worktree_branch, model, archived, active_status, total_runs, total_cost_usd, created_at, updated_at
-		FROM sessions_index WHERE id = ?`, id).Scan(
-		&r.ID, &r.Title, &kindStr, &r.ParentSessionID, &r.Template, &r.Cwd,
-		&r.WorktreePath, &r.WorktreeBranch, &r.Model, &arch, &r.ActiveStatus,
-		&r.TotalRuns, &r.TotalCostUSD, &r.CreatedAt, &r.UpdatedAt,
-	)
-	r.Kind = SessionKind(kindStr)
-	r.Archived = arch != 0
-	return r, err
+	row := d.db.QueryRow(`SELECT `+sessionIndexSelectCols+` FROM sessions_index WHERE id = ?`, id)
+	return scanSessionIndexRow(row)
 }
 
-// AddSchedule persists a cheap schedule (enforcing >= 300s = 5m minimum cadence).
 func (d *DaemonStore) AddSchedule(sc Schedule) error {
 	if sc.EverySec < 300 {
 		sc.EverySec = 300
@@ -205,17 +237,13 @@ func (d *DaemonStore) AddSchedule(sc Schedule) error {
 	if sc.TargetMode != "main" {
 		sc.TargetMode = "fresh"
 	}
-	en := 0
-	if sc.Enabled {
-		en = 1
-	}
 	if sc.CreatedAt == "" {
 		sc.CreatedAt = nowUTC()
 	}
 	_, err := d.db.Exec(`
 		INSERT INTO schedules (id, session_id, name, every_sec, hours_window, check_cmd, target_mode, prompt, enabled, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		sc.ID, sc.SessionID, sc.Name, sc.EverySec, sc.HoursWindow, sc.CheckCmd, sc.TargetMode, sc.Prompt, en, sc.CreatedAt,
+		sc.ID, sc.SessionID, sc.Name, sc.EverySec, sc.HoursWindow, sc.CheckCmd, sc.TargetMode, sc.Prompt, boolInt(sc.Enabled), sc.CreatedAt,
 	)
 	return err
 }
@@ -255,7 +283,6 @@ func (d *DaemonStore) UpdateScheduleState(id, activeSessionID, lastRunAt, lastSt
 	return err
 }
 
-// CheckAndRecordRate enforces a rolling 60-minute sliding window cap (e.g. api_create_limit).
 func (d *DaemonStore) CheckAndRecordRate(bucket string, maxPerHour int) error {
 	if maxPerHour <= 0 {
 		return nil
