@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -25,6 +26,11 @@ import (
 	"github.com/tchoi2/tawl/internal/templates"
 	"github.com/tchoi2/tawl/internal/tui"
 	"github.com/tchoi2/tawl/internal/web"
+)
+
+var (
+	version = "0.6.0"
+	commit  = "dev"
 )
 
 func main() {
@@ -49,6 +55,11 @@ func run(args []string) error {
 			return cmdACP(args[1:])
 		case "install":
 			return cmdInstall(args[1:])
+		case "uninstall":
+			return cmdUninstall(args[1:])
+		case "version", "--version", "-v", "-V":
+			fmt.Printf("tawl v%s (%s) %s/%s\n", strings.TrimPrefix(version, "v"), commit, runtime.GOOS, runtime.GOARCH)
+			return nil
 		case "web":
 			return cmdWeb(args[1:])
 		case "models":
@@ -542,7 +553,24 @@ func cmdInstall(args []string) error {
 	if *dryRun {
 		fmt.Print(res)
 	} else {
-		fmt.Printf("Installed & enabled systemd unit: %s\n", res)
+		fmt.Printf("Installed & enabled daemon service: %s\n", res)
+	}
+	return nil
+}
+
+func cmdUninstall(args []string) error {
+	fs := flag.NewFlagSet("tawl uninstall", flag.ContinueOnError)
+	purge := fs.Bool("purge", false, "Also delete ~/.local/share/tawl and ~/.config/tawl")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if err := install.Uninstall(*purge); err != nil {
+		return err
+	}
+	if *purge {
+		fmt.Println("✓ Stopped TAWL service and purged ~/.local/share/tawl + ~/.config/tawl.")
+	} else {
+		fmt.Println("✓ Stopped & removed TAWL background service (session DBs & ~/tawl/bots preserved; pass --purge to delete data).")
 	}
 	return nil
 }

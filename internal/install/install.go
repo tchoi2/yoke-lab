@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -151,6 +153,36 @@ func Install(opts Options) (string, error) {
 	SyncEnvSecrets()
 
 	var unitPath string
+	if runtime.GOOS == "darwin" {
+		plistBody := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>io.tawl.daemon</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>%s</string>
+    <string>service-run</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>%s</string>
+  <key>StandardErrorPath</key><string>%s</string>
+</dict>
+</plist>
+`, exe, filepath.Join(cfg.DataDir, "daemon.log"), filepath.Join(cfg.DataDir, "daemon.log"))
+		unitPath = filepath.Join(home, "Library", "LaunchAgents", "io.tawl.daemon.plist")
+		if err := os.MkdirAll(filepath.Dir(unitPath), 0o755); err != nil {
+			return "", err
+		}
+		if err := os.WriteFile(unitPath, []byte(plistBody), 0o644); err != nil {
+			return "", err
+		}
+		_ = exec.Command("launchctl", "unload", unitPath).Run()
+		_ = exec.Command("launchctl", "load", "-w", unitPath).Run()
+		return unitPath, nil
+	}
+
 	if opts.UserMode {
 		unitPath = filepath.Join(home, ".config", "systemd", "user", "tawl.service")
 	} else {
@@ -164,6 +196,9 @@ func Install(opts Options) (string, error) {
 	}
 
 	if opts.UserMode {
+		if u, uerr := user.Current(); uerr == nil && u.Username != "" {
+			_ = exec.Command("loginctl", "enable-linger", u.Username).Run()
+		}
 		_ = exec.Command("systemctl", "--user", "daemon-reload").Run()
 		_ = exec.Command("systemctl", "--user", "enable", "--now", "tawl.service").Run()
 	} else {
@@ -171,6 +206,29 @@ func Install(opts Options) (string, error) {
 		_ = exec.Command("systemctl", "enable", "--now", "tawl.service").Run()
 	}
 	return unitPath, nil
+}
+
+// Uninstall stops & removes the background service unit while preserving user sessions/bots unless purgeData is true.
+func Uninstall(purgeData bool) error {
+	home, _ := os.UserHomeDir()
+	cfg := config.Default()
+
+	if runtime.GOOS == "darwin" {
+		plist := filepath.Join(home, "Library", "LaunchAgents", "io.tawl.daemon.plist")
+		_ = exec.Command("launchctl", "unload", "-w", plist).Run()
+		_ = os.Remove(plist)
+	} else {
+		_ = exec.Command("systemctl", "--user", "disable", "--now", "tawl.service").Run()
+		_ = os.Remove(filepath.Join(home, ".config", "systemd", "user", "tawl.service"))
+		_ = exec.Command("systemctl", "--user", "daemon-reload").Run()
+	}
+	_ = os.Remove(cfg.SocketPath)
+
+	if purgeData {
+		_ = os.RemoveAll(cfg.DataDir)
+		_ = os.RemoveAll(filepath.Dir(config.DefaultConfigPath()))
+	}
+	return nil
 }
 
 func isCustomEnvOverride() bool {

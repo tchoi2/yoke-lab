@@ -7,21 +7,34 @@
 - **Multi-Provider Router**: Native SSE clients for **Google Gemini** (`minimal..xhigh` thinking), **Anthropic Claude**, **OpenAI**, and **Local `vLLM` / `llama-swap`**, plus custom `[[providers]]` and `[[models]]` in `config.toml`.
 - **Plain-Directory Bot Templates**: Templates live in `~/tawl/templates/<name>`. Creating a bot (`+ Add bot` in Web UI, `/add-bot` in TUI, or `tawl bots create`) copies the template into `~/tawl/bots/<slug>`, runs `git init` + initial commit, pins the session with `.tawl/session.json` schedules, and dispatches `first_message`.
 
-## Quick Start & Prerequisites
+## One-Command Install (Linux & macOS)
 
-- **Prerequisites**: **Go 1.23+** (to build) and **`git`** (for bot/worktree repos). **No extra Python/Node/CLI libraries are required** for Markdown, LaTeX math, or Mermaid diagrams — `marked.js`, `DOMPurify`, and `HTMX` are embedded directly inside the `tawl` binary (`//go:embed`), with KaTeX + Mermaid 11 loaded automatically in the browser.
+Installs `~/.local/bin/tawl`, adds it to your shell `PATH`, scaffolds `~/.config/tawl/` + `~/tawl/templates/chief-of-staff`, and enables & starts the background daemon (`systemd --user` `tawl.service` on Linux / `launchd` on macOS).
 
 ```bash
-# 1. Build & install single static binary
-CGO_ENABLED=0 go build -o ~/.local/bin/tawl ./cmd/tawl
+curl -fsSL https://raw.githubusercontent.com/tchoi2/tawl/main/install.sh | bash
+```
 
-# 2. Start systemd daemon + Web UI + synced TUI
-tawl
+Optional flags & inline key setup:
 
-# 3. Configure cloud API keys (or click "🔑 Add API Keys" in the Web UI)
-#    Keys are verified (0 tokens) and saved to ~/.config/tawl/env (0600)
-tawl setup
-tawl web
+```bash
+# Pass an API key upfront (saved with 0600 permissions to ~/.config/tawl/env)
+GEMINI_API_KEY="AIza..." curl -fsSL https://raw.githubusercontent.com/tchoi2/tawl/main/install.sh | bash
+
+# Customize Web UI listen address, preview with --dry-run, or uninstall
+curl -fsSL https://raw.githubusercontent.com/tchoi2/tawl/main/install.sh | bash -s -- --listen 0.0.0.0:7070
+curl -fsSL https://raw.githubusercontent.com/tchoi2/tawl/main/install.sh | bash -s -- --dry-run
+tawl uninstall            # Stop & remove service (pass --purge to also delete session DBs)
+```
+
+> **Zero Extra Libraries Required**: If a prebuilt GitHub Release tarball isn't available yet for your platform, `install.sh` automatically compiles from source (even bootstrapping an isolated Go SDK in a temp directory if Go isn't installed — no `sudo` needed). Markdown (`marked.js`), `DOMPurify`, and `HTMX` are embedded inside the static `tawl` binary (`//go:embed`), with KaTeX + Mermaid 11 loaded automatically in the browser.
+
+## First Commands After Install
+
+```bash
+tawl          # Open the daemon-synced Inline TUI
+tawl web      # Print clickable localhost / LAN / WireGuard Web UI URLs
+tawl setup    # Interactive API key wizard (or click "🔑 Add API Keys" in the Web UI)
 ```
 
 ## Filesystem & SQLite Layout
