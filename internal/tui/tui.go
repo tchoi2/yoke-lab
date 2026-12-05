@@ -109,12 +109,12 @@ func (v *InlineViewport) clearLiveLocked() {
 }
 
 func (v *InlineViewport) AppendDelta(delta string) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
 	if !v.isTTY {
 		_, _ = io.WriteString(v.out, delta)
 		return
 	}
-	v.mu.Lock()
-	defer v.mu.Unlock()
 	v.liveText.WriteString(delta)
 	v.redrawLocked()
 }
@@ -692,6 +692,7 @@ func RunSyncedTUI(ctx context.Context, cli *api.Client, opts SyncedTUIOptions) e
 	}
 
 	var stateMu sync.Mutex
+	var sseWG sync.WaitGroup
 	activeID := targetID
 	activeModel := opts.Model
 	var cancelSSE context.CancelFunc
@@ -705,9 +706,15 @@ func RunSyncedTUI(ctx context.Context, cli *api.Client, opts SyncedTUIOptions) e
 			return ierr
 		}
 		stateMu.Lock()
-		if cancelSSE != nil {
-			cancelSSE()
+		prevCancel := cancelSSE
+		cancelSSE = nil
+		stateMu.Unlock()
+		if prevCancel != nil {
+			prevCancel()
+			sseWG.Wait()
 		}
+
+		stateMu.Lock()
 		streamGen++
 		myGen := streamGen
 		activeID = info.Session.ID
@@ -723,7 +730,9 @@ func RunSyncedTUI(ctx context.Context, cli *api.Client, opts SyncedTUIOptions) e
 		var readyOnce sync.Once
 		markReady := func() { readyOnce.Do(func() { close(readyCh) }) }
 
+		sseWG.Add(1)
 		go func() {
+			defer sseWG.Done()
 			for {
 				err := cli.StreamEventsReady(sCtx, id, markReady, func(ev engine.Event) {
 					stateMu.Lock()
@@ -732,10 +741,16 @@ func RunSyncedTUI(ctx context.Context, cli *api.Client, opts SyncedTUIOptions) e
 						return
 					}
 					mdl := activeModel
-					switch ev.Type {
-					case engine.EventRunStart:
+					if ev.Type == engine.EventRunStart {
 						runActive = true
-					case engine.EventRunEnd, engine.EventError:
+					}
+					stateMu.Unlock()
+
+					// Always flush output to viewport BEFORE closing runDoneCh!
+					renderEventToViewport(vp, ev, mdl)
+
+					if ev.Type == engine.EventRunEnd || ev.Type == engine.EventError {
+						stateMu.Lock()
 						runActive = false
 						if runDoneCh != nil {
 							select {
@@ -744,9 +759,8 @@ func RunSyncedTUI(ctx context.Context, cli *api.Client, opts SyncedTUIOptions) e
 								close(runDoneCh)
 							}
 						}
+						stateMu.Unlock()
 					}
-					stateMu.Unlock()
-					renderEventToViewport(vp, ev, mdl)
 				})
 				markReady()
 				if sCtx.Err() != nil || err == nil {
@@ -766,10 +780,13 @@ func RunSyncedTUI(ctx context.Context, cli *api.Client, opts SyncedTUIOptions) e
 
 	defer func() {
 		stateMu.Lock()
-		if cancelSSE != nil {
-			cancelSSE()
-		}
+		c := cancelSSE
+		cancelSSE = nil
 		stateMu.Unlock()
+		if c != nil {
+			c()
+		}
+		sseWG.Wait()
 	}()
 
 	if err := switchTo(targetID); err != nil {

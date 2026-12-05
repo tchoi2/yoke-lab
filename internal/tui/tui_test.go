@@ -53,6 +53,8 @@ func (syncStubProvider) GenerateStream(_ context.Context, _ provider.GenerateReq
 
 func TestWebUIAndTUISessionSync(t *testing.T) {
 	tmp := t.TempDir()
+	t.Setenv("TAWL_HOME", tmp)
+	t.Setenv("TAWL_CONFIG", filepath.Join(tmp, "config.toml"))
 	cfg := config.Default()
 	cfg.DataDir = filepath.Join(tmp, "data")
 	cfg.SocketPath = filepath.Join(tmp, "api.sock")
