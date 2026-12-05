@@ -149,6 +149,36 @@ var BuiltinModels = []ModelSpec{
 	},
 	// OpenAI
 	{
+		ID:               "openai/gpt-5.4",
+		Provider:         "openai",
+		Label:            "OpenAI GPT-5.4",
+		ContextWindow:    1_047_576,
+		DefaultMaxOutput: 32_768,
+		Efforts:          []string{"minimal", "low", "medium", "high", "xhigh"},
+		DefaultEffort:    "high",
+		Available:        true,
+	},
+	{
+		ID:               "openai/gpt-5",
+		Provider:         "openai",
+		Label:            "OpenAI GPT-5",
+		ContextWindow:    400_000,
+		DefaultMaxOutput: 32_768,
+		Efforts:          []string{"minimal", "low", "medium", "high"},
+		DefaultEffort:    "high",
+		Available:        true,
+	},
+	{
+		ID:               "openai/gpt-5-mini",
+		Provider:         "openai",
+		Label:            "OpenAI GPT-5 mini",
+		ContextWindow:    400_000,
+		DefaultMaxOutput: 32_768,
+		Efforts:          []string{"minimal", "low", "medium", "high"},
+		DefaultEffort:    "medium",
+		Available:        true,
+	},
+	{
 		ID:               "openai/o3",
 		Provider:         "openai",
 		Label:            "OpenAI o3",
@@ -159,9 +189,29 @@ var BuiltinModels = []ModelSpec{
 		Available:        true,
 	},
 	{
+		ID:               "openai/o4-mini",
+		Provider:         "openai",
+		Label:            "OpenAI o4-mini",
+		ContextWindow:    200_000,
+		DefaultMaxOutput: 32_768,
+		Efforts:          []string{"low", "medium", "high"},
+		DefaultEffort:    "medium",
+		Available:        true,
+	},
+	{
 		ID:               "openai/gpt-4.1",
 		Provider:         "openai",
 		Label:            "OpenAI GPT-4.1",
+		ContextWindow:    1_047_576,
+		DefaultMaxOutput: 32_768,
+		Efforts:          []string{"medium"},
+		DefaultEffort:    "medium",
+		Available:        true,
+	},
+	{
+		ID:               "openai/gpt-4.1-mini",
+		Provider:         "openai",
+		Label:            "OpenAI GPT-4.1 mini",
 		ContextWindow:    1_047_576,
 		DefaultMaxOutput: 32_768,
 		Efforts:          []string{"medium"},
@@ -184,11 +234,34 @@ func SplitProviderModel(raw string) (provName string, wireModel string) {
 		return "anthropic", clean
 	case strings.HasPrefix(low, "qwen") || strings.HasPrefix(low, "llama") || strings.HasPrefix(low, "deepseek"):
 		return "local", clean
-	case strings.HasPrefix(low, "gpt-") || strings.HasPrefix(low, "o1") || strings.HasPrefix(low, "o3") || strings.HasPrefix(low, "o4"):
+	case strings.HasPrefix(low, "gpt-") || strings.HasPrefix(low, "chatgpt-") || strings.HasPrefix(low, "codex") ||
+		strings.HasPrefix(low, "o1") || strings.HasPrefix(low, "o3") || strings.HasPrefix(low, "o4"):
 		return "openai", clean
 	default:
 		return "gemini", clean
 	}
+}
+
+// ResolveModelID canonicalizes shorthand model names (e.g. "o3" -> "openai/o3", "claude-sonnet-4-6" -> "anthropic/claude-sonnet-4-6")
+// against the live catalog while preserving explicit custom provider/model IDs.
+func ResolveModelID(raw string, extra ...[]ModelSpec) string {
+	clean := strings.TrimSpace(raw)
+	if clean == "" {
+		return ""
+	}
+	for _, list := range extra {
+		for _, m := range list {
+			if strings.EqualFold(m.ID, clean) || strings.EqualFold(strings.TrimPrefix(m.ID, m.Provider+"/"), clean) {
+				return m.ID
+			}
+		}
+	}
+	for _, m := range BuiltinModels {
+		if strings.EqualFold(m.ID, clean) || strings.EqualFold(strings.TrimPrefix(m.ID, m.Provider+"/"), clean) {
+			return m.ID
+		}
+	}
+	return clean
 }
 
 func LookupModel(id string, extra ...[]ModelSpec) ModelSpec {

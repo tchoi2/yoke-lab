@@ -63,13 +63,21 @@ type SemaphoreHooks struct {
 }
 
 type depthSubagentAdapter struct {
-	eng      *Engine
-	parentID string
-	depth    int
+	eng             *Engine
+	parentID        string
+	depth           int
+	inheritedModel  string
+	inheritedEffort string
 }
 
-func (a depthSubagentAdapter) RunSubagent(ctx context.Context, role, prompt string, readOnly bool) (string, error) {
-	return a.eng.RunSubagentAtDepth(ctx, a.parentID, a.depth+1, role, prompt, readOnly)
+func (a depthSubagentAdapter) RunSubagent(ctx context.Context, role, prompt, model, effort string, readOnly bool) (string, error) {
+	if strings.TrimSpace(model) == "" && a.inheritedModel != "" {
+		model = a.inheritedModel
+		if strings.TrimSpace(effort) == "" {
+			effort = a.inheritedEffort
+		}
+	}
+	return a.eng.RunSubagentAtDepth(ctx, a.parentID, a.depth+1, role, prompt, model, effort, readOnly)
 }
 
 type Engine struct {
@@ -365,9 +373,12 @@ func (e *Engine) executeAgentLoop(
 			return out, err
 		}
 
-		// Reload live SessionConfig so mid-session model/effort/compaction tweaks apply immediately!
-		if liveCfg, cerr := e.Store.GetSessionConfig(); cerr == nil {
-			sc = liveCfg
+		// Reload live SessionConfig for root so mid-session model/effort/compaction tweaks apply immediately,
+		// while preserving any explicit model/effort overrides on child subagents!
+		if agentID == "root" {
+			if liveCfg, cerr := e.Store.GetSessionConfig(); cerr == nil {
+				sc = liveCfg
+			}
 		}
 
 		// 1. Drain any mid-run --steer, promoted Steer, or parked/report notes before calling the model!
@@ -686,16 +697,34 @@ func (e *Engine) compactSubagentNow(ctx context.Context, agentID, runID string, 
 	return nil
 }
 
-// RunSubagent runs a depth-1 child subagent from root.
+// RunSubagent runs a depth-1 child subagent from root (inheriting root's model & effort).
 func (e *Engine) RunSubagent(ctx context.Context, role, taskPrompt string, readOnly bool) (string, error) {
-	return e.RunSubagentAtDepth(ctx, "root", 1, role, taskPrompt, readOnly)
+	return e.RunSubagentAtDepth(ctx, "root", 1, role, taskPrompt, "", "", readOnly)
 }
 
 // RunSubagentAtDepth enforces per-session `depth` (max nesting depth, root=0) and `agents` (max concurrent in-session agents).
-func (e *Engine) RunSubagentAtDepth(ctx context.Context, parentAgentID string, depth int, role, taskPrompt string, readOnly bool) (string, error) {
+// Defaults to inheriting parent's model & effort unless modelOverride / effortOverride is specified.
+func (e *Engine) RunSubagentAtDepth(ctx context.Context, parentAgentID string, depth int, role, taskPrompt, modelOverride, effortOverride string, readOnly bool) (string, error) {
 	sc := e.activeSessionConfig()
 	if depth > sc.MaxDepth {
 		return "", fmt.Errorf("subagent depth limit exceeded: requested depth %d > session max_depth %d", depth, sc.MaxDepth)
+	}
+
+	var catalog []provider.ModelSpec
+	if cp, ok := e.Provider.(provider.CatalogProvider); ok {
+		catalog = cp.CatalogModels()
+	}
+	if m := strings.TrimSpace(modelOverride); m != "" {
+		resolved := provider.ResolveModelID(m, catalog)
+		for _, spec := range catalog {
+			if strings.EqualFold(spec.ID, resolved) && !spec.Available {
+				return "", fmt.Errorf("subagent model %q requires %s API key to be configured first", resolved, strings.ToUpper(spec.Provider))
+			}
+		}
+		sc.Model = resolved
+		sc.Effort = provider.NormalizeEffort(sc.Model, effortOverride, catalog)
+	} else if eff := strings.TrimSpace(effortOverride); eff != "" {
+		sc.Effort = provider.NormalizeEffort(sc.Model, eff, catalog)
 	}
 
 	// Enforce per-session max concurrent subagents (`agents` limit) with spin-free backoff wait
@@ -729,7 +758,13 @@ func (e *Engine) RunSubagentAtDepth(ctx context.Context, parentAgentID string, d
 		e.emit(Event{Type: EventToolChunk, AgentID: subID, AgentRole: role, CallID: callID, ToolName: "bash", Text: chunk})
 	}
 	if depth < sc.MaxDepth {
-		subReg.Subagents = depthSubagentAdapter{eng: e, parentID: subID, depth: depth}
+		subReg.Subagents = depthSubagentAdapter{
+			eng:             e,
+			parentID:        subID,
+			depth:           depth,
+			inheritedModel:  sc.Model,
+			inheritedEffort: sc.Effort,
+		}
 	}
 
 	asm := prompt.Assemble(e.Cwd, store.KindWorker, "")

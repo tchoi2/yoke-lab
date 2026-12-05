@@ -21,12 +21,13 @@ import (
 
 // SubagentRunner executes an isolated child subagent loop inside the same session.db.
 type SubagentRunner interface {
-	RunSubagent(ctx context.Context, role, prompt string, readOnly bool) (string, error)
+	RunSubagent(ctx context.Context, role, prompt, model, effort string, readOnly bool) (string, error)
 }
 
 // SessionController provides cross-session worker orchestration (via SessionManager or api.sock).
 type SessionController interface {
-	CreateWorkerSession(ctx context.Context, parentID, title, cwd, prompt, template, model string, worktree bool) (store.SessionMeta, error)
+	CreateWorkerSession(ctx context.Context, parentID, title, cwd, prompt, template, model, effort string, worktree bool) (store.SessionMeta, error)
+	AvailableModelsHint() string
 	SendToSession(ctx context.Context, sessionID, message string, mode store.DeliveryMode) error
 	ListSessionsSummary(ctx context.Context, includeArchived bool) (string, error)
 	InspectSessionSummary(ctx context.Context, sessionID string, tailMessages int) (string, error)
@@ -117,11 +118,29 @@ func (r *Registry) Specs() []provider.ToolSpec {
 			},
 		)
 
+		modelHint := "Omit 'model' to inherit this parent session's model & effort."
+		if r.Sessions != nil {
+			if h := strings.TrimSpace(r.Sessions.AvailableModelsHint()); h != "" {
+				modelHint = "Omit 'model' to inherit parent's model & effort, or choose from ready models: " + h
+			}
+		}
+
 		if r.Subagents != nil && !r.ReadOnly {
+			subParams, _ := json.Marshal(map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"role":      map[string]any{"type": "string"},
+					"prompt":    map[string]any{"type": "string"},
+					"read_only": map[string]any{"type": "boolean", "description": "Default true"},
+					"model":     map[string]any{"type": "string", "description": modelHint},
+					"effort":    map[string]any{"type": "string", "description": "Optional reasoning effort (minimal|low|medium|high|xhigh); omit to inherit parent"},
+				},
+				"required": []string{"role", "prompt"},
+			})
 			specs = append(specs, provider.ToolSpec{
 				Name:        "spawn_agent",
-				Description: "Run an isolated child subagent in a separate context window and return its concise final answer (<=8KB).",
-				Parameters:  json.RawMessage(`{"type":"object","properties":{"role":{"type":"string"},"prompt":{"type":"string"},"read_only":{"type":"boolean","description":"Default true"}},"required":["role","prompt"]}`),
+				Description: "Run an isolated in-session child subagent (defaults to parent's model & effort unless overridden) and return its concise final answer (<=8KB).",
+				Parameters:  subParams,
 			})
 		}
 
@@ -146,11 +165,24 @@ func (r *Registry) Specs() []provider.ToolSpec {
 		}
 
 		if r.Sessions != nil && !r.ReadOnly {
+			createParams, _ := json.Marshal(map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"title":    map[string]any{"type": "string"},
+					"cwd":      map[string]any{"type": "string"},
+					"prompt":   map[string]any{"type": "string"},
+					"worktree": map[string]any{"type": "boolean", "description": "Default true for git repos"},
+					"template": map[string]any{"type": "string"},
+					"model":    map[string]any{"type": "string", "description": modelHint},
+					"effort":   map[string]any{"type": "string", "description": "Optional reasoning effort (minimal|low|medium|high|xhigh); omit to inherit parent"},
+				},
+				"required": []string{"title", "prompt"},
+			})
 			specs = append(specs,
 				provider.ToolSpec{
 					Name:        "session_create",
-					Description: "Spawn an independent worker session (with isolated SQLite DB and automatic git worktree when cwd is a git repo). Delivers a <=2KB completion notice back when finished.",
-					Parameters:  json.RawMessage(`{"type":"object","properties":{"title":{"type":"string"},"cwd":{"type":"string"},"prompt":{"type":"string"},"worktree":{"type":"boolean","description":"Default true for git repos"},"template":{"type":"string"},"model":{"type":"string"}},"required":["title","prompt"]}`),
+					Description: "Spawn an independent child worker session (defaults to parent's model & effort unless 'model' is specified; creates isolated SQLite DB and git worktree when cwd is a git repo). Delivers a <=2KB completion notice back when finished.",
+					Parameters:  createParams,
 				},
 				provider.ToolSpec{
 					Name:        "session_send",
@@ -443,6 +475,8 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 		var args struct {
 			Role     string `json:"role"`
 			Prompt   string `json:"prompt"`
+			Model    string `json:"model"`
+			Effort   string `json:"effort"`
 			ReadOnly *bool  `json:"read_only"`
 		}
 		if err := json.Unmarshal(rawArgs, &args); err != nil || args.Prompt == "" {
@@ -452,7 +486,7 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 		if args.ReadOnly != nil {
 			ro = *args.ReadOnly
 		}
-		ans, err := r.Subagents.RunSubagent(ctx, args.Role, args.Prompt, ro)
+		ans, err := r.Subagents.RunSubagent(ctx, args.Role, args.Prompt, args.Model, args.Effort, ro)
 		if err != nil {
 			return ExecOutput{}, err
 		}
@@ -472,6 +506,7 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 			Worktree *bool  `json:"worktree"`
 			Template string `json:"template"`
 			Model    string `json:"model"`
+			Effort   string `json:"effort"`
 		}
 		if err := json.Unmarshal(rawArgs, &args); err != nil || args.Prompt == "" {
 			return ExecOutput{}, errors.New("session_create requires 'title' and 'prompt'")
@@ -484,7 +519,7 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 		if args.Cwd != "" {
 			targetCwd = r.resolvePath(args.Cwd)
 		}
-		meta, err := r.Sessions.CreateWorkerSession(ctx, r.SessionID, args.Title, targetCwd, args.Prompt, args.Template, args.Model, wt)
+		meta, err := r.Sessions.CreateWorkerSession(ctx, r.SessionID, args.Title, targetCwd, args.Prompt, args.Template, args.Model, args.Effort, wt)
 		if err != nil {
 			return ExecOutput{}, err
 		}

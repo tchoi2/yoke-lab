@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -230,5 +231,115 @@ func TestWorktreeWorkerNoticeHeartbeatAndNoDeadlock(t *testing.T) {
 	cosIdx, _ := dstore.GetSessionIndex("cos")
 	if !staleIdx.Archived || cosIdx.Archived {
 		t.Fatalf("expected stale-idle archived and pinned cos preserved: stale=%+v cos=%+v", staleIdx, cosIdx)
+	}
+}
+
+func TestParentModelInheritanceAndExplicitModelOverride(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("TAWL_HOME", tmp)
+	cfg := config.Default()
+	cfg.DataDir = filepath.Join(tmp, "data")
+
+	var subModels []string
+	var subEfforts []string
+	var mu sync.Mutex
+
+	mp := &mockProvider{
+		fn: func(req provider.GenerateRequest) provider.GenerateResult {
+			mu.Lock()
+			subModels = append(subModels, req.Model)
+			subEfforts = append(subEfforts, req.Effort)
+			mu.Unlock()
+			return provider.GenerateResult{
+				Parts:       []store.MessagePart{{Text: "ok"}},
+				InputTokens: 20, OutputTokens: 5,
+			}
+		},
+	}
+
+	dstore, err := store.OpenDaemonStore(cfg.DaemonDBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dstore.Close()
+
+	mgr, err := New(cfg, dstore, mp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	// Create Chief of Staff running on OpenAI GPT-5.4 (xhigh)
+	parentMeta, err := mgr.CreateSession(CreateSessionReq{
+		ID:       "cos-oai",
+		Title:    "CoS OpenAI",
+		Template: "chief-of-staff",
+		Cwd:      filepath.Join(tmp, "cos-oai"),
+		Model:    "openai/gpt-5.4",
+		Effort:   "xhigh",
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Child worker WITHOUT model/effort -> MUST inherit parent's openai/gpt-5.4 + xhigh!
+	wrkInherited, err := mgr.CreateWorkerSession(context.Background(), parentMeta.ID, "Inherit Worker", tmp, "task 1", "", "", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	detInh, err := mgr.InspectSessionFull(wrkInherited.ID, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detInh.Config.Model != "openai/gpt-5.4" || detInh.Config.Effort != "xhigh" {
+		t.Fatalf("expected child worker to inherit parent model=openai/gpt-5.4 effort=xhigh, got model=%s effort=%s", detInh.Config.Model, detInh.Config.Effort)
+	}
+
+	// 2. Child worker WITH explicit model override (even shorthand "claude-opus-4-6") -> MUST use anthropic/claude-opus-4-6 + medium!
+	wrkOverride, err := mgr.CreateWorkerSession(context.Background(), parentMeta.ID, "Claude Worker", tmp, "task 2", "", "claude-opus-4-6", "medium", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	detOvr, err := mgr.InspectSessionFull(wrkOverride.ID, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detOvr.Config.Model != "anthropic/claude-opus-4-6" || detOvr.Config.Effort != "medium" {
+		t.Fatalf("expected overridden worker model=anthropic/claude-opus-4-6 effort=medium, got model=%s effort=%s", detOvr.Config.Model, detOvr.Config.Effort)
+	}
+
+	// 3. In-session subagents: default inherits parent (openai/gpt-5.4 + xhigh), explicit uses local/qwen3-coder + minimal!
+	parentAct, err := mgr.ensureActor(parentMeta.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	subModels, subEfforts = nil, nil
+	mu.Unlock()
+
+	if _, err := parentAct.eng.RunSubagentAtDepth(context.Background(), "root", 1, "researcher", "check a", "", "", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parentAct.eng.RunSubagentAtDepth(context.Background(), "root", 1, "coder", "check b", "qwen3-coder", "minimal", true); err != nil {
+		t.Fatal(err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(subModels) < 2 {
+		t.Fatalf("expected at least 2 subagent calls, got %v", subModels)
+	}
+	// Find the two subagent calls (ignoring any background worker turns if still finishing)
+	sawInheritedSub, sawOverriddenSub := false, false
+	for i := range subModels {
+		if subModels[i] == "openai/gpt-5.4" && subEfforts[i] == "xhigh" {
+			sawInheritedSub = true
+		}
+		if subModels[i] == "local/qwen3-coder" && subEfforts[i] == "minimal" {
+			sawOverriddenSub = true
+		}
+	}
+	if !sawInheritedSub || !sawOverriddenSub {
+		t.Fatalf("subagent model inheritance/override mismatch: models=%v efforts=%v", subModels, subEfforts)
 	}
 }

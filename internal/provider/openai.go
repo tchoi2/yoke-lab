@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -16,6 +18,50 @@ import (
 	"github.com/google/uuid"
 	"github.com/tchoi2/tawl/internal/store"
 )
+
+func isOpenAIReasoningModel(wireModel string) bool {
+	low := strings.ToLower(strings.TrimSpace(wireModel))
+	return strings.HasPrefix(low, "o1") ||
+		strings.HasPrefix(low, "o3") ||
+		strings.HasPrefix(low, "o4") ||
+		strings.HasPrefix(low, "gpt-5") ||
+		strings.HasPrefix(low, "codex")
+}
+
+// normalizeOAICallID guarantees OpenAI's strict <= 40-char tool_call_id constraint even when switching mid-session from another provider.
+func normalizeOAICallID(id string) string {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return "call_" + uuid.NewString()[:8]
+	}
+	if len(id) <= 40 {
+		return id
+	}
+	sum := sha256.Sum256([]byte(id))
+	return id[:24] + "_" + hex.EncodeToString(sum[:])[:15]
+}
+
+func estimateOpenAICostUSD(wireModel string, inTok, cachedTok, outTok int) float64 {
+	low := strings.ToLower(wireModel)
+	inRate, cachedRate, outRate := 2.00, 0.50, 8.00 // default GPT-4.1 / o3 tier per 1M
+	switch {
+	case strings.Contains(low, "mini") || strings.Contains(low, "nano"):
+		inRate, cachedRate, outRate = 0.40, 0.10, 1.60
+	case strings.HasPrefix(low, "gpt-5.4"):
+		inRate, cachedRate, outRate = 2.50, 0.625, 10.00
+	case strings.HasPrefix(low, "gpt-5"):
+		inRate, cachedRate, outRate = 1.25, 0.125, 10.00
+	case strings.HasPrefix(low, "o1"):
+		inRate, cachedRate, outRate = 15.00, 7.50, 60.00
+	}
+	uncachedIn := inTok - cachedTok
+	if uncachedIn < 0 {
+		uncachedIn = 0
+	}
+	return (float64(uncachedIn)/1_000_000.0)*inRate +
+		(float64(cachedTok)/1_000_000.0)*cachedRate +
+		(float64(outTok)/1_000_000.0)*outRate
+}
 
 type OpenAIProvider struct {
 	providerName string
@@ -158,10 +204,16 @@ func (p *OpenAIProvider) GenerateStream(ctx context.Context, req GenerateRequest
 	if wireModel == "" {
 		wireModel = req.Model
 	}
+	isRealOpenAI := !p.isLocal && (p.providerName == "openai" || strings.Contains(strings.ToLower(p.baseURL), "api.openai.com"))
+	isReasoning := isOpenAIReasoningModel(wireModel)
 
 	var msgs []oaiMessageWire
 	if strings.TrimSpace(req.SystemPrompt) != "" {
-		msgs = append(msgs, oaiMessageWire{Role: "system", Content: req.SystemPrompt})
+		sysRole := "system"
+		if isRealOpenAI && isReasoning {
+			sysRole = "developer"
+		}
+		msgs = append(msgs, oaiMessageWire{Role: sysRole, Content: req.SystemPrompt})
 	}
 
 	for _, m := range req.Messages {
@@ -170,10 +222,7 @@ func (p *OpenAIProvider) GenerateStream(ctx context.Context, req GenerateRequest
 			var tcs []oaiToolCallWire
 			for _, part := range m.Parts {
 				if part.FunctionCall != nil {
-					callID := part.FunctionCall.ID
-					if callID == "" {
-						callID = "call_" + uuid.NewString()[:8]
-					}
+					callID := normalizeOAICallID(part.FunctionCall.ID)
 					argsStr := string(part.FunctionCall.Args)
 					if strings.TrimSpace(argsStr) == "" {
 						argsStr = "{}"
@@ -209,10 +258,11 @@ func (p *OpenAIProvider) GenerateStream(ctx context.Context, req GenerateRequest
 		for _, part := range m.Parts {
 			if part.FunctionResponse != nil {
 				outBytes, _ := json.Marshal(part.FunctionResponse.Response)
-				callID := part.FunctionResponse.ID
-				if callID == "" {
-					callID = part.FunctionResponse.Name
+				rawID := part.FunctionResponse.ID
+				if rawID == "" {
+					rawID = part.FunctionResponse.Name
 				}
+				callID := normalizeOAICallID(rawID)
 				msgs = append(msgs, oaiMessageWire{
 					Role:       "tool",
 					ToolCallID: callID,
@@ -272,23 +322,35 @@ func (p *OpenAIProvider) GenerateStream(ctx context.Context, req GenerateRequest
 		}
 		enableThink := req.Effort != "minimal" && req.Effort != "none"
 		payload["chat_template_kwargs"] = map[string]any{"enable_thinking": enableThink}
-	} else if maxOut > 0 {
+		payload["max_tokens"] = maxOut
+	} else {
 		if maxOut > 32_768 {
 			maxOut = 32_768
 		}
-		lowM := strings.ToLower(wireModel)
-		if strings.HasPrefix(lowM, "o1") || strings.HasPrefix(lowM, "o3") || strings.HasPrefix(lowM, "o4") || strings.HasPrefix(lowM, "gpt-5") {
-			eff := req.Effort
-			if eff == "xhigh" {
+		if isReasoning {
+			lowM := strings.ToLower(wireModel)
+			eff := strings.ToLower(strings.TrimSpace(req.Effort))
+			if eff == "" {
 				eff = "high"
-			} else if eff == "minimal" || eff == "" {
-				eff = "medium"
+			}
+			supportsXHigh := strings.HasPrefix(lowM, "gpt-5.2") || strings.HasPrefix(lowM, "gpt-5.4") || strings.HasPrefix(lowM, "codex")
+			supportsMinimal := strings.HasPrefix(lowM, "gpt-5")
+			if eff == "xhigh" && !supportsXHigh {
+				eff = "high"
+			}
+			if eff == "minimal" && !supportsMinimal {
+				eff = "low"
 			}
 			payload["reasoning_effort"] = eff
 		}
-	}
-	if maxOut > 0 {
-		payload["max_tokens"] = maxOut
+		if maxOut > 0 {
+			if isRealOpenAI {
+				// Real OpenAI API requires `max_completion_tokens` (o1/o3/o4/gpt-5 reject `max_tokens` with HTTP 400!)
+				payload["max_completion_tokens"] = maxOut
+			} else {
+				payload["max_tokens"] = maxOut
+			}
+		}
 	}
 
 	if len(req.Tools) > 0 && len(req.OutputSchema) == 0 {
@@ -320,19 +382,32 @@ func (p *OpenAIProvider) GenerateStream(ctx context.Context, req GenerateRequest
 		return GenerateResult{}, err
 	}
 
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/chat/completions", bytes.NewReader(bodyBytes))
-	if err != nil {
-		return GenerateResult{}, err
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Accept", "text/event-stream")
-	if apiKey != "" {
-		httpReq.Header.Set("Authorization", "Bearer "+apiKey)
-	}
-
-	resp, err := p.httpClient.Do(httpReq)
-	if err != nil {
-		return GenerateResult{}, fmt.Errorf("%s connection error (%s): %w", p.providerName, p.baseURL, err)
+	var resp *http.Response
+	for attempt := 0; attempt < 3; attempt++ {
+		httpReq, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/chat/completions", bytes.NewReader(bodyBytes))
+		if reqErr != nil {
+			return GenerateResult{}, reqErr
+		}
+		httpReq.Header.Set("Content-Type", "application/json")
+		httpReq.Header.Set("Accept", "text/event-stream")
+		if apiKey != "" {
+			httpReq.Header.Set("Authorization", "Bearer "+apiKey)
+		}
+		r, doErr := p.httpClient.Do(httpReq)
+		if doErr != nil {
+			if attempt < 2 && ctx.Err() == nil {
+				time.Sleep(time.Duration(400*(attempt+1)) * time.Millisecond)
+				continue
+			}
+			return GenerateResult{}, fmt.Errorf("%s connection error (%s): %w", p.providerName, p.baseURL, doErr)
+		}
+		if (r.StatusCode == http.StatusTooManyRequests || r.StatusCode >= 500) && attempt < 2 {
+			_ = r.Body.Close()
+			time.Sleep(time.Duration(600*(attempt+1)) * time.Millisecond)
+			continue
+		}
+		resp = r
+		break
 	}
 	defer resp.Body.Close()
 
@@ -472,7 +547,7 @@ func (p *OpenAIProvider) GenerateStream(ctx context.Context, req GenerateRequest
 
 	cost := 0.0
 	if !p.isLocal {
-		cost = (float64(inTok)/1_000_000.0)*2.00 + (float64(outTok)/1_000_000.0)*8.00
+		cost = estimateOpenAICostUSD(wireModel, inTok, cachedTok, outTok)
 	}
 	return GenerateResult{
 		Parts:        parts,

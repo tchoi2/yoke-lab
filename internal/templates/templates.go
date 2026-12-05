@@ -471,7 +471,10 @@ When delegating coding, debugging, research, or repo changes:
      2. **Acceptance criteria** (tests/commands to verify)
      3. **Boundaries & limits** (e.g., do not push/merge without approval)
      4. **Final Output Prefix**: Require the worker to begin its final message with exact ` + "`done: ...`" + `, ` + "`partial: ...`" + `, or ` + "`blocked: ...`" + `.
-3. **Orchestration Tools**:
+3. **Model Selection & Inheritance**:
+   - By default, omitting ` + "`model`" + ` on ` + "`session_create`" + ` or ` + "`spawn_agent`" + ` automatically inherits **your** current session model and reasoning effort.
+   - You may pass explicit ` + "`model`" + ` (and optional ` + "`effort`" + `) on ` + "`session_create`" + ` or ` + "`spawn_agent`" + ` whenever a task benefits from a specific ready provider/model (e.g. ` + "`gemini-4-neon`" + `, ` + "`gemini-3.8-flash`" + `, ` + "`openai/gpt-5.4`" + `, ` + "`openai/o3`" + `, ` + "`openai/o4-mini`" + `, ` + "`anthropic/claude-opus-4-6`" + `, ` + "`anthropic/claude-sonnet-4-6`" + `, or local GPU models like ` + "`local/qwen3.8-27b`" + ` / ` + "`local/qwen3-coder`" + `).
+4. **Orchestration Tools**:
    - Use ` + "`session_list`" + `, ` + "`session_read`" + ` (` + "`session_inspect`" + `), ` + "`session_message`" + ` (park/steer note), ` + "`session_followup`" + ` (start new turn), ` + "`session_stop`" + ` (` + "`session_cancel`" + `), and ` + "`session_archive`" + `.
    - Rely on ` + "`tawl serve`" + `'s automatic ` + "`[WORKER COMPLETED]`" + ` / ` + "`[WORKER FAILED]`" + ` notices rather than instructing workers to send messages back manually.
 

@@ -2,7 +2,9 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -157,4 +159,73 @@ func containsStr(haystack, needle string) bool {
 		}
 	}
 	return false
+}
+
+func TestRealOpenAIReasoningWireProtocol(t *testing.T) {
+	var capturedBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &capturedBody)
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintln(w, `data: {"choices":[{"index":0,"delta":{"content":"OpenAI Ready"}}]}`)
+		fmt.Fprintln(w)
+		fmt.Fprintln(w, `data: {"choices":[],"usage":{"prompt_tokens":200,"completion_tokens":40,"prompt_tokens_details":{"cached_tokens":100}}}`)
+		fmt.Fprintln(w)
+		fmt.Fprintln(w, `data: [DONE]`)
+	}))
+	defer srv.Close()
+
+	if got := ResolveModelID("o3"); got != "openai/o3" {
+		t.Fatalf("expected shorthand 'o3' to resolve to 'openai/o3', got %q", got)
+	}
+	if got := ResolveModelID("gpt-5.4"); got != "openai/gpt-5.4" {
+		t.Fatalf("expected shorthand 'gpt-5.4' to resolve to 'openai/gpt-5.4', got %q", got)
+	}
+
+	oai := NewOpenAIProvider("openai", srv.URL+"/v1", func() string { return "sk-test-123" }, false)
+	longCallID := "very_long_provider_tool_call_identifier_exceeding_forty_chars_abcdef123456"
+
+	res, err := oai.GenerateStream(context.Background(), GenerateRequest{
+		Model:           "openai/gpt-5.4",
+		Effort:          "xhigh",
+		MaxOutputTokens: 16384,
+		SystemPrompt:    "You are a coding worker.",
+		Messages: []store.Message{
+			{Role: "user", Parts: []store.MessagePart{{Text: "check repo"}}},
+			{Role: "model", Parts: []store.MessagePart{{FunctionCall: &store.FunctionCall{ID: longCallID, Name: "read", Args: json.RawMessage(`{"path":"a.go"}`)}}}},
+			{Role: "user", Parts: []store.MessagePart{{FunctionResponse: &store.FunctionResponse{ID: longCallID, Name: "read", Response: map[string]any{"output": "package a"}}}}},
+		},
+	}, StreamCallbacks{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.CachedTokens != 100 || res.CostUSD <= 0 {
+		t.Fatalf("expected cached token accounting and positive USD cost, got %+v", res)
+	}
+
+	// Real OpenAI reasoning models MUST use max_completion_tokens (never max_tokens) and developer role!
+	if _, bad := capturedBody["max_tokens"]; bad {
+		t.Fatalf("real OpenAI request must NOT send max_tokens (breaks o1/o3/gpt-5): %+v", capturedBody)
+	}
+	if capturedBody["max_completion_tokens"] != float64(16384) {
+		t.Fatalf("expected max_completion_tokens=16384, got %v", capturedBody["max_completion_tokens"])
+	}
+	if capturedBody["reasoning_effort"] != "xhigh" {
+		t.Fatalf("expected reasoning_effort=xhigh on gpt-5.4, got %v", capturedBody["reasoning_effort"])
+	}
+	msgs, _ := capturedBody["messages"].([]any)
+	firstMsg, _ := msgs[0].(map[string]any)
+	if firstMsg["role"] != "developer" {
+		t.Fatalf("expected role='developer' on OpenAI reasoning model, got %v", firstMsg["role"])
+	}
+	// Verify >40-char tool_call_id was normalized identically (<=40 chars) on both assistant and tool messages
+	asstMsg, _ := msgs[2].(map[string]any)
+	tcs, _ := asstMsg["tool_calls"].([]any)
+	tc0, _ := tcs[0].(map[string]any)
+	toolMsg, _ := msgs[3].(map[string]any)
+	id1, _ := tc0["id"].(string)
+	id2, _ := toolMsg["tool_call_id"].(string)
+	if id1 == "" || id1 != id2 || len(id1) > 40 {
+		t.Fatalf("expected matching <=40-char tool_call_id, got %q vs %q", id1, id2)
+	}
 }

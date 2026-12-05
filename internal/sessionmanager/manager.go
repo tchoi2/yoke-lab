@@ -610,15 +610,53 @@ func (m *Manager) CreateSession(req CreateSessionReq, fromAgentAPI bool) (store.
 		pinned = *req.Pinned
 	}
 
-	model := req.Model
-	if model == "" {
-		model = m.preferredDefaultModel()
-	}
 	catalog := m.CatalogModels()
-	effort := provider.NormalizeEffort(model, req.Effort, catalog)
-	if req.Effort == "" && m.cfg.Effort != "" {
-		effort = provider.NormalizeEffort(model, m.cfg.Effort, catalog)
+	parentModel, parentEffort := "", ""
+	if req.ParentSessionID != "" {
+		m.mu.Lock()
+		pAct, ok := m.actors[req.ParentSessionID]
+		m.mu.Unlock()
+		if ok {
+			if psc, perr := pAct.store.GetSessionConfig(); perr == nil {
+				parentModel = psc.Model
+				parentEffort = psc.Effort
+			}
+		}
+		if parentModel == "" {
+			if pRow, perr := m.daemon.GetSessionIndex(req.ParentSessionID); perr == nil {
+				parentModel = pRow.Model
+				parentEffort = pRow.Effort
+			}
+		}
 	}
+
+	model := strings.TrimSpace(req.Model)
+	if model == "" {
+		if parentModel != "" {
+			model = parentModel // Child sessions inherit parent's model unless specified!
+		} else {
+			model = m.preferredDefaultModel()
+		}
+	} else {
+		model = provider.ResolveModelID(model, catalog)
+		if fromAgentAPI {
+			for _, spec := range catalog {
+				if strings.EqualFold(spec.ID, model) && !spec.Available {
+					return store.SessionMeta{}, fmt.Errorf("cannot create session with model %q: %s API key is not configured yet (add via Web UI 🔑 Add API Keys or `tawl setup`)", model, strings.ToUpper(spec.Provider))
+				}
+			}
+		}
+	}
+
+	rawEffort := strings.TrimSpace(req.Effort)
+	if rawEffort == "" {
+		if req.ParentSessionID != "" && parentEffort != "" && (strings.TrimSpace(req.Model) == "" || model == parentModel) {
+			rawEffort = parentEffort // Inherit parent's effort when matching parent's model
+		} else if strings.TrimSpace(req.Model) == "" && m.cfg.Effort != "" {
+			rawEffort = m.cfg.Effort
+		}
+	}
+	effort := provider.NormalizeEffort(model, rawEffort, catalog)
 
 	scfg := store.DefaultSessionConfig(model)
 	scfg.Effort = effort
@@ -873,7 +911,7 @@ func (m *Manager) UpdateSessionConfig(sessionID string, patch SessionConfigPatch
 	catalog := m.CatalogModels()
 	cur, _ := act.store.GetSessionConfig()
 	if patch.Model != nil && strings.TrimSpace(*patch.Model) != "" {
-		cur.Model = strings.TrimSpace(*patch.Model)
+		cur.Model = provider.ResolveModelID(strings.TrimSpace(*patch.Model), catalog)
 	}
 	if patch.Effort != nil && strings.TrimSpace(*patch.Effort) != "" {
 		cur.Effort = provider.NormalizeEffort(cur.Model, *patch.Effort, catalog)
@@ -1103,7 +1141,17 @@ func (m *Manager) DaemonStore() *store.DaemonStore { return m.daemon }
 
 // --- tools.SessionController Implementation ---
 
-func (m *Manager) CreateWorkerSession(ctx context.Context, parentID, title, cwd, prompt, template, model string, worktree bool) (store.SessionMeta, error) {
+func (m *Manager) AvailableModelsHint() string {
+	var ready []string
+	for _, spec := range m.CatalogModels() {
+		if spec.Available {
+			ready = append(ready, spec.ID)
+		}
+	}
+	return strings.Join(ready, ", ")
+}
+
+func (m *Manager) CreateWorkerSession(ctx context.Context, parentID, title, cwd, prompt, template, model, effort string, worktree bool) (store.SessionMeta, error) {
 	return m.CreateSession(CreateSessionReq{
 		Title:           title,
 		Kind:            store.KindWorker,
@@ -1111,6 +1159,7 @@ func (m *Manager) CreateWorkerSession(ctx context.Context, parentID, title, cwd,
 		Template:        template,
 		Cwd:             cwd,
 		Model:           model,
+		Effort:          effort,
 		Worktree:        worktree,
 		InitialPrompt:   prompt,
 	}, true)
@@ -1132,8 +1181,8 @@ func (m *Manager) ListSessionsSummary(ctx context.Context, includeArchived bool)
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("Sessions (%d):\n", len(rows)))
 	for _, r := range rows {
-		sb.WriteString(fmt.Sprintf("- %s | kind=%s | status=%s | settled=%v | runs=%d | cost=$%.4f | title=%q | branch=%s\n",
-			r.ID, r.Kind, r.ActiveStatus, r.IsSettled, r.TotalRuns, r.TotalCostUSD, r.Title, r.WorktreeBranch))
+		sb.WriteString(fmt.Sprintf("- %s | kind=%s | status=%s | settled=%v | model=%s(%s) | runs=%d | cost=$%.4f | title=%q | branch=%s\n",
+			r.ID, r.Kind, r.ActiveStatus, r.IsSettled, r.Model, r.Effort, r.TotalRuns, r.TotalCostUSD, r.Title, r.WorktreeBranch))
 	}
 	return sb.String(), nil
 }
