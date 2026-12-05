@@ -526,6 +526,35 @@
       color: var(--red);
       border: 1px solid var(--red);
     }
+
+    /* Centered Claude-Style Onboarding / API Keys Modal */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(20, 19, 18, 0.48);
+      backdrop-filter: blur(3px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 100;
+      padding: 20px;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal-card {
+      width: 100%;
+      max-width: 500px;
+      background: var(--card);
+      border: 1px solid var(--border-strong);
+      border-radius: 18px;
+      padding: 22px 24px;
+      box-shadow: 0 18px 48px rgba(0, 0, 0, 0.24);
+    }
+    .key-pill-highlight {
+      border: 1px solid var(--accent) !important;
+      color: var(--accent) !important;
+      background: var(--accent-soft) !important;
+      font-weight: 600 !important;
+    }
   </style>
 </head>
 <body>
@@ -612,6 +641,13 @@
         {{end}}
       </div>
       <div class="top-right">
+        <button type="button"
+                class="icon-btn {{if not .AnyCloudKeySet}}key-pill-highlight{{end}}"
+                id="top-keys-btn"
+                onclick="openKeysModal('')"
+                title="Configure Gemini, Claude, OpenAI, or Local API Keys">
+          🔑 {{if .AnyCloudKeySet}}API Keys{{else}}Add API Keys{{end}}
+        </button>
         {{if .Details}}
           {{if eq .Details.Session.ActiveStatus "paused"}}
             <button class="sm-btn primary" onclick="resumeSession()">▶ Resume</button>
@@ -627,6 +663,22 @@
     {{if .Details}}
       <div class="messages-scroll" id="messages-pane">
         <div class="messages-col" id="messages-col">
+          {{if not .AnyCloudKeySet}}
+            <div id="onboard-callout" style="background:var(--card);border:1px solid var(--border-strong);border-radius:14px;padding:12px 16px;display:flex;justify-content:space-between;align-items:center;gap:12px;box-shadow:var(--shadow);">
+              <div style="font-size:13px;line-height:1.45;">
+                {{if .AnyProviderReady}}
+                  <strong>Local GPU ready</strong> &bull; Connect <strong>Gemini</strong>, <strong>Claude</strong>, or <strong>OpenAI</strong> anytime to unlock cloud models like <em>Gemini Neon 4</em>.
+                {{else}}
+                  <strong style="color:var(--accent);">Welcome to TAWL!</strong> Connect a Gemini, Claude, or OpenAI API key to send your first message.
+                {{end}}
+              </div>
+              <div style="display:flex;gap:6px;flex-shrink:0;">
+                <button type="button" class="steer-btn" onclick="openKeysModal('gemini')">🔑 Set up API Key</button>
+                <button type="button" class="icon-btn" onclick="dismissOnboardCallout()" title="Dismiss">&times;</button>
+              </div>
+            </div>
+          {{end}}
+
           {{if and (eq (len .Details.Messages) 0) (eq (len .Details.Inbox.Queued) 0)}}
             <div style="text-align:center;padding:56px 20px;color:var(--muted);">
               <div style="font-family:Georgia,serif;font-size:26px;color:var(--text);margin-bottom:8px;">
@@ -1018,7 +1070,135 @@
   </aside>
   {{end}}
 
+  <!-- FIRST-TIME / ON-DEMAND PROVIDER & API KEYS SETUP MODAL -->
+  <div class="modal-backdrop {{if not .AnyProviderReady}}open{{end}}" id="keys-modal" onclick="if(event.target===this)closeKeysModal()">
+    <div class="modal-card">
+      <div style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:6px;">
+        <div>
+          <div style="font-family:Georgia,serif;font-size:21px;font-weight:600;">Connect Model Providers</div>
+          <div style="font-size:12.5px;color:var(--muted);margin-top:2px;">
+            Keys are verified (0 tokens) and saved locally with <code>0600</code> permissions in <code>~/.config/tawl/env</code>.
+          </div>
+        </div>
+        <button type="button" class="icon-btn" onclick="closeKeysModal()" style="font-size:16px;">&times;</button>
+      </div>
+
+      <div id="keys-modal-hint" style="display:none;margin:10px 0;padding:9px 12px;border-radius:10px;background:var(--accent-soft);color:var(--accent);font-size:12.5px;font-weight:500;"></div>
+
+      <div style="display:flex;flex-direction:column;gap:12px;margin-top:14px;">
+        <div>
+          <div style="display:flex;justify-content:space-between;font-size:12px;font-weight:600;margin-bottom:4px;">
+            <span>Google Gemini (Gemini Neon 4, Hydrogen 4, 3.8 Flash)</span>
+            <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener" style="color:var(--accent);text-decoration:none;font-weight:500;">Get key &nearr;</a>
+          </div>
+          <input type="password" id="modal-key-gemini" class="field-input" placeholder="Paste GEMINI_API_KEY (AIza...)" autocomplete="off" />
+        </div>
+
+        <div>
+          <div style="display:flex;justify-content:space-between;font-size:12px;font-weight:600;margin-bottom:4px;">
+            <span>Anthropic Claude (Opus 4.6, Sonnet 4.6)</span>
+            <a href="https://console.anthropic.com/settings/keys" target="_blank" rel="noopener" style="color:var(--accent);text-decoration:none;font-weight:500;">Get key &nearr;</a>
+          </div>
+          <input type="password" id="modal-key-anthropic" class="field-input" placeholder="Paste ANTHROPIC_API_KEY (sk-ant-...)" autocomplete="off" />
+        </div>
+
+        <div>
+          <div style="display:flex;justify-content:space-between;font-size:12px;font-weight:600;margin-bottom:4px;">
+            <span>OpenAI (o3, GPT-4.1)</span>
+            <a href="https://platform.openai.com/api-keys" target="_blank" rel="noopener" style="color:var(--accent);text-decoration:none;font-weight:500;">Get key &nearr;</a>
+          </div>
+          <input type="password" id="modal-key-openai" class="field-input" placeholder="Paste OPENAI_API_KEY (sk-...)" autocomplete="off" />
+        </div>
+      </div>
+
+      <div id="keys-modal-feedback" style="display:none;margin-top:12px;padding:9px 12px;border-radius:9px;font-size:12.5px;"></div>
+
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:16px;">
+        <button type="button" class="sm-btn" onclick="closeKeysModal()">Cancel</button>
+        <button type="button" class="send-btn" id="modal-save-keys-btn" onclick="saveModalProviderKeys()">Save &amp; Verify</button>
+      </div>
+    </div>
+  </div>
+
   <script>
+    function openKeysModal(focusProvider, customHint) {
+      const modal = document.getElementById('keys-modal');
+      if (!modal) return;
+      modal.classList.add('open');
+      const hint = document.getElementById('keys-modal-hint');
+      if (hint) {
+        if (customHint) {
+          hint.textContent = customHint;
+          hint.style.display = 'block';
+        } else {
+          hint.style.display = 'none';
+        }
+      }
+      const fb = document.getElementById('keys-modal-feedback');
+      if (fb) fb.style.display = 'none';
+      const targetInput = document.getElementById('modal-key-' + (focusProvider || 'gemini')) || document.getElementById('modal-key-gemini');
+      setTimeout(() => targetInput?.focus(), 40);
+    }
+    function closeKeysModal() {
+      document.getElementById('keys-modal')?.classList.remove('open');
+    }
+    function dismissOnboardCallout() {
+      localStorage.setItem('tawl_hide_onboard', '1');
+      document.getElementById('onboard-callout')?.remove();
+    }
+    if (localStorage.getItem('tawl_hide_onboard') === '1' && {{.AnyProviderReady}}) {
+      document.getElementById('onboard-callout')?.remove();
+    }
+    async function saveModalProviderKeys() {
+      const btn = document.getElementById('modal-save-keys-btn');
+      const fb = document.getElementById('keys-modal-feedback');
+      const payload = {
+        gemini_api_key: document.getElementById('modal-key-gemini')?.value.trim() || '',
+        anthropic_api_key: document.getElementById('modal-key-anthropic')?.value.trim() || '',
+        openai_api_key: document.getElementById('modal-key-openai')?.value.trim() || '',
+      };
+      if (!payload.gemini_api_key && !payload.anthropic_api_key && !payload.openai_api_key) {
+        fb.style.display = 'block';
+        fb.style.background = 'var(--amber-soft)';
+        fb.style.color = 'var(--amber)';
+        fb.textContent = 'Paste at least one API key above to save.';
+        return;
+      }
+      btn.disabled = true;
+      btn.textContent = 'Verifying...';
+      const r = await fetch('/v1/providers/keys', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(payload)
+      });
+      btn.disabled = false;
+      btn.textContent = 'Save & Verify';
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        fb.style.display = 'block';
+        fb.style.background = 'var(--red-soft)';
+        fb.style.color = 'var(--red)';
+        fb.textContent = '✗ ' + (data.error || 'Verification failed');
+        return;
+      }
+      fb.style.display = 'block';
+      fb.style.background = 'var(--green-soft)';
+      fb.style.color = 'var(--green)';
+      fb.textContent = '✓ Verified & saved (' + ((data.verified || []).join(', ') || 'ok') + ')!';
+
+      // Refresh composer model catalog in-place without losing any draft text in composer!
+      if (Array.isArray(data.models) && window.refreshComposerModelsInPlace) {
+        window.refreshComposerModelsInPlace(data.models);
+      }
+      const topBtn = document.getElementById('top-keys-btn');
+      if (topBtn) {
+        topBtn.classList.remove('key-pill-highlight');
+        topBtn.textContent = '🔑 API Keys';
+      }
+      document.getElementById('onboard-callout')?.remove();
+      setTimeout(() => closeKeysModal(), 650);
+    }
+
     function syncThemeBtn() {
       const cur = document.documentElement.getAttribute('data-theme') || 'light';
       const btn = document.getElementById('theme-btn');
@@ -1053,7 +1233,7 @@
   {{if .Details}}
   <script>
     const SESSION_ID = {{json .Details.Session.ID}};
-    const MODELS_CATALOG = {{json .Models}};
+    let MODELS_CATALOG = {{json .Models}};
     let currentEffort = {{json .Details.Config.Effort}};
     window.tawlSessionRunning = {{eq .Details.Session.ActiveStatus "running"}};
 
@@ -1061,10 +1241,26 @@
       return n >= 1000 ? Math.round(n / 1000) + 'k' : String(n);
     }
 
+    window.refreshComposerModelsInPlace = function(newModels) {
+      MODELS_CATALOG = newModels;
+      const sel = document.getElementById('composer-model');
+      if (!sel) return;
+      const curVal = sel.value;
+      sel.innerHTML = '';
+      for (const m of MODELS_CATALOG) {
+        const opt = document.createElement('option');
+        opt.value = m.id;
+        opt.textContent = m.label + ' (' + fmtK(m.context_window) + ')' + (m.available ? '' : ' · key needed');
+        if (m.id === curVal) opt.selected = true;
+        sel.appendChild(opt);
+      }
+      populateEfforts(true);
+    };
+
     function selectedModelSpec() {
       const sel = document.getElementById('composer-model');
       const id = sel ? sel.value : '';
-      return MODELS_CATALOG.find(m => m.id === id) || { id, context_window: 1048576, efforts: ['low','medium','high','xhigh'], default_effort: 'high' };
+      return MODELS_CATALOG.find(m => m.id === id) || { id, provider: 'gemini', available: true, context_window: 1048576, efforts: ['low','medium','high','xhigh'], default_effort: 'high' };
     }
 
     function populateEfforts(keepCurrent) {
@@ -1088,6 +1284,7 @@
 
     async function onModelOrEffortChange(modelChanged) {
       if (modelChanged) populateEfforts(true);
+      const spec = selectedModelSpec();
       const mdl = document.getElementById('composer-model').value;
       const eff = document.getElementById('composer-effort').value;
       currentEffort = eff;
@@ -1096,6 +1293,10 @@
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({ model: mdl, effort: eff })
       });
+      // If user just selected an unconfigured cloud model (e.g. Gemini Neon 4), immediately prompt for that provider's API key!
+      if (modelChanged && spec && spec.available === false) {
+        openKeysModal(spec.provider, spec.label + ' requires a ' + spec.provider.toUpperCase() + ' API key — paste it below to verify and unlock immediately.');
+      }
     }
 
     function recalcEffectiveCompact() {
@@ -1161,6 +1362,11 @@
       ev.preventDefault();
       const content = inputEl.value.trim();
       if (!content) return false;
+      const spec = selectedModelSpec();
+      if (spec && spec.available === false) {
+        openKeysModal(spec.provider, 'Add your ' + spec.provider.toUpperCase() + ' API key first to send with ' + spec.label + ' (your message draft is preserved!).');
+        return false;
+      }
       const mdl = document.getElementById('composer-model').value;
       const eff = document.getElementById('composer-effort').value;
       const wasRunning = window.tawlSessionRunning;

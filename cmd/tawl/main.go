@@ -53,9 +53,50 @@ func run(args []string) error {
 			return cmdModels()
 		case "providers":
 			return cmdProviders()
+		case "setup", "keys", "auth":
+			return cmdSetup(args[1:])
 		}
 	}
 	return cmdDirectOrREPL(args)
+}
+
+func cmdSetup(args []string) error {
+	cfg, err := config.Load("")
+	if err != nil {
+		return err
+	}
+	ctx := context.Background()
+	if _, err := install.EnsureDaemonRunning(ctx, cfg); err != nil {
+		return err
+	}
+	cli := api.NewClient(cfg.SocketPath)
+
+	// Support non-interactive `tawl setup gemini <KEY>` / `tawl keys set gemini <KEY>` as well as interactive wizard!
+	if len(args) > 0 && args[0] == "set" {
+		args = args[1:]
+	}
+	if len(args) == 2 {
+		req := api.SaveProviderKeysRequest{}
+		switch strings.ToLower(args[0]) {
+		case "gemini", "google":
+			req.GeminiAPIKey = args[1]
+		case "anthropic", "claude":
+			req.AnthropicAPIKey = args[1]
+		case "openai":
+			req.OpenAIAPIKey = args[1]
+		case "local":
+			req.LocalAPIKey = args[1]
+		default:
+			return fmt.Errorf("unknown provider %q (expected gemini, anthropic, openai, or local)", args[0])
+		}
+		resp, err := cli.SaveProviderKeys(ctx, req)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("✓ Verified & saved (%s) to %s (0600)\n", strings.Join(resp.Verified, ", "), config.DefaultEnvPath())
+		return nil
+	}
+	return tui.RunSetupWizard(ctx, cli, os.Stdin, os.Stdout)
 }
 
 func cmdModels() error {

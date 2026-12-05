@@ -17,6 +17,7 @@ import (
 	"golang.org/x/term"
 
 	"github.com/tchoi2/tawl/internal/api"
+	"github.com/tchoi2/tawl/internal/config"
 	"github.com/tchoi2/tawl/internal/engine"
 	"github.com/tchoi2/tawl/internal/sessionmanager"
 	"github.com/tchoi2/tawl/internal/store"
@@ -337,6 +338,81 @@ func RunLocalREPL(ctx context.Context, eng *engine.Engine, st *store.SessionStor
 	}
 }
 
+// RunSetupWizard walks a user through connecting Google Gemini, Anthropic Claude, or OpenAI API keys,
+// verifying each key (0 tokens) and saving to ~/.config/tawl/env (0600).
+func RunSetupWizard(ctx context.Context, cli *api.Client, in io.Reader, out io.Writer) error {
+	if in == nil {
+		in = os.Stdin
+	}
+	if out == nil {
+		out = os.Stdout
+	}
+	isTTY := false
+	var ttyFd int
+	if f, ok := in.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
+		isTTY = true
+		ttyFd = int(f.Fd())
+	}
+	var lineReader *bufio.Reader
+	if !isTTY {
+		lineReader = bufio.NewReader(in)
+	}
+
+	readSecret := func(prompt string) string {
+		_, _ = fmt.Fprint(out, prompt)
+		if isTTY {
+			b, err := term.ReadPassword(ttyFd)
+			_, _ = fmt.Fprintln(out)
+			if err != nil {
+				return ""
+			}
+			return strings.TrimSpace(string(b))
+		}
+		ln, _ := lineReader.ReadString('\n')
+		return strings.TrimSpace(ln)
+	}
+
+	_, _ = fmt.Fprintf(out, "\n%s🔑 TAWL Provider & API Key Setup%s\n", ansiBold, ansiReset)
+	_, _ = fmt.Fprintf(out, "%sKeys are verified (0 tokens) and saved locally with 0600 permissions in %s%s\n\n", ansiDim, config.DefaultEnvPath(), ansiReset)
+
+	if provs, err := cli.ListProviders(ctx); err == nil {
+		for _, p := range provs {
+			badge := ansiYellow + "○ no key" + ansiReset
+			if p.Configured {
+				badge = ansiGreen + "● ready " + ansiReset
+			}
+			detail := p.BaseURL
+			if p.Detail != "" {
+				detail = p.Detail
+			}
+			_, _ = fmt.Fprintf(out, "  %s  %-11s %s%s%s\n", badge, p.Name, ansiDim, detail, ansiReset)
+		}
+		_, _ = fmt.Fprintln(out)
+	}
+
+	gem := readSecret("  Google Gemini API Key (aistudio.google.com/apikey) [Enter to skip]: ")
+	ant := readSecret("  Anthropic Claude API Key (console.anthropic.com)   [Enter to skip]: ")
+	oai := readSecret("  OpenAI API Key (platform.openai.com/api-keys)      [Enter to skip]: ")
+
+	if gem == "" && ant == "" && oai == "" {
+		_, _ = fmt.Fprintf(out, "%s(No keys entered — skipped)%s\n\n", ansiDim, ansiReset)
+		return nil
+	}
+
+	_, _ = fmt.Fprintf(out, "%sVerifying with provider(s)...%s ", ansiDim, ansiReset)
+	resp, err := cli.SaveProviderKeys(ctx, api.SaveProviderKeysRequest{
+		GeminiAPIKey:    gem,
+		AnthropicAPIKey: ant,
+		OpenAIAPIKey:    oai,
+	})
+	if err != nil {
+		_, _ = fmt.Fprintf(out, "\n%s✗ %v%s\n\n", ansiRed, err, ansiReset)
+		return err
+	}
+	_, _ = fmt.Fprintf(out, "%s✓ Verified & saved (%s)!%s\n\n", ansiGreen, strings.Join(resp.Verified, ", "), ansiReset)
+	return nil
+}
+
 type SyncedTUIOptions struct {
 	SessionID string
 	Cwd       string
@@ -489,7 +565,29 @@ func RunSyncedTUI(ctx context.Context, cli *api.Client, opts SyncedTUIOptions) e
 	if opts.SockPath != "" {
 		_, _ = fmt.Fprintf(out, "   %sSocket :%s %s\n", ansiDim, ansiReset, opts.SockPath)
 	}
-	_, _ = fmt.Fprintf(out, "   %sCommands: /sessions, /switch <id|#>, /new [title], /worktree [title], /bot, /steer <msg>, /park <msg>, /cancel, /compact, /web, /exit%s\n\n", ansiDim, ansiReset)
+	_, _ = fmt.Fprintf(out, "   %sCommands: /keys, /model, /sessions, /switch <id|#>, /new [title], /worktree, /steer, /park, /details, /exit%s\n", ansiDim, ansiReset)
+
+	// First-time onboarding: if 0 providers are ready on an interactive TTY, launch setup wizard automatically!
+	// If local GPU is ready but cloud keys aren't set yet, show a friendly 1-line setup hint.
+	if provs, perr := cli.ListProviders(ctx); perr == nil {
+		anyReady, anyCloud := false, false
+		for _, p := range provs {
+			if p.Configured {
+				anyReady = true
+				if p.Name != "local" {
+					anyCloud = true
+				}
+			}
+		}
+		if f, ok := in.(*os.File); ok && term.IsTerminal(int(f.Fd())) && !anyReady {
+			_, _ = fmt.Fprintf(out, "\n%sWelcome to TAWL! No model provider is configured yet — let's connect one:%s\n", ansiYellow, ansiReset)
+			_ = RunSetupWizard(ctx, cli, in, out)
+		} else if !anyCloud {
+			_, _ = fmt.Fprintf(out, "   %s🔑 Tip :%s Type %s/keys%s (or run %stawl setup%s, or click %s🔑 Add API Keys%s in Web UI) to add Gemini/Claude/OpenAI keys.\n",
+				ansiDim, ansiReset, ansiBold, ansiReset, ansiBold, ansiReset, ansiBold, ansiReset)
+		}
+	}
+	_, _ = fmt.Fprintln(out)
 
 	sessions, err := cli.ListSessions(ctx, false)
 	if err != nil {
@@ -667,7 +765,35 @@ func RunSyncedTUI(ctx context.Context, cli *api.Client, opts SyncedTUIOptions) e
 			return nil
 
 		case line == "/help":
-			_, _ = fmt.Fprintf(out, "%sCommands:\n  /sessions (/ls)         List Pinned, Needs Attention, Running & Recent sessions\n  /switch <id|#> (/s)     Switch active session by ID or [number]\n  /new [title]            Create new session synced with Web UI\n  /worktree [title]       Create git-worktree isolated session\n  /bot                    Switch to Chief-of-Staff (cos) bot\n  /model <id> [effort]    Change model & effort (e.g. /model gemini-4-neon xhigh)\n  /effort <lvl>           Change effort (minimal|low|medium|high|xhigh)\n  /details (/inbox)       Show session Usage, Inbox, Limits & Effective Compaction\n  /rename <title>         Rename current session\n  /pin | /unpin | /unread Pin, unpin, or mark session unread\n  /resume                 Resume a paused session\n  /steer [msg]            Promote queued message to steer (or send mid-turn steer)\n  /park <msg>             Park 0-token note for next run\n  /cancel                 Stop active run / settle paused session\n  /compact                Run 2-stage MEMORY.md flush + compaction\n  /archive                Archive current settled session\n  /web                    Print Web UI URL for current session\n  /status                 Show daemon semaphores & daily spend\n  /exit                   Close TUI (daemon & Web UI stay running)%s\n\n", ansiDim, ansiReset)
+			_, _ = fmt.Fprintf(out, "%sCommands:\n  /keys [prov key]        Interactive API key setup wizard (or `/keys gemini AIza...`)\n  /sessions (/ls)         List Pinned, Needs Attention, Running & Recent sessions\n  /switch <id|#> (/s)     Switch active session by ID or [number]\n  /new [title]            Create new session synced with Web UI\n  /worktree [title]       Create git-worktree isolated session\n  /bot                    Switch to Chief-of-Staff (cos) bot\n  /model <id> [effort]    Change model & effort (e.g. /model gemini-4-neon xhigh)\n  /effort <lvl>           Change effort (minimal|low|medium|high|xhigh)\n  /details (/inbox)       Show session Usage, Inbox, Limits & Effective Compaction\n  /rename <title>         Rename current session\n  /pin | /unpin | /unread Pin, unpin, or mark session unread\n  /resume                 Resume a paused session\n  /steer [msg]            Promote queued message to steer (or send mid-turn steer)\n  /park <msg>             Park 0-token note for next run\n  /cancel                 Stop active run / settle paused session\n  /compact                Run 2-stage MEMORY.md flush + compaction\n  /archive                Archive current settled session\n  /web                    Print Web UI URL for current session\n  /status                 Show daemon semaphores & daily spend\n  /exit                   Close TUI (daemon & Web UI stay running)%s\n\n", ansiDim, ansiReset)
+			continue
+
+		case line == "/keys" || line == "/setup" || line == "/auth":
+			_ = RunSetupWizard(ctx, cli, in, out)
+			continue
+
+		case strings.HasPrefix(line, "/keys "):
+			parts := strings.Fields(strings.TrimPrefix(line, "/keys "))
+			if len(parts) == 2 {
+				req := api.SaveProviderKeysRequest{}
+				switch strings.ToLower(parts[0]) {
+				case "gemini", "google":
+					req.GeminiAPIKey = parts[1]
+				case "anthropic", "claude":
+					req.AnthropicAPIKey = parts[1]
+				case "openai":
+					req.OpenAIAPIKey = parts[1]
+				case "local":
+					req.LocalAPIKey = parts[1]
+				}
+				if resp, serr := cli.SaveProviderKeys(ctx, req); serr != nil {
+					vp.PrintCommittedLine(fmt.Sprintf("%s✗ %v%s", ansiRed, serr, ansiReset))
+				} else {
+					vp.PrintCommittedLine(fmt.Sprintf("%s✓ Verified & saved (%s)!%s", ansiGreen, strings.Join(resp.Verified, ", "), ansiReset))
+				}
+			} else {
+				vp.PrintCommittedLine("Usage: /keys  (interactive wizard) OR /keys <gemini|anthropic|openai> <API_KEY>")
+			}
 			continue
 
 		case line == "/sessions" || line == "/ls":

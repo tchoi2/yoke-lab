@@ -191,15 +191,18 @@ func (s *Server) hostAndAuthGuard(next http.Handler) http.Handler {
 }
 
 type indexViewData struct {
-	Status       sessionmanager.ManagerStatus
-	Sessions     []store.SessionIndexRow
-	Groups       store.SidebarGroups
-	ArchivedList []store.SessionIndexRow
-	ShowArchived bool
-	ActiveID     string
-	Details      *sessionmanager.FullSessionDetails
-	Models       []provider.ModelSpec
-	DefaultCwd   string
+	Status           sessionmanager.ManagerStatus
+	Sessions         []store.SessionIndexRow
+	Groups           store.SidebarGroups
+	ArchivedList     []store.SessionIndexRow
+	ShowArchived     bool
+	ActiveID         string
+	Details          *sessionmanager.FullSessionDetails
+	Models           []provider.ModelSpec
+	Providers        []provider.ProviderStatus
+	AnyProviderReady bool
+	AnyCloudKeySet   bool
+	DefaultCwd       string
 }
 
 func splitArchived(rows []store.SessionIndexRow) (active []store.SessionIndexRow, archived []store.SessionIndexRow) {
@@ -245,15 +248,28 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cwd, _ := os.Getwd()
+	provs := s.mgr.ProviderStatuses()
+	anyReady, anyCloud := false, false
+	for _, p := range provs {
+		if p.Configured {
+			anyReady = true
+			if p.Name != "local" {
+				anyCloud = true
+			}
+		}
+	}
 	data := indexViewData{
-		Status:       s.mgr.Status(),
-		Sessions:     activeList,
-		Groups:       groups,
-		ArchivedList: archivedList,
-		ShowArchived: showArch,
-		ActiveID:     activeID,
-		Models:       s.mgr.CatalogModels(),
-		DefaultCwd:   cwd,
+		Status:           s.mgr.Status(),
+		Sessions:         activeList,
+		Groups:           groups,
+		ArchivedList:     archivedList,
+		ShowArchived:     showArch,
+		ActiveID:         activeID,
+		Models:           s.mgr.CatalogModels(),
+		Providers:        provs,
+		AnyProviderReady: anyReady,
+		AnyCloudKeySet:   anyCloud,
+		DefaultCwd:       cwd,
 	}
 	if activeID != "" {
 		if det, err := s.mgr.InspectSessionFull(activeID, 150); err == nil {

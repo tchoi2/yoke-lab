@@ -113,35 +113,70 @@ func (s *Server) handleProviders(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.mgr.ProviderStatuses())
 }
 
+type SaveProviderKeysRequest struct {
+	GeminiAPIKey    string `json:"gemini_api_key,omitempty"`
+	AnthropicAPIKey string `json:"anthropic_api_key,omitempty"`
+	OpenAIAPIKey    string `json:"openai_api_key,omitempty"`
+	LocalAPIKey     string `json:"local_api_key,omitempty"`
+	SkipVerify      bool   `json:"skip_verify,omitempty"`
+}
+
+type SaveProviderKeysResponse struct {
+	Providers []provider.ProviderStatus `json:"providers"`
+	Models    []provider.ModelSpec      `json:"models"`
+	Verified  []string                  `json:"verified,omitempty"`
+}
+
 func (s *Server) handleSaveProviderKeys(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		GeminiAPIKey    string `json:"gemini_api_key"`
-		AnthropicAPIKey string `json:"anthropic_api_key"`
-		OpenAIAPIKey    string `json:"openai_api_key"`
-		LocalAPIKey     string `json:"local_api_key"`
-	}
+	var req SaveProviderKeysRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	cfg, _ := config.Load("")
 	updates := map[string]string{}
-	if req.GeminiAPIKey != "" {
-		updates["GEMINI_API_KEY"] = req.GeminiAPIKey
+	var verified []string
+
+	checkAndQueue := func(envKey, kind, base, val string) error {
+		val = strings.TrimSpace(val)
+		if val == "" {
+			return nil
+		}
+		if !req.SkipVerify && val != "__CLEAR__" {
+			if err := provider.VerifyAPIKey(r.Context(), kind, base, val); err != nil {
+				return err
+			}
+			verified = append(verified, kind)
+		}
+		updates[envKey] = val
+		return nil
 	}
-	if req.AnthropicAPIKey != "" {
-		updates["ANTHROPIC_API_KEY"] = req.AnthropicAPIKey
+
+	if err := checkAndQueue("GEMINI_API_KEY", "gemini", cfg.GeminiBase, req.GeminiAPIKey); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
 	}
-	if req.OpenAIAPIKey != "" {
-		updates["OPENAI_API_KEY"] = req.OpenAIAPIKey
+	if err := checkAndQueue("ANTHROPIC_API_KEY", "anthropic", cfg.AnthropicBase, req.AnthropicAPIKey); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
 	}
-	if req.LocalAPIKey != "" {
-		updates["LOCAL_API_KEY"] = req.LocalAPIKey
+	if err := checkAndQueue("OPENAI_API_KEY", "openai", cfg.OpenAIBase, req.OpenAIAPIKey); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
 	}
+	if strings.TrimSpace(req.LocalAPIKey) != "" {
+		updates["LOCAL_API_KEY"] = strings.TrimSpace(req.LocalAPIKey)
+	}
+
 	if err := config.SaveEnvSecrets(updates); err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, s.mgr.ProviderStatuses())
+	writeJSON(w, http.StatusOK, SaveProviderKeysResponse{
+		Providers: s.mgr.ProviderStatuses(),
+		Models:    s.mgr.CatalogModels(),
+		Verified:  verified,
+	})
 }
 
 func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
@@ -499,6 +534,12 @@ func (c *Client) ListModels(ctx context.Context) ([]provider.ModelSpec, error) {
 func (c *Client) ListProviders(ctx context.Context) ([]provider.ProviderStatus, error) {
 	var out []provider.ProviderStatus
 	err := c.doJSON(ctx, http.MethodGet, "/v1/providers", nil, &out)
+	return out, err
+}
+
+func (c *Client) SaveProviderKeys(ctx context.Context, req SaveProviderKeysRequest) (SaveProviderKeysResponse, error) {
+	var out SaveProviderKeysResponse
+	err := c.doJSON(ctx, http.MethodPost, "/v1/providers/keys", req, &out)
 	return out, err
 }
 

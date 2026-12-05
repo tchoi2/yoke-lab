@@ -2,12 +2,74 @@ package provider
 
 import (
 	"context"
+	"fmt"
+	"io"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/tchoi2/tawl/internal/config"
 )
+
+// VerifyAPIKey performs a fast 0-token GET /models check to confirm an API key is valid before saving.
+func VerifyAPIKey(ctx context.Context, kind, baseURL, apiKey string) error {
+	apiKey = strings.TrimSpace(apiKey)
+	if apiKey == "" || apiKey == "__CLEAR__" {
+		return nil
+	}
+	vCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	var urlStr string
+	var req *http.Request
+	var err error
+
+	switch strings.ToLower(kind) {
+	case "gemini":
+		if baseURL == "" {
+			baseURL = "https://generativelanguage.googleapis.com/v1beta"
+		}
+		urlStr = strings.TrimRight(baseURL, "/") + "/models?pageSize=1"
+		req, err = http.NewRequestWithContext(vCtx, http.MethodGet, urlStr, nil)
+		if err == nil {
+			req.Header.Set("x-goog-api-key", apiKey)
+		}
+	case "anthropic":
+		if baseURL == "" {
+			baseURL = "https://api.anthropic.com"
+		}
+		urlStr = strings.TrimRight(baseURL, "/") + "/v1/models?limit=1"
+		req, err = http.NewRequestWithContext(vCtx, http.MethodGet, urlStr, nil)
+		if err == nil {
+			req.Header.Set("x-api-key", apiKey)
+			req.Header.Set("anthropic-version", "2023-06-01")
+		}
+	default:
+		if baseURL == "" {
+			baseURL = "https://api.openai.com/v1"
+		}
+		urlStr = strings.TrimRight(baseURL, "/") + "/models"
+		req, err = http.NewRequestWithContext(vCtx, http.MethodGet, urlStr, nil)
+		if err == nil {
+			req.Header.Set("Authorization", "Bearer "+apiKey)
+		}
+	}
+	if err != nil {
+		return err
+	}
+
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	if err != nil {
+		return fmt.Errorf("network check failed (%s): %w", kind, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusBadRequest {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("%s rejected API key (HTTP %d): %s", kind, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return nil
+}
 
 // RouterProvider dispatches model calls across Gemini, Local AI Lab (llama-swap / vLLM),
 // Anthropic Claude, OpenAI, and any custom [[providers]] / [[models]] configured in config.toml.
