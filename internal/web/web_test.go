@@ -183,5 +183,21 @@ func TestAPISocketAndWebSecurityGuards(t *testing.T) {
 	if err != nil || csrfResp.StatusCode != http.StatusForbidden {
 		t.Fatalf("expected 403 on cross-site CSRF POST, got %v", csrfResp.StatusCode)
 	}
-	_ = csrfResp.Body.Close()
+	if csrfResp != nil {
+		_ = csrfResp.Body.Close()
+	}
+
+	// Verify multi-step thinking/read/bash/session_create turns condense into a single ActivitySummary line!
+	sum, hasErr, spawned := summarizeTurnActivity(
+		[]ThoughtView{{Preview: "t1"}, {Preview: "t2"}},
+		[]ToolCallView{
+			{Name: "read"},
+			{Name: "read"},
+			{Name: "bash"},
+			{Name: "session_create", Output: `Created worker session "pulse-worker-1" (cwd=/tmp)`},
+		},
+	)
+	if hasErr || sum != "1 worker · 1 command · 2 reads · 2 thoughts" || len(spawned) != 1 || spawned[0] != "pulse-worker-1" {
+		t.Fatalf("unexpected condensed turn summary: sum=%q err=%v spawned=%v", sum, hasErr, spawned)
+	}
 }

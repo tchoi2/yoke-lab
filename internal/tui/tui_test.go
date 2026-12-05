@@ -200,7 +200,7 @@ func TestSplitScreenVimBindingsAndWebUIMirrorLayout(t *testing.T) {
 		},
 	}, true)
 
-	// 1. Render split-pane layout (Sidebar + Main Chat) and verify Web-UI-mirroring components
+	// 1. Render split-pane layout (Sidebar + Main Chat) and verify condensed 1-line activity summary by default!
 	frame := app.Render(120, 32)
 	for _, want := range []string{
 		"PINNED (1)",
@@ -210,7 +210,7 @@ func TestSplitScreenVimBindingsAndWebUIMirrorLayout(t *testing.T) {
 		"[+n Session]",
 		"[+B Bot]",
 		"Fetch my HSA overview",
-		"ls -la ~/data",
+		"Worked · 1 command · 1 thought",
 		"$1,983.98",
 		"[m Model: gemini-4-neon 1049k]",
 		"[e Effort: high]",
@@ -220,6 +220,15 @@ func TestSplitScreenVimBindingsAndWebUIMirrorLayout(t *testing.T) {
 			t.Fatalf("expected split-pane TUI frame to contain %q, got:\n%s", want, frame)
 		}
 	}
+	if strings.Contains(frame, "ls -la ~/data") {
+		t.Fatalf("expected raw bash args to be condensed by default until 'z' is pressed")
+	}
+	app.HandleKey(KeyEvent{Kind: KeyRune, Rune: 'z'})
+	expandedFrame := app.Render(120, 32)
+	if !strings.Contains(expandedFrame, "ls -la ~/data") {
+		t.Fatalf("expected 'z' to expand tool call details, got:\n%s", expandedFrame)
+	}
+	app.HandleKey(KeyEvent{Kind: KeyRune, Rune: 'z'})
 
 	// 2. Press 'd' to toggle Right Session Details Drawer (3-pane Web UI mirror!)
 	app.HandleKey(KeyEvent{Kind: KeyRune, Rune: 'd'})

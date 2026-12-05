@@ -371,13 +371,47 @@
       align-items: center;
       gap: 6px;
     }
-    details.tool-pill {
-      margin: 5px 0;
+    details.activity-group {
+      margin: 2px 0 8px 0;
+      border-radius: 9px;
+      border: 1px solid transparent;
+    }
+    details.activity-group[open] {
       background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 6px 11px;
+      border-color: var(--border);
+      padding: 4px 10px 8px 10px;
+    }
+    details.activity-group > summary.activity-summary {
+      cursor: pointer;
+      list-style: none;
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 7px;
       font-size: 12.5px;
+      color: var(--muted);
+      padding: 4px 8px;
+      margin-left: -6px;
+      border-radius: 7px;
+      user-select: none;
+    }
+    details.activity-group > summary.activity-summary::-webkit-details-marker { display: none; }
+    details.activity-group > summary.activity-summary:hover { background: var(--hover); color: var(--text); }
+    .activity-chevron { font-size: 11px; transition: transform 0.14s ease; display: inline-block; }
+    details.activity-group[open] > summary.activity-summary .activity-chevron { transform: rotate(90deg); }
+    .activity-items {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      margin-top: 5px;
+    }
+    details.tool-pill {
+      margin: 2px 0;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 5px 10px;
+      font-size: 12px;
       color: var(--muted);
     }
     details.tool-pill summary {
@@ -818,30 +852,44 @@
               </div>
             {{else}}
               <div class="msg-model">
-                {{range .Thoughts}}
-                  <details class="tool-pill">
-                    <summary>
-                      <span>💭</span>
-                      <span style="font-weight:600;">Thinking</span>
-                      {{if .Preview}}<span class="tool-sum-arg">— {{.Preview}}</span>{{end}}
+                {{if or .Thoughts .Tools}}
+                  <details class="activity-group">
+                    <summary class="activity-summary">
+                      <span class="activity-chevron">▸</span>
+                      <span>Worked &bull; {{.ActivitySummary}}</span>
+                      {{if .HasErrors}}<span class="badge red">error</span>{{end}}
+                      {{range .SpawnedWorkers}}
+                        <a href="/?session={{.}}" class="badge green" style="text-decoration:none;" onclick="event.stopPropagation()">↗ {{.}}</a>
+                      {{end}}
                     </summary>
-                    <div class="tool-io-box">{{.Text}}</div>
-                  </details>
-                {{end}}
-                {{range .Tools}}
-                  <details class="tool-pill" data-call-id="{{.ID}}">
-                    <summary>
-                      <span style="color:{{if .IsError}}var(--red){{else if .HasOutput}}var(--green){{else}}var(--accent){{end}};font-weight:700;">
-                        {{if .IsError}}✗{{else if .HasOutput}}✓{{else}}⏳{{end}}
-                      </span>
-                      <span>{{.Icon}} <strong>{{.Name}}</strong></span>
-                      {{if .Summary}}<span class="tool-sum-arg">{{.Summary}}</span>{{end}}
-                    </summary>
-                    <div class="tool-io-box"><strong>Input:</strong>
+                    <div class="activity-items">
+                      {{range .Thoughts}}
+                        <details class="tool-pill">
+                          <summary>
+                            <span>💭</span>
+                            <span style="font-weight:600;">Thinking</span>
+                            {{if .Preview}}<span class="tool-sum-arg">— {{.Preview}}</span>{{end}}
+                          </summary>
+                          <div class="tool-io-box">{{.Text}}</div>
+                        </details>
+                      {{end}}
+                      {{range .Tools}}
+                        <details class="tool-pill" data-call-id="{{.ID}}">
+                          <summary>
+                            <span style="color:{{if .IsError}}var(--red){{else if .HasOutput}}var(--green){{else}}var(--accent){{end}};font-weight:700;">
+                              {{if .IsError}}✗{{else if .HasOutput}}✓{{else}}⏳{{end}}
+                            </span>
+                            <span>{{.Icon}} <strong>{{.Name}}</strong></span>
+                            {{if .Summary}}<span class="tool-sum-arg">{{.Summary}}</span>{{end}}
+                          </summary>
+                          <div class="tool-io-box"><strong>Input:</strong>
 {{.ArgsPretty}}{{if .HasOutput}}
 
 <strong>Output:</strong>
 {{.Output}}{{end}}</div>
+                        </details>
+                      {{end}}
+                    </div>
                   </details>
                 {{end}}
                 {{range .ModelTexts}}
@@ -851,29 +899,38 @@
             {{end}}
           {{end}}
 
-          <!-- Live Streaming Card (Rich Step-by-Step Progress, Subagent Tree, Thinking & Live Bash Output!) -->
-          <div id="live-stream-card" class="msg-model" style="display:{{if eq .Details.Session.ActiveStatus "running"}}block{{else}}none{{end}};padding:12px 16px;background:var(--card);border:1px solid var(--border-strong);border-radius:14px;box-shadow:var(--shadow);">
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:6px;">
+          <!-- Live Streaming Card (Compact 1-Line Ticker + Collapsible Activity Drawer!) -->
+          <div id="live-stream-card" class="msg-model" style="display:{{if eq .Details.Session.ActiveStatus "running"}}block{{else}}none{{end}};padding:10px 14px;background:var(--card);border:1px solid var(--border-strong);border-radius:14px;box-shadow:var(--shadow);">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
               <div style="display:flex;align-items:center;gap:8px;min-width:0;">
                 <span class="spin-spark" style="font-size:15px;">✶</span>
                 <span id="live-status-label" style="font-size:13px;font-weight:600;color:var(--accent);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
                   Working...
                 </span>
-                <span id="live-elapsed" style="font-size:11.5px;color:var(--muted);font-variant-numeric:tabular-nums;"></span>
+                <span id="live-elapsed" style="font-size:11.5px;color:var(--muted);font-variant-numeric:tabular-nums;flex-shrink:0;"></span>
               </div>
               <button type="button" class="sm-btn danger" style="padding:3px 9px;font-size:11.5px;flex-shrink:0;" onclick="cancelSession()" title="Stop active run">
                 ⏹ Stop
               </button>
             </div>
-            <details id="live-thought-pill" class="tool-pill" style="display:none;">
-              <summary>
-                <span>💭</span>
-                <span style="font-weight:600;">Thinking</span>
-                <span id="live-thought-preview" class="tool-sum-arg"></span>
+            <details id="live-activity-group" class="activity-group" style="display:none;margin-top:4px;margin-bottom:0;">
+              <summary class="activity-summary">
+                <span class="activity-chevron">▸</span>
+                <span id="live-activity-summary">Inspect steps</span>
+                <span id="live-spawned-links" style="display:inline-flex;gap:5px;"></span>
               </summary>
-              <div id="live-thought-body" class="tool-io-box"></div>
+              <div class="activity-items">
+                <details id="live-thought-pill" class="tool-pill" style="display:none;">
+                  <summary>
+                    <span>💭</span>
+                    <span style="font-weight:600;">Thinking</span>
+                    <span id="live-thought-preview" class="tool-sum-arg"></span>
+                  </summary>
+                  <div id="live-thought-body" class="tool-io-box"></div>
+                </details>
+                <div id="live-tools" style="display:flex;flex-direction:column;gap:3px;"></div>
+              </div>
             </details>
-            <div id="live-tools"></div>
             <div id="live-text" class="md-body" style="margin-top:8px;"></div>
           </div>
 
@@ -1974,9 +2031,30 @@
 
     const statusLabelEl = document.getElementById('live-status-label');
     const elapsedEl = document.getElementById('live-elapsed');
+    const liveActivityGroup = document.getElementById('live-activity-group');
+    const liveActivitySummary = document.getElementById('live-activity-summary');
+    const liveSpawnedLinks = document.getElementById('live-spawned-links');
     const thoughtPill = document.getElementById('live-thought-pill');
     const thoughtPreview = document.getElementById('live-thought-preview');
     const thoughtBody = document.getElementById('live-thought-body');
+    const liveCounts = { reads: 0, cmds: 0, edits: 0, workers: 0, other: 0 };
+
+    function refreshLiveActivitySummary() {
+      if (!liveActivityGroup || !liveActivitySummary) return;
+      const parts = [];
+      if (liveCounts.workers > 0) parts.push(liveCounts.workers === 1 ? '1 worker' : `${liveCounts.workers} workers`);
+      if (liveCounts.edits > 0) parts.push(liveCounts.edits === 1 ? '1 edit' : `${liveCounts.edits} edits`);
+      if (liveCounts.cmds > 0) parts.push(liveCounts.cmds === 1 ? '1 command' : `${liveCounts.cmds} commands`);
+      if (liveCounts.reads > 0) parts.push(liveCounts.reads === 1 ? '1 read' : `${liveCounts.reads} reads`);
+      if (liveCounts.other > 0) parts.push(liveCounts.other === 1 ? '1 action' : `${liveCounts.other} actions`);
+      if (liveThoughtRaw.trim()) parts.push('thinking');
+      if (parts.length === 0) {
+        liveActivityGroup.style.display = 'none';
+      } else {
+        liveActivityGroup.style.display = 'block';
+        liveActivitySummary.textContent = 'Steps · ' + parts.join(' · ');
+      }
+    }
 
     setInterval(() => {
       if (!window.tawlSessionRunning || !runStartMs || !elapsedEl) {
@@ -2044,6 +2122,13 @@
           el.open = true;
           activeSpawnCardBody = el.querySelector('.subagent-children');
         }
+        const tn = ev.tool_name || '';
+        if (tn === 'read' || tn === 'view_image') liveCounts.reads++;
+        else if (tn === 'bash') liveCounts.cmds++;
+        else if (tn === 'edit' || tn === 'write') liveCounts.edits++;
+        else if (tn === 'session_create') liveCounts.workers++;
+        else liveCounts.other++;
+        refreshLiveActivitySummary();
       }
       return el;
     }
@@ -2065,16 +2150,28 @@
         outWrap.textContent = '\n\nOutput:\n' + outputText;
       }
       const m = outputText && outputText.match(/Created worker session "([^"]+)"/);
-      if (m && m[1] && !el.querySelector('.open-child-link')) {
-        const sumEl = el.querySelector('summary');
-        if (sumEl) {
-          const a = document.createElement('a');
-          a.href = '/?session=' + encodeURIComponent(m[1]);
-          a.className = 'badge green open-child-link';
-          a.style.cssText = 'text-decoration:none;flex-shrink:0;';
-          a.textContent = '↗ Open session';
-          a.onclick = (ev) => ev.stopPropagation();
-          sumEl.appendChild(a);
+      if (m && m[1]) {
+        if (!el.querySelector('.open-child-link')) {
+          const sumEl = el.querySelector('summary');
+          if (sumEl) {
+            const a = document.createElement('a');
+            a.href = '/?session=' + encodeURIComponent(m[1]);
+            a.className = 'badge green open-child-link';
+            a.style.cssText = 'text-decoration:none;flex-shrink:0;';
+            a.textContent = '↗ ' + m[1];
+            a.onclick = (ev) => ev.stopPropagation();
+            sumEl.appendChild(a);
+          }
+        }
+        if (liveSpawnedLinks && !liveSpawnedLinks.querySelector(`[data-wid="${CSS.escape(m[1])}"]`)) {
+          const chip = document.createElement('a');
+          chip.href = '/?session=' + encodeURIComponent(m[1]);
+          chip.dataset.wid = m[1];
+          chip.className = 'badge green';
+          chip.style.cssText = 'text-decoration:none;';
+          chip.textContent = '↗ ' + m[1];
+          chip.onclick = (ev) => ev.stopPropagation();
+          liveSpawnedLinks.appendChild(chip);
         }
       }
     }
@@ -2121,9 +2218,12 @@
         liveMdRaw = '';
         liveThoughtRaw = '';
         activeSpawnCardBody = null;
+        liveCounts.reads = liveCounts.cmds = liveCounts.edits = liveCounts.workers = liveCounts.other = 0;
         syncRunningButtonState();
         liveCard.style.display = 'block';
         setLiveStatus('Thinking...');
+        if (liveActivityGroup) { liveActivityGroup.style.display = 'none'; liveActivityGroup.open = false; }
+        if (liveSpawnedLinks) liveSpawnedLinks.innerHTML = '';
         if (thoughtPill) thoughtPill.style.display = 'none';
         if (thoughtBody) thoughtBody.textContent = '';
         if (thoughtPreview) thoughtPreview.textContent = '';
@@ -2142,7 +2242,8 @@
         const lines = liveThoughtRaw.trim().split('\n').filter(Boolean);
         const lastLine = (lines[lines.length - 1] || '').replace(/^[#*-]+\s*/, '').slice(0, 84);
         if (thoughtPreview && lastLine) thoughtPreview.textContent = '— ' + prefix + lastLine;
-        setLiveStatus(prefix ? `${prefix}thinking...` : 'Thinking...');
+        setLiveStatus(lastLine ? `${prefix}${lastLine}` : (prefix ? `${prefix}thinking...` : 'Thinking...'));
+        refreshLiveActivitySummary();
       } else if (ev.type === 'text_delta') {
         window.tawlSessionRunning = true;
         if (!runStartMs) runStartMs = Date.now();

@@ -209,15 +209,83 @@ type ToolCallView struct {
 }
 
 type TranscriptBlock struct {
-	Kind        string // "user" | "summary" | "model"
-	CreatedAt   string
-	RunID       string
-	UserTexts   []string
-	FailedError string
-	SummaryText string
-	Thoughts    []ThoughtView
-	Tools       []ToolCallView
-	ModelTexts  []string
+	Kind            string // "user" | "summary" | "model"
+	CreatedAt       string
+	RunID           string
+	UserTexts       []string
+	FailedError     string
+	SummaryText     string
+	Thoughts        []ThoughtView
+	Tools           []ToolCallView
+	ActivitySummary string
+	HasErrors       bool
+	SpawnedWorkers  []string
+	ModelTexts      []string
+}
+
+func pluralCount(n int, singular, plural string) string {
+	if n == 1 {
+		return fmt.Sprintf("1 %s", singular)
+	}
+	return fmt.Sprintf("%d %s", n, plural)
+}
+
+func summarizeTurnActivity(thoughts []ThoughtView, tools []ToolCallView) (summary string, hasErrors bool, spawned []string) {
+	var reads, cmds, edits, workers, subs, other int
+	seenSpawned := map[string]bool{}
+	for _, tc := range tools {
+		if tc.IsError {
+			hasErrors = true
+		}
+		switch tc.Name {
+		case "read", "view_image":
+			reads++
+		case "bash":
+			cmds++
+		case "edit", "write":
+			edits++
+		case "session_create":
+			workers++
+			const marker = `Created worker session "`
+			if idx := strings.Index(tc.Output, marker); idx >= 0 {
+				rest := tc.Output[idx+len(marker):]
+				if end := strings.IndexByte(rest, '"'); end > 0 {
+					wid := rest[:end]
+					if !seenSpawned[wid] {
+						seenSpawned[wid] = true
+						spawned = append(spawned, wid)
+					}
+				}
+			}
+		case "spawn_agent":
+			subs++
+		default:
+			other++
+		}
+	}
+	var parts []string
+	if workers > 0 {
+		parts = append(parts, pluralCount(workers, "worker", "workers"))
+	}
+	if subs > 0 {
+		parts = append(parts, pluralCount(subs, "subagent", "subagents"))
+	}
+	if edits > 0 {
+		parts = append(parts, pluralCount(edits, "edit", "edits"))
+	}
+	if cmds > 0 {
+		parts = append(parts, pluralCount(cmds, "command", "commands"))
+	}
+	if reads > 0 {
+		parts = append(parts, pluralCount(reads, "read", "reads"))
+	}
+	if other > 0 {
+		parts = append(parts, pluralCount(other, "action", "actions"))
+	}
+	if len(thoughts) > 0 {
+		parts = append(parts, pluralCount(len(thoughts), "thought", "thoughts"))
+	}
+	return strings.Join(parts, " · "), hasErrors, spawned
 }
 
 func summarizeToolCall(name string, raw json.RawMessage) (icon string, summary string, pretty string) {
@@ -409,6 +477,11 @@ func buildTranscript(msgs []store.Message, failedRuns map[string]string) []Trans
 					target.ModelTexts = append(target.ModelTexts, p.Text)
 				}
 			}
+		}
+	}
+	for i := range blocks {
+		if blocks[i].Kind == "model" && (len(blocks[i].Thoughts) > 0 || len(blocks[i].Tools) > 0) {
+			blocks[i].ActivitySummary, blocks[i].HasErrors, blocks[i].SpawnedWorkers = summarizeTurnActivity(blocks[i].Thoughts, blocks[i].Tools)
 		}
 	}
 	return blocks

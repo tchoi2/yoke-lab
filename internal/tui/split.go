@@ -1904,8 +1904,19 @@ func (a *SplitApp) renderChatPaneLocked(w, h int) []string {
 			}
 		}
 
+		type tuiTurnBlock struct {
+			kind      string // "user" | "summary" | "model"
+			runID     string
+			userTexts []string
+			thoughts  []string
+			tools     []store.FunctionCall
+			texts     []string
+		}
+		var blocks []tuiTurnBlock
 		for _, m := range a.details.Messages {
 			switch m.Role {
+			case "compaction_summary":
+				blocks = append(blocks, tuiTurnBlock{kind: "summary", runID: m.RunID})
 			case "user":
 				var uTexts []string
 				for _, p := range m.Parts {
@@ -1919,19 +1930,50 @@ func (a *SplitApp) renderChatPaneLocked(w, h int) []string {
 						}
 					}
 				}
-				for _, ut := range uTexts {
+				if len(uTexts) > 0 {
+					blocks = append(blocks, tuiTurnBlock{kind: "user", runID: m.RunID, userTexts: uTexts})
+				}
+			case "model":
+				var cur *tuiTurnBlock
+				if len(blocks) > 0 && blocks[len(blocks)-1].kind == "model" && blocks[len(blocks)-1].runID == m.RunID {
+					cur = &blocks[len(blocks)-1]
+				} else {
+					blocks = append(blocks, tuiTurnBlock{kind: "model", runID: m.RunID})
+					cur = &blocks[len(blocks)-1]
+				}
+				for _, p := range m.Parts {
+					if p.Thought && strings.TrimSpace(p.Text) != "" {
+						cur.thoughts = append(cur.thoughts, strings.TrimSpace(p.Text))
+					} else if p.FunctionCall != nil {
+						cur.tools = append(cur.tools, *p.FunctionCall)
+					} else if !p.Thought && strings.TrimSpace(p.Text) != "" {
+						cur.texts = append(cur.texts, p.Text)
+					}
+				}
+			}
+		}
+
+		pluralTUI := func(n int, s, pl string) string {
+			if n == 1 {
+				return fmt.Sprintf("1 %s", s)
+			}
+			return fmt.Sprintf("%d %s", n, pl)
+		}
+
+		for _, blk := range blocks {
+			switch blk.kind {
+			case "user":
+				for _, ut := range blk.userTexts {
 					chatStream = append(chatStream, "")
 					for i, wl := range wrapPlainWidth(ut, innerW-6) {
-						lbl := "  "
+						lbl := "       "
 						if i == 0 {
 							lbl = ansiBold + ansiAccent + "▶ You: " + ansiReset
-						} else {
-							lbl = "       "
 						}
 						chatStream = append(chatStream, lbl+ansiBold+wl+ansiReset)
 					}
 					if a.details.FailedRuns != nil {
-						if errMsg := a.details.FailedRuns[m.RunID]; errMsg != "" {
+						if errMsg := a.details.FailedRuns[blk.runID]; errMsg != "" {
 							for _, el := range wrapPlainWidth("⚠ Turn failed: "+errMsg, innerW-4) {
 								chatStream = append(chatStream, "  "+ansiRed+el+ansiReset)
 							}
@@ -1939,54 +1981,101 @@ func (a *SplitApp) renderChatPaneLocked(w, h int) []string {
 					}
 				}
 
-			case "compaction_summary":
+			case "summary":
 				chatStream = append(chatStream, "", "  "+ansiYellow+"[Compacted Context Summary]"+ansiReset)
 
 			case "model":
-				for _, p := range m.Parts {
-					if p.Thought && strings.TrimSpace(p.Text) != "" {
-						firstLine := strings.Split(strings.TrimSpace(p.Text), "\n")[0]
-						if len(firstLine) > innerW-18 {
-							firstLine = firstLine[:innerW-18] + "…"
-						}
-						chatStream = append(chatStream, fmt.Sprintf("  %s◆ Thinking — %s (z expand)%s", ansiFgMuted, firstLine, ansiReset))
-						if a.expandTools {
-							for _, tl := range wrapPlainWidth(strings.TrimSpace(p.Text), innerW-6) {
-								chatStream = append(chatStream, "    "+ansiFgMuted+tl+ansiReset)
+				if len(blk.thoughts) > 0 || len(blk.tools) > 0 {
+					if !a.expandTools {
+						var reads, cmds, edits, workers, other, errs int
+						for _, fc := range blk.tools {
+							if res, ok := toolOut[fc.ID]; ok && res.isErr {
+								errs++
+							}
+							switch fc.Name {
+							case "read", "view_image":
+								reads++
+							case "bash":
+								cmds++
+							case "edit", "write":
+								edits++
+							case "session_create":
+								workers++
+							default:
+								other++
 							}
 						}
-					} else if p.FunctionCall != nil {
-						sum := summarizeToolArgsTUI(p.FunctionCall.Name, string(p.FunctionCall.Args))
-						res, hasRes := toolOut[p.FunctionCall.ID]
-						mark := ansiAccent + "◌" + ansiReset
-						if hasRes {
-							if res.isErr {
-								mark = ansiRed + "✗" + ansiReset
-							} else {
-								mark = ansiGreen + "✓" + ansiReset
+						var sumParts []string
+						if workers > 0 {
+							sumParts = append(sumParts, pluralTUI(workers, "worker", "workers"))
+						}
+						if edits > 0 {
+							sumParts = append(sumParts, pluralTUI(edits, "edit", "edits"))
+						}
+						if cmds > 0 {
+							sumParts = append(sumParts, pluralTUI(cmds, "command", "commands"))
+						}
+						if reads > 0 {
+							sumParts = append(sumParts, pluralTUI(reads, "read", "reads"))
+						}
+						if other > 0 {
+							sumParts = append(sumParts, pluralTUI(other, "action", "actions"))
+						}
+						if len(blk.thoughts) > 0 {
+							sumParts = append(sumParts, pluralTUI(len(blk.thoughts), "thought", "thoughts"))
+						}
+						errTag := ""
+						if errs > 0 {
+							errTag = fmt.Sprintf(" %s[%d err]%s", ansiRed, errs, ansiFgMuted)
+						}
+						chatStream = append(chatStream, fmt.Sprintf("  %s▸ Worked · %s%s  (z expand)%s",
+							ansiFgMuted, strings.Join(sumParts, " · "), errTag, ansiReset))
+					} else {
+						chatStream = append(chatStream, fmt.Sprintf("  %s▾ Worked (z collapse)%s", ansiFgMuted, ansiReset))
+						for _, th := range blk.thoughts {
+							firstLine := strings.Split(th, "\n")[0]
+							if len(firstLine) > innerW-18 {
+								firstLine = firstLine[:innerW-18] + "…"
+							}
+							chatStream = append(chatStream, fmt.Sprintf("    %s◆ Thinking — %s%s", ansiFgMuted, firstLine, ansiReset))
+							for _, tl := range wrapPlainWidth(th, innerW-8) {
+								chatStream = append(chatStream, "      "+ansiFgMuted+tl+ansiReset)
 							}
 						}
-						chatStream = append(chatStream, fmt.Sprintf("  %s %s%s%s %s%s%s",
-							mark, ansiCyan, p.FunctionCall.Name, ansiReset, ansiFgMuted, sum, ansiReset))
-						if a.expandTools && hasRes && strings.TrimSpace(res.out) != "" {
-							preview := res.out
-							if len(preview) > 600 {
-								preview = preview[:600] + "\n...[truncated]..."
+						for _, fc := range blk.tools {
+							sum := summarizeToolArgsTUI(fc.Name, string(fc.Args))
+							res, hasRes := toolOut[fc.ID]
+							mark := ansiAccent + "◌" + ansiReset
+							if hasRes {
+								if res.isErr {
+									mark = ansiRed + "✗" + ansiReset
+								} else {
+									mark = ansiGreen + "✓" + ansiReset
+								}
 							}
-							for _, ol := range wrapPlainWidth(preview, innerW-8) {
-								chatStream = append(chatStream, "      "+ansiFgMuted+ol+ansiReset)
+							chatStream = append(chatStream, fmt.Sprintf("    %s %s%s%s %s%s%s",
+								mark, ansiCyan, fc.Name, ansiReset, ansiFgMuted, sum, ansiReset))
+							if hasRes && strings.TrimSpace(res.out) != "" {
+								preview := res.out
+								if len(preview) > 600 {
+									preview = preview[:600] + "\n...[truncated]..."
+								}
+								for _, ol := range wrapPlainWidth(preview, innerW-10) {
+									chatStream = append(chatStream, "        "+ansiFgMuted+ol+ansiReset)
+								}
 							}
 						}
-					} else if !p.Thought && strings.TrimSpace(p.Text) != "" {
-						chatStream = append(chatStream, "")
-						chatStream = append(chatStream, formatMarkdownForTUI(p.Text, innerW)...)
 					}
+				}
+				for _, txt := range blk.texts {
+					chatStream = append(chatStream, "")
+					chatStream = append(chatStream, formatMarkdownForTUI(txt, innerW)...)
 				}
 			}
 		}
 	}
 
-	// Live streaming block (matches Web UI's rich Live Streaming Card!)
+	// Live streaming block (condensed 1-line step ticker by default; press 'z' to expand live tool steps!)
 	if a.runActive {
 		chatStream = append(chatStream, "")
 		elapsed := ""
@@ -2001,33 +2090,68 @@ func (a *SplitApp) renderChatPaneLocked(w, h int) []string {
 			st = "Working..."
 		}
 		chatStream = append(chatStream, fmt.Sprintf("  %s✶ %s%s%s  %s[c Stop]%s", ansiAccent+ansiBold, st, elapsed, ansiReset, ansiFgMuted, ansiReset))
-		if strings.TrimSpace(a.liveThought) != "" {
-			tLines := strings.Split(strings.TrimSpace(a.liveThought), "\n")
-			last := strings.TrimSpace(tLines[len(tLines)-1])
-			if len(last) > innerW-16 {
-				last = last[:innerW-16] + "…"
+		if !a.expandTools {
+			if len(a.liveTools) > 0 || strings.TrimSpace(a.liveThought) != "" {
+				var reads, cmds, edits, other int
+				for _, lt := range a.liveTools {
+					switch lt.Name {
+					case "read", "view_image":
+						reads++
+					case "bash":
+						cmds++
+					case "edit", "write":
+						edits++
+					default:
+						other++
+					}
+				}
+				var lp []string
+				if edits > 0 {
+					lp = append(lp, fmt.Sprintf("%d edit", edits))
+				}
+				if cmds > 0 {
+					lp = append(lp, fmt.Sprintf("%d cmd", cmds))
+				}
+				if reads > 0 {
+					lp = append(lp, fmt.Sprintf("%d read", reads))
+				}
+				if other > 0 {
+					lp = append(lp, fmt.Sprintf("%d action", other))
+				}
+				if strings.TrimSpace(a.liveThought) != "" {
+					lp = append(lp, "thinking")
+				}
+				chatStream = append(chatStream, fmt.Sprintf("    %s▸ Steps · %s  (z expand)%s", ansiFgMuted, strings.Join(lp, " · "), ansiReset))
 			}
-			chatStream = append(chatStream, fmt.Sprintf("    %s◆ Thinking — %s%s", ansiFgMuted, last, ansiReset))
-		}
-		for _, lt := range a.liveTools {
-			indent := "    "
-			roleTag := ""
-			if lt.AgentRole != "" && lt.AgentRole != "root" {
-				indent = "      ↳ "
-				roleTag = "[" + lt.AgentRole + "] "
+		} else {
+			if strings.TrimSpace(a.liveThought) != "" {
+				tLines := strings.Split(strings.TrimSpace(a.liveThought), "\n")
+				last := strings.TrimSpace(tLines[len(tLines)-1])
+				if len(last) > innerW-16 {
+					last = last[:innerW-16] + "…"
+				}
+				chatStream = append(chatStream, fmt.Sprintf("    %s◆ Thinking — %s%s", ansiFgMuted, last, ansiReset))
 			}
-			mark := ansiAccent + "◌" + ansiReset
-			if lt.Status == "ok" {
-				mark = ansiGreen + "✓" + ansiReset
-			} else if lt.Status == "err" {
-				mark = ansiRed + "✗" + ansiReset
+			for _, lt := range a.liveTools {
+				indent := "    "
+				roleTag := ""
+				if lt.AgentRole != "" && lt.AgentRole != "root" {
+					indent = "      ↳ "
+					roleTag = "[" + lt.AgentRole + "] "
+				}
+				mark := ansiAccent + "◌" + ansiReset
+				if lt.Status == "ok" {
+					mark = ansiGreen + "✓" + ansiReset
+				} else if lt.Status == "err" {
+					mark = ansiRed + "✗" + ansiReset
+				}
+				dur := ""
+				if lt.DurationMs > 0 {
+					dur = fmt.Sprintf(" (%dms)", lt.DurationMs)
+				}
+				chatStream = append(chatStream, fmt.Sprintf("%s%s %s%s%s%s %s%s%s",
+					indent, mark, ansiFgMuted+roleTag+ansiReset, ansiCyan, lt.Name, ansiReset, ansiFgMuted, lt.Summary+dur, ansiReset))
 			}
-			dur := ""
-			if lt.DurationMs > 0 {
-				dur = fmt.Sprintf(" (%dms)", lt.DurationMs)
-			}
-			chatStream = append(chatStream, fmt.Sprintf("%s%s %s%s%s%s %s%s%s",
-				indent, mark, ansiFgMuted+roleTag+ansiReset, ansiCyan, lt.Name, ansiReset, ansiFgMuted, lt.Summary+dur, ansiReset))
 		}
 		if strings.TrimSpace(a.liveText) != "" {
 			chatStream = append(chatStream, formatMarkdownForTUI(a.liveText, innerW)...)
