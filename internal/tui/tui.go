@@ -581,6 +581,16 @@ func RunSyncedTUI(ctx context.Context, cli *api.Client, opts SyncedTUIOptions) e
 	if out == nil {
 		out = os.Stdout
 	}
+
+	// Launch the full Web-UI-mirroring Split-Pane Vim TUI whenever connected to an interactive terminal!
+	if inFile, okIn := in.(*os.File); okIn {
+		if outFile, okOut := out.(*os.File); okOut {
+			if term.IsTerminal(int(inFile.Fd())) && term.IsTerminal(int(outFile.Fd())) && os.Getenv("TAWL_LINE_TUI") == "" {
+				return RunSplitScreenTUI(ctx, cli, opts, inFile, outFile)
+			}
+		}
+	}
+
 	vp := NewInlineViewport(out)
 
 	sigWinch := make(chan os.Signal, 1)

@@ -155,3 +155,117 @@ func TestWebUIAndTUISessionSync(t *testing.T) {
 		}
 	}
 }
+
+func TestSplitScreenVimBindingsAndWebUIMirrorLayout(t *testing.T) {
+	app := NewSplitApp("/tmp/demo", []string{"http://127.0.0.1:7070"})
+	var submittedText string
+	var submittedMode store.DeliveryMode
+	app.onAsync = func(fn func()) { fn() }
+
+	sessions := []store.SessionIndexRow{
+		{
+			SessionMeta:  store.SessionMeta{ID: "cos", Title: "Chief of Staff", Kind: store.KindBot, Pinned: true, Cwd: "/home/user/tawl/bots/cos"},
+			Model:        "gemini-4-neon",
+			Effort:       "high",
+			ActiveStatus: "idle",
+			IsSettled:    true,
+		},
+		{
+			SessionMeta:  store.SessionMeta{ID: "wrk-1", Title: "Refactor Auth", Kind: store.KindWorker, Cwd: "/home/user/repos/app"},
+			Model:        "local/qwen3.8-27b",
+			Effort:       "high",
+			ActiveStatus: "idle",
+			IsSettled:    true,
+		},
+	}
+	app.SetSnapshot(sessions, sessionmanager.ManagerStatus{ModelInFlight: 1, ModelLimit: 8, ToolLimit: 16, TodaySpendUSD: 0.454}, []provider.ModelSpec{
+		{ID: "gemini-4-neon", Provider: "gemini", Label: "Gemini Neon 4", ContextWindow: 1048576, Efforts: []string{"low", "medium", "high", "xhigh"}, Available: true},
+	}, nil)
+	app.SetActiveDetails(api.InspectResponse{
+		Session:          sessions[0],
+		SessionDBPath:    "/home/user/.local/share/tawl/sessions/cos/session.db",
+		Config:           store.DefaultSessionConfig("gemini-4-neon"),
+		ContextWindow:    1048576,
+		EffectiveCompact: 500000,
+		Messages: []store.Message{
+			{Role: "user", Parts: []store.MessagePart{{Text: "Fetch my HSA overview"}}},
+			{Role: "model", Parts: []store.MessagePart{
+				{Thought: true, Text: "Checking HSA vault"},
+				{FunctionCall: &store.FunctionCall{ID: "c1", Name: "bash", Args: []byte(`{"command":"ls -la ~/data"}`)}},
+			}},
+			{Role: "user", Parts: []store.MessagePart{{FunctionResponse: &store.FunctionResponse{ID: "c1", Name: "bash", Response: map[string]any{"output": "hsa_vault"}}}}},
+			{Role: "model", Parts: []store.MessagePart{{Text: "| Year | Pool |\n| :--- | ---: |\n| 2026 | $1,983.98 |"}}},
+		},
+	}, true)
+
+	// 1. Render split-pane layout (Sidebar + Main Chat) and verify Web-UI-mirroring components
+	frame := app.Render(120, 32)
+	for _, want := range []string{
+		"PINNED (1)",
+		"Chief of Staff",
+		"RECENT (1)",
+		"Refactor Auth",
+		"[+n Session]",
+		"[+B Bot]",
+		"Fetch my HSA overview",
+		"ls -la ~/data",
+		"$1,983.98",
+		"[m Model: gemini-4-neon 1049k]",
+		"[e Effort: high]",
+		"-- NORMAL [CHAT] --",
+	} {
+		if !strings.Contains(frame, want) {
+			t.Fatalf("expected split-pane TUI frame to contain %q, got:\n%s", want, frame)
+		}
+	}
+
+	// 2. Press 'd' to toggle Right Session Details Drawer (3-pane Web UI mirror!)
+	app.HandleKey(KeyEvent{Kind: KeyRune, Rune: 'd'})
+	frameWithDetails := app.Render(130, 32)
+	if !strings.Contains(frameWithDetails, "Session Details") || !strings.Contains(frameWithDetails, "Effective: 500k / 1049k window") {
+		t.Fatalf("expected Details drawer in 3-pane frame, got:\n%s", frameWithDetails)
+	}
+
+	// 3. Vim navigation: 'h' focuses Sidebar, 'j' moves down to wrk-1, 'l' activates wrk-1 & focuses Chat!
+	app.HandleKey(KeyEvent{Kind: KeyRune, Rune: 'h'})
+	if app.focus != FocusSidebar {
+		t.Fatalf("expected 'h' to focus Sidebar, got %v", app.focus)
+	}
+	app.HandleKey(KeyEvent{Kind: KeyRune, Rune: 'j'})
+	if app.sidebarCursor != 1 {
+		t.Fatalf("expected 'j' in Sidebar to move cursor to index 1, got %d", app.sidebarCursor)
+	}
+	// 'gg' jumps back to index 0, 'G' jumps to bottom index 1
+	app.HandleKey(KeyEvent{Kind: KeyRune, Rune: 'g'})
+	app.HandleKey(KeyEvent{Kind: KeyRune, Rune: 'g'})
+	if app.sidebarCursor != 0 {
+		t.Fatalf("expected 'gg' to jump to top session 0, got %d", app.sidebarCursor)
+	}
+	app.HandleKey(KeyEvent{Kind: KeyRune, Rune: 'G'})
+	if app.sidebarCursor != 1 {
+		t.Fatalf("expected 'G' to jump to bottom session 1, got %d", app.sidebarCursor)
+	}
+	app.HandleKey(KeyEvent{Kind: KeyRune, Rune: 'l'})
+	if app.activeID != "wrk-1" || app.focus != FocusChat {
+		t.Fatalf("expected 'l' to open wrk-1 and focus Chat, got active=%s focus=%v", app.activeID, app.focus)
+	}
+
+	// 4. 'i' enters INSERT mode, types text, 'Esc' returns to NORMAL preserving draft, 'Ctrl+D' exits TUI!
+	app.HandleKey(KeyEvent{Kind: KeyRune, Rune: 'i'})
+	if app.mode != ModeInsert {
+		t.Fatalf("expected 'i' to enter INSERT mode")
+	}
+	for _, r := range "ship it" {
+		app.HandleKey(KeyEvent{Kind: KeyRune, Rune: r})
+	}
+	app.HandleKey(KeyEvent{Kind: KeyEsc})
+	if app.mode != ModeNormal || string(app.composerRunes) != "ship it" {
+		t.Fatalf("expected Esc to return to NORMAL preserving draft, got mode=%s draft=%q", app.mode, string(app.composerRunes))
+	}
+	_ = submittedText
+	_ = submittedMode
+
+	if !app.HandleKey(KeyEvent{Kind: KeyCtrlD}) {
+		t.Fatalf("expected Ctrl+D to exit TUI cleanly")
+	}
+}

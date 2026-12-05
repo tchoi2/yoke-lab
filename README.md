@@ -69,7 +69,20 @@ tawl -prompt "Summarize git diff" [-output-schema s.json]   # One-shot headless 
 tawl acp                                                    # Agent Client Protocol JSON-RPC 2.0 server over stdio
 ```
 
-Inside `tawl` (Synced TUI): `/sessions` (`/ls`), `/switch <id|#>`, `/new [title]`, `/add-bot [slug] [tmpl]`, `/worktree [title]`, `/bot`, `/model <id> [effort]`, `/steer [msg]`, `/park <msg>`, `/details`, `/resume`, `/compact`, `/archive`, `/keys`, `/web`, `/exit`.
+### Split-Pane Vim TUI Keybindings (`tawl`)
+Running `tawl` opens a full split-pane terminal UI mirroring the Web UI (**Sessions Sidebar** | **Main Chat** | toggleable **Session Details**):
+
+| Key(s) | Action |
+| :--- | :--- |
+| **`Ctrl+D`** / `q` / `:q` | Exit TUI cleanly (`tawl.service` & Web UI keep running) |
+| **`h` / `l`** / `Tab` | Switch focus across **Sessions Sidebar** $\leftrightarrow$ **Main Chat** $\leftrightarrow$ **Details** |
+| **`j` / `k`**, `J` / `K`, **`gg` / `G`** | Vim vertical move/scroll, half-page (`^F`/`^B`), jump top (`gg`) / live bottom (`G`) |
+| **`i` / `a` / `Enter`** / `Esc` | Enter `INSERT` mode in composer (`Enter` sends, `Alt+Enter` newline, `Esc` returns to `NORMAL`) |
+| **`n` / `w` / `B`** | `+ Add session` (`n`), `+ Add worktree` (`w`), `+ Add bot` wizard with directory (`B`) |
+| **`m` / `e`** | Open Model picker (`m`) / Cycle Reasoning Effort (`e`) |
+| **`s` / `P`** | `⚡ Steer` active turn (`s`, or `^S` in Insert) / `📌 Park` 0-token note (`P`, or `^P` in Insert) |
+| **`d` / `[` / `z` / `?`** | Toggle right **Details** drawer (`d`), left **Sidebar** (`[`), expand tool I/O (`z`), **Help** (`?`) |
+| **`p` / `u` / `r` / `x` / `/`** | Pin/unpin (`p`), mark unread (`u`), rename (`r`), archive settled (`x`), live filter (`/`) |
 
 ## Custom Providers & Bot Templates
 
