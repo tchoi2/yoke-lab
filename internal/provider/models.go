@@ -149,12 +149,42 @@ var BuiltinModels = []ModelSpec{
 	},
 	// OpenAI
 	{
+		ID:               "openai/gpt-6.2-astra",
+		Provider:         "openai",
+		Label:            "OpenAI GPT-6.2 Astra",
+		ContextWindow:    1_050_000,
+		DefaultMaxOutput: 128_000,
+		Efforts:          []string{"low", "medium", "high", "xhigh"},
+		DefaultEffort:    "high",
+		Available:        true,
+	},
+	{
+		ID:               "openai/gpt-6.2-sol",
+		Provider:         "openai",
+		Label:            "OpenAI GPT-6.2 Sol",
+		ContextWindow:    1_050_000,
+		DefaultMaxOutput: 128_000,
+		Efforts:          []string{"low", "medium", "high", "xhigh"},
+		DefaultEffort:    "medium",
+		Available:        true,
+	},
+	{
 		ID:               "openai/gpt-5.4",
 		Provider:         "openai",
 		Label:            "OpenAI GPT-5.4",
 		ContextWindow:    1_047_576,
 		DefaultMaxOutput: 32_768,
 		Efforts:          []string{"minimal", "low", "medium", "high", "xhigh"},
+		DefaultEffort:    "high",
+		Available:        true,
+	},
+	{
+		ID:               "openai/gpt-5.3-codex",
+		Provider:         "openai",
+		Label:            "OpenAI GPT-5.3 Codex",
+		ContextWindow:    400_000,
+		DefaultMaxOutput: 128_000,
+		Efforts:          []string{"low", "medium", "high", "xhigh"},
 		DefaultEffort:    "high",
 		Available:        true,
 	},
@@ -242,12 +272,18 @@ func SplitProviderModel(raw string) (provName string, wireModel string) {
 	}
 }
 
-// ResolveModelID canonicalizes shorthand model names (e.g. "o3" -> "openai/o3", "claude-sonnet-4-6" -> "anthropic/claude-sonnet-4-6")
+// ResolveModelID canonicalizes shorthand model names (e.g. "gpt-6.2-astra" -> "openai/gpt-6.2-astra", "o3" -> "openai/o3")
 // against the live catalog while preserving explicit custom provider/model IDs.
 func ResolveModelID(raw string, extra ...[]ModelSpec) string {
 	clean := strings.TrimSpace(raw)
 	if clean == "" {
 		return ""
+	}
+	switch strings.ToLower(clean) {
+	case "astra", "gpt-astra-6.2", "gpt-6.2":
+		return "openai/gpt-6.2-astra"
+	case "sol", "gpt-sol-6.2":
+		return "openai/gpt-6.2-sol"
 	}
 	for _, list := range extra {
 		for _, m := range list {
@@ -282,6 +318,8 @@ func LookupModel(id string, extra ...[]ModelSpec) ModelSpec {
 	win := 262_144
 	if prov == "gemini" {
 		win = 1_048_576
+	} else if prov == "openai" && strings.Contains(strings.ToLower(clean), "gpt-6") {
+		win = 1_050_000
 	}
 	return ModelSpec{
 		ID:               clean,

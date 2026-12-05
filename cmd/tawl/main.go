@@ -236,7 +236,8 @@ func cmdDirectOrREPL(args []string) error {
 	steerFlag := fs.Bool("steer", false, "Inject prompt as mid-turn steer on session")
 	parkFlag := fs.Bool("message", false, "Park message in session inbox without starting a run")
 	standaloneFlag := fs.Bool("standalone", false, "Run isolated in-process session without starting systemd daemon")
-	modelFlag := fs.String("model", "", "Override Gemini model")
+	modelFlag := fs.String("model", "", "Override model (e.g. openai/gpt-6.2-astra, gemini-4-neon, anthropic/claude-opus-4-6)")
+	effortFlag := fs.String("effort", "", "Override reasoning effort (minimal|low|medium|high|xhigh)")
 	cwdFlag := fs.String("cwd", "", "Working directory (default: current directory)")
 	reloadFlag := fs.Bool("reload-prompt", true, "Reload MEMORY.md changes before each run")
 	memFileFlag := fs.String("memory-file", "MEMORY.md", "External memory file path")
@@ -251,7 +252,13 @@ func cmdDirectOrREPL(args []string) error {
 		return err
 	}
 	if *modelFlag != "" {
-		cfg.Model = *modelFlag
+		cfg.Model = provider.ResolveModelID(*modelFlag)
+		if *effortFlag == "" {
+			cfg.Effort = provider.NormalizeEffort(cfg.Model, "")
+		}
+	}
+	if *effortFlag != "" {
+		cfg.Effort = provider.NormalizeEffort(cfg.Model, *effortFlag)
 	}
 	cfg.ReloadPrompt = *reloadFlag
 	cfg.MemoryFile = *memFileFlag
@@ -299,10 +306,11 @@ func cmdDirectOrREPL(args []string) error {
 		cli := api.NewClient(cfg.SocketPath)
 		if _, ierr := cli.InspectSession(ctx, *sessID, 1); ierr != nil {
 			if _, cerr := cli.CreateSession(ctx, sessionmanager.CreateSessionReq{
-				ID:    *sessID,
-				Title: filepath.Base(cwd),
-				Cwd:   cwd,
-				Model: cfg.Model,
+				ID:     *sessID,
+				Title:  filepath.Base(cwd),
+				Cwd:    cwd,
+				Model:  cfg.Model,
+				Effort: cfg.Effort,
 			}); cerr != nil {
 				return cerr
 			}

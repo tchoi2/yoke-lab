@@ -229,3 +229,75 @@ func TestRealOpenAIReasoningWireProtocol(t *testing.T) {
 		t.Fatalf("expected matching <=40-char tool_call_id, got %q vs %q", id1, id2)
 	}
 }
+
+func TestOpenAIResponsesAPIAstraStream(t *testing.T) {
+	if got := ResolveModelID("gpt-6.2-astra"); got != "openai/gpt-6.2-astra" {
+		t.Fatalf("expected gpt-6.2-astra to resolve to openai/gpt-6.2-astra, got %q", got)
+	}
+	if got := ResolveModelID("astra"); got != "openai/gpt-6.2-astra" {
+		t.Fatalf("expected 'astra' alias to resolve to openai/gpt-6.2-astra, got %q", got)
+	}
+	if spec := LookupModel("openai/gpt-6.2-astra"); spec.ContextWindow != 1_050_000 || spec.DefaultMaxOutput != 128_000 {
+		t.Fatalf("unexpected gpt-6.2-astra spec: %+v", spec)
+	}
+
+	var gotPath string
+	var captured map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &captured)
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintln(w, `data: {"type":"response.reasoning_summary_text.delta","delta":"Checking repository..."}`)
+		fmt.Fprintln(w)
+		fmt.Fprintln(w, `data: {"type":"response.output_text.delta","delta":"Astra Ready!"}`)
+		fmt.Fprintln(w)
+		fmt.Fprintln(w, `data: {"type":"response.output_item.done","item":{"type":"function_call","call_id":"call_astra_1","name":"bash","arguments":"{\"command\":\"pwd\"}"}}`)
+		fmt.Fprintln(w)
+		fmt.Fprintln(w, `data: {"type":"response.completed","response":{"usage":{"input_tokens":1000,"output_tokens":100,"input_tokens_details":{"cached_tokens":500}}}}`)
+		fmt.Fprintln(w)
+	}))
+	defer srv.Close()
+
+	oai := NewOpenAIProvider("openai", srv.URL+"/v1", func() string { return "sk-test-astra" }, false)
+	var thoughts, text string
+	res, err := oai.GenerateStream(context.Background(), GenerateRequest{
+		Model:           "openai/gpt-6.2-astra",
+		Effort:          "xhigh",
+		MaxOutputTokens: 65536,
+		SystemPrompt:    "You are Astra.",
+		Tools: []ToolSpec{
+			{Name: "bash", Description: "Run shell", Parameters: json.RawMessage(`{"type":"object"}`)},
+		},
+		Messages: []store.Message{
+			{Role: "user", Parts: []store.MessagePart{{Text: "inspect"}}},
+			{Role: "model", Parts: []store.MessagePart{{FunctionCall: &store.FunctionCall{ID: "call_prev", Name: "read", Args: json.RawMessage(`{"path":"go.mod"}`)}}}},
+			{Role: "user", Parts: []store.MessagePart{{FunctionResponse: &store.FunctionResponse{ID: "call_prev", Name: "read", Response: map[string]any{"output": "module tawl"}}}}},
+		},
+	}, StreamCallbacks{
+		OnThoughtDelta: func(d string) { thoughts += d },
+		OnTextDelta:    func(d string) { text += d },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotPath != "/v1/responses" {
+		t.Fatalf("expected GPT-6.2 Astra to route to /v1/responses, got %q", gotPath)
+	}
+	if captured["instructions"] != "You are Astra." || captured["max_output_tokens"] != float64(65536) {
+		t.Fatalf("unexpected Responses API payload: %+v", captured)
+	}
+	rMap, _ := captured["reasoning"].(map[string]any)
+	if rMap["effort"] != "xhigh" || rMap["summary"] != "auto" {
+		t.Fatalf("expected reasoning effort=xhigh summary=auto, got %+v", rMap)
+	}
+	if thoughts != "Checking repository..." || text != "Astra Ready!" {
+		t.Fatalf("unexpected streamed deltas: thoughts=%q text=%q", thoughts, text)
+	}
+	if len(res.Parts) != 3 || res.Parts[2].FunctionCall == nil || res.Parts[2].FunctionCall.Name != "bash" {
+		t.Fatalf("expected thought + text + functionCall parts, got %+v", res.Parts)
+	}
+	if res.InputTokens != 1000 || res.CachedTokens != 500 || res.OutputTokens != 100 || res.CostUSD <= 0 {
+		t.Fatalf("unexpected usage/cost: %+v", res)
+	}
+}

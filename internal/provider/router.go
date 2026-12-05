@@ -349,7 +349,7 @@ func (r *RouterProvider) PreferredModel(configured string) string {
 		return "anthropic/claude-sonnet-4-6"
 	}
 	if hasOpenAI {
-		return "openai/o3"
+		return "openai/gpt-6.2-astra"
 	}
 	return configured
 }

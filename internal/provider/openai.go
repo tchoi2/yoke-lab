@@ -25,7 +25,15 @@ func isOpenAIReasoningModel(wireModel string) bool {
 		strings.HasPrefix(low, "o3") ||
 		strings.HasPrefix(low, "o4") ||
 		strings.HasPrefix(low, "gpt-5") ||
-		strings.HasPrefix(low, "codex")
+		strings.HasPrefix(low, "gpt-6") ||
+		strings.Contains(low, "codex")
+}
+
+func useOpenAIResponsesAPI(wireModel string) bool {
+	low := strings.ToLower(strings.TrimSpace(wireModel))
+	return strings.HasPrefix(low, "gpt-6") ||
+		strings.Contains(low, "codex") ||
+		strings.HasSuffix(low, "-pro")
 }
 
 // normalizeOAICallID guarantees OpenAI's strict <= 40-char tool_call_id constraint even when switching mid-session from another provider.
@@ -45,6 +53,10 @@ func estimateOpenAICostUSD(wireModel string, inTok, cachedTok, outTok int) float
 	low := strings.ToLower(wireModel)
 	inRate, cachedRate, outRate := 2.00, 0.50, 8.00 // default GPT-4.1 / o3 tier per 1M
 	switch {
+	case strings.Contains(low, "6.2-astra") || strings.Contains(low, "6-astra"):
+		inRate, cachedRate, outRate = 8.00, 0.40, 40.00
+	case strings.Contains(low, "6.2-sol") || strings.Contains(low, "6.1-sol") || strings.Contains(low, "6-sol"):
+		inRate, cachedRate, outRate = 2.00, 0.10, 10.00
 	case strings.Contains(low, "mini") || strings.Contains(low, "nano"):
 		inRate, cachedRate, outRate = 0.40, 0.10, 1.60
 	case strings.HasPrefix(low, "gpt-5.4"):
@@ -205,6 +217,9 @@ func (p *OpenAIProvider) GenerateStream(ctx context.Context, req GenerateRequest
 		wireModel = req.Model
 	}
 	isRealOpenAI := !p.isLocal && (p.providerName == "openai" || strings.Contains(strings.ToLower(p.baseURL), "api.openai.com"))
+	if isRealOpenAI && useOpenAIResponsesAPI(wireModel) {
+		return p.generateResponsesStream(ctx, apiKey, wireModel, req, cb)
+	}
 	isReasoning := isOpenAIReasoningModel(wireModel)
 
 	var msgs []oaiMessageWire
@@ -555,5 +570,324 @@ func (p *OpenAIProvider) GenerateStream(ctx context.Context, req GenerateRequest
 		CachedTokens: cachedTok,
 		OutputTokens: outTok,
 		CostUSD:      cost,
+	}, nil
+}
+
+// generateResponsesStream executes OpenAI's /v1/responses SSE protocol for GPT-6.2 Astra/Sol, Codex, and Pro reasoning models,
+// streaming live reasoning summary deltas, output text, and stateless multi-turn function calls.
+func (p *OpenAIProvider) generateResponsesStream(ctx context.Context, apiKey, wireModel string, req GenerateRequest, cb StreamCallbacks) (GenerateResult, error) {
+	var input []map[string]any
+
+	for _, m := range req.Messages {
+		if m.Role == "model" {
+			var txt strings.Builder
+			for _, part := range m.Parts {
+				if !part.Thought && part.FunctionCall == nil && part.Text != "" {
+					txt.WriteString(part.Text)
+				}
+			}
+			if txt.Len() > 0 {
+				input = append(input, map[string]any{
+					"role":    "assistant",
+					"content": txt.String(),
+				})
+			}
+			for _, part := range m.Parts {
+				if part.FunctionCall != nil {
+					callID := normalizeOAICallID(part.FunctionCall.ID)
+					argsStr := strings.TrimSpace(string(part.FunctionCall.Args))
+					if argsStr == "" {
+						argsStr = "{}"
+					}
+					input = append(input, map[string]any{
+						"type":      "function_call",
+						"call_id":   callID,
+						"name":      part.FunctionCall.Name,
+						"arguments": argsStr,
+					})
+				}
+			}
+			continue
+		}
+
+		prefix := ""
+		if m.Role == "compaction_summary" {
+			prefix = "[CONVERSATION COMPACTION SUMMARY]\n"
+		}
+		var userParts []map[string]any
+		var plainTexts []string
+		hasImages := false
+
+		for _, part := range m.Parts {
+			if part.FunctionResponse != nil {
+				outBytes, _ := json.Marshal(part.FunctionResponse.Response)
+				rawID := part.FunctionResponse.ID
+				if rawID == "" {
+					rawID = part.FunctionResponse.Name
+				}
+				callID := normalizeOAICallID(rawID)
+				input = append(input, map[string]any{
+					"type":    "function_call_output",
+					"call_id": callID,
+					"output":  string(outBytes),
+				})
+				continue
+			}
+			if part.BlobRef != nil && req.BlobResolver != nil {
+				mime, raw, err := req.BlobResolver(part.BlobRef.SHA256)
+				if err == nil && len(raw) > 0 {
+					if mime == "" {
+						mime = "image/png"
+					}
+					hasImages = true
+					userParts = append(userParts, map[string]any{
+						"type":      "input_image",
+						"image_url": fmt.Sprintf("data:%s;base64,%s", mime, base64.StdEncoding.EncodeToString(raw)),
+					})
+				}
+				continue
+			}
+			if part.Text != "" {
+				t := prefix + part.Text
+				prefix = ""
+				plainTexts = append(plainTexts, t)
+				userParts = append(userParts, map[string]any{"type": "input_text", "text": t})
+			}
+		}
+
+		if hasImages {
+			input = append(input, map[string]any{"role": "user", "content": userParts})
+		} else if len(plainTexts) > 0 {
+			joined := strings.Join(plainTexts, "\n")
+			if n := len(input); n > 0 && input[n-1]["role"] == "user" {
+				if prevStr, ok := input[n-1]["content"].(string); ok {
+					input[n-1]["content"] = prevStr + "\n\n" + joined
+					continue
+				}
+			}
+			input = append(input, map[string]any{"role": "user", "content": joined})
+		}
+	}
+
+	payload := map[string]any{
+		"model":  wireModel,
+		"input":  input,
+		"stream": true,
+	}
+	if strings.TrimSpace(req.SystemPrompt) != "" {
+		payload["instructions"] = req.SystemPrompt
+	}
+
+	maxOut := req.MaxOutputTokens
+	if maxOut > 128_000 {
+		maxOut = 128_000
+	}
+	if maxOut > 0 {
+		payload["max_output_tokens"] = maxOut
+	}
+
+	if isOpenAIReasoningModel(wireModel) {
+		eff := strings.ToLower(strings.TrimSpace(req.Effort))
+		if eff == "" {
+			eff = "high"
+		}
+		if eff == "minimal" || eff == "none" {
+			eff = "low"
+		}
+		payload["reasoning"] = map[string]any{
+			"effort":  eff,
+			"summary": "auto",
+		}
+	}
+
+	if len(req.Tools) > 0 && len(req.OutputSchema) == 0 {
+		var toolsWire []map[string]any
+		for _, ts := range req.Tools {
+			toolsWire = append(toolsWire, map[string]any{
+				"type":        "function",
+				"name":        ts.Name,
+				"description": ts.Description,
+				"parameters":  ts.Parameters,
+			})
+		}
+		payload["tools"] = toolsWire
+	}
+	if len(req.OutputSchema) > 0 {
+		payload["text"] = map[string]any{
+			"format": map[string]any{
+				"type":   "json_schema",
+				"name":   "output",
+				"schema": req.OutputSchema,
+				"strict": false,
+			},
+		}
+	}
+
+	bodyBytes, err := json.Marshal(payload)
+	if err != nil {
+		return GenerateResult{}, err
+	}
+
+	var resp *http.Response
+	for attempt := 0; attempt < 3; attempt++ {
+		httpReq, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/responses", bytes.NewReader(bodyBytes))
+		if reqErr != nil {
+			return GenerateResult{}, reqErr
+		}
+		httpReq.Header.Set("Content-Type", "application/json")
+		httpReq.Header.Set("Accept", "text/event-stream")
+		if apiKey != "" {
+			httpReq.Header.Set("Authorization", "Bearer "+apiKey)
+		}
+		r, doErr := p.httpClient.Do(httpReq)
+		if doErr != nil {
+			if attempt < 2 && ctx.Err() == nil {
+				time.Sleep(time.Duration(400*(attempt+1)) * time.Millisecond)
+				continue
+			}
+			return GenerateResult{}, fmt.Errorf("%s connection error (%s): %w", p.providerName, p.baseURL, doErr)
+		}
+		if (r.StatusCode == http.StatusTooManyRequests || r.StatusCode >= 500) && attempt < 2 {
+			_ = r.Body.Close()
+			time.Sleep(time.Duration(600*(attempt+1)) * time.Millisecond)
+			continue
+		}
+		resp = r
+		break
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+		return GenerateResult{}, fmt.Errorf("%s HTTP %d: %s", p.providerName, resp.StatusCode, strings.TrimSpace(string(errBody)))
+	}
+
+	var thoughtBuf strings.Builder
+	var textBuf strings.Builder
+	var funcCalls []store.FunctionCall
+	var inTok, cachedTok, outTok int
+
+	sc := bufio.NewScanner(resp.Body)
+	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		dataStr := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if dataStr == "" || dataStr == "[DONE]" {
+			continue
+		}
+
+		var ev struct {
+			Type  string `json:"type"`
+			Delta string `json:"delta"`
+			Item  *struct {
+				ID        string `json:"id"`
+				Type      string `json:"type"`
+				CallID    string `json:"call_id"`
+				Name      string `json:"name"`
+				Arguments string `json:"arguments"`
+			} `json:"item"`
+			Error *struct {
+				Message string `json:"message"`
+			} `json:"error"`
+			Response *struct {
+				Error *struct {
+					Message string `json:"message"`
+				} `json:"error"`
+				Usage *struct {
+					InputTokens        int `json:"input_tokens"`
+					OutputTokens       int `json:"output_tokens"`
+					InputTokensDetails *struct {
+						CachedTokens int `json:"cached_tokens"`
+					} `json:"input_tokens_details"`
+				} `json:"usage"`
+			} `json:"response"`
+		}
+		if json.Unmarshal([]byte(dataStr), &ev) != nil {
+			continue
+		}
+
+		switch ev.Type {
+		case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
+			if ev.Delta != "" {
+				thoughtBuf.WriteString(ev.Delta)
+				if cb.OnThoughtDelta != nil {
+					cb.OnThoughtDelta(ev.Delta)
+				}
+			}
+		case "response.reasoning_summary_part.done":
+			if thoughtBuf.Len() > 0 && !strings.HasSuffix(thoughtBuf.String(), "\n") {
+				thoughtBuf.WriteString("\n")
+				if cb.OnThoughtDelta != nil {
+					cb.OnThoughtDelta("\n")
+				}
+			}
+		case "response.output_text.delta":
+			if ev.Delta != "" {
+				textBuf.WriteString(ev.Delta)
+				if cb.OnTextDelta != nil {
+					cb.OnTextDelta(ev.Delta)
+				}
+			}
+		case "response.output_item.done":
+			if ev.Item != nil && ev.Item.Type == "function_call" {
+				cid := ev.Item.CallID
+				if cid == "" {
+					cid = ev.Item.ID
+				}
+				cid = normalizeOAICallID(cid)
+				rawArgs := strings.TrimSpace(ev.Item.Arguments)
+				if rawArgs == "" {
+					rawArgs = "{}"
+				}
+				funcCalls = append(funcCalls, store.FunctionCall{
+					ID:   cid,
+					Name: ev.Item.Name,
+					Args: json.RawMessage(rawArgs),
+				})
+			}
+		case "response.completed":
+			if ev.Response != nil && ev.Response.Usage != nil {
+				inTok = ev.Response.Usage.InputTokens
+				outTok = ev.Response.Usage.OutputTokens
+				if ev.Response.Usage.InputTokensDetails != nil {
+					cachedTok = ev.Response.Usage.InputTokensDetails.CachedTokens
+				}
+			}
+		case "response.failed", "error":
+			msg := "stream failed"
+			if ev.Error != nil && ev.Error.Message != "" {
+				msg = ev.Error.Message
+			} else if ev.Response != nil && ev.Response.Error != nil && ev.Response.Error.Message != "" {
+				msg = ev.Response.Error.Message
+			}
+			return GenerateResult{}, fmt.Errorf("%s error: %s", p.providerName, msg)
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return GenerateResult{}, err
+	}
+
+	var parts []store.MessagePart
+	if thoughtBuf.Len() > 0 {
+		parts = append(parts, store.MessagePart{Thought: true, Text: strings.TrimSpace(thoughtBuf.String())})
+	}
+	if textBuf.Len() > 0 {
+		parts = append(parts, store.MessagePart{Text: textBuf.String()})
+	}
+	for i := range funcCalls {
+		fc := funcCalls[i]
+		parts = append(parts, store.MessagePart{FunctionCall: &fc})
+	}
+
+	return GenerateResult{
+		Parts:        parts,
+		InputTokens:  inTok,
+		CachedTokens: cachedTok,
+		OutputTokens: outTok,
+		CostUSD:      estimateOpenAICostUSD(wireModel, inTok, cachedTok, outTok),
 	}, nil
 }
