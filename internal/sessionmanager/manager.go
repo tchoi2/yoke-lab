@@ -107,16 +107,34 @@ type FullSessionDetails struct {
 }
 
 type sessionActor struct {
-	meta   store.SessionMeta
-	store  *store.SessionStore
-	eng    *engine.Engine
-	wakeCh chan struct{}
+	meta     store.SessionMeta
+	store    *store.SessionStore
+	eng      *engine.Engine
+	wakeCh   chan struct{}
+	stopCh   chan struct{}
+	doneCh   chan struct{}
+	stopOnce sync.Once
 
 	mu          sync.Mutex
 	running     bool
 	cancelRun   context.CancelFunc
 	lastOutcome engine.TurnOutcome
 	subs        map[chan engine.Event]struct{}
+}
+
+func (a *sessionActor) stop() {
+	a.stopOnce.Do(func() {
+		close(a.stopCh)
+	})
+}
+
+func (a *sessionActor) isStopped() bool {
+	select {
+	case <-a.stopCh:
+		return true
+	default:
+		return false
+	}
 }
 
 func (a *sessionActor) isRunning() bool {
@@ -359,6 +377,8 @@ func (m *Manager) registerActor(meta store.SessionMeta, st *store.SessionStore) 
 		meta:   meta,
 		store:  st,
 		wakeCh: make(chan struct{}, 1),
+		stopCh: make(chan struct{}),
+		doneCh: make(chan struct{}),
 		subs:   make(map[chan engine.Event]struct{}),
 	}
 	eng := engine.New(meta.ID, meta.Cwd, meta.Kind, sessCfg, st, m.prov, m)
@@ -420,6 +440,7 @@ func (m *Manager) Subscribe(sessionID string) (chan engine.Event, func(), error)
 }
 
 func (m *Manager) runActorLoop(act *sessionActor) {
+	defer close(act.doneCh)
 	defer m.wg.Done()
 	leaseTicker := time.NewTicker(10 * time.Second)
 	defer leaseTicker.Stop()
@@ -428,10 +449,12 @@ func (m *Manager) runActorLoop(act *sessionActor) {
 		select {
 		case <-m.ctx.Done():
 			return
+		case <-act.stopCh:
+			return
 		case <-leaseTicker.C:
 			_ = act.store.AcquireLease(m.holderID, "serve", 30*time.Second)
 		case <-act.wakeCh:
-			for m.ctx.Err() == nil {
+			for m.ctx.Err() == nil && !act.isStopped() {
 				// Never start a new turn if session has paused/orphaned runs awaiting Resume!
 				if ds := act.store.DeriveState(false); ds.UIState == "paused" {
 					m.syncActorIndex(act)
@@ -1026,11 +1049,13 @@ func (m *Manager) ArchiveSession(sessionID string) error {
 		if act.meta.WorktreePath != "" {
 			pruneCleanWorktree(act.meta.WorktreePath)
 		}
-		_ = act.store.ReleaseLease(m.holderID)
-		_ = act.store.Close()
 		m.mu.Lock()
 		delete(m.actors, sessionID)
 		m.mu.Unlock()
+		act.stop()
+		<-act.doneCh
+		_ = act.store.ReleaseLease(m.holderID)
+		_ = act.store.Close()
 	}
 	return m.daemon.SetSessionArchived(sessionID, true)
 }

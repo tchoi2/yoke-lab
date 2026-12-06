@@ -55,8 +55,10 @@ type Registry struct {
 	Sessions    SessionController
 	OnBashChunk func(callID, chunk string)
 
-	mu        sync.Mutex
-	readHashes map[string]string
+	mu              sync.Mutex
+	readHashes      map[string]string
+	modelHintOnce   sync.Once
+	cachedModelHint string
 }
 
 func NewRegistry(sessionID, cwd string, st *store.SessionStore) *Registry {
@@ -105,25 +107,31 @@ func (r *Registry) Specs() []provider.ToolSpec {
 	}
 
 	if !r.FlushOnly {
-		specs = append(specs,
-			provider.ToolSpec{
+		if !r.ReadOnly {
+			specs = append(specs, provider.ToolSpec{
 				Name:        "bash",
 				Description: "Execute a bash command in cwd. Output is bounded to 32KB / 2048 lines.",
 				Parameters:  json.RawMessage(`{"type":"object","properties":{"command":{"type":"string"},"timeout_sec":{"type":"integer","description":"Timeout in seconds (default 120, max 600)"},"cwd":{"type":"string","description":"Optional subdirectory"}},"required":["command"]}`),
-			},
-			provider.ToolSpec{
-				Name:        "view_image",
-				Description: "Load a PNG/JPEG/WEBP/GIF image file into visual context.",
-				Parameters:  json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}`),
-			},
-		)
-
-		modelHint := "Omit 'model' to inherit this parent session's model & effort."
-		if r.Sessions != nil {
-			if h := strings.TrimSpace(r.Sessions.AvailableModelsHint()); h != "" {
-				modelHint = "Omit 'model' to inherit parent's model & effort, or choose from ready models: " + h
-			}
+			})
 		}
+		specs = append(specs, provider.ToolSpec{
+			Name:        "view_image",
+			Description: "Load a PNG/JPEG/WEBP/GIF image file into visual context.",
+			Parameters:  json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}`),
+		})
+
+		// Snapshot the ready-models hint once per registry so dynamic local
+		// `/v1/models` changes never mutate tool schemas mid-session and bust
+		// the provider prompt cache.
+		r.modelHintOnce.Do(func() {
+			r.cachedModelHint = "Omit 'model' to inherit this parent session's model & effort."
+			if r.Sessions != nil {
+				if h := strings.TrimSpace(r.Sessions.AvailableModelsHint()); h != "" {
+					r.cachedModelHint = "Omit 'model' to inherit parent's model & effort, or choose from ready models: " + h
+				}
+			}
+		})
+		modelHint := r.cachedModelHint
 
 		if r.Subagents != nil && !r.ReadOnly {
 			subParams, _ := json.Marshal(map[string]any{
@@ -383,6 +391,9 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 	case "bash":
 		if r.FlushOnly {
 			return ExecOutput{}, errors.New("bash is disabled during pre-compaction memory flush")
+		}
+		if r.ReadOnly {
+			return ExecOutput{}, errors.New("bash is disabled in read-only mode")
 		}
 		var args struct {
 			Command    string `json:"command"`

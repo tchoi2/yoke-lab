@@ -88,22 +88,30 @@ func LoadCompactGuide(cwd string, customPath ...string) string {
 
 // BuildMemoryFlushPrompt builds Stage 1 of harness compaction: flushing durable state to MEMORY.md and memory/YYYY-MM-DD.md.
 func BuildMemoryFlushPrompt(cwd, memoryFile string, customPath ...string) string {
+	return BuildMemoryFlushPromptWithTurns(cwd, memoryFile, nil, customPath...)
+}
+
+// BuildMemoryFlushPromptWithTurns includes the rendered conversation segment about to be
+// compacted so the isolated flush sub-agent can actually inspect and persist durable state.
+func BuildMemoryFlushPromptWithTurns(cwd, memoryFile string, toCompact []store.Message, customPath ...string) string {
 	guide := LoadCompactGuide(cwd, customPath...)
 	todayLog := filepath.Join("memory", time.Now().Format("2006-01-02")+".md")
-	return fmt.Sprintf(`[PRE-COMPACTION MEMORY FLUSH]
+	var sb strings.Builder
+	sb.WriteString(fmt.Sprintf(`[PRE-COMPACTION MEMORY FLUSH]
 Context compaction is starting. Before older turns are summarized, persist any durable state, active workers, lessons learned, or open tasks using write/edit to %q (and append daily notes to %q if appropriate).
 Guidance:
 %s
-When finished updating memory files (or if no file edits are needed), reply briefly confirming flush completion.`, memoryFile, todayLog, guide)
+When finished updating memory files (or if no file edits are needed), reply briefly confirming flush completion.`, memoryFile, todayLog, guide))
+	if len(toCompact) > 0 {
+		sb.WriteString("\n\n--- CONVERSATION SEGMENT ABOUT TO BE COMPACTED ---\n")
+		sb.WriteString(RenderTranscript(toCompact))
+	}
+	return sb.String()
 }
 
-// BuildSummaryPrompt builds Stage 2 of harness compaction over a transcript render of toCompact.
-func BuildSummaryPrompt(cwd string, toCompact []store.Message, customPath ...string) string {
-	guide := LoadCompactGuide(cwd, customPath...)
+// RenderTranscript formats messages with bounded tool args/results for compaction prompts.
+func RenderTranscript(toCompact []store.Message) string {
 	var sb strings.Builder
-	sb.WriteString("[COMPACTION SUMMARY REQUEST]\n")
-	sb.WriteString(guide)
-	sb.WriteString("\n\n--- CONVERSATION SEGMENT TO SUMMARIZE ---\n")
 	for _, m := range toCompact {
 		sb.WriteString(fmt.Sprintf("\n[%s]\n", strings.ToUpper(m.Role)))
 		for _, p := range m.Parts {
@@ -118,6 +126,17 @@ func BuildSummaryPrompt(cwd string, toCompact []store.Message, customPath ...str
 			}
 		}
 	}
+	return sb.String()
+}
+
+// BuildSummaryPrompt builds Stage 2 of harness compaction over a transcript render of toCompact.
+func BuildSummaryPrompt(cwd string, toCompact []store.Message, customPath ...string) string {
+	guide := LoadCompactGuide(cwd, customPath...)
+	var sb strings.Builder
+	sb.WriteString("[COMPACTION SUMMARY REQUEST]\n")
+	sb.WriteString(guide)
+	sb.WriteString("\n\n--- CONVERSATION SEGMENT TO SUMMARIZE ---\n")
+	sb.WriteString(RenderTranscript(toCompact))
 	return sb.String()
 }
 

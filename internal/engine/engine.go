@@ -857,7 +857,7 @@ func (e *Engine) CompactNow(ctx context.Context, runID, mode string, tokBefore i
 			CompactMode: mode, CompactPercent: sc.CompactPercent, CompactTokens: sc.CompactTokens,
 		}, []byte("memory flush"), nil)
 		if serr == nil && e.Store.StartRun(store.Run{ID: flushRunID, AgentID: flushID, ConfigSnapshotID: snapID, TriggerSource: "compact_flush"}) == nil {
-			_, _ = e.Store.AppendMessage(flushID, flushRunID, 0, tg, "user", []store.MessagePart{{Text: compact.BuildMemoryFlushPrompt(e.Cwd, sc.MemoryFile, sc.CompactPromptPath)}})
+			_, _ = e.Store.AppendMessage(flushID, flushRunID, 0, tg, "user", []store.MessagePart{{Text: compact.BuildMemoryFlushPromptWithTurns(e.Cwd, sc.MemoryFile, toCompact, sc.CompactPromptPath)}})
 			e.mu.Lock()
 			sysP := e.cachedPrefix
 			e.mu.Unlock()
