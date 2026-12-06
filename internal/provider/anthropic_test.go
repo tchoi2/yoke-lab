@@ -84,6 +84,22 @@ func TestBuildAnthropicPayloadSkipsThinkingBlockForCacheBreakpoint(t *testing.T)
 	}
 }
 
+func TestMarkLastCacheableMessageBlockSkipsEmptyText(t *testing.T) {
+	msgs := []map[string]any{
+		{"role": "user", "content": []map[string]any{{"type": "text", "text": "real prompt"}}},
+		{"role": "assistant", "content": []map[string]any{{"type": "text", "text": "   \n\t  "}}},
+	}
+	markLastCacheableMessageBlock(msgs)
+	emptyBlock := msgs[1]["content"].([]map[string]any)[0]
+	if _, has := emptyBlock["cache_control"]; has {
+		t.Fatalf("whitespace-only text block must not receive cache_control (Anthropic HTTP 400)")
+	}
+	firstBlock := msgs[0]["content"].([]map[string]any)[0]
+	if cc, _ := firstBlock["cache_control"].(map[string]string); cc["type"] != "ephemeral" {
+		t.Fatalf("expected fallback to preceding non-empty text block, got %#v", firstBlock["cache_control"])
+	}
+}
+
 func TestAnthropicGenerateStreamCacheAccountingAndOpusPricing(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")

@@ -285,7 +285,7 @@ func buildAnthropicPayload(req GenerateRequest) (string, map[string]any) {
 						},
 					})
 				}
-			case !p.Thought && p.Text != "":
+			case !p.Thought && strings.TrimSpace(prefix+p.Text) != "":
 				t := prefix + p.Text
 				prefix = ""
 				blocks = append(blocks, map[string]any{
@@ -383,6 +383,11 @@ func markLastCacheableMessageBlock(msgs []map[string]any) {
 			if btype == "thinking" || btype == "redacted_thinking" {
 				continue
 			}
+			if btype == "text" {
+				if txt, _ := blocks[j]["text"].(string); strings.TrimSpace(txt) == "" {
+					continue
+				}
+			}
 			blocks[j]["cache_control"] = map[string]string{"type": "ephemeral"}
 			return
 		}
@@ -392,6 +397,8 @@ func markLastCacheableMessageBlock(msgs []map[string]any) {
 func anthropicPricingPerMillion(wireModel string) (input, cacheWrite, cacheRead, output float64) {
 	lower := strings.ToLower(wireModel)
 	switch {
+	case strings.Contains(lower, "haiku-4-5") || strings.Contains(lower, "haiku-4.5"):
+		return 1.00, 1.25, 0.10, 5.00
 	case strings.Contains(lower, "haiku"):
 		return 0.80, 1.00, 0.08, 4.00
 	case strings.Contains(lower, "opus"):

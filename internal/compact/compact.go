@@ -109,6 +109,10 @@ When finished updating memory files (or if no file edits are needed), reply brie
 	return sb.String()
 }
 
+// MaxRenderedTranscriptBytes bounds the rendered compaction transcript (~64k tokens)
+// so pathological thousand-turn histories cannot overflow 200k/262k provider windows in Stage 1 or Stage 2.
+const MaxRenderedTranscriptBytes = 256 * 1024
+
 // RenderTranscript formats messages with bounded tool args/results for compaction prompts.
 func RenderTranscript(toCompact []store.Message) string {
 	var sb strings.Builder
@@ -126,7 +130,15 @@ func RenderTranscript(toCompact []store.Message) string {
 			}
 		}
 	}
-	return sb.String()
+	full := sb.String()
+	if len(full) <= MaxRenderedTranscriptBytes {
+		return full
+	}
+	const marker = "\n\n...[middle of transcript omitted to fit compaction window]...\n\n"
+	budget := MaxRenderedTranscriptBytes - len(marker)
+	head := budget / 3
+	tail := budget - head
+	return full[:head] + marker + full[len(full)-tail:]
 }
 
 // BuildSummaryPrompt builds Stage 2 of harness compaction over a transcript render of toCompact.

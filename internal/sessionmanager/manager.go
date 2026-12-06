@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,7 +25,10 @@ import (
 
 const MaxNoticeBytes = 2048
 
-var ErrDailyBudgetExceeded = errors.New("daily non-interactive USD budget exceeded")
+var (
+	ErrDailyBudgetExceeded = errors.New("daily non-interactive USD budget exceeded")
+	ErrSessionArchived     = errors.New("session is archived")
+)
 
 type CreateSessionReq struct {
 	ID                 string            `json:"id,omitempty"`
@@ -117,6 +121,7 @@ type sessionActor struct {
 
 	mu          sync.Mutex
 	running     bool
+	closing     bool
 	cancelRun   context.CancelFunc
 	lastOutcome engine.TurnOutcome
 	subs        map[chan engine.Event]struct{}
@@ -126,6 +131,12 @@ func (a *sessionActor) stop() {
 	a.stopOnce.Do(func() {
 		close(a.stopCh)
 	})
+	a.mu.Lock()
+	for ch := range a.subs {
+		delete(a.subs, ch)
+		close(ch)
+	}
+	a.mu.Unlock()
 }
 
 func (a *sessionActor) isStopped() bool {
@@ -135,6 +146,12 @@ func (a *sessionActor) isStopped() bool {
 	default:
 		return false
 	}
+}
+
+func (a *sessionActor) isClosing() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.closing || a.isStopped()
 }
 
 func (a *sessionActor) isRunning() bool {
@@ -350,6 +367,11 @@ func (m *Manager) ensureActor(id string) (*sessionActor, error) {
 		_ = st.Close()
 		return nil, err
 	}
+	if meta.Archived {
+		_ = st.ReleaseLease(m.holderID)
+		_ = st.Close()
+		return nil, fmt.Errorf("%w: %s", ErrSessionArchived, id)
+	}
 
 	// Note: Do NOT auto-replay or auto-wipe unfinished runs/steps on startup!
 	// If liveRuns > 0 or openSteps > 0 with no runner, DeriveState(false) == "paused" -> awaits explicit Resume!
@@ -404,6 +426,9 @@ func (m *Manager) registerActor(meta store.SessionMeta, st *store.SessionStore) 
 }
 
 func (a *sessionActor) wake() {
+	if a.isClosing() {
+		return
+	}
 	select {
 	case a.wakeCh <- struct{}{}:
 	default:
@@ -428,12 +453,18 @@ func (m *Manager) Subscribe(sessionID string) (chan engine.Event, func(), error)
 	}
 	ch := make(chan engine.Event, 128)
 	act.mu.Lock()
+	if act.closing || act.isStopped() {
+		act.mu.Unlock()
+		return nil, nil, fmt.Errorf("%w: %s", ErrSessionArchived, sessionID)
+	}
 	act.subs[ch] = struct{}{}
 	act.mu.Unlock()
 	unsub := func() {
 		act.mu.Lock()
-		delete(act.subs, ch)
-		close(ch)
+		if _, ok := act.subs[ch]; ok {
+			delete(act.subs, ch)
+			close(ch)
+		}
 		act.mu.Unlock()
 	}
 	return ch, unsub, nil
@@ -836,6 +867,9 @@ func (m *Manager) SubmitTyped(sessionID string, explicitKind store.SubmissionKin
 	if err != nil {
 		return 0, err
 	}
+	if act.isClosing() {
+		return 0, fmt.Errorf("%w: %s", ErrSessionArchived, sessionID)
+	}
 	if mode == "" {
 		mode = store.DeliveryFollowUp
 	}
@@ -1038,25 +1072,44 @@ func (m *Manager) CompactSession(ctx context.Context, sessionID, mode string) er
 // ArchiveSession enforces the strict Settled invariant: refuses with ErrArchiveRequiresSettled if ANY work is live, paused, or queued!
 func (m *Manager) ArchiveSession(sessionID string) error {
 	act, err := m.ensureActor(sessionID)
-	if err == nil {
-		ds := act.store.DeriveState(act.isRunning())
-		if !ds.IsSettled {
-			return store.ErrArchiveRequiresSettled
+	if err != nil {
+		if errors.Is(err, ErrSessionArchived) {
+			return m.daemon.SetSessionArchived(sessionID, true)
 		}
-		if err := act.store.SetArchived(true); err != nil {
-			return err
-		}
-		if act.meta.WorktreePath != "" {
-			pruneCleanWorktree(act.meta.WorktreePath)
-		}
-		m.mu.Lock()
-		delete(m.actors, sessionID)
-		m.mu.Unlock()
-		act.stop()
-		<-act.doneCh
-		_ = act.store.ReleaseLease(m.holderID)
-		_ = act.store.Close()
+		return err
 	}
+
+	act.mu.Lock()
+	if act.running || act.closing {
+		act.mu.Unlock()
+		return store.ErrArchiveRequiresSettled
+	}
+	ds := act.store.DeriveState(false)
+	if !ds.IsSettled {
+		act.mu.Unlock()
+		return store.ErrArchiveRequiresSettled
+	}
+	act.closing = true
+	act.mu.Unlock()
+
+	m.mu.Lock()
+	delete(m.actors, sessionID)
+	m.mu.Unlock()
+
+	// Stop and join runActorLoop BEFORE mutating/closing session.db or pruning the git worktree
+	// so zero concurrent ticks or wakeups can race with worktree removal or DB close.
+	act.stop()
+	<-act.doneCh
+
+	if err := act.store.SetArchived(true); err != nil {
+		_ = act.store.Close()
+		return err
+	}
+	if act.meta.WorktreePath != "" {
+		pruneCleanWorktree(act.meta.WorktreePath)
+	}
+	_ = act.store.ReleaseLease(m.holderID)
+	_ = act.store.Close()
 	return m.daemon.SetSessionArchived(sessionID, true)
 }
 
@@ -1173,7 +1226,22 @@ func (m *Manager) AvailableModelsHint() string {
 			ready = append(ready, spec.ID)
 		}
 	}
+	sort.Strings(ready)
 	return strings.Join(ready, ", ")
+}
+
+// ProviderKeyFingerprint tracks configured non-local provider keys so tool schemas remain frozen
+// across 15s local /v1/models polls while refreshing automatically if keys are added in Settings.
+func (m *Manager) ProviderKeyFingerprint() string {
+	var parts []string
+	for _, ps := range m.ProviderStatuses() {
+		if ps.Name == "local" {
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("%s=%v", ps.Name, ps.Configured))
+	}
+	sort.Strings(parts)
+	return strings.Join(parts, "|")
 }
 
 func (m *Manager) CreateWorkerSession(ctx context.Context, parentID, title, cwd, prompt, template, model, effort string, worktree bool) (store.SessionMeta, error) {
