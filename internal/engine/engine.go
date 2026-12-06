@@ -768,7 +768,11 @@ func (e *Engine) RunSubagentAtDepth(ctx context.Context, parentAgentID string, d
 	}
 
 	asm := prompt.AssembleSubagent(e.Cwd)
-	subSys := fmt.Sprintf("You are a focused TAWL subagent (Role: %s, Depth: %d/%d). Operate directly with your available tools (read, bash, etc.) and answer concisely with concrete findings.\n\n%s", role, depth, sc.MaxDepth, asm.SystemPrompt)
+	obsGuard := ""
+	if readOnly {
+		obsGuard = " Observer guardrail (read_only=true): use bash strictly for non-destructive inspection (rg, find, git status/log/diff, date); never modify files, git state, or processes."
+	}
+	subSys := fmt.Sprintf("You are a focused TAWL subagent (Role: %s, Depth: %d/%d). Operate directly with your available tools (read, bash, etc.) and answer concisely with concrete findings.%s\n\n%s", role, depth, sc.MaxDepth, obsGuard, asm.SystemPrompt)
 	snapID, err := e.Store.CreateConfigSnapshot(store.ConfigSnapshot{
 		ID:             "snap_" + strings.ReplaceAll(uuid.NewString()[:10], "-", ""),
 		Model:          sc.Model,
@@ -845,6 +849,8 @@ func (e *Engine) CompactNow(ctx context.Context, runID, mode string, tokBefore i
 	}
 
 	memFlushed := false
+	var flushInTok, flushCachedTok, flushOutTok int
+	var flushCostUSD float64
 	if mode != "native" && sc.MemoryFile != "" {
 		flushID := "flush_" + strings.ReplaceAll(uuid.NewString()[:8], "-", "")
 		_ = e.Store.EnsureAgentAtDepth(flushID, "root", 1, "compactor_flush", "memory flush")
@@ -852,16 +858,25 @@ func (e *Engine) CompactNow(ctx context.Context, runID, mode string, tokBefore i
 		flushReg.FlushOnly = true
 		tg := e.Store.NextTurnGroupID(flushID)
 		flushRunID := "run_" + flushID
+		flushSc := sc
+		if flushSc.Effort == "high" || flushSc.Effort == "xhigh" {
+			flushSc.Effort = provider.NormalizeEffort(flushSc.Model, "medium")
+		}
 		snapID, serr := e.Store.CreateConfigSnapshot(store.ConfigSnapshot{
-			ID: "snap_" + flushID, Model: sc.Model, Effort: sc.Effort, Cwd: e.Cwd,
-			CompactMode: mode, CompactPercent: sc.CompactPercent, CompactTokens: sc.CompactTokens,
+			ID: "snap_" + flushID, Model: flushSc.Model, Effort: flushSc.Effort, Cwd: e.Cwd,
+			CompactMode: mode, CompactPercent: flushSc.CompactPercent, CompactTokens: flushSc.CompactTokens,
 		}, []byte("memory flush"), nil)
 		if serr == nil && e.Store.StartRun(store.Run{ID: flushRunID, AgentID: flushID, ConfigSnapshotID: snapID, TriggerSource: "compact_flush"}) == nil {
-			_, _ = e.Store.AppendMessage(flushID, flushRunID, 0, tg, "user", []store.MessagePart{{Text: compact.BuildMemoryFlushPrompt(e.Cwd, sc.MemoryFile, sc.CompactPromptPath)}})
+			_, _ = e.Store.AppendMessage(flushID, flushRunID, 0, tg, "user", []store.MessagePart{{Text: compact.BuildMemoryFlushPromptWithTurns(e.Cwd, sc.MemoryFile, toCompact, sc.CompactPromptPath)}})
 			e.mu.Lock()
 			sysP := e.cachedPrefix
 			e.mu.Unlock()
-			if _, ferr := e.executeAgentLoop(ctx, flushID, flushRunID, tg, sysP, sc, flushReg, nil, 8, false); ferr == nil {
+			flushOut, ferr := e.executeAgentLoop(ctx, flushID, flushRunID, tg, sysP, flushSc, flushReg, nil, 8, false)
+			flushInTok = flushOut.InputTokens
+			flushCachedTok = flushOut.CachedTokens
+			flushOutTok = flushOut.OutputTokens
+			flushCostUSD = flushOut.CostUSD
+			if ferr == nil {
 				memFlushed = true
 				_ = e.Store.FinishRun(flushRunID, store.RunStateSucceeded, "")
 			} else {
@@ -918,9 +933,14 @@ func (e *Engine) CompactNow(ctx context.Context, runID, mode string, tokBefore i
 		}
 		return err
 	}
+	totalIn := flushInTok + genRes.InputTokens
+	totalCached := flushCachedTok + genRes.CachedTokens
+	totalOut := flushOutTok + genRes.OutputTokens
+	totalCost := flushCostUSD + genRes.CostUSD
+
 	if compStepID > 0 {
-		_ = e.Store.TransitionStep(compStepID, store.StepStateCompleting, genRes.InputTokens, genRes.CachedTokens, genRes.OutputTokens, genRes.CostUSD, "")
-		_ = e.Store.TransitionStep(compStepID, store.StepStateSettled, genRes.InputTokens, genRes.CachedTokens, genRes.OutputTokens, genRes.CostUSD, "")
+		_ = e.Store.TransitionStep(compStepID, store.StepStateCompleting, totalIn, totalCached, totalOut, totalCost, "")
+		_ = e.Store.TransitionStep(compStepID, store.StepStateSettled, totalIn, totalCached, totalOut, totalCost, "")
 	}
 
 	asm := prompt.Assemble(e.Cwd, e.Kind, sc.MemoryFile)
@@ -934,9 +954,9 @@ func (e *Engine) CompactNow(ctx context.Context, runID, mode string, tokBefore i
 		RunID:        runID,
 		AgentID:      "root",
 		Text:         fmt.Sprintf("Compacted %d messages (%s mode, memory_flushed=%v)", len(ids), mode, memFlushed),
-		InputTokens:  genRes.InputTokens,
-		OutputTokens: genRes.OutputTokens,
-		CostUSD:      genRes.CostUSD,
+		InputTokens:  totalIn,
+		OutputTokens: totalOut,
+		CostUSD:      totalCost,
 	})
 	return nil
 }

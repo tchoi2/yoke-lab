@@ -48,15 +48,48 @@ type ExecOutput struct {
 type Registry struct {
 	SessionID   string
 	Cwd         string
-	ReadOnly    bool // True for read_only subagents or pre-compaction memory flush overrides
-	FlushOnly   bool // True during Stage 1 memory flush (allows ONLY read, write, edit)
+	ReadOnly    bool // True for observer subagents & KindHeartbeat: hides write/edit/orchestration tools while keeping bash for UNIX inspection
+	FlushOnly   bool // True during Stage 1 memory flush (allows ONLY read, write, edit; disables bash)
 	Store       *store.SessionStore
 	Subagents   SubagentRunner
 	Sessions    SessionController
 	OnBashChunk func(callID, chunk string)
 
-	mu        sync.Mutex
-	readHashes map[string]string
+	mu              sync.Mutex
+	readHashes      map[string]string
+	hasModelHint    bool
+	modelHintFP     string
+	cachedModelHint string
+}
+
+// providerKeyFingerprinter is optionally implemented by SessionController so Registry freezes
+// tool schemas across 15s local /v1/models polls while still refreshing if cloud API keys are added in Settings.
+type providerKeyFingerprinter interface {
+	ProviderKeyFingerprint() string
+}
+
+func (r *Registry) resolveModelHint() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	fp := "static"
+	if pf, ok := r.Sessions.(providerKeyFingerprinter); ok {
+		fp = pf.ProviderKeyFingerprint()
+	}
+	if r.hasModelHint && r.modelHintFP == fp {
+		return r.cachedModelHint
+	}
+
+	hint := "Omit 'model' to inherit this parent session's model & effort."
+	if r.Sessions != nil {
+		if h := strings.TrimSpace(r.Sessions.AvailableModelsHint()); h != "" {
+			hint = "Omit 'model' to inherit parent's model & effort, or choose from ready models: " + h
+		}
+	}
+	r.cachedModelHint = hint
+	r.modelHintFP = fp
+	r.hasModelHint = true
+	return hint
 }
 
 func NewRegistry(sessionID, cwd string, st *store.SessionStore) *Registry {
@@ -118,12 +151,7 @@ func (r *Registry) Specs() []provider.ToolSpec {
 			},
 		)
 
-		modelHint := "Omit 'model' to inherit this parent session's model & effort."
-		if r.Sessions != nil {
-			if h := strings.TrimSpace(r.Sessions.AvailableModelsHint()); h != "" {
-				modelHint = "Omit 'model' to inherit parent's model & effort, or choose from ready models: " + h
-			}
-		}
+		modelHint := r.resolveModelHint()
 
 		if r.Subagents != nil && !r.ReadOnly {
 			subParams, _ := json.Marshal(map[string]any{
@@ -131,7 +159,7 @@ func (r *Registry) Specs() []provider.ToolSpec {
 				"properties": map[string]any{
 					"role":      map[string]any{"type": "string"},
 					"prompt":    map[string]any{"type": "string"},
-					"read_only": map[string]any{"type": "boolean", "description": "Default true"},
+					"read_only": map[string]any{"type": "boolean", "description": "Observer mode (default true): hides write, edit, and session-mutation tools; bash remains available for read-only inspection (rg, find, git status/diff/log)."},
 					"model":     map[string]any{"type": "string", "description": modelHint},
 					"effort":    map[string]any{"type": "string", "description": "Optional reasoning effort (minimal|low|medium|high|xhigh); omit to inherit parent"},
 				},

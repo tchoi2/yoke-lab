@@ -166,6 +166,12 @@ func (r *RouterProvider) probeLocalModels() ([]ModelSpec, bool) {
 	ok := err == nil && len(specs) > 0
 
 	r.mu.Lock()
+	if !ok && r.cachedLocalOK && time.Since(r.cachedLocalTime) < 5*time.Minute {
+		// Retain last-known local GPU models across transient poll timeouts so catalogs don't flap.
+		specs, ok = r.cachedLocal, r.cachedLocalOK
+		r.mu.Unlock()
+		return specs, ok
+	}
 	r.cachedLocal = specs
 	r.cachedLocalOK = ok
 	r.cachedLocalTime = time.Now()
