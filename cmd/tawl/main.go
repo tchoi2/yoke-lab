@@ -91,6 +91,8 @@ func run(args []string) error {
 			return cmdServe(args[1:])
 		case "sessions", "session":
 			return cmdSessions(args[1:])
+		case "agents", "agent":
+			return cmdAgents(args[1:])
 		case "bots", "bot", "templates":
 			return cmdBots(args[0], args[1:])
 		case "create":
