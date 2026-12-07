@@ -22,6 +22,7 @@ import (
 	"github.com/tchoi2/tawl/internal/engine"
 	"github.com/tchoi2/tawl/internal/provider"
 	"github.com/tchoi2/tawl/internal/sessionmanager"
+	"github.com/tchoi2/tawl/internal/spec"
 	"github.com/tchoi2/tawl/internal/store"
 	"github.com/tchoi2/tawl/internal/templates"
 )
@@ -75,6 +76,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/agents/{id}/links", s.handleAddExternalLink)
 	mux.HandleFunc("DELETE /v1/agents/{id}/links/{linkID}", s.handleRemoveExternalLink)
 	mux.HandleFunc("GET /v1/tasks", s.handleListTasks)
+	mux.HandleFunc("GET /v1/specs", s.handleListSpecs)
+	mux.HandleFunc("POST /v1/specs/compile", s.handleCompileSpec)
+	mux.HandleFunc("GET /v1/specs/{ref...}", s.handleGetSpec)
 	mux.HandleFunc("GET /v1/resolve/{ref...}", s.handleResolveRef)
 	return mux
 }
@@ -677,6 +681,59 @@ func (s *Server) handleResolveRef(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
+func writeSpecErr(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, spec.ErrNotFound), errors.Is(err, spec.ErrUnknownHarness):
+		writeErr(w, http.StatusNotFound, err)
+	case errors.Is(err, spec.ErrDirtySpecRemote),
+		errors.Is(err, spec.ErrOverrideRequiresIdle),
+		errors.Is(err, spec.ErrOverrideWeakensPolicy),
+		errors.Is(err, spec.ErrSecurityPolicyGap),
+		errors.Is(err, spec.ErrHarnessNotAllowed),
+		errors.Is(err, spec.ErrInvalidSpec),
+		errors.Is(err, spec.ErrExtendsUnsupported):
+		writeErr(w, http.StatusBadRequest, err)
+	default:
+		writeErr(w, http.StatusInternalServerError, err)
+	}
+}
+
+func (s *Server) handleListSpecs(w http.ResponseWriter, r *http.Request) {
+	specs, err := s.mgr.ListSpecs()
+	if err != nil {
+		writeSpecErr(w, err)
+		return
+	}
+	if specs == nil {
+		specs = []spec.IndexedSpec{}
+	}
+	writeJSON(w, http.StatusOK, specs)
+}
+
+func (s *Server) handleGetSpec(w http.ResponseWriter, r *http.Request) {
+	ref := r.PathValue("ref")
+	sp, err := s.mgr.GetSpec(ref)
+	if err != nil {
+		writeSpecErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, sp)
+}
+
+func (s *Server) handleCompileSpec(w http.ResponseWriter, r *http.Request) {
+	var req spec.CompileRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	compiled, err := s.mgr.CompileSpec(req)
+	if err != nil {
+		writeSpecErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, compiled)
+}
+
 func (s *Server) handleAddAgentTag(w http.ResponseWriter, r *http.Request) {
 	var req AddTagRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -1066,6 +1123,24 @@ func (c *Client) ListTasks(ctx context.Context, f store.TaskFilter) ([]store.Tas
 func (c *Client) ResolveRef(ctx context.Context, ref string) (store.ResolvedRef, error) {
 	var out store.ResolvedRef
 	err := c.doJSON(ctx, http.MethodGet, "/v1/resolve/"+escapePathSegments(ref), nil, &out)
+	return out, err
+}
+
+func (c *Client) ListSpecs(ctx context.Context) ([]spec.IndexedSpec, error) {
+	var out []spec.IndexedSpec
+	err := c.doJSON(ctx, http.MethodGet, "/v1/specs", nil, &out)
+	return out, err
+}
+
+func (c *Client) GetSpec(ctx context.Context, ref string) (spec.IndexedSpec, error) {
+	var out spec.IndexedSpec
+	err := c.doJSON(ctx, http.MethodGet, "/v1/specs/"+escapePathSegments(ref), nil, &out)
+	return out, err
+}
+
+func (c *Client) CompileSpec(ctx context.Context, req spec.CompileRequest) (spec.CompiledPolicy, error) {
+	var out spec.CompiledPolicy
+	err := c.doJSON(ctx, http.MethodPost, "/v1/specs/compile", req, &out)
 	return out, err
 }
 

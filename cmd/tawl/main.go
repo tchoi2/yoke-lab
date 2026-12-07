@@ -93,6 +93,8 @@ func run(args []string) error {
 			return cmdSessions(args[1:])
 		case "agents", "agent":
 			return cmdAgents(args[1:])
+		case "specs", "spec":
+			return cmdSpecs(args[1:])
 		case "bots", "bot", "templates":
 			return cmdBots(args[0], args[1:])
 		case "create":
