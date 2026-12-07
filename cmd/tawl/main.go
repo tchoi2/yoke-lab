@@ -40,7 +40,46 @@ func main() {
 	}
 }
 
+// extractGlobalFlags strips --server from args (anywhere) and returns it.
+func extractGlobalFlags(args []string) (string, []string) {
+	var server string
+	rest := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--server" && i+1 < len(args):
+			server = args[i+1]
+			i++
+		case strings.HasPrefix(a, "--server="):
+			server = strings.TrimPrefix(a, "--server=")
+		default:
+			rest = append(rest, a)
+		}
+	}
+	return server, rest
+}
+
+func newClient(ctx context.Context, cfg config.Config) (*api.Client, error) {
+	if cfg.Server != "" {
+		return api.NewRemoteClient(cfg.Server, cfg.AuthToken), nil
+	}
+	if _, err := install.EnsureDaemonRunning(ctx, cfg); err != nil {
+		return nil, err
+	}
+	return api.NewClient(cfg.SocketPath), nil
+}
+
 func run(args []string) error {
+	server, args := extractGlobalFlags(args)
+	if len(args) > 0 && server != "" {
+		switch args[0] {
+		case "serve", "service-run", "acp", "install", "uninstall", "setup", "keys", "auth":
+			return fmt.Errorf("--server is not supported for %s", args[0])
+		}
+	}
+	if server != "" {
+		_ = os.Setenv("TAWL_SERVER", server)
+	}
 	if len(args) > 0 {
 		switch args[0] {
 		case "serve", "service-run":
@@ -154,10 +193,10 @@ func cmdBots(verb string, args []string) error {
 		return err
 	}
 	ctx := context.Background()
-	if _, err := install.EnsureDaemonRunning(ctx, cfg); err != nil {
+	cli, err := newClient(ctx, cfg)
+	if err != nil {
 		return err
 	}
-	cli := api.NewClient(cfg.SocketPath)
 
 	if verb == "templates" || len(args) == 0 || args[0] == "templates" || args[0] == "list" || args[0] == "ls" {
 		tmpls, err := cli.ListTemplates(ctx)
@@ -230,6 +269,7 @@ func cmdWeb(args []string) error {
 func cmdDirectOrREPL(args []string) error {
 	fs := flag.NewFlagSet("tawl", flag.ContinueOnError)
 	cfgPath := fs.String("config", "", "Path to config.toml")
+	_ = fs.String("server", "", "Remote tawl server base URL (or set TAWL_SERVER)")
 	sessID := fs.String("session", "", "Session ID (attaches or creates session synced with Web UI)")
 	promptStr := fs.String("prompt", "", "Run one-shot non-interactive turn and exit")
 	outSchemaPath := fs.String("output-schema", "", "JSON schema file for structured batch output")
@@ -281,6 +321,19 @@ func cmdDirectOrREPL(args []string) error {
 	// 2. Opens the live Daemon-Synced TUI sharing 100% of sessions with the Web UI!
 	if !*standaloneFlag && *promptStr == "" {
 		ctx := context.Background()
+		if cfg.Server != "" {
+			cli, cerr := newClient(ctx, cfg)
+			if cerr != nil {
+				return cerr
+			}
+			return tui.RunSyncedTUI(ctx, cli, tui.SyncedTUIOptions{
+				SessionID: *sessID,
+				Cwd:       cwd,
+				Model:     cfg.Model,
+				ModeLabel: "remote",
+				WebURLs:   []string{cfg.Server},
+			})
+		}
 		boot, berr := install.EnsureDaemonRunning(ctx, cfg)
 		if berr != nil {
 			return berr
@@ -300,10 +353,10 @@ func cmdDirectOrREPL(args []string) error {
 	if !*standaloneFlag && *sessID != "" && *outSchemaPath == "" {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
-		if _, berr := install.EnsureDaemonRunning(ctx, cfg); berr != nil {
+		cli, berr := newClient(ctx, cfg)
+		if berr != nil {
 			return berr
 		}
-		cli := api.NewClient(cfg.SocketPath)
 		if _, ierr := cli.InspectSession(ctx, *sessID, 1); ierr != nil {
 			if _, cerr := cli.CreateSession(ctx, sessionmanager.CreateSessionReq{
 				ID:     *sessID,
@@ -593,10 +646,10 @@ func cmdSessions(args []string) error {
 		return err
 	}
 	ctx := context.Background()
-	if _, err := install.EnsureDaemonRunning(ctx, cfg); err != nil {
+	cli, err := newClient(ctx, cfg)
+	if err != nil {
 		return err
 	}
-	cli := api.NewClient(cfg.SocketPath)
 
 	if len(args) == 0 || args[0] == "list" || args[0] == "ls" {
 		fs := flag.NewFlagSet("sessions list", flag.ContinueOnError)

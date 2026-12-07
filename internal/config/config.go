@@ -31,12 +31,31 @@ type ModelConfig struct {
 	DefaultEffort    string   `toml:"default_effort" json:"default_effort"`
 }
 
+type RemoteServer struct {
+	Name     string `toml:"name"`
+	URL      string `toml:"url"`
+	TokenEnv string `toml:"token_env"`
+}
+
+func (r RemoteServer) Token() string {
+	if r.TokenEnv != "" {
+		if v := os.Getenv(r.TokenEnv); v != "" {
+			return v
+		}
+	}
+	return os.Getenv("TAWL_AUTH_TOKEN")
+}
+
 // Config holds global daemon, session, provider, and admission-control settings.
 type Config struct {
 	// Paths & Transport
 	DataDir    string `toml:"data_dir"`
 	SocketPath string `toml:"socket_path"`
 	ListenAddr string `toml:"listen_addr"`
+
+	// Remote control plane
+	Server        string         `toml:"-"`
+	RemoteServers []RemoteServer `toml:"remote_servers"`
 
 	// Web Security
 	AuthToken    string   `toml:"auth_token"`
@@ -329,6 +348,9 @@ func Load(path string) (Config, error) {
 	}
 	if v := os.Getenv("TAWL_AUTH_TOKEN"); v != "" {
 		cfg.AuthToken = v
+	}
+	if v := os.Getenv("TAWL_SERVER"); v != "" {
+		cfg.Server = v
 	}
 	if v := os.Getenv("TAWL_DAILY_BUDGET_USD"); v != "" {
 		if f, err := strconv.ParseFloat(v, 64); err == nil {
