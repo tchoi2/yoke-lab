@@ -143,3 +143,82 @@ func TestCollectMergesAndReportsErrors(t *testing.T) {
 		t.Fatalf("want headless worker first with cc target and headless status, got %+v", allLines)
 	}
 }
+
+func TestFromExternalAgentsAndStrictDedup(t *testing.T) {
+	t1 := "2026-12-07T12:00:00Z"
+	t2 := "2026-12-07T12:01:00Z"
+	t3 := "2026-12-07T12:02:00Z"
+
+	lines := FromExternalAgents("devbox", []store.ExternalProcessView{
+		// Local host with tmux pane -> tmux:%42
+		{AgentID: "a-codex-local", Name: "Codex Local", Harness: "codex", State: store.AgentStateActive, Host: "devbox", TmuxTarget: "%42", WorktreeBranch: "feat/a", LastSeenAt: t3},
+		// Empty host (local) with compound tmux target -> tmux:%7
+		{AgentID: "a-cc-local", Name: "CC Registered", Harness: "claude-code", State: store.AgentStateIdle, Host: "", TmuxTarget: "repo:@1.%7", NativeSessionID: "cc-dup-1", LastSeenAt: t2},
+		// Remote host WITH tmux_target -> MUST NOT emit local tmux target! Must emit <harness>:<host>:<id>
+		{AgentID: "a-remote", Name: "OpenCode Remote", Harness: "opencode", State: store.AgentStateActive, Host: "gpu-box", TmuxTarget: "%99", LastSeenAt: t1},
+		// Local host WITHOUT tmux_target -> <harness>:<host>:<id>
+		{AgentID: "a-notmux", Harness: "codex", Cwd: "/w/proj", State: store.AgentStateActive, Host: "devbox", LastSeenAt: t1},
+	})
+	want := []string{
+		"◇\tCodex Local [feat/a]\ttmux:%42\tactive\tdevbox",
+		"✳\tCC Registered\ttmux:%7\tidle\tdevbox",
+		"◇\tOpenCode Remote\topencode:gpu-box:a-remote\tactive\tgpu-box",
+		"◇\tproj\tcodex:devbox:a-notmux\tactive\tdevbox",
+	}
+	if len(lines) != len(want) {
+		t.Fatalf("got %d lines (%+v), want %d", len(lines), lines, len(want))
+	}
+	for i, w := range want {
+		if got := lines[i].String(); got != w {
+			t.Fatalf("line[%d]=%q want %q", i, got, w)
+		}
+	}
+
+	// Collect deduplicates DiscoverClaudeCode strictly on (harness, native_session_id).
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/sessions":
+			_ = json.NewEncoder(w).Encode([]store.SessionIndexRow{
+				{SessionMeta: store.SessionMeta{ID: "lead", Title: "Lead", UpdatedAt: "2026-12-07T11:00:00Z"}, ActiveStatus: "idle"},
+			})
+		case "/v1/external-agents":
+			_ = json.NewEncoder(w).Encode([]store.ExternalProcessView{
+				// Registered claude-code matching cc-1 -> MUST dedup discovered cc-1
+				{AgentID: "ext-cc", Name: "CC Reg", Harness: "claude-code", State: store.AgentStateActive, Host: "devbox", TmuxTarget: "%10", NativeSessionID: "cc-1", LastSeenAt: "2026-12-07T12:05:00Z"},
+				// Registered codex with native_session_id == "cc-2" -> MUST NOT dedup discovered claude-code cc-2!
+				{AgentID: "ext-codex", Name: "Codex SameID", Harness: "codex", State: store.AgentStateActive, Host: "devbox", TmuxTarget: "%11", NativeSessionID: "cc-2", LastSeenAt: "2026-12-07T12:04:00Z"},
+				// Registered claude-code with EMPTY native_session_id -> MUST NOT dedup any discovered session!
+				{AgentID: "ext-cc-nonative", Name: "CC NoNative", Harness: "claude-code", State: store.AgentStateActive, Host: "devbox", NativeSessionID: "", LastSeenAt: "2026-12-07T12:03:00Z"},
+			})
+		case "/v1/external-sessions":
+			_ = json.NewEncoder(w).Encode([]discovery.ExternalSession{
+				{Harness: "claude-code", ID: "cc-1", Name: "CC Discovered Dup", Status: "idle", TmuxTarget: "repo:@1.%10", UpdatedAt: time.Date(2026, 12, 7, 12, 2, 0, 0, time.UTC)},
+				{Harness: "claude-code", ID: "cc-2", Name: "CC Unregistered SameID", Status: "idle", TmuxTarget: "repo:@1.%20", UpdatedAt: time.Date(2026, 12, 7, 12, 1, 0, 0, time.UTC)},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	collected, errs := Collect(context.Background(), []Source{{Host: "devbox", Client: api.NewRemoteClient(srv.URL, "")}}, 2*time.Second)
+	if len(errs) != 0 {
+		t.Fatalf("unexpected collect errs: %v", errs)
+	}
+	// Expect 5 lines: lead + ext-cc + ext-codex + ext-cc-nonative + discovered cc-2 (discovered cc-1 deduplicated!)
+	if len(collected) != 5 {
+		t.Fatalf("expected 5 lines after dedup, got %d:\n%v", len(collected), collected)
+	}
+	for _, l := range collected {
+		if l.Label == "CC Discovered Dup" {
+			t.Fatalf("discovered claude-code session cc-1 should have been deduplicated: %+v", collected)
+		}
+	}
+	sawCC2 := false
+	for _, l := range collected {
+		if l.Label == "CC Unregistered SameID" && l.Target == "tmux:%20" {
+			sawCC2 = true
+		}
+	}
+	if !sawCC2 {
+		t.Fatalf("expected discovered cc-2 NOT to be deduplicated by codex agent with same native_session_id: %+v", collected)
+	}
+}
