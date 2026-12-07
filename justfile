@@ -1,0 +1,88 @@
+# tawl dev commands. `just` lists them.
+#
+# The dev server is isolated from your real tawl: its state lives in ./.dev/ (gitignored),
+# it listens on :47171, and it never touches ~/.config/tawl or the systemd tawl.service.
+# If GATEWAY_API_KEY is set, models go through gateway's Gemini passthrough (no Google key needed).
+
+set shell := ["bash", "-euo", "pipefail", "-c"]
+
+dev     := justfile_directory() / ".dev"
+port    := env("TAWL_DEV_PORT", "47171")
+listen  := env("TAWL_DEV_LISTEN", "127.0.0.1:" + port)
+token   := env("TAWL_DEV_TOKEN", "devtok")
+gateway    := env("GATEWAY_HOST", "https://llm-gateway.example.com")
+bin     := justfile_directory() / "bin/tawl"
+
+# Env shared by every command that talks to the dev server.
+devenv := "TAWL_HOME=" + dev / "home" + " TAWL_SOCKET=" + dev / "api.sock" + " TAWL_CONFIG=" + dev / "config.toml"
+
+default:
+    @just --list
+
+# Build ./bin/tawl from source
+build:
+    go build -o {{bin}} ./cmd/tawl
+
+# go vet + full test suite (what CI runs)
+check:
+    go vet ./...
+    go test -count=1 ./...
+
+# Run tests for one package, e.g. `just test ./internal/web/`
+test pkg="./...":
+    go test -count=1 {{pkg}}
+
+# Build and run the dev server in the foreground (Ctrl-C to stop). TAWL_DEV_LISTEN=0.0.0.0:47171 just up  to expose it.
+up: build _config
+    @echo "dev server: http://{{listen}}  token={{token}}  state={{dev}}"
+    @{{devenv}} TAWL_AUTH_TOKEN={{token}} GEMINI_API_KEY="${GATEWAY_API_KEY:-${GEMINI_API_KEY:-}}" \
+      {{bin}} serve --listen {{listen}} --socket {{dev}}/api.sock
+
+# List dev-server sessions
+ls: _running
+    @{{devenv}} {{bin}} sessions ls
+
+# Unified jump feed (tawl + Claude Code sessions) from the dev server
+jump: _running
+    @{{devenv}} {{bin}} sessions ls --format jump
+
+# Create a dev session: `just new demo`
+new id: _running
+    @{{devenv}} {{bin}} sessions create --id {{id}} --title {{id}} --cwd {{justfile_directory()}}
+
+# Attach to a dev session: `just attach demo`
+attach id: _running
+    @{{devenv}} {{bin}} sessions attach {{id}}
+
+# Open the synced TUI against the dev server
+tui: _running
+    @{{devenv}} {{bin}}
+
+# Delete all dev-server state (server must be stopped)
+reset:
+    @if [ -S {{dev}}/api.sock ] && fuser {{dev}}/api.sock >/dev/null 2>&1; then echo "stop the dev server first" >&2; exit 1; fi
+    rm -rf {{dev}}
+
+# Install tawl into $GOBIN (your real binary; does not restart the service)
+install:
+    go install ./cmd/tawl
+
+# Write .dev/config.toml once; routes Gemini through gateway when GATEWAY_API_KEY is set.
+_config:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p {{dev}}
+    [ -f {{dev}}/config.toml ] && exit 0
+    {
+      echo '# Dev-server config written by `just up`. Delete it (or `just reset`) to regenerate.'
+      echo 'model = "gemini-4-neon"'
+      if [ -n "${GATEWAY_API_KEY:-}" ]; then
+        echo 'gemini_base_url = "{{gateway}}/gemini/v1beta"'
+        echo 'gemini_auth = "bearer"   # gateway wants Authorization: Bearer (needs tawl#2)'
+      fi
+    } > {{dev}}/config.toml
+
+# Refuse to run client commands when the dev server is down. Without this, the CLI
+# would auto-install and start the real systemd tawl.service.
+_running:
+    @[ -S {{dev}}/api.sock ] || { echo "dev server not running: run 'just up' in another pane" >&2; exit 1; }
