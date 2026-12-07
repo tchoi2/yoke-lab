@@ -162,7 +162,7 @@ func (a *sessionActor) isRunning() bool {
 
 type Manager struct {
 	cfg      config.Config
-	daemon   *store.DaemonStore
+	daemon   store.Store
 	prov     provider.Provider
 	holderID string
 
@@ -177,7 +177,7 @@ type Manager struct {
 	wg     sync.WaitGroup
 }
 
-func New(cfg config.Config, daemon *store.DaemonStore, prov provider.Provider) (*Manager, error) {
+func New(cfg config.Config, daemon store.Store, prov provider.Provider) (*Manager, error) {
 	cfg.Normalize()
 	_ = templates.EnsureBuiltinTemplatesOnDisk()
 	if err := os.MkdirAll(cfg.SessionsDir(), 0o700); err != nil {
@@ -1215,7 +1215,7 @@ func (m *Manager) PendingSubmissions(sessionID string) []store.Submission {
 	return d.Inbox.Queued
 }
 
-func (m *Manager) DaemonStore() *store.DaemonStore { return m.daemon }
+func (m *Manager) DaemonStore() store.Store { return m.daemon }
 
 // --- tools.SessionController Implementation ---
 
