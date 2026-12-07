@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -62,6 +63,15 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/schedules", s.handleListSchedules)
 	mux.HandleFunc("POST /v1/schedules", s.handleAddSchedule)
 	mux.HandleFunc("DELETE /v1/schedules/{id}", s.handleDeleteSchedule)
+	mux.HandleFunc("GET /v1/agents", s.handleListAgents)
+	mux.HandleFunc("GET /v1/agents/{id}", s.handleGetAgent)
+	mux.HandleFunc("GET /v1/agents/{id}/tree", s.handleGetAgentTree)
+	mux.HandleFunc("POST /v1/agents/{id}/tags", s.handleAddAgentTag)
+	mux.HandleFunc("DELETE /v1/agents/{id}/tags/{tag...}", s.handleRemoveAgentTag)
+	mux.HandleFunc("POST /v1/agents/{id}/links", s.handleAddExternalLink)
+	mux.HandleFunc("DELETE /v1/agents/{id}/links/{linkID}", s.handleRemoveExternalLink)
+	mux.HandleFunc("GET /v1/tasks", s.handleListTasks)
+	mux.HandleFunc("GET /v1/resolve/{ref...}", s.handleResolveRef)
 	return mux
 }
 
@@ -496,6 +506,135 @@ func (s *Server) handleDeleteSchedule(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 }
 
+func writeStoreErr(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		writeErr(w, http.StatusNotFound, err)
+	case errors.Is(err, store.ErrAmbiguousRef):
+		writeErr(w, http.StatusConflict, err)
+	default:
+		writeErr(w, http.StatusBadRequest, err)
+	}
+}
+
+type AddTagRequest struct {
+	Tag       string `json:"tag"`
+	ContextMD string `json:"context_md,omitempty"`
+}
+
+func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	includeRetired := q.Get("include_retired") == "1" || q.Get("include_retired") == "true" || q.Get("all") == "1"
+	agents, err := s.mgr.ListAgents(store.AgentFilter{
+		State:          q.Get("state"),
+		Tag:            q.Get("tag"),
+		IncludeRetired: includeRetired,
+	})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, agents)
+}
+
+func (s *Server) handleGetAgent(w http.ResponseWriter, r *http.Request) {
+	detail, err := s.mgr.GetAgentDetail(r.PathValue("id"))
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, detail)
+}
+
+func (s *Server) handleGetAgentTree(w http.ResponseWriter, r *http.Request) {
+	depth := 10
+	if raw := r.URL.Query().Get("depth"); raw != "" {
+		if d, err := strconv.Atoi(raw); err == nil && d > 0 {
+			depth = d
+		}
+	}
+	tree, err := s.mgr.GetAgentTree(r.PathValue("id"), depth)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, tree)
+}
+
+func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	limit := 100
+	if raw := q.Get("limit"); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	tasks, err := s.mgr.ListTasks(store.TaskFilter{
+		AgentID: q.Get("agent_id"),
+		Status:  q.Get("status"),
+		Limit:   limit,
+	})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, tasks)
+}
+
+func (s *Server) handleResolveRef(w http.ResponseWriter, r *http.Request) {
+	ref := r.PathValue("ref")
+	res, err := s.mgr.ResolveRef(ref)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleAddAgentTag(w http.ResponseWriter, r *http.Request) {
+	var req AddTagRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if err := s.mgr.AddAgentTag(r.PathValue("id"), req.Tag, req.ContextMD); err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (s *Server) handleRemoveAgentTag(w http.ResponseWriter, r *http.Request) {
+	if err := s.mgr.RemoveAgentTag(r.PathValue("id"), r.PathValue("tag")); err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (s *Server) handleAddExternalLink(w http.ResponseWriter, r *http.Request) {
+	var req store.ExternalLink
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	req.AgentID = r.PathValue("id")
+	created, err := s.mgr.AddExternalLink(req)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, created)
+}
+
+func (s *Server) handleRemoveExternalLink(w http.ResponseWriter, r *http.Request) {
+	if err := s.mgr.RemoveExternalLink(r.PathValue("linkID")); err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
 // --- Typed Go Client over api.sock or remote HTTP(S) ---
 
 type Client struct {
@@ -738,4 +877,97 @@ func (c *Client) StreamEventsReady(ctx context.Context, sessionID string, onRead
 		}
 	}
 	return sc.Err()
+}
+
+func escapePathSegments(s string) string {
+	parts := strings.Split(s, "/")
+	for i, p := range parts {
+		parts[i] = url.PathEscape(p)
+	}
+	return strings.Join(parts, "/")
+}
+
+func (c *Client) ListAgents(ctx context.Context, f store.AgentFilter) ([]store.Agent, error) {
+	params := url.Values{}
+	if f.State != "" {
+		params.Set("state", f.State)
+	}
+	if f.Tag != "" {
+		params.Set("tag", f.Tag)
+	}
+	if f.IncludeRetired {
+		params.Set("include_retired", "1")
+	}
+	path := "/v1/agents"
+	if enc := params.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	var out []store.Agent
+	err := c.doJSON(ctx, http.MethodGet, path, nil, &out)
+	return out, err
+}
+
+func (c *Client) GetAgent(ctx context.Context, id string) (store.AgentDetail, error) {
+	var out store.AgentDetail
+	err := c.doJSON(ctx, http.MethodGet, "/v1/agents/"+url.PathEscape(id), nil, &out)
+	return out, err
+}
+
+func (c *Client) GetAgentTree(ctx context.Context, id string, depth int) (*store.AgentTreeNode, error) {
+	path := fmt.Sprintf("/v1/agents/%s/tree", url.PathEscape(id))
+	if depth > 0 {
+		path += fmt.Sprintf("?depth=%d", depth)
+	}
+	var out store.AgentTreeNode
+	if err := c.doJSON(ctx, http.MethodGet, path, nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) ListTasks(ctx context.Context, f store.TaskFilter) ([]store.Task, error) {
+	params := url.Values{}
+	if f.AgentID != "" {
+		params.Set("agent_id", f.AgentID)
+	}
+	if f.Status != "" {
+		params.Set("status", f.Status)
+	}
+	if f.Limit > 0 {
+		params.Set("limit", strconv.Itoa(f.Limit))
+	}
+	path := "/v1/tasks"
+	if enc := params.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	var out []store.Task
+	err := c.doJSON(ctx, http.MethodGet, path, nil, &out)
+	return out, err
+}
+
+func (c *Client) ResolveRef(ctx context.Context, ref string) (store.ResolvedRef, error) {
+	var out store.ResolvedRef
+	err := c.doJSON(ctx, http.MethodGet, "/v1/resolve/"+escapePathSegments(ref), nil, &out)
+	return out, err
+}
+
+func (c *Client) AddAgentTag(ctx context.Context, agentID, tag, contextMD string) error {
+	return c.doJSON(ctx, http.MethodPost, "/v1/agents/"+url.PathEscape(agentID)+"/tags", AddTagRequest{
+		Tag:       tag,
+		ContextMD: contextMD,
+	}, nil)
+}
+
+func (c *Client) RemoveAgentTag(ctx context.Context, agentID, tag string) error {
+	return c.doJSON(ctx, http.MethodDelete, "/v1/agents/"+url.PathEscape(agentID)+"/tags/"+escapePathSegments(tag), nil, nil)
+}
+
+func (c *Client) AddExternalLink(ctx context.Context, agentID string, link store.ExternalLink) (store.ExternalLink, error) {
+	var out store.ExternalLink
+	err := c.doJSON(ctx, http.MethodPost, "/v1/agents/"+url.PathEscape(agentID)+"/links", link, &out)
+	return out, err
+}
+
+func (c *Client) RemoveExternalLink(ctx context.Context, agentID, linkID string) error {
+	return c.doJSON(ctx, http.MethodDelete, fmt.Sprintf("/v1/agents/%s/links/%s", url.PathEscape(agentID), url.PathEscape(linkID)), nil, nil)
 }
