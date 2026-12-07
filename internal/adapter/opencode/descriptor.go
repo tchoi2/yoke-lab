@@ -11,6 +11,7 @@ func Descriptor() adapter.HarnessDescriptor {
 		LoopLocation:    adapter.LoopLocationWorkspace,
 		InstructionFile: "AGENTS.md",
 		Slots: map[string]adapter.PolicySlotLevel{
+			"compact_at":     adapter.SlotNative,
 			"context_window": adapter.SlotNative,
 			"compaction":     adapter.SlotNative,
 			"tool_allowlist": adapter.SlotNative,

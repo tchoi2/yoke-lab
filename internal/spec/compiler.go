@@ -11,12 +11,13 @@ import (
 
 	"github.com/tchoi2/tawl/internal/adapter"
 	"github.com/tchoi2/tawl/internal/adapter/claudecode"
+	"github.com/tchoi2/tawl/internal/adapter/opencode"
 )
 
 const (
 	HarnessTawlNative = "tawl-native"
 	HarnessClaudeCode = claudecode.HarnessID
-	HarnessOpenCode   = "opencode"
+	HarnessOpenCode   = opencode.HarnessID
 )
 
 // TawlNativeDescriptor returns the pure-data HarnessDescriptor for the Mode A native Go engine.
@@ -48,26 +49,7 @@ func TawlNativeDescriptor() adapter.HarnessDescriptor {
 
 // OpenCodeDescriptor returns the pure-data HarnessDescriptor for the Mode B opencode harness.
 func OpenCodeDescriptor() adapter.HarnessDescriptor {
-	return adapter.HarnessDescriptor{
-		HarnessID:       HarnessOpenCode,
-		LoopLocation:    adapter.LoopLocationWorkspace,
-		InstructionFile: "AGENTS.md",
-		Slots: map[string]adapter.PolicySlotLevel{
-			"compact_at":     adapter.SlotNative,
-			"tool_allowlist": adapter.SlotNative,
-			"output_cap":     adapter.SlotNative,
-			"model_override": adapter.SlotNative,
-			"report_cap":     adapter.SlotExtension,
-		},
-		Capabilities: adapter.Capabilities{
-			Steer:           true,
-			Interrupt:       true,
-			PTYAttach:       true,
-			Fork:            true,
-			NativeResume:    true,
-			PermissionSTDIO: false,
-		},
-	}
+	return opencode.Descriptor()
 }
 
 // DescriptorCatalog stores pure-data HarnessDescriptors keyed by harness_id (Q3.1).

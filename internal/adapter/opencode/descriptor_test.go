@@ -22,6 +22,7 @@ func TestDescriptorContract(t *testing.T) {
 	}
 
 	wantSlots := map[string]adapter.PolicySlotLevel{
+		"compact_at":     adapter.SlotNative,
 		"context_window": adapter.SlotNative,
 		"compaction":     adapter.SlotNative,
 		"tool_allowlist": adapter.SlotNative,

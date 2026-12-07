@@ -252,14 +252,18 @@ type turnDone struct {
 	err     error
 }
 
+type tokenCounts struct {
+	input        int64
+	output       int64
+	cacheRead    int64
+	cacheWrite5m int64
+	cacheWrite1h int64
+}
+
 type usageAcc struct {
-	inputTokens      int64
-	outputTokens     int64
-	cacheReadTokens  int64
-	cacheWrite5m     int64
-	cacheWrite1h     int64
 	latencyMS        int64
 	msgCosts         map[string]float64
+	msgTokens        map[string]tokenCounts
 	hasMessageTokens bool
 }
 
@@ -754,7 +758,8 @@ func (a *Adapter) RunTask(ctx context.Context, req adapter.RunTaskReq, sink adap
 			emittedToolCall: make(map[string]bool),
 			emittedToolRes:  make(map[string]bool),
 			usage: usageAcc{
-				msgCosts: make(map[string]float64),
+				msgCosts:  make(map[string]float64),
+				msgTokens: make(map[string]tokenCounts),
 			},
 		}
 		w.turnActive = true
@@ -1494,8 +1499,10 @@ func (w *worker) runEventLoop(initialStream *EventStream) {
 	w.mu.Lock()
 	clear(w.pendingPerms)
 	crashedTurn := w.currentTask
+	var crashedCanceled bool
 	if crashedTurn != nil && !crashedTurn.finalizing {
 		crashedTurn.finalizing = true
+		crashedCanceled = crashedTurn.canceled
 	} else {
 		crashedTurn = nil
 	}
@@ -1511,7 +1518,7 @@ func (w *worker) runEventLoop(initialStream *EventStream) {
 		}
 		status := adapter.TaskFailed
 		evType := "task.failed"
-		if crashedTurn.canceled {
+		if crashedCanceled {
 			status = adapter.TaskCanceled
 			evType = "task.canceled"
 		}
@@ -1916,21 +1923,34 @@ func (w *worker) handleMessageUpdated(we WireEvent) {
 		t.provider = props.Info.ProviderID
 	}
 	if props.Info.ID != "" && props.Info.Cost > 0 {
+		if t.usage.msgCosts == nil {
+			t.usage.msgCosts = make(map[string]float64)
+		}
 		t.usage.msgCosts[props.Info.ID] = props.Info.Cost
 	}
 	if props.Info.Tokens != nil {
 		t.usage.hasMessageTokens = true
-		t.usage.inputTokens = props.Info.Tokens.Input
-		t.usage.outputTokens = props.Info.Tokens.Output
+		if t.usage.msgTokens == nil {
+			t.usage.msgTokens = make(map[string]tokenCounts)
+		}
+		tc := tokenCounts{
+			input:  props.Info.Tokens.Input,
+			output: props.Info.Tokens.Output,
+		}
 		if props.Info.Tokens.Cache != nil {
-			t.usage.cacheReadTokens = props.Info.Tokens.Cache.Read
+			tc.cacheRead = props.Info.Tokens.Cache.Read
 			if props.Info.Tokens.Cache.Write5m > 0 || props.Info.Tokens.Cache.Write1h > 0 {
-				t.usage.cacheWrite5m = props.Info.Tokens.Cache.Write5m
-				t.usage.cacheWrite1h = props.Info.Tokens.Cache.Write1h
+				tc.cacheWrite5m = props.Info.Tokens.Cache.Write5m
+				tc.cacheWrite1h = props.Info.Tokens.Cache.Write1h
 			} else if props.Info.Tokens.Cache.Write > 0 {
-				t.usage.cacheWrite5m = props.Info.Tokens.Cache.Write
+				tc.cacheWrite5m = props.Info.Tokens.Cache.Write
 			}
 		}
+		msgKey := props.Info.ID
+		if msgKey == "" {
+			msgKey = "_anon"
+		}
+		t.usage.msgTokens[msgKey] = tc
 	}
 	if props.Info.Time != nil && props.Info.Time.Completed > props.Info.Time.Created {
 		t.usage.latencyMS = props.Info.Time.Completed - props.Info.Time.Created
@@ -2103,10 +2123,18 @@ func (w *worker) handleTurnComplete(we WireEvent) {
 	if turnErr == "" {
 		turnErr = turn.turnErr
 	}
-	usageCopy := turn.usage
+	usageLatencyMS := turn.usage.latencyMS
 	var msgCostSum float64
 	for _, c := range turn.usage.msgCosts {
 		msgCostSum += c
+	}
+	var totalTokens tokenCounts
+	for _, tc := range turn.usage.msgTokens {
+		totalTokens.input += tc.input
+		totalTokens.output += tc.output
+		totalTokens.cacheRead += tc.cacheRead
+		totalTokens.cacheWrite5m += tc.cacheWrite5m
+		totalTokens.cacheWrite1h += tc.cacheWrite1h
 	}
 	startedAt := turn.startedAt
 	w.mu.Unlock()
@@ -2152,7 +2180,7 @@ func (w *worker) handleTurnComplete(we WireEvent) {
 
 	latencyMS := props.LatencyMS
 	if latencyMS <= 0 {
-		latencyMS = usageCopy.latencyMS
+		latencyMS = usageLatencyMS
 	}
 	if latencyMS <= 0 && !startedAt.IsZero() {
 		latencyMS = w.adapter.now().Sub(startedAt).Milliseconds()
@@ -2168,11 +2196,11 @@ func (w *worker) handleTurnComplete(we WireEvent) {
 		TaskID:             taskID,
 		SessionID:          sessionID,
 		TurnSeq:            turnSeq,
-		InputTokens:        usageCopy.inputTokens,
-		OutputTokens:       usageCopy.outputTokens,
-		CacheReadTokens:    usageCopy.cacheReadTokens,
-		CacheWrite5mTokens: usageCopy.cacheWrite5m,
-		CacheWrite1hTokens: usageCopy.cacheWrite1h,
+		InputTokens:        totalTokens.input,
+		OutputTokens:       totalTokens.output,
+		CacheReadTokens:    totalTokens.cacheRead,
+		CacheWrite5mTokens: totalTokens.cacheWrite5m,
+		CacheWrite1hTokens: totalTokens.cacheWrite1h,
 		CostUSD:            deltaUSD,
 		LatencyMS:          latencyMS,
 		Harness:            HarnessID,

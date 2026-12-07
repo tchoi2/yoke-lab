@@ -1312,3 +1312,178 @@ func TestStandaloneAttachPTYTearsDownPrivateServerOnExit(t *testing.T) {
 		t.Fatalf("expected 0 OwnedPIDs after standalone AttachPTY exit, got %v", pids)
 	}
 }
+
+func TestMultiMessageTurnSumsTokensAndCostsPerMessageID(t *testing.T) {
+	env := newTestEnv(t, nil)
+	w := &worker{
+		adapter:         env.adp,
+		agentID:         "agent-multi-msg",
+		sessionID:       "ses-multi",
+		sessionKey:      "ses-multi",
+		nativeSessionID: "ses-multi",
+		policy:          adapter.PolicyProfile{ReportCapBytes: 2048},
+		pendingPerms:    make(map[string]*pendingPerm),
+	}
+	sink := &collectingSink{}
+	doneCh := make(chan turnDone, 1)
+	w.currentTask = &activeTurn{
+		taskID:          "task-multi",
+		sessionID:       "ses-multi",
+		turnSeq:         1,
+		sink:            sink,
+		doneCh:          doneCh,
+		finishedCh:      make(chan struct{}),
+		startedAt:       env.adp.now(),
+		emittedToolCall: make(map[string]bool),
+		emittedToolRes:  make(map[string]bool),
+		usage: usageAcc{
+			msgCosts: make(map[string]float64),
+		},
+	}
+	w.turnActive = true
+
+	// Step 1 (msg_1): partial update then final update (same ID -> idempotent overwrite).
+	w.handleWireEvent(WireEvent{
+		Type: "message.updated",
+		Properties: json.RawMessage(`{
+			"info": {
+				"id": "msg_1", "sessionID": "ses-multi", "role": "assistant",
+				"providerID": "anthropic", "modelID": "claude-sonnet", "cost": 0.01,
+				"tokens": {"input": 50, "output": 10, "cache": {"read": 100, "write_5m": 20, "write_1h": 5}}
+			}
+		}`),
+	})
+	w.handleWireEvent(WireEvent{
+		Type: "message.updated",
+		Properties: json.RawMessage(`{
+			"info": {
+				"id": "msg_1", "sessionID": "ses-multi", "role": "assistant",
+				"providerID": "anthropic", "modelID": "claude-sonnet", "cost": 0.02,
+				"tokens": {"input": 100, "output": 30, "cache": {"read": 500, "write_5m": 40, "write_1h": 10}}
+			}
+		}`),
+	})
+	// Step 2 (msg_2): second assistant message after tool execution (distinct ID -> summed).
+	w.handleWireEvent(WireEvent{
+		Type: "message.updated",
+		Properties: json.RawMessage(`{
+			"info": {
+				"id": "msg_2", "sessionID": "ses-multi", "role": "assistant",
+				"providerID": "anthropic", "modelID": "claude-sonnet", "cost": 0.03,
+				"tokens": {"input": 120, "output": 45, "cache": {"read": 900, "write": 15}}
+			}
+		}`),
+	})
+	w.handleWireEvent(WireEvent{
+		Type:       "session.idle",
+		Properties: json.RawMessage(`{"sessionID": "ses-multi", "report": "done"}`),
+	})
+
+	res := <-doneCh
+	if res.err != nil {
+		t.Fatalf("unexpected turn err: %v", res.err)
+	}
+	u := res.outcome.UsageDelta
+	if u.InputTokens != 220 {
+		t.Errorf("InputTokens = %d, want 220 (100+120)", u.InputTokens)
+	}
+	if u.OutputTokens != 75 {
+		t.Errorf("OutputTokens = %d, want 75 (30+45)", u.OutputTokens)
+	}
+	if u.CacheReadTokens != 1400 {
+		t.Errorf("CacheReadTokens = %d, want 1400 (500+900)", u.CacheReadTokens)
+	}
+	if u.CacheWrite5mTokens != 55 {
+		t.Errorf("CacheWrite5mTokens = %d, want 55 (40+15)", u.CacheWrite5mTokens)
+	}
+	if u.CacheWrite1hTokens != 10 {
+		t.Errorf("CacheWrite1hTokens = %d, want 10", u.CacheWrite1hTokens)
+	}
+	if math.Abs(u.CostUSD-0.05) > 1e-9 {
+		t.Errorf("CostUSD = %v, want 0.05", u.CostUSD)
+	}
+}
+
+func TestCancelTaskConcurrentWithStreamDisconnectNoRace(t *testing.T) {
+	for iter := 0; iter < 10; iter++ {
+		sseConnected := make(chan struct{}, 1)
+		dropSSE := make(chan struct{})
+		postEntered := make(chan struct{}, 1)
+
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/global/health" || r.URL.Path == "/health":
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"healthy":true}`))
+			case r.URL.Path == "/session" && r.Method == http.MethodPost:
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"id":"ses_cancel_race"}`))
+			case r.URL.Path == "/event" && r.Method == http.MethodGet:
+				w.Header().Set("Content-Type", "text/event-stream")
+				flusher, _ := w.(http.Flusher)
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("data: {\"type\":\"server.connected\",\"properties\":{}}\n\n"))
+				if flusher != nil {
+					flusher.Flush()
+				}
+				select {
+				case sseConnected <- struct{}{}:
+				default:
+				}
+				<-dropSSE
+			case strings.HasSuffix(r.URL.Path, "/message") && r.Method == http.MethodPost:
+				select {
+				case postEntered <- struct{}{}:
+				default:
+				}
+				w.WriteHeader(http.StatusAccepted)
+			case strings.HasSuffix(r.URL.Path, "/abort") && r.Method == http.MethodPost:
+				w.WriteHeader(http.StatusOK)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+
+		env := newTestEnv(t, func(cfg *Config) { cfg.ServerURL = ts.URL })
+		ctx := context.Background()
+		if _, err := env.adp.StartOrWake(ctx, adapter.StartOrWakeReq{
+			AgentID:  "agent-cancel-race",
+			WorkDir:  env.dir,
+			WakeMode: adapter.WakeModeFresh,
+			Policy:   env.policy(),
+		}); err != nil {
+			ts.Close()
+			t.Fatalf("StartOrWake: %v", err)
+		}
+		<-sseConnected
+
+		runDone := make(chan error, 1)
+		go func() {
+			_, err := env.adp.RunTask(ctx, adapter.RunTaskReq{
+				AgentID: "agent-cancel-race",
+				TaskID:  "task-cancel-race",
+				Prompt:  "block until disconnect",
+			}, &collectingSink{})
+			runDone <- err
+		}()
+		<-postEntered
+
+		// Race CancelTask against mid-turn SSE stream disconnect.
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_ = env.adp.CancelTask(ctx, "agent-cancel-race", "task-cancel-race")
+		}()
+		go func() {
+			defer wg.Done()
+			close(dropSSE)
+		}()
+		wg.Wait()
+		<-runDone
+
+		_ = env.adp.Close()
+		ts.CloseClientConnections()
+		ts.Close()
+	}
+}
