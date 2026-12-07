@@ -173,6 +173,7 @@ func scanSpecsDir(dir string) ([]IndexedSpec, error) {
 	sort.Strings(paths)
 
 	entries := make([]IndexedSpec, 0, len(paths))
+	seenNames := make(map[string]string, len(paths))
 	for _, p := range paths {
 		sp, raw, err := ParseFile(p)
 		if err != nil {
@@ -182,6 +183,10 @@ func scanSpecsDir(dir string) ([]IndexedSpec, error) {
 		if err != nil {
 			absPath = p
 		}
+		if prevPath, dup := seenNames[sp.Metadata.Name]; dup {
+			return nil, fmt.Errorf("duplicate spec metadata.name %q in %q and %q: %w", sp.Metadata.Name, prevPath, absPath, ErrInvalidSpec)
+		}
+		seenNames[sp.Metadata.Name] = absPath
 		hash := ContentHash(raw)
 		dirty := isGitFileDirty(absPath)
 		entries = append(entries, IndexedSpec{
@@ -214,16 +219,26 @@ func cleanGitEnv(env []string) []string {
 	return out
 }
 
-// isGitFileDirty checks `git status --porcelain -- <file>` when the file lives inside a git repository.
-// Returns false if the file is outside any git repository or is cleanly committed.
+// isGitFileDirty checks whether a disk spec file is cleanly committed in git (D3.1).
+// It fails closed (returns true / dirty) unless BOTH:
+//  1. `git ls-files --error-unmatch -- <file>` succeeds (tracked in git, not non-git or gitignored), AND
+//  2. `git status --porcelain -- <file>` succeeds with empty output (matches HEAD cleanly).
 func isGitFileDirty(absPath string) bool {
 	dir := filepath.Dir(absPath)
 	base := filepath.Base(absPath)
-	cmd := exec.Command("git", "-C", dir, "status", "--porcelain", "--", base)
-	cmd.Env = cleanGitEnv(os.Environ())
-	out, err := cmd.Output()
+	env := cleanGitEnv(os.Environ())
+
+	trackCmd := exec.Command("git", "-C", dir, "ls-files", "--error-unmatch", "--", base)
+	trackCmd.Env = env
+	if err := trackCmd.Run(); err != nil {
+		return true
+	}
+
+	statusCmd := exec.Command("git", "-C", dir, "status", "--porcelain", "--", base)
+	statusCmd.Env = env
+	out, err := statusCmd.Output()
 	if err != nil {
-		return false
+		return true
 	}
 	return len(strings.TrimSpace(string(out))) > 0
 }

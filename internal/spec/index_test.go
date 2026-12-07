@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -245,6 +246,124 @@ trimmed = true
 	scoutPin, err := idx.Resolve(builtinScout.Ref, true)
 	if err != nil || scoutPin.Dirty {
 		t.Fatalf("built-in pin %s should remain clean for remote placement, got %+v err=%v", builtinScout.Ref, scoutPin, err)
+	}
+}
+
+func TestNonGitAndGitignoredSpecsFailClosedForRemote(t *testing.T) {
+	// 1. Non-git directory: disk spec must be marked Dirty=true (allowed locally, rejected for remote).
+	nonGitDir := t.TempDir()
+	specDoc := `
+[metadata]
+name = "local-only"
+description = "Spec outside any git repo"
+
+[execution]
+min_isolation = "I2"
+`
+	if err := os.WriteFile(filepath.Join(nonGitDir, "local-only.toml"), []byte(specDoc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	nonGitIdx, err := NewIndex(nonGitDir)
+	if err != nil {
+		t.Fatalf("NewIndex(non-git): %v", err)
+	}
+	localSpec, err := nonGitIdx.Resolve("spec:local-only", false)
+	if err != nil {
+		t.Fatalf("Resolve(non-git local): %v", err)
+	}
+	if !localSpec.Dirty {
+		t.Fatalf("expected non-git disk spec Dirty=true, got false")
+	}
+	if _, err := nonGitIdx.Resolve("spec:local-only", true); !errors.Is(err, ErrDirtySpecRemote) {
+		t.Fatalf("expected ErrDirtySpecRemote for non-git disk spec, got %v", err)
+	}
+
+	// 2. Gitignored file inside a git repo: must also be marked Dirty=true and fail closed for remote.
+	repo := t.TempDir()
+	runGit(t, repo, "init")
+	if err := os.WriteFile(filepath.Join(repo, ".gitignore"), []byte("ignored.toml\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repo, "add", ".gitignore")
+	runGit(t, repo, "commit", "-m", "add gitignore")
+
+	ignoredDoc := `
+[metadata]
+name = "ignored-role"
+description = "Gitignored spec file"
+
+[execution]
+min_isolation = "I2"
+`
+	if err := os.WriteFile(filepath.Join(repo, "ignored.toml"), []byte(ignoredDoc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Also test staged-but-uncommitted file stays Dirty=true.
+	stagedDoc := `
+[metadata]
+name = "staged-role"
+description = "Staged but not yet committed"
+
+[execution]
+min_isolation = "I2"
+`
+	if err := os.WriteFile(filepath.Join(repo, "staged.toml"), []byte(stagedDoc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repo, "add", "staged.toml")
+
+	repoIdx, err := NewIndex(repo)
+	if err != nil {
+		t.Fatalf("NewIndex(repo): %v", err)
+	}
+
+	ignoredLocal, err := repoIdx.Resolve("spec:ignored-role", false)
+	if err != nil {
+		t.Fatalf("Resolve(gitignored local): %v", err)
+	}
+	if !ignoredLocal.Dirty {
+		t.Fatalf("expected gitignored disk spec Dirty=true, got false")
+	}
+	if _, err := repoIdx.Resolve("spec:ignored-role", true); !errors.Is(err, ErrDirtySpecRemote) {
+		t.Fatalf("expected ErrDirtySpecRemote for gitignored disk spec, got %v", err)
+	}
+
+	stagedLocal, err := repoIdx.Resolve("spec:staged-role", false)
+	if err != nil {
+		t.Fatalf("Resolve(staged local): %v", err)
+	}
+	if !stagedLocal.Dirty {
+		t.Fatalf("expected staged-but-uncommitted spec Dirty=true, got false")
+	}
+	if _, err := repoIdx.Resolve("spec:staged-role", true); !errors.Is(err, ErrDirtySpecRemote) {
+		t.Fatalf("expected ErrDirtySpecRemote for staged-but-uncommitted spec, got %v", err)
+	}
+}
+
+func TestDuplicateMetadataNameAcrossFilesRejected(t *testing.T) {
+	dir := t.TempDir()
+	pathA := filepath.Join(dir, "a.toml")
+	pathB := filepath.Join(dir, "sub", "b.toml")
+	if err := os.MkdirAll(filepath.Dir(pathB), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	docA := "[metadata]\nname = \"dup-role\"\ndescription = \"First\"\n"
+	docB := "[metadata]\nname = \"dup-role\"\ndescription = \"Second\"\n"
+	if err := os.WriteFile(pathA, []byte(docA), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pathB, []byte(docB), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := NewIndex(dir)
+	if !errors.Is(err, ErrInvalidSpec) {
+		t.Fatalf("expected ErrInvalidSpec for duplicate metadata.name, got %v", err)
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "a.toml") || !strings.Contains(msg, "b.toml") {
+		t.Fatalf("expected error to name both conflicting paths, got %q", msg)
 	}
 }
 
