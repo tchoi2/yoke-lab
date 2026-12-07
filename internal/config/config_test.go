@@ -88,3 +88,32 @@ auth = "bearer"
 		t.Fatalf("Providers=%+v", cfg.Providers)
 	}
 }
+
+func TestExternalHeartbeatTTLConfig(t *testing.T) {
+	def := Default()
+	if def.ExternalHeartbeatTTL != "5m" || def.ExternalHeartbeatTTLDuration().Seconds() != 300 {
+		t.Fatalf("default ExternalHeartbeatTTL=%q (%v), want 5m", def.ExternalHeartbeatTTL, def.ExternalHeartbeatTTLDuration())
+	}
+
+	dir := t.TempDir()
+	p := filepath.Join(dir, "config.toml")
+	if err := os.WriteFile(p, []byte(`external_heartbeat_ttl = "3s"`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ExternalHeartbeatTTLDuration().Seconds() != 3 {
+		t.Fatalf("parsed TTL=%v, want 3s", cfg.ExternalHeartbeatTTLDuration())
+	}
+
+	cfg.ExternalHeartbeatTTL = "0"
+	if cfg.ExternalHeartbeatTTLDuration() != 0 {
+		t.Fatalf("expected 0 when disabled, got %v", cfg.ExternalHeartbeatTTLDuration())
+	}
+	cfg.ExternalHeartbeatTTL = "not-a-duration"
+	if cfg.ExternalHeartbeatTTLDuration().Seconds() != 300 {
+		t.Fatalf("expected fallback 5m on invalid duration, got %v", cfg.ExternalHeartbeatTTLDuration())
+	}
+}
