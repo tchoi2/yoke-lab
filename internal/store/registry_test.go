@@ -474,3 +474,103 @@ func TestSyncSessionStateRetiredAtAndSyncCreatedConflictRefresh(t *testing.T) {
 		t.Fatalf("expected idle state with empty retired_at, got %+v", a)
 	}
 }
+
+func TestResolveRefByExternalLink(t *testing.T) {
+	ds, err := OpenDaemonStore(filepath.Join(t.TempDir(), "daemon.db"))
+	if err != nil {
+		t.Fatalf("OpenDaemonStore: %v", err)
+	}
+	defer ds.Close()
+	var s Store = ds
+
+	for _, id := range []string{"worker-1", "worker-2"} {
+		if err := s.SyncSessionCreated(SessionIndexRow{
+			SessionMeta: SessionMeta{ID: id, Title: id, Kind: KindWorker, Cwd: "/tmp/" + id},
+		}, nil); err != nil {
+			t.Fatalf("SyncSessionCreated(%s): %v", id, err)
+		}
+	}
+
+	lnk1, err := s.AddExternalLink(ExternalLink{
+		AgentID:    "worker-1",
+		Provider:   "tracker",
+		EntityType: "issue",
+		ExternalID: "ISSUE-42",
+		URL:        "https://tracker.example/ISSUE-42",
+		Relation:   "implements",
+	})
+	if err != nil {
+		t.Fatalf("AddExternalLink(1): %v", err)
+	}
+
+	// Single match via canonical link:<provider>/<entity_type>/<external_id>.
+	res, err := s.ResolveRef("link:tracker/issue/ISSUE-42")
+	if err != nil {
+		t.Fatalf("ResolveRef(link:tracker/issue/ISSUE-42): %v", err)
+	}
+	if res.Kind != "link" || res.ID != lnk1.ID || res.Link == nil || res.Link.ID != lnk1.ID {
+		t.Fatalf("unexpected link resolve result: %+v", res)
+	}
+	if res.Agent == nil || res.Agent.ID != "worker-1" {
+		t.Fatalf("expected agent worker-1 on link resolve, got %+v", res.Agent)
+	}
+	if len(res.Matches) != 1 || res.Matches[0].Agent == nil || res.Matches[0].Agent.ID != "worker-1" {
+		t.Fatalf("expected 1 match for worker-1, got %+v", res.Matches)
+	}
+
+	// Shorthand link:<external_id> also resolves.
+	resShort, err := s.ResolveRef("link:ISSUE-42")
+	if err != nil || resShort.Agent == nil || resShort.Agent.ID != "worker-1" {
+		t.Fatalf("ResolveRef(link:ISSUE-42): res=%+v err=%v", resShort, err)
+	}
+
+	// External ID containing slashes (e.g. github org/repo#12).
+	lnkGH, err := s.AddExternalLink(ExternalLink{
+		AgentID:    "worker-2",
+		Provider:   "github",
+		EntityType: "pr",
+		ExternalID: "org/repo#12",
+		Relation:   "implements",
+	})
+	if err != nil {
+		t.Fatalf("AddExternalLink(gh): %v", err)
+	}
+	resGH, err := s.ResolveRef("link:github/pr/org/repo#12")
+	if err != nil || resGH.Link == nil || resGH.Link.ID != lnkGH.ID || resGH.Agent == nil || resGH.Agent.ID != "worker-2" {
+		t.Fatalf("ResolveRef(github/pr/org/repo#12): res=%+v err=%v", resGH, err)
+	}
+
+	// Ambiguous match: link a second agent to ISSUE-42 -> returns all matches with their agents.
+	lnk2, err := s.AddExternalLink(ExternalLink{
+		AgentID:    "worker-2",
+		Provider:   "tracker",
+		EntityType: "issue",
+		ExternalID: "ISSUE-42",
+		Relation:   "reviews",
+	})
+	if err != nil {
+		t.Fatalf("AddExternalLink(2): %v", err)
+	}
+	amb, err := s.ResolveRef("link:tracker/issue/ISSUE-42")
+	if err != nil {
+		t.Fatalf("ResolveRef ambiguous link: %v", err)
+	}
+	if amb.Kind != "link" || len(amb.Matches) != 2 {
+		t.Fatalf("expected 2 matches for ambiguous link, got %+v", amb)
+	}
+	seenLinks := map[string]string{}
+	for _, m := range amb.Matches {
+		if m.Agent == nil {
+			t.Fatalf("expected non-nil agent on match %+v", m)
+		}
+		seenLinks[m.Link.ID] = m.Agent.ID
+	}
+	if seenLinks[lnk1.ID] != "worker-1" || seenLinks[lnk2.ID] != "worker-2" {
+		t.Fatalf("unexpected ambiguous matches: %+v", seenLinks)
+	}
+
+	// Non-existent link returns ErrNotFound.
+	if _, err := s.ResolveRef("link:tracker/issue/ISSUE-999"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("ResolveRef missing link err=%v, want ErrNotFound", err)
+	}
+}

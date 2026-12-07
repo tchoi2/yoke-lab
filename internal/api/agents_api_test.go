@@ -215,3 +215,70 @@ func TestRemoveExternalLinkScopedByAgentID(t *testing.T) {
 		t.Fatalf("RemoveExternalLink(agent-a): %v", err)
 	}
 }
+
+func TestResolveExternalLinkEndpoint(t *testing.T) {
+	_, cli, mgr := newTestAgentsServer(t)
+	ctx := context.Background()
+	cwd := t.TempDir()
+
+	for _, id := range []string{"worker-1", "worker-2"} {
+		if _, err := mgr.CreateSession(sessionmanager.CreateSessionReq{
+			ID:    id,
+			Title: id,
+			Kind:  store.KindWorker,
+			Cwd:   cwd,
+		}, false); err != nil {
+			t.Fatalf("create %s: %v", id, err)
+		}
+	}
+
+	lnk1, err := cli.AddExternalLink(ctx, "worker-1", store.ExternalLink{
+		Provider:   "tracker",
+		EntityType: "issue",
+		ExternalID: "ISSUE-42",
+		URL:        "https://tracker.example/ISSUE-42",
+		Relation:   "implements",
+	})
+	if err != nil {
+		t.Fatalf("AddExternalLink(1): %v", err)
+	}
+
+	res, err := cli.ResolveRef(ctx, "link:tracker/issue/ISSUE-42")
+	if err != nil {
+		t.Fatalf("ResolveRef(link:tracker/issue/ISSUE-42): %v", err)
+	}
+	if res.Kind != "link" || res.Link == nil || res.Link.ID != lnk1.ID || res.Agent == nil || res.Agent.ID != "worker-1" {
+		t.Fatalf("unexpected resolved link: %+v", res)
+	}
+
+	// External ID with slash and hash via HTTP client escaping.
+	if _, err := cli.AddExternalLink(ctx, "worker-2", store.ExternalLink{
+		Provider:   "github",
+		EntityType: "pr",
+		ExternalID: "org/repo#12",
+		Relation:   "implements",
+	}); err != nil {
+		t.Fatalf("AddExternalLink(gh): %v", err)
+	}
+	resGH, err := cli.ResolveRef(ctx, "link:github/pr/org/repo#12")
+	if err != nil || resGH.Agent == nil || resGH.Agent.ID != "worker-2" {
+		t.Fatalf("ResolveRef(link:github/pr/org/repo#12): res=%+v err=%v", resGH, err)
+	}
+
+	// Second agent linked to ISSUE-42 -> ambiguous resolve returns all matches.
+	if _, err := cli.AddExternalLink(ctx, "worker-2", store.ExternalLink{
+		Provider:   "tracker",
+		EntityType: "issue",
+		ExternalID: "ISSUE-42",
+		Relation:   "reviews",
+	}); err != nil {
+		t.Fatalf("AddExternalLink(2): %v", err)
+	}
+	amb, err := cli.ResolveRef(ctx, "link:tracker/issue/ISSUE-42")
+	if err != nil {
+		t.Fatalf("ResolveRef ambiguous: %v", err)
+	}
+	if len(amb.Matches) != 2 {
+		t.Fatalf("expected 2 matches, got %+v", amb.Matches)
+	}
+}

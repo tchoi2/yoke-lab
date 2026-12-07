@@ -44,6 +44,8 @@ CREATE TABLE IF NOT EXISTS external_links (
 );
 CREATE INDEX IF NOT EXISTS idx_external_links_agent ON external_links(agent_id);
 CREATE INDEX IF NOT EXISTS idx_external_links_task ON external_links(task_id);
+CREATE INDEX IF NOT EXISTS idx_external_links_lookup ON external_links(provider, entity_type, external_id);
+CREATE INDEX IF NOT EXISTS idx_external_links_ext_id ON external_links(external_id);
 
 CREATE TABLE IF NOT EXISTS tasks (
     id               TEXT PRIMARY KEY,
@@ -946,7 +948,93 @@ func (d *DaemonStore) resolveAgentKey(key string) (ResolvedRef, error) {
 	return ResolvedRef{Ref: "agent:" + key, Kind: "agent", ID: a.ID, Canonical: "agent:" + a.ID, Agent: &a}, nil
 }
 
-// ResolveRef resolves C5 addresses (agent:, task:, ses:, ws:, tag:, spec:) and bare shorthand names.
+// resolveExternalLink resolves link:<provider>/<entity_type>/<external_id> (where external_id may contain '/')
+// or shorthand link:<external_id> (no '/') to all matching external_links rows and their agents.
+func (d *DaemonStore) resolveExternalLink(ref, body string) (ResolvedRef, error) {
+	body = strings.TrimSpace(body)
+	if body == "" {
+		return ResolvedRef{}, fmt.Errorf("external link %q: %w", ref, ErrNotFound)
+	}
+	var rows *sql.Rows
+	var err error
+	if strings.Contains(body, "/") {
+		parts := strings.SplitN(body, "/", 3)
+		if len(parts) != 3 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" || strings.TrimSpace(parts[2]) == "" {
+			return ResolvedRef{}, fmt.Errorf("external link %q (expected link:<provider>/<entity_type>/<external_id>): %w", ref, ErrNotFound)
+		}
+		rows, err = d.db.Query(`
+			SELECT id, agent_id, task_id, provider, entity_type, external_id, url, relation, created_at
+			FROM external_links
+			WHERE provider = ? AND entity_type = ? AND external_id = ?
+			ORDER BY created_at ASC, id ASC`,
+			parts[0], parts[1], parts[2],
+		)
+	} else {
+		rows, err = d.db.Query(`
+			SELECT id, agent_id, task_id, provider, entity_type, external_id, url, relation, created_at
+			FROM external_links
+			WHERE external_id = ?
+			ORDER BY created_at ASC, id ASC`,
+			body,
+		)
+	}
+	if err != nil {
+		return ResolvedRef{}, err
+	}
+	defer rows.Close()
+
+	var links []ExternalLink
+	for rows.Next() {
+		var l ExternalLink
+		if err := rows.Scan(&l.ID, &l.AgentID, &l.TaskID, &l.Provider, &l.EntityType, &l.ExternalID, &l.URL, &l.Relation, &l.CreatedAt); err != nil {
+			return ResolvedRef{}, err
+		}
+		links = append(links, l)
+	}
+	if err := rows.Err(); err != nil {
+		return ResolvedRef{}, err
+	}
+	if len(links) == 0 {
+		return ResolvedRef{}, fmt.Errorf("external link %q: %w", body, ErrNotFound)
+	}
+
+	matches := make([]ExternalLinkMatch, 0, len(links))
+	for _, l := range links {
+		m := ExternalLinkMatch{Link: l}
+		if l.AgentID != "" {
+			a, aerr := d.GetAgent(l.AgentID)
+			if aerr != nil && !errors.Is(aerr, ErrNotFound) {
+				return ResolvedRef{}, aerr
+			}
+			if aerr == nil {
+				m.Agent = &a
+			}
+		}
+		matches = append(matches, m)
+	}
+
+	if len(matches) == 1 {
+		l := matches[0].Link
+		canonical := fmt.Sprintf("link:%s/%s/%s", l.Provider, l.EntityType, l.ExternalID)
+		return ResolvedRef{
+			Ref:       ref,
+			Kind:      "link",
+			ID:        l.ID,
+			Canonical: canonical,
+			Agent:     matches[0].Agent,
+			Link:      &l,
+			Matches:   matches,
+		}, nil
+	}
+	return ResolvedRef{
+		Ref:       ref,
+		Kind:      "link",
+		Canonical: ref,
+		Matches:   matches,
+	}, nil
+}
+
+// ResolveRef resolves C5 addresses (agent:, task:, ses:, ws:, tag:, link:<provider>/<entity_type>/<external_id> or link:<external_id>, spec:) and bare shorthand names.
 func (d *DaemonStore) ResolveRef(ref string) (ResolvedRef, error) {
 	ref = strings.TrimSpace(ref)
 	if ref == "" {
@@ -993,6 +1081,8 @@ func (d *DaemonStore) ResolveRef(ref string) (ResolvedRef, error) {
 				return ResolvedRef{}, err
 			}
 			return ResolvedRef{Ref: ref, Kind: "tag", ID: tg.Name, Canonical: "tag:" + tg.Name, Tag: &tg}, nil
+		case "link":
+			return d.resolveExternalLink(ref, body)
 		case "spec":
 			return ResolvedRef{}, fmt.Errorf("spec registry not yet implemented (%s): %w", ref, ErrNotFound)
 		}
