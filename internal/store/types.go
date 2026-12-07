@@ -287,7 +287,8 @@ type Lease struct {
 	ExpiresAt   string `json:"expires_at"`
 }
 
-type Agent struct {
+// SessionAgent represents a row in a per-session session.db agents table (in-session subagent).
+type SessionAgent struct {
 	ID            string `json:"id"`
 	ParentAgentID string `json:"parent_agent_id,omitempty"`
 	Depth         int    `json:"depth"`

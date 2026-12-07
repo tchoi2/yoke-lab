@@ -1,0 +1,297 @@
+package store
+
+import (
+	"database/sql"
+	"errors"
+	"path/filepath"
+	"testing"
+)
+
+func TestRegistryMigrationFromLegacySessionsIndexIsIdempotent(t *testing.T) {
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "daemon.db")
+
+	// Simulate a pre-M1b daemon.db with only sessions_index populated.
+	raw, err := sql.Open("sqlite", "file:"+dbPath)
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	if _, err := raw.Exec(`
+		CREATE TABLE sessions_index (
+			id TEXT PRIMARY KEY,
+			title TEXT NOT NULL DEFAULT '',
+			kind TEXT NOT NULL DEFAULT 'standard',
+			parent_session_id TEXT NOT NULL DEFAULT '',
+			template TEXT NOT NULL DEFAULT '',
+			cwd TEXT NOT NULL,
+			worktree_path TEXT NOT NULL DEFAULT '',
+			worktree_branch TEXT NOT NULL DEFAULT '',
+			model TEXT NOT NULL DEFAULT 'gemini-4-neon',
+			archived INTEGER NOT NULL DEFAULT 0,
+			active_status TEXT NOT NULL DEFAULT 'idle',
+			total_runs INTEGER NOT NULL DEFAULT 0,
+			total_cost_usd REAL NOT NULL DEFAULT 0.0,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		);
+		INSERT INTO sessions_index (id, title, kind, parent_session_id, cwd, worktree_path, worktree_branch, archived, active_status, created_at, updated_at)
+		VALUES
+			('lead-1', 'Lead Agent', 'standard', '', '/work/repo', '', '', 0, 'idle', '2026-12-07T00:00:00Z', '2026-12-07T00:01:00Z'),
+			('worker-1', 'Auth Worker', 'worker', 'lead-1', '/work/wt/worker-1', '/work/wt/worker-1', 'tawl/worker-1', 0, 'idle', '2026-12-07T00:02:00Z', '2026-12-07T00:03:00Z'),
+			('old-1', 'Retired Worker', 'worker', 'lead-1', '/work/repo', '', '', 1, 'idle', '2026-12-06T00:00:00Z', '2026-12-06T01:00:00Z');
+	`); err != nil {
+		t.Fatalf("seed legacy sessions_index: %v", err)
+	}
+	_ = raw.Close()
+
+	// Open twice to verify strict idempotency.
+	for attempt := 0; attempt < 2; attempt++ {
+		ds, err := OpenDaemonStore(dbPath)
+		if err != nil {
+			t.Fatalf("attempt %d OpenDaemonStore: %v", attempt, err)
+		}
+		var s Store = ds
+
+		sessions, err := s.ListSessions(true)
+		if err != nil || len(sessions) != 3 {
+			t.Fatalf("attempt %d ListSessions: len=%d err=%v", attempt, len(sessions), err)
+		}
+
+		agents, err := s.ListAgents(AgentFilter{IncludeRetired: true})
+		if err != nil || len(agents) != 3 {
+			t.Fatalf("attempt %d ListAgents: len=%d err=%v", attempt, len(agents), err)
+		}
+
+		detail, err := s.GetAgentDetail("worker-1")
+		if err != nil {
+			t.Fatalf("attempt %d GetAgentDetail(worker-1): %v", attempt, err)
+		}
+		if detail.Agent.ID != "worker-1" || detail.Agent.ActiveSessionID != "worker-1" {
+			t.Fatalf("expected agent.id == session.id == worker-1, got %+v", detail.Agent)
+		}
+		if detail.Mount == nil || detail.Mount.IsolationLevel != "I2" {
+			t.Fatalf("expected I2 mount for worktree session, got %+v", detail.Mount)
+		}
+		if len(detail.Edges) != 2 {
+			t.Fatalf("expected 2 edges (spawned_by + reports_to), got %d: %+v", len(detail.Edges), detail.Edges)
+		}
+
+		retired, err := s.GetAgent("old-1")
+		if err != nil || retired.State != AgentStateRetired {
+			t.Fatalf("expected old-1 retired, got %+v err=%v", retired, err)
+		}
+
+		_ = s.Close()
+	}
+}
+
+func TestTasksNullableExternalLinkIDAndFoundingTask(t *testing.T) {
+	ds, err := OpenDaemonStore(filepath.Join(t.TempDir(), "daemon.db"))
+	if err != nil {
+		t.Fatalf("OpenDaemonStore: %v", err)
+	}
+	defer ds.Close()
+	var s Store = ds
+
+	founding := &Task{
+		ID:          "tsk-founding-1",
+		AgentID:     "worker-a",
+		SessionID:   "worker-a",
+		RequesterID: "lead",
+		Prompt:      "audit auth handlers",
+		Status:      TaskStatusQueued,
+	}
+	if err := s.SyncSessionCreated(SessionIndexRow{
+		SessionMeta: SessionMeta{ID: "worker-a", Title: "Worker A", Kind: KindWorker, Cwd: "/tmp/a"},
+	}, founding); err != nil {
+		t.Fatalf("SyncSessionCreated: %v", err)
+	}
+
+	agt, err := s.GetAgent("worker-a")
+	if err != nil || agt.FoundingTaskID != "tsk-founding-1" {
+		t.Fatalf("expected founding_task_id=tsk-founding-1, got %+v err=%v", agt, err)
+	}
+	tsk, err := s.GetTask("tsk-founding-1")
+	if err != nil {
+		t.Fatalf("GetTask: %v", err)
+	}
+	if tsk.ExternalLinkID != nil {
+		t.Fatalf("expected nil ExternalLinkID, got %q", *tsk.ExternalLinkID)
+	}
+
+	lnk, err := s.AddExternalLink(ExternalLink{
+		AgentID:    "worker-a",
+		Provider:   "github",
+		EntityType: "issue",
+		ExternalID: "org/repo#77",
+		Relation:   "implements",
+	})
+	if err != nil {
+		t.Fatalf("AddExternalLink: %v", err)
+	}
+	tsk.ExternalLinkID = &lnk.ID
+	tsk.Status = TaskStatusCompleted
+	tsk.Outcome = "completed"
+	if err := s.UpsertTask(tsk); err != nil {
+		t.Fatalf("UpsertTask with ExternalLinkID: %v", err)
+	}
+	got, err := s.GetTask("tsk-founding-1")
+	if err != nil || got.ExternalLinkID == nil || *got.ExternalLinkID != lnk.ID {
+		t.Fatalf("expected ExternalLinkID=%q, got %+v err=%v", lnk.ID, got, err)
+	}
+}
+
+func TestAgentTreeDepthAndEdges(t *testing.T) {
+	ds, err := OpenDaemonStore(filepath.Join(t.TempDir(), "daemon.db"))
+	if err != nil {
+		t.Fatalf("OpenDaemonStore: %v", err)
+	}
+	defer ds.Close()
+	var s Store = ds
+
+	for _, row := range []SessionIndexRow{
+		{SessionMeta: SessionMeta{ID: "root", Title: "Root", Kind: KindStandard, Cwd: "/tmp/r"}},
+		{SessionMeta: SessionMeta{ID: "mid", Title: "Mid", Kind: KindWorker, ParentSessionID: "root", Cwd: "/tmp/r"}},
+		{SessionMeta: SessionMeta{ID: "leaf", Title: "Leaf", Kind: KindWorker, ParentSessionID: "mid", Cwd: "/tmp/r"}},
+	} {
+		if err := s.SyncSessionCreated(row, nil); err != nil {
+			t.Fatalf("SyncSessionCreated(%s): %v", row.ID, err)
+		}
+	}
+
+	fullTree, err := s.GetAgentTree("root", 10)
+	if err != nil {
+		t.Fatalf("GetAgentTree full: %v", err)
+	}
+	if fullTree.Agent.ID != "root" || len(fullTree.Children) != 1 || fullTree.Children[0].Agent.ID != "mid" || len(fullTree.Children[0].Children) != 1 || fullTree.Children[0].Children[0].Agent.ID != "leaf" {
+		t.Fatalf("unexpected full tree: %+v", fullTree)
+	}
+
+	shallowTree, err := s.GetAgentTree("root", 1)
+	if err != nil {
+		t.Fatalf("GetAgentTree depth=1: %v", err)
+	}
+	if len(shallowTree.Children) != 1 || len(shallowTree.Children[0].Children) != 0 {
+		t.Fatalf("expected depth=1 to prune leaf, got %+v", shallowTree)
+	}
+}
+
+func TestResolveRefAllPrefixesAndAmbiguity(t *testing.T) {
+	ds, err := OpenDaemonStore(filepath.Join(t.TempDir(), "daemon.db"))
+	if err != nil {
+		t.Fatalf("OpenDaemonStore: %v", err)
+	}
+	defer ds.Close()
+	var s Store = ds
+
+	if err := s.SyncSessionCreated(SessionIndexRow{
+		SessionMeta: SessionMeta{ID: "agt-alpha", Title: "Alpha", Kind: KindStandard, Cwd: "/tmp/a"},
+	}, nil); err != nil {
+		t.Fatalf("sync alpha: %v", err)
+	}
+	if err := s.UpsertTask(Task{
+		ID:          "tsk-001",
+		AgentID:     "agt-alpha",
+		RequesterID: "human",
+		Prompt:      "fix tests",
+		Status:      TaskStatusCompleted,
+	}); err != nil {
+		t.Fatalf("upsert task: %v", err)
+	}
+	if err := s.AddAgentTag("agt-alpha", "platform/networking", "Shared context"); err != nil {
+		t.Fatalf("AddAgentTag: %v", err)
+	}
+
+	cases := []struct {
+		ref      string
+		wantKind string
+		wantID   string
+	}{
+		{"agent:agt-alpha", "agent", "agt-alpha"},
+		{"agent:Alpha", "agent", "agt-alpha"},
+		{"task:tsk-001", "task", "tsk-001"},
+		{"ses:agt-alpha", "session", "agt-alpha"},
+		{"ws:ws_agt-alpha", "workspace", "ws_agt-alpha"},
+		{"tag:platform/networking", "tag", "platform/networking"},
+		{"Alpha", "agent", "agt-alpha"},
+	}
+	for _, tc := range cases {
+		res, err := s.ResolveRef(tc.ref)
+		if err != nil {
+			t.Fatalf("ResolveRef(%q): %v", tc.ref, err)
+		}
+		if res.Kind != tc.wantKind || res.ID != tc.wantID {
+			t.Fatalf("ResolveRef(%q) = (%s, %s), want (%s, %s)", tc.ref, res.Kind, res.ID, tc.wantKind, tc.wantID)
+		}
+	}
+
+	// spec: is explicitly stubbed as not-found in M1b.
+	if _, err := s.ResolveRef("spec:reviewer@abc123"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("ResolveRef(spec:...) err=%v, want ErrNotFound", err)
+	}
+
+	// Add a second agent with the same display name "Alpha" to test ambiguity.
+	if err := s.SyncSessionCreated(SessionIndexRow{
+		SessionMeta: SessionMeta{ID: "agt-alpha-2", Title: "Alpha", Kind: KindStandard, Cwd: "/tmp/b"},
+	}, nil); err != nil {
+		t.Fatalf("sync alpha-2: %v", err)
+	}
+	if _, err := s.ResolveRef("agent:Alpha"); !errors.Is(err, ErrAmbiguousRef) {
+		t.Fatalf("ResolveRef(agent:Alpha) err=%v, want ErrAmbiguousRef", err)
+	}
+}
+
+func TestTagsAndExternalLinksCRUD(t *testing.T) {
+	ds, err := OpenDaemonStore(filepath.Join(t.TempDir(), "daemon.db"))
+	if err != nil {
+		t.Fatalf("OpenDaemonStore: %v", err)
+	}
+	defer ds.Close()
+	var s Store = ds
+
+	if err := s.SyncSessionCreated(SessionIndexRow{
+		SessionMeta: SessionMeta{ID: "agt-1", Title: "Agent One", Kind: KindStandard, Cwd: "/tmp/1"},
+	}, nil); err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+
+	if err := s.AddAgentTag("agt-1", "backend/auth", "Auth notes"); err != nil {
+		t.Fatalf("AddAgentTag: %v", err)
+	}
+	filtered, err := s.ListAgents(AgentFilter{Tag: "backend/auth"})
+	if err != nil || len(filtered) != 1 || filtered[0].ID != "agt-1" {
+		t.Fatalf("ListAgents(tag=backend/auth): got=%+v err=%v", filtered, err)
+	}
+
+	link, err := s.AddExternalLink(ExternalLink{
+		AgentID:    "agt-1",
+		Provider:   "github",
+		EntityType: "pr",
+		ExternalID: "org/repo#42",
+		URL:        "https://github.com/org/repo/pull/42",
+		Relation:   "implements",
+	})
+	if err != nil || link.ID == "" {
+		t.Fatalf("AddExternalLink: link=%+v err=%v", link, err)
+	}
+
+	detail, err := s.GetAgentDetail("agt-1")
+	if err != nil {
+		t.Fatalf("GetAgentDetail: %v", err)
+	}
+	if len(detail.Tags) != 1 || len(detail.ExternalLinks) != 1 {
+		t.Fatalf("expected 1 tag & 1 link, got tags=%+v links=%+v", detail.Tags, detail.ExternalLinks)
+	}
+
+	if err := s.RemoveAgentTag("agt-1", "backend/auth"); err != nil {
+		t.Fatalf("RemoveAgentTag: %v", err)
+	}
+	if err := s.RemoveExternalLink(link.ID); err != nil {
+		t.Fatalf("RemoveExternalLink: %v", err)
+	}
+
+	detail, _ = s.GetAgentDetail("agt-1")
+	if len(detail.Tags) != 0 || len(detail.ExternalLinks) != 0 {
+		t.Fatalf("expected 0 tags & 0 links after removal, got tags=%+v links=%+v", detail.Tags, detail.ExternalLinks)
+	}
+}

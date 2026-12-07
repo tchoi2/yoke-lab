@@ -88,7 +88,7 @@ func OpenDaemonStore(dbPath string) (*DaemonStore, error) {
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
 		return nil, fmt.Errorf("mkdir daemon dir: %w", err)
 	}
-	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)", dbPath)
+	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)", dbPath)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open daemon sqlite: %w", err)
@@ -108,9 +108,14 @@ func OpenDaemonStore(dbPath string) (*DaemonStore, error) {
 		`ALTER TABLE sessions_index ADD COLUMN input_tokens INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE sessions_index ADD COLUMN cached_tokens INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE sessions_index ADD COLUMN output_tokens INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE sessions_index ADD COLUMN agent_id TEXT NOT NULL DEFAULT ''`,
 	}
 	for _, stmt := range alterCols {
 		_, _ = db.Exec(stmt)
+	}
+	if err := migrateRegistrySchema(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate registry schema: %w", err)
 	}
 	return &DaemonStore{path: dbPath, db: db}, nil
 }

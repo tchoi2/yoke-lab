@@ -18,6 +18,23 @@ type Store interface {
 	CheckAndRecordRate(bucket string, maxPerHour int) error
 	RecordUsage(u UsageRecord) error
 	TodaySpendUSD(nonInteractiveOnly bool) float64
+
+	// M1b registry, graph, tasks, resolution, tags, and external links.
+	SyncSessionCreated(row SessionIndexRow, foundingTask *Task) error
+	SyncSessionState(row SessionIndexRow) error
+	SyncSessionArchived(id string) error
+	ListAgents(f AgentFilter) ([]Agent, error)
+	GetAgent(id string) (Agent, error)
+	GetAgentDetail(id string) (AgentDetail, error)
+	GetAgentTree(rootID string, maxDepth int) (*AgentTreeNode, error)
+	UpsertTask(t Task) error
+	GetTask(id string) (Task, error)
+	ListTasks(f TaskFilter) ([]Task, error)
+	ResolveRef(ref string) (ResolvedRef, error)
+	AddAgentTag(agentID, tagName, contextMD string) error
+	RemoveAgentTag(agentID, tagName string) error
+	AddExternalLink(l ExternalLink) (ExternalLink, error)
+	RemoveExternalLink(linkID string) error
 }
 
 var _ Store = (*DaemonStore)(nil)
