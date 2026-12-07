@@ -290,9 +290,20 @@ type ExternalLinkMatch struct {
 	Agent *Agent       `json:"agent,omitempty"`
 }
 
+type SpecSummary struct {
+	Ref          string   `json:"ref"`
+	Name         string   `json:"name"`
+	Hash         string   `json:"hash"`
+	Description  string   `json:"description,omitempty"`
+	Dirty        bool     `json:"dirty"`
+	Harnesses    []string `json:"harnesses,omitempty"`
+	MinIsolation string   `json:"min_isolation,omitempty"`
+	MaySpawn     bool     `json:"may_spawn"`
+}
+
 type ResolvedRef struct {
 	Ref       string              `json:"ref"`
-	Kind      string              `json:"kind"` // agent | task | session | workspace | tag | link
+	Kind      string              `json:"kind"` // agent | task | session | workspace | tag | link | spec
 	ID        string              `json:"id"`
 	Canonical string              `json:"canonical"`
 	Agent     *Agent              `json:"agent,omitempty"`
@@ -302,5 +313,6 @@ type ResolvedRef struct {
 	Workspace *Workspace          `json:"workspace,omitempty"`
 	Tag       *Tag                `json:"tag,omitempty"`
 	Link      *ExternalLink       `json:"link,omitempty"`
+	Spec      *SpecSummary        `json:"spec,omitempty"`
 	Matches   []ExternalLinkMatch `json:"matches,omitempty"`
 }

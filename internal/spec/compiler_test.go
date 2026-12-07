@@ -1,0 +1,314 @@
+package spec
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/tchoi2/tawl/internal/adapter"
+)
+
+func TestDefaultDescriptorCatalogAndOverrideLoader(t *testing.T) {
+	cat := DefaultDescriptorCatalog()
+
+	native, ok := cat.Get("tawl-native")
+	if !ok {
+		t.Fatal("missing tawl-native descriptor")
+	}
+	if native.LoopLocation != adapter.LoopLocationControlPlane {
+		t.Fatalf("tawl-native loop_location=%q", native.LoopLocation)
+	}
+	for slot, lvl := range native.Slots {
+		if lvl != adapter.SlotNative {
+			t.Fatalf("tawl-native slot %q level=%q, want native", slot, lvl)
+		}
+	}
+	if !native.Capabilities.Steer || !native.Capabilities.Interrupt || !native.Capabilities.PTYAttach ||
+		!native.Capabilities.Fork || !native.Capabilities.NativeResume || !native.Capabilities.PermissionSTDIO {
+		t.Fatalf("tawl-native expected all capabilities true: %+v", native.Capabilities)
+	}
+
+	cc, ok := cat.Get("claude-code")
+	if !ok || cc.Slots["compact_at"] != adapter.SlotMeasured || !cc.Capabilities.PermissionSTDIO {
+		t.Fatalf("unexpected claude-code descriptor: ok=%v %+v", ok, cc)
+	}
+
+	oc, ok := cat.Get("opencode")
+	if !ok {
+		t.Fatal("missing opencode descriptor")
+	}
+	if oc.Slots["compact_at"] != adapter.SlotNative ||
+		oc.Slots["tool_allowlist"] != adapter.SlotNative ||
+		oc.Slots["output_cap"] != adapter.SlotNative ||
+		oc.Slots["model_override"] != adapter.SlotNative ||
+		oc.Slots["report_cap"] != adapter.SlotExtension {
+		t.Fatalf("unexpected opencode slots: %+v", oc.Slots)
+	}
+	if !oc.Capabilities.Steer || !oc.Capabilities.Interrupt || !oc.Capabilities.PTYAttach ||
+		!oc.Capabilities.Fork || !oc.Capabilities.NativeResume || oc.Capabilities.PermissionSTDIO {
+		t.Fatalf("unexpected opencode capabilities: %+v", oc.Capabilities)
+	}
+
+	// Load local override file (Q3.1).
+	overridePath := filepath.Join(t.TempDir(), "custom-harness.json")
+	overrideJSON := `{
+  "harness_id": "opencode",
+  "loop_location": "workspace",
+  "instruction_file": "AGENTS.md",
+  "slots": {
+    "compact_at": "native",
+    "tool_allowlist": "native",
+    "output_cap": "native",
+    "model_override": "native",
+    "report_cap": "native"
+  },
+  "capabilities": {
+    "steer": true, "interrupt": true, "pty_attach": true, "fork": true, "native_resume": true, "permission_stdio": true
+  }
+}`
+	if err := os.WriteFile(overridePath, []byte(overrideJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := cat.LoadOverrideFile(overridePath)
+	if err != nil {
+		t.Fatalf("LoadOverrideFile: %v", err)
+	}
+	if loaded.Slots["report_cap"] != adapter.SlotNative || !loaded.Capabilities.PermissionSTDIO {
+		t.Fatalf("override did not apply: %+v", loaded)
+	}
+	ocAfter, _ := cat.Get("opencode")
+	if ocAfter.Slots["report_cap"] != adapter.SlotNative {
+		t.Fatalf("catalog did not store override: %+v", ocAfter)
+	}
+}
+
+func TestCompileAcrossHarnessesAndPolicyGapEvents(t *testing.T) {
+	idx, err := NewIndex("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	workerSpec, err := idx.Resolve("spec:worker", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat := DefaultDescriptorCatalog()
+	fixedNow := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+
+	ccDesc, _ := cat.Get("claude-code")
+	ccOut, err := Compile(workerSpec, ccDesc, BoundedOverrides{}, CompileOptions{
+		StrictSecurity: true,
+		AgentID:        "agt-1",
+		SessionID:      "ses-1",
+		Now:            fixedNow,
+	})
+	if err != nil {
+		t.Fatalf("Compile(worker, claude-code): %v", err)
+	}
+	if ccOut.SpecRef != workerSpec.Ref || ccOut.HarnessID != "claude-code" {
+		t.Fatalf("unexpected compiled header: %+v", ccOut)
+	}
+	if !ccOut.Profile.Trimmed || ccOut.Profile.ReportCapBytes != 2048 || ccOut.Profile.Model != "sonnet" {
+		t.Fatalf("unexpected worker PolicyProfile: %+v", ccOut.Profile)
+	}
+	if ccOut.Profile.MCPConfigJSON != `{"mcpServers":{}}` {
+		t.Fatalf("expected trimmed empty MCPConfigJSON, got %q", ccOut.Profile.MCPConfigJSON)
+	}
+	if !json.Valid([]byte(ccOut.Profile.SettingsJSON)) {
+		t.Fatalf("SettingsJSON is not valid JSON: %q", ccOut.Profile.SettingsJSON)
+	}
+	if len(ccOut.Gaps) != 1 || ccOut.Gaps[0].Knob != "compact_at" || ccOut.Gaps[0].Level != adapter.SlotMeasured || ccOut.Gaps[0].SecurityRelevant {
+		t.Fatalf("expected 1 non-security compact_at measured gap on claude-code, got %+v", ccOut.Gaps)
+	}
+	if len(ccOut.Events) != 1 {
+		t.Fatalf("expected 1 policy.gap event, got %d", len(ccOut.Events))
+	}
+	ev := ccOut.Events[0]
+	if ev.SchemaVersion != adapter.SchemaVersionC6 || ev.Layer != adapter.LayerHarness || ev.Type != "policy.gap" || !ev.Trusted {
+		t.Fatalf("invalid C6 policy.gap event envelope: %+v", ev)
+	}
+	if ev.Harness != "claude-code" || ev.AgentID != "agt-1" || ev.SessionID != "ses-1" || !ev.Timestamp.Equal(fixedNow) {
+		t.Fatalf("unexpected C6 event metadata: %+v", ev)
+	}
+
+	// opencode & tawl-native enforce compact_at natively -> 0 gaps for I2 worker.
+	for _, hid := range []string{"opencode", "tawl-native"} {
+		desc, _ := cat.Get(hid)
+		out, err := Compile(workerSpec, desc, BoundedOverrides{}, CompileOptions{StrictSecurity: true})
+		if err != nil {
+			t.Fatalf("Compile(worker, %s): %v", hid, err)
+		}
+		if len(out.Gaps) != 0 || len(out.Events) != 0 {
+			t.Fatalf("expected 0 gaps on %s for I2 worker, got gaps=%+v events=%+v", hid, out.Gaps, out.Events)
+		}
+	}
+}
+
+func TestCompileSecurityRelevantGapFailClosedAndAllowAdvisory(t *testing.T) {
+	idx, err := NewIndex("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reviewerSpec, err := idx.Resolve("spec:reviewer", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat := DefaultDescriptorCatalog()
+	ccDesc, _ := cat.Get("claude-code")
+
+	// StrictSecurity without AllowAdvisory must fail closed on Mode B advisory I0 read-only spec.
+	if _, err := Compile(reviewerSpec, ccDesc, BoundedOverrides{}, CompileOptions{
+		StrictSecurity: true,
+		AllowAdvisory:  false,
+	}); !errors.Is(err, ErrSecurityPolicyGap) {
+		t.Fatalf("expected ErrSecurityPolicyGap, got %v", err)
+	}
+
+	// With AllowAdvisory=true, compile succeeds and emits security-relevant PolicyGap + C6 event.
+	out, err := Compile(reviewerSpec, ccDesc, BoundedOverrides{}, CompileOptions{
+		StrictSecurity: true,
+		AllowAdvisory:  true,
+	})
+	if err != nil {
+		t.Fatalf("Compile with AllowAdvisory=true: %v", err)
+	}
+	foundSecGap := false
+	for _, g := range out.Gaps {
+		if g.SecurityRelevant && g.Knob == "workspace_policy" {
+			foundSecGap = true
+		}
+	}
+	if !foundSecGap {
+		t.Fatalf("expected security-relevant workspace_policy gap, got %+v", out.Gaps)
+	}
+
+	// On Mode A tawl-native, strict security succeeds without advisory gap.
+	nativeDesc, _ := cat.Get("tawl-native")
+	nativeOut, err := Compile(reviewerSpec, nativeDesc, BoundedOverrides{}, CompileOptions{
+		StrictSecurity: true,
+	})
+	if err != nil {
+		t.Fatalf("Compile(reviewer, tawl-native): %v", err)
+	}
+	for _, g := range nativeOut.Gaps {
+		if g.SecurityRelevant {
+			t.Fatalf("unexpected security-relevant gap on tawl-native: %+v", g)
+		}
+	}
+
+	// I1 spec with rw_paths restriction on Mode B must also fail closed under StrictSecurity.
+	rwOnlyI1 := IndexedSpec{
+		Name: "scoped-editor",
+		Hash: "111122223333",
+		Spec: AgentSpec{
+			Metadata: Metadata{Name: "scoped-editor"},
+			Execution: ExecutionContract{
+				Harnesses:       []string{"claude-code"},
+				MinIsolation:    "I1",
+				WorkspacePolicy: WorkspacePolicy{RWPaths: []string{"docs/"}},
+			},
+		},
+	}
+	if _, err := Compile(rwOnlyI1, ccDesc, BoundedOverrides{}, CompileOptions{
+		StrictSecurity: true,
+	}); !errors.Is(err, ErrSecurityPolicyGap) {
+		t.Fatalf("expected ErrSecurityPolicyGap for I1 rw_paths on Mode B, got %v", err)
+	}
+}
+
+func TestCompileBoundedOverridesAndSafetyFloors(t *testing.T) {
+	idx, err := NewIndex("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reviewerSpec, err := idx.Resolve("spec:reviewer", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat := DefaultDescriptorCatalog()
+	ocDesc, _ := cat.Get("opencode")
+
+	// Non-empty overrides rejected when AgentIdle == false.
+	_, err = Compile(reviewerSpec, ocDesc, BoundedOverrides{
+		AddAllowTools: []string{"view_image"},
+	}, CompileOptions{AgentIdle: false})
+	if !errors.Is(err, ErrOverrideRequiresIdle) {
+		t.Fatalf("expected ErrOverrideRequiresIdle when not idle, got %v", err)
+	}
+
+	// Attempting to re-allow a tool denied by the spec ("write") must fail closed!
+	_, err = Compile(reviewerSpec, ocDesc, BoundedOverrides{
+		AddAllowTools: []string{"write"},
+	}, CompileOptions{AgentIdle: true})
+	if !errors.Is(err, ErrOverrideWeakensPolicy) {
+		t.Fatalf("expected ErrOverrideWeakensPolicy when allowing denied tool, got %v", err)
+	}
+
+	// Valid idle overrides: add allowed tool, add denied tool (tightening), add MCP server.
+	out, err := Compile(reviewerSpec, ocDesc, BoundedOverrides{
+		AddAllowTools: []string{"view_image"},
+		AddDenyTools:  []string{"glob"},
+		AddMCPServers: []string{"docs-ro"},
+	}, CompileOptions{AgentIdle: true})
+	if err != nil {
+		t.Fatalf("Compile with valid idle overrides: %v", err)
+	}
+	if !slices.Contains(out.Profile.AllowedTools, "view_image") {
+		t.Fatalf("expected view_image in AllowedTools, got %v", out.Profile.AllowedTools)
+	}
+	if slices.Contains(out.Profile.AllowedTools, "glob") {
+		t.Fatalf("expected newly denied tool glob removed from AllowedTools, got %v", out.Profile.AllowedTools)
+	}
+	if !slices.Contains(out.Profile.DisallowedTools, "glob") || !slices.Contains(out.Profile.DisallowedTools, "write") {
+		t.Fatalf("expected glob and write in DisallowedTools, got %v", out.Profile.DisallowedTools)
+	}
+	var mcpObj map[string]map[string]any
+	if err := json.Unmarshal([]byte(out.Profile.MCPConfigJSON), &mcpObj); err != nil {
+		t.Fatalf("invalid MCPConfigJSON: %v (%s)", err, out.Profile.MCPConfigJSON)
+	}
+	if _, ok := mcpObj["mcpServers"]["docs-ro"]; !ok {
+		t.Fatalf("expected docs-ro in MCPConfigJSON: %s", out.Profile.MCPConfigJSON)
+	}
+}
+
+func TestCompileDirtySpecAndHarnessAllowlist(t *testing.T) {
+	cat := DefaultDescriptorCatalog()
+	ccDesc, _ := cat.Get("claude-code")
+	ocDesc, _ := cat.Get("opencode")
+
+	sp := IndexedSpec{
+		Ref:   "spec:custom@abcdef123456",
+		Name:  "custom",
+		Hash:  "abcdef123456",
+		Dirty: true,
+		Spec: AgentSpec{
+			Metadata: Metadata{Name: "custom"},
+			Execution: ExecutionContract{
+				Harnesses:    []string{"claude-code"},
+				MinIsolation: "I2",
+			},
+		},
+	}
+
+	// Harness not in spec.Execution.Harnesses fails.
+	if _, err := Compile(sp, ocDesc, BoundedOverrides{}, CompileOptions{}); !errors.Is(err, ErrHarnessNotAllowed) {
+		t.Fatalf("expected ErrHarnessNotAllowed, got %v", err)
+	}
+
+	// Dirty spec fails for remote placement.
+	if _, err := Compile(sp, ccDesc, BoundedOverrides{}, CompileOptions{RemotePlacement: true}); !errors.Is(err, ErrDirtySpecRemote) {
+		t.Fatalf("expected ErrDirtySpecRemote, got %v", err)
+	}
+
+	// Dirty spec allowed locally with warning.
+	out, err := Compile(sp, ccDesc, BoundedOverrides{}, CompileOptions{RemotePlacement: false})
+	if err != nil {
+		t.Fatalf("expected dirty spec allowed locally, got %v", err)
+	}
+	if !out.Dirty || len(out.Warnings) == 0 {
+		t.Fatalf("expected Dirty=true and warning, got %+v", out)
+	}
+}
