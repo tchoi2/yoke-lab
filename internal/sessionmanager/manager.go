@@ -197,6 +197,7 @@ type Manager struct {
 	// Optional hooks for deterministic concurrency tests (nil in production).
 	testAfterStopHook         func(id string)
 	testAfterSubmitEnsureHook func(id string)
+	testBeforeRunTurnHook     func(id string)
 }
 
 func New(cfg config.Config, daemon store.Store, prov provider.Provider) (*Manager, error) {
@@ -569,7 +570,11 @@ func (m *Manager) runActorLoop(act *sessionActor) {
 					}
 				}
 
+				if m.testBeforeRunTurnHook != nil {
+					m.testBeforeRunTurnHook(act.meta.ID)
+				}
 				outcome, err := act.eng.RunRootTurn(runCtx, engine.TurnParams{})
+				wasCanceled := errors.Is(err, context.Canceled) || errors.Is(runCtx.Err(), context.Canceled)
 				cancelRun()
 
 				act.mu.Lock()
@@ -581,7 +586,7 @@ func (m *Manager) runActorLoop(act *sessionActor) {
 
 				m.syncActorIndex(act)
 
-				if activeFoundingTask != nil {
+				if activeFoundingTask != nil && !wasCanceled && (outcome.RunID != "" || err != nil) {
 					completedAt := time.Now().UTC().Format(time.RFC3339Nano)
 					evType := "task.completed"
 					activeFoundingTask.Status = store.TaskStatusCompleted

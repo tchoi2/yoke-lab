@@ -204,3 +204,172 @@ func TestSessionLifecycleSyncsRegistryFoundingTasksAndTrackerLink(t *testing.T) 
 		t.Fatalf("expected tag & link preserved after retire: tags=%+v links=%+v", detail.Tags, detail.ExternalLinks)
 	}
 }
+
+type cancelThenSucceedProvider struct {
+	mu      sync.Mutex
+	calls   int
+	started chan struct{}
+}
+
+func (p *cancelThenSucceedProvider) ContextWindow(string) int { return 200_000 }
+
+func (p *cancelThenSucceedProvider) GenerateStream(ctx context.Context, _ provider.GenerateRequest, cb provider.StreamCallbacks) (provider.GenerateResult, error) {
+	p.mu.Lock()
+	p.calls++
+	call := p.calls
+	p.mu.Unlock()
+
+	if call == 1 {
+		close(p.started)
+		<-ctx.Done()
+		return provider.GenerateResult{}, ctx.Err()
+	}
+	if cb.OnTextDelta != nil {
+		cb.OnTextDelta("finished after retry")
+	}
+	return provider.GenerateResult{
+		Parts:        []store.MessagePart{{Text: "finished after retry"}},
+		InputTokens:  20,
+		OutputTokens: 10,
+	}, nil
+}
+
+func TestFoundingTaskNonTerminalOnCancelAndNoOpTurn(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("TAWL_HOME", tmp)
+
+	cfg := config.Default()
+	cfg.DataDir = filepath.Join(tmp, "data")
+
+	ds, err := store.OpenDaemonStore(cfg.DaemonDBPath())
+	if err != nil {
+		t.Fatalf("OpenDaemonStore: %v", err)
+	}
+	defer ds.Close()
+
+	prov := &cancelThenSucceedProvider{started: make(chan struct{})}
+	mgr, err := New(cfg, ds, prov)
+	if err != nil {
+		t.Fatalf("Manager.New: %v", err)
+	}
+	defer mgr.Close()
+
+	spy := &spyTracker{}
+	mgr.SetTracker(spy)
+
+	// Sub-case 1: Canceling an in-flight worker run must leave the founding task non-terminal (running),
+	// so a subsequent retry can still complete it.
+	w1, err := mgr.CreateSession(CreateSessionReq{
+		ID:            "worker-cancel",
+		Title:         "Worker Cancel",
+		Kind:          store.KindWorker,
+		Cwd:           tmp,
+		InitialPrompt: "long task",
+	}, false)
+	if err != nil {
+		t.Fatalf("CreateSession(w1): %v", err)
+	}
+
+	select {
+	case <-prov.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for first turn to start")
+	}
+
+	if err := mgr.CancelRun(w1.ID); err != nil {
+		t.Fatalf("CancelRun: %v", err)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		row, rerr := ds.GetSessionIndex(w1.ID)
+		if rerr == nil && row.ActiveStatus == "idle" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	tasks, err := mgr.ListTasks(store.TaskFilter{AgentID: w1.ID})
+	if err != nil || len(tasks) != 1 {
+		t.Fatalf("ListTasks(w1): tasks=%+v err=%v", tasks, err)
+	}
+	if tasks[0].Status != store.TaskStatusRunning {
+		t.Fatalf("after CancelRun, founding task status=%q, want %q (non-terminal)", tasks[0].Status, store.TaskStatusRunning)
+	}
+	for _, ev := range spy.snapshot() {
+		if ev.AgentID == w1.ID && (ev.Type == "task.failed" || ev.Type == "task.completed") {
+			t.Fatalf("unexpected terminal tracker event after CancelRun: %+v", ev)
+		}
+	}
+
+	// Follow-up turn completes the founding task normally.
+	if _, err := mgr.Submit(w1.ID, store.DeliveryFollowUp, "test", "continue task", nil); err != nil {
+		t.Fatalf("Submit retry: %v", err)
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		tasks, _ = mgr.ListTasks(store.TaskFilter{AgentID: w1.ID})
+		if len(tasks) == 1 && tasks[0].Status == store.TaskStatusCompleted {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if tasks[0].Status != store.TaskStatusCompleted {
+		t.Fatalf("expected founding task to complete on retry, got %+v", tasks[0])
+	}
+
+	// Sub-case 2: A turn where nothing ran (RunID == "", e.g. submission withdrawn before claim)
+	// must NOT mark the founding task completed with an empty report.
+	w2, err := mgr.CreateSession(CreateSessionReq{
+		ID:    "worker-noop",
+		Title: "Worker NoOp",
+		Kind:  store.KindWorker,
+		Cwd:   tmp,
+	}, false)
+	if err != nil {
+		t.Fatalf("CreateSession(w2): %v", err)
+	}
+
+	withdrawn := make(chan struct{})
+	mgr.testBeforeRunTurnHook = func(sid string) {
+		if sid != w2.ID {
+			return
+		}
+		subs := mgr.PendingSubmissions(w2.ID)
+		for _, sub := range subs {
+			_ = mgr.WithdrawSubmission(w2.ID, sub.ID)
+		}
+		select {
+		case <-withdrawn:
+		default:
+			close(withdrawn)
+		}
+	}
+
+	if _, err := mgr.Submit(w2.ID, store.DeliveryFollowUp, "test", "will be withdrawn", nil); err != nil {
+		t.Fatalf("Submit(w2): %v", err)
+	}
+	select {
+	case <-withdrawn:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for noop hook")
+	}
+	// Wait for loop iteration to finish.
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		row, rerr := ds.GetSessionIndex(w2.ID)
+		if rerr == nil && row.ActiveStatus == "idle" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	mgr.testBeforeRunTurnHook = nil
+
+	tasks2, err := mgr.ListTasks(store.TaskFilter{AgentID: w2.ID})
+	if err != nil || len(tasks2) != 1 {
+		t.Fatalf("ListTasks(w2): %+v err=%v", tasks2, err)
+	}
+	if tasks2[0].Status == store.TaskStatusCompleted || tasks2[0].Status == store.TaskStatusFailed {
+		t.Fatalf("no-op turn (RunID=='') must not mark founding task terminal, got %+v", tasks2[0])
+	}
+}
