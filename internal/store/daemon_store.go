@@ -117,6 +117,10 @@ func OpenDaemonStore(dbPath string) (*DaemonStore, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate registry schema: %w", err)
 	}
+	if err := migrateLeasesSchema(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate leases schema: %w", err)
+	}
 	return &DaemonStore{path: dbPath, db: db}, nil
 }
 
