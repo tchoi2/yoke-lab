@@ -188,11 +188,11 @@ Thousands of total agents are practical when most are **Sleeping**; **concurrent
 | D2.6 | Route `input` questions to parent (max 1 hop, skip cold-sleeping parent), `approval` to human, `auth` to broker | agreed | Prevents human noise without triggering expensive cold parent wakes or clarification loops. | Human-only for all questions; unbounded multi-hop parent escalation. |
 | D2.7 | Ship lazy `session.db` closing, wake queue + role caps, and depth/fan-out/budget caps in v1 (alongside `Retire` `child_policy`, [execution-model.md](./execution-model.md) D1.5) | agreed | Prevents FD exhaustion, wake storms, runaway spawns, and orphaned subtrees from day one. | Deferring safety rails to later milestones. |
 | D2.8 | Hold non-steer `Inbox` items (`follow_up`/`park`) in Zone 1 while `Active`; write stdin mid-turn only for `mode: steer` | agreed | Streaming CLIs treat any mid-turn stdin user frame as an immediate steer after the active tool result. | Streaming all queued items to stdin immediately. |
+| D2.9 | Make `daemon.db` batching durable with group commit: WAL + `synchronous=FULL`; one writer goroutine collects writes for ~5–10 ms or N items, commits them in one transaction, and acknowledges each caller only after that commit returns. Per-session `session.db` telemetry may stay `synchronous=NORMAL`. (Resolves former Q2.2.) | agreed | One fsync per batch instead of per write keeps throughput high, while every acknowledged Inbox item, task and ledger row survives power loss. Today both DBs open with `synchronous=NORMAL`, which survives app crashes but can lose the last commits on power loss or OS crash. | Immediate per-write commits (fsync-bound); `synchronous=NORMAL` batching that acks before durability. |
 
 ## 7. Open questions
 
 | ID | Question | Blocking? | Leaning |
 | --- | --- | --- | --- |
 | Q2.1 | Default `IdleWarm` grace duration per role and cold-transcript token threshold for automatic `Rollover` | M2 | 5–15 min for interactive owners, 1–2 min for workers; rollover above ~150–250k cold tokens, tuned by measurement. |
-| Q2.2 | `daemon.db` batching flush cadence vs. immediate commit latency on `Inbox` and turn checkpoints | v1 | SQLite WAL + `synchronous=NORMAL` with immediate commit on `Inbox`/checkpoint writes and batched telemetry writes. |
 | Q2.3 | Default `Inbox` debounce window (`2–5 s`) vs. interactive responsiveness | M2 | Apply debounce to `batch` and automated webhook wakes; `0 ms` delay for direct human input. |
