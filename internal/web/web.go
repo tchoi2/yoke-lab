@@ -193,9 +193,9 @@ func (s *Server) hostAndAuthGuard(next http.Handler) http.Handler {
 				})
 			} else {
 				cookie, cerr := r.Cookie("tawl_auth")
-				bearer := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+				bearer, hasBearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 				validCookie := cerr == nil && subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(s.cfg.AuthToken)) == 1
-				validBearer := bearer != "" && subtle.ConstantTimeCompare([]byte(bearer), []byte(s.cfg.AuthToken)) == 1
+				validBearer := hasBearer && bearer != "" && subtle.ConstantTimeCompare([]byte(bearer), []byte(s.cfg.AuthToken)) == 1
 				if !validCookie && !validBearer {
 					http.Error(w, "Unauthorized (provide ?token=... or Authorization: Bearer)", http.StatusUnauthorized)
 					return

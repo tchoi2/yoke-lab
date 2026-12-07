@@ -106,6 +106,8 @@ func (d *DaemonStore) RegisterExternalAgent(req RegisterExternalAgentReq, now ti
 	id := strings.TrimSpace(req.ID)
 	if id == "" {
 		id = uuid.NewString()
+	} else if strings.ContainsAny(id, "/ \t\r\n") {
+		return AgentDetail{}, fmt.Errorf("invalid agent id %q (must not contain '/' or whitespace)", id)
 	}
 	parentID := strings.TrimSpace(req.ParentID)
 	if parentID == id {
@@ -277,15 +279,6 @@ func (d *DaemonStore) UpdateExternalAgent(id string, patch ExternalAgentPatch, n
 		a.Charter = strings.TrimSpace(*patch.Charter)
 	}
 
-	if _, err := tx.Exec(`
-		UPDATE agents
-		SET name = ?, state = ?, blocked = ?, charter = ?, updated_at = ?
-		WHERE id = ?`,
-		a.Name, string(a.State), boolInt(a.Blocked), a.Charter, nowStr, id,
-	); err != nil {
-		return AgentDetail{}, err
-	}
-
 	var procID, procHost, procTmux, procNative string
 	var procPID int
 	perr := tx.QueryRow(`
@@ -323,6 +316,9 @@ func (d *DaemonStore) UpdateExternalAgent(id string, patch ExternalAgentPatch, n
 		hasProcInfo := patch.Host != nil || patch.PID != nil || patch.TmuxTarget != nil || patch.NativeSessionID != nil
 		setsLiveState := parsedState != nil && (*parsedState == AgentStateActive || *parsedState == AgentStateIdle)
 		if hasProcInfo || setsLiveState {
+			if parsedState == nil && a.State == AgentStateUnknown {
+				a.State = AgentStateActive
+			}
 			newProcID := "proc_" + uuid.NewString()
 			var host, tmuxTarget, nativeID string
 			var pid int
@@ -347,6 +343,15 @@ func (d *DaemonStore) UpdateExternalAgent(id string, patch ExternalAgentPatch, n
 				return AgentDetail{}, err
 			}
 		}
+	}
+
+	if _, err := tx.Exec(`
+		UPDATE agents
+		SET name = ?, state = ?, blocked = ?, charter = ?, updated_at = ?
+		WHERE id = ?`,
+		a.Name, string(a.State), boolInt(a.Blocked), a.Charter, nowStr, id,
+	); err != nil {
+		return AgentDetail{}, err
 	}
 
 	if err := tx.Commit(); err != nil {

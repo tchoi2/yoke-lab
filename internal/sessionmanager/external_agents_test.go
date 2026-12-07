@@ -171,3 +171,66 @@ func TestManagerExternalAgentLifecycleSweepAndRetireEvents(t *testing.T) {
 		t.Fatalf("expected agent.retired events for ext-codex, lead, ext-leaf; saw %+v", sawRetired)
 	}
 }
+
+func TestRetireCascadeRejectsUnsettledManagedDescendantAtomically(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("TAWL_HOME", tmp)
+
+	cfg := config.Default()
+	cfg.DataDir = filepath.Join(tmp, "data")
+
+	ds, err := store.OpenDaemonStore(cfg.DaemonDBPath())
+	if err != nil {
+		t.Fatalf("OpenDaemonStore: %v", err)
+	}
+	defer ds.Close()
+
+	prov := &cancelThenSucceedProvider{started: make(chan struct{})}
+	mgr, err := New(cfg, ds, prov)
+	if err != nil {
+		t.Fatalf("Manager.New: %v", err)
+	}
+	defer mgr.Close()
+
+	// Managed parent + managed running worker child.
+	if _, err := mgr.CreateSession(CreateSessionReq{
+		ID:    "lead-busy",
+		Title: "Lead Busy",
+		Kind:  store.KindStandard,
+		Cwd:   tmp,
+	}, false); err != nil {
+		t.Fatalf("CreateSession(lead): %v", err)
+	}
+	if _, err := mgr.CreateSession(CreateSessionReq{
+		ID:              "worker-busy",
+		Title:           "Worker Busy",
+		Kind:            store.KindWorker,
+		ParentSessionID: "lead-busy",
+		Cwd:             tmp,
+		InitialPrompt:   "long running task",
+	}, false); err != nil {
+		t.Fatalf("CreateSession(worker): %v", err)
+	}
+	select {
+	case <-prov.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for worker turn to start")
+	}
+
+	// cascade_retire on lead-busy MUST fail with ErrArchiveRequiresSettled because worker-busy is actively running,
+	// and MUST NOT leave lead-busy or worker-busy marked retired in daemon.db!
+	if _, err := mgr.RetireAgent("lead-busy", store.RetireCascade); !errors.Is(err, store.ErrArchiveRequiresSettled) {
+		t.Fatalf("expected ErrArchiveRequiresSettled on cascade retire with running managed child, got %v", err)
+	}
+	leadDet, err := mgr.GetAgentDetail("lead-busy")
+	if err != nil || leadDet.Agent.State == store.AgentStateRetired {
+		t.Fatalf("lead-busy must remain non-retired after failed cascade, got %+v err=%v", leadDet.Agent, err)
+	}
+	workerDet, err := mgr.GetAgentDetail("worker-busy")
+	if err != nil || workerDet.Agent.State == store.AgentStateRetired {
+		t.Fatalf("worker-busy must remain non-retired after failed cascade, got %+v err=%v", workerDet.Agent, err)
+	}
+
+	// Clean up running turn before mgr.Close().
+	_ = mgr.CancelRun("worker-busy")
+}

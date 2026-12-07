@@ -325,6 +325,16 @@ func TestExternalAgentEndpointsRequireAuthOnNonLoopback(t *testing.T) {
 		if recWrong.Code != http.StatusUnauthorized && recWrong.Code != http.StatusForbidden {
 			t.Fatalf("wrong-token non-loopback %s %s: status=%d want 401/403", tc.method, tc.path, recWrong.Code)
 		}
+		// Raw token without "Bearer " scheme prefix must be rejected.
+		rawReq := httptest.NewRequest(tc.method, "http://127.0.0.1:7070"+tc.path, strings.NewReader(tc.body))
+		rawReq.RemoteAddr = "10.1.2.3:5555"
+		rawReq.Header.Set("Content-Type", "application/json")
+		rawReq.Header.Set("Authorization", secret)
+		rawRec := httptest.NewRecorder()
+		hTok.ServeHTTP(rawRec, rawReq)
+		if rawRec.Code != http.StatusUnauthorized && rawRec.Code != http.StatusForbidden {
+			t.Fatalf("raw Authorization without Bearer prefix %s %s: status=%d want 401/403", tc.method, tc.path, rawRec.Code)
+		}
 	}
 
 	// Valid Bearer token succeeds across POST /v1/agents -> PATCH /v1/agents/{id} -> POST /v1/agents/{id}/retire.

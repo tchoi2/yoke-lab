@@ -534,3 +534,69 @@ func TestRetireAgentChildPoliciesAndEdgeHistory(t *testing.T) {
 		}
 	}
 }
+
+func TestExternalAgentEdgeCasesAndConcurrency(t *testing.T) {
+	ds, err := OpenDaemonStore(filepath.Join(t.TempDir(), "daemon.db"))
+	if err != nil {
+		t.Fatalf("OpenDaemonStore: %v", err)
+	}
+	defer ds.Close()
+	var s Store = ds
+
+	t0 := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+
+	// Invalid IDs containing '/' or whitespace are rejected so URL/ref routing cannot break.
+	for _, badID := range []string{"foo/bar", "bad id", "tab\tid"} {
+		if _, err := s.RegisterExternalAgent(RegisterExternalAgentReq{ID: badID, Harness: "codex"}, t0); err == nil {
+			t.Fatalf("expected error for invalid agent id %q", badID)
+		}
+	}
+
+	// Reopening a swept (unknown) agent by sending fresh process info (without explicit state)
+	// must open a new process AND recover state from unknown -> active.
+	if _, err := s.RegisterExternalAgent(RegisterExternalAgentReq{ID: "ext-reopen", Harness: "codex", Host: "devbox", PID: 100}, t0); err != nil {
+		t.Fatal(err)
+	}
+	if swept, err := s.SweepStaleExternalProcesses("devbox", 5*time.Minute, func(int) bool { return false }, t0.Add(time.Second)); err != nil || swept != 1 {
+		t.Fatalf("expected 1 swept, got %d err=%v", swept, err)
+	}
+	newPID := 200
+	recovered, err := s.UpdateExternalAgent("ext-reopen", ExternalAgentPatch{PID: &newPID}, t0.Add(2*time.Second))
+	if err != nil {
+		t.Fatalf("UpdateExternalAgent(reopen by pid): %v", err)
+	}
+	if recovered.Agent.State != AgentStateActive {
+		t.Fatalf("expected unknown agent reopened with fresh PID to recover to active, got %q", recovered.Agent.State)
+	}
+	if recovered.Process == nil || recovered.Process.EndedAt != "" || recovered.Process.PID != 200 {
+		t.Fatalf("expected fresh active process with pid=200, got %+v", recovered.Process)
+	}
+
+	// Concurrent RegisterExternalAgent with the same ID: exactly 1 succeeds, all others get ErrConflict.
+	const workers = 8
+	errs := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			_, rerr := s.RegisterExternalAgent(RegisterExternalAgentReq{
+				ID:      "race-dup-id",
+				Harness: "codex",
+			}, t0)
+			errs <- rerr
+		}()
+	}
+	var okCnt, conflictCnt int
+	for i := 0; i < workers; i++ {
+		e := <-errs
+		switch {
+		case e == nil:
+			okCnt++
+		case errors.Is(e, ErrConflict):
+			conflictCnt++
+		default:
+			t.Fatalf("unexpected concurrent register error: %v", e)
+		}
+	}
+	if okCnt != 1 || conflictCnt != workers-1 {
+		t.Fatalf("concurrent duplicate register: ok=%d conflict=%d want 1/%d", okCnt, conflictCnt, workers-1)
+	}
+}

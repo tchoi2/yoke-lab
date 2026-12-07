@@ -1937,6 +1937,29 @@ func (m *Manager) hasActiveSessionDB(sessionID string) bool {
 	return err == nil
 }
 
+func (m *Manager) isSessionSettled(sessionID string) bool {
+	m.mu.Lock()
+	act, ok := m.actors[sessionID]
+	m.mu.Unlock()
+	if ok {
+		act.mu.Lock()
+		busy := act.running || act.closing
+		settled := !busy && act.store.DeriveState(false).IsSettled
+		act.mu.Unlock()
+		return settled
+	}
+	st, err := store.OpenSessionStore(m.cfg.SessionDBPath(sessionID))
+	if err != nil {
+		return true
+	}
+	defer st.Close()
+	meta, merr := st.GetMeta()
+	if merr == nil && meta.Archived {
+		return true
+	}
+	return st.DeriveState(false).IsSettled
+}
+
 func (m *Manager) RetireAgent(id string, childPolicy store.RetireChildPolicy) (store.Agent, error) {
 	policy, err := store.ValidateRetireChildPolicy(childPolicy)
 	if err != nil {
@@ -1960,21 +1983,11 @@ func (m *Manager) RetireAgent(id string, childPolicy store.RetireChildPolicy) (s
 			}
 		}
 		if agt.State != store.AgentStateRetired {
-			if agt.Origin != store.AgentOriginExternal && m.hasActiveSessionDB(agt.ActiveSessionID) {
-				if err := m.ArchiveSession(agt.ActiveSessionID); err != nil {
-					return store.Agent{}, err
-				}
-			}
 			newlyRetired = append(newlyRetired, agt)
 		}
 
 	case store.RetireReparentGrandparent:
 		if agt.State != store.AgentStateRetired {
-			if agt.Origin != store.AgentOriginExternal && m.hasActiveSessionDB(agt.ActiveSessionID) {
-				if err := m.ArchiveSession(agt.ActiveSessionID); err != nil {
-					return store.Agent{}, err
-				}
-			}
 			newlyRetired = append(newlyRetired, agt)
 		}
 
@@ -1986,16 +1999,25 @@ func (m *Manager) RetireAgent(id string, childPolicy store.RetireChildPolicy) (s
 		collectNonRetiredSubtree(tree, &newlyRetired)
 	}
 
+	// Verify all managed sessions in the retire set are settled BEFORE mutating daemon.db or any session.db.
+	for _, target := range newlyRetired {
+		if target.Origin != store.AgentOriginExternal && m.hasActiveSessionDB(target.ActiveSessionID) {
+			if !m.isSessionSettled(target.ActiveSessionID) {
+				return store.Agent{}, store.ErrArchiveRequiresSettled
+			}
+		}
+	}
+
+	// Atomically enforce child_policy and retire in daemon.db FIRST so a concurrent child spawn
+	// failing with ErrActiveChildren never leaves any session.db prematurely archived.
 	retired, err := m.daemon.RetireAgent(id, policy, m.now())
 	if err != nil {
 		return store.Agent{}, err
 	}
 
-	if policy == store.RetireCascade {
-		for _, target := range newlyRetired {
-			if target.Origin != store.AgentOriginExternal && m.hasActiveSessionDB(target.ActiveSessionID) {
-				_ = m.ArchiveSession(target.ActiveSessionID)
-			}
+	for _, target := range newlyRetired {
+		if target.Origin != store.AgentOriginExternal && m.hasActiveSessionDB(target.ActiveSessionID) {
+			_ = m.ArchiveSession(target.ActiveSessionID)
 		}
 	}
 
