@@ -36,22 +36,22 @@ tawl reads settings from four places. Later sources override earlier ones:
 | Default effort | `effort` | — | `--effort` | `high` (`minimal\|low\|medium\|high\|xhigh`) |
 | Gemini key | `gemini_api_key` | `GEMINI_API_KEY`, `GOOGLE_API_KEY` | — | unset |
 | Gemini base URL | `gemini_base_url` | — | — | `https://generativelanguage.googleapis.com/v1beta` |
-| Gemini auth header | `gemini_auth` | — | — | `""` sends `x-goog-api-key`; `"bearer"` sends `Authorization: Bearer` (needed for gateway) |
+| Gemini auth header | `gemini_auth` | — | — | `""` sends `x-goog-api-key`; `"bearer"` sends `Authorization: Bearer` (for gateways that expect a Bearer token) |
 | OpenAI key / base | `openai_api_key` / `openai_base_url` | `OPENAI_API_KEY` | — | — / `https://api.openai.com/v1` |
 | Anthropic key / base | `anthropic_api_key` / `anthropic_base_url` | `ANTHROPIC_API_KEY` | — | — / `https://api.anthropic.com` |
 | Local (OpenAI-compatible) key / base | `local_api_key` / `local_base_url` | `LOCAL_API_KEY` | — | `local-ai-lab` / `http://127.0.0.1:8000/v1` |
 | Extra providers | `[[providers]]`: `name`, `kind` (`gemini\|openai\|anthropic`), `base_url`, `api_key` or `api_key_env`, `auth` (`"bearer"` for gemini kinds) | — | — | none |
 | Extra models | `[[models]]`: `id`, `provider`, `label`, `context_window`, `default_max_output`, `efforts`, `default_effort` | — | — | built-in list (`tawl models`) |
 
-### Example: models through gateway
+### Example: Gemini through a gateway
 
 ```toml
 model = "gemini-4-neon"
 gemini_base_url = "https://llm-gateway.example.com/gemini/v1beta"
-gemini_auth = "bearer"
+gemini_auth = "bearer"          # if the gateway expects Authorization: Bearer
 ```
 
-Then export `GEMINI_API_KEY="$GATEWAY_API_KEY"`. `just up` writes this config for you.
+Then export `GEMINI_API_KEY` with the gateway's key. For the dev server, set `TAWL_DEV_GEMINI_BASE_URL` and `TAWL_DEV_GEMINI_AUTH` instead and `just up` writes this config.
 
 ## Prompt, compaction and lifecycle
 
@@ -90,5 +90,6 @@ These are set per session, not globally: `--depth` (subagent nesting, default 3)
 | `TAWL_DEV_PORT` | `47171` | Port |
 | `TAWL_DEV_LISTEN` | `127.0.0.1:$TAWL_DEV_PORT` | Listen address; use `0.0.0.0:47171` to expose it |
 | `TAWL_DEV_TOKEN` | `devtok` | Auth token for the dev server |
-| `GATEWAY_API_KEY` | — | If set, the dev config routes Gemini through gateway |
-| `GATEWAY_HOST` | `https://llm-gateway.example.com` | gateway gateway |
+| `GEMINI_API_KEY` | — | Model key passed to the dev server |
+| `TAWL_DEV_GEMINI_BASE_URL` | — | If set when `.dev/config.toml` is first written, routes Gemini through this base URL |
+| `TAWL_DEV_GEMINI_AUTH` | — | Set to `bearer` if that gateway expects `Authorization: Bearer` |
