@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS agents (
     founding_task_id  TEXT NOT NULL DEFAULT '',
     active_session_id TEXT NOT NULL DEFAULT '',
     harness           TEXT NOT NULL DEFAULT 'tawl',
+    origin            TEXT NOT NULL DEFAULT 'managed',
     state             TEXT NOT NULL DEFAULT 'idle',
     blocked           INTEGER NOT NULL DEFAULT 0,
     budget_usd        REAL NOT NULL DEFAULT 0.0,
@@ -29,6 +30,22 @@ CREATE TABLE IF NOT EXISTS agents (
 );
 CREATE INDEX IF NOT EXISTS idx_agents_state ON agents(state, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_agents_name ON agents(name);
+
+CREATE TABLE IF NOT EXISTS processes (
+    id                TEXT PRIMARY KEY,
+    agent_id          TEXT NOT NULL REFERENCES agents(id),
+    session_id        TEXT DEFAULT NULL,
+    harness           TEXT NOT NULL,
+    native_session_id TEXT NOT NULL DEFAULT '',
+    host              TEXT NOT NULL DEFAULT '',
+    pid               INTEGER NOT NULL DEFAULT 0,
+    tmux_target       TEXT NOT NULL DEFAULT '',
+    started_at        TEXT NOT NULL,
+    last_seen_at      TEXT NOT NULL,
+    ended_at          TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_processes_agent ON processes(agent_id, ended_at);
+CREATE INDEX IF NOT EXISTS idx_processes_harness_native ON processes(harness, native_session_id);
 
 CREATE TABLE IF NOT EXISTS external_links (
     id          TEXT PRIMARY KEY,
@@ -175,6 +192,15 @@ func nullStringPtr(p *string) any {
 func migrateRegistrySchema(db *sql.DB) error {
 	if _, err := db.Exec(registrySchemaSQL); err != nil {
 		return fmt.Errorf("create registry schema: %w", err)
+	}
+	// Idempotently add origin column for pre-M2 daemon.db files.
+	if _, err := db.Exec(`ALTER TABLE agents ADD COLUMN origin TEXT NOT NULL DEFAULT 'managed'`); err != nil {
+		if !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+			return fmt.Errorf("alter agents add origin: %w", err)
+		}
+	}
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_agents_origin_harness ON agents(origin, harness)`); err != nil {
+		return fmt.Errorf("create agents origin/harness index: %w", err)
 	}
 	tx, err := db.Begin()
 	if err != nil {
@@ -502,9 +528,16 @@ func (d *DaemonStore) SyncSessionArchived(id string) error {
 	return tx.Commit()
 }
 
+func stateSourceForOrigin(origin string) string {
+	if origin == AgentOriginExternal {
+		return StateSourceReported
+	}
+	return StateSourceSupervised
+}
+
 const agentSelectCols = `
 	id, name, kind, spec_ref, charter, founding_task_id, active_session_id,
-	harness, state, blocked, budget_usd, total_cost_usd, created_at, updated_at, retired_at`
+	harness, origin, state, blocked, budget_usd, total_cost_usd, created_at, updated_at, retired_at`
 
 func scanAgent(scanner interface{ Scan(...any) error }) (Agent, error) {
 	var a Agent
@@ -512,8 +545,12 @@ func scanAgent(scanner interface{ Scan(...any) error }) (Agent, error) {
 	var blocked int
 	err := scanner.Scan(
 		&a.ID, &a.Name, &a.Kind, &a.SpecRef, &a.Charter, &a.FoundingTaskID, &a.ActiveSessionID,
-		&a.Harness, &stateStr, &blocked, &a.BudgetUSD, &a.TotalCostUSD, &a.CreatedAt, &a.UpdatedAt, &a.RetiredAt,
+		&a.Harness, &a.Origin, &stateStr, &blocked, &a.BudgetUSD, &a.TotalCostUSD, &a.CreatedAt, &a.UpdatedAt, &a.RetiredAt,
 	)
+	if a.Origin == "" {
+		a.Origin = AgentOriginManaged
+	}
+	a.StateSource = stateSourceForOrigin(a.Origin)
 	a.State = AgentState(stateStr)
 	a.Blocked = blocked != 0
 	return a, err
@@ -522,13 +559,21 @@ func scanAgent(scanner interface{ Scan(...any) error }) (Agent, error) {
 func (d *DaemonStore) ListAgents(f AgentFilter) ([]Agent, error) {
 	var args []any
 	q := `SELECT a.id, a.name, a.kind, a.spec_ref, a.charter, a.founding_task_id, a.active_session_id,
-	             a.harness, a.state, a.blocked, a.budget_usd, a.total_cost_usd, a.created_at, a.updated_at, a.retired_at
+	             a.harness, a.origin, a.state, a.blocked, a.budget_usd, a.total_cost_usd, a.created_at, a.updated_at, a.retired_at
 	      FROM agents a`
 	var where []string
 	if f.Tag != "" {
 		q += ` JOIN agent_tags at ON at.agent_id = a.id`
 		where = append(where, `at.tag_name = ?`)
 		args = append(args, f.Tag)
+	}
+	if f.Origin != "" {
+		where = append(where, `a.origin = ?`)
+		args = append(args, f.Origin)
+	}
+	if f.Harness != "" {
+		where = append(where, `a.harness = ?`)
+		args = append(args, f.Harness)
 	}
 	if f.State != "" {
 		where = append(where, `a.state = ?`)
@@ -589,6 +634,27 @@ func (d *DaemonStore) GetAgentDetail(id string) (AgentDetail, error) {
 		}
 	}
 
+	var proc Process
+	var procSessionID sql.NullString
+	perr := d.db.QueryRow(`
+		SELECT id, agent_id, session_id, harness, native_session_id, host, pid, tmux_target, started_at, last_seen_at, ended_at
+		FROM processes
+		WHERE agent_id = ?
+		ORDER BY CASE WHEN ended_at = '' THEN 0 ELSE 1 END, started_at DESC, id DESC
+		LIMIT 1`, id).Scan(
+		&proc.ID, &proc.AgentID, &procSessionID, &proc.Harness, &proc.NativeSessionID,
+		&proc.Host, &proc.PID, &proc.TmuxTarget, &proc.StartedAt, &proc.LastSeenAt, &proc.EndedAt,
+	)
+	if perr != nil && !errors.Is(perr, sql.ErrNoRows) {
+		return AgentDetail{}, fmt.Errorf("query process for agent %q: %w", id, perr)
+	}
+	if perr == nil {
+		if procSessionID.Valid {
+			proc.SessionID = procSessionID.String
+		}
+		detail.Process = &proc
+	}
+
 	tagRows, err := d.db.Query(`
 		SELECT t.name, t.context_md, t.created_at, t.updated_at
 		FROM tags t JOIN agent_tags at ON at.tag_name = t.name
@@ -629,7 +695,7 @@ func (d *DaemonStore) GetAgentDetail(id string) (AgentDetail, error) {
 	edgeRows, err := d.db.Query(`
 		SELECT id, from_agent_id, to_agent_id, edge_type, valid_from, valid_to, metadata_json
 		FROM agent_edges
-		WHERE (from_agent_id = ? OR to_agent_id = ?) AND valid_to = ''
+		WHERE (from_agent_id = ? OR to_agent_id = ?)
 		ORDER BY id ASC`, id, id)
 	if err != nil {
 		return AgentDetail{}, fmt.Errorf("query edges for agent %q: %w", id, err)
@@ -697,7 +763,7 @@ func (d *DaemonStore) GetAgentTree(rootID string, maxDepth int) (*AgentTreeNode,
 		)
 		SELECT t.agent_id, t.parent_id, t.depth,
 		       a.id, a.name, a.kind, a.spec_ref, a.charter, a.founding_task_id, a.active_session_id,
-		       a.harness, a.state, a.blocked, a.budget_usd, a.total_cost_usd, a.created_at, a.updated_at, a.retired_at
+		       a.harness, a.origin, a.state, a.blocked, a.budget_usd, a.total_cost_usd, a.created_at, a.updated_at, a.retired_at
 		FROM tree t
 		JOIN agents a ON a.id = t.agent_id
 		ORDER BY t.depth ASC, a.created_at ASC`,
@@ -726,10 +792,14 @@ func (d *DaemonStore) GetAgentTree(rootID string, maxDepth int) (*AgentTreeNode,
 		if err := rows.Scan(
 			&agentID, &parentID, &depth,
 			&a.ID, &a.Name, &a.Kind, &a.SpecRef, &a.Charter, &a.FoundingTaskID, &a.ActiveSessionID,
-			&a.Harness, &stateStr, &blocked, &a.BudgetUSD, &a.TotalCostUSD, &a.CreatedAt, &a.UpdatedAt, &a.RetiredAt,
+			&a.Harness, &a.Origin, &stateStr, &blocked, &a.BudgetUSD, &a.TotalCostUSD, &a.CreatedAt, &a.UpdatedAt, &a.RetiredAt,
 		); err != nil {
 			return nil, err
 		}
+		if a.Origin == "" {
+			a.Origin = AgentOriginManaged
+		}
+		a.StateSource = stateSourceForOrigin(a.Origin)
 		a.State = AgentState(stateStr)
 		a.Blocked = blocked != 0
 		if _, exists := nodes[agentID]; !exists {
