@@ -162,3 +162,56 @@ func TestC5ReadAndMetadataEndpoints(t *testing.T) {
 		t.Fatalf("unexpected target %q", cli.Target())
 	}
 }
+
+func TestRemoveExternalLinkScopedByAgentID(t *testing.T) {
+	ts, cli, mgr := newTestAgentsServer(t)
+	ctx := context.Background()
+	cwd := t.TempDir()
+
+	for _, id := range []string{"agent-a", "agent-b"} {
+		if _, err := mgr.CreateSession(sessionmanager.CreateSessionReq{
+			ID:    id,
+			Title: id,
+			Kind:  store.KindStandard,
+			Cwd:   cwd,
+		}, false); err != nil {
+			t.Fatalf("create %s: %v", id, err)
+		}
+	}
+
+	lnk, err := cli.AddExternalLink(ctx, "agent-a", store.ExternalLink{
+		Provider:   "github",
+		EntityType: "issue",
+		ExternalID: "org/repo#101",
+	})
+	if err != nil {
+		t.Fatalf("AddExternalLink: %v", err)
+	}
+
+	// Deleting agent-a's link via agent-b's URL must return 404 and leave agent-a's link intact.
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, ts.URL+"/v1/agents/agent-b/links/"+lnk.ID, nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("DELETE cross-agent link: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("DELETE /v1/agents/agent-b/links/%s status=%d, want 404", lnk.ID, resp.StatusCode)
+	}
+
+	detailA, err := cli.GetAgent(ctx, "agent-a")
+	if err != nil {
+		t.Fatalf("GetAgent(agent-a): %v", err)
+	}
+	if len(detailA.ExternalLinks) != 1 || detailA.ExternalLinks[0].ID != lnk.ID {
+		t.Fatalf("agent-a link should still exist after cross-agent delete, got %+v", detailA.ExternalLinks)
+	}
+
+	// Deleting via the owning agent succeeds.
+	if err := cli.RemoveExternalLink(ctx, "agent-a", lnk.ID); err != nil {
+		t.Fatalf("RemoveExternalLink(agent-a): %v", err)
+	}
+}

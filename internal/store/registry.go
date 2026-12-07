@@ -866,13 +866,13 @@ func (d *DaemonStore) AddExternalLink(l ExternalLink) (ExternalLink, error) {
 	return l, err
 }
 
-func (d *DaemonStore) RemoveExternalLink(linkID string) error {
-	res, err := d.db.Exec(`DELETE FROM external_links WHERE id = ?`, linkID)
+func (d *DaemonStore) RemoveExternalLink(agentID, linkID string) error {
+	res, err := d.db.Exec(`DELETE FROM external_links WHERE id = ? AND agent_id = ?`, linkID, agentID)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return fmt.Errorf("external link %q: %w", linkID, ErrNotFound)
+		return fmt.Errorf("external link %q on agent %q: %w", linkID, agentID, ErrNotFound)
 	}
 	return nil
 }

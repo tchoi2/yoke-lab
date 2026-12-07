@@ -34,7 +34,7 @@ type Store interface {
 	AddAgentTag(agentID, tagName, contextMD string) error
 	RemoveAgentTag(agentID, tagName string) error
 	AddExternalLink(l ExternalLink) (ExternalLink, error)
-	RemoveExternalLink(linkID string) error
+	RemoveExternalLink(agentID, linkID string) error
 }
 
 var _ Store = (*DaemonStore)(nil)

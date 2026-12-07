@@ -628,7 +628,7 @@ func (s *Server) handleAddExternalLink(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRemoveExternalLink(w http.ResponseWriter, r *http.Request) {
-	if err := s.mgr.RemoveExternalLink(r.PathValue("linkID")); err != nil {
+	if err := s.mgr.RemoveExternalLink(r.PathValue("id"), r.PathValue("linkID")); err != nil {
 		writeStoreErr(w, err)
 		return
 	}

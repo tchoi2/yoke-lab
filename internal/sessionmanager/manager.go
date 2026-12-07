@@ -1850,6 +1850,6 @@ func (m *Manager) AddExternalLink(l store.ExternalLink) (store.ExternalLink, err
 	return m.daemon.AddExternalLink(l)
 }
 
-func (m *Manager) RemoveExternalLink(linkID string) error {
-	return m.daemon.RemoveExternalLink(linkID)
+func (m *Manager) RemoveExternalLink(agentID, linkID string) error {
+	return m.daemon.RemoveExternalLink(agentID, linkID)
 }

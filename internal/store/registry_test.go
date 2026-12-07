@@ -286,7 +286,7 @@ func TestTagsAndExternalLinksCRUD(t *testing.T) {
 	if err := s.RemoveAgentTag("agt-1", "backend/auth"); err != nil {
 		t.Fatalf("RemoveAgentTag: %v", err)
 	}
-	if err := s.RemoveExternalLink(link.ID); err != nil {
+	if err := s.RemoveExternalLink("agt-1", link.ID); err != nil {
 		t.Fatalf("RemoveExternalLink: %v", err)
 	}
 
