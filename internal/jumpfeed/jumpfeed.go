@@ -1,0 +1,110 @@
+// Package jumpfeed renders tawl + external sessions as tab-separated lines for tmux session-jump.
+package jumpfeed
+
+import (
+	"context"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/tchoi2/tawl/internal/api"
+	"github.com/tchoi2/tawl/internal/discovery"
+	"github.com/tchoi2/tawl/internal/store"
+)
+
+const (
+	BadgeTawl       = "◆"
+	BadgeClaudeCode = "✳"
+)
+
+type Line struct {
+	Badge, Label, Target, Status, Host string
+	UpdatedAt                          time.Time
+}
+
+var clean = strings.NewReplacer("\t", " ", "\n", " ", "\r", " ")
+
+func (l Line) String() string {
+	return strings.Join([]string{clean.Replace(l.Badge), clean.Replace(l.Label), clean.Replace(l.Target), clean.Replace(l.Status), clean.Replace(l.Host)}, "\t")
+}
+
+func FromTawl(host string, rows []store.SessionIndexRow) []Line {
+	out := make([]Line, 0, len(rows))
+	for _, r := range rows {
+		label := r.Title
+		if label == "" {
+			label = r.ID
+		}
+		if r.WorktreeBranch != "" {
+			label += " [" + r.WorktreeBranch + "]"
+		}
+		ts, _ := time.Parse(time.RFC3339Nano, r.UpdatedAt)
+		out = append(out, Line{Badge: BadgeTawl, Label: label, Target: "tawl:" + host + ":" + r.ID, Status: r.ActiveStatus, Host: host, UpdatedAt: ts})
+	}
+	return out
+}
+
+func FromExternal(host string, rows []discovery.ExternalSession) []Line {
+	out := make([]Line, 0, len(rows))
+	for _, e := range rows {
+		label := e.Name
+		if label == "" {
+			label = filepath.Base(e.Cwd)
+		}
+		target := "cc:" + host + ":" + e.ID
+		if e.TmuxTarget != "" {
+			sess := e.TmuxTarget
+			if i := strings.LastIndex(sess, ":@"); i >= 0 {
+				sess = sess[:i]
+			}
+			target = "tmux:" + sess
+		}
+		out = append(out, Line{Badge: BadgeClaudeCode, Label: label, Target: target, Status: e.Status, Host: host, UpdatedAt: e.UpdatedAt})
+	}
+	return out
+}
+
+type Source struct {
+	Host   string
+	Client *api.Client
+}
+
+func Collect(ctx context.Context, sources []Source, timeout time.Duration) ([]Line, map[string]error) {
+	var (
+		mu    sync.Mutex
+		wg    sync.WaitGroup
+		lines []Line
+		errs  = map[string]error{}
+	)
+	for _, src := range sources {
+		wg.Add(1)
+		go func(src Source) {
+			defer wg.Done()
+			cctx, cancel := context.WithTimeout(ctx, timeout)
+			defer cancel()
+			rows, err := src.Client.ListSessions(cctx, false)
+			if err != nil {
+				mu.Lock()
+				errs[src.Host] = err
+				mu.Unlock()
+				return
+			}
+			got := FromTawl(src.Host, rows)
+			if ext, err := src.Client.ListExternalSessions(cctx); err == nil {
+				got = append(got, FromExternal(src.Host, ext)...)
+			} else {
+				mu.Lock()
+				errs[src.Host] = err
+				mu.Unlock()
+			}
+			mu.Lock()
+			lines = append(lines, got...)
+			mu.Unlock()
+		}(src)
+	}
+	wg.Wait()
+	sort.SliceStable(lines, func(i, j int) bool { return lines[i].UpdatedAt.After(lines[j].UpdatedAt) })
+	return lines, errs
+}

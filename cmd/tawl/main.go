@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -20,6 +21,7 @@ import (
 	"github.com/tchoi2/tawl/internal/config"
 	"github.com/tchoi2/tawl/internal/engine"
 	"github.com/tchoi2/tawl/internal/install"
+	"github.com/tchoi2/tawl/internal/jumpfeed"
 	"github.com/tchoi2/tawl/internal/provider"
 	"github.com/tchoi2/tawl/internal/sessionmanager"
 	"github.com/tchoi2/tawl/internal/store"
@@ -640,6 +642,17 @@ func cmdUninstall(args []string) error {
 	return nil
 }
 
+func hostLabel(serverURL string) string {
+	if serverURL != "" {
+		if u, err := url.Parse(serverURL); err == nil && u.Hostname() != "" {
+			return u.Hostname()
+		}
+		return serverURL
+	}
+	host, _ := os.Hostname()
+	return host
+}
+
 func cmdSessions(args []string) error {
 	cfg, err := config.Load("")
 	if err != nil {
@@ -654,15 +667,47 @@ func cmdSessions(args []string) error {
 	if len(args) == 0 || args[0] == "list" || args[0] == "ls" {
 		fs := flag.NewFlagSet("sessions list", flag.ContinueOnError)
 		all := fs.Bool("all", false, "Include archived sessions")
-		asJSON := fs.Bool("json", false, "Output JSON")
+		asJSON := fs.Bool("json", false, "Output JSON (alias for --format json)")
+		format := fs.String("format", "table", "Output format: table|json|jump")
+		allHosts := fs.Bool("all-hosts", false, "With --format jump: also query every [[remote_servers]] entry")
 		if len(args) > 0 {
-			_ = fs.Parse(args[1:])
+			if err := fs.Parse(args[1:]); err != nil {
+				return err
+			}
+		}
+		outFmt := *format
+		if *asJSON {
+			outFmt = "json"
+		}
+		if outFmt == "jump" {
+			host := hostLabel(cfg.Server)
+			srcs := []jumpfeed.Source{{Host: host, Client: cli}}
+			if *allHosts {
+				for _, rs := range cfg.RemoteServers {
+					name := rs.Name
+					if name == "" {
+						name = hostLabel(rs.URL)
+					}
+					srcs = append(srcs, jumpfeed.Source{Host: name, Client: api.NewRemoteClient(rs.URL, rs.Token())})
+				}
+			}
+			lines, errs := jumpfeed.Collect(ctx, srcs, 3*time.Second)
+			for _, l := range lines {
+				fmt.Println(l.String())
+			}
+			for h, e := range errs {
+				fmt.Fprintf(os.Stderr, "tawl: %s: %v\n", h, e)
+			}
+			return nil
+		}
+		if outFmt != "table" && outFmt != "json" {
+			return fmt.Errorf("unknown format %q (expected table|json|jump)", outFmt)
 		}
 		rows, err := cli.ListSessions(ctx, *all)
 		if err != nil {
 			return err
 		}
-		if *asJSON {
+		if outFmt == "json" {
 			b, _ := json.MarshalIndent(rows, "", "  ")
 			fmt.Println(string(b))
 			return nil

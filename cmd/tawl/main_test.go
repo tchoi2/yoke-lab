@@ -48,3 +48,15 @@ func TestServerFlagRejectedForLocalOnlyCommands(t *testing.T) {
 		}
 	}
 }
+
+func TestHostLabel(t *testing.T) {
+	if got := hostLabel("https://devbox.tail1234.ts.net:7070"); got != "devbox.tail1234.ts.net" {
+		t.Fatalf("hostLabel=%q", got)
+	}
+	if got := hostLabel("http://127.0.0.1:47171"); got != "127.0.0.1" {
+		t.Fatalf("hostLabel=%q", got)
+	}
+	if got := hostLabel(""); got == "" {
+		t.Fatalf("expected non-empty local hostname")
+	}
+}
