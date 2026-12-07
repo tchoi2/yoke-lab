@@ -19,6 +19,7 @@ type ProviderConfig struct {
 	BaseURL   string `toml:"base_url" json:"base_url"`
 	APIKey    string `toml:"api_key" json:"-"`
 	APIKeyEnv string `toml:"api_key_env" json:"api_key_env,omitempty"`
+	Auth      string `toml:"auth" json:"auth,omitempty"` // optional for gemini: "" (x-goog-api-key) | "bearer"
 }
 
 type ModelConfig struct {
@@ -67,6 +68,7 @@ type Config struct {
 	Effort          string           `toml:"effort"`
 	GeminiAPIKey    string           `toml:"gemini_api_key"`
 	GeminiBase      string           `toml:"gemini_base_url"`
+	GeminiAuth      string           `toml:"gemini_auth"` // "" (x-goog-api-key) | "bearer"
 	OpenAIAPIKey    string           `toml:"openai_api_key"`
 	OpenAIBase      string           `toml:"openai_base_url"`
 	AnthropicAPIKey string           `toml:"anthropic_api_key"`

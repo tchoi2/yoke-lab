@@ -145,13 +145,13 @@ func (s *Server) handleSaveProviderKeys(w http.ResponseWriter, r *http.Request) 
 	updates := map[string]string{}
 	var verified []string
 
-	checkAndQueue := func(envKey, kind, base, val string) error {
+	checkAndQueue := func(envKey, kind, base, authHeader, val string) error {
 		val = strings.TrimSpace(val)
 		if val == "" {
 			return nil
 		}
 		if !req.SkipVerify && val != "__CLEAR__" {
-			if err := provider.VerifyAPIKey(r.Context(), kind, base, val); err != nil {
+			if err := provider.VerifyAPIKey(r.Context(), kind, base, val, authHeader); err != nil {
 				return err
 			}
 			verified = append(verified, kind)
@@ -160,15 +160,15 @@ func (s *Server) handleSaveProviderKeys(w http.ResponseWriter, r *http.Request) 
 		return nil
 	}
 
-	if err := checkAndQueue("GEMINI_API_KEY", "gemini", cfg.GeminiBase, req.GeminiAPIKey); err != nil {
+	if err := checkAndQueue("GEMINI_API_KEY", "gemini", cfg.GeminiBase, cfg.GeminiAuth, req.GeminiAPIKey); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	if err := checkAndQueue("ANTHROPIC_API_KEY", "anthropic", cfg.AnthropicBase, req.AnthropicAPIKey); err != nil {
+	if err := checkAndQueue("ANTHROPIC_API_KEY", "anthropic", cfg.AnthropicBase, "", req.AnthropicAPIKey); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	if err := checkAndQueue("OPENAI_API_KEY", "openai", cfg.OpenAIBase, req.OpenAIAPIKey); err != nil {
+	if err := checkAndQueue("OPENAI_API_KEY", "openai", cfg.OpenAIBase, "", req.OpenAIAPIKey); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}

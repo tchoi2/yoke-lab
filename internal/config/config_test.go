@@ -62,3 +62,29 @@ token_env = "DEVBOX_TAWL_TOKEN"
 		t.Fatalf("RemoteServers=%+v", cfg.RemoteServers)
 	}
 }
+
+func TestGeminiAuthConfig(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "config.toml")
+	if err := os.WriteFile(p, []byte(`
+gemini_auth = "bearer"
+
+[[providers]]
+name = "gateway"
+kind = "gemini"
+base_url = "https://example.invalid/gemini/v1beta"
+auth = "bearer"
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.GeminiAuth != "bearer" {
+		t.Fatalf("GeminiAuth=%q want bearer", cfg.GeminiAuth)
+	}
+	if len(cfg.Providers) != 1 || cfg.Providers[0].Auth != "bearer" {
+		t.Fatalf("Providers=%+v", cfg.Providers)
+	}
+}
