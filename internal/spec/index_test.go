@@ -1,0 +1,266 @@
+package spec
+
+import (
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sync"
+	"testing"
+)
+
+func runGit(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = append(cleanGitEnv(os.Environ()),
+		"GIT_AUTHOR_NAME=Test",
+		"GIT_AUTHOR_EMAIL=test@example.com",
+		"GIT_COMMITTER_NAME=Test",
+		"GIT_COMMITTER_EMAIL=test@example.com",
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+	}
+}
+
+func TestBuiltinPresetsAllSixValidAndDeterministic(t *testing.T) {
+	idx1, err := NewIndex("")
+	if err != nil {
+		t.Fatalf("NewIndex: %v", err)
+	}
+	idx2, err := NewIndex("")
+	if err != nil {
+		t.Fatalf("NewIndex(2): %v", err)
+	}
+
+	want := map[string]struct {
+		maySpawn bool
+		minIso   string
+	}{
+		"coordinator": {maySpawn: true, minIso: "I0"},
+		"owner":       {maySpawn: true, minIso: "I2"},
+		"steward":     {maySpawn: true, minIso: "I2"},
+		"worker":      {maySpawn: false, minIso: "I2"},
+		"scout":       {maySpawn: false, minIso: "I0"},
+		"reviewer":    {maySpawn: false, minIso: "I0"},
+	}
+
+	listed := idx1.List()
+	if len(listed) != 6 {
+		t.Fatalf("expected 6 built-in presets, got %d", len(listed))
+	}
+	for _, s := range listed {
+		exp, ok := want[s.Name]
+		if !ok {
+			t.Fatalf("unexpected built-in spec %q", s.Name)
+		}
+		if len(s.Hash) != 12 {
+			t.Fatalf("spec %q hash %q len != 12", s.Name, s.Hash)
+		}
+		if s.Ref != "spec:"+s.Name+"@"+s.Hash {
+			t.Fatalf("spec %q ref=%q, want spec:%s@%s", s.Name, s.Ref, s.Name, s.Hash)
+		}
+		if s.Dirty {
+			t.Fatalf("built-in spec %q should not be dirty", s.Name)
+		}
+		if s.Spec.Execution.MaySpawn != exp.maySpawn || s.Spec.Execution.MinIsolation != exp.minIso {
+			t.Fatalf("preset %q execution mismatch: got may_spawn=%v min_iso=%q, want %+v",
+				s.Name, s.Spec.Execution.MaySpawn, s.Spec.Execution.MinIsolation, exp)
+		}
+		// Deterministic hash across independent indices.
+		s2, err := idx2.Resolve(s.Ref, true)
+		if err != nil || s2.Hash != s.Hash {
+			t.Fatalf("non-deterministic hash for %q: %v vs %v (err=%v)", s.Name, s.Hash, s2.Hash, err)
+		}
+		// All 4 reference forms resolve cleanly.
+		for _, form := range []string{s.Ref, "spec:" + s.Name, s.Name + "@" + s.Hash, s.Name} {
+			got, err := idx1.Resolve(form, false)
+			if err != nil || got.Hash != s.Hash {
+				t.Fatalf("Resolve(%q): got=%+v err=%v", form, got, err)
+			}
+		}
+	}
+
+	// Unknown name or unknown pin hash fails with ErrNotFound.
+	if _, err := idx1.Resolve("spec:nonexistent", false); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for unknown name, got %v", err)
+	}
+	if _, err := idx1.Resolve("spec:worker@000000000000", false); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for unknown hash, got %v", err)
+	}
+}
+
+func TestGitBackedIndexContentHashPinningOverrideAndDirtyDetection(t *testing.T) {
+	repo := t.TempDir()
+	runGit(t, repo, "init")
+
+	customPath := filepath.Join(repo, "roles", "custom-auditor.toml")
+	if err := os.MkdirAll(filepath.Dir(customPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	customV1 := `
+[metadata]
+name = "auditor"
+description = "Security auditor v1"
+
+[execution]
+harnesses = ["claude-code", "opencode", "tawl-native"]
+default_model = "sonnet"
+min_isolation = "I0"
+may_spawn = false
+
+[execution.context_policy]
+compact_at = "400k"
+report_cap_bytes = 4096
+
+[execution.workspace_policy]
+ro_paths = ["."]
+denied_paths = [".git/hooks/"]
+
+[payload]
+instructions = "Audit carefully."
+trimmed = true
+`
+	if err := os.WriteFile(customPath, []byte(customV1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Override built-in "worker" name alias on disk.
+	workerOverridePath := filepath.Join(repo, "worker.json")
+	workerOverride := `{
+  "metadata": {"name": "worker", "description": "Repo custom worker"},
+  "execution": {"harnesses": ["claude-code", "tawl-native"], "min_isolation": "I2", "may_spawn": false},
+  "payload": {"instructions": "Repo custom worker instructions.", "trimmed": true}
+}`
+	if err := os.WriteFile(workerOverridePath, []byte(workerOverride), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Before committing, both files are untracked -> Dirty == true.
+	idx, err := NewIndex(repo)
+	if err != nil {
+		t.Fatalf("NewIndex(untracked): %v", err)
+	}
+	builtinIdx, _ := NewIndex("")
+	builtinWorker, _ := builtinIdx.Resolve("worker", false)
+
+	untrackedAuditor, err := idx.Resolve("spec:auditor", false)
+	if err != nil {
+		t.Fatalf("Resolve(untracked local): %v", err)
+	}
+	if !untrackedAuditor.Dirty {
+		t.Fatalf("expected untracked auditor to be dirty")
+	}
+	if _, err := idx.Resolve("spec:auditor", true); !errors.Is(err, ErrDirtySpecRemote) {
+		t.Fatalf("expected ErrDirtySpecRemote for untracked spec on remote, got %v", err)
+	}
+
+	// Disk override replaces "worker" alias, while built-in worker hash stays pinned in index!
+	diskWorker, err := idx.Resolve("worker", false)
+	if err != nil || diskWorker.Spec.Metadata.Description != "Repo custom worker" {
+		t.Fatalf("expected disk worker override, got %+v err=%v", diskWorker, err)
+	}
+	pinnedBuiltinWorker, err := idx.Resolve("spec:worker@"+builtinWorker.Hash, true)
+	if err != nil || pinnedBuiltinWorker.Spec.Metadata.Description != builtinWorker.Spec.Metadata.Description {
+		t.Fatalf("expected built-in pinned worker hash to stay resolvable, got %+v err=%v", pinnedBuiltinWorker, err)
+	}
+
+	// Commit files -> Dirty becomes false, hash stays identical to file content hash.
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "add custom specs")
+	if err := idx.Reload(); err != nil {
+		t.Fatalf("Reload after commit: %v", err)
+	}
+	committedAuditor, err := idx.Resolve("spec:auditor", true)
+	if err != nil {
+		t.Fatalf("Resolve(committed remote): %v", err)
+	}
+	if committedAuditor.Dirty {
+		t.Fatalf("expected committed auditor dirty=false")
+	}
+	if committedAuditor.Hash != untrackedAuditor.Hash {
+		t.Fatalf("content hash changed on commit! %s != %s", committedAuditor.Hash, untrackedAuditor.Hash)
+	}
+
+	// Unrelated commit in repo must NOT change auditor's content hash (D3.1).
+	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("unrelated"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repo, "add", "README.md")
+	runGit(t, repo, "commit", "-m", "unrelated change")
+	if err := idx.Reload(); err != nil {
+		t.Fatalf("Reload after unrelated commit: %v", err)
+	}
+	afterUnrelated, err := idx.Resolve("spec:auditor", true)
+	if err != nil || afterUnrelated.Hash != committedAuditor.Hash || afterUnrelated.Dirty {
+		t.Fatalf("unrelated commit affected spec: %+v err=%v", afterUnrelated, err)
+	}
+
+	// Modify auditor without committing -> Dirty=true, new hash; old pinned hash stays clean & resolvable!
+	customV2 := customV1 + "\n# local edit\n"
+	if err := os.WriteFile(customPath, []byte(customV2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := idx.Reload(); err != nil {
+		t.Fatalf("Reload after dirty edit: %v", err)
+	}
+
+	dirtyAuditor, err := idx.Resolve("spec:auditor", false)
+	if err != nil {
+		t.Fatalf("Resolve(dirty local): %v", err)
+	}
+	if !dirtyAuditor.Dirty || dirtyAuditor.Hash == committedAuditor.Hash {
+		t.Fatalf("expected dirty=true and new hash, got %+v (old=%s)", dirtyAuditor, committedAuditor.Hash)
+	}
+	if _, err := idx.Resolve("spec:auditor", true); !errors.Is(err, ErrDirtySpecRemote) {
+		t.Fatalf("expected ErrDirtySpecRemote for modified spec, got %v", err)
+	}
+	if _, err := idx.Resolve(dirtyAuditor.Ref, true); !errors.Is(err, ErrDirtySpecRemote) {
+		t.Fatalf("expected ErrDirtySpecRemote for pinned dirty spec, got %v", err)
+	}
+
+	// Sticky pin of v1 committed blob still resolves cleanly even for remote placement!
+	stickyV1, err := idx.Resolve(committedAuditor.Ref, true)
+	if err != nil || stickyV1.Dirty || stickyV1.Hash != committedAuditor.Hash {
+		t.Fatalf("expected sticky committed pin %s to remain clean & resolvable, got %+v err=%v",
+			committedAuditor.Ref, stickyV1, err)
+	}
+}
+
+func TestIndexConcurrentReadsAndReload(t *testing.T) {
+	dir := t.TempDir()
+	specPath := filepath.Join(dir, "conc.toml")
+	content := `
+[metadata]
+name = "conc"
+description = "Concurrent test spec"
+
+[execution]
+min_isolation = "I2"
+`
+	if err := os.WriteFile(specPath, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	idx, err := NewIndex(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				if id%2 == 0 {
+					_ = idx.Reload()
+				}
+				_ = idx.List()
+				_, _ = idx.Resolve("spec:conc", false)
+				_, _ = idx.Resolve("worker", false)
+			}
+		}(i)
+	}
+	wg.Wait()
+}
