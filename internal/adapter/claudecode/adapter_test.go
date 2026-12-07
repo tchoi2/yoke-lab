@@ -1135,4 +1135,393 @@ func TestInterruptDoesNotStealResultFromDoneCh(t *testing.T) {
 	}
 }
 
+func TestStartOrWakeDoesNotReturnDyingWorkerInTeardown(t *testing.T) {
+	// Spawn a real helper script that closes stdout immediately (so runReader exits its
+	// read loop) while staying alive for 350ms (so runReader is blocked in cmd.Wait()).
+	env := newTestEnv(t, nil)
+	ctx := context.Background()
+	sid := uuid.NewString()
+
+	dyingScript := filepath.Join(env.dir, "dying-worker.sh")
+	scriptBody := "#!/bin/sh\nexec 1>&-\nsleep 0.35\nexit 0\n"
+	if err := os.WriteFile(dyingScript, []byte(scriptBody), 0o700); err != nil {
+		t.Fatalf("write dying script: %v", err)
+	}
+
+	// Start the dying worker using the custom script.
+	realBin := env.adp.cfg.Binary
+	env.adp.cfg.Binary = dyingScript
+	resp1, err := env.adp.StartOrWake(ctx, adapter.StartOrWakeReq{
+		AgentID:         "agent-dying",
+		NativeSessionID: sid,
+		WorkDir:         env.dir,
+		WakeMode:        adapter.WakeModeFresh,
+		Policy:          env.policy(),
+	})
+	if err != nil {
+		t.Fatalf("StartOrWake dying: %v", err)
+	}
+
+	// Give the script ~60ms to close stdout so runReader exits its read loop and blocks in cmd.Wait().
+	time.Sleep(60 * time.Millisecond)
+
+	// Switch back to fake-claude for the replacement worker.
+	env.adp.cfg.Binary = realBin
+
+	// First verify ctx cancellation is respected if caller times out waiting for dying worker teardown.
+	shortCtx, shortCancel := context.WithTimeout(ctx, 40*time.Millisecond)
+	defer shortCancel()
+	if _, err := env.adp.StartOrWake(shortCtx, adapter.StartOrWakeReq{
+		AgentID:         "agent-dying",
+		NativeSessionID: sid,
+		WorkDir:         env.dir,
+		WakeMode:        adapter.WakeModeResume,
+		Policy:          env.policy(),
+	}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("StartOrWake with short ctx during teardown: err=%v, want context.DeadlineExceeded (must not return dying worker)", err)
+	}
+
+	// With sufficient timeout, StartOrWake must wait for teardown and spawn a FRESH worker with a new PID.
+	resp2, err := env.adp.StartOrWake(ctx, adapter.StartOrWakeReq{
+		AgentID:         "agent-dying",
+		NativeSessionID: sid,
+		WorkDir:         env.dir,
+		WakeMode:        adapter.WakeModeResume,
+		Policy:          env.policy(),
+	})
+	if err != nil {
+		t.Fatalf("StartOrWake replacement: %v", err)
+	}
+	if resp2.PID == resp1.PID {
+		t.Fatalf("StartOrWake returned dying PID %d instead of spawning fresh worker", resp1.PID)
+	}
+	defer func() { _ = env.adp.Sleep(ctx, "agent-dying") }()
+
+	// Replacement worker must immediately accept RunTask cleanly.
+	out, err := env.adp.RunTask(ctx, adapter.RunTaskReq{
+		AgentID: "agent-dying",
+		TaskID:  "tsk-after-dying",
+		Prompt:  "alive check",
+	}, nil)
+	if err != nil || out.Status != adapter.TaskCompleted {
+		t.Fatalf("RunTask on replacement worker failed: out=%+v err=%v", out, err)
+	}
+}
+
+func TestRespondPermissionInvalidBehaviorPreservesPendingPermission(t *testing.T) {
+	env := newTestEnv(t, nil)
+	ctx := context.Background()
+
+	if _, err := env.adp.StartOrWake(ctx, adapter.StartOrWakeReq{
+		AgentID: "agent-perm-retry",
+		WorkDir: env.dir,
+		Policy:  env.policy(),
+	}); err != nil {
+		t.Fatalf("StartOrWake: %v", err)
+	}
+	defer func() { _ = env.adp.Sleep(ctx, "agent-perm-retry") }()
+
+	var invalidErr, retryErr error
+	sink := &collectingSink{
+		onEv: func(ev adapter.Event) {
+			if ev.Layer == adapter.LayerLifecycle && ev.Type == "agent.blocked" {
+				reqID, _ := ev.Payload["request_id"].(string)
+				// Invalid behavior must fail WITHOUT deleting pendingPerms[reqID].
+				invalidErr = env.adp.RespondPermission(ctx, adapter.PermissionDecision{
+					AgentID:   "agent-perm-retry",
+					RequestID: reqID,
+					Behavior:  "bogus",
+				})
+				// Valid retry MUST still find the pending permission and unblock the turn!
+				retryErr = env.adp.RespondPermission(ctx, adapter.PermissionDecision{
+					AgentID:   "agent-perm-retry",
+					RequestID: reqID,
+					Behavior:  adapter.PermissionAllow,
+				})
+			}
+		},
+	}
+
+	turnCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	out, err := env.adp.RunTask(turnCtx, adapter.RunTaskReq{
+		AgentID: "agent-perm-retry",
+		TaskID:  "tsk-perm-retry",
+		Prompt:  "ASK_PERM retry test",
+	}, sink)
+	if invalidErr == nil {
+		t.Fatalf("expected error for invalid behavior")
+	}
+	if retryErr != nil {
+		t.Fatalf("valid retry after invalid behavior failed: %v", retryErr)
+	}
+	if err != nil || out.Status != adapter.TaskCompleted || !strings.Contains(out.Report, "PERM_APPROVED") {
+		t.Fatalf("turn did not complete after retry: out=%+v err=%v", out, err)
+	}
+}
+
+func TestHandleResultKeepsTurnActiveUntilEventsEmitted(t *testing.T) {
+	env := newTestEnv(t, nil)
+	ctx := context.Background()
+
+	if _, err := env.adp.StartOrWake(ctx, adapter.StartOrWakeReq{
+		AgentID: "agent-order",
+		WorkDir: env.dir,
+		Policy:  env.policy(),
+	}); err != nil {
+		t.Fatalf("StartOrWake: %v", err)
+	}
+	defer func() { _ = env.adp.Sleep(ctx, "agent-order") }()
+
+	var deliverDuringUsageErr error
+	var deliverDuringCompletedErr error
+	var sawUsage, sawCompleted bool
+
+	sink := adapter.CallbackSink{
+		OnUsage: func(u adapter.UsageRecord) {
+			sawUsage = true
+			// Turn 1 is still finalizing: turnActive MUST still be true (ErrTurnActive)!
+			deliverDuringUsageErr = env.adp.Deliver(ctx, adapter.DeliverReq{
+				AgentID: "agent-order",
+				Mode:    adapter.ModeFollowUp,
+				Urgency: adapter.UrgencyImmediate,
+				Body:    "too early during usage",
+			})
+		},
+		OnEvent: func(ev adapter.Event) {
+			if ev.Type == "task.completed" {
+				sawCompleted = true
+				deliverDuringCompletedErr = env.adp.Deliver(ctx, adapter.DeliverReq{
+					AgentID: "agent-order",
+					Mode:    adapter.ModeFollowUp,
+					Urgency: adapter.UrgencyImmediate,
+					Body:    "too early during task.completed",
+				})
+			}
+		},
+	}
+
+	out, err := env.adp.RunTask(ctx, adapter.RunTaskReq{
+		AgentID: "agent-order",
+		TaskID:  "tsk-order-1",
+		Prompt:  "hello order",
+	}, sink)
+	if err != nil || out.Status != adapter.TaskCompleted {
+		t.Fatalf("RunTask: out=%+v err=%v", out, err)
+	}
+	if !sawUsage || !sawCompleted {
+		t.Fatalf("expected both usage and task.completed callbacks: sawUsage=%v sawCompleted=%v", sawUsage, sawCompleted)
+	}
+	if !errors.Is(deliverDuringUsageErr, adapter.ErrTurnActive) {
+		t.Fatalf("Deliver(follow_up) during EmitUsage err=%v, want ErrTurnActive", deliverDuringUsageErr)
+	}
+	if !errors.Is(deliverDuringCompletedErr, adapter.ErrTurnActive) {
+		t.Fatalf("Deliver(follow_up) during task.completed err=%v, want ErrTurnActive", deliverDuringCompletedErr)
+	}
+}
+
+func TestAttachPTYLostLeaseCancelsPTYAndProcessGroup(t *testing.T) {
+	env := newTestEnv(t, func(cfg *Config) {
+		cfg.LeaseTTL = 120 * time.Millisecond
+	})
+	ctx := context.Background()
+	sid := uuid.NewString()
+
+	// Use a helper script that spawns a grandchild sleep process in the same process group
+	// and writes the grandchild PID to a file, so we verify BOTH lease-loss cancel AND process-group kill!
+	grandchildPIDFile := filepath.Join(env.dir, "grandchild.pid")
+	ptyScript := filepath.Join(env.dir, "pty-group.sh")
+	scriptBody := "#!/bin/sh\nsleep 30 &\necho $! > " + grandchildPIDFile + "\nwait\n"
+	if err := os.WriteFile(ptyScript, []byte(scriptBody), 0o700); err != nil {
+		t.Fatalf("write pty script: %v", err)
+	}
+	env.adp.cfg.Binary = ptyScript
+
+	var gotHasCancel bool
+	var gotWaitDelay time.Duration
+	origRunner := env.adp.defaultPTYRunner
+	env.adp.cfg.PTYRunner = func(pctx context.Context, cmd *exec.Cmd, req adapter.AttachPTYReq) error {
+		gotHasCancel = cmd.Cancel != nil
+		gotWaitDelay = cmd.WaitDelay
+		return origRunner(pctx, cmd, req)
+	}
+
+	ptyDone := make(chan error, 1)
+	go func() {
+		ptyDone <- env.adp.AttachPTY(ctx, adapter.AttachPTYReq{
+			AgentID:         "agent-pty-loss",
+			NativeSessionID: sid,
+			WorkDir:         env.dir,
+			Policy:          env.policy(),
+			Stdout:          &bytes.Buffer{},
+			Stderr:          &bytes.Buffer{},
+		})
+	}()
+
+	// Wait for PTY to acquire its lease and spawn the grandchild.
+	var lease store.SessionLease
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		l, err := env.ds.GetSessionLease(sid)
+		if err == nil && l.Mode == "pty" {
+			if b, rerr := os.ReadFile(grandchildPIDFile); rerr == nil && strings.TrimSpace(string(b)) != "" {
+				lease = l
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if lease.Mode != "pty" {
+		t.Fatalf("PTY never acquired lease or spawned grandchild")
+	}
+
+	// Simulate lease loss: release PTY lease and let another holder acquire it.
+	if err := env.ds.ReleaseSessionLease(sid, lease.HolderID, lease.FenceToken); err != nil {
+		t.Fatalf("release PTY lease: %v", err)
+	}
+	if _, err := env.ds.AcquireSessionLease(sid, "replacement-holder", "headless", time.Minute, time.Now().UTC()); err != nil {
+		t.Fatalf("acquire replacement lease: %v", err)
+	}
+
+	// PTY MUST be canceled promptly by renewer upon ErrLeaseLost!
+	select {
+	case <-ptyDone:
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatalf("AttachPTY did not cancel running PTY after store.ErrLeaseLost")
+	}
+
+	if !gotHasCancel || gotWaitDelay <= 0 {
+		t.Fatalf("expected cmd.Cancel and cmd.WaitDelay configured on AttachPTY: hasCancel=%v waitDelay=%v", gotHasCancel, gotWaitDelay)
+	}
+
+	// Verify grandchild in the process group was ALSO terminated!
+	b, _ := os.ReadFile(grandchildPIDFile)
+	gcPID := strings.TrimSpace(string(b))
+	if gcPID != "" {
+		// Give kernel a brief moment to reap/remove /proc/<gcPID>.
+		gcDead := false
+		for i := 0; i < 30; i++ {
+			if _, err := os.Stat("/proc/" + gcPID); err != nil {
+				gcDead = true
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if !gcDead {
+			t.Fatalf("grandchild PID %s in PTY process group survived cancellation", gcPID)
+		}
+	}
+
+	// Also verify Fork cancels its entire process group on ctx cancel.
+	forkGrandchildFile := filepath.Join(env.dir, "fork-gc.pid")
+	forkScript := filepath.Join(env.dir, "fork-group.sh")
+	forkBody := "#!/bin/sh\nsleep 30 &\necho $! > " + forkGrandchildFile + "\nwait\n"
+	if err := os.WriteFile(forkScript, []byte(forkBody), 0o700); err != nil {
+		t.Fatalf("write fork script: %v", err)
+	}
+	env.adp.cfg.Binary = forkScript
+
+	forkCtx, forkCancel := context.WithCancel(ctx)
+	forkDone := make(chan error, 1)
+	go func() {
+		_, err := env.adp.Fork(forkCtx, adapter.ForkReq{
+			SourceNativeID: sid,
+			TargetNativeID: uuid.NewString(),
+			WorkDir:        env.dir,
+			Policy:         env.policy(),
+		})
+		forkDone <- err
+	}()
+
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if b, rerr := os.ReadFile(forkGrandchildFile); rerr == nil && strings.TrimSpace(string(b)) != "" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	forkCancel()
+	select {
+	case err := <-forkDone:
+		if err == nil {
+			t.Fatalf("expected Fork error on ctx cancel")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("Fork did not exit on ctx cancel")
+	}
+	fb, _ := os.ReadFile(forkGrandchildFile)
+	forkGCPID := strings.TrimSpace(string(fb))
+	if forkGCPID != "" {
+		gcDead := false
+		for i := 0; i < 30; i++ {
+			if _, err := os.Stat("/proc/" + forkGCPID); err != nil {
+				gcDead = true
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if !gcDead {
+			t.Fatalf("grandchild PID %s in Fork process group survived cancellation", forkGCPID)
+		}
+	}
+}
+
+func TestAttachPTYDoesNotStopUnrelatedSessionUnderSameAgentID(t *testing.T) {
+	env := newTestEnv(t, nil)
+	ctx := context.Background()
+	sidLive := uuid.NewString()
+	sidOther := uuid.NewString()
+
+	// Start a live headless worker for agent-shared on sidLive.
+	resp, err := env.adp.StartOrWake(ctx, adapter.StartOrWakeReq{
+		AgentID:         "agent-shared",
+		NativeSessionID: sidLive,
+		WorkDir:         env.dir,
+		WakeMode:        adapter.WakeModeFresh,
+		Policy:          env.policy(),
+	})
+	if err != nil {
+		t.Fatalf("StartOrWake sidLive: %v", err)
+	}
+	defer func() { _ = env.adp.Sleep(ctx, "agent-shared") }()
+
+	// AttachPTY under the SAME agentID but targeting a DIFFERENT session sidOther.
+	var pidsDuringPTY []int
+	origRunner := env.adp.defaultPTYRunner
+	env.adp.cfg.PTYRunner = func(pctx context.Context, cmd *exec.Cmd, req adapter.AttachPTYReq) error {
+		pidsDuringPTY = env.adp.OwnedPIDs()
+		return origRunner(pctx, cmd, req)
+	}
+
+	if err := env.adp.AttachPTY(ctx, adapter.AttachPTYReq{
+		AgentID:         "agent-shared",
+		NativeSessionID: sidOther,
+		WorkDir:         env.dir,
+		Policy:          env.policy(),
+		Stdin:           strings.NewReader("/exit\n"),
+		Stdout:          &bytes.Buffer{},
+		Stderr:          &bytes.Buffer{},
+	}); err != nil {
+		t.Fatalf("AttachPTY sidOther: %v", err)
+	}
+
+	// Unrelated live worker for sidLive MUST NOT have been stopped!
+	if !slices.Contains(pidsDuringPTY, resp.PID) {
+		t.Fatalf("AttachPTY on sidOther stopped unrelated live worker PID %d (pidsDuringPTY=%v)", resp.PID, pidsDuringPTY)
+	}
+	if pidsAfter := env.adp.OwnedPIDs(); !slices.Contains(pidsAfter, resp.PID) {
+		t.Fatalf("unrelated live worker PID %d missing after AttachPTY (pidsAfter=%v)", resp.PID, pidsAfter)
+	}
+	// Verify sidLive still responds cleanly!
+	out, err := env.adp.RunTask(ctx, adapter.RunTaskReq{
+		AgentID: "agent-shared",
+		TaskID:  "tsk-still-alive",
+		Prompt:  "still alive",
+	}, nil)
+	if err != nil || out.Status != adapter.TaskCompleted {
+		t.Fatalf("unrelated sidLive worker broken after AttachPTY on sidOther: out=%+v err=%v", out, err)
+	}
+}
+
+
 

@@ -495,7 +495,11 @@ func (a *Adapter) StartOrWake(ctx context.Context, req adapter.StartOrWakeReq) (
 				Resumed:         false,
 			}, nil
 		}
-		<-existing.exitedCh
+		select {
+		case <-existing.exitedCh:
+		case <-ctx.Done():
+			return adapter.StartOrWakeResp{}, ctx.Err()
+		}
 	}
 
 	nativeSID := req.NativeSessionID
@@ -604,15 +608,26 @@ func (a *Adapter) getWorker(agentID string) *worker {
 	return a.workers[agentID]
 }
 
-func (a *Adapter) findWorkerBySessionKey(sessionKey string) *worker {
+func (a *Adapter) findWorkerBySession(sessionKey, nativeSID string) *worker {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	for _, w := range a.workers {
-		if w.sessionKey == sessionKey {
+		if w.sessionKey == sessionKey || (nativeSID != "" && w.getNativeSessionID() == nativeSID) {
 			return w
 		}
 	}
 	return nil
+}
+
+func configureCmdProcessGroupCancel(cmd *exec.Cmd) {
+	configureCmdProcAttr(cmd)
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return signalProcessGroup(cmd.Process.Pid, syscall.SIGTERM)
+	}
+	cmd.WaitDelay = 500 * time.Millisecond
 }
 
 func (a *Adapter) removeWorker(w *worker) {
@@ -899,6 +914,12 @@ func (a *Adapter) RespondPermission(ctx context.Context, dec adapter.PermissionD
 		w.mu.Unlock()
 		return adapter.ErrPermissionNotFound
 	}
+	// Validate and encode BEFORE removing pendingPerms so invalid decisions never wedge the turn.
+	frameBytes, err := EncodePermissionResponse(dec.RequestID, dec, perm.inputJSON)
+	if err != nil {
+		w.mu.Unlock()
+		return err
+	}
 	delete(w.pendingPerms, dec.RequestID)
 	var sink adapter.EventSink
 	var taskID, sessionID string
@@ -912,11 +933,12 @@ func (a *Adapter) RespondPermission(ctx context.Context, dec adapter.PermissionD
 	nativeSID := w.nativeSessionID
 	w.mu.Unlock()
 
-	frameBytes, err := EncodePermissionResponse(dec.RequestID, dec, perm.inputJSON)
-	if err != nil {
-		return err
-	}
 	if err := w.writeStdin(frameBytes); err != nil {
+		w.mu.Lock()
+		if !w.closed {
+			w.pendingPerms[dec.RequestID] = perm
+		}
+		w.mu.Unlock()
 		return err
 	}
 
@@ -973,6 +995,9 @@ func (a *Adapter) Terminate(ctx context.Context, agentID string) error {
 }
 
 func (a *Adapter) stopWorkerGraceful(ctx context.Context, w *worker) error {
+	w.mu.Lock()
+	w.closed = true
+	w.mu.Unlock()
 	w.closeStdin()
 
 	waitForCtx := func(d time.Duration) bool {
@@ -1020,6 +1045,9 @@ func (a *Adapter) stopWorkerGraceful(ctx context.Context, w *worker) error {
 }
 
 func (a *Adapter) stopWorkerForce(w *worker) error {
+	w.mu.Lock()
+	w.closed = true
+	w.mu.Unlock()
 	w.closeStdin()
 	_ = w.signalGroup(syscall.SIGTERM)
 	t := time.NewTimer(500 * time.Millisecond)
@@ -1055,9 +1083,9 @@ func (a *Adapter) AttachPTY(ctx context.Context, req adapter.AttachPTYReq) error
 		holderID = "pty:" + uuid.NewString()
 	}
 
-	// Stop any worker under a different agentID holding the same sessionKey before locking req.AgentID
+	// Stop any worker under a different agentID holding the same sessionKey/nativeSID before locking req.AgentID
 	// (avoids nested agentLock acquisition).
-	if other := a.findWorkerBySessionKey(sessionKey); other != nil && other.agentID != req.AgentID {
+	if other := a.findWorkerBySession(sessionKey, nativeSID); other != nil && other.agentID != req.AgentID {
 		if serr := a.Sleep(ctx, other.agentID); serr != nil {
 			return serr
 		}
@@ -1073,7 +1101,7 @@ func (a *Adapter) AttachPTY(ctx context.Context, req adapter.AttachPTYReq) error
 			lock := a.agentLock(req.AgentID)
 			lock.Lock()
 			defer lock.Unlock()
-			if w := a.getWorker(req.AgentID); w != nil {
+			if w := a.getWorker(req.AgentID); w != nil && (w.sessionKey == sessionKey || w.getNativeSessionID() == nativeSID) {
 				if serr := a.stopWorkerGraceful(ctx, w); serr != nil {
 					err = serr
 					return
@@ -1086,7 +1114,10 @@ func (a *Adapter) AttachPTY(ctx context.Context, req adapter.AttachPTYReq) error
 		return err
 	}
 
-	// Start background renewer for the PTY lease and guarantee stop + release on exit.
+	ptyCtx, ptyCancel := context.WithCancel(ctx)
+	defer ptyCancel()
+
+	// Start background renewer for the PTY lease; cancel the running PTY immediately if lease is lost.
 	renewStopCh := make(chan struct{})
 	renewDoneCh := make(chan struct{})
 	go func() {
@@ -1104,6 +1135,7 @@ func (a *Adapter) AttachPTY(ctx context.Context, req adapter.AttachPTYReq) error
 			case <-ticker.C:
 				_, rerr := a.cfg.Store.RenewSessionLease(sessionKey, holderID, lease.FenceToken, a.cfg.LeaseTTL, a.now())
 				if errors.Is(rerr, store.ErrLeaseLost) {
+					ptyCancel()
 					return
 				}
 			}
@@ -1116,14 +1148,14 @@ func (a *Adapter) AttachPTY(ctx context.Context, req adapter.AttachPTYReq) error
 	}()
 
 	args := buildPTYArgs(req)
-	cmd := exec.CommandContext(ctx, a.cfg.Binary, args...)
+	cmd := exec.CommandContext(ptyCtx, a.cfg.Binary, args...)
 	if req.WorkDir != "" {
 		cmd.Dir = req.WorkDir
 	}
 	cmd.Env = buildInteractiveEnv(req.Policy.Env)
-	configureCmdProcAttr(cmd)
+	configureCmdProcessGroupCancel(cmd)
 
-	return a.cfg.PTYRunner(ctx, cmd, req)
+	return a.cfg.PTYRunner(ptyCtx, cmd, req)
 }
 
 func (a *Adapter) defaultPTYRunner(_ context.Context, cmd *exec.Cmd, req adapter.AttachPTYReq) error {
@@ -1170,7 +1202,7 @@ func (a *Adapter) Fork(ctx context.Context, req adapter.ForkReq) (adapter.ForkRe
 		cmd.Dir = req.WorkDir
 	}
 	cmd.Env = buildHeadlessEnv(req.Policy.Env)
-	configureCmdProcAttr(cmd)
+	configureCmdProcessGroupCancel(cmd)
 
 	var stdoutBuf bytes.Buffer
 	stderrBuf := &cappedBuffer{max: maxStderrBytes}
@@ -1231,6 +1263,12 @@ func (w *worker) runReader() {
 		w.handleLine(line)
 	}
 
+	// Mark worker closed immediately upon stdout EOF/error so StartOrWake/RunTask
+	// never observe a dying worker in cmd.Wait()/teardown as alive.
+	w.mu.Lock()
+	w.closed = true
+	w.mu.Unlock()
+
 	// Stop renewer before cmd.Wait() so renewer can never signal a reaped PID.
 	w.stopRenewer()
 	waitErr := w.cmd.Wait()
@@ -1244,7 +1282,6 @@ func (w *worker) runReader() {
 
 	// Finalize any in-flight turn (crash while active -> fail without auto-replay) and pending waiters.
 	w.mu.Lock()
-	w.closed = true
 	if waitErr != nil {
 		w.exitErr = waitErr
 	} else {
@@ -1668,27 +1705,14 @@ func (w *worker) handleResult(wf WireFrame) {
 		return
 	}
 
-	// Capture active turn and clear turnActive BEFORE signaling doneCh so caller
-	// can immediately dispatch the next turn without racing ErrTurnActive.
+	// Keep turnActive = true while recording cost and emitting all Turn 1 events so a
+	// concurrent RunTask cannot start Turn 2 before Turn 1 finishes accounting & callbacks.
 	w.mu.Lock()
 	if res.SessionID != "" {
 		w.nativeSessionID = res.SessionID
 	}
 	nativeSID := w.nativeSessionID
 	turn := w.currentTask
-	w.turnActive = false
-	w.currentTask = nil
-	clear(w.pendingPerms)
-	w.mu.Unlock()
-
-	if nativeSID == "" {
-		nativeSID = w.sessionKey
-	}
-
-	// Delta cost accounting (D6.3): read prior watermark before recording so reset event has exact prev/cur.
-	prevTotal, hadPrev, _ := w.adapter.cfg.Store.GetCostWatermark(HarnessID, nativeSID)
-	deltaUSD, reset, costErr := w.adapter.cfg.Store.RecordCumulativeCost(HarnessID, nativeSID, res.TotalCostUSD, w.adapter.now())
-
 	var sink adapter.EventSink
 	var taskID, sessionID, model string
 	var turnSeq int
@@ -1704,6 +1728,15 @@ func (w *worker) handleResult(wf WireFrame) {
 		sessionID = w.sessionID
 		model = w.policy.Model
 	}
+	w.mu.Unlock()
+
+	if nativeSID == "" {
+		nativeSID = w.sessionKey
+	}
+
+	// Delta cost accounting (D6.3): read prior watermark before recording so reset event has exact prev/cur.
+	prevTotal, hadPrev, _ := w.adapter.cfg.Store.GetCostWatermark(HarnessID, nativeSID)
+	deltaUSD, reset, costErr := w.adapter.cfg.Store.RecordCumulativeCost(HarnessID, nativeSID, res.TotalCostUSD, w.adapter.now())
 
 	if len(res.ModelUsage) > 0 {
 		// Deterministic sorted pick if multiple keys exist.
@@ -1779,9 +1812,13 @@ func (w *worker) handleResult(wf WireFrame) {
 
 	cappedReport, truncated := adapter.CapReport(res.Result, w.policy.ReportCapBytes)
 
+	w.mu.Lock()
+	canceled := turn != nil && turn.canceled
+	w.mu.Unlock()
+
 	status := adapter.TaskCompleted
 	var outcomeErrStr string
-	if turn != nil && turn.canceled {
+	if canceled {
 		status = adapter.TaskCanceled
 		outcomeErrStr = res.Result
 	} else if res.IsError || strings.HasPrefix(res.Subtype, "error_") {
@@ -1821,6 +1858,17 @@ func (w *worker) handleResult(wf WireFrame) {
 			RawPayload: wf.Raw,
 		})
 	}
+
+	// Clear turnActive/currentTask/pendingPerms right before signaling finishedCh/doneCh
+	// so the next turn cannot start before Turn 1 events complete, yet RunTask's caller
+	// can immediately dispatch the next turn once RunTask returns.
+	w.mu.Lock()
+	if w.currentTask == turn {
+		w.turnActive = false
+		w.currentTask = nil
+	}
+	clear(w.pendingPerms)
+	w.mu.Unlock()
 
 	if turn != nil {
 		turn.markFinished()
