@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	_ "modernc.org/sqlite"
 )
 
@@ -349,6 +350,37 @@ CREATE TRIGGER IF NOT EXISTS trg_compactions_no_delete
 BEFORE DELETE ON compactions
 BEGIN
     SELECT RAISE(ABORT, 'append-only violation: DELETE/REPLACE forbidden on compactions');
+END;
+
+CREATE TABLE IF NOT EXISTS trajectory_events (
+    seq            INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id       TEXT NOT NULL UNIQUE,
+    schema_version TEXT NOT NULL DEFAULT 'c6/v1',
+    timestamp      TEXT NOT NULL,
+    layer          TEXT NOT NULL CHECK (layer IN ('lifecycle','trajectory','harness')),
+    type           TEXT NOT NULL,
+    agent_id       TEXT NOT NULL,
+    task_id        TEXT NOT NULL DEFAULT '',
+    session_id     TEXT NOT NULL,
+    turn_seq       INTEGER NOT NULL DEFAULT 0,
+    harness        TEXT NOT NULL DEFAULT 'tawl',
+    native_ref     TEXT NOT NULL DEFAULT '',
+    trusted        INTEGER NOT NULL DEFAULT 1,
+    payload_json   TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_trajectory_layer_seq ON trajectory_events(layer, seq);
+CREATE INDEX IF NOT EXISTS idx_trajectory_type_seq ON trajectory_events(type, seq);
+
+CREATE TRIGGER IF NOT EXISTS trg_trajectory_events_no_delete
+BEFORE DELETE ON trajectory_events
+BEGIN
+    SELECT RAISE(ABORT, 'append-only violation: DELETE/REPLACE forbidden on trajectory_events');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_trajectory_events_no_update
+BEFORE UPDATE ON trajectory_events
+BEGIN
+    SELECT RAISE(ABORT, 'append-only violation: UPDATE forbidden on trajectory_events');
 END;
 `
 
@@ -1563,4 +1595,111 @@ func (s *SessionStore) ActiveToolSteps() ([]ActiveToolStep, string) {
 		}
 	}
 	return out, runStartedAt
+}
+
+type TrajectoryLayer string
+
+const (
+	LayerLifecycle  TrajectoryLayer = "lifecycle"
+	LayerTrajectory TrajectoryLayer = "trajectory"
+	LayerHarness    TrajectoryLayer = "harness"
+
+	TrajectorySchemaVersion = "c6/v1"
+)
+
+type TrajectoryEvent struct {
+	Seq           int64           `json:"seq"`
+	EventID       string          `json:"event_id"`
+	SchemaVersion string          `json:"schema_version"`
+	Timestamp     string          `json:"timestamp"`
+	Layer         TrajectoryLayer `json:"layer"`
+	Type          string          `json:"type"`
+	AgentID       string          `json:"agent_id"`
+	TaskID        string          `json:"task_id,omitempty"`
+	SessionID     string          `json:"session_id"`
+	TurnSeq       int             `json:"turn_seq"`
+	Harness       string          `json:"harness"`
+	NativeRef     string          `json:"native_ref,omitempty"`
+	Trusted       bool            `json:"trusted"`
+	PayloadJSON   string          `json:"payload_json"`
+}
+
+func (s *SessionStore) AppendTrajectoryEvent(ev TrajectoryEvent) (int64, error) {
+	if ev.EventID == "" {
+		ev.EventID = "evt_" + uuid.NewString()
+	}
+	if ev.SchemaVersion == "" {
+		ev.SchemaVersion = TrajectorySchemaVersion
+	}
+	if ev.Timestamp == "" {
+		ev.Timestamp = nowUTC()
+	}
+	if ev.Harness == "" {
+		ev.Harness = "tawl"
+	}
+	if ev.PayloadJSON == "" {
+		ev.PayloadJSON = "{}"
+	}
+	trusted := ev.Trusted
+	if ev.Layer != LayerHarness {
+		trusted = true
+	}
+	res, err := s.db.Exec(`
+		INSERT INTO trajectory_events (
+			event_id, schema_version, timestamp, layer, type, agent_id, task_id,
+			session_id, turn_seq, harness, native_ref, trusted, payload_json
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		ev.EventID, ev.SchemaVersion, ev.Timestamp, string(ev.Layer), ev.Type,
+		ev.AgentID, ev.TaskID, ev.SessionID, ev.TurnSeq, ev.Harness, ev.NativeRef,
+		boolInt(trusted), ev.PayloadJSON,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+func (s *SessionStore) ListTrajectoryEvents(layer string, afterSeq int64, limit int) ([]TrajectoryEvent, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	var rows *sql.Rows
+	var err error
+	if layer != "" {
+		rows, err = s.db.Query(`
+			SELECT seq, event_id, schema_version, timestamp, layer, type, agent_id, task_id,
+			       session_id, turn_seq, harness, native_ref, trusted, payload_json
+			FROM trajectory_events
+			WHERE layer = ? AND seq > ?
+			ORDER BY seq ASC LIMIT ?`, layer, afterSeq, limit)
+	} else {
+		rows, err = s.db.Query(`
+			SELECT seq, event_id, schema_version, timestamp, layer, type, agent_id, task_id,
+			       session_id, turn_seq, harness, native_ref, trusted, payload_json
+			FROM trajectory_events
+			WHERE seq > ?
+			ORDER BY seq ASC LIMIT ?`, afterSeq, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []TrajectoryEvent{}
+	for rows.Next() {
+		var ev TrajectoryEvent
+		var layerStr string
+		var trustedInt int
+		if err := rows.Scan(
+			&ev.Seq, &ev.EventID, &ev.SchemaVersion, &ev.Timestamp, &layerStr, &ev.Type,
+			&ev.AgentID, &ev.TaskID, &ev.SessionID, &ev.TurnSeq, &ev.Harness, &ev.NativeRef,
+			&trustedInt, &ev.PayloadJSON,
+		); err != nil {
+			return nil, err
+		}
+		ev.Layer = TrajectoryLayer(layerStr)
+		ev.Trusted = trustedInt != 0
+		out = append(out, ev)
+	}
+	return out, rows.Err()
 }
