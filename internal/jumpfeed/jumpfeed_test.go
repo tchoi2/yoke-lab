@@ -21,12 +21,20 @@ func TestLineFormatting(t *testing.T) {
 	}
 	cl := FromExternal("devbox", []discovery.ExternalSession{
 		{Harness: "claude-code", ID: "c1", Name: "cc-one", Status: "idle", TmuxTarget: "⑂ repo a:@1.%2"},
-		{Harness: "claude-code", ID: "c2", Cwd: "/w/proj", Status: "busy"},
+		{Harness: "claude-code", ID: "c2", Name: "cc-win", Status: "idle", TmuxTarget: "⑂ repo a:@42"},
+		{Harness: "claude-code", ID: "c3", Name: "cc-sess", Status: "idle", TmuxTarget: "0-lab"},
+		{Harness: "claude-code", ID: "c4", Cwd: "/w/proj", Status: "busy"},
 	})
-	if got := cl[0].String(); got != "✳\tcc-one\ttmux:⑂ repo a\tidle\tdevbox" {
-		t.Fatalf("cc line %q", got)
+	if got := cl[0].String(); got != "✳\tcc-one\ttmux:%2\tidle\tdevbox" {
+		t.Fatalf("cc pane line %q", got)
 	}
-	if got := cl[1].String(); got != "✳\tproj\tcc:devbox:c2\tbusy\tdevbox" {
+	if got := cl[1].String(); got != "✳\tcc-win\ttmux:@42\tidle\tdevbox" {
+		t.Fatalf("cc window line %q", got)
+	}
+	if got := cl[2].String(); got != "✳\tcc-sess\ttmux:0-lab\tidle\tdevbox" {
+		t.Fatalf("cc session line %q", got)
+	}
+	if got := cl[3].String(); got != "✳\tproj\tcc:devbox:c4\tbusy\tdevbox" {
 		t.Fatalf("cc no-tmux line %q", got)
 	}
 }

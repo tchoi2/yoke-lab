@@ -771,8 +771,9 @@ git commit -m "feat(discovery): read-only Claude Code session discovery at GET /
 ```go
 // Line is one feed entry. Rendered as 5 tab-separated fields:
 //   badge \t label \t target \t status \t host
-// target forms:  "tmux:<tmux session name>"  (switch-client -t)
+// target forms:  "tmux:%<pane>" | "tmux:@<window>" | "tmux:<session>" (switch-client -t)
 //                "tawl:<host>:<session id>"  (tawl --server <url> sessions attach <id>)
+//                "cc:<host>:<session id>"    (external session without tmux target)
 type Line struct {
 	Badge, Label, Target, Status, Host string
 	UpdatedAt time.Time
@@ -786,7 +787,7 @@ type Source struct { Host string; Client *api.Client }
 func Collect(ctx context.Context, sources []Source, timeout time.Duration) ([]Line, map[string]error)
 ```
 
-Badges: tawl sessions `◆`, Claude Code `✳`. Label: tawl → `Title` (plus ` [branch]` if `WorktreeBranch`), Claude Code → `Name` or base of `Cwd`. Tabs and newlines inside fields are replaced with spaces. Claude Code `TmuxTarget` `"⑂ repo a:@1.%2"` → target `tmux:⑂ repo a` (the part before the last `:@`); empty TmuxTarget → target `cc:<host>:<id>`.
+Badges: tawl sessions `◆`, Claude Code `✳`. Label: tawl → `Title` (plus ` [branch]` if `WorktreeBranch`), Claude Code → `Name` or base of `Cwd`. Tabs and newlines inside fields are replaced with spaces. Claude Code `TmuxTarget` `"⑂ repo a:@1.%2"` → target `tmux:%2` (pane ID `.%<n>` when present; else `tmux:@<window>` when `:@<n>` is present; else `tmux:<session>` prefix); empty TmuxTarget → target `cc:<host>:<id>`.
 
 - [ ] **Step 1: Write the failing test** (`internal/jumpfeed/jumpfeed_test.go`)
 
@@ -816,7 +817,7 @@ func TestLineFormatting(t *testing.T) {
 		{Harness: "claude-code", ID: "c1", Name: "cc-one", Status: "idle", TmuxTarget: "⑂ repo a:@1.%2"},
 		{Harness: "claude-code", ID: "c2", Cwd: "/w/proj", Status: "busy"},
 	})
-	if got := cl[0].String(); got != "✳\tcc-one\ttmux:⑂ repo a\tidle\tdevbox" {
+	if got := cl[0].String(); got != "✳\tcc-one\ttmux:%2\tidle\tdevbox" {
 		t.Fatalf("cc line %q", got)
 	}
 	if got := cl[1].String(); got != "✳\tproj\tcc:devbox:c2\tbusy\tdevbox" {

@@ -46,6 +46,38 @@ func FromTawl(host string, rows []store.SessionIndexRow) []Line {
 	return out
 }
 
+func isDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func tmuxJumpTarget(raw string) string {
+	if i := strings.LastIndex(raw, ".%"); i >= 0 {
+		pane := raw[i+2:]
+		if isDigits(pane) {
+			return "tmux:%" + pane
+		}
+	}
+	if i := strings.LastIndex(raw, ":@"); i >= 0 {
+		win := raw[i+2:]
+		if dot := strings.IndexByte(win, '.'); dot >= 0 {
+			win = win[:dot]
+		}
+		if isDigits(win) {
+			return "tmux:@" + win
+		}
+		return "tmux:" + raw[:i]
+	}
+	return "tmux:" + raw
+}
+
 func FromExternal(host string, rows []discovery.ExternalSession) []Line {
 	out := make([]Line, 0, len(rows))
 	for _, e := range rows {
@@ -55,11 +87,7 @@ func FromExternal(host string, rows []discovery.ExternalSession) []Line {
 		}
 		target := "cc:" + host + ":" + e.ID
 		if e.TmuxTarget != "" {
-			sess := e.TmuxTarget
-			if i := strings.LastIndex(sess, ":@"); i >= 0 {
-				sess = sess[:i]
-			}
-			target = "tmux:" + sess
+			target = tmuxJumpTarget(e.TmuxTarget)
 		}
 		out = append(out, Line{Badge: BadgeClaudeCode, Label: label, Target: target, Status: e.Status, Host: host, UpdatedAt: e.UpdatedAt})
 	}
