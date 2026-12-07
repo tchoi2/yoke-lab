@@ -1,0 +1,299 @@
+package spec
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/BurntSushi/toml"
+)
+
+const (
+	DefaultAPIVersion = "fabric.tawl/v1"
+	DefaultKind       = "AgentSpec"
+
+	MaxDepthCeiling   = 4
+	MinReportCapBytes = 2048
+	MaxReportCapBytes = 8192
+)
+
+var (
+	ErrNotFound              = errors.New("spec not found")
+	ErrExtendsUnsupported    = errors.New("spec inheritance (extends) is not supported in v1; specs must be flat files")
+	ErrInvalidSpec           = errors.New("invalid agent spec")
+	ErrDirtySpecRemote       = errors.New("dirty spec is not allowed for remote placement")
+	ErrHarnessNotAllowed     = errors.New("harness not allowed by agent spec")
+	ErrUnknownHarness        = errors.New("unknown harness descriptor")
+	ErrOverrideRequiresIdle  = errors.New("bounded overrides are only allowed while agent is idle")
+	ErrOverrideWeakensPolicy = errors.New("override cannot weaken spec safety policy or remove denied tools")
+	ErrSecurityPolicyGap     = errors.New("security-relevant policy gap")
+)
+
+// Metadata holds identity and descriptive fields for an AgentSpec (Contract C10).
+type Metadata struct {
+	Name        string `toml:"name" json:"name"`
+	Description string `toml:"description" json:"description,omitempty"`
+}
+
+// FanoutLimits bounds active and cumulative child spawns.
+type FanoutLimits struct {
+	Active int `toml:"active" json:"active,omitempty"`
+	Total  int `toml:"total" json:"total,omitempty"`
+}
+
+// BudgetPolicy declares per-task spend caps and parent budget carving.
+type BudgetPolicy struct {
+	USDPerTask      float64 `toml:"usd_per_task" json:"usd_per_task,omitempty"`
+	CarveFromParent bool    `toml:"carve_from_parent" json:"carve_from_parent,omitempty"`
+}
+
+// LifecyclePolicy declares sleep/wake and idle-warm lifecycle defaults.
+type LifecyclePolicy struct {
+	IdleWarmGrace    string `toml:"idle_warm_grace" json:"idle_warm_grace,omitempty"`
+	SleepToHibernate string `toml:"sleep_to_hibernate" json:"sleep_to_hibernate,omitempty"`
+	WakeMode         string `toml:"wake_mode" json:"wake_mode,omitempty"`
+}
+
+// BlockedRoutingPolicy declares how input, approval, and auth blockers route.
+type BlockedRoutingPolicy struct {
+	Input    string `toml:"input" json:"input,omitempty"`
+	Approval string `toml:"approval" json:"approval,omitempty"`
+	Auth     string `toml:"auth" json:"auth,omitempty"`
+}
+
+// ContextPolicy declares compaction, memory flush, report/output caps, and cache TTL.
+type ContextPolicy struct {
+	CompactAt           string `toml:"compact_at" json:"compact_at,omitempty"`
+	KeepTail            string `toml:"keep_tail" json:"keep_tail,omitempty"`
+	MemoryFlush         bool   `toml:"memory_flush" json:"memory_flush,omitempty"`
+	ReportCapBytes      int    `toml:"report_cap_bytes" json:"report_cap_bytes,omitempty"`
+	OutputCapShellBytes int    `toml:"output_cap_shell_bytes" json:"output_cap_shell_bytes,omitempty"`
+	CacheTTL            string `toml:"cache_ttl" json:"cache_ttl,omitempty"`
+}
+
+// WorkspacePolicy declares Zone 2 path boundaries.
+type WorkspacePolicy struct {
+	RWPaths     []string `toml:"rw_paths" json:"rw_paths,omitempty"`
+	ROPaths     []string `toml:"ro_paths" json:"ro_paths,omitempty"`
+	DeniedPaths []string `toml:"denied_paths" json:"denied_paths,omitempty"`
+}
+
+// ExecutionContract is the small, typed Layer B / Zone 1 + Zone 2 contract section (D3.3).
+type ExecutionContract struct {
+	Harnesses       []string             `toml:"harnesses" json:"harnesses,omitempty"`
+	DefaultModel    string               `toml:"default_model" json:"default_model,omitempty"`
+	MinIsolation    string               `toml:"min_isolation" json:"min_isolation,omitempty"`
+	MaySpawn        bool                 `toml:"may_spawn" json:"may_spawn"`
+	MaxDepth        int                  `toml:"max_depth" json:"max_depth,omitempty"`
+	MaxFanout       FanoutLimits         `toml:"max_fanout" json:"max_fanout,omitempty"`
+	Budget          BudgetPolicy         `toml:"budget" json:"budget,omitempty"`
+	Lifecycle       LifecyclePolicy      `toml:"lifecycle" json:"lifecycle,omitempty"`
+	BlockedRouting  BlockedRoutingPolicy `toml:"blocked_routing" json:"blocked_routing,omitempty"`
+	ContextPolicy   ContextPolicy        `toml:"context_policy" json:"context_policy,omitempty"`
+	WorkspacePolicy WorkspacePolicy      `toml:"workspace_policy" json:"workspace_policy,omitempty"`
+	Egress          string               `toml:"egress" json:"egress,omitempty"`
+	Capabilities    []string             `toml:"capabilities" json:"capabilities,omitempty"`
+}
+
+// ContextSource is one entry in an AgentSpec's ordered ContextRecipe (D3.3).
+type ContextSource struct {
+	Source       string `toml:"source" json:"source"`
+	InheritPaths bool   `toml:"inherit_paths" json:"inherit_paths,omitempty"`
+}
+
+// ToolPolicy holds harness tool allow/deny lists inside the opaque payload.
+type ToolPolicy struct {
+	Allow []string `toml:"allow" json:"allow,omitempty"`
+	Deny  []string `toml:"deny" json:"deny,omitempty"`
+}
+
+// OpaquePayload is passed to the Zone 3 HarnessAdapter after Zone 1 compilation (D3.3).
+type OpaquePayload struct {
+	InstructionsFile string     `toml:"instructions_file" json:"instructions_file,omitempty"`
+	Instructions     string     `toml:"instructions" json:"instructions,omitempty"`
+	PermissionMode   string     `toml:"permission_mode" json:"permission_mode,omitempty"`
+	Trimmed          bool       `toml:"trimmed" json:"trimmed,omitempty"`
+	Tools            ToolPolicy `toml:"tools" json:"tools,omitempty"`
+	MCPServers       []string   `toml:"mcp_servers" json:"mcp_servers,omitempty"`
+	Skills           []string   `toml:"skills" json:"skills,omitempty"`
+}
+
+// AgentSpec is the immutable Contract C10 role specification with strict 3-section split.
+type AgentSpec struct {
+	APIVersion    string            `toml:"api_version" json:"api_version,omitempty"`
+	Kind          string            `toml:"kind" json:"kind,omitempty"`
+	Metadata      Metadata          `toml:"metadata" json:"metadata"`
+	Execution     ExecutionContract `toml:"execution" json:"execution"`
+	ContextRecipe []ContextSource   `toml:"context_recipe" json:"context_recipe,omitempty"`
+	Payload       OpaquePayload     `toml:"payload" json:"payload,omitempty"`
+}
+
+// Clone returns a deep copy of the AgentSpec so callers cannot mutate shared state.
+func (s AgentSpec) Clone() AgentSpec {
+	out := s
+	out.Execution.Harnesses = cloneStrings(s.Execution.Harnesses)
+	out.Execution.Capabilities = cloneStrings(s.Execution.Capabilities)
+	out.Execution.WorkspacePolicy.RWPaths = cloneStrings(s.Execution.WorkspacePolicy.RWPaths)
+	out.Execution.WorkspacePolicy.ROPaths = cloneStrings(s.Execution.WorkspacePolicy.ROPaths)
+	out.Execution.WorkspacePolicy.DeniedPaths = cloneStrings(s.Execution.WorkspacePolicy.DeniedPaths)
+	if s.ContextRecipe != nil {
+		out.ContextRecipe = make([]ContextSource, len(s.ContextRecipe))
+		copy(out.ContextRecipe, s.ContextRecipe)
+	}
+	out.Payload.Tools.Allow = cloneStrings(s.Payload.Tools.Allow)
+	out.Payload.Tools.Deny = cloneStrings(s.Payload.Tools.Deny)
+	out.Payload.MCPServers = cloneStrings(s.Payload.MCPServers)
+	out.Payload.Skills = cloneStrings(s.Payload.Skills)
+	return out
+}
+
+func cloneStrings(in []string) []string {
+	if in == nil {
+		return nil
+	}
+	out := make([]string, len(in))
+	copy(out, in)
+	return out
+}
+
+// ParseFile reads and parses a flat .toml or .json AgentSpec file, returning the parsed spec and raw bytes.
+func ParseFile(path string) (AgentSpec, []byte, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return AgentSpec{}, nil, fmt.Errorf("read spec %q: %w", path, err)
+	}
+	sp, err := ParseBytes(raw, filepath.Ext(path))
+	if err != nil {
+		return AgentSpec{}, nil, fmt.Errorf("parse spec %q: %w", path, err)
+	}
+	return sp, raw, nil
+}
+
+// ParseBytes parses a flat AgentSpec in ".toml" or ".json" format and validates Zone 1 constraints.
+func ParseBytes(raw []byte, format string) (AgentSpec, error) {
+	ext := strings.ToLower(strings.TrimSpace(format))
+	if ext != "" && !strings.HasPrefix(ext, ".") {
+		ext = "." + ext
+	}
+
+	var sp AgentSpec
+	switch ext {
+	case ".toml":
+		md, err := toml.Decode(string(raw), &sp)
+		if err != nil {
+			return AgentSpec{}, fmt.Errorf("decode toml: %w: %w", err, ErrInvalidSpec)
+		}
+		if md.IsDefined("extends") {
+			return AgentSpec{}, ErrExtendsUnsupported
+		}
+	case ".json":
+		var rawTop map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &rawTop); err != nil {
+			return AgentSpec{}, fmt.Errorf("decode json: %w: %w", err, ErrInvalidSpec)
+		}
+		if _, hasExtends := rawTop["extends"]; hasExtends {
+			return AgentSpec{}, ErrExtendsUnsupported
+		}
+		if err := json.Unmarshal(raw, &sp); err != nil {
+			return AgentSpec{}, fmt.Errorf("decode json spec: %w: %w", err, ErrInvalidSpec)
+		}
+	default:
+		return AgentSpec{}, fmt.Errorf("unsupported spec format %q (expected .toml or .json): %w", format, ErrInvalidSpec)
+	}
+
+	if sp.APIVersion == "" {
+		sp.APIVersion = DefaultAPIVersion
+	}
+	if sp.Kind == "" {
+		sp.Kind = DefaultKind
+	}
+	if err := sp.Validate(); err != nil {
+		return AgentSpec{}, err
+	}
+	return sp, nil
+}
+
+// Validate checks Contract C10 structure and Zone 1 immutable safety ceilings.
+func (s AgentSpec) Validate() error {
+	if s.APIVersion != "" && s.APIVersion != DefaultAPIVersion {
+		return fmt.Errorf("unsupported api_version %q (expected %q): %w", s.APIVersion, DefaultAPIVersion, ErrInvalidSpec)
+	}
+	if s.Kind != "" && s.Kind != DefaultKind {
+		return fmt.Errorf("unsupported kind %q (expected %q): %w", s.Kind, DefaultKind, ErrInvalidSpec)
+	}
+
+	name := strings.TrimSpace(s.Metadata.Name)
+	if name == "" {
+		return fmt.Errorf("metadata.name is required: %w", ErrInvalidSpec)
+	}
+	if strings.ContainsAny(name, "@:/ \t\r\n") {
+		return fmt.Errorf("metadata.name %q contains forbidden characters (@, :, /, or whitespace): %w", name, ErrInvalidSpec)
+	}
+
+	exec := s.Execution
+	if exec.MinIsolation != "" {
+		switch exec.MinIsolation {
+		case "I0", "I1", "I2", "I3", "I4":
+		default:
+			return fmt.Errorf("execution.min_isolation %q must be one of I0..I4: %w", exec.MinIsolation, ErrInvalidSpec)
+		}
+	}
+	if exec.MaxDepth < 0 || exec.MaxDepth > MaxDepthCeiling {
+		return fmt.Errorf("execution.max_depth %d exceeds Zone 1 ceiling (0..%d): %w", exec.MaxDepth, MaxDepthCeiling, ErrInvalidSpec)
+	}
+	if exec.MaxFanout.Active < 0 || exec.MaxFanout.Total < 0 {
+		return fmt.Errorf("execution.max_fanout limits must be non-negative: %w", ErrInvalidSpec)
+	}
+	if exec.MaxFanout.Active > 0 && exec.MaxFanout.Total > 0 && exec.MaxFanout.Active > exec.MaxFanout.Total {
+		return fmt.Errorf("execution.max_fanout.active (%d) exceeds total (%d): %w", exec.MaxFanout.Active, exec.MaxFanout.Total, ErrInvalidSpec)
+	}
+	if exec.Budget.USDPerTask < 0 {
+		return fmt.Errorf("execution.budget.usd_per_task must be non-negative: %w", ErrInvalidSpec)
+	}
+
+	if err := validateOptionalDuration("execution.lifecycle.idle_warm_grace", exec.Lifecycle.IdleWarmGrace); err != nil {
+		return err
+	}
+	if err := validateOptionalDuration("execution.lifecycle.sleep_to_hibernate", exec.Lifecycle.SleepToHibernate); err != nil {
+		return err
+	}
+	if wm := strings.TrimSpace(exec.Lifecycle.WakeMode); wm != "" {
+		switch wm {
+		case "auto", "resume", "rollover", "rollover:summary", "rollover:summary+transcript", "rollover:full":
+		default:
+			return fmt.Errorf("execution.lifecycle.wake_mode %q is invalid: %w", wm, ErrInvalidSpec)
+		}
+	}
+
+	cp := exec.ContextPolicy
+	if cp.ReportCapBytes != 0 && (cp.ReportCapBytes < MinReportCapBytes || cp.ReportCapBytes > MaxReportCapBytes) {
+		return fmt.Errorf("execution.context_policy.report_cap_bytes %d must be between %d and %d when set: %w",
+			cp.ReportCapBytes, MinReportCapBytes, MaxReportCapBytes, ErrInvalidSpec)
+	}
+	if cp.OutputCapShellBytes < 0 {
+		return fmt.Errorf("execution.context_policy.output_cap_shell_bytes must be non-negative: %w", ErrInvalidSpec)
+	}
+
+	for i, src := range s.ContextRecipe {
+		if strings.TrimSpace(src.Source) == "" {
+			return fmt.Errorf("context_recipe[%d].source must not be empty: %w", i, ErrInvalidSpec)
+		}
+	}
+	return nil
+}
+
+func validateOptionalDuration(field, raw string) error {
+	v := strings.TrimSpace(raw)
+	if v == "" || v == "0" {
+		return nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d < 0 {
+		return fmt.Errorf("%s %q must be a non-negative duration: %w", field, raw, ErrInvalidSpec)
+	}
+	return nil
+}
