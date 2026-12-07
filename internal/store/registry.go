@@ -397,6 +397,7 @@ func (d *DaemonStore) SyncSessionCreated(row SessionIndexRow, foundingTask *Task
 			total_runs, input_tokens, cached_tokens, output_tokens, total_cost_usd, created_at, updated_at
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
+			agent_id = CASE WHEN sessions_index.agent_id = '' THEN excluded.agent_id ELSE sessions_index.agent_id END,
 			title = excluded.title,
 			active_status = excluded.active_status,
 			total_cost_usd = excluded.total_cost_usd,

@@ -145,11 +145,12 @@ func (d *DaemonStore) UpsertSessionIndex(row SessionIndexRow) error {
 	}
 	_, err := d.db.Exec(`
 		INSERT INTO sessions_index (
-			id, title, kind, parent_session_id, template, cwd, worktree_path, worktree_branch,
+			id, agent_id, title, kind, parent_session_id, template, cwd, worktree_path, worktree_branch,
 			model, effort, pinned, unread, archived, active_status, is_settled, last_run_failed,
 			total_runs, input_tokens, cached_tokens, output_tokens, total_cost_usd, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
+			agent_id = CASE WHEN sessions_index.agent_id = '' THEN excluded.agent_id ELSE sessions_index.agent_id END,
 			title = excluded.title,
 			worktree_path = excluded.worktree_path,
 			worktree_branch = excluded.worktree_branch,
@@ -167,7 +168,7 @@ func (d *DaemonStore) UpsertSessionIndex(row SessionIndexRow) error {
 			output_tokens = excluded.output_tokens,
 			total_cost_usd = excluded.total_cost_usd,
 			updated_at = excluded.updated_at`,
-		row.ID, row.Title, string(row.Kind), row.ParentSessionID, row.Template, row.Cwd,
+		row.ID, row.ID, row.Title, string(row.Kind), row.ParentSessionID, row.Template, row.Cwd,
 		row.WorktreePath, row.WorktreeBranch, row.Model, row.Effort,
 		boolInt(row.Pinned), boolInt(row.Unread), boolInt(row.Archived),
 		row.ActiveStatus, boolInt(row.IsSettled), boolInt(row.LastRunFailed),

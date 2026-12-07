@@ -295,3 +295,30 @@ func TestTagsAndExternalLinksCRUD(t *testing.T) {
 		t.Fatalf("expected 0 tags & 0 links after removal, got tags=%+v links=%+v", detail.Tags, detail.ExternalLinks)
 	}
 }
+
+func TestSessionsIndexAgentIDPopulatedAfterUpsertAndSyncCreated(t *testing.T) {
+	ds, err := OpenDaemonStore(filepath.Join(t.TempDir(), "daemon.db"))
+	if err != nil {
+		t.Fatalf("OpenDaemonStore: %v", err)
+	}
+	defer ds.Close()
+
+	row := SessionIndexRow{
+		SessionMeta: SessionMeta{ID: "ses-new-1", Title: "New Session", Kind: KindStandard, Cwd: "/tmp/new"},
+	}
+	// Mirrors registerActor -> syncActorIndex -> UpsertSessionIndex followed by SyncSessionCreated.
+	if err := ds.UpsertSessionIndex(row); err != nil {
+		t.Fatalf("UpsertSessionIndex: %v", err)
+	}
+	if err := ds.SyncSessionCreated(row, nil); err != nil {
+		t.Fatalf("SyncSessionCreated: %v", err)
+	}
+
+	var agentID string
+	if err := ds.db.QueryRow(`SELECT agent_id FROM sessions_index WHERE id = ?`, row.ID).Scan(&agentID); err != nil {
+		t.Fatalf("query agent_id: %v", err)
+	}
+	if agentID != row.ID {
+		t.Fatalf("sessions_index.agent_id=%q, want %q", agentID, row.ID)
+	}
+}
