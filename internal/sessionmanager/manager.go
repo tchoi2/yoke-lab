@@ -122,9 +122,16 @@ type sessionActor struct {
 	mu          sync.Mutex
 	running     bool
 	closing     bool
+	lastActive  time.Time
 	cancelRun   context.CancelFunc
 	lastOutcome engine.TurnOutcome
 	subs        map[chan engine.Event]struct{}
+}
+
+func (a *sessionActor) touch() {
+	a.mu.Lock()
+	a.lastActive = time.Now()
+	a.mu.Unlock()
 }
 
 func (a *sessionActor) stop() {
@@ -337,18 +344,29 @@ func (m *Manager) recoverExistingSessions() error {
 		return err
 	}
 	for _, r := range rows {
+		if r.IsSettled && r.ActiveStatus == "idle" {
+			continue
+		}
 		_, _ = m.ensureActor(r.ID)
 	}
 	return nil
 }
 
 func (m *Manager) ensureActor(id string) (*sessionActor, error) {
-	m.mu.Lock()
-	if a, ok := m.actors[id]; ok {
+	for {
+		m.mu.Lock()
+		a, ok := m.actors[id]
 		m.mu.Unlock()
+		if !ok {
+			break
+		}
+		if a.isClosing() {
+			<-a.doneCh
+			continue
+		}
+		a.touch()
 		return a, nil
 	}
-	m.mu.Unlock()
 
 	dbPath := m.cfg.SessionDBPath(id)
 	if _, err := os.Stat(dbPath); err != nil {
@@ -396,12 +414,13 @@ func (m *Manager) registerActor(meta store.SessionMeta, st *store.SessionStore) 
 	}
 
 	act := &sessionActor{
-		meta:   meta,
-		store:  st,
-		wakeCh: make(chan struct{}, 1),
-		stopCh: make(chan struct{}),
-		doneCh: make(chan struct{}),
-		subs:   make(map[chan engine.Event]struct{}),
+		meta:       meta,
+		store:      st,
+		wakeCh:     make(chan struct{}, 1),
+		stopCh:     make(chan struct{}),
+		doneCh:     make(chan struct{}),
+		lastActive: time.Now(),
+		subs:       make(map[chan engine.Event]struct{}),
 	}
 	eng := engine.New(meta.ID, meta.Cwd, meta.Kind, sessCfg, st, m.prov, m)
 	eng.Hooks = engine.SemaphoreHooks{
@@ -458,6 +477,7 @@ func (m *Manager) Subscribe(sessionID string) (chan engine.Event, func(), error)
 		return nil, nil, fmt.Errorf("%w: %s", ErrSessionArchived, sessionID)
 	}
 	act.subs[ch] = struct{}{}
+	act.lastActive = time.Now()
 	act.mu.Unlock()
 	unsub := func() {
 		act.mu.Lock()
@@ -465,6 +485,7 @@ func (m *Manager) Subscribe(sessionID string) (chan engine.Event, func(), error)
 			delete(act.subs, ch)
 			close(ch)
 		}
+		act.lastActive = time.Now()
 		act.mu.Unlock()
 	}
 	return ch, unsub, nil
@@ -498,6 +519,7 @@ func (m *Manager) runActorLoop(act *sessionActor) {
 				runCtx, cancelRun := context.WithCancel(m.ctx)
 				act.mu.Lock()
 				act.running = true
+				act.lastActive = time.Now()
 				act.cancelRun = cancelRun
 				act.mu.Unlock()
 
@@ -511,6 +533,7 @@ func (m *Manager) runActorLoop(act *sessionActor) {
 
 				act.mu.Lock()
 				act.running = false
+				act.lastActive = time.Now()
 				act.cancelRun = nil
 				act.lastOutcome = outcome
 				act.mu.Unlock()
@@ -867,6 +890,7 @@ func (m *Manager) SubmitTyped(sessionID string, explicitKind store.SubmissionKin
 	if err != nil {
 		return 0, err
 	}
+	act.touch()
 	if act.isClosing() {
 		return 0, fmt.Errorf("%w: %s", ErrSessionArchived, sessionID)
 	}
@@ -1156,11 +1180,15 @@ func (m *Manager) InspectSessionFull(sessionID string, tail int) (FullSessionDet
 	m.mu.Lock()
 	act, ok := m.actors[sessionID]
 	m.mu.Unlock()
-	if ok {
+	if ok && !act.isClosing() {
+		act.touch()
 		st = act.store
 		hasRunner = act.isRunning()
 		row = m.syncActorIndex(act)
 	} else {
+		if ok {
+			<-act.doneCh
+		}
 		opened, oerr := store.OpenSessionStore(m.cfg.SessionDBPath(sessionID))
 		if oerr != nil {
 			return FullSessionDetails{}, oerr
@@ -1324,9 +1352,60 @@ func (m *Manager) schedulerLoop() {
 			return
 		case now := <-ticker.C:
 			m.evalSchedulesOnce(now)
+			_ = m.CloseIdleActors(now)
 			_ = m.RunIdleAutoArchive(now)
 		}
 	}
+}
+
+func (m *Manager) LoadedActorCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.actors)
+}
+
+func (m *Manager) CloseIdleActors(now time.Time) int {
+	idleAfter := m.cfg.IdleCloseAfterDuration()
+	if idleAfter <= 0 {
+		return 0
+	}
+
+	m.mu.Lock()
+	candidates := make([]*sessionActor, 0, len(m.actors))
+	for _, a := range m.actors {
+		candidates = append(candidates, a)
+	}
+	m.mu.Unlock()
+
+	closedCount := 0
+	for _, act := range candidates {
+		act.mu.Lock()
+		if act.running || act.closing || len(act.subs) > 0 || now.Sub(act.lastActive) < idleAfter {
+			act.mu.Unlock()
+			continue
+		}
+		ds := act.store.DeriveState(false)
+		if !ds.IsSettled || act.store.HasPendingFollowUp() {
+			act.mu.Unlock()
+			continue
+		}
+		act.closing = true
+		id := act.meta.ID
+		act.mu.Unlock()
+
+		m.mu.Lock()
+		if cur, ok := m.actors[id]; ok && cur == act {
+			delete(m.actors, id)
+		}
+		m.mu.Unlock()
+
+		act.stop()
+		<-act.doneCh
+		_ = act.store.ReleaseLease(m.holderID)
+		_ = act.store.Close()
+		closedCount++
+	}
+	return closedCount
 }
 
 // RunIdleAutoArchive archives unpinned, settled sessions that have had zero activity for >= cfg.ArchiveAfterDuration().
