@@ -105,6 +105,11 @@ efforts = ["medium", "high"]
 
 Create a new bot template by adding `~/tawl/templates/<my-bot>/.tawl/session.json` alongside `.tawl/SYSTEM.md` and `MEMORY.md` — it immediately appears in **`+ Add bot`** and `tawl bots templates`.
 
+## Development & Configuration
+
+- `just` lists dev commands. `just up` runs an isolated dev server from source, with its state in `./.dev/`. `just check` runs vet and the test suite.
+- [`docs/configuration.md`](docs/configuration.md) lists every config key, environment variable and flag: socket, port, auth, providers, limits.
+
 ## Architecture
 
 See **[DESIGN.md](DESIGN.md)** for the full architecture specification, Mermaid state/sequence diagrams, append-only SQLite invariants, admission control semaphores, and Chief-of-Staff protocol.
