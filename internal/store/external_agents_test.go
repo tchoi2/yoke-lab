@@ -273,8 +273,8 @@ func TestUpdateExternalAgentHeartbeatAndReopenProcess(t *testing.T) {
 	if updated.Process == nil || updated.Process.ID != firstProcID || updated.Process.PID != 1002 || updated.Process.TmuxTarget != "%99" || updated.Process.NativeSessionID != "cc-uuid-1" {
 		t.Fatalf("expected same active process updated in place, got %+v", updated.Process)
 	}
-	if updated.Process.LastSeenAt != t1.Format(time.RFC3339Nano) {
-		t.Fatalf("last_seen_at=%q want %q", updated.Process.LastSeenAt, t1.Format(time.RFC3339Nano))
+	if updated.Process.LastSeenAt != formatStoreTime(t1) {
+		t.Fatalf("last_seen_at=%q want %q", updated.Process.LastSeenAt, formatStoreTime(t1))
 	}
 
 	// Expire the process via sweep, then send an update setting active -> opens a new process row.
@@ -444,12 +444,12 @@ func TestRetireAgentChildPoliciesAndEdgeHistory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RetireAgent(reparent_to_grandparent): %v", err)
 	}
-	if retiredMid.State != AgentStateRetired || retiredMid.RetiredAt != t1.Format(time.RFC3339Nano) {
+	if retiredMid.State != AgentStateRetired || retiredMid.RetiredAt != formatStoreTime(t1) {
 		t.Fatalf("unexpected retired mid: %+v", retiredMid)
 	}
 	midDet, err := s.GetAgentDetail("mid")
-	if err != nil || midDet.Process == nil || midDet.Process.EndedAt != t1.Format(time.RFC3339Nano) {
-		t.Fatalf("expected mid process ended_at=%s, got %+v err=%v", t1.Format(time.RFC3339Nano), midDet.Process, err)
+	if err != nil || midDet.Process == nil || midDet.Process.EndedAt != formatStoreTime(t1) {
+		t.Fatalf("expected mid process ended_at=%s, got %+v err=%v", formatStoreTime(t1), midDet.Process, err)
 	}
 
 	// Verify leaf1 & leaf2 now report to lead AND preserve closed edge to mid + original spawned_by edge!
@@ -463,10 +463,10 @@ func TestRetireAgentChildPoliciesAndEdgeHistory(t *testing.T) {
 			if e.FromAgentID != cid {
 				continue
 			}
-			if e.EdgeType == EdgeReportsTo && e.ToAgentID == "mid" && e.ValidTo == t1.Format(time.RFC3339Nano) {
+			if e.EdgeType == EdgeReportsTo && e.ToAgentID == "mid" && e.ValidTo == formatStoreTime(t1) {
 				sawClosedOld = true
 			}
-			if e.EdgeType == EdgeReportsTo && e.ToAgentID == "lead" && e.ValidTo == "" && e.ValidFrom == t1.Format(time.RFC3339Nano) {
+			if e.EdgeType == EdgeReportsTo && e.ToAgentID == "lead" && e.ValidTo == "" && e.ValidFrom == formatStoreTime(t1) {
 				sawOpenNew = true
 			}
 			if e.EdgeType == EdgeSpawnedBy && e.ToAgentID == "mid" && e.ValidTo == "" {
@@ -505,11 +505,11 @@ func TestRetireAgentChildPoliciesAndEdgeHistory(t *testing.T) {
 		if err != nil {
 			t.Fatalf("GetAgentDetail(%s): %v", id, err)
 		}
-		if det.Agent.State != AgentStateRetired || det.Agent.RetiredAt != t2.Format(time.RFC3339Nano) {
-			t.Fatalf("expected %s retired at %s, got %+v", id, t2.Format(time.RFC3339Nano), det.Agent)
+		if det.Agent.State != AgentStateRetired || det.Agent.RetiredAt != formatStoreTime(t2) {
+			t.Fatalf("expected %s retired at %s, got %+v", id, formatStoreTime(t2), det.Agent)
 		}
-		if det.Process == nil || det.Process.EndedAt != t2.Format(time.RFC3339Nano) {
-			t.Fatalf("expected %s process closed at %s, got %+v", id, t2.Format(time.RFC3339Nano), det.Process)
+		if det.Process == nil || det.Process.EndedAt != formatStoreTime(t2) {
+			t.Fatalf("expected %s process closed at %s, got %+v", id, formatStoreTime(t2), det.Process)
 		}
 	}
 
@@ -598,5 +598,86 @@ func TestExternalAgentEdgeCasesAndConcurrency(t *testing.T) {
 	}
 	if okCnt != 1 || conflictCnt != workers-1 {
 		t.Fatalf("concurrent duplicate register: ok=%d conflict=%d want 1/%d", okCnt, conflictCnt, workers-1)
+	}
+}
+
+func TestReopenCarriesForwardProcessFieldsAndFixedWidthTimestampSorting(t *testing.T) {
+	ds, err := OpenDaemonStore(filepath.Join(t.TempDir(), "daemon.db"))
+	if err != nil {
+		t.Fatalf("OpenDaemonStore: %v", err)
+	}
+	defer ds.Close()
+	var s Store = ds
+
+	// Finding 3: whole-second timestamp followed by sub-second timestamp in the same second.
+	// With variable-width RFC3339Nano, "2026-12-07T20:00:00Z" sorts AFTER "2026-12-07T20:00:00.5Z" in SQL!
+	tWhole := time.Date(2026, 12, 7, 20, 0, 0, 0, time.UTC)
+	tSub := time.Date(2026, 12, 7, 20, 0, 0, 500_000_000, time.UTC)
+
+	det0, err := s.RegisterExternalAgent(RegisterExternalAgentReq{
+		ID:              "remote-reopen",
+		Name:            "Remote Worker",
+		Harness:         "codex",
+		Host:            "remote-gpu-01",
+		PID:             999,
+		TmuxTarget:      "%41",
+		NativeSessionID: "cx-1",
+	}, tWhole)
+	if err != nil {
+		t.Fatalf("RegisterExternalAgent: %v", err)
+	}
+	firstProcID := det0.Process.ID
+
+	// Expire via heartbeat TTL at tSub (same second? no, +10m, then reopen at tWhole2 and check ordering with tSub2).
+	tSweep := tWhole.Add(10 * time.Minute)
+	if swept, err := s.SweepStaleExternalProcesses("local-box", 5*time.Minute, func(int) bool { return false }, tSweep); err != nil || swept != 1 {
+		t.Fatalf("SweepStaleExternalProcesses: swept=%d err=%v", swept, err)
+	}
+
+	// Finding 2: Reopen via PATCH {"state":"active"} WITHOUT resending host/pid/tmux/native_session.
+	active := "active"
+	reopened, err := s.UpdateExternalAgent("remote-reopen", ExternalAgentPatch{State: &active}, tSweep.Add(time.Second))
+	if err != nil {
+		t.Fatalf("UpdateExternalAgent reopen: %v", err)
+	}
+	if reopened.Process == nil || reopened.Process.ID == firstProcID || reopened.Process.EndedAt != "" {
+		t.Fatalf("expected new open process row, got %+v", reopened.Process)
+	}
+	if reopened.Process.Host != "remote-gpu-01" || reopened.Process.PID != 999 || reopened.Process.TmuxTarget != "%41" || reopened.Process.NativeSessionID != "cx-1" {
+		t.Fatalf("expected carried-forward process metadata (host=remote-gpu-01 pid=999 tmux=%%41 native=cx-1), got %+v", reopened.Process)
+	}
+	// Verify remote host identity is still preserved so local sweep does NOT probe local /proc!
+	probed := false
+	sweptAgain, err := s.SweepStaleExternalProcesses("local-box", 5*time.Minute, func(int) bool {
+		probed = true
+		return false
+	}, tSweep.Add(2*time.Second))
+	if err != nil || sweptAgain != 0 || probed {
+		t.Fatalf("reopened remote agent must not be treated as local (swept=%d probed=%v err=%v)", sweptAgain, probed, err)
+	}
+
+	// Verify SQL ORDER BY last_seen_at DESC orders tSub BEFORE tWhole!
+	if _, err := s.RegisterExternalAgent(RegisterExternalAgentReq{ID: "ts-whole", Harness: "codex"}, tWhole); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RegisterExternalAgent(RegisterExternalAgentReq{ID: "ts-sub", Harness: "codex"}, tSub); err != nil {
+		t.Fatal(err)
+	}
+	// Query active external processes ordered by last_seen_at DESC; ts-sub MUST come before ts-whole.
+	views, err := s.ListActiveExternalProcesses()
+	if err != nil {
+		t.Fatalf("ListActiveExternalProcesses: %v", err)
+	}
+	idxWhole, idxSub := -1, -1
+	for i, v := range views {
+		if v.AgentID == "ts-whole" {
+			idxWhole = i
+		}
+		if v.AgentID == "ts-sub" {
+			idxSub = i
+		}
+	}
+	if idxSub < 0 || idxWhole < 0 || idxSub > idxWhole {
+		t.Fatalf("expected ts-sub (%v) to sort BEFORE ts-whole (%v) in SQL ORDER BY DESC; idxSub=%d idxWhole=%d views=%+v", tSub, tWhole, idxSub, idxWhole, views)
 	}
 }

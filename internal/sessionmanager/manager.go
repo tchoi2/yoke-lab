@@ -177,6 +177,12 @@ func (a *sessionActor) isRunning() bool {
 	return a.running
 }
 
+func (a *sessionActor) snapshotMeta() store.SessionMeta {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.meta
+}
+
 type Manager struct {
 	cfg      config.Config
 	daemon   store.Store
@@ -189,6 +195,7 @@ type Manager struct {
 	leafToolSem chan struct{}
 
 	mu        sync.Mutex
+	retireMu  sync.Mutex
 	actors    map[string]*sessionActor
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -355,7 +362,7 @@ func (m *Manager) syncActorIndex(act *sessionActor) store.SessionIndexRow {
 		act.meta = meta
 		act.mu.Unlock()
 	} else {
-		meta = act.meta
+		meta = act.snapshotMeta()
 	}
 	sc, _ := act.store.GetSessionConfig()
 	ds := act.store.DeriveState(act.isRunning())
@@ -596,8 +603,9 @@ func (m *Manager) runActorLoop(act *sessionActor) {
 				_ = m.daemon.UpsertSessionIndex(row)
 				_ = m.daemon.SyncSessionState(row)
 
+				meta := act.snapshotMeta()
 				var activeFoundingTask *store.Task
-				if agt, aerr := m.daemon.GetAgent(act.meta.ID); aerr == nil && agt.FoundingTaskID != "" {
+				if agt, aerr := m.daemon.GetAgent(meta.ID); aerr == nil && agt.FoundingTaskID != "" {
 					if ft, terr := m.daemon.GetTask(agt.FoundingTaskID); terr == nil && (ft.Status == store.TaskStatusQueued || ft.Status == store.TaskStatusRunning) {
 						ft.Status = store.TaskStatusRunning
 						ft.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
@@ -607,7 +615,7 @@ func (m *Manager) runActorLoop(act *sessionActor) {
 				}
 
 				if m.testBeforeRunTurnHook != nil {
-					m.testBeforeRunTurnHook(act.meta.ID)
+					m.testBeforeRunTurnHook(meta.ID)
 				}
 				outcome, err := act.eng.RunRootTurn(runCtx, engine.TurnParams{})
 				wasCanceled := errors.Is(err, context.Canceled) || errors.Is(runCtx.Err(), context.Canceled)
@@ -621,18 +629,19 @@ func (m *Manager) runActorLoop(act *sessionActor) {
 				act.mu.Unlock()
 
 				m.syncActorIndex(act)
+				meta = act.snapshotMeta()
 
 				if activeFoundingTask != nil && !wasCanceled && (outcome.RunID != "" || err != nil) {
 					completedAt := time.Now().UTC().Format(time.RFC3339Nano)
 					evType := "task.completed"
 					activeFoundingTask.Status = store.TaskStatusCompleted
 					activeFoundingTask.Outcome = "completed"
-					activeFoundingTask.Report = FormatBoundedNotice("", act.meta.ID, outcome.FinalText)
+					activeFoundingTask.Report = FormatBoundedNotice("", meta.ID, outcome.FinalText)
 					if err != nil {
 						evType = "task.failed"
 						activeFoundingTask.Status = store.TaskStatusFailed
 						activeFoundingTask.Outcome = "failed"
-						activeFoundingTask.Report = FormatBoundedNotice("", act.meta.ID, fmt.Sprintf("Error: %v\n%s", err, outcome.FinalText))
+						activeFoundingTask.Report = FormatBoundedNotice("", meta.ID, fmt.Sprintf("Error: %v\n%s", err, outcome.FinalText))
 					}
 					activeFoundingTask.UpdatedAt = completedAt
 					activeFoundingTask.CompletedAt = completedAt
@@ -648,18 +657,18 @@ func (m *Manager) runActorLoop(act *sessionActor) {
 					_, _ = act.store.AppendTrajectoryEvent(store.TrajectoryEvent{
 						Layer:       store.LayerLifecycle,
 						Type:        evType,
-						AgentID:     act.meta.ID,
+						AgentID:     meta.ID,
 						TaskID:      activeFoundingTask.ID,
-						SessionID:   act.meta.ID,
+						SessionID:   meta.ID,
 						Harness:     "tawl",
 						Trusted:     true,
 						PayloadJSON: string(donePayload),
 					})
 					_ = m.emitTrackerEvent(tracker.DomainEvent{
 						Type:      evType,
-						AgentID:   act.meta.ID,
+						AgentID:   meta.ID,
 						TaskID:    activeFoundingTask.ID,
-						SessionID: act.meta.ID,
+						SessionID: meta.ID,
 						Outcome:   activeFoundingTask.Outcome,
 						Report:    activeFoundingTask.Report,
 					})
@@ -668,9 +677,9 @@ func (m *Manager) runActorLoop(act *sessionActor) {
 
 				if outcome.InputTokens > 0 || outcome.OutputTokens > 0 {
 					_ = m.daemon.RecordUsage(store.UsageRecord{
-						SessionID:       act.meta.ID,
-						ParentSessionID: act.meta.ParentSessionID,
-						Kind:            act.meta.Kind,
+						SessionID:       meta.ID,
+						ParentSessionID: meta.ParentSessionID,
+						Kind:            meta.Kind,
 						Model:           sc.Model,
 						InputTokens:     outcome.InputTokens,
 						CachedTokens:    outcome.CachedTokens,
@@ -679,8 +688,8 @@ func (m *Manager) runActorLoop(act *sessionActor) {
 					})
 				}
 
-				if act.meta.Kind == store.KindWorker && act.meta.ParentSessionID != "" && outcome.RunID != "" {
-					m.deliverWorkerNotice(act.meta, outcome, err)
+				if meta.Kind == store.KindWorker && meta.ParentSessionID != "" && outcome.RunID != "" {
+					m.deliverWorkerNotice(meta, outcome, err)
 				}
 			}
 		}
@@ -1100,14 +1109,15 @@ func (m *Manager) SubmitTyped(sessionID string, explicitKind store.SubmissionKin
 		}
 
 		row := m.syncActorIndex(act)
-		if act.meta.Kind == store.KindWorker {
+		meta := act.snapshotMeta()
+		if meta.Kind == store.KindWorker {
 			if brief := strings.TrimSpace(content); brief != "" {
-				if agt, aerr := m.daemon.GetAgent(act.meta.ID); aerr == nil && agt.FoundingTaskID == "" {
+				if agt, aerr := m.daemon.GetAgent(meta.ID); aerr == nil && agt.FoundingTaskID == "" {
 					ft := &store.Task{
 						ID:          "tsk_" + uuid.NewString(),
-						AgentID:     act.meta.ID,
-						SessionID:   act.meta.ID,
-						RequesterID: act.meta.ParentSessionID,
+						AgentID:     meta.ID,
+						SessionID:   meta.ID,
+						RequesterID: meta.ParentSessionID,
 						Prompt:      brief,
 						Status:      store.TaskStatusQueued,
 					}
@@ -1337,8 +1347,9 @@ func (m *Manager) ArchiveSession(sessionID string) error {
 		_ = act.store.Close()
 		return err
 	}
-	if act.meta.WorktreePath != "" {
-		pruneCleanWorktree(act.meta.WorktreePath)
+	meta := act.snapshotMeta()
+	if meta.WorktreePath != "" {
+		pruneCleanWorktree(meta.WorktreePath)
 	}
 	_ = act.store.ReleaseLease(m.holderID)
 	_ = act.store.Close()
@@ -1902,6 +1913,19 @@ func (m *Manager) SweepStaleExternalProcesses(now time.Time) (int, error) {
 }
 
 func (m *Manager) RegisterExternalAgent(req store.RegisterExternalAgentReq) (store.AgentDetail, error) {
+	if strings.TrimSpace(req.ParentID) != "" {
+		m.retireMu.Lock()
+		detail, err := m.daemon.RegisterExternalAgent(req, m.now())
+		m.retireMu.Unlock()
+		if err != nil {
+			return store.AgentDetail{}, err
+		}
+		_ = m.emitTrackerEvent(tracker.DomainEvent{
+			Type:    "agent.spawned",
+			AgentID: detail.Agent.ID,
+		})
+		return detail, nil
+	}
 	detail, err := m.daemon.RegisterExternalAgent(req, m.now())
 	if err != nil {
 		return store.AgentDetail{}, err
@@ -1960,13 +1984,96 @@ func (m *Manager) isSessionSettled(sessionID string) bool {
 	return st.DeriveState(false).IsSettled
 }
 
+func collectSubtreeAgents(node *store.AgentTreeNode, out *[]store.Agent) {
+	if node == nil {
+		return
+	}
+	for _, ch := range node.Children {
+		collectSubtreeAgents(ch, out)
+	}
+	*out = append(*out, node.Agent)
+}
+
+// archiveManagedSession archives a managed session's session.db and prunes any clean git worktree.
+// For loaded actors it delegates to ArchiveSession; for lazily-unloaded sessions it updates session.db
+// directly under an exclusive archive lease without registering an actor or overwriting daemon.db.
+func (m *Manager) archiveManagedSession(sessionID string) error {
+	for {
+		m.mu.Lock()
+		act, ok := m.actors[sessionID]
+		m.mu.Unlock()
+		if ok {
+			if act.isClosing() {
+				<-act.closedCh
+				continue
+			}
+			return m.ArchiveSession(sessionID)
+		}
+
+		dbPath := m.cfg.SessionDBPath(sessionID)
+		if _, err := os.Stat(dbPath); err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		st, err := store.OpenSessionStore(dbPath)
+		if err != nil {
+			return err
+		}
+		archiveHolder := m.holderID + ":archive:" + uuid.NewString()
+		if err := st.AcquireLease(archiveHolder, "archive", 30*time.Second); err != nil {
+			_ = st.Close()
+			if errors.Is(err, store.ErrLeaseHeld) {
+				m.mu.Lock()
+				_, loaded := m.actors[sessionID]
+				m.mu.Unlock()
+				if loaded {
+					continue
+				}
+			}
+			return err
+		}
+		meta, err := st.GetMeta()
+		if err != nil {
+			_ = st.ReleaseLease(archiveHolder)
+			_ = st.Close()
+			return err
+		}
+		if meta.Archived {
+			_ = st.ReleaseLease(archiveHolder)
+			_ = st.Close()
+			return nil
+		}
+		if !st.DeriveState(false).IsSettled {
+			_ = st.ReleaseLease(archiveHolder)
+			_ = st.Close()
+			return store.ErrArchiveRequiresSettled
+		}
+		if err := st.SetArchived(true); err != nil {
+			_ = st.ReleaseLease(archiveHolder)
+			_ = st.Close()
+			return err
+		}
+		if meta.WorktreePath != "" {
+			pruneCleanWorktree(meta.WorktreePath)
+		}
+		_ = st.ReleaseLease(archiveHolder)
+		_ = st.Close()
+		return nil
+	}
+}
+
 func (m *Manager) RetireAgent(id string, childPolicy store.RetireChildPolicy) (store.Agent, error) {
 	policy, err := store.ValidateRetireChildPolicy(childPolicy)
 	if err != nil {
 		return store.Agent{}, err
 	}
+
+	m.retireMu.Lock()
 	agt, err := m.daemon.GetAgent(id)
 	if err != nil {
+		m.retireMu.Unlock()
 		return store.Agent{}, err
 	}
 
@@ -1975,10 +2082,12 @@ func (m *Manager) RetireAgent(id string, childPolicy store.RetireChildPolicy) (s
 	case store.RetireRejectIfActive:
 		tree, terr := m.daemon.GetAgentTree(id, 1)
 		if terr != nil {
+			m.retireMu.Unlock()
 			return store.Agent{}, terr
 		}
 		for _, ch := range tree.Children {
 			if ch.Agent.State != store.AgentStateRetired {
+				m.retireMu.Unlock()
 				return store.Agent{}, fmt.Errorf("agent %q has active children: %w", id, store.ErrActiveChildren)
 			}
 		}
@@ -1992,8 +2101,9 @@ func (m *Manager) RetireAgent(id string, childPolicy store.RetireChildPolicy) (s
 		}
 
 	case store.RetireCascade:
-		tree, terr := m.daemon.GetAgentTree(id, 100)
+		tree, terr := m.daemon.GetAgentTree(id, 1000)
 		if terr != nil {
+			m.retireMu.Unlock()
 			return store.Agent{}, terr
 		}
 		collectNonRetiredSubtree(tree, &newlyRetired)
@@ -2003,6 +2113,7 @@ func (m *Manager) RetireAgent(id string, childPolicy store.RetireChildPolicy) (s
 	for _, target := range newlyRetired {
 		if target.Origin != store.AgentOriginExternal && m.hasActiveSessionDB(target.ActiveSessionID) {
 			if !m.isSessionSettled(target.ActiveSessionID) {
+				m.retireMu.Unlock()
 				return store.Agent{}, store.ErrArchiveRequiresSettled
 			}
 		}
@@ -2012,14 +2123,45 @@ func (m *Manager) RetireAgent(id string, childPolicy store.RetireChildPolicy) (s
 	// failing with ErrActiveChildren never leaves any session.db prematurely archived.
 	retired, err := m.daemon.RetireAgent(id, policy, m.now())
 	if err != nil {
+		m.retireMu.Unlock()
 		return store.Agent{}, err
 	}
 
+	// Build the complete set of retired managed sessions to archive (including any managed descendant
+	// in a cascade subtree that may have attached concurrently before daemon.RetireAgent).
+	managedSeen := map[string]bool{}
+	var managedTargets []store.Agent
+	addManaged := func(a store.Agent) {
+		if a.Origin == store.AgentOriginExternal || a.ActiveSessionID == "" || managedSeen[a.ActiveSessionID] {
+			return
+		}
+		managedSeen[a.ActiveSessionID] = true
+		managedTargets = append(managedTargets, a)
+	}
 	for _, target := range newlyRetired {
-		if target.Origin != store.AgentOriginExternal && m.hasActiveSessionDB(target.ActiveSessionID) {
-			_ = m.ArchiveSession(target.ActiveSessionID)
+		addManaged(target)
+	}
+	if policy == store.RetireCascade {
+		if postTree, perr := m.daemon.GetAgentTree(id, 1000); perr == nil {
+			var allPost []store.Agent
+			collectSubtreeAgents(postTree, &allPost)
+			for _, target := range allPost {
+				if target.State == store.AgentStateRetired {
+					addManaged(target)
+				}
+			}
 		}
 	}
+
+	var archiveErr error
+	for _, target := range managedTargets {
+		if m.hasActiveSessionDB(target.ActiveSessionID) {
+			if aerr := m.archiveManagedSession(target.ActiveSessionID); aerr != nil && archiveErr == nil {
+				archiveErr = fmt.Errorf("archive managed session %q: %w", target.ActiveSessionID, aerr)
+			}
+		}
+	}
+	m.retireMu.Unlock()
 
 	for _, target := range newlyRetired {
 		_ = m.emitTrackerEvent(tracker.DomainEvent{
@@ -2027,6 +2169,9 @@ func (m *Manager) RetireAgent(id string, childPolicy store.RetireChildPolicy) (s
 			AgentID:   target.ID,
 			SessionID: target.ActiveSessionID,
 		})
+	}
+	if archiveErr != nil {
+		return store.Agent{}, archiveErr
 	}
 	return retired, nil
 }

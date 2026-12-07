@@ -10,11 +10,13 @@ import (
 	"github.com/google/uuid"
 )
 
+const storeTimeLayout = "2006-01-02T15:04:05.000000000Z"
+
 func formatStoreTime(now time.Time) string {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	return now.UTC().Format(time.RFC3339Nano)
+	return now.UTC().Format(storeTimeLayout)
 }
 
 func validateExternalAgentState(raw string) (AgentState, error) {
@@ -322,6 +324,15 @@ func (d *DaemonStore) UpdateExternalAgent(id string, patch ExternalAgentPatch, n
 			newProcID := "proc_" + uuid.NewString()
 			var host, tmuxTarget, nativeID string
 			var pid int
+			prevErr := tx.QueryRow(`
+				SELECT host, pid, tmux_target, native_session_id
+				FROM processes
+				WHERE agent_id = ?
+				ORDER BY started_at DESC, id DESC
+				LIMIT 1`, id).Scan(&host, &pid, &tmuxTarget, &nativeID)
+			if prevErr != nil && !errors.Is(prevErr, sql.ErrNoRows) {
+				return AgentDetail{}, prevErr
+			}
 			if patch.Host != nil {
 				host = strings.TrimSpace(*patch.Host)
 			}
@@ -366,7 +377,7 @@ func (d *DaemonStore) SweepStaleExternalProcesses(localHost string, heartbeatTTL
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	nowStr := now.UTC().Format(time.RFC3339Nano)
+	nowStr := formatStoreTime(now)
 	localHost = strings.TrimSpace(localHost)
 
 	rows, err := d.db.Query(`

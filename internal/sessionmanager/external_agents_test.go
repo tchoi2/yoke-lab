@@ -234,3 +234,104 @@ func TestRetireCascadeRejectsUnsettledManagedDescendantAtomically(t *testing.T) 
 	// Clean up running turn before mgr.Close().
 	_ = mgr.CancelRun("worker-busy")
 }
+
+func TestRetireAgentArchivesLazilyUnloadedManagedSessionDB(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("TAWL_HOME", tmp)
+
+	cfg := config.Default()
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.IdleCloseAfter = "1ms"
+
+	ds, err := store.OpenDaemonStore(cfg.DaemonDBPath())
+	if err != nil {
+		t.Fatalf("OpenDaemonStore: %v", err)
+	}
+	defer ds.Close()
+
+	mgr, err := New(cfg, ds, &mockProvider{})
+	if err != nil {
+		t.Fatalf("Manager.New: %v", err)
+	}
+	defer mgr.Close()
+
+	// Create a managed session, then lazily unload it via CloseIdleActors.
+	if _, err := mgr.CreateSession(CreateSessionReq{
+		ID:    "lazy-managed",
+		Title: "Lazy Managed",
+		Kind:  store.KindStandard,
+		Cwd:   tmp,
+	}, false); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	if closed := mgr.CloseIdleActors(time.Now().Add(time.Hour)); closed != 1 {
+		t.Fatalf("expected CloseIdleActors to unload 1 actor, got %d", closed)
+	}
+	if got := mgr.LoadedActorCount(); got != 0 {
+		t.Fatalf("expected 0 loaded actors after CloseIdleActors, got %d", got)
+	}
+
+	// Retire the lazily-unloaded managed agent.
+	retired, err := mgr.RetireAgent("lazy-managed", store.RetireRejectIfActive)
+	if err != nil {
+		t.Fatalf("RetireAgent(lazy-managed): %v", err)
+	}
+	if retired.State != store.AgentStateRetired || retired.RetiredAt == "" {
+		t.Fatalf("expected retired agent with retired_at, got %+v", retired)
+	}
+
+	// Verify no actor was resurrected/loaded just to archive it, and retired_at was not clobbered.
+	if got := mgr.LoadedActorCount(); got != 0 {
+		t.Fatalf("expected 0 loaded actors after retiring unloaded session, got %d", got)
+	}
+	agtAfter, err := ds.GetAgent("lazy-managed")
+	if err != nil || agtAfter.RetiredAt != retired.RetiredAt {
+		t.Fatalf("retired_at changed after RetireAgent: returned=%q stored=%q err=%v", retired.RetiredAt, agtAfter.RetiredAt, err)
+	}
+
+	// Verify session.db itself has meta.Archived == true!
+	st, err := store.OpenSessionStore(cfg.SessionDBPath("lazy-managed"))
+	if err != nil {
+		t.Fatalf("OpenSessionStore: %v", err)
+	}
+	meta, err := st.GetMeta()
+	_ = st.Close()
+	if err != nil {
+		t.Fatalf("GetMeta: %v", err)
+	}
+	if !meta.Archived {
+		t.Fatalf("expected session.db meta.Archived == true after RetireAgent on lazily-unloaded session, got false")
+	}
+
+	// Subsequent Submit must fail with ErrSessionArchived and not resurrect the session.
+	if _, err := mgr.Submit("lazy-managed", store.DeliveryFollowUp, "test", "hi", nil); !errors.Is(err, ErrSessionArchived) {
+		t.Fatalf("expected ErrSessionArchived on Submit after retire, got %v", err)
+	}
+
+	// Verify RetireAgent does NOT swallow archive errors (e.g. another holder holds the session.db lease).
+	if _, err := mgr.CreateSession(CreateSessionReq{
+		ID:    "leased-managed",
+		Title: "Leased Managed",
+		Kind:  store.KindStandard,
+		Cwd:   tmp,
+	}, false); err != nil {
+		t.Fatalf("CreateSession(leased): %v", err)
+	}
+	if closed := mgr.CloseIdleActors(time.Now().Add(time.Hour)); closed != 1 {
+		t.Fatalf("expected CloseIdleActors to unload leased-managed, got %d", closed)
+	}
+	stHeld, err := store.OpenSessionStore(cfg.SessionDBPath("leased-managed"))
+	if err != nil {
+		t.Fatalf("OpenSessionStore(leased): %v", err)
+	}
+	if err := stHeld.AcquireLease("other-holder", "cli", 30*time.Second); err != nil {
+		_ = stHeld.Close()
+		t.Fatalf("AcquireLease: %v", err)
+	}
+	_, retireErr := mgr.RetireAgent("leased-managed", store.RetireRejectIfActive)
+	_ = stHeld.ReleaseLease("other-holder")
+	_ = stHeld.Close()
+	if !errors.Is(retireErr, store.ErrLeaseHeld) {
+		t.Fatalf("expected RetireAgent to propagate ErrLeaseHeld instead of swallowing archive error, got %v", retireErr)
+	}
+}
