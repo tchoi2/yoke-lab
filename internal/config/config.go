@@ -53,6 +53,7 @@ type Config struct {
 	DataDir    string `toml:"data_dir"`
 	SocketPath string `toml:"socket_path"`
 	ListenAddr string `toml:"listen_addr"`
+	SpecsDir   string `toml:"specs_dir"`
 
 	// Remote control plane
 	Server        string         `toml:"-"`
@@ -348,6 +349,9 @@ func Load(path string) (Config, error) {
 	}
 	if v := os.Getenv("TAWL_HOME"); v != "" {
 		cfg.DataDir = v
+	}
+	if v := os.Getenv("TAWL_SPECS_DIR"); v != "" {
+		cfg.SpecsDir = v
 	}
 	if v := os.Getenv("TAWL_MODEL"); v != "" {
 		cfg.Model = v

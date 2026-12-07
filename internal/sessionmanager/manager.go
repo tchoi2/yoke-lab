@@ -20,6 +20,7 @@ import (
 	"github.com/tchoi2/tawl/internal/config"
 	"github.com/tchoi2/tawl/internal/engine"
 	"github.com/tchoi2/tawl/internal/provider"
+	"github.com/tchoi2/tawl/internal/spec"
 	"github.com/tchoi2/tawl/internal/store"
 	"github.com/tchoi2/tawl/internal/templates"
 	"github.com/tchoi2/tawl/internal/tracker"
@@ -185,10 +186,12 @@ func (a *sessionActor) snapshotMeta() store.SessionMeta {
 
 type Manager struct {
 	cfg      config.Config
-	daemon   store.Store
-	prov     provider.Provider
-	tracker  tracker.TrackerLink
-	holderID string
+	daemon      store.Store
+	prov        provider.Provider
+	tracker     tracker.TrackerLink
+	specIndex   *spec.Index
+	descriptors *spec.DescriptorCatalog
+	holderID    string
 
 	modelSem    chan struct{}
 	apiShareSem chan struct{}
@@ -232,6 +235,10 @@ func New(cfg config.Config, daemon store.Store, prov provider.Provider) (*Manage
 	if err := os.MkdirAll(cfg.SessionsDir(), 0o700); err != nil {
 		return nil, err
 	}
+	specIdx, err := spec.NewIndex(cfg.SpecsDir)
+	if err != nil {
+		return nil, err
+	}
 	host, _ := os.Hostname()
 	ctx, cancel := context.WithCancel(context.Background())
 	m := &Manager{
@@ -239,6 +246,8 @@ func New(cfg config.Config, daemon store.Store, prov provider.Provider) (*Manage
 		daemon:      daemon,
 		prov:        prov,
 		tracker:     tracker.Noop{},
+		specIndex:   specIdx,
+		descriptors: spec.DefaultDescriptorCatalog(),
 		holderID:    "mgr_" + uuid.NewString(),
 		modelSem:    make(chan struct{}, cfg.ModelLimit),
 		apiShareSem: make(chan struct{}, cfg.APIModelShare),
@@ -2201,8 +2210,84 @@ func (m *Manager) ListTasks(f store.TaskFilter) ([]store.Task, error) {
 }
 
 func (m *Manager) ResolveRef(ref string) (store.ResolvedRef, error) {
+	trimmed := strings.TrimSpace(ref)
+	if strings.HasPrefix(trimmed, "spec:") {
+		if err := m.specIndex.Reload(); err != nil {
+			return store.ResolvedRef{}, err
+		}
+		idxSpec, err := m.specIndex.Resolve(trimmed, false)
+		if err != nil {
+			if errors.Is(err, spec.ErrNotFound) {
+				return store.ResolvedRef{}, fmt.Errorf("spec %q: %w", trimmed, store.ErrNotFound)
+			}
+			return store.ResolvedRef{}, err
+		}
+		return store.ResolvedRef{
+			Ref:       trimmed,
+			Kind:      "spec",
+			ID:        idxSpec.Name + "@" + idxSpec.Hash,
+			Canonical: idxSpec.Ref,
+			Spec: &store.SpecSummary{
+				Ref:          idxSpec.Ref,
+				Name:         idxSpec.Name,
+				Hash:         idxSpec.Hash,
+				Description:  idxSpec.Spec.Metadata.Description,
+				Dirty:        idxSpec.Dirty,
+				Harnesses:    append([]string(nil), idxSpec.Spec.Execution.Harnesses...),
+				MinIsolation: idxSpec.Spec.Execution.MinIsolation,
+				MaySpawn:     idxSpec.Spec.Execution.MaySpawn,
+			},
+		}, nil
+	}
 	_, _ = m.SweepStaleExternalProcesses(m.now())
 	return m.daemon.ResolveRef(ref)
+}
+
+func (m *Manager) DescriptorCatalog() *spec.DescriptorCatalog {
+	return m.descriptors
+}
+
+func (m *Manager) ListSpecs() ([]spec.IndexedSpec, error) {
+	if err := m.specIndex.Reload(); err != nil {
+		return nil, err
+	}
+	return m.specIndex.List(), nil
+}
+
+func (m *Manager) GetSpec(ref string) (spec.IndexedSpec, error) {
+	if err := m.specIndex.Reload(); err != nil {
+		return spec.IndexedSpec{}, err
+	}
+	return m.specIndex.Resolve(ref, false)
+}
+
+func (m *Manager) CompileSpec(req spec.CompileRequest) (spec.CompiledPolicy, error) {
+	if strings.TrimSpace(req.SpecRef) == "" {
+		return spec.CompiledPolicy{}, fmt.Errorf("spec_ref is required: %w", spec.ErrInvalidSpec)
+	}
+	if strings.TrimSpace(req.Harness) == "" {
+		return spec.CompiledPolicy{}, fmt.Errorf("harness is required: %w", spec.ErrInvalidSpec)
+	}
+	if err := m.specIndex.Reload(); err != nil {
+		return spec.CompiledPolicy{}, err
+	}
+	sp, err := m.specIndex.Resolve(req.SpecRef, req.Remote)
+	if err != nil {
+		return spec.CompiledPolicy{}, err
+	}
+	desc, ok := m.descriptors.Get(req.Harness)
+	if !ok {
+		return spec.CompiledPolicy{}, fmt.Errorf("harness %q: %w", req.Harness, spec.ErrUnknownHarness)
+	}
+	return spec.Compile(sp, desc, req.Overrides, spec.CompileOptions{
+		RemotePlacement: req.Remote,
+		AgentIdle:       req.AgentIdle,
+		StrictSecurity:  req.StrictSecurity,
+		AllowAdvisory:   req.AllowAdvisory,
+		AgentID:         req.AgentID,
+		SessionID:       req.SessionID,
+		Now:             m.now(),
+	})
 }
 
 func (m *Manager) AddAgentTag(agentID, tagName, contextMD string) error {
