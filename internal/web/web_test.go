@@ -248,3 +248,96 @@ func TestListenWarning(t *testing.T) {
 		t.Fatal("no warning expected for loopback listen")
 	}
 }
+
+func TestExternalAgentEndpointsRequireAuthOnNonLoopback(t *testing.T) {
+	newWebHandler := func(t *testing.T, authToken string) http.Handler {
+		t.Helper()
+		tmp := t.TempDir()
+		t.Setenv("TAWL_HOME", tmp)
+
+		cfg := config.Default()
+		cfg.DataDir = filepath.Join(tmp, "data")
+		cfg.ListenAddr = "0.0.0.0:7070"
+		cfg.AuthToken = authToken
+
+		ds, err := store.OpenDaemonStore(cfg.DaemonDBPath())
+		if err != nil {
+			t.Fatalf("OpenDaemonStore: %v", err)
+		}
+		t.Cleanup(func() { _ = ds.Close() })
+
+		mgr, err := sessionmanager.New(cfg, ds, noopProv{})
+		if err != nil {
+			t.Fatalf("Manager.New: %v", err)
+		}
+		t.Cleanup(mgr.Close)
+
+		apiSrv := api.NewServer(mgr, "")
+		webSrv, err := NewServer(cfg, mgr, apiSrv)
+		if err != nil {
+			t.Fatalf("web.NewServer: %v", err)
+		}
+		return webSrv.Handler()
+	}
+
+	doNonLoopback := func(h http.Handler, method, path, body, bearer string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "http://127.0.0.1:7070"+path, strings.NewReader(body))
+		req.RemoteAddr = "10.1.2.3:5555"
+		req.Header.Set("Content-Type", "application/json")
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Without auth_token configured, every non-loopback mutating call MUST fail closed with 403 Forbidden.
+	hNoTok := newWebHandler(t, "")
+	for _, tc := range []struct {
+		method, path, body string
+	}{
+		{http.MethodPost, "/v1/agents", `{"id":"ext-1","harness":"codex"}`},
+		{http.MethodPatch, "/v1/agents/ext-1", `{"state":"idle"}`},
+		{http.MethodPost, "/v1/agents/ext-1/retire", `{"child_policy":"reject_if_active"}`},
+	} {
+		rec := doNonLoopback(hNoTok, tc.method, tc.path, tc.body, "")
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("no-token non-loopback %s %s: status=%d want 403 (body=%s)", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 2. With auth_token configured, unauthenticated and wrong-token requests are rejected, while Bearer token succeeds.
+	const secret = "s3cret-remote-token"
+	hTok := newWebHandler(t, secret)
+	for _, tc := range []struct {
+		method, path, body string
+	}{
+		{http.MethodPost, "/v1/agents", `{"id":"ext-1","harness":"codex"}`},
+		{http.MethodPatch, "/v1/agents/ext-1", `{"state":"idle"}`},
+		{http.MethodPost, "/v1/agents/ext-1/retire", `{"child_policy":"reject_if_active"}`},
+	} {
+		recUnauth := doNonLoopback(hTok, tc.method, tc.path, tc.body, "")
+		if recUnauth.Code != http.StatusUnauthorized && recUnauth.Code != http.StatusForbidden {
+			t.Fatalf("unauthenticated non-loopback %s %s: status=%d want 401/403", tc.method, tc.path, recUnauth.Code)
+		}
+		recWrong := doNonLoopback(hTok, tc.method, tc.path, tc.body, "wrong-token")
+		if recWrong.Code != http.StatusUnauthorized && recWrong.Code != http.StatusForbidden {
+			t.Fatalf("wrong-token non-loopback %s %s: status=%d want 401/403", tc.method, tc.path, recWrong.Code)
+		}
+	}
+
+	// Valid Bearer token succeeds across POST /v1/agents -> PATCH /v1/agents/{id} -> POST /v1/agents/{id}/retire.
+	recCreate := doNonLoopback(hTok, http.MethodPost, "/v1/agents", `{"id":"ext-auth-1","harness":"codex"}`, secret)
+	if recCreate.Code != http.StatusCreated {
+		t.Fatalf("Bearer POST /v1/agents: status=%d want 201 (body=%s)", recCreate.Code, recCreate.Body.String())
+	}
+	recPatch := doNonLoopback(hTok, http.MethodPatch, "/v1/agents/ext-auth-1", `{"state":"idle"}`, secret)
+	if recPatch.Code != http.StatusOK {
+		t.Fatalf("Bearer PATCH /v1/agents/ext-auth-1: status=%d want 200 (body=%s)", recPatch.Code, recPatch.Body.String())
+	}
+	recRetire := doNonLoopback(hTok, http.MethodPost, "/v1/agents/ext-auth-1/retire", `{"child_policy":"reject_if_active"}`, secret)
+	if recRetire.Code != http.StatusOK {
+		t.Fatalf("Bearer POST /v1/agents/ext-auth-1/retire: status=%d want 200 (body=%s)", recRetire.Code, recRetire.Body.String())
+	}
+}
