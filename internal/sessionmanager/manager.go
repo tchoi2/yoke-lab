@@ -926,7 +926,7 @@ func (m *Manager) CreateSession(req CreateSessionReq, fromAgentAPI bool) (store.
 			brief = meta.Title
 		}
 		foundingTask = &store.Task{
-			ID:          "tsk_" + strings.ReplaceAll(uuid.NewString()[:8], "-", ""),
+			ID:          "tsk_" + uuid.NewString(),
 			AgentID:     meta.ID,
 			SessionID:   meta.ID,
 			RequesterID: meta.ParentSessionID,

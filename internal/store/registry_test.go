@@ -322,3 +322,62 @@ func TestSessionsIndexAgentIDPopulatedAfterUpsertAndSyncCreated(t *testing.T) {
 		t.Fatalf("sessions_index.agent_id=%q, want %q", agentID, row.ID)
 	}
 }
+
+func TestTaskAndLinkIDsFullUUIDAndUpsertScopedByAgent(t *testing.T) {
+	ds, err := OpenDaemonStore(filepath.Join(t.TempDir(), "daemon.db"))
+	if err != nil {
+		t.Fatalf("OpenDaemonStore: %v", err)
+	}
+	defer ds.Close()
+
+	for _, id := range []string{"agt-a", "agt-b"} {
+		if err := ds.SyncSessionCreated(SessionIndexRow{
+			SessionMeta: SessionMeta{ID: id, Title: id, Kind: KindWorker, Cwd: "/tmp/" + id},
+		}, nil); err != nil {
+			t.Fatalf("SyncSessionCreated(%s): %v", id, err)
+		}
+	}
+
+	// Generated task & link IDs must use full UUIDs (36 chars after prefix), not 8-char prefixes.
+	ft := &Task{AgentID: "agt-a", Prompt: "work", Status: TaskStatusQueued}
+	if err := ds.SyncSessionCreated(SessionIndexRow{
+		SessionMeta: SessionMeta{ID: "agt-a", Title: "agt-a", Kind: KindWorker, Cwd: "/tmp/agt-a"},
+	}, ft); err != nil {
+		t.Fatalf("SyncSessionCreated with founding task: %v", err)
+	}
+	if len(ft.ID) < len("tsk_")+36 {
+		t.Fatalf("generated task ID %q too short (expected full UUID)", ft.ID)
+	}
+
+	lnk, err := ds.AddExternalLink(ExternalLink{
+		AgentID:    "agt-a",
+		Provider:   "github",
+		EntityType: "issue",
+		ExternalID: "org/repo#1",
+	})
+	if err != nil {
+		t.Fatalf("AddExternalLink: %v", err)
+	}
+	if len(lnk.ID) < len("lnk_")+36 {
+		t.Fatalf("generated link ID %q too short (expected full UUID)", lnk.ID)
+	}
+
+	// Upserting with the same task ID for a DIFFERENT agent must NOT overwrite agt-a's task.
+	if err := ds.UpsertTask(Task{
+		ID:      ft.ID,
+		AgentID: "agt-b",
+		Status:  TaskStatusFailed,
+		Outcome: "hijacked",
+		Report:  "should not overwrite",
+	}); err == nil {
+		t.Fatalf("expected error when upserting another agent's task ID %q", ft.ID)
+	}
+
+	got, err := ds.GetTask(ft.ID)
+	if err != nil {
+		t.Fatalf("GetTask: %v", err)
+	}
+	if got.AgentID != "agt-a" || got.Status != TaskStatusQueued || got.Outcome != "" {
+		t.Fatalf("agt-a task was clobbered by agt-b upsert: %+v", got)
+	}
+}

@@ -327,7 +327,7 @@ func ensureParentEdgesTx(tx *sql.Tx, childID, parentID, validFrom string) error 
 
 func upsertTaskTx(tx *sql.Tx, t Task) error {
 	if t.ID == "" {
-		t.ID = "tsk_" + strings.ReplaceAll(uuid.NewString()[:8], "-", "")
+		t.ID = "tsk_" + uuid.NewString()
 	}
 	now := nowUTC()
 	if t.CreatedAt == "" {
@@ -339,7 +339,7 @@ func upsertTaskTx(tx *sql.Tx, t Task) error {
 	if t.Status == "" {
 		t.Status = TaskStatusQueued
 	}
-	_, err := tx.Exec(`
+	res, err := tx.Exec(`
 		INSERT INTO tasks (
 			id, agent_id, session_id, requester_id, external_link_id, idempotency_key,
 			prompt, status, outcome, report, created_at, updated_at, completed_at
@@ -350,11 +350,18 @@ func upsertTaskTx(tx *sql.Tx, t Task) error {
 			outcome = excluded.outcome,
 			report = excluded.report,
 			updated_at = excluded.updated_at,
-			completed_at = excluded.completed_at`,
+			completed_at = excluded.completed_at
+		WHERE tasks.agent_id = excluded.agent_id`,
 		t.ID, t.AgentID, t.SessionID, t.RequesterID, nullStringPtr(t.ExternalLinkID), t.IdempotencyKey,
 		t.Prompt, string(t.Status), t.Outcome, t.Report, t.CreatedAt, t.UpdatedAt, t.CompletedAt,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	if n, rerr := res.RowsAffected(); rerr == nil && n == 0 {
+		return fmt.Errorf("task %q belongs to another agent", t.ID)
+	}
+	return nil
 }
 
 // SyncSessionCreated upserts sessions_index + agents + workspace records + parent edges,
@@ -379,7 +386,7 @@ func (d *DaemonStore) SyncSessionCreated(row SessionIndexRow, foundingTask *Task
 	foundingID := ""
 	if foundingTask != nil {
 		if foundingTask.ID == "" {
-			foundingTask.ID = "tsk_" + strings.ReplaceAll(uuid.NewString()[:8], "-", "")
+			foundingTask.ID = "tsk_" + uuid.NewString()
 		}
 		foundingID = foundingTask.ID
 	}
@@ -846,7 +853,7 @@ func (d *DaemonStore) AddExternalLink(l ExternalLink) (ExternalLink, error) {
 		}
 	}
 	if l.ID == "" {
-		l.ID = "lnk_" + strings.ReplaceAll(uuid.NewString()[:8], "-", "")
+		l.ID = "lnk_" + uuid.NewString()
 	}
 	if l.CreatedAt == "" {
 		l.CreatedAt = nowUTC()
