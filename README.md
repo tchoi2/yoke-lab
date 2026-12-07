@@ -56,7 +56,7 @@ tawl bots templates                                                       # List
 tawl bots create --id ops-cos --dir ~/tawl/bots/ops-cos --template chief-of-staff # Copy template to dir, git init + commit, send first_message
 
 # Sessions & Orchestration
-tawl sessions ls [--all]                                    # List active (or archived) sessions
+tawl sessions ls [--all] [--format table|json|jump] [--headless] # List sessions (or jump feed; --headless includes headless external sessions)
 tawl create --title "Auth refactor" --worktree              # Ad-hoc / isolated git-worktree session (900k compact)
 tawl sessions send <id> "Use stdlib net/http" --steer       # Delivery modes: --follow-up (default) | --steer | --message (park)
 tawl sessions inspect <id> --tail 10                        # Inspect state, limits, inbox & recent messages

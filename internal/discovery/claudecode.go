@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -19,21 +20,35 @@ type ExternalSession struct {
 	Name       string    `json:"name"`
 	Cwd        string    `json:"cwd"`
 	Status     string    `json:"status"`
+	WaitingFor string    `json:"waiting_for,omitempty"`
 	Kind       string    `json:"kind"`
+	Entrypoint string    `json:"entrypoint,omitempty"`
+	Headless   bool      `json:"headless,omitempty"`
 	TmuxTarget string    `json:"tmux_target"`
 	UpdatedAt  time.Time `json:"updated_at"`
 }
 
 type ccSessionFile struct {
-	PID       int    `json:"pid"`
-	SessionID string `json:"sessionId"`
-	Cwd       string `json:"cwd"`
-	Kind      string `json:"kind"`
-	Tmux      string `json:"tmux"`
-	Name      string `json:"name"`
-	Status    string `json:"status"`
-	StartedAt int64  `json:"startedAt"`
-	UpdatedAt int64  `json:"updatedAt"`
+	PID        int    `json:"pid"`
+	SessionID  string `json:"sessionId"`
+	Cwd        string `json:"cwd"`
+	Kind       string `json:"kind"`
+	Entrypoint string `json:"entrypoint"`
+	Tmux       string `json:"tmux"`
+	Name       string `json:"name"`
+	Status     string `json:"status"`
+	WaitingFor string `json:"waitingFor"`
+	StartedAt  int64  `json:"startedAt"`
+	UpdatedAt  int64  `json:"updatedAt"`
+}
+
+func isHeadless(entrypoint, kind string) bool {
+	ep := strings.ToLower(strings.TrimSpace(entrypoint))
+	if ep == "sdk-cli" || strings.HasPrefix(ep, "sdk-") {
+		return true
+	}
+	k := strings.ToLower(strings.TrimSpace(kind))
+	return k != "" && k != "interactive"
 }
 
 func procAlive(pid int) bool {
@@ -83,7 +98,10 @@ func DiscoverClaudeCode(home string, alive func(pid int) bool) ([]ExternalSessio
 			Name:       f.Name,
 			Cwd:        f.Cwd,
 			Status:     f.Status,
+			WaitingFor: f.WaitingFor,
 			Kind:       f.Kind,
+			Entrypoint: f.Entrypoint,
+			Headless:   isHeadless(f.Entrypoint, f.Kind),
 			TmuxTarget: f.Tmux,
 			UpdatedAt:  updatedAt,
 		})

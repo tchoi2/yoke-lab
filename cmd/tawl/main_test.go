@@ -9,6 +9,7 @@ import (
 
 	"github.com/tchoi2/tawl/internal/api"
 	"github.com/tchoi2/tawl/internal/config"
+	"github.com/tchoi2/tawl/internal/discovery"
 	"github.com/tchoi2/tawl/internal/store"
 )
 
@@ -94,5 +95,38 @@ func TestWriteInspectTextFailedRuns(t *testing.T) {
 	idxB := strings.Index(out, "run_b: gemini HTTP 403: RBAC: access denied")
 	if idxA < 0 || idxB < 0 || idxA > idxB {
 		t.Fatalf("expected sorted failed runs in output, got:\n%s", out)
+	}
+}
+
+func TestWriteSessionsTableHeadless(t *testing.T) {
+	rows := []store.SessionIndexRow{
+		{ID: "s1", Kind: store.KindStandard, ActiveStatus: "idle", Title: "feature-x"},
+	}
+	ext := []discovery.ExternalSession{
+		{Harness: "claude-code", ID: "c-int", Name: "interactive-1", Status: "idle", Entrypoint: "cli", Headless: false, TmuxTarget: "myrepo:@1.%2"},
+		{Harness: "claude-code", ID: "c-sdk", Name: "worker-1", Status: "idle", Entrypoint: "sdk-cli", Headless: true, TmuxTarget: "myrepo:@1.%9"},
+	}
+
+	var buf bytes.Buffer
+	writeSessionsTable(&buf, "devbox", rows, ext, false)
+	out := buf.String()
+	if strings.Contains(out, "c-sdk") || strings.Contains(out, "headless") {
+		t.Fatalf("did not expect headless rows when includeHeadless=false:\n%s", out)
+	}
+	if !strings.Contains(out, "feature-x") {
+		t.Fatalf("expected tawl session row:\n%s", out)
+	}
+
+	buf.Reset()
+	writeSessionsTable(&buf, "devbox", rows, ext, true)
+	out = buf.String()
+	if !strings.Contains(out, "cc:devbox:c-sdk") || !strings.Contains(out, "headless") || !strings.Contains(out, "worker-1") {
+		t.Fatalf("expected headless row with cc target and headless status:\n%s", out)
+	}
+	if strings.Contains(out, "myrepo:@1.%9") || strings.Contains(out, "%9") {
+		t.Fatalf("headless row must not render inherited tmux target:\n%s", out)
+	}
+	if strings.Contains(out, "interactive-1") {
+		t.Fatalf("did not expect non-headless external session in table format:\n%s", out)
 	}
 }

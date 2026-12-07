@@ -78,18 +78,60 @@ func tmuxJumpTarget(raw string) string {
 	return "tmux:" + raw
 }
 
-func FromExternal(host string, rows []discovery.ExternalSession) []Line {
+// Options tunes external session filtering in FromExternal and Collect.
+type Options struct {
+	IncludeHeadless bool
+}
+
+func resolveOptions(opts []Options) Options {
+	var o Options
+	for _, opt := range opts {
+		if opt.IncludeHeadless {
+			o.IncludeHeadless = true
+		}
+	}
+	return o
+}
+
+func externalStatus(e discovery.ExternalSession) string {
+	if e.Headless {
+		return "headless"
+	}
+	if e.Status == "waiting" {
+		if wf := strings.TrimSpace(e.WaitingFor); wf != "" {
+			return "waiting:" + wf
+		}
+	}
+	return e.Status
+}
+
+func FromExternal(host string, rows []discovery.ExternalSession, opts ...Options) []Line {
+	cfg := resolveOptions(opts)
 	out := make([]Line, 0, len(rows))
 	for _, e := range rows {
+		if e.Headless && !cfg.IncludeHeadless {
+			continue
+		}
 		label := e.Name
 		if label == "" {
-			label = filepath.Base(e.Cwd)
+			if e.Cwd != "" {
+				label = filepath.Base(e.Cwd)
+			} else {
+				label = e.ID
+			}
 		}
 		target := "cc:" + host + ":" + e.ID
-		if e.TmuxTarget != "" {
+		if !e.Headless && e.TmuxTarget != "" {
 			target = tmuxJumpTarget(e.TmuxTarget)
 		}
-		out = append(out, Line{Badge: BadgeClaudeCode, Label: label, Target: target, Status: e.Status, Host: host, UpdatedAt: e.UpdatedAt})
+		out = append(out, Line{
+			Badge:     BadgeClaudeCode,
+			Label:     label,
+			Target:    target,
+			Status:    externalStatus(e),
+			Host:      host,
+			UpdatedAt: e.UpdatedAt,
+		})
 	}
 	return out
 }
@@ -99,7 +141,8 @@ type Source struct {
 	Client *api.Client
 }
 
-func Collect(ctx context.Context, sources []Source, timeout time.Duration) ([]Line, map[string]error) {
+func Collect(ctx context.Context, sources []Source, timeout time.Duration, opts ...Options) ([]Line, map[string]error) {
+	cfg := resolveOptions(opts)
 	var (
 		mu    sync.Mutex
 		wg    sync.WaitGroup
@@ -121,7 +164,7 @@ func Collect(ctx context.Context, sources []Source, timeout time.Duration) ([]Li
 			}
 			got := FromTawl(src.Host, rows)
 			if ext, err := src.Client.ListExternalSessions(cctx); err == nil {
-				got = append(got, FromExternal(src.Host, ext)...)
+				got = append(got, FromExternal(src.Host, ext, cfg)...)
 			} else {
 				mu.Lock()
 				errs[src.Host] = err

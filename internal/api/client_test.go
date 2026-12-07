@@ -80,8 +80,12 @@ func TestListExternalSessionsEndpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	pid := os.Getpid()
-	body := fmt.Sprintf(`{"pid":%d,"sessionId":"cc-live-1","cwd":"/work/repo","kind":"interactive","tmux":"⑂ repo main:@1.%%2","name":"my-cc","status":"idle","updatedAt":1796450686961}`, pid)
+	body := fmt.Sprintf(`{"pid":%d,"sessionId":"cc-live-1","cwd":"/work/myrepo","kind":"interactive","entrypoint":"cli","tmux":"myrepo:@1.%%2","name":"my-cc","status":"waiting","waitingFor":"permission prompt","updatedAt":1796450686961}`, pid)
 	if err := os.WriteFile(filepath.Join(sessDir, fmt.Sprintf("%d.json", pid)), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sdkBody := fmt.Sprintf(`{"pid":%d,"sessionId":"cc-sdk-1","cwd":"/work/myrepo","kind":"interactive","entrypoint":"sdk-cli","tmux":"myrepo:@1.%%9","name":"worker-1","status":"idle","updatedAt":1796450686960}`, pid)
+	if err := os.WriteFile(filepath.Join(sessDir, fmt.Sprintf("%d-sdk.json", pid)), []byte(sdkBody), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -104,12 +108,42 @@ func TestListExternalSessionsEndpoint(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
+	// Verify raw JSON omitempty behavior directly on GET /v1/external-sessions.
+	resp, err := http.Get(ts.URL + "/v1/external-sessions")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var raw []map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) != 2 {
+		t.Fatalf("expected 2 raw external sessions, got %d: %+v", len(raw), raw)
+	}
+	if _, hasHeadless := raw[0]["headless"]; hasHeadless {
+		t.Fatalf("expected false headless field to be omitted via omitempty, got %+v", raw[0])
+	}
+	if raw[0]["waiting_for"] != "permission prompt" || raw[0]["entrypoint"] != "cli" {
+		t.Fatalf("unexpected raw[0]: %+v", raw[0])
+	}
+	if raw[1]["headless"] != true || raw[1]["entrypoint"] != "sdk-cli" {
+		t.Fatalf("unexpected raw[1]: %+v", raw[1])
+	}
+	if _, hasWaiting := raw[1]["waiting_for"]; hasWaiting {
+		t.Fatalf("expected empty waiting_for to be omitted via omitempty, got %+v", raw[1])
+	}
+
 	cli := NewRemoteClient(ts.URL, "")
 	got, err := cli.ListExternalSessions(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 1 || got[0].ID != "cc-live-1" || got[0].PID != pid || got[0].Name != "my-cc" {
-		t.Fatalf("unexpected external sessions: %+v", got)
+	if len(got) != 2 || got[0].ID != "cc-live-1" || got[0].PID != pid || got[0].Name != "my-cc" ||
+		got[0].Entrypoint != "cli" || got[0].WaitingFor != "permission prompt" || got[0].Headless {
+		t.Fatalf("unexpected external sessions[0]: %+v", got)
+	}
+	if got[1].ID != "cc-sdk-1" || got[1].Entrypoint != "sdk-cli" || !got[1].Headless {
+		t.Fatalf("unexpected external sessions[1]: %+v", got[1])
 	}
 }
