@@ -3,6 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
@@ -10,6 +13,7 @@ import (
 	"github.com/tchoi2/tawl/internal/api"
 	"github.com/tchoi2/tawl/internal/config"
 	"github.com/tchoi2/tawl/internal/discovery"
+	"github.com/tchoi2/tawl/internal/sessionmanager"
 	"github.com/tchoi2/tawl/internal/store"
 )
 
@@ -128,5 +132,76 @@ func TestWriteSessionsTableHeadless(t *testing.T) {
 	}
 	if strings.Contains(out, "interactive-1") {
 		t.Fatalf("did not expect non-headless external session in table format:\n%s", out)
+	}
+}
+
+func TestCmdSessionsCreateKindAndParent(t *testing.T) {
+	var createdReqs []sessionmanager.CreateSessionReq
+	existing := map[string]bool{"lead": true}
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/sessions/"):
+			id := strings.TrimPrefix(r.URL.Path, "/v1/sessions/")
+			if !existing[id] {
+				w.WriteHeader(http.StatusNotFound)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "session not found"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(api.InspectResponse{
+				Session: store.SessionIndexRow{SessionMeta: store.SessionMeta{ID: id, Title: id, Kind: store.KindStandard}},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/sessions":
+			var req sessionmanager.CreateSessionReq
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			createdReqs = append(createdReqs, req)
+			existing[req.ID] = true
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(store.SessionMeta{
+				ID:              req.ID,
+				Title:           req.Title,
+				Kind:            req.Kind,
+				ParentSessionID: req.ParentSessionID,
+				Cwd:             req.Cwd,
+			})
+		default:
+			http.Error(w, "unexpected "+r.Method+" "+r.URL.Path, http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	tmp := t.TempDir()
+	t.Setenv("HOME", tmp)
+	t.Setenv("TAWL_HOME", tmp)
+	t.Setenv("TAWL_SERVER", ts.URL)
+
+	// Invalid --kind rejected.
+	if err := run([]string{"sessions", "create", "--kind", "bogus", "--cwd", tmp}); err == nil {
+		t.Fatal("expected error for invalid --kind")
+	}
+
+	// Worker without --parent rejected.
+	if err := run([]string{"sessions", "create", "--kind", "worker", "--id", "w-orphan", "--cwd", tmp}); err == nil {
+		t.Fatal("expected error when --kind worker omits --parent")
+	}
+
+	// Non-existent --parent rejected.
+	if err := run([]string{"sessions", "create", "--kind", "worker", "--parent", "missing-lead", "--id", "w-bad", "--cwd", tmp}); err == nil {
+		t.Fatal("expected error when --parent does not exist")
+	}
+
+	// Valid worker under existing parent succeeds and forwards kind + parent_session_id.
+	if err := run([]string{"sessions", "create", "--kind", "worker", "--parent", "lead", "--id", "worker-1", "--title", "Worker One", "--cwd", tmp}); err != nil {
+		t.Fatalf("valid worker create failed: %v", err)
+	}
+	if len(createdReqs) != 1 {
+		t.Fatalf("expected 1 POST /v1/sessions, got %d", len(createdReqs))
+	}
+	got := createdReqs[0]
+	if got.ID != "worker-1" || got.Kind != store.KindWorker || got.ParentSessionID != "lead" {
+		t.Fatalf("unexpected CreateSessionReq: %+v", got)
 	}
 }
