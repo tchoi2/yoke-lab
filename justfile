@@ -78,7 +78,7 @@ _config:
       echo 'model = "gemini-4-neon"'
       if [ -n "${GATEWAY_API_KEY:-}" ]; then
         echo 'gemini_base_url = "{{gateway}}/gemini/v1beta"'
-        echo 'gemini_auth = "bearer"   # gateway wants Authorization: Bearer (needs tawl#2)'
+        echo 'gemini_auth = "bearer"   # gateway wants Authorization: Bearer'
       fi
     } > {{dev}}/config.toml
 
