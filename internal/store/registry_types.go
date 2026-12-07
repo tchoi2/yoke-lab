@@ -3,8 +3,11 @@ package store
 import "errors"
 
 var (
-	ErrNotFound     = errors.New("not found")
-	ErrAmbiguousRef = errors.New("ambiguous reference")
+	ErrNotFound       = errors.New("not found")
+	ErrAmbiguousRef   = errors.New("ambiguous reference")
+	ErrConflict       = errors.New("conflict")
+	ErrManagedAgent   = errors.New("managed agent cannot be mutated via external agent patch")
+	ErrActiveChildren = errors.New("agent has active children")
 )
 
 type AgentState string
@@ -13,7 +16,24 @@ const (
 	AgentStateIdle    AgentState = "idle"
 	AgentStateActive  AgentState = "active"
 	AgentStatePaused  AgentState = "paused"
+	AgentStateUnknown AgentState = "unknown"
 	AgentStateRetired AgentState = "retired"
+)
+
+const (
+	AgentOriginManaged  = "managed"
+	AgentOriginExternal = "external"
+
+	StateSourceSupervised = "supervised"
+	StateSourceReported   = "reported"
+)
+
+type RetireChildPolicy string
+
+const (
+	RetireRejectIfActive      RetireChildPolicy = "reject_if_active"
+	RetireCascade             RetireChildPolicy = "cascade_retire"
+	RetireReparentGrandparent RetireChildPolicy = "reparent_to_grandparent"
 )
 
 type EdgeType string
@@ -48,6 +68,8 @@ type Agent struct {
 	FoundingTaskID  string     `json:"founding_task_id,omitempty"`
 	ActiveSessionID string     `json:"active_session_id,omitempty"`
 	Harness         string     `json:"harness"`
+	Origin          string     `json:"origin"`
+	StateSource     string     `json:"state_source"`
 	State           AgentState `json:"state"`
 	Blocked         bool       `json:"blocked"`
 	BudgetUSD       float64    `json:"budget_usd,omitempty"`
@@ -60,7 +82,71 @@ type Agent struct {
 type AgentFilter struct {
 	State          string
 	Tag            string
+	Origin         string
+	Harness        string
 	IncludeRetired bool
+}
+
+type Process struct {
+	ID              string `json:"id"`
+	AgentID         string `json:"agent_id"`
+	SessionID       string `json:"session_id,omitempty"`
+	Harness         string `json:"harness"`
+	NativeSessionID string `json:"native_session_id,omitempty"`
+	Host            string `json:"host,omitempty"`
+	PID             int    `json:"pid,omitempty"`
+	TmuxTarget      string `json:"tmux_target,omitempty"`
+	StartedAt       string `json:"started_at"`
+	LastSeenAt      string `json:"last_seen_at"`
+	EndedAt         string `json:"ended_at,omitempty"`
+}
+
+type ExternalProcessView struct {
+	AgentID         string     `json:"agent_id"`
+	Name            string     `json:"name"`
+	Kind            string     `json:"kind"`
+	Harness         string     `json:"harness"`
+	State           AgentState `json:"state"`
+	StateSource     string     `json:"state_source"`
+	Blocked         bool       `json:"blocked"`
+	NativeSessionID string     `json:"native_session_id,omitempty"`
+	Host            string     `json:"host,omitempty"`
+	PID             int        `json:"pid,omitempty"`
+	TmuxTarget      string     `json:"tmux_target,omitempty"`
+	Cwd             string     `json:"cwd,omitempty"`
+	WorktreeBranch  string     `json:"worktree_branch,omitempty"`
+	StartedAt       string     `json:"started_at"`
+	LastSeenAt      string     `json:"last_seen_at"`
+	UpdatedAt       string     `json:"updated_at"`
+}
+
+type RegisterExternalAgentReq struct {
+	ID              string   `json:"id,omitempty"`
+	Name            string   `json:"name,omitempty"`
+	Harness         string   `json:"harness"`
+	Kind            string   `json:"kind,omitempty"`
+	ParentID        string   `json:"parent_id,omitempty"`
+	Charter         string   `json:"charter,omitempty"`
+	State           string   `json:"state,omitempty"`
+	Cwd             string   `json:"cwd,omitempty"`
+	WorktreePath    string   `json:"worktree_path,omitempty"`
+	WorktreeBranch  string   `json:"worktree_branch,omitempty"`
+	Host            string   `json:"host,omitempty"`
+	PID             int      `json:"pid,omitempty"`
+	TmuxTarget      string   `json:"tmux_target,omitempty"`
+	NativeSessionID string   `json:"native_session_id,omitempty"`
+	Tags            []string `json:"tags,omitempty"`
+}
+
+type ExternalAgentPatch struct {
+	Name            *string `json:"name,omitempty"`
+	State           *string `json:"state,omitempty"`
+	Blocked         *bool   `json:"blocked,omitempty"`
+	Charter         *string `json:"charter,omitempty"`
+	Host            *string `json:"host,omitempty"`
+	PID             *int    `json:"pid,omitempty"`
+	TmuxTarget      *string `json:"tmux_target,omitempty"`
+	NativeSessionID *string `json:"native_session_id,omitempty"`
 }
 
 // Task is a thin execution record; planning fields live in the external tracker (Layer A).
@@ -178,6 +264,7 @@ type ExternalLink struct {
 type AgentDetail struct {
 	Agent         Agent            `json:"agent"`
 	Session       *SessionIndexRow `json:"session,omitempty"`
+	Process       *Process         `json:"process,omitempty"`
 	Tags          []Tag            `json:"tags"`
 	ExternalLinks []ExternalLink   `json:"external_links"`
 	Edges         []AgentEdge      `json:"edges"`

@@ -13,10 +13,43 @@ import (
 	"github.com/tchoi2/tawl/internal/store"
 )
 
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string { return strings.Join(*s, ",") }
+func (s *stringSliceFlag) Set(v string) error {
+	*s = append(*s, v)
+	return nil
+}
+
+func parsePositionalAndFlags(fs *flag.FlagSet, args []string) (string, error) {
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		id := args[0]
+		if err := fs.Parse(args[1:]); err != nil {
+			return "", err
+		}
+		return id, nil
+	}
+	if err := fs.Parse(args); err != nil {
+		return "", err
+	}
+	if fs.NArg() > 0 {
+		return fs.Arg(0), nil
+	}
+	return "", nil
+}
+
 func writeAgentsTable(w io.Writer, agents []store.Agent) {
-	fmt.Fprintf(w, "%-22s %-10s %-10s %-8s %-10s %s\n", "ID", "KIND", "STATE", "HARNESS", "COST", "NAME")
+	fmt.Fprintf(w, "%-22s %-9s %-11s %-10s %-10s %-11s %-10s %s\n", "ID", "ORIGIN", "SOURCE", "KIND", "STATE", "HARNESS", "COST", "NAME")
 	for _, a := range agents {
-		fmt.Fprintf(w, "%-22s %-10s %-10s %-8s $%-9.4f %s\n", a.ID, a.Kind, a.State, a.Harness, a.TotalCostUSD, a.Name)
+		origin := a.Origin
+		if origin == "" {
+			origin = store.AgentOriginManaged
+		}
+		source := a.StateSource
+		if source == "" {
+			source = store.StateSourceSupervised
+		}
+		fmt.Fprintf(w, "%-22s %-9s %-11s %-10s %-10s %-11s $%-9.4f %s\n", a.ID, origin, source, a.Kind, a.State, a.Harness, a.TotalCostUSD, a.Name)
 	}
 }
 
@@ -53,10 +86,30 @@ func writeAgentTree(w io.Writer, node *store.AgentTreeNode, prefix string, isLas
 }
 
 func writeAgentInspect(w io.Writer, d store.AgentDetail) {
+	origin := d.Agent.Origin
+	if origin == "" {
+		origin = store.AgentOriginManaged
+	}
+	source := d.Agent.StateSource
+	if source == "" {
+		source = store.StateSourceSupervised
+	}
 	fmt.Fprintf(w, "Agent:   %s (%s)\n", d.Agent.ID, d.Agent.Name)
-	fmt.Fprintf(w, "State:   %s  Kind: %s  Harness: %s  Cost: $%.4f\n", d.Agent.State, d.Agent.Kind, d.Agent.Harness, d.Agent.TotalCostUSD)
+	fmt.Fprintf(w, "State:   %s  Origin: %s  Source: %s  Kind: %s  Harness: %s  Cost: $%.4f\n",
+		d.Agent.State, origin, source, d.Agent.Kind, d.Agent.Harness, d.Agent.TotalCostUSD)
+	if d.Agent.Charter != "" && d.Agent.Charter != d.Agent.Name {
+		fmt.Fprintf(w, "Charter: %s\n", d.Agent.Charter)
+	}
 	if d.Agent.ActiveSessionID != "" {
 		fmt.Fprintf(w, "Session: %s\n", d.Agent.ActiveSessionID)
+	}
+	if d.Process != nil {
+		status := "active"
+		if d.Process.EndedAt != "" {
+			status = "ended=" + d.Process.EndedAt
+		}
+		fmt.Fprintf(w, "Process: %s harness=%s host=%s pid=%d tmux=%s native_session=%s last_seen=%s (%s)\n",
+			d.Process.ID, d.Process.Harness, d.Process.Host, d.Process.PID, d.Process.TmuxTarget, d.Process.NativeSessionID, d.Process.LastSeenAt, status)
 	}
 	if d.Mount != nil {
 		fmt.Fprintf(w, "Mount:   ws=%s env=%s isolation=%s mode=%s\n", d.Mount.WorkspaceID, d.Mount.EnvironmentID, d.Mount.IsolationLevel, d.Mount.AccessMode)
@@ -71,7 +124,11 @@ func writeAgentInspect(w io.Writer, d store.AgentDetail) {
 	if len(d.Edges) > 0 {
 		fmt.Fprintln(w, "Edges:")
 		for _, e := range d.Edges {
-			fmt.Fprintf(w, "  %s --[%s]--> %s\n", e.FromAgentID, e.EdgeType, e.ToAgentID)
+			if e.ValidTo != "" {
+				fmt.Fprintf(w, "  %s --[%s]--> %s (closed %s)\n", e.FromAgentID, e.EdgeType, e.ToAgentID, e.ValidTo)
+			} else {
+				fmt.Fprintf(w, "  %s --[%s]--> %s\n", e.FromAgentID, e.EdgeType, e.ToAgentID)
+			}
 		}
 	}
 	if len(d.ExternalLinks) > 0 {
@@ -102,8 +159,10 @@ func cmdAgents(args []string) error {
 	if len(args) == 0 || args[0] == "ls" || args[0] == "list" {
 		fs := flag.NewFlagSet("agents ls", flag.ContinueOnError)
 		all := fs.Bool("all", false, "Include retired agents")
-		state := fs.String("state", "", "Filter by state (idle|active|paused|retired)")
+		state := fs.String("state", "", "Filter by state (idle|active|paused|unknown|retired)")
 		tag := fs.String("tag", "", "Filter by tag name")
+		origin := fs.String("origin", "", "Filter by origin (managed|external)")
+		harness := fs.String("harness", "", "Filter by harness (e.g. tawl|codex|opencode|claude-code)")
 		asJSON := fs.Bool("json", false, "Output JSON")
 		if len(args) > 0 {
 			if err := fs.Parse(args[1:]); err != nil {
@@ -113,6 +172,8 @@ func cmdAgents(args []string) error {
 		agents, err := cli.ListAgents(ctx, store.AgentFilter{
 			State:          *state,
 			Tag:            *tag,
+			Origin:         *origin,
+			Harness:        *harness,
 			IncludeRetired: *all,
 		})
 		if err != nil {
@@ -128,17 +189,151 @@ func cmdAgents(args []string) error {
 	}
 
 	switch args[0] {
-	case "tree":
-		fs := flag.NewFlagSet("agents tree", flag.ContinueOnError)
-		depth := fs.Int("depth", 10, "Maximum tree depth")
+	case "register":
+		fs := flag.NewFlagSet("agents register", flag.ContinueOnError)
+		id := fs.String("id", "", "Agent ID (UUID generated if empty)")
+		name := fs.String("name", "", "Display name")
+		harness := fs.String("harness", "", "Harness name (required, e.g. codex|opencode|claude-code)")
+		kind := fs.String("kind", "external", "Agent kind (default external)")
+		parent := fs.String("parent", "", "Parent agent ID")
+		charter := fs.String("charter", "", "Agent charter")
+		state := fs.String("state", "", "Initial state (default active)")
+		cwd := fs.String("cwd", "", "Working directory")
+		worktree := fs.String("worktree", "", "Git worktree path (sets I2 isolation)")
+		branch := fs.String("branch", "", "Git worktree branch")
+		tmuxTarget := fs.String("tmux", "", "tmux target (e.g. %42)")
+		pid := fs.Int("pid", 0, "OS process ID")
+		host := fs.String("host", "", "Host name where process runs")
+		nativeSession := fs.String("native-session", "", "Harness native session ID")
+		var tags stringSliceFlag
+		fs.Var(&tags, "tag", "Tag to attach (repeatable)")
 		asJSON := fs.Bool("json", false, "Output JSON")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
-		if fs.NArg() < 1 {
+		if strings.TrimSpace(*harness) == "" {
+			return fmt.Errorf("--harness is required (usage: tawl agents register --harness <name> [flags])")
+		}
+		detail, err := cli.RegisterAgent(ctx, store.RegisterExternalAgentReq{
+			ID:              *id,
+			Name:            *name,
+			Harness:         *harness,
+			Kind:            *kind,
+			ParentID:        *parent,
+			Charter:         *charter,
+			State:           *state,
+			Cwd:             *cwd,
+			WorktreePath:    *worktree,
+			WorktreeBranch:  *branch,
+			TmuxTarget:      *tmuxTarget,
+			PID:             *pid,
+			Host:            *host,
+			NativeSessionID: *nativeSession,
+			Tags:            tags,
+		})
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			b, _ := json.MarshalIndent(detail, "", "  ")
+			fmt.Println(string(b))
+			return nil
+		}
+		writeAgentInspect(os.Stdout, detail)
+		return nil
+
+	case "update":
+		fs := flag.NewFlagSet("agents update", flag.ContinueOnError)
+		state := fs.String("state", "", "Agent state (active|idle|paused|unknown)")
+		name := fs.String("name", "", "Display name")
+		tmuxTarget := fs.String("tmux", "", "tmux target")
+		pid := fs.Int("pid", 0, "OS process ID")
+		host := fs.String("host", "", "Host name")
+		nativeSession := fs.String("native-session", "", "Harness native session ID")
+		blocked := fs.Bool("blocked", false, "Blocked status")
+		charter := fs.String("charter", "", "Agent charter")
+		asJSON := fs.Bool("json", false, "Output JSON")
+		agentID, err := parsePositionalAndFlags(fs, args[1:])
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(agentID) == "" {
+			return fmt.Errorf("usage: tawl agents update <id> [--state ...] [--name ...] [--tmux ...] [--pid N] [--native-session ...] [--blocked] [--charter ...] [--json]")
+		}
+		visited := map[string]bool{}
+		fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+		var patch store.ExternalAgentPatch
+		if visited["state"] {
+			patch.State = state
+		}
+		if visited["name"] {
+			patch.Name = name
+		}
+		if visited["tmux"] {
+			patch.TmuxTarget = tmuxTarget
+		}
+		if visited["pid"] {
+			patch.PID = pid
+		}
+		if visited["host"] {
+			patch.Host = host
+		}
+		if visited["native-session"] {
+			patch.NativeSessionID = nativeSession
+		}
+		if visited["blocked"] {
+			patch.Blocked = blocked
+		}
+		if visited["charter"] {
+			patch.Charter = charter
+		}
+		detail, err := cli.UpdateAgent(ctx, agentID, patch)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			b, _ := json.MarshalIndent(detail, "", "  ")
+			fmt.Println(string(b))
+			return nil
+		}
+		writeAgentInspect(os.Stdout, detail)
+		return nil
+
+	case "retire":
+		fs := flag.NewFlagSet("agents retire", flag.ContinueOnError)
+		childPolicy := fs.String("child-policy", string(store.RetireRejectIfActive), "Child policy: reject_if_active|cascade_retire|reparent_to_grandparent")
+		asJSON := fs.Bool("json", false, "Output JSON")
+		agentID, err := parsePositionalAndFlags(fs, args[1:])
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(agentID) == "" {
+			return fmt.Errorf("usage: tawl agents retire <id> [--child-policy reject_if_active|cascade_retire|reparent_to_grandparent] [--json]")
+		}
+		agt, err := cli.RetireAgent(ctx, agentID, store.RetireChildPolicy(*childPolicy))
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			b, _ := json.MarshalIndent(agt, "", "  ")
+			fmt.Println(string(b))
+			return nil
+		}
+		fmt.Printf("Retired agent %s (state=%s retired_at=%s)\n", agt.ID, agt.State, agt.RetiredAt)
+		return nil
+
+	case "tree":
+		fs := flag.NewFlagSet("agents tree", flag.ContinueOnError)
+		depth := fs.Int("depth", 10, "Maximum tree depth")
+		asJSON := fs.Bool("json", false, "Output JSON")
+		agentID, err := parsePositionalAndFlags(fs, args[1:])
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(agentID) == "" {
 			return fmt.Errorf("usage: tawl agents tree <agent-id> [--depth N] [--json]")
 		}
-		tree, err := cli.GetAgentTree(ctx, fs.Arg(0), *depth)
+		tree, err := cli.GetAgentTree(ctx, agentID, *depth)
 		if err != nil {
 			return err
 		}
@@ -153,13 +348,13 @@ func cmdAgents(args []string) error {
 	case "inspect":
 		fs := flag.NewFlagSet("agents inspect", flag.ContinueOnError)
 		asJSON := fs.Bool("json", false, "Output JSON")
-		if err := fs.Parse(args[1:]); err != nil {
+		target, err := parsePositionalAndFlags(fs, args[1:])
+		if err != nil {
 			return err
 		}
-		if fs.NArg() < 1 {
+		if strings.TrimSpace(target) == "" {
 			return fmt.Errorf("usage: tawl agents inspect <id|ref> [--json]")
 		}
-		target := fs.Arg(0)
 		agentID := target
 		var detail store.AgentDetail
 		var detailErr error
@@ -270,6 +465,6 @@ func cmdAgents(args []string) error {
 		}
 
 	default:
-		return fmt.Errorf("unknown agents subcommand %q (expected ls|tree|inspect|tag|link)", args[0])
+		return fmt.Errorf("unknown agents subcommand %q (expected ls|tree|inspect|register|update|retire|tag|link)", args[0])
 	}
 }

@@ -48,6 +48,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/providers/keys", s.handleSaveProviderKeys)
 	mux.HandleFunc("GET /v1/sessions", s.handleListSessions)
 	mux.HandleFunc("GET /v1/external-sessions", s.handleListExternalSessions)
+	mux.HandleFunc("GET /v1/external-agents", s.handleListExternalAgents)
 	mux.HandleFunc("POST /v1/sessions", s.handleCreateSession)
 	mux.HandleFunc("GET /v1/sessions/{id}", s.handleInspectSession)
 	mux.HandleFunc("PATCH /v1/sessions/{id}", s.handlePatchSessionMeta)
@@ -64,7 +65,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/schedules", s.handleAddSchedule)
 	mux.HandleFunc("DELETE /v1/schedules/{id}", s.handleDeleteSchedule)
 	mux.HandleFunc("GET /v1/agents", s.handleListAgents)
+	mux.HandleFunc("POST /v1/agents", s.handleRegisterAgent)
 	mux.HandleFunc("GET /v1/agents/{id}", s.handleGetAgent)
+	mux.HandleFunc("PATCH /v1/agents/{id}", s.handleUpdateExternalAgent)
+	mux.HandleFunc("POST /v1/agents/{id}/retire", s.handleRetireAgent)
 	mux.HandleFunc("GET /v1/agents/{id}/tree", s.handleGetAgentTree)
 	mux.HandleFunc("POST /v1/agents/{id}/tags", s.handleAddAgentTag)
 	mux.HandleFunc("DELETE /v1/agents/{id}/tags/{tag...}", s.handleRemoveAgentTag)
@@ -510,8 +514,13 @@ func writeStoreErr(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		writeErr(w, http.StatusNotFound, err)
-	case errors.Is(err, store.ErrAmbiguousRef):
+	case errors.Is(err, store.ErrAmbiguousRef),
+		errors.Is(err, store.ErrConflict),
+		errors.Is(err, store.ErrActiveChildren),
+		errors.Is(err, store.ErrArchiveRequiresSettled):
 		writeErr(w, http.StatusConflict, err)
+	case errors.Is(err, store.ErrManagedAgent):
+		writeErr(w, http.StatusBadRequest, err)
 	default:
 		writeErr(w, http.StatusBadRequest, err)
 	}
@@ -522,12 +531,89 @@ type AddTagRequest struct {
 	ContextMD string `json:"context_md,omitempty"`
 }
 
+type CreateAgentRequest struct {
+	Managed bool   `json:"managed,omitempty"`
+	Origin  string `json:"origin,omitempty"`
+	store.RegisterExternalAgentReq
+}
+
+type RetireAgentRequest struct {
+	ChildPolicy store.RetireChildPolicy `json:"child_policy,omitempty"`
+}
+
+func (s *Server) handleListExternalAgents(w http.ResponseWriter, r *http.Request) {
+	views, err := s.mgr.ListActiveExternalProcesses()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	if views == nil {
+		views = []store.ExternalProcessView{}
+	}
+	writeJSON(w, http.StatusOK, views)
+}
+
+func (s *Server) handleRegisterAgent(w http.ResponseWriter, r *http.Request) {
+	var req CreateAgentRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	origin := strings.ToLower(strings.TrimSpace(req.Origin))
+	if req.Managed || origin == store.AgentOriginManaged {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("managed spawn not supported yet"))
+		return
+	}
+	if origin != "" && origin != store.AgentOriginExternal {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("invalid origin %q (expected external)", req.Origin))
+		return
+	}
+	detail, err := s.mgr.RegisterExternalAgent(req.RegisterExternalAgentReq)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, detail)
+}
+
+func (s *Server) handleUpdateExternalAgent(w http.ResponseWriter, r *http.Request) {
+	var patch store.ExternalAgentPatch
+	if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	detail, err := s.mgr.UpdateExternalAgent(r.PathValue("id"), patch)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, detail)
+}
+
+func (s *Server) handleRetireAgent(w http.ResponseWriter, r *http.Request) {
+	var req RetireAgentRequest
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+	}
+	agt, err := s.mgr.RetireAgent(r.PathValue("id"), req.ChildPolicy)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, agt)
+}
+
 func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	includeRetired := q.Get("include_retired") == "1" || q.Get("include_retired") == "true" || q.Get("all") == "1"
 	agents, err := s.mgr.ListAgents(store.AgentFilter{
 		State:          q.Get("state"),
 		Tag:            q.Get("tag"),
+		Origin:         q.Get("origin"),
+		Harness:        q.Get("harness"),
 		IncludeRetired: includeRetired,
 	})
 	if err != nil {
@@ -895,6 +981,12 @@ func (c *Client) ListAgents(ctx context.Context, f store.AgentFilter) ([]store.A
 	if f.Tag != "" {
 		params.Set("tag", f.Tag)
 	}
+	if f.Origin != "" {
+		params.Set("origin", f.Origin)
+	}
+	if f.Harness != "" {
+		params.Set("harness", f.Harness)
+	}
 	if f.IncludeRetired {
 		params.Set("include_retired", "1")
 	}
@@ -904,6 +996,32 @@ func (c *Client) ListAgents(ctx context.Context, f store.AgentFilter) ([]store.A
 	}
 	var out []store.Agent
 	err := c.doJSON(ctx, http.MethodGet, path, nil, &out)
+	return out, err
+}
+
+func (c *Client) RegisterAgent(ctx context.Context, req store.RegisterExternalAgentReq) (store.AgentDetail, error) {
+	var out store.AgentDetail
+	err := c.doJSON(ctx, http.MethodPost, "/v1/agents", req, &out)
+	return out, err
+}
+
+func (c *Client) UpdateAgent(ctx context.Context, id string, patch store.ExternalAgentPatch) (store.AgentDetail, error) {
+	var out store.AgentDetail
+	err := c.doJSON(ctx, http.MethodPatch, "/v1/agents/"+url.PathEscape(id), patch, &out)
+	return out, err
+}
+
+func (c *Client) RetireAgent(ctx context.Context, id string, childPolicy store.RetireChildPolicy) (store.Agent, error) {
+	var out store.Agent
+	err := c.doJSON(ctx, http.MethodPost, "/v1/agents/"+url.PathEscape(id)+"/retire", RetireAgentRequest{
+		ChildPolicy: childPolicy,
+	}, &out)
+	return out, err
+}
+
+func (c *Client) ListActiveExternalProcesses(ctx context.Context) ([]store.ExternalProcessView, error) {
+	var out []store.ExternalProcessView
+	err := c.doJSON(ctx, http.MethodGet, "/v1/external-agents", nil, &out)
 	return out, err
 }
 

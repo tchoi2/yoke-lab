@@ -87,6 +87,7 @@ type Config struct {
 	SubagentCompactTokens int    `toml:"subagent_compact_tokens"` // default 900000 (900k for in-session subagents)
 	ArchiveAfter          string `toml:"archive_after"`           // default "720h" (30d); "0" disables idle auto-archive
 	IdleCloseAfter        string `toml:"idle_close_after"`        // default "2m"; "0" disables lazy session.db close
+	ExternalHeartbeatTTL  string `toml:"external_heartbeat_ttl"`  // default "5m"; "0" disables heartbeat TTL expiry
 
 	// Admission Control & Loop Breakers
 	ModelLimit            int     `toml:"model_limit"`             // default 8
@@ -148,6 +149,7 @@ func Default() Config {
 		SubagentCompactTokens: 900000,
 		ArchiveAfter:          "720h",
 		IdleCloseAfter:        "2m",
+		ExternalHeartbeatTTL:  "5m",
 		ModelLimit:            8,
 		APIModelShare:         5,
 		ToolLimit:             16,
@@ -403,6 +405,9 @@ func (c *Config) Normalize() {
 	if strings.TrimSpace(c.IdleCloseAfter) == "" {
 		c.IdleCloseAfter = "2m"
 	}
+	if strings.TrimSpace(c.ExternalHeartbeatTTL) == "" {
+		c.ExternalHeartbeatTTL = "5m"
+	}
 }
 
 // ArchiveAfterDuration parses ArchiveAfter ("720h" -> 30d; "0" / "off" -> 0 disabled).
@@ -433,6 +438,22 @@ func (c Config) IdleCloseAfterDuration() time.Duration {
 	d, err := time.ParseDuration(v)
 	if err != nil || d < 0 {
 		return 2 * time.Minute
+	}
+	return d
+}
+
+// ExternalHeartbeatTTLDuration parses ExternalHeartbeatTTL ("5m" default; "0" / "off" -> 0 disables TTL expiry).
+func (c Config) ExternalHeartbeatTTLDuration() time.Duration {
+	v := strings.TrimSpace(strings.ToLower(c.ExternalHeartbeatTTL))
+	if v == "" {
+		return 5 * time.Minute
+	}
+	if v == "0" || v == "0s" || v == "0m" || v == "off" || v == "false" || v == "disabled" {
+		return 0
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d < 0 {
+		return 5 * time.Minute
 	}
 	return d
 }

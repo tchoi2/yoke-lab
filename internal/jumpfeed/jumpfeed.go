@@ -3,6 +3,7 @@ package jumpfeed
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -17,6 +18,7 @@ import (
 const (
 	BadgeTawl       = "◆"
 	BadgeClaudeCode = "✳"
+	BadgeExternal   = "◇"
 )
 
 type Line struct {
@@ -136,6 +138,114 @@ func FromExternal(host string, rows []discovery.ExternalSession, opts ...Options
 	return out
 }
 
+func isLocalExternalHost(procHost, sourceHost string) bool {
+	ph := strings.TrimSpace(procHost)
+	if ph == "" {
+		return true
+	}
+	sh := strings.TrimSpace(sourceHost)
+	if strings.EqualFold(ph, sh) {
+		return true
+	}
+	if sh == "127.0.0.1" || strings.EqualFold(sh, "localhost") {
+		if hn, err := os.Hostname(); err == nil && hn != "" && strings.EqualFold(ph, strings.TrimSpace(hn)) {
+			return true
+		}
+	}
+	return false
+}
+
+// FromExternalAgents converts active externally-registered agents into jumpfeed lines.
+// Local processes with a tmux_target emit tmux:<target>; remote or non-tmux processes emit <harness>:<host>:<id>.
+func FromExternalAgents(host string, rows []store.ExternalProcessView) []Line {
+	out := make([]Line, 0, len(rows))
+	for _, v := range rows {
+		if v.State == store.AgentStateRetired {
+			continue
+		}
+		badge := BadgeExternal
+		if strings.EqualFold(strings.TrimSpace(v.Harness), "claude-code") {
+			badge = BadgeClaudeCode
+		}
+		label := v.Name
+		if label == "" {
+			if v.Cwd != "" {
+				label = filepath.Base(v.Cwd)
+			} else {
+				label = v.AgentID
+			}
+		}
+		if v.WorktreeBranch != "" {
+			label += " [" + v.WorktreeBranch + "]"
+		}
+		displayHost := strings.TrimSpace(v.Host)
+		if displayHost == "" {
+			displayHost = host
+		}
+		target := v.Harness + ":" + displayHost + ":" + v.AgentID
+		if isLocalExternalHost(v.Host, host) && strings.TrimSpace(v.TmuxTarget) != "" {
+			rawTmux := strings.TrimPrefix(strings.TrimSpace(v.TmuxTarget), "tmux:")
+			target = tmuxJumpTarget(rawTmux)
+		}
+		status := string(v.State)
+		if status == "" {
+			status = string(store.AgentStateActive)
+		}
+		var ts time.Time
+		for _, rawTS := range []string{v.LastSeenAt, v.UpdatedAt, v.StartedAt} {
+			if rawTS == "" {
+				continue
+			}
+			if parsed, err := time.Parse(time.RFC3339Nano, rawTS); err == nil {
+				ts = parsed
+				break
+			}
+		}
+		out = append(out, Line{
+			Badge:     badge,
+			Label:     label,
+			Target:    target,
+			Status:    status,
+			Host:      displayHost,
+			UpdatedAt: ts,
+		})
+	}
+	return out
+}
+
+// DedupeExternalSessions filters discovered sessions strictly by (harness, native_session_id)
+// against active externally-registered processes so a session registered in the control plane
+// is not emitted twice.
+func DedupeExternalSessions(discovered []discovery.ExternalSession, registered []store.ExternalProcessView) []discovery.ExternalSession {
+	if len(discovered) == 0 || len(registered) == 0 {
+		return discovered
+	}
+	seen := make(map[[2]string]struct{}, len(registered))
+	for _, r := range registered {
+		nid := strings.TrimSpace(r.NativeSessionID)
+		if nid == "" {
+			continue
+		}
+		key := [2]string{strings.ToLower(strings.TrimSpace(r.Harness)), nid}
+		seen[key] = struct{}{}
+	}
+	if len(seen) == 0 {
+		return discovered
+	}
+	out := make([]discovery.ExternalSession, 0, len(discovered))
+	for _, d := range discovered {
+		did := strings.TrimSpace(d.ID)
+		if did != "" {
+			key := [2]string{strings.ToLower(strings.TrimSpace(d.Harness)), did}
+			if _, dup := seen[key]; dup {
+				continue
+			}
+		}
+		out = append(out, d)
+	}
+	return out
+}
+
 type Source struct {
 	Host   string
 	Client *api.Client
@@ -163,8 +273,14 @@ func Collect(ctx context.Context, sources []Source, timeout time.Duration, opts 
 				return
 			}
 			got := FromTawl(src.Host, rows)
+			var regExt []store.ExternalProcessView
+			if extAgents, err := src.Client.ListActiveExternalProcesses(cctx); err == nil {
+				regExt = extAgents
+				got = append(got, FromExternalAgents(src.Host, extAgents)...)
+			}
 			if ext, err := src.Client.ListExternalSessions(cctx); err == nil {
-				got = append(got, FromExternal(src.Host, ext, cfg)...)
+				deduped := DedupeExternalSessions(ext, regExt)
+				got = append(got, FromExternal(src.Host, deduped, cfg)...)
 			} else {
 				mu.Lock()
 				errs[src.Host] = err
