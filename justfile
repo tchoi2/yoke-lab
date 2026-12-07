@@ -2,7 +2,8 @@
 #
 # The dev server is isolated from your real tawl: its state lives in ./.dev/ (gitignored),
 # it listens on :47171, and it never touches ~/.config/tawl or the systemd tawl.service.
-# If GATEWAY_API_KEY is set, models go through gateway's Gemini passthrough (no Google key needed).
+# To route Gemini through a gateway instead of Google, set TAWL_DEV_GEMINI_BASE_URL (and
+# TAWL_DEV_GEMINI_AUTH=bearer if the gateway wants a Bearer token) before the first `just up`.
 
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
@@ -10,7 +11,8 @@ dev     := justfile_directory() / ".dev"
 port    := env("TAWL_DEV_PORT", "47171")
 listen  := env("TAWL_DEV_LISTEN", "127.0.0.1:" + port)
 token   := env("TAWL_DEV_TOKEN", "devtok")
-gateway    := env("GATEWAY_HOST", "https://llm-gateway.example.com")
+gbase   := env("TAWL_DEV_GEMINI_BASE_URL", "")
+gauth   := env("TAWL_DEV_GEMINI_AUTH", "")
 bin     := justfile_directory() / "bin/tawl"
 
 # Env shared by every command that talks to the dev server.
@@ -35,7 +37,7 @@ test pkg="./...":
 # Build and run the dev server in the foreground (Ctrl-C to stop). TAWL_DEV_LISTEN=0.0.0.0:47171 just up  to expose it.
 up: build _config
     @echo "dev server: http://{{listen}}  token={{token}}  state={{dev}}"
-    @{{devenv}} TAWL_AUTH_TOKEN={{token}} GEMINI_API_KEY="${GATEWAY_API_KEY:-${GEMINI_API_KEY:-}}" \
+    @{{devenv}} TAWL_AUTH_TOKEN={{token}} GEMINI_API_KEY="${GEMINI_API_KEY:-}" \
       {{bin}} serve --listen {{listen}} --socket {{dev}}/api.sock
 
 # List dev-server sessions
@@ -67,7 +69,7 @@ reset:
 install:
     go install ./cmd/tawl
 
-# Write .dev/config.toml once; routes Gemini through gateway when GATEWAY_API_KEY is set.
+# Write .dev/config.toml once; adds a Gemini base URL and auth mode when they are set.
 _config:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -76,10 +78,8 @@ _config:
     {
       echo '# Dev-server config written by `just up`. Delete it (or `just reset`) to regenerate.'
       echo 'model = "gemini-4-neon"'
-      if [ -n "${GATEWAY_API_KEY:-}" ]; then
-        echo 'gemini_base_url = "{{gateway}}/gemini/v1beta"'
-        echo 'gemini_auth = "bearer"   # gateway wants Authorization: Bearer'
-      fi
+      if [ -n "{{gbase}}" ]; then echo 'gemini_base_url = "{{gbase}}"'; fi
+      if [ -n "{{gauth}}" ]; then echo 'gemini_auth = "{{gauth}}"'; fi
     } > {{dev}}/config.toml
 
 # Refuse to run client commands when the dev server is down. Without this, the CLI
