@@ -3,6 +3,8 @@ package opencode
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"net"
 	"os"
@@ -49,13 +51,78 @@ func (c *cappedBuffer) String() string {
 	return strings.TrimSpace(c.buf.String())
 }
 
-// buildHeadlessEnv strips TMUX, TMUX_PANE, and CLAUDECODE from headless subprocess env.
-// If isolatedRoot is non-empty (standalone mode), HOME and XDG_* dirs are pinned inside it.
-func buildHeadlessEnv(extra map[string]string, isolatedRoot string) ([]string, error) {
+func generateServerPassword() (string, error) {
+	var buf [32]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", fmt.Errorf("generate opencode server password: %w", err)
+	}
+	return hex.EncodeToString(buf[:]), nil
+}
+
+// prepareIsolatedXDGEnv creates the sealed directory layout under root and returns
+// the environment variables pinning HOME, all XDG_* dirs, and OPENCODE_DISABLE_PROJECT_CONFIG=true.
+func prepareIsolatedXDGEnv(root string) (map[string]string, string, error) {
+	if strings.TrimSpace(root) == "" {
+		return nil, "", fmt.Errorf("isolated opencode root directory is required")
+	}
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return nil, "", fmt.Errorf("resolve isolated root %q: %w", root, err)
+	}
+	dirs := map[string]string{
+		"HOME":            filepath.Join(absRoot, "home"),
+		"XDG_CONFIG_HOME": filepath.Join(absRoot, "config"),
+		"XDG_DATA_HOME":   filepath.Join(absRoot, "data"),
+		"XDG_STATE_HOME":  filepath.Join(absRoot, "state"),
+		"XDG_CACHE_HOME":  filepath.Join(absRoot, "cache"),
+	}
+	srvDir := filepath.Join(absRoot, "srv")
+	for _, d := range dirs {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			return nil, "", fmt.Errorf("create isolated opencode dir %q: %w", d, err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(dirs["XDG_CONFIG_HOME"], "opencode"), 0o700); err != nil {
+		return nil, "", fmt.Errorf("create isolated opencode config dir: %w", err)
+	}
+	if err := os.MkdirAll(srvDir, 0o700); err != nil {
+		return nil, "", fmt.Errorf("create isolated opencode srv dir: %w", err)
+	}
+	dirs["OPENCODE_DISABLE_PROJECT_CONFIG"] = "true"
+	return dirs, srvDir, nil
+}
+
+// writeIsolatedConfig atomically writes opencode.json (0600) into <root>/config/opencode/opencode.json.
+func writeIsolatedConfig(root string, configJSON []byte) (string, error) {
+	envMap, _, err := prepareIsolatedXDGEnv(root)
+	if err != nil {
+		return "", err
+	}
+	cfgDir := filepath.Join(envMap["XDG_CONFIG_HOME"], "opencode")
+	cfgPath := filepath.Join(cfgDir, "opencode.json")
+	if len(configJSON) == 0 {
+		configJSON = []byte(`{"update":"disable","share":"disabled","mcp":{"servers":{}},"policies":[{"action":"mcp.use","resource":"*","effect":"deny"}]}`)
+	}
+	tmpPath := cfgPath + ".tmp"
+	if err := os.WriteFile(tmpPath, configJSON, 0o600); err != nil {
+		return "", fmt.Errorf("write opencode config temp file: %w", err)
+	}
+	if err := os.Rename(tmpPath, cfgPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", fmt.Errorf("commit opencode config file: %w", err)
+	}
+	return cfgPath, nil
+}
+
+// buildHeadlessEnv strips TMUX, TMUX_PANE, and CLAUDECODE from headless subprocess env,
+// seals HOME/XDG_* + OPENCODE_DISABLE_PROJECT_CONFIG=true inside isolatedRoot,
+// and injects OPENCODE_SERVER_PASSWORD strictly via subprocess env (never CLI args).
+func buildHeadlessEnv(extra map[string]string, isolatedRoot, serverPassword string) ([]string, string, error) {
 	blocked := map[string]bool{
-		"TMUX":       true,
-		"TMUX_PANE":  true,
-		"CLAUDECODE": true,
+		"TMUX":                     true,
+		"TMUX_PANE":                true,
+		"CLAUDECODE":               true,
+		"OPENCODE_SERVER_PASSWORD": true,
 	}
 	merged := make(map[string]string)
 	for _, kv := range os.Environ() {
@@ -71,26 +138,28 @@ func buildHeadlessEnv(extra map[string]string, isolatedRoot string) ([]string, e
 		}
 		merged[k] = v
 	}
-	if isolatedRoot != "" {
-		isoEnv, err := prepareIsolatedXDGEnv(isolatedRoot)
-		if err != nil {
-			return nil, err
-		}
-		for k, v := range isoEnv {
-			merged[k] = v
-		}
+	isoEnv, srvDir, err := prepareIsolatedXDGEnv(isolatedRoot)
+	if err != nil {
+		return nil, "", err
+	}
+	// Apply sealed XDG/HOME/disable-project-config AFTER extra so Policy.Env cannot escape isolation.
+	for k, v := range isoEnv {
+		merged[k] = v
+	}
+	if serverPassword != "" {
+		merged["OPENCODE_SERVER_PASSWORD"] = serverPassword
 	}
 	out := make([]string, 0, len(merged))
 	for k, v := range merged {
 		out = append(out, k+"="+v)
 	}
 	sort.Strings(out)
-	return out, nil
+	return out, srvDir, nil
 }
 
-// buildInteractiveEnv prepares env for interactive PTY attach.
-// If isolatedRoot is non-empty (standalone mode), HOME and XDG_* dirs are pinned inside it.
-func buildInteractiveEnv(extra map[string]string, isolatedRoot string) ([]string, error) {
+// buildInteractiveEnv prepares env for interactive PTY attach, preserving sealed XDG
+// isolation and passing OPENCODE_SERVER_PASSWORD via env when talking to a managed server.
+func buildInteractiveEnv(extra map[string]string, isolatedRoot, serverPassword string) ([]string, error) {
 	merged := make(map[string]string)
 	for _, kv := range os.Environ() {
 		k, v, ok := strings.Cut(kv, "=")
@@ -100,10 +169,13 @@ func buildInteractiveEnv(extra map[string]string, isolatedRoot string) ([]string
 		merged[k] = v
 	}
 	for k, v := range extra {
+		if k == "OPENCODE_SERVER_PASSWORD" {
+			continue
+		}
 		merged[k] = v
 	}
 	if isolatedRoot != "" {
-		isoEnv, err := prepareIsolatedXDGEnv(isolatedRoot)
+		isoEnv, _, err := prepareIsolatedXDGEnv(isolatedRoot)
 		if err != nil {
 			return nil, err
 		}
@@ -111,27 +183,15 @@ func buildInteractiveEnv(extra map[string]string, isolatedRoot string) ([]string
 			merged[k] = v
 		}
 	}
+	if serverPassword != "" {
+		merged["OPENCODE_SERVER_PASSWORD"] = serverPassword
+	}
 	out := make([]string, 0, len(merged))
 	for k, v := range merged {
 		out = append(out, k+"="+v)
 	}
 	sort.Strings(out)
 	return out, nil
-}
-
-func prepareIsolatedXDGEnv(root string) (map[string]string, error) {
-	dirs := map[string]string{
-		"HOME":            filepath.Join(root, "home"),
-		"XDG_DATA_HOME":   filepath.Join(root, "data"),
-		"XDG_CONFIG_HOME": filepath.Join(root, "config"),
-		"XDG_STATE_HOME":  filepath.Join(root, "state"),
-	}
-	for _, d := range dirs {
-		if err := os.MkdirAll(d, 0o700); err != nil {
-			return nil, fmt.Errorf("create isolated opencode dir %q: %w", d, err)
-		}
-	}
-	return dirs, nil
 }
 
 func sanitizeDirSegment(s string) string {
@@ -173,19 +233,21 @@ func configureCmdProcessGroupCancel(cmd *exec.Cmd) {
 
 type serverSpawnSpec struct {
 	Binary         string
-	WorkDir        string
 	ExtraEnv       map[string]string
-	IsolatedRoot   string // non-empty in standalone mode
+	IsolatedRoot   string // REQUIRED for BOTH shared and standalone managed servers
+	ConfigJSON     []byte // tawl-owned opencode.json written into IsolatedRoot before start
 	StartupTimeout time.Duration
 	Client         *Client
 }
 
 type managedServer struct {
-	url      string
-	cmd      *exec.Cmd
-	pid      int
-	stderr   *cappedBuffer
-	exitedCh chan struct{}
+	url          string
+	password     string
+	isolatedRoot string
+	cmd          *exec.Cmd
+	pid          int
+	stderr       *cappedBuffer
+	exitedCh     chan struct{}
 
 	sigMu   sync.Mutex
 	reaped  bool
@@ -198,6 +260,9 @@ func startManagedServer(ctx context.Context, spec serverSpawnSpec) (*managedServ
 	if spec.Binary == "" {
 		return nil, fmt.Errorf("start opencode server: empty binary")
 	}
+	if strings.TrimSpace(spec.IsolatedRoot) == "" {
+		return nil, fmt.Errorf("start opencode server: isolated root is required")
+	}
 	if spec.Client == nil {
 		spec.Client = NewClient(nil)
 	}
@@ -205,7 +270,16 @@ func startManagedServer(ctx context.Context, spec serverSpawnSpec) (*managedServ
 		spec.StartupTimeout = 15 * time.Second
 	}
 
-	env, err := buildHeadlessEnv(spec.ExtraEnv, spec.IsolatedRoot)
+	if _, err := writeIsolatedConfig(spec.IsolatedRoot, spec.ConfigJSON); err != nil {
+		return nil, err
+	}
+
+	password, err := generateServerPassword()
+	if err != nil {
+		return nil, err
+	}
+
+	env, srvDir, err := buildHeadlessEnv(spec.ExtraEnv, spec.IsolatedRoot, password)
 	if err != nil {
 		return nil, err
 	}
@@ -219,12 +293,11 @@ func startManagedServer(ctx context.Context, spec serverSpawnSpec) (*managedServ
 		if err != nil {
 			return nil, err
 		}
-		srv, err := spawnAndWaitServer(ctx, spec, env, port)
+		srv, err := spawnAndWaitServer(ctx, spec, env, srvDir, password, port)
 		if err == nil {
 			return srv, nil
 		}
 		lastErr = err
-		// If parent context was canceled or timed out, do not retry.
 		if ctx.Err() != nil {
 			return nil, err
 		}
@@ -232,12 +305,11 @@ func startManagedServer(ctx context.Context, spec serverSpawnSpec) (*managedServ
 	return nil, lastErr
 }
 
-func spawnAndWaitServer(ctx context.Context, spec serverSpawnSpec, env []string, port int) (*managedServer, error) {
+func spawnAndWaitServer(ctx context.Context, spec serverSpawnSpec, env []string, srvDir, password string, port int) (*managedServer, error) {
+	// Password is NEVER passed on CLI args (strictly env OPENCODE_SERVER_PASSWORD).
 	args := []string{"serve", "--hostname", "127.0.0.1", "--port", strconv.Itoa(port)}
 	cmd := exec.Command(spec.Binary, args...)
-	if spec.WorkDir != "" {
-		cmd.Dir = spec.WorkDir
-	}
+	cmd.Dir = srvDir
 	cmd.Env = env
 	configureCmdProcAttr(cmd)
 
@@ -250,11 +322,13 @@ func spawnAndWaitServer(ctx context.Context, spec serverSpawnSpec, env []string,
 	}
 
 	ms := &managedServer{
-		url:      fmt.Sprintf("http://127.0.0.1:%d", port),
-		cmd:      cmd,
-		pid:      cmd.Process.Pid,
-		stderr:   stderrBuf,
-		exitedCh: make(chan struct{}),
+		url:          fmt.Sprintf("http://127.0.0.1:%d", port),
+		password:     password,
+		isolatedRoot: spec.IsolatedRoot,
+		cmd:          cmd,
+		pid:          cmd.Process.Pid,
+		stderr:       stderrBuf,
+		exitedCh:     make(chan struct{}),
 	}
 
 	go func() {
@@ -273,9 +347,8 @@ func spawnAndWaitServer(ctx context.Context, spec serverSpawnSpec, env []string,
 	defer ticker.Stop()
 
 	for {
-		// Check health immediately on first tick too.
 		hctx, hcancel := context.WithTimeout(readyCtx, 500*time.Millisecond)
-		herr := spec.Client.Health(hctx, ms.url)
+		herr := spec.Client.Health(hctx, ms.url, ms.password)
 		hcancel()
 		if herr == nil {
 			return ms, nil
@@ -286,13 +359,14 @@ func spawnAndWaitServer(ctx context.Context, spec serverSpawnSpec, env []string,
 			ms.sigMu.Lock()
 			werr := ms.exitErr
 			ms.sigMu.Unlock()
-			return nil, fmt.Errorf("opencode serve exited before ready: %v (stderr: %s)", werr, ms.stderr.String())
+			return nil, fmt.Errorf("opencode serve exited before ready: %v (stderr: %s)", werr, sanitizeSecret(ms.stderr.String(), ms.password))
 		case <-readyCtx.Done():
 			ms.Stop(defaultServerStopWait)
+			safeStderr := sanitizeSecret(ms.stderr.String(), ms.password)
 			if ctx.Err() != nil {
-				return nil, fmt.Errorf("opencode serve canceled before ready: %w (stderr: %s)", ctx.Err(), ms.stderr.String())
+				return nil, fmt.Errorf("opencode serve canceled before ready: %w (stderr: %s)", ctx.Err(), safeStderr)
 			}
-			return nil, fmt.Errorf("opencode serve did not become healthy within %s: %v (stderr: %s)", spec.StartupTimeout, herr, ms.stderr.String())
+			return nil, fmt.Errorf("opencode serve did not become healthy within %s: %v (stderr: %s)", spec.StartupTimeout, herr, safeStderr)
 		case <-ticker.C:
 		}
 	}

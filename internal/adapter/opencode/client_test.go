@@ -18,13 +18,13 @@ func TestSSEReaderKeepaliveMultilineAndBound(t *testing.T) {
 	stream := strings.Join([]string{
 		": keepalive comment",
 		"",
-		"event: custom",
+		"event: message",
 		"id: 42",
-		"data: {\"type\":\"test\",",
-		"data: \"properties\":{\"k\":\"v\"}}",
+		"data: {\"id\":\"evt_1\",\"type\":\"test\",",
+		"data: \"data\":{\"k\":\"v\"}}",
 		"",
 		": another keepalive",
-		"data: {\"type\":\"done\",\"properties\":{}}",
+		"data: {\"id\":\"evt_2\",\"type\":\"done\",\"data\":{}}",
 		"",
 	}, "\n")
 
@@ -34,11 +34,11 @@ func TestSSEReaderKeepaliveMultilineAndBound(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Next 1: %v", err)
 	}
-	if ev1.Event != "custom" || ev1.ID != "42" {
+	if ev1.Event != "message" || ev1.ID != "42" {
 		t.Fatalf("ev1 metadata mismatch: %+v", ev1)
 	}
 	we1, err := DecodeWireEvent(ev1.Data)
-	if err != nil || we1.Type != "test" {
+	if err != nil || we1.Type != "test" || we1.ID != "evt_1" {
 		t.Fatalf("DecodeWireEvent 1: we=%+v err=%v", we1, err)
 	}
 
@@ -55,15 +55,13 @@ func TestSSEReaderKeepaliveMultilineAndBound(t *testing.T) {
 		t.Fatalf("expected io.EOF, got %v", err)
 	}
 
-	// Verify bounded line reader rejects lines exceeding limit.
 	oversized := "data: " + strings.Repeat("x", 200) + "\n\n"
 	bounded := NewSSEReaderBounded(strings.NewReader(oversized), 64)
 	if _, err := bounded.Next(); !errors.Is(err, ErrSSELineTooLong) {
 		t.Fatalf("expected ErrSSELineTooLong, got %v", err)
 	}
 
-	// Verify 128 KiB line succeeds under default 16 MiB bound (would fail 64 KiB bufio.Scanner!).
-	large := "data: {\"type\":\"big\",\"properties\":{\"blob\":\"" + strings.Repeat("z", 128*1024) + "\"}}\n\n"
+	large := "data: {\"id\":\"evt_big\",\"type\":\"big\",\"data\":{\"blob\":\"" + strings.Repeat("z", 128*1024) + "\"}}\n\n"
 	srLarge := NewSSEReader(strings.NewReader(large))
 	evLarge, err := srLarge.Next()
 	if err != nil {
@@ -75,25 +73,25 @@ func TestSSEReaderKeepaliveMultilineAndBound(t *testing.T) {
 	}
 }
 
-func TestClientHealthFallbackAndEndpoints(t *testing.T) {
-	// Test /health fallback when /global/health returns 404.
-	fallbackTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/health" {
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"ok":true}`))
-			return
-		}
-		http.NotFound(w, r)
+func TestClientV2InfoRejectsHTMLAndAuthenticatesEndpoints(t *testing.T) {
+	// Reject HTML SPA fallback on /api/info.
+	spaTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("<!doctype html><html><body>SPA</body></html>"))
 	}))
-	defer fallbackTS.Close()
+	defer spaTS.Close()
 
 	c := NewClient(nil)
-	if err := c.Health(context.Background(), fallbackTS.URL); err != nil {
-		t.Fatalf("Health fallback failed: %v", err)
+	if err := c.Health(context.Background(), spaTS.URL, ""); err == nil {
+		t.Fatalf("Health must reject HTML SPA fallback")
 	}
 
-	// Test full endpoints against fakeopencode server.
-	srv, err := fakeopencode.NewServer(fakeopencode.Options{StateDir: t.TempDir()})
+	const pw = "client-test-secret"
+	srv, err := fakeopencode.NewServer(fakeopencode.Options{
+		StateDir: t.TempDir(),
+		Password: pw,
+	})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
@@ -104,35 +102,53 @@ func TestClientHealthFallbackAndEndpoints(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	if err := c.Health(ctx, ts.URL); err != nil {
-		t.Fatalf("Health: %v", err)
+	// Unauthenticated must fail with ErrUnauthorized.
+	if err := c.Health(ctx, ts.URL, ""); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("unauth Health: got %v, want ErrUnauthorized", err)
+	}
+	if err := c.Health(ctx, ts.URL, "wrong-password"); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("wrong password Health: got %v, want ErrUnauthorized", err)
 	}
 
-	ses, err := c.CreateSession(ctx, ts.URL, CreateSessionReq{ID: "ses-client-1", Title: "client test"})
-	if err != nil || ses.ID != "ses-client-1" {
+	// Authenticated /api/info succeeds.
+	info, err := c.Info(ctx, ts.URL, pw)
+	if err != nil || info.Version == "" || info.PID <= 0 {
+		t.Fatalf("Info: info=%+v err=%v", info, err)
+	}
+
+	ses, err := c.CreateSession(ctx, ts.URL, pw, CreateSessionReq{
+		ID:    "ses_client_1",
+		Title: "client test",
+		Permissions: []PermissionRule{
+			{Action: "*", Resource: "*", Effect: "allow"},
+		},
+	})
+	if err != nil || ses.ID != "ses_client_1" {
 		t.Fatalf("CreateSession: ses=%+v err=%v", ses, err)
 	}
-	got, err := c.GetSession(ctx, ts.URL, "ses-client-1", "")
-	if err != nil || got.ID != "ses-client-1" {
+	got, err := c.GetSession(ctx, ts.URL, pw, "ses_client_1")
+	if err != nil || got.ID != "ses_client_1" {
 		t.Fatalf("GetSession: got=%+v err=%v", got, err)
 	}
-	if _, err := c.GetSession(ctx, ts.URL, "missing-id", ""); !errors.Is(err, ErrSessionNotFound) {
+	if _, err := c.GetSession(ctx, ts.URL, pw, "ses_missing"); !errors.Is(err, ErrSessionNotFound) {
 		t.Fatalf("GetSession missing: err=%v, want ErrSessionNotFound", err)
 	}
 
-	es, err := c.SubscribeEvents(ctx, ts.URL, "")
+	es, err := c.SubscribeEvents(ctx, ts.URL, pw)
 	if err != nil {
 		t.Fatalf("SubscribeEvents: %v", err)
 	}
 	defer func() { _ = es.Close() }()
 
-	if err := c.PostMessage(ctx, ts.URL, "ses-client-1", "", PostMessageReq{
-		Parts: []MessagePart{{Type: "text", Text: "hello client"}},
-	}); err != nil {
-		t.Fatalf("PostMessage: %v", err)
+	pResp, err := c.PostPrompt(ctx, ts.URL, pw, "ses_client_1", PostPromptReq{
+		Text:     "hello client",
+		Delivery: "queue",
+	})
+	if err != nil || pResp.SessionID != "ses_client_1" {
+		t.Fatalf("PostPrompt: resp=%+v err=%v", pResp, err)
 	}
 
-	sawIdle := false
+	sawSucceeded := false
 	for {
 		ev, err := es.NextEvent()
 		if err != nil {
@@ -142,21 +158,21 @@ func TestClientHealthFallbackAndEndpoints(t *testing.T) {
 		if err != nil {
 			continue
 		}
-		if we.Type == "session.idle" {
-			var props map[string]any
-			_ = json.Unmarshal(we.Properties, &props)
-			if props["sessionID"] == "ses-client-1" {
-				sawIdle = true
+		if we.Type == "session.execution.succeeded" {
+			var data map[string]any
+			_ = json.Unmarshal(we.Data, &data)
+			if data["sessionID"] == "ses_client_1" {
+				sawSucceeded = true
 				break
 			}
 		}
 	}
-	if !sawIdle {
-		t.Fatalf("did not observe session.idle")
+	if !sawSucceeded {
+		t.Fatalf("did not observe session.execution.succeeded")
 	}
 
-	forked, err := c.ForkSession(ctx, ts.URL, "ses-client-1", "", ForkSessionReq{ID: "ses-client-fork"})
-	if err != nil || forked.ID != "ses-client-fork" {
+	forked, err := c.ForkSession(ctx, ts.URL, pw, "ses_client_1", ForkSessionReq{})
+	if err != nil || !strings.HasPrefix(forked.ID, "ses_") || forked.ID == "ses_client_1" {
 		t.Fatalf("ForkSession: forked=%+v err=%v", forked, err)
 	}
 }

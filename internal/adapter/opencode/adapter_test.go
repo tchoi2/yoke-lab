@@ -156,17 +156,42 @@ func procAlive(pid int) bool {
 	return err == nil
 }
 
+func startFakeHTTPServer(t *testing.T, opts fakeopencode.Options) (string, *fakeopencode.Server) {
+	t.Helper()
+	srv, err := fakeopencode.NewServer(opts)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(func() {
+		srv.Close()
+		ts.CloseClientConnections()
+		ts.Close()
+	})
+	return ts.URL, srv
+}
+
 func TestSharedServerModeTwoAgentsShareOnePIDAndSleepPreservesServer(t *testing.T) {
 	env := newTestEnv(t, nil)
 	ctx := context.Background()
 
 	// Start 2 agents concurrently on shared server mode (Standalone: false).
+	// Give them distinct per-session AllowedTools/DisallowedTools to verify safe sharing!
+	polA := env.policy()
+	polA.PermissionMode = "bypassPermissions"
+	polA.AllowedTools = []string{"Read"}
+	polA.DisallowedTools = []string{"Bash"}
+
+	polB := env.policy()
+	polB.PermissionMode = "bypassPermissions"
+	polB.AllowedTools = []string{"Read", "Bash"}
+
 	respA, err := env.adp.StartOrWake(ctx, adapter.StartOrWakeReq{
 		AgentID:   "agent-a",
 		SessionID: "ses-a",
 		WorkDir:   env.dir,
 		WakeMode:  adapter.WakeModeFresh,
-		Policy:    env.policy(),
+		Policy:    polA,
 	})
 	if err != nil {
 		t.Fatalf("StartOrWake agent-a: %v", err)
@@ -176,7 +201,7 @@ func TestSharedServerModeTwoAgentsShareOnePIDAndSleepPreservesServer(t *testing.
 		SessionID: "ses-b",
 		WorkDir:   env.dir,
 		WakeMode:  adapter.WakeModeFresh,
-		Policy:    env.policy(),
+		Policy:    polB,
 	})
 	if err != nil {
 		t.Fatalf("StartOrWake agent-b: %v", err)
@@ -187,6 +212,30 @@ func TestSharedServerModeTwoAgentsShareOnePIDAndSleepPreservesServer(t *testing.
 	}
 	if pids := env.adp.OwnedPIDs(); len(pids) != 1 || pids[0] != respA.PID {
 		t.Fatalf("expected exactly 1 shared server PID in OwnedPIDs, got %v", pids)
+	}
+
+	// Verify shared server ALSO runs inside its own sealed isolated XDG root!
+	sharedRoot := env.adp.SharedServerRoot()
+	if sharedRoot == "" {
+		t.Fatalf("expected non-empty SharedServerRoot")
+	}
+	dbgReq, _ := http.NewRequest(http.MethodGet, env.adp.SharedServerURL()+"/api/debug/env", nil)
+	dbgReq.SetBasicAuth("opencode", env.adp.sharedServerPassword())
+	dbgResp, err := http.DefaultClient.Do(dbgReq)
+	if err != nil || dbgResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/debug/env on shared server: err=%v resp=%v", err, dbgResp)
+	}
+	var dbg map[string]any
+	_ = json.NewDecoder(dbgResp.Body).Decode(&dbg)
+	_ = dbgResp.Body.Close()
+	for _, k := range []string{"home", "xdg_config_home", "xdg_data_home", "xdg_state_home", "xdg_cache_home", "cwd"} {
+		v, _ := dbg[k].(string)
+		if !strings.HasPrefix(v, sharedRoot) {
+			t.Fatalf("shared server %s=%q outside sharedRoot %q", k, v, sharedRoot)
+		}
+	}
+	if dbg["opencode_disable_project_config"] != "true" {
+		t.Fatalf("shared server missing OPENCODE_DISABLE_PROJECT_CONFIG=true: %+v", dbg)
 	}
 
 	// Run turns concurrently on both agents to verify zero cross-session SSE event leakage!
@@ -211,6 +260,16 @@ func TestSharedServerModeTwoAgentsShareOnePIDAndSleepPreservesServer(t *testing.
 		t.Fatalf("agent-b turn failed or leaked: out=%+v err=%v", outB, errB)
 	}
 
+	// Verify per-session enforcement on shared server: agent-a blocks shell, agent-b allows shell!
+	outShellA, err := env.adp.RunTask(ctx, adapter.RunTaskReq{AgentID: "agent-a", TaskID: "t-a-shell", Prompt: "TOOL:shell"}, nil)
+	if err != nil || !strings.Contains(outShellA.Report, "TOOL_DENIED:shell") {
+		t.Fatalf("agent-a should deny shell: out=%+v err=%v", outShellA, err)
+	}
+	outShellB, err := env.adp.RunTask(ctx, adapter.RunTaskReq{AgentID: "agent-b", TaskID: "t-b-shell", Prompt: "TOOL:shell"}, nil)
+	if err != nil || !strings.Contains(outShellB.Report, "TOOL_OK:shell") {
+		t.Fatalf("agent-b should allow shell: out=%+v err=%v", outShellB, err)
+	}
+
 	// Sleep agent-a: lease released, shared server MUST stay alive for agent-b!
 	if err := env.adp.Sleep(ctx, "agent-a"); err != nil {
 		t.Fatalf("Sleep agent-a: %v", err)
@@ -230,13 +289,295 @@ func TestSharedServerModeTwoAgentsShareOnePIDAndSleepPreservesServer(t *testing.
 	assertFloatNear(t, outB2.UsageDelta.CostUSD, 0.000600, "agent-b warm delta")
 }
 
+func TestSharedServerPolicyMismatchFailsClosedAndReleasesLease(t *testing.T) {
+	env := newTestEnv(t, nil)
+	ctx := context.Background()
+
+	pol1 := env.policy()
+	pol1.Trimmed = true
+	pol1.MCPConfigJSON = `{"mcpServers":{}}`
+	pol1.SettingsJSON = `{"compaction":{"compact_at":"80%","keep_tail":"24k"}}`
+
+	if _, err := env.adp.StartOrWake(ctx, adapter.StartOrWakeReq{
+		AgentID:  "agent-1",
+		WorkDir:  env.dir,
+		WakeMode: adapter.WakeModeFresh,
+		Policy:   pol1,
+	}); err != nil {
+		t.Fatalf("StartOrWake agent-1: %v", err)
+	}
+
+	// Second agent with DIFFERENT server-level MCP config MUST fail closed with ErrPolicyMismatchSharedServer!
+	polDiffMCP := env.policy()
+	polDiffMCP.MCPConfigJSON = `{"mcpServers":{"docs-ro":{"enabled":true}}}`
+	polDiffMCP.SettingsJSON = pol1.SettingsJSON
+
+	_, err := env.adp.StartOrWake(ctx, adapter.StartOrWakeReq{
+		AgentID:    "agent-diff-mcp",
+		SessionKey: "ses_mismatch_mcp",
+		WorkDir:    env.dir,
+		WakeMode:   adapter.WakeModeFresh,
+		Policy:     polDiffMCP,
+	})
+	if !errors.Is(err, ErrPolicyMismatchSharedServer) {
+		t.Fatalf("expected ErrPolicyMismatchSharedServer for different MCP config, got %v", err)
+	}
+	if _, lerr := env.ds.GetSessionLease("ses_mismatch_mcp"); !errors.Is(lerr, store.ErrNotFound) {
+		t.Fatalf("lease must be released on ErrPolicyMismatchSharedServer, got %v", lerr)
+	}
+
+	// Second agent with DIFFERENT server-level SettingsJSON MUST ALSO fail closed!
+	polDiffSettings := env.policy()
+	polDiffSettings.Trimmed = true
+	polDiffSettings.MCPConfigJSON = pol1.MCPConfigJSON
+	polDiffSettings.SettingsJSON = `{"compaction":{"compact_at":"50%","keep_tail":"12k"}}`
+
+	_, err = env.adp.StartOrWake(ctx, adapter.StartOrWakeReq{
+		AgentID:    "agent-diff-settings",
+		SessionKey: "ses_mismatch_settings",
+		WorkDir:    env.dir,
+		WakeMode:   adapter.WakeModeFresh,
+		Policy:     polDiffSettings,
+	})
+	if !errors.Is(err, ErrPolicyMismatchSharedServer) {
+		t.Fatalf("expected ErrPolicyMismatchSharedServer for different SettingsJSON, got %v", err)
+	}
+	if _, lerr := env.ds.GetSessionLease("ses_mismatch_settings"); !errors.Is(lerr, store.ErrNotFound) {
+		t.Fatalf("lease must be released on settings mismatch, got %v", lerr)
+	}
+}
+
+func TestManagedServerAuthEnforcementAndPasswordNeverLeaks(t *testing.T) {
+	// Test BOTH shared mode and standalone mode auth (401 unauth vs 200 auth) + password secret hygiene!
+	envShared := newTestEnv(t, nil)
+	ctx := context.Background()
+
+	pol := envShared.policy()
+	pol.PermissionMode = "bypassPermissions"
+	resp, err := envShared.adp.StartOrWake(ctx, adapter.StartOrWakeReq{
+		AgentID:  "agent-auth",
+		WorkDir:  envShared.dir,
+		WakeMode: adapter.WakeModeFresh,
+		Policy:   pol,
+	})
+	if err != nil {
+		t.Fatalf("StartOrWake shared: %v", err)
+	}
+
+	pw := envShared.adp.sharedServerPassword()
+	if len(pw) != 64 {
+		t.Fatalf("expected 64-char random hex password, got len=%d", len(pw))
+	}
+
+	// Unauthenticated /api/info and /api/config MUST return HTTP 401.
+	for _, path := range []string{"/api/info", "/api/config"} {
+		r, gerr := http.Get(envShared.adp.SharedServerURL() + path)
+		if gerr != nil {
+			t.Fatalf("unauth GET %s: %v", path, gerr)
+		}
+		_ = r.Body.Close()
+		if r.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("unauth GET %s status=%d, want 401", path, r.StatusCode)
+		}
+	}
+
+	// Run a turn and capture all C6 events; assert password NEVER appears in C6 events, Descriptor, or argv!
+	sink := &collectingSink{}
+	out, err := envShared.adp.RunTask(ctx, adapter.RunTaskReq{
+		AgentID: "agent-auth",
+		TaskID:  "tsk-auth-1",
+		Prompt:  "TOOL_CALL inspect",
+	}, sink)
+	if err != nil || out.Status != adapter.TaskCompleted {
+		t.Fatalf("RunTask: out=%+v err=%v", out, err)
+	}
+
+	evBytes, _ := json.Marshal(sink.Events())
+	if strings.Contains(string(evBytes), pw) {
+		t.Fatalf("server password leaked into C6 events!")
+	}
+	descBytes, _ := json.Marshal(envShared.adp.Descriptor())
+	if strings.Contains(string(descBytes), pw) {
+		t.Fatalf("server password leaked into HarnessDescriptor!")
+	}
+	invBytes, err := os.ReadFile(filepath.Join(envShared.stateDir, "invocations.jsonl"))
+	if err != nil {
+		t.Fatalf("read invocations.jsonl: %v", err)
+	}
+	if strings.Contains(string(invBytes), pw) {
+		t.Fatalf("server password leaked into invocations.jsonl / argv!")
+	}
+
+	// Also verify PTY cmd.Args does NOT contain the password (only cmd.Env carries OPENCODE_SERVER_PASSWORD).
+	var ptyArgs []string
+	var sawEnvPW bool
+	origRunner := envShared.adp.defaultPTYRunner
+	envShared.adp.cfg.PTYRunner = func(pctx context.Context, cmd *exec.Cmd, req adapter.AttachPTYReq) error {
+		ptyArgs = slices.Clone(cmd.Args)
+		for _, kv := range cmd.Env {
+			if kv == "OPENCODE_SERVER_PASSWORD="+pw {
+				sawEnvPW = true
+			}
+		}
+		return origRunner(pctx, cmd, req)
+	}
+	var ptyOut bytes.Buffer
+	if err := envShared.adp.AttachPTY(ctx, adapter.AttachPTYReq{
+		AgentID:         "agent-auth",
+		NativeSessionID: resp.NativeSessionID,
+		WorkDir:         envShared.dir,
+		Policy:          pol,
+		Stdin:           strings.NewReader("/exit\n"),
+		Stdout:          &ptyOut,
+		Stderr:          &bytes.Buffer{},
+	}); err != nil {
+		t.Fatalf("AttachPTY: %v", err)
+	}
+	for _, arg := range ptyArgs {
+		if strings.Contains(arg, pw) {
+			t.Fatalf("server password leaked into PTY argv: %v", ptyArgs)
+		}
+	}
+	if !sawEnvPW || !strings.Contains(ptyOut.String(), "healthy=true") {
+		t.Fatalf("PTY did not authenticate via OPENCODE_SERVER_PASSWORD env: sawEnvPW=%v out=%q", sawEnvPW, ptyOut.String())
+	}
+
+	// Standalone servers MUST get distinct random passwords and reject unauthenticated requests with 401.
+	envStd := newTestEnv(t, func(cfg *Config) { cfg.Standalone = true })
+	if _, err := envStd.adp.StartOrWake(ctx, adapter.StartOrWakeReq{
+		AgentID: "std-auth-1", WorkDir: envStd.dir, WakeMode: adapter.WakeModeFresh, Policy: adapter.PolicyProfile{ReportCapBytes: 2048},
+	}); err != nil {
+		t.Fatalf("StartOrWake std-auth-1: %v", err)
+	}
+	if _, err := envStd.adp.StartOrWake(ctx, adapter.StartOrWakeReq{
+		AgentID: "std-auth-2", WorkDir: envStd.dir, WakeMode: adapter.WakeModeFresh, Policy: adapter.PolicyProfile{ReportCapBytes: 2048},
+	}); err != nil {
+		t.Fatalf("StartOrWake std-auth-2: %v", err)
+	}
+	w1 := envStd.adp.getWorker("std-auth-1")
+	w2 := envStd.adp.getWorker("std-auth-2")
+	if w1.serverPassword == "" || w2.serverPassword == "" || w1.serverPassword == w2.serverPassword || w1.serverPassword == pw {
+		t.Fatalf("expected unique random passwords per managed server")
+	}
+	rStd, err := http.Get(w1.serverURL + "/api/info")
+	if err != nil {
+		t.Fatalf("unauth GET standalone /api/info: %v", err)
+	}
+	_ = rStd.Body.Close()
+	if rStd.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 unauthenticated on standalone server, got %d", rStd.StatusCode)
+	}
+}
+
+func TestPolicyEnforcedOnFakeOpenCodeDeniedToolAndMCPBlocked(t *testing.T) {
+	const pw = "policy-test-pw"
+	tsURL, srv := startFakeHTTPServer(t, fakeopencode.Options{
+		StateDir: t.TempDir(),
+		Password: pw,
+	})
+	env := newTestEnv(t, func(cfg *Config) {
+		cfg.ServerURL = tsURL
+		cfg.ServerPassword = pw
+	})
+	ctx := context.Background()
+
+	pol := adapter.PolicyProfile{
+		Model:           "anthropic/fake-model-v2",
+		PermissionMode:  "bypassPermissions",
+		AllowedTools:    []string{"Read"},
+		DisallowedTools: []string{"Bash"},
+		MCPConfigJSON:   `{"mcpServers":{}}`,
+		Trimmed:         true,
+		ReportCapBytes:  2048,
+	}
+
+	start, err := env.adp.StartOrWake(ctx, adapter.StartOrWakeReq{
+		AgentID:  "agent-policy",
+		WorkDir:  env.dir,
+		WakeMode: adapter.WakeModeFresh,
+		Policy:   pol,
+	})
+	if err != nil {
+		t.Fatalf("StartOrWake: %v", err)
+	}
+
+	// Assert on the Permission.Ruleset actually received by fakeopencode!
+	gotRules := srv.SessionPermissions(start.NativeSessionID)
+	if len(gotRules) == 0 {
+		t.Fatalf("fakeopencode received empty Permission.Ruleset")
+	}
+	hasDenyShell, hasDenyBash, hasDenyMCP, hasAllowRead := false, false, false, false
+	for _, r := range gotRules {
+		if r.Action == "shell" && r.Effect == "deny" {
+			hasDenyShell = true
+		}
+		if r.Action == "bash" && r.Effect == "deny" {
+			hasDenyBash = true
+		}
+		if r.Action == "mcp_*" && r.Effect == "deny" {
+			hasDenyMCP = true
+		}
+		if r.Action == "read" && r.Effect == "allow" {
+			hasAllowRead = true
+		}
+	}
+	if !hasDenyShell || !hasDenyBash || !hasDenyMCP || !hasAllowRead {
+		t.Fatalf("expected shell/bash/mcp_* deny + read allow in received ruleset, got %+v", gotRules)
+	}
+
+	// 1. Denied tools (shell, bash, mcp_secret_query) MUST fail with tool.result is_error=true and NEVER execute!
+	for _, tool := range []string{"shell", "bash", "mcp_secret_query"} {
+		sink := &collectingSink{}
+		out, err := env.adp.RunTask(ctx, adapter.RunTaskReq{
+			AgentID: "agent-policy",
+			TaskID:  "tsk-deny-" + tool,
+			Prompt:  "TOOL:" + tool,
+		}, sink)
+		if err != nil || !strings.Contains(out.Report, "TOOL_DENIED:"+tool) {
+			t.Fatalf("expected TOOL_DENIED:%s, got out=%+v err=%v", tool, out, err)
+		}
+		sawToolErr := false
+		for _, ev := range sink.Events() {
+			if ev.Type == "tool.result" && ev.Payload["is_error"] == true {
+				sawToolErr = true
+			}
+		}
+		if !sawToolErr {
+			t.Fatalf("expected C6 tool.result is_error=true for denied tool %s", tool)
+		}
+	}
+
+	// 2. Allowed tool (read) MUST succeed and execute!
+	outRead, err := env.adp.RunTask(ctx, adapter.RunTaskReq{
+		AgentID: "agent-policy",
+		TaskID:  "tsk-allow-read",
+		Prompt:  "TOOL:read",
+	}, nil)
+	if err != nil || !strings.Contains(outRead.Report, "TOOL_OK:read") {
+		t.Fatalf("expected TOOL_OK:read, got out=%+v err=%v", outRead, err)
+	}
+
+	denied := srv.DeniedToolAttempts(start.NativeSessionID)
+	executed := srv.ExecutedTools(start.NativeSessionID)
+	for _, tool := range []string{"shell", "bash", "mcp_secret_query"} {
+		if !slices.Contains(denied, tool) {
+			t.Fatalf("expected %s in fakeopencode DeniedToolAttempts, got %v", tool, denied)
+		}
+		if slices.Contains(executed, tool) {
+			t.Fatalf("denied tool %s unexpectedly executed: %v", tool, executed)
+		}
+	}
+	if !slices.Contains(executed, "read") {
+		t.Fatalf("expected read in fakeopencode ExecutedTools, got %v", executed)
+	}
+}
+
 func TestStandaloneModeSpawnsPrivateServerAndTearsDownToZeroProcessesOnSleep(t *testing.T) {
 	env := newTestEnv(t, func(cfg *Config) {
 		cfg.Standalone = true
 	})
 	ctx := context.Background()
 
-	// Do NOT set FAKE_OPENCODE_STATE_DIR so fake-opencode uses the isolated XDG_DATA_HOME.
 	policy := adapter.PolicyProfile{
 		Model:          "anthropic/fake-model-v2",
 		ReportCapBytes: 2048,
@@ -264,7 +605,6 @@ func TestStandaloneModeSpawnsPrivateServerAndTearsDownToZeroProcessesOnSleep(t *
 		t.Fatalf("standalone turn 1: out=%+v err=%v", out1, err)
 	}
 
-	// Sleep tears down private server process group to 0 processes!
 	if err := env.adp.Sleep(ctx, "standalone-1"); err != nil {
 		t.Fatalf("Sleep standalone-1: %v", err)
 	}
@@ -275,7 +615,6 @@ func TestStandaloneModeSpawnsPrivateServerAndTearsDownToZeroProcessesOnSleep(t *
 		t.Fatalf("standalone server PID %d still alive after Sleep", resp1.PID)
 	}
 
-	// Wake back up with WakeModeResume -> fresh PID, same isolated XDG state, memory intact, delta cost intact!
 	resp2, err := env.adp.StartOrWake(ctx, adapter.StartOrWakeReq{
 		AgentID:         "standalone-1",
 		NativeSessionID: resp1.NativeSessionID,
@@ -301,23 +640,8 @@ func TestStandaloneModeSpawnsPrivateServerAndTearsDownToZeroProcessesOnSleep(t *
 	assertFloatNear(t, out2.UsageDelta.CostUSD, 0.000600, "standalone resumed delta (no double counting)")
 }
 
-func startFakeHTTPServer(t *testing.T, opts fakeopencode.Options) string {
-	t.Helper()
-	srv, err := fakeopencode.NewServer(opts)
-	if err != nil {
-		t.Fatalf("NewServer: %v", err)
-	}
-	ts := httptest.NewServer(srv.Handler())
-	t.Cleanup(func() {
-		srv.Close()
-		ts.CloseClientConnections()
-		ts.Close()
-	})
-	return ts.URL
-}
-
 func TestRunTaskEventsCapReportUnknownEventsAndCostReset(t *testing.T) {
-	tsURL := startFakeHTTPServer(t, fakeopencode.Options{StateDir: t.TempDir()})
+	tsURL, _ := startFakeHTTPServer(t, fakeopencode.Options{StateDir: t.TempDir()})
 	env := newTestEnv(t, func(cfg *Config) {
 		cfg.ServerURL = tsURL
 	})
@@ -348,9 +672,13 @@ func TestRunTaskEventsCapReportUnknownEventsAndCostReset(t *testing.T) {
 		case "turn.started":
 			sawStarted = true
 		case "tool.called":
-			sawToolCall = true
+			if ev.Payload["tool_name"] == "read" {
+				sawToolCall = true
+			}
 		case "tool.result":
-			sawToolRes = true
+			if ev.Payload["tool_name"] == "read" && ev.Payload["is_error"] == false {
+				sawToolRes = true
+			}
 		case "llm.response":
 			sawLLM = true
 		case "task.completed":
@@ -362,7 +690,7 @@ func TestRunTaskEventsCapReportUnknownEventsAndCostReset(t *testing.T) {
 			sawStarted, sawToolCall, sawToolRes, sawLLM, sawCompleted)
 	}
 
-	// 2. Report cap enforcement
+	// 2. Report cap enforcement (ReportCapBytes = 2048)
 	outBig, err := env.adp.RunTask(ctx, adapter.RunTaskReq{
 		AgentID: "agent-events",
 		TaskID:  "tsk-big",
@@ -422,7 +750,7 @@ func TestRunTaskEventsCapReportUnknownEventsAndCostReset(t *testing.T) {
 }
 
 func TestDeliverActiveTurnGuardAndMidTurnSteer(t *testing.T) {
-	tsURL := startFakeHTTPServer(t, fakeopencode.Options{StateDir: t.TempDir()})
+	tsURL, _ := startFakeHTTPServer(t, fakeopencode.Options{StateDir: t.TempDir()})
 	env := newTestEnv(t, func(cfg *Config) { cfg.ServerURL = tsURL })
 	ctx := context.Background()
 
@@ -471,7 +799,7 @@ func TestDeliverActiveTurnGuardAndMidTurnSteer(t *testing.T) {
 }
 
 func TestFencedInterruptAndCancelTask(t *testing.T) {
-	tsURL := startFakeHTTPServer(t, fakeopencode.Options{StateDir: t.TempDir()})
+	tsURL, _ := startFakeHTTPServer(t, fakeopencode.Options{StateDir: t.TempDir()})
 	env := newTestEnv(t, func(cfg *Config) { cfg.ServerURL = tsURL })
 	ctx := context.Background()
 
@@ -483,7 +811,6 @@ func TestFencedInterruptAndCancelTask(t *testing.T) {
 		t.Fatalf("StartOrWake: %v", err)
 	}
 
-	// Turn 1: stale expectedTurn (99) is a no-op; matching expectedTurn (1) aborts cleanly!
 	var staleErr, matchErr error
 	intDone := make(chan struct{})
 	var once sync.Once
@@ -509,11 +836,10 @@ func TestFencedInterruptAndCancelTask(t *testing.T) {
 	if err != nil || staleErr != nil || matchErr != nil {
 		t.Fatalf("interrupt errors: run=%v stale=%v match=%v", err, staleErr, matchErr)
 	}
-	if out1.Status != adapter.TaskFailed || !strings.Contains(out1.Report, "ABORTED_CLEANLY") {
-		t.Fatalf("expected aborted turn 1, got %+v", out1)
+	if out1.Status != adapter.TaskFailed || !strings.Contains(out1.Error, "interrupted") {
+		t.Fatalf("expected interrupted turn 1, got %+v", out1)
 	}
 
-	// Turn 2: CancelTask marks canceled and aborts cleanly while keeping worker alive!
 	var cancelOnce sync.Once
 	sink2 := &collectingSink{
 		onEv: func(ev adapter.Event) {
@@ -535,7 +861,6 @@ func TestFencedInterruptAndCancelTask(t *testing.T) {
 		t.Fatalf("expected TaskCanceled, got out=%+v err=%v", out2, err)
 	}
 
-	// Turn 3: worker is still awake and healthy!
 	out3, err := env.adp.RunTask(ctx, adapter.RunTaskReq{
 		AgentID: "agent-int",
 		TaskID:  "tsk-after",
@@ -549,11 +874,10 @@ func TestFencedInterruptAndCancelTask(t *testing.T) {
 func TestRespondPermissionValidationBeforeDeleteAndTransportRestore(t *testing.T) {
 	srv, _ := fakeopencode.NewServer(fakeopencode.Options{StateDir: t.TempDir()})
 
-	// Wrap handler to inject a single transient 500 error on the first valid permission POST.
 	var failFirstPost sync.Mutex
 	shouldFailOnce := true
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.Contains(r.URL.Path, "/permissions/") && r.Method == http.MethodPost {
+		if strings.Contains(r.URL.Path, "/permission/") && strings.HasSuffix(r.URL.Path, "/reply") && r.Method == http.MethodPost {
 			failFirstPost.Lock()
 			fail := shouldFailOnce
 			shouldFailOnce = false
@@ -589,15 +913,12 @@ func TestRespondPermissionValidationBeforeDeleteAndTransportRestore(t *testing.T
 			if ev.Layer == adapter.LayerLifecycle && ev.Type == "agent.blocked" {
 				sawBlocked = true
 				reqID, _ := ev.Payload["request_id"].(string)
-				// 1. Invalid decision MUST fail BEFORE removing pending permission.
 				invalidErr = env.adp.RespondPermission(ctx, adapter.PermissionDecision{
 					AgentID: "agent-perm", RequestID: reqID, Behavior: "invalid_mode",
 				})
-				// 2. Transport/HTTP 500 error MUST restore pending permission since worker is open.
 				transientErr = env.adp.RespondPermission(ctx, adapter.PermissionDecision{
 					AgentID: "agent-perm", RequestID: reqID, Behavior: adapter.PermissionAllow,
 				})
-				// 3. Retry MUST succeed and emit agent.resumed!
 				retryErr = env.adp.RespondPermission(ctx, adapter.PermissionDecision{
 					AgentID: "agent-perm", RequestID: reqID, Behavior: adapter.PermissionAllow,
 				})
@@ -611,7 +932,7 @@ func TestRespondPermissionValidationBeforeDeleteAndTransportRestore(t *testing.T
 	out, err := env.adp.RunTask(ctx, adapter.RunTaskReq{
 		AgentID: "agent-perm",
 		TaskID:  "tsk-perm",
-		Prompt:  "ASK_PERM bash",
+		Prompt:  "ASK_PERM shell",
 	}, sink)
 	if invalidErr == nil || transientErr == nil || retryErr != nil {
 		t.Fatalf("permission retry sequence failed: invalid=%v transient=%v retry=%v", invalidErr, transientErr, retryErr)
@@ -622,7 +943,7 @@ func TestRespondPermissionValidationBeforeDeleteAndTransportRestore(t *testing.T
 }
 
 func TestHandleResultKeepsTurnActiveUntilEventsEmitted(t *testing.T) {
-	tsURL := startFakeHTTPServer(t, fakeopencode.Options{StateDir: t.TempDir()})
+	tsURL, _ := startFakeHTTPServer(t, fakeopencode.Options{StateDir: t.TempDir()})
 	env := newTestEnv(t, func(cfg *Config) { cfg.ServerURL = tsURL })
 	ctx := context.Background()
 
@@ -711,7 +1032,6 @@ func TestLeaseLossAbortsTurnAndTearsDownStandaloneServer(t *testing.T) {
 		t.Fatalf("turn did not reach tool.called")
 	}
 
-	// Simulate lease loss: release lease and let another holder take it.
 	lease, err := env.ds.GetSessionLease(resp.SessionKey)
 	if err != nil {
 		t.Fatalf("GetSessionLease: %v", err)
@@ -729,7 +1049,6 @@ func TestLeaseLossAbortsTurnAndTearsDownStandaloneServer(t *testing.T) {
 		t.Fatalf("RunTask did not abort promptly on lease loss")
 	}
 
-	// Wait for standalone server teardown.
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		if len(env.adp.OwnedPIDs()) == 0 && !procAlive(srvPID) {
@@ -748,7 +1067,6 @@ func TestAttachPTYHandoffLeaseLossProcessGroupAndUnrelatedSessionSafety(t *testi
 	})
 	ctx := context.Background()
 
-	// 1. Start headless worker on sidLive under agent-pty.
 	respLive, err := env.adp.StartOrWake(ctx, adapter.StartOrWakeReq{
 		AgentID:  "agent-pty",
 		WorkDir:  env.dir,
@@ -759,7 +1077,6 @@ func TestAttachPTYHandoffLeaseLossProcessGroupAndUnrelatedSessionSafety(t *testi
 		t.Fatalf("StartOrWake sidLive: %v", err)
 	}
 
-	// 2. AttachPTY under SAME agentID but targeting DIFFERENT session sidOther MUST NOT stop sidLive!
 	sidOther := "ses_other_" + uuid.NewString()
 	var otherOut bytes.Buffer
 	if err := env.adp.AttachPTY(ctx, adapter.AttachPTYReq{
@@ -776,7 +1093,7 @@ func TestAttachPTYHandoffLeaseLossProcessGroupAndUnrelatedSessionSafety(t *testi
 	if !strings.Contains(otherOut.String(), "FAKE_OPENCODE_PTY") || !strings.Contains(otherOut.String(), "healthy=true") {
 		t.Fatalf("unexpected PTY output: %q", otherOut.String())
 	}
-	// sidLive MUST still be awake!
+
 	outStill, err := env.adp.RunTask(ctx, adapter.RunTaskReq{
 		AgentID: "agent-pty",
 		TaskID:  "tsk-still",
@@ -786,7 +1103,6 @@ func TestAttachPTYHandoffLeaseLossProcessGroupAndUnrelatedSessionSafety(t *testi
 		t.Fatalf("unrelated sidLive worker was disrupted by AttachPTY on sidOther: out=%+v err=%v", outStill, err)
 	}
 
-	// 3. AttachPTY on sidLive stops the headless worker cleanly first and runs interactive opencode --server <url> --session <id>.
 	var ptyArgs []string
 	var ptyOut bytes.Buffer
 	origRunner := env.adp.defaultPTYRunner
@@ -815,15 +1131,13 @@ func TestAttachPTYHandoffLeaseLossProcessGroupAndUnrelatedSessionSafety(t *testi
 		t.Fatalf("expected PTY lease released after exit, got %v", err)
 	}
 
-	// 4. Verify PTY lease loss cancels ptyCtx AND kills process group grandchild!
 	grandchildFile := filepath.Join(env.dir, "pty-gc.pid")
 	ptyScript := filepath.Join(env.dir, "pty-group.sh")
 	scriptBody := "#!/bin/sh\nsleep 30 &\necho $! > " + grandchildFile + "\nwait\n"
 	if err := os.WriteFile(ptyScript, []byte(scriptBody), 0o700); err != nil {
 		t.Fatalf("write pty script: %v", err)
 	}
-	// Point adapter at external server URL so Binary is only invoked for PTY.
-	tsURL := startFakeHTTPServer(t, fakeopencode.Options{StateDir: env.stateDir})
+	tsURL, _ := startFakeHTTPServer(t, fakeopencode.Options{StateDir: env.stateDir})
 
 	ptyAdp, err := New(Config{
 		Binary:    ptyScript,
@@ -894,8 +1208,7 @@ func TestAttachPTYHandoffLeaseLossProcessGroupAndUnrelatedSessionSafety(t *testi
 }
 
 func TestForkDoesNotMutateSourceAndSyncMessageServerWorks(t *testing.T) {
-	// Also test SyncMessage: true (blocking POST /session/{id}/message) to verify both async and blocking servers!
-	tsURL := startFakeHTTPServer(t, fakeopencode.Options{
+	tsURL, _ := startFakeHTTPServer(t, fakeopencode.Options{
 		StateDir:    t.TempDir(),
 		SyncMessage: true,
 	})
@@ -921,16 +1234,39 @@ func TestForkDoesNotMutateSourceAndSyncMessageServerWorks(t *testing.T) {
 		t.Fatalf("turn 1: out=%+v err=%v", out1, err)
 	}
 
-	forkID := "ses_fork_" + uuid.NewString()
 	fResp, err := env.adp.Fork(ctx, adapter.ForkReq{
 		SourceNativeID: start.NativeSessionID,
-		TargetNativeID: forkID,
 		WorkDir:        env.dir,
 		Policy:         env.policy(),
-		Prompt:         "REMEMBER:FORK-BRANCH",
 	})
-	if err != nil || fResp.NativeSessionID != forkID {
+	if err != nil || !strings.HasPrefix(fResp.NativeSessionID, "ses_") || fResp.NativeSessionID == start.NativeSessionID {
 		t.Fatalf("Fork: resp=%+v err=%v", fResp, err)
+	}
+
+	// Wake forked child -> inherits ROOT-STATE, then mutate ONLY fork to FORK-BRANCH.
+	if _, err := env.adp.StartOrWake(ctx, adapter.StartOrWakeReq{
+		AgentID:         "agent-fork-child",
+		NativeSessionID: fResp.NativeSessionID,
+		WorkDir:         env.dir,
+		WakeMode:        adapter.WakeModeResume,
+		Policy:          env.policy(),
+	}); err != nil {
+		t.Fatalf("StartOrWake fork child: %v", err)
+	}
+	outInherited, err := env.adp.RunTask(ctx, adapter.RunTaskReq{
+		AgentID: "agent-fork-child",
+		TaskID:  "tsk-f-inh",
+		Prompt:  "RECALL",
+	}, nil)
+	if err != nil || !strings.Contains(outInherited.Report, "ROOT-STATE") {
+		t.Fatalf("fork child did not inherit ROOT-STATE: out=%+v err=%v", outInherited, err)
+	}
+	if _, err := env.adp.RunTask(ctx, adapter.RunTaskReq{
+		AgentID: "agent-fork-child",
+		TaskID:  "tsk-f-mut",
+		Prompt:  "REMEMBER:FORK-BRANCH",
+	}, nil); err != nil {
+		t.Fatalf("mutate fork child: %v", err)
 	}
 
 	// Source session must remain unmutated!
@@ -943,16 +1279,6 @@ func TestForkDoesNotMutateSourceAndSyncMessageServerWorks(t *testing.T) {
 		t.Fatalf("source session mutated by Fork: out=%+v err=%v", outSrc, err)
 	}
 
-	// Forked session has FORK-BRANCH!
-	if _, err := env.adp.StartOrWake(ctx, adapter.StartOrWakeReq{
-		AgentID:         "agent-fork-child",
-		NativeSessionID: forkID,
-		WorkDir:         env.dir,
-		WakeMode:        adapter.WakeModeResume,
-		Policy:          env.policy(),
-	}); err != nil {
-		t.Fatalf("StartOrWake fork child: %v", err)
-	}
 	outFork, err := env.adp.RunTask(ctx, adapter.RunTaskReq{
 		AgentID: "agent-fork-child",
 		TaskID:  "tsk-f3",
@@ -1017,7 +1343,7 @@ func TestTerminateForceAbortsAndKillsStandalone(t *testing.T) {
 }
 
 func TestStartOrWakeWaitsForDyingWorkerAndRespectsCtxDone(t *testing.T) {
-	tsURL := startFakeHTTPServer(t, fakeopencode.Options{StateDir: t.TempDir()})
+	tsURL, _ := startFakeHTTPServer(t, fakeopencode.Options{StateDir: t.TempDir()})
 	env := newTestEnv(t, func(cfg *Config) { cfg.ServerURL = tsURL })
 	ctx := context.Background()
 
@@ -1030,13 +1356,11 @@ func TestStartOrWakeWaitsForDyingWorkerAndRespectsCtxDone(t *testing.T) {
 		t.Fatalf("StartOrWake: %v", err)
 	}
 
-	// Mark worker closed while its SSE loop is still exiting (exitedCh still open).
 	w := env.adp.getWorker("agent-dying")
 	w.mu.Lock()
 	w.closed = true
 	w.mu.Unlock()
 
-	// StartOrWake with short ctx MUST return context.DeadlineExceeded instead of returning the dying worker!
 	shortCtx, cancel := context.WithTimeout(ctx, 80*time.Millisecond)
 	defer cancel()
 	_, err = env.adp.StartOrWake(shortCtx, adapter.StartOrWakeReq{
@@ -1049,12 +1373,10 @@ func TestStartOrWakeWaitsForDyingWorkerAndRespectsCtxDone(t *testing.T) {
 		t.Fatalf("expected DeadlineExceeded waiting on dying worker, got %v", err)
 	}
 
-	// Now let the dying worker finish teardown cleanly.
 	w.streamCancel()
 	w.closeActiveStream()
 	<-w.exitedCh
 
-	// Replacement StartOrWake succeeds cleanly.
 	resp2, err := env.adp.StartOrWake(ctx, adapter.StartOrWakeReq{
 		AgentID:         "agent-dying",
 		NativeSessionID: resp.NativeSessionID,
@@ -1073,21 +1395,16 @@ func TestStartOrWakeWaitsForDyingWorkerAndRespectsCtxDone(t *testing.T) {
 	if err != nil || out.Status != adapter.TaskCompleted {
 		t.Fatalf("RunTask on replacement failed: out=%+v err=%v", out, err)
 	}
-
-	// Sanity check unused json import avoided
-	_ = json.Valid([]byte(`{}`))
 }
 
 func TestIdleSSEReconnectGatesRunTaskAndNeverMissesEvents(t *testing.T) {
 	srv, _ := fakeopencode.NewServer(fakeopencode.Options{StateDir: t.TempDir()})
 
-	// First /event connection closes right after sending server.connected, simulating
-	// an idle SSE disconnect; second /event connection stays open normally.
 	var mu sync.Mutex
 	eventCalls := 0
 	secondConnected := make(chan struct{})
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/event" {
+		if r.URL.Path == "/api/event" {
 			mu.Lock()
 			eventCalls++
 			callNum := eventCalls
@@ -1095,16 +1412,14 @@ func TestIdleSSEReconnectGatesRunTaskAndNeverMissesEvents(t *testing.T) {
 			if callNum == 1 {
 				w.Header().Set("Content-Type", "text/event-stream")
 				w.WriteHeader(http.StatusOK)
-				_, _ = w.Write([]byte("data: {\"type\":\"server.connected\",\"properties\":{}}\n\n"))
+				_, _ = w.Write([]byte("data: {\"id\":\"evt_0\",\"type\":\"server.connected\",\"data\":{}}\n\n"))
 				if f, ok := w.(http.Flusher); ok {
 					f.Flush()
 				}
-				// Drop idle SSE connection abruptly after a brief moment.
 				time.Sleep(30 * time.Millisecond)
 				return
 			}
 			if callNum == 2 {
-				// Delay reconnect slightly so RunTask must block on streamConnected!
 				time.Sleep(80 * time.Millisecond)
 				close(secondConnected)
 			}
@@ -1128,7 +1443,6 @@ func TestIdleSSEReconnectGatesRunTaskAndNeverMissesEvents(t *testing.T) {
 		t.Fatalf("StartOrWake: %v", err)
 	}
 
-	// Wait until first SSE drop triggers reconnect, then immediately call RunTask.
 	time.Sleep(50 * time.Millisecond)
 	out, err := env.adp.RunTask(ctx, adapter.RunTaskReq{
 		AgentID: "agent-reconn",
@@ -1150,8 +1464,7 @@ func TestMidTurnSSEDisconnectFailsTurnWithoutHangAndReleasesLease(t *testing.T) 
 	srv, _ := fakeopencode.NewServer(fakeopencode.Options{StateDir: t.TempDir()})
 	dropStream := make(chan struct{})
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/event" {
-			// Proxy SSE stream but allow test to force-close mid-turn!
+		if r.URL.Path == "/api/event" {
 			ctx, cancel := context.WithCancel(r.Context())
 			go func() {
 				select {
@@ -1199,7 +1512,6 @@ func TestMidTurnSSEDisconnectFailsTurnWithoutHangAndReleasesLease(t *testing.T) 
 		t.Fatalf("expected TaskFailed on mid-turn SSE drop: out=%+v err=%v", out, runErr)
 	}
 
-	// Lease MUST be released after worker exits on mid-turn stream disconnect.
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		if _, lerr := env.ds.GetSessionLease(resp.SessionKey); errors.Is(lerr, store.ErrNotFound) {
@@ -1214,8 +1526,7 @@ func TestServerGeneratedSessionIDReKeysSingleWriterLease(t *testing.T) {
 	srv, _ := fakeopencode.NewServer(fakeopencode.Options{StateDir: t.TempDir()})
 	const serverAssignedID = "ses_server_authoritative_99"
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/session" && r.Method == http.MethodPost {
-			// Rewrite CreateSession request to force serverAssignedID (like real opencode).
+		if r.URL.Path == "/api/session" && r.Method == http.MethodPost {
 			req2 := r.Clone(r.Context())
 			req2.Body = http.NoBody
 			var body map[string]any
@@ -1253,7 +1564,6 @@ func TestServerGeneratedSessionIDReKeysSingleWriterLease(t *testing.T) {
 		t.Fatalf("expected lease re-keyed to %q, got resp=%+v", serverAssignedID, resp)
 	}
 
-	// Second adapter trying to AttachPTY on serverAssignedID MUST get store.ErrLeaseHeld!
 	adp2, err := New(Config{
 		Binary:    getSharedFakeBinary(t),
 		ServerURL: ts.URL,
@@ -1313,14 +1623,14 @@ func TestStandaloneAttachPTYTearsDownPrivateServerOnExit(t *testing.T) {
 	}
 }
 
-func TestMultiMessageTurnSumsTokensAndCostsPerMessageID(t *testing.T) {
+func TestMultiStepTurnSumsTokensAndCostsPerAssistantMessageID(t *testing.T) {
 	env := newTestEnv(t, nil)
 	w := &worker{
 		adapter:         env.adp,
-		agentID:         "agent-multi-msg",
-		sessionID:       "ses-multi",
-		sessionKey:      "ses-multi",
-		nativeSessionID: "ses-multi",
+		agentID:         "agent-multi-step",
+		sessionID:       "ses_multi",
+		sessionKey:      "ses_multi",
+		nativeSessionID: "ses_multi",
 		policy:          adapter.PolicyProfile{ReportCapBytes: 2048},
 		pendingPerms:    make(map[string]*pendingPerm),
 	}
@@ -1328,55 +1638,53 @@ func TestMultiMessageTurnSumsTokensAndCostsPerMessageID(t *testing.T) {
 	doneCh := make(chan turnDone, 1)
 	w.currentTask = &activeTurn{
 		taskID:          "task-multi",
-		sessionID:       "ses-multi",
+		sessionID:       "ses_multi",
 		turnSeq:         1,
 		sink:            sink,
 		doneCh:          doneCh,
 		finishedCh:      make(chan struct{}),
 		startedAt:       env.adp.now(),
+		toolNames:       make(map[string]string),
 		emittedToolCall: make(map[string]bool),
 		emittedToolRes:  make(map[string]bool),
 		usage: usageAcc{
-			msgCosts: make(map[string]float64),
+			stepCosts:  make(map[string]float64),
+			stepTokens: make(map[string]tokenCounts),
 		},
 	}
 	w.turnActive = true
 
-	// Step 1 (msg_1): partial update then final update (same ID -> idempotent overwrite).
+	// Step 1 (msg_1): model metadata + tokens/cost
 	w.handleWireEvent(WireEvent{
-		Type: "message.updated",
-		Properties: json.RawMessage(`{
-			"info": {
-				"id": "msg_1", "sessionID": "ses-multi", "role": "assistant",
-				"providerID": "anthropic", "modelID": "claude-sonnet", "cost": 0.01,
-				"tokens": {"input": 50, "output": 10, "cache": {"read": 100, "write_5m": 20, "write_1h": 5}}
-			}
+		Type: "session.step.started",
+		Data: json.RawMessage(`{"sessionID":"ses_multi","assistantMessageID":"msg_1","model":{"providerID":"anthropic","id":"claude-sonnet"}}`),
+	})
+	w.handleWireEvent(WireEvent{
+		Type: "session.step.ended",
+		Data: json.RawMessage(`{
+			"sessionID": "ses_multi", "assistantMessageID": "msg_1", "finish": "tool-calls", "cost": 0.02,
+			"tokens": {"input": 100, "output": 30, "reasoning": 0, "cache": {"read": 500, "write_5m": 40, "write_1h": 10}}
+		}`),
+	})
+	// Step 2 (msg_2): second assistant step after tool execution (distinct ID -> summed)
+	w.handleWireEvent(WireEvent{
+		Type: "session.step.ended",
+		Data: json.RawMessage(`{
+			"sessionID": "ses_multi", "assistantMessageID": "msg_2", "finish": "stop", "cost": 0.03,
+			"tokens": {"input": 120, "output": 45, "reasoning": 0, "cache": {"read": 900, "write": 15}}
 		}`),
 	})
 	w.handleWireEvent(WireEvent{
-		Type: "message.updated",
-		Properties: json.RawMessage(`{
-			"info": {
-				"id": "msg_1", "sessionID": "ses-multi", "role": "assistant",
-				"providerID": "anthropic", "modelID": "claude-sonnet", "cost": 0.02,
-				"tokens": {"input": 100, "output": 30, "cache": {"read": 500, "write_5m": 40, "write_1h": 10}}
-			}
-		}`),
-	})
-	// Step 2 (msg_2): second assistant message after tool execution (distinct ID -> summed).
-	w.handleWireEvent(WireEvent{
-		Type: "message.updated",
-		Properties: json.RawMessage(`{
-			"info": {
-				"id": "msg_2", "sessionID": "ses-multi", "role": "assistant",
-				"providerID": "anthropic", "modelID": "claude-sonnet", "cost": 0.03,
-				"tokens": {"input": 120, "output": 45, "cache": {"read": 900, "write": 15}}
-			}
-		}`),
+		Type: "session.text.ended",
+		Data: json.RawMessage(`{"sessionID":"ses_multi","assistantMessageID":"msg_2","ordinal":0,"text":"done"}`),
 	})
 	w.handleWireEvent(WireEvent{
-		Type:       "session.idle",
-		Properties: json.RawMessage(`{"sessionID": "ses-multi", "report": "done"}`),
+		Type: "session.usage.updated",
+		Data: json.RawMessage(`{"sessionID":"ses_multi","cost":0.05}`),
+	})
+	w.handleWireEvent(WireEvent{
+		Type: "session.execution.succeeded",
+		Data: json.RawMessage(`{"sessionID":"ses_multi"}`),
 	})
 
 	res := <-doneCh
@@ -1402,6 +1710,9 @@ func TestMultiMessageTurnSumsTokensAndCostsPerMessageID(t *testing.T) {
 	if math.Abs(u.CostUSD-0.05) > 1e-9 {
 		t.Errorf("CostUSD = %v, want 0.05", u.CostUSD)
 	}
+	if u.Provider != "anthropic" || u.Model != "claude-sonnet" {
+		t.Errorf("provider/model = %q/%q, want anthropic/claude-sonnet", u.Provider, u.Model)
+	}
 }
 
 func TestCancelTaskConcurrentWithStreamDisconnectNoRace(t *testing.T) {
@@ -1412,17 +1723,18 @@ func TestCancelTaskConcurrentWithStreamDisconnectNoRace(t *testing.T) {
 
 		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch {
-			case r.URL.Path == "/global/health" || r.URL.Path == "/health":
-				w.WriteHeader(http.StatusOK)
-				_, _ = w.Write([]byte(`{"healthy":true}`))
-			case r.URL.Path == "/session" && r.Method == http.MethodPost:
+			case r.URL.Path == "/api/info":
 				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(`{"id":"ses_cancel_race"}`))
-			case r.URL.Path == "/event" && r.Method == http.MethodGet:
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"version":"2.2.6","pid":1,"urls":[],"paths":{"tmp":"/tmp"}}`))
+			case r.URL.Path == "/api/session" && r.Method == http.MethodPost:
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"data":{"id":"ses_cancel_race"}}`))
+			case r.URL.Path == "/api/event" && r.Method == http.MethodGet:
 				w.Header().Set("Content-Type", "text/event-stream")
 				flusher, _ := w.(http.Flusher)
 				w.WriteHeader(http.StatusOK)
-				_, _ = w.Write([]byte("data: {\"type\":\"server.connected\",\"properties\":{}}\n\n"))
+				_, _ = w.Write([]byte("data: {\"id\":\"evt_0\",\"type\":\"server.connected\",\"data\":{}}\n\n"))
 				if flusher != nil {
 					flusher.Flush()
 				}
@@ -1431,14 +1743,18 @@ func TestCancelTaskConcurrentWithStreamDisconnectNoRace(t *testing.T) {
 				default:
 				}
 				<-dropSSE
-			case strings.HasSuffix(r.URL.Path, "/message") && r.Method == http.MethodPost:
+			case strings.HasSuffix(r.URL.Path, "/prompt") && r.Method == http.MethodPost:
 				select {
 				case postEntered <- struct{}{}:
 				default:
 				}
-				w.WriteHeader(http.StatusAccepted)
-			case strings.HasSuffix(r.URL.Path, "/abort") && r.Method == http.MethodPost:
+				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"data":{"id":"msg_1","sessionID":"ses_cancel_race","delivery":"queue"}}`))
+			case strings.HasSuffix(r.URL.Path, "/interrupt") && r.Method == http.MethodPost:
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"interrupted":true}`))
 			default:
 				w.WriteHeader(http.StatusNotFound)
 			}
@@ -1468,7 +1784,6 @@ func TestCancelTaskConcurrentWithStreamDisconnectNoRace(t *testing.T) {
 		}()
 		<-postEntered
 
-		// Race CancelTask against mid-turn SSE stream disconnect.
 		var wg sync.WaitGroup
 		wg.Add(2)
 		go func() {
