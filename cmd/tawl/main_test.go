@@ -1,12 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"reflect"
 	"strings"
 	"testing"
 
+	"github.com/tchoi2/tawl/internal/api"
 	"github.com/tchoi2/tawl/internal/config"
+	"github.com/tchoi2/tawl/internal/store"
 )
 
 func TestExtractGlobalFlags(t *testing.T) {
@@ -58,5 +61,38 @@ func TestHostLabel(t *testing.T) {
 	}
 	if got := hostLabel(""); got == "" {
 		t.Fatalf("expected non-empty local hostname")
+	}
+}
+
+func TestWriteInspectTextFailedRuns(t *testing.T) {
+	base := api.InspectResponse{
+		Session: store.SessionIndexRow{ID: "demo", Title: "demo", Kind: store.KindStandard, Cwd: "/tmp"},
+		Config:  store.SessionConfig{Model: "gemini-4-neon", Effort: "high"},
+		Derived: store.DerivedSessionState{UIState: "idle", IsSettled: true},
+		Messages: []store.Message{
+			{Role: "user", RunID: "run_b", CreatedAt: "2026-12-07T01:00:00Z", Parts: []store.MessagePart{{Text: "hello"}}},
+		},
+	}
+
+	var buf bytes.Buffer
+	writeInspectText(&buf, base)
+	if strings.Contains(buf.String(), "Failed runs") {
+		t.Fatalf("did not expect Failed runs section when empty, got:\n%s", buf.String())
+	}
+
+	base.FailedRuns = map[string]string{
+		"run_b": "gemini HTTP 403: RBAC: access denied",
+		"run_a": "context deadline exceeded",
+	}
+	buf.Reset()
+	writeInspectText(&buf, base)
+	out := buf.String()
+	if !strings.Contains(out, "Failed runs:") {
+		t.Fatalf("expected Failed runs header, got:\n%s", out)
+	}
+	idxA := strings.Index(out, "run_a: context deadline exceeded")
+	idxB := strings.Index(out, "run_b: gemini HTTP 403: RBAC: access denied")
+	if idxA < 0 || idxB < 0 || idxA > idxB {
+		t.Fatalf("expected sorted failed runs in output, got:\n%s", out)
 	}
 }

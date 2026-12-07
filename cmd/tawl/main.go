@@ -6,11 +6,13 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -883,24 +885,7 @@ func cmdSessions(args []string) error {
 			fmt.Println(string(b))
 			return nil
 		}
-		fmt.Printf("Session: %s (%s) | kind=%s | state=%s (settled=%v) | pinned=%v | unread=%v\nModel: %s (%s) | CWD: %s\nUsage: runs=%d | in=%d | out=%d | cache_read=%d | cost=$%.4f\nLimits: depth=%d | agents=%d | leaf=%d | max_rounds=%d | timeout=%ds | max_output=%d\nCompaction: mode=%s | tokens=%d | pct=%d%% -> Effective: %dk (out of %dk window)\n",
-			res.Session.ID, res.Session.Title, res.Session.Kind, res.Derived.UIState, res.Derived.IsSettled, res.Session.Pinned, res.Session.Unread,
-			res.Config.Model, res.Config.Effort, res.Session.Cwd,
-			res.Usage.TotalRuns, res.Usage.InputTokens, res.Usage.OutputTokens, res.Usage.CachedTokens, res.Usage.TotalCostUSD,
-			res.Config.MaxDepth, res.Config.MaxAgents, res.Config.MaxLeafTools, res.Config.MaxToolRounds, res.Config.ProviderTimeoutSec, res.Config.MaxOutputTokens,
-			res.Config.CompactMode, res.Config.CompactTokens, res.Config.CompactPercent, res.EffectiveCompact/1000, (res.ContextWindow+500)/1000)
-		for _, m := range res.Messages {
-			fmt.Printf("\n[%s @ %s]\n", strings.ToUpper(m.Role), m.CreatedAt)
-			for _, p := range m.Parts {
-				if p.FunctionCall != nil {
-					fmt.Printf("  -> %s(%s)\n", p.FunctionCall.Name, string(p.FunctionCall.Args))
-				} else if p.FunctionResponse != nil {
-					fmt.Printf("  <- %s: %v\n", p.FunctionResponse.Name, p.FunctionResponse.Response["output"])
-				} else if !p.Thought && p.Text != "" {
-					fmt.Println(p.Text)
-				}
-			}
-		}
+		writeInspectText(os.Stdout, res)
 		return nil
 
 	case "resume":
@@ -932,6 +917,38 @@ func cmdSessions(args []string) error {
 
 	default:
 		return fmt.Errorf("unknown sessions subcommand %q", args[0])
+	}
+}
+
+func writeInspectText(w io.Writer, res api.InspectResponse) {
+	fmt.Fprintf(w, "Session: %s (%s) | kind=%s | state=%s (settled=%v) | pinned=%v | unread=%v\nModel: %s (%s) | CWD: %s\nUsage: runs=%d | in=%d | out=%d | cache_read=%d | cost=$%.4f\nLimits: depth=%d | agents=%d | leaf=%d | max_rounds=%d | timeout=%ds | max_output=%d\nCompaction: mode=%s | tokens=%d | pct=%d%% -> Effective: %dk (out of %dk window)\n",
+		res.Session.ID, res.Session.Title, res.Session.Kind, res.Derived.UIState, res.Derived.IsSettled, res.Session.Pinned, res.Session.Unread,
+		res.Config.Model, res.Config.Effort, res.Session.Cwd,
+		res.Usage.TotalRuns, res.Usage.InputTokens, res.Usage.OutputTokens, res.Usage.CachedTokens, res.Usage.TotalCostUSD,
+		res.Config.MaxDepth, res.Config.MaxAgents, res.Config.MaxLeafTools, res.Config.MaxToolRounds, res.Config.ProviderTimeoutSec, res.Config.MaxOutputTokens,
+		res.Config.CompactMode, res.Config.CompactTokens, res.Config.CompactPercent, res.EffectiveCompact/1000, (res.ContextWindow+500)/1000)
+	if len(res.FailedRuns) > 0 {
+		ids := make([]string, 0, len(res.FailedRuns))
+		for id := range res.FailedRuns {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		fmt.Fprintln(w, "Failed runs:")
+		for _, id := range ids {
+			fmt.Fprintf(w, "  %s: %s\n", id, res.FailedRuns[id])
+		}
+	}
+	for _, m := range res.Messages {
+		fmt.Fprintf(w, "\n[%s @ %s]\n", strings.ToUpper(m.Role), m.CreatedAt)
+		for _, p := range m.Parts {
+			if p.FunctionCall != nil {
+				fmt.Fprintf(w, "  -> %s(%s)\n", p.FunctionCall.Name, string(p.FunctionCall.Args))
+			} else if p.FunctionResponse != nil {
+				fmt.Fprintf(w, "  <- %s: %v\n", p.FunctionResponse.Name, p.FunctionResponse.Response["output"])
+			} else if !p.Thought && p.Text != "" {
+				fmt.Fprintln(w, p.Text)
+			}
+		}
 	}
 }
 
