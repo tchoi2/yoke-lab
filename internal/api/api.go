@@ -480,16 +480,19 @@ func (s *Server) handleDeleteSchedule(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 }
 
-// --- Typed Go Client over api.sock ---
+// --- Typed Go Client over api.sock or remote HTTP(S) ---
 
 type Client struct {
 	sockPath string
+	base     string // "http://tawl.sock" for unix, else remote base URL
+	token    string
 	http     *http.Client
 }
 
 func NewClient(sockPath string) *Client {
 	return &Client{
 		sockPath: sockPath,
+		base:     "http://tawl.sock",
 		http: &http.Client{
 			Transport: &http.Transport{
 				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -501,6 +504,32 @@ func NewClient(sockPath string) *Client {
 	}
 }
 
+func NewRemoteClient(baseURL, token string) *Client {
+	return &Client{
+		base:  strings.TrimRight(baseURL, "/"),
+		token: token,
+		http:  &http.Client{},
+	}
+}
+
+func (c *Client) Target() string {
+	if c.sockPath != "" {
+		return "unix:" + c.sockPath
+	}
+	return c.base
+}
+
+func (c *Client) newRequest(ctx context.Context, method, path string, body io.Reader) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, method, c.base+path, body)
+	if err != nil {
+		return nil, err
+	}
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	return req, nil
+}
+
 func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, respOut any) error {
 	var body io.Reader
 	if reqBody != nil {
@@ -510,7 +539,7 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, r
 		}
 		body = bytes.NewReader(b)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, "http://tawl.sock"+path, body)
+	req, err := c.newRequest(ctx, method, path, body)
 	if err != nil {
 		return err
 	}
@@ -519,7 +548,7 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, r
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return fmt.Errorf("connect to api.sock (%s): %w (is `tawl serve` running?)", c.sockPath, err)
+		return fmt.Errorf("connect to %s: %w (is `tawl serve` running?)", c.Target(), err)
 	}
 	defer resp.Body.Close()
 
@@ -658,7 +687,7 @@ func (c *Client) StreamEvents(ctx context.Context, sessionID string, onEvent fun
 }
 
 func (c *Client) StreamEventsReady(ctx context.Context, sessionID string, onReady func(), onEvent func(engine.Event)) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://tawl.sock/v1/sessions/%s/events", url.PathEscape(sessionID)), nil)
+	req, err := c.newRequest(ctx, http.MethodGet, fmt.Sprintf("/v1/sessions/%s/events", url.PathEscape(sessionID)), nil)
 	if err != nil {
 		return err
 	}
