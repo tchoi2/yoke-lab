@@ -188,16 +188,35 @@ type Manager struct {
 	apiShareSem chan struct{}
 	leafToolSem chan struct{}
 
-	mu     sync.Mutex
-	actors map[string]*sessionActor
-	ctx    context.Context
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	mu        sync.Mutex
+	actors    map[string]*sessionActor
+	ctx       context.Context
+	cancel    context.CancelFunc
+	wg        sync.WaitGroup
+	localHost string
+	pidAlive  func(int) bool
+	nowFn     func() time.Time
 
 	// Optional hooks for deterministic concurrency tests (nil in production).
 	testAfterStopHook         func(id string)
 	testAfterSubmitEnsureHook func(id string)
 	testBeforeRunTurnHook     func(id string)
+}
+
+func defaultPIDAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return false
+	}
+	if idx := bytes.LastIndexByte(b, ')'); idx >= 0 && idx+2 < len(b) {
+		if b[idx+2] == 'Z' || b[idx+2] == 'X' {
+			return false
+		}
+	}
+	return true
 }
 
 func New(cfg config.Config, daemon store.Store, prov provider.Provider) (*Manager, error) {
@@ -206,6 +225,7 @@ func New(cfg config.Config, daemon store.Store, prov provider.Provider) (*Manage
 	if err := os.MkdirAll(cfg.SessionsDir(), 0o700); err != nil {
 		return nil, err
 	}
+	host, _ := os.Hostname()
 	ctx, cancel := context.WithCancel(context.Background())
 	m := &Manager{
 		cfg:         cfg,
@@ -219,6 +239,9 @@ func New(cfg config.Config, daemon store.Store, prov provider.Provider) (*Manage
 		actors:      make(map[string]*sessionActor),
 		ctx:         ctx,
 		cancel:      cancel,
+		localHost:   strings.TrimSpace(host),
+		pidAlive:    defaultPIDAlive,
+		nowFn:       time.Now,
 	}
 	if err := m.recoverExistingSessions(); err != nil {
 		cancel()
@@ -1539,6 +1562,7 @@ func (m *Manager) schedulerLoop() {
 			m.evalSchedulesOnce(now)
 			_ = m.CloseIdleActors(now)
 			_ = m.RunIdleAutoArchive(now)
+			_, _ = m.SweepStaleExternalProcesses(m.now())
 		}
 	}
 }
@@ -1844,15 +1868,164 @@ func (m *Manager) emitTrackerEvent(ev tracker.DomainEvent) error {
 	return tr.OnEvent(m.ctx, ev)
 }
 
+func (m *Manager) now() time.Time {
+	m.mu.Lock()
+	fn := m.nowFn
+	m.mu.Unlock()
+	if fn != nil {
+		return fn().UTC()
+	}
+	return time.Now().UTC()
+}
+
+// SetPIDAlive overrides the local PID liveness probe (useful for deterministic tests).
+func (m *Manager) SetPIDAlive(fn func(int) bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if fn == nil {
+		m.pidAlive = defaultPIDAlive
+		return
+	}
+	m.pidAlive = fn
+}
+
+// SweepStaleExternalProcesses marks expired heartbeats and dead local external PIDs unknown.
+func (m *Manager) SweepStaleExternalProcesses(now time.Time) (int, error) {
+	m.mu.Lock()
+	localHost := m.localHost
+	pidAlive := m.pidAlive
+	m.mu.Unlock()
+	if now.IsZero() {
+		now = m.now()
+	}
+	return m.daemon.SweepStaleExternalProcesses(localHost, m.cfg.ExternalHeartbeatTTLDuration(), pidAlive, now)
+}
+
+func (m *Manager) RegisterExternalAgent(req store.RegisterExternalAgentReq) (store.AgentDetail, error) {
+	detail, err := m.daemon.RegisterExternalAgent(req, m.now())
+	if err != nil {
+		return store.AgentDetail{}, err
+	}
+	_ = m.emitTrackerEvent(tracker.DomainEvent{
+		Type:    "agent.spawned",
+		AgentID: detail.Agent.ID,
+	})
+	return detail, nil
+}
+
+func (m *Manager) UpdateExternalAgent(id string, patch store.ExternalAgentPatch) (store.AgentDetail, error) {
+	return m.daemon.UpdateExternalAgent(id, patch, m.now())
+}
+
+func collectNonRetiredSubtree(node *store.AgentTreeNode, out *[]store.Agent) {
+	if node == nil {
+		return
+	}
+	for _, ch := range node.Children {
+		collectNonRetiredSubtree(ch, out)
+	}
+	if node.Agent.State != store.AgentStateRetired {
+		*out = append(*out, node.Agent)
+	}
+}
+
+func (m *Manager) hasActiveSessionDB(sessionID string) bool {
+	if sessionID == "" {
+		return false
+	}
+	_, err := os.Stat(m.cfg.SessionDBPath(sessionID))
+	return err == nil
+}
+
+func (m *Manager) RetireAgent(id string, childPolicy store.RetireChildPolicy) (store.Agent, error) {
+	policy, err := store.ValidateRetireChildPolicy(childPolicy)
+	if err != nil {
+		return store.Agent{}, err
+	}
+	agt, err := m.daemon.GetAgent(id)
+	if err != nil {
+		return store.Agent{}, err
+	}
+
+	var newlyRetired []store.Agent
+	switch policy {
+	case store.RetireRejectIfActive:
+		tree, terr := m.daemon.GetAgentTree(id, 1)
+		if terr != nil {
+			return store.Agent{}, terr
+		}
+		for _, ch := range tree.Children {
+			if ch.Agent.State != store.AgentStateRetired {
+				return store.Agent{}, fmt.Errorf("agent %q has active children: %w", id, store.ErrActiveChildren)
+			}
+		}
+		if agt.State != store.AgentStateRetired {
+			if agt.Origin != store.AgentOriginExternal && m.hasActiveSessionDB(agt.ActiveSessionID) {
+				if err := m.ArchiveSession(agt.ActiveSessionID); err != nil {
+					return store.Agent{}, err
+				}
+			}
+			newlyRetired = append(newlyRetired, agt)
+		}
+
+	case store.RetireReparentGrandparent:
+		if agt.State != store.AgentStateRetired {
+			if agt.Origin != store.AgentOriginExternal && m.hasActiveSessionDB(agt.ActiveSessionID) {
+				if err := m.ArchiveSession(agt.ActiveSessionID); err != nil {
+					return store.Agent{}, err
+				}
+			}
+			newlyRetired = append(newlyRetired, agt)
+		}
+
+	case store.RetireCascade:
+		tree, terr := m.daemon.GetAgentTree(id, 100)
+		if terr != nil {
+			return store.Agent{}, terr
+		}
+		collectNonRetiredSubtree(tree, &newlyRetired)
+	}
+
+	retired, err := m.daemon.RetireAgent(id, policy, m.now())
+	if err != nil {
+		return store.Agent{}, err
+	}
+
+	if policy == store.RetireCascade {
+		for _, target := range newlyRetired {
+			if target.Origin != store.AgentOriginExternal && m.hasActiveSessionDB(target.ActiveSessionID) {
+				_ = m.ArchiveSession(target.ActiveSessionID)
+			}
+		}
+	}
+
+	for _, target := range newlyRetired {
+		_ = m.emitTrackerEvent(tracker.DomainEvent{
+			Type:      "agent.retired",
+			AgentID:   target.ID,
+			SessionID: target.ActiveSessionID,
+		})
+	}
+	return retired, nil
+}
+
+func (m *Manager) ListActiveExternalProcesses() ([]store.ExternalProcessView, error) {
+	_, _ = m.SweepStaleExternalProcesses(m.now())
+	return m.daemon.ListActiveExternalProcesses()
+}
+
 func (m *Manager) ListAgents(f store.AgentFilter) ([]store.Agent, error) {
+	_, _ = m.SweepStaleExternalProcesses(m.now())
 	return m.daemon.ListAgents(f)
 }
 
 func (m *Manager) GetAgentDetail(id string) (store.AgentDetail, error) {
+	_, _ = m.SweepStaleExternalProcesses(m.now())
 	return m.daemon.GetAgentDetail(id)
 }
 
 func (m *Manager) GetAgentTree(rootID string, depth int) (*store.AgentTreeNode, error) {
+	_, _ = m.SweepStaleExternalProcesses(m.now())
 	return m.daemon.GetAgentTree(rootID, depth)
 }
 
@@ -1861,6 +2034,7 @@ func (m *Manager) ListTasks(f store.TaskFilter) ([]store.Task, error) {
 }
 
 func (m *Manager) ResolveRef(ref string) (store.ResolvedRef, error) {
+	_, _ = m.SweepStaleExternalProcesses(m.now())
 	return m.daemon.ResolveRef(ref)
 }
 

@@ -522,7 +522,7 @@ func (d *DaemonStore) SyncSessionArchived(id string) error {
 	if _, err := tx.Exec(`UPDATE sessions_index SET archived = 1, updated_at = ? WHERE id = ?`, now, id); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`UPDATE agents SET state = ?, retired_at = ?, updated_at = ? WHERE id = ?`, string(AgentStateRetired), now, now, id); err != nil {
+	if _, err := tx.Exec(`UPDATE agents SET state = ?, retired_at = CASE WHEN retired_at <> '' THEN retired_at ELSE ? END, updated_at = ? WHERE id = ?`, string(AgentStateRetired), now, now, id); err != nil {
 		return err
 	}
 	return tx.Commit()
