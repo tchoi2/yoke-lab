@@ -21,6 +21,7 @@ import (
 	"github.com/tchoi2/tawl/internal/acp"
 	"github.com/tchoi2/tawl/internal/api"
 	"github.com/tchoi2/tawl/internal/config"
+	"github.com/tchoi2/tawl/internal/discovery"
 	"github.com/tchoi2/tawl/internal/engine"
 	"github.com/tchoi2/tawl/internal/install"
 	"github.com/tchoi2/tawl/internal/jumpfeed"
@@ -655,6 +656,34 @@ func hostLabel(serverURL string) string {
 	return host
 }
 
+func writeSessionsTable(w io.Writer, host string, rows []store.SessionIndexRow, ext []discovery.ExternalSession, includeHeadless bool) {
+	fmt.Fprintf(w, "%-22s %-10s %-12s %-6s %-10s %s\n", "ID", "KIND", "STATUS", "RUNS", "COST", "TITLE / BRANCH")
+	for _, r := range rows {
+		tb := r.Title
+		if r.WorktreeBranch != "" {
+			tb += " [" + r.WorktreeBranch + "]"
+		}
+		fmt.Fprintf(w, "%-22s %-10s %-12s %-6d $%-9.4f %s\n", r.ID, r.Kind, r.ActiveStatus, r.TotalRuns, r.TotalCostUSD, tb)
+	}
+	if !includeHeadless {
+		return
+	}
+	for _, e := range ext {
+		if !e.Headless {
+			continue
+		}
+		label := e.Name
+		if label == "" {
+			if e.Cwd != "" {
+				label = filepath.Base(e.Cwd)
+			} else {
+				label = e.ID
+			}
+		}
+		fmt.Fprintf(w, "%-22s %-10s %-12s %-6s %-10s %s\n", "cc:"+host+":"+e.ID, e.Harness, "headless", "-", "-", label)
+	}
+}
+
 func cmdSessions(args []string) error {
 	cfg, err := config.Load("")
 	if err != nil {
@@ -672,6 +701,7 @@ func cmdSessions(args []string) error {
 		asJSON := fs.Bool("json", false, "Output JSON (alias for --format json)")
 		format := fs.String("format", "table", "Output format: table|json|jump")
 		allHosts := fs.Bool("all-hosts", false, "With --format jump: also query every [[remote_servers]] entry")
+		includeHeadless := fs.Bool("headless", false, "Include headless external sessions (status headless, no tmux target)")
 		if len(args) > 0 {
 			if err := fs.Parse(args[1:]); err != nil {
 				return err
@@ -693,7 +723,7 @@ func cmdSessions(args []string) error {
 					srcs = append(srcs, jumpfeed.Source{Host: name, Client: api.NewRemoteClient(rs.URL, rs.Token())})
 				}
 			}
-			lines, errs := jumpfeed.Collect(ctx, srcs, 3*time.Second)
+			lines, errs := jumpfeed.Collect(ctx, srcs, 3*time.Second, jumpfeed.Options{IncludeHeadless: *includeHeadless})
 			for _, l := range lines {
 				fmt.Println(l.String())
 			}
@@ -714,14 +744,15 @@ func cmdSessions(args []string) error {
 			fmt.Println(string(b))
 			return nil
 		}
-		fmt.Printf("%-22s %-10s %-12s %-6s %-10s %s\n", "ID", "KIND", "STATUS", "RUNS", "COST", "TITLE / BRANCH")
-		for _, r := range rows {
-			tb := r.Title
-			if r.WorktreeBranch != "" {
-				tb += " [" + r.WorktreeBranch + "]"
+		var ext []discovery.ExternalSession
+		if *includeHeadless {
+			var extErr error
+			ext, extErr = cli.ListExternalSessions(ctx)
+			if extErr != nil {
+				fmt.Fprintf(os.Stderr, "tawl: external sessions: %v\n", extErr)
 			}
-			fmt.Printf("%-22s %-10s %-12s %-6d $%-9.4f %s\n", r.ID, r.Kind, r.ActiveStatus, r.TotalRuns, r.TotalCostUSD, tb)
 		}
+		writeSessionsTable(os.Stdout, hostLabel(cfg.Server), rows, ext, *includeHeadless)
 		return nil
 	}
 

@@ -18,7 +18,7 @@ tawl reads settings from four places. Later sources override earlier ones:
 | Remote server for CLI commands | — | `TAWL_SERVER` | `--server URL` (global) | unset, which means use the local socket |
 | Named remote servers for `--all-hosts` | `[[remote_servers]]` (`name`, `url`, `token_env`) | token from `$<token_env>`, else `TAWL_AUTH_TOKEN` | — | none |
 
-`TAWL_HOME` and `TAWL_SOCKET` override `data_dir` and `socket_path` even when the config file sets them.
+`TAWL_HOME` and `TAWL_SOCKET` override `data_dir` and `socket_path` even when the config file sets them. `tawl sessions ls` skips headless external sessions by default; pass `--headless` (table or `--format jump`) to include them with status `headless` and a `cc:<host>:<id>` target.
 
 ## Web and API security
 
