@@ -86,6 +86,7 @@ type Config struct {
 	CompactTokens         int    `toml:"compact_tokens"`          // default 900000 (900k for sessions/workers; CoS bot uses 500k)
 	SubagentCompactTokens int    `toml:"subagent_compact_tokens"` // default 900000 (900k for in-session subagents)
 	ArchiveAfter          string `toml:"archive_after"`           // default "720h" (30d); "0" disables idle auto-archive
+	IdleCloseAfter        string `toml:"idle_close_after"`        // default "2m"; "0" disables lazy session.db close
 
 	// Admission Control & Loop Breakers
 	ModelLimit            int     `toml:"model_limit"`             // default 8
@@ -146,6 +147,7 @@ func Default() Config {
 		CompactTokens:         900000,
 		SubagentCompactTokens: 900000,
 		ArchiveAfter:          "720h",
+		IdleCloseAfter:        "2m",
 		ModelLimit:            8,
 		APIModelShare:         5,
 		ToolLimit:             16,
@@ -398,6 +400,9 @@ func (c *Config) Normalize() {
 	if strings.TrimSpace(c.ArchiveAfter) == "" {
 		c.ArchiveAfter = "720h"
 	}
+	if strings.TrimSpace(c.IdleCloseAfter) == "" {
+		c.IdleCloseAfter = "2m"
+	}
 }
 
 // ArchiveAfterDuration parses ArchiveAfter ("720h" -> 30d; "0" / "off" -> 0 disabled).
@@ -412,6 +417,22 @@ func (c Config) ArchiveAfterDuration() time.Duration {
 	d, err := time.ParseDuration(v)
 	if err != nil || d < 0 {
 		return 720 * time.Hour
+	}
+	return d
+}
+
+// IdleCloseAfterDuration parses IdleCloseAfter ("2m" default; "0" / "off" -> 0 disabled).
+func (c Config) IdleCloseAfterDuration() time.Duration {
+	v := strings.TrimSpace(strings.ToLower(c.IdleCloseAfter))
+	if v == "" {
+		return 2 * time.Minute
+	}
+	if v == "0" || v == "0s" || v == "0m" || v == "off" || v == "false" || v == "disabled" {
+		return 0
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d < 0 {
+		return 2 * time.Minute
 	}
 	return d
 }

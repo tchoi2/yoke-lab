@@ -3,6 +3,7 @@ package sessionmanager
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -21,6 +22,7 @@ import (
 	"github.com/tchoi2/tawl/internal/provider"
 	"github.com/tchoi2/tawl/internal/store"
 	"github.com/tchoi2/tawl/internal/templates"
+	"github.com/tchoi2/tawl/internal/tracker"
 )
 
 const MaxNoticeBytes = 2048
@@ -111,20 +113,35 @@ type FullSessionDetails struct {
 }
 
 type sessionActor struct {
-	meta     store.SessionMeta
-	store    *store.SessionStore
-	eng      *engine.Engine
-	wakeCh   chan struct{}
-	stopCh   chan struct{}
-	doneCh   chan struct{}
-	stopOnce sync.Once
+	meta      store.SessionMeta
+	store     *store.SessionStore
+	eng       *engine.Engine
+	wakeCh    chan struct{}
+	stopCh    chan struct{}
+	doneCh    chan struct{}
+	closedCh  chan struct{}
+	stopOnce  sync.Once
+	closeOnce sync.Once
 
 	mu          sync.Mutex
 	running     bool
 	closing     bool
+	lastActive  time.Time
 	cancelRun   context.CancelFunc
 	lastOutcome engine.TurnOutcome
 	subs        map[chan engine.Event]struct{}
+}
+
+func (a *sessionActor) markClosed() {
+	a.closeOnce.Do(func() {
+		close(a.closedCh)
+	})
+}
+
+func (a *sessionActor) touch() {
+	a.mu.Lock()
+	a.lastActive = time.Now()
+	a.mu.Unlock()
 }
 
 func (a *sessionActor) stop() {
@@ -162,8 +179,9 @@ func (a *sessionActor) isRunning() bool {
 
 type Manager struct {
 	cfg      config.Config
-	daemon   *store.DaemonStore
+	daemon   store.Store
 	prov     provider.Provider
+	tracker  tracker.TrackerLink
 	holderID string
 
 	modelSem    chan struct{}
@@ -175,9 +193,14 @@ type Manager struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
+
+	// Optional hooks for deterministic concurrency tests (nil in production).
+	testAfterStopHook         func(id string)
+	testAfterSubmitEnsureHook func(id string)
+	testBeforeRunTurnHook     func(id string)
 }
 
-func New(cfg config.Config, daemon *store.DaemonStore, prov provider.Provider) (*Manager, error) {
+func New(cfg config.Config, daemon store.Store, prov provider.Provider) (*Manager, error) {
 	cfg.Normalize()
 	_ = templates.EnsureBuiltinTemplatesOnDisk()
 	if err := os.MkdirAll(cfg.SessionsDir(), 0o700); err != nil {
@@ -188,6 +211,7 @@ func New(cfg config.Config, daemon *store.DaemonStore, prov provider.Provider) (
 		cfg:         cfg,
 		daemon:      daemon,
 		prov:        prov,
+		tracker:     tracker.Noop{},
 		holderID:    "mgr_" + uuid.NewString(),
 		modelSem:    make(chan struct{}, cfg.ModelLimit),
 		apiShareSem: make(chan struct{}, cfg.APIModelShare),
@@ -213,6 +237,7 @@ func (m *Manager) Close() {
 	for _, a := range m.actors {
 		_ = a.store.ReleaseLease(m.holderID)
 		_ = a.store.Close()
+		a.markClosed()
 	}
 }
 
@@ -328,6 +353,7 @@ func (m *Manager) syncActorIndex(act *sessionActor) store.SessionIndexRow {
 		TotalCostUSD:  usage.TotalCostUSD,
 	}
 	_ = m.daemon.UpsertSessionIndex(row)
+	_ = m.daemon.SyncSessionState(row)
 	return row
 }
 
@@ -337,45 +363,76 @@ func (m *Manager) recoverExistingSessions() error {
 		return err
 	}
 	for _, r := range rows {
+		if r.IsSettled && r.ActiveStatus == "idle" {
+			dbPath := m.cfg.SessionDBPath(r.ID)
+			if _, statErr := os.Stat(dbPath); statErr != nil {
+				continue
+			}
+			st, oerr := store.OpenSessionStore(dbPath)
+			if oerr != nil {
+				continue
+			}
+			ds := st.DeriveState(false)
+			hasPending := st.HasPendingFollowUp()
+			_ = st.Close()
+			if ds.IsSettled && ds.UIState == "idle" && !hasPending {
+				continue
+			}
+		}
 		_, _ = m.ensureActor(r.ID)
 	}
 	return nil
 }
 
 func (m *Manager) ensureActor(id string) (*sessionActor, error) {
-	m.mu.Lock()
-	if a, ok := m.actors[id]; ok {
-		m.mu.Unlock()
-		return a, nil
-	}
-	m.mu.Unlock()
+	for {
+		for {
+			m.mu.Lock()
+			a, ok := m.actors[id]
+			m.mu.Unlock()
+			if !ok {
+				break
+			}
+			if a.isClosing() {
+				<-a.closedCh
+				continue
+			}
+			a.touch()
+			return a, nil
+		}
 
-	dbPath := m.cfg.SessionDBPath(id)
-	if _, err := os.Stat(dbPath); err != nil {
-		return nil, fmt.Errorf("session %q not found", id)
-	}
-	st, err := store.OpenSessionStore(dbPath)
-	if err != nil {
-		return nil, err
-	}
-	if err := st.AcquireLease(m.holderID, "serve", 30*time.Second); err != nil {
-		_ = st.Close()
-		return nil, err
-	}
-	meta, err := st.GetMeta()
-	if err != nil {
-		_ = st.Close()
-		return nil, err
-	}
-	if meta.Archived {
-		_ = st.ReleaseLease(m.holderID)
-		_ = st.Close()
-		return nil, fmt.Errorf("%w: %s", ErrSessionArchived, id)
-	}
+		dbPath := m.cfg.SessionDBPath(id)
+		if _, err := os.Stat(dbPath); err != nil {
+			return nil, fmt.Errorf("session %q not found", id)
+		}
+		st, err := store.OpenSessionStore(dbPath)
+		if err != nil {
+			return nil, err
+		}
+		if err := st.AcquireLease(m.holderID, "serve", 30*time.Second); err != nil {
+			_ = st.Close()
+			return nil, err
+		}
+		meta, err := st.GetMeta()
+		if err != nil {
+			_ = st.Close()
+			return nil, err
+		}
+		if meta.Archived {
+			_ = st.ReleaseLease(m.holderID)
+			_ = st.Close()
+			return nil, fmt.Errorf("%w: %s", ErrSessionArchived, id)
+		}
 
-	// Note: Do NOT auto-replay or auto-wipe unfinished runs/steps on startup!
-	// If liveRuns > 0 or openSteps > 0 with no runner, DeriveState(false) == "paused" -> awaits explicit Resume!
-	return m.registerActor(meta, st), nil
+		// Note: Do NOT auto-replay or auto-wipe unfinished runs/steps on startup!
+		// If liveRuns > 0 or openSteps > 0 with no runner, DeriveState(false) == "paused" -> awaits explicit Resume!
+		act := m.registerActor(meta, st)
+		if act.isClosing() {
+			<-act.closedCh
+			continue
+		}
+		return act, nil
+	}
 }
 
 func (m *Manager) registerActor(meta store.SessionMeta, st *store.SessionStore) *sessionActor {
@@ -396,12 +453,14 @@ func (m *Manager) registerActor(meta store.SessionMeta, st *store.SessionStore) 
 	}
 
 	act := &sessionActor{
-		meta:   meta,
-		store:  st,
-		wakeCh: make(chan struct{}, 1),
-		stopCh: make(chan struct{}),
-		doneCh: make(chan struct{}),
-		subs:   make(map[chan engine.Event]struct{}),
+		meta:       meta,
+		store:      st,
+		wakeCh:     make(chan struct{}, 1),
+		stopCh:     make(chan struct{}),
+		doneCh:     make(chan struct{}),
+		closedCh:   make(chan struct{}),
+		lastActive: time.Now(),
+		subs:       make(map[chan engine.Event]struct{}),
 	}
 	eng := engine.New(meta.ID, meta.Cwd, meta.Kind, sessCfg, st, m.prov, m)
 	eng.Hooks = engine.SemaphoreHooks{
@@ -447,27 +506,33 @@ func (a *sessionActor) broadcast(ev engine.Event) {
 }
 
 func (m *Manager) Subscribe(sessionID string) (chan engine.Event, func(), error) {
-	act, err := m.ensureActor(sessionID)
-	if err != nil {
-		return nil, nil, err
-	}
-	ch := make(chan engine.Event, 128)
-	act.mu.Lock()
-	if act.closing || act.isStopped() {
-		act.mu.Unlock()
-		return nil, nil, fmt.Errorf("%w: %s", ErrSessionArchived, sessionID)
-	}
-	act.subs[ch] = struct{}{}
-	act.mu.Unlock()
-	unsub := func() {
-		act.mu.Lock()
-		if _, ok := act.subs[ch]; ok {
-			delete(act.subs, ch)
-			close(ch)
+	for {
+		act, err := m.ensureActor(sessionID)
+		if err != nil {
+			return nil, nil, err
 		}
+		ch := make(chan engine.Event, 128)
+		act.mu.Lock()
+		if act.closing || act.isStopped() {
+			closedCh := act.closedCh
+			act.mu.Unlock()
+			<-closedCh
+			continue
+		}
+		act.subs[ch] = struct{}{}
+		act.lastActive = time.Now()
 		act.mu.Unlock()
+		unsub := func() {
+			act.mu.Lock()
+			if _, ok := act.subs[ch]; ok {
+				delete(act.subs, ch)
+				close(ch)
+			}
+			act.lastActive = time.Now()
+			act.mu.Unlock()
+		}
+		return ch, unsub, nil
 	}
-	return ch, unsub, nil
 }
 
 func (m *Manager) runActorLoop(act *sessionActor) {
@@ -498,6 +563,7 @@ func (m *Manager) runActorLoop(act *sessionActor) {
 				runCtx, cancelRun := context.WithCancel(m.ctx)
 				act.mu.Lock()
 				act.running = true
+				act.lastActive = time.Now()
 				act.cancelRun = cancelRun
 				act.mu.Unlock()
 
@@ -505,17 +571,77 @@ func (m *Manager) runActorLoop(act *sessionActor) {
 				row := m.syncActorIndex(act)
 				row.ActiveStatus = "running"
 				_ = m.daemon.UpsertSessionIndex(row)
+				_ = m.daemon.SyncSessionState(row)
 
+				var activeFoundingTask *store.Task
+				if agt, aerr := m.daemon.GetAgent(act.meta.ID); aerr == nil && agt.FoundingTaskID != "" {
+					if ft, terr := m.daemon.GetTask(agt.FoundingTaskID); terr == nil && (ft.Status == store.TaskStatusQueued || ft.Status == store.TaskStatusRunning) {
+						ft.Status = store.TaskStatusRunning
+						ft.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+						_ = m.daemon.UpsertTask(ft)
+						activeFoundingTask = &ft
+					}
+				}
+
+				if m.testBeforeRunTurnHook != nil {
+					m.testBeforeRunTurnHook(act.meta.ID)
+				}
 				outcome, err := act.eng.RunRootTurn(runCtx, engine.TurnParams{})
+				wasCanceled := errors.Is(err, context.Canceled) || errors.Is(runCtx.Err(), context.Canceled)
 				cancelRun()
 
 				act.mu.Lock()
 				act.running = false
+				act.lastActive = time.Now()
 				act.cancelRun = nil
 				act.lastOutcome = outcome
 				act.mu.Unlock()
 
 				m.syncActorIndex(act)
+
+				if activeFoundingTask != nil && !wasCanceled && (outcome.RunID != "" || err != nil) {
+					completedAt := time.Now().UTC().Format(time.RFC3339Nano)
+					evType := "task.completed"
+					activeFoundingTask.Status = store.TaskStatusCompleted
+					activeFoundingTask.Outcome = "completed"
+					activeFoundingTask.Report = FormatBoundedNotice("", act.meta.ID, outcome.FinalText)
+					if err != nil {
+						evType = "task.failed"
+						activeFoundingTask.Status = store.TaskStatusFailed
+						activeFoundingTask.Outcome = "failed"
+						activeFoundingTask.Report = FormatBoundedNotice("", act.meta.ID, fmt.Sprintf("Error: %v\n%s", err, outcome.FinalText))
+					}
+					activeFoundingTask.UpdatedAt = completedAt
+					activeFoundingTask.CompletedAt = completedAt
+
+					donePayload, _ := json.Marshal(map[string]any{
+						"run_id":        outcome.RunID,
+						"outcome":       activeFoundingTask.Outcome,
+						"input_tokens":  outcome.InputTokens,
+						"cached_tokens": outcome.CachedTokens,
+						"output_tokens": outcome.OutputTokens,
+						"cost_usd":      outcome.CostUSD,
+					})
+					_, _ = act.store.AppendTrajectoryEvent(store.TrajectoryEvent{
+						Layer:       store.LayerLifecycle,
+						Type:        evType,
+						AgentID:     act.meta.ID,
+						TaskID:      activeFoundingTask.ID,
+						SessionID:   act.meta.ID,
+						Harness:     "tawl",
+						Trusted:     true,
+						PayloadJSON: string(donePayload),
+					})
+					_ = m.emitTrackerEvent(tracker.DomainEvent{
+						Type:      evType,
+						AgentID:   act.meta.ID,
+						TaskID:    activeFoundingTask.ID,
+						SessionID: act.meta.ID,
+						Outcome:   activeFoundingTask.Outcome,
+						Report:    activeFoundingTask.Report,
+					})
+					_ = m.daemon.UpsertTask(*activeFoundingTask)
+				}
 
 				if outcome.InputTokens > 0 || outcome.OutputTokens > 0 {
 					_ = m.daemon.RecordUsage(store.UsageRecord{
@@ -806,6 +932,51 @@ func (m *Manager) CreateSession(req CreateSessionReq, fromAgentAPI bool) (store.
 
 	act := m.registerActor(meta, st)
 
+	var foundingTask *store.Task
+	if meta.Kind == store.KindWorker {
+		if brief := strings.TrimSpace(req.InitialPrompt); brief != "" {
+			foundingTask = &store.Task{
+				ID:          "tsk_" + uuid.NewString(),
+				AgentID:     meta.ID,
+				SessionID:   meta.ID,
+				RequesterID: meta.ParentSessionID,
+				Prompt:      brief,
+				Status:      store.TaskStatusQueued,
+			}
+		}
+	}
+
+	initRow := m.syncActorIndex(act)
+	_ = m.daemon.SyncSessionCreated(initRow, foundingTask)
+
+	foundingTaskID := ""
+	if foundingTask != nil {
+		foundingTaskID = foundingTask.ID
+	}
+	spawnPayload, _ := json.Marshal(map[string]any{
+		"kind":              string(meta.Kind),
+		"parent_session_id": meta.ParentSessionID,
+		"founding_task_id":  foundingTaskID,
+		"cwd":               meta.Cwd,
+		"worktree_branch":   meta.WorktreeBranch,
+	})
+	_, _ = st.AppendTrajectoryEvent(store.TrajectoryEvent{
+		Layer:       store.LayerLifecycle,
+		Type:        "agent.spawned",
+		AgentID:     meta.ID,
+		TaskID:      foundingTaskID,
+		SessionID:   meta.ID,
+		Harness:     "tawl",
+		Trusted:     true,
+		PayloadJSON: string(spawnPayload),
+	})
+	_ = m.emitTrackerEvent(tracker.DomainEvent{
+		Type:      "agent.spawned",
+		AgentID:   meta.ID,
+		TaskID:    foundingTaskID,
+		SessionID: meta.ID,
+	})
+
 	for _, ds := range defaultSchedules {
 		_ = m.daemon.AddSchedule(store.Schedule{
 			ID:          "sch_" + strings.ReplaceAll(uuid.NewString()[:8], "-", ""),
@@ -863,52 +1034,79 @@ func (m *Manager) Submit(sessionID string, mode store.DeliveryMode, source, cont
 }
 
 func (m *Manager) SubmitTyped(sessionID string, explicitKind store.SubmissionKind, mode store.DeliveryMode, source, content string, attachments []string) (int64, error) {
-	act, err := m.ensureActor(sessionID)
-	if err != nil {
-		return 0, err
-	}
-	if act.isClosing() {
-		return 0, fmt.Errorf("%w: %s", ErrSessionArchived, sessionID)
-	}
 	if mode == "" {
 		mode = store.DeliveryFollowUp
 	}
-	busy := act.isRunning()
 
-	effectiveMode := mode
-	if mode == store.DeliverySteer && !busy {
-		effectiveMode = store.DeliveryFollowUp
+	for {
+		act, err := m.ensureActor(sessionID)
+		if err != nil {
+			return 0, err
+		}
+		if m.testAfterSubmitEnsureHook != nil {
+			m.testAfterSubmitEnsureHook(sessionID)
+		}
+
+		act.mu.Lock()
+		if act.closing || act.isStopped() {
+			closedCh := act.closedCh
+			act.mu.Unlock()
+			<-closedCh
+			continue
+		}
+		act.lastActive = time.Now()
+		busy := act.running
+		effectiveMode := mode
+		if mode == store.DeliverySteer && !busy {
+			effectiveMode = store.DeliveryFollowUp
+		}
+
+		// Clear unread when user actively submits from web/tui/cli
+		if source == "web" || source == "tui" || source == "cli" {
+			f := false
+			_, _ = act.store.UpdateMetaFields(nil, nil, &f)
+		} else if strings.HasPrefix(source, "session_send") || strings.HasPrefix(source, "worker_notice") || strings.HasPrefix(source, "heartbeat_notice") {
+			t := true
+			_, _ = act.store.UpdateMetaFields(nil, nil, &t)
+		}
+
+		subID, err := act.store.EnqueueTypedSubmission("root", explicitKind, effectiveMode, source, content, attachments)
+		act.mu.Unlock()
+		if err != nil {
+			return 0, err
+		}
+
+		row := m.syncActorIndex(act)
+		if act.meta.Kind == store.KindWorker {
+			if brief := strings.TrimSpace(content); brief != "" {
+				if agt, aerr := m.daemon.GetAgent(act.meta.ID); aerr == nil && agt.FoundingTaskID == "" {
+					ft := &store.Task{
+						ID:          "tsk_" + uuid.NewString(),
+						AgentID:     act.meta.ID,
+						SessionID:   act.meta.ID,
+						RequesterID: act.meta.ParentSessionID,
+						Prompt:      brief,
+						Status:      store.TaskStatusQueued,
+					}
+					_ = m.daemon.SyncSessionCreated(row, ft)
+				}
+			}
+		}
+		act.broadcast(engine.Event{
+			Type:         engine.EventSubmission,
+			SessionID:    sessionID,
+			SubmissionID: subID,
+			Source:       source,
+			DeliveryMode: string(effectiveMode),
+			Text:         content,
+			Timestamp:    time.Now().UTC().Format(time.RFC3339Nano),
+		})
+
+		if effectiveMode == store.DeliveryFollowUp || effectiveMode == store.DeliveryReport {
+			act.wake()
+		}
+		return subID, nil
 	}
-
-	// Clear unread when user actively submits from web/tui/cli
-	if source == "web" || source == "tui" || source == "cli" {
-		f := false
-		_, _ = act.store.UpdateMetaFields(nil, nil, &f)
-	} else if strings.HasPrefix(source, "session_send") || strings.HasPrefix(source, "worker_notice") || strings.HasPrefix(source, "heartbeat_notice") {
-		t := true
-		_, _ = act.store.UpdateMetaFields(nil, nil, &t)
-	}
-
-	subID, err := act.store.EnqueueTypedSubmission("root", explicitKind, effectiveMode, source, content, attachments)
-	if err != nil {
-		return 0, err
-	}
-
-	m.syncActorIndex(act)
-	act.broadcast(engine.Event{
-		Type:         engine.EventSubmission,
-		SessionID:    sessionID,
-		SubmissionID: subID,
-		Source:       source,
-		DeliveryMode: string(effectiveMode),
-		Text:         content,
-		Timestamp:    time.Now().UTC().Format(time.RFC3339Nano),
-	})
-
-	if effectiveMode == store.DeliveryFollowUp || effectiveMode == store.DeliveryReport {
-		act.wake()
-	}
-	return subID, nil
 }
 
 // PromoteSubmissionToSteer converts an already-queued message into a mid-turn steer when user clicks "Steer"!
@@ -1074,7 +1272,7 @@ func (m *Manager) ArchiveSession(sessionID string) error {
 	act, err := m.ensureActor(sessionID)
 	if err != nil {
 		if errors.Is(err, ErrSessionArchived) {
-			return m.daemon.SetSessionArchived(sessionID, true)
+			return m.daemon.SyncSessionArchived(sessionID)
 		}
 		return err
 	}
@@ -1092,16 +1290,27 @@ func (m *Manager) ArchiveSession(sessionID string) error {
 	act.closing = true
 	act.mu.Unlock()
 
-	m.mu.Lock()
-	delete(m.actors, sessionID)
-	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		if cur, ok := m.actors[sessionID]; ok && cur == act {
+			delete(m.actors, sessionID)
+		}
+		m.mu.Unlock()
+		act.markClosed()
+	}()
 
 	// Stop and join runActorLoop BEFORE mutating/closing session.db or pruning the git worktree
 	// so zero concurrent ticks or wakeups can race with worktree removal or DB close.
+	// Keep act in m.actors until SetArchived, ReleaseLease, Close, and SyncSessionArchived all
+	// finish so concurrent ensureActor callers block on act.closedCh instead of resurrecting it.
 	act.stop()
 	<-act.doneCh
+	if m.testAfterStopHook != nil {
+		m.testAfterStopHook(sessionID)
+	}
 
 	if err := act.store.SetArchived(true); err != nil {
+		_ = act.store.ReleaseLease(m.holderID)
 		_ = act.store.Close()
 		return err
 	}
@@ -1110,7 +1319,7 @@ func (m *Manager) ArchiveSession(sessionID string) error {
 	}
 	_ = act.store.ReleaseLease(m.holderID)
 	_ = act.store.Close()
-	return m.daemon.SetSessionArchived(sessionID, true)
+	return m.daemon.SyncSessionArchived(sessionID)
 }
 
 func pruneCleanWorktree(wtPath string) {
@@ -1156,11 +1365,15 @@ func (m *Manager) InspectSessionFull(sessionID string, tail int) (FullSessionDet
 	m.mu.Lock()
 	act, ok := m.actors[sessionID]
 	m.mu.Unlock()
-	if ok {
+	if ok && !act.isClosing() {
+		act.touch()
 		st = act.store
 		hasRunner = act.isRunning()
 		row = m.syncActorIndex(act)
 	} else {
+		if ok {
+			<-act.closedCh
+		}
 		opened, oerr := store.OpenSessionStore(m.cfg.SessionDBPath(sessionID))
 		if oerr != nil {
 			return FullSessionDetails{}, oerr
@@ -1215,7 +1428,7 @@ func (m *Manager) PendingSubmissions(sessionID string) []store.Submission {
 	return d.Inbox.Queued
 }
 
-func (m *Manager) DaemonStore() *store.DaemonStore { return m.daemon }
+func (m *Manager) DaemonStore() store.Store { return m.daemon }
 
 // --- tools.SessionController Implementation ---
 
@@ -1324,9 +1537,73 @@ func (m *Manager) schedulerLoop() {
 			return
 		case now := <-ticker.C:
 			m.evalSchedulesOnce(now)
+			_ = m.CloseIdleActors(now)
 			_ = m.RunIdleAutoArchive(now)
 		}
 	}
+}
+
+func (m *Manager) LoadedActorCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.actors)
+}
+
+func (m *Manager) CloseIdleActors(now time.Time) int {
+	idleAfter := m.cfg.IdleCloseAfterDuration()
+	if idleAfter <= 0 {
+		return 0
+	}
+
+	m.mu.Lock()
+	candidates := make([]*sessionActor, 0, len(m.actors))
+	for _, a := range m.actors {
+		candidates = append(candidates, a)
+	}
+	m.mu.Unlock()
+
+	closedCount := 0
+	for _, act := range candidates {
+		act.mu.Lock()
+		if act.running || act.closing || len(act.subs) > 0 || now.Sub(act.lastActive) < idleAfter {
+			act.mu.Unlock()
+			continue
+		}
+		ds := act.store.DeriveState(false)
+		if !ds.IsSettled || act.store.HasPendingFollowUp() {
+			act.mu.Unlock()
+			continue
+		}
+		act.closing = true
+		id := act.meta.ID
+		act.mu.Unlock()
+
+		// Keep act registered in m.actors until ReleaseLease and Close complete so any
+		// concurrent ensureActor waits on act.closedCh instead of acquiring a lease that
+		// the old teardown would then clobber.
+		act.stop()
+		<-act.doneCh
+		if m.testAfterStopHook != nil {
+			m.testAfterStopHook(id)
+		}
+		hasPending := act.store.HasPendingFollowUp()
+		_ = act.store.ReleaseLease(m.holderID)
+		_ = act.store.Close()
+
+		m.mu.Lock()
+		if cur, ok := m.actors[id]; ok && cur == act {
+			delete(m.actors, id)
+		}
+		m.mu.Unlock()
+		act.markClosed()
+
+		if hasPending {
+			_, _ = m.ensureActor(id)
+			continue
+		}
+		closedCount++
+	}
+	return closedCount
 }
 
 // RunIdleAutoArchive archives unpinned, settled sessions that have had zero activity for >= cfg.ArchiveAfterDuration().
@@ -1542,4 +1819,63 @@ func (m *Manager) evalSchedulesOnce(now time.Time) {
 		}
 		m.TriggerScheduleNow(sc)
 	}
+}
+
+func (m *Manager) SetTracker(t tracker.TrackerLink) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if t == nil {
+		m.tracker = tracker.Noop{}
+		return
+	}
+	m.tracker = t
+}
+
+func (m *Manager) emitTrackerEvent(ev tracker.DomainEvent) error {
+	m.mu.Lock()
+	tr := m.tracker
+	m.mu.Unlock()
+	if tr == nil {
+		return nil
+	}
+	if detail, err := m.daemon.GetAgentDetail(ev.AgentID); err == nil {
+		ev.ExternalLinks = detail.ExternalLinks
+	}
+	return tr.OnEvent(m.ctx, ev)
+}
+
+func (m *Manager) ListAgents(f store.AgentFilter) ([]store.Agent, error) {
+	return m.daemon.ListAgents(f)
+}
+
+func (m *Manager) GetAgentDetail(id string) (store.AgentDetail, error) {
+	return m.daemon.GetAgentDetail(id)
+}
+
+func (m *Manager) GetAgentTree(rootID string, depth int) (*store.AgentTreeNode, error) {
+	return m.daemon.GetAgentTree(rootID, depth)
+}
+
+func (m *Manager) ListTasks(f store.TaskFilter) ([]store.Task, error) {
+	return m.daemon.ListTasks(f)
+}
+
+func (m *Manager) ResolveRef(ref string) (store.ResolvedRef, error) {
+	return m.daemon.ResolveRef(ref)
+}
+
+func (m *Manager) AddAgentTag(agentID, tagName, contextMD string) error {
+	return m.daemon.AddAgentTag(agentID, tagName, contextMD)
+}
+
+func (m *Manager) RemoveAgentTag(agentID, tagName string) error {
+	return m.daemon.RemoveAgentTag(agentID, tagName)
+}
+
+func (m *Manager) AddExternalLink(l store.ExternalLink) (store.ExternalLink, error) {
+	return m.daemon.AddExternalLink(l)
+}
+
+func (m *Manager) RemoveExternalLink(agentID, linkID string) error {
+	return m.daemon.RemoveExternalLink(agentID, linkID)
 }

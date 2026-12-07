@@ -88,7 +88,7 @@ func OpenDaemonStore(dbPath string) (*DaemonStore, error) {
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
 		return nil, fmt.Errorf("mkdir daemon dir: %w", err)
 	}
-	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)", dbPath)
+	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)", dbPath)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open daemon sqlite: %w", err)
@@ -108,9 +108,14 @@ func OpenDaemonStore(dbPath string) (*DaemonStore, error) {
 		`ALTER TABLE sessions_index ADD COLUMN input_tokens INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE sessions_index ADD COLUMN cached_tokens INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE sessions_index ADD COLUMN output_tokens INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE sessions_index ADD COLUMN agent_id TEXT NOT NULL DEFAULT ''`,
 	}
 	for _, stmt := range alterCols {
 		_, _ = db.Exec(stmt)
+	}
+	if err := migrateRegistrySchema(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate registry schema: %w", err)
 	}
 	return &DaemonStore{path: dbPath, db: db}, nil
 }
@@ -140,11 +145,12 @@ func (d *DaemonStore) UpsertSessionIndex(row SessionIndexRow) error {
 	}
 	_, err := d.db.Exec(`
 		INSERT INTO sessions_index (
-			id, title, kind, parent_session_id, template, cwd, worktree_path, worktree_branch,
+			id, agent_id, title, kind, parent_session_id, template, cwd, worktree_path, worktree_branch,
 			model, effort, pinned, unread, archived, active_status, is_settled, last_run_failed,
 			total_runs, input_tokens, cached_tokens, output_tokens, total_cost_usd, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
+			agent_id = CASE WHEN sessions_index.agent_id = '' THEN excluded.agent_id ELSE sessions_index.agent_id END,
 			title = excluded.title,
 			worktree_path = excluded.worktree_path,
 			worktree_branch = excluded.worktree_branch,
@@ -162,7 +168,7 @@ func (d *DaemonStore) UpsertSessionIndex(row SessionIndexRow) error {
 			output_tokens = excluded.output_tokens,
 			total_cost_usd = excluded.total_cost_usd,
 			updated_at = excluded.updated_at`,
-		row.ID, row.Title, string(row.Kind), row.ParentSessionID, row.Template, row.Cwd,
+		row.ID, row.ID, row.Title, string(row.Kind), row.ParentSessionID, row.Template, row.Cwd,
 		row.WorktreePath, row.WorktreeBranch, row.Model, row.Effort,
 		boolInt(row.Pinned), boolInt(row.Unread), boolInt(row.Archived),
 		row.ActiveStatus, boolInt(row.IsSettled), boolInt(row.LastRunFailed),

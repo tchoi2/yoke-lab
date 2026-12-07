@@ -1,0 +1,219 @@
+package store
+
+import "errors"
+
+var (
+	ErrNotFound     = errors.New("not found")
+	ErrAmbiguousRef = errors.New("ambiguous reference")
+)
+
+type AgentState string
+
+const (
+	AgentStateIdle    AgentState = "idle"
+	AgentStateActive  AgentState = "active"
+	AgentStatePaused  AgentState = "paused"
+	AgentStateRetired AgentState = "retired"
+)
+
+type EdgeType string
+
+const (
+	EdgeReportsTo     EdgeType = "reports_to"
+	EdgeSpawnedBy     EdgeType = "spawned_by"
+	EdgeForkedFrom    EdgeType = "forked_from"
+	EdgeHandedOffTo   EdgeType = "handed_off_to"
+	EdgeFeedsInto     EdgeType = "feeds_into"
+	EdgeDependsOn     EdgeType = "depends_on"
+	EdgeConvergedInto EdgeType = "converged_into"
+)
+
+type TaskStatus string
+
+const (
+	TaskStatusQueued    TaskStatus = "queued"
+	TaskStatusRunning   TaskStatus = "running"
+	TaskStatusCompleted TaskStatus = "completed"
+	TaskStatusFailed    TaskStatus = "failed"
+	TaskStatusRejected  TaskStatus = "rejected"
+	TaskStatusCanceled  TaskStatus = "canceled"
+)
+
+type Agent struct {
+	ID              string     `json:"id"`
+	Name            string     `json:"name"`
+	Kind            string     `json:"kind"`
+	SpecRef         string     `json:"spec_ref,omitempty"`
+	Charter         string     `json:"charter,omitempty"`
+	FoundingTaskID  string     `json:"founding_task_id,omitempty"`
+	ActiveSessionID string     `json:"active_session_id,omitempty"`
+	Harness         string     `json:"harness"`
+	State           AgentState `json:"state"`
+	Blocked         bool       `json:"blocked"`
+	BudgetUSD       float64    `json:"budget_usd,omitempty"`
+	TotalCostUSD    float64    `json:"total_cost_usd"`
+	CreatedAt       string     `json:"created_at"`
+	UpdatedAt       string     `json:"updated_at"`
+	RetiredAt       string     `json:"retired_at,omitempty"`
+}
+
+type AgentFilter struct {
+	State          string
+	Tag            string
+	IncludeRetired bool
+}
+
+// Task is a thin execution record; planning fields live in the external tracker (Layer A).
+// Created only for (a) a spawned/worker session's founding task or (b) an explicit work-item request.
+type Task struct {
+	ID             string     `json:"id"`
+	AgentID        string     `json:"agent_id"`
+	SessionID      string     `json:"session_id,omitempty"`
+	RequesterID    string     `json:"requester_id,omitempty"`
+	ExternalLinkID *string    `json:"external_link_id,omitempty"`
+	IdempotencyKey string     `json:"idempotency_key,omitempty"`
+	Prompt         string     `json:"prompt,omitempty"`
+	Status         TaskStatus `json:"status"`
+	Outcome        string     `json:"outcome,omitempty"`
+	Report         string     `json:"report,omitempty"`
+	CreatedAt      string     `json:"created_at"`
+	UpdatedAt      string     `json:"updated_at"`
+	CompletedAt    string     `json:"completed_at,omitempty"`
+}
+
+type TaskFilter struct {
+	AgentID string
+	Status  string
+	Limit   int
+}
+
+type AgentEdge struct {
+	ID          int64    `json:"id"`
+	FromAgentID string   `json:"from_agent_id"`
+	ToAgentID   string   `json:"to_agent_id"`
+	EdgeType    EdgeType `json:"edge_type"`
+	ValidFrom   string   `json:"valid_from"`
+	ValidTo     string   `json:"valid_to,omitempty"`
+	Metadata    string   `json:"metadata_json,omitempty"`
+}
+
+type Tag struct {
+	Name      string `json:"name"`
+	ContextMD string `json:"context_md,omitempty"`
+	CreatedAt string `json:"created_at"`
+	UpdatedAt string `json:"updated_at"`
+}
+
+type InboxItem struct {
+	ID             int64  `json:"id"`
+	AgentID        string `json:"agent_id"`
+	SenderID       string `json:"sender_id,omitempty"`
+	Mode           string `json:"mode"`
+	Urgency        string `json:"urgency"`
+	IdempotencyKey string `json:"idempotency_key,omitempty"`
+	DedupeKey      string `json:"dedupe_key,omitempty"`
+	Body           string `json:"body"`
+	State          string `json:"state"`
+	CreatedAt      string `json:"created_at"`
+	DeliveredAt    string `json:"delivered_at,omitempty"`
+}
+
+type Workspace struct {
+	ID          string `json:"id"`
+	Name        string `json:"name,omitempty"`
+	Description string `json:"description,omitempty"`
+	CreatedAt   string `json:"created_at"`
+	UpdatedAt   string `json:"updated_at"`
+}
+
+type RepoBinding struct {
+	ID          int64  `json:"id"`
+	WorkspaceID string `json:"workspace_id"`
+	RepoURL     string `json:"repo_url,omitempty"`
+	MountPath   string `json:"mount_path"`
+	Ref         string `json:"ref,omitempty"`
+	Mode        string `json:"mode"`
+	CreatedAt   string `json:"created_at"`
+}
+
+type Environment struct {
+	ID          string `json:"id"`
+	WorkspaceID string `json:"workspace_id"`
+	Kind        string `json:"kind"`
+	RootPath    string `json:"root_path,omitempty"`
+	RemoteRef   string `json:"remote_ref,omitempty"`
+	State       string `json:"state"`
+	CreatedAt   string `json:"created_at"`
+	UpdatedAt   string `json:"updated_at"`
+}
+
+type WorkspaceMount struct {
+	ID                   int64  `json:"id"`
+	AgentID              string `json:"agent_id"`
+	WorkspaceID          string `json:"workspace_id"`
+	EnvironmentID        string `json:"environment_id,omitempty"`
+	IsolationLevel       string `json:"isolation_level"`
+	AccessMode           string `json:"access_mode"`
+	RWPathsJSON          string `json:"rw_paths_json,omitempty"`
+	ROPathsJSON          string `json:"ro_paths_json,omitempty"`
+	DeniedPathsJSON      string `json:"denied_paths_json,omitempty"`
+	ForkedFromSnapshotID string `json:"forked_from_snapshot_id,omitempty"`
+	Active               bool   `json:"active"`
+	CreatedAt            string `json:"created_at"`
+	UpdatedAt            string `json:"updated_at"`
+}
+
+type ExternalLink struct {
+	ID         string `json:"id"`
+	AgentID    string `json:"agent_id,omitempty"`
+	TaskID     string `json:"task_id,omitempty"`
+	Provider   string `json:"provider"`
+	EntityType string `json:"entity_type"`
+	ExternalID string `json:"external_id"`
+	URL        string `json:"url,omitempty"`
+	Relation   string `json:"relation,omitempty"`
+	CreatedAt  string `json:"created_at"`
+}
+
+type AgentDetail struct {
+	Agent         Agent            `json:"agent"`
+	Session       *SessionIndexRow `json:"session,omitempty"`
+	Tags          []Tag            `json:"tags"`
+	ExternalLinks []ExternalLink   `json:"external_links"`
+	Edges         []AgentEdge      `json:"edges"`
+	Mount         *WorkspaceMount  `json:"mount,omitempty"`
+	Tasks         []Task           `json:"tasks"`
+}
+
+type AgentTreeNode struct {
+	Agent    Agent            `json:"agent"`
+	Tags     []string         `json:"tags,omitempty"`
+	Depth    int              `json:"depth"`
+	Children []*AgentTreeNode `json:"children,omitempty"`
+}
+
+type AgentSummary struct {
+	ID    string     `json:"id"`
+	Name  string     `json:"name"`
+	State AgentState `json:"state"`
+}
+
+type ExternalLinkMatch struct {
+	Link  ExternalLink `json:"link"`
+	Agent *Agent       `json:"agent,omitempty"`
+}
+
+type ResolvedRef struct {
+	Ref       string              `json:"ref"`
+	Kind      string              `json:"kind"` // agent | task | session | workspace | tag | link
+	ID        string              `json:"id"`
+	Canonical string              `json:"canonical"`
+	Agent     *Agent              `json:"agent,omitempty"`
+	Agents    []AgentSummary      `json:"agents,omitempty"`
+	Task      *Task               `json:"task,omitempty"`
+	Session   *SessionIndexRow    `json:"session,omitempty"`
+	Workspace *Workspace          `json:"workspace,omitempty"`
+	Tag       *Tag                `json:"tag,omitempty"`
+	Link      *ExternalLink       `json:"link,omitempty"`
+	Matches   []ExternalLinkMatch `json:"matches,omitempty"`
+}

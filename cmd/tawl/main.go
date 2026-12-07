@@ -91,6 +91,8 @@ func run(args []string) error {
 			return cmdServe(args[1:])
 		case "sessions", "session":
 			return cmdSessions(args[1:])
+		case "agents", "agent":
+			return cmdAgents(args[1:])
 		case "bots", "bot", "templates":
 			return cmdBots(args[0], args[1:])
 		case "create":
@@ -770,6 +772,8 @@ func cmdSessions(args []string) error {
 		fs := flag.NewFlagSet("sessions create", flag.ContinueOnError)
 		id := fs.String("id", "", "Session ID slug")
 		title := fs.String("title", "", "Session title")
+		kind := fs.String("kind", "", "Session kind (standard|worker|bot)")
+		parent := fs.String("parent", "", "Parent session ID (required when --kind worker)")
 		cwd := fs.String("cwd", "", "Working directory")
 		tmpl := fs.String("template", "", "Bot template (e.g. chief-of-staff)")
 		model := fs.String("model", "", "Model override (e.g. gemini-4-neon)")
@@ -785,6 +789,24 @@ func cmdSessions(args []string) error {
 		maxOutput := fs.Int("max-output", 0, "Max output tokens (default 65536)")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
+		}
+		var parsedKind store.SessionKind
+		if k := strings.ToLower(strings.TrimSpace(*kind)); k != "" {
+			switch store.SessionKind(k) {
+			case store.KindStandard, store.KindWorker, store.KindBot:
+				parsedKind = store.SessionKind(k)
+			default:
+				return fmt.Errorf("invalid --kind %q (expected standard|worker|bot)", *kind)
+			}
+		}
+		parentID := strings.TrimSpace(*parent)
+		if parsedKind == store.KindWorker && parentID == "" {
+			return fmt.Errorf("--parent is required when --kind worker")
+		}
+		if parentID != "" {
+			if _, err := cli.InspectSession(ctx, parentID, 1); err != nil {
+				return fmt.Errorf("parent session %q not found: %w", parentID, err)
+			}
 		}
 		workDir := *cwd
 		if workDir == "" {
@@ -806,6 +828,8 @@ func cmdSessions(args []string) error {
 		meta, err := cli.CreateSession(ctx, sessionmanager.CreateSessionReq{
 			ID:                 *id,
 			Title:              t,
+			Kind:               parsedKind,
+			ParentSessionID:    parentID,
 			Template:           *tmpl,
 			Cwd:                workDir,
 			Model:              *model,
