@@ -864,3 +864,275 @@ func TestLeaseRenewerKeepsLeaseAliveAndStopsOnLeaseLoss(t *testing.T) {
 		t.Fatalf("Sleep: %v", err)
 	}
 }
+
+func TestInterruptVsResultRaceDoesNotHangRunTask(t *testing.T) {
+	env := newTestEnv(t, func(cfg *Config) {
+		cfg.InterruptEscalateAfter = 200 * time.Millisecond
+	})
+	ctx := context.Background()
+
+	if _, err := env.adp.StartOrWake(ctx, adapter.StartOrWakeReq{
+		AgentID: "agent-race",
+		WorkDir: env.dir,
+		Policy:  env.policy(),
+	}); err != nil {
+		t.Fatalf("StartOrWake: %v", err)
+	}
+	defer func() { _ = env.adp.Sleep(ctx, "agent-race") }()
+
+	// Run multiple fast turns while racing Interrupt() right as assistant/result arrives.
+	// If Interrupt steals from doneCh instead of observing a separate closed finishedCh,
+	// RunTask will hang until the context timeout!
+	for i := 1; i <= 15; i++ {
+		turnCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		var wg sync.WaitGroup
+		wg.Add(1)
+		turnNum := i
+		sink := &collectingSink{
+			onEv: func(ev adapter.Event) {
+				if ev.Type == "llm.response" {
+					go func() {
+						_ = env.adp.Interrupt(turnCtx, "agent-race", turnNum)
+					}()
+				}
+			},
+		}
+		go func() {
+			defer wg.Done()
+			_ = env.adp.Interrupt(turnCtx, "agent-race", turnNum)
+		}()
+		_, err := env.adp.RunTask(turnCtx, adapter.RunTaskReq{
+			AgentID: "agent-race",
+			TaskID:  "tsk-race",
+			Prompt:  "fast turn",
+		}, sink)
+		wg.Wait()
+		cancel()
+		if errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("iteration %d: RunTask hung (Interrupt raced with result and stole doneCh)", i)
+		}
+		if err != nil {
+			t.Fatalf("iteration %d: unexpected RunTask err=%v", i, err)
+		}
+	}
+}
+
+func TestCrashDuringPendingPermissionCleansUpAndUnblocks(t *testing.T) {
+	env := newTestEnv(t, nil)
+	ctx := context.Background()
+	sid := uuid.NewString()
+
+	resp, err := env.adp.StartOrWake(ctx, adapter.StartOrWakeReq{
+		AgentID:         "agent-crash-perm",
+		NativeSessionID: sid,
+		WorkDir:         env.dir,
+		WakeMode:        adapter.WakeModeFresh,
+		Policy:          env.policy(),
+	})
+	if err != nil {
+		t.Fatalf("StartOrWake: %v", err)
+	}
+
+	reqIDCh := make(chan string, 1)
+	sink := &collectingSink{
+		onEv: func(ev adapter.Event) {
+			if ev.Layer == adapter.LayerLifecycle && ev.Type == "agent.blocked" {
+				if id, _ := ev.Payload["request_id"].(string); id != "" {
+					select {
+					case reqIDCh <- id:
+					default:
+					}
+				}
+			}
+		},
+	}
+
+	type resPair struct {
+		out adapter.TaskOutcome
+		err error
+	}
+	resCh := make(chan resPair, 1)
+	go func() {
+		o, e := env.adp.RunTask(ctx, adapter.RunTaskReq{
+			AgentID: "agent-crash-perm",
+			TaskID:  "tsk-perm-crash",
+			Prompt:  "ASK_PERM wait forever",
+		}, sink)
+		resCh <- resPair{o, e}
+	}()
+
+	var reqID string
+	select {
+	case reqID = <-reqIDCh:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for agent.blocked")
+	}
+
+	// Simulate sudden OOM / SIGKILL while permission prompt is pending!
+	proc, err := os.FindProcess(resp.PID)
+	if err != nil {
+		t.Fatalf("FindProcess: %v", err)
+	}
+	if err := proc.Kill(); err != nil {
+		t.Fatalf("Kill worker: %v", err)
+	}
+
+	select {
+	case r := <-resCh:
+		if r.err == nil || r.out.Status != adapter.TaskFailed {
+			t.Fatalf("expected failed outcome after crash during permission, got out=%+v err=%v", r.out, r.err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("RunTask hung after worker crashed during pending permission")
+	}
+
+	// Responding to the stale permission after crash must return ErrNotAwake cleanly.
+	if err := env.adp.RespondPermission(ctx, adapter.PermissionDecision{
+		AgentID:   "agent-crash-perm",
+		RequestID: reqID,
+		Behavior:  adapter.PermissionAllow,
+	}); !errors.Is(err, adapter.ErrNotAwake) {
+		t.Fatalf("RespondPermission after crash err=%v, want ErrNotAwake", err)
+	}
+
+	if pids := env.adp.OwnedPIDs(); len(pids) != 0 {
+		t.Fatalf("OwnedPIDs after crash=%v, want empty", pids)
+	}
+	if _, err := env.ds.GetSessionLease(sid); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("lease after crash err=%v, want ErrNotFound", err)
+	}
+}
+
+func TestConcurrentAttachPTYAndSleepRaceFree(t *testing.T) {
+	env := newTestEnv(t, nil)
+	ctx := context.Background()
+	sid := uuid.NewString()
+
+	if _, err := env.adp.StartOrWake(ctx, adapter.StartOrWakeReq{
+		AgentID:         "agent-pty-race",
+		NativeSessionID: sid,
+		WorkDir:         env.dir,
+		WakeMode:        adapter.WakeModeFresh,
+		Policy:          env.policy(),
+	}); err != nil {
+		t.Fatalf("StartOrWake: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	var sleepErr, ptyErr error
+	go func() {
+		defer wg.Done()
+		sleepErr = env.adp.Sleep(ctx, "agent-pty-race")
+	}()
+	go func() {
+		defer wg.Done()
+		ptyErr = env.adp.AttachPTY(ctx, adapter.AttachPTYReq{
+			AgentID:         "agent-pty-race",
+			NativeSessionID: sid,
+			WorkDir:         env.dir,
+			Policy:          env.policy(),
+			Stdin:           strings.NewReader("/exit\n"),
+			Stdout:          &bytes.Buffer{},
+			Stderr:          &bytes.Buffer{},
+		})
+	}()
+	wg.Wait()
+
+	if sleepErr != nil {
+		t.Fatalf("concurrent Sleep err=%v", sleepErr)
+	}
+	if ptyErr != nil {
+		t.Fatalf("concurrent AttachPTY err=%v", ptyErr)
+	}
+	if pids := env.adp.OwnedPIDs(); len(pids) != 0 {
+		t.Fatalf("leaked PIDs after concurrent Sleep+AttachPTY: %v", pids)
+	}
+	if _, err := env.ds.GetSessionLease(sid); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("leaked lease after concurrent Sleep+AttachPTY: err=%v", err)
+	}
+}
+
+func TestInterruptDoesNotStealResultFromDoneCh(t *testing.T) {
+	env := newTestEnv(t, func(cfg *Config) {
+		cfg.InterruptEscalateAfter = 2 * time.Second
+	})
+	ctx := context.Background()
+
+	// Create a synthetic awake worker with a dummy pipe so we can deterministically
+	// race Interrupt() waiting on turn completion against handleResult() without RunTask dequeuing first.
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	defer pr.Close()
+	defer pw.Close()
+
+	doneCh := make(chan turnDone, 1)
+	turn := &activeTurn{
+		taskID:     "tsk-steal",
+		sessionID:  "ses-steal",
+		turnSeq:    1,
+		doneCh:     doneCh,
+		finishedCh: make(chan struct{}),
+	}
+	w := &worker{
+		adapter:          env.adp,
+		agentID:          "agent-steal",
+		sessionID:        "ses-steal",
+		sessionKey:       "ses-steal",
+		nativeSessionID:  "ses-steal",
+		stdin:            pw,
+		turnActive:       true,
+		turnSeq:          1,
+		currentTask:      turn,
+		pendingPerms:     make(map[string]*pendingPerm),
+		interruptWaiters: make(map[string]chan struct{}),
+		exitedCh:         make(chan struct{}),
+	}
+	env.adp.mu.Lock()
+	env.adp.workers["agent-steal"] = w
+	env.adp.mu.Unlock()
+	defer env.adp.removeWorker(w)
+
+	intDone := make(chan error, 1)
+	go func() {
+		intDone <- env.adp.Interrupt(ctx, "agent-steal", 1)
+	}()
+
+	// Wait until Interrupt has written control_request and registered its waiter.
+	buf := make([]byte, 4096)
+	if _, err := pr.Read(buf); err != nil {
+		t.Fatalf("read interrupt frame: %v", err)
+	}
+	time.Sleep(20 * time.Millisecond)
+
+	// Now simulate result arriving BEFORE RunTask dequeues doneCh!
+	resJSON := []byte(`{"type":"result","subtype":"success","is_error":false,"result":"done","session_id":"ses-steal","total_cost_usd":0.001}`)
+	wf, err := DecodeWireFrame(resJSON)
+	if err != nil {
+		t.Fatalf("DecodeWireFrame: %v", err)
+	}
+	w.handleResult(wf)
+
+	select {
+	case ierr := <-intDone:
+		if ierr != nil {
+			t.Fatalf("Interrupt returned error: %v", ierr)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatalf("Interrupt did not wake when result arrived")
+	}
+
+	// RunTask MUST still be able to receive its turnDone from doneCh!
+	select {
+	case td := <-doneCh:
+		if td.outcome.Status != adapter.TaskCompleted {
+			t.Fatalf("unexpected outcome: %+v", td.outcome)
+		}
+	case <-time.After(200 * time.Millisecond):
+		t.Fatalf("BUG: Interrupt stole turnDone from RunTask's doneCh!")
+	}
+}
+
+

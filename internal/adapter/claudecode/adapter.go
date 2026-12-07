@@ -167,10 +167,21 @@ type activeTurn struct {
 	turnSeq       int
 	sink          adapter.EventSink
 	doneCh        chan turnDone
+	finishedCh    chan struct{}
+	finishOnce    sync.Once
 	canceled      bool
 	interrupted   bool
 	model         string
 	fallbackUsage *WireUsage
+}
+
+func (t *activeTurn) markFinished() {
+	if t == nil || t.finishedCh == nil {
+		return
+	}
+	t.finishOnce.Do(func() {
+		close(t.finishedCh)
+	})
 }
 
 type worker struct {
@@ -191,6 +202,9 @@ type worker struct {
 
 	writeMu     sync.Mutex
 	stdinClosed bool
+
+	sigMu  sync.Mutex
+	reaped bool
 
 	mu               sync.Mutex
 	nativeSessionID  string
@@ -250,6 +264,15 @@ func (w *worker) releaseLease() {
 	})
 }
 
+func (w *worker) signalGroup(sig syscall.Signal) error {
+	w.sigMu.Lock()
+	defer w.sigMu.Unlock()
+	if w.reaped {
+		return nil
+	}
+	return signalProcessGroup(w.pid, sig)
+}
+
 func (w *worker) runRenewer() {
 	defer close(w.renewDoneCh)
 	interval := w.adapter.cfg.LeaseTTL / 3
@@ -271,7 +294,7 @@ func (w *worker) runRenewer() {
 			if errors.Is(err, store.ErrLeaseLost) {
 				// Lost lease authority: immediately stop child process so it cannot write.
 				w.closeStdin()
-				_ = signalProcessGroup(w.pid, syscall.SIGTERM)
+				_ = w.signalGroup(syscall.SIGTERM)
 				return
 			}
 		}
@@ -457,6 +480,7 @@ func (a *Adapter) StartOrWake(ctx context.Context, req adapter.StartOrWakeReq) (
 	defer lock.Unlock()
 
 	// If already awake and alive, return existing handle idempotently.
+	// If it is already closing/exiting, wait for teardown & lease release to complete first.
 	if existing := a.getWorker(req.AgentID); existing != nil {
 		existing.mu.Lock()
 		closed := existing.closed
@@ -471,6 +495,7 @@ func (a *Adapter) StartOrWake(ctx context.Context, req adapter.StartOrWakeReq) (
 				Resumed:         false,
 			}, nil
 		}
+		<-existing.exitedCh
 	}
 
 	nativeSID := req.NativeSessionID
@@ -644,12 +669,13 @@ func (a *Adapter) RunTask(ctx context.Context, req adapter.RunTaskReq, sink adap
 	turnSeq := w.turnSeq
 	doneCh := make(chan turnDone, 1)
 	turn := &activeTurn{
-		taskID:    req.TaskID,
-		sessionID: sessionID,
-		turnSeq:   turnSeq,
-		sink:      sink,
-		doneCh:    doneCh,
-		model:     w.policy.Model,
+		taskID:     req.TaskID,
+		sessionID:  sessionID,
+		turnSeq:    turnSeq,
+		sink:       sink,
+		doneCh:     doneCh,
+		finishedCh: make(chan struct{}),
+		model:      w.policy.Model,
 	}
 	w.turnActive = true
 	w.currentTask = turn
@@ -721,11 +747,12 @@ func (a *Adapter) RunTask(ctx context.Context, req adapter.RunTaskReq, sink adap
 
 func (w *worker) clearTurnIfMatches(turn *activeTurn) {
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	if w.currentTask == turn {
 		w.turnActive = false
 		w.currentTask = nil
 	}
+	w.mu.Unlock()
+	turn.markFinished()
 }
 
 // Deliver enforces the D2.8 active-turn guard: mode=steer injects mid-turn user NDJSON,
@@ -787,7 +814,7 @@ func (a *Adapter) Interrupt(ctx context.Context, agentID string, expectedTurn in
 		return nil
 	}
 	w.currentTask.interrupted = true
-	turnDoneCh := w.currentTask.doneCh
+	turnFinishedCh := w.currentTask.finishedCh
 	reqID := "int_" + uuid.NewString()
 	ackCh := make(chan struct{})
 	w.interruptWaiters[reqID] = ackCh
@@ -813,7 +840,7 @@ func (a *Adapter) Interrupt(ctx context.Context, agentID string, expectedTurn in
 	select {
 	case <-ackCh:
 		return nil
-	case <-turnDoneCh:
+	case <-turnFinishedCh:
 		return nil
 	case <-w.exitedCh:
 		return nil
@@ -821,7 +848,7 @@ func (a *Adapter) Interrupt(ctx context.Context, agentID string, expectedTurn in
 		return ctx.Err()
 	case <-timer.C:
 		// Escalate to SIGINT if control_request interrupt was not acknowledged in time.
-		_ = signalProcessGroup(w.pid, syscall.SIGINT)
+		_ = w.signalGroup(syscall.SIGINT)
 		return nil
 	}
 }
@@ -948,7 +975,7 @@ func (a *Adapter) Terminate(ctx context.Context, agentID string) error {
 func (a *Adapter) stopWorkerGraceful(ctx context.Context, w *worker) error {
 	w.closeStdin()
 
-	waitFor := func(d time.Duration) bool {
+	waitForCtx := func(d time.Duration) bool {
 		t := time.NewTimer(d)
 		defer t.Stop()
 		select {
@@ -960,8 +987,18 @@ func (a *Adapter) stopWorkerGraceful(ctx context.Context, w *worker) error {
 			return false
 		}
 	}
+	waitForTimer := func(d time.Duration) bool {
+		t := time.NewTimer(d)
+		defer t.Stop()
+		select {
+		case <-w.exitedCh:
+			return true
+		case <-t.C:
+			return false
+		}
+	}
 
-	if !waitFor(a.cfg.SleepTimeout) {
+	if !waitForCtx(a.cfg.SleepTimeout) {
 		escWait := 2 * time.Second
 		if a.cfg.SleepTimeout/3 < escWait {
 			escWait = a.cfg.SleepTimeout / 3
@@ -969,11 +1006,11 @@ func (a *Adapter) stopWorkerGraceful(ctx context.Context, w *worker) error {
 		if escWait < 50*time.Millisecond {
 			escWait = 50 * time.Millisecond
 		}
-		_ = signalProcessGroup(w.pid, syscall.SIGINT)
-		if !waitFor(escWait) {
-			_ = signalProcessGroup(w.pid, syscall.SIGTERM)
-			if !waitFor(escWait) {
-				_ = signalProcessGroup(w.pid, syscall.SIGKILL)
+		_ = w.signalGroup(syscall.SIGINT)
+		if !waitForTimer(escWait) {
+			_ = w.signalGroup(syscall.SIGTERM)
+			if !waitForTimer(escWait) {
+				_ = w.signalGroup(syscall.SIGKILL)
 				<-w.exitedCh
 			}
 		}
@@ -984,14 +1021,14 @@ func (a *Adapter) stopWorkerGraceful(ctx context.Context, w *worker) error {
 
 func (a *Adapter) stopWorkerForce(w *worker) error {
 	w.closeStdin()
-	_ = signalProcessGroup(w.pid, syscall.SIGTERM)
+	_ = w.signalGroup(syscall.SIGTERM)
 	t := time.NewTimer(500 * time.Millisecond)
 	defer t.Stop()
 	select {
 	case <-w.exitedCh:
 		return nil
 	case <-t.C:
-		_ = signalProcessGroup(w.pid, syscall.SIGKILL)
+		_ = w.signalGroup(syscall.SIGKILL)
 		<-w.exitedCh
 		return nil
 	}
@@ -1018,20 +1055,33 @@ func (a *Adapter) AttachPTY(ctx context.Context, req adapter.AttachPTYReq) error
 		holderID = "pty:" + uuid.NewString()
 	}
 
-	// Step 1: Stop any live headless worker owned by this adapter for this agent or sessionKey FIRST.
-	if req.AgentID != "" {
-		if err := a.Sleep(ctx, req.AgentID); err != nil {
-			return err
-		}
-	}
-	if other := a.findWorkerBySessionKey(sessionKey); other != nil {
-		if err := a.Sleep(ctx, other.agentID); err != nil {
-			return err
+	// Stop any worker under a different agentID holding the same sessionKey before locking req.AgentID
+	// (avoids nested agentLock acquisition).
+	if other := a.findWorkerBySessionKey(sessionKey); other != nil && other.agentID != req.AgentID {
+		if serr := a.Sleep(ctx, other.agentID); serr != nil {
+			return serr
 		}
 	}
 
-	// Step 2: Acquire "pty" lease. Fails fast with store.ErrLeaseHeld if another holder owns it.
-	lease, err := a.cfg.Store.AcquireSessionLease(sessionKey, holderID, "pty", a.cfg.LeaseTTL, a.now())
+	// Atomically serialize stop-headless + acquire-pty-lease for req.AgentID,
+	// then release the agentLock BEFORE launching the long-running interactive PTY
+	// so concurrent callers fail fast with store.ErrLeaseHeld instead of blocking.
+	var lease store.SessionLease
+	var err error
+	func() {
+		if req.AgentID != "" {
+			lock := a.agentLock(req.AgentID)
+			lock.Lock()
+			defer lock.Unlock()
+			if w := a.getWorker(req.AgentID); w != nil {
+				if serr := a.stopWorkerGraceful(ctx, w); serr != nil {
+					err = serr
+					return
+				}
+			}
+		}
+		lease, err = a.cfg.Store.AcquireSessionLease(sessionKey, holderID, "pty", a.cfg.LeaseTTL, a.now())
+	}()
 	if err != nil {
 		return err
 	}
@@ -1181,9 +1231,14 @@ func (w *worker) runReader() {
 		w.handleLine(line)
 	}
 
-	waitErr := w.cmd.Wait()
-	w.closeStdin()
+	// Stop renewer before cmd.Wait() so renewer can never signal a reaped PID.
 	w.stopRenewer()
+	waitErr := w.cmd.Wait()
+	w.sigMu.Lock()
+	w.reaped = true
+	w.sigMu.Unlock()
+
+	w.closeStdin()
 	w.releaseLease()
 	w.adapter.removeWorker(w)
 
@@ -1234,6 +1289,7 @@ func (w *worker) runReader() {
 				},
 			})
 		}
+		crashedTurn.markFinished()
 		crashedTurn.doneCh <- turnDone{
 			outcome: adapter.TaskOutcome{
 				Status:          adapter.TaskFailed,
@@ -1767,6 +1823,7 @@ func (w *worker) handleResult(wf WireFrame) {
 	}
 
 	if turn != nil {
+		turn.markFinished()
 		turn.doneCh <- turnDone{
 			outcome: adapter.TaskOutcome{
 				Status:          status,
