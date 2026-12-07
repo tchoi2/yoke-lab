@@ -258,6 +258,15 @@ ExternalLink {
   ```
   When an external blocker clears or a GitHub PR review arrives, the external webhook handler calls `POST /v1/agents/{id}/wake`. While waiting, the agent remains `Sleeping` at `0 MB` worker RAM and `0` tokens.
 
+### Tracker Sync Invariants and Starting Configuration
+
+Two invariants govern how `TrackerLink` writes back to external issue trackers (**D8.8**):
+
+1. **Zero-token updates by default (`I1`):** The control plane writes to the external tracker from Layer B domain events via plain API calls through the pluggable `TrackerLink` connector (defaulting to a no-op `none` connector when no tracker is configured). Agents hold no ticket-editing tools by default.
+2. **Opt-in agent writes (`I2`):** Agent-written tracker updates (the token-spending path) are strictly opt-in per role/`AgentSpec` or per situation.
+
+Concrete sync mechanics—event → action mapping, status mapping table, branch naming (`<issue-key>-<slug>`), one-to-one mapping (`one issue ↔ one task ↔ one owning agent`), and a non-destructive default that never creates or re-prioritises issues—are treated as an explicitly tunable **starting configuration** rather than fixed invariants (**Q8.6**).
+
 ### Example Mapping (GitHub Issues & PRs)
 
 | External item | Layer B mapping | Notes |
@@ -280,6 +289,7 @@ ExternalLink {
 | **D8.5** | Make `Founding task` optional (`0..1`): finite epic/issue agents get one; standing roles hold only a `Charter` *(canonical in [execution-model.md](./execution-model.md) `D1.2`)* | agreed | Standing roles (CI, observability, on-call, coordinator) never sit in an uncompletable task state | Requiring every agent to hold a founding task |
 | **D8.6** | Route `blocked.input` to parent first (if warm, max 1 hop, human on timeout), `blocked.approval` always to human, `blocked.auth` to `EgressAndCredBroker` *(canonical in [lifecycle-and-scaling.md](./lifecycle-and-scaling.md) `D2.6`)* | agreed | Avoids waking a cold-cache parent for one clarifying question while keeping irreversible or cross-owner approvals strictly human-gated | Routing every block to humans; unbounded multi-hop parent escalation |
 | **D8.7** | Interactive CLI PTY attach acquires the single-writer session lease (Component #2) and stops the headless worker before launching `claude --resume <id>` without `--disable-slash-commands` *(canonical in [runtime-and-adapters.md](./runtime-and-adapters.md) `D6.2`)* | agreed | Prevents silent JSONL `parentUuid` branching under concurrent headless + interactive access and keeps `/exit` working | Running interactive attach concurrently with a headless worker |
+| **D8.8** | Tracker updates are zero-token by default (`I1`: control plane writes via plain API calls through pluggable `TrackerLink` on domain events; agents hold no ticket-editing tools by default); agent-written tracker updates are opt-in per role/`AgentSpec` or situation (`I2`, token-spending path) | agreed | Keeps routine status/PR/comment sync deterministic and zero-token while allowing explicit roles to edit tickets when warranted | Giving every agent ticket-editing tools by default; coupling tracker updates to LLM turns |
 
 ---
 
@@ -291,3 +301,4 @@ ExternalLink {
 | **Q8.2** | How should chat/mobile identity map to authorized Zone 1 approvers, and what default TTL should govern unapproved nonces before re-notifying? | M3 | Map external user IDs to a configured approver allowlist in Zone 1; default 24 h nonce TTL while the agent sleeps |
 | **Q8.3** | Should `tawl graph` ship an interactive web DAG view in M3 or stay CLI (`json\|dot\|mermaid`) + `tawl tree` until swarm size demands it? | no | CLI `tree` + `graph` first; add interactive web DAG view once `AgentEdge` history is populated |
 | **Q8.4** | *(Post-v1; depends on `Handoff`)* How should a `TrackerLink` subscriber update external issue assignments when an agent hands off ownership (`handed_off_to`) to a new agent? | no | Subscribe to `agent.handed_off` and update the tracker's delegate/assignee metadata while keeping historical `ExternalLink` rows intact |
+| **Q8.6** | Default `TrackerLink` sync configuration: event → action mapping, status mapping table, branch naming (`<issue-key>-<slug>`), one issue ↔ one task ↔ one owning agent mapping, and non-destructive default (never creating or re-prioritising issues) | M2 | Treat this non-destructive 1:1:1 mapping and `<issue-key>-<slug>` branch convention as the tunable starting configuration and refine from real runs |
