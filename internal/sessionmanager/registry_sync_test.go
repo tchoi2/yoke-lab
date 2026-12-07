@@ -373,3 +373,106 @@ func TestFoundingTaskNonTerminalOnCancelAndNoOpTurn(t *testing.T) {
 		t.Fatalf("no-op turn (RunID=='') must not mark founding task terminal, got %+v", tasks2[0])
 	}
 }
+
+func TestWorkerWithoutBriefCreatesFoundingTaskOnFirstSubmission(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("TAWL_HOME", tmp)
+
+	cfg := config.Default()
+	cfg.DataDir = filepath.Join(tmp, "data")
+
+	ds, err := store.OpenDaemonStore(cfg.DaemonDBPath())
+	if err != nil {
+		t.Fatalf("OpenDaemonStore: %v", err)
+	}
+	defer ds.Close()
+
+	mp := &mockProvider{
+		fn: func(req provider.GenerateRequest) provider.GenerateResult {
+			return provider.GenerateResult{
+				Parts:        []store.MessagePart{{Text: "done"}},
+				InputTokens:  10,
+				OutputTokens: 5,
+			}
+		},
+	}
+
+	mgr, err := New(cfg, ds, mp)
+	if err != nil {
+		t.Fatalf("Manager.New: %v", err)
+	}
+	defer mgr.Close()
+
+	parent, err := mgr.CreateSession(CreateSessionReq{
+		ID:    "lead-nobrief",
+		Title: "Lead",
+		Kind:  store.KindStandard,
+		Cwd:   tmp,
+	}, false)
+	if err != nil {
+		t.Fatalf("CreateSession(parent): %v", err)
+	}
+
+	// Worker spawned WITHOUT InitialPrompt must NOT get a stuck queued founding task.
+	worker, err := mgr.CreateSession(CreateSessionReq{
+		ID:              "worker-nobrief",
+		Title:           "Worker No Brief",
+		Kind:            store.KindWorker,
+		ParentSessionID: parent.ID,
+		Cwd:             tmp,
+	}, false)
+	if err != nil {
+		t.Fatalf("CreateSession(worker): %v", err)
+	}
+
+	tasks, err := mgr.ListTasks(store.TaskFilter{AgentID: worker.ID})
+	if err != nil {
+		t.Fatalf("ListTasks before submit: %v", err)
+	}
+	if len(tasks) != 0 {
+		t.Fatalf("expected 0 tasks for worker created without prompt, got %d: %+v", len(tasks), tasks)
+	}
+	detail, err := mgr.GetAgentDetail(worker.ID)
+	if err != nil {
+		t.Fatalf("GetAgentDetail: %v", err)
+	}
+	if detail.Agent.FoundingTaskID != "" {
+		t.Fatalf("expected empty founding_task_id before first submission, got %q", detail.Agent.FoundingTaskID)
+	}
+
+	// First submission creates the founding task from that submission and completes it.
+	if _, err := mgr.Submit(worker.ID, store.DeliveryFollowUp, "cli", "draft release checklist", nil); err != nil {
+		t.Fatalf("Submit first: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		tasks, _ = mgr.ListTasks(store.TaskFilter{AgentID: worker.ID})
+		if len(tasks) == 1 && tasks[0].Status == store.TaskStatusCompleted {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if len(tasks) != 1 || tasks[0].Status != store.TaskStatusCompleted {
+		t.Fatalf("expected 1 completed founding task after first submission, got %+v", tasks)
+	}
+	if tasks[0].Prompt != "draft release checklist" {
+		t.Fatalf("founding task prompt=%q, want %q", tasks[0].Prompt, "draft release checklist")
+	}
+
+	// Subsequent submission must NOT create a second task.
+	if _, err := mgr.Submit(worker.ID, store.DeliveryFollowUp, "cli", "follow up note", nil); err != nil {
+		t.Fatalf("Submit second: %v", err)
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		row, rerr := ds.GetSessionIndex(worker.ID)
+		if rerr == nil && row.TotalRuns >= 2 && row.ActiveStatus == "idle" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	tasksAfter, err := mgr.ListTasks(store.TaskFilter{AgentID: worker.ID})
+	if err != nil || len(tasksAfter) != 1 {
+		t.Fatalf("expected still 1 task after second submission, got %d: %+v err=%v", len(tasksAfter), tasksAfter, err)
+	}
+}

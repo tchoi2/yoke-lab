@@ -423,6 +423,13 @@ func (d *DaemonStore) SyncSessionCreated(row SessionIndexRow, foundingTask *Task
 	); err != nil {
 		return err
 	}
+	var existingFoundingID string
+	_ = tx.QueryRow(`SELECT founding_task_id FROM agents WHERE id = ?`, row.ID).Scan(&existingFoundingID)
+	attachFounding := foundingTask != nil && existingFoundingID == ""
+	if !attachFounding {
+		foundingID = existingFoundingID
+	}
+
 	if _, err := tx.Exec(`
 		INSERT INTO agents (
 			id, name, kind, charter, founding_task_id, active_session_id, harness, state, total_cost_usd, created_at, updated_at
@@ -430,7 +437,7 @@ func (d *DaemonStore) SyncSessionCreated(row SessionIndexRow, foundingTask *Task
 		ON CONFLICT(id) DO UPDATE SET
 			name = excluded.name,
 			charter = CASE WHEN excluded.charter <> '' THEN excluded.charter ELSE agents.charter END,
-			founding_task_id = CASE WHEN excluded.founding_task_id <> '' THEN excluded.founding_task_id ELSE agents.founding_task_id END,
+			founding_task_id = CASE WHEN agents.founding_task_id = '' THEN excluded.founding_task_id ELSE agents.founding_task_id END,
 			active_session_id = excluded.active_session_id,
 			state = excluded.state,
 			total_cost_usd = excluded.total_cost_usd,
@@ -440,7 +447,7 @@ func (d *DaemonStore) SyncSessionCreated(row SessionIndexRow, foundingTask *Task
 	); err != nil {
 		return err
 	}
-	if foundingTask != nil {
+	if attachFounding {
 		ft := *foundingTask
 		if ft.AgentID == "" {
 			ft.AgentID = row.ID

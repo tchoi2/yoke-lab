@@ -934,17 +934,15 @@ func (m *Manager) CreateSession(req CreateSessionReq, fromAgentAPI bool) (store.
 
 	var foundingTask *store.Task
 	if meta.Kind == store.KindWorker {
-		brief := strings.TrimSpace(req.InitialPrompt)
-		if brief == "" {
-			brief = meta.Title
-		}
-		foundingTask = &store.Task{
-			ID:          "tsk_" + uuid.NewString(),
-			AgentID:     meta.ID,
-			SessionID:   meta.ID,
-			RequesterID: meta.ParentSessionID,
-			Prompt:      brief,
-			Status:      store.TaskStatusQueued,
+		if brief := strings.TrimSpace(req.InitialPrompt); brief != "" {
+			foundingTask = &store.Task{
+				ID:          "tsk_" + uuid.NewString(),
+				AgentID:     meta.ID,
+				SessionID:   meta.ID,
+				RequesterID: meta.ParentSessionID,
+				Prompt:      brief,
+				Status:      store.TaskStatusQueued,
+			}
 		}
 	}
 
@@ -1078,7 +1076,22 @@ func (m *Manager) SubmitTyped(sessionID string, explicitKind store.SubmissionKin
 			return 0, err
 		}
 
-		m.syncActorIndex(act)
+		row := m.syncActorIndex(act)
+		if act.meta.Kind == store.KindWorker {
+			if brief := strings.TrimSpace(content); brief != "" {
+				if agt, aerr := m.daemon.GetAgent(act.meta.ID); aerr == nil && agt.FoundingTaskID == "" {
+					ft := &store.Task{
+						ID:          "tsk_" + uuid.NewString(),
+						AgentID:     act.meta.ID,
+						SessionID:   act.meta.ID,
+						RequesterID: act.meta.ParentSessionID,
+						Prompt:      brief,
+						Status:      store.TaskStatusQueued,
+					}
+					_ = m.daemon.SyncSessionCreated(row, ft)
+				}
+			}
+		}
 		act.broadcast(engine.Event{
 			Type:         engine.EventSubmission,
 			SessionID:    sessionID,

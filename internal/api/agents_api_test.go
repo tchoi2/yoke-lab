@@ -60,6 +60,7 @@ func TestC5ReadAndMetadataEndpoints(t *testing.T) {
 		Kind:            store.KindWorker,
 		ParentSessionID: p.ID,
 		Cwd:             cwd,
+		InitialPrompt:   "audit networking",
 	}, false)
 	if err != nil {
 		t.Fatalf("create child: %v", err)
