@@ -40,7 +40,7 @@ tawl reads settings from four places. Later sources override earlier ones:
 | OpenAI key / base | `openai_api_key` / `openai_base_url` | `OPENAI_API_KEY` | — | — / `https://api.openai.com/v1` |
 | Anthropic key / base | `anthropic_api_key` / `anthropic_base_url` | `ANTHROPIC_API_KEY` | — | — / `https://api.anthropic.com` |
 | Local (OpenAI-compatible) key / base | `local_api_key` / `local_base_url` | `LOCAL_API_KEY` | — | `local-ai-lab` / `http://127.0.0.1:8000/v1` |
-| Extra providers | `[[providers]]`: `name`, `kind` (`gemini\|openai\|anthropic`), `base_url`, `api_key` or `api_key_env` | — | — | none |
+| Extra providers | `[[providers]]`: `name`, `kind` (`gemini\|openai\|anthropic`), `base_url`, `api_key` or `api_key_env`, `auth` (`"bearer"` for gemini kinds) | — | — | none |
 | Extra models | `[[models]]`: `id`, `provider`, `label`, `context_window`, `default_max_output`, `efforts`, `default_effort` | — | — | built-in list (`tawl models`) |
 
 ### Example: models through gateway
