@@ -192,6 +192,12 @@ type AgentTreeNode struct {
 	Children []*AgentTreeNode `json:"children,omitempty"`
 }
 
+type AgentSummary struct {
+	ID    string     `json:"id"`
+	Name  string     `json:"name"`
+	State AgentState `json:"state"`
+}
+
 type ExternalLinkMatch struct {
 	Link  ExternalLink `json:"link"`
 	Agent *Agent       `json:"agent,omitempty"`
@@ -203,6 +209,7 @@ type ResolvedRef struct {
 	ID        string              `json:"id"`
 	Canonical string              `json:"canonical"`
 	Agent     *Agent              `json:"agent,omitempty"`
+	Agents    []AgentSummary      `json:"agents,omitempty"`
 	Task      *Task               `json:"task,omitempty"`
 	Session   *SessionIndexRow    `json:"session,omitempty"`
 	Workspace *Workspace          `json:"workspace,omitempty"`

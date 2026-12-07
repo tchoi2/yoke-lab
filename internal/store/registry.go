@@ -1034,6 +1034,32 @@ func (d *DaemonStore) resolveExternalLink(ref, body string) (ResolvedRef, error)
 	}, nil
 }
 
+func (d *DaemonStore) taggedAgents(tagName string) ([]AgentSummary, error) {
+	rows, err := d.db.Query(`
+		SELECT a.id, a.name, a.state
+		FROM agents a
+		JOIN agent_tags at ON at.agent_id = a.id
+		WHERE at.tag_name = ?
+		ORDER BY a.created_at ASC, a.id ASC`,
+		tagName,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []AgentSummary{}
+	for rows.Next() {
+		var a AgentSummary
+		var stateStr string
+		if err := rows.Scan(&a.ID, &a.Name, &stateStr); err != nil {
+			return nil, err
+		}
+		a.State = AgentState(stateStr)
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
 // ResolveRef resolves C5 addresses (agent:, task:, ses:, ws:, tag:, link:<provider>/<entity_type>/<external_id> or link:<external_id>, spec:) and bare shorthand names.
 func (d *DaemonStore) ResolveRef(ref string) (ResolvedRef, error) {
 	ref = strings.TrimSpace(ref)
@@ -1080,7 +1106,11 @@ func (d *DaemonStore) ResolveRef(ref string) (ResolvedRef, error) {
 			if err != nil {
 				return ResolvedRef{}, err
 			}
-			return ResolvedRef{Ref: ref, Kind: "tag", ID: tg.Name, Canonical: "tag:" + tg.Name, Tag: &tg}, nil
+			agents, err := d.taggedAgents(tg.Name)
+			if err != nil {
+				return ResolvedRef{}, err
+			}
+			return ResolvedRef{Ref: ref, Kind: "tag", ID: tg.Name, Canonical: "tag:" + tg.Name, Tag: &tg, Agents: agents}, nil
 		case "link":
 			return d.resolveExternalLink(ref, body)
 		case "spec":
@@ -1108,7 +1138,11 @@ func (d *DaemonStore) ResolveRef(ref string) (ResolvedRef, error) {
 	var tg Tag
 	if err := d.db.QueryRow(`SELECT name, context_md, created_at, updated_at FROM tags WHERE name = ?`, ref).
 		Scan(&tg.Name, &tg.ContextMD, &tg.CreatedAt, &tg.UpdatedAt); err == nil {
-		found = append(found, ResolvedRef{Ref: ref, Kind: "tag", ID: tg.Name, Canonical: "tag:" + tg.Name, Tag: &tg})
+		agents, aerr := d.taggedAgents(tg.Name)
+		if aerr != nil {
+			return ResolvedRef{}, aerr
+		}
+		found = append(found, ResolvedRef{Ref: ref, Kind: "tag", ID: tg.Name, Canonical: "tag:" + tg.Name, Tag: &tg, Agents: agents})
 	}
 
 	if len(found) == 0 {

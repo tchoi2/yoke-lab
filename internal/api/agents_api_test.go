@@ -282,3 +282,32 @@ func TestResolveExternalLinkEndpoint(t *testing.T) {
 		t.Fatalf("expected 2 matches, got %+v", amb.Matches)
 	}
 }
+
+func TestResolveTagEndpointReturnsAgents(t *testing.T) {
+	_, cli, mgr := newTestAgentsServer(t)
+	ctx := context.Background()
+	cwd := t.TempDir()
+
+	if _, err := mgr.CreateSession(sessionmanager.CreateSessionReq{
+		ID:    "worker-tag-1",
+		Title: "Tagged Worker",
+		Kind:  store.KindWorker,
+		Cwd:   cwd,
+	}, false); err != nil {
+		t.Fatalf("create worker: %v", err)
+	}
+	if err := cli.AddAgentTag(ctx, "worker-tag-1", "area:registry", "Registry context"); err != nil {
+		t.Fatalf("AddAgentTag: %v", err)
+	}
+
+	res, err := cli.ResolveRef(ctx, "tag:area:registry")
+	if err != nil {
+		t.Fatalf("ResolveRef(tag:area:registry): %v", err)
+	}
+	if res.Kind != "tag" || res.Tag == nil || res.Tag.Name != "area:registry" {
+		t.Fatalf("unexpected tag response: %+v", res)
+	}
+	if len(res.Agents) != 1 || res.Agents[0].ID != "worker-tag-1" || res.Agents[0].Name != "Tagged Worker" || res.Agents[0].State != store.AgentStateIdle {
+		t.Fatalf("expected tagged agent summary, got %+v", res.Agents)
+	}
+}

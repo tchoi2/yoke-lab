@@ -574,3 +574,52 @@ func TestResolveRefByExternalLink(t *testing.T) {
 		t.Fatalf("ResolveRef missing link err=%v, want ErrNotFound", err)
 	}
 }
+
+func TestResolveTagIncludesTaggedAgents(t *testing.T) {
+	ds, err := OpenDaemonStore(filepath.Join(t.TempDir(), "daemon.db"))
+	if err != nil {
+		t.Fatalf("OpenDaemonStore: %v", err)
+	}
+	defer ds.Close()
+	var s Store = ds
+
+	if err := s.SyncSessionCreated(SessionIndexRow{
+		SessionMeta:  SessionMeta{ID: "agt-t1", Title: "Tag One", Kind: KindWorker, Cwd: "/tmp/t1"},
+		ActiveStatus: "running",
+	}, nil); err != nil {
+		t.Fatalf("sync t1: %v", err)
+	}
+	if err := s.SyncSessionCreated(SessionIndexRow{
+		SessionMeta:  SessionMeta{ID: "agt-t2", Title: "Tag Two", Kind: KindStandard, Cwd: "/tmp/t2"},
+		ActiveStatus: "idle",
+	}, nil); err != nil {
+		t.Fatalf("sync t2: %v", err)
+	}
+	if err := s.AddAgentTag("agt-t1", "area:registry", "Registry work"); err != nil {
+		t.Fatalf("AddAgentTag(t1): %v", err)
+	}
+	if err := s.AddAgentTag("agt-t2", "area:registry", ""); err != nil {
+		t.Fatalf("AddAgentTag(t2): %v", err)
+	}
+
+	res, err := s.ResolveRef("tag:area:registry")
+	if err != nil {
+		t.Fatalf("ResolveRef(tag:area:registry): %v", err)
+	}
+	if res.Kind != "tag" || res.Tag == nil || res.Tag.Name != "area:registry" {
+		t.Fatalf("unexpected tag resolve: %+v", res)
+	}
+	if len(res.Agents) != 2 {
+		t.Fatalf("expected 2 tagged agents, got %+v", res.Agents)
+	}
+	byID := map[string]AgentSummary{}
+	for _, a := range res.Agents {
+		byID[a.ID] = a
+	}
+	if byID["agt-t1"].Name != "Tag One" || byID["agt-t1"].State != AgentStateActive {
+		t.Fatalf("unexpected agt-t1 summary: %+v", byID["agt-t1"])
+	}
+	if byID["agt-t2"].Name != "Tag Two" || byID["agt-t2"].State != AgentStateIdle {
+		t.Fatalf("unexpected agt-t2 summary: %+v", byID["agt-t2"])
+	}
+}
