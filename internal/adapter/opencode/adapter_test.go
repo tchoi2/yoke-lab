@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -1075,4 +1076,239 @@ func TestStartOrWakeWaitsForDyingWorkerAndRespectsCtxDone(t *testing.T) {
 
 	// Sanity check unused json import avoided
 	_ = json.Valid([]byte(`{}`))
+}
+
+func TestIdleSSEReconnectGatesRunTaskAndNeverMissesEvents(t *testing.T) {
+	srv, _ := fakeopencode.NewServer(fakeopencode.Options{StateDir: t.TempDir()})
+
+	// First /event connection closes right after sending server.connected, simulating
+	// an idle SSE disconnect; second /event connection stays open normally.
+	var mu sync.Mutex
+	eventCalls := 0
+	secondConnected := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/event" {
+			mu.Lock()
+			eventCalls++
+			callNum := eventCalls
+			mu.Unlock()
+			if callNum == 1 {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("data: {\"type\":\"server.connected\",\"properties\":{}}\n\n"))
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
+				// Drop idle SSE connection abruptly after a brief moment.
+				time.Sleep(30 * time.Millisecond)
+				return
+			}
+			if callNum == 2 {
+				// Delay reconnect slightly so RunTask must block on streamConnected!
+				time.Sleep(80 * time.Millisecond)
+				close(secondConnected)
+			}
+		}
+		srv.Handler().ServeHTTP(w, r)
+	}))
+	t.Cleanup(func() {
+		srv.Close()
+		ts.CloseClientConnections()
+		ts.Close()
+	})
+
+	env := newTestEnv(t, func(cfg *Config) { cfg.ServerURL = ts.URL })
+	ctx := context.Background()
+
+	if _, err := env.adp.StartOrWake(ctx, adapter.StartOrWakeReq{
+		AgentID: "agent-reconn",
+		WorkDir: env.dir,
+		Policy:  env.policy(),
+	}); err != nil {
+		t.Fatalf("StartOrWake: %v", err)
+	}
+
+	// Wait until first SSE drop triggers reconnect, then immediately call RunTask.
+	time.Sleep(50 * time.Millisecond)
+	out, err := env.adp.RunTask(ctx, adapter.RunTaskReq{
+		AgentID: "agent-reconn",
+		TaskID:  "tsk-reconn",
+		Prompt:  "REMEMBER:AFTER-RECONNECT",
+	}, nil)
+	if err != nil || out.Status != adapter.TaskCompleted || !strings.Contains(out.Report, "AFTER-RECONNECT") {
+		t.Fatalf("RunTask across idle SSE reconnect failed: out=%+v err=%v", out, err)
+	}
+
+	select {
+	case <-secondConnected:
+	default:
+		t.Fatalf("expected second SSE connection to have been established")
+	}
+}
+
+func TestMidTurnSSEDisconnectFailsTurnWithoutHangAndReleasesLease(t *testing.T) {
+	srv, _ := fakeopencode.NewServer(fakeopencode.Options{StateDir: t.TempDir()})
+	dropStream := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/event" {
+			// Proxy SSE stream but allow test to force-close mid-turn!
+			ctx, cancel := context.WithCancel(r.Context())
+			go func() {
+				select {
+				case <-dropStream:
+					cancel()
+				case <-ctx.Done():
+				}
+			}()
+			srv.Handler().ServeHTTP(w, r.WithContext(ctx))
+			return
+		}
+		srv.Handler().ServeHTTP(w, r)
+	}))
+	t.Cleanup(func() {
+		srv.Close()
+		ts.CloseClientConnections()
+		ts.Close()
+	})
+
+	env := newTestEnv(t, func(cfg *Config) { cfg.ServerURL = ts.URL })
+	ctx := context.Background()
+
+	resp, err := env.adp.StartOrWake(ctx, adapter.StartOrWakeReq{
+		AgentID: "agent-drop",
+		WorkDir: env.dir,
+		Policy:  env.policy(),
+	})
+	if err != nil {
+		t.Fatalf("StartOrWake: %v", err)
+	}
+
+	var dropOnce sync.Once
+	out, runErr := env.adp.RunTask(ctx, adapter.RunTaskReq{
+		AgentID: "agent-drop",
+		TaskID:  "tsk-drop",
+		Prompt:  "INTERRUPT_WAIT",
+	}, adapter.CallbackSink{
+		OnEvent: func(ev adapter.Event) {
+			if ev.Type == "tool.called" {
+				dropOnce.Do(func() { close(dropStream) })
+			}
+		},
+	})
+	if runErr == nil || out.Status != adapter.TaskFailed {
+		t.Fatalf("expected TaskFailed on mid-turn SSE drop: out=%+v err=%v", out, runErr)
+	}
+
+	// Lease MUST be released after worker exits on mid-turn stream disconnect.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, lerr := env.ds.GetSessionLease(resp.SessionKey); errors.Is(lerr, store.ErrNotFound) {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("lease %q was not released after mid-turn SSE disconnect", resp.SessionKey)
+}
+
+func TestServerGeneratedSessionIDReKeysSingleWriterLease(t *testing.T) {
+	srv, _ := fakeopencode.NewServer(fakeopencode.Options{StateDir: t.TempDir()})
+	const serverAssignedID = "ses_server_authoritative_99"
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/session" && r.Method == http.MethodPost {
+			// Rewrite CreateSession request to force serverAssignedID (like real opencode).
+			req2 := r.Clone(r.Context())
+			req2.Body = http.NoBody
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body == nil {
+				body = map[string]any{}
+			}
+			body["id"] = serverAssignedID
+			b, _ := json.Marshal(body)
+			req2.Body = io.NopCloser(bytes.NewReader(b))
+			req2.ContentLength = int64(len(b))
+			srv.Handler().ServeHTTP(w, req2)
+			return
+		}
+		srv.Handler().ServeHTTP(w, r)
+	}))
+	t.Cleanup(func() {
+		srv.Close()
+		ts.CloseClientConnections()
+		ts.Close()
+	})
+
+	env := newTestEnv(t, func(cfg *Config) { cfg.ServerURL = ts.URL })
+	ctx := context.Background()
+
+	resp, err := env.adp.StartOrWake(ctx, adapter.StartOrWakeReq{
+		AgentID: "agent-srv-id",
+		WorkDir: env.dir,
+		Policy:  env.policy(),
+	})
+	if err != nil {
+		t.Fatalf("StartOrWake: %v", err)
+	}
+	if resp.NativeSessionID != serverAssignedID || resp.SessionKey != serverAssignedID {
+		t.Fatalf("expected lease re-keyed to %q, got resp=%+v", serverAssignedID, resp)
+	}
+
+	// Second adapter trying to AttachPTY on serverAssignedID MUST get store.ErrLeaseHeld!
+	adp2, err := New(Config{
+		Binary:    getSharedFakeBinary(t),
+		ServerURL: ts.URL,
+		Store:     env.ds,
+		LeaseTTL:  5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("New adp2: %v", err)
+	}
+	defer func() { _ = adp2.Close() }()
+
+	err = adp2.AttachPTY(ctx, adapter.AttachPTYReq{
+		AgentID:         "other-caller",
+		NativeSessionID: serverAssignedID,
+		WorkDir:         env.dir,
+		Policy:          env.policy(),
+	})
+	if !errors.Is(err, store.ErrLeaseHeld) {
+		t.Fatalf("expected ErrLeaseHeld on authoritative session ID, got %v", err)
+	}
+}
+
+func TestStandaloneAttachPTYTearsDownPrivateServerOnExit(t *testing.T) {
+	env := newTestEnv(t, func(cfg *Config) {
+		cfg.Standalone = true
+	})
+	ctx := context.Background()
+
+	policy := adapter.PolicyProfile{ReportCapBytes: 2048}
+	resp, err := env.adp.StartOrWake(ctx, adapter.StartOrWakeReq{
+		AgentID:  "agent-std-pty",
+		WorkDir:  env.dir,
+		WakeMode: adapter.WakeModeFresh,
+		Policy:   policy,
+	})
+	if err != nil {
+		t.Fatalf("StartOrWake: %v", err)
+	}
+
+	var ptyOut bytes.Buffer
+	if err := env.adp.AttachPTY(ctx, adapter.AttachPTYReq{
+		AgentID:         "agent-std-pty",
+		NativeSessionID: resp.NativeSessionID,
+		WorkDir:         env.dir,
+		Policy:          policy,
+		Stdin:           strings.NewReader("standalone pty check\n/exit\n"),
+		Stdout:          &ptyOut,
+		Stderr:          &bytes.Buffer{},
+	}); err != nil {
+		t.Fatalf("AttachPTY standalone: %v", err)
+	}
+	if !strings.Contains(ptyOut.String(), "healthy=true") {
+		t.Fatalf("standalone PTY did not reach healthy private server: %q", ptyOut.String())
+	}
+	if pids := env.adp.OwnedPIDs(); len(pids) != 0 {
+		t.Fatalf("expected 0 OwnedPIDs after standalone AttachPTY exit, got %v", pids)
+	}
 }

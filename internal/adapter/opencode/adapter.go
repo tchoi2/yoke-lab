@@ -319,6 +319,7 @@ type worker struct {
 	pendingPerms    map[string]*pendingPerm
 	closed          bool
 	exitErr         error
+	streamConnected bool
 	streamReadyCh   chan struct{}
 	activeStream    *EventStream
 
@@ -337,12 +338,6 @@ func (w *worker) getNativeSessionID() string {
 	return w.nativeSessionID
 }
 
-func (w *worker) setActiveStream(es *EventStream) {
-	w.mu.Lock()
-	w.activeStream = es
-	w.mu.Unlock()
-}
-
 func (w *worker) closeActiveStream() {
 	w.mu.Lock()
 	es := w.activeStream
@@ -350,33 +345,6 @@ func (w *worker) closeActiveStream() {
 	w.mu.Unlock()
 	if es != nil {
 		_ = es.Close()
-	}
-}
-
-func (w *worker) waitStreamReady(ctx context.Context) error {
-	for {
-		w.mu.Lock()
-		if w.closed {
-			w.mu.Unlock()
-			return adapter.ErrNotAwake
-		}
-		readyCh := w.streamReadyCh
-		w.mu.Unlock()
-
-		select {
-		case <-readyCh:
-			w.mu.Lock()
-			closed := w.closed
-			w.mu.Unlock()
-			if closed {
-				return adapter.ErrNotAwake
-			}
-			return nil
-		case <-w.exitedCh:
-			return adapter.ErrNotAwake
-		case <-ctx.Done():
-			return ctx.Err()
-		}
 	}
 }
 
@@ -592,6 +560,20 @@ func (a *Adapter) StartOrWake(ctx context.Context, req adapter.StartOrWakeReq) (
 		nativeSID = ses.ID
 	}
 
+	// If caller did not pin an explicit SessionKey and the server returned a different
+	// authoritative native session ID, re-key the single-writer lease to nativeSID so
+	// cross-adapter AttachPTY/StartOrWake calls contend on the authoritative key.
+	if req.SessionKey == "" && nativeSID != "" && nativeSID != sessionKey {
+		newLease, lerr := a.cfg.Store.AcquireSessionLease(nativeSID, holderID, "headless", a.cfg.LeaseTTL, a.now())
+		if lerr != nil {
+			cleanupOnErr()
+			return adapter.StartOrWakeResp{}, lerr
+		}
+		_ = a.cfg.Store.ReleaseSessionLease(sessionKey, holderID, lease.FenceToken)
+		sessionKey = nativeSID
+		lease = newLease
+	}
+
 	// Subscribe to SSE stream BEFORE returning so zero fast events can ever be missed.
 	// Bind caller ctx cancellation ONLY during the dial using context.AfterFunc so
 	// canceling StartOrWake's ctx after return does not tear down the live SSE stream.
@@ -630,6 +612,7 @@ func (a *Adapter) StartOrWake(ctx context.Context, req adapter.StartOrWakeReq) (
 		streamCancel:    streamCancel,
 		nativeSessionID: nativeSID,
 		pendingPerms:    make(map[string]*pendingPerm),
+		streamConnected: true,
 		streamReadyCh:   readyCh,
 		activeStream:    es,
 		exitedCh:        make(chan struct{}),
@@ -718,49 +701,71 @@ func (a *Adapter) RunTask(ctx context.Context, req adapter.RunTaskReq, sink adap
 		return adapter.TaskOutcome{}, fmt.Errorf("run task: empty prompt and inbox_batch")
 	}
 
-	if err := w.waitStreamReady(ctx); err != nil {
-		return adapter.TaskOutcome{}, err
-	}
-
 	sessionID := req.SessionID
 	if sessionID == "" {
 		sessionID = w.sessionID
 	}
 
-	w.mu.Lock()
-	if w.closed {
+	// Atomically verify streamConnected == true and claim the active turn under w.mu
+	// so RunTask can never post /session/{id}/message during an idle SSE reconnect window.
+	var (
+		turnSeq   int
+		doneCh    chan turnDone
+		turn      *activeTurn
+		nativeSID string
+		serverURL string
+		workDir   string
+		modelRef  *ModelRef
+	)
+	for {
+		w.mu.Lock()
+		if w.closed {
+			w.mu.Unlock()
+			return adapter.TaskOutcome{}, adapter.ErrNotAwake
+		}
+		if !w.streamConnected {
+			readyCh := w.streamReadyCh
+			w.mu.Unlock()
+			select {
+			case <-readyCh:
+				continue
+			case <-w.exitedCh:
+				return adapter.TaskOutcome{}, adapter.ErrNotAwake
+			case <-ctx.Done():
+				return adapter.TaskOutcome{}, ctx.Err()
+			}
+		}
+		if w.turnActive {
+			w.mu.Unlock()
+			return adapter.TaskOutcome{}, adapter.ErrTurnActive
+		}
+		w.turnSeq++
+		turnSeq = w.turnSeq
+		doneCh = make(chan turnDone, 1)
+		turn = &activeTurn{
+			taskID:          req.TaskID,
+			sessionID:       sessionID,
+			turnSeq:         turnSeq,
+			sink:            sink,
+			doneCh:          doneCh,
+			finishedCh:      make(chan struct{}),
+			model:           w.policy.Model,
+			startedAt:       a.now(),
+			emittedToolCall: make(map[string]bool),
+			emittedToolRes:  make(map[string]bool),
+			usage: usageAcc{
+				msgCosts: make(map[string]float64),
+			},
+		}
+		w.turnActive = true
+		w.currentTask = turn
+		nativeSID = w.nativeSessionID
+		serverURL = w.serverURL
+		workDir = w.workDir
+		modelRef = parseModelRef(w.policy.Model)
 		w.mu.Unlock()
-		return adapter.TaskOutcome{}, adapter.ErrNotAwake
+		break
 	}
-	if w.turnActive {
-		w.mu.Unlock()
-		return adapter.TaskOutcome{}, adapter.ErrTurnActive
-	}
-	w.turnSeq++
-	turnSeq := w.turnSeq
-	doneCh := make(chan turnDone, 1)
-	turn := &activeTurn{
-		taskID:          req.TaskID,
-		sessionID:       sessionID,
-		turnSeq:         turnSeq,
-		sink:            sink,
-		doneCh:          doneCh,
-		finishedCh:      make(chan struct{}),
-		model:           w.policy.Model,
-		startedAt:       a.now(),
-		emittedToolCall: make(map[string]bool),
-		emittedToolRes:  make(map[string]bool),
-		usage: usageAcc{
-			msgCosts: make(map[string]float64),
-		},
-	}
-	w.turnActive = true
-	w.currentTask = turn
-	nativeSID := w.nativeSessionID
-	serverURL := w.serverURL
-	workDir := w.workDir
-	modelRef := parseModelRef(w.policy.Model)
-	w.mu.Unlock()
 
 	if sink != nil {
 		sink.EmitEvent(adapter.Event{
@@ -841,7 +846,6 @@ func (a *Adapter) RunTask(ctx context.Context, req adapter.RunTaskReq, sink adap
 				return res.outcome, ctx.Err()
 			case <-waitTimer.C:
 				postCancel()
-				w.clearTurnIfMatches(turn)
 				return adapter.TaskOutcome{
 					Status:          adapter.TaskCanceled,
 					TurnSeq:         turnSeq,
@@ -851,17 +855,6 @@ func (a *Adapter) RunTask(ctx context.Context, req adapter.RunTaskReq, sink adap
 			}
 		}
 	}
-}
-
-func (w *worker) clearTurnIfMatches(turn *activeTurn) {
-	w.mu.Lock()
-	if w.currentTask == turn && !turn.finalizing {
-		w.turnActive = false
-		w.currentTask = nil
-		clear(w.pendingPerms)
-	}
-	w.mu.Unlock()
-	turn.markFinished()
 }
 
 // failTurnIfMatches atomically transitions turn to failed if SSE has not started finalizing it.
@@ -1418,9 +1411,17 @@ func (w *worker) runEventLoop(initialStream *EventStream) {
 		if err != nil {
 			_ = es.Close()
 
+			var newReady chan struct{}
 			w.mu.Lock()
 			closed := w.closed
 			active := w.turnActive
+			if !closed && w.streamCtx.Err() == nil && !active && !(w.standaloneSrv != nil && w.standaloneSrv.Exited()) {
+				// Atomically gate RunTask BEFORE releasing w.mu so no turn can start while disconnected.
+				w.streamConnected = false
+				newReady = make(chan struct{})
+				w.streamReadyCh = newReady
+				w.activeStream = nil
+			}
 			w.mu.Unlock()
 
 			if closed || w.streamCtx.Err() != nil {
@@ -1437,8 +1438,8 @@ func (w *worker) runEventLoop(initialStream *EventStream) {
 				break
 			}
 
-			// Idle shared-server stream drop: attempt bounded reconnect while keeping RunTask gated.
-			reconnected, rerr := w.reconnectIdleStream()
+			// Idle shared-server stream drop: attempt bounded reconnect while RunTask waits on newReady.
+			reconnected, rerr := w.reconnectIdleStream(newReady)
 			if rerr != nil {
 				loopErr = rerr
 				break
@@ -1546,17 +1547,7 @@ func (w *worker) runEventLoop(initialStream *EventStream) {
 	}
 }
 
-func (w *worker) reconnectIdleStream() (*EventStream, error) {
-	newReady := make(chan struct{})
-	w.mu.Lock()
-	if w.closed {
-		w.mu.Unlock()
-		return nil, adapter.ErrNotAwake
-	}
-	w.streamReadyCh = newReady
-	w.activeStream = nil
-	w.mu.Unlock()
-
+func (w *worker) reconnectIdleStream(newReady chan struct{}) (*EventStream, error) {
 	const maxAttempts = 3
 	var lastErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
@@ -1581,6 +1572,7 @@ func (w *worker) reconnectIdleStream() (*EventStream, error) {
 				return nil, adapter.ErrNotAwake
 			}
 			w.activeStream = es
+			w.streamConnected = true
 			close(newReady)
 			w.mu.Unlock()
 			return es, nil
