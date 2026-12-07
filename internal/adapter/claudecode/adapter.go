@@ -1,0 +1,1783 @@
+package claudecode
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"sort"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/tchoi2/tawl/internal/adapter"
+	"github.com/tchoi2/tawl/internal/store"
+)
+
+const (
+	defaultBinary                 = "claude"
+	defaultLeaseTTL               = 30 * time.Second
+	defaultInterruptEscalateAfter = 5 * time.Second
+	defaultSleepTimeout           = 10 * time.Second
+	defaultEmptyMCPConfig         = `{"mcpServers":{}}`
+	defaultEmptySettings          = `{}`
+	maxStderrBytes                = 64 * 1024
+)
+
+// Config configures the Claude Code HarnessAdapter.
+type Config struct {
+	Binary                 string
+	Store                  store.Store
+	LeaseTTL               time.Duration
+	InterruptEscalateAfter time.Duration
+	SleepTimeout           time.Duration
+	Now                    func() time.Time
+	// PTYRunner optionally overrides interactive PTY execution for testability.
+	PTYRunner func(ctx context.Context, cmd *exec.Cmd, req adapter.AttachPTYReq) error
+}
+
+// Adapter implements adapter.HarnessAdapter for Claude Code using long-lived stream-json workers.
+type Adapter struct {
+	cfg Config
+
+	mu         sync.Mutex
+	workers    map[string]*worker
+	ptyPIDs    map[int]struct{}
+	agentLocks map[string]*sync.Mutex
+}
+
+var _ adapter.HarnessAdapter = (*Adapter)(nil)
+
+// New constructs a Claude Code HarnessAdapter with sane defaults.
+func New(cfg Config) (*Adapter, error) {
+	if cfg.Store == nil {
+		return nil, fmt.Errorf("claudecode adapter: store is required")
+	}
+	if cfg.Binary == "" {
+		cfg.Binary = defaultBinary
+	}
+	if cfg.LeaseTTL <= 0 {
+		cfg.LeaseTTL = defaultLeaseTTL
+	}
+	if cfg.InterruptEscalateAfter <= 0 {
+		cfg.InterruptEscalateAfter = defaultInterruptEscalateAfter
+	}
+	if cfg.SleepTimeout <= 0 {
+		cfg.SleepTimeout = defaultSleepTimeout
+	}
+	if cfg.Now == nil {
+		cfg.Now = func() time.Time { return time.Now().UTC() }
+	}
+	a := &Adapter{
+		cfg:        cfg,
+		workers:    make(map[string]*worker),
+		ptyPIDs:    make(map[int]struct{}),
+		agentLocks: make(map[string]*sync.Mutex),
+	}
+	if a.cfg.PTYRunner == nil {
+		a.cfg.PTYRunner = a.defaultPTYRunner
+	}
+	return a, nil
+}
+
+func (a *Adapter) Descriptor() adapter.HarnessDescriptor {
+	return Descriptor()
+}
+
+func (a *Adapter) now() time.Time {
+	return a.cfg.Now().UTC()
+}
+
+func (a *Adapter) agentLock(agentID string) *sync.Mutex {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	m, ok := a.agentLocks[agentID]
+	if !ok {
+		m = &sync.Mutex{}
+		a.agentLocks[agentID] = m
+	}
+	return m
+}
+
+// OwnedPIDs returns a sorted snapshot of OS PIDs currently managed by this adapter.
+func (a *Adapter) OwnedPIDs() []int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	out := make([]int, 0, len(a.workers)+len(a.ptyPIDs))
+	for _, w := range a.workers {
+		if w.pid > 0 {
+			out = append(out, w.pid)
+		}
+	}
+	for pid := range a.ptyPIDs {
+		if pid > 0 {
+			out = append(out, pid)
+		}
+	}
+	sort.Ints(out)
+	return out
+}
+
+type cappedBuffer struct {
+	mu  sync.Mutex
+	max int
+	buf bytes.Buffer
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	origLen := len(p)
+	if c.buf.Len() < c.max {
+		rem := c.max - c.buf.Len()
+		if len(p) > rem {
+			p = p[:rem]
+		}
+		_, _ = c.buf.Write(p)
+	}
+	return origLen, nil
+}
+
+func (c *cappedBuffer) String() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return strings.TrimSpace(c.buf.String())
+}
+
+type pendingPerm struct {
+	requestID string
+	toolName  string
+	inputJSON json.RawMessage
+}
+
+type turnDone struct {
+	outcome adapter.TaskOutcome
+	err     error
+}
+
+type activeTurn struct {
+	taskID        string
+	sessionID     string
+	turnSeq       int
+	sink          adapter.EventSink
+	doneCh        chan turnDone
+	canceled      bool
+	interrupted   bool
+	model         string
+	fallbackUsage *WireUsage
+}
+
+type worker struct {
+	adapter *Adapter
+
+	agentID    string
+	sessionID  string
+	sessionKey string
+	holderID   string
+	fenceToken int64
+	policy     adapter.PolicyProfile
+
+	cmd    *exec.Cmd
+	pid    int
+	stdin  io.WriteCloser
+	stdout io.ReadCloser
+	stderr *cappedBuffer
+
+	writeMu     sync.Mutex
+	stdinClosed bool
+
+	mu               sync.Mutex
+	nativeSessionID  string
+	turnActive       bool
+	turnSeq          int
+	currentTask      *activeTurn
+	pendingPerms     map[string]*pendingPerm
+	interruptWaiters map[string]chan struct{}
+	closed           bool
+	exitErr          error
+
+	exitedCh chan struct{}
+
+	renewStopOnce sync.Once
+	renewStopCh   chan struct{}
+	renewDoneCh   chan struct{}
+
+	releaseOnce sync.Once
+}
+
+func (w *worker) getNativeSessionID() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.nativeSessionID
+}
+
+func (w *worker) writeStdin(data []byte) error {
+	w.writeMu.Lock()
+	defer w.writeMu.Unlock()
+	if w.stdinClosed {
+		return adapter.ErrNotAwake
+	}
+	_, err := w.stdin.Write(data)
+	return err
+}
+
+func (w *worker) closeStdin() {
+	w.writeMu.Lock()
+	defer w.writeMu.Unlock()
+	if w.stdinClosed {
+		return
+	}
+	w.stdinClosed = true
+	_ = w.stdin.Close()
+}
+
+func (w *worker) stopRenewer() {
+	w.renewStopOnce.Do(func() {
+		close(w.renewStopCh)
+	})
+	<-w.renewDoneCh
+}
+
+func (w *worker) releaseLease() {
+	w.releaseOnce.Do(func() {
+		_ = w.adapter.cfg.Store.ReleaseSessionLease(w.sessionKey, w.holderID, w.fenceToken)
+	})
+}
+
+func (w *worker) runRenewer() {
+	defer close(w.renewDoneCh)
+	interval := w.adapter.cfg.LeaseTTL / 3
+	if interval < 25*time.Millisecond {
+		interval = 25 * time.Millisecond
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-w.renewStopCh:
+			return
+		case <-ticker.C:
+			_, err := w.adapter.cfg.Store.RenewSessionLease(
+				w.sessionKey, w.holderID, w.fenceToken,
+				w.adapter.cfg.LeaseTTL, w.adapter.now(),
+			)
+			if errors.Is(err, store.ErrLeaseLost) {
+				// Lost lease authority: immediately stop child process so it cannot write.
+				w.closeStdin()
+				_ = signalProcessGroup(w.pid, syscall.SIGTERM)
+				return
+			}
+		}
+	}
+}
+
+func buildHeadlessArgs(req adapter.StartOrWakeReq, nativeSessionID string, resume bool) []string {
+	permMode := req.Policy.PermissionMode
+	if permMode == "" {
+		permMode = "manual"
+	}
+	mcpJSON := req.Policy.MCPConfigJSON
+	if mcpJSON == "" {
+		mcpJSON = defaultEmptyMCPConfig
+	}
+	settingsJSON := req.Policy.SettingsJSON
+	if settingsJSON == "" {
+		settingsJSON = defaultEmptySettings
+	}
+
+	args := []string{
+		"-p",
+		"--input-format", "stream-json",
+		"--output-format", "stream-json",
+		"--verbose",
+		"--replay-user-messages",
+		"--permission-prompt-tool", "stdio",
+		"--permission-mode", permMode,
+	}
+	if resume {
+		args = append(args, "--resume", nativeSessionID)
+	} else {
+		args = append(args, "--session-id", nativeSessionID)
+	}
+	if req.Title != "" {
+		args = append(args, "--name", req.Title)
+	}
+	if req.Policy.Model != "" {
+		args = append(args, "--model", req.Policy.Model)
+	}
+	if len(req.Policy.AllowedTools) > 0 {
+		args = append(args, "--allowedTools", strings.Join(req.Policy.AllowedTools, ","))
+	}
+	if len(req.Policy.DisallowedTools) > 0 {
+		args = append(args, "--disallowedTools", strings.Join(req.Policy.DisallowedTools, ","))
+	}
+	// Explicit trimming without --bare (D6.5).
+	args = append(args,
+		"--strict-mcp-config",
+		"--mcp-config", mcpJSON,
+		"--setting-sources", "",
+		"--settings", settingsJSON,
+		"--disable-slash-commands",
+	)
+	return args
+}
+
+func buildPTYArgs(req adapter.AttachPTYReq) []string {
+	// Interactive PTY explicitly omits -p and --disable-slash-commands (D6.2 / D8.7).
+	args := []string{"--resume", req.NativeSessionID}
+	if req.Policy.Model != "" {
+		args = append(args, "--model", req.Policy.Model)
+	}
+	if req.Policy.PermissionMode != "" {
+		args = append(args, "--permission-mode", req.Policy.PermissionMode)
+	}
+	if req.Policy.MCPConfigJSON != "" {
+		args = append(args, "--strict-mcp-config", "--mcp-config", req.Policy.MCPConfigJSON)
+	}
+	if req.Policy.SettingsJSON != "" {
+		args = append(args, "--setting-sources", "", "--settings", req.Policy.SettingsJSON)
+	}
+	return args
+}
+
+func buildForkArgs(req adapter.ForkReq) []string {
+	mcpJSON := req.Policy.MCPConfigJSON
+	if mcpJSON == "" {
+		mcpJSON = defaultEmptyMCPConfig
+	}
+	settingsJSON := req.Policy.SettingsJSON
+	if settingsJSON == "" {
+		settingsJSON = defaultEmptySettings
+	}
+	args := []string{
+		"-p",
+		"--resume", req.SourceNativeID,
+		"--fork-session",
+		"--session-id", req.TargetNativeID,
+		"--output-format", "stream-json",
+		"--verbose",
+		"--strict-mcp-config",
+		"--mcp-config", mcpJSON,
+		"--setting-sources", "",
+		"--settings", settingsJSON,
+		"--disable-slash-commands",
+	}
+	if req.Policy.Model != "" {
+		args = append(args, "--model", req.Policy.Model)
+	}
+	prompt := req.Prompt
+	if prompt == "" {
+		prompt = "Fork session initialized."
+	}
+	args = append(args, prompt)
+	return args
+}
+
+// buildHeadlessEnv strips TMUX, TMUX_PANE, and CLAUDECODE from headless worker env (D6.5).
+func buildHeadlessEnv(extra map[string]string) []string {
+	blocked := map[string]bool{
+		"TMUX":       true,
+		"TMUX_PANE":  true,
+		"CLAUDECODE": true,
+	}
+	merged := make(map[string]string)
+	for _, kv := range os.Environ() {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok || blocked[k] {
+			continue
+		}
+		merged[k] = v
+	}
+	for k, v := range extra {
+		if blocked[k] {
+			continue
+		}
+		merged[k] = v
+	}
+	out := make([]string, 0, len(merged))
+	for k, v := range merged {
+		out = append(out, k+"="+v)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func buildInteractiveEnv(extra map[string]string) []string {
+	merged := make(map[string]string)
+	for _, kv := range os.Environ() {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		merged[k] = v
+	}
+	for k, v := range extra {
+		merged[k] = v
+	}
+	out := make([]string, 0, len(merged))
+	for k, v := range merged {
+		out = append(out, k+"="+v)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func resolveSessionKey(sessionKey, nativeSID, sessionID, agentID string) string {
+	switch {
+	case sessionKey != "":
+		return sessionKey
+	case nativeSID != "":
+		return nativeSID
+	case sessionID != "":
+		return sessionID
+	default:
+		return agentID
+	}
+}
+
+// StartOrWake acquires the single-writer "headless" session lease before spawning a
+// long-lived stream-json Claude Code worker process and starts its lease renewer.
+func (a *Adapter) StartOrWake(ctx context.Context, req adapter.StartOrWakeReq) (adapter.StartOrWakeResp, error) {
+	if req.AgentID == "" {
+		return adapter.StartOrWakeResp{}, fmt.Errorf("start or wake: agent_id is required")
+	}
+	if err := ctx.Err(); err != nil {
+		return adapter.StartOrWakeResp{}, err
+	}
+
+	lock := a.agentLock(req.AgentID)
+	lock.Lock()
+	defer lock.Unlock()
+
+	// If already awake and alive, return existing handle idempotently.
+	if existing := a.getWorker(req.AgentID); existing != nil {
+		existing.mu.Lock()
+		closed := existing.closed
+		nsid := existing.nativeSessionID
+		existing.mu.Unlock()
+		if !closed {
+			return adapter.StartOrWakeResp{
+				NativeSessionID: nsid,
+				SessionKey:      existing.sessionKey,
+				LeaseToken:      existing.fenceToken,
+				PID:             existing.pid,
+				Resumed:         false,
+			}, nil
+		}
+	}
+
+	nativeSID := req.NativeSessionID
+	resume := false
+	switch req.WakeMode {
+	case adapter.WakeModeResume:
+		if nativeSID == "" {
+			return adapter.StartOrWakeResp{}, fmt.Errorf("start or wake: native_session_id required for wake_mode=resume")
+		}
+		resume = true
+	case adapter.WakeModeFresh:
+		if nativeSID == "" {
+			nativeSID = uuid.NewString()
+		}
+		resume = false
+	default: // WakeModeAuto or ""
+		if nativeSID != "" {
+			resume = true
+		} else {
+			nativeSID = uuid.NewString()
+			resume = false
+		}
+	}
+
+	sessionKey := resolveSessionKey(req.SessionKey, nativeSID, req.SessionID, req.AgentID)
+	holderID := req.HolderID
+	if holderID == "" {
+		holderID = "headless:" + req.AgentID + ":" + uuid.NewString()
+	}
+
+	// Acquire single-writer lease BEFORE spawning subprocess (D6.2).
+	lease, err := a.cfg.Store.AcquireSessionLease(sessionKey, holderID, "headless", a.cfg.LeaseTTL, a.now())
+	if err != nil {
+		return adapter.StartOrWakeResp{}, err
+	}
+
+	args := buildHeadlessArgs(req, nativeSID, resume)
+	cmd := exec.Command(a.cfg.Binary, args...)
+	if req.WorkDir != "" {
+		cmd.Dir = req.WorkDir
+	}
+	cmd.Env = buildHeadlessEnv(req.Policy.Env)
+	configureCmdProcAttr(cmd)
+
+	stdinPipe, err := cmd.StdinPipe()
+	if err != nil {
+		_ = a.cfg.Store.ReleaseSessionLease(sessionKey, holderID, lease.FenceToken)
+		return adapter.StartOrWakeResp{}, fmt.Errorf("stdin pipe: %w", err)
+	}
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdinPipe.Close()
+		_ = a.cfg.Store.ReleaseSessionLease(sessionKey, holderID, lease.FenceToken)
+		return adapter.StartOrWakeResp{}, fmt.Errorf("stdout pipe: %w", err)
+	}
+	stderrBuf := &cappedBuffer{max: maxStderrBytes}
+	cmd.Stderr = stderrBuf
+
+	if err := cmd.Start(); err != nil {
+		_ = stdinPipe.Close()
+		_ = stdoutPipe.Close()
+		_ = a.cfg.Store.ReleaseSessionLease(sessionKey, holderID, lease.FenceToken)
+		return adapter.StartOrWakeResp{}, fmt.Errorf("spawn claude worker: %w", err)
+	}
+
+	w := &worker{
+		adapter:          a,
+		agentID:          req.AgentID,
+		sessionID:        req.SessionID,
+		sessionKey:       sessionKey,
+		holderID:         holderID,
+		fenceToken:       lease.FenceToken,
+		policy:           req.Policy,
+		cmd:              cmd,
+		pid:              cmd.Process.Pid,
+		stdin:            stdinPipe,
+		stdout:           stdoutPipe,
+		stderr:           stderrBuf,
+		nativeSessionID:  nativeSID,
+		pendingPerms:     make(map[string]*pendingPerm),
+		interruptWaiters: make(map[string]chan struct{}),
+		exitedCh:         make(chan struct{}),
+		renewStopCh:      make(chan struct{}),
+		renewDoneCh:      make(chan struct{}),
+	}
+
+	a.mu.Lock()
+	a.workers[req.AgentID] = w
+	a.mu.Unlock()
+
+	go w.runRenewer()
+	go w.runReader()
+
+	return adapter.StartOrWakeResp{
+		NativeSessionID: nativeSID,
+		SessionKey:      sessionKey,
+		LeaseToken:      lease.FenceToken,
+		PID:             w.pid,
+		Resumed:         resume,
+	}, nil
+}
+
+func (a *Adapter) getWorker(agentID string) *worker {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.workers[agentID]
+}
+
+func (a *Adapter) findWorkerBySessionKey(sessionKey string) *worker {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, w := range a.workers {
+		if w.sessionKey == sessionKey {
+			return w
+		}
+	}
+	return nil
+}
+
+func (a *Adapter) removeWorker(w *worker) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.workers[w.agentID] == w {
+		delete(a.workers, w.agentID)
+	}
+}
+
+func coalescePrompt(req adapter.RunTaskReq) string {
+	var parts []string
+	if strings.TrimSpace(req.Prompt) != "" {
+		parts = append(parts, req.Prompt)
+	}
+	if len(req.InboxBatch) == 1 && len(parts) == 0 {
+		return req.InboxBatch[0].Body
+	}
+	for i, msg := range req.InboxBatch {
+		if strings.TrimSpace(msg.Body) == "" {
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("[%d] %s", i+1, msg.Body))
+	}
+	return strings.Join(parts, "\n")
+}
+
+// RunTask executes one turn on an awake worker, streaming normalized C6 events and C8 usage.
+func (a *Adapter) RunTask(ctx context.Context, req adapter.RunTaskReq, sink adapter.EventSink) (adapter.TaskOutcome, error) {
+	w := a.getWorker(req.AgentID)
+	if w == nil {
+		return adapter.TaskOutcome{}, adapter.ErrNotAwake
+	}
+	prompt := coalescePrompt(req)
+	if strings.TrimSpace(prompt) == "" {
+		return adapter.TaskOutcome{}, fmt.Errorf("run task: empty prompt and inbox_batch")
+	}
+
+	sessionID := req.SessionID
+	if sessionID == "" {
+		sessionID = w.sessionID
+	}
+
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return adapter.TaskOutcome{}, adapter.ErrNotAwake
+	}
+	if w.turnActive {
+		w.mu.Unlock()
+		return adapter.TaskOutcome{}, adapter.ErrTurnActive
+	}
+	w.turnSeq++
+	turnSeq := w.turnSeq
+	doneCh := make(chan turnDone, 1)
+	turn := &activeTurn{
+		taskID:    req.TaskID,
+		sessionID: sessionID,
+		turnSeq:   turnSeq,
+		sink:      sink,
+		doneCh:    doneCh,
+		model:     w.policy.Model,
+	}
+	w.turnActive = true
+	w.currentTask = turn
+	nativeSID := w.nativeSessionID
+	w.mu.Unlock()
+
+	if sink != nil {
+		sink.EmitEvent(adapter.Event{
+			SchemaVersion: adapter.SchemaVersionC6,
+			Timestamp:     a.now(),
+			Layer:         adapter.LayerLifecycle,
+			Type:          "turn.started",
+			AgentID:       req.AgentID,
+			TaskID:        req.TaskID,
+			SessionID:     sessionID,
+			TurnSeq:       turnSeq,
+			Harness:       HarnessID,
+			NativeRef:     nativeSID,
+			Trusted:       true,
+			Payload: map[string]any{
+				"idempotency_key": req.IdempotencyKey,
+			},
+		})
+	}
+
+	frameBytes, err := EncodeUserMessage(prompt)
+	if err != nil {
+		w.clearTurnIfMatches(turn)
+		return adapter.TaskOutcome{Status: adapter.TaskFailed, TurnSeq: turnSeq, NativeSessionID: nativeSID, Error: err.Error()}, err
+	}
+	if err := w.writeStdin(frameBytes); err != nil {
+		w.clearTurnIfMatches(turn)
+		return adapter.TaskOutcome{Status: adapter.TaskFailed, TurnSeq: turnSeq, NativeSessionID: nativeSID, Error: err.Error()}, err
+	}
+
+	select {
+	case res := <-doneCh:
+		return res.outcome, res.err
+	case <-ctx.Done():
+		// Cooperatively mark canceled and interrupt the active turn; wait briefly for clean result.
+		w.mu.Lock()
+		if w.currentTask == turn {
+			turn.canceled = true
+		}
+		w.mu.Unlock()
+
+		intCtx, cancel := context.WithTimeout(context.Background(), a.cfg.InterruptEscalateAfter+time.Second)
+		_ = a.Interrupt(intCtx, req.AgentID, turnSeq)
+		cancel()
+
+		waitTimer := time.NewTimer(2 * time.Second)
+		defer waitTimer.Stop()
+		select {
+		case res := <-doneCh:
+			if res.outcome.Status == "" {
+				res.outcome.Status = adapter.TaskCanceled
+			}
+			return res.outcome, ctx.Err()
+		case <-waitTimer.C:
+			return adapter.TaskOutcome{
+				Status:          adapter.TaskCanceled,
+				TurnSeq:         turnSeq,
+				NativeSessionID: w.getNativeSessionID(),
+				Error:           ctx.Err().Error(),
+			}, ctx.Err()
+		}
+	}
+}
+
+func (w *worker) clearTurnIfMatches(turn *activeTurn) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.currentTask == turn {
+		w.turnActive = false
+		w.currentTask = nil
+	}
+}
+
+// Deliver enforces the D2.8 active-turn guard: mode=steer injects mid-turn user NDJSON,
+// while mode=follow_up and mode=park return ErrTurnActive when a turn is active.
+func (a *Adapter) Deliver(ctx context.Context, req adapter.DeliverReq) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	w := a.getWorker(req.AgentID)
+	if w == nil {
+		return adapter.ErrNotAwake
+	}
+
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return adapter.ErrNotAwake
+	}
+	active := w.turnActive
+	w.mu.Unlock()
+
+	if active {
+		switch req.Mode {
+		case adapter.ModeSteer:
+			frameBytes, err := EncodeUserMessage(req.Body)
+			if err != nil {
+				return err
+			}
+			return w.writeStdin(frameBytes)
+		case adapter.ModeFollowUp, adapter.ModePark:
+			return adapter.ErrTurnActive
+		default:
+			return fmt.Errorf("deliver: unsupported mode %q", req.Mode)
+		}
+	}
+
+	return fmt.Errorf("deliver: agent %q has no active turn (use RunTask to dispatch queued inbox items)", req.AgentID)
+}
+
+// Interrupt sends a fenced control_request interrupt to the active turn, escalating to SIGINT
+// if unacked after InterruptEscalateAfter. Stale expectedTurn is a no-op.
+func (a *Adapter) Interrupt(ctx context.Context, agentID string, expectedTurn int) error {
+	w := a.getWorker(agentID)
+	if w == nil {
+		return adapter.ErrNotAwake
+	}
+
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return adapter.ErrNotAwake
+	}
+	if !w.turnActive || w.currentTask == nil {
+		w.mu.Unlock()
+		return nil
+	}
+	if expectedTurn != 0 && expectedTurn != w.turnSeq {
+		w.mu.Unlock()
+		return nil
+	}
+	w.currentTask.interrupted = true
+	turnDoneCh := w.currentTask.doneCh
+	reqID := "int_" + uuid.NewString()
+	ackCh := make(chan struct{})
+	w.interruptWaiters[reqID] = ackCh
+	w.mu.Unlock()
+
+	defer func() {
+		w.mu.Lock()
+		delete(w.interruptWaiters, reqID)
+		w.mu.Unlock()
+	}()
+
+	frameBytes, err := EncodeControlInterrupt(reqID)
+	if err != nil {
+		return err
+	}
+	if err := w.writeStdin(frameBytes); err != nil {
+		return err
+	}
+
+	timer := time.NewTimer(a.cfg.InterruptEscalateAfter)
+	defer timer.Stop()
+
+	select {
+	case <-ackCh:
+		return nil
+	case <-turnDoneCh:
+		return nil
+	case <-w.exitedCh:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		// Escalate to SIGINT if control_request interrupt was not acknowledged in time.
+		_ = signalProcessGroup(w.pid, syscall.SIGINT)
+		return nil
+	}
+}
+
+// CancelTask cooperatively ends the active task with TaskCanceled while keeping the worker alive.
+func (a *Adapter) CancelTask(ctx context.Context, agentID, taskID string) error {
+	w := a.getWorker(agentID)
+	if w == nil {
+		return adapter.ErrNotAwake
+	}
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return adapter.ErrNotAwake
+	}
+	if !w.turnActive || w.currentTask == nil {
+		w.mu.Unlock()
+		return nil
+	}
+	if taskID != "" && w.currentTask.taskID != taskID {
+		w.mu.Unlock()
+		return nil
+	}
+	w.currentTask.canceled = true
+	turnSeq := w.turnSeq
+	w.mu.Unlock()
+
+	return a.Interrupt(ctx, agentID, turnSeq)
+}
+
+// RespondPermission answers a pending can_use_tool control_request via control_response on stdin.
+func (a *Adapter) RespondPermission(ctx context.Context, dec adapter.PermissionDecision) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	w := a.getWorker(dec.AgentID)
+	if w == nil {
+		return adapter.ErrNotAwake
+	}
+
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return adapter.ErrNotAwake
+	}
+	perm, ok := w.pendingPerms[dec.RequestID]
+	if !ok {
+		w.mu.Unlock()
+		return adapter.ErrPermissionNotFound
+	}
+	delete(w.pendingPerms, dec.RequestID)
+	var sink adapter.EventSink
+	var taskID, sessionID string
+	var turnSeq int
+	if w.currentTask != nil {
+		sink = w.currentTask.sink
+		taskID = w.currentTask.taskID
+		sessionID = w.currentTask.sessionID
+		turnSeq = w.currentTask.turnSeq
+	}
+	nativeSID := w.nativeSessionID
+	w.mu.Unlock()
+
+	frameBytes, err := EncodePermissionResponse(dec.RequestID, dec, perm.inputJSON)
+	if err != nil {
+		return err
+	}
+	if err := w.writeStdin(frameBytes); err != nil {
+		return err
+	}
+
+	if sink != nil {
+		sink.EmitEvent(adapter.Event{
+			SchemaVersion: adapter.SchemaVersionC6,
+			Timestamp:     a.now(),
+			Layer:         adapter.LayerLifecycle,
+			Type:          "agent.resumed",
+			AgentID:       dec.AgentID,
+			TaskID:        taskID,
+			SessionID:     sessionID,
+			TurnSeq:       turnSeq,
+			Harness:       HarnessID,
+			NativeRef:     nativeSID,
+			Trusted:       true,
+			Payload: map[string]any{
+				"kind":       "approval",
+				"request_id": dec.RequestID,
+				"tool_name":  perm.toolName,
+				"behavior":   string(dec.Behavior),
+				"reason":     dec.Reason,
+			},
+		})
+	}
+	return nil
+}
+
+// Sleep gracefully exits the worker to 0 MB RAM: closes stdin, escalates SIGINT->SIGTERM->SIGKILL
+// on the process group if needed, joins reader & renewer goroutines, and releases the lease.
+func (a *Adapter) Sleep(ctx context.Context, agentID string) error {
+	lock := a.agentLock(agentID)
+	lock.Lock()
+	defer lock.Unlock()
+
+	w := a.getWorker(agentID)
+	if w == nil {
+		return nil
+	}
+	return a.stopWorkerGraceful(ctx, w)
+}
+
+// Terminate forcefully stops the live OS process immediately and releases the lease.
+func (a *Adapter) Terminate(ctx context.Context, agentID string) error {
+	lock := a.agentLock(agentID)
+	lock.Lock()
+	defer lock.Unlock()
+
+	w := a.getWorker(agentID)
+	if w == nil {
+		return nil
+	}
+	return a.stopWorkerForce(w)
+}
+
+func (a *Adapter) stopWorkerGraceful(ctx context.Context, w *worker) error {
+	w.closeStdin()
+
+	waitFor := func(d time.Duration) bool {
+		t := time.NewTimer(d)
+		defer t.Stop()
+		select {
+		case <-w.exitedCh:
+			return true
+		case <-t.C:
+			return false
+		case <-ctx.Done():
+			return false
+		}
+	}
+
+	if !waitFor(a.cfg.SleepTimeout) {
+		escWait := 2 * time.Second
+		if a.cfg.SleepTimeout/3 < escWait {
+			escWait = a.cfg.SleepTimeout / 3
+		}
+		if escWait < 50*time.Millisecond {
+			escWait = 50 * time.Millisecond
+		}
+		_ = signalProcessGroup(w.pid, syscall.SIGINT)
+		if !waitFor(escWait) {
+			_ = signalProcessGroup(w.pid, syscall.SIGTERM)
+			if !waitFor(escWait) {
+				_ = signalProcessGroup(w.pid, syscall.SIGKILL)
+				<-w.exitedCh
+			}
+		}
+	}
+	// Reader goroutine has finished cmd.Wait(), stopRenewer(), removeWorker(), and releaseLease().
+	return nil
+}
+
+func (a *Adapter) stopWorkerForce(w *worker) error {
+	w.closeStdin()
+	_ = signalProcessGroup(w.pid, syscall.SIGTERM)
+	t := time.NewTimer(500 * time.Millisecond)
+	defer t.Stop()
+	select {
+	case <-w.exitedCh:
+		return nil
+	case <-t.C:
+		_ = signalProcessGroup(w.pid, syscall.SIGKILL)
+		<-w.exitedCh
+		return nil
+	}
+}
+
+// AttachPTY stops any live headless worker cleanly first, acquires a "pty" lease,
+// launches interactive `claude --resume <uuid>` WITHOUT `--disable-slash-commands`,
+// and releases the "pty" lease on exit (D6.2 / D8.7).
+func (a *Adapter) AttachPTY(ctx context.Context, req adapter.AttachPTYReq) error {
+	nativeSID := req.NativeSessionID
+	if nativeSID == "" && req.AgentID != "" {
+		if w := a.getWorker(req.AgentID); w != nil {
+			nativeSID = w.getNativeSessionID()
+		}
+	}
+	if nativeSID == "" {
+		return fmt.Errorf("attach pty: native_session_id is required")
+	}
+	req.NativeSessionID = nativeSID
+
+	sessionKey := resolveSessionKey(req.SessionKey, nativeSID, req.SessionID, req.AgentID)
+	holderID := req.HolderID
+	if holderID == "" {
+		holderID = "pty:" + uuid.NewString()
+	}
+
+	// Step 1: Stop any live headless worker owned by this adapter for this agent or sessionKey FIRST.
+	if req.AgentID != "" {
+		if err := a.Sleep(ctx, req.AgentID); err != nil {
+			return err
+		}
+	}
+	if other := a.findWorkerBySessionKey(sessionKey); other != nil {
+		if err := a.Sleep(ctx, other.agentID); err != nil {
+			return err
+		}
+	}
+
+	// Step 2: Acquire "pty" lease. Fails fast with store.ErrLeaseHeld if another holder owns it.
+	lease, err := a.cfg.Store.AcquireSessionLease(sessionKey, holderID, "pty", a.cfg.LeaseTTL, a.now())
+	if err != nil {
+		return err
+	}
+
+	// Start background renewer for the PTY lease and guarantee stop + release on exit.
+	renewStopCh := make(chan struct{})
+	renewDoneCh := make(chan struct{})
+	go func() {
+		defer close(renewDoneCh)
+		interval := a.cfg.LeaseTTL / 3
+		if interval < 25*time.Millisecond {
+			interval = 25 * time.Millisecond
+		}
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-renewStopCh:
+				return
+			case <-ticker.C:
+				_, rerr := a.cfg.Store.RenewSessionLease(sessionKey, holderID, lease.FenceToken, a.cfg.LeaseTTL, a.now())
+				if errors.Is(rerr, store.ErrLeaseLost) {
+					return
+				}
+			}
+		}
+	}()
+	defer func() {
+		close(renewStopCh)
+		<-renewDoneCh
+		_ = a.cfg.Store.ReleaseSessionLease(sessionKey, holderID, lease.FenceToken)
+	}()
+
+	args := buildPTYArgs(req)
+	cmd := exec.CommandContext(ctx, a.cfg.Binary, args...)
+	if req.WorkDir != "" {
+		cmd.Dir = req.WorkDir
+	}
+	cmd.Env = buildInteractiveEnv(req.Policy.Env)
+	configureCmdProcAttr(cmd)
+
+	return a.cfg.PTYRunner(ctx, cmd, req)
+}
+
+func (a *Adapter) defaultPTYRunner(_ context.Context, cmd *exec.Cmd, req adapter.AttachPTYReq) error {
+	if req.Stdin != nil {
+		cmd.Stdin = req.Stdin
+	}
+	if req.Stdout != nil {
+		cmd.Stdout = req.Stdout
+	}
+	if req.Stderr != nil {
+		cmd.Stderr = req.Stderr
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	pid := cmd.Process.Pid
+	a.mu.Lock()
+	a.ptyPIDs[pid] = struct{}{}
+	a.mu.Unlock()
+	defer func() {
+		a.mu.Lock()
+		delete(a.ptyPIDs, pid)
+		a.mu.Unlock()
+	}()
+	return cmd.Wait()
+}
+
+// Fork runs `--resume <src> --fork-session --session-id <dst>` honoring the caller's deterministic UUID
+// without mutating the source transcript.
+func (a *Adapter) Fork(ctx context.Context, req adapter.ForkReq) (adapter.ForkResp, error) {
+	if req.SourceNativeID == "" {
+		return adapter.ForkResp{}, fmt.Errorf("fork: source_native_id is required")
+	}
+	if req.TargetNativeID == "" {
+		return adapter.ForkResp{}, fmt.Errorf("fork: target_native_id is required")
+	}
+	if req.SourceNativeID == req.TargetNativeID {
+		return adapter.ForkResp{}, fmt.Errorf("fork: target_native_id must differ from source_native_id")
+	}
+
+	args := buildForkArgs(req)
+	cmd := exec.CommandContext(ctx, a.cfg.Binary, args...)
+	if req.WorkDir != "" {
+		cmd.Dir = req.WorkDir
+	}
+	cmd.Env = buildHeadlessEnv(req.Policy.Env)
+	configureCmdProcAttr(cmd)
+
+	var stdoutBuf bytes.Buffer
+	stderrBuf := &cappedBuffer{max: maxStderrBytes}
+	cmd.Stdout = &stdoutBuf
+	cmd.Stderr = stderrBuf
+
+	if err := cmd.Run(); err != nil {
+		return adapter.ForkResp{}, fmt.Errorf("fork claude session: %w (stderr: %s)", err, stderrBuf.String())
+	}
+
+	gotID := ""
+	reader := NewNDJSONReader(&stdoutBuf)
+	for {
+		line, rerr := reader.ReadLine()
+		if errors.Is(rerr, io.EOF) {
+			break
+		}
+		if rerr != nil {
+			return adapter.ForkResp{}, fmt.Errorf("parse fork output: %w", rerr)
+		}
+		wf, derr := DecodeWireFrame(line)
+		if derr != nil {
+			continue
+		}
+		if wf.Type == "result" {
+			var res ResultFrame
+			if json.Unmarshal(line, &res) == nil {
+				if res.IsError {
+					return adapter.ForkResp{}, fmt.Errorf("fork returned error: %s", res.Result)
+				}
+				if res.SessionID != "" {
+					gotID = res.SessionID
+				}
+			}
+		} else if wf.Type == "system" && wf.SessionID != "" && gotID == "" {
+			gotID = wf.SessionID
+		}
+	}
+	if gotID != "" && gotID != req.TargetNativeID {
+		return adapter.ForkResp{}, fmt.Errorf("fork session_id mismatch: got %q, want %q", gotID, req.TargetNativeID)
+	}
+	return adapter.ForkResp{NativeSessionID: req.TargetNativeID}, nil
+}
+
+func (w *worker) runReader() {
+	defer close(w.exitedCh)
+
+	nr := NewNDJSONReader(w.stdout)
+	var readErr error
+	for {
+		line, err := nr.ReadLine()
+		if err != nil {
+			if !errors.Is(err, io.EOF) {
+				readErr = err
+			}
+			break
+		}
+		w.handleLine(line)
+	}
+
+	waitErr := w.cmd.Wait()
+	w.closeStdin()
+	w.stopRenewer()
+	w.releaseLease()
+	w.adapter.removeWorker(w)
+
+	// Finalize any in-flight turn (crash while active -> fail without auto-replay) and pending waiters.
+	w.mu.Lock()
+	w.closed = true
+	if waitErr != nil {
+		w.exitErr = waitErr
+	} else {
+		w.exitErr = readErr
+	}
+	for id, ch := range w.interruptWaiters {
+		close(ch)
+		delete(w.interruptWaiters, id)
+	}
+	clear(w.pendingPerms)
+
+	crashedTurn := w.currentTask
+	w.turnActive = false
+	w.currentTask = nil
+	nativeSID := w.nativeSessionID
+	w.mu.Unlock()
+
+	if crashedTurn != nil {
+		errMsg := "claude worker exited unexpectedly before result"
+		if w.exitErr != nil {
+			errMsg = fmt.Sprintf("%s: %v", errMsg, w.exitErr)
+		}
+		if se := w.stderr.String(); se != "" {
+			errMsg = fmt.Sprintf("%s (stderr: %s)", errMsg, se)
+		}
+		if crashedTurn.sink != nil {
+			crashedTurn.sink.EmitEvent(adapter.Event{
+				SchemaVersion: adapter.SchemaVersionC6,
+				Timestamp:     w.adapter.now(),
+				Layer:         adapter.LayerLifecycle,
+				Type:          "task.failed",
+				AgentID:       w.agentID,
+				TaskID:        crashedTurn.taskID,
+				SessionID:     crashedTurn.sessionID,
+				TurnSeq:       crashedTurn.turnSeq,
+				Harness:       HarnessID,
+				NativeRef:     nativeSID,
+				Trusted:       true,
+				Payload: map[string]any{
+					"reason": "worker_crashed",
+					"error":  errMsg,
+				},
+			})
+		}
+		crashedTurn.doneCh <- turnDone{
+			outcome: adapter.TaskOutcome{
+				Status:          adapter.TaskFailed,
+				TurnSeq:         crashedTurn.turnSeq,
+				NativeSessionID: nativeSID,
+				Error:           errMsg,
+			},
+			err: errors.New(errMsg),
+		}
+	}
+}
+
+func (w *worker) snapshotTurnContext() (sink adapter.EventSink, taskID, sessionID, nativeSID string, turnSeq int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	nativeSID = w.nativeSessionID
+	sessionID = w.sessionID
+	turnSeq = w.turnSeq
+	if w.currentTask != nil {
+		sink = w.currentTask.sink
+		taskID = w.currentTask.taskID
+		if w.currentTask.sessionID != "" {
+			sessionID = w.currentTask.sessionID
+		}
+		turnSeq = w.currentTask.turnSeq
+	}
+	return sink, taskID, sessionID, nativeSID, turnSeq
+}
+
+func parseRawAny(raw json.RawMessage) any {
+	if len(raw) == 0 {
+		return nil
+	}
+	var v any
+	if json.Unmarshal(raw, &v) == nil {
+		return v
+	}
+	return string(raw)
+}
+
+func (w *worker) handleLine(line []byte) {
+	wf, err := DecodeWireFrame(line)
+	if err != nil {
+		sink, taskID, sessionID, nativeSID, turnSeq := w.snapshotTurnContext()
+		if sink != nil {
+			sink.EmitEvent(adapter.Event{
+				SchemaVersion: adapter.SchemaVersionC6,
+				Timestamp:     w.adapter.now(),
+				Layer:         adapter.LayerHarness,
+				Type:          "native.malformed",
+				AgentID:       w.agentID,
+				TaskID:        taskID,
+				SessionID:     sessionID,
+				TurnSeq:       turnSeq,
+				Harness:       HarnessID,
+				NativeRef:     nativeSID,
+				Trusted:       true,
+				Payload:       map[string]any{"parse_error": err.Error(), "raw_text": string(line)},
+			})
+		}
+		return
+	}
+
+	switch wf.Type {
+	case "system":
+		w.handleSystem(wf)
+	case "assistant":
+		w.handleAssistant(wf)
+	case "user":
+		w.handleUser(wf)
+	case "control_request":
+		w.handleControlRequest(wf)
+	case "control_response":
+		w.handleControlResponse(wf)
+	case "result":
+		w.handleResult(wf)
+	default:
+		sink, taskID, sessionID, nativeSID, turnSeq := w.snapshotTurnContext()
+		if sink != nil {
+			sink.EmitEvent(adapter.Event{
+				SchemaVersion: adapter.SchemaVersionC6,
+				Timestamp:     w.adapter.now(),
+				Layer:         adapter.LayerHarness,
+				Type:          "native." + wf.Type,
+				AgentID:       w.agentID,
+				TaskID:        taskID,
+				SessionID:     sessionID,
+				TurnSeq:       turnSeq,
+				Harness:       HarnessID,
+				NativeRef:     nativeSID,
+				Trusted:       true,
+				RawPayload:    wf.Raw,
+			})
+		}
+	}
+}
+
+func (w *worker) handleSystem(wf WireFrame) {
+	var sf SystemInitFrame
+	_ = json.Unmarshal(wf.Raw, &sf)
+	if sf.SessionID != "" {
+		w.mu.Lock()
+		if w.nativeSessionID == "" {
+			w.nativeSessionID = sf.SessionID
+		}
+		w.mu.Unlock()
+	}
+	sink, taskID, sessionID, nativeSID, turnSeq := w.snapshotTurnContext()
+	if sink != nil {
+		evType := "system.event"
+		if sf.Subtype != "" {
+			evType = "system." + sf.Subtype
+		}
+		sink.EmitEvent(adapter.Event{
+			SchemaVersion: adapter.SchemaVersionC6,
+			Timestamp:     w.adapter.now(),
+			Layer:         adapter.LayerHarness,
+			Type:          evType,
+			AgentID:       w.agentID,
+			TaskID:        taskID,
+			SessionID:     sessionID,
+			TurnSeq:       turnSeq,
+			Harness:       HarnessID,
+			NativeRef:     nativeSID,
+			Trusted:       true,
+			Payload: map[string]any{
+				"session_id":      sf.SessionID,
+				"model":           sf.Model,
+				"cwd":             sf.Cwd,
+				"permission_mode": sf.PermissionMode,
+			},
+			RawPayload: wf.Raw,
+		})
+	}
+}
+
+func (w *worker) handleAssistant(wf WireFrame) {
+	var af AssistantFrame
+	if json.Unmarshal(wf.Raw, &af) != nil {
+		return
+	}
+
+	w.mu.Lock()
+	var sink adapter.EventSink
+	var taskID, sessionID string
+	var turnSeq int
+	nativeSID := w.nativeSessionID
+	if w.currentTask != nil {
+		sink = w.currentTask.sink
+		taskID = w.currentTask.taskID
+		sessionID = w.currentTask.sessionID
+		turnSeq = w.currentTask.turnSeq
+		if af.Message.Model != "" {
+			w.currentTask.model = af.Message.Model
+		}
+		if af.Message.Usage != nil {
+			uCopy := *af.Message.Usage
+			w.currentTask.fallbackUsage = &uCopy
+		}
+	}
+	w.mu.Unlock()
+
+	if sink == nil {
+		return
+	}
+	for _, block := range af.Message.Content {
+		switch block.Type {
+		case "text":
+			sink.EmitEvent(adapter.Event{
+				SchemaVersion: adapter.SchemaVersionC6,
+				Timestamp:     w.adapter.now(),
+				Layer:         adapter.LayerTrajectory,
+				Type:          "llm.response",
+				AgentID:       w.agentID,
+				TaskID:        taskID,
+				SessionID:     sessionID,
+				TurnSeq:       turnSeq,
+				Harness:       HarnessID,
+				NativeRef:     nativeSID,
+				Trusted:       true,
+				Payload: map[string]any{
+					"message_id": af.Message.ID,
+					"model":      af.Message.Model,
+					"text":       block.Text,
+				},
+				RawPayload: wf.Raw,
+			})
+		case "tool_use":
+			sink.EmitEvent(adapter.Event{
+				SchemaVersion: adapter.SchemaVersionC6,
+				Timestamp:     w.adapter.now(),
+				Layer:         adapter.LayerTrajectory,
+				Type:          "tool.called",
+				AgentID:       w.agentID,
+				TaskID:        taskID,
+				SessionID:     sessionID,
+				TurnSeq:       turnSeq,
+				Harness:       HarnessID,
+				NativeRef:     nativeSID,
+				Trusted:       true,
+				Payload: map[string]any{
+					"tool_use_id": block.ID,
+					"tool_name":   block.Name,
+					"input":       parseRawAny(block.Input),
+				},
+				RawPayload: wf.Raw,
+			})
+		}
+	}
+}
+
+func (w *worker) handleUser(wf WireFrame) {
+	sink, taskID, sessionID, nativeSID, turnSeq := w.snapshotTurnContext()
+	if sink == nil {
+		return
+	}
+	var uf UserFrame
+	if json.Unmarshal(wf.Raw, &uf) != nil {
+		return
+	}
+	var blocks []ContentBlock
+	if json.Unmarshal(uf.Message.Content, &blocks) == nil && len(blocks) > 0 {
+		for _, b := range blocks {
+			if b.Type == "tool_result" {
+				sink.EmitEvent(adapter.Event{
+					SchemaVersion: adapter.SchemaVersionC6,
+					Timestamp:     w.adapter.now(),
+					Layer:         adapter.LayerTrajectory,
+					Type:          "tool.result",
+					AgentID:       w.agentID,
+					TaskID:        taskID,
+					SessionID:     sessionID,
+					TurnSeq:       turnSeq,
+					Harness:       HarnessID,
+					NativeRef:     nativeSID,
+					Trusted:       true,
+					Payload: map[string]any{
+						"tool_use_id": b.ToolUseID,
+						"is_error":    b.IsError,
+						"content":     parseRawAny(b.Content),
+					},
+					RawPayload: wf.Raw,
+				})
+			}
+		}
+		return
+	}
+	var text string
+	if json.Unmarshal(uf.Message.Content, &text) == nil {
+		sink.EmitEvent(adapter.Event{
+			SchemaVersion: adapter.SchemaVersionC6,
+			Timestamp:     w.adapter.now(),
+			Layer:         adapter.LayerTrajectory,
+			Type:          "message.received",
+			AgentID:       w.agentID,
+			TaskID:        taskID,
+			SessionID:     sessionID,
+			TurnSeq:       turnSeq,
+			Harness:       HarnessID,
+			NativeRef:     nativeSID,
+			Trusted:       true,
+			Payload:       map[string]any{"content": text},
+			RawPayload:    wf.Raw,
+		})
+	}
+}
+
+func (w *worker) handleControlRequest(wf WireFrame) {
+	var cr ControlRequestFrame
+	if json.Unmarshal(wf.Raw, &cr) != nil {
+		return
+	}
+	if cr.Request.Subtype == "can_use_tool" {
+		w.mu.Lock()
+		w.pendingPerms[cr.RequestID] = &pendingPerm{
+			requestID: cr.RequestID,
+			toolName:  cr.Request.ToolName,
+			inputJSON: append(json.RawMessage(nil), cr.Request.Input...),
+		}
+		var sink adapter.EventSink
+		var taskID, sessionID string
+		var turnSeq int
+		nativeSID := w.nativeSessionID
+		if w.currentTask != nil {
+			sink = w.currentTask.sink
+			taskID = w.currentTask.taskID
+			sessionID = w.currentTask.sessionID
+			turnSeq = w.currentTask.turnSeq
+		}
+		w.mu.Unlock()
+
+		if sink != nil {
+			sink.EmitEvent(adapter.Event{
+				SchemaVersion: adapter.SchemaVersionC6,
+				Timestamp:     w.adapter.now(),
+				Layer:         adapter.LayerLifecycle,
+				Type:          "agent.blocked",
+				AgentID:       w.agentID,
+				TaskID:        taskID,
+				SessionID:     sessionID,
+				TurnSeq:       turnSeq,
+				Harness:       HarnessID,
+				NativeRef:     nativeSID,
+				Trusted:       true,
+				Payload: map[string]any{
+					"kind":       "approval",
+					"request_id": cr.RequestID,
+					"tool_name":  cr.Request.ToolName,
+					"input":      parseRawAny(cr.Request.Input),
+				},
+				RawPayload: wf.Raw,
+			})
+		}
+		return
+	}
+
+	sink, taskID, sessionID, nativeSID, turnSeq := w.snapshotTurnContext()
+	if sink != nil {
+		sink.EmitEvent(adapter.Event{
+			SchemaVersion: adapter.SchemaVersionC6,
+			Timestamp:     w.adapter.now(),
+			Layer:         adapter.LayerHarness,
+			Type:          "native.control_request",
+			AgentID:       w.agentID,
+			TaskID:        taskID,
+			SessionID:     sessionID,
+			TurnSeq:       turnSeq,
+			Harness:       HarnessID,
+			NativeRef:     nativeSID,
+			Trusted:       true,
+			RawPayload:    wf.Raw,
+		})
+	}
+}
+
+func (w *worker) handleControlResponse(wf WireFrame) {
+	var resp ControlResponseFrame
+	if json.Unmarshal(wf.Raw, &resp) != nil {
+		return
+	}
+	if resp.Response.RequestID != "" {
+		w.mu.Lock()
+		if ch, ok := w.interruptWaiters[resp.Response.RequestID]; ok {
+			close(ch)
+			delete(w.interruptWaiters, resp.Response.RequestID)
+		}
+		w.mu.Unlock()
+	}
+	sink, taskID, sessionID, nativeSID, turnSeq := w.snapshotTurnContext()
+	if sink != nil {
+		sink.EmitEvent(adapter.Event{
+			SchemaVersion: adapter.SchemaVersionC6,
+			Timestamp:     w.adapter.now(),
+			Layer:         adapter.LayerHarness,
+			Type:          "control.response",
+			AgentID:       w.agentID,
+			TaskID:        taskID,
+			SessionID:     sessionID,
+			TurnSeq:       turnSeq,
+			Harness:       HarnessID,
+			NativeRef:     nativeSID,
+			Trusted:       true,
+			Payload: map[string]any{
+				"request_id": resp.Response.RequestID,
+				"subtype":    resp.Response.Subtype,
+				"error":      resp.Response.Error,
+			},
+			RawPayload: wf.Raw,
+		})
+	}
+}
+
+func (w *worker) handleResult(wf WireFrame) {
+	var res ResultFrame
+	if json.Unmarshal(wf.Raw, &res) != nil {
+		return
+	}
+
+	// Capture active turn and clear turnActive BEFORE signaling doneCh so caller
+	// can immediately dispatch the next turn without racing ErrTurnActive.
+	w.mu.Lock()
+	if res.SessionID != "" {
+		w.nativeSessionID = res.SessionID
+	}
+	nativeSID := w.nativeSessionID
+	turn := w.currentTask
+	w.turnActive = false
+	w.currentTask = nil
+	clear(w.pendingPerms)
+	w.mu.Unlock()
+
+	if nativeSID == "" {
+		nativeSID = w.sessionKey
+	}
+
+	// Delta cost accounting (D6.3): read prior watermark before recording so reset event has exact prev/cur.
+	prevTotal, hadPrev, _ := w.adapter.cfg.Store.GetCostWatermark(HarnessID, nativeSID)
+	deltaUSD, reset, costErr := w.adapter.cfg.Store.RecordCumulativeCost(HarnessID, nativeSID, res.TotalCostUSD, w.adapter.now())
+
+	var sink adapter.EventSink
+	var taskID, sessionID, model string
+	var turnSeq int
+	var fallbackUsage *WireUsage
+	if turn != nil {
+		sink = turn.sink
+		taskID = turn.taskID
+		sessionID = turn.sessionID
+		turnSeq = turn.turnSeq
+		model = turn.model
+		fallbackUsage = turn.fallbackUsage
+	} else {
+		sessionID = w.sessionID
+		model = w.policy.Model
+	}
+
+	if len(res.ModelUsage) > 0 {
+		// Deterministic sorted pick if multiple keys exist.
+		keys := make([]string, 0, len(res.ModelUsage))
+		for k := range res.ModelUsage {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		model = keys[0]
+	}
+
+	if reset && sink != nil {
+		sink.EmitEvent(adapter.Event{
+			SchemaVersion: adapter.SchemaVersionC6,
+			Timestamp:     w.adapter.now(),
+			Layer:         adapter.LayerHarness,
+			Type:          "cost.watermark_reset",
+			AgentID:       w.agentID,
+			TaskID:        taskID,
+			SessionID:     sessionID,
+			TurnSeq:       turnSeq,
+			Harness:       HarnessID,
+			NativeRef:     nativeSID,
+			Trusted:       true,
+			Payload: map[string]any{
+				"harness":        HarnessID,
+				"native_id":      nativeSID,
+				"prev_total_usd": prevTotal,
+				"cur_total_usd":  res.TotalCostUSD,
+				"delta_usd":      deltaUSD,
+				"had_prior":      hadPrev,
+			},
+			RawPayload: wf.Raw,
+		})
+	}
+
+	wu := res.Usage
+	if wu == nil {
+		wu = fallbackUsage
+	}
+	usageRec := adapter.UsageRecord{
+		SchemaVersion: adapter.SchemaVersionC8,
+		CostSource:    adapter.CostSourceAdapter,
+		AgentID:       w.agentID,
+		TaskID:        taskID,
+		SessionID:     sessionID,
+		TurnSeq:       turnSeq,
+		CostUSD:       deltaUSD,
+		LatencyMS:     res.DurationMS,
+		Harness:       HarnessID,
+		Model:         model,
+		Provider:      "anthropic",
+	}
+	if usageRec.LatencyMS == 0 {
+		usageRec.LatencyMS = res.DurationAPIMS
+	}
+	if wu != nil {
+		usageRec.InputTokens = wu.InputTokens
+		usageRec.OutputTokens = wu.OutputTokens
+		usageRec.CacheReadTokens = wu.CacheReadInputTokens
+		if wu.CacheCreation != nil {
+			usageRec.CacheWrite5mTokens = wu.CacheCreation.Ephemeral5mInputTokens
+			usageRec.CacheWrite1hTokens = wu.CacheCreation.Ephemeral1hInputTokens
+		}
+		if usageRec.CacheWrite5mTokens == 0 && usageRec.CacheWrite1hTokens == 0 && wu.CacheCreationInputTokens > 0 {
+			usageRec.CacheWrite5mTokens = wu.CacheCreationInputTokens
+		}
+	}
+
+	if sink != nil {
+		sink.EmitUsage(usageRec)
+	}
+
+	cappedReport, truncated := adapter.CapReport(res.Result, w.policy.ReportCapBytes)
+
+	status := adapter.TaskCompleted
+	var outcomeErrStr string
+	if turn != nil && turn.canceled {
+		status = adapter.TaskCanceled
+		outcomeErrStr = res.Result
+	} else if res.IsError || strings.HasPrefix(res.Subtype, "error_") {
+		status = adapter.TaskFailed
+		outcomeErrStr = res.Result
+		if outcomeErrStr == "" {
+			outcomeErrStr = res.Subtype
+		}
+	}
+
+	if sink != nil {
+		evType := "task.completed"
+		switch status {
+		case adapter.TaskFailed:
+			evType = "task.failed"
+		case adapter.TaskCanceled:
+			evType = "task.canceled"
+		}
+		sink.EmitEvent(adapter.Event{
+			SchemaVersion: adapter.SchemaVersionC6,
+			Timestamp:     w.adapter.now(),
+			Layer:         adapter.LayerLifecycle,
+			Type:          evType,
+			AgentID:       w.agentID,
+			TaskID:        taskID,
+			SessionID:     sessionID,
+			TurnSeq:       turnSeq,
+			Harness:       HarnessID,
+			NativeRef:     nativeSID,
+			Trusted:       true,
+			Payload: map[string]any{
+				"subtype":          res.Subtype,
+				"is_error":         res.IsError,
+				"report_truncated": truncated,
+				"cost_delta_usd":   deltaUSD,
+			},
+			RawPayload: wf.Raw,
+		})
+	}
+
+	if turn != nil {
+		turn.doneCh <- turnDone{
+			outcome: adapter.TaskOutcome{
+				Status:          status,
+				Report:          cappedReport,
+				ReportTruncated: truncated,
+				UsageDelta:      usageRec,
+				TurnSeq:         turnSeq,
+				NativeSessionID: nativeSID,
+				Error:           outcomeErrStr,
+			},
+			err: costErr,
+		}
+	}
+}
