@@ -226,6 +226,26 @@ trimmed = true
 		t.Fatalf("expected sticky committed pin %s to remain clean & resolvable, got %+v err=%v",
 			committedAuditor.Ref, stickyV1, err)
 	}
+
+	// Untracked copy byte-identical to a built-in preset must not poison the built-in clean pin.
+	builtinScout, err := builtinIdx.Resolve("scout", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range builtinPresets {
+		if p.name == "scout" {
+			if err := os.WriteFile(filepath.Join(repo, "scout-copy.toml"), []byte(p.toml), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := idx.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	scoutPin, err := idx.Resolve(builtinScout.Ref, true)
+	if err != nil || scoutPin.Dirty {
+		t.Fatalf("built-in pin %s should remain clean for remote placement, got %+v err=%v", builtinScout.Ref, scoutPin, err)
+	}
 }
 
 func TestIndexConcurrentReadsAndReload(t *testing.T) {

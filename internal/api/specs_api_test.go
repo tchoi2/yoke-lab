@@ -216,6 +216,17 @@ deny = ["write", "edit"]
 	}); code != http.StatusBadRequest {
 		t.Fatalf("compile non-idle override status=%d, want 400", code)
 	}
+	// Disallowed safety-floor override field in JSON body -> 400 (must not be silently ignored)
+	if code := postJSONStatus(t, ts.URL+"/v1/specs/compile", map[string]any{
+		"spec_ref":   "spec:worker",
+		"harness":    "opencode",
+		"agent_idle": true,
+		"overrides": map[string]any{
+			"min_isolation": "I0",
+		},
+	}); code != http.StatusBadRequest {
+		t.Fatalf("compile unknown safety-floor override field status=%d, want 400", code)
+	}
 
 	// 6. Modify spec file on disk without committing -> local compile warns (200), remote compile rejects (400).
 	if err := os.WriteFile(specPath, []byte(specBody+"\n# dirty edit\n"), 0o600); err != nil {

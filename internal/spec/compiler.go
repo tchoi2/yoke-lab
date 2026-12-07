@@ -209,13 +209,22 @@ func Compile(sp IndexedSpec, desc adapter.HarnessDescriptor, overrides BoundedOv
 		return CompiledPolicy{}, fmt.Errorf("invalid harness descriptor: %w", err)
 	}
 
+	specRef := strings.TrimSpace(sp.Ref)
+	if specRef == "" {
+		if sp.Hash != "" {
+			specRef = fmt.Sprintf("spec:%s@%s", sp.Spec.Metadata.Name, sp.Hash)
+		} else {
+			specRef = "spec:" + sp.Spec.Metadata.Name
+		}
+	}
+
 	if opts.RemotePlacement && sp.Dirty {
-		return CompiledPolicy{}, fmt.Errorf("spec %q has uncommitted changes: %w", sp.Ref, ErrDirtySpecRemote)
+		return CompiledPolicy{}, fmt.Errorf("spec %q has uncommitted changes: %w", specRef, ErrDirtySpecRemote)
 	}
 
 	var warnings []string
 	if sp.Dirty {
-		warnings = append(warnings, fmt.Sprintf("spec %s has uncommitted working tree changes (dirty local placement)", sp.Ref))
+		warnings = append(warnings, fmt.Sprintf("spec %s has uncommitted working tree changes (dirty local placement)", specRef))
 	}
 
 	if len(sp.Spec.Execution.Harnesses) > 0 && !slices.Contains(sp.Spec.Execution.Harnesses, desc.HarnessID) {
@@ -261,7 +270,7 @@ func Compile(sp IndexedSpec, desc adapter.HarnessDescriptor, overrides BoundedOv
 	settingsJSON := buildSettingsJSON(sp.Spec, desc)
 
 	env := map[string]string{
-		"TAWL_SPEC_REF": sp.Ref,
+		"TAWL_SPEC_REF": specRef,
 	}
 	if sp.Spec.Execution.MinIsolation != "" {
 		env["TAWL_MIN_ISOLATION"] = sp.Spec.Execution.MinIsolation
@@ -312,7 +321,7 @@ func Compile(sp IndexedSpec, desc adapter.HarnessDescriptor, overrides BoundedOv
 			Harness:       desc.HarnessID,
 			Trusted:       true,
 			Payload: map[string]any{
-				"spec_ref":          sp.Ref,
+				"spec_ref":          specRef,
 				"knob":              knob,
 				"requested":         requested,
 				"level":             string(lvl),
@@ -376,19 +385,20 @@ func Compile(sp IndexedSpec, desc adapter.HarnessDescriptor, overrides BoundedOv
 		}
 	}
 
-	// Security-relevant gap check: workspace_policy (ro_paths/denied_paths) or strict read-only
+	// Security-relevant gap check: workspace_policy (rw_paths/ro_paths/denied_paths) or strict read-only
 	// requested at advisory I0/I1 on a Mode B workspace harness (e.g. claude-code, opencode).
 	wp := sp.Spec.Execution.WorkspacePolicy
 	minIso := sp.Spec.Execution.MinIsolation
 	isAdvisoryIso := minIso == "" || minIso == "I0" || minIso == "I1"
-	requestsWorkspaceRestriction := len(wp.ROPaths) > 0 || len(wp.DeniedPaths) > 0 ||
-		(len(wp.RWPaths) == 0 && strings.EqualFold(strings.TrimSpace(sp.Spec.Payload.PermissionMode), "plan"))
+	requestsWorkspaceRestriction := len(wp.RWPaths) > 0 || len(wp.ROPaths) > 0 || len(wp.DeniedPaths) > 0 ||
+		strings.EqualFold(strings.TrimSpace(sp.Spec.Payload.PermissionMode), "plan")
 	if desc.LoopLocation == adapter.LoopLocationWorkspace && isAdvisoryIso && requestsWorkspaceRestriction {
 		isoLabel := minIso
 		if isoLabel == "" {
 			isoLabel = "I0"
 		}
-		requested := fmt.Sprintf("min_isolation=%s ro_paths=%d denied_paths=%d", isoLabel, len(wp.ROPaths), len(wp.DeniedPaths))
+		requested := fmt.Sprintf("min_isolation=%s rw_paths=%d ro_paths=%d denied_paths=%d",
+			isoLabel, len(wp.RWPaths), len(wp.ROPaths), len(wp.DeniedPaths))
 		addGap("workspace_policy", requested, adapter.SlotMeasured, true,
 			fmt.Sprintf("workspace_policy/read-only protection is advisory at %s on Mode B harness %q; raise min_isolation to I2+ or set allow_advisory=true", isoLabel, desc.HarnessID))
 	}
@@ -411,7 +421,7 @@ func Compile(sp IndexedSpec, desc adapter.HarnessDescriptor, overrides BoundedOv
 	}
 
 	return CompiledPolicy{
-		SpecRef:   sp.Ref,
+		SpecRef:   specRef,
 		HarnessID: desc.HarnessID,
 		Dirty:     sp.Dirty,
 		Warnings:  warnings,

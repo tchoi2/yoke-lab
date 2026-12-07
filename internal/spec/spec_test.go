@@ -145,6 +145,16 @@ name = "child-owner"
 	if _, err := ParseBytes([]byte(jsonExtends), ".json"); !errors.Is(err, ErrExtendsUnsupported) {
 		t.Fatalf("expected ErrExtendsUnsupported for json extends, got %v", err)
 	}
+
+	jsonUpperExtends := `{"Extends": "owner", "metadata": {"name": "child-owner"}}`
+	if _, err := ParseBytes([]byte(jsonUpperExtends), ".json"); !errors.Is(err, ErrExtendsUnsupported) {
+		t.Fatalf("expected ErrExtendsUnsupported for case-variant json Extends, got %v", err)
+	}
+
+	tomlUpperExtends := "Extends = \"owner\"\n[metadata]\nname = \"child-owner\"\n"
+	if _, err := ParseBytes([]byte(tomlUpperExtends), ".toml"); !errors.Is(err, ErrExtendsUnsupported) {
+		t.Fatalf("expected ErrExtendsUnsupported for case-variant toml Extends, got %v", err)
+	}
 }
 
 func TestZone1CeilingValidation(t *testing.T) {

@@ -198,6 +198,25 @@ func TestCompileSecurityRelevantGapFailClosedAndAllowAdvisory(t *testing.T) {
 			t.Fatalf("unexpected security-relevant gap on tawl-native: %+v", g)
 		}
 	}
+
+	// I1 spec with rw_paths restriction on Mode B must also fail closed under StrictSecurity.
+	rwOnlyI1 := IndexedSpec{
+		Name: "scoped-editor",
+		Hash: "111122223333",
+		Spec: AgentSpec{
+			Metadata: Metadata{Name: "scoped-editor"},
+			Execution: ExecutionContract{
+				Harnesses:       []string{"claude-code"},
+				MinIsolation:    "I1",
+				WorkspacePolicy: WorkspacePolicy{RWPaths: []string{"docs/"}},
+			},
+		},
+	}
+	if _, err := Compile(rwOnlyI1, ccDesc, BoundedOverrides{}, CompileOptions{
+		StrictSecurity: true,
+	}); !errors.Is(err, ErrSecurityPolicyGap) {
+		t.Fatalf("expected ErrSecurityPolicyGap for I1 rw_paths on Mode B, got %v", err)
+	}
 }
 
 func TestCompileBoundedOverridesAndSafetyFloors(t *testing.T) {

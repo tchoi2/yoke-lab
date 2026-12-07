@@ -104,7 +104,7 @@ func writeCompiledPolicy(w io.Writer, cp spec.CompiledPolicy) {
 		fmt.Fprintf(w, "  MCP:     %s\n", p.MCPConfigJSON)
 	}
 	if p.SettingsJSON != "" {
-		fmt.Fprintf(w, "  Settings:%s\n", p.SettingsJSON)
+		fmt.Fprintf(w, "  Settings: %s\n", p.SettingsJSON)
 	}
 	fmt.Fprintf(w, "Gaps (%d):\n", len(cp.Gaps))
 	for _, g := range cp.Gaps {

@@ -47,6 +47,7 @@ func ContentHash(raw []byte) string {
 
 // Index holds built-in presets and optional git-backed disk AgentSpecs pinned by content hash.
 type Index struct {
+	reloadMu sync.Mutex
 	mu       sync.RWMutex
 	specsDir string
 	builtins map[string]IndexedSpec
@@ -98,7 +99,11 @@ func (idx *Index) SpecsDir() string {
 
 // Reload rescans specsDir (if configured), updating current role aliases and dirty status
 // while preserving every previously indexed content-hash pin (D3.1/D3.2).
+// Concurrent reloads are serialized by reloadMu so a slower scan can never overwrite a newer scan.
 func (idx *Index) Reload() error {
+	idx.reloadMu.Lock()
+	defer idx.reloadMu.Unlock()
+
 	idx.mu.RLock()
 	dir := idx.specsDir
 	idx.mu.RUnlock()
@@ -122,7 +127,12 @@ func (idx *Index) Reload() error {
 	}
 	for _, entry := range diskEntries {
 		nextByName[entry.Name] = entry
-		idx.byPin[entry.Name+"@"+entry.Hash] = entry
+		pinKey := entry.Name + "@" + entry.Hash
+		if b, isBuiltin := idx.builtins[entry.Name]; isBuiltin && b.Hash == entry.Hash {
+			// Built-in immutable blob pin stays clean even if an untracked identical copy exists on disk.
+			continue
+		}
+		idx.byPin[pinKey] = entry
 	}
 	idx.byName = nextByName
 	return nil

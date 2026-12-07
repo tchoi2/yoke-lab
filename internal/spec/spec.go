@@ -187,16 +187,20 @@ func ParseBytes(raw []byte, format string) (AgentSpec, error) {
 		if err != nil {
 			return AgentSpec{}, fmt.Errorf("decode toml: %w: %w", err, ErrInvalidSpec)
 		}
-		if md.IsDefined("extends") {
-			return AgentSpec{}, ErrExtendsUnsupported
+		for _, k := range md.Keys() {
+			if len(k) > 0 && strings.EqualFold(k[0], "extends") {
+				return AgentSpec{}, ErrExtendsUnsupported
+			}
 		}
 	case ".json":
 		var rawTop map[string]json.RawMessage
 		if err := json.Unmarshal(raw, &rawTop); err != nil {
 			return AgentSpec{}, fmt.Errorf("decode json: %w: %w", err, ErrInvalidSpec)
 		}
-		if _, hasExtends := rawTop["extends"]; hasExtends {
-			return AgentSpec{}, ErrExtendsUnsupported
+		for k := range rawTop {
+			if strings.EqualFold(k, "extends") {
+				return AgentSpec{}, ErrExtendsUnsupported
+			}
 		}
 		if err := json.Unmarshal(raw, &sp); err != nil {
 			return AgentSpec{}, fmt.Errorf("decode json spec: %w: %w", err, ErrInvalidSpec)
@@ -226,12 +230,11 @@ func (s AgentSpec) Validate() error {
 		return fmt.Errorf("unsupported kind %q (expected %q): %w", s.Kind, DefaultKind, ErrInvalidSpec)
 	}
 
-	name := strings.TrimSpace(s.Metadata.Name)
-	if name == "" {
+	if strings.TrimSpace(s.Metadata.Name) == "" {
 		return fmt.Errorf("metadata.name is required: %w", ErrInvalidSpec)
 	}
-	if strings.ContainsAny(name, "@:/ \t\r\n") {
-		return fmt.Errorf("metadata.name %q contains forbidden characters (@, :, /, or whitespace): %w", name, ErrInvalidSpec)
+	if strings.ContainsAny(s.Metadata.Name, "@:/ \t\r\n") {
+		return fmt.Errorf("metadata.name %q contains forbidden characters (@, :, /, or whitespace): %w", s.Metadata.Name, ErrInvalidSpec)
 	}
 
 	exec := s.Execution

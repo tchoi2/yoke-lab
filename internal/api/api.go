@@ -722,7 +722,9 @@ func (s *Server) handleGetSpec(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleCompileSpec(w http.ResponseWriter, r *http.Request) {
 	var req spec.CompileRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
