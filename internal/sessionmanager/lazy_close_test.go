@@ -163,3 +163,65 @@ func TestRecoverExistingSessionsSkipsSettledIdleOnBoot(t *testing.T) {
 		t.Fatalf("LoadedActorCount after restart=%d, want 0 for settled idle sessions", got)
 	}
 }
+
+func TestRecoverExistingSessionsOpensStaleIndexWithPendingFollowUp(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("TAWL_HOME", tmp)
+
+	cfg := config.Default()
+	cfg.DataDir = filepath.Join(tmp, "data")
+
+	ds, err := store.OpenDaemonStore(cfg.DaemonDBPath())
+	if err != nil {
+		t.Fatalf("OpenDaemonStore: %v", err)
+	}
+	defer ds.Close()
+
+	mp := &mockProvider{
+		fn: func(req provider.GenerateRequest) provider.GenerateResult {
+			return provider.GenerateResult{Parts: []store.MessagePart{{Text: "recovered follow-up"}}}
+		},
+	}
+
+	mgr1, err := New(cfg, ds, mp)
+	if err != nil {
+		t.Fatalf("mgr1 New: %v", err)
+	}
+	if _, err := mgr1.CreateSession(CreateSessionReq{
+		ID:    "stale-idx-1",
+		Title: "Stale Index",
+		Kind:  store.KindStandard,
+		Cwd:   tmp,
+	}, false); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	mgr1.Close()
+
+	// Simulate a crash/external enqueue where session.db has a queued follow-up
+	// while daemon.db sessions_index still says is_settled=1, active_status='idle'.
+	st, err := store.OpenSessionStore(cfg.SessionDBPath("stale-idx-1"))
+	if err != nil {
+		t.Fatalf("OpenSessionStore: %v", err)
+	}
+	if _, err := st.EnqueueTypedSubmission("root", store.SubKindRequest, store.DeliveryFollowUp, "test", "wake on boot", nil); err != nil {
+		_ = st.Close()
+		t.Fatalf("EnqueueTypedSubmission: %v", err)
+	}
+	_ = st.Close()
+
+	mgr2, err := New(cfg, ds, mp)
+	if err != nil {
+		t.Fatalf("mgr2 New: %v", err)
+	}
+	defer mgr2.Close()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		row, rerr := ds.GetSessionIndex("stale-idx-1")
+		if rerr == nil && row.TotalRuns >= 1 && row.ActiveStatus == "idle" {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("stale-index session with pending follow-up was skipped on boot (LoadedActorCount=%d)", mgr2.LoadedActorCount())
+}

@@ -364,7 +364,20 @@ func (m *Manager) recoverExistingSessions() error {
 	}
 	for _, r := range rows {
 		if r.IsSettled && r.ActiveStatus == "idle" {
-			continue
+			dbPath := m.cfg.SessionDBPath(r.ID)
+			if _, statErr := os.Stat(dbPath); statErr != nil {
+				continue
+			}
+			st, oerr := store.OpenSessionStore(dbPath)
+			if oerr != nil {
+				continue
+			}
+			ds := st.DeriveState(false)
+			hasPending := st.HasPendingFollowUp()
+			_ = st.Close()
+			if ds.IsSettled && ds.UIState == "idle" && !hasPending {
+				continue
+			}
 		}
 		_, _ = m.ensureActor(r.ID)
 	}
