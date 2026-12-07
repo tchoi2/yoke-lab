@@ -22,22 +22,36 @@ import (
 type GeminiProvider struct {
 	apiKey     string
 	baseURL    string
+	authHeader string // "" (x-goog-api-key) | "bearer"
 	httpClient *http.Client
 	maxRetries int
 }
 
-func NewGeminiProvider(apiKey, baseURL string) *GeminiProvider {
+func NewGeminiProvider(apiKey, baseURL string, authHeader ...string) *GeminiProvider {
 	if baseURL == "" {
 		baseURL = "https://generativelanguage.googleapis.com/v1beta"
 	}
+	mode := ""
+	if len(authHeader) > 0 {
+		mode = strings.TrimSpace(authHeader[0])
+	}
 	return &GeminiProvider{
-		apiKey:  apiKey,
-		baseURL: strings.TrimRight(baseURL, "/"),
+		apiKey:     apiKey,
+		baseURL:    strings.TrimRight(baseURL, "/"),
+		authHeader: mode,
 		httpClient: &http.Client{
 			Timeout: 10 * time.Minute,
 		},
 		maxRetries: 3,
 	}
+}
+
+func setGeminiAuthHeader(h http.Header, apiKey, authHeader string) {
+	if strings.EqualFold(strings.TrimSpace(authHeader), "bearer") {
+		h.Set("Authorization", "Bearer "+apiKey)
+		return
+	}
+	h.Set("x-goog-api-key", apiKey)
 }
 
 func (g *GeminiProvider) ContextWindow(model string) int {
@@ -324,7 +338,7 @@ func (g *GeminiProvider) doStreamOnce(ctx context.Context, apiKey, endpoint, mod
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "text/event-stream")
-	httpReq.Header.Set("x-goog-api-key", apiKey)
+	setGeminiAuthHeader(httpReq.Header, apiKey, g.authHeader)
 
 	resp, err := g.httpClient.Do(httpReq)
 	if err != nil {

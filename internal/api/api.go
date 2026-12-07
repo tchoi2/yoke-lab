@@ -17,6 +17,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/tchoi2/tawl/internal/config"
+	"github.com/tchoi2/tawl/internal/discovery"
 	"github.com/tchoi2/tawl/internal/engine"
 	"github.com/tchoi2/tawl/internal/provider"
 	"github.com/tchoi2/tawl/internal/sessionmanager"
@@ -45,6 +46,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/providers", s.handleProviders)
 	mux.HandleFunc("POST /v1/providers/keys", s.handleSaveProviderKeys)
 	mux.HandleFunc("GET /v1/sessions", s.handleListSessions)
+	mux.HandleFunc("GET /v1/external-sessions", s.handleListExternalSessions)
 	mux.HandleFunc("POST /v1/sessions", s.handleCreateSession)
 	mux.HandleFunc("GET /v1/sessions/{id}", s.handleInspectSession)
 	mux.HandleFunc("PATCH /v1/sessions/{id}", s.handlePatchSessionMeta)
@@ -143,13 +145,13 @@ func (s *Server) handleSaveProviderKeys(w http.ResponseWriter, r *http.Request) 
 	updates := map[string]string{}
 	var verified []string
 
-	checkAndQueue := func(envKey, kind, base, val string) error {
+	checkAndQueue := func(envKey, kind, base, authHeader, val string) error {
 		val = strings.TrimSpace(val)
 		if val == "" {
 			return nil
 		}
 		if !req.SkipVerify && val != "__CLEAR__" {
-			if err := provider.VerifyAPIKey(r.Context(), kind, base, val); err != nil {
+			if err := provider.VerifyAPIKey(r.Context(), kind, base, val, authHeader); err != nil {
 				return err
 			}
 			verified = append(verified, kind)
@@ -158,15 +160,15 @@ func (s *Server) handleSaveProviderKeys(w http.ResponseWriter, r *http.Request) 
 		return nil
 	}
 
-	if err := checkAndQueue("GEMINI_API_KEY", "gemini", cfg.GeminiBase, req.GeminiAPIKey); err != nil {
+	if err := checkAndQueue("GEMINI_API_KEY", "gemini", cfg.GeminiBase, cfg.GeminiAuth, req.GeminiAPIKey); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	if err := checkAndQueue("ANTHROPIC_API_KEY", "anthropic", cfg.AnthropicBase, req.AnthropicAPIKey); err != nil {
+	if err := checkAndQueue("ANTHROPIC_API_KEY", "anthropic", cfg.AnthropicBase, "", req.AnthropicAPIKey); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	if err := checkAndQueue("OPENAI_API_KEY", "openai", cfg.OpenAIBase, req.OpenAIAPIKey); err != nil {
+	if err := checkAndQueue("OPENAI_API_KEY", "openai", cfg.OpenAIBase, "", req.OpenAIAPIKey); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
@@ -194,6 +196,20 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	}
 	if rows == nil {
 		rows = []store.SessionIndexRow{}
+	}
+	writeJSON(w, http.StatusOK, rows)
+}
+
+func (s *Server) handleListExternalSessions(w http.ResponseWriter, r *http.Request) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	rows, err := discovery.DiscoverClaudeCode(home, nil)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
 	}
 	writeJSON(w, http.StatusOK, rows)
 }
@@ -480,16 +496,19 @@ func (s *Server) handleDeleteSchedule(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 }
 
-// --- Typed Go Client over api.sock ---
+// --- Typed Go Client over api.sock or remote HTTP(S) ---
 
 type Client struct {
 	sockPath string
+	base     string // "http://tawl.sock" for unix, else remote base URL
+	token    string
 	http     *http.Client
 }
 
 func NewClient(sockPath string) *Client {
 	return &Client{
 		sockPath: sockPath,
+		base:     "http://tawl.sock",
 		http: &http.Client{
 			Transport: &http.Transport{
 				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -501,6 +520,32 @@ func NewClient(sockPath string) *Client {
 	}
 }
 
+func NewRemoteClient(baseURL, token string) *Client {
+	return &Client{
+		base:  strings.TrimRight(baseURL, "/"),
+		token: token,
+		http:  &http.Client{},
+	}
+}
+
+func (c *Client) Target() string {
+	if c.sockPath != "" {
+		return "unix:" + c.sockPath
+	}
+	return c.base
+}
+
+func (c *Client) newRequest(ctx context.Context, method, path string, body io.Reader) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, method, c.base+path, body)
+	if err != nil {
+		return nil, err
+	}
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	return req, nil
+}
+
 func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, respOut any) error {
 	var body io.Reader
 	if reqBody != nil {
@@ -510,7 +555,7 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, r
 		}
 		body = bytes.NewReader(b)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, "http://tawl.sock"+path, body)
+	req, err := c.newRequest(ctx, method, path, body)
 	if err != nil {
 		return err
 	}
@@ -519,7 +564,7 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, r
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return fmt.Errorf("connect to api.sock (%s): %w (is `tawl serve` running?)", c.sockPath, err)
+		return fmt.Errorf("connect to %s: %w (is `tawl serve` running?)", c.Target(), err)
 	}
 	defer resp.Body.Close()
 
@@ -574,6 +619,12 @@ func (c *Client) ListSessions(ctx context.Context, includeArchived bool) ([]stor
 		q += "?archived=1"
 	}
 	err := c.doJSON(ctx, http.MethodGet, q, nil, &out)
+	return out, err
+}
+
+func (c *Client) ListExternalSessions(ctx context.Context) ([]discovery.ExternalSession, error) {
+	var out []discovery.ExternalSession
+	err := c.doJSON(ctx, http.MethodGet, "/v1/external-sessions", nil, &out)
 	return out, err
 }
 
@@ -658,7 +709,7 @@ func (c *Client) StreamEvents(ctx context.Context, sessionID string, onEvent fun
 }
 
 func (c *Client) StreamEventsReady(ctx context.Context, sessionID string, onReady func(), onEvent func(engine.Event)) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://tawl.sock/v1/sessions/%s/events", url.PathEscape(sessionID)), nil)
+	req, err := c.newRequest(ctx, http.MethodGet, fmt.Sprintf("/v1/sessions/%s/events", url.PathEscape(sessionID)), nil)
 	if err != nil {
 		return err
 	}

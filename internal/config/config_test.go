@@ -37,3 +37,54 @@ trusted_cidrs = ["192.168.1.0/24", "192.168.9.0/24"]
 		t.Fatalf("expected CompactTokens=120000, got %d", cfg.CompactTokens)
 	}
 }
+
+func TestRemoteServersAndTawlServerEnv(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "config.toml")
+	if err := os.WriteFile(p, []byte(`
+[[remote_servers]]
+name = "devbox"
+url = "https://devbox.example.ts.net:7070"
+token_env = "DEVBOX_TAWL_TOKEN"
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TAWL_SERVER", "https://other:7070")
+	t.Setenv("DEVBOX_TAWL_TOKEN", "abc")
+	cfg, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Server != "https://other:7070" {
+		t.Fatalf("Server=%q", cfg.Server)
+	}
+	if len(cfg.RemoteServers) != 1 || cfg.RemoteServers[0].Token() != "abc" {
+		t.Fatalf("RemoteServers=%+v", cfg.RemoteServers)
+	}
+}
+
+func TestGeminiAuthConfig(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "config.toml")
+	if err := os.WriteFile(p, []byte(`
+gemini_auth = "bearer"
+
+[[providers]]
+name = "gateway"
+kind = "gemini"
+base_url = "https://example.invalid/gemini/v1beta"
+auth = "bearer"
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.GeminiAuth != "bearer" {
+		t.Fatalf("GeminiAuth=%q want bearer", cfg.GeminiAuth)
+	}
+	if len(cfg.Providers) != 1 || cfg.Providers[0].Auth != "bearer" {
+		t.Fatalf("Providers=%+v", cfg.Providers)
+	}
+}

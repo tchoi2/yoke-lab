@@ -19,6 +19,7 @@ type ProviderConfig struct {
 	BaseURL   string `toml:"base_url" json:"base_url"`
 	APIKey    string `toml:"api_key" json:"-"`
 	APIKeyEnv string `toml:"api_key_env" json:"api_key_env,omitempty"`
+	Auth      string `toml:"auth" json:"auth,omitempty"` // optional for gemini: "" (x-goog-api-key) | "bearer"
 }
 
 type ModelConfig struct {
@@ -31,12 +32,31 @@ type ModelConfig struct {
 	DefaultEffort    string   `toml:"default_effort" json:"default_effort"`
 }
 
+type RemoteServer struct {
+	Name     string `toml:"name"`
+	URL      string `toml:"url"`
+	TokenEnv string `toml:"token_env"`
+}
+
+func (r RemoteServer) Token() string {
+	if r.TokenEnv != "" {
+		if v := os.Getenv(r.TokenEnv); v != "" {
+			return v
+		}
+	}
+	return os.Getenv("TAWL_AUTH_TOKEN")
+}
+
 // Config holds global daemon, session, provider, and admission-control settings.
 type Config struct {
 	// Paths & Transport
 	DataDir    string `toml:"data_dir"`
 	SocketPath string `toml:"socket_path"`
 	ListenAddr string `toml:"listen_addr"`
+
+	// Remote control plane
+	Server        string         `toml:"-"`
+	RemoteServers []RemoteServer `toml:"remote_servers"`
 
 	// Web Security
 	AuthToken    string   `toml:"auth_token"`
@@ -48,6 +68,7 @@ type Config struct {
 	Effort          string           `toml:"effort"`
 	GeminiAPIKey    string           `toml:"gemini_api_key"`
 	GeminiBase      string           `toml:"gemini_base_url"`
+	GeminiAuth      string           `toml:"gemini_auth"` // "" (x-goog-api-key) | "bearer"
 	OpenAIAPIKey    string           `toml:"openai_api_key"`
 	OpenAIBase      string           `toml:"openai_base_url"`
 	AnthropicAPIKey string           `toml:"anthropic_api_key"`
@@ -329,6 +350,9 @@ func Load(path string) (Config, error) {
 	}
 	if v := os.Getenv("TAWL_AUTH_TOKEN"); v != "" {
 		cfg.AuthToken = v
+	}
+	if v := os.Getenv("TAWL_SERVER"); v != "" {
+		cfg.Server = v
 	}
 	if v := os.Getenv("TAWL_DAILY_BUDGET_USD"); v != "" {
 		if f, err := strconv.ParseFloat(v, 64); err == nil {

@@ -13,10 +13,15 @@ import (
 )
 
 // VerifyAPIKey performs a fast 0-token GET /models check to confirm an API key is valid before saving.
-func VerifyAPIKey(ctx context.Context, kind, baseURL, apiKey string) error {
+// For kind "gemini", an optional authHeader ("bearer" vs default "") selects Authorization: Bearer vs x-goog-api-key.
+func VerifyAPIKey(ctx context.Context, kind, baseURL, apiKey string, authHeader ...string) error {
 	apiKey = strings.TrimSpace(apiKey)
 	if apiKey == "" || apiKey == "__CLEAR__" {
 		return nil
+	}
+	authMode := ""
+	if len(authHeader) > 0 {
+		authMode = authHeader[0]
 	}
 	vCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -33,7 +38,7 @@ func VerifyAPIKey(ctx context.Context, kind, baseURL, apiKey string) error {
 		urlStr = strings.TrimRight(baseURL, "/") + "/models?pageSize=1"
 		req, err = http.NewRequestWithContext(vCtx, http.MethodGet, urlStr, nil)
 		if err == nil {
-			req.Header.Set("x-goog-api-key", apiKey)
+			setGeminiAuthHeader(req.Header, apiKey, authMode)
 		}
 	case "anthropic":
 		if baseURL == "" {
@@ -90,7 +95,7 @@ type RouterProvider struct {
 func NewRouter(cfg config.Config) *RouterProvider {
 	r := &RouterProvider{
 		initCfg: cfg,
-		gemini:  NewGeminiProvider(cfg.GeminiAPIKey, cfg.GeminiBase),
+		gemini:  NewGeminiProvider(cfg.GeminiAPIKey, cfg.GeminiBase, cfg.GeminiAuth),
 		local: NewOpenAIProvider("local", cfg.LocalBase, func() string {
 			if c, err := config.Load(""); err == nil && c.LocalAPIKey != "" {
 				return c.LocalAPIKey
@@ -129,7 +134,7 @@ func NewRouter(cfg config.Config) *RouterProvider {
 		}
 		switch strings.ToLower(pc.Kind) {
 		case "gemini":
-			r.custom[name] = NewGeminiProvider(pc.APIKey, pc.BaseURL)
+			r.custom[name] = NewGeminiProvider(pc.APIKey, pc.BaseURL, pc.Auth)
 		case "anthropic":
 			r.custom[name] = NewAnthropicProvider(pc.BaseURL, keyFn)
 		default:

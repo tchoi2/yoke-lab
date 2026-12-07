@@ -6,10 +6,13 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -20,6 +23,7 @@ import (
 	"github.com/tchoi2/tawl/internal/config"
 	"github.com/tchoi2/tawl/internal/engine"
 	"github.com/tchoi2/tawl/internal/install"
+	"github.com/tchoi2/tawl/internal/jumpfeed"
 	"github.com/tchoi2/tawl/internal/provider"
 	"github.com/tchoi2/tawl/internal/sessionmanager"
 	"github.com/tchoi2/tawl/internal/store"
@@ -40,7 +44,46 @@ func main() {
 	}
 }
 
+// extractGlobalFlags strips --server from args (anywhere) and returns it.
+func extractGlobalFlags(args []string) (string, []string) {
+	var server string
+	rest := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--server" && i+1 < len(args):
+			server = args[i+1]
+			i++
+		case strings.HasPrefix(a, "--server="):
+			server = strings.TrimPrefix(a, "--server=")
+		default:
+			rest = append(rest, a)
+		}
+	}
+	return server, rest
+}
+
+func newClient(ctx context.Context, cfg config.Config) (*api.Client, error) {
+	if cfg.Server != "" {
+		return api.NewRemoteClient(cfg.Server, cfg.AuthToken), nil
+	}
+	if _, err := install.EnsureDaemonRunning(ctx, cfg); err != nil {
+		return nil, err
+	}
+	return api.NewClient(cfg.SocketPath), nil
+}
+
 func run(args []string) error {
+	server, args := extractGlobalFlags(args)
+	if len(args) > 0 && server != "" {
+		switch args[0] {
+		case "serve", "service-run", "acp", "install", "uninstall", "setup", "keys", "auth":
+			return fmt.Errorf("--server is not supported for %s", args[0])
+		}
+	}
+	if server != "" {
+		_ = os.Setenv("TAWL_SERVER", server)
+	}
 	if len(args) > 0 {
 		switch args[0] {
 		case "serve", "service-run":
@@ -154,10 +197,10 @@ func cmdBots(verb string, args []string) error {
 		return err
 	}
 	ctx := context.Background()
-	if _, err := install.EnsureDaemonRunning(ctx, cfg); err != nil {
+	cli, err := newClient(ctx, cfg)
+	if err != nil {
 		return err
 	}
-	cli := api.NewClient(cfg.SocketPath)
 
 	if verb == "templates" || len(args) == 0 || args[0] == "templates" || args[0] == "list" || args[0] == "ls" {
 		tmpls, err := cli.ListTemplates(ctx)
@@ -230,6 +273,7 @@ func cmdWeb(args []string) error {
 func cmdDirectOrREPL(args []string) error {
 	fs := flag.NewFlagSet("tawl", flag.ContinueOnError)
 	cfgPath := fs.String("config", "", "Path to config.toml")
+	_ = fs.String("server", "", "Remote tawl server base URL (or set TAWL_SERVER)")
 	sessID := fs.String("session", "", "Session ID (attaches or creates session synced with Web UI)")
 	promptStr := fs.String("prompt", "", "Run one-shot non-interactive turn and exit")
 	outSchemaPath := fs.String("output-schema", "", "JSON schema file for structured batch output")
@@ -281,6 +325,19 @@ func cmdDirectOrREPL(args []string) error {
 	// 2. Opens the live Daemon-Synced TUI sharing 100% of sessions with the Web UI!
 	if !*standaloneFlag && *promptStr == "" {
 		ctx := context.Background()
+		if cfg.Server != "" {
+			cli, cerr := newClient(ctx, cfg)
+			if cerr != nil {
+				return cerr
+			}
+			return tui.RunSyncedTUI(ctx, cli, tui.SyncedTUIOptions{
+				SessionID: *sessID,
+				Cwd:       cwd,
+				Model:     cfg.Model,
+				ModeLabel: "remote",
+				WebURLs:   []string{cfg.Server},
+			})
+		}
 		boot, berr := install.EnsureDaemonRunning(ctx, cfg)
 		if berr != nil {
 			return berr
@@ -300,10 +357,10 @@ func cmdDirectOrREPL(args []string) error {
 	if !*standaloneFlag && *sessID != "" && *outSchemaPath == "" {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
-		if _, berr := install.EnsureDaemonRunning(ctx, cfg); berr != nil {
+		cli, berr := newClient(ctx, cfg)
+		if berr != nil {
 			return berr
 		}
-		cli := api.NewClient(cfg.SocketPath)
 		if _, ierr := cli.InspectSession(ctx, *sessID, 1); ierr != nil {
 			if _, cerr := cli.CreateSession(ctx, sessionmanager.CreateSessionReq{
 				ID:     *sessID,
@@ -517,6 +574,10 @@ func cmdServe(args []string) error {
 	}
 	defer webSrv.Close()
 
+	if w := web.ListenWarning(cfg); w != "" {
+		fmt.Fprintln(os.Stderr, w)
+	}
+
 	fmt.Printf("⚡ TAWL server listening:\n  Web UI   : http://%s\n  API Sock : %s\n  Data Dir : %s\n", cfg.ListenAddr, cfg.SocketPath, cfg.DataDir)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -583,29 +644,72 @@ func cmdUninstall(args []string) error {
 	return nil
 }
 
+func hostLabel(serverURL string) string {
+	if serverURL != "" {
+		if u, err := url.Parse(serverURL); err == nil && u.Hostname() != "" {
+			return u.Hostname()
+		}
+		return serverURL
+	}
+	host, _ := os.Hostname()
+	return host
+}
+
 func cmdSessions(args []string) error {
 	cfg, err := config.Load("")
 	if err != nil {
 		return err
 	}
 	ctx := context.Background()
-	if _, err := install.EnsureDaemonRunning(ctx, cfg); err != nil {
+	cli, err := newClient(ctx, cfg)
+	if err != nil {
 		return err
 	}
-	cli := api.NewClient(cfg.SocketPath)
 
 	if len(args) == 0 || args[0] == "list" || args[0] == "ls" {
 		fs := flag.NewFlagSet("sessions list", flag.ContinueOnError)
 		all := fs.Bool("all", false, "Include archived sessions")
-		asJSON := fs.Bool("json", false, "Output JSON")
+		asJSON := fs.Bool("json", false, "Output JSON (alias for --format json)")
+		format := fs.String("format", "table", "Output format: table|json|jump")
+		allHosts := fs.Bool("all-hosts", false, "With --format jump: also query every [[remote_servers]] entry")
 		if len(args) > 0 {
-			_ = fs.Parse(args[1:])
+			if err := fs.Parse(args[1:]); err != nil {
+				return err
+			}
+		}
+		outFmt := *format
+		if *asJSON {
+			outFmt = "json"
+		}
+		if outFmt == "jump" {
+			host := hostLabel(cfg.Server)
+			srcs := []jumpfeed.Source{{Host: host, Client: cli}}
+			if *allHosts {
+				for _, rs := range cfg.RemoteServers {
+					name := rs.Name
+					if name == "" {
+						name = hostLabel(rs.URL)
+					}
+					srcs = append(srcs, jumpfeed.Source{Host: name, Client: api.NewRemoteClient(rs.URL, rs.Token())})
+				}
+			}
+			lines, errs := jumpfeed.Collect(ctx, srcs, 3*time.Second)
+			for _, l := range lines {
+				fmt.Println(l.String())
+			}
+			for h, e := range errs {
+				fmt.Fprintf(os.Stderr, "tawl: %s: %v\n", h, e)
+			}
+			return nil
+		}
+		if outFmt != "table" && outFmt != "json" {
+			return fmt.Errorf("unknown format %q (expected table|json|jump)", outFmt)
 		}
 		rows, err := cli.ListSessions(ctx, *all)
 		if err != nil {
 			return err
 		}
-		if *asJSON {
+		if outFmt == "json" {
 			b, _ := json.MarshalIndent(rows, "", "  ")
 			fmt.Println(string(b))
 			return nil
@@ -781,24 +885,7 @@ func cmdSessions(args []string) error {
 			fmt.Println(string(b))
 			return nil
 		}
-		fmt.Printf("Session: %s (%s) | kind=%s | state=%s (settled=%v) | pinned=%v | unread=%v\nModel: %s (%s) | CWD: %s\nUsage: runs=%d | in=%d | out=%d | cache_read=%d | cost=$%.4f\nLimits: depth=%d | agents=%d | leaf=%d | max_rounds=%d | timeout=%ds | max_output=%d\nCompaction: mode=%s | tokens=%d | pct=%d%% -> Effective: %dk (out of %dk window)\n",
-			res.Session.ID, res.Session.Title, res.Session.Kind, res.Derived.UIState, res.Derived.IsSettled, res.Session.Pinned, res.Session.Unread,
-			res.Config.Model, res.Config.Effort, res.Session.Cwd,
-			res.Usage.TotalRuns, res.Usage.InputTokens, res.Usage.OutputTokens, res.Usage.CachedTokens, res.Usage.TotalCostUSD,
-			res.Config.MaxDepth, res.Config.MaxAgents, res.Config.MaxLeafTools, res.Config.MaxToolRounds, res.Config.ProviderTimeoutSec, res.Config.MaxOutputTokens,
-			res.Config.CompactMode, res.Config.CompactTokens, res.Config.CompactPercent, res.EffectiveCompact/1000, (res.ContextWindow+500)/1000)
-		for _, m := range res.Messages {
-			fmt.Printf("\n[%s @ %s]\n", strings.ToUpper(m.Role), m.CreatedAt)
-			for _, p := range m.Parts {
-				if p.FunctionCall != nil {
-					fmt.Printf("  -> %s(%s)\n", p.FunctionCall.Name, string(p.FunctionCall.Args))
-				} else if p.FunctionResponse != nil {
-					fmt.Printf("  <- %s: %v\n", p.FunctionResponse.Name, p.FunctionResponse.Response["output"])
-				} else if !p.Thought && p.Text != "" {
-					fmt.Println(p.Text)
-				}
-			}
-		}
+		writeInspectText(os.Stdout, res)
 		return nil
 
 	case "resume":
@@ -830,6 +917,38 @@ func cmdSessions(args []string) error {
 
 	default:
 		return fmt.Errorf("unknown sessions subcommand %q", args[0])
+	}
+}
+
+func writeInspectText(w io.Writer, res api.InspectResponse) {
+	fmt.Fprintf(w, "Session: %s (%s) | kind=%s | state=%s (settled=%v) | pinned=%v | unread=%v\nModel: %s (%s) | CWD: %s\nUsage: runs=%d | in=%d | out=%d | cache_read=%d | cost=$%.4f\nLimits: depth=%d | agents=%d | leaf=%d | max_rounds=%d | timeout=%ds | max_output=%d\nCompaction: mode=%s | tokens=%d | pct=%d%% -> Effective: %dk (out of %dk window)\n",
+		res.Session.ID, res.Session.Title, res.Session.Kind, res.Derived.UIState, res.Derived.IsSettled, res.Session.Pinned, res.Session.Unread,
+		res.Config.Model, res.Config.Effort, res.Session.Cwd,
+		res.Usage.TotalRuns, res.Usage.InputTokens, res.Usage.OutputTokens, res.Usage.CachedTokens, res.Usage.TotalCostUSD,
+		res.Config.MaxDepth, res.Config.MaxAgents, res.Config.MaxLeafTools, res.Config.MaxToolRounds, res.Config.ProviderTimeoutSec, res.Config.MaxOutputTokens,
+		res.Config.CompactMode, res.Config.CompactTokens, res.Config.CompactPercent, res.EffectiveCompact/1000, (res.ContextWindow+500)/1000)
+	if len(res.FailedRuns) > 0 {
+		ids := make([]string, 0, len(res.FailedRuns))
+		for id := range res.FailedRuns {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		fmt.Fprintln(w, "Failed runs:")
+		for _, id := range ids {
+			fmt.Fprintf(w, "  %s: %s\n", id, res.FailedRuns[id])
+		}
+	}
+	for _, m := range res.Messages {
+		fmt.Fprintf(w, "\n[%s @ %s]\n", strings.ToUpper(m.Role), m.CreatedAt)
+		for _, p := range m.Parts {
+			if p.FunctionCall != nil {
+				fmt.Fprintf(w, "  -> %s(%s)\n", p.FunctionCall.Name, string(p.FunctionCall.Args))
+			} else if p.FunctionResponse != nil {
+				fmt.Fprintf(w, "  <- %s: %v\n", p.FunctionResponse.Name, p.FunctionResponse.Response["output"])
+			} else if !p.Thought && p.Text != "" {
+				fmt.Fprintln(w, p.Text)
+			}
+		}
 	}
 }
 

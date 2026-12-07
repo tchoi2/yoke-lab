@@ -301,3 +301,96 @@ func TestOpenAIResponsesAPIAstraStream(t *testing.T) {
 		t.Fatalf("unexpected usage/cost: %+v", res)
 	}
 }
+
+func TestGeminiAuthHeaderModes(t *testing.T) {
+	cases := []struct {
+		name      string
+		authMode  string
+		wantAuthz string
+		wantGoog  string
+	}{
+		{
+			name:      "default x-goog-api-key",
+			authMode:  "",
+			wantAuthz: "",
+			wantGoog:  "k-secret",
+		},
+		{
+			name:      "bearer mode",
+			authMode:  "bearer",
+			wantAuthz: "Bearer k-secret",
+			wantGoog:  "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var streamAuthz, streamGoog string
+			var verifyAuthz, verifyGoog string
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet {
+					verifyAuthz = r.Header.Get("Authorization")
+					verifyGoog = r.Header.Get("x-goog-api-key")
+					w.Header().Set("Content-Type", "application/json")
+					fmt.Fprintln(w, `{"models":[]}`)
+					return
+				}
+				streamAuthz = r.Header.Get("Authorization")
+				streamGoog = r.Header.Get("x-goog-api-key")
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprintln(w, `data: {"candidates":[{"content":{"role":"model","parts":[{"text":"pong"}]}}]}`)
+				fmt.Fprintln(w)
+			}))
+			defer srv.Close()
+
+			// 1. Streaming via Router (top-level gemini_auth)
+			cfg := config.Default()
+			cfg.GeminiAPIKey = "k-secret"
+			cfg.GeminiBase = srv.URL
+			cfg.GeminiAuth = tc.authMode
+			rtr := NewRouter(cfg)
+			if _, err := rtr.GenerateStream(context.Background(), GenerateRequest{
+				Model:    "gemini-4-neon",
+				Messages: []store.Message{{Role: "user", Parts: []store.MessagePart{{Text: "ping"}}}},
+			}, StreamCallbacks{}); err != nil {
+				t.Fatalf("GenerateStream failed: %v", err)
+			}
+			if streamAuthz != tc.wantAuthz || streamGoog != tc.wantGoog {
+				t.Fatalf("stream headers: Authorization=%q (want %q), x-goog-api-key=%q (want %q)",
+					streamAuthz, tc.wantAuthz, streamGoog, tc.wantGoog)
+			}
+
+			// 2. Streaming via custom [[providers]] kind=gemini
+			streamAuthz, streamGoog = "", ""
+			cfgCustom := config.Default()
+			cfgCustom.Providers = []config.ProviderConfig{{
+				Name:    "gateway-gemini",
+				Kind:    "gemini",
+				BaseURL: srv.URL,
+				APIKey:  "k-secret",
+				Auth:    tc.authMode,
+			}}
+			rtrCustom := NewRouter(cfgCustom)
+			if _, err := rtrCustom.GenerateStream(context.Background(), GenerateRequest{
+				Model:    "gateway-gemini/gemini-4-neon",
+				Messages: []store.Message{{Role: "user", Parts: []store.MessagePart{{Text: "ping"}}}},
+			}, StreamCallbacks{}); err != nil {
+				t.Fatalf("custom provider GenerateStream failed: %v", err)
+			}
+			if streamAuthz != tc.wantAuthz || streamGoog != tc.wantGoog {
+				t.Fatalf("custom stream headers: Authorization=%q (want %q), x-goog-api-key=%q (want %q)",
+					streamAuthz, tc.wantAuthz, streamGoog, tc.wantGoog)
+			}
+
+			// 3. VerifyAPIKey
+			if err := VerifyAPIKey(context.Background(), "gemini", srv.URL, "k-secret", tc.authMode); err != nil {
+				t.Fatalf("VerifyAPIKey failed: %v", err)
+			}
+			if verifyAuthz != tc.wantAuthz || verifyGoog != tc.wantGoog {
+				t.Fatalf("verify headers: Authorization=%q (want %q), x-goog-api-key=%q (want %q)",
+					verifyAuthz, tc.wantAuthz, verifyGoog, tc.wantGoog)
+			}
+		})
+	}
+}
