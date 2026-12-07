@@ -17,6 +17,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/tchoi2/tawl/internal/config"
+	"github.com/tchoi2/tawl/internal/discovery"
 	"github.com/tchoi2/tawl/internal/engine"
 	"github.com/tchoi2/tawl/internal/provider"
 	"github.com/tchoi2/tawl/internal/sessionmanager"
@@ -45,6 +46,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/providers", s.handleProviders)
 	mux.HandleFunc("POST /v1/providers/keys", s.handleSaveProviderKeys)
 	mux.HandleFunc("GET /v1/sessions", s.handleListSessions)
+	mux.HandleFunc("GET /v1/external-sessions", s.handleListExternalSessions)
 	mux.HandleFunc("POST /v1/sessions", s.handleCreateSession)
 	mux.HandleFunc("GET /v1/sessions/{id}", s.handleInspectSession)
 	mux.HandleFunc("PATCH /v1/sessions/{id}", s.handlePatchSessionMeta)
@@ -194,6 +196,20 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	}
 	if rows == nil {
 		rows = []store.SessionIndexRow{}
+	}
+	writeJSON(w, http.StatusOK, rows)
+}
+
+func (s *Server) handleListExternalSessions(w http.ResponseWriter, r *http.Request) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	rows, err := discovery.DiscoverClaudeCode(home, nil)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
 	}
 	writeJSON(w, http.StatusOK, rows)
 }
@@ -603,6 +619,12 @@ func (c *Client) ListSessions(ctx context.Context, includeArchived bool) ([]stor
 		q += "?archived=1"
 	}
 	err := c.doJSON(ctx, http.MethodGet, q, nil, &out)
+	return out, err
+}
+
+func (c *Client) ListExternalSessions(ctx context.Context) ([]discovery.ExternalSession, error) {
+	var out []discovery.ExternalSession
+	err := c.doJSON(ctx, http.MethodGet, "/v1/external-sessions", nil, &out)
 	return out, err
 }
 
