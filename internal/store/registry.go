@@ -427,10 +427,13 @@ func (d *DaemonStore) SyncSessionCreated(row SessionIndexRow, foundingTask *Task
 		) VALUES (?, ?, ?, ?, ?, ?, 'tawl', ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			name = excluded.name,
+			charter = CASE WHEN excluded.charter <> '' THEN excluded.charter ELSE agents.charter END,
 			founding_task_id = CASE WHEN excluded.founding_task_id <> '' THEN excluded.founding_task_id ELSE agents.founding_task_id END,
+			active_session_id = excluded.active_session_id,
 			state = excluded.state,
 			total_cost_usd = excluded.total_cost_usd,
-			updated_at = excluded.updated_at`,
+			updated_at = excluded.updated_at,
+			retired_at = CASE WHEN excluded.state = 'retired' THEN CASE WHEN agents.retired_at <> '' THEN agents.retired_at ELSE excluded.updated_at END ELSE '' END`,
 		row.ID, row.Title, string(row.Kind), row.Title, foundingID, row.ID, string(state), row.TotalCostUSD, row.CreatedAt, row.UpdatedAt,
 	); err != nil {
 		return err
@@ -466,9 +469,10 @@ func (d *DaemonStore) SyncSessionState(row SessionIndexRow) error {
 	state := mapSessionStateToAgentState(row.Archived, row.ActiveStatus)
 	_, err := d.db.Exec(`
 		UPDATE agents
-		SET name = ?, state = ?, total_cost_usd = ?, updated_at = ?
+		SET name = ?, state = ?, total_cost_usd = ?, updated_at = ?,
+		    retired_at = CASE WHEN ? = 'retired' THEN CASE WHEN retired_at <> '' THEN retired_at ELSE ? END ELSE '' END
 		WHERE id = ?`,
-		row.Title, string(state), row.TotalCostUSD, now, row.ID,
+		row.Title, string(state), row.TotalCostUSD, now, string(state), now, row.ID,
 	)
 	return err
 }

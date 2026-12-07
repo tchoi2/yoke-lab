@@ -416,3 +416,61 @@ func TestRegistryErrorPropagation(t *testing.T) {
 		t.Fatal("ensureParentEdgesTx swallowed tx query error and returned nil")
 	}
 }
+
+func TestSyncSessionStateRetiredAtAndSyncCreatedConflictRefresh(t *testing.T) {
+	ds, err := OpenDaemonStore(filepath.Join(t.TempDir(), "daemon.db"))
+	if err != nil {
+		t.Fatalf("OpenDaemonStore: %v", err)
+	}
+	defer ds.Close()
+
+	// Seed an existing agent row with blank active_session_id and old charter.
+	if _, err := ds.db.Exec(`
+		INSERT INTO agents (id, name, kind, charter, active_session_id, harness, state, created_at, updated_at)
+		VALUES ('agt-sync-1', 'Old', 'standard', 'Old Charter', '', 'tawl', 'idle', '2026-12-07T00:00:00Z', '2026-12-07T00:00:00Z')`); err != nil {
+		t.Fatalf("seed agent: %v", err)
+	}
+
+	// Conflict path in SyncSessionCreated must refresh active_session_id and charter.
+	if err := ds.SyncSessionCreated(SessionIndexRow{
+		SessionMeta: SessionMeta{ID: "agt-sync-1", Title: "Updated Charter", Kind: KindStandard, Cwd: "/tmp/s"},
+	}, nil); err != nil {
+		t.Fatalf("SyncSessionCreated: %v", err)
+	}
+	a, err := ds.GetAgent("agt-sync-1")
+	if err != nil {
+		t.Fatalf("GetAgent: %v", err)
+	}
+	if a.ActiveSessionID != "agt-sync-1" || a.Charter != "Updated Charter" {
+		t.Fatalf("conflict path did not refresh active_session_id/charter: %+v", a)
+	}
+
+	// SyncSessionState with Archived=true must set retired_at.
+	if err := ds.SyncSessionState(SessionIndexRow{
+		SessionMeta: SessionMeta{ID: "agt-sync-1", Title: "Updated Charter", Kind: KindStandard, Cwd: "/tmp/s", Archived: true},
+	}); err != nil {
+		t.Fatalf("SyncSessionState(archived=true): %v", err)
+	}
+	a, err = ds.GetAgent("agt-sync-1")
+	if err != nil {
+		t.Fatalf("GetAgent after retire: %v", err)
+	}
+	if a.State != AgentStateRetired || a.RetiredAt == "" {
+		t.Fatalf("expected retired state with non-empty retired_at, got %+v", a)
+	}
+
+	// SyncSessionState with Archived=false must clear retired_at.
+	if err := ds.SyncSessionState(SessionIndexRow{
+		SessionMeta:  SessionMeta{ID: "agt-sync-1", Title: "Updated Charter", Kind: KindStandard, Cwd: "/tmp/s", Archived: false},
+		ActiveStatus: "idle",
+	}); err != nil {
+		t.Fatalf("SyncSessionState(archived=false): %v", err)
+	}
+	a, err = ds.GetAgent("agt-sync-1")
+	if err != nil {
+		t.Fatalf("GetAgent after unarchive: %v", err)
+	}
+	if a.State != AgentStateIdle || a.RetiredAt != "" {
+		t.Fatalf("expected idle state with empty retired_at, got %+v", a)
+	}
+}
