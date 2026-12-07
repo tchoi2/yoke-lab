@@ -3,6 +3,7 @@ package sessionmanager
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -21,6 +22,7 @@ import (
 	"github.com/tchoi2/tawl/internal/provider"
 	"github.com/tchoi2/tawl/internal/store"
 	"github.com/tchoi2/tawl/internal/templates"
+	"github.com/tchoi2/tawl/internal/tracker"
 )
 
 const MaxNoticeBytes = 2048
@@ -171,6 +173,7 @@ type Manager struct {
 	cfg      config.Config
 	daemon   store.Store
 	prov     provider.Provider
+	tracker  tracker.TrackerLink
 	holderID string
 
 	modelSem    chan struct{}
@@ -195,6 +198,7 @@ func New(cfg config.Config, daemon store.Store, prov provider.Provider) (*Manage
 		cfg:         cfg,
 		daemon:      daemon,
 		prov:        prov,
+		tracker:     tracker.Noop{},
 		holderID:    "mgr_" + uuid.NewString(),
 		modelSem:    make(chan struct{}, cfg.ModelLimit),
 		apiShareSem: make(chan struct{}, cfg.APIModelShare),
@@ -335,6 +339,7 @@ func (m *Manager) syncActorIndex(act *sessionActor) store.SessionIndexRow {
 		TotalCostUSD:  usage.TotalCostUSD,
 	}
 	_ = m.daemon.UpsertSessionIndex(row)
+	_ = m.daemon.SyncSessionState(row)
 	return row
 }
 
@@ -527,6 +532,17 @@ func (m *Manager) runActorLoop(act *sessionActor) {
 				row := m.syncActorIndex(act)
 				row.ActiveStatus = "running"
 				_ = m.daemon.UpsertSessionIndex(row)
+				_ = m.daemon.SyncSessionState(row)
+
+				var activeFoundingTask *store.Task
+				if agt, aerr := m.daemon.GetAgent(act.meta.ID); aerr == nil && agt.FoundingTaskID != "" {
+					if ft, terr := m.daemon.GetTask(agt.FoundingTaskID); terr == nil && (ft.Status == store.TaskStatusQueued || ft.Status == store.TaskStatusRunning) {
+						ft.Status = store.TaskStatusRunning
+						ft.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+						_ = m.daemon.UpsertTask(ft)
+						activeFoundingTask = &ft
+					}
+				}
 
 				outcome, err := act.eng.RunRootTurn(runCtx, engine.TurnParams{})
 				cancelRun()
@@ -539,6 +555,50 @@ func (m *Manager) runActorLoop(act *sessionActor) {
 				act.mu.Unlock()
 
 				m.syncActorIndex(act)
+
+				if activeFoundingTask != nil {
+					completedAt := time.Now().UTC().Format(time.RFC3339Nano)
+					evType := "task.completed"
+					activeFoundingTask.Status = store.TaskStatusCompleted
+					activeFoundingTask.Outcome = "completed"
+					activeFoundingTask.Report = FormatBoundedNotice("", act.meta.ID, outcome.FinalText)
+					if err != nil {
+						evType = "task.failed"
+						activeFoundingTask.Status = store.TaskStatusFailed
+						activeFoundingTask.Outcome = "failed"
+						activeFoundingTask.Report = FormatBoundedNotice("", act.meta.ID, fmt.Sprintf("Error: %v\n%s", err, outcome.FinalText))
+					}
+					activeFoundingTask.UpdatedAt = completedAt
+					activeFoundingTask.CompletedAt = completedAt
+
+					donePayload, _ := json.Marshal(map[string]any{
+						"run_id":        outcome.RunID,
+						"outcome":       activeFoundingTask.Outcome,
+						"input_tokens":  outcome.InputTokens,
+						"cached_tokens": outcome.CachedTokens,
+						"output_tokens": outcome.OutputTokens,
+						"cost_usd":      outcome.CostUSD,
+					})
+					_, _ = act.store.AppendTrajectoryEvent(store.TrajectoryEvent{
+						Layer:       store.LayerLifecycle,
+						Type:        evType,
+						AgentID:     act.meta.ID,
+						TaskID:      activeFoundingTask.ID,
+						SessionID:   act.meta.ID,
+						Harness:     "tawl",
+						Trusted:     true,
+						PayloadJSON: string(donePayload),
+					})
+					_ = m.emitTrackerEvent(tracker.DomainEvent{
+						Type:      evType,
+						AgentID:   act.meta.ID,
+						TaskID:    activeFoundingTask.ID,
+						SessionID: act.meta.ID,
+						Outcome:   activeFoundingTask.Outcome,
+						Report:    activeFoundingTask.Report,
+					})
+					_ = m.daemon.UpsertTask(*activeFoundingTask)
+				}
 
 				if outcome.InputTokens > 0 || outcome.OutputTokens > 0 {
 					_ = m.daemon.RecordUsage(store.UsageRecord{
@@ -829,6 +889,53 @@ func (m *Manager) CreateSession(req CreateSessionReq, fromAgentAPI bool) (store.
 
 	act := m.registerActor(meta, st)
 
+	var foundingTask *store.Task
+	if meta.Kind == store.KindWorker {
+		brief := strings.TrimSpace(req.InitialPrompt)
+		if brief == "" {
+			brief = meta.Title
+		}
+		foundingTask = &store.Task{
+			ID:          "tsk_" + strings.ReplaceAll(uuid.NewString()[:8], "-", ""),
+			AgentID:     meta.ID,
+			SessionID:   meta.ID,
+			RequesterID: meta.ParentSessionID,
+			Prompt:      brief,
+			Status:      store.TaskStatusQueued,
+		}
+	}
+
+	initRow := m.syncActorIndex(act)
+	_ = m.daemon.SyncSessionCreated(initRow, foundingTask)
+
+	foundingTaskID := ""
+	if foundingTask != nil {
+		foundingTaskID = foundingTask.ID
+	}
+	spawnPayload, _ := json.Marshal(map[string]any{
+		"kind":              string(meta.Kind),
+		"parent_session_id": meta.ParentSessionID,
+		"founding_task_id":  foundingTaskID,
+		"cwd":               meta.Cwd,
+		"worktree_branch":   meta.WorktreeBranch,
+	})
+	_, _ = st.AppendTrajectoryEvent(store.TrajectoryEvent{
+		Layer:       store.LayerLifecycle,
+		Type:        "agent.spawned",
+		AgentID:     meta.ID,
+		TaskID:      foundingTaskID,
+		SessionID:   meta.ID,
+		Harness:     "tawl",
+		Trusted:     true,
+		PayloadJSON: string(spawnPayload),
+	})
+	_ = m.emitTrackerEvent(tracker.DomainEvent{
+		Type:      "agent.spawned",
+		AgentID:   meta.ID,
+		TaskID:    foundingTaskID,
+		SessionID: meta.ID,
+	})
+
 	for _, ds := range defaultSchedules {
 		_ = m.daemon.AddSchedule(store.Schedule{
 			ID:          "sch_" + strings.ReplaceAll(uuid.NewString()[:8], "-", ""),
@@ -1098,7 +1205,7 @@ func (m *Manager) ArchiveSession(sessionID string) error {
 	act, err := m.ensureActor(sessionID)
 	if err != nil {
 		if errors.Is(err, ErrSessionArchived) {
-			return m.daemon.SetSessionArchived(sessionID, true)
+			return m.daemon.SyncSessionArchived(sessionID)
 		}
 		return err
 	}
@@ -1134,7 +1241,7 @@ func (m *Manager) ArchiveSession(sessionID string) error {
 	}
 	_ = act.store.ReleaseLease(m.holderID)
 	_ = act.store.Close()
-	return m.daemon.SetSessionArchived(sessionID, true)
+	return m.daemon.SyncSessionArchived(sessionID)
 }
 
 func pruneCleanWorktree(wtPath string) {
@@ -1621,4 +1728,63 @@ func (m *Manager) evalSchedulesOnce(now time.Time) {
 		}
 		m.TriggerScheduleNow(sc)
 	}
+}
+
+func (m *Manager) SetTracker(t tracker.TrackerLink) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if t == nil {
+		m.tracker = tracker.Noop{}
+		return
+	}
+	m.tracker = t
+}
+
+func (m *Manager) emitTrackerEvent(ev tracker.DomainEvent) error {
+	m.mu.Lock()
+	tr := m.tracker
+	m.mu.Unlock()
+	if tr == nil {
+		return nil
+	}
+	if detail, err := m.daemon.GetAgentDetail(ev.AgentID); err == nil {
+		ev.ExternalLinks = detail.ExternalLinks
+	}
+	return tr.OnEvent(m.ctx, ev)
+}
+
+func (m *Manager) ListAgents(f store.AgentFilter) ([]store.Agent, error) {
+	return m.daemon.ListAgents(f)
+}
+
+func (m *Manager) GetAgentDetail(id string) (store.AgentDetail, error) {
+	return m.daemon.GetAgentDetail(id)
+}
+
+func (m *Manager) GetAgentTree(rootID string, depth int) (*store.AgentTreeNode, error) {
+	return m.daemon.GetAgentTree(rootID, depth)
+}
+
+func (m *Manager) ListTasks(f store.TaskFilter) ([]store.Task, error) {
+	return m.daemon.ListTasks(f)
+}
+
+func (m *Manager) ResolveRef(ref string) (store.ResolvedRef, error) {
+	return m.daemon.ResolveRef(ref)
+}
+
+func (m *Manager) AddAgentTag(agentID, tagName, contextMD string) error {
+	return m.daemon.AddAgentTag(agentID, tagName, contextMD)
+}
+
+func (m *Manager) RemoveAgentTag(agentID, tagName string) error {
+	return m.daemon.RemoveAgentTag(agentID, tagName)
+}
+
+func (m *Manager) AddExternalLink(l store.ExternalLink) (store.ExternalLink, error) {
+	return m.daemon.AddExternalLink(l)
+}
+
+func (m *Manager) RemoveExternalLink(linkID string) error {
+	return m.daemon.RemoveExternalLink(linkID)
 }
