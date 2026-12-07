@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -199,5 +200,51 @@ func TestAPISocketAndWebSecurityGuards(t *testing.T) {
 	)
 	if hasErr || sum != "1 worker · 1 command · 2 reads · 2 thoughts" || len(spawned) != 1 || spawned[0] != "pulse-worker-1" {
 		t.Fatalf("unexpected condensed turn summary: sum=%q err=%v spawned=%v", sum, hasErr, spawned)
+	}
+}
+
+func TestAuthRequiredForNonLoopback(t *testing.T) {
+	cfg := config.Default()
+	cfg.AuthToken = "s3cret"
+	s := &Server{cfg: cfg}
+
+	cases := []struct {
+		addr string
+		want bool
+	}{
+		{"127.0.0.1:5555", true},
+		{"[::1]:5555", true},
+		{"10.1.2.3:5555", false},   // private LAN: no longer implicitly trusted
+		{"100.101.1.2:5555", false}, // Tailscale CGNAT: no longer implicitly trusted
+		{"8.8.8.8:5555", false},
+	}
+	for _, c := range cases {
+		if got := s.isTrustedIP(c.addr); got != c.want {
+			t.Errorf("isTrustedIP(%s)=%v want %v", c.addr, got, c.want)
+		}
+	}
+
+	_, n, _ := net.ParseCIDR("100.64.0.0/10")
+	s.cidrs = []*net.IPNet{n}
+	if !s.isTrustedIP("100.101.1.2:5555") {
+		t.Errorf("explicit trusted_cidrs must still be honoured")
+	}
+}
+
+func TestListenWarning(t *testing.T) {
+	cfg := config.Default()
+	cfg.ListenAddr = "0.0.0.0:7070"
+	cfg.AuthToken = ""
+	if ListenWarning(cfg) == "" {
+		t.Fatal("expected warning for 0.0.0.0 without token")
+	}
+	cfg.AuthToken = "x"
+	if ListenWarning(cfg) != "" {
+		t.Fatal("no warning expected when token set")
+	}
+	cfg.AuthToken = ""
+	cfg.ListenAddr = "127.0.0.1:7070"
+	if ListenWarning(cfg) != "" {
+		t.Fatal("no warning expected for loopback listen")
 	}
 }

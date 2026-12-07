@@ -517,6 +517,10 @@ func cmdServe(args []string) error {
 	}
 	defer webSrv.Close()
 
+	if w := web.ListenWarning(cfg); w != "" {
+		fmt.Fprintln(os.Stderr, w)
+	}
+
 	fmt.Printf("⚡ TAWL server listening:\n  Web UI   : http://%s\n  API Sock : %s\n  Data Dir : %s\n", cfg.ListenAddr, cfg.SocketPath, cfg.DataDir)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

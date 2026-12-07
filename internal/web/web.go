@@ -138,15 +138,30 @@ func (s *Server) isTrustedIP(remoteAddr string) bool {
 	if ip.IsLoopback() {
 		return true
 	}
-	if len(s.cidrs) == 0 && (ip.IsPrivate() || isCGNAT(ip)) {
-		return true
-	}
+	// Only explicitly configured CIDRs are trusted without a token.
+	// (Previously any RFC1918/CGNAT address was trusted when trusted_cidrs was empty.)
 	for _, n := range s.cidrs {
 		if n.Contains(ip) {
 			return true
 		}
 	}
 	return false
+}
+
+// ListenWarning returns a human warning when the server listens beyond loopback
+// without an auth token (every non-loopback request will then get 403).
+func ListenWarning(cfg config.Config) string {
+	host, _, err := net.SplitHostPort(cfg.ListenAddr)
+	if err != nil {
+		return ""
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return ""
+	}
+	if host == "localhost" || cfg.AuthToken != "" || len(cfg.TrustedCIDRs) > 0 {
+		return ""
+	}
+	return fmt.Sprintf("WARNING: listening on %s with no auth_token: remote clients will be refused. Set TAWL_AUTH_TOKEN (or auth_token in config) to allow remote access.", cfg.ListenAddr)
 }
 
 func (s *Server) hostAndAuthGuard(next http.Handler) http.Handler {
