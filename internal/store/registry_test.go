@@ -381,3 +381,38 @@ func TestTaskAndLinkIDsFullUUIDAndUpsertScopedByAgent(t *testing.T) {
 		t.Fatalf("agt-a task was clobbered by agt-b upsert: %+v", got)
 	}
 }
+
+func TestRegistryErrorPropagation(t *testing.T) {
+	ds, err := OpenDaemonStore(filepath.Join(t.TempDir(), "daemon.db"))
+	if err != nil {
+		t.Fatalf("OpenDaemonStore: %v", err)
+	}
+	defer ds.Close()
+
+	if err := ds.SyncSessionCreated(SessionIndexRow{
+		SessionMeta: SessionMeta{ID: "agt-err-1", Title: "Err Test", Kind: KindStandard, Cwd: "/tmp/e"},
+	}, nil); err != nil {
+		t.Fatalf("SyncSessionCreated: %v", err)
+	}
+
+	// Dropping agent_tags forces query errors in GetAgentDetail and GetAgentTree.
+	if _, err := ds.db.Exec(`DROP TABLE agent_tags`); err != nil {
+		t.Fatalf("DROP TABLE agent_tags: %v", err)
+	}
+	if _, err := ds.GetAgentDetail("agt-err-1"); err == nil {
+		t.Fatal("GetAgentDetail swallowed query error on missing agent_tags table")
+	}
+	if _, err := ds.GetAgentTree("agt-err-1", 5); err == nil {
+		t.Fatal("GetAgentTree swallowed query error on missing agent_tags table")
+	}
+
+	// Passing a rolled-back tx to ensureParentEdgesTx must propagate the query error, not return nil.
+	tx, err := ds.db.Begin()
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	_ = tx.Rollback()
+	if err := ensureParentEdgesTx(tx, "child", "agt-err-1", nowUTC()); err == nil {
+		t.Fatal("ensureParentEdgesTx swallowed tx query error and returned nil")
+	}
+}

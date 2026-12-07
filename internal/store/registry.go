@@ -299,7 +299,10 @@ func ensureDefaultWorkspaceTx(tx *sql.Tx, agentID, name, cwd, wtPath, wtBranch, 
 
 func ensureParentEdgesTx(tx *sql.Tx, childID, parentID, validFrom string) error {
 	var parentExists int
-	if err := tx.QueryRow(`SELECT COUNT(1) FROM agents WHERE id = ?`, parentID).Scan(&parentExists); err != nil || parentExists == 0 {
+	if err := tx.QueryRow(`SELECT COUNT(1) FROM agents WHERE id = ?`, parentID).Scan(&parentExists); err != nil {
+		return err
+	}
+	if parentExists == 0 {
 		return nil
 	}
 	for _, edgeType := range []EdgeType{EdgeSpawnedBy, EdgeReportsTo} {
@@ -564,68 +567,96 @@ func (d *DaemonStore) GetAgentDetail(id string) (AgentDetail, error) {
 	}
 
 	if a.ActiveSessionID != "" {
-		if ses, serr := d.GetSessionIndex(a.ActiveSessionID); serr == nil {
+		ses, serr := d.GetSessionIndex(a.ActiveSessionID)
+		if serr != nil && !errors.Is(serr, sql.ErrNoRows) {
+			return AgentDetail{}, fmt.Errorf("load active session %q: %w", a.ActiveSessionID, serr)
+		}
+		if serr == nil {
 			detail.Session = &ses
 		}
 	}
 
-	if rows, err := d.db.Query(`
+	tagRows, err := d.db.Query(`
 		SELECT t.name, t.context_md, t.created_at, t.updated_at
 		FROM tags t JOIN agent_tags at ON at.tag_name = t.name
-		WHERE at.agent_id = ? ORDER BY t.name ASC`, id); err == nil {
-		defer rows.Close()
-		for rows.Next() {
-			var tg Tag
-			if rows.Scan(&tg.Name, &tg.ContextMD, &tg.CreatedAt, &tg.UpdatedAt) == nil {
-				detail.Tags = append(detail.Tags, tg)
-			}
+		WHERE at.agent_id = ? ORDER BY t.name ASC`, id)
+	if err != nil {
+		return AgentDetail{}, fmt.Errorf("query tags for agent %q: %w", id, err)
+	}
+	defer tagRows.Close()
+	for tagRows.Next() {
+		var tg Tag
+		if err := tagRows.Scan(&tg.Name, &tg.ContextMD, &tg.CreatedAt, &tg.UpdatedAt); err != nil {
+			return AgentDetail{}, fmt.Errorf("scan tag for agent %q: %w", id, err)
 		}
+		detail.Tags = append(detail.Tags, tg)
+	}
+	if err := tagRows.Err(); err != nil {
+		return AgentDetail{}, fmt.Errorf("iterate tags for agent %q: %w", id, err)
 	}
 
-	if rows, err := d.db.Query(`
+	linkRows, err := d.db.Query(`
 		SELECT id, agent_id, task_id, provider, entity_type, external_id, url, relation, created_at
-		FROM external_links WHERE agent_id = ? ORDER BY created_at DESC`, id); err == nil {
-		defer rows.Close()
-		for rows.Next() {
-			var l ExternalLink
-			if rows.Scan(&l.ID, &l.AgentID, &l.TaskID, &l.Provider, &l.EntityType, &l.ExternalID, &l.URL, &l.Relation, &l.CreatedAt) == nil {
-				detail.ExternalLinks = append(detail.ExternalLinks, l)
-			}
+		FROM external_links WHERE agent_id = ? ORDER BY created_at DESC`, id)
+	if err != nil {
+		return AgentDetail{}, fmt.Errorf("query external links for agent %q: %w", id, err)
+	}
+	defer linkRows.Close()
+	for linkRows.Next() {
+		var l ExternalLink
+		if err := linkRows.Scan(&l.ID, &l.AgentID, &l.TaskID, &l.Provider, &l.EntityType, &l.ExternalID, &l.URL, &l.Relation, &l.CreatedAt); err != nil {
+			return AgentDetail{}, fmt.Errorf("scan external link for agent %q: %w", id, err)
 		}
+		detail.ExternalLinks = append(detail.ExternalLinks, l)
+	}
+	if err := linkRows.Err(); err != nil {
+		return AgentDetail{}, fmt.Errorf("iterate external links for agent %q: %w", id, err)
 	}
 
-	if rows, err := d.db.Query(`
+	edgeRows, err := d.db.Query(`
 		SELECT id, from_agent_id, to_agent_id, edge_type, valid_from, valid_to, metadata_json
 		FROM agent_edges
 		WHERE (from_agent_id = ? OR to_agent_id = ?) AND valid_to = ''
-		ORDER BY id ASC`, id, id); err == nil {
-		defer rows.Close()
-		for rows.Next() {
-			var e AgentEdge
-			var et string
-			if rows.Scan(&e.ID, &e.FromAgentID, &e.ToAgentID, &et, &e.ValidFrom, &e.ValidTo, &e.Metadata) == nil {
-				e.EdgeType = EdgeType(et)
-				detail.Edges = append(detail.Edges, e)
-			}
+		ORDER BY id ASC`, id, id)
+	if err != nil {
+		return AgentDetail{}, fmt.Errorf("query edges for agent %q: %w", id, err)
+	}
+	defer edgeRows.Close()
+	for edgeRows.Next() {
+		var e AgentEdge
+		var et string
+		if err := edgeRows.Scan(&e.ID, &e.FromAgentID, &e.ToAgentID, &et, &e.ValidFrom, &e.ValidTo, &e.Metadata); err != nil {
+			return AgentDetail{}, fmt.Errorf("scan edge for agent %q: %w", id, err)
 		}
+		e.EdgeType = EdgeType(et)
+		detail.Edges = append(detail.Edges, e)
+	}
+	if err := edgeRows.Err(); err != nil {
+		return AgentDetail{}, fmt.Errorf("iterate edges for agent %q: %w", id, err)
 	}
 
 	var m WorkspaceMount
 	var active int
-	if err := d.db.QueryRow(`
+	err = d.db.QueryRow(`
 		SELECT id, agent_id, workspace_id, environment_id, isolation_level, access_mode,
 		       rw_paths_json, ro_paths_json, denied_paths_json, forked_from_snapshot_id, active, created_at, updated_at
 		FROM workspace_mounts WHERE agent_id = ? AND active = 1`, id).Scan(
 		&m.ID, &m.AgentID, &m.WorkspaceID, &m.EnvironmentID, &m.IsolationLevel, &m.AccessMode,
 		&m.RWPathsJSON, &m.ROPathsJSON, &m.DeniedPathsJSON, &m.ForkedFromSnapshotID, &active, &m.CreatedAt, &m.UpdatedAt,
-	); err == nil {
+	)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return AgentDetail{}, fmt.Errorf("query workspace mount for agent %q: %w", id, err)
+	}
+	if err == nil {
 		m.Active = active != 0
 		detail.Mount = &m
 	}
 
-	if tasks, terr := d.ListTasks(TaskFilter{AgentID: id, Limit: 25}); terr == nil {
-		detail.Tasks = tasks
+	tasks, terr := d.ListTasks(TaskFilter{AgentID: id, Limit: 25})
+	if terr != nil {
+		return AgentDetail{}, fmt.Errorf("list tasks for agent %q: %w", id, terr)
 	}
+	detail.Tasks = tasks
 
 	return detail, nil
 }
@@ -700,15 +731,23 @@ func (d *DaemonStore) GetAgentTree(rootID string, maxDepth int) (*AgentTreeNode,
 	}
 
 	for id, node := range nodes {
-		if trows, terr := d.db.Query(`SELECT tag_name FROM agent_tags WHERE agent_id = ? ORDER BY tag_name ASC`, id); terr == nil {
-			for trows.Next() {
-				var tn string
-				if trows.Scan(&tn) == nil {
-					node.Tags = append(node.Tags, tn)
-				}
-			}
-			_ = trows.Close()
+		trows, terr := d.db.Query(`SELECT tag_name FROM agent_tags WHERE agent_id = ? ORDER BY tag_name ASC`, id)
+		if terr != nil {
+			return nil, fmt.Errorf("query tags for agent %q: %w", id, terr)
 		}
+		for trows.Next() {
+			var tn string
+			if serr := trows.Scan(&tn); serr != nil {
+				_ = trows.Close()
+				return nil, fmt.Errorf("scan tag for agent %q: %w", id, serr)
+			}
+			node.Tags = append(node.Tags, tn)
+		}
+		if rerr := trows.Err(); rerr != nil {
+			_ = trows.Close()
+			return nil, fmt.Errorf("iterate tags for agent %q: %w", id, rerr)
+		}
+		_ = trows.Close()
 	}
 
 	for _, l := range links {
