@@ -11,10 +11,11 @@ import (
 type TaskStatus string
 
 const (
-	StatusPass TaskStatus = "PASS"
-	StatusFail TaskStatus = "FAIL"
-	StatusGap  TaskStatus = "GAP"
-	StatusSkip TaskStatus = "SKIP"
+	StatusPass    TaskStatus = "PASS"
+	StatusFail    TaskStatus = "FAIL"
+	StatusGap     TaskStatus = "GAP"
+	StatusSkip    TaskStatus = "SKIP"
+	StatusInvalid TaskStatus = "INVALID"
 )
 
 const (

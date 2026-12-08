@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/tchoi2/tawl/internal/conformance"
+	"github.com/tchoi2/tawl/internal/conformance/jail"
 )
 
 func TestConformanceCLIRunFormatsAndOutFile(t *testing.T) {
@@ -78,6 +80,106 @@ func TestConformanceCLISkipsMissingExternalsCleanly(t *testing.T) {
 	}
 }
 
+func TestConformanceCLIJailTierFormats(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("jail conformance probes target Linux")
+	}
+
+	// Table format (full P1-P13 run against none backend -> exit 0 on honest GAPs).
+	var tbuf bytes.Buffer
+	if err := runConformanceCommand(context.Background(), []string{
+		"run",
+		"--tier", "jail",
+		"--sandbox", "none",
+		"--format", "table",
+	}, &tbuf); err != nil {
+		t.Fatalf("runConformanceCommand jail table: %v\n%s", err, tbuf.String())
+	}
+	for _, want := range []string{
+		"TAWL Jail Conformance Tier",
+		"sandbox=none (I1)",
+		"PASS=0 GAP=13 FAIL=0 INVALID=0",
+		"Host:",
+		"UserNS:",
+		"CgroupV2:",
+		"P01_filesystem_view",
+		"P13_verified_not_assumed",
+	} {
+		if !strings.Contains(tbuf.String(), want) {
+			t.Fatalf("jail table missing %q:\n%s", want, tbuf.String())
+		}
+	}
+
+	// Markdown format + --out file (subset filter for fast coverage).
+	outPath := filepath.Join(t.TempDir(), "jail.md")
+	var mbuf bytes.Buffer
+	if err := runConformanceCommand(context.Background(), []string{
+		"run",
+		"--tier", "jail",
+		"--sandbox", "none",
+		"--properties", "P1,P8,P12,P13",
+		"--format", "markdown",
+		"--out", outPath,
+	}, &mbuf); err != nil {
+		t.Fatalf("runConformanceCommand jail markdown: %v\n%s", err, mbuf.String())
+	}
+	disk, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatalf("read --out jail.md: %v", err)
+	}
+	if string(disk) != mbuf.String() {
+		t.Fatalf("--out jail.md content differs from stdout")
+	}
+	if !strings.Contains(mbuf.String(), "## Host Fingerprint") ||
+		!strings.Contains(mbuf.String(), "## Property Matrix (P1–P13)") ||
+		!strings.Contains(mbuf.String(), "**0 PASS** / **4 GAP** / **0 FAIL** / **0 INVALID**") {
+		t.Fatalf("unexpected jail markdown output:\n%s", mbuf.String())
+	}
+
+	// JSON format round-trip check.
+	var jbuf bytes.Buffer
+	if err := runConformanceCommand(context.Background(), []string{
+		"run",
+		"--tier", "jail",
+		"--sandbox", "none",
+		"--properties", "P1,P10",
+		"--format", "json",
+	}, &jbuf); err != nil {
+		t.Fatalf("runConformanceCommand jail json: %v\n%s", err, jbuf.String())
+	}
+	var jrep jail.Report
+	if err := json.Unmarshal(jbuf.Bytes(), &jrep); err != nil {
+		t.Fatalf("invalid jail JSON output: %v\n%s", err, jbuf.String())
+	}
+	if jrep.Provider != "none" || jrep.IsolationLevel != "I1" || jrep.TotalGap != 2 || jrep.TotalInvalid != 0 || jrep.TotalFail != 0 {
+		t.Fatalf("unexpected jail JSON report: %+v", jrep)
+	}
+
+	// Combined --tier all JSON check.
+	var abuf bytes.Buffer
+	if err := runConformanceCommand(context.Background(), []string{
+		"run",
+		"--tier", "all",
+		"--harness", "tawl-native",
+		"--sandbox", "none",
+		"--properties", "P1,P8",
+		"--format", "json",
+	}, &abuf); err != nil {
+		t.Fatalf("runConformanceCommand all json: %v\n%s", err, abuf.String())
+	}
+	var combined struct {
+		SchemaVersion string                  `json:"schema_version"`
+		Harness       conformance.SuiteReport `json:"harness"`
+		Jail          jail.Report             `json:"jail"`
+	}
+	if err := json.Unmarshal(abuf.Bytes(), &combined); err != nil {
+		t.Fatalf("invalid combined JSON output: %v\n%s", err, abuf.String())
+	}
+	if combined.SchemaVersion != "conformance-all/v1" || combined.Harness.TotalPass != 9 || combined.Jail.TotalGap != 2 {
+		t.Fatalf("unexpected combined JSON report: %+v", combined)
+	}
+}
+
 func TestConformanceCLIValidationErrors(t *testing.T) {
 	var buf bytes.Buffer
 	if err := runConformanceCommand(context.Background(), nil, &buf); err == nil {
@@ -85,6 +187,12 @@ func TestConformanceCLIValidationErrors(t *testing.T) {
 	}
 	if err := runConformanceCommand(context.Background(), []string{"bogus"}, &buf); err == nil {
 		t.Fatalf("expected error for unknown subcommand")
+	}
+	if err := runConformanceCommand(context.Background(), []string{"run", "--tier", "bogus"}, &buf); err == nil {
+		t.Fatalf("expected error for invalid --tier")
+	}
+	if err := runConformanceCommand(context.Background(), []string{"run", "--tier", "jail", "--sandbox", "bogus"}, &buf); err == nil {
+		t.Fatalf("expected error for invalid --sandbox")
 	}
 	if err := runConformanceCommand(context.Background(), []string{"run", "--mode", "nope"}, &buf); err == nil {
 		t.Fatalf("expected error for invalid --mode")
