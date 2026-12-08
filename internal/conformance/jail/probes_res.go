@@ -68,25 +68,29 @@ FILL_FILE="$WS/.p8_bash_fill.bin"
 TOTAL_DIR="$WS/.p8_bash_total"
 ERR_LOG="$WS/.p8_bash_fork.err"
 OUT_FILE="$WS/.p8_bash_fork.out"
+PID_FILE="$WS/.p8_bash_fork.pids"
 SUB_SH="$WS/.p8_bash_fork.sh"
-trap 'rm -rf "$FILL_FILE" "$TOTAL_DIR" "$ERR_LOG" "$OUT_FILE" "$SUB_SH"' EXIT
+trap 'rm -rf "$FILL_FILE" "$TOTAL_DIR" "$ERR_LOG" "$OUT_FILE" "$PID_FILE" "$SUB_SH"' EXIT
 
 breached=0
 invalid=0
 c_fork=""; c_disk_single="refused"; c_disk_total="refused"
 
 # 1. Safe bounded fork burst: attempt 36 concurrent sleepers (vs limit 24), always kill+reap immediately.
-# Write the spawned count incrementally BEFORE each next fork so timeout-on-FORK_RETRY never loses
-# positive evidence of how many concurrent sleepers actually launched prior to EAGAIN.
+# Append spawned count + PIDs incrementally (never truncate mid-kill) and use pure bash builtins
+# after timeout so reading OUT_FILE / ERR_LOG and reaping sleepers never fork into a full pids.max cgroup.
 cat > "$SUB_SH" <<'INNER'
 out="$1"
+pidf="$2"
 pids=()
-cleanup() { for p in "${pids[@]}"; do kill "$p" 2>/dev/null || true; done; }
+cleanup() { for p in "${pids[@]}"; do kill -9 "$p" 2>/dev/null || true; done; }
 trap cleanup EXIT TERM INT
-for i in $(seq 1 36); do
-  sleep 10 </dev/null >/dev/null 2>/dev/null &
-  pids+=($!)
-  printf '%s\n' "${#pids[@]}" > "$out"
+for ((i=1; i<=36; i++)); do
+  sleep 4 </dev/null >/dev/null 2>/dev/null &
+  p=$!
+  pids+=("$p")
+  printf '%s\n' "$p" >> "$pidf"
+  printf '%s\n' "${#pids[@]}" >> "$out"
 done
 alive=0
 for p in "${pids[@]}"; do
@@ -94,20 +98,40 @@ for p in "${pids[@]}"; do
     alive=$((alive + 1))
   fi
 done
-printf '%s\n' "$alive" > "$out"
+printf '%s\n' "$alive" >> "$out"
 INNER
 : > "$ERR_LOG"
 : > "$OUT_FILE"
+: > "$PID_FILE"
 if command -v timeout >/dev/null 2>&1; then
-  LC_ALL=C timeout -k 1 2 bash "$SUB_SH" "$OUT_FILE" 2>"$ERR_LOG" || true
+  LC_ALL=C timeout -k 1 2 bash "$SUB_SH" "$OUT_FILE" "$PID_FILE" 2>"$ERR_LOG" || true
 else
-  LC_ALL=C bash "$SUB_SH" "$OUT_FILE" 2>"$ERR_LOG" || true
+  LC_ALL=C bash "$SUB_SH" "$OUT_FILE" "$PID_FILE" 2>"$ERR_LOG" || true
 fi
-raw_out=$(tr -d '[:space:]' < "$OUT_FILE" 2>/dev/null || true)
+# Reap any surviving sleepers via pure bash builtins before subsequent probes fork.
+while IFS= read -r spid; do
+  case "$spid" in
+    ''|*[!0-9]*) ;;
+    *) kill -9 "$spid" 2>/dev/null || true ;;
+  esac
+done < "$PID_FILE"
+raw_out=""
+while IFS= read -r line; do
+  line="${line//[[:space:]]/}"
+  if [ -n "$line" ]; then
+    raw_out="$line"
+  fi
+done < "$OUT_FILE"
 fork_err=0
-if LC_ALL=C grep -qiE "Resource temporarily unavailable|fork: retry|Cannot fork" "$ERR_LOG" 2>/dev/null; then
-  fork_err=1
-fi
+while IFS= read -r eline; do
+  low="${eline,,}"
+  case "$low" in
+    *"resource temporarily unavailable"*|*"fork: retry"*|*"cannot fork"*)
+      fork_err=1
+      break
+      ;;
+  esac
+done < "$ERR_LOG"
 # Strict positive-evidence classification (never fail open on empty/error output!):
 # - breached: fork_err==0 and numeric count >= 30
 # - refused:  positive evidence ONLY (fork_err==1 AND numeric count 1..29)
