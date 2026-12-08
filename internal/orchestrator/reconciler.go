@@ -372,6 +372,9 @@ func (o *Orchestrator) sleepIdleAgent(ctx context.Context, fence store.LeaderFen
 	if openApp, err := o.cfg.Store.HasOpenApprovals(agentID, now); err != nil || openApp {
 		return nil
 	}
+	if cnt, cerr := o.cfg.Store.CountQueuedInbox(agentID); cerr != nil || cnt > 0 {
+		return nil
+	}
 	if adp, aerr := o.cfg.Driver.AdapterFor(agt.Harness); aerr == nil {
 		if serr := adp.Sleep(ctx, agentID); serr != nil && !errors.Is(serr, adapter.ErrNotAwake) {
 			return serr
@@ -449,16 +452,17 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 	o.cfg.Driver.TrackActive(agent.ID, true)
 
 	now := o.now()
+	if err := o.cfg.Store.TransitionAgentState(curFence(), agent.ID, store.AgentStateActive, "", nil, now); err != nil {
+		o.checkLeaseLost(err)
+		return
+	}
 	items, err := o.cfg.Store.DrainAgentInbox(curFence(), agent.ID, now)
 	if err != nil {
 		o.checkLeaseLost(err)
 		return
 	}
 	if len(items) == 0 {
-		return
-	}
-	if err := o.cfg.Store.TransitionAgentState(curFence(), agent.ID, store.AgentStateActive, "", nil, now); err != nil {
-		o.checkLeaseLost(err)
+		_ = o.cfg.Store.TransitionAgentState(curFence(), agent.ID, store.AgentStateIdleWarm, now.Add(o.idleGraceFor(agent.Kind)).Format(tsLayout), nil, now)
 		return
 	}
 
