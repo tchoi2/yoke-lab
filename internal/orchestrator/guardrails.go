@@ -64,7 +64,15 @@ func (o *Orchestrator) SpawnManagedAgent(_ context.Context, req SpawnRequest) (S
 		harness = resolved.Spec.Execution.Harnesses[0]
 	}
 	harness = firstNonEmpty(harness, "tawl-native")
-	compiled, err := o.compileSpec(resolved, harness, strings.TrimSpace(req.ID), "", req.StrictSecurity, req.AllowAdvisory)
+	runtimeIso := firstNonEmpty(strings.TrimSpace(o.cfg.RuntimeIsolation), "I1")
+	iso := firstNonEmpty(strings.TrimSpace(req.IsolationLevel), runtimeIso)
+	if isoRank(iso) < 0 {
+		return SpawnResult{}, fmt.Errorf("invalid isolation_level %q: %w", iso, spec.ErrInvalidSpec)
+	}
+	if isoRank(iso) > isoRank(runtimeIso) {
+		return SpawnResult{}, fmt.Errorf("requested isolation %s exceeds placement isolation %s: %w", iso, runtimeIso, spec.ErrInsufficientIsolation)
+	}
+	compiled, err := o.compileSpec(resolved, harness, iso, strings.TrimSpace(req.ID), "", req.StrictSecurity, req.AllowAdvisory)
 	if err != nil {
 		return SpawnResult{}, err
 	}
@@ -92,7 +100,7 @@ func (o *Orchestrator) SpawnManagedAgent(_ context.Context, req SpawnRequest) (S
 			Harness: harness, Origin: store.AgentOriginManaged, State: store.AgentStateSleeping, BudgetUSD: budgetUSD,
 		},
 		ParentID: parentID, WorkDir: strings.TrimSpace(req.WorkDir),
-		IsolationLevel: firstNonEmpty(strings.TrimSpace(req.IsolationLevel), o.cfg.RuntimeIsolation, "I1"),
+		IsolationLevel: iso,
 		AccessMode:     accessMode, RWPaths: coalesceStrings(req.RWPaths, wp.RWPaths),
 		ROPaths: coalesceStrings(req.ROPaths, wp.ROPaths), DeniedPaths: coalesceStrings(req.DeniedPaths, wp.DeniedPaths),
 		FoundingTask: foundingTask, InitialPrompt: prompt, InitialSenderID: sender,
@@ -108,14 +116,31 @@ func (o *Orchestrator) SpawnManagedAgent(_ context.Context, req SpawnRequest) (S
 	return SpawnResult{Detail: detail, SpecPin: specPin, CompiledPolicy: compiled, FoundingTaskID: detail.Agent.FoundingTaskID}, nil
 }
 
-func (o *Orchestrator) compileSpec(resolved spec.IndexedSpec, harness, agentID, sessionID string, strictSec, allowAdv bool) (spec.CompiledPolicy, error) {
+func isoRank(level string) int {
+	switch strings.ToUpper(strings.TrimSpace(level)) {
+	case "I0":
+		return 0
+	case "I1":
+		return 1
+	case "I2":
+		return 2
+	case "I3":
+		return 3
+	case "I4":
+		return 4
+	default:
+		return -1
+	}
+}
+
+func (o *Orchestrator) compileSpec(resolved spec.IndexedSpec, harness, iso, agentID, sessionID string, strictSec, allowAdv bool) (spec.CompiledPolicy, error) {
 	h := firstNonEmpty(strings.TrimSpace(harness), "tawl-native")
 	desc, ok := o.cfg.Descriptors.Get(h)
 	if !ok {
 		return spec.CompiledPolicy{}, fmt.Errorf("harness %q: %w", h, spec.ErrUnknownHarness)
 	}
 	return spec.Compile(resolved, desc, spec.BoundedOverrides{}, spec.CompileOptions{
-		RuntimeIsolation: firstNonEmpty(strings.TrimSpace(o.cfg.RuntimeIsolation), "I1"),
+		RuntimeIsolation: firstNonEmpty(strings.TrimSpace(iso), strings.TrimSpace(o.cfg.RuntimeIsolation), "I1"),
 		StrictSecurity:   strictSec, AllowAdvisory: allowAdv, AgentID: agentID, SessionID: sessionID, Now: o.now(),
 	})
 }
@@ -183,7 +208,7 @@ func (o *Orchestrator) resolveAgentPolicy(agent store.Agent) (adapter.PolicyProf
 		if err != nil {
 			return adapter.PolicyProfile{}, err
 		}
-		compiled, err := o.compileSpec(resolved, agent.Harness, agent.ID, agent.ActiveSessionID, false, false)
+		compiled, err := o.compileSpec(resolved, agent.Harness, "", agent.ID, agent.ActiveSessionID, false, false)
 		if err != nil {
 			return adapter.PolicyProfile{}, err
 		}

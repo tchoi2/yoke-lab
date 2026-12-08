@@ -459,13 +459,28 @@ func TestApprovalsResolveOverTCPRequiresBearerEvenOnLoopback(t *testing.T) {
 			r.RemoteAddr = "127.0.0.1:54321"
 			return r
 		}(),
+		func() *http.Request {
+			r := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7070/v1/approvals", nil)
+			r.RemoteAddr = "127.0.0.1:54321"
+			return r
+		}(),
 	}
 	for i, req := range badRequests {
 		rec := httptest.NewRecorder()
 		hTok.ServeHTTP(rec, req)
 		if rec.Code != http.StatusUnauthorized {
-			t.Fatalf("case %d: expected 401 on unauthenticated/non-Bearer loopback POST /v1/approvals, got %d (body=%s)", i, rec.Code, rec.Body.String())
+			t.Fatalf("case %d: expected 401 on unauthenticated/non-Bearer loopback /v1/approvals, got %d (body=%s)", i, rec.Code, rec.Body.String())
 		}
+	}
+
+	// Valid Authorization: Bearer <token> succeeds on GET /v1/approvals and POST /v1/approvals/{nonce}.
+	reqListOK := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7070/v1/approvals", nil)
+	reqListOK.RemoteAddr = "127.0.0.1:54321"
+	reqListOK.Header.Set("Authorization", "Bearer "+secret)
+	recListOK := httptest.NewRecorder()
+	hTok.ServeHTTP(recListOK, reqListOK)
+	if recListOK.Code != http.StatusOK || !strings.Contains(recListOK.Body.String(), nonceTok) {
+		t.Fatalf("valid Bearer GET /v1/approvals: status=%d want 200 containing nonce (body=%s)", recListOK.Code, recListOK.Body.String())
 	}
 
 	// Valid Authorization: Bearer <token> succeeds with 200 OK!

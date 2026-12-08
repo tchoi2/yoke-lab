@@ -179,13 +179,13 @@ func (s *Server) hostAndAuthGuard(next http.Handler) http.Handler {
 			}
 		}
 
-		// Strictly require Authorization: Bearer <auth_token> for POST /v1/approvals/{nonce} over TCP,
-		// even from loopback or trusted CIDRs (fail closed if AuthToken is empty).
+		// Strictly require Authorization: Bearer <auth_token> for all /v1/approvals routes over TCP
+		// (both GET nonce listing and POST resolution), even from loopback or trusted CIDRs.
 		cleanPath := path.Clean(r.URL.Path)
-		if r.Method == http.MethodPost && (cleanPath == "/v1/approvals" || strings.HasPrefix(cleanPath, "/v1/approvals/")) {
+		if cleanPath == "/v1/approvals" || strings.HasPrefix(cleanPath, "/v1/approvals/") {
 			bearer, hasBearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 			if s.cfg.AuthToken == "" || !hasBearer || bearer == "" || subtle.ConstantTimeCompare([]byte(bearer), []byte(s.cfg.AuthToken)) != 1 {
-				http.Error(w, "Unauthorized (POST /v1/approvals/{nonce} over TCP requires Authorization: Bearer)", http.StatusUnauthorized)
+				http.Error(w, "Unauthorized (/v1/approvals over TCP requires Authorization: Bearer)", http.StatusUnauthorized)
 				return
 			}
 		}
