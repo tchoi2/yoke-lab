@@ -246,6 +246,7 @@ func (o *Orchestrator) prepareWakeSession(ctx context.Context, curFence func() s
 	}
 	var summaryText string
 	var genRes provider.GenerateResult
+	var summaryLatencyMS int64
 	if mode != "fresh" {
 		if o.cfg.Provider == nil {
 			return wakeSessionPlan{}, true, ErrRolloverProviderMissing
@@ -258,6 +259,7 @@ func (o *Orchestrator) prepareWakeSession(ctx context.Context, curFence func() s
 		if err != nil {
 			return wakeSessionPlan{}, ctx.Err() == nil, fmt.Errorf("rollover C4 summary: %w", err)
 		}
+		summaryLatencyMS = max(int64(0), o.now().Sub(startAt).Milliseconds())
 		var sb strings.Builder
 		for _, p := range genRes.Parts {
 			if !p.Thought && p.Text != "" {
@@ -265,15 +267,6 @@ func (o *Orchestrator) prepareWakeSession(ctx context.Context, curFence func() s
 			}
 		}
 		summaryText = truncateUTF8Bytes(strings.TrimSpace(sb.String()), o.cfg.RolloverSummaryCapBytes)
-		if o.cfg.EventSink != nil {
-			o.cfg.EventSink.EmitUsage(adapter.UsageRecord{
-				SchemaVersion: adapter.SchemaVersionC8, CostSource: adapter.CostSourceControlPlane,
-				AgentID: agent.ID, SessionID: newSID, InputTokens: int64(genRes.InputTokens),
-				OutputTokens: int64(genRes.OutputTokens), CacheReadTokens: int64(genRes.CachedTokens),
-				CostUSD: genRes.CostUSD, LatencyMS: max(int64(0), o.now().Sub(startAt).Milliseconds()),
-				Harness: target, Model: o.cfg.RolloverModel,
-			})
-		}
 	}
 
 	if o.isAwake(agent.ID) || prev.harness != "" {
@@ -296,7 +289,16 @@ func (o *Orchestrator) prepareWakeSession(ctx context.Context, curFence func() s
 		o.checkLeaseLost(err)
 		return wakeSessionPlan{}, false, err
 	}
-	if o.cfg.EventSink != nil {
+	if o.cfg.EventSink != nil && committed.ID == newSID {
+		if mode != "fresh" {
+			o.cfg.EventSink.EmitUsage(adapter.UsageRecord{
+				SchemaVersion: adapter.SchemaVersionC8, CostSource: adapter.CostSourceControlPlane,
+				AgentID: agent.ID, SessionID: committed.ID, InputTokens: int64(genRes.InputTokens),
+				OutputTokens: int64(genRes.OutputTokens), CacheReadTokens: int64(genRes.CachedTokens),
+				CostUSD: genRes.CostUSD, LatencyMS: summaryLatencyMS,
+				Harness: target, Model: o.cfg.RolloverModel,
+			})
+		}
 		o.cfg.EventSink.EmitEvent(adapter.Event{
 			SchemaVersion: adapter.SchemaVersionC6, Timestamp: rollNow, Layer: adapter.LayerLifecycle,
 			Type: "session.rolled_over", AgentID: agent.ID, SessionID: committed.ID, Harness: target, Trusted: true,
