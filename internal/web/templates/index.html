@@ -57,6 +57,14 @@
       --amber-soft: #FBF1E1;
       --red: #C0392B;
       --red-soft: #FBEAE8;
+      --purple: #6D28D9;
+      --purple-soft: #F3EEFF;
+      --blue: #2563EB;
+      --blue-soft: #EBF3FF;
+      --edge-contains: #CFC9BA;
+      --edge-parent: #C96442;
+      --edge-role: #7C3AED;
+      --edge-repo: #2563EB;
       --shadow: 0 2px 12px rgba(31, 30, 29, 0.06);
       --composer-shadow: 0 4px 20px rgba(31, 30, 29, 0.08);
     }
@@ -81,6 +89,14 @@
       --amber-soft: #362A17;
       --red: #EB6456;
       --red-soft: #3A1F1D;
+      --purple: #A78BFA;
+      --purple-soft: #2C2342;
+      --blue: #60A5FA;
+      --blue-soft: #1C2B42;
+      --edge-contains: #4A4740;
+      --edge-parent: #E38769;
+      --edge-role: #A78BFA;
+      --edge-repo: #60A5FA;
       --shadow: 0 2px 14px rgba(0, 0, 0, 0.28);
       --composer-shadow: 0 6px 24px rgba(0, 0, 0, 0.36);
     }
@@ -690,6 +706,736 @@
       background: var(--accent-soft) !important;
       font-weight: 600 !important;
     }
+
+    /* Sidebar Segmented Tabs (Sessions | Jump) */
+    .sidebar-tabs {
+      margin: 0 12px 8px 12px;
+      padding: 3px;
+      border-radius: 10px;
+      background: var(--hover);
+      border: 1px solid var(--border);
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 3px;
+    }
+    .sidebar-tab {
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      border-radius: 7px;
+      padding: 6px 8px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      transition: background 0.12s, color 0.12s;
+    }
+    .sidebar-tab:hover { color: var(--text); }
+    .sidebar-tab.active {
+      background: var(--card);
+      color: var(--text);
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+    }
+
+    /* Jump Sidebar Pane */
+    #jump-pane {
+      display: none;
+      flex: 1;
+      min-height: 0;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .jump-controls {
+      padding: 0 12px 8px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      border-bottom: 1px solid var(--border);
+    }
+    .jump-filter-row {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .jump-filter-pill {
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--muted);
+      border-radius: 999px;
+      padding: 3px 9px;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .jump-filter-pill:hover { background: var(--hover); color: var(--text); }
+    .jump-filter-pill.active {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+    .jump-opt-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .jump-attention-strip {
+      display: none;
+      flex-direction: column;
+      gap: 5px;
+      margin: 8px 10px 4px 10px;
+      padding: 8px;
+      border-radius: 10px;
+      background: var(--amber-soft);
+      border: 1px solid var(--amber);
+      max-height: 220px;
+      overflow-y: auto;
+      flex-shrink: 0;
+    }
+    .jump-attn-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--amber);
+      letter-spacing: 0.2px;
+    }
+    .jump-attn-item {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--amber);
+      border-radius: 8px;
+      padding: 6px 7px;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .jump-attn-item:hover { background: var(--hover); }
+    .jump-attn-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 5px;
+    }
+    .jump-attn-crumb {
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--text);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+    }
+    .jump-attn-bottom {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 5px;
+    }
+    #jump-list {
+      flex: 1;
+      overflow-y: auto;
+      padding: 6px 10px 12px 10px;
+    }
+    .jump-empty {
+      padding: 18px 10px;
+      text-align: center;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .jump-group-header {
+      margin-top: 8px;
+      padding: 6px 7px;
+      border-radius: 8px;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      background: var(--hover);
+      border: 1px solid transparent;
+    }
+    .jump-group-header:hover { border-color: var(--border); }
+    .jump-group-row1 {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px;
+    }
+    .jump-group-title {
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--text);
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+    }
+    .jump-twisty { font-size: 10px; color: var(--muted); flex-shrink: 0; }
+    .jump-group-counts { display: flex; gap: 4px; flex-shrink: 0; }
+    .ww-chips-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      margin-top: 2px;
+    }
+    .ww-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      border: 1px solid var(--amber);
+      background: var(--amber-soft);
+      color: var(--amber);
+      font-size: 10.5px;
+      font-weight: 600;
+      cursor: pointer;
+      max-width: 100%;
+    }
+    .ww-chip:hover { filter: brightness(0.95); }
+    .ww-chip-more {
+      font-size: 10px;
+      color: var(--amber);
+      font-weight: 600;
+      padding: 2px 4px;
+    }
+    .ww-chip-code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 10px;
+      opacity: 0.9;
+    }
+    .ww-chip-reason {
+      font-weight: 500;
+      opacity: 0.9;
+    }
+    .jump-item {
+      margin-top: 3px;
+      padding: 7px 8px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .jump-item:hover { background: var(--hover); }
+    .jump-item.is-waiting { border-left: 3px solid var(--amber); }
+    .jump-item-row1 {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px;
+    }
+    .jump-item-title {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      font-size: 12px;
+      font-weight: 500;
+    }
+    .jump-item-label {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .jump-item-row2 {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-wrap: wrap;
+    }
+    .jump-item-meta {
+      font-size: 10.5px;
+      color: var(--muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .jump-pane-id {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 10.5px;
+      padding: 1px 5px;
+      border-radius: 5px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      color: var(--text);
+    }
+    .jump-actions { display: inline-flex; align-items: center; gap: 3px; flex-shrink: 0; }
+    .jump-mini-btn {
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--text);
+      border-radius: 6px;
+      padding: 2px 6px;
+      font-size: 10.5px;
+      font-weight: 500;
+      cursor: pointer;
+      text-decoration: none;
+      line-height: 1.3;
+    }
+    .jump-mini-btn:hover { background: var(--hover); border-color: var(--border-strong); }
+    .jump-cap-btn {
+      margin-top: 4px;
+      width: 100%;
+      border: 1px dashed var(--border-strong);
+      background: transparent;
+      color: var(--muted);
+      border-radius: 7px;
+      padding: 4px 8px;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .jump-cap-btn:hover { background: var(--hover); color: var(--text); }
+    .topo-tree-cap-row td { padding: 4px 10px; background: var(--panel); }
+
+    /* Top-bar Main Stage Switcher (Chat | Topology) */
+    .stage-switcher {
+      display: inline-flex;
+      padding: 3px;
+      border-radius: 9px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      gap: 2px;
+    }
+    .stage-tab {
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      border-radius: 6px;
+      padding: 4px 10px;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .stage-tab:hover { color: var(--text); }
+    .stage-tab.active {
+      background: var(--card);
+      color: var(--text);
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+    }
+
+    #chat-view-container {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+    }
+
+    /* Topology Workspace */
+    #topology-view-container {
+      flex: 1;
+      min-height: 0;
+      display: none;
+      flex-direction: column;
+      background: var(--bg);
+    }
+    .topo-toolbar {
+      padding: 8px 14px;
+      border-bottom: 1px solid var(--border);
+      background: var(--panel);
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      flex-shrink: 0;
+    }
+    .topo-toolbar-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .topo-summary-pills {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .topo-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      font-size: 11.5px;
+      color: var(--text);
+    }
+    .topo-pill-k { color: var(--muted); }
+    .topo-pill.amber { background: var(--amber-soft); border-color: var(--amber); color: var(--amber); }
+    .topo-pill.amber .topo-pill-k { color: var(--amber); }
+    .topo-pill.green { background: var(--green-soft); border-color: var(--green); color: var(--green); }
+    .topo-pill.green .topo-pill-k { color: var(--green); }
+    .topo-controls-group {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .topo-search-input {
+      width: 260px;
+      max-width: 100%;
+      background: var(--card);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 5px 10px;
+      font-size: 12.5px;
+    }
+    .topo-toggle-lbl {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 12px;
+      color: var(--text);
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 4px 9px;
+      cursor: pointer;
+      user-select: none;
+    }
+    .topo-legend {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 11px;
+      color: var(--muted);
+      margin-left: auto;
+      flex-wrap: wrap;
+    }
+    .topo-legend-item { display: inline-flex; align-items: center; gap: 5px; }
+    .legend-line { display: inline-block; width: 18px; height: 0; border-top: 2px solid var(--edge-contains); }
+    .legend-line.parent { border-top-color: var(--edge-parent); border-top-width: 2.5px; }
+    .legend-line.role { border-top: 2px dashed var(--edge-role); }
+    .legend-line.repo { border-top: 2px dotted var(--edge-repo); }
+
+    .topo-tmux-banner {
+      display: none;
+      align-items: center;
+      gap: 6px;
+      padding: 7px 14px;
+      background: var(--amber-soft);
+      border-bottom: 1px solid var(--amber);
+      color: var(--amber);
+      font-size: 12px;
+      flex-shrink: 0;
+    }
+    .topo-attention-banner {
+      display: none;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 14px;
+      background: var(--amber-soft);
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+      flex-wrap: wrap;
+    }
+    .topo-attn-label {
+      font-size: 11.5px;
+      font-weight: 700;
+      color: var(--amber);
+      flex-shrink: 0;
+    }
+    .topo-attn-chips {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .topo-attn-chip {
+      background: var(--card);
+    }
+
+    .topo-body {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      overflow: hidden;
+    }
+    .topo-main {
+      flex: 1;
+      min-width: 0;
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    /* Interactive SVG Graph */
+    #topo-graph-wrap {
+      flex: 1;
+      position: relative;
+      overflow: hidden;
+      background-color: var(--bg);
+      background-image: radial-gradient(var(--border) 1px, transparent 1px);
+      background-size: 20px 20px;
+    }
+    #topo-svg {
+      width: 100%;
+      height: 100%;
+      display: block;
+      cursor: grab;
+      user-select: none;
+    }
+    #topo-svg.panning { cursor: grabbing; }
+    .topo-graph-empty {
+      position: absolute;
+      inset: 0;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      color: var(--muted);
+      font-size: 13.5px;
+      pointer-events: none;
+    }
+    .topo-zoom-bar {
+      position: absolute;
+      left: 14px;
+      bottom: 14px;
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      background: var(--card);
+      border: 1px solid var(--border-strong);
+      border-radius: 10px;
+      padding: 4px 6px;
+      box-shadow: var(--shadow);
+    }
+    .topo-zoom-readout {
+      font-size: 11px;
+      color: var(--muted);
+      min-width: 36px;
+      text-align: center;
+      font-variant-numeric: tabular-nums;
+    }
+    .topo-edge-tooltip {
+      position: absolute;
+      display: none;
+      pointer-events: none;
+      z-index: 20;
+      max-width: 280px;
+      background: var(--card);
+      border: 1px solid var(--border-strong);
+      border-radius: 10px;
+      padding: 8px 10px;
+      box-shadow: var(--shadow);
+      font-size: 11.5px;
+    }
+    .topo-tip-head { display: flex; align-items: center; gap: 6px; margin-bottom: 4px; }
+    .topo-tip-route { font-weight: 600; color: var(--text); margin-bottom: 3px; word-break: break-word; }
+    .topo-tip-reason { color: var(--muted); line-height: 1.4; }
+
+    /* SVG Nodes & Edges */
+    .topo-edge { fill: none; transition: opacity 0.12s, stroke-width 0.12s; }
+    .topo-edge.edge-contains { stroke: var(--edge-contains); stroke-width: 1.5; }
+    .topo-edge.edge-explicit_parent { stroke: var(--edge-parent); stroke-width: 2.2; }
+    .topo-edge.edge-role_hub { stroke: var(--edge-role); stroke-width: 1.9; stroke-dasharray: 6 4; }
+    .topo-edge.edge-shared_repo { stroke: var(--edge-repo); stroke-width: 1.8; stroke-dasharray: 3 4; }
+    .topo-edge.dimmed { opacity: 0.22; }
+    .topo-edge.incident, .topo-edge.hovered { opacity: 1; stroke-width: 2.8; }
+    .topo-edge-hit { fill: none; stroke: transparent; stroke-width: 14; cursor: pointer; }
+
+    .topo-node { cursor: pointer; }
+    .topo-node-card {
+      fill: var(--card);
+      stroke: var(--border-strong);
+      stroke-width: 1.2;
+    }
+    .topo-node:hover .topo-node-card { stroke: var(--accent); }
+    .topo-node.selected .topo-node-card { stroke: var(--accent); stroke-width: 2.4; }
+    .topo-node-glow {
+      fill: none;
+      stroke: var(--amber);
+      stroke-width: 2;
+      opacity: 0.42;
+    }
+    .topo-node-title {
+      fill: var(--text);
+      font-size: 12.5px;
+      font-weight: 600;
+      font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Inter", sans-serif;
+    }
+    .topo-node-sub {
+      fill: var(--muted);
+      font-size: 11px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    .topo-node-sub.waiting { fill: var(--amber); font-weight: 600; }
+    .topo-svg-role-bg { fill: var(--purple-soft); }
+    .topo-svg-role-txt { fill: var(--purple); font-size: 10px; font-weight: 600; }
+    .topo-svg-ww-bg { fill: var(--amber-soft); stroke: var(--amber); stroke-width: 0.9; }
+    .topo-svg-ww-txt { fill: var(--amber); font-size: 10px; font-weight: 600; }
+    .topo-svg-ww-more { fill: var(--amber); font-size: 10px; font-weight: 700; }
+    .topo-ww-chip { cursor: pointer; }
+    .topo-ww-chip:hover .topo-svg-ww-bg { stroke-width: 1.6; }
+    .topo-node-btn { cursor: pointer; }
+    .topo-toggle-circle { fill: var(--panel); stroke: var(--border-strong); stroke-width: 1.2; }
+    .topo-node-btn:hover .topo-toggle-circle { fill: var(--accent-soft); stroke: var(--accent); }
+    .topo-toggle-sign { fill: var(--text); font-size: 13px; font-weight: 700; }
+
+    /* Dense Tree Table */
+    #topo-tree-wrap {
+      display: none;
+      flex: 1;
+      overflow: auto;
+      background: var(--bg);
+    }
+    .topo-tree-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12.5px;
+    }
+    .topo-tree-table th {
+      position: sticky;
+      top: 0;
+      z-index: 2;
+      background: var(--panel);
+      color: var(--muted);
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.3px;
+      text-align: left;
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--border);
+    }
+    .topo-tree-table td {
+      padding: 6px 10px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: middle;
+    }
+    .topo-tree-row { cursor: pointer; }
+    .topo-tree-row:hover { background: var(--hover); }
+    .topo-tree-row.selected { background: var(--accent-soft); }
+    .topo-tree-row.is-waiting td:first-child { box-shadow: inset 3px 0 0 var(--amber); }
+    .topo-tree-empty { text-align: center; padding: 28px; color: var(--muted); }
+    .tree-name-cell { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .tree-twisty-btn {
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      cursor: pointer;
+      width: 16px;
+      padding: 0;
+      font-size: 11px;
+    }
+    .tree-twisty-spacer { display: inline-block; width: 16px; }
+    .tree-kind-icon { color: var(--muted); font-size: 12px; }
+    .tree-label { font-weight: 500; color: var(--text); }
+    .tree-muted { color: var(--muted); font-size: 11.5px; }
+    .tree-repo-cell { font-size: 11.5px; color: var(--muted); white-space: nowrap; }
+    .topo-role-badge { background: var(--purple-soft); color: var(--purple); }
+    .topo-shell-badge { opacity: 0.65; }
+
+    /* Right Inspector Panel */
+    #topo-inspector {
+      width: 332px;
+      background: var(--panel);
+      border-left: 1px solid var(--border);
+      overflow-y: auto;
+      flex-shrink: 0;
+    }
+    .insp-empty {
+      padding: 40px 22px;
+      text-align: center;
+      color: var(--muted);
+    }
+    .insp-empty-icon { font-size: 26px; color: var(--faint); margin-bottom: 8px; }
+    .insp-empty-title { font-size: 14px; font-weight: 600; color: var(--text); margin-bottom: 6px; }
+    .insp-empty-sub { font-size: 12px; line-height: 1.5; }
+    .insp-sec {
+      padding: 13px 15px;
+      border-bottom: 1px solid var(--border);
+    }
+    .insp-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 6px;
+    }
+    .insp-head-badges { display: flex; gap: 5px; flex-wrap: wrap; }
+    .insp-title {
+      font-size: 15px;
+      font-weight: 600;
+      color: var(--text);
+      word-break: break-word;
+    }
+    .insp-wait-banner {
+      margin-top: 8px;
+      padding: 7px 9px;
+      border-radius: 8px;
+      background: var(--amber-soft);
+      border: 1px solid var(--amber);
+      color: var(--amber);
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .insp-kv {
+      display: grid;
+      grid-template-columns: 92px 1fr;
+      gap: 6px 8px;
+      font-size: 12px;
+    }
+    .insp-k { color: var(--muted); font-weight: 500; }
+    .insp-v {
+      color: var(--text);
+      word-break: break-all;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11.5px;
+    }
+    .insp-edge-item {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 9px;
+      margin-bottom: 6px;
+      cursor: pointer;
+    }
+    .insp-edge-item:hover { background: var(--hover); border-color: var(--border-strong); }
+    .insp-edge-top { display: flex; align-items: center; gap: 5px; margin-bottom: 3px; }
+    .insp-edge-node { font-size: 12px; font-weight: 600; color: var(--text); word-break: break-word; }
+    .insp-edge-reason { font-size: 11px; color: var(--muted); margin-top: 2px; }
+
+    /* Copy Confirmation Toast */
+    #topo-toast {
+      position: fixed;
+      left: 50%;
+      bottom: 22px;
+      transform: translateX(-50%) translateY(16px);
+      background: var(--text);
+      color: var(--bg);
+      padding: 8px 14px;
+      border-radius: 10px;
+      font-size: 12.5px;
+      font-weight: 600;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.16s, transform 0.16s;
+      z-index: 200;
+      box-shadow: var(--shadow);
+    }
+    #topo-toast.show {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0);
+    }
   </style>
 </head>
 <body>
@@ -700,7 +1446,15 @@
       <button class="icon-btn" onclick="toggleTheme()" id="theme-btn" title="Toggle Light / Dark theme">☾ Dark</button>
     </div>
 
-    <div style="margin: 0 12px 6px 12px;">
+    <div class="sidebar-tabs" role="tablist" aria-label="Sidebar view">
+      <button type="button" class="sidebar-tab active" id="sidebar-tab-sessions" role="tab">Sessions</button>
+      <button type="button" class="sidebar-tab" id="sidebar-tab-jump" role="tab">
+        <span>Jump</span>
+        <span class="badge amber" id="jump-waiting-badge" style="display:none;">0</span>
+      </button>
+    </div>
+
+    <div id="sessions-sidebar-controls" style="margin: 0 12px 6px 12px;">
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
         <button type="button" class="new-chat-btn" style="margin:0;padding:8px 10px;justify-content:center;font-size:12.5px;" onclick="toggleAddSessionForm()">
           <span style="color:var(--accent);font-weight:700;font-size:14px;">+</span> Add session
@@ -745,6 +1499,26 @@
       {{template "sessions_partial" .}}
     </div>
 
+    <!-- JUMP SIDEBAR PANE (live tmux panes & waiting attention strip) -->
+    <div id="jump-pane">
+      <div id="jump-attention-strip" class="jump-attention-strip"></div>
+      <div class="jump-controls">
+        <input type="search" id="jump-search" class="field-input" placeholder="Filter panes, sessions, cwds..." />
+        <div class="jump-filter-row">
+          <button type="button" class="jump-filter-pill active" data-filter="all">All</button>
+          <button type="button" class="jump-filter-pill" data-filter="waiting">Waiting</button>
+          <button type="button" class="jump-filter-pill" data-filter="agents">Agents</button>
+          <button type="button" class="jump-mini-btn" id="jump-refresh-btn" style="margin-left:auto;" title="Refresh live tmux panes">↻</button>
+        </div>
+        <div class="jump-opt-row">
+          <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
+            <input type="checkbox" id="jump-include-shells" /> Include plain shells
+          </label>
+        </div>
+      </div>
+      <div id="jump-list"></div>
+    </div>
+
     <div class="nav-footer">
       <div class="status-strip" hx-get="/ui/status" hx-trigger="every 4s" hx-swap="innerHTML">
         {{template "status_partial" .Status}}
@@ -764,6 +1538,14 @@
     <div class="top-bar">
       <div class="top-left">
         <button class="icon-btn" onclick="toggleLeftNav()" title="Toggle left sidebar">☰</button>
+        <div class="stage-switcher" role="tablist" aria-label="Main workspace view">
+          <button type="button" class="stage-tab active" id="view-tab-chat" role="tab">Chat</button>
+          <button type="button" class="stage-tab" id="view-tab-topology" role="tab">
+            <span>Topology</span>
+            <span class="badge amber" id="stage-waiting-badge" style="display:none;">0</span>
+          </button>
+        </div>
+        <div id="chat-topbar-meta" style="display:inline-flex;align-items:center;gap:8px;min-width:0;">
         {{if .Details}}
           <span style="font-weight:600;font-size:14.5px;">
             {{if .Details.Session.Title}}{{.Details.Session.Title}}{{else}}{{.Details.Session.ID}}{{end}}
@@ -780,6 +1562,7 @@
             <span class="badge green">🌿 {{.Details.Session.WorktreeBranch}}</span>
           {{end}}
         {{end}}
+        </div>
       </div>
       <div class="top-right">
         <button type="button"
@@ -789,6 +1572,7 @@
                 title="Configure Gemini, Claude, OpenAI, or Local API Keys">
           🔑 {{if .AnyCloudKeySet}}API Keys{{else}}Add API Keys{{end}}
         </button>
+        <div id="chat-topbar-actions" style="display:inline-flex;align-items:center;gap:8px;">
         {{if .Details}}
           {{if eq .Details.Session.ActiveStatus "paused"}}
             <button class="sm-btn primary" onclick="resumeSession()">▶ Resume</button>
@@ -798,9 +1582,11 @@
           {{end}}
           <button class="icon-btn active-pane" id="right-toggle-btn" onclick="toggleRightPane()">◫ Session Details</button>
         {{end}}
+        </div>
       </div>
     </div>
 
+    <div id="chat-view-container">
     {{if .Details}}
       <div class="messages-scroll" id="messages-pane">
         <div class="messages-col" id="messages-col">
@@ -995,6 +1781,94 @@
         </p>
       </div>
     {{end}}
+    </div>
+
+    <!-- TOPOLOGY WORKSPACE (Graph + Tree + Inspector) -->
+    <section id="topology-view-container" aria-label="Topology Workspace">
+      <div class="topo-toolbar">
+        <div class="topo-toolbar-row">
+          <div class="topo-summary-pills" id="topo-summary-pills"></div>
+          <div class="topo-controls-group">
+            <div class="stage-switcher" role="tablist" aria-label="Topology layout">
+              <button type="button" class="stage-tab active" id="topo-view-graph">Graph</button>
+              <button type="button" class="stage-tab" id="topo-view-tree">Tree</button>
+            </div>
+            <button type="button" class="sm-btn" id="topo-expand-all-btn">Expand All</button>
+            <button type="button" class="sm-btn" id="topo-collapse-smart-btn">Collapse Smart</button>
+            <button type="button" class="sm-btn" id="topo-fit-btn">Fit View</button>
+            <button type="button" class="sm-btn" id="topo-refresh-btn">↻ Refresh</button>
+            <button type="button" class="sm-btn" id="topo-auto-btn" title="Auto-refresh every 10s while Topology view is active">⏱ Auto 10s</button>
+          </div>
+        </div>
+        <div class="topo-toolbar-row">
+          <div class="topo-controls-group">
+            <input type="search" id="topo-search" class="topo-search-input" placeholder="Search session, window, pane, harness, repo, branch, %id..." />
+            <label class="topo-toggle-lbl"><input type="checkbox" id="topo-opt-inferred" checked /> Inferred edges</label>
+            <label class="topo-toggle-lbl"><input type="checkbox" id="topo-opt-shells" checked /> Plain shells</label>
+            <label class="topo-toggle-lbl"><input type="checkbox" id="topo-opt-waiting" /> Waiting only</label>
+          </div>
+          <div class="topo-legend">
+            <span class="topo-legend-item"><span class="legend-line"></span> contains</span>
+            <span class="topo-legend-item"><span class="legend-line parent"></span> explicit_parent</span>
+            <span class="topo-legend-item"><span class="legend-line role"></span> role_hub</span>
+            <span class="topo-legend-item"><span class="legend-line repo"></span> shared_repo</span>
+          </div>
+        </div>
+      </div>
+
+      <div id="topo-tmux-banner" class="topo-tmux-banner"></div>
+      <div id="topo-attention-banner" class="topo-attention-banner"></div>
+
+      <div class="topo-body">
+        <div class="topo-main">
+          <div id="topo-graph-wrap">
+            <svg id="topo-svg" aria-label="Interactive topology graph">
+              <defs>
+                <marker id="arrow-parent" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--edge-parent)"></path>
+                </marker>
+                <marker id="arrow-role" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--edge-role)"></path>
+                </marker>
+                <marker id="arrow-repo" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--edge-repo)"></path>
+                </marker>
+              </defs>
+              <g id="topo-viewport">
+                <g id="topo-edges"></g>
+                <g id="topo-nodes"></g>
+              </g>
+            </svg>
+            <div id="topo-graph-empty" class="topo-graph-empty">No topology nodes match the active filter.</div>
+            <div id="topo-edge-tooltip" class="topo-edge-tooltip"></div>
+            <div class="topo-zoom-bar">
+              <button type="button" class="sm-btn" id="topo-zoom-out" title="Zoom out">−</button>
+              <span id="topo-zoom-readout" class="topo-zoom-readout">100%</span>
+              <button type="button" class="sm-btn" id="topo-zoom-in" title="Zoom in">+</button>
+              <button type="button" class="sm-btn" id="topo-zoom-fit" title="Fit graph to viewport">Fit</button>
+            </div>
+          </div>
+
+          <div id="topo-tree-wrap">
+            <table class="topo-tree-table">
+              <thead>
+                <tr>
+                  <th>Hierarchy</th>
+                  <th>Status</th>
+                  <th>Harness / Role</th>
+                  <th>Repo / Branch</th>
+                  <th>Target</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="topo-tree-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <aside id="topo-inspector" aria-label="Node Inspector"></aside>
+      </div>
+    </section>
   </main>
 
   <!-- RIGHT TOGGLEABLE SIDE PANE: Session Details (4.a – 4.i) -->
@@ -2286,6 +3160,8 @@
     });
   </script>
   {{end}}
+  <div id="topo-toast" role="status" aria-live="polite"></div>
+  <script src="/static/topology.js"></script>
 </body>
 </html>
 
