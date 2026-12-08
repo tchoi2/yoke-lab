@@ -17,6 +17,7 @@ type ProviderConfig struct {
 	Name           string `toml:"name" json:"name"` // e.g. "local", "openrouter", "groq"
 	Kind           string `toml:"kind" json:"kind"` // "gemini" | "openai" | "anthropic"
 	BaseURL        string `toml:"base_url" json:"base_url"`
+	ModelsURL      string `toml:"models_url" json:"models_url,omitempty"` // optional custom catalog endpoint (default <base_url>/models)
 	APIKey         string `toml:"api_key" json:"-"`
 	APIKeyEnv      string `toml:"api_key_env" json:"api_key_env,omitempty"`
 	Auth           string `toml:"auth" json:"auth,omitempty"` // optional for gemini: "" (x-goog-api-key) | "bearer"

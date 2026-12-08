@@ -977,3 +977,47 @@ func TestFormatProviderLabel(t *testing.T) {
 		}
 	}
 }
+
+func TestCustomProviderModelsURLAndItemsCatalog(t *testing.T) {
+	var hitPath, gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitPath = r.URL.Path
+		gotAuth = r.Header.Get("Authorization")
+		if r.URL.Path != "/cp/v1/models" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"items":[{"id":"anthropic/claude-sonnet-4-6","max_input_tokens":1000000},{"id":"openai/gpt-5.4"}]}`))
+	}))
+	defer srv.Close()
+
+	cfg := isolatedConfig(t)
+	cfg.Providers = []config.ProviderConfig{
+		{
+			Name:      "mygw",
+			Kind:      "openai",
+			BaseURL:   srv.URL + "/v1",
+			ModelsURL: srv.URL + "/cp/v1/models",
+			APIKey:    "gw-tok-99",
+		},
+	}
+	rtr := NewRouter(cfg)
+	models := rtr.CatalogModels()
+	if hitPath != "/cp/v1/models" {
+		t.Fatalf("expected custom ModelsURL /cp/v1/models to be queried, got %q", hitPath)
+	}
+	if gotAuth != "Bearer gw-tok-99" {
+		t.Fatalf("Authorization=%q, want Bearer gw-tok-99", gotAuth)
+	}
+	found := map[string]ModelSpec{}
+	for _, m := range models {
+		found[m.ID] = m
+	}
+	if m, ok := found["mygw/anthropic/claude-sonnet-4-6"]; !ok || !m.Available || m.ContextWindow != 1000000 {
+		t.Fatalf("expected mygw/anthropic/claude-sonnet-4-6 available ctx=1000000, got %+v (ok=%v)", m, ok)
+	}
+	if m, ok := found["mygw/openai/gpt-5.4"]; !ok || !m.Available {
+		t.Fatalf("expected mygw/openai/gpt-5.4 available, got %+v (ok=%v)", m, ok)
+	}
+}
