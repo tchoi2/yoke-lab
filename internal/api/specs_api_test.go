@@ -9,7 +9,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/tchoi2/tawl/internal/adapter"
 	"github.com/tchoi2/tawl/internal/config"
@@ -249,5 +251,195 @@ deny = ["write", "edit"]
 		Remote:  true,
 	}); code != http.StatusBadRequest {
 		t.Fatalf("dirty remote compile status=%d, want 400", code)
+	}
+}
+
+func TestSpecBlobsFullDaemonRestartResolution(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("TAWL_HOME", tmp)
+
+	specsRepo := filepath.Join(tmp, "specs-repo")
+	if err := os.MkdirAll(specsRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	specPath := filepath.Join(specsRepo, "release-reviewer.toml")
+	v1Body := `
+[metadata]
+name = "release-reviewer"
+description = "Release reviewer v1"
+
+[execution]
+harnesses = ["tawl-native"]
+min_isolation = "I0"
+may_spawn = false
+
+[payload]
+instructions = "Check v1 artifacts."
+trimmed = true
+`
+	if err := os.WriteFile(specPath, []byte(v1Body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runRepoGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", specsRepo}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	runRepoGit("init")
+	runRepoGit("config", "user.email", "test@tawl.local")
+	runRepoGit("config", "user.name", "TAWL Test")
+	runRepoGit("add", "release-reviewer.toml")
+	runRepoGit("commit", "-m", "v1 spec")
+
+	cfg := config.Default()
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.SpecsDir = specsRepo
+	ctx := context.Background()
+
+	// Daemon #1: open store + SessionManager + API server, resolve v1 to capture hash1.
+	ds1, err := store.OpenDaemonStore(cfg.DaemonDBPath())
+	if err != nil {
+		t.Fatalf("OpenDaemonStore #1: %v", err)
+	}
+	mgr1, err := sessionmanager.New(cfg, ds1, noopProv{})
+	if err != nil {
+		t.Fatalf("Manager #1: %v", err)
+	}
+	ts1 := httptest.NewServer(NewServer(mgr1, "").Handler())
+	cli1 := NewRemoteClient(ts1.URL, "")
+
+	resV1, err := cli1.ResolveRef(ctx, "spec:release-reviewer")
+	if err != nil || resV1.Spec == nil {
+		t.Fatalf("Daemon #1 ResolveRef v1: got=%+v err=%v", resV1, err)
+	}
+	v1Ref := resV1.Canonical
+	v1Hash := resV1.Spec.Hash
+
+	// Full daemon shutdown: close API server, SessionManager, AND DaemonStore completely!
+	ts1.Close()
+	mgr1.Close()
+	if err := ds1.Close(); err != nil {
+		t.Fatalf("close ds1: %v", err)
+	}
+
+	// Mutate spec on disk to v2 and commit while daemon is offline.
+	v2Body := strings.ReplaceAll(v1Body, "Release reviewer v1", "Release reviewer v2")
+	if err := os.WriteFile(specPath, []byte(v2Body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runRepoGit("add", "release-reviewer.toml")
+	runRepoGit("commit", "-m", "v2 spec")
+
+	// Daemon #2: brand-new DaemonStore + SessionManager + API server over same daemon.db!
+	ds2, err := store.OpenDaemonStore(cfg.DaemonDBPath())
+	if err != nil {
+		t.Fatalf("OpenDaemonStore #2: %v", err)
+	}
+	defer ds2.Close()
+	mgr2, err := sessionmanager.New(cfg, ds2, noopProv{})
+	if err != nil {
+		t.Fatalf("Manager #2: %v", err)
+	}
+	defer mgr2.Close()
+	ts2 := httptest.NewServer(NewServer(mgr2, "").Handler())
+	defer ts2.Close()
+	cli2 := NewRemoteClient(ts2.URL, "")
+
+	// Unpinned spec:release-reviewer resolves to v2.
+	resV2, err := cli2.ResolveRef(ctx, "spec:release-reviewer")
+	if err != nil || resV2.Spec == nil || resV2.Spec.Description != "Release reviewer v2" || resV2.Spec.Hash == v1Hash {
+		t.Fatalf("Daemon #2 unpinned ResolveRef: got=%+v err=%v", resV2, err)
+	}
+
+	// Pinned v1 ref MUST STILL resolve from spec_blobs after full daemon restart!
+	gotV1, err := cli2.ResolveRef(ctx, v1Ref)
+	if err != nil || gotV1.Spec == nil || gotV1.Spec.Description != "Release reviewer v1" || gotV1.Spec.Hash != v1Hash || gotV1.Spec.Dirty {
+		t.Fatalf("Daemon #2 pinned ResolveRef(%s) after restart failed: got=%+v err=%v", v1Ref, gotV1, err)
+	}
+	spV1, err := cli2.GetSpec(ctx, v1Ref)
+	if err != nil || spV1.Spec.Metadata.Description != "Release reviewer v1" || spV1.Hash != v1Hash {
+		t.Fatalf("Daemon #2 GetSpec(%s) after restart failed: got=%+v err=%v", v1Ref, spV1, err)
+	}
+}
+
+func TestSubmitRoutesThroughSingleInboxWithZeroDebounceAndIdempotency(t *testing.T) {
+	ts, cli, mgr := newTestSpecsServer(t, "")
+	_ = ts
+	ctx := context.Background()
+	ds := mgr.DaemonStore()
+
+	// 1. Mode A session submit via POST /v1/sessions/{id}/submissions records in daemon.db inbox
+	// with 0ms debounce, immediate urgency, and enforces idempotency_key.
+	meta, err := cli.CreateSession(ctx, sessionmanager.CreateSessionReq{
+		ID:    "ses-inbox-mode-a",
+		Title: "Single Inbox Mode A",
+		Kind:  store.KindStandard,
+		Cwd:   t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+
+	req := SubmitRequest{
+		Content:        "hello via single inbox",
+		DeliveryMode:   store.DeliveryFollowUp,
+		Source:         "api",
+		IdempotencyKey: "human-idem-1",
+		DedupeKey:      "human-dk-1",
+	}
+	if err := cli.SubmitWithOptions(ctx, meta.ID, req); err != nil {
+		t.Fatalf("SubmitWithOptions #1: %v", err)
+	}
+	// Repeat with identical idempotency_key -> deduplicated, no second inbox row!
+	if err := cli.SubmitWithOptions(ctx, meta.ID, req); err != nil {
+		t.Fatalf("SubmitWithOptions #2 (idempotent repeat): %v", err)
+	}
+
+	items, err := ds.ListAgentInbox(meta.ID, "", 10)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("expected exactly 1 inbox item in daemon.db for Mode A submit, got %+v err=%v", items, err)
+	}
+	if items[0].Urgency != "immediate" || items[0].AvailableAt != items[0].CreatedAt {
+		t.Fatalf("expected 0ms debounce + immediate urgency, got %+v", items[0])
+	}
+	if items[0].IdempotencyKey != "human-idem-1" || items[0].DedupeKey != "human-dk-1" || items[0].State != "delivered" {
+		t.Fatalf("unexpected Mode A inbox item fields: %+v", items[0])
+	}
+
+	// 2. Non-Mode-A managed agent in daemon.db also accepts POST /v1/sessions/{id}/submissions
+	// cleanly into daemon.db inbox (queued for orchestrator reconciler) with 0ms debounce.
+	now := time.Now().UTC()
+	if err := ds.UpsertManagedAgent(store.Agent{
+		ID: "agt-orch-1", Name: "orch-worker", Kind: "worker", Harness: "tawl-native", State: store.AgentStateSleeping,
+	}, "", t.TempDir(), now); err != nil {
+		t.Fatal(err)
+	}
+	if err := cli.SubmitWithOptions(ctx, "agt-orch-1", SubmitRequest{
+		Content:        "wake managed worker",
+		DeliveryMode:   store.DeliveryFollowUp,
+		Source:         "api",
+		IdempotencyKey: "orch-idem-1",
+		DedupeKey:      "orch-dk-1",
+	}); err != nil {
+		t.Fatalf("SubmitWithOptions managed agent: %v", err)
+	}
+	if err := cli.SubmitWithOptions(ctx, "agt-orch-1", SubmitRequest{
+		Content:        "wake managed worker",
+		DeliveryMode:   store.DeliveryFollowUp,
+		Source:         "api",
+		IdempotencyKey: "orch-idem-1",
+		DedupeKey:      "orch-dk-1",
+	}); err != nil {
+		t.Fatalf("SubmitWithOptions managed agent repeat: %v", err)
+	}
+
+	orchItems, err := ds.ListAgentInbox("agt-orch-1", "queued", 10)
+	if err != nil || len(orchItems) != 1 {
+		t.Fatalf("expected 1 queued inbox item for managed agent, got %+v err=%v", orchItems, err)
+	}
+	if orchItems[0].Urgency != "immediate" || orchItems[0].AvailableAt != orchItems[0].CreatedAt {
+		t.Fatalf("expected 0ms debounce + immediate urgency for managed agent, got %+v", orchItems[0])
 	}
 }

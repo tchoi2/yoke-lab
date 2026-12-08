@@ -678,7 +678,13 @@ func (s *Server) handleUISend(w http.ResponseWriter, r *http.Request) {
 	var subID int64
 	if content != "" {
 		var err error
-		subID, err = s.mgr.Submit(id, mode, "web", content, nil)
+		subID, err = s.mgr.SubmitWithOptions(id, sessionmanager.SubmitOptions{
+			Mode:           mode,
+			Source:         "web",
+			Content:        content,
+			IdempotencyKey: strings.TrimSpace(r.FormValue("idempotency_key")),
+			DedupeKey:      strings.TrimSpace(r.FormValue("dedupe_key")),
+		})
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
