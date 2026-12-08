@@ -197,7 +197,22 @@ type CommitRolloverReq struct {
 	SummaryOutputTokens int64
 	SummaryCachedTokens int64
 	SummaryCostUSD      float64
+	CostAlreadyRecorded bool
 	IdempotencyKey      string
+}
+
+// ControlPlaneUsageReq records control-plane provider spend (e.g. C4 rollover summary) idempotently.
+type ControlPlaneUsageReq struct {
+	AgentID         string
+	SessionID       string
+	ParentSessionID string
+	Kind            string
+	Model           string
+	InputTokens     int64
+	CachedTokens    int64
+	OutputTokens    int64
+	CostUSD         float64
+	DedupeKey       string
 }
 
 const orchestratorSchemaSQL = `
@@ -322,6 +337,7 @@ func migrateOrchestratorSchema(db *sql.DB) error {
 		`ALTER TABLE approvals ADD COLUMN approver_pid INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE approvals ADD COLUMN approver_surface TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE agent_sessions ADD COLUMN idempotency_key TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE usage_ledger ADD COLUMN dedupe_key TEXT NOT NULL DEFAULT ''`,
 	}
 	for _, stmt := range postAlterStmts {
 		if _, err := db.Exec(stmt); err != nil {
@@ -329,6 +345,9 @@ func migrateOrchestratorSchema(db *sql.DB) error {
 				return fmt.Errorf("orchestrator post-alter (%s): %w", stmt, err)
 			}
 		}
+	}
+	if _, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_usage_ledger_dedupe ON usage_ledger(dedupe_key) WHERE dedupe_key <> ''`); err != nil {
+		return fmt.Errorf("create usage_ledger dedupe index: %w", err)
 	}
 	return nil
 }
@@ -961,6 +980,7 @@ func (d *DaemonStore) ListAgentsWithDueWork(now time.Time) ([]string, error) {
 			FROM agents a
 			JOIN inbox i ON i.agent_id = a.id
 			WHERE a.state NOT IN ('retired', 'active', 'rescheduling')
+			  AND NOT (a.blocked = 1 AND a.blocked_kind = 'rollover_failed')
 			  AND i.state = 'queued'
 			  AND i.urgency = 'immediate'
 			  AND (i.available_at = '' OR i.available_at <= ?)
@@ -2513,6 +2533,10 @@ func (d *DaemonStore) CommitAgentRollover(fence LeaderFence, req CommitRolloverR
 		return AgentSession{}, err
 	}
 
+	chargeCost := summaryCost
+	if req.CostAlreadyRecorded {
+		chargeCost = 0
+	}
 	if _, err := tx.Exec(`
 		UPDATE agents
 		SET active_session_id = ?,
@@ -2523,18 +2547,18 @@ func (d *DaemonStore) CommitAgentRollover(fence LeaderFence, req CommitRolloverR
 		    pending_rollover_reason = '',
 		    updated_at = ?
 		WHERE id = ?`,
-		sess.ID, targetHarness, summaryCost, nowStr, agentID,
+		sess.ID, targetHarness, chargeCost, nowStr, agentID,
 	); err != nil {
 		return AgentSession{}, err
 	}
 
-	if summaryCost > 0 || req.SummaryInputTokens > 0 || req.SummaryOutputTokens > 0 || req.SummaryCachedTokens > 0 {
+	if !req.CostAlreadyRecorded && (summaryCost > 0 || req.SummaryInputTokens > 0 || req.SummaryOutputTokens > 0 || req.SummaryCachedTokens > 0) {
 		day := now.UTC().Format("2006-01-02")
 		if _, err := tx.Exec(`
 			INSERT INTO usage_ledger (
 				day, timestamp, session_id, parent_session_id, kind, model,
-				input_tokens, cached_tokens, output_tokens, cost_usd
-			) VALUES (?, ?, ?, ?, 'rollover', ?, ?, ?, ?, ?)`,
+				input_tokens, cached_tokens, output_tokens, cost_usd, dedupe_key
+			) VALUES (?, ?, ?, ?, 'rollover', ?, ?, ?, ?, ?, '')`,
 			day, nowStr, sess.ID, oldSessID, strings.TrimSpace(req.SummaryModel),
 			req.SummaryInputTokens, req.SummaryCachedTokens, req.SummaryOutputTokens, summaryCost,
 		); err != nil {
@@ -2546,6 +2570,82 @@ func (d *DaemonStore) CommitAgentRollover(fence LeaderFence, req CommitRolloverR
 		return AgentSession{}, err
 	}
 	return sess, nil
+}
+
+// RecordControlPlaneUsage durably and idempotently records control-plane provider spend (e.g., a
+// C4 rollover summary call) into usage_ledger and agents.total_cost_usd keyed by dedupe_key.
+// Calling it right after a real provider call ensures spend is never lost even if a subsequent
+// session rollover commit fails (ErrLeaseLost, failover duplicate, etc.).
+func (d *DaemonStore) RecordControlPlaneUsage(req ControlPlaneUsageReq, now time.Time) (bool, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStr := formatLeaseTime(now)
+	cost := req.CostUSD
+	if cost < 0 {
+		cost = 0
+	}
+	kind := strings.TrimSpace(req.Kind)
+	if kind == "" {
+		kind = "rollover"
+	}
+	dedupe := strings.TrimSpace(req.DedupeKey)
+	day := now.UTC().Format("2006-01-02")
+
+	tx, err := d.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if dedupe != "" {
+		var id int64
+		err = tx.QueryRow(`
+			INSERT INTO usage_ledger (
+				day, timestamp, session_id, parent_session_id, kind, model,
+				input_tokens, cached_tokens, output_tokens, cost_usd, dedupe_key
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(dedupe_key) WHERE dedupe_key <> '' DO NOTHING
+			RETURNING id`,
+			day, nowStr, strings.TrimSpace(req.SessionID), strings.TrimSpace(req.ParentSessionID),
+			kind, strings.TrimSpace(req.Model), req.InputTokens, req.CachedTokens, req.OutputTokens, cost, dedupe,
+		).Scan(&id)
+		if errors.Is(err, sql.ErrNoRows) {
+			if cerr := tx.Commit(); cerr != nil {
+				return false, cerr
+			}
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+	} else {
+		if _, err := tx.Exec(`
+			INSERT INTO usage_ledger (
+				day, timestamp, session_id, parent_session_id, kind, model,
+				input_tokens, cached_tokens, output_tokens, cost_usd, dedupe_key
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')`,
+			day, nowStr, strings.TrimSpace(req.SessionID), strings.TrimSpace(req.ParentSessionID),
+			kind, strings.TrimSpace(req.Model), req.InputTokens, req.CachedTokens, req.OutputTokens, cost,
+		); err != nil {
+			return false, err
+		}
+	}
+
+	if aid := strings.TrimSpace(req.AgentID); aid != "" && cost > 0 {
+		if _, err := tx.Exec(`
+			UPDATE agents
+			SET total_cost_usd = total_cost_usd + ?, updated_at = ?
+			WHERE id = ?`,
+			cost, nowStr, aid,
+		); err != nil {
+			return false, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // ListAgentSessions lists durable session episodes for agentID ordered newest-first.

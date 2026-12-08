@@ -677,3 +677,263 @@ func TestCrossHarnessDelegationGuardrailsNoCredLeakAndCappedParentReport(t *test
 		t.Fatalf("parent report mismatch (len=%d): %+v", len(rep.Body), rep)
 	}
 }
+
+// B1 test: a permanent rollover failure (e.g. budget exceeded) must NOT drain/discard queued
+// human inbox messages. Items stay queued with backed-off retries and are delivered once the
+// cause (budget) is fixed.
+func TestRolloverPermanentFailurePreservesInboxAndDeliversAfterBudgetRaised(t *testing.T) {
+	tmp := t.TempDir()
+	ds, err := store.OpenDaemonStore(filepath.Join(tmp, "daemon.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ds.Close()
+	idx, err := spec.NewIndexWithBlobStore("", ds)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	curNow := time.Date(2026, 12, 8, 15, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { mu.Lock(); defer mu.Unlock(); return curNow }
+	advance := func(d time.Duration) { mu.Lock(); curNow = curNow.Add(d); mu.Unlock() }
+
+	c4 := &fakeC4Provider{reply: "recovered summary", costUSD: 0.01, inTok: 300, outTok: 60}
+	adp := &rolloverFakeAdapter{
+		harnessID: "claude-code",
+		onRun: func(_ context.Context, req adapter.RunTaskReq, _ adapter.EventSink) (adapter.TaskOutcome, error) {
+			return adapter.TaskOutcome{Status: adapter.TaskCompleted, Report: "delivered_ok"}, nil
+		},
+	}
+	var noticeCount atomic.Int32
+	o, err := New(Config{
+		Store: ds, Driver: NewLocalPlacementDriver(ds, tmp, adp),
+		SpecIndex: idx, Provider: c4, RuntimeIsolation: "I1",
+		TickInterval: time.Hour, RescheduleBaseDelay: 30 * time.Second,
+		Now: nowFn,
+		OnBlockedNotice: func(_ context.Context, _ json.RawMessage) error {
+			noticeCount.Add(1)
+			return nil
+		},
+		Leader: LeaderConfig{InstanceID: "b1-leader", LeaseTTL: time.Hour, Now: nowFn},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := o.leader.TryAcquire(nowFn()); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = o.leader.Release() }()
+
+	if _, err := o.SpawnManagedAgent(context.Background(), SpawnRequest{
+		ID: "agt-b1", SpecRef: "scout", Harness: "claude-code", WorkDir: tmp, BudgetUSD: 0.05,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Exhaust agent budget ($0.05 == $0.05) and request a lazy rollover.
+	if _, err := ds.RecordControlPlaneUsage(store.ControlPlaneUsageReq{
+		AgentID: "agt-b1", SessionID: "seed", Kind: "rollover", Model: "seed", CostUSD: 0.05, DedupeKey: "seed-exhaust",
+	}, nowFn()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := o.RequestRollover(context.Background(), RolloverRequest{
+		AgentID: "agt-b1", Mode: "rollover:summary", Reason: "manual_test",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Enqueue a direct human message.
+	const humanMsg = "critical human instruction must not be dropped"
+	if _, err := ds.EnqueueInboxAndScheduleWake(store.EnqueueInboxReq{
+		AgentID: "agt-b1", SenderID: "human-cli", Mode: "follow_up", Urgency: "immediate", Body: humanMsg,
+	}, nowFn()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reconcile once -> rollover fails closed (budget exceeded), agent becomes sleeping+blocked,
+	// blocked_notice emitted, and human inbox item MUST remain 'queued' (never silently drained!).
+	if err := o.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waitCond(t, 2*time.Second, "rollover failure committed", func() bool {
+		a, _ := ds.GetAgent("agt-b1")
+		return a.Blocked && a.BlockedKind == "rollover_failed" && a.State == store.AgentStateSleeping
+	})
+	if _, err := o.ProcessOutboxOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if noticeCount.Load() < 1 {
+		t.Fatalf("expected blocked_notice dispatched for rollover failure, got %d", noticeCount.Load())
+	}
+	if c4.CallCount() != 0 {
+		t.Fatalf("expected 0 C4 provider calls when budget exhausted, got %d", c4.CallCount())
+	}
+
+	queued, err := ds.ListAgentInbox("agt-b1", "queued", 10)
+	if err != nil || len(queued) != 1 || queued[0].Body != humanMsg {
+		t.Fatalf("B1 REGRESSION: expected human message to remain queued after permanent rollover failure, got %+v err=%v", queued, err)
+	}
+
+	// Immediate second reconcile (before backoff window) must NOT hot-spin on the blocked agent.
+	tasksBefore, _ := ds.ListTasks(store.TaskFilter{AgentID: "agt-b1", Limit: 20})
+	if err := o.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(40 * time.Millisecond)
+	tasksAfter, _ := ds.ListTasks(store.TaskFilter{AgentID: "agt-b1", Limit: 20})
+	if len(tasksAfter) != len(tasksBefore) {
+		t.Fatalf("expected backoff to prevent immediate hot-loop, tasks grew from %d to %d", len(tasksBefore), len(tasksAfter))
+	}
+
+	// Now raise the agent's budget and advance past the backoff timer -> rollover succeeds AND
+	// the preserved queued human message is delivered to the new session!
+	agt, err := ds.GetAgent("agt-b1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	agt.BudgetUSD = 1.00
+	if err := ds.UpsertManagedAgent(agt, "", tmp, nowFn()); err != nil {
+		t.Fatal(err)
+	}
+	advance(31 * time.Second)
+	if err := o.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waitCond(t, 2*time.Second, "preserved human message delivered after budget raised", func() bool {
+		adp.mu.Lock()
+		defer adp.mu.Unlock()
+		return len(adp.tasks) == 1
+	})
+	waitCond(t, 2*time.Second, "agent unblocked and idle_warm", func() bool {
+		a, _ := ds.GetAgent("agt-b1")
+		return !a.Blocked && a.State == store.AgentStateIdleWarm
+	})
+
+	adp.mu.Lock()
+	deliveredBatch := adp.tasks[0].InboxBatch
+	adp.mu.Unlock()
+	foundHuman := false
+	for _, m := range deliveredBatch {
+		if m.Body == humanMsg {
+			foundHuman = true
+		}
+	}
+	if !foundHuman {
+		t.Fatalf("expected preserved human message %q in delivered InboxBatch, got %+v", humanMsg, deliveredBatch)
+	}
+	remQueued, _ := ds.ListAgentInbox("agt-b1", "queued", 10)
+	if len(remQueued) != 0 {
+		t.Fatalf("expected 0 queued items after delivery, got %+v", remQueued)
+	}
+}
+
+type failingRolloverCommitStore struct {
+	store.Store
+	failErr error
+}
+
+func (f *failingRolloverCommitStore) CommitAgentRollover(_ store.LeaderFence, _ store.CommitRolloverReq, _ time.Time) (store.AgentSession, error) {
+	return store.AgentSession{}, f.failErr
+}
+
+// B2 test: when the C4 control-plane summarizer succeeds and spends real provider cost, then
+// CommitAgentRollover fails (e.g. lease lost / DB failure), the C4 spend MUST STILL be recorded
+// durably in usage_ledger + agents.total_cost_usd + C8, and RecordControlPlaneUsage must be idempotent.
+func TestRolloverC4SummaryCostRecordedEvenWhenCommitFails(t *testing.T) {
+	tmp := t.TempDir()
+	ds, err := store.OpenDaemonStore(filepath.Join(tmp, "daemon.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ds.Close()
+	idx, err := spec.NewIndexWithBlobStore("", ds)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 8, 16, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return now }
+
+	const summaryCost = 0.0175
+	c4 := &fakeC4Provider{reply: "costly summary", costUSD: summaryCost, inTok: 1200, outTok: 240}
+	sink := &rolloverCaptureSink{}
+	adp := &rolloverFakeAdapter{harnessID: "claude-code"}
+
+	wrapped := &failingRolloverCommitStore{Store: ds, failErr: store.ErrLeaseLost}
+	o, err := New(Config{
+		Store: wrapped, Driver: NewLocalPlacementDriver(wrapped, tmp, adp),
+		SpecIndex: idx, Provider: c4, EventSink: sink, RuntimeIsolation: "I1",
+		TickInterval: time.Hour, Now: nowFn,
+		Leader: LeaderConfig{InstanceID: "b2-leader", LeaseTTL: time.Hour, Now: nowFn},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := o.leader.TryAcquire(nowFn()); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = o.leader.Release() }()
+
+	if _, err := o.SpawnManagedAgent(context.Background(), SpawnRequest{
+		ID: "agt-b2", SpecRef: "scout", Harness: "claude-code", WorkDir: tmp, BudgetUSD: 5.0,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := o.RequestRollover(context.Background(), RolloverRequest{
+		AgentID: "agt-b2", Mode: "rollover:summary", Reason: "b2_test",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	agt, err := ds.GetAgent("agt-b2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fence, ok := o.leader.Fence()
+	if !ok {
+		t.Fatal("expected leader fence")
+	}
+
+	_, _, rollErr := o.prepareWakeSession(context.Background(), func() store.LeaderFence { return fence }, agt, awakeHandle{})
+	if !errors.Is(rollErr, store.ErrLeaseLost) {
+		t.Fatalf("expected ErrLeaseLost from injected CommitAgentRollover failure, got %v", rollErr)
+	}
+	if c4.CallCount() != 1 {
+		t.Fatalf("expected 1 C4 summary call, got %d", c4.CallCount())
+	}
+
+	// Verify real C4 spend was recorded on agents.total_cost_usd + usage_ledger + C8 EventSink!
+	agtAfter, err := ds.GetAgent("agt-b2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if math.Abs(agtAfter.TotalCostUSD-summaryCost) > 1e-9 {
+		t.Fatalf("B2 REGRESSION: expected agents.total_cost_usd=$%.4f after failed commit, got $%.4f", summaryCost, agtAfter.TotalCostUSD)
+	}
+	if gotToday := ds.TodaySpendUSD(false); math.Abs(gotToday-summaryCost) > 1e-9 {
+		t.Fatalf("B2 REGRESSION: expected usage_ledger today spend=$%.4f, got $%.4f", summaryCost, gotToday)
+	}
+	sink.mu.Lock()
+	usages := append([]adapter.UsageRecord(nil), sink.usages...)
+	sink.mu.Unlock()
+	if len(usages) != 1 || usages[0].CostSource != adapter.CostSourceControlPlane || math.Abs(usages[0].CostUSD-summaryCost) > 1e-9 {
+		t.Fatalf("B2 REGRESSION: expected 1 C8 control_plane usage record for $%.4f, got %+v", summaryCost, usages)
+	}
+
+	// Verify RecordControlPlaneUsage itself is strictly idempotent on dedupe_key.
+	rec1, err := ds.RecordControlPlaneUsage(store.ControlPlaneUsageReq{
+		AgentID: "agt-b2", SessionID: "s-idem", Kind: "rollover", Model: "m1", CostUSD: 0.02, DedupeKey: "idem-cost-1",
+	}, now)
+	if err != nil || !rec1 {
+		t.Fatalf("first RecordControlPlaneUsage: recorded=%v err=%v", rec1, err)
+	}
+	rec2, err := ds.RecordControlPlaneUsage(store.ControlPlaneUsageReq{
+		AgentID: "agt-b2", SessionID: "s-idem", Kind: "rollover", Model: "m1", CostUSD: 0.02, DedupeKey: "idem-cost-1",
+	}, now)
+	if err != nil || rec2 {
+		t.Fatalf("duplicate RecordControlPlaneUsage must be idempotent: recorded=%v err=%v", rec2, err)
+	}
+	agtFinal, _ := ds.GetAgent("agt-b2")
+	if math.Abs(agtFinal.TotalCostUSD-(summaryCost+0.02)) > 1e-9 {
+		t.Fatalf("expected total_cost_usd=$%.4f after idempotent retry, got $%.4f", summaryCost+0.02, agtFinal.TotalCostUSD)
+	}
+}

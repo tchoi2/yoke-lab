@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
@@ -247,6 +248,7 @@ func (o *Orchestrator) prepareWakeSession(ctx context.Context, curFence func() s
 	var summaryText string
 	var genRes provider.GenerateResult
 	var summaryLatencyMS int64
+	costAlreadyRecorded := false
 	if mode != "fresh" {
 		if o.cfg.Provider == nil {
 			return wakeSessionPlan{}, true, ErrRolloverProviderMissing
@@ -267,6 +269,27 @@ func (o *Orchestrator) prepareWakeSession(ctx context.Context, curFence func() s
 			}
 		}
 		summaryText = truncateUTF8Bytes(strings.TrimSpace(sb.String()), o.cfg.RolloverSummaryCapBytes)
+
+		// B2: Record real C4 provider spend separately & idempotently BEFORE CommitAgentRollover so
+		// spend is never lost if the session commit fails (ErrLeaseLost, failover duplicate, etc.).
+		costKey := fmt.Sprintf("rollover_cost:%s:%s", firstNonEmpty(oldSID, agent.ID), uuid.NewString())
+		if recorded, rerr := o.cfg.Store.RecordControlPlaneUsage(store.ControlPlaneUsageReq{
+			AgentID: agent.ID, SessionID: newSID, ParentSessionID: oldSID, Kind: "rollover",
+			Model: o.cfg.RolloverModel, InputTokens: int64(genRes.InputTokens),
+			CachedTokens: int64(genRes.CachedTokens), OutputTokens: int64(genRes.OutputTokens),
+			CostUSD: genRes.CostUSD, DedupeKey: costKey,
+		}, o.now()); rerr == nil && recorded {
+			costAlreadyRecorded = true
+		}
+		if o.cfg.EventSink != nil {
+			o.cfg.EventSink.EmitUsage(adapter.UsageRecord{
+				SchemaVersion: adapter.SchemaVersionC8, CostSource: adapter.CostSourceControlPlane,
+				AgentID: agent.ID, SessionID: newSID, InputTokens: int64(genRes.InputTokens),
+				OutputTokens: int64(genRes.OutputTokens), CacheReadTokens: int64(genRes.CachedTokens),
+				CostUSD: genRes.CostUSD, LatencyMS: summaryLatencyMS,
+				Harness: target, Model: o.cfg.RolloverModel,
+			})
+		}
 	}
 
 	if o.isAwake(agent.ID) || prev.harness != "" {
@@ -283,22 +306,13 @@ func (o *Orchestrator) prepareWakeSession(ctx context.Context, curFence func() s
 		AgentID: agent.ID, OldSessionID: oldSID, NewSessionID: newSID, TargetHarness: target,
 		Summary: summaryText, SummaryModel: o.cfg.RolloverModel, SummaryInputTokens: int64(genRes.InputTokens),
 		SummaryOutputTokens: int64(genRes.OutputTokens), SummaryCachedTokens: int64(genRes.CachedTokens),
-		SummaryCostUSD: genRes.CostUSD, IdempotencyKey: idemKey,
+		SummaryCostUSD: genRes.CostUSD, CostAlreadyRecorded: costAlreadyRecorded, IdempotencyKey: idemKey,
 	}, rollNow)
 	if err != nil {
 		o.checkLeaseLost(err)
 		return wakeSessionPlan{}, false, err
 	}
 	if o.cfg.EventSink != nil && committed.ID == newSID {
-		if mode != "fresh" {
-			o.cfg.EventSink.EmitUsage(adapter.UsageRecord{
-				SchemaVersion: adapter.SchemaVersionC8, CostSource: adapter.CostSourceControlPlane,
-				AgentID: agent.ID, SessionID: committed.ID, InputTokens: int64(genRes.InputTokens),
-				OutputTokens: int64(genRes.OutputTokens), CacheReadTokens: int64(genRes.CachedTokens),
-				CostUSD: genRes.CostUSD, LatencyMS: summaryLatencyMS,
-				Harness: target, Model: o.cfg.RolloverModel,
-			})
-		}
 		o.cfg.EventSink.EmitEvent(adapter.Event{
 			SchemaVersion: adapter.SchemaVersionC6, Timestamp: rollNow, Layer: adapter.LayerLifecycle,
 			Type: "session.rolled_over", AgentID: agent.ID, SessionID: committed.ID, Harness: target, Trusted: true,
@@ -342,9 +356,16 @@ func (o *Orchestrator) buildRolloverColdInput(agent store.Agent, priorSummary, m
 	return truncateUTF8Bytes(sb.String(), maxRolloverInputBytes)
 }
 
+// handlePermanentRolloverFailure transitions the agent to sleeping+blocked with a blocked_notice
+// and schedules a backed-off wake timer WITHOUT draining or discarding queued inbox items (B1).
 func (o *Orchestrator) handlePermanentRolloverFailure(fence store.LeaderFence, agent store.Agent, rollErr error) {
 	now := o.now()
-	_, _ = o.cfg.Store.DrainAgentInbox(fence, agent.ID, now)
+	o.mu.Lock()
+	o.rescheduleAttempts[agent.ID]++
+	attempt := o.rescheduleAttempts[agent.ID]
+	o.mu.Unlock()
+	delay := min(5*time.Minute, o.cfg.RescheduleBaseDelay*time.Duration(1<<min(attempt-1, 8)))
+
 	capped, _ := adapter.CapReport("rollover failed: "+rollErr.Error(), o.cfg.ReportCapBytes)
 	taskID := "rollover_" + uuid.NewString()
 	payload, _ := json.Marshal(map[string]any{"kind": "rollover_failed", "agent_id": agent.ID, "task_id": taskID, "error": rollErr.Error()})
@@ -352,13 +373,16 @@ func (o *Orchestrator) handlePermanentRolloverFailure(fence store.LeaderFence, a
 		Kind: "blocked_notice", DedupeKey: "rollover_failed:" + agent.ID + ":" + taskID, PayloadJSON: string(payload),
 	})
 	err := o.cfg.Store.CommitTurnOutcome(fence, store.CommitTurnOutcomeReq{
-		AgentID: agent.ID, State: store.AgentStateSleeping, OutboxItems: outbox,
+		AgentID: agent.ID, State: store.AgentStateSleeping,
+		Blocked: true, BlockedKind: "rollover_failed", BlockedPayloadJSON: string(payload), BlockedAt: now,
+		OutboxItems: outbox,
 		Task: &store.Task{
 			ID: taskID, AgentID: agent.ID, SessionID: agent.ActiveSessionID, Prompt: "control-plane rollover",
 			Status: store.TaskStatusFailed, Outcome: "failed", Report: capped, CompletedAt: now.Format(tsLayout),
 		},
 	}, now)
 	if !o.checkLeaseLost(err) && err == nil {
+		_ = o.cfg.Store.ScheduleWakeTimer(fence, agent.ID, "wake", "rollover_backoff:"+agent.ID, "{}", now.Add(delay), now)
 		o.notifyOutbox()
 	}
 }

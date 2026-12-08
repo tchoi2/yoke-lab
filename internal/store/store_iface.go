@@ -86,6 +86,7 @@ type Store interface {
 	HasOpenApprovals(agentID string, now time.Time) (bool, error)
 	RequestAgentRollover(agentID, mode, targetHarness, reason string, now time.Time) (Agent, error)
 	CommitAgentRollover(fence LeaderFence, req CommitRolloverReq, now time.Time) (AgentSession, error)
+	RecordControlPlaneUsage(req ControlPlaneUsageReq, now time.Time) (bool, error)
 	ListAgentSessions(agentID string, limit int) ([]AgentSession, error)
 	GetActiveAgentSession(agentID string) (AgentSession, bool, error)
 	UpdateSessionNativeRef(fence LeaderFence, sessionID, nativeSessionID string, now time.Time) error
