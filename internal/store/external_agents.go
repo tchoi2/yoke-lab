@@ -645,6 +645,14 @@ func (d *DaemonStore) RetireAgent(id string, childPolicy RetireChildPolicy, now 
 		); err != nil {
 			return err
 		}
+		if _, err := tx.Exec(`
+			UPDATE agent_sessions
+			SET status = 'closed', ended_at = ?, updated_at = ?
+			WHERE agent_id = ? AND status = 'active'`,
+			nowStr, nowStr, agentID,
+		); err != nil {
+			return err
+		}
 		return nil
 	}
 
