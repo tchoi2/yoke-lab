@@ -97,6 +97,7 @@ func TestConformanceCLIJailTierFormats(t *testing.T) {
 	}
 	for _, want := range []string{
 		"TAWL Jail Conformance Tier",
+		"probe_sha=",
 		"sandbox=none (I1)",
 		"PASS=0 GAP=13 FAIL=0 INVALID=0",
 		"Host:",

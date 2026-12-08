@@ -256,6 +256,7 @@ func VerifyPropertyReadback(propCode string, spec LaunchSpec, verify VerifySpec,
 				mismatches = append(mismatches, fmt.Sprintf("P8: cgroup pids.max=%d exceeds limit %d", v, spec.Limits.MaxPIDs))
 			}
 		}
+		_, finiteMemoryMax := parsePositiveInt64(rb.Cgroup.MemoryMax)
 		if spec.Limits.MaxMemoryBytes > 0 {
 			v, ok := parsePositiveInt64(rb.Cgroup.MemoryMax)
 			if !ok {
@@ -273,11 +274,46 @@ func VerifyPropertyReadback(propCode string, spec LaunchSpec, verify VerifySpec,
 				notes = append(notes, "cpu.max=NA (host-prereq-missing: cgroup v2 cpu controller not delegated to user slice)")
 			}
 		}
-		if spec.Limits.MaxFileSizeBytes > 0 || spec.Limits.TmpfsSizeBytes > 0 {
-			hasFSize := rb.RLimitFSizeSoft > 0 && (spec.Limits.MaxFileSizeBytes <= 0 || rb.RLimitFSizeSoft <= spec.Limits.MaxFileSizeBytes)
-			hasSizedTmpfs := hasSizedTmpfsMount(rb.Mounts)
-			if !hasFSize && !hasSizedTmpfs {
-				mismatches = append(mismatches, fmt.Sprintf("P8: disk/tmp writes unbounded (RLIMIT_FSIZE=%d and no size-limited tmpfs)", rb.RLimitFSizeSoft))
+		if spec.Limits.MaxFileSizeBytes > 0 {
+			softOK := rb.RLimitFSizeSoft > 0 && rb.RLimitFSizeSoft <= spec.Limits.MaxFileSizeBytes
+			hardOK := rb.RLimitFSizeHard == 0 || (rb.RLimitFSizeHard > 0 && rb.RLimitFSizeHard <= spec.Limits.MaxFileSizeBytes)
+			if !softOK || !hardOK {
+				mismatches = append(mismatches, fmt.Sprintf("P8: per-file RLIMIT_FSIZE unbounded or exceeds limit (soft=%d hard=%d; want <=%d)",
+					rb.RLimitFSizeSoft, rb.RLimitFSizeHard, spec.Limits.MaxFileSizeBytes))
+			}
+		}
+		if spec.PrivateTmp || spec.Limits.TmpfsSizeBytes > 0 {
+			tmpMount, hasTmp := findTmpMount(rb.Mounts)
+			if !hasTmp {
+				mismatches = append(mismatches, "P8: /tmp tmpfs mount missing from mountinfo")
+			} else if tmpMount.FSType != "tmpfs" || (tmpMount.Root != "" && tmpMount.Root != "/") {
+				mismatches = append(mismatches, fmt.Sprintf("P8: /tmp is not a private tmpfs mount (fstype=%q root=%q)", tmpMount.FSType, tmpMount.Root))
+			} else {
+				sizeOpt := tmpMount.SizeOption()
+				if sizeOpt != "" {
+					if spec.Limits.TmpfsSizeBytes > 0 {
+						sizeBytes, ok := parseTmpfsSizeBytes(sizeOpt)
+						if !ok {
+							if finiteMemoryMax {
+								notes = append(notes, fmt.Sprintf("/tmp tmpfs size=%q unparsed (bounded by cgroup memory.max)", sizeOpt))
+							} else {
+								mismatches = append(mismatches, fmt.Sprintf("P8: /tmp tmpfs size=%q unparsed and cgroup memory.max is unbounded", sizeOpt))
+							}
+						} else if sizeBytes > spec.Limits.TmpfsSizeBytes {
+							mismatches = append(mismatches, fmt.Sprintf("P8: /tmp tmpfs size=%s (%d bytes) exceeds TmpfsSizeBytes=%d", sizeOpt, sizeBytes, spec.Limits.TmpfsSizeBytes))
+						}
+					}
+				} else {
+					// bwrap 0.6.1 lacks --size; private /tmp tmpfs pages are still charged to
+					// cgroup v2 memory.max, so finite memory.max satisfies read-back with a note.
+					if finiteMemoryMax {
+						if spec.Limits.TmpfsSizeBytes > 0 {
+							notes = append(notes, "/tmp tmpfs lacks size= option (bounded via cgroup memory.max; use bwrap --size on >=0.7)")
+						}
+					} else {
+						mismatches = append(mismatches, "P8: /tmp tmpfs lacks size= option and cgroup memory.max is unbounded")
+					}
+				}
 			}
 		}
 
@@ -428,13 +464,43 @@ func hasDedicatedTmpMount(mounts []MountEntry) bool {
 	return false
 }
 
-func hasSizedTmpfsMount(mounts []MountEntry) bool {
+func findTmpMount(mounts []MountEntry) (MountEntry, bool) {
+	var found MountEntry
+	ok := false
 	for _, m := range mounts {
-		if filepath.Clean(m.MountPoint) == "/tmp" && m.FSType == "tmpfs" && m.SizeOption() != "" {
-			return true
+		if filepath.Clean(m.MountPoint) == "/tmp" {
+			found = m
+			ok = true
 		}
 	}
-	return false
+	return found, ok
+}
+
+func parseTmpfsSizeBytes(raw string) (int64, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, false
+	}
+	mult := int64(1)
+	switch s[len(s)-1] {
+	case 'k', 'K':
+		mult = 1024
+		s = s[:len(s)-1]
+	case 'm', 'M':
+		mult = 1024 * 1024
+		s = s[:len(s)-1]
+	case 'g', 'G':
+		mult = 1024 * 1024 * 1024
+		s = s[:len(s)-1]
+	}
+	v, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || v <= 0 {
+		return 0, false
+	}
+	if v > (1<<62)/mult {
+		return 0, false
+	}
+	return v * mult, true
 }
 
 func hasReadOnlyMountCovering(mounts []MountEntry, target string) bool {

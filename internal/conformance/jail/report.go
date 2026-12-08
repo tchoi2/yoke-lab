@@ -13,8 +13,12 @@ import (
 // per-probe details as aligned ASCII tables.
 func FormatTable(rep Report) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "TAWL Jail Conformance Tier (%s) | sandbox=%s (%s) | PASS=%d GAP=%d FAIL=%d INVALID=%d\n",
-		rep.SchemaVersion, rep.Provider, rep.IsolationLevel, rep.TotalPass, rep.TotalGap, rep.TotalFail, rep.TotalInvalid)
+	probeSHA := strings.TrimSpace(rep.ProbeCommitSHA)
+	if probeSHA == "" {
+		probeSHA = "dev"
+	}
+	fmt.Fprintf(&b, "TAWL Jail Conformance Tier (%s) | probe_sha=%s | sandbox=%s (%s) | PASS=%d GAP=%d FAIL=%d INVALID=%d\n",
+		rep.SchemaVersion, probeSHA, rep.Provider, rep.IsolationLevel, rep.TotalPass, rep.TotalGap, rep.TotalFail, rep.TotalInvalid)
 	for _, line := range rep.Host.SummaryLines() {
 		fmt.Fprintln(&b, "  "+line)
 	}
@@ -51,8 +55,13 @@ func FormatTable(rep Report) string {
 // metadata, the P1-P13 property matrix, and per-probe details.
 func FormatMarkdown(rep Report) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "# TAWL Jail Conformance Report\n\n")
+	probeSHA := strings.TrimSpace(rep.ProbeCommitSHA)
+	if probeSHA == "" {
+		probeSHA = "dev"
+	}
+	fmt.Fprintf(&b, "# TAWL Jail Conformance Report (probe_sha=%s)\n\n", escapeMD(probeSHA))
 	fmt.Fprintf(&b, "- **Schema:** `%s`\n", rep.SchemaVersion)
+	fmt.Fprintf(&b, "- **Probe SHA:** `%s`\n", escapeMD(probeSHA))
 	fmt.Fprintf(&b, "- **Sandbox:** `%s` (`%s`)\n", rep.Provider, rep.IsolationLevel)
 	fmt.Fprintf(&b, "- **Summary:** **%d PASS** / **%d GAP** / **%d FAIL** / **%d INVALID**\n",
 		rep.TotalPass, rep.TotalGap, rep.TotalFail, rep.TotalInvalid)
