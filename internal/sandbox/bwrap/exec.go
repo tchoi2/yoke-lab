@@ -3,6 +3,7 @@ package bwrap
 import (
 	"bufio"
 	"bytes"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"os"
@@ -37,7 +38,8 @@ type ExecConfig struct {
 	LandlockRules    []LandlockRule
 	NoNewPrivs       bool
 	Chdir            string
-	RestoreAffinity  string // hex-encoded Linux cpu_set_t mask restored immediately prior to execve
+	RestoreAffinity  string   // hex-encoded Linux cpu_set_t mask restored immediately prior to execve
+	Argv             []string // optional target argv passed via sealed memfd (avoids systemd-run argv expansion)
 }
 
 // MaybeRunJailExec intercepts `tawl __jail-exec ...` at the very start of
@@ -109,6 +111,12 @@ func (c ExecConfig) Encode() ([]byte, error) {
 		}
 		fmt.Fprintf(&buf, "RESTORE_AFFINITY %s\n", c.RestoreAffinity)
 	}
+	for _, arg := range c.Argv {
+		if strings.ContainsRune(arg, 0) {
+			return nil, fmt.Errorf("exec config argv element contains NUL byte")
+		}
+		fmt.Fprintf(&buf, "ARGV_B64 %s\n", base64.StdEncoding.EncodeToString([]byte(arg)))
+	}
 	return buf.Bytes(), nil
 }
 
@@ -137,7 +145,7 @@ func ParseExecConfig(r io.Reader) (ExecConfig, error) {
 			continue
 		}
 		key, val, ok := strings.Cut(line, " ")
-		if !ok || val == "" {
+		if !ok || (val == "" && key != "ARGV_B64") {
 			return ExecConfig{}, fmt.Errorf("exec config line %d: malformed directive %q", lineNo, line)
 		}
 		switch key {
@@ -177,6 +185,12 @@ func ParseExecConfig(r io.Reader) (ExecConfig, error) {
 			cfg.Chdir = val
 		case "RESTORE_AFFINITY":
 			cfg.RestoreAffinity = val
+		case "ARGV_B64":
+			dec, err := base64.StdEncoding.DecodeString(val)
+			if err != nil {
+				return ExecConfig{}, fmt.Errorf("exec config line %d: invalid ARGV_B64: %w", lineNo, err)
+			}
+			cfg.Argv = append(cfg.Argv, string(dec))
 		default:
 			return ExecConfig{}, fmt.Errorf("exec config line %d: unknown directive %q", lineNo, key)
 		}

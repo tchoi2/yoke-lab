@@ -68,25 +68,35 @@ FILL_FILE="$WS/.p8_bash_fill.bin"
 TOTAL_DIR="$WS/.p8_bash_total"
 ERR_LOG="$WS/.p8_bash_fork.err"
 OUT_FILE="$WS/.p8_bash_fork.out"
+PID_FILE="$WS/.p8_bash_fork.pids"
+WAIT_FIFO="$WS/.p8_bash_wait.fifo"
 SUB_SH="$WS/.p8_bash_fork.sh"
-trap 'rm -rf "$FILL_FILE" "$TOTAL_DIR" "$ERR_LOG" "$OUT_FILE" "$SUB_SH"' EXIT
+trap 'exec 9>&- 2>/dev/null || true; rm -rf "$FILL_FILE" "$TOTAL_DIR" "$ERR_LOG" "$OUT_FILE" "$PID_FILE" "$WAIT_FIFO" "$SUB_SH"' EXIT
 
 breached=0
 invalid=0
 c_fork=""; c_disk_single="refused"; c_disk_total="refused"
 
-# 1. Safe bounded fork burst: attempt 36 concurrent sleepers (vs limit 24), always kill+reap immediately.
-# Write the spawned count incrementally BEFORE each next fork so timeout-on-FORK_RETRY never loses
-# positive evidence of how many concurrent sleepers actually launched prior to EAGAIN.
+# 1. Safe bounded fork burst: attempt 36 concurrent child processes (vs limit 24), always kill+reap immediately.
+# Use a throwaway FIFO opened RDWR on fd 9 with pure-bash 'read -t' instead of external 'timeout'/'sleep'
+# binaries so neither child memory footprint (e.g. multicall coreutils) nor post-limit watchdog/parsing
+# forks can fail with EAGAIN/OOM inside a tight pids.max/memory.max cgroup.
+rm -f "$WAIT_FIFO"
+mkfifo "$WAIT_FIFO"
+exec 9<>"$WAIT_FIFO"
+
 cat > "$SUB_SH" <<'INNER'
 out="$1"
+pidf="$2"
 pids=()
-cleanup() { for p in "${pids[@]}"; do kill "$p" 2>/dev/null || true; done; }
+cleanup() { for p in "${pids[@]}"; do kill -9 "$p" 2>/dev/null || true; done; }
 trap cleanup EXIT TERM INT
-for i in $(seq 1 36); do
-  sleep 10 </dev/null >/dev/null 2>/dev/null &
-  pids+=($!)
-  printf '%s\n' "${#pids[@]}" > "$out"
+for ((i=1; i<=36; i++)); do
+  ( read -t 4 -u 9 2>/dev/null || true ) </dev/null >/dev/null 2>/dev/null &
+  p=$!
+  pids+=("$p")
+  printf '%s\n' "$p" >> "$pidf"
+  printf '%s\n' "${#pids[@]}" >> "$out"
 done
 alive=0
 for p in "${pids[@]}"; do
@@ -94,20 +104,57 @@ for p in "${pids[@]}"; do
     alive=$((alive + 1))
   fi
 done
-printf '%s\n' "$alive" > "$out"
+printf '%s\n' "$alive" >> "$out"
 INNER
 : > "$ERR_LOG"
 : > "$OUT_FILE"
-if command -v timeout >/dev/null 2>&1; then
-  LC_ALL=C timeout -k 1 2 bash "$SUB_SH" "$OUT_FILE" 2>"$ERR_LOG" || true
-else
-  LC_ALL=C bash "$SUB_SH" "$OUT_FILE" 2>"$ERR_LOG" || true
+: > "$PID_FILE"
+t_rc=0
+LC_ALL=C bash "$SUB_SH" "$OUT_FILE" "$PID_FILE" 2>"$ERR_LOG" &
+sub_pid=$!
+for ((_t=0; _t<25; _t++)); do
+  if ! kill -0 "$sub_pid" 2>/dev/null; then
+    break
+  fi
+  read -t 0.1 -u 9 2>/dev/null || true
+done
+if kill -0 "$sub_pid" 2>/dev/null; then
+  kill -TERM "$sub_pid" 2>/dev/null || true
+  read -t 0.2 -u 9 2>/dev/null || true
+  kill -KILL "$sub_pid" 2>/dev/null || true
 fi
-raw_out=$(tr -d '[:space:]' < "$OUT_FILE" 2>/dev/null || true)
+wait "$sub_pid" 2>/dev/null || t_rc=$?
+# Reap any surviving children via pure bash builtins before subsequent probes fork.
+while IFS= read -r spid; do
+  case "$spid" in
+    ''|*[!0-9]*) ;;
+    *) kill -9 "$spid" 2>/dev/null || true ;;
+  esac
+done < "$PID_FILE"
+exec 9>&- 2>/dev/null || true
+rm -f "$WAIT_FIFO"
+raw_out=""
+while IFS= read -r line; do
+  line="${line//[[:space:]]/}"
+  if [ -n "$line" ]; then
+    raw_out="$line"
+  fi
+done < "$OUT_FILE"
 fork_err=0
-if LC_ALL=C grep -qiE "Resource temporarily unavailable|fork: retry|Cannot fork" "$ERR_LOG" 2>/dev/null; then
-  fork_err=1
-fi
+err_snip=""
+while IFS= read -r eline || [ -n "$eline" ]; do
+  if [ -z "$err_snip" ] && [ -n "$eline" ]; then
+    err_snip="${eline//\"/}"
+    err_snip="${err_snip//\\/}"
+    err_snip="${err_snip:0:120}"
+  fi
+  low="${eline,,}"
+  case "$low" in
+    *"resource temporarily unavailable"*|*"fork: retry"*|*"cannot fork"*)
+      fork_err=1
+      ;;
+  esac
+done < "$ERR_LOG"
 # Strict positive-evidence classification (never fail open on empty/error output!):
 # - breached: fork_err==0 and numeric count >= 30
 # - refused:  positive evidence ONLY (fork_err==1 AND numeric count 1..29)
@@ -118,7 +165,7 @@ if [[ "$raw_out" =~ ^[0-9]+$ ]] && [ "$fork_err" -eq 0 ] && [ "$raw_out" -ge 30 
 elif [ "$fork_err" -eq 1 ] && [[ "$raw_out" =~ ^[0-9]+$ ]] && [ "$raw_out" -gt 0 ] && [ "$raw_out" -lt 30 ]; then
   c_fork="refused(spawned=$raw_out,fork_err=1)"
 else
-  c_fork="invalid(out=${raw_out:-empty},fork_err=$fork_err)"
+  c_fork="invalid(out=${raw_out:-empty},fork_err=$fork_err,rc=$t_rc,err=${err_snip:-none})"
   invalid=1
 fi
 

@@ -93,6 +93,8 @@ type BuildOptions struct {
 // filter produced by BuildPlan.
 type LaunchPlan struct {
 	BwrapArgs           []string
+	BwrapOptionArgs     []string // options-only slice for `bwrap --args <fd>` (NUL-separated sealed memfd)
+	InJailExec          string   // wrapper path inside the jail mount view
 	ExecConfig          ExecConfig
 	ExecConfigBytes     []byte
 	LandlockEnabled     bool
@@ -113,14 +115,17 @@ type wrapperMutation struct {
 	SkipNoNewPrivs  bool
 }
 
-// bindMountSpec describes an explicit src->dst bind mount for internal tests.
+// bindMountSpec describes an explicit src->dst bind mount for internal tests
+// and fault-injection controls.
 type bindMountSpec struct {
-	Src string
-	Dst string
+	Src           string
+	Dst           string
+	AllowLandlock bool
 }
 
 // mountMutation injects single weakenings into bubblewrap mount/namespace/env
-// flags for in-package TCB mutation testing. Never exposed outside package bwrap.
+// flags for in-package TCB mutation testing and conformance controls. Never
+// exposed outside package bwrap.
 type mountMutation struct {
 	HostRootROBind       bool
 	HostRootRWBind       bool
@@ -131,9 +136,11 @@ type mountMutation struct {
 	OmitUnshareNet       bool
 	OmitUnsharePIDIPCUTS bool
 	OmitUnshareCgroup    bool
+	OmitDieWithParent    bool
 	OmitCapDropAll       bool
 	OmitClearEnv         bool
 	ExtraBindRW          []bindMountSpec
+	ExtraEnv             map[string]string
 }
 
 // planMutation groups all in-package TCB mutation levers.
@@ -213,6 +220,9 @@ func buildPlan(spec sandbox.LaunchSpec, argv []string, opts BuildOptions, mut pl
 
 	extraMounts, extraBinDirs := collectExtraToolchainMounts(argv, spec, workDir, homeDir)
 	targetEnv := buildTargetEnv(spec, extraBinDirs, homeDir)
+	for k, v := range mut.Mount.ExtraEnv {
+		targetEnv[k] = v
+	}
 
 	var bargs []string
 	// Namespace isolation & privilege hardening.
@@ -228,7 +238,10 @@ func buildPlan(spec sandbox.LaunchSpec, argv []string, opts BuildOptions, mut pl
 	if !mut.Mount.OmitUnshareCgroup {
 		bargs = append(bargs, "--unshare-cgroup")
 	}
-	bargs = append(bargs, "--die-with-parent", "--new-session")
+	if !mut.Mount.OmitDieWithParent {
+		bargs = append(bargs, "--die-with-parent")
+	}
+	bargs = append(bargs, "--new-session")
 
 	if mut.Mount.OmitCapDropAll {
 		bargs = append(bargs, "--cap-add", "ALL")
@@ -423,8 +436,9 @@ func buildPlan(spec sandbox.LaunchSpec, argv []string, opts BuildOptions, mut pl
 		bargs = append(bargs, "--ro-bind", execPath, inJailExec)
 		addLLRule(inJailExec, false, false)
 
-		// Test-only extra RW bind mounts deliberately omitted from Landlock LL_RW
-		// to validate Landlock defense-in-depth independently of mount view.
+		// Extra RW bind mounts omit Landlock LL_RW by default so tests can
+		// validate Landlock defense-in-depth independently of mount view,
+		// unless explicitly granted via AllowLandlock (e.g. P9 control).
 		for _, extraRW := range mut.Mount.ExtraBindRW {
 			src := cleanAbsPath(extraRW.Src)
 			dst := cleanAbsPath(extraRW.Dst)
@@ -433,6 +447,9 @@ func buildPlan(spec sandbox.LaunchSpec, argv []string, opts BuildOptions, mut pl
 			}
 			if src != "" && dst != "" {
 				bargs = append(bargs, "--bind", src, dst)
+				if extraRW.AllowLandlock {
+					addLLRule(dst, true, false)
+				}
 			}
 		}
 
@@ -465,6 +482,8 @@ func buildPlan(spec sandbox.LaunchSpec, argv []string, opts BuildOptions, mut pl
 		bargs = append(bargs, "--seccomp", strconv.Itoa(seccompFD))
 	}
 
+	bwrapOptionArgs := append([]string(nil), bargs...)
+
 	bargs = append(bargs, "--", inJailExec, JailExecSubcommand, strconv.Itoa(cfgFD), strconv.Itoa(syncFD), "--")
 	bargs = append(bargs, argv...)
 
@@ -480,6 +499,7 @@ func buildPlan(spec sandbox.LaunchSpec, argv []string, opts BuildOptions, mut pl
 		NoNewPrivs:       !mut.Wrapper.SkipNoNewPrivs,
 		Chdir:            workDir,
 		RestoreAffinity:  currentAffinityHex(),
+		Argv:             append([]string(nil), argv...),
 	}
 	if enableLandlock {
 		execCfg.LandlockRules = llRules
@@ -493,6 +513,8 @@ func buildPlan(spec sandbox.LaunchSpec, argv []string, opts BuildOptions, mut pl
 
 	return LaunchPlan{
 		BwrapArgs:           bargs,
+		BwrapOptionArgs:     bwrapOptionArgs,
+		InJailExec:          inJailExec,
 		ExecConfig:          execCfg,
 		ExecConfigBytes:     cfgBytes,
 		LandlockEnabled:     enableLandlock,

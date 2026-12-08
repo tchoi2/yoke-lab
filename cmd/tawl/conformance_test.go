@@ -181,6 +181,24 @@ func TestConformanceCLIJailTierFormats(t *testing.T) {
 	}
 }
 
+func TestResolveSandboxProvider(t *testing.T) {
+	noneDef, err := resolveSandboxProvider("")
+	if err != nil || noneDef.Name() != "none" || noneDef.IsolationLevel() != "I1" {
+		t.Fatalf("resolveSandboxProvider(\"\") = %v, %v", noneDef, err)
+	}
+	noneExp, err := resolveSandboxProvider("none")
+	if err != nil || noneExp.Name() != "none" || noneExp.IsolationLevel() != "I1" {
+		t.Fatalf("resolveSandboxProvider(\"none\") = %v, %v", noneExp, err)
+	}
+	bw, err := resolveSandboxProvider("bwrap")
+	if err != nil || bw.Name() != "bwrap" || bw.IsolationLevel() != "I2" {
+		t.Fatalf("resolveSandboxProvider(\"bwrap\") = %v, %v", bw, err)
+	}
+	if _, err := resolveSandboxProvider("bogus"); err == nil || !strings.Contains(err.Error(), "bwrap") {
+		t.Fatalf("resolveSandboxProvider(\"bogus\") expected error listing bwrap, got %v", err)
+	}
+}
+
 func TestConformanceCLIValidationErrors(t *testing.T) {
 	var buf bytes.Buffer
 	if err := runConformanceCommand(context.Background(), nil, &buf); err == nil {
