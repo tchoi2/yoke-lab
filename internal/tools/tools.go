@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/tchoi2/tawl/internal/agentproc"
 	"github.com/tchoi2/tawl/internal/provider"
 	"github.com/tchoi2/tawl/internal/store"
 )
@@ -1064,9 +1065,19 @@ func (r *Registry) runBashBounded(ctx context.Context, callID, command, cwd stri
 
 	cmd := exec.Command("bash", "-c", command)
 	cmd.Dir = cwd
+	var extraEnv map[string]string
 	if r.SessionID != "" {
-		cmd.Env = append(os.Environ(), "TAWL_SESSION_ID="+r.SessionID, "AWL_SESSION_ID="+r.SessionID)
+		extraEnv = map[string]string{
+			"TAWL_SESSION_ID": r.SessionID,
+			"AWL_SESSION_ID":  r.SessionID,
+		}
 	}
+	agentToken := agentproc.GenerateToken()
+	agentKey := r.SessionID
+	if agentKey == "" {
+		agentKey = "native-bash"
+	}
+	cmd.Env = agentproc.SanitizeHarnessEnv(os.Environ(), extraEnv, nil, agentKey, agentToken)
 	cmd.Stdout = pw
 	cmd.Stderr = pw
 	configureProcessGroup(cmd)
@@ -1077,6 +1088,12 @@ func (r *Registry) runBashBounded(ctx context.Context, callID, command, cwd stri
 		return "", -1, false, err
 	}
 	pid := cmd.Process.Pid
+	agentproc.RegisterPID(pid, agentKey)
+	agentproc.RegisterToken(agentToken, agentKey)
+	defer func() {
+		agentproc.UnregisterPID(pid)
+		agentproc.UnregisterToken(agentToken)
+	}()
 	_ = pw.Close() // Parent closes write end immediately
 
 	var buf strings.Builder

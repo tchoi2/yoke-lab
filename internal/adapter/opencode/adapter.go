@@ -306,6 +306,7 @@ func (a *Adapter) ensureSharedServer(ctx context.Context, compiled CompiledPolic
 
 	srv, err := startManagedServer(ctx, serverSpawnSpec{
 		Binary:         a.cfg.Binary,
+		AgentID:        "opencode:shared",
 		ExtraEnv:       extraEnv,
 		IsolatedRoot:   root,
 		ConfigJSON:     compiled.ConfigJSON,
@@ -623,6 +624,7 @@ func (a *Adapter) StartOrWake(ctx context.Context, req adapter.StartOrWakeReq) (
 		}
 		standaloneSrv, err = startManagedServer(ctx, serverSpawnSpec{
 			Binary:         a.cfg.Binary,
+			AgentID:        req.AgentID,
 			ExtraEnv:       req.Policy.Env,
 			IsolatedRoot:   isoRoot,
 			ConfigJSON:     compiled.ConfigJSON,

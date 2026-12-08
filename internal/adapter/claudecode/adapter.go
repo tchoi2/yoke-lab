@@ -17,6 +17,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/tchoi2/tawl/internal/adapter"
+	"github.com/tchoi2/tawl/internal/agentproc"
 	"github.com/tchoi2/tawl/internal/store"
 )
 
@@ -188,6 +189,7 @@ type worker struct {
 	adapter *Adapter
 
 	agentID    string
+	agentToken string
 	sessionID  string
 	sessionKey string
 	holderID   string
@@ -403,33 +405,10 @@ func buildForkArgs(req adapter.ForkReq) []string {
 	return args
 }
 
-// buildHeadlessEnv strips TMUX, TMUX_PANE, and CLAUDECODE from headless worker env (D6.5).
-func buildHeadlessEnv(extra map[string]string) []string {
-	blocked := map[string]bool{
-		"TMUX":       true,
-		"TMUX_PANE":  true,
-		"CLAUDECODE": true,
-	}
-	merged := make(map[string]string)
-	for _, kv := range os.Environ() {
-		k, v, ok := strings.Cut(kv, "=")
-		if !ok || blocked[k] {
-			continue
-		}
-		merged[k] = v
-	}
-	for k, v := range extra {
-		if blocked[k] {
-			continue
-		}
-		merged[k] = v
-	}
-	out := make([]string, 0, len(merged))
-	for k, v := range merged {
-		out = append(out, k+"="+v)
-	}
-	sort.Strings(out)
-	return out
+// buildHeadlessEnv strips TMUX, TMUX_PANE, CLAUDECODE, and all daemon API discovery/credential
+// env vars from headless worker env (D6.5 + S1) and injects agent process markers after extra.
+func buildHeadlessEnv(extra map[string]string, agentID, agentToken string) []string {
+	return agentproc.SanitizeHarnessEnv(os.Environ(), extra, nil, agentID, agentToken)
 }
 
 func buildInteractiveEnv(extra map[string]string) []string {
@@ -541,7 +520,8 @@ func (a *Adapter) StartOrWake(ctx context.Context, req adapter.StartOrWakeReq) (
 	if req.WorkDir != "" {
 		cmd.Dir = req.WorkDir
 	}
-	cmd.Env = buildHeadlessEnv(req.Policy.Env)
+	agentToken := agentproc.GenerateToken()
+	cmd.Env = buildHeadlessEnv(req.Policy.Env, req.AgentID, agentToken)
 	configureCmdProcAttr(cmd)
 
 	stdinPipe, err := cmd.StdinPipe()
@@ -564,10 +544,13 @@ func (a *Adapter) StartOrWake(ctx context.Context, req adapter.StartOrWakeReq) (
 		_ = a.cfg.Store.ReleaseSessionLease(sessionKey, holderID, lease.FenceToken)
 		return adapter.StartOrWakeResp{}, fmt.Errorf("spawn claude worker: %w", err)
 	}
+	agentproc.RegisterPID(cmd.Process.Pid, req.AgentID)
+	agentproc.RegisterToken(agentToken, req.AgentID)
 
 	w := &worker{
 		adapter:          a,
 		agentID:          req.AgentID,
+		agentToken:       agentToken,
 		sessionID:        req.SessionID,
 		sessionKey:       sessionKey,
 		holderID:         holderID,
@@ -1201,7 +1184,9 @@ func (a *Adapter) Fork(ctx context.Context, req adapter.ForkReq) (adapter.ForkRe
 	if req.WorkDir != "" {
 		cmd.Dir = req.WorkDir
 	}
-	cmd.Env = buildHeadlessEnv(req.Policy.Env)
+	agentToken := agentproc.GenerateToken()
+	forkAgentID := req.TargetNativeID
+	cmd.Env = buildHeadlessEnv(req.Policy.Env, forkAgentID, agentToken)
 	configureCmdProcessGroupCancel(cmd)
 
 	var stdoutBuf bytes.Buffer
@@ -1209,8 +1194,16 @@ func (a *Adapter) Fork(ctx context.Context, req adapter.ForkReq) (adapter.ForkRe
 	cmd.Stdout = &stdoutBuf
 	cmd.Stderr = stderrBuf
 
-	if err := cmd.Run(); err != nil {
+	if err := cmd.Start(); err != nil {
 		return adapter.ForkResp{}, fmt.Errorf("fork claude session: %w (stderr: %s)", err, stderrBuf.String())
+	}
+	agentproc.RegisterPID(cmd.Process.Pid, forkAgentID)
+	agentproc.RegisterToken(agentToken, forkAgentID)
+	waitErr := cmd.Wait()
+	agentproc.UnregisterPID(cmd.Process.Pid)
+	agentproc.UnregisterToken(agentToken)
+	if waitErr != nil {
+		return adapter.ForkResp{}, fmt.Errorf("fork claude session: %w (stderr: %s)", waitErr, stderrBuf.String())
 	}
 
 	gotID := ""
@@ -1249,6 +1242,10 @@ func (a *Adapter) Fork(ctx context.Context, req adapter.ForkReq) (adapter.ForkRe
 
 func (w *worker) runReader() {
 	defer close(w.exitedCh)
+	defer func() {
+		agentproc.UnregisterPID(w.pid)
+		agentproc.UnregisterToken(w.agentToken)
+	}()
 
 	nr := NewNDJSONReader(w.stdout)
 	var readErr error

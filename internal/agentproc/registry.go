@@ -1,0 +1,172 @@
+package agentproc
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"sort"
+	"strings"
+	"sync"
+)
+
+const (
+	// EnvAgentProcess is injected into every managed harness and Mode A bash subprocess as a secondary marker.
+	EnvAgentProcess = "TAWL_AGENT_PROCESS"
+	// EnvAgentToken holds a per-worker/per-shell random hex token registered in agentproc while active.
+	EnvAgentToken = "TAWL_AGENT_TOKEN"
+	// EnvAgentID records the owning agent/session identifier inside the harness subprocess environment.
+	EnvAgentID = "TAWL_AGENT_ID"
+)
+
+// PeerCred describes OS kernel peer credentials obtained from a Unix domain socket (SO_PEERCRED on Linux).
+type PeerCred struct {
+	UID   uint32
+	GID   uint32
+	PID   int
+	Valid bool
+}
+
+// BlockedHarnessEnvVars lists API discovery, credential, and nested-session environment variables
+// stripped from every managed harness and Mode A bash subprocess environment.
+var BlockedHarnessEnvVars = []string{
+	"TAWL_SOCKET",
+	"TAWL_TOKEN",
+	"TAWL_AUTH_TOKEN",
+	"TAWL_CONFIG",
+	"TAWL_HOME",
+	"TAWL_DATA_DIR",
+	"TAWL_SERVER",
+	"TMUX",
+	"TMUX_PANE",
+	"CLAUDECODE",
+	EnvAgentProcess,
+	EnvAgentToken,
+	EnvAgentID,
+}
+
+var (
+	regMu  sync.RWMutex
+	pids   = make(map[int]string)
+	tokens = make(map[string]string)
+)
+
+// RegisterPID tracks a live managed harness or Mode A bash subprocess PID for agent ancestry detection.
+func RegisterPID(pid int, agentID string) {
+	if pid <= 0 {
+		return
+	}
+	regMu.Lock()
+	pids[pid] = strings.TrimSpace(agentID)
+	regMu.Unlock()
+}
+
+// UnregisterPID removes an exited subprocess PID from the live agent process registry.
+func UnregisterPID(pid int) {
+	if pid <= 0 {
+		return
+	}
+	regMu.Lock()
+	delete(pids, pid)
+	regMu.Unlock()
+}
+
+// SnapshotPIDs returns a copy of all currently tracked live agent/harness PIDs.
+func SnapshotPIDs() map[int]string {
+	regMu.RLock()
+	defer regMu.RUnlock()
+	out := make(map[int]string, len(pids))
+	for pid, aid := range pids {
+		out[pid] = aid
+	}
+	return out
+}
+
+// GenerateToken returns a fresh 32-byte cryptographically random hex token for a harness/bash subprocess.
+func GenerateToken() string {
+	var raw [32]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(raw[:])
+}
+
+// RegisterToken binds a per-worker/per-shell random marker token to agentID while active.
+func RegisterToken(tok, agentID string) {
+	t := strings.TrimSpace(tok)
+	if t == "" {
+		return
+	}
+	regMu.Lock()
+	tokens[t] = strings.TrimSpace(agentID)
+	regMu.Unlock()
+}
+
+// UnregisterToken revokes a per-worker/per-shell marker token on subprocess exit.
+func UnregisterToken(tok string) {
+	t := strings.TrimSpace(tok)
+	if t == "" {
+		return
+	}
+	regMu.Lock()
+	delete(tokens, t)
+	regMu.Unlock()
+}
+
+// LookupToken checks whether tok is a currently active registered agent process token.
+func LookupToken(tok string) (string, bool) {
+	t := strings.TrimSpace(tok)
+	if t == "" {
+		return "", false
+	}
+	regMu.RLock()
+	aid, ok := tokens[t]
+	regMu.RUnlock()
+	return aid, ok
+}
+
+// SanitizeHarnessEnv constructs a clean subprocess environment that:
+//  1. Strips all BlockedHarnessEnvVars (TAWL_SOCKET, TAWL_TOKEN, TAWL_AUTH_TOKEN, TAWL_CONFIG,
+//     TAWL_HOME, TAWL_DATA_DIR, TAWL_SERVER, TMUX, TMUX_PANE, CLAUDECODE) and extraBlocked from
+//     both baseEnv and extra.
+//  2. Injects TAWL_AGENT_PROCESS=1, TAWL_AGENT_TOKEN, and TAWL_AGENT_ID AFTER extra so Policy.Env
+//     cannot strip or spoof the marker env vars.
+func SanitizeHarnessEnv(baseEnv []string, extra map[string]string, extraBlocked []string, agentID, agentToken string) []string {
+	blocked := make(map[string]bool, len(BlockedHarnessEnvVars)+len(extraBlocked))
+	for _, k := range BlockedHarnessEnvVars {
+		blocked[k] = true
+	}
+	for _, k := range extraBlocked {
+		if tk := strings.TrimSpace(k); tk != "" {
+			blocked[tk] = true
+		}
+	}
+
+	merged := make(map[string]string, len(baseEnv)+len(extra)+3)
+	for _, kv := range baseEnv {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok || blocked[k] {
+			continue
+		}
+		merged[k] = v
+	}
+	for k, v := range extra {
+		if blocked[k] {
+			continue
+		}
+		merged[k] = v
+	}
+
+	merged[EnvAgentProcess] = "1"
+	if tok := strings.TrimSpace(agentToken); tok != "" {
+		merged[EnvAgentToken] = tok
+	}
+	if aid := strings.TrimSpace(agentID); aid != "" {
+		merged[EnvAgentID] = aid
+	}
+
+	out := make([]string, 0, len(merged))
+	for k, v := range merged {
+		out = append(out, k+"="+v)
+	}
+	sort.Strings(out)
+	return out
+}

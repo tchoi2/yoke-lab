@@ -16,6 +16,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/tchoi2/tawl/internal/agentproc"
 )
 
 const (
@@ -114,26 +116,16 @@ func writeIsolatedConfig(root string, configJSON []byte) (string, error) {
 	return cfgPath, nil
 }
 
-// buildHeadlessEnv strips TMUX, TMUX_PANE, and CLAUDECODE from headless subprocess env,
+// buildHeadlessEnv strips TMUX, TMUX_PANE, CLAUDECODE, OPENCODE_SERVER_PASSWORD, and all daemon
+// API discovery/credential env vars from headless subprocess env, injects agent process markers,
 // seals HOME/XDG_* + OPENCODE_DISABLE_PROJECT_CONFIG=true inside isolatedRoot,
 // and injects OPENCODE_SERVER_PASSWORD strictly via subprocess env (never CLI args).
-func buildHeadlessEnv(extra map[string]string, isolatedRoot, serverPassword string) ([]string, string, error) {
-	blocked := map[string]bool{
-		"TMUX":                     true,
-		"TMUX_PANE":                true,
-		"CLAUDECODE":               true,
-		"OPENCODE_SERVER_PASSWORD": true,
-	}
-	merged := make(map[string]string)
-	for _, kv := range os.Environ() {
+func buildHeadlessEnv(extra map[string]string, isolatedRoot, serverPassword, agentID, agentToken string) ([]string, string, error) {
+	baseSanitized := agentproc.SanitizeHarnessEnv(os.Environ(), extra, []string{"OPENCODE_SERVER_PASSWORD"}, agentID, agentToken)
+	merged := make(map[string]string, len(baseSanitized)+8)
+	for _, kv := range baseSanitized {
 		k, v, ok := strings.Cut(kv, "=")
-		if !ok || blocked[k] {
-			continue
-		}
-		merged[k] = v
-	}
-	for k, v := range extra {
-		if blocked[k] {
+		if !ok {
 			continue
 		}
 		merged[k] = v
@@ -233,6 +225,7 @@ func configureCmdProcessGroupCancel(cmd *exec.Cmd) {
 
 type serverSpawnSpec struct {
 	Binary         string
+	AgentID        string // optional agent/server key for agentproc PID/token tracking
 	ExtraEnv       map[string]string
 	IsolatedRoot   string // REQUIRED for BOTH shared and standalone managed servers
 	ConfigJSON     []byte // tawl-owned opencode.json written into IsolatedRoot before start
@@ -244,6 +237,8 @@ type managedServer struct {
 	url          string
 	password     string
 	isolatedRoot string
+	agentID      string
+	agentToken   string
 	cmd          *exec.Cmd
 	pid          int
 	stderr       *cappedBuffer
@@ -279,9 +274,9 @@ func startManagedServer(ctx context.Context, spec serverSpawnSpec) (*managedServ
 		return nil, err
 	}
 
-	env, srvDir, err := buildHeadlessEnv(spec.ExtraEnv, spec.IsolatedRoot, password)
-	if err != nil {
-		return nil, err
+	serverKey := strings.TrimSpace(spec.AgentID)
+	if serverKey == "" {
+		serverKey = "opencode:" + filepath.Base(spec.IsolatedRoot)
 	}
 
 	var lastErr error
@@ -293,7 +288,12 @@ func startManagedServer(ctx context.Context, spec serverSpawnSpec) (*managedServ
 		if err != nil {
 			return nil, err
 		}
-		srv, err := spawnAndWaitServer(ctx, spec, env, srvDir, password, port)
+		agentToken := agentproc.GenerateToken()
+		env, srvDir, err := buildHeadlessEnv(spec.ExtraEnv, spec.IsolatedRoot, password, serverKey, agentToken)
+		if err != nil {
+			return nil, err
+		}
+		srv, err := spawnAndWaitServer(ctx, spec, env, srvDir, password, serverKey, agentToken, port)
 		if err == nil {
 			return srv, nil
 		}
@@ -305,7 +305,7 @@ func startManagedServer(ctx context.Context, spec serverSpawnSpec) (*managedServ
 	return nil, lastErr
 }
 
-func spawnAndWaitServer(ctx context.Context, spec serverSpawnSpec, env []string, srvDir, password string, port int) (*managedServer, error) {
+func spawnAndWaitServer(ctx context.Context, spec serverSpawnSpec, env []string, srvDir, password, serverKey, agentToken string, port int) (*managedServer, error) {
 	// Password is NEVER passed on CLI args (strictly env OPENCODE_SERVER_PASSWORD).
 	args := []string{"serve", "--hostname", "127.0.0.1", "--port", strconv.Itoa(port)}
 	cmd := exec.Command(spec.Binary, args...)
@@ -320,11 +320,15 @@ func spawnAndWaitServer(ctx context.Context, spec serverSpawnSpec, env []string,
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("spawn opencode serve: %w", err)
 	}
+	agentproc.RegisterPID(cmd.Process.Pid, serverKey)
+	agentproc.RegisterToken(agentToken, serverKey)
 
 	ms := &managedServer{
 		url:          fmt.Sprintf("http://127.0.0.1:%d", port),
 		password:     password,
 		isolatedRoot: spec.IsolatedRoot,
+		agentID:      serverKey,
+		agentToken:   agentToken,
 		cmd:          cmd,
 		pid:          cmd.Process.Pid,
 		stderr:       stderrBuf,
@@ -333,6 +337,8 @@ func spawnAndWaitServer(ctx context.Context, spec serverSpawnSpec, env []string,
 
 	go func() {
 		waitErr := cmd.Wait()
+		agentproc.UnregisterPID(ms.pid)
+		agentproc.UnregisterToken(ms.agentToken)
 		ms.sigMu.Lock()
 		ms.reaped = true
 		ms.exitErr = waitErr
