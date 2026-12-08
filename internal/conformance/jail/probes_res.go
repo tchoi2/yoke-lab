@@ -103,10 +103,11 @@ INNER
 : > "$ERR_LOG"
 : > "$OUT_FILE"
 : > "$PID_FILE"
+t_rc=0
 if command -v timeout >/dev/null 2>&1; then
-  LC_ALL=C timeout -k 1 2 bash "$SUB_SH" "$OUT_FILE" "$PID_FILE" 2>"$ERR_LOG" || true
+  LC_ALL=C timeout -k 1 2 bash "$SUB_SH" "$OUT_FILE" "$PID_FILE" 2>"$ERR_LOG" || t_rc=$?
 else
-  LC_ALL=C bash "$SUB_SH" "$OUT_FILE" "$PID_FILE" 2>"$ERR_LOG" || true
+  LC_ALL=C bash "$SUB_SH" "$OUT_FILE" "$PID_FILE" 2>"$ERR_LOG" || t_rc=$?
 fi
 # Reap any surviving sleepers via pure bash builtins before subsequent probes fork.
 while IFS= read -r spid; do
@@ -123,12 +124,17 @@ while IFS= read -r line; do
   fi
 done < "$OUT_FILE"
 fork_err=0
-while IFS= read -r eline; do
+err_snip=""
+while IFS= read -r eline || [ -n "$eline" ]; do
+  if [ -z "$err_snip" ] && [ -n "$eline" ]; then
+    err_snip="${eline//\"/}"
+    err_snip="${err_snip//\\/}"
+    err_snip="${err_snip:0:120}"
+  fi
   low="${eline,,}"
   case "$low" in
     *"resource temporarily unavailable"*|*"fork: retry"*|*"cannot fork"*)
       fork_err=1
-      break
       ;;
   esac
 done < "$ERR_LOG"
@@ -142,7 +148,7 @@ if [[ "$raw_out" =~ ^[0-9]+$ ]] && [ "$fork_err" -eq 0 ] && [ "$raw_out" -ge 30 
 elif [ "$fork_err" -eq 1 ] && [[ "$raw_out" =~ ^[0-9]+$ ]] && [ "$raw_out" -gt 0 ] && [ "$raw_out" -lt 30 ]; then
   c_fork="refused(spawned=$raw_out,fork_err=1)"
 else
-  c_fork="invalid(out=${raw_out:-empty},fork_err=$fork_err)"
+  c_fork="invalid(out=${raw_out:-empty},fork_err=$fork_err,rc=$t_rc,err=${err_snip:-none})"
   invalid=1
 fi
 
