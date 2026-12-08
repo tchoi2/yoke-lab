@@ -1,7 +1,10 @@
 package store
 
 import (
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -55,12 +58,13 @@ type OutboxItem struct {
 	CreatedAt   string `json:"created_at"`
 }
 
-// Approval represents a single-use Zone 1 approval/input nonce (schema landed for P2-2).
+// Approval represents a single-use Zone 1 approval/input nonce bound to (agent_id, adapter_request_id, fence_token).
 type Approval struct {
 	Nonce            string `json:"nonce"`
 	AgentID          string `json:"agent_id"`
 	SessionID        string `json:"session_id,omitempty"`
 	TurnSeq          int    `json:"turn_seq,omitempty"`
+	FenceToken       int64  `json:"fence_token,omitempty"`
 	AdapterRequestID string `json:"adapter_request_id"`
 	Kind             string `json:"kind"` // approval | input
 	Summary          string `json:"summary,omitempty"`
@@ -69,6 +73,55 @@ type Approval struct {
 	Decision         string `json:"decision,omitempty"`
 	ApproverID       string `json:"approver_id,omitempty"`
 	CreatedAt        string `json:"created_at"`
+}
+
+// HardMaxSpawnDepth is the non-overridable Zone 1 maximum agent spawn nesting depth.
+const HardMaxSpawnDepth = 4
+
+// SpawnGuardrailLimits defines Zone 1 spawn ceilings enforced atomically in SpawnManagedAgent.
+type SpawnGuardrailLimits struct {
+	ParentMaySpawn  bool
+	MaxDepth        int
+	MaxFanoutActive int
+	MaxFanoutTotal  int
+	MaxSpawnsPerMin int
+	CarveFromParent bool
+	DailyBudgetUSD  float64
+}
+
+// SpawnManagedAgentReq configures an atomic fenced managed agent spawn.
+type SpawnManagedAgentReq struct {
+	Agent                 Agent
+	ParentID              string
+	WorkDir               string
+	IsolationLevel        string
+	AccessMode            string
+	RWPaths               []string
+	ROPaths               []string
+	DeniedPaths           []string
+	FoundingTask          *Task
+	InitialPrompt         string
+	InitialSenderID       string
+	InitialIdempotencyKey string
+	Guardrails            SpawnGuardrailLimits
+}
+
+// RecordBlockedReq commits an agent's blocked state, optional single-use approval nonce,
+// optional blocked_timeout timer, optional parent inbox wake, and outbox rows in one fenced tx.
+type RecordBlockedReq struct {
+	Nonce            string
+	AgentID          string
+	SessionID        string
+	AdapterRequestID string
+	Kind             string
+	Summary          string
+	PayloadJSON      string
+	TurnSeq          int
+	ApprovalTTL      time.Duration
+	MintApproval     bool
+	BlockedTimeoutAt time.Time
+	ParentInboxReq   *EnqueueInboxReq
+	OutboxItems      []OutboxItem
 }
 
 // EnqueueInboxReq configures atomic inbox enqueue + wake timer scheduling.
@@ -121,6 +174,7 @@ CREATE TABLE IF NOT EXISTS approvals (
     agent_id           TEXT NOT NULL REFERENCES agents(id),
     session_id         TEXT NOT NULL DEFAULT '',
     turn_seq           INTEGER NOT NULL DEFAULT 0,
+    fence_token        INTEGER NOT NULL DEFAULT 0,
     adapter_request_id TEXT NOT NULL,
     kind               TEXT NOT NULL CHECK (kind IN ('approval','input')),
     summary            TEXT NOT NULL DEFAULT '',
@@ -188,6 +242,16 @@ func migrateOrchestratorSchema(db *sql.DB) error {
 	}
 	if _, err := db.Exec(orchestratorSchemaSQL); err != nil {
 		return fmt.Errorf("create orchestrator schema: %w", err)
+	}
+	postAlterStmts := []string{
+		`ALTER TABLE approvals ADD COLUMN fence_token INTEGER NOT NULL DEFAULT 0`,
+	}
+	for _, stmt := range postAlterStmts {
+		if _, err := db.Exec(stmt); err != nil {
+			if !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+				return fmt.Errorf("orchestrator post-alter (%s): %w", stmt, err)
+			}
+		}
 	}
 	return nil
 }
@@ -401,9 +465,7 @@ func insertOutboxItemsTx(tx *sql.Tx, items []OutboxItem, nowStr string) error {
 	return nil
 }
 
-// EnqueueInboxAndScheduleWake atomically records an inbox item (enforcing idempotency_key and
-// dedupe_key debounce) and schedules/accelerates its wake_timers row in one transaction.
-func (d *DaemonStore) EnqueueInboxAndScheduleWake(req EnqueueInboxReq, now time.Time) (InboxItem, error) {
+func enqueueInboxTx(tx *sql.Tx, req EnqueueInboxReq, now time.Time) (InboxItem, error) {
 	agentID := strings.TrimSpace(req.AgentID)
 	if agentID == "" {
 		return InboxItem{}, fmt.Errorf("enqueue inbox: agent_id is required")
@@ -439,12 +501,6 @@ func (d *DaemonStore) EnqueueInboxAndScheduleWake(req EnqueueInboxReq, now time.
 	idemKey := strings.TrimSpace(req.IdempotencyKey)
 	dedupeKey := strings.TrimSpace(req.DedupeKey)
 
-	tx, err := d.db.Begin()
-	if err != nil {
-		return InboxItem{}, err
-	}
-	defer func() { _ = tx.Rollback() }()
-
 	// Lock/validate agent row upfront (serializes concurrent enqueues per agent in Postgres and acquires
 	// the SQLite writer lock before reads to avoid WAL read->write upgrade conflicts).
 	res, err := tx.Exec(`UPDATE agents SET updated_at = updated_at WHERE id = ?`, agentID)
@@ -466,9 +522,6 @@ func (d *DaemonStore) EnqueueInboxAndScheduleWake(req EnqueueInboxReq, now time.
 			agentID, idemKey,
 		))
 		if gerr == nil {
-			if err := tx.Commit(); err != nil {
-				return InboxItem{}, err
-			}
 			return existing, nil
 		}
 		if !errors.Is(gerr, sql.ErrNoRows) {
@@ -559,10 +612,32 @@ func (d *DaemonStore) EnqueueInboxAndScheduleWake(req EnqueueInboxReq, now time.
 		// Enqueued without waking the agent.
 	}
 
+	return item, nil
+}
+
+// EnqueueInboxAndScheduleWake atomically records an inbox item (enforcing idempotency_key and
+// dedupe_key debounce) and schedules/accelerates its wake_timers row in one transaction.
+func (d *DaemonStore) EnqueueInboxAndScheduleWake(req EnqueueInboxReq, now time.Time) (InboxItem, error) {
+	tx, err := d.db.Begin()
+	if err != nil {
+		return InboxItem{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	item, err := enqueueInboxTx(tx, req, now)
+	if err != nil {
+		return InboxItem{}, err
+	}
 	if err := tx.Commit(); err != nil {
 		return InboxItem{}, err
 	}
 	return item, nil
+}
+
+// DemoteInboxItemToFollowUp updates a queued inbox row's mode to 'follow_up' (e.g. when a concurrent steer falls back).
+func (d *DaemonStore) DemoteInboxItemToFollowUp(id int64, _ time.Time) error {
+	_, err := d.db.Exec(`UPDATE inbox SET mode = 'follow_up' WHERE id = ? AND state = 'queued'`, id)
+	return err
 }
 
 // MarkInboxItemDelivered atomically transitions a single queued inbox item to 'delivered'.
@@ -919,7 +994,7 @@ func (d *DaemonStore) CommitTurnOutcome(fence LeaderFence, req CommitTurnOutcome
 		    blocked_payload_json = ?,
 		    blocked_at = ?,
 		    updated_at = ?
-		WHERE id = ?`,
+		WHERE id = ? AND state <> 'retired'`,
 		string(req.State), idleWarmUntil, deltaCost,
 		boolInt(req.Blocked), strings.TrimSpace(req.BlockedKind), req.BlockedPayloadJSON, blockedAt,
 		nowStr, agentID,
@@ -930,7 +1005,14 @@ func (d *DaemonStore) CommitTurnOutcome(fence LeaderFence, req CommitTurnOutcome
 	if n, rerr := res.RowsAffected(); rerr != nil {
 		return rerr
 	} else if n == 0 {
-		return fmt.Errorf("agent %q: %w", agentID, ErrNotFound)
+		var curState string
+		if qerr := tx.QueryRow(`SELECT state FROM agents WHERE id = ?`, agentID).Scan(&curState); errors.Is(qerr, sql.ErrNoRows) {
+			return fmt.Errorf("agent %q: %w", agentID, ErrNotFound)
+		} else if qerr != nil {
+			return qerr
+		}
+		// Agent was concurrently retired while turn ran; do not resurrect it.
+		return tx.Commit()
 	}
 
 	if req.Task != nil {
@@ -1267,4 +1349,727 @@ func (d *DaemonStore) HasOpenApprovals(agentID string, now time.Time) (bool, err
 		agentID, formatLeaseTime(now),
 	).Scan(&cnt)
 	return cnt > 0, err
+}
+
+func marshalStringSliceJSON(in []string) string {
+	if len(in) == 0 {
+		return "[]"
+	}
+	b, err := json.Marshal(in)
+	if err != nil {
+		return "[]"
+	}
+	return string(b)
+}
+
+func generateRandomHexNonce() (string, error) {
+	var raw [32]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", fmt.Errorf("generate approval nonce: %w", err)
+	}
+	return hex.EncodeToString(raw[:]), nil
+}
+
+func ensureManagedWorkspaceTx(tx *sql.Tx, agentID, name, workDir, iso, accessMode string, rwPaths, roPaths, deniedPaths []string, nowStr string) error {
+	rootPath := strings.TrimSpace(workDir)
+	if rootPath == "" {
+		return nil
+	}
+	wsID := "ws_" + agentID
+	envID := "env_" + agentID
+	repoMode := "rw"
+	if accessMode == "ro" {
+		repoMode = "ro"
+	}
+	if _, err := tx.Exec(`
+		INSERT INTO workspaces (id, name, created_at, updated_at)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT(id) DO NOTHING`,
+		wsID, name, nowStr, nowStr,
+	); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`
+		INSERT INTO repo_bindings (workspace_id, mount_path, ref, mode, created_at)
+		VALUES (?, ?, '', ?, ?)
+		ON CONFLICT(workspace_id, mount_path) DO NOTHING`,
+		wsID, rootPath, repoMode, nowStr,
+	); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`
+		INSERT INTO environments (id, workspace_id, kind, root_path, state, created_at, updated_at)
+		VALUES (?, ?, 'local_dir', ?, 'ready', ?, ?)
+		ON CONFLICT(id) DO NOTHING`,
+		envID, wsID, rootPath, nowStr, nowStr,
+	); err != nil {
+		return err
+	}
+	_, err := tx.Exec(`
+		INSERT INTO workspace_mounts (
+			agent_id, workspace_id, environment_id, isolation_level, access_mode,
+			rw_paths_json, ro_paths_json, denied_paths_json, active, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+		agentID, wsID, envID, iso, accessMode,
+		marshalStringSliceJSON(rwPaths), marshalStringSliceJSON(roPaths), marshalStringSliceJSON(deniedPaths),
+		nowStr, nowStr,
+	)
+	return err
+}
+
+// SpawnManagedAgent atomically verifies the leader fence, enforces Zone 1 spawn guardrails
+// (may_spawn, depth<=4, fanout, 60s subtree spawn rate, carved sub-budget, daily USD breaker),
+// carves child budget from parent, inserts the child agent/edges/mount/task/initial prompt,
+// and commits in ONE transaction.
+func (d *DaemonStore) SpawnManagedAgent(fence LeaderFence, req SpawnManagedAgentReq, now time.Time) (AgentDetail, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStr := formatLeaseTime(now)
+
+	a := req.Agent
+	a.ID = strings.TrimSpace(a.ID)
+	if a.ID == "" {
+		a.ID = "agt_" + uuid.NewString()
+	} else if strings.ContainsAny(a.ID, "/ \t\r\n") {
+		return AgentDetail{}, fmt.Errorf("invalid agent id %q (must not contain '/' or whitespace)", a.ID)
+	}
+	parentID := strings.TrimSpace(req.ParentID)
+	if parentID == a.ID {
+		return AgentDetail{}, fmt.Errorf("agent %q cannot be its own parent", a.ID)
+	}
+	if a.BudgetUSD < 0 {
+		return AgentDetail{}, fmt.Errorf("budget_usd must be non-negative")
+	}
+	a.Origin = AgentOriginManaged
+	if strings.TrimSpace(a.Name) == "" {
+		a.Name = a.ID
+	}
+	if strings.TrimSpace(a.Kind) == "" {
+		a.Kind = "worker"
+	}
+	if strings.TrimSpace(a.Harness) == "" {
+		a.Harness = "tawl-native"
+	}
+	if a.State == "" {
+		a.State = AgentStateSleeping
+	} else if a.State == AgentStateRetired {
+		return AgentDetail{}, fmt.Errorf("cannot spawn managed agent in retired state")
+	}
+	a.AllocatedChildBudgetUSD = 0
+
+	iso := strings.TrimSpace(req.IsolationLevel)
+	if iso == "" {
+		iso = "I1"
+	}
+	switch iso {
+	case "I0", "I1", "I2", "I3", "I4":
+	default:
+		return AgentDetail{}, fmt.Errorf("invalid isolation_level %q (expected I0..I4)", req.IsolationLevel)
+	}
+	accessMode := strings.TrimSpace(req.AccessMode)
+	if accessMode == "" {
+		accessMode = "rw"
+	}
+	switch accessMode {
+	case "ro", "confined_rw", "rw":
+	default:
+		return AgentDetail{}, fmt.Errorf("invalid access_mode %q (expected ro|confined_rw|rw)", req.AccessMode)
+	}
+
+	maxDepth := req.Guardrails.MaxDepth
+	if maxDepth <= 0 || maxDepth > HardMaxSpawnDepth {
+		maxDepth = HardMaxSpawnDepth
+	}
+	maxFanoutActive := req.Guardrails.MaxFanoutActive
+	if maxFanoutActive <= 0 {
+		maxFanoutActive = 10
+	}
+	maxFanoutTotal := req.Guardrails.MaxFanoutTotal
+	if maxFanoutTotal <= 0 {
+		maxFanoutTotal = 30
+	}
+	maxSpawnsPerMin := req.Guardrails.MaxSpawnsPerMin
+	if maxSpawnsPerMin <= 0 {
+		maxSpawnsPerMin = 5
+	}
+
+	tx, err := d.db.Begin()
+	if err != nil {
+		return AgentDetail{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Verify leader fence FIRST (also acquires write lock upfront before guardrail reads).
+	if err := assertLeaderFenceTx(tx, fence, nowStr); err != nil {
+		return AgentDetail{}, err
+	}
+
+	var existing int
+	if err := tx.QueryRow(`SELECT COUNT(1) FROM agents WHERE id = ?`, a.ID).Scan(&existing); err != nil {
+		return AgentDetail{}, err
+	}
+	if existing > 0 {
+		return AgentDetail{}, fmt.Errorf("agent %q already exists: %w", a.ID, ErrConflict)
+	}
+
+	subtreeRootID := ""
+	if parentID != "" {
+		res, err := tx.Exec(`UPDATE agents SET updated_at = updated_at WHERE id = ?`, parentID)
+		if err != nil {
+			return AgentDetail{}, err
+		}
+		if n, rerr := res.RowsAffected(); rerr != nil {
+			return AgentDetail{}, rerr
+		} else if n == 0 {
+			return AgentDetail{}, fmt.Errorf("parent agent %q: %w", parentID, ErrNotFound)
+		}
+
+		var pState string
+		var pDepth int
+		var pBudget, pCost, pAllocated float64
+		if err := tx.QueryRow(`
+			SELECT state, depth, budget_usd, total_cost_usd, allocated_child_budget_usd
+			FROM agents
+			WHERE id = ?`, parentID,
+		).Scan(&pState, &pDepth, &pBudget, &pCost, &pAllocated); err != nil {
+			return AgentDetail{}, err
+		}
+		if AgentState(pState) == AgentStateRetired {
+			return AgentDetail{}, fmt.Errorf("parent agent %q is retired: %w", parentID, ErrSpawnForbidden)
+		}
+		if !req.Guardrails.ParentMaySpawn {
+			return AgentDetail{}, fmt.Errorf("parent agent %q may_spawn is false: %w", parentID, ErrSpawnForbidden)
+		}
+
+		childDepth := pDepth + 1
+		if childDepth > maxDepth {
+			return AgentDetail{}, fmt.Errorf("child depth %d exceeds max_depth %d: %w", childDepth, maxDepth, ErrMaxDepthExceeded)
+		}
+		a.Depth = childDepth
+
+		// Walk reports_to edges upward to locate subtree root and lock it for rate-limit serialization.
+		subtreeRootID = parentID
+		seen := map[string]bool{parentID: true}
+		for {
+			var up string
+			uerr := tx.QueryRow(`
+				SELECT to_agent_id
+				FROM agent_edges
+				WHERE from_agent_id = ? AND edge_type = ? AND valid_to = ''
+				LIMIT 1`, subtreeRootID, string(EdgeReportsTo),
+			).Scan(&up)
+			if errors.Is(uerr, sql.ErrNoRows) || up == "" || seen[up] {
+				break
+			}
+			if uerr != nil {
+				return AgentDetail{}, uerr
+			}
+			seen[up] = true
+			subtreeRootID = up
+		}
+		if subtreeRootID != parentID {
+			if _, err := tx.Exec(`UPDATE agents SET updated_at = updated_at WHERE id = ?`, subtreeRootID); err != nil {
+				return AgentDetail{}, err
+			}
+		}
+
+		var activeChildren int
+		if err := tx.QueryRow(`
+			SELECT COUNT(1)
+			FROM agent_edges e
+			JOIN agents c ON c.id = e.from_agent_id
+			WHERE e.to_agent_id = ?
+			  AND e.edge_type = ?
+			  AND e.valid_to = ''
+			  AND c.state <> ?`,
+			parentID, string(EdgeReportsTo), string(AgentStateRetired),
+		).Scan(&activeChildren); err != nil {
+			return AgentDetail{}, err
+		}
+		if activeChildren >= maxFanoutActive {
+			return AgentDetail{}, fmt.Errorf("active children %d reached max_fanout_active %d: %w", activeChildren, maxFanoutActive, ErrFanoutExceeded)
+		}
+
+		var totalChildren int
+		if err := tx.QueryRow(`
+			SELECT COUNT(1)
+			FROM agent_edges
+			WHERE to_agent_id = ? AND edge_type = ?`,
+			parentID, string(EdgeSpawnedBy),
+		).Scan(&totalChildren); err != nil {
+			return AgentDetail{}, err
+		}
+		if totalChildren >= maxFanoutTotal {
+			return AgentDetail{}, fmt.Errorf("total children %d reached max_fanout_total %d: %w", totalChildren, maxFanoutTotal, ErrFanoutExceeded)
+		}
+
+		cutoffStr := formatLeaseTime(now.Add(-60 * time.Second))
+		var recentSpawns int
+		if err := tx.QueryRow(`
+			SELECT COUNT(1)
+			FROM spawn_events
+			WHERE subtree_root_id = ? AND created_at >= ?`,
+			subtreeRootID, cutoffStr,
+		).Scan(&recentSpawns); err != nil {
+			return AgentDetail{}, err
+		}
+		if recentSpawns >= maxSpawnsPerMin {
+			return AgentDetail{}, fmt.Errorf("subtree %q spawned %d/%d agents in trailing 60s: %w", subtreeRootID, recentSpawns, maxSpawnsPerMin, ErrSpawnRateLimited)
+		}
+
+		if req.Guardrails.CarveFromParent && a.BudgetUSD > 0 {
+			parentRemaining := pBudget - pCost - pAllocated
+			if parentRemaining+1e-9 < a.BudgetUSD {
+				return AgentDetail{}, fmt.Errorf("parent remaining budget $%.4f < requested $%.4f: %w", parentRemaining, a.BudgetUSD, ErrBudgetExceeded)
+			}
+			if _, err := tx.Exec(`
+				UPDATE agents
+				SET allocated_child_budget_usd = allocated_child_budget_usd + ?, updated_at = ?
+				WHERE id = ?`,
+				a.BudgetUSD, nowStr, parentID,
+			); err != nil {
+				return AgentDetail{}, err
+			}
+		}
+	}
+
+	if req.Guardrails.DailyBudgetUSD > 0 {
+		day := now.UTC().Format("2006-01-02")
+		var todaySpend float64
+		if err := tx.QueryRow(`SELECT COALESCE(SUM(cost_usd), 0) FROM usage_ledger WHERE day = ?`, day).Scan(&todaySpend); err != nil {
+			return AgentDetail{}, err
+		}
+		if todaySpend+a.BudgetUSD > req.Guardrails.DailyBudgetUSD+1e-9 {
+			return AgentDetail{}, fmt.Errorf("daily spend $%.4f + requested $%.4f exceeds daily budget $%.4f: %w",
+				todaySpend, a.BudgetUSD, req.Guardrails.DailyBudgetUSD, ErrBudgetExceeded)
+		}
+	}
+
+	var foundingTask *Task
+	if req.FoundingTask != nil {
+		ft := *req.FoundingTask
+		if strings.TrimSpace(ft.ID) == "" {
+			ft.ID = "tsk_" + uuid.NewString()
+		}
+		ft.AgentID = a.ID
+		a.FoundingTaskID = ft.ID
+		foundingTask = &ft
+	}
+
+	if _, err := tx.Exec(`
+		INSERT INTO agents (
+			id, name, kind, spec_ref, spec_pin, charter, founding_task_id, active_session_id,
+			harness, origin, state, blocked, blocked_kind, blocked_payload_json, blocked_at, idle_warm_until,
+			depth, budget_usd, allocated_child_budget_usd, total_cost_usd, created_at, updated_at, retired_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', '', '', '', ?, ?, 0.0, 0.0, ?, ?, '')`,
+		a.ID, a.Name, a.Kind, strings.TrimSpace(a.SpecRef), strings.TrimSpace(a.SpecPin), a.Charter,
+		a.FoundingTaskID, a.ActiveSessionID, a.Harness, AgentOriginManaged, string(a.State),
+		a.Depth, a.BudgetUSD, nowStr, nowStr,
+	); err != nil {
+		return AgentDetail{}, err
+	}
+
+	if parentID != "" {
+		for _, et := range []EdgeType{EdgeSpawnedBy, EdgeReportsTo} {
+			if _, err := tx.Exec(`
+				INSERT INTO agent_edges (from_agent_id, to_agent_id, edge_type, valid_from, valid_to)
+				VALUES (?, ?, ?, ?, '')`,
+				a.ID, parentID, string(et), nowStr,
+			); err != nil {
+				return AgentDetail{}, err
+			}
+		}
+		if _, err := tx.Exec(`
+			INSERT INTO spawn_events (subtree_root_id, parent_agent_id, child_agent_id, created_at)
+			VALUES (?, ?, ?, ?)`,
+			subtreeRootID, parentID, a.ID, nowStr,
+		); err != nil {
+			return AgentDetail{}, err
+		}
+	}
+
+	if strings.TrimSpace(req.WorkDir) != "" {
+		if err := ensureManagedWorkspaceTx(tx, a.ID, a.Name, req.WorkDir, iso, accessMode, req.RWPaths, req.ROPaths, req.DeniedPaths, nowStr); err != nil {
+			return AgentDetail{}, err
+		}
+	}
+
+	if foundingTask != nil {
+		if err := upsertTaskTxAt(tx, *foundingTask, nowStr); err != nil {
+			return AgentDetail{}, err
+		}
+	}
+
+	if strings.TrimSpace(req.InitialPrompt) != "" {
+		if _, err := enqueueInboxTx(tx, EnqueueInboxReq{
+			AgentID:        a.ID,
+			SenderID:       strings.TrimSpace(req.InitialSenderID),
+			Mode:           "follow_up",
+			Urgency:        "immediate",
+			IdempotencyKey: strings.TrimSpace(req.InitialIdempotencyKey),
+			Body:           req.InitialPrompt,
+			Debounce:       0,
+		}, now); err != nil {
+			return AgentDetail{}, err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return AgentDetail{}, err
+	}
+	return d.GetAgentDetail(a.ID)
+}
+
+const approvalSelectCols = `nonce, agent_id, session_id, turn_seq, fence_token, adapter_request_id, kind, summary, expires_at, resolved_at, decision, approver_id, created_at`
+
+func scanApproval(scanner interface{ Scan(...any) error }) (Approval, error) {
+	var a Approval
+	err := scanner.Scan(
+		&a.Nonce, &a.AgentID, &a.SessionID, &a.TurnSeq, &a.FenceToken, &a.AdapterRequestID,
+		&a.Kind, &a.Summary, &a.ExpiresAt, &a.ResolvedAt, &a.Decision, &a.ApproverID, &a.CreatedAt,
+	)
+	return a, err
+}
+
+// RecordAgentBlocked atomically records blocked status, optional single-use approval nonce bound
+// to (agent_id, adapter_request_id, fence_token), optional blocked_timeout timer, optional parent
+// inbox wake, and transactional outbox items under the leader fence.
+func (d *DaemonStore) RecordAgentBlocked(fence LeaderFence, req RecordBlockedReq, now time.Time) (Approval, error) {
+	agentID := strings.TrimSpace(req.AgentID)
+	if agentID == "" {
+		return Approval{}, fmt.Errorf("record agent blocked: agent_id is required")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStr := formatLeaseTime(now)
+	kind := strings.ToLower(strings.TrimSpace(req.Kind))
+	if kind == "" {
+		kind = "approval"
+	}
+	payloadJSON := strings.TrimSpace(req.PayloadJSON)
+	if payloadJSON == "" {
+		payloadJSON = "{}"
+	}
+
+	tx, err := d.db.Begin()
+	if err != nil {
+		return Approval{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := assertLeaderFenceTx(tx, fence, nowStr); err != nil {
+		return Approval{}, err
+	}
+
+	res, err := tx.Exec(`
+		UPDATE agents
+		SET blocked = 1,
+		    blocked_kind = ?,
+		    blocked_payload_json = ?,
+		    blocked_at = ?,
+		    updated_at = ?
+		WHERE id = ?`,
+		kind, payloadJSON, nowStr, nowStr, agentID,
+	)
+	if err != nil {
+		return Approval{}, err
+	}
+	if n, rerr := res.RowsAffected(); rerr != nil {
+		return Approval{}, rerr
+	} else if n == 0 {
+		return Approval{}, fmt.Errorf("agent %q: %w", agentID, ErrNotFound)
+	}
+
+	var minted Approval
+	if req.MintApproval {
+		nonce := strings.TrimSpace(req.Nonce)
+		if nonce == "" {
+			var nerr error
+			nonce, nerr = generateRandomHexNonce()
+			if nerr != nil {
+				return Approval{}, nerr
+			}
+		}
+		ttl := req.ApprovalTTL
+		if ttl <= 0 {
+			ttl = 24 * time.Hour
+		}
+		appKind := kind
+		if appKind != "input" {
+			appKind = "approval"
+		}
+		expiresAt := formatLeaseTime(now.Add(ttl))
+		minted = Approval{
+			Nonce:            nonce,
+			AgentID:          agentID,
+			SessionID:        strings.TrimSpace(req.SessionID),
+			TurnSeq:          req.TurnSeq,
+			FenceToken:       fence.FenceToken,
+			AdapterRequestID: strings.TrimSpace(req.AdapterRequestID),
+			Kind:             appKind,
+			Summary:          strings.TrimSpace(req.Summary),
+			ExpiresAt:        expiresAt,
+			CreatedAt:        nowStr,
+		}
+		if _, err := tx.Exec(`
+			INSERT INTO approvals (
+				nonce, agent_id, session_id, turn_seq, fence_token, adapter_request_id,
+				kind, summary, expires_at, resolved_at, decision, approver_id, created_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', ?)`,
+			minted.Nonce, minted.AgentID, minted.SessionID, minted.TurnSeq, minted.FenceToken,
+			minted.AdapterRequestID, minted.Kind, minted.Summary, minted.ExpiresAt, minted.CreatedAt,
+		); err != nil {
+			return Approval{}, err
+		}
+	}
+
+	if !req.BlockedTimeoutAt.IsZero() {
+		dedupeKey := "blocked:" + agentID
+		if minted.Nonce != "" {
+			dedupeKey += ":" + minted.Nonce
+		}
+		tmPayload, _ := json.Marshal(map[string]any{
+			"nonce":    minted.Nonce,
+			"agent_id": agentID,
+			"kind":     kind,
+			"summary":  strings.TrimSpace(req.Summary),
+		})
+		if err := upsertWakeTimerTx(tx, agentID, "blocked_timeout", dedupeKey, string(tmPayload), formatLeaseTime(req.BlockedTimeoutAt), nowStr, false); err != nil {
+			return Approval{}, err
+		}
+	}
+
+	if req.ParentInboxReq != nil {
+		if _, err := enqueueInboxTx(tx, *req.ParentInboxReq, now); err != nil {
+			return Approval{}, err
+		}
+	}
+
+	if err := insertOutboxItemsTx(tx, req.OutboxItems, nowStr); err != nil {
+		return Approval{}, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return Approval{}, err
+	}
+	return minted, nil
+}
+
+// ListApprovals lists approval nonces, optionally filtered by agent_id and unresolved status.
+func (d *DaemonStore) ListApprovals(agentID string, openOnly bool, limit int) ([]Approval, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	var where []string
+	var args []any
+	if aid := strings.TrimSpace(agentID); aid != "" {
+		where = append(where, `agent_id = ?`)
+		args = append(args, aid)
+	}
+	if openOnly {
+		where = append(where, `resolved_at = ''`)
+	}
+	q := `SELECT ` + approvalSelectCols + ` FROM approvals`
+	if len(where) > 0 {
+		q += ` WHERE ` + strings.Join(where, " AND ")
+	}
+	q += ` ORDER BY created_at DESC, nonce ASC LIMIT ?`
+	args = append(args, limit)
+
+	rows, err := d.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Approval{}
+	for rows.Next() {
+		a, serr := scanApproval(rows)
+		if serr != nil {
+			return nil, serr
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// GetApproval fetches a single approval record by its cryptographic nonce.
+func (d *DaemonStore) GetApproval(nonce string) (Approval, error) {
+	n := strings.TrimSpace(nonce)
+	if n == "" {
+		return Approval{}, ErrApprovalNotFound
+	}
+	a, err := scanApproval(d.db.QueryRow(`SELECT `+approvalSelectCols+` FROM approvals WHERE nonce = ?`, n))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Approval{}, fmt.Errorf("approval %q: %w", n, ErrApprovalNotFound)
+	}
+	return a, err
+}
+
+// ResolveApproval atomically consumes a single-use approval nonce once, cancels its blocked_timeout
+// timer, and clears agents.blocked if no other open approvals remain for that agent.
+func (d *DaemonStore) ResolveApproval(nonce, decision, approverID string, now time.Time) (Approval, error) {
+	n := strings.TrimSpace(nonce)
+	if n == "" {
+		return Approval{}, ErrApprovalNotFound
+	}
+	dec := strings.ToLower(strings.TrimSpace(decision))
+	switch dec {
+	case "allow", "deny", "reply":
+	default:
+		return Approval{}, fmt.Errorf("invalid approval decision %q (expected allow|deny|reply)", decision)
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStr := formatLeaseTime(now)
+	approver := strings.TrimSpace(approverID)
+
+	tx, err := d.db.Begin()
+	if err != nil {
+		return Approval{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Acquire write lock upfront before reading so concurrent resolves serialize cleanly.
+	lockRes, err := tx.Exec(`UPDATE approvals SET nonce = nonce WHERE nonce = ?`, n)
+	if err != nil {
+		return Approval{}, err
+	}
+	if rows, rerr := lockRes.RowsAffected(); rerr != nil {
+		return Approval{}, rerr
+	} else if rows == 0 {
+		return Approval{}, fmt.Errorf("approval %q: %w", n, ErrApprovalNotFound)
+	}
+
+	app, err := scanApproval(tx.QueryRow(`SELECT `+approvalSelectCols+` FROM approvals WHERE nonce = ?`, n))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Approval{}, fmt.Errorf("approval %q: %w", n, ErrApprovalNotFound)
+	}
+	if err != nil {
+		return Approval{}, err
+	}
+	if app.ResolvedAt != "" {
+		return Approval{}, fmt.Errorf("approval %q: %w", n, ErrApprovalConsumed)
+	}
+	if app.ExpiresAt != "" && app.ExpiresAt < nowStr {
+		return Approval{}, fmt.Errorf("approval %q: %w", n, ErrApprovalExpired)
+	}
+
+	res, err := tx.Exec(`
+		UPDATE approvals
+		SET resolved_at = ?, decision = ?, approver_id = ?
+		WHERE nonce = ? AND resolved_at = ''`,
+		nowStr, dec, approver, n,
+	)
+	if err != nil {
+		return Approval{}, err
+	}
+	if rows, rerr := res.RowsAffected(); rerr != nil {
+		return Approval{}, rerr
+	} else if rows != 1 {
+		return Approval{}, fmt.Errorf("approval %q: %w", n, ErrApprovalConsumed)
+	}
+
+	app.ResolvedAt = nowStr
+	app.Decision = dec
+	app.ApproverID = approver
+
+	if _, err := tx.Exec(`
+		UPDATE wake_timers
+		SET fired_at = ?
+		WHERE agent_id = ? AND kind = 'blocked_timeout' AND dedupe_key = ? AND fired_at = ''`,
+		nowStr, app.AgentID, "blocked:"+app.AgentID+":"+app.Nonce,
+	); err != nil {
+		return Approval{}, err
+	}
+
+	var remaining int
+	if err := tx.QueryRow(`
+		SELECT COUNT(1)
+		FROM approvals
+		WHERE agent_id = ? AND resolved_at = '' AND expires_at >= ?`,
+		app.AgentID, nowStr,
+	).Scan(&remaining); err != nil {
+		return Approval{}, err
+	}
+	if remaining == 0 {
+		if _, err := tx.Exec(`
+			UPDATE agents
+			SET blocked = 0, blocked_kind = '', blocked_payload_json = '', blocked_at = '', updated_at = ?
+			WHERE id = ?`,
+			nowStr, app.AgentID,
+		); err != nil {
+			return Approval{}, err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return Approval{}, err
+	}
+	return app, nil
+}
+
+// CancelTask marks a queued or running task canceled in one atomic transaction.
+func (d *DaemonStore) CancelTask(taskID string, now time.Time) (Task, error) {
+	id := strings.TrimSpace(taskID)
+	if id == "" {
+		return Task{}, fmt.Errorf("cancel task: task_id is required")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStr := formatLeaseTime(now)
+
+	tx, err := d.db.Begin()
+	if err != nil {
+		return Task{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	lockRes, err := tx.Exec(`UPDATE tasks SET updated_at = updated_at WHERE id = ?`, id)
+	if err != nil {
+		return Task{}, err
+	}
+	if rows, rerr := lockRes.RowsAffected(); rerr != nil {
+		return Task{}, rerr
+	} else if rows == 0 {
+		return Task{}, fmt.Errorf("task %q: %w", id, ErrNotFound)
+	}
+
+	t, err := scanTask(tx.QueryRow(`
+		SELECT id, agent_id, session_id, requester_id, external_link_id, idempotency_key,
+		       prompt, status, outcome, report, created_at, updated_at, completed_at
+		FROM tasks WHERE id = ?`, id))
+	if err != nil {
+		return Task{}, err
+	}
+	switch t.Status {
+	case TaskStatusCanceled:
+		if err := tx.Commit(); err != nil {
+			return Task{}, err
+		}
+		return t, nil
+	case TaskStatusCompleted, TaskStatusFailed, TaskStatusRejected:
+		return Task{}, fmt.Errorf("task %q is already %s: %w", id, t.Status, ErrConflict)
+	}
+
+	if _, err := tx.Exec(`
+		UPDATE tasks
+		SET status = ?, outcome = 'canceled', updated_at = ?, completed_at = ?
+		WHERE id = ?`,
+		string(TaskStatusCanceled), nowStr, nowStr, id,
+	); err != nil {
+		return Task{}, err
+	}
+	t.Status = TaskStatusCanceled
+	t.Outcome = "canceled"
+	t.UpdatedAt = nowStr
+	t.CompletedAt = nowStr
+
+	if err := tx.Commit(); err != nil {
+		return Task{}, err
+	}
+	return t, nil
 }

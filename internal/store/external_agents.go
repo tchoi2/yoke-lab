@@ -502,10 +502,14 @@ func (d *DaemonStore) RetireAgent(id string, childPolicy RetireChildPolicy, now 
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err := scanAgent(tx.QueryRow(`SELECT `+agentSelectCols+` FROM agents WHERE id = ?`, id)); errors.Is(err, sql.ErrNoRows) {
-		return Agent{}, fmt.Errorf("agent %q: %w", id, ErrNotFound)
-	} else if err != nil {
+	res, err := tx.Exec(`UPDATE agents SET updated_at = updated_at WHERE id = ?`, id)
+	if err != nil {
 		return Agent{}, err
+	}
+	if n, rerr := res.RowsAffected(); rerr != nil {
+		return Agent{}, rerr
+	} else if n == 0 {
+		return Agent{}, fmt.Errorf("agent %q: %w", id, ErrNotFound)
 	}
 
 	type activeChildEdge struct {
@@ -540,10 +544,69 @@ func (d *DaemonStore) RetireAgent(id string, childPolicy RetireChildPolicy, now 
 	}
 
 	retireOne := func(agentID string) error {
+		var curState string
+		var budgetUSD, totalCostUSD, allocatedChildUSD float64
+		if err := tx.QueryRow(`
+			SELECT state, budget_usd, total_cost_usd, allocated_child_budget_usd
+			FROM agents
+			WHERE id = ?`, agentID,
+		).Scan(&curState, &budgetUSD, &totalCostUSD, &allocatedChildUSD); err != nil {
+			return err
+		}
+		if AgentState(curState) == AgentStateRetired {
+			// Idempotent: never return carved budget twice for an already-retired agent.
+			return nil
+		}
+
+		unspent := budgetUSD - totalCostUSD - allocatedChildUSD
+		if unspent < 0 {
+			unspent = 0
+		}
+		if unspent > 0 {
+			var parentID string
+			perr := tx.QueryRow(`
+				SELECT to_agent_id
+				FROM agent_edges
+				WHERE from_agent_id = ? AND edge_type = ? AND valid_to = ''
+				LIMIT 1`, agentID, string(EdgeReportsTo),
+			).Scan(&parentID)
+			if errors.Is(perr, sql.ErrNoRows) {
+				perr = tx.QueryRow(`
+					SELECT to_agent_id
+					FROM agent_edges
+					WHERE from_agent_id = ? AND edge_type = ?
+					ORDER BY id DESC
+					LIMIT 1`, agentID, string(EdgeSpawnedBy),
+				).Scan(&parentID)
+			}
+			if perr != nil && !errors.Is(perr, sql.ErrNoRows) {
+				return perr
+			}
+			if parentID != "" {
+				if _, err := tx.Exec(`
+					UPDATE agents
+					SET allocated_child_budget_usd = CASE
+					        WHEN allocated_child_budget_usd > ? THEN allocated_child_budget_usd - ?
+					        ELSE 0.0
+					    END,
+					    updated_at = ?
+					WHERE id = ?`,
+					unspent, unspent, nowStr, parentID,
+				); err != nil {
+					return err
+				}
+			}
+		}
+
 		if _, err := tx.Exec(`
 			UPDATE agents
 			SET state = ?,
 			    retired_at = CASE WHEN retired_at <> '' THEN retired_at ELSE ? END,
+			    blocked = 0,
+			    blocked_kind = '',
+			    blocked_payload_json = '',
+			    blocked_at = '',
+			    idle_warm_until = '',
 			    updated_at = ?
 			WHERE id = ?`,
 			string(AgentStateRetired), nowStr, nowStr, agentID,
@@ -562,6 +625,22 @@ func (d *DaemonStore) RetireAgent(id string, childPolicy RetireChildPolicy, now 
 			UPDATE sessions_index
 			SET archived = 1, updated_at = ?
 			WHERE id = ? AND archived = 0`,
+			nowStr, agentID,
+		); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`
+			UPDATE wake_timers
+			SET fired_at = ?
+			WHERE agent_id = ? AND fired_at = ''`,
+			nowStr, agentID,
+		); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`
+			UPDATE approvals
+			SET resolved_at = ?, decision = 'canceled'
+			WHERE agent_id = ? AND resolved_at = ''`,
 			nowStr, agentID,
 		); err != nil {
 			return err
@@ -622,8 +701,10 @@ func (d *DaemonStore) RetireAgent(id string, childPolicy RetireChildPolicy, now 
 			queue = append(queue, next...)
 			order = append(order, next...)
 		}
-		for _, targetID := range order {
-			if err := retireOne(targetID); err != nil {
+		// Retire bottom-up (leaves first) so child unspent carved budget returns to parent
+		// before parent computes its own unspent budget to return to grandparent.
+		for i := len(order) - 1; i >= 0; i-- {
+			if err := retireOne(order[i]); err != nil {
 				return Agent{}, err
 			}
 		}
