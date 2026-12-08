@@ -1,0 +1,118 @@
+package jail
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+	"text/tabwriter"
+
+	"github.com/tchoi2/tawl/internal/conformance"
+)
+
+// FormatTable renders the HostFingerprint header, per-property matrix, and
+// per-probe details as aligned ASCII tables.
+func FormatTable(rep Report) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "TAWL Jail Conformance Tier (%s) | sandbox=%s (%s) | PASS=%d GAP=%d FAIL=%d INVALID=%d\n",
+		rep.SchemaVersion, rep.Provider, rep.IsolationLevel, rep.TotalPass, rep.TotalGap, rep.TotalFail, rep.TotalInvalid)
+	for _, line := range rep.Host.SummaryLines() {
+		fmt.Fprintln(&b, "  "+line)
+	}
+	if rep.Prereqs.Detail != "" {
+		fmt.Fprintf(&b, "  Prereqs: supported=%v | %s\n", rep.Prereqs.Supported, rep.Prereqs.Detail)
+	}
+	fmt.Fprintln(&b)
+
+	tw := tabwriter.NewWriter(&b, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(tw, "PROPERTY\tSTATUS\tENFORCED\tREADBACK\tCONTROL\tDURATION_MS\tDETAIL")
+	fmt.Fprintln(tw, "--------\t------\t--------\t--------\t-------\t-----------\t------")
+	for _, p := range rep.Properties {
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%d\t%s\n",
+			p.ID, p.Status, p.EnforcedSummary, p.ReadbackSummary, p.ControlSummary, p.DurationMS, p.Detail)
+	}
+	_ = tw.Flush()
+
+	fmt.Fprintln(&b, "\nPer-Probe Details:")
+	pw := tabwriter.NewWriter(&b, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(pw, "PROPERTY\tPROBE\tLANG\tENFORCED\tCONTROL\tDETAIL")
+	fmt.Fprintln(pw, "--------\t-----\t----\t--------\t-------\t------")
+	for _, prop := range rep.Properties {
+		for _, pr := range prop.Probes {
+			fmt.Fprintf(pw, "%s\t%s\t%s\t%s\t%s\t%s\n",
+				prop.Code, pr.Name, pr.Language, pr.Enforced, pr.Control, pr.Detail)
+		}
+	}
+	_ = pw.Flush()
+
+	return b.String()
+}
+
+// FormatMarkdown renders a GitHub-flavored Markdown report with HostFingerprint
+// metadata, the P1-P13 property matrix, and per-probe details.
+func FormatMarkdown(rep Report) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "# TAWL Jail Conformance Report\n\n")
+	fmt.Fprintf(&b, "- **Schema:** `%s`\n", rep.SchemaVersion)
+	fmt.Fprintf(&b, "- **Sandbox:** `%s` (`%s`)\n", rep.Provider, rep.IsolationLevel)
+	fmt.Fprintf(&b, "- **Summary:** **%d PASS** / **%d GAP** / **%d FAIL** / **%d INVALID**\n",
+		rep.TotalPass, rep.TotalGap, rep.TotalFail, rep.TotalInvalid)
+	if rep.Prereqs.Detail != "" {
+		fmt.Fprintf(&b, "- **Prerequisites:** supported=`%v` (%s)\n", rep.Prereqs.Supported, escapeMD(rep.Prereqs.Detail))
+	}
+
+	fmt.Fprintf(&b, "\n## Host Fingerprint\n\n")
+	for _, line := range rep.Host.SummaryLines() {
+		fmt.Fprintf(&b, "- %s\n", line)
+	}
+
+	fmt.Fprintf(&b, "\n## Property Matrix (P1–P13)\n\n")
+	fmt.Fprintln(&b, "| Property | Status | Enforced | Readback | Control | Duration (ms) | Detail |")
+	fmt.Fprintln(&b, "| :--- | :---: | :---: | :---: | :---: | ---: | :--- |")
+	for _, p := range rep.Properties {
+		fmt.Fprintf(&b, "| `%s` | %s | %s | %s | %s | %d | %s |\n",
+			p.ID, statusBadge(p.Status), escapeMD(p.EnforcedSummary), escapeMD(p.ReadbackSummary),
+			escapeMD(p.ControlSummary), p.DurationMS, escapeMD(p.Detail))
+	}
+
+	fmt.Fprintf(&b, "\n## Per-Probe Details\n\n")
+	fmt.Fprintln(&b, "| Property | Probe | Language | Enforced | Control | Detail |")
+	fmt.Fprintln(&b, "| :--- | :--- | :---: | :---: | :---: | :--- |")
+	for _, prop := range rep.Properties {
+		for _, pr := range prop.Probes {
+			fmt.Fprintf(&b, "| `%s` | `%s` | `%s` | %s | %s | %s |\n",
+				prop.Code, pr.Name, pr.Language, pr.Enforced, pr.Control, escapeMD(pr.Detail))
+		}
+	}
+
+	return b.String()
+}
+
+// FormatJSON renders the jail conformance Report as indented JSON.
+func FormatJSON(rep Report) (string, error) {
+	b, err := json.MarshalIndent(rep, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	return string(b) + "\n", nil
+}
+
+func statusBadge(st conformance.TaskStatus) string {
+	switch st {
+	case conformance.StatusPass:
+		return "PASS"
+	case conformance.StatusGap:
+		return "GAP"
+	case conformance.StatusFail:
+		return "**FAIL**"
+	case conformance.StatusInvalid:
+		return "**INVALID**"
+	default:
+		return string(st)
+	}
+}
+
+func escapeMD(s string) string {
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "|", "\\|")
+	return strings.TrimSpace(s)
+}

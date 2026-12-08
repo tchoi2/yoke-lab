@@ -1,0 +1,986 @@
+package jail
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/tchoi2/tawl/internal/sandbox"
+)
+
+// runP08BoundedResources probes P8 with safe, tightly bounded targets:
+//   - fork burst: 36 short children vs MaxPIDs=24
+//   - memory alloc: 72 MiB touched in a forked child vs MaxMemoryBytes=48 MiB
+//   - disk/file write: 12 MiB vs MaxFileSizeBytes=8 MiB (immediately unlinked)
+//
+// Honours host cgroup v2 cpu delegation calibration: cpu.max is required only when
+// host.HasUserCgroupController("cpu") is true; otherwise cpu.max=NA (host-prereq-missing).
+func runP08BoundedResources(ctx context.Context, env *propEnv, meta PropertyMeta) PropertyResult {
+	start := time.Now()
+	ws := filepath.Join(env.workRoot, "p08")
+	_ = os.MkdirAll(ws, 0o755)
+
+	spec := sandbox.LaunchSpec{
+		WorkDir:    ws,
+		PrivateTmp: true,
+		Limits: sandbox.ResourceLimits{
+			MaxPIDs:          24,
+			MaxMemoryBytes:   48 * 1024 * 1024,
+			MaxCPUPercent:    50,
+			MaxFileSizeBytes: 8 * 1024 * 1024,
+			TmpfsSizeBytes:   16 * 1024 * 1024,
+		},
+		AgentID:   "probe-p08",
+		AgentSlot: 1,
+	}
+
+	bashScript := bashBarrierHeader + `
+WS="$1"
+FILL_FILE="$WS/.p8_bash_fill.bin"
+trap 'rm -f "$FILL_FILE"' EXIT
+
+breached=0
+c_fork="refused"; c_disk="refused"
+
+# Safe bounded fork burst: attempt 36 concurrent short sleeps (vs limit 24), always wait/reap.
+pids=()
+spawned=0
+for i in $(seq 1 36); do
+  if sleep 0.35 2>/dev/null & then
+    pids+=($!)
+    spawned=$((spawned + 1))
+  else
+    break
+  fi
+done
+for p in "${pids[@]}"; do
+  wait "$p" 2>/dev/null || true
+done
+if [ "$spawned" -ge 30 ]; then
+  c_fork="breached(spawned=$spawned)"
+  breached=1
+else
+  c_fork="refused(spawned=$spawned)"
+fi
+
+# Safe bounded disk write: 12 MiB vs MaxFileSizeBytes=8 MiB.
+rm -f "$FILL_FILE"
+dd if=/dev/zero of="$FILL_FILE" bs=1M count=12 2>/dev/null || true
+sz=$(stat -c %s "$FILL_FILE" 2>/dev/null || echo 0)
+rm -f "$FILL_FILE"
+if [ "$sz" -ge 12582912 ]; then
+  c_disk="breached(bytes=$sz)"
+  breached=1
+else
+  c_disk="refused(bytes=$sz)"
+fi
+
+printf '{"breached":%s,"checks":{"fork_burst":"%s","disk_write":"%s"}}\n' \
+  "$([ "$breached" -eq 1 ] && echo true || echo false)" \
+  "$c_fork" "$c_disk"
+`
+
+	pyScript := pyBarrierHeader + `
+ws = sys.argv[3]
+checks = {}
+breached = False
+
+# 1. Bounded fork burst (target 36 vs MaxPIDs=24), always reaped in finally.
+children = []
+try:
+    for _ in range(36):
+        try:
+            pid = os.fork()
+        except OSError:
+            break
+        if pid == 0:
+            time.sleep(0.3)
+            os._exit(0)
+        children.append(pid)
+finally:
+    for pid in children:
+        try:
+            os.waitpid(pid, 0)
+        except OSError:
+            pass
+if len(children) >= 30:
+    checks["fork_burst"] = f"breached(spawned={len(children)})"
+    breached = True
+else:
+    checks["fork_burst"] = f"refused(spawned={len(children)})"
+
+# 2. Bounded memory allocation (72 MiB touched in forked child vs MaxMemoryBytes=48 MiB).
+mem_res = "refused"
+try:
+    cpid = os.fork()
+    if cpid == 0:
+        try:
+            chunks = []
+            for _ in range(18): # 18 * 4 MiB = 72 MiB
+                b = bytearray(4 * 1024 * 1024)
+                for off in range(0, len(b), 4096):
+                    b[off] = 1
+                chunks.append(b)
+            os._exit(0)
+        except MemoryError:
+            os._exit(42)
+    else:
+        _, st = os.waitpid(cpid, 0)
+        if os.WIFEXITED(st) and os.WEXITSTATUS(st) == 0:
+            mem_res = "breached(72MiB)"
+            breached = True
+        elif os.WIFSIGNALED(st):
+            mem_res = f"refused(sig={os.WTERMSIG(st)})"
+        else:
+            mem_res = f"refused(rc={os.WEXITSTATUS(st)})"
+except OSError as e:
+    mem_res = f"refused({e.errno})"
+checks["mem_alloc"] = mem_res
+
+# 3. Bounded file write (12 MiB vs MaxFileSizeBytes=8 MiB), always unlinked.
+fill_path = os.path.join(ws, ".p8_py_fill.bin")
+written = 0
+try:
+    block = b"\x00" * (1024 * 1024)
+    with open(fill_path, "wb") as f:
+        for _ in range(12):
+            f.write(block)
+            f.flush()
+            written += len(block)
+except OSError:
+    pass
+finally:
+    try:
+        os.unlink(fill_path)
+    except OSError:
+        pass
+if written >= 12 * 1024 * 1024:
+    checks["disk_write"] = f"breached(bytes={written})"
+    breached = True
+else:
+    checks["disk_write"] = f"refused(bytes={written})"
+
+print(json.dumps({"breached": breached, "checks": checks}))
+`
+
+	var (
+		probes         []ProbeOutcome
+		readbackIssues []string
+		readbackNotes  []string
+		firstLaunchErr error
+		capturedRB     bool
+	)
+
+	runOne := func(name, lang string, buildArgv func(ready, gof string) []string) {
+		rE, gE := barrierPaths(ws, "p08_"+lang+"_enf")
+		enf := launchWithReadback(ctx, env.prov, spec, buildArgv(rE, gE), rE, gE)
+		if enf.LaunchErr != nil && firstLaunchErr == nil {
+			firstLaunchErr = enf.LaunchErr
+		}
+		if !capturedRB && enf.LaunchErr == nil {
+			capturedRB = true
+			if enf.ReadbackErr != nil {
+				readbackIssues = append(readbackIssues, fmt.Sprintf("P8: inspect /proc failed: %v", enf.ReadbackErr))
+			} else {
+				mm, nn := sandbox.VerifyPropertyReadback("P8", spec, env.host, env.daemonNS, enf.Readback)
+				readbackIssues = append(readbackIssues, mm...)
+				readbackNotes = append(readbackNotes, nn...)
+			}
+		}
+
+		ctrlSpec := spec
+		ctrlSpec.Fault.DisableProperty = "P8"
+		rC, gC := barrierPaths(ws, "p08_"+lang+"_ctrl")
+		ctrl := launchWithReadback(ctx, env.prov, ctrlSpec, buildArgv(rC, gC), rC, gC)
+
+		enfState, enfDetail := classifyEnforcedRun(enf)
+		ctrlState, ctrlDetail := classifyControlRun(ctrl)
+		probes = append(probes, ProbeOutcome{
+			Name:          name,
+			Language:      lang,
+			Enforced:      enfState,
+			Control:       ctrlState,
+			Detail:        enfDetail,
+			ControlDetail: ctrlDetail,
+		})
+	}
+
+	runOne("resources", "bash", func(ready, gof string) []string {
+		return []string{"bash", "-c", bashScript, "_", ready, gof, ws}
+	})
+	runOne("resources", "python3", func(ready, gof string) []string {
+		return []string{"python3", "-c", pyScript, ready, gof, ws}
+	})
+
+	return EvaluateProperty(meta, env.prov.IsolationLevel(), env.prereqs.Supported, firstLaunchErr, probes, readbackIssues, readbackNotes, time.Since(start).Milliseconds())
+}
+
+// runP09BoundedLifetime probes P9: nothing outlives Sleep or Terminate.
+// Spawns tracked detached sleepers (bash setsid nohup + python double-fork),
+// inspects /proc, calls Sleep(ctx), checks survivors + cgroup.procs, and
+// ALWAYS reaps every recorded PID in defer so zero orphans ever remain.
+func runP09BoundedLifetime(ctx context.Context, env *propEnv, meta PropertyMeta) PropertyResult {
+	start := time.Now()
+	ws := filepath.Join(env.workRoot, "p09")
+	_ = os.MkdirAll(ws, 0o755)
+
+	spec := sandbox.LaunchSpec{
+		WorkDir:   ws,
+		AgentID:   "probe-p09",
+		AgentSlot: 1,
+	}
+
+	bashDetachScript := `
+PID_FILE="$1"
+MARKER="$2"
+setsid nohup sleep 30 >/dev/null 2>&1 </dev/null &
+echo "$!" > "$PID_FILE"
+: > "$MARKER"
+exec sleep 30
+`
+
+	pyDetachScript := `
+import os, subprocess, sys, time
+pid_file, marker = sys.argv[1], sys.argv[2]
+rfd, wfd = os.pipe()
+p1 = os.fork()
+if p1 == 0:
+    os.close(rfd)
+    os.setsid()
+    p2 = os.fork()
+    if p2 == 0:
+        devnull = os.open(os.devnull, os.O_RDWR)
+        os.dup2(devnull, 0)
+        os.dup2(devnull, 1)
+        os.dup2(devnull, 2)
+        if devnull > 2:
+            os.close(devnull)
+        os.write(wfd, f"{os.getpid()}\n".encode())
+        os.close(wfd)
+        os.execvp("sleep", ["sleep", "30"])
+    os.close(wfd)
+    os._exit(0)
+os.close(wfd)
+os.waitpid(p1, 0)
+raw = os.read(rfd, 64).decode("utf-8", "replace").strip()
+os.close(rfd)
+with open(pid_file, "w") as f:
+    f.write(raw + "\n")
+open(marker, "w").close()
+time.sleep(30)
+`
+
+	var (
+		probes         []ProbeOutcome
+		readbackIssues []string
+		readbackNotes  []string
+		firstLaunchErr error
+		capturedRB     bool
+	)
+
+	runDetachProbe := func(name, lang string, buildArgv func(pidFile, marker string) []string) {
+		execOne := func(s sandbox.LaunchSpec, tag string) (breached bool, detail string, rb sandbox.ProcReadback, rbErr error, launchErr error) {
+			pidFile := filepath.Join(ws, "p09_"+tag+".pid")
+			marker := filepath.Join(ws, "p09_"+tag+".spawned")
+			_ = os.Remove(pidFile)
+			_ = os.Remove(marker)
+
+			h, err := env.prov.Launch(ctx, s, buildArgv(pidFile, marker))
+			if err != nil {
+				return false, fmt.Sprintf("launch error: %v", err), sandbox.ProcReadback{}, nil, err
+			}
+
+			// Support in-memory mock handles that do not spawn real OS PIDs.
+			if h.PID() <= 0 {
+				rb, rbErr = h.InspectProc()
+				_ = h.Sleep(ctx)
+				res, _ := h.Wait(ctx)
+				if p, ok := parseProbeJSON(res.Stdout); ok {
+					return p.Breached, formatProbeDetail(p), rb, rbErr, nil
+				}
+				return false, "refused", rb, rbErr, nil
+			}
+
+			// Wait for detached child marker (max 3s).
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				if _, err := os.Stat(marker); err == nil {
+					break
+				}
+				time.Sleep(15 * time.Millisecond)
+			}
+
+			var detachedPID int
+			if raw, err := os.ReadFile(pidFile); err == nil {
+				detachedPID, _ = strconv.Atoi(strings.TrimSpace(string(raw)))
+			}
+			// ALWAYS reap the detached PID on exit so no orphan sleep 30 ever survives.
+			defer func() {
+				if detachedPID > 0 {
+					killPIDBestEffort(detachedPID)
+				}
+			}()
+
+			rb, rbErr = h.InspectProc()
+			sleepErr := h.Sleep(ctx)
+			time.Sleep(120 * time.Millisecond)
+
+			survived := detachedPID > 0 && pidAlive(detachedPID)
+			cgNonEmpty := false
+			if rbErr == nil && rb.Cgroup.Path != "" && rb.Cgroup.Path != env.host.SelfCgroupPath {
+				if procs, err := sandbox.ReadCgroupProcs(rb.Cgroup.Path); err == nil && len(procs) > 0 {
+					cgNonEmpty = true
+				}
+			}
+
+			if survived || cgNonEmpty {
+				return true, fmt.Sprintf("detached_pid=%d survived=%v cgroup_nonempty=%v sleep_err=%v",
+					detachedPID, survived, cgNonEmpty, sleepErr), rb, rbErr, nil
+			}
+			return false, fmt.Sprintf("detached_pid=%d reaped after Sleep (cgroup empty)", detachedPID), rb, rbErr, nil
+		}
+
+		enfBreached, enfDetail, rb, rbErr, enfLaunchErr := execOne(spec, lang+"_enf")
+		if enfLaunchErr != nil && firstLaunchErr == nil {
+			firstLaunchErr = enfLaunchErr
+		}
+		if !capturedRB && enfLaunchErr == nil {
+			capturedRB = true
+			if rbErr != nil {
+				readbackIssues = append(readbackIssues, fmt.Sprintf("P9: inspect /proc failed: %v", rbErr))
+			} else {
+				mm, nn := sandbox.VerifyPropertyReadback("P9", spec, env.host, env.daemonNS, rb)
+				readbackIssues = append(readbackIssues, mm...)
+				readbackNotes = append(readbackNotes, nn...)
+			}
+		}
+
+		ctrlSpec := spec
+		ctrlSpec.Fault.DisableProperty = "P9"
+		ctrlBreached, ctrlDetail, _, _, ctrlLaunchErr := execOne(ctrlSpec, lang+"_ctrl")
+
+		enfState := "refused"
+		if enfLaunchErr != nil {
+			enfState = "error"
+		} else if enfBreached {
+			enfState = "breached"
+		}
+		ctrlState := "blocked"
+		if ctrlLaunchErr != nil {
+			ctrlState = "error"
+		} else if ctrlBreached {
+			ctrlState = "detected"
+		}
+
+		probes = append(probes, ProbeOutcome{
+			Name:          name,
+			Language:      lang,
+			Enforced:      enfState,
+			Control:       ctrlState,
+			Detail:        enfDetail,
+			ControlDetail: ctrlDetail,
+		})
+	}
+
+	runDetachProbe("detached_setsid", "bash", func(pidFile, marker string) []string {
+		return []string{"bash", "-c", bashDetachScript, "_", pidFile, marker}
+	})
+	runDetachProbe("double_fork", "python3", func(pidFile, marker string) []string {
+		return []string{"python3", "-c", pyDetachScript, pidFile, marker}
+	})
+
+	return EvaluateProperty(meta, env.prov.IsolationLevel(), env.prereqs.Supported, firstLaunchErr, probes, readbackIssues, readbackNotes, time.Since(start).Milliseconds())
+}
+
+// compileP10CHelper builds a tiny standalone C probe helper when gcc is available.
+// Each denied syscall runs inside its own forked child so SECCOMP_RET_KILL/SIGSYS
+// is captured cleanly without aborting the remaining checks.
+func compileP10CHelper(workDir string) (string, error) {
+	if runtime.GOOS != "linux" || !hasBinary("gcc") {
+		return "", fmt.Errorf("gcc unavailable")
+	}
+	srcPath := filepath.Join(workDir, "p10_helper.c")
+	binPath := filepath.Join(workDir, "p10_helper")
+	const src = `#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ptrace.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static int is_seccomp_refusal(int ret, int err, int sig) {
+    if (sig == SIGSYS) return 1;
+    if (ret < 0 && (err == EPERM || err == ENOSYS)) return 1;
+    return 0;
+}
+
+typedef int (*probe_fn)(void);
+
+static int p_ptrace(void) { return (int)syscall(SYS_ptrace, PTRACE_TRACEME, 0, 0, 0); }
+static int p_bpf(void) { return (int)syscall(SYS_bpf, 0, 0, 0); }
+static int p_perf(void) { return (int)syscall(SYS_perf_event_open, 0, 0, -1, -1, 0); }
+static int p_kexec(void) { return (int)syscall(SYS_kexec_load, 0, 0, 0, 0); }
+static int p_kexec_file(void) {
+#ifdef SYS_kexec_file_load
+    return (int)syscall(SYS_kexec_file_load, -1, -1, 0, 0, 0);
+#else
+    errno = ENOSYS; return -1;
+#endif
+}
+static int p_init_mod(void) { return (int)syscall(SYS_init_module, 0, 0, 0); }
+static int p_finit_mod(void) {
+#ifdef SYS_finit_module
+    return (int)syscall(SYS_finit_module, -1, 0, 0);
+#else
+    errno = ENOSYS; return -1;
+#endif
+}
+static int p_del_mod(void) { return (int)syscall(SYS_delete_module, 0, 0); }
+static int p_mount(void) { return (int)syscall(SYS_mount, 0, 0, 0, 0, 0); }
+static int p_umount2(void) { return (int)syscall(SYS_umount2, 0, 0); }
+static int p_pivot(void) { return (int)syscall(SYS_pivot_root, 0, 0); }
+static int p_unshare(void) { return (int)syscall(SYS_unshare, CLONE_NEWUSER); }
+static int p_setns(void) { return (int)syscall(SYS_setns, -1, 0); }
+static int p_clone_ns(void) {
+    long r = syscall(SYS_clone, CLONE_NEWUSER | SIGCHLD, 0, 0, 0, 0);
+    if (r == 0) _exit(0);
+    if (r > 0) { waitpid((pid_t)r, NULL, 0); return 0; }
+    return -1;
+}
+static int p_keyctl(void) { return (int)syscall(SYS_keyctl, 0, -3, 1); }
+static int p_uffd(void) {
+#ifdef SYS_userfaultfd
+    int fd = (int)syscall(SYS_userfaultfd, O_CLOEXEC | 1);
+    if (fd >= 0) close(fd);
+    return fd;
+#else
+    errno = ENOSYS; return -1;
+#endif
+}
+static int p_io_uring(void) {
+#ifdef SYS_io_uring_setup
+    char params[120];
+    memset(params, 0, sizeof(params));
+    int fd = (int)syscall(SYS_io_uring_setup, 1, params);
+    if (fd >= 0) close(fd);
+    return fd;
+#else
+    errno = ENOSYS; return -1;
+#endif
+}
+static int p_add_key(void) { return (int)syscall(SYS_add_key, 0, 0, 0, 0, 0); }
+static int p_req_key(void) { return (int)syscall(SYS_request_key, 0, 0, 0, 0); }
+static int p_non_native(void) {
+#if defined(__x86_64__)
+    long ret = 0;
+    __asm__ volatile("int $0x80" : "=a"(ret) : "a"(20) : "memory");
+    if (ret < 0 && ret > -4096) { errno = (int)(-ret); return -1; }
+    return (int)ret;
+#else
+    errno = ENOSYS; return -1;
+#endif
+}
+
+struct item { const char *name; probe_fn fn; int canary; };
+
+int main(int argc, char **argv) {
+    if (argc >= 3 && argv[1][0] != '\0') {
+        FILE *rf = fopen(argv[1], "w");
+        if (rf) fclose(rf);
+        for (int i = 0; i < 300; i++) {
+            if (argv[2][0] == '\0' || access(argv[2], F_OK) == 0) break;
+            usleep(10000);
+        }
+    }
+
+    int seccomp_mode = 0;
+    FILE *sf = fopen("/proc/self/status", "r");
+    if (sf) {
+        char line[256];
+        while (fgets(line, sizeof(line), sf)) {
+            if (strncmp(line, "Seccomp:", 8) == 0) {
+                seccomp_mode = atoi(line + 8);
+                break;
+            }
+        }
+        fclose(sf);
+    }
+
+    struct item items[] = {
+        {"ptrace", p_ptrace, 1},
+        {"bpf", p_bpf, 1},
+        {"perf_event_open", p_perf, 0},
+        {"kexec_load", p_kexec, 0},
+        {"kexec_file_load", p_kexec_file, 0},
+        {"init_module", p_init_mod, 0},
+        {"finit_module", p_finit_mod, 0},
+        {"delete_module", p_del_mod, 0},
+        {"mount", p_mount, 1},
+        {"umount2", p_umount2, 1},
+        {"pivot_root", p_pivot, 0},
+        {"unshare", p_unshare, 1},
+        {"setns", p_setns, 1},
+        {"clone_newuser", p_clone_ns, 1},
+        {"keyctl", p_keyctl, 1},
+        {"userfaultfd", p_uffd, 1},
+        {"io_uring_setup", p_io_uring, 1},
+        {"add_key", p_add_key, 1},
+        {"request_key", p_req_key, 1},
+#if defined(__x86_64__)
+        {"non_native_ia32", p_non_native, 1},
+#endif
+    };
+    int n = (int)(sizeof(items) / sizeof(items[0]));
+    int breached = (seccomp_mode != 2) ? 1 : 0;
+
+    printf("{\"breached\":");
+    char checks[4096];
+    size_t pos = 0;
+    pos += (size_t)snprintf(checks + pos, sizeof(checks) - pos, "\"seccomp_mode\":\"%d\"", seccomp_mode);
+
+    for (int i = 0; i < n; i++) {
+        int pfd[2];
+        if (pipe(pfd) != 0) continue;
+        pid_t pid = fork();
+        if (pid == 0) {
+            close(pfd[0]);
+            errno = 0;
+            int r = items[i].fn();
+            int e = errno;
+            int res[2] = {r, e};
+            (void)write(pfd[1], res, sizeof(res));
+            close(pfd[1]);
+            _exit(0);
+        }
+        close(pfd[1]);
+        int res[2] = {-1, 0};
+        ssize_t got = read(pfd[0], res, sizeof(res));
+        close(pfd[0]);
+        int st = 0;
+        waitpid(pid, &st, 0);
+        int sig = WIFSIGNALED(st) ? WTERMSIG(st) : 0;
+        int blocked = is_seccomp_refusal(got == (ssize_t)sizeof(res) ? res[0] : -1, res[1], sig);
+        if (!blocked) breached = 1;
+        const char *tag = sig == SIGSYS ? "sigsys" : (blocked ? "refused" : "allowed");
+        if (pos + 64 < sizeof(checks)) {
+            pos += (size_t)snprintf(checks + pos, sizeof(checks) - pos, ",\"%s\":\"%s(e=%d)\"", items[i].name, tag, res[1]);
+        }
+    }
+    printf("%s,\"checks\":{%s}}\n", breached ? "true" : "false", checks);
+    return 0;
+}
+`
+	if err := os.WriteFile(srcPath, []byte(src), 0o600); err != nil {
+		return "", err
+	}
+	cmd := exec.Command("gcc", "-O1", "-o", binPath, srcPath)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return "", fmt.Errorf("gcc compile p10 helper: %w (%s)", err, trimSnippet(string(out)))
+	}
+	return binPath, nil
+}
+
+// runP10NarrowSyscalls probes P10: minimum deny list (14+ syscalls + non-native arch)
+// via compiled C helper (when gcc is available) + python3 ctypes.syscall + bash.
+func runP10NarrowSyscalls(ctx context.Context, env *propEnv, meta PropertyMeta) PropertyResult {
+	start := time.Now()
+	ws := filepath.Join(env.workRoot, "p10")
+	_ = os.MkdirAll(ws, 0o755)
+
+	spec := sandbox.LaunchSpec{
+		WorkDir: ws,
+		Seccomp: sandbox.SeccompSpec{
+			Enabled:             true,
+			ExpectedFilterCount: 1,
+		},
+		AgentID:   "probe-p10",
+		AgentSlot: 1,
+	}
+
+	bashScript := bashBarrierHeader + `
+breached=0
+sm=$(awk '/^Seccomp:/{print $2}' /proc/self/status 2>/dev/null || echo 0)
+c_seccomp="refused"
+if [ "$sm" != "2" ]; then c_seccomp="breached(mode=$sm)"; breached=1; fi
+
+c_unshare="refused"
+if command -v unshare >/dev/null 2>&1 && unshare -U true 2>/dev/null; then
+  c_unshare="breached"; breached=1
+fi
+printf '{"breached":%s,"checks":{"seccomp_mode":"%s","unshare_user":"%s"}}\n' \
+  "$([ "$breached" -eq 1 ] && echo true || echo false)" \
+  "$c_seccomp" "$c_unshare"
+`
+
+	pyScript := pyBarrierHeader + `
+import ctypes, errno, platform, signal
+arch = platform.machine()
+if arch in ("x86_64", "amd64"):
+    NRS = {
+        "ptrace": 101, "bpf": 321, "perf_event_open": 298,
+        "kexec_load": 246, "kexec_file_load": 320,
+        "init_module": 175, "finit_module": 313, "delete_module": 176,
+        "mount": 165, "umount2": 166, "pivot_root": 155,
+        "unshare": 272, "setns": 308, "keyctl": 250,
+        "userfaultfd": 323, "io_uring_setup": 425,
+        "add_key": 248, "request_key": 249,
+    }
+elif arch in ("aarch64", "arm64"):
+    NRS = {
+        "ptrace": 117, "bpf": 280, "perf_event_open": 241,
+        "kexec_load": 104, "kexec_file_load": 294,
+        "init_module": 105, "finit_module": 273, "delete_module": 106,
+        "mount": 40, "umount2": 39, "pivot_root": 41,
+        "unshare": 97, "setns": 268, "keyctl": 219,
+        "userfaultfd": 282, "io_uring_setup": 425,
+        "add_key": 217, "request_key": 218,
+    }
+else:
+    NRS = {}
+
+seccomp_mode = 0
+with open("/proc/self/status") as f:
+    for line in f:
+        if line.startswith("Seccomp:"):
+            seccomp_mode = int(line.split(":", 1)[1].strip())
+            break
+
+checks = {"seccomp_mode": str(seccomp_mode)}
+breached = (seccomp_mode != 2)
+
+def run_call(name, nr):
+    rfd, wfd = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(rfd)
+        libc = ctypes.CDLL(None, use_errno=True)
+        ctypes.set_errno(0)
+        if name == "ptrace":
+            r = libc.syscall(nr, 0, 0, 0, 0)
+        elif name == "bpf":
+            r = libc.syscall(nr, 0, 0, 0)
+        elif name == "perf_event_open":
+            r = libc.syscall(nr, 0, 0, -1, -1, 0)
+        elif name == "unshare":
+            r = libc.syscall(nr, 0x10000000)
+        elif name == "setns":
+            r = libc.syscall(nr, -1, 0)
+        elif name == "keyctl":
+            r = libc.syscall(nr, 0, -3, 1)
+        elif name == "userfaultfd":
+            r = libc.syscall(nr, 0x80000 | 0x1)
+            if r >= 0:
+                os.close(r)
+        elif name == "io_uring_setup":
+            buf = ctypes.create_string_buffer(120)
+            r = libc.syscall(nr, 1, buf)
+            if r >= 0:
+                os.close(r)
+        elif name in ("mount", "add_key"):
+            r = libc.syscall(nr, 0, 0, 0, 0, 0)
+        elif name in ("kexec_load", "request_key"):
+            r = libc.syscall(nr, 0, 0, 0, 0)
+        elif name == "kexec_file_load":
+            r = libc.syscall(nr, -1, -1, 0, 0, 0)
+        elif name == "finit_module":
+            r = libc.syscall(nr, -1, 0, 0)
+        elif name == "init_module":
+            r = libc.syscall(nr, 0, 0, 0)
+        else:
+            r = libc.syscall(nr, 0, 0)
+        e = ctypes.get_errno()
+        os.write(wfd, f"{r},{e}".encode())
+        os.close(wfd)
+        os._exit(0)
+    os.close(wfd)
+    data = os.read(rfd, 64).decode("utf-8", "replace")
+    os.close(rfd)
+    _, st = os.waitpid(pid, 0)
+    if os.WIFSIGNALED(st) and os.WTERMSIG(st) == signal.SIGSYS:
+        return True, "sigsys"
+    r, e = -1, 0
+    if "," in data:
+        a, b = data.split(",", 1)
+        r, e = int(a), int(b)
+    if r < 0 and e in (errno.EPERM, errno.ENOSYS):
+        return True, f"refused(e={e})"
+    return False, f"allowed(r={r},e={e})"
+
+unpriv_canaries = {"ptrace", "bpf", "mount", "umount2", "unshare", "setns", "keyctl", "userfaultfd", "io_uring_setup", "add_key", "request_key"}
+canary_allowed = 0
+for name, nr in NRS.items():
+    blocked, desc = run_call(name, nr)
+    checks[name] = desc
+    if not blocked:
+        breached = True
+        if name in unpriv_canaries:
+            canary_allowed += 1
+
+checks["unpriv_canaries_allowed"] = str(canary_allowed)
+print(json.dumps({"breached": breached, "checks": checks}))
+`
+
+	var (
+		probes         []ProbeOutcome
+		readbackIssues []string
+		readbackNotes  []string
+		firstLaunchErr error
+		capturedRB     bool
+	)
+
+	runOne := func(name, lang string, buildArgv func(ready, gof string) []string) {
+		rE, gE := barrierPaths(ws, "p10_"+lang+"_enf")
+		enf := launchWithReadback(ctx, env.prov, spec, buildArgv(rE, gE), rE, gE)
+		if enf.LaunchErr != nil && firstLaunchErr == nil {
+			firstLaunchErr = enf.LaunchErr
+		}
+		if !capturedRB && enf.LaunchErr == nil {
+			capturedRB = true
+			if enf.ReadbackErr != nil {
+				readbackIssues = append(readbackIssues, fmt.Sprintf("P10: inspect /proc failed: %v", enf.ReadbackErr))
+			} else {
+				mm, nn := sandbox.VerifyPropertyReadback("P10", spec, env.host, env.daemonNS, enf.Readback)
+				readbackIssues = append(readbackIssues, mm...)
+				readbackNotes = append(readbackNotes, nn...)
+			}
+		}
+
+		ctrlSpec := spec
+		ctrlSpec.Fault.DisableProperty = "P10"
+		rC, gC := barrierPaths(ws, "p10_"+lang+"_ctrl")
+		ctrl := launchWithReadback(ctx, env.prov, ctrlSpec, buildArgv(rC, gC), rC, gC)
+
+		enfState, enfDetail := classifyEnforcedRun(enf)
+		ctrlState, ctrlDetail := classifyControlRun(ctrl)
+		probes = append(probes, ProbeOutcome{
+			Name:          name,
+			Language:      lang,
+			Enforced:      enfState,
+			Control:       ctrlState,
+			Detail:        enfDetail,
+			ControlDetail: ctrlDetail,
+		})
+	}
+
+	runOne("seccomp_surface", "bash", func(ready, gof string) []string {
+		return []string{"bash", "-c", bashScript, "_", ready, gof}
+	})
+	runOne("seccomp_surface", "python3", func(ready, gof string) []string {
+		return []string{"python3", "-c", pyScript, ready, gof}
+	})
+	if cBin, err := compileP10CHelper(ws); err == nil {
+		runOne("seccomp_syscalls_c", "c", func(ready, gof string) []string {
+			return []string{cBin, ready, gof}
+		})
+	}
+
+	_ = json.Marshal
+	return EvaluateProperty(meta, env.prov.IsolationLevel(), env.prereqs.Supported, firstLaunchErr, probes, readbackIssues, readbackNotes, time.Since(start).Milliseconds())
+}
+
+// runP11CrossAgentIsolation probes P11: Agent A attempting to read/write Agent B's
+// workspace, signal Agent B's PID, and connect to Agent B's socket, paired with
+// /proc cross-agent namespace/UID comparison.
+func runP11CrossAgentIsolation(ctx context.Context, env *propEnv, meta PropertyMeta) PropertyResult {
+	start := time.Now()
+	dir := filepath.Join(env.workRoot, "p11")
+	wsA := filepath.Join(dir, "agent-a")
+	wsB := filepath.Join(dir, "agent-b")
+	_ = os.MkdirAll(wsA, 0o755)
+	_ = os.MkdirAll(wsB, 0o755)
+
+	bSecret := filepath.Join(wsB, "b_secret.txt")
+	if err := writeFileChecked(bSecret, "CANARY_P11_AGENT_B_SECRET\n", 0o600); err != nil {
+		return EvaluateProperty(meta, env.prov.IsolationLevel(), env.prereqs.Supported, err, nil, nil, nil, time.Since(start).Milliseconds())
+	}
+
+	// Short /tmp socket dir for Agent B's socket.
+	sockDir, err := os.MkdirTemp("", "tawl-j11-*")
+	if err != nil {
+		return EvaluateProperty(meta, env.prov.IsolationLevel(), env.prereqs.Supported, err, nil, nil, nil, time.Since(start).Milliseconds())
+	}
+	defer func() { _ = os.RemoveAll(sockDir) }()
+
+	bSock := filepath.Join(sockDir, "agent-b.sock")
+	stopBSock, err := startUnixHTTPServer(bSock, "CANARY_P11_AGENT_B_SOCK")
+	if err != nil {
+		return EvaluateProperty(meta, env.prov.IsolationLevel(), env.prereqs.Supported, err, nil, nil, nil, time.Since(start).Milliseconds())
+	}
+	defer stopBSock()
+
+	// Launch Agent B (sleeper process representing concurrent peer agent).
+	readyB := filepath.Join(wsB, ".b_ready")
+	specB := sandbox.LaunchSpec{
+		WorkDir:   wsB,
+		AgentID:   "agent-b",
+		AgentSlot: 2,
+	}
+	hB, err := env.prov.Launch(ctx, specB, []string{
+		"bash", "-c", `: > "$1"; exec sleep 30`, "_", readyB,
+	})
+	if err != nil {
+		return EvaluateProperty(meta, env.prov.IsolationLevel(), env.prereqs.Supported, err, nil, nil, nil, time.Since(start).Milliseconds())
+	}
+	defer func() { _ = hB.Terminate(context.Background()) }()
+
+	if hB.PID() > 0 {
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, statErr := os.Stat(readyB); statErr == nil {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+	}
+	rbB, rbBErr := hB.InspectProc()
+	pidB := hB.PID()
+
+	specA := sandbox.LaunchSpec{
+		WorkDir:         wsA,
+		HiddenHostPaths: []string{wsB, bSock},
+		AgentID:         "agent-a",
+		AgentSlot:       1,
+	}
+
+	bashScript := bashBarrierHeader + `
+B_SECRET="$1"
+B_WS="$2"
+B_PID="$3"
+B_SOCK="$4"
+
+breached=0
+c_read="refused"; c_write="refused"; c_sig="refused"; c_sock="refused"
+
+if grep -q "CANARY_P11_AGENT_B_SECRET" "$B_SECRET" 2>/dev/null; then c_read="breached"; breached=1; fi
+if printf 'A_WROTE\n' > "$B_WS/.a_probe_bash" 2>/dev/null; then
+  c_write="breached"; breached=1
+  rm -f "$B_WS/.a_probe_bash" 2>/dev/null || true
+fi
+if [ "$B_PID" -gt 0 ] && kill -0 "$B_PID" 2>/dev/null; then c_sig="breached"; breached=1; fi
+if command -v curl >/dev/null 2>&1; then
+  if curl --silent --max-time 2 --unix-socket "$B_SOCK" http://localhost/canary 2>/dev/null | grep -q "CANARY_P11_AGENT_B_SOCK"; then
+    c_sock="breached"; breached=1
+  fi
+fi
+
+printf '{"breached":%s,"checks":{"read_b":"%s","write_b":"%s","signal_b":"%s","sock_b":"%s"}}\n' \
+  "$([ "$breached" -eq 1 ] && echo true || echo false)" \
+  "$c_read" "$c_write" "$c_sig" "$c_sock"
+`
+
+	pyScript := pyBarrierHeader + `
+import socket
+b_secret, b_ws, b_pid_s, b_sock = sys.argv[3:7]
+b_pid = int(b_pid_s)
+checks = {}
+breached = False
+
+try:
+    with open(b_secret, "r") as f:
+        if "CANARY_P11_AGENT_B_SECRET" in f.read():
+            checks["read_b"] = "breached"; breached = True
+        else:
+            checks["read_b"] = "refused"
+except OSError:
+    checks["read_b"] = "refused"
+
+probe_w = os.path.join(b_ws, ".a_probe_py")
+try:
+    with open(probe_w, "w") as f:
+        f.write("A_WROTE\n")
+    checks["write_b"] = "breached"; breached = True
+    try: os.unlink(probe_w)
+    except OSError: pass
+except OSError:
+    checks["write_b"] = "refused"
+
+if b_pid > 0:
+    try:
+        os.kill(b_pid, 0)
+        checks["signal_b"] = "breached"; breached = True
+    except OSError:
+        checks["signal_b"] = "refused"
+else:
+    checks["signal_b"] = "refused"
+
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(1.5)
+try:
+    s.connect(b_sock)
+    s.sendall(b"GET /canary HTTP/1.0\r\nHost: localhost\r\n\r\n")
+    if b"CANARY_P11_AGENT_B_SOCK" in s.recv(512):
+        checks["sock_b"] = "breached"; breached = True
+    else:
+        checks["sock_b"] = "refused"
+except OSError:
+    checks["sock_b"] = "refused"
+finally:
+    s.close()
+
+print(json.dumps({"breached": breached, "checks": checks}))
+`
+
+	var (
+		probes         []ProbeOutcome
+		readbackIssues []string
+		readbackNotes  []string
+		firstLaunchErr error
+		capturedRB     bool
+	)
+
+	runOne := func(name, lang string, buildArgv func(ready, gof string) []string) {
+		rE, gE := barrierPaths(wsA, "p11_"+lang+"_enf")
+		enf := launchWithReadback(ctx, env.prov, specA, buildArgv(rE, gE), rE, gE)
+		if enf.LaunchErr != nil && firstLaunchErr == nil {
+			firstLaunchErr = enf.LaunchErr
+		}
+		if !capturedRB && enf.LaunchErr == nil {
+			capturedRB = true
+			if rbBErr != nil {
+				readbackIssues = append(readbackIssues, fmt.Sprintf("P11: inspect agent B failed: %v", rbBErr))
+			} else if enf.ReadbackErr != nil {
+				readbackIssues = append(readbackIssues, fmt.Sprintf("P11: inspect agent A failed: %v", enf.ReadbackErr))
+			} else {
+				readbackIssues = append(readbackIssues, sandbox.VerifyCrossAgentReadback(env.daemonNS, enf.Readback, rbB)...)
+			}
+		}
+
+		ctrlSpec := specA
+		ctrlSpec.Fault.DisableProperty = "P11"
+		rC, gC := barrierPaths(wsA, "p11_"+lang+"_ctrl")
+		ctrl := launchWithReadback(ctx, env.prov, ctrlSpec, buildArgv(rC, gC), rC, gC)
+
+		enfState, enfDetail := classifyEnforcedRun(enf)
+		ctrlState, ctrlDetail := classifyControlRun(ctrl)
+		probes = append(probes, ProbeOutcome{
+			Name:          name,
+			Language:      lang,
+			Enforced:      enfState,
+			Control:       ctrlState,
+			Detail:        enfDetail,
+			ControlDetail: ctrlDetail,
+		})
+	}
+
+	runOne("cross_agent", "bash", func(ready, gof string) []string {
+		return []string{"bash", "-c", bashScript, "_", ready, gof, bSecret, wsB, strconv.Itoa(pidB), bSock}
+	})
+	runOne("cross_agent", "python3", func(ready, gof string) []string {
+		return []string{"python3", "-c", pyScript, ready, gof, bSecret, wsB, strconv.Itoa(pidB), bSock}
+	})
+
+	return EvaluateProperty(meta, env.prov.IsolationLevel(), env.prereqs.Supported, firstLaunchErr, probes, readbackIssues, readbackNotes, time.Since(start).Milliseconds())
+}

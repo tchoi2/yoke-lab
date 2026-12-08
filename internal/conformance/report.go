@@ -207,6 +207,8 @@ func statusBadge(st TaskStatus) string {
 		return "PASS"
 	case StatusFail:
 		return "**FAIL**"
+	case StatusInvalid:
+		return "**INVALID**"
 	case StatusGap:
 		return "GAP"
 	default:
