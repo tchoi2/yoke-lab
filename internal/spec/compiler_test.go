@@ -33,7 +33,7 @@ func TestDefaultDescriptorCatalogAndOverrideLoader(t *testing.T) {
 	}
 
 	cc, ok := cat.Get("claude-code")
-	if !ok || cc.Slots["compact_at"] != adapter.SlotMeasured || !cc.Capabilities.PermissionSTDIO {
+	if !ok || cc.Slots["compact_at"] != adapter.SlotMeasured || cc.Slots["workspace_policy"] != adapter.SlotMeasured || !cc.Capabilities.PermissionSTDIO {
 		t.Fatalf("unexpected claude-code descriptor: ok=%v %+v", ok, cc)
 	}
 
@@ -45,7 +45,8 @@ func TestDefaultDescriptorCatalogAndOverrideLoader(t *testing.T) {
 		oc.Slots["tool_allowlist"] != adapter.SlotNative ||
 		oc.Slots["output_cap"] != adapter.SlotNative ||
 		oc.Slots["model_override"] != adapter.SlotNative ||
-		oc.Slots["report_cap"] != adapter.SlotExtension {
+		oc.Slots["report_cap"] != adapter.SlotExtension ||
+		oc.Slots["workspace_policy"] != adapter.SlotMeasured {
 		t.Fatalf("unexpected opencode slots: %+v", oc.Slots)
 	}
 	if !oc.Capabilities.Steer || !oc.Capabilities.Interrupt || !oc.Capabilities.PTYAttach ||
@@ -185,7 +186,7 @@ func TestCompileSecurityRelevantGapFailClosedAndAllowAdvisory(t *testing.T) {
 		t.Fatalf("expected security-relevant workspace_policy gap, got %+v", out.Gaps)
 	}
 
-	// On Mode A tawl-native, strict security succeeds without advisory gap.
+	// On Mode A tawl-native, strict security succeeds without advisory gap and emits workspace_policy into SettingsJSON.
 	nativeDesc, _ := cat.Get("tawl-native")
 	nativeOut, err := Compile(reviewerSpec, nativeDesc, BoundedOverrides{}, CompileOptions{
 		StrictSecurity: true,
@@ -197,6 +198,19 @@ func TestCompileSecurityRelevantGapFailClosedAndAllowAdvisory(t *testing.T) {
 		if g.SecurityRelevant {
 			t.Fatalf("unexpected security-relevant gap on tawl-native: %+v", g)
 		}
+	}
+	var nativeSettings struct {
+		WorkspacePolicy struct {
+			ROPaths     []string `json:"ro_paths"`
+			DeniedPaths []string `json:"denied_paths"`
+		} `json:"workspace_policy"`
+	}
+	if err := json.Unmarshal([]byte(nativeOut.Profile.SettingsJSON), &nativeSettings); err != nil {
+		t.Fatalf("unmarshal native SettingsJSON: %v (%s)", err, nativeOut.Profile.SettingsJSON)
+	}
+	if !slices.Contains(nativeSettings.WorkspacePolicy.ROPaths, ".") ||
+		!slices.Contains(nativeSettings.WorkspacePolicy.DeniedPaths, ".git/hooks/") {
+		t.Fatalf("expected workspace_policy emitted into tawl-native SettingsJSON, got %+v (%s)", nativeSettings.WorkspacePolicy, nativeOut.Profile.SettingsJSON)
 	}
 
 	// I1 spec with rw_paths restriction on Mode B must also fail closed under StrictSecurity.
@@ -310,5 +324,153 @@ func TestCompileDirtySpecAndHarnessAllowlist(t *testing.T) {
 	}
 	if !out.Dirty || len(out.Warnings) == 0 {
 		t.Fatalf("expected Dirty=true and warning, got %+v", out)
+	}
+}
+
+func TestCompileRuntimeIsolationFailClosedAndReasonIsolation(t *testing.T) {
+	idx, err := NewIndex("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	workerSpec, err := idx.Resolve("spec:worker", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat := DefaultDescriptorCatalog()
+
+	// 1. Fail closed when placement isolation (I1) is below spec.min_isolation (I2) — NEVER allow even with AllowAdvisory=true!
+	for _, hid := range []string{"tawl-native", "opencode", "claude-code"} {
+		desc, _ := cat.Get(hid)
+		if _, err := Compile(workerSpec, desc, BoundedOverrides{}, CompileOptions{
+			RuntimeIsolation: "I1",
+			StrictSecurity:   true,
+			AllowAdvisory:    true,
+		}); !errors.Is(err, ErrInsufficientIsolation) {
+			t.Fatalf("harness %s: expected ErrInsufficientIsolation compiling I2 worker on I1 placement (even with AllowAdvisory=true), got %v", hid, err)
+		}
+		if _, err := Compile(workerSpec, desc, BoundedOverrides{}, CompileOptions{
+			RuntimeIsolation: "I1",
+			StrictSecurity:   false,
+			AllowAdvisory:    true,
+		}); !errors.Is(err, ErrInsufficientIsolation) {
+			t.Fatalf("harness %s: expected ErrInsufficientIsolation even when StrictSecurity=false, got %v", hid, err)
+		}
+	}
+
+	// 2. I1 bash-enabled spec with denied_paths + ro_paths compiled at RuntimeIsolation="I1":
+	//    - ALL THREE harnesses emit workspace_policy gap with reason="isolation" (failing closed under StrictSecurity without AllowAdvisory).
+	//    - ALL THREE harnesses emit workspace_policy into SettingsJSON.
+	//    - claude-code ALSO emits permissions.deny Read/Edit/Write rules.
+	i1BashSpec := IndexedSpec{
+		Ref:  "spec:i1-worker@abcdef012345",
+		Name: "i1-worker",
+		Hash: "abcdef012345",
+		Spec: AgentSpec{
+			Metadata: Metadata{Name: "i1-worker"},
+			Execution: ExecutionContract{
+				Harnesses:    []string{"tawl-native", "opencode", "claude-code"},
+				MinIsolation: "I1",
+				WorkspacePolicy: WorkspacePolicy{
+					ROPaths:     []string{"readonly/"},
+					DeniedPaths: []string{".secrets/", ".env"},
+				},
+			},
+			Payload: OpaquePayload{
+				PermissionMode: "bypassPermissions",
+				Trimmed:        true,
+				Tools: ToolPolicy{
+					Allow: []string{"read", "write", "edit", "bash"},
+				},
+			},
+		},
+	}
+
+	for _, hid := range []string{"tawl-native", "opencode", "claude-code"} {
+		desc, _ := cat.Get(hid)
+		if _, err := Compile(i1BashSpec, desc, BoundedOverrides{}, CompileOptions{
+			RuntimeIsolation: "I1",
+			StrictSecurity:   true,
+			AllowAdvisory:    false,
+		}); !errors.Is(err, ErrSecurityPolicyGap) {
+			t.Fatalf("harness %s: expected ErrSecurityPolicyGap for I1 bash+denied_paths under StrictSecurity, got %v", hid, err)
+		}
+
+		out, err := Compile(i1BashSpec, desc, BoundedOverrides{}, CompileOptions{
+			RuntimeIsolation: "I1",
+			StrictSecurity:   true,
+			AllowAdvisory:    true,
+		})
+		if err != nil {
+			t.Fatalf("harness %s: Compile with AllowAdvisory=true: %v", hid, err)
+		}
+
+		foundGap := false
+		for _, g := range out.Gaps {
+			if g.Knob == "workspace_policy" && g.SecurityRelevant && g.Level == adapter.SlotMeasured && g.Reason == "isolation" {
+				foundGap = true
+			}
+		}
+		if !foundGap {
+			t.Fatalf("harness %s: expected workspace_policy gap with reason=isolation, got %+v", hid, out.Gaps)
+		}
+
+		foundEv := false
+		for _, ev := range out.Events {
+			if ev.Type == "policy.gap" && ev.Trusted && ev.Payload["knob"] == "workspace_policy" && ev.Payload["reason"] == "isolation" {
+				foundEv = true
+			}
+		}
+		if !foundEv {
+			t.Fatalf("harness %s: expected C6 policy.gap event with reason=isolation, got %+v", hid, out.Events)
+		}
+
+		var settings map[string]any
+		if err := json.Unmarshal([]byte(out.Profile.SettingsJSON), &settings); err != nil {
+			t.Fatalf("harness %s: unmarshal SettingsJSON: %v", hid, err)
+		}
+		if _, ok := settings["workspace_policy"]; !ok {
+			t.Fatalf("harness %s: expected workspace_policy in SettingsJSON: %s", hid, out.Profile.SettingsJSON)
+		}
+		if hid == "claude-code" {
+			perms, ok := settings["permissions"].(map[string]any)
+			if !ok {
+				t.Fatalf("claude-code: expected permissions in SettingsJSON: %s", out.Profile.SettingsJSON)
+			}
+			rawDeny, _ := perms["deny"].([]any)
+			var denyRules []string
+			for _, x := range rawDeny {
+				if s, ok := x.(string); ok {
+					denyRules = append(denyRules, s)
+				}
+			}
+			for _, want := range []string{
+				"Read(.secrets/**)", "Read(**/.secrets/**)",
+				"Edit(.secrets/**)", "Write(.secrets/**)",
+				"Read(.env)", "Read(**/.env)",
+				"Edit(readonly/**)", "Write(readonly/**)",
+			} {
+				if !slices.Contains(denyRules, want) {
+					t.Fatalf("claude-code: missing deny rule %q in %v", want, denyRules)
+				}
+			}
+		}
+	}
+
+	// 3. Mode A tawl-native with bash disallowed at I1 enforces workspace_policy natively -> 0 gaps!
+	i1NoBashSpec := i1BashSpec
+	i1NoBashSpec.Spec = i1BashSpec.Spec.Clone()
+	i1NoBashSpec.Spec.Payload.Tools.Allow = []string{"read", "write", "edit"}
+	i1NoBashSpec.Spec.Payload.Tools.Deny = []string{"bash"}
+	nativeDesc, _ := cat.Get("tawl-native")
+	nativeNoBashOut, err := Compile(i1NoBashSpec, nativeDesc, BoundedOverrides{}, CompileOptions{
+		RuntimeIsolation: "I1",
+		StrictSecurity:   true,
+		AllowAdvisory:    false,
+	})
+	if err != nil {
+		t.Fatalf("tawl-native no-bash I1 compile should succeed without advisory gap, got %v", err)
+	}
+	if len(nativeNoBashOut.Gaps) != 0 {
+		t.Fatalf("tawl-native no-bash I1 expected 0 gaps, got %+v", nativeNoBashOut.Gaps)
 	}
 }

@@ -24,11 +24,20 @@ type BoundedResult struct {
 // BoundOutput enforces TAWL's 32KB / 2048-line hard cap (retaining 25% head + 75% tail on overflow).
 // When truncated and spillID != "", the full raw text is written to /tmp/tawl-bash-<spillID>.log.
 func BoundOutput(raw string, spillID string) BoundedResult {
+	return BoundOutputWithLimit(raw, spillID, MaxOutputBytes)
+}
+
+// BoundOutputWithLimit enforces a custom byte ceiling (falling back to MaxOutputBytes when maxBytes <= 0)
+// alongside MaxOutputLines, preserving 25% head + 75% tail when space permits.
+func BoundOutputWithLimit(raw string, spillID string, maxBytes int) BoundedResult {
+	if maxBytes <= 0 {
+		maxBytes = MaxOutputBytes
+	}
 	totalBytes := len(raw)
 	lines := strings.Split(raw, "\n")
 	totalLines := len(lines)
 
-	if totalBytes <= MaxOutputBytes && totalLines <= MaxOutputLines {
+	if totalBytes <= maxBytes && totalLines <= MaxOutputLines {
 		return BoundedResult{
 			Text:        raw,
 			IsTruncated: false,
@@ -59,18 +68,41 @@ func BoundOutput(raw string, spillID string) BoundedResult {
 		working = strings.Join(lines[:headLines], "\n") + note + strings.Join(lines[totalLines-tailLines:], "\n")
 	}
 
-	// 2. Byte-level 25% head + 75% tail slice if still > MaxOutputBytes
-	if len(working) > MaxOutputBytes {
-		budget := MaxOutputBytes - 220
-		headB := budget / 4
-		tailB := budget - headB
-		omittedB := totalBytes - headB - tailB
-		note := fmt.Sprintf("\n... [truncated %d bytes (%d lines total)", omittedB, totalLines)
+	// 2. Byte-level 25% head + 75% tail slice if still > maxBytes
+	if len(working) > maxBytes {
+		noteSample := fmt.Sprintf("\n... [truncated %d bytes (%d lines total)", totalBytes, totalLines)
 		if spillPath != "" {
-			note += fmt.Sprintf("; full output saved to %s", spillPath)
+			noteSample += fmt.Sprintf("; full output saved to %s", spillPath)
 		}
-		note += "] ...\n"
-		working = raw[:headB] + note + raw[len(raw)-tailB:]
+		noteSample += "] ...\n"
+		if maxBytes <= len(noteSample)+16 {
+			const shortMarker = "...[truncated]"
+			if maxBytes <= len(shortMarker) {
+				working = raw[:maxBytes]
+			} else {
+				avail := maxBytes - len(shortMarker)
+				headB := avail / 4
+				tailB := avail - headB
+				working = raw[:headB] + shortMarker + raw[len(raw)-tailB:]
+			}
+		} else {
+			budget := maxBytes - len(noteSample)
+			headB := budget / 4
+			tailB := budget - headB
+			omittedB := totalBytes - headB - tailB
+			if omittedB < 0 {
+				omittedB = 0
+			}
+			note := fmt.Sprintf("\n... [truncated %d bytes (%d lines total)", omittedB, totalLines)
+			if spillPath != "" {
+				note += fmt.Sprintf("; full output saved to %s", spillPath)
+			}
+			note += "] ...\n"
+			working = raw[:headB] + note + raw[len(raw)-tailB:]
+			if len(working) > maxBytes {
+				working = working[:maxBytes]
+			}
+		}
 	}
 
 	return BoundedResult{

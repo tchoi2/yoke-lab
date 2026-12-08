@@ -2280,13 +2280,14 @@ func (m *Manager) CompileSpec(req spec.CompileRequest) (spec.CompiledPolicy, err
 		return spec.CompiledPolicy{}, fmt.Errorf("harness %q: %w", req.Harness, spec.ErrUnknownHarness)
 	}
 	return spec.Compile(sp, desc, req.Overrides, spec.CompileOptions{
-		RemotePlacement: req.Remote,
-		AgentIdle:       req.AgentIdle,
-		StrictSecurity:  req.StrictSecurity,
-		AllowAdvisory:   req.AllowAdvisory,
-		AgentID:         req.AgentID,
-		SessionID:       req.SessionID,
-		Now:             m.now(),
+		RemotePlacement:  req.Remote,
+		RuntimeIsolation: req.RuntimeIsolation,
+		AgentIdle:        req.AgentIdle,
+		StrictSecurity:   req.StrictSecurity,
+		AllowAdvisory:    req.AllowAdvisory,
+		AgentID:          req.AgentID,
+		SessionID:        req.SessionID,
+		Now:              m.now(),
 	})
 }
 

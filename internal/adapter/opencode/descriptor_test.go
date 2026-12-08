@@ -22,13 +22,14 @@ func TestDescriptorContract(t *testing.T) {
 	}
 
 	wantSlots := map[string]adapter.PolicySlotLevel{
-		"compact_at":     adapter.SlotNative,
-		"context_window": adapter.SlotNative,
-		"compaction":     adapter.SlotNative,
-		"tool_allowlist": adapter.SlotNative,
-		"output_cap":     adapter.SlotNative,
-		"model_override": adapter.SlotNative,
-		"report_cap":     adapter.SlotExtension,
+		"compact_at":       adapter.SlotNative,
+		"context_window":   adapter.SlotNative,
+		"compaction":       adapter.SlotNative,
+		"tool_allowlist":   adapter.SlotNative,
+		"output_cap":       adapter.SlotNative,
+		"model_override":   adapter.SlotNative,
+		"report_cap":       adapter.SlotExtension,
+		"workspace_policy": adapter.SlotMeasured,
 	}
 	for slot, want := range wantSlots {
 		if got := d.Slots[slot]; got != want {

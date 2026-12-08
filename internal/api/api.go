@@ -689,6 +689,7 @@ func writeSpecErr(w http.ResponseWriter, err error) {
 		errors.Is(err, spec.ErrOverrideRequiresIdle),
 		errors.Is(err, spec.ErrOverrideWeakensPolicy),
 		errors.Is(err, spec.ErrSecurityPolicyGap),
+		errors.Is(err, spec.ErrInsufficientIsolation),
 		errors.Is(err, spec.ErrHarnessNotAllowed),
 		errors.Is(err, spec.ErrInvalidSpec),
 		errors.Is(err, spec.ErrExtendsUnsupported):

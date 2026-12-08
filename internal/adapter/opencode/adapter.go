@@ -228,6 +228,24 @@ func (a *Adapter) SharedServerRoot() string {
 	return a.sharedRoot
 }
 
+// SharedServerModels queries GET /api/model on the active shared server without exposing credentials.
+func (a *Adapter) SharedServerModels(ctx context.Context, workDir string) ([]ModelInfo, error) {
+	baseURL := a.SharedServerURL()
+	if baseURL == "" {
+		return nil, fmt.Errorf("opencode shared server is not running")
+	}
+	return a.client.ListModels(ctx, baseURL, a.sharedServerPassword(), workDir)
+}
+
+// SharedServerConfig queries GET /api/config on the active shared server without exposing credentials.
+func (a *Adapter) SharedServerConfig(ctx context.Context, workDir string) ([]ConfigEntry, error) {
+	baseURL := a.SharedServerURL()
+	if baseURL == "" {
+		return nil, fmt.Errorf("opencode shared server is not running")
+	}
+	return a.client.GetConfig(ctx, baseURL, a.sharedServerPassword(), workDir)
+}
+
 func (a *Adapter) sharedServerPassword() string {
 	if a.cfg.ServerURL != "" {
 		if a.cfg.ServerPassword != "" {
@@ -520,7 +538,7 @@ func (a *Adapter) StartOrWake(ctx context.Context, req adapter.StartOrWakeReq) (
 		return adapter.StartOrWakeResp{}, err
 	}
 
-	compiled, err := CompilePolicy(req.Policy)
+	compiled, err := CompilePolicyForWorkDir(req.Policy, req.WorkDir)
 	if err != nil {
 		return adapter.StartOrWakeResp{}, err
 	}
@@ -1275,7 +1293,7 @@ func (a *Adapter) AttachPTY(ctx context.Context, req adapter.AttachPTYReq) error
 	}
 	req.NativeSessionID = nativeSID
 
-	compiled, err := CompilePolicy(req.Policy)
+	compiled, err := CompilePolicyForWorkDir(req.Policy, req.WorkDir)
 	if err != nil {
 		return err
 	}
@@ -1438,7 +1456,7 @@ func (a *Adapter) Fork(ctx context.Context, req adapter.ForkReq) (adapter.ForkRe
 		return adapter.ForkResp{}, fmt.Errorf("fork: target_native_id must differ from source_native_id")
 	}
 
-	compiled, err := CompilePolicy(req.Policy)
+	compiled, err := CompilePolicyForWorkDir(req.Policy, req.WorkDir)
 	if err != nil {
 		return adapter.ForkResp{}, err
 	}

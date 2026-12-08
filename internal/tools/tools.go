@@ -55,11 +55,281 @@ type Registry struct {
 	Sessions    SessionController
 	OnBashChunk func(callID, chunk string)
 
+	// Optional Zone 1 policy fields (zero-value preserves 100% existing behavior).
+	AllowedTools      []string
+	DisallowedTools   []string
+	ROPaths           []string
+	DeniedPaths       []string
+	OutputCapBytes    int
+	StrictMCP         bool
+	AllowedMCPServers []string
+	PermissionPrompt  func(ctx context.Context, toolName string, args json.RawMessage) (allow bool, reason string, err error)
+
 	mu              sync.Mutex
 	readHashes      map[string]string
 	hasModelHint    bool
 	modelHintFP     string
 	cachedModelHint string
+}
+
+// CanonicalToolName normalizes tool names case-insensitively to canonical tawl tool identifiers.
+func CanonicalToolName(name string) string {
+	norm := strings.ToLower(strings.TrimSpace(name))
+	switch norm {
+	case "bash", "shell", "execute":
+		return "bash"
+	case "read":
+		return "read"
+	case "write":
+		return "write"
+	case "edit", "patch":
+		return "edit"
+	case "view_image":
+		return "view_image"
+	case "glob":
+		return "glob"
+	case "grep":
+		return "grep"
+	default:
+		return norm
+	}
+}
+
+func isMutatingTool(canon string) bool {
+	switch canon {
+	case "write", "edit", "bash":
+		return true
+	default:
+		return false
+	}
+}
+
+func (r *Registry) checkToolPolicy(name string) error {
+	canon := CanonicalToolName(name)
+	for _, d := range r.DisallowedTools {
+		cd := CanonicalToolName(d)
+		if cd == "" {
+			continue
+		}
+		if cd == "*" || cd == canon {
+			return fmt.Errorf("tool %q is disallowed by policy", name)
+		}
+	}
+	if strings.HasPrefix(canon, "mcp_") || strings.HasPrefix(canon, "mcp.") {
+		if r.StrictMCP || len(r.AllowedMCPServers) > 0 {
+			var srv string
+			if strings.HasPrefix(canon, "mcp_") {
+				srv, _, _ = strings.Cut(strings.TrimPrefix(canon, "mcp_"), "_")
+			} else {
+				srv, _, _ = strings.Cut(strings.TrimPrefix(canon, "mcp."), ".")
+			}
+			allowed := false
+			for _, s := range r.AllowedMCPServers {
+				if strings.EqualFold(strings.TrimSpace(s), srv) {
+					allowed = true
+					break
+				}
+			}
+			if !allowed {
+				return fmt.Errorf("mcp tool %q (server %q) is blocked by mcp_config policy", name, srv)
+			}
+		}
+	}
+	if len(r.AllowedTools) > 0 {
+		allowed := false
+		for _, a := range r.AllowedTools {
+			ca := CanonicalToolName(a)
+			if ca == "" {
+				continue
+			}
+			if ca == "*" || ca == canon {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return fmt.Errorf("tool %q is not in allowed_tools policy", name)
+		}
+	}
+	return nil
+}
+
+// resolveCanonicalPath cleans p and resolves symlinks on the deepest existing ancestor
+// so "../" traversal and symlinks pointing into denied/RO directories cannot escape checks.
+func resolveCanonicalPath(p string) string {
+	clean := filepath.Clean(p)
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		return filepath.Clean(resolved)
+	}
+	// Walk upward until an existing ancestor resolves through symlinks, then reattach tail.
+	var tail []string
+	cur := clean
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := make([]string, 0, len(tail)+1)
+			parts = append(parts, resolved)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Clean(filepath.Join(parts...))
+		}
+	}
+	return clean
+}
+
+func (r *Registry) workspaceRelativeCandidates(absPath string) []string {
+	var cands []string
+	addCand := func(base, target string) {
+		if base == "" || target == "" {
+			return
+		}
+		rel, err := filepath.Rel(base, target)
+		if err != nil {
+			return
+		}
+		rel = filepath.ToSlash(filepath.Clean(rel))
+		rel = strings.TrimPrefix(rel, "./")
+		for _, ex := range cands {
+			if ex == rel {
+				return
+			}
+		}
+		cands = append(cands, rel)
+	}
+
+	cwdClean := filepath.Clean(r.Cwd)
+	cwdCanon := resolveCanonicalPath(cwdClean)
+	targetClean := filepath.Clean(absPath)
+	targetCanon := resolveCanonicalPath(targetClean)
+
+	addCand(cwdClean, targetClean)
+	addCand(cwdCanon, targetCanon)
+	addCand(cwdClean, targetCanon)
+	addCand(cwdCanon, targetClean)
+	return cands
+}
+
+// MatchWorkspacePath reports whether workspace-relative path rel matches any pattern in patterns.
+func MatchWorkspacePath(rel string, patterns []string) bool {
+	rel = filepath.ToSlash(filepath.Clean(rel))
+	rel = strings.TrimPrefix(rel, "./")
+	outside := rel == ".." || strings.HasPrefix(rel, "../")
+	for _, rawPat := range patterns {
+		pat := strings.TrimSpace(rawPat)
+		if pat == "" {
+			continue
+		}
+		pat = filepath.ToSlash(pat)
+		pat = strings.TrimPrefix(pat, "./")
+
+		if pat == "." || pat == "*" || pat == "**" {
+			if !outside {
+				return true
+			}
+			continue
+		}
+
+		// Trailing slash denotes a directory prefix (e.g. "readonly/", ".secrets/").
+		if strings.HasSuffix(pat, "/") {
+			dir := strings.TrimSuffix(pat, "/")
+			if rel == dir || strings.HasPrefix(rel, dir+"/") {
+				return true
+			}
+			continue
+		}
+
+		if strings.Contains(pat, "**") {
+			if matchDoubleStar(pat, rel) {
+				return true
+			}
+			continue
+		}
+
+		if strings.ContainsAny(pat, "*?[") {
+			if ok, _ := filepath.Match(pat, rel); ok {
+				return true
+			}
+			if !strings.Contains(pat, "/") {
+				if ok, _ := filepath.Match(pat, filepath.Base(rel)); ok {
+					return true
+				}
+			}
+			// Match against any parent directory prefix if pattern targets a directory glob.
+			if ok, _ := filepath.Match(pat+"/*", rel); ok {
+				return true
+			}
+			continue
+		}
+
+		// Exact file or directory prefix match (e.g. "readonly" matches "readonly/config.txt").
+		if rel == pat || strings.HasPrefix(rel, pat+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func matchDoubleStar(pattern, path string) bool {
+	patSegs := strings.Split(pattern, "/")
+	pathSegs := strings.Split(path, "/")
+	return matchSegs(patSegs, pathSegs)
+}
+
+func matchSegs(pat, path []string) bool {
+	for len(pat) > 0 {
+		if pat[0] == "**" {
+			for len(pat) > 1 && pat[1] == "**" {
+				pat = pat[1:]
+			}
+			if len(pat) == 1 {
+				return true
+			}
+			for i := 0; i <= len(path); i++ {
+				if matchSegs(pat[1:], path[i:]) {
+					return true
+				}
+			}
+			return false
+		}
+		if len(path) == 0 {
+			return false
+		}
+		ok, err := filepath.Match(pat[0], path[0])
+		if err != nil || !ok {
+			return false
+		}
+		pat = pat[1:]
+		path = path[1:]
+	}
+	return len(path) == 0
+}
+
+func (r *Registry) checkPathPolicy(rawPath, absPath string, isWrite bool) error {
+	if len(r.DeniedPaths) == 0 && (!isWrite || len(r.ROPaths) == 0) {
+		return nil
+	}
+	cands := r.workspaceRelativeCandidates(absPath)
+	if len(r.DeniedPaths) > 0 {
+		for _, rel := range cands {
+			if MatchWorkspacePath(rel, r.DeniedPaths) {
+				return fmt.Errorf("path %q is denied by workspace_policy", rawPath)
+			}
+		}
+	}
+	if isWrite && len(r.ROPaths) > 0 {
+		for _, rel := range cands {
+			if MatchWorkspacePath(rel, r.ROPaths) {
+				return fmt.Errorf("path %q is read-only by workspace_policy", rawPath)
+			}
+		}
+	}
+	return nil
 }
 
 // providerKeyFingerprinter is optionally implemented by SessionController so Registry freezes
@@ -246,7 +516,16 @@ func (r *Registry) Specs() []provider.ToolSpec {
 		}
 	}
 
-	return specs
+	if len(r.AllowedTools) == 0 && len(r.DisallowedTools) == 0 {
+		return specs
+	}
+	filtered := make([]provider.ToolSpec, 0, len(specs))
+	for _, s := range specs {
+		if r.checkToolPolicy(s.Name) == nil {
+			filtered = append(filtered, s)
+		}
+	}
+	return filtered
 }
 
 func (r *Registry) resolvePath(p string) string {
@@ -289,18 +568,30 @@ func (r *Registry) verifyReadHash(absPath string, currentDisk []byte) error {
 func (r *Registry) Execute(ctx context.Context, callID, name string, rawArgs json.RawMessage) ExecOutput {
 	out, err := r.executeInner(ctx, callID, name, rawArgs)
 	if err != nil {
-		b := BoundOutput("ERROR: "+err.Error(), "")
+		b := BoundOutputWithLimit("ERROR: "+err.Error(), "", r.OutputCapBytes)
 		return ExecOutput{
 			OutputText:  b.Text,
 			IsTruncated: b.IsTruncated,
 			IsError:     true,
 		}
 	}
+	if r.OutputCapBytes > 0 && len(out.OutputText) > r.OutputCapBytes {
+		b := BoundOutputWithLimit(out.OutputText, callID, r.OutputCapBytes)
+		out.OutputText = b.Text
+		if b.SpillPath != "" {
+			out.SpillPath = b.SpillPath
+		}
+		out.IsTruncated = true
+	}
 	return out
 }
 
 func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArgs json.RawMessage) (ExecOutput, error) {
-	switch name {
+	if err := r.checkToolPolicy(name); err != nil {
+		return ExecOutput{}, err
+	}
+	canon := CanonicalToolName(name)
+	switch canon {
 	case "read":
 		var args struct {
 			Path      string `json:"path"`
@@ -311,6 +602,9 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 			return ExecOutput{}, errors.New("read requires a non-empty 'path'")
 		}
 		abs := r.resolvePath(args.Path)
+		if err := r.checkPathPolicy(args.Path, abs, false); err != nil {
+			return ExecOutput{}, err
+		}
 		data, err := os.ReadFile(abs)
 		if err != nil {
 			return ExecOutput{}, err
@@ -334,12 +628,16 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 			end = start + 1999
 		}
 
+		readLimit := MaxOutputBytes
+		if r.OutputCapBytes > 0 && r.OutputCapBytes < readLimit {
+			readLimit = r.OutputCapBytes
+		}
 		var sb strings.Builder
 		sb.WriteString(fmt.Sprintf("File: %s (lines %d-%d of %d)\n", abs, start, end, total))
 		for i := start; i <= end; i++ {
 			sb.WriteString(fmt.Sprintf("%5d | %s\n", i, lines[i-1]))
-			if sb.Len() > MaxOutputBytes {
-				sb.WriteString(fmt.Sprintf("... [capped at 32KB on line %d of %d; pass start_line=%d to read further] ...\n", i, total, i+1))
+			if sb.Len() > readLimit {
+				sb.WriteString(fmt.Sprintf("... [capped at %dB on line %d of %d; pass start_line=%d to read further] ...\n", readLimit, i, total, i+1))
 				return ExecOutput{OutputText: sb.String(), IsTruncated: true}, nil
 			}
 		}
@@ -357,6 +655,21 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 			return ExecOutput{}, errors.New("write requires 'path' and 'content'")
 		}
 		abs := r.resolvePath(args.Path)
+		if err := r.checkPathPolicy(args.Path, abs, true); err != nil {
+			return ExecOutput{}, err
+		}
+		if r.PermissionPrompt != nil {
+			allow, reason, err := r.PermissionPrompt(ctx, "write", rawArgs)
+			if err != nil {
+				return ExecOutput{}, err
+			}
+			if !allow {
+				if reason == "" {
+					reason = "rejected by approval policy"
+				}
+				return ExecOutput{}, fmt.Errorf("permission denied for write: %s", reason)
+			}
+		}
 		if existing, err := os.ReadFile(abs); err == nil {
 			if verr := r.verifyReadHash(abs, existing); verr != nil {
 				return ExecOutput{}, verr
@@ -385,6 +698,21 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 			return ExecOutput{}, errors.New("edit requires 'path', 'old_text', and 'new_text'")
 		}
 		abs := r.resolvePath(args.Path)
+		if err := r.checkPathPolicy(args.Path, abs, true); err != nil {
+			return ExecOutput{}, err
+		}
+		if r.PermissionPrompt != nil {
+			allow, reason, err := r.PermissionPrompt(ctx, "edit", rawArgs)
+			if err != nil {
+				return ExecOutput{}, err
+			}
+			if !allow {
+				if reason == "" {
+					reason = "rejected by approval policy"
+				}
+				return ExecOutput{}, fmt.Errorf("permission denied for edit: %s", reason)
+			}
+		}
 		origBytes, err := os.ReadFile(abs)
 		if err != nil {
 			return ExecOutput{}, err
@@ -430,6 +758,21 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 		workDir := r.Cwd
 		if args.Cwd != "" {
 			workDir = r.resolvePath(args.Cwd)
+			if err := r.checkPathPolicy(args.Cwd, workDir, false); err != nil {
+				return ExecOutput{}, err
+			}
+		}
+		if r.PermissionPrompt != nil {
+			allow, reason, err := r.PermissionPrompt(ctx, "bash", rawArgs)
+			if err != nil {
+				return ExecOutput{}, err
+			}
+			if !allow {
+				if reason == "" {
+					reason = "rejected by approval policy"
+				}
+				return ExecOutput{}, fmt.Errorf("permission denied for bash: %s", reason)
+			}
 		}
 		rawOut, exitCode, timedOut, err := r.runBashBounded(ctx, callID, args.Command, workDir, time.Duration(timeout)*time.Second)
 		if err != nil && rawOut == "" {
@@ -441,7 +784,7 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 		} else if exitCode != 0 {
 			header = fmt.Sprintf("[exit code: %d]\n", exitCode)
 		}
-		b := BoundOutput(header+rawOut, callID)
+		b := BoundOutputWithLimit(header+rawOut, callID, r.OutputCapBytes)
 		return ExecOutput{
 			OutputText:  b.Text,
 			SpillPath:   b.SpillPath,
@@ -457,6 +800,9 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 			return ExecOutput{}, errors.New("view_image requires 'path'")
 		}
 		abs := r.resolvePath(args.Path)
+		if err := r.checkPathPolicy(args.Path, abs, false); err != nil {
+			return ExecOutput{}, err
+		}
 		info, err := os.Stat(abs)
 		if err != nil {
 			return ExecOutput{}, err

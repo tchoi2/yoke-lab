@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -157,21 +158,34 @@ func expandToolList(names []string) []string {
 	return out
 }
 
+type workspacePolicySettings struct {
+	RWPaths     []string `json:"rw_paths"`
+	ROPaths     []string `json:"ro_paths"`
+	DeniedPaths []string `json:"denied_paths"`
+}
+
 // CompilePolicy compiles a Zone 1 PolicyProfile into a tawl-owned OpenCode v2.2.6
 // opencode.json document, deterministic server config hash, and per-session Permission.Ruleset.
 // Malformed MCPConfigJSON, SettingsJSON, or unknown PermissionMode fail closed.
 func CompilePolicy(p adapter.PolicyProfile) (CompiledPolicy, error) {
+	return CompilePolicyForWorkDir(p, "")
+}
+
+// CompilePolicyForWorkDir compiles a Zone 1 PolicyProfile for a specific session workDir,
+// emitting relative AND absolute path rules in Permission.Ruleset for workspace_policy
+// ro_paths and denied_paths while stripping workspace_policy from server-level opencode.json.
+func CompilePolicyForWorkDir(p adapter.PolicyProfile, workDir string) (CompiledPolicy, error) {
 	mcpServers, allowedMCP, err := compileMCPConfig(p.MCPConfigJSON, p.Trimmed)
 	if err != nil {
 		return CompiledPolicy{}, fmt.Errorf("compile opencode policy mcp: %w", err)
 	}
 
-	compCfg, toolOutCfg, providers, err := compileSettingsJSON(p.SettingsJSON)
+	compCfg, toolOutCfg, providers, wpCfg, err := compileSettingsJSON(p.SettingsJSON)
 	if err != nil {
 		return CompiledPolicy{}, fmt.Errorf("compile opencode policy settings: %w", err)
 	}
 
-	sessionPerms, err := compileSessionPermissions(p.PermissionMode, p.AllowedTools, p.DisallowedTools, allowedMCP)
+	sessionPerms, err := compileSessionPermissions(p.PermissionMode, p.AllowedTools, p.DisallowedTools, allowedMCP, wpCfg, workDir)
 	if err != nil {
 		return CompiledPolicy{}, fmt.Errorf("compile opencode policy permissions: %w", err)
 	}
@@ -222,7 +236,7 @@ func CompilePolicy(p adapter.PolicyProfile) (CompiledPolicy, error) {
 	}, nil
 }
 
-func compileSessionPermissions(modeRaw string, allowedRaw, disallowedRaw, allowedMCP []string) ([]PermissionRule, error) {
+func compileSessionPermissions(modeRaw string, allowedRaw, disallowedRaw, allowedMCP []string, wp *workspacePolicySettings, workDir string) ([]PermissionRule, error) {
 	mode := strings.TrimSpace(modeRaw)
 	allowed := expandToolList(allowedRaw)
 	disallowed := expandToolList(disallowedRaw)
@@ -319,6 +333,25 @@ func compileSessionPermissions(modeRaw string, allowedRaw, disallowedRaw, allowe
 		addRule("mcp_"+srv+"_*", "*", mcpAllowEffect)
 	}
 
+	// Per-session workspace_policy path-deny rules are appended AFTER tool allow rules so
+	// deny ALWAYS wins under OpenCode v2's last-matching-rule-wins evaluator.
+	if wp != nil {
+		for _, raw := range wp.DeniedPaths {
+			for _, res := range opencodePathResources(raw, workDir) {
+				for _, act := range []string{"read", "patch", "edit", "write", "glob", "grep"} {
+					addRule(act, res, "deny")
+				}
+			}
+		}
+		for _, raw := range wp.ROPaths {
+			for _, res := range opencodePathResources(raw, workDir) {
+				for _, act := range []string{"patch", "edit", "write"} {
+					addRule(act, res, "deny")
+				}
+			}
+		}
+	}
+
 	// Explicit DisallowedTools are ALWAYS appended LAST so deny always wins under
 	// OpenCode v2's last-matching-rule-wins evaluator.
 	for _, tool := range disallowed {
@@ -326,6 +359,71 @@ func compileSessionPermissions(modeRaw string, allowedRaw, disallowedRaw, allowe
 	}
 
 	return rules, nil
+}
+
+func opencodePathResources(rawPat, workDir string) []string {
+	p := strings.TrimSpace(rawPat)
+	if p == "" {
+		return nil
+	}
+	p = strings.ReplaceAll(p, "\\", "/")
+	p = strings.TrimPrefix(p, "./")
+	p = strings.TrimSuffix(p, "/")
+	if p == "" {
+		return nil
+	}
+
+	var bases []string
+	if wd := strings.TrimSpace(workDir); wd != "" {
+		if abs, err := filepath.Abs(wd); err == nil {
+			absSlash := filepath.ToSlash(filepath.Clean(abs))
+			bases = append(bases, absSlash)
+			if eval, err := filepath.EvalSymlinks(abs); err == nil {
+				evalSlash := filepath.ToSlash(filepath.Clean(eval))
+				if evalSlash != absSlash {
+					bases = append(bases, evalSlash)
+				}
+			}
+		}
+	}
+
+	var out []string
+	seen := make(map[string]bool)
+	add := func(s string) {
+		if s == "" || seen[s] {
+			return
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+
+	if p == "." || p == "*" || p == "**" {
+		add("*")
+		for _, base := range bases {
+			add(base)
+			add(base + "/*")
+			add(base + "/**")
+		}
+		return out
+	}
+
+	add(p)
+	add(p + "/*")
+	add(p + "/**")
+	if !strings.HasPrefix(p, "**/") && !strings.HasPrefix(p, "/") {
+		add("**/" + p)
+		add("**/" + p + "/*")
+		add("**/" + p + "/**")
+	}
+	if !strings.HasPrefix(p, "/") {
+		for _, base := range bases {
+			absTarget := filepath.ToSlash(filepath.Join(base, p))
+			add(absTarget)
+			add(absTarget + "/*")
+			add(absTarget + "/**")
+		}
+	}
+	return out
 }
 
 func compileMCPConfig(raw string, trimmed bool) (map[string]any, []string, error) {
@@ -484,25 +582,25 @@ func parseOptionalStringMap(obj map[string]json.RawMessage, keys ...string) (map
 	return nil, nil
 }
 
-func compileSettingsJSON(raw string) (*compactionConfig, *toolOutputConfig, map[string]any, error) {
+func compileSettingsJSON(raw string) (*compactionConfig, *toolOutputConfig, map[string]any, *workspacePolicySettings, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return nil, nil, nil, nil
+		return nil, nil, nil, nil, nil
 	}
 
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(trimmed), &top); err != nil {
-		return nil, nil, nil, fmt.Errorf("invalid JSON: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("invalid JSON: %w", err)
 	}
 	if top == nil {
-		return nil, nil, nil, fmt.Errorf("SettingsJSON must be a JSON object")
+		return nil, nil, nil, nil, fmt.Errorf("SettingsJSON must be a JSON object")
 	}
 
 	var compCfg *compactionConfig
 	if rawComp, ok := top["compaction"]; ok {
 		var compMap map[string]json.RawMessage
 		if err := json.Unmarshal(rawComp, &compMap); err != nil || compMap == nil {
-			return nil, nil, nil, fmt.Errorf("settings.compaction must be a JSON object")
+			return nil, nil, nil, nil, fmt.Errorf("settings.compaction must be a JSON object")
 		}
 		cc := &compactionConfig{}
 		hasField := false
@@ -510,7 +608,7 @@ func compileSettingsJSON(raw string) (*compactionConfig, *toolOutputConfig, map[
 		if rawAuto, ok := compMap["auto"]; ok {
 			var b bool
 			if err := json.Unmarshal(rawAuto, &b); err != nil {
-				return nil, nil, nil, fmt.Errorf("settings.compaction.auto: %w", err)
+				return nil, nil, nil, nil, fmt.Errorf("settings.compaction.auto: %w", err)
 			}
 			cc.Auto = &b
 			hasField = true
@@ -518,7 +616,7 @@ func compileSettingsJSON(raw string) (*compactionConfig, *toolOutputConfig, map[
 		if rawCompactAt, ok := compMap["compact_at"]; ok {
 			bufVal, err := translateCompactAtToBuffer(rawCompactAt)
 			if err != nil {
-				return nil, nil, nil, fmt.Errorf("settings.compaction.compact_at: %w", err)
+				return nil, nil, nil, nil, fmt.Errorf("settings.compaction.compact_at: %w", err)
 			}
 			if cc.Auto == nil {
 				t := true
@@ -529,7 +627,7 @@ func compileSettingsJSON(raw string) (*compactionConfig, *toolOutputConfig, map[
 		} else if rawBuf, ok := compMap["buffer"]; ok {
 			bufVal, err := parseCompactionBuffer(rawBuf)
 			if err != nil {
-				return nil, nil, nil, fmt.Errorf("settings.compaction.buffer: %w", err)
+				return nil, nil, nil, nil, fmt.Errorf("settings.compaction.buffer: %w", err)
 			}
 			cc.Buffer = bufVal
 			hasField = true
@@ -538,7 +636,7 @@ func compileSettingsJSON(raw string) (*compactionConfig, *toolOutputConfig, map[
 		if rawKeepTail, ok := compMap["keep_tail"]; ok {
 			toks, err := parseTokenCountJSON(rawKeepTail)
 			if err != nil {
-				return nil, nil, nil, fmt.Errorf("settings.compaction.keep_tail: %w", err)
+				return nil, nil, nil, nil, fmt.Errorf("settings.compaction.keep_tail: %w", err)
 			}
 			cc.Keep = &compactionKeepConfig{Tokens: toks}
 			hasField = true
@@ -547,7 +645,7 @@ func compileSettingsJSON(raw string) (*compactionConfig, *toolOutputConfig, map[
 				Tokens int64 `json:"tokens"`
 			}
 			if err := json.Unmarshal(rawKeep, &keepObj); err != nil || keepObj.Tokens < 0 {
-				return nil, nil, nil, fmt.Errorf("settings.compaction.keep: invalid keep object")
+				return nil, nil, nil, nil, fmt.Errorf("settings.compaction.keep: invalid keep object")
 			}
 			cc.Keep = &compactionKeepConfig{Tokens: keepObj.Tokens}
 			hasField = true
@@ -562,7 +660,7 @@ func compileSettingsJSON(raw string) (*compactionConfig, *toolOutputConfig, map[
 	if rawTO, ok := top["tool_output"]; ok {
 		var toMap map[string]json.RawMessage
 		if err := json.Unmarshal(rawTO, &toMap); err != nil || toMap == nil {
-			return nil, nil, nil, fmt.Errorf("settings.tool_output must be a JSON object")
+			return nil, nil, nil, nil, fmt.Errorf("settings.tool_output must be a JSON object")
 		}
 		tc := &toolOutputConfig{}
 		hasField := false
@@ -570,14 +668,14 @@ func compileSettingsJSON(raw string) (*compactionConfig, *toolOutputConfig, map[
 		if rawMaxBytes, ok := toMap["max_bytes"]; ok {
 			var n int
 			if err := json.Unmarshal(rawMaxBytes, &n); err != nil || n <= 0 {
-				return nil, nil, nil, fmt.Errorf("settings.tool_output.max_bytes must be a positive integer")
+				return nil, nil, nil, nil, fmt.Errorf("settings.tool_output.max_bytes must be a positive integer")
 			}
 			tc.MaxBytes = n
 			hasField = true
 		} else if rawShellBytes, ok := toMap["shell_bytes"]; ok {
 			var n int
 			if err := json.Unmarshal(rawShellBytes, &n); err != nil || n <= 0 {
-				return nil, nil, nil, fmt.Errorf("settings.tool_output.shell_bytes must be a positive integer")
+				return nil, nil, nil, nil, fmt.Errorf("settings.tool_output.shell_bytes must be a positive integer")
 			}
 			tc.MaxBytes = n
 			hasField = true
@@ -585,7 +683,7 @@ func compileSettingsJSON(raw string) (*compactionConfig, *toolOutputConfig, map[
 		if rawMaxLines, ok := toMap["max_lines"]; ok {
 			var n int
 			if err := json.Unmarshal(rawMaxLines, &n); err != nil || n <= 0 {
-				return nil, nil, nil, fmt.Errorf("settings.tool_output.max_lines must be a positive integer")
+				return nil, nil, nil, nil, fmt.Errorf("settings.tool_output.max_lines must be a positive integer")
 			}
 			tc.MaxLines = n
 			hasField = true
@@ -599,14 +697,25 @@ func compileSettingsJSON(raw string) (*compactionConfig, *toolOutputConfig, map[
 	if rawProv, ok := top["providers"]; ok {
 		var pm map[string]any
 		if err := json.Unmarshal(rawProv, &pm); err != nil || pm == nil {
-			return nil, nil, nil, fmt.Errorf("settings.providers must be a JSON object")
+			return nil, nil, nil, nil, fmt.Errorf("settings.providers must be a JSON object")
 		}
 		if len(pm) > 0 {
 			providers = pm
 		}
 	}
 
-	return compCfg, toolOutCfg, providers, nil
+	var wpCfg *workspacePolicySettings
+	if rawWP, ok := top["workspace_policy"]; ok {
+		var wp workspacePolicySettings
+		if err := json.Unmarshal(rawWP, &wp); err != nil {
+			return nil, nil, nil, nil, fmt.Errorf("settings.workspace_policy must be a JSON object: %w", err)
+		}
+		if len(wp.RWPaths) > 0 || len(wp.ROPaths) > 0 || len(wp.DeniedPaths) > 0 {
+			wpCfg = &wp
+		}
+	}
+
+	return compCfg, toolOutCfg, providers, wpCfg, nil
 }
 
 func translateCompactAtToBuffer(raw json.RawMessage) (any, error) {
