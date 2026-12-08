@@ -79,6 +79,7 @@ type StartOrWakeReq struct {
 	WorkDir         string        `json:"work_dir"`
 	WakeMode        WakeMode      `json:"wake_mode,omitempty"`
 	Policy          PolicyProfile `json:"policy"`
+	BlockedEnv      []string      `json:"blocked_env,omitempty"`
 	HolderID        string        `json:"holder_id,omitempty"`
 	Role            string        `json:"role,omitempty"`
 }

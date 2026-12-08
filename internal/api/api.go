@@ -81,6 +81,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/agents/{id}/inbox", s.handleAgentInbox)
 	mux.HandleFunc("POST /v1/agents/{id}/steer", s.handleAgentSteer)
 	mux.HandleFunc("POST /v1/agents/{id}/wake", s.handleAgentWake)
+	mux.HandleFunc("POST /v1/agents/{id}/rollover", s.handleAgentRollover)
+	mux.HandleFunc("GET /v1/agents/{id}/sessions", s.handleListAgentSessions)
 	mux.HandleFunc("POST /v1/agents/{id}/interrupt", s.handleAgentInterrupt)
 	mux.HandleFunc("POST /v1/agents/{id}/terminate", s.handleAgentTerminate)
 	mux.HandleFunc("POST /v1/agents/{id}/retire", s.handleRetireAgent)
@@ -821,6 +823,50 @@ func (s *Server) handleAgentWake(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, res)
 }
 
+func (s *Server) handleAgentRollover(w http.ResponseWriter, r *http.Request) {
+	if s.orch == nil {
+		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("orchestrator is not configured"))
+		return
+	}
+	var req orchestrator.RolloverRequest
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+	}
+	req.AgentID = r.PathValue("id")
+	res, err := s.orch.RequestRollover(r.Context(), req)
+	if err != nil {
+		writeOrchestratorErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, res)
+}
+
+func (s *Server) handleListAgentSessions(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if _, err := s.mgr.DaemonStore().GetAgent(id); err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	limit := 100
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	list, err := s.mgr.DaemonStore().ListAgentSessions(id, limit)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	if list == nil {
+		list = []store.AgentSession{}
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
 func (s *Server) handleAgentInterrupt(w http.ResponseWriter, r *http.Request) {
 	if s.orch == nil {
 		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("orchestrator is not configured"))
@@ -888,7 +934,8 @@ func (s *Server) handleListApprovals(w http.ResponseWriter, r *http.Request) {
 		list = []store.Approval{}
 	}
 	peer := peerInfoForRequest(r)
-	if _, _, isAgent := s.detectAgentCaller(r, peer); isAgent {
+	_, _, isAgent := s.detectAgentCaller(r, peer)
+	if isAgent || unixPeerCredUnavailable(peer) {
 		for i := range list {
 			list[i].Nonce = ""
 			list[i].AdapterRequestID = ""
@@ -899,6 +946,13 @@ func (s *Server) handleListApprovals(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleResolveApproval(w http.ResponseWriter, r *http.Request) {
 	meta, peer := deriveApproverMeta(r)
+	if unixPeerCredUnavailable(peer) {
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error": "peercred_unavailable: unix socket approvals require OS SO_PEERCRED (use TCP with Authorization: Bearer on non-Linux hosts)",
+			"code":  "peercred_unavailable",
+		})
+		return
+	}
 	if agentID, reason, isAgent := s.detectAgentCaller(r, peer); isAgent {
 		writeJSON(w, http.StatusForbidden, map[string]string{
 			"error":    "approver_is_agent",
@@ -1574,6 +1628,22 @@ func (c *Client) SteerAgent(ctx context.Context, agentID, senderID, body, idempo
 func (c *Client) WakeAgent(ctx context.Context, agentID string, req orchestrator.WakeRequest) (orchestrator.WakeResult, error) {
 	var out orchestrator.WakeResult
 	err := c.doJSON(ctx, http.MethodPost, "/v1/agents/"+url.PathEscape(agentID)+"/wake", req, &out)
+	return out, err
+}
+
+func (c *Client) RolloverAgent(ctx context.Context, agentID string, req orchestrator.RolloverRequest) (orchestrator.RolloverResult, error) {
+	var out orchestrator.RolloverResult
+	err := c.doJSON(ctx, http.MethodPost, "/v1/agents/"+url.PathEscape(agentID)+"/rollover", req, &out)
+	return out, err
+}
+
+func (c *Client) ListAgentSessions(ctx context.Context, agentID string, limit int) ([]store.AgentSession, error) {
+	path := "/v1/agents/" + url.PathEscape(agentID) + "/sessions"
+	if limit > 0 {
+		path += "?limit=" + strconv.Itoa(limit)
+	}
+	var out []store.AgentSession
+	err := c.doJSON(ctx, http.MethodGet, path, nil, &out)
 	return out, err
 }
 

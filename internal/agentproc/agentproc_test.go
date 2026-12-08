@@ -59,6 +59,40 @@ func TestSanitizeHarnessEnvStripsSecretsAndInjectsMarkers(t *testing.T) {
 	}
 }
 
+func TestStripCrossHarnessCredsRemovesProviderAndDaemonSecrets(t *testing.T) {
+	in := map[string]string{
+		"OPENCODE_SERVER_PASSWORD": "oc-pw",
+		"ANTHROPIC_API_KEY":        "sk-ant-1",
+		"OPENAI_API_KEY":           "sk-openai-1",
+		"GEMINI_API_KEY":           "AIza-1",
+		"GOOGLE_API_KEY":           "AIza-2",
+		"LOCAL_API_KEY":            "local-1",
+		"TAWL_TOKEN":               "tok-1",
+		"TAWL_AUTH_TOKEN":          "auth-1",
+		"TAWL_SOCKET":              "/tmp/api.sock",
+		"TAWL_AGENT_TOKEN":         "atok-1",
+		"TAWL_AGENT_PROCESS":       "1",
+		"TAWL_CONFIG":              "/tmp/cfg.toml",
+		"TAWL_HOME":                "/tmp/home",
+		"TAWL_DATA_DIR":            "/tmp/data",
+		"TAWL_SERVER":              "http://127.0.0.1:7070",
+		"TAWL_SPEC_REF":            "spec:worker@abc",
+		"SAFE_VAR":                 "keep",
+	}
+	got := StripCrossHarnessCreds(in)
+	for _, k := range CrossHarnessCredEnvVars {
+		if _, ok := got[k]; ok {
+			t.Fatalf("expected %s stripped from cross-harness env, got %+v", k, got)
+		}
+	}
+	if got["TAWL_SPEC_REF"] != "spec:worker@abc" || got["SAFE_VAR"] != "keep" {
+		t.Fatalf("expected non-secret policy vars preserved, got %+v", got)
+	}
+	if StripCrossHarnessCreds(nil) != nil {
+		t.Fatal("expected nil for nil input")
+	}
+}
+
 func TestIsAgentProcessAncestryAndPeerCredLinux(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("Linux SO_PEERCRED + /proc ancestry test")

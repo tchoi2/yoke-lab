@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/tchoi2/tawl/internal/adapter"
+	"github.com/tchoi2/tawl/internal/provider"
 	"github.com/tchoi2/tawl/internal/spec"
 	"github.com/tchoi2/tawl/internal/store"
 	"github.com/tchoi2/tawl/internal/tracker"
@@ -63,6 +64,11 @@ type Config struct {
 	MaxSpawnsPerMin         int
 	BlockedTimeout          time.Duration
 	CredentialBroker        func(ctx context.Context, agentID string, payload json.RawMessage) error
+	Provider                provider.Provider
+	RolloverModel           string
+	RolloverTokenThreshold  int64
+	RolloverSummaryCapBytes int
+	OnParentInboxEnqueued   func(parentID string)
 	Now                     func() time.Time
 }
 
@@ -142,6 +148,13 @@ func New(cfg Config) (*Orchestrator, error) {
 		cfg.MaxSpawnsPerMin = 5
 	}
 	cfg.BlockedTimeout = defaultDur(cfg.BlockedTimeout, 5*time.Minute)
+	cfg.RolloverModel = firstNonEmpty(strings.TrimSpace(cfg.RolloverModel), DefaultRolloverModel)
+	if cfg.RolloverTokenThreshold <= 0 {
+		cfg.RolloverTokenThreshold = DefaultRolloverTokenThreshold
+	}
+	if cfg.RolloverSummaryCapBytes <= 0 {
+		cfg.RolloverSummaryCapBytes = DefaultRolloverSummaryCapBytes
+	}
 	if cfg.SpecIndex != nil {
 		cfg.SpecIndex.EnsureBlobStore(cfg.Store)
 	}
@@ -411,35 +424,39 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 		return initialFence
 	}
 
-	adp, err := o.cfg.Driver.AdapterFor(agent.Harness)
-	if err != nil {
-		o.handlePreTurnFailure(curFence(), agent, err)
-		return
-	}
-	workDir, err := o.cfg.Driver.ResolveWorkDir(agent)
-	if err != nil {
-		o.handlePreTurnFailure(curFence(), agent, err)
-		return
-	}
-	pol, err := o.resolveAgentPolicy(agent)
-	if err != nil {
-		o.handlePreTurnFailure(curFence(), agent, err)
-		return
+	if latest, gerr := o.cfg.Store.GetAgent(agent.ID); gerr == nil {
+		if latest.State == store.AgentStateRetired {
+			return
+		}
+		agent = latest
 	}
 
-	sessionID := agent.ActiveSessionID
-	if sessionID == "" {
-		sessionID = agent.ID
+	plan, permanentFail, err := o.prepareWakeSession(ctx, curFence, agent, prevHandle)
+	if err != nil {
+		if ctx.Err() != nil {
+			return
+		}
+		if permanentFail {
+			o.handlePermanentRolloverFailure(curFence(), agent, err)
+			return
+		}
+		o.handlePreTurnFailure(curFence(), agent, err)
+		return
 	}
+	agent, adp, workDir, pol, sessionID := plan.agent, plan.adp, plan.workDir, plan.policy, plan.sessionID
+
 	wakeResp, err := adp.StartOrWake(ctx, adapter.StartOrWakeReq{
-		AgentID: agent.ID, SessionID: sessionID, NativeSessionID: prevHandle.nativeSessionID,
-		Title: agent.Name, WorkDir: workDir, WakeMode: adapter.WakeModeAuto, Policy: pol, Role: agent.Kind,
+		AgentID: agent.ID, SessionID: sessionID, NativeSessionID: plan.nativeSessionID,
+		Title: agent.Name, WorkDir: workDir, WakeMode: plan.wakeMode, Policy: pol, BlockedEnv: plan.blockedEnv, Role: agent.Kind,
 	})
 	if err != nil {
 		if ctx.Err() == nil {
 			o.handlePreTurnFailure(curFence(), agent, err)
 		}
 		return
+	}
+	if wakeResp.NativeSessionID != "" {
+		_ = o.cfg.Store.UpdateSessionNativeRef(curFence(), sessionID, wakeResp.NativeSessionID, o.now())
 	}
 
 	if wakeResp.LeaseToken == 0 {
@@ -469,7 +486,13 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 		return
 	}
 
-	batch := make([]adapter.InboxMessage, 0, len(items))
+	batch := make([]adapter.InboxMessage, 0, len(items)+1)
+	if plan.seedEnvelope != "" {
+		batch = append(batch, adapter.InboxMessage{
+			ID: "rollover:" + sessionID, SenderID: "control_plane",
+			Mode: adapter.ModeFollowUp, Urgency: adapter.UrgencyImmediate, Body: plan.seedEnvelope,
+		})
+	}
 	var promptParts []string
 	for _, it := range items {
 		batch = append(batch, adapter.InboxMessage{
@@ -519,9 +542,14 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 
 	cappedReport, _ := adapter.CapReport(rawReport, o.cfg.ReportCapBytes)
 	outboxItems := o.buildTurnOutbox(agent, taskID, sessionID, outcomeLabel, cappedReport, failed)
+	deltaTokens := outcome.UsageDelta.InputTokens + outcome.UsageDelta.CacheReadTokens + outcome.UsageDelta.OutputTokens
+	if deltaTokens < 0 {
+		deltaTokens = 0
+	}
 	commitReq := store.CommitTurnOutcomeReq{
 		AgentID: agent.ID, State: store.AgentStateIdleWarm,
-		IdleWarmUntil: finishNow.Add(o.idleGraceFor(agent.Kind)), DeltaCostUSD: outcome.UsageDelta.CostUSD,
+		IdleWarmUntil: finishNow.Add(o.idleGraceFor(agent.Kind)),
+		DeltaCostUSD:  outcome.UsageDelta.CostUSD, DeltaTokens: deltaTokens,
 		ScheduleIdleSleep: true,
 		Task: &store.Task{
 			ID: taskID, AgentID: agent.ID, SessionID: sessionID,
@@ -704,6 +732,9 @@ func (d *defaultOutboxDispatcher) Dispatch(ctx context.Context, item store.Outbo
 			BatchWindow: d.orch.cfg.ParentReportBatchWindow, BatchQuorum: d.orch.cfg.ParentReportBatchQuorum,
 		}, d.orch.now()); err != nil {
 			return err
+		}
+		if d.orch.cfg.OnParentInboxEnqueued != nil {
+			d.orch.cfg.OnParentInboxEnqueued(p.ParentID)
 		}
 		d.orch.Notify()
 		return nil

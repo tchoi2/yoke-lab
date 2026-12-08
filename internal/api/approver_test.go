@@ -632,3 +632,79 @@ func TestApprovalAgentHeaderBlockedOverTCPAndRedactedOnList(t *testing.T) {
 		t.Fatalf("expected approver_is_agent error, got %v", err)
 	}
 }
+
+func TestUnixSocketWithoutPeerCredFailsClosed(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = filepath.Join(tmp, "data")
+	ds, err := store.OpenDaemonStore(cfg.DaemonDBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ds.Close()
+
+	now := time.Now().UTC()
+	lease, err := ds.AcquireSessionLease(store.LeaderLeaseKey, "orch-nonlinux", "orchestrator", time.Hour, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fence := store.LeaderFence{HolderID: lease.HolderID, FenceToken: lease.FenceToken}
+	if err := ds.UpsertManagedAgent(store.Agent{ID: "agt-nonlinux", Name: "agt-nonlinux", Kind: "worker", State: store.AgentStateActive}, "", tmp, now); err != nil {
+		t.Fatal(err)
+	}
+	app, err := ds.RecordAgentBlocked(fence, store.RecordBlockedReq{
+		AgentID: "agt-nonlinux", AdapterRequestID: "req-nl-1", Kind: "approval", Summary: "non-linux check", MintApproval: true,
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mgr, err := sessionmanager.New(cfg, ds, noopProv{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	srv := NewServer(mgr, "")
+	handler := srv.Handler()
+	noCredPeer := PeerInfo{Transport: "unix", UID: -1, GID: -1, PID: 0, HasPeerCred: false}
+
+	// 1. GET /v1/approvals over Unix socket without SO_PEERCRED MUST redact nonces & adapter_request_ids.
+	getReq := httptest.NewRequest(http.MethodGet, "/v1/approvals?agent_id=agt-nonlinux", nil)
+	getReq = getReq.WithContext(WithPeerInfo(getReq.Context(), noCredPeer))
+	getRec := httptest.NewRecorder()
+	handler.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/approvals without peercred status=%d want 200", getRec.Code)
+	}
+	var listed []store.Approval
+	if err := json.Unmarshal(getRec.Body.Bytes(), &listed); err != nil {
+		t.Fatalf("decode GET /v1/approvals: %v", err)
+	}
+	if len(listed) != 1 || listed[0].Nonce != "" || listed[0].AdapterRequestID != "" || strings.Contains(getRec.Body.String(), app.Nonce) {
+		t.Fatalf("expected nonces redacted when unix SO_PEERCRED unavailable, got %+v raw=%s", listed, getRec.Body.String())
+	}
+
+	// 2. POST /v1/approvals/{nonce} over Unix socket without SO_PEERCRED MUST fail closed with 403 peercred_unavailable.
+	postReq := httptest.NewRequest(http.MethodPost, "/v1/approvals/"+app.Nonce, bytes.NewReader([]byte(`{"decision":"allow"}`)))
+	postReq.Header.Set("Content-Type", "application/json")
+	postReq = postReq.WithContext(WithPeerInfo(postReq.Context(), noCredPeer))
+	postRec := httptest.NewRecorder()
+	handler.ServeHTTP(postRec, postReq)
+	if postRec.Code != http.StatusForbidden {
+		t.Fatalf("POST /v1/approvals without peercred status=%d want 403, body=%s", postRec.Code, postRec.Body.String())
+	}
+	var errBody map[string]string
+	if err := json.Unmarshal(postRec.Body.Bytes(), &errBody); err != nil {
+		t.Fatalf("decode error body: %v", err)
+	}
+	if errBody["code"] != "peercred_unavailable" || !strings.Contains(errBody["error"], "SO_PEERCRED") {
+		t.Fatalf("expected peercred_unavailable error payload, got %+v", errBody)
+	}
+
+	// Verify approval remains strictly unresolved in DB.
+	stillOpen, err := ds.GetApproval(app.Nonce)
+	if err != nil || stillOpen.ResolvedAt != "" {
+		t.Fatalf("approval must remain unresolved after 403 peercred_unavailable, got %+v err=%v", stillOpen, err)
+	}
+}

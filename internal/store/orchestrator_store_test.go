@@ -977,3 +977,169 @@ func TestResolveApprovalWithMetaAndListActiveProcessPIDs(t *testing.T) {
 		t.Fatalf("remote host PID 7777 must not appear for host-a in %v", pids)
 	}
 }
+
+func TestAgentSessionsTokensAndFencedIdempotentRollover(t *testing.T) {
+	ds := openTestDaemonStore(t)
+	t0 := time.Date(2026, 12, 8, 16, 0, 0, 0, time.UTC)
+	lease, err := ds.AcquireSessionLease(LeaderLeaseKey, "orch-roll", "orchestrator", time.Hour, t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fence := LeaderFence{HolderID: lease.HolderID, FenceToken: lease.FenceToken}
+	staleFence := LeaderFence{HolderID: lease.HolderID, FenceToken: lease.FenceToken + 1}
+
+	specPin := "spec:worker@0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	det, err := ds.SpawnManagedAgent(fence, SpawnManagedAgentReq{
+		Agent: Agent{
+			ID: "agt-roll-1", Name: "roll-worker", Kind: "worker",
+			SpecRef: "worker", SpecPin: specPin, Harness: "claude-code", BudgetUSD: 5.0,
+		},
+	}, t0)
+	if err != nil {
+		t.Fatalf("SpawnManagedAgent: %v", err)
+	}
+	if det.Agent.ActiveSessionID == "" {
+		t.Fatal("expected SpawnManagedAgent to mint initial ActiveSessionID")
+	}
+	sess1, found, err := ds.GetActiveAgentSession("agt-roll-1")
+	if err != nil || !found || sess1.ID != det.Agent.ActiveSessionID || sess1.Status != "active" || sess1.SpecPin != specPin || sess1.RecordedTokens != 0 {
+		t.Fatalf("initial active session mismatch: found=%v err=%v sess=%+v", found, err, sess1)
+	}
+
+	// Update native_session_id under valid fence; reject stale fence.
+	if err := ds.UpdateSessionNativeRef(staleFence, sess1.ID, "nat-stale", t0); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("stale UpdateSessionNativeRef err=%v, want ErrLeaseLost", err)
+	}
+	if err := ds.UpdateSessionNativeRef(fence, sess1.ID, "nat-cc-1", t0.Add(time.Second)); err != nil {
+		t.Fatalf("UpdateSessionNativeRef: %v", err)
+	}
+
+	// Accumulate TAWL-recorded tokens atomically via CommitTurnOutcome.
+	if err := ds.CommitTurnOutcome(fence, CommitTurnOutcomeReq{
+		AgentID: "agt-roll-1", State: AgentStateIdleWarm, DeltaCostUSD: 0.10, DeltaTokens: 120_000,
+	}, t0.Add(2*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if err := ds.CommitTurnOutcome(fence, CommitTurnOutcomeReq{
+		AgentID: "agt-roll-1", State: AgentStateIdleWarm, DeltaCostUSD: 0.15, DeltaTokens: 90_000,
+	}, t0.Add(3*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	sess1After, found, err := ds.GetActiveAgentSession("agt-roll-1")
+	if err != nil || !found || sess1After.RecordedTokens != 210_000 || sess1After.NativeSessionID != "nat-cc-1" {
+		t.Fatalf("expected 210000 recorded tokens + nat-cc-1, got found=%v err=%v sess=%+v", found, err, sess1After)
+	}
+
+	// RequestAgentRollover is strictly lazy: sets pending fields without closing or creating sessions.
+	if _, err := ds.RequestAgentRollover("agt-roll-1", "invalid-mode", "", "bad", t0); err == nil {
+		t.Fatal("expected invalid rollover mode error")
+	}
+	flagged, err := ds.RequestAgentRollover("agt-roll-1", "rollover:summary", "opencode", "token_threshold", t0.Add(4*time.Second))
+	if err != nil {
+		t.Fatalf("RequestAgentRollover: %v", err)
+	}
+	if flagged.PendingRolloverMode != "rollover:summary" || flagged.PendingRolloverHarness != "opencode" || flagged.PendingRolloverReason != "token_threshold" {
+		t.Fatalf("unexpected pending rollover fields: %+v", flagged)
+	}
+	sessionsBefore, err := ds.ListAgentSessions("agt-roll-1", 10)
+	if err != nil || len(sessionsBefore) != 1 || sessionsBefore[0].Status != "active" {
+		t.Fatalf("lazy RequestAgentRollover MUST NOT mutate sessions: got=%+v err=%v", sessionsBefore, err)
+	}
+
+	// Stale fence MUST be rejected on CommitAgentRollover with ErrLeaseLost.
+	if _, err := ds.CommitAgentRollover(staleFence, CommitRolloverReq{
+		AgentID: "agt-roll-1", OldSessionID: sess1.ID, NewSessionID: "ses-new-stale",
+		TargetHarness: "opencode", Summary: "stale", SummaryCostUSD: 0.05,
+	}, t0.Add(5*time.Second)); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("stale CommitAgentRollover err=%v, want ErrLeaseLost", err)
+	}
+
+	// CommitAgentRollover under valid fence: closes old session ('rolled_over', never deleted),
+	// creates 1 new active session under same Agent & SpecPin, charges cost + usage_ledger, clears pending_*.
+	rollNow := t0.Add(6 * time.Second)
+	sess2, err := ds.CommitAgentRollover(fence, CommitRolloverReq{
+		AgentID: "agt-roll-1", OldSessionID: sess1.ID, NewSessionID: "ses-roll-2",
+		TargetHarness: "opencode", Summary: "concise cold summary",
+		SummaryModel: "gemini-3.8-flash", SummaryInputTokens: 2000, SummaryOutputTokens: 300, SummaryCostUSD: 0.04,
+	}, rollNow)
+	if err != nil {
+		t.Fatalf("CommitAgentRollover: %v", err)
+	}
+	if sess2.ID != "ses-roll-2" || sess2.Status != "active" || sess2.Harness != "opencode" ||
+		sess2.SpecPin != specPin || sess2.ParentSessionID != sess1.ID || sess2.RecordedTokens != 0 {
+		t.Fatalf("unexpected committed session: %+v", sess2)
+	}
+
+	// Calling CommitAgentRollover a SECOND time with the same OldSessionID MUST be strictly idempotent:
+	// returns existing child session, does NOT close sess2, does NOT create a 3rd session, does NOT double-charge!
+	sess2Dup, err := ds.CommitAgentRollover(fence, CommitRolloverReq{
+		AgentID: "agt-roll-1", OldSessionID: sess1.ID, NewSessionID: "ses-roll-dup-3",
+		TargetHarness: "opencode", Summary: "duplicate attempt",
+		SummaryModel: "gemini-3.8-flash", SummaryInputTokens: 2000, SummaryOutputTokens: 300, SummaryCostUSD: 0.04,
+	}, rollNow.Add(time.Second))
+	if err != nil {
+		t.Fatalf("duplicate CommitAgentRollover: %v", err)
+	}
+	if sess2Dup.ID != sess2.ID || sess2Dup.RolloverSummary != "concise cold summary" {
+		t.Fatalf("idempotent CommitAgentRollover returned wrong session: got=%+v want=%+v", sess2Dup, sess2)
+	}
+
+	// Verify strictly 2 sessions exist: old is 'rolled_over' with ended_at set, new is 'active'.
+	allSess, err := ds.ListAgentSessions("agt-roll-1", 10)
+	if err != nil || len(allSess) != 2 {
+		t.Fatalf("expected strictly 2 sessions (never deleted, never duplicated), got=%+v err=%v", allSess, err)
+	}
+	var sawOld, sawNew bool
+	for _, s := range allSess {
+		if s.ID == sess1.ID {
+			sawOld = true
+			if s.Status != "rolled_over" || s.EndedAt == "" || s.RecordedTokens != 210_000 {
+				t.Fatalf("old session not properly rolled_over: %+v", s)
+			}
+		}
+		if s.ID == sess2.ID {
+			sawNew = true
+			if s.Status != "active" || s.EndedAt != "" || s.SpecPin != specPin {
+				t.Fatalf("new session state mismatch: %+v", s)
+			}
+		}
+	}
+	if !sawOld || !sawNew {
+		t.Fatalf("expected both old and new sessions preserved, got %+v", allSess)
+	}
+
+	// Verify agent cost charged ONCE (0.10 + 0.15 + 0.04 = 0.29) and pending_* cleared.
+	agtAfter, err := ds.GetAgent("agt-roll-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if agtAfter.ActiveSessionID != sess2.ID || agtAfter.Harness != "opencode" || agtAfter.SpecPin != specPin ||
+		agtAfter.PendingRolloverMode != "" || agtAfter.PendingRolloverHarness != "" || agtAfter.PendingRolloverReason != "" {
+		t.Fatalf("agent post-rollover fields mismatch: %+v", agtAfter)
+	}
+	if math.Abs(agtAfter.TotalCostUSD-0.29) > 1e-6 {
+		t.Fatalf("agent TotalCostUSD=%v want 0.29 (summary charged strictly once)", agtAfter.TotalCostUSD)
+	}
+
+	// Verify usage_ledger recorded strictly 1 rollover row with $0.04.
+	var ledgerCount int
+	var ledgerCost float64
+	if err := ds.db.QueryRow(`SELECT COUNT(*), COALESCE(SUM(cost_usd), 0) FROM usage_ledger WHERE kind = 'rollover' AND session_id = ?`, sess2.ID).
+		Scan(&ledgerCount, &ledgerCost); err != nil {
+		t.Fatal(err)
+	}
+	if ledgerCount != 1 || math.Abs(ledgerCost-0.04) > 1e-6 {
+		t.Fatalf("usage_ledger rollover mismatch: count=%d cost=%v want 1, 0.04", ledgerCount, ledgerCost)
+	}
+
+	// Retiring agent closes active session ('closed') without deleting history.
+	if _, err := ds.RetireAgent("agt-roll-1", RetireRejectIfActive, rollNow.Add(2*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, activeFound, err := ds.GetActiveAgentSession("agt-roll-1"); err != nil || activeFound {
+		t.Fatalf("expected no active session after retire, found=%v err=%v", activeFound, err)
+	}
+	if _, err := ds.RequestAgentRollover("agt-roll-1", "fresh", "", "retired", rollNow.Add(3*time.Second)); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict requesting rollover on retired agent, got %v", err)
+	}
+}

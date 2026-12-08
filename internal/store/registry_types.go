@@ -93,6 +93,9 @@ type Agent struct {
 	BudgetUSD               float64    `json:"budget_usd,omitempty"`
 	AllocatedChildBudgetUSD float64    `json:"allocated_child_budget_usd,omitempty"`
 	TotalCostUSD            float64    `json:"total_cost_usd"`
+	PendingRolloverMode     string     `json:"pending_rollover_mode,omitempty"`
+	PendingRolloverHarness  string     `json:"pending_rollover_harness,omitempty"`
+	PendingRolloverReason   string     `json:"pending_rollover_reason,omitempty"`
 	CreatedAt               string     `json:"created_at"`
 	UpdatedAt               string     `json:"updated_at"`
 	RetiredAt               string     `json:"retired_at,omitempty"`

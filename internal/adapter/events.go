@@ -6,9 +6,10 @@ import (
 )
 
 const (
-	SchemaVersionC6 = "c6/v1"
-	SchemaVersionC8 = "c8/v1"
-	CostSourceAdapter = "adapter"
+	SchemaVersionC6        = "c6/v1"
+	SchemaVersionC8        = "c8/v1"
+	CostSourceAdapter      = "adapter"
+	CostSourceControlPlane = "control_plane"
 )
 
 // EventLayer classifies normalized C6 trajectory events.

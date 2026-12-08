@@ -268,7 +268,7 @@ func shortHash(h string) string {
 	return h
 }
 
-func (a *Adapter) ensureSharedServer(ctx context.Context, compiled CompiledPolicy, extraEnv map[string]string, enforceHash bool) (string, string, int, string, error) {
+func (a *Adapter) ensureSharedServer(ctx context.Context, compiled CompiledPolicy, extraEnv map[string]string, blockedEnv []string, enforceHash bool) (string, string, int, string, error) {
 	if a.cfg.ServerURL != "" {
 		pw := a.cfg.ServerPassword
 		if pw == "" {
@@ -308,6 +308,7 @@ func (a *Adapter) ensureSharedServer(ctx context.Context, compiled CompiledPolic
 		Binary:         a.cfg.Binary,
 		AgentID:        "opencode:shared",
 		ExtraEnv:       extraEnv,
+		BlockedEnv:     blockedEnv,
 		IsolatedRoot:   root,
 		ConfigJSON:     compiled.ConfigJSON,
 		StartupTimeout: a.cfg.StartupTimeout,
@@ -626,6 +627,7 @@ func (a *Adapter) StartOrWake(ctx context.Context, req adapter.StartOrWakeReq) (
 			Binary:         a.cfg.Binary,
 			AgentID:        req.AgentID,
 			ExtraEnv:       req.Policy.Env,
+			BlockedEnv:     req.BlockedEnv,
 			IsolatedRoot:   isoRoot,
 			ConfigJSON:     compiled.ConfigJSON,
 			StartupTimeout: a.cfg.StartupTimeout,
@@ -639,7 +641,7 @@ func (a *Adapter) StartOrWake(ctx context.Context, req adapter.StartOrWakeReq) (
 		serverPW = standaloneSrv.password
 		serverPID = standaloneSrv.PID()
 	} else {
-		serverURL, serverPW, serverPID, _, err = a.ensureSharedServer(ctx, compiled, req.Policy.Env, true)
+		serverURL, serverPW, serverPID, _, err = a.ensureSharedServer(ctx, compiled, req.Policy.Env, req.BlockedEnv, true)
 		if err != nil {
 			cleanupOnErr()
 			return adapter.StartOrWakeResp{}, err
@@ -1402,7 +1404,7 @@ func (a *Adapter) AttachPTY(ctx context.Context, req adapter.AttachPTYReq) error
 		serverURL = standaloneSrv.URL()
 		serverPW = standaloneSrv.password
 	} else {
-		serverURL, serverPW, _, isolatedRoot, err = a.ensureSharedServer(ptyCtx, compiled, req.Policy.Env, false)
+		serverURL, serverPW, _, isolatedRoot, err = a.ensureSharedServer(ptyCtx, compiled, req.Policy.Env, nil, false)
 		if err != nil {
 			return err
 		}
@@ -1514,7 +1516,7 @@ func (a *Adapter) Fork(ctx context.Context, req adapter.ForkReq) (adapter.ForkRe
 			serverPW = tempSrv.password
 		}
 	} else {
-		serverURL, serverPW, _, _, err = a.ensureSharedServer(ctx, compiled, req.Policy.Env, false)
+		serverURL, serverPW, _, _, err = a.ensureSharedServer(ctx, compiled, req.Policy.Env, nil, false)
 		if err != nil {
 			return adapter.ForkResp{}, err
 		}

@@ -8,7 +8,10 @@ import (
 )
 
 // ReadUnixPeerCred returns (zero, false) on non-Linux hosts where Linux SO_PEERCRED / /proc
-// lineage inspection is unavailable; HTTP marker headers and env stripping still apply.
+// lineage inspection is unavailable. Because process lineage cannot be verified over Unix
+// sockets without OS peer credentials, api.Server fails closed on Unix-socket approval requests
+// (403 peercred_unavailable on POST /v1/approvals/{nonce} and redacted nonces on GET /v1/approvals).
+// Operators on non-Linux hosts must use TCP with Authorization: Bearer for human approvals.
 func ReadUnixPeerCred(_ net.Conn) (PeerCred, bool) {
 	return PeerCred{}, false
 }

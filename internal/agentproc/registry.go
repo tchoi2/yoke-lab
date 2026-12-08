@@ -35,12 +35,60 @@ var BlockedHarnessEnvVars = []string{
 	"TAWL_HOME",
 	"TAWL_DATA_DIR",
 	"TAWL_SERVER",
+	"OPENCODE_SERVER_PASSWORD",
 	"TMUX",
 	"TMUX_PANE",
 	"CLAUDECODE",
 	EnvAgentProcess,
 	EnvAgentToken,
 	EnvAgentID,
+}
+
+// CrossHarnessCredEnvVars lists provider API keys, harness server passwords, and daemon API
+// credentials that MUST NEVER cross between harnesses during cross-harness delegation or rollover.
+var CrossHarnessCredEnvVars = []string{
+	"OPENCODE_SERVER_PASSWORD",
+	"ANTHROPIC_API_KEY",
+	"OPENAI_API_KEY",
+	"GEMINI_API_KEY",
+	"GOOGLE_API_KEY",
+	"LOCAL_API_KEY",
+	"TAWL_TOKEN",
+	"TAWL_AUTH_TOKEN",
+	"TAWL_SOCKET",
+	"TAWL_AGENT_TOKEN",
+	"TAWL_AGENT_PROCESS",
+	"TAWL_AGENT_ID",
+	"TAWL_CONFIG",
+	"TAWL_HOME",
+	"TAWL_DATA_DIR",
+	"TAWL_SERVER",
+}
+
+// StripCrossHarnessCreds returns a cloned env map with all cross-harness provider keys,
+// server passwords, and daemon API tokens removed.
+func StripCrossHarnessCreds(env map[string]string) map[string]string {
+	if len(env) == 0 {
+		return nil
+	}
+	blocked := make(map[string]bool, len(CrossHarnessCredEnvVars)+len(BlockedHarnessEnvVars))
+	for _, k := range CrossHarnessCredEnvVars {
+		blocked[k] = true
+	}
+	for _, k := range BlockedHarnessEnvVars {
+		blocked[k] = true
+	}
+	out := make(map[string]string, len(env))
+	for k, v := range env {
+		if blocked[k] {
+			continue
+		}
+		out[k] = v
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 var (

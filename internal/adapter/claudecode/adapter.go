@@ -405,10 +405,17 @@ func buildForkArgs(req adapter.ForkReq) []string {
 	return args
 }
 
-// buildHeadlessEnv strips TMUX, TMUX_PANE, CLAUDECODE, and all daemon API discovery/credential
-// env vars from headless worker env (D6.5 + S1) and injects agent process markers after extra.
-func buildHeadlessEnv(extra map[string]string, agentID, agentToken string) []string {
-	return agentproc.SanitizeHarnessEnv(os.Environ(), extra, nil, agentID, agentToken)
+// buildHeadlessEnv strips TMUX, TMUX_PANE, CLAUDECODE, foreign harness credentials, and all daemon
+// API discovery/credential env vars from headless worker env (D6.5 + S1) and injects agent markers.
+func buildHeadlessEnv(extra map[string]string, extraBlocked []string, agentID, agentToken string) []string {
+	blocked := append([]string{
+		"OPENCODE_SERVER_PASSWORD",
+		"OPENAI_API_KEY",
+		"GEMINI_API_KEY",
+		"GOOGLE_API_KEY",
+		"LOCAL_API_KEY",
+	}, extraBlocked...)
+	return agentproc.SanitizeHarnessEnv(os.Environ(), extra, blocked, agentID, agentToken)
 }
 
 func buildInteractiveEnv(extra map[string]string) []string {
@@ -521,7 +528,7 @@ func (a *Adapter) StartOrWake(ctx context.Context, req adapter.StartOrWakeReq) (
 		cmd.Dir = req.WorkDir
 	}
 	agentToken := agentproc.GenerateToken()
-	cmd.Env = buildHeadlessEnv(req.Policy.Env, req.AgentID, agentToken)
+	cmd.Env = buildHeadlessEnv(req.Policy.Env, req.BlockedEnv, req.AgentID, agentToken)
 	configureCmdProcAttr(cmd)
 
 	stdinPipe, err := cmd.StdinPipe()
@@ -1186,7 +1193,7 @@ func (a *Adapter) Fork(ctx context.Context, req adapter.ForkReq) (adapter.ForkRe
 	}
 	agentToken := agentproc.GenerateToken()
 	forkAgentID := req.TargetNativeID
-	cmd.Env = buildHeadlessEnv(req.Policy.Env, forkAgentID, agentToken)
+	cmd.Env = buildHeadlessEnv(req.Policy.Env, nil, forkAgentID, agentToken)
 	configureCmdProcessGroupCancel(cmd)
 
 	var stdoutBuf bytes.Buffer

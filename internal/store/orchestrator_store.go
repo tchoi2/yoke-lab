@@ -158,6 +158,7 @@ type CommitTurnOutcomeReq struct {
 	State              AgentState
 	IdleWarmUntil      time.Time
 	DeltaCostUSD       float64
+	DeltaTokens        int64
 	Blocked            bool
 	BlockedKind        string
 	BlockedPayloadJSON string
@@ -165,6 +166,53 @@ type CommitTurnOutcomeReq struct {
 	Task               *Task
 	ScheduleIdleSleep  bool
 	OutboxItems        []OutboxItem
+}
+
+// AgentSession represents one durable session episode under a durable Agent and sticky spec_pin.
+type AgentSession struct {
+	ID              string `json:"id"`
+	AgentID         string `json:"agent_id"`
+	Harness         string `json:"harness"`
+	NativeSessionID string `json:"native_session_id,omitempty"`
+	SpecPin         string `json:"spec_pin,omitempty"`
+	Status          string `json:"status"` // active | rolled_over | closed
+	RecordedTokens  int64  `json:"recorded_tokens"`
+	RolloverSummary string `json:"rollover_summary,omitempty"`
+	ParentSessionID string `json:"parent_session_id,omitempty"`
+	IdempotencyKey  string `json:"idempotency_key,omitempty"`
+	CreatedAt       string `json:"created_at"`
+	UpdatedAt       string `json:"updated_at"`
+	EndedAt         string `json:"ended_at,omitempty"`
+}
+
+// CommitRolloverReq atomically rolls over an agent's active session to a single new session episode.
+type CommitRolloverReq struct {
+	AgentID             string
+	OldSessionID        string
+	NewSessionID        string
+	TargetHarness       string
+	Summary             string
+	SummaryModel        string
+	SummaryInputTokens  int64
+	SummaryOutputTokens int64
+	SummaryCachedTokens int64
+	SummaryCostUSD      float64
+	CostAlreadyRecorded bool
+	IdempotencyKey      string
+}
+
+// ControlPlaneUsageReq records control-plane provider spend (e.g. C4 rollover summary) idempotently.
+type ControlPlaneUsageReq struct {
+	AgentID         string
+	SessionID       string
+	ParentSessionID string
+	Kind            string
+	Model           string
+	InputTokens     int64
+	CachedTokens    int64
+	OutputTokens    int64
+	CostUSD         float64
+	DedupeKey       string
 }
 
 const orchestratorSchemaSQL = `
@@ -235,6 +283,25 @@ CREATE TABLE IF NOT EXISTS spec_blobs (
 );
 CREATE INDEX IF NOT EXISTS idx_spec_blobs_name ON spec_blobs(name);
 
+CREATE TABLE IF NOT EXISTS agent_sessions (
+    id                TEXT PRIMARY KEY,
+    agent_id          TEXT NOT NULL REFERENCES agents(id),
+    harness           TEXT NOT NULL,
+    native_session_id TEXT NOT NULL DEFAULT '',
+    spec_pin          TEXT NOT NULL DEFAULT '',
+    status            TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','rolled_over','closed')),
+    recorded_tokens   INTEGER NOT NULL DEFAULT 0,
+    rollover_summary  TEXT NOT NULL DEFAULT '',
+    parent_session_id TEXT NOT NULL DEFAULT '',
+    idempotency_key   TEXT NOT NULL DEFAULT '',
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL,
+    ended_at          TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_agent_sessions_agent ON agent_sessions(agent_id, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_sessions_idem
+    ON agent_sessions(agent_id, idempotency_key) WHERE idempotency_key <> '';
+
 CREATE INDEX IF NOT EXISTS idx_inbox_agent_dedupe
     ON inbox(agent_id, state, dedupe_key) WHERE state = 'queued' AND dedupe_key <> '';
 `
@@ -248,6 +315,9 @@ func migrateOrchestratorSchema(db *sql.DB) error {
 		`ALTER TABLE agents ADD COLUMN blocked_payload_json TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE agents ADD COLUMN blocked_at TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE agents ADD COLUMN idle_warm_until TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE agents ADD COLUMN pending_rollover_mode TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE agents ADD COLUMN pending_rollover_harness TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE agents ADD COLUMN pending_rollover_reason TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE inbox ADD COLUMN available_at TEXT NOT NULL DEFAULT ''`,
 	}
 	for _, stmt := range alterStmts {
@@ -266,6 +336,8 @@ func migrateOrchestratorSchema(db *sql.DB) error {
 		`ALTER TABLE approvals ADD COLUMN approver_uid INTEGER NOT NULL DEFAULT -1`,
 		`ALTER TABLE approvals ADD COLUMN approver_pid INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE approvals ADD COLUMN approver_surface TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE agent_sessions ADD COLUMN idempotency_key TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE usage_ledger ADD COLUMN dedupe_key TEXT NOT NULL DEFAULT ''`,
 	}
 	for _, stmt := range postAlterStmts {
 		if _, err := db.Exec(stmt); err != nil {
@@ -273,6 +345,9 @@ func migrateOrchestratorSchema(db *sql.DB) error {
 				return fmt.Errorf("orchestrator post-alter (%s): %w", stmt, err)
 			}
 		}
+	}
+	if _, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_usage_ledger_dedupe ON usage_ledger(dedupe_key) WHERE dedupe_key <> ''`); err != nil {
+		return fmt.Errorf("create usage_ledger dedupe index: %w", err)
 	}
 	return nil
 }
@@ -905,6 +980,7 @@ func (d *DaemonStore) ListAgentsWithDueWork(now time.Time) ([]string, error) {
 			FROM agents a
 			JOIN inbox i ON i.agent_id = a.id
 			WHERE a.state NOT IN ('retired', 'active', 'rescheduling')
+			  AND NOT (a.blocked = 1 AND a.blocked_kind = 'rollover_failed')
 			  AND i.state = 'queued'
 			  AND i.urgency = 'immediate'
 			  AND (i.available_at = '' OR i.available_at <= ?)
@@ -1034,6 +1110,53 @@ func (d *DaemonStore) CommitTurnOutcome(fence LeaderFence, req CommitTurnOutcome
 		}
 		// Agent was concurrently retired while turn ran; do not resurrect it.
 		return tx.Commit()
+	}
+
+	if req.DeltaTokens > 0 {
+		var activeSessID string
+		qerr := tx.QueryRow(`
+			SELECT id FROM agent_sessions
+			WHERE agent_id = ? AND status = 'active'
+			ORDER BY created_at DESC, id DESC
+			LIMIT 1`, agentID,
+		).Scan(&activeSessID)
+		if qerr == nil && activeSessID != "" {
+			if _, err := tx.Exec(`
+				UPDATE agent_sessions
+				SET recorded_tokens = recorded_tokens + ?, updated_at = ?
+				WHERE id = ?`,
+				req.DeltaTokens, nowStr, activeSessID,
+			); err != nil {
+				return err
+			}
+		} else if errors.Is(qerr, sql.ErrNoRows) {
+			var curActiveSID, curHarness, curSpecPin string
+			if err := tx.QueryRow(`SELECT active_session_id, harness, spec_pin FROM agents WHERE id = ?`, agentID).
+				Scan(&curActiveSID, &curHarness, &curSpecPin); err != nil {
+				return err
+			}
+			sid := strings.TrimSpace(curActiveSID)
+			if sid == "" {
+				sid = "ses_" + uuid.NewString()
+				if _, err := tx.Exec(`UPDATE agents SET active_session_id = ?, updated_at = ? WHERE id = ?`, sid, nowStr, agentID); err != nil {
+					return err
+				}
+			}
+			if _, err := tx.Exec(`
+				INSERT INTO agent_sessions (
+					id, agent_id, harness, native_session_id, spec_pin, status, recorded_tokens,
+					rollover_summary, parent_session_id, idempotency_key, created_at, updated_at, ended_at
+				) VALUES (?, ?, ?, '', ?, 'active', ?, '', '', '', ?, ?, '')
+				ON CONFLICT(id) DO UPDATE SET
+					recorded_tokens = agent_sessions.recorded_tokens + excluded.recorded_tokens,
+					updated_at = excluded.updated_at`,
+				sid, agentID, curHarness, curSpecPin, req.DeltaTokens, nowStr, nowStr,
+			); err != nil {
+				return err
+			}
+		} else {
+			return qerr
+		}
 	}
 
 	if req.Task != nil {
@@ -1667,6 +1790,10 @@ func (d *DaemonStore) SpawnManagedAgent(fence LeaderFence, req SpawnManagedAgent
 		}
 	}
 
+	if strings.TrimSpace(a.ActiveSessionID) == "" {
+		a.ActiveSessionID = "ses_" + uuid.NewString()
+	}
+
 	var foundingTask *Task
 	if req.FoundingTask != nil {
 		ft := *req.FoundingTask
@@ -1674,6 +1801,9 @@ func (d *DaemonStore) SpawnManagedAgent(fence LeaderFence, req SpawnManagedAgent
 			ft.ID = "tsk_" + uuid.NewString()
 		}
 		ft.AgentID = a.ID
+		if strings.TrimSpace(ft.SessionID) == "" {
+			ft.SessionID = a.ActiveSessionID
+		}
 		a.FoundingTaskID = ft.ID
 		foundingTask = &ft
 	}
@@ -1687,6 +1817,16 @@ func (d *DaemonStore) SpawnManagedAgent(fence LeaderFence, req SpawnManagedAgent
 		a.ID, a.Name, a.Kind, strings.TrimSpace(a.SpecRef), strings.TrimSpace(a.SpecPin), a.Charter,
 		a.FoundingTaskID, a.ActiveSessionID, a.Harness, AgentOriginManaged, string(a.State),
 		a.Depth, a.BudgetUSD, nowStr, nowStr,
+	); err != nil {
+		return AgentDetail{}, err
+	}
+
+	if _, err := tx.Exec(`
+		INSERT INTO agent_sessions (
+			id, agent_id, harness, native_session_id, spec_pin, status, recorded_tokens,
+			rollover_summary, parent_session_id, idempotency_key, created_at, updated_at, ended_at
+		) VALUES (?, ?, ?, '', ?, 'active', 0, '', '', '', ?, ?, '')`,
+		a.ActiveSessionID, a.ID, a.Harness, strings.TrimSpace(a.SpecPin), nowStr, nowStr,
 	); err != nil {
 		return AgentDetail{}, err
 	}
@@ -2147,4 +2287,441 @@ func (d *DaemonStore) CancelTask(taskID string, now time.Time) (Task, error) {
 		return Task{}, err
 	}
 	return t, nil
+}
+
+const agentSessionSelectCols = `id, agent_id, harness, native_session_id, spec_pin, status, recorded_tokens, rollover_summary, parent_session_id, idempotency_key, created_at, updated_at, ended_at`
+
+func scanAgentSession(scanner interface{ Scan(...any) error }) (AgentSession, error) {
+	var s AgentSession
+	err := scanner.Scan(
+		&s.ID, &s.AgentID, &s.Harness, &s.NativeSessionID, &s.SpecPin, &s.Status,
+		&s.RecordedTokens, &s.RolloverSummary, &s.ParentSessionID, &s.IdempotencyKey,
+		&s.CreatedAt, &s.UpdatedAt, &s.EndedAt,
+	)
+	return s, err
+}
+
+// RequestAgentRollover lazily flags an agent for rollover at its next wake without modifying
+// any session rows or invoking any model provider.
+func (d *DaemonStore) RequestAgentRollover(agentID, mode, targetHarness, reason string, now time.Time) (Agent, error) {
+	id := strings.TrimSpace(agentID)
+	if id == "" {
+		return Agent{}, fmt.Errorf("request rollover: agent_id is required")
+	}
+	m := strings.ToLower(strings.TrimSpace(mode))
+	if m == "" {
+		m = "rollover:summary"
+	}
+	switch m {
+	case "rollover:summary", "fresh":
+	default:
+		return Agent{}, fmt.Errorf("request rollover: invalid mode %q (expected rollover:summary|fresh)", mode)
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStr := formatLeaseTime(now)
+
+	tx, err := d.db.Begin()
+	if err != nil {
+		return Agent{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	lockRes, err := tx.Exec(`UPDATE agents SET updated_at = updated_at WHERE id = ?`, id)
+	if err != nil {
+		return Agent{}, err
+	}
+	if rows, rerr := lockRes.RowsAffected(); rerr != nil {
+		return Agent{}, rerr
+	} else if rows == 0 {
+		return Agent{}, fmt.Errorf("agent %q: %w", id, ErrNotFound)
+	}
+
+	var curState string
+	if err := tx.QueryRow(`SELECT state FROM agents WHERE id = ?`, id).Scan(&curState); err != nil {
+		return Agent{}, err
+	}
+	if AgentState(curState) == AgentStateRetired {
+		return Agent{}, fmt.Errorf("agent %q is retired: %w", id, ErrConflict)
+	}
+
+	if _, err := tx.Exec(`
+		UPDATE agents
+		SET pending_rollover_mode = ?,
+		    pending_rollover_harness = ?,
+		    pending_rollover_reason = ?,
+		    updated_at = ?
+		WHERE id = ?`,
+		m, strings.TrimSpace(targetHarness), strings.TrimSpace(reason), nowStr, id,
+	); err != nil {
+		return Agent{}, err
+	}
+
+	agt, err := scanAgent(tx.QueryRow(`SELECT `+agentSelectCols+` FROM agents WHERE id = ?`, id))
+	if err != nil {
+		return Agent{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Agent{}, err
+	}
+	return agt, nil
+}
+
+// CommitAgentRollover atomically closes the active session (status='rolled_over', never deleted),
+// creates ONE new active session under the same Agent and sticky spec_pin, updates agents + charges
+// rollover cost + records usage_ledger, and clears pending_rollover_* under the leader fence.
+// Strictly idempotent on (agent_id, idempotency_key), (agent_id, parent_session_id = OldSessionID),
+// and NewSessionID inside the fenced transaction.
+func (d *DaemonStore) CommitAgentRollover(fence LeaderFence, req CommitRolloverReq, now time.Time) (AgentSession, error) {
+	agentID := strings.TrimSpace(req.AgentID)
+	if agentID == "" {
+		return AgentSession{}, fmt.Errorf("commit rollover: agent_id is required")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStr := formatLeaseTime(now)
+	oldSessID := strings.TrimSpace(req.OldSessionID)
+	newSessID := strings.TrimSpace(req.NewSessionID)
+	idemKey := strings.TrimSpace(req.IdempotencyKey)
+	summaryCost := req.SummaryCostUSD
+	if summaryCost < 0 {
+		summaryCost = 0
+	}
+
+	tx, err := d.db.Begin()
+	if err != nil {
+		return AgentSession{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := assertLeaderFenceTx(tx, fence, nowStr); err != nil {
+		return AgentSession{}, err
+	}
+
+	lockRes, err := tx.Exec(`UPDATE agents SET updated_at = updated_at WHERE id = ?`, agentID)
+	if err != nil {
+		return AgentSession{}, err
+	}
+	if rows, rerr := lockRes.RowsAffected(); rerr != nil {
+		return AgentSession{}, rerr
+	} else if rows == 0 {
+		return AgentSession{}, fmt.Errorf("agent %q: %w", agentID, ErrNotFound)
+	}
+
+	var curState, curActiveSID, curHarness, curSpecPin string
+	if err := tx.QueryRow(`
+		SELECT state, active_session_id, harness, spec_pin
+		FROM agents
+		WHERE id = ?`, agentID,
+	).Scan(&curState, &curActiveSID, &curHarness, &curSpecPin); err != nil {
+		return AgentSession{}, err
+	}
+	if AgentState(curState) == AgentStateRetired {
+		return AgentSession{}, fmt.Errorf("agent %q is retired: %w", agentID, ErrConflict)
+	}
+
+	// Idempotency checks BEFORE closing sessions, inserting rows, or charging spend.
+	if idemKey != "" {
+		existing, gerr := scanAgentSession(tx.QueryRow(`
+			SELECT `+agentSessionSelectCols+`
+			FROM agent_sessions
+			WHERE agent_id = ? AND idempotency_key = ?
+			LIMIT 1`, agentID, idemKey,
+		))
+		if gerr == nil {
+			if err := tx.Commit(); err != nil {
+				return AgentSession{}, err
+			}
+			return existing, nil
+		}
+		if !errors.Is(gerr, sql.ErrNoRows) {
+			return AgentSession{}, gerr
+		}
+	}
+	if oldSessID != "" {
+		existing, gerr := scanAgentSession(tx.QueryRow(`
+			SELECT `+agentSessionSelectCols+`
+			FROM agent_sessions
+			WHERE agent_id = ? AND parent_session_id = ?
+			ORDER BY created_at DESC, id DESC
+			LIMIT 1`, agentID, oldSessID,
+		))
+		if gerr == nil {
+			if err := tx.Commit(); err != nil {
+				return AgentSession{}, err
+			}
+			return existing, nil
+		}
+		if !errors.Is(gerr, sql.ErrNoRows) {
+			return AgentSession{}, gerr
+		}
+	}
+	if newSessID != "" {
+		existing, gerr := scanAgentSession(tx.QueryRow(`
+			SELECT `+agentSessionSelectCols+`
+			FROM agent_sessions
+			WHERE id = ?`, newSessID,
+		))
+		if gerr == nil {
+			if existing.AgentID != agentID {
+				return AgentSession{}, fmt.Errorf("session %q belongs to another agent: %w", newSessID, ErrConflict)
+			}
+			if err := tx.Commit(); err != nil {
+				return AgentSession{}, err
+			}
+			return existing, nil
+		}
+		if !errors.Is(gerr, sql.ErrNoRows) {
+			return AgentSession{}, gerr
+		}
+	}
+
+	if oldSessID == "" {
+		var foundActive string
+		if qerr := tx.QueryRow(`
+			SELECT id FROM agent_sessions
+			WHERE agent_id = ? AND status = 'active'
+			ORDER BY created_at DESC, id DESC
+			LIMIT 1`, agentID,
+		).Scan(&foundActive); qerr == nil && foundActive != "" {
+			oldSessID = foundActive
+		} else {
+			oldSessID = strings.TrimSpace(curActiveSID)
+		}
+	}
+	if newSessID == "" {
+		newSessID = "ses_" + uuid.NewString()
+	}
+	targetHarness := strings.TrimSpace(req.TargetHarness)
+	if targetHarness == "" {
+		targetHarness = curHarness
+	}
+
+	// Close all currently active sessions as rolled_over (NEVER DELETE).
+	if _, err := tx.Exec(`
+		UPDATE agent_sessions
+		SET status = 'rolled_over', ended_at = ?, updated_at = ?
+		WHERE agent_id = ? AND status = 'active'`,
+		nowStr, nowStr, agentID,
+	); err != nil {
+		return AgentSession{}, err
+	}
+
+	sess := AgentSession{
+		ID:              newSessID,
+		AgentID:         agentID,
+		Harness:         targetHarness,
+		SpecPin:         curSpecPin,
+		Status:          "active",
+		RecordedTokens:  0,
+		RolloverSummary: req.Summary,
+		ParentSessionID: oldSessID,
+		IdempotencyKey:  idemKey,
+		CreatedAt:       nowStr,
+		UpdatedAt:       nowStr,
+	}
+	if _, err := tx.Exec(`
+		INSERT INTO agent_sessions (
+			id, agent_id, harness, native_session_id, spec_pin, status, recorded_tokens,
+			rollover_summary, parent_session_id, idempotency_key, created_at, updated_at, ended_at
+		) VALUES (?, ?, ?, '', ?, 'active', 0, ?, ?, ?, ?, ?, '')`,
+		sess.ID, sess.AgentID, sess.Harness, sess.SpecPin, sess.RolloverSummary,
+		sess.ParentSessionID, sess.IdempotencyKey, sess.CreatedAt, sess.UpdatedAt,
+	); err != nil {
+		return AgentSession{}, err
+	}
+
+	chargeCost := summaryCost
+	if req.CostAlreadyRecorded {
+		chargeCost = 0
+	}
+	if _, err := tx.Exec(`
+		UPDATE agents
+		SET active_session_id = ?,
+		    harness = ?,
+		    total_cost_usd = total_cost_usd + ?,
+		    pending_rollover_mode = '',
+		    pending_rollover_harness = '',
+		    pending_rollover_reason = '',
+		    updated_at = ?
+		WHERE id = ?`,
+		sess.ID, targetHarness, chargeCost, nowStr, agentID,
+	); err != nil {
+		return AgentSession{}, err
+	}
+
+	if !req.CostAlreadyRecorded && (summaryCost > 0 || req.SummaryInputTokens > 0 || req.SummaryOutputTokens > 0 || req.SummaryCachedTokens > 0) {
+		day := now.UTC().Format("2006-01-02")
+		if _, err := tx.Exec(`
+			INSERT INTO usage_ledger (
+				day, timestamp, session_id, parent_session_id, kind, model,
+				input_tokens, cached_tokens, output_tokens, cost_usd, dedupe_key
+			) VALUES (?, ?, ?, ?, 'rollover', ?, ?, ?, ?, ?, '')`,
+			day, nowStr, sess.ID, oldSessID, strings.TrimSpace(req.SummaryModel),
+			req.SummaryInputTokens, req.SummaryCachedTokens, req.SummaryOutputTokens, summaryCost,
+		); err != nil {
+			return AgentSession{}, err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return AgentSession{}, err
+	}
+	return sess, nil
+}
+
+// RecordControlPlaneUsage durably and idempotently records control-plane provider spend (e.g., a
+// C4 rollover summary call) into usage_ledger and agents.total_cost_usd keyed by dedupe_key.
+// Calling it right after a real provider call ensures spend is never lost even if a subsequent
+// session rollover commit fails (ErrLeaseLost, failover duplicate, etc.).
+func (d *DaemonStore) RecordControlPlaneUsage(req ControlPlaneUsageReq, now time.Time) (bool, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStr := formatLeaseTime(now)
+	cost := req.CostUSD
+	if cost < 0 {
+		cost = 0
+	}
+	kind := strings.TrimSpace(req.Kind)
+	if kind == "" {
+		kind = "rollover"
+	}
+	dedupe := strings.TrimSpace(req.DedupeKey)
+	day := now.UTC().Format("2006-01-02")
+
+	tx, err := d.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if dedupe != "" {
+		var id int64
+		err = tx.QueryRow(`
+			INSERT INTO usage_ledger (
+				day, timestamp, session_id, parent_session_id, kind, model,
+				input_tokens, cached_tokens, output_tokens, cost_usd, dedupe_key
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(dedupe_key) WHERE dedupe_key <> '' DO NOTHING
+			RETURNING id`,
+			day, nowStr, strings.TrimSpace(req.SessionID), strings.TrimSpace(req.ParentSessionID),
+			kind, strings.TrimSpace(req.Model), req.InputTokens, req.CachedTokens, req.OutputTokens, cost, dedupe,
+		).Scan(&id)
+		if errors.Is(err, sql.ErrNoRows) {
+			if cerr := tx.Commit(); cerr != nil {
+				return false, cerr
+			}
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+	} else {
+		if _, err := tx.Exec(`
+			INSERT INTO usage_ledger (
+				day, timestamp, session_id, parent_session_id, kind, model,
+				input_tokens, cached_tokens, output_tokens, cost_usd, dedupe_key
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')`,
+			day, nowStr, strings.TrimSpace(req.SessionID), strings.TrimSpace(req.ParentSessionID),
+			kind, strings.TrimSpace(req.Model), req.InputTokens, req.CachedTokens, req.OutputTokens, cost,
+		); err != nil {
+			return false, err
+		}
+	}
+
+	if aid := strings.TrimSpace(req.AgentID); aid != "" && cost > 0 {
+		if _, err := tx.Exec(`
+			UPDATE agents
+			SET total_cost_usd = total_cost_usd + ?, updated_at = ?
+			WHERE id = ?`,
+			cost, nowStr, aid,
+		); err != nil {
+			return false, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// ListAgentSessions lists durable session episodes for agentID ordered newest-first.
+func (d *DaemonStore) ListAgentSessions(agentID string, limit int) ([]AgentSession, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := d.db.Query(`
+		SELECT `+agentSessionSelectCols+`
+		FROM agent_sessions
+		WHERE agent_id = ?
+		ORDER BY created_at DESC, id DESC
+		LIMIT ?`,
+		strings.TrimSpace(agentID), limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []AgentSession{}
+	for rows.Next() {
+		s, serr := scanAgentSession(rows)
+		if serr != nil {
+			return nil, serr
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+// GetActiveAgentSession returns the currently active AgentSession for agentID, if any.
+func (d *DaemonStore) GetActiveAgentSession(agentID string) (AgentSession, bool, error) {
+	s, err := scanAgentSession(d.db.QueryRow(`
+		SELECT `+agentSessionSelectCols+`
+		FROM agent_sessions
+		WHERE agent_id = ? AND status = 'active'
+		ORDER BY created_at DESC, id DESC
+		LIMIT 1`,
+		strings.TrimSpace(agentID),
+	))
+	if errors.Is(err, sql.ErrNoRows) {
+		return AgentSession{}, false, nil
+	}
+	if err != nil {
+		return AgentSession{}, false, err
+	}
+	return s, true, nil
+}
+
+// UpdateSessionNativeRef records the harness native_session_id on an agent_sessions row under the leader fence.
+func (d *DaemonStore) UpdateSessionNativeRef(fence LeaderFence, sessionID, nativeSessionID string, now time.Time) error {
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		return nil
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStr := formatLeaseTime(now)
+
+	tx, err := d.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := assertLeaderFenceTx(tx, fence, nowStr); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`
+		UPDATE agent_sessions
+		SET native_session_id = ?, updated_at = ?
+		WHERE id = ?`,
+		strings.TrimSpace(nativeSessionID), nowStr, sid,
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
