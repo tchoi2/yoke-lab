@@ -108,10 +108,16 @@ func formatProviderLabel(name string) string {
 type OpenAIProvider struct {
 	providerName    string
 	baseURL         string
+	modelsURL       string
 	apiKeyFn        func() string
 	isLocal         bool
 	httpClient      *http.Client
 	discoverTimeout time.Duration
+}
+
+// SetModelsURL overrides the default <baseURL>/models endpoint used by DiscoverModels.
+func (p *OpenAIProvider) SetModelsURL(rawURL string) {
+	p.modelsURL = strings.TrimSpace(rawURL)
 }
 
 func NewOpenAIProvider(providerName, baseURL string, apiKeyFn func() string, isLocal bool) *OpenAIProvider {
@@ -134,7 +140,8 @@ func (p *OpenAIProvider) ContextWindow(model string) int {
 	return LookupModel(model).ContextWindow
 }
 
-// DiscoverModels queries GET <baseURL>/models (supporting OpenAI-compatible gateways, vLLM, and llama-swap metadata).
+// DiscoverModels queries GET <modelsURL> (or <baseURL>/models) supporting OpenAI-compatible
+// {"data":[...]} and gateway catalog {"items":[...]} / {"models":[...]} schemas.
 func (p *OpenAIProvider) DiscoverModels(ctx context.Context) ([]ModelSpec, error) {
 	timeout := p.discoverTimeout
 	if timeout <= 0 {
@@ -143,7 +150,11 @@ func (p *OpenAIProvider) DiscoverModels(ctx context.Context) ([]ModelSpec, error
 	dCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(dCtx, http.MethodGet, p.baseURL+"/models", nil)
+	endpoint := p.modelsURL
+	if endpoint == "" {
+		endpoint = p.baseURL + "/models"
+	}
+	req, err := http.NewRequestWithContext(dCtx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -161,26 +172,37 @@ func (p *OpenAIProvider) DiscoverModels(ctx context.Context) ([]ModelSpec, error
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 
+	type discoveredItem struct {
+		ID               string `json:"id"`
+		ContextWindow    int    `json:"context_window"`
+		ContextLength    int    `json:"context_length"`
+		MaxModelLen      int    `json:"max_model_len"`
+		MaxContextLength int    `json:"max_context_length"`
+		MaxInputTokens   int    `json:"max_input_tokens"`
+		Status           *struct {
+			Value string `json:"value"`
+		} `json:"status"`
+	}
 	var parsed struct {
-		Data []struct {
-			ID               string `json:"id"`
-			ContextWindow    int    `json:"context_window"`
-			ContextLength    int    `json:"context_length"`
-			MaxModelLen      int    `json:"max_model_len"`
-			MaxContextLength int    `json:"max_context_length"`
-			Status           *struct {
-				Value string `json:"value"`
-			} `json:"status"`
-		} `json:"data"`
+		Data   []discoveredItem `json:"data"`
+		Items  []discoveredItem `json:"items"`
+		Models []discoveredItem `json:"models"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&parsed); err != nil {
 		return nil, err
 	}
+	items := parsed.Data
+	if len(items) == 0 {
+		items = parsed.Items
+	}
+	if len(items) == 0 {
+		items = parsed.Models
+	}
 
 	provLabel := formatProviderLabel(p.providerName)
-	seen := make(map[string]bool, len(parsed.Data))
+	seen := make(map[string]bool, len(items))
 	var specs []ModelSpec
-	for _, item := range parsed.Data {
+	for _, item := range items {
 		rawID := strings.TrimSpace(item.ID)
 		if rawID == "" {
 			continue
@@ -203,6 +225,9 @@ func (p *OpenAIProvider) DiscoverModels(ctx context.Context) ([]ModelSpec, error
 		}
 		if win <= 0 {
 			win = item.MaxContextLength
+		}
+		if win <= 0 {
+			win = item.MaxInputTokens
 		}
 		if win <= 0 {
 			win = 262_144

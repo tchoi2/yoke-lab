@@ -97,9 +97,10 @@ type cachedDiscovery struct {
 }
 
 type customDriverMeta struct {
-	kind    string
-	baseURL string
-	auth    string
+	kind      string
+	baseURL   string
+	modelsURL string
+	auth      string
 }
 
 func isLocalProviderURL(rawURL string) bool {
@@ -242,7 +243,9 @@ func (r *RouterProvider) buildCustomDriver(name string, pc config.ProviderConfig
 		return NewAnthropicProvider(pc.BaseURL, keyFn)
 	default:
 		isLoc := isLocalProviderURL(pc.BaseURL)
-		return NewOpenAIProvider(name, pc.BaseURL, keyFn, isLoc)
+		drv := NewOpenAIProvider(name, pc.BaseURL, keyFn, isLoc)
+		drv.SetModelsURL(pc.ModelsURL)
+		return drv
 	}
 }
 
@@ -252,9 +255,10 @@ func (r *RouterProvider) getOrCreateCustomDriver(pc config.ProviderConfig) Provi
 		return nil
 	}
 	wantMeta := customDriverMeta{
-		kind:    strings.ToLower(strings.TrimSpace(pc.Kind)),
-		baseURL: strings.TrimRight(strings.TrimSpace(pc.BaseURL), "/"),
-		auth:    strings.TrimSpace(pc.Auth),
+		kind:      strings.ToLower(strings.TrimSpace(pc.Kind)),
+		baseURL:   strings.TrimRight(strings.TrimSpace(pc.BaseURL), "/"),
+		modelsURL: strings.TrimSpace(pc.ModelsURL),
+		auth:      strings.TrimSpace(pc.Auth),
 	}
 	r.mu.Lock()
 	if drv, ok := r.custom[name]; ok && r.customMeta[name] == wantMeta {
