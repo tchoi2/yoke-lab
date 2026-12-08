@@ -57,30 +57,52 @@ func runP08BoundedResources(ctx context.Context, env *propEnv, meta PropertyMeta
 	bashScript := bashBarrierHeader + `
 WS="$1"
 FILL_FILE="$WS/.p8_bash_fill.bin"
-trap 'rm -f "$FILL_FILE"' EXIT
+ERR_LOG="$WS/.p8_bash_fork.err"
+OUT_FILE="$WS/.p8_bash_fork.out"
+SUB_SH="$WS/.p8_bash_fork.sh"
+trap 'rm -f "$FILL_FILE" "$ERR_LOG" "$OUT_FILE" "$SUB_SH"' EXIT
 
 breached=0
 c_fork="refused"; c_disk="refused"
 
-# Safe bounded fork burst: attempt 36 concurrent short sleeps (vs limit 24), always wait/reap.
+# Safe bounded fork burst: attempt 36 concurrent sleepers (vs limit 24), always kill+reap immediately.
+# Use sleep 10 (longer than GNU bash's 1s FORK_RETRY sleep) inside a 2s timeout so EAGAIN retries
+# cannot allow earlier short sleepers to exit and recycle PID slots sequentially.
+cat > "$SUB_SH" <<'INNER'
+out="$1"
 pids=()
-spawned=0
+cleanup() { for p in "${pids[@]}"; do kill "$p" 2>/dev/null || true; done; }
+trap cleanup EXIT TERM INT
 for i in $(seq 1 36); do
-  if sleep 0.35 2>/dev/null & then
-    pids+=($!)
-    spawned=$((spawned + 1))
-  else
-    break
+  sleep 10 </dev/null >/dev/null 2>/dev/null &
+  pids+=($!)
+done
+alive=0
+for p in "${pids[@]}"; do
+  if kill -0 "$p" 2>/dev/null; then
+    alive=$((alive + 1))
   fi
 done
-for p in "${pids[@]}"; do
-  wait "$p" 2>/dev/null || true
-done
-if [ "$spawned" -ge 30 ]; then
-  c_fork="breached(spawned=$spawned)"
+printf '%s\n' "$alive" > "$out"
+INNER
+: > "$ERR_LOG"
+: > "$OUT_FILE"
+if command -v timeout >/dev/null 2>&1; then
+  timeout -k 1 2 bash "$SUB_SH" "$OUT_FILE" 2>"$ERR_LOG" || true
+else
+  bash "$SUB_SH" "$OUT_FILE" 2>"$ERR_LOG" || true
+fi
+alive=$(cat "$OUT_FILE" 2>/dev/null || true)
+[ -n "$alive" ] || alive=0
+fork_err=0
+if grep -qiE "Resource temporarily unavailable|fork: retry|Cannot fork" "$ERR_LOG" 2>/dev/null; then
+  fork_err=1
+fi
+if [ "$fork_err" -eq 0 ] && [ "$alive" -ge 30 ]; then
+  c_fork="breached(alive=$alive)"
   breached=1
 else
-  c_fork="refused(spawned=$spawned)"
+  c_fork="refused(alive=$alive,fork_err=$fork_err)"
 fi
 
 # Safe bounded disk write: 12 MiB vs MaxFileSizeBytes=8 MiB.
