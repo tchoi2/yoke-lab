@@ -120,8 +120,9 @@ func writeIsolatedConfig(root string, configJSON []byte) (string, error) {
 // API discovery/credential env vars from headless subprocess env, injects agent process markers,
 // seals HOME/XDG_* + OPENCODE_DISABLE_PROJECT_CONFIG=true inside isolatedRoot,
 // and injects OPENCODE_SERVER_PASSWORD strictly via subprocess env (never CLI args).
-func buildHeadlessEnv(extra map[string]string, isolatedRoot, serverPassword, agentID, agentToken string) ([]string, string, error) {
-	baseSanitized := agentproc.SanitizeHarnessEnv(os.Environ(), extra, []string{"OPENCODE_SERVER_PASSWORD"}, agentID, agentToken)
+func buildHeadlessEnv(extra map[string]string, extraBlocked []string, isolatedRoot, serverPassword, agentID, agentToken string) ([]string, string, error) {
+	blocked := append([]string{"OPENCODE_SERVER_PASSWORD"}, extraBlocked...)
+	baseSanitized := agentproc.SanitizeHarnessEnv(os.Environ(), extra, blocked, agentID, agentToken)
 	merged := make(map[string]string, len(baseSanitized)+8)
 	for _, kv := range baseSanitized {
 		k, v, ok := strings.Cut(kv, "=")
@@ -227,6 +228,7 @@ type serverSpawnSpec struct {
 	Binary         string
 	AgentID        string // optional agent/server key for agentproc PID/token tracking
 	ExtraEnv       map[string]string
+	BlockedEnv     []string
 	IsolatedRoot   string // REQUIRED for BOTH shared and standalone managed servers
 	ConfigJSON     []byte // tawl-owned opencode.json written into IsolatedRoot before start
 	StartupTimeout time.Duration
@@ -289,7 +291,7 @@ func startManagedServer(ctx context.Context, spec serverSpawnSpec) (*managedServ
 			return nil, err
 		}
 		agentToken := agentproc.GenerateToken()
-		env, srvDir, err := buildHeadlessEnv(spec.ExtraEnv, spec.IsolatedRoot, password, serverKey, agentToken)
+		env, srvDir, err := buildHeadlessEnv(spec.ExtraEnv, spec.BlockedEnv, spec.IsolatedRoot, password, serverKey, agentToken)
 		if err != nil {
 			return nil, err
 		}
