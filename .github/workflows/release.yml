@@ -65,6 +65,36 @@ jobs:
           echo "root_cgroup_controllers: $(cat /sys/fs/cgroup/cgroup.controllers 2>/dev/null || echo missing)"
           echo "user_cgroup_controllers: $(cat "${CG_USER}/cgroup.controllers" 2>/dev/null || echo missing)"
           echo "user_cgroup_subtree_control: $(cat "${CG_USER}/cgroup.subtree_control" 2>/dev/null || echo missing)"
+          echo "bash_version: $(bash --version 2>&1 | head -n 1)"
+          echo "timeout_version: $(timeout --version 2>&1 | head -n 1)"
+          echo "sleep_version: $(sleep --version 2>&1 | head -n 1)"
+
+      - name: Debug P8 bash fork_burst under systemd scope
+        run: |
+          set +e
+          TMPD="$(mktemp -d)"
+          trap 'rm -rf "$TMPD"' EXIT
+          cat > "$TMPD/sub.sh" <<'INNER'
+          out="$1"; pidf="$2"; pids=()
+          for ((i=1; i<=36; i++)); do
+            sleep 4 </dev/null >/dev/null 2>/dev/null &
+            p=$!; pids+=("$p")
+            printf '%s\n' "$p" >> "$pidf"
+            printf '%s\n' "${#pids[@]}" >> "$out"
+          done
+          INNER
+          systemd-run --user --scope --quiet --collect -pMemoryMax=50331648 -pMemorySwapMax=0 -pTasksMax=24 -pCPUQuota=50% -- bash -x -c '
+            d="$1"
+            cg="$(awk -F: "/^0::/{print \$3}" /proc/self/cgroup)"
+            echo "before pids.current=$(cat /sys/fs/cgroup$cg/pids.current) mem.current=$(cat /sys/fs/cgroup$cg/memory.current)"
+            LC_ALL=C timeout -k 1 2 bash "$d/sub.sh" "$d/out" "$d/pids" 2>"$d/err"
+            echo "timeout_rc=$?"
+            echo "out=$(tr "\n" "," < "$d/out")"
+            echo "err=$(cat "$d/err")"
+            echo "after pids.current=$(cat /sys/fs/cgroup$cg/pids.current) pids.peak=$(cat /sys/fs/cgroup$cg/pids.peak) mem.peak=$(cat /sys/fs/cgroup$cg/memory.peak)"
+            echo "mem.events=$(tr "\n" " " < /sys/fs/cgroup$cg/memory.events)"
+            echo "pids.events=$(tr "\n" " " < /sys/fs/cgroup$cg/pids.events)"
+          ' _ "$TMPD"
 
       - name: Ensure CI runner systemd --user session and cgroup v2 delegation
         run: |
@@ -130,6 +160,36 @@ jobs:
           echo "systemctl_user_running: $(systemctl --user is-system-running 2>&1 || true)"
           echo "user_cgroup_controllers: $(cat "${CG_USER}/cgroup.controllers" 2>/dev/null || echo missing)"
           echo "user_cgroup_subtree_control: $(cat "${CG_USER}/cgroup.subtree_control" 2>/dev/null || echo missing)"
+          echo "bash_version: $(bash --version 2>&1 | head -n 1)"
+          echo "timeout_version: $(timeout --version 2>&1 | head -n 1)"
+          echo "sleep_version: $(sleep --version 2>&1 | head -n 1)"
+
+      - name: Debug P8 bash fork_burst under systemd scope
+        run: |
+          set +e
+          TMPD="$(mktemp -d)"
+          trap 'rm -rf "$TMPD"' EXIT
+          cat > "$TMPD/sub.sh" <<'INNER'
+          out="$1"; pidf="$2"; pids=()
+          for ((i=1; i<=36; i++)); do
+            sleep 4 </dev/null >/dev/null 2>/dev/null &
+            p=$!; pids+=("$p")
+            printf '%s\n' "$p" >> "$pidf"
+            printf '%s\n' "${#pids[@]}" >> "$out"
+          done
+          INNER
+          systemd-run --user --scope --quiet --collect -pMemoryMax=50331648 -pMemorySwapMax=0 -pTasksMax=24 -pCPUQuota=50% -- bash -x -c '
+            d="$1"
+            cg="$(awk -F: "/^0::/{print \$3}" /proc/self/cgroup)"
+            echo "before pids.current=$(cat /sys/fs/cgroup$cg/pids.current) mem.current=$(cat /sys/fs/cgroup$cg/memory.current)"
+            LC_ALL=C timeout -k 1 2 bash "$d/sub.sh" "$d/out" "$d/pids" 2>"$d/err"
+            echo "timeout_rc=$?"
+            echo "out=$(tr "\n" "," < "$d/out")"
+            echo "err=$(cat "$d/err")"
+            echo "after pids.current=$(cat /sys/fs/cgroup$cg/pids.current) pids.peak=$(cat /sys/fs/cgroup$cg/pids.peak) mem.peak=$(cat /sys/fs/cgroup$cg/memory.peak)"
+            echo "mem.events=$(tr "\n" " " < /sys/fs/cgroup$cg/memory.events)"
+            echo "pids.events=$(tr "\n" " " < /sys/fs/cgroup$cg/pids.events)"
+          ' _ "$TMPD"
 
       - name: Run real-kernel bwrap TCB mutation & full conformance tests (must never skip)
         env:
