@@ -187,7 +187,8 @@ may_spawn = false
 	waitDeadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(waitDeadline) {
 		sessions, _ := cli.ListAgentSessions(ctx, "agt-api-roll", 10)
-		if len(sessions) == 2 {
+		agtCur, gerr := cli.GetAgent(ctx, "agt-api-roll")
+		if len(sessions) == 2 && gerr == nil && agtCur.Agent.Harness == "opencode" && agtCur.Agent.State == store.AgentStateIdleWarm && len(agtCur.Tasks) >= 1 {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
@@ -214,7 +215,8 @@ may_spawn = false
 	waitDeadline = time.Now().Add(3 * time.Second)
 	for time.Now().Before(waitDeadline) {
 		sessions, _ := cli.ListAgentSessions(ctx, "agt-api-roll", 10)
-		if len(sessions) == 3 {
+		agtCur, gerr := cli.GetAgent(ctx, "agt-api-roll")
+		if len(sessions) == 3 && gerr == nil && agtCur.Agent.Harness == "claude-code" && agtCur.Agent.State == store.AgentStateIdleWarm && len(agtCur.Tasks) >= 2 {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)

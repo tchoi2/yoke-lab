@@ -187,18 +187,22 @@ type AgentSession struct {
 
 // CommitRolloverReq atomically rolls over an agent's active session to a single new session episode.
 type CommitRolloverReq struct {
-	AgentID             string
-	OldSessionID        string
-	NewSessionID        string
-	TargetHarness       string
-	Summary             string
-	SummaryModel        string
-	SummaryInputTokens  int64
-	SummaryOutputTokens int64
-	SummaryCachedTokens int64
-	SummaryCostUSD      float64
-	CostAlreadyRecorded bool
-	IdempotencyKey      string
+	AgentID                string
+	OldSessionID           string
+	NewSessionID           string
+	TargetHarness          string
+	Summary                string
+	SummaryModel           string
+	SummaryInputTokens     int64
+	SummaryOutputTokens    int64
+	SummaryCachedTokens    int64
+	SummaryCostUSD         float64
+	CostAlreadyRecorded    bool
+	IdempotencyKey         string
+	MatchPending           bool
+	ExpectedPendingMode    string
+	ExpectedPendingHarness string
+	ExpectedPendingReason  string
 }
 
 // ControlPlaneUsageReq records control-plane provider spend (e.g. C4 rollover summary) idempotently.
@@ -886,6 +890,12 @@ func (d *DaemonStore) CancelAgentTimers(fence LeaderFence, agentID, kind string,
 // DrainAgentInbox atomically marks all eligible queued inbox items for agentID as 'delivered'
 // under the leader fence and returns them ordered by id ASC.
 func (d *DaemonStore) DrainAgentInbox(fence LeaderFence, agentID string, now time.Time) ([]InboxItem, error) {
+	return d.DrainAgentInboxUpTo(fence, agentID, 0, now)
+}
+
+// DrainAgentInboxUpTo atomically marks eligible queued inbox items for agentID (bounded to
+// id <= maxID when maxID > 0) as 'delivered' under the leader fence and returns them ordered by id ASC.
+func (d *DaemonStore) DrainAgentInboxUpTo(fence LeaderFence, agentID string, maxID int64, now time.Time) ([]InboxItem, error) {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
@@ -901,15 +911,29 @@ func (d *DaemonStore) DrainAgentInbox(fence LeaderFence, agentID string, now tim
 		return nil, err
 	}
 
-	rows, err := tx.Query(`
+	var (
+		rows *sql.Rows
+		qerr error
+	)
+	if maxID > 0 {
+		rows, qerr = tx.Query(`
+		UPDATE inbox
+		SET state = 'delivered', delivered_at = ?
+		WHERE agent_id = ? AND state = 'queued' AND id <= ? AND (available_at = '' OR available_at <= ?)
+		RETURNING `+inboxSelectCols,
+			nowStr, agentID, maxID, nowStr,
+		)
+	} else {
+		rows, qerr = tx.Query(`
 		UPDATE inbox
 		SET state = 'delivered', delivered_at = ?
 		WHERE agent_id = ? AND state = 'queued' AND (available_at = '' OR available_at <= ?)
 		RETURNING `+inboxSelectCols,
-		nowStr, agentID, nowStr,
-	)
-	if err != nil {
-		return nil, err
+			nowStr, agentID, nowStr,
+		)
+	}
+	if qerr != nil {
+		return nil, qerr
 	}
 	var out []InboxItem
 	for rows.Next() {
@@ -2537,7 +2561,38 @@ func (d *DaemonStore) CommitAgentRollover(fence LeaderFence, req CommitRolloverR
 	if req.CostAlreadyRecorded {
 		chargeCost = 0
 	}
-	if _, err := tx.Exec(`
+	if req.MatchPending {
+		// Only clear pending_rollover_* if no newer concurrent rollover request replaced them
+		// while the summary provider call or pre-commit work was running.
+		if _, err := tx.Exec(`
+		UPDATE agents
+		SET active_session_id = ?,
+		    harness = ?,
+		    total_cost_usd = total_cost_usd + ?,
+		    pending_rollover_mode = CASE
+		        WHEN pending_rollover_mode = ? AND pending_rollover_harness = ? AND pending_rollover_reason = ? THEN ''
+		        ELSE pending_rollover_mode
+		    END,
+		    pending_rollover_harness = CASE
+		        WHEN pending_rollover_mode = ? AND pending_rollover_harness = ? AND pending_rollover_reason = ? THEN ''
+		        ELSE pending_rollover_harness
+		    END,
+		    pending_rollover_reason = CASE
+		        WHEN pending_rollover_mode = ? AND pending_rollover_harness = ? AND pending_rollover_reason = ? THEN ''
+		        ELSE pending_rollover_reason
+		    END,
+		    updated_at = ?
+		WHERE id = ?`,
+			sess.ID, targetHarness, chargeCost,
+			req.ExpectedPendingMode, req.ExpectedPendingHarness, req.ExpectedPendingReason,
+			req.ExpectedPendingMode, req.ExpectedPendingHarness, req.ExpectedPendingReason,
+			req.ExpectedPendingMode, req.ExpectedPendingHarness, req.ExpectedPendingReason,
+			nowStr, agentID,
+		); err != nil {
+			return AgentSession{}, err
+		}
+	} else {
+		if _, err := tx.Exec(`
 		UPDATE agents
 		SET active_session_id = ?,
 		    harness = ?,
@@ -2547,9 +2602,10 @@ func (d *DaemonStore) CommitAgentRollover(fence LeaderFence, req CommitRolloverR
 		    pending_rollover_reason = '',
 		    updated_at = ?
 		WHERE id = ?`,
-		sess.ID, targetHarness, chargeCost, nowStr, agentID,
-	); err != nil {
-		return AgentSession{}, err
+			sess.ID, targetHarness, chargeCost, nowStr, agentID,
+		); err != nil {
+			return AgentSession{}, err
+		}
 	}
 
 	if !req.CostAlreadyRecorded && (summaryCost > 0 || req.SummaryInputTokens > 0 || req.SummaryOutputTokens > 0 || req.SummaryCachedTokens > 0) {

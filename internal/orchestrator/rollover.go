@@ -307,6 +307,10 @@ func (o *Orchestrator) prepareWakeSession(ctx context.Context, curFence func() s
 		Summary: summaryText, SummaryModel: o.cfg.RolloverModel, SummaryInputTokens: int64(genRes.InputTokens),
 		SummaryOutputTokens: int64(genRes.OutputTokens), SummaryCachedTokens: int64(genRes.CachedTokens),
 		SummaryCostUSD: genRes.CostUSD, CostAlreadyRecorded: costAlreadyRecorded, IdempotencyKey: idemKey,
+		MatchPending:           true,
+		ExpectedPendingMode:    agent.PendingRolloverMode,
+		ExpectedPendingHarness: agent.PendingRolloverHarness,
+		ExpectedPendingReason:  agent.PendingRolloverReason,
 	}, rollNow)
 	if err != nil {
 		o.checkLeaseLost(err)

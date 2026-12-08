@@ -29,6 +29,7 @@ type fakeC4Provider struct {
 	inTok   int
 	outTok  int
 	err     error
+	onCall  func()
 }
 
 func (p *fakeC4Provider) ContextWindow(string) int { return 1_000_000 }
@@ -42,7 +43,11 @@ func (p *fakeC4Provider) GenerateStream(_ context.Context, req provider.Generate
 	cost := p.costUSD
 	inTok := p.inTok
 	outTok := p.outTok
+	onCall := p.onCall
 	p.mu.Unlock()
+	if onCall != nil {
+		onCall()
+	}
 	if err != nil {
 		return provider.GenerateResult{}, err
 	}
@@ -84,6 +89,7 @@ type rolloverFakeAdapter struct {
 	wakes     []adapter.StartOrWakeReq
 	tasks     []adapter.RunTaskReq
 	sleeps    []string
+	onWake    func(ctx context.Context, req adapter.StartOrWakeReq)
 	onRun     func(ctx context.Context, req adapter.RunTaskReq, sink adapter.EventSink) (adapter.TaskOutcome, error)
 }
 
@@ -102,11 +108,15 @@ func (a *rolloverFakeAdapter) Descriptor() adapter.HarnessDescriptor {
 	}
 }
 
-func (a *rolloverFakeAdapter) StartOrWake(_ context.Context, req adapter.StartOrWakeReq) (adapter.StartOrWakeResp, error) {
+func (a *rolloverFakeAdapter) StartOrWake(ctx context.Context, req adapter.StartOrWakeReq) (adapter.StartOrWakeResp, error) {
 	a.mu.Lock()
 	a.wakes = append(a.wakes, req)
 	n := len(a.wakes)
+	fn := a.onWake
 	a.mu.Unlock()
+	if fn != nil {
+		fn(ctx, req)
+	}
 	nsid := req.NativeSessionID
 	if nsid == "" || req.WakeMode == adapter.WakeModeFresh {
 		nsid = a.harnessID + "_ns_" + req.SessionID + "_" + string(rune('0'+n))
@@ -935,5 +945,239 @@ func TestRolloverC4SummaryCostRecordedEvenWhenCommitFails(t *testing.T) {
 	agtFinal, _ := ds.GetAgent("agt-b2")
 	if math.Abs(agtFinal.TotalCostUSD-(summaryCost+0.02)) > 1e-9 {
 		t.Fatalf("expected total_cost_usd=$%.4f after idempotent retry, got $%.4f", summaryCost+0.02, agtFinal.TotalCostUSD)
+	}
+}
+
+// Regression test for concurrent Wake(fresh -> target_harness) arriving while an earlier
+// turn is mid-boot (between CommitAgentRollover and DrainAgentInbox): the booting turn
+// MUST NOT swallow the newer rollover's inbox message, and the orchestrator MUST execute
+// the queued fresh rollover on the next turn.
+func TestConcurrentWakeFreshDuringInFlightBootDoesNotSwallowRollover(t *testing.T) {
+	tmp := t.TempDir()
+	ds, err := store.OpenDaemonStore(filepath.Join(tmp, "daemon.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ds.Close()
+	idx, err := spec.NewIndexWithBlobStore("", ds)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c4 := &fakeC4Provider{reply: "rollover summary", costUSD: 0.01, inTok: 500, outTok: 100}
+	inStartOrWake := make(chan struct{})
+	releaseStartOrWake := make(chan struct{})
+	var startOnce sync.Once
+
+	ccAdp := &rolloverFakeAdapter{harnessID: "claude-code"}
+	ocAdp := &rolloverFakeAdapter{
+		harnessID: "opencode",
+		onWake: func(_ context.Context, _ adapter.StartOrWakeReq) {
+			startOnce.Do(func() {
+				close(inStartOrWake)
+				<-releaseStartOrWake
+			})
+		},
+	}
+
+	o, err := New(Config{
+		Store: ds, Driver: NewLocalPlacementDriver(ds, tmp, ccAdp, ocAdp),
+		SpecIndex: idx, Provider: c4, RuntimeIsolation: "I1", TickInterval: 15 * time.Millisecond,
+		Leader: LeaderConfig{InstanceID: "rollover-boot-race", LeaseTTL: time.Hour},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.Start(context.Background())
+	defer o.Stop()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !o.IsLeader() {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !o.IsLeader() {
+		t.Fatal("orchestrator did not acquire leader")
+	}
+
+	ctx := context.Background()
+	if _, err := o.SpawnManagedAgent(ctx, SpawnRequest{
+		ID: "agt-boot-race", SpecRef: "coordinator", Harness: "claude-code", WorkDir: tmp,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Flag lazy rollover claude-code -> opencode and trigger wake #1.
+	if _, err := o.RequestRollover(ctx, RolloverRequest{
+		AgentID: "agt-boot-race", Mode: "rollover:summary", TargetHarness: "opencode", Reason: "operator_switch",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := o.Wake(ctx, WakeRequest{AgentID: "agt-boot-race", Body: "msg-on-opencode"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Wait deterministically until executeTurn #1 has committed session #2 (opencode)
+	// and is paused inside opencode.StartOrWake BEFORE DrainAgentInbox!
+	select {
+	case <-inStartOrWake:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for opencode StartOrWake")
+	}
+
+	// 2. While executeTurn #1 is paused mid-boot, send a concurrent fresh switch back to claude-code!
+	if _, err := o.Wake(ctx, WakeRequest{
+		AgentID: "agt-boot-race", WakeMode: "fresh", TargetHarness: "claude-code", Body: "msg-fresh-back-to-claude",
+	}); err != nil {
+		t.Fatalf("concurrent Wake(fresh -> claude-code): %v", err)
+	}
+
+	// Release executeTurn #1 to finish booting and draining its inbox.
+	close(releaseStartOrWake)
+
+	// 3. Orchestrator MUST complete BOTH turns, ending with 3 sessions, claude-code active, and 0 queued inbox items!
+	waitDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(waitDeadline) {
+		sessions, _ := ds.ListAgentSessions("agt-boot-race", 10)
+		agt, _ := ds.GetAgent("agt-boot-race")
+		queued, _ := ds.CountQueuedInbox("agt-boot-race")
+		if len(sessions) == 3 && agt.Harness == "claude-code" && agt.State == store.AgentStateIdleWarm && queued == 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	sessions, err := ds.ListAgentSessions("agt-boot-race", 10)
+	if err != nil || len(sessions) != 3 {
+		t.Fatalf("expected 3 sessions after concurrent mid-boot fresh wake, got %d (%+v) err=%v", len(sessions), sessions, err)
+	}
+	if c4.CallCount() != 1 {
+		t.Fatalf("expected strictly 1 C4 summary call (fresh switch must not summarize), got %d", c4.CallCount())
+	}
+
+	// Verify opencode did NOT swallow msg-fresh-back-to-claude and claude-code DID receive it.
+	ocAdp.mu.Lock()
+	ocTasks := append([]adapter.RunTaskReq(nil), ocAdp.tasks...)
+	ocAdp.mu.Unlock()
+	for _, tk := range ocTasks {
+		for _, m := range tk.InboxBatch {
+			if m.Body == "msg-fresh-back-to-claude" {
+				t.Fatalf("BUG: opencode turn swallowed concurrent fresh-rollover message: %+v", tk.InboxBatch)
+			}
+		}
+	}
+	ccAdp.mu.Lock()
+	ccTasks := append([]adapter.RunTaskReq(nil), ccAdp.tasks...)
+	ccAdp.mu.Unlock()
+	gotOnClaude := false
+	for _, tk := range ccTasks {
+		for _, m := range tk.InboxBatch {
+			if m.Body == "msg-fresh-back-to-claude" {
+				gotOnClaude = true
+			}
+		}
+	}
+	if !gotOnClaude {
+		t.Fatalf("expected claude-code to receive msg-fresh-back-to-claude, got tasks=%+v", ccTasks)
+	}
+}
+
+// Regression test for concurrent Wake(fresh -> target_harness) arriving while an earlier
+// rollover's C4 summary GenerateStream is in progress (BEFORE CommitAgentRollover):
+// CommitAgentRollover MUST NOT clear the newer pending rollover request, and the
+// outgoing turn MUST NOT swallow the newer rollover's inbox message.
+func TestConcurrentWakeFreshDuringSummaryGenerationPreservesRollover(t *testing.T) {
+	tmp := t.TempDir()
+	ds, err := store.OpenDaemonStore(filepath.Join(tmp, "daemon.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ds.Close()
+	idx, err := spec.NewIndexWithBlobStore("", ds)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	inSummary := make(chan struct{})
+	releaseSummary := make(chan struct{})
+	var summaryOnce sync.Once
+	c4 := &fakeC4Provider{
+		reply: "rollover summary", costUSD: 0.01, inTok: 500, outTok: 100,
+		onCall: func() {
+			summaryOnce.Do(func() {
+				close(inSummary)
+				<-releaseSummary
+			})
+		},
+	}
+
+	ccAdp := &rolloverFakeAdapter{harnessID: "claude-code"}
+	ocAdp := &rolloverFakeAdapter{harnessID: "opencode"}
+
+	o, err := New(Config{
+		Store: ds, Driver: NewLocalPlacementDriver(ds, tmp, ccAdp, ocAdp),
+		SpecIndex: idx, Provider: c4, RuntimeIsolation: "I1", TickInterval: 15 * time.Millisecond,
+		Leader: LeaderConfig{InstanceID: "rollover-summary-race", LeaseTTL: time.Hour},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.Start(context.Background())
+	defer o.Stop()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !o.IsLeader() {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !o.IsLeader() {
+		t.Fatal("orchestrator did not acquire leader")
+	}
+
+	ctx := context.Background()
+	if _, err := o.SpawnManagedAgent(ctx, SpawnRequest{
+		ID: "agt-sum-race", SpecRef: "coordinator", Harness: "claude-code", WorkDir: tmp,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := o.RequestRollover(ctx, RolloverRequest{
+		AgentID: "agt-sum-race", Mode: "rollover:summary", TargetHarness: "opencode", Reason: "operator_switch",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := o.Wake(ctx, WakeRequest{AgentID: "agt-sum-race", Body: "msg-on-opencode"}); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-inSummary:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for C4 GenerateStream")
+	}
+
+	// Send concurrent fresh switch back to claude-code BEFORE CommitAgentRollover executes!
+	if _, err := o.Wake(ctx, WakeRequest{
+		AgentID: "agt-sum-race", WakeMode: "fresh", TargetHarness: "claude-code", Body: "msg-fresh-during-summary",
+	}); err != nil {
+		t.Fatalf("concurrent Wake(fresh -> claude-code) during summary: %v", err)
+	}
+	close(releaseSummary)
+
+	waitDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(waitDeadline) {
+		sessions, _ := ds.ListAgentSessions("agt-sum-race", 10)
+		agt, _ := ds.GetAgent("agt-sum-race")
+		queued, _ := ds.CountQueuedInbox("agt-sum-race")
+		if len(sessions) == 3 && agt.Harness == "claude-code" && agt.State == store.AgentStateIdleWarm && queued == 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	sessions, err := ds.ListAgentSessions("agt-sum-race", 10)
+	if err != nil || len(sessions) != 3 {
+		t.Fatalf("expected 3 sessions after concurrent mid-summary fresh wake, got %d (%+v) err=%v", len(sessions), sessions, err)
+	}
+	if c4.CallCount() != 1 {
+		t.Fatalf("expected strictly 1 C4 summary call, got %d", c4.CallCount())
 	}
 }

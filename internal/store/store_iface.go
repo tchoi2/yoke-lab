@@ -63,6 +63,7 @@ type Store interface {
 	ScheduleWakeTimer(fence LeaderFence, agentID, kind, dedupeKey, payloadJSON string, wakeAt, now time.Time) error
 	CancelAgentTimers(fence LeaderFence, agentID, kind string, now time.Time) error
 	DrainAgentInbox(fence LeaderFence, agentID string, now time.Time) ([]InboxItem, error)
+	DrainAgentInboxUpTo(fence LeaderFence, agentID string, maxID int64, now time.Time) ([]InboxItem, error)
 	ListAgentInbox(agentID, state string, limit int) ([]InboxItem, error)
 	CountQueuedInbox(agentID string) (int, error)
 	ListAgentsWithDueWork(now time.Time) ([]string, error)

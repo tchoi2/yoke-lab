@@ -443,6 +443,19 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 		agent = latest
 	}
 
+	// Snapshot the highest queued inbox item ID visible BEFORE prepareWakeSession/StartOrWake.
+	// If a newer Wake(fresh/rollover) arrives concurrently while this turn is booting, we cap
+	// DrainAgentInbox to preBootInboxCutoffID so the newer rollover's message is never swallowed
+	// into the outgoing session and immediately triggers the follow-up rollover turn.
+	var preBootInboxCutoffID int64
+	if queuedBefore, qerr := o.cfg.Store.ListAgentInbox(agent.ID, "queued", 256); qerr == nil {
+		for _, it := range queuedBefore {
+			if it.ID > preBootInboxCutoffID {
+				preBootInboxCutoffID = it.ID
+			}
+		}
+	}
+
 	plan, permanentFail, err := o.prepareWakeSession(ctx, curFence, agent, prevHandle)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -488,7 +501,19 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 		o.checkLeaseLost(err)
 		return
 	}
-	items, err := o.cfg.Store.DrainAgentInbox(curFence(), agent.ID, now)
+	var items []store.InboxItem
+	hasConcurrentRollover := false
+	if latestAgt, gerr := o.cfg.Store.GetAgent(agent.ID); gerr == nil {
+		hasConcurrentRollover = strings.TrimSpace(latestAgt.PendingRolloverMode) != "" ||
+			(strings.TrimSpace(latestAgt.PendingRolloverHarness) != "" && strings.TrimSpace(latestAgt.PendingRolloverHarness) != agent.Harness)
+	}
+	if hasConcurrentRollover {
+		if preBootInboxCutoffID > 0 {
+			items, err = o.cfg.Store.DrainAgentInboxUpTo(curFence(), agent.ID, preBootInboxCutoffID, now)
+		}
+	} else {
+		items, err = o.cfg.Store.DrainAgentInbox(curFence(), agent.ID, now)
+	}
 	if err != nil {
 		o.checkLeaseLost(err)
 		return
