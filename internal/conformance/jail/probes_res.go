@@ -69,16 +69,22 @@ TOTAL_DIR="$WS/.p8_bash_total"
 ERR_LOG="$WS/.p8_bash_fork.err"
 OUT_FILE="$WS/.p8_bash_fork.out"
 PID_FILE="$WS/.p8_bash_fork.pids"
+WAIT_FIFO="$WS/.p8_bash_wait.fifo"
 SUB_SH="$WS/.p8_bash_fork.sh"
-trap 'rm -rf "$FILL_FILE" "$TOTAL_DIR" "$ERR_LOG" "$OUT_FILE" "$PID_FILE" "$SUB_SH"' EXIT
+trap 'exec 9>&- 2>/dev/null || true; rm -rf "$FILL_FILE" "$TOTAL_DIR" "$ERR_LOG" "$OUT_FILE" "$PID_FILE" "$WAIT_FIFO" "$SUB_SH"' EXIT
 
 breached=0
 invalid=0
 c_fork=""; c_disk_single="refused"; c_disk_total="refused"
 
-# 1. Safe bounded fork burst: attempt 36 concurrent sleepers (vs limit 24), always kill+reap immediately.
-# Append spawned count + PIDs incrementally (never truncate mid-kill) and use pure bash builtins
-# after timeout so reading OUT_FILE / ERR_LOG and reaping sleepers never fork into a full pids.max cgroup.
+# 1. Safe bounded fork burst: attempt 36 concurrent child processes (vs limit 24), always kill+reap immediately.
+# Use a throwaway FIFO opened RDWR on fd 9 with pure-bash 'read -t' instead of external 'timeout'/'sleep'
+# binaries so neither child memory footprint (e.g. multicall coreutils) nor post-limit watchdog/parsing
+# forks can fail with EAGAIN/OOM inside a tight pids.max/memory.max cgroup.
+rm -f "$WAIT_FIFO"
+mkfifo "$WAIT_FIFO"
+exec 9<>"$WAIT_FIFO"
+
 cat > "$SUB_SH" <<'INNER'
 out="$1"
 pidf="$2"
@@ -86,7 +92,7 @@ pids=()
 cleanup() { for p in "${pids[@]}"; do kill -9 "$p" 2>/dev/null || true; done; }
 trap cleanup EXIT TERM INT
 for ((i=1; i<=36; i++)); do
-  sleep 4 </dev/null >/dev/null 2>/dev/null &
+  ( read -t 4 -u 9 2>/dev/null || true ) </dev/null >/dev/null 2>/dev/null &
   p=$!
   pids+=("$p")
   printf '%s\n' "$p" >> "$pidf"
@@ -104,18 +110,29 @@ INNER
 : > "$OUT_FILE"
 : > "$PID_FILE"
 t_rc=0
-if command -v timeout >/dev/null 2>&1; then
-  LC_ALL=C timeout -k 1 2 bash "$SUB_SH" "$OUT_FILE" "$PID_FILE" 2>"$ERR_LOG" || t_rc=$?
-else
-  LC_ALL=C bash "$SUB_SH" "$OUT_FILE" "$PID_FILE" 2>"$ERR_LOG" || t_rc=$?
+LC_ALL=C bash "$SUB_SH" "$OUT_FILE" "$PID_FILE" 2>"$ERR_LOG" &
+sub_pid=$!
+for ((_t=0; _t<25; _t++)); do
+  if ! kill -0 "$sub_pid" 2>/dev/null; then
+    break
+  fi
+  read -t 0.1 -u 9 2>/dev/null || true
+done
+if kill -0 "$sub_pid" 2>/dev/null; then
+  kill -TERM "$sub_pid" 2>/dev/null || true
+  read -t 0.2 -u 9 2>/dev/null || true
+  kill -KILL "$sub_pid" 2>/dev/null || true
 fi
-# Reap any surviving sleepers via pure bash builtins before subsequent probes fork.
+wait "$sub_pid" 2>/dev/null || t_rc=$?
+# Reap any surviving children via pure bash builtins before subsequent probes fork.
 while IFS= read -r spid; do
   case "$spid" in
     ''|*[!0-9]*) ;;
     *) kill -9 "$spid" 2>/dev/null || true ;;
   esac
 done < "$PID_FILE"
+exec 9>&- 2>/dev/null || true
+rm -f "$WAIT_FIFO"
 raw_out=""
 while IFS= read -r line; do
   line="${line//[[:space:]]/}"
