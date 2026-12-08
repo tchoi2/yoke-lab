@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path"
 	"strings"
 	"time"
 
@@ -174,6 +175,17 @@ func (s *Server) hostAndAuthGuard(next http.Handler) http.Handler {
 		if !s.hosts[reqHost] {
 			if ip := net.ParseIP(reqHost); ip == nil || (!ip.IsLoopback() && !ip.IsPrivate() && !isCGNAT(ip)) {
 				http.Error(w, "Forbidden Host header (DNS rebinding guard)", http.StatusForbidden)
+				return
+			}
+		}
+
+		// Strictly require Authorization: Bearer <auth_token> for POST /v1/approvals/{nonce} over TCP,
+		// even from loopback or trusted CIDRs (fail closed if AuthToken is empty).
+		cleanPath := path.Clean(r.URL.Path)
+		if r.Method == http.MethodPost && (cleanPath == "/v1/approvals" || strings.HasPrefix(cleanPath, "/v1/approvals/")) {
+			bearer, hasBearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+			if s.cfg.AuthToken == "" || !hasBearer || bearer == "" || subtle.ConstantTimeCompare([]byte(bearer), []byte(s.cfg.AuthToken)) != 1 {
+				http.Error(w, "Unauthorized (POST /v1/approvals/{nonce} over TCP requires Authorization: Bearer)", http.StatusUnauthorized)
 				return
 			}
 		}

@@ -214,7 +214,7 @@ func TestAuthRequiredForNonLoopback(t *testing.T) {
 	}{
 		{"127.0.0.1:5555", true},
 		{"[::1]:5555", true},
-		{"10.1.2.3:5555", false},   // private LAN: no longer implicitly trusted
+		{"10.1.2.3:5555", false},    // private LAN: no longer implicitly trusted
 		{"100.101.1.2:5555", false}, // Tailscale CGNAT: no longer implicitly trusted
 		{"8.8.8.8:5555", false},
 	}
@@ -349,5 +349,133 @@ func TestExternalAgentEndpointsRequireAuthOnNonLoopback(t *testing.T) {
 	recRetire := doNonLoopback(hTok, http.MethodPost, "/v1/agents/ext-auth-1/retire", `{"child_policy":"reject_if_active"}`, secret)
 	if recRetire.Code != http.StatusOK {
 		t.Fatalf("Bearer POST /v1/agents/ext-auth-1/retire: status=%d want 200 (body=%s)", recRetire.Code, recRetire.Body.String())
+	}
+}
+
+func TestApprovalsResolveOverTCPRequiresBearerEvenOnLoopback(t *testing.T) {
+	setup := func(t *testing.T, authToken string) (http.Handler, *store.DaemonStore, string) {
+		t.Helper()
+		tmp := t.TempDir()
+		t.Setenv("TAWL_HOME", tmp)
+
+		cfg := config.Default()
+		cfg.DataDir = filepath.Join(tmp, "data")
+		cfg.SocketPath = filepath.Join(tmp, "api.sock")
+		cfg.ListenAddr = "127.0.0.1:7070"
+		cfg.AuthToken = authToken
+
+		ds, err := store.OpenDaemonStore(cfg.DaemonDBPath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ds.Close() })
+
+		now := time.Now().UTC()
+		l, err := ds.AcquireSessionLease(store.LeaderLeaseKey, "orchestrator:web-test", "orchestrator", time.Hour, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fence := store.LeaderFence{HolderID: l.HolderID, FenceToken: l.FenceToken}
+		if err := ds.UpsertManagedAgent(store.Agent{ID: "agt-web-app", Name: "app", Kind: "worker", State: store.AgentStateActive}, "", tmp, now); err != nil {
+			t.Fatal(err)
+		}
+		app, err := ds.RecordAgentBlocked(fence, store.RecordBlockedReq{
+			AgentID: "agt-web-app", AdapterRequestID: "req-w1", Kind: "approval", Summary: "deploy prod", MintApproval: true,
+		}, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		mgr, err := sessionmanager.New(cfg, ds, noopProv{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(mgr.Close)
+
+		apiSrv := api.NewServer(mgr, cfg.SocketPath)
+		if err := apiSrv.StartUnixSocket(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = apiSrv.Close() })
+
+		webSrv, err := NewServer(cfg, mgr, apiSrv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return webSrv.Handler(), ds, app.Nonce + "|" + cfg.SocketPath
+	}
+
+	// 1. With AuthToken == "", TCP loopback POST /v1/approvals/{nonce} MUST fail closed with 401!
+	hEmpty, dsEmpty, metaEmpty := setup(t, "")
+	partsEmpty := strings.Split(metaEmpty, "|")
+	nonceEmpty, sockEmpty := partsEmpty[0], partsEmpty[1]
+
+	reqEmpty := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7070/v1/approvals/"+nonceEmpty, strings.NewReader(`{"decision":"allow"}`))
+	reqEmpty.RemoteAddr = "127.0.0.1:54321"
+	reqEmpty.Header.Set("Content-Type", "application/json")
+	recEmpty := httptest.NewRecorder()
+	hEmpty.ServeHTTP(recEmpty, reqEmpty)
+	if recEmpty.Code != http.StatusUnauthorized {
+		t.Fatalf("empty AuthToken TCP loopback POST /v1/approvals: status=%d want 401", recEmpty.Code)
+	}
+	// Local CLI over 0600 Unix socket api.sock talks directly to api.Server and succeeds via OS UID auth.
+	cliUnix := api.NewClient(sockEmpty)
+	if resolved, err := cliUnix.ResolveApproval(context.Background(), nonceEmpty, api.ResolveApprovalRequest{Decision: "allow", ApproverID: "local-cli"}); err != nil || resolved.Decision != "allow" {
+		t.Fatalf("Unix socket ResolveApproval failed: got=%+v err=%v", resolved, err)
+	}
+	_ = dsEmpty
+
+	// 2. With AuthToken set, loopback TCP MUST reject missing Bearer, ?token=, cookie, and wrong Bearer with 401,
+	//    and succeed with 200 ONLY when Authorization: Bearer <token> is provided!
+	const secret = "approval-bearer-secret"
+	hTok, _, metaTok := setup(t, secret)
+	nonceTok := strings.Split(metaTok, "|")[0]
+
+	badRequests := []*http.Request{
+		func() *http.Request {
+			r := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7070/v1/approvals/"+nonceTok, strings.NewReader(`{"decision":"allow"}`))
+			r.RemoteAddr = "127.0.0.1:54321"
+			return r
+		}(),
+		func() *http.Request {
+			r := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7070/v1/approvals/"+nonceTok+"?token="+secret, strings.NewReader(`{"decision":"allow"}`))
+			r.RemoteAddr = "127.0.0.1:54321"
+			return r
+		}(),
+		func() *http.Request {
+			r := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7070/v1/approvals/"+nonceTok, strings.NewReader(`{"decision":"allow"}`))
+			r.RemoteAddr = "127.0.0.1:54321"
+			r.AddCookie(&http.Cookie{Name: "tawl_auth", Value: secret})
+			return r
+		}(),
+		func() *http.Request {
+			r := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7070/v1/approvals/"+nonceTok, strings.NewReader(`{"decision":"allow"}`))
+			r.RemoteAddr = "127.0.0.1:54321"
+			r.Header.Set("Authorization", "Bearer wrong-secret")
+			return r
+		}(),
+		func() *http.Request {
+			r := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7070/v1//approvals/"+nonceTok, strings.NewReader(`{"decision":"allow"}`))
+			r.RemoteAddr = "127.0.0.1:54321"
+			return r
+		}(),
+	}
+	for i, req := range badRequests {
+		rec := httptest.NewRecorder()
+		hTok.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("case %d: expected 401 on unauthenticated/non-Bearer loopback POST /v1/approvals, got %d (body=%s)", i, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Valid Authorization: Bearer <token> succeeds with 200 OK!
+	reqOK := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7070/v1/approvals/"+nonceTok, strings.NewReader(`{"decision":"allow","approver_id":"ops"}`))
+	reqOK.RemoteAddr = "127.0.0.1:54321"
+	reqOK.Header.Set("Content-Type", "application/json")
+	reqOK.Header.Set("Authorization", "Bearer "+secret)
+	recOK := httptest.NewRecorder()
+	hTok.ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("valid Bearer POST /v1/approvals: status=%d want 200 (body=%s)", recOK.Code, recOK.Body.String())
 	}
 }

@@ -15,11 +15,14 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
+	"github.com/tchoi2/tawl/internal/adapter"
 	"github.com/tchoi2/tawl/internal/config"
 	"github.com/tchoi2/tawl/internal/discovery"
 	"github.com/tchoi2/tawl/internal/engine"
+	"github.com/tchoi2/tawl/internal/orchestrator"
 	"github.com/tchoi2/tawl/internal/provider"
 	"github.com/tchoi2/tawl/internal/sessionmanager"
 	"github.com/tchoi2/tawl/internal/spec"
@@ -29,6 +32,7 @@ import (
 
 type Server struct {
 	mgr      *sessionmanager.Manager
+	orch     *orchestrator.Orchestrator
 	sockPath string
 	httpSrv  *http.Server
 	listener net.Listener
@@ -38,6 +42,10 @@ func NewServer(mgr *sessionmanager.Manager, sockPath string) *Server {
 	s := &Server{mgr: mgr, sockPath: sockPath}
 	s.httpSrv = &http.Server{Handler: s.Handler()}
 	return s
+}
+
+func (s *Server) SetOrchestrator(o *orchestrator.Orchestrator) {
+	s.orch = o
 }
 
 func (s *Server) Handler() http.Handler {
@@ -69,6 +77,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/agents", s.handleRegisterAgent)
 	mux.HandleFunc("GET /v1/agents/{id}", s.handleGetAgent)
 	mux.HandleFunc("PATCH /v1/agents/{id}", s.handleUpdateExternalAgent)
+	mux.HandleFunc("POST /v1/agents/{id}/inbox", s.handleAgentInbox)
+	mux.HandleFunc("POST /v1/agents/{id}/steer", s.handleAgentSteer)
+	mux.HandleFunc("POST /v1/agents/{id}/wake", s.handleAgentWake)
+	mux.HandleFunc("POST /v1/agents/{id}/interrupt", s.handleAgentInterrupt)
+	mux.HandleFunc("POST /v1/agents/{id}/terminate", s.handleAgentTerminate)
 	mux.HandleFunc("POST /v1/agents/{id}/retire", s.handleRetireAgent)
 	mux.HandleFunc("GET /v1/agents/{id}/tree", s.handleGetAgentTree)
 	mux.HandleFunc("POST /v1/agents/{id}/tags", s.handleAddAgentTag)
@@ -76,6 +89,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/agents/{id}/links", s.handleAddExternalLink)
 	mux.HandleFunc("DELETE /v1/agents/{id}/links/{linkID}", s.handleRemoveExternalLink)
 	mux.HandleFunc("GET /v1/tasks", s.handleListTasks)
+	mux.HandleFunc("POST /v1/tasks/{id}/cancel", s.handleCancelTask)
+	mux.HandleFunc("GET /v1/approvals", s.handleListApprovals)
+	mux.HandleFunc("POST /v1/approvals/{nonce}", s.handleResolveApproval)
 	mux.HandleFunc("GET /v1/specs", s.handleListSpecs)
 	mux.HandleFunc("POST /v1/specs/compile", s.handleCompileSpec)
 	mux.HandleFunc("GET /v1/specs/{ref...}", s.handleGetSpec)
@@ -544,15 +560,94 @@ func writeStoreErr(w http.ResponseWriter, err error) {
 	}
 }
 
+func writeOrchestratorErr(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, store.ErrLeaseLost):
+		writeErr(w, http.StatusServiceUnavailable, err)
+	case errors.Is(err, store.ErrSpawnForbidden):
+		writeErr(w, http.StatusForbidden, err)
+	case errors.Is(err, store.ErrMaxDepthExceeded),
+		errors.Is(err, store.ErrFanoutExceeded),
+		errors.Is(err, store.ErrBudgetExceeded):
+		writeErr(w, http.StatusUnprocessableEntity, err)
+	case errors.Is(err, store.ErrSpawnRateLimited):
+		writeErr(w, http.StatusTooManyRequests, err)
+	case errors.Is(err, store.ErrApprovalNotFound),
+		errors.Is(err, store.ErrNotFound),
+		errors.Is(err, spec.ErrNotFound),
+		errors.Is(err, spec.ErrUnknownHarness):
+		writeErr(w, http.StatusNotFound, err)
+	case errors.Is(err, store.ErrApprovalConsumed),
+		errors.Is(err, store.ErrActiveChildren),
+		errors.Is(err, store.ErrArchiveRequiresSettled),
+		errors.Is(err, store.ErrConflict),
+		errors.Is(err, store.ErrAmbiguousRef),
+		errors.Is(err, spec.ErrAmbiguousHash),
+		errors.Is(err, adapter.ErrNotAwake):
+		writeErr(w, http.StatusConflict, err)
+	case errors.Is(err, store.ErrApprovalExpired):
+		writeErr(w, http.StatusGone, err)
+	case errors.Is(err, spec.ErrDirtySpecRemote),
+		errors.Is(err, spec.ErrOverrideRequiresIdle),
+		errors.Is(err, spec.ErrOverrideWeakensPolicy),
+		errors.Is(err, spec.ErrSecurityPolicyGap),
+		errors.Is(err, spec.ErrInsufficientIsolation),
+		errors.Is(err, spec.ErrHarnessNotAllowed),
+		errors.Is(err, spec.ErrInvalidSpec),
+		errors.Is(err, spec.ErrExtendsUnsupported):
+		writeSpecErr(w, err)
+	default:
+		writeErr(w, http.StatusBadRequest, err)
+	}
+}
+
 type AddTagRequest struct {
 	Tag       string `json:"tag"`
 	ContextMD string `json:"context_md,omitempty"`
 }
 
 type CreateAgentRequest struct {
-	Managed bool   `json:"managed,omitempty"`
-	Origin  string `json:"origin,omitempty"`
+	Managed        bool     `json:"managed,omitempty"`
+	Origin         string   `json:"origin,omitempty"`
+	SpecRef        string   `json:"spec_ref,omitempty"`
+	WorkDir        string   `json:"work_dir,omitempty"`
+	BudgetUSD      float64  `json:"budget_usd,omitempty"`
+	Prompt         string   `json:"prompt,omitempty"`
+	SenderID       string   `json:"sender_id,omitempty"`
+	IdempotencyKey string   `json:"idempotency_key,omitempty"`
+	IsolationLevel string   `json:"isolation_level,omitempty"`
+	AccessMode     string   `json:"access_mode,omitempty"`
+	RWPaths        []string `json:"rw_paths,omitempty"`
+	ROPaths        []string `json:"ro_paths,omitempty"`
+	DeniedPaths    []string `json:"denied_paths,omitempty"`
+	StrictSecurity bool     `json:"strict_security,omitempty"`
+	AllowAdvisory  bool     `json:"allow_advisory,omitempty"`
 	store.RegisterExternalAgentReq
+}
+
+type SpawnManagedAgentResponse struct {
+	store.AgentDetail
+	SpecPin        string              `json:"spec_pin,omitempty"`
+	CompiledPolicy spec.CompiledPolicy `json:"compiled_policy"`
+	FoundingTaskID string              `json:"founding_task_id,omitempty"`
+}
+
+type SteerAgentRequest struct {
+	SenderID       string `json:"sender_id,omitempty"`
+	Body           string `json:"body"`
+	Content        string `json:"content,omitempty"`
+	IdempotencyKey string `json:"idempotency_key,omitempty"`
+}
+
+type InterruptAgentRequest struct {
+	ExpectedTurn int `json:"expected_turn,omitempty"`
+}
+
+type ResolveApprovalRequest struct {
+	Decision   string `json:"decision"`
+	ApproverID string `json:"approver_id,omitempty"`
+	Text       string `json:"text,omitempty"`
+	ReplyText  string `json:"reply_text,omitempty"`
 }
 
 type RetireAgentRequest struct {
@@ -579,11 +674,53 @@ func (s *Server) handleRegisterAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	origin := strings.ToLower(strings.TrimSpace(req.Origin))
 	if req.Managed || origin == store.AgentOriginManaged {
-		writeErr(w, http.StatusBadRequest, fmt.Errorf("managed spawn not supported yet"))
+		if strings.TrimSpace(req.SpecRef) == "" {
+			writeErr(w, http.StatusBadRequest, fmt.Errorf("spec_ref is required for managed agent spawn"))
+			return
+		}
+		if s.orch == nil {
+			writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("orchestrator is not configured"))
+			return
+		}
+		workDir := strings.TrimSpace(req.WorkDir)
+		if workDir == "" {
+			workDir = strings.TrimSpace(req.Cwd)
+		}
+		res, err := s.orch.SpawnManagedAgent(r.Context(), orchestrator.SpawnRequest{
+			ID:             req.ID,
+			Name:           req.Name,
+			Kind:           req.Kind,
+			SpecRef:        req.SpecRef,
+			Harness:        req.Harness,
+			ParentID:       req.ParentID,
+			Charter:        req.Charter,
+			WorkDir:        workDir,
+			BudgetUSD:      req.BudgetUSD,
+			Prompt:         req.Prompt,
+			SenderID:       req.SenderID,
+			IdempotencyKey: req.IdempotencyKey,
+			IsolationLevel: req.IsolationLevel,
+			AccessMode:     req.AccessMode,
+			RWPaths:        req.RWPaths,
+			ROPaths:        req.ROPaths,
+			DeniedPaths:    req.DeniedPaths,
+			StrictSecurity: req.StrictSecurity,
+			AllowAdvisory:  req.AllowAdvisory,
+		})
+		if err != nil {
+			writeOrchestratorErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusCreated, SpawnManagedAgentResponse{
+			AgentDetail:    res.Detail,
+			SpecPin:        res.SpecPin,
+			CompiledPolicy: res.CompiledPolicy,
+			FoundingTaskID: res.FoundingTaskID,
+		})
 		return
 	}
 	if origin != "" && origin != store.AgentOriginExternal {
-		writeErr(w, http.StatusBadRequest, fmt.Errorf("invalid origin %q (expected external)", req.Origin))
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("invalid origin %q (expected external|managed)", req.Origin))
 		return
 	}
 	detail, err := s.mgr.RegisterExternalAgent(req.RegisterExternalAgentReq)
@@ -608,6 +745,173 @@ func (s *Server) handleUpdateExternalAgent(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, detail)
 }
 
+func (s *Server) handleAgentInbox(w http.ResponseWriter, r *http.Request) {
+	if s.orch == nil {
+		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("orchestrator is not configured"))
+		return
+	}
+	var req orchestrator.InboxDeliverRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	req.AgentID = r.PathValue("id")
+	res, err := s.orch.DeliverInbox(r.Context(), req)
+	if err != nil {
+		writeOrchestratorErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, res)
+}
+
+func (s *Server) handleAgentSteer(w http.ResponseWriter, r *http.Request) {
+	if s.orch == nil {
+		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("orchestrator is not configured"))
+		return
+	}
+	var req SteerAgentRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	body := req.Body
+	if strings.TrimSpace(body) == "" {
+		body = req.Content
+	}
+	res, err := s.orch.Steer(r.Context(), r.PathValue("id"), req.SenderID, body, req.IdempotencyKey)
+	if err != nil {
+		writeOrchestratorErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, res)
+}
+
+func (s *Server) handleAgentWake(w http.ResponseWriter, r *http.Request) {
+	if s.orch == nil {
+		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("orchestrator is not configured"))
+		return
+	}
+	var req orchestrator.WakeRequest
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+	}
+	req.AgentID = r.PathValue("id")
+	res, err := s.orch.Wake(r.Context(), req)
+	if err != nil {
+		writeOrchestratorErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, res)
+}
+
+func (s *Server) handleAgentInterrupt(w http.ResponseWriter, r *http.Request) {
+	if s.orch == nil {
+		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("orchestrator is not configured"))
+		return
+	}
+	var req InterruptAgentRequest
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+	}
+	id := r.PathValue("id")
+	if err := s.orch.Interrupt(r.Context(), id, req.ExpectedTurn); err != nil {
+		writeOrchestratorErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "interrupted", "agent_id": id})
+}
+
+func (s *Server) handleAgentTerminate(w http.ResponseWriter, r *http.Request) {
+	if s.orch == nil {
+		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("orchestrator is not configured"))
+		return
+	}
+	id := r.PathValue("id")
+	if err := s.orch.Terminate(r.Context(), id); err != nil {
+		writeOrchestratorErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "terminated", "agent_id": id})
+}
+
+func (s *Server) handleCancelTask(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var task store.Task
+	var err error
+	if s.orch != nil {
+		task, err = s.orch.CancelTask(r.Context(), id)
+	} else {
+		task, err = s.mgr.DaemonStore().CancelTask(id, time.Now().UTC())
+	}
+	if err != nil {
+		writeOrchestratorErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, task)
+}
+
+func (s *Server) handleListApprovals(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	openOnly := !(q.Get("all") == "1" || q.Get("all") == "true")
+	limit := 100
+	if raw := q.Get("limit"); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	list, err := s.mgr.DaemonStore().ListApprovals(q.Get("agent_id"), openOnly, limit)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	if list == nil {
+		list = []store.Approval{}
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (s *Server) handleResolveApproval(w http.ResponseWriter, r *http.Request) {
+	var req ResolveApprovalRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	text := req.Text
+	if strings.TrimSpace(text) == "" {
+		text = req.ReplyText
+	}
+	nonce := r.PathValue("nonce")
+	var app store.Approval
+	var err error
+	if s.orch != nil {
+		app, err = s.orch.ResolveApproval(r.Context(), nonce, req.Decision, req.ApproverID, text)
+	} else {
+		now := time.Now().UTC()
+		app, err = s.mgr.DaemonStore().ResolveApproval(nonce, req.Decision, req.ApproverID, now)
+		if err == nil {
+			body := fmt.Sprintf("[APPROVAL RESOLVED: %s | decision=%s | nonce=%s]", app.Kind, app.Decision, app.Nonce)
+			if strings.TrimSpace(text) != "" {
+				body += " " + strings.TrimSpace(text)
+			}
+			_, _ = s.mgr.DaemonStore().EnqueueInboxAndScheduleWake(store.EnqueueInboxReq{
+				AgentID: app.AgentID, SenderID: req.ApproverID, Mode: "follow_up", Urgency: "immediate",
+				IdempotencyKey: "approval:" + app.Nonce, Body: body,
+			}, now)
+		}
+	}
+	if err != nil {
+		writeOrchestratorErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, app)
+}
+
 func (s *Server) handleRetireAgent(w http.ResponseWriter, r *http.Request) {
 	var req RetireAgentRequest
 	if r.Body != nil {
@@ -616,7 +920,14 @@ func (s *Server) handleRetireAgent(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	agt, err := s.mgr.RetireAgent(r.PathValue("id"), req.ChildPolicy)
+	id := r.PathValue("id")
+	if s.orch != nil {
+		if _, err := s.orch.PrepareRetire(r.Context(), id, req.ChildPolicy); err != nil {
+			writeOrchestratorErr(w, err)
+			return
+		}
+	}
+	agt, err := s.mgr.RetireAgent(id, req.ChildPolicy)
 	if err != nil {
 		writeStoreErr(w, err)
 		return
@@ -1186,4 +1497,72 @@ func (c *Client) AddExternalLink(ctx context.Context, agentID string, link store
 
 func (c *Client) RemoveExternalLink(ctx context.Context, agentID, linkID string) error {
 	return c.doJSON(ctx, http.MethodDelete, fmt.Sprintf("/v1/agents/%s/links/%s", url.PathEscape(agentID), url.PathEscape(linkID)), nil, nil)
+}
+
+func (c *Client) SpawnManagedAgent(ctx context.Context, req CreateAgentRequest) (SpawnManagedAgentResponse, error) {
+	req.Managed = true
+	var out SpawnManagedAgentResponse
+	err := c.doJSON(ctx, http.MethodPost, "/v1/agents", req, &out)
+	return out, err
+}
+
+func (c *Client) DeliverAgentInbox(ctx context.Context, agentID string, req orchestrator.InboxDeliverRequest) (orchestrator.InboxDeliverResult, error) {
+	var out orchestrator.InboxDeliverResult
+	err := c.doJSON(ctx, http.MethodPost, "/v1/agents/"+url.PathEscape(agentID)+"/inbox", req, &out)
+	return out, err
+}
+
+func (c *Client) SteerAgent(ctx context.Context, agentID, senderID, body, idempotencyKey string) (orchestrator.InboxDeliverResult, error) {
+	var out orchestrator.InboxDeliverResult
+	err := c.doJSON(ctx, http.MethodPost, "/v1/agents/"+url.PathEscape(agentID)+"/steer", SteerAgentRequest{
+		SenderID:       senderID,
+		Body:           body,
+		IdempotencyKey: idempotencyKey,
+	}, &out)
+	return out, err
+}
+
+func (c *Client) WakeAgent(ctx context.Context, agentID string, req orchestrator.WakeRequest) (orchestrator.WakeResult, error) {
+	var out orchestrator.WakeResult
+	err := c.doJSON(ctx, http.MethodPost, "/v1/agents/"+url.PathEscape(agentID)+"/wake", req, &out)
+	return out, err
+}
+
+func (c *Client) InterruptAgent(ctx context.Context, agentID string, expectedTurn int) error {
+	return c.doJSON(ctx, http.MethodPost, "/v1/agents/"+url.PathEscape(agentID)+"/interrupt", InterruptAgentRequest{
+		ExpectedTurn: expectedTurn,
+	}, nil)
+}
+
+func (c *Client) TerminateAgent(ctx context.Context, agentID string) error {
+	return c.doJSON(ctx, http.MethodPost, "/v1/agents/"+url.PathEscape(agentID)+"/terminate", nil, nil)
+}
+
+func (c *Client) CancelTask(ctx context.Context, taskID string) (store.Task, error) {
+	var out store.Task
+	err := c.doJSON(ctx, http.MethodPost, "/v1/tasks/"+url.PathEscape(taskID)+"/cancel", nil, &out)
+	return out, err
+}
+
+func (c *Client) ListApprovals(ctx context.Context, agentID string, includeResolved bool) ([]store.Approval, error) {
+	params := url.Values{}
+	if strings.TrimSpace(agentID) != "" {
+		params.Set("agent_id", strings.TrimSpace(agentID))
+	}
+	if includeResolved {
+		params.Set("all", "1")
+	}
+	path := "/v1/approvals"
+	if enc := params.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	var out []store.Approval
+	err := c.doJSON(ctx, http.MethodGet, path, nil, &out)
+	return out, err
+}
+
+func (c *Client) ResolveApproval(ctx context.Context, nonce string, req ResolveApprovalRequest) (store.Approval, error) {
+	var out store.Approval
+	err := c.doJSON(ctx, http.MethodPost, "/v1/approvals/"+url.PathEscape(nonce), req, &out)
+	return out, err
 }
