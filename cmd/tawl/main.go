@@ -30,6 +30,7 @@ import (
 	"github.com/tchoi2/tawl/internal/jumpfeed"
 	"github.com/tchoi2/tawl/internal/orchestrator"
 	"github.com/tchoi2/tawl/internal/provider"
+	"github.com/tchoi2/tawl/internal/sandbox/bwrap"
 	"github.com/tchoi2/tawl/internal/sessionmanager"
 	"github.com/tchoi2/tawl/internal/store"
 	"github.com/tchoi2/tawl/internal/templates"
@@ -45,6 +46,7 @@ var (
 )
 
 func main() {
+	bwrap.MaybeRunJailExec()
 	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintf(os.Stderr, "tawl: %v\n", err)
 		os.Exit(1)
