@@ -185,7 +185,7 @@ func (a *sessionActor) snapshotMeta() store.SessionMeta {
 }
 
 type Manager struct {
-	cfg      config.Config
+	cfg         config.Config
 	daemon      store.Store
 	prov        provider.Provider
 	tracker     tracker.TrackerLink
@@ -207,10 +207,12 @@ type Manager struct {
 	pidAlive  func(int) bool
 	nowFn     func() time.Time
 
-	// Optional hooks for deterministic concurrency tests (nil in production).
-	testAfterStopHook         func(id string)
-	testAfterSubmitEnsureHook func(id string)
-	testBeforeRunTurnHook     func(id string)
+	// Optional hooks for deterministic concurrency & crash-recovery tests (nil in production).
+	testAfterStopHook           func(id string)
+	testAfterSubmitEnsureHook   func(id string)
+	testBeforeRunTurnHook       func(id string)
+	testBeforeSessionInsertHook func(sessionID string, inboxItemID int64) error
+	testBeforeMarkDeliveredHook func(sessionID string, inboxItemID, subID int64) error
 }
 
 func defaultPIDAlive(pid int) bool {
@@ -235,7 +237,7 @@ func New(cfg config.Config, daemon store.Store, prov provider.Provider) (*Manage
 	if err := os.MkdirAll(cfg.SessionsDir(), 0o700); err != nil {
 		return nil, err
 	}
-	specIdx, err := spec.NewIndex(cfg.SpecsDir)
+	specIdx, err := spec.NewIndexWithBlobStore(cfg.SpecsDir, daemon)
 	if err != nil {
 		return nil, err
 	}
@@ -260,6 +262,10 @@ func New(cfg config.Config, daemon store.Store, prov provider.Provider) (*Manage
 		nowFn:       time.Now,
 	}
 	if err := m.recoverExistingSessions(); err != nil {
+		cancel()
+		return nil, err
+	}
+	if err := m.ReconcilePendingInbox(); err != nil {
 		cancel()
 		return nil, err
 	}
@@ -988,7 +994,9 @@ func (m *Manager) CreateSession(req CreateSessionReq, fromAgentAPI bool) (store.
 	}
 
 	initRow := m.syncActorIndex(act)
-	_ = m.daemon.SyncSessionCreated(initRow, foundingTask)
+	if serr := m.daemon.SyncSessionCreated(initRow, foundingTask); serr != nil {
+		return store.SessionMeta{}, fmt.Errorf("sync session created: %w", serr)
+	}
 
 	foundingTaskID := ""
 	if foundingTask != nil {
@@ -1070,22 +1078,123 @@ func (m *Manager) createGitWorktree(repoDir, sessionID string) (string, string, 
 	return wtDir, branch, nil
 }
 
+type SubmitOptions struct {
+	ExplicitKind   store.SubmissionKind
+	Mode           store.DeliveryMode
+	Source         string
+	Content        string
+	Attachments    []string
+	IdempotencyKey string
+	DedupeKey      string
+	Urgency        string
+	Debounce       time.Duration
+}
+
+// SubmitResult captures the durable inbox ID, harness submission ID, and normalized effective delivery mode.
+type SubmitResult struct {
+	SubmissionID  int64              `json:"submission_id"`
+	InboxItemID   int64              `json:"inbox_item_id,omitempty"`
+	EffectiveMode store.DeliveryMode `json:"effective_mode"`
+}
+
+func normalizeDeliveryMode(mode store.DeliveryMode) store.DeliveryMode {
+	switch mode {
+	case store.DeliverySteer, store.DeliveryFollowUp, store.DeliveryPark, store.DeliveryReport:
+		return mode
+	default:
+		return store.DeliveryFollowUp
+	}
+}
+
 func (m *Manager) Submit(sessionID string, mode store.DeliveryMode, source, content string, attachments []string) (int64, error) {
 	return m.SubmitTyped(sessionID, "", mode, source, content, attachments)
 }
 
 func (m *Manager) SubmitTyped(sessionID string, explicitKind store.SubmissionKind, mode store.DeliveryMode, source, content string, attachments []string) (int64, error) {
-	if mode == "" {
-		mode = store.DeliveryFollowUp
+	return m.SubmitWithOptions(sessionID, SubmitOptions{
+		ExplicitKind: explicitKind,
+		Mode:         mode,
+		Source:       source,
+		Content:      content,
+		Attachments:  attachments,
+	})
+}
+
+// SubmitWithOptions routes every submission through the single durable daemon.db inbox table
+// FIRST (0ms debounce, immediate urgency for direct human input; D2.8), before handing Mode A
+// sessions into their harness-internal session.db submissions queue.
+func (m *Manager) SubmitWithOptions(sessionID string, opts SubmitOptions) (int64, error) {
+	res, err := m.SubmitWithResult(sessionID, opts)
+	if err != nil {
+		return 0, err
+	}
+	return res.SubmissionID, nil
+}
+
+// SubmitWithResult performs the at-least-once, inbox_item_id-deduped two-DB handoff from
+// daemon.db inbox -> session.db submissions and returns the effective delivery mode.
+func (m *Manager) SubmitWithResult(sessionID string, opts SubmitOptions) (SubmitResult, error) {
+	normalizedMode := normalizeDeliveryMode(opts.Mode)
+	urgency := strings.TrimSpace(opts.Urgency)
+	if urgency == "" {
+		if normalizedMode == store.DeliveryPark {
+			urgency = "passive"
+		} else {
+			urgency = "immediate"
+		}
 	}
 
 	for {
 		act, err := m.ensureActor(sessionID)
 		if err != nil {
-			return 0, err
+			if errors.Is(err, ErrSessionArchived) {
+				return SubmitResult{}, err
+			}
+			// Non-Mode-A managed agents live in daemon.db without a local session.db actor:
+			// enqueue directly into the single inbox for the orchestrator reconciler to wake & drain.
+			if agt, aerr := m.daemon.GetAgent(sessionID); aerr == nil {
+				if agt.State == store.AgentStateRetired {
+					return SubmitResult{}, ErrSessionArchived
+				}
+				effectiveMode := normalizedMode
+				if effectiveMode == store.DeliverySteer && agt.State != store.AgentStateActive {
+					effectiveMode = store.DeliveryFollowUp
+				}
+				item, ierr := m.daemon.EnqueueInboxAndScheduleWake(store.EnqueueInboxReq{
+					AgentID:        sessionID,
+					SenderID:       opts.Source,
+					Mode:           string(effectiveMode),
+					Urgency:        urgency,
+					IdempotencyKey: opts.IdempotencyKey,
+					DedupeKey:      opts.DedupeKey,
+					Body:           opts.Content,
+					Debounce:       opts.Debounce,
+				}, m.now())
+				if ierr != nil {
+					return SubmitResult{}, ierr
+				}
+				return SubmitResult{
+					SubmissionID:  item.ID,
+					InboxItemID:   item.ID,
+					EffectiveMode: normalizeDeliveryMode(store.DeliveryMode(item.Mode)),
+				}, nil
+			}
+			return SubmitResult{}, err
 		}
 		if m.testAfterSubmitEnsureHook != nil {
 			m.testAfterSubmitEnsureHook(sessionID)
+		}
+
+		// Guarantee every native session has an agents row in daemon.db before inbox ingress
+		// so no Mode A submission can ever bypass the single daemon.db inbox.
+		if _, aerr := m.daemon.GetAgent(sessionID); aerr != nil {
+			if !errors.Is(aerr, store.ErrNotFound) {
+				return SubmitResult{}, fmt.Errorf("lookup agent %s: %w", sessionID, aerr)
+			}
+			row := m.syncActorIndex(act)
+			if serr := m.daemon.SyncSessionCreated(row, nil); serr != nil {
+				return SubmitResult{}, fmt.Errorf("register native session agent %s: %w", sessionID, serr)
+			}
 		}
 
 		act.mu.Lock()
@@ -1097,30 +1206,83 @@ func (m *Manager) SubmitTyped(sessionID string, explicitKind store.SubmissionKin
 		}
 		act.lastActive = time.Now()
 		busy := act.running
-		effectiveMode := mode
-		if mode == store.DeliverySteer && !busy {
+		effectiveMode := normalizedMode
+		if effectiveMode == store.DeliverySteer && !busy {
 			effectiveMode = store.DeliveryFollowUp
 		}
 
+		// Single inbox source of truth (D2.8) with crash-safe at-least-once + deduped handoff:
+		// 1. Persist queued item in daemon.db inbox (0ms debounce for direct human input).
+		// 2. Insert into session.db submissions FIRST, keyed by unique inbox_item_id (ON CONFLICT DO NOTHING).
+		// 3. Mark daemon.db inbox item delivered AFTER session.db insert succeeds.
+		// On crash between (1)-(2) or (2)-(3), ReconcilePendingInbox replays queued items on restart.
+		now := m.now()
+		inboxItem, ierr := m.daemon.EnqueueInboxAndScheduleWake(store.EnqueueInboxReq{
+			AgentID:        sessionID,
+			SenderID:       opts.Source,
+			Mode:           string(effectiveMode),
+			Urgency:        urgency,
+			IdempotencyKey: opts.IdempotencyKey,
+			DedupeKey:      opts.DedupeKey,
+			Body:           opts.Content,
+			Debounce:       opts.Debounce,
+		}, now)
+		if ierr != nil {
+			act.mu.Unlock()
+			return SubmitResult{}, ierr
+		}
+		if inboxItem.State == "delivered" {
+			subID := inboxItem.ID
+			if existingSubID, found, gerr := act.store.GetSubmissionIDByInboxItemID(inboxItem.ID); gerr == nil && found {
+				subID = existingSubID
+			}
+			act.mu.Unlock()
+			return SubmitResult{
+				SubmissionID:  subID,
+				InboxItemID:   inboxItem.ID,
+				EffectiveMode: normalizeDeliveryMode(store.DeliveryMode(inboxItem.Mode)),
+			}, nil
+		}
+
+		if m.testBeforeSessionInsertHook != nil {
+			if herr := m.testBeforeSessionInsertHook(sessionID, inboxItem.ID); herr != nil {
+				act.mu.Unlock()
+				return SubmitResult{}, herr
+			}
+		}
+
 		// Clear unread when user actively submits from web/tui/cli
-		if source == "web" || source == "tui" || source == "cli" {
+		if opts.Source == "web" || opts.Source == "tui" || opts.Source == "cli" {
 			f := false
 			_, _ = act.store.UpdateMetaFields(nil, nil, &f)
-		} else if strings.HasPrefix(source, "session_send") || strings.HasPrefix(source, "worker_notice") || strings.HasPrefix(source, "heartbeat_notice") {
+		} else if strings.HasPrefix(opts.Source, "session_send") || strings.HasPrefix(opts.Source, "worker_notice") || strings.HasPrefix(opts.Source, "heartbeat_notice") {
 			t := true
 			_, _ = act.store.UpdateMetaFields(nil, nil, &t)
 		}
 
-		subID, err := act.store.EnqueueTypedSubmission("root", explicitKind, effectiveMode, source, content, attachments)
-		act.mu.Unlock()
+		subID, inserted, err := act.store.EnqueueTypedSubmissionWithInboxID("root", opts.ExplicitKind, effectiveMode, opts.Source, opts.Content, opts.Attachments, inboxItem.ID)
 		if err != nil {
-			return 0, err
+			act.mu.Unlock()
+			return SubmitResult{}, err
 		}
+
+		if m.testBeforeMarkDeliveredHook != nil {
+			if herr := m.testBeforeMarkDeliveredHook(sessionID, inboxItem.ID, subID); herr != nil {
+				act.mu.Unlock()
+				return SubmitResult{}, herr
+			}
+		}
+
+		if _, cerr := m.daemon.MarkInboxItemDelivered(inboxItem.ID, now); cerr != nil {
+			act.mu.Unlock()
+			return SubmitResult{}, cerr
+		}
+		act.mu.Unlock()
 
 		row := m.syncActorIndex(act)
 		meta := act.snapshotMeta()
 		if meta.Kind == store.KindWorker {
-			if brief := strings.TrimSpace(content); brief != "" {
+			if brief := strings.TrimSpace(opts.Content); brief != "" {
 				if agt, aerr := m.daemon.GetAgent(meta.ID); aerr == nil && agt.FoundingTaskID == "" {
 					ft := &store.Task{
 						ID:          "tsk_" + uuid.NewString(),
@@ -1134,21 +1296,91 @@ func (m *Manager) SubmitTyped(sessionID string, explicitKind store.SubmissionKin
 				}
 			}
 		}
-		act.broadcast(engine.Event{
-			Type:         engine.EventSubmission,
-			SessionID:    sessionID,
-			SubmissionID: subID,
-			Source:       source,
-			DeliveryMode: string(effectiveMode),
-			Text:         content,
-			Timestamp:    time.Now().UTC().Format(time.RFC3339Nano),
-		})
+		if inserted {
+			act.broadcast(engine.Event{
+				Type:         engine.EventSubmission,
+				SessionID:    sessionID,
+				SubmissionID: subID,
+				Source:       opts.Source,
+				DeliveryMode: string(effectiveMode),
+				Text:         opts.Content,
+				Timestamp:    now.Format(time.RFC3339Nano),
+			})
+		}
 
 		if effectiveMode == store.DeliveryFollowUp || effectiveMode == store.DeliveryReport {
 			act.wake()
 		}
-		return subID, nil
+		return SubmitResult{
+			SubmissionID:  subID,
+			InboxItemID:   inboxItem.ID,
+			EffectiveMode: effectiveMode,
+		}, nil
 	}
+}
+
+// ReconcilePendingInbox replays any queued daemon.db inbox items belonging to local Mode A
+// sessions into their session.db submissions table (deduped by unique inbox_item_id) and marks
+// them delivered. Called on Manager startup to recover cleanly from crashes mid-handoff.
+func (m *Manager) ReconcilePendingInbox() error {
+	rows, err := m.daemon.ListSessions(false)
+	if err != nil {
+		return err
+	}
+	for _, r := range rows {
+		items, lerr := m.daemon.ListAgentInbox(r.ID, "queued", 256)
+		if lerr != nil || len(items) == 0 {
+			continue
+		}
+		act, aerr := m.ensureActor(r.ID)
+		if aerr != nil {
+			continue
+		}
+		woke := false
+		now := m.now()
+		for _, item := range items {
+			act.mu.Lock()
+			if act.closing || act.isStopped() {
+				act.mu.Unlock()
+				break
+			}
+			dm := normalizeDeliveryMode(store.DeliveryMode(item.Mode))
+			if dm == store.DeliverySteer && !act.running {
+				dm = store.DeliveryFollowUp
+			}
+			subID, inserted, serr := act.store.EnqueueTypedSubmissionWithInboxID(
+				"root", "", dm, item.SenderID, item.Body, nil, item.ID,
+			)
+			act.mu.Unlock()
+			if serr != nil {
+				return serr
+			}
+			if _, merr := m.daemon.MarkInboxItemDelivered(item.ID, now); merr != nil {
+				return merr
+			}
+			if inserted {
+				m.syncActorIndex(act)
+				act.broadcast(engine.Event{
+					Type:         engine.EventSubmission,
+					SessionID:    r.ID,
+					SubmissionID: subID,
+					Source:       item.SenderID,
+					DeliveryMode: string(dm),
+					Text:         item.Body,
+					Timestamp:    now.Format(time.RFC3339Nano),
+				})
+				if dm == store.DeliveryFollowUp || dm == store.DeliveryReport {
+					woke = true
+				}
+			} else if act.store.HasPendingFollowUp() {
+				woke = true
+			}
+		}
+		if woke {
+			act.wake()
+		}
+	}
+	return nil
 }
 
 // PromoteSubmissionToSteer converts an already-queued message into a mid-turn steer when user clicks "Steer"!
@@ -2219,6 +2451,9 @@ func (m *Manager) ResolveRef(ref string) (store.ResolvedRef, error) {
 		if err != nil {
 			if errors.Is(err, spec.ErrNotFound) {
 				return store.ResolvedRef{}, fmt.Errorf("spec %q: %w", trimmed, store.ErrNotFound)
+			}
+			if errors.Is(err, spec.ErrAmbiguousHash) {
+				return store.ResolvedRef{}, fmt.Errorf("spec %q: %w", trimmed, store.ErrAmbiguousRef)
 			}
 			return store.ResolvedRef{}, err
 		}

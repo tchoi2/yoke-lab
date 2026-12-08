@@ -536,16 +536,18 @@ func stateSourceForOrigin(origin string) string {
 }
 
 const agentSelectCols = `
-	id, name, kind, spec_ref, charter, founding_task_id, active_session_id,
-	harness, origin, state, blocked, budget_usd, total_cost_usd, created_at, updated_at, retired_at`
+	id, name, kind, spec_ref, spec_pin, charter, founding_task_id, active_session_id,
+	harness, origin, state, blocked, blocked_kind, blocked_payload_json, blocked_at, idle_warm_until,
+	depth, budget_usd, allocated_child_budget_usd, total_cost_usd, created_at, updated_at, retired_at`
 
 func scanAgent(scanner interface{ Scan(...any) error }) (Agent, error) {
 	var a Agent
 	var stateStr string
 	var blocked int
 	err := scanner.Scan(
-		&a.ID, &a.Name, &a.Kind, &a.SpecRef, &a.Charter, &a.FoundingTaskID, &a.ActiveSessionID,
-		&a.Harness, &a.Origin, &stateStr, &blocked, &a.BudgetUSD, &a.TotalCostUSD, &a.CreatedAt, &a.UpdatedAt, &a.RetiredAt,
+		&a.ID, &a.Name, &a.Kind, &a.SpecRef, &a.SpecPin, &a.Charter, &a.FoundingTaskID, &a.ActiveSessionID,
+		&a.Harness, &a.Origin, &stateStr, &blocked, &a.BlockedKind, &a.BlockedPayloadJSON, &a.BlockedAt, &a.IdleWarmUntil,
+		&a.Depth, &a.BudgetUSD, &a.AllocatedChildBudgetUSD, &a.TotalCostUSD, &a.CreatedAt, &a.UpdatedAt, &a.RetiredAt,
 	)
 	if a.Origin == "" {
 		a.Origin = AgentOriginManaged
@@ -558,8 +560,9 @@ func scanAgent(scanner interface{ Scan(...any) error }) (Agent, error) {
 
 func (d *DaemonStore) ListAgents(f AgentFilter) ([]Agent, error) {
 	var args []any
-	q := `SELECT a.id, a.name, a.kind, a.spec_ref, a.charter, a.founding_task_id, a.active_session_id,
-	             a.harness, a.origin, a.state, a.blocked, a.budget_usd, a.total_cost_usd, a.created_at, a.updated_at, a.retired_at
+	q := `SELECT a.id, a.name, a.kind, a.spec_ref, a.spec_pin, a.charter, a.founding_task_id, a.active_session_id,
+	             a.harness, a.origin, a.state, a.blocked, a.blocked_kind, a.blocked_payload_json, a.blocked_at, a.idle_warm_until,
+	             a.depth, a.budget_usd, a.allocated_child_budget_usd, a.total_cost_usd, a.created_at, a.updated_at, a.retired_at
 	      FROM agents a`
 	var where []string
 	if f.Tag != "" {
@@ -762,8 +765,9 @@ func (d *DaemonStore) GetAgentTree(rootID string, maxDepth int) (*AgentTreeNode,
 			  AND instr(t.path, ',' || e.from_agent_id || ',') = 0
 		)
 		SELECT t.agent_id, t.parent_id, t.depth,
-		       a.id, a.name, a.kind, a.spec_ref, a.charter, a.founding_task_id, a.active_session_id,
-		       a.harness, a.origin, a.state, a.blocked, a.budget_usd, a.total_cost_usd, a.created_at, a.updated_at, a.retired_at
+		       a.id, a.name, a.kind, a.spec_ref, a.spec_pin, a.charter, a.founding_task_id, a.active_session_id,
+		       a.harness, a.origin, a.state, a.blocked, a.blocked_kind, a.blocked_payload_json, a.blocked_at, a.idle_warm_until,
+		       a.depth, a.budget_usd, a.allocated_child_budget_usd, a.total_cost_usd, a.created_at, a.updated_at, a.retired_at
 		FROM tree t
 		JOIN agents a ON a.id = t.agent_id
 		ORDER BY t.depth ASC, a.created_at ASC`,
@@ -791,8 +795,9 @@ func (d *DaemonStore) GetAgentTree(rootID string, maxDepth int) (*AgentTreeNode,
 		var blocked int
 		if err := rows.Scan(
 			&agentID, &parentID, &depth,
-			&a.ID, &a.Name, &a.Kind, &a.SpecRef, &a.Charter, &a.FoundingTaskID, &a.ActiveSessionID,
-			&a.Harness, &a.Origin, &stateStr, &blocked, &a.BudgetUSD, &a.TotalCostUSD, &a.CreatedAt, &a.UpdatedAt, &a.RetiredAt,
+			&a.ID, &a.Name, &a.Kind, &a.SpecRef, &a.SpecPin, &a.Charter, &a.FoundingTaskID, &a.ActiveSessionID,
+			&a.Harness, &a.Origin, &stateStr, &blocked, &a.BlockedKind, &a.BlockedPayloadJSON, &a.BlockedAt, &a.IdleWarmUntil,
+			&a.Depth, &a.BudgetUSD, &a.AllocatedChildBudgetUSD, &a.TotalCostUSD, &a.CreatedAt, &a.UpdatedAt, &a.RetiredAt,
 		); err != nil {
 			return nil, err
 		}

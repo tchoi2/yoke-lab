@@ -327,11 +327,13 @@ func (s *Server) handlePatchSessionConfig(w http.ResponseWriter, r *http.Request
 }
 
 type SubmitRequest struct {
-	Content      string             `json:"content"`
-	DeliveryMode store.DeliveryMode `json:"delivery_mode"`
-	Source       string             `json:"source,omitempty"`
-	Model        string             `json:"model,omitempty"`
-	Effort       string             `json:"effort,omitempty"`
+	Content        string             `json:"content"`
+	DeliveryMode   store.DeliveryMode `json:"delivery_mode"`
+	Source         string             `json:"source,omitempty"`
+	Model          string             `json:"model,omitempty"`
+	Effort         string             `json:"effort,omitempty"`
+	IdempotencyKey string             `json:"idempotency_key,omitempty"`
+	DedupeKey      string             `json:"dedupe_key,omitempty"`
 }
 
 func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
@@ -359,12 +361,24 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	if src == "" {
 		src = "api"
 	}
-	subID, err := s.mgr.Submit(id, req.DeliveryMode, src, req.Content, nil)
+	res, err := s.mgr.SubmitWithResult(id, sessionmanager.SubmitOptions{
+		Mode:           req.DeliveryMode,
+		Source:         src,
+		Content:        req.Content,
+		IdempotencyKey: req.IdempotencyKey,
+		DedupeKey:      req.DedupeKey,
+	})
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	writeJSON(w, http.StatusAccepted, map[string]any{"status": "accepted", "mode": string(req.DeliveryMode), "submission_id": subID})
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"status":         "accepted",
+		"mode":           string(req.DeliveryMode),
+		"effective_mode": string(res.EffectiveMode),
+		"submission_id":  res.SubmissionID,
+		"inbox_item_id":  res.InboxItemID,
+	})
 }
 
 func (s *Server) handleSteerSubmission(w http.ResponseWriter, r *http.Request) {
@@ -685,6 +699,8 @@ func writeSpecErr(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, spec.ErrNotFound), errors.Is(err, spec.ErrUnknownHarness):
 		writeErr(w, http.StatusNotFound, err)
+	case errors.Is(err, spec.ErrAmbiguousHash):
+		writeErr(w, http.StatusConflict, err)
 	case errors.Is(err, spec.ErrDirtySpecRemote),
 		errors.Is(err, spec.ErrOverrideRequiresIdle),
 		errors.Is(err, spec.ErrOverrideWeakensPolicy),
@@ -938,11 +954,15 @@ func (c *Client) PatchSessionConfig(ctx context.Context, id string, patch sessio
 }
 
 func (c *Client) Submit(ctx context.Context, id string, mode store.DeliveryMode, source, content string) error {
-	return c.doJSON(ctx, http.MethodPost, fmt.Sprintf("/v1/sessions/%s/submissions", url.PathEscape(id)), SubmitRequest{
+	return c.SubmitWithOptions(ctx, id, SubmitRequest{
 		Content:      content,
 		DeliveryMode: mode,
 		Source:       source,
-	}, nil)
+	})
+}
+
+func (c *Client) SubmitWithOptions(ctx context.Context, id string, req SubmitRequest) error {
+	return c.doJSON(ctx, http.MethodPost, fmt.Sprintf("/v1/sessions/%s/submissions", url.PathEscape(id)), req, nil)
 }
 
 func (c *Client) PromoteSteer(ctx context.Context, id string, subID int64) error {

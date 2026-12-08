@@ -597,7 +597,7 @@ func (a *Adapter) StartOrWake(ctx context.Context, req adapter.StartOrWakeReq) (
 	}
 
 	// Acquire single-writer lease BEFORE spawning/attaching (D6.2).
-	lease, err := a.cfg.Store.AcquireSessionLease(sessionKey, holderID, "headless", a.cfg.LeaseTTL, a.now())
+	lease, err := a.cfg.Store.AcquireSessionLeaseWithRole(sessionKey, holderID, "headless", req.Role, a.cfg.LeaseTTL, a.now())
 	if err != nil {
 		return adapter.StartOrWakeResp{}, err
 	}
@@ -681,7 +681,7 @@ func (a *Adapter) StartOrWake(ctx context.Context, req adapter.StartOrWakeReq) (
 
 	// Re-key single-writer lease to authoritative server session ID if caller didn't pin SessionKey.
 	if req.SessionKey == "" && nativeSID != "" && nativeSID != sessionKey {
-		newLease, lerr := a.cfg.Store.AcquireSessionLease(nativeSID, holderID, "headless", a.cfg.LeaseTTL, a.now())
+		newLease, lerr := a.cfg.Store.AcquireSessionLeaseWithRole(nativeSID, holderID, "headless", req.Role, a.cfg.LeaseTTL, a.now())
 		if lerr != nil {
 			cleanupOnErr()
 			return adapter.StartOrWakeResp{}, lerr

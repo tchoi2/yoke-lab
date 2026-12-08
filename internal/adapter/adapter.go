@@ -80,6 +80,7 @@ type StartOrWakeReq struct {
 	WakeMode        WakeMode      `json:"wake_mode,omitempty"`
 	Policy          PolicyProfile `json:"policy"`
 	HolderID        string        `json:"holder_id,omitempty"`
+	Role            string        `json:"role,omitempty"`
 }
 
 // StartOrWakeResp describes the live worker acquired by StartOrWake.
@@ -118,6 +119,7 @@ type DeliverReq struct {
 	Mode           DeliveryMode    `json:"mode"`
 	Urgency        DeliveryUrgency `json:"urgency"`
 	Body           string          `json:"body"`
+	InboxItemID    int64           `json:"inbox_item_id,omitempty"`
 	IdempotencyKey string          `json:"idempotency_key,omitempty"`
 	DedupeKey      string          `json:"dedupe_key,omitempty"`
 }

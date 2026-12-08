@@ -1,0 +1,711 @@
+package orchestrator
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/tchoi2/tawl/internal/adapter"
+	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/tawl/internal/tracker"
+)
+
+const tsLayout = "2006-01-02T15:04:05.000000000Z"
+
+// OutboxDispatcher executes committed outbox side effects idempotently after commit.
+type OutboxDispatcher interface {
+	Dispatch(ctx context.Context, item store.OutboxItem) error
+}
+
+// ParentReportPayload is the JSON body persisted in outbox rows with kind="parent_report".
+type ParentReportPayload struct {
+	ParentID string `json:"parent_id"`
+	AgentID  string `json:"agent_id"`
+	TaskID   string `json:"task_id,omitempty"`
+	Outcome  string `json:"outcome"`
+	Report   string `json:"report"`
+}
+
+// Config configures the singleton level-triggered fleet orchestrator.
+type Config struct {
+	Store                   store.Store
+	Driver                  PlacementDriver
+	Tracker                 tracker.TrackerLink
+	OutboxDispatcher        OutboxDispatcher
+	Leader                  LeaderConfig
+	WakeQueue               WakeQueueConfig
+	TickInterval            time.Duration
+	OwnerIdleWarmGrace      time.Duration
+	WorkerIdleWarmGrace     time.Duration
+	RescheduleBaseDelay     time.Duration
+	MaxRescheduleAttempts   int
+	OutboxBaseBackoff       time.Duration
+	OutboxMaxBackoff        time.Duration
+	LeaseTTL                time.Duration
+	ParentReportBatchWindow time.Duration
+	ParentReportBatchQuorum int
+	ReportCapBytes          int
+	PolicyForAgent          func(agent store.Agent) adapter.PolicyProfile
+	OnBlockedNotice         func(ctx context.Context, payload json.RawMessage) error
+	EventSink               adapter.EventSink
+	Now                     func() time.Time
+}
+
+type awakeHandle struct {
+	harness         string
+	nativeSessionID string
+}
+
+// Orchestrator is the compact, singleton, level-triggered DB-backed fleet reconciler.
+type Orchestrator struct {
+	cfg        Config
+	leader     *LeaderElector
+	wakeQueue  *WakeQueue
+	dispatcher OutboxDispatcher
+
+	notifyCh       chan struct{}
+	outboxNotifyCh chan struct{}
+	ticks          atomic.Int64
+
+	mu                 sync.Mutex
+	inFlight           map[string]struct{}
+	awake              map[string]awakeHandle
+	rescheduleAttempts map[string]int
+
+	ctx      context.Context
+	cancel   context.CancelFunc
+	wg       sync.WaitGroup
+	stopOnce sync.Once
+}
+
+func defaultDur(v, def time.Duration) time.Duration {
+	if v <= 0 {
+		return def
+	}
+	return v
+}
+
+// New constructs an Orchestrator with sensible production defaults.
+func New(cfg Config) (*Orchestrator, error) {
+	if cfg.Store == nil {
+		return nil, fmt.Errorf("orchestrator: store is required")
+	}
+	if cfg.Driver == nil {
+		return nil, fmt.Errorf("orchestrator: placement driver is required")
+	}
+	if cfg.Tracker == nil {
+		cfg.Tracker = tracker.Noop{}
+	}
+	if cfg.Now == nil {
+		cfg.Now = func() time.Time { return time.Now().UTC() }
+	}
+	if cfg.TickInterval = defaultDur(cfg.TickInterval, time.Second); cfg.OwnerIdleWarmGrace <= 0 {
+		cfg.OwnerIdleWarmGrace = 10 * time.Minute
+	}
+	cfg.WorkerIdleWarmGrace = defaultDur(cfg.WorkerIdleWarmGrace, 2*time.Minute)
+	cfg.RescheduleBaseDelay = defaultDur(cfg.RescheduleBaseDelay, 2*time.Second)
+	cfg.OutboxBaseBackoff = defaultDur(cfg.OutboxBaseBackoff, time.Second)
+	cfg.OutboxMaxBackoff = defaultDur(cfg.OutboxMaxBackoff, 60*time.Second)
+	cfg.LeaseTTL = defaultDur(cfg.LeaseTTL, 30*time.Second)
+	cfg.ParentReportBatchWindow = defaultDur(cfg.ParentReportBatchWindow, 5*time.Second)
+	if cfg.MaxRescheduleAttempts <= 0 {
+		cfg.MaxRescheduleAttempts = 3
+	}
+	if cfg.ParentReportBatchQuorum <= 0 {
+		cfg.ParentReportBatchQuorum = 3
+	}
+	if cfg.ReportCapBytes <= 0 {
+		cfg.ReportCapBytes = adapter.DefaultReportCapBytes
+	}
+
+	wqCfg := cfg.WakeQueue
+	if wqCfg.Now == nil {
+		wqCfg.Now = cfg.Now
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	o := &Orchestrator{
+		cfg:                cfg,
+		wakeQueue:          NewWakeQueue(wqCfg),
+		notifyCh:           make(chan struct{}, 1),
+		outboxNotifyCh:     make(chan struct{}, 1),
+		inFlight:           make(map[string]struct{}),
+		awake:              make(map[string]awakeHandle),
+		rescheduleAttempts: make(map[string]int),
+		ctx:                ctx,
+		cancel:             cancel,
+	}
+
+	leaderCfg := cfg.Leader
+	if leaderCfg.Now == nil {
+		leaderCfg.Now = cfg.Now
+	}
+	userOnAcquire := cfg.Leader.OnAcquire
+	leaderCfg.OnAcquire = func(fence store.LeaderFence, activeByRole map[string]int) {
+		o.wakeQueue.SeedActiveCounts(activeByRole)
+		o.Notify()
+		o.notifyOutbox()
+		if userOnAcquire != nil {
+			userOnAcquire(fence, activeByRole)
+		}
+	}
+	o.leader = NewLeaderElector(cfg.Store, leaderCfg)
+	o.dispatcher = cfg.OutboxDispatcher
+	if o.dispatcher == nil {
+		o.dispatcher = &defaultOutboxDispatcher{orch: o}
+	}
+	return o, nil
+}
+
+// Start launches leadership election, reconciler loop, and outbox worker goroutines.
+func (o *Orchestrator) Start(parent context.Context) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	o.mu.Lock()
+	o.ctx, o.cancel = context.WithCancel(parent)
+	ctx := o.ctx
+	o.mu.Unlock()
+
+	o.wg.Add(3)
+	go func() { defer o.wg.Done(); o.leader.Run(ctx) }()
+	go func() { defer o.wg.Done(); o.runLoop(ctx, o.notifyCh, func() { _ = o.ReconcileOnce(ctx) }) }()
+	go func() {
+		defer o.wg.Done()
+		o.runLoop(ctx, o.outboxNotifyCh, func() { _, _ = o.ProcessOutboxOnce(ctx) })
+	}()
+}
+
+func (o *Orchestrator) runLoop(ctx context.Context, ch <-chan struct{}, step func()) {
+	ticker := time.NewTicker(o.cfg.TickInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ch:
+			step()
+		case <-ticker.C:
+			step()
+		}
+	}
+}
+
+// Stop cancels background loops, waits for in-flight turns to exit, and releases leadership.
+func (o *Orchestrator) Stop() {
+	o.stopOnce.Do(func() {
+		o.mu.Lock()
+		cancel := o.cancel
+		o.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		o.wg.Wait()
+		_ = o.leader.Release()
+	})
+}
+
+func (o *Orchestrator) Notify() {
+	select {
+	case o.notifyCh <- struct{}{}:
+	default:
+	}
+}
+func (o *Orchestrator) notifyOutbox() {
+	select {
+	case o.outboxNotifyCh <- struct{}{}:
+	default:
+	}
+}
+
+func (o *Orchestrator) IsLeader() bool         { return o.leader.IsLeader() }
+func (o *Orchestrator) Leader() *LeaderElector { return o.leader }
+func (o *Orchestrator) WakeQueue() *WakeQueue  { return o.wakeQueue }
+func (o *Orchestrator) ReconcileTicks() int64  { return o.ticks.Load() }
+func (o *Orchestrator) now() time.Time         { return o.cfg.Now().UTC() }
+
+func (o *Orchestrator) checkLeaseLost(err error) bool {
+	if errors.Is(err, store.ErrLeaseLost) {
+		o.leader.MarkLost()
+		return true
+	}
+	return false
+}
+
+// ReconcileOnce performs one level-triggered reconciliation pass strictly while holding leadership.
+func (o *Orchestrator) ReconcileOnce(ctx context.Context) error {
+	fence, ok := o.leader.Fence()
+	if !ok {
+		return nil
+	}
+	o.ticks.Add(1)
+	now := o.now()
+	nowStr := now.Format(tsLayout)
+
+	timers, err := o.cfg.Store.ClaimDueTimers(fence, 64, now)
+	if err != nil {
+		o.checkLeaseLost(err)
+		return err
+	}
+
+	wakeSet := make(map[string]bool)
+	sleepSet := make(map[string]bool)
+	for _, tm := range timers {
+		switch tm.Kind {
+		case "wake", "batch_flush":
+			wakeSet[tm.AgentID] = true
+		case "idle_sleep":
+			sleepSet[tm.AgentID] = true
+		case "blocked_timeout":
+			if err := o.handleBlockedTimeout(fence, tm, now); o.checkLeaseLost(err) {
+				return err
+			}
+		}
+	}
+
+	if dueAgents, derr := o.cfg.Store.ListAgentsWithDueWork(now); derr == nil {
+		for _, id := range dueAgents {
+			agt, gerr := o.cfg.Store.GetAgent(id)
+			if gerr != nil || agt.State == store.AgentStateRetired {
+				continue
+			}
+			if agt.State == store.AgentStateIdleWarm && agt.IdleWarmUntil != "" && agt.IdleWarmUntil <= nowStr {
+				sleepSet[id] = true
+			}
+			if agt.State != store.AgentStateActive && agt.State != store.AgentStateRescheduling && o.hasEligibleImmediate(id, nowStr) {
+				wakeSet[id] = true
+			}
+		}
+	}
+
+	// 1. Reconcile IdleWarm -> Sleeping first (frees FDs/RAM before new wakes).
+	for id := range sleepSet {
+		if wakeSet[id] || o.isInFlight(id) {
+			continue
+		}
+		if err := o.sleepIdleAgent(ctx, fence, id, now); o.checkLeaseLost(err) {
+			return err
+		}
+	}
+
+	// 2. Load wake candidates and sort by RoleTier DESC (interactive > owner > worker).
+	candidates := make([]store.Agent, 0, len(wakeSet))
+	for id := range wakeSet {
+		if o.isInFlight(id) {
+			continue
+		}
+		agt, gerr := o.cfg.Store.GetAgent(id)
+		if gerr != nil || agt.State == store.AgentStateRetired || agt.State == store.AgentStateActive {
+			continue
+		}
+		if cnt, cerr := o.cfg.Store.CountQueuedInbox(id); cerr != nil || cnt == 0 {
+			continue
+		}
+		candidates = append(candidates, agt)
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		ti, tj := TierForRole(candidates[i].Kind), TierForRole(candidates[j].Kind)
+		if ti != tj {
+			return ti > tj
+		}
+		return candidates[i].ID < candidates[j].ID
+	})
+
+	// 3. Admit wake candidates through WakeQueue and spawn bounded turn goroutines.
+	for _, agt := range candidates {
+		admitted, retryAfter := o.wakeQueue.TryAcquire(agt.Kind, !o.isAwake(agt.ID))
+		if !admitted {
+			_ = o.cfg.Store.ScheduleWakeTimer(fence, agt.ID, "wake", "throttle:"+agt.ID, "{}", now.Add(retryAfter), now)
+			continue
+		}
+		if !o.markInFlight(agt.ID) {
+			o.wakeQueue.Release(agt.Kind)
+			continue
+		}
+		o.wg.Add(1)
+		go func(agent store.Agent) {
+			defer o.wg.Done()
+			o.executeTurn(fence, agent)
+		}(agt)
+	}
+	return nil
+}
+
+func (o *Orchestrator) hasEligibleImmediate(agentID, nowStr string) bool {
+	items, err := o.cfg.Store.ListAgentInbox(agentID, "queued", 16)
+	if err != nil {
+		return false
+	}
+	for _, it := range items {
+		if it.Urgency == "immediate" && (it.AvailableAt == "" || it.AvailableAt <= nowStr) {
+			return true
+		}
+	}
+	return false
+}
+
+func (o *Orchestrator) handleBlockedTimeout(fence store.LeaderFence, tm store.WakeTimer, now time.Time) error {
+	payload, _ := json.Marshal(map[string]any{"kind": "blocked_timeout", "agent_id": tm.AgentID, "timer_id": tm.ID})
+	err := o.cfg.Store.TransitionAgentState(fence, tm.AgentID, store.AgentStateIdleWarm, "", []store.OutboxItem{{
+		Kind:        "blocked_notice",
+		DedupeKey:   fmt.Sprintf("blocked_timeout:%s:%d", tm.AgentID, tm.ID),
+		PayloadJSON: string(payload),
+	}}, now)
+	if err == nil {
+		o.notifyOutbox()
+	}
+	return err
+}
+
+func (o *Orchestrator) sleepIdleAgent(ctx context.Context, fence store.LeaderFence, agentID string, now time.Time) error {
+	agt, err := o.cfg.Store.GetAgent(agentID)
+	if err != nil || agt.State != store.AgentStateIdleWarm {
+		return nil
+	}
+	if openApp, err := o.cfg.Store.HasOpenApprovals(agentID, now); err != nil || openApp {
+		return nil
+	}
+	if cnt, cerr := o.cfg.Store.CountQueuedInbox(agentID); cerr != nil || cnt > 0 {
+		return nil
+	}
+	if adp, aerr := o.cfg.Driver.AdapterFor(agt.Harness); aerr == nil {
+		if serr := adp.Sleep(ctx, agentID); serr != nil && !errors.Is(serr, adapter.ErrNotAwake) {
+			return serr
+		}
+	}
+	o.mu.Lock()
+	delete(o.awake, agentID)
+	o.mu.Unlock()
+	o.cfg.Driver.TrackActive(agentID, false)
+	return o.cfg.Store.TransitionAgentState(fence, agentID, store.AgentStateSleeping, "", nil, now)
+}
+
+func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.Agent) {
+	defer func() {
+		o.clearInFlight(agent.ID)
+		o.wakeQueue.Release(agent.Kind)
+		o.Notify()
+	}()
+
+	o.mu.Lock()
+	ctx := o.ctx
+	prevHandle := o.awake[agent.ID]
+	o.mu.Unlock()
+
+	curFence := func() store.LeaderFence {
+		if f, ok := o.leader.Fence(); ok {
+			return f
+		}
+		return initialFence
+	}
+
+	adp, err := o.cfg.Driver.AdapterFor(agent.Harness)
+	if err != nil {
+		o.handlePreTurnFailure(curFence(), agent, err)
+		return
+	}
+	workDir, err := o.cfg.Driver.ResolveWorkDir(agent)
+	if err != nil {
+		o.handlePreTurnFailure(curFence(), agent, err)
+		return
+	}
+	pol := adapter.PolicyProfile{PermissionMode: "bypassPermissions", ReportCapBytes: o.cfg.ReportCapBytes}
+	if o.cfg.PolicyForAgent != nil {
+		pol = o.cfg.PolicyForAgent(agent)
+		if pol.ReportCapBytes <= 0 {
+			pol.ReportCapBytes = o.cfg.ReportCapBytes
+		}
+	}
+
+	sessionID := agent.ActiveSessionID
+	if sessionID == "" {
+		sessionID = agent.ID
+	}
+	wakeResp, err := adp.StartOrWake(ctx, adapter.StartOrWakeReq{
+		AgentID: agent.ID, SessionID: sessionID, NativeSessionID: prevHandle.nativeSessionID,
+		Title: agent.Name, WorkDir: workDir, WakeMode: adapter.WakeModeAuto, Policy: pol, Role: agent.Kind,
+	})
+	if err != nil {
+		if ctx.Err() == nil {
+			o.handlePreTurnFailure(curFence(), agent, err)
+		}
+		return
+	}
+
+	if wakeResp.LeaseToken == 0 {
+		lk, lh := "turn:"+agent.ID, o.leader.HolderID()+":"+uuid.NewString()
+		if tl, lerr := o.cfg.Store.AcquireSessionLeaseWithRole(lk, lh, "headless", agent.Kind, o.cfg.LeaseTTL, o.now()); lerr == nil {
+			defer func() { _ = o.cfg.Store.ReleaseSessionLease(lk, lh, tl.FenceToken) }()
+		}
+	}
+
+	o.mu.Lock()
+	o.awake[agent.ID] = awakeHandle{harness: agent.Harness, nativeSessionID: wakeResp.NativeSessionID}
+	o.mu.Unlock()
+	o.cfg.Driver.TrackActive(agent.ID, true)
+
+	now := o.now()
+	if err := o.cfg.Store.TransitionAgentState(curFence(), agent.ID, store.AgentStateActive, "", nil, now); err != nil {
+		o.checkLeaseLost(err)
+		return
+	}
+	items, err := o.cfg.Store.DrainAgentInbox(curFence(), agent.ID, now)
+	if err != nil {
+		o.checkLeaseLost(err)
+		return
+	}
+	if len(items) == 0 {
+		_ = o.cfg.Store.TransitionAgentState(curFence(), agent.ID, store.AgentStateIdleWarm, now.Add(o.idleGraceFor(agent.Kind)).Format(tsLayout), nil, now)
+		return
+	}
+
+	batch := make([]adapter.InboxMessage, 0, len(items))
+	var promptParts []string
+	for _, it := range items {
+		batch = append(batch, adapter.InboxMessage{
+			ID: fmt.Sprintf("%d", it.ID), SenderID: it.SenderID,
+			Mode: adapter.DeliveryMode(it.Mode), Urgency: adapter.DeliveryUrgency(it.Urgency),
+			Body: it.Body, IdempotencyKey: it.IdempotencyKey, DedupeKey: it.DedupeKey,
+		})
+		if b := strings.TrimSpace(it.Body); b != "" {
+			promptParts = append(promptParts, b)
+		}
+	}
+	taskID := "tsk_" + uuid.NewString()
+
+	// Execute opaque turn; once started, failures NEVER auto-replay.
+	outcome, runErr := adp.RunTask(ctx, adapter.RunTaskReq{
+		AgentID: agent.ID, TaskID: taskID, SessionID: sessionID, InboxBatch: batch,
+	}, o.cfg.EventSink)
+	if ctx.Err() != nil && errors.Is(runErr, context.Canceled) {
+		return
+	}
+
+	finishNow := o.now()
+	failed := runErr != nil || (outcome.Status != "" && outcome.Status != adapter.TaskCompleted)
+	taskStatus, outcomeLabel, rawReport := store.TaskStatusCompleted, "completed", outcome.Report
+	if failed {
+		taskStatus, outcomeLabel = store.TaskStatusFailed, "failed"
+		if outcome.Status != "" && outcome.Status != adapter.TaskCompleted {
+			outcomeLabel = string(outcome.Status)
+		}
+		if rawReport == "" {
+			rawReport = firstNonEmpty(errString(runErr), outcome.Error, "turn failed")
+		}
+	} else {
+		o.resetReschedule(agent.ID)
+	}
+
+	cappedReport, _ := adapter.CapReport(rawReport, o.cfg.ReportCapBytes)
+	outboxItems := o.buildTurnOutbox(agent, taskID, sessionID, outcomeLabel, cappedReport, failed)
+	err = o.cfg.Store.CommitTurnOutcome(curFence(), store.CommitTurnOutcomeReq{
+		AgentID: agent.ID, State: store.AgentStateIdleWarm,
+		IdleWarmUntil: finishNow.Add(o.idleGraceFor(agent.Kind)), DeltaCostUSD: outcome.UsageDelta.CostUSD,
+		ScheduleIdleSleep: true,
+		Task: &store.Task{
+			ID: taskID, AgentID: agent.ID, SessionID: sessionID,
+			Prompt: strings.Join(promptParts, "\n\n"), Status: taskStatus,
+			Outcome: outcomeLabel, Report: cappedReport, CompletedAt: finishNow.Format(tsLayout),
+		},
+		OutboxItems: outboxItems,
+	}, finishNow)
+	if o.checkLeaseLost(err) || err != nil {
+		return
+	}
+	if len(outboxItems) > 0 {
+		o.notifyOutbox()
+	}
+}
+
+func (o *Orchestrator) handlePreTurnFailure(fence store.LeaderFence, agent store.Agent, launchErr error) {
+	now := o.now()
+	o.mu.Lock()
+	o.rescheduleAttempts[agent.ID]++
+	attempt := o.rescheduleAttempts[agent.ID]
+	o.mu.Unlock()
+
+	if attempt <= o.cfg.MaxRescheduleAttempts {
+		delay := o.cfg.RescheduleBaseDelay * time.Duration(1<<min(attempt-1, 6))
+		if err := o.cfg.Store.TransitionAgentState(fence, agent.ID, store.AgentStateRescheduling, "", nil, now); err != nil {
+			o.checkLeaseLost(err)
+			return
+		}
+		if err := o.cfg.Store.ScheduleWakeTimer(fence, agent.ID, "wake", "reschedule:"+agent.ID, "{}", now.Add(delay), now); err != nil {
+			o.checkLeaseLost(err)
+		}
+		return
+	}
+
+	o.resetReschedule(agent.ID)
+	capped, _ := adapter.CapReport("launch failed after retries: "+launchErr.Error(), o.cfg.ReportCapBytes)
+	outboxItems := o.buildTurnOutbox(agent, "launch_"+uuid.NewString(), agent.ActiveSessionID, "failed", capped, true)
+	if err := o.cfg.Store.TransitionAgentState(fence, agent.ID, store.AgentStateSleeping, "", outboxItems, now); err != nil {
+		o.checkLeaseLost(err)
+		return
+	}
+	o.notifyOutbox()
+}
+
+func (o *Orchestrator) buildTurnOutbox(agent store.Agent, taskID, sessionID, outcomeLabel, cappedReport string, failed bool) []store.OutboxItem {
+	var items []store.OutboxItem
+	if parentID, err := o.cfg.Store.GetAgentParentID(agent.ID); err == nil && parentID != "" {
+		payload, _ := json.Marshal(ParentReportPayload{
+			ParentID: parentID, AgentID: agent.ID, TaskID: taskID, Outcome: outcomeLabel, Report: cappedReport,
+		})
+		items = append(items, store.OutboxItem{
+			Kind: "parent_report", DedupeKey: "report:" + agent.ID + ":" + taskID, PayloadJSON: string(payload),
+		})
+	}
+	if failed {
+		payload, _ := json.Marshal(map[string]any{
+			"kind": "turn_failed", "agent_id": agent.ID, "task_id": taskID, "outcome": outcomeLabel, "report": cappedReport,
+		})
+		items = append(items, store.OutboxItem{
+			Kind: "blocked_notice", DedupeKey: "failed:" + agent.ID + ":" + taskID, PayloadJSON: string(payload),
+		})
+	}
+	if o.cfg.Tracker != nil && o.cfg.Tracker.Name() != "none" {
+		evPayload, _ := json.Marshal(tracker.DomainEvent{
+			Type: "task." + outcomeLabel, AgentID: agent.ID, TaskID: taskID,
+			SessionID: sessionID, Outcome: outcomeLabel, Report: cappedReport,
+		})
+		items = append(items, store.OutboxItem{
+			Kind: "tracker_event", DedupeKey: "tracker:" + agent.ID + ":" + taskID, PayloadJSON: string(evPayload),
+		})
+	}
+	return items
+}
+
+// ProcessOutboxOnce dispatches pending outbox rows with exponential backoff under the leader fence.
+func (o *Orchestrator) ProcessOutboxOnce(ctx context.Context) (int, error) {
+	fence, ok := o.leader.Fence()
+	if !ok {
+		return 0, nil
+	}
+	pending, err := o.cfg.Store.ClaimPendingOutbox(fence, 32, o.now())
+	if err != nil {
+		o.checkLeaseLost(err)
+		return 0, err
+	}
+
+	sent := 0
+	for _, it := range pending {
+		derr := o.dispatcher.Dispatch(ctx, it)
+		curFence, stillLeader := o.leader.Fence()
+		if !stillLeader {
+			return sent, store.ErrLeaseLost
+		}
+		stepNow := o.now()
+		if derr == nil {
+			if merr := o.cfg.Store.MarkOutboxSent(curFence, it.ID, stepNow); merr != nil {
+				o.checkLeaseLost(merr)
+				return sent, merr
+			}
+			sent++
+			continue
+		}
+		backoff := min(o.cfg.OutboxMaxBackoff, o.cfg.OutboxBaseBackoff*time.Duration(1<<min(it.Attempts, 10)))
+		if rerr := o.cfg.Store.RescheduleOutboxRetry(curFence, it.ID, stepNow.Add(backoff), derr.Error(), stepNow); rerr != nil {
+			o.checkLeaseLost(rerr)
+			return sent, rerr
+		}
+	}
+	return sent, nil
+}
+
+func errString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func (o *Orchestrator) idleGraceFor(role string) time.Duration {
+	if TierForRole(role) >= TierOwner {
+		return o.cfg.OwnerIdleWarmGrace
+	}
+	return o.cfg.WorkerIdleWarmGrace
+}
+
+func (o *Orchestrator) isInFlight(id string) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	_, ok := o.inFlight[id]
+	return ok
+}
+func (o *Orchestrator) clearInFlight(id string) { o.mu.Lock(); delete(o.inFlight, id); o.mu.Unlock() }
+func (o *Orchestrator) isAwake(id string) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	_, ok := o.awake[id]
+	return ok
+}
+func (o *Orchestrator) resetReschedule(id string) {
+	o.mu.Lock()
+	delete(o.rescheduleAttempts, id)
+	o.mu.Unlock()
+}
+func (o *Orchestrator) markInFlight(id string) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if _, exists := o.inFlight[id]; exists {
+		return false
+	}
+	o.inFlight[id] = struct{}{}
+	return true
+}
+
+type defaultOutboxDispatcher struct{ orch *Orchestrator }
+
+func (d *defaultOutboxDispatcher) Dispatch(ctx context.Context, item store.OutboxItem) error {
+	switch item.Kind {
+	case "parent_report":
+		var p ParentReportPayload
+		if err := json.Unmarshal([]byte(item.PayloadJSON), &p); err != nil {
+			return fmt.Errorf("decode parent_report: %w", err)
+		}
+		capped, _ := adapter.CapReport(p.Report, d.orch.cfg.ReportCapBytes)
+		body, _ := adapter.CapReport(fmt.Sprintf("[WORKER %s: %s] %s", strings.ToUpper(p.Outcome), p.AgentID, capped), d.orch.cfg.ReportCapBytes)
+		if _, err := d.orch.cfg.Store.EnqueueInboxAndScheduleWake(store.EnqueueInboxReq{
+			AgentID: p.ParentID, SenderID: p.AgentID, Mode: "report", Urgency: "batch",
+			IdempotencyKey: item.DedupeKey, Body: body,
+			BatchWindow: d.orch.cfg.ParentReportBatchWindow, BatchQuorum: d.orch.cfg.ParentReportBatchQuorum,
+		}, d.orch.now()); err != nil {
+			return err
+		}
+		d.orch.Notify()
+		return nil
+
+	case "tracker_event":
+		var ev tracker.DomainEvent
+		if err := json.Unmarshal([]byte(item.PayloadJSON), &ev); err != nil {
+			return fmt.Errorf("decode tracker_event: %w", err)
+		}
+		return d.orch.cfg.Tracker.OnEvent(ctx, ev)
+
+	case "blocked_notice":
+		if d.orch.cfg.OnBlockedNotice != nil {
+			return d.orch.cfg.OnBlockedNotice(ctx, json.RawMessage(item.PayloadJSON))
+		}
+		return nil
+
+	default:
+		return fmt.Errorf("unknown outbox kind %q", item.Kind)
+	}
+}

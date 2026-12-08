@@ -3,21 +3,25 @@ package store
 import "errors"
 
 var (
-	ErrNotFound       = errors.New("not found")
-	ErrAmbiguousRef   = errors.New("ambiguous reference")
-	ErrConflict       = errors.New("conflict")
-	ErrManagedAgent   = errors.New("managed agent cannot be mutated via external agent patch")
-	ErrActiveChildren = errors.New("agent has active children")
+	ErrNotFound          = errors.New("not found")
+	ErrAmbiguousRef      = errors.New("ambiguous reference")
+	ErrAmbiguousSpecHash = errors.New("ambiguous spec hash prefix")
+	ErrConflict          = errors.New("conflict")
+	ErrManagedAgent      = errors.New("managed agent cannot be mutated via external agent patch")
+	ErrActiveChildren    = errors.New("agent has active children")
 )
 
 type AgentState string
 
 const (
-	AgentStateIdle    AgentState = "idle"
-	AgentStateActive  AgentState = "active"
-	AgentStatePaused  AgentState = "paused"
-	AgentStateUnknown AgentState = "unknown"
-	AgentStateRetired AgentState = "retired"
+	AgentStateIdle         AgentState = "idle"
+	AgentStateActive       AgentState = "active"
+	AgentStateIdleWarm     AgentState = "idle_warm"
+	AgentStateSleeping     AgentState = "sleeping"
+	AgentStateRescheduling AgentState = "rescheduling"
+	AgentStatePaused       AgentState = "paused"
+	AgentStateUnknown      AgentState = "unknown"
+	AgentStateRetired      AgentState = "retired"
 )
 
 const (
@@ -60,23 +64,30 @@ const (
 )
 
 type Agent struct {
-	ID              string     `json:"id"`
-	Name            string     `json:"name"`
-	Kind            string     `json:"kind"`
-	SpecRef         string     `json:"spec_ref,omitempty"`
-	Charter         string     `json:"charter,omitempty"`
-	FoundingTaskID  string     `json:"founding_task_id,omitempty"`
-	ActiveSessionID string     `json:"active_session_id,omitempty"`
-	Harness         string     `json:"harness"`
-	Origin          string     `json:"origin"`
-	StateSource     string     `json:"state_source"`
-	State           AgentState `json:"state"`
-	Blocked         bool       `json:"blocked"`
-	BudgetUSD       float64    `json:"budget_usd,omitempty"`
-	TotalCostUSD    float64    `json:"total_cost_usd"`
-	CreatedAt       string     `json:"created_at"`
-	UpdatedAt       string     `json:"updated_at"`
-	RetiredAt       string     `json:"retired_at,omitempty"`
+	ID                      string     `json:"id"`
+	Name                    string     `json:"name"`
+	Kind                    string     `json:"kind"`
+	SpecRef                 string     `json:"spec_ref,omitempty"`
+	SpecPin                 string     `json:"spec_pin,omitempty"`
+	Charter                 string     `json:"charter,omitempty"`
+	FoundingTaskID          string     `json:"founding_task_id,omitempty"`
+	ActiveSessionID         string     `json:"active_session_id,omitempty"`
+	Harness                 string     `json:"harness"`
+	Origin                  string     `json:"origin"`
+	StateSource             string     `json:"state_source"`
+	State                   AgentState `json:"state"`
+	Blocked                 bool       `json:"blocked"`
+	BlockedKind             string     `json:"blocked_kind,omitempty"`
+	BlockedPayloadJSON      string     `json:"blocked_payload_json,omitempty"`
+	BlockedAt               string     `json:"blocked_at,omitempty"`
+	IdleWarmUntil           string     `json:"idle_warm_until,omitempty"`
+	Depth                   int        `json:"depth,omitempty"`
+	BudgetUSD               float64    `json:"budget_usd,omitempty"`
+	AllocatedChildBudgetUSD float64    `json:"allocated_child_budget_usd,omitempty"`
+	TotalCostUSD            float64    `json:"total_cost_usd"`
+	CreatedAt               string     `json:"created_at"`
+	UpdatedAt               string     `json:"updated_at"`
+	RetiredAt               string     `json:"retired_at,omitempty"`
 }
 
 type AgentFilter struct {
@@ -200,6 +211,7 @@ type InboxItem struct {
 	DedupeKey      string `json:"dedupe_key,omitempty"`
 	Body           string `json:"body"`
 	State          string `json:"state"`
+	AvailableAt    string `json:"available_at,omitempty"`
 	CreatedAt      string `json:"created_at"`
 	DeliveredAt    string `json:"delivered_at,omitempty"`
 }
