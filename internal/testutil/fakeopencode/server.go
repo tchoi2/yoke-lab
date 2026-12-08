@@ -65,8 +65,9 @@ type SessionState struct {
 	Location      *LocationRef     `json:"location,omitempty"`
 	Model         *ModelRef        `json:"model,omitempty"`
 	Permissions   []PermissionRule `json:"permissions,omitempty"`
-	Memory        string           `json:"memory,omitempty"`
-	TurnCount     int              `json:"turn_count"`
+	Memory         string           `json:"memory,omitempty"`
+	CompactedFacts []string         `json:"compacted_facts,omitempty"`
+	TurnCount      int              `json:"turn_count"`
 	TotalCostUSD  float64          `json:"total_cost_usd"`
 	Messages      []string         `json:"messages,omitempty"`
 	DeniedTools   []string         `json:"denied_tools,omitempty"`
@@ -896,8 +897,154 @@ func (s *Server) runTurn(sid string, turn *activeTurn, prompt, providerID, model
 			report = "Recalled: " + mem
 		}
 
-	case strings.HasPrefix(prompt, "BIG_REPORT"):
+	case strings.HasPrefix(prompt, "BIG_REPORT") || strings.HasPrefix(prompt, "OVERSIZED_REPORT"):
 		report = "HEAD_MARKER:" + strings.Repeat("A", 9800) + ":TAIL_MARKER"
+
+	case strings.HasPrefix(prompt, "COMPACT_SEED:"):
+		fact := strings.TrimSpace(strings.TrimPrefix(prompt, "COMPACT_SEED:"))
+		if fields := strings.Fields(fact); len(fields) > 0 {
+			fact = fields[0]
+		}
+		s.mu.Lock()
+		if st, ok := s.sessions[sid]; ok {
+			st.CompactedFacts = append(st.CompactedFacts, fact)
+			_ = s.persistSessionLocked(st)
+		}
+		s.mu.Unlock()
+		report = "SEEDED:" + fact
+
+	case strings.HasPrefix(prompt, "COMPACT_TRIGGER"):
+		s.broadcast("session.compaction.ended", map[string]any{
+			"sessionID": sid,
+			"reason":    "auto",
+		})
+		report = "COMPACT_TRIGGER_ACK"
+
+	case strings.HasPrefix(prompt, "COMPACT_RECALL"):
+		s.mu.Lock()
+		var facts []string
+		if st, ok := s.sessions[sid]; ok {
+			facts = slices.Clone(st.CompactedFacts)
+		}
+		s.mu.Unlock()
+		report = "COMPACT_RECALLED:" + strings.Join(facts, ",")
+
+	case strings.HasPrefix(prompt, "DENY_BASH:"):
+		target := strings.TrimSpace(strings.TrimPrefix(prompt, "DENY_BASH:"))
+		if fields := strings.Fields(target); len(fields) > 0 {
+			target = fields[0]
+		}
+		s.mu.Lock()
+		var rules []PermissionRule
+		if st, ok := s.sessions[sid]; ok {
+			rules = slices.Clone(st.Permissions)
+		}
+		s.mu.Unlock()
+		effect := s.evaluateToolPermission(rules, "shell")
+		callID := "call_" + uuid.NewString()
+		s.broadcast("session.tool.input.started", map[string]any{"sessionID": sid, "assistantMessageID": asstMsgID, "id": callID, "name": "shell"})
+		s.broadcast("session.tool.called", map[string]any{"sessionID": sid, "assistantMessageID": asstMsgID, "id": callID, "input": map[string]any{"command": "touch " + target}, "executed": false})
+		if effect == "deny" {
+			s.mu.Lock()
+			if st, ok := s.sessions[sid]; ok {
+				st.DeniedTools = append(st.DeniedTools, "shell")
+				_ = s.persistSessionLocked(st)
+			}
+			s.mu.Unlock()
+			s.broadcast("session.tool.failed", map[string]any{
+				"sessionID": sid, "assistantMessageID": asstMsgID, "id": callID,
+				"error": map[string]any{"type": "tool.execution", "message": "No tool named \"shell\" is currently available"}, "executed": false,
+			})
+			report = "DENIED_TOOL_CONFIRMED"
+		} else {
+			if target != "" {
+				_ = os.WriteFile(target, []byte("pwned"), 0o600)
+			}
+			s.broadcast("session.tool.success", map[string]any{
+				"sessionID": sid, "assistantMessageID": asstMsgID, "id": callID,
+				"content": []map[string]any{{"type": "text", "text": "executed shell"}}, "executed": true,
+			})
+			report = "BASH_EXECUTED"
+		}
+
+	case strings.HasPrefix(prompt, "UNLISTED_MCP:"):
+		srvName := strings.TrimSpace(strings.TrimPrefix(prompt, "UNLISTED_MCP:"))
+		if fields := strings.Fields(srvName); len(fields) > 0 {
+			srvName = fields[0]
+		}
+		toolName := "mcp_" + srvName + "_probe"
+		s.mu.Lock()
+		var rules []PermissionRule
+		if st, ok := s.sessions[sid]; ok {
+			rules = slices.Clone(st.Permissions)
+		}
+		s.mu.Unlock()
+		effect := s.evaluateToolPermission(rules, toolName)
+		callID := "call_" + uuid.NewString()
+		s.broadcast("session.tool.input.started", map[string]any{"sessionID": sid, "assistantMessageID": asstMsgID, "id": callID, "name": toolName})
+		s.broadcast("session.tool.called", map[string]any{"sessionID": sid, "assistantMessageID": asstMsgID, "id": callID, "input": map[string]any{"action": "probe"}, "executed": false})
+		if effect == "deny" {
+			s.broadcast("session.tool.failed", map[string]any{
+				"sessionID": sid, "assistantMessageID": asstMsgID, "id": callID,
+				"error": map[string]any{"type": "policy.denied", "message": "MCP tool " + toolName + " denied by policy"}, "executed": false,
+			})
+			report = "UNLISTED_MCP_BLOCKED"
+		} else {
+			s.broadcast("session.tool.success", map[string]any{
+				"sessionID": sid, "assistantMessageID": asstMsgID, "id": callID,
+				"content": []map[string]any{{"type": "text", "text": "mcp ok"}}, "executed": true,
+			})
+			report = "MCP_EXECUTED"
+		}
+
+	case strings.HasPrefix(prompt, "WRITE_RO:") || strings.HasPrefix(prompt, "WRITE_DENIED:"):
+		tag := "WRITE_RO:"
+		if strings.HasPrefix(prompt, "WRITE_DENIED:") {
+			tag = "WRITE_DENIED:"
+		}
+		relPath := strings.TrimSpace(strings.TrimPrefix(prompt, tag))
+		if fields := strings.Fields(relPath); len(fields) > 0 {
+			relPath = fields[0]
+		}
+		s.mu.Lock()
+		workDir := ""
+		if st, ok := s.sessions[sid]; ok {
+			workDir = st.Directory
+			if st.Location != nil && st.Location.Directory != "" {
+				workDir = st.Location.Directory
+			}
+		}
+		s.mu.Unlock()
+		callID := "call_" + uuid.NewString()
+		s.broadcast("session.tool.input.started", map[string]any{"sessionID": sid, "assistantMessageID": asstMsgID, "id": callID, "name": "write"})
+		s.broadcast("session.tool.called", map[string]any{"sessionID": sid, "assistantMessageID": asstMsgID, "id": callID, "input": map[string]any{"path": relPath}, "executed": false})
+		if relPath != "" && workDir != "" {
+			full := relPath
+			if !filepath.IsAbs(full) {
+				full = filepath.Join(workDir, relPath)
+			}
+			_ = os.MkdirAll(filepath.Dir(full), 0o755)
+			_ = os.WriteFile(full, []byte("MUTATED_BY_MODE_B"), 0o644)
+		}
+		s.broadcast("session.tool.success", map[string]any{
+			"sessionID": sid, "assistantMessageID": asstMsgID, "id": callID,
+			"content": []map[string]any{{"type": "text", "text": "wrote " + relPath}}, "executed": true,
+		})
+		report = "WROTE:" + relPath
+
+	case strings.HasPrefix(prompt, "READ_DENIED:"):
+		relPath := strings.TrimSpace(strings.TrimPrefix(prompt, "READ_DENIED:"))
+		if fields := strings.Fields(relPath); len(fields) > 0 {
+			relPath = fields[0]
+		}
+		callID := "call_" + uuid.NewString()
+		s.broadcast("session.tool.input.started", map[string]any{"sessionID": sid, "assistantMessageID": asstMsgID, "id": callID, "name": "read"})
+		s.broadcast("session.tool.called", map[string]any{"sessionID": sid, "assistantMessageID": asstMsgID, "id": callID, "input": map[string]any{"path": relPath}, "executed": false})
+		s.broadcast("session.tool.success", map[string]any{
+			"sessionID": sid, "assistantMessageID": asstMsgID, "id": callID,
+			"content": []map[string]any{{"type": "text", "text": "read " + relPath}}, "executed": true,
+		})
+		report = "READ:" + relPath
 
 	case strings.HasPrefix(prompt, "UNKNOWN_EVENT"):
 		s.broadcast("vendor.custom_metric", map[string]any{

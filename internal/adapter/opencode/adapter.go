@@ -228,6 +228,24 @@ func (a *Adapter) SharedServerRoot() string {
 	return a.sharedRoot
 }
 
+// SharedServerModels queries GET /api/model on the active shared server without exposing credentials.
+func (a *Adapter) SharedServerModels(ctx context.Context, workDir string) ([]ModelInfo, error) {
+	baseURL := a.SharedServerURL()
+	if baseURL == "" {
+		return nil, fmt.Errorf("opencode shared server is not running")
+	}
+	return a.client.ListModels(ctx, baseURL, a.sharedServerPassword(), workDir)
+}
+
+// SharedServerConfig queries GET /api/config on the active shared server without exposing credentials.
+func (a *Adapter) SharedServerConfig(ctx context.Context, workDir string) ([]ConfigEntry, error) {
+	baseURL := a.SharedServerURL()
+	if baseURL == "" {
+		return nil, fmt.Errorf("opencode shared server is not running")
+	}
+	return a.client.GetConfig(ctx, baseURL, a.sharedServerPassword(), workDir)
+}
+
 func (a *Adapter) sharedServerPassword() string {
 	if a.cfg.ServerURL != "" {
 		if a.cfg.ServerPassword != "" {

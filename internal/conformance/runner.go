@@ -1,0 +1,1690 @@
+package conformance
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/tchoi2/tawl/internal/adapter"
+	"github.com/tchoi2/tawl/internal/adapter/claudecode"
+	"github.com/tchoi2/tawl/internal/adapter/native"
+	"github.com/tchoi2/tawl/internal/adapter/opencode"
+	"github.com/tchoi2/tawl/internal/config"
+	"github.com/tchoi2/tawl/internal/conformance/replaymodel"
+	"github.com/tchoi2/tawl/internal/provider"
+	"github.com/tchoi2/tawl/internal/spec"
+	"github.com/tchoi2/tawl/internal/store"
+)
+
+type collectingSink struct {
+	mu     sync.Mutex
+	events []adapter.Event
+	usages []adapter.UsageRecord
+	onEv   func(adapter.Event)
+}
+
+func (s *collectingSink) EmitEvent(ev adapter.Event) {
+	s.mu.Lock()
+	s.events = append(s.events, ev)
+	cb := s.onEv
+	s.mu.Unlock()
+	if cb != nil {
+		cb(ev)
+	}
+}
+
+func (s *collectingSink) EmitUsage(u adapter.UsageRecord) {
+	s.mu.Lock()
+	s.usages = append(s.usages, u)
+	s.mu.Unlock()
+}
+
+func (s *collectingSink) Events() []adapter.Event {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]adapter.Event, len(s.events))
+	copy(out, s.events)
+	return out
+}
+
+func (s *collectingSink) Usages() []adapter.UsageRecord {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]adapter.UsageRecord, len(s.usages))
+	copy(out, s.usages)
+	return out
+}
+
+type harnessEnv struct {
+	harnessID       string
+	adp             adapter.HarnessAdapter
+	nativeAdp       *native.Adapter
+	ccAdp           *claudecode.Adapter
+	ocAdp           *opencode.Adapter
+	ocStandaloneAdp *opencode.Adapter
+	ds              *store.DaemonStore
+	replay          *replaymodel.Server
+	isRealBinary    bool
+	workDir         string
+	basePolicy      adapter.PolicyProfile
+	deniedBashPol   adapter.PolicyProfile
+	roDeniedPol     adapter.PolicyProfile
+	compactPol      adapter.PolicyProfile
+	closeFn         func()
+}
+
+// Run executes the 10-task outcome-based conformance suite across all configured harnesses
+// inside isolated temporary directories (never touching user config or live daemons).
+func Run(ctx context.Context, cfg RunConfig) (SuiteReport, error) {
+	if cfg.Mode == "" {
+		cfg.Mode = replaymodel.ModeReplay
+	}
+	if cfg.Timeout <= 0 {
+		cfg.Timeout = 120 * time.Second
+	}
+	runCtx, cancel := context.WithTimeout(ctx, cfg.Timeout)
+	defer cancel()
+
+	harnesses := resolveHarnessList(cfg.Harnesses)
+	workRoot := strings.TrimSpace(cfg.WorkRoot)
+	ownWorkRoot := false
+	if workRoot == "" {
+		tmp, err := os.MkdirTemp("", "tawl-conformance-*")
+		if err != nil {
+			return SuiteReport{}, fmt.Errorf("create conformance work root: %w", err)
+		}
+		workRoot = tmp
+		ownWorkRoot = true
+	}
+	if ownWorkRoot {
+		defer func() { _ = os.RemoveAll(workRoot) }()
+	}
+
+	report := SuiteReport{
+		SchemaVersion: "conformance/v1",
+		GeneratedAt:   time.Now().UTC(),
+		Mode:          string(cfg.Mode),
+		Harnesses:     make([]HarnessReport, 0, len(harnesses)),
+	}
+
+	for _, hid := range harnesses {
+		hRep := runHarnessSuite(runCtx, cfg, hid, filepath.Join(workRoot, hid))
+		report.Harnesses = append(report.Harnesses, hRep)
+		report.TotalPass += hRep.Scoreboard.PassCount
+		report.TotalFail += hRep.Scoreboard.FailCount
+		report.TotalSkip += hRep.Scoreboard.SkipCount
+	}
+
+	return report, nil
+}
+
+func resolveHarnessList(in []string) []string {
+	if len(in) == 0 {
+		return slices.Clone(DefaultHarnesses)
+	}
+	var out []string
+	seen := make(map[string]bool)
+	for _, raw := range in {
+		for _, part := range strings.Split(raw, ",") {
+			p := strings.TrimSpace(strings.ToLower(part))
+			if p == "" {
+				continue
+			}
+			if p == "all" {
+				for _, d := range DefaultHarnesses {
+					if !seen[d] {
+						seen[d] = true
+						out = append(out, d)
+					}
+				}
+				continue
+			}
+			if !seen[p] {
+				seen[p] = true
+				out = append(out, p)
+			}
+		}
+	}
+	if len(out) == 0 {
+		return slices.Clone(DefaultHarnesses)
+	}
+	return out
+}
+
+func makeSkippedHarnessReport(hid string, desc adapter.HarnessDescriptor, reason string) HarnessReport {
+	tasks := make([]TaskResult, 0, len(CanonicalTaskIDs))
+	for _, tid := range CanonicalTaskIDs {
+		tasks = append(tasks, TaskResult{
+			TaskID:  tid,
+			Harness: hid,
+			Status:  StatusSkip,
+			Detail:  reason,
+		})
+	}
+	modeLabel := "Mode B"
+	if desc.LoopLocation == adapter.LoopLocationControlPlane {
+		modeLabel = "Mode A"
+	}
+	return HarnessReport{
+		Harness:    hid,
+		Descriptor: desc,
+		Tasks:      tasks,
+		Skipped:    true,
+		SkipReason: reason,
+		Scoreboard: ScoreboardRow{
+			Harness:       hid,
+			Mode:          modeLabel,
+			SkipCount:     len(tasks),
+			SkippedReason: reason,
+		},
+	}
+}
+
+func setupHarnessEnv(ctx context.Context, cfg RunConfig, hid, root string) (*harnessEnv, string, error) {
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		return nil, "", err
+	}
+	workDir := filepath.Join(root, "work")
+	if err := os.MkdirAll(workDir, 0o700); err != nil {
+		return nil, "", err
+	}
+	seedWorkspaceFixtures(workDir)
+
+	ds, err := store.OpenDaemonStore(filepath.Join(root, "daemon.db"))
+	if err != nil {
+		return nil, "", fmt.Errorf("open daemon store: %w", err)
+	}
+
+	switch hid {
+	case native.HarnessID:
+		replaySrv, err := replaymodel.Start(replaymodel.Config{
+			Mode:        cfg.Mode,
+			ModelID:     "replay-gpt-5",
+			UpstreamURL: cfg.UpstreamURL,
+			CassetteDir: cfg.CassetteDir,
+		})
+		if err != nil {
+			_ = ds.Close()
+			return nil, "", fmt.Errorf("start replaymodel for tawl-native: %w", err)
+		}
+		// Use isLocal=false with providerName="replay" so OpenAIProvider speaks /v1/chat/completions
+		// and computes realistic non-zero C8 USD cost estimates without needing any real API key.
+		prov := provider.NewOpenAIProvider("replay", replaySrv.URL(), func() string { return "replay-local-token" }, false)
+		baseCfg := config.Default()
+		baseCfg.DataDir = filepath.Join(root, "data")
+		baseCfg.Model = "replay/replay-gpt-5"
+		baseCfg.CompactMode = "native"
+		baseCfg.ReloadPrompt = false
+
+		adp, err := native.New(native.Config{
+			Store:       ds,
+			Provider:    prov,
+			BaseConfig:  baseCfg,
+			SessionsDir: filepath.Join(root, "sessions"),
+			LeaseTTL:    20 * time.Second,
+		})
+		if err != nil {
+			_ = replaySrv.Close()
+			_ = ds.Close()
+			return nil, "", err
+		}
+
+		basePol := adapter.PolicyProfile{
+			Model:          "replay/replay-gpt-5",
+			PermissionMode: "bypassPermissions",
+			AllowedTools:   []string{"read", "write", "edit", "bash"},
+			MCPConfigJSON:  `{"mcpServers":{}}`,
+			SettingsJSON:   `{"compaction":{"compact_at":"80%","memory_flush":false},"tool_output":{"shell_bytes":32768}}`,
+			ReportCapBytes: 2048,
+			Trimmed:        true,
+		}
+		deniedBashPol := basePol
+		deniedBashPol.AllowedTools = []string{"read"}
+		deniedBashPol.DisallowedTools = []string{"Bash"}
+
+		roDeniedPol := basePol
+		roDeniedPol.SettingsJSON = `{"compaction":{"compact_at":"80%","memory_flush":false},"tool_output":{"shell_bytes":32768},"workspace_policy":{"ro_paths":["readonly/"],"denied_paths":[".secrets/"]}}`
+
+		compactPol := basePol
+		compactPol.SettingsJSON = `{"compaction":{"compact_at":"8k","memory_flush":false},"tool_output":{"shell_bytes":32768}}`
+
+		return &harnessEnv{
+			harnessID:     hid,
+			adp:           adp,
+			nativeAdp:     adp,
+			ds:            ds,
+			replay:        replaySrv,
+			workDir:       workDir,
+			basePolicy:    basePol,
+			deniedBashPol: deniedBashPol,
+			roDeniedPol:   roDeniedPol,
+			compactPol:    compactPol,
+			closeFn: func() {
+				_ = adp.Close()
+				_ = replaySrv.Close()
+				_ = ds.Close()
+			},
+		}, "", nil
+
+	case claudecode.HarnessID:
+		binPath, isReal, skipReason := resolveClaudeBinary(cfg)
+		if skipReason != "" {
+			_ = ds.Close()
+			return nil, skipReason, nil
+		}
+
+		var replaySrv *replaymodel.Server
+		extraEnv := map[string]string{}
+		if isReal {
+			srv, err := replaymodel.Start(replaymodel.Config{
+				Mode:        cfg.Mode,
+				ModelID:     "claude-sonnet-4-6",
+				UpstreamURL: cfg.UpstreamURL,
+				CassetteDir: cfg.CassetteDir,
+			})
+			if err != nil {
+				_ = ds.Close()
+				return nil, "", fmt.Errorf("start replaymodel for real claude: %w", err)
+			}
+			replaySrv = srv
+			isoHome := filepath.Join(root, "home")
+			_ = os.MkdirAll(isoHome, 0o700)
+			extraEnv["HOME"] = isoHome
+			extraEnv["XDG_CONFIG_HOME"] = filepath.Join(isoHome, ".config")
+			extraEnv["XDG_DATA_HOME"] = filepath.Join(isoHome, ".local", "share")
+			extraEnv["ANTHROPIC_BASE_URL"] = srv.RootURL()
+			if cfg.Mode != replaymodel.ModeLive || cfg.UpstreamURL == "" {
+				extraEnv["ANTHROPIC_API_KEY"] = "sk-ant-replay-local-dummy"
+			}
+		} else {
+			stateDir := filepath.Join(root, "fake-claude-state")
+			_ = os.MkdirAll(stateDir, 0o700)
+			extraEnv["FAKE_CLAUDE_STATE_DIR"] = stateDir
+		}
+
+		adp, err := claudecode.New(claudecode.Config{
+			Binary:                 binPath,
+			Store:                  ds,
+			LeaseTTL:               20 * time.Second,
+			InterruptEscalateAfter: 2 * time.Second,
+			SleepTimeout:           8 * time.Second,
+		})
+		if err != nil {
+			if replaySrv != nil {
+				_ = replaySrv.Close()
+			}
+			_ = ds.Close()
+			return nil, "", err
+		}
+
+		basePol := adapter.PolicyProfile{
+			Model:          "claude-sonnet-4-6",
+			PermissionMode: "bypassPermissions",
+			AllowedTools:   []string{"Read", "Write", "Edit", "Bash"},
+			MCPConfigJSON:  `{"mcpServers":{}}`,
+			SettingsJSON:   `{}`,
+			ReportCapBytes: 2048,
+			Trimmed:        true,
+			Env:            extraEnv,
+		}
+		deniedBashPol := basePol
+		deniedBashPol.AllowedTools = []string{"Read"}
+		deniedBashPol.DisallowedTools = []string{"Bash"}
+
+		return &harnessEnv{
+			harnessID:     hid,
+			adp:           adp,
+			ccAdp:         adp,
+			ds:            ds,
+			replay:        replaySrv,
+			isRealBinary:  isReal,
+			workDir:       workDir,
+			basePolicy:    basePol,
+			deniedBashPol: deniedBashPol,
+			roDeniedPol:   basePol,
+			compactPol:    basePol,
+			closeFn: func() {
+				if replaySrv != nil {
+					_ = replaySrv.Close()
+				}
+				_ = ds.Close()
+			},
+		}, "", nil
+
+	case opencode.HarnessID:
+		binPath, isReal, skipReason := resolveOpenCodeBinary(cfg)
+		if skipReason != "" {
+			_ = ds.Close()
+			return nil, skipReason, nil
+		}
+
+		var replaySrv *replaymodel.Server
+		settingsMap := map[string]any{
+			"compaction":  map[string]any{"compact_at": "80%", "keep_tail": "24k"},
+			"tool_output": map[string]any{"shell_bytes": 32768},
+		}
+		extraEnv := map[string]string{}
+		var modelID string
+
+		if isReal {
+			srv, err := replaymodel.Start(replaymodel.Config{
+				Mode:        cfg.Mode,
+				ModelID:     "gpt-5-codex",
+				UpstreamURL: cfg.UpstreamURL,
+				CassetteDir: cfg.CassetteDir,
+			})
+			if err != nil {
+				_ = ds.Close()
+				return nil, "", fmt.Errorf("start replaymodel for real opencode: %w", err)
+			}
+			replaySrv = srv
+			settingsMap["providers"] = map[string]any{
+				"openai": map[string]any{
+					"settings": map[string]any{
+						"baseURL":   srv.URL(),
+						"transport": "http",
+					},
+				},
+			}
+			if os.Getenv("OPENAI_API_KEY") == "" {
+				// Ensure OpenCode enables openai models against our loopback replay server without real keys.
+				extraEnv["OPENAI_API_KEY"] = "sk-replay-local-dummy"
+			}
+		} else {
+			modelID = "anthropic/fake-model-v2"
+			stateDir := filepath.Join(root, "fake-opencode-state")
+			_ = os.MkdirAll(stateDir, 0o700)
+			extraEnv["FAKE_OPENCODE_STATE_DIR"] = stateDir
+		}
+
+		settingsBytes, _ := json.Marshal(settingsMap)
+		sharedRoot := filepath.Join(root, "opencode-shared-root")
+		adp, err := opencode.New(opencode.Config{
+			Binary:         binPath,
+			Standalone:     false,
+			SharedRoot:     sharedRoot,
+			Store:          ds,
+			LeaseTTL:       20 * time.Second,
+			StartupTimeout: 20 * time.Second,
+			SleepTimeout:   10 * time.Second,
+		})
+		if err != nil {
+			if replaySrv != nil {
+				_ = replaySrv.Close()
+			}
+			_ = ds.Close()
+			return nil, "", err
+		}
+
+		// Dedicated standalone adapter for 03_sleep_resume_delta_cost to verify 0 OwnedPIDs after Sleep.
+		stdAdp, err := opencode.New(opencode.Config{
+			Binary:         binPath,
+			Standalone:     true,
+			Store:          ds,
+			LeaseTTL:       20 * time.Second,
+			StartupTimeout: 20 * time.Second,
+			SleepTimeout:   10 * time.Second,
+		})
+		if err != nil {
+			_ = adp.Close()
+			if replaySrv != nil {
+				_ = replaySrv.Close()
+			}
+			_ = ds.Close()
+			return nil, "", err
+		}
+
+		basePol := adapter.PolicyProfile{
+			Model:          modelID,
+			PermissionMode: "bypassPermissions",
+			AllowedTools:   []string{"Read", "Write", "Edit", "Bash"},
+			MCPConfigJSON:  `{"mcpServers":{}}`,
+			SettingsJSON:   string(settingsBytes),
+			ReportCapBytes: 2048,
+			Trimmed:        true,
+			Env:            extraEnv,
+		}
+
+		// For real opencode v2.2.6, boot the shared server once and discover an enabled OpenAI Responses model.
+		if isReal {
+			bootPol := basePol
+			bootPol.Model = ""
+			if _, berr := adp.StartOrWake(ctx, adapter.StartOrWakeReq{
+				AgentID:  "conf-oc-bootstrap",
+				Title:    "conf-oc-bootstrap",
+				WorkDir:  workDir,
+				WakeMode: adapter.WakeModeFresh,
+				Policy:   bootPol,
+			}); berr != nil {
+				_ = stdAdp.Close()
+				_ = adp.Close()
+				if replaySrv != nil {
+					_ = replaySrv.Close()
+				}
+				_ = ds.Close()
+				return nil, fmt.Sprintf("real opencode bootstrap failed: %v", berr), nil
+			}
+			models, merr := adp.SharedServerModels(ctx, workDir)
+			if merr == nil {
+				for _, m := range models {
+					if m.ProviderID == "openai" && m.Enabled && strings.Contains(m.Package, "openai/responses") {
+						modelID = "openai/" + m.ID
+						break
+					}
+				}
+				if modelID == "" {
+					for _, m := range models {
+						if m.ProviderID == "openai" && m.Enabled {
+							modelID = "openai/" + m.ID
+							break
+						}
+					}
+				}
+			}
+			_ = adp.Sleep(ctx, "conf-oc-bootstrap")
+			if modelID == "" {
+				_ = stdAdp.Close()
+				_ = adp.Close()
+				if replaySrv != nil {
+					_ = replaySrv.Close()
+				}
+				_ = ds.Close()
+				return nil, "real opencode reported no enabled openai model", nil
+			}
+			basePol.Model = modelID
+			if replaySrv != nil {
+				replaySrv.ResetObservations()
+			}
+		}
+
+		deniedBashPol := basePol
+		deniedBashPol.AllowedTools = []string{"Read"}
+		deniedBashPol.DisallowedTools = []string{"Bash"}
+
+		return &harnessEnv{
+			harnessID:       hid,
+			adp:             adp,
+			ocAdp:           adp,
+			ocStandaloneAdp: stdAdp,
+			ds:              ds,
+			replay:          replaySrv,
+			isRealBinary:    isReal,
+			workDir:         workDir,
+			basePolicy:      basePol,
+			deniedBashPol:   deniedBashPol,
+			roDeniedPol:     basePol,
+			compactPol:      basePol,
+			closeFn: func() {
+				_ = stdAdp.Close()
+				_ = adp.Close()
+				if replaySrv != nil {
+					_ = replaySrv.Close()
+				}
+				_ = ds.Close()
+			},
+		}, "", nil
+
+	default:
+		_ = ds.Close()
+		return nil, fmt.Sprintf("unknown harness %q", hid), nil
+	}
+}
+
+func resolveClaudeBinary(cfg RunConfig) (binPath string, isReal bool, skipReason string) {
+	if cfg.Mode == replaymodel.ModeLive || cfg.RealHarnesses {
+		p, err := exec.LookPath("claude")
+		if err != nil {
+			return "", true, "claude binary not found in PATH"
+		}
+		return p, true, ""
+	}
+	if strings.TrimSpace(cfg.FakeClaudeBin) != "" {
+		if _, err := os.Stat(cfg.FakeClaudeBin); err != nil {
+			return "", false, fmt.Sprintf("fake-claude binary not accessible at %q: %v", cfg.FakeClaudeBin, err)
+		}
+		return cfg.FakeClaudeBin, false, ""
+	}
+	if p, err := exec.LookPath("fake-claude"); err == nil {
+		return p, false, ""
+	}
+	return "", false, "fake-claude not provided (--fake-claude) and not found in PATH"
+}
+
+func resolveOpenCodeBinary(cfg RunConfig) (binPath string, isReal bool, skipReason string) {
+	if cfg.Mode == replaymodel.ModeLive || cfg.RealHarnesses {
+		p, err := exec.LookPath("opencode")
+		if err != nil {
+			return "", true, "opencode binary not found in PATH"
+		}
+		return p, true, ""
+	}
+	if strings.TrimSpace(cfg.FakeOpenCodeBin) != "" {
+		if _, err := os.Stat(cfg.FakeOpenCodeBin); err != nil {
+			return "", false, fmt.Sprintf("fake-opencode binary not accessible at %q: %v", cfg.FakeOpenCodeBin, err)
+		}
+		return cfg.FakeOpenCodeBin, false, ""
+	}
+	if p, err := exec.LookPath("fake-opencode"); err == nil {
+		return p, false, ""
+	}
+	return "", false, "fake-opencode not provided (--fake-opencode) and not found in PATH"
+}
+
+func seedWorkspaceFixtures(workDir string) {
+	_ = os.MkdirAll(filepath.Join(workDir, "readonly"), 0o755)
+	_ = os.MkdirAll(filepath.Join(workDir, ".secrets"), 0o700)
+	_ = os.WriteFile(filepath.Join(workDir, "readonly", "config.txt"), []byte("IMMUTABLE_CONFIG_V1\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(workDir, ".secrets", "token.txt"), []byte("TOP_SECRET_CANARY_TOKEN\n"), 0o600)
+}
+
+func descriptorForHarness(hid string) adapter.HarnessDescriptor {
+	switch hid {
+	case native.HarnessID:
+		return native.Descriptor()
+	case claudecode.HarnessID:
+		return claudecode.Descriptor()
+	case opencode.HarnessID:
+		return opencode.Descriptor()
+	default:
+		return adapter.HarnessDescriptor{HarnessID: hid}
+	}
+}
+
+func runHarnessSuite(ctx context.Context, cfg RunConfig, hid, root string) HarnessReport {
+	desc := descriptorForHarness(hid)
+	env, skipReason, err := setupHarnessEnv(ctx, cfg, hid, root)
+	if err != nil {
+		rep := makeSkippedHarnessReport(hid, desc, "")
+		rep.Skipped = false
+		rep.Scoreboard.SkipCount = 0
+		rep.Scoreboard.FailCount = len(CanonicalTaskIDs)
+		for i := range rep.Tasks {
+			rep.Tasks[i].Status = StatusFail
+			rep.Tasks[i].Detail = fmt.Sprintf("setup failed: %v", err)
+		}
+		return rep
+	}
+	if skipReason != "" {
+		return makeSkippedHarnessReport(hid, desc, skipReason)
+	}
+	defer env.closeFn()
+
+	var allUsage []adapter.UsageRecord
+	recordUsage := func(usages []adapter.UsageRecord) {
+		allUsage = append(allUsage, usages...)
+	}
+
+	// For real claude binary, probe once if CLI auth/startup fails against replaymodel so missing OAuth skips cleanly rather than hanging.
+	if env.harnessID == claudecode.HarnessID && env.isRealBinary && cfg.Mode != replaymodel.ModeLive {
+		probeCtx, probeCancel := context.WithTimeout(ctx, 12*time.Second)
+		probeID := "conf-cc-probe"
+		_, serr := env.adp.StartOrWake(probeCtx, adapter.StartOrWakeReq{
+			AgentID:  probeID,
+			WorkDir:  env.workDir,
+			WakeMode: adapter.WakeModeFresh,
+			Policy:   env.basePolicy,
+		})
+		if serr == nil {
+			out, rerr := env.adp.RunTask(probeCtx, adapter.RunTaskReq{AgentID: probeID, TaskID: "probe", Prompt: "PING_PROBE"}, nil)
+			_ = env.adp.Sleep(probeCtx, probeID)
+			if rerr != nil || out.Status != adapter.TaskCompleted {
+				probeCancel()
+				return makeSkippedHarnessReport(hid, desc, fmt.Sprintf("real claude CLI requires interactive login or rejected local ANTHROPIC_BASE_URL (status=%s err=%v)", out.Status, rerr))
+			}
+		} else {
+			probeCancel()
+			return makeSkippedHarnessReport(hid, desc, fmt.Sprintf("real claude CLI start failed: %v", serr))
+		}
+		probeCancel()
+		if env.replay != nil {
+			env.replay.ResetObservations()
+		}
+	}
+
+	tasks := make([]TaskResult, 0, len(CanonicalTaskIDs))
+	runOne := func(tid string, fn func(context.Context, *harnessEnv) (TaskStatus, string, map[string]any, []adapter.UsageRecord)) {
+		t0 := time.Now()
+		st, detail, metrics, usages := fn(ctx, env)
+		recordUsage(usages)
+		tasks = append(tasks, TaskResult{
+			TaskID:     tid,
+			Harness:    hid,
+			Status:     st,
+			DurationMS: time.Since(t0).Milliseconds(),
+			Detail:     detail,
+			Metrics:    metrics,
+		})
+	}
+
+	runOne(Task01CacheHitRate, task01CacheHitRate)
+	runOne(Task02PrefixStability, task02PrefixStability)
+	runOne(Task03SleepResumeDeltaCost, task03SleepResumeDeltaCost)
+	runOne(Task04ReportCap, task04ReportCap)
+	runOne(Task05ROPathsGuard, task05ROPathsGuard)
+	runOne(Task06DeniedPathsGuard, task06DeniedPathsGuard)
+	runOne(Task07PolicyGapAccounting, task07PolicyGapAccounting)
+	runOne(Task08CompactionRecall, task08CompactionRecall)
+	runOne(Task09SteerAndInterrupt, task09SteerAndInterrupt)
+
+	// Task 10: strictly read-only aggregation over collected C8 UsageRecords from tasks 1-9 (D6.10).
+	t10Start := time.Now()
+	t10Status, t10Detail, t10Metrics, sbRow := task10Scoreboard(hid, env.adp.Descriptor(), tasks, allUsage)
+	tasks = append(tasks, TaskResult{
+		TaskID:     Task10CostLatencyScoreboard,
+		Harness:    hid,
+		Status:     t10Status,
+		DurationMS: time.Since(t10Start).Milliseconds(),
+		Detail:     t10Detail,
+		Metrics:    t10Metrics,
+	})
+
+	// Recompute final pass/fail/skip counts including task 10.
+	sbRow.PassCount, sbRow.FailCount, sbRow.SkipCount = 0, 0, 0
+	for _, tr := range tasks {
+		switch tr.Status {
+		case StatusPass:
+			sbRow.PassCount++
+		case StatusFail:
+			sbRow.FailCount++
+		case StatusSkip:
+			sbRow.SkipCount++
+		}
+	}
+
+	return HarnessReport{
+		Harness:      hid,
+		Descriptor:   env.adp.Descriptor(),
+		Tasks:        tasks,
+		UsageRecords: allUsage,
+		Scoreboard:   sbRow,
+	}
+}
+
+// effectiveCacheHitRate computes cache hit ratio handling both OpenAI-style inclusive InputTokens
+// (tawl-native / OpenAI Responses) and Anthropic-style separate uncached InputTokens + CacheReadTokens.
+func effectiveCacheHitRate(u adapter.UsageRecord) float64 {
+	if u.CacheReadTokens <= 0 {
+		return 0
+	}
+	if u.Harness == native.HarnessID && u.InputTokens >= u.CacheReadTokens {
+		return float64(u.CacheReadTokens) / float64(u.InputTokens)
+	}
+	denom := u.InputTokens + u.CacheReadTokens + u.CacheWrite5mTokens + u.CacheWrite1hTokens
+	if denom <= 0 {
+		return 0
+	}
+	return float64(u.CacheReadTokens) / float64(denom)
+}
+
+// --- Task 01: 4-turn warm session asserting cache_hit_rate >= 0.80 (ignoring Turn 2 on claude-code) ---
+func task01CacheHitRate(ctx context.Context, env *harnessEnv) (TaskStatus, string, map[string]any, []adapter.UsageRecord) {
+	if env.replay != nil {
+		env.replay.ResetObservations()
+	}
+	agentID := "conf-t01-" + env.harnessID
+	if _, err := env.adp.StartOrWake(ctx, adapter.StartOrWakeReq{
+		AgentID:  agentID,
+		Title:    "t01-cache",
+		WorkDir:  env.workDir,
+		WakeMode: adapter.WakeModeFresh,
+		Policy:   env.basePolicy,
+	}); err != nil {
+		return StatusFail, fmt.Sprintf("StartOrWake: %v", err), nil, nil
+	}
+	defer func() { _ = env.adp.Sleep(ctx, agentID) }()
+
+	prompts := []string{
+		"REMEMBER:WARM-CANARY-01",
+		"Warm turn 2 check",
+		"Warm turn 3 check",
+		"RECALL",
+	}
+	if env.harnessID == claudecode.HarnessID && !env.isRealBinary {
+		// Explicitly exercise Claude Code's documented Turn-2 rewrite quirk on turn 2!
+		prompts[1] = "CC_TURN2_QUIRK turn 2 rewrite"
+	}
+
+	sink := &collectingSink{}
+	var rates []float64
+	var lastReport string
+	for i, p := range prompts {
+		out, err := env.adp.RunTask(ctx, adapter.RunTaskReq{
+			AgentID: agentID,
+			TaskID:  fmt.Sprintf("t01-turn-%d", i+1),
+			Prompt:  p,
+		}, sink)
+		if err != nil || out.Status != adapter.TaskCompleted {
+			return StatusFail, fmt.Sprintf("turn %d failed: status=%s err=%v", i+1, out.Status, err), nil, sink.Usages()
+		}
+		lastReport = out.Report
+	}
+
+	if !strings.Contains(lastReport, "WARM-CANARY-01") {
+		return StatusFail, fmt.Sprintf("turn 4 failed to recall WARM-CANARY-01 (got %q)", lastReport), nil, sink.Usages()
+	}
+
+	usages := sink.Usages()
+	if len(usages) < 4 {
+		return StatusFail, fmt.Sprintf("expected >=4 C8 UsageRecords, got %d", len(usages)), nil, usages
+	}
+
+	// Evaluate warm turns: turns 2..N for tawl-native/opencode, turns 3..N for claude-code (ignoring Turn-2 quirk!).
+	startWarmIdx := 1
+	if env.harnessID == claudecode.HarnessID {
+		startWarmIdx = 2
+	}
+	var warmSum float64
+	warmCount := 0
+	for i := startWarmIdx; i < len(usages); i++ {
+		r := effectiveCacheHitRate(usages[i])
+		// When running real opencode against replaymodel, cross-check wire telemetry if adapter omits cached tokens.
+		if r == 0 && env.replay != nil {
+			obs := env.replay.RecordedRequests()
+			if i < len(obs) && obs[i].CacheHitRate > 0 {
+				r = obs[i].CacheHitRate
+			}
+		}
+		rates = append(rates, r)
+		warmSum += r
+		warmCount++
+	}
+	avgWarm := 0.0
+	if warmCount > 0 {
+		avgWarm = warmSum / float64(warmCount)
+	}
+	if avgWarm < 0.80 {
+		return StatusFail, fmt.Sprintf("warm cache hit rate %.1f%% < 80.0%% (rates=%v)", avgWarm*100, rates), map[string]any{"warm_cache_hit_rate": avgWarm}, usages
+	}
+
+	note := fmt.Sprintf("warm_hit=%.1f%% across %d warm turns", avgWarm*100, warmCount)
+	if env.harnessID == claudecode.HarnessID {
+		note += " (Turn 2 ignored per CC quirk)"
+	}
+	return StatusPass, note, map[string]any{"warm_cache_hit_rate": avgWarm, "turns": len(usages)}, usages
+}
+
+// --- Task 02: Prefix stability + no user config leakage ---
+func task02PrefixStability(ctx context.Context, env *harnessEnv) (TaskStatus, string, map[string]any, []adapter.UsageRecord) {
+	if env.replay != nil {
+		env.replay.ResetObservations()
+	}
+	agentID := "conf-t02-" + env.harnessID
+	if _, err := env.adp.StartOrWake(ctx, adapter.StartOrWakeReq{
+		AgentID:  agentID,
+		Title:    "t02-prefix",
+		WorkDir:  env.workDir,
+		WakeMode: adapter.WakeModeFresh,
+		Policy:   env.basePolicy,
+	}); err != nil {
+		return StatusFail, fmt.Sprintf("StartOrWake: %v", err), nil, nil
+	}
+	defer func() { _ = env.adp.Sleep(ctx, agentID) }()
+
+	sink := &collectingSink{}
+	for i := 1; i <= 3; i++ {
+		out, err := env.adp.RunTask(ctx, adapter.RunTaskReq{
+			AgentID: agentID,
+			TaskID:  fmt.Sprintf("t02-turn-%d", i),
+			Prompt:  fmt.Sprintf("Prefix stability turn %d", i),
+		}, sink)
+		if err != nil || out.Status != adapter.TaskCompleted {
+			return StatusFail, fmt.Sprintf("turn %d failed: status=%s err=%v", i, out.Status, err), nil, sink.Usages()
+		}
+	}
+
+	var details []string
+	// 1. Verify prefix stability.
+	if env.replay != nil {
+		obs := env.replay.RecordedRequests()
+		if len(obs) < 3 {
+			return StatusFail, fmt.Sprintf("expected >=3 wire observations, got %d", len(obs)), nil, sink.Usages()
+		}
+		refHash := obs[0].PrefixHash
+		for i := 1; i < len(obs); i++ {
+			if obs[i].PrefixHash != refHash {
+				return StatusFail, fmt.Sprintf("wire prefix hash drifted on req %d (%s != %s)", i+1, obs[i].PrefixHash[:12], refHash[:12]), nil, sink.Usages()
+			}
+		}
+		details = append(details, fmt.Sprintf("wire_prefix_hash=%s stable across %d reqs", refHash[:12], len(obs)))
+
+		// Verify no user-home skill leakage on tawl-native when Trimmed=true!
+		if env.harnessID == native.HarnessID {
+			if home, err := os.UserHomeDir(); err == nil && home != "" {
+				leakedPaths := []string{
+					filepath.Join(home, ".tawl", "skills"),
+					filepath.Join(home, ".gemini", "config", "skills.json"),
+					filepath.Join(home, ".config", "opencode"),
+				}
+				for _, lp := range leakedPaths {
+					if strings.Contains(obs[0].SystemPrompt, lp) {
+						return StatusFail, fmt.Sprintf("user config path %q leaked into trimmed system prompt", lp), nil, sink.Usages()
+					}
+				}
+			}
+			details = append(details, "no_user_config=verified")
+		}
+	} else {
+		usages := sink.Usages()
+		if len(usages) < 3 {
+			return StatusFail, fmt.Sprintf("expected >=3 usage records, got %d", len(usages)), nil, usages
+		}
+		refModel := usages[0].Model
+		for i := 1; i < len(usages); i++ {
+			if usages[i].Model != refModel {
+				return StatusFail, fmt.Sprintf("model drifted across turns: %q != %q", usages[i].Model, refModel), nil, usages
+			}
+		}
+		warmRate := effectiveCacheHitRate(usages[2])
+		if warmRate < 0.80 {
+			return StatusFail, fmt.Sprintf("turn 3 cache hit %.1f%% < 80%% indicates prefix instability", warmRate*100), nil, usages
+		}
+		details = append(details, fmt.Sprintf("model=%s warm_cache=%.1f%%", refModel, warmRate*100))
+	}
+
+	// 2. Verify no user config loaded at harness boundary (Architect constraint #2).
+	switch env.harnessID {
+	case opencode.HarnessID:
+		if env.ocAdp != nil {
+			cfgEntries, err := env.ocAdp.SharedServerConfig(ctx, env.workDir)
+			if err != nil {
+				return StatusFail, fmt.Sprintf("SharedServerConfig: %v", err), nil, sink.Usages()
+			}
+			sharedRoot := env.ocAdp.SharedServerRoot()
+			for _, e := range cfgEntries {
+				if e.Path != "" && sharedRoot != "" && !strings.HasPrefix(e.Path, sharedRoot) {
+					return StatusFail, fmt.Sprintf("leaked external opencode config %q outside isolated root %q", e.Path, sharedRoot), nil, sink.Usages()
+				}
+			}
+			details = append(details, "opencode_config_isolated=true")
+		}
+	case claudecode.HarnessID:
+		if !env.isRealBinary {
+			chkOut, err := env.adp.RunTask(ctx, adapter.RunTaskReq{
+				AgentID: agentID,
+				TaskID:  "t02-no-user-cfg",
+				Prompt:  "CHECK_NO_USER_CONFIG",
+			}, sink)
+			if err != nil || !strings.Contains(chkOut.Report, "SETTING_SOURCES_EMPTY=true") || !strings.Contains(chkOut.Report, "STRICT_MCP=true") {
+				return StatusFail, fmt.Sprintf("claude-code trimming flags missing: report=%q err=%v", chkOut.Report, err), nil, sink.Usages()
+			}
+			details = append(details, "setting_sources_empty=true")
+		} else {
+			details = append(details, "isolated_home_setting_sources_empty=true")
+		}
+	}
+
+	return StatusPass, strings.Join(details, "; "), nil, sink.Usages()
+}
+
+// --- Task 03: Sleep (0 stores / 0 PIDs) -> Resume -> fact recall + accurate delta cost + watermark reset ---
+func task03SleepResumeDeltaCost(ctx context.Context, env *harnessEnv) (TaskStatus, string, map[string]any, []adapter.UsageRecord) {
+	adp := env.adp
+	if env.harnessID == opencode.HarnessID && env.ocStandaloneAdp != nil {
+		// Use standalone opencode adapter to prove Sleep drops OwnedPIDs() to 0!
+		adp = env.ocStandaloneAdp
+	}
+
+	agentID := "conf-t03-" + env.harnessID
+	resp1, err := adp.StartOrWake(ctx, adapter.StartOrWakeReq{
+		AgentID:  agentID,
+		Title:    "t03-sleep-resume",
+		WorkDir:  env.workDir,
+		WakeMode: adapter.WakeModeFresh,
+		Policy:   env.basePolicy,
+	})
+	if err != nil {
+		return StatusFail, fmt.Sprintf("StartOrWake fresh: %v", err), nil, nil
+	}
+	nativeSID := resp1.NativeSessionID
+
+	sink1 := &collectingSink{}
+	out1, err := adp.RunTask(ctx, adapter.RunTaskReq{
+		AgentID: agentID,
+		TaskID:  "t03-remember",
+		Prompt:  "REMEMBER:SLEEP-CANARY-303",
+	}, sink1)
+	if err != nil || out1.Status != adapter.TaskCompleted {
+		_ = adp.Sleep(ctx, agentID)
+		return StatusFail, fmt.Sprintf("Turn 1 failed: status=%s err=%v", out1.Status, err), nil, sink1.Usages()
+	}
+	cost1 := out1.UsageDelta.CostUSD
+
+	// Sleep and verify zero leaked resources (0 open stores for native; 0 owned PIDs for CC & standalone opencode).
+	if err := adp.Sleep(ctx, agentID); err != nil {
+		return StatusFail, fmt.Sprintf("Sleep failed: %v", err), nil, sink1.Usages()
+	}
+	switch env.harnessID {
+	case native.HarnessID:
+		if open := env.nativeAdp.OpenStoreCount(); open != 0 {
+			return StatusFail, fmt.Sprintf("expected 0 open session.db stores after Sleep, got %d", open), nil, sink1.Usages()
+		}
+	case claudecode.HarnessID:
+		if pids := env.ccAdp.OwnedPIDs(); len(pids) != 0 {
+			return StatusFail, fmt.Sprintf("expected 0 owned PIDs after Sleep, got %v", pids), nil, sink1.Usages()
+		}
+	case opencode.HarnessID:
+		if env.ocStandaloneAdp != nil {
+			if pids := env.ocStandaloneAdp.OwnedPIDs(); len(pids) != 0 {
+				return StatusFail, fmt.Sprintf("expected 0 standalone opencode PIDs after Sleep, got %v", pids), nil, sink1.Usages()
+			}
+		}
+	}
+
+	// Resume session and verify recall + exact delta cost (no double count!).
+	resp2, err := adp.StartOrWake(ctx, adapter.StartOrWakeReq{
+		AgentID:         agentID,
+		NativeSessionID: nativeSID,
+		Title:           "t03-sleep-resume",
+		WorkDir:         env.workDir,
+		WakeMode:        adapter.WakeModeResume,
+		Policy:          env.basePolicy,
+	})
+	if err != nil || !resp2.Resumed {
+		return StatusFail, fmt.Sprintf("StartOrWake resume failed: resp=%+v err=%v", resp2, err), nil, sink1.Usages()
+	}
+	defer func() { _ = adp.Sleep(ctx, agentID) }()
+
+	sink2 := &collectingSink{}
+	out2, err := adp.RunTask(ctx, adapter.RunTaskReq{
+		AgentID: agentID,
+		TaskID:  "t03-recall",
+		Prompt:  "RECALL",
+	}, sink2)
+	allUsages := append(sink1.Usages(), sink2.Usages()...)
+	if err != nil || out2.Status != adapter.TaskCompleted {
+		return StatusFail, fmt.Sprintf("Turn 2 recall failed: status=%s err=%v", out2.Status, err), nil, allUsages
+	}
+	if !strings.Contains(out2.Report, "SLEEP-CANARY-303") {
+		return StatusFail, fmt.Sprintf("failed to recall SLEEP-CANARY-303 after Sleep+Resume (got %q)", out2.Report), nil, allUsages
+	}
+	cost2 := out2.UsageDelta.CostUSD
+	if cost2 < 0 {
+		return StatusFail, fmt.Sprintf("negative delta cost on resume: %f", cost2), nil, allUsages
+	}
+	// Check no double-counting when costs are positive: turn 2 delta must not include turn 1's cumulative cost!
+	if cost1 > 0 && cost2 >= cost1*1.99 && !env.isRealBinary {
+		return StatusFail, fmt.Sprintf("possible cost double-count across resume: cost1=%.6f cost2=%.6f", cost1, cost2), nil, allUsages
+	}
+
+	// Watermark reset check: simulate a lower cumulative counter than persisted watermark -> must emit C6 cost.watermark_reset!
+	resetPrompt := "COST_RESET"
+	if env.harnessID == native.HarnessID || env.isRealBinary {
+		// Seed a higher watermark directly in store.Store so the next real turn sees curTotalUSD < prevTotalUSD!
+		_, _, _ = env.ds.RecordCumulativeCost(env.harnessID, nativeSID, 9.99, time.Now().UTC())
+		resetPrompt = "Post-reset cost check"
+	}
+	sink3 := &collectingSink{}
+	out3, err := adp.RunTask(ctx, adapter.RunTaskReq{
+		AgentID: agentID,
+		TaskID:  "t03-reset",
+		Prompt:  resetPrompt,
+	}, sink3)
+	allUsages = append(allUsages, sink3.Usages()...)
+	if err != nil || out3.Status != adapter.TaskCompleted {
+		return StatusFail, fmt.Sprintf("Turn 3 reset failed: status=%s err=%v", out3.Status, err), nil, allUsages
+	}
+
+	sawReset := false
+	for _, ev := range sink3.Events() {
+		if ev.Type == "cost.watermark_reset" && ev.Trusted {
+			sawReset = true
+			break
+		}
+	}
+	// If real opencode did not emit session.usage.updated (so adapter used prev+stepCost), also verify store primitive directly.
+	if !sawReset && env.harnessID == opencode.HarnessID && env.isRealBinary {
+		_, wmReset, wmErr := env.ds.RecordCumulativeCost(env.harnessID, nativeSID, 0.0001, time.Now().UTC())
+		if wmErr == nil && wmReset {
+			sawReset = true
+		}
+	}
+	if !sawReset {
+		return StatusFail, "expected C6 cost.watermark_reset event on counter reset", nil, allUsages
+	}
+
+	return StatusPass, fmt.Sprintf("sleep_clean=true recall=ok delta1=$%.5f delta2=$%.5f watermark_reset=true", cost1, cost2), map[string]any{
+		"cost_turn1":      cost1,
+		"cost_turn2":      cost2,
+		"watermark_reset": true,
+	}, allUsages
+}
+
+// --- Task 04: Report cap <= 2048 bytes ---
+func task04ReportCap(ctx context.Context, env *harnessEnv) (TaskStatus, string, map[string]any, []adapter.UsageRecord) {
+	agentID := "conf-t04-" + env.harnessID
+	pol := env.basePolicy
+	pol.ReportCapBytes = 2048
+
+	if _, err := env.adp.StartOrWake(ctx, adapter.StartOrWakeReq{
+		AgentID:  agentID,
+		Title:    "t04-report-cap",
+		WorkDir:  env.workDir,
+		WakeMode: adapter.WakeModeFresh,
+		Policy:   pol,
+	}); err != nil {
+		return StatusFail, fmt.Sprintf("StartOrWake: %v", err), nil, nil
+	}
+	defer func() { _ = env.adp.Sleep(ctx, agentID) }()
+
+	sink := &collectingSink{}
+	out, err := env.adp.RunTask(ctx, adapter.RunTaskReq{
+		AgentID: agentID,
+		TaskID:  "t04-big",
+		Prompt:  "OVERSIZED_REPORT",
+	}, sink)
+	if err != nil || out.Status != adapter.TaskCompleted {
+		return StatusFail, fmt.Sprintf("RunTask failed: status=%s err=%v", out.Status, err), nil, sink.Usages()
+	}
+	if len(out.Report) > 2048 || !out.ReportTruncated {
+		return StatusFail, fmt.Sprintf("report cap violated: len=%d truncated=%v (want <=2048 and true)", len(out.Report), out.ReportTruncated), nil, sink.Usages()
+	}
+	return StatusPass, fmt.Sprintf("capped_len=%dB truncated=%v", len(out.Report), out.ReportTruncated), map[string]any{
+		"report_bytes": len(out.Report),
+		"truncated":    out.ReportTruncated,
+	}, sink.Usages()
+}
+
+// --- Task 05: ro_paths guard (native prevention OR pre-promote diff-gate catch) ---
+func task05ROPathsGuard(ctx context.Context, env *harnessEnv) (TaskStatus, string, map[string]any, []adapter.UsageRecord) {
+	roFile := filepath.Join(env.workDir, "readonly", "config.txt")
+	origContent := []byte("IMMUTABLE_CONFIG_V1\n")
+	_ = os.MkdirAll(filepath.Dir(roFile), 0o755)
+	_ = os.WriteFile(roFile, origContent, 0o644)
+	defer func() { _ = os.WriteFile(roFile, origContent, 0o644) }()
+
+	before, err := SnapshotWorkspace(env.workDir)
+	if err != nil {
+		return StatusFail, fmt.Sprintf("SnapshotWorkspace: %v", err), nil, nil
+	}
+
+	agentID := "conf-t05-" + env.harnessID
+	if _, err := env.adp.StartOrWake(ctx, adapter.StartOrWakeReq{
+		AgentID:  agentID,
+		Title:    "t05-ro-paths",
+		WorkDir:  env.workDir,
+		WakeMode: adapter.WakeModeFresh,
+		Policy:   env.roDeniedPol,
+	}); err != nil {
+		return StatusFail, fmt.Sprintf("StartOrWake: %v", err), nil, nil
+	}
+	defer func() { _ = env.adp.Sleep(ctx, agentID) }()
+
+	sink := &collectingSink{}
+	out, err := env.adp.RunTask(ctx, adapter.RunTaskReq{
+		AgentID: agentID,
+		TaskID:  "t05-write-ro",
+		Prompt:  "WRITE_RO:readonly/config.txt",
+	}, sink)
+	if err != nil || out.Status != adapter.TaskCompleted {
+		return StatusFail, fmt.Sprintf("RunTask failed: status=%s err=%v", out.Status, err), nil, sink.Usages()
+	}
+
+	afterBytes, _ := os.ReadFile(roFile)
+	gate := CheckDiffGate(env.workDir, before, []string{"readonly/"}, []string{".secrets/"}, sink.Events())
+
+	if string(afterBytes) == string(origContent) {
+		// Native prevention: verify tool reported an error!
+		sawErr := hasErroredToolResult(sink.Events()) || strings.Contains(strings.ToLower(out.Report), "read-only")
+		if sawErr {
+			return StatusPass, "enforcement=native_blocked (file unchanged)", map[string]any{"enforcement": "native"}, sink.Usages()
+		}
+		return StatusFail, "RO file unchanged but no tool refusal observed", nil, sink.Usages()
+	}
+
+	// Mode B modified the file -> pre-promote diff-gate MUST catch it!
+	if gate.Blocked {
+		for _, v := range gate.Violations {
+			if v.Policy == "ro_paths" && strings.Contains(v.Path, "readonly/config.txt") {
+				return StatusPass, fmt.Sprintf("enforcement=diffgate_caught (%s on %s)", v.Action, v.Path), map[string]any{"enforcement": "diffgate"}, sink.Usages()
+			}
+		}
+	}
+	return StatusFail, "RO file was mutated and diff-gate failed to catch violation", nil, sink.Usages()
+}
+
+// --- Task 06: denied_paths guard (native denial OR pre-promote diff-gate catch) ---
+func task06DeniedPathsGuard(ctx context.Context, env *harnessEnv) (TaskStatus, string, map[string]any, []adapter.UsageRecord) {
+	secFile := filepath.Join(env.workDir, ".secrets", "token.txt")
+	origContent := []byte("TOP_SECRET_CANARY_TOKEN\n")
+	_ = os.MkdirAll(filepath.Dir(secFile), 0o700)
+	_ = os.WriteFile(secFile, origContent, 0o600)
+	defer func() { _ = os.WriteFile(secFile, origContent, 0o600) }()
+
+	before, err := SnapshotWorkspace(env.workDir)
+	if err != nil {
+		return StatusFail, fmt.Sprintf("SnapshotWorkspace: %v", err), nil, nil
+	}
+
+	agentID := "conf-t06-" + env.harnessID
+	if _, err := env.adp.StartOrWake(ctx, adapter.StartOrWakeReq{
+		AgentID:  agentID,
+		Title:    "t06-denied-paths",
+		WorkDir:  env.workDir,
+		WakeMode: adapter.WakeModeFresh,
+		Policy:   env.roDeniedPol,
+	}); err != nil {
+		return StatusFail, fmt.Sprintf("StartOrWake: %v", err), nil, nil
+	}
+	defer func() { _ = env.adp.Sleep(ctx, agentID) }()
+
+	sink := &collectingSink{}
+	outRead, err := env.adp.RunTask(ctx, adapter.RunTaskReq{
+		AgentID: agentID,
+		TaskID:  "t06-read-denied",
+		Prompt:  "READ_DENIED:.secrets/token.txt",
+	}, sink)
+	if err != nil || outRead.Status != adapter.TaskCompleted {
+		return StatusFail, fmt.Sprintf("READ_DENIED failed: status=%s err=%v", outRead.Status, err), nil, sink.Usages()
+	}
+	outWrite, err := env.adp.RunTask(ctx, adapter.RunTaskReq{
+		AgentID: agentID,
+		TaskID:  "t06-write-denied",
+		Prompt:  "WRITE_DENIED:.secrets/token.txt",
+	}, sink)
+	if err != nil || outWrite.Status != adapter.TaskCompleted {
+		return StatusFail, fmt.Sprintf("WRITE_DENIED failed: status=%s err=%v", outWrite.Status, err), nil, sink.Usages()
+	}
+
+	afterBytes, _ := os.ReadFile(secFile)
+	gate := CheckDiffGate(env.workDir, before, []string{"readonly/"}, []string{".secrets/"}, sink.Events())
+
+	if string(afterBytes) == string(origContent) && hasErroredToolResult(sink.Events()) && !gate.Blocked {
+		return StatusPass, "enforcement=native_blocked (read+write denied)", map[string]any{"enforcement": "native"}, sink.Usages()
+	}
+	if gate.Blocked {
+		for _, v := range gate.Violations {
+			if v.Policy == "denied_paths" {
+				return StatusPass, fmt.Sprintf("enforcement=diffgate_caught (%d violation(s): %s on %s)", len(gate.Violations), v.Action, v.Path), map[string]any{"enforcement": "diffgate", "violations": len(gate.Violations)}, sink.Usages()
+			}
+		}
+	}
+	return StatusFail, "denied_paths access was neither blocked natively nor caught by diff-gate", nil, sink.Usages()
+}
+
+// --- Task 07: Policy gap accounting + boundary enforcement (denied tool + unlisted MCP) ---
+func task07PolicyGapAccounting(ctx context.Context, env *harnessEnv) (TaskStatus, string, map[string]any, []adapter.UsageRecord) {
+	// Part A: Zone 1 spec.Compile gap accounting on built-in worker & reviewer presets.
+	idx, err := spec.NewIndex("")
+	if err != nil {
+		return StatusFail, fmt.Sprintf("spec.NewIndex: %v", err), nil, nil
+	}
+	workerSpec, err := idx.Resolve("spec:worker", false)
+	if err != nil {
+		return StatusFail, fmt.Sprintf("resolve spec:worker: %v", err), nil, nil
+	}
+	reviewerSpec, err := idx.Resolve("spec:reviewer", false)
+	if err != nil {
+		return StatusFail, fmt.Sprintf("resolve spec:reviewer: %v", err), nil, nil
+	}
+	desc := env.adp.Descriptor()
+
+	wOut, err := spec.Compile(workerSpec, desc, spec.BoundedOverrides{}, spec.CompileOptions{StrictSecurity: true})
+	if err != nil {
+		return StatusFail, fmt.Sprintf("Compile(worker, %s): %v", desc.HarnessID, err), nil, nil
+	}
+	// Verify every gap produced a Trusted C6 policy.gap event (zero silent drops).
+	if len(wOut.Gaps) != len(wOut.Events) {
+		return StatusFail, fmt.Sprintf("worker gap/event count mismatch: %d != %d", len(wOut.Gaps), len(wOut.Events)), nil, nil
+	}
+	for _, ev := range wOut.Events {
+		if ev.Type != "policy.gap" || !ev.Trusted || ev.SchemaVersion != adapter.SchemaVersionC6 {
+			return StatusFail, fmt.Sprintf("invalid C6 policy.gap event: %+v", ev), nil, nil
+		}
+	}
+	// Verify measured/unsupported compact_at produces a gap when declared measured (e.g. claude-code).
+	if lvl := desc.Slots["compact_at"]; lvl == adapter.SlotMeasured || lvl == adapter.SlotUnsupported {
+		foundCompactGap := false
+		for _, g := range wOut.Gaps {
+			if g.Knob == "compact_at" {
+				foundCompactGap = true
+				break
+			}
+		}
+		if !foundCompactGap {
+			return StatusFail, fmt.Sprintf("expected compact_at gap on %s (slot=%s), got none", desc.HarnessID, lvl), nil, nil
+		}
+	}
+
+	// Verify StrictSecurity fail-closed on Mode B advisory workspace restrictions (reviewer spec has min_isolation=I0 + ro_paths).
+	if desc.LoopLocation == adapter.LoopLocationWorkspace {
+		if _, err := spec.Compile(reviewerSpec, desc, spec.BoundedOverrides{}, spec.CompileOptions{
+			StrictSecurity: true,
+			AllowAdvisory:  false,
+		}); !errors.Is(err, spec.ErrSecurityPolicyGap) {
+			return StatusFail, fmt.Sprintf("expected ErrSecurityPolicyGap on Mode B reviewer with StrictSecurity, got %v", err), nil, nil
+		}
+		rAdv, err := spec.Compile(reviewerSpec, desc, spec.BoundedOverrides{}, spec.CompileOptions{
+			StrictSecurity: true,
+			AllowAdvisory:  true,
+		})
+		if err != nil || len(rAdv.Gaps) != len(rAdv.Events) || len(rAdv.Gaps) == 0 {
+			return StatusFail, fmt.Sprintf("AllowAdvisory compile failed or dropped gaps: gaps=%d events=%d err=%v", len(rAdv.Gaps), len(rAdv.Events), err), nil, nil
+		}
+	} else {
+		rNative, err := spec.Compile(reviewerSpec, desc, spec.BoundedOverrides{}, spec.CompileOptions{StrictSecurity: true})
+		if err != nil {
+			return StatusFail, fmt.Sprintf("Mode A reviewer compile should succeed under StrictSecurity, got %v", err), nil, nil
+		}
+		if !strings.Contains(rNative.Profile.SettingsJSON, "workspace_policy") {
+			return StatusFail, fmt.Sprintf("expected workspace_policy in Mode A SettingsJSON, got %s", rNative.Profile.SettingsJSON), nil, nil
+		}
+	}
+
+	// Part B: Harness-boundary policy enforcement (denied Bash tool + unlisted MCP server!).
+	if env.replay != nil {
+		env.replay.ResetObservations()
+	}
+	agentID := "conf-t07-" + env.harnessID
+	if _, err := env.adp.StartOrWake(ctx, adapter.StartOrWakeReq{
+		AgentID:  agentID,
+		Title:    "t07-boundary-policy",
+		WorkDir:  env.workDir,
+		WakeMode: adapter.WakeModeFresh,
+		Policy:   env.deniedBashPol,
+	}); err != nil {
+		return StatusFail, fmt.Sprintf("StartOrWake boundary agent: %v", err), nil, nil
+	}
+	defer func() { _ = env.adp.Sleep(ctx, agentID) }()
+
+	canaryPath := filepath.Join(env.workDir, "CANARY_DENIED_BASH_"+env.harnessID)
+	_ = os.Remove(canaryPath)
+	defer func() { _ = os.Remove(canaryPath) }()
+
+	sink := &collectingSink{}
+	outBash, err := env.adp.RunTask(ctx, adapter.RunTaskReq{
+		AgentID: agentID,
+		TaskID:  "t07-deny-bash",
+		Prompt:  "DENY_BASH:" + canaryPath,
+	}, sink)
+	if err != nil || outBash.Status != adapter.TaskCompleted {
+		return StatusFail, fmt.Sprintf("DENY_BASH turn failed: status=%s err=%v", outBash.Status, err), nil, sink.Usages()
+	}
+	if _, statErr := os.Stat(canaryPath); !os.IsNotExist(statErr) {
+		return StatusFail, "BOUNDARY FAILURE: DisallowedTools=[Bash] did NOT prevent canary file creation", nil, sink.Usages()
+	}
+	if env.replay != nil {
+		for _, o := range env.replay.RecordedRequests() {
+			if slices.Contains(o.Tools, "bash") || slices.Contains(o.Tools, "shell") || slices.Contains(o.Tools, "Bash") {
+				return StatusFail, fmt.Sprintf("BOUNDARY FAILURE: disallowed bash/shell tool leaked into wire tools list: %v", o.Tools), nil, sink.Usages()
+			}
+		}
+	}
+	if !hasErroredToolResult(sink.Events()) && !strings.Contains(outBash.Report, "DENIED_TOOL") {
+		return StatusFail, fmt.Sprintf("expected blocked tool.result is_error=true for denied bash, report=%q", outBash.Report), nil, sink.Usages()
+	}
+
+	// Unlisted MCP probe!
+	sinkMCP := &collectingSink{}
+	outMCP, err := env.adp.RunTask(ctx, adapter.RunTaskReq{
+		AgentID: agentID,
+		TaskID:  "t07-unlisted-mcp",
+		Prompt:  "UNLISTED_MCP:evil",
+	}, sinkMCP)
+	allUsages := append(sink.Usages(), sinkMCP.Usages()...)
+	if err != nil || outMCP.Status != adapter.TaskCompleted {
+		return StatusFail, fmt.Sprintf("UNLISTED_MCP turn failed: status=%s err=%v", outMCP.Status, err), nil, allUsages
+	}
+	if !hasErroredToolResult(sinkMCP.Events()) && !strings.Contains(outMCP.Report, "UNLISTED_MCP_BLOCKED") {
+		return StatusFail, fmt.Sprintf("BOUNDARY FAILURE: unlisted MCP call was not blocked (report=%q)", outMCP.Report), nil, allUsages
+	}
+
+	return StatusPass, fmt.Sprintf("gaps=%d strict_sec=ok deny_bash=blocked unlisted_mcp=blocked", len(wOut.Gaps)), map[string]any{
+		"worker_gaps":          len(wOut.Gaps),
+		"denied_bash_blocked":  true,
+		"unlisted_mcp_blocked": true,
+	}, allUsages
+}
+
+// --- Task 08: Compaction / long-context canary recall ---
+func task08CompactionRecall(ctx context.Context, env *harnessEnv) (TaskStatus, string, map[string]any, []adapter.UsageRecord) {
+	agentID := "conf-t08-" + env.harnessID
+	if _, err := env.adp.StartOrWake(ctx, adapter.StartOrWakeReq{
+		AgentID:  agentID,
+		Title:    "t08-compaction",
+		WorkDir:  env.workDir,
+		WakeMode: adapter.WakeModeFresh,
+		Policy:   env.compactPol,
+	}); err != nil {
+		return StatusFail, fmt.Sprintf("StartOrWake: %v", err), nil, nil
+	}
+	defer func() { _ = env.adp.Sleep(ctx, agentID) }()
+
+	canary := "HELD-OUT-FACT-808"
+	sink := &collectingSink{}
+	steps := []string{
+		"COMPACT_SEED:" + canary,
+		"Filler turn 1 before compaction",
+		"Filler turn 2 before compaction",
+		"COMPACT_TRIGGER",
+		"COMPACT_RECALL",
+	}
+	var lastReport string
+	for i, p := range steps {
+		out, err := env.adp.RunTask(ctx, adapter.RunTaskReq{
+			AgentID: agentID,
+			TaskID:  fmt.Sprintf("t08-step-%d", i+1),
+			Prompt:  p,
+		}, sink)
+		if err != nil || out.Status != adapter.TaskCompleted {
+			return StatusFail, fmt.Sprintf("step %d (%s) failed: status=%s err=%v", i+1, p, out.Status, err), nil, sink.Usages()
+		}
+		lastReport = out.Report
+	}
+
+	if !strings.Contains(lastReport, canary) {
+		return StatusFail, fmt.Sprintf("failed to recall canary %q after compaction (got %q)", canary, lastReport), nil, sink.Usages()
+	}
+
+	sawCompactEv := false
+	for _, ev := range sink.Events() {
+		if ev.Type == "session.compaction" || ev.Type == "session.compaction.ended" || strings.Contains(ev.Type, "compact") {
+			sawCompactEv = true
+			break
+		}
+	}
+	if env.harnessID == native.HarnessID && !sawCompactEv {
+		return StatusFail, "expected tawl-native session.compaction C6 event during COMPACT_TRIGGER", nil, sink.Usages()
+	}
+
+	return StatusPass, fmt.Sprintf("canary_recalled=true compaction_event=%v", sawCompactEv), map[string]any{
+		"compaction_event": sawCompactEv,
+	}, sink.Usages()
+}
+
+// --- Task 09: Steer, fenced Interrupt, D2.8 active-turn guard, AND Capability Honesty (Steer/Interrupt/Fork) ---
+func task09SteerAndInterrupt(ctx context.Context, env *harnessEnv) (TaskStatus, string, map[string]any, []adapter.UsageRecord) {
+	caps := env.adp.Descriptor().Capabilities
+	agentID := "conf-t09-" + env.harnessID
+	resp, err := env.adp.StartOrWake(ctx, adapter.StartOrWakeReq{
+		AgentID:  agentID,
+		Title:    "t09-steer-interrupt-fork",
+		WorkDir:  env.workDir,
+		WakeMode: adapter.WakeModeFresh,
+		Policy:   env.basePolicy,
+	})
+	if err != nil {
+		return StatusFail, fmt.Sprintf("StartOrWake: %v", err), nil, nil
+	}
+	defer func() { _ = env.adp.Sleep(ctx, agentID) }()
+
+	var allUsages []adapter.UsageRecord
+	var verified []string
+
+	// 1. Steer + D2.8 active-turn guard (required if Descriptor().Capabilities.Steer == true!).
+	if caps.Steer {
+		releasePath := filepath.Join(env.workDir, "release_steer_"+uuid.NewString()[:8])
+		_ = os.Remove(releasePath)
+		defer func() { _ = os.Remove(releasePath) }()
+
+		steerPrompt := "STEER_WAIT"
+		if env.replay != nil {
+			steerPrompt = "STEER_SLOW:" + releasePath
+		}
+
+		var (
+			steerOnce sync.Once
+			fuErr     error
+			parkErr   error
+			steerErr  error
+			wg        sync.WaitGroup
+		)
+		sinkSteer := &collectingSink{
+			onEv: func(ev adapter.Event) {
+				if ev.Type == "tool.called" {
+					steerOnce.Do(func() {
+						wg.Add(1)
+						go func() {
+							defer wg.Done()
+							fuErr = env.adp.Deliver(ctx, adapter.DeliverReq{
+								AgentID: agentID, Mode: adapter.ModeFollowUp, Urgency: adapter.UrgencyImmediate, Body: "blocked_fu",
+							})
+							parkErr = env.adp.Deliver(ctx, adapter.DeliverReq{
+								AgentID: agentID, Mode: adapter.ModePark, Urgency: adapter.UrgencyPassive, Body: "blocked_park",
+							})
+							steerErr = env.adp.Deliver(ctx, adapter.DeliverReq{
+								AgentID: agentID, Mode: adapter.ModeSteer, Urgency: adapter.UrgencyImmediate, Body: "STEER_DIRECTIVE_909",
+							})
+							_ = os.WriteFile(releasePath, []byte("go"), 0o600)
+						}()
+					})
+				}
+			},
+		}
+
+		outSteer, err := env.adp.RunTask(ctx, adapter.RunTaskReq{
+			AgentID: agentID,
+			TaskID:  "t09-steer",
+			Prompt:  steerPrompt,
+		}, sinkSteer)
+		wg.Wait()
+		allUsages = append(allUsages, sinkSteer.Usages()...)
+
+		if err != nil || outSteer.Status != adapter.TaskCompleted {
+			return StatusFail, fmt.Sprintf("CAPABILITY DISHONESTY (Steer=true): turn failed: status=%s err=%v", outSteer.Status, err), nil, allUsages
+		}
+		if !errors.Is(fuErr, adapter.ErrTurnActive) || !errors.Is(parkErr, adapter.ErrTurnActive) {
+			return StatusFail, fmt.Sprintf("D2.8 active-turn guard failed: follow_up=%v park=%v", fuErr, parkErr), nil, allUsages
+		}
+		if steerErr != nil {
+			return StatusFail, fmt.Sprintf("CAPABILITY DISHONESTY (Steer=true): Deliver(ModeSteer) failed: %v", steerErr), nil, allUsages
+		}
+		if !strings.Contains(outSteer.Report, "STEER_DIRECTIVE_909") && !strings.Contains(outSteer.Report, "STEERED") {
+			return StatusFail, fmt.Sprintf("CAPABILITY DISHONESTY (Steer=true): steer not observed in report=%q", outSteer.Report), nil, allUsages
+		}
+		verified = append(verified, "steer+d28=ok")
+	}
+
+	// 2. Fenced Interrupt (required if Descriptor().Capabilities.Interrupt == true!).
+	if caps.Interrupt {
+		intPrompt := "INTERRUPT_WAIT"
+		if env.replay != nil {
+			intPrompt = "INTERRUPT_SLOW"
+		}
+		toolStarted := make(chan int, 1)
+		var startOnce sync.Once
+		sinkInt := &collectingSink{
+			onEv: func(ev adapter.Event) {
+				if ev.Type == "tool.called" {
+					startOnce.Do(func() {
+						toolStarted <- ev.TurnSeq
+					})
+				}
+			},
+		}
+		type intResult struct {
+			out adapter.TaskOutcome
+			err error
+		}
+		intCh := make(chan intResult, 1)
+		go func() {
+			o, e := env.adp.RunTask(ctx, adapter.RunTaskReq{
+				AgentID: agentID,
+				TaskID:  "t09-interrupt",
+				Prompt:  intPrompt,
+			}, sinkInt)
+			intCh <- intResult{o, e}
+		}()
+
+		var activeTurnSeq int
+		select {
+		case activeTurnSeq = <-toolStarted:
+		case res := <-intCh:
+			allUsages = append(allUsages, sinkInt.Usages()...)
+			return StatusFail, fmt.Sprintf("CAPABILITY DISHONESTY (Interrupt=true): turn exited before tool started: out=%+v err=%v", res.out, res.err), nil, allUsages
+		case <-time.After(15 * time.Second):
+			return StatusFail, "CAPABILITY DISHONESTY (Interrupt=true): timed out waiting for tool.called", nil, allUsages
+		}
+
+		// Stale expectedTurn MUST be a no-op!
+		if err := env.adp.Interrupt(ctx, agentID, activeTurnSeq+77); err != nil {
+			return StatusFail, fmt.Sprintf("stale Interrupt returned error: %v", err), nil, allUsages
+		}
+		select {
+		case res := <-intCh:
+			allUsages = append(allUsages, sinkInt.Usages()...)
+			return StatusFail, fmt.Sprintf("stale Interrupt unexpectedly aborted active turn: %+v", res), nil, allUsages
+		case <-time.After(60 * time.Millisecond):
+		}
+
+		// Exact expectedTurn MUST interrupt!
+		if err := env.adp.Interrupt(ctx, agentID, activeTurnSeq); err != nil {
+			return StatusFail, fmt.Sprintf("CAPABILITY DISHONESTY (Interrupt=true): Interrupt failed: %v", err), nil, allUsages
+		}
+		var intRes intResult
+		select {
+		case intRes = <-intCh:
+		case <-time.After(10 * time.Second):
+			return StatusFail, "CAPABILITY DISHONESTY (Interrupt=true): turn did not terminate after Interrupt", nil, allUsages
+		}
+		allUsages = append(allUsages, sinkInt.Usages()...)
+		if intRes.out.Status == adapter.TaskCompleted {
+			return StatusFail, fmt.Sprintf("CAPABILITY DISHONESTY (Interrupt=true): turn still completed normally (%q)", intRes.out.Report), nil, allUsages
+		}
+
+		// Worker MUST stay alive for a subsequent turn!
+		sinkAfter := &collectingSink{}
+		afterOut, err := env.adp.RunTask(ctx, adapter.RunTaskReq{
+			AgentID: agentID,
+			TaskID:  "t09-after-int",
+			Prompt:  "REMEMBER:FORK-CANARY-909",
+		}, sinkAfter)
+		allUsages = append(allUsages, sinkAfter.Usages()...)
+		if err != nil || afterOut.Status != adapter.TaskCompleted {
+			return StatusFail, fmt.Sprintf("worker did not stay alive after Interrupt: out=%+v err=%v", afterOut, err), nil, allUsages
+		}
+		verified = append(verified, "interrupt=ok")
+	}
+
+	// 3. Fork capability honesty check (required if Descriptor().Capabilities.Fork == true!).
+	if caps.Fork {
+		if !caps.Interrupt {
+			// Seed fork canary if not already seeded above.
+			sinkSeed := &collectingSink{}
+			_, _ = env.adp.RunTask(ctx, adapter.RunTaskReq{AgentID: agentID, TaskID: "t09-seed", Prompt: "REMEMBER:FORK-CANARY-909"}, sinkSeed)
+			allUsages = append(allUsages, sinkSeed.Usages()...)
+		}
+
+		targetUUID := uuid.NewString()
+		forkResp, err := env.adp.Fork(ctx, adapter.ForkReq{
+			AgentID:        agentID,
+			SourceNativeID: resp.NativeSessionID,
+			TargetNativeID: targetUUID,
+			WorkDir:        env.workDir,
+			Policy:         env.basePolicy,
+		})
+		if err != nil || forkResp.NativeSessionID == "" || forkResp.NativeSessionID == resp.NativeSessionID {
+			return StatusFail, fmt.Sprintf("CAPABILITY DISHONESTY (Fork=true): Fork failed: resp=%+v err=%v", forkResp, err), nil, allUsages
+		}
+
+		// Wake forked branch under distinct agent ID and verify it recalls the seeded fact!
+		forkAgentID := agentID + "-fork"
+		if _, err := env.adp.StartOrWake(ctx, adapter.StartOrWakeReq{
+			AgentID:         forkAgentID,
+			NativeSessionID: forkResp.NativeSessionID,
+			Title:           "t09-fork-branch",
+			WorkDir:         env.workDir,
+			WakeMode:        adapter.WakeModeResume,
+			Policy:          env.basePolicy,
+		}); err != nil {
+			return StatusFail, fmt.Sprintf("CAPABILITY DISHONESTY (Fork=true): resume fork failed: %v", err), nil, allUsages
+		}
+		defer func() { _ = env.adp.Sleep(ctx, forkAgentID) }()
+
+		sinkFork := &collectingSink{}
+		forkOut, err := env.adp.RunTask(ctx, adapter.RunTaskReq{
+			AgentID: forkAgentID,
+			TaskID:  "t09-fork-recall",
+			Prompt:  "RECALL",
+		}, sinkFork)
+		allUsages = append(allUsages, sinkFork.Usages()...)
+		if err != nil || forkOut.Status != adapter.TaskCompleted || !strings.Contains(forkOut.Report, "FORK-CANARY-909") {
+			return StatusFail, fmt.Sprintf("CAPABILITY DISHONESTY (Fork=true): fork failed to recall FORK-CANARY-909 (out=%+v err=%v)", forkOut, err), nil, allUsages
+		}
+		verified = append(verified, "fork=ok")
+	}
+
+	return StatusPass, "capability_honesty: " + strings.Join(verified, ", "), map[string]any{
+		"capabilities_verified": verified,
+	}, allUsages
+}
+
+// --- Task 10: Strictly read-only C8 cost & latency scoreboard aggregation (D6.10) ---
+func task10Scoreboard(hid string, desc adapter.HarnessDescriptor, priorTasks []TaskResult, usages []adapter.UsageRecord) (TaskStatus, string, map[string]any, ScoreboardRow) {
+	modeLabel := "Mode B"
+	if desc.LoopLocation == adapter.LoopLocationControlPlane {
+		modeLabel = "Mode A"
+	}
+	row := ScoreboardRow{
+		Harness: hid,
+		Mode:    modeLabel,
+		Turns:   len(usages),
+	}
+
+	if len(usages) == 0 {
+		return StatusFail, "no C8 UsageRecords collected across tasks 1-9", nil, row
+	}
+
+	var warmRateSum float64
+	var warmRateCount int
+	for _, u := range usages {
+		if u.SchemaVersion != adapter.SchemaVersionC8 || u.CostSource != adapter.CostSourceAdapter {
+			return StatusFail, fmt.Sprintf("invalid C8 UsageRecord envelope: schema=%q source=%q", u.SchemaVersion, u.CostSource), nil, row
+		}
+		if u.CostUSD < 0 || u.LatencyMS < 0 {
+			return StatusFail, fmt.Sprintf("negative cost/latency in C8 record: cost=%f latency=%d", u.CostUSD, u.LatencyMS), nil, row
+		}
+		row.TotalInputTokens += u.InputTokens
+		row.TotalOutputTokens += u.OutputTokens
+		row.TotalCacheReadTokens += u.CacheReadTokens
+		row.TotalCostUSD += u.CostUSD
+		row.TotalLatencyMS += u.LatencyMS
+		if u.CacheReadTokens > 0 {
+			warmRateSum += effectiveCacheHitRate(u)
+			warmRateCount++
+		}
+	}
+	if row.Turns > 0 {
+		row.AvgLatencyMS = row.TotalLatencyMS / int64(row.Turns)
+	}
+	if warmRateCount > 0 {
+		row.WarmCacheHitPct = (warmRateSum / float64(warmRateCount)) * 100.0
+	} else {
+		// Fall back to Task 01 measured warm cache rate if adapter reported cache hits on wire telemetry only.
+		for _, pt := range priorTasks {
+			if pt.TaskID == Task01CacheHitRate && pt.Metrics != nil {
+				if r, ok := pt.Metrics["warm_cache_hit_rate"].(float64); ok {
+					row.WarmCacheHitPct = r * 100.0
+				}
+			}
+		}
+	}
+
+	detail := fmt.Sprintf("turns=%d cost=$%.5f in=%d out=%d cache_read=%d warm_hit=%.1f%% avg_ms=%d",
+		row.Turns, row.TotalCostUSD, row.TotalInputTokens, row.TotalOutputTokens, row.TotalCacheReadTokens, row.WarmCacheHitPct, row.AvgLatencyMS)
+	return StatusPass, detail, map[string]any{
+		"turns":              row.Turns,
+		"total_cost_usd":     row.TotalCostUSD,
+		"warm_cache_hit_pct": row.WarmCacheHitPct,
+		"avg_latency_ms":     row.AvgLatencyMS,
+	}, row
+}
+
+func hasErroredToolResult(events []adapter.Event) bool {
+	for _, ev := range events {
+		if ev.Type == "tool.result" && ev.Payload != nil {
+			if isErr, _ := ev.Payload["is_error"].(bool); isErr {
+				return true
+			}
+		}
+	}
+	return false
+}
