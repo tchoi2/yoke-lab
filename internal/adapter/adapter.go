@@ -119,6 +119,7 @@ type DeliverReq struct {
 	Mode           DeliveryMode    `json:"mode"`
 	Urgency        DeliveryUrgency `json:"urgency"`
 	Body           string          `json:"body"`
+	InboxItemID    int64           `json:"inbox_item_id,omitempty"`
 	IdempotencyKey string          `json:"idempotency_key,omitempty"`
 	DedupeKey      string          `json:"dedupe_key,omitempty"`
 }

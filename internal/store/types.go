@@ -330,6 +330,7 @@ type Submission struct {
 	Attachments     []string        `json:"attachments,omitempty"`
 	ConsumedRun     string          `json:"consumed_run,omitempty"`
 	ResponseSummary string          `json:"response_summary,omitempty"`
+	InboxItemID     int64           `json:"inbox_item_id,omitempty"`
 	CreatedSeq      int64           `json:"created_seq"`
 	SettledSeq      *int64          `json:"settled_seq,omitempty"`
 	CreatedAt       string          `json:"created_at"`

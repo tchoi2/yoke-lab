@@ -361,7 +361,7 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	if src == "" {
 		src = "api"
 	}
-	subID, err := s.mgr.SubmitWithOptions(id, sessionmanager.SubmitOptions{
+	res, err := s.mgr.SubmitWithResult(id, sessionmanager.SubmitOptions{
 		Mode:           req.DeliveryMode,
 		Source:         src,
 		Content:        req.Content,
@@ -372,7 +372,13 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	writeJSON(w, http.StatusAccepted, map[string]any{"status": "accepted", "mode": string(req.DeliveryMode), "submission_id": subID})
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"status":         "accepted",
+		"mode":           string(req.DeliveryMode),
+		"effective_mode": string(res.EffectiveMode),
+		"submission_id":  res.SubmissionID,
+		"inbox_item_id":  res.InboxItemID,
+	})
 }
 
 func (s *Server) handleSteerSubmission(w http.ResponseWriter, r *http.Request) {

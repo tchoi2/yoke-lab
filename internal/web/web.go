@@ -675,10 +675,10 @@ func (s *Server) handleUISend(w http.ResponseWriter, r *http.Request) {
 		_, _ = s.mgr.UpdateSessionConfig(id, patch)
 	}
 
-	var subID int64
+	var subRes sessionmanager.SubmitResult
 	if content != "" {
 		var err error
-		subID, err = s.mgr.SubmitWithOptions(id, sessionmanager.SubmitOptions{
+		subRes, err = s.mgr.SubmitWithResult(id, sessionmanager.SubmitOptions{
 			Mode:           mode,
 			Source:         "web",
 			Content:        content,
@@ -693,7 +693,12 @@ func (s *Server) handleUISend(w http.ResponseWriter, r *http.Request) {
 	if r.Header.Get("HX-Request") == "true" || strings.Contains(r.Header.Get("Accept"), "application/json") {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusAccepted)
-		_ = json.NewEncoder(w).Encode(map[string]any{"submission_id": subID, "mode": string(mode)})
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"submission_id":  subRes.SubmissionID,
+			"inbox_item_id":  subRes.InboxItemID,
+			"mode":           string(mode),
+			"effective_mode": string(subRes.EffectiveMode),
+		})
 		return
 	}
 	http.Redirect(w, r, "/?session="+id, http.StatusSeeOther)

@@ -442,4 +442,47 @@ func TestSubmitRoutesThroughSingleInboxWithZeroDebounceAndIdempotency(t *testing
 	if orchItems[0].Urgency != "immediate" || orchItems[0].AvailableAt != orchItems[0].CreatedAt {
 		t.Fatalf("expected 0ms debounce + immediate urgency for managed agent, got %+v", orchItems[0])
 	}
+
+	// 3. Unknown delivery mode & idle steer both report effective_mode="follow_up" to callers.
+	for _, tc := range []struct {
+		name string
+		sid  string
+		mode string
+		idem string
+	}{
+		{name: "idle_steer", sid: "ses-idle-steer-eff", mode: "steer", idem: "eff-steer-1"},
+		{name: "unknown_mode", sid: "ses-unknown-mode-eff", mode: "bogus_delivery_mode", idem: "eff-unknown-1"},
+	} {
+		freshMeta, err := cli.CreateSession(ctx, sessionmanager.CreateSessionReq{
+			ID:    tc.sid,
+			Title: "Effective Mode " + tc.name,
+			Kind:  store.KindStandard,
+			Cwd:   t.TempDir(),
+		})
+		if err != nil {
+			t.Fatalf("%s CreateSession: %v", tc.name, err)
+		}
+		body := `{"content":"check effective_mode","delivery_mode":"` + tc.mode + `","source":"api","idempotency_key":"` + tc.idem + `"}`
+		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/v1/sessions/"+freshMeta.ID+"/submissions", strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("%s NewRequest: %v", tc.name, err)
+		}
+		httpReq.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(httpReq)
+		if err != nil {
+			t.Fatalf("%s Do: %v", tc.name, err)
+		}
+		var out map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			resp.Body.Close()
+			t.Fatalf("%s decode: %v", tc.name, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusAccepted {
+			t.Fatalf("%s status=%d want 202 body=%v", tc.name, resp.StatusCode, out)
+		}
+		if out["effective_mode"] != "follow_up" {
+			t.Fatalf("%s effective_mode=%v want follow_up (body=%v)", tc.name, out["effective_mode"], out)
+		}
+	}
 }

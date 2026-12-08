@@ -176,6 +176,7 @@ CREATE TABLE IF NOT EXISTS submissions (
     attachments      TEXT NOT NULL DEFAULT '[]',
     consumed_run     TEXT NOT NULL DEFAULT '',
     response_summary TEXT NOT NULL DEFAULT '',
+    inbox_item_id    INTEGER NOT NULL DEFAULT 0,
     created_seq      INTEGER NOT NULL,
     settled_seq      INTEGER,
     created_at       TEXT NOT NULL,
@@ -407,6 +408,16 @@ func OpenSessionStore(dbPath string) (*SessionStore, error) {
 	if _, err := db.Exec(sessionSchemaSQL); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate session schema: %w", err)
+	}
+	if _, err := db.Exec(`ALTER TABLE submissions ADD COLUMN inbox_item_id INTEGER NOT NULL DEFAULT 0`); err != nil {
+		if !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+			_ = db.Close()
+			return nil, fmt.Errorf("migrate submissions inbox_item_id: %w", err)
+		}
+	}
+	if _, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_submissions_inbox_item_id ON submissions(inbox_item_id) WHERE inbox_item_id > 0`); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("create submissions inbox_item_id index: %w", err)
 	}
 	s := &SessionStore{path: dbPath, db: db}
 	if err := s.EnsureAgentAtDepth("root", "", 0, "root", ""); err != nil {
@@ -787,6 +798,14 @@ func (s *SessionStore) EnqueueSubmission(mode DeliveryMode, source, content stri
 }
 
 func (s *SessionStore) EnqueueTypedSubmission(agentID string, kind SubmissionKind, mode DeliveryMode, source, content string, attachments []string) (int64, error) {
+	id, _, err := s.EnqueueTypedSubmissionWithInboxID(agentID, kind, mode, source, content, attachments, 0)
+	return id, err
+}
+
+// EnqueueTypedSubmissionWithInboxID inserts a submission into session.db. When inboxItemID > 0,
+// the partial unique index idx_submissions_inbox_item_id absorbs duplicates via ON CONFLICT DO NOTHING,
+// making cross-DB handoffs from daemon.db inbox at-least-once and idempotent.
+func (s *SessionStore) EnqueueTypedSubmissionWithInboxID(agentID string, kind SubmissionKind, mode DeliveryMode, source, content string, attachments []string, inboxItemID int64) (int64, bool, error) {
 	if agentID == "" {
 		agentID = "root"
 	}
@@ -794,21 +813,77 @@ func (s *SessionStore) EnqueueTypedSubmission(agentID string, kind SubmissionKin
 		mode = DeliveryFollowUp
 	}
 	kind = submissionKindForMode(mode, kind)
+	if inboxItemID > 0 {
+		if existingID, found, gerr := s.GetSubmissionIDByInboxItemID(inboxItemID); gerr != nil {
+			return 0, false, gerr
+		} else if found {
+			return existingID, false, nil
+		}
+	}
 	seq, err := s.NextSeq("sub_queued")
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	attJSON, _ := json.Marshal(attachments)
+	if inboxItemID > 0 {
+		var id int64
+		err = s.db.QueryRow(`
+			INSERT INTO submissions (agent_id, kind, delivery_mode, state, source, content, attachments, inbox_item_id, created_seq, created_at)
+			VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(inbox_item_id) WHERE inbox_item_id > 0 DO NOTHING
+			RETURNING id`,
+			agentID, string(kind), string(mode), source, content, string(attJSON), inboxItemID, seq, nowUTC(),
+		).Scan(&id)
+		if errors.Is(err, sql.ErrNoRows) {
+			existingID, found, gerr := s.GetSubmissionIDByInboxItemID(inboxItemID)
+			if gerr != nil {
+				return 0, false, gerr
+			}
+			if !found {
+				return 0, false, fmt.Errorf("submission conflict for inbox_item_id=%d not found", inboxItemID)
+			}
+			return existingID, false, nil
+		}
+		if err != nil {
+			return 0, false, err
+		}
+		s.TouchUpdated()
+		return id, true, nil
+	}
 	res, err := s.db.Exec(`
-		INSERT INTO submissions (agent_id, kind, delivery_mode, state, source, content, attachments, created_seq, created_at)
-		VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?)`,
+		INSERT INTO submissions (agent_id, kind, delivery_mode, state, source, content, attachments, inbox_item_id, created_seq, created_at)
+		VALUES (?, ?, ?, 'queued', ?, ?, ?, 0, ?, ?)`,
 		agentID, string(kind), string(mode), source, content, string(attJSON), seq, nowUTC(),
 	)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	s.TouchUpdated()
-	return res.LastInsertId()
+	id, err := res.LastInsertId()
+	return id, err == nil, err
+}
+
+// GetSubmissionIDByInboxItemID looks up an existing session.db submission keyed by daemon.db inbox_item_id.
+func (s *SessionStore) GetSubmissionIDByInboxItemID(inboxItemID int64) (int64, bool, error) {
+	if inboxItemID <= 0 {
+		return 0, false, nil
+	}
+	var id int64
+	err := s.db.QueryRow(`SELECT id FROM submissions WHERE inbox_item_id = ?`, inboxItemID).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return id, true, nil
+}
+
+// CountSubmissions returns the total number of submission rows recorded in this session store.
+func (s *SessionStore) CountSubmissions() (int, error) {
+	var cnt int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM submissions`).Scan(&cnt)
+	return cnt, err
 }
 
 // PromoteSubmissionToSteer converts a queued request/message into an immediate mid-turn steer

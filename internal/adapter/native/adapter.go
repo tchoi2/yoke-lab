@@ -1014,7 +1014,7 @@ func (a *Adapter) Deliver(_ context.Context, req adapter.DeliverReq) error {
 				w.storeMu.RUnlock()
 				return adapter.ErrNotAwake
 			}
-			_, err := st.EnqueueTypedSubmission("root", store.SubKindMessage, store.DeliverySteer, "steer", req.Body, nil)
+			_, _, err := st.EnqueueTypedSubmissionWithInboxID("root", store.SubKindMessage, store.DeliverySteer, "steer", req.Body, nil, req.InboxItemID)
 			w.storeMu.RUnlock()
 			return err
 		case adapter.ModeFollowUp, adapter.ModePark:
@@ -1046,7 +1046,7 @@ func (a *Adapter) Deliver(_ context.Context, req adapter.DeliverReq) error {
 		w.storeMu.RUnlock()
 		return adapter.ErrNotAwake
 	}
-	_, err := st.EnqueueTypedSubmission("root", kind, dm, string(req.Mode), req.Body, nil)
+	_, _, err := st.EnqueueTypedSubmissionWithInboxID("root", kind, dm, string(req.Mode), req.Body, nil, req.InboxItemID)
 	w.storeMu.RUnlock()
 	return err
 }
