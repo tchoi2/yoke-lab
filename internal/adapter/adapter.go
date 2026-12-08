@@ -80,6 +80,7 @@ type StartOrWakeReq struct {
 	WakeMode        WakeMode      `json:"wake_mode,omitempty"`
 	Policy          PolicyProfile `json:"policy"`
 	HolderID        string        `json:"holder_id,omitempty"`
+	Role            string        `json:"role,omitempty"`
 }
 
 // StartOrWakeResp describes the live worker acquired by StartOrWake.

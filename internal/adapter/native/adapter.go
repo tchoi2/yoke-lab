@@ -595,7 +595,7 @@ func (a *Adapter) StartOrWake(ctx context.Context, req adapter.StartOrWakeReq) (
 	}
 
 	// Acquire single-writer headless lease in store.Store BEFORE opening session.db.
-	lease, err := a.cfg.Store.AcquireSessionLease(sessionKey, holderID, "headless", a.cfg.LeaseTTL, a.now())
+	lease, err := a.cfg.Store.AcquireSessionLeaseWithRole(sessionKey, holderID, "headless", req.Role, a.cfg.LeaseTTL, a.now())
 	if err != nil {
 		return adapter.StartOrWakeResp{}, err
 	}

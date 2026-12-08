@@ -3,6 +3,7 @@ package spec
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -11,6 +12,9 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
+
+	"github.com/tchoi2/tawl/internal/store"
 )
 
 const (
@@ -18,50 +22,83 @@ const (
 	SourceFile    = "file"
 )
 
+// SpecBlobStore persists content-addressed AgentSpec raw bytes across daemon restarts (D3.1/D3.2).
+type SpecBlobStore interface {
+	PutSpecBlob(blob store.SpecBlob, now time.Time) error
+	GetSpecBlobByHash(hashOrPrefix string) (store.SpecBlob, error)
+}
+
 // IndexedSpec is an immutable indexed AgentSpec entry with its git-blob content hash and dirty flag.
 type IndexedSpec struct {
-	Ref    string    `json:"ref"`
-	Name   string    `json:"name"`
-	Hash   string    `json:"hash"`
-	Source string    `json:"source"`
-	Path   string    `json:"path,omitempty"`
-	Dirty  bool      `json:"dirty"`
-	Spec   AgentSpec `json:"spec"`
+	Ref      string    `json:"ref"`
+	Name     string    `json:"name"`
+	Hash     string    `json:"hash"`
+	FullHash string    `json:"full_hash,omitempty"`
+	Source   string    `json:"source"`
+	Path     string    `json:"path,omitempty"`
+	Dirty    bool      `json:"dirty"`
+	Spec     AgentSpec `json:"spec"`
+	raw      []byte
+}
+
+// CanonicalPin returns the sticky full-hash pin `spec:<name>@<64-hex-hash>`.
+func (s IndexedSpec) CanonicalPin() string {
+	h := s.FullHash
+	if h == "" {
+		h = s.Hash
+	}
+	return fmt.Sprintf("spec:%s@%s", s.Name, h)
 }
 
 // Clone returns a deep copy of the IndexedSpec.
 func (s IndexedSpec) Clone() IndexedSpec {
 	out := s
 	out.Spec = s.Spec.Clone()
+	if s.raw != nil {
+		out.raw = append([]byte(nil), s.raw...)
+	}
 	return out
+}
+
+// FullContentHash computes the full 64-char lowercase hex git-blob SHA-256 digest
+// purely from the spec file content bytes (D3.1; never repo HEAD commit SHA).
+func FullContentHash(raw []byte) string {
+	h := sha256.New()
+	_, _ = fmt.Fprintf(h, "blob %d\x00", len(raw))
+	_, _ = h.Write(raw)
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // ContentHash computes a deterministic git-blob style SHA-256 short 12-char hex digest
 // purely from the spec file content bytes (D3.1; never repo HEAD commit SHA).
 func ContentHash(raw []byte) string {
-	h := sha256.New()
-	_, _ = fmt.Fprintf(h, "blob %d\x00", len(raw))
-	_, _ = h.Write(raw)
-	return hex.EncodeToString(h.Sum(nil))[:12]
+	return FullContentHash(raw)[:12]
 }
 
 // Index holds built-in presets and optional git-backed disk AgentSpecs pinned by content hash.
 type Index struct {
-	reloadMu sync.Mutex
-	mu       sync.RWMutex
-	specsDir string
-	builtins map[string]IndexedSpec
-	byName   map[string]IndexedSpec
-	byPin    map[string]IndexedSpec // key: "<name>@<hash>"
+	reloadMu  sync.Mutex
+	mu        sync.RWMutex
+	specsDir  string
+	blobStore SpecBlobStore
+	builtins  map[string]IndexedSpec
+	byName    map[string]IndexedSpec
+	byPin     map[string]IndexedSpec // key: "<name>@<full-64-hex-hash>"
 }
 
 // NewIndex initializes the spec index with the 6 built-in presets and scans specsDir if non-empty.
 func NewIndex(specsDir string) (*Index, error) {
+	return NewIndexWithBlobStore(specsDir, nil)
+}
+
+// NewIndexWithBlobStore initializes the spec index backed by an optional restart-durable SpecBlobStore.
+func NewIndexWithBlobStore(specsDir string, blobStore SpecBlobStore) (*Index, error) {
 	idx := &Index{
-		specsDir: strings.TrimSpace(specsDir),
-		builtins: make(map[string]IndexedSpec, len(builtinPresets)),
-		byName:   make(map[string]IndexedSpec, len(builtinPresets)),
-		byPin:    make(map[string]IndexedSpec, len(builtinPresets)),
+		specsDir:  strings.TrimSpace(specsDir),
+		blobStore: blobStore,
+		builtins:  make(map[string]IndexedSpec, len(builtinPresets)),
+		byName:    make(map[string]IndexedSpec, len(builtinPresets)),
+		byPin:     make(map[string]IndexedSpec, len(builtinPresets)),
 	}
 	for _, p := range builtinPresets {
 		raw := []byte(p.toml)
@@ -69,18 +106,22 @@ func NewIndex(specsDir string) (*Index, error) {
 		if err != nil {
 			return nil, fmt.Errorf("builtin preset %q: %w", p.name, err)
 		}
-		hash := ContentHash(raw)
+		fullHash := FullContentHash(raw)
+		shortHash := fullHash[:12]
 		entry := IndexedSpec{
-			Ref:    fmt.Sprintf("spec:%s@%s", sp.Metadata.Name, hash),
-			Name:   sp.Metadata.Name,
-			Hash:   hash,
-			Source: SourceBuiltin,
-			Dirty:  false,
-			Spec:   sp,
+			Ref:      fmt.Sprintf("spec:%s@%s", sp.Metadata.Name, shortHash),
+			Name:     sp.Metadata.Name,
+			Hash:     shortHash,
+			FullHash: fullHash,
+			Source:   SourceBuiltin,
+			Dirty:    false,
+			Spec:     sp,
+			raw:      append([]byte(nil), raw...),
 		}
 		idx.builtins[entry.Name] = entry
 		idx.byName[entry.Name] = entry
-		idx.byPin[entry.Name+"@"+entry.Hash] = entry
+		idx.byPin[entry.Name+"@"+entry.FullHash] = entry
+		idx.persistBlob(entry)
 	}
 	if idx.specsDir != "" {
 		if err := idx.Reload(); err != nil {
@@ -88,6 +129,42 @@ func NewIndex(specsDir string) (*Index, error) {
 		}
 	}
 	return idx, nil
+}
+
+// SetBlobStore attaches a SpecBlobStore and persists currently indexed blobs.
+func (idx *Index) SetBlobStore(blobStore SpecBlobStore) {
+	idx.mu.Lock()
+	idx.blobStore = blobStore
+	entries := make([]IndexedSpec, 0, len(idx.byPin))
+	for _, e := range idx.byPin {
+		entries = append(entries, e)
+	}
+	idx.mu.Unlock()
+	for _, e := range entries {
+		idx.persistBlob(e)
+	}
+}
+
+func (idx *Index) persistBlob(entry IndexedSpec) {
+	idx.mu.RLock()
+	bs := idx.blobStore
+	idx.mu.RUnlock()
+	if bs == nil || len(entry.raw) == 0 || len(entry.FullHash) != 64 {
+		return
+	}
+	src := entry.Source
+	if src == "" {
+		src = SourceFile
+	}
+	if entry.Dirty {
+		src += ":dirty"
+	}
+	_ = bs.PutSpecBlob(store.SpecBlob{
+		Hash:   entry.FullHash,
+		Name:   entry.Name,
+		Raw:    entry.raw,
+		Source: src,
+	}, time.Now().UTC())
 }
 
 // SpecsDir returns the configured specs directory path, if any.
@@ -118,23 +195,28 @@ func (idx *Index) Reload() error {
 	}
 
 	idx.mu.Lock()
-	defer idx.mu.Unlock()
-
 	nextByName := make(map[string]IndexedSpec, len(idx.builtins)+len(diskEntries))
+	var toPersist []IndexedSpec
 	for name, entry := range idx.builtins {
 		nextByName[name] = entry
-		idx.byPin[entry.Name+"@"+entry.Hash] = entry
+		idx.byPin[entry.Name+"@"+entry.FullHash] = entry
 	}
 	for _, entry := range diskEntries {
 		nextByName[entry.Name] = entry
-		pinKey := entry.Name + "@" + entry.Hash
-		if b, isBuiltin := idx.builtins[entry.Name]; isBuiltin && b.Hash == entry.Hash {
+		pinKey := entry.Name + "@" + entry.FullHash
+		if b, isBuiltin := idx.builtins[entry.Name]; isBuiltin && b.FullHash == entry.FullHash {
 			// Built-in immutable blob pin stays clean even if an untracked identical copy exists on disk.
 			continue
 		}
 		idx.byPin[pinKey] = entry
+		toPersist = append(toPersist, entry)
 	}
 	idx.byName = nextByName
+	idx.mu.Unlock()
+
+	for _, e := range toPersist {
+		idx.persistBlob(e)
+	}
 	return nil
 }
 
@@ -187,16 +269,19 @@ func scanSpecsDir(dir string) ([]IndexedSpec, error) {
 			return nil, fmt.Errorf("duplicate spec metadata.name %q in %q and %q: %w", sp.Metadata.Name, prevPath, absPath, ErrInvalidSpec)
 		}
 		seenNames[sp.Metadata.Name] = absPath
-		hash := ContentHash(raw)
+		fullHash := FullContentHash(raw)
+		shortHash := fullHash[:12]
 		dirty := isGitFileDirty(absPath)
 		entries = append(entries, IndexedSpec{
-			Ref:    fmt.Sprintf("spec:%s@%s", sp.Metadata.Name, hash),
-			Name:   sp.Metadata.Name,
-			Hash:   hash,
-			Source: SourceFile,
-			Path:   absPath,
-			Dirty:  dirty,
-			Spec:   sp,
+			Ref:      fmt.Sprintf("spec:%s@%s", sp.Metadata.Name, shortHash),
+			Name:     sp.Metadata.Name,
+			Hash:     shortHash,
+			FullHash: fullHash,
+			Source:   SourceFile,
+			Path:     absPath,
+			Dirty:    dirty,
+			Spec:     sp,
+			raw:      append([]byte(nil), raw...),
 		})
 	}
 	return entries, nil
@@ -261,8 +346,40 @@ func (idx *Index) List() []IndexedSpec {
 	return out
 }
 
+func parseStoredBlob(blob store.SpecBlob) (IndexedSpec, error) {
+	format := ".toml"
+	if trimmed := strings.TrimSpace(string(blob.Raw)); strings.HasPrefix(trimmed, "{") {
+		format = ".json"
+	}
+	sp, err := ParseBytes(blob.Raw, format)
+	if err != nil {
+		return IndexedSpec{}, err
+	}
+	fullHash := strings.ToLower(strings.TrimSpace(blob.Hash))
+	if len(fullHash) < 12 {
+		fullHash = FullContentHash(blob.Raw)
+	}
+	shortHash := fullHash[:12]
+	dirty := strings.HasSuffix(blob.Source, ":dirty")
+	source := strings.TrimSuffix(blob.Source, ":dirty")
+	if source == "" {
+		source = SourceFile
+	}
+	return IndexedSpec{
+		Ref:      fmt.Sprintf("spec:%s@%s", sp.Metadata.Name, shortHash),
+		Name:     sp.Metadata.Name,
+		Hash:     shortHash,
+		FullHash: fullHash,
+		Source:   source,
+		Dirty:    dirty,
+		Spec:     sp,
+		raw:      append([]byte(nil), blob.Raw...),
+	}, nil
+}
+
 // Resolve resolves `spec:<role>@<hash>`, `spec:<role>`, `<role>@<hash>`, or `<role>`.
-// Exact @<hash> lookups return that exact pinned blob (ErrNotFound if unknown).
+// Exact @<hash> lookups accept full 64-hex hashes or unambiguous >=12-hex prefixes,
+// falling back to SpecBlobStore when a pin is not in memory after daemon restart.
 // When remotePlacement is true and the resolved spec is dirty, Resolve fails closed with ErrDirtySpecRemote.
 func (idx *Index) Resolve(ref string, remotePlacement bool) (IndexedSpec, error) {
 	trimmed := strings.TrimSpace(ref)
@@ -272,19 +389,72 @@ func (idx *Index) Resolve(ref string, remotePlacement bool) (IndexedSpec, error)
 		return IndexedSpec{}, fmt.Errorf("empty spec ref: %w", ErrNotFound)
 	}
 
-	idx.mu.RLock()
 	var entry IndexedSpec
 	var ok bool
+
 	if name, hash, hasAt := strings.Cut(body, "@"); hasAt {
 		name = strings.TrimSpace(name)
-		hash = strings.TrimSpace(hash)
-		if name != "" && hash != "" {
+		hash = strings.ToLower(strings.TrimSpace(hash))
+		if name == "" || len(hash) < 12 {
+			return IndexedSpec{}, fmt.Errorf("spec %q: %w", ref, ErrNotFound)
+		}
+
+		idx.mu.RLock()
+		bs := idx.blobStore
+		if len(hash) == 64 {
 			entry, ok = idx.byPin[name+"@"+hash]
+		} else {
+			var matches []IndexedSpec
+			prefix := name + "@" + hash
+			for k, v := range idx.byPin {
+				if strings.HasPrefix(k, prefix) {
+					matches = append(matches, v)
+				}
+			}
+			if len(matches) > 1 {
+				idx.mu.RUnlock()
+				return IndexedSpec{}, fmt.Errorf("spec %q: %w", ref, ErrAmbiguousHash)
+			}
+			if len(matches) == 1 {
+				entry = matches[0]
+				ok = true
+			}
+		}
+		idx.mu.RUnlock()
+
+		// For prefix queries with a backing blob store, also check blob store to detect
+		// cross-restart collisions or retrieve historical pins not currently in memory.
+		if bs != nil && (!ok || len(hash) < 64) {
+			blob, berr := bs.GetSpecBlobByHash(hash)
+			if errors.Is(berr, store.ErrAmbiguousSpecHash) {
+				return IndexedSpec{}, fmt.Errorf("spec %q: %w", ref, ErrAmbiguousHash)
+			}
+			if berr == nil {
+				if blob.Name != name {
+					if !ok {
+						return IndexedSpec{}, fmt.Errorf("spec %q: %w", ref, ErrNotFound)
+					}
+				} else if !ok {
+					parsed, perr := parseStoredBlob(blob)
+					if perr != nil {
+						return IndexedSpec{}, fmt.Errorf("parse stored spec %q: %w", ref, perr)
+					}
+					idx.mu.Lock()
+					idx.byPin[parsed.Name+"@"+parsed.FullHash] = parsed
+					idx.mu.Unlock()
+					entry = parsed
+					ok = true
+				}
+			}
 		}
 	} else {
+		idx.mu.RLock()
 		entry, ok = idx.byName[body]
+		idx.mu.RUnlock()
+		if ok {
+			idx.persistBlob(entry)
+		}
 	}
-	idx.mu.RUnlock()
 
 	if !ok {
 		return IndexedSpec{}, fmt.Errorf("spec %q: %w", ref, ErrNotFound)

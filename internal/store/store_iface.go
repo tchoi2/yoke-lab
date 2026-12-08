@@ -39,9 +39,11 @@ type Store interface {
 	RemoveExternalLink(agentID, linkID string) error
 	// M2 single-writer session leases and cumulative cost watermarks (Postgres-portable).
 	AcquireSessionLease(sessionKey, holderID, mode string, ttl time.Duration, now time.Time) (SessionLease, error)
+	AcquireSessionLeaseWithRole(sessionKey, holderID, mode, role string, ttl time.Duration, now time.Time) (SessionLease, error)
 	RenewSessionLease(sessionKey, holderID string, fenceToken int64, ttl time.Duration, now time.Time) (SessionLease, error)
 	ReleaseSessionLease(sessionKey, holderID string, fenceToken int64) error
 	GetSessionLease(sessionKey string) (SessionLease, error)
+	CountActiveLeasesByRole(now time.Time) (map[string]int, error)
 	GetCostWatermark(harness, nativeSessionID string) (prevTotalUSD float64, found bool, err error)
 	RecordCumulativeCost(harness, nativeSessionID string, curTotalUSD float64, now time.Time) (deltaUSD float64, reset bool, err error)
 
@@ -51,6 +53,28 @@ type Store interface {
 	SweepStaleExternalProcesses(localHost string, heartbeatTTL time.Duration, pidAlive func(int) bool, now time.Time) (int, error)
 	RetireAgent(id string, childPolicy RetireChildPolicy, now time.Time) (Agent, error)
 	ListActiveExternalProcesses() ([]ExternalProcessView, error)
+
+	// M2 Phase 2 durable orchestrator state, fenced atomic transitions, single inbox, outbox, and spec blobs.
+	PutSpecBlob(blob SpecBlob, now time.Time) error
+	GetSpecBlobByHash(hashOrPrefix string) (SpecBlob, error)
+	EnqueueInboxAndScheduleWake(req EnqueueInboxReq, now time.Time) (InboxItem, error)
+	MarkInboxItemDelivered(id int64, now time.Time) (bool, error)
+	ClaimDueTimers(fence LeaderFence, limit int, now time.Time) ([]WakeTimer, error)
+	ScheduleWakeTimer(fence LeaderFence, agentID, kind, dedupeKey, payloadJSON string, wakeAt, now time.Time) error
+	CancelAgentTimers(fence LeaderFence, agentID, kind string, now time.Time) error
+	DrainAgentInbox(fence LeaderFence, agentID string, now time.Time) ([]InboxItem, error)
+	ListAgentInbox(agentID, state string, limit int) ([]InboxItem, error)
+	CountQueuedInbox(agentID string) (int, error)
+	ListAgentsWithDueWork(now time.Time) ([]string, error)
+	CommitTurnOutcome(fence LeaderFence, req CommitTurnOutcomeReq, now time.Time) error
+	TransitionAgentState(fence LeaderFence, agentID string, state AgentState, idleWarmUntil string, outboxItems []OutboxItem, now time.Time) error
+	ClaimPendingOutbox(fence LeaderFence, limit int, now time.Time) ([]OutboxItem, error)
+	MarkOutboxSent(fence LeaderFence, id int64, now time.Time) error
+	RescheduleOutboxRetry(fence LeaderFence, id int64, nextRetryAt time.Time, lastErr string, now time.Time) error
+	UpsertManagedAgent(a Agent, parentID, workDir string, now time.Time) error
+	GetAgentParentID(agentID string) (string, error)
+	GetAgentWorkDir(agentID string) (string, error)
+	HasOpenApprovals(agentID string, now time.Time) (bool, error)
 }
 
 var _ Store = (*DaemonStore)(nil)

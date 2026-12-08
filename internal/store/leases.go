@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 )
 
@@ -25,7 +26,8 @@ func formatLeaseTime(t time.Time) string {
 type SessionLease struct {
 	SessionKey string `json:"session_key"`
 	HolderID   string `json:"holder_id"`
-	Mode       string `json:"mode"` // "headless" | "pty"
+	Mode       string `json:"mode"` // "headless" | "pty" | "orchestrator"
+	Role       string `json:"role,omitempty"`
 	FenceToken int64  `json:"fence_token"`
 	AcquiredAt string `json:"acquired_at"`
 	ExpiresAt  string `json:"expires_at"`
@@ -35,11 +37,13 @@ const leasesSchemaSQL = `
 CREATE TABLE IF NOT EXISTS session_leases (
     session_key TEXT PRIMARY KEY,
     holder_id   TEXT NOT NULL,
-    mode        TEXT NOT NULL CHECK (mode IN ('headless','pty')),
+    mode        TEXT NOT NULL CHECK (mode IN ('headless','pty','orchestrator')),
+    role        TEXT NOT NULL DEFAULT '',
     fence_token INTEGER NOT NULL DEFAULT 1,
     acquired_at TEXT NOT NULL,
     expires_at  TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_session_leases_mode_exp ON session_leases(mode, expires_at, role);
 
 CREATE TABLE IF NOT EXISTS cost_watermarks (
     harness           TEXT NOT NULL,
@@ -51,6 +55,58 @@ CREATE TABLE IF NOT EXISTS cost_watermarks (
 `
 
 func migrateLeasesSchema(db *sql.DB) error {
+	var existingDDL string
+	err := db.QueryRow(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'session_leases'`).Scan(&existingDDL)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("inspect session_leases ddl: %w", err)
+	}
+	if err == nil && existingDDL != "" {
+		hasOrchestrator := strings.Contains(existingDDL, "'orchestrator'")
+		hasRole := strings.Contains(strings.ToLower(existingDDL), "role")
+		if !hasOrchestrator || !hasRole {
+			tx, berr := db.Begin()
+			if berr != nil {
+				return fmt.Errorf("begin session_leases upgrade: %w", berr)
+			}
+			defer func() { _ = tx.Rollback() }()
+
+			if _, err := tx.Exec(`
+				CREATE TABLE session_leases_v2 (
+					session_key TEXT PRIMARY KEY,
+					holder_id   TEXT NOT NULL,
+					mode        TEXT NOT NULL CHECK (mode IN ('headless','pty','orchestrator')),
+					role        TEXT NOT NULL DEFAULT '',
+					fence_token INTEGER NOT NULL DEFAULT 1,
+					acquired_at TEXT NOT NULL,
+					expires_at  TEXT NOT NULL
+				)`); err != nil {
+				return fmt.Errorf("create session_leases_v2: %w", err)
+			}
+			copySQL := `
+				INSERT INTO session_leases_v2 (session_key, holder_id, mode, role, fence_token, acquired_at, expires_at)
+				SELECT session_key, holder_id, mode, '', fence_token, acquired_at, expires_at
+				FROM session_leases`
+			if hasRole {
+				copySQL = `
+				INSERT INTO session_leases_v2 (session_key, holder_id, mode, role, fence_token, acquired_at, expires_at)
+				SELECT session_key, holder_id, mode, role, fence_token, acquired_at, expires_at
+				FROM session_leases`
+			}
+			if _, err := tx.Exec(copySQL); err != nil {
+				return fmt.Errorf("copy session_leases rows: %w", err)
+			}
+			if _, err := tx.Exec(`DROP TABLE session_leases`); err != nil {
+				return fmt.Errorf("drop legacy session_leases: %w", err)
+			}
+			if _, err := tx.Exec(`ALTER TABLE session_leases_v2 RENAME TO session_leases`); err != nil {
+				return fmt.Errorf("rename session_leases_v2: %w", err)
+			}
+			if err := tx.Commit(); err != nil {
+				return fmt.Errorf("commit session_leases upgrade: %w", err)
+			}
+		}
+	}
+
 	if _, err := db.Exec(leasesSchemaSQL); err != nil {
 		return fmt.Errorf("create leases/watermarks schema: %w", err)
 	}
@@ -60,13 +116,19 @@ func migrateLeasesSchema(db *sql.DB) error {
 // AcquireSessionLease atomically acquires or re-acquires the single-writer lease for sessionKey.
 // Returns ErrLeaseHeld if another holder holds a non-expired lease.
 func (d *DaemonStore) AcquireSessionLease(sessionKey, holderID, mode string, ttl time.Duration, now time.Time) (SessionLease, error) {
+	return d.AcquireSessionLeaseWithRole(sessionKey, holderID, mode, "", ttl, now)
+}
+
+// AcquireSessionLeaseWithRole atomically acquires or re-acquires a lease tagged with the agent's role
+// so the orchestrator can derive active role concurrency counts from DB state on startup/failover.
+func (d *DaemonStore) AcquireSessionLeaseWithRole(sessionKey, holderID, mode, role string, ttl time.Duration, now time.Time) (SessionLease, error) {
 	if sessionKey == "" {
 		return SessionLease{}, fmt.Errorf("acquire session lease: empty session_key")
 	}
 	if holderID == "" {
 		return SessionLease{}, fmt.Errorf("acquire session lease: empty holder_id")
 	}
-	if mode != "headless" && mode != "pty" {
+	if mode != "headless" && mode != "pty" && mode != "orchestrator" {
 		return SessionLease{}, fmt.Errorf("acquire session lease: invalid mode %q", mode)
 	}
 	if ttl <= 0 {
@@ -76,23 +138,25 @@ func (d *DaemonStore) AcquireSessionLease(sessionKey, holderID, mode string, ttl
 		now = time.Now().UTC()
 	}
 
+	role = strings.TrimSpace(role)
 	nowStr := formatLeaseTime(now)
 	expStr := formatLeaseTime(now.Add(ttl))
 
 	var l SessionLease
 	err := d.db.QueryRow(`
-		INSERT INTO session_leases (session_key, holder_id, mode, fence_token, acquired_at, expires_at)
-		VALUES (?, ?, ?, 1, ?, ?)
+		INSERT INTO session_leases (session_key, holder_id, mode, role, fence_token, acquired_at, expires_at)
+		VALUES (?, ?, ?, ?, 1, ?, ?)
 		ON CONFLICT(session_key) DO UPDATE SET
 			holder_id   = excluded.holder_id,
 			mode        = excluded.mode,
+			role        = excluded.role,
 			fence_token = session_leases.fence_token + 1,
 			acquired_at = excluded.acquired_at,
 			expires_at  = excluded.expires_at
 		WHERE session_leases.expires_at < ? OR session_leases.holder_id = ?
-		RETURNING session_key, holder_id, mode, fence_token, acquired_at, expires_at`,
-		sessionKey, holderID, mode, nowStr, expStr, nowStr, holderID,
-	).Scan(&l.SessionKey, &l.HolderID, &l.Mode, &l.FenceToken, &l.AcquiredAt, &l.ExpiresAt)
+		RETURNING session_key, holder_id, mode, role, fence_token, acquired_at, expires_at`,
+		sessionKey, holderID, mode, role, nowStr, expStr, nowStr, holderID,
+	).Scan(&l.SessionKey, &l.HolderID, &l.Mode, &l.Role, &l.FenceToken, &l.AcquiredAt, &l.ExpiresAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return SessionLease{}, ErrLeaseHeld
 	}
@@ -118,9 +182,9 @@ func (d *DaemonStore) RenewSessionLease(sessionKey, holderID string, fenceToken 
 		UPDATE session_leases
 		SET expires_at = ?
 		WHERE session_key = ? AND holder_id = ? AND fence_token = ?
-		RETURNING session_key, holder_id, mode, fence_token, acquired_at, expires_at`,
+		RETURNING session_key, holder_id, mode, role, fence_token, acquired_at, expires_at`,
 		expStr, sessionKey, holderID, fenceToken,
-	).Scan(&l.SessionKey, &l.HolderID, &l.Mode, &l.FenceToken, &l.AcquiredAt, &l.ExpiresAt)
+	).Scan(&l.SessionKey, &l.HolderID, &l.Mode, &l.Role, &l.FenceToken, &l.AcquiredAt, &l.ExpiresAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return SessionLease{}, ErrLeaseLost
 	}
@@ -145,11 +209,11 @@ func (d *DaemonStore) ReleaseSessionLease(sessionKey, holderID string, fenceToke
 func (d *DaemonStore) GetSessionLease(sessionKey string) (SessionLease, error) {
 	var l SessionLease
 	err := d.db.QueryRow(`
-		SELECT session_key, holder_id, mode, fence_token, acquired_at, expires_at
+		SELECT session_key, holder_id, mode, role, fence_token, acquired_at, expires_at
 		FROM session_leases
 		WHERE session_key = ?`,
 		sessionKey,
-	).Scan(&l.SessionKey, &l.HolderID, &l.Mode, &l.FenceToken, &l.AcquiredAt, &l.ExpiresAt)
+	).Scan(&l.SessionKey, &l.HolderID, &l.Mode, &l.Role, &l.FenceToken, &l.AcquiredAt, &l.ExpiresAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return SessionLease{}, fmt.Errorf("session lease %q: %w", sessionKey, ErrNotFound)
 	}
@@ -157,6 +221,35 @@ func (d *DaemonStore) GetSessionLease(sessionKey string) (SessionLease, error) {
 		return SessionLease{}, err
 	}
 	return l, nil
+}
+
+// CountActiveLeasesByRole returns active non-expired worker/session lease counts grouped by role.
+func (d *DaemonStore) CountActiveLeasesByRole(now time.Time) (map[string]int, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	rows, err := d.db.Query(`
+		SELECT role, COUNT(*)
+		FROM session_leases
+		WHERE mode IN ('headless','pty') AND expires_at >= ?
+		GROUP BY role`,
+		formatLeaseTime(now),
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	counts := make(map[string]int)
+	for rows.Next() {
+		var role string
+		var cnt int
+		if err := rows.Scan(&role, &cnt); err != nil {
+			return nil, err
+		}
+		counts[role] = cnt
+	}
+	return counts, rows.Err()
 }
 
 // GetCostWatermark returns the persisted cumulative USD watermark for (harness, nativeSessionID).

@@ -121,6 +121,10 @@ func OpenDaemonStore(dbPath string) (*DaemonStore, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate leases schema: %w", err)
 	}
+	if err := migrateOrchestratorSchema(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate orchestrator schema: %w", err)
+	}
 	return &DaemonStore{path: dbPath, db: db}, nil
 }
 

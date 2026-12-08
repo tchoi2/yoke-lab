@@ -23,6 +23,7 @@ const (
 
 var (
 	ErrNotFound              = errors.New("spec not found")
+	ErrAmbiguousHash         = errors.New("ambiguous spec hash prefix")
 	ErrExtendsUnsupported    = errors.New("spec inheritance (extends) is not supported in v1; specs must be flat files")
 	ErrInvalidSpec           = errors.New("invalid agent spec")
 	ErrDirtySpecRemote       = errors.New("dirty spec is not allowed for remote placement")

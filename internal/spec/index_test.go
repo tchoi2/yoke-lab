@@ -8,6 +8,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/tchoi2/tawl/internal/store"
 )
 
 func runGit(t *testing.T, dir string, args ...string) {
@@ -402,4 +405,110 @@ min_isolation = "I2"
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestSpecIndexRestartDurableSpecBlobsAndAmbiguousPrefix(t *testing.T) {
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "daemon.db")
+	repo := filepath.Join(tmp, "specs")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repo, "init")
+
+	specPath := filepath.Join(repo, "auditor.toml")
+	v1Doc := `
+[metadata]
+name = "auditor"
+description = "Auditor v1"
+
+[execution]
+harnesses = ["tawl-native"]
+min_isolation = "I0"
+may_spawn = false
+
+[payload]
+instructions = "Audit v1 rules."
+trimmed = true
+`
+	if err := os.WriteFile(specPath, []byte(v1Doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repo, "add", "auditor.toml")
+	runGit(t, repo, "commit", "-m", "v1")
+
+	ds1, err := store.OpenDaemonStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenDaemonStore #1: %v", err)
+	}
+	idx1, err := NewIndexWithBlobStore(repo, ds1)
+	if err != nil {
+		t.Fatalf("NewIndexWithBlobStore #1: %v", err)
+	}
+	v1, err := idx1.Resolve("spec:auditor", true)
+	if err != nil {
+		t.Fatalf("Resolve v1: %v", err)
+	}
+	if len(v1.FullHash) != 64 || v1.Dirty {
+		t.Fatalf("unexpected v1 metadata: %+v", v1)
+	}
+	if err := ds1.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Mutate spec on disk to v2 and commit while daemon is offline.
+	v2Doc := strings.ReplaceAll(v1Doc, "Auditor v1", "Auditor v2")
+	if err := os.WriteFile(specPath, []byte(v2Doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repo, "add", "auditor.toml")
+	runGit(t, repo, "commit", "-m", "v2")
+
+	// Simulate full restart: fresh DaemonStore + fresh spec.Index.
+	ds2, err := store.OpenDaemonStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenDaemonStore #2: %v", err)
+	}
+	defer ds2.Close()
+
+	idx2, err := NewIndexWithBlobStore(repo, ds2)
+	if err != nil {
+		t.Fatalf("NewIndexWithBlobStore #2: %v", err)
+	}
+
+	// Unpinned resolves to v2.
+	cur, err := idx2.Resolve("spec:auditor", true)
+	if err != nil || cur.Spec.Metadata.Description != "Auditor v2" || cur.FullHash == v1.FullHash {
+		t.Fatalf("expected v2 for unpinned resolve, got %+v err=%v", cur, err)
+	}
+
+	// Pinned v1 resolves from spec_blobs by BOTH 12-hex prefix and full 64-hex canonical pin!
+	for _, ref := range []string{v1.Ref, v1.CanonicalPin()} {
+		gotV1, rerr := idx2.Resolve(ref, true)
+		if rerr != nil {
+			t.Fatalf("Resolve(%q) after restart failed: %v", ref, rerr)
+		}
+		if gotV1.Spec.Metadata.Description != "Auditor v1" || gotV1.FullHash != v1.FullHash || gotV1.Dirty {
+			t.Fatalf("Resolve(%q) returned wrong spec: %+v", ref, gotV1)
+		}
+	}
+
+	// Wrong name paired with v1's hash must fail with ErrNotFound.
+	if _, err := idx2.Resolve("spec:worker@"+v1.Hash, false); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for mismatched role name, got %v", err)
+	}
+
+	// Ambiguous 12-hex prefix in spec_blobs returns ErrAmbiguousHash.
+	now := time.Now().UTC()
+	hA := "123456789abc" + strings.Repeat("a", 52)
+	hB := "123456789abc" + strings.Repeat("b", 52)
+	if err := ds2.PutSpecBlob(store.SpecBlob{Hash: hA, Name: "auditor", Raw: []byte(v1Doc), Source: SourceFile}, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := ds2.PutSpecBlob(store.SpecBlob{Hash: hB, Name: "auditor", Raw: []byte(v2Doc), Source: SourceFile}, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := idx2.Resolve("spec:auditor@123456789abc", false); !errors.Is(err, ErrAmbiguousHash) {
+		t.Fatalf("expected ErrAmbiguousHash on colliding 12-hex prefix, got %v", err)
+	}
 }
