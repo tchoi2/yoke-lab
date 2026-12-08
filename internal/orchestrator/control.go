@@ -40,6 +40,7 @@ type WakeRequest struct {
 	TriggerSource  string          `json:"trigger_source,omitempty"`
 	ExternalLinkID string          `json:"external_link_id,omitempty"`
 	WakeMode       string          `json:"wake_mode,omitempty"`
+	TargetHarness  string          `json:"target_harness,omitempty"`
 	Payload        json.RawMessage `json:"payload,omitempty"`
 	Body           string          `json:"body,omitempty"`
 }
@@ -133,6 +134,23 @@ func (o *Orchestrator) Wake(_ context.Context, req WakeRequest) (WakeResult, err
 		return WakeResult{}, err
 	}
 	wakeMode, body := firstNonEmpty(strings.TrimSpace(req.WakeMode), "auto"), strings.TrimSpace(req.Body)
+	targetHarness := strings.TrimSpace(req.TargetHarness)
+	lowMode := strings.ToLower(wakeMode)
+	if lowMode == "rollover:summary" || lowMode == "fresh" || targetHarness != "" {
+		rollMode := "rollover:summary"
+		if lowMode == "fresh" {
+			rollMode = "fresh"
+		}
+		target := firstNonEmpty(targetHarness, agt.Harness)
+		if target != agt.Harness {
+			if _, err := o.validateRolloverHarness(agt, target); err != nil {
+				return WakeResult{}, err
+			}
+		}
+		if _, err := o.cfg.Store.RequestAgentRollover(agt.ID, rollMode, target, "wake_request", o.now()); err != nil {
+			return WakeResult{}, err
+		}
+	}
 	if body == "" {
 		meta := map[string]any{"wake_mode": wakeMode}
 		for k, v := range map[string]string{"trigger_source": strings.TrimSpace(req.TriggerSource), "external_link_id": strings.TrimSpace(req.ExternalLinkID)} {

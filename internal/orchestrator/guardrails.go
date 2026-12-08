@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/tchoi2/tawl/internal/adapter"
+	"github.com/tchoi2/tawl/internal/agentproc"
 	"github.com/tchoi2/tawl/internal/spec"
 	"github.com/tchoi2/tawl/internal/store"
 )
@@ -76,6 +77,7 @@ func (o *Orchestrator) SpawnManagedAgent(_ context.Context, req SpawnRequest) (S
 	if err != nil {
 		return SpawnResult{}, err
 	}
+	compiled.Profile.Env = agentproc.StripCrossHarnessCreds(compiled.Profile.Env)
 	parentID := strings.TrimSpace(req.ParentID)
 	limits, err := o.resolveParentLimits(parentID, resolved)
 	if err != nil {
@@ -200,20 +202,27 @@ func (o *Orchestrator) resolvePinnedSpec(pin string) (spec.IndexedSpec, error) {
 }
 
 func (o *Orchestrator) resolveAgentPolicy(agent store.Agent) (adapter.PolicyProfile, error) {
+	return o.resolveAgentPolicyForHarness(agent, agent.Harness, agent.ActiveSessionID)
+}
+
+func (o *Orchestrator) resolveAgentPolicyForHarness(agent store.Agent, harness, sessionID string) (adapter.PolicyProfile, error) {
+	h := firstNonEmpty(strings.TrimSpace(harness), agent.Harness)
+	sid := firstNonEmpty(strings.TrimSpace(sessionID), agent.ActiveSessionID)
 	pol := adapter.PolicyProfile{PermissionMode: "bypassPermissions", ReportCapBytes: o.cfg.ReportCapBytes}
-	if o.cfg.PolicyForAgent != nil {
-		pol = o.cfg.PolicyForAgent(agent)
-	} else if pin := strings.TrimSpace(agent.SpecPin); pin != "" && o.cfg.SpecIndex != nil {
+	if pin := strings.TrimSpace(agent.SpecPin); pin != "" && o.cfg.SpecIndex != nil {
 		resolved, err := o.resolvePinnedSpec(pin)
 		if err != nil {
 			return adapter.PolicyProfile{}, err
 		}
-		compiled, err := o.compileSpec(resolved, agent.Harness, "", agent.ID, agent.ActiveSessionID, false, false)
+		compiled, err := o.compileSpec(resolved, h, "", agent.ID, sid, false, false)
 		if err != nil {
 			return adapter.PolicyProfile{}, err
 		}
 		pol = compiled.Profile
+	} else if o.cfg.PolicyForAgent != nil {
+		pol = o.cfg.PolicyForAgent(agent)
 	}
+	pol.Env = agentproc.StripCrossHarnessCreds(pol.Env)
 	if pol.ReportCapBytes <= 0 {
 		pol.ReportCapBytes = o.cfg.ReportCapBytes
 	}
