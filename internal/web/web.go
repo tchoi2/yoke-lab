@@ -13,6 +13,7 @@ import (
 	"path"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/google/uuid"
 	"github.com/tchoi2/tawl/internal/api"
@@ -522,6 +523,70 @@ func buildTranscript(msgs []store.Message, failedRuns map[string]string) []Trans
 	return blocks
 }
 
+type ModelGroup struct {
+	Provider string
+	Label    string
+	Models   []provider.ModelSpec
+}
+
+func formatProviderGroupLabel(prov string, count int) string {
+	key := strings.ToLower(strings.TrimSpace(prov))
+	var base string
+	switch key {
+	case "":
+		base = "Other"
+	case "openai":
+		base = "OpenAI"
+	case "gemini":
+		base = "Gemini"
+	case "anthropic":
+		base = "Anthropic"
+	case "local":
+		base = "Local"
+	default:
+		var b strings.Builder
+		b.Grow(len(key))
+		capNext := true
+		for _, r := range key {
+			if r == '-' || r == '_' || unicode.IsSpace(r) {
+				b.WriteRune(r)
+				capNext = true
+				continue
+			}
+			if capNext {
+				b.WriteRune(unicode.ToUpper(r))
+				capNext = false
+			} else {
+				b.WriteRune(r)
+			}
+		}
+		base = b.String()
+	}
+	if count >= 10 {
+		return fmt.Sprintf("%s (%d)", base, count)
+	}
+	return base
+}
+
+func groupModelsByProvider(models []provider.ModelSpec) []ModelGroup {
+	var groups []ModelGroup
+	idxByProv := make(map[string]int)
+	for _, m := range models {
+		key := strings.ToLower(strings.TrimSpace(m.Provider))
+		idx, ok := idxByProv[key]
+		if !ok {
+			idx = len(groups)
+			idxByProv[key] = idx
+			groups = append(groups, ModelGroup{Provider: key})
+		}
+		groups[idx].Models = append(groups[idx].Models, m)
+	}
+	for i := range groups {
+		groups[i].Label = formatProviderGroupLabel(groups[i].Provider, len(groups[i].Models))
+	}
+	return groups
+}
+
 type indexViewData struct {
 	Status                sessionmanager.ManagerStatus
 	Sessions              []store.SessionIndexRow
@@ -532,6 +597,7 @@ type indexViewData struct {
 	Details               *sessionmanager.FullSessionDetails
 	Transcript            []TranscriptBlock
 	Models                []provider.ModelSpec
+	ModelGroups           []ModelGroup
 	Templates             []templates.TemplateInfo
 	TemplatesDir          string
 	BotsDir               string
@@ -599,6 +665,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	if subCompact <= 0 {
 		subCompact = 900_000
 	}
+	models := s.mgr.CatalogModels()
 	data := indexViewData{
 		Status:                s.mgr.Status(),
 		Sessions:              activeList,
@@ -606,7 +673,8 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		ArchivedList:          archivedList,
 		ShowArchived:          showArch,
 		ActiveID:              activeID,
-		Models:                s.mgr.CatalogModels(),
+		Models:                models,
+		ModelGroups:           groupModelsByProvider(models),
 		Templates:             s.mgr.ListTemplates(),
 		TemplatesDir:          templates.UserTemplatesDir(),
 		BotsDir:               templates.UserBotsDir(),

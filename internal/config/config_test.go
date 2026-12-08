@@ -117,3 +117,77 @@ func TestExternalHeartbeatTTLConfig(t *testing.T) {
 		t.Fatalf("expected fallback 5m on invalid duration, got %v", cfg.ExternalHeartbeatTTLDuration())
 	}
 }
+
+func TestProviderDiscoverModelsConfig(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "config.toml")
+	if err := os.WriteFile(p, []byte(`
+[[providers]]
+name = "default-openai"
+kind = "openai"
+base_url = "https://gateway.example.invalid/v1"
+
+[[providers]]
+name = "implicit-openai"
+base_url = "https://implicit.example.invalid/v1"
+
+[[providers]]
+name = "optout-openai"
+kind = "openai"
+base_url = "https://optout.example.invalid/v1"
+discover_models = false
+
+[[providers]]
+name = "explicit-true"
+kind = "openai"
+base_url = "https://explicit.example.invalid/v1"
+discover_models = true
+
+[[providers]]
+name = "custom-gemini"
+kind = "gemini"
+base_url = "https://gemini.example.invalid/v1beta"
+discover_models = true
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Providers) != 5 {
+		t.Fatalf("expected 5 providers, got %d", len(cfg.Providers))
+	}
+
+	want := []struct {
+		name      string
+		nilPtr    bool
+		ptrVal    bool
+		shouldRun bool
+	}{
+		{"default-openai", true, false, true},
+		{"implicit-openai", true, false, true},
+		{"optout-openai", false, false, false},
+		{"explicit-true", false, true, true},
+		{"custom-gemini", false, true, false},
+	}
+	for i, w := range want {
+		got := cfg.Providers[i]
+		if got.Name != w.name {
+			t.Fatalf("provider[%d].Name=%q want %q", i, got.Name, w.name)
+		}
+		if w.nilPtr {
+			if got.DiscoverModels != nil {
+				t.Fatalf("provider %s: expected nil DiscoverModels, got %v", w.name, *got.DiscoverModels)
+			}
+		} else {
+			if got.DiscoverModels == nil || *got.DiscoverModels != w.ptrVal {
+				t.Fatalf("provider %s: expected DiscoverModels=%v, got %v", w.name, w.ptrVal, got.DiscoverModels)
+			}
+		}
+		if got.ShouldDiscoverModels() != w.shouldRun {
+			t.Fatalf("provider %s: ShouldDiscoverModels()=%v want %v", w.name, got.ShouldDiscoverModels(), w.shouldRun)
+		}
+	}
+}

@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -601,5 +602,87 @@ func TestTopologyUIMarkupAndAuthGuard(t *testing.T) {
 	h.ServeHTTP(recAuthed, reqAuthed)
 	if recAuthed.Code != http.StatusOK || !strings.Contains(recAuthed.Body.String(), `"summary"`) {
 		t.Fatalf("authed GET /v1/topology: status=%d body=%s", recAuthed.Code, recAuthed.Body.String())
+	}
+}
+
+type largeCatalogProv struct {
+	noopProv
+	models []provider.ModelSpec
+}
+
+func (p largeCatalogProv) CatalogModels() []provider.ModelSpec { return p.models }
+func (p largeCatalogProv) ProviderStatuses() []provider.ProviderStatus {
+	return []provider.ProviderStatus{{Name: "gateway", Kind: "openai", Configured: true}}
+}
+func (p largeCatalogProv) PreferredModel(def string) string { return p.models[0].ID }
+
+func TestModelSelectOptgroupsForLargeGatewayCatalog(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("TAWL_HOME", tmp)
+
+	cfg := config.Default()
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.SocketPath = filepath.Join(tmp, "api.sock")
+
+	ds, err := store.OpenDaemonStore(cfg.DaemonDBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ds.Close() })
+
+	models := make([]provider.ModelSpec, 0, 125)
+	for i := 0; i < 120; i++ {
+		id := fmt.Sprintf("gateway/vendor/model-%03d", i)
+		models = append(models, provider.ModelSpec{
+			ID:            id,
+			Provider:      "gateway",
+			Label:         fmt.Sprintf("Gateway · vendor/model-%03d", i),
+			ContextWindow: 200_000,
+			Efforts:       []string{"low", "medium", "high"},
+			DefaultEffort: "high",
+			Available:     true,
+		})
+	}
+	models = append(models, provider.BuiltinModels...)
+
+	mgr, err := sessionmanager.New(cfg, ds, largeCatalogProv{models: models})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(mgr.Close)
+
+	if _, err := mgr.CreateSession(sessionmanager.CreateSessionReq{
+		ID:    "gw-ui",
+		Title: "Gateway UI Test",
+		Cwd:   tmp,
+		Model: "gateway/vendor/model-000",
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+
+	apiSrv := api.NewServer(mgr, "")
+	webSrv, err := NewServer(cfg, mgr, apiSrv)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7070/?session=gw-ui", nil)
+	req.RemoteAddr = "127.0.0.1:54321"
+	rec := httptest.NewRecorder()
+	webSrv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET / status=%d want 200", rec.Code)
+	}
+	html := rec.Body.String()
+	for _, want := range []string{
+		`<optgroup label="Gateway (120)">`,
+		`<optgroup label="Gemini">`,
+		`<optgroup label="OpenAI (10)">`,
+		`Gateway · vendor/model-119 (200k)`,
+		`id="composer-model-filter"`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("expected HTML to contain %q", want)
+		}
 	}
 }

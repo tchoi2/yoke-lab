@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/google/uuid"
 	"github.com/tchoi2/tawl/internal/store"
@@ -75,12 +76,42 @@ func estimateOpenAICostUSD(wireModel string, inTok, cachedTok, outTok int) float
 		(float64(outTok)/1_000_000.0)*outRate
 }
 
+const defaultDiscoverTimeout = 2500 * time.Millisecond
+
+// formatProviderLabel produces a clean display prefix for a provider slug
+// (e.g. "mygateway" -> "Mygateway", "my-gateway" -> "My-Gateway") without
+// using deprecated strings.Title.
+func formatProviderLabel(name string) string {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(name))
+	capNext := true
+	for _, r := range name {
+		if r == '-' || r == '_' || unicode.IsSpace(r) {
+			b.WriteRune(r)
+			capNext = true
+			continue
+		}
+		if capNext {
+			b.WriteRune(unicode.ToUpper(r))
+			capNext = false
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
 type OpenAIProvider struct {
-	providerName string
-	baseURL      string
-	apiKeyFn     func() string
-	isLocal      bool
-	httpClient   *http.Client
+	providerName    string
+	baseURL         string
+	apiKeyFn        func() string
+	isLocal         bool
+	httpClient      *http.Client
+	discoverTimeout time.Duration
 }
 
 func NewOpenAIProvider(providerName, baseURL string, apiKeyFn func() string, isLocal bool) *OpenAIProvider {
@@ -95,6 +126,7 @@ func NewOpenAIProvider(providerName, baseURL string, apiKeyFn func() string, isL
 		httpClient: &http.Client{
 			Timeout: 10 * time.Minute,
 		},
+		discoverTimeout: defaultDiscoverTimeout,
 	}
 }
 
@@ -102,17 +134,23 @@ func (p *OpenAIProvider) ContextWindow(model string) int {
 	return LookupModel(model).ContextWindow
 }
 
-// DiscoverModels queries GET <baseURL>/models (supporting vLLM & llama-swap metadata!).
+// DiscoverModels queries GET <baseURL>/models (supporting OpenAI-compatible gateways, vLLM, and llama-swap metadata).
 func (p *OpenAIProvider) DiscoverModels(ctx context.Context) ([]ModelSpec, error) {
-	dCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+	timeout := p.discoverTimeout
+	if timeout <= 0 {
+		timeout = defaultDiscoverTimeout
+	}
+	dCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(dCtx, http.MethodGet, p.baseURL+"/models", nil)
 	if err != nil {
 		return nil, err
 	}
-	if key := p.apiKeyFn(); key != "" {
-		req.Header.Set("Authorization", "Bearer "+key)
+	if p.apiKeyFn != nil {
+		if key := strings.TrimSpace(p.apiKeyFn()); key != "" {
+			req.Header.Set("Authorization", "Bearer "+key)
+		}
 	}
 	resp, err := p.httpClient.Do(req)
 	if err != nil {
@@ -125,32 +163,54 @@ func (p *OpenAIProvider) DiscoverModels(ctx context.Context) ([]ModelSpec, error
 
 	var parsed struct {
 		Data []struct {
-			ID            string `json:"id"`
-			ContextWindow int    `json:"context_window"`
-			ContextLength int    `json:"context_length"`
-			Status        *struct {
+			ID               string `json:"id"`
+			ContextWindow    int    `json:"context_window"`
+			ContextLength    int    `json:"context_length"`
+			MaxModelLen      int    `json:"max_model_len"`
+			MaxContextLength int    `json:"max_context_length"`
+			Status           *struct {
 				Value string `json:"value"`
 			} `json:"status"`
 		} `json:"data"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&parsed); err != nil {
 		return nil, err
 	}
 
+	provLabel := formatProviderLabel(p.providerName)
+	seen := make(map[string]bool, len(parsed.Data))
 	var specs []ModelSpec
 	for _, item := range parsed.Data {
-		if strings.TrimSpace(item.ID) == "" {
+		rawID := strings.TrimSpace(item.ID)
+		if rawID == "" {
 			continue
 		}
+		// Preserve any slashes in rawID (e.g. "anthropic/claude-sonnet-4-6" -> "<provider>/anthropic/claude-sonnet-4-6")
+		// so SplitProviderModel strips only the first "/" and keeps the verbatim gateway model ID on the wire.
+		fullID := p.providerName + "/" + rawID
+		key := strings.ToLower(fullID)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+
 		win := item.ContextWindow
 		if win <= 0 {
 			win = item.ContextLength
 		}
 		if win <= 0 {
+			win = item.MaxModelLen
+		}
+		if win <= 0 {
+			win = item.MaxContextLength
+		}
+		if win <= 0 {
 			win = 262_144
 		}
-		fullID := p.providerName + "/" + item.ID
-		lbl := strings.Title(p.providerName) + " · " + item.ID
+		lbl := rawID
+		if provLabel != "" {
+			lbl = provLabel + " · " + rawID
+		}
 		if item.Status != nil && item.Status.Value == "loaded" {
 			lbl += " ●"
 		}
@@ -169,12 +229,17 @@ func (p *OpenAIProvider) DiscoverModels(ctx context.Context) ([]ModelSpec, error
 			Available:        true,
 		})
 	}
-	// Put loaded models first for instant zero-swap latency!
+	// Put loaded models first for instant zero-swap latency, then sort cleanly by ID.
 	sort.SliceStable(specs, func(i, j int) bool {
 		li := strings.HasSuffix(specs[i].Label, "●")
 		lj := strings.HasSuffix(specs[j].Label, "●")
 		if li != lj {
 			return li
+		}
+		liID := strings.ToLower(specs[i].ID)
+		ljID := strings.ToLower(specs[j].ID)
+		if liID != ljID {
+			return liID < ljID
 		}
 		return specs[i].ID < specs[j].ID
 	})

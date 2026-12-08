@@ -547,6 +547,9 @@
       align-items: center;
       gap: 8px;
       margin-left: auto;
+      min-width: 0;
+      max-width: 100%;
+      flex-wrap: wrap;
     }
     .pill-select {
       appearance: auto;
@@ -558,8 +561,20 @@
       font-size: 12.5px;
       font-weight: 500;
       cursor: pointer;
+      max-width: 100%;
+      min-width: 0;
     }
     .pill-select:hover { background: var(--hover); }
+    #composer-model {
+      max-width: 300px;
+      text-overflow: ellipsis;
+      overflow: hidden;
+    }
+    #composer-model-filter {
+      width: 128px;
+      cursor: text;
+      font-weight: 400;
+    }
     .send-btn {
       background: var(--accent);
       color: #FFFFFF;
@@ -619,12 +634,12 @@
 
     .field-grid {
       display: grid;
-      grid-template-columns: 1fr 1fr;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
       gap: 8px;
     }
     .field-grid-3 {
       display: grid;
-      grid-template-columns: 1fr 1fr 1fr;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1fr);
       gap: 8px;
     }
     .field-lbl {
@@ -634,6 +649,7 @@
       font-size: 11.5px;
       color: var(--muted);
       margin-bottom: 8px;
+      min-width: 0;
     }
     .field-input {
       background: var(--card);
@@ -644,6 +660,9 @@
       font-size: 12.5px;
       font-family: inherit;
       width: 100%;
+      min-width: 0;
+      max-width: 100%;
+      text-overflow: ellipsis;
     }
     .usage-grid {
       display: grid;
@@ -1474,8 +1493,12 @@
         <input class="field-input" name="cwd" placeholder="Working directory" value="{{.DefaultCwd}}" />
         <div class="field-grid">
           <select class="field-input" name="model">
-            {{range .Models}}
-              <option value="{{.ID}}">{{.Label}}</option>
+            {{range .ModelGroups}}
+              <optgroup label="{{.Label}}">
+                {{range .Models}}
+                  <option value="{{.ID}}">{{.Label}}</option>
+                {{end}}
+              </optgroup>
             {{end}}
           </select>
           <select class="field-input" name="effort">
@@ -1757,11 +1780,16 @@
             </div>
             <div class="composer-right">
               <!-- Context / Model Selector + Effort Selector Directly Left of Send! -->
+              <input type="search" id="composer-model-filter" class="pill-select" placeholder="Filter models…" aria-label="Filter models" style="display:none;" oninput="filterComposerModels(this.value)" onkeydown="if(event.key==='Enter'){event.preventDefault();}" />
               <select name="model" id="composer-model" class="pill-select" onchange="onModelOrEffortChange(true)" title="Provider, Model & Context Window">
-                {{range .Models}}
-                  <option value="{{.ID}}" {{if eq .ID $.Details.Config.Model}}selected{{end}}>
-                    {{.Label}} ({{fmtK .ContextWindow}}){{if not .Available}} · key needed{{end}}
-                  </option>
+                {{range .ModelGroups}}
+                  <optgroup label="{{.Label}}">
+                    {{range .Models}}
+                      <option value="{{.ID}}" {{if eq .ID $.Details.Config.Model}}selected{{end}}>
+                        {{.Label}} ({{fmtK .ContextWindow}}){{if not .Available}} · key needed{{end}}
+                      </option>
+                    {{end}}
+                  </optgroup>
                 {{end}}
               </select>
               <select name="effort" id="composer-effort" class="pill-select" onchange="onModelOrEffortChange(false)" title="Reasoning Effort (thinkingLevel)">
@@ -2198,8 +2226,12 @@
           <div class="field-lbl" style="margin-bottom:0;">
             <span>Model</span>
             <select class="field-input" name="model">
-              {{range .Models}}
-                <option value="{{.ID}}">{{.Label}}</option>
+              {{range .ModelGroups}}
+                <optgroup label="{{.Label}}">
+                  {{range .Models}}
+                    <option value="{{.ID}}">{{.Label}}</option>
+                  {{end}}
+                </optgroup>
               {{end}}
             </select>
           </div>
@@ -2466,18 +2498,86 @@
       return n >= 1000 ? Math.round(n / 1000) + 'k' : String(n);
     }
 
-    window.refreshComposerModelsInPlace = function(newModels) {
-      MODELS_CATALOG = newModels;
+    function formatProviderGroupLabel(prov, count) {
+      const key = String(prov || '').trim().toLowerCase();
+      let base;
+      if (!key) base = 'Other';
+      else if (key === 'openai') base = 'OpenAI';
+      else if (key === 'gemini') base = 'Gemini';
+      else if (key === 'anthropic') base = 'Anthropic';
+      else if (key === 'local') base = 'Local';
+      else base = key.replace(/(^|[-_\s])([a-z])/g, (_, sep, ch) => sep + ch.toUpperCase());
+      return count >= 10 ? (base + ' (' + count + ')') : base;
+    }
+
+    function renderComposerModelSelect(models, keepVal) {
+      const sel = document.getElementById('composer-model');
+      if (!sel) return;
+      const curVal = keepVal !== undefined ? keepVal : sel.value;
+      const groups = [];
+      const idxByProv = Object.create(null);
+      for (const m of models) {
+        const prov = String(m.provider || '').trim().toLowerCase();
+        if (idxByProv[prov] === undefined) {
+          idxByProv[prov] = groups.length;
+          groups.push({ provider: prov, models: [] });
+        }
+        groups[idxByProv[prov]].models.push(m);
+      }
+      sel.innerHTML = '';
+      for (const g of groups) {
+        const og = document.createElement('optgroup');
+        og.label = formatProviderGroupLabel(g.provider, g.models.length);
+        for (const m of g.models) {
+          const opt = document.createElement('option');
+          opt.value = m.id;
+          opt.textContent = m.label + ' (' + fmtK(m.context_window) + ')' + (m.available ? '' : ' · key needed');
+          if (m.id === curVal) opt.selected = true;
+          og.appendChild(opt);
+        }
+        sel.appendChild(og);
+      }
+    }
+
+    function syncModelFilterVisibility() {
+      const filterEl = document.getElementById('composer-model-filter');
+      if (!filterEl) return;
+      filterEl.style.display = (Array.isArray(MODELS_CATALOG) && MODELS_CATALOG.length > 30) ? 'inline-block' : 'none';
+    }
+
+    function filterComposerModels(rawQuery) {
       const sel = document.getElementById('composer-model');
       if (!sel) return;
       const curVal = sel.value;
-      sel.innerHTML = '';
+      const q = String(rawQuery || '').trim().toLowerCase();
+      if (!q) {
+        renderComposerModelSelect(MODELS_CATALOG, curVal);
+        return;
+      }
+      const filtered = [];
+      let hasCurrent = false;
       for (const m of MODELS_CATALOG) {
-        const opt = document.createElement('option');
-        opt.value = m.id;
-        opt.textContent = m.label + ' (' + fmtK(m.context_window) + ')' + (m.available ? '' : ' · key needed');
-        if (m.id === curVal) opt.selected = true;
-        sel.appendChild(opt);
+        const hay = ((m.id || '') + ' ' + (m.label || '') + ' ' + (m.provider || '')).toLowerCase();
+        if (hay.includes(q)) {
+          filtered.push(m);
+          if (m.id === curVal) hasCurrent = true;
+        }
+      }
+      if (!hasCurrent && curVal) {
+        const curSpec = MODELS_CATALOG.find(m => m.id === curVal);
+        if (curSpec) filtered.unshift(curSpec);
+      }
+      renderComposerModelSelect(filtered, curVal);
+    }
+
+    window.refreshComposerModelsInPlace = function(newModels) {
+      MODELS_CATALOG = newModels;
+      syncModelFilterVisibility();
+      const filterEl = document.getElementById('composer-model-filter');
+      if (filterEl && filterEl.value.trim()) {
+        filterComposerModels(filterEl.value);
+      } else {
+        renderComposerModelSelect(MODELS_CATALOG);
       }
       populateEfforts(true);
     };
@@ -2542,6 +2642,7 @@
       if (lbl) lbl.textContent = window.tawlSessionRunning ? 'Queue' : 'Send';
     }
 
+    syncModelFilterVisibility();
     populateEfforts(true);
     syncRunningButtonState();
 
