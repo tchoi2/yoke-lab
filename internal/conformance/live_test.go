@@ -24,6 +24,7 @@ func TestLiveRealBinaryConformanceAgainstReplayModel(t *testing.T) {
 	if ocErr != nil {
 		t.Skipf("opencode binary not found in PATH: %v", ocErr)
 	}
+	_, ccErr := exec.LookPath("claude")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
@@ -42,19 +43,25 @@ func TestLiveRealBinaryConformanceAgainstReplayModel(t *testing.T) {
 	t.Log("\n" + FormatMarkdown(rep))
 
 	if rep.TotalFail != 0 {
-		t.Fatalf("expected 0 FAIL in live real-binary conformance suite, got %d FAIL (%d PASS, %d SKIP)",
-			rep.TotalFail, rep.TotalPass, rep.TotalSkip)
+		t.Fatalf("expected 0 FAIL in live real-binary conformance suite, got %d FAIL (%d PASS, %d GAP, %d SKIP)",
+			rep.TotalFail, rep.TotalPass, rep.TotalGap, rep.TotalSkip)
 	}
 
-	// Verify BOTH tawl-native AND real opencode v2.2.6 executed and passed all 10 tasks!
+	// Verify tawl-native, real opencode v2.2.6, AND real claude (whenever on PATH!) ran live without silent skips
+	// and had 0 FAIL with PassCount + GapCount == 10!
 	for _, h := range rep.Harnesses {
-		if h.Harness == "tawl-native" || h.Harness == "opencode" {
-			if h.Skipped {
-				t.Fatalf("expected %s to run live (not skipped), got skip=%q", h.Harness, h.SkipReason)
-			}
-			if h.Scoreboard.PassCount != 10 || h.Scoreboard.FailCount != 0 {
-				t.Fatalf("expected 10/10 PASS on live %s, got %+v", h.Harness, h.Scoreboard)
-			}
+		mustRun := h.Harness == "tawl-native" || h.Harness == "opencode" || (h.Harness == "claude-code" && ccErr == nil)
+		if !mustRun {
+			continue
+		}
+		if h.Skipped {
+			t.Fatalf("expected %s to run live (not skipped), got skip=%q", h.Harness, h.SkipReason)
+		}
+		if h.Scoreboard.FailCount != 0 || h.Scoreboard.SkipCount != 0 || h.Scoreboard.PassCount+h.Scoreboard.GapCount != 10 {
+			t.Fatalf("expected 0 FAIL and PassCount+GapCount==10 on live %s, got %+v", h.Harness, h.Scoreboard)
+		}
+		if h.BinaryPath == "" || h.BinaryVersion == "" {
+			t.Fatalf("expected non-empty BinaryPath and BinaryVersion on live %s, got path=%q ver=%q", h.Harness, h.BinaryPath, h.BinaryVersion)
 		}
 	}
 }

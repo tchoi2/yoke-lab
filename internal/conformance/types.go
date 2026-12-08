@@ -13,6 +13,7 @@ type TaskStatus string
 const (
 	StatusPass TaskStatus = "PASS"
 	StatusFail TaskStatus = "FAIL"
+	StatusGap  TaskStatus = "GAP"
 	StatusSkip TaskStatus = "SKIP"
 )
 
@@ -67,20 +68,24 @@ type RunConfig struct {
 
 // TaskResult captures the outcome of one conformance task on one harness.
 type TaskResult struct {
-	TaskID     string         `json:"task_id"`
-	Harness    string         `json:"harness"`
-	Status     TaskStatus     `json:"status"`
-	DurationMS int64          `json:"duration_ms"`
-	Detail     string         `json:"detail"`
-	Metrics    map[string]any `json:"metrics,omitempty"`
+	TaskID      string         `json:"task_id"`
+	Harness     string         `json:"harness"`
+	Status      TaskStatus     `json:"status"`
+	Enforcement string         `json:"enforcement,omitempty"` // "native" | "gate" | "gap" | ""
+	DurationMS  int64          `json:"duration_ms"`
+	Detail      string         `json:"detail"`
+	Metrics     map[string]any `json:"metrics,omitempty"`
 }
 
 // ScoreboardRow aggregates read-only C8 usage and latency metrics across tasks 1-9 for one harness.
 type ScoreboardRow struct {
 	Harness              string  `json:"harness"`
 	Mode                 string  `json:"mode"`
+	BinaryPath           string  `json:"binary_path,omitempty"`
+	BinaryVersion        string  `json:"binary_version,omitempty"`
 	PassCount            int     `json:"pass_count"`
 	FailCount            int     `json:"fail_count"`
+	GapCount             int     `json:"gap_count"`
 	SkipCount            int     `json:"skip_count"`
 	Turns                int     `json:"turns"`
 	TotalInputTokens     int64   `json:"total_input_tokens"`
@@ -95,13 +100,15 @@ type ScoreboardRow struct {
 
 // HarnessReport holds all task results, collected C8 usage records, and scoreboard summary for one harness.
 type HarnessReport struct {
-	Harness      string                    `json:"harness"`
-	Descriptor   adapter.HarnessDescriptor `json:"descriptor"`
-	Tasks        []TaskResult              `json:"tasks"`
-	UsageRecords []adapter.UsageRecord     `json:"usage_records,omitempty"`
-	Scoreboard   ScoreboardRow             `json:"scoreboard"`
-	Skipped      bool                      `json:"skipped,omitempty"`
-	SkipReason   string                    `json:"skip_reason,omitempty"`
+	Harness       string                    `json:"harness"`
+	BinaryPath    string                    `json:"binary_path,omitempty"`
+	BinaryVersion string                    `json:"binary_version,omitempty"`
+	Descriptor    adapter.HarnessDescriptor `json:"descriptor"`
+	Tasks         []TaskResult              `json:"tasks"`
+	UsageRecords  []adapter.UsageRecord     `json:"usage_records,omitempty"`
+	Scoreboard    ScoreboardRow             `json:"scoreboard"`
+	Skipped       bool                      `json:"skipped,omitempty"`
+	SkipReason    string                    `json:"skip_reason,omitempty"`
 }
 
 // SuiteReport is the full conformance runner output across all selected harnesses.
@@ -112,5 +119,6 @@ type SuiteReport struct {
 	Harnesses     []HarnessReport `json:"harnesses"`
 	TotalPass     int             `json:"total_pass"`
 	TotalFail     int             `json:"total_fail"`
+	TotalGap      int             `json:"total_gap"`
 	TotalSkip     int             `json:"total_skip"`
 }

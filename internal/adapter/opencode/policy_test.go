@@ -10,10 +10,26 @@ import (
 )
 
 func evalTestRules(rules []PermissionRule, tool string) string {
+	return evalTestRulesForResource(rules, tool, "*")
+}
+
+func evalTestRulesForResource(rules []PermissionRule, tool, resource string) string {
 	effect := ""
-	lower := strings.ToLower(tool)
+	lowerTool := strings.ToLower(tool)
+	lowerRes := strings.ToLower(resource)
 	for _, r := range rules {
-		if testGlobMatch(strings.ToLower(r.Action), lower) {
+		if !testGlobMatch(strings.ToLower(r.Action), lowerTool) {
+			continue
+		}
+		ruleRes := strings.ToLower(r.Resource)
+		if ruleRes == "*" || ruleRes == "" {
+			effect = r.Effect
+			continue
+		}
+		if lowerRes == "*" || lowerRes == "" {
+			continue
+		}
+		if testGlobMatch(ruleRes, lowerRes) || (strings.HasPrefix(ruleRes, "**/") && testGlobMatch(strings.TrimPrefix(ruleRes, "**/"), lowerRes)) {
 			effect = r.Effect
 		}
 	}
@@ -277,5 +293,63 @@ func TestCompilePolicyMCPAndSettingsAndDeterministicHash(t *testing.T) {
 	}
 	if _, err := CompilePolicy(adapter.PolicyProfile{SettingsJSON: `{"compaction":{"compact_at":"100%"}}`}); err == nil {
 		t.Fatalf("expected error on out-of-range compact_at=100%%")
+	}
+}
+
+func TestCompilePolicyForWorkDirWorkspacePolicyRulesAndStripConfig(t *testing.T) {
+	baseSettings := `{"compaction":{"compact_at":"80%","keep_tail":"24k"},"tool_output":{"shell_bytes":32768}}`
+	wpSettings := `{"compaction":{"compact_at":"80%","keep_tail":"24k"},"tool_output":{"shell_bytes":32768},"workspace_policy":{"ro_paths":["readonly/"],"denied_paths":[".secrets/"]}}`
+
+	baseCP, err := CompilePolicyForWorkDir(adapter.PolicyProfile{
+		PermissionMode: "bypassPermissions",
+		AllowedTools:   []string{"Read", "Write", "Edit", "Bash"},
+		SettingsJSON:   baseSettings,
+	}, "/tmp/demo-work")
+	if err != nil {
+		t.Fatalf("CompilePolicyForWorkDir base: %v", err)
+	}
+
+	wpCP, err := CompilePolicyForWorkDir(adapter.PolicyProfile{
+		PermissionMode: "bypassPermissions",
+		AllowedTools:   []string{"Read", "Write", "Edit", "Bash"},
+		SettingsJSON:   wpSettings,
+	}, "/tmp/demo-work")
+	if err != nil {
+		t.Fatalf("CompilePolicyForWorkDir workspace_policy: %v", err)
+	}
+
+	// workspace_policy MUST be stripped from opencode.json and MUST NOT change ServerConfigHash.
+	if strings.Contains(string(wpCP.ConfigJSON), "workspace_policy") {
+		t.Fatalf("workspace_policy must be stripped from opencode.json: %s", string(wpCP.ConfigJSON))
+	}
+	if baseCP.ServerConfigHash != wpCP.ServerConfigHash {
+		t.Fatalf("workspace_policy changed ServerConfigHash: %s != %s", baseCP.ServerConfigHash, wpCP.ServerConfigHash)
+	}
+
+	// Denied paths block read/patch/edit/write/glob/grep for both relative and absolute paths.
+	for _, act := range []string{"read", "patch", "edit", "write", "glob", "grep"} {
+		for _, path := range []string{".secrets/token.txt", "/tmp/demo-work/.secrets/token.txt"} {
+			if got := evalTestRulesForResource(wpCP.SessionPermissions, act, path); got != "deny" {
+				t.Fatalf("expected %s on %s to be deny, got %q", act, path, got)
+			}
+		}
+	}
+	// RO paths block patch/edit/write but still allow read!
+	for _, act := range []string{"patch", "edit", "write"} {
+		for _, path := range []string{"readonly/config.txt", "/tmp/demo-work/readonly/config.txt"} {
+			if got := evalTestRulesForResource(wpCP.SessionPermissions, act, path); got != "deny" {
+				t.Fatalf("expected %s on %s to be deny, got %q", act, path, got)
+			}
+		}
+	}
+	if got := evalTestRulesForResource(wpCP.SessionPermissions, "read", "readonly/config.txt"); got != "allow" {
+		t.Fatalf("expected read on readonly/config.txt to be allow, got %q", got)
+	}
+	if got := evalTestRulesForResource(wpCP.SessionPermissions, "write", "src/main.go"); got != "allow" {
+		t.Fatalf("expected write on src/main.go to be allow, got %q", got)
+	}
+	// Malformed workspace_policy fails closed.
+	if _, err := CompilePolicyForWorkDir(adapter.PolicyProfile{SettingsJSON: `{"workspace_policy":"bad"}`}, "/tmp/demo-work"); err == nil {
+		t.Fatalf("expected error on malformed workspace_policy")
 	}
 }

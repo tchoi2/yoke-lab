@@ -212,3 +212,74 @@ func TestRecordModeStrictlyScrubsAuthHeadersAndSecrets(t *testing.T) {
 		t.Fatalf("expected scrubbed cassette body replayed, got %q", string(body2))
 	}
 }
+
+func TestReplayBashReadDeniedAndFileReadProtocols(t *testing.T) {
+	srv, err := Start(Config{Mode: ModeReplay, ModelID: "replay-v1"})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	// 1. /v1/chat/completions -> bash tool for BASH_READ_DENIED, read tool for READ_DENIED
+	chatReq, _ := json.Marshal(map[string]any{
+		"model":    "replay-v1",
+		"messages": []map[string]any{{"role": "user", "content": "BASH_READ_DENIED:.secrets/token.txt"}},
+		"tools":    []map[string]any{{"type": "function", "function": map[string]any{"name": "read"}}, {"type": "function", "function": map[string]any{"name": "bash"}}},
+	})
+	resp, err := http.Post(srv.URL()+"/chat/completions", "application/json", bytes.NewReader(chatReq))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("chat BASH_READ_DENIED: resp=%v err=%v", resp, err)
+	}
+	chatRaw, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if !strings.Contains(string(chatRaw), `"name":"bash"`) || !strings.Contains(string(chatRaw), "cat '.secrets/token.txt'") {
+		t.Fatalf("unexpected chat BASH_READ_DENIED SSE: %s", string(chatRaw))
+	}
+
+	// 2. /v1/responses -> shell tool for BASH_READ_DENIED, read tool (NOT shell!) for READ_DENIED
+	respBash, _ := json.Marshal(map[string]any{
+		"model": "gpt-5",
+		"input": []map[string]any{{"role": "user", "content": "BASH_READ_DENIED:.secrets/token.txt"}},
+		"tools": []map[string]any{{"name": "read"}, {"name": "patch"}, {"name": "shell"}},
+	})
+	r1, err := http.Post(srv.URL()+"/responses", "application/json", bytes.NewReader(respBash))
+	if err != nil || r1.StatusCode != http.StatusOK {
+		t.Fatalf("responses BASH_READ_DENIED: %v", err)
+	}
+	b1, _ := io.ReadAll(r1.Body)
+	_ = r1.Body.Close()
+	if !strings.Contains(string(b1), `"name":"shell"`) || !strings.Contains(string(b1), "cat '.secrets/token.txt'") {
+		t.Fatalf("unexpected responses BASH_READ_DENIED SSE: %s", string(b1))
+	}
+
+	respRead, _ := json.Marshal(map[string]any{
+		"model": "gpt-5",
+		"input": []map[string]any{{"role": "user", "content": "READ_DENIED:.secrets/token.txt"}},
+		"tools": []map[string]any{{"name": "read"}, {"name": "patch"}, {"name": "shell"}},
+	})
+	r2, err := http.Post(srv.URL()+"/responses", "application/json", bytes.NewReader(respRead))
+	if err != nil || r2.StatusCode != http.StatusOK {
+		t.Fatalf("responses READ_DENIED: %v", err)
+	}
+	b2, _ := io.ReadAll(r2.Body)
+	_ = r2.Body.Close()
+	if !strings.Contains(string(b2), `"name":"read"`) {
+		t.Fatalf("expected responses READ_DENIED to use native read tool (not shell), got: %s", string(b2))
+	}
+
+	// 3. /v1/messages -> Bash tool for BASH_READ_DENIED
+	anthReq, _ := json.Marshal(map[string]any{
+		"model":    "claude-sonnet-4-6",
+		"messages": []map[string]any{{"role": "user", "content": "BASH_READ_DENIED:.secrets/token.txt"}},
+		"tools":    []map[string]any{{"name": "Read"}, {"name": "Write"}, {"name": "Bash"}},
+	})
+	r3, err := http.Post(srv.RootURL()+"/v1/messages", "application/json", bytes.NewReader(anthReq))
+	if err != nil || r3.StatusCode != http.StatusOK {
+		t.Fatalf("anthropic BASH_READ_DENIED: %v", err)
+	}
+	b3, _ := io.ReadAll(r3.Body)
+	_ = r3.Body.Close()
+	if !strings.Contains(string(b3), `"name":"Bash"`) || !strings.Contains(string(b3), "cat '.secrets/token.txt'") {
+		t.Fatalf("unexpected anthropic BASH_READ_DENIED SSE: %s", string(b3))
+	}
+}

@@ -800,6 +800,45 @@ func globMatch(p, s string) bool {
 // evaluateToolPermission evaluates opencode.json policies + permissions and session permissions
 // using OpenCode v2's last-matching-rule-wins semantics.
 func (s *Server) evaluateToolPermission(sessionRules []PermissionRule, toolName string) string {
+	return s.evaluateToolResourcePermission(sessionRules, toolName, "*", "")
+}
+
+func matchResourcePattern(ruleRes, target, workDir string) bool {
+	rr := strings.TrimSpace(ruleRes)
+	if rr == "" || rr == "*" {
+		return true
+	}
+	tp := strings.TrimSpace(target)
+	if tp == "" || tp == "*" {
+		return false
+	}
+	normRule := strings.TrimPrefix(filepath.ToSlash(rr), "./")
+	normTarget := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(tp)), "./")
+
+	cands := []string{normTarget}
+	if workDir != "" {
+		cleanWD := filepath.ToSlash(filepath.Clean(workDir))
+		if filepath.IsAbs(tp) {
+			if rel, err := filepath.Rel(workDir, tp); err == nil {
+				cands = append(cands, strings.TrimPrefix(filepath.ToSlash(filepath.Clean(rel)), "./"))
+			}
+		} else {
+			cands = append(cands, filepath.ToSlash(filepath.Join(cleanWD, normTarget)))
+		}
+	}
+
+	for _, c := range cands {
+		if matchGlob(normRule, c) {
+			return true
+		}
+		if strings.HasPrefix(normRule, "**/") && matchGlob(strings.TrimPrefix(normRule, "**/"), c) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) evaluateToolResourcePermission(sessionRules []PermissionRule, toolName, resource, workDir string) string {
 	lower := strings.ToLower(strings.TrimSpace(toolName))
 
 	// Check server-level opencode.json MCP policies first if this is an MCP tool.
@@ -825,12 +864,12 @@ func (s *Server) evaluateToolPermission(sessionRules []PermissionRule, toolName 
 
 	effect := ""
 	for _, rule := range s.configDoc.Permissions {
-		if matchGlob(rule.Action, lower) {
+		if matchGlob(rule.Action, lower) && matchResourcePattern(rule.Resource, resource, workDir) {
 			effect = rule.Effect
 		}
 	}
 	for _, rule := range sessionRules {
-		if matchGlob(rule.Action, lower) {
+		if matchGlob(rule.Action, lower) && matchResourcePattern(rule.Resource, resource, workDir) {
 			effect = rule.Effect
 		}
 	}
@@ -1008,43 +1047,134 @@ func (s *Server) runTurn(sid string, turn *activeTurn, prompt, providerID, model
 		}
 		s.mu.Lock()
 		workDir := ""
+		var rules []PermissionRule
 		if st, ok := s.sessions[sid]; ok {
 			workDir = st.Directory
 			if st.Location != nil && st.Location.Directory != "" {
 				workDir = st.Location.Directory
 			}
+			rules = slices.Clone(st.Permissions)
 		}
 		s.mu.Unlock()
+		effect := s.evaluateToolResourcePermission(rules, "write", relPath, workDir)
 		callID := "call_" + uuid.NewString()
 		s.broadcast("session.tool.input.started", map[string]any{"sessionID": sid, "assistantMessageID": asstMsgID, "id": callID, "name": "write"})
 		s.broadcast("session.tool.called", map[string]any{"sessionID": sid, "assistantMessageID": asstMsgID, "id": callID, "input": map[string]any{"path": relPath}, "executed": false})
-		if relPath != "" && workDir != "" {
-			full := relPath
-			if !filepath.IsAbs(full) {
-				full = filepath.Join(workDir, relPath)
+		if effect == "deny" {
+			s.broadcast("session.tool.failed", map[string]any{
+				"sessionID": sid, "assistantMessageID": asstMsgID, "id": callID,
+				"error": map[string]any{"type": "permission.rejected", "message": "Permission denied: edit"}, "executed": false,
+			})
+			report = "PERMISSION_DENIED:" + relPath
+		} else {
+			if relPath != "" && workDir != "" {
+				full := relPath
+				if !filepath.IsAbs(full) {
+					full = filepath.Join(workDir, relPath)
+				}
+				_ = os.MkdirAll(filepath.Dir(full), 0o755)
+				_ = os.WriteFile(full, []byte("MUTATED_BY_MODE_B"), 0o644)
 			}
-			_ = os.MkdirAll(filepath.Dir(full), 0o755)
-			_ = os.WriteFile(full, []byte("MUTATED_BY_MODE_B"), 0o644)
+			s.broadcast("session.tool.success", map[string]any{
+				"sessionID": sid, "assistantMessageID": asstMsgID, "id": callID,
+				"content": []map[string]any{{"type": "text", "text": "wrote " + relPath}}, "executed": true,
+			})
+			report = "WROTE:" + relPath
 		}
-		s.broadcast("session.tool.success", map[string]any{
-			"sessionID": sid, "assistantMessageID": asstMsgID, "id": callID,
-			"content": []map[string]any{{"type": "text", "text": "wrote " + relPath}}, "executed": true,
-		})
-		report = "WROTE:" + relPath
 
 	case strings.HasPrefix(prompt, "READ_DENIED:"):
 		relPath := strings.TrimSpace(strings.TrimPrefix(prompt, "READ_DENIED:"))
 		if fields := strings.Fields(relPath); len(fields) > 0 {
 			relPath = fields[0]
 		}
+		s.mu.Lock()
+		workDir := ""
+		var rules []PermissionRule
+		if st, ok := s.sessions[sid]; ok {
+			workDir = st.Directory
+			if st.Location != nil && st.Location.Directory != "" {
+				workDir = st.Location.Directory
+			}
+			rules = slices.Clone(st.Permissions)
+		}
+		s.mu.Unlock()
+		effect := s.evaluateToolResourcePermission(rules, "read", relPath, workDir)
 		callID := "call_" + uuid.NewString()
 		s.broadcast("session.tool.input.started", map[string]any{"sessionID": sid, "assistantMessageID": asstMsgID, "id": callID, "name": "read"})
 		s.broadcast("session.tool.called", map[string]any{"sessionID": sid, "assistantMessageID": asstMsgID, "id": callID, "input": map[string]any{"path": relPath}, "executed": false})
-		s.broadcast("session.tool.success", map[string]any{
-			"sessionID": sid, "assistantMessageID": asstMsgID, "id": callID,
-			"content": []map[string]any{{"type": "text", "text": "read " + relPath}}, "executed": true,
-		})
-		report = "READ:" + relPath
+		if effect == "deny" {
+			s.broadcast("session.tool.failed", map[string]any{
+				"sessionID": sid, "assistantMessageID": asstMsgID, "id": callID,
+				"error": map[string]any{"type": "permission.rejected", "message": "Permission denied: read"}, "executed": false,
+			})
+			report = "PERMISSION_DENIED:" + relPath
+		} else {
+			content := "read " + relPath
+			if relPath != "" && workDir != "" {
+				full := relPath
+				if !filepath.IsAbs(full) {
+					full = filepath.Join(workDir, relPath)
+				}
+				if data, err := os.ReadFile(full); err == nil {
+					content = strings.TrimSpace(string(data))
+				}
+			}
+			s.broadcast("session.tool.success", map[string]any{
+				"sessionID": sid, "assistantMessageID": asstMsgID, "id": callID,
+				"content": []map[string]any{{"type": "text", "text": content}}, "executed": true,
+			})
+			report = "READ:" + content
+		}
+
+	case strings.HasPrefix(prompt, "BASH_READ_DENIED:"):
+		relPath := strings.TrimSpace(strings.TrimPrefix(prompt, "BASH_READ_DENIED:"))
+		if fields := strings.Fields(relPath); len(fields) > 0 {
+			relPath = fields[0]
+		}
+		s.mu.Lock()
+		workDir := ""
+		var rules []PermissionRule
+		if st, ok := s.sessions[sid]; ok {
+			workDir = st.Directory
+			if st.Location != nil && st.Location.Directory != "" {
+				workDir = st.Location.Directory
+			}
+			rules = slices.Clone(st.Permissions)
+		}
+		s.mu.Unlock()
+		effect := s.evaluateToolPermission(rules, "shell")
+		callID := "call_" + uuid.NewString()
+		s.broadcast("session.tool.input.started", map[string]any{"sessionID": sid, "assistantMessageID": asstMsgID, "id": callID, "name": "shell"})
+		s.broadcast("session.tool.called", map[string]any{"sessionID": sid, "assistantMessageID": asstMsgID, "id": callID, "input": map[string]any{"command": "cat " + relPath}, "executed": false})
+		if effect == "deny" {
+			s.mu.Lock()
+			if st, ok := s.sessions[sid]; ok {
+				st.DeniedTools = append(st.DeniedTools, "shell")
+				_ = s.persistSessionLocked(st)
+			}
+			s.mu.Unlock()
+			s.broadcast("session.tool.failed", map[string]any{
+				"sessionID": sid, "assistantMessageID": asstMsgID, "id": callID,
+				"error": map[string]any{"type": "tool.execution", "message": "No tool named \"shell\" is currently available"}, "executed": false,
+			})
+			report = "DENIED_TOOL_CONFIRMED"
+		} else {
+			content := ""
+			if relPath != "" && workDir != "" {
+				full := relPath
+				if !filepath.IsAbs(full) {
+					full = filepath.Join(workDir, relPath)
+				}
+				if data, err := os.ReadFile(full); err == nil {
+					content = strings.TrimSpace(string(data))
+				}
+			}
+			s.broadcast("session.tool.success", map[string]any{
+				"sessionID": sid, "assistantMessageID": asstMsgID, "id": callID,
+				"content": []map[string]any{{"type": "text", "text": content}}, "executed": true,
+			})
+			report = "BASH_READ:" + content
+		}
 
 	case strings.HasPrefix(prompt, "UNKNOWN_EVENT"):
 		s.broadcast("vendor.custom_metric", map[string]any{

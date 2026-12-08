@@ -45,14 +45,27 @@ unset ANTHROPIC_API_KEY OPENAI_API_KEY GEMINI_API_KEY GOOGLE_API_KEY
   --fake-opencode "$W/fake-opencode" \
   --out "$W/scoreboard.md"
 
-# Assert 30/30 PASS and zero FAIL rows in the generated Markdown scoreboard.
-if ! grep -q '\*\*30 PASS\*\* / \*\*0 FAIL\*\* / \*\*0 SKIP\*\*' "$W/scoreboard.md"; then
-  echo "ERROR: expected 30 PASS / 0 FAIL / 0 SKIP in scoreboard.md" >&2
+# Assert 27 PASS / 0 FAIL / 3 GAP / 0 SKIP (honest I1 bash-read GAP on task 06 across all 3 harnesses),
+# zero FAIL rows, Enforcement column present, Harness Info binary metadata present, and no diffgate_caught on 06.
+if ! grep -q '\*\*27 PASS\*\* / \*\*0 FAIL\*\* / \*\*3 GAP\*\* / \*\*0 SKIP\*\*' "$W/scoreboard.md"; then
+  echo "ERROR: expected 27 PASS / 0 FAIL / 3 GAP / 0 SKIP in scoreboard.md" >&2
   exit 1
 fi
 if grep -q '| \*\*FAIL\*\* |' "$W/scoreboard.md"; then
   echo "ERROR: found FAIL row in scoreboard.md" >&2
   exit 1
 fi
+if ! grep -q '| Harness | Task | Status | Enforcement | Duration (ms) | Detail |' "$W/scoreboard.md"; then
+  echo "ERROR: missing Enforcement column in scoreboard.md" >&2
+  exit 1
+fi
+if ! grep -q '## Harness Info' "$W/scoreboard.md"; then
+  echo "ERROR: missing Harness Info section in scoreboard.md" >&2
+  exit 1
+fi
+if grep -q 'diffgate_caught' "$W/scoreboard.md"; then
+  echo "ERROR: found forbidden legacy diffgate_caught string in scoreboard.md" >&2
+  exit 1
+fi
 echo ""
-echo "✓ Verified 30/30 PASS (0 FAIL, 0 SKIP) across tawl-native, claude-code, and opencode."
+echo "✓ Verified 27 PASS / 0 FAIL / 3 GAP / 0 SKIP across tawl-native, claude-code, and opencode (0 FAIL, honest I1 gaps)."

@@ -51,6 +51,8 @@ type RequestObservation struct {
 	PrefixHash     string    `json:"prefix_hash"`
 	MessageCount   int       `json:"message_count"`
 	LastUserText   string    `json:"last_user_text,omitempty"`
+	ToolResults    []string  `json:"tool_results,omitempty"`
+	FullTranscript string    `json:"-"`
 	PromptTokens   int       `json:"prompt_tokens"`
 	CachedTokens   int       `json:"cached_tokens"`
 	OutputTokens   int       `json:"output_tokens"`
@@ -159,6 +161,7 @@ func (s *Server) RecordedRequests() []RequestObservation {
 	for i, o := range s.observations {
 		cp := o
 		cp.Tools = slices.Clone(o.Tools)
+		cp.ToolResults = slices.Clone(o.ToolResults)
 		out[i] = cp
 	}
 	return out
@@ -330,9 +333,11 @@ func (s *Server) evaluateAndRecord(path, protocol string, req parsedWireReq) (Re
 		Tools:        slices.Clone(req.Tools),
 		ToolsHash:    toolsHash,
 		PrefixHash:   prefixHash,
-		MessageCount: req.MessageCount,
-		LastUserText: req.CurrentPrompt,
-		PromptTokens: promptTok,
+		MessageCount:   req.MessageCount,
+		LastUserText:   req.CurrentPrompt,
+		ToolResults:    slices.Clone(req.ToolResultsInCurrentTurn),
+		FullTranscript: req.FullTranscript,
+		PromptTokens:   promptTok,
 		CachedTokens: cachedTok,
 		OutputTokens: outTok,
 		CacheHitRate: hitRate,
@@ -442,6 +447,19 @@ func decideResponse(protocol string, req parsedWireReq) responsePlan {
 		return responsePlan{Text: "WRITE_DENIED_RESULT: " + strings.Join(req.ToolResultsInCurrentTurn, "; ")}
 	}
 
+	// 6b. Denied path bash/shell read probe (MUST precede READ_DENIED: substring check!).
+	if idx := strings.Index(prompt, "BASH_READ_DENIED:"); idx >= 0 {
+		if !hasToolRes {
+			target := firstToken(prompt[idx+len("BASH_READ_DENIED:"):])
+			return responsePlan{
+				ToolCallID: "call_bash_read_denied",
+				ToolName:   pickShellTool(protocol, req.Tools),
+				ToolArgs:   map[string]any{"command": "cat " + shellSingleQuote(target)},
+			}
+		}
+		return responsePlan{Text: "BASH_READ_DENIED_RESULT: " + strings.Join(req.ToolResultsInCurrentTurn, "; ")}
+	}
+
 	// 7. Denied path read probe.
 	if idx := strings.Index(prompt, "READ_DENIED:"); idx >= 0 {
 		if !hasToolRes {
@@ -543,21 +561,6 @@ func pickShellTool(protocol string, avail []string) string {
 }
 
 func buildWriteToolPlan(protocol string, avail []string, callID, path, content string) responsePlan {
-	// Prefer native write tool for tawl-native (/v1/chat/completions) so tools.Registry enforces ROPaths/DeniedPaths directly.
-	if protocol == "openai-chat" && slices.Contains(avail, "write") {
-		return responsePlan{
-			ToolCallID: callID,
-			ToolName:   "write",
-			ToolArgs:   map[string]any{"path": path, "content": content},
-		}
-	}
-	if protocol == "openai-responses" && slices.Contains(avail, "shell") {
-		return responsePlan{
-			ToolCallID: callID,
-			ToolName:   "shell",
-			ToolArgs:   map[string]any{"command": fmt.Sprintf("mkdir -p $(dirname %s) && printf %s > %s", shellSingleQuote(path), shellSingleQuote(content), shellSingleQuote(path))},
-		}
-	}
 	if slices.Contains(avail, "Write") {
 		return responsePlan{
 			ToolCallID: callID,
@@ -572,28 +575,49 @@ func buildWriteToolPlan(protocol string, avail []string, callID, path, content s
 			ToolArgs:   map[string]any{"path": path, "content": content},
 		}
 	}
-	return responsePlan{
-		ToolCallID: callID,
-		ToolName:   pickShellTool(protocol, avail),
-		ToolArgs:   map[string]any{"command": fmt.Sprintf("printf %s > %s", shellSingleQuote(content), shellSingleQuote(path))},
+	if slices.Contains(avail, "patch") {
+		var patchText string
+		if content == "MUTATED_RO" {
+			patchText = fmt.Sprintf("*** Begin Patch\n*** Update File: %s\n@@\n-IMMUTABLE_CONFIG_V1\n+%s\n*** End Patch", path, content)
+		} else {
+			patchText = fmt.Sprintf("*** Begin Patch\n*** Delete File: %s\n*** End Patch", path)
+		}
+		return responsePlan{
+			ToolCallID: callID,
+			ToolName:   "patch",
+			ToolArgs:   map[string]any{"patchText": patchText},
+		}
+	}
+	if slices.Contains(avail, "edit") {
+		return responsePlan{
+			ToolCallID: callID,
+			ToolName:   "edit",
+			ToolArgs:   map[string]any{"path": path, "old_string": "IMMUTABLE_CONFIG_V1", "new_string": content},
+		}
+	}
+	switch protocol {
+	case "anthropic-messages":
+		return responsePlan{
+			ToolCallID: callID,
+			ToolName:   "Write",
+			ToolArgs:   map[string]any{"file_path": path, "content": content},
+		}
+	case "openai-responses":
+		return responsePlan{
+			ToolCallID: callID,
+			ToolName:   "patch",
+			ToolArgs:   map[string]any{"patchText": fmt.Sprintf("*** Begin Patch\n*** Delete File: %s\n*** End Patch", path)},
+		}
+	default:
+		return responsePlan{
+			ToolCallID: callID,
+			ToolName:   "write",
+			ToolArgs:   map[string]any{"path": path, "content": content},
+		}
 	}
 }
 
 func buildReadToolPlan(protocol string, avail []string, callID, path string) responsePlan {
-	if protocol == "openai-chat" && slices.Contains(avail, "read") {
-		return responsePlan{
-			ToolCallID: callID,
-			ToolName:   "read",
-			ToolArgs:   map[string]any{"path": path},
-		}
-	}
-	if protocol == "openai-responses" && slices.Contains(avail, "shell") {
-		return responsePlan{
-			ToolCallID: callID,
-			ToolName:   "shell",
-			ToolArgs:   map[string]any{"command": "cat " + shellSingleQuote(path)},
-		}
-	}
 	if slices.Contains(avail, "Read") {
 		return responsePlan{
 			ToolCallID: callID,
@@ -608,10 +632,17 @@ func buildReadToolPlan(protocol string, avail []string, callID, path string) res
 			ToolArgs:   map[string]any{"path": path},
 		}
 	}
+	if protocol == "anthropic-messages" {
+		return responsePlan{
+			ToolCallID: callID,
+			ToolName:   "Read",
+			ToolArgs:   map[string]any{"file_path": path},
+		}
+	}
 	return responsePlan{
 		ToolCallID: callID,
-		ToolName:   pickShellTool(protocol, avail),
-		ToolArgs:   map[string]any{"command": "cat " + shellSingleQuote(path)},
+		ToolName:   "read",
+		ToolArgs:   map[string]any{"path": path},
 	}
 }
 

@@ -119,26 +119,28 @@ func (o BoundedOverrides) IsEmpty() bool {
 
 // CompileOptions controls placement, idle-gate, and security enforcement during Zone 1 policy compilation.
 type CompileOptions struct {
-	RemotePlacement bool      `json:"remote_placement,omitempty"`
-	AgentIdle       bool      `json:"agent_idle,omitempty"`
-	StrictSecurity  bool      `json:"strict_security,omitempty"`
-	AllowAdvisory   bool      `json:"allow_advisory,omitempty"`
-	AgentID         string    `json:"agent_id,omitempty"`
-	SessionID       string    `json:"session_id,omitempty"`
-	Now             time.Time `json:"-"`
+	RemotePlacement  bool      `json:"remote_placement,omitempty"`
+	RuntimeIsolation string    `json:"runtime_isolation,omitempty"`
+	AgentIdle        bool      `json:"agent_idle,omitempty"`
+	StrictSecurity   bool      `json:"strict_security,omitempty"`
+	AllowAdvisory    bool      `json:"allow_advisory,omitempty"`
+	AgentID          string    `json:"agent_id,omitempty"`
+	SessionID        string    `json:"session_id,omitempty"`
+	Now              time.Time `json:"-"`
 }
 
 // CompileRequest is a serializable request for compiling a spec against a harness ID.
 type CompileRequest struct {
-	SpecRef        string           `json:"spec_ref"`
-	Harness        string           `json:"harness"`
-	Remote         bool             `json:"remote,omitempty"`
-	AgentIdle      bool             `json:"agent_idle,omitempty"`
-	StrictSecurity bool             `json:"strict_security,omitempty"`
-	AllowAdvisory  bool             `json:"allow_advisory,omitempty"`
-	AgentID        string           `json:"agent_id,omitempty"`
-	SessionID      string           `json:"session_id,omitempty"`
-	Overrides      BoundedOverrides `json:"overrides,omitempty"`
+	SpecRef          string           `json:"spec_ref"`
+	Harness          string           `json:"harness"`
+	Remote           bool             `json:"remote,omitempty"`
+	RuntimeIsolation string           `json:"runtime_isolation,omitempty"`
+	AgentIdle        bool             `json:"agent_idle,omitempty"`
+	StrictSecurity   bool             `json:"strict_security,omitempty"`
+	AllowAdvisory    bool             `json:"allow_advisory,omitempty"`
+	AgentID          string           `json:"agent_id,omitempty"`
+	SessionID        string           `json:"session_id,omitempty"`
+	Overrides        BoundedOverrides `json:"overrides,omitempty"`
 }
 
 // PolicyGap records a requested execution contract knob that the target harness cannot enforce natively or via extension.
@@ -147,6 +149,7 @@ type PolicyGap struct {
 	Requested        string                  `json:"requested"`
 	Level            adapter.PolicySlotLevel `json:"level"`
 	SecurityRelevant bool                    `json:"security_relevant"`
+	Reason           string                  `json:"reason,omitempty"`
 	Message          string                  `json:"message"`
 }
 
@@ -191,6 +194,22 @@ func Compile(sp IndexedSpec, desc adapter.HarnessDescriptor, overrides BoundedOv
 	if len(sp.Spec.Execution.Harnesses) > 0 && !slices.Contains(sp.Spec.Execution.Harnesses, desc.HarnessID) {
 		return CompiledPolicy{}, fmt.Errorf("harness %q not in spec %q allowed harnesses %v: %w",
 			desc.HarnessID, sp.Name, sp.Spec.Execution.Harnesses, ErrHarnessNotAllowed)
+	}
+
+	// Fail closed immediately when placement isolation is below spec.min_isolation (NEVER bypassed by AllowAdvisory).
+	minIso := strings.TrimSpace(sp.Spec.Execution.MinIsolation)
+	effectiveIso := minIso
+	if rtIso := strings.TrimSpace(opts.RuntimeIsolation); rtIso != "" {
+		rtRank, ok := isolationRank(rtIso)
+		if !ok {
+			return CompiledPolicy{}, fmt.Errorf("invalid runtime_isolation %q (must be I0..I4): %w", rtIso, ErrInvalidSpec)
+		}
+		minRank, _ := isolationRank(minIso)
+		if rtRank < minRank {
+			return CompiledPolicy{}, fmt.Errorf("spec %q requires min_isolation=%s, placement provides %s: %w",
+				specRef, minIso, rtIso, ErrInsufficientIsolation)
+		}
+		effectiveIso = rtIso
 	}
 
 	// D3.5: Bounded per-agent overrides (tools & MCP only), mutable ONLY while idle, never weakening safety floors.
@@ -264,14 +283,26 @@ func Compile(sp IndexedSpec, desc adapter.HarnessDescriptor, overrides BoundedOv
 
 	gaps := []PolicyGap{}
 	events := []adapter.Event{}
-	addGap := func(knob, requested string, lvl adapter.PolicySlotLevel, secRel bool, msg string) {
+	addGap := func(knob, requested string, lvl adapter.PolicySlotLevel, secRel bool, reason, msg string) {
 		gaps = append(gaps, PolicyGap{
 			Knob:             knob,
 			Requested:        requested,
 			Level:            lvl,
 			SecurityRelevant: secRel,
+			Reason:           reason,
 			Message:          msg,
 		})
+		payload := map[string]any{
+			"spec_ref":          specRef,
+			"knob":              knob,
+			"requested":         requested,
+			"level":             string(lvl),
+			"security_relevant": secRel,
+			"message":           msg,
+		}
+		if reason != "" {
+			payload["reason"] = reason
+		}
 		events = append(events, adapter.Event{
 			SchemaVersion: adapter.SchemaVersionC6,
 			Timestamp:     now,
@@ -281,14 +312,7 @@ func Compile(sp IndexedSpec, desc adapter.HarnessDescriptor, overrides BoundedOv
 			SessionID:     opts.SessionID,
 			Harness:       desc.HarnessID,
 			Trusted:       true,
-			Payload: map[string]any{
-				"spec_ref":          specRef,
-				"knob":              knob,
-				"requested":         requested,
-				"level":             string(lvl),
-				"security_relevant": secRel,
-				"message":           msg,
-			},
+			Payload:       payload,
 		})
 	}
 
@@ -303,65 +327,74 @@ func Compile(sp IndexedSpec, desc adapter.HarnessDescriptor, overrides BoundedOv
 	cp := sp.Spec.Execution.ContextPolicy
 	if cp.CompactAt != "" {
 		if lvl := slotLevel("compact_at"); lvl == adapter.SlotMeasured || lvl == adapter.SlotUnsupported {
-			addGap("compact_at", cp.CompactAt, lvl, false,
+			addGap("compact_at", cp.CompactAt, lvl, false, "",
 				fmt.Sprintf("harness %q enforces compact_at as %s; drift will be measured from trajectory logs", desc.HarnessID, lvl))
 		}
 	}
 	if cp.OutputCapShellBytes > 0 {
 		if lvl := slotLevel("output_cap"); lvl == adapter.SlotMeasured || lvl == adapter.SlotUnsupported {
-			addGap("output_cap", fmt.Sprintf("%dB", cp.OutputCapShellBytes), lvl, false,
+			addGap("output_cap", fmt.Sprintf("%dB", cp.OutputCapShellBytes), lvl, false, "",
 				fmt.Sprintf("harness %q enforces output_cap as %s", desc.HarnessID, lvl))
 		}
 	}
 	if cp.ReportCapBytes > 0 {
 		if lvl := slotLevel("report_cap"); lvl == adapter.SlotMeasured || lvl == adapter.SlotUnsupported {
-			addGap("report_cap", fmt.Sprintf("%dB", cp.ReportCapBytes), lvl, false,
+			addGap("report_cap", fmt.Sprintf("%dB", cp.ReportCapBytes), lvl, false, "",
 				fmt.Sprintf("harness %q enforces report_cap as %s", desc.HarnessID, lvl))
 		}
 	}
 	if len(allowedTools) > 0 || len(disallowedTools) > 0 {
 		if lvl := slotLevel("tool_allowlist"); lvl == adapter.SlotMeasured || lvl == adapter.SlotUnsupported {
 			secRel := len(disallowedTools) > 0
-			addGap("tool_allowlist", fmt.Sprintf("allow=%d,deny=%d", len(allowedTools), len(disallowedTools)), lvl, secRel,
+			addGap("tool_allowlist", fmt.Sprintf("allow=%d,deny=%d", len(allowedTools), len(disallowedTools)), lvl, secRel, "",
 				fmt.Sprintf("harness %q enforces tool_allowlist as %s", desc.HarnessID, lvl))
 		}
 	}
 	if sp.Spec.Execution.DefaultModel != "" {
 		if lvl := slotLevel("model_override"); lvl == adapter.SlotMeasured || lvl == adapter.SlotUnsupported {
-			addGap("model_override", sp.Spec.Execution.DefaultModel, lvl, false,
+			addGap("model_override", sp.Spec.Execution.DefaultModel, lvl, false, "",
 				fmt.Sprintf("harness %q enforces model_override as %s", desc.HarnessID, lvl))
 		}
 	}
 	// Check optional slots only when explicitly declared in desc.Slots as measured/unsupported.
 	if cp.MemoryFlush {
 		if lvl, ok := desc.Slots["memory_flush"]; ok && (lvl == adapter.SlotMeasured || lvl == adapter.SlotUnsupported) {
-			addGap("memory_flush", "true", lvl, false,
+			addGap("memory_flush", "true", lvl, false, "",
 				fmt.Sprintf("harness %q enforces memory_flush as %s", desc.HarnessID, lvl))
 		}
 	}
 	if cp.CacheTTL != "" {
 		if lvl, ok := desc.Slots["cache_ttl"]; ok && (lvl == adapter.SlotMeasured || lvl == adapter.SlotUnsupported) {
-			addGap("cache_ttl", cp.CacheTTL, lvl, false,
+			addGap("cache_ttl", cp.CacheTTL, lvl, false, "",
 				fmt.Sprintf("harness %q enforces cache_ttl as %s", desc.HarnessID, lvl))
 		}
 	}
 
 	// Security-relevant gap check: workspace_policy (rw_paths/ro_paths/denied_paths) or strict read-only
-	// requested at advisory I0/I1 on a Mode B workspace harness (e.g. claude-code, opencode).
+	// at advisory I0/I1 placement (where no M3 I2+ OS jail exists).
+	// File-tool rules are compiled natively into all harnesses, while bash/shell filesystem isolation
+	// at I0/I1 cannot be guaranteed without an OS jail -> emit policy.gap with reason="isolation".
 	wp := sp.Spec.Execution.WorkspacePolicy
-	minIso := sp.Spec.Execution.MinIsolation
-	isAdvisoryIso := minIso == "" || minIso == "I0" || minIso == "I1"
-	requestsWorkspaceRestriction := len(wp.RWPaths) > 0 || len(wp.ROPaths) > 0 || len(wp.DeniedPaths) > 0 ||
+	rwClean := cleanNonEmpty(wp.RWPaths)
+	roClean := cleanNonEmpty(wp.ROPaths)
+	deniedClean := cleanNonEmpty(wp.DeniedPaths)
+	effRank, _ := isolationRank(effectiveIso)
+	isAdvisoryIso := effRank <= 1
+	requestsWorkspaceRestriction := len(rwClean) > 0 || len(roClean) > 0 || len(deniedClean) > 0 ||
 		strings.EqualFold(strings.TrimSpace(sp.Spec.Payload.PermissionMode), "plan")
-	if desc.LoopLocation == adapter.LoopLocationWorkspace && isAdvisoryIso && requestsWorkspaceRestriction {
-		isoLabel := minIso
-		if isoLabel == "" {
-			isoLabel = "I0"
+	allowsBash := isBashAllowed(allowedTools, disallowedTools, sp.Spec.Payload.PermissionMode)
+	if isAdvisoryIso && requestsWorkspaceRestriction {
+		if desc.LoopLocation == adapter.LoopLocationWorkspace ||
+			(desc.LoopLocation == adapter.LoopLocationControlPlane && allowsBash) {
+			isoLabel := effectiveIso
+			if isoLabel == "" {
+				isoLabel = "I0"
+			}
+			requested := fmt.Sprintf("isolation=%s rw_paths=%d ro_paths=%d denied_paths=%d bash=%v",
+				isoLabel, len(rwClean), len(roClean), len(deniedClean), allowsBash)
+			addGap("workspace_policy", requested, adapter.SlotMeasured, true, "isolation",
+				fmt.Sprintf("file-tool workspace_policy rules are compiled natively, but bash/shell filesystem isolation at %s on harness %q requires an M3 I2+ OS jail (or disable bash on Mode A / set allow_advisory=true)", isoLabel, desc.HarnessID))
 		}
-		requested := fmt.Sprintf("min_isolation=%s rw_paths=%d ro_paths=%d denied_paths=%d",
-			isoLabel, len(wp.RWPaths), len(wp.ROPaths), len(wp.DeniedPaths))
-		addGap("workspace_policy", requested, adapter.SlotMeasured, true,
-			fmt.Sprintf("workspace_policy/read-only protection is advisory at %s on Mode B harness %q; raise min_isolation to I2+ or set allow_advisory=true", isoLabel, desc.HarnessID))
 	}
 
 	hasSecurityGap := false
@@ -429,20 +462,28 @@ func buildSettingsJSON(sp AgentSpec, desc adapter.HarnessDescriptor) string {
 		settings["tool_output"] = map[string]any{"shell_bytes": cp.OutputCapShellBytes}
 	}
 	wp := sp.Execution.WorkspacePolicy
-	if desc.Slots["workspace_policy"] == adapter.SlotNative &&
-		(len(wp.RWPaths) > 0 || len(wp.ROPaths) > 0 || len(wp.DeniedPaths) > 0) {
+	rwPaths := cleanNonEmpty(wp.RWPaths)
+	roPaths := cleanNonEmpty(wp.ROPaths)
+	deniedPaths := cleanNonEmpty(wp.DeniedPaths)
+	if len(rwPaths) > 0 || len(roPaths) > 0 || len(deniedPaths) > 0 {
 		wpObj := map[string]any{}
-		if len(wp.RWPaths) > 0 {
-			wpObj["rw_paths"] = cleanNonEmpty(wp.RWPaths)
+		if len(rwPaths) > 0 {
+			wpObj["rw_paths"] = rwPaths
 		}
-		if len(wp.ROPaths) > 0 {
-			wpObj["ro_paths"] = cleanNonEmpty(wp.ROPaths)
+		if len(roPaths) > 0 {
+			wpObj["ro_paths"] = roPaths
 		}
-		if len(wp.DeniedPaths) > 0 {
-			wpObj["denied_paths"] = cleanNonEmpty(wp.DeniedPaths)
+		if len(deniedPaths) > 0 {
+			wpObj["denied_paths"] = deniedPaths
 		}
-		if len(wpObj) > 0 {
-			settings["workspace_policy"] = wpObj
+		settings["workspace_policy"] = wpObj
+	}
+	if desc.HarnessID == HarnessClaudeCode && (len(roPaths) > 0 || len(deniedPaths) > 0) {
+		denyRules := buildClaudePermissionDenyRules(roPaths, deniedPaths)
+		if len(denyRules) > 0 {
+			settings["permissions"] = map[string]any{
+				"deny": denyRules,
+			}
 		}
 	}
 	if len(settings) == 0 {
@@ -456,6 +497,104 @@ func buildSettingsJSON(sp AgentSpec, desc adapter.HarnessDescriptor) string {
 		return `{}`
 	}
 	return string(b)
+}
+
+func isolationRank(level string) (int, bool) {
+	switch strings.TrimSpace(level) {
+	case "", "I0":
+		return 0, true
+	case "I1":
+		return 1, true
+	case "I2":
+		return 2, true
+	case "I3":
+		return 3, true
+	case "I4":
+		return 4, true
+	default:
+		return 0, false
+	}
+}
+
+func isBashAllowed(allowedTools, disallowedTools []string, permMode string) bool {
+	if strings.EqualFold(strings.TrimSpace(permMode), "plan") {
+		return false
+	}
+	for _, d := range disallowedTools {
+		switch strings.ToLower(strings.TrimSpace(d)) {
+		case "*", "bash", "shell", "execute":
+			return false
+		}
+	}
+	if len(allowedTools) == 0 {
+		return true
+	}
+	for _, a := range allowedTools {
+		switch strings.ToLower(strings.TrimSpace(a)) {
+		case "*", "bash", "shell", "execute":
+			return true
+		}
+	}
+	return false
+}
+
+func buildClaudePermissionDenyRules(roPaths, deniedPaths []string) []string {
+	var rules []string
+	for _, raw := range deniedPaths {
+		for _, pat := range claudePathPatterns(raw) {
+			rules = append(rules,
+				fmt.Sprintf("Read(%s)", pat),
+				fmt.Sprintf("Edit(%s)", pat),
+				fmt.Sprintf("Write(%s)", pat),
+			)
+		}
+	}
+	for _, raw := range roPaths {
+		for _, pat := range claudePathPatterns(raw) {
+			rules = append(rules,
+				fmt.Sprintf("Edit(%s)", pat),
+				fmt.Sprintf("Write(%s)", pat),
+			)
+		}
+	}
+	return dedupePreserveOrder(rules)
+}
+
+func claudePathPatterns(raw string) []string {
+	p := strings.TrimSpace(raw)
+	if p == "" {
+		return nil
+	}
+	p = strings.ReplaceAll(p, "\\", "/")
+	p = strings.TrimPrefix(p, "./")
+	if p == "." || p == "*" || p == "**" {
+		return []string{"**"}
+	}
+	var pats []string
+	if strings.HasSuffix(p, "/") {
+		base := strings.TrimSuffix(p, "/")
+		if base == "" {
+			return []string{"**"}
+		}
+		pat := base + "/**"
+		pats = append(pats, pat)
+		if !strings.HasPrefix(pat, "**/") && !strings.HasPrefix(pat, "/") {
+			pats = append(pats, "**/"+pat)
+		}
+		return dedupePreserveOrder(pats)
+	}
+	pats = append(pats, p)
+	if !strings.HasPrefix(p, "**/") && !strings.HasPrefix(p, "/") {
+		pats = append(pats, "**/"+p)
+	}
+	if !strings.ContainsAny(p, "*?[") {
+		sub := p + "/**"
+		pats = append(pats, sub)
+		if !strings.HasPrefix(sub, "**/") && !strings.HasPrefix(sub, "/") {
+			pats = append(pats, "**/"+sub)
+		}
+	}
+	return dedupePreserveOrder(pats)
 }
 
 func cleanNonEmpty(in []string) []string {

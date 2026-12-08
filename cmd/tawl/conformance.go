@@ -104,7 +104,7 @@ func runConformanceCommand(ctx context.Context, args []string, stdout io.Writer)
 	}
 
 	if rep.TotalFail > 0 {
-		return fmt.Errorf("conformance suite failed: %d FAIL (%d PASS, %d SKIP)", rep.TotalFail, rep.TotalPass, rep.TotalSkip)
+		return fmt.Errorf("conformance suite failed: %d FAIL (%d PASS, %d GAP, %d SKIP)", rep.TotalFail, rep.TotalPass, rep.TotalGap, rep.TotalSkip)
 	}
 	return nil
 }

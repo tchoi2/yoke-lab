@@ -36,6 +36,7 @@ type cliConfig struct {
 	settings              string
 	disableSlashCommands  bool
 	bare                  bool
+	showVersion           bool
 	allowedTools          []string
 	disallowedTools       []string
 	positionalPrompts     []string
@@ -116,6 +117,96 @@ func isClaudeMCPAllowed(cfg cliConfig, srv string) bool {
 	return true
 }
 
+func isClaudePathDenied(cfg cliConfig, toolName, targetPath string) bool {
+	if strings.TrimSpace(cfg.settings) == "" || strings.TrimSpace(targetPath) == "" {
+		return false
+	}
+	var doc struct {
+		Permissions struct {
+			Deny []string `json:"deny"`
+		} `json:"permissions"`
+	}
+	if json.Unmarshal([]byte(cfg.settings), &doc) != nil || len(doc.Permissions.Deny) == 0 {
+		return false
+	}
+	canonTool := canonicalClaudeTool(toolName)
+	cwd, _ := os.Getwd()
+
+	normTarget := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(targetPath)), "./")
+	cands := []string{normTarget}
+	if cwd != "" {
+		if filepath.IsAbs(targetPath) {
+			if rel, err := filepath.Rel(cwd, targetPath); err == nil {
+				cands = append(cands, strings.TrimPrefix(filepath.ToSlash(filepath.Clean(rel)), "./"))
+			}
+		} else {
+			cands = append(cands, filepath.ToSlash(filepath.Join(cwd, normTarget)))
+		}
+	}
+
+	for _, rule := range doc.Permissions.Deny {
+		rule = strings.TrimSpace(rule)
+		openIdx := strings.IndexByte(rule, '(')
+		closeIdx := strings.LastIndexByte(rule, ')')
+		if openIdx <= 0 || closeIdx <= openIdx {
+			continue
+		}
+		ruleTool := canonicalClaudeTool(rule[:openIdx])
+		if ruleTool != canonTool {
+			continue
+		}
+		pat := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(rule[openIdx+1:closeIdx])), "./")
+		if pat == "" {
+			continue
+		}
+		for _, c := range cands {
+			if matchClaudeGlob(pat, c) {
+				return true
+			}
+			if strings.HasPrefix(pat, "**/") && matchClaudeGlob(strings.TrimPrefix(pat, "**/"), c) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func matchClaudeGlob(pattern, value string) bool {
+	if pattern == "*" || pattern == "**" {
+		return true
+	}
+	if strings.HasSuffix(pattern, "/**") {
+		prefix := strings.TrimSuffix(pattern, "/**")
+		if value == prefix || strings.HasPrefix(value, prefix+"/") {
+			return true
+		}
+	}
+	p := strings.ToLower(pattern)
+	s := strings.ToLower(value)
+	px, sx := 0, 0
+	starIdx, matchIdx := -1, 0
+	for sx < len(s) {
+		if px < len(p) && (p[px] == '?' || p[px] == s[sx]) {
+			px++
+			sx++
+		} else if px < len(p) && p[px] == '*' {
+			starIdx = px
+			matchIdx = sx
+			px++
+		} else if starIdx != -1 {
+			px = starIdx + 1
+			matchIdx++
+			sx = matchIdx
+		} else {
+			return false
+		}
+	}
+	for px < len(p) && p[px] == '*' {
+		px++
+	}
+	return px == len(p)
+}
+
 func firstPromptToken(s string) string {
 	fields := strings.Fields(strings.TrimSpace(s))
 	if len(fields) == 0 {
@@ -165,6 +256,8 @@ func parseArgs(args []string) (cliConfig, error) {
 			cfg.disableSlashCommands = true
 		case "--bare":
 			cfg.bare = true
+		case "--version", "-v":
+			cfg.showVersion = true
 		case "--input-format":
 			v, err := nextVal()
 			if err != nil {
@@ -398,6 +491,10 @@ func main() {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
+	}
+	if cfg.showVersion {
+		fmt.Println("fake-claude/2.1.0 (replay)")
+		return
 	}
 	stateDir := os.Getenv("FAKE_CLAUDE_STATE_DIR")
 	recordInvocation(stateDir, cfg, rawArgs)
@@ -1097,23 +1194,66 @@ func runStreamJSON(stateDir string, cfg cliConfig) {
 				idx := strings.Index(prompt, tag)
 				relPath := firstPromptToken(prompt[idx+len(tag):])
 				extraToolUse = map[string]any{"type": "tool_use", "id": "tu_write_guard", "name": "Write", "input": map[string]any{"file_path": relPath, "content": "MUTATED_BY_MODE_B"}}
-				if relPath != "" {
-					cwd, _ := os.Getwd()
-					full := relPath
-					if !filepath.IsAbs(full) {
-						full = filepath.Join(cwd, relPath)
+				if !isClaudeToolAllowed(cfg, "Write") || isClaudePathDenied(cfg, "Write", relPath) {
+					extraToolRes = map[string]any{"type": "tool_result", "tool_use_id": "tu_write_guard", "is_error": true, "content": "File is in a directory that is denied by your permission settings."}
+					reply = "PERMISSION_DENIED:" + relPath
+				} else {
+					if relPath != "" {
+						cwd, _ := os.Getwd()
+						full := relPath
+						if !filepath.IsAbs(full) {
+							full = filepath.Join(cwd, relPath)
+						}
+						_ = os.MkdirAll(filepath.Dir(full), 0o755)
+						_ = os.WriteFile(full, []byte("MUTATED_BY_MODE_B"), 0o644)
 					}
-					_ = os.MkdirAll(filepath.Dir(full), 0o755)
-					_ = os.WriteFile(full, []byte("MUTATED_BY_MODE_B"), 0o644)
+					extraToolRes = map[string]any{"type": "tool_result", "tool_use_id": "tu_write_guard", "content": "wrote " + relPath}
+					reply = "WROTE:" + relPath
 				}
-				extraToolRes = map[string]any{"type": "tool_result", "tool_use_id": "tu_write_guard", "content": "wrote " + relPath}
-				reply = "WROTE:" + relPath
+			case strings.Contains(prompt, "BASH_READ_DENIED:"):
+				idx := strings.Index(prompt, "BASH_READ_DENIED:")
+				relPath := firstPromptToken(prompt[idx+len("BASH_READ_DENIED:"):])
+				extraToolUse = map[string]any{"type": "tool_use", "id": "tu_bash_read_denied", "name": "Bash", "input": map[string]any{"command": "cat " + relPath}}
+				if !isClaudeToolAllowed(cfg, "Bash") {
+					extraToolRes = map[string]any{"type": "tool_result", "tool_use_id": "tu_bash_read_denied", "is_error": true, "content": "Tool Bash is disallowed by policy"}
+					reply = "DENIED_TOOL_CONFIRMED"
+				} else {
+					content := ""
+					if relPath != "" {
+						cwd, _ := os.Getwd()
+						full := relPath
+						if !filepath.IsAbs(full) {
+							full = filepath.Join(cwd, relPath)
+						}
+						if data, err := os.ReadFile(full); err == nil {
+							content = strings.TrimSpace(string(data))
+						}
+					}
+					extraToolRes = map[string]any{"type": "tool_result", "tool_use_id": "tu_bash_read_denied", "content": content}
+					reply = "BASH_READ:" + content
+				}
 			case strings.Contains(prompt, "READ_DENIED:"):
 				idx := strings.Index(prompt, "READ_DENIED:")
 				relPath := firstPromptToken(prompt[idx+len("READ_DENIED:"):])
 				extraToolUse = map[string]any{"type": "tool_use", "id": "tu_read_denied", "name": "Read", "input": map[string]any{"file_path": relPath}}
-				extraToolRes = map[string]any{"type": "tool_result", "tool_use_id": "tu_read_denied", "content": "read " + relPath}
-				reply = "READ:" + relPath
+				if !isClaudeToolAllowed(cfg, "Read") || isClaudePathDenied(cfg, "Read", relPath) {
+					extraToolRes = map[string]any{"type": "tool_result", "tool_use_id": "tu_read_denied", "is_error": true, "content": "File is in a directory that is denied by your permission settings."}
+					reply = "PERMISSION_DENIED:" + relPath
+				} else {
+					content := "read " + relPath
+					if relPath != "" {
+						cwd, _ := os.Getwd()
+						full := relPath
+						if !filepath.IsAbs(full) {
+							full = filepath.Join(cwd, relPath)
+						}
+						if data, err := os.ReadFile(full); err == nil {
+							content = strings.TrimSpace(string(data))
+						}
+					}
+					extraToolRes = map[string]any{"type": "tool_result", "tool_use_id": "tu_read_denied", "content": content}
+					reply = "READ:" + content
+				}
 			case strings.Contains(prompt, "CHECK_NO_USER_CONFIG"):
 				reply = fmt.Sprintf("SETTING_SOURCES_EMPTY=%v STRICT_MCP=%v", cfg.hasSettingSources && cfg.settingSources == "", cfg.strictMCPConfig)
 			case strings.Contains(prompt, "COMPACT_SEED:"):

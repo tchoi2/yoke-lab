@@ -173,7 +173,8 @@ func TestDescriptorPureData(t *testing.T) {
 		d.Slots["output_cap"] != adapter.SlotExtension ||
 		d.Slots["report_cap"] != adapter.SlotExtension ||
 		d.Slots["tool_allowlist"] != adapter.SlotNative ||
-		d.Slots["model_override"] != adapter.SlotNative {
+		d.Slots["model_override"] != adapter.SlotNative ||
+		d.Slots["workspace_policy"] != adapter.SlotMeasured {
 		t.Fatalf("unexpected slots: %+v", d.Slots)
 	}
 }

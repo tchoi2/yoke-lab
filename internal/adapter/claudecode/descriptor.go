@@ -11,11 +11,12 @@ func Descriptor() adapter.HarnessDescriptor {
 		LoopLocation:    adapter.LoopLocationWorkspace,
 		InstructionFile: "CLAUDE.md",
 		Slots: map[string]adapter.PolicySlotLevel{
-			"compact_at":     adapter.SlotMeasured,
-			"output_cap":     adapter.SlotExtension,
-			"report_cap":     adapter.SlotExtension,
-			"tool_allowlist": adapter.SlotNative,
-			"model_override": adapter.SlotNative,
+			"compact_at":       adapter.SlotMeasured,
+			"output_cap":       adapter.SlotExtension,
+			"report_cap":       adapter.SlotExtension,
+			"tool_allowlist":   adapter.SlotNative,
+			"model_override":   adapter.SlotNative,
+			"workspace_policy": adapter.SlotMeasured,
 		},
 		Capabilities: adapter.Capabilities{
 			Steer:           true,

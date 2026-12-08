@@ -538,7 +538,7 @@ func (a *Adapter) StartOrWake(ctx context.Context, req adapter.StartOrWakeReq) (
 		return adapter.StartOrWakeResp{}, err
 	}
 
-	compiled, err := CompilePolicy(req.Policy)
+	compiled, err := CompilePolicyForWorkDir(req.Policy, req.WorkDir)
 	if err != nil {
 		return adapter.StartOrWakeResp{}, err
 	}
@@ -1293,7 +1293,7 @@ func (a *Adapter) AttachPTY(ctx context.Context, req adapter.AttachPTYReq) error
 	}
 	req.NativeSessionID = nativeSID
 
-	compiled, err := CompilePolicy(req.Policy)
+	compiled, err := CompilePolicyForWorkDir(req.Policy, req.WorkDir)
 	if err != nil {
 		return err
 	}
@@ -1456,7 +1456,7 @@ func (a *Adapter) Fork(ctx context.Context, req adapter.ForkReq) (adapter.ForkRe
 		return adapter.ForkResp{}, fmt.Errorf("fork: target_native_id must differ from source_native_id")
 	}
 
-	compiled, err := CompilePolicy(req.Policy)
+	compiled, err := CompilePolicyForWorkDir(req.Policy, req.WorkDir)
 	if err != nil {
 		return adapter.ForkResp{}, err
 	}

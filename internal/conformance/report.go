@@ -7,11 +7,30 @@ import (
 	"text/tabwriter"
 )
 
-// FormatTable renders the conformance matrix and C8 cost/latency scoreboard as aligned ASCII tables.
+// FormatTable renders the conformance matrix, harness binary metadata, C8 cost/latency scoreboard,
+// and per-task outcome details (including enforcement column) as aligned ASCII tables.
 func FormatTable(rep SuiteReport) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "TAWL Conformance Suite (%s) | mode=%s | PASS=%d FAIL=%d SKIP=%d\n\n",
-		rep.SchemaVersion, rep.Mode, rep.TotalPass, rep.TotalFail, rep.TotalSkip)
+	fmt.Fprintf(&b, "TAWL Conformance Suite (%s) | mode=%s | PASS=%d FAIL=%d GAP=%d SKIP=%d\n\n",
+		rep.SchemaVersion, rep.Mode, rep.TotalPass, rep.TotalFail, rep.TotalGap, rep.TotalSkip)
+
+	fmt.Fprintln(&b, "Harness Binaries:")
+	hw := tabwriter.NewWriter(&b, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(hw, "HARNESS\tMODE\tBINARY\tVERSION")
+	fmt.Fprintln(hw, "-------\t----\t------\t-------")
+	for _, h := range rep.Harnesses {
+		binPath := h.BinaryPath
+		if binPath == "" {
+			binPath = "-"
+		}
+		binVer := h.BinaryVersion
+		if binVer == "" {
+			binVer = "-"
+		}
+		fmt.Fprintf(hw, "%s\t%s\t%s\t%s\n", h.Harness, h.Scoreboard.Mode, binPath, binVer)
+	}
+	_ = hw.Flush()
+	fmt.Fprintln(&b)
 
 	tw := tabwriter.NewWriter(&b, 0, 2, 2, ' ', 0)
 	// Header row for task matrix
@@ -46,7 +65,7 @@ func FormatTable(rep SuiteReport) string {
 	fmt.Fprintln(sw, "-------\t----\t------\t-----\t---------\t----------\t----------\t--------\t---------\t--------\t------")
 	for _, h := range rep.Harnesses {
 		sb := h.Scoreboard
-		resStr := fmt.Sprintf("%dP/%dF/%dS", sb.PassCount, sb.FailCount, sb.SkipCount)
+		resStr := fmt.Sprintf("%dP/%dF/%dG/%dS", sb.PassCount, sb.FailCount, sb.GapCount, sb.SkipCount)
 		if h.Skipped {
 			fmt.Fprintf(sw, "%s\t%s\t%s\t-\t-\t-\t-\t-\t-\t-\t- (%s)\n",
 				sb.Harness, sb.Mode, resStr, h.SkipReason)
@@ -58,18 +77,51 @@ func FormatTable(rep SuiteReport) string {
 			sb.WarmCacheHitPct, sb.TotalCostUSD, sb.TotalLatencyMS, sb.AvgLatencyMS)
 	}
 	_ = sw.Flush()
+
+	fmt.Fprintln(&b, "\nPer-Task Outcome Details:")
+	dw := tabwriter.NewWriter(&b, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(dw, "HARNESS\tTASK\tSTATUS\tENFORCEMENT\tDURATION_MS\tDETAIL")
+	fmt.Fprintln(dw, "-------\t----\t------\t-----------\t-----------\t------")
+	for _, h := range rep.Harnesses {
+		for _, tr := range h.Tasks {
+			enf := tr.Enforcement
+			if enf == "" {
+				enf = "-"
+			}
+			fmt.Fprintf(dw, "%s\t%s\t%s\t%s\t%d\t%s\n",
+				h.Harness, tr.TaskID, tr.Status, enf, tr.DurationMS, tr.Detail)
+		}
+	}
+	_ = dw.Flush()
 	return b.String()
 }
 
-// FormatMarkdown renders a GitHub-flavored Markdown report containing the 10-task matrix,
-// the side-by-side C8 Cost & Latency Scoreboard, and concise per-task outcome details.
+// FormatMarkdown renders a GitHub-flavored Markdown report containing harness binary metadata,
+// the 10-task matrix, the side-by-side C8 Cost & Latency Scoreboard, and per-task outcome details.
 func FormatMarkdown(rep SuiteReport) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# TAWL Conformance & Cost Scoreboard\n\n")
 	fmt.Fprintf(&b, "- **Schema:** `%s`\n", rep.SchemaVersion)
 	fmt.Fprintf(&b, "- **Mode:** `%s`\n", rep.Mode)
-	fmt.Fprintf(&b, "- **Summary:** **%d PASS** / **%d FAIL** / **%d SKIP**\n\n",
-		rep.TotalPass, rep.TotalFail, rep.TotalSkip)
+	fmt.Fprintf(&b, "- **Summary:** **%d PASS** / **%d FAIL** / **%d GAP** / **%d SKIP**\n\n",
+		rep.TotalPass, rep.TotalFail, rep.TotalGap, rep.TotalSkip)
+
+	// 0. Harness Binaries & Versions
+	fmt.Fprintf(&b, "## Harness Info\n\n")
+	fmt.Fprintln(&b, "| Harness | Mode | Binary | Version |")
+	fmt.Fprintln(&b, "| :--- | :---: | :--- | :--- |")
+	for _, h := range rep.Harnesses {
+		binPath := "-"
+		if h.BinaryPath != "" {
+			binPath = "`" + escapeMD(h.BinaryPath) + "`"
+		}
+		binVer := "-"
+		if h.BinaryVersion != "" {
+			binVer = "`" + escapeMD(h.BinaryVersion) + "`"
+		}
+		fmt.Fprintf(&b, "| `%s` | %s | %s | %s |\n", h.Harness, h.Scoreboard.Mode, binPath, binVer)
+	}
+	fmt.Fprintln(&b)
 
 	// 1. 10-Task Conformance Matrix
 	fmt.Fprintf(&b, "## 10-Task Conformance Matrix\n\n")
@@ -104,10 +156,12 @@ func FormatMarkdown(rep SuiteReport) string {
 	for _, h := range rep.Harnesses {
 		sb := h.Scoreboard
 		resStr := fmt.Sprintf("%d/%d PASS", sb.PassCount, len(CanonicalTaskIDs))
-		if sb.FailCount > 0 {
-			resStr = fmt.Sprintf("%dP / %dF / %dS", sb.PassCount, sb.FailCount, sb.SkipCount)
-		} else if h.Skipped {
+		if h.Skipped {
 			resStr = fmt.Sprintf("SKIP (%s)", escapeMD(h.SkipReason))
+		} else if sb.FailCount > 0 || sb.SkipCount > 0 {
+			resStr = fmt.Sprintf("%dP / %dF / %dG / %dS", sb.PassCount, sb.FailCount, sb.GapCount, sb.SkipCount)
+		} else if sb.GapCount > 0 {
+			resStr = fmt.Sprintf("%dP / %dG", sb.PassCount, sb.GapCount)
 		}
 		if h.Skipped {
 			fmt.Fprintf(&b, "| `%s` | %s | %s | - | - | - | - | - | - | - | - |\n",
@@ -122,12 +176,16 @@ func FormatMarkdown(rep SuiteReport) string {
 
 	// 3. Per-Task Outcome Details
 	fmt.Fprintf(&b, "\n## Per-Task Outcome Details\n\n")
-	fmt.Fprintln(&b, "| Harness | Task | Status | Duration (ms) | Detail |")
-	fmt.Fprintln(&b, "| :--- | :--- | :---: | ---: | :--- |")
+	fmt.Fprintln(&b, "| Harness | Task | Status | Enforcement | Duration (ms) | Detail |")
+	fmt.Fprintln(&b, "| :--- | :--- | :---: | :---: | ---: | :--- |")
 	for _, h := range rep.Harnesses {
 		for _, tr := range h.Tasks {
-			fmt.Fprintf(&b, "| `%s` | `%s` | %s | %d | %s |\n",
-				h.Harness, tr.TaskID, tr.Status, tr.DurationMS, escapeMD(tr.Detail))
+			enf := tr.Enforcement
+			if enf == "" {
+				enf = "-"
+			}
+			fmt.Fprintf(&b, "| `%s` | `%s` | %s | %s | %d | %s |\n",
+				h.Harness, tr.TaskID, statusBadge(tr.Status), enf, tr.DurationMS, escapeMD(tr.Detail))
 		}
 	}
 
@@ -149,6 +207,8 @@ func statusBadge(st TaskStatus) string {
 		return "PASS"
 	case StatusFail:
 		return "**FAIL**"
+	case StatusGap:
+		return "GAP"
 	default:
 		return "SKIP"
 	}

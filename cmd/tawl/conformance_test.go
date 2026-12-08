@@ -35,8 +35,10 @@ func TestConformanceCLIRunFormatsAndOutFile(t *testing.T) {
 		t.Fatalf("--out file content differs from stdout")
 	}
 	if !strings.Contains(buf.String(), "## 10-Task Conformance Matrix") ||
+		!strings.Contains(buf.String(), "## Harness Info") ||
 		!strings.Contains(buf.String(), "## C8 Cost & Latency Scoreboard") ||
-		!strings.Contains(buf.String(), "**10 PASS** / **0 FAIL** / **0 SKIP**") {
+		!strings.Contains(buf.String(), "| Harness | Task | Status | Enforcement | Duration (ms) | Detail |") ||
+		!strings.Contains(buf.String(), "**9 PASS** / **0 FAIL** / **1 GAP** / **0 SKIP**") {
 		t.Fatalf("unexpected markdown output:\n%s", buf.String())
 	}
 
@@ -54,7 +56,7 @@ func TestConformanceCLIRunFormatsAndOutFile(t *testing.T) {
 	if err := json.Unmarshal(jbuf.Bytes(), &rep); err != nil {
 		t.Fatalf("invalid JSON output: %v\n%s", err, jbuf.String())
 	}
-	if rep.TotalPass != 10 || rep.TotalFail != 0 {
+	if rep.TotalPass != 9 || rep.TotalGap != 1 || rep.TotalFail != 0 {
 		t.Fatalf("unexpected JSON report totals: %+v", rep)
 	}
 }
@@ -71,8 +73,8 @@ func TestConformanceCLISkipsMissingExternalsCleanly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected clean exit 0 when external binaries are absent, got %v\n%s", err, buf.String())
 	}
-	if !strings.Contains(buf.String(), "PASS=10 FAIL=0 SKIP=20") {
-		t.Fatalf("expected PASS=10 FAIL=0 SKIP=20 in table output:\n%s", buf.String())
+	if !strings.Contains(buf.String(), "PASS=9 FAIL=0 GAP=1 SKIP=20") {
+		t.Fatalf("expected PASS=9 FAIL=0 GAP=1 SKIP=20 in table output:\n%s", buf.String())
 	}
 }
 

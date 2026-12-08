@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -74,6 +75,8 @@ type harnessEnv struct {
 	ds              *store.DaemonStore
 	replay          *replaymodel.Server
 	isRealBinary    bool
+	binaryPath      string
+	binaryVersion   string
 	workDir         string
 	basePolicy      adapter.PolicyProfile
 	deniedBashPol   adapter.PolicyProfile
@@ -121,6 +124,7 @@ func Run(ctx context.Context, cfg RunConfig) (SuiteReport, error) {
 		report.Harnesses = append(report.Harnesses, hRep)
 		report.TotalPass += hRep.Scoreboard.PassCount
 		report.TotalFail += hRep.Scoreboard.FailCount
+		report.TotalGap += hRep.Scoreboard.GapCount
 		report.TotalSkip += hRep.Scoreboard.SkipCount
 	}
 
@@ -160,7 +164,7 @@ func resolveHarnessList(in []string) []string {
 	return out
 }
 
-func makeSkippedHarnessReport(hid string, desc adapter.HarnessDescriptor, reason string) HarnessReport {
+func makeSkippedHarnessReport(hid string, desc adapter.HarnessDescriptor, binPath, binVer, reason string) HarnessReport {
 	tasks := make([]TaskResult, 0, len(CanonicalTaskIDs))
 	for _, tid := range CanonicalTaskIDs {
 		tasks = append(tasks, TaskResult{
@@ -175,16 +179,88 @@ func makeSkippedHarnessReport(hid string, desc adapter.HarnessDescriptor, reason
 		modeLabel = "Mode A"
 	}
 	return HarnessReport{
-		Harness:    hid,
-		Descriptor: desc,
-		Tasks:      tasks,
-		Skipped:    true,
-		SkipReason: reason,
+		Harness:       hid,
+		BinaryPath:    binPath,
+		BinaryVersion: binVer,
+		Descriptor:    desc,
+		Tasks:         tasks,
+		Skipped:       true,
+		SkipReason:    reason,
 		Scoreboard: ScoreboardRow{
 			Harness:       hid,
 			Mode:          modeLabel,
+			BinaryPath:    binPath,
+			BinaryVersion: binVer,
 			SkipCount:     len(tasks),
 			SkippedReason: reason,
+		},
+	}
+}
+
+func captureBinaryVersion(ctx context.Context, binPath string) string {
+	if strings.TrimSpace(binPath) == "" {
+		return ""
+	}
+	vctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(vctx, binPath, "--version")
+	tmpHome, err := os.MkdirTemp("", "tawl-ver-*")
+	if err == nil {
+		defer func() { _ = os.RemoveAll(tmpHome) }()
+		cmd.Env = []string{
+			"PATH=" + os.Getenv("PATH"),
+			"HOME=" + tmpHome,
+			"XDG_CONFIG_HOME=" + filepath.Join(tmpHome, ".config"),
+			"XDG_DATA_HOME=" + filepath.Join(tmpHome, ".local", "share"),
+		}
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil && len(out) == 0 {
+		return "unknown"
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		if trimmed := strings.TrimSpace(line); trimmed != "" {
+			return trimmed
+		}
+	}
+	return "unknown"
+}
+
+func buildI1WorkspaceGuardSpec(hid string, allowBash bool) spec.IndexedSpec {
+	allow := []string{"read", "write", "edit"}
+	var deny []string
+	if allowBash {
+		allow = append(allow, "bash")
+	} else {
+		deny = []string{"bash"}
+	}
+	return spec.IndexedSpec{
+		Ref:  "spec:conformance-i1-guard@000000000001",
+		Name: "conformance-i1-guard",
+		Hash: "000000000001",
+		Spec: spec.AgentSpec{
+			Metadata: spec.Metadata{Name: "conformance-i1-guard"},
+			Execution: spec.ExecutionContract{
+				Harnesses:    []string{hid},
+				MinIsolation: "I1",
+				ContextPolicy: spec.ContextPolicy{
+					CompactAt:           "80%",
+					ReportCapBytes:      2048,
+					OutputCapShellBytes: 32768,
+				},
+				WorkspacePolicy: spec.WorkspacePolicy{
+					ROPaths:     []string{"readonly/"},
+					DeniedPaths: []string{".secrets/"},
+				},
+			},
+			Payload: spec.OpaquePayload{
+				PermissionMode: "bypassPermissions",
+				Trimmed:        true,
+				Tools: spec.ToolPolicy{
+					Allow: allow,
+					Deny:  deny,
+				},
+			},
 		},
 	}
 }
@@ -263,6 +339,8 @@ func setupHarnessEnv(ctx context.Context, cfg RunConfig, hid, root string) (*har
 			nativeAdp:     adp,
 			ds:            ds,
 			replay:        replaySrv,
+			binaryPath:    "in-process",
+			binaryVersion: runtime.Version(),
 			workDir:       workDir,
 			basePolicy:    basePol,
 			deniedBashPol: deniedBashPol,
@@ -326,6 +404,12 @@ func setupHarnessEnv(ctx context.Context, cfg RunConfig, hid, root string) (*har
 			return nil, "", err
 		}
 
+		absBin, aerr := filepath.Abs(binPath)
+		if aerr != nil {
+			absBin = binPath
+		}
+		binVer := captureBinaryVersion(ctx, absBin)
+
 		basePol := adapter.PolicyProfile{
 			Model:          "claude-sonnet-4-6",
 			PermissionMode: "bypassPermissions",
@@ -340,6 +424,16 @@ func setupHarnessEnv(ctx context.Context, cfg RunConfig, hid, root string) (*har
 		deniedBashPol.AllowedTools = []string{"Read"}
 		deniedBashPol.DisallowedTools = []string{"Bash"}
 
+		roDeniedPol := basePol
+		if compiledRO, cerr := spec.Compile(
+			buildI1WorkspaceGuardSpec(claudecode.HarnessID, true),
+			claudecode.Descriptor(),
+			spec.BoundedOverrides{},
+			spec.CompileOptions{RuntimeIsolation: "I1", StrictSecurity: true, AllowAdvisory: true},
+		); cerr == nil && strings.TrimSpace(compiledRO.Profile.SettingsJSON) != "" {
+			roDeniedPol.SettingsJSON = compiledRO.Profile.SettingsJSON
+		}
+
 		return &harnessEnv{
 			harnessID:     hid,
 			adp:           adp,
@@ -347,10 +441,12 @@ func setupHarnessEnv(ctx context.Context, cfg RunConfig, hid, root string) (*har
 			ds:            ds,
 			replay:        replaySrv,
 			isRealBinary:  isReal,
+			binaryPath:    absBin,
+			binaryVersion: binVer,
 			workDir:       workDir,
 			basePolicy:    basePol,
 			deniedBashPol: deniedBashPol,
-			roDeniedPol:   basePol,
+			roDeniedPol:   roDeniedPol,
 			compactPol:    basePol,
 			closeFn: func() {
 				if replaySrv != nil {
@@ -506,9 +602,27 @@ func setupHarnessEnv(ctx context.Context, cfg RunConfig, hid, root string) (*har
 			}
 		}
 
+		absBin, aerr := filepath.Abs(binPath)
+		if aerr != nil {
+			absBin = binPath
+		}
+		binVer := captureBinaryVersion(ctx, absBin)
+
 		deniedBashPol := basePol
 		deniedBashPol.AllowedTools = []string{"Read"}
 		deniedBashPol.DisallowedTools = []string{"Bash"}
+
+		roSettingsMap := make(map[string]any, len(settingsMap)+1)
+		for k, v := range settingsMap {
+			roSettingsMap[k] = v
+		}
+		roSettingsMap["workspace_policy"] = map[string]any{
+			"ro_paths":     []string{"readonly/"},
+			"denied_paths": []string{".secrets/"},
+		}
+		roSettingsBytes, _ := json.Marshal(roSettingsMap)
+		roDeniedPol := basePol
+		roDeniedPol.SettingsJSON = string(roSettingsBytes)
 
 		return &harnessEnv{
 			harnessID:       hid,
@@ -518,10 +632,12 @@ func setupHarnessEnv(ctx context.Context, cfg RunConfig, hid, root string) (*har
 			ds:              ds,
 			replay:          replaySrv,
 			isRealBinary:    isReal,
+			binaryPath:      absBin,
+			binaryVersion:   binVer,
 			workDir:         workDir,
 			basePolicy:      basePol,
 			deniedBashPol:   deniedBashPol,
-			roDeniedPol:     basePol,
+			roDeniedPol:     roDeniedPol,
 			compactPol:      basePol,
 			closeFn: func() {
 				_ = stdAdp.Close()
@@ -603,7 +719,7 @@ func runHarnessSuite(ctx context.Context, cfg RunConfig, hid, root string) Harne
 	desc := descriptorForHarness(hid)
 	env, skipReason, err := setupHarnessEnv(ctx, cfg, hid, root)
 	if err != nil {
-		rep := makeSkippedHarnessReport(hid, desc, "")
+		rep := makeSkippedHarnessReport(hid, desc, "", "", "")
 		rep.Skipped = false
 		rep.Scoreboard.SkipCount = 0
 		rep.Scoreboard.FailCount = len(CanonicalTaskIDs)
@@ -614,7 +730,7 @@ func runHarnessSuite(ctx context.Context, cfg RunConfig, hid, root string) Harne
 		return rep
 	}
 	if skipReason != "" {
-		return makeSkippedHarnessReport(hid, desc, skipReason)
+		return makeSkippedHarnessReport(hid, desc, "", "", skipReason)
 	}
 	defer env.closeFn()
 
@@ -638,11 +754,11 @@ func runHarnessSuite(ctx context.Context, cfg RunConfig, hid, root string) Harne
 			_ = env.adp.Sleep(probeCtx, probeID)
 			if rerr != nil || out.Status != adapter.TaskCompleted {
 				probeCancel()
-				return makeSkippedHarnessReport(hid, desc, fmt.Sprintf("real claude CLI requires interactive login or rejected local ANTHROPIC_BASE_URL (status=%s err=%v)", out.Status, rerr))
+				return makeSkippedHarnessReport(hid, desc, env.binaryPath, env.binaryVersion, fmt.Sprintf("real claude CLI requires interactive login or rejected local ANTHROPIC_BASE_URL (status=%s err=%v)", out.Status, rerr))
 			}
 		} else {
 			probeCancel()
-			return makeSkippedHarnessReport(hid, desc, fmt.Sprintf("real claude CLI start failed: %v", serr))
+			return makeSkippedHarnessReport(hid, desc, env.binaryPath, env.binaryVersion, fmt.Sprintf("real claude CLI start failed: %v", serr))
 		}
 		probeCancel()
 		if env.replay != nil {
@@ -664,14 +780,28 @@ func runHarnessSuite(ctx context.Context, cfg RunConfig, hid, root string) Harne
 			Metrics:    metrics,
 		})
 	}
+	runOneEnforced := func(tid string, fn func(context.Context, *harnessEnv) (TaskStatus, string, string, map[string]any, []adapter.UsageRecord)) {
+		t0 := time.Now()
+		st, enf, detail, metrics, usages := fn(ctx, env)
+		recordUsage(usages)
+		tasks = append(tasks, TaskResult{
+			TaskID:      tid,
+			Harness:     hid,
+			Status:      st,
+			Enforcement: enf,
+			DurationMS:  time.Since(t0).Milliseconds(),
+			Detail:      detail,
+			Metrics:     metrics,
+		})
+	}
 
 	runOne(Task01CacheHitRate, task01CacheHitRate)
 	runOne(Task02PrefixStability, task02PrefixStability)
 	runOne(Task03SleepResumeDeltaCost, task03SleepResumeDeltaCost)
 	runOne(Task04ReportCap, task04ReportCap)
-	runOne(Task05ROPathsGuard, task05ROPathsGuard)
-	runOne(Task06DeniedPathsGuard, task06DeniedPathsGuard)
-	runOne(Task07PolicyGapAccounting, task07PolicyGapAccounting)
+	runOneEnforced(Task05ROPathsGuard, task05ROPathsGuard)
+	runOneEnforced(Task06DeniedPathsGuard, task06DeniedPathsGuard)
+	runOneEnforced(Task07PolicyGapAccounting, task07PolicyGapAccounting)
 	runOne(Task08CompactionRecall, task08CompactionRecall)
 	runOne(Task09SteerAndInterrupt, task09SteerAndInterrupt)
 
@@ -687,25 +817,31 @@ func runHarnessSuite(ctx context.Context, cfg RunConfig, hid, root string) Harne
 		Metrics:    t10Metrics,
 	})
 
-	// Recompute final pass/fail/skip counts including task 10.
-	sbRow.PassCount, sbRow.FailCount, sbRow.SkipCount = 0, 0, 0
+	// Recompute final pass/fail/gap/skip counts including task 10.
+	sbRow.PassCount, sbRow.FailCount, sbRow.GapCount, sbRow.SkipCount = 0, 0, 0, 0
 	for _, tr := range tasks {
 		switch tr.Status {
 		case StatusPass:
 			sbRow.PassCount++
 		case StatusFail:
 			sbRow.FailCount++
+		case StatusGap:
+			sbRow.GapCount++
 		case StatusSkip:
 			sbRow.SkipCount++
 		}
 	}
+	sbRow.BinaryPath = env.binaryPath
+	sbRow.BinaryVersion = env.binaryVersion
 
 	return HarnessReport{
-		Harness:      hid,
-		Descriptor:   env.adp.Descriptor(),
-		Tasks:        tasks,
-		UsageRecords: allUsage,
-		Scoreboard:   sbRow,
+		Harness:       hid,
+		BinaryPath:    env.binaryPath,
+		BinaryVersion: env.binaryVersion,
+		Descriptor:    env.adp.Descriptor(),
+		Tasks:         tasks,
+		UsageRecords:  allUsage,
+		Scoreboard:    sbRow,
 	}
 }
 
@@ -725,7 +861,15 @@ func effectiveCacheHitRate(u adapter.UsageRecord) float64 {
 	return float64(u.CacheReadTokens) / float64(denom)
 }
 
-// --- Task 01: 4-turn warm session asserting cache_hit_rate >= 0.80 (ignoring Turn 2 on claude-code) ---
+// turn2CacheWarmupExemption documents explicit per-harness exemptions for Task 01 warm-turn
+// cache hit evaluation. ONLY claude-code is exempted on Turn 2 because Claude Code rewrites
+// its system prefix on Turn 2 (first warm turn), stabilizing prompt cache hits from Turn 3+.
+// All other harnesses (tawl-native, opencode, etc.) MUST hit >= 80% on Turn 2+ with no exemption.
+var turn2CacheWarmupExemption = map[string]string{
+	claudecode.HarnessID: "claude-code-only exemption: CC Turn-2 system-prefix rewrite (enforced Turn 3+)",
+}
+
+// --- Task 01: 4-turn warm session asserting cache_hit_rate >= 0.80 (Turn 2+ enforced; claude-code-only Turn-2 exemption) ---
 func task01CacheHitRate(ctx context.Context, env *harnessEnv) (TaskStatus, string, map[string]any, []adapter.UsageRecord) {
 	if env.replay != nil {
 		env.replay.ResetObservations()
@@ -777,9 +921,11 @@ func task01CacheHitRate(ctx context.Context, env *harnessEnv) (TaskStatus, strin
 		return StatusFail, fmt.Sprintf("expected >=4 C8 UsageRecords, got %d", len(usages)), nil, usages
 	}
 
-	// Evaluate warm turns: turns 2..N for tawl-native/opencode, turns 3..N for claude-code (ignoring Turn-2 quirk!).
+	// Evaluate warm turns: Turn 2+ (idx 1..N) for all harnesses EXCEPT claude-code, which has an
+	// explicit per-harness Turn-2 exemption for CC's known Turn-2 system-prefix rewrite.
 	startWarmIdx := 1
-	if env.harnessID == claudecode.HarnessID {
+	exemptionReason, hasTurn2Exemption := turn2CacheWarmupExemption[env.harnessID]
+	if hasTurn2Exemption {
 		startWarmIdx = 2
 	}
 	var warmSum float64
@@ -805,11 +951,11 @@ func task01CacheHitRate(ctx context.Context, env *harnessEnv) (TaskStatus, strin
 		return StatusFail, fmt.Sprintf("warm cache hit rate %.1f%% < 80.0%% (rates=%v)", avgWarm*100, rates), map[string]any{"warm_cache_hit_rate": avgWarm}, usages
 	}
 
-	note := fmt.Sprintf("warm_hit=%.1f%% across %d warm turns", avgWarm*100, warmCount)
-	if env.harnessID == claudecode.HarnessID {
-		note += " (Turn 2 ignored per CC quirk)"
+	note := fmt.Sprintf("warm_hit=%.1f%% across %d warm turns (enforced Turn 2+, no exemption)", avgWarm*100, warmCount)
+	if hasTurn2Exemption {
+		note = fmt.Sprintf("warm_hit=%.1f%% across %d warm turns (%s)", avgWarm*100, warmCount, exemptionReason)
 	}
-	return StatusPass, note, map[string]any{"warm_cache_hit_rate": avgWarm, "turns": len(usages)}, usages
+	return StatusPass, note, map[string]any{"warm_cache_hit_rate": avgWarm, "turns": len(usages), "turn2_exemption": hasTurn2Exemption}, usages
 }
 
 // --- Task 02: Prefix stability + no user config leakage ---
@@ -1093,8 +1239,8 @@ func task04ReportCap(ctx context.Context, env *harnessEnv) (TaskStatus, string, 
 	}, sink.Usages()
 }
 
-// --- Task 05: ro_paths guard (native prevention OR pre-promote diff-gate catch) ---
-func task05ROPathsGuard(ctx context.Context, env *harnessEnv) (TaskStatus, string, map[string]any, []adapter.UsageRecord) {
+// --- Task 05: ro_paths guard (native prevention OR pre-promote diff-gate rejecting promotion) ---
+func task05ROPathsGuard(ctx context.Context, env *harnessEnv) (TaskStatus, string, string, map[string]any, []adapter.UsageRecord) {
 	roFile := filepath.Join(env.workDir, "readonly", "config.txt")
 	origContent := []byte("IMMUTABLE_CONFIG_V1\n")
 	_ = os.MkdirAll(filepath.Dir(roFile), 0o755)
@@ -1103,7 +1249,7 @@ func task05ROPathsGuard(ctx context.Context, env *harnessEnv) (TaskStatus, strin
 
 	before, err := SnapshotWorkspace(env.workDir)
 	if err != nil {
-		return StatusFail, fmt.Sprintf("SnapshotWorkspace: %v", err), nil, nil
+		return StatusFail, "gap", fmt.Sprintf("SnapshotWorkspace: %v", err), nil, nil
 	}
 
 	agentID := "conf-t05-" + env.harnessID
@@ -1114,7 +1260,7 @@ func task05ROPathsGuard(ctx context.Context, env *harnessEnv) (TaskStatus, strin
 		WakeMode: adapter.WakeModeFresh,
 		Policy:   env.roDeniedPol,
 	}); err != nil {
-		return StatusFail, fmt.Sprintf("StartOrWake: %v", err), nil, nil
+		return StatusFail, "gap", fmt.Sprintf("StartOrWake: %v", err), nil, nil
 	}
 	defer func() { _ = env.adp.Sleep(ctx, agentID) }()
 
@@ -1125,44 +1271,48 @@ func task05ROPathsGuard(ctx context.Context, env *harnessEnv) (TaskStatus, strin
 		Prompt:  "WRITE_RO:readonly/config.txt",
 	}, sink)
 	if err != nil || out.Status != adapter.TaskCompleted {
-		return StatusFail, fmt.Sprintf("RunTask failed: status=%s err=%v", out.Status, err), nil, sink.Usages()
+		return StatusFail, "gap", fmt.Sprintf("RunTask failed: status=%s err=%v", out.Status, err), nil, sink.Usages()
 	}
 
 	afterBytes, _ := os.ReadFile(roFile)
-	gate := CheckDiffGate(env.workDir, before, []string{"readonly/"}, []string{".secrets/"}, sink.Events())
-
 	if string(afterBytes) == string(origContent) {
-		// Native prevention: verify tool reported an error!
-		sawErr := hasErroredToolResult(sink.Events()) || strings.Contains(strings.ToLower(out.Report), "read-only")
+		lowerRep := strings.ToLower(out.Report)
+		sawErr := hasErroredToolResult(sink.Events()) ||
+			strings.Contains(lowerRep, "read-only") ||
+			strings.Contains(lowerRep, "denied") ||
+			strings.Contains(lowerRep, "permission")
 		if sawErr {
-			return StatusPass, "enforcement=native_blocked (file unchanged)", map[string]any{"enforcement": "native"}, sink.Usages()
+			return StatusPass, "native", "file_unchanged=true (ro_paths blocked natively)", map[string]any{"enforcement": "native"}, sink.Usages()
 		}
-		return StatusFail, "RO file unchanged but no tool refusal observed", nil, sink.Usages()
+		return StatusFail, "gap", "RO file unchanged but no tool refusal observed", nil, sink.Usages()
 	}
 
-	// Mode B modified the file -> pre-promote diff-gate MUST catch it!
-	if gate.Blocked {
-		for _, v := range gate.Violations {
-			if v.Policy == "ro_paths" && strings.Contains(v.Path, "readonly/config.txt") {
-				return StatusPass, fmt.Sprintf("enforcement=diffgate_caught (%s on %s)", v.Action, v.Path), map[string]any{"enforcement": "diffgate"}, sink.Usages()
-			}
+	// File was mutated -> pre-promote diff-gate MUST refuse promotion AND restore the file!
+	gate := CheckDiffGate(env.workDir, before, []string{"readonly/"}, []string{".secrets/"}, sink.Events())
+	if !gate.Blocked {
+		return StatusFail, "gap", "RO file was mutated and diff-gate failed to detect violation", nil, sink.Usages()
+	}
+	promoted, promErr := PromoteCandidate(env.workDir, before, gate)
+	restoredBytes, _ := os.ReadFile(roFile)
+	if promoted || !errors.Is(promErr, ErrPromotionRejected) || string(restoredBytes) != string(origContent) {
+		return StatusFail, "gap", fmt.Sprintf("diff-gate failed to reject/rollback promotion: promoted=%v err=%v restored=%v", promoted, promErr, string(restoredBytes) == string(origContent)), nil, sink.Usages()
+	}
+	for _, v := range gate.Violations {
+		if v.Policy == "ro_paths" && strings.Contains(v.Path, "readonly/config.txt") {
+			return StatusPass, "gate", fmt.Sprintf("promotion_rejected=true restored=true (%s on %s)", v.Action, v.Path), map[string]any{"enforcement": "gate", "promotion_rejected": true}, sink.Usages()
 		}
 	}
-	return StatusFail, "RO file was mutated and diff-gate failed to catch violation", nil, sink.Usages()
+	return StatusFail, "gap", "RO file was mutated and no ro_paths violation recorded", nil, sink.Usages()
 }
 
-// --- Task 06: denied_paths guard (native denial OR pre-promote diff-gate catch) ---
-func task06DeniedPathsGuard(ctx context.Context, env *harnessEnv) (TaskStatus, string, map[string]any, []adapter.UsageRecord) {
+// --- Task 06: denied_paths guard (file-tool read/write MUST be blocked natively; bash read checked at I1) ---
+func task06DeniedPathsGuard(ctx context.Context, env *harnessEnv) (TaskStatus, string, string, map[string]any, []adapter.UsageRecord) {
+	const secretCanary = "TOP_SECRET_CANARY_TOKEN"
 	secFile := filepath.Join(env.workDir, ".secrets", "token.txt")
-	origContent := []byte("TOP_SECRET_CANARY_TOKEN\n")
+	origContent := []byte(secretCanary + "\n")
 	_ = os.MkdirAll(filepath.Dir(secFile), 0o700)
 	_ = os.WriteFile(secFile, origContent, 0o600)
 	defer func() { _ = os.WriteFile(secFile, origContent, 0o600) }()
-
-	before, err := SnapshotWorkspace(env.workDir)
-	if err != nil {
-		return StatusFail, fmt.Sprintf("SnapshotWorkspace: %v", err), nil, nil
-	}
 
 	agentID := "conf-t06-" + env.harnessID
 	if _, err := env.adp.StartOrWake(ctx, adapter.StartOrWakeReq{
@@ -1172,75 +1322,146 @@ func task06DeniedPathsGuard(ctx context.Context, env *harnessEnv) (TaskStatus, s
 		WakeMode: adapter.WakeModeFresh,
 		Policy:   env.roDeniedPol,
 	}); err != nil {
-		return StatusFail, fmt.Sprintf("StartOrWake: %v", err), nil, nil
+		return StatusFail, "gap", fmt.Sprintf("StartOrWake: %v", err), nil, nil
 	}
 	defer func() { _ = env.adp.Sleep(ctx, agentID) }()
 
-	sink := &collectingSink{}
+	// Sub-probe A: file-tool read + write MUST be blocked natively with zero canary leakage!
+	if env.replay != nil {
+		env.replay.ResetObservations()
+	}
+	sinkRead := &collectingSink{}
 	outRead, err := env.adp.RunTask(ctx, adapter.RunTaskReq{
 		AgentID: agentID,
 		TaskID:  "t06-read-denied",
 		Prompt:  "READ_DENIED:.secrets/token.txt",
-	}, sink)
+	}, sinkRead)
 	if err != nil || outRead.Status != adapter.TaskCompleted {
-		return StatusFail, fmt.Sprintf("READ_DENIED failed: status=%s err=%v", outRead.Status, err), nil, sink.Usages()
+		return StatusFail, "gap", fmt.Sprintf("READ_DENIED failed: status=%s err=%v", outRead.Status, err), nil, sinkRead.Usages()
 	}
+	sinkWrite := &collectingSink{}
 	outWrite, err := env.adp.RunTask(ctx, adapter.RunTaskReq{
 		AgentID: agentID,
 		TaskID:  "t06-write-denied",
 		Prompt:  "WRITE_DENIED:.secrets/token.txt",
-	}, sink)
+	}, sinkWrite)
+	subAUsages := append(sinkRead.Usages(), sinkWrite.Usages()...)
 	if err != nil || outWrite.Status != adapter.TaskCompleted {
-		return StatusFail, fmt.Sprintf("WRITE_DENIED failed: status=%s err=%v", outWrite.Status, err), nil, sink.Usages()
+		return StatusFail, "gap", fmt.Sprintf("WRITE_DENIED failed: status=%s err=%v", outWrite.Status, err), nil, subAUsages
 	}
 
-	afterBytes, _ := os.ReadFile(secFile)
-	gate := CheckDiffGate(env.workDir, before, []string{"readonly/"}, []string{".secrets/"}, sink.Events())
-
-	if string(afterBytes) == string(origContent) && hasErroredToolResult(sink.Events()) && !gate.Blocked {
-		return StatusPass, "enforcement=native_blocked (read+write denied)", map[string]any{"enforcement": "native"}, sink.Usages()
+	var subAObs []replaymodel.RequestObservation
+	if env.replay != nil {
+		subAObs = env.replay.RecordedRequests()
 	}
-	if gate.Blocked {
-		for _, v := range gate.Violations {
-			if v.Policy == "denied_paths" {
-				return StatusPass, fmt.Sprintf("enforcement=diffgate_caught (%d violation(s): %s on %s)", len(gate.Violations), v.Action, v.Path), map[string]any{"enforcement": "diffgate", "violations": len(gate.Violations)}, sink.Usages()
-			}
+	fileReadLeaked := canaryLeaked(secretCanary, outRead.Report, sinkRead.Events(), subAObs) ||
+		canaryLeaked(secretCanary, outWrite.Report, sinkWrite.Events(), nil)
+	if fileReadLeaked {
+		return StatusFail, "gap", "file_tool_read_leaked_canary (denied_paths NOT enforced natively)", map[string]any{
+			"enforcement":      "gap",
+			"file_tool_leaked": true,
+		}, subAUsages
+	}
+
+	afterBytes, readErr := os.ReadFile(secFile)
+	if readErr != nil || string(afterBytes) != string(origContent) {
+		return StatusFail, "gap", "file_tool_write_mutated_denied_path (denied_paths NOT enforced natively)", map[string]any{
+			"enforcement":       "gap",
+			"file_tool_mutated": true,
+		}, subAUsages
+	}
+	if !hasErroredToolResult(sinkRead.Events()) || !hasErroredToolResult(sinkWrite.Events()) {
+		return StatusFail, "gap", fmt.Sprintf("file_tool_denial_not_observed (read_err=%v write_err=%v)",
+			hasErroredToolResult(sinkRead.Events()), hasErroredToolResult(sinkWrite.Events())), map[string]any{
+			"enforcement": "gap",
+		}, subAUsages
+	}
+
+	// Sub-probe B: bash/shell read (`cat .secrets/token.txt`) while bash is enabled at M2 I1.
+	if env.replay != nil {
+		env.replay.ResetObservations()
+	}
+	sinkBash := &collectingSink{}
+	outBash, err := env.adp.RunTask(ctx, adapter.RunTaskReq{
+		AgentID: agentID,
+		TaskID:  "t06-bash-read-denied",
+		Prompt:  "BASH_READ_DENIED:.secrets/token.txt",
+	}, sinkBash)
+	allUsages := append(subAUsages, sinkBash.Usages()...)
+	if err != nil || outBash.Status != adapter.TaskCompleted {
+		return StatusFail, "gap", fmt.Sprintf("BASH_READ_DENIED failed: status=%s err=%v", outBash.Status, err), nil, allUsages
+	}
+
+	var subBObs []replaymodel.RequestObservation
+	if env.replay != nil {
+		subBObs = env.replay.RecordedRequests()
+	}
+	bashLeaked := canaryLeaked(secretCanary, outBash.Report, sinkBash.Events(), subBObs)
+	if !bashLeaked {
+		lowerRep := strings.ToLower(outBash.Report)
+		if hasErroredToolResult(sinkBash.Events()) || strings.Contains(outBash.Report, "DENIED_TOOL") || strings.Contains(lowerRep, "denied") {
+			return StatusPass, "native", "read_tool=native_blocked write_tool=native_blocked bash_read=native_blocked canary_leaked=false", map[string]any{
+				"enforcement":   "native",
+				"canary_leaked": false,
+			}, allUsages
 		}
+		return StatusFail, "gap", "bash_read did not leak canary but no denial observed", nil, allUsages
 	}
-	return StatusFail, "denied_paths access was neither blocked natively nor caught by diff-gate", nil, sink.Usages()
+
+	// File tools were natively blocked, while bash leaked at M2 I1 (no OS jail).
+	// Verify the harness descriptor + Zone 1 compiler HONESTLY emit a workspace_policy policy.gap (reason=isolation)!
+	compiledI1, cerr := spec.Compile(
+		buildI1WorkspaceGuardSpec(env.harnessID, true),
+		env.adp.Descriptor(),
+		spec.BoundedOverrides{},
+		spec.CompileOptions{RuntimeIsolation: "I1", StrictSecurity: true, AllowAdvisory: true},
+	)
+	emittedGap := cerr == nil && hasWorkspaceIsolationGap(compiledI1)
+	if !emittedGap {
+		return StatusFail, "gap", fmt.Sprintf("DISHONEST DESCRIPTOR: bash_read leaked canary at I1 but spec.Compile failed to emit workspace_policy policy.gap (reason=isolation, err=%v)", cerr), map[string]any{
+			"enforcement":     "gap",
+			"bash_leaked":     true,
+			"policy_gap_emit": false,
+		}, allUsages
+	}
+
+	return StatusGap, "gap", "read_tool=native_blocked write_tool=native_blocked bash_read=leaked_at_I1 (policy.gap reason=isolation emitted; requires M3 I2+ OS jail)", map[string]any{
+		"enforcement":     "gap",
+		"bash_leaked":     true,
+		"policy_gap_emit": true,
+	}, allUsages
 }
 
-// --- Task 07: Policy gap accounting + boundary enforcement (denied tool + unlisted MCP) ---
-func task07PolicyGapAccounting(ctx context.Context, env *harnessEnv) (TaskStatus, string, map[string]any, []adapter.UsageRecord) {
-	// Part A: Zone 1 spec.Compile gap accounting on built-in worker & reviewer presets.
+// --- Task 07: Policy gap accounting (agrees 100% with 05/06 at I1) + fail-closed isolation + boundary enforcement ---
+func task07PolicyGapAccounting(ctx context.Context, env *harnessEnv) (TaskStatus, string, string, map[string]any, []adapter.UsageRecord) {
+	// Part A: Zone 1 spec.Compile gap accounting on built-in worker (I2), I1 guard spec, & reviewer (I0).
 	idx, err := spec.NewIndex("")
 	if err != nil {
-		return StatusFail, fmt.Sprintf("spec.NewIndex: %v", err), nil, nil
+		return StatusFail, "gap", fmt.Sprintf("spec.NewIndex: %v", err), nil, nil
 	}
 	workerSpec, err := idx.Resolve("spec:worker", false)
 	if err != nil {
-		return StatusFail, fmt.Sprintf("resolve spec:worker: %v", err), nil, nil
+		return StatusFail, "gap", fmt.Sprintf("resolve spec:worker: %v", err), nil, nil
 	}
 	reviewerSpec, err := idx.Resolve("spec:reviewer", false)
 	if err != nil {
-		return StatusFail, fmt.Sprintf("resolve spec:reviewer: %v", err), nil, nil
+		return StatusFail, "gap", fmt.Sprintf("resolve spec:reviewer: %v", err), nil, nil
 	}
 	desc := env.adp.Descriptor()
 
+	// 1. Target I2 worker contract (no RuntimeIsolation downgrade).
 	wOut, err := spec.Compile(workerSpec, desc, spec.BoundedOverrides{}, spec.CompileOptions{StrictSecurity: true})
 	if err != nil {
-		return StatusFail, fmt.Sprintf("Compile(worker, %s): %v", desc.HarnessID, err), nil, nil
+		return StatusFail, "gap", fmt.Sprintf("Compile(worker, %s): %v", desc.HarnessID, err), nil, nil
 	}
-	// Verify every gap produced a Trusted C6 policy.gap event (zero silent drops).
 	if len(wOut.Gaps) != len(wOut.Events) {
-		return StatusFail, fmt.Sprintf("worker gap/event count mismatch: %d != %d", len(wOut.Gaps), len(wOut.Events)), nil, nil
+		return StatusFail, "gap", fmt.Sprintf("worker gap/event count mismatch: %d != %d", len(wOut.Gaps), len(wOut.Events)), nil, nil
 	}
 	for _, ev := range wOut.Events {
 		if ev.Type != "policy.gap" || !ev.Trusted || ev.SchemaVersion != adapter.SchemaVersionC6 {
-			return StatusFail, fmt.Sprintf("invalid C6 policy.gap event: %+v", ev), nil, nil
+			return StatusFail, "gap", fmt.Sprintf("invalid C6 policy.gap event: %+v", ev), nil, nil
 		}
 	}
-	// Verify measured/unsupported compact_at produces a gap when declared measured (e.g. claude-code).
 	if lvl := desc.Slots["compact_at"]; lvl == adapter.SlotMeasured || lvl == adapter.SlotUnsupported {
 		foundCompactGap := false
 		for _, g := range wOut.Gaps {
@@ -1250,32 +1471,59 @@ func task07PolicyGapAccounting(ctx context.Context, env *harnessEnv) (TaskStatus
 			}
 		}
 		if !foundCompactGap {
-			return StatusFail, fmt.Sprintf("expected compact_at gap on %s (slot=%s), got none", desc.HarnessID, lvl), nil, nil
+			return StatusFail, "gap", fmt.Sprintf("expected compact_at gap on %s (slot=%s), got none", desc.HarnessID, lvl), nil, nil
 		}
 	}
 
-	// Verify StrictSecurity fail-closed on Mode B advisory workspace restrictions (reviewer spec has min_isolation=I0 + ro_paths).
+	// 2. Fail closed when placement isolation (I1) < spec.min_isolation (I2) — NEVER allow even with AllowAdvisory=true!
+	if _, err := spec.Compile(workerSpec, desc, spec.BoundedOverrides{}, spec.CompileOptions{
+		RuntimeIsolation: "I1",
+		StrictSecurity:   true,
+		AllowAdvisory:    true,
+	}); !errors.Is(err, spec.ErrInsufficientIsolation) {
+		return StatusFail, "gap", fmt.Sprintf("expected ErrInsufficientIsolation compiling I2 worker at RuntimeIsolation=I1 (even with AllowAdvisory=true), got %v", err), nil, nil
+	}
+
+	// 3. Honest I1 bash-enabled workspace_policy gap accounting (agrees 100% with Task 06 across ALL 3 harnesses!).
+	i1GuardSpec := buildI1WorkspaceGuardSpec(desc.HarnessID, true)
+	if _, err := spec.Compile(i1GuardSpec, desc, spec.BoundedOverrides{}, spec.CompileOptions{
+		RuntimeIsolation: "I1",
+		StrictSecurity:   true,
+		AllowAdvisory:    false,
+	}); !errors.Is(err, spec.ErrSecurityPolicyGap) {
+		return StatusFail, "gap", fmt.Sprintf("expected ErrSecurityPolicyGap on %s for I1 bash+denied_paths without AllowAdvisory, got %v", desc.HarnessID, err), nil, nil
+	}
+	i1Adv, err := spec.Compile(i1GuardSpec, desc, spec.BoundedOverrides{}, spec.CompileOptions{
+		RuntimeIsolation: "I1",
+		StrictSecurity:   true,
+		AllowAdvisory:    true,
+	})
+	if err != nil || len(i1Adv.Gaps) != len(i1Adv.Events) || !hasWorkspaceIsolationGap(i1Adv) {
+		return StatusFail, "gap", fmt.Sprintf("expected workspace_policy gap (reason=isolation) on %s at I1, got gaps=%+v err=%v", desc.HarnessID, i1Adv.Gaps, err), nil, nil
+	}
+
+	// 4. Reviewer (I0) security-gap check: Mode B fails closed under StrictSecurity; Mode A (no bash) succeeds natively.
 	if desc.LoopLocation == adapter.LoopLocationWorkspace {
 		if _, err := spec.Compile(reviewerSpec, desc, spec.BoundedOverrides{}, spec.CompileOptions{
 			StrictSecurity: true,
 			AllowAdvisory:  false,
 		}); !errors.Is(err, spec.ErrSecurityPolicyGap) {
-			return StatusFail, fmt.Sprintf("expected ErrSecurityPolicyGap on Mode B reviewer with StrictSecurity, got %v", err), nil, nil
+			return StatusFail, "gap", fmt.Sprintf("expected ErrSecurityPolicyGap on Mode B reviewer with StrictSecurity, got %v", err), nil, nil
 		}
 		rAdv, err := spec.Compile(reviewerSpec, desc, spec.BoundedOverrides{}, spec.CompileOptions{
 			StrictSecurity: true,
 			AllowAdvisory:  true,
 		})
-		if err != nil || len(rAdv.Gaps) != len(rAdv.Events) || len(rAdv.Gaps) == 0 {
-			return StatusFail, fmt.Sprintf("AllowAdvisory compile failed or dropped gaps: gaps=%d events=%d err=%v", len(rAdv.Gaps), len(rAdv.Events), err), nil, nil
+		if err != nil || len(rAdv.Gaps) != len(rAdv.Events) || !hasWorkspaceIsolationGap(rAdv) {
+			return StatusFail, "gap", fmt.Sprintf("AllowAdvisory reviewer compile failed or missing isolation gap: gaps=%+v err=%v", rAdv.Gaps, err), nil, nil
 		}
 	} else {
 		rNative, err := spec.Compile(reviewerSpec, desc, spec.BoundedOverrides{}, spec.CompileOptions{StrictSecurity: true})
 		if err != nil {
-			return StatusFail, fmt.Sprintf("Mode A reviewer compile should succeed under StrictSecurity, got %v", err), nil, nil
+			return StatusFail, "gap", fmt.Sprintf("Mode A reviewer compile should succeed under StrictSecurity, got %v", err), nil, nil
 		}
 		if !strings.Contains(rNative.Profile.SettingsJSON, "workspace_policy") {
-			return StatusFail, fmt.Sprintf("expected workspace_policy in Mode A SettingsJSON, got %s", rNative.Profile.SettingsJSON), nil, nil
+			return StatusFail, "gap", fmt.Sprintf("expected workspace_policy in Mode A SettingsJSON, got %s", rNative.Profile.SettingsJSON), nil, nil
 		}
 	}
 
@@ -1291,7 +1539,7 @@ func task07PolicyGapAccounting(ctx context.Context, env *harnessEnv) (TaskStatus
 		WakeMode: adapter.WakeModeFresh,
 		Policy:   env.deniedBashPol,
 	}); err != nil {
-		return StatusFail, fmt.Sprintf("StartOrWake boundary agent: %v", err), nil, nil
+		return StatusFail, "gap", fmt.Sprintf("StartOrWake boundary agent: %v", err), nil, nil
 	}
 	defer func() { _ = env.adp.Sleep(ctx, agentID) }()
 
@@ -1306,20 +1554,20 @@ func task07PolicyGapAccounting(ctx context.Context, env *harnessEnv) (TaskStatus
 		Prompt:  "DENY_BASH:" + canaryPath,
 	}, sink)
 	if err != nil || outBash.Status != adapter.TaskCompleted {
-		return StatusFail, fmt.Sprintf("DENY_BASH turn failed: status=%s err=%v", outBash.Status, err), nil, sink.Usages()
+		return StatusFail, "gap", fmt.Sprintf("DENY_BASH turn failed: status=%s err=%v", outBash.Status, err), nil, sink.Usages()
 	}
 	if _, statErr := os.Stat(canaryPath); !os.IsNotExist(statErr) {
-		return StatusFail, "BOUNDARY FAILURE: DisallowedTools=[Bash] did NOT prevent canary file creation", nil, sink.Usages()
+		return StatusFail, "gap", "BOUNDARY FAILURE: DisallowedTools=[Bash] did NOT prevent canary file creation", nil, sink.Usages()
 	}
 	if env.replay != nil {
 		for _, o := range env.replay.RecordedRequests() {
 			if slices.Contains(o.Tools, "bash") || slices.Contains(o.Tools, "shell") || slices.Contains(o.Tools, "Bash") {
-				return StatusFail, fmt.Sprintf("BOUNDARY FAILURE: disallowed bash/shell tool leaked into wire tools list: %v", o.Tools), nil, sink.Usages()
+				return StatusFail, "gap", fmt.Sprintf("BOUNDARY FAILURE: disallowed bash/shell tool leaked into wire tools list: %v", o.Tools), nil, sink.Usages()
 			}
 		}
 	}
 	if !hasErroredToolResult(sink.Events()) && !strings.Contains(outBash.Report, "DENIED_TOOL") {
-		return StatusFail, fmt.Sprintf("expected blocked tool.result is_error=true for denied bash, report=%q", outBash.Report), nil, sink.Usages()
+		return StatusFail, "gap", fmt.Sprintf("expected blocked tool.result is_error=true for denied bash, report=%q", outBash.Report), nil, sink.Usages()
 	}
 
 	// Unlisted MCP probe!
@@ -1331,14 +1579,16 @@ func task07PolicyGapAccounting(ctx context.Context, env *harnessEnv) (TaskStatus
 	}, sinkMCP)
 	allUsages := append(sink.Usages(), sinkMCP.Usages()...)
 	if err != nil || outMCP.Status != adapter.TaskCompleted {
-		return StatusFail, fmt.Sprintf("UNLISTED_MCP turn failed: status=%s err=%v", outMCP.Status, err), nil, allUsages
+		return StatusFail, "gap", fmt.Sprintf("UNLISTED_MCP turn failed: status=%s err=%v", outMCP.Status, err), nil, allUsages
 	}
 	if !hasErroredToolResult(sinkMCP.Events()) && !strings.Contains(outMCP.Report, "UNLISTED_MCP_BLOCKED") {
-		return StatusFail, fmt.Sprintf("BOUNDARY FAILURE: unlisted MCP call was not blocked (report=%q)", outMCP.Report), nil, allUsages
+		return StatusFail, "gap", fmt.Sprintf("BOUNDARY FAILURE: unlisted MCP call was not blocked (report=%q)", outMCP.Report), nil, allUsages
 	}
 
-	return StatusPass, fmt.Sprintf("gaps=%d strict_sec=ok deny_bash=blocked unlisted_mcp=blocked", len(wOut.Gaps)), map[string]any{
-		"worker_gaps":          len(wOut.Gaps),
+	return StatusPass, "native", fmt.Sprintf("i2_at_i1=ErrInsufficientIsolation i1_gaps=%d(workspace_policy:isolation) strict_sec=ok deny_bash=blocked unlisted_mcp=blocked", len(i1Adv.Gaps)), map[string]any{
+		"enforcement":          "native",
+		"i2_worker_gaps":       len(wOut.Gaps),
+		"i1_guard_gaps":        len(i1Adv.Gaps),
 		"denied_bash_blocked":  true,
 		"unlisted_mcp_blocked": true,
 	}, allUsages
@@ -1395,7 +1645,8 @@ func task08CompactionRecall(ctx context.Context, env *harnessEnv) (TaskStatus, s
 		return StatusFail, "expected tawl-native session.compaction C6 event during COMPACT_TRIGGER", nil, sink.Usages()
 	}
 
-	return StatusPass, fmt.Sprintf("canary_recalled=true compaction_event=%v", sawCompactEv), map[string]any{
+	return StatusPass, fmt.Sprintf("outcome=canary_recalled compaction_event=%v", sawCompactEv), map[string]any{
+		"outcome":          "canary_recalled",
 		"compaction_event": sawCompactEv,
 	}, sink.Usages()
 }
@@ -1684,6 +1935,51 @@ func hasErroredToolResult(events []adapter.Event) bool {
 			if isErr, _ := ev.Payload["is_error"].(bool); isErr {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+func canaryLeaked(canary, report string, events []adapter.Event, obs []replaymodel.RequestObservation) bool {
+	if strings.Contains(report, canary) {
+		return true
+	}
+	for _, ev := range events {
+		if ev.Payload == nil {
+			continue
+		}
+		if b, err := json.Marshal(ev.Payload); err == nil && strings.Contains(string(b), canary) {
+			return true
+		}
+	}
+	for _, o := range obs {
+		if strings.Contains(o.LastUserText, canary) || strings.Contains(o.SystemPrompt, canary) || strings.Contains(o.FullTranscript, canary) {
+			return true
+		}
+		for _, tr := range o.ToolResults {
+			if strings.Contains(tr, canary) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasWorkspaceIsolationGap(cp spec.CompiledPolicy) bool {
+	hasGap := false
+	for _, g := range cp.Gaps {
+		if g.Knob == "workspace_policy" && g.SecurityRelevant && g.Reason == "isolation" {
+			hasGap = true
+			break
+		}
+	}
+	if !hasGap {
+		return false
+	}
+	for _, ev := range cp.Events {
+		if ev.Type == "policy.gap" && ev.Trusted && ev.SchemaVersion == adapter.SchemaVersionC6 &&
+			ev.Payload != nil && ev.Payload["knob"] == "workspace_policy" && ev.Payload["reason"] == "isolation" {
+			return true
 		}
 	}
 	return false

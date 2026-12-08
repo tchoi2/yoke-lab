@@ -31,6 +31,7 @@ var (
 	ErrOverrideRequiresIdle  = errors.New("bounded overrides are only allowed while agent is idle")
 	ErrOverrideWeakensPolicy = errors.New("override cannot weaken spec safety policy or remove denied tools")
 	ErrSecurityPolicyGap     = errors.New("security-relevant policy gap")
+	ErrInsufficientIsolation = errors.New("placement isolation level is below spec min_isolation")
 )
 
 // Metadata holds identity and descriptive fields for an AgentSpec (Contract C10).

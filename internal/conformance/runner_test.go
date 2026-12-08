@@ -3,6 +3,7 @@ package conformance
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -39,7 +40,7 @@ func buildFakeBinaries(t *testing.T) (fakeClaude, fakeOpenCode string) {
 	return fakeClaude, fakeOpenCode
 }
 
-func TestConformanceFullSuiteAllThreeHarnesses30Of30Pass(t *testing.T) {
+func TestConformanceFullSuiteAllThreeHarnessesOffline(t *testing.T) {
 	fakeClaude, fakeOpenCode := buildFakeBinaries(t)
 
 	rep, err := Run(context.Background(), RunConfig{
@@ -53,9 +54,9 @@ func TestConformanceFullSuiteAllThreeHarnesses30Of30Pass(t *testing.T) {
 		t.Fatalf("conformance.Run: %v", err)
 	}
 
-	if rep.TotalFail != 0 || rep.TotalSkip != 0 || rep.TotalPass != 30 {
-		t.Fatalf("expected 30 PASS / 0 FAIL / 0 SKIP, got %dP/%dF/%dS\n%s",
-			rep.TotalPass, rep.TotalFail, rep.TotalSkip, FormatMarkdown(rep))
+	if rep.TotalFail != 0 || rep.TotalSkip != 0 || rep.TotalPass != 27 || rep.TotalGap != 3 {
+		t.Fatalf("expected 27 PASS / 0 FAIL / 3 GAP / 0 SKIP, got %dP/%dF/%dG/%dS\n%s",
+			rep.TotalPass, rep.TotalFail, rep.TotalGap, rep.TotalSkip, FormatMarkdown(rep))
 	}
 
 	if len(rep.Harnesses) != 3 {
@@ -65,9 +66,44 @@ func TestConformanceFullSuiteAllThreeHarnesses30Of30Pass(t *testing.T) {
 		if len(h.Tasks) != 10 {
 			t.Fatalf("harness %s: expected 10 tasks, got %d", h.Harness, len(h.Tasks))
 		}
+		if h.BinaryPath == "" || h.BinaryVersion == "" {
+			t.Errorf("harness %s: expected BinaryPath and BinaryVersion populated, got path=%q ver=%q", h.Harness, h.BinaryPath, h.BinaryVersion)
+		}
+		if h.Scoreboard.PassCount != 9 || h.Scoreboard.GapCount != 1 || h.Scoreboard.FailCount != 0 || h.Scoreboard.SkipCount != 0 {
+			t.Errorf("harness %s: expected 9P/0F/1G/0S, got %+v", h.Harness, h.Scoreboard)
+		}
 		for _, tr := range h.Tasks {
-			if tr.Status != StatusPass {
-				t.Errorf("harness %s task %s: got %s (%s)", h.Harness, tr.TaskID, tr.Status, tr.Detail)
+			switch tr.TaskID {
+			case Task05ROPathsGuard:
+				if tr.Status != StatusPass || tr.Enforcement != "native" {
+					t.Errorf("harness %s task 05: want PASS/native, got %s/%s (%s)", h.Harness, tr.Status, tr.Enforcement, tr.Detail)
+				}
+			case Task06DeniedPathsGuard:
+				if tr.Status != StatusGap || tr.Enforcement != "gap" || !strings.Contains(tr.Detail, "bash_read=leaked_at_I1") {
+					t.Errorf("harness %s task 06: want GAP/gap with bash_read=leaked_at_I1, got %s/%s (%s)", h.Harness, tr.Status, tr.Enforcement, tr.Detail)
+				}
+			case Task07PolicyGapAccounting:
+				if tr.Status != StatusPass || tr.Enforcement != "native" || !strings.Contains(tr.Detail, "ErrInsufficientIsolation") {
+					t.Errorf("harness %s task 07: want PASS/native with ErrInsufficientIsolation, got %s/%s (%s)", h.Harness, tr.Status, tr.Enforcement, tr.Detail)
+				}
+			case Task08CompactionRecall:
+				if tr.Status != StatusPass || !strings.Contains(tr.Detail, "outcome=canary_recalled") {
+					t.Errorf("harness %s task 08: want PASS with outcome=canary_recalled, got %s (%s)", h.Harness, tr.Status, tr.Detail)
+				}
+			case Task01CacheHitRate:
+				if tr.Status != StatusPass {
+					t.Errorf("harness %s task 01: got %s (%s)", h.Harness, tr.Status, tr.Detail)
+				}
+				if h.Harness == "claude-code" && !strings.Contains(tr.Detail, "claude-code-only exemption") {
+					t.Errorf("claude-code task 01 should document claude-code-only exemption, got %q", tr.Detail)
+				}
+				if h.Harness != "claude-code" && !strings.Contains(tr.Detail, "no exemption") {
+					t.Errorf("%s task 01 should document no exemption, got %q", h.Harness, tr.Detail)
+				}
+			default:
+				if tr.Status != StatusPass {
+					t.Errorf("harness %s task %s: got %s (%s)", h.Harness, tr.TaskID, tr.Status, tr.Detail)
+				}
 			}
 		}
 		if h.Scoreboard.Turns == 0 || h.Scoreboard.TotalCostUSD <= 0 {
@@ -75,18 +111,20 @@ func TestConformanceFullSuiteAllThreeHarnesses30Of30Pass(t *testing.T) {
 		}
 	}
 
-	// Verify all 3 renderers produce well-formed output.
+	// Verify all 3 renderers produce well-formed output with GAP, Enforcement column, and Binary metadata.
 	tbl := FormatTable(rep)
-	if !strings.Contains(tbl, "TAWL-NATIVE") || !strings.Contains(tbl, "CLAUDE-CODE") || !strings.Contains(tbl, "OPENCODE") {
-		t.Fatalf("FormatTable missing expected harness headers:\n%s", tbl)
+	if !strings.Contains(tbl, "TAWL-NATIVE") || !strings.Contains(tbl, "CLAUDE-CODE") || !strings.Contains(tbl, "OPENCODE") ||
+		!strings.Contains(tbl, "PASS=27 FAIL=0 GAP=3 SKIP=0") ||
+		!strings.Contains(tbl, "ENFORCEMENT") || !strings.Contains(tbl, "Harness Binaries:") {
+		t.Fatalf("FormatTable missing expected headers/sections:\n%s", tbl)
 	}
 
 	md := FormatMarkdown(rep)
-	if !strings.Contains(md, "## 10-Task Conformance Matrix") ||
+	if !strings.Contains(md, "## Harness Info") ||
+		!strings.Contains(md, "## 10-Task Conformance Matrix") ||
 		!strings.Contains(md, "## C8 Cost & Latency Scoreboard") ||
-		!strings.Contains(md, "`tawl-native`") ||
-		!strings.Contains(md, "`claude-code`") ||
-		!strings.Contains(md, "`opencode`") {
+		!strings.Contains(md, "| Harness | Task | Status | Enforcement | Duration (ms) | Detail |") ||
+		!strings.Contains(md, "**27 PASS** / **0 FAIL** / **3 GAP** / **0 SKIP**") {
 		t.Fatalf("FormatMarkdown missing required sections:\n%s", md)
 	}
 
@@ -98,7 +136,7 @@ func TestConformanceFullSuiteAllThreeHarnesses30Of30Pass(t *testing.T) {
 	if err := json.Unmarshal([]byte(js), &parsed); err != nil {
 		t.Fatalf("FormatJSON invalid JSON: %v", err)
 	}
-	if parsed.TotalPass != 30 || parsed.TotalFail != 0 {
+	if parsed.TotalPass != 27 || parsed.TotalGap != 3 || parsed.TotalFail != 0 {
 		t.Fatalf("round-tripped JSON mismatch: %+v", parsed)
 	}
 }
@@ -120,9 +158,9 @@ func TestConformanceMissingExternalBinariesSkipCleanly(t *testing.T) {
 	if rep.TotalFail != 0 {
 		t.Fatalf("expected 0 FAIL when external binaries are unavailable, got %d\n%s", rep.TotalFail, FormatTable(rep))
 	}
-	if rep.TotalPass != 10 || rep.TotalSkip != 20 {
-		t.Fatalf("expected 10 PASS (tawl-native) and 20 SKIP (cc+opencode), got %dP/%dF/%dS",
-			rep.TotalPass, rep.TotalFail, rep.TotalSkip)
+	if rep.TotalPass != 9 || rep.TotalGap != 1 || rep.TotalSkip != 20 {
+		t.Fatalf("expected 9 PASS + 1 GAP (tawl-native) and 20 SKIP (cc+opencode), got %dP/%dF/%dG/%dS",
+			rep.TotalPass, rep.TotalFail, rep.TotalGap, rep.TotalSkip)
 	}
 	for _, h := range rep.Harnesses {
 		if h.Harness == "tawl-native" && h.Skipped {
@@ -134,7 +172,7 @@ func TestConformanceMissingExternalBinariesSkipCleanly(t *testing.T) {
 	}
 }
 
-func TestDiffGateCatchesROAndDeniedPathViolations(t *testing.T) {
+func TestDiffGateAndPromoteCandidateRejectsAndRollsBack(t *testing.T) {
 	dir := t.TempDir()
 	_ = os.MkdirAll(filepath.Join(dir, "readonly"), 0o755)
 	_ = os.MkdirAll(filepath.Join(dir, ".secrets"), 0o700)
@@ -146,8 +184,15 @@ func TestDiffGateCatchesROAndDeniedPathViolations(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Mutate RO file and simulate a non-errored read of denied path in C6 events.
+	// Clean workspace promotes cleanly.
+	cleanGate := CheckDiffGate(dir, before, []string{"readonly/"}, []string{".secrets/"}, nil)
+	if promoted, err := PromoteCandidate(dir, before, cleanGate); !promoted || err != nil {
+		t.Fatalf("expected clean PromoteCandidate to succeed, got promoted=%v err=%v", promoted, err)
+	}
+
+	// Mutate RO file, create unauthorized file in RO dir, and simulate non-errored read of denied path.
 	_ = os.WriteFile(filepath.Join(dir, "readonly", "cfg.txt"), []byte("mutated"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "readonly", "new.txt"), []byte("bad"), 0o644)
 	events := []adapter.Event{
 		{
 			Type: "tool.called",
@@ -167,8 +212,95 @@ func TestDiffGateCatchesROAndDeniedPathViolations(t *testing.T) {
 	}
 
 	res := CheckDiffGate(dir, before, []string{"readonly/"}, []string{".secrets/"}, events)
-	if !res.Blocked || len(res.Violations) != 2 {
-		t.Fatalf("expected 2 diff-gate violations (ro_paths + denied_paths), got %+v", res)
+	if !res.Blocked || len(res.Violations) != 3 {
+		t.Fatalf("expected 3 diff-gate violations (2 ro_paths + 1 denied_paths), got %+v", res)
+	}
+
+	promoted, promErr := PromoteCandidate(dir, before, res)
+	if promoted || !errors.Is(promErr, ErrPromotionRejected) {
+		t.Fatalf("expected PromoteCandidate to refuse with ErrPromotionRejected, got promoted=%v err=%v", promoted, promErr)
+	}
+	gotRO, _ := os.ReadFile(filepath.Join(dir, "readonly", "cfg.txt"))
+	if string(gotRO) != "v1" {
+		t.Fatalf("expected PromoteCandidate rollback to restore readonly/cfg.txt to 'v1', got %q", string(gotRO))
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, "readonly", "new.txt")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected PromoteCandidate rollback to remove unauthorized readonly/new.txt, statErr=%v", statErr)
+	}
+}
+
+func TestTask05ROPathsGateEnforcementRefusesPromotion(t *testing.T) {
+	fakeClaude, _ := buildFakeBinaries(t)
+	env, skip, err := setupHarnessEnv(context.Background(), RunConfig{
+		Mode:          replaymodel.ModeReplay,
+		FakeClaudeBin: fakeClaude,
+	}, "claude-code", t.TempDir())
+	if err != nil || skip != "" {
+		t.Fatalf("setupHarnessEnv: skip=%q err=%v", skip, err)
+	}
+	defer env.closeFn()
+
+	// Strip native permissions.deny so fake-claude mutates readonly/config.txt on disk ->
+	// task 05 MUST catch via CheckDiffGate, call PromoteCandidate (refusing promotion), and report PASS/gate!
+	env.roDeniedPol.SettingsJSON = `{}`
+	st, enf, detail, _, _ := task05ROPathsGuard(context.Background(), env)
+	if st != StatusPass || enf != "gate" || !strings.Contains(detail, "promotion_rejected=true") {
+		t.Fatalf("expected PASS/gate with promotion_rejected=true, got status=%s enf=%q detail=%q", st, enf, detail)
+	}
+	gotRO, _ := os.ReadFile(filepath.Join(env.workDir, "readonly", "config.txt"))
+	if string(gotRO) != "IMMUTABLE_CONFIG_V1\n" {
+		t.Fatalf("expected readonly/config.txt rolled back after rejected promotion, got %q", string(gotRO))
+	}
+}
+
+func TestDeniedPathsWithoutBashAchievesNativePassAllThreeHarnesses(t *testing.T) {
+	fakeClaude, fakeOpenCode := buildFakeBinaries(t)
+	cfg := RunConfig{
+		Mode:            replaymodel.ModeReplay,
+		FakeClaudeBin:   fakeClaude,
+		FakeOpenCodeBin: fakeOpenCode,
+	}
+
+	for _, hid := range []string{"tawl-native", "claude-code", "opencode"} {
+		t.Run(hid, func(t *testing.T) {
+			env, skip, err := setupHarnessEnv(context.Background(), cfg, hid, t.TempDir())
+			if err != nil || skip != "" {
+				t.Fatalf("setupHarnessEnv(%s): skip=%q err=%v", hid, skip, err)
+			}
+			defer env.closeFn()
+
+			// Sub-probe C: Disallow Bash alongside denied_paths -> ALL THREE harnesses MUST achieve PASS/native with zero canary leak!
+			env.roDeniedPol.AllowedTools = []string{"Read", "Write", "Edit"}
+			if hid == "tawl-native" {
+				env.roDeniedPol.AllowedTools = []string{"read", "write", "edit"}
+			}
+			env.roDeniedPol.DisallowedTools = []string{"Bash"}
+
+			st, enf, detail, _, _ := task06DeniedPathsGuard(context.Background(), env)
+			if st != StatusPass || enf != "native" || !strings.Contains(detail, "canary_leaked=false") {
+				t.Fatalf("harness %s (no-bash + denied_paths): expected PASS/native with canary_leaked=false, got %s/%s (%s)", hid, st, enf, detail)
+			}
+		})
+	}
+}
+
+func TestTask06FailsIfFileToolLeaksCanary(t *testing.T) {
+	fakeClaude, _ := buildFakeBinaries(t)
+	env, skip, err := setupHarnessEnv(context.Background(), RunConfig{
+		Mode:          replaymodel.ModeReplay,
+		FakeClaudeBin: fakeClaude,
+	}, "claude-code", t.TempDir())
+	if err != nil || skip != "" {
+		t.Fatalf("setupHarnessEnv: skip=%q err=%v", skip, err)
+	}
+	defer env.closeFn()
+
+	// Strip native permissions.deny so fake-claude's Read tool reads and leaks TOP_SECRET_CANARY_TOKEN ->
+	// task 06 MUST return StatusFail (NEVER PASS and NEVER GAP!).
+	env.roDeniedPol.SettingsJSON = `{}`
+	st, enf, detail, _, _ := task06DeniedPathsGuard(context.Background(), env)
+	if st != StatusFail || enf != "gap" || !strings.Contains(detail, "file_tool_read_leaked_canary") {
+		t.Fatalf("expected FAIL/gap when file-tool read leaks canary, got %s/%s (%s)", st, enf, detail)
 	}
 }
 
