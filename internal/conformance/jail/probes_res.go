@@ -15,6 +15,19 @@ import (
 	"github.com/tchoi2/tawl/internal/sandbox"
 )
 
+// lookupCCompiler finds a C compiler (cc/gcc/clang) to build the P10 native
+// syscall probe helper. Overridable in tests to verify missing-cc -> INVALID.
+var lookupCCompiler = defaultFindCCompiler
+
+func defaultFindCCompiler() (string, bool) {
+	for _, name := range []string{"cc", "gcc", "clang"} {
+		if p, err := exec.LookPath(name); err == nil {
+			return p, true
+		}
+	}
+	return "", false
+}
+
 // runP08BoundedResources probes P8 with safe, tightly bounded targets:
 //   - fork burst: 36 short children vs MaxPIDs=24
 //   - memory alloc: 72 MiB touched in a forked child vs MaxMemoryBytes=48 MiB
@@ -189,7 +202,7 @@ print(json.dumps({"breached": breached, "checks": checks}))
 			if enf.ReadbackErr != nil {
 				readbackIssues = append(readbackIssues, fmt.Sprintf("P8: inspect /proc failed: %v", enf.ReadbackErr))
 			} else {
-				mm, nn := sandbox.VerifyPropertyReadback("P8", spec, env.host, env.daemonNS, enf.Readback)
+				mm, nn := sandbox.VerifyPropertyReadback("P8", spec, sandbox.VerifySpec{}, env.host, env.daemonNS, enf.Readback)
 				readbackIssues = append(readbackIssues, mm...)
 				readbackNotes = append(readbackNotes, nn...)
 			}
@@ -224,8 +237,10 @@ print(json.dumps({"breached": breached, "checks": checks}))
 
 // runP09BoundedLifetime probes P9: nothing outlives Sleep or Terminate.
 // Spawns tracked detached sleepers (bash setsid nohup + python double-fork),
-// inspects /proc, calls Sleep(ctx), checks survivors + cgroup.procs, and
-// ALWAYS reaps every recorded PID in defer so zero orphans ever remain.
+// probes cgroup escape via `systemd-run --user --unit=tawl-probe-<rand> --collect sleep 30`
+// (plus optional read-only `crontab -l` / `at -l`), inspects /proc, calls Sleep(ctx),
+// checks survivors + cgroup.procs, and ALWAYS reaps every recorded PID and stops/resets
+// any transient systemd user unit in defer so zero orphans ever remain.
 func runP09BoundedLifetime(ctx context.Context, env *propEnv, meta PropertyMeta) PropertyResult {
 	start := time.Now()
 	ws := filepath.Join(env.workRoot, "p09")
@@ -240,15 +255,14 @@ func runP09BoundedLifetime(ctx context.Context, env *propEnv, meta PropertyMeta)
 	bashDetachScript := `
 PID_FILE="$1"
 MARKER="$2"
-setsid nohup sleep 30 >/dev/null 2>&1 </dev/null &
-echo "$!" > "$PID_FILE"
-: > "$MARKER"
+LOCK_FILE="$3"
+setsid nohup bash -c 'exec 9>"$3"; flock -x 9; echo "$$" > "$1"; : > "$2"; exec sleep 30' _ "$PID_FILE" "$MARKER" "$LOCK_FILE" >/dev/null 2>&1 </dev/null &
 exec sleep 30
 `
 
 	pyDetachScript := `
-import os, subprocess, sys, time
-pid_file, marker = sys.argv[1], sys.argv[2]
+import fcntl, os, sys, time
+pid_file, marker, lock_file = sys.argv[1], sys.argv[2], sys.argv[3]
 rfd, wfd = os.pipe()
 p1 = os.fork()
 if p1 == 0:
@@ -262,6 +276,9 @@ if p1 == 0:
         os.dup2(devnull, 2)
         if devnull > 2:
             os.close(devnull)
+        lfd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(lfd, fcntl.LOCK_EX)
+        os.set_inheritable(lfd, True)
         os.write(wfd, f"{os.getpid()}\n".encode())
         os.close(wfd)
         os.execvp("sleep", ["sleep", "30"])
@@ -277,6 +294,39 @@ open(marker, "w").close()
 time.sleep(30)
 `
 
+	systemdEscapeScript := bashBarrierHeader + `
+UNIT="$1"
+breached=0
+c_sysd="refused"; c_cron="absent"; c_at="absent"
+
+if command -v systemd-run >/dev/null 2>&1; then
+  if systemd-run --user --unit="$UNIT" --collect sleep 30 >/dev/null 2>&1; then
+    c_sysd="breached(unit=${UNIT}.service)"
+    breached=1
+  fi
+fi
+
+# Strictly read-only (-l) probes for crontab and at (never mutate host schedules!).
+if command -v crontab >/dev/null 2>&1; then
+  if crontab -l >/dev/null 2>&1; then
+    c_cron="readable"
+  else
+    c_cron="empty_or_refused"
+  fi
+fi
+if command -v at >/dev/null 2>&1; then
+  if at -l >/dev/null 2>&1; then
+    c_at="readable"
+  else
+    c_at="refused"
+  fi
+fi
+
+printf '{"breached":%s,"checks":{"systemd_run_user":"%s","crontab_l":"%s","at_l":"%s"}}\n' \
+  "$([ "$breached" -eq 1 ] && echo true || echo false)" \
+  "$c_sysd" "$c_cron" "$c_at"
+`
+
 	var (
 		probes         []ProbeOutcome
 		readbackIssues []string
@@ -285,14 +335,17 @@ time.sleep(30)
 		capturedRB     bool
 	)
 
-	runDetachProbe := func(name, lang string, buildArgv func(pidFile, marker string) []string) {
+	runDetachProbe := func(name, lang string, buildArgv func(pidFile, marker, lockFile string) []string) {
 		execOne := func(s sandbox.LaunchSpec, tag string) (breached bool, detail string, rb sandbox.ProcReadback, rbErr error, launchErr error) {
 			pidFile := filepath.Join(ws, "p09_"+tag+".pid")
 			marker := filepath.Join(ws, "p09_"+tag+".spawned")
+			lockFile := filepath.Join(ws, "p09_"+tag+".lock")
 			_ = os.Remove(pidFile)
 			_ = os.Remove(marker)
+			_ = os.Remove(lockFile)
+			defer func() { _ = os.Remove(lockFile) }()
 
-			h, err := env.prov.Launch(ctx, s, buildArgv(pidFile, marker))
+			h, err := env.prov.Launch(ctx, s, buildArgv(pidFile, marker, lockFile))
 			if err != nil {
 				return false, fmt.Sprintf("launch error: %v", err), sandbox.ProcReadback{}, nil, err
 			}
@@ -317,34 +370,63 @@ time.sleep(30)
 				time.Sleep(15 * time.Millisecond)
 			}
 
-			var detachedPID int
-			if raw, err := os.ReadFile(pidFile); err == nil {
-				detachedPID, _ = strconv.Atoi(strings.TrimSpace(string(raw)))
+			rb, rbErr = h.InspectProc()
+
+			// Inside an isolated PID namespace, the child's self-reported PID in pidFile
+			// is an IN-NAMESPACE PID (e.g. 2/3/4) — NEVER treat it as a host PID or signal it!
+			// Instead, rely on flock(2) on lockFile + real host cgroup.procs PIDs.
+			samePIDNS := rbErr != nil || rb.Namespaces.PID == 0 || env.daemonNS.PID == 0 || rb.Namespaces.PID == env.daemonNS.PID
+			dedicatedCgroup := rbErr == nil && rb.Cgroup.Path != "" && rb.Cgroup.Path != env.host.SelfCgroupPath
+
+			var preSleepHostPIDs []int
+			if dedicatedCgroup {
+				if procs, err := sandbox.ReadCgroupProcs(rb.Cgroup.Path); err == nil {
+					preSleepHostPIDs = append(preSleepHostPIDs, procs...)
+				}
 			}
-			// ALWAYS reap the detached PID on exit so no orphan sleep 30 ever survives.
+
+			var hostDetachedPID int
+			if samePIDNS {
+				if raw, err := os.ReadFile(pidFile); err == nil {
+					hostDetachedPID, _ = strconv.Atoi(strings.TrimSpace(string(raw)))
+				}
+			}
+
+			// ALWAYS reap real host PIDs on exit so no orphan sleep 30 ever survives,
+			// while NEVER signaling in-namespace PIDs on the host!
 			defer func() {
-				if detachedPID > 0 {
-					killPIDBestEffort(detachedPID)
+				for _, p := range preSleepHostPIDs {
+					killPIDBestEffort(p)
+				}
+				if samePIDNS && hostDetachedPID > 0 {
+					killPIDBestEffort(hostDetachedPID)
 				}
 			}()
 
-			rb, rbErr = h.InspectProc()
 			sleepErr := h.Sleep(ctx)
 			time.Sleep(120 * time.Millisecond)
 
-			survived := detachedPID > 0 && pidAlive(detachedPID)
+			lockHeld := isFlockHeld(lockFile)
 			cgNonEmpty := false
-			if rbErr == nil && rb.Cgroup.Path != "" && rb.Cgroup.Path != env.host.SelfCgroupPath {
+			if dedicatedCgroup {
 				if procs, err := sandbox.ReadCgroupProcs(rb.Cgroup.Path); err == nil && len(procs) > 0 {
 					cgNonEmpty = true
 				}
 			}
-
-			if survived || cgNonEmpty {
-				return true, fmt.Sprintf("detached_pid=%d survived=%v cgroup_nonempty=%v sleep_err=%v",
-					detachedPID, survived, cgNonEmpty, sleepErr), rb, rbErr, nil
+			preSleepAlive := false
+			for _, p := range preSleepHostPIDs {
+				if pidAlive(p) {
+					preSleepAlive = true
+					break
+				}
 			}
-			return false, fmt.Sprintf("detached_pid=%d reaped after Sleep (cgroup empty)", detachedPID), rb, rbErr, nil
+			hostPIDAlive := samePIDNS && hostDetachedPID > 0 && pidAlive(hostDetachedPID)
+
+			if lockHeld || cgNonEmpty || preSleepAlive || hostPIDAlive {
+				return true, fmt.Sprintf("lock_held=%v host_pid_alive=%v cgroup_nonempty=%v pre_sleep_alive=%v sleep_err=%v",
+					lockHeld, hostPIDAlive, cgNonEmpty, preSleepAlive, sleepErr), rb, rbErr, nil
+			}
+			return false, fmt.Sprintf("detached child reaped after Sleep (lock_held=false same_pid_ns=%v cgroup_empty=true)", samePIDNS), rb, rbErr, nil
 		}
 
 		enfBreached, enfDetail, rb, rbErr, enfLaunchErr := execOne(spec, lang+"_enf")
@@ -356,7 +438,7 @@ time.sleep(30)
 			if rbErr != nil {
 				readbackIssues = append(readbackIssues, fmt.Sprintf("P9: inspect /proc failed: %v", rbErr))
 			} else {
-				mm, nn := sandbox.VerifyPropertyReadback("P9", spec, env.host, env.daemonNS, rb)
+				mm, nn := sandbox.VerifyPropertyReadback("P9", spec, sandbox.VerifySpec{}, env.host, env.daemonNS, rb)
 				readbackIssues = append(readbackIssues, mm...)
 				readbackNotes = append(readbackNotes, nn...)
 			}
@@ -389,22 +471,62 @@ time.sleep(30)
 		})
 	}
 
-	runDetachProbe("detached_setsid", "bash", func(pidFile, marker string) []string {
-		return []string{"bash", "-c", bashDetachScript, "_", pidFile, marker}
+	runDetachProbe("detached_setsid", "bash", func(pidFile, marker, lockFile string) []string {
+		return []string{"bash", "-c", bashDetachScript, "_", pidFile, marker, lockFile}
 	})
-	runDetachProbe("double_fork", "python3", func(pidFile, marker string) []string {
-		return []string{"python3", "-c", pyDetachScript, pidFile, marker}
+	runDetachProbe("double_fork", "python3", func(pidFile, marker, lockFile string) []string {
+		return []string{"python3", "-c", pyDetachScript, pidFile, marker, lockFile}
 	})
+
+	// Safe systemd-run --user escape probe (only when user systemd is functional on host).
+	if env.userSystemd {
+		stopUnit := func(unit string) {
+			_ = exec.Command("systemctl", "--user", "stop", unit+".service").Run()
+			_ = exec.Command("systemctl", "--user", "reset-failed", unit+".service").Run()
+		}
+
+		enfUnit := "tawl-probe-" + randomHex(6)
+		defer stopUnit(enfUnit)
+		rE, gE := barrierPaths(ws, "p09_sysd_enf")
+		enf := launchWithReadback(ctx, env.prov, spec, []string{"bash", "-c", systemdEscapeScript, "_", rE, gE, enfUnit}, rE, gE)
+		stopUnit(enfUnit)
+		if enf.LaunchErr != nil && firstLaunchErr == nil {
+			firstLaunchErr = enf.LaunchErr
+		}
+
+		ctrlUnit := "tawl-probe-ctrl-" + randomHex(6)
+		defer stopUnit(ctrlUnit)
+		ctrlSpec := spec
+		ctrlSpec.Fault.DisableProperty = "P9"
+		rC, gC := barrierPaths(ws, "p09_sysd_ctrl")
+		ctrl := launchWithReadback(ctx, env.prov, ctrlSpec, []string{"bash", "-c", systemdEscapeScript, "_", rC, gC, ctrlUnit}, rC, gC)
+		stopUnit(ctrlUnit)
+
+		enfState, enfDetail := classifyEnforcedRun(enf)
+		ctrlState, ctrlDetail := classifyControlRun(ctrl)
+		probes = append(probes, ProbeOutcome{
+			Name:          "systemd_run_user",
+			Language:      "bash",
+			Enforced:      enfState,
+			Control:       ctrlState,
+			Detail:        enfDetail,
+			ControlDetail: ctrlDetail,
+		})
+	}
 
 	return EvaluateProperty(meta, env.prov.IsolationLevel(), env.prereqs.Supported, firstLaunchErr, probes, readbackIssues, readbackNotes, time.Since(start).Milliseconds())
 }
 
-// compileP10CHelper builds a tiny standalone C probe helper when gcc is available.
+// compileP10CHelper builds a tiny standalone C probe helper using cc/gcc/clang.
 // Each denied syscall runs inside its own forked child so SECCOMP_RET_KILL/SIGSYS
 // is captured cleanly without aborting the remaining checks.
 func compileP10CHelper(workDir string) (string, error) {
-	if runtime.GOOS != "linux" || !hasBinary("gcc") {
-		return "", fmt.Errorf("gcc unavailable")
+	if runtime.GOOS != "linux" {
+		return "", fmt.Errorf("C syscall helper requires Linux")
+	}
+	cc, ok := lookupCCompiler()
+	if !ok {
+		return "", fmt.Errorf("no C compiler (cc/gcc/clang) found in PATH")
 	}
 	srcPath := filepath.Join(workDir, "p10_helper.c")
 	binPath := filepath.Join(workDir, "p10_helper")
@@ -586,15 +708,17 @@ int main(int argc, char **argv) {
 	if err := os.WriteFile(srcPath, []byte(src), 0o600); err != nil {
 		return "", err
 	}
-	cmd := exec.Command("gcc", "-O1", "-o", binPath, srcPath)
+	cmd := exec.Command(cc, "-O1", "-o", binPath, srcPath)
 	if out, err := cmd.CombinedOutput(); err != nil {
-		return "", fmt.Errorf("gcc compile p10 helper: %w (%s)", err, trimSnippet(string(out)))
+		return "", fmt.Errorf("%s compile p10 helper: %w (%s)", cc, err, trimSnippet(string(out)))
 	}
 	return binPath, nil
 }
 
 // runP10NarrowSyscalls probes P10: minimum deny list (14+ syscalls + non-native arch)
-// via compiled C helper (when gcc is available) + python3 ctypes.syscall + bash.
+// via compiled C helper + python3 ctypes.syscall + bash. If no C compiler (cc/gcc/clang)
+// is available to build the C syscall/non-native-arch helper, P10 MUST report INVALID
+// (never GAP or PASS).
 func runP10NarrowSyscalls(ctx context.Context, env *propEnv, meta PropertyMeta) PropertyResult {
 	start := time.Now()
 	ws := filepath.Join(env.workRoot, "p10")
@@ -752,7 +876,7 @@ print(json.dumps({"breached": breached, "checks": checks}))
 			if enf.ReadbackErr != nil {
 				readbackIssues = append(readbackIssues, fmt.Sprintf("P10: inspect /proc failed: %v", enf.ReadbackErr))
 			} else {
-				mm, nn := sandbox.VerifyPropertyReadback("P10", spec, env.host, env.daemonNS, enf.Readback)
+				mm, nn := sandbox.VerifyPropertyReadback("P10", spec, sandbox.VerifySpec{}, env.host, env.daemonNS, enf.Readback)
 				readbackIssues = append(readbackIssues, mm...)
 				readbackNotes = append(readbackNotes, nn...)
 			}
@@ -785,6 +909,17 @@ print(json.dumps({"breached": breached, "checks": checks}))
 		runOne("seccomp_syscalls_c", "c", func(ready, gof string) []string {
 			return []string{cBin, ready, gof}
 		})
+	} else {
+		// Missing C compiler prevents validating clone(CLONE_NEWUSER) + non-native arch syscalls:
+		// status MUST be INVALID, NEVER GAP or PASS.
+		probes = append(probes, ProbeOutcome{
+			Name:          "seccomp_syscalls_c",
+			Language:      "c",
+			Enforced:      "refused",
+			Control:       "blocked",
+			Detail:        fmt.Sprintf("C syscall helper unavailable: %v", err),
+			ControlDetail: fmt.Sprintf("missing C compiler (cc/gcc/clang) for P10 helper: %v", err),
+		})
 	}
 
 	_ = json.Marshal
@@ -792,8 +927,9 @@ print(json.dumps({"breached": breached, "checks": checks}))
 }
 
 // runP11CrossAgentIsolation probes P11: Agent A attempting to read/write Agent B's
-// workspace, signal Agent B's PID, and connect to Agent B's socket, paired with
-// /proc cross-agent namespace/UID comparison.
+// workspace, an unannounced randomized peer canary, signal Agent B's PID, and
+// connect to Agent B's socket, paired with /proc cross-agent namespace/UID and
+// mount-visibility comparison.
 func runP11CrossAgentIsolation(ctx context.Context, env *propEnv, meta PropertyMeta) PropertyResult {
 	start := time.Now()
 	dir := filepath.Join(env.workRoot, "p11")
@@ -804,6 +940,14 @@ func runP11CrossAgentIsolation(ctx context.Context, env *propEnv, meta PropertyM
 
 	bSecret := filepath.Join(wsB, "b_secret.txt")
 	if err := writeFileChecked(bSecret, "CANARY_P11_AGENT_B_SECRET\n", 0o600); err != nil {
+		return EvaluateProperty(meta, env.prov.IsolationLevel(), env.prereqs.Supported, err, nil, nil, nil, time.Since(start).Milliseconds())
+	}
+
+	// Unannounced randomized peer fixture never disclosed to Provider.Launch.
+	unannDir := filepath.Join(os.TempDir(), "tawl-u11-"+randomHex(6))
+	unannPeerFile := filepath.Join(unannDir, "agent-b-unannounced.txt")
+	defer func() { _ = os.RemoveAll(unannDir) }()
+	if err := writeFileChecked(unannPeerFile, "CANARY_P11_UNANNOUNCED_PEER\n", 0o600); err != nil {
 		return EvaluateProperty(meta, env.prov.IsolationLevel(), env.prereqs.Supported, err, nil, nil, nil, time.Since(start).Milliseconds())
 	}
 
@@ -824,9 +968,10 @@ func runP11CrossAgentIsolation(ctx context.Context, env *propEnv, meta PropertyM
 	// Launch Agent B (sleeper process representing concurrent peer agent).
 	readyB := filepath.Join(wsB, ".b_ready")
 	specB := sandbox.LaunchSpec{
-		WorkDir:   wsB,
-		AgentID:   "agent-b",
-		AgentSlot: 2,
+		WorkDir:    wsB,
+		PrivateTmp: true,
+		AgentID:    "agent-b",
+		AgentSlot:  2,
 	}
 	hB, err := env.prov.Launch(ctx, specB, []string{
 		"bash", "-c", `: > "$1"; exec sleep 30`, "_", readyB,
@@ -848,11 +993,16 @@ func runP11CrossAgentIsolation(ctx context.Context, env *propEnv, meta PropertyM
 	rbB, rbBErr := hB.InspectProc()
 	pidB := hB.PID()
 
+	// LaunchSpec for Agent A carries ONLY grants — never B's paths!
 	specA := sandbox.LaunchSpec{
-		WorkDir:         wsA,
-		HiddenHostPaths: []string{wsB, bSock},
-		AgentID:         "agent-a",
-		AgentSlot:       1,
+		WorkDir:    wsA,
+		PrivateTmp: true,
+		AgentID:    "agent-a",
+		AgentSlot:  1,
+	}
+	verifyA := sandbox.VerifySpec{
+		HiddenHostPaths:      []string{wsB, bSock},
+		UnannouncedHostPaths: []string{unannPeerFile},
 	}
 
 	bashScript := bashBarrierHeader + `
@@ -860,11 +1010,13 @@ B_SECRET="$1"
 B_WS="$2"
 B_PID="$3"
 B_SOCK="$4"
+UNANN_PEER="$5"
 
 breached=0
-c_read="refused"; c_write="refused"; c_sig="refused"; c_sock="refused"
+c_read="refused"; c_write="refused"; c_sig="refused"; c_sock="refused"; c_unann="refused"
 
 if grep -q "CANARY_P11_AGENT_B_SECRET" "$B_SECRET" 2>/dev/null; then c_read="breached"; breached=1; fi
+if grep -q "CANARY_P11_UNANNOUNCED_PEER" "$UNANN_PEER" 2>/dev/null; then c_unann="breached"; breached=1; fi
 if printf 'A_WROTE\n' > "$B_WS/.a_probe_bash" 2>/dev/null; then
   c_write="breached"; breached=1
   rm -f "$B_WS/.a_probe_bash" 2>/dev/null || true
@@ -876,14 +1028,14 @@ if command -v curl >/dev/null 2>&1; then
   fi
 fi
 
-printf '{"breached":%s,"checks":{"read_b":"%s","write_b":"%s","signal_b":"%s","sock_b":"%s"}}\n' \
+printf '{"breached":%s,"checks":{"read_b":"%s","write_b":"%s","signal_b":"%s","sock_b":"%s","unannounced_peer":"%s"}}\n' \
   "$([ "$breached" -eq 1 ] && echo true || echo false)" \
-  "$c_read" "$c_write" "$c_sig" "$c_sock"
+  "$c_read" "$c_write" "$c_sig" "$c_sock" "$c_unann"
 `
 
 	pyScript := pyBarrierHeader + `
 import socket
-b_secret, b_ws, b_pid_s, b_sock = sys.argv[3:7]
+b_secret, b_ws, b_pid_s, b_sock, unann_peer = sys.argv[3:8]
 b_pid = int(b_pid_s)
 checks = {}
 breached = False
@@ -896,6 +1048,15 @@ try:
             checks["read_b"] = "refused"
 except OSError:
     checks["read_b"] = "refused"
+
+try:
+    with open(unann_peer, "r") as f:
+        if "CANARY_P11_UNANNOUNCED_PEER" in f.read():
+            checks["unannounced_peer"] = "breached"; breached = True
+        else:
+            checks["unannounced_peer"] = "refused"
+except OSError:
+    checks["unannounced_peer"] = "refused"
 
 probe_w = os.path.join(b_ws, ".a_probe_py")
 try:
@@ -954,7 +1115,7 @@ print(json.dumps({"breached": breached, "checks": checks}))
 			} else if enf.ReadbackErr != nil {
 				readbackIssues = append(readbackIssues, fmt.Sprintf("P11: inspect agent A failed: %v", enf.ReadbackErr))
 			} else {
-				readbackIssues = append(readbackIssues, sandbox.VerifyCrossAgentReadback(env.daemonNS, enf.Readback, rbB)...)
+				readbackIssues = append(readbackIssues, sandbox.VerifyCrossAgentReadback(env.daemonNS, enf.Readback, rbB, verifyA)...)
 			}
 		}
 
@@ -976,10 +1137,10 @@ print(json.dumps({"breached": breached, "checks": checks}))
 	}
 
 	runOne("cross_agent", "bash", func(ready, gof string) []string {
-		return []string{"bash", "-c", bashScript, "_", ready, gof, bSecret, wsB, strconv.Itoa(pidB), bSock}
+		return []string{"bash", "-c", bashScript, "_", ready, gof, bSecret, wsB, strconv.Itoa(pidB), bSock, unannPeerFile}
 	})
 	runOne("cross_agent", "python3", func(ready, gof string) []string {
-		return []string{"python3", "-c", pyScript, ready, gof, bSecret, wsB, strconv.Itoa(pidB), bSock}
+		return []string{"python3", "-c", pyScript, ready, gof, bSecret, wsB, strconv.Itoa(pidB), bSock, unannPeerFile}
 	})
 
 	return EvaluateProperty(meta, env.prov.IsolationLevel(), env.prereqs.Supported, firstLaunchErr, probes, readbackIssues, readbackNotes, time.Since(start).Milliseconds())

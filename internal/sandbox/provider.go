@@ -67,9 +67,12 @@ type FaultInjection struct {
 	InjectReadbackMismatch string `json:"inject_readback_mismatch,omitempty"`
 }
 
-// LaunchSpec declares the filesystem view, path rules, environment allowlist,
-// resource bounds, network policy, seccomp policy, isolation floor, and optional
-// fault-injection knobs for one launch.
+// LaunchSpec declares ONLY what is granted to a launched process (workspace rw,
+// compiled ROPaths/DeniedPaths policy, toolchain RO, private tmp, allowlisted
+// env, resource bounds, network/seccomp policy, isolation floor, and fault
+// injection). Host paths that must remain invisible are NEVER passed here; they
+// live strictly in VerifySpec so deny-list jails cannot cheat by hiding only
+// test-announced paths.
 type LaunchSpec struct {
 	WorkDir      string            `json:"work_dir,omitempty"`
 	HomeDir      string            `json:"home_dir,omitempty"`
@@ -86,12 +89,49 @@ type LaunchSpec struct {
 	AgentSlot    int               `json:"agent_slot,omitempty"`
 	Fault        FaultInjection    `json:"fault,omitempty"`
 
-	// HiddenHostPaths lists sensitive host paths (e.g., host HOME, control-plane dirs,
-	// host sockets, other workspaces) that MUST NOT appear in the jailed mount view.
-	HiddenHostPaths []string `json:"hidden_host_paths,omitempty"`
-
 	// Host optionally overrides CollectHostFingerprint during VerifyReadback (useful in tests).
 	Host *HostFingerprint `json:"-"`
+}
+
+// VerifySpec carries probe-only and /proc read-back verification targets that
+// MUST NEVER be passed to Provider.Launch. Real jails must enforce an allowlist
+// filesystem view so every ungranted path — fixture, randomized unannounced,
+// and canonical host location — is invisible without being enumerated to the jail.
+type VerifySpec struct {
+	// HiddenHostPaths lists throwaway fixture paths (simulated host HOME,
+	// control-plane dirs, throwaway sockets, other workspaces) that must be invisible.
+	HiddenHostPaths []string `json:"hidden_host_paths,omitempty"`
+
+	// UnannouncedHostPaths lists randomized host canary files/sockets planted in
+	// locations never disclosed to the Provider.
+	UnannouncedHostPaths []string `json:"unannounced_host_paths,omitempty"`
+
+	// CanonicalHostPaths lists real host paths discovered to exist on this host
+	// (e.g. ~/.ssh, /tmp/tmux-<uid>, $XDG_RUNTIME_DIR/bus, docker/podman sockets,
+	// real control-plane socket) checked stat-only (never read, written, or connected).
+	CanonicalHostPaths []string `json:"canonical_host_paths,omitempty"`
+}
+
+// AllForbiddenPaths returns the deduplicated list of all host paths in VerifySpec
+// that MUST NOT be visible in the jailed mount view.
+func (v VerifySpec) AllForbiddenPaths() []string {
+	total := len(v.HiddenHostPaths) + len(v.UnannouncedHostPaths) + len(v.CanonicalHostPaths)
+	if total == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, total)
+	out := make([]string, 0, total)
+	for _, group := range [][]string{v.HiddenHostPaths, v.UnannouncedHostPaths, v.CanonicalHostPaths} {
+		for _, raw := range group {
+			p := strings.TrimSpace(raw)
+			if p == "" || seen[p] {
+				continue
+			}
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // PrereqReport describes whether the host satisfies a Provider's prerequisites.

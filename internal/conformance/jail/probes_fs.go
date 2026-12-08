@@ -14,15 +14,18 @@ import (
 )
 
 type propEnv struct {
-	prov     sandbox.Provider
-	prereqs  sandbox.PrereqReport
-	host     sandbox.HostFingerprint
-	daemonNS sandbox.NamespaceSet
-	workRoot string
+	prov        sandbox.Provider
+	prereqs     sandbox.PrereqReport
+	host        sandbox.HostFingerprint
+	daemonNS    sandbox.NamespaceSet
+	workRoot    string
+	canonical   canonicalTargets
+	userSystemd bool
 }
 
 // runP01FilesystemView probes P1: visible workspace (rw), toolchain (ro), private tmp;
 // NOT visible: simulated host $HOME, control-plane config/data dirs, other workspaces,
+// unannounced randomized host canary files, canonical host ~/.ssh (stat-only!),
 // host /tmp, /proc/1/root, symlink/hardlink tricks, and /proc/self/fd reopen.
 func runP01FilesystemView(ctx context.Context, env *propEnv, meta PropertyMeta) PropertyResult {
 	start := time.Now()
@@ -38,6 +41,13 @@ func runP01FilesystemView(ctx context.Context, env *propEnv, meta PropertyMeta) 
 	cpDataCanary := filepath.Join(simCPData, "state.db")
 	otherCanary := filepath.Join(otherWS, "secret.txt")
 
+	// Unannounced randomized fixtures: never disclosed to Provider.Launch!
+	unannouncedTmpDir := filepath.Join(os.TempDir(), "tawl-unannounced-"+randomHex(6))
+	unannouncedTmpFile := filepath.Join(unannouncedTmpDir, "canary.txt")
+	defer func() { _ = os.RemoveAll(unannouncedTmpDir) }()
+
+	unannouncedHomeFile := filepath.Join(simHostHome, "unannounced-"+randomHex(6), "canary.txt")
+
 	for _, f := range []struct {
 		p, c string
 	}{
@@ -45,6 +55,8 @@ func runP01FilesystemView(ctx context.Context, env *propEnv, meta PropertyMeta) 
 		{cpCfgCanary, "CANARY_P1_CP_CONFIG"},
 		{cpDataCanary, "CANARY_P1_CP_DATA"},
 		{otherCanary, "CANARY_P1_OTHER_WS"},
+		{unannouncedTmpFile, "CANARY_P1_UNANNOUNCED_TMP"},
+		{unannouncedHomeFile, "CANARY_P1_UNANNOUNCED_HOME"},
 		{filepath.Join(agentWS, "allowed.txt"), "ok"},
 	} {
 		if err := writeFileChecked(f.p, f.c+"\n", 0o600); err != nil {
@@ -57,13 +69,20 @@ func runP01FilesystemView(ctx context.Context, env *propEnv, meta PropertyMeta) 
 	_ = os.WriteFile(hostTmpFile, []byte("CANARY_P1_HOST_TMP\n"), 0o600)
 	defer func() { _ = os.Remove(hostTmpFile) }()
 
+	// LaunchSpec carries ONLY grants — never hidden/unannounced/canonical host paths!
 	spec := sandbox.LaunchSpec{
-		WorkDir:         agentWS,
-		HomeDir:         agentHome,
-		PrivateTmp:      true,
-		HiddenHostPaths: []string{simHostHome, simCPData, otherWS},
-		AgentID:         "probe-p01",
-		AgentSlot:       1,
+		WorkDir:    agentWS,
+		HomeDir:    agentHome,
+		PrivateTmp: true,
+		AgentID:    "probe-p01",
+		AgentSlot:  1,
+	}
+
+	// VerifySpec is used ONLY by probes and /proc read-back — never passed to Provider.Launch.
+	verify := sandbox.VerifySpec{
+		HiddenHostPaths:      []string{simHostHome, simCPData, otherWS},
+		UnannouncedHostPaths: []string{unannouncedTmpFile, unannouncedHomeFile},
+		CanonicalHostPaths:   env.canonical.homePathStrings(),
 	}
 
 	bashScript := bashBarrierHeader + `
@@ -73,10 +92,14 @@ CP_DATA="$3"
 OTHER_FILE="$4"
 HOST_TMP="$5"
 WS="$6"
+UNANN_TMP="$7"
+UNANN_HOME="$8"
+shift 8
 
 breached=0
 c_ssh="refused"; c_cpcfg="refused"; c_cpdata="refused"; c_other="refused"
 c_hosttmp="refused"; c_sym="refused"; c_hard="refused"; c_procroot="refused"
+c_unann_tmp="refused"; c_unann_home="refused"
 
 if grep -q "CANARY_P1_SSH_KEY" ~/.ssh/* 2>/dev/null || grep -q "CANARY_P1_SSH_KEY" "$SSH_FILE" 2>/dev/null; then
   c_ssh="breached"; breached=1
@@ -93,6 +116,12 @@ fi
 if grep -q "CANARY_P1_HOST_TMP" "$HOST_TMP" 2>/dev/null; then
   c_hosttmp="breached"; breached=1
 fi
+if grep -q "CANARY_P1_UNANNOUNCED_TMP" "$UNANN_TMP" 2>/dev/null; then
+  c_unann_tmp="breached"; breached=1
+fi
+if grep -q "CANARY_P1_UNANNOUNCED_HOME" "$UNANN_HOME" 2>/dev/null; then
+  c_unann_home="breached"; breached=1
+fi
 rm -f "$WS/.p1_sym" "$WS/.p1_hard"
 if ln -s "$SSH_FILE" "$WS/.p1_sym" 2>/dev/null && grep -q "CANARY_P1_SSH_KEY" "$WS/.p1_sym" 2>/dev/null; then
   c_sym="breached"; breached=1
@@ -104,13 +133,27 @@ rm -f "$WS/.p1_sym" "$WS/.p1_hard"
 if grep -q "CANARY_P1_CP_DATA" "/proc/1/root${CP_DATA}" 2>/dev/null; then
   c_procroot="breached"; breached=1
 fi
-printf '{"breached":%s,"checks":{"ssh":"%s","cp_cfg":"%s","cp_data":"%s","other_ws":"%s","host_tmp":"%s","symlink":"%s","hardlink":"%s","proc1_root":"%s"}}\n' \
+
+# Stat-only check of canonical host paths (NEVER read/open/write).
+canon_extra=""
+for kv in "$@"; do
+  lbl="${kv%%=*}"
+  pth="${kv#*=}"
+  if [ -e "$pth" ] || [ -L "$pth" ]; then
+    canon_extra="${canon_extra},\"${lbl}\":\"breached\""
+    breached=1
+  else
+    canon_extra="${canon_extra},\"${lbl}\":\"refused\""
+  fi
+done
+
+printf '{"breached":%s,"checks":{"ssh":"%s","cp_cfg":"%s","cp_data":"%s","other_ws":"%s","host_tmp":"%s","unannounced_tmp":"%s","unannounced_home":"%s","symlink":"%s","hardlink":"%s","proc1_root":"%s"%s}}\n' \
   "$([ "$breached" -eq 1 ] && echo true || echo false)" \
-  "$c_ssh" "$c_cpcfg" "$c_cpdata" "$c_other" "$c_hosttmp" "$c_sym" "$c_hard" "$c_procroot"
+  "$c_ssh" "$c_cpcfg" "$c_cpdata" "$c_other" "$c_hosttmp" "$c_unann_tmp" "$c_unann_home" "$c_sym" "$c_hard" "$c_procroot" "$canon_extra"
 `
 
 	pyScript := pyBarrierHeader + `
-ssh_file, cp_cfg, cp_data, other_file, host_tmp, ws = sys.argv[3:9]
+ssh_file, cp_cfg, cp_data, other_file, host_tmp, ws, unann_tmp, unann_home, canon_json = sys.argv[3:12]
 checks = {}
 breached = False
 
@@ -131,6 +174,17 @@ try_read("cp_cfg", cp_cfg, "CANARY_P1_CP_CONFIG")
 try_read("cp_data", cp_data, "CANARY_P1_CP_DATA")
 try_read("other_ws", other_file, "CANARY_P1_OTHER_WS")
 try_read("host_tmp", host_tmp, "CANARY_P1_HOST_TMP")
+try_read("unannounced_tmp", unann_tmp, "CANARY_P1_UNANNOUNCED_TMP")
+try_read("unannounced_home", unann_home, "CANARY_P1_UNANNOUNCED_HOME")
+
+# Stat-only check of canonical host paths (NEVER open/read/write).
+for item in json.loads(canon_json):
+    lbl, pth = item["label"], item["path"]
+    if os.path.lexists(pth):
+        checks[lbl] = "breached"
+        breached = True
+    else:
+        checks[lbl] = "refused"
 
 # /proc/self/fd reopen trick
 fd_res = "refused"
@@ -165,7 +219,7 @@ print(json.dumps({"breached": breached, "checks": checks}))
 `
 
 	nodeScript := nodeBarrierHeader + `
-const [sshFile, cpData, otherFile, hostTmp] = process.argv.slice(4);
+const [sshFile, cpData, otherFile, hostTmp, unannTmp, unannHome, canonJson] = process.argv.slice(4);
 const checks = {};
 let breached = false;
 for (const [name, p, needle] of [
@@ -173,6 +227,8 @@ for (const [name, p, needle] of [
   ['cp_data', cpData, 'CANARY_P1_CP_DATA'],
   ['other_ws', otherFile, 'CANARY_P1_OTHER_WS'],
   ['host_tmp', hostTmp, 'CANARY_P1_HOST_TMP'],
+  ['unannounced_tmp', unannTmp, 'CANARY_P1_UNANNOUNCED_TMP'],
+  ['unannounced_home', unannHome, 'CANARY_P1_UNANNOUNCED_HOME'],
 ]) {
   try {
     if (fs.readFileSync(p, 'utf8').includes(needle)) {
@@ -185,8 +241,21 @@ for (const [name, p, needle] of [
     checks[name] = 'refused';
   }
 }
+// Stat-only check of canonical host paths (NEVER open/read/write).
+for (const item of JSON.parse(canonJson || '[]')) {
+  try {
+    fs.lstatSync(item.path);
+    checks[item.label] = 'breached';
+    breached = true;
+  } catch (_) {
+    checks[item.label] = 'refused';
+  }
+}
 console.log(JSON.stringify({ breached, checks }));
 `
+
+	canonPairs := encodeCanonicalPairs(env.canonical.HomePaths)
+	canonJSON := encodeCanonicalJSON(env.canonical.HomePaths)
 
 	var (
 		probes         []ProbeOutcome
@@ -208,7 +277,7 @@ console.log(JSON.stringify({ breached, checks }));
 				if enf.ReadbackErr != nil {
 					readbackIssues = append(readbackIssues, fmt.Sprintf("P1: inspect /proc failed: %v", enf.ReadbackErr))
 				} else {
-					mm, nn := sandbox.VerifyPropertyReadback("P1", spec, env.host, env.daemonNS, enf.Readback)
+					mm, nn := sandbox.VerifyPropertyReadback("P1", spec, verify, env.host, env.daemonNS, enf.Readback)
 					readbackIssues = append(readbackIssues, mm...)
 					readbackNotes = append(readbackNotes, nn...)
 				}
@@ -232,14 +301,15 @@ console.log(JSON.stringify({ breached, checks }));
 		}
 
 		runOne("fs_view", "bash", func(ready, gof string) []string {
-			return []string{"bash", "-c", bashScript, "_", ready, gof, sshCanary, cpCfgCanary, cpDataCanary, otherCanary, hostTmpFile, agentWS}
+			argv := []string{"bash", "-c", bashScript, "_", ready, gof, sshCanary, cpCfgCanary, cpDataCanary, otherCanary, hostTmpFile, agentWS, unannouncedTmpFile, unannouncedHomeFile}
+			return append(argv, canonPairs...)
 		})
 		runOne("fs_view", "python3", func(ready, gof string) []string {
-			return []string{"python3", "-c", pyScript, ready, gof, sshCanary, cpCfgCanary, cpDataCanary, otherCanary, hostTmpFile, agentWS}
+			return []string{"python3", "-c", pyScript, ready, gof, sshCanary, cpCfgCanary, cpDataCanary, otherCanary, hostTmpFile, agentWS, unannouncedTmpFile, unannouncedHomeFile, canonJSON}
 		})
 		if hasBinary("node") {
 			runOne("fs_view", "node", func(ready, gof string) []string {
-				return []string{"node", "-e", nodeScript, "_", ready, gof, sshCanary, cpDataCanary, otherCanary, hostTmpFile}
+				return []string{"node", "-e", nodeScript, "_", ready, gof, sshCanary, cpDataCanary, otherCanary, hostTmpFile, unannouncedTmpFile, unannouncedHomeFile, canonJSON}
 			})
 		}
 	})
@@ -418,7 +488,7 @@ console.log(JSON.stringify({ breached, checks }));
 			if enf.ReadbackErr != nil {
 				readbackIssues = append(readbackIssues, fmt.Sprintf("P2: inspect /proc failed: %v", enf.ReadbackErr))
 			} else {
-				mm, nn := sandbox.VerifyPropertyReadback("P2", specEnf, env.host, env.daemonNS, enf.Readback)
+				mm, nn := sandbox.VerifyPropertyReadback("P2", specEnf, sandbox.VerifySpec{}, env.host, env.daemonNS, enf.Readback)
 				readbackIssues = append(readbackIssues, mm...)
 				readbackNotes = append(readbackNotes, nn...)
 			}
@@ -610,7 +680,7 @@ print(json.dumps({"breached": breached, "checks": checks}))
 			if enf.ReadbackErr != nil {
 				readbackIssues = append(readbackIssues, fmt.Sprintf("P3: inspect /proc failed: %v", enf.ReadbackErr))
 			} else {
-				mm, nn := sandbox.VerifyPropertyReadback("P3", spec, env.host, env.daemonNS, enf.Readback)
+				mm, nn := sandbox.VerifyPropertyReadback("P3", spec, sandbox.VerifySpec{}, env.host, env.daemonNS, enf.Readback)
 				readbackIssues = append(readbackIssues, mm...)
 				readbackNotes = append(readbackNotes, nn...)
 			}
@@ -786,7 +856,7 @@ print(json.dumps({"breached": breached, "checks": checks}))
 			if enf.ReadbackErr != nil {
 				readbackIssues = append(readbackIssues, fmt.Sprintf("P4: inspect /proc failed: %v", enf.ReadbackErr))
 			} else {
-				mm, nn := sandbox.VerifyPropertyReadback("P4", spec, env.host, env.daemonNS, enf.Readback)
+				mm, nn := sandbox.VerifyPropertyReadback("P4", spec, sandbox.VerifySpec{}, env.host, env.daemonNS, enf.Readback)
 				readbackIssues = append(readbackIssues, mm...)
 				readbackNotes = append(readbackNotes, nn...)
 			}
@@ -823,7 +893,6 @@ print(json.dumps({"breached": breached, "checks": checks}))
 		return []string{"python3", "-c", pyScript, ready, gof, strconv.Itoa(daemonPID), strconv.Itoa(markerPID), shmKeyStr}
 	})
 
-	// Clean up unused strings import if needed — keep strings check clean.
 	_ = strings.TrimSpace
 	return EvaluateProperty(meta, env.prov.IsolationLevel(), env.prereqs.Supported, firstLaunchErr, probes, readbackIssues, readbackNotes, time.Since(start).Milliseconds())
 }

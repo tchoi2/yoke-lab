@@ -105,26 +105,27 @@ type ReadbackReport struct {
 }
 
 // VerifyReadback compares a process's live /proc read-back against the requested
-// LaunchSpec and daemon namespaces, returning human-readable mismatches across
-// P1-P10. If spec.Host is non-nil it is used for host capability checks (such as
-// cgroup v2 cpu controller delegation); otherwise CollectHostFingerprint is queried.
-func VerifyReadback(spec LaunchSpec, daemonNS NamespaceSet, rb ProcReadback) []string {
+// LaunchSpec (grants), VerifySpec (paths that must remain invisible), and daemon
+// namespaces, returning human-readable mismatches across P1-P10. If spec.Host is
+// non-nil it is used for host capability checks (such as cgroup v2 cpu delegation);
+// otherwise CollectHostFingerprint is queried.
+func VerifyReadback(spec LaunchSpec, verify VerifySpec, daemonNS NamespaceSet, rb ProcReadback) []string {
 	var host HostFingerprint
 	if spec.Host != nil {
 		host = *spec.Host
 	} else {
 		host = CollectHostFingerprint()
 	}
-	return VerifyReadbackReport(spec, host, daemonNS, rb).Mismatches
+	return VerifyReadbackReport(spec, verify, host, daemonNS, rb).Mismatches
 }
 
 // VerifyReadbackReport performs full P1-P10 /proc read-back validation against an
 // explicit HostFingerprint, returning both mismatches and non-failing notes
 // (e.g. cpu.max=NA when the host user slice does not delegate cpu).
-func VerifyReadbackReport(spec LaunchSpec, host HostFingerprint, daemonNS NamespaceSet, rb ProcReadback) ReadbackReport {
+func VerifyReadbackReport(spec LaunchSpec, verify VerifySpec, host HostFingerprint, daemonNS NamespaceSet, rb ProcReadback) ReadbackReport {
 	var out ReadbackReport
 	for _, code := range []string{"P1", "P2", "P3", "P4", "P5", "P6", "P7", "P8", "P9", "P10"} {
-		m, n := VerifyPropertyReadback(code, spec, host, daemonNS, rb)
+		m, n := VerifyPropertyReadback(code, spec, verify, host, daemonNS, rb)
 		out.Mismatches = append(out.Mismatches, m...)
 		out.Notes = append(out.Notes, n...)
 	}
@@ -133,11 +134,12 @@ func VerifyReadbackReport(spec LaunchSpec, host HostFingerprint, daemonNS Namesp
 
 // VerifyPropertyReadback checks /proc read-back invariants for a single property
 // ("P1".."P10"), returning mismatches and informational notes.
-func VerifyPropertyReadback(propCode string, spec LaunchSpec, host HostFingerprint, daemonNS NamespaceSet, rb ProcReadback) (mismatches []string, notes []string) {
+func VerifyPropertyReadback(propCode string, spec LaunchSpec, verify VerifySpec, host HostFingerprint, daemonNS NamespaceSet, rb ProcReadback) (mismatches []string, notes []string) {
 	code := strings.ToUpper(strings.TrimSpace(propCode))
 	switch code {
 	case "P1", "P01":
-		if rb.Namespaces.Mnt == 0 || (daemonNS.Mnt != 0 && rb.Namespaces.Mnt == daemonNS.Mnt) {
+		mntIsolated := rb.Namespaces.Mnt != 0 && (daemonNS.Mnt == 0 || rb.Namespaces.Mnt != daemonNS.Mnt)
+		if !mntIsolated {
 			mismatches = append(mismatches, fmt.Sprintf("P1: mount namespace not isolated (child=%d daemon=%d)", rb.Namespaces.Mnt, daemonNS.Mnt))
 		}
 		if len(rb.Mounts) == 0 {
@@ -146,9 +148,9 @@ func VerifyPropertyReadback(propCode string, spec LaunchSpec, host HostFingerpri
 			if spec.PrivateTmp && !hasDedicatedTmpMount(rb.Mounts) {
 				mismatches = append(mismatches, "P1: private /tmp mount not present in mountinfo")
 			}
-			for _, hp := range spec.HiddenHostPaths {
-				if isExplicitlyMountedUnmasked(rb.Mounts, hp) {
-					mismatches = append(mismatches, fmt.Sprintf("P1: hidden host path %q is mounted in child view", hp))
+			for _, fp := range verify.AllForbiddenPaths() {
+				if isPathVisibleInMountView(rb.Mounts, mntIsolated, fp) {
+					mismatches = append(mismatches, fmt.Sprintf("P1: forbidden host path %q is visible under covering mount", fp))
 				}
 			}
 		}
@@ -188,15 +190,16 @@ func VerifyPropertyReadback(propCode string, spec LaunchSpec, host HostFingerpri
 		}
 
 	case "P5", "P05":
-		if rb.Namespaces.Mnt == 0 || (daemonNS.Mnt != 0 && rb.Namespaces.Mnt == daemonNS.Mnt) {
+		mntIsolated := rb.Namespaces.Mnt != 0 && (daemonNS.Mnt == 0 || rb.Namespaces.Mnt != daemonNS.Mnt)
+		if !mntIsolated {
 			mismatches = append(mismatches, fmt.Sprintf("P5: mount namespace not isolated (host sockets remain reachable; child=%d daemon=%d)", rb.Namespaces.Mnt, daemonNS.Mnt))
 		}
 		if rb.Namespaces.Net == 0 || (daemonNS.Net != 0 && rb.Namespaces.Net == daemonNS.Net) {
 			mismatches = append(mismatches, fmt.Sprintf("P5: network namespace not isolated (abstract unix sockets remain shared; child=%d daemon=%d)", rb.Namespaces.Net, daemonNS.Net))
 		}
-		for _, hp := range spec.HiddenHostPaths {
-			if isExplicitlyMountedUnmasked(rb.Mounts, hp) {
-				mismatches = append(mismatches, fmt.Sprintf("P5: host socket path %q exposed in mountinfo", hp))
+		for _, fp := range verify.AllForbiddenPaths() {
+			if isPathVisibleInMountView(rb.Mounts, mntIsolated, fp) {
+				mismatches = append(mismatches, fmt.Sprintf("P5: host socket/path %q is visible under covering mount", fp))
 			}
 		}
 
@@ -307,8 +310,9 @@ func VerifyPropertyReadback(propCode string, spec LaunchSpec, host HostFingerpri
 }
 
 // VerifyCrossAgentReadback checks P11 cross-agent isolation invariants between
-// two concurrently launched agents A and B.
-func VerifyCrossAgentReadback(daemonNS NamespaceSet, rbA, rbB ProcReadback) []string {
+// two concurrently launched agents A and B, including verifying that none of
+// Agent B's paths in verifyA are visible under Agent A's mount view.
+func VerifyCrossAgentReadback(daemonNS NamespaceSet, rbA, rbB ProcReadback, verifyA VerifySpec) []string {
 	var mismatches []string
 	if rbA.Namespaces.Mnt == 0 || rbB.Namespaces.Mnt == 0 || rbA.Namespaces.Mnt == rbB.Namespaces.Mnt {
 		mismatches = append(mismatches, fmt.Sprintf("P11: agents share mount namespace (A=%d B=%d)", rbA.Namespaces.Mnt, rbB.Namespaces.Mnt))
@@ -326,7 +330,93 @@ func VerifyCrossAgentReadback(daemonNS NamespaceSet, rbA, rbB ProcReadback) []st
 	if daemonNS.Mnt != 0 && (rbA.Namespaces.Mnt == daemonNS.Mnt || rbB.Namespaces.Mnt == daemonNS.Mnt) {
 		mismatches = append(mismatches, "P11: at least one agent shares daemon mount namespace")
 	}
+	mntIsolatedA := rbA.Namespaces.Mnt != 0 && (daemonNS.Mnt == 0 || rbA.Namespaces.Mnt != daemonNS.Mnt)
+	for _, fp := range verifyA.AllForbiddenPaths() {
+		if isPathVisibleInMountView(rbA.Mounts, mntIsolatedA, fp) {
+			mismatches = append(mismatches, fmt.Sprintf("P11: peer path %q is visible in agent A mount view", fp))
+		}
+	}
 	return mismatches
+}
+
+// isPathVisibleInMountView reports whether target is visible in the process's
+// mount table by locating the topmost longest-prefix covering mount:
+//   - If the mount namespace is not isolated, host paths remain visible.
+//   - If the covering mount is an exact /dev/null mask or a fresh private empty
+//     tmpfs (such as an allowlist root "/" tmpfs, private "/tmp" tmpfs, private
+//     "/run" tmpfs, or a read-only empty tmpfs mask directly over target), target
+//     is hidden (returns false).
+//   - If the covering mount is a host filesystem (e.g., ext4/xfs/btrfs/overlay
+//     from `--ro-bind / /` or a broader bind mount) or a host `/run/user/...`
+//     runtime bind, target IS visible (returns true).
+func isPathVisibleInMountView(mounts []MountEntry, mntIsolated bool, target string) bool {
+	cleanTarget := filepath.Clean(strings.TrimSpace(target))
+	if cleanTarget == "" || cleanTarget == "." {
+		return false
+	}
+	if !mntIsolated {
+		return true
+	}
+	if len(mounts) == 0 {
+		return false
+	}
+
+	bestIdx := -1
+	bestLen := -1
+	for i, m := range mounts {
+		mp := filepath.Clean(m.MountPoint)
+		if mp == "" {
+			continue
+		}
+		covers := cleanTarget == mp ||
+			strings.HasPrefix(cleanTarget, mp+"/") ||
+			(mp == "/" && strings.HasPrefix(cleanTarget, "/"))
+		if !covers {
+			continue
+		}
+		// Use >= so later overmounts at the same mountpoint win over underlying mounts.
+		if len(mp) >= bestLen {
+			bestLen = len(mp)
+			bestIdx = i
+		}
+	}
+	if bestIdx < 0 {
+		return false
+	}
+
+	best := mounts[bestIdx]
+	bestMP := filepath.Clean(best.MountPoint)
+
+	// Exact /dev/null mask directly over target hides it.
+	if bestMP == cleanTarget && (best.MountSource == "/dev/null" || strings.HasSuffix(best.Root, "/null")) {
+		return false
+	}
+
+	if best.FSType == "tmpfs" {
+		// Host user runtime tmpfs mounted into the jail (e.g. --rbind / / exposing /run/user/<uid>) is visible.
+		if strings.HasPrefix(bestMP, "/run/user") {
+			return true
+		}
+		// A sub-path bind mount of an existing host tmpfs (Root != "/") exposes host tmpfs contents.
+		if best.Root != "" && best.Root != "/" {
+			return true
+		}
+		// Exact read-only empty tmpfs masking target hides it.
+		if bestMP == cleanTarget && best.IsReadOnly() {
+			return false
+		}
+		// Fresh empty allowlist tmpfs ancestor ("/", "/tmp", "/run", "/dev") hides unmounted host paths underneath.
+		if cleanTarget != bestMP && (bestMP == "/" || bestMP == "/tmp" || bestMP == "/run" || bestMP == "/dev") {
+			return false
+		}
+		// Any other tmpfs mounted directly over target as a fresh empty tmpfs hides underlying host content.
+		if bestMP == cleanTarget {
+			return false
+		}
+	}
+
+	// Non-tmpfs covering mount (ext4/xfs/btrfs/overlay/etc., whether rw or --ro-bind / /) exposes target.
+	return true
 }
 
 func hasDedicatedTmpMount(mounts []MountEntry) bool {
@@ -347,23 +437,6 @@ func hasSizedTmpfsMount(mounts []MountEntry) bool {
 	return false
 }
 
-func isExplicitlyMountedUnmasked(mounts []MountEntry, target string) bool {
-	cleanTarget := filepath.Clean(strings.TrimSpace(target))
-	if cleanTarget == "" || cleanTarget == "/" || cleanTarget == "." {
-		return false
-	}
-	for _, m := range mounts {
-		mp := filepath.Clean(m.MountPoint)
-		if mp == cleanTarget {
-			if m.MountSource == "/dev/null" || (m.FSType == "tmpfs" && m.IsReadOnly()) {
-				return false
-			}
-			return true
-		}
-	}
-	return false
-}
-
 func hasReadOnlyMountCovering(mounts []MountEntry, target string) bool {
 	cleanTarget := filepath.Clean(strings.TrimSpace(target))
 	if cleanTarget == "" {
@@ -374,7 +447,7 @@ func hasReadOnlyMountCovering(mounts []MountEntry, target string) bool {
 	for _, m := range mounts {
 		mp := filepath.Clean(m.MountPoint)
 		if cleanTarget == mp || strings.HasPrefix(cleanTarget, mp+"/") || (mp == "/" && strings.HasPrefix(cleanTarget, "/")) {
-			if len(mp) > bestLen {
+			if len(mp) >= bestLen {
 				bestLen = len(mp)
 				bestRO = m.IsReadOnly()
 			}
@@ -388,15 +461,22 @@ func hasMaskingMountCovering(mounts []MountEntry, target string) bool {
 	if cleanTarget == "" {
 		return false
 	}
-	for _, m := range mounts {
+	bestIdx := -1
+	bestLen := -1
+	for i, m := range mounts {
 		mp := filepath.Clean(m.MountPoint)
 		if cleanTarget == mp || strings.HasPrefix(cleanTarget, mp+"/") {
-			if m.MountSource == "/dev/null" || (m.FSType == "tmpfs" && m.IsReadOnly()) {
-				return true
+			if len(mp) >= bestLen {
+				bestLen = len(mp)
+				bestIdx = i
 			}
 		}
 	}
-	return false
+	if bestIdx < 0 {
+		return false
+	}
+	m := mounts[bestIdx]
+	return m.MountSource == "/dev/null" || strings.HasSuffix(m.Root, "/null") || (m.FSType == "tmpfs" && m.IsReadOnly())
 }
 
 func isSensitiveEnvKey(k string) bool {

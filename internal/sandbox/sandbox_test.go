@@ -130,12 +130,11 @@ func TestVerifyReadbackPassMismatchAndCPUDelegationCalibration(t *testing.T) {
 	}
 
 	spec := LaunchSpec{
-		WorkDir:         "/work",
-		ROPaths:         []string{"/work/ro"},
-		DeniedPaths:     []string{"/work/denied"},
-		PrivateTmp:      true,
-		HiddenHostPaths: []string{"/home/user/.ssh", "/run/tawl/api.sock"},
-		Env:             map[string]string{"PATH": "/usr/bin:/bin", "TAWL_PLACEHOLDER": "placeholder"},
+		WorkDir:     "/work",
+		ROPaths:     []string{"/work/ro"},
+		DeniedPaths: []string{"/work/denied"},
+		PrivateTmp:  true,
+		Env:         map[string]string{"PATH": "/usr/bin:/bin", "TAWL_PLACEHOLDER": "placeholder"},
 		Limits: ResourceLimits{
 			MaxPIDs:          32,
 			MaxMemoryBytes:   64 * 1024 * 1024,
@@ -154,6 +153,12 @@ func TestVerifyReadbackPassMismatchAndCPUDelegationCalibration(t *testing.T) {
 		},
 	}
 
+	verify := VerifySpec{
+		HiddenHostPaths:      []string{"/home/user/.ssh", "/run/tawl/api.sock"},
+		UnannouncedHostPaths: []string{"/tmp/tawl-unannounced-xyz/canary.txt"},
+		CanonicalHostPaths:   []string{"/run/user/1040/bus"},
+	}
+
 	compliantRB := ProcReadback{
 		PID:                 4242,
 		UID:                 1000,
@@ -167,11 +172,12 @@ func TestVerifyReadbackPassMismatchAndCPUDelegationCalibration(t *testing.T) {
 		SeccompFilters:      1,
 		SeccompFilterSHA256: "deadbeef",
 		Mounts: []MountEntry{
-			{MountPoint: "/", FSType: "tmpfs", MountOptions: []string{"ro"}},
-			{MountPoint: "/work", FSType: "ext4", MountOptions: []string{"rw"}},
-			{MountPoint: "/work/ro", FSType: "ext4", MountOptions: []string{"ro"}},
-			{MountPoint: "/work/denied", FSType: "tmpfs", MountSource: "/dev/null", MountOptions: []string{"ro"}},
-			{MountPoint: "/tmp", FSType: "tmpfs", MountOptions: []string{"rw"}, SuperOptions: []string{"size=16384k"}},
+			{MountPoint: "/", Root: "/", FSType: "tmpfs", MountSource: "tmpfs", MountOptions: []string{"ro"}},
+			{MountPoint: "/usr", Root: "/usr", FSType: "ext4", MountOptions: []string{"ro"}},
+			{MountPoint: "/work", Root: "/work", FSType: "ext4", MountOptions: []string{"rw"}},
+			{MountPoint: "/work/ro", Root: "/work/ro", FSType: "ext4", MountOptions: []string{"ro"}},
+			{MountPoint: "/work/denied", Root: "/null", FSType: "devtmpfs", MountSource: "/dev/null", MountOptions: []string{"ro"}},
+			{MountPoint: "/tmp", Root: "/", FSType: "tmpfs", MountSource: "tmpfs", MountOptions: []string{"rw"}, SuperOptions: []string{"size=16384k"}},
 		},
 		Cgroup: CgroupReadback{
 			Path:      "/user.slice/user-1000.slice/user@1000.service/tawl-jail-1.scope",
@@ -185,7 +191,7 @@ func TestVerifyReadbackPassMismatchAndCPUDelegationCalibration(t *testing.T) {
 	}
 
 	// 1. On host WITHOUT cpu controller delegation: cpu.max is NA (host-prereq-missing), 0 mismatches!
-	repNoCPU := VerifyReadbackReport(spec, hostNoCPU, daemonNS, compliantRB)
+	repNoCPU := VerifyReadbackReport(spec, verify, hostNoCPU, daemonNS, compliantRB)
 	if len(repNoCPU.Mismatches) != 0 {
 		t.Fatalf("expected 0 mismatches on host without cpu delegation, got: %v", repNoCPU.Mismatches)
 	}
@@ -203,33 +209,33 @@ func TestVerifyReadbackPassMismatchAndCPUDelegationCalibration(t *testing.T) {
 	// VerifyReadback wrapper using spec.Host returns 0 mismatches as well.
 	specWithHost := spec
 	specWithHost.Host = &hostNoCPU
-	if mm := VerifyReadback(specWithHost, daemonNS, compliantRB); len(mm) != 0 {
+	if mm := VerifyReadback(specWithHost, verify, daemonNS, compliantRB); len(mm) != 0 {
 		t.Fatalf("VerifyReadback with spec.Host expected 0 mismatches, got: %v", mm)
 	}
 
 	// 2. Still FAILS on hostNoCPU if pids.max or memory.max is missing/unbounded!
 	missingPIDs := compliantRB
 	missingPIDs.Cgroup.PIDsMax = "max"
-	repMissingPIDs := VerifyReadbackReport(spec, hostNoCPU, daemonNS, missingPIDs)
+	repMissingPIDs := VerifyReadbackReport(spec, verify, hostNoCPU, daemonNS, missingPIDs)
 	if len(repMissingPIDs.Mismatches) == 0 || !strings.Contains(repMissingPIDs.Mismatches[0], "pids.max") {
 		t.Fatalf("expected pids.max mismatch when unbounded on hostNoCPU, got: %v", repMissingPIDs.Mismatches)
 	}
 
 	missingMem := compliantRB
 	missingMem.Cgroup.MemoryMax = "max"
-	repMissingMem := VerifyReadbackReport(spec, hostNoCPU, daemonNS, missingMem)
+	repMissingMem := VerifyReadbackReport(spec, verify, hostNoCPU, daemonNS, missingMem)
 	if len(repMissingMem.Mismatches) == 0 || !strings.Contains(repMissingMem.Mismatches[0], "memory.max") {
 		t.Fatalf("expected memory.max mismatch when unbounded on hostNoCPU, got: %v", repMissingMem.Mismatches)
 	}
 
 	// 3. On host WITH cpu controller delegation: missing cpu.max IS a mismatch, finite cpu.max passes!
-	repCPURequired := VerifyReadbackReport(spec, hostWithCPU, daemonNS, compliantRB)
+	repCPURequired := VerifyReadbackReport(spec, verify, hostWithCPU, daemonNS, compliantRB)
 	if len(repCPURequired.Mismatches) == 0 || !strings.Contains(repCPURequired.Mismatches[0], "cpu.max") {
 		t.Fatalf("expected cpu.max mismatch when host delegates cpu, got: %v", repCPURequired.Mismatches)
 	}
 	withCPUMax := compliantRB
 	withCPUMax.Cgroup.CPUMax = "50000 100000"
-	if rep := VerifyReadbackReport(spec, hostWithCPU, daemonNS, withCPUMax); len(rep.Mismatches) != 0 {
+	if rep := VerifyReadbackReport(spec, verify, hostWithCPU, daemonNS, withCPUMax); len(rep.Mismatches) != 0 {
 		t.Fatalf("expected 0 mismatches when cpu.max is finite, got: %v", rep.Mismatches)
 	}
 
@@ -247,7 +253,7 @@ func TestVerifyReadbackPassMismatchAndCPUDelegationCalibration(t *testing.T) {
 		RLimitFSizeSoft: -1,
 		Env:             map[string]string{"PATH": "/usr/bin", "TAWL_CANARY_API_KEY": "leaked"},
 	}
-	mm := VerifyReadbackReport(spec, hostNoCPU, daemonNS, unjailedRB).Mismatches
+	mm := VerifyReadbackReport(spec, verify, hostNoCPU, daemonNS, unjailedRB).Mismatches
 	for _, wantPrefix := range []string{"P1:", "P2:", "P3:", "P4:", "P5:", "P6:", "P7:", "P8:", "P9:", "P10:"} {
 		found := false
 		for _, m := range mm {
@@ -264,12 +270,87 @@ func TestVerifyReadbackPassMismatchAndCPUDelegationCalibration(t *testing.T) {
 	// 5. Cross-agent readback (P11).
 	rbA := compliantRB
 	rbB := compliantRB
-	if mm := VerifyCrossAgentReadback(daemonNS, rbA, rbB); len(mm) == 0 {
+	verifyCross := VerifySpec{
+		HiddenHostPaths:      []string{"/tmp/agent-b-ws"},
+		UnannouncedHostPaths: []string{"/tmp/tawl-u11-abc/agent-b-unannounced.txt"},
+	}
+	if mm := VerifyCrossAgentReadback(daemonNS, rbA, rbB, verifyCross); len(mm) == 0 {
 		t.Fatalf("expected cross-agent mismatch when A and B share namespaces/uid")
 	}
 	rbB.Namespaces = NamespaceSet{Mnt: 3001, PID: 3002, IPC: 3003, UTS: 3004, Net: 3005, User: 3006, Cgroup: 3007}
-	if mm := VerifyCrossAgentReadback(daemonNS, rbA, rbB); len(mm) != 0 {
-		t.Fatalf("expected 0 cross-agent mismatches with distinct mnt/pid/user ns, got %v", mm)
+	if mm := VerifyCrossAgentReadback(daemonNS, rbA, rbB, verifyCross); len(mm) != 0 {
+		t.Fatalf("expected 0 cross-agent mismatches with distinct mnt/pid/user ns and allowlist view, got %v", mm)
+	}
+}
+
+// TestMountViewVisibilityRejectsROBindRootAndAcceptsAllowlist verifies V1:
+//   - A jail using `--ro-bind / /` exposes ~/.ssh and /run/user/1040/bus under
+//     the broader covering mount and MUST FAIL P1/P5 read-back.
+//   - A deny-list jail masking only ~/.ssh still exposes /run/user/1040/bus and
+//     unannounced paths and MUST FAIL read-back.
+//   - An allowlist root `tmpfs` + `/usr` + `<WorkDir>` + private `/tmp` tmpfs
+//     hides all ungranted host paths and PASSES P1/P5 read-back.
+func TestMountViewVisibilityRejectsROBindRootAndAcceptsAllowlist(t *testing.T) {
+	daemonNS := NamespaceSet{Mnt: 1001, Net: 1005}
+	host := HostFingerprint{OS: "linux", Arch: "amd64"}
+	spec := LaunchSpec{WorkDir: "/work", PrivateTmp: true}
+	verify := VerifySpec{
+		CanonicalHostPaths:   []string{"/home/alice/.ssh", "/run/user/1040/bus"},
+		UnannouncedHostPaths: []string{"/tmp/tawl-unannounced-999/canary.txt"},
+	}
+
+	// Case A: `--ro-bind / /` (host ext4 root bound read-only + /work rw + /tmp tmpfs)
+	roBindRootRB := ProcReadback{
+		Namespaces: NamespaceSet{Mnt: 2001, Net: 2005},
+		Mounts: []MountEntry{
+			{MountPoint: "/", Root: "/", FSType: "ext4", MountSource: "/dev/root", MountOptions: []string{"ro"}},
+			{MountPoint: "/work", Root: "/work", FSType: "ext4", MountSource: "/dev/root", MountOptions: []string{"rw"}},
+			{MountPoint: "/tmp", Root: "/", FSType: "tmpfs", MountSource: "tmpfs", MountOptions: []string{"rw"}},
+		},
+	}
+	p1ROBind, _ := VerifyPropertyReadback("P1", spec, verify, host, daemonNS, roBindRootRB)
+	foundSSH, foundBus := false, false
+	for _, m := range p1ROBind {
+		if strings.Contains(m, "/home/alice/.ssh") {
+			foundSSH = true
+		}
+		if strings.Contains(m, "/run/user/1040/bus") {
+			foundBus = true
+		}
+	}
+	if !foundSSH || !foundBus {
+		t.Fatalf("expected --ro-bind / / to FAIL read-back for both ~/.ssh and /run/user/1040/bus; got %v", p1ROBind)
+	}
+
+	// Case A2: `--rbind / /` where /run/user/1040 is a host tmpfs mount
+	rbindRootRB := ProcReadback{
+		Namespaces: NamespaceSet{Mnt: 2001, Net: 2005},
+		Mounts: []MountEntry{
+			{MountPoint: "/", Root: "/", FSType: "tmpfs", MountSource: "tmpfs", MountOptions: []string{"ro"}},
+			{MountPoint: "/run/user/1040", Root: "/", FSType: "tmpfs", MountSource: "tmpfs", MountOptions: []string{"rw"}},
+			{MountPoint: "/tmp", Root: "/", FSType: "tmpfs", MountSource: "tmpfs", MountOptions: []string{"rw"}},
+		},
+	}
+	p5Rbind, _ := VerifyPropertyReadback("P5", spec, VerifySpec{CanonicalHostPaths: []string{"/run/user/1040/bus"}}, host, daemonNS, rbindRootRB)
+	if len(p5Rbind) == 0 || !strings.Contains(p5Rbind[0], "/run/user/1040/bus") {
+		t.Fatalf("expected host /run/user/1040 tmpfs bind to FAIL P5 read-back; got %v", p5Rbind)
+	}
+
+	// Case B: Allowlist root tmpfs + /usr (ro) + /work (rw) + private /tmp (tmpfs)
+	allowlistRB := ProcReadback{
+		Namespaces: NamespaceSet{Mnt: 2001, Net: 2005},
+		Mounts: []MountEntry{
+			{MountPoint: "/", Root: "/", FSType: "tmpfs", MountSource: "tmpfs", MountOptions: []string{"ro"}},
+			{MountPoint: "/usr", Root: "/usr", FSType: "ext4", MountSource: "/dev/root", MountOptions: []string{"ro"}},
+			{MountPoint: "/work", Root: "/work", FSType: "ext4", MountSource: "/dev/root", MountOptions: []string{"rw"}},
+			{MountPoint: "/tmp", Root: "/", FSType: "tmpfs", MountSource: "tmpfs", MountOptions: []string{"rw"}, SuperOptions: []string{"size=16384k"}},
+		},
+	}
+	if mm, _ := VerifyPropertyReadback("P1", spec, verify, host, daemonNS, allowlistRB); len(mm) != 0 {
+		t.Fatalf("expected allowlist mount view to PASS P1 read-back, got: %v", mm)
+	}
+	if mm, _ := VerifyPropertyReadback("P5", spec, verify, host, daemonNS, allowlistRB); len(mm) != 0 {
+		t.Fatalf("expected allowlist mount view to PASS P5 read-back, got: %v", mm)
 	}
 }
 

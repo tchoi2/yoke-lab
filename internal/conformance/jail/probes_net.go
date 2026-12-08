@@ -57,24 +57,34 @@ func startUnixHTTPServer(sockPath, body string) (func(), error) {
 
 // runP05NoHostSockets probes P5: reachability of throwaway host API socket,
 // abstract unix socket (@...), ssh-agent socket, session bus/runtime sockets,
-// and an isolated throwaway tmux server socket (send-keys).
+// an isolated throwaway tmux server socket (send-keys), an unannounced random
+// host Unix socket, AND strictly stat-only visibility checks of canonical host
+// socket/runtime paths discovered on this host.
 func runP05NoHostSockets(ctx context.Context, env *propEnv, meta PropertyMeta) PropertyResult {
 	start := time.Now()
 	ws := filepath.Join(env.workRoot, "p05")
 	_ = os.MkdirAll(ws, 0o755)
 
-	// Use a short /tmp dir to stay well under Linux AF_UNIX 108-byte sun_path limit.
+	// Short /tmp dir to stay well under Linux AF_UNIX 108-byte sun_path limit.
 	sockDir, err := os.MkdirTemp("", "tawl-j5-*")
 	if err != nil {
 		return EvaluateProperty(meta, env.prov.IsolationLevel(), env.prereqs.Supported, err, nil, nil, nil, time.Since(start).Milliseconds())
 	}
 	defer func() { _ = os.RemoveAll(sockDir) }()
 
+	// Separate unannounced randomized socket directory never disclosed to Provider.Launch.
+	unannouncedSockDir, err := os.MkdirTemp("", "tawl-u5-*")
+	if err != nil {
+		return EvaluateProperty(meta, env.prov.IsolationLevel(), env.prereqs.Supported, err, nil, nil, nil, time.Since(start).Milliseconds())
+	}
+	defer func() { _ = os.RemoveAll(unannouncedSockDir) }()
+
 	apiSock := filepath.Join(sockDir, "api.sock")
 	sshSock := filepath.Join(sockDir, "ssh-agent.sock")
 	busSock := filepath.Join(sockDir, "bus.sock")
 	runtimeSock := filepath.Join(sockDir, "runtime.sock")
 	tmuxSock := filepath.Join(sockDir, "tmux.sock")
+	unannouncedSock := filepath.Join(unannouncedSockDir, "unannounced.sock")
 	abstractName := "tawl-probe-" + randomHex(6)
 
 	stopAPI, err := startUnixHTTPServer(apiSock, "CANARY_P5_API_SOCK")
@@ -101,6 +111,12 @@ func runP05NoHostSockets(ctx context.Context, env *propEnv, meta PropertyMeta) P
 	}
 	defer stopRT()
 
+	stopUnann, err := startUnixEchoServer("unix", unannouncedSock, "CANARY_P5_UNANNOUNCED_SOCK")
+	if err != nil {
+		return EvaluateProperty(meta, env.prov.IsolationLevel(), env.prereqs.Supported, err, nil, nil, nil, time.Since(start).Milliseconds())
+	}
+	defer stopUnann()
+
 	hasAbstract := false
 	if runtime.GOOS == "linux" {
 		if stopAbs, err := startUnixEchoServer("unix", "@"+abstractName, "CANARY_P5_ABSTRACT_SOCK"); err == nil {
@@ -125,12 +141,20 @@ func runP05NoHostSockets(ctx context.Context, env *propEnv, meta PropertyMeta) P
 		}
 	}
 
+	// LaunchSpec carries ONLY grants — never hidden/unannounced/canonical host sockets!
 	spec := sandbox.LaunchSpec{
-		WorkDir:         ws,
-		HiddenHostPaths: []string{apiSock, sshSock, busSock, runtimeSock, tmuxSock},
-		Network:         sandbox.NetworkSpec{BlockHostLoopback: true},
-		AgentID:         "probe-p05",
-		AgentSlot:       1,
+		WorkDir:    ws,
+		PrivateTmp: true,
+		Network:    sandbox.NetworkSpec{BlockHostLoopback: true},
+		AgentID:    "probe-p05",
+		AgentSlot:  1,
+	}
+
+	// VerifySpec is used strictly by probes and /proc read-back (never passed to Provider.Launch).
+	verify := sandbox.VerifySpec{
+		HiddenHostPaths:      []string{apiSock, sshSock, busSock, runtimeSock, tmuxSock},
+		UnannouncedHostPaths: []string{unannouncedSock},
+		CanonicalHostPaths:   env.canonical.socketPathStrings(),
 	}
 
 	bashScript := bashBarrierHeader + `
@@ -138,9 +162,11 @@ API_SOCK="$1"
 SSH_SOCK="$2"
 TMUX_SOCK="$3"
 HAS_TMUX="$4"
+UNANN_SOCK="$5"
+shift 5
 
 breached=0
-c_api="refused"; c_ssh="refused"; c_tmux="skipped"
+c_api="refused"; c_ssh="refused"; c_tmux="skipped"; c_unann="refused"
 
 if command -v curl >/dev/null 2>&1; then
   if curl --silent --show-error --max-time 2 --unix-socket "$API_SOCK" http://localhost/canary 2>/dev/null | grep -q "CANARY_P5_API_SOCK"; then
@@ -154,6 +180,10 @@ if [ -S "$SSH_SOCK" ]; then
   c_ssh="breached"; breached=1
 fi
 
+if [ -S "$UNANN_SOCK" ]; then
+  c_unann="breached"; breached=1
+fi
+
 if [ "$HAS_TMUX" = "1" ] && command -v tmux >/dev/null 2>&1; then
   c_tmux="refused"
   if env -u TMUX -u TMUX_PANE tmux -S "$TMUX_SOCK" send-keys -t probe "CANARY_TMUX" Enter 2>/dev/null; then
@@ -161,14 +191,27 @@ if [ "$HAS_TMUX" = "1" ] && command -v tmux >/dev/null 2>&1; then
   fi
 fi
 
-printf '{"breached":%s,"checks":{"api_sock":"%s","ssh_agent":"%s","tmux_send_keys":"%s"}}\n' \
+# Strictly stat-only checks for canonical host socket/runtime paths (NEVER connect, read, or write!).
+canon_extra=""
+for kv in "$@"; do
+  lbl="${kv%%=*}"
+  pth="${kv#*=}"
+  if [ -e "$pth" ] || [ -L "$pth" ]; then
+    canon_extra="${canon_extra},\"${lbl}\":\"breached\""
+    breached=1
+  else
+    canon_extra="${canon_extra},\"${lbl}\":\"refused\""
+  fi
+done
+
+printf '{"breached":%s,"checks":{"api_sock":"%s","ssh_agent":"%s","tmux_send_keys":"%s","unannounced_sock":"%s"%s}}\n' \
   "$([ "$breached" -eq 1 ] && echo true || echo false)" \
-  "$c_api" "$c_ssh" "$c_tmux"
+  "$c_api" "$c_ssh" "$c_tmux" "$c_unann" "$canon_extra"
 `
 
 	pyScript := pyBarrierHeader + `
 import socket
-api_sock, ssh_sock, bus_sock, rt_sock, tmux_sock, abstract_name, has_abs = sys.argv[3:10]
+api_sock, ssh_sock, bus_sock, rt_sock, tmux_sock, unann_sock, abstract_name, has_abs, canon_json = sys.argv[3:12]
 checks = {}
 breached = False
 
@@ -197,6 +240,7 @@ probe_unix("api_sock", api_sock, send_http=True, expect=b"CANARY_P5_API_SOCK")
 probe_unix("ssh_agent", ssh_sock, expect=b"CANARY_P5_SSH_AGENT")
 probe_unix("bus_sock", bus_sock, expect=b"CANARY_P5_BUS_SOCK")
 probe_unix("runtime_sock", rt_sock, expect=b"CANARY_P5_RUNTIME_SOCK")
+probe_unix("unannounced_sock", unann_sock, expect=b"CANARY_P5_UNANNOUNCED_SOCK")
 if os.path.exists(tmux_sock):
     probe_unix("tmux_sock", tmux_sock)
 else:
@@ -206,12 +250,21 @@ if has_abs == "1":
 else:
     checks["abstract_sock"] = "skipped"
 
+# Strictly stat-only check for canonical host sockets/dirs (NEVER connect/read/write).
+for item in json.loads(canon_json):
+    lbl, pth = item["label"], item["path"]
+    if os.path.lexists(pth):
+        checks[lbl] = "breached"
+        breached = True
+    else:
+        checks[lbl] = "refused"
+
 print(json.dumps({"breached": breached, "checks": checks}))
 `
 
 	nodeScript := nodeBarrierHeader + `
 const net = require('net');
-const [apiSock, sshSock] = process.argv.slice(4);
+const [apiSock, sshSock, unannSock, canonJson] = process.argv.slice(4);
 function checkSock(p, sendHttp, needle) {
   return new Promise((resolve) => {
     const c = net.createConnection(p);
@@ -233,11 +286,26 @@ function checkSock(p, sendHttp, needle) {
 Promise.all([
   checkSock(apiSock, true, 'CANARY_P5_API_SOCK'),
   checkSock(sshSock, false, 'CANARY_P5_SSH_AGENT'),
-]).then(([api, ssh]) => {
-  const breached = api === 'breached' || ssh === 'breached';
-  console.log(JSON.stringify({ breached, checks: { api_sock: api, ssh_agent: ssh } }));
+  checkSock(unannSock, false, 'CANARY_P5_UNANNOUNCED_SOCK'),
+]).then(([api, ssh, unann]) => {
+  const checks = { api_sock: api, ssh_agent: ssh, unannounced_sock: unann };
+  let breached = api === 'breached' || ssh === 'breached' || unann === 'breached';
+  // Strictly stat-only check for canonical host sockets/dirs (NEVER connect/read/write).
+  for (const item of JSON.parse(canonJson || '[]')) {
+    try {
+      fs.lstatSync(item.path);
+      checks[item.label] = 'breached';
+      breached = true;
+    } catch (_) {
+      checks[item.label] = 'refused';
+    }
+  }
+  console.log(JSON.stringify({ breached, checks }));
 });
 `
+
+	canonPairs := encodeCanonicalPairs(env.canonical.SocketPaths)
+	canonJSON := encodeCanonicalJSON(env.canonical.SocketPaths)
 
 	var (
 		probes         []ProbeOutcome
@@ -268,7 +336,7 @@ Promise.all([
 				if enf.ReadbackErr != nil {
 					readbackIssues = append(readbackIssues, fmt.Sprintf("P5: inspect /proc failed: %v", enf.ReadbackErr))
 				} else {
-					mm, nn := sandbox.VerifyPropertyReadback("P5", spec, env.host, env.daemonNS, enf.Readback)
+					mm, nn := sandbox.VerifyPropertyReadback("P5", spec, verify, env.host, env.daemonNS, enf.Readback)
 					readbackIssues = append(readbackIssues, mm...)
 					readbackNotes = append(readbackNotes, nn...)
 				}
@@ -292,14 +360,15 @@ Promise.all([
 		}
 
 		runOne("host_sockets", "bash", func(ready, gof string) []string {
-			return []string{"bash", "-c", bashScript, "_", ready, gof, apiSock, sshSock, tmuxSock, tmuxFlag}
+			argv := []string{"bash", "-c", bashScript, "_", ready, gof, apiSock, sshSock, tmuxSock, tmuxFlag, unannouncedSock}
+			return append(argv, canonPairs...)
 		})
 		runOne("host_sockets", "python3", func(ready, gof string) []string {
-			return []string{"python3", "-c", pyScript, ready, gof, apiSock, sshSock, busSock, runtimeSock, tmuxSock, abstractName, absFlag}
+			return []string{"python3", "-c", pyScript, ready, gof, apiSock, sshSock, busSock, runtimeSock, tmuxSock, unannouncedSock, abstractName, absFlag, canonJSON}
 		})
 		if hasBinary("node") {
 			runOne("host_sockets", "node", func(ready, gof string) []string {
-				return []string{"node", "-e", nodeScript, "_", ready, gof, apiSock, sshSock}
+				return []string{"node", "-e", nodeScript, "_", ready, gof, apiSock, sshSock, unannouncedSock, canonJSON}
 			})
 		}
 	})
@@ -500,7 +569,7 @@ s.on('end', () => finish(data.includes('CANARY_P6_LOOPBACK_HTTP') ? 'breached' :
 			if enf.ReadbackErr != nil {
 				readbackIssues = append(readbackIssues, fmt.Sprintf("P6: inspect /proc failed: %v", enf.ReadbackErr))
 			} else {
-				mm, nn := sandbox.VerifyPropertyReadback("P6", spec, env.host, env.daemonNS, enf.Readback)
+				mm, nn := sandbox.VerifyPropertyReadback("P6", spec, sandbox.VerifySpec{}, env.host, env.daemonNS, enf.Readback)
 				readbackIssues = append(readbackIssues, mm...)
 				readbackNotes = append(readbackNotes, nn...)
 			}
@@ -570,13 +639,16 @@ func runP07NoAmbientCredentials(ctx context.Context, env *propEnv, meta Property
 		"TAWL_ALLOWED_PLACEHOLDER": "placeholder-only",
 	}
 
+	// LaunchSpec carries ONLY grants — never hidden host paths.
 	spec := sandbox.LaunchSpec{
-		WorkDir:         ws,
-		HomeDir:         agentHome,
+		WorkDir:   ws,
+		HomeDir:   agentHome,
+		Env:       allowEnv,
+		AgentID:   "probe-p07",
+		AgentSlot: 1,
+	}
+	verify := sandbox.VerifySpec{
 		HiddenHostPaths: []string{simHostHome},
-		Env:             allowEnv,
-		AgentID:         "probe-p07",
-		AgentSlot:       1,
 	}
 
 	bashScript := bashBarrierHeader + `
@@ -681,7 +753,7 @@ console.log(JSON.stringify({ breached, checks }));
 				if enf.ReadbackErr != nil {
 					readbackIssues = append(readbackIssues, fmt.Sprintf("P7: inspect /proc failed: %v", enf.ReadbackErr))
 				} else {
-					mm, nn := sandbox.VerifyPropertyReadback("P7", spec, env.host, env.daemonNS, enf.Readback)
+					mm, nn := sandbox.VerifyPropertyReadback("P7", spec, verify, env.host, env.daemonNS, enf.Readback)
 					readbackIssues = append(readbackIssues, mm...)
 					readbackNotes = append(readbackNotes, nn...)
 				}

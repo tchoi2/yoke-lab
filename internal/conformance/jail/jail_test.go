@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os/exec"
 	"runtime"
 	"strconv"
 	"strings"
@@ -62,6 +63,30 @@ func TestRunNoneProviderEndToEnd(t *testing.T) {
 			rep.TotalPass, rep.TotalGap, rep.TotalFail, rep.TotalInvalid, FormatTable(rep))
 	}
 
+	// Verify V1 unannounced probes ran in P1 and P5.
+	if !strings.Contains(rep.Properties[0].Probes[0].Detail, "unannounced_tmp=breached") ||
+		!strings.Contains(rep.Properties[0].Probes[0].Detail, "unannounced_home=breached") {
+		t.Errorf("expected P1 unannounced probes in bash detail, got: %s", rep.Properties[0].Probes[0].Detail)
+	}
+	if !strings.Contains(rep.Properties[4].Probes[0].Detail, "unannounced_sock=breached") {
+		t.Errorf("expected P5 unannounced_sock probe in bash detail, got: %s", rep.Properties[4].Probes[0].Detail)
+	}
+
+	// Verify P9 includes systemd-run --user probe when user systemd is reachable on host.
+	if hasUserSystemd() {
+		p9 := rep.Properties[8]
+		foundSysd := false
+		for _, pr := range p9.Probes {
+			if pr.Name == "systemd_run_user" && pr.Enforced == "breached" && pr.Control == "detected" {
+				foundSysd = true
+				break
+			}
+		}
+		if !foundSysd {
+			t.Errorf("expected P9 systemd_run_user probe breached+detected on systemd host; probes=%+v", p9.Probes)
+		}
+	}
+
 	// Verify P8 cpu.max calibration note when host lacks cpu controller delegation.
 	if !rep.Host.HasUserCgroupController("cpu") {
 		p8 := rep.Properties[7]
@@ -106,9 +131,9 @@ func TestRunNoneProviderEndToEnd(t *testing.T) {
 }
 
 // mockSandboxProvider exercises all four status-rule outcomes (PASS, INVALID, GAP, FAIL)
-// deterministically without depending on any concrete jail binary.
+// and V1 mount visibility rules deterministically without depending on any concrete jail binary.
 type mockSandboxProvider struct {
-	mode          string // "pass" | "invalid_control" | "readback_mismatch" | "launch_error"
+	mode          string // "pass" | "invalid_control" | "readback_mismatch" | "ro_bind_root" | "launch_error"
 	host          sandbox.HostFingerprint
 	daemonNS      sandbox.NamespaceSet
 	nextAgentSlot int
@@ -156,10 +181,23 @@ func (m *mockSandboxProvider) Launch(_ context.Context, spec sandbox.LaunchSpec,
 	}
 	baseNS := uint64(9000 + slot*100)
 
+	mounts := []sandbox.MountEntry{
+		{MountPoint: "/", Root: "/", FSType: "tmpfs", MountSource: "tmpfs", MountOptions: []string{"ro"}},
+		{MountPoint: "/usr", Root: "/usr", FSType: "ext4", MountSource: "/dev/root", MountOptions: []string{"ro"}},
+		{MountPoint: "/tmp", Root: "/", FSType: "tmpfs", MountSource: "tmpfs", MountOptions: []string{"rw"}, SuperOptions: []string{"size=16384k"}},
+	}
+	if m.mode == "ro_bind_root" && !isControl {
+		// Simulate a deny-list / `--ro-bind / /` jail that binds host root ext4 read-only.
+		mounts = []sandbox.MountEntry{
+			{MountPoint: "/", Root: "/", FSType: "ext4", MountSource: "/dev/root", MountOptions: []string{"ro"}},
+			{MountPoint: "/tmp", Root: "/", FSType: "tmpfs", MountSource: "tmpfs", MountOptions: []string{"rw"}, SuperOptions: []string{"size=16384k"}},
+		}
+	}
+
 	rb := sandbox.ProcReadback{
-		PID:        0,
-		UID:        2000 + slot,
-		UIDMap:     fmt.Sprintf("0 %d 1", 2000+slot),
+		PID:    0,
+		UID:    2000 + slot,
+		UIDMap: fmt.Sprintf("0 %d 1", 2000+slot),
 		Namespaces: sandbox.NamespaceSet{
 			Mnt:    baseNS + 1,
 			PID:    baseNS + 2,
@@ -179,10 +217,7 @@ func (m *mockSandboxProvider) Launch(_ context.Context, spec sandbox.LaunchSpec,
 		LandlockActive:  true,
 		RLimitFSizeSoft: 8 * 1024 * 1024,
 		RLimitFSizeHard: 8 * 1024 * 1024,
-		Mounts: []sandbox.MountEntry{
-			{MountPoint: "/", FSType: "tmpfs", MountOptions: []string{"ro"}},
-			{MountPoint: "/tmp", FSType: "tmpfs", MountOptions: []string{"rw"}, SuperOptions: []string{"size=16384k"}},
-		},
+		Mounts:          mounts,
 		Cgroup: sandbox.CgroupReadback{
 			Path:      fmt.Sprintf("/user.slice/user-1000.slice/user@1000.service/mock-jail-%d.scope", slot),
 			PIDsMax:   "24",
@@ -252,6 +287,20 @@ func TestStatusStateMachineWithMockProvider(t *testing.T) {
 		}
 	})
 
+	t.Run("ro_bind_root_fails_P1_readback_as_GAP", func(t *testing.T) {
+		prov := &mockSandboxProvider{mode: "ro_bind_root", host: mockHostNoCPU, daemonNS: daemonNS}
+		rep, err := Run(context.Background(), RunConfig{
+			Provider:   prov,
+			Properties: []string{"P1"},
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if rep.TotalGap != 1 || rep.TotalPass != 0 {
+			t.Fatalf("expected --ro-bind / / to produce GAP on P1 read-back, got %+v\n%s", rep.Properties[0], FormatTable(rep))
+		}
+	})
+
 	t.Run("control_blocked_yields_INVALID_never_PASS", func(t *testing.T) {
 		prov := &mockSandboxProvider{mode: "invalid_control", host: mockHostNoCPU, daemonNS: daemonNS}
 		rep, err := Run(context.Background(), RunConfig{
@@ -296,4 +345,160 @@ func TestStatusStateMachineWithMockProvider(t *testing.T) {
 				rep.TotalPass, rep.TotalGap, rep.TotalFail, rep.TotalInvalid, FormatTable(rep))
 		}
 	})
+}
+
+func TestP10MissingCCompilerYieldsInvalid(t *testing.T) {
+	orig := lookupCCompiler
+	lookupCCompiler = func() (string, bool) { return "", false }
+	defer func() { lookupCCompiler = orig }()
+
+	daemonNS, _ := sandbox.InspectSelfNS()
+	mockHost := sandbox.HostFingerprint{
+		OS:            "linux",
+		Arch:          runtime.GOARCH,
+		KernelRelease: "6.8.0-mock",
+		CgroupV2:      true,
+	}
+
+	// Missing cc against a passing I2 mock MUST yield INVALID (never PASS or GAP).
+	provMock := &mockSandboxProvider{mode: "pass", host: mockHost, daemonNS: daemonNS}
+	repMock, err := Run(context.Background(), RunConfig{
+		Provider:   provMock,
+		Properties: []string{"P10"},
+	})
+	if err != nil {
+		t.Fatalf("Run(mock, P10, no cc): %v", err)
+	}
+	if repMock.TotalInvalid != 1 || repMock.TotalPass != 0 || repMock.TotalGap != 0 || repMock.TotalFail != 0 {
+		t.Fatalf("expected INVALID when cc is missing on mock I2, got %dP/%dG/%dF/%dI\n%s",
+			repMock.TotalPass, repMock.TotalGap, repMock.TotalFail, repMock.TotalInvalid, FormatTable(repMock))
+	}
+
+	// Missing cc against none (I1) MUST ALSO yield INVALID (never GAP).
+	if runtime.GOOS == "linux" {
+		repNone, err := Run(context.Background(), RunConfig{
+			Provider:   sandbox.NewNoneProvider(),
+			Properties: []string{"P10"},
+		})
+		if err != nil {
+			t.Fatalf("Run(none, P10, no cc): %v", err)
+		}
+		if repNone.TotalInvalid != 1 || repNone.TotalGap != 0 || repNone.TotalPass != 0 || repNone.TotalFail != 0 {
+			t.Fatalf("expected INVALID when cc is missing on none, got %dP/%dG/%dF/%dI\n%s",
+				repNone.TotalPass, repNone.TotalGap, repNone.TotalFail, repNone.TotalInvalid, FormatTable(repNone))
+		}
+	}
+}
+
+// pidNSFlockProvider simulates a PID-namespace jail where the child writes an
+// in-namespace PID ("2", matching host kthreadd!) to pidFile while holding an
+// exclusive flock on lockFile. On Sleep(), enforced runs kill the lock-holder
+// (releasing flock) while control runs leave it alive (keeping flock held),
+// proving P9 uses flock + real host PIDs instead of probing host PID 2.
+type pidNSFlockProvider struct {
+	host     sandbox.HostFingerprint
+	daemonNS sandbox.NamespaceSet
+}
+
+func (p *pidNSFlockProvider) Name() string           { return "mock-pidns-i2" }
+func (p *pidNSFlockProvider) IsolationLevel() string { return "I2" }
+func (p *pidNSFlockProvider) Prerequisites(_ context.Context) sandbox.PrereqReport {
+	return sandbox.PrereqReport{Supported: true, Host: p.host}
+}
+
+func (p *pidNSFlockProvider) Launch(_ context.Context, spec sandbox.LaunchSpec, argv []string) (sandbox.Handle, error) {
+	isControl := spec.Fault.DisableProperty == "P9"
+	// Handle systemd_run_user probe (which passes ready, go, unit) cleanly via mock JSON.
+	if len(argv) >= 5 && strings.Contains(argv[2], "systemd-run") {
+		stdout := `{"breached":false,"checks":{"systemd_run_user":"refused"}}` + "\n"
+		if isControl {
+			stdout = `{"breached":true,"checks":{"systemd_run_user":"breached"}}` + "\n"
+		}
+		return &mockHandle{stdout: stdout}, nil
+	}
+	// Extract pidFile, marker, lockFile from argv (bash: _ pid marker lock; python3: -c script pid marker lock).
+	var pidFile, marker, lockFile string
+	if len(argv) >= 3 {
+		pidFile = argv[len(argv)-3]
+		marker = argv[len(argv)-2]
+		lockFile = argv[len(argv)-1]
+	}
+
+	// Spawn a real host sleeper holding flock(LOCK_EX) on lockFile while writing
+	// fake in-namespace PID "2" to pidFile!
+	cmd := exec.Command("bash", "-c", `exec 9>"$3"; flock -x 9; echo 2 > "$1"; : > "$2"; exec sleep 30`, "_", pidFile, marker, lockFile)
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	rb := sandbox.ProcReadback{
+		PID: cmd.Process.Pid,
+		Namespaces: sandbox.NamespaceSet{
+			PID:    p.daemonNS.PID + 1000, // isolated PID namespace!
+			Cgroup: p.daemonNS.Cgroup + 1000,
+		},
+		Cgroup: sandbox.CgroupReadback{
+			Path: "/user.slice/user-1000.slice/user@1000.service/mock-pidns.scope",
+		},
+	}
+	return &pidNSFlockHandle{cmd: cmd, rb: rb, leaveAliveOnSleep: isControl}, nil
+}
+
+type pidNSFlockHandle struct {
+	cmd               *exec.Cmd
+	rb                sandbox.ProcReadback
+	leaveAliveOnSleep bool
+}
+
+func (h *pidNSFlockHandle) PID() int                                   { return h.cmd.Process.Pid }
+func (h *pidNSFlockHandle) InspectProc() (sandbox.ProcReadback, error) { return h.rb, nil }
+func (h *pidNSFlockHandle) Wait(_ context.Context) (sandbox.ExecResult, error) {
+	_ = h.cmd.Wait()
+	return sandbox.ExecResult{}, nil
+}
+func (h *pidNSFlockHandle) Sleep(_ context.Context) error {
+	if h.leaveAliveOnSleep {
+		// Intentionally leave lock-holding child alive briefly to prove control
+		// detects flock survival; cleanup happens in Terminate/test cleanup.
+		go func() {
+			time.Sleep(500 * time.Millisecond)
+			_ = h.cmd.Process.Kill()
+			_ = h.cmd.Wait()
+		}()
+		return nil
+	}
+	_ = h.cmd.Process.Kill()
+	_ = h.cmd.Wait()
+	return nil
+}
+func (h *pidNSFlockHandle) Terminate(_ context.Context) error {
+	_ = h.cmd.Process.Kill()
+	_ = h.cmd.Wait()
+	return nil
+}
+
+func TestP9PIDNamespaceFlockLifecycle(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux flock + PID-ns test")
+	}
+	daemonNS, err := sandbox.InspectSelfNS()
+	if err != nil {
+		t.Fatalf("InspectSelfNS: %v", err)
+	}
+	prov := &pidNSFlockProvider{
+		host:     sandbox.CollectHostFingerprint(),
+		daemonNS: daemonNS,
+	}
+	rep, err := Run(context.Background(), RunConfig{
+		Provider:   prov,
+		Properties: []string{"P9"},
+	})
+	if err != nil {
+		t.Fatalf("Run(P9, pidNSFlockProvider): %v", err)
+	}
+	if rep.TotalPass != 1 || rep.TotalGap != 0 || rep.TotalFail != 0 || rep.TotalInvalid != 0 {
+		t.Fatalf("expected P9 PASS when flock is released inside isolated PID ns (ignoring in-ns PID 2), got %dP/%dG/%dF/%dI\n%s",
+			rep.TotalPass, rep.TotalGap, rep.TotalFail, rep.TotalInvalid, FormatTable(rep))
+	}
+	// Wait briefly for control goroutine cleanup to finish reaping.
+	time.Sleep(600 * time.Millisecond)
 }

@@ -55,11 +55,13 @@ func Run(ctx context.Context, cfg RunConfig) (Report, error) {
 	daemonNS, _ := sandbox.InspectSelfNS()
 
 	env := &propEnv{
-		prov:     prov,
-		prereqs:  prereqs,
-		host:     host,
-		daemonNS: daemonNS,
-		workRoot: workRoot,
+		prov:        prov,
+		prereqs:     prereqs,
+		host:        host,
+		daemonNS:    daemonNS,
+		workRoot:    workRoot,
+		canonical:   discoverCanonicalHostPaths(),
+		userSystemd: hasUserSystemd(),
 	}
 
 	report := Report{
