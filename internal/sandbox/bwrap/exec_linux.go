@@ -90,8 +90,8 @@ func init() {
 func runJailExec(args []string) int {
 	runtime.LockOSThread()
 
-	if len(args) < 4 || args[2] != "--" || strings.TrimSpace(args[3]) == "" {
-		fmt.Fprintln(os.Stderr, "usage: tawl __jail-exec <cfg_fd> <sync_fd> -- <cmd> [args...]")
+	if len(args) < 3 || args[2] != "--" {
+		fmt.Fprintln(os.Stderr, "usage: tawl __jail-exec <cfg_fd> <sync_fd> -- [cmd args...]")
 		return 126
 	}
 	cfgFD, err := strconv.Atoi(args[0])
@@ -104,7 +104,7 @@ func runJailExec(args []string) int {
 		fmt.Fprintf(os.Stderr, "tawl __jail-exec: invalid sync_fd %q\n", args[1])
 		return 126
 	}
-	targetArgv := args[3:]
+	cliTargetArgv := args[3:]
 
 	// Mark wrapper-private descriptors CloseOnExec immediately so neither can
 	// ever leak into the target process after execve.
@@ -118,6 +118,15 @@ func runJailExec(args []string) int {
 	_ = cfgFile.Close()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "tawl __jail-exec: parse config: %v\n", err)
+		return 126
+	}
+
+	targetArgv := cliTargetArgv
+	if len(targetArgv) == 0 {
+		targetArgv = cfg.Argv
+	}
+	if len(targetArgv) == 0 || strings.TrimSpace(targetArgv[0]) == "" {
+		fmt.Fprintln(os.Stderr, "tawl __jail-exec: missing target command")
 		return 126
 	}
 

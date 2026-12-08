@@ -157,6 +157,35 @@ func (p *Provider) launchPlatform(
 		extraFiles = append(extraFiles, bpfFD)
 	}
 
+	// Pass ALL bubblewrap options (mounts, --setenv, --seccomp) via a sealed
+	// NUL-separated memfd (`bwrap --args <fd>`) and target argv via sealed
+	// ExecConfig memfd (fd 4) so ZERO user strings, env values, or `$` / `${...}`
+	// tokens ever appear on `systemd-run`'s command line (preventing systemd
+	// >= 258 environment expansion from corrupting argv or leaking host env).
+	var bwrapArgsBuf bytes.Buffer
+	for _, a := range plan.BwrapOptionArgs {
+		if strings.ContainsRune(a, 0) {
+			sp.closeHost()
+			return nil, fmt.Errorf("bwrap option contains NUL byte")
+		}
+		bwrapArgsBuf.WriteString(a)
+		bwrapArgsBuf.WriteByte(0)
+	}
+	argsFDNum := 3 + len(extraFiles)
+	argsFD, err := createMemFD("tawl-bwrap-args", bwrapArgsBuf.Bytes())
+	if err != nil {
+		sp.closeHost()
+		return nil, err
+	}
+	defer func() { _ = argsFD.Close() }()
+	extraFiles = append(extraFiles, argsFD)
+
+	safeBwrapCmdArgs := []string{
+		"--args", strconv.Itoa(argsFDNum),
+		"--", plan.InJailExec, JailExecSubcommand,
+		strconv.Itoa(plan.CfgFD), strconv.Itoa(plan.SyncFD), "--",
+	}
+
 	var (
 		unitName string
 		cmdBin   string
@@ -167,10 +196,10 @@ func (p *Provider) launchPlatform(
 		prefix := buildSystemdScopePrefix(unitName, effectiveLimits, host, !disableP8)
 		cmdBin = prefix[0]
 		cmdArgs = append(prefix[1:], bwrapBin)
-		cmdArgs = append(cmdArgs, plan.BwrapArgs...)
+		cmdArgs = append(cmdArgs, safeBwrapCmdArgs...)
 	} else {
 		cmdBin = bwrapBin
-		cmdArgs = plan.BwrapArgs
+		cmdArgs = safeBwrapCmdArgs
 	}
 
 	cmd := exec.Command(cmdBin, cmdArgs...)
@@ -190,6 +219,7 @@ func (p *Provider) launchPlatform(
 	if bpfFD != nil {
 		_ = bpfFD.Close()
 	}
+	_ = argsFD.Close()
 
 	abortLaunch := func(childPID int, cgPath string) {
 		sp.closeHost()
@@ -275,6 +305,7 @@ func (p *Provider) launchNoMntNSFault(
 		NoNewPrivs:      false,
 		Chdir:           cleanAbsPath(spec.WorkDir),
 		RestoreAffinity: currentAffinityHex(),
+		Argv:            append([]string(nil), argv...),
 	}
 	cfgBytes, err := execCfg.Encode()
 	if err != nil {
@@ -297,7 +328,6 @@ func (p *Provider) launchNoMntNSFault(
 	unitName := newScopeUnitName()
 	prefix := buildSystemdScopePrefix(unitName, spec.Limits, host, true)
 	cmdArgs := append(prefix[1:], execPath, JailExecSubcommand, strconv.Itoa(DefaultCfgFD), strconv.Itoa(DefaultSyncFD), "--")
-	cmdArgs = append(cmdArgs, argv...)
 
 	cmd := exec.Command(prefix[0], cmdArgs...)
 	cmd.WaitDelay = 300 * time.Millisecond

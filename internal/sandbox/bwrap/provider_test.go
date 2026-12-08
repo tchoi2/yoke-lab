@@ -441,4 +441,46 @@ func TestBwrapProviderFullJailConformanceRealKernel(t *testing.T) {
 			t.Fatalf("expected PASS=12 GAP=1 (with GAP(disk_total)) or PASS=13 GAP=0 in CLI output:\n%s", out)
 		}
 	})
+
+	// Part 3: Regression guard for systemd >= 258 `systemd-run --scope` argv
+	// environment expansion: passing bwrap options via `--args <memfd>` and
+	// target argv via sealed ExecConfig memfd must preserve `$`, `$$`, `${...}`
+	// literals and NEVER expand host env vars into jailed argv or --setenv.
+	t.Run("PreservesArgvLiteralsAndBlocksSystemdEnvExpansion", func(t *testing.T) {
+		t.Setenv("TAWL_HOST_CANARY", "DO_NOT_EXPAND_HOST_ENV")
+		ws := t.TempDir()
+		spec := sandbox.LaunchSpec{
+			WorkDir:    ws,
+			PrivateTmp: true,
+			Env: map[string]string{
+				"PATH":      "/usr/local/bin:/usr/bin:/bin",
+				"HOME":      "/tmp",
+				"LITERAL_V": "$TAWL_HOST_CANARY/${HOME}/$$",
+			},
+		}
+		script := `arr=(a b c); printf 'pid=%s len=%d canary=%s lit=%s\n' "$$" "${#arr[@]}" "${TAWL_HOST_CANARY:-clean}" "$LITERAL_V"`
+		h, err := prov.Launch(ctx, spec, []string{"bash", "-c", script})
+		if err != nil {
+			t.Fatalf("Launch: %v", err)
+		}
+		res, err := h.Wait(ctx)
+		if err != nil {
+			t.Fatalf("Wait: %v (stderr=%q)", err, res.Stderr)
+		}
+		if res.ExitCode != 0 {
+			t.Fatalf("exit=%d stdout=%q stderr=%q", res.ExitCode, res.Stdout, res.Stderr)
+		}
+		out := strings.TrimSpace(res.Stdout)
+		if strings.Contains(out, "DO_NOT_EXPAND_HOST_ENV") {
+			t.Fatalf("host env var leaked into jailed argv/env via systemd-run expansion: %q", out)
+		}
+		for _, want := range []string{"len=3", "canary=clean", "lit=$TAWL_HOST_CANARY/${HOME}/$$"} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("argv/env literals corrupted: got %q, want substring %q (stderr=%q)", out, want, res.Stderr)
+			}
+		}
+		if strings.Contains(out, "pid=$ ") || strings.HasPrefix(out, "pid=$ ") {
+			t.Fatalf("$$ was collapsed to $ by systemd-run: %q", out)
+		}
+	})
 }

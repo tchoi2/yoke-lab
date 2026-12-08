@@ -186,6 +186,7 @@ func TestExecConfigRoundTrip(t *testing.T) {
 		NoNewPrivs:      true,
 		Chdir:           "/tmp/my work dir",
 		RestoreAffinity: "ffff",
+		Argv:            []string{"bash", "-c", "printf '%s %s\\n' \"$$\" \"${#arr[@]}\"", "_", ""},
 	}
 	raw, err := in.Encode()
 	if err != nil {
@@ -201,6 +202,7 @@ func TestExecConfigRoundTrip(t *testing.T) {
 		got.NoNewPrivs != in.NoNewPrivs ||
 		got.Chdir != in.Chdir ||
 		got.RestoreAffinity != in.RestoreAffinity ||
+		!slices.Equal(got.Argv, in.Argv) ||
 		len(got.LandlockRules) != len(in.LandlockRules) {
 		t.Fatalf("round-trip mismatch:\ngot:  %+v\nwant: %+v", got, in)
 	}

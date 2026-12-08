@@ -93,6 +93,8 @@ type BuildOptions struct {
 // filter produced by BuildPlan.
 type LaunchPlan struct {
 	BwrapArgs           []string
+	BwrapOptionArgs     []string // options-only slice for `bwrap --args <fd>` (NUL-separated sealed memfd)
+	InJailExec          string   // wrapper path inside the jail mount view
 	ExecConfig          ExecConfig
 	ExecConfigBytes     []byte
 	LandlockEnabled     bool
@@ -480,6 +482,8 @@ func buildPlan(spec sandbox.LaunchSpec, argv []string, opts BuildOptions, mut pl
 		bargs = append(bargs, "--seccomp", strconv.Itoa(seccompFD))
 	}
 
+	bwrapOptionArgs := append([]string(nil), bargs...)
+
 	bargs = append(bargs, "--", inJailExec, JailExecSubcommand, strconv.Itoa(cfgFD), strconv.Itoa(syncFD), "--")
 	bargs = append(bargs, argv...)
 
@@ -495,6 +499,7 @@ func buildPlan(spec sandbox.LaunchSpec, argv []string, opts BuildOptions, mut pl
 		NoNewPrivs:       !mut.Wrapper.SkipNoNewPrivs,
 		Chdir:            workDir,
 		RestoreAffinity:  currentAffinityHex(),
+		Argv:             append([]string(nil), argv...),
 	}
 	if enableLandlock {
 		execCfg.LandlockRules = llRules
@@ -508,6 +513,8 @@ func buildPlan(spec sandbox.LaunchSpec, argv []string, opts BuildOptions, mut pl
 
 	return LaunchPlan{
 		BwrapArgs:           bargs,
+		BwrapOptionArgs:     bwrapOptionArgs,
+		InJailExec:          inJailExec,
 		ExecConfig:          execCfg,
 		ExecConfigBytes:     cfgBytes,
 		LandlockEnabled:     enableLandlock,
