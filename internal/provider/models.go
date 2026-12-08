@@ -272,6 +272,20 @@ func SplitProviderModel(raw string) (provName string, wireModel string) {
 	}
 }
 
+func trimModelProviderPrefix(modelID, providerName string) (string, bool) {
+	if providerName == "" {
+		return "", false
+	}
+	prefix := providerName + "/"
+	if len(modelID) <= len(prefix) {
+		return "", false
+	}
+	if strings.EqualFold(modelID[:len(prefix)], prefix) {
+		return modelID[len(prefix):], true
+	}
+	return "", false
+}
+
 // ResolveModelID canonicalizes shorthand model names (e.g. "gpt-6.2-astra" -> "openai/gpt-6.2-astra", "o3" -> "openai/o3")
 // against the live catalog while preserving explicit custom provider/model IDs.
 func ResolveModelID(raw string, extra ...[]ModelSpec) string {
@@ -285,15 +299,30 @@ func ResolveModelID(raw string, extra ...[]ModelSpec) string {
 	case "sol", "gpt-sol-6.2":
 		return "openai/gpt-6.2-sol"
 	}
+	// Exact ID match first so explicit "<provider>/<model>" IDs (e.g. "anthropic/claude-sonnet-4-6")
+	// are not shadowed by a custom gateway's "<gateway>/anthropic/claude-sonnet-4-6" entry.
 	for _, list := range extra {
 		for _, m := range list {
-			if strings.EqualFold(m.ID, clean) || strings.EqualFold(strings.TrimPrefix(m.ID, m.Provider+"/"), clean) {
+			if strings.EqualFold(m.ID, clean) {
 				return m.ID
 			}
 		}
 	}
 	for _, m := range BuiltinModels {
-		if strings.EqualFold(m.ID, clean) || strings.EqualFold(strings.TrimPrefix(m.ID, m.Provider+"/"), clean) {
+		if strings.EqualFold(m.ID, clean) {
+			return m.ID
+		}
+	}
+	// Shorthand match after stripping provider prefix.
+	for _, list := range extra {
+		for _, m := range list {
+			if short, ok := trimModelProviderPrefix(m.ID, m.Provider); ok && strings.EqualFold(short, clean) {
+				return m.ID
+			}
+		}
+	}
+	for _, m := range BuiltinModels {
+		if short, ok := trimModelProviderPrefix(m.ID, m.Provider); ok && strings.EqualFold(short, clean) {
 			return m.ID
 		}
 	}
@@ -302,15 +331,29 @@ func ResolveModelID(raw string, extra ...[]ModelSpec) string {
 
 func LookupModel(id string, extra ...[]ModelSpec) ModelSpec {
 	clean := strings.TrimSpace(id)
+	// Exact ID match first (catalog overrides built-ins).
 	for _, list := range extra {
 		for _, m := range list {
-			if strings.EqualFold(m.ID, clean) || strings.EqualFold(strings.TrimPrefix(m.ID, m.Provider+"/"), clean) {
+			if strings.EqualFold(m.ID, clean) {
 				return m
 			}
 		}
 	}
 	for _, m := range BuiltinModels {
-		if strings.EqualFold(m.ID, clean) || strings.EqualFold(strings.TrimPrefix(m.ID, m.Provider+"/"), clean) {
+		if strings.EqualFold(m.ID, clean) {
+			return m
+		}
+	}
+	// Shorthand match after stripping provider prefix.
+	for _, list := range extra {
+		for _, m := range list {
+			if short, ok := trimModelProviderPrefix(m.ID, m.Provider); ok && strings.EqualFold(short, clean) {
+				return m
+			}
+		}
+	}
+	for _, m := range BuiltinModels {
+		if short, ok := trimModelProviderPrefix(m.ID, m.Provider); ok && strings.EqualFold(short, clean) {
 			return m
 		}
 	}

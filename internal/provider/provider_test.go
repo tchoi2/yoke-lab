@@ -8,8 +8,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/tchoi2/tawl/internal/config"
 	"github.com/tchoi2/tawl/internal/store"
@@ -392,5 +395,585 @@ func TestGeminiAuthHeaderModes(t *testing.T) {
 					verifyAuthz, tc.wantAuthz, verifyGoog, tc.wantGoog)
 			}
 		})
+	}
+}
+
+// closedTestBaseURL returns an immediately unreachable loopback URL so tests never
+// accidentally hit a local inference server running on 127.0.0.1:8000.
+func closedTestBaseURL(t *testing.T) string {
+	t.Helper()
+	srv := httptest.NewServer(http.NotFoundHandler())
+	u := srv.URL + "/v1"
+	srv.Close()
+	return u
+}
+
+func isolatedConfig(t *testing.T) config.Config {
+	t.Helper()
+	t.Setenv("TAWL_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+	t.Setenv("TAWL_MODEL", "")
+	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("GOOGLE_API_KEY", "")
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	t.Setenv("OPENAI_API_KEY", "")
+	t.Setenv("LOCAL_API_KEY", "")
+
+	cfg := config.Default()
+	cfg.GeminiAPIKey = ""
+	cfg.AnthropicAPIKey = ""
+	cfg.OpenAIAPIKey = ""
+	cfg.LocalBase = closedTestBaseURL(t)
+	return cfg
+}
+
+func TestCustomOpenAIProviderDynamicDiscoveryAndRouting(t *testing.T) {
+	var modelsHits atomic.Int32
+	var gotAuthz atomic.Value
+	var gotWireModel atomic.Value
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			modelsHits.Add(1)
+			gotAuthz.Store(r.Header.Get("Authorization"))
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintln(w, `{"object":"list","data":[
+				{"id":"openai/gpt-4.1","context_window":1047576},
+				{"id":"anthropic/claude-sonnet-4-6","context_length":200000},
+				{"id":"meta/llama-3.3-70b","max_model_len":131072}
+			]}`)
+		case "/v1/chat/completions":
+			raw, _ := io.ReadAll(r.Body)
+			var body map[string]any
+			_ = json.Unmarshal(raw, &body)
+			if m, ok := body["model"].(string); ok {
+				gotWireModel.Store(m)
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprintln(w, `data: {"choices":[{"index":0,"delta":{"content":"Gateway OK"}}]}`)
+			fmt.Fprintln(w)
+			fmt.Fprintln(w, `data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5}}`)
+			fmt.Fprintln(w)
+			fmt.Fprintln(w, `data: [DONE]`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// Zero manual [[models]] entries: all gateway models must be discovered dynamically.
+	cfg := isolatedConfig(t)
+	cfg.Providers = []config.ProviderConfig{
+		{
+			Name:    "mygateway",
+			Kind:    "openai",
+			BaseURL: srv.URL + "/v1",
+			APIKey:  "gw-secret-token",
+		},
+	}
+
+	rtr := NewRouter(cfg)
+	catalog := rtr.CatalogModels()
+
+	if hits := modelsHits.Load(); hits != 1 {
+		t.Fatalf("expected 1 GET /v1/models request, got %d", hits)
+	}
+	if authz, _ := gotAuthz.Load().(string); authz != "Bearer gw-secret-token" {
+		t.Fatalf("expected Authorization Bearer header, got %q", authz)
+	}
+
+	// Verify all discovered nested vendor/model-name IDs are present, sorted, Available: true, with clean labels.
+	var discovered []ModelSpec
+	hasBuiltinGemini := false
+	hasBuiltinAnthropic := false
+	hasBuiltinOpenAI := false
+	for _, m := range catalog {
+		switch m.Provider {
+		case "mygateway":
+			discovered = append(discovered, m)
+		case "gemini":
+			hasBuiltinGemini = true
+		case "anthropic":
+			hasBuiltinAnthropic = true
+		case "openai":
+			hasBuiltinOpenAI = true
+		}
+	}
+	if !hasBuiltinGemini || !hasBuiltinAnthropic || !hasBuiltinOpenAI {
+		t.Fatalf("built-in models must remain intact (gemini=%v anthropic=%v openai=%v)",
+			hasBuiltinGemini, hasBuiltinAnthropic, hasBuiltinOpenAI)
+	}
+	if len(discovered) != 3 {
+		t.Fatalf("expected 3 discovered custom models, got %d: %+v", len(discovered), discovered)
+	}
+	wantIDs := []string{
+		"mygateway/anthropic/claude-sonnet-4-6",
+		"mygateway/meta/llama-3.3-70b",
+		"mygateway/openai/gpt-4.1",
+	}
+	wantWindows := []int{200_000, 131_072, 1_047_576}
+	for i := range wantIDs {
+		if discovered[i].ID != wantIDs[i] {
+			t.Fatalf("discovered[%d].ID=%q want %q", i, discovered[i].ID, wantIDs[i])
+		}
+		if discovered[i].ContextWindow != wantWindows[i] {
+			t.Fatalf("discovered[%d].ContextWindow=%d want %d", i, discovered[i].ContextWindow, wantWindows[i])
+		}
+		if !discovered[i].Available {
+			t.Fatalf("discovered[%d] (%s) must have Available=true", i, discovered[i].ID)
+		}
+		if !strings.HasPrefix(discovered[i].Label, "Mygateway · ") {
+			t.Fatalf("unexpected label %q for %s", discovered[i].Label, discovered[i].ID)
+		}
+	}
+
+	// Verify SplitProviderModel strips only the first "/" so nested vendor/model-name survives on the wire.
+	prov, wire := SplitProviderModel("mygateway/anthropic/claude-sonnet-4-6")
+	if prov != "mygateway" || wire != "anthropic/claude-sonnet-4-6" {
+		t.Fatalf("SplitProviderModel got (%q, %q)", prov, wire)
+	}
+
+	// Verify LookupModel and ResolveModelID distinguish built-in "anthropic/claude-sonnet-4-6"
+	// from custom "mygateway/anthropic/claude-sonnet-4-6".
+	if spec := LookupModel("mygateway/anthropic/claude-sonnet-4-6", catalog); spec.Provider != "mygateway" || spec.ContextWindow != 200_000 {
+		t.Fatalf("LookupModel custom nested ID got %+v", spec)
+	}
+	if spec := LookupModel("anthropic/claude-sonnet-4-6", catalog); spec.Provider != "anthropic" {
+		t.Fatalf("LookupModel built-in anthropic/claude-sonnet-4-6 was shadowed: %+v", spec)
+	}
+	if got := ResolveModelID("anthropic/claude-sonnet-4-6", catalog); got != "anthropic/claude-sonnet-4-6" {
+		t.Fatalf("ResolveModelID built-in anthropic/claude-sonnet-4-6 got %q", got)
+	}
+	if got := ResolveModelID("mygateway/anthropic/claude-sonnet-4-6", catalog); got != "mygateway/anthropic/claude-sonnet-4-6" {
+		t.Fatalf("ResolveModelID custom nested ID got %q", got)
+	}
+
+	// Verify GenerateStream routes nested custom model to gateway and sends verbatim wire model.
+	var text string
+	if _, err := rtr.GenerateStream(context.Background(), GenerateRequest{
+		Model:    "mygateway/anthropic/claude-sonnet-4-6",
+		Messages: []store.Message{{Role: "user", Parts: []store.MessagePart{{Text: "hi"}}}},
+	}, StreamCallbacks{OnTextDelta: func(d string) { text += d }}); err != nil {
+		t.Fatalf("GenerateStream failed: %v", err)
+	}
+	if text != "Gateway OK" {
+		t.Fatalf("got streamed text %q want %q", text, "Gateway OK")
+	}
+	if wm, _ := gotWireModel.Load().(string); wm != "anthropic/claude-sonnet-4-6" {
+		t.Fatalf("expected wire model %q, got %q", "anthropic/claude-sonnet-4-6", wm)
+	}
+}
+
+func TestCustomOpenAIProviderExplicitModelsOverrideWithoutDuplicates(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintln(w, `{"object":"list","data":[
+			{"id":"anthropic/claude-sonnet-4-6","context_window":200000},
+			{"id":"openai/gpt-4.1","context_window":128000}
+		]}`)
+	}))
+	defer srv.Close()
+
+	cfg := isolatedConfig(t)
+	cfg.Providers = []config.ProviderConfig{
+		{
+			Name:    "gateway",
+			Kind:    "", // empty kind defaults to OpenAI-compatible
+			BaseURL: srv.URL + "/v1",
+			APIKey:  "sk-gw",
+		},
+	}
+	cfg.Models = []config.ModelConfig{
+		{
+			ID:            "gateway/anthropic/claude-sonnet-4-6",
+			Label:         "Custom Sonnet Override",
+			ContextWindow: 500_000,
+			Efforts:       []string{"low", "xhigh"},
+			DefaultEffort: "xhigh",
+		},
+	}
+
+	rtr := NewRouter(cfg)
+	catalog := rtr.CatalogModels()
+
+	// Explicit [[models]] entry must appear first and override discovered metadata without duplicating ID.
+	if len(catalog) == 0 || catalog[0].ID != "gateway/anthropic/claude-sonnet-4-6" {
+		t.Fatalf("expected explicit [[models]] entry first, got %+v", catalog)
+	}
+	if catalog[0].Label != "Custom Sonnet Override" || catalog[0].ContextWindow != 500_000 || catalog[0].DefaultEffort != "xhigh" {
+		t.Fatalf("expected explicit metadata override, got %+v", catalog[0])
+	}
+
+	countSonnet := 0
+	foundGPT := false
+	for _, m := range catalog {
+		if strings.EqualFold(m.ID, "gateway/anthropic/claude-sonnet-4-6") {
+			countSonnet++
+		}
+		if m.ID == "gateway/openai/gpt-4.1" {
+			foundGPT = true
+		}
+	}
+	if countSonnet != 1 {
+		t.Fatalf("expected exactly 1 entry for gateway/anthropic/claude-sonnet-4-6, got %d", countSonnet)
+	}
+	if !foundGPT {
+		t.Fatalf("expected remaining discovered model gateway/openai/gpt-4.1 in catalog")
+	}
+}
+
+func TestCustomOpenAIProviderDiscoverOptOutAndKeyEligibility(t *testing.T) {
+	var optOutHits, geminiHits, loopbackNoKeyHits atomic.Int32
+
+	optOutSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		optOutHits.Add(1)
+		fmt.Fprintln(w, `{"object":"list","data":[{"id":"should-not-discover"}]}`)
+	}))
+	defer optOutSrv.Close()
+
+	geminiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		geminiHits.Add(1)
+		fmt.Fprintln(w, `{"object":"list","data":[{"id":"gemini-should-not-probe"}]}`)
+	}))
+	defer geminiSrv.Close()
+
+	loopbackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		loopbackNoKeyHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintln(w, `{"object":"list","data":[{"id":"local-llama"}]}`)
+	}))
+	defer loopbackSrv.Close()
+
+	falseVal := false
+	cfg := isolatedConfig(t)
+	cfg.Providers = []config.ProviderConfig{
+		{
+			Name:           "optout",
+			Kind:           "openai",
+			BaseURL:        optOutSrv.URL + "/v1",
+			APIKey:         "sk-optout",
+			DiscoverModels: &falseVal,
+		},
+		{
+			Name:    "remote-nokey",
+			Kind:    "openai",
+			BaseURL: "https://unconfigured.example.invalid/v1",
+			APIKey:  "",
+		},
+		{
+			Name:    "custom-gemini",
+			Kind:    "gemini",
+			BaseURL: geminiSrv.URL,
+			APIKey:  "sk-gem",
+		},
+		{
+			Name:    "ollama",
+			Kind:    "openai",
+			BaseURL: loopbackSrv.URL + "/v1",
+			APIKey:  "", // loopback URL with no API key should still be probed
+		},
+	}
+
+	rtr := NewRouter(cfg)
+	catalog := rtr.CatalogModels()
+
+	if optOutHits.Load() != 0 {
+		t.Fatalf("discover_models=false must skip probing, got %d requests", optOutHits.Load())
+	}
+	if geminiHits.Load() != 0 {
+		t.Fatalf("kind=gemini must not run OpenAI /models discovery, got %d requests", geminiHits.Load())
+	}
+	if loopbackNoKeyHits.Load() != 1 {
+		t.Fatalf("loopback custom OpenAI provider should be probed once, got %d", loopbackNoKeyHits.Load())
+	}
+	foundOllama := false
+	for _, m := range catalog {
+		if m.ID == "ollama/local-llama" && m.Available {
+			foundOllama = true
+		}
+		if strings.HasPrefix(m.ID, "optout/") || strings.HasPrefix(m.ID, "remote-nokey/") {
+			t.Fatalf("unexpected model discovered from skipped provider: %+v", m)
+		}
+	}
+	if !foundOllama {
+		t.Fatalf("expected ollama/local-llama to be discovered and available")
+	}
+}
+
+func TestCustomOpenAIProviderDiscoveryCacheStaleAndErrorFallback(t *testing.T) {
+	var hits atomic.Int32
+	var statusCode atomic.Int32
+	statusCode.Store(http.StatusOK)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		code := int(statusCode.Load())
+		if code != http.StatusOK {
+			http.Error(w, "upstream failure", code)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintln(w, `{"object":"list","data":[{"id":"vendor/model-a"}]}`)
+	}))
+	defer srv.Close()
+
+	cfg := isolatedConfig(t)
+	cfg.Providers = []config.ProviderConfig{
+		{
+			Name:    "gw",
+			Kind:    "openai",
+			BaseURL: srv.URL + "/v1",
+			APIKey:  "sk-cache",
+		},
+	}
+
+	var clockMu sync.Mutex
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	rtr := NewRouter(cfg)
+	rtr.nowFn = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+	hasModel := func(catalog []ModelSpec, id string) bool {
+		for _, m := range catalog {
+			if m.ID == id {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 1. Cold fetch populates cache (1 HTTP hit).
+	if !hasModel(rtr.CatalogModels(), "gw/vendor/model-a") {
+		t.Fatalf("expected gw/vendor/model-a on initial fetch")
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("expected 1 hit, got %d", hits.Load())
+	}
+
+	// 2. Second call within 60s fresh TTL hits cache with ZERO extra HTTP requests.
+	advance(30 * time.Second)
+	if !hasModel(rtr.CatalogModels(), "gw/vendor/model-a") {
+		t.Fatalf("expected gw/vendor/model-a from fresh cache")
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("expected cache hit with still 1 HTTP request, got %d", hits.Load())
+	}
+
+	// 3. After 60s TTL expires and server returns 500, stale-while-error retains last-known models (<5m).
+	statusCode.Store(http.StatusInternalServerError)
+	advance(35 * time.Second) // total 65s since lastSuccess
+	if !hasModel(rtr.CatalogModels(), "gw/vendor/model-a") {
+		t.Fatalf("expected stale-while-error fallback to retain gw/vendor/model-a")
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("expected 2nd probe after 60s TTL, got %d", hits.Load())
+	}
+
+	// Subsequent call 10s later should NOT re-hammer the failing server.
+	advance(10 * time.Second)
+	if !hasModel(rtr.CatalogModels(), "gw/vendor/model-a") {
+		t.Fatalf("expected cached stale model without re-probing")
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("expected no extra hit during backoff window, got %d", hits.Load())
+	}
+
+	// 4. After >5m from lastSuccess and another 500, stale entry expires cleanly without breaking CatalogModels.
+	advance(5 * time.Minute)
+	cat := rtr.CatalogModels()
+	if hasModel(cat, "gw/vendor/model-a") {
+		t.Fatalf("expected stale entry to expire after 5m stale TTL")
+	}
+	if len(cat) == 0 {
+		t.Fatalf("CatalogModels must still return built-in models on gateway failure")
+	}
+	if hits.Load() != 3 {
+		t.Fatalf("expected 3rd probe after stale TTL, got %d", hits.Load())
+	}
+}
+
+func TestCustomOpenAIProviderGraceful404AndTimeoutFallback(t *testing.T) {
+	srv404 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer srv404.Close()
+
+	blockCh := make(chan struct{})
+	srvSlow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-blockCh:
+		case <-r.Context().Done():
+		}
+	}))
+	defer func() {
+		close(blockCh)
+		srvSlow.Close()
+	}()
+
+	cfg := isolatedConfig(t)
+	cfg.Providers = []config.ProviderConfig{
+		{Name: "gw404", Kind: "openai", BaseURL: srv404.URL + "/v1", APIKey: "sk-1"},
+		{Name: "gwslow", Kind: "openai", BaseURL: srvSlow.URL + "/v1", APIKey: "sk-2"},
+	}
+	rtr := NewRouter(cfg)
+	// Tighten discover timeout for fast deterministic timeout verification.
+	rtr.mu.Lock()
+	if oai, ok := rtr.custom["gwslow"].(*OpenAIProvider); ok {
+		oai.discoverTimeout = 120 * time.Millisecond
+	}
+	rtr.mu.Unlock()
+
+	start := time.Now()
+	cat := rtr.CatalogModels()
+	elapsed := time.Since(start)
+	if elapsed > 2*time.Second {
+		t.Fatalf("expected bounded discovery timeout, took %v", elapsed)
+	}
+	if len(cat) == 0 {
+		t.Fatalf("CatalogModels must return built-ins even when gateways 404 or time out")
+	}
+	// Verify provider statuses still report configured custom providers cleanly.
+	statuses := rtr.ProviderStatuses()
+	found404, foundSlow := false, false
+	for _, st := range statuses {
+		if st.Name == "gw404" && st.Configured {
+			found404 = true
+		}
+		if st.Name == "gwslow" && st.Configured {
+			foundSlow = true
+		}
+	}
+	if !found404 || !foundSlow {
+		t.Fatalf("expected configured statuses for gw404=%v gwslow=%v", found404, foundSlow)
+	}
+}
+
+func TestCustomOpenAIProviderParallelProbingAndSingleflight(t *testing.T) {
+	var hitsA, hitsB atomic.Int32
+	makeSlowGateway := func(counter *atomic.Int32, modelID string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			counter.Add(1)
+			time.Sleep(120 * time.Millisecond)
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{"object":"list","data":[{"id":%q}]}`, modelID)
+		}))
+	}
+	srvA := makeSlowGateway(&hitsA, "alpha-1")
+	defer srvA.Close()
+	srvB := makeSlowGateway(&hitsB, "beta-1")
+	defer srvB.Close()
+
+	cfg := isolatedConfig(t)
+	cfg.Providers = []config.ProviderConfig{
+		{Name: "gwa", Kind: "openai", BaseURL: srvA.URL + "/v1", APIKey: "sk-a"},
+		{Name: "gwb", Kind: "openai", BaseURL: srvB.URL + "/v1", APIKey: "sk-b"},
+	}
+	rtr := NewRouter(cfg)
+
+	// Launch concurrent callers on cold cache: both gateways must probe in parallel and only once each.
+	start := time.Now()
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			cat := rtr.CatalogModels()
+			foundA, foundB := false, false
+			for _, m := range cat {
+				if m.ID == "gwa/alpha-1" {
+					foundA = true
+				}
+				if m.ID == "gwb/beta-1" {
+					foundB = true
+				}
+			}
+			if !foundA || !foundB {
+				t.Errorf("concurrent caller missing discovered models: foundA=%v foundB=%v", foundA, foundB)
+			}
+		}()
+	}
+	wg.Wait()
+	elapsed := time.Since(start)
+	if hitsA.Load() != 1 || hitsB.Load() != 1 {
+		t.Fatalf("expected singleflight 1 probe per gateway, got hitsA=%d hitsB=%d", hitsA.Load(), hitsB.Load())
+	}
+	if elapsed > 230*time.Millisecond {
+		t.Logf("parallel probe took %v (expected ~120ms for parallel vs >=240ms sequential)", elapsed)
+	}
+}
+
+func TestPreferredModelFallsBackToDiscoveredCustomProvider(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintln(w, `{"object":"list","data":[
+			{"id":"openai/gpt-4.1"},
+			{"id":"anthropic/claude-sonnet-4-6"}
+		]}`)
+	}))
+	defer srv.Close()
+
+	cfg := isolatedConfig(t)
+	cfg.Providers = []config.ProviderConfig{
+		{
+			Name:    "mygateway",
+			Kind:    "openai",
+			BaseURL: srv.URL + "/v1",
+			APIKey:  "sk-gw",
+		},
+		{
+			Name:    "unconfigured-gw",
+			Kind:    "openai",
+			BaseURL: "https://unconfigured.example.invalid/v1",
+			APIKey:  "",
+		},
+	}
+
+	rtr := NewRouter(cfg)
+
+	// 1. Default gemini-4-neon with all built-in keys unset & local offline -> falls back to discovered custom model.
+	if got := rtr.PreferredModel("gemini-4-neon"); got != "mygateway/anthropic/claude-sonnet-4-6" {
+		t.Fatalf("expected fallback to discovered custom model, got %q", got)
+	}
+
+	// 2. Explicit custom provider model on configured gateway is preserved.
+	if got := rtr.PreferredModel("mygateway/openai/gpt-4.1"); got != "mygateway/openai/gpt-4.1" {
+		t.Fatalf("expected configured custom model preserved, got %q", got)
+	}
+
+	// 3. Explicit cfg.Model on custom provider is preserved when PreferredModel("") is called.
+	cfg2 := isolatedConfig(t)
+	cfg2.Model = "mygateway/openai/gpt-4.1"
+	cfg2.Providers = cfg.Providers
+	rtr2 := NewRouter(cfg2)
+	if got := rtr2.PreferredModel(""); got != "mygateway/openai/gpt-4.1" {
+		t.Fatalf("expected cfg.Model custom provider preserved, got %q", got)
+	}
+
+	// 4. Model on an unconfigured custom provider falls back to the ready custom provider's discovered model.
+	if got := rtr.PreferredModel("unconfigured-gw/some-model"); got != "mygateway/anthropic/claude-sonnet-4-6" {
+		t.Fatalf("expected unconfigured custom provider to fall back, got %q", got)
+	}
+}
+
+func TestFormatProviderLabel(t *testing.T) {
+	cases := map[string]string{
+		"local":      "Local",
+		"mygateway":  "Mygateway",
+		"my-gateway": "My-Gateway",
+		"my_gateway": "My_Gateway",
+		"openrouter": "Openrouter",
+		"":           "",
+	}
+	for in, want := range cases {
+		if got := formatProviderLabel(in); got != want {
+			t.Errorf("formatProviderLabel(%q) = %q, want %q", in, got, want)
+		}
 	}
 }

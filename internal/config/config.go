@@ -14,12 +14,27 @@ import (
 )
 
 type ProviderConfig struct {
-	Name      string `toml:"name" json:"name"` // e.g. "local", "openrouter", "groq"
-	Kind      string `toml:"kind" json:"kind"` // "gemini" | "openai" | "anthropic"
-	BaseURL   string `toml:"base_url" json:"base_url"`
-	APIKey    string `toml:"api_key" json:"-"`
-	APIKeyEnv string `toml:"api_key_env" json:"api_key_env,omitempty"`
-	Auth      string `toml:"auth" json:"auth,omitempty"` // optional for gemini: "" (x-goog-api-key) | "bearer"
+	Name           string `toml:"name" json:"name"` // e.g. "local", "openrouter", "groq"
+	Kind           string `toml:"kind" json:"kind"` // "gemini" | "openai" | "anthropic"
+	BaseURL        string `toml:"base_url" json:"base_url"`
+	APIKey         string `toml:"api_key" json:"-"`
+	APIKeyEnv      string `toml:"api_key_env" json:"api_key_env,omitempty"`
+	Auth           string `toml:"auth" json:"auth,omitempty"` // optional for gemini: "" (x-goog-api-key) | "bearer"
+	DiscoverModels *bool  `toml:"discover_models" json:"discover_models,omitempty"`
+}
+
+// ShouldDiscoverModels reports whether dynamic GET <base_url>/models discovery is enabled
+// for this custom provider. Defaults to true for OpenAI-compatible providers (kind "" or "openai")
+// unless explicitly disabled with discover_models = false.
+func (p ProviderConfig) ShouldDiscoverModels() bool {
+	kind := strings.ToLower(strings.TrimSpace(p.Kind))
+	if kind != "" && kind != "openai" {
+		return false
+	}
+	if p.DiscoverModels != nil {
+		return *p.DiscoverModels
+	}
+	return true
 }
 
 type ModelConfig struct {
