@@ -94,9 +94,45 @@ type Engine struct {
 	mu            sync.Mutex
 	cachedPrefix  string
 	lastMemSHA256 string
+	trimmed       bool
 	toolReg       *tools.Registry
 	activeAgents  atomic.Int32
 	agentRoles    sync.Map
+}
+
+// ToolRegistry returns the engine's root tool registry so callers (such as native.Adapter)
+// can configure Zone 1 tool allowlists, workspace path policies, output caps, and approval hooks.
+func (e *Engine) ToolRegistry() *tools.Registry {
+	return e.toolReg
+}
+
+// ConfigurePolicy applies fn to the engine's root tool registry under the engine lock.
+func (e *Engine) ConfigurePolicy(fn func(reg *tools.Registry)) {
+	if fn == nil {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.toolReg != nil {
+		fn(e.toolReg)
+	}
+}
+
+// SetTrimmed enables or disables hermetically trimmed prompt assembly (no user-home config/skills).
+func (e *Engine) SetTrimmed(trimmed bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.trimmed = trimmed
+	sc := e.activeSessionConfig()
+	if trimmed {
+		asm := prompt.AssembleTrimmed(e.Cwd, e.Kind, sc.MemoryFile)
+		e.cachedPrefix = asm.SystemPrompt
+		e.lastMemSHA256 = asm.MemorySHA256
+	} else {
+		asm := prompt.Assemble(e.Cwd, e.Kind, sc.MemoryFile)
+		e.cachedPrefix = asm.SystemPrompt
+		e.lastMemSHA256 = asm.MemorySHA256
+	}
 }
 
 func New(sessionID, cwd string, kind store.SessionKind, cfg config.Config, st *store.SessionStore, prov provider.Provider, sc tools.SessionController) *Engine {
@@ -754,6 +790,14 @@ func (e *Engine) RunSubagentAtDepth(ctx context.Context, parentAgentID string, d
 
 	subReg := tools.NewRegistry(e.SessionID, e.Cwd, e.Store)
 	subReg.ReadOnly = readOnly
+	if e.toolReg != nil {
+		subReg.DisallowedTools = append([]string(nil), e.toolReg.DisallowedTools...)
+		subReg.ROPaths = append([]string(nil), e.toolReg.ROPaths...)
+		subReg.DeniedPaths = append([]string(nil), e.toolReg.DeniedPaths...)
+		subReg.OutputCapBytes = e.toolReg.OutputCapBytes
+		subReg.StrictMCP = e.toolReg.StrictMCP
+		subReg.AllowedMCPServers = append([]string(nil), e.toolReg.AllowedMCPServers...)
+	}
 	subReg.OnBashChunk = func(callID, chunk string) {
 		e.emit(Event{Type: EventToolChunk, AgentID: subID, AgentRole: role, CallID: callID, ToolName: "bash", Text: chunk})
 	}
@@ -856,6 +900,12 @@ func (e *Engine) CompactNow(ctx context.Context, runID, mode string, tokBefore i
 		_ = e.Store.EnsureAgentAtDepth(flushID, "root", 1, "compactor_flush", "memory flush")
 		flushReg := tools.NewRegistry(e.SessionID, e.Cwd, e.Store)
 		flushReg.FlushOnly = true
+		if e.toolReg != nil {
+			flushReg.DisallowedTools = append([]string(nil), e.toolReg.DisallowedTools...)
+			flushReg.ROPaths = append([]string(nil), e.toolReg.ROPaths...)
+			flushReg.DeniedPaths = append([]string(nil), e.toolReg.DeniedPaths...)
+			flushReg.OutputCapBytes = e.toolReg.OutputCapBytes
+		}
 		tg := e.Store.NextTurnGroupID(flushID)
 		flushRunID := "run_" + flushID
 		flushSc := sc
@@ -943,8 +993,13 @@ func (e *Engine) CompactNow(ctx context.Context, runID, mode string, tokBefore i
 		_ = e.Store.TransitionStep(compStepID, store.StepStateSettled, totalIn, totalCached, totalOut, totalCost, "")
 	}
 
-	asm := prompt.Assemble(e.Cwd, e.Kind, sc.MemoryFile)
 	e.mu.Lock()
+	var asm prompt.Assembled
+	if e.trimmed {
+		asm = prompt.AssembleTrimmed(e.Cwd, e.Kind, sc.MemoryFile)
+	} else {
+		asm = prompt.Assemble(e.Cwd, e.Kind, sc.MemoryFile)
+	}
 	e.cachedPrefix = asm.SystemPrompt
 	e.lastMemSHA256 = asm.MemorySHA256
 	e.mu.Unlock()

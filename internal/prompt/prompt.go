@@ -44,6 +44,33 @@ func capMemoryPrompt(s string) string {
 	return s[:MaxMemoryPromptBytes] + "\n...[MEMORY.md truncated at 16 KB prompt cap — prune older items to memory/YYYY-MM-DD.md]..."
 }
 
+// AssembleTrimmed builds a hermetically trimmed session prefix that never reads
+// user-home skill registries (~/.tawl/skills, ~/.gemini/config/skills.json) or
+// parent directories above cwd.
+func AssembleTrimmed(cwd string, kind store.SessionKind, memoryFile string) Assembled {
+	var sections []string
+
+	base := defaultBasePrompt
+	if kind == store.KindWorker {
+		base += "\n\n[WORKER SESSION CONCISENESS RULE]\nYour parent session receives at most 2,000 bytes of your final reply. Begin your final answer with `done: ...`, `partial: ...`, or `blocked: ...` and keep it concise (< 1,500 chars)."
+	}
+	sections = append(sections, base)
+
+	// Read workspace-local AGENTS.md / CLAUDE.md only (no upward traversal outside cwd).
+	if abs, err := filepath.Abs(cwd); err == nil {
+		for _, name := range []string{"AGENTS.md", "CLAUDE.md"} {
+			p := filepath.Join(abs, name)
+			if b, rerr := os.ReadFile(p); rerr == nil && strings.TrimSpace(string(b)) != "" {
+				sections = append(sections, fmt.Sprintf("<context_rules path=%q>\n%s\n</context_rules>", p, strings.TrimSpace(string(b))))
+			}
+		}
+	}
+
+	return Assembled{
+		SystemPrompt: strings.Join(sections, "\n\n"),
+	}
+}
+
 // Assemble builds the immutable session prefix:
 // 1. .tawl/SYSTEM.md (overrides base prompt when present)
 // 2. Hierarchical AGENTS.md / CLAUDE.md walking up from cwd to filesystem root

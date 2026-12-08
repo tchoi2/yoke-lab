@@ -11,40 +11,19 @@ import (
 
 	"github.com/tchoi2/tawl/internal/adapter"
 	"github.com/tchoi2/tawl/internal/adapter/claudecode"
+	"github.com/tchoi2/tawl/internal/adapter/native"
 	"github.com/tchoi2/tawl/internal/adapter/opencode"
 )
 
 const (
-	HarnessTawlNative = "tawl-native"
+	HarnessTawlNative = native.HarnessID
 	HarnessClaudeCode = claudecode.HarnessID
 	HarnessOpenCode   = opencode.HarnessID
 )
 
 // TawlNativeDescriptor returns the pure-data HarnessDescriptor for the Mode A native Go engine.
 func TawlNativeDescriptor() adapter.HarnessDescriptor {
-	return adapter.HarnessDescriptor{
-		HarnessID:       HarnessTawlNative,
-		LoopLocation:    adapter.LoopLocationControlPlane,
-		InstructionFile: "AGENTS.md",
-		Slots: map[string]adapter.PolicySlotLevel{
-			"compact_at":       adapter.SlotNative,
-			"memory_flush":     adapter.SlotNative,
-			"cache_ttl":        adapter.SlotNative,
-			"output_cap":       adapter.SlotNative,
-			"report_cap":       adapter.SlotNative,
-			"tool_allowlist":   adapter.SlotNative,
-			"model_override":   adapter.SlotNative,
-			"workspace_policy": adapter.SlotNative,
-		},
-		Capabilities: adapter.Capabilities{
-			Steer:           true,
-			Interrupt:       true,
-			PTYAttach:       true,
-			Fork:            true,
-			NativeResume:    true,
-			PermissionSTDIO: true,
-		},
-	}
+	return native.Descriptor()
 }
 
 // OpenCodeDescriptor returns the pure-data HarnessDescriptor for the Mode B opencode harness.
@@ -448,6 +427,23 @@ func buildSettingsJSON(sp AgentSpec, desc adapter.HarnessDescriptor) string {
 	}
 	if cp.OutputCapShellBytes > 0 && desc.Slots["output_cap"] == adapter.SlotNative {
 		settings["tool_output"] = map[string]any{"shell_bytes": cp.OutputCapShellBytes}
+	}
+	wp := sp.Execution.WorkspacePolicy
+	if desc.Slots["workspace_policy"] == adapter.SlotNative &&
+		(len(wp.RWPaths) > 0 || len(wp.ROPaths) > 0 || len(wp.DeniedPaths) > 0) {
+		wpObj := map[string]any{}
+		if len(wp.RWPaths) > 0 {
+			wpObj["rw_paths"] = cleanNonEmpty(wp.RWPaths)
+		}
+		if len(wp.ROPaths) > 0 {
+			wpObj["ro_paths"] = cleanNonEmpty(wp.ROPaths)
+		}
+		if len(wp.DeniedPaths) > 0 {
+			wpObj["denied_paths"] = cleanNonEmpty(wp.DeniedPaths)
+		}
+		if len(wpObj) > 0 {
+			settings["workspace_policy"] = wpObj
+		}
 	}
 	if len(settings) == 0 {
 		if sp.Payload.Trimmed {

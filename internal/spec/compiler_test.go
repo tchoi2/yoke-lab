@@ -185,7 +185,7 @@ func TestCompileSecurityRelevantGapFailClosedAndAllowAdvisory(t *testing.T) {
 		t.Fatalf("expected security-relevant workspace_policy gap, got %+v", out.Gaps)
 	}
 
-	// On Mode A tawl-native, strict security succeeds without advisory gap.
+	// On Mode A tawl-native, strict security succeeds without advisory gap and emits workspace_policy into SettingsJSON.
 	nativeDesc, _ := cat.Get("tawl-native")
 	nativeOut, err := Compile(reviewerSpec, nativeDesc, BoundedOverrides{}, CompileOptions{
 		StrictSecurity: true,
@@ -197,6 +197,19 @@ func TestCompileSecurityRelevantGapFailClosedAndAllowAdvisory(t *testing.T) {
 		if g.SecurityRelevant {
 			t.Fatalf("unexpected security-relevant gap on tawl-native: %+v", g)
 		}
+	}
+	var nativeSettings struct {
+		WorkspacePolicy struct {
+			ROPaths     []string `json:"ro_paths"`
+			DeniedPaths []string `json:"denied_paths"`
+		} `json:"workspace_policy"`
+	}
+	if err := json.Unmarshal([]byte(nativeOut.Profile.SettingsJSON), &nativeSettings); err != nil {
+		t.Fatalf("unmarshal native SettingsJSON: %v (%s)", err, nativeOut.Profile.SettingsJSON)
+	}
+	if !slices.Contains(nativeSettings.WorkspacePolicy.ROPaths, ".") ||
+		!slices.Contains(nativeSettings.WorkspacePolicy.DeniedPaths, ".git/hooks/") {
+		t.Fatalf("expected workspace_policy emitted into tawl-native SettingsJSON, got %+v (%s)", nativeSettings.WorkspacePolicy, nativeOut.Profile.SettingsJSON)
 	}
 
 	// I1 spec with rw_paths restriction on Mode B must also fail closed under StrictSecurity.
