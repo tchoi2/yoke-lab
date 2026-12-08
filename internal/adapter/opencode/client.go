@@ -319,6 +319,19 @@ func NewClient(base *http.Client) *Client {
 	}
 }
 
+// CloseIdleConnections closes any idle pooled connections held by the RPC and SSE clients.
+func (c *Client) CloseIdleConnections() {
+	if c == nil {
+		return
+	}
+	if c.rpcClient != nil {
+		c.rpcClient.CloseIdleConnections()
+	}
+	if c.sseClient != nil {
+		c.sseClient.CloseIdleConnections()
+	}
+}
+
 func trimBaseURL(baseURL string) string {
 	return strings.TrimRight(strings.TrimSpace(baseURL), "/")
 }

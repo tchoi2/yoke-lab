@@ -18,6 +18,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/tchoi2/tawl/internal/adapter"
 	"github.com/tchoi2/tawl/internal/agentproc"
+	"github.com/tchoi2/tawl/internal/sandbox"
+	"github.com/tchoi2/tawl/internal/sandbox/broker"
 	"github.com/tchoi2/tawl/internal/store"
 )
 
@@ -38,6 +40,8 @@ type Config struct {
 	LeaseTTL               time.Duration
 	InterruptEscalateAfter time.Duration
 	SleepTimeout           time.Duration
+	Sandbox                sandbox.Provider
+	AllowDomains           []string
 	Now                    func() time.Time
 	// PTYRunner optionally overrides interactive PTY execution for testability.
 	PTYRunner func(ctx context.Context, cmd *exec.Cmd, req adapter.AttachPTYReq) error
@@ -196,11 +200,14 @@ type worker struct {
 	fenceToken int64
 	policy     adapter.PolicyProfile
 
-	cmd    *exec.Cmd
-	pid    int
-	stdin  io.WriteCloser
-	stdout io.ReadCloser
-	stderr *cappedBuffer
+	cmd          *exec.Cmd
+	handle       sandbox.Handle
+	egressBroker *broker.EgressBroker
+	jailTmpDir   string
+	pid          int
+	stdin        io.WriteCloser
+	stdout       io.ReadCloser
+	stderr       *cappedBuffer
 
 	writeMu     sync.Mutex
 	stdinClosed bool
@@ -268,11 +275,30 @@ func (w *worker) releaseLease() {
 
 func (w *worker) signalGroup(sig syscall.Signal) error {
 	w.sigMu.Lock()
-	defer w.sigMu.Unlock()
 	if w.reaped {
+		w.sigMu.Unlock()
 		return nil
 	}
-	return signalProcessGroup(w.pid, sig)
+	h := w.handle
+	pid := w.pid
+	if h == nil {
+		err := signalProcessGroup(pid, sig)
+		w.sigMu.Unlock()
+		return err
+	}
+	if sig == syscall.SIGKILL {
+		w.sigMu.Unlock()
+		return h.Terminate(context.Background())
+	}
+	var err error
+	if pid > 0 {
+		err = syscall.Kill(pid, sig)
+		if errors.Is(err, syscall.ESRCH) {
+			err = nil
+		}
+	}
+	w.sigMu.Unlock()
+	return err
 }
 
 func (w *worker) runRenewer() {
@@ -296,7 +322,11 @@ func (w *worker) runRenewer() {
 			if errors.Is(err, store.ErrLeaseLost) {
 				// Lost lease authority: immediately stop child process so it cannot write.
 				w.closeStdin()
-				_ = w.signalGroup(syscall.SIGTERM)
+				if w.handle != nil {
+					_ = w.handle.Terminate(context.Background())
+				} else {
+					_ = w.signalGroup(syscall.SIGTERM)
+				}
 				return
 			}
 		}
@@ -523,35 +553,94 @@ func (a *Adapter) StartOrWake(ctx context.Context, req adapter.StartOrWakeReq) (
 	}
 
 	args := buildHeadlessArgs(req, nativeSID, resume)
-	cmd := exec.Command(a.cfg.Binary, args...)
-	if req.WorkDir != "" {
-		cmd.Dir = req.WorkDir
-	}
 	agentToken := agentproc.GenerateToken()
-	cmd.Env = buildHeadlessEnv(req.Policy.Env, req.BlockedEnv, req.AgentID, agentToken)
-	configureCmdProcAttr(cmd)
-
-	stdinPipe, err := cmd.StdinPipe()
-	if err != nil {
-		_ = a.cfg.Store.ReleaseSessionLease(sessionKey, holderID, lease.FenceToken)
-		return adapter.StartOrWakeResp{}, fmt.Errorf("stdin pipe: %w", err)
-	}
-	stdoutPipe, err := cmd.StdoutPipe()
-	if err != nil {
-		_ = stdinPipe.Close()
-		_ = a.cfg.Store.ReleaseSessionLease(sessionKey, holderID, lease.FenceToken)
-		return adapter.StartOrWakeResp{}, fmt.Errorf("stdout pipe: %w", err)
-	}
 	stderrBuf := &cappedBuffer{max: maxStderrBytes}
-	cmd.Stderr = stderrBuf
 
-	if err := cmd.Start(); err != nil {
-		_ = stdinPipe.Close()
-		_ = stdoutPipe.Close()
-		_ = a.cfg.Store.ReleaseSessionLease(sessionKey, holderID, lease.FenceToken)
-		return adapter.StartOrWakeResp{}, fmt.Errorf("spawn claude worker: %w", err)
+	var (
+		cmd          *exec.Cmd
+		handle       sandbox.Handle
+		egressBroker *broker.EgressBroker
+		jailTmpDir   string
+		pid          int
+		stdinPipe    io.WriteCloser
+		stdoutPipe   io.ReadCloser
+	)
+
+	if a.hasJailedSandbox() {
+		pj, jerr := a.prepareJailedLaunch(req.WorkDir, req.Policy.SettingsJSON, req.Policy.Env, req.BlockedEnv, req.AgentID, agentToken)
+		if jerr != nil {
+			_ = a.cfg.Store.ReleaseSessionLease(sessionKey, holderID, lease.FenceToken)
+			return adapter.StartOrWakeResp{}, fmt.Errorf("prepare claude jail: %w", jerr)
+		}
+		stdinR, stdinW, perr := os.Pipe()
+		if perr != nil {
+			pj.cleanup()
+			_ = a.cfg.Store.ReleaseSessionLease(sessionKey, holderID, lease.FenceToken)
+			return adapter.StartOrWakeResp{}, fmt.Errorf("stdin pipe: %w", perr)
+		}
+		stdoutR, stdoutW, perr := os.Pipe()
+		if perr != nil {
+			_ = stdinR.Close()
+			_ = stdinW.Close()
+			pj.cleanup()
+			_ = a.cfg.Store.ReleaseSessionLease(sessionKey, holderID, lease.FenceToken)
+			return adapter.StartOrWakeResp{}, fmt.Errorf("stdout pipe: %w", perr)
+		}
+		pj.spec.Stdin = stdinR
+		pj.spec.Stdout = stdoutW
+		pj.spec.Stderr = stderrBuf
+
+		h, lerr := a.cfg.Sandbox.Launch(ctx, pj.spec, append([]string{pj.absBin}, args...))
+		if lerr != nil {
+			_ = stdinR.Close()
+			_ = stdinW.Close()
+			_ = stdoutR.Close()
+			_ = stdoutW.Close()
+			pj.cleanup()
+			_ = a.cfg.Store.ReleaseSessionLease(sessionKey, holderID, lease.FenceToken)
+			return adapter.StartOrWakeResp{}, fmt.Errorf("spawn jailed claude worker: %w", lerr)
+		}
+		// Close child pipe ends immediately so parent owns stdinW and stdoutR exclusively.
+		_ = stdinR.Close()
+		_ = stdoutW.Close()
+
+		handle = h
+		egressBroker = pj.egressBroker
+		jailTmpDir = pj.jailTmpDir
+		pid = h.PID()
+		stdinPipe = stdinW
+		stdoutPipe = stdoutR
+	} else {
+		cmd = exec.Command(a.cfg.Binary, args...)
+		if req.WorkDir != "" {
+			cmd.Dir = req.WorkDir
+		}
+		cmd.Env = buildHeadlessEnv(req.Policy.Env, req.BlockedEnv, req.AgentID, agentToken)
+		configureCmdProcAttr(cmd)
+
+		var perr error
+		stdinPipe, perr = cmd.StdinPipe()
+		if perr != nil {
+			_ = a.cfg.Store.ReleaseSessionLease(sessionKey, holderID, lease.FenceToken)
+			return adapter.StartOrWakeResp{}, fmt.Errorf("stdin pipe: %w", perr)
+		}
+		stdoutPipe, perr = cmd.StdoutPipe()
+		if perr != nil {
+			_ = stdinPipe.Close()
+			_ = a.cfg.Store.ReleaseSessionLease(sessionKey, holderID, lease.FenceToken)
+			return adapter.StartOrWakeResp{}, fmt.Errorf("stdout pipe: %w", perr)
+		}
+		cmd.Stderr = stderrBuf
+
+		if serr := cmd.Start(); serr != nil {
+			_ = stdinPipe.Close()
+			_ = stdoutPipe.Close()
+			_ = a.cfg.Store.ReleaseSessionLease(sessionKey, holderID, lease.FenceToken)
+			return adapter.StartOrWakeResp{}, fmt.Errorf("spawn claude worker: %w", serr)
+		}
+		pid = cmd.Process.Pid
 	}
-	agentproc.RegisterPID(cmd.Process.Pid, req.AgentID)
+	agentproc.RegisterPID(pid, req.AgentID)
 	agentproc.RegisterToken(agentToken, req.AgentID)
 
 	w := &worker{
@@ -564,7 +653,10 @@ func (a *Adapter) StartOrWake(ctx context.Context, req adapter.StartOrWakeReq) (
 		fenceToken:       lease.FenceToken,
 		policy:           req.Policy,
 		cmd:              cmd,
-		pid:              cmd.Process.Pid,
+		handle:           handle,
+		egressBroker:     egressBroker,
+		jailTmpDir:       jailTmpDir,
+		pid:              pid,
 		stdin:            stdinPipe,
 		stdout:           stdoutPipe,
 		stderr:           stderrBuf,
@@ -1039,6 +1131,11 @@ func (a *Adapter) stopWorkerForce(w *worker) error {
 	w.closed = true
 	w.mu.Unlock()
 	w.closeStdin()
+	if w.handle != nil {
+		_ = w.handle.Terminate(context.Background())
+		<-w.exitedCh
+		return nil
+	}
 	_ = w.signalGroup(syscall.SIGTERM)
 	t := time.NewTimer(500 * time.Millisecond)
 	defer t.Stop()
@@ -1187,30 +1284,61 @@ func (a *Adapter) Fork(ctx context.Context, req adapter.ForkReq) (adapter.ForkRe
 	}
 
 	args := buildForkArgs(req)
-	cmd := exec.CommandContext(ctx, a.cfg.Binary, args...)
-	if req.WorkDir != "" {
-		cmd.Dir = req.WorkDir
-	}
 	agentToken := agentproc.GenerateToken()
 	forkAgentID := req.TargetNativeID
-	cmd.Env = buildHeadlessEnv(req.Policy.Env, nil, forkAgentID, agentToken)
-	configureCmdProcessGroupCancel(cmd)
 
 	var stdoutBuf bytes.Buffer
 	stderrBuf := &cappedBuffer{max: maxStderrBytes}
-	cmd.Stdout = &stdoutBuf
-	cmd.Stderr = stderrBuf
 
-	if err := cmd.Start(); err != nil {
-		return adapter.ForkResp{}, fmt.Errorf("fork claude session: %w (stderr: %s)", err, stderrBuf.String())
-	}
-	agentproc.RegisterPID(cmd.Process.Pid, forkAgentID)
-	agentproc.RegisterToken(agentToken, forkAgentID)
-	waitErr := cmd.Wait()
-	agentproc.UnregisterPID(cmd.Process.Pid)
-	agentproc.UnregisterToken(agentToken)
-	if waitErr != nil {
-		return adapter.ForkResp{}, fmt.Errorf("fork claude session: %w (stderr: %s)", waitErr, stderrBuf.String())
+	if a.hasJailedSandbox() {
+		pj, jerr := a.prepareJailedLaunch(req.WorkDir, req.Policy.SettingsJSON, req.Policy.Env, nil, forkAgentID, agentToken)
+		if jerr != nil {
+			return adapter.ForkResp{}, fmt.Errorf("prepare jailed fork claude session: %w", jerr)
+		}
+		defer pj.cleanup()
+
+		pj.spec.Stdout = &stdoutBuf
+		pj.spec.Stderr = stderrBuf
+		h, lerr := a.cfg.Sandbox.Launch(ctx, pj.spec, append([]string{pj.absBin}, args...))
+		if lerr != nil {
+			return adapter.ForkResp{}, fmt.Errorf("fork jailed claude session: %w (stderr: %s)", lerr, stderrBuf.String())
+		}
+		agentproc.RegisterPID(h.PID(), forkAgentID)
+		agentproc.RegisterToken(agentToken, forkAgentID)
+		res, waitErr := h.Wait(ctx)
+		if ctx.Err() != nil {
+			_ = h.Terminate(context.Background())
+		}
+		agentproc.UnregisterPID(h.PID())
+		agentproc.UnregisterToken(agentToken)
+		if waitErr != nil {
+			return adapter.ForkResp{}, fmt.Errorf("fork jailed claude session: %w (stderr: %s)", waitErr, stderrBuf.String())
+		}
+		if res.ExitCode != 0 {
+			return adapter.ForkResp{}, fmt.Errorf("fork jailed claude session: exit status %d (stderr: %s)", res.ExitCode, stderrBuf.String())
+		}
+	} else {
+		cmd := exec.CommandContext(ctx, a.cfg.Binary, args...)
+		if req.WorkDir != "" {
+			cmd.Dir = req.WorkDir
+		}
+		cmd.Env = buildHeadlessEnv(req.Policy.Env, nil, forkAgentID, agentToken)
+		configureCmdProcessGroupCancel(cmd)
+
+		cmd.Stdout = &stdoutBuf
+		cmd.Stderr = stderrBuf
+
+		if err := cmd.Start(); err != nil {
+			return adapter.ForkResp{}, fmt.Errorf("fork claude session: %w (stderr: %s)", err, stderrBuf.String())
+		}
+		agentproc.RegisterPID(cmd.Process.Pid, forkAgentID)
+		agentproc.RegisterToken(agentToken, forkAgentID)
+		waitErr := cmd.Wait()
+		agentproc.UnregisterPID(cmd.Process.Pid)
+		agentproc.UnregisterToken(agentToken)
+		if waitErr != nil {
+			return adapter.ForkResp{}, fmt.Errorf("fork claude session: %w (stderr: %s)", waitErr, stderrBuf.String())
+		}
 	}
 
 	gotID := ""
@@ -1273,14 +1401,32 @@ func (w *worker) runReader() {
 	w.closed = true
 	w.mu.Unlock()
 
-	// Stop renewer before cmd.Wait() so renewer can never signal a reaped PID.
+	// Stop renewer before waiting/reaping so renewer can never signal a reaped PID.
 	w.stopRenewer()
-	waitErr := w.cmd.Wait()
+	var waitErr error
+	if w.handle != nil {
+		res, werr := w.handle.Wait(context.Background())
+		_ = w.handle.Terminate(context.Background())
+		if werr != nil {
+			waitErr = werr
+		} else if res.ExitCode != 0 {
+			waitErr = fmt.Errorf("exit status %d", res.ExitCode)
+		}
+	} else {
+		waitErr = w.cmd.Wait()
+	}
 	w.sigMu.Lock()
 	w.reaped = true
 	w.sigMu.Unlock()
 
+	_ = w.stdout.Close()
 	w.closeStdin()
+	if w.egressBroker != nil {
+		_ = w.egressBroker.Close()
+	}
+	if w.jailTmpDir != "" {
+		_ = os.RemoveAll(w.jailTmpDir)
+	}
 	w.releaseLease()
 	w.adapter.removeWorker(w)
 

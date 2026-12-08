@@ -48,7 +48,7 @@ func runConformanceCommand(ctx context.Context, args []string, stdout io.Writer)
 	fs := flag.NewFlagSet("conformance run", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	tierFlag := fs.String("tier", "harness", "Conformance tier to run: harness|jail|all")
-	sandboxFlag := fs.String("sandbox", "none", "Sandbox backend for jail tier: none|bwrap")
+	sandboxFlag := fs.String("sandbox", "none", "Sandbox backend for harness and jail tiers: none|bwrap")
 	propertiesFlag := fs.String("properties", "", "Optional comma-separated jail properties filter (e.g. P1,P8,P10)")
 	harnessFlag := fs.String("harness", "all", "Harnesses to run: all or comma-separated (tawl-native,claude-code,opencode)")
 	modeFlag := fs.String("mode", string(replaymodel.ModeReplay), "Model server mode: replay|record|live")
@@ -86,13 +86,9 @@ func runConformanceCommand(ctx context.Context, args []string, stdout io.Writer)
 		return fmt.Errorf("invalid --format %q (expected table|markdown|json)", *formatFlag)
 	}
 
-	var prov sandbox.Provider
-	if tier == "jail" || tier == "all" {
-		var err error
-		prov, err = resolveSandboxProvider(*sandboxFlag)
-		if err != nil {
-			return err
-		}
+	prov, err := resolveSandboxProvider(*sandboxFlag)
+	if err != nil {
+		return err
 	}
 
 	var propFilter []string
@@ -109,6 +105,7 @@ func runConformanceCommand(ctx context.Context, args []string, stdout io.Writer)
 		cfg := conformance.RunConfig{
 			Harnesses:       []string{*harnessFlag},
 			Mode:            mode,
+			Sandbox:         prov,
 			FakeClaudeBin:   strings.TrimSpace(*fakeClaude),
 			FakeOpenCodeBin: strings.TrimSpace(*fakeOpenCode),
 			RealHarnesses:   *realHarnesses,

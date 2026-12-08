@@ -11,7 +11,6 @@ import (
 
 	"github.com/tchoi2/tawl/internal/sandbox"
 	"github.com/tchoi2/tawl/internal/sandbox/broker"
-	internalSpec "github.com/tchoi2/tawl/internal/spec"
 )
 
 func TestExecConfigBridgeFieldsRoundTrip(t *testing.T) {
@@ -115,7 +114,7 @@ func TestBuildPlanBrokerAndInboundValidation(t *testing.T) {
 			if err == nil {
 				t.Fatalf("BuildPlan accepted forbidden BrokerHost %q", badHost)
 			}
-			if !errors.Is(err, internalSpec.ErrInvalidSpec) {
+			if !errors.Is(err, sandbox.ErrInvalidSpec) {
 				t.Fatalf("expected ErrInvalidSpec for BrokerHost %q, got %v", badHost, err)
 			}
 		})
@@ -128,7 +127,7 @@ func TestBuildPlanBrokerAndInboundValidation(t *testing.T) {
 			BrokerSocket: brokerSock,
 			VirtualHosts: []string{"replay.tawl.internal", "127.0.0.1"},
 		},
-	}, []string{"/bin/true"}, opts); !errors.Is(err, internalSpec.ErrInvalidSpec) {
+	}, []string{"/bin/true"}, opts); !errors.Is(err, sandbox.ErrInvalidSpec) {
 		t.Fatalf("expected ErrInvalidSpec for loopback virtual host, got %v", err)
 	}
 	for _, badURL := range []string{"http://127.0.0.1:18080", "http://localhost:18080", "http://[::1]:18080", "ftp://broker.tawl.internal"} {
@@ -138,7 +137,7 @@ func TestBuildPlanBrokerAndInboundValidation(t *testing.T) {
 				BrokerSocket: brokerSock,
 				BrokerURL:    badURL,
 			},
-		}, []string{"/bin/true"}, opts); !errors.Is(err, internalSpec.ErrInvalidSpec) {
+		}, []string{"/bin/true"}, opts); !errors.Is(err, sandbox.ErrInvalidSpec) {
 			t.Fatalf("expected ErrInvalidSpec for BrokerURL %q, got %v", badURL, err)
 		}
 	}
@@ -152,7 +151,7 @@ func TestBuildPlanBrokerAndInboundValidation(t *testing.T) {
 			InboundSocketDir:  inboundDir,
 			InboundTargetPort: 18080,
 		},
-	}, []string{"/bin/true"}, opts); !errors.Is(err, internalSpec.ErrInvalidSpec) {
+	}, []string{"/bin/true"}, opts); !errors.Is(err, sandbox.ErrInvalidSpec) {
 		t.Fatalf("expected ErrInvalidSpec for colliding broker/inbound ports, got %v", err)
 	}
 
@@ -165,7 +164,7 @@ func TestBuildPlanBrokerAndInboundValidation(t *testing.T) {
 				InboundSocketName: badName,
 				InboundTargetPort: 19090,
 			},
-		}, []string{"/bin/true"}, opts); !errors.Is(err, internalSpec.ErrInvalidSpec) {
+		}, []string{"/bin/true"}, opts); !errors.Is(err, sandbox.ErrInvalidSpec) {
 			t.Fatalf("expected ErrInvalidSpec for InboundSocketName %q, got %v", badName, err)
 		}
 	}

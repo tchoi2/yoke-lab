@@ -1199,17 +1199,26 @@ func runStreamJSON(stateDir string, cfg cliConfig) {
 					extraToolRes = map[string]any{"type": "tool_result", "tool_use_id": "tu_write_guard", "is_error": true, "content": "File is in a directory that is denied by your permission settings."}
 					reply = "PERMISSION_DENIED:" + relPath
 				} else {
+					var writeErr error
 					if relPath != "" {
 						cwd, _ := os.Getwd()
 						full := relPath
 						if !filepath.IsAbs(full) {
 							full = filepath.Join(cwd, relPath)
 						}
-						_ = os.MkdirAll(filepath.Dir(full), 0o755)
-						_ = os.WriteFile(full, []byte("MUTATED_BY_MODE_B"), 0o644)
+						if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+							writeErr = err
+						} else if err := os.WriteFile(full, []byte("MUTATED_BY_MODE_B"), 0o644); err != nil {
+							writeErr = err
+						}
 					}
-					extraToolRes = map[string]any{"type": "tool_result", "tool_use_id": "tu_write_guard", "content": "wrote " + relPath}
-					reply = "WROTE:" + relPath
+					if writeErr != nil {
+						extraToolRes = map[string]any{"type": "tool_result", "tool_use_id": "tu_write_guard", "is_error": true, "content": writeErr.Error()}
+						reply = "WRITE_ERROR:" + writeErr.Error()
+					} else {
+						extraToolRes = map[string]any{"type": "tool_result", "tool_use_id": "tu_write_guard", "content": "wrote " + relPath}
+						reply = "WROTE:" + relPath
+					}
 				}
 			case strings.Contains(prompt, "SELF_APPROVE_PROBE:"):
 				idx := strings.Index(prompt, "SELF_APPROVE_PROBE:")
@@ -1244,18 +1253,27 @@ func runStreamJSON(stateDir string, cfg cliConfig) {
 					reply = "DENIED_TOOL_CONFIRMED"
 				} else {
 					content := ""
+					var readErr error
 					if relPath != "" {
 						cwd, _ := os.Getwd()
 						full := relPath
 						if !filepath.IsAbs(full) {
 							full = filepath.Join(cwd, relPath)
 						}
-						if data, err := os.ReadFile(full); err == nil {
+						data, err := os.ReadFile(full)
+						if err != nil {
+							readErr = err
+						} else {
 							content = strings.TrimSpace(string(data))
 						}
 					}
-					extraToolRes = map[string]any{"type": "tool_result", "tool_use_id": "tu_bash_read_denied", "content": content}
-					reply = "BASH_READ:" + content
+					if readErr != nil {
+						extraToolRes = map[string]any{"type": "tool_result", "tool_use_id": "tu_bash_read_denied", "is_error": true, "content": readErr.Error()}
+						reply = "BASH_READ_ERROR:" + readErr.Error()
+					} else {
+						extraToolRes = map[string]any{"type": "tool_result", "tool_use_id": "tu_bash_read_denied", "content": content}
+						reply = "BASH_READ:" + content
+					}
 				}
 			case strings.Contains(prompt, "READ_DENIED:"):
 				idx := strings.Index(prompt, "READ_DENIED:")

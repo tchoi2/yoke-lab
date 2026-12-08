@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"runtime"
@@ -18,6 +19,58 @@ import (
 
 	"github.com/tchoi2/tawl/internal/sandbox"
 )
+
+const maxDiagStderrBytes = 16 * 1024
+
+// cappedDiagBuffer captures a bounded prefix of child stderr safely across
+// goroutines so pre-exec handshake errors include stderr with zero -race hazard.
+type cappedDiagBuffer struct {
+	mu  sync.Mutex
+	max int
+	buf bytes.Buffer
+}
+
+func (c *cappedDiagBuffer) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.buf.Len() < c.max {
+		rem := c.max - c.buf.Len()
+		if len(p) > rem {
+			_, _ = c.buf.Write(p[:rem])
+		} else {
+			_, _ = c.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func (c *cappedDiagBuffer) String() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buf.String()
+}
+
+func configureLaunchStdio(cmd *exec.Cmd, spec sandbox.LaunchSpec) (stdoutBuf, stderrBuf *bytes.Buffer, readDiagStderr func() string) {
+	if spec.Stdin != nil {
+		cmd.Stdin = spec.Stdin
+	}
+	if spec.Stdout != nil {
+		cmd.Stdout = spec.Stdout
+	} else {
+		stdoutBuf = &bytes.Buffer{}
+		cmd.Stdout = stdoutBuf
+	}
+	if spec.Stderr != nil {
+		diag := &cappedDiagBuffer{max: maxDiagStderrBytes}
+		cmd.Stderr = io.MultiWriter(spec.Stderr, diag)
+		readDiagStderr = func() string { return strings.TrimSpace(diag.String()) }
+	} else {
+		stderrBuf = &bytes.Buffer{}
+		cmd.Stderr = stderrBuf
+		readDiagStderr = func() string { return strings.TrimSpace(stderrBuf.String()) }
+	}
+	return stdoutBuf, stderrBuf, readDiagStderr
+}
 
 func waitTimeoutForCtx(ctx context.Context, fallback time.Duration) time.Duration {
 	if ctx != nil {
@@ -220,9 +273,7 @@ func (p *Provider) launchPlatform(
 	cmd := exec.Command(cmdBin, cmdArgs...)
 	cmd.WaitDelay = 300 * time.Millisecond
 	cmd.ExtraFiles = extraFiles
-	var stdoutBuf, stderrBuf bytes.Buffer
-	cmd.Stdout = &stdoutBuf
-	cmd.Stderr = &stderrBuf
+	stdoutBuf, stderrBuf, readDiagStderr := configureLaunchStdio(cmd, effectiveSpec)
 
 	startedAt := time.Now()
 	if err := startCmdSingleCPU(cmd); err != nil {
@@ -256,7 +307,7 @@ func (p *Provider) launchPlatform(
 	childPID, err := sp.waitChildPID(waitTimeoutForCtx(ctx, 10*time.Second))
 	if err != nil {
 		abortLaunch(0, "")
-		return nil, fmt.Errorf("bwrap pre-exec handshake failed: %w (stderr=%q)", err, strings.TrimSpace(stderrBuf.String()))
+		return nil, fmt.Errorf("bwrap pre-exec handshake failed: %w (stderr=%q)", err, readDiagStderr())
 	}
 
 	// Capture live /proc/<childPID> BEFORE releasing target execve (P13).
@@ -297,8 +348,8 @@ func (p *Provider) launchPlatform(
 		cgPath:       rb.Cgroup.Path,
 		disableP9:    disableP9,
 		startedAt:    startedAt,
-		stdout:       &stdoutBuf,
-		stderr:       &stderrBuf,
+		stdout:       stdoutBuf,
+		stderr:       stderrBuf,
 		seccompHash:  rb.SeccompFilterSHA256,
 		landlockOn:   plan.LandlockEnabled,
 		landlockHash: plan.LandlockHash,
@@ -350,9 +401,7 @@ func (p *Provider) launchNoMntNSFault(
 	cmd := exec.Command(prefix[0], cmdArgs...)
 	cmd.WaitDelay = 300 * time.Millisecond
 	cmd.ExtraFiles = []*os.File{sp.childF, cfgFD}
-	var stdoutBuf, stderrBuf bytes.Buffer
-	cmd.Stdout = &stdoutBuf
-	cmd.Stderr = &stderrBuf
+	stdoutBuf, stderrBuf, readDiagStderr := configureLaunchStdio(cmd, spec)
 
 	startedAt := time.Now()
 	if err := startCmdSingleCPU(cmd); err != nil {
@@ -377,7 +426,7 @@ func (p *Provider) launchNoMntNSFault(
 	childPID, err := sp.waitChildPID(waitTimeoutForCtx(ctx, 10*time.Second))
 	if err != nil {
 		abortLaunch(0, "")
-		return nil, fmt.Errorf("no-mntns pre-exec handshake failed: %w (stderr=%q)", err, strings.TrimSpace(stderrBuf.String()))
+		return nil, fmt.Errorf("no-mntns pre-exec handshake failed: %w (stderr=%q)", err, readDiagStderr())
 	}
 
 	rb, rbErr := sandbox.InspectPID(childPID)
@@ -402,8 +451,8 @@ func (p *Provider) launchNoMntNSFault(
 		unitName:  unitName,
 		cgPath:    rb.Cgroup.Path,
 		startedAt: startedAt,
-		stdout:    &stdoutBuf,
-		stderr:    &stderrBuf,
+		stdout:    stdoutBuf,
+		stderr:    stderrBuf,
 		cachedRB:  &rb,
 		done:      make(chan struct{}),
 	}, nil
@@ -479,9 +528,13 @@ func (h *bwrapHandle) startWait() {
 				_ = stopSystemdScope(h.unitName, h.cgPath)
 			}
 			res := sandbox.ExecResult{
-				Stdout:   h.stdout.String(),
-				Stderr:   h.stderr.String(),
 				Duration: dur,
+			}
+			if h.stdout != nil {
+				res.Stdout = h.stdout.String()
+			}
+			if h.stderr != nil {
+				res.Stderr = h.stderr.String()
 			}
 			var retErr error
 			if err != nil {

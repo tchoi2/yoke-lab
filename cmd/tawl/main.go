@@ -30,6 +30,7 @@ import (
 	"github.com/tchoi2/tawl/internal/jumpfeed"
 	"github.com/tchoi2/tawl/internal/orchestrator"
 	"github.com/tchoi2/tawl/internal/provider"
+	"github.com/tchoi2/tawl/internal/sandbox"
 	"github.com/tchoi2/tawl/internal/sandbox/bwrap"
 	"github.com/tchoi2/tawl/internal/sessionmanager"
 	"github.com/tchoi2/tawl/internal/store"
@@ -579,22 +580,49 @@ func cmdServe(args []string) error {
 	serveCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	var (
+		activeSandbox sandbox.Provider
+		runtimeIso    = "I1"
+	)
+	bwrapProv := bwrap.NewProvider()
+	prereqCtx, prereqCancel := context.WithTimeout(serveCtx, 5*time.Second)
+	prereqs := bwrapProv.Prerequisites(prereqCtx)
+	prereqCancel()
+	if prereqs.Supported {
+		activeSandbox = bwrapProv
+		runtimeIso = bwrapProv.IsolationLevel()
+		fmt.Fprintf(os.Stderr, "tawl serve: isolation=%s sandbox=%s enabled (%s)\n", runtimeIso, bwrapProv.Name(), prereqs.Detail)
+	} else {
+		missing := strings.Join(prereqs.Missing, ", ")
+		if missing == "" {
+			missing = prereqs.Detail
+		}
+		fmt.Fprintf(os.Stderr, "tawl serve: isolation=I1 advisory mode (I2 bwrap unavailable: %s)\n", missing)
+	}
+
 	natAdp, err := native.New(native.Config{
 		Store:       dstore,
 		Provider:    prov,
 		BaseConfig:  cfg,
 		SessionsDir: cfg.SessionsDir(),
+		Sandbox:     activeSandbox,
 	})
 	if err != nil {
 		return err
 	}
 	defer natAdp.Close()
 
-	ccAdp, err := claudecode.New(claudecode.Config{Store: dstore})
+	ccAdp, err := claudecode.New(claudecode.Config{
+		Store:   dstore,
+		Sandbox: activeSandbox,
+	})
 	if err != nil {
 		return err
 	}
-	ocAdp, err := opencode.New(opencode.Config{Store: dstore})
+	ocAdp, err := opencode.New(opencode.Config{
+		Store:   dstore,
+		Sandbox: activeSandbox,
+	})
 	if err != nil {
 		return err
 	}
@@ -602,12 +630,16 @@ func cmdServe(args []string) error {
 
 	defaultWorkDir, _ := os.Getwd()
 	drv := orchestrator.NewLocalPlacementDriver(dstore, defaultWorkDir, natAdp, ccAdp, ocAdp)
+	if activeSandbox != nil {
+		drv.SetSandbox(activeSandbox)
+	}
 	orch, err := orchestrator.New(orchestrator.Config{
 		Store:                 dstore,
 		Driver:                drv,
 		Provider:              prov,
 		SpecIndex:             mgr.SpecIndex(),
 		Descriptors:           mgr.DescriptorCatalog(),
+		RuntimeIsolation:      runtimeIso,
 		DailyBudgetUSD:        cfg.DailyBudgetUSD,
 		OnParentInboxEnqueued: func(id string) { _ = mgr.ReconcileAgentPendingInbox(id) },
 	})

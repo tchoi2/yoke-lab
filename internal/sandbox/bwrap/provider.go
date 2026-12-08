@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"github.com/tchoi2/tawl/internal/sandbox"
-	internalSpec "github.com/tchoi2/tawl/internal/spec"
 )
 
 var _ sandbox.Provider = (*Provider)(nil)
@@ -82,7 +81,7 @@ func (p *Provider) Prerequisites(ctx context.Context) sandbox.PrereqReport {
 // and returns the supervised Handle.
 func (p *Provider) Launch(ctx context.Context, spec sandbox.LaunchSpec, argv []string) (sandbox.Handle, error) {
 	if len(argv) == 0 || strings.TrimSpace(argv[0]) == "" {
-		return nil, fmt.Errorf("bwrap launch requires non-empty argv: %w", internalSpec.ErrInvalidSpec)
+		return nil, fmt.Errorf("bwrap launch requires non-empty argv: %w", sandbox.ErrInvalidSpec)
 	}
 
 	var (
@@ -114,7 +113,7 @@ func enforceFailClosed(provName, provLevel string, prereqs sandbox.PrereqReport,
 
 	if dp := strings.ToLower(strings.TrimSpace(spec.Fault.DisablePrereq)); dp != "" {
 		return fmt.Errorf("%s: required prerequisite %q disabled (fail-closed, no I1 fallback): %w",
-			provName, dp, internalSpec.ErrInsufficientIsolation)
+			provName, dp, sandbox.ErrInsufficientIsolation)
 	}
 
 	if !prereqs.Supported {
@@ -123,18 +122,18 @@ func enforceFailClosed(provName, provLevel string, prereqs sandbox.PrereqReport,
 			missing = prereqs.Detail
 		}
 		return fmt.Errorf("%s: host prerequisites not met (%s): %w",
-			provName, missing, internalSpec.ErrInsufficientIsolation)
+			provName, missing, sandbox.ErrInsufficientIsolation)
 	}
 
 	if minIso := strings.TrimSpace(spec.MinIsolation); minIso != "" {
 		minRank, ok := sandbox.IsolationRank(minIso)
 		if !ok {
-			return fmt.Errorf("invalid min_isolation %q: %w", minIso, internalSpec.ErrInvalidSpec)
+			return fmt.Errorf("invalid min_isolation %q: %w", minIso, sandbox.ErrInvalidSpec)
 		}
 		provRank, _ := sandbox.IsolationRank(provLevel)
 		if provRank < minRank {
 			return fmt.Errorf("%s provides %s, below required min_isolation %s: %w",
-				provName, provLevel, minIso, internalSpec.ErrInsufficientIsolation)
+				provName, provLevel, minIso, sandbox.ErrInsufficientIsolation)
 		}
 	}
 	return nil

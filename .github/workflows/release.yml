@@ -131,18 +131,30 @@ jobs:
           echo "user_cgroup_controllers: $(cat "${CG_USER}/cgroup.controllers" 2>/dev/null || echo missing)"
           echo "user_cgroup_subtree_control: $(cat "${CG_USER}/cgroup.subtree_control" 2>/dev/null || echo missing)"
 
-      - name: Run real-kernel bwrap TCB mutation, broker, and full conformance tests (must never skip)
+      - name: Run real-kernel bwrap TCB mutation, broker, orchestrator, and conformance tests (must never skip)
         env:
           TAWL_REQUIRE_JAIL_TESTS: "1"
-        run: go test -race -count=1 -v ./internal/sandbox/bwrap/... ./internal/sandbox/broker/...
+        run: go test -race -count=1 -v ./internal/sandbox/bwrap/... ./internal/sandbox/broker/... ./internal/orchestrator/... ./internal/conformance/...
 
-      - name: Build static CLI and run live jail conformance against bwrap
+      - name: Build static CLI and run live jail + 33-task jailed harness conformance gates against bwrap
         env:
           TAWL_REQUIRE_JAIL_TESTS: "1"
         run: |
+          set -euo pipefail
           CGO_ENABLED=0 go build -o /tmp/tawl-ci ./cmd/tawl
+          CGO_ENABLED=0 go build -o /tmp/fake-claude-ci ./scripts/fake-claude
+          CGO_ENABLED=0 go build -o /tmp/fake-opencode-ci ./scripts/fake-opencode
+          trap 'rm -f /tmp/tawl-ci /tmp/fake-claude-ci /tmp/fake-opencode-ci /tmp/tawl-harness-gate.txt' EXIT
+
           /tmp/tawl-ci conformance run --tier jail --sandbox bwrap --format table
-          rm -f /tmp/tawl-ci
+
+          /tmp/tawl-ci conformance run \
+            --tier harness \
+            --sandbox bwrap \
+            --fake-claude /tmp/fake-claude-ci \
+            --fake-opencode /tmp/fake-opencode-ci \
+            --format table | tee /tmp/tawl-harness-gate.txt
+          grep -q 'PASS=33 FAIL=0 GAP=0 SKIP=0' /tmp/tawl-harness-gate.txt
 
   release:
     needs: test

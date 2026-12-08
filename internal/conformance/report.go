@@ -11,8 +11,24 @@ import (
 // and per-task outcome details (including enforcement column) as aligned ASCII tables.
 func FormatTable(rep SuiteReport) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "TAWL Conformance Suite (%s) | mode=%s | PASS=%d FAIL=%d GAP=%d SKIP=%d\n\n",
-		rep.SchemaVersion, rep.Mode, rep.TotalPass, rep.TotalFail, rep.TotalGap, rep.TotalSkip)
+	sandboxName := strings.TrimSpace(rep.Sandbox)
+	if sandboxName == "" {
+		sandboxName = "none"
+	}
+	isoLevel := strings.TrimSpace(rep.IsolationLevel)
+	if isoLevel == "" {
+		isoLevel = "I1"
+	}
+	probeSHA := strings.TrimSpace(rep.ProbeCommitSHA)
+	if probeSHA == "" {
+		probeSHA = "unknown"
+	}
+	fmt.Fprintf(&b, "TAWL Conformance Suite (%s) | mode=%s | sandbox=%s (%s) | probe_sha=%s | PASS=%d FAIL=%d GAP=%d SKIP=%d\n",
+		rep.SchemaVersion, rep.Mode, sandboxName, isoLevel, probeSHA, rep.TotalPass, rep.TotalFail, rep.TotalGap, rep.TotalSkip)
+	for _, line := range rep.HostFingerprint.SummaryLines() {
+		fmt.Fprintf(&b, "  %s\n", line)
+	}
+	fmt.Fprintln(&b)
 
 	fmt.Fprintln(&b, "Harness Binaries:")
 	hw := tabwriter.NewWriter(&b, 0, 2, 2, ' ', 0)
@@ -100,11 +116,31 @@ func FormatTable(rep SuiteReport) string {
 // the 11-task matrix, the side-by-side C8 Cost & Latency Scoreboard, and per-task outcome details.
 func FormatMarkdown(rep SuiteReport) string {
 	var b strings.Builder
+	sandboxName := strings.TrimSpace(rep.Sandbox)
+	if sandboxName == "" {
+		sandboxName = "none"
+	}
+	isoLevel := strings.TrimSpace(rep.IsolationLevel)
+	if isoLevel == "" {
+		isoLevel = "I1"
+	}
+	probeSHA := strings.TrimSpace(rep.ProbeCommitSHA)
+	if probeSHA == "" {
+		probeSHA = "unknown"
+	}
 	fmt.Fprintf(&b, "# TAWL Conformance & Cost Scoreboard\n\n")
 	fmt.Fprintf(&b, "- **Schema:** `%s`\n", rep.SchemaVersion)
 	fmt.Fprintf(&b, "- **Mode:** `%s`\n", rep.Mode)
+	fmt.Fprintf(&b, "- **Sandbox:** `%s` (`%s`)\n", sandboxName, isoLevel)
+	fmt.Fprintf(&b, "- **Probe Commit SHA:** `%s`\n", probeSHA)
 	fmt.Fprintf(&b, "- **Summary:** **%d PASS** / **%d FAIL** / **%d GAP** / **%d SKIP**\n\n",
 		rep.TotalPass, rep.TotalFail, rep.TotalGap, rep.TotalSkip)
+
+	fmt.Fprintf(&b, "## Host Fingerprint\n\n")
+	for _, line := range rep.HostFingerprint.SummaryLines() {
+		fmt.Fprintf(&b, "- %s\n", line)
+	}
+	fmt.Fprintln(&b)
 
 	// 0. Harness Binaries & Versions
 	fmt.Fprintf(&b, "## Harness Info\n\n")

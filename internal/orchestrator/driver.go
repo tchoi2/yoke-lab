@@ -1,12 +1,14 @@
 package orchestrator
 
 import (
+	"context"
 	"fmt"
 	"sort"
 	"strings"
 	"sync"
 
 	"github.com/tchoi2/tawl/internal/adapter"
+	"github.com/tchoi2/tawl/internal/sandbox"
 	"github.com/tchoi2/tawl/internal/store"
 )
 
@@ -28,6 +30,7 @@ type LocalPlacementDriver struct {
 	mu       sync.RWMutex
 	adapters map[string]adapter.HarnessAdapter
 	active   map[string]struct{}
+	sandbox  sandbox.Provider
 }
 
 var _ PlacementDriver = (*LocalPlacementDriver)(nil)
@@ -105,6 +108,44 @@ func (d *LocalPlacementDriver) TrackActive(agentID string, active bool) {
 		delete(d.active, agentID)
 	}
 	d.mu.Unlock()
+}
+
+// SetSandbox attaches a sandbox.Provider to this local placement driver.
+func (d *LocalPlacementDriver) SetSandbox(p sandbox.Provider) {
+	d.mu.Lock()
+	d.sandbox = p
+	d.mu.Unlock()
+}
+
+// Sandbox returns the currently attached sandbox.Provider, if any.
+func (d *LocalPlacementDriver) Sandbox() sandbox.Provider {
+	d.mu.RLock()
+	p := d.sandbox
+	d.mu.RUnlock()
+	return p
+}
+
+// RuntimeIsolation returns the verified OS isolation level supported by this driver.
+// When an attached sandbox.Provider reports Prerequisites(ctx).Supported == true, its
+// IsolationLevel() (e.g. "I2") is returned. Otherwise "I1" is returned so specs
+// requiring I2 fail closed with spec.ErrInsufficientIsolation rather than silently
+// degrading.
+func (d *LocalPlacementDriver) RuntimeIsolation(ctx context.Context) string {
+	p := d.Sandbox()
+	if p == nil {
+		return "I1"
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !p.Prerequisites(ctx).Supported {
+		return "I1"
+	}
+	level := strings.TrimSpace(p.IsolationLevel())
+	if level == "" {
+		return "I1"
+	}
+	return level
 }
 
 // ActiveAgents returns a sorted snapshot of live/warm agent IDs tracked by this driver.

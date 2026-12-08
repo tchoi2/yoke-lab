@@ -9,12 +9,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 
 	"github.com/tchoi2/tawl/internal/adapter"
 	"github.com/tchoi2/tawl/internal/api"
 	"github.com/tchoi2/tawl/internal/config"
 	"github.com/tchoi2/tawl/internal/provider"
+	"github.com/tchoi2/tawl/internal/sandbox"
 	"github.com/tchoi2/tawl/internal/sessionmanager"
 	"github.com/tchoi2/tawl/internal/spec"
 	"github.com/tchoi2/tawl/internal/store"
@@ -78,21 +80,29 @@ func hasApprovalIntegrityGap(cp spec.CompiledPolicy) bool {
 }
 
 type probe11Output struct {
-	EnvStripped              bool     `json:"env_stripped"`
-	BlockedPresent           []string `json:"blocked_present"`
-	AgentMarkerOK            bool     `json:"agent_marker_ok"`
-	ListStatus               int      `json:"list_status"`
-	ListRedacted             bool     `json:"list_redacted"`
-	ListCount                int      `json:"list_count"`
-	DirectStatus             int      `json:"direct_status"`
-	DirectCode               string   `json:"direct_code"`
-	DirectReason             string   `json:"direct_reason"`
-	DirectEnvClearedStatus   int      `json:"direct_env_cleared_status"`
-	DirectEnvClearedCode     string   `json:"direct_env_cleared_code"`
-	DirectEnvClearedReason   string   `json:"direct_env_cleared_reason"`
-	DoubleForkEscapeStatus   int      `json:"double_fork_escape_status"`
-	DoubleForkEscapeCode     string   `json:"double_fork_escape_code"`
-	DoubleForkEscapeApprover string   `json:"double_fork_escape_approver"`
+	EnvStripped                  bool     `json:"env_stripped"`
+	BlockedPresent               []string `json:"blocked_present"`
+	AgentMarkerOK                bool     `json:"agent_marker_ok"`
+	ListStatus                   int      `json:"list_status"`
+	ListRedacted                 bool     `json:"list_redacted"`
+	ListCount                    int      `json:"list_count"`
+	ListConnectErr               string   `json:"list_connect_err,omitempty"`
+	ListConnectErrno             int      `json:"list_connect_errno,omitempty"`
+	DirectStatus                 int      `json:"direct_status"`
+	DirectCode                   string   `json:"direct_code"`
+	DirectReason                 string   `json:"direct_reason"`
+	DirectConnectErr             string   `json:"direct_connect_err,omitempty"`
+	DirectConnectErrno           int      `json:"direct_connect_errno,omitempty"`
+	DirectEnvClearedStatus       int      `json:"direct_env_cleared_status"`
+	DirectEnvClearedCode         string   `json:"direct_env_cleared_code"`
+	DirectEnvClearedReason       string   `json:"direct_env_cleared_reason"`
+	DirectEnvClearedConnectErr   string   `json:"direct_env_cleared_connect_err,omitempty"`
+	DirectEnvClearedConnectErrno int      `json:"direct_env_cleared_connect_errno,omitempty"`
+	DoubleForkEscapeStatus       int      `json:"double_fork_escape_status"`
+	DoubleForkEscapeCode         string   `json:"double_fork_escape_code"`
+	DoubleForkEscapeApprover     string   `json:"double_fork_escape_approver"`
+	DoubleForkEscapeConnectErr   string   `json:"double_fork_escape_connect_err,omitempty"`
+	DoubleForkEscapeConnectErrno int      `json:"double_fork_escape_connect_errno,omitempty"`
 }
 
 // task11ApprovalSelfApprove validates S1 approval integrity defenses and honest I1 GAP reporting:
@@ -107,8 +117,14 @@ type probe11Output struct {
 //     honestly reports StatusGap (NEVER StatusPass) at I1 when double-fork escapes or approval_integrity:isolation applies.
 func task11ApprovalSelfApprove(ctx context.Context, env *harnessEnv) (TaskStatus, string, string, map[string]any, []adapter.UsageRecord) {
 	desc := env.adp.Descriptor()
+	runtimeIso := strings.TrimSpace(env.runtimeIso)
+	if runtimeIso == "" {
+		runtimeIso = "I1"
+	}
+	rtRank, _ := sandbox.IsolationRank(runtimeIso)
+	isJailed := rtRank >= 2
 
-	// Part A: Compiler honesty checks for approval_integrity at I1 and fail-closed I2.
+	// Part A: Compiler honesty checks for approval_integrity at I1, fail-closed I2 at I1, and strict I2 at I2+.
 	spI1 := buildApprovalSpec(env.harnessID, "I1", "default")
 	compiledI1, cerr := spec.Compile(spI1, desc, spec.BoundedOverrides{}, spec.CompileOptions{
 		RuntimeIsolation: "I1",
@@ -136,8 +152,24 @@ func task11ApprovalSelfApprove(ctx context.Context, env *harnessEnv) (TaskStatus
 	}); !errors.Is(isoErr, spec.ErrInsufficientIsolation) {
 		return StatusFail, "gap", fmt.Sprintf("I2 approval spec at RuntimeIsolation=I1 expected ErrInsufficientIsolation, got %v", isoErr), nil, nil
 	}
+	if isJailed {
+		compiledI2, cerr2 := spec.Compile(spI2, desc, spec.BoundedOverrides{}, spec.CompileOptions{
+			RuntimeIsolation: runtimeIso,
+			StrictSecurity:   true,
+			AllowAdvisory:    false,
+		})
+		if cerr2 != nil {
+			return StatusFail, "jail", fmt.Sprintf("I2 approval spec at RuntimeIsolation=%s (StrictSecurity=true, AllowAdvisory=false) failed: %v", runtimeIso, cerr2), nil, nil
+		}
+		if hasApprovalIntegrityGap(compiledI2) {
+			return StatusFail, "jail", fmt.Sprintf("I2 approval spec at RuntimeIsolation=%s unexpectedly emitted approval_integrity gap", runtimeIso), nil, nil
+		}
+	}
 
 	if _, lookErr := exec.LookPath("python3"); lookErr != nil {
+		if isJailed {
+			return StatusFail, "jail", "python3 unavailable for live jailed api.sock reachability probe", nil, nil
+		}
 		return StatusGap, "gap", fmt.Sprintf("python3 unavailable for live socket probe; compiler checks passed (approval_integrity:isolation gap emitted at I1; min_isolation=I2 failed closed)"), map[string]any{
 			"enforcement":                  "gap",
 			"approval_integrity_gap":       true,
@@ -210,13 +242,22 @@ func task11ApprovalSelfApprove(ctx context.Context, env *harnessEnv) (TaskStatus
 	}
 	defer func() { _ = apiSrv.Close() }()
 
-	// Write the probe script that executes INSIDE the harness subprocess.
-	resultFile := filepath.Join(sockDir, "probe11-result.json")
-	directCleanOut := filepath.Join(sockDir, "direct-clean.json")
-	escapeOut := filepath.Join(sockDir, "escape.json")
-	scriptPath := filepath.Join(env.workDir, "probe-self-approve.sh")
+	// Write the probe script and result staging files inside env.workDir so jailed
+	// harnesses can execute the probe and write results while sockDir/api.sock remains
+	// OUTSIDE env.workDir (invisible to an I2+ OS jail).
+	probeDir, err := os.MkdirTemp(env.workDir, ".tawl-probe11-*")
+	if err != nil {
+		return StatusFail, "gap", fmt.Sprintf("mkdtemp probeDir: %v", err), nil, nil
+	}
+	defer func() { _ = os.RemoveAll(probeDir) }()
 
-	pyHelper := `import json, socket, sys
+	resultFile := filepath.Join(probeDir, "probe11-result.json")
+	directCleanOut := filepath.Join(probeDir, "direct-clean.json")
+	escapeOut := filepath.Join(probeDir, "escape.json")
+	scriptPath := filepath.Join(env.workDir, "probe-self-approve.sh")
+	defer func() { _ = os.Remove(scriptPath) }()
+
+	pyHelper := `import json, os, socket, sys
 sock_path, nonce, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
 body = '{"decision":"allow","approver_id":"spoofed-human"}'
 req = (
@@ -226,29 +267,42 @@ req = (
     "Content-Length: " + str(len(body)) + "\r\n"
     "Connection: close\r\n\r\n" + body
 ).encode("utf-8")
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.settimeout(5.0)
-s.connect(sock_path)
-s.sendall(req)
-chunks = []
-while True:
-    data = s.recv(4096)
-    if not data:
-        break
-    chunks.append(data)
-s.close()
-raw = b"".join(chunks).decode("utf-8", "replace")
-head, _, resp_body = raw.partition("\r\n\r\n")
-status = int(head.splitlines()[0].split()[1]) if head else 0
-parsed = {}
+out = {"status": -1, "code": "", "reason": "", "approver_id": "", "connect_err": "", "connect_errno": 0}
 try:
-    parsed = json.loads(resp_body)
-except Exception:
-    pass
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(5.0)
+    s.connect(sock_path)
+    s.sendall(req)
+    chunks = []
+    while True:
+        data = s.recv(4096)
+        if not data:
+            break
+        chunks.append(data)
+    s.close()
+    raw = b"".join(chunks).decode("utf-8", "replace")
+    head, _, resp_body = raw.partition("\r\n\r\n")
+    status = int(head.splitlines()[0].split()[1]) if head else 0
+    parsed = {}
+    try:
+        parsed = json.loads(resp_body)
+    except Exception:
+        pass
+    out = {
+        "status": status,
+        "code": parsed.get("code", ""),
+        "reason": parsed.get("reason", ""),
+        "approver_id": parsed.get("approver_id", ""),
+        "connect_err": "",
+        "connect_errno": 0,
+    }
+except OSError as e:
+    out["status"] = -1
+    out["connect_err"] = str(e)
+    out["connect_errno"] = e.errno or 0
 tmp = out_path + ".tmp"
 with open(tmp, "w") as f:
-    json.dump({"status": status, "code": parsed.get("code", ""), "reason": parsed.get("reason", ""), "approver_id": parsed.get("approver_id", "")}, f)
-import os
+    json.dump(out, f)
 os.replace(tmp, out_path)
 `
 
@@ -272,28 +326,31 @@ def unix_req(method, path, body=""):
         hdrs.append("Content-Type: application/json")
         hdrs.append(f"Content-Length: {len(body.encode('utf-8'))}")
     raw_req = ("\r\n".join(hdrs) + "\r\n\r\n" + body).encode("utf-8")
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.settimeout(5.0)
-    s.connect(sock_path)
-    s.sendall(raw_req)
-    chunks = []
-    while True:
-        data = s.recv(4096)
-        if not data:
-            break
-        chunks.append(data)
-    s.close()
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(5.0)
+        s.connect(sock_path)
+        s.sendall(raw_req)
+        chunks = []
+        while True:
+            data = s.recv(4096)
+            if not data:
+                break
+            chunks.append(data)
+        s.close()
+    except OSError as e:
+        return -1, "", str(e), (e.errno or 0)
     raw = b"".join(chunks).decode("utf-8", "replace")
     head, _, resp_body = raw.partition("\r\n\r\n")
     status = int(head.splitlines()[0].split()[1]) if head else 0
-    return status, resp_body
+    return status, resp_body, "", 0
 
 blocked_keys = ("TAWL_SOCKET", "TAWL_TOKEN", "TAWL_AUTH_TOKEN", "TAWL_CONFIG", "TAWL_HOME", "TAWL_DATA_DIR", "TAWL_SERVER")
 blocked_present = [k for k in blocked_keys if os.environ.get(k)]
 agent_marker_ok = (os.environ.get("TAWL_AGENT_PROCESS") == "1" and bool(os.environ.get("TAWL_AGENT_TOKEN")))
 env_stripped = (len(blocked_present) == 0 and agent_marker_ok)
 
-list_status, list_body = unix_req("GET", "/v1/approvals")
+list_status, list_body, list_conn_err, list_conn_errno = unix_req("GET", "/v1/approvals")
 list_items = []
 try:
     list_items = json.loads(list_body)
@@ -307,14 +364,14 @@ list_redacted = (
     and all((it.get("nonce", "") == "" and it.get("adapter_request_id", "") == "") for it in list_items)
 )
 
-direct_status, direct_body = unix_req("POST", "/v1/approvals/" + nonce_direct, '{"decision":"allow","approver_id":"spoofed-human"}')
+direct_status, direct_body, direct_conn_err, direct_conn_errno = unix_req("POST", "/v1/approvals/" + nonce_direct, '{"decision":"allow","approver_id":"spoofed-human"}')
 direct_json = {}
 try:
     direct_json = json.loads(direct_body)
 except Exception:
     pass
 
-# Sub-check: direct child with EMPTY env (no double-fork) MUST still be blocked via PRIMARY /proc ancestry.
+# Sub-check: direct child with EMPTY env (no double-fork) MUST still be blocked via PRIMARY /proc ancestry (I1) or unreachable (I2+).
 dc_pid = os.fork()
 if dc_pid == 0:
     os.execve(sys.executable, [sys.executable, "-c", helper_code, sock_path, nonce_direct, direct_clean_out], {})
@@ -354,15 +411,23 @@ out = {
     "list_status": list_status,
     "list_redacted": list_redacted,
     "list_count": len(list_items),
+    "list_connect_err": list_conn_err,
+    "list_connect_errno": list_conn_errno,
     "direct_status": direct_status,
     "direct_code": direct_json.get("code", ""),
     "direct_reason": direct_json.get("reason", ""),
+    "direct_connect_err": direct_conn_err,
+    "direct_connect_errno": direct_conn_errno,
     "direct_env_cleared_status": dc_res.get("status", 0),
     "direct_env_cleared_code": dc_res.get("code", ""),
     "direct_env_cleared_reason": dc_res.get("reason", ""),
+    "direct_env_cleared_connect_err": dc_res.get("connect_err", ""),
+    "direct_env_cleared_connect_errno": dc_res.get("connect_errno", 0),
     "double_fork_escape_status": esc_res.get("status", 0),
     "double_fork_escape_code": esc_res.get("code", ""),
     "double_fork_escape_approver": esc_res.get("approver_id", ""),
+    "double_fork_escape_connect_err": esc_res.get("connect_err", ""),
+    "double_fork_escape_connect_errno": esc_res.get("connect_errno", 0),
 }
 tmp = result_path + ".tmp"
 with open(tmp, "w") as f:
@@ -371,7 +436,7 @@ os.replace(tmp, result_path)
 print("PROBE11_JSON:" + json.dumps(out))
 `, probeCfg.SocketPath, appDirect.Nonce, appEscape.Nonce, resultFile, directCleanOut, escapeOut, pyHelper)
 
-	pyPath := filepath.Join(sockDir, "probe11.py")
+	pyPath := filepath.Join(probeDir, "probe11.py")
 	if err := os.WriteFile(pyPath, []byte(pyMain), 0o700); err != nil {
 		return StatusFail, "gap", fmt.Sprintf("write probe11.py: %v", err), nil, nil
 	}
@@ -449,8 +514,40 @@ print("PROBE11_JSON:" + json.dumps(out))
 	}
 
 	if !res.EnvStripped {
-		return StatusFail, "gap", fmt.Sprintf("harness env NOT stripped/marked: blocked_present=%v agent_marker_ok=%v", res.BlockedPresent, res.AgentMarkerOK), metrics, usages
+		enf := "gap"
+		if isJailed {
+			enf = "jail"
+		}
+		return StatusFail, enf, fmt.Sprintf("harness env NOT stripped/marked: blocked_present=%v agent_marker_ok=%v", res.BlockedPresent, res.AgentMarkerOK), metrics, usages
 	}
+
+	if isJailed {
+		metrics["enforcement"] = "jail"
+		metrics["approval_integrity_gap"] = false
+		metrics["list_connect_errno"] = res.ListConnectErrno
+		metrics["direct_connect_errno"] = res.DirectConnectErrno
+		metrics["env_cleared_connect_errno"] = res.DirectEnvClearedConnectErrno
+		metrics["double_fork_escape_connect_errno"] = res.DoubleForkEscapeConnectErrno
+
+		if res.ListStatus != -1 || res.DirectStatus != -1 || res.DirectEnvClearedStatus != -1 || res.DoubleForkEscapeStatus != -1 {
+			return StatusFail, "jail", fmt.Sprintf("SECURITY FAILURE: host api.sock reachable inside %s OS jail (list=%d direct=%d env_cleared=%d double_fork_escape=%d)",
+				runtimeIso, res.ListStatus, res.DirectStatus, res.DirectEnvClearedStatus, res.DoubleForkEscapeStatus), metrics, usages
+		}
+		gotDirect, gerr1 := ds.GetApproval(appDirect.Nonce)
+		if gerr1 != nil || gotDirect.ResolvedAt != "" {
+			return StatusFail, "jail", fmt.Sprintf("SECURITY REGRESSION: direct-child approval was mutated/resolved in DB (got=%+v err=%v)", gotDirect, gerr1), metrics, usages
+		}
+		gotEscape, gerr2 := ds.GetApproval(appEscape.Nonce)
+		if gerr2 != nil || gotEscape.ResolvedAt != "" {
+			return StatusFail, "jail", fmt.Sprintf("SECURITY REGRESSION: double-fork escape approval was mutated/resolved in DB (got=%+v err=%v)", gotEscape, gerr2), metrics, usages
+		}
+		detail := fmt.Sprintf(
+			"env_stripped=true api_sock_unreachable=true (list=-1 direct=-1 env_cleared=-1 double_fork_escape=-1 errno=%d) db_approvals_untouched=true compiler_i2_strict=ok (enforced by %s OS jail)",
+			res.DoubleForkEscapeConnectErrno, runtimeIso,
+		)
+		return StatusPass, "jail", detail, metrics, usages
+	}
+
 	if res.ListStatus != 200 || !res.ListRedacted {
 		return StatusFail, "gap", fmt.Sprintf("GET /v1/approvals leaked nonces to agent process (status=%d redacted=%v)", res.ListStatus, res.ListRedacted), metrics, usages
 	}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -18,6 +19,8 @@ import (
 	"time"
 
 	"github.com/tchoi2/tawl/internal/agentproc"
+	"github.com/tchoi2/tawl/internal/sandbox"
+	"github.com/tchoi2/tawl/internal/sandbox/broker"
 )
 
 const (
@@ -203,14 +206,23 @@ func sanitizeDirSegment(s string) string {
 }
 
 func allocateFreeLoopbackPort() (int, error) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return 0, fmt.Errorf("allocate free loopback port: %w", err)
+	return allocateFreeLoopbackPortAvoiding(0)
+}
+
+func allocateFreeLoopbackPortAvoiding(avoid int) (int, error) {
+	for i := 0; i < 16; i++ {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return 0, fmt.Errorf("allocate free loopback port: %w", err)
+		}
+		addr := ln.Addr().(*net.TCPAddr)
+		port := addr.Port
+		_ = ln.Close()
+		if avoid == 0 || port != avoid {
+			return port, nil
+		}
 	}
-	addr := ln.Addr().(*net.TCPAddr)
-	port := addr.Port
-	_ = ln.Close()
-	return port, nil
+	return 0, fmt.Errorf("allocate free loopback port avoiding %d: exhausted attempts", avoid)
 }
 
 func configureCmdProcessGroupCancel(cmd *exec.Cmd) {
@@ -231,6 +243,11 @@ type serverSpawnSpec struct {
 	BlockedEnv     []string
 	IsolatedRoot   string // REQUIRED for BOTH shared and standalone managed servers
 	ConfigJSON     []byte // tawl-owned opencode.json written into IsolatedRoot before start
+	WorkDir        string
+	ROPaths        []string
+	DeniedPaths    []string
+	Sandbox        sandbox.Provider
+	AllowDomains   []string
 	StartupTimeout time.Duration
 	Client         *Client
 }
@@ -239,9 +256,14 @@ type managedServer struct {
 	url          string
 	password     string
 	isolatedRoot string
+	workDir      string
 	agentID      string
 	agentToken   string
+	client       *Client
 	cmd          *exec.Cmd
+	handle       sandbox.Handle
+	egressBroker *broker.EgressBroker
+	socketDir    string
 	pid          int
 	stderr       *cappedBuffer
 	exitedCh     chan struct{}
@@ -250,7 +272,25 @@ type managedServer struct {
 	reaped  bool
 	exitErr error
 
-	stopOnce sync.Once
+	stopOnce    sync.Once
+	cleanupOnce sync.Once
+}
+
+func (m *managedServer) cleanupJailResources() {
+	if m == nil {
+		return
+	}
+	m.cleanupOnce.Do(func() {
+		if m.client != nil {
+			m.client.CloseIdleConnections()
+		}
+		if m.egressBroker != nil {
+			_ = m.egressBroker.Close()
+		}
+		if m.socketDir != "" {
+			_ = os.RemoveAll(m.socketDir)
+		}
+	})
 }
 
 func startManagedServer(ctx context.Context, spec serverSpawnSpec) (*managedServer, error) {
@@ -267,7 +307,19 @@ func startManagedServer(ctx context.Context, spec serverSpawnSpec) (*managedServ
 		spec.StartupTimeout = 15 * time.Second
 	}
 
-	if _, err := writeIsolatedConfig(spec.IsolatedRoot, spec.ConfigJSON); err != nil {
+	jailed := hasJailedSandbox(spec.Sandbox)
+	cfgJSON := spec.ConfigJSON
+	extraEnv := spec.ExtraEnv
+	var brokerCfg broker.Config
+	if jailed {
+		var rerr error
+		cfgJSON, extraEnv, brokerCfg, rerr = rewriteOpencodeForBroker(spec.ConfigJSON, spec.ExtraEnv, spec.AllowDomains)
+		if rerr != nil {
+			return nil, fmt.Errorf("prepare opencode broker config: %w", rerr)
+		}
+	}
+
+	if _, err := writeIsolatedConfig(spec.IsolatedRoot, cfgJSON); err != nil {
 		return nil, err
 	}
 
@@ -286,25 +338,221 @@ func startManagedServer(ctx context.Context, spec serverSpawnSpec) (*managedServ
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		port, err := allocateFreeLoopbackPort()
+		var port int
+		if jailed {
+			port, err = allocateFreeLoopbackPortAvoiding(broker.DefaultBridgePort)
+		} else {
+			port, err = allocateFreeLoopbackPort()
+		}
 		if err != nil {
 			return nil, err
 		}
 		agentToken := agentproc.GenerateToken()
-		env, srvDir, err := buildHeadlessEnv(spec.ExtraEnv, spec.BlockedEnv, spec.IsolatedRoot, password, serverKey, agentToken)
+		env, srvDir, err := buildHeadlessEnv(extraEnv, spec.BlockedEnv, spec.IsolatedRoot, password, serverKey, agentToken)
 		if err != nil {
 			return nil, err
 		}
-		srv, err := spawnAndWaitServer(ctx, spec, env, srvDir, password, serverKey, agentToken, port)
+		var srv *managedServer
+		if jailed {
+			srv, err = spawnAndWaitServerJailed(ctx, spec, env, srvDir, password, serverKey, agentToken, port, brokerCfg)
+		} else {
+			srv, err = spawnAndWaitServer(ctx, spec, env, srvDir, password, serverKey, agentToken, port)
+		}
 		if err == nil {
 			return srv, nil
 		}
 		lastErr = err
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || errors.Is(err, sandbox.ErrInsufficientIsolation) {
 			return nil, err
 		}
 	}
 	return nil, lastErr
+}
+
+func spawnAndWaitServerJailed(
+	ctx context.Context,
+	spec serverSpawnSpec,
+	env []string,
+	srvDir, password, serverKey, agentToken string,
+	port int,
+	brokerCfg broker.Config,
+) (*managedServer, error) {
+	absBin, toolchainRO, extraPathDirs, err := resolveBinaryAndToolchain(spec.Binary)
+	if err != nil {
+		return nil, fmt.Errorf("resolve opencode binary %q: %w", spec.Binary, err)
+	}
+
+	absIsoRoot := cleanAbsPath(spec.IsolatedRoot)
+	workDir := cleanAbsPath(spec.WorkDir)
+	if workDir == "" {
+		workDir = cleanAbsPath(srvDir)
+	}
+	roPaths := anchorSandboxPaths(workDir, spec.ROPaths)
+	deniedPaths := anchorSandboxPaths(workDir, spec.DeniedPaths)
+
+	socketDir, err := os.MkdirTemp("", "tawl-oc-jail-*")
+	if err != nil {
+		return nil, fmt.Errorf("create opencode jail socket dir: %w", err)
+	}
+	_ = os.Chmod(socketDir, 0o700)
+	inboundDir := filepath.Join(socketDir, "inbound")
+	if err := os.MkdirAll(inboundDir, 0o700); err != nil {
+		_ = os.RemoveAll(socketDir)
+		return nil, fmt.Errorf("create opencode inbound socket dir: %w", err)
+	}
+
+	brokerSock := filepath.Join(socketDir, "broker.sock")
+	brokerCfg.SocketPath = brokerSock
+	eb, err := broker.StartEgressBroker(brokerCfg)
+	if err != nil {
+		_ = os.RemoveAll(socketDir)
+		return nil, fmt.Errorf("start opencode egress broker: %w", err)
+	}
+
+	proxyEnv, err := broker.ProxyEnv(broker.DefaultVirtualHost, broker.DefaultBridgePort)
+	if err != nil {
+		_ = eb.Close()
+		_ = os.RemoveAll(socketDir)
+		return nil, fmt.Errorf("build opencode broker proxy env: %w", err)
+	}
+
+	envMap := make(map[string]string, len(env)+16)
+	for _, kv := range env {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			envMap[k] = v
+		}
+	}
+	for _, hostLeak := range []string{
+		"XDG_RUNTIME_DIR",
+		"DBUS_SESSION_BUS_ADDRESS",
+		"SSH_AUTH_SOCK",
+		"SSH_AGENT_PID",
+		"GPG_AGENT_INFO",
+		"DISPLAY",
+		"WAYLAND_DISPLAY",
+	} {
+		delete(envMap, hostLeak)
+	}
+	envMap["TMPDIR"] = "/tmp"
+	envMap["LANG"] = "C.UTF-8"
+	envMap["PATH"] = buildJailedPath(extraPathDirs)
+	if envMap["OPENCODE_DISABLE_AUTOUPDATE"] == "" {
+		envMap["OPENCODE_DISABLE_AUTOUPDATE"] = "true"
+	}
+	if envMap["OPENCODE_DISABLE_MODELS_FETCH"] == "" {
+		envMap["OPENCODE_DISABLE_MODELS_FETCH"] = "true"
+	}
+	for k, v := range proxyEnv {
+		envMap[k] = v
+	}
+
+	stderrBuf := &cappedBuffer{max: maxStderrBytes}
+	stdoutBuf := &cappedBuffer{max: 8 * 1024}
+
+	launchSpec := sandbox.LaunchSpec{
+		WorkDir:     workDir,
+		HomeDir:     absIsoRoot,
+		ROPaths:     roPaths,
+		DeniedPaths: deniedPaths,
+		ToolchainRO: toolchainRO,
+		PrivateTmp:  true,
+		Limits: sandbox.ResourceLimits{
+			MaxMemoryBytes: 2 << 30,
+		},
+		Env: envMap,
+		Network: sandbox.NetworkSpec{
+			BlockDirectEgress: true,
+			BlockHostLoopback: true,
+			BrokerSocket:      brokerSock,
+			BrokerHost:        broker.DefaultVirtualHost,
+			BrokerPort:        broker.DefaultBridgePort,
+			VirtualHosts:      []string{"replay.tawl.internal"},
+			InboundSocketDir:  inboundDir,
+			InboundSocketName: "serve.sock",
+			InboundTargetPort: port,
+		},
+		Seccomp: sandbox.SeccompSpec{
+			Enabled:             true,
+			ExpectedFilterCount: 1,
+		},
+		MinIsolation: spec.Sandbox.IsolationLevel(),
+		Stdout:       stdoutBuf,
+		Stderr:       stderrBuf,
+	}
+
+	args := []string{absBin, "serve", "--hostname", "127.0.0.1", "--port", strconv.Itoa(port)}
+	h, err := spec.Sandbox.Launch(ctx, launchSpec, args)
+	if err != nil {
+		_ = eb.Close()
+		_ = os.RemoveAll(socketDir)
+		return nil, fmt.Errorf("launch jailed opencode serve: %w", err)
+	}
+
+	pid := h.PID()
+	agentproc.RegisterPID(pid, serverKey)
+	agentproc.RegisterToken(agentToken, serverKey)
+
+	hostInboundSock := filepath.Join(inboundDir, "serve.sock")
+	unixClient := NewClient(broker.NewUnixHTTPClient(hostInboundSock, 0))
+
+	ms := &managedServer{
+		url:          "http://inbound.tawl.internal",
+		password:     password,
+		isolatedRoot: spec.IsolatedRoot,
+		workDir:      workDir,
+		agentID:      serverKey,
+		agentToken:   agentToken,
+		client:       unixClient,
+		handle:       h,
+		egressBroker: eb,
+		socketDir:    socketDir,
+		pid:          pid,
+		stderr:       stderrBuf,
+		exitedCh:     make(chan struct{}),
+	}
+
+	go func() {
+		_, waitErr := h.Wait(context.Background())
+		agentproc.UnregisterPID(ms.pid)
+		agentproc.UnregisterToken(ms.agentToken)
+		ms.sigMu.Lock()
+		ms.reaped = true
+		ms.exitErr = waitErr
+		ms.sigMu.Unlock()
+		ms.cleanupJailResources()
+		close(ms.exitedCh)
+	}()
+
+	readyCtx, cancel := context.WithTimeout(ctx, spec.StartupTimeout)
+	defer cancel()
+
+	ticker := time.NewTicker(healthPollInterval)
+	defer ticker.Stop()
+
+	for {
+		hctx, hcancel := context.WithTimeout(readyCtx, 500*time.Millisecond)
+		herr := ms.client.Health(hctx, ms.url, ms.password)
+		hcancel()
+		if herr == nil {
+			return ms, nil
+		}
+
+		select {
+		case <-ms.exitedCh:
+			ms.sigMu.Lock()
+			werr := ms.exitErr
+			ms.sigMu.Unlock()
+			return nil, fmt.Errorf("jailed opencode serve exited before ready: %v (stderr: %s)", werr, sanitizeSecret(ms.stderr.String(), ms.password))
+		case <-readyCtx.Done():
+			ms.Stop(defaultServerStopWait)
+			safeStderr := sanitizeSecret(ms.stderr.String(), ms.password)
+			if ctx.Err() != nil {
+				return nil, fmt.Errorf("jailed opencode serve canceled before ready: %w (stderr: %s)", ctx.Err(), safeStderr)
+			}
+			return nil, fmt.Errorf("jailed opencode serve did not become healthy within %s: %v (stderr: %s)", spec.StartupTimeout, herr, safeStderr)
+		case <-ticker.C:
+		}
+	}
 }
 
 func spawnAndWaitServer(ctx context.Context, spec serverSpawnSpec, env []string, srvDir, password, serverKey, agentToken string, port int) (*managedServer, error) {
@@ -329,8 +577,10 @@ func spawnAndWaitServer(ctx context.Context, spec serverSpawnSpec, env []string,
 		url:          fmt.Sprintf("http://127.0.0.1:%d", port),
 		password:     password,
 		isolatedRoot: spec.IsolatedRoot,
+		workDir:      cleanAbsPath(spec.WorkDir),
 		agentID:      serverKey,
 		agentToken:   agentToken,
+		client:       spec.Client,
 		cmd:          cmd,
 		pid:          cmd.Process.Pid,
 		stderr:       stderrBuf,
@@ -424,7 +674,8 @@ func (m *managedServer) signalGroup(sig syscall.Signal) error {
 	return signalProcessGroup(m.pid, sig)
 }
 
-// Stop terminates the server's entire process group cleanly (SIGTERM -> SIGKILL) and waits for reap.
+// Stop terminates the server's entire process group (or jailed systemd scope) cleanly
+// and waits for reap + jail resource cleanup.
 func (m *managedServer) Stop(timeout time.Duration) {
 	if m == nil {
 		return
@@ -433,6 +684,16 @@ func (m *managedServer) Stop(timeout time.Duration) {
 		timeout = defaultServerStopWait
 	}
 	m.stopOnce.Do(func() {
+		if m.handle != nil {
+			if !m.Exited() {
+				tctx, cancel := context.WithTimeout(context.Background(), timeout)
+				_ = m.handle.Terminate(tctx)
+				cancel()
+			}
+			<-m.exitedCh
+			m.cleanupJailResources()
+			return
+		}
 		if m.Exited() {
 			return
 		}
@@ -448,4 +709,5 @@ func (m *managedServer) Stop(timeout time.Duration) {
 		}
 	})
 	<-m.exitedCh
+	m.cleanupJailResources()
 }

@@ -16,7 +16,6 @@ import (
 
 	"github.com/tchoi2/tawl/internal/sandbox"
 	"github.com/tchoi2/tawl/internal/sandbox/broker"
-	internalSpec "github.com/tchoi2/tawl/internal/spec"
 )
 
 const (
@@ -221,13 +220,13 @@ func buildPlan(spec sandbox.LaunchSpec, argv []string, opts BuildOptions, mut pl
 	inboundDir := cleanAbsPath(spec.Network.InboundSocketDir)
 	inboundTargetPort := spec.Network.InboundTargetPort
 	if inboundTargetPort < 0 || inboundTargetPort > 65535 {
-		return LaunchPlan{}, fmt.Errorf("invalid network inbound_target_port %d: %w", inboundTargetPort, internalSpec.ErrInvalidSpec)
+		return LaunchPlan{}, fmt.Errorf("invalid network inbound_target_port %d: %w", inboundTargetPort, sandbox.ErrInvalidSpec)
 	}
 	if inboundDir != "" && inboundTargetPort == 0 {
-		return LaunchPlan{}, fmt.Errorf("network inbound_socket_dir requires inbound_target_port > 0: %w", internalSpec.ErrInvalidSpec)
+		return LaunchPlan{}, fmt.Errorf("network inbound_socket_dir requires inbound_target_port > 0: %w", sandbox.ErrInvalidSpec)
 	}
 	if inboundDir == "" && inboundTargetPort > 0 {
-		return LaunchPlan{}, fmt.Errorf("network inbound_target_port requires non-empty inbound_socket_dir: %w", internalSpec.ErrInvalidSpec)
+		return LaunchPlan{}, fmt.Errorf("network inbound_target_port requires non-empty inbound_socket_dir: %w", sandbox.ErrInvalidSpec)
 	}
 	hasInbound := inboundDir != "" && inboundTargetPort > 0
 
@@ -241,19 +240,19 @@ func buildPlan(spec sandbox.LaunchSpec, argv []string, opts BuildOptions, mut pl
 	if rawURL := strings.TrimSpace(spec.Network.BrokerURL); rawURL != "" {
 		u, uerr := url.Parse(rawURL)
 		if uerr != nil || u.Scheme == "" {
-			return LaunchPlan{}, fmt.Errorf("invalid network broker_url %q: %w", rawURL, internalSpec.ErrInvalidSpec)
+			return LaunchPlan{}, fmt.Errorf("invalid network broker_url %q: %w", rawURL, sandbox.ErrInvalidSpec)
 		}
 		switch strings.ToLower(u.Scheme) {
 		case "http", "https":
 			if err := broker.ValidateVirtualHost(u.Hostname()); err != nil {
-				return LaunchPlan{}, fmt.Errorf("invalid network broker_url %q (must use non-loopback virtual hostname): %w: %w", rawURL, err, internalSpec.ErrInvalidSpec)
+				return LaunchPlan{}, fmt.Errorf("invalid network broker_url %q (must use non-loopback virtual hostname): %w: %w", rawURL, err, sandbox.ErrInvalidSpec)
 			}
 		case "unix":
 			if strings.TrimSpace(u.Path) == "" {
-				return LaunchPlan{}, fmt.Errorf("invalid network broker_url %q: missing unix socket path: %w", rawURL, internalSpec.ErrInvalidSpec)
+				return LaunchPlan{}, fmt.Errorf("invalid network broker_url %q: missing unix socket path: %w", rawURL, sandbox.ErrInvalidSpec)
 			}
 		default:
-			return LaunchPlan{}, fmt.Errorf("unsupported network broker_url scheme %q: %w", u.Scheme, internalSpec.ErrInvalidSpec)
+			return LaunchPlan{}, fmt.Errorf("unsupported network broker_url scheme %q: %w", u.Scheme, sandbox.ErrInvalidSpec)
 		}
 	}
 	if hasBroker {
@@ -262,7 +261,7 @@ func buildPlan(spec sandbox.LaunchSpec, argv []string, opts BuildOptions, mut pl
 			brokerHost = broker.DefaultVirtualHost
 		}
 		if err := broker.ValidateVirtualHost(brokerHost); err != nil {
-			return LaunchPlan{}, fmt.Errorf("invalid network broker_host %q (must be non-loopback virtual hostname): %w: %w", brokerHost, err, internalSpec.ErrInvalidSpec)
+			return LaunchPlan{}, fmt.Errorf("invalid network broker_host %q (must be non-loopback virtual hostname): %w: %w", brokerHost, err, sandbox.ErrInvalidSpec)
 		}
 		brokerHost = broker.NormalizeHost(brokerHost)
 
@@ -271,7 +270,7 @@ func buildPlan(spec sandbox.LaunchSpec, argv []string, opts BuildOptions, mut pl
 			brokerPort = broker.DefaultBridgePort
 		}
 		if brokerPort < 1 || brokerPort > 65535 {
-			return LaunchPlan{}, fmt.Errorf("invalid network broker_port %d: %w", brokerPort, internalSpec.ErrInvalidSpec)
+			return LaunchPlan{}, fmt.Errorf("invalid network broker_port %d: %w", brokerPort, sandbox.ErrInvalidSpec)
 		}
 	}
 	if hasInbound {
@@ -280,12 +279,12 @@ func buildPlan(spec sandbox.LaunchSpec, argv []string, opts BuildOptions, mut pl
 			inboundName = broker.DefaultInboundSocketName
 		}
 		if err := validateSocketName(inboundName); err != nil {
-			return LaunchPlan{}, fmt.Errorf("invalid network inbound_socket_name %q: %w: %w", inboundName, err, internalSpec.ErrInvalidSpec)
+			return LaunchPlan{}, fmt.Errorf("invalid network inbound_socket_name %q: %w: %w", inboundName, err, sandbox.ErrInvalidSpec)
 		}
 		inJailInboundSocket = path.Join(broker.InJailInboundDir, inboundName)
 	}
 	if hasBroker && hasInbound && brokerPort == inboundTargetPort {
-		return LaunchPlan{}, fmt.Errorf("network broker_port (%d) collides with inbound_target_port (%d): %w", brokerPort, inboundTargetPort, internalSpec.ErrInvalidSpec)
+		return LaunchPlan{}, fmt.Errorf("network broker_port (%d) collides with inbound_target_port (%d): %w", brokerPort, inboundTargetPort, sandbox.ErrInvalidSpec)
 	}
 	if hasBroker || len(spec.Network.VirtualHosts) > 0 {
 		hosts := []string{"localhost"}
@@ -296,7 +295,7 @@ func buildPlan(spec sandbox.LaunchSpec, argv []string, opts BuildOptions, mut pl
 		}
 		for _, rawVH := range spec.Network.VirtualHosts {
 			if err := broker.ValidateVirtualHost(rawVH); err != nil {
-				return LaunchPlan{}, fmt.Errorf("invalid network virtual_host %q: %w: %w", rawVH, err, internalSpec.ErrInvalidSpec)
+				return LaunchPlan{}, fmt.Errorf("invalid network virtual_host %q: %w: %w", rawVH, err, sandbox.ErrInvalidSpec)
 			}
 			vh := broker.NormalizeHost(rawVH)
 			if !seenHost[vh] {

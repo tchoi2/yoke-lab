@@ -1,19 +1,19 @@
 package sandbox
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
-
-	internalSpec "github.com/tchoi2/tawl/internal/spec"
 )
 
 func TestCollectHostFingerprintAndUserCgroupController(t *testing.T) {
@@ -366,7 +366,7 @@ func TestNoneProviderMinIsolationAndSleepDetached(t *testing.T) {
 
 	// MinIsolation=I2 must fail closed with ErrInsufficientIsolation.
 	_, err := p.Launch(context.Background(), LaunchSpec{MinIsolation: "I2"}, []string{"true"})
-	if !errors.Is(err, internalSpec.ErrInsufficientIsolation) {
+	if !errors.Is(err, ErrInsufficientIsolation) {
 		t.Fatalf("expected ErrInsufficientIsolation for MinIsolation=I2, got: %v", err)
 	}
 
@@ -552,5 +552,57 @@ func TestP8ReadbackTmpfsAndRLimitFSizeAndMaxWorkspaceBytes(t *testing.T) {
 	mmHardUnlim, _ := VerifyPropertyReadback("P8", spec, VerifySpec{}, hostNoCPU, daemonNS, rbHardUnlim)
 	if !strings.Contains(strings.Join(mmHardUnlim, " | "), "RLIMIT_FSIZE") {
 		t.Fatalf("expected RLIMIT_FSIZE mismatch when hard limit is unlimited, got: %v", mmHardUnlim)
+	}
+}
+
+func TestProbeCommitSHAFromBuildInfo(t *testing.T) {
+	if got := ProbeCommitSHAFromBuildInfo(&debug.BuildInfo{
+		Settings: []debug.BuildSetting{
+			{Key: "vcs.revision", Value: "0123456789abcdef9999"},
+			{Key: "vcs.modified", Value: "false"},
+		},
+	}, true); got != "0123456789ab" {
+		t.Fatalf("clean SHA got %q want %q", got, "0123456789ab")
+	}
+	if got := ProbeCommitSHAFromBuildInfo(&debug.BuildInfo{
+		Settings: []debug.BuildSetting{
+			{Key: "vcs.revision", Value: "abcdef0123456789"},
+			{Key: "vcs.modified", Value: "true"},
+		},
+	}, true); got != "abcdef012345-dirty" {
+		t.Fatalf("dirty SHA got %q want %q", got, "abcdef012345-dirty")
+	}
+	if got := ProbeCommitSHAFromBuildInfo(nil, false); got != "dev" {
+		t.Fatalf("missing build info got %q want %q", got, "dev")
+	}
+	if got := ProbeCommitSHA(); got == "" {
+		t.Fatalf("ProbeCommitSHA() returned empty string")
+	}
+}
+
+func TestNoneProviderStreamingStdio(t *testing.T) {
+	p := NewNoneProvider()
+	var stdoutBuf, stderrBuf bytes.Buffer
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	h, err := p.Launch(ctx, LaunchSpec{
+		WorkDir: t.TempDir(),
+		Stdin:   strings.NewReader("hello-stream\n"),
+		Stdout:  &stdoutBuf,
+		Stderr:  &stderrBuf,
+	}, []string{"sh", "-c", "read line; printf 'OUT:%s' \"$line\"; printf 'ERR:%s' \"$line\" >&2"})
+	if err != nil {
+		t.Fatalf("Launch streaming stdio: %v", err)
+	}
+	res, err := h.Wait(ctx)
+	if err != nil || res.ExitCode != 0 {
+		t.Fatalf("Wait streaming stdio: res=%+v err=%v", res, err)
+	}
+	if res.Stdout != "" || res.Stderr != "" {
+		t.Fatalf("expected ExecResult.Stdout/Stderr empty when caller owns writers, got %q / %q", res.Stdout, res.Stderr)
+	}
+	if stdoutBuf.String() != "OUT:hello-stream" || stderrBuf.String() != "ERR:hello-stream" {
+		t.Fatalf("unexpected streaming capture: stdout=%q stderr=%q", stdoutBuf.String(), stderrBuf.String())
 	}
 }

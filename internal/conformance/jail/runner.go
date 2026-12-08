@@ -15,34 +15,10 @@ import (
 // readBuildInfo is overridden in unit tests to verify VCS build-info parsing.
 var readBuildInfo = debug.ReadBuildInfo
 
-// detectProbeCommitSHA returns the VCS revision from Go build info (shortened
-// to 12 hex chars, with "-dirty" appended when vcs.modified is true), falling
-// back cleanly to "dev" when build info lacks VCS metadata.
+// detectProbeCommitSHA returns the VCS revision from Go build info via the
+// shared sandbox.ProbeCommitSHAFromBuildInfo helper.
 func detectProbeCommitSHA() string {
-	info, ok := readBuildInfo()
-	if !ok || info == nil {
-		return "dev"
-	}
-	var rev string
-	var modified bool
-	for _, s := range info.Settings {
-		switch s.Key {
-		case "vcs.revision":
-			rev = strings.TrimSpace(s.Value)
-		case "vcs.modified":
-			modified = strings.TrimSpace(s.Value) == "true"
-		}
-	}
-	if rev == "" {
-		return "dev"
-	}
-	if len(rev) > 12 {
-		rev = rev[:12]
-	}
-	if modified {
-		rev += "-dirty"
-	}
-	return rev
+	return sandbox.ProbeCommitSHAFromBuildInfo(readBuildInfo())
 }
 
 // Run executes the M3 jail conformance suite (P1-P13) against cfg.Provider

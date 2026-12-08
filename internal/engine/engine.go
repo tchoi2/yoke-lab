@@ -797,6 +797,7 @@ func (e *Engine) RunSubagentAtDepth(ctx context.Context, parentAgentID string, d
 		subReg.OutputCapBytes = e.toolReg.OutputCapBytes
 		subReg.StrictMCP = e.toolReg.StrictMCP
 		subReg.AllowedMCPServers = append([]string(nil), e.toolReg.AllowedMCPServers...)
+		subReg.Sandbox = e.toolReg.Sandbox
 	}
 	subReg.OnBashChunk = func(callID, chunk string) {
 		e.emit(Event{Type: EventToolChunk, AgentID: subID, AgentRole: role, CallID: callID, ToolName: "bash", Text: chunk})

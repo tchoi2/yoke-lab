@@ -5,6 +5,7 @@ import (
 
 	"github.com/tchoi2/tawl/internal/adapter"
 	"github.com/tchoi2/tawl/internal/conformance/replaymodel"
+	"github.com/tchoi2/tawl/internal/sandbox"
 )
 
 // TaskStatus is the outcome of a single conformance task.
@@ -58,6 +59,7 @@ var DefaultHarnesses = []string{
 type RunConfig struct {
 	Harnesses       []string
 	Mode            replaymodel.Mode
+	Sandbox         sandbox.Provider
 	FakeClaudeBin   string
 	FakeOpenCodeBin string
 	// RealHarnesses forces replay mode to launch real installed claude/opencode binaries
@@ -74,7 +76,7 @@ type TaskResult struct {
 	TaskID      string         `json:"task_id"`
 	Harness     string         `json:"harness"`
 	Status      TaskStatus     `json:"status"`
-	Enforcement string         `json:"enforcement,omitempty"` // "native" | "gate" | "gap" | ""
+	Enforcement string         `json:"enforcement,omitempty"` // "native" | "gate" | "jail" | "gap" | ""
 	DurationMS  int64          `json:"duration_ms"`
 	Detail      string         `json:"detail"`
 	Metrics     map[string]any `json:"metrics,omitempty"`
@@ -116,12 +118,16 @@ type HarnessReport struct {
 
 // SuiteReport is the full conformance runner output across all selected harnesses.
 type SuiteReport struct {
-	SchemaVersion string          `json:"schema_version"`
-	GeneratedAt   time.Time       `json:"generated_at"`
-	Mode          string          `json:"mode"`
-	Harnesses     []HarnessReport `json:"harnesses"`
-	TotalPass     int             `json:"total_pass"`
-	TotalFail     int             `json:"total_fail"`
-	TotalGap      int             `json:"total_gap"`
-	TotalSkip     int             `json:"total_skip"`
+	SchemaVersion   string                  `json:"schema_version"`
+	GeneratedAt     time.Time               `json:"generated_at"`
+	Mode            string                  `json:"mode"`
+	Sandbox         string                  `json:"sandbox,omitempty"`
+	IsolationLevel  string                  `json:"isolation_level,omitempty"`
+	ProbeCommitSHA  string                  `json:"probe_commit_sha,omitempty"`
+	HostFingerprint sandbox.HostFingerprint `json:"host_fingerprint"`
+	Harnesses       []HarnessReport         `json:"harnesses"`
+	TotalPass       int                     `json:"total_pass"`
+	TotalFail       int                     `json:"total_fail"`
+	TotalGap        int                     `json:"total_gap"`
+	TotalSkip       int                     `json:"total_skip"`
 }

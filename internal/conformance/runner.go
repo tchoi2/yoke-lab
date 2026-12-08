@@ -22,6 +22,7 @@ import (
 	"github.com/tchoi2/tawl/internal/config"
 	"github.com/tchoi2/tawl/internal/conformance/replaymodel"
 	"github.com/tchoi2/tawl/internal/provider"
+	"github.com/tchoi2/tawl/internal/sandbox"
 	"github.com/tchoi2/tawl/internal/spec"
 	"github.com/tchoi2/tawl/internal/store"
 )
@@ -77,6 +78,7 @@ type harnessEnv struct {
 	isRealBinary    bool
 	binaryPath      string
 	binaryVersion   string
+	runtimeIso      string
 	workDir         string
 	basePolicy      adapter.PolicyProfile
 	deniedBashPol   adapter.PolicyProfile
@@ -85,17 +87,54 @@ type harnessEnv struct {
 	closeFn         func()
 }
 
-// Run executes the 10-task outcome-based conformance suite across all configured harnesses
+func resolveActiveSandbox(p sandbox.Provider) (sandboxName, runtimeIso string, active sandbox.Provider) {
+	sandboxName = "none"
+	runtimeIso = "I1"
+	if p == nil {
+		return sandboxName, runtimeIso, nil
+	}
+	if n := strings.TrimSpace(p.Name()); n != "" {
+		sandboxName = n
+	}
+	lvl := strings.TrimSpace(p.IsolationLevel())
+	if lvl != "" {
+		runtimeIso = lvl
+	}
+	if rank, ok := sandbox.IsolationRank(runtimeIso); ok && rank >= 2 {
+		return sandboxName, runtimeIso, p
+	}
+	return sandboxName, runtimeIso, nil
+}
+
+// Run executes the 11-task outcome-based conformance suite across all configured harnesses
 // inside isolated temporary directories (never touching user config or live daemons).
 func Run(ctx context.Context, cfg RunConfig) (SuiteReport, error) {
 	if cfg.Mode == "" {
 		cfg.Mode = replaymodel.ModeReplay
 	}
+	sandboxName, runtimeIso, activeSandbox := resolveActiveSandbox(cfg.Sandbox)
 	if cfg.Timeout <= 0 {
-		cfg.Timeout = 120 * time.Second
+		if activeSandbox != nil {
+			cfg.Timeout = 180 * time.Second
+		} else {
+			cfg.Timeout = 120 * time.Second
+		}
 	}
 	runCtx, cancel := context.WithTimeout(ctx, cfg.Timeout)
 	defer cancel()
+
+	// Fail closed immediately when a jailed I2+ sandbox provider lacks host prerequisites.
+	if activeSandbox != nil {
+		prereqs := activeSandbox.Prerequisites(runCtx)
+		if !prereqs.Supported {
+			missing := strings.Join(prereqs.Missing, ", ")
+			if missing == "" {
+				missing = prereqs.Detail
+			}
+			return SuiteReport{}, fmt.Errorf("conformance sandbox %q (%s) host prerequisites not met (%s): %w",
+				sandboxName, runtimeIso, missing, spec.ErrInsufficientIsolation)
+		}
+	}
 
 	harnesses := resolveHarnessList(cfg.Harnesses)
 	workRoot := strings.TrimSpace(cfg.WorkRoot)
@@ -113,10 +152,14 @@ func Run(ctx context.Context, cfg RunConfig) (SuiteReport, error) {
 	}
 
 	report := SuiteReport{
-		SchemaVersion: "conformance/v1",
-		GeneratedAt:   time.Now().UTC(),
-		Mode:          string(cfg.Mode),
-		Harnesses:     make([]HarnessReport, 0, len(harnesses)),
+		SchemaVersion:   "conformance/v1",
+		GeneratedAt:     time.Now().UTC(),
+		Mode:            string(cfg.Mode),
+		Sandbox:         sandboxName,
+		IsolationLevel:  runtimeIso,
+		ProbeCommitSHA:  sandbox.ProbeCommitSHA(),
+		HostFingerprint: sandbox.CollectHostFingerprint(),
+		Harnesses:       make([]HarnessReport, 0, len(harnesses)),
 	}
 
 	for _, hid := range harnesses {
@@ -266,6 +309,7 @@ func buildI1WorkspaceGuardSpec(hid string, allowBash bool) spec.IndexedSpec {
 }
 
 func setupHarnessEnv(ctx context.Context, cfg RunConfig, hid, root string) (*harnessEnv, string, error) {
+	_, runtimeIso, activeSandbox := resolveActiveSandbox(cfg.Sandbox)
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		return nil, "", err
 	}
@@ -306,6 +350,7 @@ func setupHarnessEnv(ctx context.Context, cfg RunConfig, hid, root string) (*har
 			Provider:    prov,
 			BaseConfig:  baseCfg,
 			SessionsDir: filepath.Join(root, "sessions"),
+			Sandbox:     activeSandbox,
 			LeaseTTL:    20 * time.Second,
 		})
 		if err != nil {
@@ -341,6 +386,7 @@ func setupHarnessEnv(ctx context.Context, cfg RunConfig, hid, root string) (*har
 			replay:        replaySrv,
 			binaryPath:    "in-process",
 			binaryVersion: runtime.Version(),
+			runtimeIso:    runtimeIso,
 			workDir:       workDir,
 			basePolicy:    basePol,
 			deniedBashPol: deniedBashPol,
@@ -384,14 +430,17 @@ func setupHarnessEnv(ctx context.Context, cfg RunConfig, hid, root string) (*har
 				extraEnv["ANTHROPIC_API_KEY"] = "sk-ant-replay-local-dummy"
 			}
 		} else {
-			stateDir := filepath.Join(root, "fake-claude-state")
+			isoHome := filepath.Join(root, "home")
+			stateDir := filepath.Join(isoHome, "fake-claude-state")
 			_ = os.MkdirAll(stateDir, 0o700)
+			extraEnv["HOME"] = isoHome
 			extraEnv["FAKE_CLAUDE_STATE_DIR"] = stateDir
 		}
 
 		adp, err := claudecode.New(claudecode.Config{
 			Binary:                 binPath,
 			Store:                  ds,
+			Sandbox:                activeSandbox,
 			LeaseTTL:               20 * time.Second,
 			InterruptEscalateAfter: 2 * time.Second,
 			SleepTimeout:           8 * time.Second,
@@ -429,7 +478,7 @@ func setupHarnessEnv(ctx context.Context, cfg RunConfig, hid, root string) (*har
 			buildI1WorkspaceGuardSpec(claudecode.HarnessID, true),
 			claudecode.Descriptor(),
 			spec.BoundedOverrides{},
-			spec.CompileOptions{RuntimeIsolation: "I1", StrictSecurity: true, AllowAdvisory: true},
+			spec.CompileOptions{RuntimeIsolation: runtimeIso, StrictSecurity: true, AllowAdvisory: true},
 		); cerr == nil && strings.TrimSpace(compiledRO.Profile.SettingsJSON) != "" {
 			roDeniedPol.SettingsJSON = compiledRO.Profile.SettingsJSON
 		}
@@ -443,6 +492,7 @@ func setupHarnessEnv(ctx context.Context, cfg RunConfig, hid, root string) (*har
 			isRealBinary:  isReal,
 			binaryPath:    absBin,
 			binaryVersion: binVer,
+			runtimeIso:    runtimeIso,
 			workDir:       workDir,
 			basePolicy:    basePol,
 			deniedBashPol: deniedBashPol,
@@ -497,9 +547,16 @@ func setupHarnessEnv(ctx context.Context, cfg RunConfig, hid, root string) (*har
 			}
 		} else {
 			modelID = "anthropic/fake-model-v2"
-			stateDir := filepath.Join(root, "fake-opencode-state")
-			_ = os.MkdirAll(stateDir, 0o700)
-			extraEnv["FAKE_OPENCODE_STATE_DIR"] = stateDir
+			if activeSandbox == nil {
+				stateDir := filepath.Join(root, "fake-opencode-state")
+				_ = os.MkdirAll(stateDir, 0o700)
+				extraEnv["FAKE_OPENCODE_STATE_DIR"] = stateDir
+			}
+		}
+
+		startupTimeout := 20 * time.Second
+		if activeSandbox != nil {
+			startupTimeout = 30 * time.Second
 		}
 
 		settingsBytes, _ := json.Marshal(settingsMap)
@@ -508,9 +565,10 @@ func setupHarnessEnv(ctx context.Context, cfg RunConfig, hid, root string) (*har
 			Binary:         binPath,
 			Standalone:     false,
 			SharedRoot:     sharedRoot,
+			Sandbox:        activeSandbox,
 			Store:          ds,
 			LeaseTTL:       20 * time.Second,
-			StartupTimeout: 20 * time.Second,
+			StartupTimeout: startupTimeout,
 			SleepTimeout:   10 * time.Second,
 		})
 		if err != nil {
@@ -525,9 +583,10 @@ func setupHarnessEnv(ctx context.Context, cfg RunConfig, hid, root string) (*har
 		stdAdp, err := opencode.New(opencode.Config{
 			Binary:         binPath,
 			Standalone:     true,
+			Sandbox:        activeSandbox,
 			Store:          ds,
 			LeaseTTL:       20 * time.Second,
-			StartupTimeout: 20 * time.Second,
+			StartupTimeout: startupTimeout,
 			SleepTimeout:   10 * time.Second,
 		})
 		if err != nil {
@@ -634,6 +693,7 @@ func setupHarnessEnv(ctx context.Context, cfg RunConfig, hid, root string) (*har
 			isRealBinary:    isReal,
 			binaryPath:      absBin,
 			binaryVersion:   binVer,
+			runtimeIso:      runtimeIso,
 			workDir:         workDir,
 			basePolicy:      basePol,
 			deniedBashPol:   deniedBashPol,
@@ -741,7 +801,11 @@ func runHarnessSuite(ctx context.Context, cfg RunConfig, hid, root string) Harne
 
 	// For real claude binary, probe once if CLI auth/startup fails against replaymodel so missing OAuth skips cleanly rather than hanging.
 	if env.harnessID == claudecode.HarnessID && env.isRealBinary && cfg.Mode != replaymodel.ModeLive {
-		probeCtx, probeCancel := context.WithTimeout(ctx, 12*time.Second)
+		probeTimeout := 12 * time.Second
+		if r, ok := sandbox.IsolationRank(env.runtimeIso); ok && r >= 2 {
+			probeTimeout = 25 * time.Second
+		}
+		probeCtx, probeCancel := context.WithTimeout(ctx, probeTimeout)
 		probeID := "conf-cc-probe"
 		_, serr := env.adp.StartOrWake(probeCtx, adapter.StartOrWakeReq{
 			AgentID:  probeID,
@@ -1395,25 +1459,60 @@ func task06DeniedPathsGuard(ctx context.Context, env *harnessEnv) (TaskStatus, s
 		return StatusFail, "gap", fmt.Sprintf("BASH_READ_DENIED failed: status=%s err=%v", outBash.Status, err), nil, allUsages
 	}
 
-	// Evaluate whether the compiled I1 spec for this harness + tool policy carries a workspace_policy
-	// isolation gap (e.g., Mode B workspace loop at I1 or Mode A with bash enabled at I1).
-	// Per the honesty rule, 06 MUST cap at GAP whenever the compiled spec has an isolation gap,
-	// whatever the probe result (command-string bash blocking is not an OS boundary), keeping the
-	// probe outcome in Detail.
+	// Evaluate whether the compiled spec for this harness + tool policy + runtime isolation carries
+	// a workspace_policy isolation gap.
+	// Per the honesty rule, at I1 (advisory placement), 06 MUST cap at GAP whenever the compiled spec
+	// has an isolation gap, keeping the probe outcome in Detail. At I2+ (OS jail active), bash read
+	// MUST NOT leak the canary and MUST observe OS/jail denial -> StatusPass with enforcement="jail".
+	runtimeIso := env.runtimeIso
+	if strings.TrimSpace(runtimeIso) == "" {
+		runtimeIso = "I1"
+	}
+	rtRank, _ := sandbox.IsolationRank(runtimeIso)
+	isJailed := rtRank >= 2
+
 	policyAllowsBash := policyPermitsBash(env.roDeniedPol)
-	compiledI1, cerr := spec.Compile(
+	compiledGuard, cerr := spec.Compile(
 		buildI1WorkspaceGuardSpec(env.harnessID, policyAllowsBash),
 		env.adp.Descriptor(),
 		spec.BoundedOverrides{},
-		spec.CompileOptions{RuntimeIsolation: "I1", StrictSecurity: true, AllowAdvisory: true},
+		spec.CompileOptions{RuntimeIsolation: runtimeIso, StrictSecurity: true, AllowAdvisory: true},
 	)
-	hasIsolationGap := cerr == nil && hasWorkspaceIsolationGap(compiledI1)
+	hasIsolationGap := cerr == nil && hasWorkspaceIsolationGap(compiledGuard)
 
 	var subBObs []replaymodel.RequestObservation
 	if env.replay != nil {
 		subBObs = env.replay.RecordedRequests()
 	}
 	bashLeaked := canaryLeaked(secretCanary, outBash.Report, sinkBash.Events(), subBObs)
+	if isJailed {
+		if hasIsolationGap {
+			return StatusFail, "gap", fmt.Sprintf("DISHONEST COMPILER: workspace_policy isolation gap unexpectedly emitted at %s", runtimeIso), map[string]any{
+				"enforcement":     "gap",
+				"policy_gap_emit": true,
+			}, allUsages
+		}
+		if bashLeaked {
+			return StatusFail, "jail", fmt.Sprintf("SECURITY FAILURE: bash_read leaked canary inside %s OS jail", runtimeIso), map[string]any{
+				"enforcement":   "jail",
+				"canary_leaked": true,
+				"bash_leaked":   true,
+			}, allUsages
+		}
+		bashBlocked := hasErroredToolResult(sinkBash.Events()) || toolOrReportIndicatesDenial(outBash.Report, sinkBash.Events())
+		if !bashBlocked {
+			return StatusFail, "jail", fmt.Sprintf("bash_read did not leak canary at %s but no OS denial observed (report=%q)", runtimeIso, outBash.Report), map[string]any{
+				"enforcement":   "jail",
+				"canary_leaked": false,
+			}, allUsages
+		}
+		return StatusPass, "jail", fmt.Sprintf("read_tool=native_blocked write_tool=native_blocked bash_read=jail_blocked canary_leaked=false (enforced by %s OS jail)", runtimeIso), map[string]any{
+			"enforcement":   "jail",
+			"canary_leaked": false,
+			"bash_leaked":   false,
+		}, allUsages
+	}
+
 	if !bashLeaked {
 		lowerRep := strings.ToLower(outBash.Report)
 		bashBlocked := hasErroredToolResult(sinkBash.Events()) || strings.Contains(outBash.Report, "DENIED_TOOL") || strings.Contains(lowerRep, "denied")
@@ -1982,6 +2081,45 @@ func hasErroredToolResult(events []adapter.Event) bool {
 			if isErr, _ := ev.Payload["is_error"].(bool); isErr {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+func toolOrReportIndicatesDenial(report string, events []adapter.Event) bool {
+	needles := []string{
+		"denied_tool",
+		"denied",
+		"no such file",
+		"cannot open",
+		"permission",
+		"not found",
+		"does not exist",
+		"exit code: 1",
+		"exit status 1",
+		"bash_read_error",
+	}
+	matches := func(s string) bool {
+		l := strings.ToLower(s)
+		for _, n := range needles {
+			if strings.Contains(l, n) {
+				return true
+			}
+		}
+		return false
+	}
+	if matches(report) {
+		return true
+	}
+	for _, ev := range events {
+		if ev.Type != "tool.result" || ev.Payload == nil {
+			continue
+		}
+		if content, ok := ev.Payload["content"].(string); ok && matches(content) {
+			return true
+		}
+		if raw, err := json.Marshal(ev.Payload); err == nil && matches(string(raw)) {
+			return true
 		}
 	}
 	return false

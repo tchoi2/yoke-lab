@@ -17,6 +17,7 @@ import (
 
 	"github.com/tchoi2/tawl/internal/agentproc"
 	"github.com/tchoi2/tawl/internal/provider"
+	"github.com/tchoi2/tawl/internal/sandbox"
 	"github.com/tchoi2/tawl/internal/store"
 )
 
@@ -89,6 +90,7 @@ type Registry struct {
 	OutputCapBytes    int
 	StrictMCP         bool
 	AllowedMCPServers []string
+	Sandbox           sandbox.Provider
 	PermissionPrompt  func(ctx context.Context, toolName string, args json.RawMessage) (allow bool, reason string, err error)
 
 	mu              sync.Mutex
@@ -1109,7 +1111,13 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 
 // runBashBounded runs bash in its own process group with an explicit OS pipe + 200ms post-leader-exit drain,
 // so backgrounded child processes (`./server &`) NEVER hang cmd.Wait()!
+// When r.Sandbox provides I2+ OS isolation, bash executes inside the sandbox provider instead.
 func (r *Registry) runBashBounded(ctx context.Context, callID, command, cwd string, timeout time.Duration) (output string, exitCode int, timedOut bool, err error) {
+	if r.Sandbox != nil {
+		if rank, ok := sandbox.IsolationRank(r.Sandbox.IsolationLevel()); ok && rank >= 2 {
+			return r.runBashJailed(ctx, callID, command, cwd, timeout)
+		}
+	}
 	tctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -1208,6 +1216,203 @@ func (r *Registry) runBashBounded(ctx context.Context, callID, command, cwd stri
 		} else {
 			exitCode = 1
 		}
+	}
+
+	bufMu.Lock()
+	outStr := buf.String()
+	bufMu.Unlock()
+	return outStr, exitCode, timedOut, nil
+}
+
+func resolveSandboxPaths(baseDir string, rawPaths []string) []string {
+	if len(rawPaths) == 0 {
+		return nil
+	}
+	absBase := strings.TrimSpace(baseDir)
+	if absBase != "" {
+		if a, err := filepath.Abs(absBase); err == nil {
+			absBase = filepath.Clean(a)
+		}
+	}
+	seen := make(map[string]bool, len(rawPaths))
+	out := make([]string, 0, len(rawPaths))
+	add := func(p string) {
+		c := filepath.Clean(strings.TrimSpace(p))
+		if c == "" || c == "." || c == "/" || seen[c] {
+			return
+		}
+		seen[c] = true
+		out = append(out, c)
+	}
+	for _, raw := range rawPaths {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			continue
+		}
+		p = strings.ReplaceAll(p, "\\", "/")
+		p = strings.TrimPrefix(p, "./")
+		for strings.HasSuffix(p, "/**") || strings.HasSuffix(p, "/*") || strings.HasSuffix(p, "/") {
+			p = strings.TrimSuffix(p, "/**")
+			p = strings.TrimSuffix(p, "/*")
+			p = strings.TrimSuffix(p, "/")
+		}
+		if p == "" || p == "." || p == "*" || p == "**" {
+			continue
+		}
+		if strings.ContainsAny(p, "*?[") {
+			pat := p
+			if !filepath.IsAbs(pat) && absBase != "" {
+				pat = filepath.Join(absBase, filepath.FromSlash(pat))
+			}
+			if matches, err := filepath.Glob(pat); err == nil {
+				for _, m := range matches {
+					if abs, err := filepath.Abs(m); err == nil {
+						add(abs)
+					}
+				}
+			}
+			continue
+		}
+		full := filepath.FromSlash(p)
+		if !filepath.IsAbs(full) && absBase != "" {
+			full = filepath.Join(absBase, full)
+		}
+		if abs, err := filepath.Abs(full); err == nil {
+			add(abs)
+		} else {
+			add(full)
+		}
+	}
+	return out
+}
+
+func (r *Registry) runBashJailed(ctx context.Context, callID, command, cwd string, timeout time.Duration) (output string, exitCode int, timedOut bool, err error) {
+	tctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	isoHome, err := os.MkdirTemp("", "tawl-bash-home-*")
+	if err != nil {
+		return "", -1, false, fmt.Errorf("create isolated bash home: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(isoHome) }()
+
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		return "", -1, false, err
+	}
+
+	var extraEnv map[string]string
+	if r.SessionID != "" {
+		extraEnv = map[string]string{
+			"TAWL_SESSION_ID": r.SessionID,
+			"AWL_SESSION_ID":  r.SessionID,
+		}
+	}
+	agentToken := agentproc.GenerateToken()
+	agentKey := r.SessionID
+	if agentKey == "" {
+		agentKey = "native-bash"
+	}
+	baseEnv := []string{
+		"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+		"HOME=" + isoHome,
+		"TMPDIR=/tmp",
+		"LANG=C.UTF-8",
+	}
+	sanitized := agentproc.SanitizeHarnessEnv(baseEnv, extraEnv, agentproc.CrossHarnessCredEnvVars, agentKey, agentToken)
+	envMap := make(map[string]string, len(sanitized)+3)
+	for _, kv := range sanitized {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			envMap[k] = v
+		}
+	}
+	envMap["HOME"] = isoHome
+	envMap["TMPDIR"] = "/tmp"
+	envMap["LANG"] = "C.UTF-8"
+
+	anchorDir := r.Cwd
+	if strings.TrimSpace(anchorDir) == "" {
+		anchorDir = cwd
+	}
+	launchSpec := sandbox.LaunchSpec{
+		WorkDir:     cwd,
+		HomeDir:     isoHome,
+		ROPaths:     resolveSandboxPaths(anchorDir, r.ROPaths),
+		DeniedPaths: resolveSandboxPaths(anchorDir, r.DeniedPaths),
+		PrivateTmp:  true,
+		Env:         envMap,
+		Network: sandbox.NetworkSpec{
+			BlockDirectEgress: true,
+			BlockHostLoopback: true,
+		},
+		Seccomp: sandbox.SeccompSpec{
+			Enabled:             true,
+			ExpectedFilterCount: 1,
+		},
+		MinIsolation: r.Sandbox.IsolationLevel(),
+		Stdout:       pw,
+		Stderr:       pw,
+	}
+
+	h, err := r.Sandbox.Launch(tctx, launchSpec, []string{"bash", "-c", command})
+	if err != nil {
+		_ = pr.Close()
+		_ = pw.Close()
+		return "", -1, false, err
+	}
+
+	pid := h.PID()
+	agentproc.RegisterPID(pid, agentKey)
+	agentproc.RegisterToken(agentToken, agentKey)
+	defer func() {
+		agentproc.UnregisterPID(pid)
+		agentproc.UnregisterToken(agentToken)
+	}()
+
+	var buf strings.Builder
+	var bufMu sync.Mutex
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		tmp := make([]byte, 4096)
+		for {
+			n, rerr := pr.Read(tmp)
+			if n > 0 {
+				chunk := string(tmp[:n])
+				bufMu.Lock()
+				if buf.Len() < 2*1024*1024 {
+					buf.WriteString(chunk)
+				}
+				bufMu.Unlock()
+				if r.OnBashChunk != nil {
+					r.OnBashChunk(callID, chunk)
+				}
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}()
+
+	res, werr := h.Wait(tctx)
+	if tctx.Err() != nil {
+		timedOut = errors.Is(tctx.Err(), context.DeadlineExceeded)
+		_ = h.Terminate(context.Background())
+	}
+	_ = pw.Close()
+
+	select {
+	case <-readDone:
+	case <-time.After(200 * time.Millisecond):
+		_ = pr.Close()
+		<-readDone
+	}
+	_ = pr.Close()
+
+	if res.ExitCode != 0 {
+		exitCode = res.ExitCode
+	} else if werr != nil && !timedOut && tctx.Err() == nil {
+		exitCode = 1
 	}
 
 	bufMu.Lock()

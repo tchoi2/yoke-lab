@@ -17,6 +17,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/tchoi2/tawl/internal/adapter"
+	"github.com/tchoi2/tawl/internal/sandbox"
 	"github.com/tchoi2/tawl/internal/store"
 )
 
@@ -46,6 +47,8 @@ type Config struct {
 	// HOME/XDG_* directories inside the agent's work/temp dir and tears down its process
 	// group cleanly on Sleep (0 MB RAM, 0 processes).
 	Standalone     bool
+	Sandbox        sandbox.Provider
+	AllowDomains   []string
 	Store          store.Store
 	LeaseTTL       time.Duration
 	StartupTimeout time.Duration
@@ -230,20 +233,43 @@ func (a *Adapter) SharedServerRoot() string {
 
 // SharedServerModels queries GET /api/model on the active shared server without exposing credentials.
 func (a *Adapter) SharedServerModels(ctx context.Context, workDir string) ([]ModelInfo, error) {
-	baseURL := a.SharedServerURL()
+	baseURL, pw, cli := a.sharedServerTarget()
 	if baseURL == "" {
 		return nil, fmt.Errorf("opencode shared server is not running")
 	}
-	return a.client.ListModels(ctx, baseURL, a.sharedServerPassword(), workDir)
+	return cli.ListModels(ctx, baseURL, pw, workDir)
 }
 
 // SharedServerConfig queries GET /api/config on the active shared server without exposing credentials.
 func (a *Adapter) SharedServerConfig(ctx context.Context, workDir string) ([]ConfigEntry, error) {
-	baseURL := a.SharedServerURL()
+	baseURL, pw, cli := a.sharedServerTarget()
 	if baseURL == "" {
 		return nil, fmt.Errorf("opencode shared server is not running")
 	}
-	return a.client.GetConfig(ctx, baseURL, a.sharedServerPassword(), workDir)
+	return cli.GetConfig(ctx, baseURL, pw, workDir)
+}
+
+func (a *Adapter) sharedServerTarget() (string, string, *Client) {
+	if a.cfg.Standalone {
+		return "", "", a.client
+	}
+	if a.cfg.ServerURL != "" {
+		pw := a.cfg.ServerPassword
+		if pw == "" {
+			pw = os.Getenv("OPENCODE_SERVER_PASSWORD")
+		}
+		return trimBaseURL(a.cfg.ServerURL), pw, a.client
+	}
+	a.serverMu.Lock()
+	defer a.serverMu.Unlock()
+	if a.sharedSrv != nil && !a.sharedSrv.Exited() {
+		cli := a.sharedSrv.client
+		if cli == nil {
+			cli = a.client
+		}
+		return a.sharedSrv.URL(), a.sharedSrv.password, cli
+	}
+	return "", "", a.client
 }
 
 func (a *Adapter) sharedServerPassword() string {
@@ -268,23 +294,27 @@ func shortHash(h string) string {
 	return h
 }
 
-func (a *Adapter) ensureSharedServer(ctx context.Context, compiled CompiledPolicy, extraEnv map[string]string, blockedEnv []string, enforceHash bool) (string, string, int, string, error) {
+func (a *Adapter) ensureSharedServer(ctx context.Context, compiled CompiledPolicy, workDir string, extraEnv map[string]string, blockedEnv []string, enforceHash bool) (string, string, int, string, *Client, error) {
 	if a.cfg.ServerURL != "" {
 		pw := a.cfg.ServerPassword
 		if pw == "" {
 			pw = os.Getenv("OPENCODE_SERVER_PASSWORD")
 		}
-		return trimBaseURL(a.cfg.ServerURL), pw, 0, "", nil
+		return trimBaseURL(a.cfg.ServerURL), pw, 0, "", a.client, nil
 	}
 	a.serverMu.Lock()
 	defer a.serverMu.Unlock()
 
 	if a.sharedSrv != nil && !a.sharedSrv.Exited() {
 		if enforceHash && a.sharedConfigHash != "" && a.sharedConfigHash != compiled.ServerConfigHash {
-			return "", "", 0, "", fmt.Errorf("%w: running hash %s != requested hash %s",
+			return "", "", 0, "", nil, fmt.Errorf("%w: running hash %s != requested hash %s",
 				ErrPolicyMismatchSharedServer, shortHash(a.sharedConfigHash), shortHash(compiled.ServerConfigHash))
 		}
-		return a.sharedSrv.URL(), a.sharedSrv.password, a.sharedSrv.PID(), a.sharedRoot, nil
+		cli := a.sharedSrv.client
+		if cli == nil {
+			cli = a.client
+		}
+		return a.sharedSrv.URL(), a.sharedSrv.password, a.sharedSrv.PID(), a.sharedRoot, cli, nil
 	}
 
 	root := a.sharedRoot
@@ -296,7 +326,7 @@ func (a *Adapter) ensureSharedServer(ctx context.Context, compiled CompiledPolic
 		} else {
 			tmpRoot, err := os.MkdirTemp("", "tawl-opencode-shared-*")
 			if err != nil {
-				return "", "", 0, "", fmt.Errorf("create shared isolated opencode root: %w", err)
+				return "", "", 0, "", nil, fmt.Errorf("create shared isolated opencode root: %w", err)
 			}
 			root = tmpRoot
 			a.sharedRoot = root
@@ -311,15 +341,22 @@ func (a *Adapter) ensureSharedServer(ctx context.Context, compiled CompiledPolic
 		BlockedEnv:     blockedEnv,
 		IsolatedRoot:   root,
 		ConfigJSON:     compiled.ConfigJSON,
+		WorkDir:        workDir,
+		Sandbox:        a.cfg.Sandbox,
+		AllowDomains:   a.cfg.AllowDomains,
 		StartupTimeout: a.cfg.StartupTimeout,
 		Client:         a.client,
 	})
 	if err != nil {
-		return "", "", 0, "", err
+		return "", "", 0, "", nil, err
 	}
 	a.sharedSrv = srv
 	a.sharedConfigHash = compiled.ServerConfigHash
-	return srv.URL(), srv.password, srv.PID(), root, nil
+	cli := srv.client
+	if cli == nil {
+		cli = a.client
+	}
+	return srv.URL(), srv.password, srv.PID(), root, cli, nil
 }
 
 func (a *Adapter) standaloneRoot(agentID, workDir string) (string, error) {
@@ -417,6 +454,7 @@ type worker struct {
 	serverURL      string
 	serverPassword string
 	serverPID      int
+	client         *Client
 	standaloneSrv  *managedServer
 	policy         adapter.PolicyProfile
 	compiled       CompiledPolicy
@@ -449,6 +487,13 @@ func (w *worker) getNativeSessionID() string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.nativeSessionID
+}
+
+func (w *worker) httpClient() *Client {
+	if w != nil && w.client != nil {
+		return w.client
+	}
+	return w.adapter.client
 }
 
 func (w *worker) closeActiveStream() {
@@ -501,7 +546,7 @@ func (w *worker) runRenewer() {
 
 				if active && nsid != "" {
 					abortCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-					_ = w.adapter.client.InterruptSession(abortCtx, w.serverURL, w.serverPassword, nsid)
+					_ = w.httpClient().InterruptSession(abortCtx, w.serverURL, w.serverPassword, nsid)
 					cancel()
 				}
 				w.streamCancel()
@@ -608,6 +653,7 @@ func (a *Adapter) StartOrWake(ctx context.Context, req adapter.StartOrWakeReq) (
 		serverURL     string
 		serverPW      string
 		serverPID     int
+		srvClient     *Client
 		standaloneSrv *managedServer
 	)
 	cleanupOnErr := func() {
@@ -617,7 +663,25 @@ func (a *Adapter) StartOrWake(ctx context.Context, req adapter.StartOrWakeReq) (
 		_ = a.cfg.Store.ReleaseSessionLease(sessionKey, holderID, lease.FenceToken)
 	}
 
-	if a.cfg.Standalone {
+	jailed := hasJailedSandbox(a.cfg.Sandbox)
+	var roPaths, deniedPaths []string
+	if jailed {
+		roPaths, deniedPaths = extractWorkspacePolicyPaths(req.Policy.SettingsJSON)
+	}
+	useStandalone := a.cfg.Standalone
+	if !useStandalone && jailed && a.cfg.ServerURL == "" {
+		if len(roPaths) > 0 || len(deniedPaths) > 0 {
+			useStandalone = true
+		} else if reqWorkDir := cleanAbsPath(req.WorkDir); reqWorkDir != "" {
+			a.serverMu.Lock()
+			if a.sharedSrv != nil && !a.sharedSrv.Exited() && a.sharedSrv.workDir != "" && a.sharedSrv.workDir != reqWorkDir {
+				useStandalone = true
+			}
+			a.serverMu.Unlock()
+		}
+	}
+
+	if useStandalone {
 		isoRoot, rerr := a.standaloneRoot(req.AgentID, req.WorkDir)
 		if rerr != nil {
 			cleanupOnErr()
@@ -630,6 +694,11 @@ func (a *Adapter) StartOrWake(ctx context.Context, req adapter.StartOrWakeReq) (
 			BlockedEnv:     req.BlockedEnv,
 			IsolatedRoot:   isoRoot,
 			ConfigJSON:     compiled.ConfigJSON,
+			WorkDir:        req.WorkDir,
+			ROPaths:        roPaths,
+			DeniedPaths:    deniedPaths,
+			Sandbox:        a.cfg.Sandbox,
+			AllowDomains:   a.cfg.AllowDomains,
 			StartupTimeout: a.cfg.StartupTimeout,
 			Client:         a.client,
 		})
@@ -640,8 +709,12 @@ func (a *Adapter) StartOrWake(ctx context.Context, req adapter.StartOrWakeReq) (
 		serverURL = standaloneSrv.URL()
 		serverPW = standaloneSrv.password
 		serverPID = standaloneSrv.PID()
+		srvClient = standaloneSrv.client
+		if srvClient == nil {
+			srvClient = a.client
+		}
 	} else {
-		serverURL, serverPW, serverPID, _, err = a.ensureSharedServer(ctx, compiled, req.Policy.Env, req.BlockedEnv, true)
+		serverURL, serverPW, serverPID, _, srvClient, err = a.ensureSharedServer(ctx, compiled, req.WorkDir, req.Policy.Env, req.BlockedEnv, true)
 		if err != nil {
 			cleanupOnErr()
 			return adapter.StartOrWakeResp{}, err
@@ -662,9 +735,9 @@ func (a *Adapter) StartOrWake(ctx context.Context, req adapter.StartOrWakeReq) (
 
 	// Create or resume session on opencode server.
 	if resume {
-		ses, gerr := a.client.GetSession(ctx, serverURL, serverPW, nativeSID)
+		ses, gerr := srvClient.GetSession(ctx, serverURL, serverPW, nativeSID)
 		if errors.Is(gerr, ErrSessionNotFound) && req.WakeMode != adapter.WakeModeResume {
-			ses, gerr = a.client.CreateSession(ctx, serverURL, serverPW, createReq)
+			ses, gerr = srvClient.CreateSession(ctx, serverURL, serverPW, createReq)
 			resume = false
 		}
 		if gerr != nil {
@@ -675,7 +748,7 @@ func (a *Adapter) StartOrWake(ctx context.Context, req adapter.StartOrWakeReq) (
 			nativeSID = ses.ID
 		}
 	} else {
-		ses, cerr := a.client.CreateSession(ctx, serverURL, serverPW, createReq)
+		ses, cerr := srvClient.CreateSession(ctx, serverURL, serverPW, createReq)
 		if cerr != nil {
 			cleanupOnErr()
 			return adapter.StartOrWakeResp{}, cerr
@@ -698,7 +771,7 @@ func (a *Adapter) StartOrWake(ctx context.Context, req adapter.StartOrWakeReq) (
 	// Subscribe to /api/event BEFORE returning so zero fast events can ever be missed.
 	streamCtx, streamCancel := context.WithCancel(context.Background())
 	stopAfter := context.AfterFunc(ctx, streamCancel)
-	es, err := a.client.SubscribeEvents(streamCtx, serverURL, serverPW)
+	es, err := srvClient.SubscribeEvents(streamCtx, serverURL, serverPW)
 	callerCanceled := !stopAfter()
 	if err != nil || callerCanceled {
 		if es != nil {
@@ -726,6 +799,7 @@ func (a *Adapter) StartOrWake(ctx context.Context, req adapter.StartOrWakeReq) (
 		serverURL:       serverURL,
 		serverPassword:  serverPW,
 		serverPID:       serverPID,
+		client:          srvClient,
 		standaloneSrv:   standaloneSrv,
 		policy:          req.Policy,
 		compiled:        compiled,
@@ -911,7 +985,7 @@ func (a *Adapter) RunTask(ctx context.Context, req adapter.RunTaskReq, sink adap
 	postCtx, postCancel := context.WithCancel(w.streamCtx)
 	postErrCh := make(chan error, 1)
 	go func() {
-		_, perr := a.client.PostPrompt(postCtx, serverURL, serverPW, nativeSID, PostPromptReq{
+		_, perr := w.httpClient().PostPrompt(postCtx, serverURL, serverPW, nativeSID, PostPromptReq{
 			Text:     prompt,
 			Delivery: "queue",
 		})
@@ -1051,7 +1125,7 @@ func (a *Adapter) Deliver(ctx context.Context, req adapter.DeliverReq) error {
 	if active {
 		switch req.Mode {
 		case adapter.ModeSteer:
-			_, err := a.client.PostPrompt(ctx, serverURL, serverPW, nativeSID, PostPromptReq{
+			_, err := w.httpClient().PostPrompt(ctx, serverURL, serverPW, nativeSID, PostPromptReq{
 				Text:     req.Body,
 				Delivery: "steer",
 			})
@@ -1093,7 +1167,7 @@ func (a *Adapter) Interrupt(ctx context.Context, agentID string, expectedTurn in
 	serverPW := w.serverPassword
 	w.mu.Unlock()
 
-	return a.client.InterruptSession(ctx, serverURL, serverPW, nativeSID)
+	return w.httpClient().InterruptSession(ctx, serverURL, serverPW, nativeSID)
 }
 
 // CancelTask marks the active task canceled and interrupts the active turn cleanly.
@@ -1169,7 +1243,7 @@ func (a *Adapter) RespondPermission(ctx context.Context, dec adapter.PermissionD
 	serverPW := w.serverPassword
 	w.mu.Unlock()
 
-	err := a.client.ReplyPermission(ctx, serverURL, serverPW, nativeSID, dec.RequestID, PermissionReplyReq{
+	err := w.httpClient().ReplyPermission(ctx, serverURL, serverPW, nativeSID, dec.RequestID, PermissionReplyReq{
 		Decision: wireDecision,
 		Message:  dec.Reason,
 	})
@@ -1267,7 +1341,7 @@ func (a *Adapter) stopWorkerForce(w *worker) error {
 
 	if active && nativeSID != "" {
 		abortCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-		_ = a.client.InterruptSession(abortCtx, serverURL, serverPW, nativeSID)
+		_ = w.httpClient().InterruptSession(abortCtx, serverURL, serverPW, nativeSID)
 		cancel()
 	}
 
@@ -1404,7 +1478,7 @@ func (a *Adapter) AttachPTY(ctx context.Context, req adapter.AttachPTYReq) error
 		serverURL = standaloneSrv.URL()
 		serverPW = standaloneSrv.password
 	} else {
-		serverURL, serverPW, _, isolatedRoot, err = a.ensureSharedServer(ptyCtx, compiled, req.Policy.Env, nil, false)
+		serverURL, serverPW, _, isolatedRoot, _, err = a.ensureSharedServer(ptyCtx, compiled, req.WorkDir, req.Policy.Env, nil, false)
 		if err != nil {
 			return err
 		}
@@ -1468,61 +1542,84 @@ func (a *Adapter) Fork(ctx context.Context, req adapter.ForkReq) (adapter.ForkRe
 	var (
 		serverURL string
 		serverPW  string
+		srvClient *Client
 		tempSrv   *managedServer
 	)
 
-	if a.cfg.Standalone {
-		if req.AgentID != "" {
-			if w := a.getWorker(req.AgentID); w != nil {
-				serverURL = w.serverURL
-				serverPW = w.serverPassword
-			}
+	// Reuse an active worker's server if it owns the source session (including per-agent jailed servers).
+	if req.AgentID != "" {
+		if w := a.getWorker(req.AgentID); w != nil && (a.cfg.Standalone || w.standaloneSrv != nil) {
+			serverURL = w.serverURL
+			serverPW = w.serverPassword
+			srvClient = w.httpClient()
 		}
-		if serverURL == "" {
-			if w := a.findWorkerBySession(req.SourceNativeID, req.SourceNativeID); w != nil {
-				serverURL = w.serverURL
-				serverPW = w.serverPassword
-			}
-		}
-		if serverURL == "" && a.cfg.ServerURL != "" {
-			serverURL = trimBaseURL(a.cfg.ServerURL)
-			serverPW = a.cfg.ServerPassword
-			if serverPW == "" {
-				serverPW = os.Getenv("OPENCODE_SERVER_PASSWORD")
-			}
-		}
-		if serverURL == "" {
-			agentKey := req.AgentID
-			if agentKey == "" {
-				agentKey = req.SourceNativeID
-			}
-			isoRoot, rerr := a.standaloneRoot(agentKey, req.WorkDir)
-			if rerr != nil {
-				return adapter.ForkResp{}, rerr
-			}
-			tempSrv, err = startManagedServer(ctx, serverSpawnSpec{
-				Binary:         a.cfg.Binary,
-				ExtraEnv:       req.Policy.Env,
-				IsolatedRoot:   isoRoot,
-				ConfigJSON:     compiled.ConfigJSON,
-				StartupTimeout: a.cfg.StartupTimeout,
-				Client:         a.client,
-			})
-			if err != nil {
-				return adapter.ForkResp{}, err
-			}
-			defer tempSrv.Stop(a.cfg.SleepTimeout)
-			serverURL = tempSrv.URL()
-			serverPW = tempSrv.password
-		}
-	} else {
-		serverURL, serverPW, _, _, err = a.ensureSharedServer(ctx, compiled, req.Policy.Env, nil, false)
-		if err != nil {
-			return adapter.ForkResp{}, err
+	}
+	if serverURL == "" {
+		if w := a.findWorkerBySession(req.SourceNativeID, req.SourceNativeID); w != nil && (a.cfg.Standalone || w.standaloneSrv != nil) {
+			serverURL = w.serverURL
+			serverPW = w.serverPassword
+			srvClient = w.httpClient()
 		}
 	}
 
-	ses, err := a.client.ForkSession(ctx, serverURL, serverPW, req.SourceNativeID, ForkSessionReq{})
+	if serverURL == "" {
+		if a.cfg.Standalone {
+			if a.cfg.ServerURL != "" {
+				serverURL = trimBaseURL(a.cfg.ServerURL)
+				serverPW = a.cfg.ServerPassword
+				if serverPW == "" {
+					serverPW = os.Getenv("OPENCODE_SERVER_PASSWORD")
+				}
+				srvClient = a.client
+			} else {
+				agentKey := req.AgentID
+				if agentKey == "" {
+					agentKey = req.SourceNativeID
+				}
+				isoRoot, rerr := a.standaloneRoot(agentKey, req.WorkDir)
+				if rerr != nil {
+					return adapter.ForkResp{}, rerr
+				}
+				var roPaths, deniedPaths []string
+				if hasJailedSandbox(a.cfg.Sandbox) {
+					roPaths, deniedPaths = extractWorkspacePolicyPaths(req.Policy.SettingsJSON)
+				}
+				tempSrv, err = startManagedServer(ctx, serverSpawnSpec{
+					Binary:         a.cfg.Binary,
+					ExtraEnv:       req.Policy.Env,
+					IsolatedRoot:   isoRoot,
+					ConfigJSON:     compiled.ConfigJSON,
+					WorkDir:        req.WorkDir,
+					ROPaths:        roPaths,
+					DeniedPaths:    deniedPaths,
+					Sandbox:        a.cfg.Sandbox,
+					AllowDomains:   a.cfg.AllowDomains,
+					StartupTimeout: a.cfg.StartupTimeout,
+					Client:         a.client,
+				})
+				if err != nil {
+					return adapter.ForkResp{}, err
+				}
+				defer tempSrv.Stop(a.cfg.SleepTimeout)
+				serverURL = tempSrv.URL()
+				serverPW = tempSrv.password
+				srvClient = tempSrv.client
+				if srvClient == nil {
+					srvClient = a.client
+				}
+			}
+		} else {
+			serverURL, serverPW, _, _, srvClient, err = a.ensureSharedServer(ctx, compiled, req.WorkDir, req.Policy.Env, nil, false)
+			if err != nil {
+				return adapter.ForkResp{}, err
+			}
+		}
+	}
+	if srvClient == nil {
+		srvClient = a.client
+	}
+
+	ses, err := srvClient.ForkSession(ctx, serverURL, serverPW, req.SourceNativeID, ForkSessionReq{})
 	if err != nil {
 		return adapter.ForkResp{}, err
 	}
@@ -1689,7 +1786,7 @@ func (w *worker) reconnectIdleStream(newReady chan struct{}) (*EventStream, erro
 				return nil, w.streamCtx.Err()
 			}
 		}
-		es, err := w.adapter.client.SubscribeEvents(w.streamCtx, w.serverURL, w.serverPassword)
+		es, err := w.httpClient().SubscribeEvents(w.streamCtx, w.serverURL, w.serverPassword)
 		if err == nil {
 			w.mu.Lock()
 			if w.closed {

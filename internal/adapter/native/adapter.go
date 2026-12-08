@@ -19,6 +19,7 @@ import (
 	"github.com/tchoi2/tawl/internal/config"
 	"github.com/tchoi2/tawl/internal/engine"
 	"github.com/tchoi2/tawl/internal/provider"
+	"github.com/tchoi2/tawl/internal/sandbox"
 	"github.com/tchoi2/tawl/internal/store"
 	"github.com/tchoi2/tawl/internal/tools"
 )
@@ -32,6 +33,7 @@ type Config struct {
 	BaseConfig  config.Config
 	SessionsDir string
 	LeaseTTL    time.Duration
+	Sandbox     sandbox.Provider
 	Now         func() time.Time
 	// PTYRunner optionally overrides interactive PTY execution for testability.
 	PTYRunner func(ctx context.Context, req adapter.AttachPTYReq, sess *store.SessionStore) error
@@ -135,21 +137,21 @@ func sanitizeSessionID(id string) string {
 }
 
 type parsedNativePolicy struct {
-	model            string
-	permissionMode   string
-	allowedTools     []string
-	disallowedTools  []string
-	roPaths          []string
-	deniedPaths      []string
-	rwPaths          []string
-	outputCapBytes   int
-	compactTokens    int
-	compactPercent   int
-	memoryFlush      *bool
-	strictMCP        bool
-	allowedMCP       []string
-	trimmed          bool
-	reportCapBytes   int
+	model           string
+	permissionMode  string
+	allowedTools    []string
+	disallowedTools []string
+	roPaths         []string
+	deniedPaths     []string
+	rwPaths         []string
+	outputCapBytes  int
+	compactTokens   int
+	compactPercent  int
+	memoryFlush     *bool
+	strictMCP       bool
+	allowedMCP      []string
+	trimmed         bool
+	reportCapBytes  int
 }
 
 func parseNativePolicy(p adapter.PolicyProfile) (parsedNativePolicy, error) {
@@ -714,6 +716,7 @@ func (a *Adapter) StartOrWake(ctx context.Context, req adapter.StartOrWakeReq) (
 		reg.OutputCapBytes = parsedPol.outputCapBytes
 		reg.StrictMCP = parsedPol.strictMCP
 		reg.AllowedMCPServers = append([]string(nil), parsedPol.allowedMCP...)
+		reg.Sandbox = a.cfg.Sandbox
 
 		switch parsedPol.permissionMode {
 		case "plan":

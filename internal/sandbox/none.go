@@ -11,8 +11,6 @@ import (
 	"sync"
 	"syscall"
 	"time"
-
-	internalSpec "github.com/tchoi2/tawl/internal/spec"
 )
 
 // NoneProvider is the baseline I1 advisory SandboxProvider that launches child
@@ -43,12 +41,12 @@ func (p *NoneProvider) Launch(ctx context.Context, spec LaunchSpec, argv []strin
 	if minIso := strings.TrimSpace(spec.MinIsolation); minIso != "" && !strings.EqualFold(strings.TrimSpace(spec.Fault.DisableProperty), "P12") {
 		minRank, ok := IsolationRank(minIso)
 		if !ok {
-			return nil, fmt.Errorf("invalid min_isolation %q: %w", minIso, internalSpec.ErrInvalidSpec)
+			return nil, fmt.Errorf("invalid min_isolation %q: %w", minIso, ErrInvalidSpec)
 		}
 		provRank, _ := IsolationRank(p.IsolationLevel())
 		if provRank < minRank {
 			return nil, fmt.Errorf("sandbox provider %q provides %s, below required min_isolation %s: %w",
-				p.Name(), p.IsolationLevel(), minIso, internalSpec.ErrInsufficientIsolation)
+				p.Name(), p.IsolationLevel(), minIso, ErrInsufficientIsolation)
 		}
 	}
 
@@ -59,9 +57,23 @@ func (p *NoneProvider) Launch(ctx context.Context, spec LaunchSpec, argv []strin
 	}
 	cmd.Env = buildNoneEnv(os.Environ(), spec.Env)
 
-	var stdoutBuf, stderrBuf bytes.Buffer
-	cmd.Stdout = &stdoutBuf
-	cmd.Stderr = &stderrBuf
+	if spec.Stdin != nil {
+		cmd.Stdin = spec.Stdin
+	}
+
+	var stdoutBuf, stderrBuf *bytes.Buffer
+	if spec.Stdout != nil {
+		cmd.Stdout = spec.Stdout
+	} else {
+		stdoutBuf = &bytes.Buffer{}
+		cmd.Stdout = stdoutBuf
+	}
+	if spec.Stderr != nil {
+		cmd.Stderr = spec.Stderr
+	} else {
+		stderrBuf = &bytes.Buffer{}
+		cmd.Stderr = stderrBuf
+	}
 
 	startedAt := time.Now()
 	if err := cmd.Start(); err != nil {
@@ -72,8 +84,8 @@ func (p *NoneProvider) Launch(ctx context.Context, spec LaunchSpec, argv []strin
 		cmd:       cmd,
 		pid:       cmd.Process.Pid,
 		startedAt: startedAt,
-		stdout:    &stdoutBuf,
-		stderr:    &stderrBuf,
+		stdout:    stdoutBuf,
+		stderr:    stderrBuf,
 		done:      make(chan struct{}),
 	}
 
@@ -149,9 +161,13 @@ func (h *noneHandle) startWait() {
 			err := h.cmd.Wait()
 			dur := time.Since(h.startedAt)
 			res := ExecResult{
-				Stdout:   h.stdout.String(),
-				Stderr:   h.stderr.String(),
 				Duration: dur,
+			}
+			if h.stdout != nil {
+				res.Stdout = h.stdout.String()
+			}
+			if h.stderr != nil {
+				res.Stderr = h.stderr.String()
 			}
 			var retErr error
 			if err != nil {

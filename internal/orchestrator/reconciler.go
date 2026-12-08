@@ -143,6 +143,13 @@ func New(cfg Config) (*Orchestrator, error) {
 	if cfg.Descriptors == nil {
 		cfg.Descriptors = spec.DefaultDescriptorCatalog()
 	}
+	if strings.TrimSpace(cfg.RuntimeIsolation) == "" {
+		if isoDriver, ok := cfg.Driver.(interface{ RuntimeIsolation(context.Context) string }); ok {
+			probeCtx, probeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			cfg.RuntimeIsolation = strings.TrimSpace(isoDriver.RuntimeIsolation(probeCtx))
+			probeCancel()
+		}
+	}
 	cfg.RuntimeIsolation = firstNonEmpty(strings.TrimSpace(cfg.RuntimeIsolation), "I1")
 	if cfg.MaxSpawnsPerMin <= 0 {
 		cfg.MaxSpawnsPerMin = 5
@@ -196,6 +203,11 @@ func New(cfg Config) (*Orchestrator, error) {
 		o.dispatcher = &defaultOutboxDispatcher{orch: o}
 	}
 	return o, nil
+}
+
+// RuntimeIsolation returns the effective placement isolation level configured on this orchestrator.
+func (o *Orchestrator) RuntimeIsolation() string {
+	return o.cfg.RuntimeIsolation
 }
 
 // Start launches leadership election, reconciler loop, and outbox worker goroutines.

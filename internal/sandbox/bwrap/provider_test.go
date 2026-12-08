@@ -14,7 +14,6 @@ import (
 	"github.com/tchoi2/tawl/internal/conformance"
 	"github.com/tchoi2/tawl/internal/conformance/jail"
 	"github.com/tchoi2/tawl/internal/sandbox"
-	internalSpec "github.com/tchoi2/tawl/internal/spec"
 )
 
 // ---------------------------------------------------------------------------
@@ -167,7 +166,7 @@ func TestProviderFailClosedP12(t *testing.T) {
 			if err == nil {
 				t.Fatalf("expected fail-closed error for %s, got nil", tc.name)
 			}
-			if !errors.Is(err, internalSpec.ErrInsufficientIsolation) {
+			if !errors.Is(err, sandbox.ErrInsufficientIsolation) {
 				t.Fatalf("expected ErrInsufficientIsolation for %s, got: %v", tc.name, err)
 			}
 		})
@@ -194,7 +193,7 @@ func TestProviderFailClosedP12(t *testing.T) {
 				WorkDir: t.TempDir(),
 				Fault:   sandbox.FaultInjection{DisablePrereq: prim},
 			}, []string{"/bin/true"})
-			if !errors.Is(err, internalSpec.ErrInsufficientIsolation) {
+			if !errors.Is(err, sandbox.ErrInsufficientIsolation) {
 				t.Fatalf("DisablePrereq=%q: want ErrInsufficientIsolation, got %v", prim, err)
 			}
 		})
@@ -207,7 +206,7 @@ func TestProviderFailClosedP12(t *testing.T) {
 				WorkDir:      t.TempDir(),
 				MinIsolation: iso,
 			}, []string{"/bin/true"})
-			if !errors.Is(err, internalSpec.ErrInsufficientIsolation) {
+			if !errors.Is(err, sandbox.ErrInsufficientIsolation) {
 				t.Fatalf("MinIsolation=%q: want ErrInsufficientIsolation, got %v", iso, err)
 			}
 		})
@@ -219,7 +218,7 @@ func TestProviderFailClosedP12(t *testing.T) {
 			WorkDir:      t.TempDir(),
 			MinIsolation: "I99",
 		}, []string{"/bin/true"})
-		if !errors.Is(err, internalSpec.ErrInvalidSpec) {
+		if !errors.Is(err, sandbox.ErrInvalidSpec) {
 			t.Fatalf("MinIsolation=I99: want ErrInvalidSpec, got %v", err)
 		}
 	})
@@ -227,7 +226,7 @@ func TestProviderFailClosedP12(t *testing.T) {
 	// Empty argv MUST return ErrInvalidSpec.
 	t.Run("empty_argv", func(t *testing.T) {
 		_, err := supportedProv.Launch(ctx, sandbox.LaunchSpec{WorkDir: t.TempDir()}, nil)
-		if !errors.Is(err, internalSpec.ErrInvalidSpec) {
+		if !errors.Is(err, sandbox.ErrInvalidSpec) {
 			t.Fatalf("empty argv: want ErrInvalidSpec, got %v", err)
 		}
 	})

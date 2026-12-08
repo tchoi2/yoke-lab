@@ -2,8 +2,20 @@ package sandbox
 
 import (
 	"context"
+	"errors"
+	"io"
 	"strings"
 	"time"
+)
+
+var (
+	// ErrInvalidSpec indicates a malformed launch or isolation specification.
+	// Re-exported by internal/spec as spec.ErrInvalidSpec so errors.Is matches both.
+	ErrInvalidSpec = errors.New("invalid agent spec")
+
+	// ErrInsufficientIsolation indicates the host or sandbox provider cannot satisfy
+	// a required isolation level. Re-exported by internal/spec as spec.ErrInsufficientIsolation.
+	ErrInsufficientIsolation = errors.New("placement isolation level is below spec min_isolation")
 )
 
 // Provider launches and supervises processes inside an OS isolation boundary.
@@ -98,6 +110,12 @@ type LaunchSpec struct {
 
 	// Host optionally overrides CollectHostFingerprint during VerifyReadback (useful in tests).
 	Host *HostFingerprint `json:"-"`
+
+	// Optional streaming stdio attachments owned by the caller. When nil, the
+	// provider buffers output internally and populates ExecResult.Stdout/Stderr.
+	Stdin  io.Reader `json:"-"`
+	Stdout io.Writer `json:"-"`
+	Stderr io.Writer `json:"-"`
 }
 
 // VerifySpec carries probe-only and /proc read-back verification targets that

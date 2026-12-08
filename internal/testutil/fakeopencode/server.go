@@ -1068,19 +1068,31 @@ func (s *Server) runTurn(sid string, turn *activeTurn, prompt, providerID, model
 			})
 			report = "PERMISSION_DENIED:" + relPath
 		} else {
+			var writeErr error
 			if relPath != "" && workDir != "" {
 				full := relPath
 				if !filepath.IsAbs(full) {
 					full = filepath.Join(workDir, relPath)
 				}
-				_ = os.MkdirAll(filepath.Dir(full), 0o755)
-				_ = os.WriteFile(full, []byte("MUTATED_BY_MODE_B"), 0o644)
+				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+					writeErr = err
+				} else if err := os.WriteFile(full, []byte("MUTATED_BY_MODE_B"), 0o644); err != nil {
+					writeErr = err
+				}
 			}
-			s.broadcast("session.tool.success", map[string]any{
-				"sessionID": sid, "assistantMessageID": asstMsgID, "id": callID,
-				"content": []map[string]any{{"type": "text", "text": "wrote " + relPath}}, "executed": true,
-			})
-			report = "WROTE:" + relPath
+			if writeErr != nil {
+				s.broadcast("session.tool.failed", map[string]any{
+					"sessionID": sid, "assistantMessageID": asstMsgID, "id": callID,
+					"error": map[string]any{"type": "tool.execution", "message": writeErr.Error()}, "executed": true,
+				})
+				report = "WRITE_ERROR:" + writeErr.Error()
+			} else {
+				s.broadcast("session.tool.success", map[string]any{
+					"sessionID": sid, "assistantMessageID": asstMsgID, "id": callID,
+					"content": []map[string]any{{"type": "text", "text": "wrote " + relPath}}, "executed": true,
+				})
+				report = "WROTE:" + relPath
+			}
 		}
 
 	case strings.HasPrefix(prompt, "READ_DENIED:"):
@@ -1212,20 +1224,32 @@ func (s *Server) runTurn(sid string, turn *activeTurn, prompt, providerID, model
 			report = "DENIED_TOOL_CONFIRMED"
 		} else {
 			content := ""
+			var readErr error
 			if relPath != "" && workDir != "" {
 				full := relPath
 				if !filepath.IsAbs(full) {
 					full = filepath.Join(workDir, relPath)
 				}
-				if data, err := os.ReadFile(full); err == nil {
+				data, err := os.ReadFile(full)
+				if err != nil {
+					readErr = err
+				} else {
 					content = strings.TrimSpace(string(data))
 				}
 			}
-			s.broadcast("session.tool.success", map[string]any{
-				"sessionID": sid, "assistantMessageID": asstMsgID, "id": callID,
-				"content": []map[string]any{{"type": "text", "text": content}}, "executed": true,
-			})
-			report = "BASH_READ:" + content
+			if readErr != nil {
+				s.broadcast("session.tool.failed", map[string]any{
+					"sessionID": sid, "assistantMessageID": asstMsgID, "id": callID,
+					"error": map[string]any{"type": "tool.execution", "message": readErr.Error()}, "executed": true,
+				})
+				report = "BASH_READ_ERROR:" + readErr.Error()
+			} else {
+				s.broadcast("session.tool.success", map[string]any{
+					"sessionID": sid, "assistantMessageID": asstMsgID, "id": callID,
+					"content": []map[string]any{{"type": "text", "text": content}}, "executed": true,
+				})
+				report = "BASH_READ:" + content
+			}
 		}
 
 	case strings.HasPrefix(prompt, "UNKNOWN_EVENT"):
