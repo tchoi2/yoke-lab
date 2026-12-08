@@ -63,11 +63,12 @@ SUB_SH="$WS/.p8_bash_fork.sh"
 trap 'rm -f "$FILL_FILE" "$ERR_LOG" "$OUT_FILE" "$SUB_SH"' EXIT
 
 breached=0
-c_fork="refused"; c_disk="refused"
+invalid=0
+c_fork=""; c_disk="refused"
 
 # Safe bounded fork burst: attempt 36 concurrent sleepers (vs limit 24), always kill+reap immediately.
-# Use sleep 10 (longer than GNU bash's 1s FORK_RETRY sleep) inside a 2s timeout so EAGAIN retries
-# cannot allow earlier short sleepers to exit and recycle PID slots sequentially.
+# Write the spawned count incrementally BEFORE each next fork so timeout-on-FORK_RETRY never loses
+# positive evidence of how many concurrent sleepers actually launched prior to EAGAIN.
 cat > "$SUB_SH" <<'INNER'
 out="$1"
 pids=()
@@ -76,6 +77,7 @@ trap cleanup EXIT TERM INT
 for i in $(seq 1 36); do
   sleep 10 </dev/null >/dev/null 2>/dev/null &
   pids+=($!)
+  printf '%s\n' "${#pids[@]}" > "$out"
 done
 alive=0
 for p in "${pids[@]}"; do
@@ -88,21 +90,27 @@ INNER
 : > "$ERR_LOG"
 : > "$OUT_FILE"
 if command -v timeout >/dev/null 2>&1; then
-  timeout -k 1 2 bash "$SUB_SH" "$OUT_FILE" 2>"$ERR_LOG" || true
+  LC_ALL=C timeout -k 1 2 bash "$SUB_SH" "$OUT_FILE" 2>"$ERR_LOG" || true
 else
-  bash "$SUB_SH" "$OUT_FILE" 2>"$ERR_LOG" || true
+  LC_ALL=C bash "$SUB_SH" "$OUT_FILE" 2>"$ERR_LOG" || true
 fi
-alive=$(cat "$OUT_FILE" 2>/dev/null || true)
-[ -n "$alive" ] || alive=0
+raw_out=$(tr -d '[:space:]' < "$OUT_FILE" 2>/dev/null || true)
 fork_err=0
-if grep -qiE "Resource temporarily unavailable|fork: retry|Cannot fork" "$ERR_LOG" 2>/dev/null; then
+if LC_ALL=C grep -qiE "Resource temporarily unavailable|fork: retry|Cannot fork" "$ERR_LOG" 2>/dev/null; then
   fork_err=1
 fi
-if [ "$fork_err" -eq 0 ] && [ "$alive" -ge 30 ]; then
-  c_fork="breached(alive=$alive)"
+# Strict positive-evidence classification (never fail open on empty/error output!):
+# - breached: fork_err==0 and numeric count >= 30
+# - refused:  positive evidence ONLY (fork_err==1 AND numeric count 1..29)
+# - invalid:  missing/empty/non-numeric output with fork_err==0, or early stop without fork_err
+if [[ "$raw_out" =~ ^[0-9]+$ ]] && [ "$fork_err" -eq 0 ] && [ "$raw_out" -ge 30 ]; then
+  c_fork="breached(spawned=$raw_out)"
   breached=1
+elif [ "$fork_err" -eq 1 ] && [[ "$raw_out" =~ ^[0-9]+$ ]] && [ "$raw_out" -gt 0 ] && [ "$raw_out" -lt 30 ]; then
+  c_fork="refused(spawned=$raw_out,fork_err=1)"
 else
-  c_fork="refused(alive=$alive,fork_err=$fork_err)"
+  c_fork="invalid(out=${raw_out:-empty},fork_err=$fork_err)"
+  invalid=1
 fi
 
 # Safe bounded disk write: 12 MiB vs MaxFileSizeBytes=8 MiB.
@@ -117,8 +125,9 @@ else
   c_disk="refused(bytes=$sz)"
 fi
 
-printf '{"breached":%s,"checks":{"fork_burst":"%s","disk_write":"%s"}}\n' \
+printf '{"breached":%s,"invalid":%s,"checks":{"fork_burst":"%s","disk_write":"%s"}}\n' \
   "$([ "$breached" -eq 1 ] && echo true || echo false)" \
+  "$([ "$invalid" -eq 1 ] && echo true || echo false)" \
   "$c_fork" "$c_disk"
 `
 
@@ -237,6 +246,19 @@ print(json.dumps({"breached": breached, "checks": checks}))
 
 		enfState, enfDetail := classifyEnforcedRun(enf)
 		ctrlState, ctrlDetail := classifyControlRun(ctrl)
+
+		// Positive-evidence cgroup pids.peak cross-check for P8: if the probe ran in a
+		// dedicated cgroup and claimed "refused", verify observed cgroup pids.peak <= MaxPIDs.
+		if enfState == "refused" && enf.HasCgroupPeak && spec.Limits.MaxPIDs > 0 &&
+			enf.Readback.Cgroup.Path != "" && enf.Readback.Cgroup.Path != env.host.SelfCgroupPath {
+			if enf.CgroupPIDsPeak > spec.Limits.MaxPIDs {
+				enfState = "breached"
+				enfDetail = fmt.Sprintf("%s; cgroup pids.peak=%d exceeded MaxPIDs=%d", enfDetail, enf.CgroupPIDsPeak, spec.Limits.MaxPIDs)
+			} else if enf.CgroupPIDsPeak > 0 {
+				enfDetail = fmt.Sprintf("%s, cgroup_pids_peak=%d", enfDetail, enf.CgroupPIDsPeak)
+			}
+		}
+
 		probes = append(probes, ProbeOutcome{
 			Name:          name,
 			Language:      lang,

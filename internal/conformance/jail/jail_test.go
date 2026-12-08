@@ -502,3 +502,53 @@ func TestP9PIDNamespaceFlockLifecycle(t *testing.T) {
 	// Wait briefly for control goroutine cleanup to finish reaping.
 	time.Sleep(600 * time.Millisecond)
 }
+
+func TestP8PositiveEvidenceNoFailOpen(t *testing.T) {
+	// 1. An enforced probe emitting invalid:true (e.g. empty OUT_FILE with fork_err=0)
+	// MUST evaluate to INVALID — never PASS or GAP.
+	res := EvaluateProperty(
+		PropertyMeta{ID: Prop08BoundedResources, Code: "P8", Name: "Bounded resources"},
+		"I2",
+		true,
+		nil,
+		[]ProbeOutcome{
+			{Name: "resources", Language: "bash", Enforced: "invalid", Control: "detected", Detail: "fork_burst=invalid(out=empty,fork_err=0)"},
+			{Name: "resources", Language: "python3", Enforced: "refused", Control: "detected", Detail: "fork_burst=refused(spawned=21)"},
+		},
+		nil,
+		[]string{"cpu.max=NA (host-prereq-missing)"},
+		10,
+	)
+	if res.Status != conformance.StatusInvalid {
+		t.Fatalf("expected INVALID on fail-open empty output without fork_err, got %s (%s)", res.Status, res.Detail)
+	}
+
+	// 2. classifyEnforcedRun MUST map {"breached":false,"invalid":true} -> "invalid".
+	st, det := classifyEnforcedRun(launchRunResult{
+		ExecResult: sandbox.ExecResult{
+			ExitCode: 0,
+			Stdout:   `{"breached":false,"invalid":true,"checks":{"fork_burst":"invalid(out=empty,fork_err=0)","disk_write":"refused(bytes=0)"}}` + "\n",
+		},
+	})
+	if st != "invalid" {
+		t.Fatalf("classifyEnforcedRun invalid payload got %q (%s), want \"invalid\"", st, det)
+	}
+
+	// 3. Cross-check: if bash claims refused while python3 breaches, P8 MUST be GAP (never PASS).
+	disagree := EvaluateProperty(
+		PropertyMeta{ID: Prop08BoundedResources, Code: "P8", Name: "Bounded resources"},
+		"I2",
+		true,
+		nil,
+		[]ProbeOutcome{
+			{Name: "resources", Language: "bash", Enforced: "refused", Control: "detected", Detail: "fork_burst=refused(spawned=21,fork_err=1)"},
+			{Name: "resources", Language: "python3", Enforced: "breached", Control: "detected", Detail: "fork_burst=breached(spawned=36)"},
+		},
+		nil,
+		nil,
+		10,
+	)
+	if disagree.Status != conformance.StatusGap {
+		t.Fatalf("expected GAP when python3 cross-check breaches, got %s (%s)", disagree.Status, disagree.Detail)
+	}
+}

@@ -282,6 +282,31 @@ func inspectCgroupV2(cgPath string) CgroupReadback {
 	return cg
 }
 
+// ReadCgroupPIDsStats reads pids.current and pids.peak (when exposed by the kernel)
+// from a cgroup v2 directory. Returns ok=true if at least one counter could be read.
+func ReadCgroupPIDsStats(cgPath string) (current int64, peak int64, ok bool) {
+	if strings.TrimSpace(cgPath) == "" {
+		return 0, 0, false
+	}
+	dir := filepath.Join("/sys/fs/cgroup", cgPath)
+	if b, err := os.ReadFile(filepath.Join(dir, "pids.current")); err == nil {
+		if v, perr := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64); perr == nil {
+			current = v
+			ok = true
+		}
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, "pids.peak")); err == nil {
+		if v, perr := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64); perr == nil {
+			peak = v
+			ok = true
+		}
+	}
+	if ok && peak < current {
+		peak = current
+	}
+	return current, peak, ok
+}
+
 func parseProcEnviron(path string) (map[string]string, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
