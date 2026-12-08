@@ -551,4 +551,38 @@ func TestP8PositiveEvidenceNoFailOpen(t *testing.T) {
 	if disagree.Status != conformance.StatusGap {
 		t.Fatalf("expected GAP when python3 cross-check breaches, got %s (%s)", disagree.Status, disagree.Detail)
 	}
+
+	// 4. Unreadable pids.peak on a real launched PID claiming "refused" MUST become "invalid" -> INVALID.
+	stUnreadable, detUnreadable := verifyP8CgroupPeak(
+		"refused",
+		"fork_burst=refused(spawned=21,fork_err=1)",
+		launchRunResult{PID: 12345, HasCgroupPeak: false, Readback: sandbox.ProcReadback{Cgroup: sandbox.CgroupReadback{Path: "/user.slice/jail.scope"}}},
+		24,
+		"/user.slice/session.scope",
+	)
+	if stUnreadable != "invalid" {
+		t.Fatalf("expected unreadable pids.peak to return invalid, got %q (%s)", stUnreadable, detUnreadable)
+	}
+
+	// 5. Readable pids.peak <= MaxPIDs preserves "refused" with peak annotation; > MaxPIDs becomes "breached".
+	stOK, _ := verifyP8CgroupPeak(
+		"refused",
+		"fork_burst=refused(spawned=21,fork_err=1)",
+		launchRunResult{PID: 12345, HasCgroupPeak: true, CgroupPIDsPeak: 24, Readback: sandbox.ProcReadback{Cgroup: sandbox.CgroupReadback{Path: "/user.slice/jail.scope"}}},
+		24,
+		"/user.slice/session.scope",
+	)
+	if stOK != "refused" {
+		t.Fatalf("expected readable pids.peak<=24 to remain refused, got %q", stOK)
+	}
+	stExceeded, _ := verifyP8CgroupPeak(
+		"refused",
+		"fork_burst=refused(spawned=21,fork_err=1)",
+		launchRunResult{PID: 12345, HasCgroupPeak: true, CgroupPIDsPeak: 30, Readback: sandbox.ProcReadback{Cgroup: sandbox.CgroupReadback{Path: "/user.slice/jail.scope"}}},
+		24,
+		"/user.slice/session.scope",
+	)
+	if stExceeded != "breached" {
+		t.Fatalf("expected pids.peak>24 to flip to breached, got %q", stExceeded)
+	}
 }

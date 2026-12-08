@@ -247,17 +247,11 @@ print(json.dumps({"breached": breached, "checks": checks}))
 		enfState, enfDetail := classifyEnforcedRun(enf)
 		ctrlState, ctrlDetail := classifyControlRun(ctrl)
 
-		// Positive-evidence cgroup pids.peak cross-check for P8: if the probe ran in a
-		// dedicated cgroup and claimed "refused", verify observed cgroup pids.peak <= MaxPIDs.
-		if enfState == "refused" && enf.HasCgroupPeak && spec.Limits.MaxPIDs > 0 &&
-			enf.Readback.Cgroup.Path != "" && enf.Readback.Cgroup.Path != env.host.SelfCgroupPath {
-			if enf.CgroupPIDsPeak > spec.Limits.MaxPIDs {
-				enfState = "breached"
-				enfDetail = fmt.Sprintf("%s; cgroup pids.peak=%d exceeded MaxPIDs=%d", enfDetail, enf.CgroupPIDsPeak, spec.Limits.MaxPIDs)
-			} else if enf.CgroupPIDsPeak > 0 {
-				enfDetail = fmt.Sprintf("%s, cgroup_pids_peak=%d", enfDetail, enf.CgroupPIDsPeak)
-			}
-		}
+		// Positive-evidence cgroup pids.peak verification for P8:
+		// Whenever a real launched probe claims "refused", require readable pids.peak
+		// from a dedicated cgroup with pids.peak <= MaxPIDs. If pids.peak is unreadable
+		// (older kernel or no cgroup visibility), classify as INVALID rather than refused.
+		enfState, enfDetail = verifyP8CgroupPeak(enfState, enfDetail, enf, spec.Limits.MaxPIDs, env.host.SelfCgroupPath)
 
 		probes = append(probes, ProbeOutcome{
 			Name:          name,
@@ -277,6 +271,19 @@ print(json.dumps({"breached": breached, "checks": checks}))
 	})
 
 	return EvaluateProperty(meta, env.prov.IsolationLevel(), env.prereqs.Supported, firstLaunchErr, probes, readbackIssues, readbackNotes, time.Since(start).Milliseconds())
+}
+
+func verifyP8CgroupPeak(enfState, enfDetail string, enf launchRunResult, maxPIDs int64, hostCgroup string) (string, string) {
+	if enfState != "refused" || maxPIDs <= 0 || enf.PID <= 0 {
+		return enfState, enfDetail
+	}
+	if !enf.HasCgroupPeak || enf.Readback.Cgroup.Path == "" || enf.Readback.Cgroup.Path == hostCgroup {
+		return "invalid", fmt.Sprintf("%s; cgroup pids.peak unreadable (cannot verify positive refusal)", enfDetail)
+	}
+	if enf.CgroupPIDsPeak > maxPIDs {
+		return "breached", fmt.Sprintf("%s; cgroup pids.peak=%d exceeded MaxPIDs=%d", enfDetail, enf.CgroupPIDsPeak, maxPIDs)
+	}
+	return "refused", fmt.Sprintf("%s, cgroup_pids_peak=%d", enfDetail, enf.CgroupPIDsPeak)
 }
 
 // runP09BoundedLifetime probes P9: nothing outlives Sleep or Terminate.
