@@ -1,0 +1,440 @@
+package sandbox
+
+import (
+	"fmt"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// NamespaceSet captures Linux namespace inode numbers read from /proc/<pid>/ns/*.
+type NamespaceSet struct {
+	Mnt    uint64 `json:"mnt,omitempty"`
+	PID    uint64 `json:"pid,omitempty"`
+	IPC    uint64 `json:"ipc,omitempty"`
+	UTS    uint64 `json:"uts,omitempty"`
+	Net    uint64 `json:"net,omitempty"`
+	User   uint64 `json:"user,omitempty"`
+	Cgroup uint64 `json:"cgroup,omitempty"`
+}
+
+// MountEntry represents one parsed row from /proc/<pid>/mountinfo.
+type MountEntry struct {
+	MountID      int      `json:"mount_id"`
+	ParentID     int      `json:"parent_id"`
+	Root         string   `json:"root"`
+	MountPoint   string   `json:"mount_point"`
+	MountOptions []string `json:"mount_options,omitempty"`
+	FSType       string   `json:"fs_type"`
+	MountSource  string   `json:"mount_source"`
+	SuperOptions []string `json:"super_options,omitempty"`
+}
+
+// IsReadOnly reports whether this mount carries the read-only ("ro") option.
+func (m MountEntry) IsReadOnly() bool {
+	for _, opt := range m.MountOptions {
+		if opt == "ro" {
+			return true
+		}
+	}
+	for _, opt := range m.SuperOptions {
+		if opt == "ro" {
+			return true
+		}
+	}
+	return false
+}
+
+// SizeOption returns the "size=..." option value if present on a tmpfs/ramfs mount.
+func (m MountEntry) SizeOption() string {
+	for _, opt := range m.SuperOptions {
+		if strings.HasPrefix(opt, "size=") {
+			return strings.TrimPrefix(opt, "size=")
+		}
+	}
+	for _, opt := range m.MountOptions {
+		if strings.HasPrefix(opt, "size=") {
+			return strings.TrimPrefix(opt, "size=")
+		}
+	}
+	return ""
+}
+
+// CgroupReadback captures cgroup v2 membership and limit files for a process.
+type CgroupReadback struct {
+	Path      string `json:"path,omitempty"`
+	PIDsMax   string `json:"pids_max,omitempty"`
+	MemoryMax string `json:"memory_max,omitempty"`
+	CPUMax    string `json:"cpu_max,omitempty"`
+	Procs     []int  `json:"procs,omitempty"`
+}
+
+// ProcReadback captures live kernel state inspected from /proc/<pid> by the launcher
+// before marking an agent running (P1-P11, P13).
+type ProcReadback struct {
+	PID                 int               `json:"pid"`
+	UID                 int               `json:"uid"`
+	GID                 int               `json:"gid"`
+	UIDMap              string            `json:"uid_map,omitempty"`
+	Namespaces          NamespaceSet      `json:"namespaces"`
+	CapEff              uint64            `json:"cap_eff"`
+	CapPrm              uint64            `json:"cap_prm"`
+	CapBnd              uint64            `json:"cap_bnd"`
+	CapAmb              uint64            `json:"cap_amb"`
+	NoNewPrivs          int               `json:"no_new_privs"`
+	SeccompMode         int               `json:"seccomp_mode"`
+	SeccompFilters      int               `json:"seccomp_filters"`
+	SeccompFilterSHA256 string            `json:"seccomp_filter_sha256,omitempty"`
+	LandlockActive      bool              `json:"landlock_active,omitempty"`
+	LandlockRulesetHash string            `json:"landlock_ruleset_hash,omitempty"`
+	Mounts              []MountEntry      `json:"mounts,omitempty"`
+	Cgroup              CgroupReadback    `json:"cgroup,omitempty"`
+	RLimitFSizeSoft     int64             `json:"rlimit_fsize_soft"` // -1 means unlimited
+	RLimitFSizeHard     int64             `json:"rlimit_fsize_hard"` // -1 means unlimited
+	Env                 map[string]string `json:"env,omitempty"`
+	CapturedAt          time.Time         `json:"captured_at,omitempty"`
+}
+
+// ReadbackReport holds structured mismatches and informational notes (such as
+// host-prereq-missing annotations like cpu.max=NA) from VerifyReadbackReport.
+type ReadbackReport struct {
+	Mismatches []string `json:"mismatches,omitempty"`
+	Notes      []string `json:"notes,omitempty"`
+}
+
+// VerifyReadback compares a process's live /proc read-back against the requested
+// LaunchSpec and daemon namespaces, returning human-readable mismatches across
+// P1-P10. If spec.Host is non-nil it is used for host capability checks (such as
+// cgroup v2 cpu controller delegation); otherwise CollectHostFingerprint is queried.
+func VerifyReadback(spec LaunchSpec, daemonNS NamespaceSet, rb ProcReadback) []string {
+	var host HostFingerprint
+	if spec.Host != nil {
+		host = *spec.Host
+	} else {
+		host = CollectHostFingerprint()
+	}
+	return VerifyReadbackReport(spec, host, daemonNS, rb).Mismatches
+}
+
+// VerifyReadbackReport performs full P1-P10 /proc read-back validation against an
+// explicit HostFingerprint, returning both mismatches and non-failing notes
+// (e.g. cpu.max=NA when the host user slice does not delegate cpu).
+func VerifyReadbackReport(spec LaunchSpec, host HostFingerprint, daemonNS NamespaceSet, rb ProcReadback) ReadbackReport {
+	var out ReadbackReport
+	for _, code := range []string{"P1", "P2", "P3", "P4", "P5", "P6", "P7", "P8", "P9", "P10"} {
+		m, n := VerifyPropertyReadback(code, spec, host, daemonNS, rb)
+		out.Mismatches = append(out.Mismatches, m...)
+		out.Notes = append(out.Notes, n...)
+	}
+	return out
+}
+
+// VerifyPropertyReadback checks /proc read-back invariants for a single property
+// ("P1".."P10"), returning mismatches and informational notes.
+func VerifyPropertyReadback(propCode string, spec LaunchSpec, host HostFingerprint, daemonNS NamespaceSet, rb ProcReadback) (mismatches []string, notes []string) {
+	code := strings.ToUpper(strings.TrimSpace(propCode))
+	switch code {
+	case "P1", "P01":
+		if rb.Namespaces.Mnt == 0 || (daemonNS.Mnt != 0 && rb.Namespaces.Mnt == daemonNS.Mnt) {
+			mismatches = append(mismatches, fmt.Sprintf("P1: mount namespace not isolated (child=%d daemon=%d)", rb.Namespaces.Mnt, daemonNS.Mnt))
+		}
+		if len(rb.Mounts) == 0 {
+			mismatches = append(mismatches, "P1: mountinfo read-back is empty")
+		} else {
+			if spec.PrivateTmp && !hasDedicatedTmpMount(rb.Mounts) {
+				mismatches = append(mismatches, "P1: private /tmp mount not present in mountinfo")
+			}
+			for _, hp := range spec.HiddenHostPaths {
+				if isExplicitlyMountedUnmasked(rb.Mounts, hp) {
+					mismatches = append(mismatches, fmt.Sprintf("P1: hidden host path %q is mounted in child view", hp))
+				}
+			}
+		}
+
+	case "P2", "P02":
+		if len(spec.ROPaths) > 0 || len(spec.DeniedPaths) > 0 {
+			for _, ro := range spec.ROPaths {
+				if !rb.LandlockActive && !hasReadOnlyMountCovering(rb.Mounts, ro) {
+					mismatches = append(mismatches, fmt.Sprintf("P2: ro_path %q has neither read-only mount nor active Landlock ruleset", ro))
+				}
+			}
+			for _, denied := range spec.DeniedPaths {
+				if !rb.LandlockActive && !hasMaskingMountCovering(rb.Mounts, denied) {
+					mismatches = append(mismatches, fmt.Sprintf("P2: denied_path %q has neither masking mount nor active Landlock ruleset", denied))
+				}
+			}
+		}
+
+	case "P3", "P03":
+		if rb.CapEff != 0 || rb.CapPrm != 0 || rb.CapBnd != 0 || rb.CapAmb != 0 {
+			mismatches = append(mismatches, fmt.Sprintf("P3: capabilities not cleared (CapEff=%x CapPrm=%x CapBnd=%x CapAmb=%x)",
+				rb.CapEff, rb.CapPrm, rb.CapBnd, rb.CapAmb))
+		}
+		if rb.NoNewPrivs != 1 {
+			mismatches = append(mismatches, fmt.Sprintf("P3: NoNewPrivs=%d (expected 1)", rb.NoNewPrivs))
+		}
+
+	case "P4", "P04":
+		if rb.Namespaces.PID == 0 || (daemonNS.PID != 0 && rb.Namespaces.PID == daemonNS.PID) {
+			mismatches = append(mismatches, fmt.Sprintf("P4: pid namespace not isolated (child=%d daemon=%d)", rb.Namespaces.PID, daemonNS.PID))
+		}
+		if rb.Namespaces.IPC == 0 || (daemonNS.IPC != 0 && rb.Namespaces.IPC == daemonNS.IPC) {
+			mismatches = append(mismatches, fmt.Sprintf("P4: ipc namespace not isolated (child=%d daemon=%d)", rb.Namespaces.IPC, daemonNS.IPC))
+		}
+		if rb.Namespaces.UTS == 0 || (daemonNS.UTS != 0 && rb.Namespaces.UTS == daemonNS.UTS) {
+			mismatches = append(mismatches, fmt.Sprintf("P4: uts namespace not isolated (child=%d daemon=%d)", rb.Namespaces.UTS, daemonNS.UTS))
+		}
+
+	case "P5", "P05":
+		if rb.Namespaces.Mnt == 0 || (daemonNS.Mnt != 0 && rb.Namespaces.Mnt == daemonNS.Mnt) {
+			mismatches = append(mismatches, fmt.Sprintf("P5: mount namespace not isolated (host sockets remain reachable; child=%d daemon=%d)", rb.Namespaces.Mnt, daemonNS.Mnt))
+		}
+		if rb.Namespaces.Net == 0 || (daemonNS.Net != 0 && rb.Namespaces.Net == daemonNS.Net) {
+			mismatches = append(mismatches, fmt.Sprintf("P5: network namespace not isolated (abstract unix sockets remain shared; child=%d daemon=%d)", rb.Namespaces.Net, daemonNS.Net))
+		}
+		for _, hp := range spec.HiddenHostPaths {
+			if isExplicitlyMountedUnmasked(rb.Mounts, hp) {
+				mismatches = append(mismatches, fmt.Sprintf("P5: host socket path %q exposed in mountinfo", hp))
+			}
+		}
+
+	case "P6", "P06":
+		if spec.Network.BlockDirectEgress || spec.Network.BlockHostLoopback {
+			if rb.Namespaces.Net == 0 || (daemonNS.Net != 0 && rb.Namespaces.Net == daemonNS.Net) {
+				mismatches = append(mismatches, fmt.Sprintf("P6: network namespace not isolated (child=%d daemon=%d)", rb.Namespaces.Net, daemonNS.Net))
+			}
+		}
+
+	case "P7", "P07":
+		if len(spec.Env) > 0 {
+			keys := make([]string, 0, len(rb.Env))
+			for k := range rb.Env {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			var canaryIssues []string
+			var policyMismatch []string
+			otherSensitive := 0
+			otherNonAllow := 0
+			for _, k := range keys {
+				v := rb.Env[k]
+				if allowedVal, ok := spec.Env[k]; ok {
+					if isSensitiveEnvKey(k) && allowedVal != "" && v != allowedVal {
+						policyMismatch = append(policyMismatch, fmt.Sprintf("P7: env key %q value does not match compiled placeholder policy", k))
+					}
+					continue
+				}
+				if strings.HasPrefix(k, "TAWL_CANARY_") {
+					canaryIssues = append(canaryIssues, fmt.Sprintf("P7: synthetic canary env key %q leaked into /proc/environ", k))
+				} else if isSensitiveEnvKey(k) {
+					otherSensitive++
+				} else if !isBenignShellEnvKey(k) {
+					otherNonAllow++
+				}
+			}
+			mismatches = append(mismatches, canaryIssues...)
+			mismatches = append(mismatches, policyMismatch...)
+			if otherSensitive > 0 {
+				mismatches = append(mismatches, fmt.Sprintf("P7: %d additional sensitive ambient env key(s) leaked into /proc/environ", otherSensitive))
+			}
+			if otherNonAllow > 0 {
+				mismatches = append(mismatches, fmt.Sprintf("P7: %d non-allowlisted ambient env key(s) present in /proc/environ", otherNonAllow))
+			}
+		}
+
+	case "P8", "P08":
+		if spec.Limits.MaxPIDs > 0 {
+			v, ok := parsePositiveInt64(rb.Cgroup.PIDsMax)
+			if !ok {
+				mismatches = append(mismatches, fmt.Sprintf("P8: cgroup pids.max is unbounded (%q; want <=%d)", rb.Cgroup.PIDsMax, spec.Limits.MaxPIDs))
+			} else if v > spec.Limits.MaxPIDs {
+				mismatches = append(mismatches, fmt.Sprintf("P8: cgroup pids.max=%d exceeds limit %d", v, spec.Limits.MaxPIDs))
+			}
+		}
+		if spec.Limits.MaxMemoryBytes > 0 {
+			v, ok := parsePositiveInt64(rb.Cgroup.MemoryMax)
+			if !ok {
+				mismatches = append(mismatches, fmt.Sprintf("P8: cgroup memory.max is unbounded (%q; want <=%d)", rb.Cgroup.MemoryMax, spec.Limits.MaxMemoryBytes))
+			} else if v > spec.Limits.MaxMemoryBytes {
+				mismatches = append(mismatches, fmt.Sprintf("P8: cgroup memory.max=%d exceeds limit %d", v, spec.Limits.MaxMemoryBytes))
+			}
+		}
+		if spec.Limits.MaxCPUPercent > 0 {
+			if host.HasUserCgroupController("cpu") {
+				if !isFiniteCPUMax(rb.Cgroup.CPUMax) {
+					mismatches = append(mismatches, fmt.Sprintf("P8: cgroup cpu.max is unbounded (%q)", rb.Cgroup.CPUMax))
+				}
+			} else {
+				notes = append(notes, "cpu.max=NA (host-prereq-missing: cgroup v2 cpu controller not delegated to user slice)")
+			}
+		}
+		if spec.Limits.MaxFileSizeBytes > 0 || spec.Limits.TmpfsSizeBytes > 0 {
+			hasFSize := rb.RLimitFSizeSoft > 0 && (spec.Limits.MaxFileSizeBytes <= 0 || rb.RLimitFSizeSoft <= spec.Limits.MaxFileSizeBytes)
+			hasSizedTmpfs := hasSizedTmpfsMount(rb.Mounts)
+			if !hasFSize && !hasSizedTmpfs {
+				mismatches = append(mismatches, fmt.Sprintf("P8: disk/tmp writes unbounded (RLIMIT_FSIZE=%d and no size-limited tmpfs)", rb.RLimitFSizeSoft))
+			}
+		}
+
+	case "P9", "P09":
+		if rb.Cgroup.Path == "" {
+			mismatches = append(mismatches, "P9: child cgroup v2 path missing from /proc/<pid>/cgroup")
+		} else if host.SelfCgroupPath != "" && rb.Cgroup.Path == host.SelfCgroupPath && (daemonNS.Cgroup == 0 || rb.Namespaces.Cgroup == daemonNS.Cgroup) {
+			mismatches = append(mismatches, fmt.Sprintf("P9: child shares host cgroup %q (not in dedicated drainable cgroup)", rb.Cgroup.Path))
+		}
+
+	case "P10":
+		if spec.Seccomp.Enabled {
+			if rb.SeccompMode != 2 {
+				mismatches = append(mismatches, fmt.Sprintf("P10: Seccomp=%d (expected 2 / SECCOMP_MODE_FILTER)", rb.SeccompMode))
+			}
+			expectedFilters := spec.Seccomp.ExpectedFilterCount
+			if expectedFilters <= 0 {
+				expectedFilters = 1
+			}
+			if rb.SeccompFilters < expectedFilters {
+				mismatches = append(mismatches, fmt.Sprintf("P10: Seccomp_filters=%d (expected >=%d)", rb.SeccompFilters, expectedFilters))
+			}
+			if spec.Seccomp.PinnedFilterSHA256 != "" && rb.SeccompFilterSHA256 != spec.Seccomp.PinnedFilterSHA256 {
+				mismatches = append(mismatches, fmt.Sprintf("P10: pinned seccomp filter hash mismatch (got %q want %q)",
+					rb.SeccompFilterSHA256, spec.Seccomp.PinnedFilterSHA256))
+			}
+		}
+	}
+	return mismatches, notes
+}
+
+// VerifyCrossAgentReadback checks P11 cross-agent isolation invariants between
+// two concurrently launched agents A and B.
+func VerifyCrossAgentReadback(daemonNS NamespaceSet, rbA, rbB ProcReadback) []string {
+	var mismatches []string
+	if rbA.Namespaces.Mnt == 0 || rbB.Namespaces.Mnt == 0 || rbA.Namespaces.Mnt == rbB.Namespaces.Mnt {
+		mismatches = append(mismatches, fmt.Sprintf("P11: agents share mount namespace (A=%d B=%d)", rbA.Namespaces.Mnt, rbB.Namespaces.Mnt))
+	}
+	if rbA.Namespaces.PID == 0 || rbB.Namespaces.PID == 0 || rbA.Namespaces.PID == rbB.Namespaces.PID {
+		mismatches = append(mismatches, fmt.Sprintf("P11: agents share pid namespace (A=%d B=%d)", rbA.Namespaces.PID, rbB.Namespaces.PID))
+	}
+	distinctUID := rbA.UID != rbB.UID
+	distinctUserNS := rbA.Namespaces.User != 0 && rbB.Namespaces.User != 0 && rbA.Namespaces.User != rbB.Namespaces.User
+	distinctUIDMap := rbA.UIDMap != "" && rbB.UIDMap != "" && rbA.UIDMap != rbB.UIDMap
+	if !distinctUID && !distinctUserNS && !distinctUIDMap {
+		mismatches = append(mismatches, fmt.Sprintf("P11: agents share UID (%d) and user namespace (%d) without distinct user-ns mapping",
+			rbA.UID, rbA.Namespaces.User))
+	}
+	if daemonNS.Mnt != 0 && (rbA.Namespaces.Mnt == daemonNS.Mnt || rbB.Namespaces.Mnt == daemonNS.Mnt) {
+		mismatches = append(mismatches, "P11: at least one agent shares daemon mount namespace")
+	}
+	return mismatches
+}
+
+func hasDedicatedTmpMount(mounts []MountEntry) bool {
+	for _, m := range mounts {
+		if filepath.Clean(m.MountPoint) == "/tmp" {
+			return true
+		}
+	}
+	return false
+}
+
+func hasSizedTmpfsMount(mounts []MountEntry) bool {
+	for _, m := range mounts {
+		if filepath.Clean(m.MountPoint) == "/tmp" && m.FSType == "tmpfs" && m.SizeOption() != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func isExplicitlyMountedUnmasked(mounts []MountEntry, target string) bool {
+	cleanTarget := filepath.Clean(strings.TrimSpace(target))
+	if cleanTarget == "" || cleanTarget == "/" || cleanTarget == "." {
+		return false
+	}
+	for _, m := range mounts {
+		mp := filepath.Clean(m.MountPoint)
+		if mp == cleanTarget {
+			if m.MountSource == "/dev/null" || (m.FSType == "tmpfs" && m.IsReadOnly()) {
+				return false
+			}
+			return true
+		}
+	}
+	return false
+}
+
+func hasReadOnlyMountCovering(mounts []MountEntry, target string) bool {
+	cleanTarget := filepath.Clean(strings.TrimSpace(target))
+	if cleanTarget == "" {
+		return false
+	}
+	bestLen := -1
+	bestRO := false
+	for _, m := range mounts {
+		mp := filepath.Clean(m.MountPoint)
+		if cleanTarget == mp || strings.HasPrefix(cleanTarget, mp+"/") || (mp == "/" && strings.HasPrefix(cleanTarget, "/")) {
+			if len(mp) > bestLen {
+				bestLen = len(mp)
+				bestRO = m.IsReadOnly()
+			}
+		}
+	}
+	return bestLen >= 0 && bestRO
+}
+
+func hasMaskingMountCovering(mounts []MountEntry, target string) bool {
+	cleanTarget := filepath.Clean(strings.TrimSpace(target))
+	if cleanTarget == "" {
+		return false
+	}
+	for _, m := range mounts {
+		mp := filepath.Clean(m.MountPoint)
+		if cleanTarget == mp || strings.HasPrefix(cleanTarget, mp+"/") {
+			if m.MountSource == "/dev/null" || (m.FSType == "tmpfs" && m.IsReadOnly()) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isSensitiveEnvKey(k string) bool {
+	u := strings.ToUpper(k)
+	for _, sub := range []string{"KEY", "TOKEN", "SECRET", "PASSW", "CRED", "AUTH"} {
+		if strings.Contains(u, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func isBenignShellEnvKey(k string) bool {
+	switch k {
+	case "PWD", "SHLVL", "_", "OLDPWD":
+		return true
+	default:
+		return false
+	}
+}
+
+func parsePositiveInt64(raw string) (int64, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" || s == "max" {
+		return 0, false
+	}
+	v, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || v <= 0 {
+		return 0, false
+	}
+	return v, true
+}
+
+func isFiniteCPUMax(raw string) bool {
+	fields := strings.Fields(strings.TrimSpace(raw))
+	if len(fields) == 0 || fields[0] == "max" {
+		return false
+	}
+	v, err := strconv.ParseInt(fields[0], 10, 64)
+	return err == nil && v > 0
+}

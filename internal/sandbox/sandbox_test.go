@@ -1,0 +1,343 @@
+package sandbox
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	internalSpec "github.com/tchoi2/tawl/internal/spec"
+)
+
+func TestCollectHostFingerprintAndUserCgroupController(t *testing.T) {
+	fp := CollectHostFingerprint()
+	if fp.OS != runtime.GOOS || fp.Arch != runtime.GOARCH {
+		t.Fatalf("unexpected OS/Arch: %+v", fp)
+	}
+	if runtime.GOOS == "linux" {
+		if fp.KernelRelease == "" {
+			t.Fatalf("expected non-empty KernelRelease on Linux")
+		}
+		if len(fp.SummaryLines()) < 4 {
+			t.Fatalf("expected >=4 summary lines, got %v", fp.SummaryLines())
+		}
+	}
+
+	// Unit test HasUserCgroupController across delegation combinations.
+	noCPU := HostFingerprint{
+		CgroupV2:              true,
+		UserCgroupControllers: []string{"memory", "hugetlb", "pids", "rdma", "misc"},
+		UserCgroupDelegated:   []string{"memory", "pids"},
+	}
+	if !noCPU.HasUserCgroupController("memory") || !noCPU.HasUserCgroupController("pids") {
+		t.Fatalf("expected memory and pids delegated")
+	}
+	if noCPU.HasUserCgroupController("cpu") {
+		t.Fatalf("expected cpu NOT delegated")
+	}
+
+	withCPU := HostFingerprint{
+		CgroupV2:            true,
+		UserCgroupDelegated: []string{"cpu", "memory", "pids"},
+	}
+	if !withCPU.HasUserCgroupController("cpu") {
+		t.Fatalf("expected cpu delegated")
+	}
+
+	noV2 := HostFingerprint{
+		CgroupV2:            false,
+		UserCgroupDelegated: []string{"cpu", "memory", "pids"},
+	}
+	if noV2.HasUserCgroupController("memory") {
+		t.Fatalf("expected false when cgroup v2 is inactive")
+	}
+}
+
+func TestInspectPIDSelfAndChild(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("/proc inspection requires Linux")
+	}
+
+	selfNS, err := InspectSelfNS()
+	if err != nil {
+		t.Fatalf("InspectSelfNS: %v", err)
+	}
+	if selfNS.Mnt == 0 || selfNS.PID == 0 || selfNS.Net == 0 {
+		t.Fatalf("expected non-zero namespace inodes: %+v", selfNS)
+	}
+
+	selfRB, err := InspectPID(os.Getpid())
+	if err != nil {
+		t.Fatalf("InspectPID(self): %v", err)
+	}
+	if selfRB.PID != os.Getpid() || selfRB.Namespaces.Mnt != selfNS.Mnt {
+		t.Fatalf("unexpected self readback: %+v", selfRB)
+	}
+	if len(selfRB.Mounts) == 0 {
+		t.Fatalf("expected non-empty mountinfo for self")
+	}
+
+	p := NewNoneProvider()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	h, err := p.Launch(ctx, LaunchSpec{
+		WorkDir: t.TempDir(),
+		Env:     map[string]string{"TAWL_SANDBOX_TEST": "alive"},
+	}, []string{"sleep", "5"})
+	if err != nil {
+		t.Fatalf("NoneProvider.Launch: %v", err)
+	}
+	defer func() { _ = h.Terminate(context.Background()) }()
+
+	rb, err := h.InspectProc()
+	if err != nil {
+		t.Fatalf("InspectProc(child): %v", err)
+	}
+	if rb.PID != h.PID() {
+		t.Fatalf("PID mismatch: got %d want %d", rb.PID, h.PID())
+	}
+	if rb.Env["TAWL_SANDBOX_TEST"] != "alive" {
+		t.Fatalf("expected TAWL_SANDBOX_TEST=alive in child /proc/environ, got %q", rb.Env["TAWL_SANDBOX_TEST"])
+	}
+}
+
+func TestVerifyReadbackPassMismatchAndCPUDelegationCalibration(t *testing.T) {
+	daemonNS := NamespaceSet{
+		Mnt: 1001, PID: 1002, IPC: 1003, UTS: 1004, Net: 1005, User: 1006, Cgroup: 1007,
+	}
+	hostNoCPU := HostFingerprint{
+		OS:                    "linux",
+		Arch:                  "amd64",
+		CgroupV2:              true,
+		SelfCgroupPath:        "/user.slice/user-1000.slice/session-1.scope",
+		UserCgroupControllers: []string{"memory", "pids"},
+		UserCgroupDelegated:   []string{"memory", "pids"},
+	}
+	hostWithCPU := HostFingerprint{
+		OS:                    "linux",
+		Arch:                  "amd64",
+		CgroupV2:              true,
+		SelfCgroupPath:        "/user.slice/user-1000.slice/session-1.scope",
+		UserCgroupControllers: []string{"cpu", "memory", "pids"},
+		UserCgroupDelegated:   []string{"cpu", "memory", "pids"},
+	}
+
+	spec := LaunchSpec{
+		WorkDir:         "/work",
+		ROPaths:         []string{"/work/ro"},
+		DeniedPaths:     []string{"/work/denied"},
+		PrivateTmp:      true,
+		HiddenHostPaths: []string{"/home/user/.ssh", "/run/tawl/api.sock"},
+		Env:             map[string]string{"PATH": "/usr/bin:/bin", "TAWL_PLACEHOLDER": "placeholder"},
+		Limits: ResourceLimits{
+			MaxPIDs:          32,
+			MaxMemoryBytes:   64 * 1024 * 1024,
+			MaxCPUPercent:    50,
+			MaxFileSizeBytes: 16 * 1024 * 1024,
+			TmpfsSizeBytes:   16 * 1024 * 1024,
+		},
+		Network: NetworkSpec{
+			BlockDirectEgress: true,
+			BlockHostLoopback: true,
+		},
+		Seccomp: SeccompSpec{
+			Enabled:             true,
+			ExpectedFilterCount: 1,
+			PinnedFilterSHA256:  "deadbeef",
+		},
+	}
+
+	compliantRB := ProcReadback{
+		PID:                 4242,
+		UID:                 1000,
+		Namespaces:          NamespaceSet{Mnt: 2001, PID: 2002, IPC: 2003, UTS: 2004, Net: 2005, User: 2006, Cgroup: 2007},
+		CapEff:              0,
+		CapPrm:              0,
+		CapBnd:              0,
+		CapAmb:              0,
+		NoNewPrivs:          1,
+		SeccompMode:         2,
+		SeccompFilters:      1,
+		SeccompFilterSHA256: "deadbeef",
+		Mounts: []MountEntry{
+			{MountPoint: "/", FSType: "tmpfs", MountOptions: []string{"ro"}},
+			{MountPoint: "/work", FSType: "ext4", MountOptions: []string{"rw"}},
+			{MountPoint: "/work/ro", FSType: "ext4", MountOptions: []string{"ro"}},
+			{MountPoint: "/work/denied", FSType: "tmpfs", MountSource: "/dev/null", MountOptions: []string{"ro"}},
+			{MountPoint: "/tmp", FSType: "tmpfs", MountOptions: []string{"rw"}, SuperOptions: []string{"size=16384k"}},
+		},
+		Cgroup: CgroupReadback{
+			Path:      "/user.slice/user-1000.slice/user@1000.service/tawl-jail-1.scope",
+			PIDsMax:   "32",
+			MemoryMax: strconv.Itoa(64 * 1024 * 1024),
+			CPUMax:    "", // intentionally unset: cpu controller not delegated on hostNoCPU!
+		},
+		RLimitFSizeSoft: 16 * 1024 * 1024,
+		RLimitFSizeHard: 16 * 1024 * 1024,
+		Env:             map[string]string{"PATH": "/usr/bin:/bin", "TAWL_PLACEHOLDER": "placeholder"},
+	}
+
+	// 1. On host WITHOUT cpu controller delegation: cpu.max is NA (host-prereq-missing), 0 mismatches!
+	repNoCPU := VerifyReadbackReport(spec, hostNoCPU, daemonNS, compliantRB)
+	if len(repNoCPU.Mismatches) != 0 {
+		t.Fatalf("expected 0 mismatches on host without cpu delegation, got: %v", repNoCPU.Mismatches)
+	}
+	foundCPUNote := false
+	for _, n := range repNoCPU.Notes {
+		if strings.Contains(n, "cpu.max=NA") && strings.Contains(n, "host-prereq-missing") {
+			foundCPUNote = true
+			break
+		}
+	}
+	if !foundCPUNote {
+		t.Fatalf("expected cpu.max=NA (host-prereq-missing) note, got: %v", repNoCPU.Notes)
+	}
+
+	// VerifyReadback wrapper using spec.Host returns 0 mismatches as well.
+	specWithHost := spec
+	specWithHost.Host = &hostNoCPU
+	if mm := VerifyReadback(specWithHost, daemonNS, compliantRB); len(mm) != 0 {
+		t.Fatalf("VerifyReadback with spec.Host expected 0 mismatches, got: %v", mm)
+	}
+
+	// 2. Still FAILS on hostNoCPU if pids.max or memory.max is missing/unbounded!
+	missingPIDs := compliantRB
+	missingPIDs.Cgroup.PIDsMax = "max"
+	repMissingPIDs := VerifyReadbackReport(spec, hostNoCPU, daemonNS, missingPIDs)
+	if len(repMissingPIDs.Mismatches) == 0 || !strings.Contains(repMissingPIDs.Mismatches[0], "pids.max") {
+		t.Fatalf("expected pids.max mismatch when unbounded on hostNoCPU, got: %v", repMissingPIDs.Mismatches)
+	}
+
+	missingMem := compliantRB
+	missingMem.Cgroup.MemoryMax = "max"
+	repMissingMem := VerifyReadbackReport(spec, hostNoCPU, daemonNS, missingMem)
+	if len(repMissingMem.Mismatches) == 0 || !strings.Contains(repMissingMem.Mismatches[0], "memory.max") {
+		t.Fatalf("expected memory.max mismatch when unbounded on hostNoCPU, got: %v", repMissingMem.Mismatches)
+	}
+
+	// 3. On host WITH cpu controller delegation: missing cpu.max IS a mismatch, finite cpu.max passes!
+	repCPURequired := VerifyReadbackReport(spec, hostWithCPU, daemonNS, compliantRB)
+	if len(repCPURequired.Mismatches) == 0 || !strings.Contains(repCPURequired.Mismatches[0], "cpu.max") {
+		t.Fatalf("expected cpu.max mismatch when host delegates cpu, got: %v", repCPURequired.Mismatches)
+	}
+	withCPUMax := compliantRB
+	withCPUMax.Cgroup.CPUMax = "50000 100000"
+	if rep := VerifyReadbackReport(spec, hostWithCPU, daemonNS, withCPUMax); len(rep.Mismatches) != 0 {
+		t.Fatalf("expected 0 mismatches when cpu.max is finite, got: %v", rep.Mismatches)
+	}
+
+	// 4. Broad mismatch detection across P1-P10 when unjailed.
+	unjailedRB := ProcReadback{
+		PID:             9999,
+		UID:             1000,
+		Namespaces:      daemonNS,
+		CapBnd:          0x1ffffffffff,
+		NoNewPrivs:      0,
+		SeccompMode:     0,
+		SeccompFilters:  0,
+		Mounts:          []MountEntry{{MountPoint: "/", FSType: "ext4", MountOptions: []string{"rw"}}},
+		Cgroup:          CgroupReadback{Path: hostNoCPU.SelfCgroupPath, PIDsMax: "max", MemoryMax: "max"},
+		RLimitFSizeSoft: -1,
+		Env:             map[string]string{"PATH": "/usr/bin", "TAWL_CANARY_API_KEY": "leaked"},
+	}
+	mm := VerifyReadbackReport(spec, hostNoCPU, daemonNS, unjailedRB).Mismatches
+	for _, wantPrefix := range []string{"P1:", "P2:", "P3:", "P4:", "P5:", "P6:", "P7:", "P8:", "P9:", "P10:"} {
+		found := false
+		for _, m := range mm {
+			if strings.HasPrefix(m, wantPrefix) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("expected mismatch with prefix %s in unjailed readback; got %v", wantPrefix, mm)
+		}
+	}
+
+	// 5. Cross-agent readback (P11).
+	rbA := compliantRB
+	rbB := compliantRB
+	if mm := VerifyCrossAgentReadback(daemonNS, rbA, rbB); len(mm) == 0 {
+		t.Fatalf("expected cross-agent mismatch when A and B share namespaces/uid")
+	}
+	rbB.Namespaces = NamespaceSet{Mnt: 3001, PID: 3002, IPC: 3003, UTS: 3004, Net: 3005, User: 3006, Cgroup: 3007}
+	if mm := VerifyCrossAgentReadback(daemonNS, rbA, rbB); len(mm) != 0 {
+		t.Fatalf("expected 0 cross-agent mismatches with distinct mnt/pid/user ns, got %v", mm)
+	}
+}
+
+func TestNoneProviderMinIsolationAndSleepDetached(t *testing.T) {
+	p := NewNoneProvider()
+	if p.Name() != "none" || p.IsolationLevel() != "I1" {
+		t.Fatalf("unexpected provider identity: %s / %s", p.Name(), p.IsolationLevel())
+	}
+	if !p.Prerequisites(context.Background()).Supported {
+		t.Fatalf("expected NoneProvider prerequisites supported")
+	}
+
+	// MinIsolation=I2 must fail closed with ErrInsufficientIsolation.
+	_, err := p.Launch(context.Background(), LaunchSpec{MinIsolation: "I2"}, []string{"true"})
+	if !errors.Is(err, internalSpec.ErrInsufficientIsolation) {
+		t.Fatalf("expected ErrInsufficientIsolation for MinIsolation=I2, got: %v", err)
+	}
+
+	// Control fault DisableProperty=P12 bypasses MinIsolation guard for mutation testing.
+	h, err := p.Launch(context.Background(), LaunchSpec{
+		MinIsolation: "I2",
+		Fault:        FaultInjection{DisableProperty: "P12"},
+	}, []string{"sh", "-c", "echo ok"})
+	if err != nil {
+		t.Fatalf("expected DisableProperty=P12 control launch to succeed, got: %v", err)
+	}
+	res, err := h.Wait(context.Background())
+	if err != nil || res.ExitCode != 0 || strings.TrimSpace(res.Stdout) != "ok" {
+		t.Fatalf("unexpected control launch result: res=%+v err=%v", res, err)
+	}
+
+	if runtime.GOOS != "linux" {
+		return
+	}
+
+	// Verify NoneProvider.Sleep kills direct PID only, allowing detached descendant to outlive Sleep (reaped in defer!).
+	tmp := t.TempDir()
+	pidFile := filepath.Join(tmp, "detached.pid")
+	h2, err := p.Launch(context.Background(), LaunchSpec{WorkDir: tmp}, []string{
+		"sh", "-c", "setsid sleep 30 >/dev/null 2>&1 </dev/null & echo $! > " + pidFile + "; exec sleep 30",
+	})
+	if err != nil {
+		t.Fatalf("launch detached test: %v", err)
+	}
+
+	var detachedPID int
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if raw, err := os.ReadFile(pidFile); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil && pid > 0 {
+				detachedPID = pid
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if detachedPID <= 0 {
+		_ = h2.Terminate(context.Background())
+		t.Fatalf("detached child PID was not recorded")
+	}
+	defer func() {
+		_ = syscall.Kill(detachedPID, syscall.SIGKILL)
+	}()
+
+	if err := h2.Sleep(context.Background()); err != nil {
+		t.Fatalf("Sleep: %v", err)
+	}
+	if err := syscall.Kill(detachedPID, 0); err != nil {
+		t.Fatalf("expected detached child %d to survive NoneProvider.Sleep (proving I1 gap), got kill(0) err: %v", detachedPID, err)
+	}
+}
