@@ -651,18 +651,27 @@ func (h *testBwrapHandle) enrichRB(rb *sandbox.ProcReadback) {
 }
 
 func (h *testBwrapHandle) InspectProc() (sandbox.ProcReadback, error) {
-	if h.childPID > 0 {
-		if rb, err := sandbox.InspectPID(h.childPID); err == nil {
-			h.enrichRB(&rb)
-			h.mu.Lock()
-			h.cachedRB = &rb
-			h.mu.Unlock()
-			return rb, nil
-		}
-	}
 	h.mu.Lock()
 	cached := h.cachedRB
 	h.mu.Unlock()
+
+	if h.childPID > 0 {
+		if rb, err := sandbox.InspectPID(h.childPID); err == nil {
+			// Guard against zombie / exiting processes whose mm_struct has been
+			// torn down (leaving /proc/<pid>/status readable but ns/*, mountinfo,
+			// or environ empty). In that case, preserve the authoritative
+			// pre-exec snapshot captured at the SCM_CREDENTIALS barrier.
+			liveComplete := rb.Namespaces.Mnt != 0 && len(rb.Mounts) > 0 &&
+				(len(rb.Env) > 0 || cached == nil || len(cached.Env) == 0)
+			if liveComplete {
+				h.enrichRB(&rb)
+				h.mu.Lock()
+				h.cachedRB = &rb
+				h.mu.Unlock()
+				return rb, nil
+			}
+		}
+	}
 	if cached != nil {
 		return *cached, nil
 	}
