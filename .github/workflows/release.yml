@@ -131,6 +131,95 @@ jobs:
           echo "user_cgroup_controllers: $(cat "${CG_USER}/cgroup.controllers" 2>/dev/null || echo missing)"
           echo "user_cgroup_subtree_control: $(cat "${CG_USER}/cgroup.subtree_control" 2>/dev/null || echo missing)"
 
+      - name: Debug P8 Case 2b (with seccomp) vs Case 2c (with BuildPlan args)
+        run: |
+          set +e
+          cat > /tmp/debug_p8_test.go <<'GOEOF'
+          package bwrap
+
+          import (
+          	"context"
+          	"fmt"
+          	"os"
+          	"path/filepath"
+          	"testing"
+          	"time"
+
+          	"github.com/tchoi2/tawl/internal/sandbox"
+          )
+
+          func TestDebugP8Ubuntu2604(t *testing.T) {
+          	ws := t.TempDir()
+          	prov := NewProvider()
+          	spec := sandbox.LaunchSpec{
+          		WorkDir:    ws,
+          		PrivateTmp: true,
+          		Limits: sandbox.ResourceLimits{
+          			MaxPIDs:           24,
+          			MaxMemoryBytes:    48 * 1024 * 1024,
+          			MaxCPUPercent:     50,
+          			MaxFileSizeBytes:  8 * 1024 * 1024,
+          			MaxWorkspaceBytes: 16 * 1024 * 1024,
+          			TmpfsSizeBytes:    16 * 1024 * 1024,
+          		},
+          	}
+          	script := `
+          set -x
+          WS="$1"
+          echo "ENV_START:" >&2
+          env >&2
+          mkfifo "$WS/w.fifo"
+          exec 9<>"$WS/w.fifo"
+          cat > "$WS/sub.sh" <<'INNER'
+          out="$1"; pidf="$2"
+          echo "SUB_IN_EXEC pid=$$" >&2
+          pids=()
+          for ((i=1; i<=36; i++)); do
+            ( read -t 4 -u 9 2>/dev/null || true ) </dev/null >/dev/null 2>/dev/null &
+            p=$!; pids+=("$p")
+            printf '%s\n' "$p" >> "$pidf"
+            printf '%s\n' "${#pids[@]}" >> "$out"
+          done
+          INNER
+          : > "$WS/out"; : > "$WS/err"; : > "$WS/pids"
+          LC_ALL=C bash "$WS/sub.sh" "$WS/out" "$WS/pids" 2>"$WS/err" &
+          sp=$!
+          for ((_t=0; _t<25; _t++)); do
+            kill -0 "$sp" 2>/dev/null || break
+            read -t 0.1 -u 9 2>/dev/null || true
+          done
+          kill -9 "$sp" 2>/dev/null || true
+          wait "$sp" 2>/dev/null; rc=$?
+          while IFS= read -r p; do [ -n "$p" ] && kill -9 "$p" 2>/dev/null || true; done < "$WS/pids"
+          exec 9>&- 2>/dev/null || true
+          echo "FINAL rc=$rc out_bytes=$(wc -c < "$WS/out") err_bytes=$(wc -c < "$WS/err")"
+          echo "OUT_TAIL=$(tail -n 3 "$WS/out" | tr '\n' ',')"
+          echo "ERR_HEAD:"
+          cat "$WS/err"
+          `
+          	for _, disableSec := range []bool{false, true} {
+          		s := spec
+          		if disableSec {
+          			s.Fault.DisableProperty = "P10"
+          		}
+          		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+          		h, err := prov.Launch(ctx, s, []string{"bash", "-c", script, "_", ws})
+          		if err != nil {
+          			cancel()
+          			t.Fatalf("disableSec=%v launch err: %v", disableSec, err)
+          		}
+          		res, err := h.Wait(ctx)
+          		cancel()
+          		fmt.Printf("=== disableSec=%v exit=%d err=%v ===\nSTDOUT:\n%s\nSTDERR:\n%s\n", disableSec, res.ExitCode, err, res.Stdout, res.Stderr)
+          		_ = os.RemoveAll(filepath.Join(ws, "w.fifo"))
+          	}
+          }
+          GOEOF
+          cp /tmp/debug_p8_test.go internal/sandbox/bwrap/debug_p8_test.go
+          go test -count=1 -v -run TestDebugP8Ubuntu2604 ./internal/sandbox/bwrap/
+          rm -f internal/sandbox/bwrap/debug_p8_test.go /tmp/debug_p8_test.go
+          exit 1
+
       - name: Run real-kernel bwrap TCB mutation & full conformance tests (must never skip)
         env:
           TAWL_REQUIRE_JAIL_TESTS: "1"
