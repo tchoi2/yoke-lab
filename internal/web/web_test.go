@@ -16,10 +16,20 @@ import (
 
 	"github.com/tchoi2/tawl/internal/api"
 	"github.com/tchoi2/tawl/internal/config"
+	"github.com/tchoi2/tawl/internal/discovery"
 	"github.com/tchoi2/tawl/internal/provider"
 	"github.com/tchoi2/tawl/internal/sessionmanager"
 	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/tawl/internal/topology"
 )
+
+type stubTmuxCollector struct {
+	panes []topology.TmuxPane
+}
+
+func (s stubTmuxCollector) ListPanes(context.Context) ([]topology.TmuxPane, error) {
+	return s.panes, nil
+}
 
 type noopProv struct{}
 
@@ -492,5 +502,104 @@ func TestApprovalsResolveOverTCPRequiresBearerEvenOnLoopback(t *testing.T) {
 	hTok.ServeHTTP(recOK, reqOK)
 	if recOK.Code != http.StatusOK {
 		t.Fatalf("valid Bearer POST /v1/approvals: status=%d want 200 (body=%s)", recOK.Code, recOK.Body.String())
+	}
+}
+
+func TestTopologyUIMarkupAndAuthGuard(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("TAWL_HOME", tmp)
+
+	cfg := config.Default()
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.ListenAddr = "0.0.0.0:7070"
+	cfg.AuthToken = "topo-secret-token"
+
+	ds, err := store.OpenDaemonStore(cfg.DaemonDBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ds.Close() })
+
+	mgr, err := sessionmanager.New(cfg, ds, noopProv{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(mgr.Close)
+
+	apiSrv := api.NewServer(mgr, "")
+	apiSrv.SetTmuxCollector(stubTmuxCollector{
+		panes: []topology.TmuxPane{
+			{SessionName: "demo", WindowIndex: 0, WindowName: "coordinator", PaneID: "%1", Command: "claude"},
+		},
+	})
+	apiSrv.SetExternalSessionDiscoverer(func() ([]discovery.ExternalSession, error) {
+		return nil, nil
+	})
+	webSrv, err := NewServer(cfg, mgr, apiSrv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := webSrv.Handler()
+
+	// 1. Verify / renders Jump tab + Topology workspace markup and /static/topology.js is embedded.
+	reqIdx := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7070/", nil)
+	reqIdx.RemoteAddr = "127.0.0.1:55555"
+	recIdx := httptest.NewRecorder()
+	h.ServeHTTP(recIdx, reqIdx)
+	if recIdx.Code != http.StatusOK {
+		t.Fatalf("GET / status=%d want 200", recIdx.Code)
+	}
+	html := recIdx.Body.String()
+	for _, want := range []string{
+		`id="sidebar-tab-jump"`,
+		`id="jump-attention-strip"`,
+		`id="view-tab-topology"`,
+		`id="topology-view-container"`,
+		`id="topo-svg"`,
+		`id="topo-tree-wrap"`,
+		`id="topo-inspector"`,
+		`/static/topology.js`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("expected / HTML to contain %q", want)
+		}
+	}
+
+	reqJS := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7070/static/topology.js", nil)
+	reqJS.RemoteAddr = "127.0.0.1:55555"
+	recJS := httptest.NewRecorder()
+	h.ServeHTTP(recJS, reqJS)
+	if recJS.Code != http.StatusOK || !strings.Contains(recJS.Body.String(), "/v1/topology") {
+		t.Fatalf("GET /static/topology.js status=%d want 200 with topology script", recJS.Code)
+	}
+
+	// 2. Verify /v1/topology enforces hostAndAuthGuard:
+	// Evil Host header -> 403
+	reqEvilHost := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7070/v1/topology", nil)
+	reqEvilHost.Host = "evil.rebind.invalid"
+	reqEvilHost.RemoteAddr = "127.0.0.1:55555"
+	recEvilHost := httptest.NewRecorder()
+	h.ServeHTTP(recEvilHost, reqEvilHost)
+	if recEvilHost.Code != http.StatusForbidden {
+		t.Fatalf("evil Host GET /v1/topology: status=%d want 403", recEvilHost.Code)
+	}
+
+	// Non-loopback without auth -> 401
+	reqUnauth := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7070/v1/topology", nil)
+	reqUnauth.RemoteAddr = "10.1.2.3:55555"
+	recUnauth := httptest.NewRecorder()
+	h.ServeHTTP(recUnauth, reqUnauth)
+	if recUnauth.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth non-loopback GET /v1/topology: status=%d want 401", recUnauth.Code)
+	}
+
+	// Non-loopback with valid Bearer -> 200 OK
+	reqAuthed := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7070/v1/topology", nil)
+	reqAuthed.RemoteAddr = "10.1.2.3:55555"
+	reqAuthed.Header.Set("Authorization", "Bearer topo-secret-token")
+	recAuthed := httptest.NewRecorder()
+	h.ServeHTTP(recAuthed, reqAuthed)
+	if recAuthed.Code != http.StatusOK || !strings.Contains(recAuthed.Body.String(), `"summary"`) {
+		t.Fatalf("authed GET /v1/topology: status=%d body=%s", recAuthed.Code, recAuthed.Body.String())
 	}
 }
