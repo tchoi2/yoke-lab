@@ -79,6 +79,13 @@ func normalizeSurface(raw, transport string) string {
 	}
 }
 
+// unixPeerCredUnavailable reports whether a Unix-socket request lacks OS SO_PEERCRED identity
+// (e.g. non-Linux hosts where ReadUnixPeerCred returns false). Approval endpoints fail closed
+// when this is true because Unix-socket process lineage cannot be verified.
+func unixPeerCredUnavailable(peer PeerInfo) bool {
+	return peer.Transport == "unix" && !peer.HasPeerCred
+}
+
 // deriveApproverMeta builds the server-derived approver identity and audit provenance
 // from the connection transport, OS peer credentials, and validated surface header.
 // Any approver_id sent in the HTTP request body is strictly ignored.
