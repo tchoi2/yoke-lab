@@ -1,0 +1,292 @@
+package orchestrator
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/tchoi2/tawl/internal/adapter"
+	"github.com/tchoi2/tawl/internal/store"
+)
+
+// InboxDeliverRequest delivers an inbound message to an agent using orthogonal (Mode, Urgency).
+type InboxDeliverRequest struct {
+	AgentID        string        `json:"agent_id,omitempty"`
+	SenderID       string        `json:"sender_id,omitempty"`
+	Mode           string        `json:"mode,omitempty"`
+	Urgency        string        `json:"urgency,omitempty"`
+	Body           string        `json:"body"`
+	IdempotencyKey string        `json:"idempotency_key,omitempty"`
+	DedupeKey      string        `json:"dedupe_key,omitempty"`
+	Debounce       time.Duration `json:"-"`
+}
+
+// InboxDeliverResult describes how an inbound message was accepted or injected mid-turn.
+type InboxDeliverResult struct {
+	InboxItemID      int64  `json:"inbox_item_id"`
+	Mode             string `json:"mode"`
+	EffectiveMode    string `json:"effective_mode"`
+	DeliveredMidTurn bool   `json:"delivered_mid_turn"`
+}
+
+// WakeRequest triggers an immediate wake on an agent with optional trigger/link metadata.
+type WakeRequest struct {
+	AgentID        string          `json:"agent_id,omitempty"`
+	SenderID       string          `json:"sender_id,omitempty"`
+	IdempotencyKey string          `json:"idempotency_key,omitempty"`
+	TriggerSource  string          `json:"trigger_source,omitempty"`
+	ExternalLinkID string          `json:"external_link_id,omitempty"`
+	WakeMode       string          `json:"wake_mode,omitempty"`
+	Payload        json.RawMessage `json:"payload,omitempty"`
+	Body           string          `json:"body,omitempty"`
+}
+
+// WakeResult confirms an accepted wake delivery.
+type WakeResult struct {
+	InboxItemID int64  `json:"inbox_item_id"`
+	AgentID     string `json:"agent_id"`
+	WakeMode    string `json:"wake_mode"`
+	Status      string `json:"status"`
+}
+
+func (o *Orchestrator) nonRetiredAgent(agentID string) (store.Agent, error) {
+	if id := strings.TrimSpace(agentID); id == "" {
+		return store.Agent{}, fmt.Errorf("agent_id is required")
+	} else if agt, err := o.cfg.Store.GetAgent(id); err != nil {
+		return store.Agent{}, err
+	} else if agt.State == store.AgentStateRetired {
+		return store.Agent{}, fmt.Errorf("agent %q is retired: %w", id, store.ErrConflict)
+	} else {
+		return agt, nil
+	}
+}
+
+func (o *Orchestrator) adapterForAgent(agentID string) (store.Agent, adapter.HarnessAdapter, error) {
+	agt, err := o.cfg.Store.GetAgent(strings.TrimSpace(agentID))
+	if err != nil {
+		return store.Agent{}, nil, err
+	}
+	adp, err := o.cfg.Driver.AdapterFor(agt.Harness)
+	return agt, adp, err
+}
+
+func (o *Orchestrator) isLive(id string) bool { return o.isAwake(id) || o.isInFlight(id) }
+
+// DeliverInbox routes an inbound message through the single store inbox and enforces C1 steer
+// capability & active-turn fallback semantics (D2.8).
+func (o *Orchestrator) DeliverInbox(ctx context.Context, req InboxDeliverRequest) (InboxDeliverResult, error) {
+	if strings.TrimSpace(req.Body) == "" {
+		return InboxDeliverResult{}, fmt.Errorf("body must not be empty")
+	}
+	agt, err := o.nonRetiredAgent(req.AgentID)
+	if err != nil {
+		return InboxDeliverResult{}, err
+	}
+	requested := strings.ToLower(strings.TrimSpace(req.Mode))
+	if requested != "steer" && requested != "follow_up" && requested != "park" && requested != "report" {
+		requested = "follow_up"
+	}
+	urgency := firstNonEmpty(strings.ToLower(strings.TrimSpace(req.Urgency)), map[string]string{"park": "passive", "report": "batch"}[requested], "immediate")
+	adp, aerr := o.cfg.Driver.AdapterFor(agt.Harness)
+	canSteer := requested == "steer" && aerr == nil && o.isInFlight(agt.ID) && adp.Descriptor().Capabilities.Steer
+	enqMode, debounce := requested, req.Debounce
+	if requested == "steer" {
+		urgency, debounce = "immediate", 0
+		if !canSteer {
+			enqMode = "follow_up"
+		}
+	}
+	item, err := o.cfg.Store.EnqueueInboxAndScheduleWake(store.EnqueueInboxReq{AgentID: agt.ID, SenderID: req.SenderID, Mode: enqMode, Urgency: urgency, IdempotencyKey: req.IdempotencyKey, DedupeKey: req.DedupeKey, Body: req.Body, Debounce: debounce}, o.now())
+	if err != nil || item.State == "delivered" {
+		return InboxDeliverResult{InboxItemID: item.ID, Mode: requested, EffectiveMode: item.Mode, DeliveredMidTurn: item.Mode == "steer"}, err
+	}
+	if canSteer {
+		derr := adp.Deliver(ctx, adapter.DeliverReq{AgentID: agt.ID, Mode: adapter.ModeSteer, Urgency: adapter.UrgencyImmediate, Body: req.Body, InboxItemID: item.ID, IdempotencyKey: req.IdempotencyKey, DedupeKey: req.DedupeKey})
+		if derr == nil {
+			_, _ = o.cfg.Store.MarkInboxItemDelivered(item.ID, o.now())
+			return InboxDeliverResult{InboxItemID: item.ID, Mode: "steer", EffectiveMode: "steer", DeliveredMidTurn: true}, nil
+		}
+		if !errors.Is(derr, adapter.ErrNotAwake) && !errors.Is(derr, adapter.ErrTurnActive) && !errors.Is(derr, adapter.ErrUnsupportedCapability) {
+			return InboxDeliverResult{}, derr
+		}
+		_ = o.cfg.Store.DemoteInboxItemToFollowUp(item.ID, o.now())
+		enqMode = "follow_up"
+	}
+	if urgency != "passive" {
+		o.Notify()
+	}
+	return InboxDeliverResult{InboxItemID: item.ID, Mode: requested, EffectiveMode: enqMode}, nil
+}
+
+// Steer is a thin wrapper over DeliverInbox with mode="steer" and urgency="immediate" (D2.8).
+func (o *Orchestrator) Steer(ctx context.Context, agentID, senderID, body, idempotencyKey string) (InboxDeliverResult, error) {
+	return o.DeliverInbox(ctx, InboxDeliverRequest{AgentID: agentID, SenderID: senderID, Mode: "steer", Urgency: "immediate", Body: body, IdempotencyKey: idempotencyKey})
+}
+
+// Wake enqueues an immediate wake message for agentID and pokes the reconciler.
+func (o *Orchestrator) Wake(_ context.Context, req WakeRequest) (WakeResult, error) {
+	agt, err := o.nonRetiredAgent(req.AgentID)
+	if err != nil {
+		return WakeResult{}, err
+	}
+	wakeMode, body := firstNonEmpty(strings.TrimSpace(req.WakeMode), "auto"), strings.TrimSpace(req.Body)
+	if body == "" {
+		meta := map[string]any{"wake_mode": wakeMode}
+		for k, v := range map[string]string{"trigger_source": strings.TrimSpace(req.TriggerSource), "external_link_id": strings.TrimSpace(req.ExternalLinkID)} {
+			if v != "" {
+				meta[k] = v
+			}
+		}
+		if len(req.Payload) > 0 && string(req.Payload) != "null" {
+			meta["payload"] = json.RawMessage(req.Payload)
+		}
+		b, _ := json.Marshal(meta)
+		body = string(b)
+	}
+	item, err := o.cfg.Store.EnqueueInboxAndScheduleWake(store.EnqueueInboxReq{AgentID: agt.ID, SenderID: firstNonEmpty(strings.TrimSpace(req.SenderID), strings.TrimSpace(req.TriggerSource), "wake"), Mode: "follow_up", Urgency: "immediate", IdempotencyKey: req.IdempotencyKey, Body: body}, o.now())
+	if err != nil {
+		return WakeResult{}, err
+	}
+	o.Notify()
+	return WakeResult{InboxItemID: item.ID, AgentID: agt.ID, WakeMode: wakeMode, Status: "accepted"}, nil
+}
+
+// Interrupt forwards a turn-scoped interrupt to an awake agent's C1 adapter.
+func (o *Orchestrator) Interrupt(ctx context.Context, agentID string, expectedTurn int) error {
+	agt, adp, err := o.adapterForAgent(agentID)
+	if err != nil {
+		return err
+	}
+	if !o.isLive(agt.ID) {
+		return adapter.ErrNotAwake
+	}
+	return adp.Interrupt(ctx, agt.ID, expectedTurn)
+}
+
+// Terminate forcefully stops an awake managed agent process and transitions it back to Sleeping.
+func (o *Orchestrator) Terminate(ctx context.Context, agentID string) error {
+	agt, adp, err := o.adapterForAgent(agentID)
+	if err != nil && agt.ID == "" {
+		return err
+	}
+	if adp != nil && o.isLive(agt.ID) {
+		if terr := adp.Terminate(ctx, agt.ID); terr != nil && !errors.Is(terr, adapter.ErrNotAwake) {
+			if !errors.Is(terr, adapter.ErrUnsupportedCapability) {
+				return terr
+			}
+			_ = adp.Sleep(ctx, agt.ID)
+		}
+	}
+	o.clearAwake(agt.ID)
+	if fence, ok := o.leader.Fence(); ok && agt.State != store.AgentStateRetired {
+		o.checkLeaseLost(o.cfg.Store.TransitionAgentState(fence, agt.ID, store.AgentStateSleeping, "", nil, o.now()))
+	}
+	return nil
+}
+
+// CancelTask cancels a queued or running task in store.Store and best-effort notifies the live adapter.
+func (o *Orchestrator) CancelTask(ctx context.Context, taskID string) (store.Task, error) {
+	task, err := o.cfg.Store.CancelTask(taskID, o.now())
+	if err == nil && o.isLive(task.AgentID) {
+		if _, adp, aerr := o.adapterForAgent(task.AgentID); aerr == nil {
+			_ = adp.CancelTask(ctx, task.AgentID, task.ID)
+		}
+	}
+	return task, err
+}
+
+// PrepareRetire validates child_policy (failing closed on reject_if_active BEFORE stopping handles)
+// and cancels/sleeps any live managed adapter handles in the retire set.
+func (o *Orchestrator) PrepareRetire(ctx context.Context, agentID string, childPolicy store.RetireChildPolicy) (store.RetireChildPolicy, error) {
+	policy, err := store.ValidateRetireChildPolicy(childPolicy)
+	if err != nil {
+		return "", err
+	}
+	agt, err := o.cfg.Store.GetAgent(strings.TrimSpace(agentID))
+	if err != nil {
+		return "", err
+	}
+	targets := []store.Agent{}
+	if policy == store.RetireCascade || policy == store.RetireRejectIfActive {
+		tree, terr := o.cfg.Store.GetAgentTree(agt.ID, map[bool]int{true: 1000, false: 1}[policy == store.RetireCascade])
+		if terr != nil {
+			return "", terr
+		}
+		if policy == store.RetireRejectIfActive {
+			for _, ch := range tree.Children {
+				if ch.Agent.State != store.AgentStateRetired {
+					return "", fmt.Errorf("agent %q has active children: %w", agt.ID, store.ErrActiveChildren)
+				}
+			}
+		} else {
+			collectRetireTargetsBottomUp(tree, &targets)
+		}
+	}
+	if policy != store.RetireCascade && agt.State != store.AgentStateRetired {
+		targets = []store.Agent{agt}
+	}
+	for _, t := range targets {
+		o.mu.Lock()
+		h, live := o.awake[t.ID]
+		_, inflight := o.inFlight[t.ID]
+		o.mu.Unlock()
+		if !live && !inflight {
+			continue
+		}
+		if adp, aerr := o.cfg.Driver.AdapterFor(t.Harness); aerr == nil {
+			if h.activeTaskID != "" {
+				_ = adp.CancelTask(ctx, t.ID, h.activeTaskID)
+			}
+			if serr := adp.Sleep(ctx, t.ID); serr != nil && !errors.Is(serr, adapter.ErrNotAwake) {
+				_ = adp.Terminate(ctx, t.ID)
+			}
+		}
+		o.clearAwake(t.ID)
+	}
+	return policy, nil
+}
+
+// RetireAgent tears down live managed handles and atomically retires agent(s) in store.Store.
+func (o *Orchestrator) RetireAgent(ctx context.Context, agentID string, childPolicy store.RetireChildPolicy) (store.Agent, error) {
+	policy, err := o.PrepareRetire(ctx, agentID, childPolicy)
+	if err != nil {
+		return store.Agent{}, err
+	}
+	return o.cfg.Store.RetireAgent(strings.TrimSpace(agentID), policy, o.now())
+}
+
+func collectRetireTargetsBottomUp(node *store.AgentTreeNode, out *[]store.Agent) {
+	if node == nil {
+		return
+	}
+	for _, ch := range node.Children {
+		collectRetireTargetsBottomUp(ch, out)
+	}
+	if node.Agent.State != store.AgentStateRetired {
+		*out = append(*out, node.Agent)
+	}
+}
+
+func (o *Orchestrator) clearAwake(id string) {
+	o.mu.Lock()
+	delete(o.awake, id)
+	o.mu.Unlock()
+	o.cfg.Driver.TrackActive(id, false)
+}
+
+func (o *Orchestrator) setAwakeMeta(id, taskID string, setTask bool, turnSeq int) {
+	o.mu.Lock()
+	if h, ok := o.awake[id]; ok {
+		if setTask {
+			h.activeTaskID = taskID
+		}
+		if turnSeq > 0 {
+			h.turnSeq = turnSeq
+		}
+		o.awake[id] = h
+	}
+	o.mu.Unlock()
+}

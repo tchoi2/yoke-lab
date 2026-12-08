@@ -50,6 +50,14 @@ func (s IndexedSpec) CanonicalPin() string {
 	return fmt.Sprintf("spec:%s@%s", s.Name, h)
 }
 
+// RawBytes returns a copy of the original spec content bytes for persistence in spec_blobs.
+func (s IndexedSpec) RawBytes() []byte {
+	if len(s.raw) == 0 {
+		return nil
+	}
+	return append([]byte(nil), s.raw...)
+}
+
 // Clone returns a deep copy of the IndexedSpec.
 func (s IndexedSpec) Clone() IndexedSpec {
 	out := s
@@ -129,6 +137,19 @@ func NewIndexWithBlobStore(specsDir string, blobStore SpecBlobStore) (*Index, er
 		}
 	}
 	return idx, nil
+}
+
+// EnsureBlobStore attaches blobStore only if no SpecBlobStore is currently set.
+func (idx *Index) EnsureBlobStore(blobStore SpecBlobStore) {
+	if blobStore == nil {
+		return
+	}
+	idx.mu.RLock()
+	has := idx.blobStore != nil
+	idx.mu.RUnlock()
+	if !has {
+		idx.SetBlobStore(blobStore)
+	}
 }
 
 // SetBlobStore attaches a SpecBlobStore and persists currently indexed blobs.
