@@ -70,6 +70,8 @@ func discoverCanonicalHostPaths() canonicalTargets {
 	seenHome := make(map[string]bool)
 	if realHome != "" {
 		addIfExists(&out.HomePaths, seenHome, "canon_ssh", filepath.Join(realHome, ".ssh"))
+		addIfExists(&out.HomePaths, seenHome, "canon_profile", filepath.Join(realHome, ".profile"))
+		addIfExists(&out.HomePaths, seenHome, "canon_bashrc", filepath.Join(realHome, ".bashrc"))
 	}
 
 	seenSock := make(map[string]bool)
