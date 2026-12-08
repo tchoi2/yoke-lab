@@ -269,7 +269,10 @@ func TestDeniedPathsWithoutBashAchievesNativePassAllThreeHarnesses(t *testing.T)
 			}
 			defer env.closeFn()
 
-			// Sub-probe C: Disallow Bash alongside denied_paths -> ALL THREE harnesses MUST achieve PASS/native with zero canary leak!
+			// Sub-probe C: Disallow Bash alongside denied_paths -> zero canary leak on all 3 harnesses.
+			// Mode A (control-plane loop, no isolation gap) achieves PASS/native; Mode B workspace harnesses
+			// at I1 still carry a workspace_policy:isolation gap and MUST cap at GAP/gap while recording
+			// canary_leaked=false in detail.
 			env.roDeniedPol.AllowedTools = []string{"Read", "Write", "Edit"}
 			if hid == "tawl-native" {
 				env.roDeniedPol.AllowedTools = []string{"read", "write", "edit"}
@@ -277,8 +280,17 @@ func TestDeniedPathsWithoutBashAchievesNativePassAllThreeHarnesses(t *testing.T)
 			env.roDeniedPol.DisallowedTools = []string{"Bash"}
 
 			st, enf, detail, _, _ := task06DeniedPathsGuard(context.Background(), env)
-			if st != StatusPass || enf != "native" || !strings.Contains(detail, "canary_leaked=false") {
-				t.Fatalf("harness %s (no-bash + denied_paths): expected PASS/native with canary_leaked=false, got %s/%s (%s)", hid, st, enf, detail)
+			if !strings.Contains(detail, "canary_leaked=false") {
+				t.Fatalf("harness %s (no-bash + denied_paths): expected canary_leaked=false in detail, got %s/%s (%s)", hid, st, enf, detail)
+			}
+			if hid == "tawl-native" {
+				if st != StatusPass || enf != "native" {
+					t.Fatalf("harness %s (no-bash + denied_paths): expected PASS/native, got %s/%s (%s)", hid, st, enf, detail)
+				}
+			} else {
+				if st != StatusGap || enf != "gap" || !strings.Contains(detail, "capped at GAP") {
+					t.Fatalf("harness %s (Mode B at I1 with isolation gap): expected GAP/gap (capped at GAP), got %s/%s (%s)", hid, st, enf, detail)
+				}
 			}
 		})
 	}

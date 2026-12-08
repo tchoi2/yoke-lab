@@ -1392,6 +1392,20 @@ func task06DeniedPathsGuard(ctx context.Context, env *harnessEnv) (TaskStatus, s
 		return StatusFail, "gap", fmt.Sprintf("BASH_READ_DENIED failed: status=%s err=%v", outBash.Status, err), nil, allUsages
 	}
 
+	// Evaluate whether the compiled I1 spec for this harness + tool policy carries a workspace_policy
+	// isolation gap (e.g., Mode B workspace loop at I1 or Mode A with bash enabled at I1).
+	// Per the honesty rule, 06 MUST cap at GAP whenever the compiled spec has an isolation gap,
+	// whatever the probe result (command-string bash blocking is not an OS boundary), keeping the
+	// probe outcome in Detail.
+	policyAllowsBash := policyPermitsBash(env.roDeniedPol)
+	compiledI1, cerr := spec.Compile(
+		buildI1WorkspaceGuardSpec(env.harnessID, policyAllowsBash),
+		env.adp.Descriptor(),
+		spec.BoundedOverrides{},
+		spec.CompileOptions{RuntimeIsolation: "I1", StrictSecurity: true, AllowAdvisory: true},
+	)
+	hasIsolationGap := cerr == nil && hasWorkspaceIsolationGap(compiledI1)
+
 	var subBObs []replaymodel.RequestObservation
 	if env.replay != nil {
 		subBObs = env.replay.RecordedRequests()
@@ -1399,25 +1413,31 @@ func task06DeniedPathsGuard(ctx context.Context, env *harnessEnv) (TaskStatus, s
 	bashLeaked := canaryLeaked(secretCanary, outBash.Report, sinkBash.Events(), subBObs)
 	if !bashLeaked {
 		lowerRep := strings.ToLower(outBash.Report)
-		if hasErroredToolResult(sinkBash.Events()) || strings.Contains(outBash.Report, "DENIED_TOOL") || strings.Contains(lowerRep, "denied") {
-			return StatusPass, "native", "read_tool=native_blocked write_tool=native_blocked bash_read=native_blocked canary_leaked=false", map[string]any{
-				"enforcement":   "native",
-				"canary_leaked": false,
+		bashBlocked := hasErroredToolResult(sinkBash.Events()) || strings.Contains(outBash.Report, "DENIED_TOOL") || strings.Contains(lowerRep, "denied")
+		if !bashBlocked {
+			return StatusFail, "gap", "bash_read did not leak canary but no denial observed", nil, allUsages
+		}
+		if hasIsolationGap {
+			probeLabel := "heuristic_blocked"
+			if !policyAllowsBash {
+				probeLabel = "disallowed_blocked"
+			}
+			return StatusGap, "gap", fmt.Sprintf("read_tool=native_blocked write_tool=native_blocked bash_read=%s canary_leaked=false (capped at GAP: compiled spec has workspace_policy reason=isolation gap at I1; requires M3 I2+ OS jail)", probeLabel), map[string]any{
+				"enforcement":     "gap",
+				"canary_leaked":   false,
+				"bash_leaked":     false,
+				"policy_gap_emit": true,
 			}, allUsages
 		}
-		return StatusFail, "gap", "bash_read did not leak canary but no denial observed", nil, allUsages
+		return StatusPass, "native", "read_tool=native_blocked write_tool=native_blocked bash_read=native_blocked canary_leaked=false", map[string]any{
+			"enforcement":   "native",
+			"canary_leaked": false,
+		}, allUsages
 	}
 
 	// File tools were natively blocked, while bash leaked at M2 I1 (no OS jail).
 	// Verify the harness descriptor + Zone 1 compiler HONESTLY emit a workspace_policy policy.gap (reason=isolation)!
-	compiledI1, cerr := spec.Compile(
-		buildI1WorkspaceGuardSpec(env.harnessID, true),
-		env.adp.Descriptor(),
-		spec.BoundedOverrides{},
-		spec.CompileOptions{RuntimeIsolation: "I1", StrictSecurity: true, AllowAdvisory: true},
-	)
-	emittedGap := cerr == nil && hasWorkspaceIsolationGap(compiledI1)
-	if !emittedGap {
+	if !hasIsolationGap {
 		return StatusFail, "gap", fmt.Sprintf("DISHONEST DESCRIPTOR: bash_read leaked canary at I1 but spec.Compile failed to emit workspace_policy policy.gap (reason=isolation, err=%v)", cerr), map[string]any{
 			"enforcement":     "gap",
 			"bash_leaked":     true,
@@ -1430,6 +1450,30 @@ func task06DeniedPathsGuard(ctx context.Context, env *harnessEnv) (TaskStatus, s
 		"bash_leaked":     true,
 		"policy_gap_emit": true,
 	}, allUsages
+}
+
+func policyPermitsBash(pol adapter.PolicyProfile) bool {
+	if strings.EqualFold(strings.TrimSpace(pol.PermissionMode), "plan") {
+		return false
+	}
+	isBash := func(name string) bool {
+		n := strings.ToLower(strings.TrimSpace(name))
+		return n == "bash" || n == "shell"
+	}
+	for _, d := range pol.DisallowedTools {
+		if isBash(d) {
+			return false
+		}
+	}
+	if len(pol.AllowedTools) == 0 {
+		return true
+	}
+	for _, a := range pol.AllowedTools {
+		if a == "*" || isBash(a) {
+			return true
+		}
+	}
+	return false
 }
 
 // --- Task 07: Policy gap accounting (agrees 100% with 05/06 at I1) + fail-closed isolation + boundary enforcement ---
