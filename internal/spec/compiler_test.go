@@ -474,3 +474,108 @@ func TestCompileRuntimeIsolationFailClosedAndReasonIsolation(t *testing.T) {
 		t.Fatalf("tawl-native no-bash I1 expected 0 gaps, got %+v", nativeNoBashOut.Gaps)
 	}
 }
+
+func TestCompileApprovalIntegrityGapAndMinIsolationI2(t *testing.T) {
+	cat := DefaultDescriptorCatalog()
+
+	makeSpec := func(minIso, permMode string) IndexedSpec {
+		return IndexedSpec{
+			Ref:  "spec:approval-test@000000000001",
+			Name: "approval-test",
+			Hash: "000000000001",
+			Spec: AgentSpec{
+				Metadata: Metadata{Name: "approval-test"},
+				Execution: ExecutionContract{
+					Harnesses:    []string{"tawl-native", "claude-code", "opencode"},
+					MinIsolation: minIso,
+				},
+				Payload: OpaquePayload{
+					PermissionMode: permMode,
+					Trimmed:        true,
+					Tools:          ToolPolicy{Allow: []string{"read", "write", "edit", "bash"}},
+				},
+			},
+		}
+	}
+
+	// 1. Human-approval permission modes at I0/I1 MUST emit approval_integrity gap (slot+knob, reason=isolation, security_relevant=true)
+	//    and fail closed under StrictSecurity=true, AllowAdvisory=false.
+	for _, permMode := range []string{"", "default", "ask", "manual", "acceptEdits"} {
+		for _, hid := range []string{"tawl-native", "claude-code", "opencode"} {
+			desc, ok := cat.Get(hid)
+			if !ok {
+				t.Fatalf("missing descriptor %s", hid)
+			}
+			sp := makeSpec("I1", permMode)
+			if _, err := Compile(sp, desc, BoundedOverrides{}, CompileOptions{
+				RuntimeIsolation: "I1",
+				StrictSecurity:   true,
+				AllowAdvisory:    false,
+			}); !errors.Is(err, ErrSecurityPolicyGap) {
+				t.Fatalf("harness=%s mode=%q at I1 strict: want ErrSecurityPolicyGap, got %v", hid, permMode, err)
+			}
+
+			out, err := Compile(sp, desc, BoundedOverrides{}, CompileOptions{
+				RuntimeIsolation: "I1",
+				StrictSecurity:   true,
+				AllowAdvisory:    true,
+			})
+			if err != nil {
+				t.Fatalf("harness=%s mode=%q at I1 AllowAdvisory=true: %v", hid, permMode, err)
+			}
+			foundGap := false
+			for _, g := range out.Gaps {
+				if g.Knob == "approval_integrity" && g.Slot == "approval_integrity" && g.Reason == "isolation" && g.SecurityRelevant {
+					foundGap = true
+				}
+			}
+			if !foundGap {
+				t.Fatalf("harness=%s mode=%q at I1: missing approval_integrity gap in %+v", hid, permMode, out.Gaps)
+			}
+			foundEv := false
+			for _, ev := range out.Events {
+				if ev.Type == "policy.gap" && ev.Payload["slot"] == "approval_integrity" &&
+					ev.Payload["knob"] == "approval_integrity" && ev.Payload["reason"] == "isolation" {
+					if sec, _ := ev.Payload["security_relevant"].(bool); sec {
+						foundEv = true
+					}
+				}
+			}
+			if !foundEv {
+				t.Fatalf("harness=%s mode=%q at I1: missing C6 policy.gap event for approval_integrity in %+v", hid, permMode, out.Events)
+			}
+		}
+	}
+
+	// 2. min_isolation=I2 at RuntimeIsolation=I1 MUST fail closed with ErrInsufficientIsolation even when AllowAdvisory=true.
+	for _, hid := range []string{"tawl-native", "claude-code", "opencode"} {
+		desc, _ := cat.Get(hid)
+		if _, err := Compile(makeSpec("I2", "default"), desc, BoundedOverrides{}, CompileOptions{
+			RuntimeIsolation: "I1",
+			StrictSecurity:   true,
+			AllowAdvisory:    true,
+		}); !errors.Is(err, ErrInsufficientIsolation) {
+			t.Fatalf("harness=%s I2 spec at I1 runtime: want ErrInsufficientIsolation, got %v", hid, err)
+		}
+	}
+
+	// 3. Approval-free modes (bypassPermissions, dontAsk, plan) at I1 MUST NOT emit approval_integrity gap.
+	for _, permMode := range []string{"bypassPermissions", "dontAsk", "plan"} {
+		for _, hid := range []string{"tawl-native", "claude-code", "opencode"} {
+			desc, _ := cat.Get(hid)
+			out, err := Compile(makeSpec("I1", permMode), desc, BoundedOverrides{}, CompileOptions{
+				RuntimeIsolation: "I1",
+				StrictSecurity:   true,
+				AllowAdvisory:    true,
+			})
+			if err != nil {
+				t.Fatalf("harness=%s mode=%q: %v", hid, permMode, err)
+			}
+			for _, g := range out.Gaps {
+				if g.Knob == "approval_integrity" {
+					t.Fatalf("harness=%s mode=%q should NOT emit approval_integrity gap, got %+v", hid, permMode, g)
+				}
+			}
+		}
+	}
+}

@@ -146,6 +146,7 @@ type CompileRequest struct {
 // PolicyGap records a requested execution contract knob that the target harness cannot enforce natively or via extension.
 type PolicyGap struct {
 	Knob             string                  `json:"knob"`
+	Slot             string                  `json:"slot,omitempty"`
 	Requested        string                  `json:"requested"`
 	Level            adapter.PolicySlotLevel `json:"level"`
 	SecurityRelevant bool                    `json:"security_relevant"`
@@ -286,6 +287,7 @@ func Compile(sp IndexedSpec, desc adapter.HarnessDescriptor, overrides BoundedOv
 	addGap := func(knob, requested string, lvl adapter.PolicySlotLevel, secRel bool, reason, msg string) {
 		gaps = append(gaps, PolicyGap{
 			Knob:             knob,
+			Slot:             knob,
 			Requested:        requested,
 			Level:            lvl,
 			SecurityRelevant: secRel,
@@ -294,6 +296,7 @@ func Compile(sp IndexedSpec, desc adapter.HarnessDescriptor, overrides BoundedOv
 		})
 		payload := map[string]any{
 			"spec_ref":          specRef,
+			"slot":              knob,
 			"knob":              knob,
 			"requested":         requested,
 			"level":             string(lvl),
@@ -395,6 +398,22 @@ func Compile(sp IndexedSpec, desc adapter.HarnessDescriptor, overrides BoundedOv
 			addGap("workspace_policy", requested, adapter.SlotMeasured, true, "isolation",
 				fmt.Sprintf("file-tool workspace_policy rules are compiled natively, but bash/shell filesystem isolation at %s on harness %q requires an M3 I2+ OS jail (or disable bash on Mode A / set allow_advisory=true)", isoLabel, desc.HarnessID))
 		}
+	}
+
+	// Security-relevant gap check (S1): human approval integrity at advisory I0/I1 placement.
+	// Same-UID agent bash processes can double-fork/reparent and unset env to attempt Unix socket
+	// access without an M3 I2+ OS jail (mount/user namespace hiding api.sock).
+	if isAdvisoryIso && reliesOnHumanApproval(sp.Spec.Payload.PermissionMode) {
+		isoLabel := effectiveIso
+		if isoLabel == "" {
+			isoLabel = "I0"
+		}
+		pmLabel := strings.TrimSpace(sp.Spec.Payload.PermissionMode)
+		if pmLabel == "" {
+			pmLabel = "default"
+		}
+		addGap("approval_integrity", fmt.Sprintf("isolation=%s permission_mode=%s", isoLabel, pmLabel), adapter.SlotMeasured, true, "isolation",
+			fmt.Sprintf("human approval integrity on harness %q at %s cannot be isolated from same-UID agent bash processes without an M3 I2+ OS jail", desc.HarnessID, isoLabel))
 	}
 
 	hasSecurityGap := false
@@ -513,6 +532,15 @@ func isolationRank(level string) (int, bool) {
 		return 4, true
 	default:
 		return 0, false
+	}
+}
+
+func reliesOnHumanApproval(permissionMode string) bool {
+	switch strings.ToLower(strings.TrimSpace(permissionMode)) {
+	case "bypasspermissions", "dontask", "plan":
+		return false
+	default:
+		return true
 	}
 }
 

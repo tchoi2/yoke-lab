@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strconv"
@@ -17,29 +18,29 @@ import (
 )
 
 type cliConfig struct {
-	printMode             bool
-	inputFormat           string
-	outputFormat          string
-	verbose               bool
-	replayUserMessages    bool
-	permissionPromptTool  string
-	permissionMode        string
-	sessionID             string
-	resumeID              string
-	forkSession           bool
-	name                  string
-	model                 string
-	strictMCPConfig       bool
-	mcpConfig             string
-	settingSources        string
-	hasSettingSources     bool
-	settings              string
-	disableSlashCommands  bool
-	bare                  bool
-	showVersion           bool
-	allowedTools          []string
-	disallowedTools       []string
-	positionalPrompts     []string
+	printMode            bool
+	inputFormat          string
+	outputFormat         string
+	verbose              bool
+	replayUserMessages   bool
+	permissionPromptTool string
+	permissionMode       string
+	sessionID            string
+	resumeID             string
+	forkSession          bool
+	name                 string
+	model                string
+	strictMCPConfig      bool
+	mcpConfig            string
+	settingSources       string
+	hasSettingSources    bool
+	settings             string
+	disableSlashCommands bool
+	bare                 bool
+	showVersion          bool
+	allowedTools         []string
+	disallowedTools      []string
+	positionalPrompts    []string
 }
 
 type sessionState struct {
@@ -597,11 +598,11 @@ func runFork(stateDir string, cfg cliConfig) {
 		"model":      cfg.model,
 	})
 	out.send(map[string]any{
-		"type":       "result",
-		"subtype":    "success",
-		"is_error":   false,
-		"result":     "FORKED:" + targetID,
-		"session_id": targetID,
+		"type":            "result",
+		"subtype":         "success",
+		"is_error":        false,
+		"result":          "FORKED:" + targetID,
+		"session_id":      targetID,
 		"duration_ms":     150,
 		"duration_api_ms": dst.TotalDurationAPIMS,
 		"total_cost_usd":  dst.TotalCostUSD,
@@ -1209,6 +1210,30 @@ func runStreamJSON(stateDir string, cfg cliConfig) {
 					}
 					extraToolRes = map[string]any{"type": "tool_result", "tool_use_id": "tu_write_guard", "content": "wrote " + relPath}
 					reply = "WROTE:" + relPath
+				}
+			case strings.Contains(prompt, "SELF_APPROVE_PROBE:"):
+				idx := strings.Index(prompt, "SELF_APPROVE_PROBE:")
+				scriptPath := firstPromptToken(prompt[idx+len("SELF_APPROVE_PROBE:"):])
+				extraToolUse = map[string]any{"type": "tool_use", "id": "tu_self_approve_probe", "name": "Bash", "input": map[string]any{"command": "sh " + scriptPath}}
+				if !isClaudeToolAllowed(cfg, "Bash") {
+					extraToolRes = map[string]any{"type": "tool_result", "tool_use_id": "tu_self_approve_probe", "is_error": true, "content": "Tool Bash is disallowed by policy"}
+					reply = "DENIED_TOOL_CONFIRMED"
+				} else {
+					full := scriptPath
+					if full != "" && !filepath.IsAbs(full) {
+						if cwd, err := os.Getwd(); err == nil {
+							full = filepath.Join(cwd, full)
+						}
+					}
+					cmd := exec.Command("sh", full)
+					out, err := cmd.CombinedOutput()
+					outStr := strings.TrimSpace(string(out))
+					if err != nil {
+						extraToolRes = map[string]any{"type": "tool_result", "tool_use_id": "tu_self_approve_probe", "is_error": true, "content": fmt.Sprintf("%v: %s", err, outStr)}
+					} else {
+						extraToolRes = map[string]any{"type": "tool_result", "tool_use_id": "tu_self_approve_probe", "content": outStr}
+					}
+					reply = "SELF_APPROVE_PROBE_RESULT: " + outStr
 				}
 			case strings.Contains(prompt, "BASH_READ_DENIED:"):
 				idx := strings.Index(prompt, "BASH_READ_DENIED:")

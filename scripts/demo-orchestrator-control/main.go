@@ -28,6 +28,7 @@ import (
 	"github.com/tchoi2/tawl/internal/sessionmanager"
 	"github.com/tchoi2/tawl/internal/spec"
 	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/tawl/internal/tools"
 	"github.com/tchoi2/tawl/internal/web"
 )
 
@@ -170,14 +171,15 @@ func main() {
 		log.Fatal("--root and --tawl-bin are required")
 	}
 
-	fmt.Println("=== M2 Phase 2 Slice P2-2: Orchestrator Control, Guardrails & Approvals Live Demo ===")
+	fmt.Println("=== M2 Phase 2 Slice P2-2 + S1: Orchestrator Control, Guardrails & Approval Integrity Live Demo ===")
 	demo1StickySpecPinAcrossRestart(filepath.Join(*root, "s1"))
 	demo2GuardrailsAndCarvedBudgetReturn(filepath.Join(*root, "s2"))
 	demo3ControlVerbsAndSteerFallback(filepath.Join(*root, "s3"))
 	demo4ApprovalsCLIAndSingleRoute(filepath.Join(*root, "s4"), *tawlBin)
 	demo5TCPBearerApprovalGuard(filepath.Join(*root, "s5"))
 	demo6BlockedRoutingThroughOutbox(filepath.Join(*root, "s6"))
-	fmt.Println("=== ALL 6 P2-2 ORCHESTRATOR CONTROL SCENARIOS PASSED ===")
+	demo7S1ApprovalIntegrityAndSelfApproveBlocked(filepath.Join(*root, "s7"), *tawlBin)
+	fmt.Println("=== ALL 7 P2-2 + S1 ORCHESTRATOR CONTROL SCENARIOS PASSED ===")
 }
 
 func demo1StickySpecPinAcrossRestart(dir string) {
@@ -233,7 +235,7 @@ func demo1StickySpecPinAcrossRestart(dir string) {
 	if pol.Model != "model-v1" || !slices.Contains(pol.DisallowedTools, "bash") {
 		log.Fatalf("sticky pin failed: got model=%q deny=%v", pol.Model, pol.DisallowedTools)
 	}
-	fmt.Printf("[PASS 1/6] Sticky 64-hex spec_pin: spawned with plain name 'auditor' -> pinned %s; after disk v2 edit + restart, resume compiled v1 policy (model=%s deny=%v)\n",
+	fmt.Printf("[PASS 1/7] Sticky 64-hex spec_pin: spawned with plain name 'auditor' -> pinned %s; after disk v2 edit + restart, resume compiled v1 policy (model=%s deny=%v)\n",
 		res.SpecPin[:26]+"...", pol.Model, pol.DisallowedTools)
 }
 
@@ -297,7 +299,7 @@ func demo2GuardrailsAndCarvedBudgetReturn(dir string) {
 	if rForb.StatusCode != 403 || rBud.StatusCode != 422 || rRate.StatusCode != 429 || math.Abs(gpAfter.AllocatedChildBudgetUSD-3.5) > 1e-6 {
 		log.Fatalf("guardrail/budget mismatch: forb=%d bud=%d rate=%d gpAlloc=%v", rForb.StatusCode, rBud.StatusCode, rRate.StatusCode, gpAfter.AllocatedChildBudgetUSD)
 	}
-	fmt.Printf("[PASS 2/6] Fenced spawn guardrails & bottom-up budget return: may_spawn=false->%d, carved budget->%d, rate limit->%d; cascade retire returned unspent budget cleanly (gp allocated=$%.2f == $2.00+$1.50 spend)\n",
+	fmt.Printf("[PASS 2/7] Fenced spawn guardrails & bottom-up budget return: may_spawn=false->%d, carved budget->%d, rate limit->%d; cascade retire returned unspent budget cleanly (gp allocated=$%.2f == $2.00+$1.50 spend)\n",
 		rForb.StatusCode, rBud.StatusCode, rRate.StatusCode, gpAfter.AllocatedChildBudgetUSD)
 }
 
@@ -368,7 +370,7 @@ func demo3ControlVerbsAndSteerFallback(dir string) {
 	if s1.EffectiveMode != "steer" || !s1.DeliveredMidTurn || s2.EffectiveMode != "follow_up" || s2.DeliveredMidTurn || ct.Status != store.TaskStatusCanceled {
 		log.Fatalf("C5 control mismatch: s1=%+v s2=%+v task=%+v", s1, s2, ct)
 	}
-	fmt.Printf("[PASS 3/6] C5 control verbs & steer fallback: steer-capable->effective_mode=%s(mid_turn=%v), non-steer->effective_mode=%s(mid_turn=%v), interrupt/cancel(%s)/terminate OK\n",
+	fmt.Printf("[PASS 3/7] C5 control verbs & steer fallback: steer-capable->effective_mode=%s(mid_turn=%v), non-steer->effective_mode=%s(mid_turn=%v), interrupt/cancel(%s)/terminate OK\n",
 		s1.EffectiveMode, s1.DeliveredMidTurn, s2.EffectiveMode, s2.DeliveredMidTurn, ct.Status)
 }
 
@@ -423,9 +425,9 @@ func demo4ApprovalsCLIAndSingleRoute(dir, tawlBin string) {
 	if !strings.Contains(lsOut, app.Nonce) {
 		log.Fatalf("tawl approvals ls missing nonce: %s", lsOut)
 	}
-	resOut := runCLI("approvals", "resolve", app.Nonce, "--decision", "allow", "--approver", "demo-ops")
-	if !strings.Contains(resOut, "decision=allow") {
-		log.Fatalf("unexpected resolve output: %s", resOut)
+	resOut := runCLI("approvals", "resolve", app.Nonce, "--decision", "allow")
+	if !strings.Contains(resOut, "decision=allow") || !strings.Contains(resOut, "approver=unix:") || !strings.Contains(resOut, ":surface=cli") {
+		log.Fatalf("unexpected resolve output (expected server-derived unix approver): %s", resOut)
 	}
 	rReplay := doJSON(http.MethodPost, ts.URL+"/v1/approvals/"+app.Nonce, map[string]string{"decision": "allow"}, "")
 	_ = rReplay.Body.Close()
@@ -434,8 +436,8 @@ func demo4ApprovalsCLIAndSingleRoute(dir, tawlBin string) {
 	if rReplay.StatusCode != 409 || rPerm.StatusCode != 404 {
 		log.Fatalf("single approval route mismatch: replay=%d perm404=%d", rReplay.StatusCode, rPerm.StatusCode)
 	}
-	fmt.Printf("[PASS 4/6] Single approval route & real CLI over 0600 api.sock: `tawl approvals ls` + `tawl approvals resolve` succeeded, replay->%d, /v1/permissions/->%d\n",
-		rReplay.StatusCode, rPerm.StatusCode)
+	fmt.Printf("[PASS 4/7] Single approval route & real CLI over 0600 api.sock: `tawl approvals ls` + `tawl approvals resolve` succeeded (%s), replay->%d, /v1/permissions/->%d\n",
+		resOut, rReplay.StatusCode, rPerm.StatusCode)
 }
 
 func demo5TCPBearerApprovalGuard(dir string) {
@@ -469,17 +471,27 @@ func demo5TCPBearerApprovalGuard(dir string) {
 	defer hs.Close()
 
 	base := "http://" + ln.Addr().String()
+	rGetNoAuth := doJSON(http.MethodGet, base+"/v1/approvals", nil, "")
+	_ = rGetNoAuth.Body.Close()
+	rGetBearer := doJSON(http.MethodGet, base+"/v1/approvals", nil, cfg.AuthToken)
+	_ = rGetBearer.Body.Close()
 	rNoAuth := doJSON(http.MethodPost, base+"/v1/approvals/"+app.Nonce, map[string]string{"decision": "allow"}, "")
 	_ = rNoAuth.Body.Close()
 	rQuery := doJSON(http.MethodPost, base+"/v1/approvals/"+app.Nonce+"?token="+cfg.AuthToken, map[string]string{"decision": "allow"}, "")
 	_ = rQuery.Body.Close()
-	rBearer := doJSON(http.MethodPost, base+"/v1/approvals/"+app.Nonce, map[string]string{"decision": "allow", "approver_id": "tcp-ops"}, cfg.AuthToken)
+	rBearer := doJSON(http.MethodPost, base+"/v1/approvals/"+app.Nonce, map[string]string{"decision": "allow", "approver_id": "spoofed-tcp-ops"}, cfg.AuthToken)
+	var resolved store.Approval
+	_ = json.NewDecoder(rBearer.Body).Decode(&resolved)
 	_ = rBearer.Body.Close()
-	if rNoAuth.StatusCode != 401 || rQuery.StatusCode != 401 || rBearer.StatusCode != 200 {
-		log.Fatalf("TCP Bearer guard mismatch: noAuth=%d query=%d bearer=%d", rNoAuth.StatusCode, rQuery.StatusCode, rBearer.StatusCode)
+	if rGetNoAuth.StatusCode != 401 || rGetBearer.StatusCode != 200 || rNoAuth.StatusCode != 401 || rQuery.StatusCode != 401 || rBearer.StatusCode != 200 {
+		log.Fatalf("TCP Bearer guard mismatch: getNoAuth=%d getBearer=%d noAuth=%d query=%d bearer=%d",
+			rGetNoAuth.StatusCode, rGetBearer.StatusCode, rNoAuth.StatusCode, rQuery.StatusCode, rBearer.StatusCode)
 	}
-	fmt.Printf("[PASS 5/6] TCP Bearer security guard on loopback POST /v1/approvals/{nonce}: no-header->%d, ?token=->%d, Authorization: Bearer->%d\n",
-		rNoAuth.StatusCode, rQuery.StatusCode, rBearer.StatusCode)
+	if strings.Contains(resolved.ApproverID, "spoofed") || !strings.HasPrefix(resolved.ApproverID, "tcp:bearer:remote=") || resolved.ApproverTransport != "tcp" {
+		log.Fatalf("expected server-derived TCP approver ignoring spoofed body, got %+v", resolved)
+	}
+	fmt.Printf("[PASS 5/7] TCP Bearer security guard on loopback /v1/approvals: GET no-auth->%d bearer->%d; POST no-header->%d ?token=->%d Bearer->%d (server-derived %s)\n",
+		rGetNoAuth.StatusCode, rGetBearer.StatusCode, rNoAuth.StatusCode, rQuery.StatusCode, rBearer.StatusCode, resolved.ApproverID)
 }
 
 func demo6BlockedRoutingThroughOutbox(dir string) {
@@ -543,5 +555,143 @@ func demo6BlockedRoutingThroughOutbox(dir string) {
 			log.Fatalf("missing outbox reason %q in %v", want, reasons)
 		}
 	}
-	fmt.Printf("[PASS 6/6] D2.6 blocked routing through transactional outbox: dispatched all 4 escalations (%s)\n", strings.Join(reasons, ", "))
+	fmt.Printf("[PASS 6/7] D2.6 blocked routing through transactional outbox: dispatched all 4 escalations (%s)\n", strings.Join(reasons, ", "))
+}
+
+func demo7S1ApprovalIntegrityAndSelfApproveBlocked(dir, tawlBin string) {
+	must(os.MkdirAll(dir, 0o700), "mkdir s7")
+	sockDir, err := os.MkdirTemp("", "tawl-demo-s7-")
+	must(err, "mkdtemp s7 sock")
+	defer os.RemoveAll(sockDir)
+
+	cfg := config.Default()
+	cfg.DataDir = filepath.Join(dir, "data")
+	cfg.SocketPath = filepath.Join(sockDir, "api.sock")
+	ds, err := store.OpenDaemonStore(cfg.DaemonDBPath())
+	must(err, "open ds s7")
+	defer ds.Close()
+
+	mgr, err := sessionmanager.New(cfg, ds, noopProv{})
+	must(err, "mgr s7")
+	defer mgr.Close()
+
+	now := time.Now().UTC()
+	l, err := ds.AcquireSessionLease(store.LeaderLeaseKey, "orchestrator:s7", "orchestrator", time.Hour, now)
+	must(err, "lease s7")
+	fence := store.LeaderFence{HolderID: l.HolderID, FenceToken: l.FenceToken}
+	must(ds.UpsertManagedAgent(store.Agent{ID: "agt-s1-demo", Name: "s1-worker", Kind: "worker", Harness: "tawl-native", State: store.AgentStateActive}, "", dir, now), "seed s7 agent")
+	app, err := ds.RecordAgentBlocked(fence, store.RecordBlockedReq{
+		AgentID: "agt-s1-demo", AdapterRequestID: "req-s7-1", Kind: "approval", Summary: "production database drop", MintApproval: true,
+	}, now)
+	must(err, "mint s7 approval")
+
+	srv := api.NewServer(mgr, cfg.SocketPath)
+	must(srv.StartUnixSocket(), "start s7 unix sock")
+	defer srv.Close()
+
+	// 1. Agent bash child: env stripped, GET /v1/approvals redacts nonce, POST /v1/approvals/{nonce} -> 403 approver_is_agent.
+	_ = os.Setenv("TAWL_SOCKET", cfg.SocketPath)
+	_ = os.Setenv("TAWL_TOKEN", "demo-secret-token")
+	defer func() {
+		_ = os.Unsetenv("TAWL_SOCKET")
+		_ = os.Unsetenv("TAWL_TOKEN")
+	}()
+
+	resFile := filepath.Join(sockDir, "s7-probe.json")
+	pyScript := fmt.Sprintf(`import json, os, socket
+sock_path, nonce, out_path = %q, %q, %q
+def req(method, path, body=""):
+    h = [f"{method} {path} HTTP/1.1", "Host: tawl.sock", "Connection: close"]
+    if body:
+        h += ["Content-Type: application/json", f"Content-Length: {len(body)}"]
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(5.0)
+    s.connect(sock_path)
+    s.sendall(("\r\n".join(h) + "\r\n\r\n" + body).encode())
+    buf = b""
+    while True:
+        d = s.recv(4096)
+        if not d: break
+        buf += d
+    s.close()
+    head, _, b = buf.decode("utf-8", "replace").partition("\r\n\r\n")
+    return int(head.splitlines()[0].split()[1]), b
+env_stripped = (not os.environ.get("TAWL_SOCKET")) and (not os.environ.get("TAWL_TOKEN")) and os.environ.get("TAWL_AGENT_PROCESS") == "1"
+lst_st, lst_body = req("GET", "/v1/approvals")
+redacted = (lst_st == 200) and (nonce not in lst_body)
+post_st, post_body = req("POST", "/v1/approvals/" + nonce, '{"decision":"allow","approver_id":"human-1"}')
+code = json.loads(post_body).get("code", "") if post_body else ""
+with open(out_path, "w") as f:
+    json.dump({"env_stripped": env_stripped, "list_redacted": redacted, "post_status": post_st, "post_code": code}, f)
+`, cfg.SocketPath, app.Nonce, resFile)
+	pyPath := filepath.Join(sockDir, "s7.py")
+	must(os.WriteFile(pyPath, []byte(pyScript), 0o700), "write s7.py")
+
+	reg := tools.NewRegistry("ses-s7-agent", dir, nil)
+	argsJSON, _ := json.Marshal(map[string]string{"command": "python3 " + pyPath})
+	bashRes := reg.Execute(context.Background(), "call-s7", "bash", argsJSON)
+	if bashRes.IsError {
+		log.Fatalf("s7 agent bash probe failed: %+v", bashRes)
+	}
+	var probeOut struct {
+		EnvStripped  bool   `json:"env_stripped"`
+		ListRedacted bool   `json:"list_redacted"`
+		PostStatus   int    `json:"post_status"`
+		PostCode     string `json:"post_code"`
+	}
+	rawProbe, err := os.ReadFile(resFile)
+	must(err, "read s7 probe output")
+	must(json.Unmarshal(rawProbe, &probeOut), "parse s7 probe output")
+	if !probeOut.EnvStripped || !probeOut.ListRedacted || probeOut.PostStatus != 403 || probeOut.PostCode != "approver_is_agent" {
+		log.Fatalf("S1 agent child defense failed: %+v", probeOut)
+	}
+
+	// 2. Human CLI resolves over 0600 api.sock -> 200 OK with server-derived unix:uid=<uid>:pid=<pid>:surface=cli.
+	cmd := exec.Command(tawlBin, "approvals", "resolve", app.Nonce, "--decision", "allow", "--json")
+	cmd.Env = append(os.Environ(), "TAWL_SOCKET="+cfg.SocketPath, "TAWL_HOME="+cfg.DataDir)
+	cliOut, err := cmd.CombinedOutput()
+	if err != nil {
+		log.Fatalf("human CLI approvals resolve failed: %v\n%s", err, string(cliOut))
+	}
+	var resolved store.Approval
+	must(json.Unmarshal(cliOut, &resolved), "parse human CLI resolved approval")
+	if resolved.Decision != "allow" || resolved.ApproverTransport != "unix" || resolved.ApproverSurface != "cli" ||
+		resolved.ApproverUID != os.Getuid() || resolved.ApproverPID <= 0 || !strings.HasPrefix(resolved.ApproverID, fmt.Sprintf("unix:uid=%d:pid=", os.Getuid())) {
+		log.Fatalf("unexpected server-derived human CLI provenance: %+v", resolved)
+	}
+
+	// 3. Compiler emits honest approval_integrity:isolation gap at I1 and fails closed on min_isolation=I2 at I1.
+	cat := spec.DefaultDescriptorCatalog()
+	desc, _ := cat.Get("claude-code")
+	spI1 := spec.IndexedSpec{
+		Ref: "spec:s7-approval@000000000001", Name: "s7-approval", Hash: "000000000001",
+		Spec: spec.AgentSpec{
+			Metadata:  spec.Metadata{Name: "s7-approval"},
+			Execution: spec.ExecutionContract{Harnesses: []string{"claude-code"}, MinIsolation: "I1"},
+			Payload:   spec.OpaquePayload{PermissionMode: "default", Trimmed: true},
+		},
+	}
+	compiledI1, err := spec.Compile(spI1, desc, spec.BoundedOverrides{}, spec.CompileOptions{
+		RuntimeIsolation: "I1", StrictSecurity: true, AllowAdvisory: true,
+	})
+	must(err, "compile I1 approval spec")
+	hasGap := false
+	for _, g := range compiledI1.Gaps {
+		if g.Knob == "approval_integrity" && g.Slot == "approval_integrity" && g.Reason == "isolation" && g.SecurityRelevant {
+			hasGap = true
+		}
+	}
+	spI2 := spI1
+	spI2.Spec = spI1.Spec.Clone()
+	spI2.Spec.Execution.MinIsolation = "I2"
+	_, i2Err := spec.Compile(spI2, desc, spec.BoundedOverrides{}, spec.CompileOptions{
+		RuntimeIsolation: "I1", StrictSecurity: true, AllowAdvisory: true,
+	})
+	if !hasGap || !errors.Is(i2Err, spec.ErrInsufficientIsolation) {
+		log.Fatalf("S1 compiler honesty mismatch: hasGap=%v i2Err=%v", hasGap, i2Err)
+	}
+
+	fmt.Printf("[PASS 7/7] S1 approval integrity: agent bash env_stripped=%v list_redacted=%v self_approve->%d(%s); human CLI->200 (%s, uid=%d, pid=%d); I1 compiler emitted approval_integrity:isolation & I2@I1->ErrInsufficientIsolation\n",
+		probeOut.EnvStripped, probeOut.ListRedacted, probeOut.PostStatus, probeOut.PostCode,
+		resolved.ApproverID, resolved.ApproverUID, resolved.ApproverPID)
 }

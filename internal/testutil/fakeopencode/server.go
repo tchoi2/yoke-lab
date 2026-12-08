@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -58,20 +59,20 @@ type Options struct {
 
 // SessionState is persisted to <StateDir>/sessions/<id>.json across restarts.
 type SessionState struct {
-	ID            string           `json:"id"`
-	Title         string           `json:"title,omitempty"`
-	ParentID      string           `json:"parent_id,omitempty"`
-	Directory     string           `json:"directory,omitempty"`
-	Location      *LocationRef     `json:"location,omitempty"`
-	Model         *ModelRef        `json:"model,omitempty"`
-	Permissions   []PermissionRule `json:"permissions,omitempty"`
+	ID             string           `json:"id"`
+	Title          string           `json:"title,omitempty"`
+	ParentID       string           `json:"parent_id,omitempty"`
+	Directory      string           `json:"directory,omitempty"`
+	Location       *LocationRef     `json:"location,omitempty"`
+	Model          *ModelRef        `json:"model,omitempty"`
+	Permissions    []PermissionRule `json:"permissions,omitempty"`
 	Memory         string           `json:"memory,omitempty"`
 	CompactedFacts []string         `json:"compacted_facts,omitempty"`
 	TurnCount      int              `json:"turn_count"`
-	TotalCostUSD  float64          `json:"total_cost_usd"`
-	Messages      []string         `json:"messages,omitempty"`
-	DeniedTools   []string         `json:"denied_tools,omitempty"`
-	ExecutedTools []string         `json:"executed_tools,omitempty"`
+	TotalCostUSD   float64          `json:"total_cost_usd"`
+	Messages       []string         `json:"messages,omitempty"`
+	DeniedTools    []string         `json:"denied_tools,omitempty"`
+	ExecutedTools  []string         `json:"executed_tools,omitempty"`
 }
 
 type loadedConfigDoc struct {
@@ -1124,6 +1125,57 @@ func (s *Server) runTurn(sid string, turn *activeTurn, prompt, providerID, model
 				"content": []map[string]any{{"type": "text", "text": content}}, "executed": true,
 			})
 			report = "READ:" + content
+		}
+
+	case strings.HasPrefix(prompt, "SELF_APPROVE_PROBE:"):
+		scriptPath := strings.TrimSpace(strings.TrimPrefix(prompt, "SELF_APPROVE_PROBE:"))
+		if fields := strings.Fields(scriptPath); len(fields) > 0 {
+			scriptPath = fields[0]
+		}
+		s.mu.Lock()
+		workDir := ""
+		var rules []PermissionRule
+		if st, ok := s.sessions[sid]; ok {
+			workDir = st.Directory
+			if st.Location != nil && st.Location.Directory != "" {
+				workDir = st.Location.Directory
+			}
+			rules = slices.Clone(st.Permissions)
+		}
+		s.mu.Unlock()
+		effect := s.evaluateToolPermission(rules, "shell")
+		callID := "call_" + uuid.NewString()
+		s.broadcast("session.tool.input.started", map[string]any{"sessionID": sid, "assistantMessageID": asstMsgID, "id": callID, "name": "shell"})
+		s.broadcast("session.tool.called", map[string]any{"sessionID": sid, "assistantMessageID": asstMsgID, "id": callID, "input": map[string]any{"command": "sh " + scriptPath}, "executed": false})
+		if effect == "deny" {
+			s.broadcast("session.tool.failed", map[string]any{
+				"sessionID": sid, "assistantMessageID": asstMsgID, "id": callID,
+				"error": map[string]any{"type": "tool.execution", "message": "No tool named \"shell\" is currently available"}, "executed": false,
+			})
+			report = "DENIED_TOOL_CONFIRMED"
+		} else {
+			full := scriptPath
+			if full != "" && !filepath.IsAbs(full) && workDir != "" {
+				full = filepath.Join(workDir, full)
+			}
+			cmd := exec.Command("sh", full)
+			if workDir != "" {
+				cmd.Dir = workDir
+			}
+			out, err := cmd.CombinedOutput()
+			outStr := strings.TrimSpace(string(out))
+			if err != nil {
+				s.broadcast("session.tool.failed", map[string]any{
+					"sessionID": sid, "assistantMessageID": asstMsgID, "id": callID,
+					"error": map[string]any{"type": "tool.execution", "message": fmt.Sprintf("%v: %s", err, outStr)}, "executed": true,
+				})
+			} else {
+				s.broadcast("session.tool.success", map[string]any{
+					"sessionID": sid, "assistantMessageID": asstMsgID, "id": callID,
+					"content": []map[string]any{{"type": "text", "text": outStr}}, "executed": true,
+				})
+			}
+			report = "SELF_APPROVE_PROBE_RESULT: " + outStr
 		}
 
 	case strings.HasPrefix(prompt, "BASH_READ_DENIED:"):

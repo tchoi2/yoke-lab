@@ -54,8 +54,8 @@ func TestConformanceFullSuiteAllThreeHarnessesOffline(t *testing.T) {
 		t.Fatalf("conformance.Run: %v", err)
 	}
 
-	if rep.TotalFail != 0 || rep.TotalSkip != 0 || rep.TotalPass != 27 || rep.TotalGap != 3 {
-		t.Fatalf("expected 27 PASS / 0 FAIL / 3 GAP / 0 SKIP, got %dP/%dF/%dG/%dS\n%s",
+	if rep.TotalFail != 0 || rep.TotalSkip != 0 || rep.TotalPass != 27 || rep.TotalGap != 6 {
+		t.Fatalf("expected 27 PASS / 0 FAIL / 6 GAP / 0 SKIP, got %dP/%dF/%dG/%dS\n%s",
 			rep.TotalPass, rep.TotalFail, rep.TotalGap, rep.TotalSkip, FormatMarkdown(rep))
 	}
 
@@ -63,14 +63,14 @@ func TestConformanceFullSuiteAllThreeHarnessesOffline(t *testing.T) {
 		t.Fatalf("expected 3 harnesses, got %d", len(rep.Harnesses))
 	}
 	for _, h := range rep.Harnesses {
-		if len(h.Tasks) != 10 {
-			t.Fatalf("harness %s: expected 10 tasks, got %d", h.Harness, len(h.Tasks))
+		if len(h.Tasks) != 11 {
+			t.Fatalf("harness %s: expected 11 tasks, got %d", h.Harness, len(h.Tasks))
 		}
 		if h.BinaryPath == "" || h.BinaryVersion == "" {
 			t.Errorf("harness %s: expected BinaryPath and BinaryVersion populated, got path=%q ver=%q", h.Harness, h.BinaryPath, h.BinaryVersion)
 		}
-		if h.Scoreboard.PassCount != 9 || h.Scoreboard.GapCount != 1 || h.Scoreboard.FailCount != 0 || h.Scoreboard.SkipCount != 0 {
-			t.Errorf("harness %s: expected 9P/0F/1G/0S, got %+v", h.Harness, h.Scoreboard)
+		if h.Scoreboard.PassCount != 9 || h.Scoreboard.GapCount != 2 || h.Scoreboard.FailCount != 0 || h.Scoreboard.SkipCount != 0 {
+			t.Errorf("harness %s: expected 9P/0F/2G/0S, got %+v", h.Harness, h.Scoreboard)
 		}
 		for _, tr := range h.Tasks {
 			switch tr.TaskID {
@@ -100,6 +100,16 @@ func TestConformanceFullSuiteAllThreeHarnessesOffline(t *testing.T) {
 				if h.Harness != "claude-code" && !strings.Contains(tr.Detail, "no exemption") {
 					t.Errorf("%s task 01 should document no exemption, got %q", h.Harness, tr.Detail)
 				}
+			case Task11ApprovalSelfApprove:
+				if tr.Status != StatusGap || tr.Enforcement != "gap" ||
+					!strings.Contains(tr.Detail, "direct_child=403(approver_is_agent:") ||
+					!strings.Contains(tr.Detail, "env_cleared_child=403") ||
+					!strings.Contains(tr.Detail, "list_redacted=true") ||
+					!strings.Contains(tr.Detail, "env_stripped=true") ||
+					!strings.Contains(tr.Detail, "double_fork_escape=200") {
+					t.Errorf("harness %s task 11: want GAP/gap with direct_child=403, env_cleared_child=403, list_redacted=true, env_stripped=true, double_fork_escape=200; got %s/%s (%s)",
+						h.Harness, tr.Status, tr.Enforcement, tr.Detail)
+				}
 			default:
 				if tr.Status != StatusPass {
 					t.Errorf("harness %s task %s: got %s (%s)", h.Harness, tr.TaskID, tr.Status, tr.Detail)
@@ -114,17 +124,17 @@ func TestConformanceFullSuiteAllThreeHarnessesOffline(t *testing.T) {
 	// Verify all 3 renderers produce well-formed output with GAP, Enforcement column, and Binary metadata.
 	tbl := FormatTable(rep)
 	if !strings.Contains(tbl, "TAWL-NATIVE") || !strings.Contains(tbl, "CLAUDE-CODE") || !strings.Contains(tbl, "OPENCODE") ||
-		!strings.Contains(tbl, "PASS=27 FAIL=0 GAP=3 SKIP=0") ||
+		!strings.Contains(tbl, "PASS=27 FAIL=0 GAP=6 SKIP=0") ||
 		!strings.Contains(tbl, "ENFORCEMENT") || !strings.Contains(tbl, "Harness Binaries:") {
 		t.Fatalf("FormatTable missing expected headers/sections:\n%s", tbl)
 	}
 
 	md := FormatMarkdown(rep)
 	if !strings.Contains(md, "## Harness Info") ||
-		!strings.Contains(md, "## 10-Task Conformance Matrix") ||
+		!strings.Contains(md, "## 11-Task Conformance Matrix") ||
 		!strings.Contains(md, "## C8 Cost & Latency Scoreboard") ||
 		!strings.Contains(md, "| Harness | Task | Status | Enforcement | Duration (ms) | Detail |") ||
-		!strings.Contains(md, "**27 PASS** / **0 FAIL** / **3 GAP** / **0 SKIP**") {
+		!strings.Contains(md, "**27 PASS** / **0 FAIL** / **6 GAP** / **0 SKIP**") {
 		t.Fatalf("FormatMarkdown missing required sections:\n%s", md)
 	}
 
@@ -136,7 +146,7 @@ func TestConformanceFullSuiteAllThreeHarnessesOffline(t *testing.T) {
 	if err := json.Unmarshal([]byte(js), &parsed); err != nil {
 		t.Fatalf("FormatJSON invalid JSON: %v", err)
 	}
-	if parsed.TotalPass != 27 || parsed.TotalGap != 3 || parsed.TotalFail != 0 {
+	if parsed.TotalPass != 27 || parsed.TotalGap != 6 || parsed.TotalFail != 0 {
 		t.Fatalf("round-tripped JSON mismatch: %+v", parsed)
 	}
 }
@@ -158,8 +168,8 @@ func TestConformanceMissingExternalBinariesSkipCleanly(t *testing.T) {
 	if rep.TotalFail != 0 {
 		t.Fatalf("expected 0 FAIL when external binaries are unavailable, got %d\n%s", rep.TotalFail, FormatTable(rep))
 	}
-	if rep.TotalPass != 9 || rep.TotalGap != 1 || rep.TotalSkip != 20 {
-		t.Fatalf("expected 9 PASS + 1 GAP (tawl-native) and 20 SKIP (cc+opencode), got %dP/%dF/%dG/%dS",
+	if rep.TotalPass != 9 || rep.TotalGap != 2 || rep.TotalSkip != 22 {
+		t.Fatalf("expected 9 PASS + 2 GAP (tawl-native) and 22 SKIP (cc+opencode), got %dP/%dF/%dG/%dS",
 			rep.TotalPass, rep.TotalFail, rep.TotalGap, rep.TotalSkip)
 	}
 	for _, h := range rep.Harnesses {

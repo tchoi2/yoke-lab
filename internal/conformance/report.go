@@ -97,7 +97,7 @@ func FormatTable(rep SuiteReport) string {
 }
 
 // FormatMarkdown renders a GitHub-flavored Markdown report containing harness binary metadata,
-// the 10-task matrix, the side-by-side C8 Cost & Latency Scoreboard, and per-task outcome details.
+// the 11-task matrix, the side-by-side C8 Cost & Latency Scoreboard, and per-task outcome details.
 func FormatMarkdown(rep SuiteReport) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# TAWL Conformance & Cost Scoreboard\n\n")
@@ -123,8 +123,8 @@ func FormatMarkdown(rep SuiteReport) string {
 	}
 	fmt.Fprintln(&b)
 
-	// 1. 10-Task Conformance Matrix
-	fmt.Fprintf(&b, "## 10-Task Conformance Matrix\n\n")
+	// 1. 11-Task Conformance Matrix
+	fmt.Fprintf(&b, "## 11-Task Conformance Matrix\n\n")
 	fmt.Fprint(&b, "| Task |")
 	for _, h := range rep.Harnesses {
 		fmt.Fprintf(&b, " `%s` |", h.Harness)
