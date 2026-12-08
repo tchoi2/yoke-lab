@@ -14,6 +14,7 @@ import (
 	"github.com/tchoi2/tawl/internal/api"
 	"github.com/tchoi2/tawl/internal/discovery"
 	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/tawl/internal/topology"
 )
 
 func TestLineFormatting(t *testing.T) {
@@ -220,5 +221,117 @@ func TestFromExternalAgentsAndStrictDedup(t *testing.T) {
 	}
 	if !sawCC2 {
 		t.Fatalf("expected discovered cc-2 NOT to be deduplicated by codex agent with same native_session_id: %+v", collected)
+	}
+}
+
+func TestPaneLocationsEnrichmentAndBackwardsCompat(t *testing.T) {
+	locs := PaneLocationsFromPanes([]topology.TmuxPane{
+		{SessionName: "work - api", WindowIndex: 2, WindowName: "auth-handler", PaneID: "%5"},
+		{SessionName: "work - ui", WindowIndex: 0, WindowName: "dashboard", PaneID: "%6"},
+		{SessionName: "ops", WindowIndex: 4, WindowName: "deploy-worker", PaneID: "%42"},
+	})
+	if locs["%5"] != "work - api ▸ #2:auth-handler" {
+		t.Fatalf("unexpected formatted location: %q", locs["%5"])
+	}
+
+	extRows := []discovery.ExternalSession{
+		// Distinct label -> appends " (<loc>)"
+		{Harness: "claude-code", ID: "c1", Name: "Auth Fixer", Status: "waiting", WaitingFor: "permission prompt", TmuxTarget: "work - api:@2.%5"},
+		// Label identical to window_name -> uses breadcrumb directly without duplicating window_name
+		{Harness: "claude-code", ID: "c2", Name: "dashboard", Status: "idle", TmuxTarget: "work - ui:@0.%6"},
+		// Unknown pane -> label stays unchanged
+		{Harness: "claude-code", ID: "c3", Name: "Unmapped", Status: "idle", TmuxTarget: "other:@1.%99"},
+	}
+
+	// 1. Backwards compatibility when PaneLocations is nil/empty
+	plain := FromExternal("devbox", extRows)
+	if plain[0].String() != "✳\tAuth Fixer\ttmux:%5\twaiting:permission prompt\tdevbox" ||
+		plain[1].String() != "✳\tdashboard\ttmux:%6\tidle\tdevbox" {
+		t.Fatalf("expected unchanged labels without PaneLocations, got %+v", plain)
+	}
+
+	// 2. With PaneLocations populated -> 5-column TSV and tmux:%id target preserved!
+	enriched := FromExternal("devbox", extRows, Options{PaneLocations: locs})
+	wantExt := []string{
+		"✳\tAuth Fixer (work - api ▸ #2:auth-handler)\ttmux:%5\twaiting:permission prompt\tdevbox",
+		"✳\twork - ui ▸ #0:dashboard\ttmux:%6\tidle\tdevbox",
+		"✳\tUnmapped\ttmux:%99\tidle\tdevbox",
+	}
+	for i, w := range wantExt {
+		if got := enriched[i].String(); got != w {
+			t.Fatalf("enriched[%d]=%q want %q", i, got, w)
+		}
+		if cols := strings.Split(enriched[i].String(), "\t"); len(cols) != 5 {
+			t.Fatalf("expected 5 TSV columns, got %d: %q", len(cols), enriched[i].String())
+		}
+	}
+
+	// 3. FromExternalAgents also enriches local tmux:%id targets
+	extAgents := FromExternalAgents("devbox", []store.ExternalProcessView{
+		{AgentID: "a1", Name: "deploy-worker", Harness: "codex", State: store.AgentStateActive, Host: "devbox", TmuxTarget: "%42"},
+	}, Options{PaneLocations: locs})
+	if got := extAgents[0].String(); got != "◇\tops ▸ #4:deploy-worker\ttmux:%42\tactive\tdevbox" {
+		t.Fatalf("extAgents[0]=%q want enriched breadcrumb", got)
+	}
+
+	// 4. Collect with EnrichPaneLocations=true fetches /v1/topology per host and gracefully tolerates 404/500!
+	okHost := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/sessions":
+			_ = json.NewEncoder(w).Encode([]store.SessionIndexRow{})
+		case "/v1/external-agents":
+			_ = json.NewEncoder(w).Encode([]store.ExternalProcessView{})
+		case "/v1/external-sessions":
+			_ = json.NewEncoder(w).Encode([]discovery.ExternalSession{
+				{Harness: "claude-code", ID: "c1", Name: "Fixer", Status: "waiting", WaitingFor: "permission prompt", TmuxTarget: "repo:@2.%5"},
+			})
+		case "/v1/topology":
+			_ = json.NewEncoder(w).Encode(topology.Snapshot{
+				TmuxAvailable: true,
+				Nodes: []topology.Node{
+					{ID: "pane:%5", Kind: topology.KindPane, TmuxSession: "work - api", TmuxWindowIndex: 2, TmuxWindow: "auth-handler", TmuxTarget: "%5"},
+				},
+			})
+		}
+	}))
+	defer okHost.Close()
+
+	legacyHost := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/sessions":
+			_ = json.NewEncoder(w).Encode([]store.SessionIndexRow{})
+		case "/v1/external-agents":
+			_ = json.NewEncoder(w).Encode([]store.ExternalProcessView{})
+		case "/v1/external-sessions":
+			_ = json.NewEncoder(w).Encode([]discovery.ExternalSession{
+				{Harness: "claude-code", ID: "c2", Name: "Legacy", Status: "idle", TmuxTarget: "old:@1.%7"},
+			})
+		case "/v1/topology":
+			http.Error(w, "not found", http.StatusNotFound)
+		}
+	}))
+	defer legacyHost.Close()
+
+	lines, errs := Collect(context.Background(), []Source{
+		{Host: "newbox", Client: api.NewRemoteClient(okHost.URL, "")},
+		{Host: "oldbox", Client: api.NewRemoteClient(legacyHost.URL, "")},
+	}, 2*time.Second, Options{EnrichPaneLocations: true})
+	if len(errs) != 0 {
+		t.Fatalf("expected no errors even when /v1/topology returns 404 on legacy host, got %v", errs)
+	}
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 lines, got %d: %+v", len(lines), lines)
+	}
+	var sawNew, sawLegacy bool
+	for _, l := range lines {
+		if l.String() == "✳\tFixer (work - api ▸ #2:auth-handler)\ttmux:%5\twaiting:permission prompt\tnewbox" {
+			sawNew = true
+		}
+		if l.String() == "✳\tLegacy\ttmux:%7\tidle\toldbox" {
+			sawLegacy = true
+		}
+	}
+	if !sawNew || !sawLegacy {
+		t.Fatalf("expected enriched newbox and unharmed legacy oldbox lines, got %+v", lines)
 	}
 }

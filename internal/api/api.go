@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -29,6 +30,7 @@ import (
 	"github.com/tchoi2/tawl/internal/spec"
 	"github.com/tchoi2/tawl/internal/store"
 	"github.com/tchoi2/tawl/internal/templates"
+	"github.com/tchoi2/tawl/internal/topology"
 )
 
 type Server struct {
@@ -37,6 +39,13 @@ type Server struct {
 	sockPath string
 	httpSrv  *http.Server
 	listener net.Listener
+
+	topoMu        sync.Mutex
+	topoCollector topology.TmuxCollector
+	topoDiscover  func() ([]discovery.ExternalSession, error)
+	topoCacheTTL  time.Duration
+	topoCachedAt  time.Time
+	topoCachedIn  *topology.BuildInput
 }
 
 func NewServer(mgr *sessionmanager.Manager, sockPath string) *Server {
@@ -59,6 +68,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/sessions", s.handleListSessions)
 	mux.HandleFunc("GET /v1/external-sessions", s.handleListExternalSessions)
 	mux.HandleFunc("GET /v1/external-agents", s.handleListExternalAgents)
+	mux.HandleFunc("GET /v1/topology", s.handleGetTopology)
 	mux.HandleFunc("POST /v1/sessions", s.handleCreateSession)
 	mux.HandleFunc("GET /v1/sessions/{id}", s.handleInspectSession)
 	mux.HandleFunc("PATCH /v1/sessions/{id}", s.handlePatchSessionMeta)

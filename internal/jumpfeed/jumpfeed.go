@@ -3,6 +3,7 @@ package jumpfeed
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -13,6 +14,7 @@ import (
 	"github.com/tchoi2/tawl/internal/api"
 	"github.com/tchoi2/tawl/internal/discovery"
 	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/tawl/internal/topology"
 )
 
 const (
@@ -80,9 +82,12 @@ func tmuxJumpTarget(raw string) string {
 	return "tmux:" + raw
 }
 
-// Options tunes external session filtering in FromExternal and Collect.
+// Options tunes external session filtering and tmux pane location enrichment
+// in FromExternal, FromExternalAgents, and Collect.
 type Options struct {
-	IncludeHeadless bool
+	IncludeHeadless     bool
+	PaneLocations       map[string]string
+	EnrichPaneLocations bool
 }
 
 func resolveOptions(opts []Options) Options {
@@ -91,8 +96,100 @@ func resolveOptions(opts []Options) Options {
 		if opt.IncludeHeadless {
 			o.IncludeHeadless = true
 		}
+		if opt.EnrichPaneLocations {
+			o.EnrichPaneLocations = true
+		}
+		if len(opt.PaneLocations) > 0 {
+			o.PaneLocations = opt.PaneLocations
+		}
 	}
 	return o
+}
+
+// FormatPaneLocation builds a compact tmux breadcrumb like "<session> ▸ #<idx>:<window_name>".
+func FormatPaneLocation(session string, windowIndex int, windowName string) string {
+	sess := strings.TrimSpace(session)
+	win := strings.TrimSpace(windowName)
+	if sess == "" && win == "" {
+		return ""
+	}
+	if win == "" {
+		return fmt.Sprintf("%s ▸ #%d", sess, windowIndex)
+	}
+	if sess == "" {
+		return fmt.Sprintf("#%d:%s", windowIndex, win)
+	}
+	return fmt.Sprintf("%s ▸ #%d:%s", sess, windowIndex, win)
+}
+
+// PaneLocationsFromPanes maps canonical pane IDs ("%42") to breadcrumbs.
+func PaneLocationsFromPanes(panes []topology.TmuxPane) map[string]string {
+	if len(panes) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(panes))
+	for _, p := range panes {
+		pid := topology.ExtractPaneID(p.PaneID)
+		if pid == "" {
+			continue
+		}
+		if loc := FormatPaneLocation(p.SessionName, p.WindowIndex, p.WindowName); loc != "" {
+			out[pid] = loc
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// PaneLocationsFromSnapshot extracts pane ID -> breadcrumb mappings from a topology Snapshot.
+func PaneLocationsFromSnapshot(snap topology.Snapshot) map[string]string {
+	if !snap.TmuxAvailable || len(snap.Nodes) == 0 {
+		return nil
+	}
+	out := make(map[string]string)
+	for _, n := range snap.Nodes {
+		if n.Kind != topology.KindPane || n.TmuxTarget == "" {
+			continue
+		}
+		pid := topology.ExtractPaneID(n.TmuxTarget)
+		if pid == "" {
+			continue
+		}
+		if loc := FormatPaneLocation(n.TmuxSession, n.TmuxWindowIndex, n.TmuxWindow); loc != "" {
+			out[pid] = loc
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func enrichLabelWithPaneLocation(label, target string, locs map[string]string) string {
+	if len(locs) == 0 {
+		return label
+	}
+	paneID, ok := strings.CutPrefix(target, "tmux:")
+	if !ok || !strings.HasPrefix(paneID, "%") {
+		return label
+	}
+	loc := strings.TrimSpace(locs[paneID])
+	if loc == "" {
+		return label
+	}
+	lbl := strings.TrimSpace(label)
+	if lbl == "" || strings.EqualFold(lbl, loc) {
+		return loc
+	}
+	if idx := strings.LastIndex(loc, ":"); idx >= 0 {
+		winName := strings.TrimSpace(loc[idx+1:])
+		if winName != "" && strings.EqualFold(lbl, winName) {
+			return loc
+		}
+	}
+	return lbl + " (" + loc + ")"
 }
 
 func externalStatus(e discovery.ExternalSession) string {
@@ -126,6 +223,7 @@ func FromExternal(host string, rows []discovery.ExternalSession, opts ...Options
 		if !e.Headless && e.TmuxTarget != "" {
 			target = tmuxJumpTarget(e.TmuxTarget)
 		}
+		label = enrichLabelWithPaneLocation(label, target, cfg.PaneLocations)
 		out = append(out, Line{
 			Badge:     BadgeClaudeCode,
 			Label:     label,
@@ -157,7 +255,8 @@ func isLocalExternalHost(procHost, sourceHost string) bool {
 
 // FromExternalAgents converts active externally-registered agents into jumpfeed lines.
 // Local processes with a tmux_target emit tmux:<target>; remote or non-tmux processes emit <harness>:<host>:<id>.
-func FromExternalAgents(host string, rows []store.ExternalProcessView) []Line {
+func FromExternalAgents(host string, rows []store.ExternalProcessView, opts ...Options) []Line {
+	cfg := resolveOptions(opts)
 	out := make([]Line, 0, len(rows))
 	for _, v := range rows {
 		if v.State == store.AgentStateRetired {
@@ -187,6 +286,7 @@ func FromExternalAgents(host string, rows []store.ExternalProcessView) []Line {
 			rawTmux := strings.TrimPrefix(strings.TrimSpace(v.TmuxTarget), "tmux:")
 			target = tmuxJumpTarget(rawTmux)
 		}
+		label = enrichLabelWithPaneLocation(label, target, cfg.PaneLocations)
 		status := string(v.State)
 		if status == "" {
 			status = string(store.AgentStateActive)
@@ -247,8 +347,9 @@ func DedupeExternalSessions(discovered []discovery.ExternalSession, registered [
 }
 
 type Source struct {
-	Host   string
-	Client *api.Client
+	Host          string
+	Client        *api.Client
+	PaneLocations map[string]string
 }
 
 func Collect(ctx context.Context, sources []Source, timeout time.Duration, opts ...Options) ([]Line, map[string]error) {
@@ -272,15 +373,23 @@ func Collect(ctx context.Context, sources []Source, timeout time.Duration, opts 
 				mu.Unlock()
 				return
 			}
+			srcOpts := cfg
+			if len(src.PaneLocations) > 0 {
+				srcOpts.PaneLocations = src.PaneLocations
+			} else if cfg.EnrichPaneLocations && len(srcOpts.PaneLocations) == 0 {
+				if snap, terr := src.Client.GetTopology(cctx, false, false, false); terr == nil {
+					srcOpts.PaneLocations = PaneLocationsFromSnapshot(snap)
+				}
+			}
 			got := FromTawl(src.Host, rows)
 			var regExt []store.ExternalProcessView
 			if extAgents, err := src.Client.ListActiveExternalProcesses(cctx); err == nil {
 				regExt = extAgents
-				got = append(got, FromExternalAgents(src.Host, extAgents)...)
+				got = append(got, FromExternalAgents(src.Host, extAgents, srcOpts)...)
 			}
 			if ext, err := src.Client.ListExternalSessions(cctx); err == nil {
 				deduped := DedupeExternalSessions(ext, regExt)
-				got = append(got, FromExternal(src.Host, deduped, cfg)...)
+				got = append(got, FromExternal(src.Host, deduped, srcOpts)...)
 			} else {
 				mu.Lock()
 				errs[src.Host] = err

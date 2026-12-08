@@ -34,6 +34,7 @@ import (
 	"github.com/tchoi2/tawl/internal/store"
 	"github.com/tchoi2/tawl/internal/templates"
 	"github.com/tchoi2/tawl/internal/tools"
+	"github.com/tchoi2/tawl/internal/topology"
 	"github.com/tchoi2/tawl/internal/tui"
 	"github.com/tchoi2/tawl/internal/web"
 )
@@ -791,7 +792,13 @@ func cmdSessions(args []string) error {
 		}
 		if outFmt == "jump" {
 			host := hostLabel(cfg.Server)
-			srcs := []jumpfeed.Source{{Host: host, Client: cli}}
+			localSrc := jumpfeed.Source{Host: host, Client: cli}
+			if cfg.Server == "" {
+				if panes, perr := (topology.ExecTmuxCollector{}).ListPanes(ctx); perr == nil {
+					localSrc.PaneLocations = jumpfeed.PaneLocationsFromPanes(panes)
+				}
+			}
+			srcs := []jumpfeed.Source{localSrc}
 			if *allHosts {
 				for _, rs := range cfg.RemoteServers {
 					name := rs.Name
@@ -801,7 +808,10 @@ func cmdSessions(args []string) error {
 					srcs = append(srcs, jumpfeed.Source{Host: name, Client: api.NewRemoteClient(rs.URL, rs.Token())})
 				}
 			}
-			lines, errs := jumpfeed.Collect(ctx, srcs, 3*time.Second, jumpfeed.Options{IncludeHeadless: *includeHeadless})
+			lines, errs := jumpfeed.Collect(ctx, srcs, 3*time.Second, jumpfeed.Options{
+				IncludeHeadless:     *includeHeadless,
+				EnrichPaneLocations: true,
+			})
 			for _, l := range lines {
 				fmt.Println(l.String())
 			}
