@@ -90,7 +90,6 @@ func runApprovalsWithClient(ctx context.Context, cli *api.Client, args []string,
 		fs.SetOutput(io.Discard)
 		decision := fs.String("decision", "", "Approval decision (allow|deny|reply)")
 		text := fs.String("text", "", "Optional reply text or denial reason")
-		approver := fs.String("approver", "", "Approver identity")
 		asJSON := fs.Bool("json", false, "Output JSON")
 		nonce, err := parsePositionalAndFlags(fs, args[1:])
 		if err != nil {
@@ -99,12 +98,11 @@ func runApprovalsWithClient(ctx context.Context, cli *api.Client, args []string,
 		nonce = strings.TrimSpace(nonce)
 		dec := strings.ToLower(strings.TrimSpace(*decision))
 		if nonce == "" || (dec != "allow" && dec != "deny" && dec != "reply") {
-			return fmt.Errorf("usage: tawl approvals resolve <nonce> --decision allow|deny|reply [--text \"...\"] [--approver \"...\"] [--json]")
+			return fmt.Errorf("usage: tawl approvals resolve <nonce> --decision allow|deny|reply [--text \"...\"] [--json]")
 		}
 		app, err := cli.ResolveApproval(ctx, nonce, api.ResolveApprovalRequest{
-			Decision:   dec,
-			ApproverID: strings.TrimSpace(*approver),
-			Text:       *text,
+			Decision: dec,
+			Text:     *text,
 		})
 		if err != nil {
 			return err

@@ -414,8 +414,8 @@ func TestC5ControlVerbsAndSingleApprovalRoute(t *testing.T) {
 	if err != nil || len(openApps) != 1 || openApps[0].Nonce != app.Nonce {
 		t.Fatalf("ListApprovals: got=%+v err=%v", openApps, err)
 	}
-	resolved, err := cli.ResolveApproval(ctx, app.Nonce, ResolveApprovalRequest{Decision: "allow", ApproverID: "alice", Text: "ok"})
-	if err != nil || resolved.Decision != "allow" || resolved.ApproverID != "alice" {
+	resolved, err := cli.ResolveApproval(ctx, app.Nonce, ResolveApprovalRequest{Decision: "allow", Text: "ok"})
+	if err != nil || resolved.Decision != "allow" || !strings.HasPrefix(resolved.ApproverID, "tcp:bearer:remote=") || resolved.ApproverTransport != "tcp" || resolved.ApproverSurface != "cli" {
 		t.Fatalf("ResolveApproval: got=%+v err=%v", resolved, err)
 	}
 	// Replay MUST return 409 Conflict!

@@ -78,6 +78,8 @@ type Store interface {
 	ListApprovals(agentID string, openOnly bool, limit int) ([]Approval, error)
 	GetApproval(nonce string) (Approval, error)
 	ResolveApproval(nonce, decision, approverID string, now time.Time) (Approval, error)
+	ResolveApprovalWithMeta(nonce, decision string, meta ApprovalResolutionMeta, now time.Time) (Approval, error)
+	ListActiveProcessPIDs(localHost string) (map[int]string, error)
 	CancelTask(taskID string, now time.Time) (Task, error)
 	GetAgentParentID(agentID string) (string, error)
 	GetAgentWorkDir(agentID string) (string, error)

@@ -907,3 +907,73 @@ func TestApprovalsFencedBlockedSingleUseAndCancelTask(t *testing.T) {
 		t.Fatalf("CancelTask(completed) err=%v, want ErrConflict", err)
 	}
 }
+
+func TestResolveApprovalWithMetaAndListActiveProcessPIDs(t *testing.T) {
+	ds := openTestDaemonStore(t)
+	t0 := time.Date(2026, 12, 8, 15, 0, 0, 0, time.UTC)
+	fence := seedLeaderAndAgent(t, ds, "agt-meta", t0)
+
+	app, err := ds.RecordAgentBlocked(fence, RecordBlockedReq{
+		AgentID: "agt-meta", AdapterRequestID: "req-meta", Kind: "approval", Summary: "audit check", MintApproval: true,
+	}, t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if app.ApproverUID != -1 {
+		t.Fatalf("unresolved approval ApproverUID=%d, want -1", app.ApproverUID)
+	}
+
+	resolved, err := ds.ResolveApprovalWithMeta(app.Nonce, "allow", ApprovalResolutionMeta{
+		ApproverID: "unix:uid=0:pid=4242:surface=cli",
+		Transport:  "unix",
+		PeerUID:    0,
+		PeerPID:    4242,
+		Surface:    "cli",
+	}, t0.Add(time.Second))
+	if err != nil {
+		t.Fatalf("ResolveApprovalWithMeta: %v", err)
+	}
+	got, err := ds.GetApproval(app.Nonce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ApproverID != resolved.ApproverID || got.ApproverTransport != "unix" ||
+		got.ApproverUID != 0 || got.ApproverPID != 4242 || got.ApproverSurface != "cli" {
+		t.Fatalf("unexpected persisted provenance: %+v", got)
+	}
+
+	// Register external agents on local & remote hosts and verify ListActiveProcessPIDs filtering.
+	if _, err := ds.RegisterExternalAgent(RegisterExternalAgentReq{
+		Name: "ext-local", Harness: "claude-code", NativeSessionID: "ns-local", Host: "host-a", PID: 5555, Cwd: "/tmp",
+	}, t0); err != nil {
+		t.Fatal(err)
+	}
+	retDet, err := ds.RegisterExternalAgent(RegisterExternalAgentReq{
+		Name: "ext-retired", Harness: "claude-code", NativeSessionID: "ns-ret", Host: "host-a", PID: 6666, Cwd: "/tmp",
+	}, t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ds.RetireAgent(retDet.Agent.ID, RetireRejectIfActive, t0.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ds.RegisterExternalAgent(RegisterExternalAgentReq{
+		Name: "ext-remote", Harness: "claude-code", NativeSessionID: "ns-rem", Host: "host-b", PID: 7777, Cwd: "/tmp",
+	}, t0); err != nil {
+		t.Fatal(err)
+	}
+
+	pids, err := ds.ListActiveProcessPIDs("host-a")
+	if err != nil {
+		t.Fatalf("ListActiveProcessPIDs: %v", err)
+	}
+	if _, ok := pids[5555]; !ok {
+		t.Fatalf("expected active local PID 5555 in %v", pids)
+	}
+	if _, ok := pids[6666]; ok {
+		t.Fatalf("retired agent PID 6666 must not appear in %v", pids)
+	}
+	if _, ok := pids[7777]; ok {
+		t.Fatalf("remote host PID 7777 must not appear for host-a in %v", pids)
+	}
+}

@@ -60,19 +60,32 @@ type OutboxItem struct {
 
 // Approval represents a single-use Zone 1 approval/input nonce bound to (agent_id, adapter_request_id, fence_token).
 type Approval struct {
-	Nonce            string `json:"nonce"`
-	AgentID          string `json:"agent_id"`
-	SessionID        string `json:"session_id,omitempty"`
-	TurnSeq          int    `json:"turn_seq,omitempty"`
-	FenceToken       int64  `json:"fence_token,omitempty"`
-	AdapterRequestID string `json:"adapter_request_id"`
-	Kind             string `json:"kind"` // approval | input
-	Summary          string `json:"summary,omitempty"`
-	ExpiresAt        string `json:"expires_at"`
-	ResolvedAt       string `json:"resolved_at,omitempty"`
-	Decision         string `json:"decision,omitempty"`
-	ApproverID       string `json:"approver_id,omitempty"`
-	CreatedAt        string `json:"created_at"`
+	Nonce             string `json:"nonce"`
+	AgentID           string `json:"agent_id"`
+	SessionID         string `json:"session_id,omitempty"`
+	TurnSeq           int    `json:"turn_seq,omitempty"`
+	FenceToken        int64  `json:"fence_token,omitempty"`
+	AdapterRequestID  string `json:"adapter_request_id"`
+	Kind              string `json:"kind"` // approval | input
+	Summary           string `json:"summary,omitempty"`
+	ExpiresAt         string `json:"expires_at"`
+	ResolvedAt        string `json:"resolved_at,omitempty"`
+	Decision          string `json:"decision,omitempty"`
+	ApproverID        string `json:"approver_id,omitempty"`
+	ApproverTransport string `json:"approver_transport,omitempty"`
+	ApproverUID       int    `json:"approver_uid"`
+	ApproverPID       int    `json:"approver_pid,omitempty"`
+	ApproverSurface   string `json:"approver_surface,omitempty"`
+	CreatedAt         string `json:"created_at"`
+}
+
+// ApprovalResolutionMeta records server-derived provenance for an approval resolution.
+type ApprovalResolutionMeta struct {
+	ApproverID string
+	Transport  string // unix | tcp
+	PeerUID    int    // SO_PEERCRED UID on unix (-1 on tcp/unknown)
+	PeerPID    int    // SO_PEERCRED PID on unix (0 on tcp/unknown)
+	Surface    string // cli | web | tui
 }
 
 // HardMaxSpawnDepth is the non-overridable Zone 1 maximum agent spawn nesting depth.
@@ -182,6 +195,10 @@ CREATE TABLE IF NOT EXISTS approvals (
     resolved_at        TEXT NOT NULL DEFAULT '',
     decision           TEXT NOT NULL DEFAULT '',
     approver_id        TEXT NOT NULL DEFAULT '',
+    approver_transport TEXT NOT NULL DEFAULT '',
+    approver_uid       INTEGER NOT NULL DEFAULT -1,
+    approver_pid       INTEGER NOT NULL DEFAULT 0,
+    approver_surface   TEXT NOT NULL DEFAULT '',
     created_at         TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_approvals_agent_open ON approvals(agent_id, resolved_at);
@@ -245,6 +262,10 @@ func migrateOrchestratorSchema(db *sql.DB) error {
 	}
 	postAlterStmts := []string{
 		`ALTER TABLE approvals ADD COLUMN fence_token INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE approvals ADD COLUMN approver_transport TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE approvals ADD COLUMN approver_uid INTEGER NOT NULL DEFAULT -1`,
+		`ALTER TABLE approvals ADD COLUMN approver_pid INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE approvals ADD COLUMN approver_surface TEXT NOT NULL DEFAULT ''`,
 	}
 	for _, stmt := range postAlterStmts {
 		if _, err := db.Exec(stmt); err != nil {
@@ -1721,13 +1742,14 @@ func (d *DaemonStore) SpawnManagedAgent(fence LeaderFence, req SpawnManagedAgent
 	return d.GetAgentDetail(a.ID)
 }
 
-const approvalSelectCols = `nonce, agent_id, session_id, turn_seq, fence_token, adapter_request_id, kind, summary, expires_at, resolved_at, decision, approver_id, created_at`
+const approvalSelectCols = `nonce, agent_id, session_id, turn_seq, fence_token, adapter_request_id, kind, summary, expires_at, resolved_at, decision, approver_id, approver_transport, approver_uid, approver_pid, approver_surface, created_at`
 
 func scanApproval(scanner interface{ Scan(...any) error }) (Approval, error) {
 	var a Approval
 	err := scanner.Scan(
 		&a.Nonce, &a.AgentID, &a.SessionID, &a.TurnSeq, &a.FenceToken, &a.AdapterRequestID,
-		&a.Kind, &a.Summary, &a.ExpiresAt, &a.ResolvedAt, &a.Decision, &a.ApproverID, &a.CreatedAt,
+		&a.Kind, &a.Summary, &a.ExpiresAt, &a.ResolvedAt, &a.Decision, &a.ApproverID,
+		&a.ApproverTransport, &a.ApproverUID, &a.ApproverPID, &a.ApproverSurface, &a.CreatedAt,
 	)
 	return a, err
 }
@@ -1811,13 +1833,15 @@ func (d *DaemonStore) RecordAgentBlocked(fence LeaderFence, req RecordBlockedReq
 			Kind:             appKind,
 			Summary:          strings.TrimSpace(req.Summary),
 			ExpiresAt:        expiresAt,
+			ApproverUID:      -1,
 			CreatedAt:        nowStr,
 		}
 		if _, err := tx.Exec(`
 			INSERT INTO approvals (
 				nonce, agent_id, session_id, turn_seq, fence_token, adapter_request_id,
-				kind, summary, expires_at, resolved_at, decision, approver_id, created_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', ?)`,
+				kind, summary, expires_at, resolved_at, decision, approver_id,
+				approver_transport, approver_uid, approver_pid, approver_surface, created_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', '', -1, 0, '', ?)`,
 			minted.Nonce, minted.AgentID, minted.SessionID, minted.TurnSeq, minted.FenceToken,
 			minted.AdapterRequestID, minted.Kind, minted.Summary, minted.ExpiresAt, minted.CreatedAt,
 		); err != nil {
@@ -1910,6 +1934,15 @@ func (d *DaemonStore) GetApproval(nonce string) (Approval, error) {
 // ResolveApproval atomically consumes a single-use approval nonce once, cancels its blocked_timeout
 // timer, and clears agents.blocked if no other open approvals remain for that agent.
 func (d *DaemonStore) ResolveApproval(nonce, decision, approverID string, now time.Time) (Approval, error) {
+	return d.ResolveApprovalWithMeta(nonce, decision, ApprovalResolutionMeta{
+		ApproverID: approverID,
+		PeerUID:    -1,
+	}, now)
+}
+
+// ResolveApprovalWithMeta atomically consumes a single-use approval nonce once with full
+// server-derived approver provenance persisted on the approvals row.
+func (d *DaemonStore) ResolveApprovalWithMeta(nonce, decision string, meta ApprovalResolutionMeta, now time.Time) (Approval, error) {
 	n := strings.TrimSpace(nonce)
 	if n == "" {
 		return Approval{}, ErrApprovalNotFound
@@ -1924,7 +1957,14 @@ func (d *DaemonStore) ResolveApproval(nonce, decision, approverID string, now ti
 		now = time.Now().UTC()
 	}
 	nowStr := formatLeaseTime(now)
-	approver := strings.TrimSpace(approverID)
+	approver := strings.TrimSpace(meta.ApproverID)
+	transport := strings.TrimSpace(meta.Transport)
+	surface := strings.TrimSpace(meta.Surface)
+	peerUID := meta.PeerUID
+	peerPID := meta.PeerPID
+	if peerPID < 0 {
+		peerPID = 0
+	}
 
 	tx, err := d.db.Begin()
 	if err != nil {
@@ -1959,9 +1999,10 @@ func (d *DaemonStore) ResolveApproval(nonce, decision, approverID string, now ti
 
 	res, err := tx.Exec(`
 		UPDATE approvals
-		SET resolved_at = ?, decision = ?, approver_id = ?
+		SET resolved_at = ?, decision = ?, approver_id = ?,
+		    approver_transport = ?, approver_uid = ?, approver_pid = ?, approver_surface = ?
 		WHERE nonce = ? AND resolved_at = ''`,
-		nowStr, dec, approver, n,
+		nowStr, dec, approver, transport, peerUID, peerPID, surface, n,
 	)
 	if err != nil {
 		return Approval{}, err
@@ -1975,6 +2016,10 @@ func (d *DaemonStore) ResolveApproval(nonce, decision, approverID string, now ti
 	app.ResolvedAt = nowStr
 	app.Decision = dec
 	app.ApproverID = approver
+	app.ApproverTransport = transport
+	app.ApproverUID = peerUID
+	app.ApproverPID = peerPID
+	app.ApproverSurface = surface
 
 	if _, err := tx.Exec(`
 		UPDATE wake_timers
@@ -2009,6 +2054,36 @@ func (d *DaemonStore) ResolveApproval(nonce, decision, approverID string, now ti
 		return Approval{}, err
 	}
 	return app, nil
+}
+
+// ListActiveProcessPIDs returns active local OS PIDs registered in the processes table for
+// non-retired agents (both managed and external).
+func (d *DaemonStore) ListActiveProcessPIDs(localHost string) (map[int]string, error) {
+	host := strings.TrimSpace(localHost)
+	rows, err := d.db.Query(`
+		SELECT p.pid, p.agent_id
+		FROM processes p
+		JOIN agents a ON a.id = p.agent_id
+		WHERE a.state <> 'retired' AND p.ended_at = '' AND p.pid > 0
+		  AND (? = '' OR p.host = '' OR p.host = ?)`,
+		host, host,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[int]string)
+	for rows.Next() {
+		var pid int
+		var agentID string
+		if err := rows.Scan(&pid, &agentID); err != nil {
+			return nil, err
+		}
+		if pid > 0 {
+			out[pid] = agentID
+		}
+	}
+	return out, rows.Err()
 }
 
 // CancelTask marks a queued or running task canceled in one atomic transaction.

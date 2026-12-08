@@ -181,10 +181,13 @@ func (s *Server) hostAndAuthGuard(next http.Handler) http.Handler {
 
 		// Strictly require Authorization: Bearer <auth_token> for all /v1/approvals routes over TCP
 		// (both GET nonce listing and POST resolution), even from loopback or trusted CIDRs.
+		authedBearer := false
+		if bearer, hasBearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); hasBearer && bearer != "" && s.cfg.AuthToken != "" {
+			authedBearer = subtle.ConstantTimeCompare([]byte(bearer), []byte(s.cfg.AuthToken)) == 1
+		}
 		cleanPath := path.Clean(r.URL.Path)
 		if cleanPath == "/v1/approvals" || strings.HasPrefix(cleanPath, "/v1/approvals/") {
-			bearer, hasBearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-			if s.cfg.AuthToken == "" || !hasBearer || bearer == "" || subtle.ConstantTimeCompare([]byte(bearer), []byte(s.cfg.AuthToken)) != 1 {
+			if !authedBearer {
 				http.Error(w, "Unauthorized (/v1/approvals over TCP requires Authorization: Bearer)", http.StatusUnauthorized)
 				return
 			}
@@ -205,16 +208,21 @@ func (s *Server) hostAndAuthGuard(next http.Handler) http.Handler {
 				})
 			} else {
 				cookie, cerr := r.Cookie("tawl_auth")
-				bearer, hasBearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 				validCookie := cerr == nil && subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(s.cfg.AuthToken)) == 1
-				validBearer := hasBearer && bearer != "" && subtle.ConstantTimeCompare([]byte(bearer), []byte(s.cfg.AuthToken)) == 1
-				if !validCookie && !validBearer {
+				if !validCookie && !authedBearer {
 					http.Error(w, "Unauthorized (provide ?token=... or Authorization: Bearer)", http.StatusUnauthorized)
 					return
 				}
 			}
 		}
 
+		r = r.WithContext(api.WithPeerInfo(r.Context(), api.PeerInfo{
+			Transport:           "tcp",
+			UID:                 -1,
+			GID:                 -1,
+			RemoteAddr:          r.RemoteAddr,
+			AuthenticatedBearer: authedBearer,
+		}))
 		next.ServeHTTP(w, r)
 	})
 }

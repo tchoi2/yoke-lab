@@ -19,6 +19,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/tchoi2/tawl/internal/adapter"
+	"github.com/tchoi2/tawl/internal/agentproc"
 	"github.com/tchoi2/tawl/internal/config"
 	"github.com/tchoi2/tawl/internal/discovery"
 	"github.com/tchoi2/tawl/internal/engine"
@@ -111,6 +112,20 @@ func (s *Server) StartUnixSocket() error {
 	if err := os.Chmod(s.sockPath, 0o600); err != nil {
 		_ = ln.Close()
 		return err
+	}
+	s.httpSrv.ConnContext = func(ctx context.Context, c net.Conn) context.Context {
+		info := PeerInfo{
+			Transport: "unix",
+			UID:       -1,
+			GID:       -1,
+		}
+		if cred, ok := agentproc.ReadUnixPeerCred(c); ok && cred.Valid {
+			info.UID = int(cred.UID)
+			info.GID = int(cred.GID)
+			info.PID = cred.PID
+			info.HasPeerCred = true
+		}
+		return WithPeerInfo(ctx, info)
 	}
 	s.listener = ln
 	go func() {
@@ -644,10 +659,9 @@ type InterruptAgentRequest struct {
 }
 
 type ResolveApprovalRequest struct {
-	Decision   string `json:"decision"`
-	ApproverID string `json:"approver_id,omitempty"`
-	Text       string `json:"text,omitempty"`
-	ReplyText  string `json:"reply_text,omitempty"`
+	Decision  string `json:"decision"`
+	Text      string `json:"text,omitempty"`
+	ReplyText string `json:"reply_text,omitempty"`
 }
 
 type RetireAgentRequest struct {
@@ -873,10 +887,27 @@ func (s *Server) handleListApprovals(w http.ResponseWriter, r *http.Request) {
 	if list == nil {
 		list = []store.Approval{}
 	}
+	peer := peerInfoForRequest(r)
+	if _, _, isAgent := s.detectAgentCaller(r, peer); isAgent {
+		for i := range list {
+			list[i].Nonce = ""
+			list[i].AdapterRequestID = ""
+		}
+	}
 	writeJSON(w, http.StatusOK, list)
 }
 
 func (s *Server) handleResolveApproval(w http.ResponseWriter, r *http.Request) {
+	meta, peer := deriveApproverMeta(r)
+	if agentID, reason, isAgent := s.detectAgentCaller(r, peer); isAgent {
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error":    "approver_is_agent",
+			"code":     "approver_is_agent",
+			"agent_id": agentID,
+			"reason":   reason,
+		})
+		return
+	}
 	var req ResolveApprovalRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
@@ -890,17 +921,17 @@ func (s *Server) handleResolveApproval(w http.ResponseWriter, r *http.Request) {
 	var app store.Approval
 	var err error
 	if s.orch != nil {
-		app, err = s.orch.ResolveApproval(r.Context(), nonce, req.Decision, req.ApproverID, text)
+		app, err = s.orch.ResolveApprovalWithMeta(r.Context(), nonce, req.Decision, meta, text)
 	} else {
 		now := time.Now().UTC()
-		app, err = s.mgr.DaemonStore().ResolveApproval(nonce, req.Decision, req.ApproverID, now)
+		app, err = s.mgr.DaemonStore().ResolveApprovalWithMeta(nonce, req.Decision, meta, now)
 		if err == nil {
 			body := fmt.Sprintf("[APPROVAL RESOLVED: %s | decision=%s | nonce=%s]", app.Kind, app.Decision, app.Nonce)
 			if strings.TrimSpace(text) != "" {
 				body += " " + strings.TrimSpace(text)
 			}
 			_, _ = s.mgr.DaemonStore().EnqueueInboxAndScheduleWake(store.EnqueueInboxReq{
-				AgentID: app.AgentID, SenderID: req.ApproverID, Mode: "follow_up", Urgency: "immediate",
+				AgentID: app.AgentID, SenderID: app.ApproverID, Mode: "follow_up", Urgency: "immediate",
 				IdempotencyKey: "approval:" + app.Nonce, Body: body,
 			}, now)
 		}
@@ -1114,6 +1145,7 @@ type Client struct {
 	sockPath string
 	base     string // "http://tawl.sock" for unix, else remote base URL
 	token    string
+	surface  string
 	http     *http.Client
 }
 
@@ -1121,6 +1153,7 @@ func NewClient(sockPath string) *Client {
 	return &Client{
 		sockPath: sockPath,
 		base:     "http://tawl.sock",
+		surface:  "cli",
 		http: &http.Client{
 			Transport: &http.Transport{
 				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -1134,10 +1167,15 @@ func NewClient(sockPath string) *Client {
 
 func NewRemoteClient(baseURL, token string) *Client {
 	return &Client{
-		base:  strings.TrimRight(baseURL, "/"),
-		token: token,
-		http:  &http.Client{},
+		base:    strings.TrimRight(baseURL, "/"),
+		token:   token,
+		surface: "cli",
+		http:    &http.Client{},
 	}
+}
+
+func (c *Client) SetSurface(surface string) {
+	c.surface = strings.ToLower(strings.TrimSpace(surface))
 }
 
 func (c *Client) Target() string {
@@ -1154,6 +1192,17 @@ func (c *Client) newRequest(ctx context.Context, method, path string, body io.Re
 	}
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	surface := c.surface
+	if surface == "" {
+		surface = "cli"
+	}
+	req.Header.Set(HeaderSurface, surface)
+	if os.Getenv(agentproc.EnvAgentProcess) != "" || os.Getenv(agentproc.EnvAgentToken) != "" {
+		req.Header.Set(HeaderAgentProcess, "1")
+		if tok := os.Getenv(agentproc.EnvAgentToken); tok != "" {
+			req.Header.Set(HeaderAgentToken, tok)
+		}
 	}
 	return req, nil
 }

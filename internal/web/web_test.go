@@ -420,7 +420,7 @@ func TestApprovalsResolveOverTCPRequiresBearerEvenOnLoopback(t *testing.T) {
 	}
 	// Local CLI over 0600 Unix socket api.sock talks directly to api.Server and succeeds via OS UID auth.
 	cliUnix := api.NewClient(sockEmpty)
-	if resolved, err := cliUnix.ResolveApproval(context.Background(), nonceEmpty, api.ResolveApprovalRequest{Decision: "allow", ApproverID: "local-cli"}); err != nil || resolved.Decision != "allow" {
+	if resolved, err := cliUnix.ResolveApproval(context.Background(), nonceEmpty, api.ResolveApprovalRequest{Decision: "allow"}); err != nil || resolved.Decision != "allow" || !strings.HasPrefix(resolved.ApproverID, "unix:") || resolved.ApproverTransport != "unix" || resolved.ApproverSurface != "cli" {
 		t.Fatalf("Unix socket ResolveApproval failed: got=%+v err=%v", resolved, err)
 	}
 	_ = dsEmpty

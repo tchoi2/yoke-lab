@@ -90,12 +90,12 @@ func TestApprovalsCLILSAndResolve(t *testing.T) {
 		t.Fatalf("approvals ls --json unexpected: len=%d err=%v out=%s", len(listed), err, jsonBuf.String())
 	}
 
-	// 3. `tawl approvals resolve <nonce> --decision allow --approver alice`.
+	// 3. `tawl approvals resolve <nonce> --decision allow` (approver identity is server-derived).
 	var resBuf bytes.Buffer
-	if err := runApprovalsWithClient(ctx, cli, []string{"resolve", app1.Nonce, "--decision", "allow", "--approver", "alice"}, &resBuf); err != nil {
+	if err := runApprovalsWithClient(ctx, cli, []string{"resolve", app1.Nonce, "--decision", "allow"}, &resBuf); err != nil {
 		t.Fatalf("approvals resolve allow: %v", err)
 	}
-	if !strings.Contains(resBuf.String(), "decision=allow") || !strings.Contains(resBuf.String(), "approver=alice") {
+	if !strings.Contains(resBuf.String(), "decision=allow") || !strings.Contains(resBuf.String(), "approver=tcp:bearer:remote=") || !strings.Contains(resBuf.String(), ":surface=cli") {
 		t.Fatalf("unexpected resolve output: %s", resBuf.String())
 	}
 

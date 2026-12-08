@@ -173,8 +173,13 @@ func (o *Orchestrator) recordHumanBlocked(fence store.LeaderFence, ev adapter.Ev
 // ResolveApproval atomically consumes a single-use approval nonce once, emits a C6 approval.resolved
 // event, and answers a live in-flight permission prompt (if awake on matching leader fence) or wakes via inbox.
 func (o *Orchestrator) ResolveApproval(ctx context.Context, nonce, decision, approverID, replyText string) (store.Approval, error) {
+	return o.ResolveApprovalWithMeta(ctx, nonce, decision, store.ApprovalResolutionMeta{ApproverID: approverID, PeerUID: -1}, replyText)
+}
+
+// ResolveApprovalWithMeta consumes a single-use approval nonce with full server-derived approver provenance.
+func (o *Orchestrator) ResolveApprovalWithMeta(ctx context.Context, nonce, decision string, meta store.ApprovalResolutionMeta, replyText string) (store.Approval, error) {
 	now := o.now()
-	app, err := o.cfg.Store.ResolveApproval(nonce, decision, approverID, now)
+	app, err := o.cfg.Store.ResolveApprovalWithMeta(nonce, decision, meta, now)
 	if err != nil {
 		return store.Approval{}, err
 	}
@@ -182,7 +187,11 @@ func (o *Orchestrator) ResolveApproval(ctx context.Context, nonce, decision, app
 		o.cfg.EventSink.EmitEvent(adapter.Event{
 			SchemaVersion: adapter.SchemaVersionC6, Timestamp: now, Layer: adapter.LayerLifecycle,
 			Type: "approval.resolved", AgentID: app.AgentID, SessionID: app.SessionID, TurnSeq: app.TurnSeq, Trusted: true,
-			Payload: map[string]any{"nonce": app.Nonce, "kind": app.Kind, "decision": app.Decision, "approver_id": app.ApproverID, "adapter_request_id": app.AdapterRequestID, "fence_token": app.FenceToken, "reply_text": replyText},
+			Payload: map[string]any{
+				"nonce": app.Nonce, "kind": app.Kind, "decision": app.Decision, "approver_id": app.ApproverID,
+				"transport": app.ApproverTransport, "peer_uid": app.ApproverUID, "peer_pid": app.ApproverPID, "surface": app.ApproverSurface,
+				"adapter_request_id": app.AdapterRequestID, "fence_token": app.FenceToken, "reply_text": replyText,
+			},
 		})
 	}
 	curFence, hasFence := o.leader.Fence()
