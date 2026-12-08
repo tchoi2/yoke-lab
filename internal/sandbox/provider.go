@@ -47,10 +47,16 @@ type ResourceLimits struct {
 
 // NetworkSpec defines network namespace and broker routing constraints (P5, P6).
 type NetworkSpec struct {
-	BlockDirectEgress bool   `json:"block_direct_egress,omitempty"`
-	BlockHostLoopback bool   `json:"block_host_loopback,omitempty"`
-	BrokerSocket      string `json:"broker_socket,omitempty"`
-	BrokerURL         string `json:"broker_url,omitempty"`
+	BlockDirectEgress bool     `json:"block_direct_egress,omitempty"`
+	BlockHostLoopback bool     `json:"block_host_loopback,omitempty"`
+	BrokerSocket      string   `json:"broker_socket,omitempty"`
+	BrokerURL         string   `json:"broker_url,omitempty"`
+	BrokerHost        string   `json:"broker_host,omitempty"`
+	BrokerPort        int      `json:"broker_port,omitempty"`
+	VirtualHosts      []string `json:"virtual_hosts,omitempty"`
+	InboundSocketDir  string   `json:"inbound_socket_dir,omitempty"`
+	InboundSocketName string   `json:"inbound_socket_name,omitempty"`
+	InboundTargetPort int      `json:"inbound_target_port,omitempty"`
 }
 
 // SeccompSpec defines seccomp syscall filter expectations (P10).

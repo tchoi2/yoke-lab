@@ -157,6 +157,21 @@ func (p *Provider) launchPlatform(
 		extraFiles = append(extraFiles, bpfFD)
 	}
 
+	var hostsFD *os.File
+	if len(plan.SyntheticHostsBytes) > 0 {
+		if wantFD := 3 + len(extraFiles); wantFD != plan.HostsFD {
+			sp.closeHost()
+			return nil, fmt.Errorf("internal synthetic /etc/hosts FD mismatch: slot=%d plan.HostsFD=%d", wantFD, plan.HostsFD)
+		}
+		hostsFD, err = createMemFD("tawl-etc-hosts", plan.SyntheticHostsBytes)
+		if err != nil {
+			sp.closeHost()
+			return nil, err
+		}
+		defer func() { _ = hostsFD.Close() }()
+		extraFiles = append(extraFiles, hostsFD)
+	}
+
 	// Pass ALL bubblewrap options (mounts, --setenv, --seccomp) via a sealed
 	// NUL-separated memfd (`bwrap --args <fd>`) and target argv via sealed
 	// ExecConfig memfd (fd 4) so ZERO user strings, env values, or `$` / `${...}`
@@ -218,6 +233,9 @@ func (p *Provider) launchPlatform(
 	_ = cfgFD.Close()
 	if bpfFD != nil {
 		_ = bpfFD.Close()
+	}
+	if hostsFD != nil {
+		_ = hostsFD.Close()
 	}
 	_ = argsFD.Close()
 

@@ -18,6 +18,11 @@ const (
 	// the pre-exec sync barrier before execve-ing the target binary.
 	JailExecSubcommand = "__jail-exec"
 
+	// JailBridgeSubcommand is the hidden internal subcommand spawned inside the
+	// jail by `__jail-exec` to relay jail-local TCP <-> UDS traffic for the
+	// host egress broker and/or symmetric inbound UDS service bridge.
+	JailBridgeSubcommand = "__jail-bridge"
+
 	// DefaultLandlockMinABI is the minimum Landlock ABI required by I2 (fail closed).
 	DefaultLandlockMinABI = 4
 )
@@ -32,22 +37,31 @@ type LandlockRule struct {
 // ExecConfig carries the line-serialized wrapper configuration passed to
 // `tawl __jail-exec` over a sealed/rewound memfd (zero environment pollution).
 type ExecConfig struct {
-	MaxFileSizeBytes int64
-	EnableLandlock   bool
-	LandlockMinABI   int
-	LandlockRules    []LandlockRule
-	NoNewPrivs       bool
-	Chdir            string
-	RestoreAffinity  string   // hex-encoded Linux cpu_set_t mask restored immediately prior to execve
-	Argv             []string // optional target argv passed via sealed memfd (avoids systemd-run argv expansion)
+	MaxFileSizeBytes  int64
+	EnableLandlock    bool
+	LandlockMinABI    int
+	LandlockRules     []LandlockRule
+	NoNewPrivs        bool
+	Chdir             string
+	RestoreAffinity   string   // hex-encoded Linux cpu_set_t mask restored immediately prior to execve
+	Argv              []string // optional target argv passed via sealed memfd (avoids systemd-run argv expansion)
+	BrokerSocket      string   // optional in-jail broker UDS path (e.g. /run/tawl/broker.sock)
+	BrokerPort        int      // optional in-jail loopback port for egress relay
+	InboundSocket     string   // optional in-jail inbound UDS path (e.g. /run/tawl/inbound/serve.sock)
+	InboundTargetPort int      // optional in-jail loopback port for inbound reverse relay
 }
 
-// MaybeRunJailExec intercepts `tawl __jail-exec ...` at the very start of
-// main() or TestMain() and exits with RunJailExec's return code. For all other
-// invocations it is a zero-cost no-op.
+// MaybeRunJailExec intercepts `tawl __jail-exec ...` and `tawl __jail-bridge ...`
+// at the very start of main() or TestMain() and exits with the subcommand's
+// return code. For all other invocations it is a zero-cost no-op.
 func MaybeRunJailExec() {
-	if len(os.Args) > 1 && os.Args[1] == JailExecSubcommand {
-		os.Exit(RunJailExec(os.Args[2:]))
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case JailExecSubcommand:
+			os.Exit(RunJailExec(os.Args[2:]))
+		case JailBridgeSubcommand:
+			os.Exit(RunJailBridge(os.Args[2:]))
+		}
 	}
 }
 
@@ -55,6 +69,11 @@ func MaybeRunJailExec() {
 // `<cfg_fd> <sync_fd> -- <cmd> [args...]`.
 func RunJailExec(args []string) int {
 	return runJailExec(args)
+}
+
+// RunJailBridge executes the in-jail TCP<->UDS bridge entrypoint.
+func RunJailBridge(args []string) int {
+	return runJailBridge(args)
 }
 
 // Encode serializes ExecConfig into a canonical line-based representation
@@ -110,6 +129,30 @@ func (c ExecConfig) Encode() ([]byte, error) {
 			return nil, err
 		}
 		fmt.Fprintf(&buf, "RESTORE_AFFINITY %s\n", c.RestoreAffinity)
+	}
+	if c.BrokerPort < 0 || c.BrokerPort > 65535 {
+		return nil, fmt.Errorf("invalid BrokerPort %d", c.BrokerPort)
+	}
+	if c.InboundTargetPort < 0 || c.InboundTargetPort > 65535 {
+		return nil, fmt.Errorf("invalid InboundTargetPort %d", c.InboundTargetPort)
+	}
+	if c.BrokerSocket != "" {
+		if err := validateConfigPath("broker_socket", c.BrokerSocket); err != nil {
+			return nil, err
+		}
+		fmt.Fprintf(&buf, "BROKER_SOCKET %s\n", c.BrokerSocket)
+	}
+	if c.BrokerPort > 0 {
+		fmt.Fprintf(&buf, "BROKER_PORT %d\n", c.BrokerPort)
+	}
+	if c.InboundSocket != "" {
+		if err := validateConfigPath("inbound_socket", c.InboundSocket); err != nil {
+			return nil, err
+		}
+		fmt.Fprintf(&buf, "INBOUND_SOCKET %s\n", c.InboundSocket)
+	}
+	if c.InboundTargetPort > 0 {
+		fmt.Fprintf(&buf, "INBOUND_TARGET_PORT %d\n", c.InboundTargetPort)
 	}
 	for _, arg := range c.Argv {
 		if strings.ContainsRune(arg, 0) {
@@ -185,6 +228,22 @@ func ParseExecConfig(r io.Reader) (ExecConfig, error) {
 			cfg.Chdir = val
 		case "RESTORE_AFFINITY":
 			cfg.RestoreAffinity = val
+		case "BROKER_SOCKET":
+			cfg.BrokerSocket = val
+		case "BROKER_PORT":
+			n, err := strconv.Atoi(val)
+			if err != nil || n < 1 || n > 65535 {
+				return ExecConfig{}, fmt.Errorf("exec config line %d: invalid BROKER_PORT %q", lineNo, val)
+			}
+			cfg.BrokerPort = n
+		case "INBOUND_SOCKET":
+			cfg.InboundSocket = val
+		case "INBOUND_TARGET_PORT":
+			n, err := strconv.Atoi(val)
+			if err != nil || n < 1 || n > 65535 {
+				return ExecConfig{}, fmt.Errorf("exec config line %d: invalid INBOUND_TARGET_PORT %q", lineNo, val)
+			}
+			cfg.InboundTargetPort = n
 		case "ARGV_B64":
 			dec, err := base64.StdEncoding.DecodeString(val)
 			if err != nil {

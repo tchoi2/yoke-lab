@@ -131,10 +131,10 @@ jobs:
           echo "user_cgroup_controllers: $(cat "${CG_USER}/cgroup.controllers" 2>/dev/null || echo missing)"
           echo "user_cgroup_subtree_control: $(cat "${CG_USER}/cgroup.subtree_control" 2>/dev/null || echo missing)"
 
-      - name: Run real-kernel bwrap TCB mutation & full conformance tests (must never skip)
+      - name: Run real-kernel bwrap TCB mutation, broker, and full conformance tests (must never skip)
         env:
           TAWL_REQUIRE_JAIL_TESTS: "1"
-        run: go test -race -count=1 -v ./internal/sandbox/bwrap/...
+        run: go test -race -count=1 -v ./internal/sandbox/bwrap/... ./internal/sandbox/broker/...
 
       - name: Build static CLI and run live jail conformance against bwrap
         env:

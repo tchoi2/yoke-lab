@@ -80,10 +80,17 @@ func init() {
 	//   - prevents Go GC from spawning 0.25*nproc background mark worker threads
 	//     on high-core hosts (e.g. 48 threads on 192 vCPUs) under tight cgroup
 	//     pids.max ceilings (such as P8 TasksMax=24), with zero env pollution.
-	if len(os.Args) > 1 && os.Args[1] == JailExecSubcommand {
-		runtime.LockOSThread()
-		runtime.GOMAXPROCS(1)
-		debug.SetGCPercent(-1)
+	// For `tawl __jail-bridge`, cap GOMAXPROCS(1) to stay at ~4 OS threads while
+	// keeping normal GC enabled for long-lived proxy traffic.
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case JailExecSubcommand:
+			runtime.LockOSThread()
+			runtime.GOMAXPROCS(1)
+			debug.SetGCPercent(-1)
+		case JailBridgeSubcommand:
+			runtime.GOMAXPROCS(1)
+		}
 	}
 }
 
@@ -155,8 +162,24 @@ func runJailExec(args []string) int {
 		}
 	}
 
+	var bridgeProc *os.Process
+	if cfg.BrokerSocket != "" || cfg.InboundSocket != "" {
+		proc, err := startJailBridge(cfg)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "tawl __jail-exec: bridge: %v\n", err)
+			return 126
+		}
+		bridgeProc = proc
+	}
+	killBridge := func() {
+		if bridgeProc != nil {
+			_ = bridgeProc.Kill()
+		}
+	}
+
 	if cfg.Chdir != "" {
 		if err := os.Chdir(cfg.Chdir); err != nil {
+			killBridge()
 			fmt.Fprintf(os.Stderr, "tawl __jail-exec: chdir(%s): %v\n", cfg.Chdir, err)
 			return 126
 		}
@@ -164,11 +187,13 @@ func runJailExec(args []string) int {
 
 	if syncFD >= 0 {
 		if err := writeByteEINTR(syncFD, 'R'); err != nil {
+			killBridge()
 			fmt.Fprintf(os.Stderr, "tawl __jail-exec: sync ready write: %v\n", err)
 			return 125
 		}
 		ack, err := readByteEINTR(syncFD)
 		if err != nil || ack != 'G' {
+			killBridge()
 			fmt.Fprintf(os.Stderr, "tawl __jail-exec: sync release read: err=%v ack=%q\n", err, ack)
 			return 125
 		}
@@ -179,6 +204,7 @@ func runJailExec(args []string) int {
 	if !strings.Contains(binPath, "/") {
 		resolved, err := exec.LookPath(binPath)
 		if err != nil {
+			killBridge()
 			fmt.Fprintf(os.Stderr, "tawl __jail-exec: lookpath(%s): %v\n", binPath, err)
 			return 127
 		}
@@ -188,16 +214,19 @@ func runJailExec(args []string) int {
 	if cfg.RestoreAffinity != "" {
 		mask, err := hex.DecodeString(cfg.RestoreAffinity)
 		if err != nil {
+			killBridge()
 			fmt.Fprintf(os.Stderr, "tawl __jail-exec: invalid restore_affinity hex: %v\n", err)
 			return 126
 		}
 		if err := setThreadAffinity(mask); err != nil {
+			killBridge()
 			fmt.Fprintf(os.Stderr, "tawl __jail-exec: restore affinity: %v\n", err)
 			return 126
 		}
 	}
 
 	if err := syscall.Exec(binPath, targetArgv, os.Environ()); err != nil {
+		killBridge()
 		fmt.Fprintf(os.Stderr, "tawl __jail-exec: exec(%s): %v\n", binPath, err)
 		return 127
 	}

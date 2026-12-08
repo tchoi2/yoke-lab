@@ -4,8 +4,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -13,6 +15,8 @@ import (
 	"strings"
 
 	"github.com/tchoi2/tawl/internal/sandbox"
+	"github.com/tchoi2/tawl/internal/sandbox/broker"
+	internalSpec "github.com/tchoi2/tawl/internal/spec"
 )
 
 const (
@@ -34,6 +38,10 @@ const (
 	// DefaultSeccompFD is the default inherited FD number for the sealed cBPF
 	// seccomp filter memfd passed to `bwrap --seccomp` (cmd.ExtraFiles[2]).
 	DefaultSeccompFD = 5
+
+	// DefaultHostsFD is the default inherited FD number for the sealed synthetic
+	// `/etc/hosts` memfd passed to `bwrap --ro-bind-data` (cmd.ExtraFiles[3]).
+	DefaultHostsFD = 6
 )
 
 // minimalEtcPaths lists safe, non-secret /etc files and directories needed by
@@ -78,6 +86,9 @@ type BuildOptions struct {
 	// SeccompFD is the inherited FD for the sealed cBPF filter memfd (default 5).
 	SeccompFD int
 
+	// HostsFD is the inherited FD for the sealed synthetic /etc/hosts memfd (default 6).
+	HostsFD int
+
 	// DisableSync passes -1 as sync_fd so __jail-exec skips the sync barrier.
 	DisableSync bool
 
@@ -97,6 +108,7 @@ type LaunchPlan struct {
 	InJailExec          string   // wrapper path inside the jail mount view
 	ExecConfig          ExecConfig
 	ExecConfigBytes     []byte
+	SyntheticHostsBytes []byte // optional synthetic /etc/hosts mounted via --ro-bind-data
 	LandlockEnabled     bool
 	LandlockHash        string
 	SeccompEnabled      bool
@@ -105,6 +117,7 @@ type LaunchPlan struct {
 	SyncFD              int
 	CfgFD               int
 	SeccompFD           int
+	HostsFD             int
 }
 
 // wrapperMutation injects single weakenings into ExecConfig for in-package TCB
@@ -201,6 +214,106 @@ func buildPlan(spec sandbox.LaunchSpec, argv []string, opts BuildOptions, mut pl
 
 	workDir := cleanAbsPath(spec.WorkDir)
 	homeDir := cleanAbsPath(spec.HomeDir)
+
+	brokerSock := cleanAbsPath(spec.Network.BrokerSocket)
+	hasBroker := brokerSock != ""
+
+	inboundDir := cleanAbsPath(spec.Network.InboundSocketDir)
+	inboundTargetPort := spec.Network.InboundTargetPort
+	if inboundTargetPort < 0 || inboundTargetPort > 65535 {
+		return LaunchPlan{}, fmt.Errorf("invalid network inbound_target_port %d: %w", inboundTargetPort, internalSpec.ErrInvalidSpec)
+	}
+	if inboundDir != "" && inboundTargetPort == 0 {
+		return LaunchPlan{}, fmt.Errorf("network inbound_socket_dir requires inbound_target_port > 0: %w", internalSpec.ErrInvalidSpec)
+	}
+	if inboundDir == "" && inboundTargetPort > 0 {
+		return LaunchPlan{}, fmt.Errorf("network inbound_target_port requires non-empty inbound_socket_dir: %w", internalSpec.ErrInvalidSpec)
+	}
+	hasInbound := inboundDir != "" && inboundTargetPort > 0
+
+	var (
+		brokerHost          string
+		brokerPort          int
+		inJailInboundSocket string
+		syntheticHostsBytes []byte
+		hostsFD             int
+	)
+	if rawURL := strings.TrimSpace(spec.Network.BrokerURL); rawURL != "" {
+		u, uerr := url.Parse(rawURL)
+		if uerr != nil || u.Scheme == "" {
+			return LaunchPlan{}, fmt.Errorf("invalid network broker_url %q: %w", rawURL, internalSpec.ErrInvalidSpec)
+		}
+		switch strings.ToLower(u.Scheme) {
+		case "http", "https":
+			if err := broker.ValidateVirtualHost(u.Hostname()); err != nil {
+				return LaunchPlan{}, fmt.Errorf("invalid network broker_url %q (must use non-loopback virtual hostname): %w: %w", rawURL, err, internalSpec.ErrInvalidSpec)
+			}
+		case "unix":
+			if strings.TrimSpace(u.Path) == "" {
+				return LaunchPlan{}, fmt.Errorf("invalid network broker_url %q: missing unix socket path: %w", rawURL, internalSpec.ErrInvalidSpec)
+			}
+		default:
+			return LaunchPlan{}, fmt.Errorf("unsupported network broker_url scheme %q: %w", u.Scheme, internalSpec.ErrInvalidSpec)
+		}
+	}
+	if hasBroker {
+		brokerHost = spec.Network.BrokerHost
+		if brokerHost == "" {
+			brokerHost = broker.DefaultVirtualHost
+		}
+		if err := broker.ValidateVirtualHost(brokerHost); err != nil {
+			return LaunchPlan{}, fmt.Errorf("invalid network broker_host %q (must be non-loopback virtual hostname): %w: %w", brokerHost, err, internalSpec.ErrInvalidSpec)
+		}
+		brokerHost = broker.NormalizeHost(brokerHost)
+
+		brokerPort = spec.Network.BrokerPort
+		if brokerPort == 0 {
+			brokerPort = broker.DefaultBridgePort
+		}
+		if brokerPort < 1 || brokerPort > 65535 {
+			return LaunchPlan{}, fmt.Errorf("invalid network broker_port %d: %w", brokerPort, internalSpec.ErrInvalidSpec)
+		}
+	}
+	if hasInbound {
+		inboundName := spec.Network.InboundSocketName
+		if inboundName == "" {
+			inboundName = broker.DefaultInboundSocketName
+		}
+		if err := validateSocketName(inboundName); err != nil {
+			return LaunchPlan{}, fmt.Errorf("invalid network inbound_socket_name %q: %w: %w", inboundName, err, internalSpec.ErrInvalidSpec)
+		}
+		inJailInboundSocket = path.Join(broker.InJailInboundDir, inboundName)
+	}
+	if hasBroker && hasInbound && brokerPort == inboundTargetPort {
+		return LaunchPlan{}, fmt.Errorf("network broker_port (%d) collides with inbound_target_port (%d): %w", brokerPort, inboundTargetPort, internalSpec.ErrInvalidSpec)
+	}
+	if hasBroker || len(spec.Network.VirtualHosts) > 0 {
+		hosts := []string{"localhost"}
+		seenHost := map[string]bool{"localhost": true}
+		if hasBroker && !seenHost[brokerHost] {
+			seenHost[brokerHost] = true
+			hosts = append(hosts, brokerHost)
+		}
+		for _, rawVH := range spec.Network.VirtualHosts {
+			if err := broker.ValidateVirtualHost(rawVH); err != nil {
+				return LaunchPlan{}, fmt.Errorf("invalid network virtual_host %q: %w: %w", rawVH, err, internalSpec.ErrInvalidSpec)
+			}
+			vh := broker.NormalizeHost(rawVH)
+			if !seenHost[vh] {
+				seenHost[vh] = true
+				hosts = append(hosts, vh)
+			}
+		}
+		syntheticHostsBytes = []byte("127.0.0.1 " + strings.Join(hosts, " ") + "\n::1 localhost\n")
+		hostsFD = opts.HostsFD
+		if hostsFD <= 0 {
+			if !mut.DisableSeccomp {
+				hostsFD = seccompFD + 1
+			} else {
+				hostsFD = cfgFD + 1
+			}
+		}
+	}
 
 	var (
 		seccompBytes []byte
@@ -395,10 +508,17 @@ func buildPlan(spec sandbox.LaunchSpec, argv []string, opts BuildOptions, mut pl
 
 		etcBound := 0
 		for _, ep := range minimalEtcPaths {
+			if ep == "/etc/hosts" && len(syntheticHostsBytes) > 0 {
+				continue
+			}
 			if _, serr := os.Stat(ep); serr == nil {
 				bargs = append(bargs, "--ro-bind", ep, ep)
 				etcBound++
 			}
+		}
+		if len(syntheticHostsBytes) > 0 {
+			bargs = append(bargs, "--perms", "0444", "--ro-bind-data", strconv.Itoa(hostsFD), "/etc/hosts")
+			etcBound++
 		}
 		if etcBound > 0 {
 			addLLRule("/etc", false, false)
@@ -435,6 +555,15 @@ func buildPlan(spec sandbox.LaunchSpec, argv []string, opts BuildOptions, mut pl
 
 		bargs = append(bargs, "--ro-bind", execPath, inJailExec)
 		addLLRule(inJailExec, false, false)
+
+		if hasBroker {
+			bargs = append(bargs, "--bind", brokerSock, broker.InJailBrokerSocket)
+			addLLRule(broker.InJailBrokerSocket, true, false)
+		}
+		if hasInbound {
+			bargs = append(bargs, "--bind", inboundDir, broker.InJailInboundDir)
+			addLLRule(broker.InJailInboundDir, true, false)
+		}
 
 		// Extra RW bind mounts omit Landlock LL_RW by default so tests can
 		// validate Landlock defense-in-depth independently of mount view,
@@ -501,6 +630,14 @@ func buildPlan(spec sandbox.LaunchSpec, argv []string, opts BuildOptions, mut pl
 		RestoreAffinity:  currentAffinityHex(),
 		Argv:             append([]string(nil), argv...),
 	}
+	if hasBroker {
+		execCfg.BrokerSocket = broker.InJailBrokerSocket
+		execCfg.BrokerPort = brokerPort
+	}
+	if hasInbound {
+		execCfg.InboundSocket = inJailInboundSocket
+		execCfg.InboundTargetPort = inboundTargetPort
+	}
 	if enableLandlock {
 		execCfg.LandlockRules = llRules
 	}
@@ -517,6 +654,7 @@ func buildPlan(spec sandbox.LaunchSpec, argv []string, opts BuildOptions, mut pl
 		InJailExec:          inJailExec,
 		ExecConfig:          execCfg,
 		ExecConfigBytes:     cfgBytes,
+		SyntheticHostsBytes: syntheticHostsBytes,
 		LandlockEnabled:     enableLandlock,
 		LandlockHash:        hex.EncodeToString(llDigest[:]),
 		SeccompEnabled:      !mut.DisableSeccomp,
@@ -525,7 +663,20 @@ func buildPlan(spec sandbox.LaunchSpec, argv []string, opts BuildOptions, mut pl
 		SyncFD:              syncFD,
 		CfgFD:               cfgFD,
 		SeccompFD:           seccompFD,
+		HostsFD:             hostsFD,
 	}, nil
+}
+
+func validateSocketName(name string) error {
+	if name == "" || name == "." || name == ".." {
+		return fmt.Errorf("socket filename must be a non-empty basename")
+	}
+	for _, r := range name {
+		if r <= 0x20 || r == 0x7f || r == '/' || r == '\\' {
+			return fmt.Errorf("socket filename contains forbidden character %q", r)
+		}
+	}
+	return nil
 }
 
 func cleanAbsPath(raw string) string {
