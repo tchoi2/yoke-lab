@@ -125,10 +125,10 @@ func (a *rolloverFakeAdapter) RunTask(ctx context.Context, req adapter.RunTaskRe
 	return adapter.TaskOutcome{Status: adapter.TaskCompleted, Report: "ok"}, nil
 }
 
-func (a *rolloverFakeAdapter) Deliver(context.Context, adapter.DeliverReq) error           { return nil }
-func (a *rolloverFakeAdapter) Interrupt(context.Context, string, int) error               { return nil }
-func (a *rolloverFakeAdapter) CancelTask(context.Context, string, string) error           { return nil }
-func (a *rolloverFakeAdapter) Terminate(context.Context, string) error                    { return nil }
+func (a *rolloverFakeAdapter) Deliver(context.Context, adapter.DeliverReq) error { return nil }
+func (a *rolloverFakeAdapter) Interrupt(context.Context, string, int) error      { return nil }
+func (a *rolloverFakeAdapter) CancelTask(context.Context, string, string) error  { return nil }
+func (a *rolloverFakeAdapter) Terminate(context.Context, string) error           { return nil }
 func (a *rolloverFakeAdapter) RespondPermission(context.Context, adapter.PermissionDecision) error {
 	return nil
 }

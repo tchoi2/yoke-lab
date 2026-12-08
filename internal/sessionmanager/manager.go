@@ -198,12 +198,12 @@ type Manager struct {
 	apiShareSem chan struct{}
 	leafToolSem chan struct{}
 
-	mu        sync.Mutex
-	retireMu  sync.Mutex
-	actors    map[string]*sessionActor
-	ctx       context.Context
-	cancel    context.CancelFunc
-	wg        sync.WaitGroup
+	mu                  sync.Mutex
+	retireMu            sync.Mutex
+	actors              map[string]*sessionActor
+	ctx                 context.Context
+	cancel              context.CancelFunc
+	wg                  sync.WaitGroup
 	localHost           string
 	pidAlive            func(int) bool
 	nowFn               func() time.Time
