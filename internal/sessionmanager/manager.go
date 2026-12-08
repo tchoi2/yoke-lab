@@ -23,6 +23,7 @@ import (
 	"github.com/tchoi2/tawl/internal/spec"
 	"github.com/tchoi2/tawl/internal/store"
 	"github.com/tchoi2/tawl/internal/templates"
+	"github.com/tchoi2/tawl/internal/tools"
 	"github.com/tchoi2/tawl/internal/tracker"
 )
 
@@ -203,9 +204,10 @@ type Manager struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
 	wg        sync.WaitGroup
-	localHost string
-	pidAlive  func(int) bool
-	nowFn     func() time.Time
+	localHost           string
+	pidAlive            func(int) bool
+	nowFn               func() time.Time
+	crossHarnessSpawner func(ctx context.Context, req tools.CrossHarnessWorkerReq) (tools.CrossHarnessWorkerResp, error)
 
 	// Optional hooks for deterministic concurrency & crash-recovery tests (nil in production).
 	testAfterStopHook           func(id string)
@@ -1328,57 +1330,71 @@ func (m *Manager) ReconcilePendingInbox() error {
 		return err
 	}
 	for _, r := range rows {
-		items, lerr := m.daemon.ListAgentInbox(r.ID, "queued", 256)
-		if lerr != nil || len(items) == 0 {
-			continue
+		if err := m.ReconcileAgentPendingInbox(r.ID); err != nil {
+			return err
 		}
-		act, aerr := m.ensureActor(r.ID)
-		if aerr != nil {
-			continue
-		}
-		woke := false
-		now := m.now()
-		for _, item := range items {
-			act.mu.Lock()
-			if act.closing || act.isStopped() {
-				act.mu.Unlock()
-				break
-			}
-			dm := normalizeDeliveryMode(store.DeliveryMode(item.Mode))
-			if dm == store.DeliverySteer && !act.running {
-				dm = store.DeliveryFollowUp
-			}
-			subID, inserted, serr := act.store.EnqueueTypedSubmissionWithInboxID(
-				"root", "", dm, item.SenderID, item.Body, nil, item.ID,
-			)
+	}
+	return nil
+}
+
+// ReconcileAgentPendingInbox immediately reconciles queued daemon.db inbox items for a single
+// local Mode A session into its session.db submissions queue and wakes its actor.
+// No-ops cleanly if sessionID does not correspond to a local Mode A session.
+func (m *Manager) ReconcileAgentPendingInbox(sessionID string) error {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" || !m.hasActiveSessionDB(sessionID) {
+		return nil
+	}
+	items, lerr := m.daemon.ListAgentInbox(sessionID, "queued", 256)
+	if lerr != nil || len(items) == 0 {
+		return nil
+	}
+	act, aerr := m.ensureActor(sessionID)
+	if aerr != nil {
+		return nil
+	}
+	woke := false
+	now := m.now()
+	for _, item := range items {
+		act.mu.Lock()
+		if act.closing || act.isStopped() {
 			act.mu.Unlock()
-			if serr != nil {
-				return serr
-			}
-			if _, merr := m.daemon.MarkInboxItemDelivered(item.ID, now); merr != nil {
-				return merr
-			}
-			if inserted {
-				m.syncActorIndex(act)
-				act.broadcast(engine.Event{
-					Type:         engine.EventSubmission,
-					SessionID:    r.ID,
-					SubmissionID: subID,
-					Source:       item.SenderID,
-					DeliveryMode: string(dm),
-					Text:         item.Body,
-					Timestamp:    now.Format(time.RFC3339Nano),
-				})
-				if dm == store.DeliveryFollowUp || dm == store.DeliveryReport {
-					woke = true
-				}
-			} else if act.store.HasPendingFollowUp() {
+			break
+		}
+		dm := normalizeDeliveryMode(store.DeliveryMode(item.Mode))
+		if dm == store.DeliverySteer && !act.running {
+			dm = store.DeliveryFollowUp
+		}
+		subID, inserted, serr := act.store.EnqueueTypedSubmissionWithInboxID(
+			"root", "", dm, item.SenderID, item.Body, nil, item.ID,
+		)
+		act.mu.Unlock()
+		if serr != nil {
+			return serr
+		}
+		if _, merr := m.daemon.MarkInboxItemDelivered(item.ID, now); merr != nil {
+			return merr
+		}
+		if inserted {
+			m.syncActorIndex(act)
+			act.broadcast(engine.Event{
+				Type:         engine.EventSubmission,
+				SessionID:    sessionID,
+				SubmissionID: subID,
+				Source:       item.SenderID,
+				DeliveryMode: string(dm),
+				Text:         item.Body,
+				Timestamp:    now.Format(time.RFC3339Nano),
+			})
+			if dm == store.DeliveryFollowUp || dm == store.DeliveryReport {
 				woke = true
 			}
+		} else if act.store.HasPendingFollowUp() {
+			woke = true
 		}
-		if woke {
-			act.wake()
-		}
+	}
+	if woke {
+		act.wake()
 	}
 	return nil
 }
@@ -1744,6 +1760,27 @@ func (m *Manager) CreateWorkerSession(ctx context.Context, parentID, title, cwd,
 		Worktree:        worktree,
 		InitialPrompt:   prompt,
 	}, true)
+}
+
+var _ tools.CrossHarnessController = (*Manager)(nil)
+
+// SetCrossHarnessSpawner configures the Zone 1 orchestrator hook used by session_create
+// when delegating a managed worker to another harness or AgentSpec.
+func (m *Manager) SetCrossHarnessSpawner(fn func(ctx context.Context, req tools.CrossHarnessWorkerReq) (tools.CrossHarnessWorkerResp, error)) {
+	m.mu.Lock()
+	m.crossHarnessSpawner = fn
+	m.mu.Unlock()
+}
+
+// SpawnManagedWorker delegates a cross-harness worker spawn through Orchestrator.SpawnManagedAgent.
+func (m *Manager) SpawnManagedWorker(ctx context.Context, req tools.CrossHarnessWorkerReq) (tools.CrossHarnessWorkerResp, error) {
+	m.mu.Lock()
+	fn := m.crossHarnessSpawner
+	m.mu.Unlock()
+	if fn == nil {
+		return tools.CrossHarnessWorkerResp{}, fmt.Errorf("cross-harness orchestrator is not configured")
+	}
+	return fn(ctx, req)
 }
 
 func (m *Manager) SendToSession(ctx context.Context, sessionID, message string, mode store.DeliveryMode) error {

@@ -33,6 +33,7 @@ import (
 	"github.com/tchoi2/tawl/internal/sessionmanager"
 	"github.com/tchoi2/tawl/internal/store"
 	"github.com/tchoi2/tawl/internal/templates"
+	"github.com/tchoi2/tawl/internal/tools"
 	"github.com/tchoi2/tawl/internal/tui"
 	"github.com/tchoi2/tawl/internal/web"
 )
@@ -599,15 +600,42 @@ func cmdServe(args []string) error {
 	defaultWorkDir, _ := os.Getwd()
 	drv := orchestrator.NewLocalPlacementDriver(dstore, defaultWorkDir, natAdp, ccAdp, ocAdp)
 	orch, err := orchestrator.New(orchestrator.Config{
-		Store:          dstore,
-		Driver:         drv,
-		SpecIndex:      mgr.SpecIndex(),
-		Descriptors:    mgr.DescriptorCatalog(),
-		DailyBudgetUSD: cfg.DailyBudgetUSD,
+		Store:                 dstore,
+		Driver:                drv,
+		Provider:              prov,
+		SpecIndex:             mgr.SpecIndex(),
+		Descriptors:           mgr.DescriptorCatalog(),
+		DailyBudgetUSD:        cfg.DailyBudgetUSD,
+		OnParentInboxEnqueued: func(id string) { _ = mgr.ReconcileAgentPendingInbox(id) },
 	})
 	if err != nil {
 		return err
 	}
+	mgr.SetCrossHarnessSpawner(func(ctx context.Context, req tools.CrossHarnessWorkerReq) (tools.CrossHarnessWorkerResp, error) {
+		specRef := strings.TrimSpace(req.SpecRef)
+		if specRef == "" {
+			specRef = "worker"
+		}
+		res, err := orch.SpawnManagedAgent(ctx, orchestrator.SpawnRequest{
+			Name:      req.Title,
+			SpecRef:   specRef,
+			Harness:   req.Harness,
+			ParentID:  req.ParentID,
+			WorkDir:   req.Cwd,
+			BudgetUSD: req.BudgetUSD,
+			Prompt:    req.Prompt,
+			SenderID:  req.ParentID,
+		})
+		if err != nil {
+			return tools.CrossHarnessWorkerResp{}, err
+		}
+		return tools.CrossHarnessWorkerResp{
+			AgentID:        res.Detail.Agent.ID,
+			Harness:        res.Detail.Agent.Harness,
+			SpecPin:        res.SpecPin,
+			FoundingTaskID: res.FoundingTaskID,
+		}, nil
+	})
 	orch.Start(serveCtx)
 	defer orch.Stop()
 

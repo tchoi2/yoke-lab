@@ -25,6 +25,31 @@ type SubagentRunner interface {
 	RunSubagent(ctx context.Context, role, prompt, model, effort string, readOnly bool) (string, error)
 }
 
+// CrossHarnessWorkerReq describes a cross-harness managed worker delegation request.
+type CrossHarnessWorkerReq struct {
+	ParentID  string
+	Title     string
+	Cwd       string
+	Prompt    string
+	Harness   string
+	SpecRef   string
+	BudgetUSD float64
+}
+
+// CrossHarnessWorkerResp describes a managed worker spawned by CrossHarnessController.
+type CrossHarnessWorkerResp struct {
+	AgentID        string
+	Harness        string
+	SpecPin        string
+	FoundingTaskID string
+}
+
+// CrossHarnessController is optionally implemented by SessionController to delegate
+// workers across harnesses through Zone 1 Orchestrator.SpawnManagedAgent guardrails.
+type CrossHarnessController interface {
+	SpawnManagedWorker(ctx context.Context, req CrossHarnessWorkerReq) (CrossHarnessWorkerResp, error)
+}
+
 // SessionController provides cross-session worker orchestration (via SessionManager or api.sock).
 type SessionController interface {
 	CreateWorkerSession(ctx context.Context, parentID, title, cwd, prompt, template, model, effort string, worktree bool) (store.SessionMeta, error)
@@ -467,13 +492,16 @@ func (r *Registry) Specs() []provider.ToolSpec {
 			createParams, _ := json.Marshal(map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"title":    map[string]any{"type": "string"},
-					"cwd":      map[string]any{"type": "string"},
-					"prompt":   map[string]any{"type": "string"},
-					"worktree": map[string]any{"type": "boolean", "description": "Default true for git repos"},
-					"template": map[string]any{"type": "string"},
-					"model":    map[string]any{"type": "string", "description": modelHint},
-					"effort":   map[string]any{"type": "string", "description": "Optional reasoning effort (minimal|low|medium|high|xhigh); omit to inherit parent"},
+					"title":      map[string]any{"type": "string"},
+					"cwd":        map[string]any{"type": "string"},
+					"prompt":     map[string]any{"type": "string"},
+					"worktree":   map[string]any{"type": "boolean", "description": "Default true for git repos"},
+					"template":   map[string]any{"type": "string"},
+					"model":      map[string]any{"type": "string", "description": modelHint},
+					"effort":     map[string]any{"type": "string", "description": "Optional reasoning effort (minimal|low|medium|high|xhigh); omit to inherit parent"},
+					"harness":    map[string]any{"type": "string", "enum": []string{"tawl-native", "claude-code", "opencode"}, "description": "Optional target harness for cross-harness managed worker delegation"},
+					"spec_ref":   map[string]any{"type": "string", "description": "Optional AgentSpec ref (e.g. 'worker', 'scout', 'reviewer') for managed worker delegation"},
+					"budget_usd": map[string]any{"type": "number", "description": "Optional USD budget carved from parent for managed worker delegation"},
 				},
 				"required": []string{"title", "prompt"},
 			})
@@ -871,17 +899,23 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 		return ExecOutput{OutputText: ans}, nil
 
 	case "session_create":
+		if r.ReadOnly {
+			return ExecOutput{}, errors.New("session_create is disabled in read-only mode")
+		}
 		if r.Sessions == nil {
 			return ExecOutput{}, errors.New("session_create requires an active TAWL server")
 		}
 		var args struct {
-			Title    string `json:"title"`
-			Cwd      string `json:"cwd"`
-			Prompt   string `json:"prompt"`
-			Worktree *bool  `json:"worktree"`
-			Template string `json:"template"`
-			Model    string `json:"model"`
-			Effort   string `json:"effort"`
+			Title     string  `json:"title"`
+			Cwd       string  `json:"cwd"`
+			Prompt    string  `json:"prompt"`
+			Worktree  *bool   `json:"worktree"`
+			Template  string  `json:"template"`
+			Model     string  `json:"model"`
+			Effort    string  `json:"effort"`
+			Harness   string  `json:"harness"`
+			SpecRef   string  `json:"spec_ref"`
+			BudgetUSD float64 `json:"budget_usd"`
 		}
 		if err := json.Unmarshal(rawArgs, &args); err != nil || args.Prompt == "" {
 			return ExecOutput{}, errors.New("session_create requires 'title' and 'prompt'")
@@ -893,6 +927,27 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 		targetCwd := r.Cwd
 		if args.Cwd != "" {
 			targetCwd = r.resolvePath(args.Cwd)
+		}
+		if strings.TrimSpace(args.Harness) != "" || strings.TrimSpace(args.SpecRef) != "" {
+			chc, ok := r.Sessions.(CrossHarnessController)
+			if !ok {
+				return ExecOutput{}, errors.New("cross-harness delegation requires an active orchestrator")
+			}
+			resp, err := chc.SpawnManagedWorker(ctx, CrossHarnessWorkerReq{
+				ParentID:  r.SessionID,
+				Title:     args.Title,
+				Cwd:       targetCwd,
+				Prompt:    args.Prompt,
+				Harness:   strings.TrimSpace(args.Harness),
+				SpecRef:   strings.TrimSpace(args.SpecRef),
+				BudgetUSD: args.BudgetUSD,
+			})
+			if err != nil {
+				return ExecOutput{}, err
+			}
+			return ExecOutput{
+				OutputText: fmt.Sprintf("Created managed worker %q (harness=%s, spec_pin=%s, task=%s). You will receive a <=2KB [WORKER COMPLETED] notice automatically when its run finishes.", resp.AgentID, resp.Harness, resp.SpecPin, resp.FoundingTaskID),
+			}, nil
 		}
 		meta, err := r.Sessions.CreateWorkerSession(ctx, r.SessionID, args.Title, targetCwd, args.Prompt, args.Template, args.Model, args.Effort, wt)
 		if err != nil {
@@ -1077,7 +1132,7 @@ func (r *Registry) runBashBounded(ctx context.Context, callID, command, cwd stri
 	if agentKey == "" {
 		agentKey = "native-bash"
 	}
-	cmd.Env = agentproc.SanitizeHarnessEnv(os.Environ(), extraEnv, nil, agentKey, agentToken)
+	cmd.Env = agentproc.SanitizeHarnessEnv(os.Environ(), extraEnv, agentproc.CrossHarnessCredEnvVars, agentKey, agentToken)
 	cmd.Stdout = pw
 	cmd.Stderr = pw
 	configureProcessGroup(cmd)
