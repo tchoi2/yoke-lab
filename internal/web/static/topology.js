@@ -18,6 +18,7 @@
     jumpSearch: '',
     jumpIncludeShells: false,
     jumpCollapsedSessions: new Set(),
+    jumpInitializedCollapse: false,
     jumpExpandedCaps: new Set(),
     jumpLoading: false,
 
@@ -348,12 +349,6 @@
 
     const q = state.jumpSearch.trim().toLowerCase();
     const leafNodes = snap.nodes.filter(n => n.kind === 'pane' || n.kind === 'agent' || n.kind === 'tawl_session');
-    const sessionNodesByName = new Map();
-    for (const n of snap.nodes) {
-      if (n.kind === 'tmux_session' && n.tmux_session) {
-        sessionNodesByName.set(n.tmux_session, n);
-      }
-    }
 
     // 1. Needs Attention strip at top of Jump tab listing EVERY waiting pane in server priority order!
     const waitingItems = leafNodes.filter(n => n.status === 'waiting' && matchesJumpSearch(n, q));
@@ -456,20 +451,41 @@
     }
 
     const sortedGroups = Array.from(groups.values()).filter(g => g.items.length > 0);
+    // Order flat Jump session groups by their own top pane priority (server-computed),
+    // so parent sessions with no direct waiting panes don't outrank sessions that directly need attention.
+    sortedGroups.sort((a, b) => {
+      const pa = (a.items[0] && a.items[0].priority) || 0;
+      const pb = (b.items[0] && b.items[0].priority) || 0;
+      if (pa !== pb) return pb - pa;
+      if (a.waitingCount !== b.waitingCount) return b.waitingCount - a.waitingCount;
+      if (a.activeCount !== b.activeCount) return b.activeCount - a.activeCount;
+      return a.key.localeCompare(b.key);
+    });
+
+    // On large hosts (>6 sessions), start non-waiting sessions collapsed for scannability.
+    if (!state.jumpInitializedCollapse && sortedGroups.length > 0) {
+      state.jumpInitializedCollapse = true;
+      if (sortedGroups.length > 6) {
+        for (const g of sortedGroups) {
+          if (g.waitingCount === 0) {
+            state.jumpCollapsedSessions.add(g.key);
+          }
+        }
+      }
+    }
 
     for (const g of sortedGroups) {
-      const isCollapsed = state.jumpCollapsedSessions.has(g.key);
-      const sessNode = sessionNodesByName.get(g.key);
-      const waitWins = (sessNode && Array.isArray(sessNode.waiting_windows) && sessNode.waiting_windows.length > 0)
-        ? sessNode.waiting_windows
-        : g.items.filter(x => x.status === 'waiting').map(x => ({
-            node_id: x.id,
-            tmux_session: x.tmux_session,
-            window_index: x.tmux_window_index || 0,
-            window_name: x.tmux_window || x.label,
-            tmux_target: x.tmux_target,
-            waiting_for: x.waiting_for,
-          }));
+      const isCollapsed = !q && state.jumpCollapsedSessions.has(g.key);
+      // In the flat Jump sidebar, scope waiting-window chips strictly to this session's own items
+      // (already sorted by canonical server priority) so child sessions' windows aren't duplicated on parent headers.
+      const waitWins = g.items.filter(x => x.status === 'waiting').map(x => ({
+        node_id: x.id,
+        tmux_session: x.tmux_session,
+        window_index: x.tmux_window_index || 0,
+        window_name: x.tmux_window || x.label,
+        tmux_target: x.tmux_target,
+        waiting_for: x.waiting_for,
+      }));
 
       const groupHeader = el('div', {
         className: 'jump-group-header',
@@ -510,7 +526,7 @@
             },
           }));
         }
-        const extra = Math.max(0, (sessNode ? sessNode.waiting_children : waitWins.length) - top.length);
+        const extra = Math.max(0, waitWins.length - top.length);
         if (extra > 0) {
           chipsWrap.appendChild(el('span', { className: 'ww-chip-more', text: `+${extra} more` }));
         }
