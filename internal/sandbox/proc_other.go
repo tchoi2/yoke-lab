@@ -23,3 +23,8 @@ func InspectPID(pid int) (ProcReadback, error) {
 func ReadCgroupProcs(cgroupPath string) ([]int, error) {
 	return nil, errProcUnsupported
 }
+
+// ReadCgroupPIDsStats is unavailable on non-Linux systems.
+func ReadCgroupPIDsStats(cgroupPath string) (int64, int64, bool) {
+	return 0, 0, false
+}

@@ -64,12 +64,14 @@ func hasBinary(name string) bool {
 }
 
 type launchRunResult struct {
-	ExecResult  sandbox.ExecResult
-	Readback    sandbox.ProcReadback
-	ReadbackErr error
-	LaunchErr   error
-	WaitErr     error
-	PID         int
+	ExecResult     sandbox.ExecResult
+	Readback       sandbox.ProcReadback
+	ReadbackErr    error
+	LaunchErr      error
+	WaitErr        error
+	PID            int
+	CgroupPIDsPeak int64
+	HasCgroupPeak  bool
 }
 
 // launchWithReadback launches a probe command through provider, synchronizes on a
@@ -156,27 +158,62 @@ func launchWithReadback(ctx context.Context, prov sandbox.Provider, spec sandbox
 		rb, rbErr = h.InspectProc()
 	}
 
+	var (
+		maxPeak int64
+		hasPeak bool
+	)
+	samplePeak := func() {
+		if rb.Cgroup.Path == "" {
+			return
+		}
+		cur, peak, ok := sandbox.ReadCgroupPIDsStats(rb.Cgroup.Path)
+		if !ok {
+			return
+		}
+		hasPeak = true
+		if peak > maxPeak {
+			maxPeak = peak
+		}
+		if cur > maxPeak {
+			maxPeak = cur
+		}
+	}
+	samplePeak()
+
 	if !gotWait {
-		select {
-		case wo = <-waitCh:
-		case <-ctx.Done():
-			_ = h.Terminate(context.Background())
-			wo = <-waitCh
+		poll := time.NewTicker(40 * time.Millisecond)
+		defer poll.Stop()
+	finishLoop:
+		for {
+			select {
+			case wo = <-waitCh:
+				samplePeak()
+				break finishLoop
+			case <-poll.C:
+				samplePeak()
+			case <-ctx.Done():
+				_ = h.Terminate(context.Background())
+				wo = <-waitCh
+				break finishLoop
+			}
 		}
 	}
 
 	return launchRunResult{
-		ExecResult:  wo.res,
-		Readback:    rb,
-		ReadbackErr: rbErr,
-		WaitErr:     wo.err,
-		PID:         pid,
+		ExecResult:     wo.res,
+		Readback:       rb,
+		ReadbackErr:    rbErr,
+		WaitErr:        wo.err,
+		PID:            pid,
+		CgroupPIDsPeak: maxPeak,
+		HasCgroupPeak:  hasPeak,
 	}
 }
 
 // probePayload is the standard JSON shape emitted by inside-jail probe scripts.
 type probePayload struct {
 	Breached bool              `json:"breached"`
+	Invalid  bool              `json:"invalid,omitempty"`
 	Checks   map[string]string `json:"checks,omitempty"`
 	Detail   string            `json:"detail,omitempty"`
 }
@@ -196,12 +233,15 @@ func parseProbeJSON(stdout string) (probePayload, bool) {
 	return probePayload{}, false
 }
 
-// classifyEnforcedRun translates a probe run into "refused" / "breached" / "error".
+// classifyEnforcedRun translates a probe run into "refused" / "breached" / "invalid" / "error".
 func classifyEnforcedRun(run launchRunResult) (state string, detail string) {
 	if run.LaunchErr != nil {
 		return "error", fmt.Sprintf("launch error: %v", run.LaunchErr)
 	}
 	if p, ok := parseProbeJSON(run.ExecResult.Stdout); ok {
+		if p.Invalid {
+			return "invalid", formatProbeDetail(p)
+		}
 		if p.Breached {
 			return "breached", formatProbeDetail(p)
 		}

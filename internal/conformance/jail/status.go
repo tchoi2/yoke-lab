@@ -44,6 +44,7 @@ func EvaluateProperty(meta PropertyMeta, providerLevel string, prereqSupported b
 
 	refusedCount := 0
 	breachedCount := 0
+	invalidEnfCount := 0
 	enforcedErrCount := 0
 	controlDetected := 0
 	controlFailed := 0
@@ -54,6 +55,8 @@ func EvaluateProperty(meta PropertyMeta, providerLevel string, prereqSupported b
 			refusedCount++
 		case "breached":
 			breachedCount++
+		case "invalid":
+			invalidEnfCount++
 		default:
 			enforcedErrCount++
 		}
@@ -68,6 +71,9 @@ func EvaluateProperty(meta PropertyMeta, providerLevel string, prereqSupported b
 	res.EnforcedSummary = fmt.Sprintf("%d/%d refused", refusedCount, total)
 	if breachedCount > 0 {
 		res.EnforcedSummary = fmt.Sprintf("%d/%d breached", breachedCount, total)
+	}
+	if invalidEnfCount > 0 {
+		res.EnforcedSummary = fmt.Sprintf("%d invalid, %d/%d refused", invalidEnfCount, refusedCount, total)
 	}
 	if enforcedErrCount > 0 {
 		res.EnforcedSummary = fmt.Sprintf("%d err, %d/%d refused", enforcedErrCount, refusedCount, total)
@@ -90,7 +96,7 @@ func EvaluateProperty(meta PropertyMeta, providerLevel string, prereqSupported b
 	case enforcedErrCount > 0 && prereqSupported:
 		res.Status = conformance.StatusFail
 		res.Detail = buildFailureDetail(probes, readbackIssues, readbackNotes)
-	case total == 0 || controlFailed > 0:
+	case total == 0 || controlFailed > 0 || invalidEnfCount > 0:
 		res.Status = conformance.StatusInvalid
 		res.Detail = buildInvalidDetail(probes)
 	case breachedCount > 0 || !res.ReadbackOK || provRank < 2:
@@ -120,6 +126,9 @@ func summarizeControls(probes []ProbeOutcome) string {
 func buildInvalidDetail(probes []ProbeOutcome) string {
 	var parts []string
 	for _, p := range probes {
+		if p.Enforced == "invalid" {
+			parts = append(parts, fmt.Sprintf("%s(%s) enforced invalid: %s", p.Name, p.Language, p.Detail))
+		}
 		if p.Control != "detected" {
 			msg := p.ControlDetail
 			if msg == "" {
@@ -131,7 +140,7 @@ func buildInvalidDetail(probes []ProbeOutcome) string {
 	if len(parts) == 0 {
 		return "no probes executed"
 	}
-	return "control failed to detect weakness: " + strings.Join(parts, "; ")
+	return "invalid probe or control failed to detect weakness: " + strings.Join(parts, "; ")
 }
 
 func buildFailureDetail(probes []ProbeOutcome, rbIssues, rbNotes []string) string {

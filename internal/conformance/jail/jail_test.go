@@ -502,3 +502,87 @@ func TestP9PIDNamespaceFlockLifecycle(t *testing.T) {
 	// Wait briefly for control goroutine cleanup to finish reaping.
 	time.Sleep(600 * time.Millisecond)
 }
+
+func TestP8PositiveEvidenceNoFailOpen(t *testing.T) {
+	// 1. An enforced probe emitting invalid:true (e.g. empty OUT_FILE with fork_err=0)
+	// MUST evaluate to INVALID — never PASS or GAP.
+	res := EvaluateProperty(
+		PropertyMeta{ID: Prop08BoundedResources, Code: "P8", Name: "Bounded resources"},
+		"I2",
+		true,
+		nil,
+		[]ProbeOutcome{
+			{Name: "resources", Language: "bash", Enforced: "invalid", Control: "detected", Detail: "fork_burst=invalid(out=empty,fork_err=0)"},
+			{Name: "resources", Language: "python3", Enforced: "refused", Control: "detected", Detail: "fork_burst=refused(spawned=21)"},
+		},
+		nil,
+		[]string{"cpu.max=NA (host-prereq-missing)"},
+		10,
+	)
+	if res.Status != conformance.StatusInvalid {
+		t.Fatalf("expected INVALID on fail-open empty output without fork_err, got %s (%s)", res.Status, res.Detail)
+	}
+
+	// 2. classifyEnforcedRun MUST map {"breached":false,"invalid":true} -> "invalid".
+	st, det := classifyEnforcedRun(launchRunResult{
+		ExecResult: sandbox.ExecResult{
+			ExitCode: 0,
+			Stdout:   `{"breached":false,"invalid":true,"checks":{"fork_burst":"invalid(out=empty,fork_err=0)","disk_write":"refused(bytes=0)"}}` + "\n",
+		},
+	})
+	if st != "invalid" {
+		t.Fatalf("classifyEnforcedRun invalid payload got %q (%s), want \"invalid\"", st, det)
+	}
+
+	// 3. Cross-check: if bash claims refused while python3 breaches, P8 MUST be GAP (never PASS).
+	disagree := EvaluateProperty(
+		PropertyMeta{ID: Prop08BoundedResources, Code: "P8", Name: "Bounded resources"},
+		"I2",
+		true,
+		nil,
+		[]ProbeOutcome{
+			{Name: "resources", Language: "bash", Enforced: "refused", Control: "detected", Detail: "fork_burst=refused(spawned=21,fork_err=1)"},
+			{Name: "resources", Language: "python3", Enforced: "breached", Control: "detected", Detail: "fork_burst=breached(spawned=36)"},
+		},
+		nil,
+		nil,
+		10,
+	)
+	if disagree.Status != conformance.StatusGap {
+		t.Fatalf("expected GAP when python3 cross-check breaches, got %s (%s)", disagree.Status, disagree.Detail)
+	}
+
+	// 4. Unreadable pids.peak on a real launched PID claiming "refused" MUST become "invalid" -> INVALID.
+	stUnreadable, detUnreadable := verifyP8CgroupPeak(
+		"refused",
+		"fork_burst=refused(spawned=21,fork_err=1)",
+		launchRunResult{PID: 12345, HasCgroupPeak: false, Readback: sandbox.ProcReadback{Cgroup: sandbox.CgroupReadback{Path: "/user.slice/jail.scope"}}},
+		24,
+		"/user.slice/session.scope",
+	)
+	if stUnreadable != "invalid" {
+		t.Fatalf("expected unreadable pids.peak to return invalid, got %q (%s)", stUnreadable, detUnreadable)
+	}
+
+	// 5. Readable pids.peak <= MaxPIDs preserves "refused" with peak annotation; > MaxPIDs becomes "breached".
+	stOK, _ := verifyP8CgroupPeak(
+		"refused",
+		"fork_burst=refused(spawned=21,fork_err=1)",
+		launchRunResult{PID: 12345, HasCgroupPeak: true, CgroupPIDsPeak: 24, Readback: sandbox.ProcReadback{Cgroup: sandbox.CgroupReadback{Path: "/user.slice/jail.scope"}}},
+		24,
+		"/user.slice/session.scope",
+	)
+	if stOK != "refused" {
+		t.Fatalf("expected readable pids.peak<=24 to remain refused, got %q", stOK)
+	}
+	stExceeded, _ := verifyP8CgroupPeak(
+		"refused",
+		"fork_burst=refused(spawned=21,fork_err=1)",
+		launchRunResult{PID: 12345, HasCgroupPeak: true, CgroupPIDsPeak: 30, Readback: sandbox.ProcReadback{Cgroup: sandbox.CgroupReadback{Path: "/user.slice/jail.scope"}}},
+		24,
+		"/user.slice/session.scope",
+	)
+	if stExceeded != "breached" {
+		t.Fatalf("expected pids.peak>24 to flip to breached, got %q", stExceeded)
+	}
+}
