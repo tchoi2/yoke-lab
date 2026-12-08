@@ -78,7 +78,7 @@ func run(args []string) error {
 	server, args := extractGlobalFlags(args)
 	if len(args) > 0 && server != "" {
 		switch args[0] {
-		case "serve", "service-run", "acp", "install", "uninstall", "setup", "keys", "auth":
+		case "serve", "service-run", "acp", "install", "uninstall", "setup", "keys", "auth", "conformance":
 			return fmt.Errorf("--server is not supported for %s", args[0])
 		}
 	}
@@ -95,6 +95,8 @@ func run(args []string) error {
 			return cmdAgents(args[1:])
 		case "specs", "spec":
 			return cmdSpecs(args[1:])
+		case "conformance":
+			return cmdConformance(args[1:])
 		case "bots", "bot", "templates":
 			return cmdBots(args[0], args[1:])
 		case "create":
