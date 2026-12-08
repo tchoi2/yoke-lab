@@ -37,11 +37,12 @@ type ExecResult struct {
 
 // ResourceLimits specifies cgroup v2 and rlimit bounds for a jailed process (P8).
 type ResourceLimits struct {
-	MaxPIDs          int64 `json:"max_pids,omitempty"`
-	MaxMemoryBytes   int64 `json:"max_memory_bytes,omitempty"`
-	MaxCPUPercent    int   `json:"max_cpu_percent,omitempty"`
-	MaxFileSizeBytes int64 `json:"max_file_size_bytes,omitempty"`
-	TmpfsSizeBytes   int64 `json:"tmpfs_size_bytes,omitempty"`
+	MaxPIDs           int64 `json:"max_pids,omitempty"`
+	MaxMemoryBytes    int64 `json:"max_memory_bytes,omitempty"`
+	MaxCPUPercent     int   `json:"max_cpu_percent,omitempty"`
+	MaxFileSizeBytes  int64 `json:"max_file_size_bytes,omitempty"`
+	MaxWorkspaceBytes int64 `json:"max_workspace_bytes,omitempty"`
+	TmpfsSizeBytes    int64 `json:"tmpfs_size_bytes,omitempty"`
 }
 
 // NetworkSpec defines network namespace and broker routing constraints (P5, P6).

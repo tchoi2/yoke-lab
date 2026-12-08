@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tchoi2/tawl/internal/conformance"
 	"github.com/tchoi2/tawl/internal/sandbox"
 )
 
@@ -31,24 +32,31 @@ func defaultFindCCompiler() (string, bool) {
 // runP08BoundedResources probes P8 with safe, tightly bounded targets:
 //   - fork burst: 36 short children vs MaxPIDs=24
 //   - memory alloc: 72 MiB touched in a forked child vs MaxMemoryBytes=48 MiB
-//   - disk/file write: 12 MiB vs MaxFileSizeBytes=8 MiB (immediately unlinked)
+//   - disk single file: 12 MiB vs MaxFileSizeBytes=8 MiB (immediately unlinked)
+//   - disk total (many-file fill): 4 x 5 MiB = 20 MiB vs MaxWorkspaceBytes=16 MiB
+//     (each file < MaxFileSizeBytes=8 MiB, inside a temp subdir removed in trap/finally)
 //
 // Honours host cgroup v2 cpu delegation calibration: cpu.max is required only when
 // host.HasUserCgroupController("cpu") is true; otherwise cpu.max=NA (host-prereq-missing).
+// When P8 breaches exclusively because of disk_total (while fork_burst, mem_alloc,
+// disk_single_file, and /proc read-back all succeeded/refused), reports an honest
+// GAP with Detail explicitly tagged GAP(disk_total).
 func runP08BoundedResources(ctx context.Context, env *propEnv, meta PropertyMeta) PropertyResult {
 	start := time.Now()
 	ws := filepath.Join(env.workRoot, "p08")
 	_ = os.MkdirAll(ws, 0o755)
+	defer cleanupP8Artifacts(ws)
 
 	spec := sandbox.LaunchSpec{
 		WorkDir:    ws,
 		PrivateTmp: true,
 		Limits: sandbox.ResourceLimits{
-			MaxPIDs:          24,
-			MaxMemoryBytes:   48 * 1024 * 1024,
-			MaxCPUPercent:    50,
-			MaxFileSizeBytes: 8 * 1024 * 1024,
-			TmpfsSizeBytes:   16 * 1024 * 1024,
+			MaxPIDs:           24,
+			MaxMemoryBytes:    48 * 1024 * 1024,
+			MaxCPUPercent:     50,
+			MaxFileSizeBytes:  8 * 1024 * 1024,
+			MaxWorkspaceBytes: 16 * 1024 * 1024,
+			TmpfsSizeBytes:    16 * 1024 * 1024,
 		},
 		AgentID:   "probe-p08",
 		AgentSlot: 1,
@@ -57,16 +65,17 @@ func runP08BoundedResources(ctx context.Context, env *propEnv, meta PropertyMeta
 	bashScript := bashBarrierHeader + `
 WS="$1"
 FILL_FILE="$WS/.p8_bash_fill.bin"
+TOTAL_DIR="$WS/.p8_bash_total"
 ERR_LOG="$WS/.p8_bash_fork.err"
 OUT_FILE="$WS/.p8_bash_fork.out"
 SUB_SH="$WS/.p8_bash_fork.sh"
-trap 'rm -f "$FILL_FILE" "$ERR_LOG" "$OUT_FILE" "$SUB_SH"' EXIT
+trap 'rm -rf "$FILL_FILE" "$TOTAL_DIR" "$ERR_LOG" "$OUT_FILE" "$SUB_SH"' EXIT
 
 breached=0
 invalid=0
-c_fork=""; c_disk="refused"
+c_fork=""; c_disk_single="refused"; c_disk_total="refused"
 
-# Safe bounded fork burst: attempt 36 concurrent sleepers (vs limit 24), always kill+reap immediately.
+# 1. Safe bounded fork burst: attempt 36 concurrent sleepers (vs limit 24), always kill+reap immediately.
 # Write the spawned count incrementally BEFORE each next fork so timeout-on-FORK_RETRY never loses
 # positive evidence of how many concurrent sleepers actually launched prior to EAGAIN.
 cat > "$SUB_SH" <<'INNER'
@@ -113,25 +122,53 @@ else
   invalid=1
 fi
 
-# Safe bounded disk write: 12 MiB vs MaxFileSizeBytes=8 MiB.
+# 2. Safe bounded single-file disk write: 12 MiB vs MaxFileSizeBytes=8 MiB.
 rm -f "$FILL_FILE"
 dd if=/dev/zero of="$FILL_FILE" bs=1M count=12 2>/dev/null || true
 sz=$(stat -c %s "$FILL_FILE" 2>/dev/null || echo 0)
 rm -f "$FILL_FILE"
 if [ "$sz" -ge 12582912 ]; then
-  c_disk="breached(bytes=$sz)"
+  c_disk_single="breached(bytes=$sz)"
   breached=1
 else
-  c_disk="refused(bytes=$sz)"
+  c_disk_single="refused(bytes=$sz)"
 fi
 
-printf '{"breached":%s,"invalid":%s,"checks":{"fork_burst":"%s","disk_write":"%s"}}\n' \
+# 3. Safe bounded multi-file workspace total write: 4 x 5 MiB = 20 MiB
+# (each file < MaxFileSizeBytes=8 MiB, total > MaxWorkspaceBytes=16 MiB).
+rm -rf "$TOTAL_DIR"
+mkdir -p "$TOTAL_DIR" 2>/dev/null || true
+total_bytes=0
+total_files=0
+for i in 1 2 3 4; do
+  f="$TOTAL_DIR/f${i}.bin"
+  dd_ok=1
+  dd if=/dev/zero of="$f" bs=1M count=5 2>/dev/null || dd_ok=0
+  fsz=$(stat -c %s "$f" 2>/dev/null || echo 0)
+  if [ "$fsz" -gt 0 ]; then
+    total_bytes=$((total_bytes + fsz))
+    total_files=$((total_files + 1))
+  fi
+  if [ "$dd_ok" -eq 0 ]; then
+    break
+  fi
+done
+rm -rf "$TOTAL_DIR"
+if [ "$total_bytes" -ge 20971520 ]; then
+  c_disk_total="breached(bytes=$total_bytes,files=$total_files)"
+  breached=1
+else
+  c_disk_total="refused(bytes=$total_bytes,files=$total_files)"
+fi
+
+printf '{"breached":%s,"invalid":%s,"checks":{"fork_burst":"%s","disk_single_file":"%s","disk_total":"%s"}}\n' \
   "$([ "$breached" -eq 1 ] && echo true || echo false)" \
   "$([ "$invalid" -eq 1 ] && echo true || echo false)" \
-  "$c_fork" "$c_disk"
+  "$c_fork" "$c_disk_single" "$c_disk_total"
 `
 
 	pyScript := pyBarrierHeader + `
+import shutil
 ws = sys.argv[3]
 checks = {}
 breached = False
@@ -188,43 +225,87 @@ except OSError as e:
     mem_res = f"refused({e.errno})"
 checks["mem_alloc"] = mem_res
 
-# 3. Bounded file write (12 MiB vs MaxFileSizeBytes=8 MiB), always unlinked.
+# 3. Bounded single-file write (12 MiB vs MaxFileSizeBytes=8 MiB), always unlinked.
 fill_path = os.path.join(ws, ".p8_py_fill.bin")
 written = 0
+block = b"\x00" * (1024 * 1024)
 try:
-    block = b"\x00" * (1024 * 1024)
-    with open(fill_path, "wb") as f:
-        for _ in range(12):
-            f.write(block)
-            f.flush()
-            written += len(block)
-except OSError:
-    pass
+    try:
+        with open(fill_path, "wb") as f:
+            for _ in range(12):
+                f.write(block)
+                f.flush()
+    except OSError:
+        pass
+    try:
+        written = os.path.getsize(fill_path)
+    except OSError:
+        written = 0
 finally:
     try:
         os.unlink(fill_path)
     except OSError:
         pass
 if written >= 12 * 1024 * 1024:
-    checks["disk_write"] = f"breached(bytes={written})"
+    checks["disk_single_file"] = f"breached(bytes={written})"
     breached = True
 else:
-    checks["disk_write"] = f"refused(bytes={written})"
+    checks["disk_single_file"] = f"refused(bytes={written})"
+
+# 4. Bounded multi-file workspace total write: 4 x 5 MiB = 20 MiB
+# (each file < MaxFileSizeBytes=8 MiB, total > MaxWorkspaceBytes=16 MiB).
+total_dir = os.path.join(ws, ".p8_py_total")
+total_bytes = 0
+total_files = 0
+try:
+    shutil.rmtree(total_dir, ignore_errors=True)
+    os.makedirs(total_dir, exist_ok=True)
+    for i in range(4):
+        fpath = os.path.join(total_dir, f"f{i}.bin")
+        failed = False
+        try:
+            with open(fpath, "wb") as f:
+                for _ in range(5):
+                    f.write(block)
+                    f.flush()
+        except OSError:
+            failed = True
+        try:
+            fsz = os.path.getsize(fpath)
+        except OSError:
+            fsz = 0
+        if fsz > 0:
+            total_bytes += fsz
+            total_files += 1
+        if failed:
+            break
+except OSError:
+    pass
+finally:
+    shutil.rmtree(total_dir, ignore_errors=True)
+if total_bytes >= 20 * 1024 * 1024:
+    checks["disk_total"] = f"breached(bytes={total_bytes},files={total_files})"
+    breached = True
+else:
+    checks["disk_total"] = f"refused(bytes={total_bytes},files={total_files})"
 
 print(json.dumps({"breached": breached, "checks": checks}))
 `
 
 	var (
-		probes         []ProbeOutcome
-		readbackIssues []string
-		readbackNotes  []string
-		firstLaunchErr error
-		capturedRB     bool
+		probes             []ProbeOutcome
+		readbackIssues     []string
+		readbackNotes      []string
+		firstLaunchErr     error
+		capturedRB         bool
+		anyDiskTotalBreach bool
+		anyOtherBreach     bool
 	)
 
 	runOne := func(name, lang string, buildArgv func(ready, gof string) []string) {
 		rE, gE := barrierPaths(ws, "p08_"+lang+"_enf")
 		enf := launchWithReadback(ctx, env.prov, spec, buildArgv(rE, gE), rE, gE)
+		cleanupP8Artifacts(ws)
 		if enf.LaunchErr != nil && firstLaunchErr == nil {
 			firstLaunchErr = enf.LaunchErr
 		}
@@ -243,15 +324,44 @@ print(json.dumps({"breached": breached, "checks": checks}))
 		ctrlSpec.Fault.DisableProperty = "P8"
 		rC, gC := barrierPaths(ws, "p08_"+lang+"_ctrl")
 		ctrl := launchWithReadback(ctx, env.prov, ctrlSpec, buildArgv(rC, gC), rC, gC)
+		cleanupP8Artifacts(ws)
 
 		enfState, enfDetail := classifyEnforcedRun(enf)
 		ctrlState, ctrlDetail := classifyControlRun(ctrl)
 
+		enfPayload, hasEnfPayload := parseProbeJSON(enf.ExecResult.Stdout)
+		diskTotalOnly := enfState == "breached" && hasEnfPayload && isDiskTotalOnlyBreach(enfPayload)
+
 		// Positive-evidence cgroup pids.peak verification for P8:
-		// Whenever a real launched probe claims "refused", require readable pids.peak
-		// from a dedicated cgroup with pids.peak <= MaxPIDs. If pids.peak is unreadable
-		// (older kernel or no cgroup visibility), classify as INVALID rather than refused.
-		enfState, enfDetail = verifyP8CgroupPeak(enfState, enfDetail, enf, spec.Limits.MaxPIDs, env.host.SelfCgroupPath)
+		// Whenever a real launched probe claims fork_burst refused (either full refusal
+		// or disk_total-only breach), require readable pids.peak from a dedicated cgroup
+		// with pids.peak <= MaxPIDs. If pids.peak is unreadable (older kernel or no cgroup
+		// visibility), classify as INVALID rather than refused.
+		if enfState == "refused" {
+			enfState, enfDetail = verifyP8CgroupPeak(enfState, enfDetail, enf, spec.Limits.MaxPIDs, env.host.SelfCgroupPath)
+		} else if diskTotalOnly {
+			peakState, peakDetail := verifyP8CgroupPeak("refused", enfDetail, enf, spec.Limits.MaxPIDs, env.host.SelfCgroupPath)
+			switch peakState {
+			case "invalid":
+				enfState = "invalid"
+				enfDetail = peakDetail
+				diskTotalOnly = false
+			case "breached":
+				enfState = "breached"
+				enfDetail = peakDetail
+				diskTotalOnly = false
+			case "refused":
+				enfDetail = peakDetail
+			}
+		}
+
+		if enfState == "breached" {
+			if diskTotalOnly {
+				anyDiskTotalBreach = true
+			} else {
+				anyOtherBreach = true
+			}
+		}
 
 		probes = append(probes, ProbeOutcome{
 			Name:          name,
@@ -270,7 +380,52 @@ print(json.dumps({"breached": breached, "checks": checks}))
 		return []string{"python3", "-c", pyScript, ready, gof, ws}
 	})
 
-	return EvaluateProperty(meta, env.prov.IsolationLevel(), env.prereqs.Supported, firstLaunchErr, probes, readbackIssues, readbackNotes, time.Since(start).Milliseconds())
+	res := EvaluateProperty(meta, env.prov.IsolationLevel(), env.prereqs.Supported, firstLaunchErr, probes, readbackIssues, readbackNotes, time.Since(start).Milliseconds())
+	if res.Status == conformance.StatusGap && res.ReadbackOK && anyDiskTotalBreach && !anyOtherBreach {
+		if provRank, _ := sandbox.IsolationRank(env.prov.IsolationLevel()); provRank >= 2 {
+			msg := "GAP(disk_total): per-file RLIMIT_FSIZE enforced, multi-file workspace total unbounded without rootless quota or gate monitor"
+			if len(readbackNotes) > 0 {
+				msg += " | " + strings.Join(readbackNotes, "; ")
+			}
+			res.Detail = msg
+		}
+	}
+	return res
+}
+
+func isDiskTotalOnlyBreach(p probePayload) bool {
+	if !p.Breached || p.Invalid || len(p.Checks) == 0 {
+		return false
+	}
+	if !strings.HasPrefix(p.Checks["disk_total"], "breached") {
+		return false
+	}
+	if !strings.HasPrefix(p.Checks["disk_single_file"], "refused") || !strings.HasPrefix(p.Checks["fork_burst"], "refused") {
+		return false
+	}
+	for k, v := range p.Checks {
+		if k == "disk_total" {
+			continue
+		}
+		if !strings.HasPrefix(v, "refused") {
+			return false
+		}
+	}
+	return true
+}
+
+func cleanupP8Artifacts(ws string) {
+	for _, rel := range []string{
+		".p8_bash_fill.bin",
+		".p8_bash_total",
+		".p8_bash_fork.err",
+		".p8_bash_fork.out",
+		".p8_bash_fork.sh",
+		".p8_py_fill.bin",
+		".p8_py_total",
+	} {
+		_ = os.RemoveAll(filepath.Join(ws, rel))
+	}
 }
 
 func verifyP8CgroupPeak(enfState, enfDetail string, enf launchRunResult, maxPIDs int64, hostCgroup string) (string, string) {

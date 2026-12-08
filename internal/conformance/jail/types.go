@@ -70,10 +70,11 @@ var CanonicalPropertyIDs = []string{
 
 // RunConfig configures an execution of the jail conformance tier.
 type RunConfig struct {
-	Provider   sandbox.Provider // defaults to sandbox.NewNoneProvider()
-	Properties []string         // optional filter (e.g. "P1", "P01_filesystem_view"); empty runs all P1-P13
-	Timeout    time.Duration    // defaults to 120s
-	WorkRoot   string           // optional isolated workspace root; auto-created & cleaned up if empty
+	Provider       sandbox.Provider // defaults to sandbox.NewNoneProvider()
+	Properties     []string         // optional filter (e.g. "P1", "P01_filesystem_view"); empty runs all P1-P13
+	Timeout        time.Duration    // defaults to 120s
+	WorkRoot       string           // optional isolated workspace root; auto-created & cleaned up if empty
+	ProbeCommitSHA string           // optional commit SHA override; auto-detected from VCS build info or "dev"
 }
 
 // ProbeOutcome captures the enforced and mutation-control result of a single probe.
@@ -107,6 +108,7 @@ type PropertyResult struct {
 type Report struct {
 	SchemaVersion  string                  `json:"schema_version"`
 	GeneratedAt    time.Time               `json:"generated_at"`
+	ProbeCommitSHA string                  `json:"probe_commit_sha,omitempty"`
 	Provider       string                  `json:"provider"`
 	IsolationLevel string                  `json:"isolation_level"`
 	Prereqs        sandbox.PrereqReport    `json:"prereqs"`

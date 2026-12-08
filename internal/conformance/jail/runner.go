@@ -4,12 +4,46 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"runtime/debug"
 	"strings"
 	"time"
 
 	"github.com/tchoi2/tawl/internal/conformance"
 	"github.com/tchoi2/tawl/internal/sandbox"
 )
+
+// readBuildInfo is overridden in unit tests to verify VCS build-info parsing.
+var readBuildInfo = debug.ReadBuildInfo
+
+// detectProbeCommitSHA returns the VCS revision from Go build info (shortened
+// to 12 hex chars, with "-dirty" appended when vcs.modified is true), falling
+// back cleanly to "dev" when build info lacks VCS metadata.
+func detectProbeCommitSHA() string {
+	info, ok := readBuildInfo()
+	if !ok || info == nil {
+		return "dev"
+	}
+	var rev string
+	var modified bool
+	for _, s := range info.Settings {
+		switch s.Key {
+		case "vcs.revision":
+			rev = strings.TrimSpace(s.Value)
+		case "vcs.modified":
+			modified = strings.TrimSpace(s.Value) == "true"
+		}
+	}
+	if rev == "" {
+		return "dev"
+	}
+	if len(rev) > 12 {
+		rev = rev[:12]
+	}
+	if modified {
+		rev += "-dirty"
+	}
+	return rev
+}
 
 // Run executes the M3 jail conformance suite (P1-P13) against cfg.Provider
 // inside isolated throwaway temporary directories, running multi-language
@@ -64,9 +98,15 @@ func Run(ctx context.Context, cfg RunConfig) (Report, error) {
 		userSystemd: hasUserSystemd(),
 	}
 
+	probeSHA := strings.TrimSpace(cfg.ProbeCommitSHA)
+	if probeSHA == "" {
+		probeSHA = detectProbeCommitSHA()
+	}
+
 	report := Report{
 		SchemaVersion:  SchemaVersion,
 		GeneratedAt:    time.Now().UTC(),
+		ProbeCommitSHA: probeSHA,
 		Provider:       prov.Name(),
 		IsolationLevel: prov.IsolationLevel(),
 		Prereqs:        prereqs,

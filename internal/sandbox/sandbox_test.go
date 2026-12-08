@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -420,5 +421,136 @@ func TestNoneProviderMinIsolationAndSleepDetached(t *testing.T) {
 	}
 	if err := syscall.Kill(detachedPID, 0); err != nil {
 		t.Fatalf("expected detached child %d to survive NoneProvider.Sleep (proving I1 gap), got kill(0) err: %v", detachedPID, err)
+	}
+}
+
+func TestP8ReadbackTmpfsAndRLimitFSizeAndMaxWorkspaceBytes(t *testing.T) {
+	// 1. Verify ResourceLimits.MaxWorkspaceBytes JSON serialization.
+	lim := ResourceLimits{
+		MaxPIDs:           24,
+		MaxMemoryBytes:    48 * 1024 * 1024,
+		MaxFileSizeBytes:  8 * 1024 * 1024,
+		MaxWorkspaceBytes: 16 * 1024 * 1024,
+		TmpfsSizeBytes:    16 * 1024 * 1024,
+	}
+	raw, err := json.Marshal(lim)
+	if err != nil {
+		t.Fatalf("json.Marshal(ResourceLimits): %v", err)
+	}
+	if !strings.Contains(string(raw), `"max_workspace_bytes":16777216`) {
+		t.Fatalf("expected max_workspace_bytes in JSON, got: %s", string(raw))
+	}
+	var decoded ResourceLimits
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal(ResourceLimits): %v", err)
+	}
+	if decoded.MaxWorkspaceBytes != 16*1024*1024 {
+		t.Fatalf("MaxWorkspaceBytes round-trip got %d want %d", decoded.MaxWorkspaceBytes, 16*1024*1024)
+	}
+
+	daemonNS := NamespaceSet{Mnt: 1001, PID: 1002, Cgroup: 1007}
+	hostNoCPU := HostFingerprint{
+		OS:                    "linux",
+		Arch:                  "amd64",
+		CgroupV2:              true,
+		SelfCgroupPath:        "/user.slice/user-1000.slice/session-1.scope",
+		UserCgroupControllers: []string{"memory", "pids"},
+		UserCgroupDelegated:   []string{"memory", "pids"},
+	}
+	spec := LaunchSpec{
+		WorkDir:    "/work",
+		PrivateTmp: true,
+		Limits:     lim,
+	}
+	baseRB := ProcReadback{
+		PID:             4242,
+		Namespaces:      NamespaceSet{Mnt: 2001, PID: 2002, Cgroup: 2007},
+		RLimitFSizeSoft: 8 * 1024 * 1024,
+		RLimitFSizeHard: 8 * 1024 * 1024,
+		Cgroup: CgroupReadback{
+			Path:      "/user.slice/user-1000.slice/user@1000.service/tawl-jail.scope",
+			PIDsMax:   "24",
+			MemoryMax: strconv.Itoa(48 * 1024 * 1024),
+		},
+		Mounts: []MountEntry{
+			{MountPoint: "/", Root: "/", FSType: "tmpfs", MountSource: "tmpfs", MountOptions: []string{"ro"}},
+			{MountPoint: "/tmp", Root: "/", FSType: "tmpfs", MountSource: "tmpfs", MountOptions: []string{"rw"}, SuperOptions: []string{"size=16384k"}},
+		},
+	}
+
+	// 2. Sized /tmp tmpfs (bwrap >=0.7) + finite memory.max + RLIMIT_FSIZE -> 0 mismatches, no /tmp note.
+	if mm, nn := VerifyPropertyReadback("P8", spec, VerifySpec{}, hostNoCPU, daemonNS, baseRB); len(mm) != 0 {
+		t.Fatalf("expected 0 mismatches with sized /tmp tmpfs, got: %v", mm)
+	} else if strings.Contains(strings.Join(nn, " "), "/tmp tmpfs") {
+		t.Fatalf("did not expect /tmp tmpfs note when size= is set, got notes: %v", nn)
+	}
+
+	// 3. Unsized /tmp tmpfs (bwrap 0.6.1) + finite memory.max + RLIMIT_FSIZE -> 0 mismatches + note.
+	rbNoSize := baseRB
+	rbNoSize.Mounts = []MountEntry{
+		{MountPoint: "/", Root: "/", FSType: "tmpfs", MountSource: "tmpfs", MountOptions: []string{"ro"}},
+		{MountPoint: "/tmp", Root: "/", FSType: "tmpfs", MountSource: "tmpfs", MountOptions: []string{"rw"}},
+	}
+	mmNoSize, nnNoSize := VerifyPropertyReadback("P8", spec, VerifySpec{}, hostNoCPU, daemonNS, rbNoSize)
+	if len(mmNoSize) != 0 {
+		t.Fatalf("expected 0 mismatches for bwrap 0.6.1 unsized /tmp tmpfs with finite memory.max, got: %v", mmNoSize)
+	}
+	if !strings.Contains(strings.Join(nnNoSize, " "), "/tmp tmpfs lacks size=") {
+		t.Fatalf("expected note when /tmp tmpfs lacks size=, got: %v", nnNoSize)
+	}
+
+	// 4. Unsized /tmp tmpfs + unbounded memory.max -> mismatch.
+	rbNoSizeNoMem := rbNoSize
+	rbNoSizeNoMem.Cgroup.MemoryMax = "max"
+	mmNoSizeNoMem, _ := VerifyPropertyReadback("P8", spec, VerifySpec{}, hostNoCPU, daemonNS, rbNoSizeNoMem)
+	if !strings.Contains(strings.Join(mmNoSizeNoMem, " | "), "/tmp tmpfs lacks size=") {
+		t.Fatalf("expected /tmp tmpfs + unbounded memory.max mismatch, got: %v", mmNoSizeNoMem)
+	}
+
+	// 5. Oversized /tmp tmpfs (64 MiB > TmpfsSizeBytes=16 MiB) -> mismatch.
+	rbOversizedTmp := baseRB
+	rbOversizedTmp.Mounts = []MountEntry{
+		{MountPoint: "/tmp", Root: "/", FSType: "tmpfs", MountSource: "tmpfs", MountOptions: []string{"rw"}, SuperOptions: []string{"size=65536k"}},
+	}
+	mmOver, _ := VerifyPropertyReadback("P8", spec, VerifySpec{}, hostNoCPU, daemonNS, rbOversizedTmp)
+	if !strings.Contains(strings.Join(mmOver, " | "), "exceeds TmpfsSizeBytes") {
+		t.Fatalf("expected oversized /tmp tmpfs mismatch, got: %v", mmOver)
+	}
+
+	// 6. Non-tmpfs /tmp (ext4 bind) even with RLIMIT_FSIZE -> mismatch.
+	rbExt4Tmp := baseRB
+	rbExt4Tmp.Mounts = []MountEntry{
+		{MountPoint: "/tmp", Root: "/tmp", FSType: "ext4", MountSource: "/dev/root", MountOptions: []string{"rw"}},
+	}
+	mmExt4, _ := VerifyPropertyReadback("P8", spec, VerifySpec{}, hostNoCPU, daemonNS, rbExt4Tmp)
+	if !strings.Contains(strings.Join(mmExt4, " | "), "not a private tmpfs") {
+		t.Fatalf("expected non-tmpfs /tmp mismatch, got: %v", mmExt4)
+	}
+
+	// 7. Missing /tmp mount even with RLIMIT_FSIZE -> mismatch.
+	rbMissingTmp := baseRB
+	rbMissingTmp.Mounts = []MountEntry{
+		{MountPoint: "/", Root: "/", FSType: "tmpfs", MountSource: "tmpfs", MountOptions: []string{"ro"}},
+	}
+	mmMissingTmp, _ := VerifyPropertyReadback("P8", spec, VerifySpec{}, hostNoCPU, daemonNS, rbMissingTmp)
+	if !strings.Contains(strings.Join(mmMissingTmp, " | "), "/tmp tmpfs mount missing") {
+		t.Fatalf("expected missing /tmp mount mismatch, got: %v", mmMissingTmp)
+	}
+
+	// 8. Unbounded RLIMIT_FSIZE even when /tmp is sized tmpfs -> mismatch.
+	rbNoFSize := baseRB
+	rbNoFSize.RLimitFSizeSoft = -1
+	rbNoFSize.RLimitFSizeHard = -1
+	mmNoFSize, _ := VerifyPropertyReadback("P8", spec, VerifySpec{}, hostNoCPU, daemonNS, rbNoFSize)
+	if !strings.Contains(strings.Join(mmNoFSize, " | "), "RLIMIT_FSIZE") {
+		t.Fatalf("expected RLIMIT_FSIZE mismatch when unbounded, got: %v", mmNoFSize)
+	}
+
+	// 9. Soft RLIMIT_FSIZE bounded but Hard RLIMIT_FSIZE unlimited (-1) -> mismatch.
+	rbHardUnlim := baseRB
+	rbHardUnlim.RLimitFSizeHard = -1
+	mmHardUnlim, _ := VerifyPropertyReadback("P8", spec, VerifySpec{}, hostNoCPU, daemonNS, rbHardUnlim)
+	if !strings.Contains(strings.Join(mmHardUnlim, " | "), "RLIMIT_FSIZE") {
+		t.Fatalf("expected RLIMIT_FSIZE mismatch when hard limit is unlimited, got: %v", mmHardUnlim)
 	}
 }

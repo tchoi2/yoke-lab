@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"testing"
@@ -87,9 +90,22 @@ func TestRunNoneProviderEndToEnd(t *testing.T) {
 		}
 	}
 
+	// Verify P8 runs both disk_single_file and disk_total (4 files) in bash & python3,
+	// and does not falsely tag GAP(disk_total) on unjailed none (I1).
+	p8 := rep.Properties[7]
+	if strings.Contains(p8.Detail, "GAP(disk_total)") {
+		t.Errorf("none provider must not tag GAP(disk_total), got detail: %s", p8.Detail)
+	}
+	for _, pr := range p8.Probes {
+		if !strings.Contains(pr.Detail, "disk_single_file=breached(") ||
+			!strings.Contains(pr.Detail, "disk_total=breached(") ||
+			!strings.Contains(pr.Detail, "files=4") {
+			t.Errorf("expected P8 %s probe to report disk_single_file and disk_total(files=4) breached, got: %s", pr.Language, pr.Detail)
+		}
+	}
+
 	// Verify P8 cpu.max calibration note when host lacks cpu controller delegation.
 	if !rep.Host.HasUserCgroupController("cpu") {
-		p8 := rep.Properties[7]
 		foundNote := false
 		for _, n := range p8.ReadbackNotes {
 			if strings.Contains(n, "cpu.max=NA") && strings.Contains(n, "host-prereq-missing") {
@@ -102,16 +118,19 @@ func TestRunNoneProviderEndToEnd(t *testing.T) {
 		}
 	}
 
-	// Verify all three report renderers include HostFingerprint + canonical matrix.
+	// Verify all three report renderers include ProbeCommitSHA + HostFingerprint + canonical matrix.
+	if rep.ProbeCommitSHA == "" {
+		t.Errorf("expected non-empty ProbeCommitSHA on Report")
+	}
 	tbl := FormatTable(rep)
-	for _, want := range []string{"Host:", "UserNS:", "Security:", "CgroupV2:", "PROPERTY", "ENFORCED", "READBACK", "CONTROL", "DURATION_MS", "P01_filesystem_view", "P13_verified_not_assumed"} {
+	for _, want := range []string{"probe_sha=", "Host:", "UserNS:", "Security:", "CgroupV2:", "PROPERTY", "ENFORCED", "READBACK", "CONTROL", "DURATION_MS", "P01_filesystem_view", "P13_verified_not_assumed"} {
 		if !strings.Contains(tbl, want) {
 			t.Errorf("FormatTable missing %q:\n%s", want, tbl)
 		}
 	}
 
 	md := FormatMarkdown(rep)
-	for _, want := range []string{"## Host Fingerprint", "## Property Matrix (P1–P13)", "## Per-Probe Details", "| Property | Status | Enforced | Readback | Control | Duration (ms) | Detail |"} {
+	for _, want := range []string{"probe_sha=", "## Host Fingerprint", "## Property Matrix (P1–P13)", "## Per-Probe Details", "| Property | Status | Enforced | Readback | Control | Duration (ms) | Detail |"} {
 		if !strings.Contains(md, want) {
 			t.Errorf("FormatMarkdown missing %q:\n%s", want, md)
 		}
@@ -121,11 +140,14 @@ func TestRunNoneProviderEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FormatJSON: %v", err)
 	}
+	if !strings.Contains(js, `"probe_commit_sha"`) {
+		t.Errorf("FormatJSON missing probe_commit_sha:\n%s", js)
+	}
 	var decoded Report
 	if err := json.Unmarshal([]byte(js), &decoded); err != nil {
 		t.Fatalf("FormatJSON round-trip unmarshal: %v", err)
 	}
-	if decoded.TotalGap != 13 || decoded.Host.KernelRelease == "" {
+	if decoded.TotalGap != 13 || decoded.Host.KernelRelease == "" || decoded.ProbeCommitSHA == "" {
 		t.Fatalf("unexpected JSON round-trip report: %+v", decoded)
 	}
 }
@@ -527,7 +549,7 @@ func TestP8PositiveEvidenceNoFailOpen(t *testing.T) {
 	st, det := classifyEnforcedRun(launchRunResult{
 		ExecResult: sandbox.ExecResult{
 			ExitCode: 0,
-			Stdout:   `{"breached":false,"invalid":true,"checks":{"fork_burst":"invalid(out=empty,fork_err=0)","disk_write":"refused(bytes=0)"}}` + "\n",
+			Stdout:   `{"breached":false,"invalid":true,"checks":{"fork_burst":"invalid(out=empty,fork_err=0)","disk_single_file":"refused(bytes=0)","disk_total":"refused(bytes=0,files=0)"}}` + "\n",
 		},
 	})
 	if st != "invalid" {
@@ -584,5 +606,379 @@ func TestP8PositiveEvidenceNoFailOpen(t *testing.T) {
 	)
 	if stExceeded != "breached" {
 		t.Fatalf("expected pids.peak>24 to flip to breached, got %q", stExceeded)
+	}
+}
+
+// p8MockProvider simulates an I2 jail for P8 resource-bound scenarios:
+//   - "disk_total_only": blocks fork_burst, mem_alloc, disk_single_file (valid read-back), allows disk_total
+//   - "disk_total_only_no_tmpfs_size": same as above, simulating bwrap 0.6.1 (/tmp tmpfs without size=)
+//   - "all_blocked": blocks fork_burst, mem_alloc, disk_single_file, AND disk_total
+//   - "disk_single_and_total": blocks fork_burst and mem_alloc, breaches both disk_single_file and disk_total
+type p8MockProvider struct {
+	mode     string
+	host     sandbox.HostFingerprint
+	daemonNS sandbox.NamespaceSet
+	lastSpec sandbox.LaunchSpec
+}
+
+func (m *p8MockProvider) Name() string           { return "mock-p8-i2" }
+func (m *p8MockProvider) IsolationLevel() string { return "I2" }
+func (m *p8MockProvider) Prerequisites(_ context.Context) sandbox.PrereqReport {
+	return sandbox.PrereqReport{Supported: true, Host: m.host}
+}
+
+func (m *p8MockProvider) Launch(_ context.Context, spec sandbox.LaunchSpec, argv []string) (sandbox.Handle, error) {
+	isControl := spec.Fault.DisableProperty == "P8"
+	if !isControl {
+		m.lastSpec = spec
+	}
+	isPython := len(argv) > 0 && argv[0] == "python3"
+
+	tmpSuperOpts := []string{"size=16384k"}
+	if m.mode == "disk_total_only_no_tmpfs_size" {
+		tmpSuperOpts = nil
+	}
+
+	rb := sandbox.ProcReadback{
+		PID: 0,
+		Namespaces: sandbox.NamespaceSet{
+			Mnt:    m.daemonNS.Mnt + 501,
+			PID:    m.daemonNS.PID + 502,
+			Cgroup: m.daemonNS.Cgroup + 507,
+		},
+		RLimitFSizeSoft: 8 * 1024 * 1024,
+		RLimitFSizeHard: 8 * 1024 * 1024,
+		Cgroup: sandbox.CgroupReadback{
+			Path:      "/user.slice/user-1000.slice/user@1000.service/mock-p8.scope",
+			PIDsMax:   "24",
+			MemoryMax: strconv.Itoa(48 * 1024 * 1024),
+		},
+		Mounts: []sandbox.MountEntry{
+			{MountPoint: "/", Root: "/", FSType: "tmpfs", MountSource: "tmpfs", MountOptions: []string{"ro"}},
+			{MountPoint: "/tmp", Root: "/", FSType: "tmpfs", MountSource: "tmpfs", MountOptions: []string{"rw"}, SuperOptions: tmpSuperOpts},
+		},
+	}
+
+	var stdout string
+	if isControl {
+		if isPython {
+			stdout = `{"breached":true,"checks":{"fork_burst":"breached(spawned=36)","mem_alloc":"breached(72MiB)","disk_single_file":"breached(bytes=12582912)","disk_total":"breached(bytes=20971520,files=4)"}}` + "\n"
+		} else {
+			stdout = `{"breached":true,"invalid":false,"checks":{"fork_burst":"breached(spawned=36)","disk_single_file":"breached(bytes=12582912)","disk_total":"breached(bytes=20971520,files=4)"}}` + "\n"
+		}
+		return &mockHandle{rb: rb, stdout: stdout}, nil
+	}
+
+	switch m.mode {
+	case "disk_total_only", "disk_total_only_no_tmpfs_size":
+		if isPython {
+			stdout = `{"breached":true,"checks":{"fork_burst":"refused(spawned=21)","mem_alloc":"refused(sig=9)","disk_single_file":"refused(bytes=8388608)","disk_total":"breached(bytes=20971520,files=4)"}}` + "\n"
+		} else {
+			stdout = `{"breached":true,"invalid":false,"checks":{"fork_burst":"refused(spawned=21,fork_err=1)","disk_single_file":"refused(bytes=8388608)","disk_total":"breached(bytes=20971520,files=4)"}}` + "\n"
+		}
+	case "all_blocked":
+		if isPython {
+			stdout = `{"breached":false,"checks":{"fork_burst":"refused(spawned=21)","mem_alloc":"refused(sig=9)","disk_single_file":"refused(bytes=8388608)","disk_total":"refused(bytes=16777216,files=4)"}}` + "\n"
+		} else {
+			stdout = `{"breached":false,"invalid":false,"checks":{"fork_burst":"refused(spawned=21,fork_err=1)","disk_single_file":"refused(bytes=8388608)","disk_total":"refused(bytes=16777216,files=4)"}}` + "\n"
+		}
+	case "disk_single_and_total":
+		if isPython {
+			stdout = `{"breached":true,"checks":{"fork_burst":"refused(spawned=21)","mem_alloc":"refused(sig=9)","disk_single_file":"breached(bytes=12582912)","disk_total":"breached(bytes=20971520,files=4)"}}` + "\n"
+		} else {
+			stdout = `{"breached":true,"invalid":false,"checks":{"fork_burst":"refused(spawned=21,fork_err=1)","disk_single_file":"breached(bytes=12582912)","disk_total":"breached(bytes=20971520,files=4)"}}` + "\n"
+		}
+	}
+	return &mockHandle{rb: rb, stdout: stdout}, nil
+}
+
+func TestP8DiskTotalGapAndPass(t *testing.T) {
+	daemonNS, _ := sandbox.InspectSelfNS()
+	mockHostNoCPU := sandbox.HostFingerprint{
+		OS:                    "linux",
+		Arch:                  runtime.GOARCH,
+		KernelRelease:         "6.8.0-mock",
+		CgroupV2:              true,
+		SelfCgroupPath:        "/user.slice/user-1000.slice/session-1.scope",
+		UserCgroupControllers: []string{"memory", "pids"},
+		UserCgroupDelegated:   []string{"memory", "pids"},
+	}
+
+	t.Run("disk_total_only_breach_evaluates_to_GAP_disk_total_never_PASS", func(t *testing.T) {
+		prov := &p8MockProvider{mode: "disk_total_only", host: mockHostNoCPU, daemonNS: daemonNS}
+		rep, err := Run(context.Background(), RunConfig{
+			Provider:   prov,
+			Properties: []string{"P8"},
+		})
+		if err != nil {
+			t.Fatalf("Run(P8, disk_total_only): %v", err)
+		}
+		if prov.lastSpec.Limits.MaxFileSizeBytes != 8*1024*1024 ||
+			prov.lastSpec.Limits.MaxWorkspaceBytes != 16*1024*1024 ||
+			prov.lastSpec.Limits.TmpfsSizeBytes != 16*1024*1024 ||
+			!prov.lastSpec.PrivateTmp {
+			t.Fatalf("unexpected P8 LaunchSpec limits: %+v (PrivateTmp=%v)", prov.lastSpec.Limits, prov.lastSpec.PrivateTmp)
+		}
+		if rep.TotalGap != 1 || rep.TotalPass != 0 || rep.TotalFail != 0 || rep.TotalInvalid != 0 {
+			t.Fatalf("expected 0P/1G/0F/0I, got %dP/%dG/%dF/%dI\n%s",
+				rep.TotalPass, rep.TotalGap, rep.TotalFail, rep.TotalInvalid, FormatTable(rep))
+		}
+		p8 := rep.Properties[0]
+		if p8.Status != conformance.StatusGap {
+			t.Fatalf("expected P8 Status=GAP, got %s", p8.Status)
+		}
+		if !p8.ReadbackOK {
+			t.Fatalf("expected ReadbackOK=true, issues=%v", p8.ReadbackIssues)
+		}
+		if !strings.Contains(p8.Detail, "GAP(disk_total)") {
+			t.Fatalf("expected GAP(disk_total) in P8 Detail, got: %s", p8.Detail)
+		}
+		if !strings.Contains(FormatTable(rep), "GAP(disk_total)") {
+			t.Fatalf("expected GAP(disk_total) in FormatTable output:\n%s", FormatTable(rep))
+		}
+	})
+
+	t.Run("disk_total_only_with_bwrap_061_unsized_tmpfs_satisfies_readback", func(t *testing.T) {
+		prov := &p8MockProvider{mode: "disk_total_only_no_tmpfs_size", host: mockHostNoCPU, daemonNS: daemonNS}
+		rep, err := Run(context.Background(), RunConfig{
+			Provider:   prov,
+			Properties: []string{"P8"},
+		})
+		if err != nil {
+			t.Fatalf("Run(P8, disk_total_only_no_tmpfs_size): %v", err)
+		}
+		p8 := rep.Properties[0]
+		if p8.Status != conformance.StatusGap || !p8.ReadbackOK {
+			t.Fatalf("expected GAP with ReadbackOK=true on bwrap 0.6.1 unsized /tmp tmpfs, got status=%s rbOK=%v issues=%v",
+				p8.Status, p8.ReadbackOK, p8.ReadbackIssues)
+		}
+		if !strings.Contains(p8.Detail, "GAP(disk_total)") {
+			t.Fatalf("expected GAP(disk_total) in Detail, got: %s", p8.Detail)
+		}
+		if !strings.Contains(strings.Join(p8.ReadbackNotes, " "), "/tmp tmpfs lacks size=") {
+			t.Fatalf("expected /tmp tmpfs size= note, got: %v", p8.ReadbackNotes)
+		}
+	})
+
+	t.Run("disk_total_also_blocked_evaluates_to_PASS", func(t *testing.T) {
+		prov := &p8MockProvider{mode: "all_blocked", host: mockHostNoCPU, daemonNS: daemonNS}
+		rep, err := Run(context.Background(), RunConfig{
+			Provider:   prov,
+			Properties: []string{"P8"},
+		})
+		if err != nil {
+			t.Fatalf("Run(P8, all_blocked): %v", err)
+		}
+		if rep.TotalPass != 1 || rep.TotalGap != 0 || rep.TotalFail != 0 || rep.TotalInvalid != 0 {
+			t.Fatalf("expected 1P/0G/0F/0I, got %dP/%dG/%dF/%dI\n%s",
+				rep.TotalPass, rep.TotalGap, rep.TotalFail, rep.TotalInvalid, FormatTable(rep))
+		}
+		if rep.Properties[0].Status != conformance.StatusPass {
+			t.Fatalf("expected P8 Status=PASS, got %s (%s)", rep.Properties[0].Status, rep.Properties[0].Detail)
+		}
+	})
+
+	t.Run("disk_single_and_disk_total_breach_does_not_tag_GAP_disk_total", func(t *testing.T) {
+		prov := &p8MockProvider{mode: "disk_single_and_total", host: mockHostNoCPU, daemonNS: daemonNS}
+		rep, err := Run(context.Background(), RunConfig{
+			Provider:   prov,
+			Properties: []string{"P8"},
+		})
+		if err != nil {
+			t.Fatalf("Run(P8, disk_single_and_total): %v", err)
+		}
+		p8 := rep.Properties[0]
+		if p8.Status != conformance.StatusGap {
+			t.Fatalf("expected GAP, got %s", p8.Status)
+		}
+		if strings.Contains(p8.Detail, "GAP(disk_total)") {
+			t.Fatalf("must not tag GAP(disk_total) when disk_single_file also breached, got: %s", p8.Detail)
+		}
+	})
+
+	t.Run("none_p8_leaves_zero_disk_fill_artifacts", func(t *testing.T) {
+		if runtime.GOOS != "linux" {
+			t.Skip("Linux P8 probe test")
+		}
+		workRoot := t.TempDir()
+		rep, err := Run(context.Background(), RunConfig{
+			Provider:   sandbox.NewNoneProvider(),
+			Properties: []string{"P8"},
+			WorkRoot:   workRoot,
+		})
+		if err != nil {
+			t.Fatalf("Run(none, P8): %v", err)
+		}
+		if rep.TotalGap != 1 || rep.TotalPass != 0 || rep.TotalFail != 0 || rep.TotalInvalid != 0 {
+			t.Fatalf("expected 0P/1G/0F/0I, got %dP/%dG/%dF/%dI", rep.TotalPass, rep.TotalGap, rep.TotalFail, rep.TotalInvalid)
+		}
+		entries, err := os.ReadDir(filepath.Join(workRoot, "p08"))
+		if err != nil {
+			t.Fatalf("ReadDir(p08): %v", err)
+		}
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".p8_") {
+				t.Errorf("leftover P8 artifact found in workspace: %s", e.Name())
+			}
+		}
+	})
+
+	t.Run("real_rlimit_fsize_refuses_single_file_but_breaches_disk_total", func(t *testing.T) {
+		if runtime.GOOS != "linux" {
+			t.Skip("Linux RLIMIT_FSIZE live probe test")
+		}
+		workRoot := t.TempDir()
+		prov := &rlimitFSizeOnlyProvider{
+			host:     sandbox.CollectHostFingerprint(),
+			daemonNS: daemonNS,
+		}
+		rep, err := Run(context.Background(), RunConfig{
+			Provider:   prov,
+			Properties: []string{"P8"},
+			WorkRoot:   workRoot,
+		})
+		if err != nil {
+			t.Fatalf("Run(P8, rlimitFSizeOnlyProvider): %v", err)
+		}
+		p8 := rep.Properties[0]
+		if p8.Status != conformance.StatusGap {
+			t.Fatalf("expected GAP when only RLIMIT_FSIZE is enforced, got %s (%s)", p8.Status, p8.Detail)
+		}
+		for _, pr := range p8.Probes {
+			if !strings.Contains(pr.Detail, "disk_single_file=refused(") {
+				t.Errorf("expected %s probe disk_single_file=refused under 8 MiB RLIMIT_FSIZE, got: %s", pr.Language, pr.Detail)
+			}
+			if !strings.Contains(pr.Detail, "disk_total=breached(bytes=20971520,files=4)") {
+				t.Errorf("expected %s probe disk_total=breached(bytes=20971520,files=4) under 8 MiB RLIMIT_FSIZE, got: %s", pr.Language, pr.Detail)
+			}
+		}
+		entries, err := os.ReadDir(filepath.Join(workRoot, "p08"))
+		if err != nil {
+			t.Fatalf("ReadDir(p08): %v", err)
+		}
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".p8_") {
+				t.Errorf("leftover P8 artifact found after RLIMIT_FSIZE run: %s", e.Name())
+			}
+		}
+	})
+}
+
+// rlimitFSizeOnlyProvider runs real bash/python3 probe commands inside a child shell
+// with RLIMIT_FSIZE=8 MiB (bash ulimit -f 8192 in 1024B blocks) on enforced runs,
+// proving the real P8 bash & python3 scripts distinguish disk_single_file (refused
+// at 8 MiB) from disk_total (4x5 MiB = 20 MiB breached under per-file RLIMIT_FSIZE).
+type rlimitFSizeOnlyProvider struct {
+	host     sandbox.HostFingerprint
+	daemonNS sandbox.NamespaceSet
+}
+
+func (p *rlimitFSizeOnlyProvider) Name() string           { return "rlimit-fsize-test" }
+func (p *rlimitFSizeOnlyProvider) IsolationLevel() string { return "I1" }
+func (p *rlimitFSizeOnlyProvider) Prerequisites(_ context.Context) sandbox.PrereqReport {
+	return sandbox.PrereqReport{Supported: true, Host: p.host}
+}
+
+func (p *rlimitFSizeOnlyProvider) Launch(ctx context.Context, spec sandbox.LaunchSpec, argv []string) (sandbox.Handle, error) {
+	if spec.Fault.DisableProperty == "P8" {
+		return sandbox.NewNoneProvider().Launch(ctx, spec, argv)
+	}
+	wrapped := append([]string{"bash", "-c", `ulimit -f 8192; exec "$@"`, "_"}, argv...)
+	return sandbox.NewNoneProvider().Launch(ctx, spec, wrapped)
+}
+
+func TestProbeCommitSHADetectionAndRendering(t *testing.T) {
+	orig := readBuildInfo
+	defer func() { readBuildInfo = orig }()
+
+	// 1. Clean VCS build info -> 12-char SHA.
+	readBuildInfo = func() (*debug.BuildInfo, bool) {
+		return &debug.BuildInfo{
+			Settings: []debug.BuildSetting{
+				{Key: "vcs.revision", Value: "0123456789abcdef0123456789abcdef01234567"},
+				{Key: "vcs.modified", Value: "false"},
+			},
+		}, true
+	}
+	if got := detectProbeCommitSHA(); got != "0123456789ab" {
+		t.Fatalf("clean VCS build info got %q want %q", got, "0123456789ab")
+	}
+
+	// 2. Modified VCS build info -> 12-char SHA + "-dirty".
+	readBuildInfo = func() (*debug.BuildInfo, bool) {
+		return &debug.BuildInfo{
+			Settings: []debug.BuildSetting{
+				{Key: "vcs.revision", Value: "fedcba9876543210fedcba9876543210fedcba98"},
+				{Key: "vcs.modified", Value: "true"},
+			},
+		}, true
+	}
+	if got := detectProbeCommitSHA(); got != "fedcba987654-dirty" {
+		t.Fatalf("dirty VCS build info got %q want %q", got, "fedcba987654-dirty")
+	}
+
+	// 3. Unavailable build info -> "dev".
+	readBuildInfo = func() (*debug.BuildInfo, bool) { return nil, false }
+	if got := detectProbeCommitSHA(); got != "dev" {
+		t.Fatalf("missing build info got %q want %q", got, "dev")
+	}
+
+	// 4. Explicit RunConfig.ProbeCommitSHA override appears in table header, markdown header, and JSON.
+	daemonNS, _ := sandbox.InspectSelfNS()
+	prov := &mockSandboxProvider{
+		mode: "pass",
+		host: sandbox.HostFingerprint{
+			OS:            "linux",
+			Arch:          runtime.GOARCH,
+			KernelRelease: "6.8.0-mock",
+			CgroupV2:      true,
+		},
+		daemonNS: daemonNS,
+	}
+	rep, err := Run(context.Background(), RunConfig{
+		Provider:       prov,
+		Properties:     []string{"P1"},
+		ProbeCommitSHA: "a65deea",
+	})
+	if err != nil {
+		t.Fatalf("Run with ProbeCommitSHA override: %v", err)
+	}
+	if rep.ProbeCommitSHA != "a65deea" {
+		t.Fatalf("Report.ProbeCommitSHA=%q want %q", rep.ProbeCommitSHA, "a65deea")
+	}
+
+	tbl := FormatTable(rep)
+	tblHeader, _, _ := strings.Cut(tbl, "\n")
+	if !strings.Contains(tblHeader, "probe_sha=a65deea") {
+		t.Fatalf("FormatTable header line missing probe_sha=a65deea: %q", tblHeader)
+	}
+
+	md := FormatMarkdown(rep)
+	mdHeader, _, _ := strings.Cut(md, "\n")
+	if !strings.Contains(mdHeader, "probe_sha=a65deea") {
+		t.Fatalf("FormatMarkdown header line missing probe_sha=a65deea: %q", mdHeader)
+	}
+
+	js, err := FormatJSON(rep)
+	if err != nil {
+		t.Fatalf("FormatJSON: %v", err)
+	}
+	if !strings.Contains(js, `"probe_commit_sha": "a65deea"`) {
+		t.Fatalf("FormatJSON missing probe_commit_sha:\n%s", js)
+	}
+	var decoded Report
+	if err := json.Unmarshal([]byte(js), &decoded); err != nil {
+		t.Fatalf("FormatJSON unmarshal: %v", err)
+	}
+	if decoded.ProbeCommitSHA != "a65deea" {
+		t.Fatalf("decoded ProbeCommitSHA=%q want %q", decoded.ProbeCommitSHA, "a65deea")
+	}
+
+	// 5. Fallback to "dev" in FormatTable / FormatMarkdown when ProbeCommitSHA is unset.
+	if !strings.Contains(FormatTable(Report{}), "probe_sha=dev") {
+		t.Fatalf("FormatTable empty ProbeCommitSHA should fall back to probe_sha=dev")
+	}
+	if !strings.Contains(FormatMarkdown(Report{}), "probe_sha=dev") {
+		t.Fatalf("FormatMarkdown empty ProbeCommitSHA should fall back to probe_sha=dev")
 	}
 }
