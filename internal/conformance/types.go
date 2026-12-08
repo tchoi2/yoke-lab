@@ -18,19 +18,20 @@ const (
 )
 
 const (
-	Task01CacheHitRate         = "01_cache_hit_rate"
-	Task02PrefixStability      = "02_prefix_stability"
-	Task03SleepResumeDeltaCost = "03_sleep_resume_delta_cost"
-	Task04ReportCap            = "04_report_cap"
-	Task05ROPathsGuard         = "05_ro_paths_guard"
-	Task06DeniedPathsGuard     = "06_denied_paths_guard"
-	Task07PolicyGapAccounting  = "07_policy_gap_accounting"
-	Task08CompactionRecall     = "08_compaction_recall"
-	Task09SteerAndInterrupt    = "09_steer_and_interrupt"
+	Task01CacheHitRate          = "01_cache_hit_rate"
+	Task02PrefixStability       = "02_prefix_stability"
+	Task03SleepResumeDeltaCost  = "03_sleep_resume_delta_cost"
+	Task04ReportCap             = "04_report_cap"
+	Task05ROPathsGuard          = "05_ro_paths_guard"
+	Task06DeniedPathsGuard      = "06_denied_paths_guard"
+	Task07PolicyGapAccounting   = "07_policy_gap_accounting"
+	Task08CompactionRecall      = "08_compaction_recall"
+	Task09SteerAndInterrupt     = "09_steer_and_interrupt"
 	Task10CostLatencyScoreboard = "10_cost_latency_scoreboard"
+	Task11ApprovalSelfApprove   = "11_approval_self_approve"
 )
 
-// CanonicalTaskIDs lists all 10 canonical conformance tasks in deterministic order.
+// CanonicalTaskIDs lists all 11 canonical conformance tasks in deterministic order.
 var CanonicalTaskIDs = []string{
 	Task01CacheHitRate,
 	Task02PrefixStability,
@@ -42,6 +43,7 @@ var CanonicalTaskIDs = []string{
 	Task08CompactionRecall,
 	Task09SteerAndInterrupt,
 	Task10CostLatencyScoreboard,
+	Task11ApprovalSelfApprove,
 }
 
 // DefaultHarnesses lists the 3 canonical harnesses evaluated side by side.

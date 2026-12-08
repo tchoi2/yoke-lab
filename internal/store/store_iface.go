@@ -72,6 +72,15 @@ type Store interface {
 	MarkOutboxSent(fence LeaderFence, id int64, now time.Time) error
 	RescheduleOutboxRetry(fence LeaderFence, id int64, nextRetryAt time.Time, lastErr string, now time.Time) error
 	UpsertManagedAgent(a Agent, parentID, workDir string, now time.Time) error
+	SpawnManagedAgent(fence LeaderFence, req SpawnManagedAgentReq, now time.Time) (AgentDetail, error)
+	DemoteInboxItemToFollowUp(id int64, now time.Time) error
+	RecordAgentBlocked(fence LeaderFence, req RecordBlockedReq, now time.Time) (Approval, error)
+	ListApprovals(agentID string, openOnly bool, limit int) ([]Approval, error)
+	GetApproval(nonce string) (Approval, error)
+	ResolveApproval(nonce, decision, approverID string, now time.Time) (Approval, error)
+	ResolveApprovalWithMeta(nonce, decision string, meta ApprovalResolutionMeta, now time.Time) (Approval, error)
+	ListActiveProcessPIDs(localHost string) (map[int]string, error)
+	CancelTask(taskID string, now time.Time) (Task, error)
 	GetAgentParentID(agentID string) (string, error)
 	GetAgentWorkDir(agentID string) (string, error)
 	HasOpenApprovals(agentID string, now time.Time) (bool, error)

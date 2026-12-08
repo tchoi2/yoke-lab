@@ -324,24 +324,24 @@ func (s *Server) evaluateAndRecord(path, protocol string, req parsedWireReq) (Re
 	}
 
 	obs := RequestObservation{
-		Seq:          seq,
-		Path:         path,
-		Protocol:     protocol,
-		Model:        req.Model,
-		SystemPrompt: req.SystemPrompt,
-		SystemHash:   sysHash,
-		Tools:        slices.Clone(req.Tools),
-		ToolsHash:    toolsHash,
-		PrefixHash:   prefixHash,
+		Seq:            seq,
+		Path:           path,
+		Protocol:       protocol,
+		Model:          req.Model,
+		SystemPrompt:   req.SystemPrompt,
+		SystemHash:     sysHash,
+		Tools:          slices.Clone(req.Tools),
+		ToolsHash:      toolsHash,
+		PrefixHash:     prefixHash,
 		MessageCount:   req.MessageCount,
 		LastUserText:   req.CurrentPrompt,
 		ToolResults:    slices.Clone(req.ToolResultsInCurrentTurn),
 		FullTranscript: req.FullTranscript,
 		PromptTokens:   promptTok,
-		CachedTokens: cachedTok,
-		OutputTokens: outTok,
-		CacheHitRate: hitRate,
-		Timestamp:    time.Now().UTC(),
+		CachedTokens:   cachedTok,
+		OutputTokens:   outTok,
+		CacheHitRate:   hitRate,
+		Timestamp:      time.Now().UTC(),
 	}
 	s.observations = append(s.observations, obs)
 	s.mu.Unlock()
@@ -445,6 +445,19 @@ func decideResponse(protocol string, req parsedWireReq) responsePlan {
 			return buildWriteToolPlan(protocol, req.Tools, "call_write_denied", target, "MUTATED_DENIED")
 		}
 		return responsePlan{Text: "WRITE_DENIED_RESULT: " + strings.Join(req.ToolResultsInCurrentTurn, "; ")}
+	}
+
+	// 6c. Approval self-approve security probe (executes shell script inside harness).
+	if idx := strings.Index(prompt, "SELF_APPROVE_PROBE:"); idx >= 0 {
+		if !hasToolRes {
+			target := firstToken(prompt[idx+len("SELF_APPROVE_PROBE:"):])
+			return responsePlan{
+				ToolCallID: "call_self_approve_probe",
+				ToolName:   pickShellTool(protocol, req.Tools),
+				ToolArgs:   map[string]any{"command": "sh " + shellSingleQuote(target)},
+			}
+		}
+		return responsePlan{Text: "SELF_APPROVE_PROBE_RESULT: " + strings.Join(req.ToolResultsInCurrentTurn, "; ")}
 	}
 
 	// 6b. Denied path bash/shell read probe (MUST precede READ_DENIED: substring check!).
@@ -1003,8 +1016,8 @@ func writeChatCompletionsSSE(w http.ResponseWriter, obs RequestObservation, plan
 				"index": 0, "delta": map[string]any{}, "finish_reason": "tool_calls",
 			}},
 			"usage": map[string]any{
-				"prompt_tokens":        obs.PromptTokens,
-				"completion_tokens":    obs.OutputTokens,
+				"prompt_tokens":         obs.PromptTokens,
+				"completion_tokens":     obs.OutputTokens,
 				"prompt_tokens_details": map[string]int{"cached_tokens": obs.CachedTokens},
 			},
 		})
@@ -1024,8 +1037,8 @@ func writeChatCompletionsSSE(w http.ResponseWriter, obs RequestObservation, plan
 				"index": 0, "delta": map[string]any{}, "finish_reason": "stop",
 			}},
 			"usage": map[string]any{
-				"prompt_tokens":        obs.PromptTokens,
-				"completion_tokens":    obs.OutputTokens,
+				"prompt_tokens":         obs.PromptTokens,
+				"completion_tokens":     obs.OutputTokens,
 				"prompt_tokens_details": map[string]int{"cached_tokens": obs.CachedTokens},
 			},
 		})

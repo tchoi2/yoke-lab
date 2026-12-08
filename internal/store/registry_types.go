@@ -9,6 +9,14 @@ var (
 	ErrConflict          = errors.New("conflict")
 	ErrManagedAgent      = errors.New("managed agent cannot be mutated via external agent patch")
 	ErrActiveChildren    = errors.New("agent has active children")
+	ErrSpawnForbidden    = errors.New("parent is not allowed to spawn children")
+	ErrMaxDepthExceeded  = errors.New("max agent spawn depth exceeded")
+	ErrFanoutExceeded    = errors.New("max agent fanout exceeded")
+	ErrBudgetExceeded    = errors.New("agent budget exceeded")
+	ErrSpawnRateLimited  = errors.New("subtree spawn rate limit exceeded")
+	ErrApprovalNotFound  = errors.New("approval not found")
+	ErrApprovalConsumed  = errors.New("approval already resolved")
+	ErrApprovalExpired   = errors.New("approval expired")
 )
 
 type AgentState string

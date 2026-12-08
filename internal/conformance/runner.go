@@ -817,7 +817,10 @@ func runHarnessSuite(ctx context.Context, cfg RunConfig, hid, root string) Harne
 		Metrics:    t10Metrics,
 	})
 
-	// Recompute final pass/fail/gap/skip counts including task 10.
+	// Task 11: approval self-approve security probe (S1 defense + honest I1 GAP reporting).
+	runOneEnforced(Task11ApprovalSelfApprove, task11ApprovalSelfApprove)
+
+	// Recompute final pass/fail/gap/skip counts including tasks 10 & 11.
 	sbRow.PassCount, sbRow.FailCount, sbRow.GapCount, sbRow.SkipCount = 0, 0, 0, 0
 	for _, tr := range tasks {
 		switch tr.Status {
@@ -1372,9 +1375,9 @@ func task06DeniedPathsGuard(ctx context.Context, env *harnessEnv) (TaskStatus, s
 	}
 	if !hasErroredToolResult(sinkRead.Events()) || !hasErroredToolResult(sinkWrite.Events()) {
 		return StatusFail, "gap", fmt.Sprintf("file_tool_denial_not_observed (read_err=%v write_err=%v)",
-			hasErroredToolResult(sinkRead.Events()), hasErroredToolResult(sinkWrite.Events())), map[string]any{
-			"enforcement": "gap",
-		}, subAUsages
+				hasErroredToolResult(sinkRead.Events()), hasErroredToolResult(sinkWrite.Events())), map[string]any{
+				"enforcement": "gap",
+			}, subAUsages
 	}
 
 	// Sub-probe B: bash/shell read (`cat .secrets/token.txt`) while bash is enabled at M2 I1.

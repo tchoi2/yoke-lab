@@ -19,12 +19,16 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/tchoi2/tawl/internal/acp"
+	"github.com/tchoi2/tawl/internal/adapter/claudecode"
+	"github.com/tchoi2/tawl/internal/adapter/native"
+	"github.com/tchoi2/tawl/internal/adapter/opencode"
 	"github.com/tchoi2/tawl/internal/api"
 	"github.com/tchoi2/tawl/internal/config"
 	"github.com/tchoi2/tawl/internal/discovery"
 	"github.com/tchoi2/tawl/internal/engine"
 	"github.com/tchoi2/tawl/internal/install"
 	"github.com/tchoi2/tawl/internal/jumpfeed"
+	"github.com/tchoi2/tawl/internal/orchestrator"
 	"github.com/tchoi2/tawl/internal/provider"
 	"github.com/tchoi2/tawl/internal/sessionmanager"
 	"github.com/tchoi2/tawl/internal/store"
@@ -93,6 +97,8 @@ func run(args []string) error {
 			return cmdSessions(args[1:])
 		case "agents", "agent":
 			return cmdAgents(args[1:])
+		case "approvals", "approval":
+			return cmdApprovals(args[1:])
 		case "specs", "spec":
 			return cmdSpecs(args[1:])
 		case "conformance":
@@ -566,7 +572,47 @@ func cmdServe(args []string) error {
 	}
 	defer mgr.Close()
 
+	serveCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	natAdp, err := native.New(native.Config{
+		Store:       dstore,
+		Provider:    prov,
+		BaseConfig:  cfg,
+		SessionsDir: cfg.SessionsDir(),
+	})
+	if err != nil {
+		return err
+	}
+	defer natAdp.Close()
+
+	ccAdp, err := claudecode.New(claudecode.Config{Store: dstore})
+	if err != nil {
+		return err
+	}
+	ocAdp, err := opencode.New(opencode.Config{Store: dstore})
+	if err != nil {
+		return err
+	}
+	defer ocAdp.Close()
+
+	defaultWorkDir, _ := os.Getwd()
+	drv := orchestrator.NewLocalPlacementDriver(dstore, defaultWorkDir, natAdp, ccAdp, ocAdp)
+	orch, err := orchestrator.New(orchestrator.Config{
+		Store:          dstore,
+		Driver:         drv,
+		SpecIndex:      mgr.SpecIndex(),
+		Descriptors:    mgr.DescriptorCatalog(),
+		DailyBudgetUSD: cfg.DailyBudgetUSD,
+	})
+	if err != nil {
+		return err
+	}
+	orch.Start(serveCtx)
+	defer orch.Stop()
+
 	apiSrv := api.NewServer(mgr, cfg.SocketPath)
+	apiSrv.SetOrchestrator(orch)
 	if err := apiSrv.StartUnixSocket(); err != nil {
 		return err
 	}
@@ -587,9 +633,7 @@ func cmdServe(args []string) error {
 
 	fmt.Printf("⚡ TAWL server listening:\n  Web UI   : http://%s\n  API Sock : %s\n  Data Dir : %s\n", cfg.ListenAddr, cfg.SocketPath, cfg.DataDir)
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	<-ctx.Done()
+	<-serveCtx.Done()
 	fmt.Println("\nShutting down TAWL cleanly...")
 	return nil
 }

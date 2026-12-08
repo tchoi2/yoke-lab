@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/tchoi2/tawl/internal/adapter"
+	"github.com/tchoi2/tawl/internal/spec"
 	"github.com/tchoi2/tawl/internal/store"
 	"github.com/tchoi2/tawl/internal/tracker"
 )
@@ -55,12 +56,21 @@ type Config struct {
 	PolicyForAgent          func(agent store.Agent) adapter.PolicyProfile
 	OnBlockedNotice         func(ctx context.Context, payload json.RawMessage) error
 	EventSink               adapter.EventSink
+	SpecIndex               *spec.Index
+	Descriptors             *spec.DescriptorCatalog
+	RuntimeIsolation        string
+	DailyBudgetUSD          float64
+	MaxSpawnsPerMin         int
+	BlockedTimeout          time.Duration
+	CredentialBroker        func(ctx context.Context, agentID string, payload json.RawMessage) error
 	Now                     func() time.Time
 }
 
 type awakeHandle struct {
 	harness         string
 	nativeSessionID string
+	activeTaskID    string
+	turnSeq         int
 }
 
 // Orchestrator is the compact, singleton, level-triggered DB-backed fleet reconciler.
@@ -123,6 +133,17 @@ func New(cfg Config) (*Orchestrator, error) {
 	}
 	if cfg.ReportCapBytes <= 0 {
 		cfg.ReportCapBytes = adapter.DefaultReportCapBytes
+	}
+	if cfg.Descriptors == nil {
+		cfg.Descriptors = spec.DefaultDescriptorCatalog()
+	}
+	cfg.RuntimeIsolation = firstNonEmpty(strings.TrimSpace(cfg.RuntimeIsolation), "I1")
+	if cfg.MaxSpawnsPerMin <= 0 {
+		cfg.MaxSpawnsPerMin = 5
+	}
+	cfg.BlockedTimeout = defaultDur(cfg.BlockedTimeout, 5*time.Minute)
+	if cfg.SpecIndex != nil {
+		cfg.SpecIndex.EnsureBlobStore(cfg.Store)
 	}
 
 	wqCfg := cfg.WakeQueue
@@ -351,19 +372,6 @@ func (o *Orchestrator) hasEligibleImmediate(agentID, nowStr string) bool {
 	return false
 }
 
-func (o *Orchestrator) handleBlockedTimeout(fence store.LeaderFence, tm store.WakeTimer, now time.Time) error {
-	payload, _ := json.Marshal(map[string]any{"kind": "blocked_timeout", "agent_id": tm.AgentID, "timer_id": tm.ID})
-	err := o.cfg.Store.TransitionAgentState(fence, tm.AgentID, store.AgentStateIdleWarm, "", []store.OutboxItem{{
-		Kind:        "blocked_notice",
-		DedupeKey:   fmt.Sprintf("blocked_timeout:%s:%d", tm.AgentID, tm.ID),
-		PayloadJSON: string(payload),
-	}}, now)
-	if err == nil {
-		o.notifyOutbox()
-	}
-	return err
-}
-
 func (o *Orchestrator) sleepIdleAgent(ctx context.Context, fence store.LeaderFence, agentID string, now time.Time) error {
 	agt, err := o.cfg.Store.GetAgent(agentID)
 	if err != nil || agt.State != store.AgentStateIdleWarm {
@@ -380,10 +388,7 @@ func (o *Orchestrator) sleepIdleAgent(ctx context.Context, fence store.LeaderFen
 			return serr
 		}
 	}
-	o.mu.Lock()
-	delete(o.awake, agentID)
-	o.mu.Unlock()
-	o.cfg.Driver.TrackActive(agentID, false)
+	o.clearAwake(agentID)
 	return o.cfg.Store.TransitionAgentState(fence, agentID, store.AgentStateSleeping, "", nil, now)
 }
 
@@ -416,12 +421,10 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 		o.handlePreTurnFailure(curFence(), agent, err)
 		return
 	}
-	pol := adapter.PolicyProfile{PermissionMode: "bypassPermissions", ReportCapBytes: o.cfg.ReportCapBytes}
-	if o.cfg.PolicyForAgent != nil {
-		pol = o.cfg.PolicyForAgent(agent)
-		if pol.ReportCapBytes <= 0 {
-			pol.ReportCapBytes = o.cfg.ReportCapBytes
-		}
+	pol, err := o.resolveAgentPolicy(agent)
+	if err != nil {
+		o.handlePreTurnFailure(curFence(), agent, err)
+		return
 	}
 
 	sessionID := agent.ActiveSessionID
@@ -479,11 +482,22 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 		}
 	}
 	taskID := "tsk_" + uuid.NewString()
+	if agent.FoundingTaskID != "" {
+		if ft, terr := o.cfg.Store.GetTask(agent.FoundingTaskID); terr == nil && ft.Status == store.TaskStatusQueued {
+			taskID = ft.ID
+		}
+	}
+	o.setAwakeMeta(agent.ID, taskID, true, 0)
+	defer o.setAwakeMeta(agent.ID, "", true, 0)
 
+	sink := &turnEventSink{
+		orch: o, ctx: ctx, curFence: curFence,
+		agentID: agent.ID, sessionID: sessionID, taskID: taskID, next: o.cfg.EventSink,
+	}
 	// Execute opaque turn; once started, failures NEVER auto-replay.
 	outcome, runErr := adp.RunTask(ctx, adapter.RunTaskReq{
 		AgentID: agent.ID, TaskID: taskID, SessionID: sessionID, InboxBatch: batch,
-	}, o.cfg.EventSink)
+	}, sink)
 	if ctx.Err() != nil && errors.Is(runErr, context.Canceled) {
 		return
 	}
@@ -505,7 +519,7 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 
 	cappedReport, _ := adapter.CapReport(rawReport, o.cfg.ReportCapBytes)
 	outboxItems := o.buildTurnOutbox(agent, taskID, sessionID, outcomeLabel, cappedReport, failed)
-	err = o.cfg.Store.CommitTurnOutcome(curFence(), store.CommitTurnOutcomeReq{
+	commitReq := store.CommitTurnOutcomeReq{
 		AgentID: agent.ID, State: store.AgentStateIdleWarm,
 		IdleWarmUntil: finishNow.Add(o.idleGraceFor(agent.Kind)), DeltaCostUSD: outcome.UsageDelta.CostUSD,
 		ScheduleIdleSleep: true,
@@ -515,7 +529,9 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 			Outcome: outcomeLabel, Report: cappedReport, CompletedAt: finishNow.Format(tsLayout),
 		},
 		OutboxItems: outboxItems,
-	}, finishNow)
+	}
+	o.preserveOpenBlocked(&commitReq, agent.ID, finishNow)
+	err = o.cfg.Store.CommitTurnOutcome(curFence(), commitReq, finishNow)
 	if o.checkLeaseLost(err) || err != nil {
 		return
 	}

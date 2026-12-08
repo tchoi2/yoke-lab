@@ -2482,6 +2482,10 @@ func (m *Manager) DescriptorCatalog() *spec.DescriptorCatalog {
 	return m.descriptors
 }
 
+func (m *Manager) SpecIndex() *spec.Index {
+	return m.specIndex
+}
+
 func (m *Manager) ListSpecs() ([]spec.IndexedSpec, error) {
 	if err := m.specIndex.Reload(); err != nil {
 		return nil, err

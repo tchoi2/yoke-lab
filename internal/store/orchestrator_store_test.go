@@ -3,8 +3,12 @@ package store
 import (
 	"database/sql"
 	"errors"
+	"fmt"
+	"math"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -456,5 +460,520 @@ func TestStaleLeaderFenceRejectedAtomicallyAndRollbackPreserved(t *testing.T) {
 	// Expired leader lease (past 30s TTL) must also be rejected with ErrLeaseLost.
 	if _, err := ds.ClaimPendingOutbox(newFence, 10, tTakeover.Add(time.Hour)); !errors.Is(err, ErrLeaseLost) {
 		t.Fatalf("expected ErrLeaseLost on expired leader lease, got %v", err)
+	}
+}
+
+func TestSpawnManagedAgentGuardrailsAndStaleFence(t *testing.T) {
+	ds := openTestDaemonStore(t)
+	t0 := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+
+	l, err := ds.AcquireSessionLease(LeaderLeaseKey, "orchestrator:n1", "orchestrator", time.Hour, t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fence := LeaderFence{HolderID: l.HolderID, FenceToken: l.FenceToken}
+
+	rootDet, err := ds.SpawnManagedAgent(fence, SpawnManagedAgentReq{
+		Agent: Agent{
+			ID: "root-coord", Name: "Root", Kind: "coordinator", Harness: "tawl-native",
+			SpecRef: "spec:coordinator@123456789012", SpecPin: "spec:coordinator@" + strings.Repeat("a", 64),
+			BudgetUSD: 25.0,
+		},
+		WorkDir: "/tmp/root", IsolationLevel: "I1", AccessMode: "rw",
+		FoundingTask: &Task{ID: "tsk-root", Prompt: "boot"}, InitialPrompt: "start",
+	}, t0)
+	if err != nil {
+		t.Fatalf("spawn root: %v", err)
+	}
+	if rootDet.Agent.Origin != AgentOriginManaged || rootDet.Agent.SpecPin != "spec:coordinator@"+strings.Repeat("a", 64) || rootDet.Agent.FoundingTaskID != "tsk-root" {
+		t.Fatalf("unexpected root detail: %+v", rootDet.Agent)
+	}
+
+	// 1. Stale LeaderFence MUST fail with ErrLeaseLost without inserting child or carving parent budget.
+	stale := LeaderFence{HolderID: l.HolderID, FenceToken: l.FenceToken + 99}
+	if _, err := ds.SpawnManagedAgent(stale, SpawnManagedAgentReq{
+		Agent:      Agent{ID: "ghost-child", BudgetUSD: 5.0},
+		ParentID:   "root-coord",
+		Guardrails: SpawnGuardrailLimits{ParentMaySpawn: true, CarveFromParent: true},
+	}, t0); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("stale fence spawn err=%v, want ErrLeaseLost", err)
+	}
+	if _, err := ds.GetAgent("ghost-child"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("stale fence should not insert child, got err=%v", err)
+	}
+	if rootAfter, _ := ds.GetAgent("root-coord"); rootAfter.AllocatedChildBudgetUSD != 0 {
+		t.Fatalf("stale fence should not carve budget, allocated=%v", rootAfter.AllocatedChildBudgetUSD)
+	}
+
+	// 2. may_spawn=false -> ErrSpawnForbidden.
+	if _, err := ds.SpawnManagedAgent(fence, SpawnManagedAgentReq{
+		Agent:      Agent{ID: "forbidden-child", BudgetUSD: 1.0},
+		ParentID:   "root-coord",
+		Guardrails: SpawnGuardrailLimits{ParentMaySpawn: false, CarveFromParent: true},
+	}, t0); !errors.Is(err, ErrSpawnForbidden) {
+		t.Fatalf("may_spawn=false err=%v, want ErrSpawnForbidden", err)
+	}
+
+	// 3. Depth hard ceiling <= 4 (even if caller passes MaxDepth=99!).
+	parentID := "root-coord"
+	for d := 1; d <= 4; d++ {
+		cid := fmt.Sprintf("depth-%d", d)
+		det, err := ds.SpawnManagedAgent(fence, SpawnManagedAgentReq{
+			Agent:      Agent{ID: cid, BudgetUSD: 20.0 - float64(d*2)},
+			ParentID:   parentID,
+			Guardrails: SpawnGuardrailLimits{ParentMaySpawn: true, MaxDepth: 99, MaxSpawnsPerMin: 100, CarveFromParent: true},
+		}, t0)
+		if err != nil {
+			t.Fatalf("spawn depth %d: %v", d, err)
+		}
+		if det.Agent.Depth != d {
+			t.Fatalf("depth=%d want %d", det.Agent.Depth, d)
+		}
+		parentID = cid
+	}
+	if _, err := ds.SpawnManagedAgent(fence, SpawnManagedAgentReq{
+		Agent:      Agent{ID: "depth-5", BudgetUSD: 1.0},
+		ParentID:   "depth-4",
+		Guardrails: SpawnGuardrailLimits{ParentMaySpawn: true, MaxDepth: 99, MaxSpawnsPerMin: 100, CarveFromParent: true},
+	}, t0); !errors.Is(err, ErrMaxDepthExceeded) {
+		t.Fatalf("depth 5 err=%v, want ErrMaxDepthExceeded", err)
+	}
+
+	// 4. Fanout active & total limits.
+	if _, err := ds.SpawnManagedAgent(fence, SpawnManagedAgentReq{Agent: Agent{ID: "fan-parent", BudgetUSD: 100}}, t0); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 2; i++ {
+		if _, err := ds.SpawnManagedAgent(fence, SpawnManagedAgentReq{
+			Agent:      Agent{ID: fmt.Sprintf("fc-%d", i), BudgetUSD: 1},
+			ParentID:   "fan-parent",
+			Guardrails: SpawnGuardrailLimits{ParentMaySpawn: true, MaxFanoutActive: 2, MaxFanoutTotal: 3, MaxSpawnsPerMin: 100, CarveFromParent: true},
+		}, t0); err != nil {
+			t.Fatalf("fanout child %d: %v", i, err)
+		}
+	}
+	if _, err := ds.SpawnManagedAgent(fence, SpawnManagedAgentReq{
+		Agent:      Agent{ID: "fc-3-blocked", BudgetUSD: 1},
+		ParentID:   "fan-parent",
+		Guardrails: SpawnGuardrailLimits{ParentMaySpawn: true, MaxFanoutActive: 2, MaxFanoutTotal: 3, MaxSpawnsPerMin: 100, CarveFromParent: true},
+	}, t0); !errors.Is(err, ErrFanoutExceeded) {
+		t.Fatalf("active fanout err=%v, want ErrFanoutExceeded", err)
+	}
+	if _, err := ds.RetireAgent("fc-1", RetireRejectIfActive, t0); err != nil {
+		t.Fatal(err)
+	}
+	// Retiring fc-1 frees an active slot so total=3 succeeds, then total=4 hits MaxFanoutTotal=3.
+	if _, err := ds.SpawnManagedAgent(fence, SpawnManagedAgentReq{
+		Agent:      Agent{ID: "fc-3-ok", BudgetUSD: 1},
+		ParentID:   "fan-parent",
+		Guardrails: SpawnGuardrailLimits{ParentMaySpawn: true, MaxFanoutActive: 2, MaxFanoutTotal: 3, MaxSpawnsPerMin: 100, CarveFromParent: true},
+	}, t0); err != nil {
+		t.Fatalf("fc-3-ok after retire: %v", err)
+	}
+	if _, err := ds.RetireAgent("fc-2", RetireRejectIfActive, t0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ds.SpawnManagedAgent(fence, SpawnManagedAgentReq{
+		Agent:      Agent{ID: "fc-4-total-blocked", BudgetUSD: 1},
+		ParentID:   "fan-parent",
+		Guardrails: SpawnGuardrailLimits{ParentMaySpawn: true, MaxFanoutActive: 2, MaxFanoutTotal: 3, MaxSpawnsPerMin: 100, CarveFromParent: true},
+	}, t0); !errors.Is(err, ErrFanoutExceeded) {
+		t.Fatalf("total fanout err=%v, want ErrFanoutExceeded", err)
+	}
+
+	// 5. Carved sub-budget & global daily USD breaker.
+	if _, err := ds.SpawnManagedAgent(fence, SpawnManagedAgentReq{Agent: Agent{ID: "bud-parent", BudgetUSD: 10.0}}, t0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ds.SpawnManagedAgent(fence, SpawnManagedAgentReq{
+		Agent:      Agent{ID: "bud-c1", BudgetUSD: 6.0},
+		ParentID:   "bud-parent",
+		Guardrails: SpawnGuardrailLimits{ParentMaySpawn: true, MaxSpawnsPerMin: 100, CarveFromParent: true},
+	}, t0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ds.SpawnManagedAgent(fence, SpawnManagedAgentReq{
+		Agent:      Agent{ID: "bud-c2-over", BudgetUSD: 5.0},
+		ParentID:   "bud-parent",
+		Guardrails: SpawnGuardrailLimits{ParentMaySpawn: true, MaxSpawnsPerMin: 100, CarveFromParent: true},
+	}, t0); !errors.Is(err, ErrBudgetExceeded) {
+		t.Fatalf("carved budget err=%v, want ErrBudgetExceeded", err)
+	}
+	if err := ds.RecordUsage(UsageRecord{
+		Day: t0.UTC().Format("2006-01-02"), Timestamp: formatLeaseTime(t0), SessionID: "bud-parent", Kind: KindWorker, Model: "m", CostUSD: 18.0,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ds.SpawnManagedAgent(fence, SpawnManagedAgentReq{
+		Agent:      Agent{ID: "bud-daily-over", BudgetUSD: 3.0},
+		ParentID:   "bud-parent",
+		Guardrails: SpawnGuardrailLimits{ParentMaySpawn: true, MaxSpawnsPerMin: 100, CarveFromParent: true, DailyBudgetUSD: 20.0},
+	}, t0); !errors.Is(err, ErrBudgetExceeded) {
+		t.Fatalf("daily budget err=%v, want ErrBudgetExceeded", err)
+	}
+
+	// 6. Per-subtree 60s spawn_events rate limit.
+	if _, err := ds.SpawnManagedAgent(fence, SpawnManagedAgentReq{Agent: Agent{ID: "rate-root", BudgetUSD: 50}}, t0); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 3; i++ {
+		if _, err := ds.SpawnManagedAgent(fence, SpawnManagedAgentReq{
+			Agent:      Agent{ID: fmt.Sprintf("rc-%d", i), BudgetUSD: 1},
+			ParentID:   "rate-root",
+			Guardrails: SpawnGuardrailLimits{ParentMaySpawn: true, MaxSpawnsPerMin: 3, CarveFromParent: true},
+		}, t0); err != nil {
+			t.Fatalf("rate child %d: %v", i, err)
+		}
+	}
+	if _, err := ds.SpawnManagedAgent(fence, SpawnManagedAgentReq{
+		Agent:      Agent{ID: "rc-4-limited", BudgetUSD: 1},
+		ParentID:   "rate-root",
+		Guardrails: SpawnGuardrailLimits{ParentMaySpawn: true, MaxSpawnsPerMin: 3, CarveFromParent: true},
+	}, t0.Add(30*time.Second)); !errors.Is(err, ErrSpawnRateLimited) {
+		t.Fatalf("rate limit err=%v, want ErrSpawnRateLimited", err)
+	}
+	// After 61s window slides past t0, spawn succeeds again.
+	if _, err := ds.SpawnManagedAgent(fence, SpawnManagedAgentReq{
+		Agent:      Agent{ID: "rc-4-ok", BudgetUSD: 1},
+		ParentID:   "rate-root",
+		Guardrails: SpawnGuardrailLimits{ParentMaySpawn: true, MaxSpawnsPerMin: 3, CarveFromParent: true},
+	}, t0.Add(61*time.Second)); err != nil {
+		t.Fatalf("rate limit after window err=%v", err)
+	}
+}
+
+func TestSpawnManagedAgentConcurrentGuardrails(t *testing.T) {
+	ds := openTestDaemonStore(t)
+	t0 := time.Date(2026, 12, 8, 12, 30, 0, 0, time.UTC)
+	l, err := ds.AcquireSessionLease(LeaderLeaseKey, "orchestrator:conc", "orchestrator", time.Hour, t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fence := LeaderFence{HolderID: l.HolderID, FenceToken: l.FenceToken}
+	if _, err := ds.SpawnManagedAgent(fence, SpawnManagedAgentReq{Agent: Agent{ID: "conc-root", BudgetUSD: 10.0}}, t0); err != nil {
+		t.Fatal(err)
+	}
+
+	const N = 12
+	var okCnt, budErr, rateErr atomic.Int32
+	var wg sync.WaitGroup
+	wg.Add(N)
+	for i := 0; i < N; i++ {
+		go func(idx int) {
+			defer wg.Done()
+			_, serr := ds.SpawnManagedAgent(fence, SpawnManagedAgentReq{
+				Agent:      Agent{ID: fmt.Sprintf("conc-c-%d", idx), BudgetUSD: 3.0},
+				ParentID:   "conc-root",
+				Guardrails: SpawnGuardrailLimits{ParentMaySpawn: true, MaxFanoutActive: 10, MaxFanoutTotal: 30, MaxSpawnsPerMin: 4, CarveFromParent: true},
+			}, t0)
+			switch {
+			case serr == nil:
+				okCnt.Add(1)
+			case errors.Is(serr, ErrBudgetExceeded):
+				budErr.Add(1)
+			case errors.Is(serr, ErrSpawnRateLimited):
+				rateErr.Add(1)
+			default:
+				t.Errorf("unexpected error: %v", serr)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	// Parent budget is $10 and each child requests $3 -> strictly 3 can ever succeed ($9 carved <= $10).
+	if okCnt.Load() != 3 {
+		t.Fatalf("expected strictly 3 concurrent spawns to succeed, got ok=%d budErr=%d rateErr=%d", okCnt.Load(), budErr.Load(), rateErr.Load())
+	}
+	parent, _ := ds.GetAgent("conc-root")
+	if math.Abs(parent.AllocatedChildBudgetUSD-9.0) > 1e-6 {
+		t.Fatalf("expected parent allocated_child_budget_usd=9.0, got %v", parent.AllocatedChildBudgetUSD)
+	}
+}
+
+func TestRetireAgentAtomicUnspentCarvedBudgetReturn(t *testing.T) {
+	ds := openTestDaemonStore(t)
+	t0 := time.Date(2026, 12, 8, 13, 0, 0, 0, time.UTC)
+	l, err := ds.AcquireSessionLease(LeaderLeaseKey, "orchestrator:ret", "orchestrator", time.Hour, t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fence := LeaderFence{HolderID: l.HolderID, FenceToken: l.FenceToken}
+	limits := SpawnGuardrailLimits{ParentMaySpawn: true, MaxSpawnsPerMin: 50, CarveFromParent: true}
+
+	// 1. Direct child spends $3.25 of $10 carved -> retire returns $6.75; double-retire is idempotent.
+	if _, err := ds.SpawnManagedAgent(fence, SpawnManagedAgentReq{Agent: Agent{ID: "p1", BudgetUSD: 30.0}}, t0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ds.SpawnManagedAgent(fence, SpawnManagedAgentReq{Agent: Agent{ID: "c1", BudgetUSD: 10.0}, ParentID: "p1", Guardrails: limits}, t0); err != nil {
+		t.Fatal(err)
+	}
+	if err := ds.CommitTurnOutcome(fence, CommitTurnOutcomeReq{AgentID: "c1", State: AgentStateIdleWarm, DeltaCostUSD: 3.25}, t0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ds.RecordAgentBlocked(fence, RecordBlockedReq{
+		AgentID: "c1", AdapterRequestID: "req-ret", Kind: "approval", Summary: "pending", MintApproval: true, BlockedTimeoutAt: t0.Add(time.Minute),
+	}, t0); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := ds.RetireAgent("c1", RetireRejectIfActive, t0.Add(time.Second)); err != nil {
+		t.Fatalf("retire c1: %v", err)
+	}
+	p1After, _ := ds.GetAgent("p1")
+	if math.Abs(p1After.AllocatedChildBudgetUSD-3.25) > 1e-6 {
+		t.Fatalf("expected p1 allocated=3.25 after returning $6.75 unspent, got %v", p1After.AllocatedChildBudgetUSD)
+	}
+	// Open approvals and blocked state must be cleared on retire.
+	if open, _ := ds.HasOpenApprovals("c1", t0.Add(2*time.Second)); open {
+		t.Fatal("expected retired agent approvals to be closed")
+	}
+	// Double-retire must NOT double-return budget.
+	if _, err := ds.RetireAgent("c1", RetireRejectIfActive, t0.Add(2*time.Second)); err != nil {
+		t.Fatalf("double retire c1: %v", err)
+	}
+	p1After2, _ := ds.GetAgent("p1")
+	if math.Abs(p1After2.AllocatedChildBudgetUSD-3.25) > 1e-6 {
+		t.Fatalf("double retire altered allocated budget: got %v want 3.25", p1After2.AllocatedChildBudgetUSD)
+	}
+
+	// 2. RetireCascade bottom-up: GP($100) -> P($40, spent $5) -> C($20, spent $7).
+	// Total subtree spend = $12 -> GP allocated must become $12.0!
+	if _, err := ds.SpawnManagedAgent(fence, SpawnManagedAgentReq{Agent: Agent{ID: "gp-cas", BudgetUSD: 100.0}}, t0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ds.SpawnManagedAgent(fence, SpawnManagedAgentReq{Agent: Agent{ID: "p-cas", BudgetUSD: 40.0}, ParentID: "gp-cas", Guardrails: limits}, t0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ds.SpawnManagedAgent(fence, SpawnManagedAgentReq{Agent: Agent{ID: "c-cas", BudgetUSD: 20.0}, ParentID: "p-cas", Guardrails: limits}, t0); err != nil {
+		t.Fatal(err)
+	}
+	_ = ds.CommitTurnOutcome(fence, CommitTurnOutcomeReq{AgentID: "p-cas", State: AgentStateIdleWarm, DeltaCostUSD: 5.0}, t0)
+	_ = ds.CommitTurnOutcome(fence, CommitTurnOutcomeReq{AgentID: "c-cas", State: AgentStateIdleWarm, DeltaCostUSD: 7.0}, t0)
+
+	if _, err := ds.RetireAgent("p-cas", RetireCascade, t0.Add(time.Second)); err != nil {
+		t.Fatalf("cascade retire: %v", err)
+	}
+	gpCas, _ := ds.GetAgent("gp-cas")
+	if math.Abs(gpCas.AllocatedChildBudgetUSD-12.0) > 1e-6 {
+		t.Fatalf("cascade bottom-up budget conservation mismatch: gp allocated=%v want 12.0", gpCas.AllocatedChildBudgetUSD)
+	}
+
+	// 3. RetireReparentGrandparent: GP($100) -> P($40, spent $5) -> C($20, spent $7, later spends $3 more).
+	if _, err := ds.SpawnManagedAgent(fence, SpawnManagedAgentReq{Agent: Agent{ID: "gp-rep", BudgetUSD: 100.0}}, t0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ds.SpawnManagedAgent(fence, SpawnManagedAgentReq{Agent: Agent{ID: "p-rep", BudgetUSD: 40.0}, ParentID: "gp-rep", Guardrails: limits}, t0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ds.SpawnManagedAgent(fence, SpawnManagedAgentReq{Agent: Agent{ID: "c-rep", BudgetUSD: 20.0}, ParentID: "p-rep", Guardrails: limits}, t0); err != nil {
+		t.Fatal(err)
+	}
+	_ = ds.CommitTurnOutcome(fence, CommitTurnOutcomeReq{AgentID: "p-rep", State: AgentStateIdleWarm, DeltaCostUSD: 5.0}, t0)
+	_ = ds.CommitTurnOutcome(fence, CommitTurnOutcomeReq{AgentID: "c-rep", State: AgentStateIdleWarm, DeltaCostUSD: 7.0}, t0)
+
+	if _, err := ds.RetireAgent("p-rep", RetireReparentGrandparent, t0.Add(time.Second)); err != nil {
+		t.Fatalf("reparent retire p-rep: %v", err)
+	}
+	gpRep1, _ := ds.GetAgent("gp-rep")
+	if math.Abs(gpRep1.AllocatedChildBudgetUSD-25.0) > 1e-6 {
+		t.Fatalf("after reparent retire p-rep: gp allocated=%v want 25.0", gpRep1.AllocatedChildBudgetUSD)
+	}
+	// C spends $3 more (total $10) and retires -> returns $10 unspent to GP -> GP allocated = $15 ($5+$10)!
+	_ = ds.CommitTurnOutcome(fence, CommitTurnOutcomeReq{AgentID: "c-rep", State: AgentStateIdleWarm, DeltaCostUSD: 3.0}, t0.Add(2*time.Second))
+	if _, err := ds.RetireAgent("c-rep", RetireRejectIfActive, t0.Add(3*time.Second)); err != nil {
+		t.Fatalf("retire reparented c-rep: %v", err)
+	}
+	gpRep2, _ := ds.GetAgent("gp-rep")
+	if math.Abs(gpRep2.AllocatedChildBudgetUSD-15.0) > 1e-6 {
+		t.Fatalf("after retiring reparented child: gp allocated=%v want 15.0", gpRep2.AllocatedChildBudgetUSD)
+	}
+}
+
+func TestApprovalsFencedBlockedSingleUseAndCancelTask(t *testing.T) {
+	ds := openTestDaemonStore(t)
+	t0 := time.Date(2026, 12, 8, 14, 0, 0, 0, time.UTC)
+	fence := seedLeaderAndAgent(t, ds, "agt-app", t0)
+	_ = ds.UpsertManagedAgent(Agent{ID: "agt-par", Name: "par", Kind: "owner", State: AgentStateIdleWarm}, "", "", t0)
+
+	// 1. Stale fence MUST be rejected with ErrLeaseLost.
+	stale := LeaderFence{HolderID: fence.HolderID, FenceToken: fence.FenceToken + 5}
+	if _, err := ds.RecordAgentBlocked(stale, RecordBlockedReq{
+		AgentID: "agt-app", AdapterRequestID: "perm-1", Kind: "approval", Summary: "run bash", MintApproval: true,
+	}, t0); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("stale RecordAgentBlocked err=%v, want ErrLeaseLost", err)
+	}
+
+	// 2. Valid fence mints nonce bound to (agent_id, adapter_request_id, fence_token) + parent inbox + outbox in ONE tx.
+	app, err := ds.RecordAgentBlocked(fence, RecordBlockedReq{
+		AgentID: "agt-app", SessionID: "ses-1", AdapterRequestID: "perm-1", Kind: "approval",
+		Summary: "allow rm", TurnSeq: 3, ApprovalTTL: 10 * time.Minute, MintApproval: true,
+		BlockedTimeoutAt: t0.Add(5 * time.Minute),
+		ParentInboxReq:   &EnqueueInboxReq{AgentID: "agt-par", SenderID: "agt-app", Mode: "follow_up", Urgency: "immediate", Body: "fyi"},
+		OutboxItems:      []OutboxItem{{Kind: "blocked_notice", DedupeKey: "bn-1", PayloadJSON: `{"kind":"approval"}`}},
+	}, t0)
+	if err != nil {
+		t.Fatalf("RecordAgentBlocked: %v", err)
+	}
+	if len(app.Nonce) != 64 || app.FenceToken != fence.FenceToken || app.AdapterRequestID != "perm-1" {
+		t.Fatalf("unexpected minted approval: %+v", app)
+	}
+	agt, _ := ds.GetAgent("agt-app")
+	if !agt.Blocked || agt.BlockedKind != "approval" {
+		t.Fatalf("expected agent blocked=true, got %+v", agt)
+	}
+
+	// 3. Concurrent single-use ResolveApproval: strictly 1 succeeds, rest get ErrApprovalConsumed.
+	const workers = 10
+	var wins, consumed atomic.Int32
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func(idx int) {
+			defer wg.Done()
+			_, rerr := ds.ResolveApproval(app.Nonce, "allow", fmt.Sprintf("user-%d", idx), t0.Add(time.Minute))
+			switch {
+			case rerr == nil:
+				wins.Add(1)
+			case errors.Is(rerr, ErrApprovalConsumed):
+				consumed.Add(1)
+			default:
+				t.Errorf("unexpected resolve err: %v", rerr)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if wins.Load() != 1 || consumed.Load() != workers-1 {
+		t.Fatalf("single-use violated: wins=%d consumed=%d", wins.Load(), consumed.Load())
+	}
+	agtAfter, _ := ds.GetAgent("agt-app")
+	if agtAfter.Blocked {
+		t.Fatal("expected agents.blocked cleared after resolving last open approval")
+	}
+	// blocked_timeout timer must have been canceled.
+	if _, err := ds.RenewSessionLease(LeaderLeaseKey, fence.HolderID, fence.FenceToken, time.Hour, t0); err != nil {
+		t.Fatal(err)
+	}
+	if due, err := ds.ClaimDueTimers(fence, 10, t0.Add(6*time.Minute)); err != nil {
+		t.Fatal(err)
+	} else {
+		for _, tm := range due {
+			if tm.Kind == "blocked_timeout" {
+				t.Fatalf("expected blocked_timeout timer canceled on resolve, got %+v", tm)
+			}
+		}
+	}
+
+	// 4. Expired nonce -> ErrApprovalExpired; unknown nonce -> ErrApprovalNotFound.
+	expApp, err := ds.RecordAgentBlocked(fence, RecordBlockedReq{
+		AgentID: "agt-app", AdapterRequestID: "perm-exp", Kind: "approval", Summary: "exp", ApprovalTTL: time.Minute, MintApproval: true,
+	}, t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ds.ResolveApproval(expApp.Nonce, "allow", "human", t0.Add(2*time.Minute)); !errors.Is(err, ErrApprovalExpired) {
+		t.Fatalf("expired approval err=%v, want ErrApprovalExpired", err)
+	}
+	if _, err := ds.ResolveApproval("nonexistent-nonce", "allow", "human", t0); !errors.Is(err, ErrApprovalNotFound) {
+		t.Fatalf("unknown approval err=%v, want ErrApprovalNotFound", err)
+	}
+
+	// 5. ListApprovals openOnly vs all.
+	openList, err := ds.ListApprovals("agt-app", true, 10)
+	if err != nil || len(openList) != 1 || openList[0].Nonce != expApp.Nonce {
+		t.Fatalf("ListApprovals(openOnly): got=%+v err=%v", openList, err)
+	}
+	allList, err := ds.ListApprovals("agt-app", false, 10)
+	if err != nil || len(allList) != 2 {
+		t.Fatalf("ListApprovals(all): got=%+v err=%v", allList, err)
+	}
+
+	// 6. CancelTask.
+	if err := ds.UpsertTask(Task{ID: "tsk-q", AgentID: "agt-app", Status: TaskStatusQueued, Prompt: "work"}); err != nil {
+		t.Fatal(err)
+	}
+	canceled, err := ds.CancelTask("tsk-q", t0)
+	if err != nil || canceled.Status != TaskStatusCanceled || canceled.Outcome != "canceled" {
+		t.Fatalf("CancelTask: got=%+v err=%v", canceled, err)
+	}
+	// Idempotent repeat cancel succeeds.
+	if again, err := ds.CancelTask("tsk-q", t0); err != nil || again.Status != TaskStatusCanceled {
+		t.Fatalf("idempotent CancelTask: got=%+v err=%v", again, err)
+	}
+	// Completed task cannot be canceled -> ErrConflict.
+	if err := ds.UpsertTask(Task{ID: "tsk-done", AgentID: "agt-app", Status: TaskStatusCompleted, Prompt: "done"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ds.CancelTask("tsk-done", t0); !errors.Is(err, ErrConflict) {
+		t.Fatalf("CancelTask(completed) err=%v, want ErrConflict", err)
+	}
+}
+
+func TestResolveApprovalWithMetaAndListActiveProcessPIDs(t *testing.T) {
+	ds := openTestDaemonStore(t)
+	t0 := time.Date(2026, 12, 8, 15, 0, 0, 0, time.UTC)
+	fence := seedLeaderAndAgent(t, ds, "agt-meta", t0)
+
+	app, err := ds.RecordAgentBlocked(fence, RecordBlockedReq{
+		AgentID: "agt-meta", AdapterRequestID: "req-meta", Kind: "approval", Summary: "audit check", MintApproval: true,
+	}, t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if app.ApproverUID != -1 {
+		t.Fatalf("unresolved approval ApproverUID=%d, want -1", app.ApproverUID)
+	}
+
+	resolved, err := ds.ResolveApprovalWithMeta(app.Nonce, "allow", ApprovalResolutionMeta{
+		ApproverID: "unix:uid=0:pid=4242:surface=cli",
+		Transport:  "unix",
+		PeerUID:    0,
+		PeerPID:    4242,
+		Surface:    "cli",
+	}, t0.Add(time.Second))
+	if err != nil {
+		t.Fatalf("ResolveApprovalWithMeta: %v", err)
+	}
+	got, err := ds.GetApproval(app.Nonce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ApproverID != resolved.ApproverID || got.ApproverTransport != "unix" ||
+		got.ApproverUID != 0 || got.ApproverPID != 4242 || got.ApproverSurface != "cli" {
+		t.Fatalf("unexpected persisted provenance: %+v", got)
+	}
+
+	// Register external agents on local & remote hosts and verify ListActiveProcessPIDs filtering.
+	if _, err := ds.RegisterExternalAgent(RegisterExternalAgentReq{
+		Name: "ext-local", Harness: "claude-code", NativeSessionID: "ns-local", Host: "host-a", PID: 5555, Cwd: "/tmp",
+	}, t0); err != nil {
+		t.Fatal(err)
+	}
+	retDet, err := ds.RegisterExternalAgent(RegisterExternalAgentReq{
+		Name: "ext-retired", Harness: "claude-code", NativeSessionID: "ns-ret", Host: "host-a", PID: 6666, Cwd: "/tmp",
+	}, t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ds.RetireAgent(retDet.Agent.ID, RetireRejectIfActive, t0.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ds.RegisterExternalAgent(RegisterExternalAgentReq{
+		Name: "ext-remote", Harness: "claude-code", NativeSessionID: "ns-rem", Host: "host-b", PID: 7777, Cwd: "/tmp",
+	}, t0); err != nil {
+		t.Fatal(err)
+	}
+
+	pids, err := ds.ListActiveProcessPIDs("host-a")
+	if err != nil {
+		t.Fatalf("ListActiveProcessPIDs: %v", err)
+	}
+	if _, ok := pids[5555]; !ok {
+		t.Fatalf("expected active local PID 5555 in %v", pids)
+	}
+	if _, ok := pids[6666]; ok {
+		t.Fatalf("retired agent PID 6666 must not appear in %v", pids)
+	}
+	if _, ok := pids[7777]; ok {
+		t.Fatalf("remote host PID 7777 must not appear for host-a in %v", pids)
 	}
 }
