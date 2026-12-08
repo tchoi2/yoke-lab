@@ -17,6 +17,7 @@ import (
 	"github.com/tchoi2/tawl/internal/conformance/jail"
 	"github.com/tchoi2/tawl/internal/conformance/replaymodel"
 	"github.com/tchoi2/tawl/internal/sandbox"
+	"github.com/tchoi2/tawl/internal/sandbox/bwrap"
 )
 
 func cmdConformance(args []string) error {
@@ -29,14 +30,16 @@ func resolveSandboxProvider(name string) (sandbox.Provider, error) {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "", "none":
 		return sandbox.NewNoneProvider(), nil
+	case "bwrap":
+		return bwrap.NewProvider(), nil
 	default:
-		return nil, fmt.Errorf("unknown --sandbox %q (supported: none)", name)
+		return nil, fmt.Errorf("unknown --sandbox %q (supported: none, bwrap)", name)
 	}
 }
 
 func runConformanceCommand(ctx context.Context, args []string, stdout io.Writer) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: tawl conformance run [--tier harness|jail|all] [--sandbox none] [--properties P1,P2,...] [--harness all|tawl-native,claude-code,opencode] [--mode replay|record|live] [--format table|markdown|json] [--out <path>] [--fake-claude <bin>] [--fake-opencode <bin>] [--real-harnesses] [--upstream <url>] [--cassette-dir <dir>]")
+		return fmt.Errorf("usage: tawl conformance run [--tier harness|jail|all] [--sandbox none|bwrap] [--properties P1,P2,...] [--harness all|tawl-native,claude-code,opencode] [--mode replay|record|live] [--format table|markdown|json] [--out <path>] [--fake-claude <bin>] [--fake-opencode <bin>] [--real-harnesses] [--upstream <url>] [--cassette-dir <dir>]")
 	}
 	if args[0] != "run" {
 		return fmt.Errorf("unknown conformance subcommand %q (expected: run)", args[0])
@@ -45,7 +48,7 @@ func runConformanceCommand(ctx context.Context, args []string, stdout io.Writer)
 	fs := flag.NewFlagSet("conformance run", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	tierFlag := fs.String("tier", "harness", "Conformance tier to run: harness|jail|all")
-	sandboxFlag := fs.String("sandbox", "none", "Sandbox backend for jail tier: none")
+	sandboxFlag := fs.String("sandbox", "none", "Sandbox backend for jail tier: none|bwrap")
 	propertiesFlag := fs.String("properties", "", "Optional comma-separated jail properties filter (e.g. P1,P8,P10)")
 	harnessFlag := fs.String("harness", "all", "Harnesses to run: all or comma-separated (tawl-native,claude-code,opencode)")
 	modeFlag := fs.String("mode", string(replaymodel.ModeReplay), "Model server mode: replay|record|live")

@@ -22,6 +22,128 @@ jobs:
           CGO_ENABLED: "0"
         run: go test -count=1 -v ./...
 
+  jail-real-kernel:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: "go.mod"
+
+      - name: Ensure bubblewrap installed on CI runner
+        run: |
+          if ! command -v bwrap >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq bubblewrap
+          fi
+
+      - name: Initial CI runner I2 prerequisites
+        run: |
+          set +e
+          UID_NUM="$(id -u)"
+          CG_USER="/sys/fs/cgroup/user.slice/user-${UID_NUM}.slice/user@${UID_NUM}.service"
+          echo "=== Initial CI runner I2 prerequisites ==="
+          echo "kernel: $(uname -r)"
+          echo "os: $(grep -E '^PRETTY_NAME=' /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d '\"')"
+          echo "bwrap: $(command -v bwrap 2>/dev/null || echo missing) ($(bwrap --version 2>&1 || true))"
+          echo "unprivileged_userns_clone: $(cat /proc/sys/kernel/unprivileged_userns_clone 2>/dev/null || echo absent)"
+          echo "apparmor_restrict_unprivileged_userns: $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo absent)"
+          if bwrap --unshare-user --ro-bind / / -- /bin/true 2>&1; then
+            echo "bwrap_userns_smoke: ok"
+          else
+            echo "bwrap_userns_smoke: failed"
+          fi
+          echo "active_lsms: $(cat /sys/kernel/security/lsm 2>/dev/null || echo unknown)"
+          echo "landlock_abi: $(python3 -c 'import ctypes; libc=ctypes.CDLL(None); print(libc.syscall(444, 0, 0, 1))' 2>/dev/null || echo unknown)"
+          echo "XDG_RUNTIME_DIR: ${XDG_RUNTIME_DIR:-unset}"
+          echo "DBUS_SESSION_BUS_ADDRESS: ${DBUS_SESSION_BUS_ADDRESS:-unset}"
+          echo "systemctl_user_running: $(systemctl --user is-system-running 2>&1 || true)"
+          echo "self_cgroup: $(cat /proc/self/cgroup 2>/dev/null || echo unknown)"
+          echo "root_cgroup_controllers: $(cat /sys/fs/cgroup/cgroup.controllers 2>/dev/null || echo missing)"
+          echo "user_cgroup_controllers: $(cat "${CG_USER}/cgroup.controllers" 2>/dev/null || echo missing)"
+          echo "user_cgroup_subtree_control: $(cat "${CG_USER}/cgroup.subtree_control" 2>/dev/null || echo missing)"
+
+      - name: Ensure CI runner systemd --user session and cgroup v2 delegation
+        run: |
+          set -euo pipefail
+          UID_NUM="$(id -u)"
+          USER_NAME="$(id -un)"
+          export XDG_RUNTIME_DIR="/run/user/${UID_NUM}"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
+          echo "XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR}" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS}" >> "$GITHUB_ENV"
+
+          CG_SUB="/sys/fs/cgroup/user.slice/user-${UID_NUM}.slice/user@${UID_NUM}.service/cgroup.subtree_control"
+          NEED_USER_MGR=0
+          if ! systemctl --user show-environment >/dev/null 2>&1; then
+            NEED_USER_MGR=1
+          fi
+          NEED_DELEG=0
+          if ! grep -qw memory "$CG_SUB" 2>/dev/null || ! grep -qw pids "$CG_SUB" 2>/dev/null; then
+            NEED_DELEG=1
+          fi
+
+          if [ "$NEED_USER_MGR" -eq 1 ] || [ "$NEED_DELEG" -eq 1 ]; then
+            sudo mkdir -p /etc/systemd/system/user@.service.d
+            printf '[Service]\nDelegate=cpu cpuset io memory pids\n' | sudo tee /etc/systemd/system/user@.service.d/tawl-ci-delegate.conf >/dev/null
+            sudo systemctl daemon-reload
+            sudo systemctl set-property "user-${UID_NUM}.slice" MemoryAccounting=yes TasksAccounting=yes || true
+            sudo loginctl enable-linger "${USER_NAME}" || true
+            if [ "$NEED_USER_MGR" -eq 1 ]; then
+              sudo systemctl start "user@${UID_NUM}.service"
+            else
+              sudo systemctl set-property "user@${UID_NUM}.service" Delegate=yes || true
+            fi
+          fi
+
+          for _ in $(seq 1 30); do
+            if systemctl --user show-environment >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.2
+          done
+
+          # Exercise transient user scope with memory + pids bounds so delegated controllers are active.
+          systemd-run --user --scope --quiet --collect -pMemoryMax=64M -pTasksMax=32 -- /bin/true
+
+      - name: Post-setup CI runner I2 prerequisites
+        run: |
+          set +e
+          UID_NUM="$(id -u)"
+          CG_USER="/sys/fs/cgroup/user.slice/user-${UID_NUM}.slice/user@${UID_NUM}.service"
+          echo "=== Post-setup CI runner I2 prerequisites ==="
+          echo "kernel: $(uname -r)"
+          echo "bwrap: $(command -v bwrap 2>/dev/null || echo missing) ($(bwrap --version 2>&1 || true))"
+          echo "unprivileged_userns_clone: $(cat /proc/sys/kernel/unprivileged_userns_clone 2>/dev/null || echo absent)"
+          echo "apparmor_restrict_unprivileged_userns: $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo absent)"
+          if bwrap --unshare-user --ro-bind / / -- /bin/true 2>&1; then
+            echo "bwrap_userns_smoke: ok"
+          else
+            echo "bwrap_userns_smoke: failed"
+          fi
+          echo "landlock_abi: $(python3 -c 'import ctypes; libc=ctypes.CDLL(None); print(libc.syscall(444, 0, 0, 1))' 2>/dev/null || echo unknown)"
+          echo "XDG_RUNTIME_DIR: ${XDG_RUNTIME_DIR:-unset}"
+          echo "DBUS_SESSION_BUS_ADDRESS: ${DBUS_SESSION_BUS_ADDRESS:-unset}"
+          echo "systemctl_user_running: $(systemctl --user is-system-running 2>&1 || true)"
+          echo "user_cgroup_controllers: $(cat "${CG_USER}/cgroup.controllers" 2>/dev/null || echo missing)"
+          echo "user_cgroup_subtree_control: $(cat "${CG_USER}/cgroup.subtree_control" 2>/dev/null || echo missing)"
+
+      - name: Run real-kernel bwrap TCB mutation & full conformance tests (must never skip)
+        env:
+          TAWL_REQUIRE_JAIL_TESTS: "1"
+        run: go test -race -count=1 -v ./internal/sandbox/bwrap/...
+
+      - name: Build static CLI and run live jail conformance against bwrap
+        env:
+          TAWL_REQUIRE_JAIL_TESTS: "1"
+        run: |
+          CGO_ENABLED=0 go build -o /tmp/tawl-ci ./cmd/tawl
+          /tmp/tawl-ci conformance run --tier jail --sandbox bwrap --format table
+          rm -f /tmp/tawl-ci
+
   release:
     needs: test
     if: startsWith(github.ref, 'refs/tags/v')

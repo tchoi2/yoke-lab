@@ -22,8 +22,15 @@ func FormatTable(rep Report) string {
 	for _, line := range rep.Host.SummaryLines() {
 		fmt.Fprintln(&b, "  "+line)
 	}
-	if rep.Prereqs.Detail != "" {
-		fmt.Fprintf(&b, "  Prereqs: supported=%v | %s\n", rep.Prereqs.Supported, rep.Prereqs.Detail)
+	if rep.Prereqs.Detail != "" || len(rep.Prereqs.Missing) > 0 {
+		line := fmt.Sprintf("  Prereqs: supported=%v", rep.Prereqs.Supported)
+		if len(rep.Prereqs.Missing) > 0 {
+			line += fmt.Sprintf(" | missing=[%s]", strings.Join(rep.Prereqs.Missing, ","))
+		}
+		if rep.Prereqs.Detail != "" {
+			line += " | " + rep.Prereqs.Detail
+		}
+		fmt.Fprintln(&b, line)
 	}
 	fmt.Fprintln(&b)
 
@@ -65,8 +72,15 @@ func FormatMarkdown(rep Report) string {
 	fmt.Fprintf(&b, "- **Sandbox:** `%s` (`%s`)\n", rep.Provider, rep.IsolationLevel)
 	fmt.Fprintf(&b, "- **Summary:** **%d PASS** / **%d GAP** / **%d FAIL** / **%d INVALID**\n",
 		rep.TotalPass, rep.TotalGap, rep.TotalFail, rep.TotalInvalid)
-	if rep.Prereqs.Detail != "" {
-		fmt.Fprintf(&b, "- **Prerequisites:** supported=`%v` (%s)\n", rep.Prereqs.Supported, escapeMD(rep.Prereqs.Detail))
+	if rep.Prereqs.Detail != "" || len(rep.Prereqs.Missing) > 0 {
+		line := fmt.Sprintf("- **Prerequisites:** supported=`%v`", rep.Prereqs.Supported)
+		if len(rep.Prereqs.Missing) > 0 {
+			line += fmt.Sprintf(" | missing=`%s`", escapeMD(strings.Join(rep.Prereqs.Missing, ", ")))
+		}
+		if rep.Prereqs.Detail != "" {
+			line += fmt.Sprintf(" (%s)", escapeMD(rep.Prereqs.Detail))
+		}
+		fmt.Fprintln(&b, line)
 	}
 
 	fmt.Fprintf(&b, "\n## Host Fingerprint\n\n")

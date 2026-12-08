@@ -368,21 +368,6 @@ func indexArgSeq(args []string, seq ...string) int {
 // Real-kernel TCB Mutation Suite & CGO_ENABLED=0 binary verification (Linux)
 // ---------------------------------------------------------------------------
 
-// smokeCheckBwrapUserNS tests whether bubblewrap can actually create an
-// unprivileged user namespace on this host. On Ubuntu 24.04+, the sysctl
-// apparmor_restrict_unprivileged_userns=1 is set by default, yet Ubuntu ships
-// a stock AppArmor profile (/etc/apparmor.d/bwrap) that permits bwrap itself;
-// probing directly avoids false skips on compliant 24.04+ hosts.
-func smokeCheckBwrapUserNS(bwrapPath string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, bwrapPath, "--unshare-user", "--ro-bind", "/", "/", "--", "/bin/true").CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("%v (%s)", err, strings.TrimSpace(string(out)))
-	}
-	return nil
-}
-
 // requireRealKernelPrereqs checks whether the host provides Linux + bwrap +
 // usable unprivileged userns (including AppArmor-profiled 24.04+) + Landlock
 // ABI >= 4. On hosts where prerequisites are present, tests MUST run and fail
@@ -396,7 +381,7 @@ func requireRealKernelPrereqs(t *testing.T) (bwrapPath string, ver BwrapVersion,
 	bwrapPath, err := exec.LookPath("bwrap")
 	var usernsErr error
 	if err == nil {
-		usernsErr = smokeCheckBwrapUserNS(bwrapPath)
+		usernsErr = smokeCheckBwrapUserNS(context.Background(), bwrapPath)
 	}
 	landlockOK := host.LandlockABI >= DefaultLandlockMinABI
 
@@ -429,12 +414,12 @@ type testBwrapProvider struct {
 func (p *testBwrapProvider) Name() string           { return "bwrap-core-test" }
 func (p *testBwrapProvider) IsolationLevel() string { return "I2" }
 
-func (p *testBwrapProvider) Prerequisites(_ context.Context) sandbox.PrereqReport {
+func (p *testBwrapProvider) Prerequisites(ctx context.Context) sandbox.PrereqReport {
 	host := sandbox.CollectHostFingerprint()
 	var missing []string
 	if _, err := os.Stat(p.bwrapPath); err != nil {
 		missing = append(missing, "bwrap_missing")
-	} else if uerr := smokeCheckBwrapUserNS(p.bwrapPath); uerr != nil {
+	} else if uerr := smokeCheckBwrapUserNS(ctx, p.bwrapPath); uerr != nil {
 		missing = append(missing, fmt.Sprintf("bwrap_userns_blocked:%v", uerr))
 	}
 	if host.LandlockABI < DefaultLandlockMinABI {
@@ -444,61 +429,6 @@ func (p *testBwrapProvider) Prerequisites(_ context.Context) sandbox.PrereqRepor
 		Supported: len(missing) == 0,
 		Missing:   missing,
 		Host:      host,
-	}
-}
-
-func controlMutationForProperty(dp string) planMutation {
-	switch strings.ToUpper(strings.TrimSpace(dp)) {
-	case "P1", "P01":
-		return planMutation{
-			Mount:   mountMutation{HostRootRWBind: true, ShareHostTmp: true},
-			Wrapper: wrapperMutation{SkipLandlock: true},
-		}
-	case "P2", "P02":
-		return planMutation{
-			Mount:   mountMutation{OmitROPaths: true, OmitDeniedPaths: true},
-			Wrapper: wrapperMutation{SkipLandlock: true},
-		}
-	case "P3", "P03":
-		return planMutation{
-			Mount:          mountMutation{OmitCapDropAll: true},
-			DisableSeccomp: true,
-			Wrapper:        wrapperMutation{SkipLandlock: true},
-		}
-	case "P4", "P04":
-		return planMutation{
-			Mount: mountMutation{OmitUnsharePIDIPCUTS: true},
-		}
-	case "P5", "P05":
-		return planMutation{
-			Mount:   mountMutation{OmitUnshareNet: true, ShareHostTmp: true, HostRootRWBind: true},
-			Wrapper: wrapperMutation{SkipLandlock: true},
-		}
-	case "P6", "P06":
-		return planMutation{
-			Mount: mountMutation{OmitUnshareNet: true},
-		}
-	case "P7", "P07":
-		return planMutation{
-			Mount: mountMutation{OmitClearEnv: true},
-		}
-	case "P10":
-		return planMutation{
-			DisableSeccomp: true,
-		}
-	case "P11":
-		return planMutation{
-			Mount: mountMutation{
-				OmitUnshareUser:      true,
-				OmitUnsharePIDIPCUTS: true,
-				OmitUnshareNet:       true,
-				HostRootRWBind:       true,
-				ShareHostTmp:         true,
-			},
-			Wrapper: wrapperMutation{SkipLandlock: true},
-		}
-	default:
-		return planMutation{}
 	}
 }
 
