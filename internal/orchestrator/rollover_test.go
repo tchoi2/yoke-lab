@@ -919,8 +919,8 @@ func TestRolloverC4SummaryCostRecordedEvenWhenCommitFails(t *testing.T) {
 	if math.Abs(agtAfter.TotalCostUSD-summaryCost) > 1e-9 {
 		t.Fatalf("B2 REGRESSION: expected agents.total_cost_usd=$%.4f after failed commit, got $%.4f", summaryCost, agtAfter.TotalCostUSD)
 	}
-	if gotToday := ds.TodaySpendUSD(false); math.Abs(gotToday-summaryCost) > 1e-9 {
-		t.Fatalf("B2 REGRESSION: expected usage_ledger today spend=$%.4f, got $%.4f", summaryCost, gotToday)
+	if gotToday := ds.SpendUSDForDay(now, false); math.Abs(gotToday-summaryCost) > 1e-9 {
+		t.Fatalf("B2 REGRESSION: expected usage_ledger day spend=$%.4f, got $%.4f", summaryCost, gotToday)
 	}
 	sink.mu.Lock()
 	usages := append([]adapter.UsageRecord(nil), sink.usages...)

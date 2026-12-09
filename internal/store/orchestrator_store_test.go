@@ -1143,3 +1143,40 @@ func TestAgentSessionsTokensAndFencedIdempotentRollover(t *testing.T) {
 		t.Fatalf("expected ErrConflict requesting rollover on retired agent, got %v", err)
 	}
 }
+
+func TestUsageLedgerDayUsesUTCAndSpendUSDForDayMatchesClock(t *testing.T) {
+	ds, err := OpenDaemonStore(filepath.Join(t.TempDir(), "daemon.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ds.Close()
+
+	// 20:00 PST on 2026-12-08 is 04:00 UTC on 2026-12-09.
+	pst := time.FixedZone("PST", -8*3600)
+	localEvening := time.Date(2026, 12, 8, 20, 0, 0, 0, pst)
+	if _, err := ds.RecordControlPlaneUsage(ControlPlaneUsageReq{
+		AgentID: "agt-utc", SessionID: "ses-utc", Kind: "rollover", Model: "m", CostUSD: 0.25, DedupeKey: "utc-1",
+	}, localEvening); err != nil {
+		t.Fatal(err)
+	}
+	// Querying with either localEvening or its UTC equivalent must resolve the UTC day (2026-12-09).
+	if got := ds.SpendUSDForDay(localEvening, false); math.Abs(got-0.25) > 1e-9 {
+		t.Fatalf("SpendUSDForDay(localEvening) = %.4f, want 0.2500", got)
+	}
+	if got := ds.SpendUSDForDay(time.Date(2026, 12, 9, 0, 1, 0, 0, time.UTC), false); math.Abs(got-0.25) > 1e-9 {
+		t.Fatalf("SpendUSDForDay(2026-12-09 UTC) = %.4f, want 0.2500", got)
+	}
+	if got := ds.SpendUSDForDay(time.Date(2026, 12, 8, 23, 59, 0, 0, time.UTC), false); got != 0 {
+		t.Fatalf("SpendUSDForDay(2026-12-08 UTC) = %.4f, want 0", got)
+	}
+
+	// Default RecordUsage day and TodaySpendUSD must both use UTC and match each other.
+	if err := ds.RecordUsage(UsageRecord{
+		SessionID: "ses-today", Kind: KindWorker, Model: "m", CostUSD: 0.10,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := ds.TodaySpendUSD(true); math.Abs(got-0.10) > 1e-9 {
+		t.Fatalf("TodaySpendUSD(nonInteractiveOnly=true) = %.4f, want 0.1000", got)
+	}
+}

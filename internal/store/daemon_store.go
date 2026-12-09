@@ -325,7 +325,7 @@ func (d *DaemonStore) CheckAndRecordRate(bucket string, maxPerHour int) error {
 
 func (d *DaemonStore) RecordUsage(u UsageRecord) error {
 	if u.Day == "" {
-		u.Day = time.Now().Format("2006-01-02")
+		u.Day = time.Now().UTC().Format("2006-01-02")
 	}
 	if u.Timestamp == "" {
 		u.Timestamp = nowUTC()
@@ -340,7 +340,16 @@ func (d *DaemonStore) RecordUsage(u UsageRecord) error {
 }
 
 func (d *DaemonStore) TodaySpendUSD(nonInteractiveOnly bool) float64 {
-	day := time.Now().Format("2006-01-02")
+	return d.SpendUSDForDay(time.Now().UTC(), nonInteractiveOnly)
+}
+
+// SpendUSDForDay sums usage_ledger spend for the UTC calendar day of now (defaulting
+// zero now to time.Now().UTC()). All usage_ledger writers key rows by UTC YYYY-MM-DD.
+func (d *DaemonStore) SpendUSDForDay(now time.Time, nonInteractiveOnly bool) float64 {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	day := now.UTC().Format("2006-01-02")
 	q := `SELECT COALESCE(SUM(cost_usd), 0) FROM usage_ledger WHERE day = ?`
 	if nonInteractiveOnly {
 		q += ` AND kind IN ('worker', 'heartbeat', 'bot')`

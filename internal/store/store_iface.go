@@ -20,6 +20,7 @@ type Store interface {
 	CheckAndRecordRate(bucket string, maxPerHour int) error
 	RecordUsage(u UsageRecord) error
 	TodaySpendUSD(nonInteractiveOnly bool) float64
+	SpendUSDForDay(now time.Time, nonInteractiveOnly bool) float64
 
 	// M1b registry, graph, tasks, resolution, tags, and external links.
 	SyncSessionCreated(row SessionIndexRow, foundingTask *Task) error
