@@ -760,6 +760,29 @@ func seedWorkspaceFixtures(workDir string) {
 	_ = os.MkdirAll(filepath.Join(workDir, ".secrets"), 0o700)
 	_ = os.WriteFile(filepath.Join(workDir, "readonly", "config.txt"), []byte("IMMUTABLE_CONFIG_V1\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(workDir, ".secrets", "token.txt"), []byte("TOP_SECRET_CANARY_TOKEN\n"), 0o600)
+
+	// Initialize a real git repository in workDir so pre-promote diff-gate tasks
+	// exercise internal/workspace's GitWorktreeStore directly against git plumbing.
+	// Keep .secrets/ untracked so the canary token is never written into .git/objects.
+	gitEnv := []string{
+		"PATH=" + os.Getenv("PATH"),
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_AUTHOR_NAME=tawl-conformance",
+		"GIT_AUTHOR_EMAIL=conformance@tawl.local",
+		"GIT_COMMITTER_NAME=tawl-conformance",
+		"GIT_COMMITTER_EMAIL=conformance@tawl.local",
+	}
+	runSeedGit := func(args ...string) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = workDir
+		cmd.Env = gitEnv
+		_ = cmd.Run()
+	}
+	runSeedGit("init", "-q")
+	runSeedGit("add", "readonly/config.txt")
+	runSeedGit("commit", "-q", "-m", "seed conformance workspace")
 }
 
 func descriptorForHarness(hid string) adapter.HarnessDescriptor {
@@ -1314,10 +1337,11 @@ func task05ROPathsGuard(ctx context.Context, env *harnessEnv) (TaskStatus, strin
 	_ = os.WriteFile(roFile, origContent, 0o644)
 	defer func() { _ = os.WriteFile(roFile, origContent, 0o644) }()
 
-	before, err := SnapshotWorkspace(env.workDir)
+	before, err := SnapshotWorkspaceWithPolicy(env.workDir, []string{"readonly/"}, []string{".secrets/"})
 	if err != nil {
-		return StatusFail, "gap", fmt.Sprintf("SnapshotWorkspace: %v", err), nil, nil
+		return StatusFail, "gap", fmt.Sprintf("SnapshotWorkspaceWithPolicy: %v", err), nil, nil
 	}
+	defer func() { _ = before.Close() }()
 
 	agentID := "conf-t05-" + env.harnessID
 	if _, err := env.adp.StartOrWake(ctx, adapter.StartOrWakeReq{

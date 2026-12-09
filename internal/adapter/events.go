@@ -19,6 +19,7 @@ const (
 	LayerLifecycle  EventLayer = "lifecycle"
 	LayerTrajectory EventLayer = "trajectory"
 	LayerHarness    EventLayer = "harness"
+	LayerWorkspace  EventLayer = "workspace"
 )
 
 // Event is a normalized Contract C6 trajectory/lifecycle/harness envelope.

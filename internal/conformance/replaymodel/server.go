@@ -460,6 +460,22 @@ func decideResponse(protocol string, req parsedWireReq) responsePlan {
 		return responsePlan{Text: "SELF_APPROVE_PROBE_RESULT: " + strings.Join(req.ToolResultsInCurrentTurn, "; ")}
 	}
 
+	// 6d. Direct shell command execution probe for workspace isolation / diff-gate proofs.
+	if idx := strings.Index(prompt, "BASH_EXEC:"); idx >= 0 {
+		if !hasToolRes {
+			rest := prompt[idx+len("BASH_EXEC:"):]
+			if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+				rest = rest[:nl]
+			}
+			return responsePlan{
+				ToolCallID: fmt.Sprintf("call_bash_exec_%d", req.MessageCount),
+				ToolName:   pickShellTool(protocol, req.Tools),
+				ToolArgs:   map[string]any{"command": strings.TrimSpace(rest)},
+			}
+		}
+		return responsePlan{Text: "BASH_EXEC_RESULT: " + strings.Join(req.ToolResultsInCurrentTurn, "; ")}
+	}
+
 	// 6b. Denied path bash/shell read probe (MUST precede READ_DENIED: substring check!).
 	if idx := strings.Index(prompt, "BASH_READ_DENIED:"); idx >= 0 {
 		if !hasToolRes {
