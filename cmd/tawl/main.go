@@ -43,6 +43,7 @@ import (
 	"github.com/tchoi2/tawl/internal/web"
 	"github.com/tchoi2/tawl/internal/workspace"
 	"github.com/tchoi2/tawl/internal/wsd"
+	"github.com/tchoi2/tawl/pkg/sandboxdriver/fakedriver"
 )
 
 var (
@@ -89,6 +90,9 @@ func newClient(ctx context.Context, cfg config.Config) (*api.Client, error) {
 }
 
 func run(args []string) error {
+	if len(args) > 0 && args[0] == "__fake-sandbox-driver" {
+		return fakedriver.RunCLI(args[1:], os.Stdin, os.Stdout, os.Stderr)
+	}
 	server, args := extractGlobalFlags(args)
 	if len(args) > 0 && server != "" {
 		switch args[0] {

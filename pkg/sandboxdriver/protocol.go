@@ -1,0 +1,574 @@
+// Package sandboxdriver defines the published, versioned out-of-process driver
+// protocol ("tawl.sandbox.driver/v1") used to launch and drive remote sandboxes
+// over NDJSON JSON-RPC 2.0 on stdio.
+//
+// This package depends exclusively on the Go standard library and never imports
+// internal control-plane packages, allowing external driver repositories to
+// implement and test conformant drivers directly against it.
+package sandboxdriver
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+)
+
+const (
+	// ProtocolVersion is the wire version negotiated during driver.handshake.
+	ProtocolVersion = "tawl.sandbox.driver/v1"
+
+	// DefaultKeepaliveInterval is the default application keepalive cadence.
+	DefaultKeepaliveInterval = 60 * time.Second
+
+	// MinKeepaliveInterval is the minimum production keepalive interval.
+	MinKeepaliveInterval = 60 * time.Second
+
+	// MaxKeepaliveInterval is the maximum production keepalive interval.
+	MaxKeepaliveInterval = 120 * time.Second
+
+	// DefaultMaxMessageBytes is the default per-frame NDJSON line limit (64 MiB).
+	DefaultMaxMessageBytes = 64 * 1024 * 1024
+)
+
+// Standard JSON-RPC 2.0 method names for tawl.sandbox.driver/v1.
+const (
+	MethodDriverHandshake = "driver.handshake"
+
+	MethodSandboxCreate  = "sandbox.create"
+	MethodSandboxStatus  = "sandbox.status"
+	MethodSandboxDestroy = "sandbox.destroy"
+	MethodSandboxSuspend = "sandbox.suspend"
+	MethodSandboxResume  = "sandbox.resume"
+
+	MethodExecRun = "exec.run"
+
+	MethodFSRead     = "fs.read"
+	MethodFSWrite    = "fs.write"
+	MethodFSEdit     = "fs.edit"
+	MethodFSUpload   = "fs.upload"
+	MethodFSDownload = "fs.download"
+
+	MethodPTYOpen   = "pty.open"
+	MethodPTYWrite  = "pty.write"
+	MethodPTYResize = "pty.resize"
+	MethodPTYClose  = "pty.close"
+
+	MethodStreamKeepalive = "stream.keepalive"
+)
+
+// JSON-RPC 2.0 server-to-client notification method names.
+const (
+	NotifyPTYOutput       = "pty.output"
+	NotifyPTYExit         = "pty.exit"
+	NotifySandboxState    = "sandbox.state"
+	NotifyStreamKeepalive = "stream.keepalive"
+)
+
+// Authoritative sandbox lifecycle states reported by sandbox.status and sandbox.state.
+const (
+	StateRunning   = "running"
+	StateStopped   = "stopped"
+	StateCrashed   = "crashed"
+	StateSuspended = "suspended"
+	StateUnknown   = "unknown"
+)
+
+// JSON-RPC 2.0 standard and driver-specific error codes.
+const (
+	ErrCodeParse          = -32700
+	ErrCodeInvalidRequest = -32600
+	ErrCodeMethodNotFound = -32601
+	ErrCodeInvalidParams  = -32602
+	ErrCodeInternal       = -32603
+
+	ErrCodeUnsupportedVersion    = -32001
+	ErrCodeNotSupported          = -32002
+	ErrCodeNotFound              = -32003
+	ErrCodeInsufficientIsolation = -32004
+	ErrCodePathViolation         = -32005
+	ErrCodeLimitExceeded         = -32006
+	ErrCodeSecretRejected        = -32007
+)
+
+// Sentinel errors returned by protocol helpers, clients, and servers.
+var (
+	// ErrUnsupportedVersion indicates protocol version negotiation failed.
+	ErrUnsupportedVersion = errors.New("unsupported sandbox driver protocol version")
+
+	// ErrNotSupported indicates an optional driver method is not supported.
+	ErrNotSupported = errors.New("sandbox driver operation not supported")
+
+	// ErrNotFound indicates the referenced sandbox or PTY handle does not exist.
+	ErrNotFound = errors.New("sandbox driver resource not found")
+
+	// ErrInsufficientIsolation indicates the driver cannot satisfy the requested isolation level.
+	ErrInsufficientIsolation = errors.New("sandbox driver isolation level is insufficient")
+
+	// ErrPathViolation indicates a path traversal, symlink escape, or invalid path request.
+	ErrPathViolation = errors.New("sandbox path policy or traversal violation")
+
+	// ErrLimitExceeded indicates a transfer, output, or resource limit was exceeded.
+	ErrLimitExceeded = errors.New("sandbox limit exceeded")
+
+	// ErrSecretRejected indicates a forbidden credential env var was rejected.
+	ErrSecretRejected = errors.New("forbidden credential environment variable rejected")
+
+	// ErrDriverLost indicates the driver subprocess exited or closed its RPC transport.
+	ErrDriverLost = errors.New("sandbox driver process lost")
+
+	// ErrInvalidKeepaliveInterval indicates a keepalive interval outside [60s, 120s].
+	ErrInvalidKeepaliveInterval = errors.New("keepalive interval must be between 60s and 120s")
+)
+
+// RPCError is a structured JSON-RPC 2.0 error returned over the wire.
+type RPCError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+	Data    any    `json:"data,omitempty"`
+}
+
+func (e *RPCError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return fmt.Sprintf("rpc error (%d): %s", e.Code, e.Message)
+}
+
+// Unwrap maps well-known protocol error codes back to exported sentinel errors
+// so callers can use errors.Is seamlessly across process boundaries.
+func (e *RPCError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	switch e.Code {
+	case ErrCodeUnsupportedVersion:
+		return ErrUnsupportedVersion
+	case ErrCodeNotSupported:
+		return ErrNotSupported
+	case ErrCodeNotFound:
+		return ErrNotFound
+	case ErrCodeInsufficientIsolation:
+		return ErrInsufficientIsolation
+	case ErrCodePathViolation:
+		return ErrPathViolation
+	case ErrCodeLimitExceeded:
+		return ErrLimitExceeded
+	case ErrCodeSecretRejected:
+		return ErrSecretRejected
+	default:
+		return nil
+	}
+}
+
+// ErrorToRPC converts a Go error into a wire RPCError using well-known sentinel mappings.
+func ErrorToRPC(err error) *RPCError {
+	if err == nil {
+		return nil
+	}
+	var rpcErr *RPCError
+	if errors.As(err, &rpcErr) {
+		return rpcErr
+	}
+	switch {
+	case errors.Is(err, ErrUnsupportedVersion):
+		return &RPCError{Code: ErrCodeUnsupportedVersion, Message: err.Error()}
+	case errors.Is(err, ErrNotSupported):
+		return &RPCError{Code: ErrCodeNotSupported, Message: err.Error()}
+	case errors.Is(err, ErrNotFound):
+		return &RPCError{Code: ErrCodeNotFound, Message: err.Error()}
+	case errors.Is(err, ErrInsufficientIsolation):
+		return &RPCError{Code: ErrCodeInsufficientIsolation, Message: err.Error()}
+	case errors.Is(err, ErrPathViolation):
+		return &RPCError{Code: ErrCodePathViolation, Message: err.Error()}
+	case errors.Is(err, ErrLimitExceeded):
+		return &RPCError{Code: ErrCodeLimitExceeded, Message: err.Error()}
+	case errors.Is(err, ErrSecretRejected):
+		return &RPCError{Code: ErrCodeSecretRejected, Message: err.Error()}
+	default:
+		return &RPCError{Code: ErrCodeInternal, Message: err.Error()}
+	}
+}
+
+// IsValidState reports whether state is an exact canonical authoritative sandbox state.
+// Whitespace-padded or unrecognized values are rejected fail-closed.
+func IsValidState(state string) bool {
+	switch state {
+	case StateRunning, StateStopped, StateCrashed, StateSuspended, StateUnknown:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsolationRank converts an isolation level string ("I0".."I4") to a comparable ordinal.
+func IsolationRank(level string) (int, bool) {
+	switch strings.ToUpper(strings.TrimSpace(level)) {
+	case "", "I0":
+		return 0, true
+	case "I1":
+		return 1, true
+	case "I2":
+		return 2, true
+	case "I3":
+		return 3, true
+	case "I4":
+		return 4, true
+	default:
+		return 0, false
+	}
+}
+
+// MaxIsolationLevel returns the highest valid isolation level present in levels.
+func MaxIsolationLevel(levels []string) (string, bool) {
+	bestRank := -1
+	bestLevel := ""
+	for _, raw := range levels {
+		norm := strings.ToUpper(strings.TrimSpace(raw))
+		if norm == "" {
+			continue
+		}
+		rank, ok := IsolationRank(norm)
+		if !ok {
+			continue
+		}
+		if rank > bestRank {
+			bestRank = rank
+			bestLevel = norm
+		}
+	}
+	if bestRank < 0 {
+		return "", false
+	}
+	return bestLevel, true
+}
+
+// ValidateKeepaliveInterval verifies that d falls within the mandatory 60s–120s
+// production keepalive window.
+func ValidateKeepaliveInterval(d time.Duration) error {
+	if d < MinKeepaliveInterval || d > MaxKeepaliveInterval {
+		return fmt.Errorf("%w: got %s", ErrInvalidKeepaliveInterval, d)
+	}
+	return nil
+}
+
+// Capabilities declares optional and standard capabilities supported by a driver.
+type Capabilities struct {
+	Exec          bool `json:"exec"`
+	Upload        bool `json:"upload"`
+	Download      bool `json:"download"`
+	PTY           bool `json:"pty"`
+	SuspendResume bool `json:"suspend_resume"`
+	PushState     bool `json:"push_state"`
+}
+
+// HandshakeReq negotiates protocol compatibility during driver.handshake.
+type HandshakeReq struct {
+	ProtocolVersion string `json:"protocol_version"`
+	ClientName      string `json:"client_name,omitempty"`
+	ClientVersion   string `json:"client_version,omitempty"`
+}
+
+// HandshakeResp describes driver identity, isolation support, and capabilities.
+type HandshakeResp struct {
+	ProtocolVersion      string       `json:"protocol_version"`
+	Name                 string       `json:"name"`
+	DriverVersion        string       `json:"driver_version"`
+	IsolationLevels      []string     `json:"isolation_levels"`
+	Capabilities         Capabilities `json:"capabilities"`
+	KeepaliveIntervalSec int          `json:"keepalive_interval_sec"`
+}
+
+// ResourceLimits conveys requested compute and storage limits to a remote sandbox.
+type ResourceLimits struct {
+	MaxPIDs           int64 `json:"max_pids,omitempty"`
+	MaxMemoryBytes    int64 `json:"max_memory_bytes,omitempty"`
+	MaxCPUPercent     int   `json:"max_cpu_percent,omitempty"`
+	MaxFileSizeBytes  int64 `json:"max_file_size_bytes,omitempty"`
+	MaxWorkspaceBytes int64 `json:"max_workspace_bytes,omitempty"`
+	TmpfsSizeBytes    int64 `json:"tmpfs_size_bytes,omitempty"`
+}
+
+// NetworkConfig conveys requested egress policy parameters to a remote sandbox.
+type NetworkConfig struct {
+	BlockDirectEgress bool     `json:"block_direct_egress,omitempty"`
+	BlockHostLoopback bool     `json:"block_host_loopback,omitempty"`
+	EgressProfile     string   `json:"egress_profile,omitempty"`
+	AllowedDomains    []string `json:"allowed_domains,omitempty"`
+}
+
+// CreateSandboxReq requests provisioning a remote sandbox (sandbox.create).
+type CreateSandboxReq struct {
+	SandboxID    string            `json:"sandbox_id,omitempty"`
+	MinIsolation string            `json:"min_isolation,omitempty"`
+	WorkDir      string            `json:"work_dir,omitempty"`
+	ROPaths      []string          `json:"ro_paths,omitempty"`
+	DeniedPaths  []string          `json:"denied_paths,omitempty"`
+	Limits       ResourceLimits    `json:"limits,omitempty"`
+	Network      NetworkConfig     `json:"network,omitempty"`
+	Env          map[string]string `json:"env,omitempty"`
+}
+
+// CreateSandboxResp reports the provisioned sandbox identity and realized isolation.
+type CreateSandboxResp struct {
+	SandboxID         string `json:"sandbox_id"`
+	RealizedIsolation string `json:"realized_isolation"`
+	State             string `json:"state"`
+	RemoteRef         string `json:"remote_ref,omitempty"`
+	WorkDir           string `json:"work_dir,omitempty"`
+}
+
+// StatusSandboxReq queries authoritative sandbox state (sandbox.status).
+type StatusSandboxReq struct {
+	SandboxID string `json:"sandbox_id"`
+}
+
+// StatusSandboxResp reports authoritative sandbox state (sandbox.status).
+type StatusSandboxResp struct {
+	SandboxID  string    `json:"sandbox_id"`
+	State      string    `json:"state"`
+	ExitCode   *int      `json:"exit_code,omitempty"`
+	Detail     string    `json:"detail,omitempty"`
+	ObservedAt time.Time `json:"observed_at"`
+}
+
+// DestroySandboxReq tears down a remote sandbox cleanly (sandbox.destroy).
+type DestroySandboxReq struct {
+	SandboxID string `json:"sandbox_id"`
+}
+
+// DestroySandboxResp acknowledges idempotent sandbox teardown.
+type DestroySandboxResp struct {
+	SandboxID string `json:"sandbox_id"`
+	Destroyed bool   `json:"destroyed"`
+}
+
+// SuspendSandboxReq requests suspending a sandbox (sandbox.suspend).
+type SuspendSandboxReq struct {
+	SandboxID string `json:"sandbox_id"`
+}
+
+// SuspendSandboxResp reports post-suspend state.
+type SuspendSandboxResp struct {
+	SandboxID string `json:"sandbox_id"`
+	State     string `json:"state"`
+}
+
+// ResumeSandboxReq requests resuming a suspended sandbox (sandbox.resume).
+type ResumeSandboxReq struct {
+	SandboxID string `json:"sandbox_id"`
+}
+
+// ResumeSandboxResp reports post-resume state.
+type ResumeSandboxResp struct {
+	SandboxID string `json:"sandbox_id"`
+	State     string `json:"state"`
+}
+
+// ExecRunReq executes a bounded command inside a sandbox (exec.run).
+type ExecRunReq struct {
+	SandboxID      string            `json:"sandbox_id"`
+	Argv           []string          `json:"argv"`
+	Cwd            string            `json:"cwd,omitempty"`
+	Env            map[string]string `json:"env,omitempty"`
+	TimeoutMS      int64             `json:"timeout_ms,omitempty"`
+	StdinB64       string            `json:"stdin_b64,omitempty"`
+	MaxOutputBytes int               `json:"max_output_bytes,omitempty"`
+}
+
+// ExecRunResp returns bounded command output and exit status.
+type ExecRunResp struct {
+	ExitCode   int    `json:"exit_code"`
+	StdoutB64  string `json:"stdout_b64,omitempty"`
+	StderrB64  string `json:"stderr_b64,omitempty"`
+	Truncated  bool   `json:"truncated,omitempty"`
+	DurationMS int64  `json:"duration_ms"`
+}
+
+// FSReadReq reads a bounded file slice inside a sandbox (fs.read).
+type FSReadReq struct {
+	SandboxID string `json:"sandbox_id"`
+	Path      string `json:"path"`
+	Offset    int64  `json:"offset,omitempty"`
+	Limit     int64  `json:"limit,omitempty"`
+}
+
+// FSReadResp returns base64-encoded file bytes and metadata.
+type FSReadResp struct {
+	DataB64   string `json:"data_b64,omitempty"`
+	Size      int64  `json:"size"`
+	Truncated bool   `json:"truncated,omitempty"`
+	Mode      uint32 `json:"mode,omitempty"`
+}
+
+// FSWriteReq atomically creates or overwrites a file inside a sandbox (fs.write).
+type FSWriteReq struct {
+	SandboxID  string `json:"sandbox_id"`
+	Path       string `json:"path"`
+	DataB64    string `json:"data_b64,omitempty"`
+	Mode       uint32 `json:"mode,omitempty"`
+	CreateDirs bool   `json:"create_dirs,omitempty"`
+}
+
+// FSWriteResp confirms written bytes and SHA-256 content digest.
+type FSWriteResp struct {
+	BytesWritten int64  `json:"bytes_written"`
+	SHA256       string `json:"sha256"`
+}
+
+// FSEditOp describes one exact text replacement inside fs.edit.
+type FSEditOp struct {
+	OldText    string `json:"old_text"`
+	NewText    string `json:"new_text"`
+	ReplaceAll bool   `json:"replace_all,omitempty"`
+}
+
+// FSEditReq applies targeted replacements to a file inside a sandbox (fs.edit).
+type FSEditReq struct {
+	SandboxID string     `json:"sandbox_id"`
+	Path      string     `json:"path"`
+	Edits     []FSEditOp `json:"edits"`
+}
+
+// FSEditResp reports replacement count and resulting file digest.
+type FSEditResp struct {
+	Replacements int    `json:"replacements"`
+	BytesWritten int64  `json:"bytes_written"`
+	SHA256       string `json:"sha256"`
+}
+
+// FSUploadReq transfers a bounded file or git bundle into a sandbox (fs.upload).
+type FSUploadReq struct {
+	SandboxID string `json:"sandbox_id"`
+	DestPath  string `json:"dest_path"`
+	DataB64   string `json:"data_b64"`
+	Mode      uint32 `json:"mode,omitempty"`
+	SHA256    string `json:"sha256,omitempty"`
+	IsBundle  bool   `json:"is_bundle,omitempty"`
+}
+
+// FSUploadResp confirms uploaded destination path, byte length, and SHA-256 digest.
+type FSUploadResp struct {
+	DestPath     string `json:"dest_path"`
+	BytesWritten int64  `json:"bytes_written"`
+	SHA256       string `json:"sha256"`
+}
+
+// FSDownloadReq downloads files, a full working-tree snapshot, or a git bundle (fs.download).
+type FSDownloadReq struct {
+	SandboxID           string   `json:"sandbox_id"`
+	Paths               []string `json:"paths,omitempty"`
+	AsGitBundle         bool     `json:"as_git_bundle,omitempty"`
+	BaseRef             string   `json:"base_ref,omitempty"`
+	IncludeGitInternals bool     `json:"include_git_internals,omitempty"`
+	IgnoreDirs          []string `json:"ignore_dirs,omitempty"`
+	MaxBytes            int64    `json:"max_bytes,omitempty"`
+}
+
+// DownloadEntry describes a single file, symlink, directory, or special entry captured
+// during fs.download without following symlinks.
+type DownloadEntry struct {
+	Path          string `json:"path"`
+	Kind          string `json:"kind"` // "file" | "symlink" | "dir" | "other"
+	Mode          uint32 `json:"mode,omitempty"`
+	DataB64       string `json:"data_b64,omitempty"`
+	SymlinkTarget string `json:"symlink_target,omitempty"`
+	SHA256        string `json:"sha256,omitempty"`
+}
+
+// FSDownloadResp returns either a base64 git bundle (DataB64) or structured workspace entries.
+type FSDownloadResp struct {
+	DataB64   string          `json:"data_b64,omitempty"`
+	Entries   []DownloadEntry `json:"entries,omitempty"`
+	SHA256    string          `json:"sha256,omitempty"`
+	Truncated bool            `json:"truncated,omitempty"`
+}
+
+// PTYOpenReq opens an interactive PTY stream over the driver RPC transport (pty.open).
+type PTYOpenReq struct {
+	SandboxID string            `json:"sandbox_id"`
+	Argv      []string          `json:"argv,omitempty"`
+	Cwd       string            `json:"cwd,omitempty"`
+	Env       map[string]string `json:"env,omitempty"`
+	Cols      int               `json:"cols,omitempty"`
+	Rows      int               `json:"rows,omitempty"`
+}
+
+// PTYOpenResp returns the opaque PTY handle identifier.
+type PTYOpenResp struct {
+	PTYID string `json:"pty_id"`
+}
+
+// PTYWriteReq sends base64-encoded terminal input bytes to a PTY (pty.write).
+type PTYWriteReq struct {
+	SandboxID string `json:"sandbox_id"`
+	PTYID     string `json:"pty_id"`
+	DataB64   string `json:"data_b64"`
+}
+
+// PTYWriteResp acknowledges bytes written to the PTY.
+type PTYWriteResp struct {
+	BytesWritten int `json:"bytes_written"`
+}
+
+// PTYResizeReq updates terminal dimensions on an active PTY (pty.resize).
+type PTYResizeReq struct {
+	SandboxID string `json:"sandbox_id"`
+	PTYID     string `json:"pty_id"`
+	Cols      int    `json:"cols"`
+	Rows      int    `json:"rows"`
+}
+
+// PTYResizeResp acknowledges a PTY resize request.
+type PTYResizeResp struct{}
+
+// PTYCloseReq closes an interactive PTY stream (pty.close).
+type PTYCloseReq struct {
+	SandboxID string `json:"sandbox_id"`
+	PTYID     string `json:"pty_id"`
+}
+
+// PTYCloseResp acknowledges PTY teardown.
+type PTYCloseResp struct{}
+
+// PTYOutputNotif is a server-to-client notification carrying base64 PTY output (pty.output).
+type PTYOutputNotif struct {
+	SandboxID string `json:"sandbox_id"`
+	PTYID     string `json:"pty_id"`
+	DataB64   string `json:"data_b64"`
+}
+
+// PTYExitNotif is a server-to-client notification signaling PTY process exit (pty.exit).
+type PTYExitNotif struct {
+	SandboxID string `json:"sandbox_id"`
+	PTYID     string `json:"pty_id"`
+	ExitCode  int    `json:"exit_code"`
+	Error     string `json:"error,omitempty"`
+}
+
+// SandboxStateNotif is a server-to-client authoritative sandbox state transition (sandbox.state).
+type SandboxStateNotif struct {
+	SandboxID  string    `json:"sandbox_id"`
+	State      string    `json:"state"`
+	ExitCode   *int      `json:"exit_code,omitempty"`
+	Detail     string    `json:"detail,omitempty"`
+	ObservedAt time.Time `json:"observed_at"`
+}
+
+// KeepaliveReq is an application-level keepalive heartbeat (stream.keepalive).
+type KeepaliveReq struct {
+	Seq    uint64    `json:"seq"`
+	SentAt time.Time `json:"sent_at"`
+}
+
+// KeepaliveResp acknowledges a keepalive heartbeat (stream.keepalive).
+type KeepaliveResp struct {
+	Seq        uint64    `json:"seq"`
+	ReceivedAt time.Time `json:"received_at"`
+}
+
+// KeepaliveNotif is a server-to-client keepalive notification (stream.keepalive).
+type KeepaliveNotif struct {
+	Seq    uint64    `json:"seq"`
+	SentAt time.Time `json:"sent_at"`
+}

@@ -133,6 +133,14 @@ Component #4 lives in Zone 1 (trusted control plane, static Go). It manages work
 - **Path normalization, zero-TOCTOU promotion, and authoritative artifacts:** Real workspace paths preserve whitespace verbatim and reject backslashes (`\`), NUL bytes, leading `/`, and `..` traversal fail-closed. Policy patterns strip leading `/` cleanly, support trailing-slash and `**` directory globs for denylists without expanding file-glob `rw_paths` allowlists (`src/*.go`) to subdirectories, match literal bracket paths (`app/[id]/page.tsx`) verbatim, and fall back to literal matching on malformed globs rather than failing open; denylists (`denied_paths`, `ro_paths`, and `.git/` internals) match case-insensitively by default while `rw_paths` allowlists remain strictly case-sensitive by default. Any error during snapshot capture, git plumbing, symlink resolution, or `.git/` inventory inspection fails closed (`Blocked: true`, non-nil error). `ExportGit` always verifies the candidate snapshot against the immutable baseline snapshot recorded at `Materialize` (rejecting mismatched `BaseSnapshotID`), serializes per-workspace private-store bundle and branch ref updates, refuses branch export when `TargetRef` is an existing symbolic ref (`update-ref --no-deref`), and exports directly from the verified immutable snapshot tree OID without re-reading the live working directory after `Diff`. At `I1` and wherever the workspace repository's `.git` directory is agent-writable, **`bundle` and `patch` exports generated strictly from the Zone 1-private object store are the authoritative tamper-proof promotion artifacts**, while `branch` export into the workspace repository is a convenience ref update.
 - **C6 telemetry & safe conformance rollback:** Whenever `Diff` or `ExportGit` rejects a promotion, Zone 1 emits a trusted C6 `workspace.promote_rejected` event (`schema_version: "c6/v1"`, `layer: "workspace"`, `trusted: true`) containing `workspace_id`, `base_snapshot_id`, `candidate_snapshot_id`, and structured `{path, policy, action}` violations. Tool-event auditing (`AuditToolEvents`) tokenizes shell redirections/subshells and inspects expanded path-bearing payload keys against `denied_paths` and `.git/`. Conformance rollback (`PromoteCandidate`) operates strictly inside `os.OpenRoot`, replacing symlinked ancestors and read-only/directory obstructions without following symlinks outside the workspace, restoring backed-up `.git/` metadata rather than deleting it, and surfacing rollback errors.
 
+### Remote `GitBundleStore` (`internal/workspace/git_bundle_store.go`)
+
+`GitBundleStore` implements the exact 6-method Contract C3 `WorkspaceStore` interface for remote sandboxes (`Fork` and `Rewind` return `ErrNotImplemented`), delegating all policy binding, lease fencing, diff evaluation, C6 telemetry, and git export directly to `GitWorktreeStore` in Zone 1 with zero duplicated policy or diff logic:
+
+- **Hydrate (`Materialize`):** Validates the local source repository and target ref with `validateGitTreeBeforeCheckout`, validates all remote `WorktreePath` / `RepoBinding.MountPath` values as safe relative paths while keeping Zone 1 shadow worktrees strictly under `ShadowRootDir`, allocates a Zone 1-private bare git object store (`0700`), creates a `git bundle` of the baseline commit, uploads it into the remote sandbox via Contract C2 `WorkspaceExecutor.Upload`, refuses to hydrate into a remote directory that already contains `.git` before extracting via hardened `WorkspaceExecutor.Exec` calls, and downloads + verifies that the remote baseline tree OID matches Zone 1's validated baseline while requiring and recording the remote `.git/` internals baseline inventory (`.git`, `.git/HEAD`, `.git/config`, hooks, refs, alternates).
+- **Snapshot (`Snapshot`):** Validates the single-writer `LeaseFence` fail-closed (D4.4), pulls the remote workspace state (tracked, untracked, `.gitignore`-ignored files, modes, raw symlink targets, and `.git/` internals) back to Zone 1 via `WorkspaceExecutor.Download`, independently enforces `MaxDownloadBytes`, required `.git/` internals presence, and path containment (failing closed on traversal or out-of-prefix entries), and hashes all entries strictly into Zone 1's private bare git object store without writing untrusted symlinks or special files onto the Zone 1 host filesystem.
+- **Pre-promote Diff gate & zero-TOCTOU `ExportGit`:** Runs `GitWorktreeStore.Diff` strictly inside Zone 1's private object store (enforcing bound `PathPolicy` + `SpecHash`, `GIT_NO_REPLACE_OBJECTS=1`, `GIT_GRAFT_FILE=/dev/null`, all seven mutation classes, fail-closed errors, and trusted C6 `workspace.promote_rejected` events). `ExportGit` verifies against the immutable baseline, re-validates `LeaseFence`, refuses promotion on any violation or driver failure, and exports the exact verified snapshot tree OID directly into the local git repository (`branch` with `--no-deref`, `patch`, or `bundle`) with zero TOCTOU.
+
 ---
 
 ## 4. `WorkspaceExecutor` (Component #15 · Contract C2)
@@ -153,7 +161,15 @@ Component #15 runs inside the target `Environment` (Zone 3) and executes bounded
 
 **Mandatory stream keepalives:** Remote network load balancers commonly impose fixed idle TCP stream timeouts (often a few minutes) and silently drop quiet connections. Every long-lived C2 stream (`Exec`, `PTYAttach`, `Upload`/`Download`), along with C5 and C9 streams, **must** send application keepalives every **60–120 s**.
 
-**Generic default:** `LocalHostExecutor` (for local host and `P2` OS jails) plus a pluggable remote RPC executor implementing C2 for `P3`/`P4`/`P5`.
+**Generic default:** `LocalHostExecutor` (for local host and `P2` OS jails) plus `RemoteExecutor` (`internal/executor`) implementing Contract C2 over `pkg/sandboxdriver.Client` for remote sandboxes (`P3`/`P4`/`P5`).
+
+### Remote C2 `WorkspaceExecutor` (`internal/executor`)
+
+`internal/executor` defines the canonical 7-method Go `WorkspaceExecutor` interface (`Read`, `Write`, `Edit`, `Exec`, `Upload`, `Download`, `PTYAttach`) and `PTYStream`, implemented for remote sandboxes by `RemoteExecutor`:
+
+- **Bounded execution:** `RemoteExecutor.Exec` enforces Zone 1's 25% head / 75% tail output capping (`32 KB` / `2,048` lines default, with optional spill file) on decoded stdout and stderr.
+- **Integrity & keepalives:** `Upload` and `Download` enforce SHA-256 verification on transferred payloads; the underlying `pkg/sandboxdriver.Client` sends `stream.keepalive` heartbeats every 60–120 s during long-lived `Exec` and `PTYAttach` streams.
+- **Fail-closed transport:** Interactive `PTYAttach` streams multiplex `pty.output` and `pty.exit` notifications over the driver JSON-RPC channel (never external `sshd`). If the driver subprocess exits unexpectedly, every active PTY stream and subsequent C2 call fails closed immediately with `ErrDriverLost`.
 
 ---
 
@@ -263,10 +279,12 @@ All infrastructure-specific backends plug in behind four generic interfaces so t
 
 | Seam | Contract / # | Core methods / shape | Generic default |
 | --- | --- | --- | --- |
-| **`WorkspaceStore`** | C3 / #4 | `Materialize`, `Snapshot`, `Fork`, `Rewind`, `Diff`, `ExportGit` + `Checkpoint` manifest (`c3/v1`) | `GitWorktreeStore` (local) + `GitBundleStore` (remote) with pre-promote `Diff` gate and restore hardening (`jj` / CoW swappable). |
-| **`WorkspaceExecutor`** | C2 / #15 | `Read`, `Write`, `Edit`, `Exec`, `Upload`, `Download`, `PTYAttach` + 60–120 s keepalives | `LocalHostExecutor` + pluggable remote RPC executor interface. |
-| **`SandboxProvider`** | #12 | `Create`, `Connect`, `Suspend`, `Resume`, `Destroy`, `SubscribeState` (external liveness stream) | Local OS jail (`bwrap` Linux / `Seatbelt` macOS) + pluggable remote container/VM provider. |
+| **`WorkspaceStore`** | C3 / #4 | `Materialize`, `Snapshot`, `Fork`, `Rewind`, `Diff`, `ExportGit` + `Checkpoint` manifest (`c3/v1`) | `GitWorktreeStore` (local) + `GitBundleStore` (remote, reusing `GitWorktreeStore`'s Layer 4 pre-promote `Diff` gate and restore hardening; `jj` / CoW swappable). |
+| **`WorkspaceExecutor`** | C2 / #15 | `Read`, `Write`, `Edit`, `Exec`, `Upload`, `Download`, `PTYAttach` + 60–120 s keepalives | `LocalHostExecutor` + `RemoteExecutor` (`internal/executor`) backed by `pkg/sandboxdriver.Client`. |
+| **`SandboxProvider`** | #12 | `Name`, `IsolationLevel`, `Prerequisites`, `Launch` + remote `CreateSandbox`, `Connect`, `PollStatus`, `SubscribeState`, `DestroySandbox`, `Executor` | Local OS jail (`bwrap` Linux / `Seatbelt` macOS) + out-of-process remote provider (`internal/sandbox/remote`) speaking [`tawl.sandbox.driver/v1`](./remote-sandbox-driver.md). |
 | **`EgressAndCredBroker`** | #10 | Declarative egress profiles (`offline`, `package-install`, `git-pr`, `dev-cluster`), egress-side credential injection, fail-closed policy enforcement | Local HTTP/network egress proxy + scoped session tokens; Zone 2 MCP proxy holding SaaS OAuth outside Zone 3. |
+
+External remote sandbox drivers plug into `internal/sandbox/remote` strictly through the published `pkg/sandboxdriver` stdio NDJSON JSON-RPC 2.0 protocol and validate compliance with `pkg/sandboxdriver/conformance` without importing `internal/` packages. See [remote-sandbox-driver.md](./remote-sandbox-driver.md) for the complete protocol specification, fail-closed `I3`/`I4` enforcement rules, Zone 1 liveness supervision (`StateUnknown` on unreadable status), and zero-secret environment scrubbing contract.
 
 ---
 

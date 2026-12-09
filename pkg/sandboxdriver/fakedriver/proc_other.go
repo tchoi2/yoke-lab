@@ -1,0 +1,14 @@
+//go:build !unix
+
+package fakedriver
+
+import "os/exec"
+
+func setProcGroup(_ *exec.Cmd) {}
+
+func killProcGroup(cmd *exec.Cmd) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	_ = cmd.Process.Kill()
+}

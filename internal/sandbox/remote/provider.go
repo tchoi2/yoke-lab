@@ -1,0 +1,1109 @@
+// Package remote implements a vendor-neutral remote sandbox.Provider backed by
+// an out-of-process driver binary speaking pkg/sandboxdriver (tawl.sandbox.driver/v1).
+//
+// It enforces fail-closed I3/I4 isolation checks at handshake and sandbox creation,
+// acts as the Zone 1 supervisor of record (polling sandbox.status and recording
+// StateUnknown on unreadable status or driver loss), and vends C2 RemoteExecutors.
+package remote
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/tchoi2/tawl/internal/executor"
+	"github.com/tchoi2/tawl/internal/sandbox"
+	"github.com/tchoi2/tawl/pkg/sandboxdriver"
+)
+
+const (
+	defaultPollInterval  = 5 * time.Second
+	defaultStatusTimeout = 5 * time.Second
+)
+
+var (
+	// ErrDriverLost indicates the backing out-of-process driver exited or closed stdio.
+	ErrDriverLost = sandboxdriver.ErrDriverLost
+
+	// ErrSandboxNotFound indicates a referenced remote sandbox is not tracked or missing.
+	ErrSandboxNotFound = sandboxdriver.ErrNotFound
+
+	// ErrNotSupported indicates an optional driver capability is unavailable.
+	ErrNotSupported = sandboxdriver.ErrNotSupported
+)
+
+// Config configures a remote sandbox.Provider connected to an out-of-process driver.
+type Config struct {
+	// Name overrides the provider name (default "remote", or "remote:<driver>").
+	Name string
+	// DriverBin is the executable path of the sandbox driver binary.
+	DriverBin string
+	// DriverArgs are optional CLI arguments passed to DriverBin.
+	DriverArgs []string
+	// DriverDir optionally sets the driver subprocess working directory.
+	DriverDir string
+	// DriverEnv optionally provides explicit environment variables for the driver
+	// subprocess, merged on top of a minimal safe parent runtime allowlist (PATH,
+	// HOME, TMPDIR, LANG, LC_*). Control-plane authority vars (TAWL_AUTH_TOKEN,
+	// TAWL_TOKEN, TAWL_SOCKET, etc.) are always stripped. Backend/provider
+	// credentials belong strictly here and are NEVER sent into sandboxes.
+	DriverEnv []string
+
+	// MinIsolation sets the placement's minimum required isolation level ("I3" or "I4").
+	// Defaults to "I3". Any driver reporting lower or unknown isolation fails closed
+	// with sandbox.ErrInsufficientIsolation.
+	MinIsolation string
+
+	// KeepaliveInterval configures application keepalives (default 60s; must be
+	// within [60s, 120s] unless AllowShortKeepaliveForTesting is true).
+	KeepaliveInterval             time.Duration
+	KeepaliveTimeout              time.Duration
+	MaxMissedKeepalives           int
+	AllowShortKeepaliveForTesting bool
+	DisableKeepalive              bool
+
+	// PollInterval controls Zone 1 status polling cadence for supervised sandboxes
+	// when push state events are not arriving (default 5s).
+	PollInterval time.Duration
+	// StatusTimeout bounds each sandbox.status poll RPC (default 5s).
+	StatusTimeout time.Duration
+
+	// RejectSecretEnv fails closed with ErrSecretRejected if callers attempt to pass
+	// forbidden credential env vars into sandboxes (otherwise they are stripped).
+	RejectSecretEnv bool
+
+	// OnStderr optionally receives diagnostic stderr lines from the driver process.
+	OnStderr func(line string)
+}
+
+// StateEvent represents an authoritative Zone 1 observation of a remote sandbox's state.
+type StateEvent struct {
+	SandboxID  string    `json:"sandbox_id"`
+	State      string    `json:"state"`
+	ExitCode   *int      `json:"exit_code,omitempty"`
+	Detail     string    `json:"detail,omitempty"`
+	Source     string    `json:"source"` // "poll" | "push" | "driver_lost" | "lifecycle"
+	ObservedAt time.Time `json:"observed_at"`
+}
+
+// SandboxInstance summarizes a provisioned remote sandbox supervised by Provider.
+type SandboxInstance struct {
+	SandboxID         string    `json:"sandbox_id"`
+	RemoteRef         string    `json:"remote_ref,omitempty"`
+	RealizedIsolation string    `json:"realized_isolation"`
+	WorkDir           string    `json:"work_dir,omitempty"`
+	State             string    `json:"state"`
+	CreatedAt         time.Time `json:"created_at"`
+}
+
+type trackedSandbox struct {
+	instance    SandboxInstance
+	lastPushAt  time.Time
+	pollCancel  context.CancelFunc
+	pollDone    chan struct{}
+	lastEmitted string
+}
+
+type stateSub struct {
+	sandboxID string
+	ch        chan StateEvent
+}
+
+// Provider implements sandbox.Provider plus Zone 1 remote sandbox lifecycle
+// supervision over a pkg/sandboxdriver.Client.
+type Provider struct {
+	cfg Config
+
+	connectMu sync.Mutex
+
+	mu           sync.RWMutex
+	client       *sandboxdriver.Client
+	handshake    *sandboxdriver.HandshakeResp
+	maxIsolation string
+	connected    bool
+	unhealthy    bool
+	lostErr      error
+	closed       bool
+	unsubState   func()
+	unsubLost    func()
+	sandboxes    map[string]*trackedSandbox
+	nextSubID    uint64
+	subs         map[uint64]*stateSub
+	closeOnce    sync.Once
+}
+
+var _ sandbox.Provider = (*Provider)(nil)
+
+// NewProvider validates cfg and constructs a remote sandbox.Provider.
+func NewProvider(cfg Config) (*Provider, error) {
+	if strings.TrimSpace(cfg.DriverBin) == "" {
+		return nil, fmt.Errorf("remote sandbox provider requires DriverBin: %w", sandbox.ErrInvalidSpec)
+	}
+	return newProviderCore(cfg, nil)
+}
+
+// NewProviderWithClient wraps an already-started sandboxdriver.Client in a remote Provider.
+func NewProviderWithClient(cfg Config, client *sandboxdriver.Client) (*Provider, error) {
+	if client == nil {
+		return nil, fmt.Errorf("remote sandbox provider requires non-nil client: %w", sandbox.ErrInvalidSpec)
+	}
+	return newProviderCore(cfg, client)
+}
+
+func newProviderCore(cfg Config, client *sandboxdriver.Client) (*Provider, error) {
+	minIso := strings.ToUpper(strings.TrimSpace(cfg.MinIsolation))
+	if minIso == "" {
+		minIso = "I3"
+	}
+	minRank, ok := sandbox.IsolationRank(minIso)
+	if !ok {
+		return nil, fmt.Errorf("invalid remote min_isolation %q: %w", cfg.MinIsolation, sandbox.ErrInvalidSpec)
+	}
+	if minRank < 3 {
+		return nil, fmt.Errorf("remote sandbox provider requires min_isolation >= I3 (got %q): %w", minIso, sandbox.ErrInsufficientIsolation)
+	}
+	cfg.MinIsolation = minIso
+
+	if !cfg.DisableKeepalive {
+		if cfg.KeepaliveInterval == 0 {
+			cfg.KeepaliveInterval = sandboxdriver.DefaultKeepaliveInterval
+		}
+		if !cfg.AllowShortKeepaliveForTesting {
+			if err := sandboxdriver.ValidateKeepaliveInterval(cfg.KeepaliveInterval); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if cfg.PollInterval <= 0 {
+		cfg.PollInterval = defaultPollInterval
+	}
+	if cfg.StatusTimeout <= 0 {
+		cfg.StatusTimeout = defaultStatusTimeout
+	}
+
+	return &Provider{
+		cfg:       cfg,
+		client:    client,
+		sandboxes: make(map[string]*trackedSandbox),
+		subs:      make(map[uint64]*stateSub),
+	}, nil
+}
+
+// Name returns the canonical provider name.
+func (p *Provider) Name() string {
+	if strings.TrimSpace(p.cfg.Name) != "" {
+		return strings.TrimSpace(p.cfg.Name)
+	}
+	p.mu.RLock()
+	hs := p.handshake
+	p.mu.RUnlock()
+	if hs != nil && strings.TrimSpace(hs.Name) != "" {
+		return "remote:" + strings.TrimSpace(hs.Name)
+	}
+	return "remote"
+}
+
+// IsolationLevel returns the negotiated isolation level once connected and healthy,
+// or "I0" before handshake completion or whenever the provider is unhealthy/closed.
+func (p *Provider) IsolationLevel() string {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if !p.connected || p.unhealthy || p.closed || p.maxIsolation == "" {
+		return "I0"
+	}
+	return p.maxIsolation
+}
+
+// Healthy reports whether the backing driver subprocess is connected and alive.
+func (p *Provider) Healthy() bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.connected && !p.unhealthy && !p.closed && p.client != nil && p.client.Alive()
+}
+
+// Err returns the terminal health error if the provider has failed closed.
+func (p *Provider) Err() error {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.lostErr
+}
+
+// Client returns the underlying sandboxdriver.Client once connected (or nil).
+func (p *Provider) Client() *sandboxdriver.Client {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.client
+}
+
+// Connect starts the driver subprocess (if not already started), negotiates
+// driver.handshake, verifies that the driver's advertised isolation levels meet
+// Config.MinIsolation fail-closed, and attaches Zone 1 liveness supervision.
+func (p *Provider) Connect(ctx context.Context) (sandboxdriver.HandshakeResp, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	p.connectMu.Lock()
+	defer p.connectMu.Unlock()
+
+	p.mu.RLock()
+	if p.closed {
+		p.mu.RUnlock()
+		return sandboxdriver.HandshakeResp{}, fmt.Errorf("%w: provider closed", ErrDriverLost)
+	}
+	if p.unhealthy {
+		err := p.lostErr
+		p.mu.RUnlock()
+		if err == nil {
+			err = ErrDriverLost
+		}
+		return sandboxdriver.HandshakeResp{}, err
+	}
+	if p.connected && p.client != nil && p.client.Alive() && p.handshake != nil {
+		hs := *p.handshake
+		p.mu.RUnlock()
+		return hs, nil
+	}
+	cli := p.client
+	p.mu.RUnlock()
+
+	ownedClient := false
+	if cli == nil {
+		var err error
+		cli, err = sandboxdriver.StartClient(ctx, sandboxdriver.ClientConfig{
+			Command:                       p.cfg.DriverBin,
+			Args:                          p.cfg.DriverArgs,
+			Dir:                           p.cfg.DriverDir,
+			Env:                           p.cfg.DriverEnv,
+			KeepaliveInterval:             p.cfg.KeepaliveInterval,
+			KeepaliveTimeout:              p.cfg.KeepaliveTimeout,
+			MaxMissedKeepalives:           p.cfg.MaxMissedKeepalives,
+			AllowShortKeepaliveForTesting: p.cfg.AllowShortKeepaliveForTesting,
+			DisableKeepalive:              p.cfg.DisableKeepalive,
+			RejectSecretEnv:               p.cfg.RejectSecretEnv,
+			OnStderr:                      p.cfg.OnStderr,
+		})
+		if err != nil {
+			return sandboxdriver.HandshakeResp{}, fmt.Errorf("connect remote sandbox driver: %w", err)
+		}
+		ownedClient = true
+	}
+
+	hs, err := cli.Handshake(ctx)
+	if err != nil {
+		if ownedClient {
+			_ = cli.Close()
+		}
+		return sandboxdriver.HandshakeResp{}, fmt.Errorf("remote driver handshake: %w", err)
+	}
+
+	maxIso, ok := sandboxdriver.MaxIsolationLevel(hs.IsolationLevels)
+	if !ok {
+		if ownedClient {
+			_ = cli.Close()
+		}
+		return sandboxdriver.HandshakeResp{}, fmt.Errorf("remote driver %q reported no valid isolation levels (%v): %w",
+			hs.Name, hs.IsolationLevels, sandbox.ErrInsufficientIsolation)
+	}
+	maxRank, ok := sandbox.IsolationRank(maxIso)
+	minRank, _ := sandbox.IsolationRank(p.cfg.MinIsolation)
+	if !ok || maxRank < minRank {
+		if ownedClient {
+			_ = cli.Close()
+		}
+		return sandboxdriver.HandshakeResp{}, fmt.Errorf("remote driver %q max isolation %s is below required %s: %w",
+			hs.Name, maxIso, p.cfg.MinIsolation, sandbox.ErrInsufficientIsolation)
+	}
+
+	unsubState := cli.SubscribeState(p.handlePushState)
+	unsubLost := cli.SubscribeLost(p.handleDriverLost)
+
+	p.mu.Lock()
+	p.client = cli
+	hsCopy := hs
+	hsCopy.IsolationLevels = append([]string(nil), hs.IsolationLevels...)
+	p.handshake = &hsCopy
+	p.maxIsolation = maxIso
+	p.connected = true
+	p.unsubState = unsubState
+	p.unsubLost = unsubLost
+	p.mu.Unlock()
+
+	return hsCopy, nil
+}
+
+// Prerequisites verifies driver reachability, protocol handshake, and required
+// isolation level without degrading silently.
+func (p *Provider) Prerequisites(ctx context.Context) sandbox.PrereqReport {
+	host := sandbox.CollectHostFingerprint()
+	p.mu.RLock()
+	unhealthy := p.unhealthy || p.closed
+	lerr := p.lostErr
+	p.mu.RUnlock()
+	if unhealthy {
+		msg := "remote sandbox driver lost"
+		if lerr != nil {
+			msg = lerr.Error()
+		}
+		return sandbox.PrereqReport{
+			Supported: false,
+			Missing:   []string{"remote_driver_alive"},
+			Host:      host,
+			Detail:    msg,
+		}
+	}
+
+	hs, err := p.Connect(ctx)
+	if err != nil {
+		missing := []string{"remote_driver_reachable"}
+		if errors.Is(err, sandbox.ErrInsufficientIsolation) {
+			missing = []string{"driver_isolation>=" + p.cfg.MinIsolation}
+		}
+		return sandbox.PrereqReport{
+			Supported: false,
+			Missing:   missing,
+			Host:      host,
+			Detail:    err.Error(),
+		}
+	}
+	return sandbox.PrereqReport{
+		Supported: true,
+		Host:      host,
+		Detail:    fmt.Sprintf("remote driver %s@%s ready (isolation=%v, min=%s)", hs.Name, hs.DriverVersion, hs.IsolationLevels, p.cfg.MinIsolation),
+	}
+}
+
+// CreateSandbox provisions a remote sandbox while enforcing fail-closed isolation
+// verification on BOTH advertised and realized isolation levels. If the driver
+// reports a lower or unknown realized isolation level, the sandbox is immediately
+// destroyed and sandbox.ErrInsufficientIsolation is returned.
+func (p *Provider) CreateSandbox(ctx context.Context, req sandboxdriver.CreateSandboxReq) (SandboxInstance, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := p.checkHealthyIfConnected(); err != nil {
+		return SandboxInstance{}, err
+	}
+	if _, err := p.Connect(ctx); err != nil {
+		return SandboxInstance{}, err
+	}
+
+	requiredMin, err := p.effectiveMinIsolation(req.MinIsolation)
+	if err != nil {
+		return SandboxInstance{}, err
+	}
+	reqRank, _ := sandbox.IsolationRank(requiredMin)
+
+	p.mu.RLock()
+	cli := p.client
+	maxIso := p.maxIsolation
+	p.mu.RUnlock()
+
+	if cli == nil || !cli.Alive() {
+		return SandboxInstance{}, p.driverLostErr()
+	}
+	maxRank, ok := sandbox.IsolationRank(maxIso)
+	if !ok || maxRank < reqRank {
+		return SandboxInstance{}, fmt.Errorf("remote driver max isolation %s is below required %s: %w",
+			maxIso, requiredMin, sandbox.ErrInsufficientIsolation)
+	}
+
+	req.MinIsolation = requiredMin
+	resp, err := cli.CreateSandbox(ctx, req)
+	if err != nil {
+		if errors.Is(err, sandboxdriver.ErrInsufficientIsolation) {
+			return SandboxInstance{}, fmt.Errorf("%v: %w", err, sandbox.ErrInsufficientIsolation)
+		}
+		return SandboxInstance{}, err
+	}
+
+	// Fail closed on empty or under-isolated realized_isolation; immediately tear down any partially created sandbox.
+	realizedRaw := strings.TrimSpace(resp.RealizedIsolation)
+	realizedRank, ok := sandbox.IsolationRank(realizedRaw)
+	if realizedRaw == "" || !ok || realizedRank < reqRank {
+		destroyCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, _ = cli.DestroySandbox(destroyCtx, resp.SandboxID)
+		cancel()
+		return SandboxInstance{}, fmt.Errorf("remote sandbox %q realized isolation %q below required %s: %w",
+			resp.SandboxID, resp.RealizedIsolation, requiredMin, sandbox.ErrInsufficientIsolation)
+	}
+	if strings.TrimSpace(resp.SandboxID) == "" {
+		return SandboxInstance{}, errors.New("remote driver returned empty sandbox_id")
+	}
+	if !sandboxdriver.IsValidState(resp.State) {
+		destroyCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, _ = cli.DestroySandbox(destroyCtx, resp.SandboxID)
+		cancel()
+		return SandboxInstance{}, fmt.Errorf("remote sandbox %q returned invalid initial state %q", resp.SandboxID, resp.State)
+	}
+
+	inst := SandboxInstance{
+		SandboxID:         resp.SandboxID,
+		RemoteRef:         resp.RemoteRef,
+		RealizedIsolation: strings.ToUpper(realizedRaw),
+		WorkDir:           resp.WorkDir,
+		State:             resp.State,
+		CreatedAt:         time.Now().UTC(),
+	}
+
+	pollCtx, pollCancel := context.WithCancel(context.Background())
+	ts := &trackedSandbox{
+		instance:    inst,
+		pollCancel:  pollCancel,
+		pollDone:    make(chan struct{}),
+		lastEmitted: inst.State,
+	}
+
+	p.mu.Lock()
+	if p.unhealthy || p.closed {
+		p.mu.Unlock()
+		pollCancel()
+		close(ts.pollDone)
+		destroyCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, _ = cli.DestroySandbox(destroyCtx, resp.SandboxID)
+		cancel()
+		return SandboxInstance{}, p.driverLostErr()
+	}
+	if _, exists := p.sandboxes[inst.SandboxID]; exists {
+		p.mu.Unlock()
+		pollCancel()
+		close(ts.pollDone)
+		return SandboxInstance{}, fmt.Errorf("remote driver returned duplicate sandbox_id %q", inst.SandboxID)
+	}
+	p.sandboxes[inst.SandboxID] = ts
+	p.mu.Unlock()
+
+	p.emitState(StateEvent{
+		SandboxID:  inst.SandboxID,
+		State:      inst.State,
+		Source:     "lifecycle",
+		ObservedAt: inst.CreatedAt,
+	})
+
+	go p.pollLoop(pollCtx, inst.SandboxID, ts.pollDone)
+	return inst, nil
+}
+
+// DestroySandbox tears down a remote sandbox cleanly and stops its Zone 1 poller.
+func (p *Provider) DestroySandbox(ctx context.Context, sandboxID string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	sandboxID = strings.TrimSpace(sandboxID)
+	if sandboxID == "" {
+		return nil
+	}
+
+	p.mu.Lock()
+	ts, existed := p.sandboxes[sandboxID]
+	delete(p.sandboxes, sandboxID)
+	cli := p.client
+	unhealthy := p.unhealthy
+	lerr := p.lostErr
+	p.mu.Unlock()
+
+	if existed && ts.pollCancel != nil {
+		ts.pollCancel()
+		<-ts.pollDone
+	}
+
+	if unhealthy || cli == nil || !cli.Alive() {
+		if lerr != nil {
+			return lerr
+		}
+		return ErrDriverLost
+	}
+	_, err := cli.DestroySandbox(ctx, sandboxID)
+	if err != nil {
+		return err
+	}
+	p.emitState(StateEvent{
+		SandboxID:  sandboxID,
+		State:      sandboxdriver.StateStopped,
+		Detail:     "destroyed",
+		Source:     "lifecycle",
+		ObservedAt: time.Now().UTC(),
+	})
+	return nil
+}
+
+// SuspendSandbox requests suspending a remote sandbox (returns ErrNotSupported if unsupported).
+func (p *Provider) SuspendSandbox(ctx context.Context, sandboxID string) error {
+	if err := p.checkHealthy(); err != nil {
+		return err
+	}
+	p.mu.RLock()
+	cli := p.client
+	p.mu.RUnlock()
+	resp, err := cli.SuspendSandbox(ctx, sandboxID)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	if resp.State != sandboxdriver.StateSuspended {
+		errMsg := fmt.Sprintf("malformed suspend state %q for sandbox %q (expected %q)", resp.State, sandboxID, sandboxdriver.StateSuspended)
+		p.recordObservedState(sandboxID, sandboxdriver.StateUnknown, nil, errMsg, "lifecycle", now, true)
+		return errors.New(errMsg)
+	}
+	p.recordObservedState(sandboxID, resp.State, nil, "", "lifecycle", now, true)
+	return nil
+}
+
+// ResumeSandbox requests resuming a suspended remote sandbox (returns ErrNotSupported if unsupported).
+func (p *Provider) ResumeSandbox(ctx context.Context, sandboxID string) error {
+	if err := p.checkHealthy(); err != nil {
+		return err
+	}
+	p.mu.RLock()
+	cli := p.client
+	p.mu.RUnlock()
+	resp, err := cli.ResumeSandbox(ctx, sandboxID)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	if resp.State != sandboxdriver.StateRunning {
+		errMsg := fmt.Sprintf("malformed resume state %q for sandbox %q (expected %q)", resp.State, sandboxID, sandboxdriver.StateRunning)
+		p.recordObservedState(sandboxID, sandboxdriver.StateUnknown, nil, errMsg, "lifecycle", now, true)
+		return errors.New(errMsg)
+	}
+	p.recordObservedState(sandboxID, resp.State, nil, "", "lifecycle", now, true)
+	return nil
+}
+
+// PollStatus queries sandbox.status as the Zone 1 supervisor of record.
+// Whenever status cannot be read (RPC error, timeout, malformed state, or driver loss),
+// it records and emits StateUnknown ("unknown") — NEVER "running".
+func (p *Provider) PollStatus(ctx context.Context, sandboxID string) (StateEvent, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	now := time.Now().UTC()
+
+	p.mu.RLock()
+	unhealthy := p.unhealthy || p.closed
+	lerr := p.lostErr
+	cli := p.client
+	p.mu.RUnlock()
+
+	if unhealthy || cli == nil || !cli.Alive() {
+		if lerr == nil {
+			lerr = ErrDriverLost
+		}
+		ev := StateEvent{
+			SandboxID:  sandboxID,
+			State:      sandboxdriver.StateUnknown,
+			Detail:     lerr.Error(),
+			Source:     "driver_lost",
+			ObservedAt: now,
+		}
+		p.recordObservedState(sandboxID, sandboxdriver.StateUnknown, nil, ev.Detail, "driver_lost", now, true)
+		return ev, lerr
+	}
+
+	pollCtx, cancel := context.WithTimeout(ctx, p.cfg.StatusTimeout)
+	defer cancel()
+
+	resp, err := cli.SandboxStatus(pollCtx, sandboxID)
+	if err != nil {
+		ev := StateEvent{
+			SandboxID:  sandboxID,
+			State:      sandboxdriver.StateUnknown,
+			Detail:     err.Error(),
+			Source:     "poll",
+			ObservedAt: time.Now().UTC(),
+		}
+		p.recordObservedState(sandboxID, sandboxdriver.StateUnknown, nil, ev.Detail, "poll", ev.ObservedAt, true)
+		return ev, err
+	}
+
+	if !sandboxdriver.IsValidState(resp.State) {
+		malErr := fmt.Errorf("malformed remote sandbox state %q for %q", resp.State, sandboxID)
+		ev := StateEvent{
+			SandboxID:  sandboxID,
+			State:      sandboxdriver.StateUnknown,
+			Detail:     malErr.Error(),
+			Source:     "poll",
+			ObservedAt: time.Now().UTC(),
+		}
+		p.recordObservedState(sandboxID, sandboxdriver.StateUnknown, nil, ev.Detail, "poll", ev.ObservedAt, true)
+		return ev, malErr
+	}
+
+	obsAt := resp.ObservedAt
+	if obsAt.IsZero() {
+		obsAt = time.Now().UTC()
+	}
+	ev := StateEvent{
+		SandboxID:  sandboxID,
+		State:      resp.State,
+		ExitCode:   resp.ExitCode,
+		Detail:     resp.Detail,
+		Source:     "poll",
+		ObservedAt: obsAt,
+	}
+	p.recordObservedState(sandboxID, resp.State, resp.ExitCode, resp.Detail, "poll", obsAt, false)
+	return ev, nil
+}
+
+// SandboxState returns the Zone 1 supervisor's latest authoritative state for sandboxID.
+// Returns StateUnknown if the provider is unhealthy or the sandbox is not known.
+func (p *Provider) SandboxState(sandboxID string) string {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.unhealthy || p.closed {
+		return sandboxdriver.StateUnknown
+	}
+	ts, ok := p.sandboxes[sandboxID]
+	if !ok {
+		return sandboxdriver.StateUnknown
+	}
+	return ts.instance.State
+}
+
+// SubscribeState subscribes to authoritative Zone 1 state observations for sandboxID
+// (or all sandboxes when sandboxID is empty).
+func (p *Provider) SubscribeState(sandboxID string) (<-chan StateEvent, func()) {
+	ch := make(chan StateEvent, 64)
+	sub := &stateSub{
+		sandboxID: strings.TrimSpace(sandboxID),
+		ch:        ch,
+	}
+	p.mu.Lock()
+	p.nextSubID++
+	id := p.nextSubID
+	p.subs[id] = sub
+	p.mu.Unlock()
+
+	unsub := func() {
+		p.mu.Lock()
+		delete(p.subs, id)
+		p.mu.Unlock()
+	}
+	return ch, unsub
+}
+
+// Executor returns a Contract C2 RemoteExecutor bound to sandboxID.
+func (p *Provider) Executor(sandboxID string) (*executor.RemoteExecutor, error) {
+	if err := p.checkHealthy(); err != nil {
+		return nil, err
+	}
+	p.mu.RLock()
+	cli := p.client
+	_, exists := p.sandboxes[sandboxID]
+	p.mu.RUnlock()
+	if !exists {
+		return nil, fmt.Errorf("%w: sandbox %q", ErrSandboxNotFound, sandboxID)
+	}
+	return executor.NewRemoteExecutor(cli, sandboxID)
+}
+
+// Launch implements sandbox.Provider.Launch by provisioning a remote sandbox that
+// meets spec.MinIsolation fail-closed and running argv inside it via C2 Exec.
+func (p *Provider) Launch(ctx context.Context, spec sandbox.LaunchSpec, argv []string) (sandbox.Handle, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if len(argv) == 0 || strings.TrimSpace(argv[0]) == "" {
+		return nil, fmt.Errorf("remote sandbox launch requires non-empty argv: %w", sandbox.ErrInvalidSpec)
+	}
+
+	reqMin, err := p.effectiveMinIsolation(spec.MinIsolation)
+	if err != nil {
+		return nil, err
+	}
+
+	sb, err := p.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{
+		MinIsolation: reqMin,
+		WorkDir:      spec.WorkDir,
+		ROPaths:      append([]string(nil), spec.ROPaths...),
+		DeniedPaths:  append([]string(nil), spec.DeniedPaths...),
+		Limits: sandboxdriver.ResourceLimits{
+			MaxPIDs:           spec.Limits.MaxPIDs,
+			MaxMemoryBytes:    spec.Limits.MaxMemoryBytes,
+			MaxCPUPercent:     spec.Limits.MaxCPUPercent,
+			MaxFileSizeBytes:  spec.Limits.MaxFileSizeBytes,
+			MaxWorkspaceBytes: spec.Limits.MaxWorkspaceBytes,
+			TmpfsSizeBytes:    spec.Limits.TmpfsSizeBytes,
+		},
+		Network: sandboxdriver.NetworkConfig{
+			BlockDirectEgress: spec.Network.BlockDirectEgress,
+			BlockHostLoopback: spec.Network.BlockHostLoopback,
+			AllowedDomains:    append([]string(nil), spec.Network.VirtualHosts...),
+		},
+		Env: spec.Env,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	ex, err := p.Executor(sb.SandboxID)
+	if err != nil {
+		_ = p.DestroySandbox(context.Background(), sb.SandboxID)
+		return nil, err
+	}
+
+	var stdinBytes []byte
+	if spec.Stdin != nil {
+		stdinBytes, err = io.ReadAll(spec.Stdin)
+		if err != nil {
+			_ = p.DestroySandbox(context.Background(), sb.SandboxID)
+			return nil, fmt.Errorf("read launch stdin: %w", err)
+		}
+	}
+
+	runCtx, runCancel := context.WithCancel(context.Background())
+	h := &remoteHandle{
+		provider:  p,
+		sandboxID: sb.SandboxID,
+		startedAt: time.Now(),
+		runCancel: runCancel,
+		done:      make(chan struct{}),
+	}
+
+	go func() {
+		defer close(h.done)
+		execResp, eerr := ex.Exec(runCtx, executor.ExecReq{
+			Argv:  append([]string(nil), argv...),
+			Env:   spec.Env,
+			Stdin: stdinBytes,
+		})
+		res := sandbox.ExecResult{
+			ExitCode: execResp.ExitCode,
+			Stdout:   execResp.Stdout,
+			Stderr:   execResp.Stderr,
+			Duration: execResp.Duration,
+		}
+		if res.Duration == 0 {
+			res.Duration = time.Since(h.startedAt)
+		}
+		if spec.Stdout != nil && execResp.Stdout != "" {
+			_, _ = io.Copy(spec.Stdout, bytes.NewBufferString(execResp.Stdout))
+			res.Stdout = ""
+		}
+		if spec.Stderr != nil && execResp.Stderr != "" {
+			_, _ = io.Copy(spec.Stderr, bytes.NewBufferString(execResp.Stderr))
+			res.Stderr = ""
+		}
+		h.mu.Lock()
+		h.result = res
+		h.waitErr = eerr
+		h.mu.Unlock()
+		// Automatically tear down the ephemeral remote sandbox on command exit
+		// so standard Launch -> Wait callers never leak live sandboxes or pollers.
+		destroyCtx, destroyCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = h.destroyOnce(destroyCtx)
+		destroyCancel()
+	}()
+
+	return h, nil
+}
+
+// Close tears down all active sandboxes, stops all Zone 1 pollers, and closes
+// the backing driver subprocess cleanly.
+func (p *Provider) Close() error {
+	var retErr error
+	p.closeOnce.Do(func() {
+		p.mu.Lock()
+		p.closed = true
+		unsubState := p.unsubState
+		unsubLost := p.unsubLost
+		cli := p.client
+		tracked := make([]*trackedSandbox, 0, len(p.sandboxes))
+		ids := make([]string, 0, len(p.sandboxes))
+		for id, ts := range p.sandboxes {
+			tracked = append(tracked, ts)
+			ids = append(ids, id)
+		}
+		p.sandboxes = make(map[string]*trackedSandbox)
+		p.mu.Unlock()
+
+		for _, ts := range tracked {
+			if ts.pollCancel != nil {
+				ts.pollCancel()
+			}
+		}
+		for _, ts := range tracked {
+			if ts.pollDone != nil {
+				<-ts.pollDone
+			}
+		}
+		if cli != nil && cli.Alive() {
+			dCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			for _, id := range ids {
+				_, _ = cli.DestroySandbox(dCtx, id)
+			}
+			cancel()
+		}
+		if unsubState != nil {
+			unsubState()
+		}
+		if unsubLost != nil {
+			unsubLost()
+		}
+		if cli != nil {
+			retErr = cli.Close()
+		}
+	})
+	return retErr
+}
+
+func (p *Provider) effectiveMinIsolation(requested string) (string, error) {
+	baseRank, _ := sandbox.IsolationRank(p.cfg.MinIsolation)
+	reqIso := strings.ToUpper(strings.TrimSpace(requested))
+	if reqIso == "" {
+		return p.cfg.MinIsolation, nil
+	}
+	reqRank, ok := sandbox.IsolationRank(reqIso)
+	if !ok {
+		return "", fmt.Errorf("invalid min_isolation %q: %w", requested, sandbox.ErrInvalidSpec)
+	}
+	if reqRank > baseRank {
+		return reqIso, nil
+	}
+	return p.cfg.MinIsolation, nil
+}
+
+func (p *Provider) checkHealthyIfConnected() error {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.closed {
+		return fmt.Errorf("%w: provider closed", ErrDriverLost)
+	}
+	if p.unhealthy {
+		if p.lostErr != nil {
+			return p.lostErr
+		}
+		return ErrDriverLost
+	}
+	if p.connected && (p.client == nil || !p.client.Alive()) {
+		if p.client != nil && p.client.Err() != nil {
+			return p.client.Err()
+		}
+		return ErrDriverLost
+	}
+	return nil
+}
+
+func (p *Provider) checkHealthy() error {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.closed {
+		return fmt.Errorf("%w: provider closed", ErrDriverLost)
+	}
+	if p.unhealthy {
+		if p.lostErr != nil {
+			return p.lostErr
+		}
+		return ErrDriverLost
+	}
+	if !p.connected || p.client == nil || !p.client.Alive() {
+		if p.client != nil && p.client.Err() != nil {
+			return p.client.Err()
+		}
+		return ErrDriverLost
+	}
+	return nil
+}
+
+func (p *Provider) driverLostErr() error {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.lostErr != nil {
+		return p.lostErr
+	}
+	if p.client != nil && p.client.Err() != nil {
+		return p.client.Err()
+	}
+	return ErrDriverLost
+}
+
+func (p *Provider) pollLoop(ctx context.Context, sandboxID string, done chan struct{}) {
+	defer close(done)
+	ticker := time.NewTicker(p.cfg.PollInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			p.mu.RLock()
+			ts, ok := p.sandboxes[sandboxID]
+			unhealthy := p.unhealthy || p.closed
+			var recentPush bool
+			if ok && !ts.lastPushAt.IsZero() && time.Since(ts.lastPushAt) < p.cfg.PollInterval {
+				recentPush = true
+			}
+			p.mu.RUnlock()
+			if !ok || unhealthy {
+				return
+			}
+			if recentPush {
+				continue
+			}
+			_, _ = p.PollStatus(ctx, sandboxID)
+		}
+	}
+}
+
+func (p *Provider) handlePushState(n sandboxdriver.SandboxStateNotif) {
+	obsAt := n.ObservedAt
+	if obsAt.IsZero() {
+		obsAt = time.Now().UTC()
+	}
+	state := n.State
+	detail := n.Detail
+	if !sandboxdriver.IsValidState(state) {
+		detail = fmt.Sprintf("malformed push state %q", n.State)
+		state = sandboxdriver.StateUnknown
+	}
+	p.mu.Lock()
+	ts, ok := p.sandboxes[n.SandboxID]
+	if !ok {
+		p.mu.Unlock()
+		return
+	}
+	ts.lastPushAt = time.Now()
+	p.mu.Unlock()
+	p.recordObservedState(n.SandboxID, state, n.ExitCode, detail, "push", obsAt, state == sandboxdriver.StateUnknown)
+}
+
+func (p *Provider) handleDriverLost(err error) {
+	now := time.Now().UTC()
+	if err == nil {
+		err = ErrDriverLost
+	}
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
+	p.unhealthy = true
+	p.lostErr = err
+	ids := make([]string, 0, len(p.sandboxes))
+	for id, ts := range p.sandboxes {
+		ts.instance.State = sandboxdriver.StateUnknown
+		ts.lastEmitted = sandboxdriver.StateUnknown
+		ids = append(ids, id)
+	}
+	p.mu.Unlock()
+
+	for _, id := range ids {
+		p.emitState(StateEvent{
+			SandboxID:  id,
+			State:      sandboxdriver.StateUnknown,
+			Detail:     err.Error(),
+			Source:     "driver_lost",
+			ObservedAt: now,
+		})
+	}
+}
+
+func (p *Provider) recordObservedState(sandboxID, state string, exitCode *int, detail, source string, obsAt time.Time, forceEmit bool) {
+	p.mu.Lock()
+	shouldEmit := forceEmit
+	if ts, ok := p.sandboxes[sandboxID]; ok {
+		ts.instance.State = state
+		if ts.lastEmitted != state {
+			ts.lastEmitted = state
+			shouldEmit = true
+		}
+	}
+	p.mu.Unlock()
+
+	if shouldEmit {
+		p.emitState(StateEvent{
+			SandboxID:  sandboxID,
+			State:      state,
+			ExitCode:   exitCode,
+			Detail:     detail,
+			Source:     source,
+			ObservedAt: obsAt,
+		})
+	}
+}
+
+func (p *Provider) emitState(ev StateEvent) {
+	p.mu.RLock()
+	targets := make([]chan StateEvent, 0, len(p.subs))
+	for _, s := range p.subs {
+		if s.sandboxID == "" || s.sandboxID == ev.SandboxID {
+			targets = append(targets, s.ch)
+		}
+	}
+	p.mu.RUnlock()
+
+	for _, ch := range targets {
+		select {
+		case ch <- ev:
+		default:
+		}
+	}
+}
+
+type remoteHandle struct {
+	provider  *Provider
+	sandboxID string
+	startedAt time.Time
+	runCancel context.CancelFunc
+	done      chan struct{}
+
+	cleanupOnce sync.Once
+	cleanupErr  error
+
+	mu      sync.Mutex
+	result  sandbox.ExecResult
+	waitErr error
+}
+
+func (h *remoteHandle) destroyOnce(ctx context.Context) error {
+	h.cleanupOnce.Do(func() {
+		h.cleanupErr = h.provider.DestroySandbox(ctx, h.sandboxID)
+	})
+	return h.cleanupErr
+}
+
+func (h *remoteHandle) PID() int { return 0 }
+
+func (h *remoteHandle) InspectProc() (sandbox.ProcReadback, error) {
+	return sandbox.ProcReadback{}, fmt.Errorf("remote sandbox %q has no local /proc entry: %w", h.sandboxID, ErrNotSupported)
+}
+
+func (h *remoteHandle) Wait(ctx context.Context) (sandbox.ExecResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case <-h.done:
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		return h.result, h.waitErr
+	case <-ctx.Done():
+		_ = h.Terminate(context.Background())
+		return sandbox.ExecResult{Duration: time.Since(h.startedAt)}, ctx.Err()
+	}
+}
+
+func (h *remoteHandle) Sleep(ctx context.Context) error {
+	if err := h.provider.SuspendSandbox(ctx, h.sandboxID); err == nil {
+		return nil
+	} else if !errors.Is(err, ErrNotSupported) {
+		return err
+	}
+	return h.Terminate(ctx)
+}
+
+func (h *remoteHandle) Terminate(ctx context.Context) error {
+	h.runCancel()
+	err := h.destroyOnce(ctx)
+	select {
+	case <-h.done:
+	case <-time.After(3 * time.Second):
+	}
+	return err
+}

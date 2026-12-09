@@ -1,0 +1,1980 @@
+// Package fakedriver provides a self-contained, vendor-neutral fake sandbox
+// driver implementing tawl.sandbox.driver/v1 over stdio JSON-RPC 2.0.
+//
+// Each sandbox is backed by an isolated temporary workspace directory with real
+// os/exec command execution, real file/bundle upload and download, pipe-backed
+// PTY streaming, keepalive support, secret environment scrubbing, and
+// deterministic fault-injection flags for CI and conformance testing.
+package fakedriver
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/tchoi2/tawl/pkg/sandboxdriver"
+)
+
+const (
+	defaultReadLimitBytes   = 16 * 1024 * 1024
+	defaultMaxEditBytes     = 32 * 1024 * 1024
+	defaultExecMaxOutBytes  = 1 * 1024 * 1024
+	defaultDownloadMaxBytes = 64 * 1024 * 1024
+)
+
+// Config configures a fake sandbox driver instance.
+type Config struct {
+	RootDir              string
+	DriverName           string
+	DriverVersion        string
+	IsolationLevels      []string
+	ReportedIsolation    string // Optional override for sandbox.create realized_isolation (fault testing).
+	KeepaliveIntervalSec int
+	SupportSuspendResume bool
+	SupportPushState     bool
+
+	// Fault injection controls for testing fail-closed Zone 1 supervision.
+	FaultStatusError     bool
+	FaultStatusMalformed bool
+	FaultCrashAfterCalls int
+	FaultCrashOnMethod   string
+	FaultProtocolVersion string
+	FaultExecDelayMS     int
+	CrashFunc            func() // Defaults to os.Exit(137).
+}
+
+// DefaultConfig returns standard defaults for a conformant I3/I4 fake driver.
+func DefaultConfig() Config {
+	return Config{
+		DriverName:           "fakedriver",
+		DriverVersion:        "1.0.0",
+		IsolationLevels:      []string{"I3", "I4"},
+		KeepaliveIntervalSec: 60,
+		SupportSuspendResume: true,
+		SupportPushState:     true,
+	}
+}
+
+type fakePTY struct {
+	id        string
+	sandboxID string
+	cmd       *exec.Cmd
+	stdin     io.WriteCloser
+	mu        sync.Mutex
+	cols      int
+	rows      int
+	closed    bool
+	done      chan struct{}
+}
+
+type fakeSandbox struct {
+	id                string
+	remoteRef         string
+	realizedIsolation string
+	baseDir           string
+	workDir           string
+	homeDir           string
+	tmpDir            string
+	env               map[string]string
+	notify            sandboxdriver.Notifier
+
+	mu    sync.Mutex
+	state string
+	ptys  map[string]*fakePTY
+}
+
+// Driver implements sandboxdriver.Handler using isolated local temp directories.
+type Driver struct {
+	cfg          Config
+	rootDir      string
+	ownedRootDir bool
+	callCount    atomic.Int64
+	mu           sync.Mutex
+	sandboxes    map[string]*fakeSandbox
+	destroyed    map[string]bool
+	closed       bool
+	closeOnce    sync.Once
+}
+
+var _ sandboxdriver.Handler = (*Driver)(nil)
+
+// New creates a new fake sandbox driver instance.
+func New(cfg Config) (*Driver, error) {
+	if cfg.DriverName == "" {
+		cfg.DriverName = "fakedriver"
+	}
+	if cfg.DriverVersion == "" {
+		cfg.DriverVersion = "1.0.0"
+	}
+	if len(cfg.IsolationLevels) == 0 {
+		cfg.IsolationLevels = []string{"I3", "I4"}
+	}
+	if cfg.KeepaliveIntervalSec <= 0 {
+		cfg.KeepaliveIntervalSec = 60
+	}
+	root := strings.TrimSpace(cfg.RootDir)
+	owned := false
+	if root == "" {
+		tmp, err := os.MkdirTemp("", "tawl-fakedriver-*")
+		if err != nil {
+			return nil, fmt.Errorf("create fakedriver root: %w", err)
+		}
+		root = tmp
+		owned = true
+	} else {
+		abs, err := filepath.Abs(root)
+		if err != nil {
+			return nil, fmt.Errorf("resolve fakedriver root: %w", err)
+		}
+		if err := os.MkdirAll(abs, 0o700); err != nil {
+			return nil, fmt.Errorf("mkdir fakedriver root: %w", err)
+		}
+		root = abs
+	}
+	if resolved, err := filepath.EvalSymlinks(root); err == nil {
+		root = filepath.Clean(resolved)
+	}
+	return &Driver{
+		cfg:          cfg,
+		rootDir:      root,
+		ownedRootDir: owned,
+		sandboxes:    make(map[string]*fakeSandbox),
+		destroyed:    make(map[string]bool),
+	}, nil
+}
+
+// NewServer wraps this Driver in a configured sandboxdriver.Server including any
+// fault-injection dispatch hooks.
+func (d *Driver) NewServer(opts ...sandboxdriver.ServerOption) *sandboxdriver.Server {
+	allOpts := make([]sandboxdriver.ServerOption, 0, len(opts)+1)
+	if d.cfg.FaultCrashAfterCalls > 0 || strings.TrimSpace(d.cfg.FaultCrashOnMethod) != "" {
+		crashFn := d.cfg.CrashFunc
+		if crashFn == nil {
+			crashFn = func() { os.Exit(137) }
+		}
+		allOpts = append(allOpts, sandboxdriver.WithBeforeDispatch(func(method string) {
+			n := d.callCount.Add(1)
+			if d.cfg.FaultCrashOnMethod != "" && method == d.cfg.FaultCrashOnMethod {
+				crashFn()
+			}
+			if d.cfg.FaultCrashAfterCalls > 0 && int(n) >= d.cfg.FaultCrashAfterCalls {
+				crashFn()
+			}
+		}))
+	}
+	allOpts = append(allOpts, opts...)
+	return sandboxdriver.NewServer(d, allOpts...)
+}
+
+// RunCLI parses fake-driver CLI flags and serves NDJSON JSON-RPC 2.0 on in/out.
+func RunCLI(args []string, in io.Reader, out io.Writer, errOut io.Writer) error {
+	cfg := DefaultConfig()
+	fs := flag.NewFlagSet("tawl-fake-sandbox-driver", flag.ContinueOnError)
+	if errOut != nil {
+		fs.SetOutput(errOut)
+	}
+	isolationCSV := fs.String("isolation", "I3,I4", "Comma-separated supported isolation levels")
+	reportedIso := fs.String("reported-isolation", "", "Override realized_isolation reported by sandbox.create")
+	rootDir := fs.String("root", "", "Base directory for isolated sandbox temp dirs")
+	name := fs.String("name", cfg.DriverName, "Reported driver name")
+	version := fs.String("version", cfg.DriverVersion, "Reported driver version")
+	keepaliveSec := fs.Int("keepalive-sec", cfg.KeepaliveIntervalSec, "Advertised keepalive interval seconds")
+	noSuspend := fs.Bool("no-suspend", false, "Disable suspend/resume capability")
+	noPushState := fs.Bool("no-push-state", false, "Disable sandbox.state push notifications")
+	faultStatusErr := fs.Bool("fault-status-error", false, "Fault injection: return RPC error on sandbox.status")
+	faultStatusMalformed := fs.Bool("fault-status-malformed", false, "Fault injection: return invalid state on sandbox.status")
+	faultCrashAfter := fs.Int("fault-crash-after", 0, "Fault injection: exit abruptly after N RPC requests")
+	faultCrashMethod := fs.String("fault-crash-on-method", "", "Fault injection: exit abruptly when receiving method")
+	faultProtoVer := fs.String("fault-protocol-version", "", "Fault injection: return mismatched protocol_version in handshake")
+	faultExecDelay := fs.Int("fault-exec-delay-ms", 0, "Fault injection: artificial delay in ms on exec.run")
+	dumpEnvFile := fs.String("dump-env-file", "", "Test helper: write the driver process environment (os.Environ) to path on startup")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	if dumpPath := strings.TrimSpace(*dumpEnvFile); dumpPath != "" {
+		envLines := append([]string(nil), os.Environ()...)
+		sort.Strings(envLines)
+		content := strings.Join(envLines, "\n")
+		if content != "" {
+			content += "\n"
+		}
+		if err := os.WriteFile(dumpPath, []byte(content), 0o600); err != nil {
+			return fmt.Errorf("write dump-env-file %q: %w", dumpPath, err)
+		}
+	}
+
+	var levels []string
+	for _, tok := range strings.Split(*isolationCSV, ",") {
+		if t := strings.TrimSpace(tok); t != "" {
+			levels = append(levels, t)
+		}
+	}
+	if len(levels) > 0 {
+		cfg.IsolationLevels = levels
+	}
+	cfg.ReportedIsolation = strings.TrimSpace(*reportedIso)
+	cfg.RootDir = strings.TrimSpace(*rootDir)
+	cfg.DriverName = strings.TrimSpace(*name)
+	cfg.DriverVersion = strings.TrimSpace(*version)
+	cfg.KeepaliveIntervalSec = *keepaliveSec
+	cfg.SupportSuspendResume = !*noSuspend
+	cfg.SupportPushState = !*noPushState
+	cfg.FaultStatusError = *faultStatusErr
+	cfg.FaultStatusMalformed = *faultStatusMalformed
+	cfg.FaultCrashAfterCalls = *faultCrashAfter
+	cfg.FaultCrashOnMethod = strings.TrimSpace(*faultCrashMethod)
+	cfg.FaultProtocolVersion = strings.TrimSpace(*faultProtoVer)
+	cfg.FaultExecDelayMS = *faultExecDelay
+
+	drv, err := New(cfg)
+	if err != nil {
+		return err
+	}
+	srv := drv.NewServer()
+	return srv.Serve(context.Background(), in, out)
+}
+
+func (d *Driver) Handshake(_ context.Context, req sandboxdriver.HandshakeReq) (sandboxdriver.HandshakeResp, error) {
+	if strings.TrimSpace(req.ProtocolVersion) != sandboxdriver.ProtocolVersion {
+		return sandboxdriver.HandshakeResp{}, fmt.Errorf("%w: client requested %q, driver supports %q",
+			sandboxdriver.ErrUnsupportedVersion, req.ProtocolVersion, sandboxdriver.ProtocolVersion)
+	}
+	protoVer := sandboxdriver.ProtocolVersion
+	if d.cfg.FaultProtocolVersion != "" {
+		protoVer = d.cfg.FaultProtocolVersion
+	}
+	return sandboxdriver.HandshakeResp{
+		ProtocolVersion: protoVer,
+		Name:            d.cfg.DriverName,
+		DriverVersion:   d.cfg.DriverVersion,
+		IsolationLevels: append([]string(nil), d.cfg.IsolationLevels...),
+		Capabilities: sandboxdriver.Capabilities{
+			Exec:          true,
+			Upload:        true,
+			Download:      true,
+			PTY:           true,
+			SuspendResume: d.cfg.SupportSuspendResume,
+			PushState:     d.cfg.SupportPushState,
+		},
+		KeepaliveIntervalSec: d.cfg.KeepaliveIntervalSec,
+	}, nil
+}
+
+func (d *Driver) CreateSandbox(_ context.Context, req sandboxdriver.CreateSandboxReq, notify sandboxdriver.Notifier) (sandboxdriver.CreateSandboxResp, error) {
+	realized := strings.TrimSpace(d.cfg.ReportedIsolation)
+	if realized == "" {
+		maxIso, ok := sandboxdriver.MaxIsolationLevel(d.cfg.IsolationLevels)
+		if !ok {
+			return sandboxdriver.CreateSandboxResp{}, fmt.Errorf("%w: driver has no valid isolation levels", sandboxdriver.ErrInsufficientIsolation)
+		}
+		if reqMin := strings.TrimSpace(req.MinIsolation); reqMin != "" {
+			reqRank, ok := sandboxdriver.IsolationRank(reqMin)
+			if !ok {
+				return sandboxdriver.CreateSandboxResp{}, fmt.Errorf("invalid min_isolation %q", reqMin)
+			}
+			maxRank, _ := sandboxdriver.IsolationRank(maxIso)
+			if maxRank < reqRank {
+				return sandboxdriver.CreateSandboxResp{}, fmt.Errorf("%w: driver supports max %s, below requested %s",
+					sandboxdriver.ErrInsufficientIsolation, maxIso, reqMin)
+			}
+		}
+		realized = maxIso
+	}
+
+	sbID := strings.TrimSpace(req.SandboxID)
+	if sbID == "" {
+		sbID = "sb_" + randomHex(8)
+	}
+	if strings.ContainsAny(sbID, `/\`) || strings.Contains(sbID, "..") || strings.ContainsRune(sbID, 0) {
+		return sandboxdriver.CreateSandboxResp{}, fmt.Errorf("%w: invalid sandbox_id %q", sandboxdriver.ErrPathViolation, sbID)
+	}
+
+	d.mu.Lock()
+	if _, exists := d.sandboxes[sbID]; exists {
+		d.mu.Unlock()
+		return sandboxdriver.CreateSandboxResp{}, fmt.Errorf("sandbox %q already exists", sbID)
+	}
+	baseDir := filepath.Join(d.rootDir, sbID)
+	workDir := filepath.Join(baseDir, "workspace")
+	homeDir := filepath.Join(baseDir, "home")
+	tmpDir := filepath.Join(baseDir, "tmp")
+	for _, dir := range []string{workDir, homeDir, tmpDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			d.mu.Unlock()
+			_ = os.RemoveAll(baseDir)
+			return sandboxdriver.CreateSandboxResp{}, fmt.Errorf("create sandbox dir: %w", err)
+		}
+	}
+
+	cleanEnv, _ := sandboxdriver.SanitizeSandboxEnv(req.Env)
+	sb := &fakeSandbox{
+		id:                sbID,
+		remoteRef:         "remote://" + d.cfg.DriverName + "/" + sbID,
+		realizedIsolation: realized,
+		baseDir:           baseDir,
+		workDir:           workDir,
+		homeDir:           homeDir,
+		tmpDir:            tmpDir,
+		env:               cleanEnv,
+		notify:            notify,
+		state:             sandboxdriver.StateRunning,
+		ptys:              make(map[string]*fakePTY),
+	}
+	d.sandboxes[sbID] = sb
+	delete(d.destroyed, sbID)
+	d.mu.Unlock()
+
+	if d.cfg.SupportPushState && notify != nil {
+		_ = notify.NotifySandboxState(sandboxdriver.SandboxStateNotif{
+			SandboxID:  sb.id,
+			State:      sandboxdriver.StateRunning,
+			ObservedAt: time.Now().UTC(),
+		})
+	}
+
+	return sandboxdriver.CreateSandboxResp{
+		SandboxID:         sb.id,
+		RealizedIsolation: sb.realizedIsolation,
+		State:             sandboxdriver.StateRunning,
+		RemoteRef:         sb.remoteRef,
+		WorkDir:           ".",
+	}, nil
+}
+
+func (d *Driver) getSandbox(id string) (*fakeSandbox, bool, error) {
+	id = strings.TrimSpace(id)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if sb, ok := d.sandboxes[id]; ok {
+		return sb, false, nil
+	}
+	if d.destroyed[id] {
+		return nil, true, nil
+	}
+	return nil, false, fmt.Errorf("%w: sandbox %q", sandboxdriver.ErrNotFound, id)
+}
+
+func (d *Driver) SandboxStatus(_ context.Context, req sandboxdriver.StatusSandboxReq) (sandboxdriver.StatusSandboxResp, error) {
+	if d.cfg.FaultStatusError {
+		return sandboxdriver.StatusSandboxResp{}, errors.New("simulated sandbox status read error")
+	}
+	if d.cfg.FaultStatusMalformed {
+		return sandboxdriver.StatusSandboxResp{
+			SandboxID:  req.SandboxID,
+			State:      "corrupt-state-value",
+			ObservedAt: time.Now().UTC(),
+		}, nil
+	}
+	sb, wasDestroyed, err := d.getSandbox(req.SandboxID)
+	if err != nil {
+		return sandboxdriver.StatusSandboxResp{}, err
+	}
+	if wasDestroyed {
+		return sandboxdriver.StatusSandboxResp{
+			SandboxID:  req.SandboxID,
+			State:      sandboxdriver.StateStopped,
+			Detail:     "sandbox destroyed",
+			ObservedAt: time.Now().UTC(),
+		}, nil
+	}
+	sb.mu.Lock()
+	st := sb.state
+	sb.mu.Unlock()
+	return sandboxdriver.StatusSandboxResp{
+		SandboxID:  sb.id,
+		State:      st,
+		ObservedAt: time.Now().UTC(),
+	}, nil
+}
+
+func (d *Driver) DestroySandbox(_ context.Context, req sandboxdriver.DestroySandboxReq) (sandboxdriver.DestroySandboxResp, error) {
+	id := strings.TrimSpace(req.SandboxID)
+	d.mu.Lock()
+	sb, ok := d.sandboxes[id]
+	if ok {
+		delete(d.sandboxes, id)
+		d.destroyed[id] = true
+	}
+	d.mu.Unlock()
+
+	if !ok {
+		return sandboxdriver.DestroySandboxResp{SandboxID: id, Destroyed: true}, nil
+	}
+	d.cleanupSandbox(sb)
+	if d.cfg.SupportPushState && sb.notify != nil {
+		_ = sb.notify.NotifySandboxState(sandboxdriver.SandboxStateNotif{
+			SandboxID:  sb.id,
+			State:      sandboxdriver.StateStopped,
+			Detail:     "destroyed",
+			ObservedAt: time.Now().UTC(),
+		})
+	}
+	return sandboxdriver.DestroySandboxResp{SandboxID: sb.id, Destroyed: true}, nil
+}
+
+func (d *Driver) cleanupSandbox(sb *fakeSandbox) {
+	sb.mu.Lock()
+	sb.state = sandboxdriver.StateStopped
+	ptys := make([]*fakePTY, 0, len(sb.ptys))
+	for _, p := range sb.ptys {
+		ptys = append(ptys, p)
+	}
+	sb.ptys = make(map[string]*fakePTY)
+	sb.mu.Unlock()
+
+	for _, p := range ptys {
+		closeFakePTY(p)
+	}
+	_ = os.RemoveAll(sb.baseDir)
+}
+
+func (d *Driver) SuspendSandbox(_ context.Context, req sandboxdriver.SuspendSandboxReq) (sandboxdriver.SuspendSandboxResp, error) {
+	if !d.cfg.SupportSuspendResume {
+		return sandboxdriver.SuspendSandboxResp{}, sandboxdriver.ErrNotSupported
+	}
+	sb, wasDestroyed, err := d.getSandbox(req.SandboxID)
+	if err != nil {
+		return sandboxdriver.SuspendSandboxResp{}, err
+	}
+	if wasDestroyed {
+		return sandboxdriver.SuspendSandboxResp{}, fmt.Errorf("%w: sandbox %q destroyed", sandboxdriver.ErrNotFound, req.SandboxID)
+	}
+	sb.mu.Lock()
+	sb.state = sandboxdriver.StateSuspended
+	sb.mu.Unlock()
+	if d.cfg.SupportPushState && sb.notify != nil {
+		_ = sb.notify.NotifySandboxState(sandboxdriver.SandboxStateNotif{
+			SandboxID:  sb.id,
+			State:      sandboxdriver.StateSuspended,
+			ObservedAt: time.Now().UTC(),
+		})
+	}
+	return sandboxdriver.SuspendSandboxResp{SandboxID: sb.id, State: sandboxdriver.StateSuspended}, nil
+}
+
+func (d *Driver) ResumeSandbox(_ context.Context, req sandboxdriver.ResumeSandboxReq) (sandboxdriver.ResumeSandboxResp, error) {
+	if !d.cfg.SupportSuspendResume {
+		return sandboxdriver.ResumeSandboxResp{}, sandboxdriver.ErrNotSupported
+	}
+	sb, wasDestroyed, err := d.getSandbox(req.SandboxID)
+	if err != nil {
+		return sandboxdriver.ResumeSandboxResp{}, err
+	}
+	if wasDestroyed {
+		return sandboxdriver.ResumeSandboxResp{}, fmt.Errorf("%w: sandbox %q destroyed", sandboxdriver.ErrNotFound, req.SandboxID)
+	}
+	sb.mu.Lock()
+	sb.state = sandboxdriver.StateRunning
+	sb.mu.Unlock()
+	if d.cfg.SupportPushState && sb.notify != nil {
+		_ = sb.notify.NotifySandboxState(sandboxdriver.SandboxStateNotif{
+			SandboxID:  sb.id,
+			State:      sandboxdriver.StateRunning,
+			ObservedAt: time.Now().UTC(),
+		})
+	}
+	return sandboxdriver.ResumeSandboxResp{SandboxID: sb.id, State: sandboxdriver.StateRunning}, nil
+}
+
+func (d *Driver) buildCleanSandboxEnv(sb *fakeSandbox, extra map[string]string) []string {
+	merged := map[string]string{
+		"PATH":   os.Getenv("PATH"),
+		"HOME":   sb.homeDir,
+		"TMPDIR": sb.tmpDir,
+		"LANG":   "C",
+		"LC_ALL": "C",
+		"TERM":   "xterm-256color",
+	}
+	for k, v := range sb.env {
+		if !sandboxdriver.IsForbiddenSandboxEnvKey(k) && !sandboxdriver.IsForbiddenSandboxEnvValue(v) {
+			merged[k] = v
+		}
+	}
+	cleanExtra, _ := sandboxdriver.SanitizeSandboxEnv(extra)
+	for k, v := range cleanExtra {
+		merged[k] = v
+	}
+	keys := make([]string, 0, len(merged))
+	for k := range merged {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]string, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, k+"="+merged[k])
+	}
+	return out
+}
+
+func (d *Driver) ExecRun(ctx context.Context, req sandboxdriver.ExecRunReq) (sandboxdriver.ExecRunResp, error) {
+	sb, wasDestroyed, err := d.getSandbox(req.SandboxID)
+	if err != nil {
+		return sandboxdriver.ExecRunResp{}, err
+	}
+	if wasDestroyed {
+		return sandboxdriver.ExecRunResp{}, fmt.Errorf("%w: sandbox %q destroyed", sandboxdriver.ErrNotFound, req.SandboxID)
+	}
+	if len(req.Argv) == 0 || strings.TrimSpace(req.Argv[0]) == "" {
+		return sandboxdriver.ExecRunResp{}, &sandboxdriver.RPCError{Code: sandboxdriver.ErrCodeInvalidParams, Message: "argv is required"}
+	}
+
+	execCtx := ctx
+	var cancel context.CancelFunc
+	if req.TimeoutMS > 0 {
+		execCtx, cancel = context.WithTimeout(ctx, time.Duration(req.TimeoutMS)*time.Millisecond)
+		defer cancel()
+	}
+
+	if d.cfg.FaultExecDelayMS > 0 {
+		select {
+		case <-time.After(time.Duration(d.cfg.FaultExecDelayMS) * time.Millisecond):
+		case <-execCtx.Done():
+			return sandboxdriver.ExecRunResp{}, execCtx.Err()
+		}
+	}
+
+	runDir := sb.workDir
+	if strings.TrimSpace(req.Cwd) != "" && strings.TrimSpace(req.Cwd) != "." {
+		resolved, rerr := resolveWithinWorkspace(sb.workDir, req.Cwd, false)
+		if rerr != nil {
+			return sandboxdriver.ExecRunResp{}, rerr
+		}
+		runDir = resolved
+	}
+
+	var stdinBytes []byte
+	if req.StdinB64 != "" {
+		var derr error
+		stdinBytes, derr = base64.StdEncoding.DecodeString(req.StdinB64)
+		if derr != nil {
+			return sandboxdriver.ExecRunResp{}, &sandboxdriver.RPCError{Code: sandboxdriver.ErrCodeInvalidParams, Message: "invalid stdin_b64"}
+		}
+	}
+
+	maxOut := req.MaxOutputBytes
+	if maxOut <= 0 {
+		maxOut = defaultExecMaxOutBytes
+	}
+
+	cmd := exec.Command(req.Argv[0], req.Argv[1:]...)
+	cmd.Dir = runDir
+	cmd.Env = d.buildCleanSandboxEnv(sb, req.Env)
+	setProcGroup(cmd)
+	if len(stdinBytes) > 0 {
+		cmd.Stdin = bytes.NewReader(stdinBytes)
+	}
+	stdoutBuf := newBoundedHeadTailWriter(maxOut)
+	stderrBuf := newBoundedHeadTailWriter(maxOut)
+	cmd.Stdout = stdoutBuf
+	cmd.Stderr = stderrBuf
+
+	started := time.Now()
+	if err := cmd.Start(); err != nil {
+		return sandboxdriver.ExecRunResp{}, fmt.Errorf("exec start %q: %w", req.Argv[0], err)
+	}
+
+	waitCh := make(chan error, 1)
+	go func() {
+		waitCh <- cmd.Wait()
+	}()
+
+	var waitErr error
+	select {
+	case waitErr = <-waitCh:
+	case <-execCtx.Done():
+		killProcGroup(cmd)
+		<-waitCh
+		return sandboxdriver.ExecRunResp{}, execCtx.Err()
+	}
+
+	dur := time.Since(started)
+	exitCode := 0
+	if waitErr != nil {
+		var exitErr *exec.ExitError
+		if errors.As(waitErr, &exitErr) {
+			exitCode = exitErr.ExitCode()
+		} else {
+			return sandboxdriver.ExecRunResp{}, fmt.Errorf("exec wait: %w", waitErr)
+		}
+	}
+
+	outBytes, outTrunc := stdoutBuf.Bytes()
+	errBytes, errTrunc := stderrBuf.Bytes()
+
+	return sandboxdriver.ExecRunResp{
+		ExitCode:   exitCode,
+		StdoutB64:  base64.StdEncoding.EncodeToString(outBytes),
+		StderrB64:  base64.StdEncoding.EncodeToString(errBytes),
+		Truncated:  outTrunc || errTrunc,
+		DurationMS: dur.Milliseconds(),
+	}, nil
+}
+
+// boundedHeadTailWriter bounds captured command output in O(limit) memory while
+// retaining 25% head and 75% tail on overflow.
+type boundedHeadTailWriter struct {
+	limit     int
+	marker    []byte
+	headCap   int
+	tailCap   int
+	raw       []byte
+	truncated bool
+	head      []byte
+	tail      []byte
+	tailPos   int
+	tailFull  bool
+}
+
+func newBoundedHeadTailWriter(limit int) *boundedHeadTailWriter {
+	if limit <= 0 {
+		limit = defaultExecMaxOutBytes
+	}
+	marker := []byte("\n...[truncated]...\n")
+	headCap := 0
+	tailCap := 0
+	if limit > len(marker)+4 {
+		avail := limit - len(marker)
+		headCap = avail / 4
+		tailCap = avail - headCap
+	} else {
+		headCap = limit
+	}
+	return &boundedHeadTailWriter{
+		limit:   limit,
+		marker:  marker,
+		headCap: headCap,
+		tailCap: tailCap,
+	}
+}
+
+func (w *boundedHeadTailWriter) Write(p []byte) (int, error) {
+	n := len(p)
+	if n == 0 {
+		return 0, nil
+	}
+	if !w.truncated {
+		if len(w.raw)+n <= w.limit {
+			w.raw = append(w.raw, p...)
+			return n, nil
+		}
+		// Transition to bounded head + circular tail mode.
+		w.truncated = true
+		combined := make([]byte, 0, len(w.raw)+n)
+		combined = append(combined, w.raw...)
+		combined = append(combined, p...)
+		w.raw = nil
+		if w.headCap > 0 {
+			hc := w.headCap
+			if hc > len(combined) {
+				hc = len(combined)
+			}
+			w.head = append([]byte(nil), combined[:hc]...)
+		}
+		if w.tailCap > 0 {
+			w.tail = make([]byte, w.tailCap)
+			w.writeTail(combined)
+		}
+		return n, nil
+	}
+	if w.tailCap > 0 {
+		w.writeTail(p)
+	}
+	return n, nil
+}
+
+func (w *boundedHeadTailWriter) writeTail(p []byte) {
+	if len(p) >= w.tailCap {
+		copy(w.tail, p[len(p)-w.tailCap:])
+		w.tailPos = 0
+		w.tailFull = true
+		return
+	}
+	first := w.tailCap - w.tailPos
+	if len(p) <= first {
+		copy(w.tail[w.tailPos:], p)
+		w.tailPos += len(p)
+		if w.tailPos == w.tailCap {
+			w.tailPos = 0
+			w.tailFull = true
+		}
+		return
+	}
+	copy(w.tail[w.tailPos:], p[:first])
+	rem := len(p) - first
+	copy(w.tail, p[first:])
+	w.tailPos = rem
+	w.tailFull = true
+}
+
+func (w *boundedHeadTailWriter) Bytes() ([]byte, bool) {
+	if !w.truncated {
+		return w.raw, false
+	}
+	if w.tailCap == 0 {
+		return append([]byte(nil), w.head...), true
+	}
+	out := make([]byte, 0, w.limit)
+	out = append(out, w.head...)
+	out = append(out, w.marker...)
+	if w.tailFull {
+		out = append(out, w.tail[w.tailPos:]...)
+		out = append(out, w.tail[:w.tailPos]...)
+	} else {
+		out = append(out, w.tail[:w.tailPos]...)
+	}
+	return out, true
+}
+
+func (d *Driver) FSRead(_ context.Context, req sandboxdriver.FSReadReq) (sandboxdriver.FSReadResp, error) {
+	sb, wasDestroyed, err := d.getSandbox(req.SandboxID)
+	if err != nil {
+		return sandboxdriver.FSReadResp{}, err
+	}
+	if wasDestroyed {
+		return sandboxdriver.FSReadResp{}, fmt.Errorf("%w: sandbox %q destroyed", sandboxdriver.ErrNotFound, req.SandboxID)
+	}
+	target, err := resolveWithinWorkspace(sb.workDir, req.Path, false)
+	if err != nil {
+		return sandboxdriver.FSReadResp{}, err
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return sandboxdriver.FSReadResp{}, fmt.Errorf("%w: %s", sandboxdriver.ErrNotFound, req.Path)
+		}
+		return sandboxdriver.FSReadResp{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return sandboxdriver.FSReadResp{}, fmt.Errorf("%w: %q is not a regular file", sandboxdriver.ErrPathViolation, req.Path)
+	}
+	totalSize := info.Size()
+	offset := req.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	if offset > totalSize {
+		offset = totalSize
+	}
+	limit := req.Limit
+	if limit <= 0 {
+		limit = defaultReadLimitBytes
+	}
+
+	f, err := os.Open(target)
+	if err != nil {
+		return sandboxdriver.FSReadResp{}, err
+	}
+	defer func() { _ = f.Close() }()
+	finfo, err := f.Stat()
+	if err != nil {
+		return sandboxdriver.FSReadResp{}, err
+	}
+	if !finfo.Mode().IsRegular() {
+		return sandboxdriver.FSReadResp{}, fmt.Errorf("%w: %q is not a regular file", sandboxdriver.ErrPathViolation, req.Path)
+	}
+	totalSize = finfo.Size()
+	if offset > totalSize {
+		offset = totalSize
+	}
+	if offset > 0 {
+		if _, err := f.Seek(offset, io.SeekStart); err != nil {
+			return sandboxdriver.FSReadResp{}, err
+		}
+	}
+	slice, err := io.ReadAll(io.LimitReader(f, limit))
+	if err != nil {
+		return sandboxdriver.FSReadResp{}, err
+	}
+	truncated := offset+int64(len(slice)) < totalSize
+	return sandboxdriver.FSReadResp{
+		DataB64:   base64.StdEncoding.EncodeToString(slice),
+		Size:      totalSize,
+		Truncated: truncated,
+		Mode:      uint32(finfo.Mode().Perm()),
+	}, nil
+}
+
+func (d *Driver) FSWrite(_ context.Context, req sandboxdriver.FSWriteReq) (sandboxdriver.FSWriteResp, error) {
+	sb, wasDestroyed, err := d.getSandbox(req.SandboxID)
+	if err != nil {
+		return sandboxdriver.FSWriteResp{}, err
+	}
+	if wasDestroyed {
+		return sandboxdriver.FSWriteResp{}, fmt.Errorf("%w: sandbox %q destroyed", sandboxdriver.ErrNotFound, req.SandboxID)
+	}
+	data, err := base64.StdEncoding.DecodeString(req.DataB64)
+	if err != nil {
+		return sandboxdriver.FSWriteResp{}, &sandboxdriver.RPCError{Code: sandboxdriver.ErrCodeInvalidParams, Message: "invalid data_b64"}
+	}
+	target, err := resolveWithinWorkspace(sb.workDir, req.Path, true)
+	if err != nil {
+		return sandboxdriver.FSWriteResp{}, err
+	}
+	if req.CreateDirs {
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return sandboxdriver.FSWriteResp{}, err
+		}
+	}
+	perm := fs.FileMode(req.Mode).Perm()
+	if perm == 0 {
+		perm = 0o644
+	}
+	if err := atomicWriteFile(target, data, perm); err != nil {
+		return sandboxdriver.FSWriteResp{}, err
+	}
+	sum := sha256.Sum256(data)
+	return sandboxdriver.FSWriteResp{
+		BytesWritten: int64(len(data)),
+		SHA256:       hex.EncodeToString(sum[:]),
+	}, nil
+}
+
+func (d *Driver) FSEdit(_ context.Context, req sandboxdriver.FSEditReq) (sandboxdriver.FSEditResp, error) {
+	sb, wasDestroyed, err := d.getSandbox(req.SandboxID)
+	if err != nil {
+		return sandboxdriver.FSEditResp{}, err
+	}
+	if wasDestroyed {
+		return sandboxdriver.FSEditResp{}, fmt.Errorf("%w: sandbox %q destroyed", sandboxdriver.ErrNotFound, req.SandboxID)
+	}
+	if len(req.Edits) == 0 {
+		return sandboxdriver.FSEditResp{}, &sandboxdriver.RPCError{Code: sandboxdriver.ErrCodeInvalidParams, Message: "edits list must be non-empty"}
+	}
+	target, err := resolveWithinWorkspace(sb.workDir, req.Path, false)
+	if err != nil {
+		return sandboxdriver.FSEditResp{}, err
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return sandboxdriver.FSEditResp{}, fmt.Errorf("%w: %s", sandboxdriver.ErrNotFound, req.Path)
+		}
+		return sandboxdriver.FSEditResp{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return sandboxdriver.FSEditResp{}, fmt.Errorf("%w: %q is not a regular file", sandboxdriver.ErrPathViolation, req.Path)
+	}
+	if info.Size() > defaultMaxEditBytes {
+		return sandboxdriver.FSEditResp{}, fmt.Errorf("%w: file %q exceeds edit limit %d bytes", sandboxdriver.ErrLimitExceeded, req.Path, defaultMaxEditBytes)
+	}
+	f, err := os.Open(target)
+	if err != nil {
+		return sandboxdriver.FSEditResp{}, err
+	}
+	finfo, serr := f.Stat()
+	if serr != nil {
+		_ = f.Close()
+		return sandboxdriver.FSEditResp{}, serr
+	}
+	if !finfo.Mode().IsRegular() {
+		_ = f.Close()
+		return sandboxdriver.FSEditResp{}, fmt.Errorf("%w: %q is not a regular file", sandboxdriver.ErrPathViolation, req.Path)
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, defaultMaxEditBytes+1))
+	_ = f.Close()
+	if err != nil {
+		return sandboxdriver.FSEditResp{}, err
+	}
+	if int64(len(raw)) > defaultMaxEditBytes {
+		return sandboxdriver.FSEditResp{}, fmt.Errorf("%w: file %q exceeds edit limit %d bytes", sandboxdriver.ErrLimitExceeded, req.Path, defaultMaxEditBytes)
+	}
+	content := string(raw)
+	totalRep := 0
+	for i, op := range req.Edits {
+		if op.OldText == "" {
+			return sandboxdriver.FSEditResp{}, &sandboxdriver.RPCError{
+				Code:    sandboxdriver.ErrCodeInvalidParams,
+				Message: fmt.Sprintf("edit[%d]: old_text must be non-empty", i),
+			}
+		}
+		count := strings.Count(content, op.OldText)
+		if count == 0 {
+			return sandboxdriver.FSEditResp{}, &sandboxdriver.RPCError{
+				Code:    sandboxdriver.ErrCodeInvalidParams,
+				Message: fmt.Sprintf("edit[%d]: old_text not found", i),
+			}
+		}
+		if count > 1 && !op.ReplaceAll {
+			return sandboxdriver.FSEditResp{}, &sandboxdriver.RPCError{
+				Code:    sandboxdriver.ErrCodeInvalidParams,
+				Message: fmt.Sprintf("edit[%d]: ambiguous old_text matched %d times (set replace_all to replace all)", i, count),
+			}
+		}
+		if op.ReplaceAll {
+			content = strings.ReplaceAll(content, op.OldText, op.NewText)
+			totalRep += count
+		} else {
+			content = strings.Replace(content, op.OldText, op.NewText, 1)
+			totalRep++
+		}
+	}
+	updated := []byte(content)
+	if err := atomicWriteFile(target, updated, info.Mode().Perm()); err != nil {
+		return sandboxdriver.FSEditResp{}, err
+	}
+	sum := sha256.Sum256(updated)
+	return sandboxdriver.FSEditResp{
+		Replacements: totalRep,
+		BytesWritten: int64(len(updated)),
+		SHA256:       hex.EncodeToString(sum[:]),
+	}, nil
+}
+
+func (d *Driver) FSUpload(_ context.Context, req sandboxdriver.FSUploadReq) (sandboxdriver.FSUploadResp, error) {
+	sb, wasDestroyed, err := d.getSandbox(req.SandboxID)
+	if err != nil {
+		return sandboxdriver.FSUploadResp{}, err
+	}
+	if wasDestroyed {
+		return sandboxdriver.FSUploadResp{}, fmt.Errorf("%w: sandbox %q destroyed", sandboxdriver.ErrNotFound, req.SandboxID)
+	}
+	target, err := resolveWithinWorkspace(sb.workDir, req.DestPath, true)
+	if err != nil {
+		return sandboxdriver.FSUploadResp{}, err
+	}
+	data, err := base64.StdEncoding.DecodeString(req.DataB64)
+	if err != nil {
+		return sandboxdriver.FSUploadResp{}, &sandboxdriver.RPCError{Code: sandboxdriver.ErrCodeInvalidParams, Message: "invalid data_b64"}
+	}
+	sum := sha256.Sum256(data)
+	digest := hex.EncodeToString(sum[:])
+	if want := strings.ToLower(strings.TrimSpace(req.SHA256)); want != "" && want != digest {
+		return sandboxdriver.FSUploadResp{}, &sandboxdriver.RPCError{
+			Code:    sandboxdriver.ErrCodeInvalidParams,
+			Message: fmt.Sprintf("upload sha256 mismatch: got %s, want %s", digest, want),
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return sandboxdriver.FSUploadResp{}, err
+	}
+	// Re-verify parent resolution after MkdirAll to guard against symlinked parents.
+	if _, err := resolveWithinWorkspace(sb.workDir, req.DestPath, true); err != nil {
+		return sandboxdriver.FSUploadResp{}, err
+	}
+	perm := fs.FileMode(req.Mode).Perm()
+	if perm == 0 {
+		perm = 0o644
+	}
+	if err := atomicWriteFile(target, data, perm); err != nil {
+		return sandboxdriver.FSUploadResp{}, err
+	}
+	rel, _ := filepath.Rel(sb.workDir, target)
+	return sandboxdriver.FSUploadResp{
+		DestPath:     filepath.ToSlash(rel),
+		BytesWritten: int64(len(data)),
+		SHA256:       digest,
+	}, nil
+}
+
+func (d *Driver) FSDownload(ctx context.Context, req sandboxdriver.FSDownloadReq) (sandboxdriver.FSDownloadResp, error) {
+	sb, wasDestroyed, err := d.getSandbox(req.SandboxID)
+	if err != nil {
+		return sandboxdriver.FSDownloadResp{}, err
+	}
+	if wasDestroyed {
+		return sandboxdriver.FSDownloadResp{}, fmt.Errorf("%w: sandbox %q destroyed", sandboxdriver.ErrNotFound, req.SandboxID)
+	}
+	maxBytes := req.MaxBytes
+	if maxBytes <= 0 {
+		maxBytes = defaultDownloadMaxBytes
+	}
+
+	if req.AsGitBundle {
+		ref := strings.TrimSpace(req.BaseRef)
+		if ref == "" {
+			ref = "HEAD"
+		}
+		if err := validateBundleRefArg(ref); err != nil {
+			return sandboxdriver.FSDownloadResp{}, &sandboxdriver.RPCError{
+				Code:    sandboxdriver.ErrCodeInvalidParams,
+				Message: err.Error(),
+			}
+		}
+
+		gitEnv := append(d.buildCleanSandboxEnv(sb, nil),
+			"GIT_CONFIG_NOSYSTEM=1",
+			"GIT_CONFIG_GLOBAL=/dev/null",
+			"GIT_NO_REPLACE_OBJECTS=1",
+			"GIT_GRAFT_FILE=/dev/null",
+			"GIT_TERMINAL_PROMPT=0",
+		)
+		// Validate that ref resolves to a commit without accepting CLI option flags.
+		verifyCmd := exec.CommandContext(ctx, "git",
+			"-c", "core.hooksPath=/dev/null",
+			"-c", "core.fsmonitor=false",
+			"-c", "submodule.recurse=false",
+			"rev-parse", "--verify", "--end-of-options", ref+"^{commit}")
+		verifyCmd.Dir = sb.workDir
+		verifyCmd.Env = gitEnv
+		if out, verr := verifyCmd.CombinedOutput(); verr != nil {
+			return sandboxdriver.FSDownloadResp{}, &sandboxdriver.RPCError{
+				Code:    sandboxdriver.ErrCodeInvalidParams,
+				Message: fmt.Sprintf("invalid base_ref %q: %s", ref, strings.TrimSpace(string(out))),
+			}
+		}
+
+		tmpFile, err := os.CreateTemp(sb.tmpDir, "download-*.bundle")
+		if err != nil {
+			return sandboxdriver.FSDownloadResp{}, err
+		}
+		bundlePath := tmpFile.Name()
+		_ = tmpFile.Close()
+		defer func() { _ = os.Remove(bundlePath) }()
+
+		cmd := exec.CommandContext(ctx, "git",
+			"-c", "core.hooksPath=/dev/null",
+			"-c", "core.fsmonitor=false",
+			"-c", "submodule.recurse=false",
+			"bundle", "create", bundlePath, ref)
+		cmd.Dir = sb.workDir
+		cmd.Env = gitEnv
+		if out, cerr := cmd.CombinedOutput(); cerr != nil {
+			return sandboxdriver.FSDownloadResp{}, fmt.Errorf("git bundle create %q: %w: %s", ref, cerr, strings.TrimSpace(string(out)))
+		}
+		f, err := os.Open(bundlePath)
+		if err != nil {
+			return sandboxdriver.FSDownloadResp{}, err
+		}
+		raw, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+		_ = f.Close()
+		if err != nil {
+			return sandboxdriver.FSDownloadResp{}, err
+		}
+		if int64(len(raw)) > maxBytes {
+			return sandboxdriver.FSDownloadResp{}, fmt.Errorf("%w: git bundle exceeds max_bytes %d",
+				sandboxdriver.ErrLimitExceeded, maxBytes)
+		}
+		sum := sha256.Sum256(raw)
+		return sandboxdriver.FSDownloadResp{
+			DataB64: base64.StdEncoding.EncodeToString(raw),
+			SHA256:  hex.EncodeToString(sum[:]),
+		}, nil
+	}
+
+	ignoreSet := normalizeIgnoreList(req.IgnoreDirs)
+	var entries []sandboxdriver.DownloadEntry
+	var totalBytes int64
+	truncated := false
+
+	remaining := func() int64 {
+		rem := maxBytes - totalBytes
+		if rem < 0 {
+			return 0
+		}
+		return rem
+	}
+
+	appendEntry := func(e sandboxdriver.DownloadEntry, rawLen int64) bool {
+		if totalBytes+rawLen > maxBytes {
+			truncated = true
+			return false
+		}
+		totalBytes += rawLen
+		entries = append(entries, e)
+		return true
+	}
+
+	fullWalk := len(req.Paths) == 0
+	if len(req.Paths) == 1 && (strings.TrimSpace(req.Paths[0]) == "" || strings.TrimSpace(req.Paths[0]) == ".") {
+		fullWalk = true
+	}
+
+	if fullWalk {
+		if err := walkWorkspaceSnapshot(sb.workDir, ignoreSet, remaining, appendEntry); err != nil {
+			return sandboxdriver.FSDownloadResp{}, err
+		}
+		if req.IncludeGitInternals && !truncated {
+			if err := captureRemoteGitInternals(sb.workDir, "", remaining, appendEntry); err != nil {
+				return sandboxdriver.FSDownloadResp{}, err
+			}
+		}
+	} else {
+		seen := make(map[string]bool)
+		for _, p := range req.Paths {
+			target, rerr := resolveWithinWorkspaceAllowSymlinkLeaf(sb.workDir, p)
+			if rerr != nil {
+				return sandboxdriver.FSDownloadResp{}, rerr
+			}
+			relFS, _ := filepath.Rel(sb.workDir, target)
+			rel := filepath.ToSlash(relFS)
+			if seen[rel] {
+				continue
+			}
+			seen[rel] = true
+			info, serr := os.Lstat(target)
+			if serr != nil {
+				if errors.Is(serr, os.ErrNotExist) {
+					return sandboxdriver.FSDownloadResp{}, fmt.Errorf("%w: %s", sandboxdriver.ErrNotFound, p)
+				}
+				return sandboxdriver.FSDownloadResp{}, serr
+			}
+			if info.IsDir() {
+				skipDotGit := path.Join(rel, ".git")
+				if err := walkSubtree(sb.workDir, target, rel, skipDotGit, ignoreSet, remaining, appendEntry); err != nil {
+					return sandboxdriver.FSDownloadResp{}, err
+				}
+				if req.IncludeGitInternals && !truncated {
+					if err := captureRemoteGitInternals(target, rel, remaining, appendEntry); err != nil {
+						return sandboxdriver.FSDownloadResp{}, err
+					}
+				}
+				continue
+			}
+			ent, rawLen, berr := buildDownloadEntry(target, rel, info, remaining())
+			if berr != nil {
+				return sandboxdriver.FSDownloadResp{}, berr
+			}
+			if !appendEntry(ent, rawLen) {
+				break
+			}
+		}
+	}
+
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].Path < entries[j].Path
+	})
+
+	return sandboxdriver.FSDownloadResp{
+		Entries:   entries,
+		SHA256:    digestDownloadEntries(entries),
+		Truncated: truncated,
+	}, nil
+}
+
+func validateBundleRefArg(ref string) error {
+	if ref == "" {
+		return errors.New("base_ref must be non-empty")
+	}
+	if strings.HasPrefix(ref, "-") {
+		return fmt.Errorf("base_ref %q must not start with '-'", ref)
+	}
+	for _, r := range ref {
+		if r <= 0x20 || r == 0x7f {
+			return fmt.Errorf("base_ref %q contains forbidden whitespace or control character", ref)
+		}
+	}
+	return nil
+}
+
+func walkWorkspaceSnapshot(workDir string, ignoreSet map[string]bool, remaining func() int64, emit func(sandboxdriver.DownloadEntry, int64) bool) error {
+	return walkSubtree(workDir, workDir, "", ".git", ignoreSet, remaining, emit)
+}
+
+func walkSubtree(workDir, curDir, relPrefix, skipDotGit string, ignoreSet map[string]bool, remaining func() int64, emit func(sandboxdriver.DownloadEntry, int64) bool) error {
+	des, err := os.ReadDir(curDir)
+	if err != nil {
+		return err
+	}
+	sort.Slice(des, func(i, j int) bool { return des[i].Name() < des[j].Name() })
+	for _, de := range des {
+		name := de.Name()
+		rel := name
+		if relPrefix != "" {
+			rel = relPrefix + "/" + name
+		}
+		// Root `.git` is handled strictly by captureRemoteGitInternals.
+		if rel == skipDotGit {
+			continue
+		}
+		full := filepath.Join(curDir, name)
+		info, lerr := os.Lstat(full)
+		if lerr != nil {
+			return lerr
+		}
+		if info.IsDir() {
+			if shouldIgnore(rel, ignoreSet) && !looksLikeGitVariant(rel) && !strings.ContainsRune(rel, '\\') {
+				continue
+			}
+			beforeCount := 0
+			emitWrap := func(e sandboxdriver.DownloadEntry, rawLen int64) bool {
+				beforeCount++
+				return emit(e, rawLen)
+			}
+			if err := walkSubtree(workDir, full, rel, skipDotGit, ignoreSet, remaining, emitWrap); err != nil {
+				return err
+			}
+			if beforeCount == 0 && (looksLikeGitVariant(rel) || strings.ContainsRune(rel, '\\')) {
+				if !emit(sandboxdriver.DownloadEntry{
+					Path: rel,
+					Kind: "dir",
+					Mode: uint32(info.Mode().Perm()),
+				}, 0) {
+					return nil
+				}
+			}
+			continue
+		}
+		ent, rawLen, berr := buildDownloadEntry(full, rel, info, remaining())
+		if berr != nil {
+			return berr
+		}
+		if !emit(ent, rawLen) {
+			return nil
+		}
+	}
+	return nil
+}
+
+// captureRemoteGitInternals traverses `.git/` strictly through os.OpenRoot handles
+// without following any intermediate or leaf symlinks, preventing compromised
+// sandboxes from reading files outside the workspace via symlinked `.git/` subdirs.
+func captureRemoteGitInternals(workDir, logicalBase string, remaining func() int64, emit func(sandboxdriver.DownloadEntry, int64) bool) error {
+	dotGit := filepath.Join(workDir, ".git")
+	info, err := os.Lstat(dotGit)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	dotGitLogical := ".git"
+	if logicalBase != "" && logicalBase != "." {
+		dotGitLogical = path.Join(logicalBase, ".git")
+	}
+	rootEnt, rawLen, err := buildDownloadEntry(dotGit, dotGitLogical, info, remaining())
+	if err != nil {
+		return err
+	}
+	if !emit(rootEnt, rawLen) {
+		return nil
+	}
+	if !info.IsDir() {
+		return nil
+	}
+
+	dotGitRoot, err := os.OpenRoot(dotGit)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dotGitRoot.Close() }()
+
+	fixedTargets := []string{
+		"HEAD",
+		"packed-refs",
+		"shallow",
+		"config",
+		"config.worktree",
+		"commondir",
+		"gitdir",
+		"objects",
+		"objects/info",
+		"objects/info/alternates",
+		"objects/info/http-alternates",
+		"worktrees",
+	}
+	for _, rel := range fixedTargets {
+		ok, ierr := inspectFixedGitInternal(dotGitRoot, rel, dotGitLogical, remaining, emit)
+		if ierr != nil {
+			return ierr
+		}
+		if !ok {
+			return nil
+		}
+	}
+
+	recursiveSubdirs := []string{"hooks", "info", "refs", "reftable", "modules"}
+	for _, sub := range recursiveSubdirs {
+		subLogical := path.Join(dotGitLogical, sub)
+		fi, lerr := dotGitRoot.Lstat(sub)
+		if lerr != nil {
+			if errors.Is(lerr, os.ErrNotExist) {
+				continue
+			}
+			return lerr
+		}
+		ent, rl, berr := buildDownloadEntryFromRoot(dotGitRoot, sub, subLogical, fi, remaining())
+		if berr != nil {
+			return berr
+		}
+		if !emit(ent, rl) {
+			return nil
+		}
+		if fi.IsDir() {
+			subRoot, oerr := dotGitRoot.OpenRoot(sub)
+			if oerr != nil {
+				return oerr
+			}
+			werr := walkGitInternalSubdirRoot(subRoot, subLogical, remaining, emit)
+			_ = subRoot.Close()
+			if werr != nil {
+				return werr
+			}
+		}
+	}
+	return nil
+}
+
+func inspectFixedGitInternal(
+	root *os.Root,
+	rel string,
+	dotGitLogical string,
+	remaining func() int64,
+	emit func(sandboxdriver.DownloadEntry, int64) bool,
+) (bool, error) {
+	segs := strings.Split(rel, "/")
+	cur := root
+	var opened []*os.Root
+	defer func() {
+		for i := len(opened) - 1; i >= 0; i-- {
+			_ = opened[i].Close()
+		}
+	}()
+
+	for i := 0; i < len(segs)-1; i++ {
+		seg := segs[i]
+		fi, err := cur.Lstat(seg)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return true, nil
+			}
+			return false, err
+		}
+		// Never descend through intermediate symlinks or non-directory entries.
+		if !fi.IsDir() {
+			return true, nil
+		}
+		next, err := cur.OpenRoot(seg)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return true, nil
+			}
+			return false, err
+		}
+		opened = append(opened, next)
+		cur = next
+	}
+
+	leaf := segs[len(segs)-1]
+	fi, err := cur.Lstat(leaf)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return true, nil
+		}
+		return false, err
+	}
+	ent, rl, err := buildDownloadEntryFromRoot(cur, leaf, path.Join(dotGitLogical, rel), fi, remaining())
+	if err != nil {
+		return false, err
+	}
+	return emit(ent, rl), nil
+}
+
+func walkGitInternalSubdirRoot(
+	dirRoot *os.Root,
+	logicalPrefix string,
+	remaining func() int64,
+	emit func(sandboxdriver.DownloadEntry, int64) bool,
+) error {
+	f, err := dirRoot.Open(".")
+	if err != nil {
+		return err
+	}
+	des, rerr := f.ReadDir(-1)
+	_ = f.Close()
+	if rerr != nil {
+		return rerr
+	}
+	sort.Slice(des, func(i, j int) bool { return des[i].Name() < des[j].Name() })
+	for _, de := range des {
+		name := de.Name()
+		logical := path.Join(logicalPrefix, name)
+		fi, lerr := dirRoot.Lstat(name)
+		if lerr != nil {
+			return lerr
+		}
+		ent, rl, berr := buildDownloadEntryFromRoot(dirRoot, name, logical, fi, remaining())
+		if berr != nil {
+			return berr
+		}
+		if !emit(ent, rl) {
+			return nil
+		}
+		if fi.IsDir() {
+			subRoot, oerr := dirRoot.OpenRoot(name)
+			if oerr != nil {
+				return oerr
+			}
+			werr := walkGitInternalSubdirRoot(subRoot, logical, remaining, emit)
+			_ = subRoot.Close()
+			if werr != nil {
+				return werr
+			}
+		}
+	}
+	return nil
+}
+
+func buildDownloadEntryFromRoot(root *os.Root, name, logicalPath string, info fs.FileInfo, maxRead int64) (sandboxdriver.DownloadEntry, int64, error) {
+	ent := sandboxdriver.DownloadEntry{
+		Path: logicalPath,
+		Mode: uint32(info.Mode().Perm()),
+	}
+	switch {
+	case info.Mode()&os.ModeSymlink != 0:
+		tgt, err := root.Readlink(name)
+		if err != nil {
+			return sandboxdriver.DownloadEntry{}, 0, err
+		}
+		ent.Kind = "symlink"
+		ent.SymlinkTarget = tgt
+		return ent, int64(len(tgt)), nil
+	case info.IsDir():
+		ent.Kind = "dir"
+		return ent, 0, nil
+	case info.Mode().IsRegular():
+		if info.Size() > maxRead {
+			return ent, maxRead + 1, nil
+		}
+		f, err := root.Open(name)
+		if err != nil {
+			return sandboxdriver.DownloadEntry{}, 0, err
+		}
+		finfo, serr := f.Stat()
+		if serr != nil {
+			_ = f.Close()
+			return sandboxdriver.DownloadEntry{}, 0, serr
+		}
+		if !finfo.Mode().IsRegular() || !os.SameFile(info, finfo) {
+			_ = f.Close()
+			return sandboxdriver.DownloadEntry{}, 0, fmt.Errorf("file changed during capture: %s", logicalPath)
+		}
+		data, rerr := io.ReadAll(io.LimitReader(f, maxRead+1))
+		_ = f.Close()
+		if rerr != nil {
+			return sandboxdriver.DownloadEntry{}, 0, rerr
+		}
+		if int64(len(data)) > maxRead {
+			return ent, int64(len(data)), nil
+		}
+		sum := sha256.Sum256(data)
+		ent.Kind = "file"
+		ent.DataB64 = base64.StdEncoding.EncodeToString(data)
+		ent.SHA256 = hex.EncodeToString(sum[:])
+		return ent, int64(len(data)), nil
+	default:
+		ent.Kind = "other"
+		return ent, 0, nil
+	}
+}
+
+func buildDownloadEntry(fullPath, logicalPath string, info fs.FileInfo, maxRead int64) (sandboxdriver.DownloadEntry, int64, error) {
+	ent := sandboxdriver.DownloadEntry{
+		Path: logicalPath,
+		Mode: uint32(info.Mode().Perm()),
+	}
+	switch {
+	case info.Mode()&os.ModeSymlink != 0:
+		tgt, err := os.Readlink(fullPath)
+		if err != nil {
+			return sandboxdriver.DownloadEntry{}, 0, err
+		}
+		ent.Kind = "symlink"
+		ent.SymlinkTarget = tgt
+		return ent, int64(len(tgt)), nil
+	case info.IsDir():
+		ent.Kind = "dir"
+		return ent, 0, nil
+	case info.Mode().IsRegular():
+		if info.Size() > maxRead {
+			return ent, maxRead + 1, nil
+		}
+		f, err := os.Open(fullPath)
+		if err != nil {
+			return sandboxdriver.DownloadEntry{}, 0, err
+		}
+		finfo, serr := f.Stat()
+		if serr != nil {
+			_ = f.Close()
+			return sandboxdriver.DownloadEntry{}, 0, serr
+		}
+		if !finfo.Mode().IsRegular() || !os.SameFile(info, finfo) {
+			_ = f.Close()
+			return sandboxdriver.DownloadEntry{}, 0, fmt.Errorf("file changed during capture: %s", logicalPath)
+		}
+		data, rerr := io.ReadAll(io.LimitReader(f, maxRead+1))
+		_ = f.Close()
+		if rerr != nil {
+			return sandboxdriver.DownloadEntry{}, 0, rerr
+		}
+		if int64(len(data)) > maxRead {
+			return ent, int64(len(data)), nil
+		}
+		sum := sha256.Sum256(data)
+		ent.Kind = "file"
+		ent.DataB64 = base64.StdEncoding.EncodeToString(data)
+		ent.SHA256 = hex.EncodeToString(sum[:])
+		return ent, int64(len(data)), nil
+	default:
+		ent.Kind = "other"
+		return ent, 0, nil
+	}
+}
+
+func digestDownloadEntries(entries []sandboxdriver.DownloadEntry) string {
+	h := sha256.New()
+	for _, e := range entries {
+		_, _ = fmt.Fprintf(h, "%s|%s|%04o|%s|%s\n", e.Path, e.Kind, e.Mode, e.SHA256, e.SymlinkTarget)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func (d *Driver) PTYOpen(_ context.Context, req sandboxdriver.PTYOpenReq, notify sandboxdriver.Notifier) (sandboxdriver.PTYOpenResp, error) {
+	sb, wasDestroyed, err := d.getSandbox(req.SandboxID)
+	if err != nil {
+		return sandboxdriver.PTYOpenResp{}, err
+	}
+	if wasDestroyed {
+		return sandboxdriver.PTYOpenResp{}, fmt.Errorf("%w: sandbox %q destroyed", sandboxdriver.ErrNotFound, req.SandboxID)
+	}
+
+	argv := req.Argv
+	if len(argv) == 0 {
+		argv = []string{"/bin/sh"}
+	}
+	runDir := sb.workDir
+	if strings.TrimSpace(req.Cwd) != "" && strings.TrimSpace(req.Cwd) != "." {
+		resolved, rerr := resolveWithinWorkspace(sb.workDir, req.Cwd, false)
+		if rerr != nil {
+			return sandboxdriver.PTYOpenResp{}, rerr
+		}
+		runDir = resolved
+	}
+
+	cols := req.Cols
+	if cols <= 0 {
+		cols = 80
+	}
+	rows := req.Rows
+	if rows <= 0 {
+		rows = 24
+	}
+	envOverlay := make(map[string]string, len(req.Env)+2)
+	for k, v := range req.Env {
+		envOverlay[k] = v
+	}
+	envOverlay["COLUMNS"] = strconv.Itoa(cols)
+	envOverlay["LINES"] = strconv.Itoa(rows)
+
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Dir = runDir
+	cmd.Env = d.buildCleanSandboxEnv(sb, envOverlay)
+	setProcGroup(cmd)
+
+	stdinPipe, err := cmd.StdinPipe()
+	if err != nil {
+		return sandboxdriver.PTYOpenResp{}, err
+	}
+	stdoutR, stdoutW, err := os.Pipe()
+	if err != nil {
+		_ = stdinPipe.Close()
+		return sandboxdriver.PTYOpenResp{}, err
+	}
+	cmd.Stdout = stdoutW
+	cmd.Stderr = stdoutW
+
+	if err := cmd.Start(); err != nil {
+		_ = stdinPipe.Close()
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+		return sandboxdriver.PTYOpenResp{}, fmt.Errorf("pty start %q: %w", argv[0], err)
+	}
+	_ = stdoutW.Close()
+
+	ptyID := "pty_" + randomHex(8)
+	p := &fakePTY{
+		id:        ptyID,
+		sandboxID: sb.id,
+		cmd:       cmd,
+		stdin:     stdinPipe,
+		cols:      cols,
+		rows:      rows,
+		done:      make(chan struct{}),
+	}
+
+	sb.mu.Lock()
+	sb.ptys[ptyID] = p
+	sb.mu.Unlock()
+
+	go func() {
+		defer close(p.done)
+		defer func() { _ = stdoutR.Close() }()
+		buf := make([]byte, 4096)
+		for {
+			n, rerr := stdoutR.Read(buf)
+			if n > 0 && notify != nil {
+				_ = notify.NotifyPTYOutput(sandboxdriver.PTYOutputNotif{
+					SandboxID: sb.id,
+					PTYID:     ptyID,
+					DataB64:   base64.StdEncoding.EncodeToString(buf[:n]),
+				})
+			}
+			if rerr != nil {
+				break
+			}
+		}
+		waitErr := cmd.Wait()
+		exitCode := 0
+		errMsg := ""
+		if waitErr != nil {
+			var exitErr *exec.ExitError
+			if errors.As(waitErr, &exitErr) {
+				exitCode = exitErr.ExitCode()
+			} else {
+				exitCode = 1
+				errMsg = waitErr.Error()
+			}
+		}
+		if notify != nil {
+			_ = notify.NotifyPTYExit(sandboxdriver.PTYExitNotif{
+				SandboxID: sb.id,
+				PTYID:     ptyID,
+				ExitCode:  exitCode,
+				Error:     errMsg,
+			})
+		}
+		sb.mu.Lock()
+		delete(sb.ptys, ptyID)
+		sb.mu.Unlock()
+	}()
+
+	return sandboxdriver.PTYOpenResp{PTYID: ptyID}, nil
+}
+
+func (d *Driver) PTYWrite(_ context.Context, req sandboxdriver.PTYWriteReq) (sandboxdriver.PTYWriteResp, error) {
+	p, err := d.getPTY(req.SandboxID, req.PTYID)
+	if err != nil {
+		return sandboxdriver.PTYWriteResp{}, err
+	}
+	data, derr := base64.StdEncoding.DecodeString(req.DataB64)
+	if derr != nil {
+		return sandboxdriver.PTYWriteResp{}, &sandboxdriver.RPCError{Code: sandboxdriver.ErrCodeInvalidParams, Message: "invalid data_b64"}
+	}
+	n, werr := p.stdin.Write(data)
+	if werr != nil {
+		return sandboxdriver.PTYWriteResp{}, werr
+	}
+	return sandboxdriver.PTYWriteResp{BytesWritten: n}, nil
+}
+
+func (d *Driver) PTYResize(_ context.Context, req sandboxdriver.PTYResizeReq) (sandboxdriver.PTYResizeResp, error) {
+	p, err := d.getPTY(req.SandboxID, req.PTYID)
+	if err != nil {
+		return sandboxdriver.PTYResizeResp{}, err
+	}
+	if req.Cols <= 0 || req.Rows <= 0 {
+		return sandboxdriver.PTYResizeResp{}, &sandboxdriver.RPCError{Code: sandboxdriver.ErrCodeInvalidParams, Message: "cols and rows must be positive"}
+	}
+	p.mu.Lock()
+	p.cols = req.Cols
+	p.rows = req.Rows
+	p.mu.Unlock()
+	return sandboxdriver.PTYResizeResp{}, nil
+}
+
+func (d *Driver) PTYClose(_ context.Context, req sandboxdriver.PTYCloseReq) (sandboxdriver.PTYCloseResp, error) {
+	sb, wasDestroyed, err := d.getSandbox(req.SandboxID)
+	if err != nil || wasDestroyed {
+		return sandboxdriver.PTYCloseResp{}, nil
+	}
+	sb.mu.Lock()
+	p, ok := sb.ptys[req.PTYID]
+	delete(sb.ptys, req.PTYID)
+	sb.mu.Unlock()
+	if ok {
+		closeFakePTY(p)
+	}
+	return sandboxdriver.PTYCloseResp{}, nil
+}
+
+func (d *Driver) getPTY(sandboxID, ptyID string) (*fakePTY, error) {
+	sb, wasDestroyed, err := d.getSandbox(sandboxID)
+	if err != nil {
+		return nil, err
+	}
+	if wasDestroyed {
+		return nil, fmt.Errorf("%w: sandbox %q destroyed", sandboxdriver.ErrNotFound, sandboxID)
+	}
+	sb.mu.Lock()
+	p, ok := sb.ptys[ptyID]
+	sb.mu.Unlock()
+	if !ok {
+		return nil, fmt.Errorf("%w: pty %q", sandboxdriver.ErrNotFound, ptyID)
+	}
+	return p, nil
+}
+
+func closeFakePTY(p *fakePTY) {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
+	p.closed = true
+	p.mu.Unlock()
+
+	_ = p.stdin.Close()
+	select {
+	case <-p.done:
+	case <-time.After(250 * time.Millisecond):
+		killProcGroup(p.cmd)
+		<-p.done
+	}
+}
+
+func (d *Driver) Keepalive(_ context.Context, req sandboxdriver.KeepaliveReq) (sandboxdriver.KeepaliveResp, error) {
+	return sandboxdriver.KeepaliveResp{
+		Seq:        req.Seq,
+		ReceivedAt: time.Now().UTC(),
+	}, nil
+}
+
+func (d *Driver) Close() error {
+	d.closeOnce.Do(func() {
+		d.mu.Lock()
+		d.closed = true
+		sbs := make([]*fakeSandbox, 0, len(d.sandboxes))
+		for _, sb := range d.sandboxes {
+			sbs = append(sbs, sb)
+		}
+		d.sandboxes = make(map[string]*fakeSandbox)
+		d.mu.Unlock()
+
+		for _, sb := range sbs {
+			d.cleanupSandbox(sb)
+		}
+		if d.ownedRootDir && d.rootDir != "" {
+			_ = os.RemoveAll(d.rootDir)
+		}
+	})
+	return nil
+}
+
+// --- Path validation and filesystem helpers ---
+
+func resolveWithinWorkspace(workDir, rawPath string, allowMissingLeaf bool) (string, error) {
+	if rawPath == "" || strings.ContainsRune(rawPath, 0) || strings.ContainsRune(rawPath, '\\') {
+		return "", fmt.Errorf("%w: invalid path %q", sandboxdriver.ErrPathViolation, rawPath)
+	}
+	if filepath.IsAbs(rawPath) || strings.HasPrefix(rawPath, "/") {
+		return "", fmt.Errorf("%w: absolute path %q not allowed", sandboxdriver.ErrPathViolation, rawPath)
+	}
+	cleaned := path.Clean(rawPath)
+	if cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
+		return "", fmt.Errorf("%w: path %q escapes workspace", sandboxdriver.ErrPathViolation, rawPath)
+	}
+	candidate := filepath.Join(workDir, filepath.FromSlash(cleaned))
+	if !withinDir(candidate, workDir) {
+		return "", fmt.Errorf("%w: path %q escapes workspace", sandboxdriver.ErrPathViolation, rawPath)
+	}
+
+	// Refuse symlink traversal outside workspace (check target if exists, or deepest existing ancestor).
+	if allowMissingLeaf {
+		if info, err := os.Lstat(candidate); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("%w: refusing write through symlink %q", sandboxdriver.ErrPathViolation, rawPath)
+		}
+		ancestor := resolveDeepestExisting(filepath.Dir(candidate))
+		if ancestor != "" && !withinDir(ancestor, workDir) {
+			return "", fmt.Errorf("%w: parent of %q escapes workspace via symlink", sandboxdriver.ErrPathViolation, rawPath)
+		}
+		return candidate, nil
+	}
+
+	if resolved, err := filepath.EvalSymlinks(candidate); err == nil {
+		if !withinDir(resolved, workDir) {
+			return "", fmt.Errorf("%w: symlink %q escapes workspace", sandboxdriver.ErrPathViolation, rawPath)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	} else {
+		ancestor := resolveDeepestExisting(filepath.Dir(candidate))
+		if ancestor != "" && !withinDir(ancestor, workDir) {
+			return "", fmt.Errorf("%w: parent of %q escapes workspace via symlink", sandboxdriver.ErrPathViolation, rawPath)
+		}
+	}
+	return candidate, nil
+}
+
+func resolveWithinWorkspaceAllowSymlinkLeaf(workDir, rawPath string) (string, error) {
+	if rawPath == "" || strings.ContainsRune(rawPath, 0) || strings.ContainsRune(rawPath, '\\') {
+		return "", fmt.Errorf("%w: invalid path %q", sandboxdriver.ErrPathViolation, rawPath)
+	}
+	if filepath.IsAbs(rawPath) || strings.HasPrefix(rawPath, "/") {
+		return "", fmt.Errorf("%w: absolute path %q not allowed", sandboxdriver.ErrPathViolation, rawPath)
+	}
+	cleaned := path.Clean(rawPath)
+	if cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
+		return "", fmt.Errorf("%w: path %q escapes workspace", sandboxdriver.ErrPathViolation, rawPath)
+	}
+	candidate := filepath.Join(workDir, filepath.FromSlash(cleaned))
+	if !withinDir(candidate, workDir) {
+		return "", fmt.Errorf("%w: path %q escapes workspace", sandboxdriver.ErrPathViolation, rawPath)
+	}
+	parent := resolveDeepestExisting(filepath.Dir(candidate))
+	if parent != "" && !withinDir(parent, workDir) {
+		return "", fmt.Errorf("%w: parent of %q escapes workspace via symlink", sandboxdriver.ErrPathViolation, rawPath)
+	}
+	return candidate, nil
+}
+
+func resolveDeepestExisting(p string) string {
+	cur := filepath.Clean(p)
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			return filepath.Clean(resolved)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return ""
+		}
+		cur = parent
+	}
+}
+
+func withinDir(candidate, dir string) bool {
+	rel, err := filepath.Rel(filepath.Clean(dir), filepath.Clean(candidate))
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+func atomicWriteFile(target string, data []byte, perm fs.FileMode) error {
+	dir := filepath.Dir(target)
+	tmp, err := os.CreateTemp(dir, ".tawl-tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, target); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
+}
+
+func normalizeIgnoreList(raw []string) map[string]bool {
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make(map[string]bool, len(raw))
+	for _, r := range raw {
+		p := strings.TrimSpace(r)
+		if p == "" {
+			continue
+		}
+		p = path.Clean(strings.ReplaceAll(p, "\\", "/"))
+		p = strings.TrimPrefix(p, "./")
+		p = strings.TrimSuffix(p, "/")
+		if p == "" || p == "." || p == ".." || strings.HasPrefix(p, "../") || strings.HasPrefix(p, "/") {
+			continue
+		}
+		if looksLikeGitVariant(p) {
+			continue
+		}
+		out[p] = true
+	}
+	return out
+}
+
+func shouldIgnore(rel string, ignoreSet map[string]bool) bool {
+	for ig := range ignoreSet {
+		if rel == ig || strings.HasPrefix(rel, ig+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func looksLikeGitVariant(rel string) bool {
+	for _, seg := range strings.Split(rel, "/") {
+		var b strings.Builder
+		b.Grow(len(seg))
+		for _, r := range seg {
+			if isHFSIgnorableRune(r) {
+				continue
+			}
+			b.WriteRune(r)
+		}
+		s := b.String()
+		if idx := strings.IndexByte(s, ':'); idx >= 0 {
+			s = s[:idx]
+		}
+		s = strings.ToLower(strings.TrimRight(s, ". "))
+		if s == ".git" {
+			return true
+		}
+		if strings.HasPrefix(s, "git~") && len(s) > len("git~") {
+			allDigits := true
+			for i := len("git~"); i < len(s); i++ {
+				if s[i] < '0' || s[i] > '9' {
+					allDigits = false
+					break
+				}
+			}
+			if allDigits {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isHFSIgnorableRune(r rune) bool {
+	switch {
+	case r == 0x00ad, r == 0x034f, r == 0x115f, r == 0x1160,
+		r == 0x17b4, r == 0x17b5,
+		r >= 0x180b && r <= 0x180e,
+		r >= 0x200b && r <= 0x200f,
+		r >= 0x202a && r <= 0x202e,
+		r >= 0x2060 && r <= 0x2064,
+		r >= 0x206a && r <= 0x206f,
+		r == 0x3164, r == 0xfeff, r == 0xffa0:
+		return true
+	default:
+		return false
+	}
+}
+
+func randomHex(nBytes int) string {
+	b := make([]byte, nBytes)
+	if _, err := rand.Read(b); err != nil {
+		return strconv.FormatInt(time.Now().UnixNano(), 16)
+	}
+	return hex.EncodeToString(b)
+}

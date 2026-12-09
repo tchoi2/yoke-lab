@@ -1,0 +1,543 @@
+package executor
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/tchoi2/tawl/internal/tools"
+	"github.com/tchoi2/tawl/pkg/sandboxdriver"
+)
+
+const (
+	defaultWireExecCapBytes = 4 * 1024 * 1024
+	maxPTYStreamBufBytes    = 4 * 1024 * 1024
+)
+
+// RemoteExecutorOption configures a RemoteExecutor.
+type RemoteExecutorOption func(*RemoteExecutor)
+
+// WithDefaultOutputCapBytes overrides the default 32 KiB 25% head / 75% tail cap on Exec.
+func WithDefaultOutputCapBytes(n int) RemoteExecutorOption {
+	return func(r *RemoteExecutor) {
+		if n > 0 {
+			r.defaultOutputCap = n
+		}
+	}
+}
+
+// RemoteExecutor implements Contract C2 (WorkspaceExecutor) over an out-of-process
+// pkg/sandboxdriver.Client. Keepalives (60–120s in production) are maintained by the
+// underlying client, and every operation fails closed with ErrDriverLost if the driver
+// subprocess exits unexpectedly.
+type RemoteExecutor struct {
+	client           *sandboxdriver.Client
+	sandboxID        string
+	defaultOutputCap int
+}
+
+var _ WorkspaceExecutor = (*RemoteExecutor)(nil)
+
+// NewRemoteExecutor binds a RemoteExecutor to an active sandboxdriver.Client and sandboxID.
+func NewRemoteExecutor(client *sandboxdriver.Client, sandboxID string, opts ...RemoteExecutorOption) (*RemoteExecutor, error) {
+	if client == nil {
+		return nil, errors.New("remote executor requires non-nil sandboxdriver.Client")
+	}
+	sandboxID = strings.TrimSpace(sandboxID)
+	if sandboxID == "" {
+		return nil, errors.New("remote executor requires non-empty sandboxID")
+	}
+	if !client.Alive() {
+		if err := client.Err(); err != nil {
+			return nil, err
+		}
+		return nil, ErrDriverLost
+	}
+	r := &RemoteExecutor{
+		client:           client,
+		sandboxID:        sandboxID,
+		defaultOutputCap: DefaultOutputCapBytes,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(r)
+		}
+	}
+	return r, nil
+}
+
+// SandboxID returns the remote sandbox identifier bound to this executor.
+func (r *RemoteExecutor) SandboxID() string {
+	return r.sandboxID
+}
+
+func (r *RemoteExecutor) checkAlive() error {
+	if r == nil || r.client == nil {
+		return ErrDriverLost
+	}
+	if !r.client.Alive() {
+		if err := r.client.Err(); err != nil {
+			return err
+		}
+		return ErrDriverLost
+	}
+	return nil
+}
+
+func (r *RemoteExecutor) Read(ctx context.Context, req ReadReq) (ReadResp, error) {
+	if err := r.checkAlive(); err != nil {
+		return ReadResp{}, err
+	}
+	resp, err := r.client.FSRead(ctx, sandboxdriver.FSReadReq{
+		SandboxID: r.sandboxID,
+		Path:      req.Path,
+		Offset:    req.Offset,
+		Limit:     req.Limit,
+	})
+	if err != nil {
+		return ReadResp{}, err
+	}
+	data, err := base64.StdEncoding.DecodeString(resp.DataB64)
+	if err != nil {
+		return ReadResp{}, fmt.Errorf("decode fs.read payload: %w", err)
+	}
+	if req.Limit > 0 && int64(len(data)) > req.Limit {
+		return ReadResp{}, fmt.Errorf("%w: remote fs.read returned %d bytes exceeding requested limit %d",
+			sandboxdriver.ErrLimitExceeded, len(data), req.Limit)
+	}
+	return ReadResp{
+		Data:      data,
+		Size:      resp.Size,
+		Truncated: resp.Truncated,
+		Mode:      resp.Mode,
+	}, nil
+}
+
+func (r *RemoteExecutor) Write(ctx context.Context, req WriteReq) (WriteResp, error) {
+	if err := r.checkAlive(); err != nil {
+		return WriteResp{}, err
+	}
+	resp, err := r.client.FSWrite(ctx, sandboxdriver.FSWriteReq{
+		SandboxID:  r.sandboxID,
+		Path:       req.Path,
+		DataB64:    base64.StdEncoding.EncodeToString(req.Data),
+		Mode:       req.Mode,
+		CreateDirs: req.CreateDirs,
+	})
+	if err != nil {
+		return WriteResp{}, err
+	}
+	return WriteResp{
+		BytesWritten: resp.BytesWritten,
+		SHA256:       resp.SHA256,
+	}, nil
+}
+
+func (r *RemoteExecutor) Edit(ctx context.Context, req EditReq) (EditResp, error) {
+	if err := r.checkAlive(); err != nil {
+		return EditResp{}, err
+	}
+	ops := make([]sandboxdriver.FSEditOp, len(req.Edits))
+	for i, e := range req.Edits {
+		ops[i] = sandboxdriver.FSEditOp{
+			OldText:    e.OldText,
+			NewText:    e.NewText,
+			ReplaceAll: e.ReplaceAll,
+		}
+	}
+	resp, err := r.client.FSEdit(ctx, sandboxdriver.FSEditReq{
+		SandboxID: r.sandboxID,
+		Path:      req.Path,
+		Edits:     ops,
+	})
+	if err != nil {
+		return EditResp{}, err
+	}
+	return EditResp{
+		Replacements: resp.Replacements,
+		BytesWritten: resp.BytesWritten,
+		SHA256:       resp.SHA256,
+	}, nil
+}
+
+func (r *RemoteExecutor) Exec(ctx context.Context, req ExecReq) (ExecResp, error) {
+	if err := r.checkAlive(); err != nil {
+		return ExecResp{}, err
+	}
+	if len(req.Argv) == 0 || strings.TrimSpace(req.Argv[0]) == "" {
+		return ExecResp{}, errors.New("exec requires non-empty argv")
+	}
+	if req.SpillID != "" && !tools.IsValidSpillID(req.SpillID) {
+		return ExecResp{}, fmt.Errorf("%w: invalid spill_id %q", ErrPathViolation, req.SpillID)
+	}
+
+	capBytes := req.MaxOutputBytes
+	if capBytes <= 0 {
+		capBytes = r.defaultOutputCap
+	}
+	// Allow enough wire bytes for Zone 1's canonical 25% head / 75% tail formatter
+	// (and optional spill file) while still bounding driver memory and frame sizes.
+	wireMax := capBytes * 4
+	if wireMax < 256*1024 {
+		wireMax = 256 * 1024
+	}
+	if wireMax > defaultWireExecCapBytes {
+		wireMax = defaultWireExecCapBytes
+	}
+
+	var stdinB64 string
+	if len(req.Stdin) > 0 {
+		stdinB64 = base64.StdEncoding.EncodeToString(req.Stdin)
+	}
+
+	resp, err := r.client.ExecRun(ctx, sandboxdriver.ExecRunReq{
+		SandboxID:      r.sandboxID,
+		Argv:           req.Argv,
+		Cwd:            req.Cwd,
+		Env:            req.Env,
+		TimeoutMS:      req.Timeout.Milliseconds(),
+		StdinB64:       stdinB64,
+		MaxOutputBytes: wireMax,
+	})
+	if err != nil {
+		return ExecResp{}, err
+	}
+
+	rawOut, err := base64.StdEncoding.DecodeString(resp.StdoutB64)
+	if err != nil {
+		return ExecResp{}, fmt.Errorf("decode exec.run stdout: %w", err)
+	}
+	rawErr, err := base64.StdEncoding.DecodeString(resp.StderrB64)
+	if err != nil {
+		return ExecResp{}, fmt.Errorf("decode exec.run stderr: %w", err)
+	}
+
+	boundedOut := tools.BoundOutputWithLimit(string(rawOut), req.SpillID, capBytes)
+	boundedErr := tools.BoundOutputWithLimit(string(rawErr), "", capBytes)
+
+	return ExecResp{
+		ExitCode:  resp.ExitCode,
+		Stdout:    boundedOut.Text,
+		Stderr:    boundedErr.Text,
+		Truncated: resp.Truncated || boundedOut.IsTruncated || boundedErr.IsTruncated,
+		SpillPath: boundedOut.SpillPath,
+		Duration:  time.Duration(resp.DurationMS) * time.Millisecond,
+	}, nil
+}
+
+func (r *RemoteExecutor) Upload(ctx context.Context, req UploadReq) (UploadResp, error) {
+	if err := r.checkAlive(); err != nil {
+		return UploadResp{}, err
+	}
+	sum := sha256.Sum256(req.Data)
+	digest := hex.EncodeToString(sum[:])
+	if want := strings.ToLower(strings.TrimSpace(req.SHA256)); want != "" && want != digest {
+		return UploadResp{}, fmt.Errorf("upload payload sha256 mismatch: computed %s, caller passed %s", digest, want)
+	}
+
+	resp, err := r.client.FSUpload(ctx, sandboxdriver.FSUploadReq{
+		SandboxID: r.sandboxID,
+		DestPath:  req.DestPath,
+		DataB64:   base64.StdEncoding.EncodeToString(req.Data),
+		Mode:      req.Mode,
+		SHA256:    digest,
+		IsBundle:  req.IsBundle,
+	})
+	if err != nil {
+		return UploadResp{}, err
+	}
+	if strings.TrimSpace(resp.SHA256) == "" || !strings.EqualFold(resp.SHA256, digest) {
+		return UploadResp{}, fmt.Errorf("remote upload digest mismatch: driver returned %q, expected %s", resp.SHA256, digest)
+	}
+	return UploadResp{
+		DestPath:     resp.DestPath,
+		BytesWritten: resp.BytesWritten,
+		SHA256:       digest,
+	}, nil
+}
+
+func (r *RemoteExecutor) Download(ctx context.Context, req DownloadReq) (DownloadResp, error) {
+	if err := r.checkAlive(); err != nil {
+		return DownloadResp{}, err
+	}
+	resp, err := r.client.FSDownload(ctx, sandboxdriver.FSDownloadReq{
+		SandboxID:           r.sandboxID,
+		Paths:               req.Paths,
+		AsGitBundle:         req.AsGitBundle,
+		BaseRef:             req.BaseRef,
+		IncludeGitInternals: req.IncludeGitInternals,
+		IgnoreDirs:          req.IgnoreDirs,
+		MaxBytes:            req.MaxBytes,
+	})
+	if err != nil {
+		return DownloadResp{}, err
+	}
+
+	out := DownloadResp{
+		SHA256:    resp.SHA256,
+		Truncated: resp.Truncated,
+	}
+	var totalDecodedBytes int64
+	if resp.DataB64 != "" {
+		raw, derr := base64.StdEncoding.DecodeString(resp.DataB64)
+		if derr != nil {
+			return DownloadResp{}, fmt.Errorf("decode fs.download data: %w", derr)
+		}
+		totalDecodedBytes += int64(len(raw))
+		if req.MaxBytes > 0 && totalDecodedBytes > req.MaxBytes {
+			return DownloadResp{}, fmt.Errorf("%w: remote fs.download bundle (%d bytes) exceeds max_bytes %d",
+				sandboxdriver.ErrLimitExceeded, totalDecodedBytes, req.MaxBytes)
+		}
+		if resp.SHA256 != "" {
+			sum := sha256.Sum256(raw)
+			if got := hex.EncodeToString(sum[:]); !strings.EqualFold(got, resp.SHA256) {
+				return DownloadResp{}, fmt.Errorf("download bundle sha256 mismatch: got %s, driver reported %s", got, resp.SHA256)
+			}
+		}
+		out.Data = raw
+	}
+
+	if len(resp.Entries) > 0 {
+		out.Entries = make([]DownloadEntry, len(resp.Entries))
+		for i, e := range resp.Entries {
+			de := DownloadEntry{
+				Path:          e.Path,
+				Kind:          e.Kind,
+				Mode:          e.Mode,
+				SymlinkTarget: e.SymlinkTarget,
+				SHA256:        e.SHA256,
+			}
+			var raw []byte
+			if e.DataB64 != "" {
+				var derr error
+				raw, derr = base64.StdEncoding.DecodeString(e.DataB64)
+				if derr != nil {
+					return DownloadResp{}, fmt.Errorf("decode fs.download entry %q: %w", e.Path, derr)
+				}
+				de.Data = raw
+			}
+			totalDecodedBytes += int64(len(raw)) + int64(len(e.SymlinkTarget))
+			if req.MaxBytes > 0 && totalDecodedBytes > req.MaxBytes {
+				return DownloadResp{}, fmt.Errorf("%w: remote fs.download payload (%d bytes) exceeds max_bytes %d",
+					sandboxdriver.ErrLimitExceeded, totalDecodedBytes, req.MaxBytes)
+			}
+			// Always verify claimed SHA-256 on regular files, including empty files (DataB64 == "").
+			if e.SHA256 != "" && (e.Kind == "file" || e.DataB64 != "") {
+				sum := sha256.Sum256(raw)
+				if got := hex.EncodeToString(sum[:]); !strings.EqualFold(got, e.SHA256) {
+					return DownloadResp{}, fmt.Errorf("download entry %q sha256 mismatch: got %s, driver reported %s", e.Path, got, e.SHA256)
+				}
+			}
+			out.Entries[i] = de
+		}
+	}
+	return out, nil
+}
+
+func (r *RemoteExecutor) PTYAttach(ctx context.Context, req PTYAttachReq) (PTYStream, error) {
+	if err := r.checkAlive(); err != nil {
+		return nil, err
+	}
+	resp, err := r.client.PTYOpen(ctx, sandboxdriver.PTYOpenReq{
+		SandboxID: r.sandboxID,
+		Argv:      req.Argv,
+		Cwd:       req.Cwd,
+		Env:       req.Env,
+		Cols:      req.Cols,
+		Rows:      req.Rows,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(resp.PTYID) == "" {
+		return nil, errors.New("pty.open returned empty pty_id")
+	}
+
+	st := &remotePTYStream{
+		client:    r.client,
+		sandboxID: r.sandboxID,
+		ptyID:     resp.PTYID,
+		exitCh:    make(chan struct{}),
+	}
+	st.cond = sync.NewCond(&st.mu)
+
+	st.unsub = r.client.SubscribePTY(
+		resp.PTYID,
+		func(n sandboxdriver.PTYOutputNotif) {
+			raw, derr := base64.StdEncoding.DecodeString(n.DataB64)
+			if derr != nil || len(raw) == 0 {
+				return
+			}
+			st.mu.Lock()
+			if !st.closed {
+				if avail := maxPTYStreamBufBytes - st.buf.Len(); avail > 0 {
+					if len(raw) > avail {
+						st.buf.Write(raw[:avail])
+					} else {
+						st.buf.Write(raw)
+					}
+				}
+				st.cond.Broadcast()
+			}
+			st.mu.Unlock()
+		},
+		func(n sandboxdriver.PTYExitNotif) {
+			st.mu.Lock()
+			if !st.exited {
+				st.exited = true
+				st.exitCode = n.ExitCode
+				if n.Error != "" {
+					st.exitErr = errors.New(n.Error)
+				}
+				close(st.exitCh)
+				st.cond.Broadcast()
+			}
+			st.mu.Unlock()
+		},
+		func(lerr error) {
+			st.mu.Lock()
+			if st.lostErr == nil {
+				st.lostErr = lerr
+			}
+			if !st.exited {
+				st.exited = true
+				st.exitErr = lerr
+				close(st.exitCh)
+			}
+			st.cond.Broadcast()
+			st.mu.Unlock()
+		},
+	)
+
+	return st, nil
+}
+
+type remotePTYStream struct {
+	client    *sandboxdriver.Client
+	sandboxID string
+	ptyID     string
+	unsub     func()
+
+	mu        sync.Mutex
+	cond      *sync.Cond
+	buf       bytes.Buffer
+	exited    bool
+	exitCode  int
+	exitErr   error
+	lostErr   error
+	closed    bool
+	exitCh    chan struct{}
+	closeOnce sync.Once
+}
+
+func (s *remotePTYStream) ID() string { return s.ptyID }
+
+func (s *remotePTYStream) Read(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for s.buf.Len() == 0 {
+		if s.lostErr != nil {
+			return 0, s.lostErr
+		}
+		if s.exited || s.closed {
+			return 0, io.EOF
+		}
+		s.cond.Wait()
+	}
+	return s.buf.Read(p)
+}
+
+func (s *remotePTYStream) Write(p []byte) (int, error) {
+	if !s.client.Alive() {
+		if err := s.client.Err(); err != nil {
+			return 0, err
+		}
+		return 0, ErrDriverLost
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return 0, io.ErrClosedPipe
+	}
+	if s.lostErr != nil {
+		err := s.lostErr
+		s.mu.Unlock()
+		return 0, err
+	}
+	s.mu.Unlock()
+
+	resp, err := s.client.PTYWrite(context.Background(), sandboxdriver.PTYWriteReq{
+		SandboxID: s.sandboxID,
+		PTYID:     s.ptyID,
+		DataB64:   base64.StdEncoding.EncodeToString(p),
+	})
+	if err != nil {
+		return 0, err
+	}
+	return resp.BytesWritten, nil
+}
+
+func (s *remotePTYStream) Resize(ctx context.Context, cols, rows int) error {
+	if !s.client.Alive() {
+		if err := s.client.Err(); err != nil {
+			return err
+		}
+		return ErrDriverLost
+	}
+	_, err := s.client.PTYResize(ctx, sandboxdriver.PTYResizeReq{
+		SandboxID: s.sandboxID,
+		PTYID:     s.ptyID,
+		Cols:      cols,
+		Rows:      rows,
+	})
+	return err
+}
+
+func (s *remotePTYStream) Wait(ctx context.Context) (int, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case <-s.exitCh:
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.exitCode, s.exitErr
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
+}
+
+func (s *remotePTYStream) Close() error {
+	var retErr error
+	s.closeOnce.Do(func() {
+		s.mu.Lock()
+		s.closed = true
+		if !s.exited {
+			s.exited = true
+			close(s.exitCh)
+		}
+		s.cond.Broadcast()
+		s.mu.Unlock()
+
+		if s.unsub != nil {
+			s.unsub()
+		}
+		if s.client.Alive() {
+			closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_, retErr = s.client.PTYClose(closeCtx, sandboxdriver.PTYCloseReq{
+				SandboxID: s.sandboxID,
+				PTYID:     s.ptyID,
+			})
+		}
+	})
+	return retErr
+}

@@ -10,7 +10,25 @@ import (
 const (
 	MaxOutputBytes = 32 * 1024 // 32 KB hard cap
 	MaxOutputLines = 2048      // 2,048 lines hard cap
+	maxSpillIDLen  = 128
 )
+
+// IsValidSpillID reports whether spillID is a safe single-segment filename token
+// ([A-Za-z0-9._-]+, no path separators, no NUL bytes, no ".." segments).
+func IsValidSpillID(spillID string) bool {
+	if spillID == "" || len(spillID) > maxSpillIDLen || spillID == "." || strings.Contains(spillID, "..") {
+		return false
+	}
+	for i := 0; i < len(spillID); i++ {
+		c := spillID[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if !isAlpha && !isDigit && c != '.' && c != '_' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
 
 // BoundedResult holds the capped output string plus truncation metadata.
 type BoundedResult struct {
@@ -47,10 +65,13 @@ func BoundOutputWithLimit(raw string, spillID string, maxBytes int) BoundedResul
 	}
 
 	var spillPath string
-	if spillID != "" {
-		p := filepath.Join(os.TempDir(), fmt.Sprintf("tawl-bash-%s.log", spillID))
-		if err := os.WriteFile(p, []byte(raw), 0o600); err == nil {
-			spillPath = p
+	if IsValidSpillID(spillID) {
+		tmpDir := filepath.Clean(os.TempDir())
+		p := filepath.Join(tmpDir, fmt.Sprintf("tawl-bash-%s.log", spillID))
+		if filepath.Dir(p) == tmpDir {
+			if err := os.WriteFile(p, []byte(raw), 0o600); err == nil {
+				spillPath = p
+			}
 		}
 	}
 

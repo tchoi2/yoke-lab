@@ -67,7 +67,9 @@ func exprCallsNamedFunc(expr ast.Expr, name string) bool {
 //     FenceValidator: workspace.NewStoreFenceValidator(...) AND cmdServe invokes it.
 func auditProductionAST(fset *token.FileSet, relPath string, fileAST *ast.File, out *prodGuardAudit) {
 	normRel := filepath.ToSlash(relPath)
-	isWorkspaceDefFile := normRel == "internal/workspace/types.go" || normRel == "internal/workspace/git_worktree_store.go"
+	isWorkspaceDefFile := normRel == "internal/workspace/types.go" ||
+		normRel == "internal/workspace/git_worktree_store.go" ||
+		normRel == "internal/workspace/git_bundle_store.go"
 
 	ast.Inspect(fileAST, func(n ast.Node) bool {
 		switch node := n.(type) {

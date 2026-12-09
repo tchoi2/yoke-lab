@@ -99,8 +99,9 @@ type snapshotRecord struct {
 // GitWorktreeStore is the local Contract C3 WorkspaceStore backend using git
 // plumbing, a Zone 1-private object store per workspace, and isolated git worktrees (D4.3, D4.5).
 type GitWorktreeStore struct {
-	cfg GitWorktreeStoreConfig
-	mut diffMutations
+	cfg           GitWorktreeStoreConfig
+	allowUnfenced bool
+	mut           diffMutations
 
 	mu         sync.RWMutex
 	workspaces map[string]*workspaceRecord
@@ -115,9 +116,10 @@ func NewGitWorktreeStore(cfg GitWorktreeStoreConfig) *GitWorktreeStore {
 		cfg.Now = func() time.Time { return time.Now().UTC() }
 	}
 	return &GitWorktreeStore{
-		cfg:        cfg,
-		workspaces: make(map[string]*workspaceRecord),
-		snapshots:  make(map[string]*snapshotRecord),
+		cfg:           cfg,
+		allowUnfenced: cfg.AllowUnfencedForTesting,
+		workspaces:    make(map[string]*workspaceRecord),
+		snapshots:     make(map[string]*snapshotRecord),
 	}
 }
 
@@ -1449,7 +1451,7 @@ func (s *GitWorktreeStore) validateFence(ctx context.Context, ws *workspaceRecor
 			}
 			return fmt.Errorf("%w: %v", ErrStaleFence, err)
 		}
-	} else if enforceRequired && !s.cfg.AllowUnfencedForTesting {
+	} else if enforceRequired && !s.allowUnfenced {
 		return fmt.Errorf("%w: fence validator is required (D4.4 fail-closed default)", ErrStaleFence)
 	}
 
