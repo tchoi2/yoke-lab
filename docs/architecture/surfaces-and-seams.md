@@ -131,7 +131,30 @@ No Layer C client depends on another. Both the `tawl` CLI and any external termi
 | **Web UI & Graph View** | 4-bucket attention sidebar (Pinned, Needs Attention, Running, Recent), blocked-item queue, future replay/compare and interactive DAG graph | **No** | Browser over HTTPS |
 | **Approval Bridge** | Authenticated out-of-band approve/deny/reply delivery for blocked agents | **No** | Subscribes to C5 SSE + calls `POST /v1/approvals/{nonce}` |
 
-**`ViewProfile`.** A `ViewProfile` is a declarative YAML layout recipe (such as `ui`, `infra`, `supervisor`, or `code`) rendering an `Agent`, `Tag`, or `Workspace` into panes across local or remote environments. When a terminal multiplexer layout tool opens an agent pane, it resolves `<ref>` via `GET /v1/resolve/{ref}` and connects directly to the control plane's SSE or PTY endpoint without shelling out to `tawl`.
+**`ViewProfile`.** A `ViewProfile` is a declarative YAML layout recipe rendering an `Agent`, `Tag`, or `Workspace` into multiplexer panes across local or remote environments.
+
+### Declarative `ViewProfile`s and `tawl view`
+
+`tawl` embeds three compiled-in YAML `ViewProfile`s and overlays user YAML files (`*.yaml`, `*.yml`) from `view_profiles_dir` (default `~/.config/tawl/views`, overridable via `TAWL_VIEW_PROFILES_DIR` or `--dir`). Each profile is hashed by content, validated fail-closed on load, and resolved strictly through read-only C5 endpoints (`GET /v1/resolve/{ref}`, `GET /v1/agents/{id}`, `GET /v1/agents?tag=...`, `GET /v1/sessions/{id}`) without direct SQLite access.
+
+| Built-in profile | Layout | Panes |
+| --- | --- | --- |
+| **`supervisor`** | `main-vertical` | Inline `attach` pane, live `c5_read` panes (`agents.tree`, `agents.inspect`, `tasks.list`), and a workspace `shell` pane |
+| **`ui`** | `main-vertical` | Inline `attach` pane, live `c5_read` `sessions.events` pane, and a workspace `shell` pane |
+| **`infra`** | `tiled` | Inline `attach` pane, live `c5_read` `agents.tree` pane, and two workspace `shell` panes |
+
+**Schema and privilege boundary.** A `ViewProfile` is pure YAML data (`api_version: fabric.tawl/v1`, `kind: ViewProfile`) decoded with strict known-field checking. Every pane must declare one of three safe kinds:
+1. **`c5_read`** — renders an allowlisted read-only C5 view (`agents.inspect`, `agents.tree`, `agents.list`, `sessions.inspect`, `sessions.events`, `tasks.list`, `status`, or `resolve`) with an optional poll interval.
+2. **`attach`** — connects to the resolved session via thin inline attach (or split TUI mode), skipping or degrading cleanly on `--agent none` or sessionless targets.
+3. **`shell`** — opens a plain shell in the resolved workspace directory with an optional read-only startup command restricted strictly against shell wrappers, approval endpoints, and mutating control-plane commands.
+
+Profiles grant no new privilege: secret/token/hijack `env` keys, approval or mutating commands, and shell metacharacters or control characters in interpolated target values fail validation closed, and rendered tmux panes execute direct `argv` slices without `sh -c` interpolation.
+
+**CLI commands:**
+- `tawl view ls` (or `tawl view profiles`) — lists built-in and user-override profiles with source, content hash, layout, pane count, and description (`--format table|json`).
+- `tawl view inspect <profile>` — prints the resolved YAML or JSON profile definition and pane specs (`--format yaml|json`).
+- `tawl view open <profile> <ref>` — resolves `<ref>` (`agent:`, `tag:`, `ws:`, bare ID, or `none`) over C5 and either prints the render plan (`--dry-run`) or opens the layout in `tmux` (supporting `--tmux-socket <path>`, `--session <name>`, `--agent none`, `--server <url>`, and `--socket <path>`).
+- `tawl view read <view>` — renders an allowlisted read-only C5 view once or on a poll interval (`--interval`), or streams live session SSE events (`sessions.events`).
 
 ### Thin Inline Attach vs. PTY Attach
 

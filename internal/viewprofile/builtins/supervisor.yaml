@@ -1,0 +1,40 @@
+api_version: fabric.tawl/v1
+kind: ViewProfile
+metadata:
+  name: supervisor
+  description: Multi-pane supervision layout with agent attach, live C5 agent tree, inspect, tasks, and workspace shell.
+layout: main-vertical
+window_name: "sup-{{target_label}}"
+panes:
+  - id: agent
+    title: "agent:{{target_label}}"
+    kind: attach
+    focus: true
+    attach:
+      mode: inline
+      on_no_agent: skip
+  - id: tree
+    title: "tree:{{target_label}}"
+    kind: c5_read
+    c5_read:
+      view: agents.tree
+      interval: 2s
+      depth: 4
+  - id: inspect
+    title: "inspect:{{target_label}}"
+    kind: c5_read
+    c5_read:
+      view: agents.inspect
+      interval: 2s
+  - id: tasks
+    title: "tasks:{{target_label}}"
+    kind: c5_read
+    c5_read:
+      view: tasks.list
+      interval: 3s
+      limit: 20
+  - id: shell
+    title: "shell:{{workspace_name}}"
+    kind: shell
+    shell:
+      cwd: "{{work_dir}}"

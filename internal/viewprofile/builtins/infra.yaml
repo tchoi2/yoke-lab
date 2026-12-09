@@ -1,0 +1,32 @@
+api_version: fabric.tawl/v1
+kind: ViewProfile
+metadata:
+  name: infra
+  description: Infrastructure and ops layout with agent attach, live C5 agent tree pane, and two workspace shells.
+layout: tiled
+window_name: "infra-{{target_label}}"
+panes:
+  - id: agent
+    title: "agent:{{target_label}}"
+    kind: attach
+    focus: true
+    attach:
+      mode: inline
+      on_no_agent: skip
+  - id: tree
+    title: "tree:{{target_label}}"
+    kind: c5_read
+    c5_read:
+      view: agents.tree
+      interval: 2s
+      depth: 4
+  - id: shell-1
+    title: "ops-1:{{workspace_name}}"
+    kind: shell
+    shell:
+      cwd: "{{work_dir}}"
+  - id: shell-2
+    title: "ops-2:{{workspace_name}}"
+    kind: shell
+    shell:
+      cwd: "{{work_dir}}"

@@ -726,10 +726,14 @@ func (d *DaemonStore) GetAgentDetail(id string) (AgentDetail, error) {
 	var m WorkspaceMount
 	var active int
 	err = d.db.QueryRow(`
-		SELECT id, agent_id, workspace_id, environment_id, isolation_level, access_mode,
-		       rw_paths_json, ro_paths_json, denied_paths_json, forked_from_snapshot_id, active, created_at, updated_at
-		FROM workspace_mounts WHERE agent_id = ? AND active = 1`, id).Scan(
-		&m.ID, &m.AgentID, &m.WorkspaceID, &m.EnvironmentID, &m.IsolationLevel, &m.AccessMode,
+		SELECT wm.id, wm.agent_id, wm.workspace_id, wm.environment_id, COALESCE(e.root_path, ''),
+		       wm.isolation_level, wm.access_mode,
+		       wm.rw_paths_json, wm.ro_paths_json, wm.denied_paths_json, wm.forked_from_snapshot_id, wm.active, wm.created_at, wm.updated_at
+		FROM workspace_mounts wm
+		LEFT JOIN environments e ON e.id = wm.environment_id
+		WHERE wm.agent_id = ? AND wm.active = 1`, id).Scan(
+		&m.ID, &m.AgentID, &m.WorkspaceID, &m.EnvironmentID, &m.RootPath,
+		&m.IsolationLevel, &m.AccessMode,
 		&m.RWPathsJSON, &m.ROPathsJSON, &m.DeniedPathsJSON, &m.ForkedFromSnapshotID, &active, &m.CreatedAt, &m.UpdatedAt,
 	)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -1152,6 +1156,93 @@ func (d *DaemonStore) taggedAgents(tagName string) ([]AgentSummary, error) {
 	return out, rows.Err()
 }
 
+func (d *DaemonStore) workspaceAgents(wsID string) ([]AgentSummary, error) {
+	rows, err := d.db.Query(`
+		SELECT a.id, a.name, a.state
+		FROM agents a
+		JOIN workspace_mounts wm ON wm.agent_id = a.id
+		WHERE wm.workspace_id = ? AND wm.active = 1
+		ORDER BY a.created_at ASC, a.id ASC`,
+		wsID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []AgentSummary{}
+	for rows.Next() {
+		var a AgentSummary
+		var stateStr string
+		if err := rows.Scan(&a.ID, &a.Name, &stateStr); err != nil {
+			return nil, err
+		}
+		a.State = AgentState(stateStr)
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func (d *DaemonStore) resolveWorkspaceKey(ref, key string) (ResolvedRef, error) {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return ResolvedRef{}, fmt.Errorf("workspace %q: %w", key, ErrNotFound)
+	}
+	var ws Workspace
+	err := d.db.QueryRow(`
+		SELECT w.id, w.name, w.description,
+		       COALESCE(
+		         (SELECT e.root_path FROM environments e WHERE e.workspace_id = w.id AND e.root_path <> '' ORDER BY e.created_at ASC LIMIT 1),
+		         (SELECT rb.mount_path FROM repo_bindings rb WHERE rb.workspace_id = w.id AND rb.mount_path <> '' ORDER BY rb.created_at ASC LIMIT 1),
+		         ''
+		       ),
+		       w.created_at, w.updated_at
+		FROM workspaces w
+		WHERE w.id = ?`, key).
+		Scan(&ws.ID, &ws.Name, &ws.Description, &ws.RootPath, &ws.CreatedAt, &ws.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		// Fall back to matching workspace by registered root_path or repo_bindings.mount_path.
+		rows, qerr := d.db.Query(`
+			SELECT DISTINCT w.id, w.name, w.description,
+			       COALESCE(
+			         (SELECT e.root_path FROM environments e WHERE e.workspace_id = w.id AND e.root_path <> '' ORDER BY e.created_at ASC LIMIT 1),
+			         (SELECT rb.mount_path FROM repo_bindings rb WHERE rb.workspace_id = w.id AND rb.mount_path <> '' ORDER BY rb.created_at ASC LIMIT 1),
+			         ''
+			       ),
+			       w.created_at, w.updated_at
+			FROM workspaces w
+			LEFT JOIN environments e ON e.workspace_id = w.id
+			LEFT JOIN repo_bindings rb ON rb.workspace_id = w.id
+			WHERE (e.root_path <> '' AND e.root_path = ?) OR (rb.mount_path <> '' AND rb.mount_path = ?)
+			ORDER BY w.created_at ASC, w.id ASC`, key, key)
+		if qerr != nil {
+			return ResolvedRef{}, qerr
+		}
+		defer rows.Close()
+		var matches []Workspace
+		for rows.Next() {
+			var m Workspace
+			if serr := rows.Scan(&m.ID, &m.Name, &m.Description, &m.RootPath, &m.CreatedAt, &m.UpdatedAt); serr != nil {
+				return ResolvedRef{}, serr
+			}
+			matches = append(matches, m)
+		}
+		if rerr := rows.Err(); rerr != nil {
+			return ResolvedRef{}, rerr
+		}
+		if len(matches) == 0 {
+			return ResolvedRef{}, fmt.Errorf("workspace %q: %w", key, ErrNotFound)
+		}
+		ws = matches[0]
+	} else if err != nil {
+		return ResolvedRef{}, err
+	}
+	agents, err := d.workspaceAgents(ws.ID)
+	if err != nil {
+		return ResolvedRef{}, err
+	}
+	return ResolvedRef{Ref: ref, Kind: "workspace", ID: ws.ID, Canonical: "ws:" + ws.ID, Workspace: &ws, Agents: agents}, nil
+}
+
 // ResolveRef resolves C5 addresses (agent:, task:, ses:, ws:, tag:, link:<provider>/<entity_type>/<external_id> or link:<external_id>, spec:) and bare shorthand names.
 func (d *DaemonStore) ResolveRef(ref string) (ResolvedRef, error) {
 	ref = strings.TrimSpace(ref)
@@ -1178,16 +1269,7 @@ func (d *DaemonStore) ResolveRef(ref string) (ResolvedRef, error) {
 			}
 			return ResolvedRef{Ref: ref, Kind: "session", ID: s.ID, Canonical: "ses:" + s.ID, Session: &s}, nil
 		case "ws":
-			var ws Workspace
-			err := d.db.QueryRow(`SELECT id, name, description, created_at, updated_at FROM workspaces WHERE id = ?`, body).
-				Scan(&ws.ID, &ws.Name, &ws.Description, &ws.CreatedAt, &ws.UpdatedAt)
-			if errors.Is(err, sql.ErrNoRows) {
-				return ResolvedRef{}, fmt.Errorf("workspace %q: %w", body, ErrNotFound)
-			}
-			if err != nil {
-				return ResolvedRef{}, err
-			}
-			return ResolvedRef{Ref: ref, Kind: "workspace", ID: ws.ID, Canonical: "ws:" + ws.ID, Workspace: &ws}, nil
+			return d.resolveWorkspaceKey(ref, body)
 		case "tag":
 			var tg Tag
 			err := d.db.QueryRow(`SELECT name, context_md, created_at, updated_at FROM tags WHERE name = ?`, body).
@@ -1222,10 +1304,8 @@ func (d *DaemonStore) ResolveRef(ref string) (ResolvedRef, error) {
 			found = append(found, ResolvedRef{Ref: ref, Kind: "session", ID: s.ID, Canonical: "ses:" + s.ID, Session: &s})
 		}
 	}
-	var ws Workspace
-	if err := d.db.QueryRow(`SELECT id, name, description, created_at, updated_at FROM workspaces WHERE id = ?`, ref).
-		Scan(&ws.ID, &ws.Name, &ws.Description, &ws.CreatedAt, &ws.UpdatedAt); err == nil {
-		found = append(found, ResolvedRef{Ref: ref, Kind: "workspace", ID: ws.ID, Canonical: "ws:" + ws.ID, Workspace: &ws})
+	if wsRes, err := d.resolveWorkspaceKey(ref, ref); err == nil {
+		found = append(found, wsRes)
 	}
 	var tg Tag
 	if err := d.db.QueryRow(`SELECT name, context_md, created_at, updated_at FROM tags WHERE name = ?`, ref).

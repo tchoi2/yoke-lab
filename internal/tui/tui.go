@@ -457,14 +457,16 @@ func RunSetupWizard(ctx context.Context, cli *api.Client, in io.Reader, out io.W
 }
 
 type SyncedTUIOptions struct {
-	SessionID string
-	Cwd       string
-	Model     string
-	ModeLabel string
-	SockPath  string
-	WebURLs   []string
-	In        io.Reader
-	Out       io.Writer
+	SessionID       string
+	Cwd             string
+	Model           string
+	ModeLabel       string
+	SockPath        string
+	WebURLs         []string
+	Inline          bool
+	SkipSetupWizard bool
+	In              io.Reader
+	Out             io.Writer
 }
 
 func formatSessionTable(out io.Writer, rows []store.SessionIndexRow, activeID string) []store.SessionIndexRow {
@@ -583,10 +585,12 @@ func RunSyncedTUI(ctx context.Context, cli *api.Client, opts SyncedTUIOptions) e
 	}
 
 	// Launch the full Web-UI-mirroring Split-Pane Vim TUI whenever connected to an interactive terminal!
-	if inFile, okIn := in.(*os.File); okIn {
-		if outFile, okOut := out.(*os.File); okOut {
-			if term.IsTerminal(int(inFile.Fd())) && term.IsTerminal(int(outFile.Fd())) && os.Getenv("TAWL_LINE_TUI") == "" {
-				return RunSplitScreenTUI(ctx, cli, opts, inFile, outFile)
+	if !opts.Inline {
+		if inFile, okIn := in.(*os.File); okIn {
+			if outFile, okOut := out.(*os.File); okOut {
+				if term.IsTerminal(int(inFile.Fd())) && term.IsTerminal(int(outFile.Fd())) && os.Getenv("TAWL_LINE_TUI") == "" {
+					return RunSplitScreenTUI(ctx, cli, opts, inFile, outFile)
+				}
 			}
 		}
 	}
@@ -632,12 +636,14 @@ func RunSyncedTUI(ctx context.Context, cli *api.Client, opts SyncedTUIOptions) e
 				}
 			}
 		}
-		if f, ok := in.(*os.File); ok && term.IsTerminal(int(f.Fd())) && !anyReady {
-			_, _ = fmt.Fprintf(out, "\n%sWelcome to TAWL! No model provider is configured yet — let's connect one:%s\n", ansiYellow, ansiReset)
-			_ = RunSetupWizard(ctx, cli, in, out)
-		} else if !anyCloud {
-			_, _ = fmt.Fprintf(out, "   %s🔑 Tip :%s Type %s/keys%s (or run %stawl setup%s, or click %s🔑 Add API Keys%s in Web UI) to add Gemini/Claude/OpenAI keys.\n",
-				ansiDim, ansiReset, ansiBold, ansiReset, ansiBold, ansiReset, ansiBold, ansiReset)
+		if !opts.SkipSetupWizard {
+			if f, ok := in.(*os.File); ok && term.IsTerminal(int(f.Fd())) && !anyReady {
+				_, _ = fmt.Fprintf(out, "\n%sWelcome to TAWL! No model provider is configured yet — let's connect one:%s\n", ansiYellow, ansiReset)
+				_ = RunSetupWizard(ctx, cli, in, out)
+			} else if !anyCloud {
+				_, _ = fmt.Fprintf(out, "   %s🔑 Tip :%s Type %s/keys%s (or run %stawl setup%s, or click %s🔑 Add API Keys%s in Web UI) to add Gemini/Claude/OpenAI keys.\n",
+					ansiDim, ansiReset, ansiBold, ansiReset, ansiBold, ansiReset, ansiBold, ansiReset)
+			}
 		}
 	}
 	_, _ = fmt.Fprintln(out)
@@ -1141,7 +1147,13 @@ func storeFlattenSidebar(rows []store.SessionIndexRow) []store.SessionIndexRow {
 	return out
 }
 
-// RunAttachREPL attaches the inline TUI live to a daemon-managed session over api.sock.
+// RunAttachREPL attaches the TUI live to a daemon-managed session over C5.
 func RunAttachREPL(ctx context.Context, cli *api.Client, sessionID string) error {
-	return RunSyncedTUI(ctx, cli, SyncedTUIOptions{SessionID: sessionID})
+	return RunAttachREPLWithOptions(ctx, cli, SyncedTUIOptions{SessionID: sessionID})
+}
+
+// RunAttachREPLWithOptions attaches to an existing daemon-managed session with optional inline mode.
+func RunAttachREPLWithOptions(ctx context.Context, cli *api.Client, opts SyncedTUIOptions) error {
+	opts.SkipSetupWizard = true
+	return RunSyncedTUI(ctx, cli, opts)
 }

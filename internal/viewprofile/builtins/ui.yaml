@@ -1,0 +1,26 @@
+api_version: fabric.tawl/v1
+kind: ViewProfile
+metadata:
+  name: ui
+  description: Frontend and UI workspace layout with agent attach, live C5 events/status pane, and workspace shell.
+layout: main-vertical
+window_name: "ui-{{target_label}}"
+panes:
+  - id: agent
+    title: "agent:{{target_label}}"
+    kind: attach
+    focus: true
+    attach:
+      mode: inline
+      on_no_agent: skip
+  - id: events
+    title: "events:{{target_label}}"
+    kind: c5_read
+    c5_read:
+      view: sessions.events
+      interval: 2s
+  - id: shell
+    title: "shell:{{workspace_name}}"
+    kind: shell
+    shell:
+      cwd: "{{work_dir}}"

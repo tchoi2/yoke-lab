@@ -25,21 +25,21 @@ import (
 )
 
 const (
-	ansiAltEnter  = "\x1b[?1049h"
-	ansiAltExit   = "\x1b[?1049l"
-	ansiHideCur   = "\x1b[?25l"
-	ansiShowCur   = "\x1b[?25h"
-	ansiMouseOn   = "\x1b[?1000h\x1b[?1006h"
-	ansiMouseOff  = "\x1b[?1000l\x1b[?1006l"
-	ansiHome      = "\x1b[H"
-	ansiAccent    = "\x1b[38;5;173m" // Claude warm terracotta
-	ansiBgSel     = "\x1b[48;5;236m"
-	ansiBgBar     = "\x1b[48;5;235m"
-	ansiBgModeN   = "\x1b[48;5;60m\x1b[97m"
-	ansiBgModeI   = "\x1b[48;5;166m\x1b[97m"
-	ansiBgUser    = "\x1b[48;5;237m"
-	ansiFgMuted   = "\x1b[38;5;245m"
-	ansiFgBright  = "\x1b[97m"
+	ansiAltEnter = "\x1b[?1049h"
+	ansiAltExit  = "\x1b[?1049l"
+	ansiHideCur  = "\x1b[?25l"
+	ansiShowCur  = "\x1b[?25h"
+	ansiMouseOn  = "\x1b[?1000h\x1b[?1006h"
+	ansiMouseOff = "\x1b[?1000l\x1b[?1006l"
+	ansiHome     = "\x1b[H"
+	ansiAccent   = "\x1b[38;5;173m" // Claude warm terracotta
+	ansiBgSel    = "\x1b[48;5;236m"
+	ansiBgBar    = "\x1b[48;5;235m"
+	ansiBgModeN  = "\x1b[48;5;60m\x1b[97m"
+	ansiBgModeI  = "\x1b[48;5;166m\x1b[97m"
+	ansiBgUser   = "\x1b[48;5;237m"
+	ansiFgMuted  = "\x1b[38;5;245m"
+	ansiFgBright = "\x1b[97m"
 )
 
 type VimMode string
@@ -127,13 +127,13 @@ type liveToolItem struct {
 type SplitApp struct {
 	mu sync.Mutex
 
-	cli      *api.Client
-	cwd      string
-	webURLs  []string
-	botsDir  string
-	tmpls    []templates.TemplateInfo
-	models   []provider.ModelSpec
-	status   sessionmanager.ManagerStatus
+	cli     *api.Client
+	cwd     string
+	webURLs []string
+	botsDir string
+	tmpls   []templates.TemplateInfo
+	models  []provider.ModelSpec
+	status  sessionmanager.ManagerStatus
 
 	sessions     []store.SessionIndexRow
 	ordered      []store.SessionIndexRow
@@ -1701,8 +1701,8 @@ func (a *SplitApp) renderSidebarPaneLocked(w, h int) []string {
 	groups := store.GroupSessionsForSidebar(filtered)
 
 	type navItem struct {
-		line       string
-		sessIdx    int
+		line    string
+		sessIdx int
 	}
 	var items []navItem
 	curOrdIdx := 0
@@ -2602,17 +2602,19 @@ func RunSplitScreenTUI(ctx context.Context, cli *api.Client, opts SyncedTUIOptio
 	}
 
 	// If zero providers are ready on first launch, run the clean interactive key setup wizard BEFORE entering raw mode!
-	if provs, perr := cli.ListProviders(ctx); perr == nil {
-		anyReady := false
-		for _, p := range provs {
-			if p.Configured {
-				anyReady = true
-				break
+	if !opts.SkipSetupWizard {
+		if provs, perr := cli.ListProviders(ctx); perr == nil {
+			anyReady := false
+			for _, p := range provs {
+				if p.Configured {
+					anyReady = true
+					break
+				}
 			}
-		}
-		if !anyReady {
-			_, _ = fmt.Fprintf(outFile, "\n%sWelcome to TAWL! Let's connect a model provider first:%s\n", ansiYellow, ansiReset)
-			_ = RunSetupWizard(ctx, cli, inFile, outFile)
+			if !anyReady {
+				_, _ = fmt.Fprintf(outFile, "\n%sWelcome to TAWL! Let's connect a model provider first:%s\n", ansiYellow, ansiReset)
+				_ = RunSetupWizard(ctx, cli, inFile, outFile)
+			}
 		}
 	}
 

@@ -106,6 +106,8 @@ func run(args []string) error {
 			return cmdApprovals(args[1:])
 		case "specs", "spec":
 			return cmdSpecs(args[1:])
+		case "view", "views":
+			return cmdView(args[1:])
 		case "conformance":
 			return cmdConformance(args[1:])
 		case "bots", "bot", "templates":
@@ -803,6 +805,37 @@ func cmdSessions(args []string) error {
 		return err
 	}
 	ctx := context.Background()
+
+	// Allow `tawl sessions attach <id> [--inline] [--socket <path>]` to connect directly
+	// to an explicit Unix socket without triggering EnsureDaemonRunning.
+	if len(args) > 0 && args[0] == "attach" {
+		fs := flag.NewFlagSet("sessions attach", flag.ContinueOnError)
+		inline := fs.Bool("inline", false, "Use scrollback-preserving inline attach instead of full-screen split TUI")
+		sockFlag := fs.String("socket", "", "Connect directly to C5 API Unix socket path")
+		pos, flagArgs := splitPositionalAndFlags(args[1:], map[string]bool{"inline": true})
+		if err := fs.Parse(flagArgs); err != nil {
+			return err
+		}
+		if len(pos) < 1 || strings.TrimSpace(pos[0]) == "" {
+			return errors.New("usage: tawl sessions attach <id> [--inline] [--socket <path>]")
+		}
+		var cli *api.Client
+		if strings.TrimSpace(*sockFlag) != "" {
+			cli = api.NewClient(strings.TrimSpace(*sockFlag))
+		} else if cfg.Server != "" {
+			cli = api.NewRemoteClient(cfg.Server, cfg.AuthToken)
+		} else {
+			cli, err = newClient(ctx, cfg)
+			if err != nil {
+				return err
+			}
+		}
+		return tui.RunAttachREPLWithOptions(ctx, cli, tui.SyncedTUIOptions{
+			SessionID: strings.TrimSpace(pos[0]),
+			Inline:    *inline,
+		})
+	}
+
 	cli, err := newClient(ctx, cfg)
 	if err != nil {
 		return err
@@ -1022,12 +1055,6 @@ func cmdSessions(args []string) error {
 		}
 		fmt.Printf("Submitted (%s) to %s\n", mode, pos[0])
 		return nil
-
-	case "attach":
-		if len(args) < 2 {
-			return errors.New("usage: tawl sessions attach <id>")
-		}
-		return tui.RunAttachREPL(ctx, cli, args[1])
 
 	case "inspect":
 		fs := flag.NewFlagSet("sessions inspect", flag.ContinueOnError)

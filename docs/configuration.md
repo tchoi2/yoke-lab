@@ -14,6 +14,7 @@ tawl reads settings from four places. Later sources override earlier ones:
 | Config file | — | `TAWL_CONFIG` | `--config` | `~/.config/tawl/config.toml` |
 | Data dir (session DBs, `daemon.db`) | `data_dir` | `TAWL_HOME` | — | `$XDG_DATA_HOME/tawl`, else `~/.local/share/tawl` |
 | API unix socket | `socket_path` | `TAWL_SOCKET` | `serve --socket` | `$XDG_RUNTIME_DIR/tawl/api.sock`, else `/tmp/tawl-<uid>/api.sock` |
+| View profiles override directory | `view_profiles_dir` | `TAWL_VIEW_PROFILES_DIR` | `view --dir` | `~/.config/tawl/views` (`<configDir>/views`) |
 | Web UI + HTTP API listen address | `listen_addr` | — | `serve --listen`, `install --listen` | `0.0.0.0:7070` |
 | Remote server for CLI commands | — | `TAWL_SERVER` | `--server URL` (global) | unset, which means use the local socket |
 | Named remote servers for `--all-hosts` | `[[remote_servers]]` (`name`, `url`, `token_env`) | token from `$<token_env>`, else `TAWL_AUTH_TOKEN` | — | none |

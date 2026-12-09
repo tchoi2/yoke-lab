@@ -225,6 +225,14 @@ func TestResolveRefAllPrefixesAndAmbiguity(t *testing.T) {
 		}
 	}
 
+	// Empty workspace key must return ErrNotFound even when environments/workspaces exist.
+	if _, err := s.ResolveRef("ws:"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("ResolveRef(ws:) err=%v, want ErrNotFound", err)
+	}
+	if _, err := s.ResolveRef("ws:   "); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("ResolveRef(ws:   ) err=%v, want ErrNotFound", err)
+	}
+
 	// spec: is explicitly stubbed as not-found in M1b.
 	if _, err := s.ResolveRef("spec:reviewer@abc123"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("ResolveRef(spec:...) err=%v, want ErrNotFound", err)

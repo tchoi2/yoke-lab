@@ -231,6 +231,7 @@ type Workspace struct {
 	ID          string `json:"id"`
 	Name        string `json:"name,omitempty"`
 	Description string `json:"description,omitempty"`
+	RootPath    string `json:"root_path,omitempty"`
 	CreatedAt   string `json:"created_at"`
 	UpdatedAt   string `json:"updated_at"`
 }
@@ -261,6 +262,7 @@ type WorkspaceMount struct {
 	AgentID              string `json:"agent_id"`
 	WorkspaceID          string `json:"workspace_id"`
 	EnvironmentID        string `json:"environment_id,omitempty"`
+	RootPath             string `json:"root_path,omitempty"`
 	IsolationLevel       string `json:"isolation_level"`
 	AccessMode           string `json:"access_mode"`
 	RWPathsJSON          string `json:"rw_paths_json,omitempty"`

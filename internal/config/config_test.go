@@ -191,3 +191,46 @@ discover_models = true
 		}
 	}
 }
+
+func TestViewProfilesDirConfig(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "config.toml")
+	if err := os.WriteFile(p, []byte("model = \"gemini-4-neon\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TAWL_VIEW_PROFILES_DIR", "")
+
+	// Default resolves to <configDir>/views when unset in config.toml.
+	cfg, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantDefault := filepath.Join(dir, "views")
+	if cfg.ViewProfilesDir != wantDefault {
+		t.Fatalf("ViewProfilesDir=%q, want %q", cfg.ViewProfilesDir, wantDefault)
+	}
+
+	// Explicit config.toml value overrides default.
+	customDir := filepath.Join(dir, "custom-views")
+	if err := os.WriteFile(p, []byte("view_profiles_dir = "+`"`+customDir+`"`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg2, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg2.ViewProfilesDir != customDir {
+		t.Fatalf("ViewProfilesDir=%q, want %q", cfg2.ViewProfilesDir, customDir)
+	}
+
+	// Env var overrides config.toml.
+	envDir := filepath.Join(dir, "env-views")
+	t.Setenv("TAWL_VIEW_PROFILES_DIR", envDir)
+	cfg3, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg3.ViewProfilesDir != envDir {
+		t.Fatalf("ViewProfilesDir=%q, want %q", cfg3.ViewProfilesDir, envDir)
+	}
+}

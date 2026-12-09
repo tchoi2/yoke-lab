@@ -66,10 +66,11 @@ func (r RemoteServer) Token() string {
 // Config holds global daemon, session, provider, and admission-control settings.
 type Config struct {
 	// Paths & Transport
-	DataDir    string `toml:"data_dir"`
-	SocketPath string `toml:"socket_path"`
-	ListenAddr string `toml:"listen_addr"`
-	SpecsDir   string `toml:"specs_dir"`
+	DataDir         string `toml:"data_dir"`
+	SocketPath      string `toml:"socket_path"`
+	ListenAddr      string `toml:"listen_addr"`
+	SpecsDir        string `toml:"specs_dir"`
+	ViewProfilesDir string `toml:"view_profiles_dir"`
 
 	// Remote control plane
 	Server        string         `toml:"-"`
@@ -146,6 +147,7 @@ func Default() Config {
 		DataDir:               dataDir,
 		SocketPath:            sockPath,
 		ListenAddr:            "0.0.0.0:7070",
+		ViewProfilesDir:       DefaultViewProfilesDir(),
 		AuthToken:             os.Getenv("TAWL_AUTH_TOKEN"),
 		AllowedHosts:          []string{"localhost", "127.0.0.1", "::1"},
 		Model:                 "gemini-4-neon",
@@ -192,6 +194,14 @@ func DefaultConfigPath() string {
 // DefaultEnvPath returns ~/.config/tawl/env alongside DefaultConfigPath().
 func DefaultEnvPath() string {
 	return filepath.Join(filepath.Dir(DefaultConfigPath()), "env")
+}
+
+// DefaultViewProfilesDir returns <configDir>/views (or $TAWL_VIEW_PROFILES_DIR).
+func DefaultViewProfilesDir() string {
+	if p := strings.TrimSpace(os.Getenv("TAWL_VIEW_PROFILES_DIR")); p != "" {
+		return p
+	}
+	return filepath.Join(filepath.Dir(DefaultConfigPath()), "views")
 }
 
 // SaveEnvSecrets merges non-empty secret key-value pairs into ~/.config/tawl/env (0600).
@@ -311,6 +321,8 @@ func Load(path string) (Config, error) {
 	cfg := Default()
 	if path == "" {
 		path = DefaultConfigPath()
+	} else if os.Getenv("TAWL_VIEW_PROFILES_DIR") == "" {
+		cfg.ViewProfilesDir = filepath.Join(filepath.Dir(path), "views")
 	}
 	if _, err := os.Stat(path); err == nil {
 		if _, err := toml.DecodeFile(path, &cfg); err != nil {
@@ -368,6 +380,9 @@ func Load(path string) (Config, error) {
 	}
 	if v := os.Getenv("TAWL_SPECS_DIR"); v != "" {
 		cfg.SpecsDir = v
+	}
+	if v := os.Getenv("TAWL_VIEW_PROFILES_DIR"); v != "" {
+		cfg.ViewProfilesDir = v
 	}
 	if v := os.Getenv("TAWL_MODEL"); v != "" {
 		cfg.Model = v
@@ -427,6 +442,9 @@ func (c *Config) Normalize() {
 	}
 	if strings.TrimSpace(c.ExternalHeartbeatTTL) == "" {
 		c.ExternalHeartbeatTTL = "5m"
+	}
+	if strings.TrimSpace(c.ViewProfilesDir) == "" {
+		c.ViewProfilesDir = DefaultViewProfilesDir()
 	}
 }
 
