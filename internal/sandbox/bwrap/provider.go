@@ -176,7 +176,9 @@ func verifyBeforeRelease(spec sandbox.LaunchSpec, host sandbox.HostFingerprint, 
 	case "P8", "P08":
 		skip["P8"] = true
 	case "P9", "P09":
+		skip["P1"] = true
 		skip["P4"] = true
+		skip["P5"] = true
 		skip["P8"] = true
 		skip["P9"] = true
 	case "P10":

@@ -197,15 +197,21 @@ func parseMountInfo(path string) ([]MountEntry, error) {
 		}
 		mid, _ := strconv.Atoi(fields[0])
 		pid, _ := strconv.Atoi(fields[1])
+		var optFields []string
+		if sep > 6 {
+			optFields = append(optFields, fields[6:sep]...)
+		}
 		entry := MountEntry{
-			MountID:      mid,
-			ParentID:     pid,
-			Root:         unescapeMountPath(fields[3]),
-			MountPoint:   unescapeMountPath(fields[4]),
-			MountOptions: splitNonEmpty(fields[5], ","),
-			FSType:       fields[sep+1],
-			MountSource:  unescapeMountPath(fields[sep+2]),
-			SuperOptions: splitNonEmpty(fields[sep+3], ","),
+			MountID:        mid,
+			ParentID:       pid,
+			DeviceID:       fields[2],
+			Root:           unescapeMountPath(fields[3]),
+			MountPoint:     unescapeMountPath(fields[4]),
+			MountOptions:   splitNonEmpty(fields[5], ","),
+			OptionalFields: optFields,
+			FSType:         fields[sep+1],
+			MountSource:    unescapeMountPath(fields[sep+2]),
+			SuperOptions:   splitNonEmpty(fields[sep+3], ","),
 		}
 		out = append(out, entry)
 	}
@@ -319,4 +325,33 @@ func parseProcEnviron(path string) (map[string]string, error) {
 		}
 	}
 	return env, nil
+}
+
+// hostTmpfsDeviceIDs returns the major:minor superblock device IDs backing host
+// tmpfs mounts visible in /proc/self/mountinfo so P1/P5/P8 read-back can reject
+// bind mounts of existing host tmpfs instances (e.g. /run, /dev/shm, tmpfs /tmp).
+func hostTmpfsDeviceIDs() map[string]bool {
+	mounts, err := parseMountInfo("/proc/self/mountinfo")
+	if err != nil {
+		return nil
+	}
+	out := make(map[string]bool)
+	for _, m := range mounts {
+		if m.FSType == "tmpfs" && m.DeviceID != "" {
+			out[m.DeviceID] = true
+		}
+	}
+	return out
+}
+
+// hostRootDeviceID returns the major:minor device ID of the host's root mount "/".
+func hostRootDeviceID() string {
+	mounts, err := parseMountInfo("/proc/self/mountinfo")
+	if err != nil {
+		return ""
+	}
+	if root, ok := findRootMount(mounts); ok {
+		return root.DeviceID
+	}
+	return ""
 }

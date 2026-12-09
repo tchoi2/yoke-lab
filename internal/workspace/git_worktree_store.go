@@ -51,7 +51,7 @@ type GitWorktreeStoreConfig struct {
 	// AllowUnfencedForTesting is explicitly set.
 	FenceValidator FenceValidator
 	// AllowUnfencedForTesting opts out of the mandatory FenceValidator requirement in tests only.
-	AllowUnfencedForTesting bool
+	AllowUnfencedForTesting bool `json:"-"`
 	// EventSink optionally receives trusted Zone 1 C6 workspace.promote_rejected events.
 	EventSink adapter.EventSink
 	// DefaultIgnoreInternalDirs lists harness-only runtime dirs skipped during snapshots

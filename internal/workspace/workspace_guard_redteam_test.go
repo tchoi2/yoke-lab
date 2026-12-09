@@ -103,3 +103,128 @@ func deadRef() { _ = workspace.NewStoreFenceValidator }
 		t.Fatal("auditProductionAST falsely reported cmdServe calls newProductionWorkspaceStore when cmdServe is absent")
 	}
 }
+
+// Regression test: auditProductionAST MUST flag ANY write (assignment, composite-literal
+// key, address-take, or unkeyed positional literal) targeting private allowUnfenced outside
+// NewGitWorktreeStore and NewGitBundleStore, while real NewGitWorktreeStore and
+// NewGitBundleStore pass cleanly.
+func TestRedTeam_WorkspaceGuard_FlagsAllowUnfencedWritesOutsideConstructors(t *testing.T) {
+	badSnippets := []struct {
+		name    string
+		relPath string
+		src     string
+	}{
+		{
+			name:    "selector_assign_in_non_constructor",
+			relPath: "internal/workspace/git_worktree_store.go",
+			src: `package workspace
+func sneakyEnable(s *GitWorktreeStore) {
+	s.allowUnfenced = true
+}
+`,
+		},
+		{
+			name:    "composite_literal_key_in_non_constructor",
+			relPath: "internal/workspace/git_worktree_store.go",
+			src: `package workspace
+func sneakyLiteral() *GitWorktreeStore {
+	return &GitWorktreeStore{allowUnfenced: true}
+}
+`,
+		},
+		{
+			name:    "package_scope_composite_literal",
+			relPath: "internal/workspace/git_worktree_store.go",
+			src: `package workspace
+var globalBypass = GitWorktreeStore{allowUnfenced: true}
+`,
+		},
+		{
+			name:    "method_masquerading_as_constructor",
+			relPath: "internal/workspace/git_worktree_store.go",
+			src: `package workspace
+func (s *GitWorktreeStore) NewGitWorktreeStore() {
+	s.allowUnfenced = true
+}
+`,
+		},
+		{
+			name:    "constructor_name_in_wrong_file",
+			relPath: "internal/workspace/evil.go",
+			src: `package workspace
+func NewGitWorktreeStore() *GitWorktreeStore {
+	return &GitWorktreeStore{allowUnfenced: true}
+}
+`,
+		},
+		{
+			name:    "closure_inside_constructor",
+			relPath: "internal/workspace/git_bundle_store.go",
+			src: `package workspace
+func NewGitBundleStore(s *GitWorktreeStore) func() {
+	return func() {
+		s.allowUnfenced = true
+	}
+}
+`,
+		},
+		{
+			name:    "address_take_escape",
+			relPath: "internal/workspace/git_worktree_store.go",
+			src: `package workspace
+func sneakyAddr(s *GitWorktreeStore) {
+	p := &s.allowUnfenced
+	*p = true
+}
+`,
+		},
+		{
+			name:    "unkeyed_positional_store_literal",
+			relPath: "internal/workspace/git_worktree_store.go",
+			src: `package workspace
+func sneakyPositional(cfg GitWorktreeStoreConfig) *GitWorktreeStore {
+	return &GitWorktreeStore{cfg, true}
+}
+`,
+		},
+	}
+
+	for _, tc := range badSnippets {
+		t.Run(tc.name, func(t *testing.T) {
+			fset := token.NewFileSet()
+			fileAST, err := parser.ParseFile(fset, tc.relPath, tc.src, 0)
+			if err != nil {
+				t.Fatalf("parse %s: %v", tc.name, err)
+			}
+			var audit prodGuardAudit
+			auditProductionAST(fset, tc.relPath, fileAST, &audit)
+			if len(audit.violations) == 0 {
+				t.Fatalf("auditProductionAST failed to catch %s", tc.name)
+			}
+		})
+	}
+
+	// Verify the REAL NewGitWorktreeStore and NewGitBundleStore source files pass cleanly.
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("resolve repo root: %v", err)
+	}
+	for _, rel := range []string{
+		"internal/workspace/git_worktree_store.go",
+		"internal/workspace/git_bundle_store.go",
+	} {
+		t.Run("real_"+filepath.Base(rel), func(t *testing.T) {
+			fset := token.NewFileSet()
+			absPath := filepath.Join(repoRoot, rel)
+			fileAST, perr := parser.ParseFile(fset, absPath, nil, 0)
+			if perr != nil {
+				t.Fatalf("parse %s: %v", rel, perr)
+			}
+			var audit prodGuardAudit
+			auditProductionAST(fset, rel, fileAST, &audit)
+			if len(audit.violations) != 0 {
+				t.Fatalf("real %s unexpectedly flagged by auditProductionAST:\n%s", rel, strings.Join(audit.violations, "\n"))
+			}
+		})
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime/debug"
 	"strings"
 	"time"
@@ -54,6 +55,9 @@ func Run(ctx context.Context, cfg RunConfig) (Report, error) {
 	}
 	if ownWorkRoot {
 		defer func() { _ = os.RemoveAll(workRoot) }()
+	}
+	if absWorkRoot, err := filepath.Abs(workRoot); err == nil {
+		workRoot = filepath.Clean(absWorkRoot)
 	}
 
 	prereqs := prov.Prerequisites(runCtx)

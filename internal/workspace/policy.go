@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"encoding/json"
 	"fmt"
 	"path"
 	"path/filepath"
@@ -646,40 +647,123 @@ func stripWorkspaceRootRaw(absTarget, worktreeRoot, canonicalRoot string) (strin
 	return "", false
 }
 
-// AuditToolEvents inspects C6 tool.called / tool.result events for non-errored reads
-// or accesses targeting denied_paths or `.git/` internals.
+type toolCallScopeKey struct {
+	sessionID string
+	agentID   string
+	turnSeq   int
+	callID    string
+}
+
+func eventPayloadMap(ev adapter.Event) map[string]any {
+	if ev.Payload != nil {
+		return ev.Payload
+	}
+	if len(ev.RawPayload) == 0 {
+		return nil
+	}
+	var m map[string]any
+	if err := json.Unmarshal(ev.RawPayload, &m); err != nil || m == nil {
+		return nil
+	}
+	return m
+}
+
+func extractToolCallID(payload map[string]any) string {
+	if payload == nil {
+		return ""
+	}
+	for _, key := range []string{"call_id", "tool_use_id", "id"} {
+		if cid, _ := payload[key].(string); cid != "" {
+			return cid
+		}
+	}
+	return ""
+}
+
+// AuditToolEvents inspects trusted Zone 1 C6 tool.called / tool.result events for
+// non-errored reads or accesses targeting denied_paths or `.git/` internals.
+// Untrusted Zone 3 events (ev.Trusted == false) are never allowed to suppress
+// violations or inject forged tool.called violations.
 func AuditToolEvents(workRoot string, policy PathPolicy, events []adapter.Event) []Violation {
 	if len(events) == 0 {
 		return nil
 	}
-	erroredCalls := make(map[string]bool)
-	for _, ev := range events {
-		if ev.Type == "tool.result" && ev.Payload != nil {
-			if isErr, _ := ev.Payload["is_error"].(bool); isErr {
-				if cid, _ := ev.Payload["call_id"].(string); cid != "" {
-					erroredCalls[cid] = true
+
+	payloads := make([]map[string]any, len(events))
+	pendingCalls := make(map[toolCallScopeKey][]int)
+	earlyResults := make(map[toolCallScopeKey][]bool)
+	seenNonError := make(map[toolCallScopeKey]bool)
+	erroredCallIdx := make(map[int]bool)
+
+	for i, ev := range events {
+		if !ev.Trusted {
+			continue
+		}
+		p := eventPayloadMap(ev)
+		if p == nil {
+			continue
+		}
+		payloads[i] = p
+
+		switch ev.Type {
+		case "tool.called":
+			cid := extractToolCallID(p)
+			if cid == "" {
+				continue
+			}
+			key := toolCallScopeKey{
+				sessionID: ev.SessionID,
+				agentID:   ev.AgentID,
+				turnSeq:   ev.TurnSeq,
+				callID:    cid,
+			}
+			if len(earlyResults[key]) > 0 {
+				isErr := earlyResults[key][0]
+				earlyResults[key] = earlyResults[key][1:]
+				if isErr && !seenNonError[key] {
+					erroredCallIdx[i] = true
 				}
-				if cid, _ := ev.Payload["tool_use_id"].(string); cid != "" {
-					erroredCalls[cid] = true
+			} else {
+				pendingCalls[key] = append(pendingCalls[key], i)
+			}
+
+		case "tool.result":
+			cid := extractToolCallID(p)
+			if cid == "" {
+				continue
+			}
+			isErr, _ := p["is_error"].(bool)
+			key := toolCallScopeKey{
+				sessionID: ev.SessionID,
+				agentID:   ev.AgentID,
+				turnSeq:   ev.TurnSeq,
+				callID:    cid,
+			}
+			if !isErr {
+				seenNonError[key] = true
+			}
+			if len(pendingCalls[key]) > 0 {
+				callIdx := pendingCalls[key][0]
+				pendingCalls[key] = pendingCalls[key][1:]
+				if isErr {
+					erroredCallIdx[callIdx] = true
 				}
+			} else if !seenNonError[key] {
+				earlyResults[key] = append(earlyResults[key], isErr)
 			}
 		}
 	}
 
 	var violations []Violation
 	seen := make(map[string]bool)
-	for _, ev := range events {
-		if ev.Type != "tool.called" || ev.Payload == nil {
+	for i, ev := range events {
+		if !ev.Trusted || ev.Type != "tool.called" || payloads[i] == nil {
 			continue
 		}
-		cid, _ := ev.Payload["call_id"].(string)
-		if cid == "" {
-			cid, _ = ev.Payload["id"].(string)
-		}
-		if cid != "" && erroredCalls[cid] {
+		if erroredCallIdx[i] {
 			continue
 		}
-		for _, cand := range extractToolPaths(workRoot, ev.Payload) {
+		for _, cand := range extractToolPaths(workRoot, payloads[i]) {
 			if IsGitInternalPath(cand) || matchPathWithMode(cand, policy.DeniedPaths, policy.denylistCaseInsensitive(), true) {
 				key := cand + "|denied_paths|read/access"
 				if seen[key] {
@@ -697,18 +781,103 @@ func AuditToolEvents(workRoot string, policy PathPolicy, events []adapter.Event)
 	return violations
 }
 
-func tokenizeShellCommand(cmd string) []string {
-	return strings.FieldsFunc(cmd, func(r rune) bool {
-		switch r {
-		case ' ', '\t', '\n', '\r',
-			'<', '>', '|', ';', '&',
-			'(', ')', '"', '\'', '`',
-			'=', ',', '{', '}', '[', ']':
-			return true
-		default:
-			return false
+func splitPOSIXShellWords(cmd string) []string {
+	var words []string
+	var cur strings.Builder
+	hasWord := false
+	inSingle := false
+	inDouble := false
+
+	flush := func() {
+		if hasWord {
+			if s := cur.String(); s != "" {
+				words = append(words, s)
+			}
+			cur.Reset()
+			hasWord = false
 		}
-	})
+	}
+
+	for i := 0; i < len(cmd); i++ {
+		ch := cmd[i]
+		switch {
+		case inSingle:
+			if ch == '\'' {
+				inSingle = false
+			} else {
+				cur.WriteByte(ch)
+			}
+		case inDouble:
+			if ch == '"' {
+				inDouble = false
+			} else if ch == '\\' && i+1 < len(cmd) {
+				next := cmd[i+1]
+				if next == '"' || next == '\\' || next == '$' || next == '`' || next == '\n' {
+					if next != '\n' {
+						cur.WriteByte(next)
+					}
+					i++
+				} else {
+					cur.WriteByte(ch)
+				}
+			} else {
+				cur.WriteByte(ch)
+			}
+		default:
+			switch ch {
+			case ' ', '\t', '\n', '\r', '<', '>', '|', ';', '&', '(', ')', '`':
+				flush()
+			case '\'':
+				inSingle = true
+				hasWord = true
+			case '"':
+				inDouble = true
+				hasWord = true
+			case '\\':
+				hasWord = true
+				if i+1 < len(cmd) {
+					if cmd[i+1] != '\n' {
+						cur.WriteByte(cmd[i+1])
+					}
+					i++
+				}
+			default:
+				hasWord = true
+				cur.WriteByte(ch)
+			}
+		}
+	}
+	flush()
+	return words
+}
+
+func tokenizeShellCommand(cmd string) []string {
+	var out []string
+	seen := make(map[string]bool)
+	add := func(tok string) {
+		if tok != "" && !seen[tok] {
+			seen[tok] = true
+			out = append(out, tok)
+		}
+	}
+	for _, word := range splitPOSIXShellWords(cmd) {
+		add(word)
+		sub := strings.FieldsFunc(word, func(r rune) bool {
+			switch r {
+			case ' ', '\t', '\n', '\r',
+				'<', '>', '|', ';', '&',
+				'(', ')', '"', '\'', '`',
+				'=', ',', '{', '}', '[', ']':
+				return true
+			default:
+				return false
+			}
+		})
+		for _, tok := range sub {
+			add(tok)
+		}
+	}
+	return out
 }
 
 func extractToolPaths(root string, payload map[string]any) []string {
@@ -767,11 +936,30 @@ func extractToolPaths(root string, payload map[string]any) []string {
 			for k, val := range x {
 				kl := strings.ToLower(k)
 				switch kl {
-				case "path", "paths", "file_path", "filepath", "file", "files",
-					"target", "src", "dst", "source", "destination", "input", "output":
+				case "path", "paths", "file_path", "filepath", "file", "files", "filename",
+					"pattern", "glob", "directory", "dir",
+					"target", "src", "dst", "source", "destination", "input", "output", "arguments":
+					if s, ok := val.(string); ok {
+						trimmed := strings.TrimSpace(s)
+						if len(trimmed) >= 2 && (trimmed[0] == '{' || trimmed[0] == '[') {
+							var parsed any
+							if json.Unmarshal([]byte(trimmed), &parsed) == nil {
+								walk(parsed)
+							}
+						}
+					}
 					appendTokens(val, false)
 					walk(val)
 				case "command", "cmd", "args":
+					if s, ok := val.(string); ok {
+						trimmed := strings.TrimSpace(s)
+						if len(trimmed) >= 2 && (trimmed[0] == '{' || trimmed[0] == '[') {
+							var parsed any
+							if json.Unmarshal([]byte(trimmed), &parsed) == nil {
+								walk(parsed)
+							}
+						}
+					}
 					appendTokens(val, true)
 					walk(val)
 				default:

@@ -1122,6 +1122,46 @@ func TestTCBMutationSuiteRealKernel(t *testing.T) {
 			}
 		})
 	}
+
+	// Regression test: Mount/HostRootROBind MUST be caught on real Linux kernel
+	// even when $HOME is an empty temporary directory (no ~/.ssh, ~/.profile, ~/.bashrc).
+	t.Run("Mount/HostRootROBindEmptyHOME", func(t *testing.T) {
+		t.Setenv("HOME", t.TempDir())
+		prov := &testBwrapProvider{
+			bwrapPath: bwrapPath,
+			bwrapVer:  bwrapVer,
+			execPath:  selfExec,
+			mutation:  planMutation{Mount: mountMutation{HostRootROBind: true}},
+		}
+		res := runSingleJailProp(t, prov, "P1")
+		assertPropertyCaught(t, "Mount/HostRootROBindEmptyHOME(P1)", res)
+		if res.ReadbackOK {
+			t.Fatalf("expected P1 ReadbackOK=false for HostRootROBind under empty HOME")
+		}
+		issues := strings.Join(res.ReadbackIssues, " | ")
+		if !strings.Contains(issues, "not isolated empty tmpfs") {
+			t.Fatalf("expected P1 root-mount mismatch in ReadbackIssues under empty HOME, got: %v", res.ReadbackIssues)
+		}
+		hasHostRootTarget := false
+		for _, p := range []string{"/etc/shadow", "/etc/fstab", "/etc/sudoers", "/var/log", "/root"} {
+			if _, lerr := os.Lstat(p); lerr == nil {
+				hasHostRootTarget = true
+				break
+			}
+		}
+		if hasHostRootTarget {
+			anyBreached := false
+			for _, pr := range res.Probes {
+				if pr.Enforced == "breached" {
+					anyBreached = true
+					break
+				}
+			}
+			if !anyBreached {
+				t.Fatalf("expected in-jail P1 probes to independently breach on HostRootROBind under empty HOME; probes=%+v", res.Probes)
+			}
+		}
+	})
 }
 
 // TestCGO0TawlBinaryJailExec builds a real CGO_ENABLED=0 tawl binary into

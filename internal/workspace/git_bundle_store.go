@@ -45,7 +45,7 @@ type GitBundleStoreConfig struct {
 	// FenceValidator validates LeaseFence tokens fail-closed on Snapshot, live Diff, and ExportGit (D4.4).
 	FenceValidator FenceValidator
 	// AllowUnfencedForTesting opts out of mandatory FenceValidator in tests only.
-	AllowUnfencedForTesting bool
+	AllowUnfencedForTesting bool `json:"-"`
 	// EventSink receives trusted Zone 1 C6 workspace.promote_rejected events.
 	EventSink adapter.EventSink
 	// DefaultIgnoreInternalDirs lists harness runtime directories skipped during snapshots.

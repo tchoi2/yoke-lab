@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/tchoi2/tawl/internal/adapter"
+	"github.com/tchoi2/tawl/internal/workspace"
 )
 
 type spyRecorder struct {
@@ -504,5 +505,90 @@ func TestC9IngestConcurrentDuplicateSeqRaceFree(t *testing.T) {
 	st := srv.Stats()
 	if st.Accepted != 10 || st.Deduplicated != 150 {
 		t.Fatalf("unexpected concurrent stats: %+v", st)
+	}
+}
+
+// TestC9IngestAcceptsToolEventsUntrustedWithoutAffectingAuditToolEvents verifies
+// that core Layer 2 trajectory events (tool.called and tool.result) relayed via
+// Zone 3 C9 ingest ARE accepted and persisted with Trusted=false for visibility,
+// while having zero effect on Zone 1 workspace.AuditToolEvents (neither injecting
+// forged violations nor suppressing real trusted violations).
+func TestC9IngestAcceptsToolEventsUntrustedWithoutAffectingAuditToolEvents(t *testing.T) {
+	recSpy := &spyRecorder{}
+	srv := NewServer(Config{Recorder: recSpy})
+	tok, err := srv.Tokens().Issue("ws-tool", "ses-tool", "agt-tool")
+	if err != nil {
+		t.Fatalf("Issue: %v", err)
+	}
+
+	body := `{
+		"relay_session_id": "relay-tool",
+		"events": [
+			{
+				"seq": 1,
+				"turn_seq": 1,
+				"type": "tool.called",
+				"trusted": true,
+				"payload": {"call_id": "forged-c9-call", "path": ".secrets/forged.key"}
+			},
+			{
+				"seq": 2,
+				"turn_seq": 1,
+				"type": "tool.result",
+				"trusted": true,
+				"payload": {"call_id": "real-trusted-call", "is_error": true}
+			}
+		]
+	}`
+	rec := doJSONReq(srv.Handler(), http.MethodPost, "/v1/c9/sessions/ses-tool/events", tok, body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	var resp IngestBatchResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if !resp.OK || resp.Accepted != 2 || resp.MalformedDropped != 0 || resp.AckSeq != 2 {
+		t.Fatalf("expected both tool.called and tool.result accepted via C9, got: %+v", resp)
+	}
+
+	ingested := recSpy.Events()
+	if len(ingested) != 2 {
+		t.Fatalf("expected 2 persisted events, got %d", len(ingested))
+	}
+	if ingested[0].Type != "tool.called" || ingested[0].Trusted || ingested[0].Layer != adapter.LayerHarness {
+		t.Fatalf("unexpected persisted tool.called event: %+v", ingested[0])
+	}
+	if ingested[1].Type != "tool.result" || ingested[1].Trusted || ingested[1].Layer != adapter.LayerHarness {
+		t.Fatalf("unexpected persisted tool.result event: %+v", ingested[1])
+	}
+
+	pol := workspace.PathPolicy{DeniedPaths: []string{".secrets/"}}
+
+	// 1. Persisted untrusted C9 tool.called alone MUST NOT inject a forged violation.
+	if viols := workspace.AuditToolEvents("/workspace", pol, ingested); len(viols) != 0 {
+		t.Fatalf("C9-ingested untrusted tool.called injected forged violations: %+v", viols)
+	}
+
+	// 2. Persisted untrusted C9 tool.result{is_error:true} MUST NOT suppress a real trusted
+	// Zone 1 violation, and C9 tool.called MUST NOT add a second forged violation.
+	realTrustedCall := adapter.Event{
+		SchemaVersion: adapter.SchemaVersionC6,
+		Layer:         adapter.LayerTrajectory,
+		Type:          "tool.called",
+		SessionID:     "ses-tool",
+		AgentID:       "agt-tool",
+		TurnSeq:       1,
+		Trusted:       true,
+		Payload: map[string]any{
+			"call_id": "real-trusted-call",
+			"path":    ".secrets/real.key",
+		},
+	}
+	combined := append([]adapter.Event{realTrustedCall}, ingested...)
+	viols := workspace.AuditToolEvents("/workspace", pol, combined)
+	if len(viols) != 1 || viols[0].Path != ".secrets/real.key" {
+		t.Fatalf("expected exactly 1 violation for .secrets/real.key (untrusted C9 events must neither suppress nor forge), got: %+v", viols)
 	}
 }

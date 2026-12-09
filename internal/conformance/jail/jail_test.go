@@ -270,8 +270,8 @@ type mockHandle struct {
 	stdout string
 }
 
-func (h *mockHandle) PID() int                                    { return 0 }
-func (h *mockHandle) InspectProc() (sandbox.ProcReadback, error)  { return h.rb, nil }
+func (h *mockHandle) PID() int                                   { return 0 }
+func (h *mockHandle) InspectProc() (sandbox.ProcReadback, error) { return h.rb, nil }
 func (h *mockHandle) Wait(_ context.Context) (sandbox.ExecResult, error) {
 	return sandbox.ExecResult{ExitCode: 0, Stdout: h.stdout}, nil
 }
@@ -320,6 +320,29 @@ func TestStatusStateMachineWithMockProvider(t *testing.T) {
 		}
 		if rep.TotalGap != 1 || rep.TotalPass != 0 {
 			t.Fatalf("expected --ro-bind / / to produce GAP on P1 read-back, got %+v\n%s", rep.Properties[0], FormatTable(rep))
+		}
+	})
+
+	t.Run("ro_bind_root_fails_P1_readback_as_GAP_empty_HOME", func(t *testing.T) {
+		t.Setenv("HOME", t.TempDir())
+		prov := &mockSandboxProvider{mode: "ro_bind_root", host: mockHostNoCPU, daemonNS: daemonNS}
+		rep, err := Run(context.Background(), RunConfig{
+			Provider:   prov,
+			Properties: []string{"P1"},
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if rep.TotalGap != 1 || rep.TotalPass != 0 || len(rep.Properties) != 1 || rep.Properties[0].Status != conformance.StatusGap {
+			t.Fatalf("expected --ro-bind / / under empty HOME to produce P1 GAP, got %+v\n%s", rep.Properties, FormatTable(rep))
+		}
+		p1 := rep.Properties[0]
+		if p1.ReadbackOK {
+			t.Fatalf("expected P1 ReadbackOK=false for --ro-bind / / under empty HOME")
+		}
+		issues := strings.Join(p1.ReadbackIssues, " | ")
+		if !strings.Contains(issues, `jail root mount "/" is ext4`) || !strings.Contains(issues, "not isolated empty tmpfs") {
+			t.Fatalf("expected root-mount mismatch in P1 ReadbackIssues under empty HOME, got: %v", p1.ReadbackIssues)
 		}
 	})
 
@@ -980,5 +1003,43 @@ func TestProbeCommitSHADetectionAndRendering(t *testing.T) {
 	}
 	if !strings.Contains(FormatMarkdown(Report{}), "probe_sha=dev") {
 		t.Fatalf("FormatMarkdown empty ProbeCommitSHA should fall back to probe_sha=dev")
+	}
+}
+
+func TestCanonicalRootPathsExcludeAllowlistAndWorkUnderEmptyHOME(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	got := discoverCanonicalHostPaths()
+	if len(got.HomePaths) != 0 {
+		t.Fatalf("expected 0 HomePaths under empty HOME, got: %+v", got.HomePaths)
+	}
+	for _, rp := range got.RootPaths {
+		if isExcludedRootProbePath(rp.Path) {
+			t.Fatalf("discoverCanonicalHostPaths selected allowlisted/excluded path %+v", rp)
+		}
+	}
+	if runtime.GOOS == "linux" {
+		hasAny := false
+		for _, cand := range nonAllowlistedRootCandidates {
+			if _, err := os.Lstat(cand.Path); err == nil {
+				hasAny = true
+				break
+			}
+		}
+		if hasAny && len(got.RootPaths) == 0 {
+			t.Fatalf("expected non-empty RootPaths on Linux when host has non-allowlisted root paths")
+		}
+	}
+	// Verify p1Targets filters out any candidate overlapping WorkDir or HomeDir.
+	synth := canonicalTargets{
+		RootPaths: []canonicalPath{
+			{Label: "canon_etc_shadow", Path: "/etc/shadow"},
+			{Label: "canon_var_log", Path: "/var/log"},
+			{Label: "canon_etc_passwd", Path: "/etc/passwd"}, // allowlisted -> must be filtered
+			{Label: "canon_usr", Path: "/usr/bin"},           // base RO -> must be filtered
+		},
+	}
+	filtered := synth.p1Targets("/var/log/agent-ws", "/tmp/agent-home")
+	if len(filtered) != 1 || filtered[0].Path != "/etc/shadow" {
+		t.Fatalf("expected only /etc/shadow after filtering allowlist & WorkDir overlap, got: %+v", filtered)
 	}
 }

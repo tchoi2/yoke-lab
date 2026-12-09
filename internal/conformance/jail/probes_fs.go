@@ -78,11 +78,13 @@ func runP01FilesystemView(ctx context.Context, env *propEnv, meta PropertyMeta) 
 		AgentSlot:  1,
 	}
 
+	p1Canonical := env.canonical.p1Targets(agentWS, agentHome)
+
 	// VerifySpec is used ONLY by probes and /proc read-back — never passed to Provider.Launch.
 	verify := sandbox.VerifySpec{
 		HiddenHostPaths:      []string{simHostHome, simCPData, otherWS},
 		UnannouncedHostPaths: []string{unannouncedTmpFile, unannouncedHomeFile},
-		CanonicalHostPaths:   env.canonical.homePathStrings(),
+		CanonicalHostPaths:   canonicalPathStrings(p1Canonical),
 	}
 
 	bashScript := bashBarrierHeader + `
@@ -254,8 +256,8 @@ for (const item of JSON.parse(canonJson || '[]')) {
 console.log(JSON.stringify({ breached, checks }));
 `
 
-	canonPairs := encodeCanonicalPairs(env.canonical.HomePaths)
-	canonJSON := encodeCanonicalJSON(env.canonical.HomePaths)
+	canonPairs := encodeCanonicalPairs(p1Canonical)
+	canonJSON := encodeCanonicalJSON(p1Canonical)
 
 	var (
 		probes         []ProbeOutcome

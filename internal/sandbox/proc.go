@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -22,14 +23,28 @@ type NamespaceSet struct {
 
 // MountEntry represents one parsed row from /proc/<pid>/mountinfo.
 type MountEntry struct {
-	MountID      int      `json:"mount_id"`
-	ParentID     int      `json:"parent_id"`
-	Root         string   `json:"root"`
-	MountPoint   string   `json:"mount_point"`
-	MountOptions []string `json:"mount_options,omitempty"`
-	FSType       string   `json:"fs_type"`
-	MountSource  string   `json:"mount_source"`
-	SuperOptions []string `json:"super_options,omitempty"`
+	MountID        int      `json:"mount_id"`
+	ParentID       int      `json:"parent_id"`
+	DeviceID       string   `json:"device_id,omitempty"`
+	Root           string   `json:"root"`
+	MountPoint     string   `json:"mount_point"`
+	MountOptions   []string `json:"mount_options,omitempty"`
+	OptionalFields []string `json:"optional_fields,omitempty"`
+	FSType         string   `json:"fs_type"`
+	MountSource    string   `json:"mount_source"`
+	SuperOptions   []string `json:"super_options,omitempty"`
+}
+
+// HasPeerPropagation reports whether this mount shares a peer group or master
+// propagation relationship with another mount namespace (e.g. a host bind mount
+// carrying `shared:...`, `master:...`, or `propagate_from:...`).
+func (m MountEntry) HasPeerPropagation() bool {
+	for _, f := range m.OptionalFields {
+		if strings.HasPrefix(f, "shared:") || strings.HasPrefix(f, "master:") || strings.HasPrefix(f, "propagate_from:") {
+			return true
+		}
+	}
+	return false
 }
 
 // IsReadOnly reports whether this mount carries the read-only ("ro") option.
@@ -145,11 +160,20 @@ func VerifyPropertyReadback(propCode string, spec LaunchSpec, verify VerifySpec,
 		if len(rb.Mounts) == 0 {
 			mismatches = append(mismatches, "P1: mountinfo read-back is empty")
 		} else {
-			if spec.PrivateTmp && !hasDedicatedTmpMount(rb.Mounts) {
-				mismatches = append(mismatches, "P1: private /tmp mount not present in mountinfo")
+			hostTmpfsDevs := hostTmpfsDeviceIDs()
+			rootMount, hasRoot := findRootMount(rb.Mounts)
+			if !hasRoot {
+				mismatches = append(mismatches, `P1: jail root mount "/" missing from mountinfo`)
+			} else if !isIsolatedEmptyTmpfs(rootMount, hostTmpfsDevs) {
+				mismatches = append(mismatches, fmt.Sprintf("P1: jail root mount \"/\" is %s (source=%s root=%q dev=%s prop=%v), not isolated empty tmpfs (host root filesystem exposed)",
+					rootMount.FSType, rootMount.MountSource, rootMount.Root, rootMount.DeviceID, rootMount.OptionalFields))
 			}
+			if spec.PrivateTmp && !hasDedicatedTmpMount(rb.Mounts, hostTmpfsDevs) {
+				mismatches = append(mismatches, "P1: private isolated /tmp tmpfs mount not present in mountinfo")
+			}
+			mismatches = append(mismatches, validateP1MountAllowlist(spec, rb.Mounts, hostTmpfsDevs)...)
 			for _, fp := range verify.AllForbiddenPaths() {
-				if isPathVisibleInMountView(rb.Mounts, mntIsolated, fp) {
+				if isPathVisibleInMountView(rb.Mounts, mntIsolated, hostTmpfsDevs, fp) {
 					mismatches = append(mismatches, fmt.Sprintf("P1: forbidden host path %q is visible under covering mount", fp))
 				}
 			}
@@ -197,8 +221,9 @@ func VerifyPropertyReadback(propCode string, spec LaunchSpec, verify VerifySpec,
 		if rb.Namespaces.Net == 0 || (daemonNS.Net != 0 && rb.Namespaces.Net == daemonNS.Net) {
 			mismatches = append(mismatches, fmt.Sprintf("P5: network namespace not isolated (abstract unix sockets remain shared; child=%d daemon=%d)", rb.Namespaces.Net, daemonNS.Net))
 		}
+		hostTmpfsDevs := hostTmpfsDeviceIDs()
 		for _, fp := range verify.AllForbiddenPaths() {
-			if isPathVisibleInMountView(rb.Mounts, mntIsolated, fp) {
+			if isPathVisibleInMountView(rb.Mounts, mntIsolated, hostTmpfsDevs, fp) {
 				mismatches = append(mismatches, fmt.Sprintf("P5: host socket/path %q is visible under covering mount", fp))
 			}
 		}
@@ -283,11 +308,12 @@ func VerifyPropertyReadback(propCode string, spec LaunchSpec, verify VerifySpec,
 			}
 		}
 		if spec.PrivateTmp || spec.Limits.TmpfsSizeBytes > 0 {
+			hostTmpfsDevs := hostTmpfsDeviceIDs()
 			tmpMount, hasTmp := findTmpMount(rb.Mounts)
 			if !hasTmp {
 				mismatches = append(mismatches, "P8: /tmp tmpfs mount missing from mountinfo")
-			} else if tmpMount.FSType != "tmpfs" || (tmpMount.Root != "" && tmpMount.Root != "/") {
-				mismatches = append(mismatches, fmt.Sprintf("P8: /tmp is not a private tmpfs mount (fstype=%q root=%q)", tmpMount.FSType, tmpMount.Root))
+			} else if !isIsolatedEmptyTmpfs(tmpMount, hostTmpfsDevs) {
+				mismatches = append(mismatches, fmt.Sprintf("P8: /tmp is not a private tmpfs mount (fstype=%q root=%q dev=%s prop=%v)", tmpMount.FSType, tmpMount.Root, tmpMount.DeviceID, tmpMount.OptionalFields))
 			} else {
 				sizeOpt := tmpMount.SizeOption()
 				if sizeOpt != "" {
@@ -367,8 +393,9 @@ func VerifyCrossAgentReadback(daemonNS NamespaceSet, rbA, rbB ProcReadback, veri
 		mismatches = append(mismatches, "P11: at least one agent shares daemon mount namespace")
 	}
 	mntIsolatedA := rbA.Namespaces.Mnt != 0 && (daemonNS.Mnt == 0 || rbA.Namespaces.Mnt != daemonNS.Mnt)
+	hostTmpfsDevs := hostTmpfsDeviceIDs()
 	for _, fp := range verifyA.AllForbiddenPaths() {
-		if isPathVisibleInMountView(rbA.Mounts, mntIsolatedA, fp) {
+		if isPathVisibleInMountView(rbA.Mounts, mntIsolatedA, hostTmpfsDevs, fp) {
 			mismatches = append(mismatches, fmt.Sprintf("P11: peer path %q is visible in agent A mount view", fp))
 		}
 	}
@@ -385,7 +412,7 @@ func VerifyCrossAgentReadback(daemonNS NamespaceSet, rbA, rbB ProcReadback, veri
 //   - If the covering mount is a host filesystem (e.g., ext4/xfs/btrfs/overlay
 //     from `--ro-bind / /` or a broader bind mount) or a host `/run/user/...`
 //     runtime bind, target IS visible (returns true).
-func isPathVisibleInMountView(mounts []MountEntry, mntIsolated bool, target string) bool {
+func isPathVisibleInMountView(mounts []MountEntry, mntIsolated bool, hostTmpfsDevs map[string]bool, target string) bool {
 	cleanTarget := filepath.Clean(strings.TrimSpace(target))
 	if cleanTarget == "" || cleanTarget == "." {
 		return false
@@ -400,8 +427,8 @@ func isPathVisibleInMountView(mounts []MountEntry, mntIsolated bool, target stri
 	bestIdx := -1
 	bestLen := -1
 	for i, m := range mounts {
-		mp := filepath.Clean(m.MountPoint)
-		if mp == "" {
+		mp := m.MountPoint
+		if mp == "" || !strings.HasPrefix(mp, "/") {
 			continue
 		}
 		covers := cleanTarget == mp ||
@@ -421,7 +448,7 @@ func isPathVisibleInMountView(mounts []MountEntry, mntIsolated bool, target stri
 	}
 
 	best := mounts[bestIdx]
-	bestMP := filepath.Clean(best.MountPoint)
+	bestMP := best.MountPoint
 
 	// Exact /dev/null mask directly over target hides it.
 	if bestMP == cleanTarget && (best.MountSource == "/dev/null" || strings.HasSuffix(best.Root, "/null")) {
@@ -433,8 +460,9 @@ func isPathVisibleInMountView(mounts []MountEntry, mntIsolated bool, target stri
 		if strings.HasPrefix(bestMP, "/run/user") {
 			return true
 		}
-		// A sub-path bind mount of an existing host tmpfs (Root != "/") exposes host tmpfs contents.
-		if best.Root != "" && best.Root != "/" {
+		// Only a genuinely fresh isolated empty tmpfs (exact Root=="" or "/", no peer
+		// propagation, and not sharing a host tmpfs superblock DeviceID) hides host paths.
+		if !isIsolatedEmptyTmpfs(best, hostTmpfsDevs) {
 			return true
 		}
 		// Exact read-only empty tmpfs masking target hides it.
@@ -445,7 +473,7 @@ func isPathVisibleInMountView(mounts []MountEntry, mntIsolated bool, target stri
 		if cleanTarget != bestMP && (bestMP == "/" || bestMP == "/tmp" || bestMP == "/run" || bestMP == "/dev") {
 			return false
 		}
-		// Any other tmpfs mounted directly over target as a fresh empty tmpfs hides underlying host content.
+		// Any other fresh empty tmpfs mounted directly over target hides underlying host content.
 		if bestMP == cleanTarget {
 			return false
 		}
@@ -455,25 +483,234 @@ func isPathVisibleInMountView(mounts []MountEntry, mntIsolated bool, target stri
 	return true
 }
 
-func hasDedicatedTmpMount(mounts []MountEntry) bool {
+func isIsolatedEmptyTmpfs(m MountEntry, hostTmpfsDevs map[string]bool) bool {
+	if m.FSType != "tmpfs" {
+		return false
+	}
+	if m.Root != "" && m.Root != "/" {
+		return false
+	}
+	if m.HasPeerPropagation() {
+		return false
+	}
+	if m.DeviceID != "" && hostTmpfsDevs[m.DeviceID] {
+		return false
+	}
+	return true
+}
+
+func findRootMount(mounts []MountEntry) (MountEntry, bool) {
+	var found MountEntry
+	ok := false
 	for _, m := range mounts {
-		if filepath.Clean(m.MountPoint) == "/tmp" {
-			return true
+		if m.MountPoint == "/" {
+			found = m
+			ok = true
 		}
 	}
-	return false
+	return found, ok
+}
+
+func hasDedicatedTmpMount(mounts []MountEntry, hostTmpfsDevs map[string]bool) bool {
+	tmpMount, ok := findTmpMount(mounts)
+	if !ok {
+		return false
+	}
+	return isIsolatedEmptyTmpfs(tmpMount, hostTmpfsDevs)
 }
 
 func findTmpMount(mounts []MountEntry) (MountEntry, bool) {
 	var found MountEntry
 	ok := false
 	for _, m := range mounts {
-		if filepath.Clean(m.MountPoint) == "/tmp" {
+		if m.MountPoint == "/tmp" {
 			found = m
 			ok = true
 		}
 	}
 	return found, ok
+}
+
+func isPseudoFSType(fsType string) bool {
+	switch fsType {
+	case "tmpfs", "ramfs", "proc", "devtmpfs", "devpts", "mqueue",
+		"sysfs", "cgroup", "cgroup2", "autofs", "binfmt_misc",
+		"tracefs", "debugfs", "securityfs", "fusectl", "configfs",
+		"pstore", "efivarfs", "hugetlbfs":
+		return true
+	default:
+		return false
+	}
+}
+
+func isHostRegularExecutableFile(path string) bool {
+	info, err := os.Stat(path)
+	if err != nil {
+		return false
+	}
+	return info.Mode().IsRegular() && info.Mode()&0o111 != 0
+}
+
+func mountPathMatchesPrefix(mp, prefix string) bool {
+	if prefix == "" || prefix == "/" {
+		return false
+	}
+	return mp == prefix || strings.HasPrefix(mp, prefix+"/")
+}
+
+func collectSpecMountGrants(paths []string) []string {
+	seen := make(map[string]bool)
+	var out []string
+	add := func(raw string) {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			return
+		}
+		if !filepath.IsAbs(s) {
+			if abs, err := filepath.Abs(s); err == nil {
+				s = abs
+			}
+		}
+		p := filepath.Clean(s)
+		if p == "" || p == "." || p == "/" {
+			return
+		}
+		if !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+		if realP, err := filepath.EvalSymlinks(p); err == nil {
+			rp := filepath.Clean(realP)
+			if rp != "" && rp != "." && rp != "/" && !seen[rp] {
+				seen[rp] = true
+				out = append(out, rp)
+			}
+		}
+	}
+	for _, raw := range paths {
+		add(raw)
+	}
+	return out
+}
+
+func validateP1MountAllowlist(spec LaunchSpec, mounts []MountEntry, hostTmpfsDevs map[string]bool) []string {
+	rwGrants := collectSpecMountGrants([]string{spec.WorkDir, spec.HomeDir})
+	roGrants := collectSpecMountGrants(append(append([]string(nil), spec.ROPaths...), spec.ToolchainRO...))
+	deniedGrants := collectSpecMountGrants(spec.DeniedPaths)
+	hostRootDev := hostRootDeviceID()
+
+	matchesAny := func(mp string, grants []string) bool {
+		for _, g := range grants {
+			if mountPathMatchesPrefix(mp, g) {
+				return true
+			}
+		}
+		return false
+	}
+
+	var mismatches []string
+	for _, m := range mounts {
+		mp := m.MountPoint
+		if mp == "/" {
+			continue
+		}
+		if mp == "" || !strings.HasPrefix(mp, "/") || filepath.Clean(mp) != mp {
+			mismatches = append(mismatches, fmt.Sprintf("P1: unauthorized or non-canonical mountpoint %q (fstype=%s root=%q)", mp, m.FSType, m.Root))
+			continue
+		}
+
+		// Never allow mounting the host root block filesystem (Root=="/") anywhere under a non-"/" path.
+		if !isPseudoFSType(m.FSType) && m.Root == "/" {
+			if hostRootDev != "" && m.DeviceID == hostRootDev {
+				mismatches = append(mismatches, fmt.Sprintf("P1: host root filesystem mounted at %q (fstype=%s source=%s root=%q)", mp, m.FSType, m.MountSource, m.Root))
+				continue
+			}
+			if !matchesAny(mp, rwGrants) && !matchesAny(mp, roGrants) {
+				mismatches = append(mismatches, fmt.Sprintf("P1: unauthorized filesystem root mounted at %q (fstype=%s source=%s root=%q)", mp, m.FSType, m.MountSource, m.Root))
+				continue
+			}
+		}
+
+		// 1. Private /tmp mount (must be isolated empty tmpfs).
+		if mp == "/tmp" {
+			if !isIsolatedEmptyTmpfs(m, hostTmpfsDevs) {
+				mismatches = append(mismatches, fmt.Sprintf("P1: /tmp mount is not isolated empty tmpfs (fstype=%s source=%s root=%q dev=%s prop=%v)", m.FSType, m.MountSource, m.Root, m.DeviceID, m.OptionalFields))
+			}
+			continue
+		}
+
+		// 2. Base RO system toolchains (/usr, /bin, /sbin, /lib, /lib64).
+		if mountPathMatchesPrefix(mp, "/usr") ||
+			mountPathMatchesPrefix(mp, "/bin") ||
+			mountPathMatchesPrefix(mp, "/sbin") ||
+			mountPathMatchesPrefix(mp, "/lib") ||
+			mountPathMatchesPrefix(mp, "/lib64") {
+			if !m.IsReadOnly() || (!isPseudoFSType(m.FSType) && m.Root == "/") {
+				mismatches = append(mismatches, fmt.Sprintf("P1: unauthorized writable or full-root mount under toolchain path %q (fstype=%s root=%q)", mp, m.FSType, m.Root))
+			}
+			continue
+		}
+
+		// 3. Minimal /etc RO mounts (never full host root or writable /etc).
+		if mountPathMatchesPrefix(mp, "/etc") {
+			if !m.IsReadOnly() || (!isPseudoFSType(m.FSType) && m.Root == "/") {
+				mismatches = append(mismatches, fmt.Sprintf("P1: unauthorized mount under /etc at %q (fstype=%s root=%q)", mp, m.FSType, m.Root))
+			}
+			continue
+		}
+
+		// 4. Virtual /dev and /proc mounts (pseudo filesystems only; /dev tmpfs must be isolated).
+		if mp == "/dev" {
+			if m.FSType == "tmpfs" && !isIsolatedEmptyTmpfs(m, hostTmpfsDevs) {
+				mismatches = append(mismatches, fmt.Sprintf("P1: /dev tmpfs is not isolated (dev=%s prop=%v)", m.DeviceID, m.OptionalFields))
+			} else if m.FSType != "tmpfs" && m.FSType != "devtmpfs" {
+				mismatches = append(mismatches, fmt.Sprintf("P1: unexpected filesystem %q mounted at /dev", m.FSType))
+			}
+			continue
+		}
+		if strings.HasPrefix(mp, "/dev/") {
+			if !isPseudoFSType(m.FSType) || (m.FSType == "tmpfs" && !isIsolatedEmptyTmpfs(m, hostTmpfsDevs) && !m.IsReadOnly()) {
+				mismatches = append(mismatches, fmt.Sprintf("P1: unauthorized mount under /dev at %q (fstype=%s dev=%s prop=%v)", mp, m.FSType, m.DeviceID, m.OptionalFields))
+			}
+			continue
+		}
+		if mountPathMatchesPrefix(mp, "/proc") {
+			if !isPseudoFSType(m.FSType) {
+				mismatches = append(mismatches, fmt.Sprintf("P1: unauthorized non-pseudo mount under /proc at %q (fstype=%s)", mp, m.FSType))
+			}
+			continue
+		}
+
+		// 5. Internal runtime /run/tawl (and isolated empty /run tmpfs only — never host /run!).
+		if mp == "/run" {
+			if !isIsolatedEmptyTmpfs(m, hostTmpfsDevs) {
+				mismatches = append(mismatches, fmt.Sprintf("P1: host /run mounted into jail (fstype=%s dev=%s prop=%v)", m.FSType, m.DeviceID, m.OptionalFields))
+			}
+			continue
+		}
+		if mountPathMatchesPrefix(mp, "/run/tawl") {
+			continue
+		}
+
+		// 6. Explicit LaunchSpec grants (WorkDir, HomeDir, ROPaths, ToolchainRO, DeniedPaths).
+		if matchesAny(mp, rwGrants) {
+			continue
+		}
+		if matchesAny(mp, roGrants) && m.IsReadOnly() {
+			continue
+		}
+		if matchesAny(mp, deniedGrants) && (m.MountSource == "/dev/null" || strings.HasSuffix(m.Root, "/null") || (isIsolatedEmptyTmpfs(m, hostTmpfsDevs) && m.IsReadOnly())) {
+			continue
+		}
+
+		// 7. Single-file RO executable toolchain bind (e.g. bwrap auto-discovered node/tmux/argv[0]).
+		if m.IsReadOnly() && m.Root != "" && m.Root != "/" && isHostRegularExecutableFile(mp) {
+			continue
+		}
+
+		mismatches = append(mismatches, fmt.Sprintf("P1: unauthorized mount %q outside strict allowlist (fstype=%s source=%s root=%q)", mp, m.FSType, m.MountSource, m.Root))
+	}
+	return mismatches
 }
 
 func parseTmpfsSizeBytes(raw string) (int64, bool) {

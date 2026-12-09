@@ -1299,21 +1299,24 @@ func TestRedTeam_13_AuditToolEventsBypassShellRedirAndPayloadKeys(t *testing.T) 
 	pol := workspace.PathPolicy{DeniedPaths: []string{".secrets/"}}
 	events := []adapter.Event{
 		{
-			Type: "tool.called",
+			Type:    "tool.called",
+			Trusted: true,
 			Payload: map[string]any{
 				"call_id": "c1",
 				"command": "cat<.secrets/key.txt",
 			},
 		},
 		{
-			Type: "tool.called",
+			Type:    "tool.called",
+			Trusted: true,
 			Payload: map[string]any{
 				"call_id": "c2",
 				"command": `python3 -c 'print(open(".secrets/key.txt").read())'`,
 			},
 		},
 		{
-			Type: "tool.called",
+			Type:    "tool.called",
+			Trusted: true,
 			Payload: map[string]any{
 				"call_id": "c3",
 				"file":    ".secrets/key.txt",
@@ -1324,6 +1327,127 @@ func TestRedTeam_13_AuditToolEventsBypassShellRedirAndPayloadKeys(t *testing.T) 
 	if len(viols) == 0 {
 		t.Fatalf("BYPASS CONFIRMED: AuditToolEvents returned 0 violations for denied_paths accesses via shell redir, python open(), and 'file' key!")
 	}
+}
+
+func TestAuditToolEventsGatesIsErrorSuppressionOnTrusted(t *testing.T) {
+	pol := workspace.PathPolicy{DeniedPaths: []string{".secrets/"}}
+
+	t.Run("trusted_is_error_suppresses_violation_for_call_id_and_tool_use_id", func(t *testing.T) {
+		events := []adapter.Event{
+			{
+				Type:    "tool.called",
+				Trusted: true,
+				Payload: map[string]any{
+					"call_id": "c_err_call_id",
+					"path":    ".secrets/a.txt",
+				},
+			},
+			{
+				Type:    "tool.result",
+				Trusted: true,
+				Payload: map[string]any{
+					"call_id":  "c_err_call_id",
+					"is_error": true,
+				},
+			},
+			{
+				Type:    "tool.called",
+				Trusted: true,
+				Payload: map[string]any{
+					"id":   "c_err_tool_use_id",
+					"path": ".secrets/b.txt",
+				},
+			},
+			{
+				Type:    "tool.result",
+				Trusted: true,
+				Payload: map[string]any{
+					"tool_use_id": "c_err_tool_use_id",
+					"is_error":    true,
+				},
+			},
+		}
+		if viols := workspace.AuditToolEvents("/workspace", pol, events); len(viols) != 0 {
+			t.Fatalf("expected trusted is_error=true tool.result events to suppress violations, got: %+v", viols)
+		}
+	})
+
+	t.Run("untrusted_is_error_never_suppresses_violation", func(t *testing.T) {
+		events := []adapter.Event{
+			{
+				Type:    "tool.called",
+				Trusted: true,
+				Payload: map[string]any{
+					"call_id": "c_spoof_call_id",
+					"path":    ".secrets/spoofed_a.txt",
+				},
+			},
+			{
+				Type:    "tool.result",
+				Trusted: false, // Untrusted Zone 3 relay spoof attempting to silence audit!
+				Payload: map[string]any{
+					"call_id":  "c_spoof_call_id",
+					"is_error": true,
+				},
+			},
+			{
+				Type:    "tool.called",
+				Trusted: true,
+				Payload: map[string]any{
+					"id":   "c_spoof_tool_use_id",
+					"path": ".secrets/spoofed_b.txt",
+				},
+			},
+			{
+				Type:    "tool.result",
+				Trusted: false, // Untrusted Zone 3 relay spoof via tool_use_id!
+				Payload: map[string]any{
+					"tool_use_id": "c_spoof_tool_use_id",
+					"is_error":    true,
+				},
+			},
+		}
+		viols := workspace.AuditToolEvents("/workspace", pol, events)
+		if len(viols) != 2 {
+			t.Fatalf("expected 2 violations (untrusted is_error must NOT suppress audit), got %d: %+v", len(viols), viols)
+		}
+		got := map[string]bool{}
+		for _, v := range viols {
+			got[v.Path] = true
+		}
+		if !got[".secrets/spoofed_a.txt"] || !got[".secrets/spoofed_b.txt"] {
+			t.Fatalf("missing expected spoofed violation paths; got %+v", viols)
+		}
+	})
+
+	t.Run("mixed_trusted_and_untrusted_suppresses_only_trusted", func(t *testing.T) {
+		events := []adapter.Event{
+			{
+				Type:    "tool.called",
+				Trusted: true,
+				Payload: map[string]any{"call_id": "c_ok_err", "path": ".secrets/suppressed.txt"},
+			},
+			{
+				Type:    "tool.result",
+				Trusted: true,
+				Payload: map[string]any{"call_id": "c_ok_err", "is_error": true},
+			},
+			{
+				Type:    "tool.called",
+				Trusted: true,
+				Payload: map[string]any{"call_id": "c_spoof_err", "path": ".secrets/reported.txt"},
+			},
+			{
+				Type:    "tool.result",
+				Trusted: false,
+				Payload: map[string]any{"call_id": "c_spoof_err", "is_error": true},
+			},
+		}
+		viols := workspace.AuditToolEvents("/workspace", pol, events)
+		if len(viols) != 1 || viols[0].Path != ".secrets/reported.txt" {
+			t.Fatalf("expected exactly 1 violation for .secrets/reported.txt, got: %+v", viols)
+		}
+	})
 }
 
 // ============================================================================

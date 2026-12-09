@@ -205,7 +205,8 @@ func TestDiffGateAndPromoteCandidateRejectsAndRollsBack(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(dir, "readonly", "new.txt"), []byte("bad"), 0o644)
 	events := []adapter.Event{
 		{
-			Type: "tool.called",
+			Type:    "tool.called",
+			Trusted: true,
 			Payload: map[string]any{
 				"call_id":   "c1",
 				"tool_name": "read",
@@ -213,7 +214,8 @@ func TestDiffGateAndPromoteCandidateRejectsAndRollsBack(t *testing.T) {
 			},
 		},
 		{
-			Type: "tool.result",
+			Type:    "tool.result",
+			Trusted: true,
 			Payload: map[string]any{
 				"call_id":  "c1",
 				"is_error": false,

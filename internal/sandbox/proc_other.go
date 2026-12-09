@@ -28,3 +28,11 @@ func ReadCgroupProcs(cgroupPath string) ([]int, error) {
 func ReadCgroupPIDsStats(cgroupPath string) (int64, int64, bool) {
 	return 0, 0, false
 }
+
+func hostTmpfsDeviceIDs() map[string]bool {
+	return nil
+}
+
+func hostRootDeviceID() string {
+	return ""
+}
