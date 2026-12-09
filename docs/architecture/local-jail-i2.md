@@ -117,7 +117,20 @@ Fail-closed guarantees across the stack:
 2. **Single mapped host UID:** Unprivileged user namespaces map only the invoking user's UID and GID inside the jail. A kernel exploit or sandbox escape yields execution as the invoking host user rather than a separate low-privilege service account.
 3. **Optional `cpu` controller when undelegated:** Cgroup v2 `memory` and `pids` delegation are mandatory `I2` prerequisites, whereas `cpu` delegation is optional. On hosts whose `user@<uid>.service` slice does not delegate `cpu`, `CPUQuota` is omitted and the jail conformance tier reports CPU throttling as `NA` rather than falsely claiming enforcement.
 4. **Disk bounds (`RLIMIT_FSIZE` vs. total workspace usage):** `RLIMIT_FSIZE` limits the maximum size of any single file, not aggregate multi-file consumption on a host-backed bind-mounted workspace. Consequently, aggregate workspace fill is honestly reported as `GAP(disk_total)` in the jail conformance tier (`P08`) until rootless filesystem quotas or a `gate`-tier monitor is added. By contrast, private `/tmp` tmpfs writes are charged against the scope's `memory.max` cgroup limit and are additionally capped via `bwrap --size` when `bubblewrap >= 0.7.0` is installed.
-5. **Egress broker inspection boundary:** The local UDS egress broker provides `CONNECT`-level domain allowlisting plus resolved-IP SSRF and DNS-rebinding protection. It does not terminate TLS or inspect encrypted L7 request/response bodies, so a jailed process can still exfiltrate workspace data to an explicitly allowed domain. L7 inspection, content policies, and perimeter credential injection belong to the future `EgressAndCredBroker` seam.
+5. **Egress broker inspection boundary:** The local UDS egress broker provides `CONNECT`-level domain allowlisting plus resolved-IP SSRF and DNS-rebinding protection. It does not terminate TLS or inspect encrypted L7 request/response bodies, so a jailed process can still exfiltrate workspace data to an explicitly allowed domain. L7 inspection, content policies, and perimeter credential injection belong to the `EgressAndCredBroker` seam and are deferred for local placements (`D4.13` in [workspaces-and-security.md](./workspaces-and-security.md)).
+
+---
+
+### Alternatives considered
+
+The backend was chosen by running the P1–P13 probe spec against four candidates on one probe commit:
+
+| Candidate | Result | Outcome |
+| --- | --- | --- |
+| `bwrap` stack (this design) | 13/13 PASS, launch p50 140 ms | Chosen: distro-packaged, small trusted code, two filesystem layers, Bun runs under the pids cap |
+| nsjail | 13/13 PASS, launch p50 79 ms | Rejected: custom build with no stock AppArmor profile, larger trusted code, Bun crashed at a 256 pids cap |
+| Container platform (rootless Podman) | Blocked by host prerequisites | Rejected for `I2`: an `I3` design that duplicates the control plane and can't express `denied_paths` inside a writable workspace |
+| Deny-list sandbox (`--ro-bind / /`) | 1/13 PASS | Rejected: a deny-list over the whole host is not an `I2` boundary |
 
 ---
 

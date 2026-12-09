@@ -25,7 +25,7 @@ Running many parallel coding agents with today's standalone CLI harnesses hits f
 3. **Unbounded swarm chatter:** Peer-to-peer chat meshes between persistent agents multiply full-context wakeups, burn cold prompt prefixes across reporting hops, and lack global USD budgets or spawn circuit breakers.
 4. **Coupling sessions to one local directory and terminal:** Harnesses assume a single local `cwd` per conversation, fighting multi-repo workspaces, subagent isolation, remote sandboxes, and disposable terminal or web surfaces.
 
-**Core thesis — compose, do not rewrite:** Keep Zone 1 a single static Go binary (`CGO_ENABLED=0`, fewer than 10 direct dependencies, zero Node/Python runtime in the trusted base). Let external harnesses run unmodified inside untrusted execution boundaries behind narrow, versioned contracts, while the control plane owns durable identity, scheduling, budgets, workspace snapshots, and policy compilation.
+**Core thesis — compose, do not rewrite:** Keep Zone 1 a minimal trusted control plane: a server process with no harness code and no npm/PyPI dependency trees, which today ships as one static Go binary (`CGO_ENABLED=0`, 4 direct dependencies). External services such as a database are allowed behind seams. Let external harnesses run unmodified inside untrusted execution boundaries behind narrow, versioned contracts, while the control plane owns durable identity, scheduling, budgets, workspace snapshots, and policy compilation.
 
 ---
 
@@ -33,7 +33,7 @@ Running many parallel coding agents with today's standalone CLI harnesses hits f
 
 | Principle | In one line | Today (`origin/main`) | Where it is defined |
 | --- | --- | --- | --- |
-| **Minimal trusted base** | Zone 1 is one static Go binary (`< 10` direct deps, zero npm/PyPI); heavy third-party harnesses run confined in Zone 3. | Met: 4 direct Go deps (`go.mod`), pure Go SQLite ([current-state.md §1](./current-state.md#1-process-model-and-daemon)). | [workspaces-and-security.md](./workspaces-and-security.md) |
+| **Minimal trusted base** | The Zone 1 process contains no harness code and no npm/PyPI dependency trees; external services are allowed behind seams, and heavy third-party harnesses run confined in Zone 3. | Met: 4 direct Go deps (`go.mod`), pure Go SQLite ([current-state.md §1](./current-state.md#1-process-model-and-daemon)). | [workspaces-and-security.md](./workspaces-and-security.md) |
 | **Separate identity from process** | A durable **Agent** and its **Session** survive when its OS **Process** exits (`0 MB` idle RAM) or swaps harnesses via **Rollover**. | Partial: native sessions are lightweight Go actors; external harness reaping and lazy DB closing are target design ([current-state.md §1–2](./current-state.md#1-process-model-and-daemon)). | [execution-model.md](./execution-model.md), [lifecycle-and-scaling.md](./lifecycle-and-scaling.md) |
 | **Supervisor outside the boundary** | Authoritative liveness, crash detection, credentials, and egress policy sit outside Zone 3; a compromised worker cannot fake progress or read real keys. | Not started: tools execute directly on the host as the daemon's user ([current-state.md §4](./current-state.md#4-tools-and-safety)). | [workspaces-and-security.md](./workspaces-and-security.md) |
 | **Harnesses are black boxes** | Never fork upstream harnesses; drive them via compiled profiles (C7), streaming CLI/ACP protocols (C1), and gateway-level caching (C8). | Partial: read-only Claude Code discovery exists ([current-state.md §8](./current-state.md#8-discovery-and-jump-feed)); external adapters are target design. | [runtime-and-adapters.md](./runtime-and-adapters.md), [agent-design.md](./agent-design.md) |
@@ -58,7 +58,7 @@ The architecture separates **four functional layers** (what each part owns) and 
 | Zone | Trust posture | Holds real credentials? | Contents (Component #) |
 | --- | --- | --- | --- |
 | **UX** | Disposable client | User auth token only | Layer C surfaces (#1) |
-| **Zone 1** | Trusted control plane (static Go, `< 10` deps) | Control-plane / gateway tokens only | Registry & ledger (#2), Orchestrator & wake queue (#3), WorkspaceStore (#4), Policy compiler (#5), Mode A native engine (#6), Trajectory log (#7), Insights (#8) |
+| **Zone 1** | Trusted control plane (no harness code, no npm/PyPI trees) | Control-plane / gateway tokens only | Registry & ledger (#2), Orchestrator & wake queue (#3), WorkspaceStore (#4), Policy compiler (#5), Mode A native engine (#6), Trajectory log (#7), Insights (#8) |
 | **Zone 2** | Trusted perimeter (outside every sandbox; fail-closed) | **Yes** (injected at egress) | `ModelGateway` (#9), `EgressAndCredBroker` (#10), MCP & capability proxy (#11), `SandboxProvider` & inner-jail enforcer (#12) |
 | **Zone 3** | Untrusted execution (unprivileged UID) | **Never** (placeholders only) | Harness workers & adapters (#13), optional workspace relay `wsd` (#14 — always Zone 3, never authoritative for liveness, policy, or spend; C9 events stamped `trusted: false`), `WorkspaceExecutor` hands (#15) |
 
@@ -72,7 +72,7 @@ flowchart TB
         SPEC["AgentSpec@hash (C10) + HarnessDescriptor"]
     end
 
-    subgraph Z1["Zone 1 · Layer B Control Plane (Static Go, <10 Deps)"]
+    subgraph Z1["Zone 1 · Layer B Control Plane (No Harness Code, No npm/PyPI)"]
         C2["2 Agent Registry & Ledger (C5)"]
         C3["3 Orchestrator, Router & Wake Queue (C1)"]
         C4["4 WorkspaceStore & Checkpoints (C3)"]
@@ -207,7 +207,7 @@ Execution proceeds in incremental stages, keeping every stage shippable on a sin
 
 | ID | Decision | Status | Rationale | Alternatives rejected |
 | --- | --- | --- | --- | --- |
-| D0.1 | Keep one static Go control plane (Zone 1, `< 10` deps) supervising unmodified external harnesses (Zone 3) | agreed | Preserves low idle footprint and a tiny auditable TCB without rewriting mature upstream coding harnesses. | Adopting a heavy Node/Python harness as the outer control plane; rewriting all harnesses in Go. |
+| D0.1 | Keep one minimal control plane (Zone 1: a server with no harness code and no npm/PyPI trees in the process) supervising unmodified external harnesses (Zone 3) | agreed | Preserves low idle footprint and a tiny auditable TCB without rewriting mature upstream coding harnesses. | Adopting a heavy Node/Python harness as the outer control plane; rewriting all harnesses in Go. |
 | D0.2 | Separate four functional layers (A Planning, D Agent design, B Execution, C Views) with one-way dependencies | agreed | Keeps `tawl` standalone and reusable across any issue tracker, role library, or terminal/web UX. | Coupling execution entities to one issue tracker's hierarchy or one TUI process. |
 | D0.3 | Isolate all environment-specific integrations behind six explicit extension seams with local defaults | agreed | Lets `tawl` run out of the box on a laptop while plugging cleanly into managed gateways, sandboxes, and credential brokers. | Hardcoding one cloud sandbox, gateway, or tracker into Zone 1. |
 | D0.4 | Make `Agent` (not a separate container) the durable single-owner node; use `Tag` for ownerless grouping | agreed | Eliminates "two trees" confusion while still supporting ownerless peer batches and multi-repo tags. | Separate container entity above `Session`; overloading tracker "workstream" terminology. |
