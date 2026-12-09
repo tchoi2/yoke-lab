@@ -418,31 +418,42 @@ func TestWakeStormSmoothingAndInteractivePriorityReservation(t *testing.T) {
 	defer ds.Close()
 
 	var (
-		mu              sync.Mutex
-		activeWorkers   int
-		maxWorkersSeen  int
-		completedAgents = make(map[string]bool)
-		ownerStartIdx   = -1
-		totalStarts     int
+		mu                        sync.Mutex
+		activeWorkers             int
+		maxWorkersSeen            int
+		completedAgents           = make(map[string]bool)
+		coordRanWithActiveWorkers = -1
 	)
+	releaseWorkers := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() { close(releaseWorkers) })
+	}
 
 	adp := newFakeAdapter("tawl-native")
 	adp.onRun = func(ctx context.Context, req adapter.RunTaskReq, _ int) (adapter.TaskOutcome, error) {
 		isWorker := strings.HasPrefix(req.AgentID, "worker-")
 		mu.Lock()
-		totalStarts++
-		if req.AgentID == "coord-interactive" && ownerStartIdx == -1 {
-			ownerStartIdx = totalStarts
-		}
 		if isWorker {
 			activeWorkers++
 			if activeWorkers > maxWorkersSeen {
 				maxWorkersSeen = activeWorkers
 			}
+		} else if req.AgentID == "coord-interactive" {
+			coordRanWithActiveWorkers = activeWorkers
 		}
 		mu.Unlock()
 
-		time.Sleep(35 * time.Millisecond)
+		if isWorker {
+			select {
+			case <-releaseWorkers:
+			case <-ctx.Done():
+				mu.Lock()
+				activeWorkers--
+				mu.Unlock()
+				return adapter.TaskOutcome{}, ctx.Err()
+			}
+		}
 
 		mu.Lock()
 		if isWorker {
@@ -475,7 +486,7 @@ func TestWakeStormSmoothingAndInteractivePriorityReservation(t *testing.T) {
 	}
 
 	now := time.Now().UTC()
-	// Seed 30 workers first so workers saturate the non-interactive cap (8 - 2 = 6).
+	// (1) Seed 30 workers first; active workers block inside onRun until releaseWorkers closes.
 	for i := 0; i < 30; i++ {
 		id := fmt.Sprintf("worker-%02d", i)
 		if err := ds.UpsertManagedAgent(store.Agent{
@@ -489,20 +500,72 @@ func TestWakeStormSmoothingAndInteractivePriorityReservation(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Seed interactive coordinator right alongside the 30-worker storm.
+
+	orch.Start(context.Background())
+	defer orch.Stop()
+	defer release()
+
+	// (2) Wait until 6 workers saturate nonInteractiveCap = MaxActive(8) - ReservedInteractive(2) = 6
+	// while 24 workers remain queued, then verify maxWorkersSeen stays <= 6 across a short hold.
+	adp.waitForCondition(t, 5*time.Second, "6 workers to saturate non-interactive cap", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return activeWorkers >= 6
+	})
+	ticksAtSat := orch.ReconcileTicks()
+	adp.waitForCondition(t, 5*time.Second, "reconciler ticks while worker cap is saturated", func() bool {
+		return orch.ReconcileTicks() >= ticksAtSat+4
+	})
+	mu.Lock()
+	satActive, satMax, satCompleted := activeWorkers, maxWorkersSeen, len(completedAgents)
+	mu.Unlock()
+	if satActive != 6 || satMax > 6 || satCompleted != 0 {
+		t.Fatalf("unexpected worker saturation state: activeWorkers=%d maxWorkersSeen=%d completed=%d", satActive, satMax, satCompleted)
+	}
+	if got := orch.WakeQueue().ColdBootCount(); got != 6 {
+		t.Fatalf("expected 6 cold boots at worker cap saturation, got %d", got)
+	}
+
+	// (3) Enqueue coord-interactive while all 6 workers remain blocked inside onRun and 24 workers
+	// remain queued; it must start and complete inside a reserved interactive slot before releaseWorkers closes.
+	coordNow := time.Now().UTC()
 	if err := ds.UpsertManagedAgent(store.Agent{
 		ID: "coord-interactive", Name: "coord", Kind: "coordinator", Harness: "tawl-native", State: store.AgentStateSleeping,
-	}, "", "", now); err != nil {
+	}, "", "", coordNow); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := ds.EnqueueInboxAndScheduleWake(store.EnqueueInboxReq{
 		AgentID: "coord-interactive", Mode: "follow_up", Urgency: "immediate", Body: "urgent human prompt",
-	}, now); err != nil {
+	}, coordNow); err != nil {
 		t.Fatal(err)
 	}
 
-	orch.Start(context.Background())
-	defer orch.Stop()
+	adp.waitForCondition(t, 5*time.Second, "coord-interactive to complete in reserved slot while workers are blocked", func() bool {
+		mu.Lock()
+		done := completedAgents["coord-interactive"]
+		mu.Unlock()
+		return done && !orch.isInFlight("coord-interactive")
+	})
+	mu.Lock()
+	gotCoordActive := coordRanWithActiveWorkers
+	gotActive, gotMax := activeWorkers, maxWorkersSeen
+	gotCompletedCount, gotCoordDone := len(completedAgents), completedAgents["coord-interactive"]
+	mu.Unlock()
+	if gotCoordActive != 6 {
+		t.Fatalf("expected coord-interactive to run while 6 workers were active, saw %d", gotCoordActive)
+	}
+	if gotActive != 6 || gotMax > 6 {
+		t.Fatalf("workers violated reserved interactive cap during interactive turn: activeWorkers=%d maxWorkersSeen=%d", gotActive, gotMax)
+	}
+	if gotCompletedCount != 1 || !gotCoordDone {
+		t.Fatalf("expected only coord-interactive completed before releasing workers, got count=%d coordDone=%v", gotCompletedCount, gotCoordDone)
+	}
+	if got := orch.WakeQueue().ColdBootCount(); got != 7 {
+		t.Fatalf("expected 7 cold boots (6 workers + coord-interactive), got %d", got)
+	}
+
+	// (4) Release blocked workers and wait for all 31 storm agents to finish.
+	release()
 
 	adp.waitForCondition(t, 10*time.Second, "all 31 storm agents to finish", func() bool {
 		mu.Lock()
@@ -511,12 +574,13 @@ func TestWakeStormSmoothingAndInteractivePriorityReservation(t *testing.T) {
 	})
 
 	mu.Lock()
-	defer mu.Unlock()
-	if maxWorkersSeen > 6 {
-		t.Fatalf("workers violated reserved interactive cap: maxWorkersSeen=%d > 6", maxWorkersSeen)
+	finalMax, finalCompleted := maxWorkersSeen, len(completedAgents)
+	mu.Unlock()
+	if finalMax > 6 {
+		t.Fatalf("workers violated reserved interactive cap: maxWorkersSeen=%d > 6", finalMax)
 	}
-	if ownerStartIdx < 1 || ownerStartIdx > 6 {
-		t.Fatalf("interactive coordinator was starved by worker storm: started at position %d/31", ownerStartIdx)
+	if finalCompleted != 31 {
+		t.Fatalf("expected 31 completed agents, got %d", finalCompleted)
 	}
 	if orch.WakeQueue().ColdBootCount() != 31 {
 		t.Fatalf("expected 31 cold boots, got %d", orch.WakeQueue().ColdBootCount())
