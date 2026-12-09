@@ -42,6 +42,7 @@ type WorkspaceSnapshot struct {
 	gitStore       *workspace.GitWorktreeStore
 	workspaceID    string
 	baseSnapshotID string
+	fence          workspace.LeaseFence
 	entries        map[string]workspace.DirSnapshotEntry
 	ignoreDirs     []string
 }
@@ -165,15 +166,26 @@ func snapshotWorkspace(root string, pol workspace.PathPolicy, bindGitStore bool)
 	// Attach directly to GitWorktreeStore when root is a git repository/worktree and a policy is bound.
 	if bindGitStore {
 		if _, statErr := os.Lstat(filepath.Join(root, ".git")); statErr == nil {
+			expectedFence := workspace.LeaseFence{
+				SessionKey: "conformance:" + filepath.Clean(root),
+				HolderID:   "conformance-diffgate",
+				FenceToken: 1,
+			}
 			st := workspace.NewGitWorktreeStore(workspace.GitWorktreeStoreConfig{
 				DefaultIgnoreInternalDirs: conformanceIgnoreInternalDirs,
-				AllowUnfencedForTesting:   true,
+				FenceValidator: workspace.FenceValidatorFunc(func(_ context.Context, got workspace.LeaseFence) error {
+					if got.SessionKey != expectedFence.SessionKey || got.HolderID != expectedFence.HolderID || got.FenceToken != expectedFence.FenceToken {
+						return workspace.ErrStaleFence
+					}
+					return nil
+				}),
 			})
 			mh, merr := st.Materialize(context.Background(), workspace.MaterializeReq{
 				RepoPath:           root,
 				WorktreePath:       root,
 				AttachExisting:     true,
 				Policy:             pol,
+				Fence:              expectedFence,
 				IgnoreInternalDirs: conformanceIgnoreInternalDirs,
 			})
 			if merr != nil {
@@ -183,6 +195,7 @@ func snapshotWorkspace(root string, pol workspace.PathPolicy, bindGitStore bool)
 			snap.gitStore = st
 			snap.workspaceID = mh.WorkspaceID
 			snap.baseSnapshotID = mh.BaseSnapshotID
+			snap.fence = expectedFence
 		}
 	}
 
@@ -553,6 +566,7 @@ func CheckDiffGate(root string, before WorkspaceSnapshot, roPaths, deniedPaths [
 			WorkspaceID:    before.workspaceID,
 			BaseSnapshotID: before.baseSnapshotID,
 			Policy:         pol,
+			Fence:          before.fence,
 		})
 	} else {
 		rep, err = workspace.DiffDirectorySnapshots(context.Background(), root, before.entries, pol, before.ignoreDirs)

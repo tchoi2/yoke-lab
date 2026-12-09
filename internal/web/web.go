@@ -17,6 +17,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/tchoi2/tawl/internal/api"
+	"github.com/tchoi2/tawl/internal/c9ingest"
 	"github.com/tchoi2/tawl/internal/config"
 	"github.com/tchoi2/tawl/internal/provider"
 	"github.com/tchoi2/tawl/internal/sessionmanager"
@@ -180,11 +181,26 @@ func (s *Server) hostAndAuthGuard(next http.Handler) http.Handler {
 			}
 		}
 
+		// Zone 3 per-workspace C9 ingest tokens are strictly scoped to the dedicated
+		// ingest-only UDS and MUST be rejected with 403 Forbidden on every control-plane
+		// HTTP/Web route (including loopback and approvals).
+		if s.isIngestTokenRequest(r) {
+			http.Error(w, "Forbidden (C9 ingest token is not valid on control-plane endpoints)", http.StatusForbidden)
+			return
+		}
+
 		// Strictly require Authorization: Bearer <auth_token> for all /v1/approvals routes over TCP
 		// (both GET nonce listing and POST resolution), even from loopback or trusted CIDRs.
 		authedBearer := false
-		if bearer, hasBearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); hasBearer && bearer != "" && s.cfg.AuthToken != "" {
-			authedBearer = subtle.ConstantTimeCompare([]byte(bearer), []byte(s.cfg.AuthToken)) == 1
+		if s.cfg.AuthToken != "" {
+			for _, auth := range r.Header.Values("Authorization") {
+				fields := strings.Fields(strings.TrimSpace(auth))
+				if len(fields) == 2 && strings.EqualFold(fields[0], "bearer") {
+					if subtle.ConstantTimeCompare([]byte(fields[1]), []byte(s.cfg.AuthToken)) == 1 {
+						authedBearer = true
+					}
+				}
+			}
 		}
 		cleanPath := path.Clean(r.URL.Path)
 		if cleanPath == "/v1/approvals" || strings.HasPrefix(cleanPath, "/v1/approvals/") {
@@ -226,6 +242,13 @@ func (s *Server) hostAndAuthGuard(next http.Handler) http.Handler {
 		}))
 		next.ServeHTTP(w, r)
 	})
+}
+
+func (s *Server) isIngestTokenRequest(r *http.Request) bool {
+	if s.apiSrv != nil && s.apiSrv.IsIngestTokenRequest(r) {
+		return true
+	}
+	return c9ingest.RequestHasIngestToken(r, nil)
 }
 
 type ThoughtView struct {

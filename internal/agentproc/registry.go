@@ -29,12 +29,15 @@ type PeerCred struct {
 // stripped from every managed harness and Mode A bash subprocess environment.
 var BlockedHarnessEnvVars = []string{
 	"TAWL_SOCKET",
+	"TAWL_INGEST_SOCKET",
 	"TAWL_TOKEN",
 	"TAWL_AUTH_TOKEN",
 	"TAWL_CONFIG",
 	"TAWL_HOME",
 	"TAWL_DATA_DIR",
 	"TAWL_SERVER",
+	"TAWL_WSD_TOKEN",
+	"TAWL_WSD_INGEST_SOCKET",
 	"OPENCODE_SERVER_PASSWORD",
 	"TMUX",
 	"TMUX_PANE",
@@ -56,6 +59,7 @@ var CrossHarnessCredEnvVars = []string{
 	"TAWL_TOKEN",
 	"TAWL_AUTH_TOKEN",
 	"TAWL_SOCKET",
+	"TAWL_INGEST_SOCKET",
 	"TAWL_AGENT_TOKEN",
 	"TAWL_AGENT_PROCESS",
 	"TAWL_AGENT_ID",
@@ -63,6 +67,8 @@ var CrossHarnessCredEnvVars = []string{
 	"TAWL_HOME",
 	"TAWL_DATA_DIR",
 	"TAWL_SERVER",
+	"TAWL_WSD_TOKEN",
+	"TAWL_WSD_INGEST_SOCKET",
 }
 
 // StripCrossHarnessCreds returns a cloned env map with all cross-harness provider keys,

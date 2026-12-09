@@ -21,6 +21,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/tchoi2/tawl/internal/adapter"
 	"github.com/tchoi2/tawl/internal/agentproc"
+	"github.com/tchoi2/tawl/internal/c9ingest"
 	"github.com/tchoi2/tawl/internal/config"
 	"github.com/tchoi2/tawl/internal/discovery"
 	"github.com/tchoi2/tawl/internal/engine"
@@ -46,6 +47,9 @@ type Server struct {
 	topoCacheTTL  time.Duration
 	topoCachedAt  time.Time
 	topoCachedIn  *topology.BuildInput
+
+	ingestCheckMu    sync.RWMutex
+	ingestTokenCheck func(string) bool
 }
 
 func NewServer(mgr *sessionmanager.Manager, sockPath string) *Server {
@@ -56,6 +60,40 @@ func NewServer(mgr *sessionmanager.Manager, sockPath string) *Server {
 
 func (s *Server) SetOrchestrator(o *orchestrator.Orchestrator) {
 	s.orch = o
+}
+
+// SetIngestTokenChecker registers a Zone 1 C9 ingest token predicate so any request
+// presenting a per-workspace C9 ingest token to control-plane routes is rejected with 403.
+func (s *Server) SetIngestTokenChecker(fn func(string) bool) {
+	s.ingestCheckMu.Lock()
+	s.ingestTokenCheck = fn
+	s.ingestCheckMu.Unlock()
+}
+
+// IsIngestTokenRequest reports whether r carries a Zone 3 C9 ingest token in any
+// Authorization header (case-insensitive scheme/whitespace), X-Tawl-Wsd-Token header,
+// token query parameter, or tawl_auth cookie.
+func (s *Server) IsIngestTokenRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	s.ingestCheckMu.RLock()
+	check := s.ingestTokenCheck
+	s.ingestCheckMu.RUnlock()
+	return c9ingest.RequestHasIngestToken(r, check)
+}
+
+func (s *Server) rejectIngestTokens(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.IsIngestTokenRequest(r) {
+			writeJSON(w, http.StatusForbidden, map[string]string{
+				"error": "c9 ingest token is not permitted on control-plane API",
+				"code":  "c9_ingest_token_forbidden",
+			})
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) Handler() http.Handler {
@@ -109,7 +147,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/specs/compile", s.handleCompileSpec)
 	mux.HandleFunc("GET /v1/specs/{ref...}", s.handleGetSpec)
 	mux.HandleFunc("GET /v1/resolve/{ref...}", s.handleResolveRef)
-	return mux
+	return s.rejectIngestTokens(mux)
 }
 
 func (s *Server) StartUnixSocket() error {

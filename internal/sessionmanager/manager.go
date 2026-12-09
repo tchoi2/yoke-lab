@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/tchoi2/tawl/internal/adapter"
 	"github.com/tchoi2/tawl/internal/config"
 	"github.com/tchoi2/tawl/internal/engine"
 	"github.com/tchoi2/tawl/internal/provider"
@@ -124,6 +125,7 @@ type sessionActor struct {
 	closedCh  chan struct{}
 	stopOnce  sync.Once
 	closeOnce sync.Once
+	trajWG    sync.WaitGroup
 
 	mu          sync.Mutex
 	running     bool
@@ -185,6 +187,23 @@ func (a *sessionActor) snapshotMeta() store.SessionMeta {
 	return a.meta
 }
 
+// pinTrajectoryAccess increments trajWG if the actor is not closing/stopped
+// (and, when rejectArchived is true, not archived), preventing concurrent
+// ArchiveSession/CloseIdleActors/Close from closing a.store while a trajectory
+// read or write is in flight.
+func (a *sessionActor) pinTrajectoryAccess(rejectArchived bool) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closing || a.isStopped() {
+		return false
+	}
+	if rejectArchived && a.meta.Archived {
+		return false
+	}
+	a.trajWG.Add(1)
+	return true
+}
+
 type Manager struct {
 	cfg         config.Config
 	daemon      store.Store
@@ -200,6 +219,7 @@ type Manager struct {
 
 	mu                  sync.Mutex
 	retireMu            sync.Mutex
+	unloadedSessionMu   sync.Mutex
 	actors              map[string]*sessionActor
 	ctx                 context.Context
 	cancel              context.CancelFunc
@@ -208,6 +228,7 @@ type Manager struct {
 	pidAlive            func(int) bool
 	nowFn               func() time.Time
 	crossHarnessSpawner func(ctx context.Context, req tools.CrossHarnessWorkerReq) (tools.CrossHarnessWorkerResp, error)
+	sessionTokenRevoker func(sessionID string) int
 
 	// Optional hooks for deterministic concurrency & crash-recovery tests (nil in production).
 	testAfterStopHook           func(id string)
@@ -280,11 +301,46 @@ func (m *Manager) Close() {
 	m.cancel()
 	m.wg.Wait()
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	actors := make([]*sessionActor, 0, len(m.actors))
 	for _, a := range m.actors {
+		a.mu.Lock()
+		a.closing = true
+		a.mu.Unlock()
+		actors = append(actors, a)
+	}
+	m.mu.Unlock()
+	for _, a := range actors {
+		a.stop()
+		a.trajWG.Wait()
 		_ = a.store.ReleaseLease(m.holderID)
 		_ = a.store.Close()
+		m.mu.Lock()
+		if cur, ok := m.actors[a.meta.ID]; ok && cur == a {
+			delete(m.actors, a.meta.ID)
+		}
+		m.mu.Unlock()
 		a.markClosed()
+	}
+}
+
+// SetSessionTokenRevoker registers a callback (typically c9ingest.TokenRegistry.RevokeSession)
+// invoked automatically when a session is archived or its owning agent is retired.
+func (m *Manager) SetSessionTokenRevoker(fn func(sessionID string) int) {
+	m.mu.Lock()
+	m.sessionTokenRevoker = fn
+	m.mu.Unlock()
+}
+
+func (m *Manager) revokeSessionTokens(sessionID string) {
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		return
+	}
+	m.mu.Lock()
+	fn := m.sessionTokenRevoker
+	m.mu.Unlock()
+	if fn != nil {
+		fn(sid)
 	}
 }
 
@@ -448,32 +504,52 @@ func (m *Manager) ensureActor(id string) (*sessionActor, error) {
 			return a, nil
 		}
 
+		m.unloadedSessionMu.Lock()
+		m.mu.Lock()
+		if a, ok := m.actors[id]; ok {
+			m.mu.Unlock()
+			m.unloadedSessionMu.Unlock()
+			if a.isClosing() {
+				<-a.closedCh
+				continue
+			}
+			a.touch()
+			return a, nil
+		}
+		m.mu.Unlock()
+
 		dbPath := m.cfg.SessionDBPath(id)
 		if _, err := os.Stat(dbPath); err != nil {
+			m.unloadedSessionMu.Unlock()
 			return nil, fmt.Errorf("session %q not found", id)
 		}
 		st, err := store.OpenSessionStore(dbPath)
 		if err != nil {
+			m.unloadedSessionMu.Unlock()
 			return nil, err
 		}
 		if err := st.AcquireLease(m.holderID, "serve", 30*time.Second); err != nil {
 			_ = st.Close()
+			m.unloadedSessionMu.Unlock()
 			return nil, err
 		}
 		meta, err := st.GetMeta()
 		if err != nil {
 			_ = st.Close()
+			m.unloadedSessionMu.Unlock()
 			return nil, err
 		}
 		if meta.Archived {
 			_ = st.ReleaseLease(m.holderID)
 			_ = st.Close()
+			m.unloadedSessionMu.Unlock()
 			return nil, fmt.Errorf("%w: %s", ErrSessionArchived, id)
 		}
 
 		// Note: Do NOT auto-replay or auto-wipe unfinished runs/steps on startup!
 		// If liveRuns > 0 or openSteps > 0 with no runner, DeriveState(false) == "paused" -> awaits explicit Resume!
 		act := m.registerActor(meta, st)
+		m.unloadedSessionMu.Unlock()
 		if act.isClosing() {
 			<-act.closedCh
 			continue
@@ -1562,6 +1638,7 @@ func (m *Manager) ArchiveSession(sessionID string) error {
 	act, err := m.ensureActor(sessionID)
 	if err != nil {
 		if errors.Is(err, ErrSessionArchived) {
+			m.revokeSessionTokens(sessionID)
 			return m.daemon.SyncSessionArchived(sessionID)
 		}
 		return err
@@ -1579,6 +1656,7 @@ func (m *Manager) ArchiveSession(sessionID string) error {
 	}
 	act.closing = true
 	act.mu.Unlock()
+	m.revokeSessionTokens(sessionID)
 
 	defer func() {
 		m.mu.Lock()
@@ -1595,6 +1673,7 @@ func (m *Manager) ArchiveSession(sessionID string) error {
 	// finish so concurrent ensureActor callers block on act.closedCh instead of resurrecting it.
 	act.stop()
 	<-act.doneCh
+	act.trajWG.Wait()
 	if m.testAfterStopHook != nil {
 		m.testAfterStopHook(sessionID)
 	}
@@ -1720,6 +1799,152 @@ func (m *Manager) PendingSubmissions(sessionID string) []store.Submission {
 }
 
 func (m *Manager) DaemonStore() store.Store { return m.daemon }
+
+// RecordUntrustedTrajectoryEvent appends an untrusted Zone 3 C9 event to the target
+// session's trajectory_events log for visibility ONLY. It unconditionally stamps
+// Layer=harness and Trusted=false and NEVER wakes actors or mutates agent liveness,
+// policy, approvals, or spend ledgers.
+func (m *Manager) RecordUntrustedTrajectoryEvent(ev adapter.Event) error {
+	sid := strings.TrimSpace(ev.SessionID)
+	if sid == "" || sid == "." || sid == ".." || strings.ContainsAny(sid, "/\\\x00") {
+		return fmt.Errorf("invalid session_id %q", ev.SessionID)
+	}
+	payloadJSON := "{}"
+	if len(ev.Payload) > 0 {
+		if b, err := json.Marshal(ev.Payload); err == nil {
+			payloadJSON = string(b)
+		}
+	} else if len(ev.RawPayload) > 0 {
+		payloadJSON = string(ev.RawPayload)
+	}
+	ts := ""
+	if !ev.Timestamp.IsZero() {
+		ts = ev.Timestamp.UTC().Format(time.RFC3339Nano)
+	}
+	harness := strings.TrimSpace(ev.Harness)
+	if harness == "" {
+		harness = "wsd"
+	}
+
+	rec := store.TrajectoryEvent{
+		SchemaVersion: store.TrajectorySchemaVersion,
+		Timestamp:     ts,
+		Layer:         store.LayerHarness,
+		Type:          strings.TrimSpace(ev.Type),
+		AgentID:       strings.TrimSpace(ev.AgentID),
+		TaskID:        strings.TrimSpace(ev.TaskID),
+		SessionID:     sid,
+		TurnSeq:       ev.TurnSeq,
+		Harness:       harness,
+		NativeRef:     strings.TrimSpace(ev.NativeRef),
+		Trusted:       false,
+		PayloadJSON:   payloadJSON,
+	}
+
+	for {
+		if err := m.ctx.Err(); err != nil {
+			return err
+		}
+		m.mu.Lock()
+		act, ok := m.actors[sid]
+		m.mu.Unlock()
+		if ok {
+			if act.pinTrajectoryAccess(true) {
+				defer act.trajWG.Done()
+				if meta, merr := act.store.GetMeta(); merr == nil && meta.Archived {
+					return ErrSessionArchived
+				}
+				_, err := act.store.AppendTrajectoryEvent(rec)
+				return err
+			}
+			if act.snapshotMeta().Archived {
+				return ErrSessionArchived
+			}
+			<-act.closedCh
+			continue
+		}
+
+		m.unloadedSessionMu.Lock()
+		m.mu.Lock()
+		_, loadedNow := m.actors[sid]
+		m.mu.Unlock()
+		if loadedNow {
+			m.unloadedSessionMu.Unlock()
+			continue
+		}
+
+		err := func() error {
+			defer m.unloadedSessionMu.Unlock()
+			row, err := m.daemon.GetSessionIndex(sid)
+			if err != nil {
+				return fmt.Errorf("session %q not found: %w", sid, err)
+			}
+			if row.Archived {
+				return ErrSessionArchived
+			}
+			dbPath := m.cfg.SessionDBPath(sid)
+			if _, statErr := os.Stat(dbPath); statErr != nil {
+				if os.IsNotExist(statErr) {
+					return fmt.Errorf("session %q db not found: %w", sid, store.ErrNotFound)
+				}
+				return statErr
+			}
+			st, err := store.OpenSessionStore(dbPath)
+			if err != nil {
+				return err
+			}
+			defer st.Close()
+			meta, merr := st.GetMeta()
+			if merr != nil {
+				return merr
+			}
+			if meta.Archived {
+				return ErrSessionArchived
+			}
+			_, err = st.AppendTrajectoryEvent(rec)
+			return err
+		}()
+		return err
+	}
+}
+
+// ListTrajectoryEvents reads append-only C6 trajectory_events for sessionID without
+// starting or waking a session actor.
+func (m *Manager) ListTrajectoryEvents(sessionID, layer string, afterSeq int64, limit int) ([]store.TrajectoryEvent, error) {
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" || sid == "." || sid == ".." || strings.ContainsAny(sid, "/\\\x00") {
+		return nil, fmt.Errorf("invalid session_id %q", sessionID)
+	}
+	for {
+		if err := m.ctx.Err(); err != nil {
+			return nil, err
+		}
+		m.mu.Lock()
+		act, ok := m.actors[sid]
+		m.mu.Unlock()
+		if ok {
+			if act.pinTrajectoryAccess(false) {
+				defer act.trajWG.Done()
+				return act.store.ListTrajectoryEvents(layer, afterSeq, limit)
+			}
+			<-act.closedCh
+			continue
+		}
+		dbPath := m.cfg.SessionDBPath(sid)
+		if _, statErr := os.Stat(dbPath); statErr != nil {
+			if os.IsNotExist(statErr) {
+				return nil, fmt.Errorf("session %q db not found: %w", sid, store.ErrNotFound)
+			}
+			return nil, statErr
+		}
+		st, err := store.OpenSessionStore(dbPath)
+		if err != nil {
+			return nil, err
+		}
+		defer st.Close()
+		return st.ListTrajectoryEvents(layer, afterSeq, limit)
+	}
+}
 
 // --- tools.SessionController Implementation ---
 
@@ -1896,6 +2121,7 @@ func (m *Manager) CloseIdleActors(now time.Time) int {
 		// the old teardown would then clobber.
 		act.stop()
 		<-act.doneCh
+		act.trajWG.Wait()
 		if m.testAfterStopHook != nil {
 			m.testAfterStopHook(id)
 		}
@@ -2321,6 +2547,7 @@ func (m *Manager) archiveManagedSession(sessionID string) error {
 		if meta.Archived {
 			_ = st.ReleaseLease(archiveHolder)
 			_ = st.Close()
+			m.revokeSessionTokens(sessionID)
 			return nil
 		}
 		if !st.DeriveState(false).IsSettled {
@@ -2333,6 +2560,7 @@ func (m *Manager) archiveManagedSession(sessionID string) error {
 			_ = st.Close()
 			return err
 		}
+		m.revokeSessionTokens(sessionID)
 		if meta.WorktreePath != "" {
 			pruneCleanWorktree(meta.WorktreePath)
 		}
@@ -2432,7 +2660,19 @@ func (m *Manager) RetireAgent(id string, childPolicy store.RetireChildPolicy) (s
 	}
 
 	var archiveErr error
+	revokedSessions := map[string]bool{}
+	revokeOnce := func(sid string) {
+		if sid == "" || revokedSessions[sid] {
+			return
+		}
+		revokedSessions[sid] = true
+		m.revokeSessionTokens(sid)
+	}
+	for _, target := range newlyRetired {
+		revokeOnce(target.ActiveSessionID)
+	}
 	for _, target := range managedTargets {
+		revokeOnce(target.ActiveSessionID)
 		if m.hasActiveSessionDB(target.ActiveSessionID) {
 			if aerr := m.archiveManagedSession(target.ActiveSessionID); aerr != nil && archiveErr == nil {
 				archiveErr = fmt.Errorf("archive managed session %q: %w", target.ActiveSessionID, aerr)

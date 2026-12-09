@@ -1349,11 +1349,21 @@ func DiffDirectorySnapshots(
 	}
 	baseInternals.Digest = digestGitInternals(baseInternals.Entries)
 
-	st := NewGitWorktreeStore(GitWorktreeStoreConfig{
-		AllowUnfencedForTesting: true,
-	})
 	wsID := "ws_dir_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
 	baseSnapID := "snap_base_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
+	ephemeralFence := LeaseFence{
+		SessionKey: "dir-snapshot:" + wsID,
+		HolderID:   "diff-directory-snapshots",
+		FenceToken: 1,
+	}
+	st := NewGitWorktreeStore(GitWorktreeStoreConfig{
+		FenceValidator: FenceValidatorFunc(func(_ context.Context, got LeaseFence) error {
+			if got.SessionKey != ephemeralFence.SessionKey || got.HolderID != ephemeralFence.HolderID || got.FenceToken != ephemeralFence.FenceToken {
+				return ErrStaleFence
+			}
+			return nil
+		}),
+	})
 	now := st.now()
 
 	st.mu.Lock()
@@ -1367,6 +1377,7 @@ func DiffDirectorySnapshots(
 		privateGitDir:         tmpGit,
 		isShadowGitDir:        true,
 		boundPolicy:           canonPol,
+		boundSessionKey:       ephemeralFence.SessionKey,
 		allowEmptyPolicy:      false,
 		ignoreInternalDirs:    normalizeIgnoreDirs(ignoreInternalDirs),
 		baseSnapshotID:        baseSnapID,
@@ -1395,6 +1406,7 @@ func DiffDirectorySnapshots(
 		WorkspaceID:    wsID,
 		BaseSnapshotID: baseSnapID,
 		Policy:         canonPol,
+		Fence:          ephemeralFence,
 	})
 }
 

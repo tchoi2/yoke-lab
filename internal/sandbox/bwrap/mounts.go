@@ -26,6 +26,10 @@ const (
 	// the jail mount view when executing `tawl __jail-exec`.
 	InJailExecPath = "/run/tawl/jail-exec"
 
+	// InJailIngestSocket is the bind-mount target for the dedicated Zone 1 C9
+	// ingest-only Unix domain socket inside the jail mount view.
+	InJailIngestSocket = sandbox.InJailIngestSocket
+
 	// DefaultSyncFD is the default inherited FD number for the pre-exec sync
 	// socketpair inside the jail (cmd.ExtraFiles[0]).
 	DefaultSyncFD = 3
@@ -217,6 +221,19 @@ func buildPlan(spec sandbox.LaunchSpec, argv []string, opts BuildOptions, mut pl
 	brokerSock := cleanAbsPath(spec.Network.BrokerSocket)
 	hasBroker := brokerSock != ""
 
+	var (
+		ingestSock string
+		hasIngest  bool
+	)
+	if strings.TrimSpace(spec.Network.IngestSocket) != "" {
+		validated, verr := validateIngestSocketPath(spec.Network.IngestSocket, brokerSock)
+		if verr != nil {
+			return LaunchPlan{}, verr
+		}
+		ingestSock = validated
+		hasIngest = true
+	}
+
 	inboundDir := cleanAbsPath(spec.Network.InboundSocketDir)
 	inboundTargetPort := spec.Network.InboundTargetPort
 	if inboundTargetPort < 0 || inboundTargetPort > 65535 {
@@ -327,6 +344,18 @@ func buildPlan(spec sandbox.LaunchSpec, argv []string, opts BuildOptions, mut pl
 		}
 		if err != nil {
 			return LaunchPlan{}, fmt.Errorf("build seccomp filter: %w", err)
+		}
+	}
+
+	if !mut.Mount.OmitClearEnv {
+		forbiddenEnv := make(map[string]bool, len(forbiddenControlPlaneEnvKeys))
+		for _, k := range forbiddenControlPlaneEnvKeys {
+			forbiddenEnv[strings.ToUpper(k)] = true
+		}
+		for k := range spec.Env {
+			if forbiddenEnv[strings.ToUpper(strings.TrimSpace(k))] {
+				return LaunchPlan{}, fmt.Errorf("control-plane env %q must not be passed into OS jail (D8.9): %w", k, sandbox.ErrInvalidSpec)
+			}
 		}
 	}
 
@@ -556,12 +585,16 @@ func buildPlan(spec sandbox.LaunchSpec, argv []string, opts BuildOptions, mut pl
 		addLLRule(inJailExec, false, false)
 
 		if hasBroker {
-			bargs = append(bargs, "--bind", brokerSock, broker.InJailBrokerSocket)
+			bargs = append(bargs, "--ro-bind", brokerSock, broker.InJailBrokerSocket)
 			addLLRule(broker.InJailBrokerSocket, true, false)
 		}
 		if hasInbound {
 			bargs = append(bargs, "--bind", inboundDir, broker.InJailInboundDir)
 			addLLRule(broker.InJailInboundDir, true, false)
+		}
+		if hasIngest {
+			bargs = append(bargs, "--ro-bind", ingestSock, InJailIngestSocket)
+			addLLRule(InJailIngestSocket, true, false)
 		}
 
 		// Extra RW bind mounts omit Landlock LL_RW by default so tests can
@@ -664,6 +697,105 @@ func buildPlan(spec sandbox.LaunchSpec, argv []string, opts BuildOptions, mut pl
 		SeccompFD:           seccompFD,
 		HostsFD:             hostsFD,
 	}, nil
+}
+
+var forbiddenControlPlaneEnvKeys = []string{
+	"TAWL_SOCKET",
+	"TAWL_INGEST_SOCKET",
+	"TAWL_AUTH_TOKEN",
+	"TAWL_TOKEN",
+	"TAWL_CONFIG",
+	"TAWL_HOME",
+	"TAWL_DATA_DIR",
+	"TAWL_SERVER",
+}
+
+func validateIngestSocketPath(raw, brokerSock string) (string, error) {
+	if strings.ContainsAny(raw, "\x00\r\n") {
+		return "", fmt.Errorf("ingest_socket %q contains forbidden control characters: %w", raw, sandbox.ErrInvalidSpec)
+	}
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", fmt.Errorf("ingest_socket must not be empty: %w", sandbox.ErrInvalidSpec)
+	}
+	if !filepath.IsAbs(s) {
+		return "", fmt.Errorf("ingest_socket %q must be an absolute path: %w", raw, sandbox.ErrInvalidSpec)
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(s), "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("ingest_socket %q must not contain path traversal: %w", raw, sandbox.ErrInvalidSpec)
+		}
+	}
+
+	cleaned := filepath.Clean(s)
+	if cleaned == "/" || strings.EqualFold(filepath.Base(cleaned), "api.sock") {
+		return "", fmt.Errorf("ingest_socket %q must not reference control-plane api.sock: %w", raw, sandbox.ErrInvalidSpec)
+	}
+
+	parentDir := filepath.Dir(cleaned)
+	realParent, rerr := filepath.EvalSymlinks(parentDir)
+	if rerr != nil {
+		return "", fmt.Errorf("ingest_socket %q parent resolve failed: %v: %w", cleaned, rerr, sandbox.ErrInvalidSpec)
+	}
+	if filepath.Clean(realParent) != parentDir {
+		return "", fmt.Errorf("ingest_socket %q must not traverse symlinked ancestor directory %q: %w", raw, parentDir, sandbox.ErrInvalidSpec)
+	}
+
+	fi, err := os.Lstat(cleaned)
+	if err != nil {
+		return "", fmt.Errorf("ingest_socket %q stat failed: %v: %w", cleaned, err, sandbox.ErrInvalidSpec)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("ingest_socket %q must not be a symlink: %w", cleaned, sandbox.ErrInvalidSpec)
+	}
+	if fi.Mode()&os.ModeSocket == 0 {
+		return "", fmt.Errorf("ingest_socket %q must be a Unix domain socket: %w", cleaned, sandbox.ErrInvalidSpec)
+	}
+	if err := checkSingleLinkSocket(fi); err != nil {
+		return "", fmt.Errorf("ingest_socket %q rejected (%v): %w", raw, err, sandbox.ErrInvalidSpec)
+	}
+
+	// Build exhaustive set of forbidden control-plane and broker socket paths to compare
+	// by BOTH canonical path and inode identity (os.SameFile).
+	var forbiddenPaths []string
+	addForbidden := func(label, p string) {
+		c := cleanAbsPath(p)
+		if c != "" {
+			forbiddenPaths = append(forbiddenPaths, label+"\x00"+c)
+		}
+	}
+	addForbidden("broker_socket", brokerSock)
+	addForbidden("TAWL_SOCKET", os.Getenv("TAWL_SOCKET"))
+	if xdgRun := strings.TrimSpace(os.Getenv("XDG_RUNTIME_DIR")); xdgRun != "" {
+		addForbidden("default_api_sock", filepath.Join(xdgRun, "tawl", "api.sock"))
+	}
+	addForbidden("default_tmp_api_sock", filepath.Join(os.TempDir(), fmt.Sprintf("tawl-%d", os.Getuid()), "api.sock"))
+	if tawlHome := strings.TrimSpace(os.Getenv("TAWL_HOME")); tawlHome != "" {
+		addForbidden("tawl_home_api_sock", filepath.Join(tawlHome, "api.sock"))
+	}
+	if tawlData := strings.TrimSpace(os.Getenv("TAWL_DATA_DIR")); tawlData != "" {
+		addForbidden("tawl_data_api_sock", filepath.Join(tawlData, "api.sock"))
+	}
+
+	for _, entry := range forbiddenPaths {
+		label, cand, _ := strings.Cut(entry, "\x00")
+		candResolved := cand
+		if rp, err := filepath.EvalSymlinks(cand); err == nil && rp != "" {
+			candResolved = filepath.Clean(rp)
+		} else if rd, err := filepath.EvalSymlinks(filepath.Dir(cand)); err == nil && rd != "" {
+			candResolved = filepath.Join(filepath.Clean(rd), filepath.Base(cand))
+		}
+		if cleaned == cand || cleaned == candResolved {
+			return "", fmt.Errorf("ingest_socket %q collides with %s: %w", raw, label, sandbox.ErrInvalidSpec)
+		}
+		if otherFI, serr := os.Stat(cand); serr == nil && os.SameFile(fi, otherFI) {
+			return "", fmt.Errorf("ingest_socket %q shares inode with %s: %w", raw, label, sandbox.ErrInvalidSpec)
+		}
+		if otherFI, serr := os.Lstat(cand); serr == nil && os.SameFile(fi, otherFI) {
+			return "", fmt.Errorf("ingest_socket %q shares inode with %s: %w", raw, label, sandbox.ErrInvalidSpec)
+		}
+	}
+	return cleaned, nil
 }
 
 func validateSocketName(name string) error {

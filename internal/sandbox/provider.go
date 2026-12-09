@@ -57,6 +57,12 @@ type ResourceLimits struct {
 	TmpfsSizeBytes    int64 `json:"tmpfs_size_bytes,omitempty"`
 }
 
+const (
+	// InJailIngestSocket is the bind-mount destination inside the OS jail for the
+	// dedicated Zone 1 C9 ingest-only UDS (strictly separate from control-plane api.sock).
+	InJailIngestSocket = "/run/tawl/ingest.sock"
+)
+
 // NetworkSpec defines network namespace and broker routing constraints (P5, P6).
 type NetworkSpec struct {
 	BlockDirectEgress bool     `json:"block_direct_egress,omitempty"`
@@ -69,6 +75,7 @@ type NetworkSpec struct {
 	InboundSocketDir  string   `json:"inbound_socket_dir,omitempty"`
 	InboundSocketName string   `json:"inbound_socket_name,omitempty"`
 	InboundTargetPort int      `json:"inbound_target_port,omitempty"`
+	IngestSocket      string   `json:"ingest_socket,omitempty"`
 }
 
 // SeccompSpec defines seccomp syscall filter expectations (P10).

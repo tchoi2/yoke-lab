@@ -66,11 +66,12 @@ func (r RemoteServer) Token() string {
 // Config holds global daemon, session, provider, and admission-control settings.
 type Config struct {
 	// Paths & Transport
-	DataDir         string `toml:"data_dir"`
-	SocketPath      string `toml:"socket_path"`
-	ListenAddr      string `toml:"listen_addr"`
-	SpecsDir        string `toml:"specs_dir"`
-	ViewProfilesDir string `toml:"view_profiles_dir"`
+	DataDir          string `toml:"data_dir"`
+	SocketPath       string `toml:"socket_path"`
+	IngestSocketPath string `toml:"ingest_socket_path"`
+	ListenAddr       string `toml:"listen_addr"`
+	SpecsDir         string `toml:"specs_dir"`
+	ViewProfilesDir  string `toml:"view_profiles_dir"`
 
 	// Remote control plane
 	Server        string         `toml:"-"`
@@ -146,6 +147,7 @@ func Default() Config {
 	return Config{
 		DataDir:               dataDir,
 		SocketPath:            sockPath,
+		IngestSocketPath:      os.Getenv("TAWL_INGEST_SOCKET"),
 		ListenAddr:            "0.0.0.0:7070",
 		ViewProfilesDir:       DefaultViewProfilesDir(),
 		AuthToken:             os.Getenv("TAWL_AUTH_TOKEN"),
@@ -375,6 +377,9 @@ func Load(path string) (Config, error) {
 	if v := os.Getenv("TAWL_SOCKET"); v != "" {
 		cfg.SocketPath = v
 	}
+	if v := os.Getenv("TAWL_INGEST_SOCKET"); v != "" {
+		cfg.IngestSocketPath = v
+	}
 	if v := os.Getenv("TAWL_HOME"); v != "" {
 		cfg.DataDir = v
 	}
@@ -445,6 +450,9 @@ func (c *Config) Normalize() {
 	}
 	if strings.TrimSpace(c.ViewProfilesDir) == "" {
 		c.ViewProfilesDir = DefaultViewProfilesDir()
+	}
+	if strings.TrimSpace(c.IngestSocketPath) == "" && strings.TrimSpace(c.SocketPath) != "" {
+		c.IngestSocketPath = filepath.Join(filepath.Dir(c.SocketPath), "ingest.sock")
 	}
 }
 

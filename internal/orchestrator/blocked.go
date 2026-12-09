@@ -24,13 +24,13 @@ type turnEventSink struct {
 
 func (s *turnEventSink) EmitEvent(ev adapter.Event) {
 	ev.AgentID, ev.SessionID, ev.TaskID = firstNonEmpty(ev.AgentID, s.agentID), firstNonEmpty(ev.SessionID, s.sessionID), firstNonEmpty(ev.TaskID, s.taskID)
-	if ev.TurnSeq > 0 {
+	if ev.Trusted && ev.TurnSeq > 0 {
 		s.orch.setAwakeMeta(ev.AgentID, "", false, ev.TurnSeq)
 	}
 	if s.next != nil {
 		s.next.EmitEvent(ev)
 	}
-	if ev.Layer == adapter.LayerLifecycle && ev.Type == "agent.blocked" {
+	if ev.Trusted && ev.Layer == adapter.LayerLifecycle && ev.Type == "agent.blocked" {
 		_, _ = s.orch.HandleBlocked(s.ctx, s.curFence(), ev)
 	}
 }

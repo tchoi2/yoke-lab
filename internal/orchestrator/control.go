@@ -199,6 +199,7 @@ func (o *Orchestrator) Terminate(ctx context.Context, agentID string) error {
 		}
 	}
 	o.clearAwake(agt.ID)
+	o.notifySessionEnded(agt.ActiveSessionID)
 	if fence, ok := o.leader.Fence(); ok && agt.State != store.AgentStateRetired {
 		o.checkLeaseLost(o.cfg.Store.TransitionAgentState(fence, agt.ID, store.AgentStateSleeping, "", nil, o.now()))
 	}
@@ -252,6 +253,7 @@ func (o *Orchestrator) PrepareRetire(ctx context.Context, agentID string, childP
 		_, inflight := o.inFlight[t.ID]
 		o.mu.Unlock()
 		if !live && !inflight {
+			o.notifySessionEnded(t.ActiveSessionID)
 			continue
 		}
 		if adp, aerr := o.cfg.Driver.AdapterFor(t.Harness); aerr == nil {
@@ -263,6 +265,7 @@ func (o *Orchestrator) PrepareRetire(ctx context.Context, agentID string, childP
 			}
 		}
 		o.clearAwake(t.ID)
+		o.notifySessionEnded(t.ActiveSessionID)
 	}
 	return policy, nil
 }

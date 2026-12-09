@@ -199,8 +199,8 @@ func TestBuildPlanBrokerAndInboundValidation(t *testing.T) {
 	if hasArgSeq(plan.BwrapArgs, "--ro-bind", "/etc/hosts", "/etc/hosts") {
 		t.Fatalf("BwrapArgs must replace host /etc/hosts bind when SyntheticHostsBytes is set: %v", plan.BwrapArgs)
 	}
-	if !hasArgSeq(plan.BwrapArgs, "--bind", brokerSock, broker.InJailBrokerSocket) {
-		t.Fatalf("BwrapArgs missing broker socket bind: %v", plan.BwrapArgs)
+	if !hasArgSeq(plan.BwrapArgs, "--ro-bind", brokerSock, broker.InJailBrokerSocket) {
+		t.Fatalf("BwrapArgs missing read-only broker socket bind: %v", plan.BwrapArgs)
 	}
 	if !hasArgSeq(plan.BwrapArgs, "--bind", inboundDir, broker.InJailInboundDir) {
 		t.Fatalf("BwrapArgs missing inbound dir bind: %v", plan.BwrapArgs)

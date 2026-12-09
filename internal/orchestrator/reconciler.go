@@ -17,6 +17,7 @@ import (
 	"github.com/tchoi2/tawl/internal/spec"
 	"github.com/tchoi2/tawl/internal/store"
 	"github.com/tchoi2/tawl/internal/tracker"
+	"github.com/tchoi2/tawl/internal/workspace"
 )
 
 const tsLayout = "2006-01-02T15:04:05.000000000Z"
@@ -39,6 +40,7 @@ type ParentReportPayload struct {
 type Config struct {
 	Store                   store.Store
 	Driver                  PlacementDriver
+	WorkspaceStore          workspace.WorkspaceStore
 	Tracker                 tracker.TrackerLink
 	OutboxDispatcher        OutboxDispatcher
 	Leader                  LeaderConfig
@@ -69,6 +71,7 @@ type Config struct {
 	RolloverTokenThreshold  int64
 	RolloverSummaryCapBytes int
 	OnParentInboxEnqueued   func(parentID string)
+	OnSessionEnded          func(sessionID string)
 	Now                     func() time.Time
 }
 
@@ -208,6 +211,11 @@ func New(cfg Config) (*Orchestrator, error) {
 // RuntimeIsolation returns the effective placement isolation level configured on this orchestrator.
 func (o *Orchestrator) RuntimeIsolation() string {
 	return o.cfg.RuntimeIsolation
+}
+
+// WorkspaceStore returns the configured Contract C3 WorkspaceStore (if any).
+func (o *Orchestrator) WorkspaceStore() workspace.WorkspaceStore {
+	return o.cfg.WorkspaceStore
 }
 
 // Start launches leadership election, reconciler loop, and outbox worker goroutines.
@@ -414,7 +422,17 @@ func (o *Orchestrator) sleepIdleAgent(ctx context.Context, fence store.LeaderFen
 		}
 	}
 	o.clearAwake(agentID)
+	o.notifySessionEnded(agt.ActiveSessionID)
 	return o.cfg.Store.TransitionAgentState(fence, agentID, store.AgentStateSleeping, "", nil, now)
+}
+
+func (o *Orchestrator) notifySessionEnded(sessionID string) {
+	if o.cfg.OnSessionEnded == nil {
+		return
+	}
+	if sid := strings.TrimSpace(sessionID); sid != "" {
+		o.cfg.OnSessionEnded(sid)
+	}
 }
 
 func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.Agent) {
@@ -631,6 +649,7 @@ func (o *Orchestrator) handlePreTurnFailure(fence store.LeaderFence, agent store
 		o.checkLeaseLost(err)
 		return
 	}
+	o.notifySessionEnded(agent.ActiveSessionID)
 	o.notifyOutbox()
 }
 

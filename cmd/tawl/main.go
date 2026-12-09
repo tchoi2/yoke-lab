@@ -19,10 +19,12 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/tchoi2/tawl/internal/acp"
+	"github.com/tchoi2/tawl/internal/adapter"
 	"github.com/tchoi2/tawl/internal/adapter/claudecode"
 	"github.com/tchoi2/tawl/internal/adapter/native"
 	"github.com/tchoi2/tawl/internal/adapter/opencode"
 	"github.com/tchoi2/tawl/internal/api"
+	"github.com/tchoi2/tawl/internal/c9ingest"
 	"github.com/tchoi2/tawl/internal/config"
 	"github.com/tchoi2/tawl/internal/discovery"
 	"github.com/tchoi2/tawl/internal/engine"
@@ -39,6 +41,8 @@ import (
 	"github.com/tchoi2/tawl/internal/topology"
 	"github.com/tchoi2/tawl/internal/tui"
 	"github.com/tchoi2/tawl/internal/web"
+	"github.com/tchoi2/tawl/internal/workspace"
+	"github.com/tchoi2/tawl/internal/wsd"
 )
 
 var (
@@ -48,6 +52,7 @@ var (
 
 func main() {
 	bwrap.MaybeRunJailExec()
+	wsd.MaybeRunWSD()
 	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintf(os.Stderr, "tawl: %v\n", err)
 		os.Exit(1)
@@ -87,7 +92,7 @@ func run(args []string) error {
 	server, args := extractGlobalFlags(args)
 	if len(args) > 0 && server != "" {
 		switch args[0] {
-		case "serve", "service-run", "acp", "install", "uninstall", "setup", "keys", "auth", "conformance":
+		case "serve", "service-run", "acp", "install", "uninstall", "setup", "keys", "auth", "conformance", "wsd", "__wsd":
 			return fmt.Errorf("--server is not supported for %s", args[0])
 		}
 	}
@@ -98,6 +103,11 @@ func run(args []string) error {
 		switch args[0] {
 		case "serve", "service-run":
 			return cmdServe(args[1:])
+		case "wsd", "__wsd":
+			if rc := wsd.RunCLI(args[1:]); rc != 0 {
+				return fmt.Errorf("wsd exited with status %d", rc)
+			}
+			return nil
 		case "sessions", "session":
 			return cmdSessions(args[1:])
 		case "agents", "agent":
@@ -541,11 +551,20 @@ func cmdDirectOrREPL(args []string) error {
 	return tui.RunLocalREPL(context.Background(), eng, st, meta)
 }
 
+func newProductionWorkspaceStore(cfg config.Config, dstore store.Store) *workspace.GitWorktreeStore {
+	return workspace.NewGitWorktreeStore(workspace.GitWorktreeStoreConfig{
+		RootDir:         cfg.WorktreesDir(),
+		PrivateStoreDir: filepath.Join(cfg.DataDir, "workspace-objects"),
+		FenceValidator:  workspace.NewStoreFenceValidator(dstore),
+	})
+}
+
 func cmdServe(args []string) error {
 	fs := flag.NewFlagSet("tawl serve", flag.ContinueOnError)
 	cfgPath := fs.String("config", "", "Path to config.toml")
 	listen := fs.String("listen", "", "HTTP Web UI listen address (e.g. 0.0.0.0:7070)")
 	sock := fs.String("socket", "", "Unix socket path for api.sock")
+	ingestSock := fs.String("ingest-socket", "", "Unix socket path for C9 ingest.sock")
 	archiveAfter := fs.String("archive-after", "", "Auto-archive settled unpinned idle sessions after duration (default 720h = 30d; 0 disables)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -560,6 +579,9 @@ func cmdServe(args []string) error {
 	}
 	if *sock != "" {
 		cfg.SocketPath = *sock
+	}
+	if *ingestSock != "" {
+		cfg.IngestSocketPath = *ingestSock
 	}
 	if *archiveAfter != "" {
 		cfg.ArchiveAfter = *archiveAfter
@@ -630,6 +652,12 @@ func cmdServe(args []string) error {
 	}
 	defer ocAdp.Close()
 
+	wsStore := newProductionWorkspaceStore(cfg, dstore)
+	defer func() { _ = wsStore.Close(context.Background()) }()
+
+	ingestTokens := c9ingest.NewTokenRegistry()
+	mgr.SetSessionTokenRevoker(ingestTokens.RevokeSession)
+
 	defaultWorkDir, _ := os.Getwd()
 	drv := orchestrator.NewLocalPlacementDriver(dstore, defaultWorkDir, natAdp, ccAdp, ocAdp)
 	if activeSandbox != nil {
@@ -638,12 +666,14 @@ func cmdServe(args []string) error {
 	orch, err := orchestrator.New(orchestrator.Config{
 		Store:                 dstore,
 		Driver:                drv,
+		WorkspaceStore:        wsStore,
 		Provider:              prov,
 		SpecIndex:             mgr.SpecIndex(),
 		Descriptors:           mgr.DescriptorCatalog(),
 		RuntimeIsolation:      runtimeIso,
 		DailyBudgetUSD:        cfg.DailyBudgetUSD,
 		OnParentInboxEnqueued: func(id string) { _ = mgr.ReconcileAgentPendingInbox(id) },
+		OnSessionEnded:        func(sid string) { ingestTokens.RevokeSession(sid) },
 	})
 	if err != nil {
 		return err
@@ -676,8 +706,22 @@ func cmdServe(args []string) error {
 	orch.Start(serveCtx)
 	defer orch.Stop()
 
+	ingestSrv := c9ingest.NewServer(c9ingest.Config{
+		SocketPath:             cfg.IngestSocketPath,
+		ControlPlaneSocketPath: cfg.SocketPath,
+		Tokens:                 ingestTokens,
+		Recorder: c9ingest.EventRecorderFunc(func(_ context.Context, ev adapter.Event) error {
+			return mgr.RecordUntrustedTrajectoryEvent(ev)
+		}),
+	})
+	if err := ingestSrv.StartUnixSocket(); err != nil {
+		return err
+	}
+	defer ingestSrv.Close()
+
 	apiSrv := api.NewServer(mgr, cfg.SocketPath)
 	apiSrv.SetOrchestrator(orch)
+	apiSrv.SetIngestTokenChecker(ingestTokens.IsKnownToken)
 	if err := apiSrv.StartUnixSocket(); err != nil {
 		return err
 	}
@@ -696,7 +740,7 @@ func cmdServe(args []string) error {
 		fmt.Fprintln(os.Stderr, w)
 	}
 
-	fmt.Printf("⚡ TAWL server listening:\n  Web UI   : http://%s\n  API Sock : %s\n  Data Dir : %s\n", cfg.ListenAddr, cfg.SocketPath, cfg.DataDir)
+	fmt.Printf("⚡ TAWL server listening:\n  Web UI   : http://%s\n  API Sock : %s\n  Ingest   : %s\n  Data Dir : %s\n", cfg.ListenAddr, cfg.SocketPath, cfg.IngestSocketPath, cfg.DataDir)
 
 	<-serveCtx.Done()
 	fmt.Println("\nShutting down TAWL cleanly...")

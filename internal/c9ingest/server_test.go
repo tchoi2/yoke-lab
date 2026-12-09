@@ -1,0 +1,508 @@
+package c9ingest
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/tchoi2/tawl/internal/adapter"
+)
+
+type spyRecorder struct {
+	mu     sync.Mutex
+	events []adapter.Event
+	err    error
+}
+
+func (s *spyRecorder) RecordC9Event(_ context.Context, ev adapter.Event) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.err != nil {
+		return s.err
+	}
+	s.events = append(s.events, ev)
+	return nil
+}
+
+func (s *spyRecorder) Events() []adapter.Event {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]adapter.Event, len(s.events))
+	copy(out, s.events)
+	return out
+}
+
+type spyAdapterSink struct {
+	mu     sync.Mutex
+	events []adapter.Event
+	usages []adapter.UsageRecord
+}
+
+func (s *spyAdapterSink) EmitEvent(ev adapter.Event) {
+	s.mu.Lock()
+	s.events = append(s.events, ev)
+	s.mu.Unlock()
+}
+
+func (s *spyAdapterSink) EmitUsage(u adapter.UsageRecord) {
+	s.mu.Lock()
+	s.usages = append(s.usages, u)
+	s.mu.Unlock()
+}
+
+func doJSONReq(h http.Handler, method, path, bearer, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, "http://c9.local"+path, strings.NewReader(body))
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestC9IngestTrustedFalseStampingAndAuthoritativeBinding(t *testing.T) {
+	sink := &spyAdapterSink{}
+	srv := NewServer(Config{
+		Recorder: AdapterSinkRecorder{Sink: sink},
+	})
+	tok, err := srv.Tokens().Issue("ws-1", "ses-1", "agt-1")
+	if err != nil {
+		t.Fatalf("Issue: %v", err)
+	}
+	if !HasIngestTokenPrefix(tok) || len(tok) < len(TokenPrefix)+64 {
+		t.Fatalf("unexpected token format: %q", tok)
+	}
+
+	// Zone 3 claims trusted=true and layer=lifecycle; Zone 1 MUST unconditionally stamp
+	// Trusted=false, Layer=harness, and authoritative SessionID/AgentID from the token binding.
+	body := `{
+		"relay_session_id": "relay-1",
+		"events": [
+			{
+				"seq": 1,
+				"layer": "lifecycle",
+				"type": "hook.PreToolUse",
+				"trusted": true,
+				"harness": "claude-code",
+				"payload": {"tool": "bash", "cmd": "echo hi"}
+			}
+		]
+	}`
+	rec := doJSONReq(srv.Handler(), http.MethodPost, "/v1/c9/sessions/ses-1/events", tok, body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	var resp IngestBatchResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if !resp.OK || resp.AckSeq != 1 || resp.Accepted != 1 || resp.SessionID != "ses-1" {
+		t.Fatalf("unexpected resp: %+v", resp)
+	}
+
+	if len(sink.events) != 1 {
+		t.Fatalf("expected 1 recorded event, got %d", len(sink.events))
+	}
+	if len(sink.usages) != 0 {
+		t.Fatalf("C9 ingest must never emit usage records, got %d", len(sink.usages))
+	}
+	got := sink.events[0]
+	if got.Trusted {
+		t.Fatalf("SECURITY VIOLATION: Zone 1 failed to overwrite Trusted=false: %+v", got)
+	}
+	if got.Layer != adapter.LayerHarness {
+		t.Fatalf("Layer=%q want %q", got.Layer, adapter.LayerHarness)
+	}
+	if got.SchemaVersion != adapter.SchemaVersionC6 {
+		t.Fatalf("SchemaVersion=%q want %q", got.SchemaVersion, adapter.SchemaVersionC6)
+	}
+	if got.SessionID != "ses-1" || got.AgentID != "agt-1" {
+		t.Fatalf("authoritative binding mismatch: session=%q agent=%q", got.SessionID, got.AgentID)
+	}
+	if got.Type != "hook.PreToolUse" || got.Harness != "claude-code" {
+		t.Fatalf("unexpected event fields: %+v", got)
+	}
+}
+
+func TestC9IngestCrossSessionAndSpoofedIdentityForbidden(t *testing.T) {
+	spy := &spyRecorder{}
+	srv := NewServer(Config{Recorder: spy})
+	tokA, err := srv.Tokens().Issue("ws-a", "ses-a", "agt-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.Tokens().Issue("ws-b", "ses-b", "agt-b"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Cross-session URL path -> 403 Forbidden.
+	rec := doJSONReq(srv.Handler(), http.MethodPost, "/v1/c9/sessions/ses-b/events", tokA, `{"events":[{"seq":1,"type":"hook.Stop"}]}`)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("cross-session URL: status=%d want 403 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	// 2. Spoofed session_id in event payload -> 403 Forbidden.
+	rec = doJSONReq(srv.Handler(), http.MethodPost, "/v1/c9/sessions/ses-a/events", tokA,
+		`{"events":[{"seq":1,"type":"hook.Stop","session_id":"ses-b"}]}`)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("spoofed session_id: status=%d want 403 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	// 3. Spoofed agent_id in event payload -> 403 Forbidden.
+	rec = doJSONReq(srv.Handler(), http.MethodPost, "/v1/c9/sessions/ses-a/events", tokA,
+		`{"events":[{"seq":1,"type":"hook.Stop","agent_id":"agt-b"}]}`)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("spoofed agent_id: status=%d want 403 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	// 4. Cross-session keepalive -> 403 Forbidden.
+	rec = doJSONReq(srv.Handler(), http.MethodPost, "/v1/c9/sessions/ses-b/keepalive", tokA, `{}`)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("cross-session keepalive: status=%d want 403 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	if got := len(spy.Events()); got != 0 {
+		t.Fatalf("expected 0 events recorded on forbidden attempts, got %d", got)
+	}
+	if st := srv.Stats(); st.ForbiddenRejected != 4 {
+		t.Fatalf("ForbiddenRejected=%d want 4", st.ForbiddenRejected)
+	}
+}
+
+func TestC9IngestSocketBlocksAllNonC9RoutesWith403(t *testing.T) {
+	dir := t.TempDir()
+	apiSock := filepath.Join(dir, "api.sock")
+	ingestDir := filepath.Join(dir, "run")
+	ingestSock := filepath.Join(ingestDir, "ingest.sock")
+
+	// Reject colliding socket path or api.sock filename fail-closed.
+	badSame := NewServer(Config{SocketPath: apiSock, ControlPlaneSocketPath: apiSock})
+	if err := badSame.StartUnixSocket(); err == nil {
+		_ = badSame.Close()
+		t.Fatal("expected StartUnixSocket to reject api.sock collision")
+	}
+
+	srv := NewServer(Config{
+		SocketPath:             ingestSock,
+		ControlPlaneSocketPath: apiSock,
+	})
+	if err := srv.StartUnixSocket(); err != nil {
+		t.Fatalf("StartUnixSocket: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	// Verify 0700 dir and 0600 socket permissions.
+	if di, err := os.Stat(ingestDir); err != nil || di.Mode().Perm() != 0o700 {
+		t.Fatalf("ingest dir mode=%v err=%v, want 0700", di.Mode().Perm(), err)
+	}
+	if si, err := os.Lstat(ingestSock); err != nil || si.Mode()&os.ModeSocket == 0 || si.Mode().Perm() != 0o600 {
+		t.Fatalf("ingest socket mode=%v err=%v, want socket 0600", si.Mode(), err)
+	}
+
+	tok, err := srv.Tokens().Issue("ws-1", "ses-1", "agt-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cli := &http.Client{
+		Transport: &http.Transport{
+			Proxy: nil,
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "unix", ingestSock)
+			},
+		},
+		Timeout: 3 * time.Second,
+	}
+
+	forbiddenReqs := []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodPost, "/v1/approvals/deadbeefnonce", `{"decision":"allow"}`},
+		{http.MethodGet, "/v1/approvals", ""},
+		{http.MethodGet, "/v1/sessions", ""},
+		{http.MethodGet, "/v1/sessions/ses-1", ""},
+		{http.MethodPatch, "/v1/sessions/ses-1/config", `{"model":"x"}`},
+		{http.MethodPost, "/v1/agents/agt-1/retire", `{}`},
+		{http.MethodPost, "/v1/agents/agt-1/wake", `{}`},
+		{http.MethodPost, "/v1/specs/compile", `{}`},
+		{http.MethodGet, "/v1/status", ""},
+		{http.MethodGet, "/v1/c9/sessions/ses-1/events", ""},
+		{http.MethodDelete, "/v1/c9/sessions/ses-1/events", ""},
+		{http.MethodPost, "/v1/c9/sessions/ses-1/events/extra", `{}`},
+		{http.MethodPost, "/v1/c9/sessions/../approvals/nonce", `{}`},
+		{http.MethodGet, "/", ""},
+	}
+	for _, tc := range forbiddenReqs {
+		req, err := http.NewRequest(tc.method, "http://c9.local"+tc.path, strings.NewReader(tc.body))
+		if err != nil {
+			t.Fatalf("NewRequest %s %s: %v", tc.method, tc.path, err)
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		resp, err := cli.Do(req)
+		if err != nil {
+			t.Fatalf("Do %s %s: %v", tc.method, tc.path, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("%s %s on ingest.sock: status=%d want 403 Forbidden", tc.method, tc.path, resp.StatusCode)
+		}
+	}
+
+	// Valid token on GET /v1/c9/health succeeds.
+	reqHealth, _ := http.NewRequest(http.MethodGet, "http://c9.local/v1/c9/health", nil)
+	reqHealth.Header.Set("Authorization", "Bearer "+tok)
+	respHealth, err := cli.Do(reqHealth)
+	if err != nil {
+		t.Fatalf("GET /v1/c9/health: %v", err)
+	}
+	_ = respHealth.Body.Close()
+	if respHealth.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/c9/health: status=%d want 200", respHealth.StatusCode)
+	}
+}
+
+func TestC9IngestAuthAndRevocation(t *testing.T) {
+	srv := NewServer(Config{})
+	tok1, err := srv.Tokens().Issue("ws-1", "ses-1", "agt-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok2, err := srv.Tokens().Issue("ws-2", "ses-2", "agt-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Missing token -> 401.
+	rec := doJSONReq(srv.Handler(), http.MethodPost, "/v1/c9/sessions/ses-1/events", "", `{"events":[{"seq":1,"type":"hook.Stop"}]}`)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("missing token: status=%d want 401", rec.Code)
+	}
+	// Invalid token -> 403.
+	rec = doJSONReq(srv.Handler(), http.MethodPost, "/v1/c9/sessions/ses-1/events", "tawl_c9_invalid", `{"events":[{"seq":1,"type":"hook.Stop"}]}`)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("invalid token: status=%d want 403", rec.Code)
+	}
+
+	// Revoke single token -> 403 on ingest, but IsKnownToken still identifies it as a C9 token.
+	if !srv.Tokens().Revoke(tok1) {
+		t.Fatal("expected Revoke(tok1) to return true")
+	}
+	if !srv.Tokens().IsKnownToken(tok1) {
+		t.Fatal("revoked C9 token must remain recognized by IsKnownToken")
+	}
+	rec = doJSONReq(srv.Handler(), http.MethodPost, "/v1/c9/sessions/ses-1/events", tok1, `{"events":[{"seq":1,"type":"hook.Stop"}]}`)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("revoked token: status=%d want 403", rec.Code)
+	}
+
+	// Session 2 token remains valid until RevokeSession("ses-2").
+	rec = doJSONReq(srv.Handler(), http.MethodGet, "/v1/c9/health", tok2, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("ses-2 health before revoke: status=%d want 200", rec.Code)
+	}
+	if n := srv.Tokens().RevokeSession("ses-2"); n != 1 {
+		t.Fatalf("RevokeSession(ses-2)=%d want 1", n)
+	}
+	rec = doJSONReq(srv.Handler(), http.MethodGet, "/v1/c9/health", tok2, "")
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("ses-2 health after revoke: status=%d want 403", rec.Code)
+	}
+
+	st := srv.Stats()
+	if st.UnauthorizedRejected != 1 || st.ForbiddenRejected != 3 {
+		t.Fatalf("unexpected auth counters: %+v", st)
+	}
+}
+
+func TestC9IngestRateLimitSizeCapMalformedAndDedupe(t *testing.T) {
+	now := time.Date(2026, 12, 9, 8, 0, 0, 0, time.UTC)
+	var nowMu sync.Mutex
+	clock := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		nowMu.Lock()
+		now = now.Add(d)
+		nowMu.Unlock()
+	}
+
+	spy := &spyRecorder{}
+	srv := NewServer(Config{
+		Recorder:        spy,
+		RateLimitPerSec: 2,
+		RateLimitBurst:  3,
+		Now:             clock,
+	})
+	tok, err := srv.Tokens().Issue("ws-1", "ses-1", "agt-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Oversized HTTP body (> 64 KiB) -> 413 + OversizedDropped.
+	hugeBody := `{"events":[{"seq":1,"type":"hook.Big","payload":{"blob":"` + strings.Repeat("x", DefaultMaxRequestBytes+1024) + `"}}]}`
+	rec := doJSONReq(srv.Handler(), http.MethodPost, "/v1/c9/sessions/ses-1/events", tok, hugeBody)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized body: status=%d want 413", rec.Code)
+	}
+	advance(2 * time.Second)
+
+	// 2. Oversized batch (> 32 events) -> 413 + OversizedDropped.
+	var batchItems []string
+	for i := 1; i <= DefaultMaxBatchEvents+1; i++ {
+		batchItems = append(batchItems, fmt.Sprintf(`{"seq":%d,"type":"hook.Tick"}`, i))
+	}
+	rec = doJSONReq(srv.Handler(), http.MethodPost, "/v1/c9/sessions/ses-1/events", tok, `{"events":[`+strings.Join(batchItems, ",")+`]}`)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized batch: status=%d want 413", rec.Code)
+	}
+	advance(2 * time.Second)
+
+	// 3. Single oversized event item (> 16 KiB, inside 64 KiB body cap) -> 413 + OversizedDropped.
+	bigSingle := `{"events":[{"seq":1,"type":"hook.BigItem","payload":{"blob":"` + strings.Repeat("y", DefaultMaxEventBytes+128) + `"}}]}`
+	rec = doJSONReq(srv.Handler(), http.MethodPost, "/v1/c9/sessions/ses-1/events", tok, bigSingle)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized single event: status=%d want 413 (body=%s)", rec.Code, rec.Body.String())
+	}
+	advance(2 * time.Second)
+
+	// 4. Malformed top-level JSON -> 400 + MalformedDropped (never panics).
+	rec = doJSONReq(srv.Handler(), http.MethodPost, "/v1/c9/sessions/ses-1/events", tok, `{not valid json`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("malformed json: status=%d want 400", rec.Code)
+	}
+	advance(2 * time.Second)
+
+	// 5. Mixed batch: 2 valid events + bad type + missing type + non-object payload + bad timestamp + oversized item.
+	mixedBody := `{"relay_session_id":"r1","events":[
+		{"seq":1,"type":"hook.PreToolUse","trusted":true,"payload":{"tool":"read"}},
+		{"seq":"bad-type","type":"hook.Bad"},
+		{"seq":2,"type":""},
+		{"seq":3,"type":"hook.BadPayload","payload":["not-an-object"]},
+		{"seq":4,"type":"hook.BadTS","timestamp":"not-a-timestamp"},
+		{"seq":5,"type":"hook.TooBig","payload":{"blob":"` + strings.Repeat("z", DefaultMaxEventBytes+64) + `"}},
+		{"seq":6,"type":"hook.PostToolUse","payload":{"ok":true}}
+	]}`
+	rec = doJSONReq(srv.Handler(), http.MethodPost, "/v1/c9/sessions/ses-1/events", tok, mixedBody)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("mixed batch: status=%d want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	var resp IngestBatchResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Accepted != 2 || resp.MalformedDropped != 4 || resp.OversizedDropped != 1 || resp.AckSeq != 6 {
+		t.Fatalf("unexpected mixed batch resp: %+v", resp)
+	}
+
+	// 6. Rate limiting: burst=3, 2 tokens consumed by mixed batch, 1 left.
+	// Send duplicate seq=6 + new seq=7 (cost=2 > 1 remaining) -> 429 Too Many Requests!
+	rec = doJSONReq(srv.Handler(), http.MethodPost, "/v1/c9/sessions/ses-1/events", tok,
+		`{"relay_session_id":"r1","events":[{"seq":6,"type":"hook.PostToolUse"},{"seq":7,"type":"hook.Stop"}]}`)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("rate limit exceeded: status=%d want 429 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	// Advance clock by 2s to refill bucket -> retry succeeds, seq=6 is deduplicated, seq=7 accepted!
+	advance(2 * time.Second)
+	rec = doJSONReq(srv.Handler(), http.MethodPost, "/v1/c9/sessions/ses-1/events", tok,
+		`{"relay_session_id":"r1","events":[{"seq":6,"type":"hook.PostToolUse"},{"seq":7,"type":"hook.Stop"}]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("after rate refill: status=%d want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	resp = IngestBatchResponse{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Accepted != 1 || resp.Deduplicated != 1 || resp.AckSeq != 7 {
+		t.Fatalf("unexpected dedupe resp: %+v", resp)
+	}
+
+	// Keepalive frame succeeds and increments counter.
+	advance(1 * time.Second)
+	rec = doJSONReq(srv.Handler(), http.MethodPost, "/v1/c9/sessions/ses-1/keepalive", tok, `{"relay_session_id":"r1","ack_seq":7,"pending":0}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("keepalive: status=%d want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	recorded := spy.Events()
+	if len(recorded) != 3 {
+		t.Fatalf("expected exactly 3 deduplicated events recorded, got %d", len(recorded))
+	}
+	for i, ev := range recorded {
+		if ev.Trusted || ev.Layer != adapter.LayerHarness {
+			t.Fatalf("event[%d] violated untrusted invariant: %+v", i, ev)
+		}
+	}
+
+	st := srv.Stats()
+	if st.Accepted != 3 || st.Deduplicated != 1 || st.Keepalives != 1 || st.RateLimited == 0 || st.MalformedDropped < 5 || st.OversizedDropped < 3 {
+		t.Fatalf("unexpected stats: %+v", st)
+	}
+}
+
+func TestC9IngestConcurrentDuplicateSeqRaceFree(t *testing.T) {
+	var recorded atomic.Int64
+	srv := NewServer(Config{
+		RateLimitPerSec: 10000,
+		RateLimitBurst:  10000,
+		Recorder: EventRecorderFunc(func(_ context.Context, ev adapter.Event) error {
+			if ev.Trusted {
+				return fmt.Errorf("unexpected trusted=true")
+			}
+			recorded.Add(1)
+			return nil
+		}),
+	})
+	tok, err := srv.Tokens().Issue("ws-race", "ses-race", "agt-race")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	body := bytes.NewBufferString(`{"relay_session_id":"r-race","events":[`)
+	for i := 1; i <= 10; i++ {
+		if i > 1 {
+			body.WriteByte(',')
+		}
+		fmt.Fprintf(body, `{"seq":%d,"type":"hook.Tick","trusted":true}`, i)
+	}
+	body.WriteString(`]}`)
+	payload := body.String()
+
+	var wg sync.WaitGroup
+	for g := 0; g < 16; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rec := doJSONReq(srv.Handler(), http.MethodPost, "/v1/c9/sessions/ses-race/events", tok, payload)
+			if rec.Code != http.StatusOK {
+				t.Errorf("concurrent ingest status=%d body=%s", rec.Code, rec.Body.String())
+			}
+		}()
+	}
+	wg.Wait()
+
+	if got := recorded.Load(); got != 10 {
+		t.Fatalf("expected exactly 10 unique events recorded across 16 concurrent retries, got %d", got)
+	}
+	st := srv.Stats()
+	if st.Accepted != 10 || st.Deduplicated != 150 {
+		t.Fatalf("unexpected concurrent stats: %+v", st)
+	}
+}

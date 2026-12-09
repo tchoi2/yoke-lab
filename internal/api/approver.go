@@ -145,20 +145,27 @@ func (s *Server) detectAgentCaller(r *http.Request, peer PeerInfo) (agentID stri
 		}
 	}
 
-	if tok := strings.TrimSpace(r.Header.Get(HeaderAgentToken)); tok != "" {
-		if aid, ok := agentproc.LookupToken(tok); ok {
-			return aid, "header_agent_token", true
+	for _, rawTok := range r.Header.Values(HeaderAgentToken) {
+		if tok := strings.TrimSpace(rawTok); tok != "" {
+			if aid, ok := agentproc.LookupToken(tok); ok {
+				return aid, "header_agent_token", true
+			}
+			return "", "header_agent_token", true
 		}
-		return "", "header_agent_token", true
 	}
-	if strings.TrimSpace(r.Header.Get(HeaderAgentProcess)) != "" {
-		return "", "header_agent_process", true
+	for _, rawProc := range r.Header.Values(HeaderAgentProcess) {
+		if strings.TrimSpace(rawProc) != "" {
+			return "", "header_agent_process", true
+		}
 	}
-	if bearer, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok {
-		bearer = strings.TrimSpace(bearer)
-		if bearer != "" {
-			if aid, matched := agentproc.LookupToken(bearer); matched {
-				return aid, "bearer_agent_token", true
+	for _, auth := range r.Header.Values("Authorization") {
+		fields := strings.Fields(strings.TrimSpace(auth))
+		if len(fields) >= 2 && strings.EqualFold(fields[0], "bearer") {
+			bearer := strings.TrimSpace(fields[1])
+			if bearer != "" {
+				if aid, matched := agentproc.LookupToken(bearer); matched {
+					return aid, "bearer_agent_token", true
+				}
 			}
 		}
 	}
