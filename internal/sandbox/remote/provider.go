@@ -24,6 +24,9 @@ import (
 const (
 	defaultPollInterval  = 5 * time.Second
 	defaultStatusTimeout = 5 * time.Second
+
+	EgressCredentialBoundaryLocalBroker = "local_broker"
+	EgressCredentialBoundaryDelegated   = "delegated"
 )
 
 var (
@@ -35,7 +38,20 @@ var (
 
 	// ErrNotSupported indicates an optional driver capability is unavailable.
 	ErrNotSupported = sandboxdriver.ErrNotSupported
+
+	// ErrInvalidParams indicates invalid or malformed remote sandbox parameters.
+	ErrInvalidParams = sandboxdriver.ErrInvalidParams
 )
+
+// PlacementPolicyRecord records the effective Zone 1 / Zone 2 security posture
+// realized for a remote sandbox placement.
+type PlacementPolicyRecord struct {
+	EgressCredentialBoundary   string `json:"egress_credential_boundary"`
+	EgressProfile              string `json:"egress_profile,omitempty"`
+	AttestationSource          string `json:"attestation_source,omitempty"`
+	DriverPathPolicy           string `json:"driver_path_policy,omitempty"`
+	Zone1DiffGateAuthoritative bool   `json:"zone1_diff_gate_authoritative"`
+}
 
 // Config configures a remote sandbox.Provider connected to an out-of-process driver.
 type Config struct {
@@ -58,6 +74,18 @@ type Config struct {
 	// Defaults to "I3". Any driver reporting lower or unknown isolation fails closed
 	// with sandbox.ErrInsufficientIsolation.
 	MinIsolation string
+
+	// RequireAttestationSource enforces a minimum isolation attestation provenance:
+	//   ""              -> accept absent, "driver_probe", or "control_plane" (default)
+	//   "driver_probe"  -> require "driver_probe" or "control_plane"
+	//   "control_plane" -> require exact "control_plane"
+	// Invalid values fail closed in NewProvider.
+	RequireAttestationSource string
+
+	// AllowDelegatedEgressCredentials explicitly opts this placement into allowing
+	// network.delegate_egress_credentials=true when the driver advertises
+	// capabilities.egress_credential_injection=true. Defaults to false (local broker).
+	AllowDelegatedEgressCredentials bool
 
 	// KeepaliveInterval configures application keepalives (default 60s; must be
 	// within [60s, 120s] unless AllowShortKeepaliveForTesting is true).
@@ -93,20 +121,25 @@ type StateEvent struct {
 
 // SandboxInstance summarizes a provisioned remote sandbox supervised by Provider.
 type SandboxInstance struct {
-	SandboxID         string    `json:"sandbox_id"`
-	RemoteRef         string    `json:"remote_ref,omitempty"`
-	RealizedIsolation string    `json:"realized_isolation"`
-	WorkDir           string    `json:"work_dir,omitempty"`
-	State             string    `json:"state"`
-	CreatedAt         time.Time `json:"created_at"`
+	SandboxID         string                     `json:"sandbox_id"`
+	RemoteRef         string                     `json:"remote_ref,omitempty"`
+	RealizedIsolation string                     `json:"realized_isolation"`
+	WorkDir           string                     `json:"work_dir,omitempty"`
+	State             string                     `json:"state"`
+	CreatedAt         time.Time                  `json:"created_at"`
+	Attestation       *sandboxdriver.Attestation `json:"attestation,omitempty"`
+	PolicyRecord      PlacementPolicyRecord      `json:"policy_record"`
 }
 
 type trackedSandbox struct {
-	instance    SandboxInstance
-	lastPushAt  time.Time
-	pollCancel  context.CancelFunc
-	pollDone    chan struct{}
-	lastEmitted string
+	instance          SandboxInstance
+	requiredMinRank   int
+	realizedRank      int
+	attestationFailed bool
+	lastPushAt        time.Time
+	pollCancel        context.CancelFunc
+	pollDone          chan struct{}
+	lastEmitted       string
 }
 
 type stateSub struct {
@@ -168,6 +201,16 @@ func newProviderCore(cfg Config, client *sandboxdriver.Client) (*Provider, error
 		return nil, fmt.Errorf("remote sandbox provider requires min_isolation >= I3 (got %q): %w", minIso, sandbox.ErrInsufficientIsolation)
 	}
 	cfg.MinIsolation = minIso
+
+	switch cfg.RequireAttestationSource {
+	case "", sandboxdriver.AttestationSourceDriverProbe, sandboxdriver.AttestationSourceControlPlane:
+	default:
+		return nil, fmt.Errorf("invalid require_attestation_source %q (expected \"\", %q, or %q): %w",
+			cfg.RequireAttestationSource,
+			sandboxdriver.AttestationSourceDriverProbe,
+			sandboxdriver.AttestationSourceControlPlane,
+			sandbox.ErrInvalidSpec)
+	}
 
 	if !cfg.DisableKeepalive {
 		if cfg.KeepaliveInterval == 0 {
@@ -240,6 +283,115 @@ func (p *Provider) Client() *sandboxdriver.Client {
 	return p.client
 }
 
+// Handshake returns the negotiated driver.handshake response if connected.
+func (p *Provider) Handshake() (sandboxdriver.HandshakeResp, bool) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.handshake == nil {
+		return sandboxdriver.HandshakeResp{}, false
+	}
+	return cloneHandshakeResp(*p.handshake), true
+}
+
+// SupportsGitWorkspace reports whether the connected driver supports git workspace
+// operations (as_git_bundle and include_git_internals). It returns false before
+// Connect/handshake completes, matching IsolationLevel and Healthy fail-closed
+// pre-connect semantics.
+func (p *Provider) SupportsGitWorkspace() bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.handshake == nil {
+		return false
+	}
+	return p.handshake.Capabilities.SupportsGitWorkspace()
+}
+
+// PolicyRecord returns the recorded Zone 1 / Zone 2 PlacementPolicyRecord for sandboxID.
+func (p *Provider) PolicyRecord(sandboxID string) (PlacementPolicyRecord, bool) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	ts, ok := p.sandboxes[strings.TrimSpace(sandboxID)]
+	if !ok {
+		return PlacementPolicyRecord{}, false
+	}
+	return ts.instance.PolicyRecord, true
+}
+
+// SandboxInstance returns a snapshot copy of the tracked SandboxInstance for sandboxID.
+func (p *Provider) SandboxInstance(sandboxID string) (SandboxInstance, bool) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	ts, ok := p.sandboxes[strings.TrimSpace(sandboxID)]
+	if !ok {
+		return SandboxInstance{}, false
+	}
+	inst := ts.instance
+	inst.Attestation = cloneAttestation(ts.instance.Attestation)
+	return inst, true
+}
+
+func cloneHandshakeResp(h sandboxdriver.HandshakeResp) sandboxdriver.HandshakeResp {
+	cp := h
+	cp.IsolationLevels = append([]string(nil), h.IsolationLevels...)
+	if h.Capabilities.GitWorkspace != nil {
+		cp.Capabilities.GitWorkspace = sandboxdriver.BoolPtr(*h.Capabilities.GitWorkspace)
+	}
+	return cp
+}
+
+func cloneAttestation(a *sandboxdriver.Attestation) *sandboxdriver.Attestation {
+	if a == nil {
+		return nil
+	}
+	cp := *a
+	return &cp
+}
+
+func attestationSatisfies(att *sandboxdriver.Attestation, required string) bool {
+	if required == "" {
+		return att == nil || sandboxdriver.IsValidAttestationSource(att.Source)
+	}
+	if att == nil || !sandboxdriver.IsValidAttestationSource(att.Source) {
+		return false
+	}
+	switch required {
+	case sandboxdriver.AttestationSourceDriverProbe:
+		return att.Source == sandboxdriver.AttestationSourceDriverProbe ||
+			att.Source == sandboxdriver.AttestationSourceControlPlane
+	case sandboxdriver.AttestationSourceControlPlane:
+		return att.Source == sandboxdriver.AttestationSourceControlPlane
+	default:
+		return false
+	}
+}
+
+func validateAttestationTier(att *sandboxdriver.Attestation, requiredMinRank, realizedRank int) error {
+	if att == nil || att.Tier == "" {
+		return nil
+	}
+	if !sandboxdriver.IsValidIsolationLevel(att.Tier) {
+		return fmt.Errorf("invalid attestation.tier %q: %w", att.Tier, sandbox.ErrInsufficientIsolation)
+	}
+	tierRank, ok := sandbox.IsolationRank(att.Tier)
+	if !ok || tierRank < requiredMinRank || tierRank < realizedRank {
+		return fmt.Errorf("attestation.tier %q below required/realized isolation: %w", att.Tier, sandbox.ErrInsufficientIsolation)
+	}
+	return nil
+}
+
+func hasMalformedAttestation(att *sandboxdriver.Attestation) bool {
+	if att == nil {
+		return false
+	}
+	if !sandboxdriver.IsValidAttestationSource(att.Source) {
+		return true
+	}
+	if att.Tier != "" && !sandboxdriver.IsValidIsolationLevel(att.Tier) {
+		return true
+	}
+	return false
+}
+
 // Connect starts the driver subprocess (if not already started), negotiates
 // driver.handshake, verifies that the driver's advertised isolation levels meet
 // Config.MinIsolation fail-closed, and attaches Zone 1 liveness supervision.
@@ -264,7 +416,7 @@ func (p *Provider) Connect(ctx context.Context) (sandboxdriver.HandshakeResp, er
 		return sandboxdriver.HandshakeResp{}, err
 	}
 	if p.connected && p.client != nil && p.client.Alive() && p.handshake != nil {
-		hs := *p.handshake
+		hs := cloneHandshakeResp(*p.handshake)
 		p.mu.RUnlock()
 		return hs, nil
 	}
@@ -324,8 +476,7 @@ func (p *Provider) Connect(ctx context.Context) (sandboxdriver.HandshakeResp, er
 
 	p.mu.Lock()
 	p.client = cli
-	hsCopy := hs
-	hsCopy.IsolationLevels = append([]string(nil), hs.IsolationLevels...)
+	hsCopy := cloneHandshakeResp(hs)
 	p.handshake = &hsCopy
 	p.maxIsolation = maxIso
 	p.connected = true
@@ -333,7 +484,7 @@ func (p *Provider) Connect(ctx context.Context) (sandboxdriver.HandshakeResp, er
 	p.unsubLost = unsubLost
 	p.mu.Unlock()
 
-	return hsCopy, nil
+	return cloneHandshakeResp(hsCopy), nil
 }
 
 // Prerequisites verifies driver reachability, protocol handshake, and required
@@ -385,6 +536,9 @@ func (p *Provider) CreateSandbox(ctx context.Context, req sandboxdriver.CreateSa
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := sandboxdriver.ValidateEgressProfile(req.Network.EgressProfile); err != nil {
+		return SandboxInstance{}, fmt.Errorf("%w (%w)", err, sandbox.ErrInvalidSpec)
+	}
 	if err := p.checkHealthyIfConnected(); err != nil {
 		return SandboxInstance{}, err
 	}
@@ -401,6 +555,12 @@ func (p *Provider) CreateSandbox(ctx context.Context, req sandboxdriver.CreateSa
 	p.mu.RLock()
 	cli := p.client
 	maxIso := p.maxIsolation
+	var hsCaps sandboxdriver.Capabilities
+	var driverName string
+	if p.handshake != nil {
+		hsCaps = p.handshake.Capabilities
+		driverName = p.handshake.Name
+	}
 	p.mu.RUnlock()
 
 	if cli == nil || !cli.Alive() {
@@ -412,10 +572,43 @@ func (p *Provider) CreateSandbox(ctx context.Context, req sandboxdriver.CreateSa
 			maxIso, requiredMin, sandbox.ErrInsufficientIsolation)
 	}
 
+	// Capability-gate named egress profiles BEFORE invoking sandbox.create.
+	if req.Network.EgressProfile != "" && !hsCaps.NamedEgressProfiles {
+		return SandboxInstance{}, fmt.Errorf("remote driver %q does not advertise named_egress_profiles capability (egress_profile=%q): %w",
+			driverName, req.Network.EgressProfile, ErrNotSupported)
+	}
+
+	// Enforce explicit operator opt-in and driver capability for delegated Zone 2 egress credentials.
+	egressBoundary := EgressCredentialBoundaryLocalBroker
+	if req.Network.DelegateEgressCredentials {
+		if !p.cfg.AllowDelegatedEgressCredentials {
+			return SandboxInstance{}, fmt.Errorf("delegated egress credential injection requires AllowDelegatedEgressCredentials opt-in: %w",
+				ErrNotSupported)
+		}
+		if !hsCaps.EgressCredentialInjection {
+			return SandboxInstance{}, fmt.Errorf("remote driver %q does not advertise egress_credential_injection capability: %w",
+				driverName, ErrNotSupported)
+		}
+		egressBoundary = EgressCredentialBoundaryDelegated
+	}
+
+	reapSandbox := func(sbID string) {
+		if strings.TrimSpace(sbID) == "" {
+			return
+		}
+		destroyCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, _ = cli.DestroySandbox(destroyCtx, sbID)
+		cancel()
+	}
+
 	req.MinIsolation = requiredMin
 	resp, err := cli.CreateSandbox(ctx, req)
 	if err != nil {
+		reapSandbox(resp.SandboxID)
 		if errors.Is(err, sandboxdriver.ErrInsufficientIsolation) {
+			return SandboxInstance{}, fmt.Errorf("%v: %w", err, sandbox.ErrInsufficientIsolation)
+		}
+		if hasMalformedAttestation(resp.Attestation) {
 			return SandboxInstance{}, fmt.Errorf("%v: %w", err, sandbox.ErrInsufficientIsolation)
 		}
 		return SandboxInstance{}, err
@@ -425,9 +618,7 @@ func (p *Provider) CreateSandbox(ctx context.Context, req sandboxdriver.CreateSa
 	realizedRaw := strings.TrimSpace(resp.RealizedIsolation)
 	realizedRank, ok := sandbox.IsolationRank(realizedRaw)
 	if realizedRaw == "" || !ok || realizedRank < reqRank {
-		destroyCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_, _ = cli.DestroySandbox(destroyCtx, resp.SandboxID)
-		cancel()
+		reapSandbox(resp.SandboxID)
 		return SandboxInstance{}, fmt.Errorf("remote sandbox %q realized isolation %q below required %s: %w",
 			resp.SandboxID, resp.RealizedIsolation, requiredMin, sandbox.ErrInsufficientIsolation)
 	}
@@ -435,12 +626,27 @@ func (p *Provider) CreateSandbox(ctx context.Context, req sandboxdriver.CreateSa
 		return SandboxInstance{}, errors.New("remote driver returned empty sandbox_id")
 	}
 	if !sandboxdriver.IsValidState(resp.State) {
-		destroyCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_, _ = cli.DestroySandbox(destroyCtx, resp.SandboxID)
-		cancel()
+		reapSandbox(resp.SandboxID)
 		return SandboxInstance{}, fmt.Errorf("remote sandbox %q returned invalid initial state %q", resp.SandboxID, resp.State)
 	}
+	if !attestationSatisfies(resp.Attestation, p.cfg.RequireAttestationSource) {
+		reapSandbox(resp.SandboxID)
+		gotSrc := "<absent>"
+		if resp.Attestation != nil {
+			gotSrc = resp.Attestation.Source
+		}
+		return SandboxInstance{}, fmt.Errorf("remote sandbox %q attestation source %q does not satisfy required %q: %w",
+			resp.SandboxID, gotSrc, p.cfg.RequireAttestationSource, sandbox.ErrInsufficientIsolation)
+	}
+	if err := validateAttestationTier(resp.Attestation, reqRank, realizedRank); err != nil {
+		reapSandbox(resp.SandboxID)
+		return SandboxInstance{}, fmt.Errorf("remote sandbox %q %w", resp.SandboxID, err)
+	}
 
+	attSource := ""
+	if resp.Attestation != nil {
+		attSource = resp.Attestation.Source
+	}
 	inst := SandboxInstance{
 		SandboxID:         resp.SandboxID,
 		RemoteRef:         resp.RemoteRef,
@@ -448,14 +654,26 @@ func (p *Provider) CreateSandbox(ctx context.Context, req sandboxdriver.CreateSa
 		WorkDir:           resp.WorkDir,
 		State:             resp.State,
 		CreatedAt:         time.Now().UTC(),
+		Attestation:       cloneAttestation(resp.Attestation),
+		PolicyRecord: PlacementPolicyRecord{
+			EgressCredentialBoundary:   egressBoundary,
+			EgressProfile:              req.Network.EgressProfile,
+			AttestationSource:          attSource,
+			DriverPathPolicy:           hsCaps.PathPolicy,
+			Zone1DiffGateAuthoritative: true,
+		},
 	}
+	ret := inst
+	ret.Attestation = cloneAttestation(resp.Attestation)
 
 	pollCtx, pollCancel := context.WithCancel(context.Background())
 	ts := &trackedSandbox{
-		instance:    inst,
-		pollCancel:  pollCancel,
-		pollDone:    make(chan struct{}),
-		lastEmitted: inst.State,
+		instance:        inst,
+		requiredMinRank: reqRank,
+		realizedRank:    realizedRank,
+		pollCancel:      pollCancel,
+		pollDone:        make(chan struct{}),
+		lastEmitted:     inst.State,
 	}
 
 	p.mu.Lock()
@@ -485,7 +703,7 @@ func (p *Provider) CreateSandbox(ctx context.Context, req sandboxdriver.CreateSa
 	})
 
 	go p.pollLoop(pollCtx, inst.SandboxID, ts.pollDone)
-	return inst, nil
+	return ret, nil
 }
 
 // DestroySandbox tears down a remote sandbox cleanly and stops its Zone 1 poller.
@@ -610,6 +828,10 @@ func (p *Provider) PollStatus(ctx context.Context, sandboxID string) (StateEvent
 
 	resp, err := cli.SandboxStatus(pollCtx, sandboxID)
 	if err != nil {
+		isAttErr := hasMalformedAttestation(resp.Attestation)
+		if isAttErr {
+			err = fmt.Errorf("%v: %w", err, sandbox.ErrInsufficientIsolation)
+		}
 		ev := StateEvent{
 			SandboxID:  sandboxID,
 			State:      sandboxdriver.StateUnknown,
@@ -617,7 +839,11 @@ func (p *Provider) PollStatus(ctx context.Context, sandboxID string) (StateEvent
 			Source:     "poll",
 			ObservedAt: time.Now().UTC(),
 		}
-		p.recordObservedState(sandboxID, sandboxdriver.StateUnknown, nil, ev.Detail, "poll", ev.ObservedAt, true)
+		if isAttErr {
+			p.recordAttestationFailure(sandboxID, ev.Detail, ev.ObservedAt)
+		} else {
+			p.recordObservedState(sandboxID, sandboxdriver.StateUnknown, nil, ev.Detail, "poll", ev.ObservedAt, true)
+		}
 		return ev, err
 	}
 
@@ -638,6 +864,74 @@ func (p *Provider) PollStatus(ctx context.Context, sandboxID string) (StateEvent
 	if obsAt.IsZero() {
 		obsAt = time.Now().UTC()
 	}
+
+	reqMinRank, _ := sandbox.IsolationRank(p.cfg.MinIsolation)
+	realizedRank := reqMinRank
+	p.mu.RLock()
+	if ts, ok := p.sandboxes[sandboxID]; ok {
+		if ts.requiredMinRank > reqMinRank {
+			reqMinRank = ts.requiredMinRank
+		}
+		if ts.realizedRank > realizedRank {
+			realizedRank = ts.realizedRank
+		}
+	}
+	p.mu.RUnlock()
+
+	if p.cfg.RequireAttestationSource != "" && resp.State == sandboxdriver.StateRunning && resp.Attestation == nil {
+		attErr := fmt.Errorf("remote sandbox %q running status omitted required attestation (%q): %w",
+			sandboxID, p.cfg.RequireAttestationSource, sandbox.ErrInsufficientIsolation)
+		ev := StateEvent{
+			SandboxID:  sandboxID,
+			State:      sandboxdriver.StateUnknown,
+			Detail:     attErr.Error(),
+			Source:     "poll",
+			ObservedAt: obsAt,
+		}
+		p.recordAttestationFailure(sandboxID, ev.Detail, obsAt)
+		return ev, attErr
+	}
+
+	if resp.Attestation != nil {
+		if !attestationSatisfies(resp.Attestation, p.cfg.RequireAttestationSource) {
+			attErr := fmt.Errorf("remote sandbox %q status attestation source %q does not satisfy required %q: %w",
+				sandboxID, resp.Attestation.Source, p.cfg.RequireAttestationSource, sandbox.ErrInsufficientIsolation)
+			ev := StateEvent{
+				SandboxID:  sandboxID,
+				State:      sandboxdriver.StateUnknown,
+				Detail:     attErr.Error(),
+				Source:     "poll",
+				ObservedAt: obsAt,
+			}
+			p.recordAttestationFailure(sandboxID, ev.Detail, obsAt)
+			return ev, attErr
+		}
+		if err := validateAttestationTier(resp.Attestation, reqMinRank, realizedRank); err != nil {
+			attErr := fmt.Errorf("remote sandbox %q status %w", sandboxID, err)
+			ev := StateEvent{
+				SandboxID:  sandboxID,
+				State:      sandboxdriver.StateUnknown,
+				Detail:     attErr.Error(),
+				Source:     "poll",
+				ObservedAt: obsAt,
+			}
+			p.recordAttestationFailure(sandboxID, ev.Detail, obsAt)
+			return ev, attErr
+		}
+	}
+
+	p.mu.Lock()
+	if ts, ok := p.sandboxes[sandboxID]; ok {
+		if resp.Attestation != nil {
+			ts.instance.Attestation = cloneAttestation(resp.Attestation)
+			ts.instance.PolicyRecord.AttestationSource = resp.Attestation.Source
+			ts.attestationFailed = false
+		} else if p.cfg.RequireAttestationSource == "" {
+			ts.attestationFailed = false
+		}
+	}
+	p.mu.Unlock()
+
 	ev := StateEvent{
 		SandboxID:  sandboxID,
 		State:      resp.State,
@@ -731,9 +1025,11 @@ func (p *Provider) Launch(ctx context.Context, spec sandbox.LaunchSpec, argv []s
 			TmpfsSizeBytes:    spec.Limits.TmpfsSizeBytes,
 		},
 		Network: sandboxdriver.NetworkConfig{
-			BlockDirectEgress: spec.Network.BlockDirectEgress,
-			BlockHostLoopback: spec.Network.BlockHostLoopback,
-			AllowedDomains:    append([]string(nil), spec.Network.VirtualHosts...),
+			BlockDirectEgress:         spec.Network.BlockDirectEgress,
+			BlockHostLoopback:         spec.Network.BlockHostLoopback,
+			EgressProfile:             spec.Network.EgressProfile,
+			AllowedDomains:            append([]string(nil), spec.Network.VirtualHosts...),
+			DelegateEgressCredentials: spec.Network.DelegateEgressCredentials,
 		},
 		Env: spec.Env,
 	})
@@ -936,7 +1232,8 @@ func (p *Provider) pollLoop(ctx context.Context, sandboxID string, done chan str
 			ts, ok := p.sandboxes[sandboxID]
 			unhealthy := p.unhealthy || p.closed
 			var recentPush bool
-			if ok && !ts.lastPushAt.IsZero() && time.Since(ts.lastPushAt) < p.cfg.PollInterval {
+			if ok && p.cfg.RequireAttestationSource == "" && !ts.attestationFailed &&
+				!ts.lastPushAt.IsZero() && time.Since(ts.lastPushAt) < p.cfg.PollInterval {
 				recentPush = true
 			}
 			p.mu.RUnlock()
@@ -968,9 +1265,48 @@ func (p *Provider) handlePushState(n sandboxdriver.SandboxStateNotif) {
 		p.mu.Unlock()
 		return
 	}
-	ts.lastPushAt = time.Now()
+	if ts.attestationFailed && (state == sandboxdriver.StateRunning || state == sandboxdriver.StateSuspended) {
+		p.mu.Unlock()
+		return
+	}
+	if !ts.attestationFailed {
+		ts.lastPushAt = time.Now()
+	}
+	shouldEmit := state == sandboxdriver.StateUnknown
+	ts.instance.State = state
+	if ts.lastEmitted != state {
+		ts.lastEmitted = state
+		shouldEmit = true
+	}
 	p.mu.Unlock()
-	p.recordObservedState(n.SandboxID, state, n.ExitCode, detail, "push", obsAt, state == sandboxdriver.StateUnknown)
+	if shouldEmit {
+		p.emitState(StateEvent{
+			SandboxID:  n.SandboxID,
+			State:      state,
+			ExitCode:   n.ExitCode,
+			Detail:     detail,
+			Source:     "push",
+			ObservedAt: obsAt,
+		})
+	}
+}
+
+func (p *Provider) recordAttestationFailure(sandboxID, detail string, obsAt time.Time) {
+	p.mu.Lock()
+	if ts, ok := p.sandboxes[sandboxID]; ok {
+		ts.attestationFailed = true
+		ts.instance.State = sandboxdriver.StateUnknown
+		ts.lastEmitted = sandboxdriver.StateUnknown
+	}
+	p.mu.Unlock()
+
+	p.emitState(StateEvent{
+		SandboxID:  sandboxID,
+		State:      sandboxdriver.StateUnknown,
+		Detail:     detail,
+		Source:     "poll",
+		ObservedAt: obsAt,
+	})
 }
 
 func (p *Provider) handleDriverLost(err error) {

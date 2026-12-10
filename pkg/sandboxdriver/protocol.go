@@ -12,6 +12,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -29,6 +31,9 @@ const (
 
 	// DefaultMaxMessageBytes is the default per-frame NDJSON line limit (64 MiB).
 	DefaultMaxMessageBytes = 64 * 1024 * 1024
+
+	// MaxEgressProfileLen bounds named network.egress_profile identifiers.
+	MaxEgressProfileLen = 128
 )
 
 // Standard JSON-RPC 2.0 method names for tawl.sandbox.driver/v1.
@@ -55,6 +60,22 @@ const (
 	MethodPTYClose  = "pty.close"
 
 	MethodStreamKeepalive = "stream.keepalive"
+	MethodStreamAttach    = "stream.attach"
+)
+
+// Attestation source values describing how realized isolation was verified.
+const (
+	AttestationSourceControlPlane = "control_plane"
+	AttestationSourceDriverProbe  = "driver_probe"
+)
+
+// Informational path policy enforcement postures advertised in Capabilities.PathPolicy.
+// These values are strictly informational; Zone 1's pre-promote Diff gate remains
+// authoritative regardless of what a driver advertises.
+const (
+	PathPolicyNone     = "none"
+	PathPolicyROMounts = "ro_mounts"
+	PathPolicyEnforced = "enforced"
 )
 
 // JSON-RPC 2.0 server-to-client notification method names.
@@ -93,6 +114,9 @@ const (
 
 // Sentinel errors returned by protocol helpers, clients, and servers.
 var (
+	// ErrInvalidParams indicates invalid or malformed method parameters.
+	ErrInvalidParams = errors.New("invalid sandbox driver parameters")
+
 	// ErrUnsupportedVersion indicates protocol version negotiation failed.
 	ErrUnsupportedVersion = errors.New("unsupported sandbox driver protocol version")
 
@@ -142,6 +166,8 @@ func (e *RPCError) Unwrap() error {
 		return nil
 	}
 	switch e.Code {
+	case ErrCodeInvalidParams:
+		return ErrInvalidParams
 	case ErrCodeUnsupportedVersion:
 		return ErrUnsupportedVersion
 	case ErrCodeNotSupported:
@@ -171,6 +197,8 @@ func ErrorToRPC(err error) *RPCError {
 		return rpcErr
 	}
 	switch {
+	case errors.Is(err, ErrInvalidParams):
+		return &RPCError{Code: ErrCodeInvalidParams, Message: err.Error()}
 	case errors.Is(err, ErrUnsupportedVersion):
 		return &RPCError{Code: ErrCodeUnsupportedVersion, Message: err.Error()}
 	case errors.Is(err, ErrNotSupported):
@@ -199,6 +227,68 @@ func IsValidState(state string) bool {
 	default:
 		return false
 	}
+}
+
+// IsValidAttestationSource reports whether s is an exact canonical attestation
+// source ("control_plane" or "driver_probe"). Whitespace-padded or unrecognized
+// values are rejected fail-closed.
+func IsValidAttestationSource(s string) bool {
+	switch s {
+	case AttestationSourceControlPlane, AttestationSourceDriverProbe:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValidPathPolicy reports whether s is an exact canonical informational
+// capabilities.path_policy value ("", "none", "ro_mounts", or "enforced").
+// Whitespace-padded or unrecognized values are rejected fail-closed.
+func IsValidPathPolicy(s string) bool {
+	switch s {
+	case "", PathPolicyNone, PathPolicyROMounts, PathPolicyEnforced:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValidIsolationLevel reports whether s is an exact canonical isolation
+// level token ("I0", "I1", "I2", "I3", or "I4"). Whitespace-padded, lowercase,
+// empty, or unrecognized values are rejected fail-closed.
+func IsValidIsolationLevel(s string) bool {
+	switch s {
+	case "I0", "I1", "I2", "I3", "I4":
+		return true
+	default:
+		return false
+	}
+}
+
+// ValidateEgressProfile verifies that profile is either empty or a valid
+// UTF-8 named egress profile identifier bounded by MaxEgressProfileLen and
+// free of control characters, whitespace, and invisible format characters.
+func ValidateEgressProfile(profile string) error {
+	if profile == "" {
+		return nil
+	}
+	if !utf8.ValidString(profile) {
+		return fmt.Errorf("%w: network.egress_profile is not valid UTF-8", ErrInvalidParams)
+	}
+	if len(profile) > MaxEgressProfileLen {
+		return fmt.Errorf("%w: network.egress_profile length %d exceeds max %d", ErrInvalidParams, len(profile), MaxEgressProfileLen)
+	}
+	for _, r := range profile {
+		if unicode.IsControl(r) || unicode.IsSpace(r) || unicode.In(r, unicode.Cf) {
+			return fmt.Errorf("%w: network.egress_profile contains forbidden whitespace, control, or format character", ErrInvalidParams)
+		}
+	}
+	return nil
+}
+
+// BoolPtr returns a pointer to v for optional *bool capability fields.
+func BoolPtr(v bool) *bool {
+	return &v
 }
 
 // IsolationRank converts an isolation level string ("I0".."I4") to a comparable ordinal.
@@ -254,12 +344,36 @@ func ValidateKeepaliveInterval(d time.Duration) error {
 
 // Capabilities declares optional and standard capabilities supported by a driver.
 type Capabilities struct {
-	Exec          bool `json:"exec"`
-	Upload        bool `json:"upload"`
-	Download      bool `json:"download"`
-	PTY           bool `json:"pty"`
-	SuspendResume bool `json:"suspend_resume"`
-	PushState     bool `json:"push_state"`
+	Exec                      bool   `json:"exec"`
+	Upload                    bool   `json:"upload"`
+	Download                  bool   `json:"download"`
+	PTY                       bool   `json:"pty"`
+	SuspendResume             bool   `json:"suspend_resume"`
+	PushState                 bool   `json:"push_state"`
+	StreamResume              bool   `json:"stream_resume,omitempty"`
+	NamedEgressProfiles       bool   `json:"named_egress_profiles,omitempty"`
+	PathPolicy                string `json:"path_policy,omitempty"`
+	GitWorkspace              *bool  `json:"git_workspace,omitempty"`
+	EgressCredentialInjection bool   `json:"egress_credential_injection,omitempty"`
+}
+
+// SupportsGitWorkspace reports whether the driver supports git workspace
+// operations (as_git_bundle and include_git_internals). An omitted (nil)
+// field defaults to true so pre-existing v1 drivers remain compatible.
+func (c Capabilities) SupportsGitWorkspace() bool {
+	if c.GitWorkspace == nil {
+		return true
+	}
+	return *c.GitWorkspace
+}
+
+// Attestation reports provenance for a sandbox's realized isolation posture.
+type Attestation struct {
+	Source      string    `json:"source"`
+	Tier        string    `json:"tier,omitempty"`
+	Runtime     string    `json:"runtime,omitempty"`
+	WorkloadRef string    `json:"workload_ref,omitempty"`
+	VerifiedAt  time.Time `json:"verified_at,omitempty"`
 }
 
 // HandshakeReq negotiates protocol compatibility during driver.handshake.
@@ -291,10 +405,11 @@ type ResourceLimits struct {
 
 // NetworkConfig conveys requested egress policy parameters to a remote sandbox.
 type NetworkConfig struct {
-	BlockDirectEgress bool     `json:"block_direct_egress,omitempty"`
-	BlockHostLoopback bool     `json:"block_host_loopback,omitempty"`
-	EgressProfile     string   `json:"egress_profile,omitempty"`
-	AllowedDomains    []string `json:"allowed_domains,omitempty"`
+	BlockDirectEgress         bool     `json:"block_direct_egress,omitempty"`
+	BlockHostLoopback         bool     `json:"block_host_loopback,omitempty"`
+	EgressProfile             string   `json:"egress_profile,omitempty"`
+	AllowedDomains            []string `json:"allowed_domains,omitempty"`
+	DelegateEgressCredentials bool     `json:"delegate_egress_credentials,omitempty"`
 }
 
 // CreateSandboxReq requests provisioning a remote sandbox (sandbox.create).
@@ -311,11 +426,12 @@ type CreateSandboxReq struct {
 
 // CreateSandboxResp reports the provisioned sandbox identity and realized isolation.
 type CreateSandboxResp struct {
-	SandboxID         string `json:"sandbox_id"`
-	RealizedIsolation string `json:"realized_isolation"`
-	State             string `json:"state"`
-	RemoteRef         string `json:"remote_ref,omitempty"`
-	WorkDir           string `json:"work_dir,omitempty"`
+	SandboxID         string       `json:"sandbox_id"`
+	RealizedIsolation string       `json:"realized_isolation"`
+	State             string       `json:"state"`
+	RemoteRef         string       `json:"remote_ref,omitempty"`
+	WorkDir           string       `json:"work_dir,omitempty"`
+	Attestation       *Attestation `json:"attestation,omitempty"`
 }
 
 // StatusSandboxReq queries authoritative sandbox state (sandbox.status).
@@ -325,11 +441,12 @@ type StatusSandboxReq struct {
 
 // StatusSandboxResp reports authoritative sandbox state (sandbox.status).
 type StatusSandboxResp struct {
-	SandboxID  string    `json:"sandbox_id"`
-	State      string    `json:"state"`
-	ExitCode   *int      `json:"exit_code,omitempty"`
-	Detail     string    `json:"detail,omitempty"`
-	ObservedAt time.Time `json:"observed_at"`
+	SandboxID   string       `json:"sandbox_id"`
+	State       string       `json:"state"`
+	ExitCode    *int         `json:"exit_code,omitempty"`
+	Detail      string       `json:"detail,omitempty"`
+	ObservedAt  time.Time    `json:"observed_at"`
+	Attestation *Attestation `json:"attestation,omitempty"`
 }
 
 // DestroySandboxReq tears down a remote sandbox cleanly (sandbox.destroy).
@@ -494,9 +611,10 @@ type PTYOpenReq struct {
 	Rows      int               `json:"rows,omitempty"`
 }
 
-// PTYOpenResp returns the opaque PTY handle identifier.
+// PTYOpenResp returns the opaque PTY handle identifier and optional resumable stream ID.
 type PTYOpenResp struct {
-	PTYID string `json:"pty_id"`
+	PTYID    string `json:"pty_id"`
+	StreamID string `json:"stream_id,omitempty"`
 }
 
 // PTYWriteReq sends base64-encoded terminal input bytes to a PTY (pty.write).
@@ -535,6 +653,8 @@ type PTYCloseResp struct{}
 type PTYOutputNotif struct {
 	SandboxID string `json:"sandbox_id"`
 	PTYID     string `json:"pty_id"`
+	StreamID  string `json:"stream_id,omitempty"`
+	Seq       uint64 `json:"seq,omitempty"`
 	DataB64   string `json:"data_b64"`
 }
 
@@ -542,8 +662,29 @@ type PTYOutputNotif struct {
 type PTYExitNotif struct {
 	SandboxID string `json:"sandbox_id"`
 	PTYID     string `json:"pty_id"`
+	StreamID  string `json:"stream_id,omitempty"`
+	Seq       uint64 `json:"seq,omitempty"`
 	ExitCode  int    `json:"exit_code"`
 	Error     string `json:"error,omitempty"`
+}
+
+// StreamAttachReq attaches or resumes an ordered PTY notification stream (stream.attach).
+type StreamAttachReq struct {
+	SandboxID string `json:"sandbox_id"`
+	StreamID  string `json:"stream_id"`
+	AfterSeq  uint64 `json:"after_seq,omitempty"`
+}
+
+// StreamAttachResp reports the replay cursor and status of an attached stream (stream.attach).
+type StreamAttachResp struct {
+	SandboxID   string `json:"sandbox_id"`
+	StreamID    string `json:"stream_id"`
+	PTYID       string `json:"pty_id,omitempty"`
+	NextSeq     uint64 `json:"next_seq,omitempty"`
+	Truncated   bool   `json:"truncated,omitempty"`
+	EarliestSeq uint64 `json:"earliest_seq,omitempty"`
+	Exited      bool   `json:"exited,omitempty"`
+	ExitCode    *int   `json:"exit_code,omitempty"`
 }
 
 // SandboxStateNotif is a server-to-client authoritative sandbox state transition (sandbox.state).

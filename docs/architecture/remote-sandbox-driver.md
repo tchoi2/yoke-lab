@@ -47,24 +47,25 @@ Thin executable entrypoints are provided as `cmd/tawl-fake-sandbox-driver` and `
 
 | Method | Purpose | Key fields / behaviour |
 | --- | --- | --- |
-| `driver.handshake` | Negotiate protocol version and capabilities. | Client sends `protocol_version`, `client_name`, `client_version`. Driver returns `protocol_version`, `name`, `driver_version`, `isolation_levels` (e.g. `["I3", "I4"]`), `capabilities` (`exec`, `upload`, `download`, `pty`, `suspend_resume`, `push_state`), and `keepalive_interval_sec`. Mismatched versions return `-32001` (`ErrUnsupportedVersion`). |
-| `sandbox.create` | Provision a remote sandbox. | Accepts `sandbox_id`, `min_isolation`, `work_dir`, `ro_paths`, `denied_paths`, `limits`, `network`, and scrubbed `env`. Returns `sandbox_id`, `realized_isolation` (`"I3"`/`"I4"`), `state` (`"running"`), `remote_ref`, and `work_dir`. |
-| `sandbox.status` | Query authoritative sandbox state. | Returns `sandbox_id`, `state` (`"running" \| "stopped" \| "crashed" \| "suspended" \| "unknown"`), optional `exit_code`, `detail`, and `observed_at`. |
+| `driver.handshake` | Negotiate protocol version and capabilities. | Client sends `protocol_version`, `client_name`, `client_version`. Driver returns `protocol_version`, `name`, `driver_version`, `isolation_levels` (e.g. `["I3", "I4"]`), `capabilities` (`exec`, `upload`, `download`, `pty`, `suspend_resume`, `push_state`, plus optional `stream_resume`, `named_egress_profiles`, `path_policy`, `git_workspace`, `egress_credential_injection`), and `keepalive_interval_sec`. Mismatched versions return `-32001` (`ErrUnsupportedVersion`); invalid `path_policy` values fail closed on the client. |
+| `sandbox.create` | Provision a remote sandbox. | Accepts `sandbox_id`, `min_isolation`, `work_dir`, `ro_paths`, `denied_paths`, `limits`, `network` (`block_direct_egress`, `block_host_loopback`, `egress_profile`, `allowed_domains`, `delegate_egress_credentials`), and scrubbed `env`. Returns `sandbox_id`, `realized_isolation` (`"I3"`/`"I4"`), `state` (`"running"`), `remote_ref`, `work_dir`, and optional `attestation`. |
+| `sandbox.status` | Query authoritative sandbox state. | Returns `sandbox_id`, `state` (`"running" \| "stopped" \| "crashed" \| "suspended" \| "unknown"`), optional `exit_code`, `detail`, `observed_at`, and optional `attestation`. |
 | `sandbox.destroy` | Tear down a sandbox cleanly. | Strictly idempotent; returns `{sandbox_id, destroyed: true}` even when already destroyed. |
 | `sandbox.suspend` / `sandbox.resume` | Optional sandbox suspension and resumption. | Returns `-32002` (`ErrNotSupported`) when `capabilities.suspend_resume` is `false`. |
 | `exec.run` | Bounded C2 command execution. | Accepts `sandbox_id`, `argv`, `cwd`, scrubbed `env`, `timeout_ms`, `stdin_b64`, and `max_output_bytes`. Returns `exit_code`, `stdout_b64`, `stderr_b64`, `truncated`, and `duration_ms`. |
 | `fs.read` / `fs.write` / `fs.edit` | Bounded C2 file operations. | Normalizes paths within the workspace root, rejects traversal and escaping symlinks (`-32005`), writes atomically, and rejects missing or ambiguous edits unless `replace_all` is set. |
-| `fs.upload` | Bounded C2 file or git bundle upload. | Accepts `dest_path`, `data_b64`, `mode`, optional `sha256`, and `is_bundle`. Enforces path-traversal, symlink, and SHA-256 integrity checks. |
-| `fs.download` | Bounded C2 file, working-tree snapshot, or git bundle download. | Supports `as_git_bundle: true` (returns `data_b64` + `sha256`, validating `base_ref` against CLI flag injection) and structured entry walks (`entries` + `sha256` without following symlinks, preserving modes, symlink targets, untracked/ignored files, and `.git/` internals when `include_git_internals: true`). Zone 1 independently enforces decoded byte limits and verifies `sha256` digests on every regular file (including empty files). |
-| `pty.open` / `pty.write` / `pty.resize` / `pty.close` | Interactive C2 PTY streaming over RPC. | Routes interactive terminal sessions strictly through the driver RPC stream (never external `sshd`). |
+| `fs.upload` | Bounded C2 file or git bundle upload. | Accepts `dest_path`, `data_b64`, `mode`, optional `sha256`, and `is_bundle`. Enforces path-traversal, symlink, and SHA-256 integrity checks. Drivers advertising `capabilities.git_workspace: false` reject `is_bundle: true` with `-32002` (`ErrNotSupported`). |
+| `fs.download` | Bounded C2 file, working-tree snapshot, or git bundle download. | Supports `as_git_bundle: true` (returns `data_b64` + `sha256`, validating `base_ref` against CLI flag injection) and structured entry walks (`entries` + `sha256` without following symlinks, preserving modes, symlink targets, untracked/ignored files, and `.git/` internals when `include_git_internals: true`). Drivers that explicitly advertise `capabilities.git_workspace: false` reject `as_git_bundle` and `include_git_internals` with `-32002` (`ErrNotSupported`). Zone 1 independently enforces decoded byte limits and verifies `sha256` digests on every regular file (including empty files). |
+| `pty.open` / `pty.write` / `pty.resize` / `pty.close` | Interactive C2 PTY streaming over RPC. | Routes interactive terminal sessions strictly through the driver RPC stream (never external `sshd`). When `capabilities.stream_resume` is `true`, `pty.open` also returns an opaque `stream_id`. |
+| `stream.attach` | Optional resumable PTY stream replay and attachment. | Capability-gated behind `capabilities.stream_resume` (returns `-32002` `ErrNotSupported` when unsupported). Accepts `{sandbox_id, stream_id, after_seq?}`, validates sandbox ownership (`-32003` `ErrNotFound` on unknown or cross-sandbox streams), replays buffered notifications strictly with `seq > after_seq` in order, and returns `{sandbox_id, stream_id, pty_id?, next_seq?, truncated?, earliest_seq?, exited?, exit_code?}`. |
 | `stream.keepalive` | Application-level keepalive heartbeat. | Accepts `{seq, sent_at}` and returns `{seq, received_at}` to keep long-lived remote connections alive across network load balancers with fixed idle TCP timeouts. |
 
 ### Server-to-client notifications
 
 | Notification | Payload | Purpose |
 | --- | --- | --- |
-| `pty.output` | `{sandbox_id, pty_id, data_b64}` | Ordered stdout/stderr chunks from an active PTY. |
-| `pty.exit` | `{sandbox_id, pty_id, exit_code, error?}` | Terminal exit status for an active PTY. |
+| `pty.output` | `{sandbox_id, pty_id, stream_id?, seq?, data_b64}` | Ordered stdout/stderr chunks from an active PTY (`stream_id` and monotonic `seq` present when `capabilities.stream_resume` is `true`). |
+| `pty.exit` | `{sandbox_id, pty_id, stream_id?, seq?, exit_code, error?}` | Terminal exit status for an active PTY (`stream_id` and monotonic `seq` present when `capabilities.stream_resume` is `true`). |
 | `sandbox.state` | `{sandbox_id, state, exit_code?, detail?, observed_at}` | Authoritative state transitions pushed when `capabilities.push_state` is `true`. |
 | `stream.keepalive` | `{seq, sent_at}` | Optional server-originated keepalive heartbeat. |
 
@@ -77,7 +78,7 @@ Thin executable entrypoints are provided as `cmd/tawl-fake-sandbox-driver` and `
 | `-32700` | — | JSON parse error |
 | `-32600` | — | Invalid JSON-RPC request |
 | `-32601` | — | Method not found |
-| `-32602` | — | Invalid method parameters |
+| `-32602` | `ErrInvalidParams` | Invalid method parameters |
 | `-32603` | — | Internal driver error |
 | `-32001` | `ErrUnsupportedVersion` | Protocol version mismatch during `driver.handshake` |
 | `-32002` | `ErrNotSupported` | Optional method not supported by this driver |
@@ -87,7 +88,7 @@ Thin executable entrypoints are provided as `cmd/tawl-fake-sandbox-driver` and `
 | `-32006` | `ErrLimitExceeded` | Transfer, frame, or output limit exceeded |
 | `-32007` | `ErrSecretRejected` | Forbidden credential environment variable rejected |
 
-`RPCError.Unwrap()` maps `-32001` through `-32007` back to the exported sentinel errors so `errors.Is` works transparently across the stdio process boundary.
+`RPCError.Unwrap()` maps `-32602` and `-32001` through `-32007` back to the exported sentinel errors so `errors.Is` works transparently across the stdio process boundary.
 
 ---
 
@@ -105,10 +106,38 @@ Production clients validate `KeepaliveInterval` within `[60s, 120s]` (`DefaultKe
 
 **Security & isolation trust anchor:** Realized isolation (`I3`/`I4`) is **attested by the driver**. Zone 1 enforces the configured isolation floor against the levels the driver reports over JSON-RPC, rather than introspecting the remote hypervisor directly. The trust anchor is therefore the operator pinning the driver binary—an explicit executable path paired, ideally, with a verified content digest.
 
+### Additive `v1` capability and security extensions
+
+`tawl.sandbox.driver/v1` provides six optional, capability-gated additive extensions that preserve full source and wire compatibility with existing `v1` drivers and Go `sandboxdriver.Handler` implementations:
+
+1. **Isolation attestation provenance (`attestation` + `require_attestation_source`):**
+   - `sandbox.create` and `sandbox.status` may return an optional `attestation` object (`{source, tier?, runtime?, workload_ref?, verified_at?}`) where `source` is strictly `"control_plane"` (verified by a remote orchestration control plane) or `"driver_probe"` (verified by the driver probing the workload), and `tier` (when non-empty) is strictly a canonical isolation level (`"I0"` through `"I4"`). `Client.CreateSandbox` and `Client.SandboxStatus` fail closed on any invalid or whitespace-padded `source` or `tier`.
+   - `remote.Config.RequireAttestationSource` enforces a placement attestation floor in Zone 1: `""` (default, accepts absent, `"driver_probe"`, or `"control_plane"`), `"driver_probe"` (accepts `"driver_probe"` or `"control_plane"`), or `"control_plane"` (requires exact `"control_plane"`). Invalid configuration values fail closed in `NewProvider`. Note that `attestation.source` is a claim reported by the pinned driver binary rather than cryptographically verified by Zone 1, so `require_attestation_source="control_plane"` trusts the pinned driver binary report.
+   - Whenever `attestation.tier` is non-empty, Zone 1 verifies that its isolation rank satisfies both the required `min_isolation` and the sandbox's `realized_isolation` on both `CreateSandbox` and `PollStatus` (even when `RequireAttestationSource` is `""`). On `CreateSandbox` or `Launch` failure (insufficient source or contradictory/invalid tier), Zone 1 immediately issues `sandbox.destroy` to reap the provisioned sandbox and returns `sandbox.ErrInsufficientIsolation`.
+   - During `PollStatus`, whenever `RequireAttestationSource != ""`, a `StateRunning` response with a `nil` `attestation` fails closed (`StateUnknown` + `sandbox.ErrInsufficientIsolation`); absent attestation is permitted only on non-running states (`"stopped"`, `"crashed"`, `"suspended"`, or `"unknown"`). Any attestation failure on `PollStatus` (missing required attestation on running state, insufficient `source`, or invalid/downgraded `tier`) latches an attestation-failure flag, records `StateUnknown`, and returns `sandbox.ErrInsufficientIsolation`. Unattested `sandbox.state` push notifications cannot overwrite `StateUnknown` back to non-terminal states (`"running"` or `"suspended"`), and push notifications never suppress periodic `sandbox.status` attestation polling when `RequireAttestationSource != ""` or while an attestation failure is latched.
+2. **Resumable ordered PTY streams (`capabilities.stream_resume` + `stream.attach`):**
+   - Drivers advertising `capabilities.stream_resume: true` return a `stream_id` from `pty.open`, attach `sandbox_id`, `pty_id`, `stream_id`, and a strictly monotonic per-stream `seq` to `pty.output` and `pty.exit` notifications, and implement `stream.attach {sandbox_id, stream_id, after_seq?}`.
+   - `stream.attach` validates sandbox ownership and stream existence (`-32003` `ErrNotFound` on unknown or cross-sandbox streams), replays buffered notifications strictly matching `seq > after_seq` in order without loss or duplication, and explicitly sets `truncated: true` with `earliest_seq` whenever earlier events have been evicted from the driver's bounded replay ring buffer (never a silent gap).
+   - `Client` installs an ordered attach barrier during `StreamAttach` (and `AttachStream`) so concurrent live notifications and replayed frames are filtered strictly to `seq > after_seq`, deduplicated, and delivered in monotonic ascending order regardless of subscription call order. `RemoteExecutor`'s PTY stream enforces `sandbox_id`, `stream_id`, and strictly monotonic `seq` validation before buffering output or closing on exit.
+   - On the Go server side, `StreamResumeHandler` is an optional extension interface type-asserted by `Server`; existing `Handler` implementations keep compiling unmodified and automatically return `-32002` (`ErrNotSupported`) on `stream.attach`. `Server.dispatch` also enforces `!caps.StreamResume` fail-closed even when a handler embeds `StreamResumeHandler`.
+3. **Named egress profiles (`network.egress_profile` + `capabilities.named_egress_profiles`):**
+   - `sandbox.NetworkSpec.EgressProfile` flows through `remote.Provider.Launch` to `CreateSandboxReq.Network.EgressProfile`, kept strictly separate from `allowed_domains` (never silently translated between the two).
+   - `ValidateEgressProfile` rejects control characters (C0/C1), invisible format runes, leading/trailing/interior whitespace, invalid UTF-8, and identifiers exceeding `MaxEgressProfileLen` with `ErrInvalidParams` (`-32602`). Both `Client.CreateSandbox` and `remote.Provider.CreateSandbox` validate `egress_profile` and fail closed with `ErrNotSupported` (`-32002`) before `sandbox.create` is sent if the driver does not advertise `capabilities.named_egress_profiles: true`.
+4. **Informational path policy posture (`capabilities.path_policy`):**
+   - Drivers may advertise `capabilities.path_policy` as `""` (omitted), `"none"`, `"ro_mounts"`, or `"enforced"`. `Client.Handshake` validates `IsValidPathPolicy` fail-closed and rejects unrecognized or whitespace-padded values.
+   - `path_policy` is **strictly informational**. Zone 1's `GitBundleStore` pre-promote `Diff` gate remains 100% authoritative (`zone1_diff_gate_authoritative: true`) and never relaxes, skips, or downgrades `ro_paths`, `denied_paths`, symlink, or `.git/` internal checks regardless of what a driver advertises.
+5. **Backward-compatible git workspace capability (`capabilities.git_workspace`):**
+   - `Capabilities.GitWorkspace` is an optional `*bool` whose helper `SupportsGitWorkspace()` defaults to `true` when omitted (`nil`), preserving full compatibility with existing `v1` drivers.
+   - Drivers that do not support git bundle/internals operations explicitly advertise `"git_workspace": false` and reject `fs.download(as_git_bundle: true)`, `fs.download(include_git_internals: true)`, and `fs.upload(is_bundle: true)` with `-32002` (`ErrNotSupported`). Zone 1's `Client`, `RemoteExecutor`, and `GitBundleStore` (plus `Server.dispatch`) fail closed with `ErrNotSupported` against `git_workspace: false` drivers instead of silently disabling `.git/` tamper auditing.
+6. **Opt-in delegated Zone 2 egress credential injection (`capabilities.egress_credential_injection` + `network.delegate_egress_credentials`):**
+   - By default (`network.delegate_egress_credentials: false`), `tawl`'s local/control-plane broker handles egress credentials (`egress_credential_boundary: "local_broker"`).
+   - Enabling `network.delegate_egress_credentials: true` requires **both** explicit operator opt-in (`remote.Config.AllowDelegatedEgressCredentials: true`) **and** the driver advertising `capabilities.egress_credential_injection: true`; missing either fails closed with `ErrNotSupported` before `sandbox.create` is sent (with `Client.CreateSandbox` independently gating on the negotiated capability).
+   - Zone 1 records the effective posture for every remote sandbox in `PlacementPolicyRecord` (`egress_credential_boundary`, `egress_profile`, `attestation_source`, `driver_path_policy`, and `zone1_diff_gate_authoritative: true`), queryable via `Provider.PolicyRecord(sandboxID)`. Full zero-secret Zone 3 environment scrubbing remains enforced unconditionally across `sandbox.create`, `exec.run`, and `pty.open`.
+
 ### Zone 1 supervisor of record
 
 `internal/sandbox/remote.Provider` supervises every remote sandbox from Zone 1:
-- Periodically polls `sandbox.status` whenever push `sandbox.state` notifications have not recently arrived.
+- Periodically polls `sandbox.status` whenever push `sandbox.state` notifications have not recently arrived, and unconditionally on every `PollInterval` when `RequireAttestationSource != ""` or an attestation failure is latched.
 - State validation (`IsValidState`) requires exact canonical state tokens (`"running"`, `"stopped"`, `"crashed"`, `"suspended"`, `"unknown"`) with no whitespace padding.
 - If `sandbox.status` fails (RPC error, timeout, malformed state value, or driver loss), Zone 1 records and emits **`StateUnknown` (`"unknown"`)**—never `"running"`.
 - `SuspendSandbox` requires `StateSuspended` and `ResumeSandbox` requires `StateRunning`; any empty, malformed, or unexpected state records and emits `StateUnknown` and returns an error.
@@ -159,13 +188,16 @@ func TestDriverConformance(t *testing.T) {
 }
 ```
 
-The conformance suite verifies six required compliance areas:
-1. `handshake_version_compatibility`: version negotiation, metadata, keepalive window, and mismatched-version rejection (`ErrUnsupportedVersion`).
-2. `sandbox_lifecycle_and_isolation`: `sandbox.create`, realized isolation floor, `sandbox.status`, optional `sandbox.suspend`/`sandbox.resume`, idempotent `sandbox.destroy`, and non-running post-destroy state.
+The conformance suite verifies six core compliance areas plus three capability-gated additive checks (pre-existing `v1` drivers that omit optional capabilities pass all core checks while optional checks verify backward-compatible rejection or skip cleanly):
+1. `handshake_version_compatibility`: version negotiation, metadata, keepalive window, `capabilities.path_policy` validation, and mismatched-version rejection (`ErrUnsupportedVersion`).
+2. `sandbox_lifecycle_and_isolation`: `sandbox.create`, realized isolation floor, optional `attestation.source` and `attestation.tier` validation (including rejecting source or tier downgrades between `sandbox.create` and `sandbox.status`), `sandbox.status`, optional `sandbox.suspend`/`sandbox.resume`, idempotent `sandbox.destroy`, and non-running post-destroy state.
 3. `c2_exec_fs_upload_download_pty`: bounded `exec.run`, `fs.read`/`fs.write`/`fs.edit` with traversal rejection, `fs.upload`/`fs.download` with SHA-256 validation, and interactive `pty.open`/`write`/`resize`/`close` notifications.
-4. `git_internals_download`: verifies `fs.download` with `include_git_internals: true` returns `.git` (`dir`), `.git/HEAD` (`file`), `.git/config` (`file`), and `.git/hooks/*` entries with valid contents and SHA-256 digests so Zone 1 tamper auditing cannot fail open.
+4. `git_internals_download`: when `capabilities.git_workspace` is omitted (`nil`) or `true`, verifies `fs.download` with `include_git_internals: true` returns `.git` (`dir`), `.git/HEAD` (`file`), `.git/config` (`file`), and `.git/hooks/*` entries with valid contents and SHA-256 digests so Zone 1 tamper auditing cannot fail open; when `capabilities.git_workspace` is explicitly `false`, verifies raw RPC rejection of `fs.download(include_git_internals: true)`, `fs.download(as_git_bundle: true)`, and `fs.upload(is_bundle: true)` with `ErrNotSupported` (`-32002`) and records a clean skip.
 5. `stream_keepalive`: explicit and periodic `stream.keepalive` heartbeats across active execution.
 6. `secret_env_scrubbing`: confirms neither host-driver environment secrets nor request-supplied secrets appear inside the sandbox process environment.
+7. `stream_resume` (capability-gated): when `capabilities.stream_resume` is `true`, verifies `pty.open` returns `stream_id`, `pty.output`/`pty.exit` carry matching `sandbox_id`/`pty_id`/`stream_id` and strictly monotonic `seq`, `stream.attach {after_seq}` returns consistent `pty_id`/`next_seq` and replays strictly `seq > after_seq` with zero loss or duplication, and unknown or cross-sandbox `stream_id` requests return `ErrNotFound` (`-32003`); when `false`, verifies raw `stream.attach` returns either `ErrNotSupported` (`-32002`) or JSON-RPC Method Not Found (`-32601`), verifies `pty.open` omits `stream_id`, and records a clean skip.
+8. `named_egress_profiles` (capability-gated): when `capabilities.named_egress_profiles` is `true`, verifies raw `sandbox.create` rejects malformed profiles (whitespace-only and control-character values) with `ErrInvalidParams` (`-32602`) and does not reject valid profiles with `ErrNotSupported`; when `false`, records a clean skip so pre-existing `v1` drivers that ignore unknown JSON fields remain conformant (Zone 1 `Client`/`Provider` and updated `Server` enforce `-32002` fail-closed).
+9. `egress_credential_injection` (capability-gated): when `capabilities.egress_credential_injection` is `true`, starts the driver with canary host secrets in `DriverEnv` and probes raw `sandbox.create` and `exec.run` with canary request secrets under `network.delegate_egress_credentials: true` to confirm zero host or request secrets leak into Zone 3 `env`; when `false`, records a clean skip so pre-existing `v1` drivers that ignore unknown JSON fields remain conformant (Zone 1 `Client`/`Provider` and updated `Server` enforce `-32002` fail-closed).
 
 ---
 
@@ -173,5 +205,5 @@ The conformance suite verifies six required compliance areas:
 
 Within `tawl.sandbox.driver/v1`, wire changes are **additive only**:
 - New optional request, response, or notification fields may be added; peers ignore unknown JSON fields.
-- New RPC methods or notification types must be gated behind explicit feature flags advertised in `driver.handshake` `capabilities` (and return `-32002` `ErrNotSupported` when invoked against drivers that do not advertise the capability).
+- New RPC methods or notification types must be gated behind explicit feature flags advertised in `driver.handshake` `capabilities` (and return `-32002` `ErrNotSupported`, or `-32601` Method Not Found on pre-existing drivers, when invoked against drivers that do not advertise the capability).
 - Removing existing fields or methods, narrowing accepted values, or changing the semantics of any existing field is a breaking change and requires bumping the negotiated protocol version to `tawl.sandbox.driver/v2`.

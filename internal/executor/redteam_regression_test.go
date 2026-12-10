@@ -340,4 +340,200 @@ func TestRedteam_RemoteExecutorPTYStreamBoundsBufferOnFlood(t *testing.T) {
 	}
 }
 
+// TestRedteam_RemotePTYStreamDropsCrossSandboxMismatchedStreamIDAndNonMonotonicSeq verifies
+// that remotePTYStream strictly drops cross-sandbox notifications, mismatched stream_id
+// frames, seq==0 frames, and duplicate/out-of-order seq<=lastSeq frames (both output and exit),
+// and only accepts valid monotonic frames belonging to its own sandbox and stream.
+func TestRedteam_RemotePTYStreamDropsCrossSandboxMismatchedStreamIDAndNonMonotonicSeq(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	c2sR, c2sW := io.Pipe()
+	s2cR, s2cW := io.Pipe()
+	defer c2sR.Close()
+	defer s2cW.Close()
+
+	fw := sandboxdriver.NewFrameWriter(s2cW, 0)
+	fwMu := make(chan struct{}, 1)
+	fwMu <- struct{}{}
+	writeResp := func(id jsonRaw, res any) {
+		<-fwMu
+		defer func() { fwMu <- struct{}{} }()
+		_ = fw.WriteResponse(id, res, nil)
+	}
+	writeNotif := func(method string, params any) {
+		<-fwMu
+		defer func() { fwMu <- struct{}{} }()
+		_ = fw.WriteNotification(method, params)
+	}
+
+	sentAll := make(chan struct{})
+	go func() {
+		fr := sandboxdriver.NewFrameReader(c2sR, 0)
+		for {
+			msg, err := fr.ReadMessage()
+			if err != nil {
+				return
+			}
+			switch msg.Method {
+			case sandboxdriver.MethodDriverHandshake:
+				writeResp(msg.ID, sandboxdriver.HandshakeResp{
+					ProtocolVersion: sandboxdriver.ProtocolVersion,
+					Name:            "spoof-pty-driver",
+					DriverVersion:   "1.0.0",
+					IsolationLevels: []string{"I4"},
+					Capabilities: sandboxdriver.Capabilities{
+						PTY:          true,
+						StreamResume: true,
+					},
+					KeepaliveIntervalSec: 60,
+				})
+			case sandboxdriver.MethodPTYOpen:
+				writeResp(msg.ID, sandboxdriver.PTYOpenResp{
+					PTYID:    "pty_shared",
+					StreamID: "str_A",
+				})
+				go func() {
+					defer close(sentAll)
+					// 1. Valid output for sb_A, str_A, seq=5.
+					writeNotif(sandboxdriver.NotifyPTYOutput, sandboxdriver.PTYOutputNotif{
+						SandboxID: "sb_A",
+						PTYID:     "pty_shared",
+						StreamID:  "str_A",
+						Seq:       5,
+						DataB64:   base64.StdEncoding.EncodeToString([]byte("VALID_A_1|")),
+					})
+					// 2. Spoofed cross-sandbox output (sb_B) -> MUST be dropped.
+					writeNotif(sandboxdriver.NotifyPTYOutput, sandboxdriver.PTYOutputNotif{
+						SandboxID: "sb_B",
+						PTYID:     "pty_shared",
+						StreamID:  "str_A",
+						Seq:       6,
+						DataB64:   base64.StdEncoding.EncodeToString([]byte("SPOOF_SANDBOX_B|")),
+					})
+					// 3. Mismatched stream_id -> MUST be dropped.
+					writeNotif(sandboxdriver.NotifyPTYOutput, sandboxdriver.PTYOutputNotif{
+						SandboxID: "sb_A",
+						PTYID:     "pty_shared",
+						StreamID:  "str_evil",
+						Seq:       7,
+						DataB64:   base64.StdEncoding.EncodeToString([]byte("SPOOF_STREAM|")),
+					})
+					// 4. Seq == 0 on stream_resume stream -> MUST be dropped.
+					writeNotif(sandboxdriver.NotifyPTYOutput, sandboxdriver.PTYOutputNotif{
+						SandboxID: "sb_A",
+						PTYID:     "pty_shared",
+						StreamID:  "str_A",
+						Seq:       0,
+						DataB64:   base64.StdEncoding.EncodeToString([]byte("SPOOF_SEQ_ZERO|")),
+					})
+					// 5. Duplicate & out-of-order seq <= 5 -> MUST be dropped.
+					writeNotif(sandboxdriver.NotifyPTYOutput, sandboxdriver.PTYOutputNotif{
+						SandboxID: "sb_A",
+						PTYID:     "pty_shared",
+						StreamID:  "str_A",
+						Seq:       5,
+						DataB64:   base64.StdEncoding.EncodeToString([]byte("DUPE_SEQ_5|")),
+					})
+					writeNotif(sandboxdriver.NotifyPTYOutput, sandboxdriver.PTYOutputNotif{
+						SandboxID: "sb_A",
+						PTYID:     "pty_shared",
+						StreamID:  "str_A",
+						Seq:       3,
+						DataB64:   base64.StdEncoding.EncodeToString([]byte("STALE_SEQ_3|")),
+					})
+					// 6. Spoofed cross-sandbox, mismatched-stream, seq=0, and stale exits -> ALL MUST be dropped.
+					writeNotif(sandboxdriver.NotifyPTYExit, sandboxdriver.PTYExitNotif{
+						SandboxID: "sb_B",
+						PTYID:     "pty_shared",
+						StreamID:  "str_A",
+						Seq:       8,
+						ExitCode:  99,
+					})
+					writeNotif(sandboxdriver.NotifyPTYExit, sandboxdriver.PTYExitNotif{
+						SandboxID: "sb_A",
+						PTYID:     "pty_shared",
+						StreamID:  "str_evil",
+						Seq:       9,
+						ExitCode:  98,
+					})
+					writeNotif(sandboxdriver.NotifyPTYExit, sandboxdriver.PTYExitNotif{
+						SandboxID: "sb_A",
+						PTYID:     "pty_shared",
+						StreamID:  "str_A",
+						Seq:       0,
+						ExitCode:  97,
+					})
+					writeNotif(sandboxdriver.NotifyPTYExit, sandboxdriver.PTYExitNotif{
+						SandboxID: "sb_A",
+						PTYID:     "pty_shared",
+						StreamID:  "str_A",
+						Seq:       5,
+						ExitCode:  96,
+					})
+					// 7. Legitimate monotonic output seq=6 and exit seq=7 for sb_A / str_A.
+					writeNotif(sandboxdriver.NotifyPTYOutput, sandboxdriver.PTYOutputNotif{
+						SandboxID: "sb_A",
+						PTYID:     "pty_shared",
+						StreamID:  "str_A",
+						Seq:       6,
+						DataB64:   base64.StdEncoding.EncodeToString([]byte("VALID_A_2")),
+					})
+					writeNotif(sandboxdriver.NotifyPTYExit, sandboxdriver.PTYExitNotif{
+						SandboxID: "sb_A",
+						PTYID:     "pty_shared",
+						StreamID:  "str_A",
+						Seq:       7,
+						ExitCode:  42,
+					})
+				}()
+			case sandboxdriver.MethodPTYClose:
+				writeResp(msg.ID, sandboxdriver.PTYCloseResp{})
+			}
+		}
+	}()
+
+	cli, err := sandboxdriver.NewClientFromStreams(s2cR, c2sW, sandboxdriver.ClientConfig{DisableKeepalive: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = s2cW.Close()
+		_ = cli.Close()
+	}()
+	if _, err := cli.Handshake(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ex, err := executor.NewRemoteExecutor(cli, "sb_A")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, err := ex.PTYAttach(ctx, executor.PTYAttachReq{Argv: []string{"/bin/sh"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = stream.Close() }()
+
+	<-sentAll
+	code, err := stream.Wait(ctx)
+	if err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if code != 42 {
+		t.Fatalf("Wait exit code = %d, want 42 (spoofed exit was accepted!)", code)
+	}
+	got, err := io.ReadAll(stream)
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	if string(got) != "VALID_A_1|VALID_A_2" {
+		t.Fatalf("PTY output = %q, want %q", string(got), "VALID_A_1|VALID_A_2")
+	}
+	if rs, ok := stream.(interface{ LastSeq() uint64 }); ok {
+		if rs.LastSeq() != 7 {
+			t.Fatalf("LastSeq = %d, want 7", rs.LastSeq())
+		}
+	}
+}
+
 type jsonRaw = []byte

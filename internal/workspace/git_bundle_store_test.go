@@ -490,3 +490,197 @@ func TestGitBundleStoreIgnoredModeAbsoluteSymlinkAndSubdirHydration(t *testing.T
 		{"src/abs_link", "denied_paths"},
 	})
 }
+
+// TestGitBundleStoreZone1DiffGateAuthoritativeDespiteDriverPathPolicyEnforced
+// proves the non-negotiable Zone 1 invariant: even when a remote driver advertises
+// capabilities.path_policy="enforced", GitBundleStore NEVER relaxes, skips, or
+// downgrades its pre-promote Diff gate and still rejects ro_paths, denied_paths,
+// and `.git/` internal mutations with ErrPromotionRejected + trusted C6 telemetry.
+func TestGitBundleStoreZone1DiffGateAuthoritativeDespiteDriverPathPolicyEnforced(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	driverBin := buildFakeDriverBinaryForWorkspace(t)
+	prov, err := remote.NewProvider(remote.Config{
+		DriverBin:                     driverBin,
+		DriverArgs:                    []string{"--isolation", "I3,I4", "--path-policy", "enforced"},
+		MinIsolation:                  "I4",
+		KeepaliveInterval:             100 * time.Millisecond,
+		AllowShortKeepaliveForTesting: true,
+	})
+	if err != nil {
+		t.Fatalf("remote.NewProvider: %v", err)
+	}
+	t.Cleanup(func() { _ = prov.Close() })
+
+	sb, err := prov.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I4"})
+	if err != nil {
+		t.Fatalf("CreateSandbox: %v", err)
+	}
+	rec, ok := prov.PolicyRecord(sb.SandboxID)
+	if !ok || rec.DriverPathPolicy != sandboxdriver.PathPolicyEnforced || !rec.Zone1DiffGateAuthoritative {
+		t.Fatalf("expected DriverPathPolicy=enforced and Zone1DiffGateAuthoritative=true, got ok=%v rec=%+v", ok, rec)
+	}
+
+	ex, err := prov.Executor(sb.SandboxID)
+	if err != nil {
+		t.Fatalf("Executor: %v", err)
+	}
+
+	localRepo := initLiveProofRepo(t)
+	writeLiveFile(t, filepath.Join(localRepo, "secrets", "prod.key"), "secret-v1\n", 0o600)
+	runGitLive(t, localRepo, "add", ".")
+	runGitLive(t, localRepo, "commit", "-q", "-m", "add secrets")
+
+	sink := &liveEventSink{}
+	bStore := workspace.NewGitBundleStore(workspace.GitBundleStoreConfig{
+		Executor:                ex,
+		ShadowRootDir:           t.TempDir(),
+		PrivateStoreDir:         t.TempDir(),
+		AllowUnfencedForTesting: true,
+		EventSink:               sink,
+	})
+	t.Cleanup(func() { _ = bStore.Close(context.Background()) })
+
+	mh, err := bStore.Materialize(ctx, workspace.MaterializeReq{
+		EnvID:    sb.SandboxID,
+		RepoPath: localRepo,
+		Policy: workspace.PathPolicy{
+			ROPaths:     []string{"docs/"},
+			DeniedPaths: []string{"secrets/"},
+		},
+		SpecHash: "spec-path-policy-enforced",
+	})
+	if err != nil {
+		t.Fatalf("Materialize: %v", err)
+	}
+
+	// Mutate ro_paths, denied_paths, AND `.git/` internals inside the remote sandbox.
+	mustExecRemote(t, ctx, ex,
+		`printf 'tampered-ro\n' > docs/guide.md && `+
+			`printf 'tampered-denied\n' > secrets/prod.key && `+
+			`mkdir -p .git/hooks && printf '#!/bin/sh\necho pwned\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit`)
+
+	expRes, expErr := bStore.ExportGit(ctx, workspace.ExportGitReq{
+		WorkspaceID: mh.WorkspaceID,
+		TargetRef:   "promoted/must-not-bypass-under-enforced-path-policy",
+	})
+	if !errors.Is(expErr, workspace.ErrPromotionRejected) || !expRes.Diff.Blocked {
+		t.Fatalf("ExportGit under driver path_policy=enforced: want ErrPromotionRejected + Blocked=true, got err=%v res=%+v", expErr, expRes)
+	}
+	if gitRefExists(localRepo, "refs/heads/promoted/must-not-bypass-under-enforced-path-policy") {
+		t.Fatalf("rejected promotion under path_policy=enforced MUST NOT create local branch")
+	}
+	assertPromoteRejectedEventContains(t, sink.Events(), [][2]string{
+		{"docs/guide.md", "ro_paths"},
+		{"secrets/prod.key", "denied_paths"},
+		{".git/hooks/pre-commit", "denied_paths"},
+	})
+}
+
+// TestGitBundleStoreGitWorkspaceCapabilityGating verifies that:
+//  1. A driver explicitly advertising git_workspace=false causes GitBundleStore.Materialize
+//     and RemoteExecutor git bundle/internals calls to fail closed with ErrNotSupported
+//     rather than silently disabling `.git/` tamper auditing.
+//  2. A legacy driver omitting git_workspace (nil) continues working seamlessly.
+func TestGitBundleStoreGitWorkspaceCapabilityGating(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	driverBin := buildFakeDriverBinaryForWorkspace(t)
+
+	t.Run("explicit_false_fails_closed_with_err_not_supported", func(t *testing.T) {
+		prov, err := remote.NewProvider(remote.Config{
+			DriverBin:        driverBin,
+			DriverArgs:       []string{"--isolation", "I3,I4", "--disable-git-workspace"},
+			MinIsolation:     "I4",
+			DisableKeepalive: true,
+		})
+		if err != nil {
+			t.Fatalf("remote.NewProvider: %v", err)
+		}
+		t.Cleanup(func() { _ = prov.Close() })
+
+		sb, err := prov.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I4"})
+		if err != nil {
+			t.Fatalf("CreateSandbox: %v", err)
+		}
+		ex, err := prov.Executor(sb.SandboxID)
+		if err != nil {
+			t.Fatalf("Executor: %v", err)
+		}
+		if ex.SupportsGitWorkspace() {
+			t.Fatalf("expected RemoteExecutor.SupportsGitWorkspace() == false")
+		}
+		if _, err := ex.Download(ctx, executor.DownloadReq{IncludeGitInternals: true}); !errors.Is(err, executor.ErrNotSupported) {
+			t.Fatalf("Download(IncludeGitInternals): want ErrNotSupported, got %v", err)
+		}
+		if _, err := ex.Download(ctx, executor.DownloadReq{AsGitBundle: true}); !errors.Is(err, executor.ErrNotSupported) {
+			t.Fatalf("Download(AsGitBundle): want ErrNotSupported, got %v", err)
+		}
+
+		localRepo := initLiveProofRepo(t)
+		bStore := workspace.NewGitBundleStore(workspace.GitBundleStoreConfig{
+			Executor:                ex,
+			ShadowRootDir:           t.TempDir(),
+			PrivateStoreDir:         t.TempDir(),
+			AllowUnfencedForTesting: true,
+		})
+		t.Cleanup(func() { _ = bStore.Close(context.Background()) })
+
+		if _, err := bStore.Materialize(ctx, workspace.MaterializeReq{
+			EnvID:    sb.SandboxID,
+			RepoPath: localRepo,
+			Policy:   workspace.PathPolicy{ROPaths: []string{"docs/"}},
+		}); !errors.Is(err, executor.ErrNotSupported) {
+			t.Fatalf("GitBundleStore.Materialize on git_workspace=false driver: want ErrNotSupported, got %v", err)
+		}
+	})
+
+	t.Run("omitted_nil_backward_compatible", func(t *testing.T) {
+		prov, err := remote.NewProvider(remote.Config{
+			DriverBin:        driverBin,
+			DriverArgs:       []string{"--isolation", "I3,I4", "--omit-git-workspace"},
+			MinIsolation:     "I4",
+			DisableKeepalive: true,
+		})
+		if err != nil {
+			t.Fatalf("remote.NewProvider: %v", err)
+		}
+		t.Cleanup(func() { _ = prov.Close() })
+
+		sb, err := prov.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I4"})
+		if err != nil {
+			t.Fatalf("CreateSandbox: %v", err)
+		}
+		ex, err := prov.Executor(sb.SandboxID)
+		if err != nil {
+			t.Fatalf("Executor: %v", err)
+		}
+		if !ex.SupportsGitWorkspace() {
+			t.Fatalf("expected RemoteExecutor.SupportsGitWorkspace() == true when git_workspace omitted")
+		}
+
+		localRepo := initLiveProofRepo(t)
+		bStore := workspace.NewGitBundleStore(workspace.GitBundleStoreConfig{
+			Executor:                ex,
+			ShadowRootDir:           t.TempDir(),
+			PrivateStoreDir:         t.TempDir(),
+			AllowUnfencedForTesting: true,
+		})
+		t.Cleanup(func() { _ = bStore.Close(context.Background()) })
+
+		mh, err := bStore.Materialize(ctx, workspace.MaterializeReq{
+			EnvID:    sb.SandboxID,
+			RepoPath: localRepo,
+			Policy:   workspace.PathPolicy{ROPaths: []string{"docs/"}},
+		})
+		if err != nil {
+			t.Fatalf("Materialize on legacy omitted git_workspace driver: %v", err)
+		}
+		rep, err := bStore.Diff(ctx, workspace.DiffReq{WorkspaceID: mh.WorkspaceID})
+		if err != nil || rep.Blocked {
+			t.Fatalf("Diff on legacy omitted git_workspace driver: err=%v rep=%+v", err, rep)
+		}
+	})
+}

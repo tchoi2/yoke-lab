@@ -42,6 +42,14 @@ type Handler interface {
 	Close() error
 }
 
+// StreamResumeHandler is an optional extension interface that a Handler may
+// implement to support the stream_resume capability (stream.attach).
+// Handlers that do not implement StreamResumeHandler automatically return
+// ErrNotSupported (-32002) when stream.attach is invoked.
+type StreamResumeHandler interface {
+	StreamAttach(ctx context.Context, req StreamAttachReq, notify Notifier) (StreamAttachResp, error)
+}
+
 // ServerOption configures a Server instance.
 type ServerOption func(*Server)
 
@@ -67,6 +75,9 @@ type Server struct {
 	handler         Handler
 	maxMessageBytes int
 	beforeDispatch  func(method string)
+
+	capsMu        sync.RWMutex
+	handshakeCaps *Capabilities
 }
 
 // NewServer wraps handler in an NDJSON JSON-RPC 2.0 stdio server.
@@ -198,12 +209,36 @@ func (s *Server) dispatch(ctx context.Context, msg WireMessage, fw *FrameWriter,
 			return
 		}
 		resp, err := s.handler.Handshake(ctx, req)
+		if err == nil {
+			capsCopy := resp.Capabilities
+			if resp.Capabilities.GitWorkspace != nil {
+				capsCopy.GitWorkspace = BoolPtr(*resp.Capabilities.GitWorkspace)
+			}
+			s.capsMu.Lock()
+			s.handshakeCaps = &capsCopy
+			s.capsMu.Unlock()
+		}
 		reply(resp, err)
 
 	case MethodSandboxCreate:
 		req, perr := decodeParams[CreateSandboxReq](msg.Params)
 		if perr != nil {
 			reply(nil, perr)
+			return
+		}
+		if err := ValidateEgressProfile(req.Network.EgressProfile); err != nil {
+			reply(nil, err)
+			return
+		}
+		s.capsMu.RLock()
+		caps := s.handshakeCaps
+		s.capsMu.RUnlock()
+		if req.Network.EgressProfile != "" && (caps == nil || !caps.NamedEgressProfiles) {
+			reply(nil, fmt.Errorf("%w: driver does not advertise named_egress_profiles capability", ErrNotSupported))
+			return
+		}
+		if req.Network.DelegateEgressCredentials && (caps == nil || !caps.EgressCredentialInjection) {
+			reply(nil, fmt.Errorf("%w: driver does not advertise egress_credential_injection capability", ErrNotSupported))
 			return
 		}
 		resp, err := s.handler.CreateSandbox(ctx, req, notify)
@@ -287,6 +322,13 @@ func (s *Server) dispatch(ctx context.Context, msg WireMessage, fw *FrameWriter,
 			reply(nil, perr)
 			return
 		}
+		s.capsMu.RLock()
+		caps := s.handshakeCaps
+		s.capsMu.RUnlock()
+		if req.IsBundle && caps != nil && !caps.SupportsGitWorkspace() {
+			reply(nil, fmt.Errorf("%w: driver advertises git_workspace=false", ErrNotSupported))
+			return
+		}
 		resp, err := s.handler.FSUpload(ctx, req)
 		reply(resp, err)
 
@@ -294,6 +336,13 @@ func (s *Server) dispatch(ctx context.Context, msg WireMessage, fw *FrameWriter,
 		req, perr := decodeParams[FSDownloadReq](msg.Params)
 		if perr != nil {
 			reply(nil, perr)
+			return
+		}
+		s.capsMu.RLock()
+		caps := s.handshakeCaps
+		s.capsMu.RUnlock()
+		if (req.AsGitBundle || req.IncludeGitInternals) && caps != nil && !caps.SupportsGitWorkspace() {
+			reply(nil, fmt.Errorf("%w: driver advertises git_workspace=false", ErrNotSupported))
 			return
 		}
 		resp, err := s.handler.FSDownload(ctx, req)
@@ -346,6 +395,27 @@ func (s *Server) dispatch(ctx context.Context, msg WireMessage, fw *FrameWriter,
 			resp.Seq = req.Seq
 			resp.ReceivedAt = time.Now().UTC()
 		}
+		reply(resp, err)
+
+	case MethodStreamAttach:
+		s.capsMu.RLock()
+		caps := s.handshakeCaps
+		s.capsMu.RUnlock()
+		if caps == nil || !caps.StreamResume {
+			reply(nil, ErrNotSupported)
+			return
+		}
+		h, ok := s.handler.(StreamResumeHandler)
+		if !ok {
+			reply(nil, ErrNotSupported)
+			return
+		}
+		req, perr := decodeParams[StreamAttachReq](msg.Params)
+		if perr != nil {
+			reply(nil, perr)
+			return
+		}
+		resp, err := h.StreamAttach(ctx, req, notify)
 		reply(resp, err)
 
 	default:

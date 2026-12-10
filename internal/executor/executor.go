@@ -26,6 +26,9 @@ var (
 
 	// ErrPathViolation indicates a path traversal or path confinement rejection.
 	ErrPathViolation = sandboxdriver.ErrPathViolation
+
+	// ErrNotSupported indicates an optional driver capability is unavailable.
+	ErrNotSupported = sandboxdriver.ErrNotSupported
 )
 
 // WorkspaceExecutor is the canonical 7-method Contract C2 interface (Component #15).

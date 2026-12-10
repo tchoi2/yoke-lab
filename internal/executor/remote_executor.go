@@ -79,6 +79,22 @@ func (r *RemoteExecutor) SandboxID() string {
 	return r.sandboxID
 }
 
+// SupportsGitWorkspace reports whether the backing sandbox driver supports git
+// workspace operations (as_git_bundle and include_git_internals). Unlike
+// remote.Provider.SupportsGitWorkspace (which fails closed pre-connect), this
+// method defaults to true when HandshakeInfo is unavailable to preserve backward
+// compatibility for direct stream-backed clients that omit driver.handshake,
+// returning false only when a driver explicitly advertises git_workspace=false.
+func (r *RemoteExecutor) SupportsGitWorkspace() bool {
+	if r == nil || r.client == nil {
+		return true
+	}
+	if hs, ok := r.client.HandshakeInfo(); ok {
+		return hs.Capabilities.SupportsGitWorkspace()
+	}
+	return true
+}
+
 func (r *RemoteExecutor) checkAlive() error {
 	if r == nil || r.client == nil {
 		return ErrDriverLost
@@ -237,6 +253,9 @@ func (r *RemoteExecutor) Upload(ctx context.Context, req UploadReq) (UploadResp,
 	if err := r.checkAlive(); err != nil {
 		return UploadResp{}, err
 	}
+	if req.IsBundle && !r.SupportsGitWorkspace() {
+		return UploadResp{}, fmt.Errorf("remote sandbox driver does not support git_workspace capability: %w", ErrNotSupported)
+	}
 	sum := sha256.Sum256(req.Data)
 	digest := hex.EncodeToString(sum[:])
 	if want := strings.ToLower(strings.TrimSpace(req.SHA256)); want != "" && want != digest {
@@ -267,6 +286,9 @@ func (r *RemoteExecutor) Upload(ctx context.Context, req UploadReq) (UploadResp,
 func (r *RemoteExecutor) Download(ctx context.Context, req DownloadReq) (DownloadResp, error) {
 	if err := r.checkAlive(); err != nil {
 		return DownloadResp{}, err
+	}
+	if (req.AsGitBundle || req.IncludeGitInternals) && !r.SupportsGitWorkspace() {
+		return DownloadResp{}, fmt.Errorf("remote sandbox driver does not support git_workspace capability: %w", ErrNotSupported)
 	}
 	resp, err := r.client.FSDownload(ctx, sandboxdriver.FSDownloadReq{
 		SandboxID:           r.sandboxID,
@@ -365,6 +387,7 @@ func (r *RemoteExecutor) PTYAttach(ctx context.Context, req PTYAttachReq) (PTYSt
 		client:    r.client,
 		sandboxID: r.sandboxID,
 		ptyID:     resp.PTYID,
+		streamID:  resp.StreamID,
 		exitCh:    make(chan struct{}),
 	}
 	st.cond = sync.NewCond(&st.mu)
@@ -372,11 +395,28 @@ func (r *RemoteExecutor) PTYAttach(ctx context.Context, req PTYAttachReq) (PTYSt
 	st.unsub = r.client.SubscribePTY(
 		resp.PTYID,
 		func(n sandboxdriver.PTYOutputNotif) {
+			if n.SandboxID != "" && n.SandboxID != st.sandboxID {
+				return
+			}
+			if st.streamID != "" {
+				if n.SandboxID != st.sandboxID || n.StreamID != st.streamID || n.Seq == 0 {
+					return
+				}
+			}
 			raw, derr := base64.StdEncoding.DecodeString(n.DataB64)
 			if derr != nil || len(raw) == 0 {
 				return
 			}
 			st.mu.Lock()
+			if st.streamID != "" {
+				if n.Seq <= st.lastSeq {
+					st.mu.Unlock()
+					return
+				}
+				st.lastSeq = n.Seq
+			} else if n.Seq > st.lastSeq {
+				st.lastSeq = n.Seq
+			}
 			if !st.closed {
 				if avail := maxPTYStreamBufBytes - st.buf.Len(); avail > 0 {
 					if len(raw) > avail {
@@ -390,7 +430,24 @@ func (r *RemoteExecutor) PTYAttach(ctx context.Context, req PTYAttachReq) (PTYSt
 			st.mu.Unlock()
 		},
 		func(n sandboxdriver.PTYExitNotif) {
+			if n.SandboxID != "" && n.SandboxID != st.sandboxID {
+				return
+			}
+			if st.streamID != "" {
+				if n.SandboxID != st.sandboxID || n.StreamID != st.streamID || n.Seq == 0 {
+					return
+				}
+			}
 			st.mu.Lock()
+			if st.streamID != "" {
+				if n.Seq <= st.lastSeq {
+					st.mu.Unlock()
+					return
+				}
+				st.lastSeq = n.Seq
+			} else if n.Seq > st.lastSeq {
+				st.lastSeq = n.Seq
+			}
 			if !st.exited {
 				st.exited = true
 				st.exitCode = n.ExitCode
@@ -424,11 +481,13 @@ type remotePTYStream struct {
 	client    *sandboxdriver.Client
 	sandboxID string
 	ptyID     string
+	streamID  string
 	unsub     func()
 
 	mu        sync.Mutex
 	cond      *sync.Cond
 	buf       bytes.Buffer
+	lastSeq   uint64
 	exited    bool
 	exitCode  int
 	exitErr   error
@@ -439,6 +498,16 @@ type remotePTYStream struct {
 }
 
 func (s *remotePTYStream) ID() string { return s.ptyID }
+
+// StreamID returns the driver-assigned resumable stream_id when stream_resume is active.
+func (s *remotePTYStream) StreamID() string { return s.streamID }
+
+// LastSeq returns the highest monotonic sequence number observed on this stream.
+func (s *remotePTYStream) LastSeq() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastSeq
+}
 
 func (s *remotePTYStream) Read(p []byte) (int, error) {
 	s.mu.Lock()

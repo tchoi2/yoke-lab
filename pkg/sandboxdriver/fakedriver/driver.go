@@ -34,22 +34,32 @@ import (
 )
 
 const (
-	defaultReadLimitBytes   = 16 * 1024 * 1024
-	defaultMaxEditBytes     = 32 * 1024 * 1024
-	defaultExecMaxOutBytes  = 1 * 1024 * 1024
-	defaultDownloadMaxBytes = 64 * 1024 * 1024
+	defaultReadLimitBytes       = 16 * 1024 * 1024
+	defaultMaxEditBytes         = 32 * 1024 * 1024
+	defaultExecMaxOutBytes      = 1 * 1024 * 1024
+	defaultDownloadMaxBytes     = 64 * 1024 * 1024
+	defaultStreamReplayCapacity = 256
 )
 
 // Config configures a fake sandbox driver instance.
 type Config struct {
-	RootDir              string
-	DriverName           string
-	DriverVersion        string
-	IsolationLevels      []string
-	ReportedIsolation    string // Optional override for sandbox.create realized_isolation (fault testing).
-	KeepaliveIntervalSec int
-	SupportSuspendResume bool
-	SupportPushState     bool
+	RootDir                         string
+	DriverName                      string
+	DriverVersion                   string
+	IsolationLevels                 []string
+	ReportedIsolation               string // Optional override for sandbox.create realized_isolation (fault testing).
+	KeepaliveIntervalSec            int
+	SupportSuspendResume            bool
+	SupportPushState                bool
+	AttestationSource               string // Optional attestation source ("", "driver_probe", "control_plane", or fault value).
+	FaultStatusAttestationSource    string // Optional override for sandbox.status attestation source (fault/downgrade testing).
+	PathPolicy                      string // Informational capabilities.path_policy ("none", "ro_mounts", "enforced", or fault value).
+	DisableStreamResume             bool   // Disable stream_resume capability (omits stream_id/seq; rejects stream.attach with -32002).
+	StreamReplayCapacity            int    // Bounded per-PTY monotonic-seq replay ring buffer capacity (default 256).
+	DisableNamedEgressProfiles      bool   // Disable named_egress_profiles capability (rejects non-empty egress_profile with -32002).
+	DisableGitWorkspace             bool   // Advertise git_workspace=false and reject as_git_bundle/include_git_internals with -32002.
+	OmitGitWorkspaceCapability      bool   // Omit capabilities.git_workspace (nil) to simulate legacy v1 drivers.
+	EnableEgressCredentialInjection bool   // Advertise egress_credential_injection=true and accept delegate_egress_credentials=true.
 
 	// Fault injection controls for testing fail-closed Zone 1 supervision.
 	FaultStatusError     bool
@@ -70,11 +80,20 @@ func DefaultConfig() Config {
 		KeepaliveIntervalSec: 60,
 		SupportSuspendResume: true,
 		SupportPushState:     true,
+		PathPolicy:           sandboxdriver.PathPolicyNone,
+		StreamReplayCapacity: defaultStreamReplayCapacity,
 	}
+}
+
+type streamEvent struct {
+	seq    uint64
+	output *sandboxdriver.PTYOutputNotif
+	exit   *sandboxdriver.PTYExitNotif
 }
 
 type fakePTY struct {
 	id        string
+	streamID  string
 	sandboxID string
 	cmd       *exec.Cmd
 	stdin     io.WriteCloser
@@ -83,22 +102,35 @@ type fakePTY struct {
 	rows      int
 	closed    bool
 	done      chan struct{}
+
+	streamMu      sync.Mutex
+	streamEnabled bool
+	streamNotify  sandboxdriver.Notifier
+	replayCap     int
+	replayBuf     []streamEvent
+	lastSeq       uint64
+	earliestSeq   uint64
+	exited        bool
+	exitCode      int
 }
 
 type fakeSandbox struct {
-	id                string
-	remoteRef         string
-	realizedIsolation string
-	baseDir           string
-	workDir           string
-	homeDir           string
-	tmpDir            string
-	env               map[string]string
-	notify            sandboxdriver.Notifier
+	id                        string
+	remoteRef                 string
+	realizedIsolation         string
+	egressProfile             string
+	delegateEgressCredentials bool
+	baseDir                   string
+	workDir                   string
+	homeDir                   string
+	tmpDir                    string
+	env                       map[string]string
+	notify                    sandboxdriver.Notifier
 
-	mu    sync.Mutex
-	state string
-	ptys  map[string]*fakePTY
+	mu      sync.Mutex
+	state   string
+	ptys    map[string]*fakePTY
+	streams map[string]*fakePTY
 }
 
 // Driver implements sandboxdriver.Handler using isolated local temp directories.
@@ -114,7 +146,10 @@ type Driver struct {
 	closeOnce    sync.Once
 }
 
-var _ sandboxdriver.Handler = (*Driver)(nil)
+var (
+	_ sandboxdriver.Handler             = (*Driver)(nil)
+	_ sandboxdriver.StreamResumeHandler = (*Driver)(nil)
+)
 
 // New creates a new fake sandbox driver instance.
 func New(cfg Config) (*Driver, error) {
@@ -129,6 +164,9 @@ func New(cfg Config) (*Driver, error) {
 	}
 	if cfg.KeepaliveIntervalSec <= 0 {
 		cfg.KeepaliveIntervalSec = 60
+	}
+	if cfg.StreamReplayCapacity <= 0 {
+		cfg.StreamReplayCapacity = defaultStreamReplayCapacity
 	}
 	root := strings.TrimSpace(cfg.RootDir)
 	owned := false
@@ -199,6 +237,15 @@ func RunCLI(args []string, in io.Reader, out io.Writer, errOut io.Writer) error 
 	keepaliveSec := fs.Int("keepalive-sec", cfg.KeepaliveIntervalSec, "Advertised keepalive interval seconds")
 	noSuspend := fs.Bool("no-suspend", false, "Disable suspend/resume capability")
 	noPushState := fs.Bool("no-push-state", false, "Disable sandbox.state push notifications")
+	attestationSource := fs.String("attestation-source", "", "Attestation source reported on sandbox.create and sandbox.status (empty, driver_probe, control_plane, or fault value)")
+	faultStatusAttestation := fs.String("fault-status-attestation-source", "", "Fault injection: override attestation source returned by sandbox.status")
+	pathPolicy := fs.String("path-policy", sandboxdriver.PathPolicyNone, "Informational capabilities.path_policy value (none, ro_mounts, enforced)")
+	disableStreamResume := fs.Bool("disable-stream-resume", false, "Disable stream_resume capability (omits stream_id/seq and rejects stream.attach with -32002)")
+	streamReplayCap := fs.Int("stream-replay-capacity", defaultStreamReplayCapacity, "Bounded per-PTY replay buffer capacity for stream.attach")
+	disableNamedEgress := fs.Bool("disable-named-egress-profiles", false, "Disable named_egress_profiles capability (rejects non-empty egress_profile with -32002)")
+	disableGitWorkspace := fs.Bool("disable-git-workspace", false, "Advertise git_workspace=false and reject as_git_bundle/include_git_internals with -32002")
+	omitGitWorkspace := fs.Bool("omit-git-workspace", false, "Omit capabilities.git_workspace (nil) to simulate legacy v1 drivers")
+	enableEgressCreds := fs.Bool("enable-egress-credential-injection", false, "Advertise egress_credential_injection=true and accept delegate_egress_credentials=true")
 	faultStatusErr := fs.Bool("fault-status-error", false, "Fault injection: return RPC error on sandbox.status")
 	faultStatusMalformed := fs.Bool("fault-status-malformed", false, "Fault injection: return invalid state on sandbox.status")
 	faultCrashAfter := fs.Int("fault-crash-after", 0, "Fault injection: exit abruptly after N RPC requests")
@@ -239,6 +286,15 @@ func RunCLI(args []string, in io.Reader, out io.Writer, errOut io.Writer) error 
 	cfg.KeepaliveIntervalSec = *keepaliveSec
 	cfg.SupportSuspendResume = !*noSuspend
 	cfg.SupportPushState = !*noPushState
+	cfg.AttestationSource = *attestationSource
+	cfg.FaultStatusAttestationSource = *faultStatusAttestation
+	cfg.PathPolicy = *pathPolicy
+	cfg.DisableStreamResume = *disableStreamResume
+	cfg.StreamReplayCapacity = *streamReplayCap
+	cfg.DisableNamedEgressProfiles = *disableNamedEgress
+	cfg.DisableGitWorkspace = *disableGitWorkspace
+	cfg.OmitGitWorkspaceCapability = *omitGitWorkspace
+	cfg.EnableEgressCredentialInjection = *enableEgressCreds
 	cfg.FaultStatusError = *faultStatusErr
 	cfg.FaultStatusMalformed = *faultStatusMalformed
 	cfg.FaultCrashAfterCalls = *faultCrashAfter
@@ -263,24 +319,43 @@ func (d *Driver) Handshake(_ context.Context, req sandboxdriver.HandshakeReq) (s
 	if d.cfg.FaultProtocolVersion != "" {
 		protoVer = d.cfg.FaultProtocolVersion
 	}
+	var gitWorkspace *bool
+	if !d.cfg.OmitGitWorkspaceCapability {
+		gitWorkspace = sandboxdriver.BoolPtr(!d.cfg.DisableGitWorkspace)
+	}
 	return sandboxdriver.HandshakeResp{
 		ProtocolVersion: protoVer,
 		Name:            d.cfg.DriverName,
 		DriverVersion:   d.cfg.DriverVersion,
 		IsolationLevels: append([]string(nil), d.cfg.IsolationLevels...),
 		Capabilities: sandboxdriver.Capabilities{
-			Exec:          true,
-			Upload:        true,
-			Download:      true,
-			PTY:           true,
-			SuspendResume: d.cfg.SupportSuspendResume,
-			PushState:     d.cfg.SupportPushState,
+			Exec:                      true,
+			Upload:                    true,
+			Download:                  true,
+			PTY:                       true,
+			SuspendResume:             d.cfg.SupportSuspendResume,
+			PushState:                 d.cfg.SupportPushState,
+			StreamResume:              !d.cfg.DisableStreamResume,
+			NamedEgressProfiles:       !d.cfg.DisableNamedEgressProfiles,
+			PathPolicy:                d.cfg.PathPolicy,
+			GitWorkspace:              gitWorkspace,
+			EgressCredentialInjection: d.cfg.EnableEgressCredentialInjection,
 		},
 		KeepaliveIntervalSec: d.cfg.KeepaliveIntervalSec,
 	}, nil
 }
 
 func (d *Driver) CreateSandbox(_ context.Context, req sandboxdriver.CreateSandboxReq, notify sandboxdriver.Notifier) (sandboxdriver.CreateSandboxResp, error) {
+	if err := sandboxdriver.ValidateEgressProfile(req.Network.EgressProfile); err != nil {
+		return sandboxdriver.CreateSandboxResp{}, err
+	}
+	if req.Network.EgressProfile != "" && d.cfg.DisableNamedEgressProfiles {
+		return sandboxdriver.CreateSandboxResp{}, fmt.Errorf("%w: named_egress_profiles capability is disabled", sandboxdriver.ErrNotSupported)
+	}
+	if req.Network.DelegateEgressCredentials && !d.cfg.EnableEgressCredentialInjection {
+		return sandboxdriver.CreateSandboxResp{}, fmt.Errorf("%w: egress_credential_injection capability is disabled", sandboxdriver.ErrNotSupported)
+	}
+
 	realized := strings.TrimSpace(d.cfg.ReportedIsolation)
 	if realized == "" {
 		maxIso, ok := sandboxdriver.MaxIsolationLevel(d.cfg.IsolationLevels)
@@ -328,17 +403,20 @@ func (d *Driver) CreateSandbox(_ context.Context, req sandboxdriver.CreateSandbo
 
 	cleanEnv, _ := sandboxdriver.SanitizeSandboxEnv(req.Env)
 	sb := &fakeSandbox{
-		id:                sbID,
-		remoteRef:         "remote://" + d.cfg.DriverName + "/" + sbID,
-		realizedIsolation: realized,
-		baseDir:           baseDir,
-		workDir:           workDir,
-		homeDir:           homeDir,
-		tmpDir:            tmpDir,
-		env:               cleanEnv,
-		notify:            notify,
-		state:             sandboxdriver.StateRunning,
-		ptys:              make(map[string]*fakePTY),
+		id:                        sbID,
+		remoteRef:                 "remote://" + d.cfg.DriverName + "/" + sbID,
+		realizedIsolation:         realized,
+		egressProfile:             req.Network.EgressProfile,
+		delegateEgressCredentials: req.Network.DelegateEgressCredentials,
+		baseDir:                   baseDir,
+		workDir:                   workDir,
+		homeDir:                   homeDir,
+		tmpDir:                    tmpDir,
+		env:                       cleanEnv,
+		notify:                    notify,
+		state:                     sandboxdriver.StateRunning,
+		ptys:                      make(map[string]*fakePTY),
+		streams:                   make(map[string]*fakePTY),
 	}
 	d.sandboxes[sbID] = sb
 	delete(d.destroyed, sbID)
@@ -352,13 +430,47 @@ func (d *Driver) CreateSandbox(_ context.Context, req sandboxdriver.CreateSandbo
 		})
 	}
 
+	var att *sandboxdriver.Attestation
+	if d.cfg.AttestationSource != "" {
+		att = &sandboxdriver.Attestation{
+			Source:      d.cfg.AttestationSource,
+			Tier:        sb.realizedIsolation,
+			Runtime:     d.cfg.DriverName,
+			WorkloadRef: sb.remoteRef,
+			VerifiedAt:  time.Now().UTC(),
+		}
+	}
+
 	return sandboxdriver.CreateSandboxResp{
 		SandboxID:         sb.id,
 		RealizedIsolation: sb.realizedIsolation,
 		State:             sandboxdriver.StateRunning,
 		RemoteRef:         sb.remoteRef,
 		WorkDir:           ".",
+		Attestation:       att,
 	}, nil
+}
+
+// SandboxEgressProfile returns the recorded network.egress_profile for sandboxID.
+func (d *Driver) SandboxEgressProfile(sandboxID string) (string, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	sb, ok := d.sandboxes[strings.TrimSpace(sandboxID)]
+	if !ok {
+		return "", false
+	}
+	return sb.egressProfile, true
+}
+
+// SandboxDelegateEgressCredentials returns whether sandboxID requested delegated egress credentials.
+func (d *Driver) SandboxDelegateEgressCredentials(sandboxID string) (bool, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	sb, ok := d.sandboxes[strings.TrimSpace(sandboxID)]
+	if !ok {
+		return false, false
+	}
+	return sb.delegateEgressCredentials, true
 }
 
 func (d *Driver) getSandbox(id string) (*fakeSandbox, bool, error) {
@@ -400,10 +512,25 @@ func (d *Driver) SandboxStatus(_ context.Context, req sandboxdriver.StatusSandbo
 	sb.mu.Lock()
 	st := sb.state
 	sb.mu.Unlock()
+	var att *sandboxdriver.Attestation
+	attSrc := d.cfg.AttestationSource
+	if d.cfg.FaultStatusAttestationSource != "" {
+		attSrc = d.cfg.FaultStatusAttestationSource
+	}
+	if attSrc != "" {
+		att = &sandboxdriver.Attestation{
+			Source:      attSrc,
+			Tier:        sb.realizedIsolation,
+			Runtime:     d.cfg.DriverName,
+			WorkloadRef: sb.remoteRef,
+			VerifiedAt:  time.Now().UTC(),
+		}
+	}
 	return sandboxdriver.StatusSandboxResp{
-		SandboxID:  sb.id,
-		State:      st,
-		ObservedAt: time.Now().UTC(),
+		SandboxID:   sb.id,
+		State:       st,
+		ObservedAt:  time.Now().UTC(),
+		Attestation: att,
 	}, nil
 }
 
@@ -440,6 +567,7 @@ func (d *Driver) cleanupSandbox(sb *fakeSandbox) {
 		ptys = append(ptys, p)
 	}
 	sb.ptys = make(map[string]*fakePTY)
+	sb.streams = make(map[string]*fakePTY)
 	sb.mu.Unlock()
 
 	for _, p := range ptys {
@@ -941,6 +1069,9 @@ func (d *Driver) FSEdit(_ context.Context, req sandboxdriver.FSEditReq) (sandbox
 }
 
 func (d *Driver) FSUpload(_ context.Context, req sandboxdriver.FSUploadReq) (sandboxdriver.FSUploadResp, error) {
+	if d.cfg.DisableGitWorkspace && req.IsBundle {
+		return sandboxdriver.FSUploadResp{}, fmt.Errorf("%w: git_workspace capability is disabled", sandboxdriver.ErrNotSupported)
+	}
 	sb, wasDestroyed, err := d.getSandbox(req.SandboxID)
 	if err != nil {
 		return sandboxdriver.FSUploadResp{}, err
@@ -987,6 +1118,9 @@ func (d *Driver) FSUpload(_ context.Context, req sandboxdriver.FSUploadReq) (san
 }
 
 func (d *Driver) FSDownload(ctx context.Context, req sandboxdriver.FSDownloadReq) (sandboxdriver.FSDownloadResp, error) {
+	if d.cfg.DisableGitWorkspace && (req.AsGitBundle || req.IncludeGitInternals) {
+		return sandboxdriver.FSDownloadResp{}, fmt.Errorf("%w: git_workspace capability is disabled", sandboxdriver.ErrNotSupported)
+	}
 	sb, wasDestroyed, err := d.getSandbox(req.SandboxID)
 	if err != nil {
 		return sandboxdriver.FSDownloadResp{}, err
@@ -1601,18 +1735,30 @@ func (d *Driver) PTYOpen(_ context.Context, req sandboxdriver.PTYOpenReq, notify
 	_ = stdoutW.Close()
 
 	ptyID := "pty_" + randomHex(8)
+	streamEnabled := !d.cfg.DisableStreamResume
+	streamID := ""
+	if streamEnabled {
+		streamID = "str_" + randomHex(8)
+	}
 	p := &fakePTY{
-		id:        ptyID,
-		sandboxID: sb.id,
-		cmd:       cmd,
-		stdin:     stdinPipe,
-		cols:      cols,
-		rows:      rows,
-		done:      make(chan struct{}),
+		id:            ptyID,
+		streamID:      streamID,
+		sandboxID:     sb.id,
+		cmd:           cmd,
+		stdin:         stdinPipe,
+		cols:          cols,
+		rows:          rows,
+		done:          make(chan struct{}),
+		streamEnabled: streamEnabled,
+		streamNotify:  notify,
+		replayCap:     d.cfg.StreamReplayCapacity,
 	}
 
 	sb.mu.Lock()
 	sb.ptys[ptyID] = p
+	if streamEnabled {
+		sb.streams[streamID] = p
+	}
 	sb.mu.Unlock()
 
 	go func() {
@@ -1621,12 +1767,25 @@ func (d *Driver) PTYOpen(_ context.Context, req sandboxdriver.PTYOpenReq, notify
 		buf := make([]byte, 4096)
 		for {
 			n, rerr := stdoutR.Read(buf)
-			if n > 0 && notify != nil {
-				_ = notify.NotifyPTYOutput(sandboxdriver.PTYOutputNotif{
+			if n > 0 {
+				notif := sandboxdriver.PTYOutputNotif{
 					SandboxID: sb.id,
 					PTYID:     ptyID,
 					DataB64:   base64.StdEncoding.EncodeToString(buf[:n]),
-				})
+				}
+				p.streamMu.Lock()
+				if p.streamEnabled {
+					p.lastSeq++
+					notif.StreamID = p.streamID
+					notif.Seq = p.lastSeq
+					cp := notif
+					p.appendStreamEventLocked(streamEvent{seq: notif.Seq, output: &cp})
+				}
+				nfy := p.streamNotify
+				if nfy != nil {
+					_ = nfy.NotifyPTYOutput(notif)
+				}
+				p.streamMu.Unlock()
 			}
 			if rerr != nil {
 				break
@@ -1644,20 +1803,115 @@ func (d *Driver) PTYOpen(_ context.Context, req sandboxdriver.PTYOpenReq, notify
 				errMsg = waitErr.Error()
 			}
 		}
-		if notify != nil {
-			_ = notify.NotifyPTYExit(sandboxdriver.PTYExitNotif{
-				SandboxID: sb.id,
-				PTYID:     ptyID,
-				ExitCode:  exitCode,
-				Error:     errMsg,
-			})
+		exitNotif := sandboxdriver.PTYExitNotif{
+			SandboxID: sb.id,
+			PTYID:     ptyID,
+			ExitCode:  exitCode,
+			Error:     errMsg,
 		}
+		p.streamMu.Lock()
+		p.exited = true
+		p.exitCode = exitCode
+		if p.streamEnabled {
+			p.lastSeq++
+			exitNotif.StreamID = p.streamID
+			exitNotif.Seq = p.lastSeq
+			cp := exitNotif
+			p.appendStreamEventLocked(streamEvent{seq: exitNotif.Seq, exit: &cp})
+		}
+		nfy := p.streamNotify
+		if nfy != nil {
+			_ = nfy.NotifyPTYExit(exitNotif)
+		}
+		p.streamMu.Unlock()
+
 		sb.mu.Lock()
 		delete(sb.ptys, ptyID)
 		sb.mu.Unlock()
 	}()
 
-	return sandboxdriver.PTYOpenResp{PTYID: ptyID}, nil
+	return sandboxdriver.PTYOpenResp{PTYID: ptyID, StreamID: streamID}, nil
+}
+
+func (p *fakePTY) appendStreamEventLocked(ev streamEvent) {
+	if p.replayCap <= 0 {
+		p.replayBuf = nil
+		p.earliestSeq = ev.seq + 1
+		return
+	}
+	p.replayBuf = append(p.replayBuf, ev)
+	if len(p.replayBuf) > p.replayCap {
+		drop := len(p.replayBuf) - p.replayCap
+		copy(p.replayBuf, p.replayBuf[drop:])
+		for i := p.replayCap; i < len(p.replayBuf); i++ {
+			p.replayBuf[i] = streamEvent{}
+		}
+		p.replayBuf = p.replayBuf[:p.replayCap]
+	}
+	p.earliestSeq = p.replayBuf[0].seq
+}
+
+// StreamAttach implements sandboxdriver.StreamResumeHandler, replaying buffered
+// PTY notifications strictly after req.AfterSeq and signaling explicit truncation
+// when older events have been evicted from the bounded ring buffer.
+func (d *Driver) StreamAttach(_ context.Context, req sandboxdriver.StreamAttachReq, notify sandboxdriver.Notifier) (sandboxdriver.StreamAttachResp, error) {
+	if d.cfg.DisableStreamResume {
+		return sandboxdriver.StreamAttachResp{}, fmt.Errorf("%w: stream_resume capability is disabled", sandboxdriver.ErrNotSupported)
+	}
+	sbID := strings.TrimSpace(req.SandboxID)
+	streamID := strings.TrimSpace(req.StreamID)
+	if sbID == "" || streamID == "" {
+		return sandboxdriver.StreamAttachResp{}, fmt.Errorf("%w: sandbox_id and stream_id are required", sandboxdriver.ErrInvalidParams)
+	}
+	sb, wasDestroyed, err := d.getSandbox(sbID)
+	if err != nil {
+		return sandboxdriver.StreamAttachResp{}, err
+	}
+	if wasDestroyed {
+		return sandboxdriver.StreamAttachResp{}, fmt.Errorf("%w: sandbox %q destroyed", sandboxdriver.ErrNotFound, sbID)
+	}
+	sb.mu.Lock()
+	p, ok := sb.streams[streamID]
+	sb.mu.Unlock()
+	if !ok {
+		return sandboxdriver.StreamAttachResp{}, fmt.Errorf("%w: stream %q", sandboxdriver.ErrNotFound, streamID)
+	}
+
+	p.streamMu.Lock()
+	defer p.streamMu.Unlock()
+
+	if notify != nil {
+		p.streamNotify = notify
+	}
+	truncated := p.earliestSeq > 1 && req.AfterSeq < p.earliestSeq-1
+
+	if notify != nil {
+		for _, ev := range p.replayBuf {
+			if ev.seq <= req.AfterSeq {
+				continue
+			}
+			if ev.output != nil {
+				_ = notify.NotifyPTYOutput(*ev.output)
+			} else if ev.exit != nil {
+				_ = notify.NotifyPTYExit(*ev.exit)
+			}
+		}
+	}
+
+	resp := sandboxdriver.StreamAttachResp{
+		SandboxID:   sb.id,
+		StreamID:    p.streamID,
+		PTYID:       p.id,
+		NextSeq:     p.lastSeq + 1,
+		Truncated:   truncated,
+		EarliestSeq: p.earliestSeq,
+		Exited:      p.exited,
+	}
+	if p.exited {
+		code := p.exitCode
+		resp.ExitCode = &code
+	}
+	return resp, nil
 }
 
 func (d *Driver) PTYWrite(_ context.Context, req sandboxdriver.PTYWriteReq) (sandboxdriver.PTYWriteResp, error) {

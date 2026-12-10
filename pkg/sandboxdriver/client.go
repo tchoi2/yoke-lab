@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,7 +21,7 @@ const (
 	maxCapturedStderrBytes = 64 * 1024
 	maxEarlyPTYGlobalBytes = 4 * 1024 * 1024
 	maxEarlyPTYIDs         = 32
-	maxEarlyPTYItemsPerID  = 256
+	maxEarlyPTYItemsPerID  = 1024
 	maxNotifQueueLen       = 4096
 
 	// DefaultMaxMissedKeepalives is the default number of consecutive keepalive
@@ -83,14 +84,57 @@ type rpcResult struct {
 	err error
 }
 
+type pendingCall struct {
+	ch            chan rpcResult
+	attachBarrier *streamAttachBarrier
+}
+
 type queuedNotif struct {
-	method string
-	params json.RawMessage
+	method  string
+	params  json.RawMessage
+	enqID   uint64
+	barrier *streamAttachBarrier
+}
+
+type streamAttachBarrier struct {
+	streamID  string
+	sandboxID string
+	afterSeq  uint64
+
+	buffered      []earlyPTYItem
+	bufferedBytes int
+	resp          *StreamAttachResp
+	finished      bool
+	done          chan struct{}
+	closeOnce     sync.Once
+}
+
+func (b *streamAttachBarrier) signalDone() {
+	b.closeOnce.Do(func() {
+		close(b.done)
+	})
 }
 
 type earlyPTYItem struct {
 	output *PTYOutputNotif
 	exit   *PTYExitNotif
+}
+
+func (it earlyPTYItem) seq() uint64 {
+	if it.output != nil {
+		return it.output.Seq
+	}
+	if it.exit != nil {
+		return it.exit.Seq
+	}
+	return 0
+}
+
+func (it earlyPTYItem) dataBytes() int {
+	if it.output != nil {
+		return len(it.output.DataB64)
+	}
+	return 0
 }
 
 type earlyPTYBuf struct {
@@ -100,11 +144,12 @@ type earlyPTYBuf struct {
 }
 
 type ptySubscriber struct {
-	mu     sync.Mutex
-	onOut  func(PTYOutputNotif)
-	onExit func(PTYExitNotif)
-	onLost func(error)
-	closed bool
+	mu       sync.Mutex
+	onOut    func(PTYOutputNotif)
+	onExit   func(PTYExitNotif)
+	onLost   func(error)
+	minEnqID uint64
+	closed   atomic.Bool
 }
 
 type stateSubscriber struct {
@@ -133,9 +178,10 @@ type Client struct {
 	nextID        atomic.Int64
 	keepaliveSeq  atomic.Uint64
 	keepaliveHits atomic.Int64
+	enqSeq        atomic.Uint64
 
 	mu      sync.Mutex
-	pending map[int64]chan rpcResult
+	pending map[int64]pendingCall
 	lost    bool
 	lostErr error
 	lostCh  chan struct{}
@@ -149,12 +195,20 @@ type Client struct {
 	notifQ    []queuedNotif
 	notifStop bool
 
-	ptyMu         sync.Mutex
-	ptyLost       bool
-	ptyLostErr    error
-	ptySubs       map[string]*ptySubscriber
-	earlyPTY      map[string]*earlyPTYBuf
-	earlyPTYBytes int
+	ptyMu           sync.Mutex
+	ptyLost         bool
+	ptyLostErr      error
+	ptySubs         map[string]*ptySubscriber
+	streamSubs      map[string]*ptySubscriber
+	earlyPTY        map[string]*earlyPTYBuf
+	earlyStreamKey  map[string]string
+	earlyPTYBytes   int
+	detachedKeys    map[string]struct{}
+	attachedStreams map[string]struct{}
+	streamToPTY     map[string]string
+	streamSandbox   map[string]string
+	attaching       map[string]*streamAttachBarrier
+	streamCursor    map[string]uint64
 
 	subMu      sync.Mutex
 	nextSubID  uint64
@@ -298,18 +352,26 @@ func normalizeClientConfig(cfg ClientConfig) (ClientConfig, error) {
 
 func newClientCore(r io.Reader, w io.WriteCloser, cfg ClientConfig) *Client {
 	c := &Client{
-		cfg:       cfg,
-		fw:        NewFrameWriter(w, cfg.MaxMessageBytes),
-		fr:        NewFrameReader(r, cfg.MaxMessageBytes),
-		closer:    w,
-		pending:   make(map[int64]chan rpcResult),
-		lostCh:    make(chan struct{}),
-		ptySubs:   make(map[string]*ptySubscriber),
-		earlyPTY:  make(map[string]*earlyPTYBuf),
-		stateSubs: make(map[uint64]stateSubscriber),
-		lostSubs:  make(map[uint64]lostSubscriber),
-		readDone:  make(chan struct{}),
-		notifDone: make(chan struct{}),
+		cfg:             cfg,
+		fw:              NewFrameWriter(w, cfg.MaxMessageBytes),
+		fr:              NewFrameReader(r, cfg.MaxMessageBytes),
+		closer:          w,
+		pending:         make(map[int64]pendingCall),
+		lostCh:          make(chan struct{}),
+		ptySubs:         make(map[string]*ptySubscriber),
+		streamSubs:      make(map[string]*ptySubscriber),
+		earlyPTY:        make(map[string]*earlyPTYBuf),
+		earlyStreamKey:  make(map[string]string),
+		detachedKeys:    make(map[string]struct{}),
+		attachedStreams: make(map[string]struct{}),
+		streamToPTY:     make(map[string]string),
+		streamSandbox:   make(map[string]string),
+		attaching:       make(map[string]*streamAttachBarrier),
+		streamCursor:    make(map[string]uint64),
+		stateSubs:       make(map[uint64]stateSubscriber),
+		lostSubs:        make(map[uint64]lostSubscriber),
+		readDone:        make(chan struct{}),
+		notifDone:       make(chan struct{}),
 	}
 	c.notifCond = sync.NewCond(&c.notifMu)
 	go c.notifLoop()
@@ -349,6 +411,15 @@ func (c *Client) KeepaliveCount() int64 {
 	return c.keepaliveHits.Load()
 }
 
+func cloneHandshakeResp(h HandshakeResp) HandshakeResp {
+	cp := h
+	cp.IsolationLevels = append([]string(nil), h.IsolationLevels...)
+	if h.Capabilities.GitWorkspace != nil {
+		cp.Capabilities.GitWorkspace = BoolPtr(*h.Capabilities.GitWorkspace)
+	}
+	return cp
+}
+
 // HandshakeInfo returns the cached driver.handshake response if Handshake has completed.
 func (c *Client) HandshakeInfo() (HandshakeResp, bool) {
 	c.handshakeMu.RLock()
@@ -356,9 +427,7 @@ func (c *Client) HandshakeInfo() (HandshakeResp, bool) {
 	if c.handshake == nil {
 		return HandshakeResp{}, false
 	}
-	cp := *c.handshake
-	cp.IsolationLevels = append([]string(nil), c.handshake.IsolationLevels...)
-	return cp, true
+	return cloneHandshakeResp(*c.handshake), true
 }
 
 // Stderr returns the bounded diagnostic stderr captured from the driver subprocess.
@@ -428,6 +497,10 @@ func (c *Client) SubscribePTY(
 	c.ptyMu.Lock()
 	alreadyLost := c.ptyLost
 	lerr := c.ptyLostErr
+	wasDetached := c.clearDetachedForPTYLocked(ptyID)
+	if wasDetached {
+		sub.minEnqID = c.enqSeq.Load() + 1
+	}
 	early := c.earlyPTY[ptyID]
 	if early != nil {
 		c.earlyPTYBytes -= early.bytes
@@ -435,6 +508,7 @@ func (c *Client) SubscribePTY(
 			c.earlyPTYBytes = 0
 		}
 		delete(c.earlyPTY, ptyID)
+		c.removeEarlyStreamKeyByPTYLocked(ptyID)
 	}
 	sub.mu.Lock()
 	if !alreadyLost {
@@ -444,23 +518,28 @@ func (c *Client) SubscribePTY(
 
 	if early != nil {
 		for _, item := range early.items {
+			if sub.closed.Load() {
+				break
+			}
 			if item.output != nil && sub.onOut != nil {
 				sub.onOut(*item.output)
 			}
-			if item.exit != nil && sub.onExit != nil {
+			if item.exit != nil && sub.onExit != nil && !sub.closed.Load() {
 				sub.onExit(*item.exit)
 			}
 		}
 	}
-	if alreadyLost && sub.onLost != nil {
+	if alreadyLost && sub.onLost != nil && !sub.closed.Load() {
 		sub.onLost(lerr)
 	}
 	sub.mu.Unlock()
 
 	return func() {
+		sub.closed.Store(true)
 		c.ptyMu.Lock()
 		if cur, ok := c.ptySubs[ptyID]; ok && cur == sub {
 			delete(c.ptySubs, ptyID)
+			c.markDetachedKeyLocked(ptyID)
 		}
 		if eb, ok := c.earlyPTY[ptyID]; ok {
 			c.earlyPTYBytes -= eb.bytes
@@ -468,11 +547,197 @@ func (c *Client) SubscribePTY(
 				c.earlyPTYBytes = 0
 			}
 			delete(c.earlyPTY, ptyID)
+			c.removeEarlyStreamKeyByPTYLocked(ptyID)
 		}
 		c.ptyMu.Unlock()
-		sub.mu.Lock()
-		sub.closed = true
-		sub.mu.Unlock()
+	}
+}
+
+// SubscribeStream attaches ordered output, exit, and driver-loss callbacks for
+// a resumable PTY stream_id, replaying any early notifications received before
+// SubscribeStream was called.
+func (c *Client) SubscribeStream(
+	streamID string,
+	onOut func(PTYOutputNotif),
+	onExit func(PTYExitNotif),
+	onLost func(error),
+) (unsub func()) {
+	sub := &ptySubscriber{
+		onOut:  onOut,
+		onExit: onExit,
+		onLost: onLost,
+	}
+
+	c.ptyMu.Lock()
+	alreadyLost := c.ptyLost
+	lerr := c.ptyLostErr
+	wasDetached := c.clearDetachedForStreamLocked(streamID)
+	if wasDetached {
+		sub.minEnqID = c.enqSeq.Load() + 1
+	}
+	c.markAttachedStreamLocked(streamID)
+	var early *earlyPTYBuf
+	if key, ok := c.earlyStreamKey[streamID]; ok {
+		early = c.earlyPTY[key]
+		if early != nil {
+			c.earlyPTYBytes -= early.bytes
+			if c.earlyPTYBytes < 0 {
+				c.earlyPTYBytes = 0
+			}
+			delete(c.earlyPTY, key)
+		}
+		delete(c.earlyStreamKey, streamID)
+	} else if eb, ok := c.earlyPTY["stream:"+streamID]; ok {
+		early = eb
+		c.earlyPTYBytes -= eb.bytes
+		if c.earlyPTYBytes < 0 {
+			c.earlyPTYBytes = 0
+		}
+		delete(c.earlyPTY, "stream:"+streamID)
+	}
+	sub.mu.Lock()
+	if !alreadyLost {
+		c.streamSubs[streamID] = sub
+	}
+	c.ptyMu.Unlock()
+
+	if early != nil {
+		for _, item := range early.items {
+			if sub.closed.Load() {
+				break
+			}
+			if item.output != nil && sub.onOut != nil {
+				sub.onOut(*item.output)
+			}
+			if item.exit != nil && sub.onExit != nil && !sub.closed.Load() {
+				sub.onExit(*item.exit)
+			}
+		}
+	}
+	if alreadyLost && sub.onLost != nil && !sub.closed.Load() {
+		sub.onLost(lerr)
+	}
+	sub.mu.Unlock()
+
+	return func() {
+		sub.closed.Store(true)
+		c.ptyMu.Lock()
+		if cur, ok := c.streamSubs[streamID]; ok && cur == sub {
+			delete(c.streamSubs, streamID)
+			delete(c.attachedStreams, streamID)
+			c.markDetachedKeyLocked("stream:" + streamID)
+		}
+		c.clearEarlyForStreamLocked(streamID)
+		c.ptyMu.Unlock()
+	}
+}
+
+func (c *Client) markDetachedKeyLocked(key string) {
+	if key == "" {
+		return
+	}
+	if len(c.detachedKeys) >= 1024 {
+		c.detachedKeys = make(map[string]struct{})
+	}
+	c.detachedKeys[key] = struct{}{}
+}
+
+func (c *Client) markAttachedStreamLocked(streamID string) {
+	if streamID == "" {
+		return
+	}
+	if len(c.attachedStreams) >= 1024 {
+		c.attachedStreams = make(map[string]struct{})
+	}
+	c.attachedStreams[streamID] = struct{}{}
+}
+
+func (c *Client) isDetachedLocked(ptyID, streamID string) bool {
+	if streamID != "" {
+		if _, active := c.attachedStreams[streamID]; active {
+			return false
+		}
+	}
+	if ptyID != "" {
+		if _, ok := c.detachedKeys[ptyID]; ok {
+			return true
+		}
+	}
+	if streamID != "" {
+		if _, ok := c.detachedKeys["stream:"+streamID]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Client) clearDetachedForPTYLocked(ptyID string) bool {
+	was := false
+	if _, ok := c.detachedKeys[ptyID]; ok {
+		was = true
+		delete(c.detachedKeys, ptyID)
+	}
+	for sid, pid := range c.streamToPTY {
+		if pid == ptyID {
+			if _, ok := c.detachedKeys["stream:"+sid]; ok {
+				was = true
+				delete(c.detachedKeys, "stream:"+sid)
+			}
+		}
+	}
+	return was
+}
+
+func (c *Client) clearDetachedForStreamLocked(streamID string) bool {
+	was := false
+	if _, ok := c.detachedKeys["stream:"+streamID]; ok {
+		was = true
+		delete(c.detachedKeys, "stream:"+streamID)
+	}
+	if pid, ok := c.streamToPTY[streamID]; ok {
+		if _, ok := c.detachedKeys[pid]; ok {
+			was = true
+			delete(c.detachedKeys, pid)
+		}
+	}
+	return was
+}
+
+func (c *Client) clearEarlyForStreamLocked(streamID string) {
+	if key, ok := c.earlyStreamKey[streamID]; ok {
+		if eb, exists := c.earlyPTY[key]; exists {
+			c.earlyPTYBytes -= eb.bytes
+			if c.earlyPTYBytes < 0 {
+				c.earlyPTYBytes = 0
+			}
+			delete(c.earlyPTY, key)
+		}
+		delete(c.earlyStreamKey, streamID)
+	}
+	if eb, exists := c.earlyPTY["stream:"+streamID]; exists {
+		c.earlyPTYBytes -= eb.bytes
+		if c.earlyPTYBytes < 0 {
+			c.earlyPTYBytes = 0
+		}
+		delete(c.earlyPTY, "stream:"+streamID)
+	}
+}
+
+func (c *Client) recordStreamPTYMappingLocked(streamID, ptyID string) {
+	if streamID == "" || ptyID == "" {
+		return
+	}
+	if len(c.streamToPTY) >= 1024 {
+		c.streamToPTY = make(map[string]string)
+	}
+	c.streamToPTY[streamID] = ptyID
+}
+
+func (c *Client) removeEarlyStreamKeyByPTYLocked(ptyKey string) {
+	for sid, k := range c.earlyStreamKey {
+		if k == ptyKey {
+			delete(c.earlyStreamKey, sid)
+		}
 	}
 }
 
@@ -549,12 +814,12 @@ func (c *Client) markLost(cause error) {
 	lerr := c.lostErr
 	c.lost = true
 	pending := c.pending
-	c.pending = make(map[int64]chan rpcResult)
+	c.pending = make(map[int64]pendingCall)
 	c.mu.Unlock()
 
-	for _, ch := range pending {
+	for _, pc := range pending {
 		select {
-		case ch <- rpcResult{err: lerr}:
+		case pc.ch <- rpcResult{err: lerr}:
 		default:
 		}
 	}
@@ -562,12 +827,33 @@ func (c *Client) markLost(cause error) {
 	c.ptyMu.Lock()
 	c.ptyLost = true
 	c.ptyLostErr = lerr
-	subs := make([]*ptySubscriber, 0, len(c.ptySubs))
+	seenSubs := make(map[*ptySubscriber]struct{}, len(c.ptySubs)+len(c.streamSubs))
+	subs := make([]*ptySubscriber, 0, len(c.ptySubs)+len(c.streamSubs))
 	for _, s := range c.ptySubs {
-		subs = append(subs, s)
+		if _, ok := seenSubs[s]; !ok {
+			seenSubs[s] = struct{}{}
+			subs = append(subs, s)
+		}
+	}
+	for _, s := range c.streamSubs {
+		if _, ok := seenSubs[s]; !ok {
+			seenSubs[s] = struct{}{}
+			subs = append(subs, s)
+		}
+	}
+	for _, b := range c.attaching {
+		b.finished = true
+		b.signalDone()
 	}
 	c.ptySubs = make(map[string]*ptySubscriber)
+	c.streamSubs = make(map[string]*ptySubscriber)
 	c.earlyPTY = make(map[string]*earlyPTYBuf)
+	c.earlyStreamKey = make(map[string]string)
+	c.detachedKeys = make(map[string]struct{})
+	c.attachedStreams = make(map[string]struct{})
+	c.streamToPTY = make(map[string]string)
+	c.attaching = make(map[string]*streamAttachBarrier)
+	c.streamCursor = make(map[string]uint64)
 	c.earlyPTYBytes = 0
 	c.ptyMu.Unlock()
 
@@ -587,7 +873,7 @@ func (c *Client) markLost(cause error) {
 		go func() {
 			for _, s := range subs {
 				s.mu.Lock()
-				if !s.closed && s.onLost != nil {
+				if !s.closed.Load() && s.onLost != nil {
 					s.onLost(lerr)
 				}
 				s.mu.Unlock()
@@ -656,7 +942,7 @@ func (c *Client) readLoop() {
 				continue
 			}
 			c.mu.Lock()
-			ch, ok := c.pending[id]
+			pc, ok := c.pending[id]
 			if ok {
 				delete(c.pending, id)
 			}
@@ -666,33 +952,63 @@ func (c *Client) readLoop() {
 				if msg.Error != nil {
 					rerr = msg.Error
 				}
-				ch <- rpcResult{raw: msg.Result, err: rerr}
+				if pc.attachBarrier != nil {
+					if rerr == nil {
+						trimmed := bytes.TrimSpace(msg.Result)
+						if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+							var aresp StreamAttachResp
+							if uerr := json.Unmarshal(trimmed, &aresp); uerr == nil {
+								if validateStreamAttachResp(pc.attachBarrier.sandboxID, pc.attachBarrier.streamID, aresp) == nil {
+									c.ptyMu.Lock()
+									pc.attachBarrier.resp = &aresp
+									c.ptyMu.Unlock()
+								}
+							}
+						}
+					}
+					c.enqueueNotif(queuedNotif{barrier: pc.attachBarrier})
+				}
+				pc.ch <- rpcResult{raw: msg.Result, err: rerr}
 			}
 			continue
 		}
 		if msg.IsNotification() {
-			c.notifMu.Lock()
-			if len(c.notifQ) >= maxNotifQueueLen {
-				dropped := false
-				for i := range c.notifQ {
-					if c.notifQ[i].method == NotifyPTYOutput {
-						copy(c.notifQ[i:], c.notifQ[i+1:])
-						c.notifQ[len(c.notifQ)-1] = queuedNotif{}
-						c.notifQ = c.notifQ[:len(c.notifQ)-1]
-						dropped = true
-						break
-					}
-				}
-				if !dropped {
-					c.notifQ[0] = queuedNotif{}
-					c.notifQ = c.notifQ[1:]
-				}
-			}
-			c.notifQ = append(c.notifQ, queuedNotif{method: msg.Method, params: msg.Params})
-			c.notifCond.Signal()
-			c.notifMu.Unlock()
+			c.enqueueNotif(queuedNotif{
+				method: msg.Method,
+				params: msg.Params,
+				enqID:  c.enqSeq.Add(1),
+			})
 		}
 	}
+}
+
+func (c *Client) enqueueNotif(item queuedNotif) {
+	c.notifMu.Lock()
+	if item.barrier == nil && len(c.notifQ) >= maxNotifQueueLen {
+		dropped := false
+		for i := range c.notifQ {
+			if c.notifQ[i].barrier == nil && c.notifQ[i].method == NotifyPTYOutput {
+				copy(c.notifQ[i:], c.notifQ[i+1:])
+				c.notifQ[len(c.notifQ)-1] = queuedNotif{}
+				c.notifQ = c.notifQ[:len(c.notifQ)-1]
+				dropped = true
+				break
+			}
+		}
+		if !dropped {
+			for i := range c.notifQ {
+				if c.notifQ[i].barrier == nil {
+					copy(c.notifQ[i:], c.notifQ[i+1:])
+					c.notifQ[len(c.notifQ)-1] = queuedNotif{}
+					c.notifQ = c.notifQ[:len(c.notifQ)-1]
+					break
+				}
+			}
+		}
+	}
+	c.notifQ = append(c.notifQ, item)
+	c.notifCond.Signal()
+	c.notifMu.Unlock()
 }
 
 func (c *Client) notifLoop() {
@@ -714,11 +1030,171 @@ func (c *Client) notifLoop() {
 		}
 		c.notifMu.Unlock()
 
-		c.dispatchNotification(ev.method, ev.params)
+		if ev.barrier != nil {
+			c.processAttachBarrier(ev.barrier)
+			continue
+		}
+		c.dispatchNotification(ev.method, ev.params, ev.enqID)
 	}
 }
 
-func (c *Client) dispatchNotification(method string, params json.RawMessage) {
+func (c *Client) processAttachBarrier(b *streamAttachBarrier) {
+	c.ptyMu.Lock()
+	if b.finished {
+		c.ptyMu.Unlock()
+		return
+	}
+	if cur, ok := c.attaching[b.streamID]; ok && cur == b {
+		delete(c.attaching, b.streamID)
+	}
+	resp := b.resp
+	rawItems := b.buffered
+	b.buffered = nil
+	b.bufferedBytes = 0
+	if resp == nil || c.ptyLost {
+		b.finished = true
+		c.ptyMu.Unlock()
+		b.signalDone()
+		return
+	}
+
+	if resp.PTYID != "" {
+		c.recordStreamPTYMappingLocked(resp.StreamID, resp.PTYID)
+		c.clearDetachedForPTYLocked(resp.PTYID)
+	}
+	c.clearDetachedForStreamLocked(resp.StreamID)
+	c.markAttachedStreamLocked(resp.StreamID)
+
+	// Filter strictly to seq > afterSeq, deduplicate by seq, and sort ascending.
+	seenSeq := make(map[uint64]struct{}, len(rawItems))
+	ordered := make([]earlyPTYItem, 0, len(rawItems))
+	for _, it := range rawItems {
+		s := it.seq()
+		if s == 0 || s <= b.afterSeq {
+			continue
+		}
+		if _, dup := seenSeq[s]; dup {
+			continue
+		}
+		seenSeq[s] = struct{}{}
+		ordered = append(ordered, it)
+	}
+	sort.Slice(ordered, func(i, j int) bool {
+		return ordered[i].seq() < ordered[j].seq()
+	})
+
+	highSeq := b.afterSeq
+	if len(ordered) > 0 && ordered[len(ordered)-1].seq() > highSeq {
+		highSeq = ordered[len(ordered)-1].seq()
+	}
+	if len(c.streamCursor) >= 1024 {
+		c.streamCursor = make(map[string]uint64)
+	}
+	c.streamCursor[b.streamID] = highSeq
+	if b.sandboxID != "" {
+		if len(c.streamSandbox) >= 1024 {
+			clear(c.streamSandbox)
+		}
+		c.streamSandbox[b.streamID] = b.sandboxID
+	}
+
+	var ptySub, strSub *ptySubscriber
+	if resp.PTYID != "" {
+		ptySub = c.ptySubs[resp.PTYID]
+	}
+	strSub = c.streamSubs[b.streamID]
+
+	if ptySub == nil && strSub == nil {
+		if len(ordered) > 0 {
+			key := resp.PTYID
+			if key == "" {
+				key = "stream:" + b.streamID
+			}
+			eb := c.earlyPTY[key]
+			if eb == nil && len(c.earlyPTY) < maxEarlyPTYIDs {
+				eb = &earlyPTYBuf{}
+				c.earlyPTY[key] = eb
+			}
+			if eb != nil {
+				c.earlyStreamKey[b.streamID] = key
+				for _, it := range ordered {
+					if it.output != nil {
+						if len(eb.items) < maxEarlyPTYItemsPerID && c.earlyPTYBytes+len(it.output.DataB64) <= maxEarlyPTYGlobalBytes {
+							eb.items = append(eb.items, it)
+							eb.bytes += len(it.output.DataB64)
+							c.earlyPTYBytes += len(it.output.DataB64)
+						}
+					} else if it.exit != nil {
+						if !eb.hasExit && len(eb.items) < maxEarlyPTYItemsPerID {
+							eb.items = append(eb.items, it)
+							eb.hasExit = true
+						}
+					}
+				}
+			}
+		}
+		b.finished = true
+		c.ptyMu.Unlock()
+		b.signalDone()
+		return
+	}
+	c.ptyMu.Unlock()
+
+	// Deliver sorted, deduplicated replay frames directly to active subscriber(s).
+	for _, it := range ordered {
+		if it.output != nil {
+			deliverOutput := func(sub *ptySubscriber) {
+				if sub == nil {
+					return
+				}
+				sub.mu.Lock()
+				if !sub.closed.Load() && sub.onOut != nil {
+					sub.onOut(*it.output)
+				}
+				sub.mu.Unlock()
+			}
+			deliverOutput(ptySub)
+			if strSub != ptySub {
+				deliverOutput(strSub)
+			}
+		} else if it.exit != nil {
+			deliverExit := func(sub *ptySubscriber) {
+				if sub == nil {
+					return
+				}
+				sub.mu.Lock()
+				if !sub.closed.Load() && sub.onExit != nil {
+					sub.onExit(*it.exit)
+				}
+				sub.mu.Unlock()
+			}
+			deliverExit(ptySub)
+			if strSub != ptySub {
+				deliverExit(strSub)
+			}
+		}
+	}
+
+	c.ptyMu.Lock()
+	b.finished = true
+	c.ptyMu.Unlock()
+	b.signalDone()
+}
+
+func (c *Client) abortAttachBarrier(b *streamAttachBarrier) {
+	if b == nil {
+		return
+	}
+	c.ptyMu.Lock()
+	if cur, ok := c.attaching[b.streamID]; ok && cur == b {
+		delete(c.attaching, b.streamID)
+	}
+	b.finished = true
+	c.ptyMu.Unlock()
+	b.signalDone()
+}
+
+func (c *Client) dispatchNotification(method string, params json.RawMessage, enqID uint64) {
 	if c.cfg.OnNotification != nil {
 		c.cfg.OnNotification(method, params)
 	}
@@ -736,16 +1212,55 @@ func (c *Client) dispatchNotification(method string, params json.RawMessage) {
 			c.ptyMu.Unlock()
 			return
 		}
-		sub, ok := c.ptySubs[n.PTYID]
-		if !ok {
-			eb := c.earlyPTY[n.PTYID]
+		c.recordStreamPTYMappingLocked(n.StreamID, n.PTYID)
+		if n.StreamID != "" {
+			if b := c.attaching[n.StreamID]; b != nil {
+				if (b.sandboxID == "" || n.SandboxID == "" || n.SandboxID == b.sandboxID) &&
+					b.bufferedBytes+len(n.DataB64) <= maxEarlyPTYGlobalBytes {
+					cp := n
+					b.buffered = append(b.buffered, earlyPTYItem{output: &cp})
+					b.bufferedBytes += len(n.DataB64)
+				}
+				c.ptyMu.Unlock()
+				return
+			}
+			if cursor, hasCursor := c.streamCursor[n.StreamID]; hasCursor && n.Seq > 0 {
+				if wantSB := c.streamSandbox[n.StreamID]; wantSB == "" || n.SandboxID == "" || n.SandboxID == wantSB {
+					if n.Seq <= cursor {
+						c.ptyMu.Unlock()
+						return
+					}
+					c.streamCursor[n.StreamID] = n.Seq
+				}
+			}
+		}
+		var ptySub, strSub *ptySubscriber
+		if n.PTYID != "" {
+			ptySub = c.ptySubs[n.PTYID]
+		}
+		if n.StreamID != "" {
+			strSub = c.streamSubs[n.StreamID]
+		}
+		if ptySub == nil && strSub == nil {
+			if c.isDetachedLocked(n.PTYID, n.StreamID) {
+				c.ptyMu.Unlock()
+				return
+			}
+			key := n.PTYID
+			if key == "" && n.StreamID != "" {
+				key = "stream:" + n.StreamID
+			}
+			eb := c.earlyPTY[key]
 			if eb == nil {
 				if len(c.earlyPTY) >= maxEarlyPTYIDs {
 					c.ptyMu.Unlock()
 					return
 				}
 				eb = &earlyPTYBuf{}
-				c.earlyPTY[n.PTYID] = eb
+				c.earlyPTY[key] = eb
+			}
+			if n.StreamID != "" {
+				c.earlyStreamKey[n.StreamID] = key
 			}
 			if len(eb.items) < maxEarlyPTYItemsPerID && c.earlyPTYBytes+len(n.DataB64) <= maxEarlyPTYGlobalBytes {
 				cp := n
@@ -757,11 +1272,20 @@ func (c *Client) dispatchNotification(method string, params json.RawMessage) {
 			return
 		}
 		c.ptyMu.Unlock()
-		sub.mu.Lock()
-		if !sub.closed && sub.onOut != nil {
-			sub.onOut(n)
+		if ptySub != nil && (ptySub.minEnqID == 0 || enqID >= ptySub.minEnqID) {
+			ptySub.mu.Lock()
+			if !ptySub.closed.Load() && ptySub.onOut != nil {
+				ptySub.onOut(n)
+			}
+			ptySub.mu.Unlock()
 		}
-		sub.mu.Unlock()
+		if strSub != nil && strSub != ptySub && (strSub.minEnqID == 0 || enqID >= strSub.minEnqID) {
+			strSub.mu.Lock()
+			if !strSub.closed.Load() && strSub.onOut != nil {
+				strSub.onOut(n)
+			}
+			strSub.mu.Unlock()
+		}
 
 	case NotifyPTYExit:
 		var n PTYExitNotif
@@ -776,16 +1300,53 @@ func (c *Client) dispatchNotification(method string, params json.RawMessage) {
 			c.ptyMu.Unlock()
 			return
 		}
-		sub, ok := c.ptySubs[n.PTYID]
-		if !ok {
-			eb := c.earlyPTY[n.PTYID]
+		c.recordStreamPTYMappingLocked(n.StreamID, n.PTYID)
+		if n.StreamID != "" {
+			if b := c.attaching[n.StreamID]; b != nil {
+				if b.sandboxID == "" || n.SandboxID == "" || n.SandboxID == b.sandboxID {
+					cp := n
+					b.buffered = append(b.buffered, earlyPTYItem{exit: &cp})
+				}
+				c.ptyMu.Unlock()
+				return
+			}
+			if cursor, hasCursor := c.streamCursor[n.StreamID]; hasCursor && n.Seq > 0 {
+				if wantSB := c.streamSandbox[n.StreamID]; wantSB == "" || n.SandboxID == "" || n.SandboxID == wantSB {
+					if n.Seq <= cursor {
+						c.ptyMu.Unlock()
+						return
+					}
+					c.streamCursor[n.StreamID] = n.Seq
+				}
+			}
+		}
+		var ptySub, strSub *ptySubscriber
+		if n.PTYID != "" {
+			ptySub = c.ptySubs[n.PTYID]
+		}
+		if n.StreamID != "" {
+			strSub = c.streamSubs[n.StreamID]
+		}
+		if ptySub == nil && strSub == nil {
+			if c.isDetachedLocked(n.PTYID, n.StreamID) {
+				c.ptyMu.Unlock()
+				return
+			}
+			key := n.PTYID
+			if key == "" && n.StreamID != "" {
+				key = "stream:" + n.StreamID
+			}
+			eb := c.earlyPTY[key]
 			if eb == nil {
 				if len(c.earlyPTY) >= maxEarlyPTYIDs {
 					c.ptyMu.Unlock()
 					return
 				}
 				eb = &earlyPTYBuf{}
-				c.earlyPTY[n.PTYID] = eb
+				c.earlyPTY[key] = eb
+			}
+			if n.StreamID != "" {
+				c.earlyStreamKey[n.StreamID] = key
 			}
 			if !eb.hasExit && len(eb.items) < maxEarlyPTYItemsPerID {
 				cp := n
@@ -796,11 +1357,20 @@ func (c *Client) dispatchNotification(method string, params json.RawMessage) {
 			return
 		}
 		c.ptyMu.Unlock()
-		sub.mu.Lock()
-		if !sub.closed && sub.onExit != nil {
-			sub.onExit(n)
+		if ptySub != nil && (ptySub.minEnqID == 0 || enqID >= ptySub.minEnqID) {
+			ptySub.mu.Lock()
+			if !ptySub.closed.Load() && ptySub.onExit != nil {
+				ptySub.onExit(n)
+			}
+			ptySub.mu.Unlock()
 		}
-		sub.mu.Unlock()
+		if strSub != nil && strSub != ptySub && (strSub.minEnqID == 0 || enqID >= strSub.minEnqID) {
+			strSub.mu.Lock()
+			if !strSub.closed.Load() && strSub.onExit != nil {
+				strSub.onExit(n)
+			}
+			strSub.mu.Unlock()
+		}
 
 	case NotifySandboxState:
 		var n SandboxStateNotif
@@ -824,6 +1394,10 @@ func (c *Client) dispatchNotification(method string, params json.RawMessage) {
 
 // Call executes an arbitrary JSON-RPC 2.0 method on the driver.
 func (c *Client) Call(ctx context.Context, method string, params any, out any) error {
+	return c.callWithBarrier(ctx, method, params, out, nil)
+}
+
+func (c *Client) callWithBarrier(ctx context.Context, method string, params any, out any, barrier *streamAttachBarrier) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -844,7 +1418,7 @@ func (c *Client) Call(ctx context.Context, method string, params any, out any) e
 		c.mu.Unlock()
 		return fmt.Errorf("%w: client closed", ErrDriverLost)
 	}
-	c.pending[id] = resCh
+	c.pending[id] = pendingCall{ch: resCh, attachBarrier: barrier}
 	c.mu.Unlock()
 
 	if err := c.fw.WriteRequest(id, method, params); err != nil {
@@ -979,9 +1553,11 @@ func (c *Client) HandshakeVersion(ctx context.Context, protocolVersion string) (
 	if strings.TrimSpace(resp.ProtocolVersion) != ProtocolVersion {
 		return resp, fmt.Errorf("%w: driver reported %q, want %q", ErrUnsupportedVersion, resp.ProtocolVersion, ProtocolVersion)
 	}
+	if !IsValidPathPolicy(resp.Capabilities.PathPolicy) {
+		return resp, fmt.Errorf("malformed driver.handshake capabilities.path_policy %q", resp.Capabilities.PathPolicy)
+	}
 	c.handshakeMu.Lock()
-	cp := resp
-	cp.IsolationLevels = append([]string(nil), resp.IsolationLevels...)
+	cp := cloneHandshakeResp(resp)
 	c.handshake = &cp
 	c.handshakeMu.Unlock()
 
@@ -989,8 +1565,33 @@ func (c *Client) HandshakeVersion(ctx context.Context, protocolVersion string) (
 	return resp, nil
 }
 
-// CreateSandbox provisions a remote sandbox after enforcing zero-secret env scrubbing.
+func validateAttestation(att *Attestation, method string) error {
+	if att == nil {
+		return nil
+	}
+	if !IsValidAttestationSource(att.Source) {
+		return fmt.Errorf("malformed %s attestation source %q", method, att.Source)
+	}
+	if att.Tier != "" && !IsValidIsolationLevel(att.Tier) {
+		return fmt.Errorf("malformed %s attestation tier %q", method, att.Tier)
+	}
+	return nil
+}
+
+// CreateSandbox provisions a remote sandbox after enforcing zero-secret env scrubbing,
+// egress_profile validation, and negotiated capability gating.
 func (c *Client) CreateSandbox(ctx context.Context, req CreateSandboxReq) (CreateSandboxResp, error) {
+	if err := ValidateEgressProfile(req.Network.EgressProfile); err != nil {
+		return CreateSandboxResp{}, err
+	}
+	if hs, ok := c.HandshakeInfo(); ok {
+		if req.Network.EgressProfile != "" && !hs.Capabilities.NamedEgressProfiles {
+			return CreateSandboxResp{}, fmt.Errorf("driver %q does not advertise named_egress_profiles capability: %w", hs.Name, ErrNotSupported)
+		}
+		if req.Network.DelegateEgressCredentials && !hs.Capabilities.EgressCredentialInjection {
+			return CreateSandboxResp{}, fmt.Errorf("driver %q does not advertise egress_credential_injection capability: %w", hs.Name, ErrNotSupported)
+		}
+	}
 	cleanEnv, err := c.prepareSandboxEnv(req.Env)
 	if err != nil {
 		return CreateSandboxResp{}, err
@@ -1000,6 +1601,9 @@ func (c *Client) CreateSandbox(ctx context.Context, req CreateSandboxReq) (Creat
 	if err := c.Call(ctx, MethodSandboxCreate, req, &resp); err != nil {
 		return CreateSandboxResp{}, err
 	}
+	if err := validateAttestation(resp.Attestation, MethodSandboxCreate); err != nil {
+		return resp, err
+	}
 	return resp, nil
 }
 
@@ -1008,6 +1612,9 @@ func (c *Client) SandboxStatus(ctx context.Context, sandboxID string) (StatusSan
 	var resp StatusSandboxResp
 	if err := c.Call(ctx, MethodSandboxStatus, StatusSandboxReq{SandboxID: sandboxID}, &resp); err != nil {
 		return StatusSandboxResp{}, err
+	}
+	if err := validateAttestation(resp.Attestation, MethodSandboxStatus); err != nil {
+		return resp, err
 	}
 	return resp, nil
 }
@@ -1082,6 +1689,11 @@ func (c *Client) FSEdit(ctx context.Context, req FSEditReq) (FSEditResp, error) 
 
 // FSUpload transfers a bounded file or git bundle into a remote sandbox.
 func (c *Client) FSUpload(ctx context.Context, req FSUploadReq) (FSUploadResp, error) {
+	if req.IsBundle {
+		if hs, ok := c.HandshakeInfo(); ok && !hs.Capabilities.SupportsGitWorkspace() {
+			return FSUploadResp{}, fmt.Errorf("driver %q does not support git_workspace capability: %w", hs.Name, ErrNotSupported)
+		}
+	}
 	var resp FSUploadResp
 	if err := c.Call(ctx, MethodFSUpload, req, &resp); err != nil {
 		return FSUploadResp{}, err
@@ -1091,6 +1703,11 @@ func (c *Client) FSUpload(ctx context.Context, req FSUploadReq) (FSUploadResp, e
 
 // FSDownload transfers files, workspace entries, or a git bundle from a remote sandbox.
 func (c *Client) FSDownload(ctx context.Context, req FSDownloadReq) (FSDownloadResp, error) {
+	if req.AsGitBundle || req.IncludeGitInternals {
+		if hs, ok := c.HandshakeInfo(); ok && !hs.Capabilities.SupportsGitWorkspace() {
+			return FSDownloadResp{}, fmt.Errorf("driver %q does not support git_workspace capability: %w", hs.Name, ErrNotSupported)
+		}
+	}
 	var resp FSDownloadResp
 	if err := c.Call(ctx, MethodFSDownload, req, &resp); err != nil {
 		return FSDownloadResp{}, err
@@ -1108,6 +1725,17 @@ func (c *Client) PTYOpen(ctx context.Context, req PTYOpenReq) (PTYOpenResp, erro
 	var resp PTYOpenResp
 	if err := c.Call(ctx, MethodPTYOpen, req, &resp); err != nil {
 		return PTYOpenResp{}, err
+	}
+	if resp.StreamID != "" && resp.PTYID != "" {
+		c.ptyMu.Lock()
+		c.recordStreamPTYMappingLocked(resp.StreamID, resp.PTYID)
+		if req.SandboxID != "" {
+			if len(c.streamSandbox) >= 1024 {
+				clear(c.streamSandbox)
+			}
+			c.streamSandbox[resp.StreamID] = req.SandboxID
+		}
+		c.ptyMu.Unlock()
 	}
 	return resp, nil
 }
@@ -1137,6 +1765,161 @@ func (c *Client) PTYClose(ctx context.Context, req PTYCloseReq) (PTYCloseResp, e
 		return PTYCloseResp{}, err
 	}
 	return resp, nil
+}
+
+func validateStreamAttachResp(wantSandboxID, wantStreamID string, resp StreamAttachResp) error {
+	if strings.TrimSpace(resp.SandboxID) == "" || resp.SandboxID != wantSandboxID {
+		return fmt.Errorf("malformed stream.attach response: sandbox_id=%q, want %q", resp.SandboxID, wantSandboxID)
+	}
+	if strings.TrimSpace(resp.StreamID) == "" || resp.StreamID != wantStreamID {
+		return fmt.Errorf("malformed stream.attach response: stream_id=%q, want %q", resp.StreamID, wantStreamID)
+	}
+	if resp.Truncated && resp.EarliestSeq == 0 {
+		return errors.New("malformed stream.attach response: truncated=true without earliest_seq")
+	}
+	if resp.EarliestSeq > 0 && resp.NextSeq > 0 && resp.EarliestSeq > resp.NextSeq {
+		return fmt.Errorf("malformed stream.attach response: earliest_seq=%d > next_seq=%d", resp.EarliestSeq, resp.NextSeq)
+	}
+	return nil
+}
+
+// StreamAttach attaches or resumes an ordered PTY notification stream from after_seq
+// (returns ErrNotSupported if the driver does not support stream_resume).
+// An ordered notification barrier ensures concurrent live notifications and
+// server-replayed frames are filtered strictly to seq > after_seq, deduplicated,
+// and delivered in ascending monotonic order regardless of SubscribeStream call order.
+func (c *Client) StreamAttach(ctx context.Context, req StreamAttachReq) (StreamAttachResp, error) {
+	return c.streamAttachWithSub(ctx, req, nil)
+}
+
+// AttachStream atomically registers callbacks for req.StreamID under the attach
+// barrier and invokes stream.attach, eliminating any window between subscription
+// and replay attachment on an actively emitting stream.
+func (c *Client) AttachStream(
+	ctx context.Context,
+	req StreamAttachReq,
+	onOut func(PTYOutputNotif),
+	onExit func(PTYExitNotif),
+	onLost func(error),
+) (StreamAttachResp, func(), error) {
+	sub := &ptySubscriber{
+		onOut:  onOut,
+		onExit: onExit,
+		onLost: onLost,
+	}
+	resp, err := c.streamAttachWithSub(ctx, req, sub)
+	if err != nil {
+		sub.closed.Store(true)
+		return StreamAttachResp{}, nil, err
+	}
+	streamID := req.StreamID
+	unsub := func() {
+		sub.closed.Store(true)
+		c.ptyMu.Lock()
+		if cur, ok := c.streamSubs[streamID]; ok && cur == sub {
+			delete(c.streamSubs, streamID)
+			delete(c.attachedStreams, streamID)
+			c.markDetachedKeyLocked("stream:" + streamID)
+		}
+		c.clearEarlyForStreamLocked(streamID)
+		c.ptyMu.Unlock()
+	}
+	return resp, unsub, nil
+}
+
+func (c *Client) streamAttachWithSub(ctx context.Context, req StreamAttachReq, attachSub *ptySubscriber) (StreamAttachResp, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if strings.TrimSpace(req.SandboxID) == "" {
+		return StreamAttachResp{}, fmt.Errorf("%w: stream.attach requires non-empty sandbox_id", ErrInvalidParams)
+	}
+	if strings.TrimSpace(req.StreamID) == "" {
+		return StreamAttachResp{}, fmt.Errorf("%w: stream.attach requires non-empty stream_id", ErrInvalidParams)
+	}
+	if hs, ok := c.HandshakeInfo(); ok && !hs.Capabilities.StreamResume {
+		return StreamAttachResp{}, fmt.Errorf("driver %q does not advertise stream_resume capability: %w", hs.Name, ErrNotSupported)
+	}
+
+	barrier := &streamAttachBarrier{
+		streamID:  req.StreamID,
+		sandboxID: req.SandboxID,
+		afterSeq:  req.AfterSeq,
+		done:      make(chan struct{}),
+	}
+
+	// Install the attach barrier before writing stream.attach on the wire,
+	// serializing concurrent StreamAttach calls targeting the same stream_id.
+	for {
+		c.ptyMu.Lock()
+		if c.ptyLost {
+			lerr := c.ptyLostErr
+			c.ptyMu.Unlock()
+			return StreamAttachResp{}, lerr
+		}
+		existing := c.attaching[req.StreamID]
+		if existing == nil {
+			c.attaching[req.StreamID] = barrier
+			c.clearDetachedForStreamLocked(req.StreamID)
+			c.markAttachedStreamLocked(req.StreamID)
+			c.clearEarlyForStreamLocked(req.StreamID)
+			if attachSub != nil {
+				c.streamSubs[req.StreamID] = attachSub
+			}
+			c.ptyMu.Unlock()
+			break
+		}
+		waitDone := existing.done
+		c.ptyMu.Unlock()
+
+		select {
+		case <-waitDone:
+		case <-ctx.Done():
+			return StreamAttachResp{}, ctx.Err()
+		case <-c.lostCh:
+			if err := c.Err(); err != nil {
+				return StreamAttachResp{}, err
+			}
+			return StreamAttachResp{}, ErrDriverLost
+		}
+	}
+
+	cleanupOnErr := func() {
+		if attachSub != nil {
+			attachSub.closed.Store(true)
+			c.ptyMu.Lock()
+			if cur, ok := c.streamSubs[req.StreamID]; ok && cur == attachSub {
+				delete(c.streamSubs, req.StreamID)
+				delete(c.attachedStreams, req.StreamID)
+			}
+			c.ptyMu.Unlock()
+		}
+		c.abortAttachBarrier(barrier)
+	}
+
+	var resp StreamAttachResp
+	if err := c.callWithBarrier(ctx, MethodStreamAttach, req, &resp, barrier); err != nil {
+		cleanupOnErr()
+		return StreamAttachResp{}, err
+	}
+	if err := validateStreamAttachResp(req.SandboxID, req.StreamID, resp); err != nil {
+		cleanupOnErr()
+		return StreamAttachResp{}, err
+	}
+
+	select {
+	case <-barrier.done:
+		return resp, nil
+	case <-ctx.Done():
+		cleanupOnErr()
+		return StreamAttachResp{}, ctx.Err()
+	case <-c.lostCh:
+		cleanupOnErr()
+		if err := c.Err(); err != nil {
+			return StreamAttachResp{}, err
+		}
+		return StreamAttachResp{}, ErrDriverLost
+	}
 }
 
 // Keepalive sends an explicit application-level stream.keepalive heartbeat.

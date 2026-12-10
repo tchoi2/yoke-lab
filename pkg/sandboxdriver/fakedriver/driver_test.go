@@ -1,11 +1,15 @@
 package fakedriver_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
+	"math"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -124,4 +128,479 @@ func TestFakeDriverSymlinkEscapeAndUnsupportedSuspendAndGitBundleDownload(t *tes
 	if dl.SHA256 == "" {
 		t.Fatalf("expected non-empty SHA256 on git bundle download")
 	}
+}
+
+func TestFakeDriverStreamResumeReplayTruncationAndOwnership(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	// Bounded capacity of 3 events so we deterministically exercise truncation/gap reporting!
+	cfg := fakedriver.DefaultConfig()
+	cfg.StreamReplayCapacity = 3
+	cli := startInProcessFake(t, cfg)
+
+	hs, err := cli.Handshake(ctx)
+	if err != nil {
+		t.Fatalf("Handshake: %v", err)
+	}
+	if !hs.Capabilities.StreamResume {
+		t.Fatalf("expected StreamResume=true by default")
+	}
+
+	sb1, err := cli.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I4"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sb2, err := cli.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I4"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ptyResp, err := cli.PTYOpen(ctx, sandboxdriver.PTYOpenReq{
+		SandboxID: sb1.SandboxID,
+		Argv:      []string{"/bin/sh"},
+	})
+	if err != nil {
+		t.Fatalf("PTYOpen: %v", err)
+	}
+	if ptyResp.StreamID == "" {
+		t.Fatalf("expected non-empty StreamID from PTYOpen")
+	}
+
+	// Drive 5 distinct output chunks + 1 exit = 6 events (with capacity 3 -> retains seq 4, 5, 6).
+	var mu sync.Mutex
+	var allSeqs []uint64
+	chunkDone := make(chan int, 10)
+	exitCh := make(chan sandboxdriver.PTYExitNotif, 1)
+	unsub := cli.SubscribeStream(
+		ptyResp.StreamID,
+		func(n sandboxdriver.PTYOutputNotif) {
+			mu.Lock()
+			allSeqs = append(allSeqs, n.Seq)
+			count := len(allSeqs)
+			mu.Unlock()
+			select {
+			case chunkDone <- count:
+			default:
+			}
+		},
+		func(n sandboxdriver.PTYExitNotif) {
+			exitCh <- n
+		},
+		nil,
+	)
+
+	for i := 1; i <= 5; i++ {
+		wantCount := i
+		cmd := fmt.Sprintf("echo RING_MSG_%d\n", i)
+		if _, err := cli.PTYWrite(ctx, sandboxdriver.PTYWriteReq{
+			SandboxID: sb1.SandboxID,
+			PTYID:     ptyResp.PTYID,
+			DataB64:   base64.StdEncoding.EncodeToString([]byte(cmd)),
+		}); err != nil {
+			unsub()
+			t.Fatalf("PTYWrite %d: %v", i, err)
+		}
+		deadline := time.After(5 * time.Second)
+		for {
+			mu.Lock()
+			cur := len(allSeqs)
+			mu.Unlock()
+			if cur >= wantCount {
+				break
+			}
+			select {
+			case <-chunkDone:
+			case <-deadline:
+				unsub()
+				t.Fatalf("timed out waiting for chunk %d", i)
+			}
+		}
+	}
+
+	// Exit the PTY cleanly.
+	if _, err := cli.PTYWrite(ctx, sandboxdriver.PTYWriteReq{
+		SandboxID: sb1.SandboxID,
+		PTYID:     ptyResp.PTYID,
+		DataB64:   base64.StdEncoding.EncodeToString([]byte("exit 0\n")),
+	}); err != nil {
+		unsub()
+		t.Fatalf("PTYWrite exit: %v", err)
+	}
+	var origExit sandboxdriver.PTYExitNotif
+	select {
+	case origExit = <-exitCh:
+	case <-time.After(5 * time.Second):
+		unsub()
+		t.Fatalf("timed out waiting for pty.exit")
+	}
+	unsub()
+
+	// Total events >= 6, ring buffer capacity = 3 -> earliestSeq = origExit.Seq - 2 (>= 4).
+	expectedEarliest := origExit.Seq - 2
+
+	// 1. after_seq=1 is older than earliestSeq-1 -> MUST report Truncated=true + EarliestSeq (never silent gap!).
+	var rMu sync.Mutex
+	var replayedSeqs []uint64
+	var replayedOut bytes.Buffer
+	rExitCh := make(chan sandboxdriver.PTYExitNotif, 1)
+	unsubR1 := cli.SubscribeStream(
+		ptyResp.StreamID,
+		func(n sandboxdriver.PTYOutputNotif) {
+			raw, _ := base64.StdEncoding.DecodeString(n.DataB64)
+			rMu.Lock()
+			replayedSeqs = append(replayedSeqs, n.Seq)
+			replayedOut.Write(raw)
+			rMu.Unlock()
+		},
+		func(n sandboxdriver.PTYExitNotif) {
+			rExitCh <- n
+		},
+		nil,
+	)
+
+	att1, err := cli.StreamAttach(ctx, sandboxdriver.StreamAttachReq{
+		SandboxID: sb1.SandboxID,
+		StreamID:  ptyResp.StreamID,
+		AfterSeq:  1,
+	})
+	if err != nil {
+		unsubR1()
+		t.Fatalf("StreamAttach(after_seq=1): %v", err)
+	}
+	if !att1.Truncated || att1.EarliestSeq != expectedEarliest {
+		unsubR1()
+		t.Fatalf("StreamAttach(after_seq=1): want Truncated=true EarliestSeq=%d, got %+v", expectedEarliest, att1)
+	}
+	if !att1.Exited || att1.ExitCode == nil || *att1.ExitCode != 0 || att1.NextSeq != origExit.Seq+1 {
+		unsubR1()
+		t.Fatalf("StreamAttach(after_seq=1) unexpected metadata: %+v", att1)
+	}
+	select {
+	case rex := <-rExitCh:
+		if rex.Seq != origExit.Seq {
+			unsubR1()
+			t.Fatalf("replayed exit seq=%d, want %d", rex.Seq, origExit.Seq)
+		}
+	case <-time.After(5 * time.Second):
+		unsubR1()
+		t.Fatalf("timed out waiting for replayed exit")
+	}
+	unsubR1()
+
+	rMu.Lock()
+	if len(replayedSeqs) != 2 || replayedSeqs[0] != expectedEarliest || replayedSeqs[1] != expectedEarliest+1 {
+		t.Fatalf("expected replayed output seqs [%d %d], got %v", expectedEarliest, expectedEarliest+1, replayedSeqs)
+	}
+	rMu.Unlock()
+
+	// 2. after_seq = earliestSeq - 1 -> exact boundary, MUST report Truncated=false!
+	att2, err := cli.StreamAttach(ctx, sandboxdriver.StreamAttachReq{
+		SandboxID: sb1.SandboxID,
+		StreamID:  ptyResp.StreamID,
+		AfterSeq:  expectedEarliest - 1,
+	})
+	if err != nil {
+		t.Fatalf("StreamAttach(exact boundary): %v", err)
+	}
+	if att2.Truncated {
+		t.Fatalf("expected Truncated=false at exact boundary after_seq=%d earliest=%d, got %+v",
+			expectedEarliest-1, expectedEarliest, att2)
+	}
+
+	// 2b. after_seq = math.MaxUint64 on evicted ring buffer MUST NOT wrap uint64 to report Truncated=true!
+	for _, huge := range []uint64{math.MaxUint64, math.MaxUint64 - 1} {
+		attHuge, err := cli.StreamAttach(ctx, sandboxdriver.StreamAttachReq{
+			SandboxID: sb1.SandboxID,
+			StreamID:  ptyResp.StreamID,
+			AfterSeq:  huge,
+		})
+		if err != nil {
+			t.Fatalf("StreamAttach(after_seq=%d): %v", huge, err)
+		}
+		if attHuge.Truncated {
+			t.Fatalf("uint64 wraparound: StreamAttach(after_seq=%d) with earliestSeq=%d falsely reported Truncated=true: %+v",
+				huge, expectedEarliest, attHuge)
+		}
+	}
+
+	// 3. Cross-sandbox stream ownership mismatch and unknown stream MUST return ErrNotFound (-32003).
+	if _, err := cli.StreamAttach(ctx, sandboxdriver.StreamAttachReq{
+		SandboxID: sb2.SandboxID,
+		StreamID:  ptyResp.StreamID,
+	}); !errors.Is(err, sandboxdriver.ErrNotFound) {
+		t.Fatalf("cross-sandbox StreamAttach: want ErrNotFound, got %v", err)
+	}
+	if _, err := cli.StreamAttach(ctx, sandboxdriver.StreamAttachReq{
+		SandboxID: sb1.SandboxID,
+		StreamID:  "str_missing",
+	}); !errors.Is(err, sandboxdriver.ErrNotFound) {
+		t.Fatalf("unknown stream StreamAttach: want ErrNotFound, got %v", err)
+	}
+}
+
+func TestFakeDriverStreamAttachLiveContinuationNoLossNoDuplication(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	cli := startInProcessFake(t, fakedriver.DefaultConfig())
+	if _, err := cli.Handshake(ctx); err != nil {
+		t.Fatal(err)
+	}
+	sb, err := cli.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I4"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ptyResp, err := cli.PTYOpen(ctx, sandboxdriver.PTYOpenReq{
+		SandboxID: sb.SandboxID,
+		Argv:      []string{"/bin/sh"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Capture chunk 1, then detach while PTY is STILL running.
+	var mu1 sync.Mutex
+	var out1 bytes.Buffer
+	chunk1Ch := make(chan uint64, 1)
+	unsub1 := cli.SubscribeStream(ptyResp.StreamID, func(n sandboxdriver.PTYOutputNotif) {
+		raw, _ := base64.StdEncoding.DecodeString(n.DataB64)
+		mu1.Lock()
+		out1.Write(raw)
+		if strings.Contains(out1.String(), "LIVE_BEFORE_ATTACH") {
+			select {
+			case chunk1Ch <- n.Seq:
+			default:
+			}
+		}
+		mu1.Unlock()
+	}, nil, nil)
+
+	if _, err := cli.PTYWrite(ctx, sandboxdriver.PTYWriteReq{
+		SandboxID: sb.SandboxID,
+		PTYID:     ptyResp.PTYID,
+		DataB64:   base64.StdEncoding.EncodeToString([]byte("echo LIVE_BEFORE_ATTACH\n")),
+	}); err != nil {
+		unsub1()
+		t.Fatal(err)
+	}
+	afterSeq := <-chunk1Ch
+	unsub1()
+
+	// Emit chunk 2 while detached!
+	if _, err := cli.PTYWrite(ctx, sandboxdriver.PTYWriteReq{
+		SandboxID: sb.SandboxID,
+		PTYID:     ptyResp.PTYID,
+		DataB64:   base64.StdEncoding.EncodeToString([]byte("echo MISSED_WHILE_DETACHED\n")),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(150 * time.Millisecond)
+
+	// Reattach while PTY is STILL running!
+	var mu2 sync.Mutex
+	var seqs []uint64
+	var out2 bytes.Buffer
+	exitCh := make(chan sandboxdriver.PTYExitNotif, 1)
+	unsub2 := cli.SubscribeStream(
+		ptyResp.StreamID,
+		func(n sandboxdriver.PTYOutputNotif) {
+			raw, _ := base64.StdEncoding.DecodeString(n.DataB64)
+			mu2.Lock()
+			seqs = append(seqs, n.Seq)
+			out2.Write(raw)
+			mu2.Unlock()
+		},
+		func(n sandboxdriver.PTYExitNotif) {
+			exitCh <- n
+		},
+		nil,
+	)
+	defer unsub2()
+
+	att, err := cli.StreamAttach(ctx, sandboxdriver.StreamAttachReq{
+		SandboxID: sb.SandboxID,
+		StreamID:  ptyResp.StreamID,
+		AfterSeq:  afterSeq,
+	})
+	if err != nil {
+		t.Fatalf("StreamAttach(live): %v", err)
+	}
+	if att.Exited || att.Truncated {
+		t.Fatalf("expected live non-truncated attach, got %+v", att)
+	}
+
+	// Emit chunk 3 live AFTER reattaching and exit!
+	if _, err := cli.PTYWrite(ctx, sandboxdriver.PTYWriteReq{
+		SandboxID: sb.SandboxID,
+		PTYID:     ptyResp.PTYID,
+		DataB64:   base64.StdEncoding.EncodeToString([]byte("echo LIVE_AFTER_ATTACH\nexit 0\n")),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case ex := <-exitCh:
+		if ex.ExitCode != 0 {
+			t.Fatalf("live resumed exit code=%d", ex.ExitCode)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for live resumed exit")
+	}
+
+	mu2.Lock()
+	gotSeqs := append([]uint64(nil), seqs...)
+	gotText := out2.String()
+	mu2.Unlock()
+
+	if strings.Contains(gotText, "LIVE_BEFORE_ATTACH") {
+		t.Fatalf("resumed live stream duplicated pre-cursor output: %q", gotText)
+	}
+	if !strings.Contains(gotText, "MISSED_WHILE_DETACHED") || !strings.Contains(gotText, "LIVE_AFTER_ATTACH") {
+		t.Fatalf("resumed live stream missed expected output: %q", gotText)
+	}
+	prev := afterSeq
+	for _, s := range gotSeqs {
+		if s != prev+1 {
+			t.Fatalf("non-contiguous or duplicate seq in live resumed stream: got=%v afterSeq=%d", gotSeqs, afterSeq)
+		}
+		prev = s
+	}
+}
+
+func TestFakeDriverDisableFlagsAndCapabilityToggles(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	// 1. Disabled stream_resume, named_egress_profiles, git_workspace; default egress_credential_injection=false.
+	t.Run("disabled_capabilities_reject_with_not_supported", func(t *testing.T) {
+		cfg := fakedriver.DefaultConfig()
+		cfg.DisableStreamResume = true
+		cfg.DisableNamedEgressProfiles = true
+		cfg.DisableGitWorkspace = true
+		cfg.PathPolicy = sandboxdriver.PathPolicyROMounts
+		cfg.AttestationSource = sandboxdriver.AttestationSourceDriverProbe
+		cli := startInProcessFake(t, cfg)
+
+		hs, err := cli.Handshake(ctx)
+		if err != nil {
+			t.Fatalf("Handshake: %v", err)
+		}
+		if hs.Capabilities.StreamResume || hs.Capabilities.NamedEgressProfiles ||
+			hs.Capabilities.EgressCredentialInjection || hs.Capabilities.SupportsGitWorkspace() {
+			t.Fatalf("unexpected capabilities: %+v", hs.Capabilities)
+		}
+		if hs.Capabilities.PathPolicy != sandboxdriver.PathPolicyROMounts {
+			t.Fatalf("PathPolicy=%q, want ro_mounts", hs.Capabilities.PathPolicy)
+		}
+
+		if _, err := cli.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{
+			MinIsolation: "I4",
+			Network:      sandboxdriver.NetworkConfig{EgressProfile: "offline"},
+		}); !errors.Is(err, sandboxdriver.ErrNotSupported) {
+			t.Fatalf("disabled named_egress_profiles: want ErrNotSupported, got %v", err)
+		}
+		if _, err := cli.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{
+			MinIsolation: "I4",
+			Network:      sandboxdriver.NetworkConfig{DelegateEgressCredentials: true},
+		}); !errors.Is(err, sandboxdriver.ErrNotSupported) {
+			t.Fatalf("disabled egress_credential_injection: want ErrNotSupported, got %v", err)
+		}
+
+		sb, err := cli.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I4"})
+		if err != nil {
+			t.Fatalf("CreateSandbox: %v", err)
+		}
+		if sb.Attestation == nil || sb.Attestation.Source != sandboxdriver.AttestationSourceDriverProbe {
+			t.Fatalf("expected driver_probe attestation, got %+v", sb.Attestation)
+		}
+
+		// PTYOpen omits stream_id and notifications omit stream_id/seq when disabled.
+		ptyResp, err := cli.PTYOpen(ctx, sandboxdriver.PTYOpenReq{
+			SandboxID: sb.SandboxID,
+			Argv:      []string{"/bin/sh", "-c", "echo LEGACY_PTY"},
+		})
+		if err != nil {
+			t.Fatalf("PTYOpen: %v", err)
+		}
+		if ptyResp.StreamID != "" {
+			t.Fatalf("expected empty StreamID when stream_resume disabled, got %q", ptyResp.StreamID)
+		}
+		gotOutCh := make(chan sandboxdriver.PTYOutputNotif, 4)
+		exitCh := make(chan sandboxdriver.PTYExitNotif, 1)
+		unsub := cli.SubscribePTY(ptyResp.PTYID,
+			func(n sandboxdriver.PTYOutputNotif) { gotOutCh <- n },
+			func(n sandboxdriver.PTYExitNotif) { exitCh <- n },
+			nil,
+		)
+		defer unsub()
+		ex := <-exitCh
+		if ex.StreamID != "" || ex.Seq != 0 {
+			t.Fatalf("expected empty StreamID and Seq=0 on disabled stream_resume exit, got %+v", ex)
+		}
+		select {
+		case out := <-gotOutCh:
+			if out.StreamID != "" || out.Seq != 0 {
+				t.Fatalf("expected empty StreamID and Seq=0 on disabled stream_resume output, got %+v", out)
+			}
+		default:
+		}
+		if _, err := cli.StreamAttach(ctx, sandboxdriver.StreamAttachReq{
+			SandboxID: sb.SandboxID,
+			StreamID:  "str_any",
+		}); !errors.Is(err, sandboxdriver.ErrNotSupported) {
+			t.Fatalf("disabled stream_resume StreamAttach: want ErrNotSupported, got %v", err)
+		}
+
+		// git_workspace=false rejects as_git_bundle, include_git_internals, and bundle uploads.
+		if _, err := cli.FSDownload(ctx, sandboxdriver.FSDownloadReq{
+			SandboxID:           sb.SandboxID,
+			IncludeGitInternals: true,
+		}); !errors.Is(err, sandboxdriver.ErrNotSupported) {
+			t.Fatalf("disabled git_workspace IncludeGitInternals: want ErrNotSupported, got %v", err)
+		}
+		if _, err := cli.FSDownload(ctx, sandboxdriver.FSDownloadReq{
+			SandboxID:   sb.SandboxID,
+			AsGitBundle: true,
+		}); !errors.Is(err, sandboxdriver.ErrNotSupported) {
+			t.Fatalf("disabled git_workspace AsGitBundle: want ErrNotSupported, got %v", err)
+		}
+		if _, err := cli.FSUpload(ctx, sandboxdriver.FSUploadReq{
+			SandboxID: sb.SandboxID,
+			DestPath:  "repo.bundle",
+			DataB64:   base64.StdEncoding.EncodeToString([]byte("x")),
+			IsBundle:  true,
+		}); !errors.Is(err, sandboxdriver.ErrNotSupported) {
+			t.Fatalf("disabled git_workspace IsBundle: want ErrNotSupported, got %v", err)
+		}
+	})
+
+	// 2. Enabled egress_credential_injection + named_egress_profiles records requested fields.
+	t.Run("enabled_egress_profile_and_delegated_creds", func(t *testing.T) {
+		cfg := fakedriver.DefaultConfig()
+		cfg.EnableEgressCredentialInjection = true
+		cfg.AttestationSource = sandboxdriver.AttestationSourceControlPlane
+		drv, err := fakedriver.New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = drv.Close() }()
+
+		sb, err := drv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{
+			MinIsolation: "I4",
+			Network: sandboxdriver.NetworkConfig{
+				EgressProfile:             "git-pr",
+				DelegateEgressCredentials: true,
+			},
+		}, nil)
+		if err != nil {
+			t.Fatalf("CreateSandbox: %v", err)
+		}
+		if prof, ok := drv.SandboxEgressProfile(sb.SandboxID); !ok || prof != "git-pr" {
+			t.Fatalf("SandboxEgressProfile = (%q, %v), want (git-pr, true)", prof, ok)
+		}
+		if del, ok := drv.SandboxDelegateEgressCredentials(sb.SandboxID); !ok || !del {
+			t.Fatalf("SandboxDelegateEgressCredentials = (%v, %v), want (true, true)", del, ok)
+		}
+	})
 }

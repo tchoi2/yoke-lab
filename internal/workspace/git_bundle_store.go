@@ -129,6 +129,9 @@ func (b *GitBundleStore) Materialize(ctx context.Context, req MaterializeReq) (M
 	if err != nil {
 		return MountHandle{}, err
 	}
+	if err := checkGitWorkspaceSupported(execClient); err != nil {
+		return MountHandle{}, err
+	}
 
 	remoteWorkDir := strings.TrimSpace(req.WorktreePath)
 	if remoteWorkDir == "" && len(req.Bindings) > 0 {
@@ -302,6 +305,9 @@ func (b *GitBundleStore) Snapshot(ctx context.Context, req SnapshotReq) (Snapsho
 
 	ws, rws, err := b.getRemoteWorkspace(req.WorkspaceID)
 	if err != nil {
+		return Snapshot{}, err
+	}
+	if err := checkGitWorkspaceSupported(rws.exec); err != nil {
 		return Snapshot{}, err
 	}
 	if err := b.inner.validateFence(ctx, ws, req.Fence, true); err != nil {
@@ -674,12 +680,26 @@ func (b *GitBundleStore) captureRemoteSnapshot(
 // + modes, symlinks + raw targets, untracked/ignored files, and `.git/` internals)
 // via C2 WorkspaceExecutor.Download and hashes them strictly into Zone 1's private
 // bare git object store WITHOUT writing untrusted entries onto the Zone 1 filesystem.
+type gitWorkspaceCapabilityChecker interface {
+	SupportsGitWorkspace() bool
+}
+
+func checkGitWorkspaceSupported(ex executor.WorkspaceExecutor) error {
+	if checker, ok := ex.(gitWorkspaceCapabilityChecker); ok && !checker.SupportsGitWorkspace() {
+		return fmt.Errorf("remote sandbox driver explicitly advertises git_workspace=false: %w", executor.ErrNotSupported)
+	}
+	return nil
+}
+
 func (b *GitBundleStore) downloadAndHashRemote(
 	ctx context.Context,
 	ws *workspaceRecord,
 	ex executor.WorkspaceExecutor,
 	remoteWorkDir string,
 ) (capturedTree, *gitInternalsInventory, error) {
+	if err := checkGitWorkspaceSupported(ex); err != nil {
+		return capturedTree{}, nil, err
+	}
 	var paths []string
 	if remoteWorkDir != "" && remoteWorkDir != "." {
 		paths = []string{remoteWorkDir}
