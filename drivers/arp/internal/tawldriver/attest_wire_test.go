@@ -15,22 +15,23 @@ import (
 
 	scalesandbox "github.com/scaleapi/agent-resource-plane/packages/scale-sandbox-sdk-go"
 	"github.com/tchoi2/tawl/drivers/arp/internal/testfake"
+	"github.com/tchoi2/tawl/pkg/sandboxdriver"
 )
 
 func TestAttestationJSONSchema(t *testing.T) {
 	ts := time.Date(2026, 12, 10, 6, 0, 0, 0, time.UTC)
-	att := &Attestation{
-		Source:      AttestationSourceControlPlane,
+	att := &sandboxdriver.Attestation{
+		Source:      sandboxdriver.AttestationSourceControlPlane,
 		Tier:        "I3",
 		Runtime:     "gvisor",
 		WorkloadRef: "arp:sandbox:ctr-99",
 		VerifiedAt:  ts,
 	}
 
-	raw, err := json.Marshal(CreateSandboxResp{
+	raw, err := json.Marshal(sandboxdriver.CreateSandboxResp{
 		SandboxID:         "sb-1",
 		RealizedIsolation: "I3",
-		State:             StateRunning,
+		State:             sandboxdriver.StateRunning,
 		RemoteRef:         "arp:sandbox:ctr-99",
 		WorkDir:           "/workspace",
 		Attestation:       att,
@@ -60,8 +61,8 @@ func TestHandshakePathPolicyNoneAndWireShape(t *testing.T) {
 	cp := testfake.NewFakeCP(t, dp.URL())
 	drv := newTestDriver(t, cp, nil)
 
-	hs, err := drv.Handshake(context.Background(), HandshakeReq{
-		ProtocolVersion: ProtocolVersion,
+	hs, err := drv.Handshake(context.Background(), sandboxdriver.HandshakeReq{
+		ProtocolVersion: sandboxdriver.ProtocolVersion,
 		ClientName:      "conformance-unit",
 	})
 	if err != nil {
@@ -84,8 +85,8 @@ func TestHandshakePathPolicyNoneAndWireShape(t *testing.T) {
 	if !ok {
 		t.Fatalf("missing capabilities object: %s", string(raw))
 	}
-	if caps["path_policy"] != PathPolicyNone {
-		t.Fatalf("capabilities.path_policy = %v, want %q", caps["path_policy"], PathPolicyNone)
+	if caps["path_policy"] != sandboxdriver.PathPolicyNone {
+		t.Fatalf("capabilities.path_policy = %v, want %q", caps["path_policy"], sandboxdriver.PathPolicyNone)
 	}
 	// git_workspace MUST be omitted (nil -> SupportsGitWorkspace == true).
 	if _, present := caps["git_workspace"]; present {
@@ -110,6 +111,7 @@ func TestDriverImportBoundaries(t *testing.T) {
 		forbiddenSandboxdPrefix = "github.com/scaleapi/agent-resource-plane/packages/sandboxd-client-go"
 		forbiddenCPAPIPrefix    = "github.com/scaleapi/agent-resource-plane/packages/scale-sandbox-sdk-go/gen/cpapi"
 		rootTawlModule          = "github.com/tchoi2/tawl"
+		allowedProtocolPkg      = "github.com/tchoi2/tawl/pkg/sandboxdriver"
 		arpDriverModule         = "github.com/tchoi2/tawl/drivers/arp"
 	)
 
@@ -131,8 +133,9 @@ func TestDriverImportBoundaries(t *testing.T) {
 		for _, imp := range f.Imports {
 			pathVal := strings.Trim(imp.Path.Value, `"`)
 			if (pathVal == rootTawlModule || strings.HasPrefix(pathVal, rootTawlModule+"/")) &&
+				pathVal != allowedProtocolPkg &&
 				pathVal != arpDriverModule && !strings.HasPrefix(pathVal, arpDriverModule+"/") {
-				t.Errorf("%s imports forbidden root tawl package %q", name, pathVal)
+				t.Errorf("%s imports forbidden root tawl package %q (only %s is allowed)", name, pathVal, allowedProtocolPkg)
 			}
 			if !isTest {
 				if pathVal == "net/http" || strings.HasPrefix(pathVal, "net/http/") {
@@ -203,7 +206,7 @@ func TestConfigFromEnvRotatingAuthAndForbiddenHeader(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = drv.Close() })
 
-		sb, err := drv.CreateSandbox(context.Background(), CreateSandboxReq{MinIsolation: "I3"})
+		sb, err := drv.CreateSandbox(context.Background(), sandboxdriver.CreateSandboxReq{MinIsolation: "I3"}, nil)
 		if err != nil {
 			t.Fatalf("CreateSandbox: %v", err)
 		}
@@ -212,13 +215,13 @@ func TestConfigFromEnvRotatingAuthAndForbiddenHeader(t *testing.T) {
 			t.Fatalf("expected Authorization Bearer tok-v1, got %v", reqs)
 		}
 
-		// Rotate token file on disk and verify next StatusSandbox sends tok-v2.
+		// Rotate token file on disk and verify next SandboxStatus sends tok-v2.
 		if err := os.WriteFile(tokPath, []byte("tok-v2-rotated\n"), 0o600); err != nil {
 			t.Fatalf("write token v2: %v", err)
 		}
 		cp.ResetRequests()
-		if _, err := drv.StatusSandbox(context.Background(), StatusSandboxReq{SandboxID: sb.SandboxID}); err != nil {
-			t.Fatalf("StatusSandbox after rotate: %v", err)
+		if _, err := drv.SandboxStatus(context.Background(), sandboxdriver.StatusSandboxReq{SandboxID: sb.SandboxID}); err != nil {
+			t.Fatalf("SandboxStatus after rotate: %v", err)
 		}
 		last, ok := cp.LastRequest()
 		if !ok || last.Header.Get("Authorization") != "Bearer tok-v2-rotated" {

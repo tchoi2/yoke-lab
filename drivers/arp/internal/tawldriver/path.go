@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"path"
 	"strings"
+
+	"github.com/tchoi2/tawl/pkg/sandboxdriver"
 )
 
 // ValidateWorkDir validates an absolute sandbox workspace root path.
@@ -13,19 +15,19 @@ func ValidateWorkDir(workDir string) (string, error) {
 		return "/workspace", nil
 	}
 	if strings.ContainsRune(trimmed, 0) || strings.ContainsRune(trimmed, '\\') {
-		return "", fmt.Errorf("%w: work_dir contains forbidden characters", ErrPathViolation)
+		return "", fmt.Errorf("%w: work_dir contains forbidden characters", sandboxdriver.ErrPathViolation)
 	}
 	if !strings.HasPrefix(trimmed, "/") {
-		return "", fmt.Errorf("%w: work_dir %q must be an absolute path", ErrPathViolation, trimmed)
+		return "", fmt.Errorf("%w: work_dir %q must be an absolute path", sandboxdriver.ErrPathViolation, trimmed)
 	}
 	for _, seg := range strings.Split(trimmed, "/") {
 		if seg == ".." {
-			return "", fmt.Errorf("%w: work_dir %q must not contain parent traversal", ErrPathViolation, trimmed)
+			return "", fmt.Errorf("%w: work_dir %q must not contain parent traversal", sandboxdriver.ErrPathViolation, trimmed)
 		}
 	}
 	cleaned := path.Clean(trimmed)
 	if cleaned == "/" {
-		return "", fmt.Errorf("%w: work_dir must not be filesystem root '/'", ErrPathViolation)
+		return "", fmt.Errorf("%w: work_dir must not be filesystem root '/'", sandboxdriver.ErrPathViolation)
 	}
 	return cleaned, nil
 }
@@ -35,35 +37,35 @@ func ValidateWorkDir(workDir string) (string, error) {
 // resolve to "." (the workspace root itself).
 func ValidateWorkspaceRelPath(rel string, allowDot bool) (string, error) {
 	if strings.ContainsRune(rel, 0) {
-		return "", fmt.Errorf("%w: path contains NUL byte", ErrPathViolation)
+		return "", fmt.Errorf("%w: path contains NUL byte", sandboxdriver.ErrPathViolation)
 	}
 	if strings.ContainsRune(rel, '\\') {
-		return "", fmt.Errorf("%w: path %q contains backslash", ErrPathViolation, rel)
+		return "", fmt.Errorf("%w: path %q contains backslash", sandboxdriver.ErrPathViolation, rel)
 	}
 	if rel == "" {
 		if allowDot {
 			return ".", nil
 		}
-		return "", fmt.Errorf("%w: empty path", ErrPathViolation)
+		return "", fmt.Errorf("%w: empty path", sandboxdriver.ErrPathViolation)
 	}
 	if strings.HasPrefix(rel, "/") {
-		return "", fmt.Errorf("%w: absolute path %q is not allowed", ErrPathViolation, rel)
+		return "", fmt.Errorf("%w: absolute path %q is not allowed", sandboxdriver.ErrPathViolation, rel)
 	}
 	for _, seg := range strings.Split(rel, "/") {
 		if seg == ".." {
-			return "", fmt.Errorf("%w: path traversal in %q", ErrPathViolation, rel)
+			return "", fmt.Errorf("%w: path traversal in %q", sandboxdriver.ErrPathViolation, rel)
 		}
 	}
 
 	cleaned := path.Clean(rel)
 	if cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
-		return "", fmt.Errorf("%w: path %q escapes workspace", ErrPathViolation, rel)
+		return "", fmt.Errorf("%w: path %q escapes workspace", sandboxdriver.ErrPathViolation, rel)
 	}
 	if cleaned == "." {
 		if allowDot {
 			return ".", nil
 		}
-		return "", fmt.Errorf("%w: path %q must reference a file inside workspace", ErrPathViolation, rel)
+		return "", fmt.Errorf("%w: path %q must reference a file inside workspace", sandboxdriver.ErrPathViolation, rel)
 	}
 	return cleaned, nil
 }
@@ -84,17 +86,17 @@ func ValidateGitBaseRef(ref string) (string, error) {
 		return "HEAD", nil
 	}
 	if strings.HasPrefix(trimmed, "-") {
-		return "", fmt.Errorf("%w: base_ref %q must not start with '-'", ErrInvalidParams, trimmed)
+		return "", fmt.Errorf("%w: base_ref %q must not start with '-'", sandboxdriver.ErrInvalidParams, trimmed)
 	}
 	if len(trimmed) > 256 {
-		return "", fmt.Errorf("%w: base_ref exceeds maximum length", ErrInvalidParams)
+		return "", fmt.Errorf("%w: base_ref exceeds maximum length", sandboxdriver.ErrInvalidParams)
 	}
 	if strings.Contains(trimmed, "..") || strings.Contains(trimmed, "@{") || strings.Contains(trimmed, "//") {
-		return "", fmt.Errorf("%w: base_ref %q contains forbidden sequence", ErrInvalidParams, trimmed)
+		return "", fmt.Errorf("%w: base_ref %q contains forbidden sequence", sandboxdriver.ErrInvalidParams, trimmed)
 	}
 	for _, r := range trimmed {
 		if r <= 0x20 || r == 0x7f {
-			return "", fmt.Errorf("%w: base_ref contains whitespace or control character", ErrInvalidParams)
+			return "", fmt.Errorf("%w: base_ref contains whitespace or control character", sandboxdriver.ErrInvalidParams)
 		}
 		switch {
 		case r >= 'a' && r <= 'z',
@@ -102,7 +104,7 @@ func ValidateGitBaseRef(ref string) (string, error) {
 			r >= '0' && r <= '9',
 			r == '.', r == '_', r == '-', r == '/', r == '~', r == '^':
 		default:
-			return "", fmt.Errorf("%w: base_ref %q contains disallowed character %q", ErrInvalidParams, trimmed, r)
+			return "", fmt.Errorf("%w: base_ref %q contains disallowed character %q", sandboxdriver.ErrInvalidParams, trimmed, r)
 		}
 	}
 	return trimmed, nil

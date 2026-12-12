@@ -9,9 +9,11 @@ the ARP control plane and `sandboxd` data plane on top of
 
 - Root `github.com/tchoi2/tawl` has **zero** dependency on `drivers/arp` or any
   `github.com/scaleapi/...` module.
-- `drivers/arp` has **zero** Go imports of root `github.com/tchoi2/tawl`
-  packages; wire types and NDJSON framing are implemented directly against the
-  published `tawl.sandbox.driver/v1` specification.
+- `drivers/arp` imports only the stdlib-only public protocol package
+  `github.com/tchoi2/tawl/pkg/sandboxdriver` via
+  `replace github.com/tchoi2/tawl => ../..` (zero imports of root `internal/...`
+  packages), so any protocol change that breaks the driver fails to compile
+  while keeping wire types, NDJSON framing, and server shutdown semantics single-sourced.
 - Non-test driver code talks exclusively through `*scalesandbox.Client` and
   `*scalesandbox.DataPlane` (zero direct `net/http`, `sandboxd-client-go`, or
   `gen/cpapi` imports).
@@ -111,7 +113,14 @@ fails fast at startup with exit code **2** without echoing the header value.
 fetching `github.com/scaleapi/*` requires private module credentials; root
 `tawl` CI builds and tests with zero `scaleapi` credentials or dependencies.
 
-Run checks locally inside `drivers/arp/`:
+Run the local verification gate (`gofmt`, `go vet`, and `go test -race`) from
+the repository root:
+
+```bash
+GOPRIVATE=github.com/scaleapi/* just driver-arp-check
+```
+
+Or run checks directly inside `drivers/arp/`:
 
 ```bash
 cd drivers/arp

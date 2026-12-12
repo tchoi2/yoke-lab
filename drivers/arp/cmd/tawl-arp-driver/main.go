@@ -9,6 +9,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -17,6 +18,7 @@ import (
 	"syscall"
 
 	"github.com/tchoi2/tawl/drivers/arp/internal/tawldriver"
+	"github.com/tchoi2/tawl/pkg/sandboxdriver"
 )
 
 const (
@@ -55,7 +57,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 
 	if showVersion {
-		fmt.Fprintf(stderr, "tawl-arp-driver %s (%s)\n", tawldriver.DefaultDriverVersion, tawldriver.ProtocolVersion)
+		fmt.Fprintf(stderr, "tawl-arp-driver %s (%s)\n", tawldriver.DefaultDriverVersion, sandboxdriver.ProtocolVersion)
 		return exitCodeOK
 	}
 
@@ -73,8 +75,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	srv := tawldriver.NewServer(driver, stdin, stdout, tawldriver.DefaultMaxFrameBytes)
-	if err := srv.Serve(ctx); err != nil {
+	srv := sandboxdriver.NewServer(driver, sandboxdriver.WithMaxMessageBytes(sandboxdriver.DefaultMaxMessageBytes))
+	if err := srv.Serve(ctx, stdin, stdout); err != nil && !errors.Is(err, context.Canceled) {
 		fmt.Fprintf(stderr, "tawl-arp-driver: server error: %v\n", err)
 		return exitCodeServerError
 	}

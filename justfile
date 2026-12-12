@@ -30,6 +30,20 @@ check:
     go vet ./...
     go test -count=1 ./...
 
+# gofmt + go vet + race tests for the nested drivers/arp module (inherits GOPRIVATE)
+driver-arp-check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd drivers/arp
+    unformatted="$(gofmt -l .)"
+    if [ -n "$unformatted" ]; then
+      echo "gofmt needed:" >&2
+      echo "$unformatted" >&2
+      exit 1
+    fi
+    go vet ./...
+    go test -race -count=1 ./...
+
 # Run tests for one package, e.g. `just test ./internal/web/`
 test pkg="./...":
     go test -count=1 {{pkg}}

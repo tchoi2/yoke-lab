@@ -3,6 +3,8 @@ package tawldriver
 import (
 	"errors"
 	"testing"
+
+	"github.com/tchoi2/tawl/pkg/sandboxdriver"
 )
 
 func TestValidateWorkDir(t *testing.T) {
@@ -23,8 +25,8 @@ func TestValidateWorkDir(t *testing.T) {
 	for _, tc := range cases {
 		got, err := ValidateWorkDir(tc.in)
 		if tc.wantErr {
-			if !errors.Is(err, ErrPathViolation) {
-				t.Errorf("ValidateWorkDir(%q): want ErrPathViolation, got %v", tc.in, err)
+			if !errors.Is(err, sandboxdriver.ErrPathViolation) {
+				t.Errorf("ValidateWorkDir(%q): want sandboxdriver.ErrPathViolation, got %v", tc.in, err)
 			}
 			continue
 		}
@@ -69,8 +71,8 @@ func TestValidateWorkspaceRelPath(t *testing.T) {
 		{"src/bad\x00.txt", false},
 	}
 	for _, tc := range invalid {
-		if _, err := ValidateWorkspaceRelPath(tc.in, tc.allowDot); !errors.Is(err, ErrPathViolation) {
-			t.Errorf("ValidateWorkspaceRelPath(%q, %v): want ErrPathViolation, got %v", tc.in, tc.allowDot, err)
+		if _, err := ValidateWorkspaceRelPath(tc.in, tc.allowDot); !errors.Is(err, sandboxdriver.ErrPathViolation) {
+			t.Errorf("ValidateWorkspaceRelPath(%q, %v): want sandboxdriver.ErrPathViolation, got %v", tc.in, tc.allowDot, err)
 		}
 	}
 }
@@ -94,8 +96,8 @@ func TestValidateGitBaseRef(t *testing.T) {
 		"HEAD\n--flag",
 	}
 	for _, ref := range badRefs {
-		if _, err := ValidateGitBaseRef(ref); !errors.Is(err, ErrInvalidParams) {
-			t.Errorf("ValidateGitBaseRef(%q): want ErrInvalidParams, got %v", ref, err)
+		if _, err := ValidateGitBaseRef(ref); !errors.Is(err, sandboxdriver.ErrInvalidParams) {
+			t.Errorf("ValidateGitBaseRef(%q): want sandboxdriver.ErrInvalidParams, got %v", ref, err)
 		}
 	}
 }

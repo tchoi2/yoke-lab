@@ -24,6 +24,7 @@ import (
 	sandboxv1 "github.com/scaleapi/agent-resource-plane/packages/sandboxd-client-go/gen/sandbox/v1"
 	scalesandbox "github.com/scaleapi/agent-resource-plane/packages/scale-sandbox-sdk-go"
 	"github.com/tchoi2/tawl/drivers/arp/internal/testfake"
+	"github.com/tchoi2/tawl/pkg/sandboxdriver"
 )
 
 const (
@@ -33,42 +34,34 @@ const (
 
 type recordNotifier struct {
 	mu     sync.Mutex
-	events []struct {
-		method string
-		params any
-	}
-	exitCh chan PTYExitNotif
+	exitCh chan sandboxdriver.PTYExitNotif
 	outBuf bytes.Buffer
 }
 
 func newRecordNotifier() *recordNotifier {
-	return &recordNotifier{exitCh: make(chan PTYExitNotif, 4)}
+	return &recordNotifier{exitCh: make(chan sandboxdriver.PTYExitNotif, 4)}
 }
 
-func (n *recordNotifier) Notify(method string, params any) error {
-	n.mu.Lock()
-	n.events = append(n.events, struct {
-		method string
-		params any
-	}{method: method, params: params})
-	if method == NotifyPTYOutput {
-		if out, ok := params.(PTYOutputNotif); ok {
-			if raw, err := base64.StdEncoding.DecodeString(out.DataB64); err == nil {
-				n.outBuf.Write(raw)
-			}
-		}
-	}
-	n.mu.Unlock()
-	if method == NotifyPTYExit {
-		if ex, ok := params.(PTYExitNotif); ok {
-			select {
-			case n.exitCh <- ex:
-			default:
-			}
-		}
+func (n *recordNotifier) NotifyPTYOutput(p sandboxdriver.PTYOutputNotif) error {
+	if raw, err := base64.StdEncoding.DecodeString(p.DataB64); err == nil {
+		n.mu.Lock()
+		n.outBuf.Write(raw)
+		n.mu.Unlock()
 	}
 	return nil
 }
+
+func (n *recordNotifier) NotifyPTYExit(p sandboxdriver.PTYExitNotif) error {
+	select {
+	case n.exitCh <- p:
+	default:
+	}
+	return nil
+}
+
+func (n *recordNotifier) NotifySandboxState(sandboxdriver.SandboxStateNotif) error { return nil }
+
+func (n *recordNotifier) NotifyKeepalive(sandboxdriver.KeepaliveNotif) error { return nil }
 
 func (n *recordNotifier) Output() string {
 	n.mu.Lock()
@@ -196,14 +189,14 @@ func TestHandshakeAndVersionMismatch(t *testing.T) {
 	cp := testfake.NewFakeCP(t, dp.URL())
 	drv := newTestDriver(t, cp, nil)
 
-	hs, err := drv.Handshake(context.Background(), HandshakeReq{
-		ProtocolVersion: ProtocolVersion,
+	hs, err := drv.Handshake(context.Background(), sandboxdriver.HandshakeReq{
+		ProtocolVersion: sandboxdriver.ProtocolVersion,
 		ClientName:      "unit",
 	})
 	if err != nil {
 		t.Fatalf("Handshake: %v", err)
 	}
-	if hs.Name != DriverName || hs.ProtocolVersion != ProtocolVersion || hs.KeepaliveIntervalSec != DefaultKeepaliveIntervalSec {
+	if hs.Name != DriverName || hs.ProtocolVersion != sandboxdriver.ProtocolVersion || hs.KeepaliveIntervalSec != DefaultKeepaliveIntervalSec {
 		t.Fatalf("unexpected handshake: %+v", hs)
 	}
 	if len(hs.IsolationLevels) != 1 || hs.IsolationLevels[0] != "I3" {
@@ -212,16 +205,16 @@ func TestHandshakeAndVersionMismatch(t *testing.T) {
 	if !hs.Capabilities.Exec || !hs.Capabilities.Upload || !hs.Capabilities.Download || !hs.Capabilities.PTY ||
 		hs.Capabilities.SuspendResume || hs.Capabilities.PushState ||
 		hs.Capabilities.StreamResume || hs.Capabilities.NamedEgressProfiles || hs.Capabilities.EgressCredentialInjection ||
-		hs.Capabilities.PathPolicy != PathPolicyNone || !hs.Capabilities.SupportsGitWorkspace() {
+		hs.Capabilities.PathPolicy != sandboxdriver.PathPolicyNone || !hs.Capabilities.SupportsGitWorkspace() {
 		t.Fatalf("unexpected capabilities: %+v", hs.Capabilities)
 	}
 
-	_, err = drv.Handshake(context.Background(), HandshakeReq{ProtocolVersion: "tawl.sandbox.driver/v999"})
-	if !errors.Is(err, ErrUnsupportedVersion) {
+	_, err = drv.Handshake(context.Background(), sandboxdriver.HandshakeReq{ProtocolVersion: "tawl.sandbox.driver/v999"})
+	if !errors.Is(err, sandboxdriver.ErrUnsupportedVersion) {
 		t.Fatalf("version mismatch: want ErrUnsupportedVersion, got %v", err)
 	}
-	if ToRPCError(err).Code != CodeUnsupportedVersion {
-		t.Fatalf("code = %d, want %d", ToRPCError(err).Code, CodeUnsupportedVersion)
+	if sandboxdriver.ErrorToRPC(err).Code != sandboxdriver.ErrCodeUnsupportedVersion {
+		t.Fatalf("code = %d, want %d", sandboxdriver.ErrorToRPC(err).Code, sandboxdriver.ErrCodeUnsupportedVersion)
 	}
 
 	// Auto mode with VM image advertises ["I3", "I4"].
@@ -229,12 +222,12 @@ func TestHandshakeAndVersionMismatch(t *testing.T) {
 		c.SandboxType = "auto"
 		c.VMImage = "ubuntu-2204"
 	})
-	ahs, err := autoDrv.Handshake(context.Background(), HandshakeReq{ProtocolVersion: ProtocolVersion})
+	ahs, err := autoDrv.Handshake(context.Background(), sandboxdriver.HandshakeReq{ProtocolVersion: sandboxdriver.ProtocolVersion})
 	if err != nil || len(ahs.IsolationLevels) != 2 || ahs.IsolationLevels[0] != "I3" || ahs.IsolationLevels[1] != "I4" {
 		t.Fatalf("auto handshake = %+v err=%v", ahs, err)
 	}
-	if ahs.Capabilities.PathPolicy != PathPolicyNone {
-		t.Fatalf("auto handshake path_policy = %q, want %q", ahs.Capabilities.PathPolicy, PathPolicyNone)
+	if ahs.Capabilities.PathPolicy != sandboxdriver.PathPolicyNone {
+		t.Fatalf("auto handshake path_policy = %q, want %q", ahs.Capabilities.PathPolicy, sandboxdriver.PathPolicyNone)
 	}
 }
 
@@ -247,8 +240,8 @@ func TestRealizedIsolationFailClosed(t *testing.T) {
 		cp := testfake.NewFakeCP(t, dp.URL())
 		drv := newTestDriver(t, cp, nil)
 
-		_, err := drv.CreateSandbox(ctx, CreateSandboxReq{MinIsolation: "I4"})
-		if !errors.Is(err, ErrInsufficientIsolation) {
+		_, err := drv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I4"}, nil)
+		if !errors.Is(err, sandboxdriver.ErrInsufficientIsolation) {
 			t.Fatalf("want ErrInsufficientIsolation, got %v", err)
 		}
 		if len(cp.Requests()) != 0 {
@@ -263,18 +256,18 @@ func TestRealizedIsolationFailClosed(t *testing.T) {
 			c.Now = func() time.Time { return fixedNow }
 		})
 
-		resp, err := drv.CreateSandbox(ctx, CreateSandboxReq{MinIsolation: "I3"})
+		resp, err := drv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I3"}, nil)
 		if err != nil {
 			t.Fatalf("CreateSandbox(container): %v", err)
 		}
 		if got := dp.StartCalls(); got != 0 {
 			t.Fatalf("CreateSandbox MUST execute zero guest probe Process.Start RPCs, got %d", got)
 		}
-		if resp.RealizedIsolation != "I3" || resp.State != StateRunning {
+		if resp.RealizedIsolation != "I3" || resp.State != sandboxdriver.StateRunning {
 			t.Fatalf("unexpected container create resp: %+v", resp)
 		}
 		if resp.Attestation == nil ||
-			resp.Attestation.Source != AttestationSourceControlPlane ||
+			resp.Attestation.Source != sandboxdriver.AttestationSourceControlPlane ||
 			resp.Attestation.Tier != "I3" ||
 			resp.Attestation.Runtime != "gvisor" ||
 			resp.Attestation.WorkloadRef != resp.RemoteRef ||
@@ -290,12 +283,12 @@ func TestRealizedIsolationFailClosed(t *testing.T) {
 		cp.OverrideProfile = &empty
 		drv := newTestDriver(t, cp, nil)
 
-		_, err := drv.CreateSandbox(ctx, CreateSandboxReq{MinIsolation: "I3"})
-		if !errors.Is(err, ErrInsufficientIsolation) {
+		_, err := drv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I3"}, nil)
+		if !errors.Is(err, sandboxdriver.ErrInsufficientIsolation) {
 			t.Fatalf("non-untrusted profile: want ErrInsufficientIsolation, got %v", err)
 		}
-		if ToRPCError(err).Code != CodeInsufficientIsolation {
-			t.Fatalf("code = %d, want -32004", ToRPCError(err).Code)
+		if sandboxdriver.ErrorToRPC(err).Code != sandboxdriver.ErrCodeInsufficientIsolation {
+			t.Fatalf("code = %d, want -32004", sandboxdriver.ErrorToRPC(err).Code)
 		}
 		if cp.ActiveCount() != 0 || cp.DeletedCount() != 1 {
 			t.Fatalf("non-untrusted sandbox MUST be destroyed immediately (active=%d deleted=%d)", cp.ActiveCount(), cp.DeletedCount())
@@ -317,12 +310,12 @@ func TestRealizedIsolationFailClosed(t *testing.T) {
 			c.VMImage = "ubuntu-2204"
 		})
 
-		_, err := drv.CreateSandbox(ctx, CreateSandboxReq{MinIsolation: "I4"})
-		if !errors.Is(err, ErrInsufficientIsolation) {
+		_, err := drv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I4"}, nil)
+		if !errors.Is(err, sandboxdriver.ErrInsufficientIsolation) {
 			t.Fatalf("VM downgraded to container: want ErrInsufficientIsolation, got %v", err)
 		}
-		if ToRPCError(err).Code != CodeInsufficientIsolation {
-			t.Fatalf("code = %d, want -32004", ToRPCError(err).Code)
+		if sandboxdriver.ErrorToRPC(err).Code != sandboxdriver.ErrCodeInsufficientIsolation {
+			t.Fatalf("code = %d, want -32004", sandboxdriver.ErrorToRPC(err).Code)
 		}
 		if cp.ActiveCount() != 0 || cp.DeletedCount() != 1 {
 			t.Fatalf("downgraded VM MUST be destroyed immediately (active=%d deleted=%d)", cp.ActiveCount(), cp.DeletedCount())
@@ -342,12 +335,12 @@ func TestRealizedIsolationFailClosed(t *testing.T) {
 			c.VMImage = "ubuntu-2204"
 		})
 
-		_, err := drv.CreateSandbox(ctx, CreateSandboxReq{MinIsolation: "I4"})
-		if !errors.Is(err, ErrInsufficientIsolation) {
+		_, err := drv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I4"}, nil)
+		if !errors.Is(err, sandboxdriver.ErrInsufficientIsolation) {
 			t.Fatalf("non-sandboxd VM: want ErrInsufficientIsolation, got %v", err)
 		}
-		if ToRPCError(err).Code != CodeInsufficientIsolation {
-			t.Fatalf("code = %d, want -32004", ToRPCError(err).Code)
+		if sandboxdriver.ErrorToRPC(err).Code != sandboxdriver.ErrCodeInsufficientIsolation {
+			t.Fatalf("code = %d, want -32004", sandboxdriver.ErrorToRPC(err).Code)
 		}
 		if cp.ActiveCount() != 0 || cp.DeletedCount() != 1 {
 			t.Fatalf("unverified VM MUST be destroyed immediately (active=%d deleted=%d)", cp.ActiveCount(), cp.DeletedCount())
@@ -366,18 +359,18 @@ func TestRealizedIsolationFailClosed(t *testing.T) {
 			c.Now = func() time.Time { return fixedNow }
 		})
 
-		resp, err := drv.CreateSandbox(ctx, CreateSandboxReq{MinIsolation: "I4"})
+		resp, err := drv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I4"}, nil)
 		if err != nil {
 			t.Fatalf("VM CreateSandbox: %v", err)
 		}
 		if got := dp.StartCalls(); got != 0 {
 			t.Fatalf("VM CreateSandbox MUST execute zero guest probe Process.Start RPCs, got %d", got)
 		}
-		if resp.RealizedIsolation != "I4" || resp.State != StateRunning {
+		if resp.RealizedIsolation != "I4" || resp.State != sandboxdriver.StateRunning {
 			t.Fatalf("unexpected VM create resp: %+v", resp)
 		}
 		if resp.Attestation == nil ||
-			resp.Attestation.Source != AttestationSourceControlPlane ||
+			resp.Attestation.Source != sandboxdriver.AttestationSourceControlPlane ||
 			resp.Attestation.Tier != "I4" ||
 			resp.Attestation.Runtime != "kvm" ||
 			resp.Attestation.WorkloadRef != resp.RemoteRef ||
@@ -401,10 +394,10 @@ func TestNetworkFailClosed(t *testing.T) {
 		cp.OverrideEgress = &empty
 		drv := newTestDriver(t, cp, nil)
 
-		_, err := drv.CreateSandbox(ctx, CreateSandboxReq{
+		_, err := drv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{
 			MinIsolation: "I3",
-			Network:      NetworkConfig{BlockDirectEgress: true},
-		})
+			Network:      sandboxdriver.NetworkConfig{BlockDirectEgress: true},
+		}, nil)
 		if err == nil {
 			t.Fatal("expected error when CP did not realize egress_mode=node_gateway")
 		}
@@ -422,10 +415,10 @@ func TestNetworkFailClosed(t *testing.T) {
 		cp := testfake.NewFakeCP(t, dp.URL())
 		drv := newTestDriver(t, cp, nil)
 
-		resp, err := drv.CreateSandbox(ctx, CreateSandboxReq{
+		resp, err := drv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{
 			MinIsolation: "I3",
-			Network:      NetworkConfig{BlockDirectEgress: true},
-		})
+			Network:      sandboxdriver.NetworkConfig{BlockDirectEgress: true},
+		}, nil)
 		if err != nil {
 			t.Fatalf("CreateSandbox with verified node_gateway failed: %v", err)
 		}
@@ -450,11 +443,11 @@ func TestNetworkFailClosed(t *testing.T) {
 		cp := testfake.NewFakeCP(t, dp.URL())
 		drv := newTestDriver(t, cp, nil)
 
-		_, err := drv.CreateSandbox(ctx, CreateSandboxReq{
+		_, err := drv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{
 			MinIsolation: "I3",
-			Network:      NetworkConfig{BlockDirectEgress: true, AllowedDomains: []string{"api.github.com"}},
-		})
-		if !errors.Is(err, ErrNotSupported) || ToRPCError(err).Code != CodeNotSupported {
+			Network:      sandboxdriver.NetworkConfig{BlockDirectEgress: true, AllowedDomains: []string{"api.github.com"}},
+		}, nil)
+		if !errors.Is(err, sandboxdriver.ErrNotSupported) || sandboxdriver.ErrorToRPC(err).Code != sandboxdriver.ErrCodeNotSupported {
 			t.Fatalf("want ErrNotSupported (-32002), got %v", err)
 		}
 		if len(cp.Requests()) != 0 {
@@ -467,11 +460,11 @@ func TestNetworkFailClosed(t *testing.T) {
 		cp := testfake.NewFakeCP(t, dp.URL())
 		drv := newTestDriver(t, cp, nil)
 
-		_, err := drv.CreateSandbox(ctx, CreateSandboxReq{
+		_, err := drv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{
 			MinIsolation: "I3",
-			Network:      NetworkConfig{EgressProfile: "offline"},
-		})
-		if !errors.Is(err, ErrNotSupported) || ToRPCError(err).Code != CodeNotSupported {
+			Network:      sandboxdriver.NetworkConfig{EgressProfile: "offline"},
+		}, nil)
+		if !errors.Is(err, sandboxdriver.ErrNotSupported) || sandboxdriver.ErrorToRPC(err).Code != sandboxdriver.ErrCodeNotSupported {
 			t.Fatalf("egress_profile: want ErrNotSupported (-32002), got %v", err)
 		}
 		if len(cp.Requests()) != 0 {
@@ -484,11 +477,11 @@ func TestNetworkFailClosed(t *testing.T) {
 		cp := testfake.NewFakeCP(t, dp.URL())
 		drv := newTestDriver(t, cp, nil)
 
-		_, err := drv.CreateSandbox(ctx, CreateSandboxReq{
+		_, err := drv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{
 			MinIsolation: "I3",
-			Network:      NetworkConfig{DelegateEgressCredentials: true},
-		})
-		if !errors.Is(err, ErrNotSupported) || ToRPCError(err).Code != CodeNotSupported {
+			Network:      sandboxdriver.NetworkConfig{DelegateEgressCredentials: true},
+		}, nil)
+		if !errors.Is(err, sandboxdriver.ErrNotSupported) || sandboxdriver.ErrorToRPC(err).Code != sandboxdriver.ErrCodeNotSupported {
 			t.Fatalf("delegate_egress_credentials: want ErrNotSupported (-32002), got %v", err)
 		}
 		if len(cp.Requests()) != 0 {
@@ -504,11 +497,11 @@ func TestNetworkFailClosed(t *testing.T) {
 			c.VMImage = "ubuntu-2204"
 		})
 
-		_, err := drv.CreateSandbox(ctx, CreateSandboxReq{
+		_, err := drv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{
 			MinIsolation: "I4",
-			Network:      NetworkConfig{BlockDirectEgress: true},
-		})
-		if !errors.Is(err, ErrNotSupported) || ToRPCError(err).Code != CodeNotSupported {
+			Network:      sandboxdriver.NetworkConfig{BlockDirectEgress: true},
+		}, nil)
+		if !errors.Is(err, sandboxdriver.ErrNotSupported) || sandboxdriver.ErrorToRPC(err).Code != sandboxdriver.ErrCodeNotSupported {
 			t.Fatalf("VM block_direct_egress: want ErrNotSupported (-32002), got %v", err)
 		}
 		if len(cp.Requests()) != 0 {
@@ -525,7 +518,7 @@ func TestFullLifecycleExecFSUploadDownloadPTYAndTeardown(t *testing.T) {
 	drv := newTestDriver(t, cp, nil)
 
 	// 1. Create sandbox with benign + secret env (secrets MUST be scrubbed before ARP & sandboxd!).
-	created, err := drv.CreateSandbox(ctx, CreateSandboxReq{
+	created, err := drv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{
 		MinIsolation: "I3",
 		Env: map[string]string{
 			"TAWL_CONFORMANCE_OK":   "yes",
@@ -533,7 +526,7 @@ func TestFullLifecycleExecFSUploadDownloadPTYAndTeardown(t *testing.T) {
 			"AWS_SECRET_ACCESS_KEY": "aws-secret-should-be-scrubbed",
 			"BENIGN_WITH_PAT":       "ghp" + "_" + "1234567890abcdefghij",
 		},
-	})
+	}, nil)
 	if err != nil {
 		t.Fatalf("CreateSandbox: %v", err)
 	}
@@ -569,37 +562,37 @@ func TestFullLifecycleExecFSUploadDownloadPTYAndTeardown(t *testing.T) {
 	}
 
 	// 2. Status mapping across running / completed / failed / inconsistent / suspend / resume.
-	st, err := drv.StatusSandbox(ctx, StatusSandboxReq{SandboxID: sbID})
-	if err != nil || st.State != StateRunning || st.ObservedAt.IsZero() || st.Attestation == nil ||
-		st.Attestation.Source != AttestationSourceControlPlane || st.Attestation.Tier != "I3" || st.Attestation.Runtime != "gvisor" {
+	st, err := drv.SandboxStatus(ctx, sandboxdriver.StatusSandboxReq{SandboxID: sbID})
+	if err != nil || st.State != sandboxdriver.StateRunning || st.ObservedAt.IsZero() || st.Attestation == nil ||
+		st.Attestation.Source != sandboxdriver.AttestationSourceControlPlane || st.Attestation.Tier != "I3" || st.Attestation.Runtime != "gvisor" {
 		t.Fatalf("status running: resp=%+v err=%v", st, err)
 	}
 	setStatus := func(status string) {
 		cp.MutateSandbox(created.RemoteRef, func(rec *testfake.SandboxRecord) { rec.Status = status })
 	}
 	setStatus("completed")
-	if st, _ := drv.StatusSandbox(ctx, StatusSandboxReq{SandboxID: sbID}); st.State != StateStopped {
+	if st, _ := drv.SandboxStatus(ctx, sandboxdriver.StatusSandboxReq{SandboxID: sbID}); st.State != sandboxdriver.StateStopped {
 		t.Fatalf("completed -> %q, want stopped", st.State)
 	}
 	setStatus("failed")
-	if st, _ := drv.StatusSandbox(ctx, StatusSandboxReq{SandboxID: sbID}); st.State != StateCrashed {
+	if st, _ := drv.SandboxStatus(ctx, sandboxdriver.StatusSandboxReq{SandboxID: sbID}); st.State != sandboxdriver.StateCrashed {
 		t.Fatalf("failed -> %q, want crashed", st.State)
 	}
 	setStatus("inconsistent")
-	if st, _ := drv.StatusSandbox(ctx, StatusSandboxReq{SandboxID: sbID}); st.State != StateUnknown {
+	if st, _ := drv.SandboxStatus(ctx, sandboxdriver.StatusSandboxReq{SandboxID: sbID}); st.State != sandboxdriver.StateUnknown {
 		t.Fatalf("inconsistent -> %q, want unknown", st.State)
 	}
 	setStatus("running")
 
-	if _, err := drv.SuspendSandbox(ctx, SuspendSandboxReq{SandboxID: sbID}); !errors.Is(err, ErrNotSupported) {
+	if _, err := drv.SuspendSandbox(ctx, sandboxdriver.SuspendSandboxReq{SandboxID: sbID}); !errors.Is(err, sandboxdriver.ErrNotSupported) {
 		t.Fatalf("suspend: want ErrNotSupported, got %v", err)
 	}
-	if _, err := drv.ResumeSandbox(ctx, ResumeSandboxReq{SandboxID: sbID}); !errors.Is(err, ErrNotSupported) {
+	if _, err := drv.ResumeSandbox(ctx, sandboxdriver.ResumeSandboxReq{SandboxID: sbID}); !errors.Is(err, sandboxdriver.ErrNotSupported) {
 		t.Fatalf("resume: want ErrNotSupported, got %v", err)
 	}
 
 	// 3. ExecRun: stdout/stderr, stdin, output cap, timeout_ms, env scrubbing, cwd traversal.
-	exResp, err := drv.ExecRun(ctx, ExecRunReq{
+	exResp, err := drv.ExecRun(ctx, sandboxdriver.ExecRunReq{
 		SandboxID: sbID,
 		Argv:      []string{"/bin/sh", "-c", "cat; printf 'ERR' >&2"},
 		StdinB64:  base64.StdEncoding.EncodeToString([]byte("hello-stdin")),
@@ -613,7 +606,7 @@ func TestFullLifecycleExecFSUploadDownloadPTYAndTeardown(t *testing.T) {
 		t.Fatalf("exec output mismatch: out=%q err=%q", string(outBytes), string(errBytes))
 	}
 
-	truncResp, err := drv.ExecRun(ctx, ExecRunReq{
+	truncResp, err := drv.ExecRun(ctx, sandboxdriver.ExecRunReq{
 		SandboxID:      sbID,
 		Argv:           []string{"/bin/sh", "-c", "head -c 2048 /dev/zero | tr '\\0' 'X'"},
 		MaxOutputBytes: 64,
@@ -626,7 +619,7 @@ func TestFullLifecycleExecFSUploadDownloadPTYAndTeardown(t *testing.T) {
 		t.Fatalf("exec cap len=%d, want 64", len(tb))
 	}
 
-	toResp, err := drv.ExecRun(ctx, ExecRunReq{
+	toResp, err := drv.ExecRun(ctx, sandboxdriver.ExecRunReq{
 		SandboxID: sbID,
 		Argv:      []string{"/bin/sh", "-c", "sleep 10"},
 		TimeoutMS: 150,
@@ -636,7 +629,7 @@ func TestFullLifecycleExecFSUploadDownloadPTYAndTeardown(t *testing.T) {
 	}
 
 	syntheticOpenAI := "sk-" + "1234567890abcdef"
-	envResp, err := drv.ExecRun(ctx, ExecRunReq{
+	envResp, err := drv.ExecRun(ctx, sandboxdriver.ExecRunReq{
 		SandboxID: sbID,
 		Argv:      []string{"/bin/sh", "-c", "env"},
 		Env: map[string]string{
@@ -659,13 +652,13 @@ func TestFullLifecycleExecFSUploadDownloadPTYAndTeardown(t *testing.T) {
 		}
 	}
 
-	if _, err := drv.ExecRun(ctx, ExecRunReq{SandboxID: sbID, Argv: []string{"pwd"}, Cwd: "../etc"}); !errors.Is(err, ErrPathViolation) {
+	if _, err := drv.ExecRun(ctx, sandboxdriver.ExecRunReq{SandboxID: sbID, Argv: []string{"pwd"}, Cwd: "../etc"}); !errors.Is(err, sandboxdriver.ErrPathViolation) {
 		t.Fatalf("cwd traversal: want ErrPathViolation, got %v", err)
 	}
 
 	// 4. fs.write, fs.read, fs.edit, fs.upload, escaping symlink rejection.
 	orig := "line1\nline2\nline3\n"
-	wResp, err := drv.FSWrite(ctx, FSWriteReq{
+	wResp, err := drv.FSWrite(ctx, sandboxdriver.FSWriteReq{
 		SandboxID:  sbID,
 		Path:       "src/app.txt",
 		DataB64:    base64.StdEncoding.EncodeToString([]byte(orig)),
@@ -675,7 +668,7 @@ func TestFullLifecycleExecFSUploadDownloadPTYAndTeardown(t *testing.T) {
 	if err != nil || wResp.BytesWritten != int64(len(orig)) {
 		t.Fatalf("fs.write: resp=%+v err=%v", wResp, err)
 	}
-	rResp, err := drv.FSRead(ctx, FSReadReq{SandboxID: sbID, Path: "src/app.txt", Offset: 6, Limit: 5})
+	rResp, err := drv.FSRead(ctx, sandboxdriver.FSReadReq{SandboxID: sbID, Path: "src/app.txt", Offset: 6, Limit: 5})
 	if err != nil || !rResp.Truncated || rResp.Size != int64(len(orig)) {
 		t.Fatalf("fs.read: resp=%+v err=%v", rResp, err)
 	}
@@ -684,10 +677,10 @@ func TestFullLifecycleExecFSUploadDownloadPTYAndTeardown(t *testing.T) {
 		t.Fatalf("fs.read slice=%q, want line2", string(rb))
 	}
 
-	eResp, err := drv.FSEdit(ctx, FSEditReq{
+	eResp, err := drv.FSEdit(ctx, sandboxdriver.FSEditReq{
 		SandboxID: sbID,
 		Path:      "src/app.txt",
-		Edits:     []FSEditOp{{OldText: "line2", NewText: "LINE2"}},
+		Edits:     []sandboxdriver.FSEditOp{{OldText: "line2", NewText: "LINE2"}},
 	})
 	if err != nil || eResp.Replacements != 1 {
 		t.Fatalf("fs.edit: resp=%+v err=%v", eResp, err)
@@ -697,10 +690,10 @@ func TestFullLifecycleExecFSUploadDownloadPTYAndTeardown(t *testing.T) {
 	outsideFile := filepath.Join(t.TempDir(), "outside-secret.txt")
 	_ = os.WriteFile(outsideFile, []byte("top-secret"), 0o600)
 	_ = os.Symlink(outsideFile, filepath.Join(dp.HostPath("/workspace"), "escape-link"))
-	if _, err := drv.FSRead(ctx, FSReadReq{SandboxID: sbID, Path: "escape-link"}); !errors.Is(err, ErrPathViolation) {
+	if _, err := drv.FSRead(ctx, sandboxdriver.FSReadReq{SandboxID: sbID, Path: "escape-link"}); !errors.Is(err, sandboxdriver.ErrPathViolation) {
 		t.Fatalf("escaping symlink fs.read: want ErrPathViolation, got %v", err)
 	}
-	if _, err := drv.FSEdit(ctx, FSEditReq{SandboxID: sbID, Path: "escape-link", Edits: []FSEditOp{{OldText: "a", NewText: "b"}}}); !errors.Is(err, ErrPathViolation) {
+	if _, err := drv.FSEdit(ctx, sandboxdriver.FSEditReq{SandboxID: sbID, Path: "escape-link", Edits: []sandboxdriver.FSEditOp{{OldText: "a", NewText: "b"}}}); !errors.Is(err, sandboxdriver.ErrPathViolation) {
 		t.Fatalf("escaping symlink fs.edit: want ErrPathViolation, got %v", err)
 	}
 	_ = os.Remove(filepath.Join(dp.HostPath("/workspace"), "escape-link"))
@@ -709,7 +702,7 @@ func TestFullLifecycleExecFSUploadDownloadPTYAndTeardown(t *testing.T) {
 	upPayload := []byte("uploaded-bytes-42\n")
 	upSum := sha256.Sum256(upPayload)
 	upHex := hex.EncodeToString(upSum[:])
-	if _, err := drv.FSUpload(ctx, FSUploadReq{
+	if _, err := drv.FSUpload(ctx, sandboxdriver.FSUploadReq{
 		SandboxID: sbID,
 		DestPath:  "uploads/f.txt",
 		DataB64:   base64.StdEncoding.EncodeToString(upPayload),
@@ -717,7 +710,7 @@ func TestFullLifecycleExecFSUploadDownloadPTYAndTeardown(t *testing.T) {
 	}); err == nil {
 		t.Fatal("fs.upload accepted mismatched sha256")
 	}
-	uResp, err := drv.FSUpload(ctx, FSUploadReq{
+	uResp, err := drv.FSUpload(ctx, sandboxdriver.FSUploadReq{
 		SandboxID: sbID,
 		DestPath:  "uploads/f.txt",
 		DataB64:   base64.StdEncoding.EncodeToString(upPayload),
@@ -729,7 +722,7 @@ func TestFullLifecycleExecFSUploadDownloadPTYAndTeardown(t *testing.T) {
 	}
 
 	// 5. fs.download with symlinks, empty file SHA-256, ignore_dirs, and include_git_internals=true.
-	_, err = drv.ExecRun(ctx, ExecRunReq{
+	_, err = drv.ExecRun(ctx, sandboxdriver.ExecRunReq{
 		SandboxID: sbID,
 		Argv: []string{"/bin/sh", "-c",
 			`mkdir -p .git/hooks .git/objects/info ignored_dir && ` +
@@ -744,7 +737,7 @@ func TestFullLifecycleExecFSUploadDownloadPTYAndTeardown(t *testing.T) {
 		t.Fatalf("setup git internals: %v", err)
 	}
 
-	dlResp, err := drv.FSDownload(ctx, FSDownloadReq{
+	dlResp, err := drv.FSDownload(ctx, sandboxdriver.FSDownloadReq{
 		SandboxID:           sbID,
 		IncludeGitInternals: true,
 		IgnoreDirs:          []string{"ignored_dir"},
@@ -752,7 +745,7 @@ func TestFullLifecycleExecFSUploadDownloadPTYAndTeardown(t *testing.T) {
 	if err != nil {
 		t.Fatalf("fs.download: %v", err)
 	}
-	byPath := make(map[string]DownloadEntry, len(dlResp.Entries))
+	byPath := make(map[string]sandboxdriver.DownloadEntry, len(dlResp.Entries))
 	for _, e := range dlResp.Entries {
 		byPath[e.Path] = e
 	}
@@ -774,7 +767,7 @@ func TestFullLifecycleExecFSUploadDownloadPTYAndTeardown(t *testing.T) {
 
 	// 6. PTY open / resize / write / output / exit / idempotent close.
 	notif := newRecordNotifier()
-	ptyResp, err := drv.PTYOpen(ctx, PTYOpenReq{
+	ptyResp, err := drv.PTYOpen(ctx, sandboxdriver.PTYOpenReq{
 		SandboxID: sbID,
 		Argv:      []string{"/bin/sh"},
 		Cols:      80,
@@ -786,13 +779,13 @@ func TestFullLifecycleExecFSUploadDownloadPTYAndTeardown(t *testing.T) {
 	if ptyResp.StreamID != "" {
 		t.Fatalf("pty.open must omit stream_id when stream_resume=false, got %q", ptyResp.StreamID)
 	}
-	if _, err := drv.PTYResize(ctx, PTYResizeReq{SandboxID: sbID, PTYID: ptyResp.PTYID, Cols: 120, Rows: 40}); err != nil {
+	if _, err := drv.PTYResize(ctx, sandboxdriver.PTYResizeReq{SandboxID: sbID, PTYID: ptyResp.PTYID, Cols: 120, Rows: 40}); err != nil {
 		t.Fatalf("pty.resize: %v", err)
 	}
 	if dp.LastCols() != 120 || dp.LastRows() != 40 {
 		t.Fatalf("resize not forwarded: cols=%d rows=%d", dp.LastCols(), dp.LastRows())
 	}
-	if _, err := drv.PTYWrite(ctx, PTYWriteReq{
+	if _, err := drv.PTYWrite(ctx, sandboxdriver.PTYWriteReq{
 		SandboxID: sbID,
 		PTYID:     ptyResp.PTYID,
 		DataB64:   base64.StdEncoding.EncodeToString([]byte("echo MOCK_PTY_OK\nexit 0\n")),
@@ -810,24 +803,24 @@ func TestFullLifecycleExecFSUploadDownloadPTYAndTeardown(t *testing.T) {
 	if !strings.Contains(notif.Output(), "MOCK_PTY_OK") {
 		t.Fatalf("pty.output missing sentinel: %q", notif.Output())
 	}
-	if _, err := drv.PTYClose(ctx, PTYCloseReq{SandboxID: sbID, PTYID: ptyResp.PTYID}); err != nil {
+	if _, err := drv.PTYClose(ctx, sandboxdriver.PTYCloseReq{SandboxID: sbID, PTYID: ptyResp.PTYID}); err != nil {
 		t.Fatalf("idempotent pty.close after exit failed: %v", err)
 	}
 
 	// 7. Keepalive.
-	ka, err := drv.Keepalive(ctx, KeepaliveReq{Seq: 7, SentAt: time.Now().UTC()})
+	ka, err := drv.Keepalive(ctx, sandboxdriver.KeepaliveReq{Seq: 7, SentAt: time.Now().UTC()})
 	if err != nil || ka.Seq != 7 || ka.ReceivedAt.IsZero() {
 		t.Fatalf("keepalive: resp=%+v err=%v", ka, err)
 	}
 
 	// 8. Idempotent destroy & post-destroy -> ErrNotFound.
-	if _, err := drv.DestroySandbox(ctx, DestroySandboxReq{SandboxID: sbID}); err != nil {
+	if _, err := drv.DestroySandbox(ctx, sandboxdriver.DestroySandboxReq{SandboxID: sbID}); err != nil {
 		t.Fatalf("first destroy: %v", err)
 	}
-	if _, err := drv.DestroySandbox(ctx, DestroySandboxReq{SandboxID: sbID}); err != nil {
+	if _, err := drv.DestroySandbox(ctx, sandboxdriver.DestroySandboxReq{SandboxID: sbID}); err != nil {
 		t.Fatalf("second idempotent destroy: %v", err)
 	}
-	if _, err := drv.StatusSandbox(ctx, StatusSandboxReq{SandboxID: sbID}); !errors.Is(err, ErrNotFound) {
+	if _, err := drv.SandboxStatus(ctx, sandboxdriver.StatusSandboxReq{SandboxID: sbID}); !errors.Is(err, sandboxdriver.ErrNotFound) {
 		t.Fatalf("post-destroy status: want ErrNotFound, got %v", err)
 	}
 	if cp.ActiveCount() != 0 {
@@ -843,19 +836,19 @@ func TestServerEOFAndCloseTearsDownActiveSandboxes(t *testing.T) {
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
 
-	srv := NewServer(drv, inR, outW, 1024*1024)
+	srv := sandboxdriver.NewServer(drv, sandboxdriver.WithMaxMessageBytes(1024*1024))
 	srvDone := make(chan error, 1)
 	go func() {
-		srvDone <- srv.Serve(context.Background())
+		srvDone <- srv.Serve(context.Background(), inR, outW)
 		_ = outW.Close()
 	}()
 
 	reader := bufio.NewReader(outR)
-	sendAndRecv := func(id int, method string, params any) Envelope {
+	sendAndRecv := func(id int, method string, params any) sandboxdriver.WireMessage {
 		t.Helper()
 		rawP, _ := json.Marshal(params)
 		rawID, _ := json.Marshal(id)
-		line, _ := json.Marshal(Envelope{JSONRPC: "2.0", ID: rawID, Method: method, Params: rawP})
+		line, _ := json.Marshal(sandboxdriver.WireMessage{JSONRPC: "2.0", ID: rawID, Method: method, Params: rawP})
 		if _, err := inW.Write(append(line, '\n')); err != nil {
 			t.Fatalf("write req: %v", err)
 		}
@@ -863,18 +856,18 @@ func TestServerEOFAndCloseTearsDownActiveSandboxes(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read resp: %v", err)
 		}
-		var env Envelope
+		var env sandboxdriver.WireMessage
 		if err := json.Unmarshal(respLine, &env); err != nil {
 			t.Fatalf("unmarshal resp: %v", err)
 		}
 		return env
 	}
 
-	hsEnv := sendAndRecv(1, MethodDriverHandshake, HandshakeReq{ProtocolVersion: ProtocolVersion})
+	hsEnv := sendAndRecv(1, sandboxdriver.MethodDriverHandshake, sandboxdriver.HandshakeReq{ProtocolVersion: sandboxdriver.ProtocolVersion})
 	if hsEnv.Error != nil {
 		t.Fatalf("handshake error: %+v", hsEnv.Error)
 	}
-	crEnv := sendAndRecv(2, MethodSandboxCreate, CreateSandboxReq{MinIsolation: "I3"})
+	crEnv := sendAndRecv(2, sandboxdriver.MethodSandboxCreate, sandboxdriver.CreateSandboxReq{MinIsolation: "I3"})
 	if crEnv.Error != nil {
 		t.Fatalf("create error: %+v", crEnv.Error)
 	}
@@ -901,11 +894,11 @@ func TestDownloadAsGitBundle(t *testing.T) {
 	cp := testfake.NewFakeCP(t, dp.URL())
 	drv := newTestDriver(t, cp, nil)
 
-	created, err := drv.CreateSandbox(ctx, CreateSandboxReq{MinIsolation: "I3"})
+	created, err := drv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I3"}, nil)
 	if err != nil {
 		t.Fatalf("CreateSandbox: %v", err)
 	}
-	_, err = drv.ExecRun(ctx, ExecRunReq{
+	_, err = drv.ExecRun(ctx, sandboxdriver.ExecRunReq{
 		SandboxID: created.SandboxID,
 		Argv: []string{"/bin/sh", "-c",
 			`git init -q && git config user.email test@example.com && git config user.name test && ` +
@@ -917,15 +910,15 @@ func TestDownloadAsGitBundle(t *testing.T) {
 	}
 
 	// Flag-injection base_ref MUST be rejected.
-	if _, err := drv.FSDownload(ctx, FSDownloadReq{
+	if _, err := drv.FSDownload(ctx, sandboxdriver.FSDownloadReq{
 		SandboxID:   created.SandboxID,
 		AsGitBundle: true,
 		BaseRef:     "--upload-pack=pwn",
-	}); !errors.Is(err, ErrInvalidParams) {
+	}); !errors.Is(err, sandboxdriver.ErrInvalidParams) {
 		t.Fatalf("bad base_ref: want ErrInvalidParams, got %v", err)
 	}
 
-	dl, err := drv.FSDownload(ctx, FSDownloadReq{
+	dl, err := drv.FSDownload(ctx, sandboxdriver.FSDownloadReq{
 		SandboxID:   created.SandboxID,
 		AsGitBundle: true,
 		BaseRef:     "HEAD",
@@ -956,23 +949,23 @@ func TestFSEditEdgeCasesAndDownloadLimits(t *testing.T) {
 	cp := testfake.NewFakeCP(t, dp.URL())
 	drv := newTestDriver(t, cp, nil)
 
-	created, err := drv.CreateSandbox(ctx, CreateSandboxReq{MinIsolation: "I3"})
+	created, err := drv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I3"}, nil)
 	if err != nil {
 		t.Fatalf("CreateSandbox: %v", err)
 	}
 	sbID := created.SandboxID
 
 	// fs.write with create_dirs=false fails when parent dir is missing.
-	if _, err := drv.FSWrite(ctx, FSWriteReq{
+	if _, err := drv.FSWrite(ctx, sandboxdriver.FSWriteReq{
 		SandboxID:  sbID,
 		Path:       "missing_parent/file.txt",
 		DataB64:    base64.StdEncoding.EncodeToString([]byte("hi")),
 		CreateDirs: false,
-	}); !errors.Is(err, ErrNotFound) {
+	}); !errors.Is(err, sandboxdriver.ErrNotFound) {
 		t.Fatalf("fs.write(create_dirs=false): want ErrNotFound, got %v", err)
 	}
 
-	if _, err := drv.FSWrite(ctx, FSWriteReq{
+	if _, err := drv.FSWrite(ctx, sandboxdriver.FSWriteReq{
 		SandboxID:  sbID,
 		Path:       "dup.txt",
 		DataB64:    base64.StdEncoding.EncodeToString([]byte("foo bar foo\n")),
@@ -982,28 +975,28 @@ func TestFSEditEdgeCasesAndDownloadLimits(t *testing.T) {
 	}
 
 	// Ambiguous old_text without replace_all MUST fail.
-	if _, err := drv.FSEdit(ctx, FSEditReq{
+	if _, err := drv.FSEdit(ctx, sandboxdriver.FSEditReq{
 		SandboxID: sbID,
 		Path:      "dup.txt",
-		Edits:     []FSEditOp{{OldText: "foo", NewText: "baz"}},
+		Edits:     []sandboxdriver.FSEditOp{{OldText: "foo", NewText: "baz"}},
 	}); err == nil {
 		t.Fatal("expected ambiguous fs.edit error")
 	}
 
 	// Missing old_text MUST fail.
-	if _, err := drv.FSEdit(ctx, FSEditReq{
+	if _, err := drv.FSEdit(ctx, sandboxdriver.FSEditReq{
 		SandboxID: sbID,
 		Path:      "dup.txt",
-		Edits:     []FSEditOp{{OldText: "nonexistent", NewText: "baz"}},
+		Edits:     []sandboxdriver.FSEditOp{{OldText: "nonexistent", NewText: "baz"}},
 	}); err == nil {
 		t.Fatal("expected missing old_text error")
 	}
 
 	// replace_all=true succeeds and counts all replacements.
-	ed, err := drv.FSEdit(ctx, FSEditReq{
+	ed, err := drv.FSEdit(ctx, sandboxdriver.FSEditReq{
 		SandboxID: sbID,
 		Path:      "dup.txt",
-		Edits:     []FSEditOp{{OldText: "foo", NewText: "baz", ReplaceAll: true}},
+		Edits:     []sandboxdriver.FSEditOp{{OldText: "foo", NewText: "baz", ReplaceAll: true}},
 	})
 	if err != nil || ed.Replacements != 2 {
 		t.Fatalf("replace_all: resp=%+v err=%v", ed, err)
@@ -1011,14 +1004,14 @@ func TestFSEditEdgeCasesAndDownloadLimits(t *testing.T) {
 
 	// fs.download max_bytes truncation.
 	big := bytes.Repeat([]byte("A"), 512)
-	if _, err := drv.FSWrite(ctx, FSWriteReq{
+	if _, err := drv.FSWrite(ctx, sandboxdriver.FSWriteReq{
 		SandboxID: sbID,
 		Path:      "big.bin",
 		DataB64:   base64.StdEncoding.EncodeToString(big),
 	}); err != nil {
 		t.Fatalf("fs.write big.bin: %v", err)
 	}
-	dl, err := drv.FSDownload(ctx, FSDownloadReq{
+	dl, err := drv.FSDownload(ctx, sandboxdriver.FSDownloadReq{
 		SandboxID: sbID,
 		MaxBytes:  100,
 	})
@@ -1035,10 +1028,10 @@ func TestServerErrorsAndConcurrentKeepalive(t *testing.T) {
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
 
-	srv := NewServer(drv, inR, outW, 4096)
+	srv := sandboxdriver.NewServer(drv, sandboxdriver.WithMaxMessageBytes(4096))
 	srvDone := make(chan error, 1)
 	go func() {
-		srvDone <- srv.Serve(context.Background())
+		srvDone <- srv.Serve(context.Background(), inR, outW)
 		_ = outW.Close()
 	}()
 
@@ -1049,13 +1042,13 @@ func TestServerErrorsAndConcurrentKeepalive(t *testing.T) {
 			t.Fatalf("write raw: %v", err)
 		}
 	}
-	readEnv := func() Envelope {
+	readEnv := func() sandboxdriver.WireMessage {
 		t.Helper()
 		line, err := reader.ReadBytes('\n')
 		if err != nil {
 			t.Fatalf("read resp: %v", err)
 		}
-		var env Envelope
+		var env sandboxdriver.WireMessage
 		if err := json.Unmarshal(line, &env); err != nil {
 			t.Fatalf("unmarshal: %v", err)
 		}
@@ -1064,19 +1057,19 @@ func TestServerErrorsAndConcurrentKeepalive(t *testing.T) {
 
 	// Parse error (-32700)
 	writeRaw("{bad json")
-	if env := readEnv(); env.Error == nil || env.Error.Code != CodeParseError {
+	if env := readEnv(); env.Error == nil || env.Error.Code != sandboxdriver.ErrCodeParse {
 		t.Fatalf("parse error: got %+v", env)
 	}
 
 	// Unknown method (-32601)
 	writeRaw(`{"jsonrpc":"2.0","id":10,"method":"no.such.method"}`)
-	if env := readEnv(); env.Error == nil || env.Error.Code != CodeMethodNotFound {
+	if env := readEnv(); env.Error == nil || env.Error.Code != sandboxdriver.ErrCodeMethodNotFound {
 		t.Fatalf("unknown method: got %+v", env)
 	}
 
 	// Unadvertised stream.attach (-32002 ErrNotSupported)
 	writeRaw(`{"jsonrpc":"2.0","id":14,"method":"stream.attach","params":{"sandbox_id":"sb-1","stream_id":"str-1"}}`)
-	if env := readEnv(); env.Error == nil || env.Error.Code != CodeNotSupported {
+	if env := readEnv(); env.Error == nil || env.Error.Code != sandboxdriver.ErrCodeNotSupported {
 		t.Fatalf("stream.attach: want -32002, got %+v", env)
 	}
 
@@ -1086,10 +1079,10 @@ func TestServerErrorsAndConcurrentKeepalive(t *testing.T) {
 	if crEnv.Error != nil {
 		t.Fatalf("create: %+v", crEnv.Error)
 	}
-	var cr CreateSandboxResp
+	var cr sandboxdriver.CreateSandboxResp
 	_ = json.Unmarshal(crEnv.Result, &cr)
 
-	execParams, _ := json.Marshal(ExecRunReq{SandboxID: cr.SandboxID, Argv: []string{"/bin/sh", "-c", "sleep 0.3 && echo DONE"}})
+	execParams, _ := json.Marshal(sandboxdriver.ExecRunReq{SandboxID: cr.SandboxID, Argv: []string{"/bin/sh", "-c", "sleep 0.3 && echo DONE"}})
 	writeRaw(fmt.Sprintf(`{"jsonrpc":"2.0","id":12,"method":"exec.run","params":%s}`, execParams))
 	writeRaw(`{"jsonrpc":"2.0","id":13,"method":"stream.keepalive","params":{"seq":99,"sent_at":"2026-12-09T09:00:00Z"}}`)
 
@@ -1104,7 +1097,7 @@ func TestServerErrorsAndConcurrentKeepalive(t *testing.T) {
 
 	// Oversized frame -> -32006
 	writeRaw(strings.Repeat("x", 5000))
-	if env := readEnv(); env.Error == nil || env.Error.Code != CodeLimitExceeded {
+	if env := readEnv(); env.Error == nil || env.Error.Code != sandboxdriver.ErrCodeLimitExceeded {
 		t.Fatalf("oversized frame: want -32006, got %+v", env)
 	}
 	_ = inW.Close()
@@ -1117,20 +1110,20 @@ func TestDownloadEntriesFailsClosedWithoutPython3AndZeroBudget(t *testing.T) {
 	cp := testfake.NewFakeCP(t, dp.URL())
 	drv := newTestDriver(t, cp, nil)
 
-	created, err := drv.CreateSandbox(ctx, CreateSandboxReq{MinIsolation: "I3"})
+	created, err := drv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I3"}, nil)
 	if err != nil {
 		t.Fatalf("CreateSandbox: %v", err)
 	}
 	sbID := created.SandboxID
 
-	if _, err := drv.FSWrite(ctx, FSWriteReq{
+	if _, err := drv.FSWrite(ctx, sandboxdriver.FSWriteReq{
 		SandboxID: sbID,
 		Path:      "empty.txt",
 		DataB64:   "",
 	}); err != nil {
 		t.Fatalf("FSWrite empty.txt: %v", err)
 	}
-	if _, err := drv.FSWrite(ctx, FSWriteReq{
+	if _, err := drv.FSWrite(ctx, sandboxdriver.FSWriteReq{
 		SandboxID: sbID,
 		Path:      "nonempty.txt",
 		DataB64:   base64.StdEncoding.EncodeToString([]byte("abc")),
@@ -1154,7 +1147,7 @@ func TestDownloadEntriesFailsClosedWithoutPython3AndZeroBudget(t *testing.T) {
 	// Simulate python3 missing (exit 127): FSDownload MUST fail closed and NEVER call FileService.Download!
 	dlBefore := dp.DownloadCalls()
 	dp.FailPython3Exit.Store(true)
-	_, err = drv.FSDownload(ctx, FSDownloadReq{SandboxID: sbID})
+	_, err = drv.FSDownload(ctx, sandboxdriver.FSDownloadReq{SandboxID: sbID})
 	if err == nil || !strings.Contains(err.Error(), "python3") {
 		t.Fatalf("FSDownload without python3: want fail-closed error mentioning python3, got %v", err)
 	}
@@ -1169,13 +1162,13 @@ func TestSymlinkContainmentExit44FailsClosed(t *testing.T) {
 	cp := testfake.NewFakeCP(t, dp.URL())
 	drv := newTestDriver(t, cp, nil)
 
-	created, err := drv.CreateSandbox(ctx, CreateSandboxReq{MinIsolation: "I3"})
+	created, err := drv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I3"}, nil)
 	if err != nil {
 		t.Fatalf("CreateSandbox: %v", err)
 	}
 	sbID := created.SandboxID
 
-	if _, err := drv.FSWrite(ctx, FSWriteReq{
+	if _, err := drv.FSWrite(ctx, sandboxdriver.FSWriteReq{
 		SandboxID: sbID,
 		Path:      "ok.txt",
 		DataB64:   base64.StdEncoding.EncodeToString([]byte("hello")),
@@ -1185,14 +1178,14 @@ func TestSymlinkContainmentExit44FailsClosed(t *testing.T) {
 
 	// Simulate neither python3 nor realpath -m available (exit 44).
 	dp.FailSymlinkExit.Store(true)
-	if _, err := drv.FSRead(ctx, FSReadReq{SandboxID: sbID, Path: "ok.txt"}); !errors.Is(err, ErrPathViolation) {
+	if _, err := drv.FSRead(ctx, sandboxdriver.FSReadReq{SandboxID: sbID, Path: "ok.txt"}); !errors.Is(err, sandboxdriver.ErrPathViolation) {
 		t.Fatalf("FSRead on exit 44: want ErrPathViolation, got %v", err)
 	}
-	if _, err := drv.FSWrite(ctx, FSWriteReq{
+	if _, err := drv.FSWrite(ctx, sandboxdriver.FSWriteReq{
 		SandboxID: sbID,
 		Path:      "blocked.txt",
 		DataB64:   base64.StdEncoding.EncodeToString([]byte("nope")),
-	}); !errors.Is(err, ErrPathViolation) {
+	}); !errors.Is(err, sandboxdriver.ErrPathViolation) {
 		t.Fatalf("FSWrite on exit 44: want ErrPathViolation, got %v", err)
 	}
 	if _, statErr := os.Stat(filepath.Join(dp.HostPath("/workspace"), "blocked.txt")); !os.IsNotExist(statErr) {
@@ -1208,7 +1201,7 @@ func TestDestroySandboxTransientFailurePreservesTrackingAndCloseCleanup(t *testi
 		cp := testfake.NewFakeCP(t, dp.URL())
 		drv := newTestDriver(t, cp, nil)
 
-		created, err := drv.CreateSandbox(ctx, CreateSandboxReq{MinIsolation: "I3"})
+		created, err := drv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I3"}, nil)
 		if err != nil {
 			t.Fatalf("CreateSandbox: %v", err)
 		}
@@ -1216,7 +1209,7 @@ func TestDestroySandboxTransientFailurePreservesTrackingAndCloseCleanup(t *testi
 		cp.SetFailNextDeletes(1, http.StatusInternalServerError)
 
 		// 1st destroy fails with 500 -> MUST keep sandbox tracked.
-		if _, err := drv.DestroySandbox(ctx, DestroySandboxReq{SandboxID: created.SandboxID}); err == nil {
+		if _, err := drv.DestroySandbox(ctx, sandboxdriver.DestroySandboxReq{SandboxID: created.SandboxID}); err == nil {
 			t.Fatal("first DestroySandbox should return error on HTTP 500")
 		}
 		if cp.ActiveCount() != 1 {
@@ -1224,7 +1217,7 @@ func TestDestroySandboxTransientFailurePreservesTrackingAndCloseCleanup(t *testi
 		}
 
 		// 2nd destroy retries CP delete and succeeds.
-		resp, err := drv.DestroySandbox(ctx, DestroySandboxReq{SandboxID: created.SandboxID})
+		resp, err := drv.DestroySandbox(ctx, sandboxdriver.DestroySandboxReq{SandboxID: created.SandboxID})
 		if err != nil || !resp.Destroyed {
 			t.Fatalf("second DestroySandbox: resp=%+v err=%v", resp, err)
 		}
@@ -1235,7 +1228,7 @@ func TestDestroySandboxTransientFailurePreservesTrackingAndCloseCleanup(t *testi
 		attemptsBeforeThird := recordedDeleteCount(cp)
 
 		// 3rd destroy is idempotent without calling CP again.
-		resp, err = drv.DestroySandbox(ctx, DestroySandboxReq{SandboxID: created.SandboxID})
+		resp, err = drv.DestroySandbox(ctx, sandboxdriver.DestroySandboxReq{SandboxID: created.SandboxID})
 		if err != nil || !resp.Destroyed {
 			t.Fatalf("third DestroySandbox: resp=%+v err=%v", resp, err)
 		}
@@ -1249,14 +1242,14 @@ func TestDestroySandboxTransientFailurePreservesTrackingAndCloseCleanup(t *testi
 		cp := testfake.NewFakeCP(t, dp.URL())
 		drv := newTestDriver(t, cp, nil)
 
-		created, err := drv.CreateSandbox(ctx, CreateSandboxReq{MinIsolation: "I3"})
+		created, err := drv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I3"}, nil)
 		if err != nil {
 			t.Fatalf("CreateSandbox: %v", err)
 		}
 
 		cp.SetFailNextDeletes(1, http.StatusInternalServerError)
 
-		if _, err := drv.DestroySandbox(ctx, DestroySandboxReq{SandboxID: created.SandboxID}); err == nil {
+		if _, err := drv.DestroySandbox(ctx, sandboxdriver.DestroySandboxReq{SandboxID: created.SandboxID}); err == nil {
 			t.Fatal("DestroySandbox should fail on transient 500")
 		}
 		if err := drv.Close(); err != nil {
@@ -1277,13 +1270,13 @@ func TestPTYCloseEscalatesSIGTERMToSIGKILL(t *testing.T) {
 		c.PTYCloseGrace = 100 * time.Millisecond
 	})
 
-	created, err := drv.CreateSandbox(ctx, CreateSandboxReq{MinIsolation: "I3"})
+	created, err := drv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I3"}, nil)
 	if err != nil {
 		t.Fatalf("CreateSandbox: %v", err)
 	}
 
 	notif := newRecordNotifier()
-	ptyResp, err := drv.PTYOpen(ctx, PTYOpenReq{
+	ptyResp, err := drv.PTYOpen(ctx, sandboxdriver.PTYOpenReq{
 		SandboxID: created.SandboxID,
 		Argv:      []string{"/bin/sh", "-c", `trap '' TERM; echo READY; while true; do sleep 0.05; done`},
 	}, notif)
@@ -1299,7 +1292,7 @@ func TestPTYCloseEscalatesSIGTERMToSIGKILL(t *testing.T) {
 		time.Sleep(15 * time.Millisecond)
 	}
 
-	if _, err := drv.PTYClose(ctx, PTYCloseReq{
+	if _, err := drv.PTYClose(ctx, sandboxdriver.PTYCloseReq{
 		SandboxID: created.SandboxID,
 		PTYID:     ptyResp.PTYID,
 	}); err != nil {
@@ -1328,12 +1321,12 @@ func TestPTYCloseEscalatesSIGTERMToSIGKILL(t *testing.T) {
 }
 
 func TestBuildARPComputeBoundsAndCanonicalFields(t *testing.T) {
-	def, err := buildARPCompute(ResourceLimits{}, scalesandbox.SandboxTypeContainer)
+	def, err := buildARPCompute(sandboxdriver.ResourceLimits{}, scalesandbox.SandboxTypeContainer)
 	if err != nil || derefString(def.CPU) != "1000m" || derefString(def.Memory) != "2Gi" || def.StorageGB != nil {
 		t.Fatalf("default compute = %+v err=%v, want cpu=1000m memory=2Gi storage_gb=nil", def, err)
 	}
 
-	low, err := buildARPCompute(ResourceLimits{
+	low, err := buildARPCompute(sandboxdriver.ResourceLimits{
 		MaxCPUPercent:  10,
 		MaxMemoryBytes: 256 << 20,
 	}, scalesandbox.SandboxTypeContainer)
@@ -1341,25 +1334,25 @@ func TestBuildARPComputeBoundsAndCanonicalFields(t *testing.T) {
 		t.Fatalf("low limits compute = %+v err=%v, want cpu=100m memory=256Mi", low, err)
 	}
 
-	exact, err := buildARPCompute(ResourceLimits{
+	exact, err := buildARPCompute(sandboxdriver.ResourceLimits{
 		MaxMemoryBytes: 300_000_000,
 	}, scalesandbox.SandboxTypeContainer)
 	if err != nil || derefString(exact.Memory) != "300000000" {
 		t.Fatalf("exact bytes compute = %+v err=%v, want memory=300000000", exact, err)
 	}
 
-	floored, err := buildARPCompute(ResourceLimits{
+	floored, err := buildARPCompute(sandboxdriver.ResourceLimits{
 		MaxWorkspaceBytes: (3 << 30) + (512 << 20),
 	}, scalesandbox.SandboxTypeContainer)
 	if err != nil || floored.StorageGB == nil || *floored.StorageGB != 3 {
 		t.Fatalf("floored storage = %+v err=%v, want storage_gb=3", floored, err)
 	}
 
-	if _, err := buildARPCompute(ResourceLimits{MaxWorkspaceBytes: 512 << 20}, scalesandbox.SandboxTypeContainer); !errors.Is(err, ErrNotSupported) {
+	if _, err := buildARPCompute(sandboxdriver.ResourceLimits{MaxWorkspaceBytes: 512 << 20}, scalesandbox.SandboxTypeContainer); !errors.Is(err, sandboxdriver.ErrNotSupported) {
 		t.Fatalf("sub-GiB workspace bound: want ErrNotSupported, got %v", err)
 	}
 
-	for _, lim := range []ResourceLimits{
+	for _, lim := range []sandboxdriver.ResourceLimits{
 		{MaxCPUPercent: -1},
 		{MaxMemoryBytes: -1024},
 		{MaxWorkspaceBytes: -1},
@@ -1367,33 +1360,33 @@ func TestBuildARPComputeBoundsAndCanonicalFields(t *testing.T) {
 		{MaxFileSizeBytes: -1},
 		{TmpfsSizeBytes: -1},
 	} {
-		if _, err := buildARPCompute(lim, scalesandbox.SandboxTypeContainer); !errors.Is(err, ErrInvalidParams) {
+		if _, err := buildARPCompute(lim, scalesandbox.SandboxTypeContainer); !errors.Is(err, sandboxdriver.ErrInvalidParams) {
 			t.Fatalf("negative limit %+v: want ErrInvalidParams, got %v", lim, err)
 		}
 	}
 
 	unsupportedLimits := []struct {
 		name string
-		lim  ResourceLimits
+		lim  sandboxdriver.ResourceLimits
 	}{
-		{name: "sub_gib_workspace", lim: ResourceLimits{MaxWorkspaceBytes: 512 << 20}},
-		{name: "max_pids", lim: ResourceLimits{MaxPIDs: 64}},
-		{name: "max_file_size_bytes", lim: ResourceLimits{MaxFileSizeBytes: 1 << 20}},
-		{name: "tmpfs_size_bytes", lim: ResourceLimits{TmpfsSizeBytes: 1 << 20}},
+		{name: "sub_gib_workspace", lim: sandboxdriver.ResourceLimits{MaxWorkspaceBytes: 512 << 20}},
+		{name: "max_pids", lim: sandboxdriver.ResourceLimits{MaxPIDs: 64}},
+		{name: "max_file_size_bytes", lim: sandboxdriver.ResourceLimits{MaxFileSizeBytes: 1 << 20}},
+		{name: "tmpfs_size_bytes", lim: sandboxdriver.ResourceLimits{TmpfsSizeBytes: 1 << 20}},
 	}
 	for _, tc := range unsupportedLimits {
 		t.Run("unsupported_"+tc.name, func(t *testing.T) {
-			if _, err := buildARPCompute(tc.lim, scalesandbox.SandboxTypeContainer); !errors.Is(err, ErrNotSupported) || ToRPCError(err).Code != CodeNotSupported {
+			if _, err := buildARPCompute(tc.lim, scalesandbox.SandboxTypeContainer); !errors.Is(err, sandboxdriver.ErrNotSupported) || sandboxdriver.ErrorToRPC(err).Code != sandboxdriver.ErrCodeNotSupported {
 				t.Fatalf("buildARPCompute(%s): want ErrNotSupported (-32002), got %v", tc.name, err)
 			}
 
 			dp := testfake.NewFakeSandboxd(t)
 			cp := testfake.NewFakeCP(t, dp.URL())
 			drv := newTestDriver(t, cp, nil)
-			if _, err := drv.CreateSandbox(context.Background(), CreateSandboxReq{
+			if _, err := drv.CreateSandbox(context.Background(), sandboxdriver.CreateSandboxReq{
 				MinIsolation: "I3",
 				Limits:       tc.lim,
-			}); !errors.Is(err, ErrNotSupported) || ToRPCError(err).Code != CodeNotSupported {
+			}, nil); !errors.Is(err, sandboxdriver.ErrNotSupported) || sandboxdriver.ErrorToRPC(err).Code != sandboxdriver.ErrCodeNotSupported {
 				t.Fatalf("CreateSandbox(%s): want ErrNotSupported (-32002), got %v", tc.name, err)
 			}
 			if len(cp.Requests()) != 0 {
@@ -1414,10 +1407,10 @@ func TestDestroySandboxOverlappingWithReplacementCreate(t *testing.T) {
 		const reusedID = "sb-reused-overlap"
 
 		// 1. Create initial sandbox sb1.
-		sb1, err := drv.CreateSandbox(ctx, CreateSandboxReq{
+		sb1, err := drv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{
 			SandboxID:    reusedID,
 			MinIsolation: "I3",
-		})
+		}, nil)
 		if err != nil {
 			t.Fatalf("create sb1: %v", err)
 		}
@@ -1437,22 +1430,22 @@ func TestDestroySandboxOverlappingWithReplacementCreate(t *testing.T) {
 		// 2. Start first DestroySandbox (blocks inside CP DELETE for sb1).
 		firstDone := make(chan error, 1)
 		go func() {
-			_, derr := drv.DestroySandbox(ctx, DestroySandboxReq{SandboxID: reusedID})
+			_, derr := drv.DestroySandbox(ctx, sandboxdriver.DestroySandboxReq{SandboxID: reusedID})
 			firstDone <- derr
 		}()
 		<-startedCh
 
 		// 3. Overlapping second DestroySandbox completes deleting sb1 and removes sb1 from d.sandboxes.
-		if _, err := drv.DestroySandbox(ctx, DestroySandboxReq{SandboxID: reusedID}); err != nil {
+		if _, err := drv.DestroySandbox(ctx, sandboxdriver.DestroySandboxReq{SandboxID: reusedID}); err != nil {
 			close(releaseCh)
 			t.Fatalf("second DestroySandbox(sb1): %v", err)
 		}
 
 		// 4. Replacement CreateSandbox reuses the same sandbox_id -> sb2 (distinct remoteRef).
-		sb2, err := drv.CreateSandbox(ctx, CreateSandboxReq{
+		sb2, err := drv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{
 			SandboxID:    reusedID,
 			MinIsolation: "I3",
-		})
+		}, nil)
 		if err != nil {
 			close(releaseCh)
 			t.Fatalf("replacement CreateSandbox(sb2): %v", err)
@@ -1469,8 +1462,8 @@ func TestDestroySandboxOverlappingWithReplacementCreate(t *testing.T) {
 		}
 
 		// 6. Verify replacement sb2 is still tracked and healthy.
-		st, err := drv.StatusSandbox(ctx, StatusSandboxReq{SandboxID: reusedID})
-		if err != nil || st.State != StateRunning {
+		st, err := drv.SandboxStatus(ctx, sandboxdriver.StatusSandboxReq{SandboxID: reusedID})
+		if err != nil || st.State != sandboxdriver.StateRunning {
 			t.Fatalf("replacement sb2 was forgotten by stale DestroySandbox! status=%+v err=%v", st, err)
 		}
 		if cp.ActiveCount() != 1 {
@@ -1483,7 +1476,7 @@ func TestDestroySandboxOverlappingWithReplacementCreate(t *testing.T) {
 				t.Fatalf("Close() failed: %v", err)
 			}
 		} else {
-			if _, err := drv.DestroySandbox(ctx, DestroySandboxReq{SandboxID: reusedID}); err != nil {
+			if _, err := drv.DestroySandbox(ctx, sandboxdriver.DestroySandboxReq{SandboxID: reusedID}); err != nil {
 				t.Fatalf("DestroySandbox(sb2): %v", err)
 			}
 		}
@@ -1513,7 +1506,7 @@ func TestStatusSandboxControlPlaneAttestationAndFailClosed(t *testing.T) {
 			}
 		})
 
-		created, err := drv.CreateSandbox(ctx, CreateSandboxReq{MinIsolation: "I3"})
+		created, err := drv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I3"}, nil)
 		if err != nil {
 			t.Fatalf("CreateSandbox: %v", err)
 		}
@@ -1523,15 +1516,15 @@ func TestStatusSandboxControlPlaneAttestationAndFailClosed(t *testing.T) {
 		now = t2
 		clockMu.Unlock()
 
-		st, err := drv.StatusSandbox(ctx, StatusSandboxReq{SandboxID: created.SandboxID})
+		st, err := drv.SandboxStatus(ctx, sandboxdriver.StatusSandboxReq{SandboxID: created.SandboxID})
 		if err != nil {
 			t.Fatalf("StatusSandbox(running): %v", err)
 		}
-		if st.State != StateRunning || !st.ObservedAt.Equal(t2) {
+		if st.State != sandboxdriver.StateRunning || !st.ObservedAt.Equal(t2) {
 			t.Fatalf("unexpected running status: %+v", st)
 		}
 		if st.Attestation == nil ||
-			st.Attestation.Source != AttestationSourceControlPlane ||
+			st.Attestation.Source != sandboxdriver.AttestationSourceControlPlane ||
 			st.Attestation.Tier != "I3" ||
 			st.Attestation.Runtime != "gvisor" ||
 			st.Attestation.WorkloadRef != created.RemoteRef ||
@@ -1541,8 +1534,8 @@ func TestStatusSandboxControlPlaneAttestationAndFailClosed(t *testing.T) {
 
 		// Terminal state with valid CP sandbox_type/profile still attaches attestation.
 		cp.MutateSandbox(created.RemoteRef, func(sb *testfake.SandboxRecord) { sb.Status = "completed" })
-		st, err = drv.StatusSandbox(ctx, StatusSandboxReq{SandboxID: created.SandboxID})
-		if err != nil || st.State != StateStopped || st.Attestation == nil || st.Attestation.Source != AttestationSourceControlPlane {
+		st, err = drv.SandboxStatus(ctx, sandboxdriver.StatusSandboxReq{SandboxID: created.SandboxID})
+		if err != nil || st.State != sandboxdriver.StateStopped || st.Attestation == nil || st.Attestation.Source != sandboxdriver.AttestationSourceControlPlane {
 			t.Fatalf("expected StateStopped with valid attestation, got %+v err=%v", st, err)
 		}
 
@@ -1551,11 +1544,11 @@ func TestStatusSandboxControlPlaneAttestationAndFailClosed(t *testing.T) {
 			sb.Status = "running"
 			sb.SecurityProfile = "trusted"
 		})
-		st, err = drv.StatusSandbox(ctx, StatusSandboxReq{SandboxID: created.SandboxID})
+		st, err = drv.SandboxStatus(ctx, sandboxdriver.StatusSandboxReq{SandboxID: created.SandboxID})
 		if err != nil {
 			t.Fatalf("StatusSandbox(downgraded): unexpected RPC error: %v", err)
 		}
-		if st.State != StateUnknown {
+		if st.State != sandboxdriver.StateUnknown {
 			t.Fatalf("StatusSandbox MUST fail closed to StateUnknown on security_profile downgrade, got %q", st.State)
 		}
 		if st.Attestation != nil {
@@ -1576,17 +1569,17 @@ func TestStatusSandboxControlPlaneAttestationAndFailClosed(t *testing.T) {
 			c.Now = func() time.Time { return fixedNow }
 		})
 
-		created, err := drv.CreateSandbox(ctx, CreateSandboxReq{MinIsolation: "I4"})
+		created, err := drv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I4"}, nil)
 		if err != nil {
 			t.Fatalf("CreateSandbox(vm): %v", err)
 		}
 
-		st, err := drv.StatusSandbox(ctx, StatusSandboxReq{SandboxID: created.SandboxID})
-		if err != nil || st.State != StateRunning {
+		st, err := drv.SandboxStatus(ctx, sandboxdriver.StatusSandboxReq{SandboxID: created.SandboxID})
+		if err != nil || st.State != sandboxdriver.StateRunning {
 			t.Fatalf("VM StatusSandbox(running): resp=%+v err=%v", st, err)
 		}
 		if st.Attestation == nil ||
-			st.Attestation.Source != AttestationSourceControlPlane ||
+			st.Attestation.Source != sandboxdriver.AttestationSourceControlPlane ||
 			st.Attestation.Tier != "I4" ||
 			st.Attestation.Runtime != "kvm" ||
 			st.Attestation.WorkloadRef != created.RemoteRef ||
@@ -1599,11 +1592,11 @@ func TestStatusSandboxControlPlaneAttestationAndFailClosed(t *testing.T) {
 			sb.SandboxType = "container"
 			sb.SecurityProfile = "untrusted"
 		})
-		st, err = drv.StatusSandbox(ctx, StatusSandboxReq{SandboxID: created.SandboxID})
+		st, err = drv.SandboxStatus(ctx, sandboxdriver.StatusSandboxReq{SandboxID: created.SandboxID})
 		if err != nil {
 			t.Fatalf("VM StatusSandbox(downgraded): unexpected RPC error: %v", err)
 		}
-		if st.State != StateUnknown || st.Attestation != nil {
+		if st.State != sandboxdriver.StateUnknown || st.Attestation != nil {
 			t.Fatalf("VM StatusSandbox MUST fail closed to StateUnknown on sandbox_type downgrade, got %+v", st)
 		}
 
@@ -1612,11 +1605,11 @@ func TestStatusSandboxControlPlaneAttestationAndFailClosed(t *testing.T) {
 			sb.SandboxType = "vm"
 			sb.GuestService = ""
 		})
-		st, err = drv.StatusSandbox(ctx, StatusSandboxReq{SandboxID: created.SandboxID})
+		st, err = drv.SandboxStatus(ctx, sandboxdriver.StatusSandboxReq{SandboxID: created.SandboxID})
 		if err != nil {
 			t.Fatalf("VM StatusSandbox(missing guest_service): unexpected RPC error: %v", err)
 		}
-		if st.State != StateUnknown || st.Attestation != nil {
+		if st.State != sandboxdriver.StateUnknown || st.Attestation != nil {
 			t.Fatalf("VM StatusSandbox MUST fail closed to StateUnknown on missing guest_service, got %+v", st)
 		}
 	})
@@ -1631,7 +1624,7 @@ func TestDestroy403OwnIdempotencyAndForeignErrors(t *testing.T) {
 		var stderr bytes.Buffer
 		drv := newTestDriver(t, cp, func(c *Config) { c.Stderr = &stderr })
 
-		created, err := drv.CreateSandbox(ctx, CreateSandboxReq{MinIsolation: "I3"})
+		created, err := drv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I3"}, nil)
 		if err != nil {
 			t.Fatalf("CreateSandbox: %v", err)
 		}
@@ -1639,18 +1632,18 @@ func TestDestroy403OwnIdempotencyAndForeignErrors(t *testing.T) {
 		cp.DeleteDirect(created.RemoteRef)
 		cp.SetForbidMissingDelete(true)
 
-		resp, err := drv.DestroySandbox(ctx, DestroySandboxReq{SandboxID: created.SandboxID})
+		resp, err := drv.DestroySandbox(ctx, sandboxdriver.DestroySandboxReq{SandboxID: created.SandboxID})
 		if err != nil || !resp.Destroyed || resp.SandboxID != created.SandboxID {
 			t.Fatalf("DestroySandbox on tracked own sandbox with 403: resp=%+v err=%v", resp, err)
 		}
 		assertOwnDestroy403Warning(t, stderr.String(), created.RemoteRef)
 
-		if _, err := drv.StatusSandbox(ctx, StatusSandboxReq{SandboxID: created.SandboxID}); !errors.Is(err, ErrNotFound) {
+		if _, err := drv.SandboxStatus(ctx, sandboxdriver.StatusSandboxReq{SandboxID: created.SandboxID}); !errors.Is(err, sandboxdriver.ErrNotFound) {
 			t.Fatalf("post-403-destroy StatusSandbox: want ErrNotFound, got %v", err)
 		}
 
 		attemptsAfterFirst := recordedDeleteCount(cp)
-		resp, err = drv.DestroySandbox(ctx, DestroySandboxReq{SandboxID: created.SandboxID})
+		resp, err = drv.DestroySandbox(ctx, sandboxdriver.DestroySandboxReq{SandboxID: created.SandboxID})
 		if err != nil || !resp.Destroyed {
 			t.Fatalf("second DestroySandbox: resp=%+v err=%v", resp, err)
 		}
@@ -1664,22 +1657,22 @@ func TestDestroy403OwnIdempotencyAndForeignErrors(t *testing.T) {
 		cp := testfake.NewFakeCP(t, dp.URL())
 		drv := newTestDriver(t, cp, nil)
 
-		created, err := drv.CreateSandbox(ctx, CreateSandboxReq{MinIsolation: "I3"})
+		created, err := drv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I3"}, nil)
 		if err != nil {
 			t.Fatalf("CreateSandbox: %v", err)
 		}
 
 		cp.SetFailNextDeletes(1, http.StatusUnauthorized)
 
-		if _, err := drv.DestroySandbox(ctx, DestroySandboxReq{SandboxID: created.SandboxID}); err == nil {
+		if _, err := drv.DestroySandbox(ctx, sandboxdriver.DestroySandboxReq{SandboxID: created.SandboxID}); err == nil {
 			t.Fatal("expected error on HTTP 401 delete")
 		}
-		st, err := drv.StatusSandbox(ctx, StatusSandboxReq{SandboxID: created.SandboxID})
-		if err != nil || st.State != StateRunning {
+		st, err := drv.SandboxStatus(ctx, sandboxdriver.StatusSandboxReq{SandboxID: created.SandboxID})
+		if err != nil || st.State != sandboxdriver.StateRunning {
 			t.Fatalf("sandbox should remain tracked after 401 delete error: status=%+v err=%v", st, err)
 		}
 
-		if _, err := drv.DestroySandbox(ctx, DestroySandboxReq{SandboxID: created.SandboxID}); err != nil {
+		if _, err := drv.DestroySandbox(ctx, sandboxdriver.DestroySandboxReq{SandboxID: created.SandboxID}); err != nil {
 			t.Fatalf("retry DestroySandbox: %v", err)
 		}
 	})
@@ -1690,29 +1683,29 @@ func TestDestroy403OwnIdempotencyAndForeignErrors(t *testing.T) {
 		var stderr bytes.Buffer
 		drv := newTestDriver(t, cp, func(c *Config) { c.Stderr = &stderr })
 
-		created, err := drv.CreateSandbox(ctx, CreateSandboxReq{
+		created, err := drv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{
 			SandboxID:    "local-sb-alias",
 			MinIsolation: "I3",
-		})
+		}, nil)
 		if err != nil {
 			t.Fatalf("CreateSandbox: %v", err)
 		}
 
 		cp.DeleteDirect(created.RemoteRef)
-		if _, err := drv.StatusSandbox(ctx, StatusSandboxReq{SandboxID: created.SandboxID}); !errors.Is(err, ErrNotFound) {
+		if _, err := drv.SandboxStatus(ctx, sandboxdriver.StatusSandboxReq{SandboxID: created.SandboxID}); !errors.Is(err, sandboxdriver.ErrNotFound) {
 			t.Fatalf("StatusSandbox on missing sandbox: want ErrNotFound, got %v", err)
 		}
 
 		cp.SetForbidMissingDelete(true)
 
-		resp, err := drv.DestroySandbox(ctx, DestroySandboxReq{SandboxID: created.RemoteRef})
+		resp, err := drv.DestroySandbox(ctx, sandboxdriver.DestroySandboxReq{SandboxID: created.RemoteRef})
 		if err != nil || !resp.Destroyed || resp.SandboxID != created.RemoteRef {
 			t.Fatalf("DestroySandbox on previously-owned remoteRef with 403: resp=%+v err=%v", resp, err)
 		}
 		assertOwnDestroy403Warning(t, stderr.String(), created.RemoteRef)
 
 		attemptsAfterFirst := recordedDeleteCount(cp)
-		resp, err = drv.DestroySandbox(ctx, DestroySandboxReq{SandboxID: created.RemoteRef})
+		resp, err = drv.DestroySandbox(ctx, sandboxdriver.DestroySandboxReq{SandboxID: created.RemoteRef})
 		if err != nil || !resp.Destroyed {
 			t.Fatalf("repeat DestroySandbox on previously-owned remoteRef: resp=%+v err=%v", resp, err)
 		}
@@ -1730,7 +1723,7 @@ func TestDestroy403OwnIdempotencyAndForeignErrors(t *testing.T) {
 
 		const foreignID = "arp:foreign-sandbox-999"
 
-		if _, err := drv.DestroySandbox(ctx, DestroySandboxReq{SandboxID: foreignID}); !scalesandbox.IsForbidden(err) {
+		if _, err := drv.DestroySandbox(ctx, sandboxdriver.DestroySandboxReq{SandboxID: foreignID}); !scalesandbox.IsForbidden(err) {
 			t.Fatalf("first DestroySandbox(foreign 403): want IsForbidden, got %v", err)
 		}
 		if stderr.Len() != 0 {
@@ -1738,7 +1731,7 @@ func TestDestroy403OwnIdempotencyAndForeignErrors(t *testing.T) {
 		}
 
 		attemptsBeforeSecond := recordedDeleteCount(cp)
-		if _, err := drv.DestroySandbox(ctx, DestroySandboxReq{SandboxID: foreignID}); !scalesandbox.IsForbidden(err) {
+		if _, err := drv.DestroySandbox(ctx, sandboxdriver.DestroySandboxReq{SandboxID: foreignID}); !scalesandbox.IsForbidden(err) {
 			t.Fatalf("second DestroySandbox(foreign 403): want IsForbidden (not cached destroyed), got %v", err)
 		}
 		if attemptsAfterSecond := recordedDeleteCount(cp); attemptsAfterSecond != attemptsBeforeSecond+1 {
@@ -1751,7 +1744,7 @@ func TestDestroy403OwnIdempotencyAndForeignErrors(t *testing.T) {
 		cp := testfake.NewFakeCP(t, dp.URL())
 		drv := newTestDriver(t, cp, nil)
 
-		resp, err := drv.DestroySandbox(ctx, DestroySandboxReq{SandboxID: "arp:foreign-sandbox-404"})
+		resp, err := drv.DestroySandbox(ctx, sandboxdriver.DestroySandboxReq{SandboxID: "arp:foreign-sandbox-404"})
 		if err != nil || !resp.Destroyed {
 			t.Fatalf("foreign 404 destroy: resp=%+v err=%v", resp, err)
 		}
@@ -1763,7 +1756,7 @@ func TestDestroy403OwnIdempotencyAndForeignErrors(t *testing.T) {
 		var stderr bytes.Buffer
 		drv := newTestDriver(t, cp, func(c *Config) { c.Stderr = &stderr })
 
-		created, err := drv.CreateSandbox(ctx, CreateSandboxReq{MinIsolation: "I3"})
+		created, err := drv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I3"}, nil)
 		if err != nil {
 			t.Fatalf("CreateSandbox: %v", err)
 		}
@@ -1783,7 +1776,7 @@ func TestDestroy403OwnIdempotencyAndForeignErrors(t *testing.T) {
 		var stderr bytes.Buffer
 		drv := newTestDriver(t, cp, func(c *Config) { c.Stderr = &stderr })
 
-		if _, err := drv.CreateSandbox(ctx, CreateSandboxReq{MinIsolation: "I3"}); err != nil {
+		if _, err := drv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I3"}, nil); err != nil {
 			t.Fatalf("CreateSandbox: %v", err)
 		}
 		if err := drv.Close(); err != nil {
@@ -1805,8 +1798,8 @@ func TestDestroy403OwnIdempotencyAndForeignErrors(t *testing.T) {
 		var stderr bytes.Buffer
 		drv := newTestDriver(t, cp, func(c *Config) { c.Stderr = &stderr })
 
-		_, err := drv.CreateSandbox(ctx, CreateSandboxReq{MinIsolation: "I3"})
-		if !errors.Is(err, ErrInsufficientIsolation) {
+		_, err := drv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I3"}, nil)
+		if !errors.Is(err, sandboxdriver.ErrInsufficientIsolation) {
 			t.Fatalf("want ErrInsufficientIsolation, got %v", err)
 		}
 		assertOwnDestroy403Warning(t, stderr.String(), expectedRemote)
@@ -1821,8 +1814,8 @@ func TestDestroy403OwnIdempotencyAndForeignErrors(t *testing.T) {
 		var stderr bytes.Buffer
 		drv := newTestDriver(t, cp, func(c *Config) { c.Stderr = &stderr })
 
-		_, err := drv.CreateSandbox(ctx, CreateSandboxReq{MinIsolation: "I3"})
-		if !errors.Is(err, ErrInsufficientIsolation) {
+		_, err := drv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I3"}, nil)
+		if !errors.Is(err, sandboxdriver.ErrInsufficientIsolation) {
 			t.Fatalf("want ErrInsufficientIsolation, got %v", err)
 		}
 		if stderr.Len() != 0 {
@@ -1837,7 +1830,7 @@ func TestDestroy403OwnIdempotencyAndForeignErrors(t *testing.T) {
 			cp.ForbidCreate = true
 			drv := newTestDriver(t, cp, nil)
 
-			_, err := drv.CreateSandbox(ctx, CreateSandboxReq{MinIsolation: "I3"})
+			_, err := drv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I3"}, nil)
 			if !scalesandbox.IsForbidden(err) {
 				t.Fatalf("CreateSandbox POST 403: want IsForbidden, got %v", err)
 			}
@@ -1849,7 +1842,7 @@ func TestDestroy403OwnIdempotencyAndForeignErrors(t *testing.T) {
 			cp.SetForbidGet("arp:sandbox:ctr-fake-1", true)
 			drv := newTestDriver(t, cp, nil)
 
-			_, err := drv.CreateSandbox(ctx, CreateSandboxReq{MinIsolation: "I3"})
+			_, err := drv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I3"}, nil)
 			if !scalesandbox.IsForbidden(err) {
 				t.Fatalf("WaitReady GET 403: want IsForbidden, got %v", err)
 			}
@@ -1863,24 +1856,24 @@ func TestDestroy403OwnIdempotencyAndForeignErrors(t *testing.T) {
 			cp := testfake.NewFakeCP(t, dp.URL())
 			drv := newTestDriver(t, cp, nil)
 
-			created, err := drv.CreateSandbox(ctx, CreateSandboxReq{MinIsolation: "I3"})
+			created, err := drv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I3"}, nil)
 			if err != nil {
 				t.Fatalf("CreateSandbox: %v", err)
 			}
 
 			cp.SetForbidGet(created.RemoteRef, true)
-			st, err := drv.StatusSandbox(ctx, StatusSandboxReq{SandboxID: created.SandboxID})
+			st, err := drv.SandboxStatus(ctx, sandboxdriver.StatusSandboxReq{SandboxID: created.SandboxID})
 			if err != nil {
 				t.Fatalf("StatusSandbox GET 403 should return StateUnknown (not ErrNotFound): err=%v", err)
 			}
-			if st.State != StateUnknown || !strings.Contains(st.Detail, "403") || st.Attestation != nil {
+			if st.State != sandboxdriver.StateUnknown || !strings.Contains(st.Detail, "403") || st.Attestation != nil {
 				t.Fatalf("StatusSandbox GET 403: want StateUnknown with 403 detail and nil attestation, got %+v", st)
 			}
 
 			// Clearing 403 confirms the sandbox was NOT forgotten.
 			cp.SetForbidGet(created.RemoteRef, false)
-			st, err = drv.StatusSandbox(ctx, StatusSandboxReq{SandboxID: created.SandboxID})
-			if err != nil || st.State != StateRunning {
+			st, err = drv.SandboxStatus(ctx, sandboxdriver.StatusSandboxReq{SandboxID: created.SandboxID})
+			if err != nil || st.State != sandboxdriver.StateRunning {
 				t.Fatalf("sandbox should remain tracked after transient status 403: status=%+v err=%v", st, err)
 			}
 		})
@@ -1899,10 +1892,10 @@ func TestDestroySandbox403ConcurrentWithReplacementCreate(t *testing.T) {
 	const reusedID = "sb-reused-403-cas"
 
 	// 1. Create initial sandbox sb1.
-	sb1, err := drv.CreateSandbox(ctx, CreateSandboxReq{
+	sb1, err := drv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{
 		SandboxID:    reusedID,
 		MinIsolation: "I3",
-	})
+	}, nil)
 	if err != nil {
 		t.Fatalf("create sb1: %v", err)
 	}
@@ -1924,22 +1917,22 @@ func TestDestroySandbox403ConcurrentWithReplacementCreate(t *testing.T) {
 	// 2. Start first DestroySandbox (blocks inside CP DELETE for sb1).
 	firstDone := make(chan error, 1)
 	go func() {
-		_, derr := drv.DestroySandbox(ctx, DestroySandboxReq{SandboxID: reusedID})
+		_, derr := drv.DestroySandbox(ctx, sandboxdriver.DestroySandboxReq{SandboxID: reusedID})
 		firstDone <- derr
 	}()
 	<-startedCh
 
 	// 3. Second DestroySandbox hits CP (403 on own sb1), warns, and untracks sb1.
-	if _, err := drv.DestroySandbox(ctx, DestroySandboxReq{SandboxID: reusedID}); err != nil {
+	if _, err := drv.DestroySandbox(ctx, sandboxdriver.DestroySandboxReq{SandboxID: reusedID}); err != nil {
 		close(releaseCh)
 		t.Fatalf("second DestroySandbox(sb1): %v", err)
 	}
 
 	// 4. Replacement CreateSandbox reuses reusedID -> sb2 (distinct remoteRef).
-	sb2, err := drv.CreateSandbox(ctx, CreateSandboxReq{
+	sb2, err := drv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{
 		SandboxID:    reusedID,
 		MinIsolation: "I3",
-	})
+	}, nil)
 	if err != nil {
 		close(releaseCh)
 		t.Fatalf("replacement CreateSandbox(sb2): %v", err)
@@ -1958,8 +1951,8 @@ func TestDestroySandbox403ConcurrentWithReplacementCreate(t *testing.T) {
 	assertOwnDestroy403Warning(t, stderr.String(), sb1.RemoteRef)
 
 	// 6. Verify replacement sb2 is still tracked and healthy with its own attestation.
-	st, err := drv.StatusSandbox(ctx, StatusSandboxReq{SandboxID: reusedID})
-	if err != nil || st.State != StateRunning || st.Attestation == nil || st.Attestation.WorkloadRef != sb2.RemoteRef {
+	st, err := drv.SandboxStatus(ctx, sandboxdriver.StatusSandboxReq{SandboxID: reusedID})
+	if err != nil || st.State != sandboxdriver.StateRunning || st.Attestation == nil || st.Attestation.WorkloadRef != sb2.RemoteRef {
 		t.Fatalf("replacement sb2 was corrupted by concurrent 403 DestroySandbox! status=%+v err=%v", st, err)
 	}
 	if cp.ActiveCount() != 1 {
@@ -1967,7 +1960,7 @@ func TestDestroySandbox403ConcurrentWithReplacementCreate(t *testing.T) {
 	}
 
 	// 7. Clean teardown of sb2.
-	if _, err := drv.DestroySandbox(ctx, DestroySandboxReq{SandboxID: reusedID}); err != nil {
+	if _, err := drv.DestroySandbox(ctx, sandboxdriver.DestroySandboxReq{SandboxID: reusedID}); err != nil {
 		t.Fatalf("DestroySandbox(sb2): %v", err)
 	}
 	if cp.ActiveCount() != 0 {
@@ -2110,7 +2103,7 @@ func TestPythonWalkScriptDirectEmptyDirAndNoFollow(t *testing.T) {
 		if m.Error != "" {
 			t.Fatalf("full walk error: %+v", m)
 		}
-		byPath := make(map[string]DownloadEntry, len(m.Entries))
+		byPath := make(map[string]sandboxdriver.DownloadEntry, len(m.Entries))
 		for _, e := range m.Entries {
 			byPath[e.Path] = e
 		}
@@ -2178,7 +2171,7 @@ func TestServerBlockedStdoutStillCallsHandlerClose(t *testing.T) {
 	drv := newTestDriver(t, cp, nil)
 
 	// Create an active sandbox that Handler.Close() must reap on shutdown.
-	if _, err := drv.CreateSandbox(context.Background(), CreateSandboxReq{MinIsolation: "I3"}); err != nil {
+	if _, err := drv.CreateSandbox(context.Background(), sandboxdriver.CreateSandboxReq{MinIsolation: "I3"}, nil); err != nil {
 		t.Fatalf("CreateSandbox: %v", err)
 	}
 	if cp.ActiveCount() != 1 {
@@ -2198,12 +2191,15 @@ func TestServerBlockedStdoutStillCallsHandlerClose(t *testing.T) {
 		w:       outW,
 		entered: make(chan struct{}),
 	}
-	srv := NewServer(drv, inR, obs, 4096)
-	srv.shutdownDrainGrace = 50 * time.Millisecond
+	srv := sandboxdriver.NewServer(
+		drv,
+		sandboxdriver.WithMaxMessageBytes(4096),
+		sandboxdriver.WithShutdownDrainGrace(50*time.Millisecond),
+	)
 
 	srvDone := make(chan error, 1)
 	go func() {
-		srvDone <- srv.Serve(context.Background())
+		srvDone <- srv.Serve(context.Background(), inR, obs)
 	}()
 
 	// Send a keepalive whose response will block forever on the un-drained outW pipe.
@@ -2238,7 +2234,7 @@ func TestServerShutdownWaitsForPendingCreateCleanupWithBlockedStdout(t *testing.
 	drv := newTestDriver(t, cp, nil)
 
 	// 1. Create an already-active sandbox (sb1) that Handler.Close() must delete.
-	sb1, err := drv.CreateSandbox(context.Background(), CreateSandboxReq{MinIsolation: "I3"})
+	sb1, err := drv.CreateSandbox(context.Background(), sandboxdriver.CreateSandboxReq{MinIsolation: "I3"}, nil)
 	if err != nil {
 		t.Fatalf("CreateSandbox(sb1): %v", err)
 	}
@@ -2282,12 +2278,15 @@ func TestServerShutdownWaitsForPendingCreateCleanupWithBlockedStdout(t *testing.
 		w:       outW,
 		entered: make(chan struct{}),
 	}
-	srv := NewServer(drv, inR, obs, 4096)
-	srv.shutdownDrainGrace = testDrainGrace
+	srv := sandboxdriver.NewServer(
+		drv,
+		sandboxdriver.WithMaxMessageBytes(4096),
+		sandboxdriver.WithShutdownDrainGrace(testDrainGrace),
+	)
 
 	srvDone := make(chan error, 1)
 	go func() {
-		srvDone <- srv.Serve(context.Background())
+		srvDone <- srv.Serve(context.Background(), inR, obs)
 	}()
 
 	// 3. Wedge stdout on a keepalive response (held under writeWG only).
@@ -2358,7 +2357,7 @@ func TestDefaultWorkDirForContainerAndVM(t *testing.T) {
 		cp := testfake.NewFakeCP(t, dp.URL())
 		drv := newTestDriver(t, cp, nil)
 
-		resp, err := drv.CreateSandbox(ctx, CreateSandboxReq{MinIsolation: "I3"})
+		resp, err := drv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I3"}, nil)
 		if err != nil {
 			t.Fatalf("CreateSandbox(container): %v", err)
 		}
@@ -2376,7 +2375,7 @@ func TestDefaultWorkDirForContainerAndVM(t *testing.T) {
 			c.VMImage = "ubuntu-2204"
 		})
 
-		resp, err := drv.CreateSandbox(ctx, CreateSandboxReq{MinIsolation: "I4"})
+		resp, err := drv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I4"}, nil)
 		if err != nil {
 			t.Fatalf("CreateSandbox(vm): %v", err)
 		}
@@ -2394,7 +2393,7 @@ func TestDefaultWorkDirForContainerAndVM(t *testing.T) {
 			c.VMImage = "ubuntu-2204"
 		})
 
-		ctrResp, err := drv.CreateSandbox(ctx, CreateSandboxReq{MinIsolation: "I3"})
+		ctrResp, err := drv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I3"}, nil)
 		if err != nil {
 			t.Fatalf("CreateSandbox(auto I3): %v", err)
 		}
@@ -2403,7 +2402,7 @@ func TestDefaultWorkDirForContainerAndVM(t *testing.T) {
 		}
 		assertHostDir(t, dp, "/workspace")
 
-		vmResp, err := drv.CreateSandbox(ctx, CreateSandboxReq{MinIsolation: "I4"})
+		vmResp, err := drv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I4"}, nil)
 		if err != nil {
 			t.Fatalf("CreateSandbox(auto I4): %v", err)
 		}
@@ -2423,7 +2422,7 @@ func TestDefaultWorkDirForContainerAndVM(t *testing.T) {
 		})
 
 		// Config.WorkDir overrides both container and VM defaults.
-		ctrResp, err := drv.CreateSandbox(ctx, CreateSandboxReq{MinIsolation: "I3"})
+		ctrResp, err := drv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I3"}, nil)
 		if err != nil {
 			t.Fatalf("CreateSandbox(container cfg override): %v", err)
 		}
@@ -2432,7 +2431,7 @@ func TestDefaultWorkDirForContainerAndVM(t *testing.T) {
 		}
 		assertHostDir(t, dp, "/tmp/custom-cfg-wd")
 
-		vmResp, err := drv.CreateSandbox(ctx, CreateSandboxReq{MinIsolation: "I4"})
+		vmResp, err := drv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I4"}, nil)
 		if err != nil {
 			t.Fatalf("CreateSandbox(vm cfg override): %v", err)
 		}
@@ -2441,7 +2440,7 @@ func TestDefaultWorkDirForContainerAndVM(t *testing.T) {
 		}
 
 		// CreateSandboxReq.WorkDir overrides Config.WorkDir on both runtimes.
-		ctrReqResp, err := drv.CreateSandbox(ctx, CreateSandboxReq{MinIsolation: "I3", WorkDir: "/tmp/custom-req-ctr/"})
+		ctrReqResp, err := drv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I3", WorkDir: "/tmp/custom-req-ctr/"}, nil)
 		if err != nil {
 			t.Fatalf("CreateSandbox(container req override): %v", err)
 		}
@@ -2450,7 +2449,7 @@ func TestDefaultWorkDirForContainerAndVM(t *testing.T) {
 		}
 		assertHostDir(t, dp, "/tmp/custom-req-ctr")
 
-		vmReqResp, err := drv.CreateSandbox(ctx, CreateSandboxReq{MinIsolation: "I4", WorkDir: "/tmp/custom-req-vm/"})
+		vmReqResp, err := drv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I4", WorkDir: "/tmp/custom-req-vm/"}, nil)
 		if err != nil {
 			t.Fatalf("CreateSandbox(vm req override): %v", err)
 		}
@@ -2473,7 +2472,7 @@ func TestDefaultWorkDirForContainerAndVM(t *testing.T) {
 			WorkDir:  "/workspace/../etc",
 			Stderr:   io.Discard,
 		})
-		if !errors.Is(err, ErrPathViolation) {
+		if !errors.Is(err, sandboxdriver.ErrPathViolation) {
 			t.Fatalf("NewARPDriver(invalid WorkDir): want ErrPathViolation, got %v", err)
 		}
 	})

@@ -1,3 +1,6 @@
+// Package tawldriver implements a thin hosted Agent Resource Plane (ARP)
+// sandbox driver implementing github.com/tchoi2/tawl/pkg/sandboxdriver.Handler
+// on top of the scalesandbox Go SDK.
 package tawldriver
 
 import (
@@ -21,6 +24,18 @@ import (
 	"connectrpc.com/connect"
 
 	scalesandbox "github.com/scaleapi/agent-resource-plane/packages/scale-sandbox-sdk-go"
+	"github.com/tchoi2/tawl/pkg/sandboxdriver"
+)
+
+const (
+	// DriverName identifies this driver in driver.handshake responses.
+	DriverName = "arp"
+
+	// DefaultDriverVersion is the semantic version reported by this driver.
+	DefaultDriverVersion = "0.1.0"
+
+	// DefaultKeepaliveIntervalSec is the recommended keepalive cadence advertised in handshake.
+	DefaultKeepaliveIntervalSec = int(sandboxdriver.DefaultKeepaliveInterval / time.Second)
 )
 
 const (
@@ -156,8 +171,9 @@ type trackedSandbox struct {
 	ptys  map[string]*trackedPTY
 }
 
-// ARPDriver implements Handler as a thin tawl.sandbox.driver/v1 protocol
-// translator strictly on top of *scalesandbox.Client and *scalesandbox.DataPlane.
+// ARPDriver implements sandboxdriver.Handler as a thin tawl.sandbox.driver/v1
+// protocol translator strictly on top of *scalesandbox.Client and
+// *scalesandbox.DataPlane.
 type ARPDriver struct {
 	cfg           Config
 	mode          string // "container", "vm", "auto"
@@ -174,7 +190,7 @@ type ARPDriver struct {
 	closeOnce sync.Once
 }
 
-var _ Handler = (*ARPDriver)(nil)
+var _ sandboxdriver.Handler = (*ARPDriver)(nil)
 
 // NewARPDriver validates cfg and builds a ready-to-serve ARPDriver.
 func NewARPDriver(cfg Config) (*ARPDriver, error) {
@@ -294,24 +310,24 @@ func resolveDriverMode(rawType, vmImage string) (mode string, isolation []string
 func (d *ARPDriver) RunID() string { return d.cfg.RunID }
 
 // Handshake negotiates tawl.sandbox.driver/v1 compatibility and advertises capabilities.
-func (d *ARPDriver) Handshake(_ context.Context, req HandshakeReq) (HandshakeResp, error) {
-	if req.ProtocolVersion != ProtocolVersion {
-		return HandshakeResp{}, fmt.Errorf("%w: got %q, want %q", ErrUnsupportedVersion, req.ProtocolVersion, ProtocolVersion)
+func (d *ARPDriver) Handshake(_ context.Context, req sandboxdriver.HandshakeReq) (sandboxdriver.HandshakeResp, error) {
+	if req.ProtocolVersion != sandboxdriver.ProtocolVersion {
+		return sandboxdriver.HandshakeResp{}, fmt.Errorf("%w: got %q, want %q", sandboxdriver.ErrUnsupportedVersion, req.ProtocolVersion, sandboxdriver.ProtocolVersion)
 	}
 	levels := append([]string(nil), d.isolationList...)
-	return HandshakeResp{
-		ProtocolVersion: ProtocolVersion,
+	return sandboxdriver.HandshakeResp{
+		ProtocolVersion: sandboxdriver.ProtocolVersion,
 		Name:            DriverName,
 		DriverVersion:   d.cfg.DriverVersion,
 		IsolationLevels: levels,
-		Capabilities: Capabilities{
+		Capabilities: sandboxdriver.Capabilities{
 			Exec:          true,
 			Upload:        true,
 			Download:      true,
 			PTY:           true,
 			SuspendResume: false,
 			PushState:     false,
-			PathPolicy:    PathPolicyNone,
+			PathPolicy:    sandboxdriver.PathPolicyNone,
 		},
 		KeepaliveIntervalSec: DefaultKeepaliveIntervalSec,
 	}, nil
@@ -321,40 +337,40 @@ func (d *ARPDriver) Handshake(_ context.Context, req HandshakeReq) (HandshakeRes
 // scalesandbox SDK, waits for readiness, verifies egress readback and
 // control-plane isolation attestation fail-closed, initializes work_dir, and
 // reaps immediately on any failure.
-func (d *ARPDriver) CreateSandbox(ctx context.Context, req CreateSandboxReq) (CreateSandboxResp, error) {
+func (d *ARPDriver) CreateSandbox(ctx context.Context, req sandboxdriver.CreateSandboxReq, _ sandboxdriver.Notifier) (sandboxdriver.CreateSandboxResp, error) {
 	// 1. Validate isolation floor and unsupported network capabilities BEFORE any CP call.
 	targetType, expectedTier, err := d.selectTargetRuntime(req.MinIsolation)
 	if err != nil {
-		return CreateSandboxResp{}, err
+		return sandboxdriver.CreateSandboxResp{}, err
 	}
 	if len(req.Network.AllowedDomains) > 0 {
-		return CreateSandboxResp{}, fmt.Errorf("%w: dynamic allowed_domains cannot be enforced by ARP sandbox create without matching pre-authored outbound policies (fail-closed)", ErrNotSupported)
+		return sandboxdriver.CreateSandboxResp{}, fmt.Errorf("%w: dynamic allowed_domains cannot be enforced by ARP sandbox create without matching pre-authored outbound policies (fail-closed)", sandboxdriver.ErrNotSupported)
 	}
 	if req.Network.EgressProfile != "" {
-		return CreateSandboxResp{}, fmt.Errorf("%w: network.egress_profile is not supported (named_egress_profiles capability not advertised)", ErrNotSupported)
+		return sandboxdriver.CreateSandboxResp{}, fmt.Errorf("%w: network.egress_profile is not supported (named_egress_profiles capability not advertised)", sandboxdriver.ErrNotSupported)
 	}
 	if req.Network.DelegateEgressCredentials {
-		return CreateSandboxResp{}, fmt.Errorf("%w: network.delegate_egress_credentials is not supported (egress_credential_injection capability not advertised)", ErrNotSupported)
+		return sandboxdriver.CreateSandboxResp{}, fmt.Errorf("%w: network.delegate_egress_credentials is not supported (egress_credential_injection capability not advertised)", sandboxdriver.ErrNotSupported)
 	}
 	wantNodeGateway := req.Network.BlockDirectEgress || d.cfg.DefaultEgressMode == "node_gateway"
 	if req.Network.BlockDirectEgress && targetType == scalesandbox.SandboxTypeVM {
-		return CreateSandboxResp{}, fmt.Errorf("%w: block_direct_egress cannot be guaranteed fail-closed on ARP VM sandboxes (no node_gateway egress_mode toggle)", ErrNotSupported)
+		return sandboxdriver.CreateSandboxResp{}, fmt.Errorf("%w: block_direct_egress cannot be guaranteed fail-closed on ARP VM sandboxes (no node_gateway egress_mode toggle)", sandboxdriver.ErrNotSupported)
 	}
 
 	// 2. Validate compute limits, work_dir, and caller-supplied env; reserve sandbox_id.
 	compute, err := buildARPCompute(req.Limits, targetType)
 	if err != nil {
-		return CreateSandboxResp{}, err
+		return sandboxdriver.CreateSandboxResp{}, err
 	}
 	workDir := d.defaultWorkDirFor(targetType)
 	if strings.TrimSpace(req.WorkDir) != "" {
 		if workDir, err = ValidateWorkDir(req.WorkDir); err != nil {
-			return CreateSandboxResp{}, err
+			return sandboxdriver.CreateSandboxResp{}, err
 		}
 	}
 	cleanEnv, err := PrepareSandboxEnv(req.Env, d.cfg.RejectSecretEnv)
 	if err != nil {
-		return CreateSandboxResp{}, err
+		return sandboxdriver.CreateSandboxResp{}, err
 	}
 
 	sbID := strings.TrimSpace(req.SandboxID)
@@ -365,7 +381,7 @@ func (d *ARPDriver) CreateSandbox(ctx context.Context, req CreateSandboxReq) (Cr
 	_, exists := d.sandboxes[sbID]
 	d.mu.Unlock()
 	if exists {
-		return CreateSandboxResp{}, fmt.Errorf("%w: sandbox_id %q already exists", ErrInvalidParams, sbID)
+		return sandboxdriver.CreateSandboxResp{}, fmt.Errorf("%w: sandbox_id %q already exists", sandboxdriver.ErrInvalidParams, sbID)
 	}
 
 	// 3. Provision via scalesandbox.Client using the OpenAPI-generated
@@ -420,11 +436,11 @@ func (d *ARPDriver) CreateSandbox(ctx context.Context, req CreateSandboxReq) (Cr
 		created, err = d.client.CreateVMSandbox(ctx, vmReq)
 	}
 	if err != nil {
-		return CreateSandboxResp{}, fmt.Errorf("arp create sandbox: %w", err)
+		return sandboxdriver.CreateSandboxResp{}, fmt.Errorf("arp create sandbox: %w", err)
 	}
 	remoteID := strings.TrimSpace(created.ID)
 	if remoteID == "" {
-		return CreateSandboxResp{}, errors.New("arp create sandbox returned empty id")
+		return sandboxdriver.CreateSandboxResp{}, errors.New("arp create sandbox returned empty id")
 	}
 
 	// 4. Deferred reap via SDK DeleteSandbox (handles own-403 + stderr warning).
@@ -445,37 +461,37 @@ func (d *ARPDriver) CreateSandbox(ctx context.Context, req CreateSandboxReq) (Cr
 		PollInterval: d.cfg.PollInterval,
 	})
 	if err != nil {
-		return CreateSandboxResp{}, err
+		return sandboxdriver.CreateSandboxResp{}, err
 	}
 
 	// 6. Verify container node-gateway readback fail-closed.
 	if targetType == scalesandbox.SandboxTypeContainer && wantNodeGateway {
 		gotEgressMode := derefString(readyResp.EgressMode)
 		if strings.ToLower(strings.TrimSpace(gotEgressMode)) != "node_gateway" {
-			return CreateSandboxResp{}, fmt.Errorf("network egress fail-closed: requested egress_mode=\"node_gateway\", read back %q (sandbox destroyed)", gotEgressMode)
+			return sandboxdriver.CreateSandboxResp{}, fmt.Errorf("network egress fail-closed: requested egress_mode=\"node_gateway\", read back %q (sandbox destroyed)", gotEgressMode)
 		}
 		if req.Network.BlockDirectEgress && readyResp.ExternalAccess != nil && len(*readyResp.ExternalAccess) > 0 {
-			return CreateSandboxResp{}, fmt.Errorf("network egress fail-closed: block_direct_egress requested with no allowed domains, but read back external_access=%v (sandbox destroyed)", *readyResp.ExternalAccess)
+			return sandboxdriver.CreateSandboxResp{}, fmt.Errorf("network egress fail-closed: block_direct_egress requested with no allowed domains, but read back external_access=%v (sandbox destroyed)", *readyResp.ExternalAccess)
 		}
 	}
 
 	// 7. Control-plane isolation attestation (zero guest probes), connect DataPlane,
 	//    initialize workDir, and commit.
 	minTier := expectedTier
-	if reqRank, ok := IsolationRank(req.MinIsolation); ok && reqRank >= scalesandbox.TierI4.Rank() {
+	if reqRank, ok := sandboxdriver.IsolationRank(req.MinIsolation); ok && reqRank >= scalesandbox.TierI4.Rank() {
 		minTier = scalesandbox.TierI4
 	}
 	sdkAtt, err := scalesandbox.AttestFromControlPlane(readyResp, targetType, minTier, d.now())
 	if err != nil {
-		return CreateSandboxResp{}, fmt.Errorf("%w: %v", ErrInsufficientIsolation, err)
+		return sandboxdriver.CreateSandboxResp{}, fmt.Errorf("%w: %v", sandboxdriver.ErrInsufficientIsolation, err)
 	}
 
 	dp, err := d.client.DataPlane(readyResp)
 	if err != nil {
-		return CreateSandboxResp{}, fmt.Errorf("connect sandboxd data plane: %w", err)
+		return sandboxdriver.CreateSandboxResp{}, fmt.Errorf("connect sandboxd data plane: %w", err)
 	}
 	if err := dp.MakeDir(ctx, workDir); err != nil {
-		return CreateSandboxResp{}, fmt.Errorf("create workspace dir %q: %w", workDir, mapConnectError(err))
+		return sandboxdriver.CreateSandboxResp{}, fmt.Errorf("create workspace dir %q: %w", workDir, mapConnectError(err))
 	}
 
 	sb := &trackedSandbox{
@@ -491,17 +507,17 @@ func (d *ARPDriver) CreateSandbox(ctx context.Context, req CreateSandboxReq) (Cr
 	d.mu.Lock()
 	if _, dup := d.sandboxes[sbID]; dup {
 		d.mu.Unlock()
-		return CreateSandboxResp{}, fmt.Errorf("%w: duplicate sandbox_id %q", ErrInvalidParams, sbID)
+		return sandboxdriver.CreateSandboxResp{}, fmt.Errorf("%w: duplicate sandbox_id %q", sandboxdriver.ErrInvalidParams, sbID)
 	}
 	d.sandboxes[sbID] = sb
 	delete(d.destroyed, sbID)
 	d.mu.Unlock()
 	committed = true
 
-	return CreateSandboxResp{
+	return sandboxdriver.CreateSandboxResp{
 		SandboxID:         sbID,
 		RealizedIsolation: string(sdkAtt.Tier),
-		State:             StateRunning,
+		State:             sandboxdriver.StateRunning,
 		RemoteRef:         remoteID,
 		WorkDir:           workDir,
 		Attestation:       wireAttestation(sdkAtt),
@@ -520,19 +536,19 @@ func (d *ARPDriver) defaultWorkDirFor(targetType scalesandbox.SandboxType) strin
 
 func (d *ARPDriver) selectTargetRuntime(minIso string) (scalesandbox.SandboxType, scalesandbox.IsolationTier, error) {
 	reqIso := defaultStr(strings.ToUpper(strings.TrimSpace(minIso)), string(scalesandbox.TierI3))
-	reqRank, ok := IsolationRank(reqIso)
+	reqRank, ok := sandboxdriver.IsolationRank(reqIso)
 	if !ok {
-		return "", "", fmt.Errorf("%w: unrecognized min_isolation %q", ErrInsufficientIsolation, minIso)
+		return "", "", fmt.Errorf("%w: unrecognized min_isolation %q", sandboxdriver.ErrInsufficientIsolation, minIso)
 	}
 	switch d.mode {
 	case "container":
 		if reqRank > scalesandbox.TierI3.Rank() {
-			return "", "", fmt.Errorf("%w: requested %s exceeds container-only driver max I3", ErrInsufficientIsolation, reqIso)
+			return "", "", fmt.Errorf("%w: requested %s exceeds container-only driver max I3", sandboxdriver.ErrInsufficientIsolation, reqIso)
 		}
 		return scalesandbox.SandboxTypeContainer, scalesandbox.TierI3, nil
 	case "vm":
 		if reqRank > scalesandbox.TierI4.Rank() {
-			return "", "", fmt.Errorf("%w: requested %s unsupported", ErrInsufficientIsolation, reqIso)
+			return "", "", fmt.Errorf("%w: requested %s unsupported", sandboxdriver.ErrInsufficientIsolation, reqIso)
 		}
 		return scalesandbox.SandboxTypeVM, scalesandbox.TierI4, nil
 	case "auto":
@@ -541,23 +557,23 @@ func (d *ARPDriver) selectTargetRuntime(minIso string) (scalesandbox.SandboxType
 		}
 		return scalesandbox.SandboxTypeContainer, scalesandbox.TierI3, nil
 	default:
-		return "", "", fmt.Errorf("%w: unconfigured driver mode %q", ErrInsufficientIsolation, d.mode)
+		return "", "", fmt.Errorf("%w: unconfigured driver mode %q", sandboxdriver.ErrInsufficientIsolation, d.mode)
 	}
 }
 
-func buildARPCompute(limits ResourceLimits, targetType scalesandbox.SandboxType) (*scalesandbox.ComputeConfig, error) {
+func buildARPCompute(limits sandboxdriver.ResourceLimits, targetType scalesandbox.SandboxType) (*scalesandbox.ComputeConfig, error) {
 	if limits.MaxCPUPercent < 0 || limits.MaxMemoryBytes < 0 || limits.MaxWorkspaceBytes < 0 ||
 		limits.MaxPIDs < 0 || limits.MaxFileSizeBytes < 0 || limits.TmpfsSizeBytes < 0 {
-		return nil, fmt.Errorf("%w: compute resource limits must be non-negative", ErrInvalidParams)
+		return nil, fmt.Errorf("%w: compute resource limits must be non-negative", sandboxdriver.ErrInvalidParams)
 	}
 	if limits.MaxPIDs > 0 {
-		return nil, fmt.Errorf("%w: limits.max_pids is not supported by ARP sandbox compute API", ErrNotSupported)
+		return nil, fmt.Errorf("%w: limits.max_pids is not supported by ARP sandbox compute API", sandboxdriver.ErrNotSupported)
 	}
 	if limits.MaxFileSizeBytes > 0 {
-		return nil, fmt.Errorf("%w: limits.max_file_size_bytes is not supported by ARP sandbox compute API", ErrNotSupported)
+		return nil, fmt.Errorf("%w: limits.max_file_size_bytes is not supported by ARP sandbox compute API", sandboxdriver.ErrNotSupported)
 	}
 	if limits.TmpfsSizeBytes > 0 {
-		return nil, fmt.Errorf("%w: limits.tmpfs_size_bytes is not supported by ARP sandbox compute API", ErrNotSupported)
+		return nil, fmt.Errorf("%w: limits.tmpfs_size_bytes is not supported by ARP sandbox compute API", sandboxdriver.ErrNotSupported)
 	}
 
 	cpuQty := defaultComputeCPU
@@ -576,7 +592,7 @@ func buildARPCompute(limits ResourceLimits, targetType scalesandbox.SandboxType)
 	}
 	if limits.MaxWorkspaceBytes > 0 {
 		if limits.MaxWorkspaceBytes < bytesPerGiB {
-			return nil, fmt.Errorf("%w: max_workspace_bytes=%d is below ARP minimum 1 GiB storage_gb", ErrNotSupported, limits.MaxWorkspaceBytes)
+			return nil, fmt.Errorf("%w: max_workspace_bytes=%d is below ARP minimum 1 GiB storage_gb", sandboxdriver.ErrNotSupported, limits.MaxWorkspaceBytes)
 		}
 		storage := int(limits.MaxWorkspaceBytes / bytesPerGiB)
 		if targetType == scalesandbox.SandboxTypeContainer && storage > maxContainerStorageGB {
@@ -600,11 +616,11 @@ func formatK8sMemoryQuantity(b int64) string {
 	}
 }
 
-func wireAttestation(a *scalesandbox.Attestation) *Attestation {
+func wireAttestation(a *scalesandbox.Attestation) *sandboxdriver.Attestation {
 	if a == nil {
 		return nil
 	}
-	return &Attestation{
+	return &sandboxdriver.Attestation{
 		Source:      a.Source,
 		Tier:        string(a.Tier),
 		Runtime:     a.Runtime,
@@ -613,23 +629,23 @@ func wireAttestation(a *scalesandbox.Attestation) *Attestation {
 	}
 }
 
-// StatusSandbox queries ARP Control Plane GET /{id}, refreshes control-plane
+// SandboxStatus queries ARP Control Plane GET /{id}, refreshes control-plane
 // isolation attestation via scalesandbox.Reattest, and maps to canonical states.
-func (d *ARPDriver) StatusSandbox(ctx context.Context, req StatusSandboxReq) (StatusSandboxResp, error) {
+func (d *ARPDriver) SandboxStatus(ctx context.Context, req sandboxdriver.StatusSandboxReq) (sandboxdriver.StatusSandboxResp, error) {
 	sb, err := d.lookupSandbox(req.SandboxID)
 	if err != nil {
-		return StatusSandboxResp{}, err
+		return sandboxdriver.StatusSandboxResp{}, err
 	}
 
 	resp, err := d.client.GetSandbox(ctx, sb.remoteRef)
 	if err != nil {
 		if scalesandbox.IsNotFound(err) {
 			d.forgetSandbox(sb.id, sb)
-			return StatusSandboxResp{}, fmt.Errorf("%w: sandbox %q", ErrNotFound, sb.id)
+			return sandboxdriver.StatusSandboxResp{}, fmt.Errorf("%w: sandbox %q", sandboxdriver.ErrNotFound, sb.id)
 		}
-		return StatusSandboxResp{
+		return sandboxdriver.StatusSandboxResp{
 			SandboxID:  sb.id,
-			State:      StateUnknown,
+			State:      sandboxdriver.StateUnknown,
 			Detail:     err.Error(),
 			ObservedAt: d.now().UTC(),
 		}, nil
@@ -638,16 +654,16 @@ func (d *ARPDriver) StatusSandbox(ctx context.Context, req StatusSandboxReq) (St
 	now := d.now().UTC()
 	state := mapARPStatus(resp.Status)
 	nextAtt, attErr := scalesandbox.Reattest(sb.attestation, resp, now)
-	if state == StateRunning && attErr != nil {
-		return StatusSandboxResp{
+	if state == sandboxdriver.StateRunning && attErr != nil {
+		return sandboxdriver.StatusSandboxResp{
 			SandboxID:  sb.id,
-			State:      StateUnknown,
+			State:      sandboxdriver.StateUnknown,
 			Detail:     attErr.Error(),
 			ObservedAt: now,
 		}, nil
 	}
 
-	out := StatusSandboxResp{
+	out := sandboxdriver.StatusSandboxResp{
 		SandboxID:  sb.id,
 		State:      state,
 		Detail:     derefString(resp.StatusMessage),
@@ -669,23 +685,23 @@ func derefString(p *string) string {
 func mapARPStatus(arpStatus scalesandbox.SandboxStatus) string {
 	switch scalesandbox.SandboxStatus(strings.ToLower(strings.TrimSpace(string(arpStatus)))) {
 	case scalesandbox.SandboxStatusRunning:
-		return StateRunning
+		return sandboxdriver.StateRunning
 	case scalesandbox.SandboxStatusCompleted:
-		return StateStopped
+		return sandboxdriver.StateStopped
 	case scalesandbox.SandboxStatusFailed:
-		return StateCrashed
+		return sandboxdriver.StateCrashed
 	default:
-		return StateUnknown
+		return sandboxdriver.StateUnknown
 	}
 }
 
 // DestroySandbox tears down active PTYs and idempotently deletes the remote ARP
 // sandbox via scalesandbox.Client.DeleteSandbox (which enforces own-403
 // idempotency, warnings, and foreign-403 errors).
-func (d *ARPDriver) DestroySandbox(ctx context.Context, req DestroySandboxReq) (DestroySandboxResp, error) {
+func (d *ARPDriver) DestroySandbox(ctx context.Context, req sandboxdriver.DestroySandboxReq) (sandboxdriver.DestroySandboxResp, error) {
 	sbID := strings.TrimSpace(req.SandboxID)
 	if sbID == "" {
-		return DestroySandboxResp{}, fmt.Errorf("%w: sandbox_id is required", ErrInvalidParams)
+		return sandboxdriver.DestroySandboxResp{}, fmt.Errorf("%w: sandbox_id is required", sandboxdriver.ErrInvalidParams)
 	}
 
 	d.mu.Lock()
@@ -696,7 +712,7 @@ func (d *ARPDriver) DestroySandbox(ctx context.Context, req DestroySandboxReq) (
 	if tracked {
 		d.closeAllSandboxPTYs(sb)
 		if _, err := d.client.DeleteSandbox(ctx, sb.remoteRef); err != nil {
-			return DestroySandboxResp{}, fmt.Errorf("delete sandbox %s: %w", sb.remoteRef, err)
+			return sandboxdriver.DestroySandboxResp{}, fmt.Errorf("delete sandbox %s: %w", sb.remoteRef, err)
 		}
 		d.mu.Lock()
 		if d.sandboxes[sbID] == sb {
@@ -704,15 +720,15 @@ func (d *ARPDriver) DestroySandbox(ctx context.Context, req DestroySandboxReq) (
 			d.destroyed[sbID] = true
 		}
 		d.mu.Unlock()
-		return DestroySandboxResp{SandboxID: sbID, Destroyed: true}, nil
+		return sandboxdriver.DestroySandboxResp{SandboxID: sbID, Destroyed: true}, nil
 	}
 	if wasDestroyed {
-		return DestroySandboxResp{SandboxID: sbID, Destroyed: true}, nil
+		return sandboxdriver.DestroySandboxResp{SandboxID: sbID, Destroyed: true}, nil
 	}
 
 	if strings.HasPrefix(sbID, arpIDPrefix) {
 		if _, err := d.client.DeleteSandbox(ctx, sbID); err != nil {
-			return DestroySandboxResp{}, fmt.Errorf("delete sandbox %s: %w", sbID, err)
+			return sandboxdriver.DestroySandboxResp{}, fmt.Errorf("delete sandbox %s: %w", sbID, err)
 		}
 	}
 	d.mu.Lock()
@@ -720,46 +736,46 @@ func (d *ARPDriver) DestroySandbox(ctx context.Context, req DestroySandboxReq) (
 		d.destroyed[sbID] = true
 	}
 	d.mu.Unlock()
-	return DestroySandboxResp{SandboxID: sbID, Destroyed: true}, nil
+	return sandboxdriver.DestroySandboxResp{SandboxID: sbID, Destroyed: true}, nil
 }
 
-// SuspendSandbox is unsupported and returns ErrNotSupported (-32002).
-func (d *ARPDriver) SuspendSandbox(_ context.Context, _ SuspendSandboxReq) (any, error) {
-	return nil, fmt.Errorf("%w: sandbox.suspend is not supported by arp driver", ErrNotSupported)
+// SuspendSandbox is unsupported and returns sandboxdriver.ErrNotSupported (-32002).
+func (d *ARPDriver) SuspendSandbox(_ context.Context, _ sandboxdriver.SuspendSandboxReq) (sandboxdriver.SuspendSandboxResp, error) {
+	return sandboxdriver.SuspendSandboxResp{}, fmt.Errorf("%w: sandbox.suspend is not supported by arp driver", sandboxdriver.ErrNotSupported)
 }
 
-// ResumeSandbox is unsupported and returns ErrNotSupported (-32002).
-func (d *ARPDriver) ResumeSandbox(_ context.Context, _ ResumeSandboxReq) (any, error) {
-	return nil, fmt.Errorf("%w: sandbox.resume is not supported by arp driver", ErrNotSupported)
+// ResumeSandbox is unsupported and returns sandboxdriver.ErrNotSupported (-32002).
+func (d *ARPDriver) ResumeSandbox(_ context.Context, _ sandboxdriver.ResumeSandboxReq) (sandboxdriver.ResumeSandboxResp, error) {
+	return sandboxdriver.ResumeSandboxResp{}, fmt.Errorf("%w: sandbox.resume is not supported by arp driver", sandboxdriver.ErrNotSupported)
 }
 
 // ExecRun runs a non-PTY command inside the sandbox workspace with scrubbed env,
 // bounded O(max_output_bytes) output capture, optional stdin, and timeout.
-func (d *ARPDriver) ExecRun(ctx context.Context, req ExecRunReq) (ExecRunResp, error) {
+func (d *ARPDriver) ExecRun(ctx context.Context, req sandboxdriver.ExecRunReq) (sandboxdriver.ExecRunResp, error) {
 	sb, err := d.lookupSandbox(req.SandboxID)
 	if err != nil {
-		return ExecRunResp{}, err
+		return sandboxdriver.ExecRunResp{}, err
 	}
 	if len(req.Argv) == 0 || strings.TrimSpace(req.Argv[0]) == "" {
-		return ExecRunResp{}, fmt.Errorf("%w: argv must be non-empty", ErrInvalidParams)
+		return sandboxdriver.ExecRunResp{}, fmt.Errorf("%w: argv must be non-empty", sandboxdriver.ErrInvalidParams)
 	}
 	if req.TimeoutMS < 0 {
-		return ExecRunResp{}, fmt.Errorf("%w: timeout_ms must be non-negative", ErrInvalidParams)
+		return sandboxdriver.ExecRunResp{}, fmt.Errorf("%w: timeout_ms must be non-negative", sandboxdriver.ErrInvalidParams)
 	}
 
 	_, absCwd, err := d.resolveContainedPath(ctx, sb, req.Cwd, true, false)
 	if err != nil {
-		return ExecRunResp{}, err
+		return sandboxdriver.ExecRunResp{}, err
 	}
 	callerEnv, err := PrepareSandboxEnv(req.Env, d.cfg.RejectSecretEnv)
 	if err != nil {
-		return ExecRunResp{}, err
+		return sandboxdriver.ExecRunResp{}, err
 	}
 
 	var stdinBytes []byte
 	if req.StdinB64 != "" {
 		if stdinBytes, err = base64.StdEncoding.DecodeString(req.StdinB64); err != nil {
-			return ExecRunResp{}, fmt.Errorf("%w: invalid stdin_b64: %v", ErrInvalidParams, err)
+			return sandboxdriver.ExecRunResp{}, fmt.Errorf("%w: invalid stdin_b64: %v", sandboxdriver.ErrInvalidParams, err)
 		}
 	}
 	maxOut := req.MaxOutputBytes
@@ -776,9 +792,9 @@ func (d *ARPDriver) ExecRun(ctx context.Context, req ExecRunReq) (ExecRunResp, e
 		MaxOutputBytes: maxOut,
 	})
 	if err != nil {
-		return ExecRunResp{}, mapConnectError(err)
+		return sandboxdriver.ExecRunResp{}, mapConnectError(err)
 	}
-	return ExecRunResp{
+	return sandboxdriver.ExecRunResp{
 		ExitCode:   res.ExitCode,
 		StdoutB64:  base64.StdEncoding.EncodeToString(res.Stdout),
 		StderrB64:  base64.StdEncoding.EncodeToString(res.Stderr),
@@ -821,30 +837,30 @@ func (w *rangeSliceWriter) Write(chunk []byte) (int, error) {
 }
 
 // FSRead reads a bounded byte range from a workspace-relative regular file.
-func (d *ARPDriver) FSRead(ctx context.Context, req FSReadReq) (FSReadResp, error) {
+func (d *ARPDriver) FSRead(ctx context.Context, req sandboxdriver.FSReadReq) (sandboxdriver.FSReadResp, error) {
 	sb, err := d.lookupSandbox(req.SandboxID)
 	if err != nil {
-		return FSReadResp{}, err
+		return sandboxdriver.FSReadResp{}, err
 	}
 	if req.Offset < 0 || req.Limit < 0 {
-		return FSReadResp{}, fmt.Errorf("%w: offset and limit must be non-negative", ErrInvalidParams)
+		return sandboxdriver.FSReadResp{}, fmt.Errorf("%w: offset and limit must be non-negative", sandboxdriver.ErrInvalidParams)
 	}
 	rel, absPath, err := d.resolveContainedPath(ctx, sb, req.Path, false, false)
 	if err != nil {
-		return FSReadResp{}, err
+		return sandboxdriver.FSReadResp{}, err
 	}
 
 	fi, err := sb.dp.Stat(ctx, absPath)
 	if err != nil {
-		return FSReadResp{}, mapConnectError(err)
+		return sandboxdriver.FSReadResp{}, mapConnectError(err)
 	}
 	if fi.IsDir {
-		return FSReadResp{}, fmt.Errorf("%w: path %q is a directory", ErrInvalidParams, rel)
+		return sandboxdriver.FSReadResp{}, fmt.Errorf("%w: path %q is a directory", sandboxdriver.ErrInvalidParams, rel)
 	}
 
 	mode := fi.Permissions & filePermMask
 	if req.Offset >= fi.SizeBytes {
-		return FSReadResp{Size: fi.SizeBytes, Mode: mode}, nil
+		return sandboxdriver.FSReadResp{Size: fi.SizeBytes, Mode: mode}, nil
 	}
 
 	limit := req.Limit
@@ -853,12 +869,12 @@ func (d *ARPDriver) FSRead(ctx context.Context, req FSReadReq) (FSReadResp, erro
 	}
 	sw := &rangeSliceWriter{offset: req.Offset, limit: limit}
 	if _, err := sb.dp.Download(ctx, absPath, sw, -1); err != nil && !errors.Is(err, errRangeComplete) {
-		return FSReadResp{}, mapConnectError(err)
+		return sandboxdriver.FSReadResp{}, mapConnectError(err)
 	}
 	if req.Offset+int64(sw.buf.Len()) < fi.SizeBytes {
 		sw.truncated = true
 	}
-	return FSReadResp{
+	return sandboxdriver.FSReadResp{
 		DataB64:   base64.StdEncoding.EncodeToString(sw.buf.Bytes()),
 		Size:      fi.SizeBytes,
 		Truncated: sw.truncated,
@@ -867,86 +883,86 @@ func (d *ARPDriver) FSRead(ctx context.Context, req FSReadReq) (FSReadResp, erro
 }
 
 // FSWrite atomically writes a workspace-relative file via DataPlane.WriteFile.
-func (d *ARPDriver) FSWrite(ctx context.Context, req FSWriteReq) (FSWriteResp, error) {
+func (d *ARPDriver) FSWrite(ctx context.Context, req sandboxdriver.FSWriteReq) (sandboxdriver.FSWriteResp, error) {
 	sb, err := d.lookupSandbox(req.SandboxID)
 	if err != nil {
-		return FSWriteResp{}, err
+		return sandboxdriver.FSWriteResp{}, err
 	}
 	_, absPath, err := d.resolveContainedPath(ctx, sb, req.Path, false, false)
 	if err != nil {
-		return FSWriteResp{}, err
+		return sandboxdriver.FSWriteResp{}, err
 	}
 	data, err := base64.StdEncoding.DecodeString(req.DataB64)
 	if err != nil {
-		return FSWriteResp{}, fmt.Errorf("%w: invalid data_b64: %v", ErrInvalidParams, err)
+		return sandboxdriver.FSWriteResp{}, fmt.Errorf("%w: invalid data_b64: %v", sandboxdriver.ErrInvalidParams, err)
 	}
 
 	if parent := parentWorkspaceDir(sb.workDir, absPath); parent != sb.workDir {
 		if req.CreateDirs {
 			if err := sb.dp.MakeDir(ctx, parent); err != nil {
-				return FSWriteResp{}, mapConnectError(err)
+				return sandboxdriver.FSWriteResp{}, mapConnectError(err)
 			}
 		} else {
 			fi, serr := sb.dp.Stat(ctx, parent)
 			if serr != nil {
-				return FSWriteResp{}, mapConnectError(serr)
+				return sandboxdriver.FSWriteResp{}, mapConnectError(serr)
 			}
 			if !fi.IsDir {
-				return FSWriteResp{}, fmt.Errorf("%w: parent %q is not a directory", ErrInvalidParams, parent)
+				return sandboxdriver.FSWriteResp{}, fmt.Errorf("%w: parent %q is not a directory", sandboxdriver.ErrInvalidParams, parent)
 			}
 		}
 	}
 
 	if err := sb.dp.WriteFile(ctx, absPath, data, scalesandbox.WriteOptions{Mode: resolveFileMode(req.Mode)}); err != nil {
-		return FSWriteResp{}, mapConnectError(err)
+		return sandboxdriver.FSWriteResp{}, mapConnectError(err)
 	}
 	sum := sha256.Sum256(data)
-	return FSWriteResp{BytesWritten: int64(len(data)), SHA256: hex.EncodeToString(sum[:])}, nil
+	return sandboxdriver.FSWriteResp{BytesWritten: int64(len(data)), SHA256: hex.EncodeToString(sum[:])}, nil
 }
 
 // FSEdit applies ordered exact text replacements to an existing regular file atomically.
-func (d *ARPDriver) FSEdit(ctx context.Context, req FSEditReq) (FSEditResp, error) {
+func (d *ARPDriver) FSEdit(ctx context.Context, req sandboxdriver.FSEditReq) (sandboxdriver.FSEditResp, error) {
 	sb, err := d.lookupSandbox(req.SandboxID)
 	if err != nil {
-		return FSEditResp{}, err
+		return sandboxdriver.FSEditResp{}, err
 	}
 	if len(req.Edits) == 0 {
-		return FSEditResp{}, fmt.Errorf("%w: edits must be non-empty", ErrInvalidParams)
+		return sandboxdriver.FSEditResp{}, fmt.Errorf("%w: edits must be non-empty", sandboxdriver.ErrInvalidParams)
 	}
 	// Reject escaping ancestor symlinks AND refuse editing through a final symlink.
 	rel, absPath, err := d.resolveContainedPath(ctx, sb, req.Path, false, true)
 	if err != nil {
-		return FSEditResp{}, err
+		return sandboxdriver.FSEditResp{}, err
 	}
 
 	fi, err := sb.dp.Stat(ctx, absPath)
 	if err != nil {
-		return FSEditResp{}, mapConnectError(err)
+		return sandboxdriver.FSEditResp{}, mapConnectError(err)
 	}
 	if fi.IsDir {
-		return FSEditResp{}, fmt.Errorf("%w: cannot edit directory %q", ErrInvalidParams, rel)
+		return sandboxdriver.FSEditResp{}, fmt.Errorf("%w: cannot edit directory %q", sandboxdriver.ErrInvalidParams, rel)
 	}
 
 	raw, truncated, err := downloadFileBounded(ctx, sb.dp, absPath, defaultMaxReadBytes)
 	if err != nil {
-		return FSEditResp{}, err
+		return sandboxdriver.FSEditResp{}, err
 	}
 	if truncated {
-		return FSEditResp{}, fmt.Errorf("%w: file %q exceeds max edit size %d", ErrLimitExceeded, rel, defaultMaxReadBytes)
+		return sandboxdriver.FSEditResp{}, fmt.Errorf("%w: file %q exceeds max edit size %d", sandboxdriver.ErrLimitExceeded, rel, defaultMaxReadBytes)
 	}
 
 	content := string(raw)
 	totalReplacements := 0
 	for i, op := range req.Edits {
 		if op.OldText == "" {
-			return FSEditResp{}, fmt.Errorf("%w: edit[%d] old_text must be non-empty", ErrInvalidParams, i)
+			return sandboxdriver.FSEditResp{}, fmt.Errorf("%w: edit[%d] old_text must be non-empty", sandboxdriver.ErrInvalidParams, i)
 		}
 		count := strings.Count(content, op.OldText)
 		if count == 0 {
-			return FSEditResp{}, fmt.Errorf("edit[%d]: old_text not found in %q", i, rel)
+			return sandboxdriver.FSEditResp{}, fmt.Errorf("edit[%d]: old_text not found in %q", i, rel)
 		}
 		if count > 1 && !op.ReplaceAll {
-			return FSEditResp{}, fmt.Errorf("edit[%d]: old_text matched %d times in %q without replace_all", i, count, rel)
+			return sandboxdriver.FSEditResp{}, fmt.Errorf("edit[%d]: old_text matched %d times in %q without replace_all", i, count, rel)
 		}
 		if op.ReplaceAll {
 			content = strings.ReplaceAll(content, op.OldText, op.NewText)
@@ -959,10 +975,10 @@ func (d *ARPDriver) FSEdit(ctx context.Context, req FSEditReq) (FSEditResp, erro
 
 	updated := []byte(content)
 	if err := sb.dp.WriteFile(ctx, absPath, updated, scalesandbox.WriteOptions{Mode: resolveFileMode(fi.Permissions)}); err != nil {
-		return FSEditResp{}, mapConnectError(err)
+		return sandboxdriver.FSEditResp{}, mapConnectError(err)
 	}
 	sum := sha256.Sum256(updated)
-	return FSEditResp{
+	return sandboxdriver.FSEditResp{
 		Replacements: totalReplacements,
 		BytesWritten: int64(len(updated)),
 		SHA256:       hex.EncodeToString(sum[:]),
@@ -970,46 +986,46 @@ func (d *ARPDriver) FSEdit(ctx context.Context, req FSEditReq) (FSEditResp, erro
 }
 
 // FSUpload validates dest_path and optional sha256 digest before uploading to the workspace.
-func (d *ARPDriver) FSUpload(ctx context.Context, req FSUploadReq) (FSUploadResp, error) {
+func (d *ARPDriver) FSUpload(ctx context.Context, req sandboxdriver.FSUploadReq) (sandboxdriver.FSUploadResp, error) {
 	sb, err := d.lookupSandbox(req.SandboxID)
 	if err != nil {
-		return FSUploadResp{}, err
+		return sandboxdriver.FSUploadResp{}, err
 	}
 	rel, absPath, err := d.resolveContainedPath(ctx, sb, req.DestPath, false, false)
 	if err != nil {
-		return FSUploadResp{}, err
+		return sandboxdriver.FSUploadResp{}, err
 	}
 	data, err := base64.StdEncoding.DecodeString(req.DataB64)
 	if err != nil {
-		return FSUploadResp{}, fmt.Errorf("%w: invalid data_b64: %v", ErrInvalidParams, err)
+		return sandboxdriver.FSUploadResp{}, fmt.Errorf("%w: invalid data_b64: %v", sandboxdriver.ErrInvalidParams, err)
 	}
 
 	sum := sha256.Sum256(data)
 	digest := hex.EncodeToString(sum[:])
 	if want := strings.TrimSpace(req.SHA256); want != "" && !strings.EqualFold(want, digest) {
-		return FSUploadResp{}, fmt.Errorf("fs.upload sha256 mismatch: computed %s, expected %s", digest, want)
+		return sandboxdriver.FSUploadResp{}, fmt.Errorf("fs.upload sha256 mismatch: computed %s, expected %s", digest, want)
 	}
 
 	if parent := parentWorkspaceDir(sb.workDir, absPath); parent != sb.workDir {
 		if err := sb.dp.MakeDir(ctx, parent); err != nil {
-			return FSUploadResp{}, mapConnectError(err)
+			return sandboxdriver.FSUploadResp{}, mapConnectError(err)
 		}
 	}
 	if err := sb.dp.WriteFile(ctx, absPath, data, scalesandbox.WriteOptions{Mode: resolveFileMode(req.Mode)}); err != nil {
-		return FSUploadResp{}, mapConnectError(err)
+		return sandboxdriver.FSUploadResp{}, mapConnectError(err)
 	}
-	return FSUploadResp{DestPath: rel, BytesWritten: int64(len(data)), SHA256: digest}, nil
+	return sandboxdriver.FSUploadResp{DestPath: rel, BytesWritten: int64(len(data)), SHA256: digest}, nil
 }
 
 // FSDownload downloads either a hardened git bundle or a structured non-symlink-following
 // workspace entry inventory (with optional .git internals).
-func (d *ARPDriver) FSDownload(ctx context.Context, req FSDownloadReq) (FSDownloadResp, error) {
+func (d *ARPDriver) FSDownload(ctx context.Context, req sandboxdriver.FSDownloadReq) (sandboxdriver.FSDownloadResp, error) {
 	sb, err := d.lookupSandbox(req.SandboxID)
 	if err != nil {
-		return FSDownloadResp{}, err
+		return sandboxdriver.FSDownloadResp{}, err
 	}
 	if req.MaxBytes < 0 {
-		return FSDownloadResp{}, fmt.Errorf("%w: max_bytes must be non-negative", ErrInvalidParams)
+		return sandboxdriver.FSDownloadResp{}, fmt.Errorf("%w: max_bytes must be non-negative", sandboxdriver.ErrInvalidParams)
 	}
 	maxBytes := req.MaxBytes
 	if maxBytes <= 0 {
@@ -1023,13 +1039,13 @@ func (d *ARPDriver) FSDownload(ctx context.Context, req FSDownloadReq) (FSDownlo
 
 // PTYOpen starts an interactive PTY process via DataPlane.OpenPTY and forwards
 // pty.output and pty.exit notifications.
-func (d *ARPDriver) PTYOpen(ctx context.Context, req PTYOpenReq, notify Notifier) (PTYOpenResp, error) {
+func (d *ARPDriver) PTYOpen(ctx context.Context, req sandboxdriver.PTYOpenReq, notify sandboxdriver.Notifier) (sandboxdriver.PTYOpenResp, error) {
 	sb, err := d.lookupSandbox(req.SandboxID)
 	if err != nil {
-		return PTYOpenResp{}, err
+		return sandboxdriver.PTYOpenResp{}, err
 	}
 	if notify == nil {
-		return PTYOpenResp{}, errors.New("pty.open requires a notification sink")
+		return sandboxdriver.PTYOpenResp{}, errors.New("pty.open requires a notification sink")
 	}
 
 	argv := req.Argv
@@ -1037,16 +1053,16 @@ func (d *ARPDriver) PTYOpen(ctx context.Context, req PTYOpenReq, notify Notifier
 		argv = []string{"/bin/sh"}
 	}
 	if strings.TrimSpace(argv[0]) == "" {
-		return PTYOpenResp{}, fmt.Errorf("%w: pty argv[0] must be non-empty", ErrInvalidParams)
+		return sandboxdriver.PTYOpenResp{}, fmt.Errorf("%w: pty argv[0] must be non-empty", sandboxdriver.ErrInvalidParams)
 	}
 
 	_, absCwd, err := d.resolveContainedPath(ctx, sb, req.Cwd, true, false)
 	if err != nil {
-		return PTYOpenResp{}, err
+		return sandboxdriver.PTYOpenResp{}, err
 	}
 	callerEnv, err := PrepareSandboxEnv(req.Env, d.cfg.RejectSecretEnv)
 	if err != nil {
-		return PTYOpenResp{}, err
+		return sandboxdriver.PTYOpenResp{}, err
 	}
 	mergedEnv := mergeStringMaps(sb.createEnv, callerEnv)
 	if mergedEnv == nil {
@@ -1075,7 +1091,7 @@ func (d *ARPDriver) PTYOpen(ctx context.Context, req PTYOpenReq, notify Notifier
 		Rows:       uint32(rows),
 		OnOutput: func(data []byte) {
 			if len(data) > 0 {
-				_ = notify.Notify(NotifyPTYOutput, PTYOutputNotif{
+				_ = notify.NotifyPTYOutput(sandboxdriver.PTYOutputNotif{
 					SandboxID: sb.id,
 					PTYID:     ptyID,
 					DataB64:   base64.StdEncoding.EncodeToString(data),
@@ -1089,7 +1105,7 @@ func (d *ARPDriver) PTYOpen(ctx context.Context, req PTYOpenReq, notify Notifier
 				delete(sb.ptys, ptyID)
 			}
 			sb.ptyMu.Unlock()
-			_ = notify.Notify(NotifyPTYExit, PTYExitNotif{
+			_ = notify.NotifyPTYExit(sandboxdriver.PTYExitNotif{
 				SandboxID: sb.id,
 				PTYID:     ptyID,
 				ExitCode:  exitCode,
@@ -1098,7 +1114,7 @@ func (d *ARPDriver) PTYOpen(ctx context.Context, req PTYOpenReq, notify Notifier
 		},
 	})
 	if err != nil {
-		return PTYOpenResp{}, mapConnectError(err)
+		return sandboxdriver.PTYOpenResp{}, mapConnectError(err)
 	}
 
 	sb.ptyMu.Lock()
@@ -1107,51 +1123,51 @@ func (d *ARPDriver) PTYOpen(ctx context.Context, req PTYOpenReq, notify Notifier
 		sb.ptys[ptyID] = tp
 	}
 	sb.ptyMu.Unlock()
-	return PTYOpenResp{PTYID: ptyID}, nil
+	return sandboxdriver.PTYOpenResp{PTYID: ptyID}, nil
 }
 
 // PTYWrite sends decoded terminal input bytes to an active PTY process.
-func (d *ARPDriver) PTYWrite(ctx context.Context, req PTYWriteReq) (PTYWriteResp, error) {
+func (d *ARPDriver) PTYWrite(ctx context.Context, req sandboxdriver.PTYWriteReq) (sandboxdriver.PTYWriteResp, error) {
 	_, tp, err := d.lookupPTY(req.SandboxID, req.PTYID)
 	if err != nil {
-		return PTYWriteResp{}, err
+		return sandboxdriver.PTYWriteResp{}, err
 	}
 	raw, err := base64.StdEncoding.DecodeString(req.DataB64)
 	if err != nil {
-		return PTYWriteResp{}, fmt.Errorf("%w: invalid data_b64: %v", ErrInvalidParams, err)
+		return sandboxdriver.PTYWriteResp{}, fmt.Errorf("%w: invalid data_b64: %v", sandboxdriver.ErrInvalidParams, err)
 	}
 	if err := tp.pty.Write(ctx, raw); err != nil {
-		return PTYWriteResp{}, mapConnectError(err)
+		return sandboxdriver.PTYWriteResp{}, mapConnectError(err)
 	}
-	return PTYWriteResp{BytesWritten: len(raw)}, nil
+	return sandboxdriver.PTYWriteResp{BytesWritten: len(raw)}, nil
 }
 
 // PTYResize resizes the active PTY terminal window.
-func (d *ARPDriver) PTYResize(ctx context.Context, req PTYResizeReq) (PTYResizeResp, error) {
+func (d *ARPDriver) PTYResize(ctx context.Context, req sandboxdriver.PTYResizeReq) (sandboxdriver.PTYResizeResp, error) {
 	_, tp, err := d.lookupPTY(req.SandboxID, req.PTYID)
 	if err != nil {
-		return PTYResizeResp{}, err
+		return sandboxdriver.PTYResizeResp{}, err
 	}
 	if req.Cols <= 0 || req.Rows <= 0 {
-		return PTYResizeResp{}, fmt.Errorf("%w: cols and rows must be positive", ErrInvalidParams)
+		return sandboxdriver.PTYResizeResp{}, fmt.Errorf("%w: cols and rows must be positive", sandboxdriver.ErrInvalidParams)
 	}
 	if err := tp.pty.Resize(ctx, uint32(req.Cols), uint32(req.Rows)); err != nil {
-		return PTYResizeResp{}, mapConnectError(err)
+		return sandboxdriver.PTYResizeResp{}, mapConnectError(err)
 	}
-	return PTYResizeResp{}, nil
+	return sandboxdriver.PTYResizeResp{}, nil
 }
 
 // PTYClose idempotently terminates and closes an interactive PTY stream.
-func (d *ARPDriver) PTYClose(ctx context.Context, req PTYCloseReq) (PTYCloseResp, error) {
+func (d *ARPDriver) PTYClose(ctx context.Context, req sandboxdriver.PTYCloseReq) (sandboxdriver.PTYCloseResp, error) {
 	sb, err := d.lookupSandbox(req.SandboxID)
 	if err != nil {
-		return PTYCloseResp{}, err
+		return sandboxdriver.PTYCloseResp{}, err
 	}
 	sb.ptyMu.Lock()
 	tp, ok := sb.ptys[req.PTYID]
 	sb.ptyMu.Unlock()
 	if !ok {
-		return PTYCloseResp{}, nil
+		return sandboxdriver.PTYCloseResp{}, nil
 	}
 	_ = tp.pty.Close(ctx, d.cfg.PTYCloseGrace)
 
@@ -1160,12 +1176,12 @@ func (d *ARPDriver) PTYClose(ctx context.Context, req PTYCloseReq) (PTYCloseResp
 		delete(sb.ptys, req.PTYID)
 	}
 	sb.ptyMu.Unlock()
-	return PTYCloseResp{}, nil
+	return sandboxdriver.PTYCloseResp{}, nil
 }
 
 // Keepalive responds immediately to application-level stream.keepalive heartbeats.
-func (d *ARPDriver) Keepalive(_ context.Context, req KeepaliveReq) (KeepaliveResp, error) {
-	return KeepaliveResp{Seq: req.Seq, ReceivedAt: d.now().UTC()}, nil
+func (d *ARPDriver) Keepalive(_ context.Context, req sandboxdriver.KeepaliveReq) (sandboxdriver.KeepaliveResp, error) {
+	return sandboxdriver.KeepaliveResp{Seq: req.Seq, ReceivedAt: d.now().UTC()}, nil
 }
 
 // Close tears down all active PTYs and deletes every active remote ARP sandbox
@@ -1265,13 +1281,13 @@ func (d *ARPDriver) resolveContainedPath(ctx context.Context, sb *trackedSandbox
 func (d *ARPDriver) lookupSandbox(id string) (*trackedSandbox, error) {
 	trimmed := strings.TrimSpace(id)
 	if trimmed == "" {
-		return nil, fmt.Errorf("%w: sandbox_id is required", ErrInvalidParams)
+		return nil, fmt.Errorf("%w: sandbox_id is required", sandboxdriver.ErrInvalidParams)
 	}
 	d.mu.Lock()
 	sb, ok := d.sandboxes[trimmed]
 	d.mu.Unlock()
 	if !ok {
-		return nil, fmt.Errorf("%w: sandbox %q", ErrNotFound, trimmed)
+		return nil, fmt.Errorf("%w: sandbox %q", sandboxdriver.ErrNotFound, trimmed)
 	}
 	return sb, nil
 }
@@ -1299,7 +1315,7 @@ func (d *ARPDriver) lookupPTY(sandboxID, ptyID string) (*trackedSandbox, *tracke
 	tp, ok := sb.ptys[ptyID]
 	sb.ptyMu.Unlock()
 	if !ok {
-		return nil, nil, fmt.Errorf("%w: pty %q", ErrNotFound, ptyID)
+		return nil, nil, fmt.Errorf("%w: pty %q", sandboxdriver.ErrNotFound, ptyID)
 	}
 	return sb, tp, nil
 }
@@ -1356,11 +1372,11 @@ func (d *ARPDriver) verifySymlinkContainment(ctx context.Context, sb *trackedSan
 	case 0:
 		return nil
 	case exitCodeSymlinkEscape:
-		return fmt.Errorf("%w: symlink along %q escapes workspace", ErrPathViolation, relPath)
+		return fmt.Errorf("%w: symlink along %q escapes workspace", sandboxdriver.ErrPathViolation, relPath)
 	case exitCodeFinalSymlink:
-		return fmt.Errorf("%w: target %q is a symlink (regular file required)", ErrPathViolation, relPath)
+		return fmt.Errorf("%w: target %q is a symlink (regular file required)", sandboxdriver.ErrPathViolation, relPath)
 	case exitCodeSymlinkUnresolved:
-		return fmt.Errorf("%w: unable to resolve symlink containment safely (python3 or realpath -m required)", ErrPathViolation)
+		return fmt.Errorf("%w: unable to resolve symlink containment safely (python3 or realpath -m required)", sandboxdriver.ErrPathViolation)
 	default:
 		return fmt.Errorf("path containment check exited %d: %s", res.ExitCode, strings.TrimSpace(string(res.Stderr)))
 	}
@@ -1374,11 +1390,11 @@ func mapConnectError(err error) error {
 	if errors.As(err, &cerr) {
 		switch cerr.Code() {
 		case connect.CodeNotFound:
-			return fmt.Errorf("%w: %s", ErrNotFound, cerr.Message())
+			return fmt.Errorf("%w: %s", sandboxdriver.ErrNotFound, cerr.Message())
 		case connect.CodeInvalidArgument:
-			return fmt.Errorf("%w: %s", ErrInvalidParams, cerr.Message())
+			return fmt.Errorf("%w: %s", sandboxdriver.ErrInvalidParams, cerr.Message())
 		case connect.CodeUnimplemented:
-			return fmt.Errorf("%w: %s", ErrNotSupported, cerr.Message())
+			return fmt.Errorf("%w: %s", sandboxdriver.ErrNotSupported, cerr.Message())
 		}
 	}
 	return err

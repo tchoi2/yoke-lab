@@ -4,6 +4,8 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	"github.com/tchoi2/tawl/pkg/sandboxdriver"
 )
 
 func TestScrubSandboxEnv_KeysAndValues(t *testing.T) {
@@ -87,15 +89,15 @@ func TestPrepareSandboxEnv_StrictRejectDoesNotEchoSecretValue(t *testing.T) {
 		"SAFE_VAR": "ok",
 		"NOTES":    secretVal,
 	}, true)
-	if !errors.Is(err, ErrSecretRejected) {
+	if !errors.Is(err, sandboxdriver.ErrSecretRejected) {
 		t.Fatalf("want ErrSecretRejected, got %v", err)
 	}
 	if strings.Contains(err.Error(), secretVal) {
 		t.Fatalf("error message leaked secret value: %s", err.Error())
 	}
-	rpcErr := ToRPCError(err)
-	if rpcErr.Code != CodeSecretRejected {
-		t.Fatalf("RPC error code = %d, want %d", rpcErr.Code, CodeSecretRejected)
+	rpcErr := sandboxdriver.ErrorToRPC(err)
+	if rpcErr.Code != sandboxdriver.ErrCodeSecretRejected {
+		t.Fatalf("RPC error code = %d, want %d", rpcErr.Code, sandboxdriver.ErrCodeSecretRejected)
 	}
 }
 

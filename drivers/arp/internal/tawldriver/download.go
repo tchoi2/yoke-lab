@@ -14,6 +14,7 @@ import (
 	"time"
 
 	scalesandbox "github.com/scaleapi/agent-resource-plane/packages/scale-sandbox-sdk-go"
+	"github.com/tchoi2/tawl/pkg/sandboxdriver"
 )
 
 const (
@@ -386,16 +387,16 @@ with open(out_path, "w", encoding="utf-8") as f:
 `
 
 type walkManifest struct {
-	Entries   []DownloadEntry `json:"entries"`
-	Truncated bool            `json:"truncated"`
-	ErrorCode string          `json:"error_code,omitempty"`
-	Error     string          `json:"error,omitempty"`
+	Entries   []sandboxdriver.DownloadEntry `json:"entries"`
+	Truncated bool                          `json:"truncated"`
+	ErrorCode string                        `json:"error_code,omitempty"`
+	Error     string                        `json:"error,omitempty"`
 }
 
-func (d *ARPDriver) downloadGitBundle(ctx context.Context, sb *trackedSandbox, req FSDownloadReq, maxBytes int64) (FSDownloadResp, error) {
+func (d *ARPDriver) downloadGitBundle(ctx context.Context, sb *trackedSandbox, req sandboxdriver.FSDownloadReq, maxBytes int64) (sandboxdriver.FSDownloadResp, error) {
 	baseRef, err := ValidateGitBaseRef(req.BaseRef)
 	if err != nil {
-		return FSDownloadResp{}, err
+		return sandboxdriver.FSDownloadResp{}, err
 	}
 
 	tmpBundle := fmt.Sprintf("/tmp/tawl-dl-%s.bundle", randomHex(tempFileHexBytes))
@@ -428,41 +429,41 @@ func (d *ARPDriver) downloadGitBundle(ctx context.Context, sb *trackedSandbox, r
 		MaxOutputBytes: internalCmdMaxOutputBytes,
 	})
 	if err != nil {
-		return FSDownloadResp{}, fmt.Errorf("git bundle create: %w", mapConnectError(err))
+		return sandboxdriver.FSDownloadResp{}, fmt.Errorf("git bundle create: %w", mapConnectError(err))
 	}
 	if res.ExitCode != 0 {
-		return FSDownloadResp{}, fmt.Errorf("git bundle create exited %d: %s", res.ExitCode, strings.TrimSpace(string(res.Stderr)))
+		return sandboxdriver.FSDownloadResp{}, fmt.Errorf("git bundle create exited %d: %s", res.ExitCode, strings.TrimSpace(string(res.Stderr)))
 	}
 
 	data, truncated, err := downloadFileBounded(ctx, sb.dp, tmpBundle, maxBytes)
 	if err != nil {
-		return FSDownloadResp{}, fmt.Errorf("download git bundle: %w", err)
+		return sandboxdriver.FSDownloadResp{}, fmt.Errorf("download git bundle: %w", err)
 	}
 	if truncated {
-		return FSDownloadResp{Truncated: true}, nil
+		return sandboxdriver.FSDownloadResp{Truncated: true}, nil
 	}
 
 	sum := sha256.Sum256(data)
-	return FSDownloadResp{
+	return sandboxdriver.FSDownloadResp{
 		DataB64:   base64.StdEncoding.EncodeToString(data),
 		SHA256:    hex.EncodeToString(sum[:]),
 		Truncated: false,
 	}, nil
 }
 
-func (d *ARPDriver) downloadEntries(ctx context.Context, sb *trackedSandbox, req FSDownloadReq, maxBytes int64) (FSDownloadResp, error) {
+func (d *ARPDriver) downloadEntries(ctx context.Context, sb *trackedSandbox, req sandboxdriver.FSDownloadReq, maxBytes int64) (sandboxdriver.FSDownloadResp, error) {
 	normPaths := make([]string, 0, len(req.Paths))
 	for _, p := range req.Paths {
 		norm, err := ValidateWorkspaceRelPath(p, true)
 		if err != nil {
-			return FSDownloadResp{}, err
+			return sandboxdriver.FSDownloadResp{}, err
 		}
 		normPaths = append(normPaths, norm)
 	}
 
 	pathsJSON, err := json.Marshal(normPaths)
 	if err != nil {
-		return FSDownloadResp{}, err
+		return sandboxdriver.FSDownloadResp{}, err
 	}
 	ignoreDirs := req.IgnoreDirs
 	if ignoreDirs == nil {
@@ -470,7 +471,7 @@ func (d *ARPDriver) downloadEntries(ctx context.Context, sb *trackedSandbox, req
 	}
 	ignoreJSON, err := json.Marshal(ignoreDirs)
 	if err != nil {
-		return FSDownloadResp{}, err
+		return sandboxdriver.FSDownloadResp{}, err
 	}
 
 	outPath := fmt.Sprintf("/tmp/tawl-walk-%s.json", randomHex(tempFileHexBytes))
@@ -501,39 +502,39 @@ func (d *ARPDriver) downloadEntries(ctx context.Context, sb *trackedSandbox, req
 		MaxOutputBytes: internalCmdMaxOutputBytes,
 	})
 	if err != nil {
-		return FSDownloadResp{}, fmt.Errorf("workspace walk: %w", mapConnectError(err))
+		return sandboxdriver.FSDownloadResp{}, fmt.Errorf("workspace walk: %w", mapConnectError(err))
 	}
 	if res.ExitCode == exitCodeCommandNotFound {
-		return FSDownloadResp{}, errors.New("workspace walk requires python3 inside sandbox image to preserve entry kinds without following symlinks (exit 127)")
+		return sandboxdriver.FSDownloadResp{}, errors.New("workspace walk requires python3 inside sandbox image to preserve entry kinds without following symlinks (exit 127)")
 	}
 	if res.ExitCode != 0 {
-		return FSDownloadResp{}, fmt.Errorf("workspace walk exited %d: %s", res.ExitCode, strings.TrimSpace(string(res.Stderr)))
+		return sandboxdriver.FSDownloadResp{}, fmt.Errorf("workspace walk exited %d: %s", res.ExitCode, strings.TrimSpace(string(res.Stderr)))
 	}
 
 	manifestBytes, truncated, err := downloadFileBounded(ctx, sb.dp, outPath, maxWalkManifestBytes)
 	if err != nil {
-		return FSDownloadResp{}, fmt.Errorf("download walk manifest: %w", err)
+		return sandboxdriver.FSDownloadResp{}, fmt.Errorf("download walk manifest: %w", err)
 	}
 	if truncated {
-		return FSDownloadResp{}, fmt.Errorf("%w: walk manifest exceeded frame budget", ErrLimitExceeded)
+		return sandboxdriver.FSDownloadResp{}, fmt.Errorf("%w: walk manifest exceeded frame budget", sandboxdriver.ErrLimitExceeded)
 	}
 
 	var manifest walkManifest
 	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
-		return FSDownloadResp{}, fmt.Errorf("decode walk manifest: %w", err)
+		return sandboxdriver.FSDownloadResp{}, fmt.Errorf("decode walk manifest: %w", err)
 	}
 	if manifest.Error != "" {
 		switch manifest.ErrorCode {
 		case "path_violation":
-			return FSDownloadResp{}, fmt.Errorf("%w: %s", ErrPathViolation, manifest.Error)
+			return sandboxdriver.FSDownloadResp{}, fmt.Errorf("%w: %s", sandboxdriver.ErrPathViolation, manifest.Error)
 		case "not_found":
-			return FSDownloadResp{}, fmt.Errorf("%w: %s", ErrNotFound, manifest.Error)
+			return sandboxdriver.FSDownloadResp{}, fmt.Errorf("%w: %s", sandboxdriver.ErrNotFound, manifest.Error)
 		default:
-			return FSDownloadResp{}, errors.New(manifest.Error)
+			return sandboxdriver.FSDownloadResp{}, errors.New(manifest.Error)
 		}
 	}
 
-	return FSDownloadResp{
+	return sandboxdriver.FSDownloadResp{
 		Entries:   manifest.Entries,
 		Truncated: manifest.Truncated,
 	}, nil

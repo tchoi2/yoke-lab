@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/tchoi2/tawl/drivers/arp/internal/tawldriver"
+	"github.com/tchoi2/tawl/pkg/sandboxdriver"
 )
 
 func buildDriverBinary(t *testing.T) string {
@@ -32,7 +33,7 @@ func TestMainVersionFlag(t *testing.T) {
 	if stdout.Len() != 0 {
 		t.Fatalf("--version must not write to stdout, got %q", stdout.String())
 	}
-	want := "tawl-arp-driver " + tawldriver.DefaultDriverVersion + " (" + tawldriver.ProtocolVersion + ")"
+	want := "tawl-arp-driver " + tawldriver.DefaultDriverVersion + " (" + sandboxdriver.ProtocolVersion + ")"
 	if !strings.Contains(stderr.String(), want) {
 		t.Fatalf("--version stderr = %q, want substring %q", stderr.String(), want)
 	}
@@ -100,7 +101,7 @@ func TestMainTokenFileFlagAndHandshake(t *testing.T) {
 		t.Fatalf("driver handshake with --token-file failed: %v (stderr=%q)", err, stderr.String())
 	}
 
-	var env tawldriver.Envelope
+	var env sandboxdriver.WireMessage
 	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &env); err != nil {
 		t.Fatalf("unmarshal handshake envelope: %v (raw=%q)", err, stdout.String())
 	}
