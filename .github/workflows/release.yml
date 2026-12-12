@@ -21,6 +21,10 @@ jobs:
         env:
           CGO_ENABLED: "0"
         run: go test -count=1 -v ./...
+      - name: Verify OpenRPC spec generator and zero-drift gate
+        env:
+          CGO_ENABLED: "0"
+        run: cd tools/openrpcgen && go vet ./... && go test -count=1 ./...
 
   jail-real-kernel:
     if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'

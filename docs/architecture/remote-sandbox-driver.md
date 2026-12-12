@@ -10,7 +10,7 @@ drafted: 2026-12-09
 
 # Remote sandbox driver protocol (`tawl.sandbox.driver/v1`)
 
-`tawl` decouples Zone 1 control-plane supervision from remote container and microVM backends behind a published, versioned out-of-process driver protocol. External driver repositories depend strictly on the public `pkg/sandboxdriver` packages—using only the Go standard library and importing zero `internal/` packages—and run as standalone subprocesses managed by `internal/sandbox/remote`.
+`tawl` decouples Zone 1 control-plane supervision from remote container and microVM backends behind a published, versioned out-of-process driver protocol. External driver repositories depend strictly on the public `pkg/sandboxdriver` packages -- using only the Go standard library and importing zero `internal/` packages -- and run as standalone subprocesses managed by `internal/sandbox/remote`.
 
 Related documents:
 - Workspaces, checkpoints, `GitBundleStore` (C3), `WorkspaceExecutor` (C2), and four-layer trust model: [workspaces-and-security.md](./workspaces-and-security.md)
@@ -23,7 +23,7 @@ Related documents:
 
 | Package | Role | Dependency posture |
 | --- | --- | --- |
-| `pkg/sandboxdriver` | Wire protocol constants, typed requests/responses/notifications, NDJSON JSON-RPC 2.0 framing, `SanitizeSandboxEnv` / `ValidateSandboxEnv`, `Client`, and `Server`. | Go standard library only; zero `internal/` imports. |
+| `pkg/sandboxdriver` | Wire protocol constants, exported protocol registry (`spec_registry.go`), committed OpenRPC 1.3.2 wire specification (`openrpc.json`), typed requests/responses/notifications, NDJSON JSON-RPC 2.0 framing, `SanitizeSandboxEnv` / `ValidateSandboxEnv`, `Client`, and `Server`. | Go standard library only; zero `internal/` imports. |
 | `pkg/sandboxdriver/conformance` | Reusable compliance suite (`Run` and `RunGoTest`) executable against any external driver binary. | Go standard library + `pkg/sandboxdriver` only. |
 | `pkg/sandboxdriver/fakedriver` | Self-contained directory-backed fake driver with real command execution, file/bundle transfers, PTY streaming, keepalives, and deterministic fault-injection flags. | Go standard library + `pkg/sandboxdriver` only. |
 
@@ -41,60 +41,37 @@ Thin executable entrypoints are provided as `cmd/tawl-fake-sandbox-driver` and `
 
 ---
 
-## 3. Methods and notifications
+## 3. Methods, notifications, and machine-readable wire spec
 
-### Standard RPC methods
+The canonical field-level wire contract for `tawl.sandbox.driver/v1` is published as an **OpenRPC 1.3.2** specification at [`pkg/sandboxdriver/openrpc.json`](../../pkg/sandboxdriver/openrpc.json) (usable directly by Go and non-Go driver implementations in Python, Rust, or TypeScript):
 
-| Method | Purpose | Key fields / behaviour |
-| --- | --- | --- |
-| `driver.handshake` | Negotiate protocol version and capabilities. | Client sends `protocol_version`, `client_name`, `client_version`. Driver returns `protocol_version`, `name`, `driver_version`, `isolation_levels` (e.g. `["I3", "I4"]`), `capabilities` (`exec`, `upload`, `download`, `pty`, `suspend_resume`, `push_state`, plus optional `stream_resume`, `named_egress_profiles`, `path_policy`, `git_workspace`, `egress_credential_injection`), and `keepalive_interval_sec`. Mismatched versions return `-32001` (`ErrUnsupportedVersion`); invalid `path_policy` values fail closed on the client. |
-| `sandbox.create` | Provision a remote sandbox. | Accepts `sandbox_id`, `min_isolation`, `work_dir`, `ro_paths`, `denied_paths`, `limits`, `network` (`block_direct_egress`, `block_host_loopback`, `egress_profile`, `allowed_domains`, `delegate_egress_credentials`), and scrubbed `env`. Returns `sandbox_id`, `realized_isolation` (`"I3"`/`"I4"`), `state` (`"running"`), `remote_ref`, `work_dir`, and optional `attestation`. |
-| `sandbox.status` | Query authoritative sandbox state. | Returns `sandbox_id`, `state` (`"running" \| "stopped" \| "crashed" \| "suspended" \| "unknown"`), optional `exit_code`, `detail`, `observed_at`, and optional `attestation`. |
-| `sandbox.destroy` | Tear down a sandbox cleanly. | Strictly idempotent; returns `{sandbox_id, destroyed: true}` even when already destroyed. |
-| `sandbox.suspend` / `sandbox.resume` | Optional sandbox suspension and resumption. | Returns `-32002` (`ErrNotSupported`) when `capabilities.suspend_resume` is `false`. |
-| `exec.run` | Bounded C2 command execution. | Accepts `sandbox_id`, `argv`, `cwd`, scrubbed `env`, `timeout_ms`, `stdin_b64`, and `max_output_bytes`. Returns `exit_code`, `stdout_b64`, `stderr_b64`, `truncated`, and `duration_ms`. |
-| `fs.read` / `fs.write` / `fs.edit` | Bounded C2 file operations. | Normalizes paths within the workspace root, rejects traversal and escaping symlinks (`-32005`), writes atomically, and rejects missing or ambiguous edits unless `replace_all` is set. |
-| `fs.upload` | Bounded C2 file or git bundle upload. | Accepts `dest_path`, `data_b64`, `mode`, optional `sha256`, and `is_bundle`. Enforces path-traversal, symlink, and SHA-256 integrity checks. Drivers advertising `capabilities.git_workspace: false` reject `is_bundle: true` with `-32002` (`ErrNotSupported`). |
-| `fs.download` | Bounded C2 file, working-tree snapshot, or git bundle download. | Supports `as_git_bundle: true` (returns `data_b64` + `sha256`, validating `base_ref` against CLI flag injection) and structured entry walks (`entries` + `sha256` without following symlinks, preserving modes, symlink targets, untracked/ignored files, and `.git/` internals when `include_git_internals: true`). Drivers that explicitly advertise `capabilities.git_workspace: false` reject `as_git_bundle` and `include_git_internals` with `-32002` (`ErrNotSupported`). Zone 1 independently enforces decoded byte limits and verifies `sha256` digests on every regular file (including empty files). |
-| `pty.open` / `pty.write` / `pty.resize` / `pty.close` | Interactive C2 PTY streaming over RPC. | Routes interactive terminal sessions strictly through the driver RPC stream (never external `sshd`). When `capabilities.stream_resume` is `true`, `pty.open` also returns an opaque `stream_id`. |
-| `stream.attach` | Optional resumable PTY stream replay and attachment. | Capability-gated behind `capabilities.stream_resume` (returns `-32002` `ErrNotSupported` when unsupported). Accepts `{sandbox_id, stream_id, after_seq?}`, validates sandbox ownership (`-32003` `ErrNotFound` on unknown or cross-sandbox streams), replays buffered notifications strictly with `seq > after_seq` in order, and returns `{sandbox_id, stream_id, pty_id?, next_seq?, truncated?, earliest_seq?, exited?, exit_code?}`. |
-| `stream.keepalive` | Application-level keepalive heartbeat. | Accepts `{seq, sent_at}` and returns `{seq, received_at}` to keep long-lived remote connections alive across network load balancers with fixed idle TCP timeouts. |
+- **Single source of truth:** `pkg/sandboxdriver/openrpc.json` is generated code-first from `pkg/sandboxdriver`'s Go wire types (`protocol.go`, `codec.go`) and exported protocol registry (`ProtocolMethods`, `ProtocolNotifications`, `ProtocolErrors` in `pkg/sandboxdriver/spec_registry.go`) by the isolated nested module `tools/openrpcgen/` (leaving root `go.mod` / `go.sum` untouched and `pkg/sandboxdriver` 100% stdlib-only).
+- **Wire surface:** Covers all 18 client-to-server RPC `methods` (`driver.handshake`, `sandbox.create/status/destroy/suspend/resume`, `exec.run`, `fs.read/write/edit/upload/download`, `pty.open/write/resize/close`, `stream.attach`, `stream.keepalive`), 4 server-to-client `x-notifications` (`pty.output`, `pty.exit`, `sandbox.state`, `stream.keepalive`), 48 JSON Schemas in `components.schemas`, and 12 error entries in `components.errors`. Notifications are modeled under top-level `x-notifications` (with `x-direction: "server-to-client"`) to avoid the OpenRPC `methods` name collision on `stream.keepalive`, and schemas keep `additionalProperties` unrestricted for additive `v1` forward compatibility.
+- **Zero-drift CI gate:** After changing wire types or registry entries in `pkg/sandboxdriver`, regenerate with `just openrpc-gen` (or `cd tools/openrpcgen && go run . --out ../../pkg/sandboxdriver/openrpc.json`). CI enforces completeness and byte-for-byte zero drift via `pkg/sandboxdriver/spec_registry_test.go` (`go/ast` constant coverage + `Server` dispatch coverage) and `just openrpc-check` (`cd tools/openrpcgen && go vet ./... && go test -count=1 ./...`).
 
-### Server-to-client notifications
+Key per-method behavioral invariants (beyond the JSON Schema shapes in `pkg/sandboxdriver/openrpc.json`):
 
-| Notification | Payload | Purpose |
-| --- | --- | --- |
-| `pty.output` | `{sandbox_id, pty_id, stream_id?, seq?, data_b64}` | Ordered stdout/stderr chunks from an active PTY (`stream_id` and monotonic `seq` present when `capabilities.stream_resume` is `true`). |
-| `pty.exit` | `{sandbox_id, pty_id, stream_id?, seq?, exit_code, error?}` | Terminal exit status for an active PTY (`stream_id` and monotonic `seq` present when `capabilities.stream_resume` is `true`). |
-| `sandbox.state` | `{sandbox_id, state, exit_code?, detail?, observed_at}` | Authoritative state transitions pushed when `capabilities.push_state` is `true`. |
-| `stream.keepalive` | `{seq, sent_at}` | Optional server-originated keepalive heartbeat. |
+- **`driver.handshake`:** Mismatched protocol versions return `-32001` (`ErrUnsupportedVersion`); unrecognized `capabilities.path_policy` values fail closed on the client.
+- **`sandbox.destroy` / `sandbox.suspend` / `sandbox.resume`:** `sandbox.destroy` is strictly idempotent and returns `{sandbox_id, destroyed: true}` even when already destroyed. Optional `sandbox.suspend` and `sandbox.resume` return `-32002` (`ErrNotSupported`) when `capabilities.suspend_resume` is `false`.
+- **`fs.read` / `fs.write` / `fs.edit`:** Drivers normalize paths within the workspace root, reject traversal and escaping symlinks with `-32005` (`ErrPathViolation`), write atomically, and reject missing or ambiguous edits unless `replace_all` is set.
+- **`fs.upload` / `fs.download`:** Drivers enforce path-traversal, symlink, and SHA-256 integrity checks. `fs.download` validates `base_ref` against CLI flag injection, never follows symlinks during structured entry walks (preserving modes, symlink targets, untracked/ignored files, and `.git/` internals when `include_git_internals: true`), and Zone 1 independently enforces decoded byte limits and verifies `sha256` digests on every regular file (including empty files).
+- **`pty.*` / `stream.attach` / `stream.keepalive`:** Interactive terminal sessions route strictly through the driver RPC stream (never external `sshd`). `stream.keepalive` keeps long-lived remote connections alive across load balancers with fixed idle TCP timeouts.
 
 ---
 
-## 4. Error codes
+## 4. Error codes and sentinel semantics
 
-| Code | Sentinel error | Meaning |
-| --- | --- | --- |
-| `-32700` | — | JSON parse error |
-| `-32600` | — | Invalid JSON-RPC request |
-| `-32601` | — | Method not found |
-| `-32602` | `ErrInvalidParams` | Invalid method parameters |
-| `-32603` | — | Internal driver error |
-| `-32001` | `ErrUnsupportedVersion` | Protocol version mismatch during `driver.handshake` |
-| `-32002` | `ErrNotSupported` | Optional method not supported by this driver |
-| `-32003` | `ErrNotFound` | Referenced sandbox or PTY does not exist |
-| `-32004` | `ErrInsufficientIsolation` | Driver cannot satisfy requested `min_isolation` |
-| `-32005` | `ErrPathViolation` | Path traversal, escaping symlink, or forbidden path |
-| `-32006` | `ErrLimitExceeded` | Transfer, frame, or output limit exceeded |
-| `-32007` | `ErrSecretRejected` | Forbidden credential environment variable rejected |
+The canonical numeric error codes (`-32700`, `-32600`, `-32601`, `-32602`, `-32603`, and driver-specific `-32001` through `-32007`) and per-method error bindings are defined in `components.errors` of [`pkg/sandboxdriver/openrpc.json`](../../pkg/sandboxdriver/openrpc.json) and `ProtocolErrors()` in `pkg/sandboxdriver/spec_registry.go`.
 
-`RPCError.Unwrap()` maps `-32602` and `-32001` through `-32007` back to the exported sentinel errors so `errors.Is` works transparently across the stdio process boundary.
+Error-mapping semantics across the stdio process boundary:
+- Standard JSON-RPC 2.0 transport/framing errors (`-32700` parse error, `-32600` invalid request, `-32601` method not found, `-32603` internal driver error) remain wire-level `RPCError` values without a specific domain sentinel.
+- `RPCError.Unwrap()` and `ErrorToRPC()` bidirectionally map `-32602` (`ErrInvalidParams`) and `-32001` through `-32007` (`ErrUnsupportedVersion`, `ErrNotSupported`, `ErrNotFound`, `ErrInsufficientIsolation`, `ErrPathViolation`, `ErrLimitExceeded`, `ErrSecretRejected`) to exported Go sentinel errors so `errors.Is` works transparently across process boundaries.
 
 ---
 
 ## 5. Keepalives, isolation, supervision, and secret boundaries
 
-### Application keepalives (60–120 s)
+### Application keepalives (60-120 s)
 
 Production clients validate `KeepaliveInterval` within `[60s, 120s]` (`DefaultKeepaliveInterval = 60s`) via `ValidateKeepaliveInterval`. Once `driver.handshake` completes, `Client` periodically transmits `stream.keepalive` requests on the configured cadence so long-running `exec.run` and `pty.*` streams survive load-balancer idle timeouts. If consecutive keepalive probes fail or time out (`MaxMissedKeepalives`, default `2`), `Client` fails closed with `ErrDriverLost`, terminates the wedged driver subprocess tree, marks `remote.Provider` unhealthy, and transitions tracked sandboxes to `StateUnknown`. Short intervals require explicitly setting `AllowShortKeepaliveForTesting` in tests.
 
@@ -104,7 +81,7 @@ Production clients validate `KeepaliveInterval` within `[60s, 120s]` (`DefaultKe
 1. **Handshake (`Prerequisites` / `Connect`):** Confirms the driver advertises at least one valid isolation level whose rank satisfies the placement's `MinIsolation` (`I3` or `I4`).
 2. **Creation (`CreateSandbox` / `Launch`):** Explicitly rejects empty `realized_isolation` strings and verifies `sandbox.IsolationRank(realized_isolation) >= sandbox.IsolationRank(requiredMin)`. If the driver reports an empty, lower, or unrecognized isolation level, Zone 1 immediately issues `sandbox.destroy` to reap any partially provisioned sandbox and fails closed with `sandbox.ErrInsufficientIsolation`.
 
-**Security & isolation trust anchor:** Realized isolation (`I3`/`I4`) is **attested by the driver**. Zone 1 enforces the configured isolation floor against the levels the driver reports over JSON-RPC, rather than introspecting the remote hypervisor directly. The trust anchor is therefore the operator pinning the driver binary—an explicit executable path paired, ideally, with a verified content digest.
+**Security & isolation trust anchor:** Realized isolation (`I3`/`I4`) is **attested by the driver**. Zone 1 enforces the configured isolation floor against the levels the driver reports over JSON-RPC, rather than introspecting the remote hypervisor directly. The trust anchor is therefore the operator pinning the driver binary -- an explicit executable path paired, ideally, with a verified content digest.
 
 ### Additive `v1` capability and security extensions
 
@@ -139,7 +116,7 @@ Production clients validate `KeepaliveInterval` within `[60s, 120s]` (`DefaultKe
 `internal/sandbox/remote.Provider` supervises every remote sandbox from Zone 1:
 - Periodically polls `sandbox.status` whenever push `sandbox.state` notifications have not recently arrived, and unconditionally on every `PollInterval` when `RequireAttestationSource != ""` or an attestation failure is latched.
 - State validation (`IsValidState`) requires exact canonical state tokens (`"running"`, `"stopped"`, `"crashed"`, `"suspended"`, `"unknown"`) with no whitespace padding.
-- If `sandbox.status` fails (RPC error, timeout, malformed state value, or driver loss), Zone 1 records and emits **`StateUnknown` (`"unknown"`)**—never `"running"`.
+- If `sandbox.status` fails (RPC error, timeout, malformed state value, or driver loss), Zone 1 records and emits **`StateUnknown` (`"unknown"`)** -- never `"running"`.
 - `SuspendSandbox` requires `StateSuspended` and `ResumeSandbox` requires `StateRunning`; any empty, malformed, or unexpected state records and emits `StateUnknown` and returns an error.
 - Duplicate `sandbox_id` collisions on `CreateSandbox` are rejected without overwriting existing pollers, push `sandbox.state` notifications for untracked `sandbox_id`s are ignored, and ephemeral sandboxes created via `Launch()` are destroyed automatically upon command completion.
 - If the driver subprocess exits unexpectedly, closes stdio, emits an oversized frame, or misses consecutive keepalives, `Client` fails all in-flight and subsequent RPCs immediately with `ErrDriverLost`, marks the provider unhealthy, and transitions every tracked sandbox to `StateUnknown`.
@@ -155,7 +132,7 @@ Because a remote sandbox driver is a third-party, network-facing executable, `St
 
 #### Sandbox RPC environment scrubbing
 
-Backend API credentials needed to provision remote infrastructure belong strictly in Zone 2 or in the driver subprocess's explicit `DriverEnv`—never inside any sandbox. `pkg/sandboxdriver.SanitizeSandboxEnv` strips (and `ValidateSandboxEnv` / `RejectSecretEnv` rejects with `ErrSecretRejected` without echoing secret values) both:
+Backend API credentials needed to provision remote infrastructure belong strictly in Zone 2 or in the driver subprocess's explicit `DriverEnv` -- never inside any sandbox. `pkg/sandboxdriver.SanitizeSandboxEnv` strips (and `ValidateSandboxEnv` / `RejectSecretEnv` rejects with `ErrSecretRejected` without echoing secret values) both:
 - **Forbidden key names:** host-auth and credential keys (`TAWL_AUTH_TOKEN`, `TAWL_TOKEN`, `AWS_*`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `GITHUB_TOKEN`, `GH_TOKEN`, `*_SECRET`, `*_PASSWORD`, `*_PRIVATE_KEY`, `*_ACCESS_KEY`, `KUBECONFIG`, `SSH_AUTH_SOCK`, plus concatenated, hyphenated, dotted, and trailing-digit variants such as `APIKEY`, `MYSECRET`, `MYTOKEN`, `AUTHORIZATION`, `*_PASSPHRASE`, `*_PWD` excluding `OLDPWD`, and `SECRET1`) while preserving safe runtime variables (`PATH`, `HOME`, `TMPDIR`, `PWD`, `OLDPWD`, `TOKENIZER_PARALLELISM`, `TAWL_WSD_*`, etc.).
 - **Forbidden value patterns:** known credential prefixes and formats (`sk-*`, `ghp_*`/`gho_*`/`ghs_*`/`ghu_*`/`ghr_*`, `github_pat_*`, `glpat-*`, `AKIA`/`ASIA` key IDs, `AIza*`, `xox[baprs]-*`, PEM private key headers, case-insensitive `Bearer ` tokens, and credentialed URIs `scheme://user:pass@host`).
 

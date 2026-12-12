@@ -44,6 +44,14 @@ driver-arp-check:
     go vet ./...
     go test -race -count=1 ./...
 
+# Regenerate pkg/sandboxdriver/openrpc.json from pkg/sandboxdriver registry and types
+openrpc-gen:
+    cd tools/openrpcgen && go run . --out ../../pkg/sandboxdriver/openrpc.json
+
+# Verify tools/openrpcgen compiles cleanly and pkg/sandboxdriver/openrpc.json has zero drift
+openrpc-check:
+    cd tools/openrpcgen && go vet ./... && go test -count=1 ./...
+
 # Run tests for one package, e.g. `just test ./internal/web/`
 test pkg="./...":
     go test -count=1 {{pkg}}

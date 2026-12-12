@@ -1,0 +1,2541 @@
+{
+  "openrpc": "1.3.2",
+  "info": {
+    "title": "tawl Remote Sandbox Driver Protocol",
+    "version": "tawl.sandbox.driver/v1",
+    "description": "Published stdio NDJSON JSON-RPC 2.0 protocol for out-of-process remote sandbox drivers."
+  },
+  "methods": [
+    {
+      "name": "driver.handshake",
+      "summary": "Negotiate protocol version and driver capabilities.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "client_name",
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "client_version",
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "protocol_version",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "HandshakeResp",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/HandshakeResp"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/InvalidParams"
+        },
+        {
+          "$ref": "#/components/errors/UnsupportedVersion"
+        },
+        {
+          "$ref": "#/components/errors/Internal"
+        }
+      ],
+      "x-direction": "client-to-server"
+    },
+    {
+      "name": "sandbox.create",
+      "summary": "Provision a remote sandbox.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "denied_paths",
+          "schema": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        {
+          "name": "env",
+          "schema": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          }
+        },
+        {
+          "name": "limits",
+          "schema": {
+            "$ref": "#/components/schemas/ResourceLimits"
+          }
+        },
+        {
+          "name": "min_isolation",
+          "schema": {
+            "enum": [
+              "I0",
+              "I1",
+              "I2",
+              "I3",
+              "I4"
+            ],
+            "type": "string"
+          }
+        },
+        {
+          "name": "network",
+          "schema": {
+            "$ref": "#/components/schemas/NetworkConfig"
+          }
+        },
+        {
+          "name": "ro_paths",
+          "schema": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        {
+          "name": "sandbox_id",
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "work_dir",
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "CreateSandboxResp",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/CreateSandboxResp"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/InvalidParams"
+        },
+        {
+          "$ref": "#/components/errors/NotSupported"
+        },
+        {
+          "$ref": "#/components/errors/InsufficientIsolation"
+        },
+        {
+          "$ref": "#/components/errors/PathViolation"
+        },
+        {
+          "$ref": "#/components/errors/LimitExceeded"
+        },
+        {
+          "$ref": "#/components/errors/SecretRejected"
+        },
+        {
+          "$ref": "#/components/errors/Internal"
+        }
+      ],
+      "x-direction": "client-to-server"
+    },
+    {
+      "name": "sandbox.status",
+      "summary": "Query authoritative sandbox state.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "sandbox_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "StatusSandboxResp",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/StatusSandboxResp"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/InvalidParams"
+        },
+        {
+          "$ref": "#/components/errors/NotFound"
+        },
+        {
+          "$ref": "#/components/errors/Internal"
+        }
+      ],
+      "x-direction": "client-to-server"
+    },
+    {
+      "name": "sandbox.destroy",
+      "summary": "Idempotently tear down a remote sandbox.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "sandbox_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "DestroySandboxResp",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/DestroySandboxResp"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/InvalidParams"
+        },
+        {
+          "$ref": "#/components/errors/Internal"
+        }
+      ],
+      "x-direction": "client-to-server"
+    },
+    {
+      "name": "sandbox.suspend",
+      "summary": "Suspend a running sandbox.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "sandbox_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "SuspendSandboxResp",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/SuspendSandboxResp"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/InvalidParams"
+        },
+        {
+          "$ref": "#/components/errors/NotSupported"
+        },
+        {
+          "$ref": "#/components/errors/NotFound"
+        },
+        {
+          "$ref": "#/components/errors/Internal"
+        }
+      ],
+      "x-capability": "suspend_resume",
+      "x-direction": "client-to-server"
+    },
+    {
+      "name": "sandbox.resume",
+      "summary": "Resume a suspended sandbox.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "sandbox_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "ResumeSandboxResp",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/ResumeSandboxResp"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/InvalidParams"
+        },
+        {
+          "$ref": "#/components/errors/NotSupported"
+        },
+        {
+          "$ref": "#/components/errors/NotFound"
+        },
+        {
+          "$ref": "#/components/errors/Internal"
+        }
+      ],
+      "x-capability": "suspend_resume",
+      "x-direction": "client-to-server"
+    },
+    {
+      "name": "exec.run",
+      "summary": "Execute a bounded command inside a sandbox.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "argv",
+          "required": true,
+          "schema": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        {
+          "name": "cwd",
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "env",
+          "schema": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          }
+        },
+        {
+          "name": "max_output_bytes",
+          "schema": {
+            "type": "integer"
+          }
+        },
+        {
+          "name": "sandbox_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "stdin_b64",
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "timeout_ms",
+          "schema": {
+            "type": "integer"
+          }
+        }
+      ],
+      "result": {
+        "name": "ExecRunResp",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/ExecRunResp"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/InvalidParams"
+        },
+        {
+          "$ref": "#/components/errors/NotSupported"
+        },
+        {
+          "$ref": "#/components/errors/NotFound"
+        },
+        {
+          "$ref": "#/components/errors/LimitExceeded"
+        },
+        {
+          "$ref": "#/components/errors/SecretRejected"
+        },
+        {
+          "$ref": "#/components/errors/Internal"
+        }
+      ],
+      "x-capability": "exec",
+      "x-direction": "client-to-server"
+    },
+    {
+      "name": "fs.read",
+      "summary": "Read a bounded file slice inside a sandbox.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "limit",
+          "schema": {
+            "type": "integer"
+          }
+        },
+        {
+          "name": "offset",
+          "schema": {
+            "type": "integer"
+          }
+        },
+        {
+          "name": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "sandbox_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "FSReadResp",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/FSReadResp"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/InvalidParams"
+        },
+        {
+          "$ref": "#/components/errors/NotFound"
+        },
+        {
+          "$ref": "#/components/errors/PathViolation"
+        },
+        {
+          "$ref": "#/components/errors/LimitExceeded"
+        },
+        {
+          "$ref": "#/components/errors/Internal"
+        }
+      ],
+      "x-direction": "client-to-server"
+    },
+    {
+      "name": "fs.write",
+      "summary": "Atomically create or overwrite a file inside a sandbox.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "create_dirs",
+          "schema": {
+            "type": "boolean"
+          }
+        },
+        {
+          "name": "data_b64",
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "mode",
+          "schema": {
+            "type": "integer"
+          }
+        },
+        {
+          "name": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "sandbox_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "FSWriteResp",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/FSWriteResp"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/InvalidParams"
+        },
+        {
+          "$ref": "#/components/errors/NotFound"
+        },
+        {
+          "$ref": "#/components/errors/PathViolation"
+        },
+        {
+          "$ref": "#/components/errors/LimitExceeded"
+        },
+        {
+          "$ref": "#/components/errors/Internal"
+        }
+      ],
+      "x-direction": "client-to-server"
+    },
+    {
+      "name": "fs.edit",
+      "summary": "Apply targeted text replacements to a file inside a sandbox.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "edits",
+          "required": true,
+          "schema": {
+            "items": {
+              "$ref": "#/components/schemas/FSEditOp"
+            },
+            "type": "array"
+          }
+        },
+        {
+          "name": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "sandbox_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "FSEditResp",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/FSEditResp"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/InvalidParams"
+        },
+        {
+          "$ref": "#/components/errors/NotFound"
+        },
+        {
+          "$ref": "#/components/errors/PathViolation"
+        },
+        {
+          "$ref": "#/components/errors/LimitExceeded"
+        },
+        {
+          "$ref": "#/components/errors/Internal"
+        }
+      ],
+      "x-direction": "client-to-server"
+    },
+    {
+      "name": "fs.upload",
+      "summary": "Transfer a bounded file or git bundle into a sandbox.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "data_b64",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "dest_path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "is_bundle",
+          "schema": {
+            "type": "boolean"
+          }
+        },
+        {
+          "name": "mode",
+          "schema": {
+            "type": "integer"
+          }
+        },
+        {
+          "name": "sandbox_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "sha256",
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "FSUploadResp",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/FSUploadResp"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/InvalidParams"
+        },
+        {
+          "$ref": "#/components/errors/NotSupported"
+        },
+        {
+          "$ref": "#/components/errors/NotFound"
+        },
+        {
+          "$ref": "#/components/errors/PathViolation"
+        },
+        {
+          "$ref": "#/components/errors/LimitExceeded"
+        },
+        {
+          "$ref": "#/components/errors/Internal"
+        }
+      ],
+      "x-capability": "upload",
+      "x-direction": "client-to-server"
+    },
+    {
+      "name": "fs.download",
+      "summary": "Download files, a workspace snapshot, or a git bundle.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "as_git_bundle",
+          "schema": {
+            "type": "boolean"
+          }
+        },
+        {
+          "name": "base_ref",
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "ignore_dirs",
+          "schema": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        {
+          "name": "include_git_internals",
+          "schema": {
+            "type": "boolean"
+          }
+        },
+        {
+          "name": "max_bytes",
+          "schema": {
+            "type": "integer"
+          }
+        },
+        {
+          "name": "paths",
+          "schema": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        {
+          "name": "sandbox_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "FSDownloadResp",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/FSDownloadResp"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/InvalidParams"
+        },
+        {
+          "$ref": "#/components/errors/NotSupported"
+        },
+        {
+          "$ref": "#/components/errors/NotFound"
+        },
+        {
+          "$ref": "#/components/errors/PathViolation"
+        },
+        {
+          "$ref": "#/components/errors/LimitExceeded"
+        },
+        {
+          "$ref": "#/components/errors/Internal"
+        }
+      ],
+      "x-capability": "download",
+      "x-direction": "client-to-server"
+    },
+    {
+      "name": "pty.open",
+      "summary": "Open an interactive PTY stream over the driver RPC transport.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "argv",
+          "schema": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        {
+          "name": "cols",
+          "schema": {
+            "type": "integer"
+          }
+        },
+        {
+          "name": "cwd",
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "env",
+          "schema": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          }
+        },
+        {
+          "name": "rows",
+          "schema": {
+            "type": "integer"
+          }
+        },
+        {
+          "name": "sandbox_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "PTYOpenResp",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/PTYOpenResp"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/InvalidParams"
+        },
+        {
+          "$ref": "#/components/errors/NotSupported"
+        },
+        {
+          "$ref": "#/components/errors/NotFound"
+        },
+        {
+          "$ref": "#/components/errors/SecretRejected"
+        },
+        {
+          "$ref": "#/components/errors/Internal"
+        }
+      ],
+      "x-capability": "pty",
+      "x-direction": "client-to-server"
+    },
+    {
+      "name": "pty.write",
+      "summary": "Send base64-encoded terminal input bytes to a PTY.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "data_b64",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "pty_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "sandbox_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "PTYWriteResp",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/PTYWriteResp"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/InvalidParams"
+        },
+        {
+          "$ref": "#/components/errors/NotSupported"
+        },
+        {
+          "$ref": "#/components/errors/NotFound"
+        },
+        {
+          "$ref": "#/components/errors/LimitExceeded"
+        },
+        {
+          "$ref": "#/components/errors/Internal"
+        }
+      ],
+      "x-capability": "pty",
+      "x-direction": "client-to-server"
+    },
+    {
+      "name": "pty.resize",
+      "summary": "Update terminal dimensions on an active PTY.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "cols",
+          "required": true,
+          "schema": {
+            "type": "integer"
+          }
+        },
+        {
+          "name": "pty_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "rows",
+          "required": true,
+          "schema": {
+            "type": "integer"
+          }
+        },
+        {
+          "name": "sandbox_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "PTYResizeResp",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/PTYResizeResp"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/InvalidParams"
+        },
+        {
+          "$ref": "#/components/errors/NotSupported"
+        },
+        {
+          "$ref": "#/components/errors/NotFound"
+        },
+        {
+          "$ref": "#/components/errors/Internal"
+        }
+      ],
+      "x-capability": "pty",
+      "x-direction": "client-to-server"
+    },
+    {
+      "name": "pty.close",
+      "summary": "Close an interactive PTY stream.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "pty_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "sandbox_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "PTYCloseResp",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/PTYCloseResp"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/InvalidParams"
+        },
+        {
+          "$ref": "#/components/errors/NotSupported"
+        },
+        {
+          "$ref": "#/components/errors/NotFound"
+        },
+        {
+          "$ref": "#/components/errors/Internal"
+        }
+      ],
+      "x-capability": "pty",
+      "x-direction": "client-to-server"
+    },
+    {
+      "name": "stream.attach",
+      "summary": "Attach or resume an ordered PTY notification stream.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "after_seq",
+          "schema": {
+            "type": "integer"
+          }
+        },
+        {
+          "name": "sandbox_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "stream_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "StreamAttachResp",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/StreamAttachResp"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/InvalidParams"
+        },
+        {
+          "$ref": "#/components/errors/NotSupported"
+        },
+        {
+          "$ref": "#/components/errors/NotFound"
+        },
+        {
+          "$ref": "#/components/errors/Internal"
+        }
+      ],
+      "x-capability": "stream_resume",
+      "x-direction": "client-to-server"
+    },
+    {
+      "name": "stream.keepalive",
+      "summary": "Application-level keepalive heartbeat.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "sent_at",
+          "required": true,
+          "schema": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        {
+          "name": "seq",
+          "required": true,
+          "schema": {
+            "type": "integer"
+          }
+        }
+      ],
+      "result": {
+        "name": "KeepaliveResp",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/KeepaliveResp"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/InvalidParams"
+        },
+        {
+          "$ref": "#/components/errors/Internal"
+        }
+      ],
+      "x-direction": "client-to-server"
+    }
+  ],
+  "components": {
+    "schemas": {
+      "Attestation": {
+        "description": "Attestation reports provenance for a sandbox's realized isolation posture.",
+        "properties": {
+          "runtime": {
+            "type": "string"
+          },
+          "source": {
+            "enum": [
+              "control_plane",
+              "driver_probe"
+            ],
+            "type": "string"
+          },
+          "tier": {
+            "enum": [
+              "I0",
+              "I1",
+              "I2",
+              "I3",
+              "I4"
+            ],
+            "type": "string"
+          },
+          "verified_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "workload_ref": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "source"
+        ],
+        "type": "object"
+      },
+      "Capabilities": {
+        "description": "Capabilities declares optional and standard capabilities supported by a driver.",
+        "properties": {
+          "download": {
+            "type": "boolean"
+          },
+          "egress_credential_injection": {
+            "type": "boolean"
+          },
+          "exec": {
+            "type": "boolean"
+          },
+          "git_workspace": {
+            "default": true,
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "named_egress_profiles": {
+            "type": "boolean"
+          },
+          "path_policy": {
+            "enum": [
+              "",
+              "none",
+              "ro_mounts",
+              "enforced"
+            ],
+            "type": "string"
+          },
+          "pty": {
+            "type": "boolean"
+          },
+          "push_state": {
+            "type": "boolean"
+          },
+          "stream_resume": {
+            "type": "boolean"
+          },
+          "suspend_resume": {
+            "type": "boolean"
+          },
+          "upload": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "exec",
+          "upload",
+          "download",
+          "pty",
+          "suspend_resume",
+          "push_state"
+        ],
+        "type": "object"
+      },
+      "CreateSandboxReq": {
+        "description": "CreateSandboxReq requests provisioning a remote sandbox (sandbox.create).",
+        "properties": {
+          "denied_paths": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "env": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "limits": {
+            "$ref": "#/components/schemas/ResourceLimits"
+          },
+          "min_isolation": {
+            "enum": [
+              "I0",
+              "I1",
+              "I2",
+              "I3",
+              "I4"
+            ],
+            "type": "string"
+          },
+          "network": {
+            "$ref": "#/components/schemas/NetworkConfig"
+          },
+          "ro_paths": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "sandbox_id": {
+            "type": "string"
+          },
+          "work_dir": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "CreateSandboxResp": {
+        "description": "CreateSandboxResp reports the provisioned sandbox identity and realized isolation.",
+        "properties": {
+          "attestation": {
+            "$ref": "#/components/schemas/Attestation"
+          },
+          "realized_isolation": {
+            "enum": [
+              "I0",
+              "I1",
+              "I2",
+              "I3",
+              "I4"
+            ],
+            "type": "string"
+          },
+          "remote_ref": {
+            "type": "string"
+          },
+          "sandbox_id": {
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "running",
+              "stopped",
+              "crashed",
+              "suspended",
+              "unknown"
+            ],
+            "type": "string"
+          },
+          "work_dir": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sandbox_id",
+          "realized_isolation",
+          "state"
+        ],
+        "type": "object"
+      },
+      "DestroySandboxReq": {
+        "description": "DestroySandboxReq tears down a remote sandbox cleanly (sandbox.destroy).",
+        "properties": {
+          "sandbox_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sandbox_id"
+        ],
+        "type": "object"
+      },
+      "DestroySandboxResp": {
+        "description": "DestroySandboxResp acknowledges idempotent sandbox teardown.",
+        "properties": {
+          "destroyed": {
+            "type": "boolean"
+          },
+          "sandbox_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sandbox_id",
+          "destroyed"
+        ],
+        "type": "object"
+      },
+      "DownloadEntry": {
+        "description": "DownloadEntry describes a single file, symlink, directory, or special entry captured during fs.download without following symlinks.",
+        "properties": {
+          "data_b64": {
+            "type": "string"
+          },
+          "kind": {
+            "description": "\"file\" | \"symlink\" | \"dir\" | \"other\"",
+            "enum": [
+              "file",
+              "symlink",
+              "dir",
+              "other"
+            ],
+            "type": "string"
+          },
+          "mode": {
+            "type": "integer"
+          },
+          "path": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "symlink_target": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "ExecRunReq": {
+        "description": "ExecRunReq executes a bounded command inside a sandbox (exec.run).",
+        "properties": {
+          "argv": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "cwd": {
+            "type": "string"
+          },
+          "env": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "max_output_bytes": {
+            "type": "integer"
+          },
+          "sandbox_id": {
+            "type": "string"
+          },
+          "stdin_b64": {
+            "type": "string"
+          },
+          "timeout_ms": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "sandbox_id",
+          "argv"
+        ],
+        "type": "object"
+      },
+      "ExecRunResp": {
+        "description": "ExecRunResp returns bounded command output and exit status.",
+        "properties": {
+          "duration_ms": {
+            "type": "integer"
+          },
+          "exit_code": {
+            "type": "integer"
+          },
+          "stderr_b64": {
+            "type": "string"
+          },
+          "stdout_b64": {
+            "type": "string"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "exit_code",
+          "duration_ms"
+        ],
+        "type": "object"
+      },
+      "FSDownloadReq": {
+        "description": "FSDownloadReq downloads files, a full working-tree snapshot, or a git bundle (fs.download).",
+        "properties": {
+          "as_git_bundle": {
+            "type": "boolean"
+          },
+          "base_ref": {
+            "type": "string"
+          },
+          "ignore_dirs": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "include_git_internals": {
+            "type": "boolean"
+          },
+          "max_bytes": {
+            "type": "integer"
+          },
+          "paths": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "sandbox_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sandbox_id"
+        ],
+        "type": "object"
+      },
+      "FSDownloadResp": {
+        "description": "FSDownloadResp returns either a base64 git bundle (DataB64) or structured workspace entries.",
+        "properties": {
+          "data_b64": {
+            "type": "string"
+          },
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/DownloadEntry"
+            },
+            "type": "array"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "FSEditOp": {
+        "description": "FSEditOp describes one exact text replacement inside fs.edit.",
+        "properties": {
+          "new_text": {
+            "type": "string"
+          },
+          "old_text": {
+            "type": "string"
+          },
+          "replace_all": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "old_text",
+          "new_text"
+        ],
+        "type": "object"
+      },
+      "FSEditReq": {
+        "description": "FSEditReq applies targeted replacements to a file inside a sandbox (fs.edit).",
+        "properties": {
+          "edits": {
+            "items": {
+              "$ref": "#/components/schemas/FSEditOp"
+            },
+            "type": "array"
+          },
+          "path": {
+            "type": "string"
+          },
+          "sandbox_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sandbox_id",
+          "path",
+          "edits"
+        ],
+        "type": "object"
+      },
+      "FSEditResp": {
+        "description": "FSEditResp reports replacement count and resulting file digest.",
+        "properties": {
+          "bytes_written": {
+            "type": "integer"
+          },
+          "replacements": {
+            "type": "integer"
+          },
+          "sha256": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "replacements",
+          "bytes_written",
+          "sha256"
+        ],
+        "type": "object"
+      },
+      "FSReadReq": {
+        "description": "FSReadReq reads a bounded file slice inside a sandbox (fs.read).",
+        "properties": {
+          "limit": {
+            "type": "integer"
+          },
+          "offset": {
+            "type": "integer"
+          },
+          "path": {
+            "type": "string"
+          },
+          "sandbox_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sandbox_id",
+          "path"
+        ],
+        "type": "object"
+      },
+      "FSReadResp": {
+        "description": "FSReadResp returns base64-encoded file bytes and metadata.",
+        "properties": {
+          "data_b64": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "integer"
+          },
+          "size": {
+            "type": "integer"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "size"
+        ],
+        "type": "object"
+      },
+      "FSUploadReq": {
+        "description": "FSUploadReq transfers a bounded file or git bundle into a sandbox (fs.upload).",
+        "properties": {
+          "data_b64": {
+            "type": "string"
+          },
+          "dest_path": {
+            "type": "string"
+          },
+          "is_bundle": {
+            "type": "boolean"
+          },
+          "mode": {
+            "type": "integer"
+          },
+          "sandbox_id": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sandbox_id",
+          "dest_path",
+          "data_b64"
+        ],
+        "type": "object"
+      },
+      "FSUploadResp": {
+        "description": "FSUploadResp confirms uploaded destination path, byte length, and SHA-256 digest.",
+        "properties": {
+          "bytes_written": {
+            "type": "integer"
+          },
+          "dest_path": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "dest_path",
+          "bytes_written",
+          "sha256"
+        ],
+        "type": "object"
+      },
+      "FSWriteReq": {
+        "description": "FSWriteReq atomically creates or overwrites a file inside a sandbox (fs.write).",
+        "properties": {
+          "create_dirs": {
+            "type": "boolean"
+          },
+          "data_b64": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "integer"
+          },
+          "path": {
+            "type": "string"
+          },
+          "sandbox_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sandbox_id",
+          "path"
+        ],
+        "type": "object"
+      },
+      "FSWriteResp": {
+        "description": "FSWriteResp confirms written bytes and SHA-256 content digest.",
+        "properties": {
+          "bytes_written": {
+            "type": "integer"
+          },
+          "sha256": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "bytes_written",
+          "sha256"
+        ],
+        "type": "object"
+      },
+      "HandshakeReq": {
+        "description": "HandshakeReq negotiates protocol compatibility during driver.handshake.",
+        "properties": {
+          "client_name": {
+            "type": "string"
+          },
+          "client_version": {
+            "type": "string"
+          },
+          "protocol_version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "protocol_version"
+        ],
+        "type": "object"
+      },
+      "HandshakeResp": {
+        "description": "HandshakeResp describes driver identity, isolation support, and capabilities.",
+        "properties": {
+          "capabilities": {
+            "$ref": "#/components/schemas/Capabilities"
+          },
+          "driver_version": {
+            "type": "string"
+          },
+          "isolation_levels": {
+            "items": {
+              "enum": [
+                "I0",
+                "I1",
+                "I2",
+                "I3",
+                "I4"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "keepalive_interval_sec": {
+            "maximum": 120,
+            "minimum": 60,
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "protocol_version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "protocol_version",
+          "name",
+          "driver_version",
+          "isolation_levels",
+          "capabilities",
+          "keepalive_interval_sec"
+        ],
+        "type": "object"
+      },
+      "KeepaliveNotif": {
+        "description": "KeepaliveNotif is a server-to-client keepalive notification (stream.keepalive).",
+        "properties": {
+          "sent_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "seq": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "seq",
+          "sent_at"
+        ],
+        "type": "object"
+      },
+      "KeepaliveReq": {
+        "description": "KeepaliveReq is an application-level keepalive heartbeat (stream.keepalive).",
+        "properties": {
+          "sent_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "seq": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "seq",
+          "sent_at"
+        ],
+        "type": "object"
+      },
+      "KeepaliveResp": {
+        "description": "KeepaliveResp acknowledges a keepalive heartbeat (stream.keepalive).",
+        "properties": {
+          "received_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "seq": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "seq",
+          "received_at"
+        ],
+        "type": "object"
+      },
+      "NetworkConfig": {
+        "description": "NetworkConfig conveys requested egress policy parameters to a remote sandbox.",
+        "properties": {
+          "allowed_domains": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "block_direct_egress": {
+            "type": "boolean"
+          },
+          "block_host_loopback": {
+            "type": "boolean"
+          },
+          "delegate_egress_credentials": {
+            "type": "boolean"
+          },
+          "egress_profile": {
+            "maxLength": 128,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "PTYCloseReq": {
+        "description": "PTYCloseReq closes an interactive PTY stream (pty.close).",
+        "properties": {
+          "pty_id": {
+            "type": "string"
+          },
+          "sandbox_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sandbox_id",
+          "pty_id"
+        ],
+        "type": "object"
+      },
+      "PTYCloseResp": {
+        "description": "PTYCloseResp acknowledges PTY teardown.",
+        "properties": {},
+        "type": "object"
+      },
+      "PTYExitNotif": {
+        "description": "PTYExitNotif is a server-to-client notification signaling PTY process exit (pty.exit).",
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "exit_code": {
+            "type": "integer"
+          },
+          "pty_id": {
+            "type": "string"
+          },
+          "sandbox_id": {
+            "type": "string"
+          },
+          "seq": {
+            "type": "integer"
+          },
+          "stream_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sandbox_id",
+          "pty_id",
+          "exit_code"
+        ],
+        "type": "object"
+      },
+      "PTYOpenReq": {
+        "description": "PTYOpenReq opens an interactive PTY stream over the driver RPC transport (pty.open).",
+        "properties": {
+          "argv": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "cols": {
+            "type": "integer"
+          },
+          "cwd": {
+            "type": "string"
+          },
+          "env": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "rows": {
+            "type": "integer"
+          },
+          "sandbox_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sandbox_id"
+        ],
+        "type": "object"
+      },
+      "PTYOpenResp": {
+        "description": "PTYOpenResp returns the opaque PTY handle identifier and optional resumable stream ID.",
+        "properties": {
+          "pty_id": {
+            "type": "string"
+          },
+          "stream_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "pty_id"
+        ],
+        "type": "object"
+      },
+      "PTYOutputNotif": {
+        "description": "PTYOutputNotif is a server-to-client notification carrying base64 PTY output (pty.output).",
+        "properties": {
+          "data_b64": {
+            "type": "string"
+          },
+          "pty_id": {
+            "type": "string"
+          },
+          "sandbox_id": {
+            "type": "string"
+          },
+          "seq": {
+            "type": "integer"
+          },
+          "stream_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sandbox_id",
+          "pty_id",
+          "data_b64"
+        ],
+        "type": "object"
+      },
+      "PTYResizeReq": {
+        "description": "PTYResizeReq updates terminal dimensions on an active PTY (pty.resize).",
+        "properties": {
+          "cols": {
+            "type": "integer"
+          },
+          "pty_id": {
+            "type": "string"
+          },
+          "rows": {
+            "type": "integer"
+          },
+          "sandbox_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sandbox_id",
+          "pty_id",
+          "cols",
+          "rows"
+        ],
+        "type": "object"
+      },
+      "PTYResizeResp": {
+        "description": "PTYResizeResp acknowledges a PTY resize request.",
+        "properties": {},
+        "type": "object"
+      },
+      "PTYWriteReq": {
+        "description": "PTYWriteReq sends base64-encoded terminal input bytes to a PTY (pty.write).",
+        "properties": {
+          "data_b64": {
+            "type": "string"
+          },
+          "pty_id": {
+            "type": "string"
+          },
+          "sandbox_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sandbox_id",
+          "pty_id",
+          "data_b64"
+        ],
+        "type": "object"
+      },
+      "PTYWriteResp": {
+        "description": "PTYWriteResp acknowledges bytes written to the PTY.",
+        "properties": {
+          "bytes_written": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "bytes_written"
+        ],
+        "type": "object"
+      },
+      "RPCError": {
+        "description": "RPCError is a structured JSON-RPC 2.0 error returned over the wire.",
+        "properties": {
+          "code": {
+            "type": "integer"
+          },
+          "data": {
+            "description": "Optional structured error payload."
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ],
+        "type": "object"
+      },
+      "ResourceLimits": {
+        "description": "ResourceLimits conveys requested compute and storage limits to a remote sandbox.",
+        "properties": {
+          "max_cpu_percent": {
+            "type": "integer"
+          },
+          "max_file_size_bytes": {
+            "type": "integer"
+          },
+          "max_memory_bytes": {
+            "type": "integer"
+          },
+          "max_pids": {
+            "type": "integer"
+          },
+          "max_workspace_bytes": {
+            "type": "integer"
+          },
+          "tmpfs_size_bytes": {
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "ResumeSandboxReq": {
+        "description": "ResumeSandboxReq requests resuming a suspended sandbox (sandbox.resume).",
+        "properties": {
+          "sandbox_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sandbox_id"
+        ],
+        "type": "object"
+      },
+      "ResumeSandboxResp": {
+        "description": "ResumeSandboxResp reports post-resume state.",
+        "properties": {
+          "sandbox_id": {
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "running",
+              "stopped",
+              "crashed",
+              "suspended",
+              "unknown"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "sandbox_id",
+          "state"
+        ],
+        "type": "object"
+      },
+      "SandboxStateNotif": {
+        "description": "SandboxStateNotif is a server-to-client authoritative sandbox state transition (sandbox.state).",
+        "properties": {
+          "detail": {
+            "type": "string"
+          },
+          "exit_code": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "observed_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "sandbox_id": {
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "running",
+              "stopped",
+              "crashed",
+              "suspended",
+              "unknown"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "sandbox_id",
+          "state",
+          "observed_at"
+        ],
+        "type": "object"
+      },
+      "StatusSandboxReq": {
+        "description": "StatusSandboxReq queries authoritative sandbox state (sandbox.status).",
+        "properties": {
+          "sandbox_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sandbox_id"
+        ],
+        "type": "object"
+      },
+      "StatusSandboxResp": {
+        "description": "StatusSandboxResp reports authoritative sandbox state (sandbox.status).",
+        "properties": {
+          "attestation": {
+            "$ref": "#/components/schemas/Attestation"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "exit_code": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "observed_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "sandbox_id": {
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "running",
+              "stopped",
+              "crashed",
+              "suspended",
+              "unknown"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "sandbox_id",
+          "state",
+          "observed_at"
+        ],
+        "type": "object"
+      },
+      "StreamAttachReq": {
+        "description": "StreamAttachReq attaches or resumes an ordered PTY notification stream (stream.attach).",
+        "properties": {
+          "after_seq": {
+            "type": "integer"
+          },
+          "sandbox_id": {
+            "type": "string"
+          },
+          "stream_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sandbox_id",
+          "stream_id"
+        ],
+        "type": "object"
+      },
+      "StreamAttachResp": {
+        "description": "StreamAttachResp reports the replay cursor and status of an attached stream (stream.attach).",
+        "properties": {
+          "earliest_seq": {
+            "type": "integer"
+          },
+          "exit_code": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "exited": {
+            "type": "boolean"
+          },
+          "next_seq": {
+            "type": "integer"
+          },
+          "pty_id": {
+            "type": "string"
+          },
+          "sandbox_id": {
+            "type": "string"
+          },
+          "stream_id": {
+            "type": "string"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "sandbox_id",
+          "stream_id"
+        ],
+        "type": "object"
+      },
+      "SuspendSandboxReq": {
+        "description": "SuspendSandboxReq requests suspending a sandbox (sandbox.suspend).",
+        "properties": {
+          "sandbox_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sandbox_id"
+        ],
+        "type": "object"
+      },
+      "SuspendSandboxResp": {
+        "description": "SuspendSandboxResp reports post-suspend state.",
+        "properties": {
+          "sandbox_id": {
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "running",
+              "stopped",
+              "crashed",
+              "suspended",
+              "unknown"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "sandbox_id",
+          "state"
+        ],
+        "type": "object"
+      },
+      "WireMessage": {
+        "description": "WireMessage is the unified NDJSON JSON-RPC 2.0 envelope used on stdio.",
+        "oneOf": [
+          {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "result"
+                  ]
+                },
+                {
+                  "required": [
+                    "error"
+                  ]
+                }
+              ]
+            },
+            "required": [
+              "jsonrpc",
+              "id",
+              "method"
+            ],
+            "title": "Request"
+          },
+          {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "required": [
+                    "result"
+                  ]
+                },
+                {
+                  "required": [
+                    "error"
+                  ]
+                }
+              ]
+            },
+            "required": [
+              "jsonrpc",
+              "method"
+            ],
+            "title": "Notification"
+          },
+          {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "method"
+                  ]
+                },
+                {
+                  "required": [
+                    "error"
+                  ]
+                }
+              ]
+            },
+            "required": [
+              "jsonrpc",
+              "id",
+              "result"
+            ],
+            "title": "SuccessResponse"
+          },
+          {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "method"
+                  ]
+                },
+                {
+                  "required": [
+                    "result"
+                  ]
+                }
+              ]
+            },
+            "required": [
+              "jsonrpc",
+              "id",
+              "error"
+            ],
+            "title": "ErrorResponse"
+          }
+        ],
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/RPCError"
+          },
+          "id": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "jsonrpc": {
+            "const": "2.0",
+            "type": "string"
+          },
+          "method": {
+            "type": "string"
+          },
+          "params": {
+            "type": [
+              "object",
+              "array",
+              "null"
+            ]
+          },
+          "result": {
+            "description": "Arbitrary JSON result value on success responses."
+          }
+        },
+        "required": [
+          "jsonrpc"
+        ],
+        "type": "object"
+      }
+    },
+    "errors": {
+      "InsufficientIsolation": {
+        "code": -32004,
+        "message": "sandbox driver isolation level is insufficient"
+      },
+      "Internal": {
+        "code": -32603,
+        "message": "Internal driver error"
+      },
+      "InvalidParams": {
+        "code": -32602,
+        "message": "invalid sandbox driver parameters"
+      },
+      "InvalidRequest": {
+        "code": -32600,
+        "message": "Invalid JSON-RPC request"
+      },
+      "LimitExceeded": {
+        "code": -32006,
+        "message": "sandbox limit exceeded"
+      },
+      "MethodNotFound": {
+        "code": -32601,
+        "message": "Method not found"
+      },
+      "NotFound": {
+        "code": -32003,
+        "message": "sandbox driver resource not found"
+      },
+      "NotSupported": {
+        "code": -32002,
+        "message": "sandbox driver operation not supported"
+      },
+      "ParseError": {
+        "code": -32700,
+        "message": "JSON parse error"
+      },
+      "PathViolation": {
+        "code": -32005,
+        "message": "sandbox path policy or traversal violation"
+      },
+      "SecretRejected": {
+        "code": -32007,
+        "message": "forbidden credential environment variable rejected"
+      },
+      "UnsupportedVersion": {
+        "code": -32001,
+        "message": "unsupported sandbox driver protocol version"
+      }
+    }
+  },
+  "x-notifications": [
+    {
+      "name": "pty.output",
+      "summary": "Ordered base64 PTY output chunk.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "data_b64",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "pty_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "sandbox_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "seq",
+          "schema": {
+            "type": "integer"
+          }
+        },
+        {
+          "name": "stream_id",
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "x-capability": "pty",
+      "x-direction": "server-to-client"
+    },
+    {
+      "name": "pty.exit",
+      "summary": "Terminal exit status for an active PTY.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "error",
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "exit_code",
+          "required": true,
+          "schema": {
+            "type": "integer"
+          }
+        },
+        {
+          "name": "pty_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "sandbox_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "seq",
+          "schema": {
+            "type": "integer"
+          }
+        },
+        {
+          "name": "stream_id",
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "x-capability": "pty",
+      "x-direction": "server-to-client"
+    },
+    {
+      "name": "sandbox.state",
+      "summary": "Authoritative sandbox state transition.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "detail",
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "exit_code",
+          "schema": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        {
+          "name": "observed_at",
+          "required": true,
+          "schema": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        {
+          "name": "sandbox_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "state",
+          "required": true,
+          "schema": {
+            "enum": [
+              "running",
+              "stopped",
+              "crashed",
+              "suspended",
+              "unknown"
+            ],
+            "type": "string"
+          }
+        }
+      ],
+      "x-capability": "push_state",
+      "x-direction": "server-to-client"
+    },
+    {
+      "name": "stream.keepalive",
+      "summary": "Optional server-originated keepalive heartbeat.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "sent_at",
+          "required": true,
+          "schema": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        {
+          "name": "seq",
+          "required": true,
+          "schema": {
+            "type": "integer"
+          }
+        }
+      ],
+      "x-direction": "server-to-client"
+    }
+  ],
+  "x-transport": {
+    "framing": "ndjson-stdio",
+    "jsonrpc_version": "2.0",
+    "max_message_bytes": 67108864
+  }
+}
