@@ -1385,11 +1385,13 @@ func (r *Registry) runBashRemote(ctx context.Context, callID, command, relCwd st
 
 	timedOut := false
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) || (execCtx.Err() != nil && errors.Is(execCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil) {
+		if ctx.Err() == nil && (errors.Is(err, context.DeadlineExceeded) ||
+			errors.Is(err, sandboxdriver.ErrTimeout) ||
+			errors.Is(execCtx.Err(), context.DeadlineExceeded)) {
 			timedOut = true
-		} else {
+		} else if ctx.Err() == nil {
 			var rpcErr *sandboxdriver.RPCError
-			if errors.As(err, &rpcErr) && strings.Contains(strings.ToLower(rpcErr.Message), "deadline exceeded") && ctx.Err() == nil {
+			if errors.As(err, &rpcErr) && rpcErr.Code == sandboxdriver.ErrCodeTimeout {
 				timedOut = true
 			}
 		}

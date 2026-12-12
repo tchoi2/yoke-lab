@@ -198,10 +198,25 @@ func (o *Orchestrator) Terminate(ctx context.Context, agentID string) error {
 			_ = adp.Sleep(ctx, agt.ID)
 		}
 	}
+	// Fix #4b: attempt a best-effort Zone 1 snapshot before forcefully destroying a live remote sandbox,
+	// recording any failure as a C6 agent event + durable outbox notice + env.LastError so lost work is visible.
+	snapErr, snapNotice := o.snapshotBeforeTerminate(ctx, agt)
+	reapNote := ""
+	if snapErr != nil {
+		reapNote = "terminate snapshot failed (unsnapshotted work may be lost): " + snapErr.Error()
+	}
 	o.clearAwake(agt.ID)
+	o.reapRemoteSandboxWithNote(ctx, agt.ID, false, "terminate", reapNote)
 	o.notifySessionEnded(agt.ActiveSessionID)
 	if fence, ok := o.leader.Fence(); ok && agt.State != store.AgentStateRetired {
-		o.checkLeaseLost(o.cfg.Store.TransitionAgentState(fence, agt.ID, store.AgentStateSleeping, "", nil, o.now()))
+		var outboxItems []store.OutboxItem
+		if snapNotice != nil {
+			outboxItems = []store.OutboxItem{*snapNotice}
+		}
+		o.checkLeaseLost(o.cfg.Store.TransitionAgentState(fence, agt.ID, store.AgentStateSleeping, "", outboxItems, o.now()))
+		if len(outboxItems) > 0 {
+			o.notifyOutbox()
+		}
 	}
 	return nil
 }
@@ -218,26 +233,32 @@ func (o *Orchestrator) CancelTask(ctx context.Context, taskID string) (store.Tas
 }
 
 // PrepareRetire validates child_policy (failing closed on reject_if_active BEFORE stopping handles)
-// and cancels/sleeps any live managed adapter handles in the retire set.
+// and cancels/sleeps any live managed adapter handles in the retire set WITHOUT deleting Zone 1
+// snapshots (snapshots are deleted strictly after store.RetireAgent commits).
 func (o *Orchestrator) PrepareRetire(ctx context.Context, agentID string, childPolicy store.RetireChildPolicy) (store.RetireChildPolicy, error) {
+	policy, _, err := o.prepareRetireWithTargets(ctx, agentID, childPolicy)
+	return policy, err
+}
+
+func (o *Orchestrator) prepareRetireWithTargets(ctx context.Context, agentID string, childPolicy store.RetireChildPolicy) (store.RetireChildPolicy, []string, error) {
 	policy, err := store.ValidateRetireChildPolicy(childPolicy)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	agt, err := o.cfg.Store.GetAgent(strings.TrimSpace(agentID))
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	targets := []store.Agent{}
 	if policy == store.RetireCascade || policy == store.RetireRejectIfActive {
 		tree, terr := o.cfg.Store.GetAgentTree(agt.ID, map[bool]int{true: 1000, false: 1}[policy == store.RetireCascade])
 		if terr != nil {
-			return "", terr
+			return "", nil, terr
 		}
 		if policy == store.RetireRejectIfActive {
 			for _, ch := range tree.Children {
 				if ch.Agent.State != store.AgentStateRetired {
-					return "", fmt.Errorf("agent %q has active children: %w", agt.ID, store.ErrActiveChildren)
+					return "", nil, fmt.Errorf("agent %q has active children: %w", agt.ID, store.ErrActiveChildren)
 				}
 			}
 		} else {
@@ -247,12 +268,15 @@ func (o *Orchestrator) PrepareRetire(ctx context.Context, agentID string, childP
 	if policy != store.RetireCascade && agt.State != store.AgentStateRetired {
 		targets = []store.Agent{agt}
 	}
+	targetIDs := make([]string, 0, len(targets))
 	for _, t := range targets {
+		targetIDs = append(targetIDs, t.ID)
 		o.mu.Lock()
 		h, live := o.awake[t.ID]
 		_, inflight := o.inFlight[t.ID]
 		o.mu.Unlock()
 		if !live && !inflight {
+			o.reapRemoteSandbox(ctx, t.ID, false, "retire")
 			o.notifySessionEnded(t.ActiveSessionID)
 			continue
 		}
@@ -265,18 +289,43 @@ func (o *Orchestrator) PrepareRetire(ctx context.Context, agentID string, childP
 			}
 		}
 		o.clearAwake(t.ID)
+		o.reapRemoteSandbox(ctx, t.ID, false, "retire")
 		o.notifySessionEnded(t.ActiveSessionID)
 	}
-	return policy, nil
+	return policy, targetIDs, nil
 }
 
-// RetireAgent tears down live managed handles and atomically retires agent(s) in store.Store.
-func (o *Orchestrator) RetireAgent(ctx context.Context, agentID string, childPolicy store.RetireChildPolicy) (store.Agent, error) {
-	policy, err := o.PrepareRetire(ctx, agentID, childPolicy)
+// RetireAgentWithCommit unifies direct Orchestrator.RetireAgent and the HTTP API retire
+// endpoint onto ONE shared post-commit cleanup code path (Fix #7): live handles are prepared
+// first without deleting snapshots, commitFn atomically commits retirement, and Zone 1 remote
+// workspace snapshots/worktrees/manifests are deleted strictly AFTER commitFn returns nil.
+func (o *Orchestrator) RetireAgentWithCommit(
+	ctx context.Context,
+	agentID string,
+	childPolicy store.RetireChildPolicy,
+	commitFn func(store.RetireChildPolicy) (store.Agent, error),
+) (store.Agent, error) {
+	policy, targetIDs, err := o.prepareRetireWithTargets(ctx, agentID, childPolicy)
 	if err != nil {
 		return store.Agent{}, err
 	}
-	return o.cfg.Store.RetireAgent(strings.TrimSpace(agentID), policy, o.now())
+	if commitFn == nil {
+		commitFn = func(p store.RetireChildPolicy) (store.Agent, error) {
+			return o.cfg.Store.RetireAgent(strings.TrimSpace(agentID), p, o.now())
+		}
+	}
+	retired, err := commitFn(policy)
+	if err != nil {
+		return store.Agent{}, err
+	}
+	o.cleanupRetiredRemoteWorkspaces(ctx, targetIDs)
+	return retired, nil
+}
+
+// RetireAgent tears down live managed handles, atomically retires agent(s) in store.Store,
+// and cleans up persisted Zone 1 remote workspace snapshots ONLY AFTER retire commits (Fix #7).
+func (o *Orchestrator) RetireAgent(ctx context.Context, agentID string, childPolicy store.RetireChildPolicy) (store.Agent, error) {
+	return o.RetireAgentWithCommit(ctx, agentID, childPolicy, nil)
 }
 
 func collectRetireTargetsBottomUp(node *store.AgentTreeNode, out *[]store.Agent) {

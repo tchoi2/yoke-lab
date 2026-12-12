@@ -111,3 +111,57 @@ func TestServerFlagRejectedForWSD(t *testing.T) {
 		}
 	}
 }
+
+func TestProductionRemoteDriversStaticValidationAndLazyWiring(t *testing.T) {
+	tmp := t.TempDir()
+
+	// 1. Missing binary fails statically at startup with zero network calls.
+	cfgBadBin := config.Default()
+	cfgBadBin.Sandbox = config.SandboxConfig{
+		DefaultDriver: "cloud",
+		Drivers: []config.SandboxDriverConfig{
+			{Name: "cloud", Bin: filepath.Join(tmp, "nonexistent-driver-bin")},
+		},
+	}
+	if _, _, err := newProductionRemoteDrivers(cfgBadBin); err == nil {
+		t.Fatal("expected static binary validation error for missing driver bin")
+	}
+
+	// 2. Executable script that exits 99 if ever invoked proves lazy startup NEVER spawns it.
+	marker := filepath.Join(tmp, "must-not-run")
+	drvBin := filepath.Join(tmp, "lazy-driver")
+	script := "#!/bin/sh\ntouch " + marker + "\nexit 99\n"
+	if err := os.WriteFile(drvBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgGood := config.Default()
+	cfgGood.DataDir = filepath.Join(tmp, "data")
+	cfgGood.Sandbox = config.SandboxConfig{
+		DefaultDriver: "cloud",
+		IdleTimeout:   "10m",
+		Drivers: []config.SandboxDriverConfig{
+			{
+				Name:                       "cloud",
+				Bin:                        drvBin,
+				MinIsolation:               "I3",
+				AllowUnenforcedDeniedPaths: true,
+			},
+		},
+	}
+	drvCfgs, provs, err := newProductionRemoteDrivers(cfgGood)
+	if err != nil {
+		t.Fatalf("newProductionRemoteDrivers: %v", err)
+	}
+	t.Cleanup(func() {
+		for _, p := range provs {
+			_ = p.Close()
+		}
+	})
+	if len(drvCfgs) != 1 || drvCfgs[0].Name != "cloud" || !drvCfgs[0].AllowUnenforcedDeniedPaths {
+		t.Fatalf("unexpected remote driver configs: %+v", drvCfgs)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("driver binary MUST NOT be executed during static startup wiring")
+	}
+}

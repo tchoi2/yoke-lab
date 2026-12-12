@@ -30,6 +30,7 @@ type Capabilities struct {
 	Fork            bool `json:"fork"`
 	NativeResume    bool `json:"native_resume"`
 	PermissionSTDIO bool `json:"permission_stdio"`
+	RemoteExecutor  bool `json:"remote_executor,omitempty"`
 }
 
 // HarnessDescriptor is pure data describing a harness's transport, policy slots, and capabilities.

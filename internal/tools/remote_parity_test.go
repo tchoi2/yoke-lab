@@ -371,13 +371,32 @@ func TestRemoteBashTimeoutBoundsSpillAndEnvScrub(t *testing.T) {
 		t.Fatalf("timeout took too long: %v", time.Since(t0))
 	}
 
-	// Driver returning RPC deadline exceeded error also maps cleanly to timeout parity.
+	// Driver returning typed RPC timeout error (ErrCodeTimeout / ErrTimeout) maps cleanly to timeout parity.
 	stub.execFn = func(_ context.Context, _ executor.ExecReq) (executor.ExecResp, error) {
-		return executor.ExecResp{}, &sandboxdriver.RPCError{Code: sandboxdriver.ErrCodeInternal, Message: "context deadline exceeded"}
+		return executor.ExecResp{}, &sandboxdriver.RPCError{Code: sandboxdriver.ErrCodeTimeout, Message: "command timed out"}
 	}
 	res = reg.Execute(ctx, "call_to2", "bash", json.RawMessage(`{"command":"sleep 30","timeout_sec":2}`))
 	if !res.IsError || !strings.Contains(res.OutputText, "[TIMEOUT after 2s") {
-		t.Fatalf("expected RPC timeout parity, got %+v", res)
+		t.Fatalf("expected typed RPC ErrCodeTimeout parity, got %+v", res)
+	}
+
+	// Wrapped sandboxdriver.ErrTimeout also maps cleanly via typed errors.Is check.
+	stub.execFn = func(_ context.Context, _ executor.ExecReq) (executor.ExecResp, error) {
+		return executor.ExecResp{}, fmt.Errorf("driver exec: %w", sandboxdriver.ErrTimeout)
+	}
+	res = reg.Execute(ctx, "call_to3", "bash", json.RawMessage(`{"command":"sleep 30","timeout_sec":2}`))
+	if !res.IsError || !strings.Contains(res.OutputText, "[TIMEOUT after 2s") {
+		t.Fatalf("expected typed ErrTimeout parity, got %+v", res)
+	}
+
+	// Unrelated internal RPCError whose message happens to contain "deadline exceeded"
+	// MUST NOT be misclassified via string matching as a bash command timeout.
+	stub.execFn = func(_ context.Context, _ executor.ExecReq) (executor.ExecResp, error) {
+		return executor.ExecResp{}, &sandboxdriver.RPCError{Code: sandboxdriver.ErrCodeInternal, Message: "upstream storage deadline exceeded"}
+	}
+	res = reg.Execute(ctx, "call_to4", "bash", json.RawMessage(`{"command":"echo hi","timeout_sec":2}`))
+	if !res.IsError || strings.Contains(res.OutputText, "[TIMEOUT") {
+		t.Fatalf("internal RPCError must not be string-matched as bash timeout, got %+v", res)
 	}
 
 	// 3. Output byte cap + host spill file with spill pointer.

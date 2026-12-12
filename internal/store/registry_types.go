@@ -246,15 +246,32 @@ type RepoBinding struct {
 	CreatedAt   string `json:"created_at"`
 }
 
+const (
+	EnvKindLocalDir      = "local_dir"
+	EnvKindRemoteSandbox = "remote_sandbox"
+)
+
 type Environment struct {
-	ID          string `json:"id"`
-	WorkspaceID string `json:"workspace_id"`
-	Kind        string `json:"kind"`
-	RootPath    string `json:"root_path,omitempty"`
-	RemoteRef   string `json:"remote_ref,omitempty"`
-	State       string `json:"state"`
-	CreatedAt   string `json:"created_at"`
-	UpdatedAt   string `json:"updated_at"`
+	ID             string `json:"id"`
+	WorkspaceID    string `json:"workspace_id"`
+	Kind           string `json:"kind"`
+	RootPath       string `json:"root_path,omitempty"`
+	DriverName     string `json:"driver_name,omitempty"`
+	SandboxID      string `json:"sandbox_id,omitempty"`
+	RemoteRef      string `json:"remote_ref,omitempty"`
+	EgressProfile  string `json:"egress_profile,omitempty"`
+	RepoRef        string `json:"repo_ref,omitempty"`
+	LastSnapshotID string `json:"last_snapshot_id,omitempty"`
+	State          string `json:"state"`
+	LastError      string `json:"last_error,omitempty"`
+	CreatedAt      string `json:"created_at"`
+	UpdatedAt      string `json:"updated_at"`
+}
+
+// RemoteAgentEnvironment pairs a non-retired remote-placed Agent with its active Environment.
+type RemoteAgentEnvironment struct {
+	Agent       Agent       `json:"agent"`
+	Environment Environment `json:"environment"`
 }
 
 type WorkspaceMount struct {
@@ -294,6 +311,7 @@ type AgentDetail struct {
 	ExternalLinks []ExternalLink   `json:"external_links"`
 	Edges         []AgentEdge      `json:"edges"`
 	Mount         *WorkspaceMount  `json:"mount,omitempty"`
+	Environment   *Environment     `json:"environment,omitempty"`
 	Tasks         []Task           `json:"tasks"`
 }
 

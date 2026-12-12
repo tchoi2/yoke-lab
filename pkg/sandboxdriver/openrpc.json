@@ -370,6 +370,9 @@
           "$ref": "#/components/errors/SecretRejected"
         },
         {
+          "$ref": "#/components/errors/Timeout"
+        },
+        {
           "$ref": "#/components/errors/Internal"
         }
       ],
@@ -2358,6 +2361,10 @@
       "SecretRejected": {
         "code": -32007,
         "message": "forbidden credential environment variable rejected"
+      },
+      "Timeout": {
+        "code": -32008,
+        "message": "sandbox operation timed out"
       },
       "UnsupportedVersion": {
         "code": -32001,

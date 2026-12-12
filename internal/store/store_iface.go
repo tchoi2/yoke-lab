@@ -92,6 +92,15 @@ type Store interface {
 	ListAgentSessions(agentID string, limit int) ([]AgentSession, error)
 	GetActiveAgentSession(agentID string) (AgentSession, bool, error)
 	UpdateSessionNativeRef(fence LeaderFence, sessionID, nativeSessionID string, now time.Time) error
+
+	// Remote sandbox environment metadata and fenced startup reconciliation.
+	GetAgentEnvironment(agentID string) (Environment, error)
+	UpdateEnvironmentRemoteRef(envID, remoteRef, state, lastErr string, now time.Time) error
+	UpdateEnvironmentBindingFenced(fence LeaderFence, envID, sandboxID, remoteRef, state, lastErr string, now time.Time) error
+	UpdateEnvironmentLastSnapshot(fence LeaderFence, envID, snapshotID string, now time.Time) error
+	ListRemoteAgentsForReconcile() ([]RemoteAgentEnvironment, error)
+	ReconcileRemoteAgentOnStartup(fence LeaderFence, agentID, envID string, now time.Time) error
+	MarkRemoteEnvironmentReapPending(fence LeaderFence, agentID, envID, lastErr string, now time.Time) error
 }
 
 var _ Store = (*DaemonStore)(nil)

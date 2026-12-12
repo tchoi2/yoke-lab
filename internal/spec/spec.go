@@ -23,17 +23,18 @@ const (
 )
 
 var (
-	ErrNotFound              = errors.New("spec not found")
-	ErrAmbiguousHash         = errors.New("ambiguous spec hash prefix")
-	ErrExtendsUnsupported    = errors.New("spec inheritance (extends) is not supported in v1; specs must be flat files")
-	ErrInvalidSpec           = sandbox.ErrInvalidSpec
-	ErrDirtySpecRemote       = errors.New("dirty spec is not allowed for remote placement")
-	ErrHarnessNotAllowed     = errors.New("harness not allowed by agent spec")
-	ErrUnknownHarness        = errors.New("unknown harness descriptor")
-	ErrOverrideRequiresIdle  = errors.New("bounded overrides are only allowed while agent is idle")
-	ErrOverrideWeakensPolicy = errors.New("override cannot weaken spec safety policy or remove denied tools")
-	ErrSecurityPolicyGap     = errors.New("security-relevant policy gap")
-	ErrInsufficientIsolation = sandbox.ErrInsufficientIsolation
+	ErrNotFound                 = errors.New("spec not found")
+	ErrAmbiguousHash            = errors.New("ambiguous spec hash prefix")
+	ErrExtendsUnsupported       = errors.New("spec inheritance (extends) is not supported in v1; specs must be flat files")
+	ErrInvalidSpec              = sandbox.ErrInvalidSpec
+	ErrDirtySpecRemote          = errors.New("dirty spec is not allowed for remote placement")
+	ErrUnsupportedRemoteHarness = errors.New("harness does not support remote WorkspaceExecutor placement")
+	ErrHarnessNotAllowed        = errors.New("harness not allowed by agent spec")
+	ErrUnknownHarness           = errors.New("unknown harness descriptor")
+	ErrOverrideRequiresIdle     = errors.New("bounded overrides are only allowed while agent is idle")
+	ErrOverrideWeakensPolicy    = errors.New("override cannot weaken spec safety policy or remove denied tools")
+	ErrSecurityPolicyGap        = errors.New("security-relevant policy gap")
+	ErrInsufficientIsolation    = sandbox.ErrInsufficientIsolation
 )
 
 // Metadata holds identity and descriptive fields for an AgentSpec (Contract C10).
@@ -302,4 +303,33 @@ func validateOptionalDuration(field, raw string) error {
 		return fmt.Errorf("%s %q must be a non-negative duration: %w", field, raw, ErrInvalidSpec)
 	}
 	return nil
+}
+
+// NormalizePathPatterns trims, deduplicates, and drops empty or whitespace-only
+// path policy entries without failing spec load (preserving backwards compatibility
+// with existing specs). When any blank entries are dropped, it returns a non-empty
+// warning string for CompiledPolicy.Warnings.
+func NormalizePathPatterns(field string, paths []string) ([]string, string) {
+	if len(paths) == 0 {
+		return nil, ""
+	}
+	out := make([]string, 0, len(paths))
+	seen := make(map[string]bool, len(paths))
+	dropped := 0
+	for _, raw := range paths {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			dropped++
+			continue
+		}
+		if !seen[trimmed] {
+			seen[trimmed] = true
+			out = append(out, trimmed)
+		}
+	}
+	var warn string
+	if dropped > 0 {
+		warn = fmt.Sprintf("%s dropped %d blank/whitespace-only path entry(s)", field, dropped)
+	}
+	return out, warn
 }

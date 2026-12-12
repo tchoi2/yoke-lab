@@ -34,6 +34,7 @@ import (
 	"github.com/tchoi2/tawl/internal/provider"
 	"github.com/tchoi2/tawl/internal/sandbox"
 	"github.com/tchoi2/tawl/internal/sandbox/bwrap"
+	"github.com/tchoi2/tawl/internal/sandbox/remote"
 	"github.com/tchoi2/tawl/internal/sessionmanager"
 	"github.com/tchoi2/tawl/internal/store"
 	"github.com/tchoi2/tawl/internal/templates"
@@ -563,6 +564,97 @@ func newProductionWorkspaceStore(cfg config.Config, dstore store.Store) *workspa
 	})
 }
 
+func newProductionBundleStore(cfg config.Config, dstore store.Store) *workspace.GitBundleStore {
+	bs := workspace.NewGitBundleStore(workspace.GitBundleStoreConfig{
+		ShadowRootDir:   filepath.Join(cfg.DataDir, "remote-worktrees"),
+		PrivateStoreDir: filepath.Join(cfg.DataDir, "remote-workspace-objects"),
+		FenceValidator:  workspace.NewStoreFenceValidator(dstore),
+	})
+	bs.SetPersistSnapshots(true)
+	return bs
+}
+
+func parseOptionalDuration(raw string) (time.Duration, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, nil
+	}
+	return time.ParseDuration(raw)
+}
+
+func newProductionRemoteDrivers(cfg config.Config) ([]orchestrator.RemoteDriverConfig, []*remote.Provider, error) {
+	if err := cfg.Sandbox.Validate(); err != nil {
+		return nil, nil, fmt.Errorf("invalid sandbox config: %w", err)
+	}
+	if len(cfg.Sandbox.Drivers) == 0 {
+		return nil, nil, nil
+	}
+	driverCfgs := make([]orchestrator.RemoteDriverConfig, 0, len(cfg.Sandbox.Drivers))
+	provs := make([]*remote.Provider, 0, len(cfg.Sandbox.Drivers))
+	closeAll := func() {
+		for _, p := range provs {
+			_ = p.Close()
+		}
+	}
+	for _, d := range cfg.Sandbox.Drivers {
+		if err := config.ValidateDriverBinary(d.Bin); err != nil {
+			closeAll()
+			return nil, nil, fmt.Errorf("sandbox.drivers[%q]: %w", d.Name, err)
+		}
+		kaInt, err := parseOptionalDuration(d.KeepaliveInterval)
+		if err != nil {
+			closeAll()
+			return nil, nil, fmt.Errorf("sandbox.drivers[%q]: keepalive_interval: %w", d.Name, err)
+		}
+		kaTimeout, err := parseOptionalDuration(d.KeepaliveTimeout)
+		if err != nil {
+			closeAll()
+			return nil, nil, fmt.Errorf("sandbox.drivers[%q]: keepalive_timeout: %w", d.Name, err)
+		}
+		pollInt, err := parseOptionalDuration(d.PollInterval)
+		if err != nil {
+			closeAll()
+			return nil, nil, fmt.Errorf("sandbox.drivers[%q]: poll_interval: %w", d.Name, err)
+		}
+		statusTimeout, err := parseOptionalDuration(d.StatusTimeout)
+		if err != nil {
+			closeAll()
+			return nil, nil, fmt.Errorf("sandbox.drivers[%q]: status_timeout: %w", d.Name, err)
+		}
+
+		driverEnv := config.ResolveDriverEnv(d, nil)
+		prov, err := remote.NewProvider(remote.Config{
+			Name:                            d.Name,
+			DriverBin:                       d.Bin,
+			DriverArgs:                      append([]string(nil), d.Args...),
+			DriverDir:                       d.Dir,
+			DriverEnv:                       driverEnv,
+			MinIsolation:                    d.EffectiveMinIsolation(),
+			RequireAttestationSource:        strings.TrimSpace(d.RequireAttestationSource),
+			AllowDelegatedEgressCredentials: d.AllowDelegatedEgressCredentials,
+			KeepaliveInterval:               kaInt,
+			KeepaliveTimeout:                kaTimeout,
+			MaxMissedKeepalives:             d.MaxMissedKeepalives,
+			PollInterval:                    pollInt,
+			StatusTimeout:                   statusTimeout,
+			RejectSecretEnv:                 d.RejectSecretEnv,
+		})
+		if err != nil {
+			closeAll()
+			return nil, nil, fmt.Errorf("sandbox.drivers[%q]: %w", d.Name, err)
+		}
+		provs = append(provs, prov)
+		driverCfgs = append(driverCfgs, orchestrator.RemoteDriverConfig{
+			Name:                       strings.TrimSpace(d.Name),
+			Provider:                   prov,
+			MinIsolation:               d.EffectiveMinIsolation(),
+			DefaultEgressProfile:       strings.TrimSpace(d.EgressProfile),
+			AllowUnenforcedDeniedPaths: d.AllowUnenforcedDeniedPaths,
+		})
+	}
+	return driverCfgs, provs, nil
+}
+
 func cmdServe(args []string) error {
 	fs := flag.NewFlagSet("tawl serve", flag.ContinueOnError)
 	cfgPath := fs.String("config", "", "Path to config.toml")
@@ -591,6 +683,21 @@ func cmdServe(args []string) error {
 		cfg.ArchiveAfter = *archiveAfter
 	}
 	cfg.Normalize()
+
+	remoteDriverCfgs, remoteProvs, err := newProductionRemoteDrivers(cfg)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		for _, p := range remoteProvs {
+			_ = p.Close()
+		}
+	}()
+	remoteIdleTimeout, err := cfg.Sandbox.IdleTimeoutDuration()
+	if err != nil {
+		return err
+	}
+	disableRemoteIdle := remoteIdleTimeout == 0
 
 	dstore, err := store.OpenDaemonStore(cfg.DaemonDBPath())
 	if err != nil {
@@ -659,6 +766,9 @@ func cmdServe(args []string) error {
 	wsStore := newProductionWorkspaceStore(cfg, dstore)
 	defer func() { _ = wsStore.Close(context.Background()) }()
 
+	bundleStore := newProductionBundleStore(cfg, dstore)
+	defer func() { _ = bundleStore.Close(context.Background()) }()
+
 	ingestTokens := c9ingest.NewTokenRegistry()
 	mgr.SetSessionTokenRevoker(ingestTokens.RevokeSession)
 
@@ -668,16 +778,22 @@ func cmdServe(args []string) error {
 		drv.SetSandbox(activeSandbox)
 	}
 	orch, err := orchestrator.New(orchestrator.Config{
-		Store:                 dstore,
-		Driver:                drv,
-		WorkspaceStore:        wsStore,
-		Provider:              prov,
-		SpecIndex:             mgr.SpecIndex(),
-		Descriptors:           mgr.DescriptorCatalog(),
-		RuntimeIsolation:      runtimeIso,
-		DailyBudgetUSD:        cfg.DailyBudgetUSD,
-		OnParentInboxEnqueued: func(id string) { _ = mgr.ReconcileAgentPendingInbox(id) },
-		OnSessionEnded:        func(sid string) { ingestTokens.RevokeSession(sid) },
+		Store:                    dstore,
+		Driver:                   drv,
+		WorkspaceStore:           wsStore,
+		BundleStore:              bundleStore,
+		RemoteDrivers:            remoteDriverCfgs,
+		DefaultRemoteDriver:      strings.TrimSpace(cfg.Sandbox.DefaultDriver),
+		RemoteIdleTimeout:        remoteIdleTimeout,
+		DisableRemoteIdleTimeout: disableRemoteIdle,
+		MemoryRootDir:            filepath.Join(cfg.DataDir, "agent-memory"),
+		Provider:                 prov,
+		SpecIndex:                mgr.SpecIndex(),
+		Descriptors:              mgr.DescriptorCatalog(),
+		RuntimeIsolation:         runtimeIso,
+		DailyBudgetUSD:           cfg.DailyBudgetUSD,
+		OnParentInboxEnqueued:    func(id string) { _ = mgr.ReconcileAgentPendingInbox(id) },
+		OnSessionEnded:           func(sid string) { ingestTokens.RevokeSession(sid) },
 	})
 	if err != nil {
 		return err

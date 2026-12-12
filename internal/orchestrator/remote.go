@@ -1,0 +1,1981 @@
+package orchestrator
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/tchoi2/tawl/internal/adapter"
+	"github.com/tchoi2/tawl/internal/config"
+	"github.com/tchoi2/tawl/internal/executor"
+	"github.com/tchoi2/tawl/internal/sandbox/remote"
+	"github.com/tchoi2/tawl/internal/spec"
+	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/tawl/internal/workspace"
+	"github.com/tchoi2/tawl/pkg/sandboxdriver"
+)
+
+var (
+	// ErrUnenforcedDeniedPaths is returned fail-closed when spawning or waking a remote agent
+	// whose compiled policy contains denied_paths on a driver that does not advertise
+	// capabilities.path_policy="enforced" and does not opt in via allow_unenforced_denied_paths.
+	ErrUnenforcedDeniedPaths = errors.New("remote driver path_policy does not enforce denied_paths")
+
+	// ErrRemoteDriverNotFound is returned when a requested remote sandbox driver name is not registered.
+	ErrRemoteDriverNotFound = errors.New("remote sandbox driver not found")
+
+	// ErrGitRepoRequired is returned fail-closed when remote placement work_dir is not a git repository.
+	ErrGitRepoRequired = errors.New("remote placement requires a git repository")
+
+	// ErrRemoteReapPending indicates a remote agent's previous sandbox awaits asynchronous
+	// teardown by ProcessPendingRemoteReapsOnce; pre-turn wake retries waiting on reap_pending
+	// do not burn the agent's MaxRescheduleAttempts budget.
+	ErrRemoteReapPending = errors.New("remote sandbox awaits pending reap")
+)
+
+// RemoteDriverConfig registers a named out-of-process remote sandbox provider with Orchestrator.
+type RemoteDriverConfig struct {
+	Name                       string
+	Provider                   *remote.Provider
+	MinIsolation               string
+	DefaultEgressProfile       string
+	AllowUnenforcedDeniedPaths bool
+}
+
+// DriverStatus summarizes the lazy connection state, error detail, and advertised
+// capabilities of one configured remote sandbox driver (for /v1/status and diagnostics).
+type DriverStatus struct {
+	Name         string                      `json:"name"`
+	State        string                      `json:"state"` // "unconnected" | "ok" | "error"
+	MinIsolation string                      `json:"min_isolation,omitempty"`
+	MaxIsolation string                      `json:"max_isolation,omitempty"`
+	Error        string                      `json:"error,omitempty"`
+	Capabilities *sandboxdriver.Capabilities `json:"capabilities,omitempty"`
+}
+
+// PromoteWorkspaceReq configures promoting a remote agent's verified Zone 1 snapshot
+// back to the host git repository through the Layer 4 pre-promote diff gate.
+type PromoteWorkspaceReq struct {
+	TargetRef     string                 `json:"target_ref,omitempty"`
+	Format        workspace.ExportFormat `json:"format,omitempty"` // default "branch"
+	BundlePath    string                 `json:"bundle_path,omitempty"`
+	CommitMessage string                 `json:"commit_message,omitempty"`
+	AuthorName    string                 `json:"author_name,omitempty"`
+	AuthorEmail   string                 `json:"author_email,omitempty"`
+}
+
+type remoteDriverEntry struct {
+	name string
+	cfg  RemoteDriverConfig
+
+	mu          sync.Mutex
+	state       string // "unconnected" | "ok" | "error"
+	lastErr     string
+	handshake   *sandboxdriver.HandshakeResp
+	watching    bool
+	unsubState  func()
+	stopWatchCh chan struct{}
+}
+
+// liveRemoteSandbox fields are strictly guarded by o.mu after insertion into o.remoteSandboxes.
+type liveRemoteSandbox struct {
+	driverName     string
+	envID          string
+	workspaceID    string
+	sandboxID      string
+	remoteRef      string
+	exec           *executor.RemoteExecutor
+	hydrated       bool
+	suspended      bool
+	lastSnapshotID string
+}
+
+type remoteReapBackoff struct {
+	attempts    int
+	nextRetryAt time.Time
+}
+
+func (o *Orchestrator) initRemoteDrivers() {
+	o.remoteDrivers = make(map[string]*remoteDriverEntry, len(o.cfg.RemoteDrivers))
+	o.remoteSandboxes = make(map[string]*liveRemoteSandbox)
+	o.sandboxToAgent = make(map[string]string)
+	o.bundleExecutors = make(map[string]executor.WorkspaceExecutor)
+	o.deliberateReap = make(map[string]string)
+	o.lostSandboxes = make(map[string]string)
+	o.creatingRemote = make(map[string]struct{})
+	o.reapBackoff = make(map[string]remoteReapBackoff)
+	o.agentReconcileLocks = make(map[string]*sync.Mutex)
+
+	for _, dc := range o.cfg.RemoteDrivers {
+		name := strings.TrimSpace(dc.Name)
+		if name == "" || dc.Provider == nil {
+			continue
+		}
+		if strings.TrimSpace(dc.MinIsolation) == "" {
+			dc.MinIsolation = "I3"
+		}
+		o.remoteDrivers[name] = &remoteDriverEntry{
+			name:  name,
+			cfg:   dc,
+			state: "unconnected",
+		}
+	}
+	if o.cfg.BundleStore != nil {
+		o.cfg.BundleStore.SetExecutorFactory(o.resolveBundleExecutor)
+	}
+}
+
+func (o *Orchestrator) stopRemoteDrivers() {
+	for _, entry := range o.remoteDrivers {
+		entry.mu.Lock()
+		unsub := entry.unsubState
+		stopCh := entry.stopWatchCh
+		entry.unsubState = nil
+		entry.stopWatchCh = nil
+		entry.watching = false
+		entry.mu.Unlock()
+		if unsub != nil {
+			unsub()
+		}
+		if stopCh != nil {
+			close(stopCh)
+		}
+	}
+	o.remoteWatchWG.Wait()
+}
+
+// shutdownRemoteSandboxes runs during Orchestrator.Stop() AFTER in-flight turns exit
+// and BEFORE remote providers are closed or leadership is released. It attempts a
+// best-effort Zone 1 snapshot for every live remote sandbox; verified sandboxes are
+// destroyed cleanly, while degraded or unsnapshotted sandboxes are detached from their
+// Provider (never blindly destroyed) with an explicit loud warning + C6 event.
+func (o *Orchestrator) shutdownRemoteSandboxes() {
+	o.mu.Lock()
+	if len(o.remoteSandboxes) == 0 {
+		o.mu.Unlock()
+		return
+	}
+	type liveSnap struct {
+		agentID     string
+		driverName  string
+		envID       string
+		workspaceID string
+		sandboxID   string
+		remoteRef   string
+	}
+	lives := make([]liveSnap, 0, len(o.remoteSandboxes))
+	for aid, lr := range o.remoteSandboxes {
+		if lr == nil {
+			continue
+		}
+		lives = append(lives, liveSnap{
+			agentID:     aid,
+			driverName:  lr.driverName,
+			envID:       lr.envID,
+			workspaceID: lr.workspaceID,
+			sandboxID:   lr.sandboxID,
+			remoteRef:   lr.remoteRef,
+		})
+	}
+	o.mu.Unlock()
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	fence, hasFence := o.leader.Fence()
+	now := o.now()
+
+	for _, ls := range lives {
+		entry := o.remoteDrivers[ls.driverName]
+		env, isRemote, _ := o.agentRemoteEnv(ls.agentID)
+
+		var (
+			pollEv  remote.StateEvent
+			pollErr error
+		)
+		if entry == nil || entry.cfg.Provider == nil {
+			pollErr = fmt.Errorf("remote driver %q unavailable on shutdown: %w", ls.driverName, ErrRemoteDriverNotFound)
+		} else {
+			pollEv, pollErr = entry.cfg.Provider.PollStatus(shutdownCtx, ls.sandboxID)
+		}
+
+		snapshotVerified := isRemote && strings.TrimSpace(env.LastSnapshotID) != "" &&
+			o.cfg.BundleStore != nil &&
+			o.cfg.BundleStore.VerifySnapshot(shutdownCtx, env.WorkspaceID, env.LastSnapshotID) == nil
+
+		// If the sandbox is running, attempt a best-effort Zone 1 snapshot before applying
+		// decideDisposition so both degraded and healthy sandboxes preserve latest state.
+		var snapErr error
+		if pollErr == nil && pollEv.State == sandboxdriver.StateRunning && hasFence && isRemote && o.cfg.BundleStore != nil {
+			if _, serr := o.snapshotRemoteTurnBoundary(shutdownCtx, fence, ls.agentID, env); serr == nil {
+				if refreshed, rerr := o.cfg.Store.GetAgentEnvironment(ls.agentID); rerr == nil {
+					env = refreshed
+				}
+				snapshotVerified = strings.TrimSpace(env.LastSnapshotID) != "" &&
+					o.cfg.BundleStore.VerifySnapshot(shutdownCtx, env.WorkspaceID, env.LastSnapshotID) == nil
+			} else {
+				snapErr = serr
+			}
+		}
+
+		disp := decideDisposition(env, pollEv, pollErr, snapshotVerified)
+
+		o.mu.Lock()
+		delete(o.sandboxToAgent, ls.driverName+":"+ls.sandboxID)
+		delete(o.remoteSandboxes, ls.agentID)
+		o.mu.Unlock()
+		o.bindBundleExecutor(ls.workspaceID, ls.sandboxID, nil)
+
+		if disp == dispositionDestroy {
+			var destroyErr error
+			if !isTypedSandboxNotFound(pollErr) && entry != nil && entry.cfg.Provider != nil {
+				destroyErr = entry.cfg.Provider.DestroySandbox(shutdownCtx, ls.sandboxID)
+			}
+			if destroyErr != nil && !isTypedSandboxNotFound(destroyErr) {
+				if entry != nil && entry.cfg.Provider != nil {
+					entry.cfg.Provider.DetachSandbox(ls.sandboxID)
+				}
+				if hasFence && isRemote {
+					_ = o.cfg.Store.MarkRemoteEnvironmentReapPending(fence, ls.agentID, ls.envID, destroyErr.Error(), now)
+				}
+				continue
+			}
+			if hasFence {
+				_ = o.cfg.Store.UpdateEnvironmentBindingFenced(fence, ls.envID, "", "", "sleeping", "", now)
+				_ = o.cfg.Store.TransitionAgentState(fence, ls.agentID, store.AgentStateSleeping, "", nil, now)
+			}
+			continue
+		}
+
+		// dispositionKeep, dispositionSnapshotThenDestroy (snapshot failed), or dispositionReapPending:
+		// NEVER destroy on shutdown! Detach from Provider so Provider.Close() skips sandbox.destroy,
+		// preserve sandbox_id/remote_ref in SQLite, and emit an explicit loud warning + C6 event.
+		if entry != nil && entry.cfg.Provider != nil {
+			entry.cfg.Provider.DetachSandbox(ls.sandboxID)
+		}
+		reason := "no verified Zone 1 snapshot before shutdown"
+		if snapErr != nil {
+			reason = snapErr.Error()
+		} else if pollErr != nil {
+			reason = pollErr.Error()
+		} else if env.State == "degraded" && env.LastError != "" {
+			reason = env.LastError
+		}
+		fmt.Fprintf(os.Stderr, "tawl: WARNING: shutdown preserving unsnapshotted/degraded remote sandbox %q (agent=%s ref=%s disp=%s): %s\n",
+			ls.sandboxID, ls.agentID, ls.remoteRef, disp, reason)
+		if hasFence && isRemote {
+			nextState := "degraded"
+			if disp == dispositionReapPending && snapshotVerified && env.State != "degraded" {
+				nextState = "reap_pending"
+			}
+			_ = o.cfg.Store.UpdateEnvironmentBindingFenced(fence, ls.envID, ls.sandboxID, ls.remoteRef, nextState, reason, now)
+		}
+		if o.cfg.EventSink != nil {
+			o.cfg.EventSink.EmitEvent(adapter.Event{
+				SchemaVersion: adapter.SchemaVersionC6,
+				Timestamp:     now,
+				Layer:         adapter.LayerWorkspace,
+				Type:          "remote.shutdown_unsnapshotted",
+				AgentID:       ls.agentID,
+				Trusted:       true,
+				Payload: map[string]any{
+					"driver":       ls.driverName,
+					"sandbox_id":   ls.sandboxID,
+					"remote_ref":   ls.remoteRef,
+					"workspace_id": ls.workspaceID,
+					"disposition":  disp.String(),
+					"reason":       reason,
+				},
+			})
+		}
+	}
+}
+
+// DriverStatuses returns a deterministic snapshot of all configured remote sandbox drivers
+// and their current connection state ("unconnected", "ok", or "error") without performing I/O.
+func (o *Orchestrator) DriverStatuses() []DriverStatus {
+	names := make([]string, 0, len(o.remoteDrivers))
+	for name := range o.remoteDrivers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	out := make([]DriverStatus, 0, len(names))
+	for _, name := range names {
+		entry := o.remoteDrivers[name]
+		entry.mu.Lock()
+		st := DriverStatus{
+			Name:         entry.name,
+			State:        entry.state,
+			MinIsolation: entry.cfg.MinIsolation,
+			Error:        entry.lastErr,
+		}
+		if entry.handshake != nil {
+			caps := entry.handshake.Capabilities
+			if caps.GitWorkspace != nil {
+				caps.GitWorkspace = sandboxdriver.BoolPtr(*caps.GitWorkspace)
+			}
+			st.Capabilities = &caps
+		}
+		entry.mu.Unlock()
+
+		if iso := entry.cfg.Provider.IsolationLevel(); iso != "" && iso != "I0" {
+			st.MaxIsolation = iso
+		}
+		if st.State == "ok" && !entry.cfg.Provider.Healthy() {
+			st.State = "error"
+			if perr := entry.cfg.Provider.Err(); perr != nil {
+				st.Error = perr.Error()
+			} else if st.Error == "" {
+				st.Error = remote.ErrDriverLost.Error()
+			}
+		}
+		out = append(out, st)
+	}
+	return out
+}
+
+func (o *Orchestrator) ensureDriverConnected(ctx context.Context, entry *remoteDriverEntry) (sandboxdriver.HandshakeResp, error) {
+	if entry == nil || entry.cfg.Provider == nil {
+		return sandboxdriver.HandshakeResp{}, fmt.Errorf("remote driver not configured: %w", ErrRemoteDriverNotFound)
+	}
+	hs, err := entry.cfg.Provider.Connect(ctx)
+	if err != nil {
+		entry.mu.Lock()
+		entry.state = "error"
+		entry.lastErr = err.Error()
+		entry.mu.Unlock()
+		return sandboxdriver.HandshakeResp{}, fmt.Errorf("connect remote driver %q: %w", entry.name, err)
+	}
+
+	entry.mu.Lock()
+	hsCopy := hs
+	if hsCopy.Capabilities.GitWorkspace != nil {
+		hsCopy.Capabilities.GitWorkspace = sandboxdriver.BoolPtr(*hsCopy.Capabilities.GitWorkspace)
+	}
+	entry.handshake = &hsCopy
+	entry.state = "ok"
+	entry.lastErr = ""
+	needWatch := !entry.watching
+	var ch <-chan remote.StateEvent
+	var stopCh chan struct{}
+	if needWatch {
+		var unsub func()
+		ch, unsub = entry.cfg.Provider.SubscribeState("")
+		stopCh = make(chan struct{})
+		entry.watching = true
+		entry.unsubState = unsub
+		entry.stopWatchCh = stopCh
+	}
+	entry.mu.Unlock()
+
+	if needWatch {
+		o.remoteWatchWG.Add(1)
+		go o.watchDriverState(entry, ch, stopCh)
+	}
+	return hs, nil
+}
+
+func (o *Orchestrator) watchDriverState(entry *remoteDriverEntry, ch <-chan remote.StateEvent, stopCh <-chan struct{}) {
+	defer o.remoteWatchWG.Done()
+	for {
+		select {
+		case <-stopCh:
+			return
+		case ev, ok := <-ch:
+			if !ok {
+				return
+			}
+			o.handleRemoteStateEvent(entry, ev)
+		}
+	}
+}
+
+func (o *Orchestrator) handleRemoteStateEvent(entry *remoteDriverEntry, ev remote.StateEvent) {
+	if ev.Source == "driver_lost" {
+		entry.mu.Lock()
+		entry.state = "error"
+		entry.lastErr = firstNonEmpty(ev.Detail, remote.ErrDriverLost.Error())
+		entry.mu.Unlock()
+	}
+
+	switch ev.State {
+	case sandboxdriver.StateCrashed, sandboxdriver.StateStopped:
+	case sandboxdriver.StateUnknown:
+		// Transient poll errors ("unknown" with source != "driver_lost") do NOT confirm
+		// sandbox death; keep live tracking intact so ensureRemoteSandboxForTurn can
+		// re-query status or capture a verified snapshot without orphaning a live sandbox.
+		if ev.Source != "driver_lost" {
+			return
+		}
+	default:
+		return
+	}
+
+	key := entry.name + ":" + strings.TrimSpace(ev.SandboxID)
+	detailMsg := firstNonEmpty(strings.TrimSpace(ev.Detail), fmt.Sprintf("remote sandbox %s transitioned to %s (%s)", ev.SandboxID, ev.State, ev.Source))
+
+	o.mu.Lock()
+	agentID, tracked := o.sandboxToAgent[key]
+	if !tracked {
+		o.mu.Unlock()
+		return
+	}
+	live := o.remoteSandboxes[agentID]
+	delete(o.sandboxToAgent, key)
+	var liveEnvID string
+	if live != nil && live.sandboxID == ev.SandboxID {
+		liveEnvID = live.envID
+		delete(o.remoteSandboxes, agentID)
+	}
+	_, inFlight := o.inFlight[agentID]
+	if inFlight {
+		// Record unexpected mid-turn loss so executeTurn commits a failed/interrupted turn
+		// and transitions to sleeping rather than silently leaving the agent stuck active.
+		o.lostSandboxes[ev.SandboxID] = detailMsg
+	}
+	o.mu.Unlock()
+
+	if live == nil {
+		return
+	}
+	now := o.now()
+
+	if !inFlight {
+		// Fix #6c: non-leader / standby instances MUST NEVER write unfenced to SQLite;
+		// drop local in-memory state only unless this orchestrator holds an active leader fence.
+		o.clearAwake(agentID)
+		if fence, ok := o.leader.Fence(); ok {
+			envState := "sleeping"
+			if ev.State == sandboxdriver.StateUnknown || ev.Source == "driver_lost" {
+				envState = "degraded"
+			}
+			_ = o.cfg.Store.UpdateEnvironmentBindingFenced(fence, liveEnvID, "", "", envState, detailMsg, now)
+			if agt, gerr := o.cfg.Store.GetAgent(agentID); gerr == nil && agt.State != store.AgentStateRetired {
+				if adp, aerr := o.cfg.Driver.AdapterFor(agt.Harness); aerr == nil {
+					sleepCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+					_ = adp.Sleep(sleepCtx, agentID)
+					cancel()
+				}
+				_ = o.cfg.Store.TransitionAgentState(fence, agentID, store.AgentStateSleeping, "", nil, now)
+			}
+		}
+	}
+
+	if o.cfg.EventSink != nil {
+		o.cfg.EventSink.EmitEvent(adapter.Event{
+			SchemaVersion: adapter.SchemaVersionC6,
+			Timestamp:     now,
+			Layer:         adapter.LayerLifecycle,
+			Type:          "remote.sandbox_lost",
+			AgentID:       agentID,
+			Trusted:       true,
+			Payload: map[string]any{
+				"driver":     entry.name,
+				"sandbox_id": ev.SandboxID,
+				"state":      ev.State,
+				"source":     ev.Source,
+				"detail":     detailMsg,
+			},
+		})
+	}
+}
+
+func (o *Orchestrator) consumeDeliberateReap(sandboxID string) string {
+	sbID := strings.TrimSpace(sandboxID)
+	if sbID == "" {
+		return ""
+	}
+	o.mu.Lock()
+	reason := o.deliberateReap[sbID]
+	delete(o.deliberateReap, sbID)
+	o.mu.Unlock()
+	return reason
+}
+
+func (o *Orchestrator) consumeLostSandbox(sandboxID string) (string, bool) {
+	sbID := strings.TrimSpace(sandboxID)
+	if sbID == "" {
+		return "", false
+	}
+	o.mu.Lock()
+	detail, ok := o.lostSandboxes[sbID]
+	delete(o.lostSandboxes, sbID)
+	o.mu.Unlock()
+	return detail, ok
+}
+
+// ReconcileRemoteAgentsOnStartup scans persisted remote-placed agents under the active
+// leader fence, re-attaches and polls authoritative sandbox status, attempts recovery
+// snapshots for alive degraded/unsnapshotted sandboxes, applies decideDisposition, and
+// transitions confirmed-gone/cleaned agents to sleeping so a restarted daemon never
+// resumes a stale remote_ref without re-attestation or destroys unpersisted work.
+func (o *Orchestrator) ReconcileRemoteAgentsOnStartup(ctx context.Context) (int, error) {
+	fence, ok := o.leader.Fence()
+	if !ok {
+		return 0, store.ErrLeaseLost
+	}
+	return o.reconcileRemoteAgentsWithFence(ctx, fence)
+}
+
+func (o *Orchestrator) reconcileRemoteAgentsWithFence(ctx context.Context, fence store.LeaderFence) (int, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	rows, err := o.cfg.Store.ListRemoteAgentsForReconcile()
+	if err != nil {
+		return 0, fmt.Errorf("list remote agents for startup reconcile: %w", err)
+	}
+	now := o.now()
+	reconciled := 0
+	for _, row := range rows {
+		done, rerr := o.reconcileOneRemoteAgent(ctx, fence, row, now)
+		if rerr != nil {
+			return reconciled, rerr
+		}
+		if done {
+			reconciled++
+		}
+	}
+	return reconciled, nil
+}
+
+// ProcessPendingRemoteReapsOnce runs the dedicated rate-limited exponential-backoff pass
+// for remote environments in state="reap_pending" strictly while holding leadership and ready (Bug D + S1).
+func (o *Orchestrator) ProcessPendingRemoteReapsOnce(ctx context.Context) (int, error) {
+	if !o.leader.IsReady() {
+		return 0, nil
+	}
+	fence, ok := o.leader.Fence()
+	if !ok {
+		return 0, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	rows, err := o.cfg.Store.ListRemoteAgentsForReconcile()
+	if err != nil {
+		return 0, err
+	}
+	now := o.now()
+	reconciled := 0
+	for _, row := range rows {
+		if row.Environment.State != "reap_pending" {
+			continue
+		}
+		o.mu.Lock()
+		bo, hasBO := o.reapBackoff[row.Agent.ID]
+		_, creating := o.creatingRemote[row.Agent.ID]
+		o.mu.Unlock()
+		if creating {
+			continue
+		}
+		if hasBO && now.Before(bo.nextRetryAt) {
+			continue
+		}
+
+		done, rerr := o.reconcileOneRemoteAgent(ctx, fence, row, now)
+		if rerr != nil {
+			if o.checkLeaseLost(rerr) {
+				return reconciled, rerr
+			}
+			return reconciled, rerr
+		}
+		if done {
+			o.mu.Lock()
+			delete(o.reapBackoff, row.Agent.ID)
+			o.mu.Unlock()
+			reconciled++
+			continue
+		}
+		// Still reap_pending (or kept): record exponential backoff for next retry.
+		o.mu.Lock()
+		nextAttempts := o.reapBackoff[row.Agent.ID].attempts + 1
+		delay := o.cfg.RemoteReapBaseBackoff * time.Duration(1<<min(nextAttempts-1, 10))
+		if delay > o.cfg.RemoteReapMaxBackoff || delay <= 0 {
+			delay = o.cfg.RemoteReapMaxBackoff
+		}
+		o.reapBackoff[row.Agent.ID] = remoteReapBackoff{
+			attempts:    nextAttempts,
+			nextRetryAt: now.Add(delay),
+		}
+		o.mu.Unlock()
+	}
+	return reconciled, nil
+}
+
+// agentReconcileLock returns a per-agent mutex serializing leader-acquire reconcile
+// and the background reap_pending loop so both can never concurrently double-destroy
+// or double-recovery-snapshot the same agent (H2).
+func (o *Orchestrator) agentReconcileLock(agentID string) *sync.Mutex {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.agentReconcileLocks == nil {
+		o.agentReconcileLocks = make(map[string]*sync.Mutex)
+	}
+	m, ok := o.agentReconcileLocks[agentID]
+	if !ok {
+		m = &sync.Mutex{}
+		o.agentReconcileLocks[agentID] = m
+	}
+	return m
+}
+
+// isAgentActivelyRunningOrCreating returns true if agentID currently has an in-flight turn,
+// an in-flight sandbox creation, or an actively owned live sandbox matching the persisted binding.
+// Re-checked before every reconcile destroy or state transition as defense in depth (S1(b)).
+func (o *Orchestrator) isAgentActivelyRunningOrCreating(agentID, envSandboxID, envRemoteRef, envState string) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if _, creating := o.creatingRemote[agentID]; creating {
+		return true
+	}
+	if _, inFlight := o.inFlight[agentID]; inFlight {
+		return true
+	}
+	if live, ok := o.remoteSandboxes[agentID]; ok && live != nil && envState != "reap_pending" {
+		if live.sandboxID != "" && (live.sandboxID == envSandboxID || live.sandboxID == envRemoteRef) {
+			return true
+		}
+	}
+	return false
+}
+
+func (o *Orchestrator) reconcileOneRemoteAgent(
+	ctx context.Context,
+	fence store.LeaderFence,
+	row store.RemoteAgentEnvironment,
+	now time.Time,
+) (bool, error) {
+	// H2: serialize per-agent reconcile & reap_pending processing.
+	agentMu := o.agentReconcileLock(row.Agent.ID)
+	agentMu.Lock()
+	defer agentMu.Unlock()
+
+	// Re-read authoritative agent + environment state after acquiring the per-agent lock
+	// so a concurrent pass that already finished reconciling/reaping is never duplicated.
+	if fresh, ferr := o.cfg.Store.GetAgentDetail(row.Agent.ID); ferr == nil && fresh.Environment != nil {
+		row.Agent = fresh.Agent
+		row.Environment = *fresh.Environment
+	}
+
+	// Bug D + S1(b): never race with an in-flight turn, in-flight sandbox creation, or actively owned live sandbox.
+	if o.isAgentActivelyRunningOrCreating(row.Agent.ID, row.Environment.SandboxID, row.Environment.RemoteRef, row.Environment.State) {
+		return false, nil
+	}
+
+	// If another serialized pass already finished reconciling this row, nothing left to do.
+	if row.Agent.State == store.AgentStateRetired && row.Environment.State != "reap_pending" {
+		return false, nil
+	}
+	if row.Agent.State == store.AgentStateSleeping &&
+		strings.TrimSpace(row.Environment.SandboxID) == "" &&
+		strings.TrimSpace(row.Environment.RemoteRef) == "" &&
+		row.Environment.State != "reap_pending" {
+		return false, nil
+	}
+
+	// N1(b) + S1(b): helper to transition a crash-left active/idle_warm/rescheduling agent row to
+	// sleeping after a Keep or failed-recovery-snapshot disposition so it can wake cleanly.
+	transitionCrashLeftActiveToSleeping := func() error {
+		if o.isAgentActivelyRunningOrCreating(row.Agent.ID, row.Environment.SandboxID, row.Environment.RemoteRef, row.Environment.State) {
+			return nil
+		}
+		if row.Agent.State == store.AgentStateActive ||
+			row.Agent.State == store.AgentStateIdleWarm ||
+			row.Agent.State == store.AgentStateRescheduling {
+			if terr := o.cfg.Store.TransitionAgentState(fence, row.Agent.ID, store.AgentStateSleeping, "", nil, now); terr != nil {
+				o.checkLeaseLost(terr)
+				return terr
+			}
+			o.cfg.Driver.TrackActive(row.Agent.ID, false)
+		}
+		return nil
+	}
+
+	targetID := firstNonEmpty(strings.TrimSpace(row.Environment.SandboxID), strings.TrimSpace(row.Environment.RemoteRef))
+	if targetID != "" {
+		env := row.Environment
+		entry, hasDriver := o.remoteDrivers[strings.TrimSpace(env.DriverName)]
+		opCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+
+		// N2(b): retired agents remaining in reap_pending only need sandbox teardown (their
+		// snapshots were already cleaned up post-retire commit). Clear ref ONLY on nil or
+		// typed not-found; otherwise stay reap_pending with ref preserved.
+		if row.Agent.State == store.AgentStateRetired {
+			var destroyErr error
+			if !hasDriver || entry == nil || entry.cfg.Provider == nil {
+				destroyErr = fmt.Errorf("remote driver %q unavailable during retired reap: %w", env.DriverName, ErrRemoteDriverNotFound)
+			} else if _, cerr := o.ensureDriverConnected(opCtx, entry); cerr != nil {
+				destroyErr = cerr
+			} else {
+				destroyErr = entry.cfg.Provider.DestroySandbox(opCtx, targetID)
+			}
+			if destroyErr != nil && !isTypedSandboxNotFound(destroyErr) {
+				if merr := o.cfg.Store.MarkRemoteEnvironmentReapPending(fence, row.Agent.ID, env.ID, destroyErr.Error(), now); merr != nil {
+					o.checkLeaseLost(merr)
+					return false, fmt.Errorf("keep retired remote agent %q reap_pending: %w", row.Agent.ID, merr)
+				}
+				return false, nil
+			}
+			if err := o.cfg.Store.ReconcileRemoteAgentOnStartup(fence, row.Agent.ID, env.ID, now); err != nil {
+				o.checkLeaseLost(err)
+				return false, fmt.Errorf("finalize retired remote agent %q reap: %w", row.Agent.ID, err)
+			}
+			o.mu.Lock()
+			delete(o.reapBackoff, row.Agent.ID)
+			o.mu.Unlock()
+			return true, nil
+		}
+
+		snapshotVerified := strings.TrimSpace(env.LastSnapshotID) != "" &&
+			o.cfg.BundleStore != nil &&
+			o.cfg.BundleStore.VerifySnapshot(ctx, env.WorkspaceID, env.LastSnapshotID) == nil
+
+		var (
+			pollEv  remote.StateEvent
+			pollErr error
+		)
+		if !hasDriver || entry == nil || entry.cfg.Provider == nil {
+			pollErr = fmt.Errorf("remote driver %q unavailable during reconcile: %w", env.DriverName, ErrRemoteDriverNotFound)
+		} else if _, cerr := o.ensureDriverConnected(opCtx, entry); cerr != nil {
+			pollErr = cerr
+		} else {
+			pollEv, pollErr = entry.cfg.Provider.AttachSandbox(opCtx, targetID, env.RemoteRef)
+		}
+
+		disp := decideDisposition(env, pollEv, pollErr, snapshotVerified)
+		switch disp {
+		case dispositionReapPending:
+			if hasDriver && entry != nil && entry.cfg.Provider != nil {
+				entry.cfg.Provider.DetachSandbox(targetID)
+			}
+			errMsg := "remote sandbox unreachable during reconcile"
+			if pollErr != nil {
+				errMsg = pollErr.Error()
+			}
+			if merr := o.cfg.Store.MarkRemoteEnvironmentReapPending(fence, row.Agent.ID, env.ID, errMsg, now); merr != nil {
+				o.checkLeaseLost(merr)
+				return false, fmt.Errorf("mark remote agent %q reap_pending: %w", row.Agent.ID, merr)
+			}
+			return false, nil
+
+		case dispositionKeep:
+			if hasDriver && entry != nil && entry.cfg.Provider != nil {
+				entry.cfg.Provider.DetachSandbox(targetID)
+			}
+			// N1(b): preserve env.SandboxID for reuse on next wake, and recover any crash-left active agent to sleeping.
+			if terr := transitionCrashLeftActiveToSleeping(); terr != nil {
+				return false, terr
+			}
+			return false, nil
+
+		case dispositionSnapshotThenDestroy:
+			// Fix #4a: re-attached alive degraded/unsnapshotted sandbox MUST capture and
+			// verify a Zone 1 snapshot BEFORE any destroy!
+			snapOK := false
+			var snapErr error
+			if o.cfg.BundleStore == nil {
+				snapErr = errors.New("BundleStore not configured")
+			} else if remoteExec, eerr := entry.cfg.Provider.Executor(targetID); eerr != nil {
+				snapErr = eerr
+			} else if berr := o.cfg.BundleStore.BindRemoteExecutor(env.WorkspaceID, "", remoteExec); berr != nil {
+				snapErr = berr
+			} else {
+				o.bindBundleExecutor(env.WorkspaceID, targetID, remoteExec)
+				snap, serr := o.snapshotRemoteTurnBoundary(opCtx, fence, row.Agent.ID, env)
+				o.bindBundleExecutor(env.WorkspaceID, targetID, nil)
+				if serr != nil {
+					snapErr = serr
+				} else if verr := o.cfg.BundleStore.VerifySnapshot(opCtx, env.WorkspaceID, snap.SnapshotID); verr != nil {
+					snapErr = verr
+				} else {
+					snapOK = true
+				}
+			}
+
+			if !snapOK {
+				// Snapshot failed -> NEVER destroy the live degraded/unsnapshotted sandbox!
+				entry.cfg.Provider.DetachSandbox(targetID)
+				reason := "recovery snapshot failed on leader acquire"
+				if snapErr != nil {
+					reason = snapErr.Error()
+				}
+				fmt.Fprintf(os.Stderr, "tawl: WARNING: leader-acquire preserving unsnapshotted/degraded remote sandbox %q (agent=%s ref=%s): %s\n",
+					targetID, row.Agent.ID, env.RemoteRef, reason)
+				if uerr := o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, targetID, firstNonEmpty(env.RemoteRef, targetID), "degraded", reason, now); uerr != nil {
+					o.checkLeaseLost(uerr)
+					return false, uerr
+				}
+				// N1(b): recover crash-left active agent to sleeping so next wake re-attaches & reuses targetID.
+				if terr := transitionCrashLeftActiveToSleeping(); terr != nil {
+					return false, terr
+				}
+				if o.cfg.EventSink != nil {
+					o.cfg.EventSink.EmitEvent(adapter.Event{
+						SchemaVersion: adapter.SchemaVersionC6,
+						Timestamp:     now,
+						Layer:         adapter.LayerWorkspace,
+						Type:          "remote.reconcile_unsnapshotted",
+						AgentID:       row.Agent.ID,
+						SessionID:     row.Agent.ActiveSessionID,
+						Harness:       row.Agent.Harness,
+						Trusted:       true,
+						Payload: map[string]any{
+							"driver":       env.DriverName,
+							"sandbox_id":   targetID,
+							"remote_ref":   env.RemoteRef,
+							"workspace_id": env.WorkspaceID,
+							"reason":       reason,
+						},
+					})
+				}
+				return false, nil
+			}
+
+			// S1(b) defense in depth: re-check before destroy.
+			if o.isAgentActivelyRunningOrCreating(row.Agent.ID, env.SandboxID, env.RemoteRef, env.State) {
+				return false, nil
+			}
+			// Verified snapshot now exists in Zone 1 -> destroy cleanly!
+			if derr := entry.cfg.Provider.DestroySandbox(opCtx, targetID); derr != nil && !isTypedSandboxNotFound(derr) {
+				if merr := o.cfg.Store.MarkRemoteEnvironmentReapPending(fence, row.Agent.ID, env.ID, derr.Error(), now); merr != nil {
+					o.checkLeaseLost(merr)
+					return false, fmt.Errorf("mark remote agent %q reap_pending after recovery snapshot: %w", row.Agent.ID, merr)
+				}
+				return false, nil
+			}
+
+		case dispositionDestroy:
+			if !isTypedSandboxNotFound(pollErr) && hasDriver && entry != nil && entry.cfg.Provider != nil {
+				// S1(b) defense in depth: re-check before destroy.
+				if o.isAgentActivelyRunningOrCreating(row.Agent.ID, env.SandboxID, env.RemoteRef, env.State) {
+					return false, nil
+				}
+				if derr := entry.cfg.Provider.DestroySandbox(opCtx, targetID); derr != nil && !isTypedSandboxNotFound(derr) {
+					if merr := o.cfg.Store.MarkRemoteEnvironmentReapPending(fence, row.Agent.ID, env.ID, derr.Error(), now); merr != nil {
+						o.checkLeaseLost(merr)
+						return false, fmt.Errorf("mark remote agent %q reap_pending: %w", row.Agent.ID, merr)
+					}
+					return false, nil
+				}
+			}
+		}
+	}
+
+	// S1(b) defense in depth: re-check before transitioning agent row to sleeping / clearing binding.
+	if o.isAgentActivelyRunningOrCreating(row.Agent.ID, row.Environment.SandboxID, row.Environment.RemoteRef, row.Environment.State) {
+		return false, nil
+	}
+	if err := o.cfg.Store.ReconcileRemoteAgentOnStartup(fence, row.Agent.ID, row.Environment.ID, now); err != nil {
+		o.checkLeaseLost(err)
+		return false, fmt.Errorf("reconcile remote agent %q on startup: %w", row.Agent.ID, err)
+	}
+	o.mu.Lock()
+	if live, ok := o.remoteSandboxes[row.Agent.ID]; ok {
+		delete(o.sandboxToAgent, live.driverName+":"+live.sandboxID)
+		delete(o.remoteSandboxes, row.Agent.ID)
+	}
+	delete(o.awake, row.Agent.ID)
+	delete(o.reapBackoff, row.Agent.ID)
+	o.mu.Unlock()
+	o.cfg.Driver.TrackActive(row.Agent.ID, false)
+	return true, nil
+}
+
+func (o *Orchestrator) validateRemoteHarness(harness string) error {
+	h := canonicalHarnessName(harness)
+	desc, ok := o.cfg.Descriptors.Get(h)
+	if !ok {
+		return fmt.Errorf("harness %q: %w", h, spec.ErrUnknownHarness)
+	}
+	if !desc.Capabilities.RemoteExecutor {
+		return fmt.Errorf("harness %q does not honor WorkspaceExecutor and cannot run in remote placement: %w",
+			desc.HarnessID, spec.ErrUnsupportedRemoteHarness)
+	}
+	if adp, aerr := o.cfg.Driver.AdapterFor(h); aerr == nil && !adp.Descriptor().Capabilities.RemoteExecutor {
+		return fmt.Errorf("adapter for harness %q does not honor WorkspaceExecutor: %w",
+			h, spec.ErrUnsupportedRemoteHarness)
+	}
+	return nil
+}
+
+func (o *Orchestrator) checkRemoteDeniedPathsGate(
+	entry *remoteDriverEntry,
+	hs sandboxdriver.HandshakeResp,
+	deniedPaths []string,
+) (string, error) {
+	cleanDenied, _ := spec.NormalizePathPatterns("denied_paths", deniedPaths)
+	if len(cleanDenied) == 0 || hs.Capabilities.PathPolicy == sandboxdriver.PathPolicyEnforced {
+		return "", nil
+	}
+	pp := firstNonEmpty(strings.TrimSpace(hs.Capabilities.PathPolicy), sandboxdriver.PathPolicyNone)
+	if !entry.cfg.AllowUnenforcedDeniedPaths {
+		return "", fmt.Errorf(
+			"remote driver %q advertises path_policy=%q, so remote bash cannot enforce denied_paths (%v); "+
+				"set allow_unenforced_denied_paths = true on [[sandbox.drivers]] to opt in "+
+				"(Zone 1 Layer 4 pre-promote diff gate still governs writes on promote): %w",
+			entry.name, pp, cleanDenied, ErrUnenforcedDeniedPaths,
+		)
+	}
+	warn := fmt.Sprintf("remote driver %q path_policy=%q cannot enforce denied_paths (%v) in remote bash; allowed via allow_unenforced_denied_paths=true (Zone 1 Layer 4 pre-promote diff gate governs writes on promote)",
+		entry.name, pp, cleanDenied)
+	return warn, nil
+}
+
+func mergeUniqueStrings(slices ...[]string) []string {
+	var out []string
+	seen := make(map[string]bool)
+	for _, sl := range slices {
+		for _, s := range sl {
+			t := strings.TrimSpace(s)
+			if t == "" || seen[t] {
+				continue
+			}
+			seen[t] = true
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func (o *Orchestrator) resolveRemotePlacement(req SpawnRequest, resolved spec.IndexedSpec) (*remoteDriverEntry, bool, error) {
+	drvName := strings.TrimSpace(req.DriverName)
+	reqIso := strings.TrimSpace(req.IsolationLevel)
+	specIso := strings.TrimSpace(resolved.Spec.Execution.MinIsolation)
+
+	needsRemote := drvName != "" || isoRank(reqIso) >= 3 || isoRank(specIso) >= 3
+	if !needsRemote {
+		return nil, false, nil
+	}
+	if drvName == "" {
+		drvName = strings.TrimSpace(o.cfg.DefaultRemoteDriver)
+	}
+	if drvName == "" {
+		wantIso := firstNonEmpty(reqIso, specIso, "I3")
+		return nil, true, fmt.Errorf("isolation %s requires a remote sandbox driver (specify driver or configure sandbox.default_driver): %w",
+			wantIso, spec.ErrInsufficientIsolation)
+	}
+	entry, ok := o.remoteDrivers[drvName]
+	if !ok {
+		return nil, true, fmt.Errorf("remote sandbox driver %q is not configured: %w", drvName, ErrRemoteDriverNotFound)
+	}
+	return entry, true, nil
+}
+
+func validateGitRepo(ctx context.Context, dir string) error {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return fmt.Errorf("work_dir is required: %w", ErrGitRepoRequired)
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		return fmt.Errorf("work_dir %q: %v: %w", dir, err, ErrGitRepoRequired)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("work_dir %q is not a directory: %w", dir, ErrGitRepoRequired)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cmd := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "--is-inside-work-tree")
+	out, err := cmd.CombinedOutput()
+	if err != nil || strings.TrimSpace(string(out)) != "true" {
+		return fmt.Errorf("work_dir %q is not a git repository (remote placement requires a git repo in v1): %w", dir, ErrGitRepoRequired)
+	}
+	return nil
+}
+
+func (o *Orchestrator) remoteMemoryDir(agentID string) string {
+	root := strings.TrimSpace(o.cfg.MemoryRootDir)
+	if root == "" {
+		root = filepath.Join(os.TempDir(), "tawl-agent-memory")
+	}
+	return filepath.Join(root, sanitizeDirComponent(agentID))
+}
+
+func sanitizeDirComponent(s string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(s) {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	if b.Len() == 0 {
+		return "agent"
+	}
+	return b.String()
+}
+
+func (o *Orchestrator) agentRemoteEnv(agentID string) (store.Environment, bool, error) {
+	env, err := o.cfg.Store.GetAgentEnvironment(agentID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return store.Environment{}, false, nil
+		}
+		return store.Environment{}, false, err
+	}
+	return env, env.Kind == store.EnvKindRemoteSandbox, nil
+}
+
+func (o *Orchestrator) remoteIdleGrace() (time.Duration, bool) {
+	if o.cfg.DisableRemoteIdleTimeout {
+		return 0, false
+	}
+	if o.cfg.RemoteIdleTimeout > 0 {
+		return o.cfg.RemoteIdleTimeout, true
+	}
+	return config.DefaultSandboxIdleTimeout, true
+}
+
+func (o *Orchestrator) resolveBundleExecutor(_ context.Context, workspaceID, envID string) (executor.WorkspaceExecutor, error) {
+	key := strings.TrimSpace(workspaceID) + "\x00" + strings.TrimSpace(envID)
+	o.mu.Lock()
+	ex := o.bundleExecutors[key]
+	o.mu.Unlock()
+	if ex == nil {
+		return nil, fmt.Errorf("no live remote executor bound for workspace %q env %q", workspaceID, envID)
+	}
+	return ex, nil
+}
+
+func (o *Orchestrator) bindBundleExecutor(workspaceID, envID string, ex executor.WorkspaceExecutor) {
+	key := strings.TrimSpace(workspaceID) + "\x00" + strings.TrimSpace(envID)
+	o.mu.Lock()
+	if ex == nil {
+		delete(o.bundleExecutors, key)
+	} else {
+		o.bundleExecutors[key] = ex
+	}
+	o.mu.Unlock()
+}
+
+func buildWorkspacePathPolicy(mount *store.WorkspaceMount) workspace.PathPolicy {
+	var pol workspace.PathPolicy
+	if mount != nil {
+		_ = json.Unmarshal([]byte(mount.RWPathsJSON), &pol.RWPaths)
+		_ = json.Unmarshal([]byte(mount.ROPathsJSON), &pol.ROPaths)
+		_ = json.Unmarshal([]byte(mount.DeniedPathsJSON), &pol.DeniedPaths)
+	}
+	pol = pol.Canonical()
+	if pol.IsEmpty() {
+		pol.RWPaths = []string{"**"}
+	}
+	return pol
+}
+
+func (o *Orchestrator) ensureRemoteSandboxForTurn(
+	ctx context.Context,
+	fence store.LeaderFence,
+	agent store.Agent,
+	adp adapter.HarnessAdapter,
+	env store.Environment,
+) (*liveRemoteSandbox, error) {
+	if o.cfg.BundleStore == nil {
+		return nil, fmt.Errorf("remote agent %q requires BundleStore configured on orchestrator", agent.ID)
+	}
+	if err := o.validateRemoteHarness(agent.Harness); err != nil {
+		return nil, err
+	}
+	if env.State == "reap_pending" {
+		return nil, fmt.Errorf("remote agent %q environment is reap_pending (stale sandbox %q awaits cleanup): %w",
+			agent.ID, firstNonEmpty(env.SandboxID, env.RemoteRef), ErrRemoteReapPending)
+	}
+	entry, ok := o.remoteDrivers[strings.TrimSpace(env.DriverName)]
+	if !ok {
+		return nil, fmt.Errorf("remote driver %q for agent %q: %w", env.DriverName, agent.ID, ErrRemoteDriverNotFound)
+	}
+
+	hs, err := o.ensureDriverConnected(ctx, entry)
+	if err != nil {
+		return nil, err
+	}
+
+	detail, err := o.cfg.Store.GetAgentDetail(agent.ID)
+	if err != nil {
+		return nil, err
+	}
+	if detail.Environment != nil {
+		env = *detail.Environment
+	}
+	pathPol := buildWorkspacePathPolicy(detail.Mount)
+
+	// Fix #8b: re-check denied_paths against the driver's current path_policy and current
+	// allow_unenforced_denied_paths config opt-in on EVERY wake / new sandbox creation!
+	if _, gerr := o.checkRemoteDeniedPathsGate(entry, hs, pathPol.DeniedPaths); gerr != nil {
+		return nil, gerr
+	}
+
+	// S1(b) + Bug D: take the per-agent reconcile lock AND mark creatingRemote so
+	// ensureRemoteSandboxForTurn is strictly serialized against startup reconcile / reap_pending.
+	agentMu := o.agentReconcileLock(agent.ID)
+	agentMu.Lock()
+	defer agentMu.Unlock()
+
+	o.mu.Lock()
+	o.creatingRemote[agent.ID] = struct{}{}
+	o.mu.Unlock()
+	defer func() {
+		o.mu.Lock()
+		delete(o.creatingRemote, agent.ID)
+		o.mu.Unlock()
+	}()
+
+	// Re-read environment after acquiring agentMu in case a serialized reconcile just updated it.
+	if freshEnv, ferr := o.cfg.Store.GetAgentEnvironment(agent.ID); ferr == nil {
+		env = freshEnv
+		if env.State == "reap_pending" {
+			return nil, fmt.Errorf("remote agent %q environment is reap_pending (stale sandbox %q awaits cleanup): %w",
+				agent.ID, firstNonEmpty(env.SandboxID, env.RemoteRef), ErrRemoteReapPending)
+		}
+	}
+
+	// Fix #9: read all liveRemoteSandbox fields strictly under o.mu.
+	o.mu.Lock()
+	existing := o.remoteSandboxes[agent.ID]
+	var (
+		hasExisting  bool
+		exSandboxID  string
+		exRemoteRef  string
+		exDriverName string
+		exWsID       string
+		exHydrated   bool
+		exSuspended  bool
+	)
+	if existing != nil {
+		hasExisting = true
+		exSandboxID = existing.sandboxID
+		exRemoteRef = existing.remoteRef
+		exDriverName = existing.driverName
+		exWsID = existing.workspaceID
+		exHydrated = existing.hydrated
+		exSuspended = existing.suspended
+	}
+	o.mu.Unlock()
+
+	var existingPollErr error
+	var persistedToDestroy string
+	if hasExisting && exHydrated {
+		// Fix #4c + Structural Ask: re-query authoritative PollStatus and route ALL
+		// teardown/preservation decisions through decideDisposition (typed errors only).
+		statusEv, pollErr := entry.cfg.Provider.PollStatus(ctx, exSandboxID)
+		if pollErr == nil && statusEv.State == sandboxdriver.StateRunning {
+			if exSuspended {
+				o.mu.Lock()
+				if cur := o.remoteSandboxes[agent.ID]; cur == existing {
+					cur.suspended = false
+				}
+				o.mu.Unlock()
+			}
+			return existing, nil
+		}
+		if pollErr == nil && statusEv.State == sandboxdriver.StateSuspended {
+			if rerr := entry.cfg.Provider.ResumeSandbox(ctx, exSandboxID); rerr == nil {
+				o.mu.Lock()
+				if cur := o.remoteSandboxes[agent.ID]; cur == existing {
+					cur.suspended = false
+				}
+				o.mu.Unlock()
+				_ = o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, exSandboxID, exRemoteRef, "running", "", o.now())
+				return existing, nil
+			} else if isTypedSandboxNotFound(rerr) {
+				pollErr = rerr
+			}
+		}
+
+		existingPollErr = pollErr
+		hasVerified := strings.TrimSpace(env.LastSnapshotID) != "" &&
+			o.cfg.BundleStore.VerifySnapshot(ctx, env.WorkspaceID, env.LastSnapshotID) == nil
+
+		disp := decideDisposition(env, statusEv, pollErr, hasVerified)
+		switch disp {
+		case dispositionKeep, dispositionReapPending:
+			// StateUnknown (even with pollErr==nil), StateSuspended after failed resume,
+			// or non-not-found poll errors are NOT dead: NEVER destroy!
+			detailErr := fmt.Sprintf("refusing to destroy remote sandbox %q (disposition=%s status=%q poll_err=%v)",
+				exSandboxID, disp, statusEv.State, pollErr)
+			if env.State == "degraded" || !hasVerified {
+				_ = o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, exSandboxID, exRemoteRef, "degraded", detailErr, o.now())
+			}
+			return nil, errors.New(detailErr)
+
+		case dispositionSnapshotThenDestroy:
+			snap, serr := o.snapshotRemoteTurnBoundary(ctx, fence, agent.ID, env)
+			if serr != nil || o.cfg.BundleStore.VerifySnapshot(ctx, env.WorkspaceID, snap.SnapshotID) != nil {
+				detailErr := fmt.Sprintf("refusing to destroy degraded/unsnapshotted sandbox %q (status=%q poll_err=%v snapshot_err=%v)",
+					exSandboxID, statusEv.State, pollErr, serr)
+				_ = o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, exSandboxID, exRemoteRef, "degraded", detailErr, o.now())
+				return nil, errors.New(detailErr)
+			}
+			env.LastSnapshotID = snap.SnapshotID
+
+		case dispositionDestroy:
+			// Safe to destroy/replace existing sandbox below.
+		}
+	} else if !hasExisting {
+		// N1(a): When the in-memory map is empty, consult the persisted env.SandboxID/RemoteRef
+		// BEFORE ever creating a new sandbox! Re-attach (status poll), reuse if alive/resumed,
+		// or apply decideDisposition so a preserved sandbox and its unsnapshotted work are NEVER orphaned.
+		if persistedID := firstNonEmpty(strings.TrimSpace(env.SandboxID), strings.TrimSpace(env.RemoteRef)); persistedID != "" {
+			persistedRef := firstNonEmpty(strings.TrimSpace(env.RemoteRef), persistedID)
+			statusEv, pollErr := entry.cfg.Provider.AttachSandbox(ctx, persistedID, persistedRef)
+
+			reusePersisted := func(stateLabel string) (*liveRemoteSandbox, error) {
+				reExec, eerr := entry.cfg.Provider.Executor(persistedID)
+				if eerr != nil {
+					entry.cfg.Provider.DetachSandbox(persistedID)
+					return nil, fmt.Errorf("re-attach remote executor for preserved sandbox %q: %w", persistedID, eerr)
+				}
+				if berr := o.cfg.BundleStore.BindRemoteExecutor(env.WorkspaceID, "", reExec); berr != nil {
+					entry.cfg.Provider.DetachSandbox(persistedID)
+					return nil, fmt.Errorf("re-bind bundle executor for preserved sandbox %q: %w", persistedID, berr)
+				}
+				o.bindBundleExecutor(env.WorkspaceID, persistedID, reExec)
+				reattached := &liveRemoteSandbox{
+					driverName:     entry.name,
+					envID:          env.ID,
+					workspaceID:    env.WorkspaceID,
+					sandboxID:      persistedID,
+					remoteRef:      persistedRef,
+					exec:           reExec,
+					hydrated:       true,
+					lastSnapshotID: env.LastSnapshotID,
+				}
+				o.mu.Lock()
+				o.remoteSandboxes[agent.ID] = reattached
+				o.sandboxToAgent[entry.name+":"+persistedID] = agent.ID
+				o.mu.Unlock()
+				if stateLabel != "" {
+					_ = o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, persistedID, persistedRef, stateLabel, "", o.now())
+				}
+				return reattached, nil
+			}
+
+			if pollErr == nil && statusEv.State == sandboxdriver.StateRunning {
+				// Reuse the preserved running sandbox directly so all unsnapshotted work survives!
+				nextState := ""
+				if env.State != "degraded" {
+					nextState = "running"
+				}
+				return reusePersisted(nextState)
+			}
+			if pollErr == nil && statusEv.State == sandboxdriver.StateSuspended {
+				if rerr := entry.cfg.Provider.ResumeSandbox(ctx, persistedID); rerr == nil {
+					return reusePersisted("running")
+				} else if isTypedSandboxNotFound(rerr) {
+					pollErr = rerr
+				}
+			}
+
+			existingPollErr = pollErr
+			hasVerified := strings.TrimSpace(env.LastSnapshotID) != "" &&
+				o.cfg.BundleStore.VerifySnapshot(ctx, env.WorkspaceID, env.LastSnapshotID) == nil
+
+			disp := decideDisposition(env, statusEv, pollErr, hasVerified)
+			switch disp {
+			case dispositionKeep, dispositionReapPending:
+				entry.cfg.Provider.DetachSandbox(persistedID)
+				detailErr := fmt.Sprintf("refusing to orphan preserved remote sandbox %q (disposition=%s status=%q poll_err=%v)",
+					persistedID, disp, statusEv.State, pollErr)
+				if disp == dispositionReapPending {
+					_ = o.cfg.Store.MarkRemoteEnvironmentReapPending(fence, agent.ID, env.ID, detailErr, o.now())
+					o.notifyReap()
+				}
+				return nil, errors.New(detailErr)
+
+			case dispositionSnapshotThenDestroy:
+				reExec, eerr := entry.cfg.Provider.Executor(persistedID)
+				var serr error
+				var snap workspace.Snapshot
+				if eerr != nil {
+					serr = eerr
+				} else if berr := o.cfg.BundleStore.BindRemoteExecutor(env.WorkspaceID, "", reExec); berr != nil {
+					serr = berr
+				} else {
+					o.bindBundleExecutor(env.WorkspaceID, persistedID, reExec)
+					snap, serr = o.snapshotRemoteTurnBoundary(ctx, fence, agent.ID, env)
+					o.bindBundleExecutor(env.WorkspaceID, persistedID, nil)
+				}
+				if serr != nil || o.cfg.BundleStore.VerifySnapshot(ctx, env.WorkspaceID, snap.SnapshotID) != nil {
+					entry.cfg.Provider.DetachSandbox(persistedID)
+					detailErr := fmt.Sprintf("refusing to replace preserved unsnapshotted sandbox %q (status=%q snapshot_err=%v)",
+						persistedID, statusEv.State, serr)
+					_ = o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, persistedID, persistedRef, "degraded", detailErr, o.now())
+					return nil, errors.New(detailErr)
+				}
+				env.LastSnapshotID = snap.SnapshotID
+				persistedToDestroy = persistedID
+
+			case dispositionDestroy:
+				if !isTypedSandboxNotFound(pollErr) {
+					persistedToDestroy = persistedID
+				}
+			}
+		}
+	}
+
+	// If a stale adapter worker is awake holding an old/dead Executor, sleep it first
+	// so native.Adapter.StartOrWake binds the freshly created RemoteExecutor.
+	if o.isAwake(agent.ID) && adp != nil {
+		_ = adp.Sleep(ctx, agent.ID)
+		o.clearAwake(agent.ID)
+	}
+	if hasExisting {
+		o.mu.Lock()
+		delete(o.sandboxToAgent, exDriverName+":"+exSandboxID)
+		if o.remoteSandboxes[agent.ID] == existing {
+			delete(o.remoteSandboxes, agent.ID)
+		}
+		o.mu.Unlock()
+		o.bindBundleExecutor(exWsID, exSandboxID, nil)
+		if !isTypedSandboxNotFound(existingPollErr) {
+			destroyCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			derr := entry.cfg.Provider.DestroySandbox(destroyCtx, exSandboxID)
+			cancel()
+			if derr != nil && !isTypedSandboxNotFound(derr) {
+				// N2(c): failed destroy MUST retain sandbox_id/remote_ref and mark reap_pending!
+				_ = o.cfg.Store.MarkRemoteEnvironmentReapPending(fence, agent.ID, env.ID, derr.Error(), o.now())
+				o.notifyReap()
+				return nil, fmt.Errorf("destroy previous remote sandbox %q before replace (%w): %v", exSandboxID, ErrRemoteReapPending, derr)
+			}
+		}
+	} else if persistedToDestroy != "" {
+		destroyCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		derr := entry.cfg.Provider.DestroySandbox(destroyCtx, persistedToDestroy)
+		cancel()
+		if derr != nil && !isTypedSandboxNotFound(derr) {
+			// N2(c): failed destroy MUST retain sandbox_id/remote_ref and mark reap_pending!
+			_ = o.cfg.Store.MarkRemoteEnvironmentReapPending(fence, agent.ID, env.ID, derr.Error(), o.now())
+			o.notifyReap()
+			return nil, fmt.Errorf("destroy preserved remote sandbox %q before replace (%w): %v", persistedToDestroy, ErrRemoteReapPending, derr)
+		}
+	}
+
+	mountIso := entry.cfg.MinIsolation
+	if detail.Mount != nil && strings.TrimSpace(detail.Mount.IsolationLevel) != "" {
+		mountIso = strings.TrimSpace(detail.Mount.IsolationLevel)
+	}
+	specHash := strings.TrimSpace(agent.SpecPin)
+
+	inst, err := entry.cfg.Provider.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{
+		MinIsolation: mountIso,
+		ROPaths:      append([]string(nil), pathPol.ROPaths...),
+		DeniedPaths:  append([]string(nil), pathPol.DeniedPaths...),
+		Network: sandboxdriver.NetworkConfig{
+			EgressProfile: strings.TrimSpace(env.EgressProfile),
+		},
+	})
+	if err != nil {
+		_ = o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, "", "", "error", err.Error(), o.now())
+		return nil, fmt.Errorf("create remote sandbox on driver %q: %w", entry.name, err)
+	}
+
+	cleanupNewSandbox := func() {
+		o.mu.Lock()
+		delete(o.sandboxToAgent, entry.name+":"+inst.SandboxID)
+		if cur := o.remoteSandboxes[agent.ID]; cur != nil && cur.sandboxID == inst.SandboxID {
+			delete(o.remoteSandboxes, agent.ID)
+		}
+		o.mu.Unlock()
+		o.bindBundleExecutor(env.WorkspaceID, inst.SandboxID, nil)
+		destroyCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		derr := entry.cfg.Provider.DestroySandbox(destroyCtx, inst.SandboxID)
+		cancel()
+		if derr != nil && !isTypedSandboxNotFound(derr) {
+			// N2(c): failed teardown of a newly created sandbox MUST persist its ref as reap_pending!
+			newRef := firstNonEmpty(strings.TrimSpace(inst.RemoteRef), inst.SandboxID)
+			_ = o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, inst.SandboxID, newRef, "reap_pending", derr.Error(), o.now())
+			o.notifyReap()
+			return
+		}
+		_ = o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, "", "", "sleeping", "", o.now())
+	}
+
+	remoteExec, err := entry.cfg.Provider.Executor(inst.SandboxID)
+	if err != nil {
+		cleanupNewSandbox()
+		return nil, fmt.Errorf("acquire remote executor for sandbox %q: %w", inst.SandboxID, err)
+	}
+
+	o.bindBundleExecutor(env.WorkspaceID, inst.SandboxID, remoteExec)
+	wsFence := workspace.FromLeaderFence(fence)
+
+	if strings.TrimSpace(env.LastSnapshotID) == "" {
+		if _, err := o.cfg.BundleStore.Materialize(ctx, workspace.MaterializeReq{
+			WorkspaceID: env.WorkspaceID,
+			EnvID:       inst.SandboxID,
+			RepoPath:    env.RootPath,
+			Ref:         env.RepoRef,
+			Policy:      pathPol,
+			SpecHash:    specHash,
+			Fence:       wsFence,
+		}); err != nil {
+			cleanupNewSandbox()
+			return nil, fmt.Errorf("materialize remote workspace %q: %w", env.WorkspaceID, err)
+		}
+	} else {
+		mh, rerr := o.cfg.BundleStore.Rehydrate(ctx, workspace.RehydrateReq{
+			WorkspaceID: env.WorkspaceID,
+			EnvID:       inst.SandboxID,
+			SnapshotID:  env.LastSnapshotID,
+			Executor:    remoteExec,
+			Policy:      pathPol,
+			SpecHash:    specHash,
+			Fence:       wsFence,
+		})
+		if rerr != nil {
+			cleanupNewSandbox()
+			return nil, fmt.Errorf("rehydrate remote workspace %q from snapshot %q: %w", env.WorkspaceID, env.LastSnapshotID, rerr)
+		}
+		for _, w := range mh.Warnings {
+			fmt.Fprintf(os.Stderr, "tawl: WARNING: rehydrate agent %s workspace %s: %s\n", agent.ID, env.WorkspaceID, w)
+			if o.cfg.EventSink != nil {
+				o.cfg.EventSink.EmitEvent(adapter.Event{
+					SchemaVersion: adapter.SchemaVersionC6,
+					Timestamp:     o.now(),
+					Layer:         adapter.LayerWorkspace,
+					Type:          "remote.rehydrate_warning",
+					AgentID:       agent.ID,
+					SessionID:     agent.ActiveSessionID,
+					Harness:       agent.Harness,
+					Trusted:       true,
+					Payload: map[string]any{
+						"workspace_id": env.WorkspaceID,
+						"snapshot_id":  env.LastSnapshotID,
+						"sandbox_id":   inst.SandboxID,
+						"warning":      w,
+					},
+				})
+			}
+		}
+	}
+
+	remoteRef := firstNonEmpty(strings.TrimSpace(inst.RemoteRef), inst.SandboxID)
+	live := &liveRemoteSandbox{
+		driverName:     entry.name,
+		envID:          env.ID,
+		workspaceID:    env.WorkspaceID,
+		sandboxID:      inst.SandboxID,
+		remoteRef:      remoteRef,
+		exec:           remoteExec,
+		hydrated:       true,
+		lastSnapshotID: env.LastSnapshotID,
+	}
+	// Bug D: insert into o.remoteSandboxes BEFORE persisting binding to SQLite (rolling back on error)
+	// so a concurrent reaper can never observe a persisted sandbox_id missing from the in-memory map.
+	o.mu.Lock()
+	o.remoteSandboxes[agent.ID] = live
+	o.sandboxToAgent[entry.name+":"+inst.SandboxID] = agent.ID
+	o.mu.Unlock()
+
+	if err := o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, inst.SandboxID, remoteRef, "running", "", o.now()); err != nil {
+		cleanupNewSandbox()
+		return nil, fmt.Errorf("persist remote_ref for agent %q: %w", agent.ID, err)
+	}
+	return live, nil
+}
+
+func (o *Orchestrator) snapshotRemoteTurnBoundary(
+	ctx context.Context,
+	fence store.LeaderFence,
+	agentID string,
+	env store.Environment,
+) (workspace.Snapshot, error) {
+	if o.cfg.BundleStore == nil {
+		return workspace.Snapshot{}, fmt.Errorf("BundleStore is not configured")
+	}
+	if o.cfg.RemoteSnapshotHook != nil {
+		if err := o.cfg.RemoteSnapshotHook(ctx, agentID, env.WorkspaceID); err != nil {
+			return workspace.Snapshot{}, err
+		}
+	}
+	snap, err := o.cfg.BundleStore.Snapshot(ctx, workspace.SnapshotReq{
+		WorkspaceID: env.WorkspaceID,
+		Fence:       workspace.FromLeaderFence(fence),
+	})
+	if err != nil {
+		return workspace.Snapshot{}, err
+	}
+	if strings.TrimSpace(snap.SnapshotID) == "" || strings.TrimSpace(snap.TreeOID) == "" {
+		return workspace.Snapshot{}, fmt.Errorf("snapshot returned empty snapshot_id or tree_oid")
+	}
+	if verr := o.cfg.BundleStore.VerifySnapshot(ctx, env.WorkspaceID, snap.SnapshotID); verr != nil {
+		return workspace.Snapshot{}, fmt.Errorf("verify snapshot %q in Zone 1 store: %w", snap.SnapshotID, verr)
+	}
+	if err := o.cfg.Store.UpdateEnvironmentLastSnapshot(fence, env.ID, snap.SnapshotID, o.now()); err != nil {
+		o.checkLeaseLost(err)
+		return workspace.Snapshot{}, fmt.Errorf("persist last_snapshot_id %q: %w", snap.SnapshotID, err)
+	}
+	o.mu.Lock()
+	if live, ok := o.remoteSandboxes[agentID]; ok && live != nil {
+		live.lastSnapshotID = snap.SnapshotID
+	}
+	o.mu.Unlock()
+	return snap, nil
+}
+
+func (o *Orchestrator) sleepIdleRemoteAgent(
+	ctx context.Context,
+	fence store.LeaderFence,
+	agt store.Agent,
+	env store.Environment,
+	now time.Time,
+) error {
+	// Never destroy a sandbox on idle sleep if the agent is already in degraded snapshot posture!
+	if env.State == "degraded" || (agt.Blocked && agt.BlockedKind == "snapshot_failed") {
+		return nil
+	}
+
+	o.mu.Lock()
+	live := o.remoteSandboxes[agt.ID]
+	var (
+		hasLive    bool
+		liveDriver string
+		liveSbID   string
+		liveRef    string
+		liveWsID   string
+	)
+	if live != nil {
+		hasLive = true
+		liveDriver = live.driverName
+		liveSbID = live.sandboxID
+		liveRef = live.remoteRef
+		liveWsID = live.workspaceID
+	}
+	o.mu.Unlock()
+
+	entry := o.remoteDrivers[strings.TrimSpace(env.DriverName)]
+
+	// Fix #10: cryptographically verify pinned snapshot ref & git tree objects in Zone 1's
+	// private bare store BEFORE any destroy or suspend.
+	hasVerified := strings.TrimSpace(env.LastSnapshotID) != "" &&
+		o.cfg.BundleStore != nil &&
+		o.cfg.BundleStore.VerifySnapshot(ctx, env.WorkspaceID, env.LastSnapshotID) == nil
+
+	if hasLive && !hasVerified {
+		snap, serr := o.snapshotRemoteTurnBoundary(ctx, fence, agt.ID, env)
+		if serr != nil || o.cfg.BundleStore.VerifySnapshot(ctx, env.WorkspaceID, snap.SnapshotID) != nil {
+			if serr == nil {
+				serr = fmt.Errorf("post-snapshot verification failed for %q", snap.SnapshotID)
+			}
+			// Failed-snapshot degraded posture: NEVER destroy the sandbox!
+			o.markRemoteSnapshotDegraded(fence, agt, env, liveSbID, liveRef, serr, now)
+			return nil
+		}
+		env.LastSnapshotID = snap.SnapshotID
+	}
+	if hasLive && (strings.TrimSpace(env.LastSnapshotID) == "" || o.cfg.BundleStore.VerifySnapshot(ctx, env.WorkspaceID, env.LastSnapshotID) != nil) {
+		o.markRemoteSnapshotDegraded(fence, agt, env, liveSbID, liveRef, errors.New("refusing idle destroy without verified Zone 1 snapshot objects"), now)
+		return nil
+	}
+
+	if adp, aerr := o.cfg.Driver.AdapterFor(agt.Harness); aerr == nil {
+		if serr := adp.Sleep(ctx, agt.ID); serr != nil && !errors.Is(serr, adapter.ErrNotAwake) {
+			return serr
+		}
+	}
+	o.clearAwake(agt.ID)
+	o.notifySessionEnded(agt.ActiveSessionID)
+
+	if hasLive && entry != nil {
+		supportsSuspend := false
+		entry.mu.Lock()
+		if entry.handshake != nil {
+			supportsSuspend = entry.handshake.Capabilities.SuspendResume
+		}
+		entry.mu.Unlock()
+
+		if supportsSuspend {
+			if serr := entry.cfg.Provider.SuspendSandbox(ctx, liveSbID); serr == nil {
+				o.mu.Lock()
+				if cur := o.remoteSandboxes[agt.ID]; cur == live {
+					cur.suspended = true
+				}
+				o.mu.Unlock()
+				_ = o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, liveSbID, liveRef, "suspended", "", now)
+				return o.cfg.Store.TransitionAgentState(fence, agt.ID, store.AgentStateSleeping, "", nil, now)
+			} else if !errors.Is(serr, remote.ErrNotSupported) {
+				// Suspend failed unexpectedly; fall through to destroy since verified snapshot exists.
+			}
+		}
+
+		// Driver does not support suspend_resume (or suspend unsupported/failed):
+		// verified snapshot objects exist, so destroy sandbox cleanly and clear remote_ref
+		// ONLY after DestroySandbox succeeds or returns typed not-found (N2(a)).
+		o.mu.Lock()
+		delete(o.sandboxToAgent, liveDriver+":"+liveSbID)
+		if o.remoteSandboxes[agt.ID] == live {
+			delete(o.remoteSandboxes, agt.ID)
+		}
+		o.mu.Unlock()
+		o.bindBundleExecutor(liveWsID, liveSbID, nil)
+
+		if derr := entry.cfg.Provider.DestroySandbox(ctx, liveSbID); derr != nil && !isTypedSandboxNotFound(derr) {
+			if merr := o.cfg.Store.MarkRemoteEnvironmentReapPending(fence, agt.ID, env.ID, derr.Error(), now); merr != nil {
+				return merr
+			}
+			o.notifyReap()
+			return nil
+		}
+		_ = o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, "", "", "sleeping", "", now)
+	} else {
+		_ = o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, "", "", "sleeping", "", now)
+	}
+
+	return o.cfg.Store.TransitionAgentState(fence, agt.ID, store.AgentStateSleeping, "", nil, now)
+}
+
+func (o *Orchestrator) markRemoteSnapshotDegraded(
+	fence store.LeaderFence,
+	agt store.Agent,
+	env store.Environment,
+	sandboxID, remoteRef string,
+	snapErr error,
+	now time.Time,
+) {
+	errMsg := snapErr.Error()
+	_ = o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, sandboxID, remoteRef, "degraded", errMsg, now)
+
+	payload, _ := json.Marshal(map[string]any{
+		"kind":         "snapshot_failed",
+		"agent_id":     agt.ID,
+		"workspace_id": env.WorkspaceID,
+		"sandbox_id":   sandboxID,
+		"remote_ref":   remoteRef,
+		"error":        errMsg,
+	})
+	_ = o.cfg.Store.CommitTurnOutcome(fence, store.CommitTurnOutcomeReq{
+		AgentID:            agt.ID,
+		State:              store.AgentStateIdleWarm,
+		Blocked:            true,
+		BlockedKind:        "snapshot_failed",
+		BlockedPayloadJSON: string(payload),
+		BlockedAt:          now,
+		ScheduleIdleSleep:  false,
+		OutboxItems: []store.OutboxItem{{
+			Kind:        "blocked_notice",
+			DedupeKey:   fmt.Sprintf("snapshot_failed:%s:%d", agt.ID, now.UnixNano()),
+			PayloadJSON: string(payload),
+		}},
+	}, now)
+	o.notifyOutbox()
+
+	if o.cfg.EventSink != nil {
+		o.cfg.EventSink.EmitEvent(adapter.Event{
+			SchemaVersion: adapter.SchemaVersionC6,
+			Timestamp:     now,
+			Layer:         adapter.LayerWorkspace,
+			Type:          "remote.snapshot_failed",
+			AgentID:       agt.ID,
+			SessionID:     agt.ActiveSessionID,
+			Harness:       agt.Harness,
+			Trusted:       true,
+			Payload: map[string]any{
+				"workspace_id": env.WorkspaceID,
+				"sandbox_id":   sandboxID,
+				"remote_ref":   remoteRef,
+				"error":        errMsg,
+			},
+		})
+	}
+}
+
+// snapshotBeforeTerminate attempts a best-effort Zone 1 snapshot before Terminate
+// destroys a live remote sandbox and records the outcome as a C6 agent event + durable
+// outbox notice on failure so the user can see that unsnapshotted work was lost (Fix #4b).
+func (o *Orchestrator) snapshotBeforeTerminate(ctx context.Context, agt store.Agent) (error, *store.OutboxItem) {
+	agentID := agt.ID
+	o.mu.Lock()
+	live := o.remoteSandboxes[agentID]
+	var liveSbID string
+	if live != nil {
+		liveSbID = live.sandboxID
+	}
+	o.mu.Unlock()
+	if live == nil {
+		return nil, nil
+	}
+	env, isRemote, err := o.agentRemoteEnv(agentID)
+	if err != nil || !isRemote || o.cfg.BundleStore == nil {
+		return nil, nil
+	}
+	now := o.now()
+	fence, hasFence := o.leader.Fence()
+	var (
+		snap    workspace.Snapshot
+		snapErr error
+	)
+	if !hasFence {
+		snapErr = store.ErrLeaseLost
+	} else {
+		snapCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		snap, snapErr = o.snapshotRemoteTurnBoundary(snapCtx, fence, agentID, env)
+		cancel()
+	}
+
+	payload := map[string]any{
+		"agent_id":     agentID,
+		"workspace_id": env.WorkspaceID,
+		"sandbox_id":   liveSbID,
+		"ok":           snapErr == nil,
+	}
+	var noticeItem *store.OutboxItem
+	if snapErr == nil {
+		payload["snapshot_id"] = snap.SnapshotID
+	} else {
+		payload["error"] = snapErr.Error()
+		payload["work_lost"] = true
+		fmt.Fprintf(os.Stderr, "tawl: WARNING: best-effort snapshot before Terminate failed for agent %s (sandbox=%s): %v\n",
+			agentID, liveSbID, snapErr)
+		rawNotice, _ := json.Marshal(map[string]any{
+			"kind":         "terminate_snapshot_failed",
+			"agent_id":     agentID,
+			"session_id":   agt.ActiveSessionID,
+			"workspace_id": env.WorkspaceID,
+			"sandbox_id":   liveSbID,
+			"work_lost":    true,
+			"error":        snapErr.Error(),
+		})
+		noticeItem = &store.OutboxItem{
+			Kind:        "blocked_notice",
+			DedupeKey:   fmt.Sprintf("terminate_snapshot_failed:%s:%s:%d", agentID, liveSbID, now.UnixNano()),
+			PayloadJSON: string(rawNotice),
+		}
+	}
+	if o.cfg.EventSink != nil {
+		o.cfg.EventSink.EmitEvent(adapter.Event{
+			SchemaVersion: adapter.SchemaVersionC6,
+			Timestamp:     now,
+			Layer:         adapter.LayerWorkspace,
+			Type:          "remote.terminate_snapshot",
+			AgentID:       agentID,
+			SessionID:     agt.ActiveSessionID,
+			Harness:       agt.Harness,
+			Trusted:       true,
+			Payload:       payload,
+		})
+	}
+	return snapErr, noticeItem
+}
+
+func (o *Orchestrator) reapRemoteSandbox(ctx context.Context, agentID string, cleanupWorkspace bool, reason string) {
+	o.reapRemoteSandboxWithNote(ctx, agentID, cleanupWorkspace, reason, "")
+}
+
+func (o *Orchestrator) reapRemoteSandboxWithNote(ctx context.Context, agentID string, cleanupWorkspace bool, reason, note string) {
+	o.mu.Lock()
+	live := o.remoteSandboxes[agentID]
+	var (
+		liveDriver string
+		liveSbID   string
+		liveWsID   string
+	)
+	if live != nil {
+		liveDriver = live.driverName
+		liveSbID = live.sandboxID
+		liveWsID = live.workspaceID
+		delete(o.sandboxToAgent, liveDriver+":"+liveSbID)
+		delete(o.remoteSandboxes, agentID)
+		if reason != "" {
+			// Nit 1: only record deliberateReap while a turn for agentID is actively in flight;
+			// when not in flight, clean up immediately to prevent unbounded map growth.
+			if _, inFlight := o.inFlight[agentID]; inFlight {
+				o.deliberateReap[liveSbID] = reason
+			} else {
+				delete(o.deliberateReap, liveSbID)
+			}
+			delete(o.lostSandboxes, liveSbID)
+		}
+	}
+	o.mu.Unlock()
+
+	env, isRemote, err := o.agentRemoteEnv(agentID)
+	if !isRemote && live == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	var destroyErr error
+	targetSbID := liveSbID
+	targetDrv := liveDriver
+	if targetSbID == "" && err == nil && isRemote {
+		targetSbID = firstNonEmpty(strings.TrimSpace(env.SandboxID), strings.TrimSpace(env.RemoteRef))
+		targetDrv = strings.TrimSpace(env.DriverName)
+	}
+	if live != nil {
+		o.bindBundleExecutor(liveWsID, liveSbID, nil)
+	}
+	if targetSbID != "" {
+		if entry, ok := o.remoteDrivers[targetDrv]; ok && entry.cfg.Provider != nil {
+			destroyCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			if _, cerr := o.ensureDriverConnected(destroyCtx, entry); cerr != nil {
+				destroyErr = cerr
+			} else {
+				destroyErr = entry.cfg.Provider.DestroySandbox(destroyCtx, targetSbID)
+			}
+			cancel()
+		} else {
+			destroyErr = fmt.Errorf("remote driver %q unavailable on reap: %w", targetDrv, ErrRemoteDriverNotFound)
+		}
+	}
+
+	if err == nil && isRemote {
+		nextState := "sleeping"
+		if cleanupWorkspace {
+			nextState = "retired"
+		}
+		// Fix #6 + N2(b): NEVER perform unfenced DB writes, and NEVER clear sandbox_id/remote_ref
+		// if DestroySandbox failed with a non-not-found error!
+		if fence, ok := o.leader.Fence(); ok {
+			if targetSbID != "" && destroyErr != nil && !isTypedSandboxNotFound(destroyErr) {
+				_ = o.cfg.Store.MarkRemoteEnvironmentReapPending(fence, agentID, env.ID, firstNonEmpty(note, destroyErr.Error()), o.now())
+				o.notifyReap()
+			} else {
+				_ = o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, "", "", nextState, note, o.now())
+			}
+		}
+		if cleanupWorkspace && o.cfg.BundleStore != nil && strings.TrimSpace(env.WorkspaceID) != "" {
+			_ = o.cfg.BundleStore.Cleanup(ctx, env.WorkspaceID)
+		}
+	}
+}
+
+// cleanupRetiredRemoteWorkspaces removes Zone 1 snapshot stores and marks remote
+// environments "retired" strictly AFTER RetireAgent commits in store.Store (Fix #7),
+// using strictly leader-fenced DB writes (Fix #6). When a prior reap left the environment
+// in state="reap_pending" with a non-empty sandbox_id/remote_ref (N2(b)), it preserves
+// that pending binding so ProcessPendingRemoteReapsOnce can destroy the sandbox later.
+func (o *Orchestrator) cleanupRetiredRemoteWorkspaces(ctx context.Context, agentIDs []string) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	fence, hasFence := o.leader.Fence()
+	for _, aid := range agentIDs {
+		env, isRemote, err := o.agentRemoteEnv(aid)
+		if err != nil || !isRemote {
+			continue
+		}
+		if hasFence && env.State != "reap_pending" &&
+			strings.TrimSpace(env.SandboxID) == "" && strings.TrimSpace(env.RemoteRef) == "" {
+			_ = o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, "", "", "retired", "", o.now())
+		}
+		if o.cfg.BundleStore != nil && strings.TrimSpace(env.WorkspaceID) != "" {
+			_ = o.cfg.BundleStore.Cleanup(ctx, env.WorkspaceID)
+		}
+	}
+}
+
+// DiffAgentWorkspace returns a read-only Layer 4 pre-promote DiffReport for a remote-placed
+// agent comparing its latest verified Zone 1 snapshot against its immutable baseline snapshot.
+func (o *Orchestrator) DiffAgentWorkspace(ctx context.Context, agentID string) (workspace.DiffReport, error) {
+	if o.cfg.BundleStore == nil {
+		return workspace.DiffReport{}, fmt.Errorf("remote workspace store is not configured")
+	}
+	detail, err := o.cfg.Store.GetAgentDetail(strings.TrimSpace(agentID))
+	if err != nil {
+		return workspace.DiffReport{}, err
+	}
+	if detail.Environment == nil || detail.Environment.Kind != store.EnvKindRemoteSandbox {
+		return workspace.DiffReport{}, fmt.Errorf("agent %q is not backed by a remote sandbox environment", detail.Agent.ID)
+	}
+	if strings.TrimSpace(detail.Environment.LastSnapshotID) == "" {
+		return workspace.DiffReport{}, fmt.Errorf("agent %q has no verified Zone 1 snapshot yet: %w", detail.Agent.ID, workspace.ErrSnapshotNotFound)
+	}
+	pathPol := buildWorkspacePathPolicy(detail.Mount)
+	return o.cfg.BundleStore.Diff(ctx, workspace.DiffReq{
+		WorkspaceID:         detail.Environment.WorkspaceID,
+		CandidateSnapshotID: detail.Environment.LastSnapshotID,
+		Policy:              pathPol,
+		SpecHash:            strings.TrimSpace(detail.Agent.SpecPin),
+		EventSink:           o.cfg.EventSink,
+		EventMeta: workspace.EventMeta{
+			AgentID:   detail.Agent.ID,
+			SessionID: detail.Agent.ActiveSessionID,
+			Harness:   detail.Agent.Harness,
+		},
+	})
+}
+
+// PromoteAgentWorkspace promotes a remote-placed agent's latest verified Zone 1 snapshot
+// back into the host git repository under the active leader lease fence and Layer 4 diff gate.
+func (o *Orchestrator) PromoteAgentWorkspace(ctx context.Context, agentID string, req PromoteWorkspaceReq) (workspace.ExportResult, error) {
+	if o.cfg.BundleStore == nil {
+		return workspace.ExportResult{}, fmt.Errorf("remote workspace store is not configured")
+	}
+	fence, ok := o.leader.Fence()
+	if !ok {
+		return workspace.ExportResult{}, store.ErrLeaseLost
+	}
+	detail, err := o.cfg.Store.GetAgentDetail(strings.TrimSpace(agentID))
+	if err != nil {
+		return workspace.ExportResult{}, err
+	}
+	if detail.Environment == nil || detail.Environment.Kind != store.EnvKindRemoteSandbox {
+		return workspace.ExportResult{}, fmt.Errorf("agent %q is not backed by a remote sandbox environment", detail.Agent.ID)
+	}
+	if strings.TrimSpace(detail.Environment.LastSnapshotID) == "" {
+		return workspace.ExportResult{}, fmt.Errorf("agent %q has no verified Zone 1 snapshot yet: %w", detail.Agent.ID, workspace.ErrSnapshotNotFound)
+	}
+
+	format := req.Format
+	if format == "" {
+		format = workspace.ExportFormatBranch
+	}
+	targetRef := strings.TrimSpace(req.TargetRef)
+	if targetRef == "" && format == workspace.ExportFormatBranch {
+		targetRef = "tawl/" + detail.Agent.ID
+	}
+
+	pathPol := buildWorkspacePathPolicy(detail.Mount)
+	res, err := o.cfg.BundleStore.ExportGit(ctx, workspace.ExportGitReq{
+		WorkspaceID:         detail.Environment.WorkspaceID,
+		CandidateSnapshotID: detail.Environment.LastSnapshotID,
+		Policy:              pathPol,
+		SpecHash:            strings.TrimSpace(detail.Agent.SpecPin),
+		TargetRef:           targetRef,
+		Format:              format,
+		BundlePath:          strings.TrimSpace(req.BundlePath),
+		CommitMessage:       strings.TrimSpace(req.CommitMessage),
+		AuthorName:          strings.TrimSpace(req.AuthorName),
+		AuthorEmail:         strings.TrimSpace(req.AuthorEmail),
+		Fence:               workspace.FromLeaderFence(fence),
+		EventSink:           o.cfg.EventSink,
+		EventMeta: workspace.EventMeta{
+			AgentID:   detail.Agent.ID,
+			SessionID: detail.Agent.ActiveSessionID,
+			Harness:   detail.Agent.Harness,
+		},
+	})
+	if err != nil {
+		o.checkLeaseLost(err)
+	}
+	return res, err
+}
+
+// LiveRemoteSandboxID returns the currently active sandbox ID for agentID, if any (primarily for diagnostics/tests).
+func (o *Orchestrator) LiveRemoteSandboxID(agentID string) string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if live, ok := o.remoteSandboxes[strings.TrimSpace(agentID)]; ok && live != nil {
+		return live.sandboxID
+	}
+	return ""
+}

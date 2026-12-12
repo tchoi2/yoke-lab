@@ -8,6 +8,7 @@
 package sandboxdriver
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -110,6 +111,7 @@ const (
 	ErrCodePathViolation         = -32005
 	ErrCodeLimitExceeded         = -32006
 	ErrCodeSecretRejected        = -32007
+	ErrCodeTimeout               = -32008
 )
 
 // Sentinel errors returned by protocol helpers, clients, and servers.
@@ -137,6 +139,9 @@ var (
 
 	// ErrSecretRejected indicates a forbidden credential env var was rejected.
 	ErrSecretRejected = errors.New("forbidden credential environment variable rejected")
+
+	// ErrTimeout indicates a sandbox RPC operation (such as exec.run) exceeded its timeout.
+	ErrTimeout = errors.New("sandbox operation timed out")
 
 	// ErrDriverLost indicates the driver subprocess exited or closed its RPC transport.
 	ErrDriverLost = errors.New("sandbox driver process lost")
@@ -182,6 +187,8 @@ func (e *RPCError) Unwrap() error {
 		return ErrLimitExceeded
 	case ErrCodeSecretRejected:
 		return ErrSecretRejected
+	case ErrCodeTimeout:
+		return ErrTimeout
 	default:
 		return nil
 	}
@@ -213,6 +220,8 @@ func ErrorToRPC(err error) *RPCError {
 		return &RPCError{Code: ErrCodeLimitExceeded, Message: err.Error()}
 	case errors.Is(err, ErrSecretRejected):
 		return &RPCError{Code: ErrCodeSecretRejected, Message: err.Error()}
+	case errors.Is(err, ErrTimeout), errors.Is(err, context.DeadlineExceeded):
+		return &RPCError{Code: ErrCodeTimeout, Message: err.Error()}
 	default:
 		return &RPCError{Code: ErrCodeInternal, Message: err.Error()}
 	}

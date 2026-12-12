@@ -156,13 +156,14 @@ type PolicyGap struct {
 
 // CompiledPolicy is the Zone 1 Contract C7 compilation output, including PolicyProfile, PolicyGaps, and C6 events.
 type CompiledPolicy struct {
-	SpecRef   string                `json:"spec_ref"`
-	HarnessID string                `json:"harness_id"`
-	Dirty     bool                  `json:"dirty"`
-	Warnings  []string              `json:"warnings,omitempty"`
-	Profile   adapter.PolicyProfile `json:"profile"`
-	Gaps      []PolicyGap           `json:"gaps"`
-	Events    []adapter.Event       `json:"events"`
+	SpecRef         string                `json:"spec_ref"`
+	HarnessID       string                `json:"harness_id"`
+	Dirty           bool                  `json:"dirty"`
+	Warnings        []string              `json:"warnings,omitempty"`
+	Profile         adapter.PolicyProfile `json:"profile"`
+	WorkspacePolicy WorkspacePolicy       `json:"workspace_policy,omitempty"`
+	Gaps            []PolicyGap           `json:"gaps"`
+	Events          []adapter.Event       `json:"events"`
 }
 
 // Compile compiles an immutable IndexedSpec against a pure-data HarnessDescriptor in Zone 1 (Contract C7).
@@ -185,6 +186,10 @@ func Compile(sp IndexedSpec, desc adapter.HarnessDescriptor, overrides BoundedOv
 
 	if opts.RemotePlacement && sp.Dirty {
 		return CompiledPolicy{}, fmt.Errorf("spec %q has uncommitted changes: %w", specRef, ErrDirtySpecRemote)
+	}
+	if opts.RemotePlacement && !desc.Capabilities.RemoteExecutor {
+		return CompiledPolicy{}, fmt.Errorf("harness %q does not honor WorkspaceExecutor and cannot run in remote placement: %w",
+			desc.HarnessID, ErrUnsupportedRemoteHarness)
 	}
 
 	var warnings []string
@@ -378,9 +383,14 @@ func Compile(sp IndexedSpec, desc adapter.HarnessDescriptor, overrides BoundedOv
 	// File-tool rules are compiled natively into all harnesses, while bash/shell filesystem isolation
 	// at I0/I1 cannot be guaranteed without an OS jail -> emit policy.gap with reason="isolation".
 	wp := sp.Spec.Execution.WorkspacePolicy
-	rwClean := cleanNonEmpty(wp.RWPaths)
-	roClean := cleanNonEmpty(wp.ROPaths)
-	deniedClean := cleanNonEmpty(wp.DeniedPaths)
+	rwClean, rwWarn := NormalizePathPatterns("execution.workspace_policy.rw_paths", wp.RWPaths)
+	roClean, roWarn := NormalizePathPatterns("execution.workspace_policy.ro_paths", wp.ROPaths)
+	deniedClean, deniedWarn := NormalizePathPatterns("execution.workspace_policy.denied_paths", wp.DeniedPaths)
+	for _, w := range []string{rwWarn, roWarn, deniedWarn} {
+		if w != "" {
+			warnings = append(warnings, w)
+		}
+	}
 	effRank, _ := isolationRank(effectiveIso)
 	isAdvisoryIso := effRank <= 1
 	requestsWorkspaceRestriction := len(rwClean) > 0 || len(roClean) > 0 || len(deniedClean) > 0 ||
@@ -439,8 +449,13 @@ func Compile(sp IndexedSpec, desc adapter.HarnessDescriptor, overrides BoundedOv
 		Dirty:     sp.Dirty,
 		Warnings:  warnings,
 		Profile:   profile,
-		Gaps:      gaps,
-		Events:    events,
+		WorkspacePolicy: WorkspacePolicy{
+			RWPaths:     rwClean,
+			ROPaths:     roClean,
+			DeniedPaths: deniedClean,
+		},
+		Gaps:   gaps,
+		Events: events,
 	}, nil
 }
 

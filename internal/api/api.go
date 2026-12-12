@@ -1054,16 +1054,24 @@ func (s *Server) handleRetireAgent(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	id := r.PathValue("id")
+	var (
+		agt store.Agent
+		err error
+	)
 	if s.orch != nil {
-		if _, err := s.orch.PrepareRetire(r.Context(), id, req.ChildPolicy); err != nil {
+		agt, err = s.orch.RetireAgentWithCommit(r.Context(), id, req.ChildPolicy, func(policy store.RetireChildPolicy) (store.Agent, error) {
+			return s.mgr.RetireAgent(id, policy)
+		})
+		if err != nil {
 			writeOrchestratorErr(w, err)
 			return
 		}
-	}
-	agt, err := s.mgr.RetireAgent(id, req.ChildPolicy)
-	if err != nil {
-		writeStoreErr(w, err)
-		return
+	} else {
+		agt, err = s.mgr.RetireAgent(id, req.ChildPolicy)
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, agt)
 }

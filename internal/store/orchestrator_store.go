@@ -107,6 +107,12 @@ type SpawnManagedAgentReq struct {
 	Agent                 Agent
 	ParentID              string
 	WorkDir               string
+	EnvironmentKind       string // "" / "local_dir" | "remote_sandbox"
+	DriverName            string
+	WorkspaceID           string
+	RemoteRef             string
+	EgressProfile         string
+	RepoRef               string
 	IsolationLevel        string
 	AccessMode            string
 	RWPaths               []string
@@ -342,6 +348,12 @@ func migrateOrchestratorSchema(db *sql.DB) error {
 		`ALTER TABLE approvals ADD COLUMN approver_surface TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE agent_sessions ADD COLUMN idempotency_key TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE usage_ledger ADD COLUMN dedupe_key TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE environments ADD COLUMN driver_name TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE environments ADD COLUMN sandbox_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE environments ADD COLUMN egress_profile TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE environments ADD COLUMN repo_ref TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE environments ADD COLUMN last_snapshot_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE environments ADD COLUMN last_error TEXT NOT NULL DEFAULT ''`,
 	}
 	for _, stmt := range postAlterStmts {
 		if _, err := db.Exec(stmt); err != nil {
@@ -352,6 +364,9 @@ func migrateOrchestratorSchema(db *sql.DB) error {
 	}
 	if _, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_usage_ledger_dedupe ON usage_ledger(dedupe_key) WHERE dedupe_key <> ''`); err != nil {
 		return fmt.Errorf("create usage_ledger dedupe index: %w", err)
+	}
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_environments_kind_remote ON environments(kind, remote_ref)`); err != nil {
+		return fmt.Errorf("create environments kind/remote index: %w", err)
 	}
 	return nil
 }
@@ -1538,12 +1553,24 @@ func generateRandomHexNonce() (string, error) {
 	return hex.EncodeToString(raw[:]), nil
 }
 
-func ensureManagedWorkspaceTx(tx *sql.Tx, agentID, name, workDir, iso, accessMode string, rwPaths, roPaths, deniedPaths []string, nowStr string) error {
+func ensureManagedWorkspaceTx(
+	tx *sql.Tx,
+	agentID, name, workDir, envKind, driverName, workspaceID, remoteRef, egressProfile, repoRef, iso, accessMode string,
+	rwPaths, roPaths, deniedPaths []string,
+	nowStr string,
+) error {
 	rootPath := strings.TrimSpace(workDir)
 	if rootPath == "" {
 		return nil
 	}
-	wsID := "ws_" + agentID
+	kind := strings.TrimSpace(envKind)
+	if kind == "" {
+		kind = EnvKindLocalDir
+	}
+	wsID := strings.TrimSpace(workspaceID)
+	if wsID == "" {
+		wsID = "ws_" + agentID
+	}
 	envID := "env_" + agentID
 	repoMode := "rw"
 	if accessMode == "ro" {
@@ -1559,17 +1586,24 @@ func ensureManagedWorkspaceTx(tx *sql.Tx, agentID, name, workDir, iso, accessMod
 	}
 	if _, err := tx.Exec(`
 		INSERT INTO repo_bindings (workspace_id, mount_path, ref, mode, created_at)
-		VALUES (?, ?, '', ?, ?)
+		VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT(workspace_id, mount_path) DO NOTHING`,
-		wsID, rootPath, repoMode, nowStr,
+		wsID, rootPath, strings.TrimSpace(repoRef), repoMode, nowStr,
 	); err != nil {
 		return err
 	}
+	envState := "ready"
+	if kind == EnvKindRemoteSandbox && strings.TrimSpace(remoteRef) == "" {
+		envState = "sleeping"
+	}
 	if _, err := tx.Exec(`
-		INSERT INTO environments (id, workspace_id, kind, root_path, state, created_at, updated_at)
-		VALUES (?, ?, 'local_dir', ?, 'ready', ?, ?)
+		INSERT INTO environments (
+			id, workspace_id, kind, root_path, driver_name, remote_ref,
+			egress_profile, repo_ref, last_snapshot_id, state, last_error, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, '', ?, ?)
 		ON CONFLICT(id) DO NOTHING`,
-		envID, wsID, rootPath, nowStr, nowStr,
+		envID, wsID, kind, rootPath, strings.TrimSpace(driverName), strings.TrimSpace(remoteRef),
+		strings.TrimSpace(egressProfile), strings.TrimSpace(repoRef), envState, nowStr, nowStr,
 	); err != nil {
 		return err
 	}
@@ -1635,6 +1669,16 @@ func (d *DaemonStore) SpawnManagedAgent(fence LeaderFence, req SpawnManagedAgent
 	default:
 		return AgentDetail{}, fmt.Errorf("invalid isolation_level %q (expected I0..I4)", req.IsolationLevel)
 	}
+	envKind := strings.TrimSpace(req.EnvironmentKind)
+	if envKind == "" {
+		envKind = EnvKindLocalDir
+	}
+	switch envKind {
+	case EnvKindLocalDir, EnvKindRemoteSandbox:
+	default:
+		return AgentDetail{}, fmt.Errorf("invalid environment_kind %q (expected %s|%s)", req.EnvironmentKind, EnvKindLocalDir, EnvKindRemoteSandbox)
+	}
+
 	accessMode := strings.TrimSpace(req.AccessMode)
 	if accessMode == "" {
 		accessMode = "rw"
@@ -1875,7 +1919,11 @@ func (d *DaemonStore) SpawnManagedAgent(fence LeaderFence, req SpawnManagedAgent
 	}
 
 	if strings.TrimSpace(req.WorkDir) != "" {
-		if err := ensureManagedWorkspaceTx(tx, a.ID, a.Name, req.WorkDir, iso, accessMode, req.RWPaths, req.ROPaths, req.DeniedPaths, nowStr); err != nil {
+		if err := ensureManagedWorkspaceTx(
+			tx, a.ID, a.Name, req.WorkDir, envKind, req.DriverName, req.WorkspaceID,
+			req.RemoteRef, req.EgressProfile, req.RepoRef, iso, accessMode,
+			req.RWPaths, req.ROPaths, req.DeniedPaths, nowStr,
+		); err != nil {
 			return AgentDetail{}, err
 		}
 	}
@@ -2776,6 +2824,349 @@ func (d *DaemonStore) UpdateSessionNativeRef(fence LeaderFence, sessionID, nativ
 		SET native_session_id = ?, updated_at = ?
 		WHERE id = ?`,
 		strings.TrimSpace(nativeSessionID), nowStr, sid,
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+const environmentSelectCols = `
+	id, workspace_id, kind, root_path, driver_name, sandbox_id, remote_ref,
+	egress_profile, repo_ref, last_snapshot_id, state, last_error, created_at, updated_at`
+
+func scanEnvironment(scanner interface{ Scan(...any) error }) (Environment, error) {
+	var e Environment
+	err := scanner.Scan(
+		&e.ID, &e.WorkspaceID, &e.Kind, &e.RootPath, &e.DriverName, &e.SandboxID, &e.RemoteRef,
+		&e.EgressProfile, &e.RepoRef, &e.LastSnapshotID, &e.State, &e.LastError, &e.CreatedAt, &e.UpdatedAt,
+	)
+	return e, err
+}
+
+func (d *DaemonStore) getEnvironmentByID(envID string) (Environment, error) {
+	row := d.db.QueryRow(`SELECT `+environmentSelectCols+` FROM environments WHERE id = ?`, strings.TrimSpace(envID))
+	e, err := scanEnvironment(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Environment{}, fmt.Errorf("environment %q: %w", envID, ErrNotFound)
+	}
+	return e, err
+}
+
+// GetAgentEnvironment returns the active Environment row bound to agentID.
+func (d *DaemonStore) GetAgentEnvironment(agentID string) (Environment, error) {
+	row := d.db.QueryRow(`
+		SELECT e.id, e.workspace_id, e.kind, e.root_path, e.driver_name, e.sandbox_id, e.remote_ref,
+		       e.egress_profile, e.repo_ref, e.last_snapshot_id, e.state, e.last_error, e.created_at, e.updated_at
+		FROM workspace_mounts wm
+		JOIN environments e ON e.id = wm.environment_id
+		WHERE wm.agent_id = ? AND wm.active = 1
+		LIMIT 1`,
+		strings.TrimSpace(agentID),
+	)
+	e, err := scanEnvironment(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Environment{}, fmt.Errorf("environment for agent %q: %w", agentID, ErrNotFound)
+	}
+	return e, err
+}
+
+// UpdateEnvironmentRemoteRef persists remote sandbox binding, lifecycle state, and optional error detail.
+func (d *DaemonStore) UpdateEnvironmentRemoteRef(envID, remoteRef, state, lastErr string, now time.Time) error {
+	id := strings.TrimSpace(envID)
+	if id == "" {
+		return fmt.Errorf("update environment remote_ref: empty env_id")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStr := formatLeaseTime(now)
+	state = strings.TrimSpace(state)
+	var res sql.Result
+	var err error
+	if state != "" {
+		if state == "retired" {
+			res, err = d.db.Exec(`
+				UPDATE environments
+				SET sandbox_id = '', remote_ref = ?, state = ?, last_error = ?, updated_at = ?
+				WHERE id = ?`,
+				strings.TrimSpace(remoteRef), state, strings.TrimSpace(lastErr), nowStr, id,
+			)
+		} else {
+			res, err = d.db.Exec(`
+				UPDATE environments
+				SET sandbox_id = CASE WHEN ? = '' THEN '' ELSE sandbox_id END,
+				    remote_ref = ?, state = ?, last_error = ?, updated_at = ?
+				WHERE id = ? AND state <> 'retired'`,
+				strings.TrimSpace(remoteRef), strings.TrimSpace(remoteRef), state, strings.TrimSpace(lastErr), nowStr, id,
+			)
+		}
+	} else {
+		res, err = d.db.Exec(`
+			UPDATE environments
+			SET sandbox_id = CASE WHEN ? = '' THEN '' ELSE sandbox_id END,
+			    remote_ref = ?, last_error = ?, updated_at = ?
+			WHERE id = ? AND state <> 'retired'`,
+			strings.TrimSpace(remoteRef), strings.TrimSpace(remoteRef), strings.TrimSpace(lastErr), nowStr, id,
+		)
+	}
+	if err != nil {
+		return err
+	}
+	if n, rerr := res.RowsAffected(); rerr == nil && n == 0 {
+		var exists int
+		if qerr := d.db.QueryRow(`SELECT COUNT(1) FROM environments WHERE id = ?`, id).Scan(&exists); qerr == nil && exists > 0 {
+			return nil
+		}
+		return fmt.Errorf("environment %q: %w", id, ErrNotFound)
+	}
+	return nil
+}
+
+// UpdateEnvironmentBindingFenced atomically verifies the leader fence and updates
+// sandbox_id, remote_ref, state, and last_error on envID (ignoring non-retired writes
+// on an already-retired environment).
+func (d *DaemonStore) UpdateEnvironmentBindingFenced(fence LeaderFence, envID, sandboxID, remoteRef, state, lastErr string, now time.Time) error {
+	id := strings.TrimSpace(envID)
+	if id == "" {
+		return fmt.Errorf("update environment binding: empty env_id")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStr := formatLeaseTime(now)
+	state = strings.TrimSpace(state)
+
+	tx, err := d.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := assertLeaderFenceTx(tx, fence, nowStr); err != nil {
+		return err
+	}
+	var res sql.Result
+	if state != "" {
+		if state == "retired" {
+			res, err = tx.Exec(`
+				UPDATE environments
+				SET sandbox_id = ?, remote_ref = ?, state = ?, last_error = ?, updated_at = ?
+				WHERE id = ?`,
+				strings.TrimSpace(sandboxID), strings.TrimSpace(remoteRef), state, strings.TrimSpace(lastErr), nowStr, id,
+			)
+		} else {
+			res, err = tx.Exec(`
+				UPDATE environments
+				SET sandbox_id = ?, remote_ref = ?, state = ?, last_error = ?, updated_at = ?
+				WHERE id = ? AND state <> 'retired'`,
+				strings.TrimSpace(sandboxID), strings.TrimSpace(remoteRef), state, strings.TrimSpace(lastErr), nowStr, id,
+			)
+		}
+	} else {
+		res, err = tx.Exec(`
+			UPDATE environments
+			SET sandbox_id = ?, remote_ref = ?, last_error = ?, updated_at = ?
+			WHERE id = ? AND state <> 'retired'`,
+			strings.TrimSpace(sandboxID), strings.TrimSpace(remoteRef), strings.TrimSpace(lastErr), nowStr, id,
+		)
+	}
+	if err != nil {
+		return err
+	}
+	if n, rerr := res.RowsAffected(); rerr == nil && n == 0 {
+		var exists int
+		if qerr := tx.QueryRow(`SELECT COUNT(1) FROM environments WHERE id = ?`, id).Scan(&exists); qerr == nil && exists > 0 {
+			return tx.Commit()
+		}
+		return fmt.Errorf("environment %q: %w", id, ErrNotFound)
+	}
+	return tx.Commit()
+}
+
+// UpdateEnvironmentLastSnapshot atomically verifies the leader fence, persists the
+// latest verified Zone 1 snapshot ID for envID, and clears any degraded posture back
+// to "running" once a fresh snapshot succeeds.
+func (d *DaemonStore) UpdateEnvironmentLastSnapshot(fence LeaderFence, envID, snapshotID string, now time.Time) error {
+	id := strings.TrimSpace(envID)
+	if id == "" {
+		return fmt.Errorf("update environment last_snapshot_id: empty env_id")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStr := formatLeaseTime(now)
+	tx, err := d.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := assertLeaderFenceTx(tx, fence, nowStr); err != nil {
+		return err
+	}
+	res, err := tx.Exec(`
+		UPDATE environments
+		SET last_snapshot_id = ?,
+		    last_error = '',
+		    state = CASE WHEN state = 'degraded' THEN 'running' ELSE state END,
+		    updated_at = ?
+		WHERE id = ? AND state <> 'retired'`,
+		strings.TrimSpace(snapshotID), nowStr, id,
+	)
+	if err != nil {
+		return err
+	}
+	if n, rerr := res.RowsAffected(); rerr == nil && n == 0 {
+		var exists int
+		if qerr := tx.QueryRow(`SELECT COUNT(1) FROM environments WHERE id = ?`, id).Scan(&exists); qerr == nil && exists > 0 {
+			return tx.Commit()
+		}
+		return fmt.Errorf("environment %q: %w", id, ErrNotFound)
+	}
+	return tx.Commit()
+}
+
+// ListRemoteAgentsForReconcile returns all non-retired remote-placed agents whose active
+// environment still holds a non-empty sandbox_id/remote_ref, is in reap_pending state,
+// or whose agent state is active/idle_warm/rescheduling, PLUS any retired remote-placed
+// agents whose environment is still reap_pending with a non-empty sandbox_id/remote_ref
+// awaiting teardown (N2(b)).
+func (d *DaemonStore) ListRemoteAgentsForReconcile() ([]RemoteAgentEnvironment, error) {
+	rows, err := d.db.Query(`
+		SELECT a.id, a.name, a.kind, a.spec_ref, a.spec_pin, a.charter, a.founding_task_id, a.active_session_id,
+		       a.harness, a.origin, a.state, a.blocked, a.blocked_kind, a.blocked_payload_json, a.blocked_at, a.idle_warm_until,
+		       a.depth, a.budget_usd, a.allocated_child_budget_usd, a.total_cost_usd,
+		       a.pending_rollover_mode, a.pending_rollover_harness, a.pending_rollover_reason,
+		       a.created_at, a.updated_at, a.retired_at,
+		       e.id, e.workspace_id, e.kind, e.root_path, e.driver_name, e.sandbox_id, e.remote_ref,
+		       e.egress_profile, e.repo_ref, e.last_snapshot_id, e.state, e.last_error, e.created_at, e.updated_at
+		FROM agents a
+		JOIN workspace_mounts wm ON wm.agent_id = a.id AND wm.active = 1
+		JOIN environments e ON e.id = wm.environment_id
+		WHERE e.kind = ?
+		  AND (
+		        (a.state <> 'retired' AND (e.remote_ref <> '' OR e.sandbox_id <> '' OR e.state = 'reap_pending' OR a.state IN ('active', 'idle_warm', 'rescheduling')))
+		        OR
+		        (a.state = 'retired' AND e.state = 'reap_pending' AND (e.sandbox_id <> '' OR e.remote_ref <> ''))
+		      )
+		ORDER BY a.created_at ASC, a.id ASC`,
+		EnvKindRemoteSandbox,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []RemoteAgentEnvironment{}
+	for rows.Next() {
+		var a Agent
+		var stateStr string
+		var blocked int
+		var e Environment
+		if err := rows.Scan(
+			&a.ID, &a.Name, &a.Kind, &a.SpecRef, &a.SpecPin, &a.Charter, &a.FoundingTaskID, &a.ActiveSessionID,
+			&a.Harness, &a.Origin, &stateStr, &blocked, &a.BlockedKind, &a.BlockedPayloadJSON, &a.BlockedAt, &a.IdleWarmUntil,
+			&a.Depth, &a.BudgetUSD, &a.AllocatedChildBudgetUSD, &a.TotalCostUSD,
+			&a.PendingRolloverMode, &a.PendingRolloverHarness, &a.PendingRolloverReason,
+			&a.CreatedAt, &a.UpdatedAt, &a.RetiredAt,
+			&e.ID, &e.WorkspaceID, &e.Kind, &e.RootPath, &e.DriverName, &e.SandboxID, &e.RemoteRef,
+			&e.EgressProfile, &e.RepoRef, &e.LastSnapshotID, &e.State, &e.LastError, &e.CreatedAt, &e.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		if a.Origin == "" {
+			a.Origin = AgentOriginManaged
+		}
+		a.StateSource = stateSourceForOrigin(a.Origin)
+		a.State = AgentState(stateStr)
+		a.Blocked = blocked != 0
+		out = append(out, RemoteAgentEnvironment{Agent: a, Environment: e})
+	}
+	return out, rows.Err()
+}
+
+// ReconcileRemoteAgentOnStartup atomically verifies the leader fence, clears stale
+// sandbox_id/remote_ref bindings, and transitions a non-retired remote-placed agent to
+// sleeping so a restarted daemon never resumes a stale remote_ref without re-attestation.
+func (d *DaemonStore) ReconcileRemoteAgentOnStartup(fence LeaderFence, agentID, envID string, now time.Time) error {
+	aid := strings.TrimSpace(agentID)
+	eid := strings.TrimSpace(envID)
+	if aid == "" || eid == "" {
+		return fmt.Errorf("reconcile remote agent startup: agent_id and env_id are required")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStr := formatLeaseTime(now)
+
+	tx, err := d.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := assertLeaderFenceTx(tx, fence, nowStr); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`
+		UPDATE environments
+		SET sandbox_id = '',
+		    remote_ref = '',
+		    state = CASE WHEN EXISTS (SELECT 1 FROM agents WHERE id = ? AND state = 'retired') THEN 'retired' ELSE 'sleeping' END,
+		    last_error = '',
+		    updated_at = ?
+		WHERE id = ? AND kind = ? AND state <> 'retired'`,
+		aid, nowStr, eid, EnvKindRemoteSandbox,
+	); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`
+		UPDATE agents
+		SET state = ?, idle_warm_until = '', updated_at = ?
+		WHERE id = ? AND state <> ?`,
+		string(AgentStateSleeping), nowStr, aid, string(AgentStateRetired),
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// MarkRemoteEnvironmentReapPending atomically verifies the leader fence, keeps the stale
+// sandbox_id/remote_ref intact, marks the environment state='reap_pending' with last_error,
+// and transitions the agent to sleeping so a subsequent reconcile pass retries destroying it.
+func (d *DaemonStore) MarkRemoteEnvironmentReapPending(fence LeaderFence, agentID, envID, lastErr string, now time.Time) error {
+	aid := strings.TrimSpace(agentID)
+	eid := strings.TrimSpace(envID)
+	if aid == "" || eid == "" {
+		return fmt.Errorf("mark remote env reap_pending: agent_id and env_id are required")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStr := formatLeaseTime(now)
+
+	tx, err := d.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := assertLeaderFenceTx(tx, fence, nowStr); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`
+		UPDATE environments
+		SET state = 'reap_pending', last_error = ?, updated_at = ?
+		WHERE id = ? AND kind = ? AND state <> 'retired'`,
+		strings.TrimSpace(lastErr), nowStr, eid, EnvKindRemoteSandbox,
+	); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`
+		UPDATE agents
+		SET state = ?, idle_warm_until = '', updated_at = ?
+		WHERE id = ? AND state <> ?`,
+		string(AgentStateSleeping), nowStr, aid, string(AgentStateRetired),
 	); err != nil {
 		return err
 	}

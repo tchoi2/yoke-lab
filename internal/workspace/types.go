@@ -139,6 +139,7 @@ type MountHandle struct {
 	BoundPolicy    PathPolicy `json:"bound_policy"`
 	BoundSpecHash  string     `json:"bound_spec_hash,omitempty"`
 	CreatedAt      time.Time  `json:"created_at"`
+	Warnings       []string   `json:"warnings,omitempty"`
 }
 
 // SnapshotReq captures a point-in-time immutable snapshot of a workspace.

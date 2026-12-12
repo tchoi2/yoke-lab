@@ -20,9 +20,11 @@ import (
 )
 
 const (
-	defaultMaxBundleBytes   int64 = 64 * 1024 * 1024
-	defaultMaxDownloadBytes int64 = 64 * 1024 * 1024
-	hydrateBundleFilename         = ".tawl-hydrate.bundle"
+	defaultMaxBundleBytes      int64 = 64 * 1024 * 1024
+	defaultMaxDownloadBytes    int64 = 64 * 1024 * 1024
+	defaultMaxHistorySnapshots int   = 2
+	defaultUntrustedGitTimeout       = 15 * time.Second
+	hydrateBundleFilename            = ".tawl-hydrate.bundle"
 )
 
 // GitBundleStoreConfig configures a remote Contract C3 GitBundleStore that
@@ -72,8 +74,14 @@ type GitBundleStore struct {
 	cfg   GitBundleStoreConfig
 	inner *GitWorktreeStore
 
-	mu      sync.RWMutex
-	remotes map[string]*remoteWorkspaceRecord
+	mu                  sync.RWMutex
+	persistSnapshots    bool
+	maxHistorySnapshots int
+	untrustedGitTimeout time.Duration
+	remotes             map[string]*remoteWorkspaceRecord
+	snapHistory         map[string]*remoteGitHistoryMeta
+	manifestWorkDirs    map[string]string
+	wsLocks             map[string]*sync.Mutex
 }
 
 var _ WorkspaceStore = (*GitBundleStore)(nil)
@@ -100,10 +108,31 @@ func NewGitBundleStore(cfg GitBundleStoreConfig) *GitBundleStore {
 	})
 	inner.allowUnfenced = cfg.AllowUnfencedForTesting
 	return &GitBundleStore{
-		cfg:     cfg,
-		inner:   inner,
-		remotes: make(map[string]*remoteWorkspaceRecord),
+		cfg:                 cfg,
+		inner:               inner,
+		maxHistorySnapshots: defaultMaxHistorySnapshots,
+		untrustedGitTimeout: defaultUntrustedGitTimeout,
+		remotes:             make(map[string]*remoteWorkspaceRecord),
+		snapHistory:         make(map[string]*remoteGitHistoryMeta),
+		manifestWorkDirs:    make(map[string]string),
+		wsLocks:             make(map[string]*sync.Mutex),
 	}
+}
+
+// workspaceLock returns a per-workspace mutex serializing snapshot capture,
+// object pinning, history pruning, and git gc --prune=now on wsID (H1).
+func (b *GitBundleStore) workspaceLock(wsID string) *sync.Mutex {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.wsLocks == nil {
+		b.wsLocks = make(map[string]*sync.Mutex)
+	}
+	m, ok := b.wsLocks[wsID]
+	if !ok {
+		m = &sync.Mutex{}
+		b.wsLocks[wsID] = m
+	}
+	return m
 }
 
 // Materialize validates the local source repository and ref with Item 1's restore
@@ -171,6 +200,10 @@ func (b *GitBundleStore) Materialize(ctx context.Context, req MaterializeReq) (M
 	// Materialize Zone 1 shadow checkout + Zone 1-private bare object store + bound Policy/SpecHash/Fence
 	// using Item 1's exact GitWorktreeStore.Materialize (runs validateGitTreeBeforeCheckout,
 	// filter-free materializeValidatedTree, and validateWorktreeOnDisk).
+	// Fix #5: make Materialize idempotent if a prior first-turn attempt for wsID died before
+	// capturing its first snapshot (stale in-memory record or lingering shadow worktree path).
+	b.resetStaleWorkspaceBeforeMaterialize(ctx, wsID, req.RepoPath)
+
 	innerReq := req
 	innerReq.WorkspaceID = wsID
 	innerReq.WorktreePath = ""
@@ -287,6 +320,16 @@ func (b *GitBundleStore) Materialize(ctx context.Context, req MaterializeReq) (M
 	}
 	b.mu.Unlock()
 
+	if b.persistsSnapshots() {
+		if perr := b.saveWorkspaceManifest(wsID, remoteWorkDir); perr != nil {
+			cleanupOnErr()
+			b.mu.Lock()
+			delete(b.remotes, wsID)
+			b.mu.Unlock()
+			return MountHandle{}, fmt.Errorf("persist remote workspace manifest: %w", perr)
+		}
+	}
+
 	mh.WorktreePath = remoteWorkDir
 	return mh, nil
 }
@@ -350,6 +393,7 @@ func (b *GitBundleStore) Diff(ctx context.Context, req DiffReq) (DiffReport, err
 		ctx = context.Background()
 	}
 	if strings.TrimSpace(req.CandidateSnapshotID) != "" {
+		_ = b.ensureLoaded(req.WorkspaceID)
 		return b.inner.Diff(ctx, req)
 	}
 
@@ -415,6 +459,7 @@ func (b *GitBundleStore) ExportGit(ctx context.Context, req ExportGitReq) (Expor
 		ctx = context.Background()
 	}
 	if strings.TrimSpace(req.CandidateSnapshotID) != "" {
+		_ = b.ensureLoaded(req.WorkspaceID)
 		return b.inner.ExportGit(ctx, req)
 	}
 
@@ -463,25 +508,64 @@ func (b *GitBundleStore) ExportGit(ctx context.Context, req ExportGitReq) (Expor
 	return b.inner.ExportGit(ctx, req)
 }
 
-// Cleanup removes the Zone 1 shadow worktree, private object store, and remote binding.
+// Cleanup removes the Zone 1 shadow worktree, private object store, persisted manifest, and remote binding.
 func (b *GitBundleStore) Cleanup(ctx context.Context, workspaceID string) error {
+	wsID := strings.TrimSpace(workspaceID)
+	_ = b.ensureLoaded(wsID)
 	b.mu.Lock()
-	delete(b.remotes, workspaceID)
+	delete(b.remotes, wsID)
 	b.mu.Unlock()
-	return b.inner.Cleanup(ctx, workspaceID)
+	err := b.inner.Cleanup(ctx, wsID)
+	if mp := b.manifestPath(wsID); mp != "" {
+		_ = os.Remove(mp)
+	}
+	return err
 }
 
-// Close cleans up all registered workspaces and Zone 1 private object stores.
+// Close releases in-memory workspace bindings. When snapshot persistence is disabled
+// (the default), it also removes all managed shadow worktrees and Zone 1 private object
+// stores. When SetPersistSnapshots(true) is enabled, Zone 1 snapshot stores remain on disk
+// across restarts so sleeping remote agents can rehydrate on next wake.
 func (b *GitBundleStore) Close(ctx context.Context) error {
 	b.mu.Lock()
+	persist := b.persistSnapshots
 	b.remotes = make(map[string]*remoteWorkspaceRecord)
 	b.mu.Unlock()
+	if persist {
+		return nil
+	}
 	return b.inner.Close(ctx)
 }
 
+// SetPersistSnapshots enables or disables persisting Zone 1 workspace/snapshot manifests
+// under PrivateStoreDir and keeping them intact across Close().
+func (b *GitBundleStore) SetPersistSnapshots(enable bool) {
+	b.mu.Lock()
+	b.persistSnapshots = enable
+	b.mu.Unlock()
+}
+
+func (b *GitBundleStore) persistsSnapshots() bool {
+	b.mu.RLock()
+	p := b.persistSnapshots
+	b.mu.RUnlock()
+	return p
+}
+
+// SetExecutorFactory replaces the C2 WorkspaceExecutor factory used by Materialize/Rehydrate.
+func (b *GitBundleStore) SetExecutorFactory(fn func(ctx context.Context, workspaceID, envID string) (executor.WorkspaceExecutor, error)) {
+	b.mu.Lock()
+	b.cfg.ExecutorFactory = fn
+	b.mu.Unlock()
+}
+
 func (b *GitBundleStore) resolveExecutor(ctx context.Context, workspaceID, envID string) (executor.WorkspaceExecutor, error) {
-	if b.cfg.ExecutorFactory != nil {
-		ex, err := b.cfg.ExecutorFactory(ctx, workspaceID, envID)
+	b.mu.RLock()
+	factory := b.cfg.ExecutorFactory
+	defExec := b.cfg.Executor
+	b.mu.RUnlock()
+	if factory != nil {
+		ex, err := factory(ctx, workspaceID, envID)
 		if err != nil {
 			return nil, fmt.Errorf("resolve remote workspace executor: %w", err)
 		}
@@ -490,10 +574,10 @@ func (b *GitBundleStore) resolveExecutor(ctx context.Context, workspaceID, envID
 		}
 		return ex, nil
 	}
-	if b.cfg.Executor == nil {
+	if defExec == nil {
 		return nil, fmt.Errorf("%w: GitBundleStore requires Executor or ExecutorFactory", ErrInvalidRequest)
 	}
-	return b.cfg.Executor, nil
+	return defExec, nil
 }
 
 func (b *GitBundleStore) getRemoteWorkspace(wsID string) (*workspaceRecord, *remoteWorkspaceRecord, error) {
@@ -639,6 +723,12 @@ func (b *GitBundleStore) captureRemoteSnapshot(
 	if ws.privateGitDir == "" {
 		return nil, fmt.Errorf("workspace %q missing Zone 1 private object store", ws.id)
 	}
+	// H1: serialize snapshot capture (unpinned loose blob/tree creation + ref pinning)
+	// with history pruning & git gc --prune=now on the same workspace.
+	wsMu := b.workspaceLock(ws.id)
+	wsMu.Lock()
+	defer wsMu.Unlock()
+
 	captured, gitInternals, err := b.downloadAndHashRemote(ctx, ws, rws.exec, rws.remoteWorkDir)
 	if err != nil {
 		return nil, fmt.Errorf("capture remote working tree: %w", err)
@@ -646,6 +736,33 @@ func (b *GitBundleStore) captureRemoteSnapshot(
 
 	now := b.inner.now()
 	snapID := "snap_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
+
+	// Pin the captured snapshot tree as a commit under refs/tawl/snapshots/<snapID> inside
+	// Zone 1's private bare git object store so it is GC-safe and directly rehydratable.
+	snapCommitOID, cerr := b.pinSnapshotCommit(ctx, ws, snapID, captured.treeOID, now)
+	if cerr != nil {
+		return nil, fmt.Errorf("pin remote snapshot commit: %w", cerr)
+	}
+
+	// Item 11 + Bug C: capture git commit history (HEAD + local branches/tags) separately from
+	// the working-tree snapshot with fsckObjects=true, size cap, and bounded timeout. Any
+	// malformed/oversized/failing history bundle is rejected cleanly without harming Zone 1's
+	// authoritative tree snapshot.
+	gitHist, histErr := b.captureRemoteGitHistory(ctx, ws, rws, snapID)
+	if histErr != nil && b.cfg.EventSink != nil {
+		b.cfg.EventSink.EmitEvent(adapter.Event{
+			SchemaVersion: adapter.SchemaVersionC6,
+			Timestamp:     now,
+			Layer:         adapter.LayerWorkspace,
+			Type:          "workspace.history_bundle_rejected",
+			Trusted:       true,
+			Payload: map[string]any{
+				"workspace_id": ws.id,
+				"snapshot_id":  snapID,
+				"error":        histErr.Error(),
+			},
+		})
+	}
 
 	b.inner.mu.Lock()
 	parentID := ws.latestSnapshotID
@@ -658,6 +775,7 @@ func (b *GitBundleStore) captureRemoteSnapshot(
 			Kind:             kind,
 			StorageRef:       captured.treeOID,
 			TreeOID:          captured.treeOID,
+			CommitOID:        snapCommitOID,
 			GitInternalsHash: gitInternals.Digest,
 			FenceToken:       fenceToken,
 			CreatedAt:        now,
@@ -672,6 +790,25 @@ func (b *GitBundleStore) captureRemoteSnapshot(
 	b.inner.snapshots[snapID] = rec
 	ws.latestSnapshotID = snapID
 	b.inner.mu.Unlock()
+
+	if gitHist != nil {
+		b.mu.Lock()
+		if b.snapHistory == nil {
+			b.snapHistory = make(map[string]*remoteGitHistoryMeta)
+		}
+		b.snapHistory[snapID] = gitHist
+		b.mu.Unlock()
+	}
+
+	// Bug B: bound host disk by retaining history bundles and refs/tawl/snap-head/* for
+	// only the latest MaxHistorySnapshots (default 2) snapshots and GCing pruned objects.
+	b.pruneOldRemoteGitHistory(ctx, ws)
+
+	if b.persistsSnapshots() {
+		if perr := b.saveWorkspaceManifest(ws.id, rws.remoteWorkDir); perr != nil {
+			return nil, fmt.Errorf("persist remote snapshot manifest: %w", perr)
+		}
+	}
 
 	return rec, nil
 }

@@ -184,3 +184,15 @@ Within `tawl.sandbox.driver/v1`, wire changes are **additive only**:
 - New optional request, response, or notification fields may be added; peers ignore unknown JSON fields.
 - New RPC methods or notification types must be gated behind explicit feature flags advertised in `driver.handshake` `capabilities` (and return `-32002` `ErrNotSupported`, or `-32601` Method Not Found on pre-existing drivers, when invoked against drivers that do not advertise the capability).
 - Removing existing fields or methods, narrowing accepted values, or changing the semantics of any existing field is a breaking change and requires bumping the negotiated protocol version to `tawl.sandbox.driver/v2`.
+
+---
+
+## 8. Workspace snapshot & rehydrate semantics
+
+Remote Mode A (`tawl-native`) workspaces snapshot at every completed turn boundary into Zone 1's private bare git store (`GitBundleStore`) and use one unified rehydrate path across idle sleep (`suspend_resume == false`), daemon restart, sandbox TTL expiry, and unexpected sandbox loss:
+
+- **Git history (`HEAD`, local branches, and tags) is preserved:** Each snapshot captures a verified git bundle of `--branches --tags HEAD` (rejecting `refs/replace/*` or unexpected refs) alongside the working-tree snapshot tree OID. On rehydrate into a fresh sandbox, `HEAD` (symbolic branch or detached commit) and local branches/tags are restored intact rather than flattened into a single commit.
+- **Uncommitted changes and untracked files stay uncommitted/untracked:** Working-tree differences relative to `HEAD^{tree}` (tracked edits, deletions, symlinks, and untracked files) are restored as a working-tree overlay on top of the checked-out `HEAD`—never silently committed into `HEAD`.
+- **Cryptographic verification before destroy:** Idle sleep and graceful shutdown verify that the pinned Zone 1 snapshot ref (`refs/tawl/snapshots/<snapshot_id>`) and its git tree object resolve in Zone 1's private store before destroying any sandbox. Degraded or unsnapshotted sandboxes are preserved rather than blindly destroyed.
+- **Non-git system state does not survive sleep/restart:** State outside the git workspace directory (installed OS packages, background processes, files in `/tmp` or `$HOME`) is ephemeral and does not survive idle sleep, daemon restart, or sandbox replacement.
+

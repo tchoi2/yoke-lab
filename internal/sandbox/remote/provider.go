@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -597,7 +598,9 @@ func (p *Provider) CreateSandbox(ctx context.Context, req sandboxdriver.CreateSa
 			return
 		}
 		destroyCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_, _ = cli.DestroySandbox(destroyCtx, sbID)
+		if _, derr := cli.DestroySandbox(destroyCtx, sbID); derr != nil && !errors.Is(derr, sandboxdriver.ErrNotFound) {
+			fmt.Fprintf(os.Stderr, "tawl: WARNING: failed to reap rejected remote sandbox %q: %v\n", sbID, derr)
+		}
 		cancel()
 	}
 
@@ -682,7 +685,9 @@ func (p *Provider) CreateSandbox(ctx context.Context, req sandboxdriver.CreateSa
 		pollCancel()
 		close(ts.pollDone)
 		destroyCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_, _ = cli.DestroySandbox(destroyCtx, resp.SandboxID)
+		if _, derr := cli.DestroySandbox(destroyCtx, resp.SandboxID); derr != nil && !errors.Is(derr, sandboxdriver.ErrNotFound) {
+			fmt.Fprintf(os.Stderr, "tawl: WARNING: failed to reap remote sandbox %q after provider close: %v\n", resp.SandboxID, derr)
+		}
 		cancel()
 		return SandboxInstance{}, p.driverLostErr()
 	}
@@ -747,6 +752,87 @@ func (p *Provider) DestroySandbox(ctx context.Context, sandboxID string) error {
 		ObservedAt: time.Now().UTC(),
 	})
 	return nil
+}
+
+// DetachSandbox stops Zone 1 status polling and untracks sandboxID WITHOUT calling
+// sandbox.destroy on the backing driver. Used during graceful shutdown for degraded
+// or unsnapshotted sandboxes so Provider.Close() does not destroy unpersisted work.
+func (p *Provider) DetachSandbox(sandboxID string) bool {
+	sandboxID = strings.TrimSpace(sandboxID)
+	if sandboxID == "" {
+		return false
+	}
+	p.mu.Lock()
+	ts, existed := p.sandboxes[sandboxID]
+	if existed {
+		delete(p.sandboxes, sandboxID)
+	}
+	p.mu.Unlock()
+	if existed && ts.pollCancel != nil {
+		ts.pollCancel()
+		<-ts.pollDone
+	}
+	return existed
+}
+
+// AttachSandbox queries authoritative sandbox.status for an existing/detached sandboxID
+// and, if the sandbox is alive (running, suspended, or creating), registers it for Zone 1
+// tracking and C2 Executor vending so a newly elected leader can snapshot or supervise it.
+func (p *Provider) AttachSandbox(ctx context.Context, sandboxID, remoteRef string) (StateEvent, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	sandboxID = strings.TrimSpace(sandboxID)
+	if sandboxID == "" {
+		return StateEvent{}, fmt.Errorf("sandbox_id is required: %w", ErrInvalidParams)
+	}
+	if _, err := p.Connect(ctx); err != nil {
+		return StateEvent{}, err
+	}
+	ev, err := p.PollStatus(ctx, sandboxID)
+	if err != nil {
+		return ev, err
+	}
+	switch ev.State {
+	case sandboxdriver.StateRunning, sandboxdriver.StateSuspended:
+	default:
+		return ev, nil
+	}
+
+	p.mu.Lock()
+	if p.unhealthy || p.closed {
+		p.mu.Unlock()
+		return ev, p.driverLostErr()
+	}
+	if _, exists := p.sandboxes[sandboxID]; exists {
+		p.mu.Unlock()
+		return ev, nil
+	}
+	minRank, _ := sandbox.IsolationRank(p.cfg.MinIsolation)
+	realizedRank, _ := sandbox.IsolationRank(p.maxIsolation)
+	if realizedRank < minRank {
+		realizedRank = minRank
+	}
+	pollCtx, pollCancel := context.WithCancel(context.Background())
+	ts := &trackedSandbox{
+		instance: SandboxInstance{
+			SandboxID:         sandboxID,
+			RemoteRef:         strings.TrimSpace(remoteRef),
+			RealizedIsolation: p.maxIsolation,
+			State:             ev.State,
+			CreatedAt:         time.Now().UTC(),
+		},
+		requiredMinRank: minRank,
+		realizedRank:    realizedRank,
+		pollCancel:      pollCancel,
+		pollDone:        make(chan struct{}),
+		lastEmitted:     ev.State,
+	}
+	p.sandboxes[sandboxID] = ts
+	p.mu.Unlock()
+
+	go p.pollLoop(pollCtx, sandboxID, ts.pollDone)
+	return ev, nil
 }
 
 // SuspendSandbox requests suspending a remote sandbox (returns ErrNotSupported if unsupported).
@@ -1039,7 +1125,9 @@ func (p *Provider) Launch(ctx context.Context, spec sandbox.LaunchSpec, argv []s
 
 	ex, err := p.Executor(sb.SandboxID)
 	if err != nil {
-		_ = p.DestroySandbox(context.Background(), sb.SandboxID)
+		if derr := p.DestroySandbox(context.Background(), sb.SandboxID); derr != nil && !errors.Is(derr, ErrSandboxNotFound) {
+			return nil, fmt.Errorf("%w (cleanup destroy sandbox %q failed: %v)", err, sb.SandboxID, derr)
+		}
 		return nil, err
 	}
 
@@ -1047,7 +1135,9 @@ func (p *Provider) Launch(ctx context.Context, spec sandbox.LaunchSpec, argv []s
 	if spec.Stdin != nil {
 		stdinBytes, err = io.ReadAll(spec.Stdin)
 		if err != nil {
-			_ = p.DestroySandbox(context.Background(), sb.SandboxID)
+			if derr := p.DestroySandbox(context.Background(), sb.SandboxID); derr != nil && !errors.Is(derr, ErrSandboxNotFound) {
+				return nil, fmt.Errorf("read launch stdin: %w (cleanup destroy sandbox %q failed: %v)", err, sb.SandboxID, derr)
+			}
 			return nil, fmt.Errorf("read launch stdin: %w", err)
 		}
 	}
@@ -1131,7 +1221,9 @@ func (p *Provider) Close() error {
 		if cli != nil && cli.Alive() {
 			dCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			for _, id := range ids {
-				_, _ = cli.DestroySandbox(dCtx, id)
+				if _, derr := cli.DestroySandbox(dCtx, id); derr != nil && !errors.Is(derr, sandboxdriver.ErrNotFound) {
+					fmt.Fprintf(os.Stderr, "tawl: WARNING: provider close failed to destroy remote sandbox %q: %v\n", id, derr)
+				}
 			}
 			cancel()
 		}

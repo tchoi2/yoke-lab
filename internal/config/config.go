@@ -565,13 +565,18 @@ type SandboxDriverConfig struct {
 	MinIsolation                    string            `toml:"min_isolation"`
 	RequireAttestationSource        string            `toml:"require_attestation_source"`
 	AllowDelegatedEgressCredentials bool              `toml:"allow_delegated_egress_credentials"`
-	EgressProfile                   string            `toml:"egress_profile"`
-	KeepaliveInterval               string            `toml:"keepalive_interval"`
-	KeepaliveTimeout                string            `toml:"keepalive_timeout"`
-	MaxMissedKeepalives             int               `toml:"max_missed_keepalives"`
-	PollInterval                    string            `toml:"poll_interval"`
-	StatusTimeout                   string            `toml:"status_timeout"`
-	RejectSecretEnv                 bool              `toml:"reject_secret_env"`
+	// AllowUnenforcedDeniedPaths explicitly opts this driver into spawning agents whose
+	// compiled policy contains denied_paths even when the driver does not advertise
+	// capabilities.path_policy="enforced" (remote bash cannot enforce denied_paths in-sandbox;
+	// Zone 1's Layer 4 pre-promote diff gate remains authoritative for writes on promote).
+	AllowUnenforcedDeniedPaths bool   `toml:"allow_unenforced_denied_paths"`
+	EgressProfile              string `toml:"egress_profile"`
+	KeepaliveInterval          string `toml:"keepalive_interval"`
+	KeepaliveTimeout           string `toml:"keepalive_timeout"`
+	MaxMissedKeepalives        int    `toml:"max_missed_keepalives"`
+	PollInterval               string `toml:"poll_interval"`
+	StatusTimeout              string `toml:"status_timeout"`
+	RejectSecretEnv            bool   `toml:"reject_secret_env"`
 }
 
 // EffectiveMinIsolation returns the driver's normalized minimum isolation level,

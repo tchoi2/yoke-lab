@@ -100,7 +100,7 @@ var protocolMethods = []MethodSpec{
 		Summary:    "Execute a bounded command inside a sandbox.",
 		ParamsType: ExecRunReq{},
 		ResultType: ExecRunResp{},
-		Errors:     []string{"InvalidParams", "NotSupported", "NotFound", "LimitExceeded", "SecretRejected", "Internal"},
+		Errors:     []string{"InvalidParams", "NotSupported", "NotFound", "LimitExceeded", "SecretRejected", "Timeout", "Internal"},
 		Capability: "exec",
 	},
 	{
@@ -243,6 +243,7 @@ var protocolErrors = []ErrorSpec{
 	{Code: ErrCodePathViolation, Name: "PathViolation", Summary: ErrPathViolation.Error()},
 	{Code: ErrCodeLimitExceeded, Name: "LimitExceeded", Summary: ErrLimitExceeded.Error()},
 	{Code: ErrCodeSecretRejected, Name: "SecretRejected", Summary: ErrSecretRejected.Error()},
+	{Code: ErrCodeTimeout, Name: "Timeout", Summary: ErrTimeout.Error()},
 }
 
 // ProtocolMethods returns a defensive copy of the canonical RPC method registry

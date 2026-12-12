@@ -742,6 +742,13 @@ func (d *DaemonStore) GetAgentDetail(id string) (AgentDetail, error) {
 	if err == nil {
 		m.Active = active != 0
 		detail.Mount = &m
+		if m.EnvironmentID != "" {
+			if env, eerr := d.getEnvironmentByID(m.EnvironmentID); eerr == nil {
+				detail.Environment = &env
+			} else if !errors.Is(eerr, ErrNotFound) {
+				return AgentDetail{}, fmt.Errorf("query environment %q for agent %q: %w", m.EnvironmentID, id, eerr)
+			}
+		}
 	}
 
 	tasks, terr := d.ListTasks(TaskFilter{AgentID: id, Limit: 25})

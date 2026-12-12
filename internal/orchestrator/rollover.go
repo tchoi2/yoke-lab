@@ -160,6 +160,11 @@ func (o *Orchestrator) RequestRollover(_ context.Context, req RolloverRequest) (
 
 func (o *Orchestrator) validateRolloverHarness(agent store.Agent, targetHarness string) (adapter.PolicyProfile, error) {
 	target := firstNonEmpty(strings.TrimSpace(targetHarness), agent.Harness)
+	if _, isRemote, _ := o.agentRemoteEnv(agent.ID); isRemote {
+		if err := o.validateRemoteHarness(target); err != nil {
+			return adapter.PolicyProfile{}, err
+		}
+	}
 	if _, err := o.cfg.Driver.AdapterFor(target); err != nil {
 		return adapter.PolicyProfile{}, err
 	}
@@ -168,7 +173,17 @@ func (o *Orchestrator) validateRolloverHarness(agent store.Agent, targetHarness 
 		if err != nil {
 			return adapter.PolicyProfile{}, err
 		}
-		compiled, err := o.compileSpec(resolved, target, "", agent.ID, agent.ActiveSessionID, false, false)
+		mountIso := ""
+		remotePlacement := false
+		if detail, derr := o.cfg.Store.GetAgentDetail(agent.ID); derr == nil {
+			if detail.Mount != nil {
+				mountIso = strings.TrimSpace(detail.Mount.IsolationLevel)
+			}
+			if detail.Environment != nil && detail.Environment.Kind == store.EnvKindRemoteSandbox {
+				remotePlacement = true
+			}
+		}
+		compiled, err := o.compileSpecWithOptions(resolved, target, mountIso, agent.ID, agent.ActiveSessionID, false, false, remotePlacement)
 		if err != nil {
 			return adapter.PolicyProfile{}, err
 		}
@@ -239,9 +254,13 @@ func (o *Orchestrator) prepareWakeSession(ctx context.Context, curFence func() s
 		return wakeSessionPlan{}, true, fmt.Errorf("agent %q spend $%.4f reached budget $%.4f: %w", agent.ID, agent.TotalCostUSD, agent.BudgetUSD, store.ErrBudgetExceeded)
 	}
 
+	memDir := workDir
+	if _, isRemote, _ := o.agentRemoteEnv(agent.ID); isRemote {
+		memDir = o.remoteMemoryDir(agent.ID)
+	}
 	memExcerpt := ""
-	if strings.TrimSpace(workDir) != "" {
-		if b, rerr := os.ReadFile(filepath.Join(workDir, "MEMORY.md")); rerr == nil && len(b) > 0 {
+	if strings.TrimSpace(memDir) != "" {
+		if b, rerr := os.ReadFile(filepath.Join(memDir, "MEMORY.md")); rerr == nil && len(b) > 0 {
 			memExcerpt = truncateUTF8Bytes(strings.TrimSpace(string(b)), DefaultRolloverSummaryCapBytes)
 		}
 	}

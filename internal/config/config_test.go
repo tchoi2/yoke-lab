@@ -601,3 +601,40 @@ func TestResolveDriverEnv(t *testing.T) {
 		t.Fatalf("ResolveDriverEnv(nil lookup) got %v, want %v", gotDefault, wantDefault)
 	}
 }
+
+func TestSandboxDriverAllowUnenforcedDeniedPathsTOML(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.toml")
+	raw := `
+[sandbox]
+default_driver = "optin"
+
+[[sandbox.drivers]]
+name = "strict"
+bin = "/bin/true"
+
+[[sandbox.drivers]]
+name = "optin"
+bin = "/bin/true"
+allow_unenforced_denied_paths = true
+`
+	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if err := cfg.ValidateSandboxConfig(); err != nil {
+		t.Fatalf("ValidateSandboxConfig: %v", err)
+	}
+	if len(cfg.Sandbox.Drivers) != 2 {
+		t.Fatalf("expected 2 drivers, got %d", len(cfg.Sandbox.Drivers))
+	}
+	if cfg.Sandbox.Drivers[0].AllowUnenforcedDeniedPaths {
+		t.Fatalf("expected strict driver allow_unenforced_denied_paths=false by default")
+	}
+	if !cfg.Sandbox.Drivers[1].AllowUnenforcedDeniedPaths {
+		t.Fatalf("expected optin driver allow_unenforced_denied_paths=true")
+	}
+}

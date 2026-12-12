@@ -22,6 +22,7 @@ type LeaderConfig struct {
 	RetryInterval time.Duration
 	Now           func() time.Time
 	OnAcquire     func(fence store.LeaderFence, activeByRole map[string]int)
+	OnReady       func()
 	OnLose        func()
 }
 
@@ -34,6 +35,7 @@ type LeaderElector struct {
 
 	mu         sync.RWMutex
 	isLeader   bool
+	acquiring  bool
 	fenceToken int64
 }
 
@@ -72,6 +74,14 @@ func (l *LeaderElector) IsLeader() bool {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 	return l.isLeader
+}
+
+// IsReady reports whether this instance holds leadership AND has completed OnAcquire
+// startup reconciliation (S1: ReconcileOnce must not schedule wakes while OnAcquire runs).
+func (l *LeaderElector) IsReady() bool {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.isLeader && !l.acquiring
 }
 
 // Fence returns the current active leader fence token, or (zero, false) when in standby.
@@ -116,11 +126,23 @@ func (l *LeaderElector) TryAcquire(now time.Time) (bool, error) {
 	}
 	l.mu.Lock()
 	l.isLeader = true
+	l.acquiring = true
 	l.fenceToken = lease.FenceToken
 	l.mu.Unlock()
 
 	if l.cfg.OnAcquire != nil {
 		l.cfg.OnAcquire(fence, counts)
+	}
+
+	becameReady := false
+	l.mu.Lock()
+	l.acquiring = false
+	if l.isLeader && l.fenceToken == lease.FenceToken {
+		becameReady = true
+	}
+	l.mu.Unlock()
+	if becameReady && l.cfg.OnReady != nil {
+		l.cfg.OnReady()
 	}
 	return true, nil
 }
@@ -162,6 +184,7 @@ func (l *LeaderElector) MarkLost() {
 	l.mu.Lock()
 	wasLeader := l.isLeader
 	l.isLeader = false
+	l.acquiring = false
 	l.fenceToken = 0
 	l.mu.Unlock()
 	if wasLeader && l.cfg.OnLose != nil {
@@ -175,6 +198,7 @@ func (l *LeaderElector) Release() error {
 	wasLeader := l.isLeader
 	tok := l.fenceToken
 	l.isLeader = false
+	l.acquiring = false
 	l.fenceToken = 0
 	l.mu.Unlock()
 

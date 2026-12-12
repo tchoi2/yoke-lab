@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/google/uuid"
@@ -10,6 +11,7 @@ import (
 	"github.com/tchoi2/tawl/internal/agentproc"
 	"github.com/tchoi2/tawl/internal/spec"
 	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/tawl/pkg/sandboxdriver"
 )
 
 // SpawnRequest configures a managed agent spawn with Zone 1 spec pinning and guardrails.
@@ -19,6 +21,7 @@ type SpawnRequest struct {
 	Prompt, SenderID, IdempotencyKey, IsolationLevel, AccessMode string
 	RWPaths, ROPaths, DeniedPaths                                []string
 	StrictSecurity, AllowAdvisory                                bool
+	DriverName, EgressProfile, RepoRef                           string
 }
 
 // SpawnResult returns the persisted managed AgentDetail, canonical spec pin, and compiled C7 policy.
@@ -32,7 +35,10 @@ type SpawnResult struct {
 // SpawnManagedAgent resolves and pins spec_ref ONCE to canonical `spec:<name>@<64-hex-hash>`,
 // compiles its C7 PolicyProfile (fail-closed), enforces Zone 1 spawn guardrails and carved budget
 // atomically under the singleton leader fence, and wakes the reconciler.
-func (o *Orchestrator) SpawnManagedAgent(_ context.Context, req SpawnRequest) (SpawnResult, error) {
+func (o *Orchestrator) SpawnManagedAgent(ctx context.Context, req SpawnRequest) (SpawnResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	specRef := strings.TrimSpace(req.SpecRef)
 	if specRef == "" {
 		return SpawnResult{}, fmt.Errorf("spec_ref is required for managed agent spawn: %w", spec.ErrInvalidSpec)
@@ -53,6 +59,171 @@ func (o *Orchestrator) SpawnManagedAgent(_ context.Context, req SpawnRequest) (S
 	if err != nil {
 		return SpawnResult{}, err
 	}
+	harness := strings.TrimSpace(req.Harness)
+	if harness == "" && len(resolved.Spec.Execution.Harnesses) > 0 {
+		harness = resolved.Spec.Execution.Harnesses[0]
+	}
+	harness = firstNonEmpty(harness, "tawl-native")
+
+	drvEntry, isRemote, err := o.resolveRemotePlacement(req, resolved)
+	if err != nil {
+		return SpawnResult{}, err
+	}
+
+	var reqPathWarnings []string
+	reqRW, rwWarn := spec.NormalizePathPatterns("rw_paths", req.RWPaths)
+	reqRO, roWarn := spec.NormalizePathPatterns("ro_paths", req.ROPaths)
+	reqDenied, deniedWarn := spec.NormalizePathPatterns("denied_paths", req.DeniedPaths)
+	for _, w := range []string{rwWarn, roWarn, deniedWarn} {
+		if w != "" {
+			reqPathWarnings = append(reqPathWarnings, w)
+		}
+	}
+
+	wp := resolved.Spec.Execution.WorkspacePolicy
+	specRW, _ := spec.NormalizePathPatterns("execution.workspace_policy.rw_paths", wp.RWPaths)
+	specRO, _ := spec.NormalizePathPatterns("execution.workspace_policy.ro_paths", wp.ROPaths)
+	specDenied, _ := spec.NormalizePathPatterns("execution.workspace_policy.denied_paths", wp.DeniedPaths)
+	rwPaths := coalesceStrings(reqRW, specRW)
+	roPaths := coalesceStrings(reqRO, specRO)
+	deniedPaths := mergeUniqueStrings(specDenied, reqDenied)
+
+	agentID := strings.TrimSpace(req.ID)
+	if agentID == "" {
+		agentID = "agt_" + uuid.NewString()
+	}
+
+	var (
+		iso           string
+		envKind       = store.EnvKindLocalDir
+		driverName    string
+		workspaceID   string
+		egressProfile string
+		repoRef       string
+		compiled      spec.CompiledPolicy
+	)
+
+	if isRemote {
+		if err := o.validateRemoteHarness(harness); err != nil {
+			return SpawnResult{}, err
+		}
+		if o.cfg.BundleStore == nil {
+			return SpawnResult{}, fmt.Errorf("remote placement requires BundleStore configured on orchestrator")
+		}
+		if err := validateGitRepo(ctx, req.WorkDir); err != nil {
+			return SpawnResult{}, err
+		}
+		egressProfile = firstNonEmpty(
+			strings.TrimSpace(req.EgressProfile),
+			strings.TrimSpace(resolved.Spec.Execution.Egress),
+			strings.TrimSpace(drvEntry.cfg.DefaultEgressProfile),
+		)
+		if egressProfile != "" {
+			if err := sandboxdriver.ValidateEgressProfile(egressProfile); err != nil {
+				return SpawnResult{}, fmt.Errorf("egress_profile: %w", err)
+			}
+		}
+
+		// Q1 lazy connect: trigger Connect + handshake on first remote spawn and fail closed on error.
+		hs, cerr := o.ensureDriverConnected(ctx, drvEntry)
+		if cerr != nil {
+			return SpawnResult{}, cerr
+		}
+
+		driverMaxIso := drvEntry.cfg.Provider.IsolationLevel()
+		driverMinIso := firstNonEmpty(strings.TrimSpace(drvEntry.cfg.MinIsolation), "I3")
+		specMinIso := strings.TrimSpace(resolved.Spec.Execution.MinIsolation)
+
+		if reqIso := strings.TrimSpace(req.IsolationLevel); reqIso != "" {
+			if isoRank(reqIso) < 0 {
+				return SpawnResult{}, fmt.Errorf("invalid isolation_level %q: %w", reqIso, spec.ErrInvalidSpec)
+			}
+			if isoRank(reqIso) < 3 {
+				return SpawnResult{}, fmt.Errorf("remote placement on driver %q requires isolation >= I3 (got %s): %w", drvEntry.name, reqIso, spec.ErrInsufficientIsolation)
+			}
+			if isoRank(reqIso) < isoRank(driverMinIso) {
+				return SpawnResult{}, fmt.Errorf("requested isolation %s is below driver %q min_isolation %s: %w", reqIso, drvEntry.name, driverMinIso, spec.ErrInsufficientIsolation)
+			}
+			iso = strings.ToUpper(reqIso)
+		} else {
+			iso = driverMinIso
+			if isoRank(specMinIso) > isoRank(iso) {
+				iso = specMinIso
+			}
+		}
+		if isoRank(iso) > isoRank(driverMaxIso) {
+			return SpawnResult{}, fmt.Errorf("requested isolation %s exceeds remote driver %q max isolation %s: %w",
+				iso, drvEntry.name, driverMaxIso, spec.ErrInsufficientIsolation)
+		}
+		if egressProfile != "" && !hs.Capabilities.NamedEgressProfiles {
+			return SpawnResult{}, fmt.Errorf("remote driver %q does not advertise named_egress_profiles capability (egress_profile=%q)",
+				drvEntry.name, egressProfile)
+		}
+
+		compiled, err = o.compileSpecWithOptions(resolved, harness, iso, agentID, "", req.StrictSecurity, req.AllowAdvisory, true)
+		if err != nil {
+			return SpawnResult{}, err
+		}
+		if len(reqPathWarnings) > 0 {
+			compiled.Warnings = append(compiled.Warnings, reqPathWarnings...)
+		}
+
+		// Carry-in (1) + Fix #8a: gate strictly on the compiled policy's normalized denied_paths
+		// (unioned with any normalized request denied_paths so request entries can never weaken spec policy).
+		deniedPaths = mergeUniqueStrings(compiled.WorkspacePolicy.DeniedPaths, reqDenied)
+		warn, gateErr := o.checkRemoteDeniedPathsGate(drvEntry, hs, deniedPaths)
+		if gateErr != nil {
+			return SpawnResult{}, gateErr
+		}
+		if warn != "" {
+			pp := firstNonEmpty(strings.TrimSpace(hs.Capabilities.PathPolicy), sandboxdriver.PathPolicyNone)
+			compiled.Warnings = append(compiled.Warnings, warn)
+			if o.cfg.EventSink != nil {
+				o.cfg.EventSink.EmitEvent(adapter.Event{
+					SchemaVersion: adapter.SchemaVersionC6,
+					Timestamp:     o.now(),
+					Layer:         adapter.LayerHarness,
+					Type:          "remote.unenforced_denied_paths_opt_in",
+					AgentID:       agentID,
+					Harness:       harness,
+					Trusted:       true,
+					Payload: map[string]any{
+						"driver":       drvEntry.name,
+						"path_policy":  pp,
+						"denied_paths": deniedPaths,
+						"message":      warn,
+					},
+				})
+			}
+		}
+
+		// Zone 1 host-side memory directory (NEVER inside the remote sandbox).
+		if merr := os.MkdirAll(o.remoteMemoryDir(agentID), 0o700); merr != nil {
+			return SpawnResult{}, fmt.Errorf("create zone 1 host memory dir: %w", merr)
+		}
+
+		envKind = store.EnvKindRemoteSandbox
+		driverName = drvEntry.name
+		workspaceID = "ws_" + agentID
+		repoRef = strings.TrimSpace(req.RepoRef)
+	} else {
+		runtimeIso := firstNonEmpty(strings.TrimSpace(o.cfg.RuntimeIsolation), "I1")
+		iso = firstNonEmpty(strings.TrimSpace(req.IsolationLevel), runtimeIso)
+		if isoRank(iso) < 0 {
+			return SpawnResult{}, fmt.Errorf("invalid isolation_level %q: %w", iso, spec.ErrInvalidSpec)
+		}
+		if isoRank(iso) > isoRank(runtimeIso) {
+			return SpawnResult{}, fmt.Errorf("requested isolation %s exceeds placement isolation %s: %w", iso, runtimeIso, spec.ErrInsufficientIsolation)
+		}
+		compiled, err = o.compileSpecWithOptions(resolved, harness, iso, agentID, "", req.StrictSecurity, req.AllowAdvisory, false)
+		if err != nil {
+			return SpawnResult{}, err
+		}
+		if len(reqPathWarnings) > 0 {
+			compiled.Warnings = append(compiled.Warnings, reqPathWarnings...)
+		}
+	}
+
 	specPin, now := resolved.CanonicalPin(), o.now()
 	if raw := resolved.RawBytes(); len(raw) > 0 && len(resolved.FullHash) == 64 {
 		src := firstNonEmpty(resolved.Source, spec.SourceFile) + map[bool]string{true: ":dirty"}[resolved.Dirty]
@@ -60,23 +231,7 @@ func (o *Orchestrator) SpawnManagedAgent(_ context.Context, req SpawnRequest) (S
 			return SpawnResult{}, fmt.Errorf("persist spec blob %s: %w", specPin, err)
 		}
 	}
-	harness := strings.TrimSpace(req.Harness)
-	if harness == "" && len(resolved.Spec.Execution.Harnesses) > 0 {
-		harness = resolved.Spec.Execution.Harnesses[0]
-	}
-	harness = firstNonEmpty(harness, "tawl-native")
-	runtimeIso := firstNonEmpty(strings.TrimSpace(o.cfg.RuntimeIsolation), "I1")
-	iso := firstNonEmpty(strings.TrimSpace(req.IsolationLevel), runtimeIso)
-	if isoRank(iso) < 0 {
-		return SpawnResult{}, fmt.Errorf("invalid isolation_level %q: %w", iso, spec.ErrInvalidSpec)
-	}
-	if isoRank(iso) > isoRank(runtimeIso) {
-		return SpawnResult{}, fmt.Errorf("requested isolation %s exceeds placement isolation %s: %w", iso, runtimeIso, spec.ErrInsufficientIsolation)
-	}
-	compiled, err := o.compileSpec(resolved, harness, iso, strings.TrimSpace(req.ID), "", req.StrictSecurity, req.AllowAdvisory)
-	if err != nil {
-		return SpawnResult{}, err
-	}
+
 	compiled.Profile.Env = agentproc.StripCrossHarnessCreds(compiled.Profile.Env)
 	parentID := strings.TrimSpace(req.ParentID)
 	limits, err := o.resolveParentLimits(parentID, resolved)
@@ -87,7 +242,6 @@ func (o *Orchestrator) SpawnManagedAgent(_ context.Context, req SpawnRequest) (S
 	if budgetUSD == 0 && resolved.Spec.Execution.Budget.USDPerTask > 0 {
 		budgetUSD = resolved.Spec.Execution.Budget.USDPerTask
 	}
-	wp := resolved.Spec.Execution.WorkspacePolicy
 	accessMode := firstNonEmpty(strings.TrimSpace(req.AccessMode), map[bool]string{true: "ro", false: "rw"}[strings.EqualFold(strings.TrimSpace(resolved.Spec.Payload.PermissionMode), "plan")])
 	var foundingTask *store.Task
 	prompt, sender := strings.TrimSpace(req.Prompt), firstNonEmpty(strings.TrimSpace(req.SenderID), parentID)
@@ -96,15 +250,17 @@ func (o *Orchestrator) SpawnManagedAgent(_ context.Context, req SpawnRequest) (S
 	}
 	detail, err := o.cfg.Store.SpawnManagedAgent(fence, store.SpawnManagedAgentReq{
 		Agent: store.Agent{
-			ID: strings.TrimSpace(req.ID), Name: strings.TrimSpace(req.Name),
+			ID: agentID, Name: strings.TrimSpace(req.Name),
 			Kind:    firstNonEmpty(strings.TrimSpace(req.Kind), resolved.Name, "worker"),
 			SpecRef: resolved.Ref, SpecPin: specPin, Charter: strings.TrimSpace(req.Charter),
 			Harness: harness, Origin: store.AgentOriginManaged, State: store.AgentStateSleeping, BudgetUSD: budgetUSD,
 		},
 		ParentID: parentID, WorkDir: strings.TrimSpace(req.WorkDir),
+		EnvironmentKind: envKind, DriverName: driverName, WorkspaceID: workspaceID,
+		EgressProfile: egressProfile, RepoRef: repoRef,
 		IsolationLevel: iso,
-		AccessMode:     accessMode, RWPaths: coalesceStrings(req.RWPaths, wp.RWPaths),
-		ROPaths: coalesceStrings(req.ROPaths, wp.ROPaths), DeniedPaths: coalesceStrings(req.DeniedPaths, wp.DeniedPaths),
+		AccessMode:     accessMode, RWPaths: rwPaths,
+		ROPaths: roPaths, DeniedPaths: deniedPaths,
 		FoundingTask: foundingTask, InitialPrompt: prompt, InitialSenderID: sender,
 		InitialIdempotencyKey: strings.TrimSpace(req.IdempotencyKey), Guardrails: limits,
 	}, now)
@@ -136,12 +292,17 @@ func isoRank(level string) int {
 }
 
 func (o *Orchestrator) compileSpec(resolved spec.IndexedSpec, harness, iso, agentID, sessionID string, strictSec, allowAdv bool) (spec.CompiledPolicy, error) {
+	return o.compileSpecWithOptions(resolved, harness, iso, agentID, sessionID, strictSec, allowAdv, false)
+}
+
+func (o *Orchestrator) compileSpecWithOptions(resolved spec.IndexedSpec, harness, iso, agentID, sessionID string, strictSec, allowAdv, remotePlacement bool) (spec.CompiledPolicy, error) {
 	h := firstNonEmpty(strings.TrimSpace(harness), "tawl-native")
 	desc, ok := o.cfg.Descriptors.Get(h)
 	if !ok {
 		return spec.CompiledPolicy{}, fmt.Errorf("harness %q: %w", h, spec.ErrUnknownHarness)
 	}
 	return spec.Compile(resolved, desc, spec.BoundedOverrides{}, spec.CompileOptions{
+		RemotePlacement:  remotePlacement,
 		RuntimeIsolation: firstNonEmpty(strings.TrimSpace(iso), strings.TrimSpace(o.cfg.RuntimeIsolation), "I1"),
 		StrictSecurity:   strictSec, AllowAdvisory: allowAdv, AgentID: agentID, SessionID: sessionID, Now: o.now(),
 	})
@@ -214,7 +375,17 @@ func (o *Orchestrator) resolveAgentPolicyForHarness(agent store.Agent, harness, 
 		if err != nil {
 			return adapter.PolicyProfile{}, err
 		}
-		compiled, err := o.compileSpec(resolved, h, "", agent.ID, sid, false, false)
+		mountIso := ""
+		remotePlacement := false
+		if detail, derr := o.cfg.Store.GetAgentDetail(agent.ID); derr == nil {
+			if detail.Mount != nil {
+				mountIso = strings.TrimSpace(detail.Mount.IsolationLevel)
+			}
+			if detail.Environment != nil && detail.Environment.Kind == store.EnvKindRemoteSandbox {
+				remotePlacement = true
+			}
+		}
+		compiled, err := o.compileSpecWithOptions(resolved, h, mountIso, agent.ID, sid, false, false, remotePlacement)
 		if err != nil {
 			return adapter.PolicyProfile{}, err
 		}
@@ -227,6 +398,16 @@ func (o *Orchestrator) resolveAgentPolicyForHarness(agent store.Agent, harness, 
 		pol.ReportCapBytes = o.cfg.ReportCapBytes
 	}
 	return pol, nil
+}
+
+func nonEmptyStrings(in []string) []string {
+	var out []string
+	for _, s := range in {
+		if t := strings.TrimSpace(s); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 func coalesceStrings(a, b []string) []string {

@@ -110,6 +110,30 @@ type GitWorktreeStore struct {
 
 var _ WorkspaceStore = (*GitWorktreeStore)(nil)
 
+// repoWorktreeMu serializes git worktree add/remove/prune operations per source
+// repository path. Upstream git enumerates all entries under .git/worktrees/*
+// during worktree add; concurrent add/remove on the same repo can race with a
+// newly created worktree directory before its commondir file is written.
+var (
+	repoWorktreeMu    sync.Mutex
+	repoWorktreeLocks = make(map[string]*sync.Mutex)
+)
+
+func repoWorktreeLock(repoPath string) *sync.Mutex {
+	key := strings.TrimSpace(repoPath)
+	if abs, err := filepath.Abs(key); err == nil {
+		key = filepath.Clean(abs)
+	}
+	repoWorktreeMu.Lock()
+	defer repoWorktreeMu.Unlock()
+	m, ok := repoWorktreeLocks[key]
+	if !ok {
+		m = &sync.Mutex{}
+		repoWorktreeLocks[key] = m
+	}
+	return m
+}
+
 // NewGitWorktreeStore constructs a GitWorktreeStore.
 func NewGitWorktreeStore(cfg GitWorktreeStoreConfig) *GitWorktreeStore {
 	if cfg.Now == nil {
@@ -223,7 +247,10 @@ func (s *GitWorktreeStore) Materialize(ctx context.Context, req MaterializeReq) 
 			_ = os.RemoveAll(privateGitDir)
 		}
 		if managed && absWorktree != "" {
+			wtMu := repoWorktreeLock(absRepo)
+			wtMu.Lock()
 			_, _ = runGit(context.Background(), absRepo, nil, nil, "worktree", "remove", "--force", absWorktree)
+			wtMu.Unlock()
 			_ = os.RemoveAll(absWorktree)
 		}
 	}
@@ -288,8 +315,14 @@ func (s *GitWorktreeStore) Materialize(ctx context.Context, req MaterializeReq) 
 
 		// Create the worktree with --no-checkout so git NEVER executes repository-controlled
 		// smudge/process filters or submodule recursion; materialize validated entries directly in Go.
-		if _, err := s.runGit(ctx, absRepo, nil, nil, "worktree", "add", "--detach", "--no-checkout", absWorktree, ref); err != nil {
-			return MountHandle{}, fmt.Errorf("git worktree add: %w", err)
+		// Serialize per source repo so concurrent Materialize calls on the same repo never race
+		// on git's .git/worktrees/*/commondir enumeration.
+		wtMu := repoWorktreeLock(absRepo)
+		wtMu.Lock()
+		_, addErr := s.runGit(ctx, absRepo, nil, nil, "worktree", "add", "--detach", "--no-checkout", absWorktree, ref)
+		wtMu.Unlock()
+		if addErr != nil {
+			return MountHandle{}, fmt.Errorf("git worktree add: %w", addErr)
 		}
 		if err := materializeValidatedTree(ctx, absRepo, absWorktree, treeEntries, s.mut.DisableNoReplaceObjects); err != nil {
 			cleanupOnErr()
@@ -1258,7 +1291,10 @@ func (s *GitWorktreeStore) Cleanup(ctx context.Context, workspaceID string) erro
 		}
 	}
 	if ws.managedWorktree {
+		wtMu := repoWorktreeLock(ws.repoPath)
+		wtMu.Lock()
 		_, _ = runGit(ctx, ws.repoPath, nil, nil, "worktree", "remove", "--force", ws.worktreePath)
+		wtMu.Unlock()
 		if err := os.RemoveAll(ws.worktreePath); err != nil && firstErr == nil {
 			firstErr = err
 		}

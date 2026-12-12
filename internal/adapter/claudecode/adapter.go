@@ -487,6 +487,9 @@ func (a *Adapter) StartOrWake(ctx context.Context, req adapter.StartOrWakeReq) (
 	if req.AgentID == "" {
 		return adapter.StartOrWakeResp{}, fmt.Errorf("start or wake: agent_id is required")
 	}
+	if req.Executor != nil {
+		return adapter.StartOrWakeResp{}, fmt.Errorf("claude-code StartOrWake: remote WorkspaceExecutor is not supported (cannot execute remotely): %w", adapter.ErrUnsupportedCapability)
+	}
 	if err := ctx.Err(); err != nil {
 		return adapter.StartOrWakeResp{}, err
 	}

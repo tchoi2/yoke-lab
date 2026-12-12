@@ -64,6 +64,8 @@ type Config struct {
 	// Fault injection controls for testing fail-closed Zone 1 supervision.
 	FaultStatusError     bool
 	FaultStatusMalformed bool
+	FaultStatusUnknown   bool
+	FaultDestroyError    bool
 	FaultCrashAfterCalls int
 	FaultCrashOnMethod   string
 	FaultProtocolVersion string
@@ -248,6 +250,8 @@ func RunCLI(args []string, in io.Reader, out io.Writer, errOut io.Writer) error 
 	enableEgressCreds := fs.Bool("enable-egress-credential-injection", false, "Advertise egress_credential_injection=true and accept delegate_egress_credentials=true")
 	faultStatusErr := fs.Bool("fault-status-error", false, "Fault injection: return RPC error on sandbox.status")
 	faultStatusMalformed := fs.Bool("fault-status-malformed", false, "Fault injection: return invalid state on sandbox.status")
+	faultStatusUnknown := fs.Bool("fault-status-unknown", false, "Fault injection: return valid RPC success with state=unknown on sandbox.status")
+	faultDestroyErr := fs.Bool("fault-destroy-error", false, "Fault injection: return RPC error on sandbox.destroy")
 	faultCrashAfter := fs.Int("fault-crash-after", 0, "Fault injection: exit abruptly after N RPC requests")
 	faultCrashMethod := fs.String("fault-crash-on-method", "", "Fault injection: exit abruptly when receiving method")
 	faultProtoVer := fs.String("fault-protocol-version", "", "Fault injection: return mismatched protocol_version in handshake")
@@ -297,6 +301,8 @@ func RunCLI(args []string, in io.Reader, out io.Writer, errOut io.Writer) error 
 	cfg.EnableEgressCredentialInjection = *enableEgressCreds
 	cfg.FaultStatusError = *faultStatusErr
 	cfg.FaultStatusMalformed = *faultStatusMalformed
+	cfg.FaultStatusUnknown = *faultStatusUnknown
+	cfg.FaultDestroyError = *faultDestroyErr
 	cfg.FaultCrashAfterCalls = *faultCrashAfter
 	cfg.FaultCrashOnMethod = strings.TrimSpace(*faultCrashMethod)
 	cfg.FaultProtocolVersion = strings.TrimSpace(*faultProtoVer)
@@ -497,6 +503,14 @@ func (d *Driver) SandboxStatus(_ context.Context, req sandboxdriver.StatusSandbo
 			ObservedAt: time.Now().UTC(),
 		}, nil
 	}
+	if d.cfg.FaultStatusUnknown {
+		return sandboxdriver.StatusSandboxResp{
+			SandboxID:  req.SandboxID,
+			State:      sandboxdriver.StateUnknown,
+			Detail:     "simulated unknown sandbox status",
+			ObservedAt: time.Now().UTC(),
+		}, nil
+	}
 	sb, wasDestroyed, err := d.getSandbox(req.SandboxID)
 	if err != nil {
 		return sandboxdriver.StatusSandboxResp{}, err
@@ -535,6 +549,9 @@ func (d *Driver) SandboxStatus(_ context.Context, req sandboxdriver.StatusSandbo
 }
 
 func (d *Driver) DestroySandbox(_ context.Context, req sandboxdriver.DestroySandboxReq) (sandboxdriver.DestroySandboxResp, error) {
+	if d.cfg.FaultDestroyError {
+		return sandboxdriver.DestroySandboxResp{}, errors.New("simulated sandbox destroy error")
+	}
 	id := strings.TrimSpace(req.SandboxID)
 	d.mu.Lock()
 	sb, ok := d.sandboxes[id]

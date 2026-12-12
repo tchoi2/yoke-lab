@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/tchoi2/tawl/internal/adapter"
+	"github.com/tchoi2/tawl/internal/executor"
 	"github.com/tchoi2/tawl/internal/provider"
 	"github.com/tchoi2/tawl/internal/spec"
 	"github.com/tchoi2/tawl/internal/store"
@@ -38,41 +40,50 @@ type ParentReportPayload struct {
 
 // Config configures the singleton level-triggered fleet orchestrator.
 type Config struct {
-	Store                   store.Store
-	Driver                  PlacementDriver
-	WorkspaceStore          workspace.WorkspaceStore
-	Tracker                 tracker.TrackerLink
-	OutboxDispatcher        OutboxDispatcher
-	Leader                  LeaderConfig
-	WakeQueue               WakeQueueConfig
-	TickInterval            time.Duration
-	OwnerIdleWarmGrace      time.Duration
-	WorkerIdleWarmGrace     time.Duration
-	RescheduleBaseDelay     time.Duration
-	MaxRescheduleAttempts   int
-	OutboxBaseBackoff       time.Duration
-	OutboxMaxBackoff        time.Duration
-	LeaseTTL                time.Duration
-	ParentReportBatchWindow time.Duration
-	ParentReportBatchQuorum int
-	ReportCapBytes          int
-	PolicyForAgent          func(agent store.Agent) adapter.PolicyProfile
-	OnBlockedNotice         func(ctx context.Context, payload json.RawMessage) error
-	EventSink               adapter.EventSink
-	SpecIndex               *spec.Index
-	Descriptors             *spec.DescriptorCatalog
-	RuntimeIsolation        string
-	DailyBudgetUSD          float64
-	MaxSpawnsPerMin         int
-	BlockedTimeout          time.Duration
-	CredentialBroker        func(ctx context.Context, agentID string, payload json.RawMessage) error
-	Provider                provider.Provider
-	RolloverModel           string
-	RolloverTokenThreshold  int64
-	RolloverSummaryCapBytes int
-	OnParentInboxEnqueued   func(parentID string)
-	OnSessionEnded          func(sessionID string)
-	Now                     func() time.Time
+	Store                    store.Store
+	Driver                   PlacementDriver
+	WorkspaceStore           workspace.WorkspaceStore
+	Tracker                  tracker.TrackerLink
+	OutboxDispatcher         OutboxDispatcher
+	Leader                   LeaderConfig
+	WakeQueue                WakeQueueConfig
+	TickInterval             time.Duration
+	OwnerIdleWarmGrace       time.Duration
+	WorkerIdleWarmGrace      time.Duration
+	RescheduleBaseDelay      time.Duration
+	MaxRescheduleAttempts    int
+	OutboxBaseBackoff        time.Duration
+	OutboxMaxBackoff         time.Duration
+	LeaseTTL                 time.Duration
+	ParentReportBatchWindow  time.Duration
+	ParentReportBatchQuorum  int
+	ReportCapBytes           int
+	PolicyForAgent           func(agent store.Agent) adapter.PolicyProfile
+	OnBlockedNotice          func(ctx context.Context, payload json.RawMessage) error
+	EventSink                adapter.EventSink
+	SpecIndex                *spec.Index
+	Descriptors              *spec.DescriptorCatalog
+	RuntimeIsolation         string
+	DailyBudgetUSD           float64
+	MaxSpawnsPerMin          int
+	BlockedTimeout           time.Duration
+	CredentialBroker         func(ctx context.Context, agentID string, payload json.RawMessage) error
+	Provider                 provider.Provider
+	RolloverModel            string
+	RolloverTokenThreshold   int64
+	RolloverSummaryCapBytes  int
+	OnParentInboxEnqueued    func(parentID string)
+	OnSessionEnded           func(sessionID string)
+	RemoteDrivers            []RemoteDriverConfig
+	DefaultRemoteDriver      string
+	RemoteIdleTimeout        time.Duration
+	DisableRemoteIdleTimeout bool
+	RemoteReapBaseBackoff    time.Duration
+	RemoteReapMaxBackoff     time.Duration
+	BundleStore              *workspace.GitBundleStore
+	MemoryRootDir            string
+	RemoteSnapshotHook       func(ctx context.Context, agentID, workspaceID string) error
+	Now                      func() time.Time
 }
 
 type awakeHandle struct {
@@ -91,12 +102,23 @@ type Orchestrator struct {
 
 	notifyCh       chan struct{}
 	outboxNotifyCh chan struct{}
+	reapNotifyCh   chan struct{}
 	ticks          atomic.Int64
 
-	mu                 sync.Mutex
-	inFlight           map[string]struct{}
-	awake              map[string]awakeHandle
-	rescheduleAttempts map[string]int
+	mu                  sync.Mutex
+	inFlight            map[string]struct{}
+	awake               map[string]awakeHandle
+	rescheduleAttempts  map[string]int
+	remoteDrivers       map[string]*remoteDriverEntry
+	remoteSandboxes     map[string]*liveRemoteSandbox
+	sandboxToAgent      map[string]string
+	bundleExecutors     map[string]executor.WorkspaceExecutor
+	deliberateReap      map[string]string
+	lostSandboxes       map[string]string
+	creatingRemote      map[string]struct{}
+	reapBackoff         map[string]remoteReapBackoff
+	agentReconcileLocks map[string]*sync.Mutex
+	remoteWatchWG       sync.WaitGroup
 
 	ctx      context.Context
 	cancel   context.CancelFunc
@@ -132,6 +154,8 @@ func New(cfg Config) (*Orchestrator, error) {
 	cfg.RescheduleBaseDelay = defaultDur(cfg.RescheduleBaseDelay, 2*time.Second)
 	cfg.OutboxBaseBackoff = defaultDur(cfg.OutboxBaseBackoff, time.Second)
 	cfg.OutboxMaxBackoff = defaultDur(cfg.OutboxMaxBackoff, 60*time.Second)
+	cfg.RemoteReapBaseBackoff = defaultDur(cfg.RemoteReapBaseBackoff, 5*time.Second)
+	cfg.RemoteReapMaxBackoff = defaultDur(cfg.RemoteReapMaxBackoff, 5*time.Minute)
 	cfg.LeaseTTL = defaultDur(cfg.LeaseTTL, 30*time.Second)
 	cfg.ParentReportBatchWindow = defaultDur(cfg.ParentReportBatchWindow, 5*time.Second)
 	if cfg.MaxRescheduleAttempts <= 0 {
@@ -180,6 +204,7 @@ func New(cfg Config) (*Orchestrator, error) {
 		wakeQueue:          NewWakeQueue(wqCfg),
 		notifyCh:           make(chan struct{}, 1),
 		outboxNotifyCh:     make(chan struct{}, 1),
+		reapNotifyCh:       make(chan struct{}, 1),
 		inFlight:           make(map[string]struct{}),
 		awake:              make(map[string]awakeHandle),
 		rescheduleAttempts: make(map[string]int),
@@ -192,12 +217,24 @@ func New(cfg Config) (*Orchestrator, error) {
 		leaderCfg.Now = cfg.Now
 	}
 	userOnAcquire := cfg.Leader.OnAcquire
+	userOnReady := cfg.Leader.OnReady
 	leaderCfg.OnAcquire = func(fence store.LeaderFence, activeByRole map[string]int) {
 		o.wakeQueue.SeedActiveCounts(activeByRole)
-		o.Notify()
-		o.notifyOutbox()
+		// Always run fenced remote reconcile on leader acquisition (even when len(o.remoteDrivers)==0,
+		// so removing a driver from config marks its persisted sandboxes reap_pending rather than ignoring them).
+		recCtx, cancel := context.WithTimeout(o.ctx, 15*time.Second)
+		_, _ = o.reconcileRemoteAgentsWithFence(recCtx, fence)
+		cancel()
 		if userOnAcquire != nil {
 			userOnAcquire(fence, activeByRole)
+		}
+	}
+	leaderCfg.OnReady = func() {
+		o.Notify()
+		o.notifyOutbox()
+		o.notifyReap()
+		if userOnReady != nil {
+			userOnReady()
 		}
 	}
 	o.leader = NewLeaderElector(cfg.Store, leaderCfg)
@@ -205,6 +242,7 @@ func New(cfg Config) (*Orchestrator, error) {
 	if o.dispatcher == nil {
 		o.dispatcher = &defaultOutboxDispatcher{orch: o}
 	}
+	o.initRemoteDrivers()
 	return o, nil
 }
 
@@ -228,12 +266,16 @@ func (o *Orchestrator) Start(parent context.Context) {
 	ctx := o.ctx
 	o.mu.Unlock()
 
-	o.wg.Add(3)
+	o.wg.Add(4)
 	go func() { defer o.wg.Done(); o.leader.Run(ctx) }()
 	go func() { defer o.wg.Done(); o.runLoop(ctx, o.notifyCh, func() { _ = o.ReconcileOnce(ctx) }) }()
 	go func() {
 		defer o.wg.Done()
 		o.runLoop(ctx, o.outboxNotifyCh, func() { _, _ = o.ProcessOutboxOnce(ctx) })
+	}()
+	go func() {
+		defer o.wg.Done()
+		o.runLoop(ctx, o.reapNotifyCh, func() { _, _ = o.ProcessPendingRemoteReapsOnce(ctx) })
 	}()
 }
 
@@ -262,6 +304,8 @@ func (o *Orchestrator) Stop() {
 			cancel()
 		}
 		o.wg.Wait()
+		o.shutdownRemoteSandboxes()
+		o.stopRemoteDrivers()
 		_ = o.leader.Release()
 	})
 }
@@ -275,6 +319,12 @@ func (o *Orchestrator) Notify() {
 func (o *Orchestrator) notifyOutbox() {
 	select {
 	case o.outboxNotifyCh <- struct{}{}:
+	default:
+	}
+}
+func (o *Orchestrator) notifyReap() {
+	select {
+	case o.reapNotifyCh <- struct{}{}:
 	default:
 	}
 }
@@ -293,8 +343,12 @@ func (o *Orchestrator) checkLeaseLost(err error) bool {
 	return false
 }
 
-// ReconcileOnce performs one level-triggered reconciliation pass strictly while holding leadership.
+// ReconcileOnce performs one level-triggered reconciliation pass strictly while holding
+// leadership AND after OnAcquire startup reconciliation has completed (S1 ready gate).
 func (o *Orchestrator) ReconcileOnce(ctx context.Context) error {
+	if !o.leader.IsReady() {
+		return nil
+	}
 	fence, ok := o.leader.Fence()
 	if !ok {
 		return nil
@@ -359,6 +413,9 @@ func (o *Orchestrator) ReconcileOnce(ctx context.Context) error {
 		if gerr != nil || agt.State == store.AgentStateRetired || agt.State == store.AgentStateActive {
 			continue
 		}
+		if env, isRem, eerr := o.agentRemoteEnv(id); eerr == nil && isRem && env.State == "reap_pending" {
+			continue
+		}
 		if cnt, cerr := o.cfg.Store.CountQueuedInbox(id); cerr != nil || cnt == 0 {
 			continue
 		}
@@ -415,6 +472,9 @@ func (o *Orchestrator) sleepIdleAgent(ctx context.Context, fence store.LeaderFen
 	}
 	if cnt, cerr := o.cfg.Store.CountQueuedInbox(agentID); cerr != nil || cnt > 0 {
 		return nil
+	}
+	if env, isRemote, eerr := o.agentRemoteEnv(agentID); eerr == nil && isRemote {
+		return o.sleepIdleRemoteAgent(ctx, fence, agt, env, now)
 	}
 	if adp, aerr := o.cfg.Driver.AdapterFor(agt.Harness); aerr == nil {
 		if serr := adp.Sleep(ctx, agentID); serr != nil && !errors.Is(serr, adapter.ErrNotAwake) {
@@ -488,9 +548,65 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 	}
 	agent, adp, workDir, pol, sessionID := plan.agent, plan.adp, plan.workDir, plan.policy, plan.sessionID
 
+	var (
+		remoteEnv  store.Environment
+		isRemote   bool
+		liveRemote *liveRemoteSandbox
+		liveSbID   string
+		liveRef    string
+		wakeExec   executor.WorkspaceExecutor
+		wakeMemDir string
+	)
+	if env, rem, eerr := o.agentRemoteEnv(agent.ID); eerr != nil {
+		if ctx.Err() == nil {
+			o.handlePreTurnFailure(curFence(), agent, eerr)
+		}
+		return
+	} else if rem {
+		if !adp.Descriptor().Capabilities.RemoteExecutor {
+			if ctx.Err() == nil {
+				o.handlePreTurnFailure(curFence(), agent, fmt.Errorf("adapter %q does not honor remote WorkspaceExecutor: %w", agent.Harness, spec.ErrUnsupportedRemoteHarness))
+			}
+			return
+		}
+		remoteEnv = env
+		isRemote = true
+		lr, rerr := o.ensureRemoteSandboxForTurn(ctx, curFence(), agent, adp, remoteEnv)
+		if rerr != nil {
+			if ctx.Err() == nil {
+				o.handlePreTurnFailure(curFence(), agent, rerr)
+			}
+			return
+		}
+		liveRemote = lr
+		o.mu.Lock()
+		liveSbID = lr.sandboxID
+		liveRef = lr.remoteRef
+		wakeExec = lr.exec
+		o.mu.Unlock()
+		defer func(sbID string) {
+			if sbID == "" {
+				return
+			}
+			o.mu.Lock()
+			delete(o.deliberateReap, sbID)
+			delete(o.lostSandboxes, sbID)
+			o.mu.Unlock()
+		}(liveSbID)
+		wakeMemDir = o.remoteMemoryDir(agent.ID)
+		if merr := os.MkdirAll(wakeMemDir, 0o700); merr != nil {
+			if ctx.Err() == nil {
+				o.handlePreTurnFailure(curFence(), agent, fmt.Errorf("create zone 1 memory dir: %w", merr))
+			}
+			return
+		}
+		workDir = "."
+	}
+
 	wakeResp, err := adp.StartOrWake(ctx, adapter.StartOrWakeReq{
 		AgentID: agent.ID, SessionID: sessionID, NativeSessionID: plan.nativeSessionID,
 		Title: agent.Name, WorkDir: workDir, WakeMode: plan.wakeMode, Policy: pol, BlockedEnv: plan.blockedEnv, Role: agent.Kind,
+		Executor: wakeExec, MemoryDir: wakeMemDir,
 	})
 	if err != nil {
 		if ctx.Err() == nil {
@@ -613,18 +729,129 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 		},
 		OutboxItems: outboxItems,
 	}
+	if isRemote && liveRemote != nil {
+		if latest, gerr := o.cfg.Store.GetAgent(agent.ID); gerr == nil && latest.State == store.AgentStateRetired {
+			return
+		}
+		if reason := o.consumeDeliberateReap(liveSbID); reason != "" {
+			// Sandbox was deliberately reaped by RetireAgent/Terminate during the turn.
+			return
+		}
+		lossDetail, wasLost := o.consumeLostSandbox(liveSbID)
+		if wasLost || o.LiveRemoteSandboxID(agent.ID) != liveSbID {
+			// Blocker 2: unexpected mid-turn sandbox loss MUST commit the turn as failed/interrupted
+			// and transition the agent to sleeping so the next Wake rehydrates from last_snapshot_id.
+			if lossDetail == "" {
+				lossDetail = fmt.Sprintf("remote sandbox %s lost mid-turn", liveSbID)
+			}
+			_ = adp.Sleep(ctx, agent.ID)
+			o.clearAwake(agent.ID)
+			o.notifySessionEnded(sessionID)
+			_ = o.cfg.Store.UpdateEnvironmentBindingFenced(curFence(), remoteEnv.ID, "", "", "sleeping", lossDetail, finishNow)
+
+			failed = true
+			taskStatus, outcomeLabel = store.TaskStatusFailed, "interrupted"
+			if rawReport == "" {
+				rawReport = lossDetail
+			} else if !strings.Contains(rawReport, lossDetail) {
+				rawReport = rawReport + "\n" + lossDetail
+			}
+			cappedReport, _ = adapter.CapReport(rawReport, o.cfg.ReportCapBytes)
+			outboxItems = o.buildTurnOutbox(agent, taskID, sessionID, outcomeLabel, cappedReport, true)
+			commitReq.State = store.AgentStateSleeping
+			commitReq.IdleWarmUntil = time.Time{}
+			commitReq.ScheduleIdleSleep = false
+			commitReq.Task.Status = taskStatus
+			commitReq.Task.Outcome = outcomeLabel
+			commitReq.Task.Report = cappedReport
+			commitReq.OutboxItems = outboxItems
+		} else if _, snapErr := o.snapshotRemoteTurnBoundary(ctx, curFence(), agent.ID, remoteEnv); snapErr != nil {
+			if latest, gerr := o.cfg.Store.GetAgent(agent.ID); gerr == nil && latest.State == store.AgentStateRetired {
+				return
+			}
+			if reason := o.consumeDeliberateReap(liveSbID); reason != "" {
+				return
+			}
+			// Failed-snapshot degraded posture: NEVER destroy the sandbox; keep it alive
+			// and surface clear degraded status/event so remote work is not lost.
+			errMsg := snapErr.Error()
+			_ = o.cfg.Store.UpdateEnvironmentBindingFenced(curFence(), remoteEnv.ID, liveSbID, liveRef, "degraded", errMsg, finishNow)
+			payload, _ := json.Marshal(map[string]any{
+				"kind":         "snapshot_failed",
+				"agent_id":     agent.ID,
+				"task_id":      taskID,
+				"workspace_id": remoteEnv.WorkspaceID,
+				"sandbox_id":   liveSbID,
+				"remote_ref":   liveRef,
+				"error":        errMsg,
+			})
+			commitReq.Blocked = true
+			commitReq.BlockedKind = "snapshot_failed"
+			commitReq.BlockedPayloadJSON = string(payload)
+			commitReq.BlockedAt = finishNow
+			commitReq.ScheduleIdleSleep = false
+			commitReq.IdleWarmUntil = time.Time{}
+			commitReq.OutboxItems = append(commitReq.OutboxItems, store.OutboxItem{
+				Kind:        "blocked_notice",
+				DedupeKey:   fmt.Sprintf("snapshot_failed:%s:%s", agent.ID, taskID),
+				PayloadJSON: string(payload),
+			})
+			if o.cfg.EventSink != nil {
+				o.cfg.EventSink.EmitEvent(adapter.Event{
+					SchemaVersion: adapter.SchemaVersionC6,
+					Timestamp:     finishNow,
+					Layer:         adapter.LayerWorkspace,
+					Type:          "remote.snapshot_failed",
+					AgentID:       agent.ID,
+					TaskID:        taskID,
+					SessionID:     sessionID,
+					Harness:       agent.Harness,
+					Trusted:       true,
+					Payload: map[string]any{
+						"workspace_id": remoteEnv.WorkspaceID,
+						"sandbox_id":   liveSbID,
+						"remote_ref":   liveRef,
+						"error":        errMsg,
+					},
+				})
+			}
+		} else {
+			// Fix #3: successful snapshot clears any prior snapshot_failed block & degraded posture.
+			commitReq.Blocked = false
+			commitReq.BlockedKind = ""
+			commitReq.BlockedPayloadJSON = ""
+			if grace, sched := o.remoteIdleGrace(); sched {
+				commitReq.IdleWarmUntil = finishNow.Add(grace)
+				commitReq.ScheduleIdleSleep = true
+			} else {
+				commitReq.IdleWarmUntil = time.Time{}
+				commitReq.ScheduleIdleSleep = false
+			}
+		}
+	}
 	o.preserveOpenBlocked(&commitReq, agent.ID, finishNow)
 	err = o.cfg.Store.CommitTurnOutcome(curFence(), commitReq, finishNow)
 	if o.checkLeaseLost(err) || err != nil {
 		return
 	}
-	if len(outboxItems) > 0 {
+	if len(commitReq.OutboxItems) > 0 {
 		o.notifyOutbox()
 	}
 }
 
 func (o *Orchestrator) handlePreTurnFailure(fence store.LeaderFence, agent store.Agent, launchErr error) {
 	now := o.now()
+	if errors.Is(launchErr, ErrRemoteReapPending) {
+		// Optional nit: do not burn MaxRescheduleAttempts while awaiting ProcessPendingRemoteReapsOnce.
+		if err := o.cfg.Store.TransitionAgentState(fence, agent.ID, store.AgentStateRescheduling, "", nil, now); err != nil {
+			o.checkLeaseLost(err)
+			return
+		}
+		if err := o.cfg.Store.ScheduleWakeTimer(fence, agent.ID, "wake", "reschedule:"+agent.ID, "{}", now.Add(o.cfg.RescheduleBaseDelay), now); err != nil {
+			o.checkLeaseLost(err)
+		}
+		return
+	}
 	o.mu.Lock()
 	o.rescheduleAttempts[agent.ID]++
 	attempt := o.rescheduleAttempts[agent.ID]
