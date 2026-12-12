@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -16,9 +17,11 @@ import (
 	"time"
 
 	"github.com/tchoi2/tawl/internal/agentproc"
+	"github.com/tchoi2/tawl/internal/executor"
 	"github.com/tchoi2/tawl/internal/provider"
 	"github.com/tchoi2/tawl/internal/sandbox"
 	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/tawl/pkg/sandboxdriver"
 )
 
 // SubagentRunner executes an isolated child subagent loop inside the same session.db.
@@ -91,6 +94,7 @@ type Registry struct {
 	StrictMCP         bool
 	AllowedMCPServers []string
 	Sandbox           sandbox.Provider
+	Executor          executor.WorkspaceExecutor // Optional Contract C2 remote executor; when non-nil, OS tools execute strictly through Executor.
 	PermissionPrompt  func(ctx context.Context, toolName string, args json.RawMessage) (allow bool, reason string, err error)
 
 	mu              sync.Mutex
@@ -358,6 +362,113 @@ func (r *Registry) checkPathPolicy(rawPath, absPath string, isWrite bool) error 
 		}
 	}
 	return nil
+}
+
+// normalizeRemoteRelPath strictly validates and normalizes a workspace-relative path
+// BEFORE any remote WorkspaceExecutor call (Layer 1 containment ahead of driver-side
+// -32005 checks). It rejects NUL bytes, backslashes, home expansion (~), absolute paths
+// (/... or Windows drive prefixes), and any ".." traversal segment.
+func normalizeRemoteRelPath(raw string, allowRootDot bool) (string, error) {
+	if raw == "" {
+		return "", fmt.Errorf("%w: empty path", executor.ErrPathViolation)
+	}
+	if strings.ContainsRune(raw, 0) {
+		return "", fmt.Errorf("%w: path contains NUL byte", executor.ErrPathViolation)
+	}
+	if strings.ContainsRune(raw, '\\') {
+		return "", fmt.Errorf("%w: path %q must not contain backslashes", executor.ErrPathViolation, raw)
+	}
+	if strings.HasPrefix(raw, "~") {
+		return "", fmt.Errorf("%w: home expansion path %q is not allowed in remote workspace", executor.ErrPathViolation, raw)
+	}
+	if strings.HasPrefix(raw, "/") {
+		return "", fmt.Errorf("%w: absolute path %q is not allowed in remote workspace", executor.ErrPathViolation, raw)
+	}
+	if len(raw) >= 2 && ((raw[0] >= 'a' && raw[0] <= 'z') || (raw[0] >= 'A' && raw[0] <= 'Z')) && raw[1] == ':' {
+		return "", fmt.Errorf("%w: drive-prefixed path %q is not allowed in remote workspace", executor.ErrPathViolation, raw)
+	}
+	for _, seg := range strings.Split(raw, "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("%w: path traversal %q is not allowed in remote workspace", executor.ErrPathViolation, raw)
+		}
+	}
+	cleaned := path.Clean(raw)
+	if cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
+		return "", fmt.Errorf("%w: path %q escapes remote workspace", executor.ErrPathViolation, raw)
+	}
+	if cleaned == "." {
+		if !allowRootDot {
+			return "", fmt.Errorf("%w: path %q must refer to a file within the remote workspace", executor.ErrPathViolation, raw)
+		}
+		return "", nil
+	}
+	return cleaned, nil
+}
+
+func (r *Registry) checkRemotePathPolicy(rawPath, relPath string, isWrite bool) error {
+	if len(r.DeniedPaths) == 0 && (!isWrite || len(r.ROPaths) == 0) {
+		return nil
+	}
+	target := relPath
+	if target == "" {
+		target = "."
+	}
+	if len(r.DeniedPaths) > 0 && MatchWorkspacePath(target, r.DeniedPaths) {
+		return fmt.Errorf("path %q is denied by workspace_policy", rawPath)
+	}
+	if isWrite && len(r.ROPaths) > 0 && MatchWorkspacePath(target, r.ROPaths) {
+		return fmt.Errorf("path %q is read-only by workspace_policy", rawPath)
+	}
+	return nil
+}
+
+func formatReadOutput(displayPath string, data []byte, startLine, endLine, outputCapBytes int) ExecOutput {
+	lines := strings.Split(string(data), "\n")
+	total := len(lines)
+	start := startLine
+	if start < 1 {
+		start = 1
+	}
+	if start > total {
+		return ExecOutput{OutputText: fmt.Sprintf("File %s has %d lines (requested start_line=%d).", displayPath, total, start)}
+	}
+	end := endLine
+	if end < start || end > total {
+		end = total
+	}
+	if end-start+1 > 2000 {
+		end = start + 1999
+	}
+
+	readLimit := MaxOutputBytes
+	if outputCapBytes > 0 && outputCapBytes < readLimit {
+		readLimit = outputCapBytes
+	}
+	var sb strings.Builder
+	sb.WriteString(fmt.Sprintf("File: %s (lines %d-%d of %d)\n", displayPath, start, end, total))
+	for i := start; i <= end; i++ {
+		sb.WriteString(fmt.Sprintf("%5d | %s\n", i, lines[i-1]))
+		if sb.Len() > readLimit {
+			sb.WriteString(fmt.Sprintf("... [capped at %dB on line %d of %d; pass start_line=%d to read further] ...\n", readLimit, i, total, i+1))
+			return ExecOutput{OutputText: sb.String(), IsTruncated: true}
+		}
+	}
+	return ExecOutput{OutputText: sb.String()}
+}
+
+func imageMimeFromExt(ext string) (string, error) {
+	switch strings.ToLower(ext) {
+	case ".png":
+		return "image/png", nil
+	case ".jpg", ".jpeg":
+		return "image/jpeg", nil
+	case ".webp":
+		return "image/webp", nil
+	case ".gif":
+		return "image/gif", nil
+	default:
+		return "", fmt.Errorf("unsupported image extension %q (use png/jpg/webp/gif)", strings.ToLower(ext))
+	}
 }
 
 // providerKeyFingerprinter is optionally implemented by SessionController so Registry freezes
@@ -632,6 +743,21 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 		if err := json.Unmarshal(rawArgs, &args); err != nil || args.Path == "" {
 			return ExecOutput{}, errors.New("read requires a non-empty 'path'")
 		}
+		if r.Executor != nil {
+			rel, err := normalizeRemoteRelPath(args.Path, false)
+			if err != nil {
+				return ExecOutput{}, err
+			}
+			if err := r.checkRemotePathPolicy(args.Path, rel, false); err != nil {
+				return ExecOutput{}, err
+			}
+			resp, err := r.Executor.Read(ctx, executor.ReadReq{Path: rel})
+			if err != nil {
+				return ExecOutput{}, err
+			}
+			r.recordReadHash(rel, resp.Data)
+			return formatReadOutput(rel, resp.Data, args.StartLine, args.EndLine, r.OutputCapBytes), nil
+		}
 		abs := r.resolvePath(args.Path)
 		if err := r.checkPathPolicy(args.Path, abs, false); err != nil {
 			return ExecOutput{}, err
@@ -641,38 +767,7 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 			return ExecOutput{}, err
 		}
 		r.recordReadHash(abs, data)
-
-		lines := strings.Split(string(data), "\n")
-		total := len(lines)
-		start := args.StartLine
-		if start < 1 {
-			start = 1
-		}
-		if start > total {
-			return ExecOutput{OutputText: fmt.Sprintf("File %s has %d lines (requested start_line=%d).", abs, total, start)}, nil
-		}
-		end := args.EndLine
-		if end < start || end > total {
-			end = total
-		}
-		if end-start+1 > 2000 {
-			end = start + 1999
-		}
-
-		readLimit := MaxOutputBytes
-		if r.OutputCapBytes > 0 && r.OutputCapBytes < readLimit {
-			readLimit = r.OutputCapBytes
-		}
-		var sb strings.Builder
-		sb.WriteString(fmt.Sprintf("File: %s (lines %d-%d of %d)\n", abs, start, end, total))
-		for i := start; i <= end; i++ {
-			sb.WriteString(fmt.Sprintf("%5d | %s\n", i, lines[i-1]))
-			if sb.Len() > readLimit {
-				sb.WriteString(fmt.Sprintf("... [capped at %dB on line %d of %d; pass start_line=%d to read further] ...\n", readLimit, i, total, i+1))
-				return ExecOutput{OutputText: sb.String(), IsTruncated: true}, nil
-			}
-		}
-		return ExecOutput{OutputText: sb.String()}, nil
+		return formatReadOutput(abs, data, args.StartLine, args.EndLine, r.OutputCapBytes), nil
 
 	case "write":
 		if r.ReadOnly {
@@ -684,6 +779,45 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 		}
 		if err := json.Unmarshal(rawArgs, &args); err != nil || args.Path == "" {
 			return ExecOutput{}, errors.New("write requires 'path' and 'content'")
+		}
+		if r.Executor != nil {
+			rel, err := normalizeRemoteRelPath(args.Path, false)
+			if err != nil {
+				return ExecOutput{}, err
+			}
+			if err := r.checkRemotePathPolicy(args.Path, rel, true); err != nil {
+				return ExecOutput{}, err
+			}
+			if r.PermissionPrompt != nil {
+				allow, reason, err := r.PermissionPrompt(ctx, "write", rawArgs)
+				if err != nil {
+					return ExecOutput{}, err
+				}
+				if !allow {
+					if reason == "" {
+						reason = "rejected by approval policy"
+					}
+					return ExecOutput{}, fmt.Errorf("permission denied for write: %s", reason)
+				}
+			}
+			existing, rerr := r.Executor.Read(ctx, executor.ReadReq{Path: rel})
+			if rerr == nil {
+				if verr := r.verifyReadHash(rel, existing.Data); verr != nil {
+					return ExecOutput{}, verr
+				}
+			} else if !errors.Is(rerr, sandboxdriver.ErrNotFound) && !errors.Is(rerr, os.ErrNotExist) {
+				return ExecOutput{}, rerr
+			}
+			if _, err := r.Executor.Write(ctx, executor.WriteReq{
+				Path:       rel,
+				Data:       []byte(args.Content),
+				Mode:       0o644,
+				CreateDirs: true,
+			}); err != nil {
+				return ExecOutput{}, err
+			}
+			r.recordReadHash(rel, []byte(args.Content))
+			return ExecOutput{OutputText: fmt.Sprintf("Wrote %d bytes to %s", len(args.Content), rel)}, nil
 		}
 		abs := r.resolvePath(args.Path)
 		if err := r.checkPathPolicy(args.Path, abs, true); err != nil {
@@ -727,6 +861,51 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 		}
 		if err := json.Unmarshal(rawArgs, &args); err != nil || args.Path == "" {
 			return ExecOutput{}, errors.New("edit requires 'path', 'old_text', and 'new_text'")
+		}
+		if r.Executor != nil {
+			rel, err := normalizeRemoteRelPath(args.Path, false)
+			if err != nil {
+				return ExecOutput{}, err
+			}
+			if err := r.checkRemotePathPolicy(args.Path, rel, true); err != nil {
+				return ExecOutput{}, err
+			}
+			if r.PermissionPrompt != nil {
+				allow, reason, err := r.PermissionPrompt(ctx, "edit", rawArgs)
+				if err != nil {
+					return ExecOutput{}, err
+				}
+				if !allow {
+					if reason == "" {
+						reason = "rejected by approval policy"
+					}
+					return ExecOutput{}, fmt.Errorf("permission denied for edit: %s", reason)
+				}
+			}
+			origResp, err := r.Executor.Read(ctx, executor.ReadReq{Path: rel})
+			if err != nil {
+				return ExecOutput{}, err
+			}
+			if verr := r.verifyReadHash(rel, origResp.Data); verr != nil {
+				return ExecOutput{}, verr
+			}
+			updated, count, err := applyEdit(string(origResp.Data), args.OldText, args.NewText, args.ReplaceAll)
+			if err != nil {
+				return ExecOutput{}, err
+			}
+			perm := origResp.Mode
+			if perm == 0 {
+				perm = 0o644
+			}
+			if _, err := r.Executor.Write(ctx, executor.WriteReq{
+				Path: rel,
+				Data: []byte(updated),
+				Mode: perm,
+			}); err != nil {
+				return ExecOutput{}, err
+			}
+			r.recordReadHash(rel, []byte(updated))
+			return ExecOutput{OutputText: fmt.Sprintf("Edited %s (%d replacement(s))", rel, count)}, nil
 		}
 		abs := r.resolvePath(args.Path)
 		if err := r.checkPathPolicy(args.Path, abs, true); err != nil {
@@ -786,6 +965,32 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 		if timeout > 600 {
 			timeout = 600
 		}
+		if r.Executor != nil {
+			relCwd := ""
+			if args.Cwd != "" {
+				normCwd, err := normalizeRemoteRelPath(args.Cwd, true)
+				if err != nil {
+					return ExecOutput{}, err
+				}
+				if err := r.checkRemotePathPolicy(args.Cwd, normCwd, false); err != nil {
+					return ExecOutput{}, err
+				}
+				relCwd = normCwd
+			}
+			if r.PermissionPrompt != nil {
+				allow, reason, err := r.PermissionPrompt(ctx, "bash", rawArgs)
+				if err != nil {
+					return ExecOutput{}, err
+				}
+				if !allow {
+					if reason == "" {
+						reason = "rejected by approval policy"
+					}
+					return ExecOutput{}, fmt.Errorf("permission denied for bash: %s", reason)
+				}
+			}
+			return r.runBashRemote(ctx, callID, args.Command, relCwd, time.Duration(timeout)*time.Second)
+		}
 		workDir := r.Cwd
 		if args.Cwd != "" {
 			workDir = r.resolvePath(args.Cwd)
@@ -830,6 +1035,47 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 		if err := json.Unmarshal(rawArgs, &args); err != nil || args.Path == "" {
 			return ExecOutput{}, errors.New("view_image requires 'path'")
 		}
+		if r.Executor != nil {
+			rel, err := normalizeRemoteRelPath(args.Path, false)
+			if err != nil {
+				return ExecOutput{}, err
+			}
+			if err := r.checkRemotePathPolicy(args.Path, rel, false); err != nil {
+				return ExecOutput{}, err
+			}
+			mime, err := imageMimeFromExt(path.Ext(rel))
+			if err != nil {
+				return ExecOutput{}, err
+			}
+			const maxImgBytes = 10 * 1024 * 1024
+			resp, err := r.Executor.Read(ctx, executor.ReadReq{
+				Path:  rel,
+				Limit: maxImgBytes + 1,
+			})
+			if err != nil {
+				return ExecOutput{}, err
+			}
+			if resp.Truncated || resp.Size > maxImgBytes || len(resp.Data) > maxImgBytes {
+				sz := resp.Size
+				if int64(len(resp.Data)) > sz {
+					sz = int64(len(resp.Data))
+				}
+				return ExecOutput{}, fmt.Errorf("image %s exceeds 10MB cap (%d bytes)", rel, sz)
+			}
+			if r.Store == nil {
+				return ExecOutput{}, errors.New("session store unavailable for blob storage")
+			}
+			sha, err := r.Store.PutBlob(mime, resp.Data)
+			if err != nil {
+				return ExecOutput{}, err
+			}
+			return ExecOutput{
+				OutputText: fmt.Sprintf("Loaded image %s (%s, %d bytes)", rel, mime, len(resp.Data)),
+				ExtraParts: []store.MessagePart{{
+					BlobRef: &store.InlineBlobRef{MimeType: mime, SHA256: sha},
+				}},
+			}, nil
+		}
 		abs := r.resolvePath(args.Path)
 		if err := r.checkPathPolicy(args.Path, abs, false); err != nil {
 			return ExecOutput{}, err
@@ -841,19 +1087,9 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 		if info.Size() > 10*1024*1024 {
 			return ExecOutput{}, fmt.Errorf("image %s exceeds 10MB cap (%d bytes)", abs, info.Size())
 		}
-		ext := strings.ToLower(filepath.Ext(abs))
-		mime := ""
-		switch ext {
-		case ".png":
-			mime = "image/png"
-		case ".jpg", ".jpeg":
-			mime = "image/jpeg"
-		case ".webp":
-			mime = "image/webp"
-		case ".gif":
-			mime = "image/gif"
-		default:
-			return ExecOutput{}, fmt.Errorf("unsupported image extension %q (use png/jpg/webp/gif)", ext)
+		mime, err := imageMimeFromExt(filepath.Ext(abs))
+		if err != nil {
+			return ExecOutput{}, err
 		}
 		data, err := os.ReadFile(abs)
 		if err != nil {
@@ -1107,6 +1343,101 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 	default:
 		return ExecOutput{}, fmt.Errorf("unknown tool %q", name)
 	}
+}
+
+// runBashRemote executes bash strictly through r.Executor (Contract C2) without ever
+// invoking host exec.Command or runBashJailed, preserving local timeout, output bounds,
+// host spill-file handling, and environment scrubbing parity.
+func (r *Registry) runBashRemote(ctx context.Context, callID, command, relCwd string, timeout time.Duration) (ExecOutput, error) {
+	execCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	rawEnv := map[string]string{
+		"LANG":                    "C.UTF-8",
+		agentproc.EnvAgentProcess: "1",
+	}
+	if r.SessionID != "" {
+		rawEnv["TAWL_SESSION_ID"] = r.SessionID
+		rawEnv["AWL_SESSION_ID"] = r.SessionID
+		rawEnv[agentproc.EnvAgentID] = r.SessionID
+	}
+	// Never inherit host os.Environ() into remote sandboxes; sanitize strictly via
+	// sandboxdriver.SanitizeSandboxEnv so no credential keys or secret value patterns leak.
+	cleanEnv, _ := sandboxdriver.SanitizeSandboxEnv(rawEnv)
+
+	capBytes := r.OutputCapBytes
+	if capBytes <= 0 {
+		capBytes = MaxOutputBytes
+	}
+	safeSpillID := ""
+	if IsValidSpillID(callID) {
+		safeSpillID = callID
+	}
+
+	resp, err := r.Executor.Exec(execCtx, executor.ExecReq{
+		Argv:           []string{"bash", "-c", command},
+		Cwd:            relCwd,
+		Env:            cleanEnv,
+		Timeout:        timeout,
+		MaxOutputBytes: capBytes,
+		SpillID:        safeSpillID,
+	})
+
+	timedOut := false
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || (execCtx.Err() != nil && errors.Is(execCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil) {
+			timedOut = true
+		} else {
+			var rpcErr *sandboxdriver.RPCError
+			if errors.As(err, &rpcErr) && strings.Contains(strings.ToLower(rpcErr.Message), "deadline exceeded") && ctx.Err() == nil {
+				timedOut = true
+			}
+		}
+		if !timedOut {
+			return ExecOutput{}, err
+		}
+	}
+
+	combined := resp.Stdout
+	if resp.Stderr != "" {
+		if combined != "" && !strings.HasSuffix(combined, "\n") {
+			combined += "\n"
+		}
+		combined += resp.Stderr
+	}
+	if r.OnBashChunk != nil && combined != "" {
+		r.OnBashChunk(callID, combined)
+	}
+
+	header := ""
+	if timedOut {
+		timeoutSec := int(timeout.Seconds())
+		if timeoutSec < 1 {
+			timeoutSec = 1
+		}
+		header = fmt.Sprintf("[TIMEOUT after %ds — process group terminated]\n", timeoutSec)
+	} else if resp.ExitCode != 0 {
+		header = fmt.Sprintf("[exit code: %d]\n", resp.ExitCode)
+	}
+
+	fullOut := header + combined
+	// If the executor already spilled the full raw output to resp.SpillPath, keep that
+	// spill file intact rather than overwriting it with already-bounded output.
+	spillArg := safeSpillID
+	if resp.SpillPath != "" {
+		spillArg = ""
+	}
+	b := BoundOutputWithLimit(fullOut, spillArg, r.OutputCapBytes)
+	spillPath := b.SpillPath
+	if resp.SpillPath != "" {
+		spillPath = resp.SpillPath
+	}
+	return ExecOutput{
+		OutputText:  b.Text,
+		SpillPath:   spillPath,
+		IsTruncated: resp.Truncated || b.IsTruncated,
+		IsError:     resp.ExitCode != 0 || timedOut,
+	}, nil
 }
 
 // runBashBounded runs bash in its own process group with an explicit OS pipe + 200ms post-leader-exit drain,

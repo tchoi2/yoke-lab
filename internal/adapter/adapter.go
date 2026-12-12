@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+
+	"github.com/tchoi2/tawl/internal/executor"
 )
 
 var (
@@ -71,17 +73,19 @@ const (
 
 // StartOrWakeReq configures spawning or waking a harness worker process.
 type StartOrWakeReq struct {
-	AgentID         string        `json:"agent_id"`
-	SessionID       string        `json:"session_id"`
-	NativeSessionID string        `json:"native_session_id,omitempty"`
-	SessionKey      string        `json:"session_key,omitempty"`
-	Title           string        `json:"title,omitempty"`
-	WorkDir         string        `json:"work_dir"`
-	WakeMode        WakeMode      `json:"wake_mode,omitempty"`
-	Policy          PolicyProfile `json:"policy"`
-	BlockedEnv      []string      `json:"blocked_env,omitempty"`
-	HolderID        string        `json:"holder_id,omitempty"`
-	Role            string        `json:"role,omitempty"`
+	AgentID         string                     `json:"agent_id"`
+	SessionID       string                     `json:"session_id"`
+	NativeSessionID string                     `json:"native_session_id,omitempty"`
+	SessionKey      string                     `json:"session_key,omitempty"`
+	Title           string                     `json:"title,omitempty"`
+	WorkDir         string                     `json:"work_dir"`
+	WakeMode        WakeMode                   `json:"wake_mode,omitempty"`
+	Policy          PolicyProfile              `json:"policy"`
+	BlockedEnv      []string                   `json:"blocked_env,omitempty"`
+	HolderID        string                     `json:"holder_id,omitempty"`
+	Role            string                     `json:"role,omitempty"`
+	Executor        executor.WorkspaceExecutor `json:"-"`
+	MemoryDir       string                     `json:"-"`
 }
 
 // StartOrWakeResp describes the live worker acquired by StartOrWake.

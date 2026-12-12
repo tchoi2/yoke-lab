@@ -7,17 +7,17 @@ import (
 	"context"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/tools"
+	"github.com/tchoi2/tawl/internal/boundedout"
 	"github.com/tchoi2/tawl/pkg/sandboxdriver"
 )
 
 const (
 	// DefaultOutputCapBytes is the default Contract C2 shell output byte cap (32 KiB,
 	// retaining 25% head and 75% tail on overflow).
-	DefaultOutputCapBytes = tools.MaxOutputBytes
+	DefaultOutputCapBytes = boundedout.MaxOutputBytes
 
 	// DefaultOutputCapLines is the default Contract C2 shell output line cap (2,048 lines).
-	DefaultOutputCapLines = tools.MaxOutputLines
+	DefaultOutputCapLines = boundedout.MaxOutputLines
 )
 
 var (

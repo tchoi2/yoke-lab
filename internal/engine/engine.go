@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/tchoi2/tawl/internal/compact"
 	"github.com/tchoi2/tawl/internal/config"
+	"github.com/tchoi2/tawl/internal/executor"
 	"github.com/tchoi2/tawl/internal/prompt"
 	"github.com/tchoi2/tawl/internal/provider"
 	"github.com/tchoi2/tawl/internal/store"
@@ -88,6 +89,8 @@ type Engine struct {
 	Store             *store.SessionStore
 	Provider          provider.Provider
 	SessionController tools.SessionController
+	Executor          executor.WorkspaceExecutor
+	MemoryDir         string // Host Zone 1 directory for MEMORY.md and global instructions
 	Hooks             SemaphoreHooks
 	OnEvent           func(Event)
 
@@ -98,6 +101,39 @@ type Engine struct {
 	toolReg       *tools.Registry
 	activeAgents  atomic.Int32
 	agentRoles    sync.Map
+}
+
+// Option configures optional Engine capabilities such as remote workspace execution
+// and Zone 1 host memory isolation.
+type Option func(*Engine)
+
+// WithExecutor binds a Contract C2 WorkspaceExecutor to the engine and its tool
+// registries (including subagents), enforcing remote Zone 1 / Zone 2 prompt trust split.
+func WithExecutor(exec executor.WorkspaceExecutor) Option {
+	return func(e *Engine) {
+		e.Executor = exec
+	}
+}
+
+// WithMemoryDir sets the host Zone 1 directory for MEMORY.md and user-global
+// instructions. In remote mode (Executor != nil), memory is read strictly from
+// MemoryDir and never from the remote workspace.
+func WithMemoryDir(dir string) Option {
+	return func(e *Engine) {
+		e.MemoryDir = strings.TrimSpace(dir)
+	}
+}
+
+func (e *Engine) promptOptions(memoryFile string, subagent bool) prompt.AssembleOptions {
+	return prompt.AssembleOptions{
+		Cwd:        e.Cwd,
+		Kind:       e.Kind,
+		MemoryFile: memoryFile,
+		Trimmed:    e.trimmed,
+		Subagent:   subagent,
+		Executor:   e.Executor,
+		MemoryDir:  e.MemoryDir,
+	}
 }
 
 // ToolRegistry returns the engine's root tool registry so callers (such as native.Adapter)
@@ -124,18 +160,12 @@ func (e *Engine) SetTrimmed(trimmed bool) {
 	defer e.mu.Unlock()
 	e.trimmed = trimmed
 	sc := e.activeSessionConfig()
-	if trimmed {
-		asm := prompt.AssembleTrimmed(e.Cwd, e.Kind, sc.MemoryFile)
-		e.cachedPrefix = asm.SystemPrompt
-		e.lastMemSHA256 = asm.MemorySHA256
-	} else {
-		asm := prompt.Assemble(e.Cwd, e.Kind, sc.MemoryFile)
-		e.cachedPrefix = asm.SystemPrompt
-		e.lastMemSHA256 = asm.MemorySHA256
-	}
+	asm := prompt.AssembleWithOptions(context.Background(), e.promptOptions(sc.MemoryFile, false))
+	e.cachedPrefix = asm.SystemPrompt
+	e.lastMemSHA256 = asm.MemorySHA256
 }
 
-func New(sessionID, cwd string, kind store.SessionKind, cfg config.Config, st *store.SessionStore, prov provider.Provider, sc tools.SessionController) *Engine {
+func New(sessionID, cwd string, kind store.SessionKind, cfg config.Config, st *store.SessionStore, prov provider.Provider, sc tools.SessionController, opts ...Option) *Engine {
 	e := &Engine{
 		SessionID:         sessionID,
 		Cwd:               cwd,
@@ -145,16 +175,22 @@ func New(sessionID, cwd string, kind store.SessionKind, cfg config.Config, st *s
 		Provider:          prov,
 		SessionController: sc,
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(e)
+		}
+	}
 	memFile := cfg.MemoryFile
 	if scfg, err := st.GetSessionConfig(); err == nil && scfg.MemoryFile != "" {
 		memFile = scfg.MemoryFile
 	}
-	asm := prompt.Assemble(cwd, kind, memFile)
+	asm := prompt.AssembleWithOptions(context.Background(), e.promptOptions(memFile, false))
 	e.cachedPrefix = asm.SystemPrompt
 	e.lastMemSHA256 = asm.MemorySHA256
 
 	reg := tools.NewRegistry(sessionID, cwd, st)
 	reg.ReadOnly = (kind == store.KindHeartbeat)
+	reg.Executor = e.Executor
 	reg.Subagents = depthSubagentAdapter{eng: e, parentID: "root", depth: 0}
 	reg.Sessions = sc
 	reg.OnBashChunk = func(callID, chunk string) {
@@ -278,11 +314,12 @@ func (e *Engine) RunRootTurn(ctx context.Context, params TurnParams) (TurnOutcom
 	e.mu.Lock()
 	sysPrompt := e.cachedPrefix
 	prevMemHash := e.lastMemSHA256
+	memOpts := e.promptOptions(sc.MemoryFile, false)
 	e.mu.Unlock()
 
 	memDelta := ""
 	if sc.ReloadPrompt && sc.MemoryFile != "" {
-		delta, newHash := prompt.MemoryTailDelta(e.Cwd, sc.MemoryFile, prevMemHash)
+		delta, newHash := prompt.MemoryTailDeltaForOptions(memOpts, prevMemHash)
 		if delta != "" {
 			memDelta = delta
 			e.mu.Lock()
@@ -798,6 +835,7 @@ func (e *Engine) RunSubagentAtDepth(ctx context.Context, parentAgentID string, d
 		subReg.StrictMCP = e.toolReg.StrictMCP
 		subReg.AllowedMCPServers = append([]string(nil), e.toolReg.AllowedMCPServers...)
 		subReg.Sandbox = e.toolReg.Sandbox
+		subReg.Executor = e.toolReg.Executor
 	}
 	subReg.OnBashChunk = func(callID, chunk string) {
 		e.emit(Event{Type: EventToolChunk, AgentID: subID, AgentRole: role, CallID: callID, ToolName: "bash", Text: chunk})
@@ -812,7 +850,10 @@ func (e *Engine) RunSubagentAtDepth(ctx context.Context, parentAgentID string, d
 		}
 	}
 
-	asm := prompt.AssembleSubagent(e.Cwd)
+	e.mu.Lock()
+	subPromptOpts := e.promptOptions("", true)
+	e.mu.Unlock()
+	asm := prompt.AssembleWithOptions(ctx, subPromptOpts)
 	obsGuard := ""
 	if readOnly {
 		obsGuard = " Observer guardrail (read_only=true): use bash strictly for non-destructive inspection (rg, find, git status/log/diff, date); never modify files, git state, or processes."
@@ -896,10 +937,15 @@ func (e *Engine) CompactNow(ctx context.Context, runID, mode string, tokBefore i
 	memFlushed := false
 	var flushInTok, flushCachedTok, flushOutTok int
 	var flushCostUSD float64
-	if mode != "native" && sc.MemoryFile != "" {
+	if mode != "native" && sc.MemoryFile != "" && (e.Executor == nil || strings.TrimSpace(e.MemoryDir) != "") {
 		flushID := "flush_" + strings.ReplaceAll(uuid.NewString()[:8], "-", "")
 		_ = e.Store.EnsureAgentAtDepth(flushID, "root", 1, "compactor_flush", "memory flush")
-		flushReg := tools.NewRegistry(e.SessionID, e.Cwd, e.Store)
+		flushCwd := e.Cwd
+		if e.Executor != nil {
+			// Zone 1 memory flush always targets host MemoryDir, never the remote sandbox.
+			flushCwd = e.MemoryDir
+		}
+		flushReg := tools.NewRegistry(e.SessionID, flushCwd, e.Store)
 		flushReg.FlushOnly = true
 		if e.toolReg != nil {
 			flushReg.DisallowedTools = append([]string(nil), e.toolReg.DisallowedTools...)
@@ -995,12 +1041,7 @@ func (e *Engine) CompactNow(ctx context.Context, runID, mode string, tokBefore i
 	}
 
 	e.mu.Lock()
-	var asm prompt.Assembled
-	if e.trimmed {
-		asm = prompt.AssembleTrimmed(e.Cwd, e.Kind, sc.MemoryFile)
-	} else {
-		asm = prompt.Assemble(e.Cwd, e.Kind, sc.MemoryFile)
-	}
+	asm := prompt.AssembleWithOptions(ctx, e.promptOptions(sc.MemoryFile, false))
 	e.cachedPrefix = asm.SystemPrompt
 	e.lastMemSHA256 = asm.MemorySHA256
 	e.mu.Unlock()

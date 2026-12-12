@@ -618,10 +618,14 @@ func (a *Adapter) StartOrWake(ctx context.Context, req adapter.StartOrWakeReq) (
 	_, _ = sessStore.RecoverInterruptedRuns()
 
 	workDir := strings.TrimSpace(req.WorkDir)
-	if workDir == "" {
-		workDir, _ = os.Getwd()
+	if req.Executor == nil {
+		if workDir == "" {
+			workDir, _ = os.Getwd()
+		}
+		workDir, _ = filepath.Abs(workDir)
+	} else if workDir == "" {
+		workDir = "."
 	}
-	workDir, _ = filepath.Abs(workDir)
 
 	scfg := store.DefaultSessionConfig(a.cfg.BaseConfig.Model)
 	scfg.Effort = a.cfg.BaseConfig.Effort
@@ -681,7 +685,14 @@ func (a *Adapter) StartOrWake(ctx context.Context, req adapter.StartOrWakeReq) (
 	engCfg.CompactTokens = scfg.CompactTokens
 	engCfg.ReloadPrompt = scfg.ReloadPrompt
 
-	eng := engine.New(nativeSID, workDir, store.KindStandard, engCfg, sessStore, a.cfg.Provider, nil)
+	var engOpts []engine.Option
+	if req.Executor != nil {
+		engOpts = append(engOpts, engine.WithExecutor(req.Executor))
+	}
+	if strings.TrimSpace(req.MemoryDir) != "" {
+		engOpts = append(engOpts, engine.WithMemoryDir(req.MemoryDir))
+	}
+	eng := engine.New(nativeSID, workDir, store.KindStandard, engCfg, sessStore, a.cfg.Provider, nil, engOpts...)
 	if parsedPol.trimmed {
 		eng.SetTrimmed(true)
 	}
@@ -716,7 +727,11 @@ func (a *Adapter) StartOrWake(ctx context.Context, req adapter.StartOrWakeReq) (
 		reg.OutputCapBytes = parsedPol.outputCapBytes
 		reg.StrictMCP = parsedPol.strictMCP
 		reg.AllowedMCPServers = append([]string(nil), parsedPol.allowedMCP...)
-		reg.Sandbox = a.cfg.Sandbox
+		if req.Executor != nil {
+			reg.Executor = req.Executor
+		} else {
+			reg.Sandbox = a.cfg.Sandbox
+		}
 
 		switch parsedPol.permissionMode {
 		case "plan":

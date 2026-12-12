@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/tools"
+	"github.com/tchoi2/tawl/internal/boundedout"
 	"github.com/tchoi2/tawl/pkg/sandboxdriver"
 )
 
@@ -191,7 +191,7 @@ func (r *RemoteExecutor) Exec(ctx context.Context, req ExecReq) (ExecResp, error
 	if len(req.Argv) == 0 || strings.TrimSpace(req.Argv[0]) == "" {
 		return ExecResp{}, errors.New("exec requires non-empty argv")
 	}
-	if req.SpillID != "" && !tools.IsValidSpillID(req.SpillID) {
+	if req.SpillID != "" && !boundedout.IsValidSpillID(req.SpillID) {
 		return ExecResp{}, fmt.Errorf("%w: invalid spill_id %q", ErrPathViolation, req.SpillID)
 	}
 
@@ -236,8 +236,8 @@ func (r *RemoteExecutor) Exec(ctx context.Context, req ExecReq) (ExecResp, error
 		return ExecResp{}, fmt.Errorf("decode exec.run stderr: %w", err)
 	}
 
-	boundedOut := tools.BoundOutputWithLimit(string(rawOut), req.SpillID, capBytes)
-	boundedErr := tools.BoundOutputWithLimit(string(rawErr), "", capBytes)
+	boundedOut := boundedout.BoundOutputWithLimit(string(rawOut), req.SpillID, capBytes)
+	boundedErr := boundedout.BoundOutputWithLimit(string(rawErr), "", capBytes)
 
 	return ExecResp{
 		ExitCode:  resp.ExitCode,

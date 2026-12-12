@@ -2,6 +2,7 @@ package prompt
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -10,7 +11,9 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
+	"github.com/tchoi2/tawl/internal/executor"
 	"github.com/tchoi2/tawl/internal/store"
 )
 
@@ -34,7 +37,219 @@ Operate directly using your built-in tools (read, write, edit, bash, view_image)
 - Keep bash commands focused; redirect huge outputs to files if needed.
 - If skills are listed below and one matches the task, read its SKILL.md first.`
 
-const MaxMemoryPromptBytes = 16 * 1024 // 16 KB prompt cap on MEMORY.md
+const (
+	MaxMemoryPromptBytes = 16 * 1024 // 16 KB prompt cap on MEMORY.md
+	MaxProjectRuleBytes  = 64 * 1024 // 64 KB cap on remote project AGENTS.md / CLAUDE.md
+)
+
+// AssembleOptions controls trust-split prompt assembly across local and remote workspaces.
+//
+// Security invariant (Zone 1 vs Zone 2 trust split):
+// When Executor != nil (remote sandbox mode):
+//   - Project context rules from the repository (AGENTS.md, CLAUDE.md) are read via
+//     Executor.Read at the workspace root (bounded; never walking host parent directories).
+//   - Agent memory (MEMORY.md / MemoryTailDelta) and user-global instructions remain
+//     strictly host-side in Zone 1 (MemoryDir) and are NEVER read from Executor or Cwd.
+//   - If MemoryDir == "" in remote mode, memory is treated as empty with zero fallback.
+type AssembleOptions struct {
+	Cwd        string
+	Kind       store.SessionKind
+	MemoryFile string
+	Trimmed    bool
+	Subagent   bool
+
+	Executor  executor.WorkspaceExecutor
+	MemoryDir string
+}
+
+// AssembleWithOptions builds the session system prompt respecting local vs remote
+// trust boundaries. When opts.Executor == nil, behavior matches Assemble / AssembleTrimmed /
+// AssembleSubagent identically.
+func AssembleWithOptions(ctx context.Context, opts AssembleOptions) Assembled {
+	if opts.Executor == nil {
+		if opts.Subagent {
+			return AssembleSubagent(opts.Cwd)
+		}
+		if opts.Trimmed {
+			return AssembleTrimmed(opts.Cwd, opts.Kind, opts.MemoryFile)
+		}
+		if strings.TrimSpace(opts.MemoryDir) == "" {
+			return Assemble(opts.Cwd, opts.Kind, opts.MemoryFile)
+		}
+		// Local mode with explicit Zone 1 MemoryDir override: assemble local project docs/skills
+		// without Cwd memory, then load memory strictly from opts.MemoryDir.
+		asm := Assemble(opts.Cwd, opts.Kind, "")
+		memSections, memContent, memSHA, memPath := loadHostMemory(opts.MemoryDir, opts.MemoryFile)
+		if len(memSections) > 0 {
+			asm.SystemPrompt = asm.SystemPrompt + "\n\n" + strings.Join(memSections, "\n\n")
+		}
+		asm.MemoryContent = memContent
+		asm.MemorySHA256 = memSHA
+		asm.MemoryFilePath = memPath
+		return asm
+	}
+
+	// Remote sandbox mode (opts.Executor != nil): enforce strict Zone 1 / Zone 2 trust split.
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	readCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	memDir := strings.TrimSpace(opts.MemoryDir)
+	var sections []string
+
+	// 1. Base prompt (Zone 1 only: never read SYSTEM.md from remote workspace or opts.Cwd).
+	if !opts.Trimmed && !opts.Subagent && memDir != "" {
+		if b, err := os.ReadFile(filepath.Join(memDir, "SYSTEM.md")); err == nil && strings.TrimSpace(string(b)) != "" {
+			sections = append(sections, strings.TrimSpace(string(b)))
+		}
+	}
+	if len(sections) == 0 {
+		base := defaultBasePrompt
+		if !opts.Subagent && opts.Kind == store.KindWorker {
+			base += "\n\n[WORKER SESSION CONCISENESS RULE]\nYour parent session receives at most 2,000 bytes of your final reply. Begin your final answer with `done: ...`, `partial: ...`, or `blocked: ...` and keep it concise (< 1,500 chars)."
+		}
+		sections = append(sections, base)
+	}
+
+	// 2. Host Zone 1 user-global instructions (optional, never from sandbox).
+	if !opts.Trimmed && memDir != "" {
+		globalPath := filepath.Join(memDir, "AGENTS.md")
+		if b, err := os.ReadFile(globalPath); err == nil && strings.TrimSpace(string(b)) != "" {
+			sections = append(sections, fmt.Sprintf("<context_rules path=%q>\n%s\n</context_rules>", globalPath, strings.TrimSpace(string(b))))
+		}
+	}
+
+	// 3. Project context rules from the remote repo via Executor.Read (bounded; no host upward walk).
+	for _, name := range []string{"AGENTS.md", "CLAUDE.md"} {
+		resp, err := opts.Executor.Read(readCtx, executor.ReadReq{
+			Path:  name,
+			Limit: MaxProjectRuleBytes,
+		})
+		if err != nil {
+			continue
+		}
+		body := strings.TrimSpace(string(resp.Data))
+		if body != "" {
+			sections = append(sections, fmt.Sprintf("<context_rules path=%q>\n%s\n</context_rules>", name, body))
+		}
+	}
+
+	// 4. Agent memory (MEMORY.md) strictly from host Zone 1 MemoryDir.
+	// NEVER read MEMORY.md from Executor or from opts.Cwd!
+	var out Assembled
+	if !opts.Subagent && !opts.Trimmed && strings.TrimSpace(opts.MemoryFile) != "" && memDir != "" {
+		memSections, memContent, memSHA, memPath := loadHostMemory(memDir, opts.MemoryFile)
+		sections = append(sections, memSections...)
+		out.MemoryContent = memContent
+		out.MemorySHA256 = memSHA
+		out.MemoryFilePath = memPath
+	}
+
+	out.SystemPrompt = strings.Join(sections, "\n\n")
+	return out
+}
+
+// resolveHostMemoryPath resolves a configured memory file path strictly against host
+// Zone 1 memoryDir, preventing relative ".." traversal out of memoryDir.
+func resolveHostMemoryPath(memoryDir, mf string) (string, bool) {
+	mf = strings.TrimSpace(mf)
+	if mf == "" || strings.ContainsRune(mf, 0) {
+		return "", false
+	}
+	if filepath.IsAbs(mf) {
+		return filepath.Clean(mf), true
+	}
+	base := filepath.Clean(memoryDir)
+	candidate := filepath.Clean(filepath.Join(base, mf))
+	rel, err := filepath.Rel(base, candidate)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	return candidate, true
+}
+
+func loadHostMemory(memoryDir, memoryFile string) (sections []string, content, shaHex, firstPath string) {
+	if strings.TrimSpace(memoryDir) == "" || strings.TrimSpace(memoryFile) == "" {
+		return nil, "", "", ""
+	}
+	var combinedHashInput strings.Builder
+	for _, rawPart := range strings.Split(memoryFile, ",") {
+		mf := strings.TrimSpace(rawPart)
+		if mf == "" {
+			continue
+		}
+		memPath, ok := resolveHostMemoryPath(memoryDir, mf)
+		if !ok {
+			continue
+		}
+		if firstPath == "" {
+			firstPath = memPath
+		}
+		if mb, err := os.ReadFile(memPath); err == nil && len(mb) > 0 {
+			combinedHashInput.Write(mb)
+			capped := capMemoryPrompt(string(mb))
+			content = capped
+			sections = append(sections, fmt.Sprintf("<memory memory_file_path=%q>\n%s\n</memory>", mf, capped))
+		} else {
+			sections = append(sections, fmt.Sprintf("<memory memory_file_path=%q status=\"empty\" />", mf))
+		}
+	}
+	if combinedHashInput.Len() > 0 {
+		sum := sha256.Sum256([]byte(combinedHashInput.String()))
+		shaHex = hex.EncodeToString(sum[:])
+	}
+	return sections, content, shaHex, firstPath
+}
+
+// MemoryTailDeltaForOptions checks for host-side MEMORY.md changes while enforcing
+// the remote trust split: when opts.Executor != nil, memory is read strictly from
+// opts.MemoryDir (Zone 1) and NEVER from opts.Executor or opts.Cwd; when
+// opts.MemoryDir == "" in remote mode, it returns empty with zero fallback.
+func MemoryTailDeltaForOptions(opts AssembleOptions, lastSeenSHA256 string) (deltaBlock string, newSHA256 string) {
+	if strings.TrimSpace(opts.MemoryFile) == "" {
+		return "", lastSeenSHA256
+	}
+	if opts.Executor != nil {
+		memDir := strings.TrimSpace(opts.MemoryDir)
+		if memDir == "" {
+			return "", lastSeenSHA256
+		}
+		var combined bytes.Buffer
+		var blocks []string
+		for _, rawPart := range strings.Split(opts.MemoryFile, ",") {
+			mf := strings.TrimSpace(rawPart)
+			if mf == "" {
+				continue
+			}
+			memPath, ok := resolveHostMemoryPath(memDir, mf)
+			if !ok {
+				continue
+			}
+			mb, err := os.ReadFile(memPath)
+			if err != nil {
+				continue
+			}
+			combined.Write(mb)
+			blocks = append(blocks, fmt.Sprintf("<memory_reloaded memory_file_path=%q>\n%s\n</memory_reloaded>", mf, capMemoryPrompt(string(mb))))
+		}
+		if combined.Len() == 0 {
+			return "", lastSeenSHA256
+		}
+		sum := sha256.Sum256(combined.Bytes())
+		h := hex.EncodeToString(sum[:])
+		if h == lastSeenSHA256 {
+			return "", h
+		}
+		return strings.Join(blocks, "\n") + "\n\n", h
+	}
+	baseDir := opts.Cwd
+	if md := strings.TrimSpace(opts.MemoryDir); md != "" {
+		baseDir = md
+	}
+	return MemoryTailDelta(baseDir, opts.MemoryFile, lastSeenSHA256)
+}
 
 func capMemoryPrompt(s string) string {
 	s = strings.TrimSpace(s)

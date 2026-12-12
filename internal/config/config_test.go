@@ -3,7 +3,10 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestLoadAndNormalize(t *testing.T) {
@@ -232,5 +235,369 @@ func TestViewProfilesDirConfig(t *testing.T) {
 	}
 	if cfg3.ViewProfilesDir != envDir {
 		t.Fatalf("ViewProfilesDir=%q, want %q", cfg3.ViewProfilesDir, envDir)
+	}
+}
+
+func TestSandboxConfigTOMLAndDefaults(t *testing.T) {
+	def := Default()
+	if def.Sandbox.IdleTimeout != "15m" {
+		t.Fatalf("default Sandbox.IdleTimeout=%q, want 15m", def.Sandbox.IdleTimeout)
+	}
+	d, err := def.Sandbox.IdleTimeoutDuration()
+	if err != nil || d != 15*time.Minute {
+		t.Fatalf("default IdleTimeoutDuration=(%v, %v), want 15m", d, err)
+	}
+	if err := def.ValidateSandboxConfig(); err != nil {
+		t.Fatalf("default ValidateSandboxConfig failed: %v", err)
+	}
+
+	// Zero-value SandboxConfig also defaults to 15m.
+	var zero SandboxConfig
+	if zd, zerr := zero.IdleTimeoutDuration(); zerr != nil || zd != 15*time.Minute {
+		t.Fatalf("zero IdleTimeoutDuration=(%v, %v), want 15m", zd, zerr)
+	}
+
+	dir := t.TempDir()
+	p := filepath.Join(dir, "config.toml")
+	raw := `
+[sandbox]
+default_driver = "cloud-vm"
+idle_timeout = "20m"
+
+[[sandbox.drivers]]
+name = "cloud-vm"
+bin = "/usr/local/bin/example-sandbox-driver"
+args = ["--profile", "dev"]
+dir = "/var/tmp/driver"
+env = { REGION = "us-west-2", LOG_LEVEL = "info" }
+env_from = ["BACKEND_API_KEY", "CLOUD_PROJECT"]
+min_isolation = "I4"
+require_attestation_source = "control_plane"
+allow_delegated_egress_credentials = true
+egress_profile = "pkg-registry"
+keepalive_interval = "90s"
+keepalive_timeout = "15s"
+max_missed_keepalives = 3
+poll_interval = "5s"
+status_timeout = "4s"
+reject_secret_env = true
+
+[[sandbox.drivers]]
+name = "container-fallback"
+bin = "/usr/local/bin/other-driver"
+`
+	if err := os.WriteFile(p, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := Load(p)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if err := cfg.ValidateSandboxConfig(); err != nil {
+		t.Fatalf("ValidateSandboxConfig: %v", err)
+	}
+	if cfg.Sandbox.DefaultDriver != "cloud-vm" {
+		t.Fatalf("DefaultDriver=%q, want cloud-vm", cfg.Sandbox.DefaultDriver)
+	}
+	idleDur, err := cfg.Sandbox.IdleTimeoutDuration()
+	if err != nil || idleDur != 20*time.Minute {
+		t.Fatalf("IdleTimeoutDuration=(%v, %v), want 20m", idleDur, err)
+	}
+	if len(cfg.Sandbox.Drivers) != 2 {
+		t.Fatalf("expected 2 drivers, got %d", len(cfg.Sandbox.Drivers))
+	}
+
+	d0 := cfg.Sandbox.Drivers[0]
+	if d0.Name != "cloud-vm" || d0.Bin != "/usr/local/bin/example-sandbox-driver" ||
+		!reflect.DeepEqual(d0.Args, []string{"--profile", "dev"}) ||
+		d0.Dir != "/var/tmp/driver" ||
+		d0.Env["REGION"] != "us-west-2" ||
+		!reflect.DeepEqual(d0.EnvFrom, []string{"BACKEND_API_KEY", "CLOUD_PROJECT"}) ||
+		d0.EffectiveMinIsolation() != "I4" ||
+		d0.RequireAttestationSource != "control_plane" ||
+		!d0.AllowDelegatedEgressCredentials ||
+		d0.EgressProfile != "pkg-registry" ||
+		d0.KeepaliveInterval != "90s" ||
+		d0.KeepaliveTimeout != "15s" ||
+		d0.MaxMissedKeepalives != 3 ||
+		d0.PollInterval != "5s" ||
+		d0.StatusTimeout != "4s" ||
+		!d0.RejectSecretEnv {
+		t.Fatalf("unexpected driver[0]: %+v", d0)
+	}
+	d1 := cfg.Sandbox.Drivers[1]
+	if d1.EffectiveMinIsolation() != "I3" {
+		t.Fatalf("driver[1] EffectiveMinIsolation=%q, want I3", d1.EffectiveMinIsolation())
+	}
+
+	// Disabled idle_timeout variants parse cleanly to 0.
+	for _, off := range []string{"0", "0s", "off", "false", "disabled"} {
+		sc := SandboxConfig{IdleTimeout: off}
+		if got, err := sc.IdleTimeoutDuration(); err != nil || got != 0 {
+			t.Fatalf("IdleTimeout=%q => (%v, %v), want (0, nil)", off, got, err)
+		}
+	}
+}
+
+func TestValidateSandboxConfigRejectsInvalid(t *testing.T) {
+	baseDrv := SandboxDriverConfig{
+		Name: "drv1",
+		Bin:  "/usr/bin/true",
+	}
+
+	cases := []struct {
+		name    string
+		sb      SandboxConfig
+		wantErr string
+	}{
+		{
+			name:    "invalid_idle_timeout",
+			sb:      SandboxConfig{IdleTimeout: "not-a-dur"},
+			wantErr: "idle_timeout",
+		},
+		{
+			name:    "negative_idle_timeout",
+			sb:      SandboxConfig{IdleTimeout: "-5m"},
+			wantErr: "negative",
+		},
+		{
+			name:    "empty_driver_name",
+			sb:      SandboxConfig{Drivers: []SandboxDriverConfig{{Bin: "/bin/true"}}},
+			wantErr: "name is required",
+		},
+		{
+			name: "duplicate_driver_name",
+			sb: SandboxConfig{Drivers: []SandboxDriverConfig{
+				baseDrv,
+				{Name: "drv1", Bin: "/usr/bin/false"},
+			}},
+			wantErr: "duplicate driver name",
+		},
+		{
+			name:    "empty_bin",
+			sb:      SandboxConfig{Drivers: []SandboxDriverConfig{{Name: "drv1"}}},
+			wantErr: "bin is required",
+		},
+		{
+			name: "unknown_default_driver",
+			sb: SandboxConfig{
+				DefaultDriver: "missing",
+				Drivers:       []SandboxDriverConfig{baseDrv},
+			},
+			wantErr: "default_driver",
+		},
+		{
+			name: "min_isolation_below_i3",
+			sb: SandboxConfig{Drivers: []SandboxDriverConfig{
+				{Name: "drv1", Bin: "/bin/true", MinIsolation: "I2"},
+			}},
+			wantErr: "min_isolation",
+		},
+		{
+			name: "min_isolation_unknown",
+			sb: SandboxConfig{Drivers: []SandboxDriverConfig{
+				{Name: "drv1", Bin: "/bin/true", MinIsolation: "I9"},
+			}},
+			wantErr: "min_isolation",
+		},
+		{
+			name: "invalid_attestation_source",
+			sb: SandboxConfig{Drivers: []SandboxDriverConfig{
+				{Name: "drv1", Bin: "/bin/true", RequireAttestationSource: "self_claimed"},
+			}},
+			wantErr: "require_attestation_source",
+		},
+		{
+			name: "keepalive_interval_too_short",
+			sb: SandboxConfig{Drivers: []SandboxDriverConfig{
+				{Name: "drv1", Bin: "/bin/true", KeepaliveInterval: "10s"},
+			}},
+			wantErr: "keepalive_interval",
+		},
+		{
+			name: "keepalive_interval_bad_syntax",
+			sb: SandboxConfig{Drivers: []SandboxDriverConfig{
+				{Name: "drv1", Bin: "/bin/true", KeepaliveInterval: "soon"},
+			}},
+			wantErr: "keepalive_interval",
+		},
+		{
+			name: "keepalive_timeout_non_positive",
+			sb: SandboxConfig{Drivers: []SandboxDriverConfig{
+				{Name: "drv1", Bin: "/bin/true", KeepaliveTimeout: "0s"},
+			}},
+			wantErr: "keepalive_timeout",
+		},
+		{
+			name: "negative_max_missed_keepalives",
+			sb: SandboxConfig{Drivers: []SandboxDriverConfig{
+				{Name: "drv1", Bin: "/bin/true", MaxMissedKeepalives: -1},
+			}},
+			wantErr: "max_missed_keepalives",
+		},
+		{
+			name: "invalid_poll_interval",
+			sb: SandboxConfig{Drivers: []SandboxDriverConfig{
+				{Name: "drv1", Bin: "/bin/true", PollInterval: "bogus"},
+			}},
+			wantErr: "poll_interval",
+		},
+		{
+			name: "invalid_status_timeout",
+			sb: SandboxConfig{Drivers: []SandboxDriverConfig{
+				{Name: "drv1", Bin: "/bin/true", StatusTimeout: "-1s"},
+			}},
+			wantErr: "status_timeout",
+		},
+		{
+			name: "invalid_env_from_name",
+			sb: SandboxConfig{Drivers: []SandboxDriverConfig{
+				{Name: "drv1", Bin: "/bin/true", EnvFrom: []string{"GOOD_VAR", "BAD=VAR"}},
+			}},
+			wantErr: "env_from",
+		},
+		{
+			name: "invalid_env_from_leading_digit",
+			sb: SandboxConfig{Drivers: []SandboxDriverConfig{
+				{Name: "drv1", Bin: "/bin/true", EnvFrom: []string{"1INVALID"}},
+			}},
+			wantErr: "env_from",
+		},
+		{
+			name: "invalid_env_key",
+			sb: SandboxConfig{Drivers: []SandboxDriverConfig{
+				{Name: "drv1", Bin: "/bin/true", Env: map[string]string{"BAD KEY": "val"}},
+			}},
+			wantErr: "invalid env key",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Default()
+			cfg.Sandbox = tc.sb
+			err := cfg.ValidateSandboxConfig()
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error %q does not contain %q", err.Error(), tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidateDriverBinary(t *testing.T) {
+	dir := t.TempDir()
+
+	// Missing path
+	if err := ValidateDriverBinary(filepath.Join(dir, "does-not-exist")); err == nil {
+		t.Fatal("expected error for missing binary")
+	}
+
+	// Empty path
+	if err := ValidateDriverBinary("   "); err == nil {
+		t.Fatal("expected error for empty binary path")
+	}
+
+	// Directory
+	subDir := filepath.Join(dir, "a-dir")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateDriverBinary(subDir); err == nil || !strings.Contains(err.Error(), "directory") {
+		t.Fatalf("expected directory error, got %v", err)
+	}
+
+	// Non-executable regular file
+	nonExec := filepath.Join(dir, "not-exec")
+	if err := os.WriteFile(nonExec, []byte("#!/bin/sh\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateDriverBinary(nonExec); err == nil || !strings.Contains(err.Error(), "not executable") {
+		t.Fatalf("expected not-executable error, got %v", err)
+	}
+
+	// Executable regular file
+	execFile := filepath.Join(dir, "good-driver")
+	if err := os.WriteFile(execFile, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateDriverBinary(execFile); err != nil {
+		t.Fatalf("expected executable binary to pass, got %v", err)
+	}
+
+	// PATH lookup for bare executable name
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if err := ValidateDriverBinary("good-driver"); err != nil {
+		t.Fatalf("expected PATH lookup to succeed, got %v", err)
+	}
+	if err := ValidateDriverBinary("definitely-missing-driver-xyz"); err == nil {
+		t.Fatal("expected PATH lookup failure for missing binary")
+	}
+}
+
+func TestResolveDriverEnv(t *testing.T) {
+	hostEnv := map[string]string{
+		"BACKEND_TOKEN":   "tok-123",
+		"CLOUD_PROJECT":   "proj-a",
+		"UNRELATED_HOST":  "must-not-leak",
+		"TAWL_AUTH_TOKEN": "daemon-secret-must-strip",
+		"TAWL_SOCKET":     "/run/tawl/api.sock",
+		"OVERRIDE_ME":     "from-host",
+	}
+	lookup := func(k string) (string, bool) {
+		v, ok := hostEnv[k]
+		return v, ok
+	}
+
+	drv := SandboxDriverConfig{
+		Name: "cloud",
+		Bin:  "/bin/true",
+		Env: map[string]string{
+			"STATIC_KEY":      "static-val",
+			"OVERRIDE_ME":     "from-config",
+			"TAWL_AUTH_TOKEN": "still-must-strip",
+		},
+		EnvFrom: []string{
+			"BACKEND_TOKEN",
+			"CLOUD_PROJECT",
+			"MISSING_VAR",
+			"TAWL_AUTH_TOKEN",
+			"TAWL_SOCKET",
+			"OVERRIDE_ME",
+		},
+	}
+
+	got := ResolveDriverEnv(drv, lookup)
+	want := []string{
+		"BACKEND_TOKEN=tok-123",
+		"CLOUD_PROJECT=proj-a",
+		"OVERRIDE_ME=from-config",
+		"STATIC_KEY=static-val",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("ResolveDriverEnv got %v, want %v", got, want)
+	}
+
+	// Verify nil lookup falls back to process env + ~/.config/tawl/env cleanly.
+	cfgDir := t.TempDir()
+	t.Setenv("TAWL_CONFIG", filepath.Join(cfgDir, "config.toml"))
+	if err := os.WriteFile(filepath.Join(cfgDir, "env"), []byte("FROM_ENV_FILE=file-secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FROM_PROC_ENV", "proc-val")
+	t.Setenv("ARBITRARY_SECRET", "do-not-leak")
+
+	gotDefault := ResolveDriverEnv(SandboxDriverConfig{
+		EnvFrom: []string{"FROM_ENV_FILE", "FROM_PROC_ENV"},
+	}, nil)
+	wantDefault := []string{
+		"FROM_ENV_FILE=file-secret",
+		"FROM_PROC_ENV=proc-val",
+	}
+	if !reflect.DeepEqual(gotDefault, wantDefault) {
+		t.Fatalf("ResolveDriverEnv(nil lookup) got %v, want %v", gotDefault, wantDefault)
 	}
 }

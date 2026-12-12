@@ -5,12 +5,15 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/BurntSushi/toml"
+	"github.com/tchoi2/tawl/pkg/sandboxdriver"
 )
 
 type ProviderConfig struct {
@@ -76,6 +79,9 @@ type Config struct {
 	// Remote control plane
 	Server        string         `toml:"-"`
 	RemoteServers []RemoteServer `toml:"remote_servers"`
+
+	// Remote sandbox drivers (tawl.sandbox.driver/v1)
+	Sandbox SandboxConfig `toml:"sandbox"`
 
 	// Web Security
 	AuthToken    string   `toml:"auth_token"`
@@ -178,6 +184,9 @@ func Default() Config {
 		APICreateLimitHourly:  20,
 		APIMessageLimitHourly: 60,
 		DailyBudgetUSD:        0,
+		Sandbox: SandboxConfig{
+			IdleTimeout: "15m",
+		},
 	}
 }
 
@@ -454,6 +463,9 @@ func (c *Config) Normalize() {
 	if strings.TrimSpace(c.IngestSocketPath) == "" && strings.TrimSpace(c.SocketPath) != "" {
 		c.IngestSocketPath = filepath.Join(filepath.Dir(c.SocketPath), "ingest.sock")
 	}
+	if strings.TrimSpace(c.Sandbox.IdleTimeout) == "" {
+		c.Sandbox.IdleTimeout = "15m"
+	}
 }
 
 // ArchiveAfterDuration parses ArchiveAfter ("720h" -> 30d; "0" / "off" -> 0 disabled).
@@ -527,4 +539,276 @@ func (c Config) WorktreesDir() string {
 // DaemonDBPath returns <DataDir>/daemon.db.
 func (c Config) DaemonDBPath() string {
 	return filepath.Join(c.DataDir, "daemon.db")
+}
+
+// DefaultSandboxIdleTimeout is the default idle timeout before an idle remote sandbox
+// transitions to sleeping (after a verified Zone 1 snapshot).
+const DefaultSandboxIdleTimeout = 15 * time.Minute
+
+// SandboxConfig configures vendor-neutral out-of-process remote sandbox drivers
+// speaking tawl.sandbox.driver/v1.
+type SandboxConfig struct {
+	DefaultDriver string                `toml:"default_driver"`
+	IdleTimeout   string                `toml:"idle_timeout"`
+	Drivers       []SandboxDriverConfig `toml:"drivers"`
+}
+
+// SandboxDriverConfig defines a single [[sandbox.drivers]] entry mapping cleanly
+// to internal/sandbox/remote.Config.
+type SandboxDriverConfig struct {
+	Name                            string            `toml:"name"`
+	Bin                             string            `toml:"bin"`
+	Args                            []string          `toml:"args"`
+	Dir                             string            `toml:"dir"`
+	Env                             map[string]string `toml:"env"`
+	EnvFrom                         []string          `toml:"env_from"`
+	MinIsolation                    string            `toml:"min_isolation"`
+	RequireAttestationSource        string            `toml:"require_attestation_source"`
+	AllowDelegatedEgressCredentials bool              `toml:"allow_delegated_egress_credentials"`
+	EgressProfile                   string            `toml:"egress_profile"`
+	KeepaliveInterval               string            `toml:"keepalive_interval"`
+	KeepaliveTimeout                string            `toml:"keepalive_timeout"`
+	MaxMissedKeepalives             int               `toml:"max_missed_keepalives"`
+	PollInterval                    string            `toml:"poll_interval"`
+	StatusTimeout                   string            `toml:"status_timeout"`
+	RejectSecretEnv                 bool              `toml:"reject_secret_env"`
+}
+
+// EffectiveMinIsolation returns the driver's normalized minimum isolation level,
+// defaulting to "I3" when unset.
+func (d SandboxDriverConfig) EffectiveMinIsolation() string {
+	v := strings.ToUpper(strings.TrimSpace(d.MinIsolation))
+	if v == "" {
+		return "I3"
+	}
+	return v
+}
+
+// IdleTimeoutDuration parses SandboxConfig.IdleTimeout (default 15m when unset;
+// "0" / "off" / "false" / "disabled" returns 0). Invalid or negative durations fail closed.
+func (s SandboxConfig) IdleTimeoutDuration() (time.Duration, error) {
+	v := strings.TrimSpace(strings.ToLower(s.IdleTimeout))
+	if v == "" {
+		return DefaultSandboxIdleTimeout, nil
+	}
+	switch v {
+	case "0", "0s", "0m", "0h", "off", "false", "disabled":
+		return 0, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		return 0, fmt.Errorf("sandbox.idle_timeout %q: %w", s.IdleTimeout, err)
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("sandbox.idle_timeout %q must not be negative", s.IdleTimeout)
+	}
+	return d, nil
+}
+
+// ValidateSandboxConfig validates the [sandbox] configuration block statically
+// without spawning drivers or making network calls.
+func (c Config) ValidateSandboxConfig() error {
+	return c.Sandbox.Validate()
+}
+
+// Validate checks sandbox defaults and every [[sandbox.drivers]] entry statically.
+func (s SandboxConfig) Validate() error {
+	if _, err := s.IdleTimeoutDuration(); err != nil {
+		return err
+	}
+
+	seen := make(map[string]bool, len(s.Drivers))
+	for i, drv := range s.Drivers {
+		name := strings.TrimSpace(drv.Name)
+		if name == "" {
+			return fmt.Errorf("sandbox.drivers[%d]: name is required", i)
+		}
+		if strings.ContainsAny(name, " \t\r\n\x00") {
+			return fmt.Errorf("sandbox.drivers[%d] (%q): name must not contain whitespace or NUL bytes", i, drv.Name)
+		}
+		if seen[name] {
+			return fmt.Errorf("sandbox.drivers[%d]: duplicate driver name %q", i, name)
+		}
+		seen[name] = true
+
+		bin := strings.TrimSpace(drv.Bin)
+		if bin == "" {
+			return fmt.Errorf("sandbox.drivers[%q]: bin is required", name)
+		}
+		if strings.ContainsRune(bin, 0) {
+			return fmt.Errorf("sandbox.drivers[%q]: bin must not contain NUL bytes", name)
+		}
+
+		minIso := drv.EffectiveMinIsolation()
+		if minIso != "I3" && minIso != "I4" {
+			return fmt.Errorf("sandbox.drivers[%q]: min_isolation %q is invalid (remote drivers require I3 or I4)", name, drv.MinIsolation)
+		}
+
+		reqAtt := strings.TrimSpace(drv.RequireAttestationSource)
+		switch reqAtt {
+		case "", sandboxdriver.AttestationSourceDriverProbe, sandboxdriver.AttestationSourceControlPlane:
+		default:
+			return fmt.Errorf("sandbox.drivers[%q]: invalid require_attestation_source %q (expected \"\", %q, or %q)",
+				name, drv.RequireAttestationSource, sandboxdriver.AttestationSourceDriverProbe, sandboxdriver.AttestationSourceControlPlane)
+		}
+
+		if ep := strings.TrimSpace(drv.EgressProfile); ep != "" {
+			if err := sandboxdriver.ValidateEgressProfile(ep); err != nil {
+				return fmt.Errorf("sandbox.drivers[%q]: egress_profile: %w", name, err)
+			}
+		}
+
+		if ks := strings.TrimSpace(drv.KeepaliveInterval); ks != "" {
+			d, err := time.ParseDuration(ks)
+			if err != nil {
+				return fmt.Errorf("sandbox.drivers[%q]: keepalive_interval %q: %w", name, drv.KeepaliveInterval, err)
+			}
+			if err := sandboxdriver.ValidateKeepaliveInterval(d); err != nil {
+				return fmt.Errorf("sandbox.drivers[%q]: keepalive_interval %q: %w", name, drv.KeepaliveInterval, err)
+			}
+		}
+		if kt := strings.TrimSpace(drv.KeepaliveTimeout); kt != "" {
+			d, err := time.ParseDuration(kt)
+			if err != nil || d <= 0 {
+				return fmt.Errorf("sandbox.drivers[%q]: keepalive_timeout %q must be a positive duration", name, drv.KeepaliveTimeout)
+			}
+		}
+		if drv.MaxMissedKeepalives < 0 {
+			return fmt.Errorf("sandbox.drivers[%q]: max_missed_keepalives (%d) must not be negative", name, drv.MaxMissedKeepalives)
+		}
+		if pi := strings.TrimSpace(drv.PollInterval); pi != "" {
+			d, err := time.ParseDuration(pi)
+			if err != nil || d <= 0 {
+				return fmt.Errorf("sandbox.drivers[%q]: poll_interval %q must be a positive duration", name, drv.PollInterval)
+			}
+		}
+		if st := strings.TrimSpace(drv.StatusTimeout); st != "" {
+			d, err := time.ParseDuration(st)
+			if err != nil || d <= 0 {
+				return fmt.Errorf("sandbox.drivers[%q]: status_timeout %q must be a positive duration", name, drv.StatusTimeout)
+			}
+		}
+
+		for k, v := range drv.Env {
+			if !isValidEnvVarName(k) {
+				return fmt.Errorf("sandbox.drivers[%q]: invalid env key %q", name, k)
+			}
+			if strings.ContainsRune(v, 0) {
+				return fmt.Errorf("sandbox.drivers[%q]: env[%q] contains NUL byte", name, k)
+			}
+		}
+		for _, k := range drv.EnvFrom {
+			if !isValidEnvVarName(k) {
+				return fmt.Errorf("sandbox.drivers[%q]: invalid env_from name %q", name, k)
+			}
+		}
+	}
+
+	if def := strings.TrimSpace(s.DefaultDriver); def != "" && !seen[def] {
+		return fmt.Errorf("sandbox.default_driver %q does not match any configured [[sandbox.drivers]] entry", def)
+	}
+	return nil
+}
+
+func isValidEnvVarName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isLetter := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 {
+			if !isLetter {
+				return false
+			}
+		} else if !isLetter && !isDigit {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidateDriverBinary performs a static startup check (zero network calls,
+// zero process execution) verifying that bin exists (directly or on PATH),
+// is a regular file (not a directory), and has at least one executable bit set.
+func ValidateDriverBinary(bin string) error {
+	bin = strings.TrimSpace(bin)
+	if bin == "" {
+		return fmt.Errorf("driver binary path is empty")
+	}
+	if strings.ContainsRune(bin, 0) {
+		return fmt.Errorf("driver binary path %q contains NUL byte", bin)
+	}
+	resolved := bin
+	if !strings.ContainsRune(bin, os.PathSeparator) && !strings.ContainsRune(bin, '/') {
+		p, err := exec.LookPath(bin)
+		if err != nil {
+			return fmt.Errorf("driver binary %q not found on PATH: %w", bin, err)
+		}
+		resolved = p
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return fmt.Errorf("driver binary %q: %w", bin, err)
+	}
+	if info.IsDir() {
+		return fmt.Errorf("driver binary %q is a directory", bin)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("driver binary %q is not a regular file", bin)
+	}
+	if info.Mode().Perm()&0o111 == 0 {
+		return fmt.Errorf("driver binary %q is not executable", bin)
+	}
+	return nil
+}
+
+// LookupEnvWithFile returns an environment lookup function that checks the
+// current process environment first and falls back to KEY=VALUE entries in envFilePath.
+func LookupEnvWithFile(envFilePath string) func(string) (string, bool) {
+	fileEnv := ReadEnvFile(envFilePath)
+	return func(key string) (string, bool) {
+		if v, ok := os.LookupEnv(key); ok {
+			return v, true
+		}
+		if v, ok := fileEnv[key]; ok {
+			return v, true
+		}
+		return "", false
+	}
+}
+
+// ResolveDriverEnv constructs an explicit DriverEnv slice (KEY=VALUE) for an
+// out-of-process driver subprocess from allowlisted drv.EnvFrom keys and explicit
+// drv.Env entries without leaking arbitrary host environment variables.
+// Explicit drv.Env entries take precedence over drv.EnvFrom for the same key.
+// Control-plane authority variables (TAWL_AUTH_TOKEN, TAWL_SOCKET, etc.) are
+// always stripped. When lookup is nil, ResolveDriverEnv checks process env with
+// fallback to ~/.config/tawl/env.
+func ResolveDriverEnv(drv SandboxDriverConfig, lookup func(string) (string, bool)) []string {
+	if lookup == nil {
+		lookup = LookupEnvWithFile(DefaultEnvPath())
+	}
+	merged := make(map[string]string, len(drv.Env)+len(drv.EnvFrom))
+	for _, key := range drv.EnvFrom {
+		if !isValidEnvVarName(key) || sandboxdriver.IsControlPlaneAuthorityEnvKey(key) {
+			continue
+		}
+		if v, ok := lookup(key); ok && !strings.ContainsRune(v, 0) {
+			merged[key] = v
+		}
+	}
+	for k, v := range drv.Env {
+		if !isValidEnvVarName(k) || sandboxdriver.IsControlPlaneAuthorityEnvKey(k) || strings.ContainsRune(v, 0) {
+			continue
+		}
+		merged[k] = v
+	}
+	out := make([]string, 0, len(merged))
+	for k, v := range merged {
+		out = append(out, k+"="+v)
+	}
+	sort.Strings(out)
+	return out
 }
