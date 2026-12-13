@@ -177,6 +177,29 @@ func writeStatusText(w io.Writer, st sessionmanager.ManagerStatus) {
 			fmt.Fprintln(w, line)
 		}
 	}
+	if len(st.RemoteEnvironmentErrors) > 0 {
+		fmt.Fprintf(w, "Remote environment errors (%d):\n", len(st.RemoteEnvironmentErrors))
+		for _, re := range st.RemoteEnvironmentErrors {
+			line := fmt.Sprintf("  agent=%s", re.AgentID)
+			if re.AgentState != "" {
+				line += fmt.Sprintf(" (%s)", re.AgentState)
+			}
+			line += fmt.Sprintf(" env=%s", re.EnvID)
+			if re.EnvState != "" {
+				line += fmt.Sprintf(" state=%s", re.EnvState)
+			}
+			if re.DriverName != "" {
+				line += fmt.Sprintf(" driver=%s", re.DriverName)
+			}
+			if re.SandboxID != "" {
+				line += fmt.Sprintf(" sandbox=%s", re.SandboxID)
+			}
+			if re.LastError != "" {
+				line += fmt.Sprintf(" error=%s", re.LastError)
+			}
+			fmt.Fprintln(w, line)
+		}
+	}
 	if st.WorkLostCount > 0 || len(st.WorkLostNotices) > 0 {
 		cnt := st.WorkLostCount
 		if cnt == 0 {

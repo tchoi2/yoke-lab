@@ -20,6 +20,7 @@ import (
 	"github.com/tchoi2/tawl/internal/store"
 	"github.com/tchoi2/tawl/internal/tracker"
 	"github.com/tchoi2/tawl/internal/workspace"
+	"github.com/tchoi2/tawl/pkg/sandboxdriver"
 )
 
 const tsLayout = "2006-01-02T15:04:05.000000000Z"
@@ -392,11 +393,13 @@ func (o *Orchestrator) ReconcileOnce(ctx context.Context) error {
 	}
 
 	wakeSet := make(map[string]bool)
+	timerWakeSet := make(map[string]bool)
 	sleepSet := make(map[string]bool)
 	for _, tm := range timers {
 		switch tm.Kind {
 		case "wake", "batch_flush":
 			wakeSet[tm.AgentID] = true
+			timerWakeSet[tm.AgentID] = true
 		case "idle_sleep":
 			sleepSet[tm.AgentID] = true
 		case "blocked_timeout":
@@ -417,7 +420,10 @@ func (o *Orchestrator) ReconcileOnce(ctx context.Context) error {
 			if agt.State == store.AgentStateIdleWarm && agt.IdleWarmUntil != "" && agt.IdleWarmUntil <= nowStr {
 				sleepSet[id] = true
 			}
-			if agt.State != store.AgentStateActive && agt.State != store.AgentStateRescheduling && o.hasEligibleImmediate(id, nowStr) {
+			if agt.State != store.AgentStateActive &&
+				agt.State != store.AgentStateRescheduling &&
+				!(agt.Blocked && agt.BlockedKind == "launch_failed") &&
+				o.hasEligibleImmediate(id, nowStr) {
 				wakeSet[id] = true
 			}
 		}
@@ -469,6 +475,9 @@ func (o *Orchestrator) ReconcileOnce(ctx context.Context) error {
 			}
 		}
 		if agt.State == store.AgentStateRetired || agt.State == store.AgentStateActive {
+			continue
+		}
+		if agt.Blocked && agt.BlockedKind == "launch_failed" && !timerWakeSet[id] {
 			continue
 		}
 		if cnt, cerr := o.cfg.Store.CountQueuedInbox(id); cerr != nil || cnt == 0 {
@@ -764,6 +773,11 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 		}
 	} else {
 		o.resetReschedule(agent.ID)
+		if !isRemote {
+			if env, eerr := o.cfg.Store.GetAgentEnvironment(agent.ID); eerr == nil && env.ID != "" && env.LastError != "" {
+				_ = o.cfg.Store.UpdateEnvironmentBindingFenced(curFence(), env.ID, env.SandboxID, env.RemoteRef, env.State, "", finishNow)
+			}
+		}
 	}
 
 	cappedReport, _ := adapter.CapReport(rawReport, o.cfg.ReportCapBytes)
@@ -894,9 +908,47 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 	}
 }
 
+// isPermanentPreTurnError classifies typed pre-turn errors that cannot succeed on retry
+// (object-format mismatch, unsupported git version, missing repo, bad ref, unsafe restore,
+// unsupported harness/isolation, policy mismatch, missing driver/snapshot).
+func isPermanentPreTurnError(err error) bool {
+	if err == nil || errors.Is(err, ErrRemoteReapPending) {
+		return false
+	}
+	switch {
+	case errors.Is(err, workspace.ErrObjectFormatMismatch),
+		errors.Is(err, workspace.ErrGitVersionUnsupported),
+		errors.Is(err, workspace.ErrRepoNotFound),
+		errors.Is(err, workspace.ErrInvalidRef),
+		errors.Is(err, workspace.ErrUnsafeRestore),
+		errors.Is(err, workspace.ErrInvalidRequest),
+		errors.Is(err, workspace.ErrPolicyUnbound),
+		errors.Is(err, workspace.ErrPolicyMismatch),
+		errors.Is(err, workspace.ErrSnapshotNotFound),
+		errors.Is(err, workspace.ErrWorkspaceNotFound),
+		errors.Is(err, spec.ErrUnsupportedRemoteHarness),
+		errors.Is(err, spec.ErrInsufficientIsolation),
+		errors.Is(err, spec.ErrInvalidSpec),
+		errors.Is(err, spec.ErrHarnessNotAllowed),
+		errors.Is(err, spec.ErrUnknownHarness),
+		errors.Is(err, spec.ErrDirtySpecRemote),
+		errors.Is(err, ErrUnenforcedDeniedPaths),
+		errors.Is(err, ErrRemoteDriverNotFound),
+		errors.Is(err, ErrGitRepoRequired),
+		errors.Is(err, ErrInvalidRepoRef),
+		errors.Is(err, executor.ErrNotSupported),
+		errors.Is(err, sandboxdriver.ErrNotSupported),
+		errors.Is(err, sandboxdriver.ErrInvalidParams):
+		return true
+	default:
+		return false
+	}
+}
+
 func (o *Orchestrator) handlePreTurnFailure(fence store.LeaderFence, agent store.Agent, launchErr error) {
 	now := o.now()
 	if errors.Is(launchErr, ErrRemoteReapPending) {
+		fmt.Fprintf(os.Stderr, "tawl: agent %s pre-turn deferred (reap_pending): %v\n", agent.ID, launchErr)
 		// Optional nit: do not burn MaxRescheduleAttempts while awaiting ProcessPendingRemoteReapsOnce.
 		if err := o.cfg.Store.TransitionAgentState(fence, agent.ID, store.AgentStateRescheduling, "", nil, now); err != nil {
 			o.checkLeaseLost(err)
@@ -907,27 +959,122 @@ func (o *Orchestrator) handlePreTurnFailure(fence store.LeaderFence, agent store
 		}
 		return
 	}
-	o.mu.Lock()
-	o.rescheduleAttempts[agent.ID]++
-	attempt := o.rescheduleAttempts[agent.ID]
-	o.mu.Unlock()
 
-	if attempt <= o.cfg.MaxRescheduleAttempts {
-		delay := o.cfg.RescheduleBaseDelay * time.Duration(1<<min(attempt-1, 6))
-		if err := o.cfg.Store.TransitionAgentState(fence, agent.ID, store.AgentStateRescheduling, "", nil, now); err != nil {
-			o.checkLeaseLost(err)
+	permanent := isPermanentPreTurnError(launchErr)
+	if !permanent {
+		o.mu.Lock()
+		o.rescheduleAttempts[agent.ID]++
+		attempt := o.rescheduleAttempts[agent.ID]
+		o.mu.Unlock()
+
+		fmt.Fprintf(os.Stderr, "tawl: agent %s pre-turn failure (attempt %d/%d): %v\n",
+			agent.ID, attempt, o.cfg.MaxRescheduleAttempts, launchErr)
+
+		if attempt <= o.cfg.MaxRescheduleAttempts {
+			delay := min(5*time.Minute, o.cfg.RescheduleBaseDelay*time.Duration(1<<min(attempt-1, 8)))
+			if err := o.cfg.Store.TransitionAgentState(fence, agent.ID, store.AgentStateRescheduling, "", nil, now); err != nil {
+				o.checkLeaseLost(err)
+				return
+			}
+			if err := o.cfg.Store.ScheduleWakeTimer(fence, agent.ID, "wake", "reschedule:"+agent.ID, "{}", now.Add(delay), now); err != nil {
+				o.checkLeaseLost(err)
+			}
 			return
 		}
-		if err := o.cfg.Store.ScheduleWakeTimer(fence, agent.ID, "wake", "reschedule:"+agent.ID, "{}", now.Add(delay), now); err != nil {
-			o.checkLeaseLost(err)
-		}
-		return
+	} else {
+		fmt.Fprintf(os.Stderr, "tawl: agent %s permanent pre-turn failure (fail-fast): %v\n", agent.ID, launchErr)
 	}
 
+	// Terminal pre-turn failure (permanent error or transient retries exhausted):
+	// - Permanent errors fail/drain queued inbox items with fail_reason.
+	// - Transient retry exhaustion preserves queued inbox items for redelivery on recovery
+	//   while cancelling pending wake timers and blocking the agent (launch_failed) so
+	//   ReconcileOnce never loops until a new explicit wake arrives.
 	o.resetReschedule(agent.ID)
-	capped, _ := adapter.CapReport("launch failed after retries: "+launchErr.Error(), o.cfg.ReportCapBytes)
-	outboxItems := o.buildTurnOutbox(agent, "launch_"+uuid.NewString(), agent.ActiveSessionID, "failed", capped, true)
-	if err := o.cfg.Store.TransitionAgentState(fence, agent.ID, store.AgentStateSleeping, "", outboxItems, now); err != nil {
+
+	var promptItems []store.InboxItem
+	if permanent {
+		failedItems, ferr := o.cfg.Store.FailAgentQueuedInbox(fence, agent.ID, launchErr.Error(), now)
+		if o.checkLeaseLost(ferr) {
+			return
+		}
+		promptItems = failedItems
+	} else {
+		if cerr := o.cfg.Store.CancelAgentTimers(fence, agent.ID, "wake", now); o.checkLeaseLost(cerr) {
+			return
+		}
+		if cerr := o.cfg.Store.CancelAgentTimers(fence, agent.ID, "batch_flush", now); o.checkLeaseLost(cerr) {
+			return
+		}
+		if queued, qerr := o.cfg.Store.ListAgentInbox(agent.ID, "queued", 64); qerr == nil {
+			promptItems = queued
+		}
+	}
+	var promptParts []string
+	for _, it := range promptItems {
+		if b := strings.TrimSpace(it.Body); b != "" {
+			promptParts = append(promptParts, b)
+		}
+	}
+	taskPrompt := strings.Join(promptParts, "\n\n")
+	if taskPrompt == "" {
+		taskPrompt = "pre-turn launch"
+	}
+
+	taskID := "launch_" + uuid.NewString()
+	if agent.FoundingTaskID != "" {
+		if ft, terr := o.cfg.Store.GetTask(agent.FoundingTaskID); terr == nil && ft.Status == store.TaskStatusQueued {
+			taskID = ft.ID
+			if ft.Prompt != "" {
+				taskPrompt = ft.Prompt
+			}
+		}
+	}
+
+	if env, eerr := o.cfg.Store.GetAgentEnvironment(agent.ID); eerr == nil && env.ID != "" {
+		if env.State != "reap_pending" && env.State != "degraded" && env.State != "retired" {
+			nextState := env.State
+			if env.Kind == store.EnvKindRemoteSandbox {
+				nextState = "error"
+			}
+			if uerr := o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, env.SandboxID, env.RemoteRef, nextState, launchErr.Error(), now); o.checkLeaseLost(uerr) {
+				return
+			}
+		}
+	}
+
+	prefix := "launch failed after retries: "
+	if permanent {
+		prefix = "launch failed (permanent): "
+	}
+	capped, _ := adapter.CapReport(prefix+launchErr.Error(), o.cfg.ReportCapBytes)
+	blockedPayload, _ := json.Marshal(map[string]any{
+		"kind":      "launch_failed",
+		"permanent": permanent,
+		"agent_id":  agent.ID,
+		"task_id":   taskID,
+		"error":     launchErr.Error(),
+	})
+	outboxItems := o.buildTurnOutbox(agent, taskID, agent.ActiveSessionID, "failed", capped, true)
+	if err := o.cfg.Store.CommitTurnOutcome(fence, store.CommitTurnOutcomeReq{
+		AgentID:            agent.ID,
+		State:              store.AgentStateSleeping,
+		Blocked:            true,
+		BlockedKind:        "launch_failed",
+		BlockedPayloadJSON: string(blockedPayload),
+		BlockedAt:          now,
+		OutboxItems:        outboxItems,
+		Task: &store.Task{
+			ID:          taskID,
+			AgentID:     agent.ID,
+			SessionID:   agent.ActiveSessionID,
+			Prompt:      taskPrompt,
+			Status:      store.TaskStatusFailed,
+			Outcome:     "failed",
+			Report:      capped,
+			CompletedAt: now.Format(tsLayout),
+		},
+	}, now); err != nil {
 		o.checkLeaseLost(err)
 		return
 	}

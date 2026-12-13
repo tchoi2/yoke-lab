@@ -1,16 +1,23 @@
 package workspace
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"io/fs"
+	"maps"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -80,6 +87,7 @@ type persistedWorkspaceManifest struct {
 	GitCommonDir          string                             `json:"git_common_dir"`
 	PrivateGitDir         string                             `json:"private_git_dir"`
 	PrivateBaseCommitOID  string                             `json:"private_base_commit_oid"`
+	ObjectFormat          string                             `json:"object_format,omitempty"`
 	ManagedWorktree       bool                               `json:"managed_worktree"`
 	BoundPolicy           PathPolicy                         `json:"bound_policy"`
 	BoundSpecHash         string                             `json:"bound_spec_hash,omitempty"`
@@ -185,33 +193,77 @@ func (b *GitBundleStore) VerifySnapshot(ctx context.Context, workspaceID, snapsh
 	if strings.TrimSpace(ws.privateGitDir) == "" {
 		return fmt.Errorf("%w: workspace %q missing private git store", ErrSnapshotNotFound, wsID)
 	}
-	if info, serr := os.Stat(ws.privateGitDir); serr != nil || !info.IsDir() {
-		return fmt.Errorf("%w: private git store %q missing", ErrSnapshotNotFound, ws.privateGitDir)
+	info, serr := os.Stat(ws.privateGitDir)
+	if serr != nil {
+		if errors.Is(serr, os.ErrNotExist) {
+			return fmt.Errorf("%w: private git store %q missing", ErrSnapshotNotFound, ws.privateGitDir)
+		}
+		return fmt.Errorf("stat private git store %q: %w", ws.privateGitDir, serr)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("%w: private git store %q is not a directory", ErrSnapshotNotFound, ws.privateGitDir)
+	}
+	if err := verifyStoreObjectFormat(ctx, ws.privateGitDir, ws.objectFormat, false); err != nil {
+		return err
+	}
+	if rec.meta.ObjectFormat != "" && rec.meta.ObjectFormat != ws.objectFormat {
+		return fmt.Errorf("%w: snapshot %q format %q != workspace format %q",
+			ErrObjectFormatMismatch, snapID, rec.meta.ObjectFormat, ws.objectFormat)
+	}
+	if !isValidHexOID(rec.meta.TreeOID, ws.objectFormat) {
+		return fmt.Errorf("%w: snapshot %q tree_oid %q invalid for format %q",
+			ErrObjectFormatMismatch, snapID, rec.meta.TreeOID, ws.objectFormat)
+	}
+
+	definiteMissing := func(err error) bool {
+		return isGitDefiniteError(err,
+			"needed a single revision",
+			"not a valid object name",
+			"unknown revision",
+			"ambiguous argument",
+			"not a git repository",
+			"bad object",
+			"missing",
+			"corrupt",
+			"not a valid",
+		)
 	}
 
 	ref := snapshotRefName(snapID)
 	commitOut, err := runGit(ctx, "", []string{"GIT_DIR=" + ws.privateGitDir}, nil, "rev-parse", "--verify", ref+"^{commit}")
 	if err != nil {
-		return fmt.Errorf("%w: pinned snapshot ref %q missing or invalid: %v", ErrSnapshotNotFound, ref, err)
+		if definiteMissing(err) {
+			return fmt.Errorf("%w: pinned snapshot ref %q missing or invalid: %v", ErrSnapshotNotFound, ref, err)
+		}
+		return fmt.Errorf("verify pinned snapshot ref %q: %w", ref, err)
 	}
 	commitOID := strings.TrimSpace(string(commitOut))
 	treeOut, err := runGit(ctx, "", []string{"GIT_DIR=" + ws.privateGitDir}, nil, "rev-parse", "--verify", commitOID+"^{tree}")
 	if err != nil {
-		return fmt.Errorf("%w: pinned snapshot commit %q tree unreadable: %v", ErrSnapshotNotFound, commitOID, err)
+		if definiteMissing(err) {
+			return fmt.Errorf("%w: pinned snapshot commit %q tree unreadable: %v", ErrSnapshotNotFound, commitOID, err)
+		}
+		return fmt.Errorf("verify pinned snapshot commit %q tree: %w", commitOID, err)
 	}
 	resolvedTree := strings.TrimSpace(string(treeOut))
 	if resolvedTree != rec.meta.TreeOID {
 		return fmt.Errorf("%w: pinned snapshot ref %q tree %s != recorded %s", ErrSnapshotNotFound, ref, resolvedTree, rec.meta.TreeOID)
 	}
 	if _, err := runGit(ctx, "", []string{"GIT_DIR=" + ws.privateGitDir}, nil, "cat-file", "-e", resolvedTree+"^{tree}"); err != nil {
-		return fmt.Errorf("%w: snapshot tree object %s missing: %v", ErrSnapshotNotFound, resolvedTree, err)
+		if code, _, ok := isGitExitAnswer(err); ok && (code == 1 || definiteMissing(err)) {
+			return fmt.Errorf("%w: snapshot tree object %s missing: %v", ErrSnapshotNotFound, resolvedTree, err)
+		}
+		return fmt.Errorf("check snapshot tree object %s: %w", resolvedTree, err)
 	}
 
 	// Fix #10 (round 2): verify full connectivity across ALL reachable commits, subtrees, and blobs!
 	objListOut, err := runGit(ctx, "", []string{"GIT_DIR=" + ws.privateGitDir}, nil,
 		"rev-list", "--objects", "--no-object-names", commitOID)
 	if err != nil {
-		return fmt.Errorf("%w: enumerate reachable snapshot objects for %q: %v", ErrSnapshotNotFound, ref, err)
+		if definiteMissing(err) {
+			return fmt.Errorf("%w: enumerate reachable snapshot objects for %q: %v", ErrSnapshotNotFound, ref, err)
+		}
+		return fmt.Errorf("enumerate reachable snapshot objects for %q: %w", ref, err)
 	}
 	if strings.TrimSpace(string(objListOut)) == "" {
 		return fmt.Errorf("%w: snapshot %q resolved to zero reachable git objects", ErrSnapshotNotFound, snapID)
@@ -219,7 +271,10 @@ func (b *GitBundleStore) VerifySnapshot(ctx context.Context, workspaceID, snapsh
 	checkOut, err := runGit(ctx, "", []string{"GIT_DIR=" + ws.privateGitDir}, objListOut,
 		"cat-file", "--batch-check=%(objectname) %(objecttype)")
 	if err != nil {
-		return fmt.Errorf("%w: verify snapshot object connectivity for %q: %v", ErrSnapshotNotFound, ref, err)
+		if definiteMissing(err) {
+			return fmt.Errorf("%w: verify snapshot object connectivity for %q: %v", ErrSnapshotNotFound, ref, err)
+		}
+		return fmt.Errorf("verify snapshot object connectivity for %q: %w", ref, err)
 	}
 	for _, line := range strings.Split(strings.TrimSpace(string(checkOut)), "\n") {
 		line = strings.TrimSpace(line)
@@ -245,64 +300,70 @@ func (b *GitBundleStore) HasSnapshot(workspaceID, snapshotID string) bool {
 	return b.VerifySnapshot(context.Background(), workspaceID, snapshotID) == nil
 }
 
-// Rehydrate hydrates a fresh remote sandbox from a verified Zone 1 snapshot captured
-// on an earlier turn, preserving git commits/branches and uncommitted/untracked working-tree
-// state when git history was captured, verifies the hydrated remote tree matches the
-// Zone 1 snapshot tree OID byte-for-byte, and rebinds the active remote executor.
-func (b *GitBundleStore) Rehydrate(ctx context.Context, req RehydrateReq) (MountHandle, error) {
+// PreparedRehydrate holds host-verified snapshot state and bundle artifacts prepared
+// strictly BEFORE remote sandbox creation so missing snapshots, policy mismatches, or
+// object-format errors never spin up a remote sandbox.
+type PreparedRehydrate struct {
+	WorkspaceID      string
+	EnvID            string
+	SnapshotID       string
+	ObjectFormat     string
+	remoteWorkDir    string
+	ws               *workspaceRecord
+	snapRec          *snapshotRecord
+	baseSnap         *snapshotRecord
+	hist             *remoteGitHistoryMeta
+	rawHistoryBundle []byte
+	treeBundleBytes  []byte
+	treeBundleRef    string
+}
+
+// PrepareRehydrate performs all Zone 1 snapshot verification, policy/fence checks,
+// object-format verification, and bundle preparation on the host without contacting
+// any remote sandbox driver.
+func (b *GitBundleStore) PrepareRehydrate(ctx context.Context, req RehydrateReq) (*PreparedRehydrate, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return MountHandle{}, err
+		return nil, err
 	}
 
 	wsID := strings.TrimSpace(req.WorkspaceID)
 	if wsID == "" {
-		return MountHandle{}, fmt.Errorf("%w: workspace_id is required", ErrInvalidRequest)
+		return nil, fmt.Errorf("%w: workspace_id is required", ErrInvalidRequest)
 	}
 	snapID := strings.TrimSpace(req.SnapshotID)
 	if snapID == "" {
-		return MountHandle{}, fmt.Errorf("%w: snapshot_id is required for rehydrate", ErrInvalidRequest)
+		return nil, fmt.Errorf("%w: snapshot_id is required for rehydrate", ErrInvalidRequest)
 	}
 
 	if err := b.VerifySnapshot(ctx, wsID, snapID); err != nil {
-		return MountHandle{}, err
+		return nil, err
 	}
 	ws, err := b.inner.getWorkspace(wsID)
 	if err != nil {
-		return MountHandle{}, err
+		return nil, err
 	}
 	snapRec, err := b.inner.getSnapshot(wsID, snapID)
 	if err != nil {
-		return MountHandle{}, err
+		return nil, err
 	}
 	baseSnap, err := b.inner.getSnapshot(wsID, ws.baseSnapshotID)
 	if err != nil {
-		return MountHandle{}, err
+		return nil, err
 	}
 
 	if !req.Policy.IsZero() && !req.Policy.Equal(ws.boundPolicy) {
-		return MountHandle{}, fmt.Errorf("%w: rehydrate policy mismatch for workspace %q", ErrPolicyMismatch, wsID)
+		return nil, fmt.Errorf("%w: rehydrate policy mismatch for workspace %q", ErrPolicyMismatch, wsID)
 	}
 	if sh := strings.TrimSpace(req.SpecHash); sh != "" && ws.boundSpecHash != "" && sh != ws.boundSpecHash {
-		return MountHandle{}, fmt.Errorf("%w: rehydrate spec_hash %q does not match bound %q", ErrPolicyMismatch, sh, ws.boundSpecHash)
+		return nil, fmt.Errorf("%w: rehydrate spec_hash %q does not match bound %q", ErrPolicyMismatch, sh, ws.boundSpecHash)
 	}
 	if !req.Fence.IsZero() {
 		if err := b.inner.validateFence(ctx, ws, req.Fence, true); err != nil {
-			return MountHandle{}, err
+			return nil, err
 		}
-	}
-
-	execClient := req.Executor
-	if execClient == nil {
-		execClient, err = b.resolveExecutor(ctx, wsID, strings.TrimSpace(req.EnvID))
-		if err != nil {
-			return MountHandle{}, err
-		}
-	}
-	if err := checkGitWorkspaceSupported(execClient); err != nil {
-		return MountHandle{}, err
 	}
 
 	remoteWorkDir := strings.TrimSpace(req.RemoteWorkDir)
@@ -310,6 +371,8 @@ func (b *GitBundleStore) Rehydrate(ctx context.Context, req RehydrateReq) (Mount
 		b.mu.RLock()
 		if existing, ok := b.remotes[wsID]; ok && existing.remoteWorkDir != "" {
 			remoteWorkDir = existing.remoteWorkDir
+		} else if mwd := b.manifestWorkDirs[wsID]; mwd != "" {
+			remoteWorkDir = mwd
 		}
 		b.mu.RUnlock()
 	}
@@ -322,7 +385,7 @@ func (b *GitBundleStore) Rehydrate(ctx context.Context, req RehydrateReq) (Mount
 	if remoteWorkDir != "." {
 		normRemote, nerr := NormalizeRelPath(remoteWorkDir)
 		if nerr != nil {
-			return MountHandle{}, fmt.Errorf("%w: invalid remote work_dir %q: %v", ErrUnsafeRestore, remoteWorkDir, nerr)
+			return nil, fmt.Errorf("%w: invalid remote work_dir %q: %v", ErrUnsafeRestore, remoteWorkDir, nerr)
 		}
 		remoteWorkDir = normRemote
 	}
@@ -331,20 +394,119 @@ func (b *GitBundleStore) Rehydrate(ctx context.Context, req RehydrateReq) (Mount
 	hist := b.snapHistory[snapID]
 	b.mu.RUnlock()
 
-	usedHistory := false
-	var rehydrateWarnings []string
+	var rawHistBundle []byte
 	if hist != nil && strings.TrimSpace(hist.BundleFile) != "" && strings.TrimSpace(hist.HeadTreeOID) != "" {
 		bundlePath := filepath.Join(ws.privateGitDir, hist.BundleFile)
 		if rawBundle, rerr := os.ReadFile(bundlePath); rerr == nil && len(rawBundle) > 0 && int64(len(rawBundle)) <= b.cfg.MaxBundleBytes {
-			if herr := b.rehydrateFromGitHistory(ctx, ws, snapRec, hist, rawBundle, execClient, remoteWorkDir); herr != nil {
-				// Bug A: never wedge wake permanently on a failing history rehydrate (e.g. gitlink/nested repo);
-				// clean remoteWorkDir and fall back cleanly to verified tree-only rehydrate with a recorded warning.
-				warnMsg := fmt.Sprintf("git history rehydrate failed for snapshot %s (%v); fell back to tree-only rehydrate", snapID, herr)
-				rehydrateWarnings = append(rehydrateWarnings, warnMsg)
-				_, _ = execClient.Exec(ctx, executor.ExecReq{
-					Cwd:  remoteWorkDir,
-					Argv: []string{"/bin/sh", "-c", "find . -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +"},
+			if verr := verifyBundleObjectFormat(rawBundle, ws.objectFormat); verr != nil {
+				return nil, fmt.Errorf("verify persisted history bundle for snapshot %s: %w", snapID, verr)
+			}
+			rawHistBundle = rawBundle
+		}
+	}
+
+	var treeBundleBytes []byte
+	var treeBundleRef string
+	if rawHistBundle == nil {
+		var berr error
+		treeBundleBytes, treeBundleRef, berr = b.createSnapshotBundle(ctx, ws, snapRec)
+		if berr != nil {
+			return nil, fmt.Errorf("create rehydrate git bundle for snapshot %s: %w", snapID, berr)
+		}
+		if int64(len(treeBundleBytes)) > b.cfg.MaxBundleBytes {
+			return nil, fmt.Errorf("rehydrate git bundle (%d bytes) exceeds max_bundle_bytes %d",
+				len(treeBundleBytes), b.cfg.MaxBundleBytes)
+		}
+	}
+
+	return &PreparedRehydrate{
+		WorkspaceID:      wsID,
+		EnvID:            strings.TrimSpace(req.EnvID),
+		SnapshotID:       snapID,
+		ObjectFormat:     ws.objectFormat,
+		remoteWorkDir:    remoteWorkDir,
+		ws:               ws,
+		snapRec:          snapRec,
+		baseSnap:         baseSnap,
+		hist:             hist,
+		rawHistoryBundle: rawHistBundle,
+		treeBundleBytes:  treeBundleBytes,
+		treeBundleRef:    treeBundleRef,
+	}, nil
+}
+
+// ApplyPreparedRehydrate uploads and extracts a host-prepared rehydrate artifact into
+// execClient, verifies the hydrated remote working tree matches Zone 1's snapshot tree OID
+// byte-for-byte, and rebinds the active remote executor.
+func (b *GitBundleStore) ApplyPreparedRehydrate(
+	ctx context.Context,
+	prep *PreparedRehydrate,
+	execClient executor.WorkspaceExecutor,
+) (MountHandle, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if prep == nil || prep.ws == nil || prep.snapRec == nil || prep.baseSnap == nil {
+		return MountHandle{}, fmt.Errorf("%w: nil PreparedRehydrate", ErrInvalidRequest)
+	}
+	if execClient == nil {
+		return MountHandle{}, fmt.Errorf("%w: executor is required", ErrInvalidRequest)
+	}
+	if err := checkGitWorkspaceSupported(execClient); err != nil {
+		return MountHandle{}, err
+	}
+
+	wsID := prep.WorkspaceID
+	snapID := prep.SnapshotID
+	ws := prep.ws
+	snapRec := prep.snapRec
+	baseSnap := prep.baseSnap
+	remoteWorkDir := prep.remoteWorkDir
+
+	usedHistory := false
+	usedDirectNoGit := false
+	var rehydrateWarnings []string
+	if prep.hist != nil && len(prep.rawHistoryBundle) > 0 {
+		if herr := b.rehydrateFromGitHistory(ctx, ws, snapRec, prep.hist, prep.rawHistoryBundle, execClient, remoteWorkDir); herr != nil {
+			if errors.Is(herr, ErrObjectFormatMismatch) {
+				return MountHandle{}, herr
+			}
+			// Bug A: never wedge wake permanently on a failing history rehydrate (e.g. gitlink/nested repo
+			// or a sandbox image whose git binary is too old for sha256); clean remoteWorkDir and fall back
+			// cleanly to verified tree-only rehydrate with a recorded warning.
+			warnMsg := fmt.Sprintf("git history rehydrate failed for snapshot %s (%v); fell back to tree-only rehydrate", snapID, herr)
+			rehydrateWarnings = append(rehydrateWarnings, warnMsg)
+			_, _ = execClient.Exec(ctx, executor.ExecReq{
+				Cwd:  remoteWorkDir,
+				Argv: []string{"/bin/sh", "-c", "find . -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +"},
+			})
+			if b.cfg.EventSink != nil {
+				b.cfg.EventSink.EmitEvent(adapter.Event{
+					SchemaVersion: adapter.SchemaVersionC6,
+					Timestamp:     b.inner.now(),
+					Layer:         adapter.LayerWorkspace,
+					Type:          "workspace.rehydrate_history_fallback",
+					Trusted:       true,
+					Payload: map[string]any{
+						"workspace_id": wsID,
+						"snapshot_id":  snapID,
+						"warning":      warnMsg,
+						"error":        herr.Error(),
+					},
 				})
+			}
+		} else {
+			usedHistory = true
+		}
+	}
+
+	if !usedHistory {
+		gitVerErr := checkRemoteGitSupportsFormat(ctx, execClient, remoteWorkDir, ws.objectFormat)
+		if errors.Is(gitVerErr, ErrGitVersionUnsupported) {
+			warnMsg := fmt.Sprintf("remote sandbox git cannot handle %s (%v); materialized verified snapshot %s tree directly",
+				ws.objectFormat, gitVerErr, snapID)
+			if len(rehydrateWarnings) == 0 {
+				rehydrateWarnings = append(rehydrateWarnings, warnMsg)
 				if b.cfg.EventSink != nil {
 					b.cfg.EventSink.EmitEvent(adapter.Event{
 						SchemaVersion: adapter.SchemaVersionC6,
@@ -356,62 +518,76 @@ func (b *GitBundleStore) Rehydrate(ctx context.Context, req RehydrateReq) (Mount
 							"workspace_id": wsID,
 							"snapshot_id":  snapID,
 							"warning":      warnMsg,
-							"error":        herr.Error(),
+							"error":        gitVerErr.Error(),
 						},
 					})
 				}
-			} else {
-				usedHistory = true
+			}
+			if derr := b.materializeSnapshotTreeDirectRemote(ctx, ws, snapRec, execClient, remoteWorkDir); derr != nil {
+				return MountHandle{}, fmt.Errorf("direct tree-only rehydrate for snapshot %s: %w", snapID, derr)
+			}
+			usedDirectNoGit = true
+		} else if gitVerErr != nil {
+			return MountHandle{}, gitVerErr
+		} else {
+			bundleBytes := prep.treeBundleBytes
+			bundleFetchRef := prep.treeBundleRef
+			if len(bundleBytes) == 0 {
+				var berr error
+				bundleBytes, bundleFetchRef, berr = b.createSnapshotBundle(ctx, ws, snapRec)
+				if berr != nil {
+					return MountHandle{}, fmt.Errorf("create rehydrate git bundle for snapshot %s: %w", snapID, berr)
+				}
+				if int64(len(bundleBytes)) > b.cfg.MaxBundleBytes {
+					return MountHandle{}, fmt.Errorf("rehydrate git bundle (%d bytes) exceeds max_bundle_bytes %d",
+						len(bundleBytes), b.cfg.MaxBundleBytes)
+				}
+			}
+			sum := sha256.Sum256(bundleBytes)
+			bundleSHA := hex.EncodeToString(sum[:])
+
+			bundleDest := hydrateBundleFilename
+			if remoteWorkDir != "." {
+				bundleDest = path.Join(remoteWorkDir, hydrateBundleFilename)
+			}
+			if _, err := execClient.Upload(ctx, executor.UploadReq{
+				DestPath: bundleDest,
+				Data:     bundleBytes,
+				Mode:     0o600,
+				SHA256:   bundleSHA,
+				IsBundle: true,
+			}); err != nil {
+				return MountHandle{}, fmt.Errorf("upload rehydrate git bundle to remote sandbox: %w", err)
+			}
+			if err := extractHydrateBundleRemote(ctx, execClient, remoteWorkDir, bundleFetchRef, ws.objectFormat); err != nil {
+				_, _ = execClient.Exec(context.Background(), executor.ExecReq{
+					Cwd:  remoteWorkDir,
+					Argv: []string{"rm", "-f", hydrateBundleFilename},
+				})
+				return MountHandle{}, fmt.Errorf("extract rehydrate git bundle in remote sandbox: %w", err)
 			}
 		}
 	}
 
-	if !usedHistory {
-		bundleBytes, bundleFetchRef, berr := b.createSnapshotBundle(ctx, ws, snapRec)
-		if berr != nil {
-			return MountHandle{}, fmt.Errorf("create rehydrate git bundle for snapshot %s: %w", snapID, berr)
-		}
-		if int64(len(bundleBytes)) > b.cfg.MaxBundleBytes {
-			return MountHandle{}, fmt.Errorf("rehydrate git bundle (%d bytes) exceeds max_bundle_bytes %d",
-				len(bundleBytes), b.cfg.MaxBundleBytes)
-		}
-		sum := sha256.Sum256(bundleBytes)
-		bundleSHA := hex.EncodeToString(sum[:])
-
-		bundleDest := hydrateBundleFilename
-		if remoteWorkDir != "." {
-			bundleDest = path.Join(remoteWorkDir, hydrateBundleFilename)
-		}
-		if _, err := execClient.Upload(ctx, executor.UploadReq{
-			DestPath: bundleDest,
-			Data:     bundleBytes,
-			Mode:     0o600,
-			SHA256:   bundleSHA,
-			IsBundle: true,
-		}); err != nil {
-			return MountHandle{}, fmt.Errorf("upload rehydrate git bundle to remote sandbox: %w", err)
-		}
-		if err := extractHydrateBundleRemote(ctx, execClient, remoteWorkDir, bundleFetchRef); err != nil {
-			_, _ = execClient.Exec(context.Background(), executor.ExecReq{
-				Cwd:  remoteWorkDir,
-				Argv: []string{"rm", "-f", hydrateBundleFilename},
-			})
-			return MountHandle{}, fmt.Errorf("extract rehydrate git bundle in remote sandbox: %w", err)
-		}
-	}
-
+	ws.allowAbsentRemoteGitDir = usedDirectNoGit
 	remoteCaptured, remoteInternals, err := b.downloadAndHashRemote(ctx, ws, execClient, remoteWorkDir)
 	if err != nil {
 		return MountHandle{}, fmt.Errorf("verify rehydrated remote snapshot: %w", err)
 	}
-	if dotGitEnt, ok := remoteInternals.Entries["remote:.git"]; !ok || dotGitEnt.Kind != "dir" {
-		return MountHandle{}, fmt.Errorf("%w: rehydrated remote workspace missing .git directory entry", ErrUnsafeRestore)
-	}
-	if headEnt, ok := remoteInternals.Entries["remote:.git/HEAD"]; !ok || headEnt.Kind != "file" {
-		return MountHandle{}, fmt.Errorf("%w: rehydrated remote workspace missing .git/HEAD file entry", ErrUnsafeRestore)
-	}
-	if cfgEnt, ok := remoteInternals.Entries["remote:.git/config"]; !ok || cfgEnt.Kind != "file" {
-		return MountHandle{}, fmt.Errorf("%w: rehydrated remote workspace missing .git/config file entry", ErrUnsafeRestore)
+	if usedDirectNoGit {
+		if len(remoteInternals.Entries) > 0 {
+			return MountHandle{}, fmt.Errorf("%w: direct tree-only rehydrated remote workspace unexpectedly contains .git entries", ErrUnsafeRestore)
+		}
+	} else {
+		if dotGitEnt, ok := remoteInternals.Entries["remote:.git"]; !ok || dotGitEnt.Kind != "dir" {
+			return MountHandle{}, fmt.Errorf("%w: rehydrated remote workspace missing .git directory entry", ErrUnsafeRestore)
+		}
+		if headEnt, ok := remoteInternals.Entries["remote:.git/HEAD"]; !ok || headEnt.Kind != "file" {
+			return MountHandle{}, fmt.Errorf("%w: rehydrated remote workspace missing .git/HEAD file entry", ErrUnsafeRestore)
+		}
+		if cfgEnt, ok := remoteInternals.Entries["remote:.git/config"]; !ok || cfgEnt.Kind != "file" {
+			return MountHandle{}, fmt.Errorf("%w: rehydrated remote workspace missing .git/config file entry", ErrUnsafeRestore)
+		}
 	}
 	if len(remoteCaptured.forbiddenGitPaths) > 0 || len(remoteCaptured.forbiddenBackslashPaths) > 0 {
 		return MountHandle{}, fmt.Errorf("%w: rehydrated remote workspace contains forbidden paths", ErrUnsafeRestore)
@@ -449,7 +625,7 @@ func (b *GitBundleStore) Rehydrate(ctx context.Context, req RehydrateReq) (Mount
 
 	return MountHandle{
 		WorkspaceID:    ws.id,
-		EnvID:          strings.TrimSpace(req.EnvID),
+		EnvID:          prep.EnvID,
 		WorktreePath:   remoteWorkDir,
 		RepoPath:       ws.repoPath,
 		GitDir:         ws.gitDir,
@@ -458,11 +634,236 @@ func (b *GitBundleStore) Rehydrate(ctx context.Context, req RehydrateReq) (Mount
 		BaseSnapshotID: ws.baseSnapshotID,
 		BaseCommitOID:  baseSnap.meta.CommitOID,
 		BaseTreeOID:    baseSnap.meta.TreeOID,
+		ObjectFormat:   ws.objectFormat,
 		BoundPolicy:    ws.boundPolicy,
 		BoundSpecHash:  ws.boundSpecHash,
 		CreatedAt:      ws.createdAt,
 		Warnings:       rehydrateWarnings,
 	}, nil
+}
+
+// Rehydrate hydrates a fresh remote sandbox from a verified Zone 1 snapshot captured
+// on an earlier turn, preserving git commits/branches and uncommitted/untracked working-tree
+// state when git history was captured, verifies the hydrated remote tree matches the
+// Zone 1 snapshot tree OID byte-for-byte, and rebinds the active remote executor.
+func (b *GitBundleStore) Rehydrate(ctx context.Context, req RehydrateReq) (MountHandle, error) {
+	prep, err := b.PrepareRehydrate(ctx, req)
+	if err != nil {
+		return MountHandle{}, err
+	}
+	execClient := req.Executor
+	if execClient == nil {
+		execClient, err = b.resolveExecutor(ctx, prep.WorkspaceID, prep.EnvID)
+		if err != nil {
+			return MountHandle{}, err
+		}
+	}
+	return b.ApplyPreparedRehydrate(ctx, prep, execClient)
+}
+
+// materializeSnapshotTreeDirectRemote writes a verified Zone 1 snapshot tree directly
+// into remoteWorkDir via C2 Write/Exec without running `git init --object-format=...`
+// inside the sandbox. Used ONLY when the remote sandbox image's git binary is too old
+// (< 2.29) to handle a sha256 workspace, ensuring rehydrate never wedges and never
+// converts Zone 1's sha256 objects to sha1.
+func (b *GitBundleStore) materializeSnapshotTreeDirectRemote(
+	ctx context.Context,
+	ws *workspaceRecord,
+	snapRec *snapshotRecord,
+	ex executor.WorkspaceExecutor,
+	remoteWorkDir string,
+) error {
+	preCheck, cerr := ex.Exec(ctx, executor.ExecReq{
+		Cwd:  remoteWorkDir,
+		Argv: []string{"/bin/sh", "-c", "if [ -e .git ] || [ -L .git ]; then exit 42; fi"},
+	})
+	if cerr != nil {
+		return fmt.Errorf("verify clean remote target directory: %w", cerr)
+	}
+	if preCheck.ExitCode == 42 {
+		return fmt.Errorf("%w: remote target directory %q already contains .git", ErrUnsafeRestore, remoteWorkDir)
+	}
+	if preCheck.ExitCode != 0 {
+		return fmt.Errorf("verify clean remote target directory exited %d", preCheck.ExitCode)
+	}
+
+	lsOut, err := runGit(ctx, "", []string{"GIT_DIR=" + ws.privateGitDir}, nil, "ls-tree", "-r", "-z", snapRec.meta.TreeOID)
+	if err != nil {
+		return fmt.Errorf("list Zone 1 snapshot tree %s: %w", snapRec.meta.TreeOID, err)
+	}
+
+	var entries []treeCheckoutEntry
+	for _, rec := range bytes.Split(lsOut, []byte{0}) {
+		if len(rec) == 0 {
+			continue
+		}
+		tab := bytes.IndexByte(rec, '\t')
+		if tab < 0 {
+			return fmt.Errorf("%w: malformed ls-tree record", ErrUnsafeRestore)
+		}
+		meta := strings.Fields(string(rec[:tab]))
+		if len(meta) < 3 {
+			return fmt.Errorf("%w: malformed ls-tree metadata", ErrUnsafeRestore)
+		}
+		normRel, nerr := NormalizeRelPath(string(rec[tab+1:]))
+		if nerr != nil {
+			return fmt.Errorf("%w: unsafe snapshot path: %v", ErrUnsafeRestore, nerr)
+		}
+		entries = append(entries, treeCheckoutEntry{
+			mode: meta[0],
+			kind: meta[1],
+			oid:  meta[2],
+			path: normRel,
+		})
+	}
+
+	if len(entries) > 0 {
+		// Stream blobs directly from `git cat-file --batch` one entry at a time (never buffering
+		// all blobs into memory) and enforce MaxDownloadBytes cumulative cap.
+		cmdArgs := []string{
+			"-c", "core.fsmonitor=false",
+			"-c", "core.hooksPath=/dev/null",
+			"-c", "core.pager=cat",
+			"-c", "core.sshCommand=false",
+			"-c", "core.alternateRefsCommand=false",
+			"-c", "core.gitProxy=false",
+			"-c", "protocol.ext.allow=never",
+			"-c", "advice.graftFileDeprecated=false",
+			"cat-file", "--batch",
+		}
+		cmd := exec.CommandContext(ctx, "git", cmdArgs...)
+		cmd.Env = []string{
+			"PATH=" + os.Getenv("PATH"),
+			"GIT_DIR=" + ws.privateGitDir,
+			"GIT_CONFIG_NOSYSTEM=1",
+			"GIT_CONFIG_GLOBAL=/dev/null",
+			"GIT_GRAFT_FILE=/dev/null",
+			"GIT_NO_REPLACE_OBJECTS=1",
+			"GIT_TERMINAL_PROMPT=0",
+			"LANG=C",
+			"LC_ALL=C",
+		}
+		if tmp := os.Getenv("TMPDIR"); tmp != "" {
+			cmd.Env = append(cmd.Env, "TMPDIR="+tmp)
+		}
+		stdinPipe, perr := cmd.StdinPipe()
+		if perr != nil {
+			return fmt.Errorf("open cat-file stdin pipe: %w", perr)
+		}
+		stdoutPipe, perr := cmd.StdoutPipe()
+		if perr != nil {
+			_ = stdinPipe.Close()
+			return fmt.Errorf("open cat-file stdout pipe: %w", perr)
+		}
+		var stderrBuf bytes.Buffer
+		cmd.Stderr = &stderrBuf
+		if serr := cmd.Start(); serr != nil {
+			_ = stdinPipe.Close()
+			return fmt.Errorf("start cat-file --batch: %w", serr)
+		}
+		writeErrCh := make(chan error, 1)
+		go func() {
+			bw := bufio.NewWriter(stdinPipe)
+			var werr error
+			for _, ent := range entries {
+				if _, werr = bw.WriteString(ent.oid + "\n"); werr != nil {
+					break
+				}
+			}
+			if werr == nil {
+				werr = bw.Flush()
+			}
+			_ = stdinPipe.Close()
+			writeErrCh <- werr
+		}()
+
+		br := bufio.NewReader(stdoutPipe)
+		var totalBytes int64
+		maxBytes := b.cfg.MaxDownloadBytes
+		var streamErr error
+		for _, ent := range entries {
+			hdrLine, rerr := br.ReadString('\n')
+			if rerr != nil {
+				streamErr = fmt.Errorf("read cat-file header for %q: %w", ent.path, rerr)
+				break
+			}
+			fields := strings.Fields(strings.TrimRight(hdrLine, "\r\n"))
+			if len(fields) != 3 || fields[1] != "blob" {
+				streamErr = fmt.Errorf("unexpected cat-file header %q for %q", strings.TrimSpace(hdrLine), ent.path)
+				break
+			}
+			sz, serr := strconv.ParseInt(fields[2], 10, 64)
+			if serr != nil || sz < 0 {
+				streamErr = fmt.Errorf("invalid blob size %q for %q", fields[2], ent.path)
+				break
+			}
+			totalBytes += sz
+			if maxBytes > 0 && totalBytes > maxBytes {
+				streamErr = fmt.Errorf("direct tree-only rehydrate payload (%d bytes) exceeds max_download_bytes %d", totalBytes, maxBytes)
+				break
+			}
+			data := make([]byte, sz)
+			if _, rerr := io.ReadFull(br, data); rerr != nil {
+				streamErr = fmt.Errorf("read blob payload for %q: %w", ent.path, rerr)
+				break
+			}
+			if nl, rerr := br.ReadByte(); rerr != nil || nl != '\n' {
+				streamErr = fmt.Errorf("expected trailing newline after blob %q", ent.path)
+				break
+			}
+
+			if ent.mode == "120000" {
+				resp, lerr := ex.Exec(ctx, executor.ExecReq{
+					Cwd:  remoteWorkDir,
+					Argv: []string{"/bin/sh", "-c", `mkdir -p "$(dirname "$2")" && rm -rf "$2" && ln -s "$1" "$2"`, "_", string(data), ent.path},
+				})
+				if lerr != nil || resp.ExitCode != 0 {
+					streamErr = fmt.Errorf("restore symlink %q: exit=%d err=%v", ent.path, resp.ExitCode, lerr)
+					break
+				}
+				continue
+			}
+
+			writePath := ent.path
+			if remoteWorkDir != "" && remoteWorkDir != "." {
+				writePath = path.Join(remoteWorkDir, ent.path)
+			}
+			var mode uint32 = 0o644
+			if ent.mode == "100755" {
+				mode = 0o755
+			}
+			if _, werr := ex.Write(ctx, executor.WriteReq{
+				Path:       writePath,
+				Data:       data,
+				Mode:       mode,
+				CreateDirs: true,
+			}); werr != nil {
+				streamErr = fmt.Errorf("write snapshot file %q: %w", ent.path, werr)
+				break
+			}
+		}
+		if streamErr != nil {
+			_ = stdoutPipe.Close()
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+			_ = cmd.Wait()
+			<-writeErrCh
+			return streamErr
+		}
+		if werr := <-writeErrCh; werr != nil {
+			_ = cmd.Wait()
+			return fmt.Errorf("feed cat-file --batch stdin: %w", werr)
+		}
+		if werr := cmd.Wait(); werr != nil {
+			return fmt.Errorf("git cat-file --batch failed: %w: %s", werr, strings.TrimSpace(stderrBuf.String()))
+		}
+	}
+
+	// Do NOT synthesize a fake `.git/` directory (without objects/refs, every git command in
+	// the sandbox would fail). Leaving `.git` absent keeps the workspace clean while Zone 1's
+	// sha256 object store remains the authoritative snapshot, diff, and export engine.
+	return nil
 }
 
 var hardenedRemoteGitFlags = []string{
@@ -600,6 +1001,9 @@ func (b *GitBundleStore) importUntrustedHistoryBundle(
 	if int64(len(rawBundle)) > b.cfg.MaxBundleBytes {
 		return nil, fmt.Errorf("remote git history bundle (%d bytes) exceeds max_bundle_bytes (%d)",
 			len(rawBundle), b.cfg.MaxBundleBytes)
+	}
+	if err := verifyBundleObjectFormat(rawBundle, ws.objectFormat); err != nil {
+		return nil, fmt.Errorf("remote git history bundle object format check failed: %w", err)
 	}
 
 	gitCtx, cancel := context.WithTimeout(ctx, b.getUntrustedGitTimeout())
@@ -807,6 +1211,25 @@ func (b *GitBundleStore) rehydrateFromGitHistory(
 	ex executor.WorkspaceExecutor,
 	remoteWorkDir string,
 ) error {
+	fmtName, err := validateObjectFormat(ws.objectFormat)
+	if err != nil {
+		return err
+	}
+	if err := verifyBundleObjectFormat(bundleBytes, fmtName); err != nil {
+		return err
+	}
+	if err := checkRemoteGitSupportsFormat(ctx, ex, remoteWorkDir, fmtName); err != nil {
+		return err
+	}
+	initFmtArgs, err := gitInitObjectFormatArgs(fmtName)
+	if err != nil {
+		return err
+	}
+	stepEnv := make(map[string]string, len(hardenedRemoteGitEnv)+1)
+	maps.Copy(stepEnv, hardenedRemoteGitEnv)
+	if fmtName == ObjectFormatSHA1 {
+		stepEnv["GIT_DEFAULT_HASH"] = ObjectFormatSHA1
+	}
 	sum := sha256.Sum256(bundleBytes)
 	bundleSHA := hex.EncodeToString(sum[:])
 
@@ -834,7 +1257,7 @@ func (b *GitBundleStore) rehydrateFromGitHistory(
 		resp, err := ex.Exec(ctx, executor.ExecReq{
 			Cwd:  remoteWorkDir,
 			Argv: argv,
-			Env:  hardenedRemoteGitEnv,
+			Env:  stepEnv,
 		})
 		if err != nil {
 			return fmt.Errorf("%s: %w", label, err)
@@ -863,7 +1286,8 @@ func (b *GitBundleStore) rehydrateFromGitHistory(
 		return append(append([]string(nil), hardenedRemoteGitFlags...), args...)
 	}
 
-	if err := runStep("remote git init", gitCmd("init", "-q", "--template=")); err != nil {
+	initArgs := append([]string{"init", "-q", "--template="}, initFmtArgs...)
+	if err := runStep("remote git init", gitCmd(initArgs...)); err != nil {
 		return err
 	}
 	if hist.HasBranches {
@@ -1039,6 +1463,9 @@ func (b *GitBundleStore) createSnapshotBundle(ctx context.Context, ws *workspace
 	if err != nil {
 		return nil, "", err
 	}
+	if verr := verifyBundleObjectFormat(raw, ws.objectFormat); verr != nil {
+		return nil, "", verr
+	}
 	return raw, ref, nil
 }
 
@@ -1094,6 +1521,7 @@ func (b *GitBundleStore) saveWorkspaceManifest(wsID, remoteWorkDir string) error
 		GitCommonDir:          ws.gitCommonDir,
 		PrivateGitDir:         ws.privateGitDir,
 		PrivateBaseCommitOID:  ws.privateBaseCommitOID,
+		ObjectFormat:          ws.objectFormat,
 		ManagedWorktree:       ws.managedWorktree,
 		BoundPolicy:           ws.boundPolicy,
 		BoundSpecHash:         ws.boundSpecHash,
@@ -1150,6 +1578,24 @@ func (b *GitBundleStore) ensureLoaded(wsID string) error {
 		return fmt.Errorf("%w: private object store %q missing for workspace %q", ErrWorkspaceNotFound, m.PrivateGitDir, wsID)
 	}
 
+	objFmt := ObjectFormatSHA1
+	if strings.TrimSpace(m.ObjectFormat) != "" {
+		validated, verr := validateObjectFormat(m.ObjectFormat)
+		if verr != nil {
+			return fmt.Errorf("manifest object_format for workspace %q: %w", wsID, verr)
+		}
+		objFmt = validated
+	}
+	if verr := verifyStoreObjectFormat(context.Background(), m.PrivateGitDir, objFmt, false); verr != nil {
+		return fmt.Errorf("workspace %q private store object format mismatch: %w", wsID, verr)
+	}
+	for sid, ps := range m.Snapshots {
+		if ps.Meta.ObjectFormat != "" && ps.Meta.ObjectFormat != objFmt {
+			return fmt.Errorf("%w: persisted snapshot %q format %q != workspace %q format %q",
+				ErrObjectFormatMismatch, sid, ps.Meta.ObjectFormat, wsID, objFmt)
+		}
+	}
+
 	ws := &workspaceRecord{
 		id:                    m.WorkspaceID,
 		envID:                 m.EnvID,
@@ -1160,6 +1606,7 @@ func (b *GitBundleStore) ensureLoaded(wsID string) error {
 		gitCommonDir:          m.GitCommonDir,
 		privateGitDir:         m.PrivateGitDir,
 		privateBaseCommitOID:  m.PrivateBaseCommitOID,
+		objectFormat:          objFmt,
 		managedWorktree:       m.ManagedWorktree,
 		boundPolicy:           m.BoundPolicy.Canonical(),
 		boundSpecHash:         m.BoundSpecHash,
@@ -1174,7 +1621,11 @@ func (b *GitBundleStore) ensureLoaded(wsID string) error {
 	if _, exists := b.inner.workspaces[wsID]; !exists {
 		b.inner.workspaces[wsID] = ws
 		for sid, ps := range m.Snapshots {
-			b.inner.snapshots[sid] = fromPersistedSnapshot(ps)
+			rec := fromPersistedSnapshot(ps)
+			if rec.meta.ObjectFormat == "" {
+				rec.meta.ObjectFormat = objFmt
+			}
+			b.inner.snapshots[sid] = rec
 		}
 	}
 	b.inner.mu.Unlock()

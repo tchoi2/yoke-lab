@@ -135,31 +135,46 @@ func (b *GitBundleStore) workspaceLock(wsID string) *sync.Mutex {
 	return m
 }
 
-// Materialize validates the local source repository and ref with Item 1's restore
-// hardening (validateGitTreeBeforeCheckout), creates a Zone 1 shadow worktree and
-// private bare git object store, builds a git bundle of the baseline commit,
-// uploads it via C2 WorkspaceExecutor.Upload, extracts it inside the remote sandbox
-// via C2 WorkspaceExecutor.Exec, and captures + verifies the remote baseline snapshot
-// and `.git/` internals inventory.
-func (b *GitBundleStore) Materialize(ctx context.Context, req MaterializeReq) (MountHandle, error) {
+// PreparedMaterialize holds the Zone 1 host-side shadow checkout, private bare
+// object store, and verified hydrate bundle built strictly BEFORE creating a
+// remote sandbox so local workspace failures never spin up a remote sandbox.
+type PreparedMaterialize struct {
+	store          *GitBundleStore
+	WorkspaceID    string
+	ObjectFormat   string
+	remoteWorkDir  string
+	mountHandle    MountHandle
+	ws             *workspaceRecord
+	bundleBytes    []byte
+	bundleFetchRef string
+	bundleSHA      string
+	committed      bool
+}
+
+// Abort cleans up Zone 1 state allocated by PrepareMaterialize if remote
+// sandbox creation or ApplyPreparedMaterialize does not succeed.
+func (p *PreparedMaterialize) Abort() {
+	if p == nil || p.committed || p.store == nil {
+		return
+	}
+	p.committed = true
+	_ = p.store.inner.Cleanup(context.Background(), p.WorkspaceID)
+}
+
+// PrepareMaterialize performs all Zone 1 local workspace validation, object-format
+// detection, shadow checkout, private bare store initialization, and hydrate bundle
+// construction without contacting any remote sandbox driver.
+func (b *GitBundleStore) PrepareMaterialize(ctx context.Context, req MaterializeReq) (*PreparedMaterialize, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return MountHandle{}, err
+		return nil, err
 	}
 
 	wsID := strings.TrimSpace(req.WorkspaceID)
 	if wsID == "" {
 		wsID = "ws_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
-	}
-
-	execClient, err := b.resolveExecutor(ctx, wsID, strings.TrimSpace(req.EnvID))
-	if err != nil {
-		return MountHandle{}, err
-	}
-	if err := checkGitWorkspaceSupported(execClient); err != nil {
-		return MountHandle{}, err
 	}
 
 	remoteWorkDir := strings.TrimSpace(req.WorktreePath)
@@ -175,7 +190,7 @@ func (b *GitBundleStore) Materialize(ctx context.Context, req MaterializeReq) (M
 	if remoteWorkDir != "." {
 		normRemote, nerr := NormalizeRelPath(remoteWorkDir)
 		if nerr != nil {
-			return MountHandle{}, fmt.Errorf("%w: invalid remote work_dir %q: %v", ErrUnsafeRestore, remoteWorkDir, nerr)
+			return nil, fmt.Errorf("%w: invalid remote work_dir %q: %v", ErrUnsafeRestore, remoteWorkDir, nerr)
 		}
 		remoteWorkDir = normRemote
 	}
@@ -189,7 +204,7 @@ func (b *GitBundleStore) Materialize(ctx context.Context, req MaterializeReq) (M
 		for i, rb := range req.Bindings {
 			if mp := strings.TrimSpace(rb.MountPath); mp != "" && mp != "." {
 				if _, nerr := NormalizeRelPath(mp); nerr != nil {
-					return MountHandle{}, fmt.Errorf("%w: invalid binding mount_path %q: %v", ErrUnsafeRestore, mp, nerr)
+					return nil, fmt.Errorf("%w: invalid binding mount_path %q: %v", ErrUnsafeRestore, mp, nerr)
 				}
 			}
 			rb.MountPath = ""
@@ -212,7 +227,7 @@ func (b *GitBundleStore) Materialize(ctx context.Context, req MaterializeReq) (M
 
 	mh, err := b.inner.Materialize(ctx, innerReq)
 	if err != nil {
-		return MountHandle{}, err
+		return nil, err
 	}
 
 	cleanupOnErr := func() {
@@ -222,7 +237,7 @@ func (b *GitBundleStore) Materialize(ctx context.Context, req MaterializeReq) (M
 	ws, err := b.inner.getWorkspace(wsID)
 	if err != nil {
 		cleanupOnErr()
-		return MountHandle{}, err
+		return nil, err
 	}
 
 	ref := strings.TrimSpace(req.Ref)
@@ -236,16 +251,57 @@ func (b *GitBundleStore) Materialize(ctx context.Context, req MaterializeReq) (M
 	bundleBytes, bundleFetchRef, err := b.createHydrateBundle(ctx, ws, ref)
 	if err != nil {
 		cleanupOnErr()
-		return MountHandle{}, fmt.Errorf("create hydrate git bundle: %w", err)
+		return nil, fmt.Errorf("create hydrate git bundle: %w", err)
 	}
 	if int64(len(bundleBytes)) > b.cfg.MaxBundleBytes {
 		cleanupOnErr()
-		return MountHandle{}, fmt.Errorf("hydrate git bundle (%d bytes) exceeds max_bundle_bytes %d",
+		return nil, fmt.Errorf("hydrate git bundle (%d bytes) exceeds max_bundle_bytes %d",
 			len(bundleBytes), b.cfg.MaxBundleBytes)
 	}
 
 	sum := sha256.Sum256(bundleBytes)
 	bundleSHA := hex.EncodeToString(sum[:])
+
+	return &PreparedMaterialize{
+		store:          b,
+		WorkspaceID:    wsID,
+		ObjectFormat:   ws.objectFormat,
+		remoteWorkDir:  remoteWorkDir,
+		mountHandle:    mh,
+		ws:             ws,
+		bundleBytes:    bundleBytes,
+		bundleFetchRef: bundleFetchRef,
+		bundleSHA:      bundleSHA,
+	}, nil
+}
+
+// ApplyPreparedMaterialize uploads and extracts a host-prepared hydrate bundle into
+// execClient, verifies the hydrated remote working tree OID byte-for-byte against Zone 1,
+// and binds the remote workspace record. On error, prep.Abort() is invoked automatically.
+func (b *GitBundleStore) ApplyPreparedMaterialize(
+	ctx context.Context,
+	prep *PreparedMaterialize,
+	execClient executor.WorkspaceExecutor,
+) (MountHandle, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if prep == nil || prep.ws == nil {
+		return MountHandle{}, fmt.Errorf("%w: nil PreparedMaterialize", ErrInvalidRequest)
+	}
+	if execClient == nil {
+		prep.Abort()
+		return MountHandle{}, fmt.Errorf("%w: executor is required", ErrInvalidRequest)
+	}
+	if err := checkGitWorkspaceSupported(execClient); err != nil {
+		prep.Abort()
+		return MountHandle{}, err
+	}
+
+	wsID := prep.WorkspaceID
+	ws := prep.ws
+	mh := prep.mountHandle
+	remoteWorkDir := prep.remoteWorkDir
 
 	bundleDest := hydrateBundleFilename
 	if remoteWorkDir != "." {
@@ -254,22 +310,22 @@ func (b *GitBundleStore) Materialize(ctx context.Context, req MaterializeReq) (M
 
 	if _, err := execClient.Upload(ctx, executor.UploadReq{
 		DestPath: bundleDest,
-		Data:     bundleBytes,
+		Data:     prep.bundleBytes,
 		Mode:     0o600,
-		SHA256:   bundleSHA,
+		SHA256:   prep.bundleSHA,
 		IsBundle: true,
 	}); err != nil {
-		cleanupOnErr()
+		prep.Abort()
 		return MountHandle{}, fmt.Errorf("upload hydrate git bundle to remote sandbox: %w", err)
 	}
 
-	if err := extractHydrateBundleRemote(ctx, execClient, remoteWorkDir, bundleFetchRef); err != nil {
+	if err := extractHydrateBundleRemote(ctx, execClient, remoteWorkDir, prep.bundleFetchRef, ws.objectFormat); err != nil {
 		// Best-effort cleanup of uploaded bundle inside remote sandbox on failure.
 		_, _ = execClient.Exec(context.Background(), executor.ExecReq{
 			Cwd:  remoteWorkDir,
 			Argv: []string{"rm", "-f", hydrateBundleFilename},
 		})
-		cleanupOnErr()
+		prep.Abort()
 		return MountHandle{}, fmt.Errorf("extract hydrate git bundle in remote sandbox: %w", err)
 	}
 
@@ -278,27 +334,27 @@ func (b *GitBundleStore) Materialize(ctx context.Context, req MaterializeReq) (M
 	// and that required `.git/` internals were returned with expected baseline entry kinds.
 	remoteCaptured, remoteInternals, err := b.downloadAndHashRemote(ctx, ws, execClient, remoteWorkDir)
 	if err != nil {
-		cleanupOnErr()
+		prep.Abort()
 		return MountHandle{}, fmt.Errorf("verify hydrated remote baseline: %w", err)
 	}
 	if dotGitEnt, ok := remoteInternals.Entries["remote:.git"]; !ok || dotGitEnt.Kind != "dir" {
-		cleanupOnErr()
+		prep.Abort()
 		return MountHandle{}, fmt.Errorf("%w: hydrated remote baseline missing .git directory entry", ErrUnsafeRestore)
 	}
 	if headEnt, ok := remoteInternals.Entries["remote:.git/HEAD"]; !ok || headEnt.Kind != "file" {
-		cleanupOnErr()
+		prep.Abort()
 		return MountHandle{}, fmt.Errorf("%w: hydrated remote baseline missing .git/HEAD file entry", ErrUnsafeRestore)
 	}
 	if cfgEnt, ok := remoteInternals.Entries["remote:.git/config"]; !ok || cfgEnt.Kind != "file" {
-		cleanupOnErr()
+		prep.Abort()
 		return MountHandle{}, fmt.Errorf("%w: hydrated remote baseline missing .git/config file entry", ErrUnsafeRestore)
 	}
 	if len(remoteCaptured.forbiddenGitPaths) > 0 || len(remoteCaptured.forbiddenBackslashPaths) > 0 {
-		cleanupOnErr()
+		prep.Abort()
 		return MountHandle{}, fmt.Errorf("%w: hydrated remote baseline contains forbidden paths", ErrUnsafeRestore)
 	}
 	if remoteCaptured.treeOID != mh.BaseTreeOID {
-		cleanupOnErr()
+		prep.Abort()
 		return MountHandle{}, fmt.Errorf("%w: hydrated remote tree OID %s does not match Zone 1 baseline %s",
 			ErrUnsafeRestore, remoteCaptured.treeOID, mh.BaseTreeOID)
 	}
@@ -322,7 +378,7 @@ func (b *GitBundleStore) Materialize(ctx context.Context, req MaterializeReq) (M
 
 	if b.persistsSnapshots() {
 		if perr := b.saveWorkspaceManifest(wsID, remoteWorkDir); perr != nil {
-			cleanupOnErr()
+			prep.Abort()
 			b.mu.Lock()
 			delete(b.remotes, wsID)
 			b.mu.Unlock()
@@ -330,8 +386,44 @@ func (b *GitBundleStore) Materialize(ctx context.Context, req MaterializeReq) (M
 		}
 	}
 
+	prep.committed = true
 	mh.WorktreePath = remoteWorkDir
 	return mh, nil
+}
+
+// Materialize validates the local source repository and ref with Item 1's restore
+// hardening (validateGitTreeBeforeCheckout), creates a Zone 1 shadow worktree and
+// private bare git object store, builds a git bundle of the baseline commit,
+// uploads it via C2 WorkspaceExecutor.Upload, extracts it inside the remote sandbox
+// via C2 WorkspaceExecutor.Exec, and captures + verifies the remote baseline snapshot
+// and `.git/` internals inventory.
+func (b *GitBundleStore) Materialize(ctx context.Context, req MaterializeReq) (MountHandle, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return MountHandle{}, err
+	}
+
+	wsID := strings.TrimSpace(req.WorkspaceID)
+	if wsID == "" {
+		wsID = "ws_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
+	}
+	req.WorkspaceID = wsID
+
+	execClient, err := b.resolveExecutor(ctx, wsID, strings.TrimSpace(req.EnvID))
+	if err != nil {
+		return MountHandle{}, err
+	}
+	if err := checkGitWorkspaceSupported(execClient); err != nil {
+		return MountHandle{}, err
+	}
+
+	prep, err := b.PrepareMaterialize(ctx, req)
+	if err != nil {
+		return MountHandle{}, err
+	}
+	return b.ApplyPreparedMaterialize(ctx, prep, execClient)
 }
 
 // Snapshot validates the single-writer session LeaseFence fail-closed (D4.4),
@@ -619,6 +711,9 @@ func (b *GitBundleStore) createHydrateBundle(ctx context.Context, ws *workspaceR
 			if rerr != nil {
 				return nil, "", rerr
 			}
+			if verr := verifyBundleObjectFormat(raw, ws.objectFormat); verr != nil {
+				return nil, "", verr
+			}
 			return raw, bundleRef, nil
 		}
 	}
@@ -642,10 +737,24 @@ func (b *GitBundleStore) createHydrateBundle(ctx context.Context, ws *workspaceR
 	if err != nil {
 		return nil, "", err
 	}
+	if verr := verifyBundleObjectFormat(raw, ws.objectFormat); verr != nil {
+		return nil, "", verr
+	}
 	return raw, fallbackRef, nil
 }
 
-func extractHydrateBundleRemote(ctx context.Context, ex executor.WorkspaceExecutor, remoteWorkDir, bundleFetchRef string) error {
+func extractHydrateBundleRemote(ctx context.Context, ex executor.WorkspaceExecutor, remoteWorkDir, bundleFetchRef, objectFormat string) error {
+	fmtName, err := validateObjectFormat(objectFormat)
+	if err != nil {
+		return err
+	}
+	if err := checkRemoteGitSupportsFormat(ctx, ex, remoteWorkDir, fmtName); err != nil {
+		return err
+	}
+	initFmtArgs, err := gitInitObjectFormatArgs(fmtName)
+	if err != nil {
+		return err
+	}
 	gitHardened := []string{
 		"git",
 		"-c", "core.hooksPath=/dev/null",
@@ -665,6 +774,9 @@ func extractHydrateBundleRemote(ctx context.Context, ex executor.WorkspaceExecut
 		"GIT_NO_REPLACE_OBJECTS": "1",
 		"GIT_GRAFT_FILE":         "/dev/null",
 		"GIT_TERMINAL_PROMPT":    "0",
+	}
+	if fmtName == ObjectFormatSHA1 {
+		gitEnv["GIT_DEFAULT_HASH"] = ObjectFormatSHA1
 	}
 
 	runStep := func(label string, argv []string) error {
@@ -698,7 +810,9 @@ func extractHydrateBundleRemote(ctx context.Context, ex executor.WorkspaceExecut
 		return fmt.Errorf("verify clean remote target directory exited %d: %s", preCheck.ExitCode, strings.TrimSpace(preCheck.Stderr+preCheck.Stdout))
 	}
 
-	if err := runStep("remote git init", append(append([]string(nil), gitHardened...), "init", "-q", "--template=")); err != nil {
+	initArgs := append(append([]string(nil), gitHardened...), "init", "-q", "--template=")
+	initArgs = append(initArgs, initFmtArgs...)
+	if err := runStep("remote git init", initArgs); err != nil {
 		return err
 	}
 	if err := runStep("remote git fetch bundle", append(append([]string(nil), gitHardened...), "fetch", "-q", hydrateBundleFilename, bundleFetchRef)); err != nil {
@@ -776,6 +890,7 @@ func (b *GitBundleStore) captureRemoteSnapshot(
 			StorageRef:       captured.treeOID,
 			TreeOID:          captured.treeOID,
 			CommitOID:        snapCommitOID,
+			ObjectFormat:     ws.objectFormat,
 			GitInternalsHash: gitInternals.Digest,
 			FenceToken:       fenceToken,
 			CreatedAt:        now,
@@ -989,7 +1104,7 @@ func (b *GitBundleStore) downloadAndHashRemote(
 		seenTreePaths[normRel] = true
 
 		if e.Kind == "symlink" {
-			oid, berr := writeLooseGitBlob(ws.privateGitDir, []byte(e.SymlinkTarget))
+			oid, berr := writeLooseGitBlob(ws.privateGitDir, ws.objectFormat, []byte(e.SymlinkTarget))
 			if berr != nil {
 				return capturedTree{}, nil, fmt.Errorf("hash remote symlink %q: %w", normRel, berr)
 			}
@@ -999,7 +1114,7 @@ func (b *GitBundleStore) downloadAndHashRemote(
 			continue
 		}
 
-		oid, berr := writeLooseGitBlob(ws.privateGitDir, e.Data)
+		oid, berr := writeLooseGitBlob(ws.privateGitDir, ws.objectFormat, e.Data)
 		if berr != nil {
 			return capturedTree{}, nil, fmt.Errorf("hash remote file %q: %w", normRel, berr)
 		}
@@ -1013,10 +1128,14 @@ func (b *GitBundleStore) downloadAndHashRemote(
 	}
 
 	// Fail closed if required `.git` internals are missing (defeats drivers that ignore
-	// IncludeGitInternals: true as well as remote `.git/` deletion or tampering).
-	for _, reqKey := range []string{"remote:.git", "remote:.git/HEAD", "remote:.git/config"} {
-		if _, ok := gitInv.Entries[reqKey]; !ok {
-			return capturedTree{}, nil, fmt.Errorf("%w: remote workspace snapshot missing required %s internal entry", ErrUnsafeRestore, strings.TrimPrefix(reqKey, "remote:"))
+	// IncludeGitInternals: true as well as remote `.git/` deletion or tampering), EXCEPT
+	// when a sha256 workspace was explicitly rehydrated via direct tree-only fallback on
+	// an old-git sandbox image where no `.git` directory is created.
+	if !ws.allowAbsentRemoteGitDir {
+		for _, reqKey := range []string{"remote:.git", "remote:.git/HEAD", "remote:.git/config"} {
+			if _, ok := gitInv.Entries[reqKey]; !ok {
+				return capturedTree{}, nil, fmt.Errorf("%w: remote workspace snapshot missing required %s internal entry", ErrUnsafeRestore, strings.TrimPrefix(reqKey, "remote:"))
+			}
 		}
 	}
 

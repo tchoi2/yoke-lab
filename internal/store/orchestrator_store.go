@@ -329,6 +329,7 @@ func migrateOrchestratorSchema(db *sql.DB) error {
 		`ALTER TABLE agents ADD COLUMN pending_rollover_harness TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE agents ADD COLUMN pending_rollover_reason TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE inbox ADD COLUMN available_at TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE inbox ADD COLUMN fail_reason TEXT NOT NULL DEFAULT ''`,
 	}
 	for _, stmt := range alterStmts {
 		if _, err := db.Exec(stmt); err != nil {
@@ -336,6 +337,9 @@ func migrateOrchestratorSchema(db *sql.DB) error {
 				return fmt.Errorf("orchestrator alter (%s): %w", stmt, err)
 			}
 		}
+	}
+	if err := migrateInboxStateCheckAllowFailed(db); err != nil {
+		return fmt.Errorf("migrate inbox state check: %w", err)
 	}
 	if _, err := db.Exec(orchestratorSchemaSQL); err != nil {
 		return fmt.Errorf("create orchestrator schema: %w", err)
@@ -500,17 +504,65 @@ func (d *DaemonStore) GetSpecBlobByHash(hashOrPrefix string) (SpecBlob, error) {
 	return matches[0], nil
 }
 
+func migrateInboxStateCheckAllowFailed(db *sql.DB) error {
+	var ddl string
+	if err := db.QueryRow(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'inbox'`).Scan(&ddl); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	if strings.Contains(ddl, "'failed'") {
+		return nil
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	stmts := []string{
+		`CREATE TABLE inbox_v2 (
+			id              INTEGER PRIMARY KEY AUTOINCREMENT,
+			agent_id        TEXT NOT NULL REFERENCES agents(id),
+			sender_id       TEXT NOT NULL DEFAULT '',
+			mode            TEXT NOT NULL DEFAULT 'follow_up' CHECK (mode IN ('steer','follow_up','park','report')),
+			urgency         TEXT NOT NULL DEFAULT 'batch' CHECK (urgency IN ('immediate','batch','passive')),
+			idempotency_key TEXT NOT NULL DEFAULT '',
+			dedupe_key      TEXT NOT NULL DEFAULT '',
+			body            TEXT NOT NULL,
+			state           TEXT NOT NULL DEFAULT 'queued' CHECK (state IN ('queued','delivered','dropped','expired','failed')),
+			fail_reason     TEXT NOT NULL DEFAULT '',
+			available_at    TEXT NOT NULL DEFAULT '',
+			created_at      TEXT NOT NULL,
+			delivered_at    TEXT NOT NULL DEFAULT ''
+		)`,
+		`INSERT INTO inbox_v2 (id, agent_id, sender_id, mode, urgency, idempotency_key, dedupe_key, body, state, fail_reason, available_at, created_at, delivered_at)
+		 SELECT id, agent_id, sender_id, mode, urgency, idempotency_key, dedupe_key, body, state, fail_reason, available_at, created_at, delivered_at FROM inbox`,
+		`DROP TABLE inbox`,
+		`ALTER TABLE inbox_v2 RENAME TO inbox`,
+		`CREATE INDEX IF NOT EXISTS idx_inbox_agent_state ON inbox(agent_id, state, id)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_inbox_idempotency ON inbox(agent_id, idempotency_key) WHERE idempotency_key <> ''`,
+		`CREATE INDEX IF NOT EXISTS idx_inbox_agent_dedupe ON inbox(agent_id, state, dedupe_key) WHERE state = 'queued' AND dedupe_key <> ''`,
+	}
+	for _, s := range stmts {
+		if _, err := tx.Exec(s); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 func scanInboxItem(scanner interface{ Scan(...any) error }) (InboxItem, error) {
 	var it InboxItem
 	err := scanner.Scan(
 		&it.ID, &it.AgentID, &it.SenderID, &it.Mode, &it.Urgency,
 		&it.IdempotencyKey, &it.DedupeKey, &it.Body, &it.State,
-		&it.AvailableAt, &it.CreatedAt, &it.DeliveredAt,
+		&it.FailReason, &it.AvailableAt, &it.CreatedAt, &it.DeliveredAt,
 	)
 	return it, err
 }
 
-const inboxSelectCols = `id, agent_id, sender_id, mode, urgency, idempotency_key, dedupe_key, body, state, available_at, created_at, delivered_at`
+const inboxSelectCols = `id, agent_id, sender_id, mode, urgency, idempotency_key, dedupe_key, body, state, fail_reason, available_at, created_at, delivered_at`
 
 func upsertWakeTimerTx(tx *sql.Tx, agentID, kind, dedupeKey, payloadJSON, wakeAtStr, nowStr string, keepEarliest bool) error {
 	if strings.TrimSpace(payloadJSON) == "" {
@@ -971,6 +1023,67 @@ func (d *DaemonStore) DrainAgentInboxUpTo(fence LeaderFence, agentID string, max
 		return nil, err
 	}
 	_ = rows.Close()
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
+// FailAgentQueuedInbox atomically marks all queued inbox items for agentID as 'failed'
+// with reason and cancels any pending wake/batch_flush timers under the leader fence so
+// an agent that has failed permanently or exhausted retries never loops forever.
+func (d *DaemonStore) FailAgentQueuedInbox(fence LeaderFence, agentID, reason string, now time.Time) ([]InboxItem, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStr := formatLeaseTime(now)
+	reason = strings.TrimSpace(reason)
+
+	tx, err := d.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := assertLeaderFenceTx(tx, fence, nowStr); err != nil {
+		return nil, err
+	}
+
+	rows, err := tx.Query(`
+		UPDATE inbox
+		SET state = 'failed', fail_reason = ?, delivered_at = ?
+		WHERE agent_id = ? AND state = 'queued'
+		RETURNING `+inboxSelectCols,
+		reason, nowStr, agentID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	var out []InboxItem
+	for rows.Next() {
+		it, serr := scanInboxItem(rows)
+		if serr != nil {
+			_ = rows.Close()
+			return nil, serr
+		}
+		out = append(out, it)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	_ = rows.Close()
+
+	if _, err := tx.Exec(`
+		UPDATE wake_timers
+		SET fired_at = ?
+		WHERE agent_id = ? AND kind IN ('wake', 'batch_flush') AND fired_at = ''`,
+		nowStr, agentID,
+	); err != nil {
+		return nil, err
+	}
 
 	if err := tx.Commit(); err != nil {
 		return nil, err
@@ -3073,7 +3186,40 @@ func (d *DaemonStore) ListRemoteAgentsForReconcile() ([]RemoteAgentEnvironment, 
 		return nil, err
 	}
 	defer rows.Close()
+	return scanRemoteAgentEnvironments(rows)
+}
 
+// ListRemoteEnvironmentsWithErrors returns all non-retired remote-placed agents whose active
+// environment is not reap_pending and has a non-empty last_error (including sleeping/blocked
+// fail-fast agents with no sandbox_id/remote_ref), strictly for GET /v1/status diagnostics.
+func (d *DaemonStore) ListRemoteEnvironmentsWithErrors() ([]RemoteAgentEnvironment, error) {
+	rows, err := d.db.Query(`
+		SELECT a.id, a.name, a.kind, a.spec_ref, a.spec_pin, a.charter, a.founding_task_id, a.active_session_id,
+		       a.harness, a.origin, a.state, a.blocked, a.blocked_kind, a.blocked_payload_json, a.blocked_at, a.idle_warm_until,
+		       a.depth, a.budget_usd, a.allocated_child_budget_usd, a.total_cost_usd,
+		       a.pending_rollover_mode, a.pending_rollover_harness, a.pending_rollover_reason,
+		       a.created_at, a.updated_at, a.retired_at,
+		       e.id, e.workspace_id, e.kind, e.root_path, e.driver_name, e.sandbox_id, e.remote_ref,
+		       e.egress_profile, e.repo_ref, e.last_snapshot_id, e.state, e.last_error,
+		       e.work_lost, e.work_lost_kind, e.work_lost_summary, e.work_lost_at, e.created_at, e.updated_at
+		FROM agents a
+		JOIN workspace_mounts wm ON wm.agent_id = a.id AND wm.active = 1
+		JOIN environments e ON e.id = wm.environment_id
+		WHERE e.kind = ?
+		  AND a.state <> 'retired'
+		  AND e.state <> 'reap_pending'
+		  AND e.last_error <> ''
+		ORDER BY e.updated_at DESC, a.id ASC`,
+		EnvKindRemoteSandbox,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanRemoteAgentEnvironments(rows)
+}
+
+func scanRemoteAgentEnvironments(rows *sql.Rows) ([]RemoteAgentEnvironment, error) {
 	out := []RemoteAgentEnvironment{}
 	for rows.Next() {
 		var a Agent

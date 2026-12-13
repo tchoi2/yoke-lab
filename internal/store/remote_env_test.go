@@ -199,3 +199,131 @@ func TestRemoteEnvironmentMigrationIdempotentAndRoundTrip(t *testing.T) {
 		t.Fatalf("expected 0 rows after retired reap_pending cleared, got %+v err=%v", retListAfter, err)
 	}
 }
+
+func TestInboxFailedStateMigrationAndFailAgentQueuedInbox(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy-inbox.db")
+
+	// Seed a legacy DB whose inbox table has the pre-PR CHECK constraint without 'failed' and without fail_reason.
+	legacyDB, err := sql.Open("sqlite", "file:"+dbPath)
+	if err != nil {
+		t.Fatalf("open legacy sqlite: %v", err)
+	}
+	if _, err := legacyDB.Exec(`
+		CREATE TABLE agents (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL DEFAULT '',
+			kind TEXT NOT NULL DEFAULT 'worker',
+			harness TEXT NOT NULL DEFAULT 'tawl-native',
+			state TEXT NOT NULL DEFAULT 'sleeping',
+			active_session_id TEXT NOT NULL DEFAULT '',
+			founding_task_id TEXT NOT NULL DEFAULT '',
+			budget_usd REAL NOT NULL DEFAULT 0.0,
+			total_cost_usd REAL NOT NULL DEFAULT 0.0,
+			blocked INTEGER NOT NULL DEFAULT 0,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		);
+		CREATE TABLE inbox (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			agent_id TEXT NOT NULL REFERENCES agents(id),
+			sender_id TEXT NOT NULL DEFAULT '',
+			mode TEXT NOT NULL DEFAULT 'follow_up' CHECK (mode IN ('steer','follow_up','park','report')),
+			urgency TEXT NOT NULL DEFAULT 'batch' CHECK (urgency IN ('immediate','batch','passive')),
+			idempotency_key TEXT NOT NULL DEFAULT '',
+			dedupe_key TEXT NOT NULL DEFAULT '',
+			body TEXT NOT NULL,
+			state TEXT NOT NULL DEFAULT 'queued' CHECK (state IN ('queued','delivered','dropped','expired')),
+			created_at TEXT NOT NULL,
+			delivered_at TEXT NOT NULL DEFAULT ''
+		);
+		INSERT INTO agents (id, name, created_at, updated_at) VALUES ('agt_leg', 'leg', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+		INSERT INTO inbox (agent_id, mode, urgency, body, state, created_at) VALUES ('agt_leg', 'follow_up', 'immediate', 'legacy msg', 'queued', '2026-01-01T00:00:00Z');
+	`); err != nil {
+		_ = legacyDB.Close()
+		t.Fatalf("seed legacy inbox: %v", err)
+	}
+	_ = legacyDB.Close()
+
+	ds, err := OpenDaemonStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenDaemonStore(migrated): %v", err)
+	}
+	defer ds.Close()
+
+	now := time.Now().UTC()
+	lease, err := ds.AcquireSessionLease(LeaderLeaseKey, "orch-mig", "orchestrator", 30*time.Second, now)
+	if err != nil {
+		t.Fatalf("AcquireSessionLease: %v", err)
+	}
+	fence := LeaderFence{LeaseKey: LeaderLeaseKey, HolderID: lease.HolderID, FenceToken: lease.FenceToken}
+
+	failed, err := ds.FailAgentQueuedInbox(fence, "agt_leg", "invalid git ref", now)
+	if err != nil {
+		t.Fatalf("FailAgentQueuedInbox: %v", err)
+	}
+	if len(failed) != 1 || failed[0].State != "failed" || failed[0].FailReason != "invalid git ref" || failed[0].Body != "legacy msg" {
+		t.Fatalf("unexpected failed inbox rows: %+v", failed)
+	}
+	if cnt, err := ds.CountQueuedInbox("agt_leg"); err != nil || cnt != 0 {
+		t.Fatalf("expected 0 queued inbox items after fail, got cnt=%d err=%v", cnt, err)
+	}
+}
+
+// TestListRemoteEnvironmentsWithErrors_IncludesPreSandboxFailFast pins S1:
+// a sleeping/blocked fail-fast remote agent with NO sandbox_id/remote_ref and
+// env.state='error', last_error!=” MUST NOT be added to ListRemoteAgentsForReconcile
+// (keeping reconcile tight) and MUST be returned by ListRemoteEnvironmentsWithErrors.
+func TestListRemoteEnvironmentsWithErrors_IncludesPreSandboxFailFast(t *testing.T) {
+	ds, err := OpenDaemonStore(filepath.Join(t.TempDir(), "s1-status.db"))
+	if err != nil {
+		t.Fatalf("OpenDaemonStore: %v", err)
+	}
+	defer ds.Close()
+
+	now := time.Now().UTC()
+	lease, err := ds.AcquireSessionLease(LeaderLeaseKey, "orch-s1", "orchestrator", 30*time.Second, now)
+	if err != nil {
+		t.Fatalf("AcquireSessionLease: %v", err)
+	}
+	fence := LeaderFence{LeaseKey: LeaderLeaseKey, HolderID: lease.HolderID, FenceToken: lease.FenceToken}
+
+	det, err := ds.SpawnManagedAgent(fence, SpawnManagedAgentReq{
+		Agent:           Agent{ID: "agt_s1_failfast", Name: "failfast", Harness: "tawl-native", State: AgentStateSleeping},
+		WorkDir:         "/tmp/broken-repo",
+		EnvironmentKind: EnvKindRemoteSandbox,
+		DriverName:      "cloud",
+		WorkspaceID:     "ws_s1_failfast",
+		IsolationLevel:  "I3",
+	}, now)
+	if err != nil {
+		t.Fatalf("SpawnManagedAgent: %v", err)
+	}
+	if err := ds.UpdateEnvironmentBindingFenced(fence, det.Environment.ID, "", "", "error", "invalid git ref: refs/heads/missing", now.Add(time.Second)); err != nil {
+		t.Fatalf("UpdateEnvironmentBindingFenced: %v", err)
+	}
+	if err := ds.CommitTurnOutcome(fence, CommitTurnOutcomeReq{
+		AgentID:     "agt_s1_failfast",
+		State:       AgentStateSleeping,
+		Blocked:     true,
+		BlockedKind: "launch_failed",
+		BlockedAt:   now.Add(time.Second),
+	}, now.Add(time.Second)); err != nil {
+		t.Fatalf("CommitTurnOutcome: %v", err)
+	}
+
+	reconcileRows, err := ds.ListRemoteAgentsForReconcile()
+	if err != nil {
+		t.Fatalf("ListRemoteAgentsForReconcile: %v", err)
+	}
+	if len(reconcileRows) != 0 {
+		t.Fatalf("S1: fail-fast sleeping agent with no sandbox MUST NOT widen ListRemoteAgentsForReconcile, got %+v", reconcileRows)
+	}
+
+	errRows, err := ds.ListRemoteEnvironmentsWithErrors()
+	if err != nil {
+		t.Fatalf("ListRemoteEnvironmentsWithErrors: %v", err)
+	}
+	if len(errRows) != 1 || errRows[0].Agent.ID != "agt_s1_failfast" || errRows[0].Environment.State != "error" || errRows[0].Environment.SandboxID != "" || errRows[0].Environment.LastError != "invalid git ref: refs/heads/missing" {
+		t.Fatalf("S1: ListRemoteEnvironmentsWithErrors missing fail-fast agent, got %+v", errRows)
+	}
+}

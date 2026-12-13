@@ -133,6 +133,8 @@ func writeAgentInspect(w io.Writer, d store.AgentDetail) {
 			stateLabel = "degraded [WARNING]"
 		case "reap_pending":
 			stateLabel = "reap_pending [WARNING: awaiting sandbox teardown]"
+		case "error":
+			stateLabel = "error [ERROR]"
 		}
 		fmt.Fprintf(w, "Env:     %s kind=%s state=%s\n", env.ID, env.Kind, stateLabel)
 		isRemote := env.Kind == store.EnvKindRemoteSandbox || env.DriverName != "" || env.SandboxID != "" || env.RemoteRef != "" || env.LastSnapshotID != ""

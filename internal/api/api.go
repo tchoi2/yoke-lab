@@ -243,6 +243,21 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 				})
 			}
 		}
+		if errRows, err := ds.ListRemoteEnvironmentsWithErrors(); err == nil {
+			for _, row := range errRows {
+				st.RemoteEnvironmentErrors = append(st.RemoteEnvironmentErrors, sessionmanager.RemoteEnvironmentError{
+					AgentID:    row.Agent.ID,
+					AgentName:  row.Agent.Name,
+					AgentState: string(row.Agent.State),
+					EnvID:      row.Environment.ID,
+					EnvState:   row.Environment.State,
+					DriverName: row.Environment.DriverName,
+					SandboxID:  row.Environment.SandboxID,
+					LastError:  row.Environment.LastError,
+					UpdatedAt:  row.Environment.UpdatedAt,
+				})
+			}
+		}
 		if notices, err := ds.ListWorkLostNotices("", 50); err == nil && len(notices) > 0 {
 			st.WorkLostCount = len(notices)
 			st.WorkLostNotices = notices

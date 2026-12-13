@@ -793,6 +793,16 @@ func cmdServe(args []string) error {
 	}
 	defer ocAdp.Close()
 
+	if gitWarn, gerr := workspace.ValidateHostGitForPersistedWorkspaces(
+		serveCtx,
+		filepath.Join(cfg.DataDir, "workspace-objects"),
+		filepath.Join(cfg.DataDir, "remote-workspace-objects"),
+	); gerr != nil {
+		return fmt.Errorf("host git compatibility check failed: %w", gerr)
+	} else if gitWarn != "" {
+		fmt.Fprintf(os.Stderr, "tawl: warning: %s\n", gitWarn)
+	}
+
 	wsStore := newProductionWorkspaceStore(cfg, dstore)
 	defer func() { _ = wsStore.Close(context.Background()) }()
 

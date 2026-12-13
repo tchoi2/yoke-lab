@@ -187,3 +187,52 @@ func TestViewCLILSInspectAndOpenDryRun(t *testing.T) {
 		t.Fatal("expected error when override dir contains profile with secret env")
 	}
 }
+
+func TestStatusAndInspectSurfaceRemoteLastError(t *testing.T) {
+	var statusBuf bytes.Buffer
+	writeStatusText(&statusBuf, sessionmanager.ManagerStatus{
+		RemoteEnvironmentErrors: []sessionmanager.RemoteEnvironmentError{
+			{
+				AgentID:    "agt_err_1",
+				AgentState: "sleeping",
+				EnvID:      "env_err_1",
+				EnvState:   "error",
+				DriverName: "remote-cloud",
+				LastError:  "invalid git ref: refs/heads/missing",
+			},
+		},
+	})
+	out := statusBuf.String()
+	if !strings.Contains(out, "Remote environment errors (1):") ||
+		!strings.Contains(out, "agt_err_1") ||
+		!strings.Contains(out, "state=error") ||
+		!strings.Contains(out, "invalid git ref: refs/heads/missing") {
+		t.Fatalf("status output did not surface remote last_error:\n%s", out)
+	}
+
+	var inspectBuf bytes.Buffer
+	writeAgentInspect(&inspectBuf, store.AgentDetail{
+		Agent: store.Agent{
+			ID:          "agt_err_1",
+			Name:        "worker-1",
+			Kind:        "worker",
+			Harness:     "tawl-native",
+			State:       store.AgentStateSleeping,
+			Blocked:     true,
+			BlockedKind: "launch_failed",
+		},
+		Environment: &store.Environment{
+			ID:         "env_err_1",
+			Kind:       store.EnvKindRemoteSandbox,
+			DriverName: "remote-cloud",
+			State:      "error",
+			LastError:  "invalid git ref: refs/heads/missing",
+		},
+	})
+	insp := inspectBuf.String()
+	if !strings.Contains(insp, "state=error [ERROR]") ||
+		!strings.Contains(insp, "Last error:    invalid git ref: refs/heads/missing") ||
+		!strings.Contains(insp, "Blocked: launch_failed") {
+		t.Fatalf("inspect output did not surface error state and last_error:\n%s", insp)
+	}
+}

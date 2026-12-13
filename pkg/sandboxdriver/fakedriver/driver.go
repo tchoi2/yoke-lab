@@ -66,6 +66,7 @@ type Config struct {
 	FaultStatusMalformed bool
 	FaultStatusUnknown   bool
 	FaultDestroyError    bool
+	FaultUploadError     bool
 	FaultCrashAfterCalls int
 	FaultCrashOnMethod   string
 	FaultProtocolVersion string
@@ -252,6 +253,7 @@ func RunCLI(args []string, in io.Reader, out io.Writer, errOut io.Writer) error 
 	faultStatusMalformed := fs.Bool("fault-status-malformed", false, "Fault injection: return invalid state on sandbox.status")
 	faultStatusUnknown := fs.Bool("fault-status-unknown", false, "Fault injection: return valid RPC success with state=unknown on sandbox.status")
 	faultDestroyErr := fs.Bool("fault-destroy-error", false, "Fault injection: return RPC error on sandbox.destroy")
+	faultUploadErr := fs.Bool("fault-upload-error", false, "Fault injection: return RPC error on fs.upload")
 	faultCrashAfter := fs.Int("fault-crash-after", 0, "Fault injection: exit abruptly after N RPC requests")
 	faultCrashMethod := fs.String("fault-crash-on-method", "", "Fault injection: exit abruptly when receiving method")
 	faultProtoVer := fs.String("fault-protocol-version", "", "Fault injection: return mismatched protocol_version in handshake")
@@ -303,6 +305,7 @@ func RunCLI(args []string, in io.Reader, out io.Writer, errOut io.Writer) error 
 	cfg.FaultStatusMalformed = *faultStatusMalformed
 	cfg.FaultStatusUnknown = *faultStatusUnknown
 	cfg.FaultDestroyError = *faultDestroyErr
+	cfg.FaultUploadError = *faultUploadErr
 	cfg.FaultCrashAfterCalls = *faultCrashAfter
 	cfg.FaultCrashOnMethod = strings.TrimSpace(*faultCrashMethod)
 	cfg.FaultProtocolVersion = strings.TrimSpace(*faultProtoVer)
@@ -1086,6 +1089,9 @@ func (d *Driver) FSEdit(_ context.Context, req sandboxdriver.FSEditReq) (sandbox
 }
 
 func (d *Driver) FSUpload(_ context.Context, req sandboxdriver.FSUploadReq) (sandboxdriver.FSUploadResp, error) {
+	if d.cfg.FaultUploadError {
+		return sandboxdriver.FSUploadResp{}, &sandboxdriver.RPCError{Code: sandboxdriver.ErrCodeInternal, Message: "simulated fs.upload error"}
+	}
 	if d.cfg.DisableGitWorkspace && req.IsBundle {
 		return sandboxdriver.FSUploadResp{}, fmt.Errorf("%w: git_workspace capability is disabled", sandboxdriver.ErrNotSupported)
 	}

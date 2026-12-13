@@ -22,6 +22,11 @@ const (
 	SnapshotKindFilesystem = "filesystem"
 	// SnapshotKindMemory captures memory-backed sandbox state (post-v1).
 	SnapshotKindMemory = "memory"
+
+	// ObjectFormatSHA1 is the legacy 160-bit git object format.
+	ObjectFormatSHA1 = "sha1"
+	// ObjectFormatSHA256 is the 256-bit git object format (requires git >= 2.29).
+	ObjectFormatSHA256 = "sha256"
 )
 
 var (
@@ -59,6 +64,20 @@ var (
 	// ErrPolicyMismatch is returned by Diff or ExportGit when a request supplies a
 	// PathPolicy or SpecHash that differs from the policy bound at Materialize.
 	ErrPolicyMismatch = errors.New("request policy does not match bound workspace policy")
+
+	// ErrObjectFormatMismatch is returned when a git repository, bundle, or private
+	// object store has a different object format than the workspace's recorded format.
+	ErrObjectFormatMismatch = errors.New("git object format mismatch")
+
+	// ErrGitVersionUnsupported is returned when the host or remote git binary is too
+	// old to support a repository's object format (e.g. sha256 requires git >= 2.29).
+	ErrGitVersionUnsupported = errors.New("git version does not support required object format")
+
+	// ErrRepoNotFound is returned when the source repository path does not exist or is not a git repo.
+	ErrRepoNotFound = errors.New("git repository not found")
+
+	// ErrInvalidRef is returned when a requested git ref cannot be resolved in the source repository.
+	ErrInvalidRef = errors.New("invalid git ref")
 )
 
 // WorkspaceStore is the canonical 6-method Contract C3 seam (Component #4).
@@ -139,6 +158,7 @@ type MountHandle struct {
 	BaseSnapshotID string     `json:"base_snapshot_id"`
 	BaseCommitOID  string     `json:"base_commit_oid,omitempty"`
 	BaseTreeOID    string     `json:"base_tree_oid"`
+	ObjectFormat   string     `json:"object_format,omitempty"`
 	BoundPolicy    PathPolicy `json:"bound_policy"`
 	BoundSpecHash  string     `json:"bound_spec_hash,omitempty"`
 	CreatedAt      time.Time  `json:"created_at"`
@@ -162,6 +182,7 @@ type Snapshot struct {
 	StorageRef       string    `json:"storage_ref"` // git tree OID
 	TreeOID          string    `json:"tree_oid"`
 	CommitOID        string    `json:"commit_oid,omitempty"`
+	ObjectFormat     string    `json:"object_format,omitempty"`
 	GitInternalsHash string    `json:"git_internals_hash,omitempty"`
 	FenceToken       int64     `json:"fence_token"`
 	CreatedAt        time.Time `json:"created_at"`

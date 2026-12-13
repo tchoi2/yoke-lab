@@ -1219,6 +1219,16 @@ permission_mode = "bypassPermissions"
 		stShut.WorkLostNotices[0].AgentID != agtShut || stShut.WorkLostNotices[0].Kind != "shutdown_unsnapshotted" {
 		t.Fatalf("expected shutdown_unsnapshotted notice in /v1/status, got count=%d notices=%+v", stShut.WorkLostCount, stShut.WorkLostNotices)
 	}
+	foundEnvErr := false
+	for _, re := range stShut.RemoteEnvironmentErrors {
+		if re.AgentID == agtShut && re.LastError != "" {
+			foundEnvErr = true
+			break
+		}
+	}
+	if !foundEnvErr {
+		t.Fatalf("expected remote_environment_errors in /v1/status to surface last_error for %s, got %+v", agtShut, stShut.RemoteEnvironmentErrors)
+	}
 
 	// 4. Subsequent leader re-acquire + UpdateEnvironmentLastSnapshot clears shutdown_unsnapshotted work_lost!
 	newLeader := orchestrator.NewLeaderElector(ds, orchestrator.LeaderConfig{InstanceID: "new-leader", LeaseTTL: time.Minute})
@@ -1245,5 +1255,48 @@ permission_mode = "bypassPermissions"
 	}
 	if stFinal.WorkLostCount != 0 || len(stFinal.WorkLostNotices) != 0 {
 		t.Fatalf("expected 0 work_lost notices after recovery snapshot, got %+v", stFinal.WorkLostNotices)
+	}
+	if len(stFinal.RemoteEnvironmentErrors) != 0 {
+		t.Fatalf("expected 0 remote_environment_errors after recovery snapshot cleared last_error, got %+v", stFinal.RemoteEnvironmentErrors)
+	}
+
+	// 5. S1: Exact fail-fast shape (sleeping + blocked launch_failed + env state=error + NO sandbox_id/remote_ref)
+	// MUST appear in GET /v1/status RemoteEnvironmentErrors!
+	ffDet, err := ds.SpawnManagedAgent(newFence, store.SpawnManagedAgentReq{
+		Agent:           store.Agent{ID: "agt_api_s1_failfast", Name: "failfast", Harness: "tawl-native", State: store.AgentStateSleeping},
+		WorkDir:         "/tmp/missing-repo",
+		EnvironmentKind: store.EnvKindRemoteSandbox,
+		DriverName:      "cloud",
+		WorkspaceID:     "ws_api_s1_failfast",
+		IsolationLevel:  "I3",
+	}, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("SpawnManagedAgent(S1 fail-fast): %v", err)
+	}
+	if err := ds.UpdateEnvironmentBindingFenced(newFence, ffDet.Environment.ID, "", "", "error", "invalid git ref: missing", time.Now().UTC()); err != nil {
+		t.Fatalf("UpdateEnvironmentBindingFenced(S1): %v", err)
+	}
+	if err := ds.CommitTurnOutcome(newFence, store.CommitTurnOutcomeReq{
+		AgentID:     "agt_api_s1_failfast",
+		State:       store.AgentStateSleeping,
+		Blocked:     true,
+		BlockedKind: "launch_failed",
+		BlockedAt:   time.Now().UTC(),
+	}, time.Now().UTC()); err != nil {
+		t.Fatalf("CommitTurnOutcome(S1): %v", err)
+	}
+	stFailFast, err := cli.Status(ctx)
+	if err != nil {
+		t.Fatalf("Status(S1 fail-fast): %v", err)
+	}
+	foundS1 := false
+	for _, re := range stFailFast.RemoteEnvironmentErrors {
+		if re.AgentID == "agt_api_s1_failfast" && re.EnvState == "error" && re.SandboxID == "" && re.LastError == "invalid git ref: missing" {
+			foundS1 = true
+			break
+		}
+	}
+	if !foundS1 {
+		t.Fatalf("S1: GET /v1/status MUST surface pre-sandbox fail-fast agent with no sandbox_id, got %+v", stFailFast.RemoteEnvironmentErrors)
 	}
 }

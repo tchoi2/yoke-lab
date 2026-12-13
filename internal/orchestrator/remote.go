@@ -1017,7 +1017,7 @@ func validateGitRepo(ctx context.Context, dir string) error {
 }
 
 func isHexCommitSHA(s string) bool {
-	if len(s) < 7 || len(s) > 40 {
+	if len(s) < 7 || len(s) > 64 {
 		return false
 	}
 	for i := 0; i < len(s); i++ {
@@ -1142,11 +1142,17 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 	adp adapter.HarnessAdapter,
 	env store.Environment,
 ) (*liveRemoteSandbox, error) {
+	recordPreCreateErr := func(cause error) error {
+		if cause != nil && env.ID != "" && env.State != "reap_pending" && env.State != "degraded" && env.State != "retired" && !errors.Is(cause, ErrRemoteReapPending) {
+			_ = o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, env.SandboxID, env.RemoteRef, "error", cause.Error(), o.now())
+		}
+		return cause
+	}
 	if o.cfg.BundleStore == nil {
-		return nil, fmt.Errorf("remote agent %q requires BundleStore configured on orchestrator", agent.ID)
+		return nil, recordPreCreateErr(fmt.Errorf("remote agent %q requires BundleStore configured on orchestrator", agent.ID))
 	}
 	if err := o.validateRemoteHarness(agent.Harness); err != nil {
-		return nil, err
+		return nil, recordPreCreateErr(err)
 	}
 	if env.State == "reap_pending" {
 		return nil, fmt.Errorf("remote agent %q environment is reap_pending (stale sandbox %q awaits cleanup): %w",
@@ -1154,17 +1160,17 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 	}
 	entry, ok := o.remoteDrivers[strings.TrimSpace(env.DriverName)]
 	if !ok {
-		return nil, fmt.Errorf("remote driver %q for agent %q: %w", env.DriverName, agent.ID, ErrRemoteDriverNotFound)
+		return nil, recordPreCreateErr(fmt.Errorf("remote driver %q for agent %q: %w", env.DriverName, agent.ID, ErrRemoteDriverNotFound))
 	}
 
 	hs, err := o.ensureDriverConnected(ctx, entry)
 	if err != nil {
-		return nil, err
+		return nil, recordPreCreateErr(err)
 	}
 
 	detail, err := o.cfg.Store.GetAgentDetail(agent.ID)
 	if err != nil {
-		return nil, err
+		return nil, recordPreCreateErr(err)
 	}
 	if detail.Environment != nil {
 		env = *detail.Environment
@@ -1174,7 +1180,7 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 	// Fix #8b: re-check denied_paths against the driver's current path_policy and current
 	// allow_unenforced_denied_paths config opt-in on EVERY wake / new sandbox creation!
 	if _, gerr := o.checkRemoteDeniedPathsGate(entry, hs, pathPol.DeniedPaths); gerr != nil {
-		return nil, gerr
+		return nil, recordPreCreateErr(gerr)
 	}
 
 	// S1(b) + Bug D: take the per-agent reconcile lock AND mark creatingRemote so
@@ -1427,6 +1433,49 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 		mountIso = strings.TrimSpace(detail.Mount.IsolationLevel)
 	}
 	specHash := strings.TrimSpace(agent.SpecPin)
+	wsFence := workspace.FromLeaderFence(fence)
+
+	// Perform all Zone 1 local workspace validation, object-format checks, shadow checkout,
+	// snapshot verification, and bundle construction strictly BEFORE CreateSandbox so a local
+	// failure (missing repo, bad ref, unsupported/mismatched object format, missing snapshot,
+	// unsafe restore) creates ZERO remote sandboxes.
+	var (
+		prepMat *workspace.PreparedMaterialize
+		prepReh *workspace.PreparedRehydrate
+	)
+	if strings.TrimSpace(env.LastSnapshotID) == "" {
+		var perr error
+		prepMat, perr = o.cfg.BundleStore.PrepareMaterialize(ctx, workspace.MaterializeReq{
+			WorkspaceID: env.WorkspaceID,
+			EnvID:       env.ID,
+			RepoPath:    env.RootPath,
+			Ref:         env.RepoRef,
+			Policy:      pathPol,
+			SpecHash:    specHash,
+			Fence:       wsFence,
+		})
+		if perr != nil {
+			wrapped := fmt.Errorf("materialize remote workspace %q: %w", env.WorkspaceID, perr)
+			_ = o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, "", "", "error", wrapped.Error(), o.now())
+			return nil, wrapped
+		}
+		defer prepMat.Abort()
+	} else {
+		var perr error
+		prepReh, perr = o.cfg.BundleStore.PrepareRehydrate(ctx, workspace.RehydrateReq{
+			WorkspaceID: env.WorkspaceID,
+			EnvID:       env.ID,
+			SnapshotID:  env.LastSnapshotID,
+			Policy:      pathPol,
+			SpecHash:    specHash,
+			Fence:       wsFence,
+		})
+		if perr != nil {
+			wrapped := fmt.Errorf("rehydrate remote workspace %q from snapshot %q: %w", env.WorkspaceID, env.LastSnapshotID, perr)
+			_ = o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, "", "", "error", wrapped.Error(), o.now())
+			return nil, wrapped
+		}
+	}
 
 	inst, err := entry.cfg.Provider.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{
 		MinIsolation: mountIso,
@@ -1441,7 +1490,7 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 		return nil, fmt.Errorf("create remote sandbox on driver %q: %w", entry.name, err)
 	}
 
-	cleanupNewSandbox := func() {
+	cleanupNewSandbox := func(reason string) {
 		o.mu.Lock()
 		delete(o.sandboxToAgent, entry.name+":"+inst.SandboxID)
 		if cur := o.remoteSandboxes[agent.ID]; cur != nil && cur.sandboxID == inst.SandboxID {
@@ -1452,51 +1501,47 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 		destroyCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		derr := entry.cfg.Provider.DestroySandbox(destroyCtx, inst.SandboxID)
 		cancel()
+		reason = strings.TrimSpace(reason)
 		if derr != nil && !isTypedSandboxNotFound(derr) {
 			// N2(c): failed teardown of a newly created sandbox MUST persist its ref as reap_pending!
 			newRef := firstNonEmpty(strings.TrimSpace(inst.RemoteRef), inst.SandboxID)
-			_ = o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, inst.SandboxID, newRef, "reap_pending", derr.Error(), o.now())
+			reapErr := derr.Error()
+			if reason != "" {
+				reapErr = fmt.Sprintf("%s (cleanup destroy failed: %v)", reason, derr)
+			}
+			_ = o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, inst.SandboxID, newRef, "reap_pending", reapErr, o.now())
 			o.notifyReap()
 			return
 		}
-		_ = o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, "", "", "sleeping", "", o.now())
+		nextState := "sleeping"
+		if reason != "" {
+			nextState = "error"
+		}
+		_ = o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, "", "", nextState, reason, o.now())
 	}
 
 	remoteExec, err := entry.cfg.Provider.Executor(inst.SandboxID)
 	if err != nil {
-		cleanupNewSandbox()
-		return nil, fmt.Errorf("acquire remote executor for sandbox %q: %w", inst.SandboxID, err)
+		wrapped := fmt.Errorf("acquire remote executor for sandbox %q: %w", inst.SandboxID, err)
+		cleanupNewSandbox(wrapped.Error())
+		return nil, wrapped
 	}
 
 	o.bindBundleExecutor(env.WorkspaceID, inst.SandboxID, remoteExec)
-	wsFence := workspace.FromLeaderFence(fence)
 
-	if strings.TrimSpace(env.LastSnapshotID) == "" {
-		if _, err := o.cfg.BundleStore.Materialize(ctx, workspace.MaterializeReq{
-			WorkspaceID: env.WorkspaceID,
-			EnvID:       inst.SandboxID,
-			RepoPath:    env.RootPath,
-			Ref:         env.RepoRef,
-			Policy:      pathPol,
-			SpecHash:    specHash,
-			Fence:       wsFence,
-		}); err != nil {
-			cleanupNewSandbox()
-			return nil, fmt.Errorf("materialize remote workspace %q: %w", env.WorkspaceID, err)
+	if prepMat != nil {
+		if _, err := o.cfg.BundleStore.ApplyPreparedMaterialize(ctx, prepMat, remoteExec); err != nil {
+			wrapped := fmt.Errorf("materialize remote workspace %q: %w", env.WorkspaceID, err)
+			cleanupNewSandbox(wrapped.Error())
+			return nil, wrapped
 		}
 	} else {
-		mh, rerr := o.cfg.BundleStore.Rehydrate(ctx, workspace.RehydrateReq{
-			WorkspaceID: env.WorkspaceID,
-			EnvID:       inst.SandboxID,
-			SnapshotID:  env.LastSnapshotID,
-			Executor:    remoteExec,
-			Policy:      pathPol,
-			SpecHash:    specHash,
-			Fence:       wsFence,
-		})
+		prepReh.EnvID = inst.SandboxID
+		mh, rerr := o.cfg.BundleStore.ApplyPreparedRehydrate(ctx, prepReh, remoteExec)
 		if rerr != nil {
-			cleanupNewSandbox()
-			return nil, fmt.Errorf("rehydrate remote workspace %q from snapshot %q: %w", env.WorkspaceID, env.LastSnapshotID, rerr)
+			wrapped := fmt.Errorf("rehydrate remote workspace %q from snapshot %q: %w", env.WorkspaceID, env.LastSnapshotID, rerr)
+			cleanupNewSandbox(wrapped.Error())
+			return nil, wrapped
 		}
 		for _, w := range mh.Warnings {
 			fmt.Fprintf(os.Stderr, "tawl: WARNING: rehydrate agent %s workspace %s: %s\n", agent.ID, env.WorkspaceID, w)
@@ -1540,8 +1585,9 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 	o.mu.Unlock()
 
 	if err := o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, inst.SandboxID, remoteRef, "running", "", o.now()); err != nil {
-		cleanupNewSandbox()
-		return nil, fmt.Errorf("persist remote_ref for agent %q: %w", agent.ID, err)
+		wrapped := fmt.Errorf("persist remote_ref for agent %q: %w", agent.ID, err)
+		cleanupNewSandbox(wrapped.Error())
+		return nil, wrapped
 	}
 	return live, nil
 }

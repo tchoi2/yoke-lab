@@ -1845,9 +1845,14 @@ denied_paths = [" ", ".env"]
 	if err := orchStrict2.ReconcileOnce(ctx); err != nil {
 		t.Fatalf("ReconcileOnce: %v", err)
 	}
-	waitForCondition(t, 10*time.Second, "wake rejected by denied_paths gate", func() bool {
-		agt, aerr := ds.GetAgent(agentID)
-		return aerr == nil && agt.State == store.AgentStateRescheduling
+	waitForCondition(t, 10*time.Second, "wake rejected fail-fast by denied_paths gate", func() bool {
+		det, derr := ds.GetAgentDetail(agentID)
+		return derr == nil &&
+			det.Agent.State == store.AgentStateSleeping &&
+			det.Agent.Blocked &&
+			det.Agent.BlockedKind == "launch_failed" &&
+			det.Environment != nil &&
+			strings.Contains(det.Environment.LastError, "denied_paths")
 	})
 	if orchStrict2.LiveRemoteSandboxID(agentID) != "" {
 		t.Fatalf("8(b) expected NO sandbox created when allow_unenforced_denied_paths revoked on wake")
@@ -3341,6 +3346,18 @@ func TestRemoteN2_FailedDestroyRetainsRefAndReapsLater(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = provFailDestroy.Close() })
 
+	provFailUploadAndDestroy, err := remote.NewProvider(remote.Config{
+		Name:             "cloud-upload-fail",
+		DriverBin:        driverBin,
+		DriverArgs:       []string{"--isolation", "I3", "--no-suspend", "--fault-destroy-error", "--fault-upload-error"},
+		MinIsolation:     "I3",
+		DisableKeepalive: true,
+	})
+	if err != nil {
+		t.Fatalf("NewProvider(fail-upload-destroy): %v", err)
+	}
+	t.Cleanup(func() { _ = provFailUploadAndDestroy.Close() })
+
 	baseCfg := config.Default()
 	baseCfg.DataDir = filepath.Join(tmp, "data")
 	baseCfg.Model = "test-model"
@@ -3382,8 +3399,11 @@ func TestRemoteN2_FailedDestroyRetainsRefAndReapsLater(t *testing.T) {
 		MemoryRootDir:         filepath.Join(tmp, "mem"),
 		MaxRescheduleAttempts: 1,
 		Leader:                orchestrator.LeaderConfig{LeaseTTL: 10 * time.Minute, Now: nowFn},
-		RemoteDrivers:         []orchestrator.RemoteDriverConfig{{Name: "cloud", Provider: provFailDestroy, MinIsolation: "I3"}},
-		Now:                   nowFn,
+		RemoteDrivers: []orchestrator.RemoteDriverConfig{
+			{Name: "cloud", Provider: provFailDestroy, MinIsolation: "I3"},
+			{Name: "cloud-upload-fail", Provider: provFailUploadAndDestroy, MinIsolation: "I3"},
+		},
+		Now: nowFn,
 	})
 	if err != nil {
 		t.Fatalf("orchestrator.New(1): %v", err)
@@ -3442,11 +3462,12 @@ func TestRemoteN2_FailedDestroyRetainsRefAndReapsLater(t *testing.T) {
 	}
 
 	// --- Case (c): Replace / cleanupNewSandbox error path with failed DestroySandbox ---
-	// Spawning with nonexistent RepoRef causes CreateSandbox to succeed and Materialize to fail,
-	// driving cleanupNewSandbox -> DestroySandbox fails -> MUST persist sandbox_id & mark reap_pending!
+	// Spawning on a driver that fails remote fs.upload causes local workspace prep and
+	// CreateSandbox to succeed, then remote ApplyPreparedMaterialize to fail, driving
+	// cleanupNewSandbox -> DestroySandbox fails -> MUST persist sandbox_id & mark reap_pending!
 	const replaceID = "agt_n2_replace"
 	if _, err := orch1.SpawnManagedAgent(ctx, orchestrator.SpawnRequest{
-		ID: replaceID, SpecRef: "remote-worker", WorkDir: hostRepo, RepoRef: "refs/heads/nonexistent-branch-n2", Prompt: "Turn 1 fail materialize",
+		ID: replaceID, SpecRef: "remote-worker", DriverName: "cloud-upload-fail", WorkDir: hostRepo, Prompt: "Turn 1 fail remote upload",
 	}); err != nil {
 		t.Fatalf("Spawn(replace): %v", err)
 	}
@@ -3455,11 +3476,11 @@ func TestRemoteN2_FailedDestroyRetainsRefAndReapsLater(t *testing.T) {
 	}
 	waitForCondition(t, 15*time.Second, "replace agent marked reap_pending with persisted sandbox_id", func() bool {
 		envRep, eerr := ds.GetAgentEnvironment(replaceID)
-		return eerr == nil && envRep.State == "reap_pending" && envRep.SandboxID != "" && envRep.RemoteRef != ""
+		return eerr == nil && envRep.State == "reap_pending" && envRep.SandboxID != "" && envRep.RemoteRef != "" && strings.Contains(envRep.LastError, "simulated fs.upload error")
 	})
 	orch1.Stop()
 
-	// --- Recovery: Healthy driver + ProcessPendingRemoteReapsOnce reaps & clears ALL 3! ---
+	// --- Recovery: Healthy drivers + ProcessPendingRemoteReapsOnce reaps & clears ALL 3! ---
 	provHealthy, err := remote.NewProvider(remote.Config{
 		Name:             "cloud",
 		DriverBin:        driverBin,
@@ -3472,6 +3493,18 @@ func TestRemoteN2_FailedDestroyRetainsRefAndReapsLater(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = provHealthy.Close() })
 
+	provHealthyUpload, err := remote.NewProvider(remote.Config{
+		Name:             "cloud-upload-fail",
+		DriverBin:        driverBin,
+		DriverArgs:       []string{"--isolation", "I3", "--no-suspend"},
+		MinIsolation:     "I3",
+		DisableKeepalive: true,
+	})
+	if err != nil {
+		t.Fatalf("NewProvider(healthy-upload): %v", err)
+	}
+	t.Cleanup(func() { _ = provHealthyUpload.Close() })
+
 	orch2, err := orchestrator.New(orchestrator.Config{
 		Store:                 ds,
 		Driver:                drv,
@@ -3481,8 +3514,11 @@ func TestRemoteN2_FailedDestroyRetainsRefAndReapsLater(t *testing.T) {
 		RemoteReapBaseBackoff: 5 * time.Second,
 		MemoryRootDir:         filepath.Join(tmp, "mem"),
 		Leader:                orchestrator.LeaderConfig{LeaseTTL: 10 * time.Minute, Now: nowFn},
-		RemoteDrivers:         []orchestrator.RemoteDriverConfig{{Name: "cloud", Provider: provHealthy, MinIsolation: "I3"}},
-		Now:                   nowFn,
+		RemoteDrivers: []orchestrator.RemoteDriverConfig{
+			{Name: "cloud", Provider: provHealthy, MinIsolation: "I3"},
+			{Name: "cloud-upload-fail", Provider: provHealthyUpload, MinIsolation: "I3"},
+		},
+		Now: nowFn,
 	})
 	if err != nil {
 		t.Fatalf("orchestrator.New(2): %v", err)

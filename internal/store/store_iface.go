@@ -65,6 +65,7 @@ type Store interface {
 	CancelAgentTimers(fence LeaderFence, agentID, kind string, now time.Time) error
 	DrainAgentInbox(fence LeaderFence, agentID string, now time.Time) ([]InboxItem, error)
 	DrainAgentInboxUpTo(fence LeaderFence, agentID string, maxID int64, now time.Time) ([]InboxItem, error)
+	FailAgentQueuedInbox(fence LeaderFence, agentID, reason string, now time.Time) ([]InboxItem, error)
 	ListAgentInbox(agentID, state string, limit int) ([]InboxItem, error)
 	CountQueuedInbox(agentID string) (int, error)
 	ListAgentsWithDueWork(now time.Time) ([]string, error)
@@ -99,6 +100,7 @@ type Store interface {
 	UpdateEnvironmentBindingFenced(fence LeaderFence, envID, sandboxID, remoteRef, state, lastErr string, now time.Time) error
 	UpdateEnvironmentLastSnapshot(fence LeaderFence, envID, snapshotID string, now time.Time) error
 	ListRemoteAgentsForReconcile() ([]RemoteAgentEnvironment, error)
+	ListRemoteEnvironmentsWithErrors() ([]RemoteAgentEnvironment, error)
 	ReconcileRemoteAgentOnStartup(fence LeaderFence, agentID, envID string, now time.Time) error
 	MarkRemoteEnvironmentReapPending(fence LeaderFence, agentID, envID, lastErr string, now time.Time) error
 	MarkEnvironmentWorkLost(fence LeaderFence, envID, kind, summary string, now time.Time) error

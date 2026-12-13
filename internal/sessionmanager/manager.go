@@ -108,6 +108,20 @@ type ReapPendingEnvironment struct {
 	UpdatedAt  string `json:"updated_at,omitempty"`
 }
 
+// RemoteEnvironmentError summarizes a remote environment with a persisted
+// last_error (error, degraded, or sleeping after a failed turn/launch) for GET /v1/status.
+type RemoteEnvironmentError struct {
+	AgentID    string `json:"agent_id"`
+	AgentName  string `json:"agent_name,omitempty"`
+	AgentState string `json:"agent_state,omitempty"`
+	EnvID      string `json:"env_id"`
+	EnvState   string `json:"env_state"`
+	DriverName string `json:"driver_name,omitempty"`
+	SandboxID  string `json:"sandbox_id,omitempty"`
+	LastError  string `json:"last_error"`
+	UpdatedAt  string `json:"updated_at,omitempty"`
+}
+
 type ManagerStatus struct {
 	ListenAddr              string                   `json:"listen_addr,omitempty"`
 	WebURLs                 []string                 `json:"web_urls,omitempty"`
@@ -123,6 +137,7 @@ type ManagerStatus struct {
 	ActiveSessions          int                      `json:"active_sessions"`
 	SandboxDrivers          []SandboxDriverStatus    `json:"sandbox_drivers,omitempty"`
 	ReapPendingEnvironments []ReapPendingEnvironment `json:"reap_pending_environments,omitempty"`
+	RemoteEnvironmentErrors []RemoteEnvironmentError `json:"remote_environment_errors,omitempty"`
 	WorkLostCount           int                      `json:"work_lost_count,omitempty"`
 	WorkLostNotices         []store.WorkLostNotice   `json:"work_lost_notices,omitempty"`
 }

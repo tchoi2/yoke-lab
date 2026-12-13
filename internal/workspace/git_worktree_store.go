@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"compress/zlib"
 	"context"
-	"crypto/sha1"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -62,28 +61,30 @@ type GitWorktreeStoreConfig struct {
 }
 
 type workspaceRecord struct {
-	id                    string
-	envID                 string
-	repoPath              string
-	worktreePath          string
-	canonicalWorktreePath string
-	gitDir                string
-	gitCommonDir          string
-	privateGitDir         string
-	privateBaseCommitOID  string
-	managedWorktree       bool
-	isShadowGitDir        bool
-	boundPolicy           PathPolicy
-	boundSpecHash         string
-	boundSessionKey       string
-	allowEmptyPolicy      bool
-	ignoreInternalDirs    []string
-	baseSnapshotID        string
-	latestSnapshotID      string
-	highestFenceToken     int64
-	exportedGitEntries    map[string]gitInternalEntry
-	exportMu              sync.Mutex
-	createdAt             time.Time
+	id                      string
+	envID                   string
+	repoPath                string
+	worktreePath            string
+	canonicalWorktreePath   string
+	gitDir                  string
+	gitCommonDir            string
+	privateGitDir           string
+	privateBaseCommitOID    string
+	objectFormat            string
+	managedWorktree         bool
+	isShadowGitDir          bool
+	allowAbsentRemoteGitDir bool
+	boundPolicy             PathPolicy
+	boundSpecHash           string
+	boundSessionKey         string
+	allowEmptyPolicy        bool
+	ignoreInternalDirs      []string
+	baseSnapshotID          string
+	latestSnapshotID        string
+	highestFenceToken       int64
+	exportedGitEntries      map[string]gitInternalEntry
+	exportMu                sync.Mutex
+	createdAt               time.Time
 }
 
 type snapshotRecord struct {
@@ -309,6 +310,7 @@ func (s *GitWorktreeStore) Materialize(ctx context.Context, req MaterializeReq) 
 		}
 	}
 
+	var objectFormat string
 	if req.AttachExisting {
 		if worktreePath == "" {
 			return MountHandle{}, fmt.Errorf("%w: worktree_path is required for attach_existing", ErrInvalidRequest)
@@ -318,9 +320,17 @@ func (s *GitWorktreeStore) Materialize(ctx context.Context, req MaterializeReq) 
 			return MountHandle{}, fmt.Errorf("resolve worktree_path: %w", err)
 		}
 		absWorktree = filepath.Clean(absWorktree)
+		objectFormat, err = detectRepoObjectFormat(ctx, absWorktree, s.mut.DisableNoReplaceObjects)
+		if err != nil {
+			return MountHandle{}, err
+		}
 	} else {
 		if ref == "" {
 			ref = "HEAD"
+		}
+		objectFormat, err = detectRepoObjectFormat(ctx, absRepo, s.mut.DisableNoReplaceObjects)
+		if err != nil {
+			return MountHandle{}, err
 		}
 		// Pre-checkout restore hardening: validate git tree at ref before materializing files!
 		treeEntries, verr := validateGitTreeBeforeCheckout(ctx, absRepo, ref, s.mut.DisableNoReplaceObjects)
@@ -418,7 +428,7 @@ func (s *GitWorktreeStore) Materialize(ctx context.Context, req MaterializeReq) 
 
 	// Provision a Zone 1-private bare git object store (0700) strictly outside the workspace/repo,
 	// with zero alternates pointing into the agent-writable workspace object store.
-	privateGitDir, err = s.initPrivateObjectStore(ctx, wsID, absWorktree, absRepo, gitDir, commonDir)
+	privateGitDir, err = s.initPrivateObjectStore(ctx, wsID, absWorktree, absRepo, gitDir, commonDir, objectFormat)
 	if err != nil {
 		cleanupOnErr()
 		return MountHandle{}, err
@@ -431,7 +441,7 @@ func (s *GitWorktreeStore) Materialize(ctx context.Context, req MaterializeReq) 
 	}
 
 	// Hash the baseline working tree strictly into Zone 1's private object store.
-	captured, err := captureWorkingTree(ctx, absWorktree, privateGitDir, ignoreDirs, s.mut.DisableNoReplaceObjects)
+	captured, err := captureWorkingTree(ctx, absWorktree, privateGitDir, objectFormat, ignoreDirs, s.mut.DisableNoReplaceObjects)
 	if err != nil {
 		cleanupOnErr()
 		return MountHandle{}, fmt.Errorf("capture baseline tree: %w", err)
@@ -463,6 +473,7 @@ func (s *GitWorktreeStore) Materialize(ctx context.Context, req MaterializeReq) 
 			StorageRef:       treeOID,
 			TreeOID:          treeOID,
 			CommitOID:        baseCommitOID,
+			ObjectFormat:     objectFormat,
 			GitInternalsHash: gitInternals.Digest,
 			FenceToken:       req.Fence.FenceToken,
 			CreatedAt:        now,
@@ -485,6 +496,7 @@ func (s *GitWorktreeStore) Materialize(ctx context.Context, req MaterializeReq) 
 		gitCommonDir:          commonDir,
 		privateGitDir:         privateGitDir,
 		privateBaseCommitOID:  privateBaseCommitOID,
+		objectFormat:          objectFormat,
 		managedWorktree:       managed,
 		boundPolicy:           boundPol,
 		boundSpecHash:         boundSpecHash,
@@ -518,13 +530,23 @@ func (s *GitWorktreeStore) Materialize(ctx context.Context, req MaterializeReq) 
 		BaseSnapshotID: baseSnapID,
 		BaseCommitOID:  baseCommitOID,
 		BaseTreeOID:    treeOID,
+		ObjectFormat:   objectFormat,
 		BoundPolicy:    boundPol,
 		BoundSpecHash:  boundSpecHash,
 		CreatedAt:      now,
 	}, nil
 }
 
-func (s *GitWorktreeStore) initPrivateObjectStore(ctx context.Context, wsID, absWorktree, absRepo, gitDir, commonDir string) (string, error) {
+func (s *GitWorktreeStore) initPrivateObjectStore(ctx context.Context, wsID, absWorktree, absRepo, gitDir, commonDir, objectFormat string) (string, error) {
+	fmtName, ferr := validateObjectFormat(objectFormat)
+	if ferr != nil {
+		return "", ferr
+	}
+	if fmtName == ObjectFormatSHA256 {
+		if err := CheckHostGitSupportsFormat(ctx, ObjectFormatSHA256); err != nil {
+			return "", err
+		}
+	}
 	forbiddenParents := canonicalizeDirs(absWorktree, absRepo, gitDir, commonDir)
 	checkOutside := func(candidate string) error {
 		cands := canonicalizeDirs(candidate)
@@ -590,7 +612,14 @@ func (s *GitWorktreeStore) initPrivateObjectStore(ctx context.Context, wsID, abs
 		return "", cerr
 	}
 
-	if _, err := s.runGit(ctx, "", nil, nil, "init", "--bare", "-q", "--object-format=sha1", privDir); err != nil {
+	initFmtArgs, ferr := gitInitObjectFormatArgs(fmtName)
+	if ferr != nil {
+		_ = os.RemoveAll(privDir)
+		return "", ferr
+	}
+	initArgs := append([]string{"init", "--bare", "-q"}, initFmtArgs...)
+	initArgs = append(initArgs, privDir)
+	if _, err := s.runGit(ctx, "", nil, nil, initArgs...); err != nil {
 		_ = os.RemoveAll(privDir)
 		return "", fmt.Errorf("init private bare object store: %w", err)
 	}
@@ -797,6 +826,26 @@ func (s *GitWorktreeStore) diffInternal(ctx context.Context, req DiffReq, emitEv
 	diffGitDir := ws.privateGitDir
 	if diffGitDir == "" {
 		return failClosed(fmt.Errorf("workspace %q missing Zone 1 private object store", ws.id))
+	}
+	wsFormat, ferr := validateObjectFormat(ws.objectFormat)
+	if ferr != nil {
+		return failClosed(fmt.Errorf("workspace %q invalid object format: %w", ws.id, ferr))
+	}
+	if baseSnap.meta.ObjectFormat != "" && baseSnap.meta.ObjectFormat != wsFormat {
+		return failClosed(fmt.Errorf("%w: base snapshot %q format %q != workspace format %q",
+			ErrObjectFormatMismatch, baseSnap.meta.SnapshotID, baseSnap.meta.ObjectFormat, wsFormat))
+	}
+	if candSnap.meta.ObjectFormat != "" && candSnap.meta.ObjectFormat != wsFormat {
+		return failClosed(fmt.Errorf("%w: candidate snapshot %q format %q != workspace format %q",
+			ErrObjectFormatMismatch, candSnap.meta.SnapshotID, candSnap.meta.ObjectFormat, wsFormat))
+	}
+	if !isValidHexOID(baseSnap.meta.TreeOID, wsFormat) {
+		return failClosed(fmt.Errorf("%w: base tree OID %q does not match object format %q",
+			ErrObjectFormatMismatch, baseSnap.meta.TreeOID, wsFormat))
+	}
+	if !isValidHexOID(candSnap.meta.TreeOID, wsFormat) {
+		return failClosed(fmt.Errorf("%w: candidate tree OID %q does not match object format %q",
+			ErrObjectFormatMismatch, candSnap.meta.TreeOID, wsFormat))
 	}
 
 	// Fail-closed integrity check: verify both tree objects in Zone 1's private store
@@ -1258,6 +1307,9 @@ func (s *GitWorktreeStore) ExportGit(ctx context.Context, req ExportGitReq) (Exp
 		if berr != nil {
 			return res, fmt.Errorf("git bundle create from private store: %w", berr)
 		}
+		if verr := verifyBundleObjectFormat(bundleBytes, ws.objectFormat); verr != nil {
+			return res, fmt.Errorf("verify exported bundle object format: %w", verr)
+		}
 		if _, werr := bundleFile.Write(bundleBytes); werr != nil {
 			return res, fmt.Errorf("write bundle file %q: %w", absBundle, werr)
 		}
@@ -1316,6 +1368,12 @@ func (s *GitWorktreeStore) ExportGit(ctx context.Context, req ExportGitReq) (Exp
 }
 
 func (s *GitWorktreeStore) transferTreeToWorkspaceRepo(ctx context.Context, ws *workspaceRecord, treeOID string, now time.Time) error {
+	if err := verifyStoreObjectFormat(ctx, ws.privateGitDir, ws.objectFormat, s.mut.DisableNoReplaceObjects); err != nil {
+		return err
+	}
+	if err := verifyStoreObjectFormat(ctx, ws.gitDir, ws.objectFormat, s.mut.DisableNoReplaceObjects); err != nil {
+		return err
+	}
 	tmpCommit, err := createCommitFromTree(ctx, ws.privateGitDir, treeOID, "", ExportGitReq{
 		CommitMessage: "transfer verified snapshot",
 	}, now, s.mut.DisableNoReplaceObjects)
@@ -1455,11 +1513,18 @@ func DiffDirectorySnapshots(
 	defer func() { _ = os.RemoveAll(tmpGit) }()
 	_ = os.Chmod(tmpGit, 0o700)
 
-	if _, err := runGit(ctx, "", nil, nil, "init", "--bare", "-q", "--object-format=sha1", tmpGit); err != nil {
+	shadowFormat := ObjectFormatSHA1
+	shadowInitFmtArgs, ferr := gitInitObjectFormatArgs(shadowFormat)
+	if ferr != nil {
+		return DiffReport{Blocked: true, Error: ferr.Error()}, ferr
+	}
+	shadowInitArgs := append([]string{"init", "--bare", "-q"}, shadowInitFmtArgs...)
+	shadowInitArgs = append(shadowInitArgs, tmpGit)
+	if _, err := runGit(ctx, "", nil, nil, shadowInitArgs...); err != nil {
 		return DiffReport{Blocked: true, Error: err.Error()}, fmt.Errorf("init shadow gitdir: %w", err)
 	}
 
-	baseTreeOID, baseSymlinks, baseFiles, baseTreePaths, err := writeEntriesToGitTree(ctx, tmpGit, baseEntries)
+	baseTreeOID, baseSymlinks, baseFiles, baseTreePaths, err := writeEntriesToGitTree(ctx, tmpGit, shadowFormat, baseEntries)
 	if err != nil {
 		return DiffReport{Blocked: true, Error: err.Error()}, fmt.Errorf("build base tree: %w", err)
 	}
@@ -1495,6 +1560,7 @@ func DiffDirectorySnapshots(
 		gitDir:                tmpGit,
 		gitCommonDir:          tmpGit,
 		privateGitDir:         tmpGit,
+		objectFormat:          shadowFormat,
 		isShadowGitDir:        true,
 		boundPolicy:           canonPol,
 		boundSessionKey:       ephemeralFence.SessionKey,
@@ -1512,6 +1578,7 @@ func DiffDirectorySnapshots(
 			Kind:             SnapshotKindFilesystem,
 			StorageRef:       baseTreeOID,
 			TreeOID:          baseTreeOID,
+			ObjectFormat:     shadowFormat,
 			GitInternalsHash: baseInternals.Digest,
 			CreatedAt:        now,
 		},
@@ -1602,7 +1669,7 @@ func (s *GitWorktreeStore) captureSnapshot(ctx context.Context, ws *workspaceRec
 	if ws.privateGitDir == "" {
 		return nil, fmt.Errorf("workspace %q missing Zone 1 private object store", ws.id)
 	}
-	captured, err := captureWorkingTree(ctx, ws.worktreePath, ws.privateGitDir, ws.ignoreInternalDirs, s.mut.DisableNoReplaceObjects)
+	captured, err := captureWorkingTree(ctx, ws.worktreePath, ws.privateGitDir, ws.objectFormat, ws.ignoreInternalDirs, s.mut.DisableNoReplaceObjects)
 	if err != nil {
 		return nil, fmt.Errorf("capture working tree: %w", err)
 	}
@@ -1642,6 +1709,7 @@ func (s *GitWorktreeStore) captureSnapshot(ctx context.Context, ws *workspaceRec
 			StorageRef:       treeOID,
 			TreeOID:          treeOID,
 			CommitOID:        headOID,
+			ObjectFormat:     ws.objectFormat,
 			GitInternalsHash: gitDigest,
 			FenceToken:       fenceToken,
 			CreatedAt:        now,
@@ -1833,12 +1901,16 @@ type capturedTree struct {
 	forbiddenBackslashPaths map[string]string
 }
 
-// writeLooseGitBlob writes a standard SHA-1 loose git blob object atomically into
-// `<gitDir>/objects/<oid[:2]>/<oid[2:]>` directly in Go without spawning external
-// processes or opening live workspace paths.
-func writeLooseGitBlob(gitDir string, data []byte) (string, error) {
+// writeLooseGitBlob writes a loose git blob object atomically into
+// `<gitDir>/objects/<oid[:2]>/<oid[2:]>` directly in Go using the workspace's
+// recorded object format ("sha1" or "sha256") without spawning external processes
+// or opening live workspace paths.
+func writeLooseGitBlob(gitDir, objectFormat string, data []byte) (string, error) {
+	h, err := newGitObjectHasher(objectFormat)
+	if err != nil {
+		return "", err
+	}
 	header := fmt.Sprintf("blob %d\x00", len(data))
-	h := sha1.New()
 	_, _ = io.WriteString(h, header)
 	_, _ = h.Write(data)
 	oid := hex.EncodeToString(h.Sum(nil))
@@ -1900,7 +1972,11 @@ func writeLooseGitBlob(gitDir string, data []byte) (string, error) {
 // hashes file contents directly from the verified open fds into Zone 1's private loose object
 // store (zero TOCTOU symlink following, zero host file exfiltration), and writes the immutable
 // git tree object.
-func captureWorkingTree(ctx context.Context, worktreePath, targetGitDir string, ignoreDirs []string, disableNoReplace bool) (capturedTree, error) {
+func captureWorkingTree(ctx context.Context, worktreePath, targetGitDir, objectFormat string, ignoreDirs []string, disableNoReplace bool) (capturedTree, error) {
+	fmtName, err := validateObjectFormat(objectFormat)
+	if err != nil {
+		return capturedTree{}, err
+	}
 	out := capturedTree{
 		symlinks:                make(map[string]string),
 		files:                   make(map[string]bool),
@@ -2020,7 +2096,7 @@ func captureWorkingTree(ctx context.Context, worktreePath, targetGitDir string, 
 				if rerr != nil {
 					return count, fmt.Errorf("readlink %q: %w", rel, rerr)
 				}
-				oid, berr := writeLooseGitBlob(targetGitDir, []byte(target))
+				oid, berr := writeLooseGitBlob(targetGitDir, fmtName, []byte(target))
 				if berr != nil {
 					return count, fmt.Errorf("hash symlink %q: %w", rel, berr)
 				}
@@ -2056,7 +2132,7 @@ func captureWorkingTree(ctx context.Context, worktreePath, targetGitDir string, 
 			if finfo.Mode().Perm()&0o111 != 0 {
 				gitMode = "100755"
 			}
-			oid, berr := writeLooseGitBlob(targetGitDir, data)
+			oid, berr := writeLooseGitBlob(targetGitDir, fmtName, data)
 			if berr != nil {
 				return count, fmt.Errorf("hash regular file %q: %w", rel, berr)
 			}
@@ -2079,7 +2155,11 @@ func captureWorkingTree(ctx context.Context, worktreePath, targetGitDir string, 
 	return out, nil
 }
 
-func writeEntriesToGitTree(ctx context.Context, gitDir string, entries map[string]DirSnapshotEntry) (string, map[string]string, map[string]bool, []string, error) {
+func writeEntriesToGitTree(ctx context.Context, gitDir, objectFormat string, entries map[string]DirSnapshotEntry) (string, map[string]string, map[string]bool, []string, error) {
+	fmtName, ferr := validateObjectFormat(objectFormat)
+	if ferr != nil {
+		return "", nil, nil, nil, ferr
+	}
 	keys := make([]string, 0, len(entries))
 	for k := range entries {
 		keys = append(keys, k)
@@ -2103,7 +2183,7 @@ func writeEntriesToGitTree(ctx context.Context, gitDir string, entries map[strin
 		}
 		seen[normRel] = true
 		if ent.IsSymlink {
-			oid, herr := writeLooseGitBlob(gitDir, []byte(ent.SymlinkTarget))
+			oid, herr := writeLooseGitBlob(gitDir, fmtName, []byte(ent.SymlinkTarget))
 			if herr != nil {
 				return "", nil, nil, nil, fmt.Errorf("hash base symlink %q: %w", normRel, herr)
 			}
@@ -2112,7 +2192,7 @@ func writeEntriesToGitTree(ctx context.Context, gitDir string, entries map[strin
 			allTreePaths = append(allTreePaths, normRel)
 			continue
 		}
-		oid, herr := writeLooseGitBlob(gitDir, ent.Data)
+		oid, herr := writeLooseGitBlob(gitDir, fmtName, ent.Data)
 		if herr != nil {
 			return "", nil, nil, nil, fmt.Errorf("hash base file %q: %w", normRel, herr)
 		}
@@ -2199,6 +2279,12 @@ type treeCheckoutEntry struct {
 }
 
 func validateGitTreeBeforeCheckout(ctx context.Context, repoPath, ref string, disableNoReplace bool) ([]treeCheckoutEntry, error) {
+	if _, err := runGitWithOpts(ctx, repoPath, nil, nil, disableNoReplace, "rev-parse", "--verify", ref+"^{tree}"); err != nil {
+		if isGitDefiniteError(err, "needed a single revision", "not a valid object name", "unknown revision", "ambiguous argument", "bad revision", "not a valid ref", "missing object", "bad object") {
+			return nil, fmt.Errorf("%w: ref %q in %q: %v", ErrInvalidRef, ref, repoPath, err)
+		}
+		return nil, fmt.Errorf("resolve ref %q in %q: %w", ref, repoPath, err)
+	}
 	out, err := runGitWithOpts(ctx, repoPath, nil, nil, disableNoReplace, "ls-tree", "-r", "-z", ref)
 	if err != nil {
 		return nil, fmt.Errorf("inspect tree at ref %q: %w", ref, err)

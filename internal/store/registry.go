@@ -124,7 +124,8 @@ CREATE TABLE IF NOT EXISTS inbox (
     idempotency_key TEXT NOT NULL DEFAULT '',
     dedupe_key      TEXT NOT NULL DEFAULT '',
     body            TEXT NOT NULL,
-    state           TEXT NOT NULL DEFAULT 'queued' CHECK (state IN ('queued','delivered','dropped','expired')),
+    state           TEXT NOT NULL DEFAULT 'queued' CHECK (state IN ('queued','delivered','dropped','expired','failed')),
+    fail_reason     TEXT NOT NULL DEFAULT '',
     created_at      TEXT NOT NULL,
     delivered_at    TEXT NOT NULL DEFAULT ''
 );

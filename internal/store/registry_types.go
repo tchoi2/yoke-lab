@@ -222,6 +222,7 @@ type InboxItem struct {
 	DedupeKey      string `json:"dedupe_key,omitempty"`
 	Body           string `json:"body"`
 	State          string `json:"state"`
+	FailReason     string `json:"fail_reason,omitempty"`
 	AvailableAt    string `json:"available_at,omitempty"`
 	CreatedAt      string `json:"created_at"`
 	DeliveredAt    string `json:"delivered_at,omitempty"`
