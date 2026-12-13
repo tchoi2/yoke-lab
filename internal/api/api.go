@@ -511,7 +511,7 @@ func (s *Server) handleInspectSession(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, InspectResponse{
+	writeJSON(w, http.StatusOK, redactInspectResponseForAPI(InspectResponse{
 		Session:          d.Session,
 		SessionDBPath:    d.SessionDBPath,
 		Config:           d.Config,
@@ -528,7 +528,7 @@ func (s *Server) handleInspectSession(w http.ResponseWriter, r *http.Request) {
 		Providers:        d.Providers,
 		ContextWindow:    d.ContextWindow,
 		EffectiveCompact: d.EffectiveCompact,
-	})
+	}))
 }
 
 func (s *Server) handlePatchSessionMeta(w http.ResponseWriter, r *http.Request) {
@@ -713,7 +713,7 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 			if !open {
 				return
 			}
-			b, _ := json.Marshal(ev)
+			b, _ := json.Marshal(redactEngineEventForAPI(ev))
 			_, _ = fmt.Fprintf(w, "event: tawl\ndata: %s\n\n", string(b))
 			flusher.Flush()
 		}
@@ -826,6 +826,7 @@ func writeOrchestratorErr(w http.ResponseWriter, err error) {
 		errors.Is(err, store.ErrAmbiguousRef),
 		errors.Is(err, spec.ErrAmbiguousHash),
 		errors.Is(err, adapter.ErrNotAwake),
+		errors.Is(err, orchestrator.ErrTurnMismatch),
 		errors.Is(err, orchestrator.ErrRemoteReapPending),
 		errors.Is(err, orchestrator.ErrSnapshotDegraded),
 		errors.Is(err, orchestrator.ErrUnsnapshottedWork),
@@ -1684,6 +1685,10 @@ func (s *Server) handleAgentInterrupt(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if req.ExpectedTurn < 0 {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("expected_turn must be >= 0"))
+		return
+	}
 	if err := s.orch.Interrupt(r.Context(), id, req.ExpectedTurn); err != nil {
 		writeOrchestratorErr(w, err)
 		return
@@ -2159,7 +2164,7 @@ func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
 				}
 				details = append(details, redactAgentDetailForAPI(det))
 			} else {
-				details = append(details, store.AgentDetail{Agent: a})
+				details = append(details, redactAgentDetailForAPI(store.AgentDetail{Agent: a}))
 			}
 		}
 		writeJSON(w, http.StatusOK, details)
@@ -2169,6 +2174,111 @@ func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
 		agents[i].BlockedPayloadJSON = redactPayloadJSON(agents[i].BlockedPayloadJSON)
 	}
 	writeJSON(w, http.StatusOK, agents)
+}
+
+func redactSubmissionsForAPI(subs []store.Submission) []store.Submission {
+	if len(subs) == 0 {
+		return subs
+	}
+	out := make([]store.Submission, len(subs))
+	for i, sub := range subs {
+		sub.Content = scrubLogSecrets(sub.Content)
+		sub.ResponseSummary = scrubLogSecrets(sub.ResponseSummary)
+		out[i] = sub
+	}
+	return out
+}
+
+func redactMessagePartForAPI(p store.MessagePart) store.MessagePart {
+	p.Text = scrubLogSecrets(p.Text)
+	if p.FunctionCall != nil {
+		fc := *p.FunctionCall
+		if len(fc.Args) > 0 {
+			fc.Args = json.RawMessage(redactPayloadJSON(string(fc.Args)))
+		}
+		p.FunctionCall = &fc
+	}
+	if p.FunctionResponse != nil {
+		fr := *p.FunctionResponse
+		if fr.Response != nil {
+			if m, ok := redactLogValue(fr.Response).(map[string]any); ok {
+				fr.Response = m
+			}
+		}
+		p.FunctionResponse = &fr
+	}
+	return p
+}
+
+func redactInspectResponseForAPI(resp InspectResponse) InspectResponse {
+	if len(resp.Messages) > 0 {
+		msgs := make([]store.Message, len(resp.Messages))
+		for i, m := range resp.Messages {
+			if len(m.Parts) > 0 {
+				parts := make([]store.MessagePart, len(m.Parts))
+				for j, p := range m.Parts {
+					parts[j] = redactMessagePartForAPI(p)
+				}
+				m.Parts = parts
+			}
+			msgs[i] = m
+		}
+		resp.Messages = msgs
+	}
+	if len(resp.ActiveSteps) > 0 {
+		steps := make([]store.ActiveToolStep, len(resp.ActiveSteps))
+		for i, st := range resp.ActiveSteps {
+			st.ArgsJSON = redactPayloadJSON(st.ArgsJSON)
+			st.OutputText = scrubLogSecrets(st.OutputText)
+			steps[i] = st
+		}
+		resp.ActiveSteps = steps
+	}
+	if len(resp.FailedRuns) > 0 {
+		fr := make(map[string]string, len(resp.FailedRuns))
+		for k, v := range resp.FailedRuns {
+			fr[k] = scrubLogSecrets(v)
+		}
+		resp.FailedRuns = fr
+	}
+	resp.Inbox.Queued = redactSubmissionsForAPI(resp.Inbox.Queued)
+	resp.Inbox.AnsweredRequests = redactSubmissionsForAPI(resp.Inbox.AnsweredRequests)
+	resp.Inbox.DeliveredMessages = redactSubmissionsForAPI(resp.Inbox.DeliveredMessages)
+	resp.Pending = resp.Inbox.Queued
+	return resp
+}
+
+func redactEngineEventForAPI(ev engine.Event) engine.Event {
+	ev.Text = scrubLogSecrets(ev.Text)
+	if ev.ToolArgs != "" {
+		ev.ToolArgs = redactPayloadJSON(ev.ToolArgs)
+	}
+	ev.Source = scrubLogSecrets(ev.Source)
+	return ev
+}
+
+func redactAgentTreeForAPI(node *store.AgentTreeNode) *store.AgentTreeNode {
+	if node == nil {
+		return nil
+	}
+	cp := *node
+	cp.Agent.BlockedPayloadJSON = redactPayloadJSON(cp.Agent.BlockedPayloadJSON)
+	if len(node.Children) > 0 {
+		cp.Children = make([]*store.AgentTreeNode, len(node.Children))
+		for i, ch := range node.Children {
+			cp.Children[i] = redactAgentTreeForAPI(ch)
+		}
+	}
+	return &cp
+}
+
+func redactResolvedRefForAPI(res store.ResolvedRef) store.ResolvedRef {
+	if res.Agent != nil {
+		a := *res.Agent
+		a.BlockedPayloadJSON = redactPayloadJSON(a.BlockedPayloadJSON)
+		res.Agent = &a
+	}
+	return res
 }
 
 func redactAgentDetailForAPI(d store.AgentDetail) store.AgentDetail {
@@ -2236,7 +2346,7 @@ func (s *Server) handleGetAgentTree(w http.ResponseWriter, r *http.Request) {
 		writeStoreErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, tree)
+	writeJSON(w, http.StatusOK, redactAgentTreeForAPI(tree))
 }
 
 func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
@@ -2270,7 +2380,7 @@ func (s *Server) handleResolveRef(w http.ResponseWriter, r *http.Request) {
 		writeStoreErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, res)
+	writeJSON(w, http.StatusOK, redactResolvedRefForAPI(res))
 }
 
 func writeSpecErr(w http.ResponseWriter, err error) {

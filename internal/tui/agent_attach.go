@@ -973,8 +973,11 @@ func (a *AgentAttachApp) handleKeyLocked(k KeyEvent, pendingAsync *func()) (quit
 				return
 			}
 			if err := cli.InterruptAgent(context.Background(), aid, expectedTurn); err != nil {
+				if fresh, gerr := cli.GetAgent(context.Background(), aid); gerr == nil {
+					a.UpdateDetail(fresh)
+				}
 				a.mu.Lock()
-				a.setToastLocked("Interrupt: "+err.Error(), true)
+				a.setToastLocked("Interrupt: "+safeTerm(err.Error()), true)
 				a.mu.Unlock()
 			} else {
 				a.mu.Lock()

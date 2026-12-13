@@ -292,24 +292,24 @@ func writeStatusText(w io.Writer, st sessionmanager.ManagerStatus) {
 }
 
 func writeResolvedRefText(w io.Writer, res store.ResolvedRef) {
-	fmt.Fprintf(w, "Ref:       %s\n", res.Ref)
-	fmt.Fprintf(w, "Canonical: %s\n", res.Canonical)
-	fmt.Fprintf(w, "Kind:      %s\n", res.Kind)
-	fmt.Fprintf(w, "ID:        %s\n", res.ID)
+	fmt.Fprintf(w, "Ref:       %s\n", sanitizeForTerminal(res.Ref))
+	fmt.Fprintf(w, "Canonical: %s\n", sanitizeForTerminal(res.Canonical))
+	fmt.Fprintf(w, "Kind:      %s\n", sanitizeForTerminal(res.Kind))
+	fmt.Fprintf(w, "ID:        %s\n", sanitizeForTerminal(res.ID))
 	if res.Agent != nil {
-		fmt.Fprintf(w, "Agent:     %s (%s) state=%s harness=%s\n", res.Agent.ID, res.Agent.Name, res.Agent.State, res.Agent.Harness)
+		fmt.Fprintf(w, "Agent:     %s (%s) state=%s harness=%s\n", sanitizeForTerminal(res.Agent.ID), sanitizeForTerminal(res.Agent.Name), res.Agent.State, sanitizeForTerminal(res.Agent.Harness))
 	}
 	if res.Workspace != nil {
-		fmt.Fprintf(w, "Workspace: %s (%s) root=%s\n", res.Workspace.ID, res.Workspace.Name, res.Workspace.RootPath)
+		fmt.Fprintf(w, "Workspace: %s (%s) root=%s\n", sanitizeForTerminal(res.Workspace.ID), sanitizeForTerminal(res.Workspace.Name), sanitizeForTerminal(res.Workspace.RootPath))
 	}
 	if res.Tag != nil {
-		fmt.Fprintf(w, "Tag:       %s (%d agents)\n", res.Tag.Name, len(res.Agents))
+		fmt.Fprintf(w, "Tag:       %s (%d agents)\n", sanitizeForTerminal(res.Tag.Name), len(res.Agents))
 	}
 	if res.Session != nil {
-		fmt.Fprintf(w, "Session:   %s (%s) status=%s cwd=%s\n", res.Session.ID, res.Session.Title, res.Session.ActiveStatus, res.Session.Cwd)
+		fmt.Fprintf(w, "Session:   %s (%s) status=%s cwd=%s\n", sanitizeForTerminal(res.Session.ID), sanitizeForTerminal(res.Session.Title), res.Session.ActiveStatus, sanitizeForTerminal(res.Session.Cwd))
 	}
 	for _, a := range res.Agents {
-		fmt.Fprintf(w, "  - %s [%s] %s\n", a.ID, a.State, a.Name)
+		fmt.Fprintf(w, "  - %s [%s] %s\n", sanitizeForTerminal(a.ID), a.State, sanitizeForTerminal(a.Name))
 	}
 }
 
@@ -828,7 +828,7 @@ func streamSessionEventsRead(ctx context.Context, cli *api.Client, sessionID str
 			fmt.Fprintln(out, string(b))
 		} else {
 			fmt.Fprintf(out, "[tawl view sessions.events | session=%s | state=%s | cwd=%s]\n",
-				resp.Session.ID, resp.Derived.UIState, resp.Session.Cwd)
+				sanitizeForTerminal(resp.Session.ID), sanitizeForTerminal(resp.Derived.UIState), sanitizeForTerminal(resp.Session.Cwd))
 		}
 	} else {
 		return err
@@ -863,7 +863,7 @@ func streamSessionEventsRead(ctx context.Context, cli *api.Client, sessionID str
 			return nil
 		}
 		if err != nil {
-			fmt.Fprintf(out, "[events reconnect: %v]\n", err)
+			fmt.Fprintf(out, "[events reconnect: %s]\n", sanitizeForTerminal(err.Error()))
 		}
 		select {
 		case <-ctx.Done():

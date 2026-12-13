@@ -716,6 +716,7 @@ func (o *Orchestrator) emitLifecyclePhase(agentID string, phase AgentLifecyclePh
 	_, _ = o.eventHub.publish(AgentStreamEvent{
 		Type:       StreamEventLifecycle,
 		AgentID:    agentID,
+		TurnSeq:    o.CurrentTurnSeq(agentID),
 		Phase:      phase,
 		AgentState: agentState,
 		EnvState:   envState,
@@ -786,11 +787,15 @@ func (o *Orchestrator) publishAdapterEvent(ev adapter.Event) {
 	if ev.Timestamp.IsZero() {
 		ts = o.now().Format(time.RFC3339Nano)
 	}
+	turnSeq := ev.TurnSeq
+	if turnSeq == 0 {
+		turnSeq = o.CurrentTurnSeq(ev.AgentID)
+	}
 	base := AgentStreamEvent{
 		AgentID:   ev.AgentID,
 		SessionID: ev.SessionID,
 		TaskID:    ev.TaskID,
-		TurnSeq:   ev.TurnSeq,
+		TurnSeq:   turnSeq,
 		AgentRole: strField("agent_role"),
 		Timestamp: ts,
 	}

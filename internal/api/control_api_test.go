@@ -456,3 +456,151 @@ func TestC5ControlVerbsAndSingleApprovalRoute(t *testing.T) {
 		t.Fatalf("TerminateAgent: %v", err)
 	}
 }
+
+func TestLateInterruptExpectedTurnReturns409Conflict(t *testing.T) {
+	adp := &apiFakeAdapter{harnessID: "tawl-native", steer: true}
+	var (
+		mu          sync.Mutex
+		turnNum     int
+		turnCancels = make(map[int]context.CancelFunc)
+	)
+	turnStarted := make(chan int, 4)
+	releaseTurn1 := make(chan struct{})
+	releaseTurn2 := make(chan struct{})
+
+	adp.onRun = func(ctx context.Context, req adapter.RunTaskReq, sink adapter.EventSink) (adapter.TaskOutcome, error) {
+		turnCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		mu.Lock()
+		turnNum++
+		seq := turnNum
+		turnCancels[seq] = cancel
+		mu.Unlock()
+		if sink != nil {
+			sink.EmitEvent(adapter.Event{
+				Layer:   adapter.LayerLifecycle,
+				Type:    "turn.started",
+				AgentID: req.AgentID,
+				TaskID:  req.TaskID,
+				TurnSeq: seq,
+				Trusted: true,
+			})
+		}
+		turnStarted <- seq
+		var rel <-chan struct{}
+		if seq == 1 {
+			rel = releaseTurn1
+		} else {
+			rel = releaseTurn2
+		}
+		select {
+		case <-rel:
+			return adapter.TaskOutcome{Status: adapter.TaskCompleted, TurnSeq: seq, Report: fmt.Sprintf("turn-%d-ok", seq)}, nil
+		case <-turnCtx.Done():
+			return adapter.TaskOutcome{Status: adapter.TaskCanceled, TurnSeq: seq, Error: "interrupted"}, nil
+		}
+	}
+
+	ts, cli, _, ds := newControlTestEnv(t, "", 20, adp)
+	ctx := context.Background()
+
+	spawned, err := cli.SpawnManagedAgent(ctx, CreateAgentRequest{
+		SpecRef: "coordinator",
+		Prompt:  "turn 1",
+		RegisterExternalAgentReq: store.RegisterExternalAgentReq{
+			ID:      "agt-late-int",
+			Name:    "late-int",
+			Harness: "tawl-native",
+		},
+	})
+	if err != nil {
+		t.Fatalf("SpawnManagedAgent: %v", err)
+	}
+
+	// Wait for Turn 1, then let Turn 1 complete.
+	if seq := <-turnStarted; seq != 1 {
+		t.Fatalf("expected turn 1, got %d", seq)
+	}
+	close(releaseTurn1)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		tk, terr := ds.GetTask(spawned.FoundingTaskID)
+		agt, aerr := ds.GetAgent("agt-late-int")
+		if terr == nil && tk.Status == store.TaskStatusCompleted && aerr == nil && agt.State == store.AgentStateIdleWarm {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Late Ctrl-C for Turn 1 while idle_warm (no active turn) -> HTTP 409 Conflict!
+	respIdle := doJSONReq(t, http.MethodPost, ts.URL+"/v1/agents/agt-late-int/interrupt", InterruptAgentRequest{ExpectedTurn: 1})
+	_ = respIdle.Body.Close()
+	if respIdle.StatusCode != http.StatusConflict {
+		t.Fatalf("late interrupt while idle_warm status = %d, want 409", respIdle.StatusCode)
+	}
+
+	// Start Turn 2.
+	del2, err := cli.DeliverAgentInbox(ctx, "agt-late-int", orchestrator.InboxDeliverRequest{
+		SenderID:   "human",
+		Mode:       "follow_up",
+		Urgency:    "immediate",
+		Body:       "turn 2",
+		CreateTask: true,
+	})
+	if err != nil {
+		t.Fatalf("DeliverAgentInbox turn 2: %v", err)
+	}
+	if seq := <-turnStarted; seq != 2 {
+		t.Fatalf("expected turn 2, got %d", seq)
+	}
+
+	// Negative expected_turn -> HTTP 400 Bad Request!
+	respNeg := doJSONReq(t, http.MethodPost, ts.URL+"/v1/agents/agt-late-int/interrupt", InterruptAgentRequest{ExpectedTurn: -1})
+	_ = respNeg.Body.Close()
+	if respNeg.StatusCode != http.StatusBadRequest {
+		t.Fatalf("negative expected_turn status = %d, want 400", respNeg.StatusCode)
+	}
+
+	// Stale Ctrl-C with expected_turn=1 while Turn 2 is active -> HTTP 409 Conflict!
+	respStale := doJSONReq(t, http.MethodPost, ts.URL+"/v1/agents/agt-late-int/interrupt", InterruptAgentRequest{ExpectedTurn: 1})
+	_ = respStale.Body.Close()
+	if respStale.StatusCode != http.StatusConflict {
+		t.Fatalf("stale expected_turn=1 during turn 2 status = %d, want 409", respStale.StatusCode)
+	}
+	adp.mu.Lock()
+	staleCalls := len(adp.interrupts)
+	adp.mu.Unlock()
+	if staleCalls != 0 {
+		t.Fatalf("stale 409 interrupt must not reach adapter, got %d calls", staleCalls)
+	}
+
+	// Matching expected_turn=2 -> HTTP 200 OK!
+	respMatch := doJSONReq(t, http.MethodPost, ts.URL+"/v1/agents/agt-late-int/interrupt", InterruptAgentRequest{ExpectedTurn: 2})
+	_ = respMatch.Body.Close()
+	if respMatch.StatusCode != http.StatusOK {
+		t.Fatalf("matching expected_turn=2 status = %d, want 200", respMatch.StatusCode)
+	}
+	adp.mu.Lock()
+	matchCalls := len(adp.interrupts)
+	adp.mu.Unlock()
+	if matchCalls != 1 {
+		t.Fatalf("expected 1 adapter interrupt call after matching expected_turn=2, got %d", matchCalls)
+	}
+
+	// Release Turn 2 cleanly so test teardown does not hang.
+	mu.Lock()
+	if c := turnCancels[2]; c != nil {
+		c()
+	}
+	mu.Unlock()
+	close(releaseTurn2)
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		tk, terr := ds.GetTask(del2.TaskID)
+		if terr == nil && tk.Status == store.TaskStatusFailed && tk.Outcome == "interrupted" {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for turn 2 task %s to settle as interrupted", del2.TaskID)
+}

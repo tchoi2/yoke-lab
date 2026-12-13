@@ -292,3 +292,64 @@ func TestDegradedAgeSurfacedInStatusAndInspect(t *testing.T) {
 		t.Fatalf("tawl agents inspect missing Last error:\n%s", inspectOut)
 	}
 }
+
+func TestCLISanitizeViewAndSessionOutputs(t *testing.T) {
+	evil := "\x1b[31mevil\x1b]52;c;YQ==\x07\u202espoof\u200bzw\u2028ls\ufeff"
+
+	// 1. writeResolvedRefText sanitizes agent/workspace/session names & paths.
+	var refBuf bytes.Buffer
+	writeResolvedRefText(&refBuf, store.ResolvedRef{
+		Ref:       "agent:" + evil,
+		Canonical: "agent:" + evil,
+		Kind:      "agent",
+		ID:        "agt_1",
+		Agent:     &store.Agent{ID: "agt_1", Name: evil, State: store.AgentStateIdle, Harness: "tawl-native"},
+		Workspace: &store.Workspace{ID: "ws_1", Name: evil, RootPath: "/tmp/" + evil},
+		Session:   &store.SessionIndexRow{SessionMeta: store.SessionMeta{ID: "ses_1", Title: evil, Cwd: "/tmp/" + evil}, ActiveStatus: "idle"},
+	})
+	refOut := refBuf.String()
+	for _, raw := range []string{"\x1b", "\x07", "\u202e", "\u200b", "\u2028", "\ufeff"} {
+		if strings.Contains(refOut, raw) {
+			t.Fatalf("writeResolvedRefText leaked raw control %q:\n%q", raw, refOut)
+		}
+	}
+	if !strings.Contains(refOut, `\x1b[31m`) || !strings.Contains(refOut, `\u202e`) || !strings.Contains(refOut, `\ufeff`) {
+		t.Fatalf("writeResolvedRefText missing escaped controls:\n%s", refOut)
+	}
+
+	// 2. writeSessionsTable sanitizes session title and worktree branch.
+	var sessBuf bytes.Buffer
+	writeSessionsTable(&sessBuf, "host1", []store.SessionIndexRow{
+		{
+			SessionMeta:  store.SessionMeta{ID: "ses_evil", Title: evil, WorktreeBranch: "feat/" + evil, Kind: store.KindStandard},
+			ActiveStatus: "idle",
+		},
+	}, nil, false)
+	sessOut := sessBuf.String()
+	for _, raw := range []string{"\x1b", "\x07", "\u202e", "\u200b", "\u2028", "\ufeff"} {
+		if strings.Contains(sessOut, raw) {
+			t.Fatalf("writeSessionsTable leaked raw control %q:\n%q", raw, sessOut)
+		}
+	}
+
+	// 3. writeAgentSpawn sanitizes spec/driver/egress/repoRef/workspace fields.
+	var spawnBuf bytes.Buffer
+	writeAgentSpawn(&spawnBuf, api.SpawnManagedAgentResponse{
+		AgentDetail: store.AgentDetail{
+			Agent: store.Agent{ID: "agt_sp", Name: evil, State: store.AgentStateSleeping, Harness: "tawl-native"},
+			Environment: &store.Environment{
+				DriverName:    "drv-" + evil,
+				EgressProfile: "eg-" + evil,
+				RepoRef:       "ref-" + evil,
+				WorkspaceID:   "ws-" + evil,
+			},
+		},
+		SpecPin: "spec-" + evil,
+	})
+	spawnOut := spawnBuf.String()
+	for _, raw := range []string{"\x1b", "\x07", "\u202e", "\u200b", "\u2028", "\ufeff"} {
+		if strings.Contains(spawnOut, raw) {
+			t.Fatalf("writeAgentSpawn leaked raw control %q:\n%q", raw, spawnOut)
+		}
+	}
+}

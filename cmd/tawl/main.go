@@ -529,7 +529,7 @@ func cmdDirectOrREPL(args []string) error {
 			}, func(ev engine.Event) {
 				switch ev.Type {
 				case engine.EventTextDelta:
-					fmt.Print(ev.Text)
+					fmt.Print(sanitizeForTerminal(ev.Text))
 				case engine.EventRunEnd:
 					select {
 					case doneCh <- nil:
@@ -628,7 +628,7 @@ func cmdDirectOrREPL(args []string) error {
 			eng.OnEvent = func(ev engine.Event) {
 				if ev.Type == engine.EventTextDelta {
 					streamed = true
-					fmt.Print(ev.Text)
+					fmt.Print(sanitizeForTerminal(ev.Text))
 				}
 			}
 		}
@@ -640,8 +640,10 @@ func cmdDirectOrREPL(args []string) error {
 		if rerr != nil {
 			return rerr
 		}
-		if !streamed || len(schemaBytes) > 0 {
+		if len(schemaBytes) > 0 {
 			fmt.Println(out.FinalText)
+		} else if !streamed {
+			fmt.Println(sanitizeForTerminal(out.FinalText))
 		} else {
 			fmt.Println()
 		}
@@ -1049,11 +1051,11 @@ func hostLabel(serverURL string) string {
 func writeSessionsTable(w io.Writer, host string, rows []store.SessionIndexRow, ext []discovery.ExternalSession, includeHeadless bool) {
 	fmt.Fprintf(w, "%-22s %-10s %-12s %-6s %-10s %s\n", "ID", "KIND", "STATUS", "RUNS", "COST", "TITLE / BRANCH")
 	for _, r := range rows {
-		tb := r.Title
+		tb := sanitizeForTerminal(r.Title)
 		if r.WorktreeBranch != "" {
-			tb += " [" + r.WorktreeBranch + "]"
+			tb += " [" + sanitizeForTerminal(r.WorktreeBranch) + "]"
 		}
-		fmt.Fprintf(w, "%-22s %-10s %-12s %-6d $%-9.4f %s\n", r.ID, r.Kind, r.ActiveStatus, r.TotalRuns, r.TotalCostUSD, tb)
+		fmt.Fprintf(w, "%-22s %-10s %-12s %-6d $%-9.4f %s\n", sanitizeForTerminal(r.ID), r.Kind, r.ActiveStatus, r.TotalRuns, r.TotalCostUSD, tb)
 	}
 	if !includeHeadless {
 		return
@@ -1070,7 +1072,7 @@ func writeSessionsTable(w io.Writer, host string, rows []store.SessionIndexRow, 
 				label = e.ID
 			}
 		}
-		fmt.Fprintf(w, "%-22s %-10s %-12s %-6s %-10s %s\n", "cc:"+host+":"+e.ID, e.Harness, "headless", "-", "-", label)
+		fmt.Fprintf(w, "%-22s %-10s %-12s %-6s %-10s %s\n", sanitizeForTerminal("cc:"+host+":"+e.ID), sanitizeForTerminal(e.Harness), "headless", "-", "-", sanitizeForTerminal(label))
 	}
 }
 

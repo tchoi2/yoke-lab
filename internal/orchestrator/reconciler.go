@@ -162,6 +162,7 @@ type Orchestrator struct {
 	testMutantR2PendingAfterExec       bool
 	testMutantQ1SkipReplaceWorkLost    bool
 	testMutantQ1IgnoreTerminateUncover bool
+	testMutantMaxOnlyTurnSeq           bool
 	testSetPendingErrHook              atomic.Pointer[func(envID string, pending bool) error]
 }
 
@@ -813,7 +814,15 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 	}
 
 	o.mu.Lock()
-	o.awake[agent.ID] = awakeHandle{harness: agent.Harness, nativeSessionID: wakeResp.NativeSessionID}
+	prevTurnSeq := 0
+	if prev, ok := o.awake[agent.ID]; ok && prev.harness == agent.Harness && prev.nativeSessionID == wakeResp.NativeSessionID {
+		prevTurnSeq = prev.turnSeq
+	}
+	o.awake[agent.ID] = awakeHandle{
+		harness:         agent.Harness,
+		nativeSessionID: wakeResp.NativeSessionID,
+		turnSeq:         prevTurnSeq,
+	}
 	o.mu.Unlock()
 	o.cfg.Driver.TrackActive(agent.ID, true)
 
@@ -907,7 +916,7 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 			extraTaskIDs = append(extraTaskIDs, tid)
 		}
 	}
-	o.setAwakeMeta(agent.ID, taskID, true, 0)
+	o.beginAwakeTurn(agent.ID, taskID)
 	defer o.setAwakeMeta(agent.ID, "", true, 0)
 	o.consumeInterrupted(agent.ID)
 

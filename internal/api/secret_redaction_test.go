@@ -2,10 +2,13 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/tchoi2/tawl/internal/engine"
+	"github.com/tchoi2/tawl/internal/sessionmanager"
 	"github.com/tchoi2/tawl/internal/store"
 )
 
@@ -142,5 +145,107 @@ func TestAPIUniformSecretRedactionAndUntrackedCostSurfacing(t *testing.T) {
 		if strings.Contains(re.LastError, secretErr) {
 			t.Fatalf("GET /v1/status leaked secret in RemoteEnvironmentErrors: %q", re.LastError)
 		}
+	}
+
+	// 4. GET /v1/agents/{id}/tree and GET /v1/resolve/{ref} scrub BlockedPayloadJSON.
+	tree, err := cli.GetAgentTree(ctx, "agt_sec_1", 5)
+	if err != nil {
+		t.Fatalf("GetAgentTree: %v", err)
+	}
+	if strings.Contains(tree.Agent.BlockedPayloadJSON, secretBlocked) || strings.Contains(tree.Agent.BlockedPayloadJSON, "topsecretvalue") || !strings.Contains(tree.Agent.BlockedPayloadJSON, "[redacted]") {
+		t.Fatalf("GET /v1/agents/{id}/tree leaked BlockedPayloadJSON: %q", tree.Agent.BlockedPayloadJSON)
+	}
+	resolved, err := cli.ResolveRef(ctx, "agent:agt_sec_1")
+	if err != nil {
+		t.Fatalf("ResolveRef: %v", err)
+	}
+	if resolved.Agent == nil || strings.Contains(resolved.Agent.BlockedPayloadJSON, secretBlocked) || !strings.Contains(resolved.Agent.BlockedPayloadJSON, "[redacted]") {
+		t.Fatalf("GET /v1/resolve/{ref} leaked BlockedPayloadJSON: %+v", resolved.Agent)
+	}
+}
+
+func TestSessionInspectAndEventsSSESecretRedaction(t *testing.T) {
+	_, cli, mgr := newTestAgentsServer(t)
+	ctx := context.Background()
+
+	const (
+		secretMsg    = "sk-ant-sessionMsgSecret123456"
+		secretTool   = "ghp_sessionToolSecret9876543210"
+		secretOut    = "Bearer sessionOutBearerToken7777"
+		secretQueued = "OPENAI_API_KEY=sk-proj-queuedSecret5555"
+		secretSSE    = "AKIAIOSFODNN7EXAMPLE"
+	)
+
+	workDir := t.TempDir()
+	meta, err := mgr.CreateSession(sessionmanager.CreateSessionReq{
+		ID:    "ses_sec_inspect",
+		Title: "Secret Session",
+		Kind:  store.KindStandard,
+		Cwd:   workDir,
+	}, false)
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+
+	// Write transcript messages (text + functionCall + functionResponse) into session.db.
+	initInsp, err := cli.InspectSession(ctx, meta.ID, 1)
+	if err != nil {
+		t.Fatalf("InspectSession init: %v", err)
+	}
+	sessDB, err := store.OpenSessionStore(initInsp.SessionDBPath)
+	if err != nil {
+		t.Fatalf("OpenSessionStore: %v", err)
+	}
+	defer sessDB.Close()
+
+	if _, err := sessDB.AppendMessage("root", "", 1, 1, "assistant", []store.MessagePart{
+		{Text: "token is " + secretMsg},
+		{FunctionCall: &store.FunctionCall{
+			ID:   "call_1",
+			Name: "bash",
+			Args: json.RawMessage(`{"command":"curl -H 'Authorization: ` + secretOut + `'","api_key":"` + secretTool + `"}`),
+		}},
+		{FunctionResponse: &store.FunctionResponse{
+			ID:       "call_1",
+			Name:     "bash",
+			Response: map[string]any{"output": "got " + secretTool + " and " + secretOut},
+		}},
+	}); err != nil {
+		t.Fatalf("AppendMessage: %v", err)
+	}
+	if err := cli.Submit(ctx, meta.ID, store.DeliveryPark, "cli", "parked with "+secretQueued); err != nil {
+		t.Fatalf("Submit park: %v", err)
+	}
+
+	// 1. GET /v1/sessions/{id} MUST redact messages, tool args/responses, and inbox submissions.
+	insp, err := cli.InspectSession(ctx, meta.ID, 20)
+	if err != nil {
+		t.Fatalf("InspectSession: %v", err)
+	}
+	rawJSON, _ := json.Marshal(insp)
+	rawStr := string(rawJSON)
+	for _, rawSecret := range []string{secretMsg, secretTool, secretOut, "sk-proj-queuedSecret5555"} {
+		if strings.Contains(rawStr, rawSecret) {
+			t.Fatalf("GET /v1/sessions/{id} leaked raw secret %q:\n%s", rawSecret, rawStr)
+		}
+	}
+	if !strings.Contains(rawStr, "[redacted]") {
+		t.Fatalf("GET /v1/sessions/{id} missing [redacted] markers:\n%s", rawStr)
+	}
+
+	// 2. redactEngineEventForAPI scrubs SSE engine.Event text, tool_args, and source.
+	scrubbedEv := redactEngineEventForAPI(engine.Event{
+		Type:     engine.EventTextDelta,
+		Text:     "leaked aws " + secretSSE + " and " + secretMsg,
+		ToolArgs: `{"token":"` + secretTool + `"}`,
+		Source:   "bearer " + secretOut,
+	})
+	for _, rawSecret := range []string{secretSSE, secretMsg, secretTool, secretOut} {
+		if strings.Contains(scrubbedEv.Text+scrubbedEv.ToolArgs+scrubbedEv.Source, rawSecret) {
+			t.Fatalf("redactEngineEventForAPI leaked %q: %+v", rawSecret, scrubbedEv)
+		}
+	}
+	if !strings.Contains(scrubbedEv.Text, "[redacted]") || !strings.Contains(scrubbedEv.ToolArgs, "[redacted]") {
+		t.Fatalf("redactEngineEventForAPI missing [redacted] marker: %+v", scrubbedEv)
 	}
 }

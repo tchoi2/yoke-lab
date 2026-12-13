@@ -14,6 +14,10 @@ import (
 	"github.com/tchoi2/tawl/internal/store"
 )
 
+// ErrTurnMismatch is returned by Interrupt when a caller supplies a non-zero
+// expected_turn that does not match the agent's currently active turn.
+var ErrTurnMismatch = errors.New("interrupt expected_turn does not match active turn")
+
 // InboxDeliverRequest delivers an inbound message to an agent using orthogonal (Mode, Urgency).
 type InboxDeliverRequest struct {
 	AgentID        string        `json:"agent_id,omitempty"`
@@ -209,6 +213,9 @@ func (o *Orchestrator) Wake(_ context.Context, req WakeRequest) (WakeResult, err
 }
 
 // Interrupt forwards a turn-scoped interrupt to an awake agent's C1 adapter.
+// When expectedTurn > 0, it enforces that a turn is currently active and matches
+// expectedTurn; otherwise it returns ErrTurnMismatch (HTTP 409 Conflict) without
+// canceling any newer turn or setting the interrupted flag.
 func (o *Orchestrator) Interrupt(ctx context.Context, agentID string, expectedTurn int) error {
 	agt, adp, err := o.adapterForAgent(agentID)
 	if err != nil {
@@ -217,12 +224,32 @@ func (o *Orchestrator) Interrupt(ctx context.Context, agentID string, expectedTu
 	if herr := o.checkNotHeld(agt.ID, agt.State); herr != nil {
 		return herr
 	}
-	if !o.isLive(agt.ID) {
+	o.mu.Lock()
+	h, live := o.awake[agt.ID]
+	if !live {
+		o.mu.Unlock()
 		return adapter.ErrNotAwake
 	}
-	o.markInterrupted(agt.ID)
+	if expectedTurn > 0 {
+		if h.activeTaskID == "" {
+			o.mu.Unlock()
+			return fmt.Errorf("%w: expected_turn=%d but no turn is currently active (last_turn=%d)", ErrTurnMismatch, expectedTurn, h.turnSeq)
+		}
+		if h.turnSeq != expectedTurn {
+			o.mu.Unlock()
+			return fmt.Errorf("%w: expected_turn=%d does not match active turn %d", ErrTurnMismatch, expectedTurn, h.turnSeq)
+		}
+	}
+	marked := false
+	if h.activeTaskID != "" {
+		o.interruptedAgents[agt.ID] = struct{}{}
+		marked = true
+	}
+	o.mu.Unlock()
 	if err := adp.Interrupt(ctx, agt.ID, expectedTurn); err != nil {
-		o.consumeInterrupted(agt.ID)
+		if marked {
+			o.consumeInterrupted(agt.ID)
+		}
 		return err
 	}
 	return nil
@@ -531,6 +558,18 @@ func (o *Orchestrator) clearAwake(id string) {
 	o.cfg.Driver.TrackActive(id, false)
 }
 
+func (o *Orchestrator) beginAwakeTurn(id, taskID string) int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if h, ok := o.awake[id]; ok {
+		h.activeTaskID = taskID
+		h.turnSeq++
+		o.awake[id] = h
+		return h.turnSeq
+	}
+	return 0
+}
+
 func (o *Orchestrator) setAwakeMeta(id, taskID string, setTask bool, turnSeq int) {
 	o.mu.Lock()
 	if h, ok := o.awake[id]; ok {
@@ -538,7 +577,13 @@ func (o *Orchestrator) setAwakeMeta(id, taskID string, setTask bool, turnSeq int
 			h.activeTaskID = taskID
 		}
 		if turnSeq > 0 {
-			h.turnSeq = turnSeq
+			// While a turn is active, the adapter's trusted TurnSeq is authoritative
+			// (overwrite, not max) so an early RunTask return before the adapter
+			// incremented its own counter cannot leave h.turnSeq permanently ahead
+			// for the rest of the wake.
+			if (!o.testMutantMaxOnlyTurnSeq && h.activeTaskID != "") || turnSeq > h.turnSeq {
+				h.turnSeq = turnSeq
+			}
 		}
 		o.awake[id] = h
 	}

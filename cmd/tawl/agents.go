@@ -400,9 +400,9 @@ func writeAgentInspectWithOptions(w io.Writer, d store.AgentDetail, opts agentIn
 		fmt.Fprintln(w, "Edges:")
 		for _, e := range d.Edges {
 			if e.ValidTo != "" {
-				fmt.Fprintf(w, "  %s --[%s]--> %s (closed %s)\n", e.FromAgentID, e.EdgeType, e.ToAgentID, sanitizeForTerminal(e.ValidTo))
+				fmt.Fprintf(w, "  %s --[%s]--> %s (closed %s)\n", sanitizeForTerminal(e.FromAgentID), sanitizeForTerminal(string(e.EdgeType)), sanitizeForTerminal(e.ToAgentID), sanitizeForTerminal(e.ValidTo))
 			} else {
-				fmt.Fprintf(w, "  %s --[%s]--> %s\n", e.FromAgentID, e.EdgeType, e.ToAgentID)
+				fmt.Fprintf(w, "  %s --[%s]--> %s\n", sanitizeForTerminal(e.FromAgentID), sanitizeForTerminal(string(e.EdgeType)), sanitizeForTerminal(e.ToAgentID))
 			}
 		}
 	}
@@ -439,9 +439,9 @@ func writeAgentSpawn(w io.Writer, resp api.SpawnManagedAgentResponse) {
 	} else {
 		fmt.Fprintf(w, "Spawned agent %s\n", sanitizeForTerminal(resp.Agent.ID))
 	}
-	fmt.Fprintf(w, "State:     %s  Harness: %s", resp.Agent.State, resp.Agent.Harness)
+	fmt.Fprintf(w, "State:     %s  Harness: %s", resp.Agent.State, sanitizeForTerminal(resp.Agent.Harness))
 	if resp.SpecPin != "" {
-		fmt.Fprintf(w, "  Spec: %s", resp.SpecPin)
+		fmt.Fprintf(w, "  Spec: %s", sanitizeForTerminal(resp.SpecPin))
 	}
 	fmt.Fprintln(w)
 	iso := ""
@@ -461,19 +461,19 @@ func writeAgentSpawn(w io.Writer, resp api.SpawnManagedAgentResponse) {
 	if driver != "" || iso != "" {
 		fmt.Fprintf(w, "Placement:")
 		if driver != "" {
-			fmt.Fprintf(w, " driver=%s", driver)
+			fmt.Fprintf(w, " driver=%s", sanitizeForTerminal(driver))
 		}
 		if iso != "" {
-			fmt.Fprintf(w, " isolation=%s", iso)
+			fmt.Fprintf(w, " isolation=%s", sanitizeForTerminal(iso))
 		}
 		if egress != "" {
-			fmt.Fprintf(w, " egress=%s", egress)
+			fmt.Fprintf(w, " egress=%s", sanitizeForTerminal(egress))
 		}
 		if repoRef != "" {
-			fmt.Fprintf(w, " repo_ref=%s", repoRef)
+			fmt.Fprintf(w, " repo_ref=%s", sanitizeForTerminal(repoRef))
 		}
 		if wsID != "" {
-			fmt.Fprintf(w, " workspace=%s", wsID)
+			fmt.Fprintf(w, " workspace=%s", sanitizeForTerminal(wsID))
 		}
 		fmt.Fprintln(w)
 	}
@@ -824,7 +824,7 @@ func cmdAgents(args []string) error {
 			return err
 		}
 		if resp.DirtyCheckoutNotice != "" {
-			fmt.Fprintf(os.Stderr, "Notice: %s\n", resp.DirtyCheckoutNotice)
+			fmt.Fprintf(os.Stderr, "Notice: %s\n", sanitizeForTerminal(resp.DirtyCheckoutNotice))
 		}
 		if *asJSON {
 			b, _ := json.MarshalIndent(resp, "", "  ")
@@ -1003,7 +1003,7 @@ func cmdAgents(args []string) error {
 			return nil
 		}
 		fmt.Printf("Steered %s (inbox_item=%d effective=%s mid_turn=%v)\n",
-			target, res.InboxItemID, res.EffectiveMode, res.DeliveredMidTurn)
+			sanitizeForTerminal(target), res.InboxItemID, res.EffectiveMode, res.DeliveredMidTurn)
 		return nil
 
 	case "wake":
@@ -1056,7 +1056,7 @@ func cmdAgents(args []string) error {
 			fmt.Println(string(b))
 			return nil
 		}
-		fmt.Printf("Interrupted agent %s\n", target)
+		fmt.Printf("Interrupted agent %s\n", sanitizeForTerminal(target))
 		return nil
 
 	case "logs":

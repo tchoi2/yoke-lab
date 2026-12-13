@@ -240,10 +240,26 @@ func TestAttachStartsWithSidebarHiddenAndToggleable(t *testing.T) {
 	if agentApp.ShowSidebar() {
 		t.Fatalf("AgentAttachApp must start with showSidebar == false")
 	}
+	beforeRender := agentApp.Render(100, 24)
+	if strings.Contains(beforeRender, "Agent Info") {
+		t.Fatalf("initial Render must NOT show sidebar before '[' toggle:\n%s", beforeRender)
+	}
 	agentApp.HandleKey(KeyEvent{Kind: KeyEsc})
 	agentApp.HandleKey(KeyEvent{Kind: KeyRune, Rune: '['})
 	if !agentApp.ShowSidebar() {
 		t.Fatalf("pressing '[' in Normal mode should toggle AgentAttachApp sidebar open")
+	}
+	openRender := agentApp.Render(100, 24)
+	if !strings.Contains(openRender, "Agent Info (press [ to hide)") {
+		t.Fatalf("Render after '[' must show Agent Info sidebar:\n%s", openRender)
+	}
+	agentApp.HandleKey(KeyEvent{Kind: KeyRune, Rune: '['})
+	if agentApp.ShowSidebar() {
+		t.Fatalf("pressing '[' a second time should hide AgentAttachApp sidebar")
+	}
+	closedRender := agentApp.Render(100, 24)
+	if strings.Contains(closedRender, "Agent Info") {
+		t.Fatalf("Render after second '[' must hide sidebar again:\n%s", closedRender)
 	}
 }
 
@@ -740,6 +756,66 @@ func TestAgentAttachApp_ForwardsExpectedTurnOnInterruptAndCtrlC(t *testing.T) {
 	want := []int{2, 3, 4}
 	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
 		t.Fatalf("interrupt expected_turn sequence = %v, want %v", got, want)
+	}
+}
+
+func TestAgentAttachApp_CtrlC409ResyncsTurnSeq(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		attempts []int
+	)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/agents/agt_409/interrupt":
+			var req api.InterruptAgentRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			attempts = append(attempts, req.ExpectedTurn)
+			if req.ExpectedTurn != 2 {
+				w.WriteHeader(http.StatusConflict)
+				_ = json.NewEncoder(w).Encode(map[string]string{
+					"error": "interrupt expected_turn does not match active turn: expected_turn=1 does not match active turn 2",
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "interrupted"})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/agents/agt_409":
+			_ = json.NewEncoder(w).Encode(store.AgentDetail{
+				Agent:          store.Agent{ID: "agt_409", Name: "conflict-worker", State: store.AgentStateActive, Harness: "tawl-native"},
+				CurrentTurnSeq: 2,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	cli := api.NewRemoteClient(ts.URL, "")
+	app := NewAgentAttachApp(cli, store.AgentDetail{
+		Agent:          store.Agent{ID: "agt_409", Name: "conflict-worker", State: store.AgentStateActive, Harness: "tawl-native"},
+		CurrentTurnSeq: 1,
+	}, nil)
+	app.onAsync = func(fn func()) { fn() }
+
+	// First Ctrl-C sends stale expected_turn=1 -> gets 409 -> refreshes GetAgent -> TurnSeq becomes 2!
+	app.HandleKey(KeyEvent{Kind: KeyEsc})
+	app.HandleKey(KeyEvent{Kind: KeyCtrlC})
+	if app.TurnSeq() != 2 {
+		t.Fatalf("TurnSeq after 409 conflict refresh = %d, want 2", app.TurnSeq())
+	}
+	rendered := app.Render(120, 24)
+	if !strings.Contains(rendered, "expected_turn") {
+		t.Fatalf("expected 409 mismatch toast after stale Ctrl-C:\n%s", rendered)
+	}
+
+	// Second Ctrl-C now sends expected_turn=2 -> succeeds with 200 OK!
+	app.HandleKey(KeyEvent{Kind: KeyCtrlC})
+	mu.Lock()
+	got := append([]int(nil), attempts...)
+	mu.Unlock()
+	if len(got) != 2 || got[0] != 1 || got[1] != 2 {
+		t.Fatalf("interrupt attempts = %v, want [1 2]", got)
 	}
 }
 
