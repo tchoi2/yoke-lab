@@ -1517,7 +1517,7 @@
     </div>
 
     <div class="nav-scroll" id="session-list"
-         hx-get="/ui/sessions-list?archived={{if .ShowArchived}}1{{else}}0{{end}}&active={{.ActiveID}}"
+         hx-get="/ui/sessions-list?archived={{if .ShowArchived}}1{{else}}0{{end}}&active={{.ActiveID}}&active_agent={{.ActiveAgentID}}"
          hx-trigger="every 3s, refreshSessionList from:body" hx-swap="innerHTML">
       {{template "sessions_partial" .}}
     </div>
@@ -1584,6 +1584,19 @@
           {{if .Details.Session.WorktreeBranch}}
             <span class="badge green">🌿 {{.Details.Session.WorktreeBranch}}</span>
           {{end}}
+        {{else if .ActiveAgent}}
+          <span style="font-weight:600;font-size:14.5px;">{{.ActiveAgent.Name}}</span>
+          <span class="badge {{if .ActiveAgent.IsRemote}}accent{{end}}">[{{.ActiveAgent.PlacementBadge}}]</span>
+          <span class="badge {{if eq .ActiveAgent.Phase "active"}}green{{else if .ActiveAgent.HasError}}red{{else if .ActiveAgent.IsHeld}}amber{{end}}" id="agent-phase-badge">{{.ActiveAgent.Phase}}</span>
+          {{if .ActiveAgent.IsHeld}}
+            <span class="badge amber">held</span>
+          {{end}}
+          {{if .ActiveAgent.SnapshotID}}
+            <span class="badge" id="agent-snap-badge">snap: {{.ActiveAgent.SnapshotID}}</span>
+          {{else}}
+            <span class="badge" id="agent-snap-badge" style="display:none;"></span>
+          {{end}}
+          <span style="font-size:11.5px;color:var(--muted);">${{printf "%.4f" .ActiveAgent.TotalCostUSD}}</span>
         {{end}}
         </div>
       </div>
@@ -1604,6 +1617,11 @@
             <button class="sm-btn danger" onclick="cancelSession()">⏹ Stop</button>
           {{end}}
           <button class="icon-btn active-pane" id="right-toggle-btn" onclick="toggleRightPane()">◫ Session Details</button>
+        {{else if .ActiveAgent}}
+          {{if .ActiveAgent.IsRemote}}
+            <button type="button" class="sm-btn" id="agent-diff-btn" onclick="toggleManagedAgentDiff()">Diff</button>
+          {{end}}
+          <button type="button" class="sm-btn danger" id="agent-interrupt-btn" onclick="interruptManagedAgent()">⏹ Interrupt</button>
         {{end}}
         </div>
       </div>
@@ -1796,6 +1814,71 @@
               </select>
               <button type="submit" class="send-btn" id="send-submit-btn">
                 <span id="send-btn-label">Send</span> &uarr;
+              </button>
+            </div>
+          </div>
+        </form>
+      </div>
+    {{else if .ActiveAgent}}
+      <div class="messages-scroll" id="agent-messages-pane">
+        <div class="messages-col" id="agent-messages-col">
+          <div style="font-size:12px;color:var(--muted);display:flex;flex-wrap:wrap;gap:10px;padding:4px 2px;">
+            <span>ID: <code>{{.ActiveAgent.ID}}</code></span>
+            <span>Harness: <code>{{.ActiveAgent.Harness}}</code></span>
+            <span>State: <strong id="agent-state-text">{{.ActiveAgent.State}}</strong></span>
+            {{if .ActiveAgent.SandboxID}}<span>Sandbox: <code>{{.ActiveAgent.SandboxID}}</code></span>{{end}}
+          </div>
+          {{if .ActiveAgent.LastError}}
+            <div id="agent-error-banner" style="background:var(--red-soft);border:1px solid var(--red);border-radius:12px;padding:10px 14px;font-size:13px;color:var(--red);">
+              <strong>⚠ Error:</strong> {{.ActiveAgent.LastError}}
+            </div>
+          {{end}}
+          <div id="agent-diff-panel" style="display:none;background:var(--card);border:1px solid var(--border-strong);border-radius:12px;padding:12px 14px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+              <strong style="font-size:13px;">Workspace Diff (read-only verified snapshot)</strong>
+              <button type="button" class="icon-btn" onclick="document.getElementById('agent-diff-panel').style.display='none'">&times;</button>
+            </div>
+            <pre id="agent-diff-content" style="margin:0;white-space:pre-wrap;font-size:12px;max-height:360px;overflow:auto;"></pre>
+          </div>
+          {{if .AgentTranscript}}
+            {{range .AgentTranscript}}
+              {{if eq .Kind "user"}}
+                {{range .UserTexts}}
+                  <div class="msg-user">{{.}}</div>
+                {{end}}
+              {{else if eq .Kind "model"}}
+                {{range .ModelTexts}}
+                  <div class="msg-assistant"><div class="md-content">{{.}}</div></div>
+                {{end}}
+              {{end}}
+            {{end}}
+          {{else if .AgentTasks}}
+            {{range .AgentTasks}}
+              {{if .Prompt}}<div class="msg-user">{{.Prompt}}</div>{{end}}
+              {{if .Report}}<div class="msg-assistant"><div class="md-content">{{.Report}}</div></div>{{end}}
+            {{end}}
+          {{else}}
+            <div style="text-align:center;padding:36px 20px;color:var(--muted);font-size:13px;">
+              Connected live to managed agent <code>{{.ActiveAgent.ID}}</code>. Send a prompt below to wake or steer it.
+            </div>
+          {{end}}
+          <div id="agent-live-card" class="msg-assistant" style="display:none;border-left:3px solid var(--accent);padding-left:12px;">
+            <div id="agent-live-status" style="font-size:12px;color:var(--muted);margin-bottom:6px;"></div>
+            <div id="agent-live-tools" style="font-size:12px;color:var(--muted);display:flex;flex-direction:column;gap:4px;margin-bottom:6px;"></div>
+            <div id="agent-live-text" class="md-content"></div>
+          </div>
+        </div>
+      </div>
+      <div class="composer-wrap">
+        <form id="agent-composer-form" class="composer-box" onsubmit="return submitManagedAgentPrompt(event)">
+          <textarea id="agent-prompt-input" class="composer-input" rows="2" placeholder="Message managed agent (auto-steers if active; wakes &amp; rehydrates if sleeping)..." onkeydown="if(event.key==='Enter' && !event.shiftKey){event.preventDefault();submitManagedAgentPrompt(event);}"></textarea>
+          <div class="composer-bar">
+            <div class="composer-left" style="font-size:11.5px;color:var(--muted);" id="agent-composer-hint">
+              Enter to send &bull; auto-steers during active turn
+            </div>
+            <div class="composer-right">
+              <button type="submit" class="send-btn" id="agent-send-btn">
+                <span id="agent-send-label">{{if eq .ActiveAgent.State "active"}}Steer{{else}}Send{{end}}</span> &uarr;
               </button>
             </div>
           </div>
@@ -3261,6 +3344,187 @@
     });
   </script>
   {{end}}
+  {{if .ActiveAgent}}
+  <script>
+    (function() {
+      const AGENT_ID = {{json .ActiveAgent.ID}};
+      window.tawlAgentActive = {{if eq .ActiveAgent.State "active"}}true{{else}}false{{end}};
+      const pane = document.getElementById('agent-messages-pane');
+      const col = document.getElementById('agent-messages-col');
+      const liveCard = document.getElementById('agent-live-card');
+      const liveStatus = document.getElementById('agent-live-status');
+      const liveTools = document.getElementById('agent-live-tools');
+      const liveText = document.getElementById('agent-live-text');
+      const phaseBadge = document.getElementById('agent-phase-badge');
+      const snapBadge = document.getElementById('agent-snap-badge');
+      const stateText = document.getElementById('agent-state-text');
+      const sendLabel = document.getElementById('agent-send-label');
+      let liveRawText = '';
+
+      function safeRenderMd(raw) {
+        if (window.marked && window.DOMPurify) {
+          return window.DOMPurify.sanitize(window.marked.parse(raw || ''));
+        }
+        const div = document.createElement('div');
+        div.textContent = raw || '';
+        return div.innerHTML;
+      }
+
+      function syncSendMode() {
+        if (sendLabel) sendLabel.textContent = window.tawlAgentActive ? 'Steer' : 'Send';
+      }
+
+      window.submitManagedAgentPrompt = async function(ev) {
+        if (ev) ev.preventDefault();
+        const inp = document.getElementById('agent-prompt-input');
+        const body = (inp && inp.value ? inp.value : '').trim();
+        if (!body) return false;
+        inp.value = '';
+        const endpoint = window.tawlAgentActive
+          ? '/v1/agents/' + encodeURIComponent(AGENT_ID) + '/steer'
+          : '/v1/agents/' + encodeURIComponent(AGENT_ID) + '/inbox';
+        const payload = window.tawlAgentActive
+          ? { sender_id: 'web', body: body }
+          : { sender_id: 'web', mode: 'follow_up', urgency: 'immediate', body: body };
+        try {
+          const resp = await fetch(endpoint, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+          });
+          if (!resp.ok) {
+            const errEl = document.createElement('div');
+            errEl.style.color = 'var(--red)';
+            errEl.textContent = 'Send failed (HTTP ' + resp.status + ')';
+            col.insertBefore(errEl, liveCard);
+          }
+        } catch (e) {
+          const errEl = document.createElement('div');
+          errEl.style.color = 'var(--red)';
+          errEl.textContent = 'Send error: ' + String(e);
+          col.insertBefore(errEl, liveCard);
+        }
+        return false;
+      };
+
+      window.interruptManagedAgent = async function() {
+        await fetch('/v1/agents/' + encodeURIComponent(AGENT_ID) + '/interrupt', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}'
+        });
+      };
+
+      window.toggleManagedAgentDiff = async function() {
+        const panel = document.getElementById('agent-diff-panel');
+        const pre = document.getElementById('agent-diff-content');
+        if (!panel || !pre) return;
+        panel.style.display = 'block';
+        pre.textContent = 'Loading verified snapshot diff...';
+        try {
+          const resp = await fetch('/v1/agents/' + encodeURIComponent(AGENT_ID) + '/diff?patch=1');
+          const data = await resp.json();
+          if (!resp.ok) {
+            pre.textContent = 'Diff unavailable: ' + (data.error || ('HTTP ' + resp.status));
+            return;
+          }
+          const lines = [];
+          lines.push('Workspace: ' + (data.workspace_id || '') + '  Base: ' + (data.base_snapshot_id || '') + '  Candidate: ' + (data.candidate_snapshot_id || '') + '  Blocked: ' + String(!!data.blocked));
+          if (Array.isArray(data.changes) && data.changes.length > 0) {
+            data.changes.forEach(ch => lines.push('  ' + (ch.action || '') + '  ' + (ch.path || '')));
+          } else {
+            lines.push('  (no changes)');
+          }
+          if (data.patch) {
+            lines.push('');
+            lines.push(data.patch);
+          }
+          pre.textContent = lines.join('\n');
+        } catch (e) {
+          pre.textContent = 'Diff error: ' + String(e);
+        }
+      };
+
+      const es = new EventSource('/v1/agents/' + encodeURIComponent(AGENT_ID) + '/events');
+      es.addEventListener('agent', (e) => {
+        const ev = JSON.parse(e.data);
+        if (ev.type === 'lifecycle') {
+          if (phaseBadge && ev.phase) phaseBadge.textContent = ev.phase;
+          if (stateText && ev.agent_state) stateText.textContent = ev.agent_state;
+          if (snapBadge && ev.snapshot_id) {
+            snapBadge.style.display = '';
+            snapBadge.textContent = 'snap: ' + ev.snapshot_id;
+          }
+          if (ev.phase === 'active') {
+            window.tawlAgentActive = true;
+          } else if (ev.phase === 'idle_warm' || ev.phase === 'sleeping' || ev.phase === 'error' || ev.phase === 'degraded' || ev.phase === 'retired') {
+            window.tawlAgentActive = false;
+          }
+          syncSendMode();
+          if (ev.phase === 'booting' || ev.phase === 'hydrating' || ev.phase === 'rehydrating' || ev.phase === 'snapshotting') {
+            liveCard.style.display = 'block';
+            liveStatus.textContent = ev.phase + (ev.text ? ' — ' + ev.text : '...');
+          }
+          document.body.dispatchEvent(new CustomEvent('refreshSessionList'));
+        } else if (ev.type === 'submission') {
+          const u = document.createElement('div');
+          u.className = 'msg-user';
+          u.textContent = (ev.delivery_mode === 'steer' ? '[steer] ' : '') + (ev.text || '');
+          col.insertBefore(u, liveCard);
+          pane.scrollTop = pane.scrollHeight;
+        } else if (ev.type === 'run_start') {
+          window.tawlAgentActive = true;
+          syncSendMode();
+          liveRawText = '';
+          liveText.textContent = '';
+          liveTools.textContent = '';
+          liveCard.style.display = 'block';
+          liveStatus.textContent = 'Thinking...';
+        } else if (ev.type === 'thought_delta') {
+          liveCard.style.display = 'block';
+          liveStatus.textContent = 'Reasoning...';
+        } else if (ev.type === 'text_delta') {
+          window.tawlAgentActive = true;
+          syncSendMode();
+          liveCard.style.display = 'block';
+          liveStatus.textContent = 'Streaming...';
+          liveRawText += ev.text || '';
+          liveText.innerHTML = safeRenderMd(liveRawText);
+          pane.scrollTop = pane.scrollHeight;
+        } else if (ev.type === 'tool_start') {
+          liveCard.style.display = 'block';
+          const row = document.createElement('div');
+          row.textContent = '▶ ' + (ev.tool_name || 'tool');
+          liveTools.appendChild(row);
+          liveStatus.textContent = 'Running ' + (ev.tool_name || 'tool') + '...';
+          pane.scrollTop = pane.scrollHeight;
+        } else if (ev.type === 'tool_end') {
+          const row = document.createElement('div');
+          row.textContent = (ev.is_error ? '✗ ' : '✓ ') + (ev.tool_name || 'tool');
+          liveTools.appendChild(row);
+        } else if (ev.type === 'error') {
+          liveCard.style.display = 'block';
+          const row = document.createElement('div');
+          row.style.color = 'var(--red)';
+          row.textContent = '✗ ' + (ev.text || 'error');
+          liveTools.appendChild(row);
+        } else if (ev.type === 'gap') {
+          const banner = document.createElement('div');
+          banner.style.color = 'var(--amber)';
+          banner.style.fontSize = '12px';
+          banner.textContent = '[gap (' + (ev.reason || 'resync') + ') — resyncing transcript...]';
+          col.insertBefore(banner, liveCard);
+          es.close();
+          window.location.reload();
+        } else if (ev.type === 'run_end') {
+          window.tawlAgentActive = false;
+          syncSendMode();
+          window.location.reload();
+        }
+      });
+    })();
+  </script>
+  {{end}}
   <div id="topo-toast" role="status" aria-live="polite"></div>
   <script src="/static/topology.js"></script>
 </body>
@@ -3301,6 +3565,33 @@
 {{end}}
 
 {{define "sessions_partial"}}
+  {{if .ManagedAgents}}
+    <div class="nav-group-title"><span>Managed Agents</span><span>{{len .ManagedAgents}}</span></div>
+    {{range .ManagedAgents}}
+      <a class="sess-link {{if eq .ID $.ActiveAgentID}}active{{end}}" href="/?agent={{.ID}}">
+        <div class="sess-row1">
+          <span class="sess-title-txt">
+            {{if eq .State "active"}}<span class="dot running" title="Active" style="margin-right:5px;"></span>{{else if .IsHeld}}<span class="dot paused" title="Held" style="margin-right:5px;"></span>{{end}}
+            {{.Name}}
+          </span>
+          {{if .HasError}}
+            <span class="badge red">error</span>
+          {{else if .IsDegraded}}
+            <span class="badge amber">degraded</span>
+          {{else if .IsHeld}}
+            <span class="badge amber">held</span>
+          {{else}}
+            <span class="badge">{{.State}}</span>
+          {{end}}
+        </div>
+        <div class="sess-row2">
+          <span class="badge {{if .IsRemote}}accent{{end}}">[{{.PlacementBadge}}]</span>
+          <span>&bull; {{.Harness}}</span>
+        </div>
+      </a>
+    {{end}}
+  {{end}}
+
   {{if .Groups.Pinned}}
     <div class="nav-group-title"><span>Pinned</span><span>{{len .Groups.Pinned}}</span></div>
     {{range .Groups.Pinned}}

@@ -117,6 +117,8 @@ func run(args []string) error {
 			return cmdSessions(args[1:])
 		case "agents", "agent":
 			return cmdAgents(args[1:])
+		case "attach":
+			return cmdAttach(args[1:])
 		case "status":
 			return cmdStatus(args[1:])
 		case "approvals", "approval":
@@ -341,6 +343,16 @@ func cmdDirectOrREPL(args []string) error {
 	_ = fs.String("server", "", "Remote tawl server base URL (or set TAWL_SERVER)")
 	sessID := fs.String("session", "", "Session ID (attaches or creates session synced with Web UI)")
 	promptStr := fs.String("prompt", "", "Run one-shot non-interactive turn and exit")
+	shortPrompt := fs.String("p", "", "Alias for -prompt")
+	remoteFlag := fs.Bool("remote", false, "Spawn a managed remote sandbox agent and open live streaming attach")
+	driverFlag := fs.String("driver", "", "Remote sandbox driver name (implies --remote)")
+	specFlag := fs.String("spec", "", "Agent spec ref for --remote (defaults to sandbox.default_spec)")
+	nameFlag := fs.String("name", "", "Optional agent name for --remote")
+	repoRefFlag := fs.String("repo-ref", "", "Git ref to pin for --remote (default: HEAD commit OID)")
+	egressFlag := fs.String("egress", "", "Egress profile override for --remote")
+	isolationFlag := fs.String("isolation", "", "Isolation level override for --remote")
+	inlineFlag := fs.Bool("inline", false, "Use scrollback-preserving inline attach instead of full-screen TUI")
+	keepAwakeFlag := fs.Bool("keep-awake", false, "Hold a TTL heartbeat keep-awake lease while attached")
 	outSchemaPath := fs.String("output-schema", "", "JSON schema file for structured batch output")
 	steerFlag := fs.Bool("steer", false, "Inject prompt as mid-turn steer on session")
 	parkFlag := fs.Bool("message", false, "Park message in session inbox without starting a run")
@@ -384,6 +396,38 @@ func cmdDirectOrREPL(args []string) error {
 		cwd, _ = os.Getwd()
 	}
 	cwd, _ = filepath.Abs(cwd)
+
+	effectivePrompt := strings.TrimSpace(*promptStr)
+	if effectivePrompt == "" {
+		effectivePrompt = strings.TrimSpace(*shortPrompt)
+	}
+	*promptStr = effectivePrompt
+
+	// Remote Managed Agent Mode (`tawl --remote` or `tawl --driver <name>`):
+	// Spawns a managed remote agent using daemon-enforced defaults, fires warm-on-open
+	// prewarm via daemon API when no founding prompt is given, and opens live attach TUI immediately.
+	if *remoteFlag || strings.TrimSpace(*driverFlag) != "" {
+		ctx := context.Background()
+		cli, cerr := newClient(ctx, cfg)
+		if cerr != nil {
+			return cerr
+		}
+		return runRemoteOpenAndAttach(ctx, cli, remoteOpenOptions{
+			WorkDir:        cwd,
+			Driver:         strings.TrimSpace(*driverFlag),
+			SpecRef:        strings.TrimSpace(*specFlag),
+			Name:           strings.TrimSpace(*nameFlag),
+			RepoRef:        strings.TrimSpace(*repoRefFlag),
+			EgressProfile:  strings.TrimSpace(*egressFlag),
+			IsolationLevel: strings.TrimSpace(*isolationFlag),
+			Prompt:         effectivePrompt,
+			Inline:         *inlineFlag,
+			KeepAwake:      *keepAwakeFlag,
+			In:             os.Stdin,
+			Out:            os.Stdout,
+			ErrOut:         os.Stderr,
+		})
+	}
 
 	// Default Interactive Mode (`tawl` or `tawl -session <id>`):
 	// 1. Auto-starts systemd `tawl.service` (or background daemon) + Web UI + schedules
@@ -1012,18 +1056,20 @@ func cmdSessions(args []string) error {
 	}
 	ctx := context.Background()
 
-	// Allow `tawl sessions attach <id> [--inline] [--socket <path>]` to connect directly
+	// Allow `tawl sessions attach <id> [--inline] [--keep-awake] [--socket <path>]` to connect directly
 	// to an explicit Unix socket without triggering EnsureDaemonRunning.
+	// If <id> belongs to a managed agent (including an owning ses_ ID), automatically route to managed-agent attach!
 	if len(args) > 0 && args[0] == "attach" {
 		fs := flag.NewFlagSet("sessions attach", flag.ContinueOnError)
 		inline := fs.Bool("inline", false, "Use scrollback-preserving inline attach instead of full-screen split TUI")
+		keepAwake := fs.Bool("keep-awake", false, "Hold TTL keep-awake lease while attached to a managed agent")
 		sockFlag := fs.String("socket", "", "Connect directly to C5 API Unix socket path")
-		pos, flagArgs := splitPositionalAndFlags(args[1:], map[string]bool{"inline": true})
+		pos, flagArgs := splitPositionalAndFlags(args[1:], map[string]bool{"inline": true, "keep-awake": true})
 		if err := fs.Parse(flagArgs); err != nil {
 			return err
 		}
 		if len(pos) < 1 || strings.TrimSpace(pos[0]) == "" {
-			return errors.New("usage: tawl sessions attach <id> [--inline] [--socket <path>]")
+			return errors.New("usage: tawl sessions attach <id> [--inline] [--keep-awake] [--socket <path>]")
 		}
 		var cli *api.Client
 		if strings.TrimSpace(*sockFlag) != "" {
@@ -1036,10 +1082,7 @@ func cmdSessions(args []string) error {
 				return err
 			}
 		}
-		return tui.RunAttachREPLWithOptions(ctx, cli, tui.SyncedTUIOptions{
-			SessionID: strings.TrimSpace(pos[0]),
-			Inline:    *inline,
-		})
+		return runAttachTarget(ctx, cli, strings.TrimSpace(pos[0]), *inline, *keepAwake, os.Stdin, os.Stdout)
 	}
 
 	cli, err := newClient(ctx, cfg)
@@ -1330,8 +1373,8 @@ func cmdSessions(args []string) error {
 
 func writeInspectText(w io.Writer, res api.InspectResponse) {
 	fmt.Fprintf(w, "Session: %s (%s) | kind=%s | state=%s (settled=%v) | pinned=%v | unread=%v\nModel: %s (%s) | CWD: %s\nUsage: runs=%d | in=%d | out=%d | cache_read=%d | cost=$%.4f\nLimits: depth=%d | agents=%d | leaf=%d | max_rounds=%d | timeout=%ds | max_output=%d\nCompaction: mode=%s | tokens=%d | pct=%d%% -> Effective: %dk (out of %dk window)\n",
-		res.Session.ID, res.Session.Title, res.Session.Kind, res.Derived.UIState, res.Derived.IsSettled, res.Session.Pinned, res.Session.Unread,
-		res.Config.Model, res.Config.Effort, res.Session.Cwd,
+		sanitizeForTerminal(res.Session.ID), sanitizeForTerminal(res.Session.Title), res.Session.Kind, res.Derived.UIState, res.Derived.IsSettled, res.Session.Pinned, res.Session.Unread,
+		sanitizeForTerminal(res.Config.Model), sanitizeForTerminal(res.Config.Effort), sanitizeForTerminal(res.Session.Cwd),
 		res.Usage.TotalRuns, res.Usage.InputTokens, res.Usage.OutputTokens, res.Usage.CachedTokens, res.Usage.TotalCostUSD,
 		res.Config.MaxDepth, res.Config.MaxAgents, res.Config.MaxLeafTools, res.Config.MaxToolRounds, res.Config.ProviderTimeoutSec, res.Config.MaxOutputTokens,
 		res.Config.CompactMode, res.Config.CompactTokens, res.Config.CompactPercent, res.EffectiveCompact/1000, (res.ContextWindow+500)/1000)
@@ -1343,18 +1386,18 @@ func writeInspectText(w io.Writer, res api.InspectResponse) {
 		sort.Strings(ids)
 		fmt.Fprintln(w, "Failed runs:")
 		for _, id := range ids {
-			fmt.Fprintf(w, "  %s: %s\n", id, res.FailedRuns[id])
+			fmt.Fprintf(w, "  %s: %s\n", sanitizeForTerminal(id), sanitizeForTerminal(res.FailedRuns[id]))
 		}
 	}
 	for _, m := range res.Messages {
-		fmt.Fprintf(w, "\n[%s @ %s]\n", strings.ToUpper(m.Role), m.CreatedAt)
+		fmt.Fprintf(w, "\n[%s @ %s]\n", sanitizeForTerminal(strings.ToUpper(m.Role)), sanitizeForTerminal(m.CreatedAt))
 		for _, p := range m.Parts {
 			if p.FunctionCall != nil {
-				fmt.Fprintf(w, "  -> %s(%s)\n", p.FunctionCall.Name, string(p.FunctionCall.Args))
+				fmt.Fprintf(w, "  -> %s(%s)\n", sanitizeForTerminal(p.FunctionCall.Name), sanitizeForTerminal(string(p.FunctionCall.Args)))
 			} else if p.FunctionResponse != nil {
-				fmt.Fprintf(w, "  <- %s: %v\n", p.FunctionResponse.Name, p.FunctionResponse.Response["output"])
+				fmt.Fprintf(w, "  <- %s: %s\n", sanitizeForTerminal(p.FunctionResponse.Name), sanitizeForTerminal(fmt.Sprintf("%v", p.FunctionResponse.Response["output"])))
 			} else if !p.Thought && p.Text != "" {
-				fmt.Fprintln(w, p.Text)
+				fmt.Fprintln(w, sanitizeForTerminal(p.Text))
 			}
 		}
 	}

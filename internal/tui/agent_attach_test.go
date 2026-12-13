@@ -1,0 +1,531 @@
+package tui
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/tchoi2/tawl/internal/api"
+	"github.com/tchoi2/tawl/internal/orchestrator"
+	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/tawl/internal/workspace"
+)
+
+func TestAgentAttachApp_VimModalKeybindingsAndUserLocks(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		steeredBodies  []string
+		inboxBodies    []string
+		interruptCount int
+	)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/agents/agt_1/steer":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			steeredBodies = append(steeredBodies, fmt.Sprint(body["body"]))
+			_ = json.NewEncoder(w).Encode(orchestrator.InboxDeliverResult{
+				AgentID:          "agt_1",
+				Mode:             "steer",
+				EffectiveMode:    "steer",
+				DeliveredMidTurn: true,
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/agents/agt_1/inbox":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			inboxBodies = append(inboxBodies, fmt.Sprint(body["body"]))
+			_ = json.NewEncoder(w).Encode(orchestrator.InboxDeliverResult{
+				AgentID:       "agt_1",
+				Mode:          "follow_up",
+				EffectiveMode: "follow_up",
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/agents/agt_1/interrupt":
+			interruptCount++
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "interrupted"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	cli := api.NewRemoteClient(ts.URL, "")
+	det := store.AgentDetail{
+		Agent: store.Agent{
+			ID:      "agt_1",
+			Name:    "worker-1",
+			State:   store.AgentStateActive,
+			Harness: "tawl-native",
+		},
+		Environment: &store.Environment{
+			Kind:           store.EnvKindRemoteSandbox,
+			DriverName:     "remote-drv",
+			State:          "running",
+			LastSnapshotID: "snap_01",
+		},
+		Mount: &store.WorkspaceMount{IsolationLevel: "I3"},
+	}
+
+	app := NewAgentAttachApp(cli, det, nil)
+	app.onAsync = func(fn func()) { fn() }
+
+	// 1. Ctrl-S and Ctrl-P MUST NOT trigger steer or park in Insert mode.
+	for _, r := range "draft" {
+		app.HandleKey(KeyEvent{Kind: KeyRune, Rune: r})
+	}
+	if app.HandleKey(KeyEvent{Kind: KeyCtrlS}) || app.HandleKey(KeyEvent{Kind: KeyCtrlP}) {
+		t.Fatalf("Ctrl-S/Ctrl-P must not quit or submit")
+	}
+	if app.ComposerText() != "draft" {
+		t.Fatalf("Ctrl-S/Ctrl-P altered composer text: %q", app.ComposerText())
+	}
+
+	// 2. Ctrl-C in Insert mode clears non-empty draft (staying Insert), then second Ctrl-C drops to Normal.
+	app.HandleKey(KeyEvent{Kind: KeyCtrlC})
+	if app.ComposerText() != "" || app.Mode() != ModeInsert {
+		t.Fatalf("first Ctrl-C in Insert: text=%q mode=%s", app.ComposerText(), app.Mode())
+	}
+	app.HandleKey(KeyEvent{Kind: KeyCtrlC})
+	if app.Mode() != ModeNormal {
+		t.Fatalf("second Ctrl-C in Insert should drop to NORMAL, got %s", app.Mode())
+	}
+
+	// 3. Ctrl-C in NORMAL mode interrupts active turn!
+	app.HandleKey(KeyEvent{Kind: KeyCtrlC})
+	mu.Lock()
+	ic := interruptCount
+	mu.Unlock()
+	if ic != 1 {
+		t.Fatalf("Ctrl-C in NORMAL mode interruptCount=%d want 1", ic)
+	}
+
+	// 4. 'i' returns to INSERT; typing + Enter while busy steers at next tool boundary!
+	app.HandleKey(KeyEvent{Kind: KeyRune, Rune: 'i'})
+	if app.Mode() != ModeInsert {
+		t.Fatalf("expected INSERT mode after 'i'")
+	}
+	for _, r := range "check tests first" {
+		app.HandleKey(KeyEvent{Kind: KeyRune, Rune: r})
+	}
+	app.HandleKey(KeyEvent{Kind: KeyEnter})
+	mu.Lock()
+	if len(steeredBodies) != 1 || steeredBodies[0] != "check tests first" {
+		mu.Unlock()
+		t.Fatalf("expected busy Enter to steer, got steered=%v inbox=%v", steeredBodies, inboxBodies)
+	}
+	mu.Unlock()
+
+	// 5. !<cmd> MUST NOT alias to /steer!
+	for _, r := range "!ls -la" {
+		app.HandleKey(KeyEvent{Kind: KeyRune, Rune: r})
+	}
+	app.HandleKey(KeyEvent{Kind: KeyEnter})
+	mu.Lock()
+	if len(steeredBodies) != 1 || len(inboxBodies) != 0 {
+		mu.Unlock()
+		t.Fatalf("!<cmd> must not be sent as steer/inbox: steered=%v inbox=%v", steeredBodies, inboxBodies)
+	}
+	mu.Unlock()
+
+	// 6. When sleeping/idle, Enter sends normal inbox follow_up!
+	app.ApplyStreamEvent(orchestrator.AgentStreamEvent{
+		Seq:        10,
+		Type:       orchestrator.StreamEventLifecycle,
+		AgentID:    "agt_1",
+		Phase:      orchestrator.PhaseSleeping,
+		AgentState: store.AgentStateSleeping,
+	})
+	for _, r := range "wake up and run" {
+		app.HandleKey(KeyEvent{Kind: KeyRune, Rune: r})
+	}
+	app.HandleKey(KeyEvent{Kind: KeyEnter})
+	mu.Lock()
+	if len(inboxBodies) != 1 || inboxBodies[0] != "wake up and run" {
+		mu.Unlock()
+		t.Fatalf("expected idle/sleeping Enter to post inbox, got %v", inboxBodies)
+	}
+	mu.Unlock()
+
+	// 7. Esc -> Normal -> 'q' detaches cleanly; Ctrl-D also detaches cleanly.
+	app.HandleKey(KeyEvent{Kind: KeyEsc})
+	if app.Mode() != ModeNormal {
+		t.Fatalf("Esc should enter NORMAL mode")
+	}
+	if !app.HandleKey(KeyEvent{Kind: KeyRune, Rune: 'q'}) {
+		t.Fatalf("'q' in NORMAL mode should detach")
+	}
+	if !app.HandleKey(KeyEvent{Kind: KeyCtrlD}) {
+		t.Fatalf("Ctrl-D should detach")
+	}
+
+	// 8. Render sanitizes ANSI/OSC and Unicode bidi RLO controls in untrusted content.
+	app.ApplyStreamEvent(orchestrator.AgentStreamEvent{
+		Seq:     11,
+		Type:    orchestrator.StreamEventTextDelta,
+		AgentID: "agt_1",
+		Text:    "evil\x1b]52;c;YQ==\x07 file_\u202egnp.exe",
+	})
+	rendered := app.Render(100, 24)
+	if strings.Contains(rendered, "\u202e") || strings.Contains(rendered, "\x1b]52;") {
+		t.Fatalf("Render leaked unsanitized escape/RLO: %q", rendered)
+	}
+	if !strings.Contains(rendered, `\u202e`) || !strings.Contains(rendered, `remote:remote-drv I3`) {
+		t.Fatalf("Render missing escaped RLO or placement badge: %q", rendered)
+	}
+}
+
+func TestAttachStartsWithSidebarHiddenAndToggleable(t *testing.T) {
+	// 1. Session attach mode (HideSidebar=true) starts with showSidebar == false and FocusChat,
+	// and pressing '[' in Normal mode toggles the sidebar open/closed.
+	split := NewSplitAppWithOptions("/tmp", nil, true)
+	if split.showSidebar {
+		t.Fatalf("SplitApp attach mode must start with showSidebar == false")
+	}
+	if split.focus != FocusChat {
+		t.Fatalf("SplitApp attach mode must start focused on FocusChat, got %v", split.focus)
+	}
+	split.HandleKey(KeyEvent{Kind: KeyRune, Rune: '['})
+	if !split.showSidebar {
+		t.Fatalf("pressing '[' in Normal mode should toggle sidebar open")
+	}
+	split.HandleKey(KeyEvent{Kind: KeyRune, Rune: '['})
+	if split.showSidebar {
+		t.Fatalf("pressing '[' again should hide sidebar")
+	}
+
+	// 2. Managed-agent attach starts with showSidebar == false and allows '[' in Normal mode.
+	agentApp := NewAgentAttachApp(nil, store.AgentDetail{
+		Agent: store.Agent{ID: "agt_sidebar_test", Name: "sb-test", State: store.AgentStateIdleWarm},
+	}, nil)
+	if agentApp.ShowSidebar() {
+		t.Fatalf("AgentAttachApp must start with showSidebar == false")
+	}
+	agentApp.HandleKey(KeyEvent{Kind: KeyEsc})
+	agentApp.HandleKey(KeyEvent{Kind: KeyRune, Rune: '['})
+	if !agentApp.ShowSidebar() {
+		t.Fatalf("pressing '[' in Normal mode should toggle AgentAttachApp sidebar open")
+	}
+}
+
+func TestRunManagedAgentAttach_InlineCommandsSanitizationAndKeepAlive(t *testing.T) {
+	var (
+		mu              sync.Mutex
+		keepAliveCalls  int
+		keepAliveRel    int
+		promoteRef      string
+		interruptCalled bool
+	)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/agents/my-agent":
+			_ = json.NewEncoder(w).Encode(store.AgentDetail{
+				Agent: store.Agent{
+					ID:           "agt_inline_1",
+					Name:         "my-agent",
+					State:        store.AgentStateIdleWarm,
+					Harness:      "tawl-native",
+					TotalCostUSD: 0.0123,
+				},
+				Environment: &store.Environment{
+					Kind:           store.EnvKindRemoteSandbox,
+					DriverName:     "drv1",
+					State:          "running",
+					LastSnapshotID: "snap_99",
+				},
+				Mount: &store.WorkspaceMount{IsolationLevel: "I3"},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/agents/agt_inline_1":
+			_ = json.NewEncoder(w).Encode(store.AgentDetail{
+				Agent: store.Agent{
+					ID:           "agt_inline_1",
+					Name:         "my-agent",
+					State:        store.AgentStateIdleWarm,
+					Harness:      "tawl-native",
+					TotalCostUSD: 0.0123,
+				},
+				Environment: &store.Environment{
+					Kind:           store.EnvKindRemoteSandbox,
+					DriverName:     "drv1",
+					State:          "running",
+					LastSnapshotID: "snap_99",
+				},
+				Mount: &store.WorkspaceMount{IsolationLevel: "I3"},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/agents/agt_inline_1/logs":
+			_ = json.NewEncoder(w).Encode(api.AgentLogsResponse{
+				AgentID:        "agt_inline_1",
+				Name:           "my-agent",
+				State:          store.AgentStateIdleWarm,
+				LifecyclePhase: orchestrator.PhaseIdleWarm,
+				Messages: []api.AgentLogMessage{
+					{ID: 1, Role: "model", Text: "prior \x1b[31mred\x1b[0m \u202espoof.sh"},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/agents/agt_inline_1/events":
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			ev, _ := json.Marshal(orchestrator.AgentStreamEvent{
+				Seq:        1,
+				Type:       orchestrator.StreamEventLifecycle,
+				AgentID:    "agt_inline_1",
+				Phase:      orchestrator.PhaseIdleWarm,
+				AgentState: store.AgentStateIdleWarm,
+			})
+			_, _ = fmt.Fprintf(w, "id: 1\nevent: agent\ndata: %s\n\n", ev)
+			if flusher != nil {
+				flusher.Flush()
+			}
+			<-r.Context().Done()
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/agents/agt_inline_1/diff":
+			_ = json.NewEncoder(w).Encode(workspace.DiffReport{
+				WorkspaceID:         "ws_1",
+				BaseSnapshotID:      "snap_0",
+				CandidateSnapshotID: "snap_99",
+				Changes:             []workspace.FileChange{{Action: "add", Path: "bad_\u202egnp.exe"}},
+				Patch:               "+line with \x1b]52;c;YQ==\x07 and \u2066iso\u2069\n",
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/agents/agt_inline_1/promote":
+			var req api.PromoteAgentRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			promoteRef = req.Branch
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(workspace.ExportResult{
+				WorkspaceID: "ws_1",
+				TargetRef:   "refs/heads/" + req.Branch,
+				CommitOID:   "abc123",
+				Format:      workspace.ExportFormatBranch,
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/agents/agt_inline_1/interrupt":
+			mu.Lock()
+			interruptCalled = true
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "interrupted"})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/agents/agt_inline_1/keepalive":
+			mu.Lock()
+			keepAliveCalls++
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(orchestrator.KeepAliveLease{
+				AgentID:    "agt_inline_1",
+				LeaseID:    "kal_test_1",
+				TTLSeconds: 60,
+			})
+		case r.Method == http.MethodDelete && r.URL.Path == "/v1/agents/agt_inline_1/keepalive":
+			mu.Lock()
+			keepAliveRel++
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"released": true})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	cli := api.NewRemoteClient(ts.URL, "")
+	inBuf := bytes.NewBufferString("/status\n/diff\n/promote feat/test-out\n/interrupt\n/keepalive on\n!echo reserved\n/detach\n")
+	var outBuf bytes.Buffer
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := RunManagedAgentAttach(ctx, cli, ManagedAgentAttachOptions{
+		Target: "my-agent",
+		Inline: true,
+		In:     inBuf,
+		Out:    &outBuf,
+	}); err != nil {
+		t.Fatalf("RunManagedAgentAttach: %v", err)
+	}
+
+	out := outBuf.String()
+	// Verify history + diff sanitized (zero raw RLO, isolate, or OSC 52)!
+	for _, rawBad := range []string{"\u202e", "\u2066", "\u2069", "\x1b]52;"} {
+		if strings.Contains(out, rawBad) {
+			t.Fatalf("inline attach output leaked raw control %q:\n%s", rawBad, out)
+		}
+	}
+	for _, want := range []string{
+		`prior \x1b[31mred\x1b[0m \u202espoof.sh`,
+		`bad_\u202egnp.exe`,
+		`\u2066iso\u2069`,
+		"Promoted workspace ws_1 -> refs/heads/feat/test-out",
+		"Interrupted active turn on agt_inline_1",
+		"KeepAlive ON (lease kal_test_1",
+		"!<cmd> is reserved",
+		"Detached from my-agent (agt_inline_1); agent continues running in tawl serve",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("inline attach output missing %q:\n%s", want, out)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if promoteRef != "feat/test-out" || !interruptCalled || keepAliveCalls < 1 || keepAliveRel < 1 {
+		t.Fatalf("unexpected side effects: promote=%q interrupt=%v ka=%d kaRel=%d", promoteRef, interruptCalled, keepAliveCalls, keepAliveRel)
+	}
+}
+
+func TestRunManagedAgentAttach_InlineGapResyncPrintsMarkerAndTail(t *testing.T) {
+	var (
+		mu        sync.Mutex
+		logsCalls int
+		sseCalls  int
+	)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/agents/agt_gap_1":
+			_ = json.NewEncoder(w).Encode(store.AgentDetail{
+				Agent: store.Agent{ID: "agt_gap_1", Name: "gap-agent", State: store.AgentStateIdleWarm, Harness: "tawl-native"},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/agents/agt_gap_1/logs":
+			mu.Lock()
+			logsCalls++
+			callNum := logsCalls
+			mu.Unlock()
+			msgs := []api.AgentLogMessage{}
+			if callNum >= 2 {
+				msgs = []api.AgentLogMessage{{ID: 9, Role: "model", Text: "recovered_tail_message_\u202eok"}}
+			}
+			_ = json.NewEncoder(w).Encode(api.AgentLogsResponse{
+				AgentID:        "agt_gap_1",
+				Name:           "gap-agent",
+				State:          store.AgentStateIdleWarm,
+				LifecyclePhase: orchestrator.PhaseIdleWarm,
+				StreamEpoch:    "ep_new",
+				LastStreamSeq:  400,
+				Messages:       msgs,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/agents/agt_gap_1/events":
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			mu.Lock()
+			sseCalls++
+			c := sseCalls
+			mu.Unlock()
+			if c == 1 {
+				// Emit an evicted gap marker (simulating missed events 10..400)!
+				ev, _ := json.Marshal(orchestrator.AgentStreamEvent{
+					Epoch:          "ep_new",
+					Seq:            400,
+					Type:           orchestrator.StreamEventGap,
+					AgentID:        "agt_gap_1",
+					Reason:         orchestrator.GapReasonEvicted,
+					MissedAfterSeq: 10,
+					CurrentSeq:     400,
+				})
+				_, _ = fmt.Fprintf(w, "id: ep_new:400\nevent: agent\ndata: %s\n\n", ev)
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}
+			<-r.Context().Done()
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	cli := api.NewRemoteClient(ts.URL, "")
+	pr, pw := newPipePair(t)
+	var outBuf bytes.Buffer
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- RunManagedAgentAttach(ctx, cli, ManagedAgentAttachOptions{
+			Target: "agt_gap_1",
+			Inline: true,
+			In:     pr,
+			Out:    &outBuf,
+		})
+	}()
+
+	// Wait briefly for SSE gap handling & /logs refetch to complete, then detach cleanly.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := logsCalls
+		mu.Unlock()
+		if n >= 2 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	_, _ = pw.Write([]byte("/detach\n"))
+	_ = pw.Close()
+
+	if err := <-done; err != nil {
+		t.Fatalf("RunManagedAgentAttach: %v", err)
+	}
+	out := outBuf.String()
+	if !strings.Contains(out, "390 events missed (reason=evicted)") {
+		t.Fatalf("expected visible evicted gap marker in inline output:\n%s", out)
+	}
+	if !strings.Contains(out, `recovered_tail_message_\u202eok`) {
+		t.Fatalf("expected refetched sanitized tail message printed in inline output:\n%s", out)
+	}
+	if strings.Contains(out, "\u202e") {
+		t.Fatalf("inline gap resync leaked raw RLO control")
+	}
+}
+
+func newPipePair(t *testing.T) (*bytesPipeReader, *bytesPipeWriter) {
+	t.Helper()
+	pr, pw := newSyncPipe()
+	return pr, pw
+}
+
+type bytesPipeReader struct{ r *syncPipe }
+type bytesPipeWriter struct{ w *syncPipe }
+type syncPipe struct {
+	mu     sync.Mutex
+	cond   *sync.Cond
+	buf    bytes.Buffer
+	closed bool
+}
+
+func newSyncPipe() (*bytesPipeReader, *bytesPipeWriter) {
+	p := &syncPipe{}
+	p.cond = sync.NewCond(&p.mu)
+	return &bytesPipeReader{r: p}, &bytesPipeWriter{w: p}
+}
+
+func (r *bytesPipeReader) Read(p []byte) (int, error) {
+	r.r.mu.Lock()
+	defer r.r.mu.Unlock()
+	for r.r.buf.Len() == 0 && !r.r.closed {
+		r.r.cond.Wait()
+	}
+	if r.r.buf.Len() == 0 && r.r.closed {
+		return 0, io.EOF
+	}
+	return r.r.buf.Read(p)
+}
+
+func (w *bytesPipeWriter) Write(p []byte) (int, error) {
+	w.w.mu.Lock()
+	defer w.w.mu.Unlock()
+	n, err := w.w.buf.Write(p)
+	w.w.cond.Broadcast()
+	return n, err
+}
+
+func (w *bytesPipeWriter) Close() error {
+	w.w.mu.Lock()
+	defer w.w.mu.Unlock()
+	w.w.closed = true
+	w.w.cond.Broadcast()
+	return nil
+}

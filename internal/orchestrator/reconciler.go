@@ -89,6 +89,7 @@ type Config struct {
 	SessionProcAlive         func(nativeSessionID string) bool
 	PIDNamespace             func() string
 	HoldChildGrace           time.Duration
+	AgentEventBuffer         int
 	Now                      func() time.Time
 }
 
@@ -127,7 +128,10 @@ type Orchestrator struct {
 	creatingRemote      map[string]struct{}
 	reapBackoff         map[string]remoteReapBackoff
 	agentReconcileLocks map[string]*sync.Mutex
+	keepAliveLeases     map[string]map[string]keepAliveEntry
+	prewarming          map[string]struct{}
 	remoteWatchWG       sync.WaitGroup
+	eventHub            *agentEventHub
 
 	ctx      context.Context
 	cancel   context.CancelFunc
@@ -219,6 +223,9 @@ func New(cfg Config) (*Orchestrator, error) {
 		awake:              make(map[string]awakeHandle),
 		interruptedAgents:  make(map[string]struct{}),
 		rescheduleAttempts: make(map[string]int),
+		keepAliveLeases:    make(map[string]map[string]keepAliveEntry),
+		prewarming:         make(map[string]struct{}),
+		eventHub:           newAgentEventHub(cfg.AgentEventBuffer, defaultAgentEventHistoryLimit),
 		ctx:                ctx,
 		cancel:             cancel,
 	}
@@ -344,6 +351,9 @@ func (o *Orchestrator) Stop() {
 		o.wg.Wait()
 		o.shutdownRemoteSandboxes()
 		o.stopRemoteDrivers()
+		if o.eventHub != nil {
+			o.eventHub.closeAll()
+		}
 		_ = o.leader.Release()
 	})
 }
@@ -563,6 +573,9 @@ func (o *Orchestrator) sleepIdleAgent(ctx context.Context, fence store.LeaderFen
 	if openApp, err := o.cfg.Store.HasOpenApprovals(agentID, now); err != nil || openApp {
 		return nil
 	}
+	if o.HasActiveKeepAlive(agentID, now) {
+		return nil
+	}
 	if cnt, cerr := o.cfg.Store.CountQueuedInbox(agentID); cerr != nil || cnt > 0 {
 		return nil
 	}
@@ -579,6 +592,7 @@ func (o *Orchestrator) sleepIdleAgent(ctx context.Context, fence store.LeaderFen
 	if terr := o.cfg.Store.TransitionAgentState(fence, agentID, store.AgentStateSleeping, "", nil, now); terr != nil && !errors.Is(terr, store.ErrAgentHeld) {
 		return terr
 	}
+	o.emitLifecyclePhase(agentID, PhaseSleeping, "idle timeout reached", store.AgentStateSleeping, "", "")
 	return nil
 }
 
@@ -727,10 +741,21 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 	o.cfg.Driver.TrackActive(agent.ID, true)
 
 	now := o.now()
-	if err := o.cfg.Store.TransitionAgentState(curFence(), agent.ID, store.AgentStateActive, "", nil, now); err != nil {
-		o.checkLeaseLost(err)
+	agentMu := o.agentReconcileLock(agent.ID)
+	agentMu.Lock()
+	transErr := o.cfg.Store.TransitionAgentState(curFence(), agent.ID, store.AgentStateActive, "", nil, now)
+	agentMu.Unlock()
+	if transErr != nil {
+		o.checkLeaseLost(transErr)
 		return
 	}
+	activeSnapID := ""
+	activeEnvState := ""
+	if isRemote {
+		activeEnvState = "running"
+		activeSnapID = remoteEnv.LastSnapshotID
+	}
+	o.emitLifecyclePhase(agent.ID, PhaseActive, "executing turn", store.AgentStateActive, activeEnvState, activeSnapID)
 	var items []store.InboxItem
 	hasConcurrentRollover := false
 	if latestAgt, gerr := o.cfg.Store.GetAgent(agent.ID); gerr == nil {
@@ -977,6 +1002,22 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 	if o.checkLeaseLost(err) || err != nil {
 		return
 	}
+	postSnapID := ""
+	postEnvState := ""
+	if isRemote {
+		if refreshed, rerr := o.cfg.Store.GetAgentEnvironment(agent.ID); rerr == nil {
+			postSnapID = refreshed.LastSnapshotID
+			postEnvState = refreshed.State
+		}
+	}
+	switch {
+	case commitReq.Blocked && commitReq.BlockedKind == "snapshot_failed":
+		o.emitLifecyclePhase(agent.ID, PhaseDegraded, "turn snapshot failed; sandbox preserved", commitReq.State, "degraded", postSnapID)
+	case commitReq.State == store.AgentStateSleeping:
+		o.emitLifecyclePhase(agent.ID, PhaseSleeping, "agent sleeping after turn", commitReq.State, postEnvState, postSnapID)
+	default:
+		o.emitLifecyclePhase(agent.ID, PhaseIdleWarm, "turn completed; agent idle warm", commitReq.State, postEnvState, postSnapID)
+	}
 	if len(commitReq.OutboxItems) > 0 {
 		o.notifyOutbox()
 	}
@@ -1153,6 +1194,7 @@ func (o *Orchestrator) handlePreTurnFailure(fence store.LeaderFence, agent store
 		return
 	}
 	o.notifySessionEnded(agent.ActiveSessionID)
+	o.emitLifecyclePhase(agent.ID, PhaseError, launchErr.Error(), store.AgentStateSleeping, "error", "")
 	o.notifyOutbox()
 }
 

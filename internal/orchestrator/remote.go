@@ -1189,6 +1189,7 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 	recordPreCreateErr := func(cause error) error {
 		if cause != nil && env.ID != "" && env.State != "reap_pending" && env.State != "degraded" && env.State != "retired" && !errors.Is(cause, ErrRemoteReapPending) {
 			_ = o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, env.SandboxID, env.RemoteRef, "error", cause.Error(), o.now())
+			o.emitLifecyclePhase(agent.ID, PhaseError, cause.Error(), agent.State, "error", env.LastSnapshotID)
 		}
 		return cause
 	}
@@ -1378,11 +1379,20 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 				if env.State != "degraded" {
 					nextState = "running"
 				}
-				return reusePersisted(nextState)
+				reused, rerr := reusePersisted(nextState)
+				if rerr == nil {
+					o.emitLifecyclePhase(agent.ID, PhaseReady, "reattached to running remote sandbox", agent.State, firstNonEmpty(nextState, env.State), env.LastSnapshotID)
+				}
+				return reused, rerr
 			}
 			if pollErr == nil && statusEv.State == sandboxdriver.StateSuspended {
+				o.emitLifecyclePhase(agent.ID, PhaseBooting, "resuming suspended remote sandbox", agent.State, "suspended", env.LastSnapshotID)
 				if rerr := entry.cfg.Provider.ResumeSandbox(ctx, persistedID); rerr == nil {
-					return reusePersisted("running")
+					reused, uerr := reusePersisted("running")
+					if uerr == nil {
+						o.emitLifecyclePhase(agent.ID, PhaseReady, "resumed remote sandbox", agent.State, "running", env.LastSnapshotID)
+					}
+					return reused, uerr
 				} else if isTypedSandboxNotFound(rerr) {
 					pollErr = rerr
 				}
@@ -1501,6 +1511,7 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 		if perr != nil {
 			wrapped := fmt.Errorf("materialize remote workspace %q: %w", env.WorkspaceID, perr)
 			_ = o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, "", "", "error", wrapped.Error(), o.now())
+			o.emitLifecyclePhase(agent.ID, PhaseError, wrapped.Error(), agent.State, "error", env.LastSnapshotID)
 			return nil, wrapped
 		}
 		defer prepMat.Abort()
@@ -1517,10 +1528,12 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 		if perr != nil {
 			wrapped := fmt.Errorf("rehydrate remote workspace %q from snapshot %q: %w", env.WorkspaceID, env.LastSnapshotID, perr)
 			_ = o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, "", "", "error", wrapped.Error(), o.now())
+			o.emitLifecyclePhase(agent.ID, PhaseError, wrapped.Error(), agent.State, "error", env.LastSnapshotID)
 			return nil, wrapped
 		}
 	}
 
+	o.emitLifecyclePhase(agent.ID, PhaseBooting, "creating remote sandbox", agent.State, "booting", env.LastSnapshotID)
 	inst, err := entry.cfg.Provider.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{
 		MinIsolation: mountIso,
 		ROPaths:      append([]string(nil), pathPol.ROPaths...),
@@ -1531,6 +1544,7 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 	})
 	if err != nil {
 		_ = o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, "", "", "error", err.Error(), o.now())
+		o.emitLifecyclePhase(agent.ID, PhaseError, err.Error(), agent.State, "error", env.LastSnapshotID)
 		return nil, fmt.Errorf("create remote sandbox on driver %q: %w", entry.name, err)
 	}
 
@@ -1574,17 +1588,21 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 	o.bindBundleExecutor(env.WorkspaceID, inst.SandboxID, remoteExec)
 
 	if prepMat != nil {
+		o.emitLifecyclePhase(agent.ID, PhaseHydrating, "hydrating remote workspace", agent.State, "hydrating", env.LastSnapshotID)
 		if _, err := o.cfg.BundleStore.ApplyPreparedMaterialize(ctx, prepMat, remoteExec); err != nil {
 			wrapped := fmt.Errorf("materialize remote workspace %q: %w", env.WorkspaceID, err)
 			cleanupNewSandbox(wrapped.Error())
+			o.emitLifecyclePhase(agent.ID, PhaseError, wrapped.Error(), agent.State, "error", env.LastSnapshotID)
 			return nil, wrapped
 		}
 	} else {
+		o.emitLifecyclePhase(agent.ID, PhaseRehydrating, "rehydrating remote workspace from snapshot", agent.State, "rehydrating", env.LastSnapshotID)
 		prepReh.EnvID = inst.SandboxID
 		mh, rerr := o.cfg.BundleStore.ApplyPreparedRehydrate(ctx, prepReh, remoteExec)
 		if rerr != nil {
 			wrapped := fmt.Errorf("rehydrate remote workspace %q from snapshot %q: %w", env.WorkspaceID, env.LastSnapshotID, rerr)
 			cleanupNewSandbox(wrapped.Error())
+			o.emitLifecyclePhase(agent.ID, PhaseError, wrapped.Error(), agent.State, "error", env.LastSnapshotID)
 			return nil, wrapped
 		}
 		for _, w := range mh.Warnings {
@@ -1631,8 +1649,10 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 	if err := o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, inst.SandboxID, remoteRef, "running", "", o.now()); err != nil {
 		wrapped := fmt.Errorf("persist remote_ref for agent %q: %w", agent.ID, err)
 		cleanupNewSandbox(wrapped.Error())
+		o.emitLifecyclePhase(agent.ID, PhaseError, wrapped.Error(), agent.State, "error", env.LastSnapshotID)
 		return nil, wrapped
 	}
+	o.emitLifecyclePhase(agent.ID, PhaseReady, "remote sandbox ready", agent.State, "running", env.LastSnapshotID)
 	return live, nil
 }
 
@@ -1645,6 +1665,7 @@ func (o *Orchestrator) snapshotRemoteTurnBoundary(
 	if o.cfg.BundleStore == nil {
 		return workspace.Snapshot{}, fmt.Errorf("BundleStore is not configured")
 	}
+	o.emitLifecyclePhase(agentID, PhaseSnapshotting, "capturing turn-boundary snapshot", store.AgentStateActive, "snapshotting", env.LastSnapshotID)
 	if o.cfg.RemoteSnapshotHook != nil {
 		if err := o.cfg.RemoteSnapshotHook(ctx, agentID, env.WorkspaceID); err != nil {
 			return workspace.Snapshot{}, err
@@ -1754,7 +1775,11 @@ func (o *Orchestrator) sleepIdleRemoteAgent(
 				}
 				o.mu.Unlock()
 				_ = o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, liveSbID, liveRef, "suspended", "", now)
-				return o.cfg.Store.TransitionAgentState(fence, agt.ID, store.AgentStateSleeping, "", nil, now)
+				if terr := o.cfg.Store.TransitionAgentState(fence, agt.ID, store.AgentStateSleeping, "", nil, now); terr != nil {
+					return terr
+				}
+				o.emitLifecyclePhase(agt.ID, PhaseSleeping, "remote sandbox suspended on idle timeout", store.AgentStateSleeping, "suspended", env.LastSnapshotID)
+				return nil
 			} else if !errors.Is(serr, remote.ErrNotSupported) {
 				// Suspend failed unexpectedly; fall through to destroy since verified snapshot exists.
 			}
@@ -1783,7 +1808,11 @@ func (o *Orchestrator) sleepIdleRemoteAgent(
 		_ = o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, "", "", "sleeping", "", now)
 	}
 
-	return o.cfg.Store.TransitionAgentState(fence, agt.ID, store.AgentStateSleeping, "", nil, now)
+	if terr := o.cfg.Store.TransitionAgentState(fence, agt.ID, store.AgentStateSleeping, "", nil, now); terr != nil {
+		return terr
+	}
+	o.emitLifecyclePhase(agt.ID, PhaseSleeping, "remote sandbox torn down on idle timeout", store.AgentStateSleeping, "sleeping", env.LastSnapshotID)
+	return nil
 }
 
 func (o *Orchestrator) markRemoteSnapshotDegraded(
@@ -1820,6 +1849,7 @@ func (o *Orchestrator) markRemoteSnapshotDegraded(
 		}},
 	}, now)
 	o.notifyOutbox()
+	o.emitLifecyclePhase(agt.ID, PhaseDegraded, errMsg, store.AgentStateIdleWarm, "degraded", env.LastSnapshotID)
 
 	if o.cfg.EventSink != nil {
 		o.cfg.EventSink.EmitEvent(adapter.Event{

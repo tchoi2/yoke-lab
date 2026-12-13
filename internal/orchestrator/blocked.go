@@ -27,6 +27,7 @@ func (s *turnEventSink) EmitEvent(ev adapter.Event) {
 	if ev.Trusted && ev.TurnSeq > 0 {
 		s.orch.setAwakeMeta(ev.AgentID, "", false, ev.TurnSeq)
 	}
+	s.orch.publishAdapterEvent(ev)
 	if s.next != nil {
 		s.next.EmitEvent(ev)
 	}

@@ -22,6 +22,7 @@ import (
 	"github.com/tchoi2/tawl/internal/config"
 	"github.com/tchoi2/tawl/internal/orchestrator"
 	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/tawl/internal/tui"
 	"github.com/tchoi2/tawl/internal/workspace"
 )
 
@@ -914,6 +915,30 @@ func cmdAgents(args []string) error {
 		}
 		writeAgentPromote(os.Stdout, res)
 		return nil
+
+	case "attach":
+		pos, flagArgs := splitPositionalAndFlags(args[1:], map[string]bool{"inline": true, "keep-awake": true})
+		fs := flag.NewFlagSet("agents attach", flag.ContinueOnError)
+		inline := fs.Bool("inline", false, "Use scrollback-preserving inline attach instead of full-screen TUI")
+		keepAwake := fs.Bool("keep-awake", false, "Hold TTL heartbeat keep-awake lease while attached")
+		sockFlag := fs.String("socket", "", "Connect directly to C5 API Unix socket path")
+		if err := fs.Parse(flagArgs); err != nil {
+			return err
+		}
+		if len(pos) < 1 || strings.TrimSpace(pos[0]) == "" {
+			return fmt.Errorf("usage: tawl agents attach <target> [--inline] [--keep-awake] [--socket <path>]")
+		}
+		attachCli := cli
+		if strings.TrimSpace(*sockFlag) != "" {
+			attachCli = api.NewClient(strings.TrimSpace(*sockFlag))
+		}
+		return tui.RunManagedAgentAttach(ctx, attachCli, tui.ManagedAgentAttachOptions{
+			Target:    strings.TrimSpace(pos[0]),
+			Inline:    *inline,
+			KeepAwake: *keepAwake,
+			In:        os.Stdin,
+			Out:       os.Stdout,
+		})
 
 	case "open":
 		pos, flagArgs := splitPositionalAndFlags(args[1:], map[string]bool{})

@@ -184,6 +184,10 @@ type SplitApp struct {
 }
 
 func NewSplitApp(cwd string, webURLs []string) *SplitApp {
+	return NewSplitAppWithOptions(cwd, webURLs, false)
+}
+
+func NewSplitAppWithOptions(cwd string, webURLs []string, hideSidebar bool) *SplitApp {
 	return &SplitApp{
 		cwd:           cwd,
 		webURLs:       webURLs,
@@ -192,7 +196,7 @@ func NewSplitApp(cwd string, webURLs []string) *SplitApp {
 		mode:          ModeNormal,
 		focus:         FocusChat,
 		insertModeSub: store.DeliveryFollowUp,
-		showSidebar:   true,
+		showSidebar:   !hideSidebar,
 		showDetails:   false,
 	}
 }
@@ -2671,7 +2675,7 @@ func RunSplitScreenTUI(ctx context.Context, cli *api.Client, opts SyncedTUIOptio
 		sessions, _ = cli.ListSessions(ctx, false)
 	}
 
-	app := NewSplitApp(cwd, opts.WebURLs)
+	app := NewSplitAppWithOptions(cwd, opts.WebURLs, opts.HideSidebar)
 	app.cli = cli
 
 	st, _ := cli.Status(ctx)

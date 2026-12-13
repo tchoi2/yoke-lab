@@ -2907,6 +2907,27 @@ func (m *Manager) ReadAgentSessionTranscript(agentID string, tail int) ([]store.
 	return nil, nil, nil
 }
 
+// ListManagedAgentDetails returns enriched details (including Environment, Mount, Hold)
+// for managed agents for sidebar, jumpfeed, and API consumers.
+func (m *Manager) ListManagedAgentDetails(includeRetired bool) ([]store.AgentDetail, error) {
+	agents, err := m.daemon.ListAgents(store.AgentFilter{
+		Origin:         store.AgentOriginManaged,
+		IncludeRetired: includeRetired,
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]store.AgentDetail, 0, len(agents))
+	for _, a := range agents {
+		if det, derr := m.daemon.GetAgentDetail(a.ID); derr == nil {
+			out = append(out, det)
+		} else {
+			out = append(out, store.AgentDetail{Agent: a})
+		}
+	}
+	return out, nil
+}
+
 func (m *Manager) ResolveAgentTarget(ref string, opts store.ResolveAgentTargetOpts) (store.Agent, error) {
 	_, _ = m.SweepStaleExternalProcesses(m.now())
 	return m.daemon.ResolveAgentTarget(ref, opts)

@@ -125,6 +125,15 @@ func (o *Orchestrator) DeliverInbox(ctx context.Context, req InboxDeliverRequest
 		derr := adp.Deliver(ctx, adapter.DeliverReq{AgentID: agt.ID, Mode: adapter.ModeSteer, Urgency: adapter.UrgencyImmediate, Body: req.Body, InboxItemID: item.ID, IdempotencyKey: req.IdempotencyKey, DedupeKey: req.DedupeKey})
 		if derr == nil {
 			_, _ = o.cfg.Store.MarkInboxItemDelivered(item.ID, o.now())
+			_, _ = o.PublishAgentEvent(AgentStreamEvent{
+				Type:         StreamEventSubmission,
+				AgentID:      agt.ID,
+				SessionID:    agt.ActiveSessionID,
+				TaskID:       o.activeTaskID(agt.ID),
+				Source:       firstNonEmpty(strings.TrimSpace(req.SenderID), "user"),
+				DeliveryMode: "steer",
+				Text:         req.Body,
+			})
 			return InboxDeliverResult{AgentID: agt.ID, InboxItemID: item.ID, TaskID: o.activeTaskID(agt.ID), Mode: "steer", EffectiveMode: "steer", DeliveredMidTurn: true}, nil
 		}
 		if !errors.Is(derr, adapter.ErrNotAwake) && !errors.Is(derr, adapter.ErrTurnActive) && !errors.Is(derr, adapter.ErrUnsupportedCapability) {
@@ -133,6 +142,15 @@ func (o *Orchestrator) DeliverInbox(ctx context.Context, req InboxDeliverRequest
 		_ = o.cfg.Store.DemoteInboxItemToFollowUp(item.ID, o.now())
 		enqMode = "follow_up"
 	}
+	_, _ = o.PublishAgentEvent(AgentStreamEvent{
+		Type:         StreamEventSubmission,
+		AgentID:      agt.ID,
+		SessionID:    agt.ActiveSessionID,
+		TaskID:       item.TaskID,
+		Source:       firstNonEmpty(strings.TrimSpace(req.SenderID), "user"),
+		DeliveryMode: enqMode,
+		Text:         req.Body,
+	})
 	if urgency != "passive" {
 		o.Notify()
 	}
@@ -248,6 +266,7 @@ func (o *Orchestrator) Terminate(ctx context.Context, agentID string) error {
 			outboxItems = []store.OutboxItem{*snapNotice}
 		}
 		o.checkLeaseLost(o.cfg.Store.TransitionAgentState(fence, agt.ID, store.AgentStateSleeping, "", outboxItems, o.now()))
+		o.emitLifecyclePhase(agt.ID, PhaseSleeping, "agent terminated", store.AgentStateSleeping, "sleeping", "")
 		if len(outboxItems) > 0 {
 			o.notifyOutbox()
 		}
@@ -359,6 +378,11 @@ func (o *Orchestrator) RetireAgentWithCommit(
 		return store.Agent{}, err
 	}
 	o.cleanupRetiredRemoteWorkspaces(ctx, targetIDs)
+	for _, tid := range targetIDs {
+		o.clearKeepAlives(tid)
+		o.emitLifecyclePhase(tid, PhaseRetired, "agent retired", store.AgentStateRetired, "retired", "")
+		o.deleteAgentEventChannel(tid)
+	}
 	return retired, nil
 }
 

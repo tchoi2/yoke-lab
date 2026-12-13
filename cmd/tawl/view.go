@@ -796,17 +796,17 @@ func streamSessionEventsRead(ctx context.Context, cli *api.Client, sessionID str
 			ts := time.Now().UTC().Format("15:04:05Z")
 			switch ev.Type {
 			case engine.EventTextDelta:
-				fmt.Fprint(out, ev.Text)
+				fmt.Fprint(out, sanitizeForTerminal(ev.Text))
 			case engine.EventToolStart:
-				fmt.Fprintf(out, "\n[%s] tool.start %s\n", ts, ev.ToolName)
+				fmt.Fprintf(out, "\n[%s] tool.start %s\n", ts, sanitizeForTerminal(ev.ToolName))
 			case engine.EventToolEnd:
-				fmt.Fprintf(out, "[%s] tool.end %s (err=%v)\n", ts, ev.ToolName, ev.IsError)
+				fmt.Fprintf(out, "[%s] tool.end %s (err=%v)\n", ts, sanitizeForTerminal(ev.ToolName), ev.IsError)
 			case engine.EventRunEnd:
 				fmt.Fprintf(out, "\n[%s] run.end cost=$%.4f\n", ts, ev.CostUSD)
 			case engine.EventError:
-				fmt.Fprintf(out, "\n[%s] error: %s\n", ts, ev.Text)
+				fmt.Fprintf(out, "\n[%s] error: %s\n", ts, sanitizeForTerminal(ev.Text))
 			default:
-				fmt.Fprintf(out, "[%s] %s %s\n", ts, ev.Type, strings.TrimSpace(ev.Text))
+				fmt.Fprintf(out, "[%s] %s %s\n", ts, sanitizeForTerminal(string(ev.Type)), sanitizeForTerminal(strings.TrimSpace(ev.Text)))
 			}
 		})
 		if ctx.Err() != nil {

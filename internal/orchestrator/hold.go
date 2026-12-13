@@ -209,6 +209,7 @@ func (o *Orchestrator) AcquireAgentHold(ctx context.Context, req AcquireHoldRequ
 		return AcquireHoldResult{}, err
 	}
 	committed = true
+	o.emitLifecyclePhase(agt.ID, PhaseHeld, "agent held by interactive user session", store.AgentStateHeld, "", "")
 	return AcquireHoldResult{
 		AgentHold: persisted,
 		Resume:    resume,
@@ -334,6 +335,7 @@ func (o *Orchestrator) releaseHoldWithFence(fence store.LeaderFence, agentID, ho
 			},
 		})
 	}
+	o.emitLifecyclePhase(agentID, PhaseSleeping, "agent hold released", store.AgentStateSleeping, "", "")
 	if hasQueued {
 		o.Notify()
 	}

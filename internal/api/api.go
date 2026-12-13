@@ -64,6 +64,10 @@ func (s *Server) SetOrchestrator(o *orchestrator.Orchestrator) {
 	s.orch = o
 }
 
+func (s *Server) Orchestrator() *orchestrator.Orchestrator {
+	return s.orch
+}
+
 // SetIngestTokenChecker registers a Zone 1 C9 ingest token predicate so any request
 // presenting a per-workspace C9 ingest token to control-plane routes is rejected with 403.
 func (s *Server) SetIngestTokenChecker(fn func(string) bool) {
@@ -134,6 +138,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/agents/{id}/rollover", s.handleAgentRollover)
 	mux.HandleFunc("GET /v1/agents/{id}/sessions", s.handleListAgentSessions)
 	mux.HandleFunc("GET /v1/agents/{id}/logs", s.handleAgentLogs)
+	mux.HandleFunc("GET /v1/agents/{id}/events", s.handleAgentEventsSSE)
+	mux.HandleFunc("POST /v1/agents/{id}/prewarm", s.handleAgentPrewarm)
+	mux.HandleFunc("POST /v1/agents/{id}/keepalive", s.handleAgentKeepAlive)
+	mux.HandleFunc("DELETE /v1/agents/{id}/keepalive", s.handleAgentKeepAliveRelease)
 	mux.HandleFunc("POST /v1/agents/{id}/interrupt", s.handleAgentInterrupt)
 	mux.HandleFunc("POST /v1/agents/{id}/terminate", s.handleAgentTerminate)
 	mux.HandleFunc("POST /v1/agents/{id}/retire", s.handleRetireAgent)
@@ -872,15 +880,24 @@ type AgentLogMessage struct {
 }
 
 type AgentLogsResponse struct {
-	AgentID          string                  `json:"agent_id"`
-	Name             string                  `json:"name,omitempty"`
-	State            store.AgentState        `json:"state"`
-	Harness          string                  `json:"harness"`
-	ActiveSessionID  string                  `json:"active_session_id,omitempty"`
-	Tasks            []store.Task            `json:"tasks"`
-	Events           []store.AgentEvent      `json:"events,omitempty"`
-	Messages         []AgentLogMessage       `json:"messages,omitempty"`
-	TrajectoryEvents []store.TrajectoryEvent `json:"trajectory_events,omitempty"`
+	AgentID          string                           `json:"agent_id"`
+	Name             string                           `json:"name,omitempty"`
+	State            store.AgentState                 `json:"state"`
+	LifecyclePhase   orchestrator.AgentLifecyclePhase `json:"lifecycle_phase,omitempty"`
+	Harness          string                           `json:"harness"`
+	ActiveSessionID  string                           `json:"active_session_id,omitempty"`
+	StreamEpoch      string                           `json:"stream_epoch,omitempty"`
+	LastStreamSeq    int64                            `json:"last_stream_seq,omitempty"`
+	Tasks            []store.Task                     `json:"tasks"`
+	Events           []store.AgentEvent               `json:"events,omitempty"`
+	Messages         []AgentLogMessage                `json:"messages,omitempty"`
+	TrajectoryEvents []store.TrajectoryEvent          `json:"trajectory_events,omitempty"`
+}
+
+type KeepAliveRequest struct {
+	LeaseID    string `json:"lease_id,omitempty"`
+	Owner      string `json:"owner,omitempty"`
+	TTLSeconds int    `json:"ttl_seconds,omitempty"`
 }
 
 type SteerAgentRequest struct {
@@ -1146,10 +1163,18 @@ func (s *Server) handleListAgentSessions(w http.ResponseWriter, r *http.Request)
 }
 
 var (
-	logSecretTokenRE = regexp.MustCompile(`(?i)(Bearer\s+[A-Za-z0-9._~+/=-]{6,}|sk-(?:ant-|proj-)?[A-Za-z0-9_-]{6,}|AIza[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})`)
-	logSecretPEMRE   = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
-	logSecretEnvRE   = regexp.MustCompile(`(?i)\b([A-Z0-9_]*(?:API_KEY|APIKEY|SECRET|TOKEN|PASSWORD|CREDENTIAL|PRIVATE_KEY)[A-Z0-9_]*)\s*=\s*([^\s"',;]+)`)
+	logSecretTokenRE    = regexp.MustCompile(`(?i)(Bearer\s+[A-Za-z0-9._~+/=-]{6,}|sk-(?:ant-|proj-)?[A-Za-z0-9_-]{6,}|AIza[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})`)
+	logSecretPEMRE      = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+	logSecretEnvRE      = regexp.MustCompile(`(?i)\b([A-Z0-9_]*(?:API_KEY|APIKEY|SECRET|TOKEN|PASSWORD|CREDENTIAL|PRIVATE_KEY)[A-Z0-9_]*)\s*=\s*([^\s"',;]+)`)
+	logSecretHoldIDRE   = regexp.MustCompile(`\bhld_[A-Za-z0-9-]{8,}\b`)
+	logHostBundlePathRE = regexp.MustCompile(`(?:/[^\s"',;)]*(?:remote-workspace-objects|workspace-objects|\.bundle|session\.db)[^\s"',;)]*)`)
 )
+
+// ScrubLogSecrets redacts tokens, API keys, PEM private keys, sensitive env assignments,
+// hold IDs, and host workspace bundle/DB paths using the canonical API log redactor.
+func ScrubLogSecrets(s string) string {
+	return scrubLogSecrets(s)
+}
 
 func scrubLogSecrets(s string) string {
 	if s == "" {
@@ -1158,6 +1183,8 @@ func scrubLogSecrets(s string) string {
 	out := logSecretPEMRE.ReplaceAllString(s, "[redacted]")
 	out = logSecretTokenRE.ReplaceAllString(out, "[redacted]")
 	out = logSecretEnvRE.ReplaceAllString(out, "$1=[redacted]")
+	out = logSecretHoldIDRE.ReplaceAllString(out, "[redacted]")
+	out = logHostBundlePathRE.ReplaceAllString(out, "[redacted-path]")
 	return out
 }
 
@@ -1165,13 +1192,24 @@ func isSensitiveLogKey(k string) bool {
 	low := strings.ToLower(strings.TrimSpace(k))
 	for _, needle := range []string{
 		"token", "secret", "password", "api_key", "apikey", "authorization",
-		"credential", "private_key", "bundle_path", "session_db_path", "driver_env", "env",
+		"credential", "private_key", "bundle_path", "session_db_path", "driver_env", "env", "hold_id",
 	} {
 		if strings.Contains(low, needle) {
 			return true
 		}
 	}
 	return false
+}
+
+// redactAgentStreamEvent applies the exact same secret/env/hold_id/bundle-path redaction
+// as status and logs before emitting an event onto GET /v1/agents/{id}/events.
+func redactAgentStreamEvent(ev orchestrator.AgentStreamEvent) orchestrator.AgentStreamEvent {
+	ev.Text = scrubLogSecrets(ev.Text)
+	if strings.TrimSpace(ev.ToolArgs) != "" {
+		ev.ToolArgs = redactPayloadJSON(ev.ToolArgs)
+	}
+	ev.Source = scrubLogSecrets(ev.Source)
+	return ev
 }
 
 func redactLogValue(v any) any {
@@ -1279,6 +1317,7 @@ func (s *Server) handleAgentLogs(w http.ResponseWriter, r *http.Request) {
 	for i := range events {
 		events[i].Summary = scrubLogSecrets(events[i].Summary)
 	}
+	// M1: fetch recent transcript/trajectory strictly by tail count (never compare SSE hub seq against session.db seq).
 	rawMsgs, rawTraj, _ := s.mgr.ReadAgentSessionTranscript(id, tail)
 	msgs := make([]AgentLogMessage, 0, len(rawMsgs))
 	for _, m := range rawMsgs {
@@ -1298,16 +1337,272 @@ func (s *Server) handleAgentLogs(w http.ResponseWriter, r *http.Request) {
 		ev.PayloadJSON = redactPayloadJSON(ev.PayloadJSON)
 		traj = append(traj, ev)
 	}
+	var (
+		streamEpoch   string
+		lastStreamSeq int64
+		phase         orchestrator.AgentLifecyclePhase
+	)
+	if s.orch != nil {
+		streamEpoch = s.orch.StreamEpoch()
+		lastStreamSeq = s.orch.LastAgentEventSeq(id)
+		phase = s.orch.CurrentLifecyclePhase(id)
+	} else if det, derr := s.mgr.GetAgentDetail(id); derr == nil {
+		phase = orchestrator.DeriveLifecyclePhaseFromDetail(det)
+	}
 	writeJSON(w, http.StatusOK, AgentLogsResponse{
 		AgentID:          agt.ID,
 		Name:             agt.Name,
 		State:            agt.State,
+		LifecyclePhase:   phase,
 		Harness:          agt.Harness,
 		ActiveSessionID:  agt.ActiveSessionID,
+		StreamEpoch:      streamEpoch,
+		LastStreamSeq:    lastStreamSeq,
 		Tasks:            tasks,
 		Events:           events,
 		Messages:         msgs,
 		TrajectoryEvents: traj,
+	})
+}
+
+var sseWriteTimeout = 15 * time.Second
+
+func formatSSECursorID(epoch string, seq int64) string {
+	if seq <= 0 {
+		return ""
+	}
+	if strings.TrimSpace(epoch) != "" {
+		return fmt.Sprintf("%s:%d", strings.TrimSpace(epoch), seq)
+	}
+	return strconv.FormatInt(seq, 10)
+}
+
+func parseSSECursorString(raw string) (epoch string, seq int64) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", 0
+	}
+	if ep, numStr, ok := strings.Cut(s, ":"); ok {
+		if n, err := strconv.ParseInt(strings.TrimSpace(numStr), 10, 64); err == nil && n >= 0 {
+			return strings.TrimSpace(ep), n
+		}
+		return strings.TrimSpace(ep), 0
+	}
+	if n, err := strconv.ParseInt(s, 10, 64); err == nil && n > 0 {
+		return "", n
+	}
+	return "", 0
+}
+
+func parseAgentSSECursor(r *http.Request) (epoch string, afterSeq int64) {
+	q := r.URL.Query()
+	epoch = strings.TrimSpace(q.Get("epoch"))
+	if rawAfter := strings.TrimSpace(q.Get("after_seq")); rawAfter != "" {
+		ep, seq := parseSSECursorString(rawAfter)
+		if epoch == "" && ep != "" {
+			epoch = ep
+		}
+		afterSeq = seq
+		return epoch, afterSeq
+	}
+	if rawID := strings.TrimSpace(r.Header.Get("Last-Event-ID")); rawID != "" {
+		ep, seq := parseSSECursorString(rawID)
+		if epoch == "" && ep != "" {
+			epoch = ep
+		}
+		afterSeq = seq
+	}
+	return epoch, afterSeq
+}
+
+func (s *Server) handleAgentEventsSSE(w http.ResponseWriter, r *http.Request) {
+	if s.orch == nil {
+		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("orchestrator is not configured"))
+		return
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+	id, ok := s.resolveAgentID(w, r.PathValue("id"), false)
+	if !ok {
+		return
+	}
+	detail, err := s.mgr.GetAgentDetail(id)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+
+	reqEpoch, afterSeq := parseAgentSSECursor(r)
+	ch, unsub := s.orch.SubscribeAgentEventsWithCursor(id, reqEpoch, afterSeq, 0)
+	defer unsub()
+
+	rc := http.NewResponseController(w)
+	writeWithDeadline := func(payload string) error {
+		if sseWriteTimeout > 0 {
+			_ = rc.SetWriteDeadline(time.Now().Add(sseWriteTimeout))
+		}
+		if _, werr := io.WriteString(w, payload); werr != nil {
+			return werr
+		}
+		flusher.Flush()
+		return nil
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.WriteHeader(http.StatusOK)
+
+	// M3: Send the initial lifecycle snapshot WITHOUT an id: line and with seq=0 so clients
+	// NEVER advance their replay cursor ahead of buffered replay events.
+	initPhase := s.orch.CurrentLifecyclePhase(id)
+	envState := ""
+	snapID := ""
+	if detail.Environment != nil {
+		envState = detail.Environment.State
+		snapID = detail.Environment.LastSnapshotID
+	}
+	initEv := redactAgentStreamEvent(orchestrator.AgentStreamEvent{
+		Epoch:      s.orch.StreamEpoch(),
+		Seq:        0,
+		Type:       orchestrator.StreamEventLifecycle,
+		AgentID:    id,
+		SessionID:  detail.Agent.ActiveSessionID,
+		Phase:      initPhase,
+		AgentState: detail.Agent.State,
+		EnvState:   envState,
+		SnapshotID: snapID,
+		Timestamp:  time.Now().UTC().Format(time.RFC3339Nano),
+	})
+	var initFrame strings.Builder
+	fmt.Fprintf(&initFrame, ": connected to %s\n\n", id)
+	if b, merr := json.Marshal(initEv); merr == nil {
+		fmt.Fprintf(&initFrame, "event: agent\ndata: %s\n\n", string(b))
+	}
+	if err := writeWithDeadline(initFrame.String()); err != nil {
+		return
+	}
+
+	redactor := newStreamSecretRedactor()
+	emitEvents := func(evs []orchestrator.AgentStreamEvent) error {
+		for _, outEv := range evs {
+			b, merr := json.Marshal(outEv)
+			if merr != nil {
+				continue
+			}
+			var frame string
+			if curID := formatSSECursorID(outEv.Epoch, outEv.Seq); curID != "" {
+				frame = fmt.Sprintf("id: %s\nevent: agent\ndata: %s\n\n", curID, string(b))
+			} else {
+				frame = fmt.Sprintf("event: agent\ndata: %s\n\n", string(b))
+			}
+			if werr := writeWithDeadline(frame); werr != nil {
+				return werr
+			}
+		}
+		return nil
+	}
+
+	keepalive := time.NewTicker(20 * time.Second)
+	defer keepalive.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-keepalive.C:
+			if werr := writeWithDeadline(": keepalive\n\n"); werr != nil {
+				return
+			}
+		case ev, open := <-ch:
+			if !open {
+				_ = emitEvents(redactor.Flush())
+				return
+			}
+			if werr := emitEvents(redactor.Process(ev)); werr != nil {
+				return
+			}
+		}
+	}
+}
+
+func (s *Server) handleAgentPrewarm(w http.ResponseWriter, r *http.Request) {
+	if s.orch == nil {
+		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("orchestrator is not configured"))
+		return
+	}
+	id, ok := s.resolveAgentID(w, r.PathValue("id"), false)
+	if !ok {
+		return
+	}
+	res, err := s.orch.PrewarmRemoteAgent(r.Context(), id)
+	if err != nil {
+		writeOrchestratorErr(w, err)
+		return
+	}
+	code := http.StatusAccepted
+	if res.Status == "ready" || res.Status == "active" {
+		code = http.StatusOK
+	}
+	writeJSON(w, code, res)
+}
+
+func (s *Server) handleAgentKeepAlive(w http.ResponseWriter, r *http.Request) {
+	if s.orch == nil {
+		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("orchestrator is not configured"))
+		return
+	}
+	id, ok := s.resolveAgentID(w, r.PathValue("id"), false)
+	if !ok {
+		return
+	}
+	var req KeepAliveRequest
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+	}
+	lease, err := s.orch.AcquireOrRenewKeepAlive(id, req.LeaseID, req.Owner, req.TTLSeconds)
+	if err != nil {
+		writeOrchestratorErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, lease)
+}
+
+func (s *Server) handleAgentKeepAliveRelease(w http.ResponseWriter, r *http.Request) {
+	if s.orch == nil {
+		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("orchestrator is not configured"))
+		return
+	}
+	id, ok := s.resolveAgentID(w, r.PathValue("id"), false)
+	if !ok {
+		return
+	}
+	var req KeepAliveRequest
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+	}
+	leaseID := strings.TrimSpace(req.LeaseID)
+	if leaseID == "" {
+		leaseID = strings.TrimSpace(r.URL.Query().Get("lease_id"))
+	}
+	if leaseID == "" {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("lease_id is required"))
+		return
+	}
+	released := s.orch.ReleaseKeepAlive(id, leaseID)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"agent_id": id,
+		"lease_id": leaseID,
+		"released": released,
 	})
 }
 
@@ -1779,6 +2074,7 @@ func (s *Server) handleReleaseAgentHold(w http.ResponseWriter, r *http.Request) 
 func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	includeRetired := q.Get("include_retired") == "1" || q.Get("include_retired") == "true" || q.Get("all") == "1"
+	wantDetails := q.Get("details") == "1" || q.Get("details") == "true"
 	agents, err := s.mgr.ListAgents(store.AgentFilter{
 		State:          q.Get("state"),
 		Tag:            q.Get("tag"),
@@ -1788,6 +2084,18 @@ func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	if wantDetails {
+		details := make([]store.AgentDetail, 0, len(agents))
+		for _, a := range agents {
+			if det, derr := s.mgr.GetAgentDetail(a.ID); derr == nil {
+				details = append(details, redactAgentDetailForAPI(det))
+			} else {
+				details = append(details, store.AgentDetail{Agent: a})
+			}
+		}
+		writeJSON(w, http.StatusOK, details)
 		return
 	}
 	writeJSON(w, http.StatusOK, agents)
@@ -2498,6 +2806,88 @@ func (c *Client) GetAgentLogs(ctx context.Context, agentID string, tail int) (Ag
 	var out AgentLogsResponse
 	err := c.doJSON(ctx, http.MethodGet, path, nil, &out)
 	return out, err
+}
+
+func (c *Client) ListManagedAgentDetails(ctx context.Context, includeRetired bool) ([]store.AgentDetail, error) {
+	params := url.Values{}
+	params.Set("origin", store.AgentOriginManaged)
+	params.Set("details", "1")
+	if includeRetired {
+		params.Set("include_retired", "1")
+	}
+	var out []store.AgentDetail
+	err := c.doJSON(ctx, http.MethodGet, "/v1/agents?"+params.Encode(), nil, &out)
+	return out, err
+}
+
+func (c *Client) PrewarmAgent(ctx context.Context, agentID string) (orchestrator.PrewarmResult, error) {
+	var out orchestrator.PrewarmResult
+	err := c.doJSON(ctx, http.MethodPost, "/v1/agents/"+url.PathEscape(agentID)+"/prewarm", nil, &out)
+	return out, err
+}
+
+func (c *Client) HeartbeatAgentKeepAlive(ctx context.Context, agentID string, req KeepAliveRequest) (orchestrator.KeepAliveLease, error) {
+	var out orchestrator.KeepAliveLease
+	err := c.doJSON(ctx, http.MethodPost, "/v1/agents/"+url.PathEscape(agentID)+"/keepalive", req, &out)
+	return out, err
+}
+
+func (c *Client) ReleaseAgentKeepAlive(ctx context.Context, agentID, leaseID string) error {
+	return c.doJSON(ctx, http.MethodDelete, "/v1/agents/"+url.PathEscape(agentID)+"/keepalive", KeepAliveRequest{
+		LeaseID: leaseID,
+	}, nil)
+}
+
+func (c *Client) StreamAgentEvents(ctx context.Context, agentID string, afterSeq int64, onReady func(), onEvent func(orchestrator.AgentStreamEvent)) error {
+	return c.StreamAgentEventsWithCursor(ctx, agentID, "", afterSeq, onReady, onEvent)
+}
+
+func (c *Client) StreamAgentEventsWithCursor(ctx context.Context, agentID, epoch string, afterSeq int64, onReady func(), onEvent func(orchestrator.AgentStreamEvent)) error {
+	params := url.Values{}
+	if strings.TrimSpace(epoch) != "" {
+		params.Set("epoch", strings.TrimSpace(epoch))
+	}
+	if afterSeq > 0 {
+		params.Set("after_seq", strconv.FormatInt(afterSeq, 10))
+	}
+	path := fmt.Sprintf("/v1/agents/%s/events", url.PathEscape(agentID))
+	if enc := params.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	req, err := c.newRequest(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return err
+	}
+	if curID := formatSSECursorID(epoch, afterSeq); curID != "" {
+		req.Header.Set("Last-Event-ID", curID)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return fmt.Errorf("connect to %s: %w (is `tawl serve` running?)", c.Target(), err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		apiErr := &APIError{StatusCode: resp.StatusCode}
+		_ = json.NewDecoder(resp.Body).Decode(apiErr)
+		return apiErr
+	}
+	if onReady != nil {
+		onReady()
+	}
+	sc := bufio.NewScanner(resp.Body)
+	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for sc.Scan() {
+		line := sc.Text()
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		raw := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		var ev orchestrator.AgentStreamEvent
+		if json.Unmarshal([]byte(raw), &ev) == nil {
+			onEvent(ev)
+		}
+	}
+	return sc.Err()
 }
 
 func (c *Client) InterruptAgent(ctx context.Context, agentID string, expectedTurn int) error {

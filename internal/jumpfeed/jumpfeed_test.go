@@ -335,3 +335,78 @@ func TestPaneLocationsEnrichmentAndBackwardsCompat(t *testing.T) {
 		t.Fatalf("expected enriched newbox and unharmed legacy oldbox lines, got %+v", lines)
 	}
 }
+
+func TestFromManagedAgentsAndCollect(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/sessions":
+			_ = json.NewEncoder(w).Encode([]store.SessionIndexRow{
+				{ID: "ses_legacy_1", Title: "local-chat", ActiveStatus: "idle", UpdatedAt: "2026-12-13T10:00:00Z"},
+				{ID: "ses_owned_by_remote", Title: "dup-should-hide", ActiveStatus: "idle", UpdatedAt: "2026-12-13T10:05:00Z"},
+			})
+		case "/v1/agents":
+			_ = json.NewEncoder(w).Encode([]store.AgentDetail{
+				{
+					Agent: store.Agent{
+						ID:              "agt_rem_1",
+						Name:            "sha256-worker",
+						Origin:          store.AgentOriginManaged,
+						State:           store.AgentStateIdleWarm,
+						ActiveSessionID: "ses_owned_by_remote",
+						UpdatedAt:       "2026-12-13T10:10:00Z",
+					},
+					Environment: &store.Environment{
+						Kind:       store.EnvKindRemoteSandbox,
+						DriverName: "staging-drv",
+						State:      "running",
+					},
+					Mount: &store.WorkspaceMount{IsolationLevel: "I3"},
+				},
+				{
+					Agent: store.Agent{
+						ID:        "agt_local_1",
+						Name:      "local-worker",
+						Origin:    store.AgentOriginManaged,
+						State:     store.AgentStateHeld,
+						UpdatedAt: "2026-12-13T10:09:00Z",
+					},
+					Mount: &store.WorkspaceMount{IsolationLevel: "I2"},
+				},
+				{
+					Agent: store.Agent{
+						ID:        "agt_ret_1",
+						Name:      "retired-worker",
+						Origin:    store.AgentOriginManaged,
+						State:     store.AgentStateRetired,
+						UpdatedAt: "2026-12-13T10:11:00Z",
+					},
+				},
+			})
+		case "/v1/external-agents":
+			_ = json.NewEncoder(w).Encode([]store.ExternalProcessView{})
+		case "/v1/external-sessions":
+			_ = json.NewEncoder(w).Encode([]discovery.ExternalSession{})
+		}
+	}))
+	defer srv.Close()
+
+	lines, errs := Collect(context.Background(), []Source{
+		{Host: "devbox", Client: api.NewRemoteClient(srv.URL, "")},
+	}, 2*time.Second)
+	if len(errs) != 0 {
+		t.Fatalf("unexpected errs: %v", errs)
+	}
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 lines (remote agent, local agent, unowned session; retired & owned-dup excluded), got %d: %+v", len(lines), lines)
+	}
+	want := []string{
+		"◆\tsha256-worker [remote:staging-drv I3]\ttawl:devbox:agt_rem_1\tidle_warm\tdevbox",
+		"◆\tlocal-worker [local I2]\ttawl:devbox:agt_local_1\theld\tdevbox",
+		"◆\tlocal-chat\ttawl:devbox:ses_legacy_1\tidle\tdevbox",
+	}
+	for i, w := range want {
+		if got := lines[i].String(); got != w {
+			t.Fatalf("line[%d]=%q want %q", i, got, w)
+		}
+	}
+}

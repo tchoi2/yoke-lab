@@ -19,6 +19,7 @@ import (
 	"github.com/tchoi2/tawl/internal/api"
 	"github.com/tchoi2/tawl/internal/c9ingest"
 	"github.com/tchoi2/tawl/internal/config"
+	"github.com/tchoi2/tawl/internal/orchestrator"
 	"github.com/tchoi2/tawl/internal/provider"
 	"github.com/tchoi2/tawl/internal/sessionmanager"
 	"github.com/tchoi2/tawl/internal/store"
@@ -610,6 +611,24 @@ func groupModelsByProvider(models []provider.ModelSpec) []ModelGroup {
 	return groups
 }
 
+type ManagedAgentView struct {
+	ID             string
+	Name           string
+	State          string
+	Phase          string
+	Harness        string
+	PlacementBadge string
+	IsRemote       bool
+	IsHeld         bool
+	HasError       bool
+	IsDegraded     bool
+	LastError      string
+	SnapshotID     string
+	SandboxID      string
+	TotalCostUSD   float64
+	Detail         store.AgentDetail
+}
+
 type indexViewData struct {
 	Status                sessionmanager.ManagerStatus
 	Sessions              []store.SessionIndexRow
@@ -619,6 +638,11 @@ type indexViewData struct {
 	ActiveID              string
 	Details               *sessionmanager.FullSessionDetails
 	Transcript            []TranscriptBlock
+	ManagedAgents         []ManagedAgentView
+	ActiveAgentID         string
+	ActiveAgent           *ManagedAgentView
+	AgentTranscript       []TranscriptBlock
+	AgentTasks            []store.Task
 	Models                []provider.ModelSpec
 	ModelGroups           []ModelGroup
 	Templates             []templates.TemplateInfo
@@ -629,6 +653,116 @@ type indexViewData struct {
 	AnyProviderReady      bool
 	AnyCloudKeySet        bool
 	DefaultCwd            string
+}
+
+func (s *Server) buildManagedAgentView(d store.AgentDetail) ManagedAgentView {
+	if d.Hold != nil {
+		h := *d.Hold
+		h.HoldID = ""
+		d.Hold = &h
+	}
+	name := strings.TrimSpace(d.Agent.Name)
+	if name == "" {
+		name = d.Agent.ID
+	}
+	iso := ""
+	if d.Mount != nil {
+		iso = strings.TrimSpace(d.Mount.IsolationLevel)
+	}
+	isRemote := d.Environment != nil && (d.Environment.Kind == store.EnvKindRemoteSandbox || strings.TrimSpace(d.Environment.DriverName) != "")
+	badge := "local"
+	if isRemote {
+		drv := strings.TrimSpace(d.Environment.DriverName)
+		if drv == "" {
+			drv = "remote"
+		}
+		if iso == "" {
+			iso = "I3"
+		}
+		badge = fmt.Sprintf("remote:%s %s", drv, iso)
+	} else if iso != "" {
+		badge = fmt.Sprintf("local %s", iso)
+	}
+	phase := orchestrator.DeriveLifecyclePhaseFromDetail(d)
+	if s.apiSrv != nil && s.apiSrv.Orchestrator() != nil {
+		phase = s.apiSrv.Orchestrator().CurrentLifecyclePhase(d.Agent.ID)
+	}
+	lastErr := ""
+	snapID := ""
+	sbID := ""
+	hasErr := d.Agent.Blocked && d.Agent.BlockedKind == "launch_failed"
+	isDeg := d.Agent.Blocked && d.Agent.BlockedKind == "snapshot_failed"
+	if d.Environment != nil {
+		lastErr = api.ScrubLogSecrets(d.Environment.LastError)
+		snapID = d.Environment.LastSnapshotID
+		sbID = d.Environment.SandboxID
+		if d.Environment.State == "error" || lastErr != "" {
+			hasErr = true
+		}
+		if d.Environment.State == "degraded" {
+			isDeg = true
+		}
+	}
+	return ManagedAgentView{
+		ID:             d.Agent.ID,
+		Name:           name,
+		State:          string(d.Agent.State),
+		Phase:          string(phase),
+		Harness:        d.Agent.Harness,
+		PlacementBadge: badge,
+		IsRemote:       isRemote,
+		IsHeld:         d.Agent.State == store.AgentStateHeld || d.Hold != nil,
+		HasError:       hasErr,
+		IsDegraded:     isDeg,
+		LastError:      lastErr,
+		SnapshotID:     snapID,
+		SandboxID:      sbID,
+		TotalCostUSD:   d.Agent.TotalCostUSD,
+		Detail:         d,
+	}
+}
+
+func scrubTranscriptBlocks(blocks []TranscriptBlock) []TranscriptBlock {
+	for i := range blocks {
+		blocks[i].FailedError = api.ScrubLogSecrets(blocks[i].FailedError)
+		blocks[i].SummaryText = api.ScrubLogSecrets(blocks[i].SummaryText)
+		for j := range blocks[i].UserTexts {
+			blocks[i].UserTexts[j] = api.ScrubLogSecrets(blocks[i].UserTexts[j])
+		}
+		for j := range blocks[i].ModelTexts {
+			blocks[i].ModelTexts[j] = api.ScrubLogSecrets(blocks[i].ModelTexts[j])
+		}
+		for j := range blocks[i].Thoughts {
+			blocks[i].Thoughts[j].Preview = api.ScrubLogSecrets(blocks[i].Thoughts[j].Preview)
+			blocks[i].Thoughts[j].Text = api.ScrubLogSecrets(blocks[i].Thoughts[j].Text)
+		}
+		for j := range blocks[i].Tools {
+			blocks[i].Tools[j].Summary = api.ScrubLogSecrets(blocks[i].Tools[j].Summary)
+			blocks[i].Tools[j].ArgsPretty = api.ScrubLogSecrets(blocks[i].Tools[j].ArgsPretty)
+			blocks[i].Tools[j].Output = api.ScrubLogSecrets(blocks[i].Tools[j].Output)
+		}
+	}
+	return blocks
+}
+
+func scrubAgentTasks(tasks []store.Task) []store.Task {
+	for i := range tasks {
+		tasks[i].Prompt = api.ScrubLogSecrets(tasks[i].Prompt)
+		tasks[i].Report = api.ScrubLogSecrets(tasks[i].Report)
+	}
+	return tasks
+}
+
+func (s *Server) listManagedAgentViews() []ManagedAgentView {
+	details, err := s.mgr.ListManagedAgentDetails(false)
+	if err != nil || len(details) == 0 {
+		return nil
+	}
+	out := make([]ManagedAgentView, 0, len(details))
+	for _, d := range details {
+		out = append(out, s.buildManagedAgentView(d))
+	}
+	return out
 }
 
 func splitArchived(rows []store.SessionIndexRow) (active []store.SessionIndexRow, archived []store.SessionIndexRow) {
@@ -649,6 +783,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	}
 	showArch := r.URL.Query().Get("archived") == "1"
 	activeID := r.URL.Query().Get("session")
+	activeAgentRef := strings.TrimSpace(r.URL.Query().Get("agent"))
 
 	// Clear unread badge when clicking into an unread session from the sidebar (?read=1)
 	if activeID != "" && r.URL.Query().Get("read") == "1" {
@@ -659,8 +794,32 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	allSessions, _ := s.mgr.ListSessions(showArch)
 	activeList, archivedList := splitArchived(allSessions)
 	groups := store.GroupSessionsForSidebar(activeList)
+	managedAgents := s.listManagedAgentViews()
 
-	if activeID == "" {
+	var (
+		activeAgent   *ManagedAgentView
+		activeAgentID string
+		agentBlocks   []TranscriptBlock
+		agentTasks    []store.Task
+	)
+	if activeAgentRef != "" {
+		if agt, aerr := s.mgr.ResolveAgentTarget(activeAgentRef, store.ResolveAgentTargetOpts{}); aerr == nil {
+			if det, derr := s.mgr.GetAgentDetail(agt.ID); derr == nil {
+				v := s.buildManagedAgentView(det)
+				activeAgent = &v
+				activeAgentID = agt.ID
+				activeID = ""
+				if rawMsgs, _, merr := s.mgr.ReadAgentSessionTranscript(agt.ID, 150); merr == nil {
+					agentBlocks = scrubTranscriptBlocks(buildTranscript(rawMsgs, nil))
+				}
+				if tasks, terr := s.mgr.ListTasks(store.TaskFilter{AgentID: agt.ID, Limit: 25}); terr == nil {
+					agentTasks = scrubAgentTasks(tasks)
+				}
+			}
+		}
+	}
+
+	if activeID == "" && activeAgent == nil {
 		switch {
 		case len(groups.Pinned) > 0:
 			activeID = groups.Pinned[0].ID
@@ -696,6 +855,11 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		ArchivedList:          archivedList,
 		ShowArchived:          showArch,
 		ActiveID:              activeID,
+		ManagedAgents:         managedAgents,
+		ActiveAgentID:         activeAgentID,
+		ActiveAgent:           activeAgent,
+		AgentTranscript:       agentBlocks,
+		AgentTasks:            agentTasks,
 		Models:                models,
 		ModelGroups:           groupModelsByProvider(models),
 		Templates:             s.mgr.ListTemplates(),
@@ -727,11 +891,13 @@ func (s *Server) handleSessionsPartial(w http.ResponseWriter, r *http.Request) {
 	allSessions, _ := s.mgr.ListSessions(showArch)
 	activeList, archivedList := splitArchived(allSessions)
 	data := indexViewData{
-		Sessions:     activeList,
-		Groups:       store.GroupSessionsForSidebar(activeList),
-		ArchivedList: archivedList,
-		ShowArchived: showArch,
-		ActiveID:     r.URL.Query().Get("active"),
+		Sessions:      activeList,
+		Groups:        store.GroupSessionsForSidebar(activeList),
+		ArchivedList:  archivedList,
+		ShowArchived:  showArch,
+		ActiveID:      r.URL.Query().Get("active"),
+		ManagedAgents: s.listManagedAgentViews(),
+		ActiveAgentID: r.URL.Query().Get("active_agent"),
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_ = s.tmpl.ExecuteTemplate(w, "sessions_partial", data)

@@ -352,6 +352,65 @@ type Source struct {
 	PaneLocations map[string]string
 }
 
+// FromManagedAgents converts non-retired managed agents (remote and local) into jumpfeed lines
+// with placement metadata and tawl:<host>:<agent-id> targets so tmux pickers jump via `tawl attach`.
+func FromManagedAgents(host string, details []store.AgentDetail) []Line {
+	out := make([]Line, 0, len(details))
+	for _, d := range details {
+		if d.Agent.State == store.AgentStateRetired {
+			continue
+		}
+		label := strings.TrimSpace(d.Agent.Name)
+		if label == "" {
+			label = d.Agent.ID
+		}
+		iso := ""
+		if d.Mount != nil {
+			iso = strings.TrimSpace(d.Mount.IsolationLevel)
+		}
+		if d.Environment != nil && (d.Environment.Kind == store.EnvKindRemoteSandbox || strings.TrimSpace(d.Environment.DriverName) != "") {
+			drv := strings.TrimSpace(d.Environment.DriverName)
+			if drv == "" {
+				drv = "remote"
+			}
+			if iso == "" {
+				iso = "I3"
+			}
+			label += fmt.Sprintf(" [remote:%s %s]", drv, iso)
+		} else if iso != "" {
+			label += fmt.Sprintf(" [local %s]", iso)
+		} else {
+			label += " [local]"
+		}
+		status := string(d.Agent.State)
+		if status == "" {
+			status = string(store.AgentStateSleeping)
+		}
+		if d.Environment != nil && (d.Environment.State == "error" || d.Environment.State == "degraded") {
+			status += ":" + d.Environment.State
+		}
+		var ts time.Time
+		for _, rawTS := range []string{d.Agent.UpdatedAt, d.Agent.CreatedAt} {
+			if rawTS == "" {
+				continue
+			}
+			if parsed, err := time.Parse(time.RFC3339Nano, rawTS); err == nil {
+				ts = parsed
+				break
+			}
+		}
+		out = append(out, Line{
+			Badge:     BadgeTawl,
+			Label:     label,
+			Target:    "tawl:" + host + ":" + d.Agent.ID,
+			Status:    status,
+			Host:      host,
+			UpdatedAt: ts,
+		})
+	}
+	return out
+}
+
 func Collect(ctx context.Context, sources []Source, timeout time.Duration, opts ...Options) ([]Line, map[string]error) {
 	cfg := resolveOptions(opts)
 	var (
@@ -381,7 +440,35 @@ func Collect(ctx context.Context, sources []Source, timeout time.Duration, opts 
 					srcOpts.PaneLocations = PaneLocationsFromSnapshot(snap)
 				}
 			}
-			got := FromTawl(src.Host, rows)
+			var managedDetails []store.AgentDetail
+			if md, merr := src.Client.ListManagedAgentDetails(cctx, false); merr == nil {
+				managedDetails = md
+			}
+			ownedSessionIDs := make(map[string]struct{}, len(managedDetails)*2)
+			for _, md := range managedDetails {
+				if md.Agent.State == store.AgentStateRetired {
+					continue
+				}
+				if md.Agent.ID != "" {
+					ownedSessionIDs[md.Agent.ID] = struct{}{}
+				}
+				if md.Agent.ActiveSessionID != "" {
+					ownedSessionIDs[md.Agent.ActiveSessionID] = struct{}{}
+				}
+			}
+			filteredRows := rows
+			if len(ownedSessionIDs) > 0 {
+				filteredRows = make([]store.SessionIndexRow, 0, len(rows))
+				for _, r := range rows {
+					if _, owned := ownedSessionIDs[r.ID]; !owned {
+						filteredRows = append(filteredRows, r)
+					}
+				}
+			}
+			got := FromTawl(src.Host, filteredRows)
+			if len(managedDetails) > 0 {
+				got = append(got, FromManagedAgents(src.Host, managedDetails)...)
+			}
 			var regExt []store.ExternalProcessView
 			if extAgents, err := src.Client.ListActiveExternalProcesses(cctx); err == nil {
 				regExt = extAgents

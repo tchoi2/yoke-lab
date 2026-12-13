@@ -869,9 +869,20 @@ func (a *Adapter) RunTask(ctx context.Context, req adapter.RunTaskReq, sink adap
 
 	eng.OnEvent = func(ev engine.Event) {
 		switch ev.Type {
+		case engine.EventRunStart:
+			emit(adapter.LayerLifecycle, "turn.run_started", map[string]any{
+				"run_id":     ev.RunID,
+				"agent_role": ev.AgentRole,
+			})
+		case engine.EventThoughtDelta:
+			emit(adapter.LayerTrajectory, "llm.thought", map[string]any{
+				"delta":      ev.Text,
+				"agent_role": ev.AgentRole,
+			})
 		case engine.EventTextDelta:
 			emit(adapter.LayerTrajectory, "llm.response", map[string]any{
-				"delta": ev.Text,
+				"delta":      ev.Text,
+				"agent_role": ev.AgentRole,
 			})
 		case engine.EventToolStart:
 			var argsObj any = ev.ToolArgs
@@ -882,9 +893,18 @@ func (a *Adapter) RunTask(ctx context.Context, req adapter.RunTaskReq, sink adap
 				}
 			}
 			emit(adapter.LayerTrajectory, "tool.called", map[string]any{
-				"call_id":   ev.CallID,
-				"tool_name": ev.ToolName,
-				"input":     argsObj,
+				"call_id":    ev.CallID,
+				"tool_name":  ev.ToolName,
+				"tool_args":  ev.ToolArgs,
+				"input":      argsObj,
+				"agent_role": ev.AgentRole,
+			})
+		case engine.EventToolChunk:
+			emit(adapter.LayerTrajectory, "tool.output_chunk", map[string]any{
+				"call_id":    ev.CallID,
+				"tool_name":  ev.ToolName,
+				"delta":      ev.Text,
+				"agent_role": ev.AgentRole,
 			})
 		case engine.EventToolEnd:
 			emit(adapter.LayerTrajectory, "tool.result", map[string]any{
@@ -893,11 +913,19 @@ func (a *Adapter) RunTask(ctx context.Context, req adapter.RunTaskReq, sink adap
 				"content":     ev.Text,
 				"is_error":    ev.IsError,
 				"duration_ms": ev.DurationMs,
+				"agent_role":  ev.AgentRole,
 			})
 		case engine.EventCompact:
 			emit(adapter.LayerHarness, "session.compaction", map[string]any{
 				"text":          ev.Text,
 				"input_tokens":  ev.InputTokens,
+				"output_tokens": ev.OutputTokens,
+				"cost_usd":      ev.CostUSD,
+			})
+		case engine.EventRunEnd:
+			emit(adapter.LayerLifecycle, "turn.run_completed", map[string]any{
+				"input_tokens":  ev.InputTokens,
+				"cached_tokens": ev.CachedTokens,
 				"output_tokens": ev.OutputTokens,
 				"cost_usd":      ev.CostUSD,
 			})

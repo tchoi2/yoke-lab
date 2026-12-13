@@ -464,6 +464,7 @@ type SyncedTUIOptions struct {
 	SockPath        string
 	WebURLs         []string
 	Inline          bool
+	HideSidebar     bool
 	SkipSetupWizard bool
 	In              io.Reader
 	Out             io.Writer
@@ -1155,5 +1156,6 @@ func RunAttachREPL(ctx context.Context, cli *api.Client, sessionID string) error
 // RunAttachREPLWithOptions attaches to an existing daemon-managed session with optional inline mode.
 func RunAttachREPLWithOptions(ctx context.Context, cli *api.Client, opts SyncedTUIOptions) error {
 	opts.SkipSetupWizard = true
+	opts.HideSidebar = true
 	return RunSyncedTUI(ctx, cli, opts)
 }
