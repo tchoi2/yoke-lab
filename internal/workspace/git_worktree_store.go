@@ -119,11 +119,52 @@ var (
 	repoWorktreeLocks = make(map[string]*sync.Mutex)
 )
 
-func repoWorktreeLock(repoPath string) *sync.Mutex {
+func canonicalRepoLockKey(repoPath string) string {
 	key := strings.TrimSpace(repoPath)
+	if key == "" {
+		return ""
+	}
 	if abs, err := filepath.Abs(key); err == nil {
 		key = filepath.Clean(abs)
 	}
+	// Resolve canonical --git-common-dir so a repo root, subdirectory, or linked
+	// worktree of the same repository always maps to the exact same mutex.
+	if out, err := exec.Command("git", "-C", key, "rev-parse", "--path-format=absolute", "--git-common-dir").Output(); err == nil {
+		if common := strings.TrimSpace(string(out)); common != "" {
+			if resolved, rerr := filepath.EvalSymlinks(common); rerr == nil {
+				return filepath.Clean(resolved)
+			}
+			return filepath.Clean(common)
+		}
+	} else if out, err := exec.Command("git", "-C", key, "rev-parse", "--git-common-dir").Output(); err == nil {
+		if common := strings.TrimSpace(string(out)); common != "" {
+			if !filepath.IsAbs(common) {
+				common = filepath.Join(key, common)
+			}
+			if absCommon, aerr := filepath.Abs(common); aerr == nil {
+				common = absCommon
+			}
+			if resolved, rerr := filepath.EvalSymlinks(common); rerr == nil {
+				return filepath.Clean(resolved)
+			}
+			return filepath.Clean(common)
+		}
+	} else if out, err := exec.Command("git", "-C", key, "rev-parse", "--show-toplevel").Output(); err == nil {
+		if top := strings.TrimSpace(string(out)); top != "" {
+			if resolved, rerr := filepath.EvalSymlinks(top); rerr == nil {
+				return filepath.Clean(resolved)
+			}
+			return filepath.Clean(top)
+		}
+	}
+	if resolved, err := filepath.EvalSymlinks(key); err == nil {
+		return filepath.Clean(resolved)
+	}
+	return key
+}
+
+func repoWorktreeLock(repoPath string) *sync.Mutex {
+	key := canonicalRepoLockKey(repoPath)
 	repoWorktreeMu.Lock()
 	defer repoWorktreeMu.Unlock()
 	m, ok := repoWorktreeLocks[key]
@@ -132,6 +173,19 @@ func repoWorktreeLock(repoPath string) *sync.Mutex {
 		repoWorktreeLocks[key] = m
 	}
 	return m
+}
+
+// WithRepoWorktreeLock serializes git worktree add/remove/prune operations on
+// the same source repository path across workspace stores and session managers
+// so concurrent git invocations never race on .git/worktrees/*/commondir scans.
+func WithRepoWorktreeLock(repoPath string, fn func() error) error {
+	if fn == nil {
+		return nil
+	}
+	mu := repoWorktreeLock(repoPath)
+	mu.Lock()
+	defer mu.Unlock()
+	return fn()
 }
 
 // NewGitWorktreeStore constructs a GitWorktreeStore.
@@ -1154,13 +1208,30 @@ func (s *GitWorktreeStore) ExportGit(ctx context.Context, req ExportGitReq) (Exp
 		if _, rerr := s.runGit(ctx, "", []string{"GIT_DIR=" + ws.privateGitDir}, nil, "check-ref-format", bundleRef); rerr != nil {
 			return res, fmt.Errorf("%w: invalid target_ref %q", ErrInvalidRequest, bundleRef)
 		}
+		if strings.ContainsRune(req.BundlePath, 0) {
+			return res, fmt.Errorf("%w: bundle_path contains NUL byte", ErrInvalidRequest)
+		}
 		absBundle, aerr := filepath.Abs(req.BundlePath)
 		if aerr != nil {
 			return res, fmt.Errorf("resolve bundle_path: %w", aerr)
 		}
-		if merr := os.MkdirAll(filepath.Dir(absBundle), 0o755); merr != nil {
+		if merr := os.MkdirAll(filepath.Dir(absBundle), 0o700); merr != nil {
 			return res, fmt.Errorf("create bundle parent dir: %w", merr)
 		}
+		bundleFile, oerr := os.OpenFile(absBundle, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if oerr != nil {
+			if errors.Is(oerr, os.ErrExist) {
+				return res, fmt.Errorf("%w: %s", ErrBundleExists, absBundle)
+			}
+			return res, fmt.Errorf("create bundle file %q: %w", absBundle, oerr)
+		}
+		committed := false
+		defer func() {
+			if !committed {
+				_ = bundleFile.Close()
+				_ = os.Remove(absBundle)
+			}
+		}()
 
 		// Serialize private-store ref/HEAD mutations per workspace so concurrent bundle
 		// exports never contaminate each other's HEAD or bundle refs.
@@ -1181,11 +1252,22 @@ func (s *GitWorktreeStore) ExportGit(ctx context.Context, req ExportGitReq) (Exp
 			return res, fmt.Errorf("point private HEAD to export ref: %w", serr)
 		}
 
-		// Bundle HEAD + export ref from Zone 1's private store (self-contained, directly
-		// cloneable, zero prerequisites into any potentially untrusted workspace object store).
-		if _, berr := s.runGit(ctx, "", []string{"GIT_DIR=" + ws.privateGitDir}, nil, "bundle", "create", absBundle, "HEAD", bundleRef); berr != nil {
+		// Bundle HEAD + export ref from Zone 1's private store into stdout and write
+		// directly into the O_EXCL-reserved file (atomic no-overwrite, zero TOCTOU).
+		bundleBytes, berr := s.runGit(ctx, "", []string{"GIT_DIR=" + ws.privateGitDir}, nil, "bundle", "create", "-q", "-", "HEAD", bundleRef)
+		if berr != nil {
 			return res, fmt.Errorf("git bundle create from private store: %w", berr)
 		}
+		if _, werr := bundleFile.Write(bundleBytes); werr != nil {
+			return res, fmt.Errorf("write bundle file %q: %w", absBundle, werr)
+		}
+		if serr := bundleFile.Sync(); serr != nil {
+			return res, fmt.Errorf("sync bundle file %q: %w", absBundle, serr)
+		}
+		if cerr := bundleFile.Close(); cerr != nil {
+			return res, fmt.Errorf("close bundle file %q: %w", absBundle, cerr)
+		}
+		committed = true
 		res.CommitOID = commitOID
 		res.TargetRef = bundleRef
 		res.BundlePath = absBundle

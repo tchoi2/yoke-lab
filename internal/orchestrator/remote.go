@@ -35,6 +35,9 @@ var (
 	// ErrGitRepoRequired is returned fail-closed when remote placement work_dir is not a git repository.
 	ErrGitRepoRequired = errors.New("remote placement requires a git repository")
 
+	// ErrInvalidRepoRef is returned fail-closed when a remote spawn request supplies an invalid repo_ref.
+	ErrInvalidRepoRef = errors.New("invalid repo_ref")
+
 	// ErrRemoteReapPending indicates a remote agent's previous sandbox awaits asynchronous
 	// teardown by ProcessPendingRemoteReapsOnce; pre-turn wake retries waiting on reap_pending
 	// do not burn the agent's MaxRescheduleAttempts budget.
@@ -276,6 +279,8 @@ func (o *Orchestrator) shutdownRemoteSandboxes() {
 				nextState = "reap_pending"
 			}
 			_ = o.cfg.Store.UpdateEnvironmentBindingFenced(fence, ls.envID, ls.sandboxID, ls.remoteRef, nextState, reason, now)
+			summary := fmt.Sprintf("shutdown_unsnapshotted (sandbox=%s): %s", ls.sandboxID, reason)
+			_ = o.cfg.Store.MarkEnvironmentWorkLost(fence, ls.envID, "shutdown_unsnapshotted", summary, now)
 		}
 		if o.cfg.EventSink != nil {
 			o.cfg.EventSink.EmitEvent(adapter.Event{
@@ -996,6 +1001,45 @@ func validateGitRepo(ctx context.Context, dir string) error {
 	out, err := cmd.CombinedOutput()
 	if err != nil || strings.TrimSpace(string(out)) != "true" {
 		return fmt.Errorf("work_dir %q is not a git repository (remote placement requires a git repo in v1): %w", dir, ErrGitRepoRequired)
+	}
+	return nil
+}
+
+func isHexCommitSHA(s string) bool {
+	if len(s) < 7 || len(s) > 40 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func validateRepoRef(ctx context.Context, rawRef string) error {
+	ref := strings.TrimSpace(rawRef)
+	if ref == "" {
+		return nil
+	}
+	if strings.HasPrefix(ref, "-") {
+		return fmt.Errorf("repo_ref %q must not start with '-': %w", ref, ErrInvalidRepoRef)
+	}
+	for i := 0; i < len(ref); i++ {
+		if ref[i] <= 0x20 || ref[i] == 0x7f {
+			return fmt.Errorf("repo_ref %q contains invalid whitespace or control character: %w", ref, ErrInvalidRepoRef)
+		}
+	}
+	if isHexCommitSHA(ref) {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cmd := exec.CommandContext(ctx, "git", "check-ref-format", "--allow-onelevel", ref)
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("repo_ref %q failed git check-ref-format: %w", ref, ErrInvalidRepoRef)
 	}
 	return nil
 }
@@ -1756,6 +1800,10 @@ func (o *Orchestrator) snapshotBeforeTerminate(ctx context.Context, agt store.Ag
 			Kind:        "blocked_notice",
 			DedupeKey:   fmt.Sprintf("terminate_snapshot_failed:%s:%s:%d", agentID, liveSbID, now.UnixNano()),
 			PayloadJSON: string(rawNotice),
+		}
+		if hasFence {
+			summary := fmt.Sprintf("terminate_snapshot_failed (sandbox=%s): %s", liveSbID, snapErr.Error())
+			_ = o.cfg.Store.MarkEnvironmentWorkLost(fence, env.ID, "terminate_snapshot_failed", summary, now)
 		}
 	}
 	if o.cfg.EventSink != nil {

@@ -3,14 +3,18 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
+	"github.com/tchoi2/tawl/internal/api"
 	"github.com/tchoi2/tawl/internal/config"
 	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/tawl/internal/workspace"
 )
 
 type stringSliceFlag []string
@@ -103,6 +107,13 @@ func writeAgentInspect(w io.Writer, d store.AgentDetail) {
 	if d.Agent.ActiveSessionID != "" {
 		fmt.Fprintf(w, "Session: %s\n", d.Agent.ActiveSessionID)
 	}
+	if d.Agent.Blocked {
+		fmt.Fprintf(w, "Blocked: %s", d.Agent.BlockedKind)
+		if d.Agent.BlockedAt != "" {
+			fmt.Fprintf(w, " (since %s)", d.Agent.BlockedAt)
+		}
+		fmt.Fprintln(w)
+	}
 	if d.Process != nil {
 		status := "active"
 		if d.Process.EndedAt != "" {
@@ -113,6 +124,53 @@ func writeAgentInspect(w io.Writer, d store.AgentDetail) {
 	}
 	if d.Mount != nil {
 		fmt.Fprintf(w, "Mount:   ws=%s env=%s isolation=%s mode=%s\n", d.Mount.WorkspaceID, d.Mount.EnvironmentID, d.Mount.IsolationLevel, d.Mount.AccessMode)
+	}
+	if d.Environment != nil {
+		env := d.Environment
+		stateLabel := env.State
+		switch env.State {
+		case "degraded":
+			stateLabel = "degraded [WARNING]"
+		case "reap_pending":
+			stateLabel = "reap_pending [WARNING: awaiting sandbox teardown]"
+		}
+		fmt.Fprintf(w, "Env:     %s kind=%s state=%s\n", env.ID, env.Kind, stateLabel)
+		isRemote := env.Kind == store.EnvKindRemoteSandbox || env.DriverName != "" || env.SandboxID != "" || env.RemoteRef != "" || env.LastSnapshotID != ""
+		if isRemote {
+			if env.DriverName != "" {
+				fmt.Fprintf(w, "  Driver:        %s\n", env.DriverName)
+			}
+			if env.SandboxID != "" {
+				fmt.Fprintf(w, "  Sandbox:       %s\n", env.SandboxID)
+			}
+			if env.RemoteRef != "" {
+				fmt.Fprintf(w, "  Remote ref:    %s\n", env.RemoteRef)
+			}
+			if env.WorkspaceID != "" {
+				fmt.Fprintf(w, "  Workspace:     %s\n", env.WorkspaceID)
+			}
+			lastSnap := env.LastSnapshotID
+			if lastSnap == "" {
+				lastSnap = "(none)"
+			}
+			fmt.Fprintf(w, "  Last snapshot: %s\n", lastSnap)
+			if env.EgressProfile != "" {
+				fmt.Fprintf(w, "  Egress:        %s\n", env.EgressProfile)
+			}
+			if env.RepoRef != "" {
+				fmt.Fprintf(w, "  Repo ref:      %s\n", env.RepoRef)
+			}
+		}
+		if env.LastError != "" {
+			fmt.Fprintf(w, "  Last error:    %s\n", env.LastError)
+		}
+	}
+	if d.WorkLost {
+		if d.WorkLostSummary != "" {
+			fmt.Fprintf(w, "WARNING: work_lost=true (%s)\n", d.WorkLostSummary)
+		} else {
+			fmt.Fprintln(w, "WARNING: work_lost=true (unsnapshotted remote work may have been lost)")
+		}
 	}
 	if len(d.Tags) > 0 {
 		names := make([]string, len(d.Tags))
@@ -143,6 +201,135 @@ func writeAgentInspect(w io.Writer, d store.AgentDetail) {
 			fmt.Fprintf(w, "  %s [%s] %s\n", t.ID, t.Status, t.CreatedAt)
 		}
 	}
+}
+
+func writeAgentSpawn(w io.Writer, resp api.SpawnManagedAgentResponse) {
+	if resp.Agent.Name != "" && resp.Agent.Name != resp.Agent.ID {
+		fmt.Fprintf(w, "Spawned agent %s (%s)\n", resp.Agent.ID, resp.Agent.Name)
+	} else {
+		fmt.Fprintf(w, "Spawned agent %s\n", resp.Agent.ID)
+	}
+	fmt.Fprintf(w, "State:     %s  Harness: %s", resp.Agent.State, resp.Agent.Harness)
+	if resp.SpecPin != "" {
+		fmt.Fprintf(w, "  Spec: %s", resp.SpecPin)
+	}
+	fmt.Fprintln(w)
+	iso := ""
+	if resp.Mount != nil {
+		iso = resp.Mount.IsolationLevel
+	}
+	driver := ""
+	egress := ""
+	repoRef := ""
+	wsID := ""
+	if resp.Environment != nil {
+		driver = resp.Environment.DriverName
+		egress = resp.Environment.EgressProfile
+		repoRef = resp.Environment.RepoRef
+		wsID = resp.Environment.WorkspaceID
+	}
+	if driver != "" || iso != "" {
+		fmt.Fprintf(w, "Placement:")
+		if driver != "" {
+			fmt.Fprintf(w, " driver=%s", driver)
+		}
+		if iso != "" {
+			fmt.Fprintf(w, " isolation=%s", iso)
+		}
+		if egress != "" {
+			fmt.Fprintf(w, " egress=%s", egress)
+		}
+		if repoRef != "" {
+			fmt.Fprintf(w, " repo_ref=%s", repoRef)
+		}
+		if wsID != "" {
+			fmt.Fprintf(w, " workspace=%s", wsID)
+		}
+		fmt.Fprintln(w)
+	}
+	if resp.FoundingTaskID != "" {
+		fmt.Fprintf(w, "Task:      %s\n", resp.FoundingTaskID)
+	}
+	for _, warn := range resp.CompiledPolicy.Warnings {
+		fmt.Fprintf(w, "Warning:   %s\n", warn)
+	}
+}
+
+func writeAgentDiff(w io.Writer, rep workspace.DiffReport) {
+	fmt.Fprintf(w, "Workspace: %s  Base: %s  Candidate: %s  Blocked: %v\n",
+		rep.WorkspaceID, rep.BaseSnapshotID, rep.CandidateSnapshotID, rep.Blocked)
+	if len(rep.Changes) == 0 {
+		fmt.Fprintln(w, "  (no changes)")
+	} else {
+		for _, ch := range rep.Changes {
+			switch ch.Action {
+			case "add":
+				fmt.Fprintf(w, "  A  %s\n", ch.Path)
+			case "modify":
+				fmt.Fprintf(w, "  M  %s\n", ch.Path)
+			case "delete":
+				fmt.Fprintf(w, "  D  %s\n", ch.Path)
+			case "rename":
+				fmt.Fprintf(w, "  R  %s -> %s\n", ch.OldPath, ch.Path)
+			default:
+				if ch.Target != "" {
+					fmt.Fprintf(w, "  %s  %s -> %s\n", ch.Action, ch.Path, ch.Target)
+				} else {
+					fmt.Fprintf(w, "  %s  %s\n", ch.Action, ch.Path)
+				}
+			}
+		}
+	}
+	if len(rep.Violations) > 0 {
+		fmt.Fprintf(w, "Violations (%d):\n", len(rep.Violations))
+		for _, v := range rep.Violations {
+			if v.Detail != "" {
+				fmt.Fprintf(w, "  [%s] %s %s (%s)\n", v.Policy, v.Action, v.Path, v.Detail)
+			} else {
+				fmt.Fprintf(w, "  [%s] %s %s\n", v.Policy, v.Action, v.Path)
+			}
+		}
+	}
+	if rep.Error != "" {
+		fmt.Fprintf(w, "Error: %s\n", rep.Error)
+	}
+}
+
+func writeAgentPromote(w io.Writer, res workspace.ExportResult) {
+	fmt.Fprintf(w, "Promoted workspace %s\n", res.WorkspaceID)
+	if res.TargetRef != "" {
+		fmt.Fprintf(w, "Target ref: %s\n", res.TargetRef)
+	}
+	if res.CommitOID != "" {
+		fmt.Fprintf(w, "Commit OID: %s\n", res.CommitOID)
+	}
+	if res.Format != "" {
+		fmt.Fprintf(w, "Format:     %s\n", res.Format)
+	}
+	fmt.Fprintf(w, "Changes:    %d file(s)\n", len(res.Diff.Changes))
+	if res.BundlePath != "" {
+		fmt.Fprintf(w, "Bundle:     %s\n", res.BundlePath)
+	}
+	if res.Patch != "" {
+		fmt.Fprintln(w, res.Patch)
+	}
+}
+
+func formatPromoteError(err error) error {
+	var apiErr *api.APIError
+	if !errors.As(err, &apiErr) || len(apiErr.Violations) == 0 {
+		return err
+	}
+	var b strings.Builder
+	b.WriteString(apiErr.Error())
+	b.WriteString("\nLayer 4 policy violations:")
+	for _, v := range apiErr.Violations {
+		fmt.Fprintf(&b, "\n  [%s] %s %s", v.Policy, v.Action, v.Path)
+		if v.Detail != "" {
+			fmt.Fprintf(&b, " (%s)", v.Detail)
+		}
+	}
+	return errors.New(b.String())
 }
 
 func cmdAgents(args []string) error {
@@ -189,6 +376,159 @@ func cmdAgents(args []string) error {
 	}
 
 	switch args[0] {
+	case "spawn":
+		fs := flag.NewFlagSet("agents spawn", flag.ContinueOnError)
+		specRef := fs.String("spec", "", "Agent spec reference (required; or pass as positional argument)")
+		id := fs.String("id", "", "Agent ID (UUID generated if empty)")
+		name := fs.String("name", "", "Display name")
+		kind := fs.String("kind", "", "Agent kind")
+		workDir := fs.String("work-dir", ".", "Workspace directory (default .)")
+		prompt := fs.String("prompt", "", "Initial founding task prompt")
+		harness := fs.String("harness", "", "Harness name (e.g. tawl-native)")
+		isolation := fs.String("isolation", "", "Isolation level (I1|I2|I3|I4)")
+		driver := fs.String("driver", "", "Remote sandbox driver name from [[sandbox.drivers]]")
+		egressProfile := fs.String("egress-profile", "", "Named egress profile for remote sandbox")
+		repoRef := fs.String("repo-ref", "", "Git ref to hydrate in remote workspace (default HEAD)")
+		parent := fs.String("parent", "", "Parent agent ID")
+		budget := fs.Float64("budget", 0, "USD budget cap for spawned agent")
+		accessMode := fs.String("access-mode", "", "Workspace access mode (rw|ro)")
+		var rwPaths, roPaths, deniedPaths stringSliceFlag
+		fs.Var(&rwPaths, "rw-path", "Workspace rw_paths entry (repeatable)")
+		fs.Var(&roPaths, "ro-path", "Workspace ro_paths entry (repeatable)")
+		fs.Var(&deniedPaths, "denied-path", "Workspace denied_paths entry (repeatable)")
+		strictSec := fs.Bool("strict-security", false, "Fail closed on security policy gaps")
+		allowAdv := fs.Bool("allow-advisory", false, "Allow advisory-only policy slots")
+		asJSON := fs.Bool("json", false, "Output JSON")
+		posSpec, err := parsePositionalAndFlags(fs, args[1:])
+		if err != nil {
+			return err
+		}
+		targetSpec := strings.TrimSpace(*specRef)
+		if targetSpec == "" {
+			targetSpec = strings.TrimSpace(posSpec)
+		}
+		if targetSpec == "" {
+			return fmt.Errorf("--spec is required (usage: tawl agents spawn --spec <ref> [--name ...] [--work-dir DIR] [--driver NAME] [--isolation I3] [--egress-profile NAME] [--repo-ref REF] [--prompt TEXT] [--json])")
+		}
+		wd := strings.TrimSpace(*workDir)
+		if wd == "" {
+			wd = "."
+		}
+		if absWD, aerr := filepath.Abs(wd); aerr == nil {
+			wd = absWD
+		}
+		resp, err := cli.SpawnManagedAgent(ctx, api.CreateAgentRequest{
+			Managed:        true,
+			SpecRef:        targetSpec,
+			WorkDir:        wd,
+			BudgetUSD:      *budget,
+			Prompt:         *prompt,
+			IsolationLevel: *isolation,
+			AccessMode:     *accessMode,
+			RWPaths:        rwPaths,
+			ROPaths:        roPaths,
+			DeniedPaths:    deniedPaths,
+			StrictSecurity: *strictSec,
+			AllowAdvisory:  *allowAdv,
+			Driver:         *driver,
+			EgressProfile:  *egressProfile,
+			RepoRef:        *repoRef,
+			RegisterExternalAgentReq: store.RegisterExternalAgentReq{
+				ID:       *id,
+				Name:     *name,
+				Kind:     *kind,
+				Harness:  *harness,
+				ParentID: *parent,
+			},
+		})
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			b, _ := json.MarshalIndent(resp, "", "  ")
+			fmt.Println(string(b))
+			return nil
+		}
+		writeAgentSpawn(os.Stdout, resp)
+		return nil
+
+	case "diff":
+		fs := flag.NewFlagSet("agents diff", flag.ContinueOnError)
+		asJSON := fs.Bool("json", false, "Output JSON")
+		agentID, err := parsePositionalAndFlags(fs, args[1:])
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(agentID) == "" {
+			return fmt.Errorf("usage: tawl agents diff <agent-id> [--json]")
+		}
+		rep, err := cli.DiffAgentWorkspace(ctx, agentID)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			b, _ := json.MarshalIndent(rep, "", "  ")
+			fmt.Println(string(b))
+			return nil
+		}
+		writeAgentDiff(os.Stdout, rep)
+		return nil
+
+	case "promote":
+		fs := flag.NewFlagSet("agents promote", flag.ContinueOnError)
+		ref := fs.String("ref", "", "Target git ref/branch name (default tawl/<agent-id>)")
+		targetRef := fs.String("target-ref", "", "Alias for --ref")
+		branch := fs.String("branch", "", "Alias for --ref")
+		message := fs.String("message", "", "Commit message")
+		shortMsg := fs.String("m", "", "Commit message (short flag)")
+		format := fs.String("format", "", "Export format: branch|patch|bundle (default branch)")
+		bundlePath := fs.String("bundle-path", "", "Output bundle path when --format bundle")
+		authorName := fs.String("author-name", "", "Optional git commit author name")
+		authorEmail := fs.String("author-email", "", "Optional git commit author email")
+		asJSON := fs.Bool("json", false, "Output JSON")
+		agentID, err := parsePositionalAndFlags(fs, args[1:])
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(agentID) == "" {
+			return fmt.Errorf("usage: tawl agents promote <agent-id> [--ref BRANCH] [--message MSG] [--format branch|patch|bundle] [--json]")
+		}
+		finalRef := strings.TrimSpace(*targetRef)
+		if finalRef == "" {
+			finalRef = strings.TrimSpace(*ref)
+		}
+		if finalRef == "" {
+			finalRef = strings.TrimSpace(*branch)
+		}
+		finalMsg := strings.TrimSpace(*message)
+		if finalMsg == "" {
+			finalMsg = strings.TrimSpace(*shortMsg)
+		}
+		finalBundle := strings.TrimSpace(*bundlePath)
+		if finalBundle != "" && (strings.ContainsRune(finalBundle, filepath.Separator) || strings.ContainsRune(finalBundle, '/')) {
+			if absBP, aerr := filepath.Abs(finalBundle); aerr == nil {
+				finalBundle = absBP
+			}
+		}
+		res, err := cli.PromoteAgentWorkspace(ctx, agentID, api.PromoteAgentRequest{
+			TargetRef:     finalRef,
+			Format:        workspace.ExportFormat(strings.TrimSpace(*format)),
+			BundlePath:    finalBundle,
+			CommitMessage: finalMsg,
+			AuthorName:    *authorName,
+			AuthorEmail:   *authorEmail,
+		})
+		if err != nil {
+			return formatPromoteError(err)
+		}
+		if *asJSON {
+			b, _ := json.MarshalIndent(res, "", "  ")
+			fmt.Println(string(b))
+			return nil
+		}
+		writeAgentPromote(os.Stdout, res)
+		return nil
+
 	case "register":
 		fs := flag.NewFlagSet("agents register", flag.ContinueOnError)
 		id := fs.String("id", "", "Agent ID (UUID generated if empty)")
@@ -465,6 +805,6 @@ func cmdAgents(args []string) error {
 		}
 
 	default:
-		return fmt.Errorf("unknown agents subcommand %q (expected ls|tree|inspect|register|update|retire|tag|link)", args[0])
+		return fmt.Errorf("unknown agents subcommand %q (expected ls|spawn|diff|promote|tree|inspect|register|update|retire|tag|link)", args[0])
 	}
 }

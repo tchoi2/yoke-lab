@@ -49,6 +49,9 @@ var (
 	// ErrInvalidRequest is returned when a WorkspaceStore request is malformed.
 	ErrInvalidRequest = errors.New("invalid workspace request")
 
+	// ErrBundleExists is returned when ExportFormatBundle refuses to overwrite an existing file (O_EXCL).
+	ErrBundleExists = errors.New("bundle path already exists")
+
 	// ErrPolicyUnbound is returned by Materialize when no PathPolicy is bound to the
 	// workspace (fail-closed default; tests may opt out via AllowEmptyPolicyForTesting).
 	ErrPolicyUnbound = errors.New("workspace policy must be bound at materialize")

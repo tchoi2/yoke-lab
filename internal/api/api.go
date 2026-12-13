@@ -32,6 +32,7 @@ import (
 	"github.com/tchoi2/tawl/internal/store"
 	"github.com/tchoi2/tawl/internal/templates"
 	"github.com/tchoi2/tawl/internal/topology"
+	"github.com/tchoi2/tawl/internal/workspace"
 )
 
 type Server struct {
@@ -134,6 +135,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/agents/{id}/interrupt", s.handleAgentInterrupt)
 	mux.HandleFunc("POST /v1/agents/{id}/terminate", s.handleAgentTerminate)
 	mux.HandleFunc("POST /v1/agents/{id}/retire", s.handleRetireAgent)
+	mux.HandleFunc("GET /v1/agents/{id}/diff", s.handleDiffAgentWorkspace)
+	mux.HandleFunc("POST /v1/agents/{id}/promote", s.handlePromoteAgentWorkspace)
 	mux.HandleFunc("GET /v1/agents/{id}/tree", s.handleGetAgentTree)
 	mux.HandleFunc("POST /v1/agents/{id}/tags", s.handleAddAgentTag)
 	mux.HandleFunc("DELETE /v1/agents/{id}/tags/{tag...}", s.handleRemoveAgentTag)
@@ -205,7 +208,47 @@ func writeErr(w http.ResponseWriter, code int, err error) {
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.mgr.Status())
+	st := s.mgr.Status()
+	if s.orch != nil {
+		drivers := s.orch.DriverStatuses()
+		if len(drivers) > 0 {
+			st.SandboxDrivers = make([]sessionmanager.SandboxDriverStatus, 0, len(drivers))
+			for _, d := range drivers {
+				st.SandboxDrivers = append(st.SandboxDrivers, sessionmanager.SandboxDriverStatus{
+					Name:         d.Name,
+					State:        d.State,
+					MinIsolation: d.MinIsolation,
+					MaxIsolation: d.MaxIsolation,
+					Error:        d.Error,
+					Capabilities: d.Capabilities,
+				})
+			}
+		}
+	}
+	if ds := s.mgr.DaemonStore(); ds != nil {
+		if rows, err := ds.ListRemoteAgentsForReconcile(); err == nil {
+			for _, row := range rows {
+				if row.Environment.State != "reap_pending" {
+					continue
+				}
+				st.ReapPendingEnvironments = append(st.ReapPendingEnvironments, sessionmanager.ReapPendingEnvironment{
+					AgentID:    row.Agent.ID,
+					AgentState: string(row.Agent.State),
+					EnvID:      row.Environment.ID,
+					DriverName: row.Environment.DriverName,
+					SandboxID:  row.Environment.SandboxID,
+					RemoteRef:  row.Environment.RemoteRef,
+					LastError:  row.Environment.LastError,
+					UpdatedAt:  row.Environment.UpdatedAt,
+				})
+			}
+		}
+		if notices, err := ds.ListWorkLostNotices("", 50); err == nil && len(notices) > 0 {
+			st.WorkLostCount = len(notices)
+			st.WorkLostNotices = notices
+		}
+	}
+	writeJSON(w, http.StatusOK, st)
 }
 
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
@@ -633,7 +676,8 @@ func writeOrchestratorErr(w http.ResponseWriter, err error) {
 		writeErr(w, http.StatusForbidden, err)
 	case errors.Is(err, store.ErrMaxDepthExceeded),
 		errors.Is(err, store.ErrFanoutExceeded),
-		errors.Is(err, store.ErrBudgetExceeded):
+		errors.Is(err, store.ErrBudgetExceeded),
+		errors.Is(err, orchestrator.ErrUnenforcedDeniedPaths):
 		writeErr(w, http.StatusUnprocessableEntity, err)
 	case errors.Is(err, store.ErrSpawnRateLimited):
 		writeErr(w, http.StatusTooManyRequests, err)
@@ -648,16 +692,26 @@ func writeOrchestratorErr(w http.ResponseWriter, err error) {
 		errors.Is(err, store.ErrConflict),
 		errors.Is(err, store.ErrAmbiguousRef),
 		errors.Is(err, spec.ErrAmbiguousHash),
-		errors.Is(err, adapter.ErrNotAwake):
+		errors.Is(err, adapter.ErrNotAwake),
+		errors.Is(err, orchestrator.ErrRemoteReapPending),
+		errors.Is(err, workspace.ErrSnapshotNotFound),
+		errors.Is(err, workspace.ErrWorkspaceNotFound),
+		errors.Is(err, workspace.ErrPromotionRejected),
+		errors.Is(err, workspace.ErrBundleExists):
 		writeErr(w, http.StatusConflict, err)
 	case errors.Is(err, store.ErrApprovalExpired):
 		writeErr(w, http.StatusGone, err)
+	case errors.Is(err, orchestrator.ErrGitRepoRequired),
+		errors.Is(err, orchestrator.ErrInvalidRepoRef),
+		errors.Is(err, orchestrator.ErrRemoteDriverNotFound):
+		writeErr(w, http.StatusBadRequest, err)
 	case errors.Is(err, spec.ErrDirtySpecRemote),
 		errors.Is(err, spec.ErrOverrideRequiresIdle),
 		errors.Is(err, spec.ErrOverrideWeakensPolicy),
 		errors.Is(err, spec.ErrSecurityPolicyGap),
 		errors.Is(err, spec.ErrInsufficientIsolation),
 		errors.Is(err, spec.ErrHarnessNotAllowed),
+		errors.Is(err, spec.ErrUnsupportedRemoteHarness),
 		errors.Is(err, spec.ErrInvalidSpec),
 		errors.Is(err, spec.ErrExtendsUnsupported):
 		writeSpecErr(w, err)
@@ -687,7 +741,50 @@ type CreateAgentRequest struct {
 	DeniedPaths    []string `json:"denied_paths,omitempty"`
 	StrictSecurity bool     `json:"strict_security,omitempty"`
 	AllowAdvisory  bool     `json:"allow_advisory,omitempty"`
+	Driver         string   `json:"driver,omitempty"`
+	EgressProfile  string   `json:"egress_profile,omitempty"`
+	RepoRef        string   `json:"repo_ref,omitempty"`
 	store.RegisterExternalAgentReq
+}
+
+type PromoteAgentRequest struct {
+	TargetRef     string                 `json:"target_ref,omitempty"`
+	Branch        string                 `json:"branch,omitempty"`
+	Format        workspace.ExportFormat `json:"format,omitempty"`
+	BundlePath    string                 `json:"bundle_path,omitempty"`
+	CommitMessage string                 `json:"commit_message,omitempty"`
+	AuthorName    string                 `json:"author_name,omitempty"`
+	AuthorEmail   string                 `json:"author_email,omitempty"`
+}
+
+type PromoteErrorResponse struct {
+	Error      string                `json:"error"`
+	Code       string                `json:"code,omitempty"`
+	Blocked    bool                  `json:"blocked"`
+	Violations []workspace.Violation `json:"violations,omitempty"`
+	Diff       *workspace.DiffReport `json:"diff,omitempty"`
+}
+
+// APIError is returned by Client when the server responds with HTTP >= 400.
+// Its Error() returns the server error string verbatim while preserving structured
+// fields (such as Layer 4 promote violations) for callers using errors.As.
+type APIError struct {
+	StatusCode int                   `json:"-"`
+	Message    string                `json:"error"`
+	Code       string                `json:"code,omitempty"`
+	Blocked    bool                  `json:"blocked,omitempty"`
+	Violations []workspace.Violation `json:"violations,omitempty"`
+	Diff       *workspace.DiffReport `json:"diff,omitempty"`
+}
+
+func (e *APIError) Error() string {
+	if e != nil && e.Message != "" {
+		return e.Message
+	}
+	if e != nil && e.StatusCode > 0 {
+		return fmt.Sprintf("HTTP %d", e.StatusCode)
+	}
+	return "api error"
 }
 
 type SpawnManagedAgentResponse struct {
@@ -770,6 +867,9 @@ func (s *Server) handleRegisterAgent(w http.ResponseWriter, r *http.Request) {
 			DeniedPaths:    req.DeniedPaths,
 			StrictSecurity: req.StrictSecurity,
 			AllowAdvisory:  req.AllowAdvisory,
+			DriverName:     req.Driver,
+			EgressProfile:  req.EgressProfile,
+			RepoRef:        req.RepoRef,
 		})
 		if err != nil {
 			writeOrchestratorErr(w, err)
@@ -1076,6 +1176,198 @@ func (s *Server) handleRetireAgent(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, agt)
 }
 
+func (s *Server) handleDiffAgentWorkspace(w http.ResponseWriter, r *http.Request) {
+	if s.orch == nil {
+		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("orchestrator is not configured"))
+		return
+	}
+	rep, err := s.orch.DiffAgentWorkspace(r.Context(), r.PathValue("id"))
+	if err != nil {
+		if errors.Is(err, workspace.ErrSnapshotNotFound) || errors.Is(err, workspace.ErrWorkspaceNotFound) {
+			writeErr(w, http.StatusNotFound, err)
+			return
+		}
+		writeOrchestratorErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, rep)
+}
+
+func sanitizeBundleAgentComponent(s string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(s) {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	out := strings.TrimLeft(b.String(), ".")
+	if out == "" {
+		return "agent"
+	}
+	return out
+}
+
+func pathWithinDir(candidate, dir string) bool {
+	rel, err := filepath.Rel(filepath.Clean(dir), filepath.Clean(candidate))
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+// resolveConfinedBundlePath confines promote format=bundle output strictly inside
+// <dataDir>/exports:
+//   - empty requested path -> auto-generated unique file under <exportsDir>
+//   - bare filename (no separators, no '..', no leading '.') -> <exportsDir>/<name>
+//   - absolute path -> cleaned and symlink-checked parent must stay strictly inside <exportsDir>
+func resolveConfinedBundlePath(dataDir, agentID, requested string) (string, error) {
+	if strings.TrimSpace(dataDir) == "" {
+		return "", fmt.Errorf("bundle export directory is not configured")
+	}
+	exportsDir := filepath.Join(strings.TrimSpace(dataDir), "exports")
+	if err := os.MkdirAll(exportsDir, 0o700); err != nil {
+		return "", fmt.Errorf("prepare exports dir: %w", err)
+	}
+	absExports, err := filepath.Abs(exportsDir)
+	if err != nil {
+		return "", fmt.Errorf("resolve exports dir: %w", err)
+	}
+	canonExports := filepath.Clean(absExports)
+	if resolved, rerr := filepath.EvalSymlinks(canonExports); rerr == nil {
+		canonExports = filepath.Clean(resolved)
+	}
+
+	raw := strings.TrimSpace(requested)
+	if strings.ContainsRune(raw, 0) {
+		return "", fmt.Errorf("bundle_path must not contain NUL bytes")
+	}
+
+	var dest string
+	if raw == "" {
+		safeAgent := sanitizeBundleAgentComponent(agentID)
+		suffix := strings.ReplaceAll(uuid.NewString(), "-", "")[:8]
+		dest = filepath.Join(canonExports, fmt.Sprintf("%s-%s.bundle", safeAgent, suffix))
+	} else if !filepath.IsAbs(raw) {
+		if strings.ContainsAny(raw, "/\\") {
+			return "", fmt.Errorf("relative bundle_path %q must be a bare filename inside %s", raw, canonExports)
+		}
+		if raw == "." || raw == ".." || strings.HasPrefix(raw, ".") {
+			return "", fmt.Errorf("bundle_path %q must not be '.'/'..' or start with '.'", raw)
+		}
+		dest = filepath.Join(canonExports, raw)
+	} else {
+		// Reject any explicit '..' traversal segment before cleaning.
+		for _, seg := range strings.FieldsFunc(raw, func(r rune) bool { return r == '/' || r == '\\' }) {
+			if seg == ".." {
+				return "", fmt.Errorf("bundle_path %q must not contain '..' traversal", raw)
+			}
+		}
+		cleaned := filepath.Clean(raw)
+		if cleaned == canonExports || cleaned == filepath.Clean(absExports) {
+			return "", fmt.Errorf("bundle_path %q must name a file inside %s", raw, canonExports)
+		}
+		base := filepath.Base(cleaned)
+		if base == "" || base == "." || base == ".." || strings.HasPrefix(base, ".") {
+			return "", fmt.Errorf("invalid bundle filename %q", base)
+		}
+
+		// Verify the deepest existing parent resolves strictly inside canonExports,
+		// and rebuild dest under canonExports so symlinked parents cannot escape.
+		parent := filepath.Dir(cleaned)
+		relTail := []string{base}
+		cur := parent
+		var resolvedAncestor string
+		for {
+			if resolved, rerr := filepath.EvalSymlinks(cur); rerr == nil {
+				resolvedAncestor = filepath.Clean(resolved)
+				break
+			}
+			nextParent := filepath.Dir(cur)
+			if nextParent == cur {
+				return "", fmt.Errorf("bundle_path %q resolves outside %s", raw, canonExports)
+			}
+			relTail = append([]string{filepath.Base(cur)}, relTail...)
+			cur = nextParent
+		}
+		if !pathWithinDir(resolvedAncestor, canonExports) {
+			return "", fmt.Errorf("bundle_path %q must reside within %s", raw, canonExports)
+		}
+		parts := append([]string{resolvedAncestor}, relTail...)
+		dest = filepath.Clean(filepath.Join(parts...))
+		if !pathWithinDir(dest, canonExports) || dest == canonExports {
+			return "", fmt.Errorf("bundle_path %q must reside within %s", raw, canonExports)
+		}
+	}
+
+	// Refuse symlink or directory at target path; regular existing files are left
+	// for ExportGit's O_EXCL open to reject with ErrBundleExists (409 Conflict).
+	if info, lerr := os.Lstat(dest); lerr == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("bundle_path %q must not be a symlink", raw)
+		}
+		if info.IsDir() {
+			return "", fmt.Errorf("bundle_path %q is a directory", raw)
+		}
+	} else if !os.IsNotExist(lerr) {
+		return "", fmt.Errorf("inspect bundle_path %q: %w", dest, lerr)
+	}
+	return dest, nil
+}
+
+func (s *Server) handlePromoteAgentWorkspace(w http.ResponseWriter, r *http.Request) {
+	if s.orch == nil {
+		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("orchestrator is not configured"))
+		return
+	}
+	var req PromoteAgentRequest
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+	}
+	agentID := r.PathValue("id")
+	targetRef := strings.TrimSpace(req.TargetRef)
+	if targetRef == "" {
+		targetRef = strings.TrimSpace(req.Branch)
+	}
+	bundlePath := ""
+	if req.Format == workspace.ExportFormatBundle {
+		confined, berr := resolveConfinedBundlePath(s.mgr.DataDir(), agentID, req.BundlePath)
+		if berr != nil {
+			writeErr(w, http.StatusBadRequest, berr)
+			return
+		}
+		bundlePath = confined
+	}
+	res, err := s.orch.PromoteAgentWorkspace(r.Context(), agentID, orchestrator.PromoteWorkspaceReq{
+		TargetRef:     targetRef,
+		Format:        req.Format,
+		BundlePath:    bundlePath,
+		CommitMessage: req.CommitMessage,
+		AuthorName:    req.AuthorName,
+		AuthorEmail:   req.AuthorEmail,
+	})
+	if err != nil {
+		if errors.Is(err, workspace.ErrPromotionRejected) {
+			diffCopy := res.Diff
+			writeJSON(w, http.StatusConflict, PromoteErrorResponse{
+				Error:      err.Error(),
+				Code:       "promotion_rejected",
+				Blocked:    true,
+				Violations: res.Diff.Violations,
+				Diff:       &diffCopy,
+			})
+			return
+		}
+		writeOrchestratorErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
 func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	includeRetired := q.Get("include_retired") == "1" || q.Get("include_retired") == "true" || q.Get("all") == "1"
@@ -1159,6 +1451,7 @@ func writeSpecErr(w http.ResponseWriter, err error) {
 		errors.Is(err, spec.ErrSecurityPolicyGap),
 		errors.Is(err, spec.ErrInsufficientIsolation),
 		errors.Is(err, spec.ErrHarnessNotAllowed),
+		errors.Is(err, spec.ErrUnsupportedRemoteHarness),
 		errors.Is(err, spec.ErrInvalidSpec),
 		errors.Is(err, spec.ErrExtendsUnsupported):
 		writeErr(w, http.StatusBadRequest, err)
@@ -1340,12 +1633,9 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, r
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
-		var errObj map[string]string
-		_ = json.NewDecoder(resp.Body).Decode(&errObj)
-		if msg := errObj["error"]; msg != "" {
-			return fmt.Errorf("%s", msg)
-		}
-		return fmt.Errorf("HTTP %d", resp.StatusCode)
+		apiErr := &APIError{StatusCode: resp.StatusCode}
+		_ = json.NewDecoder(resp.Body).Decode(apiErr)
+		return apiErr
 	}
 	if respOut != nil {
 		return json.NewDecoder(resp.Body).Decode(respOut)
@@ -1662,6 +1952,18 @@ func (c *Client) SpawnManagedAgent(ctx context.Context, req CreateAgentRequest) 
 	req.Managed = true
 	var out SpawnManagedAgentResponse
 	err := c.doJSON(ctx, http.MethodPost, "/v1/agents", req, &out)
+	return out, err
+}
+
+func (c *Client) DiffAgentWorkspace(ctx context.Context, agentID string) (workspace.DiffReport, error) {
+	var out workspace.DiffReport
+	err := c.doJSON(ctx, http.MethodGet, "/v1/agents/"+url.PathEscape(agentID)+"/diff", nil, &out)
+	return out, err
+}
+
+func (c *Client) PromoteAgentWorkspace(ctx context.Context, agentID string, req PromoteAgentRequest) (workspace.ExportResult, error) {
+	var out workspace.ExportResult
+	err := c.doJSON(ctx, http.MethodPost, "/v1/agents/"+url.PathEscape(agentID)+"/promote", req, &out)
 	return out, err
 }
 

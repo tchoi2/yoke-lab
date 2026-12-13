@@ -354,6 +354,10 @@ func migrateOrchestratorSchema(db *sql.DB) error {
 		`ALTER TABLE environments ADD COLUMN repo_ref TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE environments ADD COLUMN last_snapshot_id TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE environments ADD COLUMN last_error TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE environments ADD COLUMN work_lost INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE environments ADD COLUMN work_lost_kind TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE environments ADD COLUMN work_lost_summary TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE environments ADD COLUMN work_lost_at TEXT NOT NULL DEFAULT ''`,
 	}
 	for _, stmt := range postAlterStmts {
 		if _, err := db.Exec(stmt); err != nil {
@@ -367,6 +371,9 @@ func migrateOrchestratorSchema(db *sql.DB) error {
 	}
 	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_environments_kind_remote ON environments(kind, remote_ref)`); err != nil {
 		return fmt.Errorf("create environments kind/remote index: %w", err)
+	}
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_environments_work_lost ON environments(work_lost) WHERE work_lost <> 0`); err != nil {
+		return fmt.Errorf("create environments work_lost index: %w", err)
 	}
 	return nil
 }
@@ -2832,14 +2839,18 @@ func (d *DaemonStore) UpdateSessionNativeRef(fence LeaderFence, sessionID, nativ
 
 const environmentSelectCols = `
 	id, workspace_id, kind, root_path, driver_name, sandbox_id, remote_ref,
-	egress_profile, repo_ref, last_snapshot_id, state, last_error, created_at, updated_at`
+	egress_profile, repo_ref, last_snapshot_id, state, last_error,
+	work_lost, work_lost_kind, work_lost_summary, work_lost_at, created_at, updated_at`
 
 func scanEnvironment(scanner interface{ Scan(...any) error }) (Environment, error) {
 	var e Environment
+	var workLostInt int
 	err := scanner.Scan(
 		&e.ID, &e.WorkspaceID, &e.Kind, &e.RootPath, &e.DriverName, &e.SandboxID, &e.RemoteRef,
-		&e.EgressProfile, &e.RepoRef, &e.LastSnapshotID, &e.State, &e.LastError, &e.CreatedAt, &e.UpdatedAt,
+		&e.EgressProfile, &e.RepoRef, &e.LastSnapshotID, &e.State, &e.LastError,
+		&workLostInt, &e.WorkLostKind, &e.WorkLostSummary, &e.WorkLostAt, &e.CreatedAt, &e.UpdatedAt,
 	)
+	e.WorkLost = workLostInt != 0
 	return e, err
 }
 
@@ -2856,7 +2867,8 @@ func (d *DaemonStore) getEnvironmentByID(envID string) (Environment, error) {
 func (d *DaemonStore) GetAgentEnvironment(agentID string) (Environment, error) {
 	row := d.db.QueryRow(`
 		SELECT e.id, e.workspace_id, e.kind, e.root_path, e.driver_name, e.sandbox_id, e.remote_ref,
-		       e.egress_profile, e.repo_ref, e.last_snapshot_id, e.state, e.last_error, e.created_at, e.updated_at
+		       e.egress_profile, e.repo_ref, e.last_snapshot_id, e.state, e.last_error,
+		       e.work_lost, e.work_lost_kind, e.work_lost_summary, e.work_lost_at, e.created_at, e.updated_at
 		FROM workspace_mounts wm
 		JOIN environments e ON e.id = wm.environment_id
 		WHERE wm.agent_id = ? AND wm.active = 1
@@ -3008,6 +3020,10 @@ func (d *DaemonStore) UpdateEnvironmentLastSnapshot(fence LeaderFence, envID, sn
 		UPDATE environments
 		SET last_snapshot_id = ?,
 		    last_error = '',
+		    work_lost = 0,
+		    work_lost_kind = '',
+		    work_lost_summary = '',
+		    work_lost_at = '',
 		    state = CASE WHEN state = 'degraded' THEN 'running' ELSE state END,
 		    updated_at = ?
 		WHERE id = ? AND state <> 'retired'`,
@@ -3039,7 +3055,8 @@ func (d *DaemonStore) ListRemoteAgentsForReconcile() ([]RemoteAgentEnvironment, 
 		       a.pending_rollover_mode, a.pending_rollover_harness, a.pending_rollover_reason,
 		       a.created_at, a.updated_at, a.retired_at,
 		       e.id, e.workspace_id, e.kind, e.root_path, e.driver_name, e.sandbox_id, e.remote_ref,
-		       e.egress_profile, e.repo_ref, e.last_snapshot_id, e.state, e.last_error, e.created_at, e.updated_at
+		       e.egress_profile, e.repo_ref, e.last_snapshot_id, e.state, e.last_error,
+		       e.work_lost, e.work_lost_kind, e.work_lost_summary, e.work_lost_at, e.created_at, e.updated_at
 		FROM agents a
 		JOIN workspace_mounts wm ON wm.agent_id = a.id AND wm.active = 1
 		JOIN environments e ON e.id = wm.environment_id
@@ -3062,6 +3079,7 @@ func (d *DaemonStore) ListRemoteAgentsForReconcile() ([]RemoteAgentEnvironment, 
 		var a Agent
 		var stateStr string
 		var blocked int
+		var workLostInt int
 		var e Environment
 		if err := rows.Scan(
 			&a.ID, &a.Name, &a.Kind, &a.SpecRef, &a.SpecPin, &a.Charter, &a.FoundingTaskID, &a.ActiveSessionID,
@@ -3070,10 +3088,12 @@ func (d *DaemonStore) ListRemoteAgentsForReconcile() ([]RemoteAgentEnvironment, 
 			&a.PendingRolloverMode, &a.PendingRolloverHarness, &a.PendingRolloverReason,
 			&a.CreatedAt, &a.UpdatedAt, &a.RetiredAt,
 			&e.ID, &e.WorkspaceID, &e.Kind, &e.RootPath, &e.DriverName, &e.SandboxID, &e.RemoteRef,
-			&e.EgressProfile, &e.RepoRef, &e.LastSnapshotID, &e.State, &e.LastError, &e.CreatedAt, &e.UpdatedAt,
+			&e.EgressProfile, &e.RepoRef, &e.LastSnapshotID, &e.State, &e.LastError,
+			&workLostInt, &e.WorkLostKind, &e.WorkLostSummary, &e.WorkLostAt, &e.CreatedAt, &e.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
+		e.WorkLost = workLostInt != 0
 		if a.Origin == "" {
 			a.Origin = AgentOriginManaged
 		}
@@ -3171,4 +3191,93 @@ func (d *DaemonStore) MarkRemoteEnvironmentReapPending(fence LeaderFence, agentI
 		return err
 	}
 	return tx.Commit()
+}
+
+// MarkEnvironmentWorkLost atomically records an unsnapshotted remote work-loss event
+// directly on the indexed environments row under the active leader fence.
+// Cleared automatically by UpdateEnvironmentLastSnapshot on the next verified snapshot.
+func (d *DaemonStore) MarkEnvironmentWorkLost(fence LeaderFence, envID, kind, summary string, now time.Time) error {
+	id := strings.TrimSpace(envID)
+	if id == "" {
+		return fmt.Errorf("mark environment work_lost: empty env_id")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStr := formatLeaseTime(now)
+	k := strings.TrimSpace(kind)
+	if k == "" {
+		k = "work_lost"
+	}
+	s := strings.TrimSpace(summary)
+
+	tx, err := d.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := assertLeaderFenceTx(tx, fence, nowStr); err != nil {
+		return err
+	}
+	res, err := tx.Exec(`
+		UPDATE environments
+		SET work_lost = 1,
+		    work_lost_kind = ?,
+		    work_lost_summary = ?,
+		    work_lost_at = ?,
+		    updated_at = ?
+		WHERE id = ?`,
+		k, s, nowStr, nowStr, id,
+	)
+	if err != nil {
+		return err
+	}
+	if n, rerr := res.RowsAffected(); rerr == nil && n == 0 {
+		return fmt.Errorf("environment %q: %w", id, ErrNotFound)
+	}
+	return tx.Commit()
+}
+
+// ListWorkLostNotices returns environments flagged with work_lost=1 using the
+// partial index idx_environments_work_lost (newest first).
+// When agentID is non-empty, only notices for that agent are returned.
+func (d *DaemonStore) ListWorkLostNotices(agentID string, limit int) ([]WorkLostNotice, error) {
+	aid := strings.TrimSpace(agentID)
+	query := `
+		SELECT COALESCE(wm.agent_id, ''), e.work_lost_kind, e.workspace_id, e.sandbox_id, e.work_lost_summary, e.work_lost_at
+		FROM environments e
+		LEFT JOIN workspace_mounts wm ON wm.environment_id = e.id AND wm.active = 1
+		WHERE e.work_lost <> 0`
+	var args []any
+	if aid != "" {
+		query += ` AND wm.agent_id = ?`
+		args = append(args, aid)
+	}
+	query += ` ORDER BY e.work_lost_at DESC, e.id ASC`
+	if limit > 0 {
+		query += ` LIMIT ?`
+		args = append(args, limit)
+	}
+	rows, err := d.db.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []WorkLostNotice
+	for rows.Next() {
+		var n WorkLostNotice
+		if err := rows.Scan(&n.AgentID, &n.Kind, &n.WorkspaceID, &n.SandboxID, &n.Error, &n.CreatedAt); err != nil {
+			return nil, err
+		}
+		if n.Kind == "" {
+			n.Kind = "work_lost"
+		}
+		out = append(out, n)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }

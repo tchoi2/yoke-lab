@@ -101,6 +101,8 @@ type Store interface {
 	ListRemoteAgentsForReconcile() ([]RemoteAgentEnvironment, error)
 	ReconcileRemoteAgentOnStartup(fence LeaderFence, agentID, envID string, now time.Time) error
 	MarkRemoteEnvironmentReapPending(fence LeaderFence, agentID, envID, lastErr string, now time.Time) error
+	MarkEnvironmentWorkLost(fence LeaderFence, envID, kind, summary string, now time.Time) error
+	ListWorkLostNotices(agentID string, limit int) ([]WorkLostNotice, error)
 }
 
 var _ Store = (*DaemonStore)(nil)

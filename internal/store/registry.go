@@ -745,6 +745,10 @@ func (d *DaemonStore) GetAgentDetail(id string) (AgentDetail, error) {
 		if m.EnvironmentID != "" {
 			if env, eerr := d.getEnvironmentByID(m.EnvironmentID); eerr == nil {
 				detail.Environment = &env
+				if env.WorkLost {
+					detail.WorkLost = true
+					detail.WorkLostSummary = env.WorkLostSummary
+				}
 			} else if !errors.Is(eerr, ErrNotFound) {
 				return AgentDetail{}, fmt.Errorf("query environment %q for agent %q: %w", m.EnvironmentID, id, eerr)
 			}

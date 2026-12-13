@@ -252,20 +252,24 @@ const (
 )
 
 type Environment struct {
-	ID             string `json:"id"`
-	WorkspaceID    string `json:"workspace_id"`
-	Kind           string `json:"kind"`
-	RootPath       string `json:"root_path,omitempty"`
-	DriverName     string `json:"driver_name,omitempty"`
-	SandboxID      string `json:"sandbox_id,omitempty"`
-	RemoteRef      string `json:"remote_ref,omitempty"`
-	EgressProfile  string `json:"egress_profile,omitempty"`
-	RepoRef        string `json:"repo_ref,omitempty"`
-	LastSnapshotID string `json:"last_snapshot_id,omitempty"`
-	State          string `json:"state"`
-	LastError      string `json:"last_error,omitempty"`
-	CreatedAt      string `json:"created_at"`
-	UpdatedAt      string `json:"updated_at"`
+	ID              string `json:"id"`
+	WorkspaceID     string `json:"workspace_id"`
+	Kind            string `json:"kind"`
+	RootPath        string `json:"root_path,omitempty"`
+	DriverName      string `json:"driver_name,omitempty"`
+	SandboxID       string `json:"sandbox_id,omitempty"`
+	RemoteRef       string `json:"remote_ref,omitempty"`
+	EgressProfile   string `json:"egress_profile,omitempty"`
+	RepoRef         string `json:"repo_ref,omitempty"`
+	LastSnapshotID  string `json:"last_snapshot_id,omitempty"`
+	State           string `json:"state"`
+	LastError       string `json:"last_error,omitempty"`
+	WorkLost        bool   `json:"work_lost,omitempty"`
+	WorkLostKind    string `json:"work_lost_kind,omitempty"`
+	WorkLostSummary string `json:"work_lost_summary,omitempty"`
+	WorkLostAt      string `json:"work_lost_at,omitempty"`
+	CreatedAt       string `json:"created_at"`
+	UpdatedAt       string `json:"updated_at"`
 }
 
 // RemoteAgentEnvironment pairs a non-retired remote-placed Agent with its active Environment.
@@ -303,16 +307,28 @@ type ExternalLink struct {
 	CreatedAt  string `json:"created_at"`
 }
 
+// WorkLostNotice records an unsnapshotted remote work-loss event persisted in outbox/environment metadata.
+type WorkLostNotice struct {
+	AgentID     string `json:"agent_id"`
+	Kind        string `json:"kind"`
+	WorkspaceID string `json:"workspace_id,omitempty"`
+	SandboxID   string `json:"sandbox_id,omitempty"`
+	Error       string `json:"error,omitempty"`
+	CreatedAt   string `json:"created_at,omitempty"`
+}
+
 type AgentDetail struct {
-	Agent         Agent            `json:"agent"`
-	Session       *SessionIndexRow `json:"session,omitempty"`
-	Process       *Process         `json:"process,omitempty"`
-	Tags          []Tag            `json:"tags"`
-	ExternalLinks []ExternalLink   `json:"external_links"`
-	Edges         []AgentEdge      `json:"edges"`
-	Mount         *WorkspaceMount  `json:"mount,omitempty"`
-	Environment   *Environment     `json:"environment,omitempty"`
-	Tasks         []Task           `json:"tasks"`
+	Agent           Agent            `json:"agent"`
+	Session         *SessionIndexRow `json:"session,omitempty"`
+	Process         *Process         `json:"process,omitempty"`
+	Tags            []Tag            `json:"tags"`
+	ExternalLinks   []ExternalLink   `json:"external_links"`
+	Edges           []AgentEdge      `json:"edges"`
+	Mount           *WorkspaceMount  `json:"mount,omitempty"`
+	Environment     *Environment     `json:"environment,omitempty"`
+	WorkLost        bool             `json:"work_lost,omitempty"`
+	WorkLostSummary string           `json:"work_lost_summary,omitempty"`
+	Tasks           []Task           `json:"tasks"`
 }
 
 type AgentTreeNode struct {

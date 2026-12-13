@@ -137,6 +137,66 @@ func writeStatusText(w io.Writer, st sessionmanager.ManagerStatus) {
 	if len(st.WebURLs) > 0 {
 		fmt.Fprintf(w, "Web URLs:        %s\n", strings.Join(st.WebURLs, ", "))
 	}
+	if len(st.SandboxDrivers) > 0 {
+		fmt.Fprintln(w, "Sandbox drivers:")
+		for _, d := range st.SandboxDrivers {
+			iso := d.MinIsolation
+			if d.MaxIsolation != "" && d.MaxIsolation != d.MinIsolation {
+				iso = fmt.Sprintf("%s..%s", d.MinIsolation, d.MaxIsolation)
+			}
+			line := fmt.Sprintf("  %-16s state=%-11s", d.Name, d.State)
+			if iso != "" {
+				line += fmt.Sprintf(" isolation=%s", iso)
+			}
+			if d.Error != "" {
+				line += fmt.Sprintf(" error=%s", d.Error)
+			}
+			fmt.Fprintln(w, line)
+		}
+	}
+	if len(st.ReapPendingEnvironments) > 0 {
+		fmt.Fprintf(w, "Reap-pending environments (%d):\n", len(st.ReapPendingEnvironments))
+		for _, rp := range st.ReapPendingEnvironments {
+			line := fmt.Sprintf("  agent=%s", rp.AgentID)
+			if rp.AgentState != "" {
+				line += fmt.Sprintf(" (%s)", rp.AgentState)
+			}
+			line += fmt.Sprintf(" env=%s", rp.EnvID)
+			if rp.DriverName != "" {
+				line += fmt.Sprintf(" driver=%s", rp.DriverName)
+			}
+			if rp.SandboxID != "" {
+				line += fmt.Sprintf(" sandbox=%s", rp.SandboxID)
+			}
+			if rp.RemoteRef != "" && rp.RemoteRef != rp.SandboxID {
+				line += fmt.Sprintf(" ref=%s", rp.RemoteRef)
+			}
+			if rp.LastError != "" {
+				line += fmt.Sprintf(" error=%s", rp.LastError)
+			}
+			fmt.Fprintln(w, line)
+		}
+	}
+	if st.WorkLostCount > 0 || len(st.WorkLostNotices) > 0 {
+		cnt := st.WorkLostCount
+		if cnt == 0 {
+			cnt = len(st.WorkLostNotices)
+		}
+		fmt.Fprintf(w, "Work-lost notices (%d):\n", cnt)
+		for _, n := range st.WorkLostNotices {
+			line := fmt.Sprintf("  agent=%s kind=%s", n.AgentID, n.Kind)
+			if n.SandboxID != "" {
+				line += fmt.Sprintf(" sandbox=%s", n.SandboxID)
+			}
+			if n.Error != "" {
+				line += fmt.Sprintf(" error=%s", n.Error)
+			}
+			if n.CreatedAt != "" {
+				line += fmt.Sprintf(" at=%s", n.CreatedAt)
+			}
+			fmt.Fprintln(w, line)
+		}
+	}
 }
 
 func writeResolvedRefText(w io.Writer, res store.ResolvedRef) {

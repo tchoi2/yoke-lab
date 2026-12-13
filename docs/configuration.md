@@ -82,6 +82,71 @@ Then export `GEMINI_API_KEY` with the gateway's key. For the dev server, set `TA
 
 These are set per session, not globally: `--depth` (subagent nesting, default 3), `--agents` (concurrent agents, 4), `--leaf` (concurrent OS tool calls, 8), `--max-rounds` (1024), `--timeout` (provider seconds, 600), `--max-output` (65536).
 
+## Remote sandbox drivers (`[sandbox]`)
+
+tawl can run Mode A (`tawl-native`) managed agents inside remote `I3`/`I4` sandboxes by speaking the `tawl.sandbox.driver/v1` protocol to any configured out-of-process driver binary.
+
+At daemon startup (`tawl serve`), tawl validates `[sandbox]` and statically checks that each configured driver `bin` exists and is executable without opening network connections. Drivers start in state `"unconnected"` in `GET /v1/status` (`tawl status`) and connect lazily on the first remote spawn.
+
+### `[sandbox]` settings
+
+| Config key | Default | Meaning |
+|---|---|---|
+| `default_driver` | unset | Default `[[sandbox.drivers]]` name used when spawning an `I3`/`I4` agent without `--driver` |
+| `idle_timeout` | `15m` | Duration before an idle remote agent snapshots and sleeps (`0`, `off`, or `disabled` disables idle sleep) |
+
+### `[[sandbox.drivers]]` settings
+
+| Config key | Default | Meaning |
+|---|---|---|
+| `name` | required | Unique driver identifier referenced by `default_driver` and `--driver` |
+| `bin` | required | Path or `PATH` name of the `tawl.sandbox.driver/v1` executable |
+| `args` | `[]` | Command-line arguments passed to the driver subprocess |
+| `dir` | unset | Working directory for the driver subprocess |
+| `env` | `{}` | Explicit `KEY = "value"` environment variables passed strictly to the driver subprocess (never into sandboxes); takes precedence over `env_from` |
+| `env_from` | `[]` | Allowlist of host environment variable names (or entries in `~/.config/tawl/env`) forwarded strictly to the driver subprocess (control-plane authority variables such as `TAWL_AUTH_TOKEN` and `TAWL_SOCKET` are always stripped) |
+| `min_isolation` | `"I3"` | Minimum isolation level required from the driver (`"I3"` or `"I4"`) |
+| `require_attestation_source` | `""` | Optional attestation source requirement (`""`, `"driver_probe"`, or `"control_plane"`) |
+| `allow_delegated_egress_credentials` | `false` | Opt in to drivers that require delegated egress credentials |
+| `allow_unenforced_denied_paths` | `false` | Opt in to spawning agents with non-empty `denied_paths` on drivers that advertise `path_policy = "none"` (see below) |
+| `egress_profile` | unset | Default named egress profile passed on sandbox creation when neither the spawn request nor the agent spec specifies one |
+| `keepalive_interval` | driver default | Interval for driver keepalive pings (Go duration string, e.g. `"30s"`) |
+| `keepalive_timeout` | driver default | Timeout for each keepalive ping (Go duration string, e.g. `"10s"`) |
+| `max_missed_keepalives` | driver default | Consecutive missed keepalives before marking the driver lost (`>= 0`) |
+| `poll_interval` | driver default | Background sandbox status poll interval (Go duration string, e.g. `"15s"`) |
+| `status_timeout` | driver default | Timeout for each sandbox status poll (Go duration string, e.g. `"10s"`) |
+| `reject_secret_env` | `false` | Fail closed if a sandbox exec environment contains secret-like variable names |
+
+### Example: Remote sandbox driver
+
+```toml
+[sandbox]
+default_driver = "remote-gvisor"
+idle_timeout = "15m"
+
+[[sandbox.drivers]]
+name = "remote-gvisor"
+bin = "/usr/local/bin/my-sandbox-driver"
+args = ["--profile", "standard"]
+min_isolation = "I3"
+egress_profile = "restricted"
+env_from = ["SANDBOX_API_TOKEN"]
+allow_unenforced_denied_paths = false
+keepalive_interval = "30s"
+keepalive_timeout = "10s"
+max_missed_keepalives = 3
+poll_interval = "15s"
+status_timeout = "10s"
+```
+
+### Remote Mode A constraints and security boundaries (v1)
+
+- **Git repository required:** Remote placement requires `work_dir` to be a git repository in v1. Spawning a remote agent against a non-git directory fails closed.
+- **Turn-boundary snapshots and non-git state:** After every completed turn, tawl captures a verified Zone 1 snapshot of the workspace. State outside the git workspace -- including installed OS, Python, or Node packages, background processes, and files under `/tmp` or outside the workspace root -- does NOT survive idle sleep, sandbox TTL expiry, crash recovery, or daemon restart. Only git history/branches and workspace files are preserved across rehydration.
+- **Prompt and persona trust split (Zone 1 vs Zone 2):** In v1 remote Mode A, tawl intentionally drops repository skills and repository `.tawl/SYSTEM.md` persona by design so untrusted repository code cannot alter host-trusted agent instructions. Project `AGENTS.md` may be read from the remote workspace, while `MEMORY.md` and user-global instructions stay strictly host-side in Zone 1 and are never read from the sandbox.
+- **Unenforced `denied_paths` opt-in (`allow_unenforced_denied_paths`):** When a driver advertises `path_policy = "none"`, remote `bash` commands bypass `denied_paths` and `ro_paths` inside the sandbox. Spawn and wake therefore fail closed whenever the compiled agent policy has non-empty `denied_paths`, unless `allow_unenforced_denied_paths = true` is explicitly set on that `[[sandbox.drivers]]` entry. Even with the opt-in enabled, Zone 1's Layer 4 pre-promote diff gate remains authoritative and rejects unauthorized writes on `tawl agents promote` (`POST /v1/agents/{id}/promote`).
+- **Diff and promote workflow:** Inspect remote changes read-only with `tawl agents diff <agent-id>` (`GET /v1/agents/{id}/diff`) and promote the latest verified Zone 1 snapshot into a host git branch with `tawl agents promote <agent-id> --ref <branch>` (`POST /v1/agents/{id}/promote`).
+
 ## Dev server (`just`)
 
 `just up` runs an isolated server from source with all of its state in `./.dev/`. These variables tune it:

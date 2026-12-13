@@ -113,6 +113,9 @@ func (o *Orchestrator) SpawnManagedAgent(ctx context.Context, req SpawnRequest) 
 		if err := validateGitRepo(ctx, req.WorkDir); err != nil {
 			return SpawnResult{}, err
 		}
+		if err := validateRepoRef(ctx, req.RepoRef); err != nil {
+			return SpawnResult{}, err
+		}
 		egressProfile = firstNonEmpty(
 			strings.TrimSpace(req.EgressProfile),
 			strings.TrimSpace(resolved.Spec.Execution.Egress),

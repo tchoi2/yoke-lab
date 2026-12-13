@@ -26,6 +26,8 @@ import (
 	"github.com/tchoi2/tawl/internal/templates"
 	"github.com/tchoi2/tawl/internal/tools"
 	"github.com/tchoi2/tawl/internal/tracker"
+	"github.com/tchoi2/tawl/internal/workspace"
+	"github.com/tchoi2/tawl/pkg/sandboxdriver"
 )
 
 const MaxNoticeBytes = 2048
@@ -82,19 +84,47 @@ type SessionConfigPatch struct {
 	MaxLeafTools       *int    `json:"max_leaf_tools,omitempty"`
 }
 
+// SandboxDriverStatus summarizes one configured remote sandbox driver's lazy
+// connection state and advertised capabilities for GET /v1/status.
+type SandboxDriverStatus struct {
+	Name         string                      `json:"name"`
+	State        string                      `json:"state"` // "unconnected" | "ok" | "error"
+	MinIsolation string                      `json:"min_isolation,omitempty"`
+	MaxIsolation string                      `json:"max_isolation,omitempty"`
+	Error        string                      `json:"error,omitempty"`
+	Capabilities *sandboxdriver.Capabilities `json:"capabilities,omitempty"`
+}
+
+// ReapPendingEnvironment summarizes a remote sandbox environment currently
+// awaiting asynchronous teardown retries (including retired agents).
+type ReapPendingEnvironment struct {
+	AgentID    string `json:"agent_id"`
+	AgentState string `json:"agent_state,omitempty"`
+	EnvID      string `json:"env_id"`
+	DriverName string `json:"driver_name,omitempty"`
+	SandboxID  string `json:"sandbox_id,omitempty"`
+	RemoteRef  string `json:"remote_ref,omitempty"`
+	LastError  string `json:"last_error,omitempty"`
+	UpdatedAt  string `json:"updated_at,omitempty"`
+}
+
 type ManagerStatus struct {
-	ListenAddr     string   `json:"listen_addr,omitempty"`
-	WebURLs        []string `json:"web_urls,omitempty"`
-	ArchiveAfter   string   `json:"archive_after,omitempty"`
-	ModelInFlight  int      `json:"model_in_flight"`
-	ModelLimit     int      `json:"model_limit"`
-	APIShareUsed   int      `json:"api_share_used"`
-	APIModelShare  int      `json:"api_model_share"`
-	ToolInFlight   int      `json:"tool_in_flight"`
-	ToolLimit      int      `json:"tool_limit"`
-	TodaySpendUSD  float64  `json:"today_spend_usd"`
-	DailyBudgetUSD float64  `json:"daily_budget_usd"`
-	ActiveSessions int      `json:"active_sessions"`
+	ListenAddr              string                   `json:"listen_addr,omitempty"`
+	WebURLs                 []string                 `json:"web_urls,omitempty"`
+	ArchiveAfter            string                   `json:"archive_after,omitempty"`
+	ModelInFlight           int                      `json:"model_in_flight"`
+	ModelLimit              int                      `json:"model_limit"`
+	APIShareUsed            int                      `json:"api_share_used"`
+	APIModelShare           int                      `json:"api_model_share"`
+	ToolInFlight            int                      `json:"tool_in_flight"`
+	ToolLimit               int                      `json:"tool_limit"`
+	TodaySpendUSD           float64                  `json:"today_spend_usd"`
+	DailyBudgetUSD          float64                  `json:"daily_budget_usd"`
+	ActiveSessions          int                      `json:"active_sessions"`
+	SandboxDrivers          []SandboxDriverStatus    `json:"sandbox_drivers,omitempty"`
+	ReapPendingEnvironments []ReapPendingEnvironment `json:"reap_pending_environments,omitempty"`
+	WorkLostCount           int                      `json:"work_lost_count,omitempty"`
+	WorkLostNotices         []store.WorkLostNotice   `json:"work_lost_notices,omitempty"`
 }
 
 type FullSessionDetails struct {
@@ -1149,9 +1179,15 @@ func (m *Manager) createGitWorktree(repoDir, sessionID string) (string, string, 
 		return "", "", err
 	}
 	branch := "tawl/" + sessionID
-	addCmd := exec.Command("git", "-C", repoRoot, "worktree", "add", "-b", branch, wtDir, "HEAD")
-	if out, err := addCmd.CombinedOutput(); err != nil {
-		return "", "", fmt.Errorf("git worktree add: %s: %w", string(out), err)
+	var addOut []byte
+	err = workspace.WithRepoWorktreeLock(repoRoot, func() error {
+		addCmd := exec.Command("git", "-C", repoRoot, "worktree", "add", "-b", branch, wtDir, "HEAD")
+		var cerr error
+		addOut, cerr = addCmd.CombinedOutput()
+		return cerr
+	})
+	if err != nil {
+		return "", "", fmt.Errorf("git worktree add: %s: %w", string(addOut), err)
 	}
 	return wtDir, branch, nil
 }
@@ -1703,8 +1739,14 @@ func pruneCleanWorktree(wtPath string) {
 	if err != nil {
 		return
 	}
-	gitCommon := filepath.Dir(strings.TrimSpace(string(cOut)))
-	_ = exec.Command("git", "-C", gitCommon, "worktree", "remove", wtPath).Run()
+	gitCommonDir := strings.TrimSpace(string(cOut))
+	if !filepath.IsAbs(gitCommonDir) {
+		gitCommonDir = filepath.Join(wtPath, gitCommonDir)
+	}
+	repoRoot := filepath.Clean(filepath.Dir(gitCommonDir))
+	_ = workspace.WithRepoWorktreeLock(repoRoot, func() error {
+		return exec.Command("git", "-C", repoRoot, "worktree", "remove", wtPath).Run()
+	})
 }
 
 func (m *Manager) ListSessions(includeArchived bool) ([]store.SessionIndexRow, error) {
@@ -1799,6 +1841,8 @@ func (m *Manager) PendingSubmissions(sessionID string) []store.Submission {
 }
 
 func (m *Manager) DaemonStore() store.Store { return m.daemon }
+
+func (m *Manager) DataDir() string { return m.cfg.DataDir }
 
 // RecordUntrustedTrajectoryEvent appends an untrusted Zone 3 C9 event to the target
 // session's trajectory_events log for visibility ONLY. It unconditionally stamps

@@ -117,6 +117,8 @@ func run(args []string) error {
 			return cmdSessions(args[1:])
 		case "agents", "agent":
 			return cmdAgents(args[1:])
+		case "status":
+			return cmdStatus(args[1:])
 		case "approvals", "approval":
 			return cmdApprovals(args[1:])
 		case "specs", "spec":
@@ -188,6 +190,34 @@ func cmdSetup(args []string) error {
 		return nil
 	}
 	return tui.RunSetupWizard(ctx, cli, os.Stdin, os.Stdout)
+}
+
+func cmdStatus(args []string) error {
+	fs := flag.NewFlagSet("status", flag.ContinueOnError)
+	asJSON := fs.Bool("json", false, "Output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cfg, err := config.Load("")
+	if err != nil {
+		return err
+	}
+	ctx := context.Background()
+	cli, err := newClient(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	st, err := cli.Status(ctx)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		b, _ := json.MarshalIndent(st, "", "  ")
+		fmt.Println(string(b))
+		return nil
+	}
+	writeStatusText(os.Stdout, st)
+	return nil
 }
 
 func cmdModels() error {
