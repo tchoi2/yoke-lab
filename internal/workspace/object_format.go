@@ -437,6 +437,40 @@ func verifyBundleObjectFormat(bundleBytes []byte, expectedFormat string) error {
 	return nil
 }
 
+// verifyBundleHasNoPrerequisites inspects a git bundle header (strictly up to the first
+// blank line terminating the header) and rejects any bundle declaring a `-<oid>`
+// prerequisite line. Non-thin bundles stored as standalone rehydration artifacts MUST be
+// self-contained so Rehydrate into a fresh empty sandbox never fails on missing commits.
+func verifyBundleHasNoPrerequisites(bundleBytes []byte) error {
+	if len(bundleBytes) == 0 {
+		return fmt.Errorf("empty git bundle")
+	}
+	firstNL := bytes.IndexByte(bundleBytes, '\n')
+	if firstNL < 0 {
+		return fmt.Errorf("malformed git bundle header")
+	}
+	rest := bundleBytes[firstNL+1:]
+	for len(rest) > 0 {
+		nl := bytes.IndexByte(rest, '\n')
+		var line string
+		if nl < 0 {
+			line = strings.TrimRight(string(rest), "\r")
+			rest = nil
+		} else {
+			line = strings.TrimRight(string(rest[:nl]), "\r")
+			rest = rest[nl+1:]
+		}
+		if line == "" {
+			// Blank line terminates the bundle header; binary packfile follows.
+			return nil
+		}
+		if strings.HasPrefix(line, "-") {
+			return fmt.Errorf("non-thin git bundle declares prerequisite %q and is not self-contained", line)
+		}
+	}
+	return fmt.Errorf("malformed git bundle header: missing blank terminator line")
+}
+
 // checkRemoteGitSupportsFormat checks whether git inside the remote sandbox supports objectFormat.
 // Only a successfully parsed git version below 2.29 returns ErrGitVersionUnsupported;
 // non-zero exit codes (e.g. 126/127/137 during container cold start) and exec failures

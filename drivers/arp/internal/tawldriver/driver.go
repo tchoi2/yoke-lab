@@ -188,9 +188,15 @@ type ARPDriver struct {
 	sandboxes map[string]*trackedSandbox
 	destroyed map[string]bool
 	closeOnce sync.Once
+
+	// Unexported test-only mutant seam for R7 ownership-label verification test.
+	testMutantSkipReattachLabels bool
 }
 
-var _ sandboxdriver.Handler = (*ARPDriver)(nil)
+var (
+	_ sandboxdriver.Handler         = (*ARPDriver)(nil)
+	_ sandboxdriver.ManifestHandler = (*ARPDriver)(nil)
+)
 
 // NewARPDriver validates cfg and builds a ready-to-serve ARPDriver.
 func NewARPDriver(cfg Config) (*ARPDriver, error) {
@@ -199,6 +205,11 @@ func NewARPDriver(cfg Config) (*ARPDriver, error) {
 		normWD, err := ValidateWorkDir(rawWD)
 		if err != nil {
 			return nil, fmt.Errorf("invalid default work_dir: %w", err)
+		}
+		// Q3: fail loudly at config load if work_dir cannot be losslessly persisted in
+		// the K8s 63-char tawl-workdir label required for safe cross-restart reattach.
+		if _, ok := encodeWorkDirLabel(normWD); !ok {
+			return nil, fmt.Errorf("invalid default work_dir %q: path length (%d bytes) exceeds 45-byte K8s label encoding limit for cross-restart reattach", normWD, len(normWD))
 		}
 		cfg.WorkDir = normWD
 	} else {
@@ -324,6 +335,7 @@ func (d *ARPDriver) Handshake(_ context.Context, req sandboxdriver.HandshakeReq)
 			Exec:          true,
 			Upload:        true,
 			Download:      true,
+			Manifest:      true,
 			PTY:           true,
 			SuspendResume: false,
 			PushState:     false,
@@ -388,6 +400,13 @@ func (d *ARPDriver) CreateSandbox(ctx context.Context, req sandboxdriver.CreateS
 	//    ContainerSandboxCreate / VMSandboxCreate wire types directly.
 	timeoutSec := d.cfg.TimeoutSeconds
 	sandboxName := fmt.Sprintf("tawl-%s", randomHex(sandboxNameHexBytes))
+	// Q3: fail loudly before provisioning if workDir cannot be encoded into the K8s
+	// 63-char tawl-workdir label (prevents silently bricking cross-restart reattach).
+	encWD, ok := encodeWorkDirLabel(workDir)
+	if !ok {
+		return sandboxdriver.CreateSandboxResp{}, fmt.Errorf("%w: work_dir %q (%d bytes) exceeds 45-byte K8s label encoding limit for cross-restart reattach",
+			sandboxdriver.ErrInvalidParams, workDir, len(workDir))
+	}
 	labels := map[string]string{
 		"team":            sanitizeK8sLabelValue(d.cfg.Team),
 		"customer":        sanitizeK8sLabelValue(d.cfg.Customer),
@@ -395,6 +414,7 @@ func (d *ARPDriver) CreateSandbox(ctx context.Context, req sandboxdriver.CreateS
 		"tawl-driver":     "true",
 		"tawl-driver-run": sanitizeK8sLabelValue(d.cfg.RunID),
 		"tawl-sandbox-id": sanitizeK8sLabelValue(sbID),
+		"tawl-workdir":    encWD,
 	}
 	var envPtr *map[string]string
 	if len(cleanEnv) > 0 {
@@ -634,6 +654,9 @@ func wireAttestation(a *scalesandbox.Attestation) *sandboxdriver.Attestation {
 func (d *ARPDriver) SandboxStatus(ctx context.Context, req sandboxdriver.StatusSandboxReq) (sandboxdriver.StatusSandboxResp, error) {
 	sb, err := d.lookupSandbox(req.SandboxID)
 	if err != nil {
+		if errors.Is(err, sandboxdriver.ErrNotFound) && strings.TrimSpace(req.RemoteRef) != "" {
+			return d.reattachSandboxStatus(ctx, strings.TrimSpace(req.SandboxID), strings.TrimSpace(req.RemoteRef))
+		}
 		return sandboxdriver.StatusSandboxResp{}, err
 	}
 
@@ -671,6 +694,145 @@ func (d *ARPDriver) SandboxStatus(ctx context.Context, req sandboxdriver.StatusS
 	}
 	if attErr == nil {
 		out.Attestation = wireAttestation(nextAtt)
+	}
+	return out, nil
+}
+
+// encodeWorkDirLabel encodes a validated absolute workDir into a lossless, K8s-safe label value
+// (`w` + raw URL-safe base64 + `0`, guaranteeing alphanumeric start & end and <= 63 chars).
+func encodeWorkDirLabel(workDir string) (string, bool) {
+	if strings.TrimSpace(workDir) == "" {
+		return "", false
+	}
+	enc := "w" + base64.RawURLEncoding.EncodeToString([]byte(workDir)) + "0"
+	if len(enc) > maxK8sLabelValueLen {
+		return "", false
+	}
+	return enc, true
+}
+
+// decodeWorkDirLabel decodes and validates a persisted tawl-workdir label value.
+func decodeWorkDirLabel(val string) (string, error) {
+	v := strings.TrimSpace(val)
+	if len(v) < 3 || v[0] != 'w' || v[len(v)-1] != '0' {
+		return "", errors.New("missing or malformed tawl-workdir label")
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(v[1 : len(v)-1])
+	if err != nil {
+		return "", fmt.Errorf("decode tawl-workdir label: %w", err)
+	}
+	return ValidateWorkDir(string(raw))
+}
+
+// reattachSandboxStatus queries the ARP control plane by persisted RemoteRef when a freshly
+// started driver subprocess has no in-memory tracking entry for sbID (e.g. after a hard daemon
+// crash or leader failover). It verifies ownership labels (tawl-driver=true and tawl-sandbox-id),
+// restores the original persisted workDir from tawl-workdir, checks control-plane attestation,
+// and connects DataPlane strictly when StateRunning (never registering a nil DataPlane).
+func (d *ARPDriver) reattachSandboxStatus(ctx context.Context, sbID, remoteRef string) (sandboxdriver.StatusSandboxResp, error) {
+	d.mu.Lock()
+	wasDestroyed := d.destroyed[sbID]
+	d.mu.Unlock()
+	if wasDestroyed {
+		return sandboxdriver.StatusSandboxResp{}, fmt.Errorf("%w: sandbox %q", sandboxdriver.ErrNotFound, sbID)
+	}
+
+	resp, err := d.client.GetSandbox(ctx, remoteRef)
+	if err != nil {
+		if scalesandbox.IsNotFound(err) {
+			return sandboxdriver.StatusSandboxResp{}, fmt.Errorf("%w: sandbox %q (ref %q)", sandboxdriver.ErrNotFound, sbID, remoteRef)
+		}
+		return sandboxdriver.StatusSandboxResp{
+			SandboxID:  sbID,
+			State:      sandboxdriver.StateUnknown,
+			Detail:     err.Error(),
+			ObservedAt: d.now().UTC(),
+		}, nil
+	}
+
+	now := d.now().UTC()
+	// R7: verify ownership labels before trusting, attaching, snapshotting, or destroying!
+	if !d.testMutantSkipReattachLabels {
+		wantDriver := resp.Labels["tawl-driver"]
+		wantSB := sanitizeK8sLabelValue(sbID)
+		gotSB := resp.Labels["tawl-sandbox-id"]
+		if wantDriver != "true" || gotSB != wantSB {
+			return sandboxdriver.StatusSandboxResp{
+				SandboxID:  sbID,
+				State:      sandboxdriver.StateUnknown,
+				Detail:     fmt.Sprintf("reattach refused: ownership label mismatch (tawl-driver=%q tawl-sandbox-id=%q want=%q)", wantDriver, gotSB, wantSB),
+				ObservedAt: now,
+			}, nil
+		}
+	}
+
+	// R7: restore original workDir from persisted label; refuse to reattach if missing/invalid!
+	workDir, wdErr := decodeWorkDirLabel(resp.Labels["tawl-workdir"])
+	if wdErr != nil {
+		return sandboxdriver.StatusSandboxResp{
+			SandboxID:  sbID,
+			State:      sandboxdriver.StateUnknown,
+			Detail:     fmt.Sprintf("reattach refused: %v", wdErr),
+			ObservedAt: now,
+		}, nil
+	}
+
+	state := mapARPStatus(resp.Status)
+	targetType := scalesandbox.SandboxTypeContainer
+	minTier := scalesandbox.TierI3
+	if resp.SandboxType != nil && *resp.SandboxType == scalesandbox.SandboxTypeVM {
+		targetType = scalesandbox.SandboxTypeVM
+		minTier = scalesandbox.TierI4
+	} else if d.mode == "vm" {
+		targetType = scalesandbox.SandboxTypeVM
+		minTier = scalesandbox.TierI4
+	}
+
+	sdkAtt, attErr := scalesandbox.AttestFromControlPlane(resp, targetType, minTier, now)
+	if state == sandboxdriver.StateRunning && attErr != nil {
+		return sandboxdriver.StatusSandboxResp{
+			SandboxID:  sbID,
+			State:      sandboxdriver.StateUnknown,
+			Detail:     attErr.Error(),
+			ObservedAt: now,
+		}, nil
+	}
+
+	// R7: ONLY register when StateRunning with a valid non-nil DataPlane client (never register dp=nil).
+	if state == sandboxdriver.StateRunning {
+		dp, dpErr := d.client.DataPlane(resp)
+		if dpErr != nil || dp == nil {
+			return sandboxdriver.StatusSandboxResp{
+				SandboxID:  sbID,
+				State:      sandboxdriver.StateUnknown,
+				Detail:     fmt.Sprintf("reattach data plane: %v", dpErr),
+				ObservedAt: now,
+			}, nil
+		}
+		sb := &trackedSandbox{
+			id:          sbID,
+			remoteRef:   remoteRef,
+			workDir:     workDir,
+			sandboxType: targetType,
+			attestation: sdkAtt,
+			dp:          dp,
+			ptys:        make(map[string]*trackedPTY),
+		}
+		d.mu.Lock()
+		if _, exists := d.sandboxes[sbID]; !exists && !d.destroyed[sbID] {
+			d.sandboxes[sbID] = sb
+		}
+		d.mu.Unlock()
+	}
+
+	out := sandboxdriver.StatusSandboxResp{
+		SandboxID:  sbID,
+		State:      state,
+		Detail:     derefString(resp.StatusMessage),
+		ObservedAt: now,
+	}
+	if attErr == nil {
+		out.Attestation = wireAttestation(sdkAtt)
 	}
 	return out, nil
 }
@@ -1035,6 +1197,19 @@ func (d *ARPDriver) FSDownload(ctx context.Context, req sandboxdriver.FSDownload
 		return d.downloadGitBundle(ctx, sb, req, maxBytes)
 	}
 	return d.downloadEntries(ctx, sb, req, maxBytes)
+}
+
+// FSManifest walks the sandbox workspace TOCTOU-free without following symlinks and
+// returns entry metadata and SHA-256 digests with zero file payload bytes.
+func (d *ARPDriver) FSManifest(ctx context.Context, req sandboxdriver.FSManifestReq) (sandboxdriver.FSManifestResp, error) {
+	sb, err := d.lookupSandbox(req.SandboxID)
+	if err != nil {
+		return sandboxdriver.FSManifestResp{}, err
+	}
+	if req.MaxEntries < 0 {
+		return sandboxdriver.FSManifestResp{}, fmt.Errorf("%w: max_entries must be non-negative", sandboxdriver.ErrInvalidParams)
+	}
+	return d.manifestEntries(ctx, sb, req)
 }
 
 // PTYOpen starts an interactive PTY process via DataPlane.OpenPTY and forwards

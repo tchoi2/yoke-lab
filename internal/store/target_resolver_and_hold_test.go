@@ -17,7 +17,7 @@ func TestResolveAgentTarget_PriorityAmbiguityAndExactOnly(t *testing.T) {
 	}
 	defer ds.Close()
 
-	now := time.Date(2026, 12, 13, 6, 0, 0, 0, time.UTC)
+	now := time.Now().UTC().Truncate(time.Second)
 	mustUpsert := func(a Agent) {
 		t.Helper()
 		if err := ds.UpsertManagedAgent(a, "", "/tmp/work", now); err != nil {
@@ -147,7 +147,7 @@ func TestAgentHoldAndEventsStoreLifecycle(t *testing.T) {
 	}
 	defer ds.Close()
 
-	t0 := time.Date(2026, 12, 13, 6, 10, 0, 0, time.UTC)
+	t0 := time.Now().UTC().Truncate(time.Second)
 	lease, err := ds.AcquireSessionLease(LeaderLeaseKey, "leader-1", "headless", 60*time.Second, t0)
 	if err != nil {
 		t.Fatalf("AcquireSessionLease: %v", err)

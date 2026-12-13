@@ -146,6 +146,15 @@ var protocolMethods = []MethodSpec{
 		Capability: "download",
 	},
 	{
+		Name:       MethodFSManifest,
+		Direction:  DirectionClientToServer,
+		Summary:    "Walk a workspace without following symlinks and return entry metadata and SHA-256 digests without file payload bytes.",
+		ParamsType: FSManifestReq{},
+		ResultType: FSManifestResp{},
+		Errors:     []string{"InvalidParams", "NotSupported", "NotFound", "PathViolation", "LimitExceeded", "Internal"},
+		Capability: "manifest",
+	},
+	{
 		Name:       MethodPTYOpen,
 		Direction:  DirectionClientToServer,
 		Summary:    "Open an interactive PTY stream over the driver RPC transport.",

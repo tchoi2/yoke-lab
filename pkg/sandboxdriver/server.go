@@ -56,6 +56,14 @@ type StreamResumeHandler interface {
 	StreamAttach(ctx context.Context, req StreamAttachReq, notify Notifier) (StreamAttachResp, error)
 }
 
+// ManifestHandler is an optional extension interface that a Handler may
+// implement to support the manifest capability (fs.manifest).
+// Handlers that do not implement ManifestHandler automatically return
+// ErrNotSupported (-32002) when fs.manifest is invoked.
+type ManifestHandler interface {
+	FSManifest(ctx context.Context, req FSManifestReq) (FSManifestResp, error)
+}
+
 // ServerOption configures a Server instance.
 type ServerOption func(*Server)
 
@@ -426,6 +434,26 @@ func (s *Server) dispatch(ctx context.Context, msg WireMessage, notify Notifier)
 			return nil, fmt.Errorf("%w: driver advertises git_workspace=false", ErrNotSupported)
 		}
 		return s.handler.FSDownload(ctx, req)
+
+	case MethodFSManifest:
+		s.capsMu.RLock()
+		caps := s.handshakeCaps
+		s.capsMu.RUnlock()
+		if caps == nil || !caps.Manifest {
+			return nil, ErrNotSupported
+		}
+		h, ok := s.handler.(ManifestHandler)
+		if !ok {
+			return nil, ErrNotSupported
+		}
+		req, perr := decodeParams[FSManifestReq](msg.Params)
+		if perr != nil {
+			return nil, perr
+		}
+		if req.IncludeGitInternals && !caps.SupportsGitWorkspace() {
+			return nil, fmt.Errorf("%w: driver advertises git_workspace=false", ErrNotSupported)
+		}
+		return h.FSManifest(ctx, req)
 
 	case MethodPTYOpen:
 		req, perr := decodeParams[PTYOpenReq](msg.Params)

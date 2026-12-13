@@ -159,6 +159,13 @@
       "paramStructure": "by-name",
       "params": [
         {
+          "name": "remote_ref",
+          "schema": {
+            "description": "RemoteRef optionally carries the driver-returned control-plane reference so a freshly\nrestarted driver subprocess can re-attach to a surviving remote sandbox after daemon crash.",
+            "type": "string"
+          }
+        },
+        {
           "name": "sandbox_id",
           "required": true,
           "schema": {
@@ -718,6 +725,79 @@
       "x-direction": "client-to-server"
     },
     {
+      "name": "fs.manifest",
+      "summary": "Walk a workspace without following symlinks and return entry metadata and SHA-256 digests without file payload bytes.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "ignore_dirs",
+          "schema": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        {
+          "name": "include_git_internals",
+          "schema": {
+            "type": "boolean"
+          }
+        },
+        {
+          "name": "max_entries",
+          "schema": {
+            "type": "integer"
+          }
+        },
+        {
+          "name": "paths",
+          "schema": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        {
+          "name": "sandbox_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "FSManifestResp",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/FSManifestResp"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/InvalidParams"
+        },
+        {
+          "$ref": "#/components/errors/NotSupported"
+        },
+        {
+          "$ref": "#/components/errors/NotFound"
+        },
+        {
+          "$ref": "#/components/errors/PathViolation"
+        },
+        {
+          "$ref": "#/components/errors/LimitExceeded"
+        },
+        {
+          "$ref": "#/components/errors/Internal"
+        }
+      ],
+      "x-capability": "manifest",
+      "x-direction": "client-to-server"
+    },
+    {
       "name": "pty.open",
       "summary": "Open an interactive PTY stream over the driver RPC transport.",
       "paramStructure": "by-name",
@@ -1095,6 +1175,9 @@
               "null"
             ]
           },
+          "manifest": {
+            "type": "boolean"
+          },
           "named_egress_profiles": {
             "type": "boolean"
           },
@@ -1466,6 +1549,51 @@
         ],
         "type": "object"
       },
+      "FSManifestReq": {
+        "description": "FSManifestReq walks a workspace without following symlinks and returns entry metadata and SHA-256 content digests with no file payload bytes (fs.manifest).",
+        "properties": {
+          "ignore_dirs": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "include_git_internals": {
+            "type": "boolean"
+          },
+          "max_entries": {
+            "type": "integer"
+          },
+          "paths": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "sandbox_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sandbox_id"
+        ],
+        "type": "object"
+      },
+      "FSManifestResp": {
+        "description": "FSManifestResp returns metadata-only workspace entries captured by fs.manifest.",
+        "properties": {
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/ManifestEntry"
+            },
+            "type": "array"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
       "FSReadReq": {
         "description": "FSReadReq reads a bounded file slice inside a sandbox (fs.read).",
         "properties": {
@@ -1709,6 +1837,35 @@
         "required": [
           "seq",
           "received_at"
+        ],
+        "type": "object"
+      },
+      "ManifestEntry": {
+        "description": "ManifestEntry describes metadata and content digest for a single file, symlink, directory, or special entry captured during fs.manifest without file payload bytes.",
+        "properties": {
+          "kind": {
+            "description": "\"file\" | \"symlink\" | \"dir\" | \"other\"",
+            "type": "string"
+          },
+          "mode": {
+            "type": "integer"
+          },
+          "path": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer"
+          },
+          "symlink_target": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "kind"
         ],
         "type": "object"
       },
@@ -2040,6 +2197,10 @@
       "StatusSandboxReq": {
         "description": "StatusSandboxReq queries authoritative sandbox state (sandbox.status).",
         "properties": {
+          "remote_ref": {
+            "description": "RemoteRef optionally carries the driver-returned control-plane reference so a freshly\nrestarted driver subprocess can re-attach to a surviving remote sandbox after daemon crash.",
+            "type": "string"
+          },
           "sandbox_id": {
             "type": "string"
           }

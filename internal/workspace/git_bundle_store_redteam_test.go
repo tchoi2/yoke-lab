@@ -34,6 +34,13 @@ func (d *omitGitInternalsDriver) FSDownload(ctx context.Context, req sandboxdriv
 	return d.Driver.FSDownload(ctx, req)
 }
 
+func (d *omitGitInternalsDriver) FSManifest(ctx context.Context, req sandboxdriver.FSManifestReq) (sandboxdriver.FSManifestResp, error) {
+	if d.strip.Load() {
+		req.IncludeGitInternals = false
+	}
+	return d.Driver.FSManifest(ctx, req)
+}
+
 // customDownloadExecutor wraps a real WorkspaceExecutor and overrides Download.
 type customDownloadExecutor struct {
 	executor.WorkspaceExecutor

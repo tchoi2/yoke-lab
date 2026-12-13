@@ -85,6 +85,10 @@ type Config struct {
 	DisableRemoteIdleTimeout    bool
 	RemoteReapBaseBackoff       time.Duration
 	RemoteReapMaxBackoff        time.Duration
+	AsyncSnapshotRetryBase      time.Duration
+	AsyncSnapshotRetryMax       time.Duration
+	SnapshotCoverageWaitTimeout time.Duration
+	AsyncSnapshotLeaseTTL       time.Duration
 	BundleStore                 *workspace.GitBundleStore
 	MemoryRootDir               string
 	RemoteSnapshotHook          func(ctx context.Context, agentID, workspaceID string) error
@@ -142,13 +146,23 @@ type Orchestrator struct {
 	prewarming          map[string]struct{}
 	activeShells        map[string]map[string]*AgentShell
 	activeExecs         map[string]int
+	snapshotCoords      map[string]*remoteSnapshotCoord
 	remoteWatchWG       sync.WaitGroup
 	eventHub            *agentEventHub
 
 	ctx      context.Context
 	cancel   context.CancelFunc
+	stopping bool
 	wg       sync.WaitGroup
 	stopOnce sync.Once
+
+	// Unexported test-only seams for mutant & fault-injection verification (never exported in Config).
+	testMutantSkipPersistPending       bool
+	testMutantDropR1ClosedGuard        bool
+	testMutantR2PendingAfterExec       bool
+	testMutantQ1SkipReplaceWorkLost    bool
+	testMutantQ1IgnoreTerminateUncover bool
+	testSetPendingErrHook              func(envID string, pending bool) error
 }
 
 func defaultDur(v, def time.Duration) time.Duration {
@@ -353,17 +367,44 @@ func (o *Orchestrator) runLoop(ctx context.Context, ch <-chan struct{}, step fun
 	}
 }
 
+func (o *Orchestrator) isStopping() bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.stopping
+}
+
+// spawnTracked runs fn inside a WaitGroup-tracked goroutine strictly if the
+// orchestrator is not stopping. Holding o.mu across the stopping check and
+// o.wg.Add(1) prevents any timer/async callback from racing Stop()'s o.wg.Wait().
+func (o *Orchestrator) spawnTracked(fn func()) bool {
+	o.mu.Lock()
+	if o.stopping || (o.ctx != nil && o.ctx.Err() != nil) {
+		o.mu.Unlock()
+		return false
+	}
+	o.wg.Add(1)
+	o.mu.Unlock()
+	go func() {
+		defer o.wg.Done()
+		fn()
+	}()
+	return true
+}
+
 // Stop cancels background loops, waits for in-flight turns to exit, and releases leadership.
 func (o *Orchestrator) Stop() {
 	o.stopOnce.Do(func() {
 		o.mu.Lock()
+		o.stopping = true
 		cancel := o.cancel
 		o.mu.Unlock()
 		if cancel != nil {
 			cancel()
 		}
 		o.cancelAllOpeningShells("daemon_shutdown")
+		o.cancelAllSnapshotCoordTimers()
 		o.wg.Wait()
+		o.stopAllSnapshotCoords()
 		o.closeAllShells("daemon_shutdown")
 		o.shutdownRemoteSandboxes()
 		o.stopRemoteDrivers()
@@ -590,7 +631,7 @@ func (o *Orchestrator) sleepIdleAgent(ctx context.Context, fence store.LeaderFen
 	if openApp, err := o.cfg.Store.HasOpenApprovals(agentID, now); err != nil || openApp {
 		return nil
 	}
-	if o.HasActiveOrClosingShell(agentID) || o.HasActiveExec(agentID) {
+	if o.HasActiveOrClosingShell(agentID) || o.HasActiveExec(agentID) || o.HasPendingRemoteSnapshot(agentID) {
 		return nil
 	}
 	if o.HasActiveKeepAlive(agentID, now) {
@@ -628,6 +669,7 @@ func (o *Orchestrator) notifySessionEnded(sessionID string) {
 func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.Agent) {
 	defer func() {
 		o.clearInFlight(agent.ID)
+		o.kickQueuedAsyncSnapshotIfAny(agent.ID)
 		o.wakeQueue.Release(agent.Kind)
 		o.Notify()
 	}()
@@ -805,6 +847,16 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 		_ = o.cfg.Store.TransitionAgentState(curFence(), agent.ID, store.AgentStateIdleWarm, now.Add(o.idleGraceFor(agent.Kind)).Format(tsLayout), nil, now)
 		return
 	}
+	// R2 + R3 (after empty-inbox no-op return): persist durable snapshot_pending=1 BEFORE
+	// RunTask can mutate the remote sandbox, failing closed on store error.
+	if isRemote {
+		if _, perr := o.markRemoteMutationPending(agent.ID); perr != nil {
+			if ctx.Err() == nil {
+				o.handlePreTurnFailure(curFence(), agent, fmt.Errorf("persist remote snapshot_pending before turn: %w", perr))
+			}
+			return
+		}
+	}
 
 	batch := make([]adapter.InboxMessage, 0, len(items)+1)
 	if plan.seedEnvelope != "" {
@@ -974,7 +1026,7 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 			commitReq.Task.Report = cappedReport
 			commitReq.OutboxItems = outboxItems
 			syncExtraTasks()
-		} else if _, snapErr := o.snapshotRemoteTurnBoundary(ctx, curFence(), agent.ID, remoteEnv); snapErr != nil {
+		} else if _, snapErr := o.snapshotRemoteTurnBoundarySynced(ctx, curFence(), agent.ID, remoteEnv); snapErr != nil {
 			if latest, gerr := o.cfg.Store.GetAgent(agent.ID); gerr == nil && latest.State == store.AgentStateRetired {
 				return
 			}

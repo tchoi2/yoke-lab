@@ -163,6 +163,37 @@ func formatRelativeTime(raw string, now time.Time) string {
 	}
 }
 
+func formatAgeDuration(raw string, now time.Time) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	ts, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		ts, err = time.Parse(time.RFC3339, s)
+		if err != nil {
+			return ""
+		}
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	d := now.Sub(ts)
+	if d < 0 {
+		d = 0
+	}
+	switch {
+	case d < time.Minute:
+		return fmt.Sprintf("%ds", int(d.Seconds()))
+	case d < time.Hour:
+		return fmt.Sprintf("%dm", int(d.Minutes()))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("%dh", int(d.Hours()))
+	default:
+		return fmt.Sprintf("%dd", int(d.Hours()/24))
+	}
+}
+
 func formatStateBadge(state string, useColor bool) string {
 	safe := sanitizeForTerminal(state)
 	if !useColor {
@@ -282,7 +313,15 @@ func writeAgentInspectWithOptions(w io.Writer, d store.AgentDetail, opts agentIn
 			stateLabel := formatStateBadge(env.State, opts.Color)
 			switch env.State {
 			case "degraded":
-				stateLabel = formatStateBadge("degraded", opts.Color) + " [WARNING]"
+				degradedAt := env.DegradedSince
+				if degradedAt == "" {
+					degradedAt = env.UpdatedAt
+				}
+				if age := formatAgeDuration(degradedAt, now); age != "" {
+					stateLabel = fmt.Sprintf("%s (for %s) [WARNING]", formatStateBadge("degraded", opts.Color), age)
+				} else {
+					stateLabel = formatStateBadge("degraded", opts.Color) + " [WARNING]"
+				}
 			case "reap_pending":
 				stateLabel = formatStateBadge("reap_pending", opts.Color) + " [WARNING: awaiting sandbox teardown]"
 			case "error":
@@ -324,6 +363,15 @@ func writeAgentInspectWithOptions(w io.Writer, d store.AgentDetail, opts agentIn
 						repoRef = env.RepoRef
 					}
 					fmt.Fprintf(w, "  Repo ref:      %s\n", sanitizeForTerminal(repoRef))
+				}
+			}
+			if env.State == "degraded" && opts.Verbose {
+				degradedAt := env.DegradedSince
+				if degradedAt == "" {
+					degradedAt = env.UpdatedAt
+				}
+				if degradedAt != "" {
+					fmt.Fprintf(w, "  Degraded since: %s\n", sanitizeForTerminal(degradedAt))
 				}
 			}
 			if env.LastError != "" {
@@ -1289,15 +1337,16 @@ func cmdAgents(args []string) error {
 	case "retire":
 		fs := flag.NewFlagSet("agents retire", flag.ContinueOnError)
 		childPolicy := fs.String("child-policy", string(store.RetireRejectIfActive), "Child policy: reject_if_active|cascade_retire|reparent_to_grandparent")
+		discardUnsnapshotted := fs.Bool("discard-unsnapshotted", false, "Force retire and destroy even if remote snapshot is pending/degraded (records work_lost)")
 		asJSON := fs.Bool("json", false, "Output JSON")
 		agentID, err := parsePositionalAndFlags(fs, args[1:])
 		if err != nil {
 			return err
 		}
 		if strings.TrimSpace(agentID) == "" {
-			return fmt.Errorf("usage: tawl agents retire <id> [--child-policy reject_if_active|cascade_retire|reparent_to_grandparent] [--json]")
+			return fmt.Errorf("usage: tawl agents retire <id> [--child-policy reject_if_active|cascade_retire|reparent_to_grandparent] [--discard-unsnapshotted] [--json]")
 		}
-		agt, err := cli.RetireAgent(ctx, agentID, store.RetireChildPolicy(*childPolicy))
+		agt, err := cli.RetireAgentWithOptions(ctx, agentID, store.RetireChildPolicy(*childPolicy), *discardUnsnapshotted)
 		if err != nil {
 			return err
 		}

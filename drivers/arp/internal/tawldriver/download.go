@@ -42,8 +42,10 @@ work_dir = sys.argv[1]
 out_path = sys.argv[2]
 inc_git = sys.argv[3] == "1"
 max_bytes = int(sys.argv[4])
-req_paths = json.loads(sys.argv[5]) or []
+req_paths = (json.loads(sys.stdin.read()) if sys.argv[5] == "@stdin" else json.loads(sys.argv[5])) or []
 ignore_dirs = json.loads(sys.argv[6]) or []
+manifest_only = (len(sys.argv) > 7 and sys.argv[7] == "1")
+max_entries = int(sys.argv[8]) if len(sys.argv) > 8 else 0
 
 CHUNK_SIZE = 65536
 O_DIR_NOFOLLOW = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -131,10 +133,41 @@ def read_regular_file(parent_fd, name, rel_path, expected_st):
         return None, None
     return data, fmode
 
+def hash_regular_file(parent_fd, name, rel_path):
+    try:
+        fd = os.open(name, O_FILE_NOFOLLOW, dir_fd=parent_fd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            fail("path_violation", f"symlink swapped during read: {rel_path}")
+        if exc.errno == errno.ENOENT:
+            return "missing", 0, 0
+        fail("io_error", f"open {rel_path}: {exc}")
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            fail("path_violation", f"non-regular file swapped during read: {rel_path}")
+        h = hashlib.sha256()
+        read_so_far = 0
+        while True:
+            buf = os.read(fd, CHUNK_SIZE)
+            if not buf:
+                break
+            h.update(buf)
+            read_so_far += len(buf)
+        fmode = stat.S_IMODE(fst.st_mode)
+    except OSError as exc:
+        fail("io_error", f"read {rel_path}: {exc}")
+    finally:
+        os.close(fd)
+    return h.hexdigest(), read_so_far, fmode
+
 def emit_entry(parent_fd, name, rel_path, allow_file_read=True):
     global total_bytes, truncated
     if rel_path in seen:
         return None
+    if max_entries > 0 and len(entries) >= max_entries:
+        truncated = True
+        return "truncated"
     try:
         st = os.lstat(name, dir_fd=parent_fd)
     except FileNotFoundError:
@@ -152,17 +185,20 @@ def emit_entry(parent_fd, name, rel_path, allow_file_read=True):
         except OSError as exc:
             fail("io_error", f"readlink {rel_path}: {exc}")
         size = len(target.encode("utf-8", "surrogateescape"))
-        if max_bytes > 0 and total_bytes + size > max_bytes:
+        if not manifest_only and max_bytes > 0 and total_bytes + size > max_bytes:
             truncated = True
             return "truncated"
         total_bytes += size
         seen.add(rel_path)
-        entries.append({
+        ent = {
             "path": rel_path,
             "kind": "symlink",
             "mode": mode,
             "symlink_target": target,
-        })
+        }
+        if manifest_only:
+            ent["size"] = size
+        entries.append(ent)
         return "symlink"
     elif stat.S_ISDIR(st.st_mode):
         seen.add(rel_path)
@@ -176,6 +212,19 @@ def emit_entry(parent_fd, name, rel_path, allow_file_read=True):
         if not allow_file_read:
             seen.add(rel_path)
             entries.append({"path": rel_path, "kind": "file", "mode": mode})
+            return "file"
+        if manifest_only:
+            digest, fsize, fmode = hash_regular_file(parent_fd, name, rel_path)
+            if digest == "missing":
+                return None
+            seen.add(rel_path)
+            entries.append({
+                "path": rel_path,
+                "kind": "file",
+                "mode": fmode,
+                "size": fsize,
+                "sha256": digest,
+            })
             return "file"
         data, fmode = read_regular_file(parent_fd, name, rel_path, st)
         if data == "missing":
@@ -383,11 +432,18 @@ finally:
 
 entries.sort(key=lambda e: e["path"])
 with open(out_path, "w", encoding="utf-8") as f:
-    json.dump({"entries": entries, "truncated": truncated}, f)
+    json.dump({"entries": entries, "truncated": truncated}, f, separators=(",", ":"))
 `
 
 type walkManifest struct {
 	Entries   []sandboxdriver.DownloadEntry `json:"entries"`
+	Truncated bool                          `json:"truncated"`
+	ErrorCode string                        `json:"error_code,omitempty"`
+	Error     string                        `json:"error,omitempty"`
+}
+
+type walkMetadataManifest struct {
+	Entries   []sandboxdriver.ManifestEntry `json:"entries"`
 	Truncated bool                          `json:"truncated"`
 	ErrorCode string                        `json:"error_code,omitempty"`
 	Error     string                        `json:"error,omitempty"`
@@ -485,18 +541,27 @@ func (d *ARPDriver) downloadEntries(ctx context.Context, sb *trackedSandbox, req
 	if req.IncludeGitInternals {
 		incGit = "1"
 	}
+	pathsArg := string(pathsJSON)
+	var stdinBytes []byte
+	if len(pathsJSON) > 32*1024 {
+		pathsArg = "@stdin"
+		stdinBytes = pathsJSON
+	}
 	argv := []string{
 		"python3", "-c", pythonWalkScript,
 		sb.workDir,
 		outPath,
 		incGit,
 		strconv.FormatInt(maxBytes, 10),
-		string(pathsJSON),
+		pathsArg,
 		string(ignoreJSON),
+		"0",
+		"0",
 	}
 
 	res, err := sb.dp.Exec(ctx, scalesandbox.ExecRequest{
 		Argv:           argv,
+		Stdin:          stdinBytes,
 		WorkingDir:     sb.workDir,
 		Timeout:        workspaceWalkTimeout,
 		MaxOutputBytes: internalCmdMaxOutputBytes,
@@ -535,6 +600,104 @@ func (d *ARPDriver) downloadEntries(ctx context.Context, sb *trackedSandbox, req
 	}
 
 	return sandboxdriver.FSDownloadResp{
+		Entries:   manifest.Entries,
+		Truncated: manifest.Truncated,
+	}, nil
+}
+
+func (d *ARPDriver) manifestEntries(ctx context.Context, sb *trackedSandbox, req sandboxdriver.FSManifestReq) (sandboxdriver.FSManifestResp, error) {
+	normPaths := make([]string, 0, len(req.Paths))
+	for _, p := range req.Paths {
+		norm, err := ValidateWorkspaceRelPath(p, true)
+		if err != nil {
+			return sandboxdriver.FSManifestResp{}, err
+		}
+		normPaths = append(normPaths, norm)
+	}
+
+	pathsJSON, err := json.Marshal(normPaths)
+	if err != nil {
+		return sandboxdriver.FSManifestResp{}, err
+	}
+	ignoreDirs := req.IgnoreDirs
+	if ignoreDirs == nil {
+		ignoreDirs = []string{}
+	}
+	ignoreJSON, err := json.Marshal(ignoreDirs)
+	if err != nil {
+		return sandboxdriver.FSManifestResp{}, err
+	}
+
+	outPath := fmt.Sprintf("/tmp/tawl-manifest-%s.json", randomHex(tempFileHexBytes))
+	defer func() {
+		delCtx, cancel := context.WithTimeout(context.Background(), tempDeleteTimeout)
+		defer cancel()
+		_ = sb.dp.Delete(delCtx, outPath, false)
+	}()
+
+	incGit := "0"
+	if req.IncludeGitInternals {
+		incGit = "1"
+	}
+	pathsArg := string(pathsJSON)
+	var stdinBytes []byte
+	if len(pathsJSON) > 32*1024 {
+		pathsArg = "@stdin"
+		stdinBytes = pathsJSON
+	}
+	argv := []string{
+		"python3", "-c", pythonWalkScript,
+		sb.workDir,
+		outPath,
+		incGit,
+		"0",
+		pathsArg,
+		string(ignoreJSON),
+		"1",
+		strconv.Itoa(req.MaxEntries),
+	}
+
+	res, err := sb.dp.Exec(ctx, scalesandbox.ExecRequest{
+		Argv:           argv,
+		Stdin:          stdinBytes,
+		WorkingDir:     sb.workDir,
+		Timeout:        workspaceWalkTimeout,
+		MaxOutputBytes: internalCmdMaxOutputBytes,
+	})
+	if err != nil {
+		return sandboxdriver.FSManifestResp{}, fmt.Errorf("workspace manifest walk: %w", mapConnectError(err))
+	}
+	if res.ExitCode == exitCodeCommandNotFound {
+		return sandboxdriver.FSManifestResp{}, errors.New("workspace manifest walk requires python3 inside sandbox image to preserve entry kinds without following symlinks (exit 127)")
+	}
+	if res.ExitCode != 0 {
+		return sandboxdriver.FSManifestResp{}, fmt.Errorf("workspace manifest walk exited %d: %s", res.ExitCode, strings.TrimSpace(string(res.Stderr)))
+	}
+
+	manifestBytes, truncated, err := downloadFileBounded(ctx, sb.dp, outPath, maxWalkManifestBytes)
+	if err != nil {
+		return sandboxdriver.FSManifestResp{}, fmt.Errorf("download workspace manifest: %w", err)
+	}
+	if truncated {
+		return sandboxdriver.FSManifestResp{}, fmt.Errorf("%w: workspace manifest exceeded frame budget", sandboxdriver.ErrLimitExceeded)
+	}
+
+	var manifest walkMetadataManifest
+	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
+		return sandboxdriver.FSManifestResp{}, fmt.Errorf("decode workspace manifest: %w", err)
+	}
+	if manifest.Error != "" {
+		switch manifest.ErrorCode {
+		case "path_violation":
+			return sandboxdriver.FSManifestResp{}, fmt.Errorf("%w: %s", sandboxdriver.ErrPathViolation, manifest.Error)
+		case "not_found":
+			return sandboxdriver.FSManifestResp{}, fmt.Errorf("%w: %s", sandboxdriver.ErrNotFound, manifest.Error)
+		default:
+			return sandboxdriver.FSManifestResp{}, errors.New(manifest.Error)
+		}
+	}
+
+	return sandboxdriver.FSManifestResp{
 		Entries:   manifest.Entries,
 		Truncated: manifest.Truncated,
 	}, nil

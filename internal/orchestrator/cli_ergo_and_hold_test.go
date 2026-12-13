@@ -560,7 +560,7 @@ func TestAgentHold_LifecycleRecoveryAndRestartPersistence(t *testing.T) {
 
 	var (
 		clockMu sync.Mutex
-		now     = time.Date(2026, 12, 13, 7, 0, 0, 0, time.UTC)
+		now     = time.Now().UTC().Truncate(time.Second)
 	)
 	nowFn := func() time.Time {
 		clockMu.Lock()

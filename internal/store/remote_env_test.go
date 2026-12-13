@@ -130,12 +130,34 @@ func TestRemoteEnvironmentMigrationIdempotentAndRoundTrip(t *testing.T) {
 	if err := ds.UpdateEnvironmentBindingFenced(fence, env.ID, "sb-42", "sb-ref-42", "degraded", "disk full", now.Add(3*time.Second)); err != nil {
 		t.Fatalf("UpdateEnvironmentBindingFenced(degraded): %v", err)
 	}
+	// B1: SetEnvironmentSnapshotPendingFenced fails closed without fence and persists pending=1/0.
+	if err := ds.SetEnvironmentSnapshotPendingFenced(LeaderFence{}, env.ID, true, now.Add(3*time.Second)); err != ErrLeaseLost {
+		t.Fatalf("SetEnvironmentSnapshotPendingFenced(empty fence): want ErrLeaseLost, got %v", err)
+	}
+	if err := ds.SetEnvironmentSnapshotPendingFenced(fence, env.ID, true, now.Add(3*time.Second)); err != nil {
+		t.Fatalf("SetEnvironmentSnapshotPendingFenced(true): %v", err)
+	}
+	pendEnv, err := ds.GetAgentEnvironment("agt_remote_1")
+	if err != nil || !pendEnv.SnapshotPending {
+		t.Fatalf("expected SnapshotPending=true, got %+v err=%v", pendEnv, err)
+	}
 	if err := ds.UpdateEnvironmentLastSnapshot(fence, env.ID, "snap_verified_2", now.Add(4*time.Second)); err != nil {
 		t.Fatalf("UpdateEnvironmentLastSnapshot(clear degraded): %v", err)
 	}
 	clearedEnv, err := ds.GetAgentEnvironment("agt_remote_1")
-	if err != nil || clearedEnv.State != "running" || clearedEnv.LastError != "" || clearedEnv.LastSnapshotID != "snap_verified_2" {
-		t.Fatalf("expected degraded cleared to running, got %+v err=%v", clearedEnv, err)
+	if err != nil || clearedEnv.State != "running" || clearedEnv.LastError != "" || clearedEnv.LastSnapshotID != "snap_verified_2" || !clearedEnv.SnapshotPending {
+		t.Fatalf("expected degraded cleared to running (with SnapshotPending preserved until explicit clear), got %+v err=%v", clearedEnv, err)
+	}
+	if err := ds.SetEnvironmentSnapshotPendingFenced(fence, env.ID, false, now.Add(4*time.Second)); err != nil {
+		t.Fatalf("SetEnvironmentSnapshotPendingFenced(false): %v", err)
+	}
+	clearedEnv, err = ds.GetAgentEnvironment("agt_remote_1")
+	if err != nil || clearedEnv.SnapshotPending {
+		t.Fatalf("expected SnapshotPending=false after clear, got %+v err=%v", clearedEnv, err)
+	}
+	// Set pending=true again to prove ReconcileRemoteAgentOnStartup clears it when transitioning to sleeping.
+	if err := ds.SetEnvironmentSnapshotPendingFenced(fence, env.ID, true, now.Add(4*time.Second)); err != nil {
+		t.Fatalf("SetEnvironmentSnapshotPendingFenced(true before reconcile): %v", err)
 	}
 
 	// Mark reap_pending keeps remote_ref/sandbox_id and keeps agent in ListRemoteAgentsForReconcile.

@@ -78,14 +78,14 @@ func decideDisposition(
 	case sandboxdriver.StateStopped, sandboxdriver.StateCrashed:
 		return dispositionDestroy
 	case sandboxdriver.StateRunning:
-		if env.State == "degraded" || !snapshotVerified {
+		if env.State == "degraded" || env.SnapshotPending || !snapshotVerified {
 			return dispositionSnapshotThenDestroy
 		}
 		return dispositionDestroy
 	case sandboxdriver.StateSuspended:
 		// Suspended (including after a failed resume) is NOT dead.
 		// Never destroy a degraded or unsnapshotted suspended sandbox.
-		if env.State == "reap_pending" && snapshotVerified {
+		if env.State == "reap_pending" && snapshotVerified && !env.SnapshotPending {
 			return dispositionDestroy
 		}
 		return dispositionKeep

@@ -2534,3 +2534,368 @@ func TestNewARPDriverRequiresTeamAndCustomer(t *testing.T) {
 		}
 	})
 }
+
+func TestARPDriver_FSManifestAndPythonWalkManifestMode(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not installed")
+	}
+
+	// 1. Handshake advertises Capabilities.Manifest == true.
+	dp := testfake.NewFakeSandboxd(t)
+	cp := testfake.NewFakeCP(t, dp.URL())
+	drv := newTestDriver(t, cp, nil)
+	hs, err := drv.Handshake(context.Background(), sandboxdriver.HandshakeReq{
+		ProtocolVersion: sandboxdriver.ProtocolVersion,
+		ClientName:      "tawl-test",
+	})
+	if err != nil {
+		t.Fatalf("Handshake: %v", err)
+	}
+	if !hs.Capabilities.Manifest {
+		t.Fatalf("expected ARPDriver Handshake Capabilities.Manifest=true, got %+v", hs.Capabilities)
+	}
+
+	// 2. Direct pythonWalkScript in manifest_only=1 mode: emits sha256 + metadata with ZERO data_b64,
+	//    honors max_entries truncation, supports @stdin req_paths, and fails closed on symlink escape.
+	workDir := t.TempDir()
+	outsideDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outsideDir, "secret.txt"), []byte("nope"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(workDir, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bodyA := []byte("alpha file content\n")
+	bodyB := []byte("beta file content\n")
+	if err := os.WriteFile(filepath.Join(workDir, "src", "a.txt"), bodyA, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "src", "b.txt"), bodyB, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(workDir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	headBytes := []byte("ref: refs/heads/main\n")
+	if err := os.WriteFile(filepath.Join(workDir, ".git", "HEAD"), headBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	runManifestWalk := func(t *testing.T, incGit bool, reqPaths []string, maxEntries int, viaStdin bool) (walkMetadataManifest, []byte) {
+		t.Helper()
+		outPath := filepath.Join(t.TempDir(), "manifest.json")
+		inc := "0"
+		if incGit {
+			inc = "1"
+		}
+		if reqPaths == nil {
+			reqPaths = []string{}
+		}
+		pathsJSON, err := json.Marshal(reqPaths)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pathsArg := string(pathsJSON)
+		if viaStdin {
+			pathsArg = "@stdin"
+		}
+		cmd := exec.Command("python3", "-c", pythonWalkScript,
+			workDir, outPath, inc, "0", pathsArg, "[]", "1", fmt.Sprintf("%d", maxEntries),
+		)
+		if viaStdin {
+			cmd.Stdin = bytes.NewReader(pathsJSON)
+		}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("python3 manifest walk failed: %v\n%s", err, string(out))
+		}
+		raw, err := os.ReadFile(outPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var m walkMetadataManifest
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatalf("unmarshal manifest: %v (raw=%s)", err, string(raw))
+		}
+		return m, raw
+	}
+
+	m, raw := runManifestWalk(t, true, nil, 0, false)
+	if m.Error != "" || m.Truncated {
+		t.Fatalf("manifest walk error=%q truncated=%v", m.Error, m.Truncated)
+	}
+	if bytes.Contains(raw, []byte("data_b64")) {
+		t.Fatalf("manifest_only=1 JSON must NOT include data_b64, got:\n%s", string(raw))
+	}
+	sumA := sha256.Sum256(bodyA)
+	wantHashA := hex.EncodeToString(sumA[:])
+	foundA := false
+	foundGitHead := false
+	for _, ent := range m.Entries {
+		if ent.Path == "src/a.txt" {
+			foundA = true
+			if ent.Kind != "file" || ent.SHA256 != wantHashA || ent.Size != int64(len(bodyA)) {
+				t.Fatalf("src/a.txt entry = %+v, want sha256=%s size=%d", ent, wantHashA, len(bodyA))
+			}
+		}
+		if ent.Path == ".git/HEAD" {
+			foundGitHead = true
+			sumH := sha256.Sum256(headBytes)
+			if ent.SHA256 != hex.EncodeToString(sumH[:]) {
+				t.Fatalf(".git/HEAD sha256 = %q, want %x", ent.SHA256, sumH)
+			}
+		}
+	}
+	if !foundA || !foundGitHead {
+		t.Fatalf("missing expected entries: foundA=%v foundGitHead=%v entries=%+v", foundA, foundGitHead, m.Entries)
+	}
+
+	// @stdin req_paths selective walk returns ONLY requested path.
+	ms, _ := runManifestWalk(t, false, []string{"src/b.txt"}, 0, true)
+	if ms.Error != "" || len(ms.Entries) != 1 || ms.Entries[0].Path != "src/b.txt" {
+		t.Fatalf("@stdin manifest walk = %+v, want single entry [src/b.txt]", ms)
+	}
+
+	// max_entries truncation sets Truncated=true and stops cleanly.
+	mt, _ := runManifestWalk(t, false, nil, 1, false)
+	if !mt.Truncated || len(mt.Entries) != 1 {
+		t.Fatalf("max_entries=1 manifest walk: truncated=%v len=%d, want true and 1", mt.Truncated, len(mt.Entries))
+	}
+}
+
+func TestARPDriver_SandboxStatusReattachesByRemoteRefAfterRestart(t *testing.T) {
+	ctx := context.Background()
+	dp := testfake.NewFakeSandboxd(t)
+	cp := testfake.NewFakeCP(t, dp.URL())
+
+	// Driver #1 creates a sandbox.
+	drv1 := newTestDriver(t, cp, nil)
+	cr, err := drv1.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I3"}, newRecordNotifier())
+	if err != nil {
+		t.Fatalf("CreateSandbox: %v", err)
+	}
+	if cr.SandboxID == "" || cr.RemoteRef == "" {
+		t.Fatalf("expected non-empty SandboxID and RemoteRef, got %+v", cr)
+	}
+
+	// Simulate fresh Driver #2 starting after a hard daemon crash (empty in-memory map,
+	// while the remote sandbox is still alive on the control plane).
+	drv2 := newTestDriver(t, cp, nil)
+	// Without RemoteRef, unknown SandboxID still returns ErrNotFound.
+	if _, err := drv2.SandboxStatus(ctx, sandboxdriver.StatusSandboxReq{SandboxID: cr.SandboxID}); !errors.Is(err, sandboxdriver.ErrNotFound) {
+		t.Fatalf("SandboxStatus without RemoteRef = %v, want ErrNotFound", err)
+	}
+	// With RemoteRef, Driver #2 queries CP, attests, connects DataPlane, and tracks cr.SandboxID!
+	st, err := drv2.SandboxStatus(ctx, sandboxdriver.StatusSandboxReq{
+		SandboxID: cr.SandboxID,
+		RemoteRef: cr.RemoteRef,
+	})
+	if err != nil {
+		t.Fatalf("SandboxStatus with RemoteRef: %v", err)
+	}
+	if st.State != sandboxdriver.StateRunning || st.Attestation == nil {
+		t.Fatalf("reattached status = %+v, want StateRunning with attestation", st)
+	}
+	// Subsequent DestroySandbox on Driver #2 tears down the remote sandbox cleanly via tracked remoteRef.
+	if _, err := drv2.DestroySandbox(ctx, sandboxdriver.DestroySandboxReq{SandboxID: cr.SandboxID}); err != nil {
+		t.Fatalf("DestroySandbox after reattach: %v", err)
+	}
+	if recordedDeleteCount(cp) < 1 {
+		t.Fatalf("expected DestroySandbox after reattach to delete remoteRef on CP")
+	}
+}
+
+// TestARPDriver_R7_ReattachVerifiesOwnershipLabelsAndPersistedWorkDir pins R7:
+//  1. Missing/mismatched tawl-driver or tawl-sandbox-id ownership labels -> StateUnknown, NOT registered!
+//  2. Missing/corrupt tawl-workdir label -> StateUnknown, NOT registered!
+//  3. Valid labels with custom workDir surviving a cfg.WorkDir change across restart -> reattaches
+//     with the ORIGINAL persisted workDir, NOT the new cfg.WorkDir!
+//
+// Set TAWL_TEST_R7_MUTANT=1 to skip ownership label check (ownership subtest MUST FAIL!).
+func TestARPDriver_R7_ReattachVerifiesOwnershipLabelsAndPersistedWorkDir(t *testing.T) {
+	ctx := context.Background()
+	mutant := os.Getenv("TAWL_TEST_R7_MUTANT") == "1"
+
+	t.Run("ownership_label_mismatch_refused", func(t *testing.T) {
+		dp := testfake.NewFakeSandboxd(t)
+		cp := testfake.NewFakeCP(t, dp.URL())
+		drv1 := newTestDriver(t, cp, nil)
+		cr, err := drv1.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I3"}, newRecordNotifier())
+		if err != nil {
+			t.Fatalf("CreateSandbox: %v", err)
+		}
+
+		// Case A: wrong SandboxID against valid remoteRef (mismatched tawl-sandbox-id).
+		drv2 := newTestDriver(t, cp, nil)
+		drv2.testMutantSkipReattachLabels = mutant
+		st, err := drv2.SandboxStatus(ctx, sandboxdriver.StatusSandboxReq{
+			SandboxID: "arp-sb-wrong-owner-id",
+			RemoteRef: cr.RemoteRef,
+		})
+		if err != nil {
+			t.Fatalf("SandboxStatus(wrong sbID) unexpected rpc err: %v", err)
+		}
+		if st.State != sandboxdriver.StateUnknown {
+			t.Fatalf("R7 FAILURE: mismatched tawl-sandbox-id attached with state=%q (want StateUnknown, mutant=%v)", st.State, mutant)
+		}
+		if _, lerr := drv2.lookupSandbox("arp-sb-wrong-owner-id"); !errors.Is(lerr, sandboxdriver.ErrNotFound) {
+			t.Fatalf("R7 FAILURE: mismatched sandbox was registered in d.sandboxes! lookup err=%v", lerr)
+		}
+
+		// Case B: missing/tampered tawl-driver label.
+		cp.MutateSandbox(cr.RemoteRef, func(rec *testfake.SandboxRecord) {
+			delete(rec.Labels, "tawl-driver")
+		})
+		drv3 := newTestDriver(t, cp, nil)
+		drv3.testMutantSkipReattachLabels = mutant
+		st3, err := drv3.SandboxStatus(ctx, sandboxdriver.StatusSandboxReq{
+			SandboxID: cr.SandboxID,
+			RemoteRef: cr.RemoteRef,
+		})
+		if err != nil {
+			t.Fatalf("SandboxStatus(missing tawl-driver) unexpected rpc err: %v", err)
+		}
+		if st3.State != sandboxdriver.StateUnknown {
+			t.Fatalf("R7 FAILURE: missing tawl-driver label attached with state=%q (want StateUnknown, mutant=%v)", st3.State, mutant)
+		}
+		if _, lerr := drv3.lookupSandbox(cr.SandboxID); !errors.Is(lerr, sandboxdriver.ErrNotFound) {
+			t.Fatalf("R7 FAILURE: foreign sandbox without tawl-driver was registered! lookup err=%v", lerr)
+		}
+	})
+
+	t.Run("missing_or_corrupt_workdir_label_refused", func(t *testing.T) {
+		dp := testfake.NewFakeSandboxd(t)
+		cp := testfake.NewFakeCP(t, dp.URL())
+		drv1 := newTestDriver(t, cp, nil)
+		cr, err := drv1.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I3"}, newRecordNotifier())
+		if err != nil {
+			t.Fatalf("CreateSandbox: %v", err)
+		}
+
+		for _, badVal := range []string{"", "not-base64", "w!!!0"} {
+			cp.MutateSandbox(cr.RemoteRef, func(rec *testfake.SandboxRecord) {
+				if badVal == "" {
+					delete(rec.Labels, "tawl-workdir")
+				} else {
+					rec.Labels["tawl-workdir"] = badVal
+				}
+			})
+			drv2 := newTestDriver(t, cp, nil)
+			st, err := drv2.SandboxStatus(ctx, sandboxdriver.StatusSandboxReq{
+				SandboxID: cr.SandboxID,
+				RemoteRef: cr.RemoteRef,
+			})
+			if err != nil {
+				t.Fatalf("SandboxStatus(bad workdir %q): %v", badVal, err)
+			}
+			if st.State != sandboxdriver.StateUnknown {
+				t.Fatalf("R7: bad tawl-workdir %q returned state=%q, want StateUnknown", badVal, st.State)
+			}
+			if _, lerr := drv2.lookupSandbox(cr.SandboxID); !errors.Is(lerr, sandboxdriver.ErrNotFound) {
+				t.Fatalf("R7: sandbox with bad tawl-workdir %q must NOT be registered", badVal)
+			}
+		}
+	})
+
+	t.Run("persisted_workdir_survives_changed_cfg_workdir", func(t *testing.T) {
+		dp := testfake.NewFakeSandboxd(t)
+		cp := testfake.NewFakeCP(t, dp.URL())
+		drv1 := newTestDriver(t, cp, func(cfg *Config) {
+			cfg.WorkDir = "/app/original-ws"
+		})
+		cr, err := drv1.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I3"}, newRecordNotifier())
+		if err != nil {
+			t.Fatalf("CreateSandbox: %v", err)
+		}
+		if cr.WorkDir != "/app/original-ws" {
+			t.Fatalf("CreateSandbox WorkDir = %q, want /app/original-ws", cr.WorkDir)
+		}
+
+		// Driver #2 starts with a DIFFERENT cfg.WorkDir!
+		drv2 := newTestDriver(t, cp, func(cfg *Config) {
+			cfg.WorkDir = "/different/new-ws"
+		})
+		st, err := drv2.SandboxStatus(ctx, sandboxdriver.StatusSandboxReq{
+			SandboxID: cr.SandboxID,
+			RemoteRef: cr.RemoteRef,
+		})
+		if err != nil || st.State != sandboxdriver.StateRunning {
+			t.Fatalf("reattach with changed cfg.WorkDir: state=%q err=%v", st.State, err)
+		}
+		sb, err := drv2.lookupSandbox(cr.SandboxID)
+		if err != nil {
+			t.Fatalf("lookupSandbox after reattach: %v", err)
+		}
+		if sb.workDir != "/app/original-ws" {
+			t.Fatalf("R7: reattached workDir = %q, want original persisted /app/original-ws (NOT changed cfg.WorkDir)", sb.workDir)
+		}
+		if sb.dp == nil {
+			t.Fatalf("R7: reattached sandbox MUST have non-nil DataPlane client")
+		}
+	})
+}
+
+// TestARPDriver_Q3_WorkDirOver45BytesFailsLoudly pins Q3:
+// a 46-byte work_dir cannot fit inside the K8s 63-char tawl-workdir label (`w` + rawurl-b64 + `0`),
+// so BOTH NewARPDriver (config load) and CreateSandbox MUST fail loudly instead of silently
+// omitting the label and bricking cross-restart reattach.
+func TestARPDriver_Q3_WorkDirOver45BytesFailsLoudly(t *testing.T) {
+	dp := testfake.NewFakeSandboxd(t)
+	cp := testfake.NewFakeCP(t, dp.URL())
+
+	// 45-byte path MUST succeed; 46-byte path MUST fail loudly!
+	path45 := "/" + strings.Repeat("a", 44)
+	path46 := "/" + strings.Repeat("a", 45)
+	if len(path45) != 45 || len(path46) != 46 {
+		t.Fatalf("path lengths = (%d, %d), want (45, 46)", len(path45), len(path46))
+	}
+
+	// 1. Config load (NewARPDriver): 46-byte default WorkDir fails loudly.
+	_, err := NewARPDriver(Config{
+		ClientConfig: scalesandbox.ClientConfig{
+			BaseURL:  cp.SandboxBaseURL(),
+			TenantID: testDriverAccountID,
+			Auth:     scalesandbox.Bearer(testDriverToken),
+		},
+		Team:     "test-team",
+		Customer: "test-customer",
+		WorkDir:  path46,
+		Stderr:   io.Discard,
+	})
+	if err == nil || !strings.Contains(err.Error(), "45-byte") {
+		t.Fatalf("NewARPDriver(46-byte WorkDir): expected loud 45-byte label limit error, got: %v", err)
+	}
+
+	// 2. CreateSandbox: 46-byte per-request WorkDir fails loudly BEFORE provisioning any sandbox!
+	drv := newTestDriver(t, cp, nil)
+	_, err = drv.CreateSandbox(context.Background(), sandboxdriver.CreateSandboxReq{
+		MinIsolation: "I3",
+		WorkDir:      path46,
+	}, newRecordNotifier())
+	if !errors.Is(err, sandboxdriver.ErrInvalidParams) || !strings.Contains(err.Error(), "45-byte") {
+		t.Fatalf("CreateSandbox(46-byte WorkDir): expected ErrInvalidParams naming 45-byte limit, got: %v", err)
+	}
+	if cp.ActiveCount() != 0 {
+		t.Fatalf("CreateSandbox(46-byte WorkDir) must fail before provisioning; active=%d", cp.ActiveCount())
+	}
+
+	// 3. 45-byte WorkDir succeeds and round-trips losslessly through tawl-workdir label!
+	cr, err := drv.CreateSandbox(context.Background(), sandboxdriver.CreateSandboxReq{
+		MinIsolation: "I3",
+		WorkDir:      path45,
+	}, newRecordNotifier())
+	if err != nil {
+		t.Fatalf("CreateSandbox(45-byte WorkDir): unexpected error: %v", err)
+	}
+	drv2 := newTestDriver(t, cp, nil)
+	st, err := drv2.SandboxStatus(context.Background(), sandboxdriver.StatusSandboxReq{
+		SandboxID: cr.SandboxID,
+		RemoteRef: cr.RemoteRef,
+	})
+	if err != nil || st.State != sandboxdriver.StateRunning {
+		t.Fatalf("reattach 45-byte WorkDir failed: state=%q err=%v", st.State, err)
+	}
+	sb, err := drv2.lookupSandbox(cr.SandboxID)
+	if err != nil || sb.workDir != path45 {
+		t.Fatalf("reattached 45-byte workDir = %q (err=%v), want %q", sb.workDir, err, path45)
+	}
+}

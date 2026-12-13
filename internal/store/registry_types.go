@@ -308,7 +308,9 @@ type Environment struct {
 	EgressProfile   string `json:"egress_profile,omitempty"`
 	RepoRef         string `json:"repo_ref,omitempty"`
 	LastSnapshotID  string `json:"last_snapshot_id,omitempty"`
+	SnapshotPending bool   `json:"snapshot_pending,omitempty"`
 	State           string `json:"state"`
+	DegradedSince   string `json:"degraded_since,omitempty"`
 	LastError       string `json:"last_error,omitempty"`
 	WorkLost        bool   `json:"work_lost,omitempty"`
 	WorkLostKind    string `json:"work_lost_kind,omitempty"`

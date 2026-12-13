@@ -296,12 +296,18 @@ func TestAgentShellExecAPI_ExactTargetHeldLocalAndIngestToken(t *testing.T) {
 		t.Fatalf("unheld local exec err=%v, want HTTP 400 remote-only refusal", err)
 	}
 
-	// 5. Exact name AND exact ID succeed for /exec!
+	// 5. Exact name AND exact ID succeed for /exec (and async snapshot completes cleanly)!
 	resByName, err := env.unixCli.ExecAgent(ctx, "alpha-remote-api", orchestrator.ExecAgentRequest{
 		Command: "printf 'ok-by-name'",
 	})
-	if err != nil || resByName.Stdout != "ok-by-name" || resByName.SnapshotID == "" {
+	if err != nil || resByName.Stdout != "ok-by-name" {
 		t.Fatalf("exec by exact name failed: res=%+v err=%v", resByName, err)
+	}
+	if _, err := env.unixCli.DiffAgentWorkspace(ctx, remID); err != nil {
+		t.Fatalf("DiffAgentWorkspace after exec (waits for async snapshot): %v", err)
+	}
+	if det, err := env.unixCli.GetAgent(ctx, remID); err != nil || det.Environment == nil || det.Environment.LastSnapshotID == "" {
+		t.Fatalf("expected verified LastSnapshotID after exec async snapshot, got det=%+v err=%v", det.Environment, err)
 	}
 	resByID, err := env.tcpCli.ExecAgent(ctx, remID, orchestrator.ExecAgentRequest{
 		Argv: []string{"/bin/sh", "-c", "printf 'ok-by-id'"},
@@ -405,13 +411,16 @@ func TestAgentShellAPI_UnixAndTCP_PTYRoundTripResizeDisconnectAndNoGoroutineLeak
 				}
 			}
 			_ = st.Close()
-			if exitFrame.SnapshotID == "" {
-				t.Fatalf("expected verified snapshot_id on exit frame, got %+v", exitFrame)
+			if exitFrame.Reason != "client_close" {
+				t.Fatalf("expected client_close exit frame, got %+v", exitFrame)
 			}
 
 			diffRep, err := tc.cli.DiffAgentWorkspace(ctx, remID)
 			if err != nil {
 				t.Fatalf("DiffAgentWorkspace: %v", err)
+			}
+			if diffRep.CandidateSnapshotID == "" {
+				t.Fatalf("expected verified candidate snapshot after shell close async snapshot, got %+v", diffRep)
 			}
 			found := false
 			for _, ch := range diffRep.Changes {

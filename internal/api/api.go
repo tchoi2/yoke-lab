@@ -303,16 +303,28 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		}
 		if errRows, err := ds.ListRemoteEnvironmentsWithErrors(); err == nil {
 			for _, row := range errRows {
+				degradedSince := ""
+				if row.Environment.State == "degraded" {
+					if s.orch != nil {
+						if dsAt := s.orch.RemoteSnapshotDegradedSince(row.Agent.ID); !dsAt.IsZero() {
+							degradedSince = dsAt.UTC().Format(time.RFC3339Nano)
+						}
+					}
+					if degradedSince == "" {
+						degradedSince = row.Environment.UpdatedAt
+					}
+				}
 				st.RemoteEnvironmentErrors = append(st.RemoteEnvironmentErrors, sessionmanager.RemoteEnvironmentError{
-					AgentID:    row.Agent.ID,
-					AgentName:  row.Agent.Name,
-					AgentState: string(row.Agent.State),
-					EnvID:      row.Environment.ID,
-					EnvState:   row.Environment.State,
-					DriverName: row.Environment.DriverName,
-					SandboxID:  row.Environment.SandboxID,
-					LastError:  scrubLogSecrets(row.Environment.LastError),
-					UpdatedAt:  row.Environment.UpdatedAt,
+					AgentID:       row.Agent.ID,
+					AgentName:     row.Agent.Name,
+					AgentState:    string(row.Agent.State),
+					EnvID:         row.Environment.ID,
+					EnvState:      row.Environment.State,
+					DegradedSince: degradedSince,
+					DriverName:    row.Environment.DriverName,
+					SandboxID:     row.Environment.SandboxID,
+					LastError:     scrubLogSecrets(row.Environment.LastError),
+					UpdatedAt:     row.Environment.UpdatedAt,
 				})
 			}
 		}
@@ -815,6 +827,8 @@ func writeOrchestratorErr(w http.ResponseWriter, err error) {
 		errors.Is(err, spec.ErrAmbiguousHash),
 		errors.Is(err, adapter.ErrNotAwake),
 		errors.Is(err, orchestrator.ErrRemoteReapPending),
+		errors.Is(err, orchestrator.ErrSnapshotDegraded),
+		errors.Is(err, orchestrator.ErrUnsnapshottedWork),
 		errors.Is(err, orchestrator.ErrMaxShellsExceeded),
 		errors.Is(err, orchestrator.ErrShellCancelled),
 		errors.Is(err, workspace.ErrSnapshotNotFound),
@@ -992,7 +1006,8 @@ type ReleaseAgentHoldRequest struct {
 }
 
 type RetireAgentRequest struct {
-	ChildPolicy store.RetireChildPolicy `json:"child_policy,omitempty"`
+	ChildPolicy          store.RetireChildPolicy `json:"child_policy,omitempty"`
+	DiscardUnsnapshotted bool                    `json:"discard_unsnapshotted,omitempty"`
 }
 
 func (s *Server) handleListExternalAgents(w http.ResponseWriter, r *http.Request) {
@@ -1806,7 +1821,9 @@ func (s *Server) handleRetireAgent(w http.ResponseWriter, r *http.Request) {
 		err error
 	)
 	if s.orch != nil {
-		agt, err = s.orch.RetireAgentWithCommit(r.Context(), id, req.ChildPolicy, func(policy store.RetireChildPolicy) (store.Agent, error) {
+		agt, err = s.orch.RetireAgentWithOptions(r.Context(), id, req.ChildPolicy, orchestrator.RetireOptions{
+			DiscardUnsnapshotted: req.DiscardUnsnapshotted,
+		}, func(policy store.RetireChildPolicy) (store.Agent, error) {
 			return s.mgr.RetireAgent(id, policy)
 		})
 		if err != nil {
@@ -2192,6 +2209,13 @@ func (s *Server) handleGetAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.orch != nil {
 		detail.CurrentTurnSeq = s.orch.CurrentTurnSeq(detail.Agent.ID)
+		if detail.Environment != nil && detail.Environment.State == "degraded" {
+			if dsAt := s.orch.RemoteSnapshotDegradedSince(detail.Agent.ID); !dsAt.IsZero() {
+				detail.Environment.DegradedSince = dsAt.UTC().Format(time.RFC3339Nano)
+			} else if detail.Environment.DegradedSince == "" {
+				detail.Environment.DegradedSince = detail.Environment.UpdatedAt
+			}
+		}
 	}
 	writeJSON(w, http.StatusOK, redactAgentDetailForAPI(detail))
 }
@@ -2678,9 +2702,14 @@ func (c *Client) UpdateAgent(ctx context.Context, id string, patch store.Externa
 }
 
 func (c *Client) RetireAgent(ctx context.Context, id string, childPolicy store.RetireChildPolicy) (store.Agent, error) {
+	return c.RetireAgentWithOptions(ctx, id, childPolicy, false)
+}
+
+func (c *Client) RetireAgentWithOptions(ctx context.Context, id string, childPolicy store.RetireChildPolicy, discardUnsnapshotted bool) (store.Agent, error) {
 	var out store.Agent
 	err := c.doJSON(ctx, http.MethodPost, "/v1/agents/"+url.PathEscape(id)+"/retire", RetireAgentRequest{
-		ChildPolicy: childPolicy,
+		ChildPolicy:          childPolicy,
+		DiscardUnsnapshotted: discardUnsnapshotted,
 	}, &out)
 	return out, err
 }

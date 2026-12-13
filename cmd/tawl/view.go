@@ -245,7 +245,17 @@ func writeStatusText(w io.Writer, st sessionmanager.ManagerStatus) {
 			}
 			line += fmt.Sprintf(" env=%s", re.EnvID)
 			if re.EnvState != "" {
-				line += fmt.Sprintf(" state=%s", re.EnvState)
+				stateStr := re.EnvState
+				if re.EnvState == "degraded" {
+					degradedAt := re.DegradedSince
+					if degradedAt == "" {
+						degradedAt = re.UpdatedAt
+					}
+					if age := formatAgeDuration(degradedAt, time.Now().UTC()); age != "" {
+						stateStr = fmt.Sprintf("degraded (for %s)", age)
+					}
+				}
+				line += fmt.Sprintf(" state=%s", stateStr)
 			}
 			if re.DriverName != "" {
 				line += fmt.Sprintf(" driver=%s", re.DriverName)

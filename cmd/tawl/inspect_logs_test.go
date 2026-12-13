@@ -12,7 +12,7 @@ import (
 )
 
 func TestWriteAgentInspectConciseDefaultVsVerboseAndColor(t *testing.T) {
-	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	now := time.Now().UTC().Truncate(time.Second)
 	fullSHA256 := strings.Repeat("ab", 32) // 64-char lowercase hex OID
 	shortSHA := fullSHA256[:12]
 
@@ -229,5 +229,66 @@ func TestWriteAgentLogsMultilineDefaultVsCompactAndSanitization(t *testing.T) {
 	}
 	if !strings.Contains(compOut, "  [2026-12-13T12:00:05Z] assistant: Paragraph A  Paragraph B") {
 		t.Fatalf("compact logs did not collapse multiline transcript message:\n%s", compOut)
+	}
+}
+
+func TestDegradedAgeSurfacedInStatusAndInspect(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	degradedAt := now.Add(-4 * time.Minute).Format(time.RFC3339Nano)
+
+	// 1. tawl status surfaces "degraded (for <age>)" for degraded remote environments.
+	var statusBuf bytes.Buffer
+	writeStatusText(&statusBuf, sessionmanager.ManagerStatus{
+		RemoteEnvironmentErrors: []sessionmanager.RemoteEnvironmentError{
+			{
+				AgentID:       "agt_deg_1",
+				AgentName:     "deg-worker",
+				DriverName:    "remote-drv",
+				SandboxID:     "sb_deg_1",
+				EnvState:      "degraded",
+				LastError:     "async snapshot failed: simulated outage",
+				DegradedSince: degradedAt,
+			},
+		},
+	})
+	statusOut := statusBuf.String()
+	if !strings.Contains(statusOut, "degraded (for 4m)") {
+		t.Fatalf("tawl status missing degraded age 'degraded (for 4m)':\n%s", statusOut)
+	}
+	if !strings.Contains(statusOut, "async snapshot failed: simulated outage") {
+		t.Fatalf("tawl status missing last_error:\n%s", statusOut)
+	}
+
+	// 2. tawl agents inspect surfaces "state=degraded (for 4m)" and last error.
+	var inspectBuf bytes.Buffer
+	writeAgentInspectWithOptions(&inspectBuf, store.AgentDetail{
+		Agent: store.Agent{
+			ID:      "agt_deg_1",
+			Name:    "deg-worker",
+			Kind:    "worker",
+			Harness: "tawl-native",
+			State:   store.AgentStateIdleWarm,
+		},
+		Environment: &store.Environment{
+			ID:            "env_deg_1",
+			WorkspaceID:   "ws_deg_1",
+			Kind:          store.EnvKindRemoteSandbox,
+			DriverName:    "remote-drv",
+			SandboxID:     "sb_deg_1",
+			State:         "degraded",
+			LastError:     "async snapshot failed: simulated outage",
+			DegradedSince: degradedAt,
+		},
+	}, agentInspectOptions{
+		Verbose: false,
+		Color:   false,
+		Now:     now,
+	})
+	inspectOut := inspectBuf.String()
+	if !strings.Contains(inspectOut, "state=degraded (for 4m)") {
+		t.Fatalf("tawl agents inspect missing 'state=degraded (for 4m)':\n%s", inspectOut)
+	}
+	if !strings.Contains(inspectOut, "Last error:    async snapshot failed: simulated outage") {
+		t.Fatalf("tawl agents inspect missing Last error:\n%s", inspectOut)
 	}
 }

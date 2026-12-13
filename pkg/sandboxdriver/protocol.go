@@ -54,6 +54,7 @@ const (
 	MethodFSEdit     = "fs.edit"
 	MethodFSUpload   = "fs.upload"
 	MethodFSDownload = "fs.download"
+	MethodFSManifest = "fs.manifest"
 
 	MethodPTYOpen   = "pty.open"
 	MethodPTYWrite  = "pty.write"
@@ -356,6 +357,7 @@ type Capabilities struct {
 	Exec                      bool   `json:"exec"`
 	Upload                    bool   `json:"upload"`
 	Download                  bool   `json:"download"`
+	Manifest                  bool   `json:"manifest,omitempty"`
 	PTY                       bool   `json:"pty"`
 	SuspendResume             bool   `json:"suspend_resume"`
 	PushState                 bool   `json:"push_state"`
@@ -446,6 +448,9 @@ type CreateSandboxResp struct {
 // StatusSandboxReq queries authoritative sandbox state (sandbox.status).
 type StatusSandboxReq struct {
 	SandboxID string `json:"sandbox_id"`
+	// RemoteRef optionally carries the driver-returned control-plane reference so a freshly
+	// restarted driver subprocess can re-attach to a surviving remote sandbox after daemon crash.
+	RemoteRef string `json:"remote_ref,omitempty"`
 }
 
 // StatusSandboxResp reports authoritative sandbox state (sandbox.status).
@@ -607,6 +612,33 @@ type FSDownloadResp struct {
 	DataB64   string          `json:"data_b64,omitempty"`
 	Entries   []DownloadEntry `json:"entries,omitempty"`
 	SHA256    string          `json:"sha256,omitempty"`
+	Truncated bool            `json:"truncated,omitempty"`
+}
+
+// FSManifestReq walks a workspace without following symlinks and returns entry metadata
+// and SHA-256 content digests with no file payload bytes (fs.manifest).
+type FSManifestReq struct {
+	SandboxID           string   `json:"sandbox_id"`
+	Paths               []string `json:"paths,omitempty"`
+	IncludeGitInternals bool     `json:"include_git_internals,omitempty"`
+	IgnoreDirs          []string `json:"ignore_dirs,omitempty"`
+	MaxEntries          int      `json:"max_entries,omitempty"`
+}
+
+// ManifestEntry describes metadata and content digest for a single file, symlink,
+// directory, or special entry captured during fs.manifest without file payload bytes.
+type ManifestEntry struct {
+	Path          string `json:"path"`
+	Kind          string `json:"kind"` // "file" | "symlink" | "dir" | "other"
+	Mode          uint32 `json:"mode,omitempty"`
+	Size          int64  `json:"size,omitempty"`
+	SHA256        string `json:"sha256,omitempty"`
+	SymlinkTarget string `json:"symlink_target,omitempty"`
+}
+
+// FSManifestResp returns metadata-only workspace entries captured by fs.manifest.
+type FSManifestResp struct {
+	Entries   []ManifestEntry `json:"entries,omitempty"`
 	Truncated bool            `json:"truncated,omitempty"`
 }
 

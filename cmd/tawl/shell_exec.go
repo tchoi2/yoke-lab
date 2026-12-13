@@ -464,6 +464,8 @@ finished:
 			_, _ = fmt.Fprintf(stderr, "Shell snapshot warning: %s\n", sanitizeForTerminal(exitFrame.Error))
 		} else if exitFrame.SnapshotID != "" {
 			_, _ = fmt.Fprintf(stderr, "Shell closed (snapshot %s).\n", sanitizeForTerminal(exitFrame.SnapshotID))
+		} else {
+			_, _ = fmt.Fprintln(stderr, "Shell closed (snapshot queued in background).")
 		}
 		if exitFrame.Reason == "pty_exit" && exitFrame.ExitCode != 0 {
 			return &exitError{code: exitFrame.ExitCode, silent: true}

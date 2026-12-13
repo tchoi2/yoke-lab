@@ -104,6 +104,7 @@ type Store interface {
 	UpdateEnvironmentRemoteRef(envID, remoteRef, state, lastErr string, now time.Time) error
 	UpdateEnvironmentBindingFenced(fence LeaderFence, envID, sandboxID, remoteRef, state, lastErr string, now time.Time) error
 	UpdateEnvironmentLastSnapshot(fence LeaderFence, envID, snapshotID string, now time.Time) error
+	SetEnvironmentSnapshotPendingFenced(fence LeaderFence, envID string, pending bool, now time.Time) error
 	ListRemoteAgentsForReconcile() ([]RemoteAgentEnvironment, error)
 	ListRemoteEnvironmentsWithErrors() ([]RemoteAgentEnvironment, error)
 	ReconcileRemoteAgentOnStartup(fence LeaderFence, agentID, envID string, now time.Time) error

@@ -238,9 +238,12 @@ func (o *Orchestrator) Terminate(ctx context.Context, agentID string) error {
 	if herr := o.checkNotHeld(agt.ID, agt.State); herr != nil {
 		return herr
 	}
-	// B1: NEVER hold agentReconcileLock while closing/cancelling shells (an opening shell may
+	// B1: NEVER hold agentReconcileLock while cancelling opening shells (an opening shell may
 	// need agentReconcileLock inside ensureRemoteSandboxForTurn / markWokenRemoteAgentIdleWarm).
-	o.closeShellsForAgent(agt.ID, "agent_terminated", false)
+	// R5: only cancel opening shells here; do NOT close already-open shells with skipSnapshot=true
+	// until after all early-return checks (checkNotHeld, adp.Terminate) succeed and Terminate is
+	// committed to snapshotBeforeTerminate!
+	o.cancelOpeningShellsForAgent(agt.ID, "agent_terminated")
 
 	var agentMu *sync.Mutex
 	if aid != "" {
@@ -273,9 +276,17 @@ func (o *Orchestrator) Terminate(ctx context.Context, agentID string) error {
 			_ = adp.Sleep(ctx, agt.ID)
 		}
 	}
+	// R5 + S2: now past all early returns and committed to snapshotBeforeTerminate.
+	// Safe to call closeShellsForAgent under agentReconcileLock here because opening shells
+	// (the only shell path that can acquire agentReconcileLock) were already cancelled via
+	// cancelOpeningShellsForAgent before locking agentMu.
+	o.closeShellsForAgent(agt.ID, "agent_terminated", true)
+	o.drainAndStopSnapshotCoord(ctx, agt.ID)
 	// Fix #4b: attempt a best-effort Zone 1 snapshot before forcefully destroying a live remote sandbox,
 	// recording any failure as a C6 agent event + durable outbox notice + env.LastError so lost work is visible.
 	snapErr, snapNotice := o.snapshotBeforeTerminate(ctx, agt)
+	// R4: drain/release any coordinator created by a racing late exec during snapshotBeforeTerminate.
+	o.drainAndStopSnapshotCoord(ctx, agt.ID)
 	reapNote := ""
 	if snapErr != nil {
 		reapNote = "terminate snapshot failed (unsnapshotted work may be lost): " + snapErr.Error()
@@ -311,15 +322,22 @@ func (o *Orchestrator) CancelTask(ctx context.Context, taskID string) (store.Tas
 	return task, err
 }
 
+// RetireOptions configures optional safety overrides when retiring an agent.
+type RetireOptions struct {
+	// DiscardUnsnapshotted forces retirement and sandbox destruction even when
+	// remote mutations are unsnapshotted/degraded, explicitly recording work_lost.
+	DiscardUnsnapshotted bool
+}
+
 // PrepareRetire validates child_policy (failing closed on reject_if_active BEFORE stopping handles)
 // and cancels/sleeps any live managed adapter handles in the retire set WITHOUT deleting Zone 1
 // snapshots (snapshots are deleted strictly after store.RetireAgent commits).
 func (o *Orchestrator) PrepareRetire(ctx context.Context, agentID string, childPolicy store.RetireChildPolicy) (store.RetireChildPolicy, error) {
-	policy, _, err := o.prepareRetireWithTargets(ctx, agentID, childPolicy)
+	policy, _, err := o.prepareRetireWithTargets(ctx, agentID, childPolicy, RetireOptions{})
 	return policy, err
 }
 
-func (o *Orchestrator) prepareRetireWithTargets(ctx context.Context, agentID string, childPolicy store.RetireChildPolicy) (store.RetireChildPolicy, []string, error) {
+func (o *Orchestrator) prepareRetireWithTargets(ctx context.Context, agentID string, childPolicy store.RetireChildPolicy, opts RetireOptions) (store.RetireChildPolicy, []string, error) {
 	policy, err := store.ValidateRetireChildPolicy(childPolicy)
 	if err != nil {
 		return "", nil, err
@@ -353,10 +371,74 @@ func (o *Orchestrator) prepareRetireWithTargets(ctx context.Context, agentID str
 			return "", nil, herr
 		}
 	}
+
+	// Amendment A4: before destroying any remote sandbox in the retire set, ensure all
+	// remote mutations are covered by a verified Zone 1 snapshot (waiting a bounded duration
+	// and attempting recovery if degraded). If still uncovered and !DiscardUnsnapshotted, fail
+	// closed with a clear error naming --discard-unsnapshotted!
+	for _, t := range targets {
+		env, isRemote, eerr := o.agentRemoteEnv(t.ID)
+		if eerr != nil || !isRemote {
+			continue
+		}
+		st := o.RemoteSnapshotState(t.ID)
+		hasUncovered := st.CoveredSeq < st.MutationSeq || st.InFlight || st.Queued || !st.DegradedSince.IsZero()
+		if !hasUncovered && (env.State == "degraded" || env.SnapshotPending) && o.LiveRemoteSandboxID(t.ID) != "" {
+			hasUncovered = true
+		}
+		if !hasUncovered {
+			continue
+		}
+		if !opts.DiscardUnsnapshotted {
+			if st.CoveredSeq < st.MutationSeq && !st.InFlight && !st.DegradedSince.IsZero() {
+				o.kickImmediateRecoverySnapshotIfDegraded(t.ID)
+			} else if st.CoveredSeq == st.MutationSeq && (env.State == "degraded" || env.SnapshotPending) && o.LiveRemoteSandboxID(t.ID) != "" {
+				// Environment was persisted degraded or snapshot_pending (e.g. from a prior failed snapshot); attempt one recovery snapshot.
+				o.scheduleAsyncSnapshot(t.ID, o.LiveRemoteSandboxID(t.ID), env.RemoteRef, "capturing recovery snapshot before retire")
+			}
+			if werr := o.waitForSnapshotCoverage(ctx, t.ID, 0); werr != nil {
+				return "", nil, fmt.Errorf(
+					"agent %q has unsnapshotted remote changes (%v); wait for snapshot recovery or retry with --discard-unsnapshotted to force destroy and record work_lost: %w",
+					t.ID, werr, ErrUnsnapshottedWork,
+				)
+			}
+			continue
+		}
+
+		// Explicit --discard-unsnapshotted: record work_lost via the existing mechanism before teardown!
+		now := o.now()
+		liveSbID := firstNonEmpty(o.LiveRemoteSandboxID(t.ID), env.SandboxID)
+		reason := firstNonEmpty(st.LastErr, env.LastError, fmt.Sprintf("covered_seq=%d < mutation_seq=%d", st.CoveredSeq, st.MutationSeq))
+		summary := fmt.Sprintf("discard_unsnapshotted (sandbox=%s): %s", liveSbID, reason)
+		if fence, ok := o.leader.Fence(); ok {
+			_ = o.cfg.Store.MarkEnvironmentWorkLost(fence, env.ID, "discard_unsnapshotted", summary, now)
+			_ = o.cfg.Store.SetEnvironmentSnapshotPendingFenced(fence, env.ID, false, now)
+		}
+		if o.cfg.EventSink != nil {
+			o.cfg.EventSink.EmitEvent(adapter.Event{
+				SchemaVersion: adapter.SchemaVersionC6,
+				Timestamp:     now,
+				Layer:         adapter.LayerWorkspace,
+				Type:          "remote.retire_discard_unsnapshotted",
+				AgentID:       t.ID,
+				SessionID:     t.ActiveSessionID,
+				Harness:       t.Harness,
+				Trusted:       true,
+				Payload: map[string]any{
+					"workspace_id": env.WorkspaceID,
+					"sandbox_id":   liveSbID,
+					"work_lost":    true,
+					"reason":       reason,
+				},
+			})
+		}
+	}
+
 	targetIDs := make([]string, 0, len(targets))
 	for _, t := range targets {
 		targetIDs = append(targetIDs, t.ID)
 		o.closeShellsForAgent(t.ID, "agent_retired", true)
+		o.drainAndStopSnapshotCoord(ctx, t.ID)
 		o.mu.Lock()
 		h, live := o.awake[t.ID]
 		_, inflight := o.inFlight[t.ID]
@@ -381,17 +463,15 @@ func (o *Orchestrator) prepareRetireWithTargets(ctx context.Context, agentID str
 	return policy, targetIDs, nil
 }
 
-// RetireAgentWithCommit unifies direct Orchestrator.RetireAgent and the HTTP API retire
-// endpoint onto ONE shared post-commit cleanup code path (Fix #7): live handles are prepared
-// first without deleting snapshots, commitFn atomically commits retirement, and Zone 1 remote
-// workspace snapshots/worktrees/manifests are deleted strictly AFTER commitFn returns nil.
-func (o *Orchestrator) RetireAgentWithCommit(
+// RetireAgentWithOptions extends RetireAgentWithCommit with RetireOptions (e.g. DiscardUnsnapshotted).
+func (o *Orchestrator) RetireAgentWithOptions(
 	ctx context.Context,
 	agentID string,
 	childPolicy store.RetireChildPolicy,
+	opts RetireOptions,
 	commitFn func(store.RetireChildPolicy) (store.Agent, error),
 ) (store.Agent, error) {
-	policy, targetIDs, err := o.prepareRetireWithTargets(ctx, agentID, childPolicy)
+	policy, targetIDs, err := o.prepareRetireWithTargets(ctx, agentID, childPolicy, opts)
 	if err != nil {
 		return store.Agent{}, err
 	}
@@ -411,6 +491,19 @@ func (o *Orchestrator) RetireAgentWithCommit(
 		o.deleteAgentEventChannel(tid)
 	}
 	return retired, nil
+}
+
+// RetireAgentWithCommit unifies direct Orchestrator.RetireAgent and the HTTP API retire
+// endpoint onto ONE shared post-commit cleanup code path (Fix #7): live handles are prepared
+// first without deleting snapshots, commitFn atomically commits retirement, and Zone 1 remote
+// workspace snapshots/worktrees/manifests are deleted strictly AFTER commitFn returns nil.
+func (o *Orchestrator) RetireAgentWithCommit(
+	ctx context.Context,
+	agentID string,
+	childPolicy store.RetireChildPolicy,
+	commitFn func(store.RetireChildPolicy) (store.Agent, error),
+) (store.Agent, error) {
+	return o.RetireAgentWithOptions(ctx, agentID, childPolicy, RetireOptions{}, commitFn)
 }
 
 // RetireAgent tears down live managed handles, atomically retires agent(s) in store.Store,

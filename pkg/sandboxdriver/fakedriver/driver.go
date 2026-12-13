@@ -59,6 +59,7 @@ type Config struct {
 	DisableNamedEgressProfiles      bool   // Disable named_egress_profiles capability (rejects non-empty egress_profile with -32002).
 	DisableGitWorkspace             bool   // Advertise git_workspace=false and reject as_git_bundle/include_git_internals with -32002.
 	OmitGitWorkspaceCapability      bool   // Omit capabilities.git_workspace (nil) to simulate legacy v1 drivers.
+	DisableManifest                 bool   // Disable manifest capability (rejects fs.manifest with -32002; exercises fallback to full fs.download).
 	EnableEgressCredentialInjection bool   // Advertise egress_credential_injection=true and accept delegate_egress_credentials=true.
 
 	// Fault injection controls for testing fail-closed Zone 1 supervision.
@@ -152,6 +153,7 @@ type Driver struct {
 var (
 	_ sandboxdriver.Handler             = (*Driver)(nil)
 	_ sandboxdriver.StreamResumeHandler = (*Driver)(nil)
+	_ sandboxdriver.ManifestHandler     = (*Driver)(nil)
 )
 
 // New creates a new fake sandbox driver instance.
@@ -248,6 +250,7 @@ func RunCLI(args []string, in io.Reader, out io.Writer, errOut io.Writer) error 
 	disableNamedEgress := fs.Bool("disable-named-egress-profiles", false, "Disable named_egress_profiles capability (rejects non-empty egress_profile with -32002)")
 	disableGitWorkspace := fs.Bool("disable-git-workspace", false, "Advertise git_workspace=false and reject as_git_bundle/include_git_internals with -32002")
 	omitGitWorkspace := fs.Bool("omit-git-workspace", false, "Omit capabilities.git_workspace (nil) to simulate legacy v1 drivers")
+	disableManifest := fs.Bool("disable-manifest", false, "Disable manifest capability (rejects fs.manifest with -32002)")
 	enableEgressCreds := fs.Bool("enable-egress-credential-injection", false, "Advertise egress_credential_injection=true and accept delegate_egress_credentials=true")
 	faultStatusErr := fs.Bool("fault-status-error", false, "Fault injection: return RPC error on sandbox.status")
 	faultStatusMalformed := fs.Bool("fault-status-malformed", false, "Fault injection: return invalid state on sandbox.status")
@@ -300,6 +303,7 @@ func RunCLI(args []string, in io.Reader, out io.Writer, errOut io.Writer) error 
 	cfg.DisableNamedEgressProfiles = *disableNamedEgress
 	cfg.DisableGitWorkspace = *disableGitWorkspace
 	cfg.OmitGitWorkspaceCapability = *omitGitWorkspace
+	cfg.DisableManifest = *disableManifest
 	cfg.EnableEgressCredentialInjection = *enableEgressCreds
 	cfg.FaultStatusError = *faultStatusErr
 	cfg.FaultStatusMalformed = *faultStatusMalformed
@@ -341,6 +345,7 @@ func (d *Driver) Handshake(_ context.Context, req sandboxdriver.HandshakeReq) (s
 			Exec:                      true,
 			Upload:                    true,
 			Download:                  true,
+			Manifest:                  !d.cfg.DisableManifest,
 			PTY:                       true,
 			SuspendResume:             d.cfg.SupportSuspendResume,
 			PushState:                 d.cfg.SupportPushState,
@@ -1257,11 +1262,11 @@ func (d *Driver) FSDownload(ctx context.Context, req sandboxdriver.FSDownloadReq
 	}
 
 	if fullWalk {
-		if err := walkWorkspaceSnapshot(sb.workDir, ignoreSet, remaining, appendEntry); err != nil {
+		if err := walkWorkspaceSnapshot(sb.workDir, ignoreSet, false, remaining, appendEntry); err != nil {
 			return sandboxdriver.FSDownloadResp{}, err
 		}
 		if req.IncludeGitInternals && !truncated {
-			if err := captureRemoteGitInternals(sb.workDir, "", remaining, appendEntry); err != nil {
+			if err := captureRemoteGitInternals(sb.workDir, "", false, remaining, appendEntry); err != nil {
 				return sandboxdriver.FSDownloadResp{}, err
 			}
 		}
@@ -1287,17 +1292,17 @@ func (d *Driver) FSDownload(ctx context.Context, req sandboxdriver.FSDownloadReq
 			}
 			if info.IsDir() {
 				skipDotGit := path.Join(rel, ".git")
-				if err := walkSubtree(sb.workDir, target, rel, skipDotGit, ignoreSet, remaining, appendEntry); err != nil {
+				if err := walkSubtree(sb.workDir, target, rel, skipDotGit, ignoreSet, false, remaining, appendEntry); err != nil {
 					return sandboxdriver.FSDownloadResp{}, err
 				}
 				if req.IncludeGitInternals && !truncated {
-					if err := captureRemoteGitInternals(target, rel, remaining, appendEntry); err != nil {
+					if err := captureRemoteGitInternals(target, rel, false, remaining, appendEntry); err != nil {
 						return sandboxdriver.FSDownloadResp{}, err
 					}
 				}
 				continue
 			}
-			ent, rawLen, berr := buildDownloadEntry(target, rel, info, remaining())
+			ent, rawLen, berr := buildDownloadEntry(target, rel, info, false, remaining())
 			if berr != nil {
 				return sandboxdriver.FSDownloadResp{}, berr
 			}
@@ -1318,6 +1323,112 @@ func (d *Driver) FSDownload(ctx context.Context, req sandboxdriver.FSDownloadReq
 	}, nil
 }
 
+// FSManifest performs a non-symlink-following workspace walk returning metadata and
+// SHA-256 digests with zero file payload bytes.
+func (d *Driver) FSManifest(_ context.Context, req sandboxdriver.FSManifestReq) (sandboxdriver.FSManifestResp, error) {
+	if d.cfg.DisableManifest {
+		return sandboxdriver.FSManifestResp{}, fmt.Errorf("%w: manifest capability is disabled", sandboxdriver.ErrNotSupported)
+	}
+	if d.cfg.DisableGitWorkspace && req.IncludeGitInternals {
+		return sandboxdriver.FSManifestResp{}, fmt.Errorf("%w: git_workspace capability is disabled", sandboxdriver.ErrNotSupported)
+	}
+	if req.MaxEntries < 0 {
+		return sandboxdriver.FSManifestResp{}, fmt.Errorf("%w: max_entries must be non-negative", sandboxdriver.ErrInvalidParams)
+	}
+	sb, wasDestroyed, err := d.getSandbox(req.SandboxID)
+	if err != nil {
+		return sandboxdriver.FSManifestResp{}, err
+	}
+	if wasDestroyed {
+		return sandboxdriver.FSManifestResp{}, fmt.Errorf("%w: sandbox %q destroyed", sandboxdriver.ErrNotFound, req.SandboxID)
+	}
+
+	ignoreSet := normalizeIgnoreList(req.IgnoreDirs)
+	var entries []sandboxdriver.ManifestEntry
+	truncated := false
+
+	unlimited := func() int64 { return 1<<62 - 1 }
+	appendEntry := func(e sandboxdriver.DownloadEntry, rawLen int64) bool {
+		if req.MaxEntries > 0 && len(entries) >= req.MaxEntries {
+			truncated = true
+			return false
+		}
+		entries = append(entries, sandboxdriver.ManifestEntry{
+			Path:          e.Path,
+			Kind:          e.Kind,
+			Mode:          e.Mode,
+			Size:          rawLen,
+			SHA256:        e.SHA256,
+			SymlinkTarget: e.SymlinkTarget,
+		})
+		return true
+	}
+
+	fullWalk := len(req.Paths) == 0
+	if len(req.Paths) == 1 && (strings.TrimSpace(req.Paths[0]) == "" || strings.TrimSpace(req.Paths[0]) == ".") {
+		fullWalk = true
+	}
+
+	if fullWalk {
+		if err := walkWorkspaceSnapshot(sb.workDir, ignoreSet, true, unlimited, appendEntry); err != nil {
+			return sandboxdriver.FSManifestResp{}, err
+		}
+		if req.IncludeGitInternals && !truncated {
+			if err := captureRemoteGitInternals(sb.workDir, "", true, unlimited, appendEntry); err != nil {
+				return sandboxdriver.FSManifestResp{}, err
+			}
+		}
+	} else {
+		seen := make(map[string]bool)
+		for _, p := range req.Paths {
+			target, rerr := resolveWithinWorkspaceAllowSymlinkLeaf(sb.workDir, p)
+			if rerr != nil {
+				return sandboxdriver.FSManifestResp{}, rerr
+			}
+			relFS, _ := filepath.Rel(sb.workDir, target)
+			rel := filepath.ToSlash(relFS)
+			if seen[rel] {
+				continue
+			}
+			seen[rel] = true
+			info, serr := os.Lstat(target)
+			if serr != nil {
+				if errors.Is(serr, os.ErrNotExist) {
+					return sandboxdriver.FSManifestResp{}, fmt.Errorf("%w: %s", sandboxdriver.ErrNotFound, p)
+				}
+				return sandboxdriver.FSManifestResp{}, serr
+			}
+			if info.IsDir() {
+				skipDotGit := path.Join(rel, ".git")
+				if err := walkSubtree(sb.workDir, target, rel, skipDotGit, ignoreSet, true, unlimited, appendEntry); err != nil {
+					return sandboxdriver.FSManifestResp{}, err
+				}
+				if req.IncludeGitInternals && !truncated {
+					if err := captureRemoteGitInternals(target, rel, true, unlimited, appendEntry); err != nil {
+						return sandboxdriver.FSManifestResp{}, err
+					}
+				}
+				continue
+			}
+			ent, rawLen, berr := buildDownloadEntry(target, rel, info, true, unlimited())
+			if berr != nil {
+				return sandboxdriver.FSManifestResp{}, berr
+			}
+			if !appendEntry(ent, rawLen) {
+				break
+			}
+		}
+	}
+
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].Path < entries[j].Path
+	})
+	return sandboxdriver.FSManifestResp{
+		Entries:   entries,
+		Truncated: truncated,
+	}, nil
+}
+
 func validateBundleRefArg(ref string) error {
 	if ref == "" {
 		return errors.New("base_ref must be non-empty")
@@ -1333,11 +1444,11 @@ func validateBundleRefArg(ref string) error {
 	return nil
 }
 
-func walkWorkspaceSnapshot(workDir string, ignoreSet map[string]bool, remaining func() int64, emit func(sandboxdriver.DownloadEntry, int64) bool) error {
-	return walkSubtree(workDir, workDir, "", ".git", ignoreSet, remaining, emit)
+func walkWorkspaceSnapshot(workDir string, ignoreSet map[string]bool, manifestOnly bool, remaining func() int64, emit func(sandboxdriver.DownloadEntry, int64) bool) error {
+	return walkSubtree(workDir, workDir, "", ".git", ignoreSet, manifestOnly, remaining, emit)
 }
 
-func walkSubtree(workDir, curDir, relPrefix, skipDotGit string, ignoreSet map[string]bool, remaining func() int64, emit func(sandboxdriver.DownloadEntry, int64) bool) error {
+func walkSubtree(workDir, curDir, relPrefix, skipDotGit string, ignoreSet map[string]bool, manifestOnly bool, remaining func() int64, emit func(sandboxdriver.DownloadEntry, int64) bool) error {
 	des, err := os.ReadDir(curDir)
 	if err != nil {
 		return err
@@ -1367,7 +1478,7 @@ func walkSubtree(workDir, curDir, relPrefix, skipDotGit string, ignoreSet map[st
 				beforeCount++
 				return emit(e, rawLen)
 			}
-			if err := walkSubtree(workDir, full, rel, skipDotGit, ignoreSet, remaining, emitWrap); err != nil {
+			if err := walkSubtree(workDir, full, rel, skipDotGit, ignoreSet, manifestOnly, remaining, emitWrap); err != nil {
 				return err
 			}
 			if beforeCount == 0 && (looksLikeGitVariant(rel) || strings.ContainsRune(rel, '\\')) {
@@ -1381,7 +1492,7 @@ func walkSubtree(workDir, curDir, relPrefix, skipDotGit string, ignoreSet map[st
 			}
 			continue
 		}
-		ent, rawLen, berr := buildDownloadEntry(full, rel, info, remaining())
+		ent, rawLen, berr := buildDownloadEntry(full, rel, info, manifestOnly, remaining())
 		if berr != nil {
 			return berr
 		}
@@ -1395,7 +1506,7 @@ func walkSubtree(workDir, curDir, relPrefix, skipDotGit string, ignoreSet map[st
 // captureRemoteGitInternals traverses `.git/` strictly through os.OpenRoot handles
 // without following any intermediate or leaf symlinks, preventing compromised
 // sandboxes from reading files outside the workspace via symlinked `.git/` subdirs.
-func captureRemoteGitInternals(workDir, logicalBase string, remaining func() int64, emit func(sandboxdriver.DownloadEntry, int64) bool) error {
+func captureRemoteGitInternals(workDir, logicalBase string, manifestOnly bool, remaining func() int64, emit func(sandboxdriver.DownloadEntry, int64) bool) error {
 	dotGit := filepath.Join(workDir, ".git")
 	info, err := os.Lstat(dotGit)
 	if err != nil {
@@ -1408,7 +1519,7 @@ func captureRemoteGitInternals(workDir, logicalBase string, remaining func() int
 	if logicalBase != "" && logicalBase != "." {
 		dotGitLogical = path.Join(logicalBase, ".git")
 	}
-	rootEnt, rawLen, err := buildDownloadEntry(dotGit, dotGitLogical, info, remaining())
+	rootEnt, rawLen, err := buildDownloadEntry(dotGit, dotGitLogical, info, manifestOnly, remaining())
 	if err != nil {
 		return err
 	}
@@ -1440,7 +1551,7 @@ func captureRemoteGitInternals(workDir, logicalBase string, remaining func() int
 		"worktrees",
 	}
 	for _, rel := range fixedTargets {
-		ok, ierr := inspectFixedGitInternal(dotGitRoot, rel, dotGitLogical, remaining, emit)
+		ok, ierr := inspectFixedGitInternal(dotGitRoot, rel, dotGitLogical, manifestOnly, remaining, emit)
 		if ierr != nil {
 			return ierr
 		}
@@ -1459,7 +1570,7 @@ func captureRemoteGitInternals(workDir, logicalBase string, remaining func() int
 			}
 			return lerr
 		}
-		ent, rl, berr := buildDownloadEntryFromRoot(dotGitRoot, sub, subLogical, fi, remaining())
+		ent, rl, berr := buildDownloadEntryFromRoot(dotGitRoot, sub, subLogical, fi, manifestOnly, remaining())
 		if berr != nil {
 			return berr
 		}
@@ -1471,7 +1582,7 @@ func captureRemoteGitInternals(workDir, logicalBase string, remaining func() int
 			if oerr != nil {
 				return oerr
 			}
-			werr := walkGitInternalSubdirRoot(subRoot, subLogical, remaining, emit)
+			werr := walkGitInternalSubdirRoot(subRoot, subLogical, manifestOnly, remaining, emit)
 			_ = subRoot.Close()
 			if werr != nil {
 				return werr
@@ -1485,6 +1596,7 @@ func inspectFixedGitInternal(
 	root *os.Root,
 	rel string,
 	dotGitLogical string,
+	manifestOnly bool,
 	remaining func() int64,
 	emit func(sandboxdriver.DownloadEntry, int64) bool,
 ) (bool, error) {
@@ -1529,7 +1641,7 @@ func inspectFixedGitInternal(
 		}
 		return false, err
 	}
-	ent, rl, err := buildDownloadEntryFromRoot(cur, leaf, path.Join(dotGitLogical, rel), fi, remaining())
+	ent, rl, err := buildDownloadEntryFromRoot(cur, leaf, path.Join(dotGitLogical, rel), fi, manifestOnly, remaining())
 	if err != nil {
 		return false, err
 	}
@@ -1539,6 +1651,7 @@ func inspectFixedGitInternal(
 func walkGitInternalSubdirRoot(
 	dirRoot *os.Root,
 	logicalPrefix string,
+	manifestOnly bool,
 	remaining func() int64,
 	emit func(sandboxdriver.DownloadEntry, int64) bool,
 ) error {
@@ -1559,7 +1672,7 @@ func walkGitInternalSubdirRoot(
 		if lerr != nil {
 			return lerr
 		}
-		ent, rl, berr := buildDownloadEntryFromRoot(dirRoot, name, logical, fi, remaining())
+		ent, rl, berr := buildDownloadEntryFromRoot(dirRoot, name, logical, fi, manifestOnly, remaining())
 		if berr != nil {
 			return berr
 		}
@@ -1571,7 +1684,7 @@ func walkGitInternalSubdirRoot(
 			if oerr != nil {
 				return oerr
 			}
-			werr := walkGitInternalSubdirRoot(subRoot, logical, remaining, emit)
+			werr := walkGitInternalSubdirRoot(subRoot, logical, manifestOnly, remaining, emit)
 			_ = subRoot.Close()
 			if werr != nil {
 				return werr
@@ -1581,7 +1694,7 @@ func walkGitInternalSubdirRoot(
 	return nil
 }
 
-func buildDownloadEntryFromRoot(root *os.Root, name, logicalPath string, info fs.FileInfo, maxRead int64) (sandboxdriver.DownloadEntry, int64, error) {
+func buildDownloadEntryFromRoot(root *os.Root, name, logicalPath string, info fs.FileInfo, manifestOnly bool, maxRead int64) (sandboxdriver.DownloadEntry, int64, error) {
 	ent := sandboxdriver.DownloadEntry{
 		Path: logicalPath,
 		Mode: uint32(info.Mode().Perm()),
@@ -1599,7 +1712,7 @@ func buildDownloadEntryFromRoot(root *os.Root, name, logicalPath string, info fs
 		ent.Kind = "dir"
 		return ent, 0, nil
 	case info.Mode().IsRegular():
-		if info.Size() > maxRead {
+		if !manifestOnly && info.Size() > maxRead {
 			return ent, maxRead + 1, nil
 		}
 		f, err := root.Open(name)
@@ -1614,6 +1727,17 @@ func buildDownloadEntryFromRoot(root *os.Root, name, logicalPath string, info fs
 		if !finfo.Mode().IsRegular() || !os.SameFile(info, finfo) {
 			_ = f.Close()
 			return sandboxdriver.DownloadEntry{}, 0, fmt.Errorf("file changed during capture: %s", logicalPath)
+		}
+		if manifestOnly {
+			h := sha256.New()
+			n, cerr := io.Copy(h, f)
+			_ = f.Close()
+			if cerr != nil {
+				return sandboxdriver.DownloadEntry{}, 0, cerr
+			}
+			ent.Kind = "file"
+			ent.SHA256 = hex.EncodeToString(h.Sum(nil))
+			return ent, n, nil
 		}
 		data, rerr := io.ReadAll(io.LimitReader(f, maxRead+1))
 		_ = f.Close()
@@ -1634,7 +1758,7 @@ func buildDownloadEntryFromRoot(root *os.Root, name, logicalPath string, info fs
 	}
 }
 
-func buildDownloadEntry(fullPath, logicalPath string, info fs.FileInfo, maxRead int64) (sandboxdriver.DownloadEntry, int64, error) {
+func buildDownloadEntry(fullPath, logicalPath string, info fs.FileInfo, manifestOnly bool, maxRead int64) (sandboxdriver.DownloadEntry, int64, error) {
 	ent := sandboxdriver.DownloadEntry{
 		Path: logicalPath,
 		Mode: uint32(info.Mode().Perm()),
@@ -1652,7 +1776,7 @@ func buildDownloadEntry(fullPath, logicalPath string, info fs.FileInfo, maxRead 
 		ent.Kind = "dir"
 		return ent, 0, nil
 	case info.Mode().IsRegular():
-		if info.Size() > maxRead {
+		if !manifestOnly && info.Size() > maxRead {
 			return ent, maxRead + 1, nil
 		}
 		f, err := os.Open(fullPath)
@@ -1667,6 +1791,17 @@ func buildDownloadEntry(fullPath, logicalPath string, info fs.FileInfo, maxRead 
 		if !finfo.Mode().IsRegular() || !os.SameFile(info, finfo) {
 			_ = f.Close()
 			return sandboxdriver.DownloadEntry{}, 0, fmt.Errorf("file changed during capture: %s", logicalPath)
+		}
+		if manifestOnly {
+			h := sha256.New()
+			n, cerr := io.Copy(h, f)
+			_ = f.Close()
+			if cerr != nil {
+				return sandboxdriver.DownloadEntry{}, 0, cerr
+			}
+			ent.Kind = "file"
+			ent.SHA256 = hex.EncodeToString(h.Sum(nil))
+			return ent, n, nil
 		}
 		data, rerr := io.ReadAll(io.LimitReader(f, maxRead+1))
 		_ = f.Close()

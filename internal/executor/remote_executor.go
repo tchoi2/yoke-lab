@@ -44,7 +44,10 @@ type RemoteExecutor struct {
 	defaultOutputCap int
 }
 
-var _ WorkspaceExecutor = (*RemoteExecutor)(nil)
+var (
+	_ WorkspaceExecutor = (*RemoteExecutor)(nil)
+	_ ManifestExecutor  = (*RemoteExecutor)(nil)
+)
 
 // NewRemoteExecutor binds a RemoteExecutor to an active sandboxdriver.Client and sandboxID.
 func NewRemoteExecutor(client *sandboxdriver.Client, sandboxID string, opts ...RemoteExecutorOption) (*RemoteExecutor, error) {
@@ -93,6 +96,18 @@ func (r *RemoteExecutor) SupportsGitWorkspace() bool {
 		return hs.Capabilities.SupportsGitWorkspace()
 	}
 	return true
+}
+
+// SupportsManifest reports whether the backing sandbox driver advertises the
+// optional two-phase fs.manifest capability.
+func (r *RemoteExecutor) SupportsManifest() bool {
+	if r == nil || r.client == nil {
+		return false
+	}
+	if hs, ok := r.client.HandshakeInfo(); ok {
+		return hs.Capabilities.Manifest
+	}
+	return false
 }
 
 func (r *RemoteExecutor) checkAlive() error {
@@ -359,6 +374,47 @@ func (r *RemoteExecutor) Download(ctx context.Context, req DownloadReq) (Downloa
 				}
 			}
 			out.Entries[i] = de
+		}
+	}
+	return out, nil
+}
+
+// Manifest executes a capability-gated metadata-only workspace walk (fs.manifest)
+// returning entry metadata and SHA-256 digests without file payload bytes.
+func (r *RemoteExecutor) Manifest(ctx context.Context, req ManifestReq) (ManifestResp, error) {
+	if err := r.checkAlive(); err != nil {
+		return ManifestResp{}, err
+	}
+	if !r.SupportsManifest() {
+		return ManifestResp{}, fmt.Errorf("remote sandbox driver does not support manifest capability: %w", ErrNotSupported)
+	}
+	if req.IncludeGitInternals && !r.SupportsGitWorkspace() {
+		return ManifestResp{}, fmt.Errorf("remote sandbox driver does not support git_workspace capability: %w", ErrNotSupported)
+	}
+	resp, err := r.client.FSManifest(ctx, sandboxdriver.FSManifestReq{
+		SandboxID:           r.sandboxID,
+		Paths:               req.Paths,
+		IncludeGitInternals: req.IncludeGitInternals,
+		IgnoreDirs:          req.IgnoreDirs,
+		MaxEntries:          req.MaxEntries,
+	})
+	if err != nil {
+		return ManifestResp{}, err
+	}
+	out := ManifestResp{
+		Truncated: resp.Truncated,
+	}
+	if len(resp.Entries) > 0 {
+		out.Entries = make([]ManifestEntry, len(resp.Entries))
+		for i, e := range resp.Entries {
+			out.Entries[i] = ManifestEntry{
+				Path:          e.Path,
+				Kind:          e.Kind,
+				Mode:          e.Mode,
+				Size:          e.Size,
+				SHA256:        e.SHA256,
+				SymlinkTarget: e.SymlinkTarget,
+			}
 		}
 	}
 	return out, nil

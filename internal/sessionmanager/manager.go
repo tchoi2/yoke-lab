@@ -111,15 +111,16 @@ type ReapPendingEnvironment struct {
 // RemoteEnvironmentError summarizes a remote environment with a persisted
 // last_error (error, degraded, or sleeping after a failed turn/launch) for GET /v1/status.
 type RemoteEnvironmentError struct {
-	AgentID    string `json:"agent_id"`
-	AgentName  string `json:"agent_name,omitempty"`
-	AgentState string `json:"agent_state,omitempty"`
-	EnvID      string `json:"env_id"`
-	EnvState   string `json:"env_state"`
-	DriverName string `json:"driver_name,omitempty"`
-	SandboxID  string `json:"sandbox_id,omitempty"`
-	LastError  string `json:"last_error"`
-	UpdatedAt  string `json:"updated_at,omitempty"`
+	AgentID       string `json:"agent_id"`
+	AgentName     string `json:"agent_name,omitempty"`
+	AgentState    string `json:"agent_state,omitempty"`
+	EnvID         string `json:"env_id"`
+	EnvState      string `json:"env_state"`
+	DegradedSince string `json:"degraded_since,omitempty"`
+	DriverName    string `json:"driver_name,omitempty"`
+	SandboxID     string `json:"sandbox_id,omitempty"`
+	LastError     string `json:"last_error"`
+	UpdatedAt     string `json:"updated_at,omitempty"`
 }
 
 type HeldAgentStatus struct {

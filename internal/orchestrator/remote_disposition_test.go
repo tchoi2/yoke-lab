@@ -72,51 +72,53 @@ func TestDecideDispositionTable(t *testing.T) {
 
 	total := 0
 	for _, envState := range envStates {
-		for _, pollState := range pollStates {
-			for _, pec := range pollErrCases {
-				for _, snapVerified := range []bool{false, true} {
-					total++
-					env := store.Environment{State: envState}
-					ev := remote.StateEvent{State: pollState}
-					got := decideDisposition(env, ev, pec.err, snapVerified)
+		for _, snapPending := range []bool{false, true} {
+			for _, pollState := range pollStates {
+				for _, pec := range pollErrCases {
+					for _, snapVerified := range []bool{false, true} {
+						total++
+						env := store.Environment{State: envState, SnapshotPending: snapPending}
+						ev := remote.StateEvent{State: pollState}
+						got := decideDisposition(env, ev, pec.err, snapVerified)
 
-					var want remoteDisposition
-					switch {
-					case pec.err != nil && pec.typedGone:
-						want = dispositionDestroy
-					case pec.err != nil:
-						want = dispositionReapPending
-					case pollState == sandboxdriver.StateStopped || pollState == sandboxdriver.StateCrashed:
-						want = dispositionDestroy
-					case pollState == sandboxdriver.StateRunning:
-						if envState == "degraded" || !snapVerified {
-							want = dispositionSnapshotThenDestroy
-						} else {
+						var want remoteDisposition
+						switch {
+						case pec.err != nil && pec.typedGone:
 							want = dispositionDestroy
-						}
-					case pollState == sandboxdriver.StateSuspended:
-						if envState == "reap_pending" && snapVerified {
-							want = dispositionDestroy
-						} else {
-							want = dispositionKeep
-						}
-					default: // StateUnknown or empty with pollErr == nil
-						if envState == "reap_pending" {
+						case pec.err != nil:
 							want = dispositionReapPending
-						} else {
-							want = dispositionKeep
+						case pollState == sandboxdriver.StateStopped || pollState == sandboxdriver.StateCrashed:
+							want = dispositionDestroy
+						case pollState == sandboxdriver.StateRunning:
+							if envState == "degraded" || snapPending || !snapVerified {
+								want = dispositionSnapshotThenDestroy
+							} else {
+								want = dispositionDestroy
+							}
+						case pollState == sandboxdriver.StateSuspended:
+							if envState == "reap_pending" && snapVerified && !snapPending {
+								want = dispositionDestroy
+							} else {
+								want = dispositionKeep
+							}
+						default: // StateUnknown or empty with pollErr == nil
+							if envState == "reap_pending" {
+								want = dispositionReapPending
+							} else {
+								want = dispositionKeep
+							}
 						}
-					}
 
-					if got != want {
-						t.Fatalf("decideDisposition(env=%q, poll=%q, err=%s, verified=%v) = %s, want %s",
-							envState, pollState, pec.name, snapVerified, got, want)
+						if got != want {
+							t.Fatalf("decideDisposition(env=%q, pending=%v, poll=%q, err=%s, verified=%v) = %s, want %s",
+								envState, snapPending, pollState, pec.name, snapVerified, got, want)
+						}
 					}
 				}
 			}
 		}
 	}
-	if total != len(envStates)*len(pollStates)*len(pollErrCases)*2 {
+	if total != len(envStates)*2*len(pollStates)*len(pollErrCases)*2 {
 		t.Fatalf("unexpected matrix count %d", total)
 	}
 }

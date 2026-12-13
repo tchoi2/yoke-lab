@@ -81,6 +81,8 @@ type GitBundleStore struct {
 	remotes             map[string]*remoteWorkspaceRecord
 	snapHistory         map[string]*remoteGitHistoryMeta
 	manifestWorkDirs    map[string]string
+	blobIndexes         map[string]map[string]string
+	gitInternalDigests  map[string]map[string]map[string]bool
 	wsLocks             map[string]*sync.Mutex
 }
 
@@ -115,6 +117,8 @@ func NewGitBundleStore(cfg GitBundleStoreConfig) *GitBundleStore {
 		remotes:             make(map[string]*remoteWorkspaceRecord),
 		snapHistory:         make(map[string]*remoteGitHistoryMeta),
 		manifestWorkDirs:    make(map[string]string),
+		blobIndexes:         make(map[string]map[string]string),
+		gitInternalDigests:  make(map[string]map[string]map[string]bool),
 		wsLocks:             make(map[string]*sync.Mutex),
 	}
 }
@@ -262,6 +266,12 @@ func (b *GitBundleStore) PrepareMaterialize(ctx context.Context, req Materialize
 	sum := sha256.Sum256(bundleBytes)
 	bundleSHA := hex.EncodeToString(sum[:])
 
+	// Seed per-workspace host-verified blob index from Zone 1's validated baseline tree
+	// AND import the host-created hydrate bundle into ws.privateGitDir so even the first
+	// remote snapshot after Materialize transfers 0 unchanged file bytes and 0 unchanged commit bytes.
+	b.seedBlobIndexFromShadowTree(ctx, ws, mh.BaseTreeOID)
+	b.importHydrateBundleIntoPrivateStore(ctx, ws, bundleBytes, bundleFetchRef)
+
 	return &PreparedMaterialize{
 		store:          b,
 		WorkspaceID:    wsID,
@@ -332,7 +342,7 @@ func (b *GitBundleStore) ApplyPreparedMaterialize(
 	// Capture the remote baseline working tree and remote `.git/` internals inventory,
 	// verifying that the hydrated remote tree matches Zone 1's validated baseline OID byte-for-byte
 	// and that required `.git/` internals were returned with expected baseline entry kinds.
-	remoteCaptured, remoteInternals, err := b.downloadAndHashRemote(ctx, ws, execClient, remoteWorkDir)
+	remoteCaptured, remoteInternals, err := b.captureRemoteTreeIncremental(ctx, ws, execClient, remoteWorkDir)
 	if err != nil {
 		prep.Abort()
 		return MountHandle{}, fmt.Errorf("verify hydrated remote baseline: %w", err)
@@ -606,10 +616,15 @@ func (b *GitBundleStore) Cleanup(ctx context.Context, workspaceID string) error 
 	_ = b.ensureLoaded(wsID)
 	b.mu.Lock()
 	delete(b.remotes, wsID)
+	delete(b.blobIndexes, wsID)
+	delete(b.gitInternalDigests, wsID)
 	b.mu.Unlock()
 	err := b.inner.Cleanup(ctx, wsID)
 	if mp := b.manifestPath(wsID); mp != "" {
 		_ = os.Remove(mp)
+	}
+	if bp := b.blobIndexPath(wsID); bp != "" {
+		_ = os.Remove(bp)
 	}
 	return err
 }
@@ -843,7 +858,7 @@ func (b *GitBundleStore) captureRemoteSnapshot(
 	wsMu.Lock()
 	defer wsMu.Unlock()
 
-	captured, gitInternals, err := b.downloadAndHashRemote(ctx, ws, rws.exec, rws.remoteWorkDir)
+	captured, gitInternals, err := b.captureRemoteTreeIncremental(ctx, ws, rws.exec, rws.remoteWorkDir)
 	if err != nil {
 		return nil, fmt.Errorf("capture remote working tree: %w", err)
 	}
@@ -998,6 +1013,7 @@ func (b *GitBundleStore) downloadAndHashRemote(
 	seenTreePaths := make(map[string]bool, len(entries))
 	seenGitKeys := make(map[string]bool)
 	var totalDecodedBytes int64
+	indexDirty := false
 
 	for _, e := range entries {
 		if err := ctx.Err(); err != nil {
@@ -1047,6 +1063,9 @@ func (b *GitBundleStore) downloadAndHashRemote(
 			if e.Kind == "file" {
 				sum := sha256.Sum256(e.Data)
 				ge.SHA256 = hex.EncodeToString(sum[:])
+				if b.recordVerifiedGitInternal(ws.id, rawPath, e.Data) {
+					indexDirty = true
+				}
 			}
 			gitInv.Entries[key] = ge
 			continue
@@ -1118,6 +1137,9 @@ func (b *GitBundleStore) downloadAndHashRemote(
 		if berr != nil {
 			return capturedTree{}, nil, fmt.Errorf("hash remote file %q: %w", normRel, berr)
 		}
+		if b.recordVerifiedBlob(ws.id, e.Data, oid) {
+			indexDirty = true
+		}
 		gitMode := "100644"
 		if fs.FileMode(e.Mode).Perm()&0o111 != 0 {
 			gitMode = "100755"
@@ -1139,11 +1161,18 @@ func (b *GitBundleStore) downloadAndHashRemote(
 		}
 	}
 
-	treeOID, err := writeIndexItemsToTree(ctx, ws.privateGitDir, items, b.inner.mut.DisableNoReplaceObjects)
+	treeOID, err := b.writeRemoteSnapshotTree(ctx, ws, items)
 	if err != nil {
 		return capturedTree{}, nil, fmt.Errorf("write remote snapshot tree: %w", err)
 	}
 	out.treeOID = treeOID
 	gitInv.Digest = digestGitInternals(gitInv.Entries)
+	if indexDirty && b.persistsSnapshots() {
+		_ = b.saveWorkspaceBlobIndex(ws.id, ws.objectFormat)
+	}
 	return out, gitInv, nil
+}
+
+func (b *GitBundleStore) writeRemoteSnapshotTree(ctx context.Context, ws *workspaceRecord, items []indexItem) (string, error) {
+	return writeIndexItemsToTree(ctx, ws.privateGitDir, items, b.inner.mut.DisableNoReplaceObjects)
 }

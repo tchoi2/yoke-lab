@@ -466,8 +466,8 @@ func TestShellExec_ExecSnapshotDiffPromoteTimeoutCapAndAudit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ExecAgent write+exit7: %v", err)
 	}
-	if res.ExitCode != 7 || res.SnapshotID == "" {
-		t.Fatalf("unexpected exec result: exit=%d snap=%q", res.ExitCode, res.SnapshotID)
+	if res.ExitCode != 7 {
+		t.Fatalf("unexpected exec result: exit=%d", res.ExitCode)
 	}
 	if !strings.Contains(res.Stdout, "exec-secret-stdout-999") {
 		t.Fatalf("expected stdout content, got %q", res.Stdout)
@@ -476,6 +476,9 @@ func TestShellExec_ExecSnapshotDiffPromoteTimeoutCapAndAudit(t *testing.T) {
 	diffRep, err := h.orch.DiffAgentWorkspace(ctx, agt.ID)
 	if err != nil {
 		t.Fatalf("DiffAgentWorkspace after exec: %v", err)
+	}
+	if diffRep.CandidateSnapshotID == "" {
+		t.Fatalf("expected verified candidate snapshot after async post-exec snapshot")
 	}
 	foundFile := false
 	for _, ch := range diffRep.Changes {
@@ -621,15 +624,18 @@ func TestShellExec_ShellCloseLeaseExpiryIdleTimeoutBoundsAndAudit(t *testing.T) 
 	}
 	time.Sleep(150 * time.Millisecond)
 
-	snap1, _, err := sh1.Close("client_close")
-	if err != nil || snap1 == "" {
-		t.Fatalf("sh1.Close snap=%q err=%v", snap1, err)
+	_, _, err = sh1.Close("client_close")
+	if err != nil {
+		t.Fatalf("sh1.Close err=%v", err)
 	}
 	_, _, _ = sh2.Close("client_close")
 
 	diff1, err := h.orch.DiffAgentWorkspace(ctx, agt.ID)
 	if err != nil {
 		t.Fatalf("DiffAgentWorkspace after shell close: %v", err)
+	}
+	if diff1.CandidateSnapshotID == "" {
+		t.Fatalf("expected verified candidate snapshot after shell close async snapshot")
 	}
 	hasNormal := false
 	for _, ch := range diff1.Changes {
@@ -654,7 +660,7 @@ func TestShellExec_ShellCloseLeaseExpiryIdleTimeoutBoundsAndAudit(t *testing.T) 
 		if ev.Kind == "shell.open" {
 			gotOpen = true
 		}
-		if ev.Kind == "shell.close" && strings.Contains(ev.Summary, snap1) {
+		if ev.Kind == "shell.close" && strings.Contains(ev.Summary, `"reason":"client_close"`) {
 			gotClose = true
 		}
 	}
@@ -795,12 +801,13 @@ func TestShellExec_IdleTimeoutClosesAndSnapshotsBeforeLeaseRelease(t *testing.T)
 	if r, _ := gotReason.Load().(string); r != "idle_timeout" {
 		t.Fatalf("idle close reason=%q, want idle_timeout", r)
 	}
-	if s, _ := gotSnap.Load().(string); s == "" {
-		t.Fatalf("expected non-empty snapshot_id on idle timeout close")
-	}
+	_ = gotSnap.Load()
 	diffRep, err := h.orch.DiffAgentWorkspace(ctx, agt.ID)
 	if err != nil {
 		t.Fatalf("DiffAgentWorkspace: %v", err)
+	}
+	if diffRep.CandidateSnapshotID == "" {
+		t.Fatalf("expected non-empty verified snapshot after idle timeout close")
 	}
 	found := false
 	for _, ch := range diffRep.Changes {
@@ -1262,8 +1269,13 @@ func TestShellExec_S1_SnapshotFailureDoesNotOverrideActiveTurn(t *testing.T) {
 		t.Fatalf("OpenAgentShell during active turn: %v", err)
 	}
 	failSnap.Store(true)
-	if _, _, cerr := sh.Close("client_close"); cerr == nil {
-		t.Fatalf("expected snapshot error on shell close when hook fails")
+	if _, _, cerr := sh.Close("client_close"); cerr != nil {
+		t.Fatalf("sh.Close should return cleanly while async snapshot is queued: %v", cerr)
+	}
+	// Triggering DiffAgentWorkspace forces the queued async snapshot to run mid-turn and fail;
+	// verify ErrSnapshotDegraded is returned AND S1 invariant holds (agent stays Active & unblocked!).
+	if _, derr := h.orch.DiffAgentWorkspace(ctx, agt.ID); !errors.Is(derr, orchestrator.ErrSnapshotDegraded) {
+		t.Fatalf("expected ErrSnapshotDegraded when mid-turn async snapshot fails, got %v", derr)
 	}
 
 	// S1 invariant (shell close): agent MUST remain Active & unblocked, while environment is degraded!
@@ -1289,6 +1301,9 @@ func TestShellExec_S1_SnapshotFailureDoesNotOverrideActiveTurn(t *testing.T) {
 	}
 	if !strings.Contains(execRes.Stdout, "still-running") || execRes.SnapshotID != "" {
 		t.Fatalf("unexpected exec result on failed snapshot: %+v", execRes)
+	}
+	if _, derr := h.orch.DiffAgentWorkspace(ctx, agt.ID); !errors.Is(derr, orchestrator.ErrSnapshotDegraded) {
+		t.Fatalf("expected ErrSnapshotDegraded after exec mid-turn snapshot failure, got %v", derr)
 	}
 	detAfterExec, err := h.ds.GetAgentDetail(agt.ID)
 	if err != nil {

@@ -42,12 +42,25 @@ type RehydrateReq struct {
 }
 
 type remoteGitHistoryMeta struct {
-	HeadRef     string `json:"head_ref,omitempty"`
-	HeadOID     string `json:"head_oid,omitempty"`
-	HeadTreeOID string `json:"head_tree_oid,omitempty"`
-	BundleFile  string `json:"bundle_file,omitempty"`
-	HasBranches bool   `json:"has_branches,omitempty"`
-	HasTags     bool   `json:"has_tags,omitempty"`
+	HeadRef     string            `json:"head_ref,omitempty"`
+	HeadOID     string            `json:"head_oid,omitempty"`
+	HeadTreeOID string            `json:"head_tree_oid,omitempty"`
+	BundleFile  string            `json:"bundle_file,omitempty"`
+	HasBranches bool              `json:"has_branches,omitempty"`
+	HasTags     bool              `json:"has_tags,omitempty"`
+	Refs        map[string]string `json:"refs,omitempty"`
+}
+
+func cloneGitHistoryMeta(h *remoteGitHistoryMeta) *remoteGitHistoryMeta {
+	if h == nil {
+		return nil
+	}
+	cp := *h
+	if len(h.Refs) > 0 {
+		cp.Refs = make(map[string]string, len(h.Refs))
+		maps.Copy(cp.Refs, h.Refs)
+	}
+	return &cp
 }
 
 type persistedGitInternalEntry struct {
@@ -570,7 +583,7 @@ func (b *GitBundleStore) ApplyPreparedRehydrate(
 	}
 
 	ws.allowAbsentRemoteGitDir = usedDirectNoGit
-	remoteCaptured, remoteInternals, err := b.downloadAndHashRemote(ctx, ws, execClient, remoteWorkDir)
+	remoteCaptured, remoteInternals, err := b.captureRemoteTreeIncremental(ctx, ws, execClient, remoteWorkDir)
 	if err != nil {
 		return MountHandle{}, fmt.Errorf("verify rehydrated remote snapshot: %w", err)
 	}
@@ -600,7 +613,18 @@ func (b *GitBundleStore) ApplyPreparedRehydrate(
 	// Only rebase the expected `.git/` internals baseline to the new sandbox's clean `.git/`
 	// when the rehydrated snapshot itself had ZERO prior `.git/` tampering violations.
 	// This ensures sleep/restart can NEVER launder a prior `.git/` tampering attack.
-	priorGitViols, gerr := diffGitInternals(baseSnap.gitInternals, snapRec.gitInternals, ws.exportedGitEntries)
+	b.inner.mu.RLock()
+	baseGitInternals := baseSnap.gitInternals
+	snapGitInternals := snapRec.gitInternals
+	var allowedExported map[string]gitInternalEntry
+	if len(ws.exportedGitEntries) > 0 {
+		allowedExported = make(map[string]gitInternalEntry, len(ws.exportedGitEntries))
+		for k, v := range ws.exportedGitEntries {
+			allowedExported[k] = v
+		}
+	}
+	b.inner.mu.RUnlock()
+	priorGitViols, gerr := diffGitInternals(baseGitInternals, snapGitInternals, allowedExported)
 	if gerr == nil && len(priorGitViols) == 0 {
 		b.inner.mu.Lock()
 		baseSnap.gitInternals = remoteInternals
@@ -888,37 +912,350 @@ var hardenedRemoteGitEnv = map[string]string{
 	"GIT_TERMINAL_PROMPT":    "0",
 }
 
+const (
+	hydrateBaseRefName   = "refs/tawl/hydrate-base"
+	maxKnownCommitTips   = 64
+	snapRefsPrefix       = "refs/tawl/snap-refs/"
+	remoteRefQueryScript = `set -e
+GIT_HARDENED="git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.fileMode=true -c core.symlinks=true -c core.autocrlf=false -c core.quotePath=false -c submodule.recurse=false -c filter.lfs.smudge= -c filter.lfs.process= -c protocol.ext.allow=never"
+HEAD_OID=$($GIT_HARDENED rev-parse --verify "HEAD^{commit}")
+SYM_REF=$($GIT_HARDENED symbolic-ref -q HEAD || true)
+printf 'HEAD_OID %s\nSYM_REF %s\n' "$HEAD_OID" "$SYM_REF"
+$GIT_HARDENED for-each-ref --format='%(objectname) %(objecttype) %(refname)' refs/heads refs/tags
+`
+)
+
+// importHydrateBundleIntoPrivateStore fetches the host-generated baseline hydrate bundle
+// into ws.privateGitDir under refs/tawl/hydrate-base so Zone 1 already holds the remote
+// baseline commits and subsequent unchanged snapshots transfer 0 history bundle bytes.
+func (b *GitBundleStore) importHydrateBundleIntoPrivateStore(ctx context.Context, ws *workspaceRecord, bundleBytes []byte, bundleFetchRef string) {
+	if ws == nil || strings.TrimSpace(ws.privateGitDir) == "" || len(bundleBytes) == 0 || strings.TrimSpace(bundleFetchRef) == "" {
+		return
+	}
+	tmpDir, err := os.MkdirTemp("", "tawl-hydrate-seed-*")
+	if err != nil {
+		return
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+	bndPath := filepath.Join(tmpDir, "hydrate.bundle")
+	if err := os.WriteFile(bndPath, bundleBytes, 0o600); err != nil {
+		return
+	}
+	ws.exportMu.Lock()
+	defer ws.exportMu.Unlock()
+	_, _ = runGit(ctx, "", []string{"GIT_DIR=" + ws.privateGitDir}, nil,
+		"fetch", "-q", bndPath, bundleFetchRef+":"+hydrateBaseRefName)
+}
+
+type remoteRefInfo struct {
+	oid     string
+	objType string
+	name    string
+}
+
+func (b *GitBundleStore) queryRemoteGitRefs(
+	ctx context.Context,
+	ws *workspaceRecord,
+	rws *remoteWorkspaceRecord,
+) (headOID, headRef string, refs []remoteRefInfo, err error) {
+	resp, err := rws.exec.Exec(ctx, executor.ExecReq{
+		Cwd:  rws.remoteWorkDir,
+		Argv: []string{"/bin/sh", "-c", remoteRefQueryScript},
+		Env:  hardenedRemoteGitEnv,
+	})
+	if err != nil {
+		return "", "", nil, err
+	}
+	if resp.ExitCode != 0 {
+		return "", "", nil, fmt.Errorf("remote git ref query exited %d: %s", resp.ExitCode, strings.TrimSpace(resp.Stderr+resp.Stdout))
+	}
+	for _, rawLine := range strings.Split(strings.TrimSpace(resp.Stdout), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(line, "HEAD_OID "):
+			oid := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(line, "HEAD_OID ")))
+			if isValidHexOID(oid, ws.objectFormat) {
+				headOID = oid
+			}
+		case strings.HasPrefix(line, "SYM_REF "):
+			sym := strings.TrimSpace(strings.TrimPrefix(line, "SYM_REF "))
+			if strings.HasPrefix(sym, "refs/heads/") {
+				if _, cerr := runGit(ctx, "", []string{"GIT_DIR=" + ws.privateGitDir}, nil, "check-ref-format", sym); cerr == nil {
+					headRef = sym
+				}
+			}
+		default:
+			fields := strings.Fields(line)
+			if len(fields) != 3 {
+				continue
+			}
+			oid := strings.ToLower(strings.TrimSpace(fields[0]))
+			otype := strings.TrimSpace(fields[1])
+			rname := strings.TrimSpace(fields[2])
+			if !isValidHexOID(oid, ws.objectFormat) {
+				return "", "", nil, fmt.Errorf("invalid remote ref OID %q for %q", oid, rname)
+			}
+			if !strings.HasPrefix(rname, "refs/heads/") && !strings.HasPrefix(rname, "refs/tags/") {
+				return "", "", nil, fmt.Errorf("unexpected remote ref %q", rname)
+			}
+			if _, cerr := runGit(ctx, "", []string{"GIT_DIR=" + ws.privateGitDir}, nil, "check-ref-format", rname); cerr != nil {
+				return "", "", nil, fmt.Errorf("invalid remote ref name %q: %w", rname, cerr)
+			}
+			refs = append(refs, remoteRefInfo{oid: oid, objType: otype, name: rname})
+		}
+	}
+	if headOID == "" {
+		return "", "", nil, fmt.Errorf("remote git ref query returned no valid HEAD commit OID")
+	}
+	return headOID, headRef, refs, nil
+}
+
+// collectKnownCommitTips returns up to maxTips unique verified commit OIDs already
+// present in ws.privateGitDir (from baseline + prior history refs) so the host decides
+// what is known when requesting a thin `--not` git bundle (Constraint #5).
+func collectKnownCommitTips(ctx context.Context, privateGitDir, objectFormat string, maxTips int) []string {
+	out, err := runGit(ctx, "", []string{"GIT_DIR=" + privateGitDir}, nil,
+		"for-each-ref",
+		"--sort=-committerdate",
+		"--format=%(objecttype) %(objectname)",
+		hydrateBaseRefName,
+		"refs/tawl/snap-head",
+		"refs/tawl/snap-refs",
+	)
+	if err != nil {
+		return nil
+	}
+	seen := make(map[string]bool)
+	var tips []string
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) != 2 || fields[0] != "commit" {
+			continue
+		}
+		oid := strings.ToLower(fields[1])
+		if !isValidHexOID(oid, objectFormat) || seen[oid] {
+			continue
+		}
+		seen[oid] = true
+		tips = append(tips, oid)
+		if maxTips > 0 && len(tips) >= maxTips {
+			break
+		}
+	}
+	return tips
+}
+
+func sameRefMap(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if b[k] != v {
+			return false
+		}
+	}
+	return true
+}
+
+// materializeSelfContainedHistoryBundle writes a verified self-contained rehydrate bundle
+// (`tawl-snap-<snapID>.bundle`) strictly locally on the Zone 1 host from objects already
+// verified in ws.privateGitDir, without mutating any standard refs in ws.privateGitDir.
+func (b *GitBundleStore) materializeSelfContainedHistoryBundle(
+	ctx context.Context,
+	ws *workspaceRecord,
+	snapID, headOID string,
+	refMap map[string]string,
+) (string, error) {
+	bundleFile := "tawl-snap-" + snapID + ".bundle"
+	bundlePath := filepath.Join(ws.privateGitDir, bundleFile)
+
+	// Fast path: if a previously persisted verified snapshot for this workspace has the
+	// exact same HEAD OID and refs map AND its bundle file is still on disk, copy it locally.
+	b.mu.RLock()
+	var reusablePath string
+	for _, prev := range b.snapHistory {
+		if prev == nil || prev.BundleFile == "" || prev.HeadOID != headOID {
+			continue
+		}
+		if len(prev.Refs) == len(refMap) && sameRefMap(prev.Refs, refMap) {
+			cand := filepath.Join(ws.privateGitDir, prev.BundleFile)
+			if info, serr := os.Stat(cand); serr == nil && info.Size() > 0 && info.Size() <= b.cfg.MaxBundleBytes {
+				reusablePath = cand
+				break
+			}
+		}
+	}
+	b.mu.RUnlock()
+
+	if reusablePath != "" {
+		if raw, rerr := os.ReadFile(reusablePath); rerr == nil && len(raw) > 0 && int64(len(raw)) <= b.cfg.MaxBundleBytes {
+			if verr := verifyBundleObjectFormat(raw, ws.objectFormat); verr == nil && verifyBundleHasNoPrerequisites(raw) == nil {
+				if werr := os.WriteFile(bundlePath, raw, 0o600); werr == nil {
+					return bundleFile, nil
+				}
+			}
+		}
+	}
+
+	tmpDir, err := os.MkdirTemp("", "tawl-hist-stage-*")
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+
+	initFmtArgs, err := gitInitObjectFormatArgs(ws.objectFormat)
+	if err != nil {
+		return "", err
+	}
+	initArgs := append([]string{"init", "--bare", "-q", "--template="}, initFmtArgs...)
+	initArgs = append(initArgs, tmpDir)
+	if _, err := runGit(ctx, "", nil, nil, initArgs...); err != nil {
+		return "", fmt.Errorf("init local history staging repo: %w", err)
+	}
+	altPath := filepath.Join(tmpDir, "objects", "info", "alternates")
+	if err := os.MkdirAll(filepath.Dir(altPath), 0o700); err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(altPath, []byte(filepath.Join(ws.privateGitDir, "objects")+"\n"), 0o600); err != nil {
+		return "", err
+	}
+
+	stageEnv := []string{"GIT_DIR=" + tmpDir}
+	if _, err := runGit(ctx, "", stageEnv, nil, "update-ref", "--no-deref", "HEAD", headOID); err != nil {
+		return "", fmt.Errorf("stage HEAD %s: %w", headOID, err)
+	}
+	refNames := make([]string, 0, len(refMap))
+	for rn := range refMap {
+		refNames = append(refNames, rn)
+	}
+	sort.Strings(refNames)
+	for _, rn := range refNames {
+		if _, err := runGit(ctx, "", stageEnv, nil, "update-ref", "--no-deref", rn, refMap[rn]); err != nil {
+			return "", fmt.Errorf("stage ref %s: %w", rn, err)
+		}
+	}
+
+	tmpBundle := filepath.Join(tmpDir, "out.bundle")
+	if _, err := runGit(ctx, "", stageEnv, nil, "bundle", "create", tmpBundle, "--branches", "--tags", "HEAD"); err != nil {
+		return "", fmt.Errorf("create local self-contained history bundle: %w", err)
+	}
+	raw, err := os.ReadFile(tmpBundle)
+	if err != nil {
+		return "", err
+	}
+	if int64(len(raw)) > b.cfg.MaxBundleBytes {
+		return "", fmt.Errorf("local self-contained history bundle (%d bytes) exceeds max_bundle_bytes (%d)", len(raw), b.cfg.MaxBundleBytes)
+	}
+	if err := verifyBundleObjectFormat(raw, ws.objectFormat); err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(bundlePath, raw, 0o600); err != nil {
+		return "", err
+	}
+	return bundleFile, nil
+}
+
 func (b *GitBundleStore) captureRemoteGitHistory(
 	ctx context.Context,
 	ws *workspaceRecord,
 	rws *remoteWorkspaceRecord,
 	snapID string,
 ) (*remoteGitHistoryMeta, error) {
+	headOID, headRef, remoteRefs, err := b.queryRemoteGitRefs(ctx, ws, rws)
+	if err != nil {
+		return nil, err
+	}
+
+	// Host decides what is known (Constraint #5): verify whether EVERY remote ref tip
+	// (HEAD + all refs/heads/* + all refs/tags/*) already exists in ws.privateGitDir.
+	allTips := make([]string, 0, len(remoteRefs)+1)
+	allTips = append(allTips, headOID)
+	refMap := make(map[string]string, len(remoteRefs))
+	hasBranches, hasTags := false, false
+	for _, rf := range remoteRefs {
+		allTips = append(allTips, rf.oid)
+		refMap[rf.name] = rf.oid
+		if strings.HasPrefix(rf.name, "refs/heads/") {
+			hasBranches = true
+		} else if strings.HasPrefix(rf.name, "refs/tags/") {
+			hasTags = true
+		}
+	}
+
+	present, perr := verifyObjectsExistInStore(ctx, ws.privateGitDir, allTips)
+	allKnown := perr == nil && present[headOID] == "commit"
+	if allKnown {
+		for _, rf := range remoteRefs {
+			gotType := present[rf.oid]
+			if strings.HasPrefix(rf.name, "refs/heads/") && gotType != "commit" {
+				allKnown = false
+				break
+			}
+			if strings.HasPrefix(rf.name, "refs/tags/") && gotType != "commit" && gotType != "tag" {
+				allKnown = false
+				break
+			}
+		}
+	}
+
+	if allKnown {
+		// Zero-byte fast path: every remote commit/tag tip is already verified in Zone 1!
+		ws.exportMu.Lock()
+		headImportRef := "refs/tawl/snap-head/" + snapID
+		_, uerr := runGit(ctx, "", []string{"GIT_DIR=" + ws.privateGitDir}, nil, "update-ref", "--no-deref", headImportRef, headOID)
+		var headTreeOID string
+		if uerr == nil {
+			for rn, oid := range refMap {
+				pinRef := snapRefsPrefix + snapID + "/" + strings.TrimPrefix(rn, "refs/")
+				if _, rerr := runGit(ctx, "", []string{"GIT_DIR=" + ws.privateGitDir}, nil, "update-ref", "--no-deref", pinRef, oid); rerr != nil {
+					uerr = rerr
+					break
+				}
+			}
+		}
+		if uerr == nil {
+			if tout, terr := runGit(ctx, "", []string{"GIT_DIR=" + ws.privateGitDir}, nil,
+				"rev-parse", "--verify", headImportRef+"^{tree}"); terr == nil {
+				headTreeOID = strings.TrimSpace(string(tout))
+			} else {
+				uerr = terr
+			}
+		}
+		ws.exportMu.Unlock()
+		if uerr == nil && headTreeOID != "" {
+			if bundleFile, berr := b.materializeSelfContainedHistoryBundle(ctx, ws, snapID, headOID, refMap); berr == nil {
+				return &remoteGitHistoryMeta{
+					HeadRef:     headRef,
+					HeadOID:     headOID,
+					HeadTreeOID: headTreeOID,
+					BundleFile:  bundleFile,
+					HasBranches: hasBranches,
+					HasTags:     hasTags,
+					Refs:        refMap,
+				}, nil
+			}
+		}
+	}
+
+	// New commits or tags exist on the remote: request a thin `--not` bundle using ONLY
+	// host-known verified commit tips, falling back cleanly to a full bundle on any thin error.
 	runRemoteGit := func(args ...string) (string, error) {
 		argv := append(append([]string(nil), hardenedRemoteGitFlags...), args...)
-		resp, err := rws.exec.Exec(ctx, executor.ExecReq{
+		resp, rerr := rws.exec.Exec(ctx, executor.ExecReq{
 			Cwd:  rws.remoteWorkDir,
 			Argv: argv,
 			Env:  hardenedRemoteGitEnv,
 		})
-		if err != nil {
-			return "", err
+		if rerr != nil {
+			return "", rerr
 		}
 		if resp.ExitCode != 0 {
 			return "", fmt.Errorf("remote git %v exited %d: %s", args, resp.ExitCode, strings.TrimSpace(resp.Stderr+resp.Stdout))
 		}
 		return strings.TrimSpace(resp.Stdout), nil
-	}
-
-	headOID, err := runRemoteGit("rev-parse", "--verify", "HEAD^{commit}")
-	if err != nil || headOID == "" {
-		return nil, err
-	}
-	headRef := ""
-	if sym, serr := runRemoteGit("symbolic-ref", "-q", "HEAD"); serr == nil && strings.HasPrefix(sym, "refs/heads/") {
-		if _, cerr := runGit(ctx, "", []string{"GIT_DIR=" + ws.privateGitDir}, nil, "check-ref-format", sym); cerr == nil {
-			headRef = sym
-		}
 	}
 
 	defer func() {
@@ -928,24 +1265,42 @@ func (b *GitBundleStore) captureRemoteGitHistory(
 		})
 	}()
 
-	if _, err := runRemoteGit("bundle", "create", snapHistoryBundleFilename, "--branches", "--tags", "HEAD"); err != nil {
-		return nil, err
-	}
-
 	bundleRemotePath := snapHistoryBundleFilename
 	if rws.remoteWorkDir != "" && rws.remoteWorkDir != "." {
 		bundleRemotePath = path.Join(rws.remoteWorkDir, snapHistoryBundleFilename)
 	}
-	readResp, err := rws.exec.Read(ctx, executor.ReadReq{
-		Path:  bundleRemotePath,
-		Limit: b.cfg.MaxBundleBytes + 1,
-	})
-	if err != nil || readResp.Truncated || int64(len(readResp.Data)) > b.cfg.MaxBundleBytes || len(readResp.Data) == 0 {
-		return nil, fmt.Errorf("read remote git history bundle failed (len=%d trunc=%v max=%d err=%v)",
-			len(readResp.Data), readResp.Truncated, b.cfg.MaxBundleBytes, err)
+
+	createAndImport := func(knownTips []string) (*remoteGitHistoryMeta, error) {
+		args := []string{"bundle", "create", snapHistoryBundleFilename, "--branches", "--tags", "HEAD"}
+		isThin := len(knownTips) > 0
+		if isThin {
+			args = append(args, "--not")
+			args = append(args, knownTips...)
+		}
+		if _, cerr := runRemoteGit(args...); cerr != nil {
+			return nil, cerr
+		}
+		readResp, rerr := rws.exec.Read(ctx, executor.ReadReq{
+			Path:  bundleRemotePath,
+			Limit: b.cfg.MaxBundleBytes + 1,
+		})
+		if rerr != nil || readResp.Truncated || int64(len(readResp.Data)) > b.cfg.MaxBundleBytes || len(readResp.Data) == 0 {
+			return nil, fmt.Errorf("read remote git history bundle failed (len=%d trunc=%v max=%d err=%v)",
+				len(readResp.Data), readResp.Truncated, b.cfg.MaxBundleBytes, rerr)
+		}
+		return b.importUntrustedHistoryBundleWithMode(ctx, ws, snapID, headRef, headOID, readResp.Data, isThin)
 	}
 
-	return b.importUntrustedHistoryBundle(ctx, ws, snapID, headRef, headOID, readResp.Data)
+	knownTips := collectKnownCommitTips(ctx, ws.privateGitDir, ws.objectFormat, maxKnownCommitTips)
+	if len(knownTips) > 0 {
+		if meta, thinErr := createAndImport(knownTips); thinErr == nil {
+			return meta, nil
+		}
+		// Thin bundle creation or prerequisite verification failed -> automatically fall back
+		// to a full bundle (Constraint #6: never a partial snapshot!).
+	}
+
+	return createAndImport(nil)
 }
 
 // SetUntrustedGitTimeout overrides the host-side git timeout for untrusted remote bundles.
@@ -995,6 +1350,16 @@ func (b *GitBundleStore) importUntrustedHistoryBundle(
 	snapID, headRef, headOID string,
 	rawBundle []byte,
 ) (*remoteGitHistoryMeta, error) {
+	return b.importUntrustedHistoryBundleWithMode(ctx, ws, snapID, headRef, headOID, rawBundle, false)
+}
+
+func (b *GitBundleStore) importUntrustedHistoryBundleWithMode(
+	ctx context.Context,
+	ws *workspaceRecord,
+	snapID, headRef, headOID string,
+	rawBundle []byte,
+	isThin bool,
+) (*remoteGitHistoryMeta, error) {
 	if len(rawBundle) == 0 {
 		return nil, fmt.Errorf("empty remote git history bundle")
 	}
@@ -1005,14 +1370,25 @@ func (b *GitBundleStore) importUntrustedHistoryBundle(
 	if err := verifyBundleObjectFormat(rawBundle, ws.objectFormat); err != nil {
 		return nil, fmt.Errorf("remote git history bundle object format check failed: %w", err)
 	}
+	if !isThin {
+		if err := verifyBundleHasNoPrerequisites(rawBundle); err != nil {
+			return nil, fmt.Errorf("remote git history bundle prerequisite check failed: %w", err)
+		}
+	}
 
 	gitCtx, cancel := context.WithTimeout(ctx, b.getUntrustedGitTimeout())
 	defer cancel()
 
 	bundleFile := "tawl-snap-" + snapID + ".bundle"
 	bundlePath := filepath.Join(ws.privateGitDir, bundleFile)
+	if isThin {
+		bundlePath = filepath.Join(ws.privateGitDir, ".tawl-thin-"+snapID+".bundle")
+	}
 	if err := os.WriteFile(bundlePath, rawBundle, 0o600); err != nil {
 		return nil, err
+	}
+	if isThin {
+		defer func() { _ = os.Remove(bundlePath) }()
 	}
 
 	fsckArgs := func(args ...string) []string {
@@ -1031,19 +1407,41 @@ func (b *GitBundleStore) importUntrustedHistoryBundle(
 		return nil, fmt.Errorf("list heads of untrusted remote bundle: %w", err)
 	}
 	hasBranches, hasTags, hasHead := false, false, false
+	advertisedRefs := make(map[string]string)
+	var fetchRefSpecs []string
+	var importedPinRefs []string
+	headImportRef := "refs/tawl/snap-head/" + snapID
 	for _, line := range strings.Split(strings.TrimSpace(string(headsOut)), "\n") {
 		fields := strings.Fields(line)
 		if len(fields) < 2 {
 			continue
 		}
+		refOID := strings.ToLower(strings.TrimSpace(fields[0]))
 		refName := fields[1]
+		if !isValidHexOID(refOID, ws.objectFormat) {
+			_ = os.Remove(bundlePath)
+			return nil, fmt.Errorf("invalid OID %q for ref %q in remote git history bundle", refOID, refName)
+		}
 		switch {
 		case refName == "HEAD":
 			hasHead = true
+			if headOID == "" {
+				headOID = refOID
+			}
+			fetchRefSpecs = append(fetchRefSpecs, "HEAD:"+headImportRef)
+			importedPinRefs = append(importedPinRefs, headImportRef)
 		case strings.HasPrefix(refName, "refs/heads/"):
 			hasBranches = true
+			advertisedRefs[refName] = refOID
+			pinRef := snapRefsPrefix + snapID + "/" + strings.TrimPrefix(refName, "refs/")
+			fetchRefSpecs = append(fetchRefSpecs, refName+":"+pinRef)
+			importedPinRefs = append(importedPinRefs, pinRef)
 		case strings.HasPrefix(refName, "refs/tags/"):
 			hasTags = true
+			advertisedRefs[refName] = refOID
+			pinRef := snapRefsPrefix + snapID + "/" + strings.TrimPrefix(refName, "refs/")
+			fetchRefSpecs = append(fetchRefSpecs, refName+":"+pinRef)
+			importedPinRefs = append(importedPinRefs, pinRef)
 		default:
 			_ = os.Remove(bundlePath)
 			return nil, fmt.Errorf("unexpected ref %q in remote git history bundle", refName)
@@ -1054,12 +1452,13 @@ func (b *GitBundleStore) importUntrustedHistoryBundle(
 		return nil, fmt.Errorf("remote git history bundle missing HEAD")
 	}
 
-	// Import HEAD commit into Zone 1's private bare object store under refs/tawl/snap-head/<snapID>
-	// with transfer.fsckObjects=true + fetch.fsckObjects=true and bounded timeout.
+	// Import HEAD + branches + tags into Zone 1's private bare object store with
+	// transfer.fsckObjects=true + fetch.fsckObjects=true and bounded timeout.
+	// For thin bundles, git fetch verifies all prerequisites and connectivity against ws.privateGitDir!
 	ws.exportMu.Lock()
-	headImportRef := "refs/tawl/snap-head/" + snapID
+	fetchArgs := append([]string{"fetch", "-q", "--no-tags", bundlePath}, fetchRefSpecs...)
 	_, fetchErr := runGit(gitCtx, "", []string{"GIT_DIR=" + ws.privateGitDir}, nil,
-		fsckArgs("fetch", "-q", bundlePath, "HEAD:"+headImportRef)...)
+		fsckArgs(fetchArgs...)...)
 	var headTreeOID string
 	if fetchErr == nil {
 		if tout, terr := runGit(gitCtx, "", []string{"GIT_DIR=" + ws.privateGitDir}, nil,
@@ -1070,12 +1469,29 @@ func (b *GitBundleStore) importUntrustedHistoryBundle(
 		}
 	}
 	if fetchErr != nil || headTreeOID == "" {
-		_, _ = runGit(context.Background(), "", []string{"GIT_DIR=" + ws.privateGitDir}, nil, "update-ref", "-d", headImportRef)
+		for _, pr := range importedPinRefs {
+			_, _ = runGit(context.Background(), "", []string{"GIT_DIR=" + ws.privateGitDir}, nil, "update-ref", "-d", pr)
+		}
 	}
 	ws.exportMu.Unlock()
 	if fetchErr != nil || headTreeOID == "" {
 		_ = os.Remove(bundlePath)
 		return nil, fmt.Errorf("import remote HEAD tree in Zone 1: %w", fetchErr)
+	}
+
+	// If this was a thin bundle, materialize a self-contained rehydrate bundle locally
+	// from ws.privateGitDir so Rehydrate into a fresh empty sandbox always succeeds.
+	if isThin {
+		var merr error
+		bundleFile, merr = b.materializeSelfContainedHistoryBundle(gitCtx, ws, snapID, headOID, advertisedRefs)
+		if merr != nil {
+			ws.exportMu.Lock()
+			for _, pr := range importedPinRefs {
+				_, _ = runGit(context.Background(), "", []string{"GIT_DIR=" + ws.privateGitDir}, nil, "update-ref", "-d", pr)
+			}
+			ws.exportMu.Unlock()
+			return nil, fmt.Errorf("materialize self-contained bundle after thin import: %w", merr)
+		}
 	}
 
 	return &remoteGitHistoryMeta{
@@ -1085,6 +1501,7 @@ func (b *GitBundleStore) importUntrustedHistoryBundle(
 		BundleFile:  bundleFile,
 		HasBranches: hasBranches,
 		HasTags:     hasTags,
+		Refs:        advertisedRefs,
 	}, nil
 }
 
@@ -1179,14 +1596,22 @@ func (b *GitBundleStore) pruneOldRemoteGitHistory(ctx context.Context, ws *works
 
 	ws.exportMu.Lock()
 	if refsOut, rerr := runGit(gcCtx, "", []string{"GIT_DIR=" + ws.privateGitDir}, nil,
-		"for-each-ref", "--format=%(refname)", "refs/tawl/snap-head/"); rerr == nil {
+		"for-each-ref", "--format=%(refname)", "refs/tawl/snap-head/", snapRefsPrefix); rerr == nil {
 		for _, refName := range strings.Split(strings.TrimSpace(string(refsOut)), "\n") {
 			refName = strings.TrimSpace(refName)
 			if refName == "" {
 				continue
 			}
-			sid := strings.TrimPrefix(refName, "refs/tawl/snap-head/")
-			if !keepSnaps[sid] {
+			var sid string
+			if strings.HasPrefix(refName, "refs/tawl/snap-head/") {
+				sid = strings.TrimPrefix(refName, "refs/tawl/snap-head/")
+			} else if strings.HasPrefix(refName, snapRefsPrefix) {
+				rest := strings.TrimPrefix(refName, snapRefsPrefix)
+				if slash := strings.IndexByte(rest, '/'); slash > 0 {
+					sid = rest[:slash]
+				}
+			}
+			if sid != "" && !keepSnaps[sid] {
 				if _, derr := runGit(gcCtx, "", []string{"GIT_DIR=" + ws.privateGitDir}, nil,
 					"update-ref", "-d", refName); derr == nil {
 					prunedAny = true
@@ -1487,8 +1912,7 @@ func (b *GitBundleStore) saveWorkspaceManifest(wsID, remoteWorkDir string) error
 	histCopy := make(map[string]*remoteGitHistoryMeta, len(b.snapHistory))
 	for k, v := range b.snapHistory {
 		if v != nil {
-			cp := *v
-			histCopy[k] = &cp
+			histCopy[k] = cloneGitHistoryMeta(v)
 		}
 	}
 	b.mu.RUnlock()
@@ -1642,11 +2066,11 @@ func (b *GitBundleStore) ensureLoaded(wsID string) error {
 	}
 	for sid, ps := range m.Snapshots {
 		if ps.GitHistory != nil {
-			cp := *ps.GitHistory
-			b.snapHistory[sid] = &cp
+			b.snapHistory[sid] = cloneGitHistoryMeta(ps.GitHistory)
 		}
 	}
 	b.mu.Unlock()
+	b.loadWorkspaceBlobIndex(wsID, objFmt)
 	return nil
 }
 

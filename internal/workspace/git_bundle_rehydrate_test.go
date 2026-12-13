@@ -507,6 +507,7 @@ func TestGitBundleStoreRejectsMalformedAndOversizedHistoryBundle(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Materialize: %v", err)
 		}
+		mustExecRemote(t, ctx, realEx, `git config user.name test && git config user.email test@example.com && printf 'new\n' > src/new.txt && git add src/new.txt && git commit -q -m "new commit"`)
 		if _, err := bStore.Snapshot(ctx, workspace.SnapshotReq{WorkspaceID: mh.WorkspaceID, Fence: fence}); err != nil {
 			t.Fatalf("Snapshot should survive malformed history bundle via tree-only: %v", err)
 		}
@@ -561,6 +562,7 @@ func TestGitBundleStoreRejectsMalformedAndOversizedHistoryBundle(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Materialize: %v", err)
 		}
+		mustExecRemote(t, ctx, realEx, `git config user.name test && git config user.email test@example.com && printf 'new\n' > src/new.txt && git add src/new.txt && git commit -q -m "new commit"`)
 		if _, err := bStore.Snapshot(ctx, workspace.SnapshotReq{WorkspaceID: mh.WorkspaceID, Fence: fence}); err != nil {
 			t.Fatalf("Snapshot should survive corrupt pack via tree-only: %v", err)
 		}
@@ -607,6 +609,7 @@ func TestGitBundleStoreRejectsMalformedAndOversizedHistoryBundle(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Materialize: %v", err)
 		}
+		mustExecRemote(t, ctx, realEx, `git config user.name test && git config user.email test@example.com && printf 'new\n' > src/new.txt && git add src/new.txt && git commit -q -m "new commit"`)
 		if _, err := bStore.Snapshot(ctx, workspace.SnapshotReq{WorkspaceID: mh.WorkspaceID, Fence: fence}); err != nil {
 			t.Fatalf("Snapshot should survive oversized history bundle via tree-only: %v", err)
 		}

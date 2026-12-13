@@ -408,6 +408,30 @@ func (o *Orchestrator) HasActiveOrClosingShell(agentID string) bool {
 	return len(o.activeShells[strings.TrimSpace(agentID)]) > 0
 }
 
+// HasActiveOpenShell returns true if agentID has any shell currently open (or still opening
+// and not cancelled), ignoring shells that are already closing/closed or cancelled.
+func (o *Orchestrator) HasActiveOpenShell(agentID string) bool {
+	aid := strings.TrimSpace(agentID)
+	o.mu.Lock()
+	m := o.activeShells[aid]
+	shells := make([]*AgentShell, 0, len(m))
+	for _, sh := range m {
+		if sh != nil {
+			shells = append(shells, sh)
+		}
+	}
+	o.mu.Unlock()
+	for _, sh := range shells {
+		sh.mu.Lock()
+		active := (sh.state == shellStateOpen || (sh.state == shellStateOpening && !sh.cancelled)) && !sh.closing && !sh.closed
+		sh.mu.Unlock()
+		if active {
+			return true
+		}
+	}
+	return false
+}
+
 // ActiveShellCount returns the current number of active, opening, or closing shells for agentID.
 func (o *Orchestrator) ActiveShellCount(agentID string) int {
 	o.mu.Lock()
@@ -446,6 +470,12 @@ func (o *Orchestrator) ExecAgent(ctx context.Context, req ExecAgentRequest) (Exe
 
 	leaseID := "exec_kal_" + uuid.NewString()
 	o.mu.Lock()
+	// Q1(c): refuse new execs once orchestrator shutdown has begun so a late exec cannot
+	// race shutdownRemoteSandboxes' final snapshot and destroy!
+	if o.stopping {
+		o.mu.Unlock()
+		return ExecAgentResult{}, fmt.Errorf("orchestrator is shutting down: %w", context.Canceled)
+	}
 	if o.activeExecs == nil {
 		o.activeExecs = make(map[string]int)
 	}
@@ -508,6 +538,24 @@ func (o *Orchestrator) ExecAgent(ctx context.Context, req ExecAgentRequest) (Exe
 		return ExecAgentResult{}, remote.ErrDriverLost
 	}
 
+	// R2 + R3: durably persist snapshot_pending=1 BEFORE ExecRun starts, failing closed on store error
+	// so even a SIGKILL mid-exec leaves snapshot_pending=1 for startup reconcile to recover.
+	markedPending := false
+	if o.cfg.BundleStore != nil && !o.testMutantR2PendingAfterExec {
+		if _, perr := o.markRemoteMutationPending(agt.ID); perr != nil {
+			o.recordAuditEvent(agt.ID, "exec", map[string]any{
+				"actor":       actor,
+				"argv":        redact.ScrubArgv(argv),
+				"cwd":         cwd,
+				"exit_code":   -1,
+				"duration_ms": max(int64(0), o.now().Sub(started).Milliseconds()),
+				"error":       redact.ScrubLogSecrets(perr.Error()),
+			})
+			return ExecAgentResult{}, fmt.Errorf("persist snapshot_pending before exec: %w", perr)
+		}
+		markedPending = true
+	}
+
 	// Give the Go RPC context slight slack beyond TimeoutMS so the sandbox driver can
 	// enforce the timeout, kill the remote process, and return partial output/exit code cleanly.
 	execCtx, execCancel := context.WithTimeout(ctx, timeout+execContextSlack)
@@ -527,24 +575,16 @@ func (o *Orchestrator) ExecAgent(ctx context.Context, req ExecAgentRequest) (Exe
 		durMS = resp.DurationMS
 	}
 
-	// Capture a verified Zone 1 snapshot BEFORE releasing the keep-awake lease (even on
-	// non-zero exit or timeout, as long as the remote sandbox is still live).
+	// Schedule an asynchronous coalesced Zone 1 snapshot BEFORE releasing the exec keep-awake
+	// lease (even on non-zero exit or timeout, as long as a remote sandbox is live — Q2 also
+	// ensures pending=1 never stays stuck if the live sandbox changed while ExecRun ran).
 	snapID := ""
-	if o.LiveRemoteSandboxID(agt.ID) == sandboxID && o.cfg.BundleStore != nil {
-		if curFence, ok := o.leader.Fence(); ok {
-			refreshedEnv := env
-			if fresh, ferr := o.cfg.Store.GetAgentEnvironment(agt.ID); ferr == nil {
-				refreshedEnv = fresh
-			}
-			snapCtx, snapCancel := context.WithTimeout(context.Background(), shellExecSnapshotTimeout)
-			snap, serr := o.snapshotRemoteWorkspace(snapCtx, curFence, agt.ID, refreshedEnv, "capturing post-exec snapshot")
-			snapCancel()
-			if serr == nil {
-				snapID = snap.SnapshotID
-			} else {
-				// S1: mark ONLY the environment degraded; never override an active turn!
-				o.markRemoteEnvSnapshotDegraded(curFence, agt, refreshedEnv, sandboxID, remoteRef, serr, o.now())
-			}
+	if o.cfg.BundleStore != nil {
+		liveNow := o.LiveRemoteSandboxID(agt.ID)
+		if liveNow == sandboxID {
+			o.scheduleAsyncSnapshot(agt.ID, sandboxID, remoteRef, "capturing post-exec snapshot")
+		} else if markedPending && liveNow != "" {
+			o.scheduleAsyncSnapshot(agt.ID, liveNow, "", "capturing post-exec snapshot")
 		}
 	}
 
@@ -800,6 +840,11 @@ func (o *Orchestrator) OpenAgentShell(ctx context.Context, req OpenShellRequest,
 	// Atomically enforce MaxConcurrentShellsPerAgent and reserve a slot in opening state.
 	maxShells := o.maxConcurrentShells()
 	o.mu.Lock()
+	// Q1(c): refuse new shell opens once orchestrator shutdown has begun!
+	if o.stopping {
+		o.mu.Unlock()
+		return nil, fmt.Errorf("orchestrator is shutting down: %w", context.Canceled)
+	}
 	if o.activeShells == nil {
 		o.activeShells = make(map[string]map[string]*AgentShell)
 	}
@@ -817,6 +862,7 @@ func (o *Orchestrator) OpenAgentShell(ctx context.Context, req OpenShellRequest,
 	o.acquireInternalKeepAlive(agt.ID, leaseID, "shell:"+actor, leaseTTL)
 
 	committed := false
+	markedPending := false
 	defer func() {
 		if committed {
 			return
@@ -827,6 +873,7 @@ func (o *Orchestrator) OpenAgentShell(ctx context.Context, req OpenShellRequest,
 		sh.unsubPTY = nil
 		ptyID := sh.PTYID
 		sbID := sh.SandboxID
+		remRef := sh.RemoteRef
 		sh.state = shellStateClosed
 		sh.closing = true
 		sh.closed = true
@@ -855,6 +902,19 @@ func (o *Orchestrator) OpenAgentShell(ctx context.Context, req OpenShellRequest,
 			}
 		}
 		o.mu.Unlock()
+
+		// Q2: if snapshot_pending=1 was durably marked before a failed/cancelled PTYOpen,
+		// schedule an async snapshot while the sandbox is still live so pending=1 gets
+		// covered and cleared cleanly instead of pinning sleep/retire forever!
+		if markedPending && o.cfg.BundleStore != nil {
+			if liveNow := o.LiveRemoteSandboxID(agt.ID); liveNow != "" {
+				useRef := remRef
+				if liveNow != sbID {
+					useRef = ""
+				}
+				o.scheduleAsyncSnapshot(agt.ID, liveNow, useRef, "clearing pending snapshot after aborted shell open")
+			}
+		}
 		o.ReleaseKeepAlive(agt.ID, leaseID)
 
 		sh.signalStopWatchdog()
@@ -903,6 +963,15 @@ func (o *Orchestrator) OpenAgentShell(ctx context.Context, req OpenShellRequest,
 
 	if err := sh.checkCancelled(); err != nil {
 		return nil, err
+	}
+
+	// R2 + R3: durably persist snapshot_pending=1 BEFORE PTYOpen starts, failing closed on store error
+	// so even a SIGKILL while an interactive shell is open preserves unsnapshotted work on restart.
+	if o.cfg.BundleStore != nil {
+		if _, perr := o.markRemoteMutationPending(agt.ID); perr != nil {
+			return nil, fmt.Errorf("persist snapshot_pending before shell open: %w", perr)
+		}
+		markedPending = true
 	}
 
 	// Host env is NEVER forwarded into the PTY: Env is strictly nil.
@@ -1226,27 +1295,30 @@ func (s *AgentShell) closeWithOptions(reason string, skipSnapshot bool) (snapsho
 			cancel()
 		}
 
-		// 2. Capture a verified Zone 1 snapshot BEFORE releasing the keep-awake lease!
-		// Because this shell is still in o.activeShells[s.AgentID] AND its keep-awake lease is
-		// still active, sleepIdleAgent can NEVER destroy the pod before this snapshot completes.
+		// 2. Schedule an asynchronous coalesced Zone 1 snapshot BEFORE releasing the shell's
+		// keep-awake lease! scheduleAsyncSnapshot acquires the "async-snapshot" keep-awake lease
+		// synchronously so sleepIdleAgent can NEVER destroy the pod before verified coverage.
 		var snapID string
 		var snapErr error
 		if !skipSnapshot && sbID != "" && s.orch.LiveRemoteSandboxID(s.AgentID) == sbID && s.orch.cfg.BundleStore != nil {
-			if fence, ok := s.orch.leader.Fence(); ok {
-				if env, isRemote, eerr := s.orch.agentRemoteEnv(s.AgentID); eerr == nil && isRemote {
-					snapCtx, snapCancel := context.WithTimeout(context.Background(), shellExecSnapshotTimeout)
-					snap, serr := s.orch.snapshotRemoteWorkspace(snapCtx, fence, s.AgentID, env, "capturing shell close snapshot ("+reason+")")
-					snapCancel()
-					if serr == nil {
-						snapID = snap.SnapshotID
-					} else {
-						snapErr = serr
-						// S1: mark ONLY the environment degraded; never override an active turn!
-						if agt, gerr := s.orch.cfg.Store.GetAgent(s.AgentID); gerr == nil {
-							s.orch.markRemoteEnvSnapshotDegraded(fence, agt, env, sbID, remRef, serr, s.orch.now())
+			if reason == "daemon_shutdown" {
+				if fence, ok := s.orch.leader.Fence(); ok {
+					if env, isRemote, eerr := s.orch.agentRemoteEnv(s.AgentID); eerr == nil && isRemote {
+						snapCtx, snapCancel := context.WithTimeout(context.Background(), shellExecSnapshotTimeout)
+						snap, serr := s.orch.snapshotRemoteWorkspace(snapCtx, fence, s.AgentID, env, "capturing shell close snapshot ("+reason+")")
+						snapCancel()
+						if serr == nil {
+							snapID = snap.SnapshotID
+						} else {
+							snapErr = serr
+							if agt, gerr := s.orch.cfg.Store.GetAgent(s.AgentID); gerr == nil {
+								s.orch.markRemoteEnvSnapshotDegraded(fence, agt, env, sbID, remRef, serr, s.orch.now())
+							}
 						}
 					}
 				}
+			} else {
+				s.orch.scheduleAsyncSnapshot(s.AgentID, sbID, remRef, "capturing shell close snapshot ("+reason+")")
 			}
 		}
 

@@ -1067,9 +1067,11 @@ func (s *GitWorktreeStore) diffInternal(ctx context.Context, req DiffReq, emitEv
 			allowedExported = make(map[string]gitInternalEntry, len(ws.exportedGitEntries))
 			maps.Copy(allowedExported, ws.exportedGitEntries)
 		}
+		baseGitInternals := baseSnap.gitInternals
+		candGitInternals := candSnap.gitInternals
 		s.mu.RUnlock()
 
-		gitViols, gerr := diffGitInternals(baseSnap.gitInternals, candSnap.gitInternals, allowedExported)
+		gitViols, gerr := diffGitInternals(baseGitInternals, candGitInternals, allowedExported)
 		if gerr != nil {
 			return failClosed(fmt.Errorf("diff .git internals: %w", gerr))
 		}

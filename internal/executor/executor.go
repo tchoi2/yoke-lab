@@ -168,6 +168,37 @@ type DownloadResp struct {
 	Truncated bool            `json:"truncated,omitempty"`
 }
 
+// ManifestExecutor is an optional extension interface implemented by executors
+// backed by a sandbox driver advertising Capabilities.Manifest (fs.manifest).
+type ManifestExecutor interface {
+	SupportsManifest() bool
+	Manifest(ctx context.Context, req ManifestReq) (ManifestResp, error)
+}
+
+// ManifestReq requests a metadata-only TOCTOU-free walk of the workspace (fs.manifest).
+type ManifestReq struct {
+	Paths               []string `json:"paths,omitempty"`
+	IncludeGitInternals bool     `json:"include_git_internals,omitempty"`
+	IgnoreDirs          []string `json:"ignore_dirs,omitempty"`
+	MaxEntries          int      `json:"max_entries,omitempty"`
+}
+
+// ManifestEntry describes one file, symlink, directory, or special entry without payload bytes.
+type ManifestEntry struct {
+	Path          string `json:"path"`
+	Kind          string `json:"kind"` // "file" | "symlink" | "dir" | "other"
+	Mode          uint32 `json:"mode,omitempty"`
+	Size          int64  `json:"size,omitempty"`
+	SHA256        string `json:"sha256,omitempty"`
+	SymlinkTarget string `json:"symlink_target,omitempty"`
+}
+
+// ManifestResp returns metadata-only workspace entries from fs.manifest.
+type ManifestResp struct {
+	Entries   []ManifestEntry `json:"entries,omitempty"`
+	Truncated bool            `json:"truncated,omitempty"`
+}
+
 // PTYAttachReq opens an interactive terminal session inside the workspace environment.
 type PTYAttachReq struct {
 	Argv []string          `json:"argv,omitempty"`

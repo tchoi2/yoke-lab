@@ -291,6 +291,7 @@ func (h *fullDispatchStubHandler) Handshake(_ context.Context, _ sandboxdriver.H
 			Exec:                      true,
 			Upload:                    true,
 			Download:                  true,
+			Manifest:                  true,
 			PTY:                       true,
 			SuspendResume:             true,
 			PushState:                 true,
@@ -359,6 +360,11 @@ func (h *fullDispatchStubHandler) FSDownload(_ context.Context, _ sandboxdriver.
 	return sandboxdriver.FSDownloadResp{}, nil
 }
 
+func (h *fullDispatchStubHandler) FSManifest(_ context.Context, _ sandboxdriver.FSManifestReq) (sandboxdriver.FSManifestResp, error) {
+	h.record(sandboxdriver.MethodFSManifest)
+	return sandboxdriver.FSManifestResp{}, nil
+}
+
 func (h *fullDispatchStubHandler) PTYOpen(_ context.Context, _ sandboxdriver.PTYOpenReq, _ sandboxdriver.Notifier) (sandboxdriver.PTYOpenResp, error) {
 	h.record(sandboxdriver.MethodPTYOpen)
 	return sandboxdriver.PTYOpenResp{PTYID: "pty-1", StreamID: "stream-1"}, nil
@@ -396,6 +402,7 @@ func (h *fullDispatchStubHandler) Close() error {
 var (
 	_ sandboxdriver.Handler             = (*fullDispatchStubHandler)(nil)
 	_ sandboxdriver.StreamResumeHandler = (*fullDispatchStubHandler)(nil)
+	_ sandboxdriver.ManifestHandler     = (*fullDispatchStubHandler)(nil)
 )
 
 func TestServerDispatchesAllRegistryClientMethods(t *testing.T) {

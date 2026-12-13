@@ -307,6 +307,17 @@ func (p *Provider) SupportsGitWorkspace() bool {
 	return p.handshake.Capabilities.SupportsGitWorkspace()
 }
 
+// SupportsManifest reports whether the connected driver advertises the optional
+// two-phase fs.manifest capability. Returns false before Connect/handshake completes.
+func (p *Provider) SupportsManifest() bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.handshake == nil {
+		return false
+	}
+	return p.handshake.Capabilities.Manifest
+}
+
 // PolicyRecord returns the recorded Zone 1 / Zone 2 PlacementPolicyRecord for sandboxID.
 func (p *Provider) PolicyRecord(sandboxID string) (PlacementPolicyRecord, bool) {
 	p.mu.RLock()
@@ -789,7 +800,7 @@ func (p *Provider) AttachSandbox(ctx context.Context, sandboxID, remoteRef strin
 	if _, err := p.Connect(ctx); err != nil {
 		return StateEvent{}, err
 	}
-	ev, err := p.PollStatus(ctx, sandboxID)
+	ev, err := p.pollStatusWithRef(ctx, sandboxID, remoteRef)
 	if err != nil {
 		return ev, err
 	}
@@ -883,6 +894,10 @@ func (p *Provider) ResumeSandbox(ctx context.Context, sandboxID string) error {
 // Whenever status cannot be read (RPC error, timeout, malformed state, or driver loss),
 // it records and emits StateUnknown ("unknown") — NEVER "running".
 func (p *Provider) PollStatus(ctx context.Context, sandboxID string) (StateEvent, error) {
+	return p.pollStatusWithRef(ctx, sandboxID, "")
+}
+
+func (p *Provider) pollStatusWithRef(ctx context.Context, sandboxID, remoteRef string) (StateEvent, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -912,7 +927,7 @@ func (p *Provider) PollStatus(ctx context.Context, sandboxID string) (StateEvent
 	pollCtx, cancel := context.WithTimeout(ctx, p.cfg.StatusTimeout)
 	defer cancel()
 
-	resp, err := cli.SandboxStatus(pollCtx, sandboxID)
+	resp, err := cli.SandboxStatusWithRef(pollCtx, sandboxID, remoteRef)
 	if err != nil {
 		isAttErr := hasMalformedAttestation(resp.Attestation)
 		if isAttErr {

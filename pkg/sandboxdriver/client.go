@@ -1609,8 +1609,17 @@ func (c *Client) CreateSandbox(ctx context.Context, req CreateSandboxReq) (Creat
 
 // SandboxStatus queries authoritative sandbox state.
 func (c *Client) SandboxStatus(ctx context.Context, sandboxID string) (StatusSandboxResp, error) {
+	return c.SandboxStatusWithRef(ctx, sandboxID, "")
+}
+
+// SandboxStatusWithRef queries authoritative sandbox state, optionally supplying a persisted
+// RemoteRef so a freshly restarted driver process can re-attach to a surviving sandbox.
+func (c *Client) SandboxStatusWithRef(ctx context.Context, sandboxID, remoteRef string) (StatusSandboxResp, error) {
 	var resp StatusSandboxResp
-	if err := c.Call(ctx, MethodSandboxStatus, StatusSandboxReq{SandboxID: sandboxID}, &resp); err != nil {
+	if err := c.Call(ctx, MethodSandboxStatus, StatusSandboxReq{
+		SandboxID: sandboxID,
+		RemoteRef: strings.TrimSpace(remoteRef),
+	}, &resp); err != nil {
 		return StatusSandboxResp{}, err
 	}
 	if err := validateAttestation(resp.Attestation, MethodSandboxStatus); err != nil {
@@ -1711,6 +1720,24 @@ func (c *Client) FSDownload(ctx context.Context, req FSDownloadReq) (FSDownloadR
 	var resp FSDownloadResp
 	if err := c.Call(ctx, MethodFSDownload, req, &resp); err != nil {
 		return FSDownloadResp{}, err
+	}
+	return resp, nil
+}
+
+// FSManifest walks a remote workspace without following symlinks and returns metadata
+// and SHA-256 digests with no file payload bytes (capability-gated by Capabilities.Manifest).
+func (c *Client) FSManifest(ctx context.Context, req FSManifestReq) (FSManifestResp, error) {
+	if hs, ok := c.HandshakeInfo(); ok {
+		if !hs.Capabilities.Manifest {
+			return FSManifestResp{}, fmt.Errorf("driver %q does not support manifest capability: %w", hs.Name, ErrNotSupported)
+		}
+		if req.IncludeGitInternals && !hs.Capabilities.SupportsGitWorkspace() {
+			return FSManifestResp{}, fmt.Errorf("driver %q does not support git_workspace capability: %w", hs.Name, ErrNotSupported)
+		}
+	}
+	var resp FSManifestResp
+	if err := c.Call(ctx, MethodFSManifest, req, &resp); err != nil {
+		return FSManifestResp{}, err
 	}
 	return resp, nil
 }
