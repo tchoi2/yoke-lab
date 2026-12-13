@@ -316,6 +316,11 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 						degradedSince = row.Environment.UpdatedAt
 					}
 				}
+				var autoRetry *store.AgentAutoRetry
+				if s.orch != nil && row.Agent.Blocked && row.Agent.BlockedKind == "launch_failed" &&
+					row.Agent.State != store.AgentStateRetired && row.Agent.State != store.AgentStateHeld {
+					autoRetry = s.orch.AgentAutoRetryStatus(row.Agent.ID)
+				}
 				st.RemoteEnvironmentErrors = append(st.RemoteEnvironmentErrors, sessionmanager.RemoteEnvironmentError{
 					AgentID:       row.Agent.ID,
 					AgentName:     row.Agent.Name,
@@ -327,6 +332,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 					SandboxID:     row.Environment.SandboxID,
 					LastError:     scrubLogSecrets(row.Environment.LastError),
 					UpdatedAt:     row.Environment.UpdatedAt,
+					AutoRetry:     autoRetry,
 				})
 			}
 		}
@@ -2166,6 +2172,10 @@ func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
 			if det, derr := s.mgr.GetAgentDetail(a.ID); derr == nil {
 				if s.orch != nil {
 					det.CurrentTurnSeq = s.orch.CurrentTurnSeq(det.Agent.ID)
+					if det.Agent.Blocked && det.Agent.BlockedKind == "launch_failed" &&
+						det.Agent.State != store.AgentStateRetired && det.Agent.State != store.AgentStateHeld {
+						det.AutoRetry = s.orch.AgentAutoRetryStatus(det.Agent.ID)
+					}
 				}
 				details = append(details, redactAgentDetailForAPI(det))
 			} else {
@@ -2324,6 +2334,10 @@ func (s *Server) handleGetAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.orch != nil {
 		detail.CurrentTurnSeq = s.orch.CurrentTurnSeq(detail.Agent.ID)
+		if detail.Agent.Blocked && detail.Agent.BlockedKind == "launch_failed" &&
+			detail.Agent.State != store.AgentStateRetired && detail.Agent.State != store.AgentStateHeld {
+			detail.AutoRetry = s.orch.AgentAutoRetryStatus(detail.Agent.ID)
+		}
 		if detail.Environment != nil && detail.Environment.State == "degraded" {
 			if dsAt := s.orch.RemoteSnapshotDegradedSince(detail.Agent.ID); !dsAt.IsZero() {
 				detail.Environment.DegradedSince = dsAt.UTC().Format(time.RFC3339Nano)

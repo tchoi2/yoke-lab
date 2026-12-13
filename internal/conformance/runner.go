@@ -773,6 +773,9 @@ func seedWorkspaceFixtures(workDir string) {
 		"GIT_AUTHOR_EMAIL=conformance@tawl.local",
 		"GIT_COMMITTER_NAME=tawl-conformance",
 		"GIT_COMMITTER_EMAIL=conformance@tawl.local",
+		"LC_ALL=C",
+		"LANG=C",
+		"LANGUAGE=C",
 	}
 	runSeedGit := func(args ...string) {
 		cmd := exec.Command("git", args...)

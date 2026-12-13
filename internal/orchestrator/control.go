@@ -122,6 +122,14 @@ func (o *Orchestrator) DeliverInbox(ctx context.Context, req InboxDeliverRequest
 	if req.CreateTask && !canSteer && enqMode != "park" {
 		preTaskID = "tsk_" + uuid.NewString()
 	}
+	if requested != "report" {
+		if o.AgentAutoRetryStatus(agt.ID) != nil {
+			o.resetAutoRetry(agt.ID)
+			if fence, ok := o.leader.Fence(); ok {
+				_ = o.cfg.Store.CancelAgentTimers(fence, agt.ID, "wake", o.now())
+			}
+		}
+	}
 	item, err := o.cfg.Store.EnqueueInboxAndScheduleWake(store.EnqueueInboxReq{AgentID: agt.ID, SenderID: req.SenderID, Mode: enqMode, Urgency: urgency, IdempotencyKey: req.IdempotencyKey, DedupeKey: req.DedupeKey, Body: req.Body, TaskID: preTaskID, Debounce: debounce}, o.now())
 	if err != nil || item.State == "delivered" {
 		return InboxDeliverResult{AgentID: agt.ID, InboxItemID: item.ID, TaskID: item.TaskID, Mode: requested, EffectiveMode: item.Mode, DeliveredMidTurn: item.Mode == "steer"}, err
@@ -203,6 +211,12 @@ func (o *Orchestrator) Wake(_ context.Context, req WakeRequest) (WakeResult, err
 		}
 		b, _ := json.Marshal(meta)
 		body = string(b)
+	}
+	if o.AgentAutoRetryStatus(agt.ID) != nil {
+		o.resetAutoRetry(agt.ID)
+		if fence, ok := o.leader.Fence(); ok {
+			_ = o.cfg.Store.CancelAgentTimers(fence, agt.ID, "wake", o.now())
+		}
 	}
 	item, err := o.cfg.Store.EnqueueInboxAndScheduleWake(store.EnqueueInboxReq{AgentID: agt.ID, SenderID: firstNonEmpty(strings.TrimSpace(req.SenderID), strings.TrimSpace(req.TriggerSource), "wake"), Mode: "follow_up", Urgency: "immediate", IdempotencyKey: req.IdempotencyKey, Body: body}, o.now())
 	if err != nil {
@@ -470,6 +484,7 @@ func (o *Orchestrator) prepareRetireWithTargets(ctx context.Context, agentID str
 	targetIDs := make([]string, 0, len(targets))
 	for _, t := range targets {
 		targetIDs = append(targetIDs, t.ID)
+		o.resetAutoRetry(t.ID)
 		o.closeShellsForAgent(t.ID, "agent_retired", true)
 		o.drainAndStopSnapshotCoord(ctx, t.ID)
 		o.mu.Lock()

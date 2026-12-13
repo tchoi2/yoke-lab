@@ -21,7 +21,6 @@ import (
 	"github.com/tchoi2/tawl/internal/store"
 	"github.com/tchoi2/tawl/internal/tracker"
 	"github.com/tchoi2/tawl/internal/workspace"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
 )
 
 const tsLayout = "2006-01-02T15:04:05.000000000Z"
@@ -85,6 +84,10 @@ type Config struct {
 	DisableRemoteIdleTimeout    bool
 	RemoteReapBaseBackoff       time.Duration
 	RemoteReapMaxBackoff        time.Duration
+	AutoRetryBaseBackoff        time.Duration
+	AutoRetryMaxBackoff         time.Duration
+	AutoRetryMaxAttempts        int
+	DriverHealthProbeInterval   time.Duration
 	AsyncSnapshotRetryBase      time.Duration
 	AsyncSnapshotRetryMax       time.Duration
 	SnapshotCoverageWaitTimeout time.Duration
@@ -133,6 +136,7 @@ type Orchestrator struct {
 	awake               map[string]awakeHandle
 	interruptedAgents   map[string]struct{}
 	rescheduleAttempts  map[string]int
+	autoRetries         map[string]*agentAutoRetryState
 	remoteDrivers       map[string]*remoteDriverEntry
 	remoteSandboxes     map[string]*liveRemoteSandbox
 	sandboxToAgent      map[string]string
@@ -162,6 +166,7 @@ type Orchestrator struct {
 	testMutantR2PendingAfterExec       bool
 	testMutantQ1SkipReplaceWorkLost    bool
 	testMutantQ1IgnoreTerminateUncover bool
+	testMutantAutoRetryDefiniteError   bool
 	testMutantMaxOnlyTurnSeq           bool
 	testSetPendingErrHook              atomic.Pointer[func(envID string, pending bool) error]
 }
@@ -204,6 +209,15 @@ func New(cfg Config) (*Orchestrator, error) {
 	cfg.OutboxMaxBackoff = defaultDur(cfg.OutboxMaxBackoff, 60*time.Second)
 	cfg.RemoteReapBaseBackoff = defaultDur(cfg.RemoteReapBaseBackoff, 5*time.Second)
 	cfg.RemoteReapMaxBackoff = defaultDur(cfg.RemoteReapMaxBackoff, 5*time.Minute)
+	cfg.AutoRetryBaseBackoff = defaultDur(cfg.AutoRetryBaseBackoff, defaultAutoRetryBaseBackoff)
+	cfg.AutoRetryMaxBackoff = defaultDur(cfg.AutoRetryMaxBackoff, defaultAutoRetryMaxBackoff)
+	if cfg.AutoRetryMaxBackoff < cfg.AutoRetryBaseBackoff {
+		cfg.AutoRetryMaxBackoff = cfg.AutoRetryBaseBackoff
+	}
+	if cfg.AutoRetryMaxAttempts <= 0 {
+		cfg.AutoRetryMaxAttempts = defaultAutoRetryMaxAttempts
+	}
+	cfg.DriverHealthProbeInterval = defaultDur(cfg.DriverHealthProbeInterval, defaultDriverHealthProbeInterval)
 	cfg.LeaseTTL = defaultDur(cfg.LeaseTTL, 30*time.Second)
 	cfg.ParentReportBatchWindow = defaultDur(cfg.ParentReportBatchWindow, 5*time.Second)
 	if cfg.MaxRescheduleAttempts <= 0 {
@@ -258,6 +272,7 @@ func New(cfg Config) (*Orchestrator, error) {
 		awake:              make(map[string]awakeHandle),
 		interruptedAgents:  make(map[string]struct{}),
 		rescheduleAttempts: make(map[string]int),
+		autoRetries:        make(map[string]*agentAutoRetryState),
 		keepAliveLeases:    make(map[string]map[string]keepAliveEntry),
 		prewarming:         make(map[string]struct{}),
 		activeShells:       make(map[string]map[string]*AgentShell),
@@ -281,6 +296,7 @@ func New(cfg Config) (*Orchestrator, error) {
 		recCtx, cancel := context.WithTimeout(o.ctx, 15*time.Second)
 		_, _ = o.reconcileRemoteAgentsWithFence(recCtx, fence)
 		_ = o.reconcileAgentHolds(fence, o.now())
+		o.seedUnavailableDriversOnAcquire()
 		cancel()
 		if userOnAcquire != nil {
 			userOnAcquire(fence, activeByRole)
@@ -325,7 +341,7 @@ func (o *Orchestrator) Start(parent context.Context) {
 	ctx := o.ctx
 	o.mu.Unlock()
 
-	o.wg.Add(4)
+	o.wg.Add(5)
 	go func() { defer o.wg.Done(); o.leader.Run(ctx) }()
 	go func() { defer o.wg.Done(); o.runLoop(ctx, o.notifyCh, func() { _ = o.ReconcileOnce(ctx) }) }()
 	go func() {
@@ -335,6 +351,10 @@ func (o *Orchestrator) Start(parent context.Context) {
 	go func() {
 		defer o.wg.Done()
 		o.runReapLoop(ctx)
+	}()
+	go func() {
+		defer o.wg.Done()
+		o.runDriverHealthProbeLoop(ctx)
 	}()
 }
 
@@ -491,6 +511,13 @@ func (o *Orchestrator) ReconcileOnce(ctx context.Context) error {
 	for _, tm := range timers {
 		switch tm.Kind {
 		case "wake", "batch_flush":
+			if strings.HasPrefix(tm.DedupeKey, autoRetryTimerDedupePrefix) {
+				if o.prepareAutoRetryWake(tm, now) {
+					wakeSet[tm.AgentID] = true
+					timerWakeSet[tm.AgentID] = true
+				}
+				continue
+			}
 			wakeSet[tm.AgentID] = true
 			timerWakeSet[tm.AgentID] = true
 		case "idle_sleep":
@@ -597,6 +624,7 @@ func (o *Orchestrator) ReconcileOnce(ctx context.Context) error {
 			continue
 		}
 		if !o.markInFlight(agt.ID) {
+			o.cancelAutoRetrySchedule(agt.ID)
 			o.wakeQueue.Release(agt.Kind)
 			continue
 		}
@@ -677,6 +705,7 @@ func (o *Orchestrator) notifySessionEnded(sessionID string) {
 
 func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.Agent) {
 	defer func() {
+		o.cancelAutoRetrySchedule(agent.ID)
 		o.clearInFlight(agent.ID)
 		o.kickQueuedAsyncSnapshotIfAny(agent.ID)
 		o.wakeQueue.Release(agent.Kind)
@@ -835,6 +864,7 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 		o.checkLeaseLost(transErr)
 		return
 	}
+	o.resetAutoRetry(agent.ID)
 	activeSnapID := ""
 	activeEnvState := ""
 	if isRemote {
@@ -956,6 +986,7 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 		}
 	} else {
 		o.resetReschedule(agent.ID)
+		o.resetAutoRetry(agent.ID)
 		if !isRemote {
 			if env, eerr := o.cfg.Store.GetAgentEnvironment(agent.ID); eerr == nil && env.ID != "" && env.LastError != "" {
 				_ = o.cfg.Store.UpdateEnvironmentBindingFenced(curFence(), env.ID, env.SandboxID, env.RemoteRef, env.State, "", finishNow)
@@ -1134,41 +1165,12 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 }
 
 // isPermanentPreTurnError classifies typed pre-turn errors that cannot succeed on retry
-// (object-format mismatch, unsupported git version, missing repo, bad ref, unsafe restore,
-// unsupported harness/isolation, policy mismatch, missing driver/snapshot).
+// (bad spec, auth, quota, invalid params, budget block, object-format mismatch, unsupported
+// git version, missing repo, bad ref, unsafe restore, unsupported harness/isolation, policy
+// mismatch, missing driver/snapshot).
 func isPermanentPreTurnError(err error) bool {
-	if err == nil || errors.Is(err, ErrRemoteReapPending) {
-		return false
-	}
-	switch {
-	case errors.Is(err, workspace.ErrObjectFormatMismatch),
-		errors.Is(err, workspace.ErrGitVersionUnsupported),
-		errors.Is(err, workspace.ErrRepoNotFound),
-		errors.Is(err, workspace.ErrInvalidRef),
-		errors.Is(err, workspace.ErrUnsafeRestore),
-		errors.Is(err, workspace.ErrInvalidRequest),
-		errors.Is(err, workspace.ErrPolicyUnbound),
-		errors.Is(err, workspace.ErrPolicyMismatch),
-		errors.Is(err, workspace.ErrSnapshotNotFound),
-		errors.Is(err, workspace.ErrWorkspaceNotFound),
-		errors.Is(err, spec.ErrUnsupportedRemoteHarness),
-		errors.Is(err, spec.ErrInsufficientIsolation),
-		errors.Is(err, spec.ErrInvalidSpec),
-		errors.Is(err, spec.ErrHarnessNotAllowed),
-		errors.Is(err, spec.ErrUnknownHarness),
-		errors.Is(err, spec.ErrDirtySpecRemote),
-		errors.Is(err, ErrUnenforcedDeniedPaths),
-		errors.Is(err, store.ErrUntrackedModelBudgetBlocked),
-		errors.Is(err, ErrRemoteDriverNotFound),
-		errors.Is(err, ErrGitRepoRequired),
-		errors.Is(err, ErrInvalidRepoRef),
-		errors.Is(err, executor.ErrNotSupported),
-		errors.Is(err, sandboxdriver.ErrNotSupported),
-		errors.Is(err, sandboxdriver.ErrInvalidParams):
-		return true
-	default:
-		return false
-	}
+	_, permanent := classifyPreTurnError(err)
+	return permanent
 }
 
 func (o *Orchestrator) handlePreTurnFailure(fence store.LeaderFence, agent store.Agent, launchErr error) {
@@ -1186,8 +1188,17 @@ func (o *Orchestrator) handlePreTurnFailure(fence store.LeaderFence, agent store
 		return
 	}
 
-	permanent := isPermanentPreTurnError(launchErr)
-	if !permanent {
+	o.mu.Lock()
+	existingAR := o.autoRetries[agent.ID]
+	isAutoRetryTurn := existingAR != nil && existingAR.inProgress
+	if isAutoRetryTurn {
+		existingAR.inProgress = false
+		existingAR.nextRetryAt = time.Time{}
+	}
+	o.mu.Unlock()
+
+	cause, permanent := classifyPreTurnError(launchErr)
+	if !permanent && !isAutoRetryTurn {
 		o.mu.Lock()
 		o.rescheduleAttempts[agent.ID]++
 		attempt := o.rescheduleAttempts[agent.ID]
@@ -1207,19 +1218,22 @@ func (o *Orchestrator) handlePreTurnFailure(fence store.LeaderFence, agent store
 			}
 			return
 		}
+	} else if permanent {
+		fmt.Fprintf(os.Stderr, "tawl: agent %s permanent pre-turn failure (fail-fast, cause=%s): %v\n", agent.ID, cause, launchErr)
 	} else {
-		fmt.Fprintf(os.Stderr, "tawl: agent %s permanent pre-turn failure (fail-fast): %v\n", agent.ID, launchErr)
+		fmt.Fprintf(os.Stderr, "tawl: agent %s auto-retry pre-turn failure (cause=%s): %v\n", agent.ID, cause, launchErr)
 	}
 
 	// Terminal pre-turn failure (permanent error or transient retries exhausted):
 	// - Permanent errors fail/drain queued inbox items with fail_reason.
 	// - Transient retry exhaustion preserves queued inbox items for redelivery on recovery
 	//   while cancelling pending wake timers and blocking the agent (launch_failed) so
-	//   ReconcileOnce never loops until a new explicit wake arrives.
+	//   ReconcileOnce never loops until a new explicit wake or driver recovery arrives.
 	o.resetReschedule(agent.ID)
 
 	var promptItems []store.InboxItem
 	if permanent {
+		o.resetAutoRetry(agent.ID)
 		failedItems, ferr := o.cfg.Store.FailAgentQueuedInbox(fence, agent.ID, launchErr.Error(), now)
 		if o.checkLeaseLost(ferr) {
 			return
@@ -1257,7 +1271,11 @@ func (o *Orchestrator) handlePreTurnFailure(fence store.LeaderFence, agent store
 		}
 	}
 
+	driverName := ""
 	if env, eerr := o.cfg.Store.GetAgentEnvironment(agent.ID); eerr == nil && env.ID != "" {
+		if env.Kind == store.EnvKindRemoteSandbox {
+			driverName = strings.TrimSpace(env.DriverName)
+		}
 		if env.State != "reap_pending" && env.State != "degraded" && env.State != "retired" {
 			nextState := env.State
 			if env.Kind == store.EnvKindRemoteSandbox {
@@ -1274,12 +1292,14 @@ func (o *Orchestrator) handlePreTurnFailure(fence store.LeaderFence, agent store
 		prefix = "launch failed (permanent): "
 	}
 	capped, _ := adapter.CapReport(prefix+launchErr.Error(), o.cfg.ReportCapBytes)
-	blockedPayload, _ := json.Marshal(map[string]any{
-		"kind":      "launch_failed",
-		"permanent": permanent,
-		"agent_id":  agent.ID,
-		"task_id":   taskID,
-		"error":     launchErr.Error(),
+	blockedPayload, _ := json.Marshal(launchFailedPayload{
+		Kind:      "launch_failed",
+		Permanent: permanent,
+		Cause:     cause,
+		Driver:    driverName,
+		AgentID:   agent.ID,
+		TaskID:    taskID,
+		Error:     launchErr.Error(),
 	})
 	outboxItems := o.buildTurnOutbox(agent, taskID, agent.ActiveSessionID, "failed", capped, true)
 	if err := o.cfg.Store.CommitTurnOutcome(fence, store.CommitTurnOutcomeReq{
@@ -1303,6 +1323,21 @@ func (o *Orchestrator) handlePreTurnFailure(fence store.LeaderFence, agent store
 	}, now); err != nil {
 		o.checkLeaseLost(err)
 		return
+	}
+	if !permanent && driverName != "" {
+		o.markRemoteDriverUnavailableByName(driverName, launchErr.Error())
+		o.mu.Lock()
+		st := o.autoRetries[agent.ID]
+		if st == nil {
+			st = &agentAutoRetryState{maxAttempts: o.autoRetryMaxAttempts()}
+			o.autoRetries[agent.ID] = st
+		}
+		st.maxAttempts = o.autoRetryMaxAttempts()
+		st.cause = cause
+		st.driverName = driverName
+		st.nextRetryAt = time.Time{}
+		st.inProgress = false
+		o.mu.Unlock()
 	}
 	o.notifySessionEnded(agent.ActiveSessionID)
 	o.emitLifecyclePhase(agent.ID, PhaseError, launchErr.Error(), store.AgentStateSleeping, "error", "")

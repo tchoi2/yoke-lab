@@ -293,6 +293,81 @@ func TestDegradedAgeSurfacedInStatusAndInspect(t *testing.T) {
 	}
 }
 
+func TestWriteAgentInspectAutoRetryFormatting(t *testing.T) {
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+
+	// 1. Scheduled auto-retry in the future -> "auto-retry k/5, next in Ns".
+	var scheduledBuf bytes.Buffer
+	writeAgentInspectWithOptions(&scheduledBuf, store.AgentDetail{
+		Agent: store.Agent{
+			ID:          "agt_retry_1",
+			Name:        "retry-worker",
+			Kind:        "worker",
+			Harness:     "tawl-native",
+			State:       store.AgentStateSleeping,
+			Blocked:     true,
+			BlockedKind: "launch_failed",
+			BlockedAt:   now.Add(-20 * time.Second).Format(time.RFC3339Nano),
+		},
+		AutoRetry: &store.AgentAutoRetry{
+			Attempts:    2,
+			MaxAttempts: 5,
+			NextRetryAt: now.Add(45 * time.Second).Format(time.RFC3339Nano),
+			Cause:       "driver_unavailable",
+			DriverName:  "cloud",
+		},
+	}, agentInspectOptions{Now: now})
+	if got := scheduledBuf.String(); !strings.Contains(got, "auto-retry 2/5, next in 45s") {
+		t.Fatalf("expected 'auto-retry 2/5, next in 45s' in inspect output:\n%s", got)
+	}
+
+	// 2. Ready/imminent (nextRetryAt <= now) -> "auto-retry k/5" without negative countdown.
+	var readyBuf bytes.Buffer
+	writeAgentInspectWithOptions(&readyBuf, store.AgentDetail{
+		Agent: store.Agent{
+			ID:          "agt_retry_2",
+			Name:        "retry-worker-2",
+			Kind:        "worker",
+			Harness:     "tawl-native",
+			State:       store.AgentStateSleeping,
+			Blocked:     true,
+			BlockedKind: "launch_failed",
+		},
+		AutoRetry: &store.AgentAutoRetry{
+			Attempts:    1,
+			MaxAttempts: 5,
+			NextRetryAt: now.Add(-2 * time.Second).Format(time.RFC3339Nano),
+			Cause:       "transient",
+		},
+	}, agentInspectOptions{Now: now})
+	readyOut := readyBuf.String()
+	if !strings.Contains(readyOut, "auto-retry 1/5") || strings.Contains(readyOut, "next in") {
+		t.Fatalf("expected 'auto-retry 1/5' without countdown when ready/imminent:\n%s", readyOut)
+	}
+
+	// 3. Exhausted (no nextRetryAt) -> "auto-retry 5/5".
+	var exhaustedBuf bytes.Buffer
+	writeAgentInspectWithOptions(&exhaustedBuf, store.AgentDetail{
+		Agent: store.Agent{
+			ID:          "agt_retry_3",
+			Name:        "retry-worker-3",
+			Kind:        "worker",
+			Harness:     "tawl-native",
+			State:       store.AgentStateSleeping,
+			Blocked:     true,
+			BlockedKind: "launch_failed",
+		},
+		AutoRetry: &store.AgentAutoRetry{
+			Attempts:    5,
+			MaxAttempts: 5,
+			Cause:       "driver_unavailable",
+		},
+	}, agentInspectOptions{Now: now})
+	if got := exhaustedBuf.String(); !strings.Contains(got, "auto-retry 5/5") || strings.Contains(got, "next in") {
+		t.Fatalf("expected 'auto-retry 5/5' when exhausted:\n%s", got)
+	}
+}
+
 func TestCLISanitizeViewAndSessionOutputs(t *testing.T) {
 	evil := "\x1b[31mevil\x1b]52;c;YQ==\x07\u202espoof\u200bzw\u2028ls\ufeff"
 

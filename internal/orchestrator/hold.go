@@ -143,6 +143,7 @@ func (o *Orchestrator) AcquireAgentHold(ctx context.Context, req AcquireHoldRequ
 		}
 	}
 	o.clearAwake(agt.ID)
+	o.cancelAutoRetrySchedule(agt.ID)
 	o.notifySessionEnded(agt.ActiveSessionID)
 
 	workDir, err := o.cfg.Driver.ResolveWorkDir(agt)

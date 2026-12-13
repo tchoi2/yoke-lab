@@ -365,6 +365,16 @@ type WorkLostNotice struct {
 	CreatedAt   string `json:"created_at,omitempty"`
 }
 
+// AgentAutoRetry describes the current per-agent auto-retry backoff state for a
+// transient/driver-unavailable launch_failed blocked episode.
+type AgentAutoRetry struct {
+	Attempts    int    `json:"attempts"`
+	MaxAttempts int    `json:"max_attempts"`
+	NextRetryAt string `json:"next_retry_at,omitempty"`
+	Cause       string `json:"cause,omitempty"`
+	DriverName  string `json:"driver_name,omitempty"`
+}
+
 type AgentDetail struct {
 	Agent           Agent            `json:"agent"`
 	Session         *SessionIndexRow `json:"session,omitempty"`
@@ -375,6 +385,7 @@ type AgentDetail struct {
 	Edges           []AgentEdge      `json:"edges"`
 	Mount           *WorkspaceMount  `json:"mount,omitempty"`
 	Environment     *Environment     `json:"environment,omitempty"`
+	AutoRetry       *AgentAutoRetry  `json:"auto_retry,omitempty"`
 	WorkLost        bool             `json:"work_lost,omitempty"`
 	WorkLostSummary string           `json:"work_lost_summary,omitempty"`
 	CurrentTurnSeq  int              `json:"current_turn_seq,omitempty"`

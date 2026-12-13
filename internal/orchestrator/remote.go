@@ -81,6 +81,7 @@ type remoteDriverEntry struct {
 
 	mu          sync.Mutex
 	state       string // "unconnected" | "ok" | "error"
+	unavailable bool
 	lastErr     string
 	handshake   *sandboxdriver.HandshakeResp
 	watching    bool
@@ -381,12 +382,10 @@ func (o *Orchestrator) ensureDriverConnected(ctx context.Context, entry *remoteD
 	if entry == nil || entry.cfg.Provider == nil {
 		return sandboxdriver.HandshakeResp{}, fmt.Errorf("remote driver not configured: %w", ErrRemoteDriverNotFound)
 	}
+	wasHealthy := entry.cfg.Provider.Healthy()
 	hs, err := entry.cfg.Provider.Connect(ctx)
 	if err != nil {
-		entry.mu.Lock()
-		entry.state = "error"
-		entry.lastErr = err.Error()
-		entry.mu.Unlock()
+		o.markRemoteDriverUnavailable(entry, err.Error())
 		return sandboxdriver.HandshakeResp{}, fmt.Errorf("connect remote driver %q: %w", entry.name, err)
 	}
 
@@ -396,24 +395,15 @@ func (o *Orchestrator) ensureDriverConnected(ctx context.Context, entry *remoteD
 		hsCopy.Capabilities.GitWorkspace = sandboxdriver.BoolPtr(*hsCopy.Capabilities.GitWorkspace)
 	}
 	entry.handshake = &hsCopy
-	entry.state = "ok"
-	entry.lastErr = ""
-	needWatch := !entry.watching
-	var ch <-chan remote.StateEvent
-	var stopCh chan struct{}
-	if needWatch {
-		var unsub func()
-		ch, unsub = entry.cfg.Provider.SubscribeState("")
-		stopCh = make(chan struct{})
-		entry.watching = true
-		entry.unsubState = unsub
-		entry.stopWatchCh = stopCh
+	if !entry.unavailable {
+		entry.state = "ok"
+		entry.lastErr = ""
 	}
 	entry.mu.Unlock()
 
-	if needWatch {
-		o.remoteWatchWG.Add(1)
-		go o.watchDriverState(entry, ch, stopCh)
+	o.ensureDriverWatchAttached(entry)
+	if !wasHealthy {
+		o.recordRemoteDriverRPCSuccess(entry)
 	}
 	return hs, nil
 }
@@ -435,10 +425,10 @@ func (o *Orchestrator) watchDriverState(entry *remoteDriverEntry, ch <-chan remo
 
 func (o *Orchestrator) handleRemoteStateEvent(entry *remoteDriverEntry, ev remote.StateEvent) {
 	if ev.Source == "driver_lost" {
-		entry.mu.Lock()
-		entry.state = "error"
-		entry.lastErr = firstNonEmpty(ev.Detail, remote.ErrDriverLost.Error())
-		entry.mu.Unlock()
+		o.markRemoteDriverUnavailable(entry, firstNonEmpty(ev.Detail, remote.ErrDriverLost.Error()))
+		if strings.TrimSpace(ev.SandboxID) == "" {
+			return
+		}
 	}
 
 	switch ev.State {
@@ -1101,6 +1091,7 @@ func validateGitRepo(ctx context.Context, dir string) error {
 		ctx = context.Background()
 	}
 	cmd := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "--is-inside-work-tree")
+	cmd.Env = gitEnvC("GIT_TERMINAL_PROMPT=0")
 	out, err := cmd.CombinedOutput()
 	if err != nil || strings.TrimSpace(string(out)) != "true" {
 		return fmt.Errorf("work_dir %q is not a git repository (remote placement requires a git repo in v1): %w", dir, ErrGitRepoRequired)
@@ -1141,6 +1132,7 @@ func validateRepoRef(ctx context.Context, rawRef string) error {
 		ctx = context.Background()
 	}
 	cmd := exec.CommandContext(ctx, "git", "check-ref-format", "--allow-onelevel", ref)
+	cmd.Env = gitEnvC("GIT_TERMINAL_PROMPT=0")
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("repo_ref %q failed git check-ref-format: %w", ref, ErrInvalidRepoRef)
 	}
@@ -1166,7 +1158,7 @@ func resolvePinnedRepoRef(ctx context.Context, workDir, rawRef string) (string, 
 		return "", "", fmt.Errorf("detect git object format in %q: %w", workDir, err)
 	}
 	cmd := exec.CommandContext(ctx, "git", "-C", workDir, "rev-parse", "--verify", "--quiet", ref+"^{commit}")
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_NO_REPLACE_OBJECTS=1")
+	cmd.Env = gitEnvC("GIT_TERMINAL_PROMPT=0", "GIT_NO_REPLACE_OBJECTS=1")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return "", "", fmt.Errorf("resolve repo_ref %q in %q: %v (%s): %w", ref, workDir, err, strings.TrimSpace(string(out)), ErrInvalidRepoRef)
@@ -1183,12 +1175,34 @@ func isGitCheckoutDirty(ctx context.Context, workDir string) (bool, error) {
 		ctx = context.Background()
 	}
 	cmd := exec.CommandContext(ctx, "git", "-C", workDir, "status", "--porcelain", "--untracked-files=normal")
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	cmd.Env = gitEnvC("GIT_TERMINAL_PROMPT=0")
 	out, err := cmd.Output()
 	if err != nil {
 		return false, err
 	}
 	return strings.TrimSpace(string(out)) != "", nil
+}
+
+// gitEnvC returns a copy of os.Environ() with locale variables pinned to the
+// POSIX/C locale so host git output and error classification are locale-proof.
+func gitEnvC(extra ...string) []string {
+	base := os.Environ()
+	out := make([]string, 0, len(base)+len(extra)+3)
+	for _, kv := range base {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		switch k {
+		case "LC_ALL", "LANG", "LANGUAGE", "LC_MESSAGES":
+			continue
+		default:
+			out = append(out, kv)
+		}
+	}
+	out = append(out, extra...)
+	out = append(out, "LC_ALL=C", "LANG=C", "LANGUAGE=C")
+	return out
 }
 
 func (o *Orchestrator) remoteMemoryDir(agentID string) string {
@@ -1381,6 +1395,7 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 				}
 				o.mu.Unlock()
 			}
+			o.recordRemoteDriverRPCSuccess(entry)
 			return existing, nil
 		}
 		if pollErr == nil && statusEv.State == sandboxdriver.StateSuspended {
@@ -1391,6 +1406,7 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 				}
 				o.mu.Unlock()
 				_ = o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, exSandboxID, exRemoteRef, "running", "", o.now())
+				o.recordRemoteDriverRPCSuccess(entry)
 				return existing, nil
 			} else if isTypedSandboxNotFound(rerr) {
 				pollErr = rerr
@@ -1485,6 +1501,7 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 				reused, rerr := reusePersisted(nextState)
 				if rerr == nil {
 					o.emitLifecyclePhase(agent.ID, PhaseReady, "reattached to running remote sandbox", agent.State, firstNonEmpty(nextState, env.State), env.LastSnapshotID)
+					o.recordRemoteDriverRPCSuccess(entry)
 				}
 				return reused, rerr
 			}
@@ -1494,6 +1511,7 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 					reused, uerr := reusePersisted("running")
 					if uerr == nil {
 						o.emitLifecyclePhase(agent.ID, PhaseReady, "resumed remote sandbox", agent.State, "running", env.LastSnapshotID)
+						o.recordRemoteDriverRPCSuccess(entry)
 					}
 					return reused, uerr
 				} else if isTypedSandboxNotFound(rerr) {
@@ -1782,6 +1800,7 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 		}
 	}
 	o.emitLifecyclePhase(agent.ID, PhaseReady, "remote sandbox ready", agent.State, "running", env.LastSnapshotID)
+	o.recordRemoteDriverRPCSuccess(entry)
 	return live, nil
 }
 

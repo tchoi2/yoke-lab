@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"os/exec"
@@ -194,6 +195,34 @@ func formatAgeDuration(raw string, now time.Time) string {
 	}
 }
 
+func formatAutoRetryStatus(ar store.AgentAutoRetry, now time.Time) string {
+	maxAttempts := ar.MaxAttempts
+	if maxAttempts <= 0 {
+		maxAttempts = 5
+	}
+	base := fmt.Sprintf("auto-retry %d/%d", ar.Attempts, maxAttempts)
+	rawNext := strings.TrimSpace(ar.NextRetryAt)
+	if rawNext == "" {
+		return base
+	}
+	nextAt, err := time.Parse(time.RFC3339Nano, rawNext)
+	if err != nil {
+		nextAt, err = time.Parse(time.RFC3339, rawNext)
+		if err != nil {
+			return base
+		}
+	}
+	rem := nextAt.Sub(now)
+	if rem <= 0 {
+		return base
+	}
+	secs := int(math.Ceil(rem.Seconds()))
+	if secs <= 0 {
+		return base
+	}
+	return fmt.Sprintf("%s, next in %ds", base, secs)
+}
+
 func formatStateBadge(state string, useColor bool) string {
 	safe := sanitizeForTerminal(state)
 	if !useColor {
@@ -268,7 +297,12 @@ func writeAgentInspectWithOptions(w io.Writer, d store.AgentDetail, opts agentIn
 			}
 			fmt.Fprintf(w, " (since %s)", ts)
 		}
+		if d.AutoRetry != nil && d.AutoRetry.MaxAttempts > 0 {
+			fmt.Fprintf(w, "  [%s]", sanitizeForTerminal(formatAutoRetryStatus(*d.AutoRetry, now)))
+		}
 		fmt.Fprintln(w)
+	} else if d.AutoRetry != nil && d.AutoRetry.MaxAttempts > 0 {
+		fmt.Fprintf(w, "Retry:   %s\n", sanitizeForTerminal(formatAutoRetryStatus(*d.AutoRetry, now)))
 	}
 	if d.Hold != nil {
 		if opts.Verbose {

@@ -130,6 +130,7 @@ func runLockKeyGit(key string, args ...string) ([]byte, error) {
 		"GIT_TERMINAL_PROMPT=0",
 		"LANG=C",
 		"LC_ALL=C",
+		"LANGUAGE=C",
 	}
 	return cmd.Output()
 }

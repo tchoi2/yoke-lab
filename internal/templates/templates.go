@@ -316,21 +316,45 @@ func copyDirRecursive(src, dst string) error {
 	})
 }
 
+func gitEnvC() []string {
+	base := os.Environ()
+	out := make([]string, 0, len(base)+4)
+	for _, kv := range base {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		switch k {
+		case "LC_ALL", "LANG", "LANGUAGE", "LC_MESSAGES":
+			continue
+		default:
+			out = append(out, kv)
+		}
+	}
+	return append(out, "GIT_TERMINAL_PROMPT=0", "LC_ALL=C", "LANG=C", "LANGUAGE=C")
+}
+
 func initGitAndInitialCommit(dir, templateName string) {
 	if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
 		return
 	}
+	env := gitEnvC()
 	runGit := func(args ...string) {
 		cmd := exec.Command("git", args...)
 		cmd.Dir = dir
+		cmd.Env = env
 		_ = cmd.Run()
 	}
 	runGit("init", "-b", "main")
 	// Ensure local git identity exists so initial commit succeeds even on fresh machines without global ~/.gitconfig
-	if out, err := exec.Command("git", "-C", dir, "config", "user.email").Output(); err != nil || len(strings.TrimSpace(string(out))) == 0 {
+	emailCmd := exec.Command("git", "-C", dir, "config", "user.email")
+	emailCmd.Env = env
+	if out, err := emailCmd.Output(); err != nil || len(strings.TrimSpace(string(out))) == 0 {
 		runGit("config", "user.email", "tawl@localhost")
 	}
-	if out, err := exec.Command("git", "-C", dir, "config", "user.name").Output(); err != nil || len(strings.TrimSpace(string(out))) == 0 {
+	nameCmd := exec.Command("git", "-C", dir, "config", "user.name")
+	nameCmd.Env = env
+	if out, err := nameCmd.Output(); err != nil || len(strings.TrimSpace(string(out))) == 0 {
 		runGit("config", "user.name", "TAWL Bot")
 	}
 	runGit("add", "-A")

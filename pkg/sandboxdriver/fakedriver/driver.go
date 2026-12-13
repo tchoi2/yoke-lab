@@ -1179,6 +1179,9 @@ func (d *Driver) FSDownload(ctx context.Context, req sandboxdriver.FSDownloadReq
 			"GIT_NO_REPLACE_OBJECTS=1",
 			"GIT_GRAFT_FILE=/dev/null",
 			"GIT_TERMINAL_PROMPT=0",
+			"LC_ALL=C",
+			"LANG=C",
+			"LANGUAGE=C",
 		)
 		// Validate that ref resolves to a commit without accepting CLI option flags.
 		verifyCmd := exec.CommandContext(ctx, "git",

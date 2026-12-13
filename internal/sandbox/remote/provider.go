@@ -484,9 +484,18 @@ func (p *Provider) Connect(ctx context.Context) (sandboxdriver.HandshakeResp, er
 	}
 
 	unsubState := cli.SubscribeState(p.handlePushState)
-	unsubLost := cli.SubscribeLost(p.handleDriverLost)
+	unsubLost := cli.SubscribeLost(func(err error) { p.handleDriverLostForClient(cli, err) })
 
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		unsubState()
+		unsubLost()
+		if ownedClient {
+			_ = cli.Close()
+		}
+		return sandboxdriver.HandshakeResp{}, fmt.Errorf("%w: provider closed", ErrDriverLost)
+	}
 	p.client = cli
 	hsCopy := cloneHandshakeResp(hs)
 	p.handshake = &hsCopy
@@ -497,6 +506,174 @@ func (p *Provider) Connect(ctx context.Context) (sandboxdriver.HandshakeResp, er
 	p.mu.Unlock()
 
 	return cloneHandshakeResp(hsCopy), nil
+}
+
+// CanReconnect reports whether this provider owns a DriverBin subprocess that
+// can be cleanly respawned after a driver loss without closing the provider.
+func (p *Provider) CanReconnect() bool {
+	p.mu.RLock()
+	closed := p.closed
+	p.mu.RUnlock()
+	return !closed && strings.TrimSpace(p.cfg.DriverBin) != ""
+}
+
+// Reconnect respawns the backing out-of-process driver binary after a driver loss
+// (or before initial connect), renegotiates driver.handshake, and re-enforces
+// MinIsolation fail-closed. Existing state subscribers on Provider remain attached,
+// and previously tracked sandboxes are detached locally without invoking sandbox.destroy.
+func (p *Provider) Reconnect(ctx context.Context) (sandboxdriver.HandshakeResp, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	p.connectMu.Lock()
+	defer p.connectMu.Unlock()
+
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return sandboxdriver.HandshakeResp{}, fmt.Errorf("%w: provider closed", ErrDriverLost)
+	}
+	if p.connected && !p.unhealthy && p.client != nil && p.client.Alive() && p.handshake != nil {
+		hs := cloneHandshakeResp(*p.handshake)
+		p.mu.Unlock()
+		return hs, nil
+	}
+	if strings.TrimSpace(p.cfg.DriverBin) == "" {
+		err := p.lostErr
+		p.mu.Unlock()
+		if err == nil {
+			err = ErrDriverLost
+		}
+		return sandboxdriver.HandshakeResp{}, err
+	}
+	oldCli := p.client
+	oldUnsubState := p.unsubState
+	oldUnsubLost := p.unsubLost
+	tracked := make([]*trackedSandbox, 0, len(p.sandboxes))
+	for _, ts := range p.sandboxes {
+		tracked = append(tracked, ts)
+	}
+	p.sandboxes = make(map[string]*trackedSandbox)
+	p.client = nil
+	p.unsubState = nil
+	p.unsubLost = nil
+	p.connected = false
+	p.mu.Unlock()
+
+	for _, ts := range tracked {
+		if ts.pollCancel != nil {
+			ts.pollCancel()
+		}
+	}
+	for _, ts := range tracked {
+		if ts.pollDone != nil {
+			<-ts.pollDone
+		}
+	}
+	if oldUnsubState != nil {
+		oldUnsubState()
+	}
+	if oldUnsubLost != nil {
+		oldUnsubLost()
+	}
+	if oldCli != nil {
+		_ = oldCli.Close()
+	}
+
+	cli, err := sandboxdriver.StartClient(ctx, sandboxdriver.ClientConfig{
+		Command:                       p.cfg.DriverBin,
+		Args:                          p.cfg.DriverArgs,
+		Dir:                           p.cfg.DriverDir,
+		Env:                           p.cfg.DriverEnv,
+		KeepaliveInterval:             p.cfg.KeepaliveInterval,
+		KeepaliveTimeout:              p.cfg.KeepaliveTimeout,
+		MaxMissedKeepalives:           p.cfg.MaxMissedKeepalives,
+		AllowShortKeepaliveForTesting: p.cfg.AllowShortKeepaliveForTesting,
+		DisableKeepalive:              p.cfg.DisableKeepalive,
+		RejectSecretEnv:               p.cfg.RejectSecretEnv,
+		OnStderr:                      p.cfg.OnStderr,
+	})
+	if err != nil {
+		return sandboxdriver.HandshakeResp{}, fmt.Errorf("reconnect remote sandbox driver: %w", err)
+	}
+
+	hs, err := cli.Handshake(ctx)
+	if err != nil {
+		_ = cli.Close()
+		return sandboxdriver.HandshakeResp{}, fmt.Errorf("remote driver handshake: %w", err)
+	}
+
+	maxIso, ok := sandboxdriver.MaxIsolationLevel(hs.IsolationLevels)
+	if !ok {
+		_ = cli.Close()
+		return sandboxdriver.HandshakeResp{}, fmt.Errorf("remote driver %q reported no valid isolation levels (%v): %w",
+			hs.Name, hs.IsolationLevels, sandbox.ErrInsufficientIsolation)
+	}
+	maxRank, ok := sandbox.IsolationRank(maxIso)
+	minRank, _ := sandbox.IsolationRank(p.cfg.MinIsolation)
+	if !ok || maxRank < minRank {
+		_ = cli.Close()
+		return sandboxdriver.HandshakeResp{}, fmt.Errorf("remote driver %q max isolation %s is below required %s: %w",
+			hs.Name, maxIso, p.cfg.MinIsolation, sandbox.ErrInsufficientIsolation)
+	}
+
+	unsubState := cli.SubscribeState(p.handlePushState)
+	unsubLost := cli.SubscribeLost(func(lerr error) { p.handleDriverLostForClient(cli, lerr) })
+
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		unsubState()
+		unsubLost()
+		_ = cli.Close()
+		return sandboxdriver.HandshakeResp{}, fmt.Errorf("%w: provider closed", ErrDriverLost)
+	}
+	p.client = cli
+	hsCopy := cloneHandshakeResp(hs)
+	p.handshake = &hsCopy
+	p.maxIsolation = maxIso
+	p.connected = true
+	p.unhealthy = false
+	p.lostErr = nil
+	p.unsubState = unsubState
+	p.unsubLost = unsubLost
+	p.mu.Unlock()
+
+	return cloneHandshakeResp(hsCopy), nil
+}
+
+// ProbeHealth actively checks whether the backing driver is healthy. If the
+// provider lost its subprocess and owns a DriverBin, ProbeHealth attempts to
+// reconnect it; otherwise it verifies liveness with a stream.keepalive RPC.
+func (p *Provider) ProbeHealth(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	p.mu.RLock()
+	closed := p.closed
+	connected := p.connected
+	unhealthy := p.unhealthy
+	cli := p.client
+	p.mu.RUnlock()
+
+	if closed {
+		return fmt.Errorf("%w: provider closed", ErrDriverLost)
+	}
+	if unhealthy || !connected || cli == nil || !cli.Alive() {
+		if p.CanReconnect() {
+			_, err := p.Reconnect(ctx)
+			return err
+		}
+		if !connected && !unhealthy {
+			_, err := p.Connect(ctx)
+			return err
+		}
+		return p.driverLostErr()
+	}
+	if _, err := cli.Keepalive(ctx); err != nil {
+		return err
+	}
+	return nil
 }
 
 // Prerequisites verifies driver reachability, protocol handshake, and required
@@ -1416,13 +1593,13 @@ func (p *Provider) recordAttestationFailure(sandboxID, detail string, obsAt time
 	})
 }
 
-func (p *Provider) handleDriverLost(err error) {
+func (p *Provider) handleDriverLostForClient(lostCli *sandboxdriver.Client, err error) {
 	now := time.Now().UTC()
 	if err == nil {
 		err = ErrDriverLost
 	}
 	p.mu.Lock()
-	if p.closed {
+	if p.closed || (lostCli != nil && p.client != lostCli) {
 		p.mu.Unlock()
 		return
 	}
@@ -1436,6 +1613,16 @@ func (p *Provider) handleDriverLost(err error) {
 	}
 	p.mu.Unlock()
 
+	if len(ids) == 0 {
+		p.emitState(StateEvent{
+			SandboxID:  "",
+			State:      sandboxdriver.StateUnknown,
+			Detail:     err.Error(),
+			Source:     "driver_lost",
+			ObservedAt: now,
+		})
+		return
+	}
 	for _, id := range ids {
 		p.emitState(StateEvent{
 			SandboxID:  id,

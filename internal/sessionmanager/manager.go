@@ -111,16 +111,17 @@ type ReapPendingEnvironment struct {
 // RemoteEnvironmentError summarizes a remote environment with a persisted
 // last_error (error, degraded, or sleeping after a failed turn/launch) for GET /v1/status.
 type RemoteEnvironmentError struct {
-	AgentID       string `json:"agent_id"`
-	AgentName     string `json:"agent_name,omitempty"`
-	AgentState    string `json:"agent_state,omitempty"`
-	EnvID         string `json:"env_id"`
-	EnvState      string `json:"env_state"`
-	DegradedSince string `json:"degraded_since,omitempty"`
-	DriverName    string `json:"driver_name,omitempty"`
-	SandboxID     string `json:"sandbox_id,omitempty"`
-	LastError     string `json:"last_error"`
-	UpdatedAt     string `json:"updated_at,omitempty"`
+	AgentID       string                `json:"agent_id"`
+	AgentName     string                `json:"agent_name,omitempty"`
+	AgentState    string                `json:"agent_state,omitempty"`
+	EnvID         string                `json:"env_id"`
+	EnvState      string                `json:"env_state"`
+	DegradedSince string                `json:"degraded_since,omitempty"`
+	DriverName    string                `json:"driver_name,omitempty"`
+	SandboxID     string                `json:"sandbox_id,omitempty"`
+	LastError     string                `json:"last_error"`
+	UpdatedAt     string                `json:"updated_at,omitempty"`
+	AutoRetry     *store.AgentAutoRetry `json:"auto_retry,omitempty"`
 }
 
 type HeldAgentStatus struct {
@@ -1285,15 +1286,37 @@ func (m *Manager) CreateSession(req CreateSessionReq, fromAgentAPI bool) (store.
 	return meta, nil
 }
 
+func gitEnvC() []string {
+	base := os.Environ()
+	out := make([]string, 0, len(base)+4)
+	for _, kv := range base {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		switch k {
+		case "LC_ALL", "LANG", "LANGUAGE", "LC_MESSAGES":
+			continue
+		default:
+			out = append(out, kv)
+		}
+	}
+	return append(out, "GIT_TERMINAL_PROMPT=0", "LC_ALL=C", "LANG=C", "LANGUAGE=C")
+}
+
 func (m *Manager) createGitWorktree(repoDir, sessionID string) (string, string, error) {
+	env := gitEnvC()
 	topCmd := exec.Command("git", "rev-parse", "--show-toplevel")
 	topCmd.Dir = repoDir
+	topCmd.Env = env
 	out, err := topCmd.Output()
 	if err != nil {
 		return "", "", err
 	}
 	repoRoot := strings.TrimSpace(string(out))
-	if err := exec.Command("git", "-C", repoRoot, "rev-parse", "--verify", "HEAD").Run(); err != nil {
+	headCmd := exec.Command("git", "-C", repoRoot, "rev-parse", "--verify", "HEAD")
+	headCmd.Env = env
+	if err := headCmd.Run(); err != nil {
 		return "", "", err
 	}
 
@@ -1305,6 +1328,7 @@ func (m *Manager) createGitWorktree(repoDir, sessionID string) (string, string, 
 	var addOut []byte
 	err = workspace.WithRepoWorktreeLock(repoRoot, func() error {
 		addCmd := exec.Command("git", "-C", repoRoot, "worktree", "add", "-b", branch, wtDir, "HEAD")
+		addCmd.Env = env
 		var cerr error
 		addOut, cerr = addCmd.CombinedOutput()
 		return cerr
@@ -1852,12 +1876,15 @@ func (m *Manager) ArchiveSession(sessionID string) error {
 }
 
 func pruneCleanWorktree(wtPath string) {
+	env := gitEnvC()
 	stCmd := exec.Command("git", "-C", wtPath, "status", "--porcelain")
+	stCmd.Env = env
 	out, err := stCmd.Output()
 	if err != nil || len(bytes.TrimSpace(out)) != 0 {
 		return
 	}
 	commonCmd := exec.Command("git", "-C", wtPath, "rev-parse", "--git-common-dir")
+	commonCmd.Env = env
 	cOut, err := commonCmd.Output()
 	if err != nil {
 		return
@@ -1868,7 +1895,9 @@ func pruneCleanWorktree(wtPath string) {
 	}
 	repoRoot := filepath.Clean(filepath.Dir(gitCommonDir))
 	_ = workspace.WithRepoWorktreeLock(repoRoot, func() error {
-		return exec.Command("git", "-C", repoRoot, "worktree", "remove", wtPath).Run()
+		rmCmd := exec.Command("git", "-C", repoRoot, "worktree", "remove", wtPath)
+		rmCmd.Env = env
+		return rmCmd.Run()
 	})
 }
 

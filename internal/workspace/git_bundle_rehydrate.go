@@ -766,6 +766,7 @@ func (b *GitBundleStore) materializeSnapshotTreeDirectRemote(
 			"GIT_TERMINAL_PROMPT=0",
 			"LANG=C",
 			"LC_ALL=C",
+			"LANGUAGE=C",
 		}
 		if tmp := os.Getenv("TMPDIR"); tmp != "" {
 			cmd.Env = append(cmd.Env, "TMPDIR="+tmp)
@@ -910,6 +911,9 @@ var hardenedRemoteGitEnv = map[string]string{
 	"GIT_NO_REPLACE_OBJECTS": "1",
 	"GIT_GRAFT_FILE":         "/dev/null",
 	"GIT_TERMINAL_PROMPT":    "0",
+	"LC_ALL":                 "C",
+	"LANG":                   "C",
+	"LANGUAGE":               "C",
 }
 
 const (

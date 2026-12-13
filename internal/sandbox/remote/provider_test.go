@@ -354,3 +354,78 @@ func TestRemoteProviderLaunchAndZeroSecretEnvBoundary(t *testing.T) {
 		t.Fatalf("secret leaked via Executor.Exec: %q", execRes.Stdout)
 	}
 }
+
+func TestRemoteProviderReconnectAndProbeHealthAfterCrash(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	bin := buildFakeDriverBin(t)
+
+	prov, err := remote.NewProvider(remote.Config{
+		DriverBin:        bin,
+		DriverArgs:       []string{"--isolation", "I3,I4"},
+		MinIsolation:     "I3",
+		DisableKeepalive: true,
+		PollInterval:     200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewProvider: %v", err)
+	}
+	defer func() { _ = prov.Close() }()
+
+	if !prov.CanReconnect() {
+		t.Fatalf("expected CanReconnect() == true for DriverBin provider")
+	}
+
+	subCh, unsub := prov.SubscribeState("")
+	defer unsub()
+
+	if _, err := prov.Connect(ctx); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	oldPID := prov.Client().PID()
+	if oldPID <= 0 {
+		t.Fatalf("expected positive old driver PID")
+	}
+
+	// Kill driver with 0 tracked sandboxes: driver_lost must still be emitted to subscribers.
+	if err := syscall.Kill(oldPID, syscall.SIGKILL); err != nil {
+		t.Fatalf("SIGKILL old driver pid %d: %v", oldPID, err)
+	}
+
+	gotDriverLost := false
+	deadline := time.After(3 * time.Second)
+	for !gotDriverLost {
+		select {
+		case ev := <-subCh:
+			if ev.Source == "driver_lost" && ev.State == sandboxdriver.StateUnknown {
+				gotDriverLost = true
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for driver_lost event with 0 tracked sandboxes")
+		}
+	}
+
+	// Regular CreateSandbox MUST still fail closed with ErrDriverLost prior to ProbeHealth/Reconnect.
+	if _, err := prov.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I3"}); !errors.Is(err, remote.ErrDriverLost) {
+		t.Fatalf("CreateSandbox before Reconnect: want ErrDriverLost, got %v", err)
+	}
+
+	// ProbeHealth respawns the driver subprocess cleanly.
+	if err := prov.ProbeHealth(ctx); err != nil {
+		t.Fatalf("ProbeHealth after crash: %v", err)
+	}
+	if !prov.Healthy() {
+		t.Fatalf("expected Provider.Healthy() == true after ProbeHealth reconnect")
+	}
+	newPID := prov.Client().PID()
+	if newPID <= 0 || newPID == oldPID {
+		t.Fatalf("expected fresh driver PID != %d, got %d", oldPID, newPID)
+	}
+
+	// Subsequent CreateSandbox succeeds on the reconnected driver.
+	sb, err := prov.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I3"})
+	if err != nil {
+		t.Fatalf("CreateSandbox after ProbeHealth reconnect: %v", err)
+	}
+	_ = prov.DestroySandbox(ctx, sb.SandboxID)
+}

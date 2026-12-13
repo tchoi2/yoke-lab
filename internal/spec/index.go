@@ -309,20 +309,21 @@ func scanSpecsDir(dir string) ([]IndexedSpec, error) {
 }
 
 func cleanGitEnv(env []string) []string {
-	out := make([]string, 0, len(env))
+	out := make([]string, 0, len(env)+3)
 	for _, kv := range env {
 		k, _, ok := strings.Cut(kv, "=")
 		if !ok {
 			continue
 		}
 		switch k {
-		case "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX":
+		case "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX",
+			"LC_ALL", "LANG", "LANGUAGE", "LC_MESSAGES":
 			continue
 		default:
 			out = append(out, kv)
 		}
 	}
-	return out
+	return append(out, "LC_ALL=C", "LANG=C", "LANGUAGE=C")
 }
 
 // isGitFileDirty checks whether a disk spec file is cleanly committed in git (D3.1).
