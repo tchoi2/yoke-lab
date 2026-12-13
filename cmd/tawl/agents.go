@@ -7,12 +7,20 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
+	"os/exec"
+	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
+	"syscall"
+	"time"
 
 	"github.com/tchoi2/tawl/internal/api"
 	"github.com/tchoi2/tawl/internal/config"
+	"github.com/tchoi2/tawl/internal/orchestrator"
 	"github.com/tchoi2/tawl/internal/store"
 	"github.com/tchoi2/tawl/internal/workspace"
 )
@@ -53,7 +61,7 @@ func writeAgentsTable(w io.Writer, agents []store.Agent) {
 		if source == "" {
 			source = store.StateSourceSupervised
 		}
-		fmt.Fprintf(w, "%-22s %-9s %-11s %-10s %-10s %-11s $%-9.4f %s\n", a.ID, origin, source, a.Kind, a.State, a.Harness, a.TotalCostUSD, a.Name)
+		fmt.Fprintf(w, "%-22s %-9s %-11s %-10s %-10s %-11s $%-9.4f %s\n", a.ID, origin, source, a.Kind, a.State, a.Harness, a.TotalCostUSD, sanitizeForTerminal(a.Name))
 	}
 }
 
@@ -74,12 +82,12 @@ func writeAgentTree(w io.Writer, node *store.AgentTreeNode, prefix string, isLas
 	}
 	label := fmt.Sprintf("%s [%s]", node.Agent.ID, node.Agent.State)
 	if node.Agent.Name != "" && node.Agent.Name != node.Agent.ID {
-		label += " " + node.Agent.Name
+		label += " " + sanitizeForTerminal(node.Agent.Name)
 	}
 	if len(node.Tags) > 0 {
 		tags := make([]string, len(node.Tags))
 		for i, tg := range node.Tags {
-			tags[i] = "#" + tg
+			tags[i] = "#" + sanitizeForTerminal(tg)
 		}
 		label += " (" + strings.Join(tags, " ") + ")"
 	}
@@ -98,19 +106,19 @@ func writeAgentInspect(w io.Writer, d store.AgentDetail) {
 	if source == "" {
 		source = store.StateSourceSupervised
 	}
-	fmt.Fprintf(w, "Agent:   %s (%s)\n", d.Agent.ID, d.Agent.Name)
+	fmt.Fprintf(w, "Agent:   %s (%s)\n", sanitizeForTerminal(d.Agent.ID), sanitizeForTerminal(d.Agent.Name))
 	fmt.Fprintf(w, "State:   %s  Origin: %s  Source: %s  Kind: %s  Harness: %s  Cost: $%.4f\n",
-		d.Agent.State, origin, source, d.Agent.Kind, d.Agent.Harness, d.Agent.TotalCostUSD)
+		d.Agent.State, origin, source, sanitizeForTerminal(d.Agent.Kind), sanitizeForTerminal(d.Agent.Harness), d.Agent.TotalCostUSD)
 	if d.Agent.Charter != "" && d.Agent.Charter != d.Agent.Name {
-		fmt.Fprintf(w, "Charter: %s\n", d.Agent.Charter)
+		fmt.Fprintf(w, "Charter: %s\n", sanitizeForTerminal(d.Agent.Charter))
 	}
 	if d.Agent.ActiveSessionID != "" {
-		fmt.Fprintf(w, "Session: %s\n", d.Agent.ActiveSessionID)
+		fmt.Fprintf(w, "Session: %s\n", sanitizeForTerminal(d.Agent.ActiveSessionID))
 	}
 	if d.Agent.Blocked {
-		fmt.Fprintf(w, "Blocked: %s", d.Agent.BlockedKind)
+		fmt.Fprintf(w, "Blocked: %s", sanitizeForTerminal(d.Agent.BlockedKind))
 		if d.Agent.BlockedAt != "" {
-			fmt.Fprintf(w, " (since %s)", d.Agent.BlockedAt)
+			fmt.Fprintf(w, " (since %s)", sanitizeForTerminal(d.Agent.BlockedAt))
 		}
 		fmt.Fprintln(w)
 	}
@@ -120,7 +128,13 @@ func writeAgentInspect(w io.Writer, d store.AgentDetail) {
 			status = "ended=" + d.Process.EndedAt
 		}
 		fmt.Fprintf(w, "Process: %s harness=%s host=%s pid=%d tmux=%s native_session=%s last_seen=%s (%s)\n",
-			d.Process.ID, d.Process.Harness, d.Process.Host, d.Process.PID, d.Process.TmuxTarget, d.Process.NativeSessionID, d.Process.LastSeenAt, status)
+			sanitizeForTerminal(d.Process.ID), sanitizeForTerminal(d.Process.Harness), sanitizeForTerminal(d.Process.Host),
+			d.Process.PID, sanitizeForTerminal(d.Process.TmuxTarget), sanitizeForTerminal(d.Process.NativeSessionID),
+			sanitizeForTerminal(d.Process.LastSeenAt), sanitizeForTerminal(status))
+	}
+	if d.Hold != nil {
+		fmt.Fprintf(w, "Hold:    wrapper_pid=%d child_pid=%d held_at=%s heartbeat_at=%s ttl=%ds\n",
+			d.Hold.WrapperPID, d.Hold.ChildPID, sanitizeForTerminal(d.Hold.HeldAt), sanitizeForTerminal(d.Hold.HeartbeatAt), d.Hold.TTLSeconds)
 	}
 	if d.Mount != nil {
 		fmt.Fprintf(w, "Mount:   ws=%s env=%s isolation=%s mode=%s\n", d.Mount.WorkspaceID, d.Mount.EnvironmentID, d.Mount.IsolationLevel, d.Mount.AccessMode)
@@ -164,12 +178,12 @@ func writeAgentInspect(w io.Writer, d store.AgentDetail) {
 			}
 		}
 		if env.LastError != "" {
-			fmt.Fprintf(w, "  Last error:    %s\n", env.LastError)
+			fmt.Fprintf(w, "  Last error:    %s\n", sanitizeForTerminal(env.LastError))
 		}
 	}
 	if d.WorkLost {
 		if d.WorkLostSummary != "" {
-			fmt.Fprintf(w, "WARNING: work_lost=true (%s)\n", d.WorkLostSummary)
+			fmt.Fprintf(w, "WARNING: work_lost=true (%s)\n", sanitizeForTerminal(d.WorkLostSummary))
 		} else {
 			fmt.Fprintln(w, "WARNING: work_lost=true (unsnapshotted remote work may have been lost)")
 		}
@@ -177,7 +191,7 @@ func writeAgentInspect(w io.Writer, d store.AgentDetail) {
 	if len(d.Tags) > 0 {
 		names := make([]string, len(d.Tags))
 		for i, tg := range d.Tags {
-			names[i] = tg.Name
+			names[i] = sanitizeForTerminal(tg.Name)
 		}
 		fmt.Fprintf(w, "Tags:    %s\n", strings.Join(names, ", "))
 	}
@@ -194,7 +208,9 @@ func writeAgentInspect(w io.Writer, d store.AgentDetail) {
 	if len(d.ExternalLinks) > 0 {
 		fmt.Fprintln(w, "Links:")
 		for _, l := range d.ExternalLinks {
-			fmt.Fprintf(w, "  [%s] %s/%s %s (%s) %s\n", l.ID, l.Provider, l.EntityType, l.ExternalID, l.Relation, l.URL)
+			fmt.Fprintf(w, "  [%s] %s/%s %s (%s) %s\n",
+				sanitizeForTerminal(l.ID), sanitizeForTerminal(l.Provider), sanitizeForTerminal(l.EntityType),
+				sanitizeForTerminal(l.ExternalID), sanitizeForTerminal(l.Relation), sanitizeForTerminal(l.URL))
 		}
 	}
 	if len(d.Tasks) > 0 {
@@ -207,9 +223,9 @@ func writeAgentInspect(w io.Writer, d store.AgentDetail) {
 
 func writeAgentSpawn(w io.Writer, resp api.SpawnManagedAgentResponse) {
 	if resp.Agent.Name != "" && resp.Agent.Name != resp.Agent.ID {
-		fmt.Fprintf(w, "Spawned agent %s (%s)\n", resp.Agent.ID, resp.Agent.Name)
+		fmt.Fprintf(w, "Spawned agent %s (%s)\n", sanitizeForTerminal(resp.Agent.ID), sanitizeForTerminal(resp.Agent.Name))
 	} else {
-		fmt.Fprintf(w, "Spawned agent %s\n", resp.Agent.ID)
+		fmt.Fprintf(w, "Spawned agent %s\n", sanitizeForTerminal(resp.Agent.ID))
 	}
 	fmt.Fprintf(w, "State:     %s  Harness: %s", resp.Agent.State, resp.Agent.Harness)
 	if resp.SpecPin != "" {
@@ -253,31 +269,34 @@ func writeAgentSpawn(w io.Writer, resp api.SpawnManagedAgentResponse) {
 		fmt.Fprintf(w, "Task:      %s\n", resp.FoundingTaskID)
 	}
 	for _, warn := range resp.CompiledPolicy.Warnings {
-		fmt.Fprintf(w, "Warning:   %s\n", warn)
+		if resp.DirtyCheckoutNotice != "" && warn == resp.DirtyCheckoutNotice {
+			continue
+		}
+		fmt.Fprintf(w, "Warning:   %s\n", sanitizeForTerminal(warn))
 	}
 }
 
 func writeAgentDiff(w io.Writer, rep workspace.DiffReport) {
 	fmt.Fprintf(w, "Workspace: %s  Base: %s  Candidate: %s  Blocked: %v\n",
-		rep.WorkspaceID, rep.BaseSnapshotID, rep.CandidateSnapshotID, rep.Blocked)
+		sanitizeForTerminal(rep.WorkspaceID), sanitizeForTerminal(rep.BaseSnapshotID), sanitizeForTerminal(rep.CandidateSnapshotID), rep.Blocked)
 	if len(rep.Changes) == 0 {
 		fmt.Fprintln(w, "  (no changes)")
 	} else {
 		for _, ch := range rep.Changes {
 			switch ch.Action {
 			case "add":
-				fmt.Fprintf(w, "  A  %s\n", ch.Path)
+				fmt.Fprintf(w, "  A  %s\n", sanitizeForTerminal(ch.Path))
 			case "modify":
-				fmt.Fprintf(w, "  M  %s\n", ch.Path)
+				fmt.Fprintf(w, "  M  %s\n", sanitizeForTerminal(ch.Path))
 			case "delete":
-				fmt.Fprintf(w, "  D  %s\n", ch.Path)
+				fmt.Fprintf(w, "  D  %s\n", sanitizeForTerminal(ch.Path))
 			case "rename":
-				fmt.Fprintf(w, "  R  %s -> %s\n", ch.OldPath, ch.Path)
+				fmt.Fprintf(w, "  R  %s -> %s\n", sanitizeForTerminal(ch.OldPath), sanitizeForTerminal(ch.Path))
 			default:
 				if ch.Target != "" {
-					fmt.Fprintf(w, "  %s  %s -> %s\n", ch.Action, ch.Path, ch.Target)
+					fmt.Fprintf(w, "  %s  %s -> %s\n", sanitizeForTerminal(ch.Action), sanitizeForTerminal(ch.Path), sanitizeForTerminal(ch.Target))
 				} else {
-					fmt.Fprintf(w, "  %s  %s\n", ch.Action, ch.Path)
+					fmt.Fprintf(w, "  %s  %s\n", sanitizeForTerminal(ch.Action), sanitizeForTerminal(ch.Path))
 				}
 			}
 		}
@@ -286,34 +305,115 @@ func writeAgentDiff(w io.Writer, rep workspace.DiffReport) {
 		fmt.Fprintf(w, "Violations (%d):\n", len(rep.Violations))
 		for _, v := range rep.Violations {
 			if v.Detail != "" {
-				fmt.Fprintf(w, "  [%s] %s %s (%s)\n", v.Policy, v.Action, v.Path, v.Detail)
+				fmt.Fprintf(w, "  [%s] %s %s (%s)\n",
+					sanitizeForTerminal(v.Policy), sanitizeForTerminal(v.Action), sanitizeForTerminal(v.Path), sanitizeForTerminal(v.Detail))
 			} else {
-				fmt.Fprintf(w, "  [%s] %s %s\n", v.Policy, v.Action, v.Path)
+				fmt.Fprintf(w, "  [%s] %s %s\n",
+					sanitizeForTerminal(v.Policy), sanitizeForTerminal(v.Action), sanitizeForTerminal(v.Path))
 			}
 		}
 	}
 	if rep.Error != "" {
-		fmt.Fprintf(w, "Error: %s\n", rep.Error)
+		fmt.Fprintf(w, "Error: %s\n", sanitizeForTerminal(rep.Error))
+	}
+	if rep.Patch != "" {
+		fmt.Fprintln(w)
+		safePatch := sanitizeForTerminal(rep.Patch)
+		fmt.Fprint(w, safePatch)
+		if !strings.HasSuffix(safePatch, "\n") {
+			fmt.Fprintln(w)
+		}
 	}
 }
 
 func writeAgentPromote(w io.Writer, res workspace.ExportResult) {
-	fmt.Fprintf(w, "Promoted workspace %s\n", res.WorkspaceID)
+	fmt.Fprintf(w, "Promoted workspace %s\n", sanitizeForTerminal(res.WorkspaceID))
 	if res.TargetRef != "" {
-		fmt.Fprintf(w, "Target ref: %s\n", res.TargetRef)
+		fmt.Fprintf(w, "Target ref: %s\n", sanitizeForTerminal(res.TargetRef))
 	}
 	if res.CommitOID != "" {
-		fmt.Fprintf(w, "Commit OID: %s\n", res.CommitOID)
+		fmt.Fprintf(w, "Commit OID: %s\n", sanitizeForTerminal(res.CommitOID))
 	}
 	if res.Format != "" {
-		fmt.Fprintf(w, "Format:     %s\n", res.Format)
+		fmt.Fprintf(w, "Format:     %s\n", sanitizeForTerminal(string(res.Format)))
 	}
 	fmt.Fprintf(w, "Changes:    %d file(s)\n", len(res.Diff.Changes))
 	if res.BundlePath != "" {
-		fmt.Fprintf(w, "Bundle:     %s\n", res.BundlePath)
+		fmt.Fprintf(w, "Bundle:     %s\n", sanitizeForTerminal(res.BundlePath))
 	}
 	if res.Patch != "" {
-		fmt.Fprintln(w, res.Patch)
+		fmt.Fprintln(w, sanitizeForTerminal(res.Patch))
+	}
+}
+
+func writeAgentLogs(w io.Writer, logs api.AgentLogsResponse) {
+	label := sanitizeForTerminal(logs.AgentID)
+	if logs.Name != "" && logs.Name != logs.AgentID {
+		label = fmt.Sprintf("%s (%s)", sanitizeForTerminal(logs.AgentID), sanitizeForTerminal(logs.Name))
+	}
+	fmt.Fprintf(w, "Agent: %s  State: %s  Harness: %s\n", label, logs.State, sanitizeForTerminal(logs.Harness))
+	if len(logs.Events) > 0 {
+		fmt.Fprintf(w, "\nEvents (%d):\n", len(logs.Events))
+		for _, ev := range logs.Events {
+			fmt.Fprintf(w, "  %s [%s] %s\n", sanitizeForTerminal(ev.CreatedAt), sanitizeForTerminal(ev.Kind), sanitizeForTerminal(ev.Summary))
+		}
+	}
+	if len(logs.Tasks) > 0 {
+		fmt.Fprintf(w, "\nTasks (%d):\n", len(logs.Tasks))
+		for _, tk := range logs.Tasks {
+			outcome := tk.Outcome
+			if outcome == "" {
+				outcome = string(tk.Status)
+			}
+			fmt.Fprintf(w, "  %s [%s/%s] %s\n", sanitizeForTerminal(tk.ID), tk.Status, sanitizeForTerminal(outcome), sanitizeForTerminal(tk.CreatedAt))
+			if p := strings.TrimSpace(tk.Prompt); p != "" {
+				fmt.Fprintf(w, "    Prompt: %s\n", singleLineSummary(p, 160))
+			}
+			if r := strings.TrimSpace(tk.Report); r != "" {
+				fmt.Fprintf(w, "    Report: %s\n", singleLineSummary(r, 240))
+			}
+		}
+	} else {
+		fmt.Fprintln(w, "\nTasks: (none)")
+	}
+	if len(logs.Messages) > 0 {
+		fmt.Fprintf(w, "\nTranscript (%d):\n", len(logs.Messages))
+		for _, m := range logs.Messages {
+			fmt.Fprintf(w, "  [%s] %s: %s\n", sanitizeForTerminal(m.CreatedAt), sanitizeForTerminal(m.Role), singleLineSummary(m.Text, 240))
+		}
+	}
+	if len(logs.TrajectoryEvents) > 0 {
+		fmt.Fprintf(w, "\nTrajectory Events (%d):\n", len(logs.TrajectoryEvents))
+		for _, ev := range logs.TrajectoryEvents {
+			fmt.Fprintf(w, "  #%d %s [%s/%s] %s\n", ev.Seq, sanitizeForTerminal(ev.Timestamp), sanitizeForTerminal(string(ev.Layer)), sanitizeForTerminal(ev.Type), singleLineSummary(ev.PayloadJSON, 160))
+		}
+	}
+}
+
+func singleLineSummary(s string, max int) string {
+	s = strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", " "), "\n", " "))
+	s = sanitizeForTerminal(s)
+	if max > 3 && len(s) > max {
+		return s[:max-3] + "..."
+	}
+	return s
+}
+
+func isTerminalTaskStatus(st store.TaskStatus) bool {
+	switch st {
+	case store.TaskStatusCompleted, store.TaskStatusFailed, store.TaskStatusCanceled, store.TaskStatusRejected:
+		return true
+	default:
+		return false
+	}
+}
+
+func isSettledAgentState(st store.AgentState) bool {
+	switch st {
+	case store.AgentStateIdle, store.AgentStateIdleWarm, store.AgentStateSleeping, store.AgentStateRetired, store.AgentStateHeld:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -323,12 +423,12 @@ func formatPromoteError(err error) error {
 		return err
 	}
 	var b strings.Builder
-	b.WriteString(apiErr.Error())
+	b.WriteString(sanitizeForTerminal(apiErr.Error()))
 	b.WriteString("\nLayer 4 policy violations:")
 	for _, v := range apiErr.Violations {
-		fmt.Fprintf(&b, "\n  [%s] %s %s", v.Policy, v.Action, v.Path)
+		fmt.Fprintf(&b, "\n  [%s] %s %s", sanitizeForTerminal(v.Policy), sanitizeForTerminal(v.Action), sanitizeForTerminal(v.Path))
 		if v.Detail != "" {
-			fmt.Fprintf(&b, " (%s)", v.Detail)
+			fmt.Fprintf(&b, " (%s)", sanitizeForTerminal(v.Detail))
 		}
 	}
 	return errors.New(b.String())
@@ -379,8 +479,14 @@ func cmdAgents(args []string) error {
 
 	switch args[0] {
 	case "spawn":
+		pos, flagArgs := splitPositionalAndFlags(args[1:], map[string]bool{
+			"remote":          true,
+			"strict-security": true,
+			"allow-advisory":  true,
+			"json":            true,
+		})
 		fs := flag.NewFlagSet("agents spawn", flag.ContinueOnError)
-		specRef := fs.String("spec", "", "Agent spec reference (required; or pass as positional argument)")
+		specRef := fs.String("spec", "", "Agent spec reference (defaults to [sandbox] default_spec with --remote)")
 		id := fs.String("id", "", "Agent ID (UUID generated if empty)")
 		name := fs.String("name", "", "Display name")
 		kind := fs.String("kind", "", "Agent kind")
@@ -388,9 +494,10 @@ func cmdAgents(args []string) error {
 		prompt := fs.String("prompt", "", "Initial founding task prompt")
 		harness := fs.String("harness", "", "Harness name (e.g. tawl-native)")
 		isolation := fs.String("isolation", "", "Isolation level (I1|I2|I3|I4)")
+		remoteFlag := fs.Bool("remote", false, "Place agent in a remote sandbox using [sandbox] defaults")
 		driver := fs.String("driver", "", "Remote sandbox driver name from [[sandbox.drivers]]")
 		egressProfile := fs.String("egress-profile", "", "Named egress profile for remote sandbox")
-		repoRef := fs.String("repo-ref", "", "Git ref to hydrate in remote workspace (default HEAD)")
+		repoRef := fs.String("repo-ref", "", "Git ref to hydrate in remote workspace (pinned to commit OID; default HEAD)")
 		parent := fs.String("parent", "", "Parent agent ID")
 		budget := fs.Float64("budget", 0, "USD budget cap for spawned agent")
 		accessMode := fs.String("access-mode", "", "Workspace access mode (rw|ro)")
@@ -401,16 +508,36 @@ func cmdAgents(args []string) error {
 		strictSec := fs.Bool("strict-security", false, "Fail closed on security policy gaps")
 		allowAdv := fs.Bool("allow-advisory", false, "Allow advisory-only policy slots")
 		asJSON := fs.Bool("json", false, "Output JSON")
-		posSpec, err := parsePositionalAndFlags(fs, args[1:])
-		if err != nil {
+		if err := fs.Parse(flagArgs); err != nil {
 			return err
 		}
 		targetSpec := strings.TrimSpace(*specRef)
-		if targetSpec == "" {
-			targetSpec = strings.TrimSpace(posSpec)
+		targetPrompt := strings.TrimSpace(*prompt)
+		if len(pos) > 0 {
+			if targetSpec != "" {
+				if targetPrompt == "" {
+					targetPrompt = strings.TrimSpace(strings.Join(pos, " "))
+				}
+			} else if *remoteFlag && targetPrompt == "" && (len(pos) > 1 || strings.ContainsAny(pos[0], " \t\n")) {
+				targetPrompt = strings.TrimSpace(strings.Join(pos, " "))
+			} else {
+				targetSpec = strings.TrimSpace(pos[0])
+				if len(pos) > 1 && targetPrompt == "" {
+					targetPrompt = strings.TrimSpace(strings.Join(pos[1:], " "))
+				}
+			}
 		}
-		if targetSpec == "" {
-			return fmt.Errorf("--spec is required (usage: tawl agents spawn --spec <ref> [--name ...] [--work-dir DIR] [--driver NAME] [--isolation I3] [--egress-profile NAME] [--repo-ref REF] [--prompt TEXT] [--json])")
+		targetDriver := strings.TrimSpace(*driver)
+		if *remoteFlag {
+			if targetDriver == "" {
+				targetDriver = strings.TrimSpace(cfg.Sandbox.DefaultDriver)
+			}
+			if targetSpec == "" {
+				targetSpec = strings.TrimSpace(cfg.Sandbox.DefaultSpec)
+			}
+		}
+		if targetSpec == "" && !*remoteFlag {
+			return fmt.Errorf("--spec is required (usage: tawl agents spawn --spec <ref> [--remote] [--name ...] [--work-dir DIR] [--driver NAME] [--isolation I3] [--egress-profile NAME] [--repo-ref REF] [--prompt TEXT] [--json])")
 		}
 		wd := strings.TrimSpace(*workDir)
 		if wd == "" {
@@ -421,10 +548,11 @@ func cmdAgents(args []string) error {
 		}
 		resp, err := cli.SpawnManagedAgent(ctx, api.CreateAgentRequest{
 			Managed:        true,
+			Remote:         *remoteFlag,
 			SpecRef:        targetSpec,
 			WorkDir:        wd,
 			BudgetUSD:      *budget,
-			Prompt:         *prompt,
+			Prompt:         targetPrompt,
 			IsolationLevel: *isolation,
 			AccessMode:     *accessMode,
 			RWPaths:        rwPaths,
@@ -432,7 +560,7 @@ func cmdAgents(args []string) error {
 			DeniedPaths:    deniedPaths,
 			StrictSecurity: *strictSec,
 			AllowAdvisory:  *allowAdv,
-			Driver:         *driver,
+			Driver:         targetDriver,
 			EgressProfile:  *egressProfile,
 			RepoRef:        *repoRef,
 			RegisterExternalAgentReq: store.RegisterExternalAgentReq{
@@ -446,6 +574,9 @@ func cmdAgents(args []string) error {
 		if err != nil {
 			return err
 		}
+		if resp.DirtyCheckoutNotice != "" {
+			fmt.Fprintf(os.Stderr, "Notice: %s\n", resp.DirtyCheckoutNotice)
+		}
 		if *asJSON {
 			b, _ := json.MarshalIndent(resp, "", "  ")
 			fmt.Println(string(b))
@@ -454,17 +585,270 @@ func cmdAgents(args []string) error {
 		writeAgentSpawn(os.Stdout, resp)
 		return nil
 
-	case "diff":
-		fs := flag.NewFlagSet("agents diff", flag.ContinueOnError)
+	case "send":
+		pos, flagArgs := splitPositionalAndFlags(args[1:], map[string]bool{
+			"wait":  true,
+			"steer": true,
+			"json":  true,
+		})
+		fs := flag.NewFlagSet("agents send", flag.ContinueOnError)
+		waitFlag := fs.Bool("wait", false, "Wait until the turn settles and print the task report")
+		timeout := fs.Duration("timeout", 300*time.Second, "Maximum duration to wait with --wait")
+		steerFlag := fs.Bool("steer", false, "Deliver as mid-turn steer instead of follow_up")
 		asJSON := fs.Bool("json", false, "Output JSON")
-		agentID, err := parsePositionalAndFlags(fs, args[1:])
+		if err := fs.Parse(flagArgs); err != nil {
+			return err
+		}
+		if len(pos) < 2 {
+			return fmt.Errorf("usage: tawl agents send <target> <message...> [--wait] [--timeout 300s] [--steer] [--json]")
+		}
+		target := strings.TrimSpace(pos[0])
+		msg := strings.TrimSpace(strings.Join(pos[1:], " "))
+		if target == "" || msg == "" {
+			return fmt.Errorf("usage: tawl agents send <target> <message...> [--wait] [--timeout 300s] [--steer] [--json]")
+		}
+
+		var (
+			res orchestrator.InboxDeliverResult
+			err error
+		)
+		if *steerFlag {
+			res, err = cli.SteerAgentWithRequest(ctx, target, api.SteerAgentRequest{
+				SenderID:   "human",
+				Body:       msg,
+				CreateTask: *waitFlag,
+			})
+		} else {
+			res, err = cli.DeliverAgentInbox(ctx, target, orchestrator.InboxDeliverRequest{
+				SenderID:   "human",
+				Mode:       "follow_up",
+				Urgency:    "immediate",
+				Body:       msg,
+				CreateTask: *waitFlag,
+			})
+		}
 		if err != nil {
 			return err
 		}
-		if strings.TrimSpace(agentID) == "" {
-			return fmt.Errorf("usage: tawl agents diff <agent-id> [--json]")
+		canonicalID := strings.TrimSpace(res.AgentID)
+		if canonicalID == "" {
+			canonicalID = target
 		}
-		rep, err := cli.DiffAgentWorkspace(ctx, agentID)
+		if !*waitFlag {
+			if *asJSON {
+				b, _ := json.MarshalIndent(res, "", "  ")
+				fmt.Println(string(b))
+				return nil
+			}
+			fmt.Printf("Delivered inbox item %d to %s (mode=%s effective=%s mid_turn=%v)\n",
+				res.InboxItemID, sanitizeForTerminal(canonicalID), res.Mode, res.EffectiveMode, res.DeliveredMidTurn)
+			return nil
+		}
+
+		waitTaskID := strings.TrimSpace(res.TaskID)
+		waitDur := *timeout
+		if waitDur <= 0 {
+			waitDur = 300 * time.Second
+		}
+		waitCtx, cancel := context.WithTimeout(ctx, waitDur)
+		defer cancel()
+
+		ticker := time.NewTicker(150 * time.Millisecond)
+		defer ticker.Stop()
+
+		for {
+			detail, gerr := cli.GetAgent(waitCtx, canonicalID)
+			if gerr != nil {
+				if errors.Is(waitCtx.Err(), context.DeadlineExceeded) {
+					return fmt.Errorf("timed out after %s waiting for agent %s to settle", waitDur, canonicalID)
+				}
+				return gerr
+			}
+
+			var settledTask *store.Task
+			if waitTaskID != "" {
+				for i := range detail.Tasks {
+					tk := detail.Tasks[i]
+					if tk.ID == waitTaskID && isTerminalTaskStatus(tk.Status) {
+						settledTask = &tk
+						break
+					}
+				}
+			} else if isSettledAgentState(detail.Agent.State) {
+				for i := range detail.Tasks {
+					tk := detail.Tasks[i]
+					if isTerminalTaskStatus(tk.Status) {
+						settledTask = &tk
+						break
+					}
+				}
+			}
+			if settledTask != nil && (isSettledAgentState(detail.Agent.State) || detail.Agent.Blocked) {
+				if *asJSON {
+					b, _ := json.MarshalIndent(map[string]any{
+						"delivery": res,
+						"agent":    detail.Agent,
+						"task":     settledTask,
+					}, "", "  ")
+					fmt.Println(string(b))
+				} else if strings.TrimSpace(settledTask.Report) != "" {
+					fmt.Println(sanitizeForTerminal(settledTask.Report))
+				} else {
+					fmt.Printf("Task %s %s (%s)\n", sanitizeForTerminal(settledTask.ID), settledTask.Status, sanitizeForTerminal(settledTask.Outcome))
+				}
+				if settledTask.Status != store.TaskStatusCompleted {
+					return fmt.Errorf("agent %s task %s %s", canonicalID, settledTask.ID, firstNonEmptyCLI(settledTask.Outcome, string(settledTask.Status)))
+				}
+				return nil
+			}
+			if detail.Agent.Blocked && settledTask == nil {
+				if *asJSON {
+					b, _ := json.MarshalIndent(map[string]any{
+						"delivery": res,
+						"agent":    detail.Agent,
+					}, "", "  ")
+					fmt.Println(string(b))
+				}
+				return fmt.Errorf("agent %s is blocked (%s)", canonicalID, sanitizeForTerminal(detail.Agent.BlockedKind))
+			}
+			if detail.Agent.State == store.AgentStateRetired {
+				if *asJSON {
+					b, _ := json.MarshalIndent(map[string]any{
+						"delivery": res,
+						"agent":    detail.Agent,
+					}, "", "  ")
+					fmt.Println(string(b))
+				}
+				return fmt.Errorf("agent %s retired while waiting", canonicalID)
+			}
+
+			select {
+			case <-waitCtx.Done():
+				return fmt.Errorf("timed out after %s waiting for agent %s to settle (state=%s)", waitDur, canonicalID, detail.Agent.State)
+			case <-ticker.C:
+			}
+		}
+
+	case "steer":
+		pos, flagArgs := splitPositionalAndFlags(args[1:], map[string]bool{"json": true})
+		fs := flag.NewFlagSet("agents steer", flag.ContinueOnError)
+		asJSON := fs.Bool("json", false, "Output JSON")
+		if err := fs.Parse(flagArgs); err != nil {
+			return err
+		}
+		if len(pos) < 2 {
+			return fmt.Errorf("usage: tawl agents steer <target> <message...> [--json]")
+		}
+		target := strings.TrimSpace(pos[0])
+		msg := strings.TrimSpace(strings.Join(pos[1:], " "))
+		if target == "" || msg == "" {
+			return fmt.Errorf("usage: tawl agents steer <target> <message...> [--json]")
+		}
+		res, err := cli.SteerAgent(ctx, target, "human", msg, "")
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			b, _ := json.MarshalIndent(res, "", "  ")
+			fmt.Println(string(b))
+			return nil
+		}
+		fmt.Printf("Steered %s (inbox_item=%d effective=%s mid_turn=%v)\n",
+			target, res.InboxItemID, res.EffectiveMode, res.DeliveredMidTurn)
+		return nil
+
+	case "wake":
+		pos, flagArgs := splitPositionalAndFlags(args[1:], map[string]bool{"json": true})
+		fs := flag.NewFlagSet("agents wake", flag.ContinueOnError)
+		mode := fs.String("mode", "auto", "Wake mode: auto|resume|fresh")
+		asJSON := fs.Bool("json", false, "Output JSON")
+		if err := fs.Parse(flagArgs); err != nil {
+			return err
+		}
+		if len(pos) < 1 || strings.TrimSpace(pos[0]) == "" {
+			return fmt.Errorf("usage: tawl agents wake <target> [--mode auto|resume|fresh] [--json]")
+		}
+		wakeMode := strings.ToLower(strings.TrimSpace(*mode))
+		switch wakeMode {
+		case "", "auto", "resume", "fresh", "rollover:summary":
+		default:
+			return fmt.Errorf("invalid --mode %q (expected auto|resume|fresh)", *mode)
+		}
+		res, err := cli.WakeAgent(ctx, strings.TrimSpace(pos[0]), orchestrator.WakeRequest{
+			WakeMode: wakeMode,
+		})
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			b, _ := json.MarshalIndent(res, "", "  ")
+			fmt.Println(string(b))
+			return nil
+		}
+		fmt.Printf("Woke agent %s (mode=%s inbox_item=%d status=%s)\n", res.AgentID, res.WakeMode, res.InboxItemID, res.Status)
+		return nil
+
+	case "interrupt":
+		pos, flagArgs := splitPositionalAndFlags(args[1:], map[string]bool{"json": true})
+		fs := flag.NewFlagSet("agents interrupt", flag.ContinueOnError)
+		asJSON := fs.Bool("json", false, "Output JSON")
+		if err := fs.Parse(flagArgs); err != nil {
+			return err
+		}
+		if len(pos) < 1 || strings.TrimSpace(pos[0]) == "" {
+			return fmt.Errorf("usage: tawl agents interrupt <target> [--json]")
+		}
+		target := strings.TrimSpace(pos[0])
+		if err := cli.InterruptAgent(ctx, target, 0); err != nil {
+			return err
+		}
+		if *asJSON {
+			b, _ := json.MarshalIndent(map[string]string{"status": "interrupted", "target": target}, "", "  ")
+			fmt.Println(string(b))
+			return nil
+		}
+		fmt.Printf("Interrupted agent %s\n", target)
+		return nil
+
+	case "logs":
+		pos, flagArgs := splitPositionalAndFlags(args[1:], map[string]bool{"json": true})
+		fs := flag.NewFlagSet("agents logs", flag.ContinueOnError)
+		tail := fs.Int("tail", 25, "Number of recent entries to display")
+		asJSON := fs.Bool("json", false, "Output JSON")
+		if err := fs.Parse(flagArgs); err != nil {
+			return err
+		}
+		if len(pos) < 1 || strings.TrimSpace(pos[0]) == "" {
+			return fmt.Errorf("usage: tawl agents logs <target> [--tail N] [--json]")
+		}
+		logs, err := cli.GetAgentLogs(ctx, strings.TrimSpace(pos[0]), *tail)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			b, _ := json.MarshalIndent(logs, "", "  ")
+			fmt.Println(string(b))
+			return nil
+		}
+		writeAgentLogs(os.Stdout, logs)
+		return nil
+
+	case "diff":
+		pos, flagArgs := splitPositionalAndFlags(args[1:], map[string]bool{"patch": true, "json": true})
+		fs := flag.NewFlagSet("agents diff", flag.ContinueOnError)
+		patchFlag := fs.Bool("patch", false, "Include read-only unified patch output")
+		asJSON := fs.Bool("json", false, "Output JSON")
+		if err := fs.Parse(flagArgs); err != nil {
+			return err
+		}
+		agentID := ""
+		if len(pos) > 0 {
+			agentID = strings.TrimSpace(pos[0])
+		}
+		if agentID == "" {
+			return fmt.Errorf("usage: tawl agents diff <agent-id> [--patch] [--json]")
+		}
+		rep, err := cli.DiffAgentWorkspaceWithOptions(ctx, agentID, *patchFlag)
 		if err != nil {
 			return err
 		}
@@ -530,6 +914,35 @@ func cmdAgents(args []string) error {
 		}
 		writeAgentPromote(os.Stdout, res)
 		return nil
+
+	case "open":
+		pos, flagArgs := splitPositionalAndFlags(args[1:], map[string]bool{})
+		fs := flag.NewFlagSet("agents open", flag.ContinueOnError)
+		ttlFlag := fs.Duration("ttl", 0, "Hold heartbeat TTL (default 30s)")
+		if err := fs.Parse(flagArgs); err != nil {
+			return err
+		}
+		if len(pos) < 1 || strings.TrimSpace(pos[0]) == "" {
+			return fmt.Errorf("usage: tawl agents open <agent-id-or-name>")
+		}
+		target := strings.TrimSpace(pos[0])
+		ttlSec := orchestrator.DefaultAgentHoldTTLSeconds
+		if *ttlFlag > 0 {
+			ttlSec = int(ttlFlag.Seconds())
+			if ttlSec < 1 {
+				ttlSec = 1
+			}
+		} else if rawEnv := strings.TrimSpace(os.Getenv("TAWL_HOLD_TTL")); rawEnv != "" {
+			if d, perr := time.ParseDuration(rawEnv); perr == nil && d > 0 {
+				ttlSec = int(d.Seconds())
+				if ttlSec < 1 {
+					ttlSec = 1
+				}
+			} else if n, nerr := strconv.Atoi(rawEnv); nerr == nil && n > 0 {
+				ttlSec = n
+			}
+		}
+		return runAgentOpen(ctx, cli, target, ttlSec)
 
 	case "register":
 		fs := flag.NewFlagSet("agents register", flag.ContinueOnError)
@@ -721,6 +1134,10 @@ func cmdAgents(args []string) error {
 		} else {
 			detail, detailErr = cli.GetAgent(ctx, agentID)
 			if detailErr != nil {
+				var apiErr *api.APIError
+				if errors.As(detailErr, &apiErr) && apiErr.StatusCode != http.StatusNotFound {
+					return detailErr
+				}
 				res, rerr := cli.ResolveRef(ctx, target)
 				if rerr != nil {
 					return rerr
@@ -807,6 +1224,191 @@ func cmdAgents(args []string) error {
 		}
 
 	default:
-		return fmt.Errorf("unknown agents subcommand %q (expected ls|spawn|diff|promote|tree|inspect|register|update|retire|tag|link)", args[0])
+		return fmt.Errorf("unknown agents subcommand %q (expected ls|spawn|send|steer|wake|interrupt|logs|diff|promote|open|tree|inspect|register|update|retire|tag|link)", args[0])
 	}
+}
+
+func firstNonEmptyCLI(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func stopChildProcess(cmd *exec.Cmd, waitDone <-chan struct{}) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	_ = cmd.Process.Signal(syscall.SIGTERM)
+	if waitDone != nil {
+		select {
+		case <-waitDone:
+			return
+		case <-time.After(2 * time.Second):
+		}
+	} else {
+		time.Sleep(300 * time.Millisecond)
+	}
+	_ = cmd.Process.Kill()
+}
+
+func runAgentOpen(ctx context.Context, cli *api.Client, target string, ttlSec int) error {
+	if ttlSec <= 0 {
+		ttlSec = orchestrator.DefaultAgentHoldTTLSeconds
+	}
+	wrapPID := os.Getpid()
+	wrapStart, _ := orchestrator.ReadProcStartTime(wrapPID)
+	hold, err := cli.AcquireAgentHold(ctx, target, orchestrator.AcquireHoldRequest{
+		WrapperPID:       wrapPID,
+		WrapperStartTime: wrapStart,
+		PIDNSInode:       orchestrator.CurrentPIDNamespace(),
+		TTLSeconds:       ttlSec,
+	})
+	if err != nil {
+		return err
+	}
+
+	var releaseOnce sync.Once
+	var releaseErr error
+	releaseHold := func() {
+		releaseOnce.Do(func() {
+			rctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_, releaseErr = cli.ReleaseAgentHold(rctx, hold.AgentID, hold.HoldID)
+		})
+	}
+	defer releaseHold()
+
+	claudeBin := strings.TrimSpace(os.Getenv("TAWL_CLAUDE_BIN"))
+	if claudeBin == "" {
+		claudeBin = "claude"
+	}
+	var cmdArgs []string
+	if hold.Resume {
+		cmdArgs = []string{"--resume", hold.NativeSessionID}
+	} else {
+		cmdArgs = []string{"--session-id", hold.NativeSessionID}
+	}
+
+	cmd := exec.Command(claudeBin, cmdArgs...)
+	if strings.TrimSpace(hold.WorkDir) != "" {
+		cmd.Dir = hold.WorkDir
+	}
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	env := make([]string, 0, len(os.Environ()))
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "CLAUDECODE=") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	cmd.Env = env
+
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("launch %s: %w", claudeBin, err)
+	}
+	childPID := cmd.Process.Pid
+	childStart, _ := orchestrator.ReadProcStartTime(childPID)
+
+	// Synchronously register child_pid + child_start_time with daemon BEFORE entering the wait loop.
+	// On registration failure, kill the child and exit non-zero so two writers can never coexist.
+	hbInitCtx, hbInitCancel := context.WithTimeout(ctx, 5*time.Second)
+	_, initErr := cli.HeartbeatAgentHold(hbInitCtx, hold.AgentID, hold.HoldID, childPID, childStart)
+	hbInitCancel()
+	if initErr != nil {
+		stopChildProcess(cmd, nil)
+		_ = cmd.Wait()
+		return fmt.Errorf("register child pid %d for hold on %s: %w", childPID, hold.AgentID, initErr)
+	}
+
+	hbInterval := time.Duration(hold.TTLSeconds) * time.Second / 3
+	if hbInterval < 500*time.Millisecond {
+		hbInterval = 500 * time.Millisecond
+	}
+	if hbInterval > 10*time.Second {
+		hbInterval = 10 * time.Second
+	}
+
+	waitDone := make(chan struct{})
+	var waitErr error
+	go func() {
+		defer close(waitDone)
+		waitErr = cmd.Wait()
+	}()
+
+	var (
+		holdLostMu  sync.Mutex
+		holdLostErr error
+	)
+	hbStop := make(chan struct{})
+	hbDone := make(chan struct{})
+	go func() {
+		defer close(hbDone)
+		ticker := time.NewTicker(hbInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-hbStop:
+				return
+			case <-ticker.C:
+				hctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				_, herr := cli.HeartbeatAgentHold(hctx, hold.AgentID, hold.HoldID, childPID, childStart)
+				cancel()
+				if herr != nil {
+					var apiErr *api.APIError
+					if errors.As(herr, &apiErr) && (apiErr.StatusCode == http.StatusNotFound || apiErr.StatusCode == http.StatusConflict) {
+						fmt.Fprintf(os.Stderr, "\ntawl: WARNING: exclusive hold for agent %s was lost (%v); stopping %s (pid=%d) to prevent concurrent session writers\n",
+							sanitizeForTerminal(hold.AgentID), herr, sanitizeForTerminal(claudeBin), childPID)
+						holdLostMu.Lock()
+						holdLostErr = fmt.Errorf("exclusive hold lost for agent %s: %w", hold.AgentID, herr)
+						holdLostMu.Unlock()
+						stopChildProcess(cmd, waitDone)
+						return
+					}
+				}
+			}
+		}
+	}()
+
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	sigDone := make(chan struct{})
+	go func() {
+		defer close(sigDone)
+		for {
+			select {
+			case <-hbStop:
+				return
+			case sig := <-sigCh:
+				if sig == syscall.SIGTERM && cmd.Process != nil {
+					_ = cmd.Process.Signal(syscall.SIGTERM)
+				}
+			}
+		}
+	}()
+
+	<-waitDone
+	close(hbStop)
+	signal.Stop(sigCh)
+	<-hbDone
+	<-sigDone
+
+	holdLostMu.Lock()
+	lost := holdLostErr
+	holdLostMu.Unlock()
+	if lost != nil {
+		// Hold was already gone on the server; skip release error masking and exit non-zero.
+		releaseOnce.Do(func() {})
+		return lost
+	}
+
+	releaseHold()
+	if waitErr != nil {
+		return waitErr
+	}
+	return releaseErr
 }

@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -132,11 +133,16 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/agents/{id}/wake", s.handleAgentWake)
 	mux.HandleFunc("POST /v1/agents/{id}/rollover", s.handleAgentRollover)
 	mux.HandleFunc("GET /v1/agents/{id}/sessions", s.handleListAgentSessions)
+	mux.HandleFunc("GET /v1/agents/{id}/logs", s.handleAgentLogs)
 	mux.HandleFunc("POST /v1/agents/{id}/interrupt", s.handleAgentInterrupt)
 	mux.HandleFunc("POST /v1/agents/{id}/terminate", s.handleAgentTerminate)
 	mux.HandleFunc("POST /v1/agents/{id}/retire", s.handleRetireAgent)
 	mux.HandleFunc("GET /v1/agents/{id}/diff", s.handleDiffAgentWorkspace)
 	mux.HandleFunc("POST /v1/agents/{id}/promote", s.handlePromoteAgentWorkspace)
+	mux.HandleFunc("POST /v1/agents/{id}/hold", s.handleAcquireAgentHold)
+	mux.HandleFunc("POST /v1/agents/{id}/hold/heartbeat", s.handleHeartbeatAgentHold)
+	mux.HandleFunc("DELETE /v1/agents/{id}/hold", s.handleReleaseAgentHold)
+	mux.HandleFunc("POST /v1/agents/{id}/hold/release", s.handleReleaseAgentHold)
 	mux.HandleFunc("GET /v1/agents/{id}/tree", s.handleGetAgentTree)
 	mux.HandleFunc("POST /v1/agents/{id}/tags", s.handleAddAgentTag)
 	mux.HandleFunc("DELETE /v1/agents/{id}/tags/{tag...}", s.handleRemoveAgentTag)
@@ -261,6 +267,29 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		if notices, err := ds.ListWorkLostNotices("", 50); err == nil && len(notices) > 0 {
 			st.WorkLostCount = len(notices)
 			st.WorkLostNotices = notices
+		}
+		if holds, err := ds.ListAgentHolds(); err == nil && len(holds) > 0 {
+			st.HeldAgents = make([]sessionmanager.HeldAgentStatus, 0, len(holds))
+			for _, h := range holds {
+				name := ""
+				state := string(store.AgentStateHeld)
+				if agt, aerr := ds.GetAgent(h.AgentID); aerr == nil {
+					name = agt.Name
+					if agt.State != "" {
+						state = string(agt.State)
+					}
+				}
+				st.HeldAgents = append(st.HeldAgents, sessionmanager.HeldAgentStatus{
+					AgentID:     h.AgentID,
+					AgentName:   name,
+					State:       state,
+					WrapperPID:  h.WrapperPID,
+					ChildPID:    h.ChildPID,
+					HeldAt:      h.HeldAt,
+					HeartbeatAt: h.HeartbeatAt,
+					TTLSeconds:  h.TTLSeconds,
+				})
+			}
 		}
 	}
 	writeJSON(w, http.StatusOK, st)
@@ -671,8 +700,15 @@ func writeStoreErr(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		writeErr(w, http.StatusNotFound, err)
+	case errors.Is(err, store.ErrExactTargetRequired),
+		errors.Is(err, store.ErrInvalidAgentName),
+		errors.Is(err, store.ErrHoldTokenRequired):
+		writeErr(w, http.StatusBadRequest, err)
 	case errors.Is(err, store.ErrAmbiguousRef),
 		errors.Is(err, store.ErrConflict),
+		errors.Is(err, store.ErrAgentBusy),
+		errors.Is(err, store.ErrAgentAlreadyHeld),
+		errors.Is(err, store.ErrAgentHeld),
 		errors.Is(err, store.ErrActiveChildren),
 		errors.Is(err, store.ErrArchiveRequiresSettled):
 		writeErr(w, http.StatusConflict, err)
@@ -681,6 +717,15 @@ func writeStoreErr(w http.ResponseWriter, err error) {
 	default:
 		writeErr(w, http.StatusBadRequest, err)
 	}
+}
+
+func (s *Server) resolveAgentID(w http.ResponseWriter, raw string, requireExact bool) (string, bool) {
+	agt, err := s.mgr.ResolveAgentTarget(raw, store.ResolveAgentTargetOpts{RequireExact: requireExact})
+	if err != nil {
+		writeStoreErr(w, err)
+		return "", false
+	}
+	return agt.ID, true
 }
 
 func writeOrchestratorErr(w http.ResponseWriter, err error) {
@@ -705,6 +750,9 @@ func writeOrchestratorErr(w http.ResponseWriter, err error) {
 		errors.Is(err, store.ErrActiveChildren),
 		errors.Is(err, store.ErrArchiveRequiresSettled),
 		errors.Is(err, store.ErrConflict),
+		errors.Is(err, store.ErrAgentBusy),
+		errors.Is(err, store.ErrAgentAlreadyHeld),
+		errors.Is(err, store.ErrAgentHeld),
 		errors.Is(err, store.ErrAmbiguousRef),
 		errors.Is(err, spec.ErrAmbiguousHash),
 		errors.Is(err, adapter.ErrNotAwake),
@@ -714,11 +762,16 @@ func writeOrchestratorErr(w http.ResponseWriter, err error) {
 		errors.Is(err, workspace.ErrPromotionRejected),
 		errors.Is(err, workspace.ErrBundleExists):
 		writeErr(w, http.StatusConflict, err)
+	case errors.Is(err, store.ErrExactTargetRequired),
+		errors.Is(err, store.ErrInvalidAgentName),
+		errors.Is(err, store.ErrHoldTokenRequired):
+		writeErr(w, http.StatusBadRequest, err)
 	case errors.Is(err, store.ErrApprovalExpired):
 		writeErr(w, http.StatusGone, err)
 	case errors.Is(err, orchestrator.ErrGitRepoRequired),
 		errors.Is(err, orchestrator.ErrInvalidRepoRef),
-		errors.Is(err, orchestrator.ErrRemoteDriverNotFound):
+		errors.Is(err, orchestrator.ErrRemoteDriverNotFound),
+		errors.Is(err, orchestrator.ErrHoldUnsupported):
 		writeErr(w, http.StatusBadRequest, err)
 	case errors.Is(err, spec.ErrDirtySpecRemote),
 		errors.Is(err, spec.ErrOverrideRequiresIdle),
@@ -756,6 +809,7 @@ type CreateAgentRequest struct {
 	DeniedPaths    []string `json:"denied_paths,omitempty"`
 	StrictSecurity bool     `json:"strict_security,omitempty"`
 	AllowAdvisory  bool     `json:"allow_advisory,omitempty"`
+	Remote         bool     `json:"remote,omitempty"`
 	Driver         string   `json:"driver,omitempty"`
 	EgressProfile  string   `json:"egress_profile,omitempty"`
 	RepoRef        string   `json:"repo_ref,omitempty"`
@@ -804,9 +858,29 @@ func (e *APIError) Error() string {
 
 type SpawnManagedAgentResponse struct {
 	store.AgentDetail
-	SpecPin        string              `json:"spec_pin,omitempty"`
-	CompiledPolicy spec.CompiledPolicy `json:"compiled_policy"`
-	FoundingTaskID string              `json:"founding_task_id,omitempty"`
+	SpecPin             string              `json:"spec_pin,omitempty"`
+	CompiledPolicy      spec.CompiledPolicy `json:"compiled_policy"`
+	FoundingTaskID      string              `json:"founding_task_id,omitempty"`
+	DirtyCheckoutNotice string              `json:"dirty_checkout_notice,omitempty"`
+}
+
+type AgentLogMessage struct {
+	ID        int64  `json:"id"`
+	Role      string `json:"role"`
+	Text      string `json:"text"`
+	CreatedAt string `json:"created_at,omitempty"`
+}
+
+type AgentLogsResponse struct {
+	AgentID          string                  `json:"agent_id"`
+	Name             string                  `json:"name,omitempty"`
+	State            store.AgentState        `json:"state"`
+	Harness          string                  `json:"harness"`
+	ActiveSessionID  string                  `json:"active_session_id,omitempty"`
+	Tasks            []store.Task            `json:"tasks"`
+	Events           []store.AgentEvent      `json:"events,omitempty"`
+	Messages         []AgentLogMessage       `json:"messages,omitempty"`
+	TrajectoryEvents []store.TrajectoryEvent `json:"trajectory_events,omitempty"`
 }
 
 type SteerAgentRequest struct {
@@ -814,6 +888,7 @@ type SteerAgentRequest struct {
 	Body           string `json:"body"`
 	Content        string `json:"content,omitempty"`
 	IdempotencyKey string `json:"idempotency_key,omitempty"`
+	CreateTask     bool   `json:"create_task,omitempty"`
 }
 
 type InterruptAgentRequest struct {
@@ -824,6 +899,17 @@ type ResolveApprovalRequest struct {
 	Decision  string `json:"decision"`
 	Text      string `json:"text,omitempty"`
 	ReplyText string `json:"reply_text,omitempty"`
+}
+
+type HeartbeatAgentHoldRequest struct {
+	HoldID         string `json:"hold_id"`
+	ChildPID       int    `json:"child_pid,omitempty"`
+	ChildStartTime uint64 `json:"child_start_time,omitempty"`
+}
+
+type ReleaseAgentHoldRequest struct {
+	HoldID string `json:"hold_id,omitempty"`
+	Force  bool   `json:"force,omitempty"`
 }
 
 type RetireAgentRequest struct {
@@ -850,7 +936,7 @@ func (s *Server) handleRegisterAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	origin := strings.ToLower(strings.TrimSpace(req.Origin))
 	if req.Managed || origin == store.AgentOriginManaged {
-		if strings.TrimSpace(req.SpecRef) == "" {
+		if strings.TrimSpace(req.SpecRef) == "" && !req.Remote && strings.TrimSpace(req.Driver) == "" {
 			writeErr(w, http.StatusBadRequest, fmt.Errorf("spec_ref is required for managed agent spawn"))
 			return
 		}
@@ -882,6 +968,7 @@ func (s *Server) handleRegisterAgent(w http.ResponseWriter, r *http.Request) {
 			DeniedPaths:    req.DeniedPaths,
 			StrictSecurity: req.StrictSecurity,
 			AllowAdvisory:  req.AllowAdvisory,
+			Remote:         req.Remote,
 			DriverName:     req.Driver,
 			EgressProfile:  req.EgressProfile,
 			RepoRef:        req.RepoRef,
@@ -891,10 +978,11 @@ func (s *Server) handleRegisterAgent(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusCreated, SpawnManagedAgentResponse{
-			AgentDetail:    res.Detail,
-			SpecPin:        res.SpecPin,
-			CompiledPolicy: res.CompiledPolicy,
-			FoundingTaskID: res.FoundingTaskID,
+			AgentDetail:         res.Detail,
+			SpecPin:             res.SpecPin,
+			CompiledPolicy:      res.CompiledPolicy,
+			FoundingTaskID:      res.FoundingTaskID,
+			DirtyCheckoutNotice: res.DirtyCheckoutNotice,
 		})
 		return
 	}
@@ -911,12 +999,16 @@ func (s *Server) handleRegisterAgent(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpdateExternalAgent(w http.ResponseWriter, r *http.Request) {
+	id, ok := s.resolveAgentID(w, r.PathValue("id"), false)
+	if !ok {
+		return
+	}
 	var patch store.ExternalAgentPatch
 	if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	detail, err := s.mgr.UpdateExternalAgent(r.PathValue("id"), patch)
+	detail, err := s.mgr.UpdateExternalAgent(id, patch)
 	if err != nil {
 		writeStoreErr(w, err)
 		return
@@ -929,12 +1021,16 @@ func (s *Server) handleAgentInbox(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("orchestrator is not configured"))
 		return
 	}
+	id, ok := s.resolveAgentID(w, r.PathValue("id"), false)
+	if !ok {
+		return
+	}
 	var req orchestrator.InboxDeliverRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	req.AgentID = r.PathValue("id")
+	req.AgentID = id
 	res, err := s.orch.DeliverInbox(r.Context(), req)
 	if err != nil {
 		writeOrchestratorErr(w, err)
@@ -948,6 +1044,10 @@ func (s *Server) handleAgentSteer(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("orchestrator is not configured"))
 		return
 	}
+	id, ok := s.resolveAgentID(w, r.PathValue("id"), false)
+	if !ok {
+		return
+	}
 	var req SteerAgentRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
@@ -957,7 +1057,15 @@ func (s *Server) handleAgentSteer(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(body) == "" {
 		body = req.Content
 	}
-	res, err := s.orch.Steer(r.Context(), r.PathValue("id"), req.SenderID, body, req.IdempotencyKey)
+	res, err := s.orch.DeliverInbox(r.Context(), orchestrator.InboxDeliverRequest{
+		AgentID:        id,
+		SenderID:       req.SenderID,
+		Mode:           "steer",
+		Urgency:        "immediate",
+		Body:           body,
+		IdempotencyKey: req.IdempotencyKey,
+		CreateTask:     req.CreateTask,
+	})
 	if err != nil {
 		writeOrchestratorErr(w, err)
 		return
@@ -970,6 +1078,10 @@ func (s *Server) handleAgentWake(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("orchestrator is not configured"))
 		return
 	}
+	id, ok := s.resolveAgentID(w, r.PathValue("id"), false)
+	if !ok {
+		return
+	}
 	var req orchestrator.WakeRequest
 	if r.Body != nil {
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
@@ -977,7 +1089,7 @@ func (s *Server) handleAgentWake(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	req.AgentID = r.PathValue("id")
+	req.AgentID = id
 	res, err := s.orch.Wake(r.Context(), req)
 	if err != nil {
 		writeOrchestratorErr(w, err)
@@ -991,6 +1103,10 @@ func (s *Server) handleAgentRollover(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("orchestrator is not configured"))
 		return
 	}
+	id, ok := s.resolveAgentID(w, r.PathValue("id"), false)
+	if !ok {
+		return
+	}
 	var req orchestrator.RolloverRequest
 	if r.Body != nil {
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
@@ -998,7 +1114,7 @@ func (s *Server) handleAgentRollover(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	req.AgentID = r.PathValue("id")
+	req.AgentID = id
 	res, err := s.orch.RequestRollover(r.Context(), req)
 	if err != nil {
 		writeOrchestratorErr(w, err)
@@ -1008,9 +1124,8 @@ func (s *Server) handleAgentRollover(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListAgentSessions(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	if _, err := s.mgr.DaemonStore().GetAgent(id); err != nil {
-		writeStoreErr(w, err)
+	id, ok := s.resolveAgentID(w, r.PathValue("id"), false)
+	if !ok {
 		return
 	}
 	limit := 100
@@ -1030,9 +1145,179 @@ func (s *Server) handleListAgentSessions(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, list)
 }
 
+var (
+	logSecretTokenRE = regexp.MustCompile(`(?i)(Bearer\s+[A-Za-z0-9._~+/=-]{6,}|sk-(?:ant-|proj-)?[A-Za-z0-9_-]{6,}|AIza[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})`)
+	logSecretPEMRE   = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+	logSecretEnvRE   = regexp.MustCompile(`(?i)\b([A-Z0-9_]*(?:API_KEY|APIKEY|SECRET|TOKEN|PASSWORD|CREDENTIAL|PRIVATE_KEY)[A-Z0-9_]*)\s*=\s*([^\s"',;]+)`)
+)
+
+func scrubLogSecrets(s string) string {
+	if s == "" {
+		return s
+	}
+	out := logSecretPEMRE.ReplaceAllString(s, "[redacted]")
+	out = logSecretTokenRE.ReplaceAllString(out, "[redacted]")
+	out = logSecretEnvRE.ReplaceAllString(out, "$1=[redacted]")
+	return out
+}
+
+func isSensitiveLogKey(k string) bool {
+	low := strings.ToLower(strings.TrimSpace(k))
+	for _, needle := range []string{
+		"token", "secret", "password", "api_key", "apikey", "authorization",
+		"credential", "private_key", "bundle_path", "session_db_path", "driver_env", "env",
+	} {
+		if strings.Contains(low, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func redactLogValue(v any) any {
+	switch tv := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(tv))
+		for k, val := range tv {
+			if isSensitiveLogKey(k) {
+				out[k] = "[redacted]"
+			} else {
+				out[k] = redactLogValue(val)
+			}
+		}
+		return out
+	case []any:
+		out := make([]any, len(tv))
+		for i, item := range tv {
+			out[i] = redactLogValue(item)
+		}
+		return out
+	case string:
+		return scrubLogSecrets(tv)
+	default:
+		return v
+	}
+}
+
+func redactPayloadJSON(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "{}" {
+		return trimmed
+	}
+	var parsed any
+	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+		return scrubLogSecrets(trimmed)
+	}
+	redacted := redactLogValue(parsed)
+	b, err := json.Marshal(redacted)
+	if err != nil {
+		return scrubLogSecrets(trimmed)
+	}
+	return string(b)
+}
+
+func formatLogMessageText(parts []store.MessagePart) string {
+	var segs []string
+	for _, p := range parts {
+		if p.Thought {
+			continue
+		}
+		if t := strings.TrimSpace(p.Text); t != "" {
+			segs = append(segs, t)
+		}
+		if p.FunctionCall != nil {
+			segs = append(segs, fmt.Sprintf("[tool_call: %s]", p.FunctionCall.Name))
+		}
+		if p.FunctionResponse != nil {
+			segs = append(segs, fmt.Sprintf("[tool_result: %s]", p.FunctionResponse.Name))
+		}
+	}
+	text := strings.Join(segs, "\n")
+	if len(text) > 2048 {
+		text = text[:2048] + "... [truncated]"
+	}
+	return text
+}
+
+func (s *Server) handleAgentLogs(w http.ResponseWriter, r *http.Request) {
+	id, ok := s.resolveAgentID(w, r.PathValue("id"), false)
+	if !ok {
+		return
+	}
+	tail := 25
+	if raw := strings.TrimSpace(r.URL.Query().Get("tail")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			if n > 200 {
+				n = 200
+			}
+			tail = n
+		}
+	}
+	agt, err := s.mgr.DaemonStore().GetAgent(id)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	tasks, err := s.mgr.DaemonStore().ListTasks(store.TaskFilter{AgentID: id, Limit: tail})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	if tasks == nil {
+		tasks = []store.Task{}
+	} else {
+		for i := range tasks {
+			tasks[i].Prompt = scrubLogSecrets(tasks[i].Prompt)
+			tasks[i].Report = scrubLogSecrets(tasks[i].Report)
+		}
+	}
+	events, err := s.mgr.DaemonStore().ListAgentEvents(id, tail)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	for i := range events {
+		events[i].Summary = scrubLogSecrets(events[i].Summary)
+	}
+	rawMsgs, rawTraj, _ := s.mgr.ReadAgentSessionTranscript(id, tail)
+	msgs := make([]AgentLogMessage, 0, len(rawMsgs))
+	for _, m := range rawMsgs {
+		txt := scrubLogSecrets(formatLogMessageText(m.Parts))
+		if txt == "" {
+			continue
+		}
+		msgs = append(msgs, AgentLogMessage{
+			ID:        m.ID,
+			Role:      m.Role,
+			Text:      txt,
+			CreatedAt: m.CreatedAt,
+		})
+	}
+	traj := make([]store.TrajectoryEvent, 0, len(rawTraj))
+	for _, ev := range rawTraj {
+		ev.PayloadJSON = redactPayloadJSON(ev.PayloadJSON)
+		traj = append(traj, ev)
+	}
+	writeJSON(w, http.StatusOK, AgentLogsResponse{
+		AgentID:          agt.ID,
+		Name:             agt.Name,
+		State:            agt.State,
+		Harness:          agt.Harness,
+		ActiveSessionID:  agt.ActiveSessionID,
+		Tasks:            tasks,
+		Events:           events,
+		Messages:         msgs,
+		TrajectoryEvents: traj,
+	})
+}
+
 func (s *Server) handleAgentInterrupt(w http.ResponseWriter, r *http.Request) {
 	if s.orch == nil {
 		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("orchestrator is not configured"))
+		return
+	}
+	id, ok := s.resolveAgentID(w, r.PathValue("id"), true)
+	if !ok {
 		return
 	}
 	var req InterruptAgentRequest
@@ -1042,7 +1327,6 @@ func (s *Server) handleAgentInterrupt(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	id := r.PathValue("id")
 	if err := s.orch.Interrupt(r.Context(), id, req.ExpectedTurn); err != nil {
 		writeOrchestratorErr(w, err)
 		return
@@ -1055,7 +1339,10 @@ func (s *Server) handleAgentTerminate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("orchestrator is not configured"))
 		return
 	}
-	id := r.PathValue("id")
+	id, ok := s.resolveAgentID(w, r.PathValue("id"), true)
+	if !ok {
+		return
+	}
 	if err := s.orch.Terminate(r.Context(), id); err != nil {
 		writeOrchestratorErr(w, err)
 		return
@@ -1161,6 +1448,10 @@ func (s *Server) handleResolveApproval(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRetireAgent(w http.ResponseWriter, r *http.Request) {
+	id, ok := s.resolveAgentID(w, r.PathValue("id"), true)
+	if !ok {
+		return
+	}
 	var req RetireAgentRequest
 	if r.Body != nil {
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
@@ -1168,7 +1459,6 @@ func (s *Server) handleRetireAgent(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	id := r.PathValue("id")
 	var (
 		agt store.Agent
 		err error
@@ -1196,7 +1486,26 @@ func (s *Server) handleDiffAgentWorkspace(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("orchestrator is not configured"))
 		return
 	}
-	rep, err := s.orch.DiffAgentWorkspace(r.Context(), r.PathValue("id"))
+	id, ok := s.resolveAgentID(w, r.PathValue("id"), false)
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
+	rawPatch := strings.ToLower(strings.TrimSpace(q.Get("patch")))
+	includePatch := rawPatch == "1" || rawPatch == "true" || rawPatch == "yes"
+	maxPatchBytes := 0
+	if rawMax := strings.TrimSpace(q.Get("max_patch_bytes")); rawMax != "" {
+		if n, err := strconv.Atoi(rawMax); err == nil && n > 0 {
+			if n > workspace.DefaultMaxPatchBytes {
+				n = workspace.DefaultMaxPatchBytes
+			}
+			maxPatchBytes = n
+		}
+	}
+	rep, err := s.orch.DiffAgentWorkspaceWithOptions(r.Context(), id, orchestrator.DiffWorkspaceOptions{
+		IncludePatch:  includePatch,
+		MaxPatchBytes: maxPatchBytes,
+	})
 	if err != nil {
 		if errors.Is(err, workspace.ErrSnapshotNotFound) || errors.Is(err, workspace.ErrWorkspaceNotFound) {
 			writeErr(w, http.StatusNotFound, err)
@@ -1336,6 +1645,10 @@ func (s *Server) handlePromoteAgentWorkspace(w http.ResponseWriter, r *http.Requ
 		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("orchestrator is not configured"))
 		return
 	}
+	agentID, ok := s.resolveAgentID(w, r.PathValue("id"), true)
+	if !ok {
+		return
+	}
 	var req PromoteAgentRequest
 	if r.Body != nil {
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
@@ -1343,7 +1656,6 @@ func (s *Server) handlePromoteAgentWorkspace(w http.ResponseWriter, r *http.Requ
 			return
 		}
 	}
-	agentID := r.PathValue("id")
 	targetRef := strings.TrimSpace(req.TargetRef)
 	if targetRef == "" {
 		targetRef = strings.TrimSpace(req.Branch)
@@ -1383,6 +1695,87 @@ func (s *Server) handlePromoteAgentWorkspace(w http.ResponseWriter, r *http.Requ
 	writeJSON(w, http.StatusOK, res)
 }
 
+func (s *Server) handleAcquireAgentHold(w http.ResponseWriter, r *http.Request) {
+	if s.orch == nil {
+		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("orchestrator is not configured"))
+		return
+	}
+	id, ok := s.resolveAgentID(w, r.PathValue("id"), true)
+	if !ok {
+		return
+	}
+	var req orchestrator.AcquireHoldRequest
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+	}
+	req.AgentID = id
+	res, err := s.orch.AcquireAgentHold(r.Context(), req)
+	if err != nil {
+		writeOrchestratorErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleHeartbeatAgentHold(w http.ResponseWriter, r *http.Request) {
+	if s.orch == nil {
+		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("orchestrator is not configured"))
+		return
+	}
+	id, ok := s.resolveAgentID(w, r.PathValue("id"), true)
+	if !ok {
+		return
+	}
+	var req HeartbeatAgentHoldRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	res, err := s.orch.HeartbeatAgentHold(r.Context(), id, req.HoldID, req.ChildPID, req.ChildStartTime)
+	if err != nil {
+		writeOrchestratorErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleReleaseAgentHold(w http.ResponseWriter, r *http.Request) {
+	if s.orch == nil {
+		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("orchestrator is not configured"))
+		return
+	}
+	id, ok := s.resolveAgentID(w, r.PathValue("id"), true)
+	if !ok {
+		return
+	}
+	var req ReleaseAgentHoldRequest
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+	}
+	holdID := strings.TrimSpace(req.HoldID)
+	if holdID == "" {
+		holdID = strings.TrimSpace(r.URL.Query().Get("hold_id"))
+	}
+	force := req.Force
+	if !force {
+		rawForce := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("force")))
+		force = rawForce == "1" || rawForce == "true"
+	}
+	res, err := s.orch.ReleaseAgentHold(r.Context(), id, holdID, force)
+	if err != nil {
+		writeOrchestratorErr(w, err)
+		return
+	}
+	res.HoldID = ""
+	writeJSON(w, http.StatusOK, res)
+}
+
 func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	includeRetired := q.Get("include_retired") == "1" || q.Get("include_retired") == "true" || q.Get("all") == "1"
@@ -1400,23 +1793,40 @@ func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, agents)
 }
 
+func redactAgentDetailForAPI(d store.AgentDetail) store.AgentDetail {
+	if d.Hold != nil {
+		h := *d.Hold
+		h.HoldID = ""
+		d.Hold = &h
+	}
+	return d
+}
+
 func (s *Server) handleGetAgent(w http.ResponseWriter, r *http.Request) {
-	detail, err := s.mgr.GetAgentDetail(r.PathValue("id"))
+	id, ok := s.resolveAgentID(w, r.PathValue("id"), false)
+	if !ok {
+		return
+	}
+	detail, err := s.mgr.GetAgentDetail(id)
 	if err != nil {
 		writeStoreErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, detail)
+	writeJSON(w, http.StatusOK, redactAgentDetailForAPI(detail))
 }
 
 func (s *Server) handleGetAgentTree(w http.ResponseWriter, r *http.Request) {
+	id, ok := s.resolveAgentID(w, r.PathValue("id"), false)
+	if !ok {
+		return
+	}
 	depth := 10
 	if raw := r.URL.Query().Get("depth"); raw != "" {
 		if d, err := strconv.Atoi(raw); err == nil && d > 0 {
 			depth = d
 		}
 	}
-	tree, err := s.mgr.GetAgentTree(r.PathValue("id"), depth)
+	tree, err := s.mgr.GetAgentTree(id, depth)
 	if err != nil {
 		writeStoreErr(w, err)
 		return
@@ -1514,12 +1924,16 @@ func (s *Server) handleCompileSpec(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAddAgentTag(w http.ResponseWriter, r *http.Request) {
+	id, ok := s.resolveAgentID(w, r.PathValue("id"), false)
+	if !ok {
+		return
+	}
 	var req AddTagRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	if err := s.mgr.AddAgentTag(r.PathValue("id"), req.Tag, req.ContextMD); err != nil {
+	if err := s.mgr.AddAgentTag(id, req.Tag, req.ContextMD); err != nil {
 		writeStoreErr(w, err)
 		return
 	}
@@ -1527,7 +1941,11 @@ func (s *Server) handleAddAgentTag(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRemoveAgentTag(w http.ResponseWriter, r *http.Request) {
-	if err := s.mgr.RemoveAgentTag(r.PathValue("id"), r.PathValue("tag")); err != nil {
+	id, ok := s.resolveAgentID(w, r.PathValue("id"), false)
+	if !ok {
+		return
+	}
+	if err := s.mgr.RemoveAgentTag(id, r.PathValue("tag")); err != nil {
 		writeStoreErr(w, err)
 		return
 	}
@@ -1535,12 +1953,16 @@ func (s *Server) handleRemoveAgentTag(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAddExternalLink(w http.ResponseWriter, r *http.Request) {
+	id, ok := s.resolveAgentID(w, r.PathValue("id"), false)
+	if !ok {
+		return
+	}
 	var req store.ExternalLink
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	req.AgentID = r.PathValue("id")
+	req.AgentID = id
 	created, err := s.mgr.AddExternalLink(req)
 	if err != nil {
 		writeStoreErr(w, err)
@@ -1550,7 +1972,11 @@ func (s *Server) handleAddExternalLink(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRemoveExternalLink(w http.ResponseWriter, r *http.Request) {
-	if err := s.mgr.RemoveExternalLink(r.PathValue("id"), r.PathValue("linkID")); err != nil {
+	id, ok := s.resolveAgentID(w, r.PathValue("id"), false)
+	if !ok {
+		return
+	}
+	if err := s.mgr.RemoveExternalLink(id, r.PathValue("linkID")); err != nil {
 		writeStoreErr(w, err)
 		return
 	}
@@ -1971,14 +2397,54 @@ func (c *Client) SpawnManagedAgent(ctx context.Context, req CreateAgentRequest) 
 }
 
 func (c *Client) DiffAgentWorkspace(ctx context.Context, agentID string) (workspace.DiffReport, error) {
+	return c.DiffAgentWorkspaceWithOptions(ctx, agentID, false)
+}
+
+func (c *Client) DiffAgentWorkspaceWithOptions(ctx context.Context, agentID string, includePatch bool) (workspace.DiffReport, error) {
+	path := "/v1/agents/" + url.PathEscape(agentID) + "/diff"
+	if includePatch {
+		path += "?patch=1"
+	}
 	var out workspace.DiffReport
-	err := c.doJSON(ctx, http.MethodGet, "/v1/agents/"+url.PathEscape(agentID)+"/diff", nil, &out)
+	err := c.doJSON(ctx, http.MethodGet, path, nil, &out)
 	return out, err
 }
 
 func (c *Client) PromoteAgentWorkspace(ctx context.Context, agentID string, req PromoteAgentRequest) (workspace.ExportResult, error) {
 	var out workspace.ExportResult
 	err := c.doJSON(ctx, http.MethodPost, "/v1/agents/"+url.PathEscape(agentID)+"/promote", req, &out)
+	return out, err
+}
+
+func (c *Client) AcquireAgentHold(ctx context.Context, agentID string, req orchestrator.AcquireHoldRequest) (orchestrator.AcquireHoldResult, error) {
+	var out orchestrator.AcquireHoldResult
+	err := c.doJSON(ctx, http.MethodPost, "/v1/agents/"+url.PathEscape(agentID)+"/hold", req, &out)
+	return out, err
+}
+
+func (c *Client) HeartbeatAgentHold(ctx context.Context, agentID, holdID string, childPID int, childStartTime uint64) (store.AgentHold, error) {
+	var out store.AgentHold
+	err := c.doJSON(ctx, http.MethodPost, "/v1/agents/"+url.PathEscape(agentID)+"/hold/heartbeat", HeartbeatAgentHoldRequest{
+		HoldID:         holdID,
+		ChildPID:       childPID,
+		ChildStartTime: childStartTime,
+	}, &out)
+	return out, err
+}
+
+func (c *Client) ReleaseAgentHold(ctx context.Context, agentID, holdID string) (store.AgentHold, error) {
+	var out store.AgentHold
+	err := c.doJSON(ctx, http.MethodDelete, "/v1/agents/"+url.PathEscape(agentID)+"/hold", ReleaseAgentHoldRequest{
+		HoldID: holdID,
+	}, &out)
+	return out, err
+}
+
+func (c *Client) ForceReleaseAgentHold(ctx context.Context, agentID string) (store.AgentHold, error) {
+	var out store.AgentHold
+	err := c.doJSON(ctx, http.MethodDelete, "/v1/agents/"+url.PathEscape(agentID)+"/hold", ReleaseAgentHoldRequest{
+		Force: true,
+	}, &out)
 	return out, err
 }
 
@@ -1989,12 +2455,16 @@ func (c *Client) DeliverAgentInbox(ctx context.Context, agentID string, req orch
 }
 
 func (c *Client) SteerAgent(ctx context.Context, agentID, senderID, body, idempotencyKey string) (orchestrator.InboxDeliverResult, error) {
-	var out orchestrator.InboxDeliverResult
-	err := c.doJSON(ctx, http.MethodPost, "/v1/agents/"+url.PathEscape(agentID)+"/steer", SteerAgentRequest{
+	return c.SteerAgentWithRequest(ctx, agentID, SteerAgentRequest{
 		SenderID:       senderID,
 		Body:           body,
 		IdempotencyKey: idempotencyKey,
-	}, &out)
+	})
+}
+
+func (c *Client) SteerAgentWithRequest(ctx context.Context, agentID string, req SteerAgentRequest) (orchestrator.InboxDeliverResult, error) {
+	var out orchestrator.InboxDeliverResult
+	err := c.doJSON(ctx, http.MethodPost, "/v1/agents/"+url.PathEscape(agentID)+"/steer", req, &out)
 	return out, err
 }
 
@@ -2016,6 +2486,16 @@ func (c *Client) ListAgentSessions(ctx context.Context, agentID string, limit in
 		path += "?limit=" + strconv.Itoa(limit)
 	}
 	var out []store.AgentSession
+	err := c.doJSON(ctx, http.MethodGet, path, nil, &out)
+	return out, err
+}
+
+func (c *Client) GetAgentLogs(ctx context.Context, agentID string, tail int) (AgentLogsResponse, error) {
+	path := "/v1/agents/" + url.PathEscape(agentID) + "/logs"
+	if tail > 0 {
+		path += "?tail=" + strconv.Itoa(tail)
+	}
+	var out AgentLogsResponse
 	err := c.doJSON(ctx, http.MethodGet, path, nil, &out)
 	return out, err
 }

@@ -3,20 +3,26 @@ package store
 import "errors"
 
 var (
-	ErrNotFound          = errors.New("not found")
-	ErrAmbiguousRef      = errors.New("ambiguous reference")
-	ErrAmbiguousSpecHash = errors.New("ambiguous spec hash prefix")
-	ErrConflict          = errors.New("conflict")
-	ErrManagedAgent      = errors.New("managed agent cannot be mutated via external agent patch")
-	ErrActiveChildren    = errors.New("agent has active children")
-	ErrSpawnForbidden    = errors.New("parent is not allowed to spawn children")
-	ErrMaxDepthExceeded  = errors.New("max agent spawn depth exceeded")
-	ErrFanoutExceeded    = errors.New("max agent fanout exceeded")
-	ErrBudgetExceeded    = errors.New("agent budget exceeded")
-	ErrSpawnRateLimited  = errors.New("subtree spawn rate limit exceeded")
-	ErrApprovalNotFound  = errors.New("approval not found")
-	ErrApprovalConsumed  = errors.New("approval already resolved")
-	ErrApprovalExpired   = errors.New("approval expired")
+	ErrNotFound            = errors.New("not found")
+	ErrAmbiguousRef        = errors.New("ambiguous reference")
+	ErrExactTargetRequired = errors.New("exact agent ID or exact agent name required")
+	ErrInvalidAgentName    = errors.New("invalid agent name")
+	ErrHoldTokenRequired   = errors.New("hold_id is required")
+	ErrAmbiguousSpecHash   = errors.New("ambiguous spec hash prefix")
+	ErrConflict            = errors.New("conflict")
+	ErrAgentBusy           = errors.New("agent busy, retry")
+	ErrAgentAlreadyHeld    = errors.New("agent is already held")
+	ErrAgentHeld           = errors.New("agent is held by user; quit the claude TUI first")
+	ErrManagedAgent        = errors.New("managed agent cannot be mutated via external agent patch")
+	ErrActiveChildren      = errors.New("agent has active children")
+	ErrSpawnForbidden      = errors.New("parent is not allowed to spawn children")
+	ErrMaxDepthExceeded    = errors.New("max agent spawn depth exceeded")
+	ErrFanoutExceeded      = errors.New("max agent fanout exceeded")
+	ErrBudgetExceeded      = errors.New("agent budget exceeded")
+	ErrSpawnRateLimited    = errors.New("subtree spawn rate limit exceeded")
+	ErrApprovalNotFound    = errors.New("approval not found")
+	ErrApprovalConsumed    = errors.New("approval already resolved")
+	ErrApprovalExpired     = errors.New("approval expired")
 )
 
 type AgentState string
@@ -26,11 +32,44 @@ const (
 	AgentStateActive       AgentState = "active"
 	AgentStateIdleWarm     AgentState = "idle_warm"
 	AgentStateSleeping     AgentState = "sleeping"
+	AgentStateHeld         AgentState = "held"
 	AgentStateRescheduling AgentState = "rescheduling"
 	AgentStatePaused       AgentState = "paused"
 	AgentStateUnknown      AgentState = "unknown"
 	AgentStateRetired      AgentState = "retired"
 )
+
+// ResolveAgentTargetOpts controls how server-side agent target resolution matches references.
+type ResolveAgentTargetOpts struct {
+	// RequireExact disables ID-prefix and owning-session (`ses_...`) fallbacks so
+	// destructive/exclusive operations only accept an exact agent ID or exact agent name.
+	RequireExact bool
+}
+
+// AgentHold represents an exclusive, persisted daemon-owned hold for interactive local handoff.
+type AgentHold struct {
+	AgentID          string `json:"agent_id"`
+	HoldID           string `json:"hold_id,omitempty"`
+	WrapperPID       int    `json:"wrapper_pid,omitempty"`
+	WrapperStartTime uint64 `json:"wrapper_start_time,omitempty"`
+	ChildPID         int    `json:"child_pid,omitempty"`
+	ChildStartTime   uint64 `json:"child_start_time,omitempty"`
+	PIDNSInode       string `json:"pid_ns_inode,omitempty"`
+	NativeSessionID  string `json:"native_session_id,omitempty"`
+	WorkDir          string `json:"workdir,omitempty"`
+	TTLSeconds       int    `json:"ttl_seconds"`
+	HeldAt           string `json:"held_at"`
+	HeartbeatAt      string `json:"heartbeat_at"`
+}
+
+// AgentEvent represents a durable control-plane audit/lifecycle event recorded on an agent.
+type AgentEvent struct {
+	ID        int64  `json:"id"`
+	AgentID   string `json:"agent_id"`
+	Kind      string `json:"kind"`
+	Summary   string `json:"summary"`
+	CreatedAt string `json:"created_at"`
+}
 
 const (
 	AgentOriginManaged  = "managed"
@@ -223,6 +262,7 @@ type InboxItem struct {
 	Body           string `json:"body"`
 	State          string `json:"state"`
 	FailReason     string `json:"fail_reason,omitempty"`
+	TaskID         string `json:"task_id,omitempty"`
 	AvailableAt    string `json:"available_at,omitempty"`
 	CreatedAt      string `json:"created_at"`
 	DeliveredAt    string `json:"delivered_at,omitempty"`
@@ -322,6 +362,7 @@ type AgentDetail struct {
 	Agent           Agent            `json:"agent"`
 	Session         *SessionIndexRow `json:"session,omitempty"`
 	Process         *Process         `json:"process,omitempty"`
+	Hold            *AgentHold       `json:"hold,omitempty"`
 	Tags            []Tag            `json:"tags"`
 	ExternalLinks   []ExternalLink   `json:"external_links"`
 	Edges           []AgentEdge      `json:"edges"`

@@ -152,6 +152,7 @@ type EnqueueInboxReq struct {
 	IdempotencyKey string
 	DedupeKey      string
 	Body           string
+	TaskID         string        // optional pre-created task ID for this inbox item
 	Debounce       time.Duration // 0ms for direct human input
 	BatchWindow    time.Duration
 	BatchQuorum    int
@@ -170,6 +171,7 @@ type CommitTurnOutcomeReq struct {
 	BlockedPayloadJSON string
 	BlockedAt          time.Time
 	Task               *Task
+	ExtraTasks         []Task
 	ScheduleIdleSleep  bool
 	OutboxItems        []OutboxItem
 }
@@ -314,6 +316,30 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_sessions_idem
 
 CREATE INDEX IF NOT EXISTS idx_inbox_agent_dedupe
     ON inbox(agent_id, state, dedupe_key) WHERE state = 'queued' AND dedupe_key <> '';
+
+CREATE TABLE IF NOT EXISTS agent_events (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    agent_id   TEXT NOT NULL REFERENCES agents(id),
+    kind       TEXT NOT NULL,
+    summary    TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_events_agent ON agent_events(agent_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS agent_holds (
+    agent_id           TEXT PRIMARY KEY REFERENCES agents(id),
+    hold_id            TEXT NOT NULL,
+    wrapper_pid        INTEGER NOT NULL DEFAULT 0,
+    wrapper_start_time INTEGER NOT NULL DEFAULT 0,
+    child_pid          INTEGER NOT NULL DEFAULT 0,
+    child_start_time   INTEGER NOT NULL DEFAULT 0,
+    pid_ns_inode       TEXT NOT NULL DEFAULT '',
+    native_session_id  TEXT NOT NULL DEFAULT '',
+    workdir            TEXT NOT NULL DEFAULT '',
+    ttl_seconds        INTEGER NOT NULL DEFAULT 30,
+    held_at            TEXT NOT NULL,
+    heartbeat_at       TEXT NOT NULL
+);
 `
 
 func migrateOrchestratorSchema(db *sql.DB) error {
@@ -362,6 +388,10 @@ func migrateOrchestratorSchema(db *sql.DB) error {
 		`ALTER TABLE environments ADD COLUMN work_lost_kind TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE environments ADD COLUMN work_lost_summary TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE environments ADD COLUMN work_lost_at TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE inbox ADD COLUMN task_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE agent_holds ADD COLUMN wrapper_start_time INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE agent_holds ADD COLUMN child_start_time INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE agent_holds ADD COLUMN pid_ns_inode TEXT NOT NULL DEFAULT ''`,
 	}
 	for _, stmt := range postAlterStmts {
 		if _, err := db.Exec(stmt); err != nil {
@@ -557,12 +587,12 @@ func scanInboxItem(scanner interface{ Scan(...any) error }) (InboxItem, error) {
 	err := scanner.Scan(
 		&it.ID, &it.AgentID, &it.SenderID, &it.Mode, &it.Urgency,
 		&it.IdempotencyKey, &it.DedupeKey, &it.Body, &it.State,
-		&it.FailReason, &it.AvailableAt, &it.CreatedAt, &it.DeliveredAt,
+		&it.FailReason, &it.TaskID, &it.AvailableAt, &it.CreatedAt, &it.DeliveredAt,
 	)
 	return it, err
 }
 
-const inboxSelectCols = `id, agent_id, sender_id, mode, urgency, idempotency_key, dedupe_key, body, state, fail_reason, available_at, created_at, delivered_at`
+const inboxSelectCols = `id, agent_id, sender_id, mode, urgency, idempotency_key, dedupe_key, body, state, fail_reason, task_id, available_at, created_at, delivered_at`
 
 func upsertWakeTimerTx(tx *sql.Tx, agentID, kind, dedupeKey, payloadJSON, wakeAtStr, nowStr string, keepEarliest bool) error {
 	if strings.TrimSpace(payloadJSON) == "" {
@@ -735,17 +765,29 @@ func enqueueInboxTx(tx *sql.Tx, req EnqueueInboxReq, now time.Time) (InboxItem, 
 	}
 
 	// 3. Insert new inbox item when not coalesced.
+	taskID := strings.TrimSpace(req.TaskID)
 	if !debounced {
 		inserted, ierr := scanInboxItem(tx.QueryRow(`
-			INSERT INTO inbox (agent_id, sender_id, mode, urgency, idempotency_key, dedupe_key, body, state, available_at, created_at, delivered_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, '')
+			INSERT INTO inbox (agent_id, sender_id, mode, urgency, idempotency_key, dedupe_key, body, state, task_id, available_at, created_at, delivered_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, '')
 			RETURNING `+inboxSelectCols,
-			agentID, strings.TrimSpace(req.SenderID), mode, urgency, idemKey, dedupeKey, req.Body, availStr, nowStr,
+			agentID, strings.TrimSpace(req.SenderID), mode, urgency, idemKey, dedupeKey, req.Body, taskID, availStr, nowStr,
 		))
 		if ierr != nil {
 			return InboxItem{}, ierr
 		}
 		item = inserted
+		if taskID != "" {
+			if err := upsertTaskTxAt(tx, Task{
+				ID:          taskID,
+				AgentID:     agentID,
+				RequesterID: strings.TrimSpace(req.SenderID),
+				Prompt:      req.Body,
+				Status:      TaskStatusQueued,
+			}, nowStr); err != nil {
+				return InboxItem{}, err
+			}
+		}
 	}
 
 	// 4. Schedule wake_timers row atomically per urgency policy.
@@ -1250,7 +1292,7 @@ func (d *DaemonStore) CommitTurnOutcome(fence LeaderFence, req CommitTurnOutcome
 		    blocked_payload_json = ?,
 		    blocked_at = ?,
 		    updated_at = ?
-		WHERE id = ? AND state <> 'retired'`,
+		WHERE id = ? AND state <> 'retired' AND state <> 'held'`,
 		string(req.State), idleWarmUntil, deltaCost,
 		boolInt(req.Blocked), strings.TrimSpace(req.BlockedKind), req.BlockedPayloadJSON, blockedAt,
 		nowStr, agentID,
@@ -1327,6 +1369,14 @@ func (d *DaemonStore) CommitTurnOutcome(fence LeaderFence, req CommitTurnOutcome
 			return err
 		}
 	}
+	for _, et := range req.ExtraTasks {
+		if et.AgentID == "" {
+			et.AgentID = agentID
+		}
+		if err := upsertTaskTxAt(tx, et, nowStr); err != nil {
+			return err
+		}
+	}
 
 	if req.ScheduleIdleSleep && idleWarmUntil != "" {
 		if err := upsertWakeTimerTx(tx, agentID, "idle_sleep", "idle_sleep", "{}", idleWarmUntil, nowStr, false); err != nil {
@@ -1366,7 +1416,7 @@ func (d *DaemonStore) TransitionAgentState(fence LeaderFence, agentID string, st
 	res, err := tx.Exec(`
 		UPDATE agents
 		SET state = ?, idle_warm_until = ?, updated_at = ?
-		WHERE id = ?`,
+		WHERE id = ? AND state <> 'held'`,
 		string(state), idleWarmUntil, nowStr, agentID,
 	)
 	if err != nil {
@@ -1375,6 +1425,15 @@ func (d *DaemonStore) TransitionAgentState(fence LeaderFence, agentID string, st
 	if n, rerr := res.RowsAffected(); rerr != nil {
 		return rerr
 	} else if n == 0 {
+		var curState string
+		if qerr := tx.QueryRow(`SELECT state FROM agents WHERE id = ?`, agentID).Scan(&curState); errors.Is(qerr, sql.ErrNoRows) {
+			return fmt.Errorf("agent %q: %w", agentID, ErrNotFound)
+		} else if qerr != nil {
+			return qerr
+		}
+		if AgentState(curState) == AgentStateHeld {
+			return fmt.Errorf("agent %q: %w", agentID, ErrAgentHeld)
+		}
 		return fmt.Errorf("agent %q: %w", agentID, ErrNotFound)
 	}
 
@@ -1764,6 +1823,9 @@ func (d *DaemonStore) SpawnManagedAgent(fence LeaderFence, req SpawnManagedAgent
 		return AgentDetail{}, fmt.Errorf("budget_usd must be non-negative")
 	}
 	a.Origin = AgentOriginManaged
+	if err := ValidateAgentName(a.Name, a.ID); err != nil {
+		return AgentDetail{}, err
+	}
 	if strings.TrimSpace(a.Name) == "" {
 		a.Name = a.ID
 	}
@@ -3426,4 +3488,393 @@ func (d *DaemonStore) ListWorkLostNotices(agentID string, limit int) ([]WorkLost
 		return nil, err
 	}
 	return out, nil
+}
+
+// RecordAgentEvent persists a durable control-plane audit/lifecycle event for agentID.
+func (d *DaemonStore) RecordAgentEvent(agentID, kind, summary string, now time.Time) (AgentEvent, error) {
+	aid := strings.TrimSpace(agentID)
+	k := strings.TrimSpace(kind)
+	s := strings.TrimSpace(summary)
+	if aid == "" || k == "" || s == "" {
+		return AgentEvent{}, fmt.Errorf("agent_id, kind, and summary are required")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStr := formatLeaseTime(now)
+	var ev AgentEvent
+	err := d.db.QueryRow(`
+		INSERT INTO agent_events (agent_id, kind, summary, created_at)
+		VALUES (?, ?, ?, ?)
+		RETURNING id, agent_id, kind, summary, created_at`,
+		aid, k, s, nowStr,
+	).Scan(&ev.ID, &ev.AgentID, &ev.Kind, &ev.Summary, &ev.CreatedAt)
+	return ev, err
+}
+
+// ListAgentEvents returns the most recent durable control-plane events for agentID (newest first).
+func (d *DaemonStore) ListAgentEvents(agentID string, limit int) ([]AgentEvent, error) {
+	aid := strings.TrimSpace(agentID)
+	if aid == "" {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 50
+	}
+	rows, err := d.db.Query(`
+		SELECT id, agent_id, kind, summary, created_at
+		FROM agent_events
+		WHERE agent_id = ?
+		ORDER BY id DESC
+		LIMIT ?`,
+		aid, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []AgentEvent{}
+	for rows.Next() {
+		var ev AgentEvent
+		if err := rows.Scan(&ev.ID, &ev.AgentID, &ev.Kind, &ev.Summary, &ev.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, ev)
+	}
+	return out, rows.Err()
+}
+
+const agentHoldSelectCols = `agent_id, hold_id, wrapper_pid, wrapper_start_time, child_pid, child_start_time, pid_ns_inode, native_session_id, workdir, ttl_seconds, held_at, heartbeat_at`
+
+func scanAgentHold(scanner interface{ Scan(...any) error }) (AgentHold, error) {
+	var h AgentHold
+	err := scanner.Scan(
+		&h.AgentID, &h.HoldID, &h.WrapperPID, &h.WrapperStartTime,
+		&h.ChildPID, &h.ChildStartTime, &h.PIDNSInode,
+		&h.NativeSessionID, &h.WorkDir, &h.TTLSeconds, &h.HeldAt, &h.HeartbeatAt,
+	)
+	return h, err
+}
+
+// AcquireAgentHold atomically acquires an exclusive persisted hold on agentID under the
+// active leader fence, transitions agents.state to "held", and cancels any pending idle_sleep timers.
+func (d *DaemonStore) AcquireAgentHold(fence LeaderFence, hold AgentHold, now time.Time) (AgentHold, error) {
+	aid := strings.TrimSpace(hold.AgentID)
+	if aid == "" {
+		return AgentHold{}, fmt.Errorf("agent_id is required")
+	}
+	if strings.TrimSpace(hold.HoldID) == "" {
+		hold.HoldID = "hld_" + uuid.NewString()
+	}
+	if hold.TTLSeconds <= 0 {
+		hold.TTLSeconds = 30
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStr := formatLeaseTime(now)
+	hold.AgentID = aid
+	hold.HeldAt = nowStr
+	hold.HeartbeatAt = nowStr
+
+	tx, err := d.db.Begin()
+	if err != nil {
+		return AgentHold{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := assertLeaderFenceTx(tx, fence, nowStr); err != nil {
+		return AgentHold{}, err
+	}
+	var stateStr string
+	if err := tx.QueryRow(`SELECT state FROM agents WHERE id = ?`, aid).Scan(&stateStr); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return AgentHold{}, fmt.Errorf("agent %q: %w", aid, ErrNotFound)
+		}
+		return AgentHold{}, err
+	}
+	switch AgentState(stateStr) {
+	case AgentStateRetired:
+		return AgentHold{}, fmt.Errorf("agent %q is retired: %w", aid, ErrConflict)
+	case AgentStateHeld:
+		return AgentHold{}, fmt.Errorf("agent %q: %w", aid, ErrAgentAlreadyHeld)
+	case AgentStateActive:
+		return AgentHold{}, fmt.Errorf("agent %q: %w", aid, ErrAgentBusy)
+	}
+	var existing int
+	if err := tx.QueryRow(`SELECT COUNT(1) FROM agent_holds WHERE agent_id = ?`, aid).Scan(&existing); err != nil {
+		return AgentHold{}, err
+	}
+	if existing > 0 {
+		return AgentHold{}, fmt.Errorf("agent %q: %w", aid, ErrAgentAlreadyHeld)
+	}
+	if _, err := tx.Exec(`
+		INSERT INTO agent_holds (agent_id, hold_id, wrapper_pid, wrapper_start_time, child_pid, child_start_time, pid_ns_inode, native_session_id, workdir, ttl_seconds, held_at, heartbeat_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		hold.AgentID, hold.HoldID, hold.WrapperPID, hold.WrapperStartTime,
+		hold.ChildPID, hold.ChildStartTime, hold.PIDNSInode,
+		hold.NativeSessionID, hold.WorkDir, hold.TTLSeconds, hold.HeldAt, hold.HeartbeatAt,
+	); err != nil {
+		return AgentHold{}, err
+	}
+	if _, err := tx.Exec(`UPDATE agents SET state = ?, idle_warm_until = '', updated_at = ? WHERE id = ?`,
+		string(AgentStateHeld), nowStr, aid,
+	); err != nil {
+		return AgentHold{}, err
+	}
+	if _, err := tx.Exec(`UPDATE wake_timers SET fired_at = ? WHERE agent_id = ? AND kind = 'idle_sleep' AND fired_at = ''`,
+		nowStr, aid,
+	); err != nil {
+		return AgentHold{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return AgentHold{}, err
+	}
+	return hold, nil
+}
+
+// HeartbeatAgentHold renews heartbeat_at (and records child_pid/child_start_time when childPID > 0)
+// for an active hold under the active leader fence. hold_id is strictly required and must match.
+func (d *DaemonStore) HeartbeatAgentHold(fence LeaderFence, agentID, holdID string, childPID int, childStartTime uint64, now time.Time) (AgentHold, error) {
+	aid := strings.TrimSpace(agentID)
+	hid := strings.TrimSpace(holdID)
+	if aid == "" {
+		return AgentHold{}, fmt.Errorf("agent_id is required")
+	}
+	if hid == "" {
+		return AgentHold{}, fmt.Errorf("heartbeat agent %q: %w", aid, ErrHoldTokenRequired)
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStr := formatLeaseTime(now)
+
+	tx, err := d.db.Begin()
+	if err != nil {
+		return AgentHold{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := assertLeaderFenceTx(tx, fence, nowStr); err != nil {
+		return AgentHold{}, err
+	}
+	cur, err := scanAgentHold(tx.QueryRow(`SELECT `+agentHoldSelectCols+` FROM agent_holds WHERE agent_id = ?`, aid))
+	if errors.Is(err, sql.ErrNoRows) {
+		return AgentHold{}, fmt.Errorf("hold %q on agent %q: %w", hid, aid, ErrNotFound)
+	}
+	if err != nil {
+		return AgentHold{}, err
+	}
+	if cur.HoldID != hid {
+		return AgentHold{}, fmt.Errorf("hold_id mismatch for agent %q: %w", aid, ErrConflict)
+	}
+	var h AgentHold
+	if childPID > 0 {
+		h, err = scanAgentHold(tx.QueryRow(`
+			UPDATE agent_holds
+			SET child_pid = ?, child_start_time = ?, heartbeat_at = ?
+			WHERE agent_id = ? AND hold_id = ?
+			RETURNING `+agentHoldSelectCols,
+			childPID, childStartTime, nowStr, aid, hid,
+		))
+	} else {
+		h, err = scanAgentHold(tx.QueryRow(`
+			UPDATE agent_holds
+			SET heartbeat_at = ?
+			WHERE agent_id = ? AND hold_id = ?
+			RETURNING `+agentHoldSelectCols,
+			nowStr, aid, hid,
+		))
+	}
+	if err != nil {
+		return AgentHold{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return AgentHold{}, err
+	}
+	return h, nil
+}
+
+// ReleaseAgentHold atomically deletes the persisted hold under the active leader fence,
+// transitions agents.state back to "sleeping", records a single "held by user from T1 to T2"
+// event in agent_events, and schedules an immediate wake timer if queued inbox work exists.
+// holdID is strictly required and must match the persisted hold_id.
+func (d *DaemonStore) ReleaseAgentHold(fence LeaderFence, agentID, holdID string, now time.Time) (AgentHold, bool, error) {
+	aid := strings.TrimSpace(agentID)
+	hid := strings.TrimSpace(holdID)
+	if aid == "" {
+		return AgentHold{}, false, fmt.Errorf("agent_id is required")
+	}
+	if hid == "" {
+		return AgentHold{}, false, fmt.Errorf("release hold for agent %q: %w", aid, ErrHoldTokenRequired)
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStr := formatLeaseTime(now)
+
+	tx, err := d.db.Begin()
+	if err != nil {
+		return AgentHold{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := assertLeaderFenceTx(tx, fence, nowStr); err != nil {
+		return AgentHold{}, false, err
+	}
+	hold, err := scanAgentHold(tx.QueryRow(`
+		SELECT `+agentHoldSelectCols+`
+		FROM agent_holds
+		WHERE agent_id = ?`, aid,
+	))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return AgentHold{}, false, fmt.Errorf("hold for agent %q: %w", aid, ErrNotFound)
+		}
+		return AgentHold{}, false, err
+	}
+	if hold.HoldID != hid {
+		return AgentHold{}, false, fmt.Errorf("hold_id mismatch for agent %q: %w", aid, ErrConflict)
+	}
+	if _, err := tx.Exec(`DELETE FROM agent_holds WHERE agent_id = ?`, aid); err != nil {
+		return AgentHold{}, false, err
+	}
+	if _, err := tx.Exec(`
+		UPDATE agents
+		SET state = CASE WHEN state = 'held' THEN ? ELSE state END,
+		    idle_warm_until = '',
+		    updated_at = ?
+		WHERE id = ?`,
+		string(AgentStateSleeping), nowStr, aid,
+	); err != nil {
+		return AgentHold{}, false, err
+	}
+	summary := fmt.Sprintf("held by user from %s to %s", hold.HeldAt, nowStr)
+	if _, err := tx.Exec(`
+		INSERT INTO agent_events (agent_id, kind, summary, created_at)
+		VALUES (?, 'hold', ?, ?)`,
+		aid, summary, nowStr,
+	); err != nil {
+		return AgentHold{}, false, err
+	}
+	var queuedCnt int
+	if err := tx.QueryRow(`SELECT COUNT(1) FROM inbox WHERE agent_id = ? AND state = 'queued'`, aid).Scan(&queuedCnt); err != nil {
+		return AgentHold{}, false, err
+	}
+	if queuedCnt > 0 {
+		if err := upsertWakeTimerTx(tx, aid, "wake", "hold_release", "{}", nowStr, nowStr, true); err != nil {
+			return AgentHold{}, false, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return AgentHold{}, false, err
+	}
+	return hold, queuedCnt > 0, nil
+}
+
+// GetAgentHold returns the active persisted hold for agentID, or ErrNotFound.
+func (d *DaemonStore) GetAgentHold(agentID string) (AgentHold, error) {
+	aid := strings.TrimSpace(agentID)
+	if aid == "" {
+		return AgentHold{}, fmt.Errorf("agent %q: %w", agentID, ErrNotFound)
+	}
+	h, err := scanAgentHold(d.db.QueryRow(`
+		SELECT `+agentHoldSelectCols+`
+		FROM agent_holds
+		WHERE agent_id = ?`, aid,
+	))
+	if errors.Is(err, sql.ErrNoRows) {
+		return AgentHold{}, fmt.Errorf("hold for agent %q: %w", aid, ErrNotFound)
+	}
+	return h, err
+}
+
+// ListAgentHolds returns all currently persisted agent holds ordered by held_at ASC.
+func (d *DaemonStore) ListAgentHolds() ([]AgentHold, error) {
+	rows, err := d.db.Query(`
+		SELECT ` + agentHoldSelectCols + `
+		FROM agent_holds
+		ORDER BY held_at ASC, agent_id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []AgentHold{}
+	for rows.Next() {
+		h, serr := scanAgentHold(rows)
+		if serr != nil {
+			return nil, serr
+		}
+		out = append(out, h)
+	}
+	return out, rows.Err()
+}
+
+// EnsureAgentSessionNativeRef guarantees an active agent_sessions row carrying nativeSessionID
+// exists for agentID (used when opening an agent before its first headless turn).
+func (d *DaemonStore) EnsureAgentSessionNativeRef(fence LeaderFence, agentID, harness, nativeSessionID string, now time.Time) (AgentSession, error) {
+	aid := strings.TrimSpace(agentID)
+	nsid := strings.TrimSpace(nativeSessionID)
+	if aid == "" || nsid == "" {
+		return AgentSession{}, fmt.Errorf("agent_id and native_session_id are required")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStr := formatLeaseTime(now)
+
+	tx, err := d.db.Begin()
+	if err != nil {
+		return AgentSession{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := assertLeaderFenceTx(tx, fence, nowStr); err != nil {
+		return AgentSession{}, err
+	}
+	var existingID, existingSpecPin string
+	err = tx.QueryRow(`
+		SELECT id FROM agent_sessions
+		WHERE agent_id = ? AND status = 'active'
+		ORDER BY created_at DESC
+		LIMIT 1`, aid,
+	).Scan(&existingID)
+	if err == nil && existingID != "" {
+		if _, uerr := tx.Exec(`UPDATE agent_sessions SET native_session_id = ?, updated_at = ? WHERE id = ?`, nsid, nowStr, existingID); uerr != nil {
+			return AgentSession{}, uerr
+		}
+		if cerr := tx.Commit(); cerr != nil {
+			return AgentSession{}, cerr
+		}
+		sess, _, _ := d.GetActiveAgentSession(aid)
+		return sess, nil
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return AgentSession{}, err
+	}
+	_ = tx.QueryRow(`SELECT spec_pin FROM agents WHERE id = ?`, aid).Scan(&existingSpecPin)
+	newSID := "ses_" + uuid.NewString()
+	if _, err := tx.Exec(`
+		INSERT INTO agent_sessions (id, agent_id, harness, native_session_id, spec_pin, status, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, 'active', ?, ?)`,
+		newSID, aid, strings.TrimSpace(harness), nsid, existingSpecPin, nowStr, nowStr,
+	); err != nil {
+		return AgentSession{}, err
+	}
+	if _, err := tx.Exec(`UPDATE agents SET active_session_id = ?, updated_at = ? WHERE id = ?`, newSID, nowStr, aid); err != nil {
+		return AgentSession{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return AgentSession{}, err
+	}
+	return AgentSession{
+		ID:              newSID,
+		AgentID:         aid,
+		Harness:         strings.TrimSpace(harness),
+		NativeSessionID: nsid,
+		SpecPin:         existingSpecPin,
+		Status:          "active",
+		CreatedAt:       nowStr,
+		UpdatedAt:       nowStr,
+	}, nil
 }

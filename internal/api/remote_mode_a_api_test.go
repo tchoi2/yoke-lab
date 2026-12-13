@@ -378,25 +378,43 @@ min_isolation = "I3"
 			}
 		}
 
-		// 2f. Nit B: valid repo_ref values (branch, slash ref, commit SHA) -> 201
+		// 2f. Nit B: valid repo_ref values (branch, slash ref, commit SHA) -> 201 and pinned to exact commit OID
 		headOut, herr := exec.Command("git", "-C", hostRepo, "rev-parse", "HEAD").Output()
 		if herr != nil {
 			t.Fatalf("rev-parse HEAD: %v", herr)
 		}
 		headSHA := strings.TrimSpace(string(headOut))
+		if err := exec.Command("git", "-C", hostRepo, "rev-parse", "--verify", "refs/heads/main").Run(); err != nil {
+			if out, berr := exec.Command("git", "-C", hostRepo, "branch", "main", "HEAD").CombinedOutput(); berr != nil {
+				t.Fatalf("create branch main: %v (%s)", berr, string(out))
+			}
+		}
+		if out, berr := exec.Command("git", "-C", hostRepo, "branch", "feat/valid-ref", "HEAD").CombinedOutput(); berr != nil {
+			t.Fatalf("create branch feat/valid-ref: %v (%s)", berr, string(out))
+		}
 		for i, goodRef := range []string{"main", "feat/valid-ref", headSHA} {
 			resp = doRawHTTP(t, http.MethodPost, ts.URL+"/v1/agents", CreateAgentRequest{
 				Managed: true, SpecRef: "remote-worker", WorkDir: hostRepo, Driver: "strict-drv", RepoRef: goodRef,
 				RegisterExternalAgentReq: store.RegisterExternalAgentReq{ID: "agt_good_ref_" + string(rune('a'+i))},
 			})
+			var spawned SpawnManagedAgentResponse
+			_ = json.NewDecoder(resp.Body).Decode(&spawned)
 			resp.Body.Close()
 			if resp.StatusCode != http.StatusCreated {
 				t.Fatalf("valid repo_ref %q status=%d want 201", goodRef, resp.StatusCode)
+			}
+			if spawned.Environment == nil || spawned.Environment.RepoRef != headSHA {
+				t.Fatalf("valid repo_ref %q should pin to commit OID %q, got %+v", goodRef, headSHA, spawned.Environment)
 			}
 		}
 	})
 
 	// 3. Spawn a real remote agent via POST /v1/agents with driver, egress_profile, repo_ref.
+	headOut, herr := exec.Command("git", "-C", hostRepo, "rev-parse", "HEAD").Output()
+	if herr != nil {
+		t.Fatalf("rev-parse HEAD: %v", herr)
+	}
+	wantHeadOID := strings.TrimSpace(string(headOut))
 	spawnResp, err := cli.SpawnManagedAgent(ctx, CreateAgentRequest{
 		SpecRef:       "remote-worker",
 		WorkDir:       hostRepo,
@@ -413,8 +431,8 @@ min_isolation = "I3"
 		t.Fatalf("SpawnManagedAgent(remote): %v", err)
 	}
 	if spawnResp.Environment == nil || spawnResp.Environment.DriverName != "strict-drv" ||
-		spawnResp.Environment.EgressProfile != "restricted" || spawnResp.Environment.RepoRef != "HEAD" {
-		t.Fatalf("unexpected remote env after spawn: %+v", spawnResp.Environment)
+		spawnResp.Environment.EgressProfile != "restricted" || spawnResp.Environment.RepoRef != wantHeadOID {
+		t.Fatalf("unexpected remote env after spawn (want pinned repo_ref %q): %+v", wantHeadOID, spawnResp.Environment)
 	}
 
 	// GET /v1/status now reports strict-drv state="ok" while optin-drv remains "unconnected".

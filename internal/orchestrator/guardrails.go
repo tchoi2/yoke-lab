@@ -21,15 +21,17 @@ type SpawnRequest struct {
 	Prompt, SenderID, IdempotencyKey, IsolationLevel, AccessMode string
 	RWPaths, ROPaths, DeniedPaths                                []string
 	StrictSecurity, AllowAdvisory                                bool
+	Remote                                                       bool
 	DriverName, EgressProfile, RepoRef                           string
 }
 
 // SpawnResult returns the persisted managed AgentDetail, canonical spec pin, and compiled C7 policy.
 type SpawnResult struct {
-	Detail         store.AgentDetail   `json:"detail"`
-	SpecPin        string              `json:"spec_pin"`
-	CompiledPolicy spec.CompiledPolicy `json:"compiled_policy"`
-	FoundingTaskID string              `json:"founding_task_id,omitempty"`
+	Detail              store.AgentDetail   `json:"detail"`
+	SpecPin             string              `json:"spec_pin"`
+	CompiledPolicy      spec.CompiledPolicy `json:"compiled_policy"`
+	FoundingTaskID      string              `json:"founding_task_id,omitempty"`
+	DirtyCheckoutNotice string              `json:"dirty_checkout_notice,omitempty"`
 }
 
 // SpawnManagedAgent resolves and pins spec_ref ONCE to canonical `spec:<name>@<64-hex-hash>`,
@@ -40,8 +42,11 @@ func (o *Orchestrator) SpawnManagedAgent(ctx context.Context, req SpawnRequest) 
 		ctx = context.Background()
 	}
 	specRef := strings.TrimSpace(req.SpecRef)
+	if specRef == "" && (req.Remote || strings.TrimSpace(req.DriverName) != "" || isoRank(req.IsolationLevel) >= 3) {
+		specRef = strings.TrimSpace(o.cfg.DefaultRemoteSpec)
+	}
 	if specRef == "" {
-		return SpawnResult{}, fmt.Errorf("spec_ref is required for managed agent spawn: %w", spec.ErrInvalidSpec)
+		return SpawnResult{}, fmt.Errorf("spec_ref is required for managed agent spawn (pass --spec or configure sandbox.default_spec): %w", spec.ErrInvalidSpec)
 	}
 	if o.cfg.SpecIndex == nil {
 		return SpawnResult{}, fmt.Errorf("spec index is not configured")
@@ -94,13 +99,14 @@ func (o *Orchestrator) SpawnManagedAgent(ctx context.Context, req SpawnRequest) 
 	}
 
 	var (
-		iso           string
-		envKind       = store.EnvKindLocalDir
-		driverName    string
-		workspaceID   string
-		egressProfile string
-		repoRef       string
-		compiled      spec.CompiledPolicy
+		iso                 string
+		envKind             = store.EnvKindLocalDir
+		driverName          string
+		workspaceID         string
+		egressProfile       string
+		repoRef             string
+		dirtyCheckoutNotice string
+		compiled            spec.CompiledPolicy
 	)
 
 	if isRemote {
@@ -113,7 +119,8 @@ func (o *Orchestrator) SpawnManagedAgent(ctx context.Context, req SpawnRequest) 
 		if err := validateGitRepo(ctx, req.WorkDir); err != nil {
 			return SpawnResult{}, err
 		}
-		if err := validateRepoRef(ctx, req.RepoRef); err != nil {
+		pinnedOID, refLabel, err := resolvePinnedRepoRef(ctx, req.WorkDir, req.RepoRef)
+		if err != nil {
 			return SpawnResult{}, err
 		}
 		egressProfile = firstNonEmpty(
@@ -205,10 +212,19 @@ func (o *Orchestrator) SpawnManagedAgent(ctx context.Context, req SpawnRequest) 
 			return SpawnResult{}, fmt.Errorf("create zone 1 host memory dir: %w", merr)
 		}
 
+		if dirty, derr := isGitCheckoutDirty(ctx, req.WorkDir); derr == nil && dirty {
+			shortSHA := pinnedOID
+			if len(shortSHA) > 12 {
+				shortSHA = shortSHA[:12]
+			}
+			dirtyCheckoutNotice = fmt.Sprintf("local checkout has uncommitted changes; only committed %s (%s) goes remote", refLabel, shortSHA)
+			compiled.Warnings = append(compiled.Warnings, dirtyCheckoutNotice)
+		}
+
 		envKind = store.EnvKindRemoteSandbox
 		driverName = drvEntry.name
 		workspaceID = "ws_" + agentID
-		repoRef = strings.TrimSpace(req.RepoRef)
+		repoRef = pinnedOID
 	} else {
 		runtimeIso := firstNonEmpty(strings.TrimSpace(o.cfg.RuntimeIsolation), "I1")
 		iso = firstNonEmpty(strings.TrimSpace(req.IsolationLevel), runtimeIso)
@@ -274,7 +290,13 @@ func (o *Orchestrator) SpawnManagedAgent(ctx context.Context, req SpawnRequest) 
 	if prompt != "" {
 		o.Notify()
 	}
-	return SpawnResult{Detail: detail, SpecPin: specPin, CompiledPolicy: compiled, FoundingTaskID: detail.Agent.FoundingTaskID}, nil
+	return SpawnResult{
+		Detail:              detail,
+		SpecPin:             specPin,
+		CompiledPolicy:      compiled,
+		FoundingTaskID:      detail.Agent.FoundingTaskID,
+		DirtyCheckoutNotice: dirtyCheckoutNotice,
+	}, nil
 }
 
 func isoRank(level string) int {

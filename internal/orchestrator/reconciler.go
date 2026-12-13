@@ -77,6 +77,7 @@ type Config struct {
 	OnSessionEnded           func(sessionID string)
 	RemoteDrivers            []RemoteDriverConfig
 	DefaultRemoteDriver      string
+	DefaultRemoteSpec        string
 	RemoteIdleTimeout        time.Duration
 	DisableRemoteIdleTimeout bool
 	RemoteReapBaseBackoff    time.Duration
@@ -84,6 +85,10 @@ type Config struct {
 	BundleStore              *workspace.GitBundleStore
 	MemoryRootDir            string
 	RemoteSnapshotHook       func(ctx context.Context, agentID, workspaceID string) error
+	ProcAlive                func(pid int, expectedStartTime uint64) bool
+	SessionProcAlive         func(nativeSessionID string) bool
+	PIDNamespace             func() string
+	HoldChildGrace           time.Duration
 	Now                      func() time.Time
 }
 
@@ -109,7 +114,9 @@ type Orchestrator struct {
 
 	mu                  sync.Mutex
 	inFlight            map[string]struct{}
+	held                map[string]struct{}
 	awake               map[string]awakeHandle
+	interruptedAgents   map[string]struct{}
 	rescheduleAttempts  map[string]int
 	remoteDrivers       map[string]*remoteDriverEntry
 	remoteSandboxes     map[string]*liveRemoteSandbox
@@ -208,7 +215,9 @@ func New(cfg Config) (*Orchestrator, error) {
 		outboxNotifyCh:     make(chan struct{}, 1),
 		reapNotifyCh:       make(chan struct{}, 1),
 		inFlight:           make(map[string]struct{}),
+		held:               make(map[string]struct{}),
 		awake:              make(map[string]awakeHandle),
+		interruptedAgents:  make(map[string]struct{}),
 		rescheduleAttempts: make(map[string]int),
 		ctx:                ctx,
 		cancel:             cancel,
@@ -227,6 +236,7 @@ func New(cfg Config) (*Orchestrator, error) {
 		// so removing a driver from config marks its persisted sandboxes reap_pending rather than ignoring them).
 		recCtx, cancel := context.WithTimeout(o.ctx, 15*time.Second)
 		_, _ = o.reconcileRemoteAgentsWithFence(recCtx, fence)
+		_ = o.reconcileAgentHolds(fence, o.now())
 		cancel()
 		if userOnAcquire != nil {
 			userOnAcquire(fence, activeByRole)
@@ -386,6 +396,12 @@ func (o *Orchestrator) ReconcileOnce(ctx context.Context) error {
 	now := o.now()
 	nowStr := now.Format(tsLayout)
 
+	if herr := o.reconcileAgentHolds(fence, now); herr != nil {
+		if o.checkLeaseLost(herr) {
+			return herr
+		}
+	}
+
 	timers, err := o.cfg.Store.ClaimDueTimers(fence, 64, now)
 	if err != nil {
 		o.checkLeaseLost(err)
@@ -417,6 +433,9 @@ func (o *Orchestrator) ReconcileOnce(ctx context.Context) error {
 				continue
 			}
 			fetchedAgents[id] = agt
+			if agt.State == store.AgentStateHeld || o.isHeld(id) {
+				continue
+			}
 			if agt.State == store.AgentStateIdleWarm && agt.IdleWarmUntil != "" && agt.IdleWarmUntil <= nowStr {
 				sleepSet[id] = true
 			}
@@ -431,7 +450,7 @@ func (o *Orchestrator) ReconcileOnce(ctx context.Context) error {
 
 	// 1. Reconcile IdleWarm -> Sleeping first (frees FDs/RAM before new wakes).
 	for id := range sleepSet {
-		if wakeSet[id] || o.isInFlight(id) {
+		if wakeSet[id] || o.isInFlight(id) || o.isHeld(id) {
 			continue
 		}
 		if err := o.sleepIdleAgent(ctx, fence, id, now); o.checkLeaseLost(err) {
@@ -460,7 +479,7 @@ func (o *Orchestrator) ReconcileOnce(ctx context.Context) error {
 	}
 	candidates := make([]store.Agent, 0, len(wakeSet))
 	for id := range wakeSet {
-		if o.isInFlight(id) {
+		if o.isInFlight(id) || o.isHeld(id) {
 			continue
 		}
 		if reapPendingAgents[id] {
@@ -474,7 +493,7 @@ func (o *Orchestrator) ReconcileOnce(ctx context.Context) error {
 				continue
 			}
 		}
-		if agt.State == store.AgentStateRetired || agt.State == store.AgentStateActive {
+		if agt.State == store.AgentStateRetired || agt.State == store.AgentStateActive || agt.State == store.AgentStateHeld {
 			continue
 		}
 		if agt.Blocked && agt.BlockedKind == "launch_failed" && !timerWakeSet[id] {
@@ -527,8 +546,18 @@ func (o *Orchestrator) hasEligibleImmediate(agentID, nowStr string) bool {
 }
 
 func (o *Orchestrator) sleepIdleAgent(ctx context.Context, fence store.LeaderFence, agentID string, now time.Time) error {
+	agentMu := o.agentReconcileLock(agentID)
+	agentMu.Lock()
+	defer agentMu.Unlock()
+
+	if o.isHeld(agentID) {
+		return nil
+	}
 	agt, err := o.cfg.Store.GetAgent(agentID)
 	if err != nil || agt.State != store.AgentStateIdleWarm {
+		return nil
+	}
+	if err := o.checkNotHeld(agentID, agt.State); err != nil {
 		return nil
 	}
 	if openApp, err := o.cfg.Store.HasOpenApprovals(agentID, now); err != nil || openApp {
@@ -547,7 +576,10 @@ func (o *Orchestrator) sleepIdleAgent(ctx context.Context, fence store.LeaderFen
 	}
 	o.clearAwake(agentID)
 	o.notifySessionEnded(agt.ActiveSessionID)
-	return o.cfg.Store.TransitionAgentState(fence, agentID, store.AgentStateSleeping, "", nil, now)
+	if terr := o.cfg.Store.TransitionAgentState(fence, agentID, store.AgentStateSleeping, "", nil, now); terr != nil && !errors.Is(terr, store.ErrAgentHeld) {
+		return terr
+	}
+	return nil
 }
 
 func (o *Orchestrator) notifySessionEnded(sessionID string) {
@@ -579,7 +611,7 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 	}
 
 	if latest, gerr := o.cfg.Store.GetAgent(agent.ID); gerr == nil {
-		if latest.State == store.AgentStateRetired {
+		if latest.State == store.AgentStateRetired || latest.State == store.AgentStateHeld || o.isHeld(agent.ID) {
 			return
 		}
 		agent = latest
@@ -729,6 +761,8 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 		})
 	}
 	var promptParts []string
+	var inboxTaskIDs []string
+	seenTaskIDs := make(map[string]bool)
 	for _, it := range items {
 		batch = append(batch, adapter.InboxMessage{
 			ID: fmt.Sprintf("%d", it.ID), SenderID: it.SenderID,
@@ -738,15 +772,31 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 		if b := strings.TrimSpace(it.Body); b != "" {
 			promptParts = append(promptParts, b)
 		}
+		if tid := strings.TrimSpace(it.TaskID); tid != "" && !seenTaskIDs[tid] {
+			seenTaskIDs[tid] = true
+			inboxTaskIDs = append(inboxTaskIDs, tid)
+		}
 	}
-	taskID := "tsk_" + uuid.NewString()
-	if agent.FoundingTaskID != "" {
+	taskID := ""
+	if len(inboxTaskIDs) > 0 {
+		taskID = inboxTaskIDs[0]
+	} else if agent.FoundingTaskID != "" {
 		if ft, terr := o.cfg.Store.GetTask(agent.FoundingTaskID); terr == nil && ft.Status == store.TaskStatusQueued {
 			taskID = ft.ID
 		}
 	}
+	if taskID == "" {
+		taskID = "tsk_" + uuid.NewString()
+	}
+	var extraTaskIDs []string
+	for _, tid := range inboxTaskIDs {
+		if tid != taskID {
+			extraTaskIDs = append(extraTaskIDs, tid)
+		}
+	}
 	o.setAwakeMeta(agent.ID, taskID, true, 0)
 	defer o.setAwakeMeta(agent.ID, "", true, 0)
+	o.consumeInterrupted(agent.ID)
 
 	sink := &turnEventSink{
 		orch: o, ctx: ctx, curFence: curFence,
@@ -756,20 +806,31 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 	outcome, runErr := adp.RunTask(ctx, adapter.RunTaskReq{
 		AgentID: agent.ID, TaskID: taskID, SessionID: sessionID, InboxBatch: batch,
 	}, sink)
+	wasInterrupted := o.consumeInterrupted(agent.ID)
 	if ctx.Err() != nil && errors.Is(runErr, context.Canceled) {
 		return
 	}
 
 	finishNow := o.now()
 	failed := runErr != nil || (outcome.Status != "" && outcome.Status != adapter.TaskCompleted)
+	if wasInterrupted && (failed || outcome.Status == "" || outcome.Status == adapter.TaskCanceled) {
+		failed = true
+	}
 	taskStatus, outcomeLabel, rawReport := store.TaskStatusCompleted, "completed", outcome.Report
 	if failed {
 		taskStatus, outcomeLabel = store.TaskStatusFailed, "failed"
 		if outcome.Status != "" && outcome.Status != adapter.TaskCompleted {
 			outcomeLabel = string(outcome.Status)
 		}
+		if wasInterrupted {
+			outcomeLabel = "interrupted"
+		}
 		if rawReport == "" {
-			rawReport = firstNonEmpty(errString(runErr), outcome.Error, "turn failed")
+			if wasInterrupted {
+				rawReport = "turn interrupted"
+			} else {
+				rawReport = firstNonEmpty(errString(runErr), outcome.Error, "turn failed")
+			}
 		}
 	} else {
 		o.resetReschedule(agent.ID)
@@ -798,6 +859,18 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 		},
 		OutboxItems: outboxItems,
 	}
+	syncExtraTasks := func() {
+		if len(extraTaskIDs) == 0 || commitReq.Task == nil {
+			return
+		}
+		commitReq.ExtraTasks = make([]store.Task, 0, len(extraTaskIDs))
+		for _, etid := range extraTaskIDs {
+			et := *commitReq.Task
+			et.ID = etid
+			commitReq.ExtraTasks = append(commitReq.ExtraTasks, et)
+		}
+	}
+	syncExtraTasks()
 	if isRemote && liveRemote != nil {
 		if latest, gerr := o.cfg.Store.GetAgent(agent.ID); gerr == nil && latest.State == store.AgentStateRetired {
 			return
@@ -834,6 +907,7 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 			commitReq.Task.Outcome = outcomeLabel
 			commitReq.Task.Report = cappedReport
 			commitReq.OutboxItems = outboxItems
+			syncExtraTasks()
 		} else if _, snapErr := o.snapshotRemoteTurnBoundary(ctx, curFence(), agent.ID, remoteEnv); snapErr != nil {
 			if latest, gerr := o.cfg.Store.GetAgent(agent.ID); gerr == nil && latest.State == store.AgentStateRetired {
 				return
@@ -1179,6 +1253,20 @@ func (o *Orchestrator) isInFlight(id string) bool {
 	return ok
 }
 func (o *Orchestrator) clearInFlight(id string) { o.mu.Lock(); delete(o.inFlight, id); o.mu.Unlock() }
+func (o *Orchestrator) markInterrupted(id string) {
+	o.mu.Lock()
+	o.interruptedAgents[id] = struct{}{}
+	o.mu.Unlock()
+}
+
+func (o *Orchestrator) consumeInterrupted(id string) bool {
+	o.mu.Lock()
+	_, ok := o.interruptedAgents[id]
+	delete(o.interruptedAgents, id)
+	o.mu.Unlock()
+	return ok
+}
+
 func (o *Orchestrator) isAwake(id string) bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -1194,6 +1282,9 @@ func (o *Orchestrator) markInFlight(id string) bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if _, exists := o.inFlight[id]; exists {
+		return false
+	}
+	if _, held := o.held[id]; held {
 		return false
 	}
 	o.inFlight[id] = struct{}{}

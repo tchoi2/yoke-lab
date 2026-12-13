@@ -204,11 +204,17 @@ func TestPreTurn_LocalFailureCreatesZeroSandboxesAndFailsFast(t *testing.T) {
 		ParentID: parentID,
 		SpecRef:  "remote-worker",
 		WorkDir:  hostRepo,
-		RepoRef:  "refs/heads/does-not-exist-failfast",
-		Prompt:   "implement feature on missing ref",
+		RepoRef:  "HEAD",
+		Prompt:   "implement feature on missing repo",
 	})
 	if err != nil {
 		t.Fatalf("SpawnManagedAgent: %v", err)
+	}
+
+	// Remove the host git repository after spawn so PrepareMaterialize hits a permanent
+	// local ErrRepoNotFound failure before CreateSandbox is ever invoked.
+	if err := os.RemoveAll(hostRepo); err != nil {
+		t.Fatalf("remove hostRepo: %v", err)
 	}
 
 	if err := orch.ReconcileOnce(ctx); err != nil {
@@ -230,8 +236,8 @@ func TestPreTurn_LocalFailureCreatesZeroSandboxesAndFailsFast(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetAgentDetail: %v", err)
 	}
-	if det.Environment == nil || det.Environment.State != "error" || !strings.Contains(det.Environment.LastError, "does-not-exist-failfast") {
-		t.Fatalf("expected env.State=error and last_error mentioning bad ref, got %+v", det.Environment)
+	if det.Environment == nil || det.Environment.State != "error" || !strings.Contains(det.Environment.LastError, "git repository not found") {
+		t.Fatalf("expected env.State=error and last_error mentioning missing repo, got %+v", det.Environment)
 	}
 
 	// 3. Queued inbox items are marked 'failed' with fail_reason; CountQueuedInbox == 0.
@@ -245,7 +251,7 @@ func TestPreTurn_LocalFailureCreatesZeroSandboxesAndFailsFast(t *testing.T) {
 
 	// 4. Founding task is marked failed.
 	ft, err := ds.GetTask(spawnRes.FoundingTaskID)
-	if err != nil || ft.Status != store.TaskStatusFailed || !strings.Contains(ft.Report, "does-not-exist-failfast") {
+	if err != nil || ft.Status != store.TaskStatusFailed || !strings.Contains(ft.Report, "git repository not found") {
 		t.Fatalf("expected founding task failed with reason, got %+v err=%v", ft, err)
 	}
 

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/tchoi2/tawl/internal/adapter"
 	"github.com/tchoi2/tawl/internal/store"
 )
@@ -21,12 +22,15 @@ type InboxDeliverRequest struct {
 	Body           string        `json:"body"`
 	IdempotencyKey string        `json:"idempotency_key,omitempty"`
 	DedupeKey      string        `json:"dedupe_key,omitempty"`
+	CreateTask     bool          `json:"create_task,omitempty"`
 	Debounce       time.Duration `json:"-"`
 }
 
 // InboxDeliverResult describes how an inbound message was accepted or injected mid-turn.
 type InboxDeliverResult struct {
+	AgentID          string `json:"agent_id,omitempty"`
 	InboxItemID      int64  `json:"inbox_item_id"`
+	TaskID           string `json:"task_id,omitempty"`
 	Mode             string `json:"mode"`
 	EffectiveMode    string `json:"effective_mode"`
 	DeliveredMidTurn bool   `json:"delivered_mid_turn"`
@@ -76,6 +80,15 @@ func (o *Orchestrator) adapterForAgent(agentID string) (store.Agent, adapter.Har
 
 func (o *Orchestrator) isLive(id string) bool { return o.isAwake(id) || o.isInFlight(id) }
 
+func (o *Orchestrator) activeTaskID(id string) string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if h, ok := o.awake[id]; ok {
+		return h.activeTaskID
+	}
+	return ""
+}
+
 // DeliverInbox routes an inbound message through the single store inbox and enforces C1 steer
 // capability & active-turn fallback semantics (D2.8).
 func (o *Orchestrator) DeliverInbox(ctx context.Context, req InboxDeliverRequest) (InboxDeliverResult, error) {
@@ -100,15 +113,19 @@ func (o *Orchestrator) DeliverInbox(ctx context.Context, req InboxDeliverRequest
 			enqMode = "follow_up"
 		}
 	}
-	item, err := o.cfg.Store.EnqueueInboxAndScheduleWake(store.EnqueueInboxReq{AgentID: agt.ID, SenderID: req.SenderID, Mode: enqMode, Urgency: urgency, IdempotencyKey: req.IdempotencyKey, DedupeKey: req.DedupeKey, Body: req.Body, Debounce: debounce}, o.now())
+	preTaskID := ""
+	if req.CreateTask && !canSteer && enqMode != "park" {
+		preTaskID = "tsk_" + uuid.NewString()
+	}
+	item, err := o.cfg.Store.EnqueueInboxAndScheduleWake(store.EnqueueInboxReq{AgentID: agt.ID, SenderID: req.SenderID, Mode: enqMode, Urgency: urgency, IdempotencyKey: req.IdempotencyKey, DedupeKey: req.DedupeKey, Body: req.Body, TaskID: preTaskID, Debounce: debounce}, o.now())
 	if err != nil || item.State == "delivered" {
-		return InboxDeliverResult{InboxItemID: item.ID, Mode: requested, EffectiveMode: item.Mode, DeliveredMidTurn: item.Mode == "steer"}, err
+		return InboxDeliverResult{AgentID: agt.ID, InboxItemID: item.ID, TaskID: item.TaskID, Mode: requested, EffectiveMode: item.Mode, DeliveredMidTurn: item.Mode == "steer"}, err
 	}
 	if canSteer {
 		derr := adp.Deliver(ctx, adapter.DeliverReq{AgentID: agt.ID, Mode: adapter.ModeSteer, Urgency: adapter.UrgencyImmediate, Body: req.Body, InboxItemID: item.ID, IdempotencyKey: req.IdempotencyKey, DedupeKey: req.DedupeKey})
 		if derr == nil {
 			_, _ = o.cfg.Store.MarkInboxItemDelivered(item.ID, o.now())
-			return InboxDeliverResult{InboxItemID: item.ID, Mode: "steer", EffectiveMode: "steer", DeliveredMidTurn: true}, nil
+			return InboxDeliverResult{AgentID: agt.ID, InboxItemID: item.ID, TaskID: o.activeTaskID(agt.ID), Mode: "steer", EffectiveMode: "steer", DeliveredMidTurn: true}, nil
 		}
 		if !errors.Is(derr, adapter.ErrNotAwake) && !errors.Is(derr, adapter.ErrTurnActive) && !errors.Is(derr, adapter.ErrUnsupportedCapability) {
 			return InboxDeliverResult{}, derr
@@ -119,7 +136,7 @@ func (o *Orchestrator) DeliverInbox(ctx context.Context, req InboxDeliverRequest
 	if urgency != "passive" {
 		o.Notify()
 	}
-	return InboxDeliverResult{InboxItemID: item.ID, Mode: requested, EffectiveMode: enqMode}, nil
+	return InboxDeliverResult{AgentID: agt.ID, InboxItemID: item.ID, TaskID: item.TaskID, Mode: requested, EffectiveMode: enqMode}, nil
 }
 
 // Steer is a thin wrapper over DeliverInbox with mode="steer" and urgency="immediate" (D2.8).
@@ -178,17 +195,34 @@ func (o *Orchestrator) Interrupt(ctx context.Context, agentID string, expectedTu
 	if err != nil {
 		return err
 	}
+	if herr := o.checkNotHeld(agt.ID, agt.State); herr != nil {
+		return herr
+	}
 	if !o.isLive(agt.ID) {
 		return adapter.ErrNotAwake
 	}
-	return adp.Interrupt(ctx, agt.ID, expectedTurn)
+	o.markInterrupted(agt.ID)
+	if err := adp.Interrupt(ctx, agt.ID, expectedTurn); err != nil {
+		o.consumeInterrupted(agt.ID)
+		return err
+	}
+	return nil
 }
 
 // Terminate forcefully stops an awake managed agent process and transitions it back to Sleeping.
 func (o *Orchestrator) Terminate(ctx context.Context, agentID string) error {
-	agt, adp, err := o.adapterForAgent(agentID)
+	aid := strings.TrimSpace(agentID)
+	if aid != "" {
+		agentMu := o.agentReconcileLock(aid)
+		agentMu.Lock()
+		defer agentMu.Unlock()
+	}
+	agt, adp, err := o.adapterForAgent(aid)
 	if err != nil && agt.ID == "" {
 		return err
+	}
+	if herr := o.checkNotHeld(agt.ID, agt.State); herr != nil {
+		return herr
 	}
 	if adp != nil && o.isLive(agt.ID) {
 		if terr := adp.Terminate(ctx, agt.ID); terr != nil && !errors.Is(terr, adapter.ErrNotAwake) {
@@ -267,6 +301,12 @@ func (o *Orchestrator) prepareRetireWithTargets(ctx context.Context, agentID str
 	}
 	if policy != store.RetireCascade && agt.State != store.AgentStateRetired {
 		targets = []store.Agent{agt}
+	}
+	// Fail closed BEFORE stopping any handle if any target in the retire set is held by user.
+	for _, t := range targets {
+		if herr := o.checkNotHeld(t.ID, t.State); herr != nil {
+			return "", nil, herr
+		}
 	}
 	targetIDs := make([]string, 0, len(targets))
 	for _, t := range targets {

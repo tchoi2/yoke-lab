@@ -129,6 +129,9 @@ func (d *DaemonStore) RegisterExternalAgent(req RegisterExternalAgentReq, now ti
 		}
 	}
 	name := strings.TrimSpace(req.Name)
+	if err := ValidateAgentName(name, id); err != nil {
+		return AgentDetail{}, err
+	}
 	if name == "" {
 		name = id
 	}
@@ -268,6 +271,9 @@ func (d *DaemonStore) UpdateExternalAgent(id string, patch ExternalAgentPatch, n
 
 	if patch.Name != nil {
 		if trimmed := strings.TrimSpace(*patch.Name); trimmed != "" {
+			if err := ValidateAgentName(trimmed, id); err != nil {
+				return AgentDetail{}, err
+			}
 			a.Name = trimmed
 		}
 	}
@@ -557,6 +563,16 @@ func (d *DaemonStore) RetireAgent(id string, childPolicy RetireChildPolicy, now 
 			// Idempotent: never return carved budget twice for an already-retired agent.
 			return nil
 		}
+		if AgentState(curState) == AgentStateHeld {
+			return fmt.Errorf("agent %q: %w", agentID, ErrAgentHeld)
+		}
+		var holdCount int
+		if herr := tx.QueryRow(`SELECT COUNT(1) FROM agent_holds WHERE agent_id = ?`, agentID).Scan(&holdCount); herr != nil {
+			return herr
+		}
+		if holdCount > 0 {
+			return fmt.Errorf("agent %q: %w", agentID, ErrAgentHeld)
+		}
 
 		unspent := budgetUSD - totalCostUSD - allocatedChildUSD
 		if unspent < 0 {
@@ -611,6 +627,9 @@ func (d *DaemonStore) RetireAgent(id string, childPolicy RetireChildPolicy, now 
 			WHERE id = ?`,
 			string(AgentStateRetired), nowStr, nowStr, agentID,
 		); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DELETE FROM agent_holds WHERE agent_id = ?`, agentID); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(`

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -425,6 +426,33 @@ func OpenSessionStore(dbPath string) (*SessionStore, error) {
 		return nil, err
 	}
 	return s, nil
+}
+
+// OpenSessionStoreReadOnly opens an existing session.db strictly read-only without creating
+// directories, files, or running schema DDL/migrations.
+func OpenSessionStoreReadOnly(dbPath string) (*SessionStore, error) {
+	info, err := os.Stat(dbPath)
+	if err != nil {
+		return nil, err
+	}
+	if info.IsDir() {
+		return nil, fmt.Errorf("session db path %q is a directory", dbPath)
+	}
+	u := &url.URL{
+		Scheme:   "file",
+		Path:     dbPath,
+		RawQuery: "mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)",
+	}
+	db, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		return nil, fmt.Errorf("open session sqlite read-only: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+	if err := db.Ping(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("ping session sqlite read-only: %w", err)
+	}
+	return &SessionStore{path: dbPath, db: db}, nil
 }
 
 func (s *SessionStore) Close() error {
@@ -1777,4 +1805,56 @@ func (s *SessionStore) ListTrajectoryEvents(layer string, afterSeq int64, limit 
 		out = append(out, ev)
 	}
 	return out, rows.Err()
+}
+
+// ListRecentTrajectoryEvents returns the latest limit trajectory events (ordered by seq ASC)
+// directly via ORDER BY seq DESC LIMIT ?, avoiding full-table scan truncation after 500 rows.
+func (s *SessionStore) ListRecentTrajectoryEvents(layer string, limit int) ([]TrajectoryEvent, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	var rows *sql.Rows
+	var err error
+	if layer != "" {
+		rows, err = s.db.Query(`
+			SELECT seq, event_id, schema_version, timestamp, layer, type, agent_id, task_id,
+			       session_id, turn_seq, harness, native_ref, trusted, payload_json
+			FROM trajectory_events
+			WHERE layer = ?
+			ORDER BY seq DESC LIMIT ?`, layer, limit)
+	} else {
+		rows, err = s.db.Query(`
+			SELECT seq, event_id, schema_version, timestamp, layer, type, agent_id, task_id,
+			       session_id, turn_seq, harness, native_ref, trusted, payload_json
+			FROM trajectory_events
+			ORDER BY seq DESC LIMIT ?`, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []TrajectoryEvent{}
+	for rows.Next() {
+		var ev TrajectoryEvent
+		var layerStr string
+		var trustedInt int
+		if err := rows.Scan(
+			&ev.Seq, &ev.EventID, &ev.SchemaVersion, &ev.Timestamp, &layerStr, &ev.Type,
+			&ev.AgentID, &ev.TaskID, &ev.SessionID, &ev.TurnSeq, &ev.Harness, &ev.NativeRef,
+			&trustedInt, &ev.PayloadJSON,
+		); err != nil {
+			return nil, err
+		}
+		ev.Layer = TrajectoryLayer(layerStr)
+		ev.Trusted = trustedInt != 0
+		out = append(out, ev)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out, nil
 }

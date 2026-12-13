@@ -92,7 +92,8 @@ At daemon startup (`tawl serve`), tawl validates `[sandbox]` and statically chec
 
 | Config key | Default | Meaning |
 |---|---|---|
-| `default_driver` | unset | Default `[[sandbox.drivers]]` name used when spawning an `I3`/`I4` agent without `--driver` |
+| `default_driver` | unset | Default `[[sandbox.drivers]]` name used when spawning a remote (`--remote` or `I3`/`I4`) agent without `--driver` |
+| `default_spec` | unset | Default agent spec reference used when spawning a remote agent with `--remote` and no explicit `--spec` |
 | `idle_timeout` | `15m` | Duration before an idle remote agent snapshots and sleeps (`0`, `off`, or `disabled` disables idle sleep) |
 
 ### `[[sandbox.drivers]]` settings
@@ -122,6 +123,7 @@ At daemon startup (`tawl serve`), tawl validates `[sandbox]` and statically chec
 ```toml
 [sandbox]
 default_driver = "remote-gvisor"
+default_spec = "worker"
 idle_timeout = "15m"
 
 [[sandbox.drivers]]

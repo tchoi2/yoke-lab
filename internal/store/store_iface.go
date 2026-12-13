@@ -34,6 +34,7 @@ type Store interface {
 	GetTask(id string) (Task, error)
 	ListTasks(f TaskFilter) ([]Task, error)
 	ResolveRef(ref string) (ResolvedRef, error)
+	ResolveAgentTarget(ref string, opts ResolveAgentTargetOpts) (Agent, error)
 	AddAgentTag(agentID, tagName, contextMD string) error
 	RemoveAgentTag(agentID, tagName string) error
 	AddExternalLink(l ExternalLink) (ExternalLink, error)
@@ -105,6 +106,14 @@ type Store interface {
 	MarkRemoteEnvironmentReapPending(fence LeaderFence, agentID, envID, lastErr string, now time.Time) error
 	MarkEnvironmentWorkLost(fence LeaderFence, envID, kind, summary string, now time.Time) error
 	ListWorkLostNotices(agentID string, limit int) ([]WorkLostNotice, error)
+	RecordAgentEvent(agentID, kind, summary string, now time.Time) (AgentEvent, error)
+	ListAgentEvents(agentID string, limit int) ([]AgentEvent, error)
+	AcquireAgentHold(fence LeaderFence, hold AgentHold, now time.Time) (AgentHold, error)
+	HeartbeatAgentHold(fence LeaderFence, agentID, holdID string, childPID int, childStartTime uint64, now time.Time) (AgentHold, error)
+	ReleaseAgentHold(fence LeaderFence, agentID, holdID string, now time.Time) (AgentHold, bool, error)
+	GetAgentHold(agentID string) (AgentHold, error)
+	ListAgentHolds() ([]AgentHold, error)
+	EnsureAgentSessionNativeRef(fence LeaderFence, agentID, harness, nativeSessionID string, now time.Time) (AgentSession, error)
 }
 
 var _ Store = (*DaemonStore)(nil)

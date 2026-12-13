@@ -121,7 +121,7 @@ func writeTasksTable(w io.Writer, tasks []store.Task) {
 		if summary == "" {
 			summary = strings.TrimSpace(tk.Prompt)
 		}
-		summary = strings.ReplaceAll(summary, "\n", " ")
+		summary = sanitizeForTerminal(strings.ReplaceAll(summary, "\n", " "))
 		if len(summary) > 64 {
 			summary = summary[:61] + "..."
 		}
@@ -137,6 +137,25 @@ func writeStatusText(w io.Writer, st sessionmanager.ManagerStatus) {
 	if len(st.WebURLs) > 0 {
 		fmt.Fprintf(w, "Web URLs:        %s\n", strings.Join(st.WebURLs, ", "))
 	}
+	if len(st.HeldAgents) > 0 {
+		fmt.Fprintf(w, "Held agents (%d):\n", len(st.HeldAgents))
+		for _, h := range st.HeldAgents {
+			label := h.AgentID
+			if h.AgentName != "" && h.AgentName != h.AgentID {
+				label = fmt.Sprintf("%s (%s)", h.AgentID, sanitizeForTerminal(h.AgentName))
+			}
+			line := fmt.Sprintf("  agent=%s state=%s", label, h.State)
+			if h.ChildPID > 0 {
+				line += fmt.Sprintf(" child_pid=%d", h.ChildPID)
+			} else if h.WrapperPID > 0 {
+				line += fmt.Sprintf(" wrapper_pid=%d", h.WrapperPID)
+			}
+			if h.HeldAt != "" {
+				line += fmt.Sprintf(" held_at=%s", h.HeldAt)
+			}
+			fmt.Fprintln(w, line)
+		}
+	}
 	if len(st.SandboxDrivers) > 0 {
 		fmt.Fprintln(w, "Sandbox drivers:")
 		for _, d := range st.SandboxDrivers {
@@ -149,7 +168,7 @@ func writeStatusText(w io.Writer, st sessionmanager.ManagerStatus) {
 				line += fmt.Sprintf(" isolation=%s", iso)
 			}
 			if d.Error != "" {
-				line += fmt.Sprintf(" error=%s", d.Error)
+				line += fmt.Sprintf(" error=%s", sanitizeForTerminal(d.Error))
 			}
 			fmt.Fprintln(w, line)
 		}
@@ -172,7 +191,7 @@ func writeStatusText(w io.Writer, st sessionmanager.ManagerStatus) {
 				line += fmt.Sprintf(" ref=%s", rp.RemoteRef)
 			}
 			if rp.LastError != "" {
-				line += fmt.Sprintf(" error=%s", rp.LastError)
+				line += fmt.Sprintf(" error=%s", sanitizeForTerminal(rp.LastError))
 			}
 			fmt.Fprintln(w, line)
 		}
@@ -195,7 +214,7 @@ func writeStatusText(w io.Writer, st sessionmanager.ManagerStatus) {
 				line += fmt.Sprintf(" sandbox=%s", re.SandboxID)
 			}
 			if re.LastError != "" {
-				line += fmt.Sprintf(" error=%s", re.LastError)
+				line += fmt.Sprintf(" error=%s", sanitizeForTerminal(re.LastError))
 			}
 			fmt.Fprintln(w, line)
 		}
@@ -212,7 +231,7 @@ func writeStatusText(w io.Writer, st sessionmanager.ManagerStatus) {
 				line += fmt.Sprintf(" sandbox=%s", n.SandboxID)
 			}
 			if n.Error != "" {
-				line += fmt.Sprintf(" error=%s", n.Error)
+				line += fmt.Sprintf(" error=%s", sanitizeForTerminal(n.Error))
 			}
 			if n.CreatedAt != "" {
 				line += fmt.Sprintf(" at=%s", n.CreatedAt)

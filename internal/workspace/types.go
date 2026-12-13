@@ -27,6 +27,9 @@ const (
 	ObjectFormatSHA1 = "sha1"
 	// ObjectFormatSHA256 is the 256-bit git object format (requires git >= 2.29).
 	ObjectFormatSHA256 = "sha256"
+
+	// DefaultMaxPatchBytes is the default byte cap for read-only unified patch output in Diff.
+	DefaultMaxPatchBytes = 512 * 1024
 )
 
 var (
@@ -235,6 +238,8 @@ type DiffReq struct {
 	// CandidateSnapshotID optionally pins an already-captured snapshot. When empty,
 	// Diff atomically captures a new snapshot and returns its ID + TreeOID in DiffReport.
 	CandidateSnapshotID string            `json:"candidate_snapshot_id,omitempty"`
+	IncludePatch        bool              `json:"include_patch,omitempty"`
+	MaxPatchBytes       int               `json:"max_patch_bytes,omitempty"`
 	Policy              PathPolicy        `json:"policy"`
 	SpecHash            string            `json:"spec_hash,omitempty"`
 	Fence               LeaseFence        `json:"fence,omitempty"`
@@ -275,6 +280,8 @@ type DiffReport struct {
 	Violations          []Violation  `json:"violations,omitempty"`
 	Blocked             bool         `json:"blocked"`
 	Error               string       `json:"error,omitempty"`
+	Patch               string       `json:"patch,omitempty"`
+	PatchTruncated      bool         `json:"patch_truncated,omitempty"`
 }
 
 // ExportFormat selects how ExportGit emits verified workspace changes.
@@ -297,6 +304,8 @@ type ExportGitReq struct {
 	WorkspaceID         string            `json:"workspace_id"`
 	BaseSnapshotID      string            `json:"base_snapshot_id,omitempty"`
 	CandidateSnapshotID string            `json:"candidate_snapshot_id,omitempty"`
+	IncludePatch        bool              `json:"include_patch,omitempty"`
+	MaxPatchBytes       int               `json:"max_patch_bytes,omitempty"`
 	Policy              PathPolicy        `json:"policy"`
 	SpecHash            string            `json:"spec_hash,omitempty"`
 	TargetRef           string            `json:"target_ref,omitempty"`

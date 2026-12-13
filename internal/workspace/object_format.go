@@ -74,6 +74,11 @@ func objectFormatOIDHexLen(objectFormat string) (int, error) {
 	}
 }
 
+// IsValidHexOID reports whether oid is a well-formed lowercase hex git OID for objectFormat.
+func IsValidHexOID(oid, objectFormat string) bool {
+	return isValidHexOID(oid, objectFormat)
+}
+
 // isValidHexOID reports whether oid is a well-formed lowercase hex git OID for objectFormat.
 func isValidHexOID(oid, objectFormat string) bool {
 	wantLen, err := objectFormatOIDHexLen(objectFormat)
@@ -247,6 +252,11 @@ func ValidateHostGitForPersistedWorkspaces(ctx context.Context, dirs ...string) 
 // Wraps as permanent sentinels (ErrRepoNotFound, ErrGitVersionUnsupported, ErrUnsafeRestore)
 // ONLY when the filesystem or git actually answers with a definite negative; transient
 // exec/spawn/IO failures remain untyped.
+// DetectRepoObjectFormat detects a local git repository's object format ("sha1" or "sha256").
+func DetectRepoObjectFormat(ctx context.Context, repoPath string) (string, error) {
+	return detectRepoObjectFormat(ctx, repoPath, false)
+}
+
 func detectRepoObjectFormat(ctx context.Context, repoPath string, disableNoReplace bool) (string, error) {
 	info, err := os.Stat(repoPath)
 	if err != nil {

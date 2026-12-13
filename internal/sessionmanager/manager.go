@@ -122,6 +122,17 @@ type RemoteEnvironmentError struct {
 	UpdatedAt  string `json:"updated_at,omitempty"`
 }
 
+type HeldAgentStatus struct {
+	AgentID     string `json:"agent_id"`
+	AgentName   string `json:"agent_name,omitempty"`
+	State       string `json:"state"`
+	WrapperPID  int    `json:"wrapper_pid,omitempty"`
+	ChildPID    int    `json:"child_pid,omitempty"`
+	HeldAt      string `json:"held_at"`
+	HeartbeatAt string `json:"heartbeat_at"`
+	TTLSeconds  int    `json:"ttl_seconds"`
+}
+
 type ManagerStatus struct {
 	ListenAddr              string                   `json:"listen_addr,omitempty"`
 	WebURLs                 []string                 `json:"web_urls,omitempty"`
@@ -135,6 +146,7 @@ type ManagerStatus struct {
 	TodaySpendUSD           float64                  `json:"today_spend_usd"`
 	DailyBudgetUSD          float64                  `json:"daily_budget_usd"`
 	ActiveSessions          int                      `json:"active_sessions"`
+	HeldAgents              []HeldAgentStatus        `json:"held_agents,omitempty"`
 	SandboxDrivers          []SandboxDriverStatus    `json:"sandbox_drivers,omitempty"`
 	ReapPendingEnvironments []ReapPendingEnvironment `json:"reap_pending_environments,omitempty"`
 	RemoteEnvironmentErrors []RemoteEnvironmentError `json:"remote_environment_errors,omitempty"`
@@ -2775,6 +2787,129 @@ func (m *Manager) GetAgentTree(rootID string, depth int) (*store.AgentTreeNode, 
 
 func (m *Manager) ListTasks(f store.TaskFilter) ([]store.Task, error) {
 	return m.daemon.ListTasks(f)
+}
+
+func isHexString(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+// isValidNativeSessionID validates NativeSessionID strictly before constructing any filesystem path:
+// accepts RFC 4122 UUIDs, `nat_<16..32 hex>`, or `ses_<UUID>`. Rejects any path separator or `..`.
+func isValidNativeSessionID(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.ContainsAny(s, "/\\\x00") || strings.Contains(s, "..") {
+		return false
+	}
+	if _, err := uuid.Parse(s); err == nil && len(s) == 36 {
+		return true
+	}
+	if strings.HasPrefix(s, "nat_") {
+		hexPart := s[4:]
+		return len(hexPart) >= 16 && len(hexPart) <= 32 && isHexString(hexPart)
+	}
+	if strings.HasPrefix(s, "ses_") {
+		rest := s[4:]
+		_, err := uuid.Parse(rest)
+		return err == nil && len(rest) == 36
+	}
+	return false
+}
+
+// isSafeSessionDirID validates an internal session/agent directory name (no path separators, dots, or traversal).
+func isSafeSessionDirID(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" || len(s) > 128 || strings.Contains(s, "..") {
+		return false
+	}
+	for _, r := range s {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+// ReadAgentSessionTranscript reads recent root messages and trajectory events for agentID
+// from its existing session.db strictly read-only (never creates directories, files, or runs DDL).
+func (m *Manager) ReadAgentSessionTranscript(agentID string, tail int) ([]store.Message, []store.TrajectoryEvent, error) {
+	if tail <= 0 {
+		tail = 50
+	}
+	agt, err := m.daemon.GetAgent(agentID)
+	if err != nil {
+		return nil, nil, err
+	}
+	var candidates []string
+	seen := make(map[string]bool)
+	addNativeCand := func(raw string) {
+		s := strings.TrimSpace(raw)
+		if !isValidNativeSessionID(s) || seen[s] {
+			return
+		}
+		seen[s] = true
+		candidates = append(candidates, s)
+	}
+	addInternalCand := func(raw string) {
+		s := strings.TrimSpace(raw)
+		if !isSafeSessionDirID(s) || seen[s] {
+			return
+		}
+		seen[s] = true
+		candidates = append(candidates, s)
+	}
+	if activeSess, ok, _ := m.daemon.GetActiveAgentSession(agt.ID); ok {
+		addNativeCand(activeSess.NativeSessionID)
+		addInternalCand(activeSess.ID)
+	}
+	if sessions, serr := m.daemon.ListAgentSessions(agt.ID, 5); serr == nil {
+		for _, s := range sessions {
+			addNativeCand(s.NativeSessionID)
+			addInternalCand(s.ID)
+		}
+	}
+	addInternalCand(agt.ActiveSessionID)
+	addInternalCand(agt.ID)
+
+	sessionsRoot := filepath.Clean(m.cfg.SessionsDir())
+	for _, sid := range candidates {
+		m.mu.Lock()
+		act, hasAct := m.actors[sid]
+		m.mu.Unlock()
+		if hasAct && act.pinTrajectoryAccess(false) {
+			msgs, _ := act.store.ListRecentMessages("root", tail)
+			evs, _ := act.store.ListRecentTrajectoryEvents("", tail)
+			act.trajWG.Done()
+			return msgs, evs, nil
+		}
+		dbPath := filepath.Clean(m.cfg.SessionDBPath(sid))
+		rel, rerr := filepath.Rel(sessionsRoot, dbPath)
+		if rerr != nil || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+			continue
+		}
+		st, oerr := store.OpenSessionStoreReadOnly(dbPath)
+		if oerr != nil {
+			continue
+		}
+		msgs, _ := st.ListRecentMessages("root", tail)
+		evs, _ := st.ListRecentTrajectoryEvents("", tail)
+		_ = st.Close()
+		return msgs, evs, nil
+	}
+	return nil, nil, nil
+}
+
+func (m *Manager) ResolveAgentTarget(ref string, opts store.ResolveAgentTargetOpts) (store.Agent, error) {
+	_, _ = m.SweepStaleExternalProcesses(m.now())
+	return m.daemon.ResolveAgentTarget(ref, opts)
 }
 
 func (m *Manager) ResolveRef(ref string) (store.ResolvedRef, error) {

@@ -778,6 +778,7 @@ func cmdServe(args []string) error {
 	defer natAdp.Close()
 
 	ccAdp, err := claudecode.New(claudecode.Config{
+		Binary:  strings.TrimSpace(os.Getenv("TAWL_CLAUDE_BIN")),
 		Store:   dstore,
 		Sandbox: activeSandbox,
 	})
@@ -824,6 +825,7 @@ func cmdServe(args []string) error {
 		BundleStore:              bundleStore,
 		RemoteDrivers:            remoteDriverCfgs,
 		DefaultRemoteDriver:      strings.TrimSpace(cfg.Sandbox.DefaultDriver),
+		DefaultRemoteSpec:        strings.TrimSpace(cfg.Sandbox.DefaultSpec),
 		RemoteIdleTimeout:        remoteIdleTimeout,
 		DisableRemoteIdleTimeout: disableRemoteIdle,
 		MemoryRootDir:            filepath.Join(cfg.DataDir, "agent-memory"),

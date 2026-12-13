@@ -974,7 +974,7 @@ func (o *Orchestrator) resolveRemotePlacement(req SpawnRequest, resolved spec.In
 	reqIso := strings.TrimSpace(req.IsolationLevel)
 	specIso := strings.TrimSpace(resolved.Spec.Execution.MinIsolation)
 
-	needsRemote := drvName != "" || isoRank(reqIso) >= 3 || isoRank(specIso) >= 3
+	needsRemote := req.Remote || drvName != "" || isoRank(reqIso) >= 3 || isoRank(specIso) >= 3
 	if !needsRemote {
 		return nil, false, nil
 	}
@@ -1053,6 +1053,50 @@ func validateRepoRef(ctx context.Context, rawRef string) error {
 		return fmt.Errorf("repo_ref %q failed git check-ref-format: %w", ref, ErrInvalidRepoRef)
 	}
 	return nil
+}
+
+// resolvePinnedRepoRef validates rawRef (defaulting empty to "HEAD"), resolves it in workDir
+// to its exact immutable commit OID (matching the repo's sha1 or sha256 object format), and
+// returns (pinnedOID, displayRefLabel, nil). Never returns a symbolic ref like "HEAD" or "main".
+func resolvePinnedRepoRef(ctx context.Context, workDir, rawRef string) (string, string, error) {
+	if err := validateRepoRef(ctx, rawRef); err != nil {
+		return "", "", err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ref := strings.TrimSpace(rawRef)
+	if ref == "" {
+		ref = "HEAD"
+	}
+	objFmt, err := workspace.DetectRepoObjectFormat(ctx, workDir)
+	if err != nil {
+		return "", "", fmt.Errorf("detect git object format in %q: %w", workDir, err)
+	}
+	cmd := exec.CommandContext(ctx, "git", "-C", workDir, "rev-parse", "--verify", "--quiet", ref+"^{commit}")
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_NO_REPLACE_OBJECTS=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", "", fmt.Errorf("resolve repo_ref %q in %q: %v (%s): %w", ref, workDir, err, strings.TrimSpace(string(out)), ErrInvalidRepoRef)
+	}
+	oid := strings.ToLower(strings.TrimSpace(string(out)))
+	if !workspace.IsValidHexOID(oid, objFmt) {
+		return "", "", fmt.Errorf("resolved repo_ref %q -> %q is not a valid %s commit OID: %w", ref, oid, objFmt, ErrInvalidRepoRef)
+	}
+	return oid, ref, nil
+}
+
+func isGitCheckoutDirty(ctx context.Context, workDir string) (bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cmd := exec.CommandContext(ctx, "git", "-C", workDir, "status", "--porcelain", "--untracked-files=normal")
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	out, err := cmd.Output()
+	if err != nil {
+		return false, err
+	}
+	return strings.TrimSpace(string(out)) != "", nil
 }
 
 func (o *Orchestrator) remoteMemoryDir(agentID string) string {
@@ -1988,9 +2032,21 @@ func (o *Orchestrator) cleanupRetiredRemoteWorkspaces(ctx context.Context, agent
 	}
 }
 
+// DiffWorkspaceOptions configures read-only DiffAgentWorkspaceWithOptions requests.
+type DiffWorkspaceOptions struct {
+	IncludePatch  bool
+	MaxPatchBytes int
+}
+
 // DiffAgentWorkspace returns a read-only Layer 4 pre-promote DiffReport for a remote-placed
 // agent comparing its latest verified Zone 1 snapshot against its immutable baseline snapshot.
 func (o *Orchestrator) DiffAgentWorkspace(ctx context.Context, agentID string) (workspace.DiffReport, error) {
+	return o.DiffAgentWorkspaceWithOptions(ctx, agentID, DiffWorkspaceOptions{})
+}
+
+// DiffAgentWorkspaceWithOptions returns a strictly read-only Layer 4 DiffReport from verified
+// Zone 1 snapshots (NEVER creating a new snapshot), optionally including a size-capped unified patch.
+func (o *Orchestrator) DiffAgentWorkspaceWithOptions(ctx context.Context, agentID string, opts DiffWorkspaceOptions) (workspace.DiffReport, error) {
 	if o.cfg.BundleStore == nil {
 		return workspace.DiffReport{}, fmt.Errorf("remote workspace store is not configured")
 	}
@@ -2008,6 +2064,8 @@ func (o *Orchestrator) DiffAgentWorkspace(ctx context.Context, agentID string) (
 	return o.cfg.BundleStore.Diff(ctx, workspace.DiffReq{
 		WorkspaceID:         detail.Environment.WorkspaceID,
 		CandidateSnapshotID: detail.Environment.LastSnapshotID,
+		IncludePatch:        opts.IncludePatch,
+		MaxPatchBytes:       opts.MaxPatchBytes,
 		Policy:              pathPol,
 		SpecHash:            strings.TrimSpace(detail.Agent.SpecPin),
 		EventSink:           o.cfg.EventSink,

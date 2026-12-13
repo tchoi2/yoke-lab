@@ -1095,6 +1095,25 @@ func (s *GitWorktreeStore) diffInternal(ctx context.Context, req DiffReq, emitEv
 	rep.Violations = violations
 	rep.Blocked = len(violations) > 0
 
+	if req.IncludePatch {
+		limit := req.MaxPatchBytes
+		if limit <= 0 {
+			limit = DefaultMaxPatchBytes
+		}
+		patchBytes, truncated, perr := s.runGitBoundedOutput(ctx, "", []string{"GIT_DIR=" + diffGitDir}, limit,
+			"diff-tree", "-r", "-M", "-p", "--no-textconv", "--no-ext-diff", baseSnap.meta.TreeOID, candSnap.meta.TreeOID)
+		if perr != nil {
+			return failClosed(fmt.Errorf("git diff-tree patch: %w", perr))
+		}
+		if truncated {
+			patchBytes = trimIncompleteUTF8Suffix(patchBytes)
+			rep.Patch = string(patchBytes) + fmt.Sprintf("\n... [patch truncated at %d bytes]\n", limit)
+			rep.PatchTruncated = true
+		} else {
+			rep.Patch = string(patchBytes)
+		}
+	}
+
 	if rep.Blocked && emitEvent {
 		s.emitPromoteRejected(req.EventSink, rep, req.EventMeta)
 	}
@@ -1776,6 +1795,142 @@ func (s *GitWorktreeStore) emitPromoteRejected(reqSink adapter.EventSink, rep Di
 
 func runGit(ctx context.Context, dir string, extraEnv []string, stdin []byte, args ...string) ([]byte, error) {
 	return runGitWithOpts(ctx, dir, extraEnv, stdin, false, args...)
+}
+
+func trimIncompleteUTF8Suffix(b []byte) []byte {
+	// Trim at most 3 trailing continuation/lead bytes if a multi-byte rune was cut mid-sequence.
+	for trim := 0; trim < 4 && len(b) > 0; trim++ {
+		if b[len(b)-1] < 0x80 {
+			return b
+		}
+		// Check if trailing 1..4 bytes form a valid UTF-8 sequence.
+		start := len(b) - 4
+		if start < 0 {
+			start = 0
+		}
+		tail := b[start:]
+		valid := true
+		for i := 0; i < len(tail); {
+			c := tail[i]
+			var size int
+			switch {
+			case c < 0x80:
+				size = 1
+			case c&0xE0 == 0xC0:
+				size = 2
+			case c&0xF0 == 0xE0:
+				size = 3
+			case c&0xF8 == 0xF0:
+				size = 4
+			default:
+				i++
+				continue
+			}
+			if i+size > len(tail) {
+				valid = false
+				break
+			}
+			i += size
+		}
+		if valid {
+			return b
+		}
+		b = b[:len(b)-1]
+	}
+	return b
+}
+
+func (s *GitWorktreeStore) runGitBoundedOutput(ctx context.Context, dir string, extraEnv []string, maxBytes int, args ...string) ([]byte, bool, error) {
+	return runGitBoundedWithOpts(ctx, dir, extraEnv, s.mut.DisableNoReplaceObjects, maxBytes, args...)
+}
+
+func runGitBoundedWithOpts(ctx context.Context, dir string, extraEnv []string, disableNoReplace bool, maxBytes int, args ...string) ([]byte, bool, error) {
+	baseArgs := []string{
+		"-c", "core.fsmonitor=false",
+		"-c", "core.hooksPath=/dev/null",
+		"-c", "core.fileMode=true",
+		"-c", "core.symlinks=true",
+		"-c", "core.autocrlf=false",
+		"-c", "core.quotePath=false",
+		"-c", "core.pager=cat",
+		"-c", "core.sshCommand=false",
+		"-c", "core.alternateRefsCommand=false",
+		"-c", "core.gitProxy=false",
+		"-c", "credential.helper=",
+		"-c", "submodule.recurse=false",
+		"-c", "diff.external=",
+		"-c", "protocol.ext.allow=never",
+		"-c", "advice.graftFileDeprecated=false",
+	}
+	fullArgs := append(baseArgs, args...)
+	cmdCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	cmd := exec.CommandContext(cmdCtx, "git", fullArgs...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+
+	env := []string{
+		"PATH=" + os.Getenv("PATH"),
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_GRAFT_FILE=/dev/null",
+		"GIT_TERMINAL_PROMPT=0",
+		"LANG=C",
+		"LC_ALL=C",
+	}
+	if !disableNoReplace {
+		env = append(env, "GIT_NO_REPLACE_OBJECTS=1")
+	}
+	if tmp := os.Getenv("TMPDIR"); tmp != "" {
+		env = append(env, "TMPDIR="+tmp)
+	}
+	env = append(env, extraEnv...)
+	cmd.Env = env
+
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, false, fmt.Errorf("git %s stdout pipe: %w", strings.Join(args, " "), err)
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		return nil, false, fmt.Errorf("git %s start: %w", strings.Join(args, " "), err)
+	}
+
+	if maxBytes < 0 {
+		maxBytes = 0
+	}
+	var buf []byte
+	truncated := false
+	readLimit := int64(maxBytes) + 1
+	raw, readErr := io.ReadAll(io.LimitReader(stdoutPipe, readLimit))
+	if int64(len(raw)) > int64(maxBytes) {
+		truncated = true
+		buf = raw[:maxBytes]
+		// Kill git immediately once the output cap is reached instead of draining stdout.
+		_ = stdoutPipe.Close()
+		cancel()
+	} else {
+		buf = raw
+	}
+
+	waitErr := cmd.Wait()
+	if truncated && ctx.Err() == nil {
+		return buf, true, nil
+	}
+	if readErr != nil {
+		return buf, truncated, fmt.Errorf("git %s read stdout: %w", strings.Join(args, " "), readErr)
+	}
+	if waitErr != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg != "" {
+			return buf, truncated, fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), waitErr, msg)
+		}
+		return buf, truncated, fmt.Errorf("git %s: %w", strings.Join(args, " "), waitErr)
+	}
+	return buf, truncated, nil
 }
 
 func runGitWithOpts(ctx context.Context, dir string, extraEnv []string, stdin []byte, disableNoReplace bool, args ...string) ([]byte, error) {

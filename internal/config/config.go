@@ -549,6 +549,7 @@ const DefaultSandboxIdleTimeout = 15 * time.Minute
 // speaking tawl.sandbox.driver/v1.
 type SandboxConfig struct {
 	DefaultDriver string                `toml:"default_driver"`
+	DefaultSpec   string                `toml:"default_spec"`
 	IdleTimeout   string                `toml:"idle_timeout"`
 	Drivers       []SandboxDriverConfig `toml:"drivers"`
 }
@@ -620,6 +621,9 @@ func (c Config) ValidateSandboxConfig() error {
 func (s SandboxConfig) Validate() error {
 	if _, err := s.IdleTimeoutDuration(); err != nil {
 		return err
+	}
+	if strings.ContainsRune(s.DefaultSpec, 0) {
+		return fmt.Errorf("sandbox.default_spec must not contain NUL bytes")
 	}
 
 	seen := make(map[string]bool, len(s.Drivers))

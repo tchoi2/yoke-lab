@@ -665,6 +665,12 @@ func (d *DaemonStore) GetAgentDetail(id string) (AgentDetail, error) {
 		detail.Process = &proc
 	}
 
+	if hold, herr := d.GetAgentHold(id); herr == nil {
+		detail.Hold = &hold
+	} else if !errors.Is(herr, ErrNotFound) {
+		return AgentDetail{}, fmt.Errorf("query hold for agent %q: %w", id, herr)
+	}
+
 	tagRows, err := d.db.Query(`
 		SELECT t.name, t.context_md, t.created_at, t.updated_at
 		FROM tags t JOIN agent_tags at ON at.tag_name = t.name
@@ -1030,29 +1036,243 @@ func (d *DaemonStore) RemoveExternalLink(agentID, linkID string) error {
 	return nil
 }
 
-func (d *DaemonStore) resolveAgentKey(key string) (ResolvedRef, error) {
-	if a, err := d.GetAgent(key); err == nil {
-		return ResolvedRef{Ref: "agent:" + key, Kind: "agent", ID: a.ID, Canonical: "agent:" + a.ID, Agent: &a}, nil
+func escapeSQLLike(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(s)
+}
+
+func formatAmbiguousAgentCandidates(matches []Agent) string {
+	parts := make([]string, 0, len(matches))
+	for _, a := range matches {
+		name := strings.TrimSpace(a.Name)
+		if name != "" && name != a.ID {
+			parts = append(parts, fmt.Sprintf("%s (%s)", a.ID, name))
+		} else {
+			parts = append(parts, a.ID)
+		}
 	}
-	rows, err := d.db.Query(`SELECT `+agentSelectCols+` FROM agents WHERE name = ?`, key)
+	return strings.Join(parts, ", ")
+}
+
+func pickUniqueAgentMatch(ref, matchKind string, matches []Agent) (Agent, error) {
+	if len(matches) == 0 {
+		return Agent{}, fmt.Errorf("agent %q: %w", ref, ErrNotFound)
+	}
+	if len(matches) == 1 {
+		return matches[0], nil
+	}
+	nonRetired := make([]Agent, 0, len(matches))
+	for _, a := range matches {
+		if a.State != AgentStateRetired {
+			nonRetired = append(nonRetired, a)
+		}
+	}
+	if len(nonRetired) == 1 {
+		return nonRetired[0], nil
+	}
+	if len(nonRetired) > 1 {
+		return Agent{}, fmt.Errorf("agent %s %q is ambiguous (%d matches: %s): %w",
+			matchKind, ref, len(nonRetired), formatAmbiguousAgentCandidates(nonRetired), ErrAmbiguousRef)
+	}
+	return Agent{}, fmt.Errorf("agent %s %q is ambiguous (%d retired matches: %s): %w",
+		matchKind, ref, len(matches), formatAmbiguousAgentCandidates(matches), ErrAmbiguousRef)
+}
+
+func scanAgentRows(rows *sql.Rows) ([]Agent, error) {
+	var out []Agent
+	for rows.Next() {
+		a, err := scanAgent(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// ValidateAgentName rejects human/LLM-supplied agent names shaped like reserved internal IDs
+// (`agt_`, `ses_`, `tsk_`, `hld_`, case-insensitive) so a name cannot hijack prefix/exact resolution.
+// Empty names (which default to the agent's own ID) and names identical to selfID are allowed.
+func ValidateAgentName(name, selfID string) error {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" || (strings.TrimSpace(selfID) != "" && trimmed == strings.TrimSpace(selfID)) {
+		return nil
+	}
+	low := strings.ToLower(trimmed)
+	for _, prefix := range []string{"agt_", "ses_", "tsk_", "hld_"} {
+		if strings.HasPrefix(low, prefix) {
+			return fmt.Errorf("%w: agent name %q must not start with reserved ID prefix %q", ErrInvalidAgentName, trimmed, prefix)
+		}
+	}
+	return nil
+}
+
+// ResolveAgentTarget resolves a user-supplied target string to one canonical Agent in priority order:
+//  1. Exact agent ID
+//  2. Exact agent name (preferring non-retired if retired duplicates exist)
+//  3. Unique agent ID prefix (preferring non-retired; forbidden when opts.RequireExact is true)
+//  4. Owning session ID (`ses_...` via active_session_id, agent_sessions, or sessions_index;
+//     forbidden when opts.RequireExact is true)
+//
+// Ambiguous names or prefixes return ErrAmbiguousRef listing all candidates as "id (name)".
+// When opts.RequireExact is true, any prefix or session-ID match fails closed with ErrExactTargetRequired.
+func (d *DaemonStore) ResolveAgentTarget(ref string, opts ResolveAgentTargetOpts) (Agent, error) {
+	key := strings.TrimSpace(ref)
+	if key == "" {
+		return Agent{}, fmt.Errorf("agent %q: %w", ref, ErrNotFound)
+	}
+
+	// 1. Exact ID.
+	if a, err := d.GetAgent(key); err == nil {
+		return a, nil
+	} else if !errors.Is(err, ErrNotFound) {
+		return Agent{}, err
+	}
+
+	// 2. Exact name.
+	nameRows, err := d.db.Query(`SELECT `+agentSelectCols+` FROM agents WHERE name = ? ORDER BY created_at ASC, id ASC`, key)
+	if err != nil {
+		return Agent{}, err
+	}
+	nameMatches, err := scanAgentRows(nameRows)
+	_ = nameRows.Close()
+	if err != nil {
+		return Agent{}, err
+	}
+	if len(nameMatches) > 0 {
+		winner, err := pickUniqueAgentMatch(key, "name", nameMatches)
+		if err != nil {
+			return Agent{}, err
+		}
+		if opts.RequireExact {
+			// Guard against name/ID-prefix or name/session-ID hijacking on destructive/exclusive ops:
+			// if key also matches a DIFFERENT agent by ID prefix or owning session ID, fail closed with ErrAmbiguousRef.
+			conflicts, cerr := d.findConflictingPrefixOrSessionMatches(key, winner.ID)
+			if cerr != nil {
+				return Agent{}, cerr
+			}
+			if len(conflicts) > 0 {
+				all := append([]Agent{winner}, conflicts...)
+				return Agent{}, fmt.Errorf("ambiguous target %q matches agent name %s and other agent(s) by ID prefix/session (%s): %w",
+					key, winner.ID, formatAmbiguousAgentCandidates(all), ErrAmbiguousRef)
+			}
+		}
+		return winner, nil
+	}
+
+	// 3. Unique ID prefix.
+	prefixRows, err := d.db.Query(
+		`SELECT `+agentSelectCols+` FROM agents WHERE id LIKE ? ESCAPE '\' ORDER BY created_at ASC, id ASC`,
+		escapeSQLLike(key)+"%",
+	)
+	if err != nil {
+		return Agent{}, err
+	}
+	prefixMatches, err := scanAgentRows(prefixRows)
+	_ = prefixRows.Close()
+	if err != nil {
+		return Agent{}, err
+	}
+	if len(prefixMatches) > 0 {
+		if opts.RequireExact {
+			return Agent{}, fmt.Errorf("target %q matches by ID prefix (%s); this operation requires an exact agent ID or exact agent name: %w",
+				key, formatAmbiguousAgentCandidates(prefixMatches), ErrExactTargetRequired)
+		}
+		return pickUniqueAgentMatch(key, "ID prefix", prefixMatches)
+	}
+
+	// 4. Owning session ID (e.g. ses_...).
+	sesRows, err := d.db.Query(`
+		SELECT DISTINCT a.id, a.name, a.kind, a.spec_ref, a.spec_pin, a.charter, a.founding_task_id, a.active_session_id,
+		       a.harness, a.origin, a.state, a.blocked, a.blocked_kind, a.blocked_payload_json, a.blocked_at, a.idle_warm_until,
+		       a.depth, a.budget_usd, a.allocated_child_budget_usd, a.total_cost_usd,
+		       a.pending_rollover_mode, a.pending_rollover_harness, a.pending_rollover_reason,
+		       a.created_at, a.updated_at, a.retired_at
+		FROM agents a
+		WHERE a.active_session_id = ?
+		   OR a.id IN (SELECT agent_id FROM agent_sessions WHERE id = ?)
+		   OR a.id IN (SELECT agent_id FROM sessions_index WHERE id = ? AND agent_id <> '')
+		ORDER BY a.created_at ASC, a.id ASC`,
+		key, key, key,
+	)
+	if err != nil {
+		return Agent{}, err
+	}
+	sesMatches, err := scanAgentRows(sesRows)
+	_ = sesRows.Close()
+	if err != nil {
+		return Agent{}, err
+	}
+	if len(sesMatches) > 0 {
+		if opts.RequireExact {
+			return Agent{}, fmt.Errorf("target %q matches by session ID (%s); this operation requires an exact agent ID or exact agent name: %w",
+				key, formatAmbiguousAgentCandidates(sesMatches), ErrExactTargetRequired)
+		}
+		return pickUniqueAgentMatch(key, "session", sesMatches)
+	}
+
+	return Agent{}, fmt.Errorf("agent %q: %w", key, ErrNotFound)
+}
+
+func (d *DaemonStore) findConflictingPrefixOrSessionMatches(key, excludeID string) ([]Agent, error) {
+	seen := map[string]bool{excludeID: true}
+	var out []Agent
+
+	pRows, err := d.db.Query(
+		`SELECT `+agentSelectCols+` FROM agents WHERE id LIKE ? ESCAPE '\' AND id <> ? ORDER BY created_at ASC, id ASC`,
+		escapeSQLLike(key)+"%", excludeID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	pMatches, err := scanAgentRows(pRows)
+	_ = pRows.Close()
+	if err != nil {
+		return nil, err
+	}
+	for _, a := range pMatches {
+		if !seen[a.ID] {
+			seen[a.ID] = true
+			out = append(out, a)
+		}
+	}
+
+	sRows, err := d.db.Query(`
+		SELECT DISTINCT a.id, a.name, a.kind, a.spec_ref, a.spec_pin, a.charter, a.founding_task_id, a.active_session_id,
+		       a.harness, a.origin, a.state, a.blocked, a.blocked_kind, a.blocked_payload_json, a.blocked_at, a.idle_warm_until,
+		       a.depth, a.budget_usd, a.allocated_child_budget_usd, a.total_cost_usd,
+		       a.pending_rollover_mode, a.pending_rollover_harness, a.pending_rollover_reason,
+		       a.created_at, a.updated_at, a.retired_at
+		FROM agents a
+		WHERE a.id <> ?
+		  AND (a.active_session_id = ?
+		    OR a.id IN (SELECT agent_id FROM agent_sessions WHERE id = ?)
+		    OR a.id IN (SELECT agent_id FROM sessions_index WHERE id = ? AND agent_id <> ''))
+		ORDER BY a.created_at ASC, a.id ASC`,
+		excludeID, key, key, key,
+	)
+	if err != nil {
+		return nil, err
+	}
+	sMatches, err := scanAgentRows(sRows)
+	_ = sRows.Close()
+	if err != nil {
+		return nil, err
+	}
+	for _, a := range sMatches {
+		if !seen[a.ID] {
+			seen[a.ID] = true
+			out = append(out, a)
+		}
+	}
+	return out, nil
+}
+
+func (d *DaemonStore) resolveAgentKey(key string) (ResolvedRef, error) {
+	a, err := d.ResolveAgentTarget(key, ResolveAgentTargetOpts{})
 	if err != nil {
 		return ResolvedRef{}, err
 	}
-	defer rows.Close()
-	var matches []Agent
-	for rows.Next() {
-		a, serr := scanAgent(rows)
-		if serr == nil {
-			matches = append(matches, a)
-		}
-	}
-	if len(matches) == 0 {
-		return ResolvedRef{}, fmt.Errorf("agent %q: %w", key, ErrNotFound)
-	}
-	if len(matches) > 1 {
-		return ResolvedRef{}, fmt.Errorf("agent name %q matches %d agents: %w", key, len(matches), ErrAmbiguousRef)
-	}
-	a := matches[0]
 	return ResolvedRef{Ref: "agent:" + key, Kind: "agent", ID: a.ID, Canonical: "agent:" + a.ID, Agent: &a}, nil
 }
 
@@ -1305,9 +1525,8 @@ func (d *DaemonStore) ResolveRef(ref string) (ResolvedRef, error) {
 	}
 
 	var found []ResolvedRef
-	if res, err := d.resolveAgentKey(ref); err == nil {
-		res.Ref = ref
-		found = append(found, res)
+	if agt, err := d.ResolveAgentTarget(ref, ResolveAgentTargetOpts{RequireExact: true}); err == nil {
+		found = append(found, ResolvedRef{Ref: ref, Kind: "agent", ID: agt.ID, Canonical: "agent:" + agt.ID, Agent: &agt})
 	} else if errors.Is(err, ErrAmbiguousRef) {
 		return ResolvedRef{}, err
 	}
@@ -1330,6 +1549,11 @@ func (d *DaemonStore) ResolveRef(ref string) (ResolvedRef, error) {
 	}
 
 	if len(found) == 0 {
+		if agt, err := d.ResolveAgentTarget(ref, ResolveAgentTargetOpts{}); err == nil {
+			return ResolvedRef{Ref: ref, Kind: "agent", ID: agt.ID, Canonical: "agent:" + agt.ID, Agent: &agt}, nil
+		} else if errors.Is(err, ErrAmbiguousRef) {
+			return ResolvedRef{}, err
+		}
 		return ResolvedRef{}, fmt.Errorf("ref %q: %w", ref, ErrNotFound)
 	}
 	if len(found) > 1 {
