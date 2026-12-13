@@ -173,7 +173,7 @@ func TestIsAgentProcessAncestryAndPeerCredLinux(t *testing.T) {
 
 	cmd := exec.Command(
 		shBin, "-c",
-		`"$1" -i "$2" -c 'printf "%s\n" "$$" >&3; exec 3>&-; exec "$1" -i "$2" 300' _ "$1" "$3" & exec 3>&-; wait`,
+		`"$1" -i "$2" -c 'printf "%s\n" "$$" >&3; exec 3>&-; "$1" 300' _ "$3" & exec 3>&-; wait`,
 		"_", envBin, shBin, sleepBin,
 	)
 	cmd.ExtraFiles = []*os.File{readyW}
@@ -225,15 +225,35 @@ func TestIsAgentProcessAncestryAndPeerCredLinux(t *testing.T) {
 	tok := GenerateToken()
 	RegisterToken(tok, "agt-env-only")
 	defer UnregisterToken(tok)
-	envCmd := exec.Command(sleepBin, "300")
+	envReadyR, envReadyW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("create env child ready pipe: %v", err)
+	}
+	defer envReadyR.Close()
+	envCmd := exec.Command(
+		shBin, "-c",
+		`printf ready >&3; exec 3>&-; "$1" 300`,
+		"_", sleepBin,
+	)
+	envCmd.ExtraFiles = []*os.File{envReadyW}
+	envCmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	envCmd.Env = []string{"PATH=/usr/bin:/bin", EnvAgentProcess + "=1", EnvAgentToken + "=" + tok}
 	if err := envCmd.Start(); err != nil {
+		_ = envReadyW.Close()
 		t.Fatal(err)
 	}
+	_ = envReadyW.Close()
 	defer func() {
-		_ = envCmd.Process.Kill()
+		_ = syscall.Kill(-envCmd.Process.Pid, syscall.SIGKILL)
 		_ = envCmd.Wait()
 	}()
+	readyMsg, err := io.ReadAll(envReadyR)
+	if err != nil {
+		t.Fatalf("read env child ready pipe: %v", err)
+	}
+	if string(readyMsg) != "ready" {
+		t.Fatalf("unexpected env child ready payload: %q", string(readyMsg))
+	}
 	if aid, rsn, ok := IsAgentProcess(envCmd.Process.Pid, nil); !ok || aid != "agt-env-only" || rsn != "proc_environ_token" {
 		t.Fatalf("proc environ token check failed: aid=%q rsn=%q ok=%v", aid, rsn, ok)
 	}
