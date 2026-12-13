@@ -1072,12 +1072,12 @@ func TestAsyncSnapshotCoord_R3_FailedPendingWriteFailsClosedBeforeMutation(t *te
 	}
 
 	// Inject persistent store error on snapshot_pending=true writes!
-	orch.testSetPendingErrHook = func(_ string, pending bool) error {
+	orch.setTestSetPendingErrHook(func(_ string, pending bool) error {
 		if pending {
 			return errors.New("injected sqlite disk full on snapshot_pending=1")
 		}
 		return nil
-	}
+	})
 
 	// 1. ExecAgent MUST fail closed and NEVER write src/r3_must_not_exist.txt!
 	if _, err := orch.ExecAgent(ctx, ExecAgentRequest{
@@ -1094,7 +1094,7 @@ func TestAsyncSnapshotCoord_R3_FailedPendingWriteFailsClosedBeforeMutation(t *te
 	}
 
 	// Clear hook and confirm src/r3_must_not_exist.txt was NEVER created in the sandbox!
-	orch.testSetPendingErrHook = nil
+	orch.setTestSetPendingErrHook(nil)
 	if _, err := orch.ExecAgent(ctx, ExecAgentRequest{AgentID: agID, Command: "test ! -e src/r3_must_not_exist.txt"}); err != nil {
 		t.Fatalf("R3: refused ExecAgent still mutated sandbox! err=%v", err)
 	}
@@ -1646,16 +1646,16 @@ func TestAsyncSnapshotCoord_Q2_FailedPTYOpenAndR3RefusalDoNotPinSleep(t *testing
 	}
 
 	// Part 1: R3-refused ExecAgent MUST roll back mutationSeq and NOT set degradedSince!
-	orch.testSetPendingErrHook = func(_ string, pending bool) error {
+	orch.setTestSetPendingErrHook(func(_ string, pending bool) error {
 		if pending {
 			return errors.New("transient store failure")
 		}
 		return nil
-	}
+	})
 	if _, err := orch.ExecAgent(ctx, ExecAgentRequest{AgentID: agID, Command: "echo noop"}); err == nil {
 		t.Fatalf("expected R3-refused ExecAgent to fail")
 	}
-	orch.testSetPendingErrHook = nil
+	orch.setTestSetPendingErrHook(nil)
 	if orch.HasPendingRemoteSnapshot(agID) {
 		t.Fatalf("Q2 violated: R3-refused ExecAgent pinned HasPendingRemoteSnapshot=true (state=%+v)", orch.RemoteSnapshotState(agID))
 	}

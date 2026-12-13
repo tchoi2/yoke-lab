@@ -162,7 +162,15 @@ type Orchestrator struct {
 	testMutantR2PendingAfterExec       bool
 	testMutantQ1SkipReplaceWorkLost    bool
 	testMutantQ1IgnoreTerminateUncover bool
-	testSetPendingErrHook              func(envID string, pending bool) error
+	testSetPendingErrHook              atomic.Pointer[func(envID string, pending bool) error]
+}
+
+func (o *Orchestrator) setTestSetPendingErrHook(fn func(envID string, pending bool) error) {
+	if fn == nil {
+		o.testSetPendingErrHook.Store(nil)
+		return
+	}
+	o.testSetPendingErrHook.Store(&fn)
 }
 
 func defaultDur(v, def time.Duration) time.Duration {

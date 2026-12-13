@@ -193,8 +193,8 @@ func (o *Orchestrator) persistSnapshotPending(agentID string, pending bool) erro
 	}
 
 	writeOnce := func() error {
-		if o.testSetPendingErrHook != nil {
-			if herr := o.testSetPendingErrHook(env.ID, pending); herr != nil {
+		if hookPtr := o.testSetPendingErrHook.Load(); hookPtr != nil && *hookPtr != nil {
+			if herr := (*hookPtr)(env.ID, pending); herr != nil {
 				return herr
 			}
 		}
