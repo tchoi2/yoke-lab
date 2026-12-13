@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/tchoi2/tawl/internal/sandbox/remote"
 	"github.com/tchoi2/tawl/internal/store"
@@ -231,5 +233,103 @@ func TestRemoteS1_DefenseInDepthAndReapPendingBudgetPreserved(t *testing.T) {
 	agtAfter, _ := ds.GetAgent(aid)
 	if agtAfter.State != store.AgentStateRescheduling {
 		t.Fatalf("expected agent still in rescheduling (not permanently failed to sleeping), got %s", agtAfter.State)
+	}
+}
+
+type countingRemoteQueryStore struct {
+	store.Store
+	listRemoteCalls atomic.Int64
+	getEnvCalls     atomic.Int64
+}
+
+func (c *countingRemoteQueryStore) ListRemoteAgentsForReconcile() ([]store.RemoteAgentEnvironment, error) {
+	c.listRemoteCalls.Add(1)
+	return c.Store.ListRemoteAgentsForReconcile()
+}
+
+func (c *countingRemoteQueryStore) GetAgentEnvironment(agentID string) (store.Environment, error) {
+	c.getEnvCalls.Add(1)
+	return c.Store.GetAgentEnvironment(agentID)
+}
+
+// TestReconcilerIdleReapLoopDoesNotHammerStoreOnTickInterval pins the #43 tick-stall fix:
+// when zero reap_pending remote environments exist, runReapLoop does not poll SQLite on
+// TickInterval and ReconcileOnce does not execute per-candidate GetAgentEnvironment JOINs.
+func TestReconcilerIdleReapLoopDoesNotHammerStoreOnTickInterval(t *testing.T) {
+	ds, err := store.OpenDaemonStore(t.TempDir() + "/daemon.db")
+	if err != nil {
+		t.Fatalf("OpenDaemonStore: %v", err)
+	}
+	t.Cleanup(func() { _ = ds.Close() })
+
+	cs := &countingRemoteQueryStore{Store: ds}
+	drv := NewLocalPlacementDriver(cs, t.TempDir())
+	o, err := New(Config{
+		Store:                 cs,
+		Driver:                drv,
+		TickInterval:          10 * time.Millisecond,
+		RemoteReapBaseBackoff: 5 * time.Second,
+		WakeQueue: WakeQueueConfig{
+			ColdBootsPerSec:     1,
+			Burst:               1,
+			MaxActive:           1,
+			ReservedInteractive: 1, // non-interactive cap = 0 so queued workers stay throttled across ticks
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	now := time.Now().UTC()
+	for i := 0; i < 12; i++ {
+		id := fmt.Sprintf("w-%02d", i)
+		if err := ds.UpsertManagedAgent(store.Agent{
+			ID: id, Name: id, Kind: "worker", Harness: "tawl-native", State: store.AgentStateSleeping,
+		}, "", "", now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ds.EnqueueInboxAndScheduleWake(store.EnqueueInboxReq{
+			AgentID: id, Mode: "follow_up", Urgency: "immediate", Body: "work",
+		}, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	o.Start(context.Background())
+	defer o.Stop()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if o.ReconcileTicks() >= 10 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if o.ReconcileTicks() < 10 {
+		t.Fatalf("expected >= 10 reconcile ticks, got %d", o.ReconcileTicks())
+	}
+
+	// Startup OnAcquire runs ListRemoteAgentsForReconcile once and clears reapPendingDirty.
+	// Across >=10 ReconcileOnce ticks with 12 queued workers each, we must NOT hammer SQLite
+	// with ListRemoteAgentsForReconcile on TickInterval or per-candidate GetAgentEnvironment JOINs.
+	if got := cs.listRemoteCalls.Load(); got > 2 {
+		t.Fatalf("expected <= 2 ListRemoteAgentsForReconcile calls when idle, got %d (ticks=%d)", got, o.ReconcileTicks())
+	}
+	if got := cs.getEnvCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 GetAgentEnvironment calls in ReconcileOnce for throttled local workers, got %d", got)
+	}
+
+	// Verify notifyReap() still wakes runReapLoop immediately when a reap_pending event arrives.
+	before := cs.listRemoteCalls.Load()
+	o.notifyReap()
+	notifyDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(notifyDeadline) {
+		if cs.listRemoteCalls.Load() > before {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if cs.listRemoteCalls.Load() <= before {
+		t.Fatalf("expected notifyReap() to wake runReapLoop immediately")
 	}
 }

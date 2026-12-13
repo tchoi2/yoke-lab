@@ -543,15 +543,20 @@ func (o *Orchestrator) reconcileRemoteAgentsWithFence(ctx context.Context, fence
 	}
 	now := o.now()
 	reconciled := 0
+	anyPending := false
 	for _, row := range rows {
 		done, rerr := o.reconcileOneRemoteAgent(ctx, fence, row, now)
 		if rerr != nil {
+			o.reapPendingDirty.Store(true)
 			return reconciled, rerr
 		}
 		if done {
 			reconciled++
+		} else {
+			anyPending = true
 		}
 	}
+	o.reapPendingDirty.Store(anyPending)
 	return reconciled, nil
 }
 
@@ -577,6 +582,7 @@ func (o *Orchestrator) ProcessPendingRemoteReapsOnce(ctx context.Context) (int, 
 	}
 	now := o.now()
 	reconciled := 0
+	remainingPending := 0
 	for _, row := range rows {
 		if row.Environment.State != "reap_pending" {
 			continue
@@ -586,14 +592,17 @@ func (o *Orchestrator) ProcessPendingRemoteReapsOnce(ctx context.Context) (int, 
 		_, creating := o.creatingRemote[row.Agent.ID]
 		o.mu.Unlock()
 		if creating {
+			remainingPending++
 			continue
 		}
 		if hasBO && now.Before(bo.nextRetryAt) {
+			remainingPending++
 			continue
 		}
 
 		done, rerr := o.reconcileOneRemoteAgent(ctx, fence, row, now)
 		if rerr != nil {
+			o.reapPendingDirty.Store(true)
 			if o.checkLeaseLost(rerr) {
 				return reconciled, rerr
 			}
@@ -606,6 +615,7 @@ func (o *Orchestrator) ProcessPendingRemoteReapsOnce(ctx context.Context) (int, 
 			reconciled++
 			continue
 		}
+		remainingPending++
 		// Still reap_pending (or kept): record exponential backoff for next retry.
 		o.mu.Lock()
 		nextAttempts := o.reapBackoff[row.Agent.ID].attempts + 1
@@ -619,6 +629,7 @@ func (o *Orchestrator) ProcessPendingRemoteReapsOnce(ctx context.Context) (int, 
 		}
 		o.mu.Unlock()
 	}
+	o.reapPendingDirty.Store(remainingPending > 0)
 	return reconciled, nil
 }
 

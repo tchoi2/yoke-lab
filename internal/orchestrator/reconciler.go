@@ -100,10 +100,11 @@ type Orchestrator struct {
 	wakeQueue  *WakeQueue
 	dispatcher OutboxDispatcher
 
-	notifyCh       chan struct{}
-	outboxNotifyCh chan struct{}
-	reapNotifyCh   chan struct{}
-	ticks          atomic.Int64
+	notifyCh         chan struct{}
+	outboxNotifyCh   chan struct{}
+	reapNotifyCh     chan struct{}
+	ticks            atomic.Int64
+	reapPendingDirty atomic.Bool
 
 	mu                  sync.Mutex
 	inFlight            map[string]struct{}
@@ -211,6 +212,7 @@ func New(cfg Config) (*Orchestrator, error) {
 		ctx:                ctx,
 		cancel:             cancel,
 	}
+	o.reapPendingDirty.Store(true)
 
 	leaderCfg := cfg.Leader
 	if leaderCfg.Now == nil {
@@ -232,7 +234,9 @@ func New(cfg Config) (*Orchestrator, error) {
 	leaderCfg.OnReady = func() {
 		o.Notify()
 		o.notifyOutbox()
-		o.notifyReap()
+		if o.reapPendingDirty.Load() {
+			o.notifyReap()
+		}
 		if userOnReady != nil {
 			userOnReady()
 		}
@@ -275,8 +279,31 @@ func (o *Orchestrator) Start(parent context.Context) {
 	}()
 	go func() {
 		defer o.wg.Done()
-		o.runLoop(ctx, o.reapNotifyCh, func() { _, _ = o.ProcessPendingRemoteReapsOnce(ctx) })
+		o.runReapLoop(ctx)
 	}()
+}
+
+// runReapLoop processes reap_pending remote environments on its own backoff-scaled cadence
+// (never hammering SQLite on TickInterval when no reap_pending environments exist).
+func (o *Orchestrator) runReapLoop(ctx context.Context) {
+	interval := o.cfg.RemoteReapBaseBackoff
+	if interval <= 0 {
+		interval = time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-o.reapNotifyCh:
+			_, _ = o.ProcessPendingRemoteReapsOnce(ctx)
+		case <-ticker.C:
+			if o.reapPendingDirty.Load() {
+				_, _ = o.ProcessPendingRemoteReapsOnce(ctx)
+			}
+		}
+	}
 }
 
 func (o *Orchestrator) runLoop(ctx context.Context, ch <-chan struct{}, step func()) {
@@ -323,6 +350,7 @@ func (o *Orchestrator) notifyOutbox() {
 	}
 }
 func (o *Orchestrator) notifyReap() {
+	o.reapPendingDirty.Store(true)
 	select {
 	case o.reapNotifyCh <- struct{}{}:
 	default:
@@ -378,12 +406,14 @@ func (o *Orchestrator) ReconcileOnce(ctx context.Context) error {
 		}
 	}
 
+	fetchedAgents := make(map[string]store.Agent)
 	if dueAgents, derr := o.cfg.Store.ListAgentsWithDueWork(now); derr == nil {
 		for _, id := range dueAgents {
 			agt, gerr := o.cfg.Store.GetAgent(id)
 			if gerr != nil || agt.State == store.AgentStateRetired {
 				continue
 			}
+			fetchedAgents[id] = agt
 			if agt.State == store.AgentStateIdleWarm && agt.IdleWarmUntil != "" && agt.IdleWarmUntil <= nowStr {
 				sleepSet[id] = true
 			}
@@ -404,16 +434,41 @@ func (o *Orchestrator) ReconcileOnce(ctx context.Context) error {
 	}
 
 	// 2. Load wake candidates and sort by RoleTier DESC (interactive > owner > worker).
+	// Check reap_pending remote environments at most ONCE per tick (and skip SQLite completely
+	// when reapPendingDirty is false) instead of running an N-per-tick JOIN for every candidate.
+	var reapPendingAgents map[string]bool
+	if len(wakeSet) > 0 && o.reapPendingDirty.Load() {
+		if rows, rerr := o.cfg.Store.ListRemoteAgentsForReconcile(); rerr == nil {
+			for _, row := range rows {
+				if row.Environment.State == "reap_pending" {
+					if reapPendingAgents == nil {
+						reapPendingAgents = make(map[string]bool)
+					}
+					reapPendingAgents[row.Agent.ID] = true
+				}
+			}
+			if len(reapPendingAgents) == 0 {
+				o.reapPendingDirty.Store(false)
+			}
+		}
+	}
 	candidates := make([]store.Agent, 0, len(wakeSet))
 	for id := range wakeSet {
 		if o.isInFlight(id) {
 			continue
 		}
-		agt, gerr := o.cfg.Store.GetAgent(id)
-		if gerr != nil || agt.State == store.AgentStateRetired || agt.State == store.AgentStateActive {
+		if reapPendingAgents[id] {
 			continue
 		}
-		if env, isRem, eerr := o.agentRemoteEnv(id); eerr == nil && isRem && env.State == "reap_pending" {
+		agt, ok := fetchedAgents[id]
+		if !ok {
+			var gerr error
+			agt, gerr = o.cfg.Store.GetAgent(id)
+			if gerr != nil {
+				continue
+			}
+		}
+		if agt.State == store.AgentStateRetired || agt.State == store.AgentStateActive {
 			continue
 		}
 		if cnt, cerr := o.cfg.Store.CountQueuedInbox(id); cerr != nil || cnt == 0 {
