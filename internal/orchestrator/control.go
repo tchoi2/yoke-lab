@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -230,11 +231,6 @@ func (o *Orchestrator) Interrupt(ctx context.Context, agentID string, expectedTu
 // Terminate forcefully stops an awake managed agent process and transitions it back to Sleeping.
 func (o *Orchestrator) Terminate(ctx context.Context, agentID string) error {
 	aid := strings.TrimSpace(agentID)
-	if aid != "" {
-		agentMu := o.agentReconcileLock(aid)
-		agentMu.Lock()
-		defer agentMu.Unlock()
-	}
 	agt, adp, err := o.adapterForAgent(aid)
 	if err != nil && agt.ID == "" {
 		return err
@@ -242,6 +238,33 @@ func (o *Orchestrator) Terminate(ctx context.Context, agentID string) error {
 	if herr := o.checkNotHeld(agt.ID, agt.State); herr != nil {
 		return herr
 	}
+	// B1: NEVER hold agentReconcileLock while closing/cancelling shells (an opening shell may
+	// need agentReconcileLock inside ensureRemoteSandboxForTurn / markWokenRemoteAgentIdleWarm).
+	o.closeShellsForAgent(agt.ID, "agent_terminated", false)
+
+	var agentMu *sync.Mutex
+	if aid != "" {
+		agentMu = o.agentReconcileLock(aid)
+		agentMu.Lock()
+	}
+	unlockAgentMu := func() {
+		if agentMu != nil {
+			agentMu.Unlock()
+			agentMu = nil
+		}
+	}
+	defer unlockAgentMu()
+
+	// Re-check held state after acquiring lock and non-blockingly cancel any shell that started
+	// opening in the window before agentMu was acquired.
+	if latest, gerr := o.cfg.Store.GetAgent(agt.ID); gerr == nil {
+		agt = latest
+	}
+	if herr := o.checkNotHeld(agt.ID, agt.State); herr != nil {
+		return herr
+	}
+	o.cancelOpeningShellsForAgent(agt.ID, "agent_terminated")
+
 	if adp != nil && o.isLive(agt.ID) {
 		if terr := adp.Terminate(ctx, agt.ID); terr != nil && !errors.Is(terr, adapter.ErrNotAwake) {
 			if !errors.Is(terr, adapter.ErrUnsupportedCapability) {
@@ -271,6 +294,9 @@ func (o *Orchestrator) Terminate(ctx context.Context, agentID string) error {
 			o.notifyOutbox()
 		}
 	}
+	unlockAgentMu()
+	// Clean up any shell that finished committing in the narrow window before agentMu was acquired.
+	o.closeShellsForAgent(agt.ID, "agent_terminated", true)
 	return nil
 }
 
@@ -330,6 +356,7 @@ func (o *Orchestrator) prepareRetireWithTargets(ctx context.Context, agentID str
 	targetIDs := make([]string, 0, len(targets))
 	for _, t := range targets {
 		targetIDs = append(targetIDs, t.ID)
+		o.closeShellsForAgent(t.ID, "agent_retired", true)
 		o.mu.Lock()
 		h, live := o.awake[t.ID]
 		_, inflight := o.inFlight[t.ID]

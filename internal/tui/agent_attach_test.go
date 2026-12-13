@@ -24,6 +24,7 @@ func TestAgentAttachApp_VimModalKeybindingsAndUserLocks(t *testing.T) {
 		mu             sync.Mutex
 		steeredBodies  []string
 		inboxBodies    []string
+		execCommands   []string
 		interruptCount int
 	)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -52,6 +53,28 @@ func TestAgentAttachApp_VimModalKeybindingsAndUserLocks(t *testing.T) {
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/agents/agt_1/interrupt":
 			interruptCount++
 			_ = json.NewEncoder(w).Encode(map[string]string{"status": "interrupted"})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/agents/agt_1/exec":
+			var req orchestrator.ExecAgentRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			execCommands = append(execCommands, req.Command)
+			_ = json.NewEncoder(w).Encode(orchestrator.ExecAgentResult{
+				AgentID:           "agt_1",
+				ExitCode:          0,
+				Stdout:            "exec_out \x1b[31mred\x1b[0m \u202espoof\n",
+				ActiveTurnWarning: "Warning: agent turn is currently running in this sandbox",
+				SnapshotID:        "snap_exec_1",
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/agents/agt_1":
+			_ = json.NewEncoder(w).Encode(store.AgentDetail{
+				Agent: store.Agent{ID: "agt_1", Name: "worker-1", State: store.AgentStateActive, Harness: "tawl-native"},
+				Environment: &store.Environment{
+					Kind:           store.EnvKindRemoteSandbox,
+					DriverName:     "remote-drv",
+					State:          "running",
+					LastSnapshotID: "snap_exec_1",
+				},
+				Mount: &store.WorkspaceMount{IsolationLevel: "I3"},
+			})
 		default:
 			http.NotFound(w, r)
 		}
@@ -124,7 +147,7 @@ func TestAgentAttachApp_VimModalKeybindingsAndUserLocks(t *testing.T) {
 	}
 	mu.Unlock()
 
-	// 5. !<cmd> MUST NOT alias to /steer!
+	// 5. !<cmd> while busy MUST run as separate POST /exec (NOT /steer or /inbox!) and sanitize output!
 	for _, r := range "!ls -la" {
 		app.HandleKey(KeyEvent{Kind: KeyRune, Rune: r})
 	}
@@ -134,7 +157,15 @@ func TestAgentAttachApp_VimModalKeybindingsAndUserLocks(t *testing.T) {
 		mu.Unlock()
 		t.Fatalf("!<cmd> must not be sent as steer/inbox: steered=%v inbox=%v", steeredBodies, inboxBodies)
 	}
+	if len(execCommands) != 1 || execCommands[0] != "ls -la" {
+		mu.Unlock()
+		t.Fatalf("expected !<cmd> to invoke POST /exec with 'ls -la', got %v", execCommands)
+	}
 	mu.Unlock()
+	renderedAfterExec := app.Render(120, 30)
+	if strings.Contains(renderedAfterExec, "\u202e") || !strings.Contains(renderedAfterExec, `\x1b[31mred\x1b[0m`) {
+		t.Fatalf("split TUI !<cmd> output must be sanitized:\n%s", renderedAfterExec)
+	}
 
 	// 6. When sleeping/idle, Enter sends normal inbox follow_up!
 	app.ApplyStreamEvent(orchestrator.AgentStreamEvent{
@@ -325,6 +356,15 @@ func TestRunManagedAgentAttach_InlineCommandsSanitizationAndKeepAlive(t *testing
 			keepAliveRel++
 			mu.Unlock()
 			_ = json.NewEncoder(w).Encode(map[string]any{"released": true})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/agents/agt_inline_1/exec":
+			var req orchestrator.ExecAgentRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			_ = json.NewEncoder(w).Encode(orchestrator.ExecAgentResult{
+				AgentID:    "agt_inline_1",
+				ExitCode:   0,
+				Stdout:     "inline_exec_ok \x1b[32mgreen\x1b[0m \x1b]52;c;YQ==\x07 \u202erlo\n",
+				SnapshotID: "snap_inline_exec",
+			})
 		default:
 			http.NotFound(w, r)
 		}
@@ -332,7 +372,7 @@ func TestRunManagedAgentAttach_InlineCommandsSanitizationAndKeepAlive(t *testing
 	defer ts.Close()
 
 	cli := api.NewRemoteClient(ts.URL, "")
-	inBuf := bytes.NewBufferString("/status\n/diff\n/promote feat/test-out\n/interrupt\n/keepalive on\n!echo reserved\n/detach\n")
+	inBuf := bytes.NewBufferString("/status\n/diff\n/promote feat/test-out\n/interrupt\n/keepalive on\n!ls -la\n/detach\n")
 	var outBuf bytes.Buffer
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -360,7 +400,8 @@ func TestRunManagedAgentAttach_InlineCommandsSanitizationAndKeepAlive(t *testing
 		"Promoted workspace ws_1 -> refs/heads/feat/test-out",
 		"Interrupted active turn on agt_inline_1",
 		"KeepAlive ON (lease kal_test_1",
-		"!<cmd> is reserved",
+		"$ ls -la",
+		`inline_exec_ok \x1b[32mgreen\x1b[0m \x1b]52;c;YQ==\x07 \u202erlo`,
 		"Detached from my-agent (agt_inline_1); agent continues running in tawl serve",
 	} {
 		if !strings.Contains(out, want) {
@@ -478,6 +519,103 @@ func TestRunManagedAgentAttach_InlineGapResyncPrintsMarkerAndTail(t *testing.T) 
 	}
 	if strings.Contains(out, "\u202e") {
 		t.Fatalf("inline gap resync leaked raw RLO control")
+	}
+}
+
+func TestAgentAttachApp_CtrlCCancelsRunningExecWithoutInterruptingTurn(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		interruptCount int
+		execStarted    = make(chan struct{}, 1)
+		execCancelled  = make(chan struct{}, 1)
+	)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/agents/agt_1/interrupt":
+			mu.Lock()
+			interruptCount++
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "interrupted"})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/agents/agt_1/exec":
+			_, _ = io.Copy(io.Discard, r.Body)
+			select {
+			case execStarted <- struct{}{}:
+			default:
+			}
+			<-r.Context().Done()
+			select {
+			case execCancelled <- struct{}{}:
+			default:
+			}
+			w.WriteHeader(http.StatusRequestTimeout)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer func() {
+		ts.CloseClientConnections()
+		ts.Close()
+	}()
+
+	cli := api.NewRemoteClient(ts.URL, "")
+	det := store.AgentDetail{
+		Agent: store.Agent{ID: "agt_1", Name: "worker-1", State: store.AgentStateActive, Harness: "tawl-native"},
+	}
+	app := NewAgentAttachApp(cli, det, nil)
+	var wg sync.WaitGroup
+	app.onAsync = func(fn func()) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			fn()
+		}()
+	}
+
+	// Launch a long-running !<cmd> while agent turn is active.
+	for _, r := range "!sleep 60" {
+		app.HandleKey(KeyEvent{Kind: KeyRune, Rune: r})
+	}
+	app.HandleKey(KeyEvent{Kind: KeyEnter})
+
+	select {
+	case <-execStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for !<cmd> exec request to start")
+	}
+
+	// Switch to NORMAL mode and press Ctrl-C: MUST cancel !<cmd> and MUST NOT call /interrupt!
+	app.HandleKey(KeyEvent{Kind: KeyEsc})
+	if app.Mode() != ModeNormal {
+		t.Fatalf("expected NORMAL mode")
+	}
+	app.HandleKey(KeyEvent{Kind: KeyCtrlC})
+
+	select {
+	case <-execCancelled:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("Ctrl-C did not cancel running !<cmd> context")
+	}
+	wg.Wait()
+
+	mu.Lock()
+	ic := interruptCount
+	mu.Unlock()
+	if ic != 0 {
+		t.Fatalf("Ctrl-C while !<cmd> running must NOT interrupt active agent turn (interruptCount=%d)", ic)
+	}
+	rendered := app.Render(100, 24)
+	if !strings.Contains(rendered, "Exec cancelled") {
+		t.Fatalf("expected 'Exec cancelled' in rendered output:\n%s", rendered)
+	}
+
+	// Now that no !<cmd> is running, Ctrl-C in NORMAL mode MUST still interrupt the active turn!
+	app.HandleKey(KeyEvent{Kind: KeyCtrlC})
+	wg.Wait()
+	mu.Lock()
+	ic = interruptCount
+	mu.Unlock()
+	if ic != 1 {
+		t.Fatalf("Ctrl-C in NORMAL mode with no active !<cmd> should interrupt turn (interruptCount=%d)", ic)
 	}
 }
 

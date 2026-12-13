@@ -204,9 +204,9 @@ func (s *Server) hostAndAuthGuard(next http.Handler) http.Handler {
 			}
 		}
 		cleanPath := path.Clean(r.URL.Path)
-		if cleanPath == "/v1/approvals" || strings.HasPrefix(cleanPath, "/v1/approvals/") {
+		if isStrictBearerTCPPath(cleanPath) {
 			if !authedBearer {
-				http.Error(w, "Unauthorized (/v1/approvals over TCP requires Authorization: Bearer)", http.StatusUnauthorized)
+				http.Error(w, "Unauthorized (sensitive control-plane routes over TCP require Authorization: Bearer)", http.StatusUnauthorized)
 				return
 			}
 		}
@@ -243,6 +243,22 @@ func (s *Server) hostAndAuthGuard(next http.Handler) http.Handler {
 		}))
 		next.ServeHTTP(w, r)
 	})
+}
+
+func isStrictBearerTCPPath(cleanPath string) bool {
+	if cleanPath == "/v1/approvals" || strings.HasPrefix(cleanPath, "/v1/approvals/") {
+		return true
+	}
+	if strings.HasPrefix(cleanPath, "/v1/agents/") {
+		rest := strings.TrimPrefix(cleanPath, "/v1/agents/")
+		if _, suffix, ok := strings.Cut(rest, "/"); ok {
+			if suffix == "exec" || suffix == "shell" ||
+				strings.HasPrefix(suffix, "exec/") || strings.HasPrefix(suffix, "shell/") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (s *Server) isIngestTokenRequest(r *http.Request) bool {

@@ -3,6 +3,7 @@ package tui
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -268,8 +269,9 @@ const managedAttachHelpText = `Managed-agent attach commands:
   /keepalive [on|off]   Toggle TTL heartbeat keep-awake lease
   /retire               Retire agent and exit attach
   /detach | /quit       Detach safely (agent keeps running in tawl serve)
+  !<cmd>                Run a one-shot command in the remote sandbox (sanitized; never steers)
   /help                 Show this help
-Tip: typing + Enter while a turn is busy steers at the next tool boundary; !<cmd> is reserved for shell exec.`
+Tip: typing + Enter while a turn is busy steers at the next tool boundary; !<cmd> runs an independent sandbox exec.`
 
 func executeManagedAgentLine(
 	ctx context.Context,
@@ -285,14 +287,49 @@ func executeManagedAgentLine(
 		return managedCommandOutcome{}
 	}
 
-	// Explicitly reserve !<cmd> for PR 4 shell execution; NEVER alias ! to /steer.
+	aid := detail.Agent.ID
+
+	// !<cmd> runs a separate daemon POST /v1/agents/{id}/exec call (using the exact canonical
+	// agent ID) with sanitized output; it is NEVER a steer and does not interrupt active turns.
 	if strings.HasPrefix(line, "!") {
+		cmdStr := strings.TrimSpace(strings.TrimPrefix(line, "!"))
+		if cmdStr == "" {
+			return managedCommandOutcome{Output: "Usage: !<command>", IsError: true}
+		}
+		res, err := cli.ExecAgent(ctx, aid, orchestrator.ExecAgentRequest{
+			Actor:   "tui",
+			Command: cmdStr,
+		})
+		if err != nil {
+			if errors.Is(err, context.Canceled) {
+				return managedCommandOutcome{Output: "Exec cancelled: $ " + safeTerm(cmdStr), IsError: true}
+			}
+			return managedCommandOutcome{Output: "Exec error: " + safeTerm(err.Error()), IsError: true}
+		}
+		var b strings.Builder
+		if res.ActiveTurnWarning != "" {
+			fmt.Fprintf(&b, "%s\n", safeTerm(res.ActiveTurnWarning))
+		}
+		fmt.Fprintf(&b, "$ %s", safeTerm(cmdStr))
+		if res.Stdout != "" {
+			b.WriteByte('\n')
+			b.WriteString(strings.TrimRight(safeTerm(res.Stdout), "\n"))
+		}
+		if res.Stderr != "" {
+			b.WriteByte('\n')
+			b.WriteString("stderr: ")
+			b.WriteString(strings.TrimRight(safeTerm(res.Stderr), "\n"))
+		}
+		if res.ExitCode != 0 {
+			fmt.Fprintf(&b, "\n[exit %d]", res.ExitCode)
+		}
 		return managedCommandOutcome{
-			Output: "Note: !<cmd> is reserved for sandbox shell execution (not /steer). Use `/steer <msg>` or press Enter while a turn is active to steer.",
+			Output:  b.String(),
+			IsError: res.ExitCode != 0,
+			Refresh: true,
 		}
 	}
 
-	aid := detail.Agent.ID
 	switch {
 	case line == "/quit" || line == "/exit" || line == "/detach":
 		return managedCommandOutcome{Detach: true}
@@ -459,6 +496,10 @@ type AgentAttachApp struct {
 	toastIsErr     bool
 	toastExpiresAt time.Time
 
+	parentCtx   context.Context
+	execGen     uint64
+	execCancels map[uint64]context.CancelFunc
+
 	onAsync func(fn func())
 }
 
@@ -473,7 +514,36 @@ func NewAgentAttachApp(cli *api.Client, detail store.AgentDetail, ka *keepAliveC
 		busy:        detail.Agent.State == store.AgentStateActive,
 		mode:        ModeInsert,
 		showSidebar: false,
+		parentCtx:   context.Background(),
+		execCancels: make(map[uint64]context.CancelFunc),
 	}
+}
+
+// SetContext sets the parent context for asynchronous TUI operations (such as !<cmd> exec).
+func (a *AgentAttachApp) SetContext(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	a.mu.Lock()
+	a.parentCtx = ctx
+	a.mu.Unlock()
+}
+
+// cancelActiveExecsLocked cancels all in-flight !<cmd> exec contexts and returns how many were cancelled.
+func (a *AgentAttachApp) cancelActiveExecsLocked() int {
+	n := len(a.execCancels)
+	for id, cancel := range a.execCancels {
+		cancel()
+		delete(a.execCancels, id)
+	}
+	return n
+}
+
+// CancelActiveExecs cancels any in-flight !<cmd> exec requests.
+func (a *AgentAttachApp) CancelActiveExecs() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.cancelActiveExecsLocked()
 }
 
 func (a *AgentAttachApp) ShowSidebar() bool {
@@ -777,6 +847,8 @@ func (a *AgentAttachApp) handleKeyLocked(k KeyEvent, pendingAsync *func()) (quit
 				a.composerRunes = nil
 				a.composerPos = 0
 				a.setToastLocked("Cleared draft (Esc for NORMAL, Ctrl-D to detach)", false)
+			} else if a.cancelActiveExecsLocked() > 0 {
+				a.setToastLocked("Cancelled running !<cmd>", false)
 			} else {
 				a.mode = ModeNormal
 			}
@@ -795,9 +867,25 @@ func (a *AgentAttachApp) handleKeyLocked(k KeyEvent, pendingAsync *func()) (quit
 			if text == "/quit" || text == "/exit" || text == "/detach" {
 				return true
 			}
-			if strings.HasPrefix(text, "!") {
-				a.appendEntryLocked("system", "Note: !<cmd> is reserved for sandbox shell execution (not /steer). Use `/steer <msg>` or press Enter while a turn is active to steer.")
-				return false
+			isExec := strings.HasPrefix(text, "!")
+			baseCtx := a.parentCtx
+			if baseCtx == nil {
+				baseCtx = context.Background()
+			}
+			var (
+				cmdCtx    = baseCtx
+				cmdCancel context.CancelFunc
+				execID    uint64
+			)
+			if isExec {
+				a.setToastLocked("Running "+text+" (Ctrl-C to cancel)...", false)
+				cmdCtx, cmdCancel = context.WithCancel(baseCtx)
+				a.execGen++
+				execID = a.execGen
+				if a.execCancels == nil {
+					a.execCancels = make(map[uint64]context.CancelFunc)
+				}
+				a.execCancels[execID] = cmdCancel
 			}
 			det := a.detail
 			ph := a.phase
@@ -805,10 +893,18 @@ func (a *AgentAttachApp) handleKeyLocked(k KeyEvent, pendingAsync *func()) (quit
 			cli := a.cli
 			ka := a.ka
 			*pendingAsync = func() {
+				if isExec {
+					defer func() {
+						a.mu.Lock()
+						delete(a.execCancels, execID)
+						a.mu.Unlock()
+						cmdCancel()
+					}()
+				}
 				if cli == nil {
 					return
 				}
-				res := executeManagedAgentLine(context.Background(), cli, det, ph, busy, ka, text)
+				res := executeManagedAgentLine(cmdCtx, cli, det, ph, busy, ka, text)
 				a.mu.Lock()
 				if res.Output != "" {
 					kind := "system"
@@ -822,7 +918,7 @@ func (a *AgentAttachApp) handleKeyLocked(k KeyEvent, pendingAsync *func()) (quit
 				}
 				a.mu.Unlock()
 				if res.Refresh {
-					if fresh, err := cli.GetAgent(context.Background(), det.Agent.ID); err == nil {
+					if fresh, err := cli.GetAgent(baseCtx, det.Agent.ID); err == nil {
 						a.UpdateDetail(fresh)
 					}
 				}
@@ -848,6 +944,10 @@ func (a *AgentAttachApp) handleKeyLocked(k KeyEvent, pendingAsync *func()) (quit
 
 	switch k.Kind {
 	case KeyCtrlC:
+		if a.cancelActiveExecsLocked() > 0 {
+			a.setToastLocked("Cancelled running !<cmd>", false)
+			return false
+		}
 		aid := a.detail.Agent.ID
 		cli := a.cli
 		a.setToastLocked("Interrupting active turn on "+aid+"...", false)
@@ -1133,6 +1233,8 @@ func runManagedAgentSplitTUI(
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	app.SetContext(runCtx)
+	defer app.CancelActiveExecs()
 
 	redrawCh := make(chan struct{}, 1)
 	triggerRedraw := func() {
@@ -1317,7 +1419,7 @@ func runManagedAgentInline(
 			}
 		}
 	}
-	_, _ = fmt.Fprintf(out, "%sCommands: /status /diff /promote /steer /interrupt /keepalive /retire /detach /help%s\n", ansiDim, ansiReset)
+	_, _ = fmt.Fprintf(out, "%sCommands: /status /diff /promote /steer /interrupt /keepalive /retire /detach !<cmd> /help%s\n", ansiDim, ansiReset)
 
 	streamCtx, cancelStream := context.WithCancel(ctx)
 	defer cancelStream()
@@ -1484,7 +1586,28 @@ func runManagedAgentInline(
 		busySnap := busy
 		stateMu.Unlock()
 
-		res := executeManagedAgentLine(ctx, cli, detSnap, phaseSnap, busySnap, ka, line)
+		var res managedCommandOutcome
+		if strings.HasPrefix(line, "!") {
+			// Give !<cmd> its own cancellable context so SIGINT/Ctrl-C cancels only the
+			// running shell escape and never interrupts an active agent turn.
+			execCtx, execCancel := context.WithCancel(ctx)
+			sigInt := make(chan os.Signal, 1)
+			signal.Notify(sigInt, os.Interrupt)
+			doneSig := make(chan struct{})
+			go func() {
+				select {
+				case <-sigInt:
+					execCancel()
+				case <-doneSig:
+				}
+			}()
+			res = executeManagedAgentLine(execCtx, cli, detSnap, phaseSnap, busySnap, ka, line)
+			close(doneSig)
+			signal.Stop(sigInt)
+			execCancel()
+		} else {
+			res = executeManagedAgentLine(ctx, cli, detSnap, phaseSnap, busySnap, ka, line)
+		}
 		if res.Output != "" {
 			if res.IsError {
 				vp.PrintCommittedLine(ansiRed + res.Output + ansiReset)

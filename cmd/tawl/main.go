@@ -52,10 +52,32 @@ var (
 	commit  = "dev"
 )
 
+type exitError struct {
+	code   int
+	silent bool
+	err    error
+}
+
+func (e *exitError) Error() string {
+	if e.err != nil {
+		return e.err.Error()
+	}
+	return fmt.Sprintf("exit status %d", e.code)
+}
+
+func (e *exitError) Unwrap() error { return e.err }
+
 func main() {
 	bwrap.MaybeRunJailExec()
 	wsd.MaybeRunWSD()
 	if err := run(os.Args[1:]); err != nil {
+		var ee *exitError
+		if errors.As(err, &ee) {
+			if !ee.silent && ee.err != nil {
+				fmt.Fprintf(os.Stderr, "tawl: %v\n", ee.err)
+			}
+			os.Exit(ee.code)
+		}
 		fmt.Fprintf(os.Stderr, "tawl: %v\n", err)
 		os.Exit(1)
 	}
@@ -927,6 +949,7 @@ func cmdServe(args []string) error {
 
 	apiSrv := api.NewServer(mgr, cfg.SocketPath)
 	apiSrv.SetOrchestrator(orch)
+	apiSrv.SetAuthToken(cfg.AuthToken)
 	apiSrv.SetIngestTokenChecker(ingestTokens.IsKnownToken)
 	if err := apiSrv.StartUnixSocket(); err != nil {
 		return err

@@ -940,6 +940,12 @@ func cmdAgents(args []string) error {
 			Out:       os.Stdout,
 		})
 
+	case "exec":
+		return runAgentExec(ctx, cli, args[1:], os.Stdout, os.Stderr)
+
+	case "shell":
+		return runAgentShell(ctx, cli, args[1:], os.Stdin, os.Stdout, os.Stderr)
+
 	case "open":
 		pos, flagArgs := splitPositionalAndFlags(args[1:], map[string]bool{})
 		fs := flag.NewFlagSet("agents open", flag.ContinueOnError)
@@ -1249,7 +1255,7 @@ func cmdAgents(args []string) error {
 		}
 
 	default:
-		return fmt.Errorf("unknown agents subcommand %q (expected ls|spawn|send|steer|wake|interrupt|logs|diff|promote|open|tree|inspect|register|update|retire|tag|link)", args[0])
+		return fmt.Errorf("unknown agents subcommand %q (expected ls|spawn|send|steer|wake|interrupt|logs|diff|promote|attach|shell|exec|open|tree|inspect|register|update|retire|tag|link)", args[0])
 	}
 }
 

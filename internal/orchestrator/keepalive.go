@@ -172,6 +172,66 @@ func (o *Orchestrator) clearKeepAlives(agentID string) {
 	o.mu.Unlock()
 }
 
+const minInternalKeepAliveTTL = 50 * time.Millisecond
+
+// acquireInternalKeepAlive acquires or renews a daemon-owned TTL keep-awake lease for
+// internal subsystems (e.g. exec and interactive shell PTY). Unlike the public HTTP
+// /keepalive endpoint, internal leases allow sub-10s TTLs for tests and short shell TTLs
+// while still enforcing the upper MaxKeepAliveTTLSeconds ceiling.
+func (o *Orchestrator) acquireInternalKeepAlive(agentID, leaseID, owner string, ttl time.Duration) KeepAliveLease {
+	aid := strings.TrimSpace(agentID)
+	lid := strings.TrimSpace(leaseID)
+	if lid == "" {
+		lid = "kal_" + uuid.NewString()
+	}
+	own := strings.TrimSpace(owner)
+	if own == "" {
+		own = "shell"
+	}
+	if ttl <= 0 {
+		ttl = DefaultShellLeaseTTL
+	}
+	if ttl < minInternalKeepAliveTTL {
+		ttl = minInternalKeepAliveTTL
+	}
+	maxTTL := time.Duration(MaxKeepAliveTTLSeconds) * time.Second
+	if ttl > maxTTL {
+		ttl = maxTTL
+	}
+	now := o.now()
+	exp := now.Add(ttl)
+	ttlSec := int((ttl + time.Second - 1) / time.Second)
+	if ttlSec < 1 {
+		ttlSec = 1
+	}
+	lease := KeepAliveLease{
+		AgentID:    aid,
+		LeaseID:    lid,
+		Owner:      own,
+		TTLSeconds: ttlSec,
+		RenewedAt:  now.Format(tsLayout),
+		ExpiresAt:  exp.Format(tsLayout),
+	}
+
+	o.mu.Lock()
+	if o.keepAliveLeases == nil {
+		o.keepAliveLeases = make(map[string]map[string]keepAliveEntry)
+	}
+	m := o.keepAliveLeases[aid]
+	if m == nil {
+		m = make(map[string]keepAliveEntry)
+		o.keepAliveLeases[aid] = m
+	}
+	for k, e := range m {
+		if !e.expiresAt.After(now) {
+			delete(m, k)
+		}
+	}
+	m[lid] = keepAliveEntry{lease: lease, expiresAt: exp}
+	o.mu.Unlock()
+	return lease
+}
+
 // PrewarmResult reports the status of a daemon-owned PrewarmRemoteAgent call.
 type PrewarmResult struct {
 	AgentID string              `json:"agent_id"`

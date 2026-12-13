@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,7 +14,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,12 +28,14 @@ import (
 	"github.com/tchoi2/tawl/internal/engine"
 	"github.com/tchoi2/tawl/internal/orchestrator"
 	"github.com/tchoi2/tawl/internal/provider"
+	"github.com/tchoi2/tawl/internal/redact"
 	"github.com/tchoi2/tawl/internal/sessionmanager"
 	"github.com/tchoi2/tawl/internal/spec"
 	"github.com/tchoi2/tawl/internal/store"
 	"github.com/tchoi2/tawl/internal/templates"
 	"github.com/tchoi2/tawl/internal/topology"
 	"github.com/tchoi2/tawl/internal/workspace"
+	"github.com/tchoi2/tawl/pkg/sandboxdriver"
 )
 
 type Server struct {
@@ -52,6 +54,11 @@ type Server struct {
 
 	ingestCheckMu    sync.RWMutex
 	ingestTokenCheck func(string) bool
+
+	authMu                sync.RWMutex
+	authToken             string
+	shellBackpressureWait time.Duration
+	shellOutQueueCap      int
 }
 
 func NewServer(mgr *sessionmanager.Manager, sockPath string) *Server {
@@ -66,6 +73,41 @@ func (s *Server) SetOrchestrator(o *orchestrator.Orchestrator) {
 
 func (s *Server) Orchestrator() *orchestrator.Orchestrator {
 	return s.orch
+}
+
+// SetAuthToken configures the Bearer auth token required on sensitive TCP routes
+// such as /v1/agents/{id}/exec and /v1/agents/{id}/shell (defense in depth alongside web.Server).
+func (s *Server) SetAuthToken(token string) {
+	s.authMu.Lock()
+	s.authToken = strings.TrimSpace(token)
+	s.authMu.Unlock()
+}
+
+// SetShellBackpressureConfig overrides the PTY output queue capacity and backpressure
+// wait timeout (intended for tests; zero values keep production defaults).
+func (s *Server) SetShellBackpressureConfig(queueCap int, wait time.Duration) {
+	s.authMu.Lock()
+	s.shellOutQueueCap = queueCap
+	s.shellBackpressureWait = wait
+	s.authMu.Unlock()
+}
+
+func (s *Server) hasValidBearerToken(r *http.Request) bool {
+	s.authMu.RLock()
+	tok := s.authToken
+	s.authMu.RUnlock()
+	if tok == "" || r == nil {
+		return false
+	}
+	for _, auth := range r.Header.Values("Authorization") {
+		fields := strings.Fields(strings.TrimSpace(auth))
+		if len(fields) == 2 && strings.EqualFold(fields[0], "bearer") {
+			if subtle.ConstantTimeCompare([]byte(fields[1]), []byte(tok)) == 1 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // SetIngestTokenChecker registers a Zone 1 C9 ingest token predicate so any request
@@ -144,6 +186,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /v1/agents/{id}/keepalive", s.handleAgentKeepAliveRelease)
 	mux.HandleFunc("POST /v1/agents/{id}/interrupt", s.handleAgentInterrupt)
 	mux.HandleFunc("POST /v1/agents/{id}/terminate", s.handleAgentTerminate)
+	mux.HandleFunc("POST /v1/agents/{id}/exec", s.handleAgentExec)
+	mux.HandleFunc("POST /v1/agents/{id}/shell", s.handleAgentShell)
 	mux.HandleFunc("POST /v1/agents/{id}/retire", s.handleRetireAgent)
 	mux.HandleFunc("GET /v1/agents/{id}/diff", s.handleDiffAgentWorkspace)
 	mux.HandleFunc("POST /v1/agents/{id}/promote", s.handlePromoteAgentWorkspace)
@@ -765,6 +809,8 @@ func writeOrchestratorErr(w http.ResponseWriter, err error) {
 		errors.Is(err, spec.ErrAmbiguousHash),
 		errors.Is(err, adapter.ErrNotAwake),
 		errors.Is(err, orchestrator.ErrRemoteReapPending),
+		errors.Is(err, orchestrator.ErrMaxShellsExceeded),
+		errors.Is(err, orchestrator.ErrShellCancelled),
 		errors.Is(err, workspace.ErrSnapshotNotFound),
 		errors.Is(err, workspace.ErrWorkspaceNotFound),
 		errors.Is(err, workspace.ErrPromotionRejected),
@@ -779,8 +825,18 @@ func writeOrchestratorErr(w http.ResponseWriter, err error) {
 	case errors.Is(err, orchestrator.ErrGitRepoRequired),
 		errors.Is(err, orchestrator.ErrInvalidRepoRef),
 		errors.Is(err, orchestrator.ErrRemoteDriverNotFound),
-		errors.Is(err, orchestrator.ErrHoldUnsupported):
+		errors.Is(err, orchestrator.ErrHoldUnsupported),
+		errors.Is(err, orchestrator.ErrShellExecLocalUnsupported),
+		errors.Is(err, orchestrator.ErrInvalidShellDimensions),
+		errors.Is(err, orchestrator.ErrInvalidExecRequest),
+		errors.Is(err, sandboxdriver.ErrInvalidParams),
+		errors.Is(err, sandboxdriver.ErrPathViolation):
 		writeErr(w, http.StatusBadRequest, err)
+	case errors.Is(err, sandboxdriver.ErrNotSupported):
+		writeErr(w, http.StatusNotImplemented, err)
+	case errors.Is(err, sandboxdriver.ErrTimeout),
+		errors.Is(err, context.DeadlineExceeded):
+		writeErr(w, http.StatusGatewayTimeout, err)
 	case errors.Is(err, spec.ErrDirtySpecRemote),
 		errors.Is(err, spec.ErrOverrideRequiresIdle),
 		errors.Is(err, spec.ErrOverrideWeakensPolicy),
@@ -1162,30 +1218,14 @@ func (s *Server) handleListAgentSessions(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, list)
 }
 
-var (
-	logSecretTokenRE    = regexp.MustCompile(`(?i)(Bearer\s+[A-Za-z0-9._~+/=-]{6,}|sk-(?:ant-|proj-)?[A-Za-z0-9_-]{6,}|AIza[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})`)
-	logSecretPEMRE      = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
-	logSecretEnvRE      = regexp.MustCompile(`(?i)\b([A-Z0-9_]*(?:API_KEY|APIKEY|SECRET|TOKEN|PASSWORD|CREDENTIAL|PRIVATE_KEY)[A-Z0-9_]*)\s*=\s*([^\s"',;]+)`)
-	logSecretHoldIDRE   = regexp.MustCompile(`\bhld_[A-Za-z0-9-]{8,}\b`)
-	logHostBundlePathRE = regexp.MustCompile(`(?:/[^\s"',;)]*(?:remote-workspace-objects|workspace-objects|\.bundle|session\.db)[^\s"',;)]*)`)
-)
-
 // ScrubLogSecrets redacts tokens, API keys, PEM private keys, sensitive env assignments,
 // hold IDs, and host workspace bundle/DB paths using the canonical API log redactor.
 func ScrubLogSecrets(s string) string {
-	return scrubLogSecrets(s)
+	return redact.ScrubLogSecrets(s)
 }
 
 func scrubLogSecrets(s string) string {
-	if s == "" {
-		return s
-	}
-	out := logSecretPEMRE.ReplaceAllString(s, "[redacted]")
-	out = logSecretTokenRE.ReplaceAllString(out, "[redacted]")
-	out = logSecretEnvRE.ReplaceAllString(out, "$1=[redacted]")
-	out = logSecretHoldIDRE.ReplaceAllString(out, "[redacted]")
-	out = logHostBundlePathRE.ReplaceAllString(out, "[redacted-path]")
-	return out
+	return redact.ScrubLogSecrets(s)
 }
 
 func isSensitiveLogKey(k string) bool {

@@ -194,3 +194,80 @@ func TestWebUI_ManagedAgentsSidebarDetailXSSAndRedaction(t *testing.T) {
 		t.Fatalf("GET /ui/sessions-list failed: code=%d body=%s", rec3.Code, rec3.Body.String())
 	}
 }
+
+func TestWebServer_B2_ExecAndShellRequireBearerTokenEvenOnLoopbackAndTrustedCIDR(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		authToken string
+		remoteIP  string
+	}{
+		{name: "loopback_no_token_configured", authToken: "", remoteIP: "127.0.0.1:5000"},
+		{name: "loopback_with_token_configured", authToken: "secret-web-bearer", remoteIP: "127.0.0.1:5000"},
+		{name: "trusted_cidr_with_token_configured", authToken: "secret-web-bearer", remoteIP: "10.0.0.5:5000"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tmp := t.TempDir()
+			cfg := config.Default()
+			cfg.DataDir = tmp
+			cfg.ListenAddr = "127.0.0.1:0"
+			cfg.AuthToken = tc.authToken
+			cfg.TrustedCIDRs = []string{"10.0.0.0/24"}
+			cfg.Normalize()
+
+			ds, err := store.OpenDaemonStore(filepath.Join(tmp, "daemon.db"))
+			if err != nil {
+				t.Fatalf("OpenDaemonStore: %v", err)
+			}
+			defer ds.Close()
+
+			prov := provider.NewRouter(cfg)
+			mgr, err := sessionmanager.New(cfg, ds, prov)
+			if err != nil {
+				t.Fatalf("sessionmanager.New: %v", err)
+			}
+			defer mgr.Close()
+
+			apiSrv := api.NewServer(mgr, filepath.Join(tmp, "api.sock"))
+			apiSrv.SetAuthToken(cfg.AuthToken)
+			webSrv, err := web.NewServer(cfg, mgr, apiSrv)
+			if err != nil {
+				t.Fatalf("web.NewServer: %v", err)
+			}
+			h := webSrv.Handler()
+
+			for _, path := range []string{"/v1/agents/agt_1/exec", "/v1/agents/agt_1/shell"} {
+				// 1. Missing Authorization header -> MUST be 401 Unauthorized!
+				req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1"+path, strings.NewReader(`{"command":"id"}`))
+				req.RemoteAddr = tc.remoteIP
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, req)
+				if rec.Code != http.StatusUnauthorized {
+					t.Fatalf("POST %s without Bearer (remote=%s tokenSet=%v): got %d, want 401 (body=%s)",
+						path, tc.remoteIP, tc.authToken != "", rec.Code, rec.Body.String())
+				}
+
+				// 2. Wrong Bearer token -> MUST be 401 Unauthorized!
+				reqWrong := httptest.NewRequest(http.MethodPost, "http://127.0.0.1"+path, strings.NewReader(`{"command":"id"}`))
+				reqWrong.RemoteAddr = tc.remoteIP
+				reqWrong.Header.Set("Authorization", "Bearer wrong-token")
+				recWrong := httptest.NewRecorder()
+				h.ServeHTTP(recWrong, reqWrong)
+				if recWrong.Code != http.StatusUnauthorized {
+					t.Fatalf("POST %s wrong Bearer: got %d, want 401", path, recWrong.Code)
+				}
+
+				// 3. Valid Bearer token (when configured) passes auth middleware (reaches handler -> 503 no orchestrator, NOT 401!).
+				if tc.authToken != "" {
+					reqOK := httptest.NewRequest(http.MethodPost, "http://127.0.0.1"+path, strings.NewReader(`{"command":"id"}`))
+					reqOK.RemoteAddr = tc.remoteIP
+					reqOK.Header.Set("Authorization", "Bearer "+tc.authToken)
+					recOK := httptest.NewRecorder()
+					h.ServeHTTP(recOK, reqOK)
+					if recOK.Code == http.StatusUnauthorized {
+						t.Fatalf("POST %s valid Bearer unexpectedly got 401: %s", path, recOK.Body.String())
+					}
+				}
+			}
+		})
+	}
+}

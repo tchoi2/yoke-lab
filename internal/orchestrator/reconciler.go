@@ -41,56 +41,63 @@ type ParentReportPayload struct {
 
 // Config configures the singleton level-triggered fleet orchestrator.
 type Config struct {
-	Store                    store.Store
-	Driver                   PlacementDriver
-	WorkspaceStore           workspace.WorkspaceStore
-	Tracker                  tracker.TrackerLink
-	OutboxDispatcher         OutboxDispatcher
-	Leader                   LeaderConfig
-	WakeQueue                WakeQueueConfig
-	TickInterval             time.Duration
-	OwnerIdleWarmGrace       time.Duration
-	WorkerIdleWarmGrace      time.Duration
-	RescheduleBaseDelay      time.Duration
-	MaxRescheduleAttempts    int
-	OutboxBaseBackoff        time.Duration
-	OutboxMaxBackoff         time.Duration
-	LeaseTTL                 time.Duration
-	ParentReportBatchWindow  time.Duration
-	ParentReportBatchQuorum  int
-	ReportCapBytes           int
-	PolicyForAgent           func(agent store.Agent) adapter.PolicyProfile
-	OnBlockedNotice          func(ctx context.Context, payload json.RawMessage) error
-	EventSink                adapter.EventSink
-	SpecIndex                *spec.Index
-	Descriptors              *spec.DescriptorCatalog
-	RuntimeIsolation         string
-	DailyBudgetUSD           float64
-	MaxSpawnsPerMin          int
-	BlockedTimeout           time.Duration
-	CredentialBroker         func(ctx context.Context, agentID string, payload json.RawMessage) error
-	Provider                 provider.Provider
-	RolloverModel            string
-	RolloverTokenThreshold   int64
-	RolloverSummaryCapBytes  int
-	OnParentInboxEnqueued    func(parentID string)
-	OnSessionEnded           func(sessionID string)
-	RemoteDrivers            []RemoteDriverConfig
-	DefaultRemoteDriver      string
-	DefaultRemoteSpec        string
-	RemoteIdleTimeout        time.Duration
-	DisableRemoteIdleTimeout bool
-	RemoteReapBaseBackoff    time.Duration
-	RemoteReapMaxBackoff     time.Duration
-	BundleStore              *workspace.GitBundleStore
-	MemoryRootDir            string
-	RemoteSnapshotHook       func(ctx context.Context, agentID, workspaceID string) error
-	ProcAlive                func(pid int, expectedStartTime uint64) bool
-	SessionProcAlive         func(nativeSessionID string) bool
-	PIDNamespace             func() string
-	HoldChildGrace           time.Duration
-	AgentEventBuffer         int
-	Now                      func() time.Time
+	Store                       store.Store
+	Driver                      PlacementDriver
+	WorkspaceStore              workspace.WorkspaceStore
+	Tracker                     tracker.TrackerLink
+	OutboxDispatcher            OutboxDispatcher
+	Leader                      LeaderConfig
+	WakeQueue                   WakeQueueConfig
+	TickInterval                time.Duration
+	OwnerIdleWarmGrace          time.Duration
+	WorkerIdleWarmGrace         time.Duration
+	RescheduleBaseDelay         time.Duration
+	MaxRescheduleAttempts       int
+	OutboxBaseBackoff           time.Duration
+	OutboxMaxBackoff            time.Duration
+	LeaseTTL                    time.Duration
+	ParentReportBatchWindow     time.Duration
+	ParentReportBatchQuorum     int
+	ReportCapBytes              int
+	PolicyForAgent              func(agent store.Agent) adapter.PolicyProfile
+	OnBlockedNotice             func(ctx context.Context, payload json.RawMessage) error
+	EventSink                   adapter.EventSink
+	SpecIndex                   *spec.Index
+	Descriptors                 *spec.DescriptorCatalog
+	RuntimeIsolation            string
+	DailyBudgetUSD              float64
+	MaxSpawnsPerMin             int
+	BlockedTimeout              time.Duration
+	CredentialBroker            func(ctx context.Context, agentID string, payload json.RawMessage) error
+	Provider                    provider.Provider
+	RolloverModel               string
+	RolloverTokenThreshold      int64
+	RolloverSummaryCapBytes     int
+	OnParentInboxEnqueued       func(parentID string)
+	OnSessionEnded              func(sessionID string)
+	RemoteDrivers               []RemoteDriverConfig
+	DefaultRemoteDriver         string
+	DefaultRemoteSpec           string
+	RemoteIdleTimeout           time.Duration
+	DisableRemoteIdleTimeout    bool
+	RemoteReapBaseBackoff       time.Duration
+	RemoteReapMaxBackoff        time.Duration
+	BundleStore                 *workspace.GitBundleStore
+	MemoryRootDir               string
+	RemoteSnapshotHook          func(ctx context.Context, agentID, workspaceID string) error
+	ProcAlive                   func(pid int, expectedStartTime uint64) bool
+	SessionProcAlive            func(nativeSessionID string) bool
+	PIDNamespace                func() string
+	HoldChildGrace              time.Duration
+	AgentEventBuffer            int
+	MaxConcurrentShellsPerAgent int
+	ShellIdleTimeout            time.Duration
+	ShellLeaseTTL               time.Duration
+	ExecDefaultTimeout          time.Duration
+	ExecMaxTimeout              time.Duration
+	ExecDefaultMaxOutputBytes   int
+	ExecMaxOutputBytes          int
+	Now                         func() time.Time
 }
 
 type awakeHandle struct {
@@ -130,6 +137,8 @@ type Orchestrator struct {
 	agentReconcileLocks map[string]*sync.Mutex
 	keepAliveLeases     map[string]map[string]keepAliveEntry
 	prewarming          map[string]struct{}
+	activeShells        map[string]map[string]*AgentShell
+	activeExecs         map[string]int
 	remoteWatchWG       sync.WaitGroup
 	eventHub            *agentEventHub
 
@@ -225,6 +234,8 @@ func New(cfg Config) (*Orchestrator, error) {
 		rescheduleAttempts: make(map[string]int),
 		keepAliveLeases:    make(map[string]map[string]keepAliveEntry),
 		prewarming:         make(map[string]struct{}),
+		activeShells:       make(map[string]map[string]*AgentShell),
+		activeExecs:        make(map[string]int),
 		eventHub:           newAgentEventHub(cfg.AgentEventBuffer, defaultAgentEventHistoryLimit),
 		ctx:                ctx,
 		cancel:             cancel,
@@ -348,7 +359,9 @@ func (o *Orchestrator) Stop() {
 		if cancel != nil {
 			cancel()
 		}
+		o.cancelAllOpeningShells("daemon_shutdown")
 		o.wg.Wait()
+		o.closeAllShells("daemon_shutdown")
 		o.shutdownRemoteSandboxes()
 		o.stopRemoteDrivers()
 		if o.eventHub != nil {
@@ -411,6 +424,7 @@ func (o *Orchestrator) ReconcileOnce(ctx context.Context) error {
 			return herr
 		}
 	}
+	o.reapExpiredOrIdleShells(now)
 
 	timers, err := o.cfg.Store.ClaimDueTimers(fence, 64, now)
 	if err != nil {
@@ -571,6 +585,9 @@ func (o *Orchestrator) sleepIdleAgent(ctx context.Context, fence store.LeaderFen
 		return nil
 	}
 	if openApp, err := o.cfg.Store.HasOpenApprovals(agentID, now); err != nil || openApp {
+		return nil
+	}
+	if o.HasActiveOrClosingShell(agentID) || o.HasActiveExec(agentID) {
 		return nil
 	}
 	if o.HasActiveKeepAlive(agentID, now) {
@@ -756,6 +773,7 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 		activeSnapID = remoteEnv.LastSnapshotID
 	}
 	o.emitLifecyclePhase(agent.ID, PhaseActive, "executing turn", store.AgentStateActive, activeEnvState, activeSnapID)
+	o.notifyActiveShellsTurnStarted(agent.ID)
 	var items []store.InboxItem
 	hasConcurrentRollover := false
 	if latestAgt, gerr := o.cfg.Store.GetAgent(agent.ID); gerr == nil {

@@ -98,6 +98,7 @@ const (
 	StreamEventRunEnd       AgentStreamEventType = "run_end"
 	StreamEventError        AgentStreamEventType = "error"
 	StreamEventBlocked      AgentStreamEventType = "blocked"
+	StreamEventAudit        AgentStreamEventType = "audit"
 	StreamEventGap          AgentStreamEventType = "gap"
 )
 

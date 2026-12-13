@@ -662,6 +662,9 @@ func (o *Orchestrator) isAgentActivelyRunningOrCreating(agentID, envSandboxID, e
 	if _, inFlight := o.inFlight[agentID]; inFlight {
 		return true
 	}
+	if len(o.activeShells[agentID]) > 0 || o.activeExecs[agentID] > 0 {
+		return true
+	}
 	if live, ok := o.remoteSandboxes[agentID]; ok && live != nil && envState != "reap_pending" {
 		if live.sandboxID != "" && (live.sandboxID == envSandboxID || live.sandboxID == envRemoteRef) {
 			return true
