@@ -208,6 +208,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/specs/compile", s.handleCompileSpec)
 	mux.HandleFunc("GET /v1/specs/{ref...}", s.handleGetSpec)
 	mux.HandleFunc("GET /v1/resolve/{ref...}", s.handleResolveRef)
+	mux.HandleFunc("POST /v1/hooks/wt/post-create", s.handleHookWTPostCreate)
+	mux.HandleFunc("POST /v1/hooks/wt/pre-remove", s.handleHookWTPreRemove)
 	return s.rejectIngestTokens(mux)
 }
 
@@ -844,6 +846,7 @@ func writeOrchestratorErr(w http.ResponseWriter, err error) {
 	case errors.Is(err, store.ErrApprovalExpired):
 		writeErr(w, http.StatusGone, err)
 	case errors.Is(err, orchestrator.ErrGitRepoRequired),
+		errors.Is(err, workspace.ErrNotGitWorktree),
 		errors.Is(err, orchestrator.ErrInvalidRepoRef),
 		errors.Is(err, orchestrator.ErrRemoteDriverNotFound),
 		errors.Is(err, orchestrator.ErrHoldUnsupported),
@@ -923,12 +926,13 @@ type PromoteErrorResponse struct {
 // Its Error() returns the server error string verbatim while preserving structured
 // fields (such as Layer 4 promote violations) for callers using errors.As.
 type APIError struct {
-	StatusCode int                   `json:"-"`
-	Message    string                `json:"error"`
-	Code       string                `json:"code,omitempty"`
-	Blocked    bool                  `json:"blocked,omitempty"`
-	Violations []workspace.Violation `json:"violations,omitempty"`
-	Diff       *workspace.DiffReport `json:"diff,omitempty"`
+	StatusCode  int                             `json:"-"`
+	Message     string                          `json:"error"`
+	Code        string                          `json:"code,omitempty"`
+	Blocked     bool                            `json:"blocked,omitempty"`
+	Violations  []workspace.Violation           `json:"violations,omitempty"`
+	Diff        *workspace.DiffReport           `json:"diff,omitempty"`
+	WTPreRemove *orchestrator.WTPreRemoveResult `json:"wt_pre_remove,omitempty"`
 }
 
 func (e *APIError) Error() string {
@@ -1052,6 +1056,7 @@ func (s *Server) handleRegisterAgent(w http.ResponseWriter, r *http.Request) {
 			ParentID:       req.ParentID,
 			Charter:        req.Charter,
 			WorkDir:        workDir,
+			WorktreePath:   strings.TrimSpace(req.WorktreePath),
 			BudgetUSD:      req.BudgetUSD,
 			Prompt:         req.Prompt,
 			SenderID:       req.SenderID,

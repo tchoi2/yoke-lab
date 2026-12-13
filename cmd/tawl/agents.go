@@ -732,6 +732,8 @@ func cmdAgents(args []string) error {
 			"remote":          true,
 			"strict-security": true,
 			"allow-advisory":  true,
+			"window":          true,
+			"focus":           true,
 			"json":            true,
 		})
 		fs := flag.NewFlagSet("agents spawn", flag.ContinueOnError)
@@ -740,6 +742,7 @@ func cmdAgents(args []string) error {
 		name := fs.String("name", "", "Display name")
 		kind := fs.String("kind", "", "Agent kind")
 		workDir := fs.String("work-dir", ".", "Workspace directory (default .)")
+		worktree := fs.String("worktree", "", "Existing git worktree path (binds local workspace or serves as remote repo source)")
 		prompt := fs.String("prompt", "", "Initial founding task prompt")
 		harness := fs.String("harness", "", "Harness name (e.g. tawl-native)")
 		isolation := fs.String("isolation", "", "Isolation level (I1|I2|I3|I4)")
@@ -756,10 +759,15 @@ func cmdAgents(args []string) error {
 		fs.Var(&deniedPaths, "denied-path", "Workspace denied_paths entry (repeatable)")
 		strictSec := fs.Bool("strict-security", false, "Fail closed on security policy gaps")
 		allowAdv := fs.Bool("allow-advisory", false, "Allow advisory-only policy slots")
+		windowFlag := fs.Bool("window", false, "Open a tmux window running 'tawl attach <id>' after spawning")
+		tmuxSession := fs.String("tmux-session", "", "Target tmux session name for --window (defaults to current session inside tmux)")
+		focusFlag := fs.Bool("focus", false, "Focus the tmux window opened by --window (default opens detached)")
 		asJSON := fs.Bool("json", false, "Output JSON")
 		if err := fs.Parse(flagArgs); err != nil {
 			return err
 		}
+		visited := map[string]bool{}
+		fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
 		targetSpec := strings.TrimSpace(*specRef)
 		targetPrompt := strings.TrimSpace(*prompt)
 		if len(pos) > 0 {
@@ -786,7 +794,7 @@ func cmdAgents(args []string) error {
 			}
 		}
 		if targetSpec == "" && !*remoteFlag {
-			return fmt.Errorf("--spec is required (usage: tawl agents spawn --spec <ref> [--remote] [--name ...] [--work-dir DIR] [--driver NAME] [--isolation I3] [--egress-profile NAME] [--repo-ref REF] [--prompt TEXT] [--json])")
+			return fmt.Errorf("--spec is required (usage: tawl agents spawn --spec <ref> [--remote] [--name ...] [--work-dir DIR | --worktree PATH] [--window [--tmux-session S] [--focus]] [--driver NAME] [--isolation I3] [--egress-profile NAME] [--repo-ref REF] [--prompt TEXT] [--json])")
 		}
 		wd := strings.TrimSpace(*workDir)
 		if wd == "" {
@@ -794,6 +802,16 @@ func cmdAgents(args []string) error {
 		}
 		if absWD, aerr := filepath.Abs(wd); aerr == nil {
 			wd = absWD
+		}
+		wtPath := strings.TrimSpace(*worktree)
+		if wtPath != "" {
+			if absWT, aerr := filepath.Abs(wtPath); aerr == nil {
+				wtPath = absWT
+			}
+			if visited["work-dir"] && filepath.Clean(wd) != filepath.Clean(wtPath) {
+				return fmt.Errorf("--worktree (%s) and --work-dir (%s) conflict; pass only one", wtPath, wd)
+			}
+			wd = wtPath
 		}
 		resp, err := cli.SpawnManagedAgent(ctx, api.CreateAgentRequest{
 			Managed:        true,
@@ -813,11 +831,12 @@ func cmdAgents(args []string) error {
 			EgressProfile:  *egressProfile,
 			RepoRef:        *repoRef,
 			RegisterExternalAgentReq: store.RegisterExternalAgentReq{
-				ID:       *id,
-				Name:     *name,
-				Kind:     *kind,
-				Harness:  *harness,
-				ParentID: *parent,
+				ID:           *id,
+				Name:         *name,
+				Kind:         *kind,
+				Harness:      *harness,
+				ParentID:     *parent,
+				WorktreePath: wtPath,
 			},
 		})
 		if err != nil {
@@ -826,12 +845,53 @@ func cmdAgents(args []string) error {
 		if resp.DirtyCheckoutNotice != "" {
 			fmt.Fprintf(os.Stderr, "Notice: %s\n", sanitizeForTerminal(resp.DirtyCheckoutNotice))
 		}
+		var winRes *tmuxWindowResult
+		if *windowFlag {
+			opened, werr := openAgentTmuxWindow(ctx, tmuxWindowOptions{
+				AgentID:     resp.Agent.ID,
+				AgentName:   resp.Agent.Name,
+				WorkDir:     wd,
+				SessionName: strings.TrimSpace(*tmuxSession),
+				Focus:       *focusFlag,
+				SocketPath:  cfg.SocketPath,
+				ServerURL:   cfg.Server,
+				DataDir:     cfg.DataDir,
+				AuthToken:   cfg.AuthToken,
+			})
+			if werr != nil {
+				return fmt.Errorf("spawned agent %s, but failed to open tmux window: %w", resp.Agent.ID, werr)
+			}
+			winRes = &opened
+		}
 		if *asJSON {
+			if winRes != nil {
+				out := struct {
+					api.SpawnManagedAgentResponse
+					TmuxWindow *tmuxWindowResult `json:"tmux_window,omitempty"`
+				}{
+					SpawnManagedAgentResponse: resp,
+					TmuxWindow:                winRes,
+				}
+				b, _ := json.MarshalIndent(out, "", "  ")
+				fmt.Println(string(b))
+				return nil
+			}
 			b, _ := json.MarshalIndent(resp, "", "  ")
 			fmt.Println(string(b))
 			return nil
 		}
 		writeAgentSpawn(os.Stdout, resp)
+		if winRes != nil {
+			if winRes.OutsideTmux {
+				fmt.Fprintln(os.Stdout, winRes.AttachCommand)
+			} else {
+				fmt.Fprintf(os.Stdout, "Window:    %s:%s (%s)\n",
+					sanitizeForTerminal(winRes.SessionName),
+					sanitizeForTerminal(winRes.WindowIndex),
+					sanitizeForTerminal(winRes.WindowName),
+				)
+			}
+		}
 		return nil
 
 	case "send":

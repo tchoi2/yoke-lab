@@ -410,7 +410,8 @@ func (o *Orchestrator) prepareRetireWithTargets(ctx context.Context, agentID str
 		}
 		st := o.RemoteSnapshotState(t.ID)
 		hasUncovered := st.CoveredSeq < st.MutationSeq || st.InFlight || st.Queued || !st.DegradedSince.IsZero()
-		if !hasUncovered && (env.State == "degraded" || env.SnapshotPending) && o.LiveRemoteSandboxID(t.ID) != "" {
+		hasTargetSandbox := o.LiveRemoteSandboxID(t.ID) != "" || strings.TrimSpace(env.SandboxID) != "" || strings.TrimSpace(env.RemoteRef) != ""
+		if !hasUncovered && (env.State == "degraded" || env.SnapshotPending) && (hasTargetSandbox || opts.DiscardUnsnapshotted) {
 			hasUncovered = true
 		}
 		if !hasUncovered {
@@ -422,6 +423,11 @@ func (o *Orchestrator) prepareRetireWithTargets(ctx context.Context, agentID str
 			} else if st.CoveredSeq == st.MutationSeq && (env.State == "degraded" || env.SnapshotPending) && o.LiveRemoteSandboxID(t.ID) != "" {
 				// Environment was persisted degraded or snapshot_pending (e.g. from a prior failed snapshot); attempt one recovery snapshot.
 				o.scheduleAsyncSnapshot(t.ID, o.LiveRemoteSandboxID(t.ID), env.RemoteRef, "capturing recovery snapshot before retire")
+			} else if (env.State == "degraded" || env.SnapshotPending) && o.LiveRemoteSandboxID(t.ID) == "" && hasTargetSandbox {
+				return "", nil, fmt.Errorf(
+					"agent %q has unsnapshotted remote changes (state=%s snapshot_pending=%v); wait for snapshot recovery or retry with --discard-unsnapshotted to force destroy and record work_lost: %w",
+					t.ID, env.State, env.SnapshotPending, ErrUnsnapshottedWork,
+				)
 			}
 			if werr := o.waitForSnapshotCoverage(ctx, t.ID, 0); werr != nil {
 				return "", nil, fmt.Errorf(

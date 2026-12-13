@@ -12,18 +12,19 @@ import (
 	"github.com/tchoi2/tawl/internal/provider"
 	"github.com/tchoi2/tawl/internal/spec"
 	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/tawl/internal/workspace"
 	"github.com/tchoi2/tawl/pkg/sandboxdriver"
 )
 
 // SpawnRequest configures a managed agent spawn with Zone 1 spec pinning and guardrails.
 type SpawnRequest struct {
-	ID, Name, Kind, SpecRef, Harness, ParentID, Charter, WorkDir string
-	BudgetUSD                                                    float64
-	Prompt, SenderID, IdempotencyKey, IsolationLevel, AccessMode string
-	RWPaths, ROPaths, DeniedPaths                                []string
-	StrictSecurity, AllowAdvisory                                bool
-	Remote                                                       bool
-	DriverName, EgressProfile, RepoRef                           string
+	ID, Name, Kind, SpecRef, Harness, ParentID, Charter, WorkDir, WorktreePath string
+	BudgetUSD                                                                  float64
+	Prompt, SenderID, IdempotencyKey, IsolationLevel, AccessMode               string
+	RWPaths, ROPaths, DeniedPaths                                              []string
+	StrictSecurity, AllowAdvisory                                              bool
+	Remote                                                                     bool
+	DriverName, EgressProfile, RepoRef                                         string
 }
 
 // SpawnResult returns the persisted managed AgentDetail, canonical spec pin, and compiled C7 policy.
@@ -99,11 +100,26 @@ func (o *Orchestrator) SpawnManagedAgent(ctx context.Context, req SpawnRequest) 
 		agentID = "agt_" + uuid.NewString()
 	}
 
+	workDir := strings.TrimSpace(req.WorkDir)
+	var worktreeWorkspaceID string
+	if rawWT := strings.TrimSpace(req.WorktreePath); rawWT != "" {
+		wtInfo, werr := workspace.ValidateGitWorktree(ctx, rawWT)
+		if werr != nil {
+			return SpawnResult{}, werr
+		}
+		workDir = wtInfo.Path
+		ws, _, wserr := o.cfg.Store.EnsureWorktreeWorkspace(wtInfo.Path, "", wtInfo.Branch, o.now())
+		if wserr != nil {
+			return SpawnResult{}, fmt.Errorf("register worktree workspace %q: %w", wtInfo.Path, wserr)
+		}
+		worktreeWorkspaceID = ws.ID
+	}
+
 	var (
 		iso                 string
 		envKind             = store.EnvKindLocalDir
 		driverName          string
-		workspaceID         string
+		workspaceID         = worktreeWorkspaceID
 		egressProfile       string
 		repoRef             string
 		dirtyCheckoutNotice string
@@ -117,10 +133,10 @@ func (o *Orchestrator) SpawnManagedAgent(ctx context.Context, req SpawnRequest) 
 		if o.cfg.BundleStore == nil {
 			return SpawnResult{}, fmt.Errorf("remote placement requires BundleStore configured on orchestrator")
 		}
-		if err := validateGitRepo(ctx, req.WorkDir); err != nil {
+		if err := validateGitRepo(ctx, workDir); err != nil {
 			return SpawnResult{}, err
 		}
-		pinnedOID, refLabel, err := resolvePinnedRepoRef(ctx, req.WorkDir, req.RepoRef)
+		pinnedOID, refLabel, err := resolvePinnedRepoRef(ctx, workDir, req.RepoRef)
 		if err != nil {
 			return SpawnResult{}, err
 		}
@@ -213,7 +229,7 @@ func (o *Orchestrator) SpawnManagedAgent(ctx context.Context, req SpawnRequest) 
 			return SpawnResult{}, fmt.Errorf("create zone 1 host memory dir: %w", merr)
 		}
 
-		if dirty, derr := isGitCheckoutDirty(ctx, req.WorkDir); derr == nil && dirty {
+		if dirty, derr := isGitCheckoutDirty(ctx, workDir); derr == nil && dirty {
 			shortSHA := pinnedOID
 			if len(shortSHA) > 12 {
 				shortSHA = shortSHA[:12]
@@ -280,7 +296,7 @@ func (o *Orchestrator) SpawnManagedAgent(ctx context.Context, req SpawnRequest) 
 			SpecRef: resolved.Ref, SpecPin: specPin, Charter: strings.TrimSpace(req.Charter),
 			Harness: harness, Origin: store.AgentOriginManaged, State: store.AgentStateSleeping, BudgetUSD: budgetUSD,
 		},
-		ParentID: parentID, WorkDir: strings.TrimSpace(req.WorkDir),
+		ParentID: parentID, WorkDir: workDir,
 		EnvironmentKind: envKind, DriverName: driverName, WorkspaceID: workspaceID,
 		EgressProfile: egressProfile, RepoRef: repoRef,
 		IsolationLevel: iso,

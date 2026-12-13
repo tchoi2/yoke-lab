@@ -638,3 +638,59 @@ allow_unenforced_denied_paths = true
 		t.Fatalf("expected optin driver allow_unenforced_denied_paths=true")
 	}
 }
+
+func TestReadAuthTokenFileAndLoadFromEnv(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.toml")
+	if err := os.WriteFile(cfgPath, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Valid 0600 file trims whitespace and loads via TAWL_AUTH_TOKEN_FILE.
+	tokPath := filepath.Join(dir, "token.secret")
+	if err := os.WriteFile(tokPath, []byte("  tok-from-file-123  \n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TAWL_AUTH_TOKEN", "stale-env-token")
+	t.Setenv("TAWL_AUTH_TOKEN_FILE", tokPath)
+
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load(0600 TAWL_AUTH_TOKEN_FILE): %v", err)
+	}
+	if cfg.AuthToken != "tok-from-file-123" {
+		t.Fatalf("cfg.AuthToken = %q, want %q", cfg.AuthToken, "tok-from-file-123")
+	}
+
+	// 2. Group/world readable files (0644, 0640, 0604) MUST fail closed!
+	for _, badPerm := range []os.FileMode{0o644, 0o640, 0o604} {
+		if err := os.Chmod(tokPath, badPerm); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ReadAuthTokenFile(tokPath); err == nil {
+			t.Fatalf("expected ReadAuthTokenFile to reject mode %04o", badPerm)
+		}
+		if _, err := Load(cfgPath); err == nil {
+			t.Fatalf("expected config.Load to fail closed on mode %04o TAWL_AUTH_TOKEN_FILE", badPerm)
+		}
+	}
+
+	// 3. Empty/whitespace-only 0600 file fails closed.
+	if err := os.Chmod(tokPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tokPath, []byte("  \n\t "), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadAuthTokenFile(tokPath); err == nil {
+		t.Fatal("expected empty token file to fail closed")
+	}
+
+	// 4. Directory and missing path fail closed.
+	if _, err := ReadAuthTokenFile(dir); err == nil {
+		t.Fatal("expected directory path to fail closed")
+	}
+	if _, err := ReadAuthTokenFile(filepath.Join(dir, "missing")); err == nil {
+		t.Fatal("expected missing path to fail closed")
+	}
+}

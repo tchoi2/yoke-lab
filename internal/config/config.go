@@ -405,6 +405,13 @@ func Load(path string) (Config, error) {
 	if v := os.Getenv("TAWL_AUTH_TOKEN"); v != "" {
 		cfg.AuthToken = v
 	}
+	if v := strings.TrimSpace(os.Getenv("TAWL_AUTH_TOKEN_FILE")); v != "" {
+		tok, err := ReadAuthTokenFile(v)
+		if err != nil {
+			return Config{}, err
+		}
+		cfg.AuthToken = tok
+	}
 	if v := os.Getenv("TAWL_SERVER"); v != "" {
 		cfg.Server = v
 	}
@@ -795,6 +802,36 @@ func LookupEnvWithFile(envFilePath string) func(string) (string, bool) {
 		}
 		return "", false
 	}
+}
+
+// ReadAuthTokenFile reads a control-plane auth token from path, failing closed
+// unless path is a regular file with no group or world permission bits (0600 or
+// stricter) and contains a non-empty token after trimming whitespace.
+func ReadAuthTokenFile(path string) (string, error) {
+	p := strings.TrimSpace(path)
+	if p == "" {
+		return "", fmt.Errorf("TAWL_AUTH_TOKEN_FILE path is empty")
+	}
+	fi, err := os.Stat(p)
+	if err != nil {
+		return "", fmt.Errorf("stat TAWL_AUTH_TOKEN_FILE %q: %w", p, err)
+	}
+	if !fi.Mode().IsRegular() {
+		return "", fmt.Errorf("TAWL_AUTH_TOKEN_FILE %q must be a regular file", p)
+	}
+	perm := fi.Mode().Perm()
+	if perm&0o077 != 0 {
+		return "", fmt.Errorf("TAWL_AUTH_TOKEN_FILE %q has insecure permissions %04o (require 0600, no group/other access)", p, perm)
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return "", fmt.Errorf("read TAWL_AUTH_TOKEN_FILE %q: %w", p, err)
+	}
+	tok := strings.TrimSpace(string(raw))
+	if tok == "" {
+		return "", fmt.Errorf("TAWL_AUTH_TOKEN_FILE %q is empty", p)
+	}
+	return tok, nil
 }
 
 // ResolveDriverEnv constructs an explicit DriverEnv slice (KEY=VALUE) for an

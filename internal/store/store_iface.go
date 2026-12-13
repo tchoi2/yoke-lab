@@ -119,6 +119,10 @@ type Store interface {
 	GetAgentHold(agentID string) (AgentHold, error)
 	ListAgentHolds() ([]AgentHold, error)
 	EnsureAgentSessionNativeRef(fence LeaderFence, agentID, harness, nativeSessionID string, now time.Time) (AgentSession, error)
+
+	// Git worktree workspace registration and lookup.
+	EnsureWorktreeWorkspace(canonicalPath, name, branch string, now time.Time) (Workspace, bool, error)
+	ListAgentsByWorktreePath(canonicalPath string, includeRetired bool) ([]AgentDetail, error)
 }
 
 var _ Store = (*DaemonStore)(nil)

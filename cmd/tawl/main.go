@@ -149,6 +149,8 @@ func run(args []string) error {
 			return cmdSpecs(args[1:])
 		case "view", "views":
 			return cmdView(args[1:])
+		case "hook", "hooks":
+			return cmdHook(args[1:])
 		case "conformance":
 			return cmdConformance(args[1:])
 		case "bots", "bot", "templates":
