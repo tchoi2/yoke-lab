@@ -290,9 +290,12 @@ func TestLiveAttach_PrewarmAndTTLKeepAliveLease(t *testing.T) {
 	}
 	defer prov.Close()
 
+	fv := workspace.NewStoreFenceValidator(ds)
+	fv.Now = nowFn
 	bs := workspace.NewGitBundleStore(workspace.GitBundleStoreConfig{
 		PrivateStoreDir: filepath.Join(tmp, "remote-objects"),
-		FenceValidator:  workspace.NewStoreFenceValidator(ds),
+		FenceValidator:  fv,
+		Now:             nowFn,
 	})
 	bs.SetPersistSnapshots(true)
 	defer bs.Close(ctx)

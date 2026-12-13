@@ -1038,18 +1038,25 @@ func (a *AgentAttachApp) handleKeyLocked(k KeyEvent, pendingAsync *func()) (quit
 func (a *AgentAttachApp) Render(cols, rows int) string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if cols < 40 {
-		cols = 40
+	if cols < 10 {
+		cols = 10
 	}
-	if rows < 10 {
-		rows = 10
+	if rows < 5 {
+		rows = 5
+	}
+
+	singleLine := func(s string) string {
+		s = strings.ReplaceAll(s, "\r\n", " ")
+		s = strings.ReplaceAll(s, "\n", " ")
+		s = strings.ReplaceAll(s, "\r", " ")
+		return s
 	}
 
 	snapStr := "none"
 	lastErr := ""
 	if a.detail.Environment != nil {
 		if a.detail.Environment.LastSnapshotID != "" {
-			snapStr = safeTerm(a.detail.Environment.LastSnapshotID)
+			snapStr = singleLine(safeTerm(a.detail.Environment.LastSnapshotID))
 		}
 		lastErr = safeTerm(a.detail.Environment.LastError)
 	}
@@ -1057,32 +1064,39 @@ func (a *AgentAttachApp) Render(cols, rows int) string {
 	if a.ka != nil && a.ka.Active() {
 		kaTag = " | keepalive:ON"
 	}
-	header := fmt.Sprintf(" %s | %s | phase:%s | snap:%s | $%.4f%s",
+	header := singleLine(fmt.Sprintf(" %s | %s | phase:%s | snap:%s | $%.4f%s",
 		formatAgentDisplayName(a.detail.Agent),
 		formatAgentPlacement(a.detail),
 		a.phase,
 		snapStr,
 		a.detail.Agent.TotalCostUSD,
 		kaTag,
-	)
+	))
+
+	wrapW := cols - 4
+	if wrapW < 8 {
+		wrapW = 8
+	}
 
 	var body []string
 	if a.showSidebar {
 		body = append(body, ansiCyan+"─── Agent Info (press [ to hide) ───"+ansiReset)
 		for _, ln := range strings.Split(formatManagedAgentStatusSummary(a.detail, a.phase, a.ka != nil && a.ka.Active()), "\n") {
-			body = append(body, ansiDim+"  "+ln+ansiReset)
+			body = append(body, ansiDim+"  "+singleLine(ln)+ansiReset)
 		}
 		body = append(body, ansiCyan+"────────────────────────────────────"+ansiReset)
 	}
 	if lastErr != "" {
-		body = append(body, ansiRed+"⚠ last_error: "+lastErr+ansiReset)
+		for idx, ln := range wrapPlainWidth(lastErr, wrapW) {
+			if idx == 0 {
+				body = append(body, ansiRed+"⚠ last_error: "+singleLine(ln)+ansiReset)
+			} else {
+				body = append(body, ansiRed+"  "+singleLine(ln)+ansiReset)
+			}
+		}
 	}
 	if len(a.entries) == 0 && a.liveText == "" {
 		body = append(body, ansiDim+"(Attached live — type a prompt and press Enter; /help for commands; Ctrl-D or /detach to leave running)"+ansiReset)
-	}
-	wrapW := cols - 4
-	if wrapW < 20 {
-		wrapW = 20
 	}
 	for _, e := range a.entries {
 		var prefix string
@@ -1101,29 +1115,29 @@ func (a *AgentAttachApp) Render(cols, rows int) string {
 		wrapped := wrapPlainWidth(e.Text, wrapW)
 		for idx, ln := range wrapped {
 			if idx == 0 {
-				body = append(body, prefix+ln+ansiReset)
+				body = append(body, prefix+singleLine(ln)+ansiReset)
 			} else {
-				body = append(body, "  "+ln)
+				body = append(body, "  "+singleLine(ln))
 			}
 		}
 	}
 	if a.liveText != "" {
 		for idx, ln := range wrapPlainWidth(a.liveText, wrapW) {
 			if idx == 0 {
-				body = append(body, ansiGreen+"agent> "+ansiReset+ln)
+				body = append(body, ansiGreen+"agent> "+ansiReset+singleLine(ln))
 			} else {
-				body = append(body, "  "+ln)
+				body = append(body, "  "+singleLine(ln))
 			}
 		}
 	}
 	if a.liveStatus != "" {
-		body = append(body, ansiDim+"… "+safeTerm(a.liveStatus)+ansiReset)
+		body = append(body, ansiDim+"… "+singleLine(safeTerm(a.liveStatus))+ansiReset)
 	}
 
 	// Reserve 1 header row, 1 divider, 1 composer row, 1 status bar row.
 	viewH := rows - 4
-	if viewH < 3 {
-		viewH = 3
+	if viewH < 1 {
+		viewH = 1
 	}
 	maxScroll := len(body) - viewH
 	if maxScroll < 0 {
@@ -1157,7 +1171,7 @@ func (a *AgentAttachApp) Render(cols, rows int) string {
 	if a.busy {
 		promptHint = "steer> "
 	}
-	comp := promptHint + safeTerm(string(a.composerRunes))
+	comp := singleLine(promptHint + safeTerm(string(a.composerRunes)))
 	sb.WriteString(fitANSICells(comp, cols) + "\n")
 
 	modeBg := ansiBgModeN
@@ -1169,12 +1183,42 @@ func (a *AgentAttachApp) Render(cols, rows int) string {
 		hint = "i:INSERT  [:info  j/k:scroll  Ctrl-C:interrupt  q/Ctrl-D:detach"
 	}
 	if a.toastMsg != "" && time.Now().Before(a.toastExpiresAt) {
-		hint = a.toastMsg
+		hint = singleLine(a.toastMsg)
 	}
 	statusBar := fmt.Sprintf("%s %s %s %s", modeBg, string(a.mode), ansiReset+ansiBgBar+ansiFgMuted, hint)
 	sb.WriteString(fitANSICells(statusBar, cols) + ansiReset)
 	sb.WriteString(ansiSyncEnd)
 	return sb.String()
+}
+
+// formatRawTTYFrame converts LF line endings to CRLF for terminals running in
+// raw mode (where ONLCR is disabled), avoiding staircasing and flicker.
+func formatRawTTYFrame(frame string) string {
+	normalized := strings.ReplaceAll(frame, "\r\n", "\n")
+	return strings.ReplaceAll(normalized, "\n", "\r\n")
+}
+
+// rawTTYFrameWriter writes full-screen frames to a raw-mode TTY while skipping
+// identical consecutive frames unless force is set (e.g. on SIGWINCH).
+type rawTTYFrameWriter struct {
+	out       io.Writer
+	lastFrame string
+	lastCols  int
+	lastRows  int
+}
+
+func (w *rawTTYFrameWriter) WriteFrame(frame string, cols, rows int, force bool) (bool, error) {
+	rawFrame := formatRawTTYFrame(frame)
+	if !force && cols == w.lastCols && rows == w.lastRows && rawFrame == w.lastFrame {
+		return false, nil
+	}
+	if _, err := io.WriteString(w.out, rawFrame); err != nil {
+		return false, err
+	}
+	w.lastFrame = rawFrame
+	w.lastCols = cols
+	w.lastRows = rows
+	return true, nil
 }
 
 // RunManagedAgentAttach connects the interactive TUI (full-screen Vim mode by default,
@@ -1345,14 +1389,15 @@ func runManagedAgentSplitTUI(
 	signal.Notify(sigWinch, syscall.SIGWINCH)
 	defer signal.Stop(sigWinch)
 
-	renderNow := func() {
+	frameWriter := &rawTTYFrameWriter{out: outFile}
+	renderNow := func(force bool) {
 		cols, rows, err := term.GetSize(int(outFile.Fd()))
-		if err != nil || cols < 40 || rows < 10 {
+		if err != nil || cols <= 0 || rows <= 0 {
 			cols, rows = 100, 30
 		}
-		_, _ = io.WriteString(outFile, app.Render(cols, rows))
+		_, _ = frameWriter.WriteFrame(app.Render(cols, rows), cols, rows, force)
 	}
-	renderNow()
+	renderNow(true)
 
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
@@ -1362,16 +1407,16 @@ func runManagedAgentSplitTUI(
 		case <-runCtx.Done():
 			return nil
 		case <-sigWinch:
-			renderNow()
+			renderNow(true)
 		case <-redrawCh:
-			renderNow()
+			renderNow(false)
 		case <-ticker.C:
-			renderNow()
+			renderNow(false)
 		case k := <-keyCh:
 			if app.HandleKey(k) {
 				return nil
 			}
-			renderNow()
+			renderNow(false)
 		}
 	}
 }

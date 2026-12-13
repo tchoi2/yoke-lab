@@ -742,3 +742,84 @@ func TestAgentAttachApp_ForwardsExpectedTurnOnInterruptAndCtrlC(t *testing.T) {
 		t.Fatalf("interrupt expected_turn sequence = %v, want %v", got, want)
 	}
 }
+
+func TestAgentAttach_RawTTYFrameCRLFAndDeduplication(t *testing.T) {
+	raw := formatRawTTYFrame("line1\nline2\r\nline3")
+	if raw != "line1\r\nline2\r\nline3" {
+		t.Fatalf("formatRawTTYFrame = %q, want CRLF without doubled CR", raw)
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '\n' && (i == 0 || raw[i-1] != '\r') {
+			t.Fatalf("found bare LF at index %d in %q", i, raw)
+		}
+	}
+
+	var buf bytes.Buffer
+	w := &rawTTYFrameWriter{out: &buf}
+	wrote, err := w.WriteFrame("a\nb", 80, 24, false)
+	if err != nil || !wrote {
+		t.Fatalf("first WriteFrame: wrote=%v err=%v", wrote, err)
+	}
+	firstLen := buf.Len()
+	if firstLen == 0 || buf.String() != "a\r\nb" {
+		t.Fatalf("first buffer = %q, want %q", buf.String(), "a\r\nb")
+	}
+
+	// Identical consecutive frame (e.g. 250ms idle tick) must write 0 bytes.
+	wrote, err = w.WriteFrame("a\nb", 80, 24, false)
+	if err != nil || wrote || buf.Len() != firstLen {
+		t.Fatalf("duplicate WriteFrame: wrote=%v err=%v len=%d want %d", wrote, err, buf.Len(), firstLen)
+	}
+
+	// Force redraw (e.g. SIGWINCH) writes even when content matches.
+	wrote, err = w.WriteFrame("a\nb", 80, 24, true)
+	if err != nil || !wrote || buf.Len() != 2*firstLen {
+		t.Fatalf("forced WriteFrame: wrote=%v err=%v len=%d want %d", wrote, err, buf.Len(), 2*firstLen)
+	}
+
+	// Changed content writes immediately.
+	wrote, err = w.WriteFrame("a\nc", 80, 24, false)
+	if err != nil || !wrote {
+		t.Fatalf("changed WriteFrame: wrote=%v err=%v", wrote, err)
+	}
+}
+
+func TestAgentAttach_RenderExactRowCountWithMultilineErrorAndStatus(t *testing.T) {
+	detail := store.AgentDetail{
+		Agent: store.Agent{
+			ID:      "agt_flicker_test",
+			Name:    "demo\nname",
+			State:   store.AgentStateIdleWarm,
+			Harness: "tawl-native",
+		},
+		Environment: &store.Environment{
+			ID:             "env_1",
+			Kind:           store.EnvKindRemoteSandbox,
+			DriverName:     "remote",
+			State:          "running",
+			LastSnapshotID: "snap_1234",
+			LastError:      "line one of error\nline two of error\nline three",
+		},
+	}
+	app := NewAgentAttachApp(nil, detail, nil)
+	app.mu.Lock()
+	app.liveStatus = "running tool\nwith newline"
+	app.toastMsg = "toast\nwith newline"
+	app.toastExpiresAt = time.Now().Add(5 * time.Second)
+	app.composerRunes = []rune("draft\nline2")
+	app.mu.Unlock()
+
+	for _, dims := range [][2]int{{80, 24}, {120, 35}, {30, 8}} {
+		cols, rows := dims[0], dims[1]
+		frame := app.Render(cols, rows)
+		gotNewlines := strings.Count(frame, "\n")
+		if gotNewlines != rows-1 {
+			t.Fatalf("Render(%d,%d) emitted %d newlines (%d lines), want %d newlines (%d exact rows)",
+				cols, rows, gotNewlines, gotNewlines+1, rows-1, rows)
+		}
+		raw := formatRawTTYFrame(frame)
+		if strings.Count(raw, "\r\n") != rows-1 {
+			t.Fatalf("formatRawTTYFrame(%d,%d) CRLF count = %d, want %d", cols, rows, strings.Count(raw, "\r\n"), rows-1)
+		}
+	}
+}
