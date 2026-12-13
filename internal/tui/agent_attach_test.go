@@ -667,3 +667,78 @@ func (w *bytesPipeWriter) Close() error {
 	w.w.cond.Broadcast()
 	return nil
 }
+
+func TestAgentAttachApp_ForwardsExpectedTurnOnInterruptAndCtrlC(t *testing.T) {
+	var (
+		mu            sync.Mutex
+		expectedTurns []int
+		detailTurnSeq = 4
+	)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/agents/agt_turn/interrupt":
+			var req api.InterruptAgentRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			expectedTurns = append(expectedTurns, req.ExpectedTurn)
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "interrupted"})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/agents/agt_turn":
+			_ = json.NewEncoder(w).Encode(store.AgentDetail{
+				Agent:          store.Agent{ID: "agt_turn", Name: "turn-worker", State: store.AgentStateActive, Harness: "tawl-native"},
+				CurrentTurnSeq: detailTurnSeq,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	cli := api.NewRemoteClient(ts.URL, "")
+	det := store.AgentDetail{
+		Agent:          store.Agent{ID: "agt_turn", Name: "turn-worker", State: store.AgentStateActive, Harness: "tawl-native"},
+		CurrentTurnSeq: 2,
+	}
+	app := NewAgentAttachApp(cli, det, nil)
+	app.onAsync = func(fn func()) { fn() }
+
+	if app.TurnSeq() != 2 {
+		t.Fatalf("initial TurnSeq() = %d, want 2", app.TurnSeq())
+	}
+
+	// 1. Ctrl-C in NORMAL mode sends expected_turn=2 (from GetAgent CurrentTurnSeq).
+	app.HandleKey(KeyEvent{Kind: KeyEsc})
+	app.HandleKey(KeyEvent{Kind: KeyCtrlC})
+
+	// 2. SSE event advances turn_seq -> 3; /interrupt in INSERT mode sends expected_turn=3.
+	app.ApplyStreamEvent(orchestrator.AgentStreamEvent{
+		Epoch:   "ep1",
+		Seq:     5,
+		Type:    orchestrator.StreamEventRunStart,
+		AgentID: "agt_turn",
+		TurnSeq: 3,
+	})
+	if app.TurnSeq() != 3 {
+		t.Fatalf("after SSE TurnSeq() = %d, want 3", app.TurnSeq())
+	}
+	app.HandleKey(KeyEvent{Kind: KeyRune, Rune: 'i'})
+	for _, r := range "/interrupt" {
+		app.HandleKey(KeyEvent{Kind: KeyRune, Rune: r})
+	}
+	app.HandleKey(KeyEvent{Kind: KeyEnter})
+
+	// 3. After /interrupt refreshed detail (CurrentTurnSeq=4), Ctrl-C sends expected_turn=4.
+	if app.TurnSeq() != 4 {
+		t.Fatalf("after GetAgent refresh TurnSeq() = %d, want 4", app.TurnSeq())
+	}
+	app.HandleKey(KeyEvent{Kind: KeyEsc})
+	app.HandleKey(KeyEvent{Kind: KeyCtrlC})
+
+	mu.Lock()
+	got := append([]int(nil), expectedTurns...)
+	mu.Unlock()
+	want := []int{2, 3, 4}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
+		t.Fatalf("interrupt expected_turn sequence = %v, want %v", got, want)
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/tchoi2/tawl/internal/adapter"
 	"github.com/tchoi2/tawl/internal/agentproc"
+	"github.com/tchoi2/tawl/internal/provider"
 	"github.com/tchoi2/tawl/internal/spec"
 	"github.com/tchoi2/tawl/internal/store"
 	"github.com/tchoi2/tawl/pkg/sandboxdriver"
@@ -261,6 +262,11 @@ func (o *Orchestrator) SpawnManagedAgent(ctx context.Context, req SpawnRequest) 
 	if budgetUSD == 0 && resolved.Spec.Execution.Budget.USDPerTask > 0 {
 		budgetUSD = resolved.Spec.Execution.Budget.USDPerTask
 	}
+	if warn, berr := o.checkUntrackedModelBudget(ctx, compiled.Profile.Model, agentID, parentID, budgetUSD, false); berr != nil {
+		return SpawnResult{}, berr
+	} else if warn != "" {
+		compiled.Warnings = append(compiled.Warnings, warn)
+	}
 	accessMode := firstNonEmpty(strings.TrimSpace(req.AccessMode), map[bool]string{true: "ro", false: "rw"}[strings.EqualFold(strings.TrimSpace(resolved.Spec.Payload.PermissionMode), "plan")])
 	var foundingTask *store.Task
 	prompt, sender := strings.TrimSpace(req.Prompt), firstNonEmpty(strings.TrimSpace(req.SenderID), parentID)
@@ -297,6 +303,82 @@ func (o *Orchestrator) SpawnManagedAgent(ctx context.Context, req SpawnRequest) 
 		FoundingTaskID:      detail.Agent.FoundingTaskID,
 		DirtyCheckoutNotice: dirtyCheckoutNotice,
 	}, nil
+}
+
+func (o *Orchestrator) effectiveBudgetReason(agentID, parentID string, agentBudgetUSD float64) string {
+	if o.cfg.DailyBudgetUSD > 0 {
+		return fmt.Sprintf("daily_budget_usd=$%.4f", o.cfg.DailyBudgetUSD)
+	}
+	if agentBudgetUSD > 0 {
+		return fmt.Sprintf("agent budget_usd=$%.4f", agentBudgetUSD)
+	}
+	if o.cfg.Store == nil {
+		return ""
+	}
+	cur := strings.TrimSpace(parentID)
+	if cur == "" && strings.TrimSpace(agentID) != "" {
+		if pid, err := o.cfg.Store.GetAgentParentID(agentID); err == nil {
+			cur = strings.TrimSpace(pid)
+		}
+	}
+	visited := make(map[string]bool)
+	for hop := 0; cur != "" && hop < 32 && !visited[cur]; hop++ {
+		visited[cur] = true
+		if anc, err := o.cfg.Store.GetAgent(cur); err == nil && anc.BudgetUSD > 0 {
+			return fmt.Sprintf("ancestor %s budget_usd=$%.4f", anc.ID, anc.BudgetUSD)
+		}
+		pid, err := o.cfg.Store.GetAgentParentID(cur)
+		if err != nil {
+			break
+		}
+		cur = strings.TrimSpace(pid)
+	}
+	return ""
+}
+
+func (o *Orchestrator) checkUntrackedModelBudget(ctx context.Context, model, agentID, parentID string, agentBudgetUSD float64, perTurn bool) (string, error) {
+	m := strings.TrimSpace(model)
+	if m == "" {
+		m = strings.TrimSpace(o.cfg.DefaultModel)
+	}
+	if m == "" {
+		return "", nil
+	}
+	kind, _ := provider.ClassifyModelPricing(ctx, o.cfg.Provider, m)
+	if kind != provider.PricingUntracked {
+		return "", nil
+	}
+	budgetReason := o.effectiveBudgetReason(agentID, parentID, agentBudgetUSD)
+	if budgetReason == "" {
+		return "", nil
+	}
+	if !o.cfg.AllowUntrackedCost {
+		return "", fmt.Errorf("model %q has unknown pricing and cannot run under configured budget (%s); set allow_untracked_cost = true to opt in: %w",
+			m, budgetReason, store.ErrUntrackedModelBudgetBlocked)
+	}
+	warn := fmt.Sprintf("model %q has unknown pricing running under configured budget (%s) with allow_untracked_cost=true", m, budgetReason)
+	if perTurn {
+		fmt.Fprintf(os.Stderr, "tawl: WARNING: agent %s: %s\n", agentID, warn)
+		if o.cfg.Store != nil && strings.TrimSpace(agentID) != "" {
+			_, _ = o.cfg.Store.RecordAgentEvent(agentID, "untracked_cost.warning", warn, o.now())
+		}
+		if o.cfg.EventSink != nil {
+			o.cfg.EventSink.EmitEvent(adapter.Event{
+				SchemaVersion: adapter.SchemaVersionC6,
+				Timestamp:     o.now(),
+				Layer:         adapter.LayerHarness,
+				Type:          "budget.untracked_model_warning",
+				AgentID:       agentID,
+				Trusted:       true,
+				Payload: map[string]any{
+					"model":   m,
+					"budget":  budgetReason,
+					"message": warn,
+				},
+			})
+		}
+	}
+	return warn, nil
 }
 
 func isoRank(level string) int {

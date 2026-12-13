@@ -41,6 +41,16 @@ func TestSanitizeForTerminalControlsAndBidi(t *testing.T) {
 			in:   string([]byte{'a', 0xff, 0xfe, 'b'}),
 			want: `a\xff\xfeb`,
 		},
+		{
+			name: "line_and_paragraph_separators",
+			in:   "line1\u2028line2\u2029para",
+			want: `line1\u2028line2\u2029para`,
+		},
+		{
+			name: "zero_width_and_bom",
+			in:   "\ufeffab\u200bc\u200cd\u200de",
+			want: `\ufeffab\u200bc\u200cd\u200de`,
+		},
 	}
 
 	for _, tc := range cases {
@@ -49,7 +59,10 @@ func TestSanitizeForTerminalControlsAndBidi(t *testing.T) {
 			if got != tc.want {
 				t.Fatalf("SanitizeForTerminal(%q)\n got: %q\nwant: %q", tc.in, got, tc.want)
 			}
-			for _, bad := range []string{"\x1b", "\r", "\x07", "\u202e", "\u2066", "\u2067", "\u2068", "\u2069", "\u200e", "\u200f", "\u061c"} {
+			for _, bad := range []string{
+				"\x1b", "\r", "\x07", "\u202e", "\u2066", "\u2067", "\u2068", "\u2069",
+				"\u200e", "\u200f", "\u061c", "\u2028", "\u2029", "\u200b", "\u200c", "\u200d", "\ufeff",
+			} {
 				if strings.Contains(got, bad) {
 					t.Fatalf("sanitized output still contains raw control %q: %q", bad, got)
 				}

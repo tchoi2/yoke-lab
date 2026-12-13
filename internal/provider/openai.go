@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -51,29 +52,64 @@ func normalizeOAICallID(id string) string {
 }
 
 func estimateOpenAICostUSD(wireModel string, inTok, cachedTok, outTok int) float64 {
-	low := strings.ToLower(wireModel)
-	inRate, cachedRate, outRate := 2.00, 0.50, 8.00 // default GPT-4.1 / o3 tier per 1M
+	cost, _ := estimateOpenAICost(wireModel, inTok, cachedTok, outTok)
+	return cost
+}
+
+// estimateOpenAICost computes an estimated USD cost for known priced model families.
+// Unrecognized/self-hosted model names return (0.0, false) instead of fabricating GPT-4.1 rates.
+func estimateOpenAICost(wireModel string, inTok, cachedTok, outTok int) (float64, bool) {
+	low := strings.ToLower(strings.TrimSpace(wireModel))
+	// Strip optional leading gateway vendor segment (e.g. "openai/gpt-5.4", "anthropic/claude-sonnet-4-6", "google/gemini-2.5-pro").
+	for _, prefix := range []string{"openai/", "anthropic/", "google/", "vertex/", "azure/"} {
+		if strings.HasPrefix(low, prefix) {
+			low = strings.TrimPrefix(low, prefix)
+			break
+		}
+	}
+
+	var inRate, cachedRate, outRate float64
 	switch {
 	case strings.Contains(low, "6.2-astra") || strings.Contains(low, "6-astra"):
 		inRate, cachedRate, outRate = 8.00, 0.40, 40.00
 	case strings.Contains(low, "6.2-sol") || strings.Contains(low, "6.1-sol") || strings.Contains(low, "6-sol"):
 		inRate, cachedRate, outRate = 2.00, 0.10, 10.00
-	case strings.Contains(low, "mini") || strings.Contains(low, "nano"):
-		inRate, cachedRate, outRate = 0.40, 0.10, 1.60
-	case strings.HasPrefix(low, "gpt-5.4"):
+	case strings.HasPrefix(low, "gpt-5.4") && !strings.Contains(low, "mini") && !strings.Contains(low, "nano"):
 		inRate, cachedRate, outRate = 2.50, 0.625, 10.00
+	case strings.HasPrefix(low, "gpt-5") && (strings.Contains(low, "mini") || strings.Contains(low, "nano")):
+		inRate, cachedRate, outRate = 0.40, 0.10, 1.60
 	case strings.HasPrefix(low, "gpt-5"):
 		inRate, cachedRate, outRate = 1.25, 0.125, 10.00
+	case (strings.HasPrefix(low, "gpt-4.1") || strings.HasPrefix(low, "gpt-4o") ||
+		strings.HasPrefix(low, "o1") || strings.HasPrefix(low, "o3") || strings.HasPrefix(low, "o4")) &&
+		(strings.Contains(low, "mini") || strings.Contains(low, "nano")):
+		inRate, cachedRate, outRate = 0.40, 0.10, 1.60
 	case strings.HasPrefix(low, "o1"):
 		inRate, cachedRate, outRate = 15.00, 7.50, 60.00
+	case strings.HasPrefix(low, "gpt-4.1") || strings.HasPrefix(low, "gpt-4o") ||
+		strings.HasPrefix(low, "o3") || strings.HasPrefix(low, "o4") ||
+		strings.HasPrefix(low, "chatgpt-4o") || strings.HasPrefix(low, "codex"):
+		inRate, cachedRate, outRate = 2.00, 0.50, 8.00
+	case strings.HasPrefix(low, "claude-opus") || strings.Contains(low, "claude-3-opus"):
+		inRate, cachedRate, outRate = 15.00, 1.50, 75.00
+	case strings.HasPrefix(low, "claude-haiku") || strings.Contains(low, "claude-3-5-haiku") || strings.Contains(low, "claude-3-haiku"):
+		inRate, cachedRate, outRate = 0.80, 0.08, 4.00
+	case strings.HasPrefix(low, "claude-sonnet") || strings.HasPrefix(low, "claude-"):
+		inRate, cachedRate, outRate = 3.00, 0.30, 15.00
+	case strings.HasPrefix(low, "gemini-"):
+		return EstimateCostUSD(low, inTok, cachedTok, outTok), true
+	default:
+		return 0.0, false
 	}
+
 	uncachedIn := inTok - cachedTok
 	if uncachedIn < 0 {
 		uncachedIn = 0
 	}
-	return (float64(uncachedIn)/1_000_000.0)*inRate +
+	cost := (float64(uncachedIn)/1_000_000.0)*inRate +
 		(float64(cachedTok)/1_000_000.0)*cachedRate +
 		(float64(outTok)/1_000_000.0)*outRate
+	return cost, true
 }
 
 const defaultDiscoverTimeout = 2500 * time.Millisecond
@@ -105,6 +141,12 @@ func formatProviderLabel(name string) string {
 	return b.String()
 }
 
+type discoveredModelPricing struct {
+	capacityBilled bool
+	reason         string
+	billing        string
+}
+
 type OpenAIProvider struct {
 	providerName    string
 	baseURL         string
@@ -113,6 +155,10 @@ type OpenAIProvider struct {
 	isLocal         bool
 	httpClient      *http.Client
 	discoverTimeout time.Duration
+
+	pricingMu         sync.RWMutex
+	discoveredPricing map[string]discoveredModelPricing
+	discoveredOnce    bool
 }
 
 // SetModelsURL overrides the default <baseURL>/models endpoint used by DiscoverModels.
@@ -172,14 +218,26 @@ func (p *OpenAIProvider) DiscoverModels(ctx context.Context) ([]ModelSpec, error
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 
+	type discoveredAccessEntry struct {
+		CostTracked      *bool  `json:"costTracked"`
+		CostTrackedSnake *bool  `json:"cost_tracked"`
+		Billing          string `json:"billing"`
+	}
 	type discoveredItem struct {
-		ID               string `json:"id"`
-		ContextWindow    int    `json:"context_window"`
-		ContextLength    int    `json:"context_length"`
-		MaxModelLen      int    `json:"max_model_len"`
-		MaxContextLength int    `json:"max_context_length"`
-		MaxInputTokens   int    `json:"max_input_tokens"`
-		Status           *struct {
+		ID               string                  `json:"id"`
+		ContextWindow    int                     `json:"context_window"`
+		ContextLength    int                     `json:"context_length"`
+		MaxModelLen      int                     `json:"max_model_len"`
+		MaxContextLength int                     `json:"max_context_length"`
+		MaxInputTokens   int                     `json:"max_input_tokens"`
+		CostTracked      *bool                   `json:"costTracked"`
+		CostTrackedSnake *bool                   `json:"cost_tracked"`
+		Billing          string                  `json:"billing"`
+		Access           []discoveredAccessEntry `json:"access"`
+		APIs             []struct {
+			Access []discoveredAccessEntry `json:"access"`
+		} `json:"apis"`
+		Status *struct {
 			Value string `json:"value"`
 		} `json:"status"`
 	}
@@ -199,8 +257,70 @@ func (p *OpenAIProvider) DiscoverModels(ctx context.Context) ([]ModelSpec, error
 		items = parsed.Models
 	}
 
+	classifyPricing := func(item discoveredItem) discoveredModelPricing {
+		topBilling := strings.ToLower(strings.TrimSpace(item.Billing))
+		if topBilling == "capacity" {
+			return discoveredModelPricing{capacityBilled: true, reason: "capacity", billing: "capacity"}
+		}
+		topTracked := item.CostTracked
+		if topTracked == nil {
+			topTracked = item.CostTrackedSnake
+		}
+		if topTracked != nil {
+			if !*topTracked {
+				return discoveredModelPricing{capacityBilled: true, reason: "cost_tracked=false", billing: topBilling}
+			}
+			return discoveredModelPricing{capacityBilled: false, billing: topBilling}
+		}
+
+		var allAccess []discoveredAccessEntry
+		allAccess = append(allAccess, item.Access...)
+		for _, apiEntry := range item.APIs {
+			allAccess = append(allAccess, apiEntry.Access...)
+		}
+		if len(allAccess) == 0 {
+			return discoveredModelPricing{billing: topBilling}
+		}
+
+		sawTrackedFlag := false
+		anyTrackedTrue := false
+		anyCapacity := false
+		for _, acc := range allAccess {
+			ab := strings.ToLower(strings.TrimSpace(acc.Billing))
+			if ab == "capacity" {
+				anyCapacity = true
+			}
+			ct := acc.CostTracked
+			if ct == nil {
+				ct = acc.CostTrackedSnake
+			}
+			if ct != nil {
+				sawTrackedFlag = true
+				if *ct {
+					anyTrackedTrue = true
+				}
+			}
+		}
+		if sawTrackedFlag && !anyTrackedTrue {
+			reason := "cost_tracked=false"
+			billing := topBilling
+			if anyCapacity {
+				reason = "capacity"
+				if billing == "" {
+					billing = "capacity"
+				}
+			}
+			return discoveredModelPricing{capacityBilled: true, reason: reason, billing: billing}
+		}
+		if anyCapacity && !anyTrackedTrue {
+			return discoveredModelPricing{capacityBilled: true, reason: "capacity", billing: "capacity"}
+		}
+		return discoveredModelPricing{billing: topBilling}
+	}
+
 	provLabel := formatProviderLabel(p.providerName)
 	seen := make(map[string]bool, len(items))
+	pricingMap := make(map[string]discoveredModelPricing, len(items)*2)
 	var specs []ModelSpec
 	for _, item := range items {
 		rawID := strings.TrimSpace(item.ID)
@@ -215,6 +335,10 @@ func (p *OpenAIProvider) DiscoverModels(ctx context.Context) ([]ModelSpec, error
 			continue
 		}
 		seen[key] = true
+
+		pricing := classifyPricing(item)
+		pricingMap[strings.ToLower(rawID)] = pricing
+		pricingMap[key] = pricing
 
 		win := item.ContextWindow
 		if win <= 0 {
@@ -243,6 +367,7 @@ func (p *OpenAIProvider) DiscoverModels(ctx context.Context) ([]ModelSpec, error
 		if !p.isLocal {
 			efforts = []string{"low", "medium", "high"}
 		}
+		_, knownPrice := estimateOpenAICost(rawID, 0, 0, 0)
 		specs = append(specs, ModelSpec{
 			ID:               fullID,
 			Provider:         p.providerName,
@@ -252,8 +377,15 @@ func (p *OpenAIProvider) DiscoverModels(ctx context.Context) ([]ModelSpec, error
 			Efforts:          efforts,
 			DefaultEffort:    "high",
 			Available:        true,
+			Billing:          pricing.billing,
+			CapacityBilled:   pricing.capacityBilled,
+			CostUntracked:    !pricing.capacityBilled && !p.isLocal && !knownPrice,
 		})
 	}
+	p.pricingMu.Lock()
+	p.discoveredPricing = pricingMap
+	p.discoveredOnce = true
+	p.pricingMu.Unlock()
 	// Put loaded models first for instant zero-swap latency, then sort cleanly by ID.
 	sort.SliceStable(specs, func(i, j int) bool {
 		li := strings.HasSuffix(specs[i].Label, "●")
@@ -650,17 +782,87 @@ func (p *OpenAIProvider) GenerateStream(ctx context.Context, req GenerateRequest
 		}
 	}
 
-	cost := 0.0
-	if !p.isLocal {
-		cost = estimateOpenAICostUSD(wireModel, inTok, cachedTok, outTok)
-	}
+	cost, pricingKind, reason := p.computeCost(ctx, wireModel, req.Model, inTok, cachedTok, outTok)
 	return GenerateResult{
-		Parts:        parts,
-		InputTokens:  inTok,
-		CachedTokens: cachedTok,
-		OutputTokens: outTok,
-		CostUSD:      cost,
+		Parts:               parts,
+		InputTokens:         inTok,
+		CachedTokens:        cachedTok,
+		OutputTokens:        outTok,
+		CostUSD:             cost,
+		PricingKind:         pricingKind,
+		CostUntracked:       pricingKind == PricingUntracked,
+		CostUntrackedReason: reason,
 	}, nil
+}
+
+// ClassifyModelPricing classifies model as PricingTracked, PricingCapacityBilled, or PricingUntracked,
+// lazily querying models_url if configured and not yet discovered.
+func (p *OpenAIProvider) ClassifyModelPricing(ctx context.Context, model string) (PricingKind, string) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	_, wireModel := SplitProviderModel(model)
+	if wireModel == "" {
+		wireModel = strings.TrimSpace(model)
+	}
+	if meta, ok := p.lookupDiscoveredPricing(ctx, wireModel, model); ok && meta.capacityBilled {
+		return PricingCapacityBilled, meta.reason
+	}
+	if p.isLocal {
+		return PricingTracked, ""
+	}
+	if _, known := estimateOpenAICost(wireModel, 0, 0, 0); known {
+		return PricingTracked, ""
+	}
+	return PricingUntracked, "unknown_model"
+}
+
+func (p *OpenAIProvider) lookupDiscoveredPricing(ctx context.Context, wireModel, fullModel string) (discoveredModelPricing, bool) {
+	p.pricingMu.RLock()
+	discovered := p.discoveredOnce
+	var meta discoveredModelPricing
+	var found bool
+	if p.discoveredPricing != nil {
+		if m, ok := p.discoveredPricing[strings.ToLower(strings.TrimSpace(wireModel))]; ok {
+			meta, found = m, true
+		} else if m, ok := p.discoveredPricing[strings.ToLower(strings.TrimSpace(fullModel))]; ok {
+			meta, found = m, true
+		}
+	}
+	p.pricingMu.RUnlock()
+	if found || discovered || p.modelsURL == "" {
+		return meta, found
+	}
+	// Lazily populate pricing metadata from models_url if GenerateStream/Classify ran before DiscoverModels.
+	if _, err := p.DiscoverModels(ctx); err != nil {
+		p.pricingMu.Lock()
+		p.discoveredOnce = true
+		p.pricingMu.Unlock()
+		return discoveredModelPricing{}, false
+	}
+	p.pricingMu.RLock()
+	defer p.pricingMu.RUnlock()
+	if m, ok := p.discoveredPricing[strings.ToLower(strings.TrimSpace(wireModel))]; ok {
+		return m, true
+	}
+	if m, ok := p.discoveredPricing[strings.ToLower(strings.TrimSpace(fullModel))]; ok {
+		return m, true
+	}
+	return discoveredModelPricing{}, false
+}
+
+func (p *OpenAIProvider) computeCost(ctx context.Context, wireModel, fullModel string, inTok, cachedTok, outTok int) (cost float64, kind PricingKind, reason string) {
+	if meta, ok := p.lookupDiscoveredPricing(ctx, wireModel, fullModel); ok && meta.capacityBilled {
+		return 0.0, PricingCapacityBilled, meta.reason
+	}
+	if p.isLocal {
+		return 0.0, PricingTracked, ""
+	}
+	est, known := estimateOpenAICost(wireModel, inTok, cachedTok, outTok)
+	if !known {
+		return 0.0, PricingUntracked, "unknown_model"
+	}
+	return est, PricingTracked, ""
 }
 
 // generateResponsesStream executes OpenAI's /v1/responses SSE protocol for GPT-6.2 Astra/Sol, Codex, and Pro reasoning models,
@@ -973,11 +1175,15 @@ func (p *OpenAIProvider) generateResponsesStream(ctx context.Context, apiKey, wi
 		parts = append(parts, store.MessagePart{FunctionCall: &fc})
 	}
 
+	cost, pricingKind, reason := p.computeCost(ctx, wireModel, req.Model, inTok, cachedTok, outTok)
 	return GenerateResult{
-		Parts:        parts,
-		InputTokens:  inTok,
-		CachedTokens: cachedTok,
-		OutputTokens: outTok,
-		CostUSD:      estimateOpenAICostUSD(wireModel, inTok, cachedTok, outTok),
+		Parts:               parts,
+		InputTokens:         inTok,
+		CachedTokens:        cachedTok,
+		OutputTokens:        outTok,
+		CostUSD:             cost,
+		PricingKind:         pricingKind,
+		CostUntracked:       pricingKind == PricingUntracked,
+		CostUntrackedReason: reason,
 	}, nil
 }

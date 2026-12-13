@@ -1,0 +1,233 @@
+package main
+
+import (
+	"bytes"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/tchoi2/tawl/internal/api"
+	"github.com/tchoi2/tawl/internal/sessionmanager"
+	"github.com/tchoi2/tawl/internal/store"
+)
+
+func TestWriteAgentInspectConciseDefaultVsVerboseAndColor(t *testing.T) {
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	fullSHA256 := strings.Repeat("ab", 32) // 64-char lowercase hex OID
+	shortSHA := fullSHA256[:12]
+
+	detail := store.AgentDetail{
+		Agent: store.Agent{
+			ID:                  "agt_polish_1",
+			Name:                "polish-worker",
+			Kind:                "worker",
+			Harness:             "tawl-native",
+			Origin:              store.AgentOriginManaged,
+			StateSource:         store.StateSourceSupervised,
+			State:               store.AgentStateIdleWarm,
+			ActiveSessionID:     "ses_internal_99",
+			TotalCostUSD:        0,
+			CostUntracked:       true,
+			CostUntrackedModels: []string{"gw/custom-vl"},
+		},
+		Mount: &store.WorkspaceMount{
+			WorkspaceID:    "ws_agt_polish_1",
+			EnvironmentID:  "env_agt_polish_1",
+			IsolationLevel: "I3",
+			AccessMode:     "rw",
+		},
+		Environment: &store.Environment{
+			ID:             "env_agt_polish_1",
+			WorkspaceID:    "ws_agt_polish_1",
+			Kind:           store.EnvKindRemoteSandbox,
+			DriverName:     "remote-drv",
+			SandboxID:      "sb_polish_1",
+			RemoteRef:      "ref_internal_1",
+			LastSnapshotID: "snap_01",
+			EgressProfile:  "restricted",
+			RepoRef:        fullSHA256,
+			State:          "running",
+		},
+		Tasks: []store.Task{
+			{
+				ID:        "tsk_1",
+				AgentID:   "agt_polish_1",
+				Status:    store.TaskStatusCompleted,
+				Prompt:    "Analyze the repository layout and report all failing tests cleanly",
+				CreatedAt: now.Add(-2 * time.Minute).Format(time.RFC3339Nano),
+			},
+		},
+	}
+
+	// 1. Default non-verbose, non-TTY: concise short SHA, relative time, prompt preview, untracked cost, no internal IDs, no ANSI.
+	var defBuf bytes.Buffer
+	writeAgentInspectWithOptions(&defBuf, detail, agentInspectOptions{
+		Verbose: false,
+		Color:   false,
+		Now:     now,
+	})
+	defOut := defBuf.String()
+	for _, want := range []string{
+		"Agent:   agt_polish_1 (polish-worker)",
+		"Cost: untracked (gw/custom-vl)",
+		"Environment: kind=remote_sandbox state=running",
+		"Isolation:     I3 (rw)",
+		"Repo ref:      " + shortSHA,
+		"tsk_1 [completed] 2m ago  Analyze the repository layout",
+	} {
+		if !strings.Contains(defOut, want) {
+			t.Fatalf("default inspect missing %q:\n%s", want, defOut)
+		}
+	}
+	for _, hidden := range []string{
+		"ws_agt_polish_1",
+		"env_agt_polish_1",
+		"ref_internal_1",
+		"ses_internal_99",
+		fullSHA256,
+		"\x1b[",
+	} {
+		if strings.Contains(defOut, hidden) {
+			t.Fatalf("default inspect should NOT contain %q:\n%s", hidden, defOut)
+		}
+	}
+
+	// 2. Verbose mode: full internal IDs, full 64-char SHA, full RFC3339 timestamp, Mount line.
+	var verbBuf bytes.Buffer
+	writeAgentInspectWithOptions(&verbBuf, detail, agentInspectOptions{
+		Verbose: true,
+		Color:   false,
+		Now:     now,
+	})
+	verbOut := verbBuf.String()
+	for _, want := range []string{
+		"Session: ses_internal_99",
+		"Environment: env_agt_polish_1 kind=remote_sandbox state=running",
+		"Remote ref:    ref_internal_1",
+		"Workspace:     ws_agt_polish_1",
+		"Repo ref:      " + fullSHA256,
+		"Mount:   ws=ws_agt_polish_1 env=env_agt_polish_1 isolation=I3 mode=rw",
+		now.Add(-2 * time.Minute).Format(time.RFC3339Nano),
+	} {
+		if !strings.Contains(verbOut, want) {
+			t.Fatalf("verbose inspect missing %q:\n%s", want, verbOut)
+		}
+	}
+
+	// 3. Color badge only when Color=true; NO_COLOR suppresses shouldUseColor.
+	var colBuf bytes.Buffer
+	writeAgentInspectWithOptions(&colBuf, detail, agentInspectOptions{
+		Verbose: false,
+		Color:   true,
+		Now:     now,
+	})
+	if !strings.Contains(colBuf.String(), "\x1b[36midle_warm\x1b[0m") {
+		t.Fatalf("expected colored state badge when Color=true, got:\n%q", colBuf.String())
+	}
+	t.Setenv("NO_COLOR", "1")
+	if shouldUseColor(&colBuf) {
+		t.Fatal("shouldUseColor must return false for non-TTY buffer and when NO_COLOR is set")
+	}
+}
+
+func TestFormatCostDisplayAndStatusUntrackedVisibility(t *testing.T) {
+	if got := formatCostDisplay(0.0, false, nil, false, nil); got != "$0.0000" {
+		t.Fatalf("tracked $0 = %q, want $0.0000", got)
+	}
+	if got := formatCostDisplay(0.0, true, []string{"gw/cap-model"}, false, nil); got != "capacity-billed ($0) (gw/cap-model)" {
+		t.Fatalf("capacity $0 = %q", got)
+	}
+	if got := formatCostDisplay(0.1234, true, []string{"gw/cap-model"}, false, nil); got != "$0.1234 + capacity-billed (gw/cap-model)" {
+		t.Fatalf("mixed tracked + capacity = %q", got)
+	}
+	if got := formatCostDisplay(0.0, false, nil, true, []string{"gw/unknown-model"}); got != "untracked (gw/unknown-model)" {
+		t.Fatalf("untracked $0 = %q", got)
+	}
+	if got := formatCostDisplay(0.1234, false, nil, true, []string{"gw/unknown-model"}); got != "$0.1234 + untracked (gw/unknown-model)" {
+		t.Fatalf("mixed tracked + untracked = %q", got)
+	}
+
+	var capStatusBuf bytes.Buffer
+	writeStatusText(&capStatusBuf, sessionmanager.ManagerStatus{
+		TodaySpendUSD:      0.0,
+		CostCapacityBilled: true,
+		CostCapacityModels: []string{"gw/capacity-coder"},
+	})
+	if !strings.Contains(capStatusBuf.String(), "Today spend:     capacity-billed ($0) (gw/capacity-coder)") {
+		t.Fatalf("tawl status did not surface capacity-billed spend clearly:\n%s", capStatusBuf.String())
+	}
+	if strings.Contains(capStatusBuf.String(), "untracked") {
+		t.Fatalf("capacity-billed status must NOT say untracked:\n%s", capStatusBuf.String())
+	}
+
+	var statusBuf bytes.Buffer
+	writeStatusText(&statusBuf, sessionmanager.ManagerStatus{
+		TodaySpendUSD:       0.0,
+		CostUntracked:       true,
+		CostUntrackedModels: []string{"gw/custom-self-hosted-vl"},
+	})
+	if !strings.Contains(statusBuf.String(), "Today spend:     untracked (gw/custom-self-hosted-vl)") {
+		t.Fatalf("tawl status did not surface untracked spend clearly:\n%s", statusBuf.String())
+	}
+}
+
+func TestWriteAgentLogsMultilineDefaultVsCompactAndSanitization(t *testing.T) {
+	logs := api.AgentLogsResponse{
+		AgentID: "agt_log_1",
+		Name:    "log-worker",
+		State:   store.AgentStateIdleWarm,
+		Harness: "tawl-native",
+		Tasks: []store.Task{
+			{
+				ID:        "tsk_ml_1",
+				Status:    store.TaskStatusCompleted,
+				Outcome:   "completed",
+				CreatedAt: "2026-12-13T12:00:00Z",
+				Prompt:    "Line one prompt\nLine two prompt",
+				Report:    "## Summary\n\n- item 1\n- item 2 \x1b[31mred\x1b[0m \u202espoof \u200bzw",
+			},
+		},
+		Messages: []api.AgentLogMessage{
+			{
+				ID:        1,
+				Role:      "assistant",
+				CreatedAt: "2026-12-13T12:00:05Z",
+				Text:      "Paragraph A\n\nParagraph B\x1b]52;c;abc\x07\u2028sep",
+			},
+		},
+	}
+
+	// Default mode preserves newlines & paragraphs cleanly indented, while sanitizing ESC/OSC/bidi/zero-width/U+2028.
+	var defBuf bytes.Buffer
+	writeAgentLogsWithOptions(&defBuf, logs, false)
+	defOut := defBuf.String()
+	for _, want := range []string{
+		"    Report:\n      ## Summary\n\n      - item 1\n      - item 2 ",
+		`\x1b[31mred\x1b[0m`,
+		`\u202espoof`,
+		`\u200bzw`,
+		"  [2026-12-13T12:00:05Z] assistant:\n    Paragraph A\n\n    Paragraph B",
+		`\x1b]52;c;abc\x07`,
+		`\u2028sep`,
+	} {
+		if !strings.Contains(defOut, want) {
+			t.Fatalf("default multiline logs missing %q:\n%s", want, defOut)
+		}
+	}
+	for _, rawCtrl := range []string{"\x1b", "\x07", "\u202e", "\u200b", "\u2028"} {
+		if strings.Contains(defOut, rawCtrl) {
+			t.Fatalf("default multiline logs leaked raw control %q:\n%q", rawCtrl, defOut)
+		}
+	}
+
+	// Compact mode collapses newlines onto 1 line.
+	var compBuf bytes.Buffer
+	writeAgentLogsWithOptions(&compBuf, logs, true)
+	compOut := compBuf.String()
+	if !strings.Contains(compOut, "    Report: ## Summary  - item 1 - item 2 ") {
+		t.Fatalf("compact logs did not collapse multiline report onto 1 line:\n%s", compOut)
+	}
+	if !strings.Contains(compOut, "  [2026-12-13T12:00:05Z] assistant: Paragraph A  Paragraph B") {
+		t.Fatalf("compact logs did not collapse multiline transcript message:\n%s", compOut)
+	}
+}

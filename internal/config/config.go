@@ -122,6 +122,7 @@ type Config struct {
 	APICreateLimitHourly  int     `toml:"api_create_limit"`        // default 20
 	APIMessageLimitHourly int     `toml:"api_message_limit"`       // default 60
 	DailyBudgetUSD        float64 `toml:"daily_budget_usd"`        // 0 = unlimited
+	AllowUntrackedCost    bool    `toml:"allow_untracked_cost"`    // default false: refuse unknown-pricing models when any budget applies
 }
 
 // Default returns sane, safe-by-default TAWL configuration.
@@ -410,6 +411,14 @@ func Load(path string) (Config, error) {
 	if v := os.Getenv("TAWL_DAILY_BUDGET_USD"); v != "" {
 		if f, err := strconv.ParseFloat(v, 64); err == nil {
 			cfg.DailyBudgetUSD = f
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("TAWL_ALLOW_UNTRACKED_COST")); v != "" {
+		switch strings.ToLower(v) {
+		case "1", "true", "yes":
+			cfg.AllowUntrackedCost = true
+		case "0", "false", "no":
+			cfg.AllowUntrackedCost = false
 		}
 	}
 	cfg.Normalize()

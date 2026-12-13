@@ -117,6 +117,7 @@ type AgentStreamEvent struct {
 	AgentID        string               `json:"agent_id"`
 	SessionID      string               `json:"session_id,omitempty"`
 	TaskID         string               `json:"task_id,omitempty"`
+	TurnSeq        int                  `json:"turn_seq,omitempty"`
 	Phase          AgentLifecyclePhase  `json:"phase,omitempty"`
 	AgentState     store.AgentState     `json:"agent_state,omitempty"`
 	EnvState       string               `json:"env_state,omitempty"`
@@ -789,6 +790,7 @@ func (o *Orchestrator) publishAdapterEvent(ev adapter.Event) {
 		AgentID:   ev.AgentID,
 		SessionID: ev.SessionID,
 		TaskID:    ev.TaskID,
+		TurnSeq:   ev.TurnSeq,
 		AgentRole: strField("agent_role"),
 		Timestamp: ts,
 	}

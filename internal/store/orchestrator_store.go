@@ -161,19 +161,30 @@ type EnqueueInboxReq struct {
 // CommitTurnOutcomeReq commits an agent's post-turn state, cost delta, optional task,
 // idle_sleep timer, and outbound outbox items in one atomic transaction.
 type CommitTurnOutcomeReq struct {
-	AgentID            string
-	State              AgentState
-	IdleWarmUntil      time.Time
-	DeltaCostUSD       float64
-	DeltaTokens        int64
-	Blocked            bool
-	BlockedKind        string
-	BlockedPayloadJSON string
-	BlockedAt          time.Time
-	Task               *Task
-	ExtraTasks         []Task
-	ScheduleIdleSleep  bool
-	OutboxItems        []OutboxItem
+	AgentID             string
+	State               AgentState
+	IdleWarmUntil       time.Time
+	DeltaCostUSD        float64
+	DeltaTokens         int64
+	CostCapacityBilled  bool
+	CostCapacityModel   string
+	CostUntracked       bool
+	CostUntrackedModel  string
+	CostUntrackedReason string
+	UsageModel          string
+	UsageSessionID      string
+	UsageInputTokens    int
+	UsageCachedTokens   int
+	UsageOutputTokens   int
+	UsageDedupeKey      string
+	Blocked             bool
+	BlockedKind         string
+	BlockedPayloadJSON  string
+	BlockedAt           time.Time
+	Task                *Task
+	ExtraTasks          []Task
+	ScheduleIdleSleep   bool
+	OutboxItems         []OutboxItem
 }
 
 // AgentSession represents one durable session episode under a durable Agent and sticky spec_pin.
@@ -354,6 +365,10 @@ func migrateOrchestratorSchema(db *sql.DB) error {
 		`ALTER TABLE agents ADD COLUMN pending_rollover_mode TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE agents ADD COLUMN pending_rollover_harness TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE agents ADD COLUMN pending_rollover_reason TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE agents ADD COLUMN cost_capacity_billed INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE agents ADD COLUMN cost_capacity_models TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE agents ADD COLUMN cost_untracked INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE agents ADD COLUMN cost_untracked_models TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE inbox ADD COLUMN available_at TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE inbox ADD COLUMN fail_reason TEXT NOT NULL DEFAULT ''`,
 	}
@@ -1311,6 +1326,58 @@ func (d *DaemonStore) CommitTurnOutcome(fence LeaderFence, req CommitTurnOutcome
 		}
 		// Agent was concurrently retired while turn ran; do not resurrect it.
 		return tx.Commit()
+	}
+
+	if req.CostCapacityBilled {
+		var existingCapModels string
+		_ = tx.QueryRow(`SELECT cost_capacity_models FROM agents WHERE id = ?`, agentID).Scan(&existingCapModels)
+		modelName := strings.TrimSpace(req.CostCapacityModel)
+		if modelName == "" {
+			modelName = strings.TrimSpace(req.UsageModel)
+		}
+		merged := mergeUntrackedModels(existingCapModels, modelName)
+		if _, err := tx.Exec(`UPDATE agents SET cost_capacity_billed = 1, cost_capacity_models = ?, updated_at = ? WHERE id = ?`, merged, nowStr, agentID); err != nil {
+			return err
+		}
+	}
+	if req.CostUntracked {
+		var existingModels string
+		_ = tx.QueryRow(`SELECT cost_untracked_models FROM agents WHERE id = ?`, agentID).Scan(&existingModels)
+		modelName := strings.TrimSpace(req.CostUntrackedModel)
+		if modelName == "" {
+			modelName = strings.TrimSpace(req.UsageModel)
+		}
+		merged := mergeUntrackedModels(existingModels, modelName)
+		if _, err := tx.Exec(`UPDATE agents SET cost_untracked = 1, cost_untracked_models = ?, updated_at = ? WHERE id = ?`, merged, nowStr, agentID); err != nil {
+			return err
+		}
+	}
+
+	if dk := strings.TrimSpace(req.UsageDedupeKey); dk != "" && (req.CostCapacityBilled || req.CostUntracked || deltaCost > 0 || req.UsageInputTokens > 0 || req.UsageOutputTokens > 0) {
+		day := now.UTC().Format("2006-01-02")
+		sessID := strings.TrimSpace(req.UsageSessionID)
+		if sessID == "" {
+			sessID = agentID
+		}
+		modelName := strings.TrimSpace(req.UsageModel)
+		if modelName == "" {
+			modelName = strings.TrimSpace(req.CostCapacityModel)
+		}
+		if modelName == "" {
+			modelName = strings.TrimSpace(req.CostUntrackedModel)
+		}
+		if _, err := tx.Exec(`
+			INSERT OR IGNORE INTO usage_ledger (
+				day, timestamp, session_id, parent_session_id, kind, model,
+				input_tokens, cached_tokens, output_tokens, cost_usd,
+				cost_capacity_billed, cost_untracked, cost_untracked_reason, dedupe_key
+			) VALUES (?, ?, ?, '', 'worker', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			day, nowStr, sessID, modelName,
+			req.UsageInputTokens, req.UsageCachedTokens, req.UsageOutputTokens, deltaCost,
+			boolInt(req.CostCapacityBilled), boolInt(req.CostUntracked), strings.TrimSpace(req.CostUntrackedReason), dk,
+		); err != nil {
+			return err
+		}
 	}
 
 	if req.DeltaTokens > 0 {
@@ -3226,7 +3293,7 @@ func (d *DaemonStore) ListRemoteAgentsForReconcile() ([]RemoteAgentEnvironment, 
 	rows, err := d.db.Query(`
 		SELECT a.id, a.name, a.kind, a.spec_ref, a.spec_pin, a.charter, a.founding_task_id, a.active_session_id,
 		       a.harness, a.origin, a.state, a.blocked, a.blocked_kind, a.blocked_payload_json, a.blocked_at, a.idle_warm_until,
-		       a.depth, a.budget_usd, a.allocated_child_budget_usd, a.total_cost_usd,
+		       a.depth, a.budget_usd, a.allocated_child_budget_usd, a.total_cost_usd, a.cost_capacity_billed, a.cost_capacity_models, a.cost_untracked, a.cost_untracked_models,
 		       a.pending_rollover_mode, a.pending_rollover_harness, a.pending_rollover_reason,
 		       a.created_at, a.updated_at, a.retired_at,
 		       e.id, e.workspace_id, e.kind, e.root_path, e.driver_name, e.sandbox_id, e.remote_ref,
@@ -3258,7 +3325,7 @@ func (d *DaemonStore) ListRemoteEnvironmentsWithErrors() ([]RemoteAgentEnvironme
 	rows, err := d.db.Query(`
 		SELECT a.id, a.name, a.kind, a.spec_ref, a.spec_pin, a.charter, a.founding_task_id, a.active_session_id,
 		       a.harness, a.origin, a.state, a.blocked, a.blocked_kind, a.blocked_payload_json, a.blocked_at, a.idle_warm_until,
-		       a.depth, a.budget_usd, a.allocated_child_budget_usd, a.total_cost_usd,
+		       a.depth, a.budget_usd, a.allocated_child_budget_usd, a.total_cost_usd, a.cost_capacity_billed, a.cost_capacity_models, a.cost_untracked, a.cost_untracked_models,
 		       a.pending_rollover_mode, a.pending_rollover_harness, a.pending_rollover_reason,
 		       a.created_at, a.updated_at, a.retired_at,
 		       e.id, e.workspace_id, e.kind, e.root_path, e.driver_name, e.sandbox_id, e.remote_ref,
@@ -3286,13 +3353,14 @@ func scanRemoteAgentEnvironments(rows *sql.Rows) ([]RemoteAgentEnvironment, erro
 	for rows.Next() {
 		var a Agent
 		var stateStr string
-		var blocked int
+		var blocked, costCapacity, costUntracked int
+		var capacityModelsRaw, untrackedModelsRaw string
 		var workLostInt int
 		var e Environment
 		if err := rows.Scan(
 			&a.ID, &a.Name, &a.Kind, &a.SpecRef, &a.SpecPin, &a.Charter, &a.FoundingTaskID, &a.ActiveSessionID,
 			&a.Harness, &a.Origin, &stateStr, &blocked, &a.BlockedKind, &a.BlockedPayloadJSON, &a.BlockedAt, &a.IdleWarmUntil,
-			&a.Depth, &a.BudgetUSD, &a.AllocatedChildBudgetUSD, &a.TotalCostUSD,
+			&a.Depth, &a.BudgetUSD, &a.AllocatedChildBudgetUSD, &a.TotalCostUSD, &costCapacity, &capacityModelsRaw, &costUntracked, &untrackedModelsRaw,
 			&a.PendingRolloverMode, &a.PendingRolloverHarness, &a.PendingRolloverReason,
 			&a.CreatedAt, &a.UpdatedAt, &a.RetiredAt,
 			&e.ID, &e.WorkspaceID, &e.Kind, &e.RootPath, &e.DriverName, &e.SandboxID, &e.RemoteRef,
@@ -3301,6 +3369,10 @@ func scanRemoteAgentEnvironments(rows *sql.Rows) ([]RemoteAgentEnvironment, erro
 		); err != nil {
 			return nil, err
 		}
+		a.CostCapacityBilled = costCapacity != 0
+		a.CostCapacityModels = parseUntrackedModels(capacityModelsRaw)
+		a.CostUntracked = costUntracked != 0
+		a.CostUntrackedModels = parseUntrackedModels(untrackedModelsRaw)
 		e.WorkLost = workLostInt != 0
 		if a.Origin == "" {
 			a.Origin = AgentOriginManaged

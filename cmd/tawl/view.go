@@ -129,11 +129,51 @@ func writeTasksTable(w io.Writer, tasks []store.Task) {
 	}
 }
 
+func joinSanitizedModels(models []string) string {
+	var clean []string
+	for _, m := range models {
+		if s := strings.TrimSpace(sanitizeForTerminal(m)); s != "" {
+			clean = append(clean, s)
+		}
+	}
+	return strings.Join(clean, ", ")
+}
+
+func formatCostDisplay(costUSD float64, capacityBilled bool, capacityModels []string, untracked bool, untrackedModels []string) string {
+	hasCap := capacityBilled || len(capacityModels) > 0
+	hasUntracked := untracked || len(untrackedModels) > 0
+	if !hasCap && !hasUntracked {
+		return fmt.Sprintf("$%.4f", costUSD)
+	}
+	var parts []string
+	if costUSD > 0 {
+		parts = append(parts, fmt.Sprintf("$%.4f", costUSD))
+	}
+	if hasCap {
+		tag := "capacity-billed"
+		if costUSD == 0 {
+			tag = "capacity-billed ($0)"
+		}
+		if ml := joinSanitizedModels(capacityModels); ml != "" {
+			tag += fmt.Sprintf(" (%s)", ml)
+		}
+		parts = append(parts, tag)
+	}
+	if hasUntracked {
+		tag := "untracked"
+		if ml := joinSanitizedModels(untrackedModels); ml != "" {
+			tag += fmt.Sprintf(" (%s)", ml)
+		}
+		parts = append(parts, tag)
+	}
+	return strings.Join(parts, " + ")
+}
+
 func writeStatusText(w io.Writer, st sessionmanager.ManagerStatus) {
 	fmt.Fprintf(w, "Active sessions: %d\n", st.ActiveSessions)
 	fmt.Fprintf(w, "Model slots:     %d/%d (API share %d/%d)\n", st.ModelInFlight, st.ModelLimit, st.APIShareUsed, st.APIModelShare)
 	fmt.Fprintf(w, "Tool slots:      %d/%d\n", st.ToolInFlight, st.ToolLimit)
-	fmt.Fprintf(w, "Today spend:     $%.4f\n", st.TodaySpendUSD)
+	fmt.Fprintf(w, "Today spend:     %s\n", formatCostDisplay(st.TodaySpendUSD, st.CostCapacityBilled, st.CostCapacityModels, st.CostUntracked, st.CostUntrackedModels))
 	if len(st.WebURLs) > 0 {
 		fmt.Fprintf(w, "Web URLs:        %s\n", strings.Join(st.WebURLs, ", "))
 	}

@@ -11,6 +11,9 @@ type ModelSpec struct {
 	Efforts          []string `json:"efforts"`
 	DefaultEffort    string   `json:"default_effort"`
 	Available        bool     `json:"available"`
+	Billing          string   `json:"billing,omitempty"`
+	CapacityBilled   bool     `json:"capacity_billed,omitempty"`
+	CostUntracked    bool     `json:"cost_untracked,omitempty"`
 }
 
 var BuiltinModels = []ModelSpec{

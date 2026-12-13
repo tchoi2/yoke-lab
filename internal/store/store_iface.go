@@ -21,6 +21,10 @@ type Store interface {
 	RecordUsage(u UsageRecord) error
 	TodaySpendUSD(nonInteractiveOnly bool) float64
 	SpendUSDForDay(now time.Time, nonInteractiveOnly bool) float64
+	TodayUntrackedModels() []string
+	UntrackedModelsForDay(now time.Time) []string
+	TodayCapacityBilledModels() []string
+	CapacityBilledModelsForDay(now time.Time) []string
 
 	// M1b registry, graph, tasks, resolution, tags, and external links.
 	SyncSessionCreated(row SessionIndexRow, foundingTask *Task) error

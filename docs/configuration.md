@@ -26,8 +26,34 @@ tawl reads settings from four places. Later sources override earlier ones:
 | Setting | Config key | Env | Default | Notes |
 |---|---|---|---|---|
 | Auth token | `auth_token` | `TAWL_AUTH_TOKEN` | unset | Accepted as `Authorization: Bearer`, the `tawl_auth` cookie, or `?token=`. Remote CLI clients send it as Bearer. |
-| Trusted CIDRs | `trusted_cidrs` | — | `[]` | Clients in these ranges skip the token. Loopback is always trusted. LAN and Tailscale ranges are not trusted implicitly. |
+| Trusted CIDRs | `trusted_cidrs` | — | `[]` | Clients in these ranges skip the token for standard endpoints. Loopback is always trusted for standard endpoints. LAN and Tailscale ranges are not trusted implicitly. **Exception:** `/v1/agents/{id}/exec` and `/v1/agents/{id}/shell` ALWAYS require a Bearer token over TCP (see below). |
 | Allowed `Host` headers | `allowed_hosts` | — | `localhost`, `127.0.0.1`, `::1` | Guards against DNS rebinding. The machine hostname, `<hostname>.lan`, the listen IP and any private or Tailscale IP literal are also accepted. Add a full Tailscale name (`host.tailnet.ts.net`) here to use it. |
+
+### TCP authentication for `/v1/agents/{id}/exec` and `/v1/agents/{id}/shell`
+
+The operator escape-hatch endpoints (`POST /v1/agents/{id}/exec` and `POST /v1/agents/{id}/shell`) enforce stricter authentication than general API routes:
+
+- **Over TCP (including loopback `127.0.0.1`/`::1` and any `trusted_cidrs`):** requests **strictly require** a valid `Authorization: Bearer <token>` header matching the daemon's configured `auth_token` (`TAWL_AUTH_TOKEN`). Loopback and `trusted_cidrs` do **not** bypass token verification on these endpoints, and if the daemon has no `auth_token` configured, TCP `exec`/`shell` requests fail closed.
+- **Over the local Unix socket (`api.sock`):** local CLI calls authenticate via kernel `SO_PEERCRED` (peer UID/PID) without requiring a TCP Bearer token.
+
+Configure the client-side token for `--server` / `TAWL_SERVER` calls in any of three ways:
+
+1. **Environment variable (highest precedence):**
+   ```sh
+   export TAWL_AUTH_TOKEN="your-daemon-token"
+   tawl --server http://127.0.0.1:7070 agents exec <agent-id> -- uname -a
+   ```
+2. **Global config file (`~/.config/tawl/config.toml`):**
+   ```toml
+   auth_token = "your-daemon-token"
+   ```
+3. **Named remote server (`[[remote_servers]]` in `~/.config/tawl/config.toml`):**
+   ```toml
+   [[remote_servers]]
+   name = "staging"
+   url = "https://tawl.example.com"
+   token_env = "STAGING_TAWL_TOKEN"   # falls back to TAWL_AUTH_TOKEN if unset
+   ```
 
 ## Models and providers
 
@@ -77,6 +103,17 @@ Then export `GEMINI_API_KEY` with the gateway's key. For the dev server, set `TA
 | `api_create_limit` | — | `20` | Sessions created per hour through the API |
 | `api_message_limit` | — | `60` | Messages per hour through the API |
 | `daily_budget_usd` | `TAWL_DAILY_BUDGET_USD` | `0` | Daily spend cap; `0` means unlimited |
+| `allow_untracked_cost` | `TAWL_ALLOW_UNTRACKED_COST` | `false` | Allow models with unknown pricing to run when any budget applies (`daily_budget_usd > 0` or agent/ancestor `budget_usd > 0`); logs a warning per turn when enabled |
+
+### Model pricing categories and budget enforcement
+
+tawl classifies model spend into three categories:
+
+1. **Tracked** (known per-token rates or free local GPU): counted normally against `daily_budget_usd` and per-agent/ancestor `budget_usd`.
+2. **Capacity-billed** (explicitly declared by a provider's `models_url` via `costTracked: false` or `billing: "capacity"`): counts as an explicit `$0` against budgets (permitted even when budgets are configured) and displays as `capacity-billed ($0)` in `tawl status` and `tawl agents inspect`.
+3. **Untracked** (unknown model name with no pricing table entry and no capacity declaration):
+   - When **any budget applies** (`daily_budget_usd > 0` or the agent or any ancestor has `budget_usd > 0`), spawn and turns **fail closed** unless `allow_untracked_cost = true` is explicitly configured (which permits execution with a per-turn warning).
+   - When **no budget applies**, execution is permitted at `$0` and visibly labeled `untracked (<model>)` in `tawl status` and `tawl agents inspect`.
 
 ### Per-session limits (`tawl sessions create`)
 

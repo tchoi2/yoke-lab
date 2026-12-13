@@ -79,14 +79,16 @@ func (r TmuxRenderer) Open(ctx context.Context, plan RenderPlan) (TmuxOpenResult
 	)
 
 	if sessionExists {
+		// Append a trailing ':' (with '=' exact session match) so tmux allocates the next
+		// free window index in plan.SessionName instead of colliding with its active window index.
 		args := []string{
 			"new-window", "-d",
-			"-t", plan.SessionName,
+			"-t", "=" + plan.SessionName + ":",
 			"-n", plan.WindowName,
 			"-c", first.Cwd,
 		}
 		args = appendEnvFlags(args, first.Env)
-		args = append(args, "-P", "-F", "#{session_name}\t#{window_id}\t#{pane_id}")
+		args = append(args, "-P", "-F", "#{pane_id} #{window_id} #{session_name}")
 		args = appendCommandArgv(args, first.Argv)
 
 		out, err := r.runTmux(ctx, args...)
@@ -107,7 +109,7 @@ func (r TmuxRenderer) Open(ctx context.Context, plan RenderPlan) (TmuxOpenResult
 			"-c", first.Cwd,
 		}
 		args = appendEnvFlags(args, first.Env)
-		args = append(args, "-P", "-F", "#{session_name}\t#{window_id}\t#{pane_id}")
+		args = append(args, "-P", "-F", "#{pane_id} #{window_id} #{session_name}")
 		args = appendCommandArgv(args, first.Argv)
 
 		out, err := r.runTmux(ctx, args...)
@@ -354,9 +356,9 @@ func appendCommandArgv(args, argv []string) []string {
 
 func parseCreatedTriple(out string) (sessionName, windowID, paneID string, err error) {
 	line := strings.TrimSpace(out)
-	parts := strings.Split(line, "\t")
+	parts := strings.SplitN(line, " ", 3)
 	if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
-		return "", "", "", fmt.Errorf("expected 3 tab-separated fields, got %d", len(parts))
+		return "", "", "", fmt.Errorf("expected 3 space-separated fields (pane_id window_id session_name), got %d (%q)", len(parts), line)
 	}
-	return parts[0], parts[1], parts[2], nil
+	return parts[2], parts[1], parts[0], nil
 }

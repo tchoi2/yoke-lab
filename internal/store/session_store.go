@@ -399,6 +399,12 @@ func OpenSessionStore(dbPath string) (*SessionStore, error) {
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
 		return nil, fmt.Errorf("mkdir session dir: %w", err)
 	}
+	if err := tightenSessionDirs(dbPath); err != nil {
+		return nil, fmt.Errorf("tighten session dir perms: %w", err)
+	}
+	if err := precreatePrivateFile(dbPath); err != nil {
+		return nil, fmt.Errorf("precreate session db: %w", err)
+	}
 	// recursive_triggers(ON) ensures INSERT OR REPLACE / REPLACE INTO fires BEFORE DELETE triggers and is blocked!
 	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=recursive_triggers(ON)", dbPath)
 	db, err := sql.Open("sqlite", dsn)
@@ -424,6 +430,10 @@ func OpenSessionStore(dbPath string) (*SessionStore, error) {
 	if err := s.EnsureAgentAtDepth("root", "", 0, "root", ""); err != nil {
 		_ = db.Close()
 		return nil, err
+	}
+	if err := tightenSQLiteFiles(dbPath); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("tighten session db perms: %w", err)
 	}
 	return s, nil
 }

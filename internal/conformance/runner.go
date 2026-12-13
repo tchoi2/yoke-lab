@@ -328,7 +328,7 @@ func setupHarnessEnv(ctx context.Context, cfg RunConfig, hid, root string) (*har
 	case native.HarnessID:
 		replaySrv, err := replaymodel.Start(replaymodel.Config{
 			Mode:        cfg.Mode,
-			ModelID:     "replay-gpt-5",
+			ModelID:     "gpt-5",
 			UpstreamURL: cfg.UpstreamURL,
 			CassetteDir: cfg.CassetteDir,
 		})
@@ -341,7 +341,7 @@ func setupHarnessEnv(ctx context.Context, cfg RunConfig, hid, root string) (*har
 		prov := provider.NewOpenAIProvider("replay", replaySrv.URL(), func() string { return "replay-local-token" }, false)
 		baseCfg := config.Default()
 		baseCfg.DataDir = filepath.Join(root, "data")
-		baseCfg.Model = "replay/replay-gpt-5"
+		baseCfg.Model = "replay/gpt-5"
 		baseCfg.CompactMode = "native"
 		baseCfg.ReloadPrompt = false
 
@@ -360,7 +360,7 @@ func setupHarnessEnv(ctx context.Context, cfg RunConfig, hid, root string) (*har
 		}
 
 		basePol := adapter.PolicyProfile{
-			Model:          "replay/replay-gpt-5",
+			Model:          "replay/gpt-5",
 			PermissionMode: "bypassPermissions",
 			AllowedTools:   []string{"read", "write", "edit", "bash"},
 			MCPConfigJSON:  `{"mcpServers":{}}`,

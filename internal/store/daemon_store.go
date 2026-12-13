@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -74,7 +75,10 @@ CREATE TABLE IF NOT EXISTS usage_ledger (
     input_tokens      INTEGER NOT NULL,
     cached_tokens     INTEGER NOT NULL,
     output_tokens     INTEGER NOT NULL,
-    cost_usd          REAL NOT NULL
+    cost_usd          REAL NOT NULL,
+    cost_capacity_billed INTEGER NOT NULL DEFAULT 0,
+    cost_untracked    INTEGER NOT NULL DEFAULT 0,
+    cost_untracked_reason TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_usage_day ON usage_ledger(day);
 `
@@ -87,6 +91,12 @@ type DaemonStore struct {
 func OpenDaemonStore(dbPath string) (*DaemonStore, error) {
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
 		return nil, fmt.Errorf("mkdir daemon dir: %w", err)
+	}
+	if err := tightenDaemonDirs(dbPath); err != nil {
+		return nil, fmt.Errorf("tighten daemon dir perms: %w", err)
+	}
+	if err := precreatePrivateFile(dbPath); err != nil {
+		return nil, fmt.Errorf("precreate daemon db: %w", err)
 	}
 	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)", dbPath)
 	db, err := sql.Open("sqlite", dsn)
@@ -109,6 +119,9 @@ func OpenDaemonStore(dbPath string) (*DaemonStore, error) {
 		`ALTER TABLE sessions_index ADD COLUMN cached_tokens INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE sessions_index ADD COLUMN output_tokens INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE sessions_index ADD COLUMN agent_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE usage_ledger ADD COLUMN cost_capacity_billed INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE usage_ledger ADD COLUMN cost_untracked INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE usage_ledger ADD COLUMN cost_untracked_reason TEXT NOT NULL DEFAULT ''`,
 	}
 	for _, stmt := range alterCols {
 		_, _ = db.Exec(stmt)
@@ -124,6 +137,10 @@ func OpenDaemonStore(dbPath string) (*DaemonStore, error) {
 	if err := migrateOrchestratorSchema(db); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate orchestrator schema: %w", err)
+	}
+	if err := tightenSQLiteFiles(dbPath); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("tighten daemon db perms: %w", err)
 	}
 	return &DaemonStore{path: dbPath, db: db}, nil
 }
@@ -331,16 +348,68 @@ func (d *DaemonStore) RecordUsage(u UsageRecord) error {
 		u.Timestamp = nowUTC()
 	}
 	_, err := d.db.Exec(`
-		INSERT INTO usage_ledger (day, timestamp, session_id, parent_session_id, kind, model, input_tokens, cached_tokens, output_tokens, cost_usd)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		INSERT INTO usage_ledger (day, timestamp, session_id, parent_session_id, kind, model, input_tokens, cached_tokens, output_tokens, cost_usd, cost_capacity_billed, cost_untracked, cost_untracked_reason)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		u.Day, u.Timestamp, u.SessionID, u.ParentSessionID, string(u.Kind), u.Model,
 		u.InputTokens, u.CachedTokens, u.OutputTokens, u.CostUSD,
+		boolInt(u.CostCapacityBilled), boolInt(u.CostUntracked), strings.TrimSpace(u.CostUntrackedReason),
 	)
 	return err
 }
 
 func (d *DaemonStore) TodaySpendUSD(nonInteractiveOnly bool) float64 {
 	return d.SpendUSDForDay(time.Now().UTC(), nonInteractiveOnly)
+}
+
+func (d *DaemonStore) TodayUntrackedModels() []string {
+	return d.UntrackedModelsForDay(time.Now().UTC())
+}
+
+// UntrackedModelsForDay returns the sorted distinct model names that recorded untracked cost
+// on the UTC calendar day of now.
+func (d *DaemonStore) UntrackedModelsForDay(now time.Time) []string {
+	return d.flaggedModelsForDay(now, "cost_untracked")
+}
+
+func (d *DaemonStore) TodayCapacityBilledModels() []string {
+	return d.CapacityBilledModelsForDay(time.Now().UTC())
+}
+
+// CapacityBilledModelsForDay returns the sorted distinct model names that recorded capacity-billed ($0)
+// usage on the UTC calendar day of now.
+func (d *DaemonStore) CapacityBilledModelsForDay(now time.Time) []string {
+	return d.flaggedModelsForDay(now, "cost_capacity_billed")
+}
+
+func (d *DaemonStore) flaggedModelsForDay(now time.Time, col string) []string {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	day := now.UTC().Format("2006-01-02")
+	var query string
+	switch col {
+	case "cost_capacity_billed":
+		query = `SELECT DISTINCT model FROM usage_ledger WHERE day = ? AND cost_capacity_billed <> 0 ORDER BY model ASC`
+	default:
+		query = `SELECT DISTINCT model FROM usage_ledger WHERE day = ? AND cost_untracked <> 0 ORDER BY model ASC`
+	}
+	rows, err := d.db.Query(query, day)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var m string
+		if rows.Scan(&m) == nil {
+			m = strings.TrimSpace(m)
+			if m == "" {
+				m = "unknown"
+			}
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
 // SpendUSDForDay sums usage_ledger spend for the UTC calendar day of now (defaulting

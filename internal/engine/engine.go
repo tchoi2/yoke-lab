@@ -36,25 +36,28 @@ const (
 )
 
 type Event struct {
-	Type         EventType `json:"type"`
-	SessionID    string    `json:"session_id"`
-	SubmissionID int64     `json:"submission_id,omitempty"`
-	RunID        string    `json:"run_id,omitempty"`
-	AgentID      string    `json:"agent_id,omitempty"`
-	AgentRole    string    `json:"agent_role,omitempty"`
-	Source       string    `json:"source,omitempty"`
-	DeliveryMode string    `json:"delivery_mode,omitempty"`
-	Text         string    `json:"text,omitempty"`
-	CallID       string    `json:"call_id,omitempty"`
-	ToolName     string    `json:"tool_name,omitempty"`
-	ToolArgs     string    `json:"tool_args,omitempty"`
-	DurationMs   int64     `json:"duration_ms,omitempty"`
-	IsError      bool      `json:"is_error,omitempty"`
-	InputTokens  int       `json:"input_tokens,omitempty"`
-	CachedTokens int       `json:"cached_tokens,omitempty"`
-	OutputTokens int       `json:"output_tokens,omitempty"`
-	CostUSD      float64   `json:"cost_usd,omitempty"`
-	Timestamp    string    `json:"timestamp"`
+	Type                EventType `json:"type"`
+	SessionID           string    `json:"session_id"`
+	SubmissionID        int64     `json:"submission_id,omitempty"`
+	RunID               string    `json:"run_id,omitempty"`
+	AgentID             string    `json:"agent_id,omitempty"`
+	AgentRole           string    `json:"agent_role,omitempty"`
+	Source              string    `json:"source,omitempty"`
+	DeliveryMode        string    `json:"delivery_mode,omitempty"`
+	Text                string    `json:"text,omitempty"`
+	CallID              string    `json:"call_id,omitempty"`
+	ToolName            string    `json:"tool_name,omitempty"`
+	ToolArgs            string    `json:"tool_args,omitempty"`
+	DurationMs          int64     `json:"duration_ms,omitempty"`
+	IsError             bool      `json:"is_error,omitempty"`
+	InputTokens         int       `json:"input_tokens,omitempty"`
+	CachedTokens        int       `json:"cached_tokens,omitempty"`
+	OutputTokens        int       `json:"output_tokens,omitempty"`
+	CostUSD             float64   `json:"cost_usd,omitempty"`
+	CostCapacityBilled  bool      `json:"cost_capacity_billed,omitempty"`
+	CostUntracked       bool      `json:"cost_untracked,omitempty"`
+	CostUntrackedReason string    `json:"cost_untracked_reason,omitempty"`
+	Timestamp           string    `json:"timestamp"`
 }
 
 // SemaphoreHooks allows SessionManager to enforce global model_limit, api_model_share, and leaf tool_limit.
@@ -253,12 +256,15 @@ type TurnParams struct {
 }
 
 type TurnOutcome struct {
-	RunID        string
-	FinalText    string
-	InputTokens  int
-	CachedTokens int
-	OutputTokens int
-	CostUSD      float64
+	RunID               string
+	FinalText           string
+	InputTokens         int
+	CachedTokens        int
+	OutputTokens        int
+	CostUSD             float64
+	CostCapacityBilled  bool
+	CostUntracked       bool
+	CostUntrackedReason string
 }
 
 func classifyStepForTool(toolName string) (store.StepKind, store.RepairPolicy) {
@@ -412,14 +418,17 @@ func (e *Engine) RunRootTurn(ctx context.Context, params TurnParams) (TurnOutcom
 	_ = e.Store.SettleRunSubmissions(runID, store.SubStateAnswered, outcome.FinalText)
 	_ = e.Store.UpdateAgentStatus("root", "idle", outcome.FinalText)
 	e.emit(Event{
-		Type:         EventRunEnd,
-		RunID:        runID,
-		AgentID:      "root",
-		Text:         outcome.FinalText,
-		InputTokens:  outcome.InputTokens,
-		CachedTokens: outcome.CachedTokens,
-		OutputTokens: outcome.OutputTokens,
-		CostUSD:      outcome.CostUSD,
+		Type:                EventRunEnd,
+		RunID:               runID,
+		AgentID:             "root",
+		Text:                outcome.FinalText,
+		InputTokens:         outcome.InputTokens,
+		CachedTokens:        outcome.CachedTokens,
+		OutputTokens:        outcome.OutputTokens,
+		CostUSD:             outcome.CostUSD,
+		CostCapacityBilled:  outcome.CostCapacityBilled,
+		CostUntracked:       outcome.CostUntracked,
+		CostUntrackedReason: outcome.CostUntrackedReason,
 	})
 	return outcome, nil
 }
@@ -527,6 +536,15 @@ func (e *Engine) executeAgentLoop(
 		out.CachedTokens += genRes.CachedTokens
 		out.OutputTokens += genRes.OutputTokens
 		out.CostUSD += genRes.CostUSD
+		if genRes.PricingKind == provider.PricingCapacityBilled {
+			out.CostCapacityBilled = true
+		}
+		if genRes.CostUntracked || genRes.PricingKind == provider.PricingUntracked {
+			out.CostUntracked = true
+			if out.CostUntrackedReason == "" {
+				out.CostUntrackedReason = genRes.CostUntrackedReason
+			}
+		}
 		_ = e.Store.AddRunUsage(runID, genRes.InputTokens, genRes.CachedTokens, genRes.OutputTokens, genRes.CostUSD)
 
 		if len(genRes.Parts) == 0 {

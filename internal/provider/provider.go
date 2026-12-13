@@ -30,17 +30,51 @@ type GenerateRequest struct {
 	OutputSchema    json.RawMessage
 }
 
+// PricingKind classifies how a model's monetary cost is accounted against budgets.
+type PricingKind string
+
+const (
+	// PricingTracked means the model has known per-token USD rates (or is local GPU compute).
+	PricingTracked PricingKind = "tracked"
+	// PricingCapacityBilled means the provider explicitly declared flat/capacity billing
+	// (costTracked=false or billing="capacity"), counting as an explicit $0 against budgets.
+	PricingCapacityBilled PricingKind = "capacity_billed"
+	// PricingUntracked means the model has neither known per-token rates nor an explicit
+	// capacity/flat declaration from the provider.
+	PricingUntracked PricingKind = "untracked"
+)
+
 type GenerateResult struct {
-	Parts        []store.MessagePart
-	InputTokens  int
-	CachedTokens int
-	OutputTokens int
-	CostUSD      float64
+	Parts               []store.MessagePart
+	InputTokens         int
+	CachedTokens        int
+	OutputTokens        int
+	CostUSD             float64
+	PricingKind         PricingKind
+	CostUntracked       bool
+	CostUntrackedReason string
+}
+
+// PricingClassifier is an optional Provider extension for pre-turn/pre-spawn pricing classification.
+type PricingClassifier interface {
+	ClassifyModelPricing(ctx context.Context, model string) (PricingKind, string)
+}
+
+// ClassifyModelPricing returns the PricingKind and reason for model against provider p.
+// Providers without explicit PricingClassifier support default to PricingTracked.
+func ClassifyModelPricing(ctx context.Context, p Provider, model string) (PricingKind, string) {
+	if p == nil {
+		return PricingTracked, ""
+	}
+	if pc, ok := p.(PricingClassifier); ok {
+		return pc.ClassifyModelPricing(ctx, model)
+	}
+	return PricingTracked, ""
 }
 
 type ProviderStatus struct {
-	Name       string `json:"name"`       // "local", "gemini", "anthropic", "openai", or custom
-	Kind       string `json:"kind"`       // "openai" | "gemini" | "anthropic"
+	Name       string `json:"name"` // "local", "gemini", "anthropic", "openai", or custom
+	Kind       string `json:"kind"` // "openai" | "gemini" | "anthropic"
 	BaseURL    string `json:"base_url"`
 	Configured bool   `json:"configured"` // true if API key is present or local server reachable
 	Detail     string `json:"detail,omitempty"`

@@ -279,6 +279,7 @@ func executeManagedAgentLine(
 	detail store.AgentDetail,
 	phase orchestrator.AgentLifecyclePhase,
 	busy bool,
+	expectedTurn int,
 	ka *keepAliveController,
 	rawLine string,
 ) managedCommandOutcome {
@@ -369,7 +370,7 @@ func executeManagedAgentLine(
 		}
 
 	case line == "/interrupt" || line == "/cancel":
-		if err := cli.InterruptAgent(ctx, aid, 0); err != nil {
+		if err := cli.InterruptAgent(ctx, aid, expectedTurn); err != nil {
 			return managedCommandOutcome{Output: "Interrupt error: " + safeTerm(err.Error()), IsError: true}
 		}
 		return managedCommandOutcome{Output: "Interrupted active turn on " + safeTerm(aid), Refresh: true}
@@ -476,6 +477,7 @@ type AgentAttachApp struct {
 	phase       orchestrator.AgentLifecyclePhase
 	busy        bool
 	retired     bool
+	turnSeq     int
 	streamEpoch string
 	lastSeq     int64
 
@@ -512,6 +514,7 @@ func NewAgentAttachApp(cli *api.Client, detail store.AgentDetail, ka *keepAliveC
 		detail:      detail,
 		phase:       phase,
 		busy:        detail.Agent.State == store.AgentStateActive,
+		turnSeq:     detail.CurrentTurnSeq,
 		mode:        ModeInsert,
 		showSidebar: false,
 		parentCtx:   context.Background(),
@@ -568,6 +571,12 @@ func (a *AgentAttachApp) IsBusy() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.busy
+}
+
+func (a *AgentAttachApp) TurnSeq() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.turnSeq
 }
 
 func (a *AgentAttachApp) ComposerText() string {
@@ -634,6 +643,9 @@ func (a *AgentAttachApp) UpdateDetail(d store.AgentDetail) {
 	defer a.mu.Unlock()
 	a.detail = d
 	a.busy = d.Agent.State == store.AgentStateActive
+	if d.CurrentTurnSeq > 0 {
+		a.turnSeq = d.CurrentTurnSeq
+	}
 	if d.Agent.State == store.AgentStateRetired {
 		a.phase = orchestrator.PhaseRetired
 		a.retired = true
@@ -698,6 +710,9 @@ func (a *AgentAttachApp) ApplyStreamEvent(ev orchestrator.AgentStreamEvent) (gap
 	}
 	if ev.Seq > 0 && (ev.Epoch == "" || ev.Epoch == a.streamEpoch) && ev.Seq > a.lastSeq {
 		a.lastSeq = ev.Seq
+	}
+	if ev.TurnSeq > 0 {
+		a.turnSeq = ev.TurnSeq
 	}
 	switch ev.Type {
 	case orchestrator.StreamEventLifecycle:
@@ -890,6 +905,7 @@ func (a *AgentAttachApp) handleKeyLocked(k KeyEvent, pendingAsync *func()) (quit
 			det := a.detail
 			ph := a.phase
 			busy := a.busy
+			expectedTurn := a.turnSeq
 			cli := a.cli
 			ka := a.ka
 			*pendingAsync = func() {
@@ -904,7 +920,7 @@ func (a *AgentAttachApp) handleKeyLocked(k KeyEvent, pendingAsync *func()) (quit
 				if cli == nil {
 					return
 				}
-				res := executeManagedAgentLine(cmdCtx, cli, det, ph, busy, ka, text)
+				res := executeManagedAgentLine(cmdCtx, cli, det, ph, busy, expectedTurn, ka, text)
 				a.mu.Lock()
 				if res.Output != "" {
 					kind := "system"
@@ -949,13 +965,14 @@ func (a *AgentAttachApp) handleKeyLocked(k KeyEvent, pendingAsync *func()) (quit
 			return false
 		}
 		aid := a.detail.Agent.ID
+		expectedTurn := a.turnSeq
 		cli := a.cli
 		a.setToastLocked("Interrupting active turn on "+aid+"...", false)
 		*pendingAsync = func() {
 			if cli == nil {
 				return
 			}
-			if err := cli.InterruptAgent(context.Background(), aid, 0); err != nil {
+			if err := cli.InterruptAgent(context.Background(), aid, expectedTurn); err != nil {
 				a.mu.Lock()
 				a.setToastLocked("Interrupt: "+err.Error(), true)
 				a.mu.Unlock()
@@ -1379,13 +1396,14 @@ func runManagedAgentInline(
 	}()
 
 	var (
-		stateMu  sync.Mutex
-		curDet   = detail
-		curPhase = orchestrator.DeriveLifecyclePhaseFromDetail(detail)
-		busy     = detail.Agent.State == store.AgentStateActive
-		retired  = false
-		curEpoch = logsResp.StreamEpoch
-		lastSeq  = logsResp.LastStreamSeq
+		stateMu    sync.Mutex
+		curDet     = detail
+		curPhase   = orchestrator.DeriveLifecyclePhaseFromDetail(detail)
+		busy       = detail.Agent.State == store.AgentStateActive
+		curTurnSeq = detail.CurrentTurnSeq
+		retired    = false
+		curEpoch   = logsResp.StreamEpoch
+		lastSeq    = logsResp.LastStreamSeq
 	)
 	if logsResp.LifecyclePhase.Valid() {
 		curPhase = logsResp.LifecyclePhase
@@ -1473,6 +1491,9 @@ func runManagedAgentInline(
 					// M3: Never jump cursor on seq=0 initial snapshot!
 					if ev.Seq > 0 && (ev.Epoch == "" || ev.Epoch == curEpoch) && ev.Seq > lastSeq {
 						lastSeq = ev.Seq
+					}
+					if ev.TurnSeq > 0 {
+						curTurnSeq = ev.TurnSeq
 					}
 				}
 				switch ev.Type {
@@ -1584,6 +1605,7 @@ func runManagedAgentInline(
 		detSnap := curDet
 		phaseSnap := curPhase
 		busySnap := busy
+		turnSeqSnap := curTurnSeq
 		stateMu.Unlock()
 
 		var res managedCommandOutcome
@@ -1601,12 +1623,12 @@ func runManagedAgentInline(
 				case <-doneSig:
 				}
 			}()
-			res = executeManagedAgentLine(execCtx, cli, detSnap, phaseSnap, busySnap, ka, line)
+			res = executeManagedAgentLine(execCtx, cli, detSnap, phaseSnap, busySnap, turnSeqSnap, ka, line)
 			close(doneSig)
 			signal.Stop(sigInt)
 			execCancel()
 		} else {
-			res = executeManagedAgentLine(ctx, cli, detSnap, phaseSnap, busySnap, ka, line)
+			res = executeManagedAgentLine(ctx, cli, detSnap, phaseSnap, busySnap, turnSeqSnap, ka, line)
 		}
 		if res.Output != "" {
 			if res.IsError {
@@ -1620,6 +1642,9 @@ func runManagedAgentInline(
 				stateMu.Lock()
 				curDet = fresh
 				busy = fresh.Agent.State == store.AgentStateActive
+				if fresh.CurrentTurnSeq > 0 {
+					curTurnSeq = fresh.CurrentTurnSeq
+				}
 				stateMu.Unlock()
 			}
 		}

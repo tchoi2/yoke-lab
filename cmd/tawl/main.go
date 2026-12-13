@@ -900,6 +900,8 @@ func cmdServe(args []string) error {
 		Descriptors:              mgr.DescriptorCatalog(),
 		RuntimeIsolation:         runtimeIso,
 		DailyBudgetUSD:           cfg.DailyBudgetUSD,
+		AllowUntrackedCost:       cfg.AllowUntrackedCost,
+		DefaultModel:             cfg.Model,
 		OnParentInboxEnqueued:    func(id string) { _ = mgr.ReconcileAgentPendingInbox(id) },
 		OnSessionEnded:           func(sid string) { ingestTokens.RevokeSession(sid) },
 	})

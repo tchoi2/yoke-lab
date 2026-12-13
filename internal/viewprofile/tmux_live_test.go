@@ -440,3 +440,100 @@ func TestLiveThrowawayTmuxOverUnixSocketC5(t *testing.T) {
 	treeCap := waitForPaneOutput(t, tmuxSock, isoEnv, "vp-uds-infra:0.1", "uds-ops", "UDS Ops Agent")
 	t.Logf("UDS infra tree pane capture:\n%s", strings.TrimSpace(treeCap))
 }
+
+func TestTmuxRendererNewWindowUsesTrailingColonTarget(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "tmux-args.log")
+	fakeTmux := filepath.Join(t.TempDir(), "fake-tmux")
+	script := fmt.Sprintf(`#!/bin/sh
+echo "$*" >> %q
+for arg in "$@"; do
+  case "$arg" in
+    has-session) exit 0 ;;
+    new-window) printf '%%s %%s %%s\n' '%%11' '@9' 'my-sess'; exit 0 ;;
+  esac
+done
+exit 0
+`, logPath)
+	if err := os.WriteFile(fakeTmux, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake tmux: %v", err)
+	}
+	renderer := TmuxRenderer{
+		TmuxBin:    fakeTmux,
+		SocketPath: filepath.Join(t.TempDir(), "unused.sock"),
+	}
+	plan := RenderPlan{
+		SessionName: "my-sess",
+		WindowName:  "win-a",
+		Layout:      LayoutMainVertical,
+		Panes: []PlannedPane{
+			{ID: "main", Kind: PaneKindShell, Title: "Main", Cwd: t.TempDir(), Argv: []string{"/bin/sh"}},
+		},
+	}
+	res, err := renderer.Open(context.Background(), plan)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if res.WindowID != "@9" {
+		t.Fatalf("WindowID = %q, want @9", res.WindowID)
+	}
+	rawLog, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read tmux args log: %v", err)
+	}
+	if !strings.Contains(string(rawLog), "new-window -d -t =my-sess: -n win-a") {
+		t.Fatalf("expected new-window to target =my-sess: (next free window index), got:\n%s", string(rawLog))
+	}
+}
+
+func TestLiveThrowawayTmuxMultipleViewOpenInSameSession(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux binary not installed")
+	}
+
+	tmuxSock := makeIsolatedSocketPath(t, "tmux-multi.sock")
+	isoEnv := isolatedTmuxEnv(t.TempDir())
+	renderer := TmuxRenderer{
+		SocketPath: tmuxSock,
+		ConfigFile: "/dev/null",
+		Env:        isoEnv,
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = renderer.KillServer(ctx)
+	})
+
+	workDir := t.TempDir()
+	ctx := context.Background()
+
+	// Pre-create the session with an existing window so every subsequent Open takes the new-window path,
+	// and open 3 consecutive views into the exact same session.
+	seenWinIDs := make(map[string]bool)
+	for i := 1; i <= 3; i++ {
+		plan := RenderPlan{
+			SessionName: "shared-views",
+			WindowName:  fmt.Sprintf("view-%d", i),
+			Layout:      LayoutEvenHorizontal,
+			Panes: []PlannedPane{
+				{ID: "p1", Kind: PaneKindShell, Title: fmt.Sprintf("Pane %d", i), Cwd: workDir, Argv: []string{"/bin/sh", "-c", "sleep 30"}},
+			},
+		}
+		res, err := renderer.Open(ctx, plan)
+		if err != nil {
+			t.Fatalf("consecutive Open #%d into same session failed: %v", i, err)
+		}
+		if res.WindowID == "" {
+			t.Fatalf("Open #%d returned empty WindowID", i)
+		}
+		if seenWinIDs[res.WindowID] {
+			t.Fatalf("Open #%d collided on WindowID %q (seen=%v)", i, res.WindowID, seenWinIDs)
+		}
+		seenWinIDs[res.WindowID] = true
+	}
+
+	winList := runThrowawayTmux(t, tmuxSock, isoEnv, "list-windows", "-t", "=shared-views", "-F", "#{window_index}:#{window_id}:#{window_name}")
+	lines := strings.Split(strings.TrimSpace(winList), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 windows in shared-views, got %d:\n%s", len(lines), winList)
+	}
+}

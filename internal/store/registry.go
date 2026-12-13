@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/google/uuid"
@@ -539,18 +540,56 @@ func stateSourceForOrigin(origin string) string {
 const agentSelectCols = `
 	id, name, kind, spec_ref, spec_pin, charter, founding_task_id, active_session_id,
 	harness, origin, state, blocked, blocked_kind, blocked_payload_json, blocked_at, idle_warm_until,
-	depth, budget_usd, allocated_child_budget_usd, total_cost_usd,
+	depth, budget_usd, allocated_child_budget_usd, total_cost_usd, cost_capacity_billed, cost_capacity_models, cost_untracked, cost_untracked_models,
 	pending_rollover_mode, pending_rollover_harness, pending_rollover_reason,
 	created_at, updated_at, retired_at`
+
+func parseUntrackedModels(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	seen := make(map[string]bool)
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		m := strings.TrimSpace(part)
+		if m == "" || seen[m] {
+			continue
+		}
+		seen[m] = true
+		out = append(out, m)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func mergeUntrackedModels(existing string, add ...string) string {
+	seen := make(map[string]bool)
+	var out []string
+	for _, m := range parseUntrackedModels(existing) {
+		seen[m] = true
+		out = append(out, m)
+	}
+	for _, raw := range add {
+		m := strings.TrimSpace(raw)
+		if m == "" || seen[m] {
+			continue
+		}
+		seen[m] = true
+		out = append(out, m)
+	}
+	sort.Strings(out)
+	return strings.Join(out, ",")
+}
 
 func scanAgent(scanner interface{ Scan(...any) error }) (Agent, error) {
 	var a Agent
 	var stateStr string
-	var blocked int
+	var blocked, costCapacity, costUntracked int
+	var capacityModelsRaw, untrackedModelsRaw string
 	err := scanner.Scan(
 		&a.ID, &a.Name, &a.Kind, &a.SpecRef, &a.SpecPin, &a.Charter, &a.FoundingTaskID, &a.ActiveSessionID,
 		&a.Harness, &a.Origin, &stateStr, &blocked, &a.BlockedKind, &a.BlockedPayloadJSON, &a.BlockedAt, &a.IdleWarmUntil,
-		&a.Depth, &a.BudgetUSD, &a.AllocatedChildBudgetUSD, &a.TotalCostUSD,
+		&a.Depth, &a.BudgetUSD, &a.AllocatedChildBudgetUSD, &a.TotalCostUSD, &costCapacity, &capacityModelsRaw, &costUntracked, &untrackedModelsRaw,
 		&a.PendingRolloverMode, &a.PendingRolloverHarness, &a.PendingRolloverReason,
 		&a.CreatedAt, &a.UpdatedAt, &a.RetiredAt,
 	)
@@ -560,6 +599,10 @@ func scanAgent(scanner interface{ Scan(...any) error }) (Agent, error) {
 	a.StateSource = stateSourceForOrigin(a.Origin)
 	a.State = AgentState(stateStr)
 	a.Blocked = blocked != 0
+	a.CostCapacityBilled = costCapacity != 0
+	a.CostCapacityModels = parseUntrackedModels(capacityModelsRaw)
+	a.CostUntracked = costUntracked != 0
+	a.CostUntrackedModels = parseUntrackedModels(untrackedModelsRaw)
 	return a, err
 }
 
@@ -567,7 +610,7 @@ func (d *DaemonStore) ListAgents(f AgentFilter) ([]Agent, error) {
 	var args []any
 	q := `SELECT a.id, a.name, a.kind, a.spec_ref, a.spec_pin, a.charter, a.founding_task_id, a.active_session_id,
 	             a.harness, a.origin, a.state, a.blocked, a.blocked_kind, a.blocked_payload_json, a.blocked_at, a.idle_warm_until,
-	             a.depth, a.budget_usd, a.allocated_child_budget_usd, a.total_cost_usd,
+	             a.depth, a.budget_usd, a.allocated_child_budget_usd, a.total_cost_usd, a.cost_capacity_billed, a.cost_capacity_models, a.cost_untracked, a.cost_untracked_models,
 	             a.pending_rollover_mode, a.pending_rollover_harness, a.pending_rollover_reason,
 	             a.created_at, a.updated_at, a.retired_at
 	      FROM agents a`
@@ -795,7 +838,7 @@ func (d *DaemonStore) GetAgentTree(rootID string, maxDepth int) (*AgentTreeNode,
 		SELECT t.agent_id, t.parent_id, t.depth,
 		       a.id, a.name, a.kind, a.spec_ref, a.spec_pin, a.charter, a.founding_task_id, a.active_session_id,
 		       a.harness, a.origin, a.state, a.blocked, a.blocked_kind, a.blocked_payload_json, a.blocked_at, a.idle_warm_until,
-		       a.depth, a.budget_usd, a.allocated_child_budget_usd, a.total_cost_usd,
+		       a.depth, a.budget_usd, a.allocated_child_budget_usd, a.total_cost_usd, a.cost_capacity_billed, a.cost_capacity_models, a.cost_untracked, a.cost_untracked_models,
 		       a.pending_rollover_mode, a.pending_rollover_harness, a.pending_rollover_reason,
 		       a.created_at, a.updated_at, a.retired_at
 		FROM tree t
@@ -822,17 +865,22 @@ func (d *DaemonStore) GetAgentTree(rootID string, maxDepth int) (*AgentTreeNode,
 		var depth int
 		var a Agent
 		var stateStr string
-		var blocked int
+		var blocked, costCapacity, costUntracked int
+		var capacityModelsRaw, untrackedModelsRaw string
 		if err := rows.Scan(
 			&agentID, &parentID, &depth,
 			&a.ID, &a.Name, &a.Kind, &a.SpecRef, &a.SpecPin, &a.Charter, &a.FoundingTaskID, &a.ActiveSessionID,
 			&a.Harness, &a.Origin, &stateStr, &blocked, &a.BlockedKind, &a.BlockedPayloadJSON, &a.BlockedAt, &a.IdleWarmUntil,
-			&a.Depth, &a.BudgetUSD, &a.AllocatedChildBudgetUSD, &a.TotalCostUSD,
+			&a.Depth, &a.BudgetUSD, &a.AllocatedChildBudgetUSD, &a.TotalCostUSD, &costCapacity, &capacityModelsRaw, &costUntracked, &untrackedModelsRaw,
 			&a.PendingRolloverMode, &a.PendingRolloverHarness, &a.PendingRolloverReason,
 			&a.CreatedAt, &a.UpdatedAt, &a.RetiredAt,
 		); err != nil {
 			return nil, err
 		}
+		a.CostCapacityBilled = costCapacity != 0
+		a.CostCapacityModels = parseUntrackedModels(capacityModelsRaw)
+		a.CostUntracked = costUntracked != 0
+		a.CostUntrackedModels = parseUntrackedModels(untrackedModelsRaw)
 		if a.Origin == "" {
 			a.Origin = AgentOriginManaged
 		}
@@ -1185,7 +1233,7 @@ func (d *DaemonStore) ResolveAgentTarget(ref string, opts ResolveAgentTargetOpts
 	sesRows, err := d.db.Query(`
 		SELECT DISTINCT a.id, a.name, a.kind, a.spec_ref, a.spec_pin, a.charter, a.founding_task_id, a.active_session_id,
 		       a.harness, a.origin, a.state, a.blocked, a.blocked_kind, a.blocked_payload_json, a.blocked_at, a.idle_warm_until,
-		       a.depth, a.budget_usd, a.allocated_child_budget_usd, a.total_cost_usd,
+		       a.depth, a.budget_usd, a.allocated_child_budget_usd, a.total_cost_usd, a.cost_capacity_billed, a.cost_capacity_models, a.cost_untracked, a.cost_untracked_models,
 		       a.pending_rollover_mode, a.pending_rollover_harness, a.pending_rollover_reason,
 		       a.created_at, a.updated_at, a.retired_at
 		FROM agents a
@@ -1240,7 +1288,7 @@ func (d *DaemonStore) findConflictingPrefixOrSessionMatches(key, excludeID strin
 	sRows, err := d.db.Query(`
 		SELECT DISTINCT a.id, a.name, a.kind, a.spec_ref, a.spec_pin, a.charter, a.founding_task_id, a.active_session_id,
 		       a.harness, a.origin, a.state, a.blocked, a.blocked_kind, a.blocked_payload_json, a.blocked_at, a.idle_warm_until,
-		       a.depth, a.budget_usd, a.allocated_child_budget_usd, a.total_cost_usd,
+		       a.depth, a.budget_usd, a.allocated_child_budget_usd, a.total_cost_usd, a.cost_capacity_billed, a.cost_capacity_models, a.cost_untracked, a.cost_untracked_models,
 		       a.pending_rollover_mode, a.pending_rollover_harness, a.pending_rollover_reason,
 		       a.created_at, a.updated_at, a.retired_at
 		FROM agents a

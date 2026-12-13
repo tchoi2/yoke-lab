@@ -359,7 +359,7 @@ func TestCmdAgentsSpawnDiffPromoteInspectAndStatus(t *testing.T) {
 		t.Fatalf("expected clear Layer 4 violation diagnostics on blocked promote, got %v", promBlockedErr)
 	}
 
-	// 4. tawl agents inspect (degraded + work_lost + reap_pending + --json)
+	// 4. tawl agents inspect (degraded + work_lost + reap_pending + --verbose + --json)
 	inspOut, err := captureStdout(t, func() error {
 		return run([]string{"agents", "inspect", "agt_remote_cli"})
 	})
@@ -368,12 +368,30 @@ func TestCmdAgentsSpawnDiffPromoteInspectAndStatus(t *testing.T) {
 	}
 	for _, want := range []string{
 		"kind=remote_sandbox", "degraded [WARNING]", "Driver:        remote-gvisor",
-		"Sandbox:       sb_42", "Remote ref:    ref_42", "Workspace:     ws_agt_remote_cli",
-		"Last snapshot: snap_99", "Last error:    snapshot timeout",
+		"Sandbox:       sb_42", "Last snapshot: snap_99", "Last error:    snapshot timeout",
 		"WARNING: work_lost=true", "terminate_snapshot_failed",
 	} {
 		if !strings.Contains(inspOut, want) {
 			t.Fatalf("inspect output missing %q:\n%s", want, inspOut)
+		}
+	}
+	for _, hidden := range []string{"Workspace:     ws_agt_remote_cli", "Remote ref:    ref_42"} {
+		if strings.Contains(inspOut, hidden) {
+			t.Fatalf("default inspect output should hide internal detail %q unless --verbose:\n%s", hidden, inspOut)
+		}
+	}
+
+	inspVerboseOut, err := captureStdout(t, func() error {
+		return run([]string{"agents", "inspect", "agt_remote_cli", "--verbose"})
+	})
+	if err != nil {
+		t.Fatalf("agents inspect --verbose failed: %v", err)
+	}
+	for _, want := range []string{
+		"Remote ref:    ref_42", "Workspace:     ws_agt_remote_cli",
+	} {
+		if !strings.Contains(inspVerboseOut, want) {
+			t.Fatalf("inspect --verbose output missing %q:\n%s", want, inspVerboseOut)
 		}
 	}
 

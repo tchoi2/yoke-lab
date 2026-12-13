@@ -120,6 +120,20 @@ var (
 	repoWorktreeLocks = make(map[string]*sync.Mutex)
 )
 
+func runLockKeyGit(key string, args ...string) ([]byte, error) {
+	fullArgs := append([]string{"-C", key}, args...)
+	cmd := exec.Command("git", fullArgs...)
+	cmd.Env = []string{
+		"PATH=" + os.Getenv("PATH"),
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_TERMINAL_PROMPT=0",
+		"LANG=C",
+		"LC_ALL=C",
+	}
+	return cmd.Output()
+}
+
 func canonicalRepoLockKey(repoPath string) string {
 	key := strings.TrimSpace(repoPath)
 	if key == "" {
@@ -130,14 +144,14 @@ func canonicalRepoLockKey(repoPath string) string {
 	}
 	// Resolve canonical --git-common-dir so a repo root, subdirectory, or linked
 	// worktree of the same repository always maps to the exact same mutex.
-	if out, err := exec.Command("git", "-C", key, "rev-parse", "--path-format=absolute", "--git-common-dir").Output(); err == nil {
+	if out, err := runLockKeyGit(key, "rev-parse", "--path-format=absolute", "--git-common-dir"); err == nil {
 		if common := strings.TrimSpace(string(out)); common != "" {
 			if resolved, rerr := filepath.EvalSymlinks(common); rerr == nil {
 				return filepath.Clean(resolved)
 			}
 			return filepath.Clean(common)
 		}
-	} else if out, err := exec.Command("git", "-C", key, "rev-parse", "--git-common-dir").Output(); err == nil {
+	} else if out, err := runLockKeyGit(key, "rev-parse", "--git-common-dir"); err == nil {
 		if common := strings.TrimSpace(string(out)); common != "" {
 			if !filepath.IsAbs(common) {
 				common = filepath.Join(key, common)
@@ -150,7 +164,7 @@ func canonicalRepoLockKey(repoPath string) string {
 			}
 			return filepath.Clean(common)
 		}
-	} else if out, err := exec.Command("git", "-C", key, "rev-parse", "--show-toplevel").Output(); err == nil {
+	} else if out, err := runLockKeyGit(key, "rev-parse", "--show-toplevel"); err == nil {
 		if top := strings.TrimSpace(string(out)); top != "" {
 			if resolved, rerr := filepath.EvalSymlinks(top); rerr == nil {
 				return filepath.Clean(resolved)
@@ -1887,6 +1901,8 @@ func runGitBoundedWithOpts(ctx context.Context, dir string, extraEnv []string, d
 		env = append(env, "TMPDIR="+tmp)
 	}
 	env = append(env, extraEnv...)
+	// Re-pin locale after extraEnv so callers cannot accidentally break English git error matching.
+	env = append(env, "LANG=C", "LC_ALL=C", "LANGUAGE=C")
 	cmd.Env = env
 
 	stdoutPipe, err := cmd.StdoutPipe()
@@ -1973,6 +1989,8 @@ func runGitWithOpts(ctx context.Context, dir string, extraEnv []string, stdin []
 		env = append(env, "TMPDIR="+tmp)
 	}
 	env = append(env, extraEnv...)
+	// Re-pin locale after extraEnv so callers cannot accidentally break English git error matching.
+	env = append(env, "LANG=C", "LC_ALL=C", "LANGUAGE=C")
 	cmd.Env = env
 
 	if stdin != nil {

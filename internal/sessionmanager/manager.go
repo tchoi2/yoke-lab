@@ -144,6 +144,10 @@ type ManagerStatus struct {
 	ToolInFlight            int                      `json:"tool_in_flight"`
 	ToolLimit               int                      `json:"tool_limit"`
 	TodaySpendUSD           float64                  `json:"today_spend_usd"`
+	CostCapacityBilled      bool                     `json:"cost_capacity_billed,omitempty"`
+	CostCapacityModels      []string                 `json:"cost_capacity_models,omitempty"`
+	CostUntracked           bool                     `json:"cost_untracked,omitempty"`
+	CostUntrackedModels     []string                 `json:"cost_untracked_models,omitempty"`
 	DailyBudgetUSD          float64                  `json:"daily_budget_usd"`
 	ActiveSessions          int                      `json:"active_sessions"`
 	HeldAgents              []HeldAgentStatus        `json:"held_agents,omitempty"`
@@ -430,20 +434,87 @@ func (m *Manager) Status() ManagerStatus {
 	m.mu.Lock()
 	actCnt := len(m.actors)
 	m.mu.Unlock()
+	untrackedModels := m.daemon.TodayUntrackedModels()
+	capacityModels := m.daemon.TodayCapacityBilledModels()
 	return ManagerStatus{
-		ListenAddr:     m.cfg.ListenAddr,
-		WebURLs:        m.cfg.WebURLs(),
-		ArchiveAfter:   m.cfg.ArchiveAfter,
-		ModelInFlight:  len(m.modelSem),
-		ModelLimit:     m.cfg.ModelLimit,
-		APIShareUsed:   len(m.apiShareSem),
-		APIModelShare:  m.cfg.APIModelShare,
-		ToolInFlight:   len(m.leafToolSem),
-		ToolLimit:      m.cfg.ToolLimit,
-		TodaySpendUSD:  m.daemon.TodaySpendUSD(false),
-		DailyBudgetUSD: m.cfg.DailyBudgetUSD,
-		ActiveSessions: actCnt,
+		ListenAddr:          m.cfg.ListenAddr,
+		WebURLs:             m.cfg.WebURLs(),
+		ArchiveAfter:        m.cfg.ArchiveAfter,
+		ModelInFlight:       len(m.modelSem),
+		ModelLimit:          m.cfg.ModelLimit,
+		APIShareUsed:        len(m.apiShareSem),
+		APIModelShare:       m.cfg.APIModelShare,
+		ToolInFlight:        len(m.leafToolSem),
+		ToolLimit:           m.cfg.ToolLimit,
+		TodaySpendUSD:       m.daemon.TodaySpendUSD(false),
+		CostCapacityBilled:  len(capacityModels) > 0,
+		CostCapacityModels:  capacityModels,
+		CostUntracked:       len(untrackedModels) > 0,
+		CostUntrackedModels: untrackedModels,
+		DailyBudgetUSD:      m.cfg.DailyBudgetUSD,
+		ActiveSessions:      actCnt,
 	}
+}
+
+func (m *Manager) effectiveBudgetReason(sessionID, parentID string) string {
+	if m.cfg.DailyBudgetUSD > 0 {
+		return fmt.Sprintf("daily_budget_usd=$%.4f", m.cfg.DailyBudgetUSD)
+	}
+	if m.daemon == nil {
+		return ""
+	}
+	cur := strings.TrimSpace(sessionID)
+	if cur != "" {
+		if agt, err := m.daemon.GetAgent(cur); err == nil && agt.BudgetUSD > 0 {
+			return fmt.Sprintf("agent budget_usd=$%.4f", agt.BudgetUSD)
+		}
+	}
+	ancID := strings.TrimSpace(parentID)
+	if ancID == "" && cur != "" {
+		if pid, err := m.daemon.GetAgentParentID(cur); err == nil {
+			ancID = strings.TrimSpace(pid)
+		}
+	}
+	visited := make(map[string]bool)
+	for hop := 0; ancID != "" && hop < 32 && !visited[ancID]; hop++ {
+		visited[ancID] = true
+		if anc, err := m.daemon.GetAgent(ancID); err == nil && anc.BudgetUSD > 0 {
+			return fmt.Sprintf("ancestor %s budget_usd=$%.4f", anc.ID, anc.BudgetUSD)
+		}
+		pid, err := m.daemon.GetAgentParentID(ancID)
+		if err != nil {
+			break
+		}
+		ancID = strings.TrimSpace(pid)
+	}
+	return ""
+}
+
+func (m *Manager) checkUntrackedModelBudget(ctx context.Context, sessionID, parentID, model string, perTurn bool) error {
+	mod := strings.TrimSpace(model)
+	if mod == "" {
+		return nil
+	}
+	kind, _ := provider.ClassifyModelPricing(ctx, m.prov, mod)
+	if kind != provider.PricingUntracked {
+		return nil
+	}
+	budgetReason := m.effectiveBudgetReason(sessionID, parentID)
+	if budgetReason == "" {
+		return nil
+	}
+	if !m.cfg.AllowUntrackedCost {
+		return fmt.Errorf("model %q has unknown pricing and cannot run under configured budget (%s); set allow_untracked_cost = true to opt in: %w",
+			mod, budgetReason, store.ErrUntrackedModelBudgetBlocked)
+	}
+	if perTurn {
+		warn := fmt.Sprintf("model %q has unknown pricing running under configured budget (%s) with allow_untracked_cost=true", mod, budgetReason)
+		fmt.Fprintf(os.Stderr, "tawl: WARNING: session %s: %s\n", sessionID, warn)
+		if m.daemon != nil && strings.TrimSpace(sessionID) != "" {
+			_, _ = m.daemon.RecordAgentEvent(sessionID, "untracked_cost.warning", warn, time.Now().UTC())
+		}
+	}
+	return nil
 }
 
 func (m *Manager) acquireModelSlot(ctx context.Context, nonInteractive bool) (func(), error) {
@@ -767,9 +838,42 @@ func (m *Manager) runActorLoop(act *sessionActor) {
 				if m.testBeforeRunTurnHook != nil {
 					m.testBeforeRunTurnHook(meta.ID)
 				}
-				outcome, err := act.eng.RunRootTurn(runCtx, engine.TurnParams{})
+				var (
+					outcome engine.TurnOutcome
+					err     error
+				)
+				if berr := m.checkUntrackedModelBudget(runCtx, meta.ID, meta.ParentSessionID, sc.Model, true); berr != nil {
+					err = berr
+					// Withdraw queued submissions so the actor does not spin-loop on a permanent budget block.
+					if sub, serr := act.store.ListPendingSubmissions(); serr == nil {
+						for _, s := range sub {
+							if s.State == store.SubStateQueued {
+								_ = act.store.WithdrawSubmission(s.ID)
+							}
+						}
+					}
+					act.broadcast(engine.Event{Type: engine.EventError, Text: berr.Error(), Timestamp: time.Now().UTC().Format(time.RFC3339Nano)})
+				} else {
+					outcome, err = act.eng.RunRootTurn(runCtx, engine.TurnParams{})
+				}
 				wasCanceled := errors.Is(err, context.Canceled) || errors.Is(runCtx.Err(), context.Canceled)
 				cancelRun()
+
+				if outcome.InputTokens > 0 || outcome.OutputTokens > 0 || outcome.CostCapacityBilled || outcome.CostUntracked {
+					_ = m.daemon.RecordUsage(store.UsageRecord{
+						SessionID:           meta.ID,
+						ParentSessionID:     meta.ParentSessionID,
+						Kind:                meta.Kind,
+						Model:               sc.Model,
+						InputTokens:         outcome.InputTokens,
+						CachedTokens:        outcome.CachedTokens,
+						OutputTokens:        outcome.OutputTokens,
+						CostUSD:             outcome.CostUSD,
+						CostCapacityBilled:  outcome.CostCapacityBilled,
+						CostUntracked:       outcome.CostUntracked,
+						CostUntrackedReason: outcome.CostUntrackedReason,
+					})
+				}
 
 				act.mu.Lock()
 				act.running = false
@@ -823,19 +927,6 @@ func (m *Manager) runActorLoop(act *sessionActor) {
 						Report:    activeFoundingTask.Report,
 					})
 					_ = m.daemon.UpsertTask(*activeFoundingTask)
-				}
-
-				if outcome.InputTokens > 0 || outcome.OutputTokens > 0 {
-					_ = m.daemon.RecordUsage(store.UsageRecord{
-						SessionID:       meta.ID,
-						ParentSessionID: meta.ParentSessionID,
-						Kind:            meta.Kind,
-						Model:           sc.Model,
-						InputTokens:     outcome.InputTokens,
-						CachedTokens:    outcome.CachedTokens,
-						OutputTokens:    outcome.OutputTokens,
-						CostUSD:         outcome.CostUSD,
-					})
 				}
 
 				if meta.Kind == store.KindWorker && meta.ParentSessionID != "" && outcome.RunID != "" {
@@ -1008,6 +1099,10 @@ func (m *Manager) CreateSession(req CreateSessionReq, fromAgentAPI bool) (store.
 				}
 			}
 		}
+	}
+
+	if err := m.checkUntrackedModelBudget(m.ctx, id, req.ParentSessionID, model, false); err != nil {
+		return store.SessionMeta{}, err
 	}
 
 	rawEffort := strings.TrimSpace(req.Effort)
@@ -2368,24 +2463,35 @@ func (m *Manager) TriggerScheduleNow(sc store.Schedule) {
 		hbAct.mu.Lock()
 		hbAct.running = true
 		hbAct.mu.Unlock()
-		outcome, rerr := hbAct.eng.RunRootTurn(m.ctx, engine.TurnParams{
-			TriggerSource: "schedule:" + sc.Name,
-			DirectPrompt:  promptText,
-		})
+		var (
+			outcome engine.TurnOutcome
+			rerr    error
+		)
+		if berr := m.checkUntrackedModelBudget(m.ctx, hbMeta.ID, sc.SessionID, parentIdx.Model, true); berr != nil {
+			rerr = berr
+		} else {
+			outcome, rerr = hbAct.eng.RunRootTurn(m.ctx, engine.TurnParams{
+				TriggerSource: "schedule:" + sc.Name,
+				DirectPrompt:  promptText,
+			})
+		}
 		hbAct.mu.Lock()
 		hbAct.running = false
 		hbAct.mu.Unlock()
 
-		if outcome.InputTokens > 0 || outcome.OutputTokens > 0 {
+		if outcome.InputTokens > 0 || outcome.OutputTokens > 0 || outcome.CostCapacityBilled || outcome.CostUntracked {
 			_ = m.daemon.RecordUsage(store.UsageRecord{
-				SessionID:       hbMeta.ID,
-				ParentSessionID: sc.SessionID,
-				Kind:            store.KindHeartbeat,
-				Model:           parentIdx.Model,
-				InputTokens:     outcome.InputTokens,
-				CachedTokens:    outcome.CachedTokens,
-				OutputTokens:    outcome.OutputTokens,
-				CostUSD:         outcome.CostUSD,
+				SessionID:           hbMeta.ID,
+				ParentSessionID:     sc.SessionID,
+				Kind:                store.KindHeartbeat,
+				Model:               parentIdx.Model,
+				InputTokens:         outcome.InputTokens,
+				CachedTokens:        outcome.CachedTokens,
+				OutputTokens:        outcome.OutputTokens,
+				CostUSD:             outcome.CostUSD,
+				CostCapacityBilled:  outcome.CostCapacityBilled,
+				CostUntracked:       outcome.CostUntracked,
+				CostUntrackedReason: outcome.CostUntrackedReason,
 			})
 		}
 

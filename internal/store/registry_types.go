@@ -3,26 +3,27 @@ package store
 import "errors"
 
 var (
-	ErrNotFound            = errors.New("not found")
-	ErrAmbiguousRef        = errors.New("ambiguous reference")
-	ErrExactTargetRequired = errors.New("exact agent ID or exact agent name required")
-	ErrInvalidAgentName    = errors.New("invalid agent name")
-	ErrHoldTokenRequired   = errors.New("hold_id is required")
-	ErrAmbiguousSpecHash   = errors.New("ambiguous spec hash prefix")
-	ErrConflict            = errors.New("conflict")
-	ErrAgentBusy           = errors.New("agent busy, retry")
-	ErrAgentAlreadyHeld    = errors.New("agent is already held")
-	ErrAgentHeld           = errors.New("agent is held by user; quit the claude TUI first")
-	ErrManagedAgent        = errors.New("managed agent cannot be mutated via external agent patch")
-	ErrActiveChildren      = errors.New("agent has active children")
-	ErrSpawnForbidden      = errors.New("parent is not allowed to spawn children")
-	ErrMaxDepthExceeded    = errors.New("max agent spawn depth exceeded")
-	ErrFanoutExceeded      = errors.New("max agent fanout exceeded")
-	ErrBudgetExceeded      = errors.New("agent budget exceeded")
-	ErrSpawnRateLimited    = errors.New("subtree spawn rate limit exceeded")
-	ErrApprovalNotFound    = errors.New("approval not found")
-	ErrApprovalConsumed    = errors.New("approval already resolved")
-	ErrApprovalExpired     = errors.New("approval expired")
+	ErrNotFound                    = errors.New("not found")
+	ErrAmbiguousRef                = errors.New("ambiguous reference")
+	ErrExactTargetRequired         = errors.New("exact agent ID or exact agent name required")
+	ErrInvalidAgentName            = errors.New("invalid agent name")
+	ErrHoldTokenRequired           = errors.New("hold_id is required")
+	ErrAmbiguousSpecHash           = errors.New("ambiguous spec hash prefix")
+	ErrConflict                    = errors.New("conflict")
+	ErrAgentBusy                   = errors.New("agent busy, retry")
+	ErrAgentAlreadyHeld            = errors.New("agent is already held")
+	ErrAgentHeld                   = errors.New("agent is held by user; quit the claude TUI first")
+	ErrManagedAgent                = errors.New("managed agent cannot be mutated via external agent patch")
+	ErrActiveChildren              = errors.New("agent has active children")
+	ErrSpawnForbidden              = errors.New("parent is not allowed to spawn children")
+	ErrMaxDepthExceeded            = errors.New("max agent spawn depth exceeded")
+	ErrFanoutExceeded              = errors.New("max agent fanout exceeded")
+	ErrBudgetExceeded              = errors.New("agent budget exceeded")
+	ErrUntrackedModelBudgetBlocked = errors.New("untracked model blocked by configured budget")
+	ErrSpawnRateLimited            = errors.New("subtree spawn rate limit exceeded")
+	ErrApprovalNotFound            = errors.New("approval not found")
+	ErrApprovalConsumed            = errors.New("approval already resolved")
+	ErrApprovalExpired             = errors.New("approval expired")
 )
 
 type AgentState string
@@ -132,6 +133,10 @@ type Agent struct {
 	BudgetUSD               float64    `json:"budget_usd,omitempty"`
 	AllocatedChildBudgetUSD float64    `json:"allocated_child_budget_usd,omitempty"`
 	TotalCostUSD            float64    `json:"total_cost_usd"`
+	CostCapacityBilled      bool       `json:"cost_capacity_billed,omitempty"`
+	CostCapacityModels      []string   `json:"cost_capacity_models,omitempty"`
+	CostUntracked           bool       `json:"cost_untracked,omitempty"`
+	CostUntrackedModels     []string   `json:"cost_untracked_models,omitempty"`
 	PendingRolloverMode     string     `json:"pending_rollover_mode,omitempty"`
 	PendingRolloverHarness  string     `json:"pending_rollover_harness,omitempty"`
 	PendingRolloverReason   string     `json:"pending_rollover_reason,omitempty"`
@@ -370,6 +375,7 @@ type AgentDetail struct {
 	Environment     *Environment     `json:"environment,omitempty"`
 	WorkLost        bool             `json:"work_lost,omitempty"`
 	WorkLostSummary string           `json:"work_lost_summary,omitempty"`
+	CurrentTurnSeq  int              `json:"current_turn_seq,omitempty"`
 	Tasks           []Task           `json:"tasks"`
 }
 

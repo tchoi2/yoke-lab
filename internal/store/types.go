@@ -455,14 +455,17 @@ type Schedule struct {
 }
 
 type UsageRecord struct {
-	Day             string      `json:"day"`
-	Timestamp       string      `json:"timestamp"`
-	SessionID       string      `json:"session_id"`
-	ParentSessionID string      `json:"parent_session_id,omitempty"`
-	Kind            SessionKind `json:"kind"`
-	Model           string      `json:"model"`
-	InputTokens     int         `json:"input_tokens"`
-	CachedTokens    int         `json:"cached_tokens"`
-	OutputTokens    int         `json:"output_tokens"`
-	CostUSD         float64     `json:"cost_usd"`
+	Day                 string      `json:"day"`
+	Timestamp           string      `json:"timestamp"`
+	SessionID           string      `json:"session_id"`
+	ParentSessionID     string      `json:"parent_session_id,omitempty"`
+	Kind                SessionKind `json:"kind"`
+	Model               string      `json:"model"`
+	InputTokens         int         `json:"input_tokens"`
+	CachedTokens        int         `json:"cached_tokens"`
+	OutputTokens        int         `json:"output_tokens"`
+	CostUSD             float64     `json:"cost_usd"`
+	CostCapacityBilled  bool        `json:"cost_capacity_billed,omitempty"`
+	CostUntracked       bool        `json:"cost_untracked,omitempty"`
+	CostUntrackedReason string      `json:"cost_untracked_reason,omitempty"`
 }

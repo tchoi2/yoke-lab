@@ -16,6 +16,7 @@ import (
 	"github.com/tchoi2/tawl/internal/adapter"
 	"github.com/tchoi2/tawl/internal/executor"
 	"github.com/tchoi2/tawl/internal/provider"
+	"github.com/tchoi2/tawl/internal/redact"
 	"github.com/tchoi2/tawl/internal/spec"
 	"github.com/tchoi2/tawl/internal/store"
 	"github.com/tchoi2/tawl/internal/tracker"
@@ -66,6 +67,8 @@ type Config struct {
 	Descriptors                 *spec.DescriptorCatalog
 	RuntimeIsolation            string
 	DailyBudgetUSD              float64
+	AllowUntrackedCost          bool
+	DefaultModel                string
 	MaxSpawnsPerMin             int
 	BlockedTimeout              time.Duration
 	CredentialBroker            func(ctx context.Context, agentID string, payload json.RawMessage) error
@@ -675,6 +678,13 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 	}
 	agent, adp, workDir, pol, sessionID := plan.agent, plan.adp, plan.workDir, plan.policy, plan.sessionID
 
+	if _, berr := o.checkUntrackedModelBudget(ctx, pol.Model, agent.ID, "", agent.BudgetUSD, true); berr != nil {
+		if ctx.Err() == nil {
+			o.handlePreTurnFailure(curFence(), agent, berr)
+		}
+		return
+	}
+
 	var (
 		remoteEnv  store.Environment
 		isRemote   bool
@@ -891,10 +901,23 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 		deltaTokens = 0
 	}
 	commitReq := store.CommitTurnOutcomeReq{
-		AgentID: agent.ID, State: store.AgentStateIdleWarm,
-		IdleWarmUntil: finishNow.Add(o.idleGraceFor(agent.Kind)),
-		DeltaCostUSD:  outcome.UsageDelta.CostUSD, DeltaTokens: deltaTokens,
-		ScheduleIdleSleep: true,
+		AgentID:             agent.ID,
+		State:               store.AgentStateIdleWarm,
+		IdleWarmUntil:       finishNow.Add(o.idleGraceFor(agent.Kind)),
+		DeltaCostUSD:        outcome.UsageDelta.CostUSD,
+		DeltaTokens:         deltaTokens,
+		CostCapacityBilled:  outcome.UsageDelta.CostCapacityBilled,
+		CostCapacityModel:   outcome.UsageDelta.Model,
+		CostUntracked:       outcome.UsageDelta.CostUntracked,
+		CostUntrackedModel:  outcome.UsageDelta.Model,
+		CostUntrackedReason: outcome.UsageDelta.CostUntrackedReason,
+		UsageModel:          outcome.UsageDelta.Model,
+		UsageSessionID:      sessionID,
+		UsageInputTokens:    int(outcome.UsageDelta.InputTokens),
+		UsageCachedTokens:   int(outcome.UsageDelta.CacheReadTokens),
+		UsageOutputTokens:   int(outcome.UsageDelta.OutputTokens),
+		UsageDedupeKey:      "turn:" + agent.ID + ":" + taskID,
+		ScheduleIdleSleep:   true,
 		Task: &store.Task{
 			ID: taskID, AgentID: agent.ID, SessionID: sessionID,
 			Prompt: strings.Join(promptParts, "\n\n"), Status: taskStatus,
@@ -1066,6 +1089,7 @@ func isPermanentPreTurnError(err error) bool {
 		errors.Is(err, spec.ErrUnknownHarness),
 		errors.Is(err, spec.ErrDirtySpecRemote),
 		errors.Is(err, ErrUnenforcedDeniedPaths),
+		errors.Is(err, store.ErrUntrackedModelBudgetBlocked),
 		errors.Is(err, ErrRemoteDriverNotFound),
 		errors.Is(err, ErrGitRepoRequired),
 		errors.Is(err, ErrInvalidRepoRef),
@@ -1217,10 +1241,11 @@ func (o *Orchestrator) handlePreTurnFailure(fence store.LeaderFence, agent store
 }
 
 func (o *Orchestrator) buildTurnOutbox(agent store.Agent, taskID, sessionID, outcomeLabel, cappedReport string, failed bool) []store.OutboxItem {
+	scrubbedReport := redact.ScrubLogSecrets(cappedReport)
 	var items []store.OutboxItem
 	if parentID, err := o.cfg.Store.GetAgentParentID(agent.ID); err == nil && parentID != "" {
 		payload, _ := json.Marshal(ParentReportPayload{
-			ParentID: parentID, AgentID: agent.ID, TaskID: taskID, Outcome: outcomeLabel, Report: cappedReport,
+			ParentID: parentID, AgentID: agent.ID, TaskID: taskID, Outcome: outcomeLabel, Report: scrubbedReport,
 		})
 		items = append(items, store.OutboxItem{
 			Kind: "parent_report", DedupeKey: "report:" + agent.ID + ":" + taskID, PayloadJSON: string(payload),
@@ -1228,7 +1253,7 @@ func (o *Orchestrator) buildTurnOutbox(agent store.Agent, taskID, sessionID, out
 	}
 	if failed {
 		payload, _ := json.Marshal(map[string]any{
-			"kind": "turn_failed", "agent_id": agent.ID, "task_id": taskID, "outcome": outcomeLabel, "report": cappedReport,
+			"kind": "turn_failed", "agent_id": agent.ID, "task_id": taskID, "outcome": outcomeLabel, "report": scrubbedReport,
 		})
 		items = append(items, store.OutboxItem{
 			Kind: "blocked_notice", DedupeKey: "failed:" + agent.ID + ":" + taskID, PayloadJSON: string(payload),
@@ -1237,7 +1262,7 @@ func (o *Orchestrator) buildTurnOutbox(agent store.Agent, taskID, sessionID, out
 	if o.cfg.Tracker != nil && o.cfg.Tracker.Name() != "none" {
 		evPayload, _ := json.Marshal(tracker.DomainEvent{
 			Type: "task." + outcomeLabel, AgentID: agent.ID, TaskID: taskID,
-			SessionID: sessionID, Outcome: outcomeLabel, Report: cappedReport,
+			SessionID: sessionID, Outcome: outcomeLabel, Report: scrubbedReport,
 		})
 		items = append(items, store.OutboxItem{
 			Kind: "tracker_event", DedupeKey: "tracker:" + agent.ID + ":" + taskID, PayloadJSON: string(evPayload),
@@ -1360,7 +1385,7 @@ func (d *defaultOutboxDispatcher) Dispatch(ctx context.Context, item store.Outbo
 		if err := json.Unmarshal([]byte(item.PayloadJSON), &p); err != nil {
 			return fmt.Errorf("decode parent_report: %w", err)
 		}
-		capped, _ := adapter.CapReport(p.Report, d.orch.cfg.ReportCapBytes)
+		capped, _ := adapter.CapReport(redact.ScrubLogSecrets(p.Report), d.orch.cfg.ReportCapBytes)
 		body, _ := adapter.CapReport(fmt.Sprintf("[WORKER %s: %s] %s", strings.ToUpper(p.Outcome), p.AgentID, capped), d.orch.cfg.ReportCapBytes)
 		if _, err := d.orch.cfg.Store.EnqueueInboxAndScheduleWake(store.EnqueueInboxReq{
 			AgentID: p.ParentID, SenderID: p.AgentID, Mode: "report", Urgency: "batch",

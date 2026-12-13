@@ -973,19 +973,22 @@ func (a *Adapter) RunTask(ctx context.Context, req adapter.RunTaskReq, sink adap
 	}
 
 	usageRec := adapter.UsageRecord{
-		SchemaVersion:   adapter.SchemaVersionC8,
-		CostSource:      adapter.CostSourceAdapter,
-		AgentID:         w.agentID,
-		TaskID:          req.TaskID,
-		SessionID:       sessionID,
-		TurnSeq:         turnSeq,
-		InputTokens:     int64(engOut.InputTokens),
-		OutputTokens:    int64(engOut.OutputTokens),
-		CacheReadTokens: int64(engOut.CachedTokens),
-		CostUSD:         deltaUSD,
-		LatencyMS:       latencyMS,
-		Harness:         HarnessID,
-		Model:           modelID,
+		SchemaVersion:       adapter.SchemaVersionC8,
+		CostSource:          adapter.CostSourceAdapter,
+		AgentID:             w.agentID,
+		TaskID:              req.TaskID,
+		SessionID:           sessionID,
+		TurnSeq:             turnSeq,
+		InputTokens:         int64(engOut.InputTokens),
+		OutputTokens:        int64(engOut.OutputTokens),
+		CacheReadTokens:     int64(engOut.CachedTokens),
+		CostUSD:             deltaUSD,
+		CostCapacityBilled:  engOut.CostCapacityBilled,
+		CostUntracked:       engOut.CostUntracked,
+		CostUntrackedReason: engOut.CostUntrackedReason,
+		LatencyMS:           latencyMS,
+		Harness:             HarnessID,
+		Model:               modelID,
 	}
 	if sink != nil {
 		sink.EmitUsage(usageRec)

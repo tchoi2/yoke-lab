@@ -41,22 +41,25 @@ type Event struct {
 
 // UsageRecord is a normalized Contract C8 delta usage record emitted by an adapter.
 type UsageRecord struct {
-	SchemaVersion      string  `json:"schema_version"`
-	CostSource         string  `json:"cost_source"`
-	AgentID            string  `json:"agent_id,omitempty"`
-	TaskID             string  `json:"task_id,omitempty"`
-	SessionID          string  `json:"session_id,omitempty"`
-	TurnSeq            int     `json:"turn_seq,omitempty"`
-	InputTokens        int64   `json:"input_tokens"`
-	OutputTokens       int64   `json:"output_tokens"`
-	CacheReadTokens    int64   `json:"cache_read_tokens"`
-	CacheWrite5mTokens int64   `json:"cache_write_5m_tokens"`
-	CacheWrite1hTokens int64   `json:"cache_write_1h_tokens"`
-	CostUSD            float64 `json:"cost_usd"`
-	LatencyMS          int64   `json:"latency_ms"`
-	Harness            string  `json:"harness,omitempty"`
-	Model              string  `json:"model,omitempty"`
-	Provider           string  `json:"provider,omitempty"`
+	SchemaVersion       string  `json:"schema_version"`
+	CostSource          string  `json:"cost_source"`
+	AgentID             string  `json:"agent_id,omitempty"`
+	TaskID              string  `json:"task_id,omitempty"`
+	SessionID           string  `json:"session_id,omitempty"`
+	TurnSeq             int     `json:"turn_seq,omitempty"`
+	InputTokens         int64   `json:"input_tokens"`
+	OutputTokens        int64   `json:"output_tokens"`
+	CacheReadTokens     int64   `json:"cache_read_tokens"`
+	CacheWrite5mTokens  int64   `json:"cache_write_5m_tokens"`
+	CacheWrite1hTokens  int64   `json:"cache_write_1h_tokens"`
+	CostUSD             float64 `json:"cost_usd"`
+	CostCapacityBilled  bool    `json:"cost_capacity_billed,omitempty"`
+	CostUntracked       bool    `json:"cost_untracked,omitempty"`
+	CostUntrackedReason string  `json:"cost_untracked_reason,omitempty"`
+	LatencyMS           int64   `json:"latency_ms"`
+	Harness             string  `json:"harness,omitempty"`
+	Model               string  `json:"model,omitempty"`
+	Provider            string  `json:"provider,omitempty"`
 }
 
 // PermissionRequest describes a host-mediated tool approval prompt (e.g. can_use_tool).

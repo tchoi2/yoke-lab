@@ -277,7 +277,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 					State:        d.State,
 					MinIsolation: d.MinIsolation,
 					MaxIsolation: d.MaxIsolation,
-					Error:        d.Error,
+					Error:        scrubLogSecrets(d.Error),
 					Capabilities: d.Capabilities,
 				})
 			}
@@ -296,7 +296,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 					DriverName: row.Environment.DriverName,
 					SandboxID:  row.Environment.SandboxID,
 					RemoteRef:  row.Environment.RemoteRef,
-					LastError:  row.Environment.LastError,
+					LastError:  scrubLogSecrets(row.Environment.LastError),
 					UpdatedAt:  row.Environment.UpdatedAt,
 				})
 			}
@@ -311,12 +311,15 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 					EnvState:   row.Environment.State,
 					DriverName: row.Environment.DriverName,
 					SandboxID:  row.Environment.SandboxID,
-					LastError:  row.Environment.LastError,
+					LastError:  scrubLogSecrets(row.Environment.LastError),
 					UpdatedAt:  row.Environment.UpdatedAt,
 				})
 			}
 		}
 		if notices, err := ds.ListWorkLostNotices("", 50); err == nil && len(notices) > 0 {
+			for i := range notices {
+				notices[i].Error = scrubLogSecrets(notices[i].Error)
+			}
 			st.WorkLostCount = len(notices)
 			st.WorkLostNotices = notices
 		}
@@ -766,6 +769,8 @@ func writeStoreErr(w http.ResponseWriter, err error) {
 		writeErr(w, http.StatusConflict, err)
 	case errors.Is(err, store.ErrManagedAgent):
 		writeErr(w, http.StatusBadRequest, err)
+	case errors.Is(err, store.ErrUntrackedModelBudgetBlocked):
+		writeErr(w, http.StatusUnprocessableEntity, err)
 	default:
 		writeErr(w, http.StatusBadRequest, err)
 	}
@@ -789,6 +794,7 @@ func writeOrchestratorErr(w http.ResponseWriter, err error) {
 	case errors.Is(err, store.ErrMaxDepthExceeded),
 		errors.Is(err, store.ErrFanoutExceeded),
 		errors.Is(err, store.ErrBudgetExceeded),
+		errors.Is(err, store.ErrUntrackedModelBudgetBlocked),
 		errors.Is(err, orchestrator.ErrUnenforcedDeniedPaths):
 		writeErr(w, http.StatusUnprocessableEntity, err)
 	case errors.Is(err, store.ErrSpawnRateLimited):
@@ -1511,6 +1517,7 @@ func (s *Server) handleAgentEventsSSE(w http.ResponseWriter, r *http.Request) {
 		Type:       orchestrator.StreamEventLifecycle,
 		AgentID:    id,
 		SessionID:  detail.Agent.ActiveSessionID,
+		TurnSeq:    s.orch.CurrentTurnSeq(id),
 		Phase:      initPhase,
 		AgentState: detail.Agent.State,
 		EnvState:   envState,
@@ -2130,6 +2137,9 @@ func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
 		details := make([]store.AgentDetail, 0, len(agents))
 		for _, a := range agents {
 			if det, derr := s.mgr.GetAgentDetail(a.ID); derr == nil {
+				if s.orch != nil {
+					det.CurrentTurnSeq = s.orch.CurrentTurnSeq(det.Agent.ID)
+				}
 				details = append(details, redactAgentDetailForAPI(det))
 			} else {
 				details = append(details, store.AgentDetail{Agent: a})
@@ -2138,14 +2148,34 @@ func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, details)
 		return
 	}
+	for i := range agents {
+		agents[i].BlockedPayloadJSON = redactPayloadJSON(agents[i].BlockedPayloadJSON)
+	}
 	writeJSON(w, http.StatusOK, agents)
 }
 
 func redactAgentDetailForAPI(d store.AgentDetail) store.AgentDetail {
+	d.Agent.BlockedPayloadJSON = redactPayloadJSON(d.Agent.BlockedPayloadJSON)
+	d.WorkLostSummary = scrubLogSecrets(d.WorkLostSummary)
 	if d.Hold != nil {
 		h := *d.Hold
 		h.HoldID = ""
 		d.Hold = &h
+	}
+	if d.Environment != nil {
+		env := *d.Environment
+		env.LastError = scrubLogSecrets(env.LastError)
+		env.WorkLostSummary = scrubLogSecrets(env.WorkLostSummary)
+		d.Environment = &env
+	}
+	if len(d.Tasks) > 0 {
+		scrubbed := make([]store.Task, len(d.Tasks))
+		for i, tk := range d.Tasks {
+			tk.Prompt = scrubLogSecrets(tk.Prompt)
+			tk.Report = scrubLogSecrets(tk.Report)
+			scrubbed[i] = tk
+		}
+		d.Tasks = scrubbed
 	}
 	return d
 }
@@ -2159,6 +2189,9 @@ func (s *Server) handleGetAgent(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeStoreErr(w, err)
 		return
+	}
+	if s.orch != nil {
+		detail.CurrentTurnSeq = s.orch.CurrentTurnSeq(detail.Agent.ID)
 	}
 	writeJSON(w, http.StatusOK, redactAgentDetailForAPI(detail))
 }
@@ -2198,6 +2231,10 @@ func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
+	}
+	for i := range tasks {
+		tasks[i].Prompt = scrubLogSecrets(tasks[i].Prompt)
+		tasks[i].Report = scrubLogSecrets(tasks[i].Report)
 	}
 	writeJSON(w, http.StatusOK, tasks)
 }

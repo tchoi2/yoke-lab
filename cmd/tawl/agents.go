@@ -18,6 +18,8 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/term"
+
 	"github.com/tchoi2/tawl/internal/api"
 	"github.com/tchoi2/tawl/internal/config"
 	"github.com/tchoi2/tawl/internal/orchestrator"
@@ -98,7 +100,103 @@ func writeAgentTree(w io.Writer, node *store.AgentTreeNode, prefix string, isLas
 	}
 }
 
+type agentInspectOptions struct {
+	Verbose bool
+	Color   bool
+	Now     time.Time
+}
+
+func shouldUseColor(w io.Writer) bool {
+	if os.Getenv("NO_COLOR") != "" {
+		return false
+	}
+	f, ok := w.(*os.File)
+	if !ok {
+		return false
+	}
+	return term.IsTerminal(int(f.Fd()))
+}
+
+func shortGitOID(ref string) string {
+	s := strings.TrimSpace(ref)
+	if workspace.IsValidHexOID(s, workspace.ObjectFormatSHA256) || workspace.IsValidHexOID(s, workspace.ObjectFormatSHA1) {
+		return s[:12]
+	}
+	return s
+}
+
+func formatRelativeTime(raw string, now time.Time) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	ts, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		ts, err = time.Parse(time.RFC3339, s)
+		if err != nil {
+			return sanitizeForTerminal(s)
+		}
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	d := now.Sub(ts)
+	if d < 0 {
+		if -d < 2*time.Second {
+			return "just now"
+		}
+		return ts.UTC().Format("2006-01-02 15:04Z")
+	}
+	switch {
+	case d < time.Second:
+		return "just now"
+	case d < time.Minute:
+		return fmt.Sprintf("%ds ago", int(d.Seconds()))
+	case d < time.Hour:
+		return fmt.Sprintf("%dm ago", int(d.Minutes()))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("%dh ago", int(d.Hours()))
+	case d < 30*24*time.Hour:
+		return fmt.Sprintf("%dd ago", int(d.Hours()/24))
+	default:
+		return ts.UTC().Format("2006-01-02")
+	}
+}
+
+func formatStateBadge(state string, useColor bool) string {
+	safe := sanitizeForTerminal(state)
+	if !useColor {
+		return safe
+	}
+	var code string
+	switch strings.ToLower(strings.TrimSpace(state)) {
+	case "active", "running", "ok":
+		code = "\x1b[32m" // green
+	case "idle", "idle_warm":
+		code = "\x1b[36m" // cyan
+	case "held", "paused", "degraded", "reap_pending", "rescheduling":
+		code = "\x1b[33m" // yellow
+	case "error", "failed":
+		code = "\x1b[31m" // red
+	case "sleeping", "retired":
+		code = "\x1b[2m" // dim
+	default:
+		return safe
+	}
+	return code + safe + "\x1b[0m"
+}
+
 func writeAgentInspect(w io.Writer, d store.AgentDetail) {
+	writeAgentInspectWithOptions(w, d, agentInspectOptions{
+		Color: shouldUseColor(w),
+	})
+}
+
+func writeAgentInspectWithOptions(w io.Writer, d store.AgentDetail, opts agentInspectOptions) {
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
 	origin := d.Agent.Origin
 	if origin == "" {
 		origin = store.AgentOriginManaged
@@ -107,79 +205,47 @@ func writeAgentInspect(w io.Writer, d store.AgentDetail) {
 	if source == "" {
 		source = store.StateSourceSupervised
 	}
-	fmt.Fprintf(w, "Agent:   %s (%s)\n", sanitizeForTerminal(d.Agent.ID), sanitizeForTerminal(d.Agent.Name))
-	fmt.Fprintf(w, "State:   %s  Origin: %s  Source: %s  Kind: %s  Harness: %s  Cost: $%.4f\n",
-		d.Agent.State, origin, source, sanitizeForTerminal(d.Agent.Kind), sanitizeForTerminal(d.Agent.Harness), d.Agent.TotalCostUSD)
+
+	// Section 1: Agent summary
+	if d.Agent.Name != "" && d.Agent.Name != d.Agent.ID {
+		fmt.Fprintf(w, "Agent:   %s (%s)\n", sanitizeForTerminal(d.Agent.ID), sanitizeForTerminal(d.Agent.Name))
+	} else {
+		fmt.Fprintf(w, "Agent:   %s\n", sanitizeForTerminal(d.Agent.ID))
+	}
+	costStr := formatCostDisplay(d.Agent.TotalCostUSD, d.Agent.CostCapacityBilled, d.Agent.CostCapacityModels, d.Agent.CostUntracked, d.Agent.CostUntrackedModels)
+	if opts.Verbose || origin != store.AgentOriginManaged {
+		fmt.Fprintf(w, "State:   %s  Origin: %s  Source: %s  Kind: %s  Harness: %s  Cost: %s\n",
+			formatStateBadge(string(d.Agent.State), opts.Color), origin, source,
+			sanitizeForTerminal(d.Agent.Kind), sanitizeForTerminal(d.Agent.Harness), costStr)
+	} else {
+		fmt.Fprintf(w, "State:   %s  Kind: %s  Harness: %s  Cost: %s\n",
+			formatStateBadge(string(d.Agent.State), opts.Color),
+			sanitizeForTerminal(d.Agent.Kind), sanitizeForTerminal(d.Agent.Harness), costStr)
+	}
 	if d.Agent.Charter != "" && d.Agent.Charter != d.Agent.Name {
 		fmt.Fprintf(w, "Charter: %s\n", sanitizeForTerminal(d.Agent.Charter))
 	}
-	if d.Agent.ActiveSessionID != "" {
+	if opts.Verbose && d.Agent.ActiveSessionID != "" {
 		fmt.Fprintf(w, "Session: %s\n", sanitizeForTerminal(d.Agent.ActiveSessionID))
 	}
 	if d.Agent.Blocked {
 		fmt.Fprintf(w, "Blocked: %s", sanitizeForTerminal(d.Agent.BlockedKind))
 		if d.Agent.BlockedAt != "" {
-			fmt.Fprintf(w, " (since %s)", sanitizeForTerminal(d.Agent.BlockedAt))
+			ts := formatRelativeTime(d.Agent.BlockedAt, now)
+			if opts.Verbose {
+				ts = sanitizeForTerminal(d.Agent.BlockedAt)
+			}
+			fmt.Fprintf(w, " (since %s)", ts)
 		}
 		fmt.Fprintln(w)
 	}
-	if d.Process != nil {
-		status := "active"
-		if d.Process.EndedAt != "" {
-			status = "ended=" + d.Process.EndedAt
-		}
-		fmt.Fprintf(w, "Process: %s harness=%s host=%s pid=%d tmux=%s native_session=%s last_seen=%s (%s)\n",
-			sanitizeForTerminal(d.Process.ID), sanitizeForTerminal(d.Process.Harness), sanitizeForTerminal(d.Process.Host),
-			d.Process.PID, sanitizeForTerminal(d.Process.TmuxTarget), sanitizeForTerminal(d.Process.NativeSessionID),
-			sanitizeForTerminal(d.Process.LastSeenAt), sanitizeForTerminal(status))
-	}
 	if d.Hold != nil {
-		fmt.Fprintf(w, "Hold:    wrapper_pid=%d child_pid=%d held_at=%s heartbeat_at=%s ttl=%ds\n",
-			d.Hold.WrapperPID, d.Hold.ChildPID, sanitizeForTerminal(d.Hold.HeldAt), sanitizeForTerminal(d.Hold.HeartbeatAt), d.Hold.TTLSeconds)
-	}
-	if d.Mount != nil {
-		fmt.Fprintf(w, "Mount:   ws=%s env=%s isolation=%s mode=%s\n", d.Mount.WorkspaceID, d.Mount.EnvironmentID, d.Mount.IsolationLevel, d.Mount.AccessMode)
-	}
-	if d.Environment != nil {
-		env := d.Environment
-		stateLabel := env.State
-		switch env.State {
-		case "degraded":
-			stateLabel = "degraded [WARNING]"
-		case "reap_pending":
-			stateLabel = "reap_pending [WARNING: awaiting sandbox teardown]"
-		case "error":
-			stateLabel = "error [ERROR]"
-		}
-		fmt.Fprintf(w, "Env:     %s kind=%s state=%s\n", env.ID, env.Kind, stateLabel)
-		isRemote := env.Kind == store.EnvKindRemoteSandbox || env.DriverName != "" || env.SandboxID != "" || env.RemoteRef != "" || env.LastSnapshotID != ""
-		if isRemote {
-			if env.DriverName != "" {
-				fmt.Fprintf(w, "  Driver:        %s\n", env.DriverName)
-			}
-			if env.SandboxID != "" {
-				fmt.Fprintf(w, "  Sandbox:       %s\n", env.SandboxID)
-			}
-			if env.RemoteRef != "" {
-				fmt.Fprintf(w, "  Remote ref:    %s\n", env.RemoteRef)
-			}
-			if env.WorkspaceID != "" {
-				fmt.Fprintf(w, "  Workspace:     %s\n", env.WorkspaceID)
-			}
-			lastSnap := env.LastSnapshotID
-			if lastSnap == "" {
-				lastSnap = "(none)"
-			}
-			fmt.Fprintf(w, "  Last snapshot: %s\n", lastSnap)
-			if env.EgressProfile != "" {
-				fmt.Fprintf(w, "  Egress:        %s\n", env.EgressProfile)
-			}
-			if env.RepoRef != "" {
-				fmt.Fprintf(w, "  Repo ref:      %s\n", env.RepoRef)
-			}
-		}
-		if env.LastError != "" {
-			fmt.Fprintf(w, "  Last error:    %s\n", sanitizeForTerminal(env.LastError))
+		if opts.Verbose {
+			fmt.Fprintf(w, "Held:    wrapper_pid=%d child_pid=%d held_at=%s heartbeat_at=%s ttl=%ds\n",
+				d.Hold.WrapperPID, d.Hold.ChildPID, sanitizeForTerminal(d.Hold.HeldAt), sanitizeForTerminal(d.Hold.HeartbeatAt), d.Hold.TTLSeconds)
+		} else {
+			fmt.Fprintf(w, "Held:    wrapper_pid=%d child_pid=%d since=%s ttl=%ds\n",
+				d.Hold.WrapperPID, d.Hold.ChildPID, formatRelativeTime(d.Hold.HeldAt, now), d.Hold.TTLSeconds)
 		}
 	}
 	if d.WorkLost {
@@ -188,6 +254,92 @@ func writeAgentInspect(w io.Writer, d store.AgentDetail) {
 		} else {
 			fmt.Fprintln(w, "WARNING: work_lost=true (unsnapshotted remote work may have been lost)")
 		}
+	}
+	if d.Process != nil {
+		status := "active"
+		if d.Process.EndedAt != "" {
+			if opts.Verbose {
+				status = "ended=" + d.Process.EndedAt
+			} else {
+				status = "ended=" + formatRelativeTime(d.Process.EndedAt, now)
+			}
+		}
+		lastSeen := formatRelativeTime(d.Process.LastSeenAt, now)
+		if opts.Verbose {
+			lastSeen = sanitizeForTerminal(d.Process.LastSeenAt)
+		}
+		fmt.Fprintf(w, "Process: %s harness=%s host=%s pid=%d tmux=%s native_session=%s last_seen=%s (%s)\n",
+			sanitizeForTerminal(d.Process.ID), sanitizeForTerminal(d.Process.Harness), sanitizeForTerminal(d.Process.Host),
+			d.Process.PID, sanitizeForTerminal(d.Process.TmuxTarget), sanitizeForTerminal(d.Process.NativeSessionID),
+			lastSeen, sanitizeForTerminal(status))
+	}
+
+	// Section 2: Placement / Environment
+	if d.Environment != nil || d.Mount != nil {
+		fmt.Fprintln(w)
+		if d.Environment != nil {
+			env := d.Environment
+			stateLabel := formatStateBadge(env.State, opts.Color)
+			switch env.State {
+			case "degraded":
+				stateLabel = formatStateBadge("degraded", opts.Color) + " [WARNING]"
+			case "reap_pending":
+				stateLabel = formatStateBadge("reap_pending", opts.Color) + " [WARNING: awaiting sandbox teardown]"
+			case "error":
+				stateLabel = formatStateBadge("error", opts.Color) + " [ERROR]"
+			}
+			if opts.Verbose {
+				fmt.Fprintf(w, "Environment: %s kind=%s state=%s\n", sanitizeForTerminal(env.ID), sanitizeForTerminal(env.Kind), stateLabel)
+			} else {
+				fmt.Fprintf(w, "Environment: kind=%s state=%s\n", sanitizeForTerminal(env.Kind), stateLabel)
+			}
+			if d.Mount != nil && !opts.Verbose {
+				fmt.Fprintf(w, "  Isolation:     %s (%s)\n", sanitizeForTerminal(d.Mount.IsolationLevel), sanitizeForTerminal(d.Mount.AccessMode))
+			}
+			isRemote := env.Kind == store.EnvKindRemoteSandbox || env.DriverName != "" || env.SandboxID != "" || env.RemoteRef != "" || env.LastSnapshotID != ""
+			if isRemote {
+				if env.DriverName != "" {
+					fmt.Fprintf(w, "  Driver:        %s\n", sanitizeForTerminal(env.DriverName))
+				}
+				if env.SandboxID != "" {
+					fmt.Fprintf(w, "  Sandbox:       %s\n", sanitizeForTerminal(env.SandboxID))
+				}
+				if opts.Verbose && env.RemoteRef != "" {
+					fmt.Fprintf(w, "  Remote ref:    %s\n", sanitizeForTerminal(env.RemoteRef))
+				}
+				if opts.Verbose && env.WorkspaceID != "" {
+					fmt.Fprintf(w, "  Workspace:     %s\n", sanitizeForTerminal(env.WorkspaceID))
+				}
+				lastSnap := env.LastSnapshotID
+				if lastSnap == "" {
+					lastSnap = "(none)"
+				}
+				fmt.Fprintf(w, "  Last snapshot: %s\n", sanitizeForTerminal(lastSnap))
+				if env.EgressProfile != "" {
+					fmt.Fprintf(w, "  Egress:        %s\n", sanitizeForTerminal(env.EgressProfile))
+				}
+				if env.RepoRef != "" {
+					repoRef := shortGitOID(env.RepoRef)
+					if opts.Verbose {
+						repoRef = env.RepoRef
+					}
+					fmt.Fprintf(w, "  Repo ref:      %s\n", sanitizeForTerminal(repoRef))
+				}
+			}
+			if env.LastError != "" {
+				fmt.Fprintf(w, "  Last error:    %s\n", sanitizeForTerminal(env.LastError))
+			}
+		}
+		if d.Mount != nil && (opts.Verbose || d.Environment == nil) {
+			fmt.Fprintf(w, "Mount:   ws=%s env=%s isolation=%s mode=%s\n",
+				sanitizeForTerminal(d.Mount.WorkspaceID), sanitizeForTerminal(d.Mount.EnvironmentID),
+				sanitizeForTerminal(d.Mount.IsolationLevel), sanitizeForTerminal(d.Mount.AccessMode))
+		}
+	}
+
+	// Section 3: Tags / Edges / Links (if present)
+	if len(d.Tags) > 0 || len(d.Edges) > 0 || len(d.ExternalLinks) > 0 {
+		fmt.Fprintln(w)
 	}
 	if len(d.Tags) > 0 {
 		names := make([]string, len(d.Tags))
@@ -200,7 +352,7 @@ func writeAgentInspect(w io.Writer, d store.AgentDetail) {
 		fmt.Fprintln(w, "Edges:")
 		for _, e := range d.Edges {
 			if e.ValidTo != "" {
-				fmt.Fprintf(w, "  %s --[%s]--> %s (closed %s)\n", e.FromAgentID, e.EdgeType, e.ToAgentID, e.ValidTo)
+				fmt.Fprintf(w, "  %s --[%s]--> %s (closed %s)\n", e.FromAgentID, e.EdgeType, e.ToAgentID, sanitizeForTerminal(e.ValidTo))
 			} else {
 				fmt.Fprintf(w, "  %s --[%s]--> %s\n", e.FromAgentID, e.EdgeType, e.ToAgentID)
 			}
@@ -214,10 +366,21 @@ func writeAgentInspect(w io.Writer, d store.AgentDetail) {
 				sanitizeForTerminal(l.ExternalID), sanitizeForTerminal(l.Relation), sanitizeForTerminal(l.URL))
 		}
 	}
+
+	// Section 4: Recent Tasks
 	if len(d.Tasks) > 0 {
-		fmt.Fprintf(w, "Recent Tasks (%d):\n", len(d.Tasks))
+		fmt.Fprintf(w, "\nRecent Tasks (%d):\n", len(d.Tasks))
 		for _, t := range d.Tasks {
-			fmt.Fprintf(w, "  %s [%s] %s\n", t.ID, t.Status, t.CreatedAt)
+			ts := formatRelativeTime(t.CreatedAt, now)
+			if opts.Verbose {
+				ts = sanitizeForTerminal(t.CreatedAt)
+			}
+			preview := singleLineSummary(t.Prompt, 80)
+			if preview != "" {
+				fmt.Fprintf(w, "  %s [%s] %s  %s\n", sanitizeForTerminal(t.ID), t.Status, ts, preview)
+			} else {
+				fmt.Fprintf(w, "  %s [%s] %s\n", sanitizeForTerminal(t.ID), t.Status, ts)
+			}
 		}
 	}
 }
@@ -347,7 +510,31 @@ func writeAgentPromote(w io.Writer, res workspace.ExportResult) {
 	}
 }
 
+func writeIndentedMultilineField(w io.Writer, prefix, label, text string) {
+	clean := sanitizeForTerminal(strings.TrimSpace(text))
+	if clean == "" {
+		return
+	}
+	if !strings.Contains(clean, "\n") {
+		fmt.Fprintf(w, "%s%s: %s\n", prefix, label, clean)
+		return
+	}
+	fmt.Fprintf(w, "%s%s:\n", prefix, label)
+	bodyIndent := prefix + "  "
+	for _, line := range strings.Split(clean, "\n") {
+		if line == "" {
+			fmt.Fprintln(w)
+		} else {
+			fmt.Fprintf(w, "%s%s\n", bodyIndent, line)
+		}
+	}
+}
+
 func writeAgentLogs(w io.Writer, logs api.AgentLogsResponse) {
+	writeAgentLogsWithOptions(w, logs, false)
+}
+
+func writeAgentLogsWithOptions(w io.Writer, logs api.AgentLogsResponse, compact bool) {
 	label := sanitizeForTerminal(logs.AgentID)
 	if logs.Name != "" && logs.Name != logs.AgentID {
 		label = fmt.Sprintf("%s (%s)", sanitizeForTerminal(logs.AgentID), sanitizeForTerminal(logs.Name))
@@ -368,10 +555,18 @@ func writeAgentLogs(w io.Writer, logs api.AgentLogsResponse) {
 			}
 			fmt.Fprintf(w, "  %s [%s/%s] %s\n", sanitizeForTerminal(tk.ID), tk.Status, sanitizeForTerminal(outcome), sanitizeForTerminal(tk.CreatedAt))
 			if p := strings.TrimSpace(tk.Prompt); p != "" {
-				fmt.Fprintf(w, "    Prompt: %s\n", singleLineSummary(p, 160))
+				if compact {
+					fmt.Fprintf(w, "    Prompt: %s\n", singleLineSummary(p, 160))
+				} else {
+					writeIndentedMultilineField(w, "    ", "Prompt", p)
+				}
 			}
 			if r := strings.TrimSpace(tk.Report); r != "" {
-				fmt.Fprintf(w, "    Report: %s\n", singleLineSummary(r, 240))
+				if compact {
+					fmt.Fprintf(w, "    Report: %s\n", singleLineSummary(r, 240))
+				} else {
+					writeIndentedMultilineField(w, "    ", "Report", r)
+				}
 			}
 		}
 	} else {
@@ -380,7 +575,12 @@ func writeAgentLogs(w io.Writer, logs api.AgentLogsResponse) {
 	if len(logs.Messages) > 0 {
 		fmt.Fprintf(w, "\nTranscript (%d):\n", len(logs.Messages))
 		for _, m := range logs.Messages {
-			fmt.Fprintf(w, "  [%s] %s: %s\n", sanitizeForTerminal(m.CreatedAt), sanitizeForTerminal(m.Role), singleLineSummary(m.Text, 240))
+			header := fmt.Sprintf("[%s] %s", sanitizeForTerminal(m.CreatedAt), sanitizeForTerminal(m.Role))
+			if compact {
+				fmt.Fprintf(w, "  %s: %s\n", header, singleLineSummary(m.Text, 240))
+			} else {
+				writeIndentedMultilineField(w, "  ", header, m.Text)
+			}
 		}
 	}
 	if len(logs.TrajectoryEvents) > 0 {
@@ -812,15 +1012,16 @@ func cmdAgents(args []string) error {
 		return nil
 
 	case "logs":
-		pos, flagArgs := splitPositionalAndFlags(args[1:], map[string]bool{"json": true})
+		pos, flagArgs := splitPositionalAndFlags(args[1:], map[string]bool{"json": true, "compact": true})
 		fs := flag.NewFlagSet("agents logs", flag.ContinueOnError)
 		tail := fs.Int("tail", 25, "Number of recent entries to display")
+		compact := fs.Bool("compact", false, "Use compact 1-line truncated previews")
 		asJSON := fs.Bool("json", false, "Output JSON")
 		if err := fs.Parse(flagArgs); err != nil {
 			return err
 		}
 		if len(pos) < 1 || strings.TrimSpace(pos[0]) == "" {
-			return fmt.Errorf("usage: tawl agents logs <target> [--tail N] [--json]")
+			return fmt.Errorf("usage: tawl agents logs <target> [--tail N] [--compact] [--json]")
 		}
 		logs, err := cli.GetAgentLogs(ctx, strings.TrimSpace(pos[0]), *tail)
 		if err != nil {
@@ -831,7 +1032,7 @@ func cmdAgents(args []string) error {
 			fmt.Println(string(b))
 			return nil
 		}
-		writeAgentLogs(os.Stdout, logs)
+		writeAgentLogsWithOptions(os.Stdout, logs, *compact)
 		return nil
 
 	case "diff":
@@ -1132,14 +1333,20 @@ func cmdAgents(args []string) error {
 		return nil
 
 	case "inspect":
+		pos, flagArgs := splitPositionalAndFlags(args[1:], map[string]bool{"json": true, "verbose": true, "v": true})
 		fs := flag.NewFlagSet("agents inspect", flag.ContinueOnError)
+		verbose := fs.Bool("verbose", false, "Show full internal IDs, full commit OIDs, and RFC3339 timestamps")
+		verboseShort := fs.Bool("v", false, "Alias for --verbose")
 		asJSON := fs.Bool("json", false, "Output JSON")
-		target, err := parsePositionalAndFlags(fs, args[1:])
-		if err != nil {
+		if err := fs.Parse(flagArgs); err != nil {
 			return err
 		}
-		if strings.TrimSpace(target) == "" {
-			return fmt.Errorf("usage: tawl agents inspect <id|ref> [--json]")
+		target := ""
+		if len(pos) > 0 {
+			target = strings.TrimSpace(pos[0])
+		}
+		if target == "" {
+			return fmt.Errorf("usage: tawl agents inspect <id|ref> [--verbose] [--json]")
 		}
 		agentID := target
 		var detail store.AgentDetail
@@ -1195,7 +1402,10 @@ func cmdAgents(args []string) error {
 			fmt.Println(string(b))
 			return nil
 		}
-		writeAgentInspect(os.Stdout, detail)
+		writeAgentInspectWithOptions(os.Stdout, detail, agentInspectOptions{
+			Verbose: *verbose || *verboseShort,
+			Color:   shouldUseColor(os.Stdout),
+		})
 		return nil
 
 	case "tag":

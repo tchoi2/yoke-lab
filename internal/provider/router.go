@@ -242,7 +242,10 @@ func (r *RouterProvider) buildCustomDriver(name string, pc config.ProviderConfig
 	case "anthropic":
 		return NewAnthropicProvider(pc.BaseURL, keyFn)
 	default:
-		isLoc := isLocalProviderURL(pc.BaseURL)
+		isLoc := isLocalProviderURL(pc.BaseURL) &&
+			strings.TrimSpace(pc.APIKey) == "" &&
+			strings.TrimSpace(pc.APIKeyEnv) == "" &&
+			strings.TrimSpace(pc.ModelsURL) == ""
 		drv := NewOpenAIProvider(name, pc.BaseURL, keyFn, isLoc)
 		drv.SetModelsURL(pc.ModelsURL)
 		return drv
@@ -832,6 +835,11 @@ func (r *RouterProvider) resolveDriver(model string) Provider {
 	default:
 		return r.gemini
 	}
+}
+
+func (r *RouterProvider) ClassifyModelPricing(ctx context.Context, model string) (PricingKind, string) {
+	drv := r.resolveDriver(model)
+	return ClassifyModelPricing(ctx, drv, model)
 }
 
 func (r *RouterProvider) GenerateStream(ctx context.Context, req GenerateRequest, cb StreamCallbacks) (GenerateResult, error) {

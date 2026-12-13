@@ -451,3 +451,13 @@ func (o *Orchestrator) setAwakeMeta(id, taskID string, setTask bool, turnSeq int
 	}
 	o.mu.Unlock()
 }
+
+// CurrentTurnSeq returns the latest trusted turn sequence number observed for an awake agent, or 0 if unknown/asleep.
+func (o *Orchestrator) CurrentTurnSeq(agentID string) int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if h, ok := o.awake[strings.TrimSpace(agentID)]; ok {
+		return h.turnSeq
+	}
+	return 0
+}
