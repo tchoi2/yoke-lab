@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -1020,4 +1021,107 @@ func TestCustomProviderModelsURLAndItemsCatalog(t *testing.T) {
 	if m, ok := found["mygw/openai/gpt-5.4"]; !ok || !m.Available {
 		t.Fatalf("expected mygw/openai/gpt-5.4 available, got %+v (ok=%v)", m, ok)
 	}
+}
+
+func TestOpenAIGenerateStreamReadSideDiagnostics(t *testing.T) {
+	t.Run("peer_truncated_chunked_eof", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				t.Errorf("ResponseWriter does not support Hijacker")
+				return
+			}
+			conn, rw, err := hj.Hijack()
+			if err != nil {
+				t.Errorf("Hijack: %v", err)
+				return
+			}
+			defer conn.Close()
+			frame := "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"
+			_, _ = fmt.Fprintf(rw, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n", len(frame), frame)
+			_ = rw.Flush()
+			// Close TCP connection before writing the terminating 0\r\n\r\n chunk.
+		}))
+		defer srv.Close()
+
+		p := NewOpenAIProvider("replay", srv.URL+"/v1", func() string { return "sk-test" }, false)
+		_, err := p.GenerateStream(context.Background(), GenerateRequest{
+			Model: "replay/replay-gpt-5",
+			Messages: []store.Message{{
+				Role:  "user",
+				Parts: []store.MessagePart{{Text: "hello"}},
+			}},
+		}, StreamCallbacks{})
+		if err == nil {
+			t.Fatal("expected stream read error on truncated chunked response")
+		}
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("expected errors.Is(err, io.ErrUnexpectedEOF), got: %v", err)
+		}
+		msg := err.Error()
+		for _, want := range []string{
+			"status=200",
+			"bytes_read=",
+			"sse_frames=1",
+			"saw_done=false",
+			"close_side=peer/upstream closed before stream terminator",
+		} {
+			if !strings.Contains(msg, want) {
+				t.Fatalf("diagnostic error %q missing %q", msg, want)
+			}
+		}
+	})
+
+	t.Run("client_context_canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		releaseSrv := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n")
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			select {
+			case <-r.Context().Done():
+			case <-releaseSrv:
+			}
+		}))
+		defer func() {
+			close(releaseSrv)
+			srv.Close()
+		}()
+
+		p := NewOpenAIProvider("replay", srv.URL+"/v1", func() string { return "sk-test" }, false)
+		_, err := p.GenerateStream(ctx, GenerateRequest{
+			Model: "replay/replay-gpt-5",
+			Messages: []store.Message{{
+				Role:  "user",
+				Parts: []store.MessagePart{{Text: "hello"}},
+			}},
+		}, StreamCallbacks{
+			OnTextDelta: func(delta string) {
+				cancel()
+			},
+		})
+		if err == nil {
+			t.Fatal("expected stream read error when client context is canceled")
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected errors.Is(err, context.Canceled), got: %v", err)
+		}
+		msg := err.Error()
+		for _, want := range []string{
+			"status=200",
+			"sse_frames=1",
+			"saw_done=false",
+			"close_side=client context closed (context canceled)",
+		} {
+			if !strings.Contains(msg, want) {
+				t.Fatalf("diagnostic error %q missing %q", msg, want)
+			}
+		}
+	})
 }

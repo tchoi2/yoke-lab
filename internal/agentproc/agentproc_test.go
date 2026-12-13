@@ -1,6 +1,8 @@
 package agentproc
 
 import (
+	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -8,8 +10,9 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
-	"time"
 )
 
 func TestSanitizeHarnessEnvStripsSecretsAndInjectsMarkers(t *testing.T) {
@@ -104,17 +107,29 @@ func TestIsAgentProcessAncestryAndPeerCredLinux(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
 
-	credCh := make(chan PeerCred, 1)
+	type peerCredResult struct {
+		cred PeerCred
+		ok   bool
+		err  error
+	}
+	credCh := make(chan peerCredResult, 1)
+	var acceptWG sync.WaitGroup
+	acceptWG.Add(1)
 	go func() {
-		conn, err := ln.Accept()
-		if err != nil {
+		defer acceptWG.Done()
+		conn, aerr := ln.Accept()
+		if aerr != nil {
+			credCh <- peerCredResult{err: aerr}
 			return
 		}
 		defer conn.Close()
-		cred, _ := ReadUnixPeerCred(conn)
-		credCh <- cred
+		cred, ok := ReadUnixPeerCred(conn)
+		credCh <- peerCredResult{cred: cred, ok: ok}
+	}()
+	defer func() {
+		_ = ln.Close()
+		acceptWG.Wait()
 	}()
 
 	cliConn, err := net.Dial("unix", sockPath)
@@ -123,43 +138,72 @@ func TestIsAgentProcessAncestryAndPeerCredLinux(t *testing.T) {
 	}
 	defer cliConn.Close()
 
-	select {
-	case cred := <-credCh:
-		if !cred.Valid || cred.PID != os.Getpid() || int(cred.UID) != os.Getuid() {
-			t.Fatalf("unexpected SO_PEERCRED: %+v (want pid=%d uid=%d)", cred, os.Getpid(), os.Getuid())
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for SO_PEERCRED")
+	res := <-credCh
+	if res.err != nil {
+		t.Fatalf("unix socket accept failed: %v", res.err)
+	}
+	if !res.ok || !res.cred.Valid || res.cred.PID != os.Getpid() || int(res.cred.UID) != os.Getuid() {
+		t.Fatalf("unexpected SO_PEERCRED: %+v ok=%v (want pid=%d uid=%d)", res.cred, res.ok, os.Getpid(), os.Getuid())
 	}
 
 	// 2. Primary ancestry test: parent sh spawns grandchild sleep with EMPTY env (no marker!).
 	//    PID ancestry MUST still detect grandchild even without any env marker!
-	pidFile := filepath.Join(t.TempDir(), "grandchild.pid")
-	cmd := exec.Command("sh", "-c", "env -i sleep 30 & echo $! > "+pidFile+"; wait")
+	//    Synchronize explicitly via an inherited readiness pipe (fd 3): the grandchild runs
+	//    `env -i` first, writes its own PID to fd 3, closes fd 3, and execs sleep. Both parent
+	//    and grandchild close fd 3 so io.ReadAll returns deterministically with zero sleeps,
+	//    zero polling, and zero partial-write races.
+	shBin, err := exec.LookPath("sh")
+	if err != nil {
+		t.Fatalf("locate sh: %v", err)
+	}
+	envBin, err := exec.LookPath("env")
+	if err != nil {
+		t.Fatalf("locate env: %v", err)
+	}
+	sleepBin, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Fatalf("locate sleep: %v", err)
+	}
+
+	readyR, readyW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("create grandchild ready pipe: %v", err)
+	}
+	defer readyR.Close()
+
+	cmd := exec.Command(
+		shBin, "-c",
+		`"$1" -i "$2" -c 'printf "%s\n" "$$" >&3; exec 3>&-; exec "$1" -i "$2" 300' _ "$1" "$3" & exec 3>&-; wait`,
+		"_", envBin, shBin, sleepBin,
+	)
+	cmd.ExtraFiles = []*os.File{readyW}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
+		_ = readyW.Close()
 		t.Fatal(err)
 	}
+	_ = readyW.Close()
 	defer func() {
-		_ = cmd.Process.Kill()
+		// Kill the entire process group so neither parent sh nor grandchild sleep leaks.
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		_ = cmd.Wait()
 	}()
 
 	RegisterPID(cmd.Process.Pid, "agt-lineage")
 	defer UnregisterPID(cmd.Process.Pid)
 
-	var gcPID int
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if b, err := os.ReadFile(pidFile); err == nil {
-			if n, perr := strconv.Atoi(strings.TrimSpace(string(b))); perr == nil && n > 0 {
-				gcPID = n
-				break
-			}
-		}
-		time.Sleep(15 * time.Millisecond)
+	rawPID, err := io.ReadAll(readyR)
+	if err != nil {
+		t.Fatalf("read grandchild PID from ready pipe: %v", err)
 	}
-	if gcPID == 0 {
-		t.Fatal("grandchild PID never written")
+	gcPID, err := strconv.Atoi(strings.TrimSpace(string(rawPID)))
+	if err != nil || gcPID <= 0 {
+		t.Fatalf("invalid grandchild PID from ready pipe %q: %v", string(rawPID), err)
+	}
+	if rawEnv, rerr := os.ReadFile(fmt.Sprintf("/proc/%d/environ", gcPID)); rerr != nil {
+		t.Fatalf("read /proc/%d/environ: %v", gcPID, rerr)
+	} else if strings.Contains(string(rawEnv), EnvAgentProcess) || strings.Contains(string(rawEnv), EnvAgentToken) {
+		t.Fatalf("expected env -i grandchild %d to have no agent marker env vars, got %q", gcPID, string(rawEnv))
 	}
 
 	// Direct match on parent PID.
@@ -181,7 +225,7 @@ func TestIsAgentProcessAncestryAndPeerCredLinux(t *testing.T) {
 	tok := GenerateToken()
 	RegisterToken(tok, "agt-env-only")
 	defer UnregisterToken(tok)
-	envCmd := exec.Command("sleep", "30")
+	envCmd := exec.Command(sleepBin, "300")
 	envCmd.Env = []string{"PATH=/usr/bin:/bin", EnvAgentProcess + "=1", EnvAgentToken + "=" + tok}
 	if err := envCmd.Start(); err != nil {
 		t.Fatal(err)

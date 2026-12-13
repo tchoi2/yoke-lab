@@ -156,6 +156,9 @@ type nativeProbeResult struct {
 	DiscoveredModels []string `json:"discovered_models"`
 	StreamedText     string   `json:"streamed_text"`
 	ResultText       string   `json:"result_text"`
+	Stage            string   `json:"stage,omitempty"`
+	ElapsedMS        int64    `json:"elapsed_ms,omitempty"`
+	ContextErr       string   `json:"context_err,omitempty"`
 	Error            string   `json:"error,omitempty"`
 }
 
@@ -165,14 +168,24 @@ func runNativeProviderProbe(args []string) int {
 		return 2
 	}
 	baseURL, modelID := args[0], args[1]
+	startedAt := time.Now()
 	var out nativeProbeResult
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
+	recordMeta := func(stage string) {
+		out.Stage = stage
+		out.ElapsedMS = time.Since(startedAt).Milliseconds()
+		if cerr := ctx.Err(); cerr != nil {
+			out.ContextErr = cerr.Error()
+		}
+	}
+
 	p := provider.NewOpenAIProvider("replay", baseURL, func() string { return "sk-replay-local-dummy" }, false)
 	models, err := p.DiscoverModels(ctx)
 	if err != nil {
+		recordMeta("discover_models")
 		out.Error = "DiscoverModels: " + err.Error()
 		emitJSON(out)
 		return 1
@@ -196,6 +209,8 @@ func runNativeProviderProbe(args []string) int {
 		},
 	})
 	if err != nil {
+		recordMeta("generate_stream")
+		out.StreamedText = streamed.String()
 		out.Error = "GenerateStream: " + err.Error()
 		emitJSON(out)
 		return 1
@@ -204,6 +219,7 @@ func runNativeProviderProbe(args []string) int {
 	for _, part := range res.Parts {
 		out.ResultText += part.Text
 	}
+	recordMeta("done")
 	emitJSON(out)
 	if strings.TrimSpace(out.ResultText) == "" {
 		return 1
@@ -663,7 +679,11 @@ func TestBwrapBrokeredReplayModelThreeHarnessesRealKernel(t *testing.T) {
 
 		res, err := h.Wait(ctx)
 		if err != nil || res.ExitCode != 0 {
-			t.Fatalf("tawl-native probe failed: rc=%d err=%v stdout=%q stderr=%q", res.ExitCode, err, res.Stdout, res.Stderr)
+			t.Fatalf(
+				"tawl-native probe failed: rc=%d err=%v stdout=%q stderr=%q broker_allowed=%d broker_denied=%d broker_audit=%+v replay_reqs=%d",
+				res.ExitCode, err, res.Stdout, res.Stderr,
+				b.AllowedCount(), b.DeniedCount(), b.AuditLog(), len(replaySrv.RecordedRequests()),
+			)
 		}
 
 		lines := strings.Split(strings.TrimSpace(res.Stdout), "\n")

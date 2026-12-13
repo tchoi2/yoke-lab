@@ -141,6 +141,24 @@ func formatProviderLabel(name string) string {
 	return b.String()
 }
 
+type bodyReadCounter struct {
+	r         io.Reader
+	bytesRead int64
+}
+
+func (c *bodyReadCounter) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.bytesRead += int64(n)
+	return n, err
+}
+
+func streamCloseSide(ctx context.Context) string {
+	if ctx != nil && ctx.Err() != nil {
+		return fmt.Sprintf("client context closed (%v)", ctx.Err())
+	}
+	return "peer/upstream closed before stream terminator"
+}
+
 type discoveredModelPricing struct {
 	capacityBilled bool
 	reason         string
@@ -246,8 +264,13 @@ func (p *OpenAIProvider) DiscoverModels(ctx context.Context) ([]ModelSpec, error
 		Items  []discoveredItem `json:"items"`
 		Models []discoveredItem `json:"models"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&parsed); err != nil {
-		return nil, err
+	cr := &bodyReadCounter{r: io.LimitReader(resp.Body, 8<<20)}
+	if err := json.NewDecoder(cr).Decode(&parsed); err != nil {
+		return nil, fmt.Errorf(
+			"%s models decode error (status=%d content_length=%d transfer_encoding=%v bytes_read=%d close_side=%s): %w",
+			p.providerName, resp.StatusCode, resp.ContentLength, resp.TransferEncoding,
+			cr.bytesRead, streamCloseSide(dCtx), err,
+		)
 	}
 	items := parsed.Data
 	if len(items) == 0 {
@@ -663,18 +686,28 @@ func (p *OpenAIProvider) GenerateStream(ctx context.Context, req GenerateRequest
 	var textBuf strings.Builder
 	var inTok, cachedTok, outTok int
 
-	sc := bufio.NewScanner(resp.Body)
+	cr := &bodyReadCounter{r: resp.Body}
+	sc := bufio.NewScanner(cr)
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 
+	var sseLines, sseFrames int
+	var sawDone bool
+
 	for sc.Scan() {
+		sseLines++
 		line := strings.TrimSpace(sc.Text())
 		if !strings.HasPrefix(line, "data:") {
 			continue
 		}
 		dataStr := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if dataStr == "" || dataStr == "[DONE]" {
+		if dataStr == "" {
 			continue
 		}
+		if dataStr == "[DONE]" {
+			sawDone = true
+			continue
+		}
+		sseFrames++
 
 		var chunk struct {
 			Choices []struct {
@@ -746,7 +779,11 @@ func (p *OpenAIProvider) GenerateStream(ctx context.Context, req GenerateRequest
 		}
 	}
 	if err := sc.Err(); err != nil {
-		return GenerateResult{}, err
+		return GenerateResult{}, fmt.Errorf(
+			"%s stream read error (status=%d content_length=%d transfer_encoding=%v bytes_read=%d sse_lines=%d sse_frames=%d saw_done=%v close_side=%s): %w",
+			p.providerName, resp.StatusCode, resp.ContentLength, resp.TransferEncoding,
+			cr.bytesRead, sseLines, sseFrames, sawDone, streamCloseSide(ctx), err,
+		)
 	}
 
 	var parts []store.MessagePart
@@ -1059,18 +1096,28 @@ func (p *OpenAIProvider) generateResponsesStream(ctx context.Context, apiKey, wi
 	var funcCalls []store.FunctionCall
 	var inTok, cachedTok, outTok int
 
-	sc := bufio.NewScanner(resp.Body)
+	cr := &bodyReadCounter{r: resp.Body}
+	sc := bufio.NewScanner(cr)
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 
+	var sseLines, sseFrames int
+	var sawDone bool
+
 	for sc.Scan() {
+		sseLines++
 		line := strings.TrimSpace(sc.Text())
 		if !strings.HasPrefix(line, "data:") {
 			continue
 		}
 		dataStr := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if dataStr == "" || dataStr == "[DONE]" {
+		if dataStr == "" {
 			continue
 		}
+		if dataStr == "[DONE]" {
+			sawDone = true
+			continue
+		}
+		sseFrames++
 
 		var ev struct {
 			Type  string `json:"type"`
@@ -1160,7 +1207,11 @@ func (p *OpenAIProvider) generateResponsesStream(ctx context.Context, apiKey, wi
 		}
 	}
 	if err := sc.Err(); err != nil {
-		return GenerateResult{}, err
+		return GenerateResult{}, fmt.Errorf(
+			"%s stream read error (status=%d content_length=%d transfer_encoding=%v bytes_read=%d sse_lines=%d sse_frames=%d saw_done=%v close_side=%s): %w",
+			p.providerName, resp.StatusCode, resp.ContentLength, resp.TransferEncoding,
+			cr.bytesRead, sseLines, sseFrames, sawDone, streamCloseSide(ctx), err,
+		)
 	}
 
 	var parts []store.MessagePart
