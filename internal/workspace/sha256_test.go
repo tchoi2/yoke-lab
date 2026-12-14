@@ -13,10 +13,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/executor"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/workspace"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/executor"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/workspace"
 )
 
 func initRepoWithObjectFormat(t *testing.T, format string) string {
@@ -192,7 +192,7 @@ func TestGitWorktreeStore_SHA1AndSHA256_FullLifecycle(t *testing.T) {
 			runGitLive(t, verifyDir, "bundle", "verify", bundlePath)
 
 			// 3. ExportFormatBranch (back into local source repo of the same format!)
-			branchRef := "refs/heads/tawl-promoted-" + format
+			branchRef := "refs/heads/yoke-promoted-" + format
 			branchRes, err := wsStore.ExportGit(ctx, workspace.ExportGitReq{
 				WorkspaceID:         mh.WorkspaceID,
 				CandidateSnapshotID: snap.SnapshotID,
@@ -455,7 +455,7 @@ printf 'untracked payload\n' > src/untracked.txt
 			}
 
 			// --- Sandbox 3: Tree-only Rehydrate (remove persisted history bundle file) ---
-			matches, _ := filepath.Glob(filepath.Join(mh1.PrivateGitDir, "tawl-snap-*.bundle"))
+			matches, _ := filepath.Glob(filepath.Join(mh1.PrivateGitDir, "yoke-snap-*.bundle"))
 			for _, m := range matches {
 				_ = os.Remove(m)
 			}
@@ -785,7 +785,7 @@ func TestObjectFormat_MismatchLegacyManifestAndVersionGuards(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	histBundles, _ := filepath.Glob(filepath.Join(mh.PrivateGitDir, "tawl-snap-*.bundle"))
+	histBundles, _ := filepath.Glob(filepath.Join(mh.PrivateGitDir, "yoke-snap-*.bundle"))
 	if len(histBundles) == 0 {
 		t.Fatalf("expected persisted history bundle under %s", mh.PrivateGitDir)
 	}
@@ -968,7 +968,7 @@ func TestGitBundleStore_B1_OldGitRejectsObjectFormatFlag_SHA1WorksAndSHA256Handl
 	_ = bs2.Close(ctx)
 
 	// 3. SHA-1 Rehydrate (tree-only) on old git.
-	matches, _ := filepath.Glob(filepath.Join(mh1.PrivateGitDir, "tawl-snap-*.bundle"))
+	matches, _ := filepath.Glob(filepath.Join(mh1.PrivateGitDir, "yoke-snap-*.bundle"))
 	for _, m := range matches {
 		_ = os.Remove(m)
 	}

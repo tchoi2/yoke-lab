@@ -92,7 +92,7 @@ jobs:
 
           if [ "$NEED_USER_MGR" -eq 1 ] || [ "$NEED_DELEG" -eq 1 ]; then
             sudo mkdir -p /etc/systemd/system/user@.service.d
-            printf '[Service]\nDelegate=cpu cpuset io memory pids\n' | sudo tee /etc/systemd/system/user@.service.d/tawl-ci-delegate.conf >/dev/null
+            printf '[Service]\nDelegate=cpu cpuset io memory pids\n' | sudo tee /etc/systemd/system/user@.service.d/yoke-ci-delegate.conf >/dev/null
             sudo systemctl daemon-reload
             sudo systemctl set-property "user-${UID_NUM}.slice" MemoryAccounting=yes TasksAccounting=yes || true
             sudo loginctl enable-linger "${USER_NAME}" || true
@@ -137,28 +137,28 @@ jobs:
 
       - name: Run real-kernel bwrap TCB mutation, broker, orchestrator, and conformance tests (must never skip)
         env:
-          TAWL_REQUIRE_JAIL_TESTS: "1"
+          YOKE_REQUIRE_JAIL_TESTS: "1"
         run: go test -race -count=1 -v ./internal/sandbox/bwrap/... ./internal/sandbox/broker/... ./internal/orchestrator/... ./internal/conformance/...
 
       - name: Build static CLI and run live jail + 33-task jailed harness conformance gates against bwrap
         env:
-          TAWL_REQUIRE_JAIL_TESTS: "1"
+          YOKE_REQUIRE_JAIL_TESTS: "1"
         run: |
           set -euo pipefail
-          CGO_ENABLED=0 go build -o /tmp/tawl-ci ./cmd/tawl
+          CGO_ENABLED=0 go build -o /tmp/yoke-ci ./cmd/yoke
           CGO_ENABLED=0 go build -o /tmp/fake-claude-ci ./scripts/fake-claude
           CGO_ENABLED=0 go build -o /tmp/fake-opencode-ci ./scripts/fake-opencode
-          trap 'rm -f /tmp/tawl-ci /tmp/fake-claude-ci /tmp/fake-opencode-ci /tmp/tawl-harness-gate.txt' EXIT
+          trap 'rm -f /tmp/yoke-ci /tmp/fake-claude-ci /tmp/fake-opencode-ci /tmp/yoke-harness-gate.txt' EXIT
 
-          /tmp/tawl-ci conformance run --tier jail --sandbox bwrap --format table
+          /tmp/yoke-ci conformance run --tier jail --sandbox bwrap --format table
 
-          /tmp/tawl-ci conformance run \
+          /tmp/yoke-ci conformance run \
             --tier harness \
             --sandbox bwrap \
             --fake-claude /tmp/fake-claude-ci \
             --fake-opencode /tmp/fake-opencode-ci \
-            --format table | tee /tmp/tawl-harness-gate.txt
-          grep -q 'PASS=33 FAIL=0 GAP=0 SKIP=0' /tmp/tawl-harness-gate.txt
+            --format table | tee /tmp/yoke-harness-gate.txt
+          grep -q 'PASS=33 FAIL=0 GAP=0 SKIP=0' /tmp/yoke-harness-gate.txt
 
   release:
     needs: test
@@ -188,13 +188,13 @@ jobs:
           mkdir -p dist
           CGO_ENABLED=0 GOOS="${{ matrix.goos }}" GOARCH="${{ matrix.goarch }}" \
             go build -trimpath -ldflags "-s -w -X main.version=${VERSION} -X main.commit=${COMMIT}" \
-            -o dist/tawl ./cmd/tawl
+            -o dist/yoke ./cmd/yoke
           cp README.md DESIGN.md dist/
-          tar -C dist -czf "tawl_${{ matrix.goos }}_${{ matrix.goarch }}.tar.gz" tawl README.md DESIGN.md
+          tar -C dist -czf "yoke_${{ matrix.goos }}_${{ matrix.goarch }}.tar.gz" yoke README.md DESIGN.md
       - uses: actions/upload-artifact@v7
         with:
           name: archive-${{ matrix.goos }}-${{ matrix.goarch }}
-          path: tawl_${{ matrix.goos }}_${{ matrix.goarch }}.tar.gz
+          path: yoke_${{ matrix.goos }}_${{ matrix.goarch }}.tar.gz
 
   publish:
     needs: release
@@ -210,6 +210,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           cd artifacts
-          sha256sum tawl_*.tar.gz > checksums.txt
+          sha256sum yoke_*.tar.gz > checksums.txt
           cat checksums.txt
-          gh release create "${GITHUB_REF_NAME}" tawl_*.tar.gz checksums.txt --generate-notes
+          gh release create "${GITHUB_REF_NAME}" yoke_*.tar.gz checksums.txt --generate-notes

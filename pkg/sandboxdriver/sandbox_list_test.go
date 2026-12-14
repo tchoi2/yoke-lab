@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver/fakedriver"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver/fakedriver"
 )
 
 func startFakeDriverClient(t *testing.T, cfg fakedriver.Config) (*sandboxdriver.Client, *fakedriver.Driver) {
@@ -64,9 +64,9 @@ func TestSandboxListCapabilityGatedAndRemoteRefDestroy(t *testing.T) {
 			t.Fatalf("CreateSandbox: %v", err)
 		}
 		drv.SeedSandboxForTest("sb-seeded", "remote://ref-seeded-42", sandboxdriver.StateStopped, time.Now().UTC().Add(-20*time.Minute), map[string]string{
-			"tawl-driver":     "true",
-			"tawl-driver-run": "run-w3-test-1",
-			"tawl-sandbox-id": "sb-seeded",
+			"yoke-driver":     "true",
+			"yoke-driver-run": "run-w3-test-1",
+			"yoke-sandbox-id": "sb-seeded",
 		})
 
 		listed, err := cli.ListSandboxes(ctx, sandboxdriver.ListSandboxesReq{})

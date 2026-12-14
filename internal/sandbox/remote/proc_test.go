@@ -18,13 +18,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
 )
 
 func buildFakeDriverBinForProcTest(t *testing.T) string {
 	t.Helper()
-	bin := filepath.Join(t.TempDir(), "tawl-fake-sandbox-driver")
-	cmd := exec.Command("go", "build", "-o", bin, "../../../cmd/tawl-fake-sandbox-driver")
+	bin := filepath.Join(t.TempDir(), "yoke-fake-sandbox-driver")
+	cmd := exec.Command("go", "build", "-o", bin, "../../../cmd/yoke-fake-sandbox-driver")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build fake driver binary: %v\n%s", err, string(out))
 	}

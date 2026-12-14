@@ -9,27 +9,27 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
+	"github.com/tchoi2/yoke/internal/adapter"
 )
 
 func TestDefaultDescriptorCatalogAndOverrideLoader(t *testing.T) {
 	cat := DefaultDescriptorCatalog()
 
-	native, ok := cat.Get("tawl-native")
+	native, ok := cat.Get("yoke-native")
 	if !ok {
-		t.Fatal("missing tawl-native descriptor")
+		t.Fatal("missing yoke-native descriptor")
 	}
 	if native.LoopLocation != adapter.LoopLocationControlPlane {
-		t.Fatalf("tawl-native loop_location=%q", native.LoopLocation)
+		t.Fatalf("yoke-native loop_location=%q", native.LoopLocation)
 	}
 	for slot, lvl := range native.Slots {
 		if lvl != adapter.SlotNative {
-			t.Fatalf("tawl-native slot %q level=%q, want native", slot, lvl)
+			t.Fatalf("yoke-native slot %q level=%q, want native", slot, lvl)
 		}
 	}
 	if !native.Capabilities.Steer || !native.Capabilities.Interrupt || !native.Capabilities.PTYAttach ||
 		!native.Capabilities.Fork || !native.Capabilities.NativeResume || !native.Capabilities.PermissionSTDIO {
-		t.Fatalf("tawl-native expected all capabilities true: %+v", native.Capabilities)
+		t.Fatalf("yoke-native expected all capabilities true: %+v", native.Capabilities)
 	}
 
 	cc, ok := cat.Get("claude-code")
@@ -135,8 +135,8 @@ func TestCompileAcrossHarnessesAndPolicyGapEvents(t *testing.T) {
 		t.Fatalf("unexpected C6 event metadata: %+v", ev)
 	}
 
-	// opencode & tawl-native enforce compact_at natively -> 0 gaps for I2 worker.
-	for _, hid := range []string{"opencode", "tawl-native"} {
+	// opencode & yoke-native enforce compact_at natively -> 0 gaps for I2 worker.
+	for _, hid := range []string{"opencode", "yoke-native"} {
 		desc, _ := cat.Get(hid)
 		out, err := Compile(workerSpec, desc, BoundedOverrides{}, CompileOptions{StrictSecurity: true})
 		if err != nil {
@@ -186,17 +186,17 @@ func TestCompileSecurityRelevantGapFailClosedAndAllowAdvisory(t *testing.T) {
 		t.Fatalf("expected security-relevant workspace_policy gap, got %+v", out.Gaps)
 	}
 
-	// On Mode A tawl-native, strict security succeeds without advisory gap and emits workspace_policy into SettingsJSON.
-	nativeDesc, _ := cat.Get("tawl-native")
+	// On Mode A yoke-native, strict security succeeds without advisory gap and emits workspace_policy into SettingsJSON.
+	nativeDesc, _ := cat.Get("yoke-native")
 	nativeOut, err := Compile(reviewerSpec, nativeDesc, BoundedOverrides{}, CompileOptions{
 		StrictSecurity: true,
 	})
 	if err != nil {
-		t.Fatalf("Compile(reviewer, tawl-native): %v", err)
+		t.Fatalf("Compile(reviewer, yoke-native): %v", err)
 	}
 	for _, g := range nativeOut.Gaps {
 		if g.SecurityRelevant {
-			t.Fatalf("unexpected security-relevant gap on tawl-native: %+v", g)
+			t.Fatalf("unexpected security-relevant gap on yoke-native: %+v", g)
 		}
 	}
 	var nativeSettings struct {
@@ -210,7 +210,7 @@ func TestCompileSecurityRelevantGapFailClosedAndAllowAdvisory(t *testing.T) {
 	}
 	if !slices.Contains(nativeSettings.WorkspacePolicy.ROPaths, ".") ||
 		!slices.Contains(nativeSettings.WorkspacePolicy.DeniedPaths, ".git/hooks/") {
-		t.Fatalf("expected workspace_policy emitted into tawl-native SettingsJSON, got %+v (%s)", nativeSettings.WorkspacePolicy, nativeOut.Profile.SettingsJSON)
+		t.Fatalf("expected workspace_policy emitted into yoke-native SettingsJSON, got %+v (%s)", nativeSettings.WorkspacePolicy, nativeOut.Profile.SettingsJSON)
 	}
 
 	// I1 spec with rw_paths restriction on Mode B must also fail closed under StrictSecurity.
@@ -339,7 +339,7 @@ func TestCompileRuntimeIsolationFailClosedAndReasonIsolation(t *testing.T) {
 	cat := DefaultDescriptorCatalog()
 
 	// 1. Fail closed when placement isolation (I1) is below spec.min_isolation (I2) — NEVER allow even with AllowAdvisory=true!
-	for _, hid := range []string{"tawl-native", "opencode", "claude-code"} {
+	for _, hid := range []string{"yoke-native", "opencode", "claude-code"} {
 		desc, _ := cat.Get(hid)
 		if _, err := Compile(workerSpec, desc, BoundedOverrides{}, CompileOptions{
 			RuntimeIsolation: "I1",
@@ -368,7 +368,7 @@ func TestCompileRuntimeIsolationFailClosedAndReasonIsolation(t *testing.T) {
 		Spec: AgentSpec{
 			Metadata: Metadata{Name: "i1-worker"},
 			Execution: ExecutionContract{
-				Harnesses:    []string{"tawl-native", "opencode", "claude-code"},
+				Harnesses:    []string{"yoke-native", "opencode", "claude-code"},
 				MinIsolation: "I1",
 				WorkspacePolicy: WorkspacePolicy{
 					ROPaths:     []string{"readonly/"},
@@ -385,7 +385,7 @@ func TestCompileRuntimeIsolationFailClosedAndReasonIsolation(t *testing.T) {
 		},
 	}
 
-	for _, hid := range []string{"tawl-native", "opencode", "claude-code"} {
+	for _, hid := range []string{"yoke-native", "opencode", "claude-code"} {
 		desc, _ := cat.Get(hid)
 		if _, err := Compile(i1BashSpec, desc, BoundedOverrides{}, CompileOptions{
 			RuntimeIsolation: "I1",
@@ -456,22 +456,22 @@ func TestCompileRuntimeIsolationFailClosedAndReasonIsolation(t *testing.T) {
 		}
 	}
 
-	// 3. Mode A tawl-native with bash disallowed at I1 enforces workspace_policy natively -> 0 gaps!
+	// 3. Mode A yoke-native with bash disallowed at I1 enforces workspace_policy natively -> 0 gaps!
 	i1NoBashSpec := i1BashSpec
 	i1NoBashSpec.Spec = i1BashSpec.Spec.Clone()
 	i1NoBashSpec.Spec.Payload.Tools.Allow = []string{"read", "write", "edit"}
 	i1NoBashSpec.Spec.Payload.Tools.Deny = []string{"bash"}
-	nativeDesc, _ := cat.Get("tawl-native")
+	nativeDesc, _ := cat.Get("yoke-native")
 	nativeNoBashOut, err := Compile(i1NoBashSpec, nativeDesc, BoundedOverrides{}, CompileOptions{
 		RuntimeIsolation: "I1",
 		StrictSecurity:   true,
 		AllowAdvisory:    false,
 	})
 	if err != nil {
-		t.Fatalf("tawl-native no-bash I1 compile should succeed without advisory gap, got %v", err)
+		t.Fatalf("yoke-native no-bash I1 compile should succeed without advisory gap, got %v", err)
 	}
 	if len(nativeNoBashOut.Gaps) != 0 {
-		t.Fatalf("tawl-native no-bash I1 expected 0 gaps, got %+v", nativeNoBashOut.Gaps)
+		t.Fatalf("yoke-native no-bash I1 expected 0 gaps, got %+v", nativeNoBashOut.Gaps)
 	}
 }
 
@@ -486,7 +486,7 @@ func TestCompileApprovalIntegrityGapAndMinIsolationI2(t *testing.T) {
 			Spec: AgentSpec{
 				Metadata: Metadata{Name: "approval-test"},
 				Execution: ExecutionContract{
-					Harnesses:    []string{"tawl-native", "claude-code", "opencode"},
+					Harnesses:    []string{"yoke-native", "claude-code", "opencode"},
 					MinIsolation: minIso,
 				},
 				Payload: OpaquePayload{
@@ -501,7 +501,7 @@ func TestCompileApprovalIntegrityGapAndMinIsolationI2(t *testing.T) {
 	// 1. Human-approval permission modes at I0/I1 MUST emit approval_integrity gap (slot+knob, reason=isolation, security_relevant=true)
 	//    and fail closed under StrictSecurity=true, AllowAdvisory=false.
 	for _, permMode := range []string{"", "default", "ask", "manual", "acceptEdits"} {
-		for _, hid := range []string{"tawl-native", "claude-code", "opencode"} {
+		for _, hid := range []string{"yoke-native", "claude-code", "opencode"} {
 			desc, ok := cat.Get(hid)
 			if !ok {
 				t.Fatalf("missing descriptor %s", hid)
@@ -548,7 +548,7 @@ func TestCompileApprovalIntegrityGapAndMinIsolationI2(t *testing.T) {
 	}
 
 	// 2. min_isolation=I2 at RuntimeIsolation=I1 MUST fail closed with ErrInsufficientIsolation even when AllowAdvisory=true.
-	for _, hid := range []string{"tawl-native", "claude-code", "opencode"} {
+	for _, hid := range []string{"yoke-native", "claude-code", "opencode"} {
 		desc, _ := cat.Get(hid)
 		if _, err := Compile(makeSpec("I2", "default"), desc, BoundedOverrides{}, CompileOptions{
 			RuntimeIsolation: "I1",
@@ -561,7 +561,7 @@ func TestCompileApprovalIntegrityGapAndMinIsolationI2(t *testing.T) {
 
 	// 3. Approval-free modes (bypassPermissions, dontAsk, plan) at I1 MUST NOT emit approval_integrity gap.
 	for _, permMode := range []string{"bypassPermissions", "dontAsk", "plan"} {
-		for _, hid := range []string{"tawl-native", "claude-code", "opencode"} {
+		for _, hid := range []string{"yoke-native", "claude-code", "opencode"} {
 			desc, _ := cat.Get(hid)
 			out, err := Compile(makeSpec("I1", permMode), desc, BoundedOverrides{}, CompileOptions{
 				RuntimeIsolation: "I1",

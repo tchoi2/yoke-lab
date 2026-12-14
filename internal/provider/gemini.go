@@ -15,8 +15,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 type GeminiProvider struct {
@@ -289,7 +289,7 @@ func (g *GeminiProvider) resolveAPIKey() string {
 func (g *GeminiProvider) GenerateStream(ctx context.Context, req GenerateRequest, cb StreamCallbacks) (GenerateResult, error) {
 	apiKey := g.resolveAPIKey()
 	if apiKey == "" {
-		return GenerateResult{}, errors.New("GEMINI_API_KEY is not set (export GEMINI_API_KEY=... or set gemini_api_key in ~/.config/tawl/config.toml)")
+		return GenerateResult{}, errors.New("GEMINI_API_KEY is not set (export GEMINI_API_KEY=... or set gemini_api_key in ~/.config/yoke/config.toml)")
 	}
 	model := req.Model
 	if model == "" {

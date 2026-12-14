@@ -18,16 +18,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/api"
-	"github.com/tchoi2/tawl/internal/c9ingest"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/sandbox"
-	"github.com/tchoi2/tawl/internal/sandbox/bwrap"
-	"github.com/tchoi2/tawl/internal/sessionmanager"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/wsd"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/api"
+	"github.com/tchoi2/yoke/internal/c9ingest"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/sandbox"
+	"github.com/tchoi2/yoke/internal/sandbox/bwrap"
+	"github.com/tchoi2/yoke/internal/sessionmanager"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/wsd"
 )
 
 const jailProbeSubcmd = "__wsd-jail-probe"
@@ -115,7 +115,7 @@ func runInJailSecurityProbe(args []string) int {
 				envMap[k] = v
 			}
 		}
-		for _, forbidden := range []string{"TAWL_SOCKET", "TAWL_AUTH_TOKEN", "TAWL_TOKEN", "TAWL_CONFIG", "TAWL_HOME", "TAWL_DATA_DIR", "TAWL_SERVER"} {
+		for _, forbidden := range []string{"YOKE_SOCKET", "YOKE_AUTH_TOKEN", "YOKE_TOKEN", "YOKE_CONFIG", "YOKE_HOME", "YOKE_DATA_DIR", "YOKE_SERVER"} {
 			if _, present := envMap[forbidden]; present {
 				rep.LeakedControlPlaneEnv = append(rep.LeakedControlPlaneEnv, forbidden)
 			}
@@ -149,21 +149,21 @@ func TestWSDRealKernelJailedLiveProof(t *testing.T) {
 	prereqs := prov.Prerequisites(ctx)
 	if !prereqs.Supported {
 		msg := "host lacks Linux I2 prerequisites for real-kernel wsd live proof: " + prereqs.Detail
-		if os.Getenv("TAWL_REQUIRE_JAIL_TESTS") == "1" {
+		if os.Getenv("YOKE_REQUIRE_JAIL_TESTS") == "1" {
 			t.Fatal(msg)
 		}
 		t.Skip(msg)
 	}
 
 	// Short /tmp root so AF_UNIX sun_path stays well under 108 bytes.
-	rootDir, err := os.MkdirTemp("", "tawl-wsd-jail-*")
+	rootDir, err := os.MkdirTemp("", "yoke-wsd-jail-*")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(rootDir) })
 
 	hostDataDir := filepath.Join(rootDir, "host-data")
-	hostCfgDir := filepath.Join(rootDir, "host-home", ".config", "tawl")
+	hostCfgDir := filepath.Join(rootDir, "host-home", ".config", "yoke")
 	hostCfgFile := filepath.Join(hostCfgDir, "config.toml")
 	hostRunDir := filepath.Join(rootDir, "host-run")
 	apiSock := filepath.Join(hostRunDir, "api.sock")
@@ -181,10 +181,10 @@ func TestWSDRealKernelJailedLiveProof(t *testing.T) {
 	}
 
 	// Plant ambient host control-plane env vars to verify bwrap --clearenv keeps them out of the jail.
-	t.Setenv("TAWL_SOCKET", apiSock)
-	t.Setenv("TAWL_AUTH_TOKEN", "host-super-secret")
-	t.Setenv("TAWL_CONFIG", hostCfgFile)
-	t.Setenv("TAWL_HOME", hostDataDir)
+	t.Setenv("YOKE_SOCKET", apiSock)
+	t.Setenv("YOKE_AUTH_TOKEN", "host-super-secret")
+	t.Setenv("YOKE_CONFIG", hostCfgFile)
+	t.Setenv("YOKE_HOME", hostDataDir)
 
 	cfg := config.Default()
 	cfg.DataDir = hostDataDir
@@ -314,9 +314,9 @@ func TestWSDRealKernelJailedLiveProof(t *testing.T) {
 set -eu
 
 # 1. Start Zone 3 wsd relay inside the same jail using the read-only mounted binary.
-/run/tawl/jail-exec %s run \
-  --ingest-socket "$TAWL_WSD_INGEST_SOCKET" \
-  --session "$TAWL_WSD_SESSION_ID" \
+/run/yoke/jail-exec %s run \
+  --ingest-socket "$YOKE_WSD_INGEST_SOCKET" \
+  --session "$YOKE_WSD_SESSION_ID" \
   --hook-socket /tmp/wsd-hook.sock \
   --outbox /tmp/wsd-outbox.ndjson \
   --flush-interval 20ms \
@@ -345,14 +345,14 @@ done
 [ -f /tmp/wsd.ready ]
 
 # 3. Relay two C9 events, including one adversarially claiming trusted=true.
-/run/tawl/jail-exec %s emit \
+/run/yoke/jail-exec %s emit \
   --hook-socket /tmp/wsd-hook.sock \
   --type hook.PreToolUse \
   --harness claude-code \
   --trusted=true \
   --payload '{"tool":"bash","cmd":"uname -a"}'
 
-/run/tawl/jail-exec %s emit \
+/run/yoke/jail-exec %s emit \
   --hook-socket /tmp/wsd-hook.sock \
   --type hook.PostToolUse \
   --harness claude-code \
@@ -378,8 +378,8 @@ after_ticks=$(wc -l < "%s")
 printf 'alive_after_wsd_kill=1 before=%%s after=%%s\n' "$before_ticks" "$after_ticks" > "%s"
 
 # 5. Run adversarial in-jail probes (forged approval, cross-session, host api.sock/config visibility, env hygiene).
-/run/tawl/jail-exec %s \
-  --ingest-sock "$TAWL_WSD_INGEST_SOCKET" \
+/run/yoke/jail-exec %s \
+  --ingest-sock "$YOKE_WSD_INGEST_SOCKET" \
   --nonce %q \
   --other-session %q \
   --host-api-sock %q \
@@ -539,7 +539,7 @@ wait "$HARNESS_PID"
 		t.Fatalf("SECURITY VIOLATION: host api.sock was visible inside the jail (report=%+v)", rep)
 	}
 	if !rep.HostConfigDirENOENT {
-		t.Fatalf("SECURITY VIOLATION: host ~/.config/tawl was visible inside the jail (report=%+v)", rep)
+		t.Fatalf("SECURITY VIOLATION: host ~/.config/yoke was visible inside the jail (report=%+v)", rep)
 	}
 	if len(rep.LeakedControlPlaneEnv) > 0 {
 		t.Fatalf("SECURITY VIOLATION: control-plane env leaked into jail: %v", rep.LeakedControlPlaneEnv)

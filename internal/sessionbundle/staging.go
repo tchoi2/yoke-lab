@@ -134,7 +134,7 @@ func (s *StagingStore) Stage(
 		}
 	}()
 
-	bundleDest := filepath.Join(entryDir, "bundle.tawlsession")
+	bundleDest := filepath.Join(entryDir, "bundle.yokesession")
 	if err := copyFilePrivate(bundleTmpPath, bundleDest); err != nil {
 		return StagedExportMeta{}, fmt.Errorf("stage bundle: %w", err)
 	}
@@ -198,7 +198,7 @@ func (s *StagingStore) Confirm(stagingID, callerOwner string) (StagedExportMeta,
 	if strings.TrimSpace(meta.OwnerPrincipal) == "" || strings.TrimSpace(callerOwner) != strings.TrimSpace(meta.OwnerPrincipal) {
 		return StagedExportMeta{}, nil, nil, fmt.Errorf("forbidden: staged export %s belongs to a different owner", sid)
 	}
-	f, err := os.Open(filepath.Join(entryDir, "bundle.tawlsession"))
+	f, err := os.Open(filepath.Join(entryDir, "bundle.yokesession"))
 	if err != nil {
 		_ = os.RemoveAll(entryDir)
 		return StagedExportMeta{}, nil, nil, fmt.Errorf("%w: staged bundle missing", ErrStagingNotFound)

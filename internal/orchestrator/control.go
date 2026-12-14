@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/store"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -538,7 +538,7 @@ func (o *Orchestrator) prepareRetireWithTargets(ctx context.Context, agentID str
 			if serr := o.quiesceAdapterBeforeSnapshot(ctx, adp, t.ID, "retire", o.LiveRemoteSandboxID(t.ID)); serr != nil {
 				quiesceErrs[t.ID] = serr
 				if terr := adp.Terminate(ctx, t.ID); terr != nil && !errors.Is(terr, adapter.ErrNotAwake) {
-					fmt.Fprintf(os.Stderr, "tawl: WARNING: retire fallback Terminate failed for agent %s: %v\n", t.ID, terr)
+					fmt.Fprintf(os.Stderr, "yoke: WARNING: retire fallback Terminate failed for agent %s: %v\n", t.ID, terr)
 				}
 			}
 		}

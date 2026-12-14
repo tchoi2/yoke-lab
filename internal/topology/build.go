@@ -7,12 +7,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/discovery"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/discovery"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 // Build constructs a read-only topology Snapshot from tmux panes, discovered
-// external sessions, registered agents, and native tawl sessions.
+// external sessions, registered agents, and native yoke sessions.
 func Build(input BuildInput) Snapshot {
 	now := input.Now
 	if now.IsZero() {
@@ -313,13 +313,13 @@ func (b *builder) buildTmuxHierarchy() {
 }
 
 func (b *builder) joinLiveWork() {
-	// Index non-archived native tawl sessions.
-	tawlByID := make(map[string]store.SessionIndexRow, len(b.input.TawlSessions))
-	for _, ts := range b.input.TawlSessions {
+	// Index non-archived native yoke sessions.
+	yokeByID := make(map[string]store.SessionIndexRow, len(b.input.YokeSessions))
+	for _, ts := range b.input.YokeSessions {
 		if ts.Archived || ts.ID == "" {
 			continue
 		}
-		tawlByID[ts.ID] = ts
+		yokeByID[ts.ID] = ts
 	}
 
 	// 1. Match discovered external sessions onto tmux panes first.
@@ -448,20 +448,20 @@ func (b *builder) joinLiveWork() {
 			continue
 		}
 
-		// Link to native tawl session if ActiveSessionID matches one.
+		// Link to native yoke session if ActiveSessionID matches one.
 		if a.ActiveSessionID != "" {
-			if ts, ok := tawlByID[a.ActiveSessionID]; ok {
-				nid := "tawl_session:" + ts.ID
+			if ts, ok := yokeByID[a.ActiveSessionID]; ok {
+				nid := "yoke_session:" + ts.ID
 				tStatus, tWait := normalizeStatus(ts.ActiveStatus, "", a.Blocked, a.BlockedKind)
 				st, wf := mergeStatus(tStatus, tWait, aStatus, aWait)
 				cwd := firstNonEmpty(ts.WorktreePath, ts.Cwd, ai.WorkDir)
 				node := &Node{
 					ID:         nid,
-					Kind:       KindTawlSession,
+					Kind:       KindYokeSession,
 					Label:      firstNonEmpty(ts.Title, a.Name, ts.ID),
 					Status:     st,
 					WaitingFor: wf,
-					Harness:    firstNonEmpty(a.Harness, "tawl"),
+					Harness:    firstNonEmpty(a.Harness, "yoke"),
 					Origin:     origin,
 					Cwd:        cwd,
 					AgentID:    a.ID,
@@ -507,23 +507,23 @@ func (b *builder) joinLiveWork() {
 		}
 	}
 
-	// 3. Create nodes for native tawl sessions not already covered by an Agent.
-	for _, ts := range b.input.TawlSessions {
+	// 3. Create nodes for native yoke sessions not already covered by an Agent.
+	for _, ts := range b.input.YokeSessions {
 		if ts.Archived || ts.ID == "" {
 			continue
 		}
 		if _, ok := sessionNodeID[ts.ID]; ok {
 			continue
 		}
-		nid := "tawl_session:" + ts.ID
+		nid := "yoke_session:" + ts.ID
 		st, wf := normalizeStatus(ts.ActiveStatus, "", false, "")
 		node := &Node{
 			ID:         nid,
-			Kind:       KindTawlSession,
+			Kind:       KindYokeSession,
 			Label:      firstNonEmpty(ts.Title, ts.ID),
 			Status:     st,
 			WaitingFor: wf,
-			Harness:    "tawl",
+			Harness:    "yoke",
 			Origin:     store.AgentOriginManaged,
 			Cwd:        firstNonEmpty(ts.WorktreePath, ts.Cwd),
 			SessionID:  ts.ID,
@@ -604,7 +604,7 @@ func (b *builder) joinLiveWork() {
 		b.hasExternal[nid] = true
 	}
 
-	// 5. Emit exact explicit_parent edges for agents and native tawl sessions.
+	// 5. Emit exact explicit_parent edges for agents and native yoke sessions.
 	for _, ai := range b.input.Agents {
 		if ai.Agent.ID == "" || ai.ParentID == "" || ai.Agent.State == store.AgentStateRetired {
 			continue
@@ -623,7 +623,7 @@ func (b *builder) joinLiveWork() {
 		}
 	}
 
-	for _, ts := range b.input.TawlSessions {
+	for _, ts := range b.input.YokeSessions {
 		if ts.Archived || ts.ID == "" || ts.ParentSessionID == "" {
 			continue
 		}
@@ -638,27 +638,27 @@ func (b *builder) joinLiveWork() {
 		}
 	}
 
-	// 6. Attach any remaining root tawl_session or agent nodes under the tawl root group.
+	// 6. Attach any remaining root yoke_session or agent nodes under the yoke root group.
 	var unparented []string
 	for id, n := range b.nodes {
-		if (n.Kind == KindTawlSession || n.Kind == KindAgent) && n.ParentID == "" {
+		if (n.Kind == KindYokeSession || n.Kind == KindAgent) && n.ParentID == "" {
 			unparented = append(unparented, id)
 		}
 	}
 	if len(unparented) > 0 {
 		sort.Strings(unparented)
-		tawlGroupID := "ns:tawl"
-		if _, exists := b.nodes[tawlGroupID]; !exists {
+		yokeGroupID := "ns:yoke"
+		if _, exists := b.nodes[yokeGroupID]; !exists {
 			b.addNode(&Node{
-				ID:     tawlGroupID,
+				ID:     yokeGroupID,
 				Kind:   KindNamespace,
-				Label:  "TAWL",
+				Label:  "YOKE",
 				Status: StatusUnknown,
 			})
 		}
 		for _, id := range unparented {
-			b.nodes[id].ParentID = tawlGroupID
-			b.addEdge(tawlGroupID, id, EdgeContains, ConfidenceExact, "tawl root group")
+			b.nodes[id].ParentID = yokeGroupID
+			b.addEdge(yokeGroupID, id, EdgeContains, ConfidenceExact, "yoke root group")
 		}
 	}
 }
@@ -701,8 +701,8 @@ func (b *builder) assignRoles() {
 	for _, ai := range b.input.Agents {
 		agentKindByID[ai.Agent.ID] = ai.Agent.Kind
 	}
-	sessKindByID := make(map[string]string, len(b.input.TawlSessions))
-	for _, ts := range b.input.TawlSessions {
+	sessKindByID := make(map[string]string, len(b.input.YokeSessions))
+	for _, ts := range b.input.YokeSessions {
 		sessKindByID[ts.ID] = string(ts.Kind)
 	}
 
@@ -728,7 +728,7 @@ func (b *builder) assignRoles() {
 			if role == "" && n.AgentID != "" {
 				role, rank, tag = detectRole(agentKindByID[n.AgentID])
 			}
-		case KindAgent, KindTawlSession:
+		case KindAgent, KindYokeSession:
 			role, rank, tag = detectRole(n.Label)
 			if role == "" && n.AgentID != "" {
 				role, rank, tag = detectRole(agentKindByID[n.AgentID])
@@ -984,7 +984,7 @@ func (b *builder) inferSharedRepoEdges() {
 		if n.RepoRoot == "" {
 			continue
 		}
-		if n.Kind != KindPane && n.Kind != KindAgent && n.Kind != KindTawlSession {
+		if n.Kind != KindPane && n.Kind != KindAgent && n.Kind != KindYokeSession {
 			continue
 		}
 		groups[n.RepoRoot] = append(groups[n.RepoRoot], n)
@@ -1165,7 +1165,7 @@ func (b *builder) rollupStatusAndCounts() {
 			n.Status = bestStatus
 			n.Priority = bestPriority
 		} else {
-			// A parent tawl_session or agent keeps its own status and rolls up max priority across self + children.
+			// A parent yoke_session or agent keeps its own status and rolls up max priority across self + children.
 			selfPrio := StatusPriority(n.Status, n.WaitingFor)
 			if selfPrio >= bestPriority {
 				bestPriority = selfPrio
@@ -1231,8 +1231,8 @@ func computeSummary(nodes []Node, edges []Edge, hasExternal map[string]bool) Sum
 			s.TmuxWindows++
 		case KindPane:
 			s.Panes++
-		case KindTawlSession:
-			s.TawlSessions++
+		case KindYokeSession:
+			s.YokeSessions++
 		}
 		if n.Kind == KindAgent || n.AgentID != "" {
 			s.Agents++
@@ -1240,7 +1240,7 @@ func computeSummary(nodes []Node, edges []Edge, hasExternal map[string]bool) Sum
 		if hasExternal[n.ID] {
 			s.ExternalSessions++
 		}
-		if n.Kind == KindPane || n.Kind == KindTawlSession || n.Kind == KindAgent {
+		if n.Kind == KindPane || n.Kind == KindYokeSession || n.Kind == KindAgent {
 			switch n.Status {
 			case StatusWaiting:
 				s.WaitingCount++
@@ -1320,8 +1320,8 @@ func inferHarnessFromCommand(cmd string) string {
 		return "codex"
 	case c == "opencode":
 		return "opencode"
-	case c == "tawl":
-		return "tawl"
+	case c == "yoke":
+		return "yoke"
 	case c == "aider":
 		return "aider"
 	case c == "gemini":

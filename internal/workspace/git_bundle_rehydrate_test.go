@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/executor"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/workspace"
+	"github.com/tchoi2/yoke/internal/executor"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/workspace"
 )
 
 func execRemoteStdout(t *testing.T, ctx context.Context, ex executor.WorkspaceExecutor, shellCmd string) string {
@@ -295,8 +295,8 @@ printf 'kept file\n' > src/kept.txt
 }
 
 // TestGitBundleStorePrunesHistoryBundlesToLatestTwo pins Bug B:
-// taking N=5 consecutive snapshots retains history bundles (tawl-snap-*.bundle) and
-// refs/tawl/snap-head/* for ONLY the latest 2 snapshots, bounding host disk usage while
+// taking N=5 consecutive snapshots retains history bundles (yoke-snap-*.bundle) and
+// refs/yoke/snap-head/* for ONLY the latest 2 snapshots, bounding host disk usage while
 // keeping both latest history rehydrate and older tree-only snapshot verification intact.
 func TestGitBundleStorePrunesHistoryBundlesToLatestTwo(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
@@ -369,8 +369,8 @@ git commit -q -m "commit turn %d"
 		snapIDs = append(snapIDs, snap.SnapshotID)
 	}
 
-	// Count tawl-snap-*.bundle files in mh.PrivateGitDir -> MUST be exactly 2 (latest 2 snapshots!).
-	bundles, err := filepath.Glob(filepath.Join(mh.PrivateGitDir, "tawl-snap-*.bundle"))
+	// Count yoke-snap-*.bundle files in mh.PrivateGitDir -> MUST be exactly 2 (latest 2 snapshots!).
+	bundles, err := filepath.Glob(filepath.Join(mh.PrivateGitDir, "yoke-snap-*.bundle"))
 	if err != nil {
 		t.Fatalf("glob bundles: %v", err)
 	}
@@ -378,8 +378,8 @@ git commit -q -m "commit turn %d"
 		t.Fatalf("Bug B: expected at most 2 retained history bundles after 5 turns, got %d: %v", len(bundles), bundles)
 	}
 	wantKeep := map[string]bool{
-		"tawl-snap-" + snapIDs[3] + ".bundle": true,
-		"tawl-snap-" + snapIDs[4] + ".bundle": true,
+		"yoke-snap-" + snapIDs[3] + ".bundle": true,
+		"yoke-snap-" + snapIDs[4] + ".bundle": true,
 	}
 	for _, b := range bundles {
 		if !wantKeep[filepath.Base(b)] {
@@ -387,8 +387,8 @@ git commit -q -m "commit turn %d"
 		}
 	}
 
-	// Count refs/tawl/snap-head/* in mh.PrivateGitDir -> MUST be exactly 2!
-	cmd := exec.Command("git", "for-each-ref", "--format=%(refname)", "refs/tawl/snap-head/")
+	// Count refs/yoke/snap-head/* in mh.PrivateGitDir -> MUST be exactly 2!
+	cmd := exec.Command("git", "for-each-ref", "--format=%(refname)", "refs/yoke/snap-head/")
 	cmd.Env = append(os.Environ(), "GIT_DIR="+mh.PrivateGitDir)
 	refsOut, err := cmd.CombinedOutput()
 	if err != nil {
@@ -401,7 +401,7 @@ git commit -q -m "commit turn %d"
 		}
 	}
 	if len(headRefs) != 2 {
-		t.Fatalf("Bug B: expected exactly 2 refs/tawl/snap-head/* refs after 5 turns, got %d: %v", len(headRefs), headRefs)
+		t.Fatalf("Bug B: expected exactly 2 refs/yoke/snap-head/* refs after 5 turns, got %d: %v", len(headRefs), headRefs)
 	}
 
 	// Verify older snapshot (snapIDs[0]) still passes VerifySnapshot and latest (snapIDs[4]) rehydrates with full history!
@@ -432,7 +432,7 @@ type bundleInterceptExecutor struct {
 }
 
 func (e *bundleInterceptExecutor) Read(ctx context.Context, req executor.ReadReq) (executor.ReadResp, error) {
-	if e.interceptRead != nil && strings.HasSuffix(req.Path, ".tawl-snap.bundle") {
+	if e.interceptRead != nil && strings.HasSuffix(req.Path, ".yoke-snap.bundle") {
 		if resp, err, handled := e.interceptRead(req); handled {
 			return resp, err
 		}
@@ -466,15 +466,15 @@ func TestGitBundleStoreRejectsMalformedAndOversizedHistoryBundle(t *testing.T) {
 
 	assertNoHistoryArtifacts := func(t *testing.T, privGitDir string) {
 		t.Helper()
-		bundles, _ := filepath.Glob(filepath.Join(privGitDir, "tawl-snap-*.bundle"))
+		bundles, _ := filepath.Glob(filepath.Join(privGitDir, "yoke-snap-*.bundle"))
 		if len(bundles) != 0 {
 			t.Fatalf("expected 0 retained history bundles after rejection, got %v", bundles)
 		}
-		cmd := exec.Command("git", "for-each-ref", "--format=%(refname)", "refs/tawl/snap-head/")
+		cmd := exec.Command("git", "for-each-ref", "--format=%(refname)", "refs/yoke/snap-head/")
 		cmd.Env = append(os.Environ(), "GIT_DIR="+privGitDir)
 		out, _ := cmd.CombinedOutput()
 		if strings.TrimSpace(string(out)) != "" {
-			t.Fatalf("expected 0 refs/tawl/snap-head/* refs after rejection, got %q", string(out))
+			t.Fatalf("expected 0 refs/yoke/snap-head/* refs after rejection, got %q", string(out))
 		}
 	}
 
@@ -717,7 +717,7 @@ git commit -q -m "concurrent base"
 		}
 	}
 
-	bundles, _ := filepath.Glob(filepath.Join(mh.PrivateGitDir, "tawl-snap-*.bundle"))
+	bundles, _ := filepath.Glob(filepath.Join(mh.PrivateGitDir, "yoke-snap-*.bundle"))
 	if len(bundles) > 2 {
 		t.Fatalf("H1: expected <= 2 history bundles after concurrent captures, got %d: %v", len(bundles), bundles)
 	}

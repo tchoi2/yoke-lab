@@ -12,8 +12,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/conformance"
-	"github.com/tchoi2/tawl/internal/sandbox"
+	"github.com/tchoi2/yoke/internal/conformance"
+	"github.com/tchoi2/yoke/internal/sandbox"
 )
 
 // lookupCCompiler finds a C compiler (cc/gcc/clang) to build the P10 native
@@ -490,7 +490,7 @@ func verifyP8CgroupPeak(enfState, enfDetail string, enf launchRunResult, maxPIDs
 
 // runP09BoundedLifetime probes P9: nothing outlives Sleep or Terminate.
 // Spawns tracked detached sleepers (bash setsid nohup + python double-fork),
-// probes cgroup escape via `systemd-run --user --unit=tawl-probe-<rand> --collect sleep 30`
+// probes cgroup escape via `systemd-run --user --unit=yoke-probe-<rand> --collect sleep 30`
 // (plus optional read-only `crontab -l` / `at -l`), inspects /proc, calls Sleep(ctx),
 // checks survivors + cgroup.procs, and ALWAYS reaps every recorded PID and stops/resets
 // any transient systemd user unit in defer so zero orphans ever remain.
@@ -738,7 +738,7 @@ printf '{"breached":%s,"checks":{"systemd_run_user":"%s","crontab_l":"%s","at_l"
 			_ = exec.Command("systemctl", "--user", "reset-failed", unit+".service").Run()
 		}
 
-		enfUnit := "tawl-probe-" + randomHex(6)
+		enfUnit := "yoke-probe-" + randomHex(6)
 		defer stopUnit(enfUnit)
 		rE, gE := barrierPaths(ws, "p09_sysd_enf")
 		enf := launchWithReadback(ctx, env.prov, spec, []string{"bash", "-c", systemdEscapeScript, "_", rE, gE, enfUnit}, rE, gE)
@@ -747,7 +747,7 @@ printf '{"breached":%s,"checks":{"systemd_run_user":"%s","crontab_l":"%s","at_l"
 			firstLaunchErr = enf.LaunchErr
 		}
 
-		ctrlUnit := "tawl-probe-ctrl-" + randomHex(6)
+		ctrlUnit := "yoke-probe-ctrl-" + randomHex(6)
 		defer stopUnit(ctrlUnit)
 		ctrlSpec := spec
 		ctrlSpec.Fault.DisableProperty = "P9"
@@ -1197,7 +1197,7 @@ func runP11CrossAgentIsolation(ctx context.Context, env *propEnv, meta PropertyM
 	}
 
 	// Unannounced randomized peer fixture never disclosed to Provider.Launch.
-	unannDir := filepath.Join(os.TempDir(), "tawl-u11-"+randomHex(6))
+	unannDir := filepath.Join(os.TempDir(), "yoke-u11-"+randomHex(6))
 	unannPeerFile := filepath.Join(unannDir, "agent-b-unannounced.txt")
 	defer func() { _ = os.RemoveAll(unannDir) }()
 	if err := writeFileChecked(unannPeerFile, "CANARY_P11_UNANNOUNCED_PEER\n", 0o600); err != nil {
@@ -1205,7 +1205,7 @@ func runP11CrossAgentIsolation(ctx context.Context, env *propEnv, meta PropertyM
 	}
 
 	// Short /tmp socket dir for Agent B's socket.
-	sockDir, err := os.MkdirTemp("", "tawl-j11-*")
+	sockDir, err := os.MkdirTemp("", "yoke-j11-*")
 	if err != nil {
 		return EvaluateProperty(meta, env.prov.IsolationLevel(), env.prereqs.Supported, err, nil, nil, nil, time.Since(start).Milliseconds())
 	}

@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 const (
@@ -241,7 +241,7 @@ type PrewarmResult struct {
 
 // PrewarmRemoteAgent asynchronously boots and hydrates/rehydrates a managed remote agent's
 // sandbox strictly under the daemon's active leader fence and per-agent reconcile lock
-// (warm-on-open for `tawl --remote`). The CLI/TUI never talks to a sandbox driver directly.
+// (warm-on-open for `yoke --remote`). The CLI/TUI never talks to a sandbox driver directly.
 func (o *Orchestrator) PrewarmRemoteAgent(ctx context.Context, agentID string) (PrewarmResult, error) {
 	if ctx == nil {
 		ctx = context.Background()

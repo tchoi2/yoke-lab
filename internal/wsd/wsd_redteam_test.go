@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/c9ingest"
+	"github.com/tchoi2/yoke/internal/c9ingest"
 )
 
 // Regression test (F6): Defense-in-depth against signed int64 overflow on seq / ack_seq!

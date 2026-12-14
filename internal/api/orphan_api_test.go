@@ -8,16 +8,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/orchestrator"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/sandbox/remote"
-	"github.com/tchoi2/tawl/internal/sessionmanager"
-	"github.com/tchoi2/tawl/internal/spec"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/workspace"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver/fakedriver"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/orchestrator"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/sandbox/remote"
+	"github.com/tchoi2/yoke/internal/sessionmanager"
+	"github.com/tchoi2/yoke/internal/spec"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/workspace"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver/fakedriver"
 )
 
 func TestAPI_ListOrphanSandboxesReadOnly(t *testing.T) {
@@ -46,9 +46,9 @@ func TestAPI_ListOrphanSandboxesReadOnly(t *testing.T) {
 		t.Fatalf("fakedriver.New: %v", err)
 	}
 	fdrv.SeedSandboxForTest("sb-api-foreign", "ref-api-foreign", sandboxdriver.StateRunning, baseNow.Add(-2*time.Hour), map[string]string{
-		"tawl-driver":     "true",
-		"tawl-driver-run": "run-someone-else",
-		"tawl-sandbox-id": "sb-api-foreign",
+		"yoke-driver":     "true",
+		"yoke-driver-run": "run-someone-else",
+		"yoke-sandbox-id": "sb-api-foreign",
 	})
 
 	c2sR, c2sW := io.Pipe()

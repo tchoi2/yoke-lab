@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/tchoi2/tawl/internal/sandbox"
+	"github.com/tchoi2/yoke/internal/sandbox"
 )
 
 // PrereqCheck describes the result of a single host I2 prerequisite probe.

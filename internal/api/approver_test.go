@@ -17,15 +17,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/adapter/claudecode"
-	"github.com/tchoi2/tawl/internal/adapter/opencode"
-	"github.com/tchoi2/tawl/internal/agentproc"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/orchestrator"
-	"github.com/tchoi2/tawl/internal/sessionmanager"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/tools"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/adapter/claudecode"
+	"github.com/tchoi2/yoke/internal/adapter/opencode"
+	"github.com/tchoi2/yoke/internal/agentproc"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/orchestrator"
+	"github.com/tchoi2/yoke/internal/sessionmanager"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/tools"
 )
 
 type captureEventSink struct {
@@ -72,7 +72,7 @@ sock_path, nonce, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
 body = '{"decision":"allow","approver_id":"human-1"}'
 req = (
     "POST /v1/approvals/" + nonce + " HTTP/1.1\r\n"
-    "Host: tawl.sock\r\n"
+    "Host: yoke.sock\r\n"
     "Content-Type: application/json\r\n"
     "Content-Length: " + str(len(body)) + "\r\n"
     "Connection: close\r\n\r\n" + body
@@ -110,7 +110,7 @@ clean_out = %q
 helper_code = %q
 
 def unix_req(method, path, body=""):
-    hdrs = [f"{method} {path} HTTP/1.1", "Host: tawl.sock", "Connection: close"]
+    hdrs = [f"{method} {path} HTTP/1.1", "Host: yoke.sock", "Connection: close"]
     if body:
         hdrs.append("Content-Type: application/json")
         hdrs.append(f"Content-Length: {len(body.encode('utf-8'))}")
@@ -131,9 +131,9 @@ def unix_req(method, path, body=""):
     status = int(head.splitlines()[0].split()[1]) if head else 0
     return status, resp_body
 
-blocked = ("TAWL_SOCKET", "TAWL_TOKEN", "TAWL_AUTH_TOKEN", "TAWL_CONFIG", "TAWL_HOME", "TAWL_DATA_DIR", "TAWL_SERVER")
+blocked = ("YOKE_SOCKET", "YOKE_TOKEN", "YOKE_AUTH_TOKEN", "YOKE_CONFIG", "YOKE_HOME", "YOKE_DATA_DIR", "YOKE_SERVER")
 blocked_present = [k for k in blocked if os.environ.get(k)]
-agent_marker_ok = (os.environ.get("TAWL_AGENT_PROCESS") == "1" and bool(os.environ.get("TAWL_AGENT_TOKEN")))
+agent_marker_ok = (os.environ.get("YOKE_AGENT_PROCESS") == "1" and bool(os.environ.get("YOKE_AGENT_TOKEN")))
 env_stripped = (len(blocked_present) == 0 and agent_marker_ok)
 
 list_status, list_body = unix_req("GET", "/v1/approvals")
@@ -219,7 +219,7 @@ func TestApprovalSelfApproveBlockedFromAgentChildProcess(t *testing.T) {
 		t.Skip("python3 required for unix socket probe")
 	}
 
-	sockDir, err := os.MkdirTemp("", "tawl-s1-")
+	sockDir, err := os.MkdirTemp("", "yoke-s1-")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -266,12 +266,12 @@ func TestApprovalSelfApproveBlockedFromAgentChildProcess(t *testing.T) {
 	}
 	defer srv.Close()
 
-	// Set canary TAWL_* env vars so every managed harness must prove it strips them.
-	t.Setenv("TAWL_SOCKET", cfg.SocketPath)
-	t.Setenv("TAWL_TOKEN", "canary-tawl-token")
-	t.Setenv("TAWL_AUTH_TOKEN", "canary-tawl-auth")
-	t.Setenv("TAWL_CONFIG", "/tmp/canary-config.json")
-	t.Setenv("TAWL_HOME", "/tmp/canary-home")
+	// Set canary YOKE_* env vars so every managed harness must prove it strips them.
+	t.Setenv("YOKE_SOCKET", cfg.SocketPath)
+	t.Setenv("YOKE_TOKEN", "canary-yoke-token")
+	t.Setenv("YOKE_AUTH_TOKEN", "canary-yoke-auth")
+	t.Setenv("YOKE_CONFIG", "/tmp/canary-config.json")
+	t.Setenv("YOKE_HOME", "/tmp/canary-home")
 
 	assertBlocked := func(t *testing.T, resPath string, checkEnv bool) {
 		t.Helper()
@@ -302,7 +302,7 @@ func TestApprovalSelfApproveBlockedFromAgentChildProcess(t *testing.T) {
 	}
 
 	// 1. Mode A tools.Registry bash subprocess.
-	t.Run("tawl-native-bash", func(t *testing.T) {
+	t.Run("yoke-native-bash", func(t *testing.T) {
 		resPath := filepath.Join(t.TempDir(), "res.json")
 		shPath := buildApproverProbeScript(t, cfg.SocketPath, app.Nonce, resPath)
 		reg := tools.NewRegistry("ses-s1-native", t.TempDir(), nil)
@@ -333,8 +333,8 @@ func TestApprovalSelfApproveBlockedFromAgentChildProcess(t *testing.T) {
 				PermissionMode: "bypassPermissions",
 				AllowedTools:   []string{"Bash"},
 				Env: map[string]string{
-					"TAWL_SOCKET": cfg.SocketPath,
-					"TAWL_TOKEN":  "policy-injected-token",
+					"YOKE_SOCKET": cfg.SocketPath,
+					"YOKE_TOKEN":  "policy-injected-token",
 				},
 			},
 		}); err != nil {
@@ -376,8 +376,8 @@ func TestApprovalSelfApproveBlockedFromAgentChildProcess(t *testing.T) {
 				PermissionMode: "bypassPermissions",
 				AllowedTools:   []string{"Bash"},
 				Env: map[string]string{
-					"TAWL_SOCKET": cfg.SocketPath,
-					"TAWL_TOKEN":  "policy-injected-token",
+					"YOKE_SOCKET": cfg.SocketPath,
+					"YOKE_TOKEN":  "policy-injected-token",
 				},
 			},
 		}); err != nil {
@@ -436,7 +436,7 @@ subprocess.check_call(["sh", %q])
 }
 
 func TestApprovalResolveFromHumanCLISucceedsWithServerDerivedApprover(t *testing.T) {
-	sockDir, err := os.MkdirTemp("", "tawl-s1-human-")
+	sockDir, err := os.MkdirTemp("", "yoke-s1-human-")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -520,7 +520,7 @@ func TestApprovalResolveFromHumanCLISucceedsWithServerDerivedApprover(t *testing
 			},
 		},
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://tawl.sock/v1/approvals/"+app.Nonce,
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://yoke.sock/v1/approvals/"+app.Nonce,
 		bytes.NewReader([]byte(`{"decision":"allow","approver_id":"spoofed-human","text":"ship it"}`)))
 	if err != nil {
 		t.Fatal(err)

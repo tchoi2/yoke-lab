@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tchoi2/tawl/internal/adapter"
+	"github.com/tchoi2/yoke/internal/adapter"
 )
 
 func TestNDJSONReaderLargeLineAndCeiling(t *testing.T) {

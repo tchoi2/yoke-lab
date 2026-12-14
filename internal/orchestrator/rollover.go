@@ -13,12 +13,12 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/agentproc"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/spec"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/agentproc"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/spec"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
 )
 
 const (
@@ -78,10 +78,10 @@ func normalizeRolloverMode(raw string) (string, error) {
 }
 
 func canonicalHarnessName(h string) string {
-	if s := strings.TrimSpace(h); s != "" && s != "tawl" {
+	if s := strings.TrimSpace(h); s != "" && s != "yoke" {
 		return s
 	}
-	return "tawl-native"
+	return "yoke-native"
 }
 
 func truncateUTF8Bytes(s string, maxBytes int) string {

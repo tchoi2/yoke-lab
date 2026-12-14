@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
+	"github.com/tchoi2/yoke/internal/adapter"
 )
 
 func buildFakeOpenCodeBinary(t *testing.T) string {
@@ -119,7 +119,7 @@ func TestManagedServerAuthSealedIsolationAndTeardown(t *testing.T) {
 		t.Fatalf("expected auth_enabled=true")
 	}
 
-	// 4. Verify /api/config returns ONLY tawl's isolated opencode.json.
+	// 4. Verify /api/config returns ONLY yoke's isolated opencode.json.
 	c := NewClient(nil)
 	entries, err := c.GetConfig(ctx, ms.URL(), ms.password, "")
 	if err != nil || len(entries) == 0 {

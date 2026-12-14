@@ -34,8 +34,8 @@ func HasIngestTokenPrefix(raw string) bool {
 }
 
 // RequestHasIngestToken inspects ALL Authorization headers (case-insensitively across
-// whitespace/tab delimiters and bare tokens), ALL X-Tawl-Wsd-Token headers, ALL "token"
-// query parameters, and ALL "tawl_auth" cookies to determine whether r carries a Zone 3
+// whitespace/tab delimiters and bare tokens), ALL X-Yoke-Wsd-Token headers, ALL "token"
+// query parameters, and ALL "yoke_auth" cookies to determine whether r carries a Zone 3
 // C9 ingest token. Control-plane servers call this to fail closed with 403 Forbidden.
 func RequestHasIngestToken(r *http.Request, check func(string) bool) bool {
 	if r == nil {
@@ -74,7 +74,7 @@ func RequestHasIngestToken(r *http.Request, check func(string) bool) bool {
 		}
 	}
 
-	for _, v := range r.Header.Values("X-Tawl-Wsd-Token") {
+	for _, v := range r.Header.Values("X-Yoke-Wsd-Token") {
 		if match(v) || strings.Contains(v, TokenPrefix) {
 			return true
 		}
@@ -94,7 +94,7 @@ func RequestHasIngestToken(r *http.Request, check func(string) bool) bool {
 	}
 
 	for _, c := range r.Cookies() {
-		if c.Name == "tawl_auth" && match(c.Value) {
+		if c.Name == "yoke_auth" && match(c.Value) {
 			return true
 		}
 	}

@@ -62,15 +62,15 @@ var forbiddenEnvExact = map[string]bool{
 	"CREDENTIAL":             true,
 	"CREDENTIALS":            true,
 	"AUTHORIZATION":          true,
-	"TAWL_TOKEN":             true,
-	"TAWL_AUTH_TOKEN":        true,
-	"TAWL_AGENT_TOKEN":       true,
-	"TAWL_CONFIG":            true,
-	"TAWL_HOME":              true,
-	"TAWL_SOCKET":            true,
-	"TAWL_SERVER":            true,
-	"TAWL_VIEW_PROFILES_DIR": true,
-	"TAWL_SPECS_DIR":         true,
+	"YOKE_TOKEN":             true,
+	"YOKE_AUTH_TOKEN":        true,
+	"YOKE_AGENT_TOKEN":       true,
+	"YOKE_CONFIG":            true,
+	"YOKE_HOME":              true,
+	"YOKE_SOCKET":            true,
+	"YOKE_SERVER":            true,
+	"YOKE_VIEW_PROFILES_DIR": true,
+	"YOKE_SPECS_DIR":         true,
 	"GOOGLE_API_KEY":         true,
 	"LOCAL_API_KEY":          true,
 	"GITHUB_TOKEN":           true,
@@ -608,9 +608,9 @@ func ValidateStartupCommand(argv []string) error {
 		}
 	}
 
-	// If invoking tawl directly, enforce a strict read-only subcommand allowlist!
-	if baseProg == "tawl" {
-		if err := validateReadOnlyTawlArgv(lowerTokens[1:]); err != nil {
+	// If invoking yoke directly, enforce a strict read-only subcommand allowlist!
+	if baseProg == "yoke" {
+		if err := validateReadOnlyYokeArgv(lowerTokens[1:]); err != nil {
 			return err
 		}
 	}
@@ -625,7 +625,7 @@ func ValidateStartupCommand(argv []string) error {
 	return nil
 }
 
-var forbiddenTawlFlags = map[string]bool{
+var forbiddenYokeFlags = map[string]bool{
 	"steer":      true,
 	"message":    true,
 	"prompt":     true,
@@ -749,8 +749,8 @@ func validateReadOnlyGitArgv(args []string) error {
 	return nil
 }
 
-// validateReadOnlyTawlArgv allows ONLY strictly read-only tawl CLI commands.
-func validateReadOnlyTawlArgv(args []string) error {
+// validateReadOnlyYokeArgv allows ONLY strictly read-only yoke CLI commands.
+func validateReadOnlyYokeArgv(args []string) error {
 	// Skip leading global connection flags (--server <url>, --socket <path>).
 	var pos []string
 	for i := 0; i < len(args); i++ {
@@ -762,15 +762,15 @@ func validateReadOnlyTawlArgv(args []string) error {
 		case strings.HasPrefix(a, "-"):
 			flagName := strings.TrimLeft(a, "-")
 			flagName, _, _ = strings.Cut(flagName, "=")
-			if forbiddenTawlFlags[flagName] {
-				return fmt.Errorf("%w: %w: forbidden tawl flag %q in ViewProfile", ErrInvalidProfile, ErrForbiddenCommand, a)
+			if forbiddenYokeFlags[flagName] {
+				return fmt.Errorf("%w: %w: forbidden yoke flag %q in ViewProfile", ErrInvalidProfile, ErrForbiddenCommand, a)
 			}
 		default:
 			pos = append(pos, a)
 		}
 	}
 	if len(pos) == 0 {
-		return fmt.Errorf("%w: %w: bare tawl invocation is not allowed in shell startup_command", ErrInvalidProfile, ErrForbiddenCommand)
+		return fmt.Errorf("%w: %w: bare yoke invocation is not allowed in shell startup_command", ErrInvalidProfile, ErrForbiddenCommand)
 	}
 	switch pos[0] {
 	case "version", "models":
@@ -779,29 +779,29 @@ func validateReadOnlyTawlArgv(args []string) error {
 		if len(pos) == 1 {
 			return nil
 		}
-		return fmt.Errorf("%w: %w: tawl providers %q is forbidden in ViewProfile", ErrInvalidProfile, ErrForbiddenCommand, pos[1])
+		return fmt.Errorf("%w: %w: yoke providers %q is forbidden in ViewProfile", ErrInvalidProfile, ErrForbiddenCommand, pos[1])
 	case "agents", "agent":
 		if len(pos) >= 2 && (pos[1] == "ls" || pos[1] == "list" || pos[1] == "inspect" || pos[1] == "tree") {
 			return nil
 		}
-		return fmt.Errorf("%w: %w: only read-only tawl agents subcommands (ls|inspect|tree) are allowed", ErrInvalidProfile, ErrForbiddenCommand)
+		return fmt.Errorf("%w: %w: only read-only yoke agents subcommands (ls|inspect|tree) are allowed", ErrInvalidProfile, ErrForbiddenCommand)
 	case "sessions", "session":
 		if len(pos) >= 2 && (pos[1] == "ls" || pos[1] == "list" || pos[1] == "inspect" || pos[1] == "status") {
 			return nil
 		}
-		return fmt.Errorf("%w: %w: only read-only tawl sessions subcommands (ls|inspect|status) are allowed", ErrInvalidProfile, ErrForbiddenCommand)
+		return fmt.Errorf("%w: %w: only read-only yoke sessions subcommands (ls|inspect|status) are allowed", ErrInvalidProfile, ErrForbiddenCommand)
 	case "specs", "spec":
 		if len(pos) >= 2 && (pos[1] == "ls" || pos[1] == "list" || pos[1] == "inspect" || pos[1] == "get" || pos[1] == "show") {
 			return nil
 		}
-		return fmt.Errorf("%w: %w: only read-only tawl specs subcommands (ls|inspect) are allowed", ErrInvalidProfile, ErrForbiddenCommand)
+		return fmt.Errorf("%w: %w: only read-only yoke specs subcommands (ls|inspect) are allowed", ErrInvalidProfile, ErrForbiddenCommand)
 	case "view", "views":
 		if len(pos) >= 2 && (pos[1] == "ls" || pos[1] == "list" || pos[1] == "profiles" || pos[1] == "inspect" || pos[1] == "read") {
 			return nil
 		}
-		return fmt.Errorf("%w: %w: only read-only tawl view subcommands (ls|inspect|read) are allowed", ErrInvalidProfile, ErrForbiddenCommand)
+		return fmt.Errorf("%w: %w: only read-only yoke view subcommands (ls|inspect|read) are allowed", ErrInvalidProfile, ErrForbiddenCommand)
 	default:
-		return fmt.Errorf("%w: %w: tawl subcommand %q is forbidden in ViewProfile", ErrInvalidProfile, ErrForbiddenCommand, pos[0])
+		return fmt.Errorf("%w: %w: yoke subcommand %q is forbidden in ViewProfile", ErrInvalidProfile, ErrForbiddenCommand, pos[0])
 	}
 }
 

@@ -39,8 +39,8 @@ type ClientConfig struct {
 	Dir string
 	// Env optionally provides explicit environment variables for the driver subprocess,
 	// merged on top of a minimal safe parent runtime allowlist (PATH, HOME, TMPDIR,
-	// LANG, LC_*). Control-plane authority vars (TAWL_AUTH_TOKEN, TAWL_TOKEN,
-	// TAWL_SOCKET, etc.) are always stripped even if listed here. Backend/provider
+	// LANG, LC_*). Control-plane authority vars (YOKE_AUTH_TOKEN, YOKE_TOKEN,
+	// YOKE_SOCKET, etc.) are always stripped even if listed here. Backend/provider
 	// credentials for the driver belong strictly here on the driver host process
 	// ONLY; they are NEVER forwarded inside sandbox.create, exec.run, or pty.open.
 	Env []string
@@ -187,7 +187,7 @@ type lostSubscriber struct {
 	fn func(error)
 }
 
-// Client manages a single out-of-process sandbox driver speaking tawl.sandbox.driver/v1
+// Client manages a single out-of-process sandbox driver speaking yoke.sandbox.driver/v1
 // over NDJSON JSON-RPC 2.0 on stdio. It multiplexes concurrent RPCs safely under -race,
 // enforces zero-secret env scrubbing, emits periodic application keepalives, and fails
 // closed on all in-flight and subsequent calls if the driver subprocess dies.
@@ -352,7 +352,7 @@ func normalizeClientConfig(cfg ClientConfig) (ClientConfig, error) {
 		cfg.MaxMessageBytes = DefaultMaxMessageBytes
 	}
 	if cfg.ClientName == "" {
-		cfg.ClientName = "tawl"
+		cfg.ClientName = "yoke"
 	}
 	if cfg.ClientVersion == "" {
 		cfg.ClientVersion = "1.0.0"

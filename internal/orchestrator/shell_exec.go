@@ -11,12 +11,12 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/redact"
-	"github.com/tchoi2/tawl/internal/sandbox/remote"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/workspace"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/redact"
+	"github.com/tchoi2/yoke/internal/sandbox/remote"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/workspace"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
 )
 
 const (

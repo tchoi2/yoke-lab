@@ -14,12 +14,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/agentproc"
-	"github.com/tchoi2/tawl/internal/authz"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/orchestrator"
-	"github.com/tchoi2/tawl/internal/sessionmanager"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/agentproc"
+	"github.com/tchoi2/yoke/internal/authz"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/orchestrator"
+	"github.com/tchoi2/yoke/internal/sessionmanager"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 type ownershipTestFixture struct {
@@ -37,7 +37,7 @@ type ownershipTestFixture struct {
 func newOwnershipTestFixture(t *testing.T) *ownershipTestFixture {
 	t.Helper()
 	tmp := t.TempDir()
-	t.Setenv("TAWL_HOME", tmp)
+	t.Setenv("YOKE_HOME", tmp)
 	cfg := config.Default()
 	cfg.DataDir = filepath.Join(tmp, "data")
 	cfg.SocketPath = filepath.Join(tmp, "api.sock")
@@ -59,7 +59,7 @@ func newOwnershipTestFixture(t *testing.T) *ownershipTestFixture {
 	t.Cleanup(func() { mgr.Close() })
 
 	ctx := context.Background()
-	natAdp := &apiFakeAdapter{harnessID: "tawl-native", steer: true}
+	natAdp := &apiFakeAdapter{harnessID: "yoke-native", steer: true}
 	orch, err := orchestrator.New(orchestrator.Config{
 		Store:        ds,
 		Driver:       orchestrator.NewLocalPlacementDriver(ds, workDir, natAdp),
@@ -159,7 +159,7 @@ func (f *ownershipTestFixture) doReq(t *testing.T, method, path, agentTok, body 
 		req.Header.Set("Content-Type", "application/json")
 	}
 	if agentTok != "" {
-		req.Header.Set("X-Tawl-Agent-Token", agentTok)
+		req.Header.Set("X-Yoke-Agent-Token", agentTok)
 	}
 	req.Header.Set("Authorization", "Bearer w10-test-bearer")
 	resp, err := http.DefaultClient.Do(req)
@@ -180,7 +180,7 @@ func (f *ownershipTestFixture) checkSSEStatus(t *testing.T, path, agentTok strin
 		t.Fatal(err)
 	}
 	if agentTok != "" {
-		req.Header.Set("X-Tawl-Agent-Token", agentTok)
+		req.Header.Set("X-Yoke-Agent-Token", agentTok)
 	}
 	req.Header.Set("Authorization", "Bearer w10-test-bearer")
 	resp, err := http.DefaultClient.Do(req)
@@ -539,7 +539,7 @@ func TestOwnership_ProcEnvironAgentIDSpoofingRejected(t *testing.T) {
 	f := newOwnershipTestFixture(t)
 
 	// Start a real Unix domain socket listener on the fixture's API server so SO_PEERCRED runs.
-	sockDir, err := os.MkdirTemp("", "tawl-b2-")
+	sockDir, err := os.MkdirTemp("", "yoke-b2-")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -558,7 +558,7 @@ func TestOwnership_ProcEnvironAgentIDSpoofingRejected(t *testing.T) {
 		t.Helper()
 		py := `import os, socket, sys
 sock_path, path = sys.argv[1], sys.argv[2]
-req = f"GET {path} HTTP/1.1\r\nHost: tawl.sock\r\nConnection: close\r\n\r\n".encode()
+req = f"GET {path} HTTP/1.1\r\nHost: yoke.sock\r\nConnection: close\r\n\r\n".encode()
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.settimeout(5.0)
 s.connect(sock_path)
@@ -594,25 +594,25 @@ print(body)
 		return code, body
 	}
 
-	// B2 PoC #1: TAWL_AGENT_PROCESS=1 + spoofed TAWL_AGENT_ID=agt-C MUST NOT impersonate agt-C (403 on BOTH C and A).
-	if code, body := runUnixProbe(t, "/v1/agents/agt-C", []string{"TAWL_AGENT_PROCESS=1", "TAWL_AGENT_ID=agt-C"}); code != http.StatusForbidden {
-		t.Fatalf("B2 spoofed env (TAWL_AGENT_PROCESS=1 TAWL_AGENT_ID=agt-C) GET /v1/agents/agt-C = %d (%s), want 403", code, body)
+	// B2 PoC #1: YOKE_AGENT_PROCESS=1 + spoofed YOKE_AGENT_ID=agt-C MUST NOT impersonate agt-C (403 on BOTH C and A).
+	if code, body := runUnixProbe(t, "/v1/agents/agt-C", []string{"YOKE_AGENT_PROCESS=1", "YOKE_AGENT_ID=agt-C"}); code != http.StatusForbidden {
+		t.Fatalf("B2 spoofed env (YOKE_AGENT_PROCESS=1 YOKE_AGENT_ID=agt-C) GET /v1/agents/agt-C = %d (%s), want 403", code, body)
 	}
-	if code, body := runUnixProbe(t, "/v1/agents/agt-A", []string{"TAWL_AGENT_PROCESS=1", "TAWL_AGENT_ID=agt-A"}); code != http.StatusForbidden {
-		t.Fatalf("B2 spoofed env (TAWL_AGENT_PROCESS=1 TAWL_AGENT_ID=agt-A) GET /v1/agents/agt-A = %d (%s), want 403", code, body)
-	}
-
-	// B2 PoC #2: bogus TAWL_AGENT_TOKEN + spoofed TAWL_AGENT_ID=agt-C MUST fail closed (403).
-	if code, body := runUnixProbe(t, "/v1/agents/agt-C", []string{"TAWL_AGENT_TOKEN=bogus-unregistered-tok", "TAWL_AGENT_ID=agt-C"}); code != http.StatusForbidden {
-		t.Fatalf("B2 bogus token + spoofed TAWL_AGENT_ID=agt-C GET /v1/agents/agt-C = %d (%s), want 403", code, body)
+	if code, body := runUnixProbe(t, "/v1/agents/agt-A", []string{"YOKE_AGENT_PROCESS=1", "YOKE_AGENT_ID=agt-A"}); code != http.StatusForbidden {
+		t.Fatalf("B2 spoofed env (YOKE_AGENT_PROCESS=1 YOKE_AGENT_ID=agt-A) GET /v1/agents/agt-A = %d (%s), want 403", code, body)
 	}
 
-	// Positive control: verified daemon-minted TAWL_AGENT_TOKEN for agt-A CAN read agt-A (200) and STILL gets 403 on agt-C.
-	if code, body := runUnixProbe(t, "/v1/agents/agt-A", []string{"TAWL_AGENT_PROCESS=1", "TAWL_AGENT_TOKEN=" + f.tokA, "TAWL_AGENT_ID=agt-C"}); code != http.StatusOK {
+	// B2 PoC #2: bogus YOKE_AGENT_TOKEN + spoofed YOKE_AGENT_ID=agt-C MUST fail closed (403).
+	if code, body := runUnixProbe(t, "/v1/agents/agt-C", []string{"YOKE_AGENT_TOKEN=bogus-unregistered-tok", "YOKE_AGENT_ID=agt-C"}); code != http.StatusForbidden {
+		t.Fatalf("B2 bogus token + spoofed YOKE_AGENT_ID=agt-C GET /v1/agents/agt-C = %d (%s), want 403", code, body)
+	}
+
+	// Positive control: verified daemon-minted YOKE_AGENT_TOKEN for agt-A CAN read agt-A (200) and STILL gets 403 on agt-C.
+	if code, body := runUnixProbe(t, "/v1/agents/agt-A", []string{"YOKE_AGENT_PROCESS=1", "YOKE_AGENT_TOKEN=" + f.tokA, "YOKE_AGENT_ID=agt-C"}); code != http.StatusOK {
 		t.Fatalf("verified token for agt-A GET /v1/agents/agt-A = %d (%s), want 200", code, body)
 	}
-	if code, body := runUnixProbe(t, "/v1/agents/agt-C", []string{"TAWL_AGENT_PROCESS=1", "TAWL_AGENT_TOKEN=" + f.tokA, "TAWL_AGENT_ID=agt-C"}); code != http.StatusForbidden {
-		t.Fatalf("verified token for agt-A (with spoofed TAWL_AGENT_ID=agt-C) GET /v1/agents/agt-C = %d (%s), want 403", code, body)
+	if code, body := runUnixProbe(t, "/v1/agents/agt-C", []string{"YOKE_AGENT_PROCESS=1", "YOKE_AGENT_TOKEN=" + f.tokA, "YOKE_AGENT_ID=agt-C"}); code != http.StatusForbidden {
+		t.Fatalf("verified token for agt-A (with spoofed YOKE_AGENT_ID=agt-C) GET /v1/agents/agt-C = %d (%s), want 403", code, body)
 	}
 }
 
@@ -638,7 +638,7 @@ func TestOwnership_UnixPeerCredUnavailableFailsClosed(t *testing.T) {
 		if invalidCred.Valid {
 			info.HasPeerCred = true
 		}
-		req := httptest.NewRequest(tc.method, "http://tawl.sock"+tc.path, strings.NewReader(tc.body))
+		req := httptest.NewRequest(tc.method, "http://yoke.sock"+tc.path, strings.NewReader(tc.body))
 		req = req.WithContext(WithPeerInfo(req.Context(), info))
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)

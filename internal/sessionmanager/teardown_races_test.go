@@ -6,9 +6,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 // Reproduces review item 2: ArchiveSession removes the actor from m.actors
@@ -16,7 +16,7 @@ import (
 // a live actor on an archived session.
 func TestTeardownArchiveSessionNoResurrection(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("TAWL_HOME", tmp)
+	t.Setenv("YOKE_HOME", tmp)
 
 	cfg := config.Default()
 	cfg.DataDir = filepath.Join(tmp, "data")
@@ -80,7 +80,7 @@ func TestTeardownArchiveSessionNoResurrection(t *testing.T) {
 // (b) a follow-up queued right before CloseIdleActors finishes is stranded with no actor.
 func TestTeardownSubmitVsCloseIdleActors(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("TAWL_HOME", tmp)
+	t.Setenv("YOKE_HOME", tmp)
 
 	cfg := config.Default()
 	cfg.DataDir = filepath.Join(tmp, "data")
@@ -181,7 +181,7 @@ func TestTeardownSubmitVsCloseIdleActors(t *testing.T) {
 // concurrently reopened replacement actor using the same holderID.
 func TestTeardownCloseIdleActorsNoLeaseClobber(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("TAWL_HOME", tmp)
+	t.Setenv("YOKE_HOME", tmp)
 
 	cfg := config.Default()
 	cfg.DataDir = filepath.Join(tmp, "data")

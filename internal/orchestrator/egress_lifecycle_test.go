@@ -12,13 +12,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/executor"
-	"github.com/tchoi2/tawl/internal/sandbox/remote"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/workspace"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver/fakedriver"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/executor"
+	"github.com/tchoi2/yoke/internal/sandbox/remote"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/workspace"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver/fakedriver"
 )
 
 type egressRecordingDriver struct {
@@ -89,7 +89,7 @@ func newEgressFileWritingAdapter() *egressFileWritingAdapter {
 
 func (a *egressFileWritingAdapter) Descriptor() adapter.HarnessDescriptor {
 	return adapter.HarnessDescriptor{
-		HarnessID:    "tawl-native",
+		HarnessID:    "yoke-native",
 		Capabilities: adapter.Capabilities{RemoteExecutor: true},
 	}
 }
@@ -394,8 +394,8 @@ func TestEgressProfile_SurvivesWakeAndRehydrateWithMutant(t *testing.T) {
 	}
 
 	// Required Mutant #2: dropping profile on rehydrate MUST FAIL.
-	// Supports both external invocation via TAWL_TEST_W9_REHYDRATE_MUTANT=1 and inline verification.
-	if os.Getenv("TAWL_TEST_W9_REHYDRATE_MUTANT") == "1" {
+	// Supports both external invocation via YOKE_TEST_W9_REHYDRATE_MUTANT=1 and inline verification.
+	if os.Getenv("YOKE_TEST_W9_REHYDRATE_MUTANT") == "1" {
 		if err := runRehydrateCheck(t, true); err != nil {
 			t.Fatalf("mutant caught as expected: %v", err)
 		}

@@ -20,9 +20,9 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/testutil/fakeopencode"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/testutil/fakeopencode"
 )
 
 var (
@@ -34,7 +34,7 @@ var (
 func getSharedFakeBinary(t *testing.T) string {
 	t.Helper()
 	fakeBinOnce.Do(func() {
-		dir, err := os.MkdirTemp("", "tawl-fake-opencode-bin-*")
+		dir, err := os.MkdirTemp("", "yoke-fake-opencode-bin-*")
 		if err != nil {
 			fakeBinErr = err
 			return

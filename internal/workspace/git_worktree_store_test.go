@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 type captureSink struct {
@@ -674,19 +674,19 @@ func TestIgnoreInternalDirsExplicitOnlyAndNeverIgnoresGit(t *testing.T) {
 		WorktreePath:       repo,
 		AttachExisting:     true,
 		Policy:             PathPolicy{ROPaths: []string{"."}},
-		IgnoreInternalDirs: []string{".tawl", ".git"}, // .git MUST NEVER be ignored!
+		IgnoreInternalDirs: []string{".yoke", ".git"}, // .git MUST NEVER be ignored!
 	})
 	if err != nil {
 		t.Fatalf("Materialize: %v", err)
 	}
 
-	// Writing inside explicitly configured `.tawl/` is ignored; `.git/hooks/pre-commit` is STILL caught!
-	writeFile(t, filepath.Join(repo, ".tawl", "runtime.json"), "{}\n", 0o644)
+	// Writing inside explicitly configured `.yoke/` is ignored; `.git/hooks/pre-commit` is STILL caught!
+	writeFile(t, filepath.Join(repo, ".yoke", "runtime.json"), "{}\n", 0o644)
 	cleanRep, err := st.Diff(ctx, DiffReq{
 		WorkspaceID: mh.WorkspaceID,
 	})
 	if err != nil || cleanRep.Blocked {
-		t.Fatalf("expected configured .tawl/ internal dir to be ignored, got err=%v rep=%+v", err, cleanRep)
+		t.Fatalf("expected configured .yoke/ internal dir to be ignored, got err=%v rep=%+v", err, cleanRep)
 	}
 
 	writeFile(t, filepath.Join(repo, ".git", "hooks", "pre-commit"), "#!/bin/sh\n", 0o755)
@@ -911,7 +911,7 @@ func TestFenceEnforcementWithDaemonStore(t *testing.T) {
 	})
 	defer func() { _ = st.Close(ctx) }()
 
-	lease1, err := ds.AcquireSessionLease("tawl-native:s1", "holder-1", "headless", 30*time.Second, now)
+	lease1, err := ds.AcquireSessionLease("yoke-native:s1", "holder-1", "headless", 30*time.Second, now)
 	if err != nil {
 		t.Fatalf("AcquireSessionLease 1: %v", err)
 	}
@@ -939,7 +939,7 @@ func TestFenceEnforcementWithDaemonStore(t *testing.T) {
 	}
 
 	// Replacement holder acquires lease2 (fence_token = 2).
-	lease2, err := ds.AcquireSessionLease("tawl-native:s1", "holder-2", "headless", 30*time.Second, now)
+	lease2, err := ds.AcquireSessionLease("yoke-native:s1", "holder-2", "headless", 30*time.Second, now)
 	if err != nil {
 		t.Fatalf("AcquireSessionLease 2: %v", err)
 	}
@@ -1022,7 +1022,7 @@ func TestDiffDirectorySnapshotsCoversSymlinksModesRenamesAndGitCreation(t *testi
 	}
 	writeFile(t, filepath.Join(dir, ".git", "hooks", "pre-commit"), "#!/bin/sh\necho pwn\n", 0o755)
 
-	rep, err := DiffDirectorySnapshots(ctx, dir, base, pol, []string{".tawl"})
+	rep, err := DiffDirectorySnapshots(ctx, dir, base, pol, []string{".yoke"})
 	if err != nil {
 		t.Fatalf("DiffDirectorySnapshots: %v", err)
 	}

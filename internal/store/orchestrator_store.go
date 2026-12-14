@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/tchoi2/tawl/internal/authz"
+	"github.com/tchoi2/yoke/internal/authz"
 )
 
 // LeaderLeaseKey is the singleton session_leases key elected by the active orchestrator.
@@ -1715,7 +1715,7 @@ func (d *DaemonStore) UpsertManagedAgent(a Agent, parentID, workDir string, now 
 		a.Kind = "worker"
 	}
 	if a.Harness == "" {
-		a.Harness = "tawl-native"
+		a.Harness = "yoke-native"
 	}
 	if a.Origin == "" {
 		a.Origin = AgentOriginManaged
@@ -2001,7 +2001,7 @@ func (d *DaemonStore) SpawnManagedAgent(fence LeaderFence, req SpawnManagedAgent
 		a.Kind = "worker"
 	}
 	if strings.TrimSpace(a.Harness) == "" {
-		a.Harness = "tawl-native"
+		a.Harness = "yoke-native"
 	}
 	if a.State == "" {
 		a.State = AgentStateSleeping
@@ -3588,7 +3588,7 @@ func (d *DaemonStore) ListAllRemoteEnvironments() ([]Environment, error) {
 	return out, rows.Err()
 }
 
-// RecordDriverRun idempotently persists a driver run ID (tawl-driver-run) and its origin
+// RecordDriverRun idempotently persists a driver run ID (yoke-driver-run) and its origin
 // ("generated" vs "configured") used by this daemon so restarts and failover preserve
 // ownership. Unknown/empty origin defaults fail-closed to "configured" (never auto-reaped).
 func (d *DaemonStore) RecordDriverRun(driverName, runID, origin string, now time.Time) error {

@@ -1,5 +1,5 @@
 // Package sandboxdriver defines the published, versioned out-of-process driver
-// protocol ("tawl.sandbox.driver/v1") used to launch and drive remote sandboxes
+// protocol ("yoke.sandbox.driver/v1") used to launch and drive remote sandboxes
 // over NDJSON JSON-RPC 2.0 on stdio.
 //
 // This package depends exclusively on the Go standard library and never imports
@@ -19,7 +19,7 @@ import (
 
 const (
 	// ProtocolVersion is the wire version negotiated during driver.handshake.
-	ProtocolVersion = "tawl.sandbox.driver/v1"
+	ProtocolVersion = "yoke.sandbox.driver/v1"
 
 	// DefaultKeepaliveInterval is the default application keepalive cadence.
 	DefaultKeepaliveInterval = 60 * time.Second
@@ -46,7 +46,7 @@ const (
 	MaxProcStderrBytes = 64 * 1024
 )
 
-// Standard JSON-RPC 2.0 method names for tawl.sandbox.driver/v1.
+// Standard JSON-RPC 2.0 method names for yoke.sandbox.driver/v1.
 const (
 	MethodDriverHandshake = "driver.handshake"
 
@@ -96,7 +96,7 @@ const (
 	PathPolicyEnforced = "enforced"
 )
 
-// DriverRunIDOrigin values describe how a driver's tawl-driver-run ID was obtained.
+// DriverRunIDOrigin values describe how a driver's yoke-driver-run ID was obtained.
 // Only randomly generated run IDs ("generated") are eligible for automatic orphan reaping;
 // operator-configured run IDs ("configured") are reported only to prevent cross-daemon collisions.
 const (

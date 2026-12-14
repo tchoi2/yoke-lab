@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 func runGit(t *testing.T, dir string, args ...string) {
@@ -109,7 +109,7 @@ name = "auditor"
 description = "Security auditor v1"
 
 [execution]
-harnesses = ["claude-code", "opencode", "tawl-native"]
+harnesses = ["claude-code", "opencode", "yoke-native"]
 default_model = "sonnet"
 min_isolation = "I0"
 may_spawn = false
@@ -134,7 +134,7 @@ trimmed = true
 	workerOverridePath := filepath.Join(repo, "worker.json")
 	workerOverride := `{
   "metadata": {"name": "worker", "description": "Repo custom worker"},
-  "execution": {"harnesses": ["claude-code", "tawl-native"], "min_isolation": "I2", "may_spawn": false},
+  "execution": {"harnesses": ["claude-code", "yoke-native"], "min_isolation": "I2", "may_spawn": false},
   "payload": {"instructions": "Repo custom worker instructions.", "trimmed": true}
 }`
 	if err := os.WriteFile(workerOverridePath, []byte(workerOverride), 0o600); err != nil {
@@ -423,7 +423,7 @@ name = "auditor"
 description = "Auditor v1"
 
 [execution]
-harnesses = ["tawl-native"]
+harnesses = ["yoke-native"]
 min_isolation = "I0"
 may_spawn = false
 

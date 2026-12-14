@@ -7,8 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/tchoi2/tawl/internal/api"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/api"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 // C5Reader is the strictly read-only subset of the C5 API client used by ViewProfiles.

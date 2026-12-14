@@ -9,7 +9,7 @@ import (
 
 func TestParseTOMLAndJSONValidSpec(t *testing.T) {
 	tomlDoc := `
-api_version = "fabric.tawl/v1"
+api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 
 [metadata]
@@ -17,7 +17,7 @@ name = "owner"
 description = "Durable feature or topic owner"
 
 [execution]
-harnesses = ["claude-code", "opencode", "tawl-native"]
+harnesses = ["claude-code", "opencode", "yoke-native"]
 default_model = "sonnet"
 min_isolation = "I2"
 may_spawn = true
@@ -93,11 +93,11 @@ deny = ["rm_rf"]
 	}
 
 	jsonDoc := `{
-  "api_version": "fabric.tawl/v1",
+  "api_version": "fabric.yoke/v1",
   "kind": "AgentSpec",
   "metadata": {"name": "custom-worker", "description": "JSON worker spec"},
   "execution": {
-    "harnesses": ["claude-code", "tawl-native"],
+    "harnesses": ["claude-code", "yoke-native"],
     "default_model": "sonnet",
     "min_isolation": "I2",
     "may_spawn": false,

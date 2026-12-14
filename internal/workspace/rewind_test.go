@@ -19,7 +19,7 @@ func TestGitWorktreeStoreRewindRoundTripAndPreservesIgnoredAndGit(t *testing.T) 
 		RootDir:                   t.TempDir(),
 		PrivateStoreDir:           t.TempDir(),
 		AllowUnfencedForTesting:   true,
-		DefaultIgnoreInternalDirs: []string{".tawl"},
+		DefaultIgnoreInternalDirs: []string{".yoke"},
 	})
 	defer func() { _ = st.Close(ctx) }()
 
@@ -35,11 +35,11 @@ func TestGitWorktreeStoreRewindRoundTripAndPreservesIgnoredAndGit(t *testing.T) 
 	}
 
 	// Create an ignored internal dir file that must survive rewind untouched.
-	tawlDir := filepath.Join(repo, ".tawl")
-	if err := os.MkdirAll(tawlDir, 0o700); err != nil {
+	yokeDir := filepath.Join(repo, ".yoke")
+	if err := os.MkdirAll(yokeDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(tawlDir, "state.txt"), []byte("keep-me\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(yokeDir, "state.txt"), []byte("keep-me\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -96,8 +96,8 @@ func TestGitWorktreeStoreRewindRoundTripAndPreservesIgnoredAndGit(t *testing.T) 
 	if tgt, err := os.Readlink(filepath.Join(repo, "link.txt")); err != nil || tgt != "a.txt" {
 		t.Fatalf("link.txt after rewind = %q (%v), want a.txt", tgt, err)
 	}
-	if raw, err := os.ReadFile(filepath.Join(tawlDir, "state.txt")); err != nil || string(raw) != "keep-me\n" {
-		t.Fatalf(".tawl/state.txt should be preserved across rewind: %q (%v)", string(raw), err)
+	if raw, err := os.ReadFile(filepath.Join(yokeDir, "state.txt")); err != nil || string(raw) != "keep-me\n" {
+		t.Fatalf(".yoke/state.txt should be preserved across rewind: %q (%v)", string(raw), err)
 	}
 	if _, err := os.Stat(filepath.Join(repo, ".git")); err != nil {
 		t.Fatalf(".git must be preserved across rewind: %v", err)
@@ -328,7 +328,7 @@ func assertCheckoutByteIdentical(t *testing.T, phase string, failAt int, want, g
 // TestBARewindRenameFailureLeavesCheckoutByteIdenticalAndMutantControl verifies BA:
 // Injecting a rename failure (EXDEV) at file k in {0, 1, mid, last} during BOTH the backup
 // move AND the swap move MUST leave the user's real checkout 100% byte-identical with zero
-// leftover `.tawl-rewind-*` directories. Mutant control (mutantCleanOnBackupErr=true) proves
+// leftover `.yoke-rewind-*` directories. Mutant control (mutantCleanOnBackupErr=true) proves
 // this test catches the exact regression where cleanWorktreeForRewind wiped untouched files.
 func TestBARewindRenameFailureLeavesCheckoutByteIdenticalAndMutantControl(t *testing.T) {
 	ctx := context.Background()
@@ -340,7 +340,7 @@ func TestBARewindRenameFailureLeavesCheckoutByteIdenticalAndMutantControl(t *tes
 			RootDir:                   t.TempDir(),
 			PrivateStoreDir:           t.TempDir(),
 			AllowUnfencedForTesting:   true,
-			DefaultIgnoreInternalDirs: []string{".tawl"},
+			DefaultIgnoreInternalDirs: []string{".yoke"},
 		})
 		defer func() { _ = st.Close(ctx) }()
 
@@ -376,10 +376,10 @@ func TestBARewindRenameFailureLeavesCheckoutByteIdenticalAndMutantControl(t *tes
 		}
 
 		// Turn 2: precious modifications + nested files + executable + symlink + ignored dir + backslash file.
-		if err := os.MkdirAll(filepath.Join(repo, ".tawl"), 0o700); err != nil {
+		if err := os.MkdirAll(filepath.Join(repo, ".yoke"), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(repo, ".tawl", "keep.txt"), []byte("internal\n"), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(repo, ".yoke", "keep.txt"), []byte("internal\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.MkdirAll(filepath.Join(repo, "sub"), 0o755); err != nil {
@@ -426,7 +426,7 @@ func TestBARewindRenameFailureLeavesCheckoutByteIdenticalAndMutantControl(t *tes
 				}
 				relFS, _ := filepath.Rel(repo, full)
 				rel := filepath.ToSlash(relFS)
-				if strings.Contains(rel, "\\") || rel == ".git" || IsGitInternalPath(rel) || shouldIgnoreInternalDir(rel, []string{".tawl"}) {
+				if strings.Contains(rel, "\\") || rel == ".git" || IsGitInternalPath(rel) || shouldIgnoreInternalDir(rel, []string{".yoke"}) {
 					if d.IsDir() {
 						return filepath.SkipDir
 					}
@@ -480,7 +480,7 @@ func TestBARewindRenameFailureLeavesCheckoutByteIdenticalAndMutantControl(t *tes
 
 		gotAfter := snapshotCheckoutTree(t, repo)
 		if !mutant {
-			// Verify zero leftover .tawl-rewind-* dirs inside repo or parent.
+			// Verify zero leftover .yoke-rewind-* dirs inside repo or parent.
 			for _, dir := range []string{repo, filepath.Dir(repo)} {
 				ents, _ := os.ReadDir(dir)
 				for _, e := range ents {
@@ -508,7 +508,7 @@ func TestBARewindRenameFailureLeavesCheckoutByteIdenticalAndMutantControl(t *tes
 }
 
 // TestBARewindKeepsBackupDirWhenRestoreUnverifiedAndStartupRecovers verifies BA items 3 & 4:
-//   - If rollback itself fails (unverified restore), `.tawl-rewind-backup-*` is KEPT on disk
+//   - If rollback itself fails (unverified restore), `.yoke-rewind-backup-*` is KEPT on disk
 //     inside the worktree and its exact path is named in the returned error.
 //   - RecoverLeftoverRewindBackups restores missing files cleanly and removes the backup dir
 //     once empty, while preserving colliding files without overwriting newer checkout files.
@@ -578,7 +578,7 @@ func TestBARewindKeepsBackupDirWhenRestoreUnverifiedAndStartupRecovers(t *testin
 		}
 	}
 	if keptBackup == "" {
-		t.Fatalf("BA item 3 VIOLATION: expected .tawl-rewind-backup-* dir kept when restore unverified; err=%v", rerr)
+		t.Fatalf("BA item 3 VIOLATION: expected .yoke-rewind-backup-* dir kept when restore unverified; err=%v", rerr)
 	}
 	if !strings.Contains(rerr.Error(), keptBackup) {
 		t.Fatalf("BA item 3 VIOLATION: error must name backup dir %q, got: %v", keptBackup, rerr)
@@ -639,7 +639,7 @@ func TestBARewindKeepsBackupDirWhenRestoreUnverifiedAndStartupRecovers(t *testin
 // TestR3S1UnexpectedFileDuringSwapIsPreservedNotDeleted verifies R3-S1:
 // If the user creates a new file in their live checkout between swap and post-swap verify
 // (causing an OID mismatch and rollback), rollback MUST NOT delete that unexpected file:
-// it MUST move it into `<backupDir>/.tawl-rewind-unexpected/`, restore the original checkout
+// it MUST move it into `<backupDir>/.yoke-rewind-unexpected/`, restore the original checkout
 // byte-identically, keep backupDir on disk, and report its path in the error.
 func TestR3S1UnexpectedFileDuringSwapIsPreservedNotDeleted(t *testing.T) {
 	ctx := context.Background()
@@ -704,7 +704,7 @@ func TestR3S1UnexpectedFileDuringSwapIsPreservedNotDeleted(t *testing.T) {
 		t.Fatalf("b.txt after rollback = %q (%v), want turn-2-b", string(raw), err)
 	}
 
-	// 2. Unexpected files MUST be preserved inside `<backupDir>/.tawl-rewind-unexpected/` and reported!
+	// 2. Unexpected files MUST be preserved inside `<backupDir>/.yoke-rewind-unexpected/` and reported!
 	var keptBackup string
 	ents, _ := os.ReadDir(repo)
 	for _, e := range ents {
@@ -726,7 +726,7 @@ func TestR3S1UnexpectedFileDuringSwapIsPreservedNotDeleted(t *testing.T) {
 		t.Fatalf("R3-S1 VIOLATION: drafts/notes.md lost: got %q err=%v", string(raw), err)
 	}
 
-	// 3. Startup recovery MUST leave `.tawl-rewind-unexpected` files preserved in backupDir (never deleting or misplacing them).
+	// 3. Startup recovery MUST leave `.yoke-rewind-unexpected` files preserved in backupDir (never deleting or misplacing them).
 	recs := RecoverLeftoverRewindBackups(repo)
 	if len(recs) != 1 || recs[0].RemovedBackup || recs[0].SkippedFiles != 2 {
 		t.Fatalf("expected RecoverLeftoverRewindBackups to keep unexpected files preserved, got %+v", recs)
@@ -737,7 +737,7 @@ func TestR3S1UnexpectedFileDuringSwapIsPreservedNotDeleted(t *testing.T) {
 }
 
 // TestR3N1CommittedBackupRemovedWithoutResurrectingDeletedFiles verifies N1:
-// If a process crashes after verify succeeds (after `.tawl-rewind-committed` is written)
+// If a process crashes after verify succeeds (after `.yoke-rewind-committed` is written)
 // but before deferred RemoveAll(backupDir), RecoverLeftoverRewindBackups removes the backup
 // directory WITHOUT moving pre-rewind deleted files back into the rewound checkout.
 func TestR3N1CommittedBackupRemovedWithoutResurrectingDeletedFiles(t *testing.T) {

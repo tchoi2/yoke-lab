@@ -1,29 +1,29 @@
-# tawl dev commands. `just` lists them.
+# yoke dev commands. `just` lists them.
 #
-# The dev server is isolated from your real tawl: its state lives in ./.dev/ (gitignored),
-# it listens on :47171, and it never touches ~/.config/tawl or the systemd tawl.service.
-# To route Gemini through a gateway instead of Google, set TAWL_DEV_GEMINI_BASE_URL (and
-# TAWL_DEV_GEMINI_AUTH=bearer if the gateway wants a Bearer token) before the first `just up`.
+# The dev server is isolated from your real yoke: its state lives in ./.dev/ (gitignored),
+# it listens on :47171, and it never touches ~/.config/yoke or the systemd yoke.service.
+# To route Gemini through a gateway instead of Google, set YOKE_DEV_GEMINI_BASE_URL (and
+# YOKE_DEV_GEMINI_AUTH=bearer if the gateway wants a Bearer token) before the first `just up`.
 
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
 dev     := justfile_directory() / ".dev"
-port    := env("TAWL_DEV_PORT", "47171")
-listen  := env("TAWL_DEV_LISTEN", "127.0.0.1:" + port)
-token   := env("TAWL_DEV_TOKEN", "devtok")
-gbase   := env("TAWL_DEV_GEMINI_BASE_URL", "")
-gauth   := env("TAWL_DEV_GEMINI_AUTH", "")
-bin     := justfile_directory() / "bin/tawl"
+port    := env("YOKE_DEV_PORT", "47171")
+listen  := env("YOKE_DEV_LISTEN", "127.0.0.1:" + port)
+token   := env("YOKE_DEV_TOKEN", "devtok")
+gbase   := env("YOKE_DEV_GEMINI_BASE_URL", "")
+gauth   := env("YOKE_DEV_GEMINI_AUTH", "")
+bin     := justfile_directory() / "bin/yoke"
 
 # Env shared by every command that talks to the dev server.
-devenv := "TAWL_HOME=" + dev / "home" + " TAWL_SOCKET=" + dev / "api.sock" + " TAWL_CONFIG=" + dev / "config.toml"
+devenv := "YOKE_HOME=" + dev / "home" + " YOKE_SOCKET=" + dev / "api.sock" + " YOKE_CONFIG=" + dev / "config.toml"
 
 default:
     @just --list
 
-# Build ./bin/tawl from source
+# Build ./bin/yoke from source
 build:
-    go build -o {{bin}} ./cmd/tawl
+    go build -o {{bin}} ./cmd/yoke
 
 # go vet + full test suite (what CI runs)
 check:
@@ -56,17 +56,17 @@ openrpc-check:
 test pkg="./...":
     go test -count=1 {{pkg}}
 
-# Build and run the dev server in the foreground (Ctrl-C to stop). TAWL_DEV_LISTEN=0.0.0.0:47171 just up  to expose it.
+# Build and run the dev server in the foreground (Ctrl-C to stop). YOKE_DEV_LISTEN=0.0.0.0:47171 just up  to expose it.
 up: build _config
     @echo "dev server: http://{{listen}}  token={{token}}  state={{dev}}"
-    @{{devenv}} TAWL_AUTH_TOKEN={{token}} GEMINI_API_KEY="${GEMINI_API_KEY:-}" \
+    @{{devenv}} YOKE_AUTH_TOKEN={{token}} GEMINI_API_KEY="${GEMINI_API_KEY:-}" \
       {{bin}} serve --listen {{listen}} --socket {{dev}}/api.sock
 
 # List dev-server sessions
 ls: _running
     @{{devenv}} {{bin}} sessions ls
 
-# Unified jump feed (tawl + Claude Code sessions) from the dev server
+# Unified jump feed (yoke + Claude Code sessions) from the dev server
 jump: _running
     @{{devenv}} {{bin}} sessions ls --format jump
 
@@ -87,9 +87,9 @@ reset:
     @if [ -S {{dev}}/api.sock ] && fuser {{dev}}/api.sock >/dev/null 2>&1; then echo "stop the dev server first" >&2; exit 1; fi
     rm -rf {{dev}}
 
-# Install tawl into $GOBIN (your real binary; does not restart the service)
+# Install yoke into $GOBIN (your real binary; does not restart the service)
 install:
-    go install ./cmd/tawl
+    go install ./cmd/yoke
 
 # Write .dev/config.toml once; adds a Gemini base URL and auth mode when they are set.
 _config:
@@ -105,6 +105,6 @@ _config:
     } > {{dev}}/config.toml
 
 # Refuse to run client commands when the dev server is down. Without this, the CLI
-# would auto-install and start the real systemd tawl.service.
+# would auto-install and start the real systemd yoke.service.
 _running:
     @[ -S {{dev}}/api.sock ] || { echo "dev server not running: run 'just up' in another pane" >&2; exit 1; }

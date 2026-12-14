@@ -16,14 +16,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter/native"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/orchestrator"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/sandbox/remote"
-	"github.com/tchoi2/tawl/internal/sessionmanager"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/workspace"
+	"github.com/tchoi2/yoke/internal/adapter/native"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/orchestrator"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/sandbox/remote"
+	"github.com/tchoi2/yoke/internal/sessionmanager"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/workspace"
 )
 
 // scriptedRemoteLLM drives deterministic tool calls for Mode A API tests.
@@ -67,8 +67,8 @@ func (s *scriptedRemoteLLM) GenerateStream(ctx context.Context, req provider.Gen
 
 func buildFakeDriverBin(t *testing.T, dir string) string {
 	t.Helper()
-	bin := filepath.Join(dir, "tawl-fake-sandbox-driver")
-	cmd := exec.Command("go", "build", "-o", bin, "../../cmd/tawl-fake-sandbox-driver")
+	bin := filepath.Join(dir, "yoke-fake-sandbox-driver")
+	cmd := exec.Command("go", "build", "-o", bin, "../../cmd/yoke-fake-sandbox-driver")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build fake driver: %v\n%s", err, string(out))
 	}
@@ -90,7 +90,7 @@ func initTestGitRepo(t *testing.T, dir string) {
 
 func writeCommittedSpecRepo(t *testing.T, root string, specs map[string]string) string {
 	t.Helper()
-	specDir := filepath.Join(root, ".tawl", "agents")
+	specDir := filepath.Join(root, ".yoke", "agents")
 	if err := os.MkdirAll(specDir, 0o755); err != nil {
 		t.Fatalf("mkdir specs: %v", err)
 	}
@@ -135,14 +135,14 @@ func TestRemoteModeAAPIStatusSpawnDiffPromoteAndErrors(t *testing.T) {
 	driverBin := buildFakeDriverBin(t, tmp)
 
 	specDir := writeCommittedSpecRepo(t, filepath.Join(tmp, "specs-repo"), map[string]string{
-		"remote-worker.toml": `api_version = "fabric.tawl/v1"
+		"remote-worker.toml": `api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 
 [metadata]
 name = "remote-worker"
 
 [execution]
-harnesses = ["tawl-native"]
+harnesses = ["yoke-native"]
 min_isolation = "I3"
 
 [execution.workspace_policy]
@@ -151,14 +151,14 @@ rw_paths = ["**"]
 [payload]
 permission_mode = "bypassPermissions"
 `,
-		"remote-denied.toml": `api_version = "fabric.tawl/v1"
+		"remote-denied.toml": `api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 
 [metadata]
 name = "remote-denied"
 
 [execution]
-harnesses = ["tawl-native"]
+harnesses = ["yoke-native"]
 min_isolation = "I3"
 
 [execution.workspace_policy]
@@ -168,17 +168,17 @@ denied_paths = ["secrets/**"]
 [payload]
 permission_mode = "bypassPermissions"
 `,
-		"local-worker.toml": `api_version = "fabric.tawl/v1"
+		"local-worker.toml": `api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 
 [metadata]
 name = "local-worker"
 
 [execution]
-harnesses = ["tawl-native"]
+harnesses = ["yoke-native"]
 min_isolation = "I1"
 `,
-		"unsupported-harness.toml": `api_version = "fabric.tawl/v1"
+		"unsupported-harness.toml": `api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 
 [metadata]
@@ -217,7 +217,7 @@ min_isolation = "I3"
 		},
 	}
 
-	t.Setenv("TAWL_HOME", tmp)
+	t.Setenv("YOKE_HOME", tmp)
 	cfg := config.Default()
 	cfg.DataDir = filepath.Join(tmp, "data")
 	cfg.SpecsDir = specDir
@@ -635,21 +635,21 @@ func TestRemoteModeAAPIReapPendingStatusIncludesRetired(t *testing.T) {
 	tmp := t.TempDir()
 	driverBin := buildFakeDriverBin(t, tmp)
 	specDir := writeCommittedSpecRepo(t, filepath.Join(tmp, "specs-repo"), map[string]string{
-		"remote-worker.toml": `api_version = "fabric.tawl/v1"
+		"remote-worker.toml": `api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 
 [metadata]
 name = "remote-worker"
 
 [execution]
-harnesses = ["tawl-native"]
+harnesses = ["yoke-native"]
 min_isolation = "I3"
 `,
 	})
 	hostRepo := filepath.Join(tmp, "host-repo")
 	initTestGitRepo(t, hostRepo)
 
-	t.Setenv("TAWL_HOME", tmp)
+	t.Setenv("YOKE_HOME", tmp)
 	cfg := config.Default()
 	cfg.DataDir = filepath.Join(tmp, "data")
 	cfg.SpecsDir = specDir
@@ -791,14 +791,14 @@ func TestRemoteModeAPromoteBundleConfinementAndOExcl(t *testing.T) {
 	tmp := t.TempDir()
 	driverBin := buildFakeDriverBin(t, tmp)
 	specDir := writeCommittedSpecRepo(t, filepath.Join(tmp, "specs-repo"), map[string]string{
-		"remote-worker.toml": `api_version = "fabric.tawl/v1"
+		"remote-worker.toml": `api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 
 [metadata]
 name = "remote-worker"
 
 [execution]
-harnesses = ["tawl-native"]
+harnesses = ["yoke-native"]
 min_isolation = "I3"
 
 [execution.workspace_policy]
@@ -824,7 +824,7 @@ permission_mode = "bypassPermissions"
 		},
 	}
 
-	t.Setenv("TAWL_HOME", tmp)
+	t.Setenv("YOKE_HOME", tmp)
 	cfg := config.Default()
 	cfg.DataDir = filepath.Join(tmp, "data")
 	cfg.SpecsDir = specDir
@@ -1027,14 +1027,14 @@ func TestRemoteModeAWorkLostSetOnTerminateAndShutdownClearedOnSnapshot(t *testin
 	tmp := t.TempDir()
 	driverBin := buildFakeDriverBin(t, tmp)
 	specDir := writeCommittedSpecRepo(t, filepath.Join(tmp, "specs-repo"), map[string]string{
-		"remote-worker.toml": `api_version = "fabric.tawl/v1"
+		"remote-worker.toml": `api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 
 [metadata]
 name = "remote-worker"
 
 [execution]
-harnesses = ["tawl-native"]
+harnesses = ["yoke-native"]
 min_isolation = "I3"
 
 [execution.workspace_policy]
@@ -1047,7 +1047,7 @@ permission_mode = "bypassPermissions"
 	hostRepo := filepath.Join(tmp, "host-repo")
 	initTestGitRepo(t, hostRepo)
 
-	t.Setenv("TAWL_HOME", tmp)
+	t.Setenv("YOKE_HOME", tmp)
 	cfg := config.Default()
 	cfg.DataDir = filepath.Join(tmp, "data")
 	cfg.SpecsDir = specDir
@@ -1281,7 +1281,7 @@ permission_mode = "bypassPermissions"
 	// 5. S1: Exact fail-fast shape (sleeping + blocked launch_failed + env state=error + NO sandbox_id/remote_ref)
 	// MUST appear in GET /v1/status RemoteEnvironmentErrors!
 	ffDet, err := ds.SpawnManagedAgent(newFence, store.SpawnManagedAgentReq{
-		Agent:           store.Agent{ID: "agt_api_s1_failfast", Name: "failfast", Harness: "tawl-native", State: store.AgentStateSleeping},
+		Agent:           store.Agent{ID: "agt_api_s1_failfast", Name: "failfast", Harness: "yoke-native", State: store.AgentStateSleeping},
 		WorkDir:         "/tmp/missing-repo",
 		EnvironmentKind: store.EnvKindRemoteSandbox,
 		DriverName:      "cloud",

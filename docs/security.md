@@ -1,7 +1,7 @@
 # Security and Ownership Model
 
 This document describes the current principal, ownership, authorization, and
-isolation model implemented by `tawl`.
+isolation model implemented by `yoke`.
 
 ## Principals
 
@@ -15,16 +15,16 @@ server-derived `Principal` (`internal/authz`):
   on every route via:
   1. `SO_PEERCRED` PID and `/proc/<pid>` ancestry against the daemon's live
      agent process table (`internal/agentproc`).
-  2. `X-Tawl-Agent-Token` (or `/proc/<pid>/environ` `TAWL_AGENT_TOKEN`)
+  2. `X-Yoke-Agent-Token` (or `/proc/<pid>/environ` `YOKE_AGENT_TOKEN`)
      matched against daemon-minted per-agent tokens.
-  3. `X-Tawl-Agent-Process` or `/proc/<pid>/environ` marker variables without
+  3. `X-Yoke-Agent-Process` or `/proc/<pid>/environ` marker variables without
      a verified token -- these always yield an unresolved `agent:` principal
-     with empty owner (`TAWL_AGENT_ID` from process environ is never trusted).
+     with empty owner (`YOKE_AGENT_ID` from process environ is never trusted).
   The daemon resolves `<owner_principal>` from the persisted agent or session
   record in `daemon.db`. An unresolved `agent:` principal has an empty owner
   and fails closed on all private objects. Note that over TCP, agent detection
-  relies on headers or tokens the caller chooses to send (`X-Tawl-Agent-Token`,
-  `X-Tawl-Agent-Process`, or an agent token in `Authorization: Bearer`),
+  relies on headers or tokens the caller chooses to send (`X-Yoke-Agent-Token`,
+  `X-Yoke-Agent-Process`, or an agent token in `Authorization: Bearer`),
   whereas local Unix domain socket connections additionally verify OS peer
   credentials (`SO_PEERCRED` on Linux; `LOCAL_PEERCRED`/`LOCAL_PEERPID` on
   macOS) and process ancestry. On Unix sockets, "not an agent" is a positive
@@ -123,19 +123,19 @@ when OS `SO_PEERCRED` is unavailable, and require `Authorization: Bearer
 The embedded Web UI (`/`, `/ui/*`) runs under the same principal middleware and
 `authz.Can` enforcement and NEVER mints a session cookie on `GET /`:
 
-- **Nonce login (`tawl web`)**: `tawl web` requests a 32-byte single-use login
+- **Nonce login (`yoke web`)**: `yoke web` requests a 32-byte single-use login
   nonce (valid for 60 seconds) via `POST /v1/web/login-nonce` over the local
   Unix socket (refusing `agent:` callers and peercred-unavailable hosts) or
   over Bearer-authenticated TCP, and prints `http://<host>/ui/login?nonce=<nonce>`.
 - **Per-login browser sessions (`GET /ui/login`)**: atomically consumes the
   single-use nonce (or accepts valid `Authorization: Bearer`) and issues a
   per-login random `HttpOnly`, `SameSite=Strict` (`Secure` over TLS) cookie
-  `tawl_ui_session` paired with a per-login CSRF token (`window.TAWL_UI_CSRF`
+  `yoke_ui_session` paired with a per-login CSRF token (`window.YOKE_UI_CSRF`
   and hidden `ui_csrf` form field). Sessions expire server-side after 12 hours
   idle or 7 days absolute, and can be revoked via `POST /ui/logout`.
 - **Zero-data sign-in page**: `GET /` without a valid UI session (including
   unauthenticated loopback and `trusted_cidrs` callers without Bearer) renders
-  only a static "run `tawl web` to sign in" page with no workspace data and no
+  only a static "run `yoke web` to sign in" page with no workspace data and no
   `Set-Cookie` header.
 - **Host header check**: requests whose `Host` header does not match the
   configured listen address, loopback (`localhost`/`127.0.0.1`/`::1`), or
@@ -144,7 +144,7 @@ The embedded Web UI (`/`, `/ui/*`) runs under the same principal middleware and
 - **Sensitive UI mutations**: `POST /ui/providers/keys`,
   `POST /ui/sessions/{id}/schedules`, and `DELETE /ui/schedules/{id}` reject
   all `agent:` callers (`403`) and require either `Authorization: Bearer` or a
-  valid `tawl_ui_session` cookie paired with its matching per-login CSRF token.
+  valid `yoke_ui_session` cookie paired with its matching per-login CSRF token.
 
 ## Scheduler `check_cmd` Placement Execution
 
@@ -170,15 +170,15 @@ than unconditionally running on the host:
 ## Isolation Honesty (I1 vs I2+)
 
 At isolation level **I1** (no OS jail), an agent process runs as the same OS
-user as the `tawl` daemon. A malicious or determined agent at I1 can read
+user as the `yoke` daemon. A malicious or determined agent at I1 can read
 daemon files directly from the host filesystem (`daemon.db`, `session.db`,
-`~/.config/tawl/env`, and host credentials such as `~/.claude`), and can evade
+`~/.config/yoke/env`, and host credentials such as `~/.claude`), and can evade
 best-effort process-lineage detection (for example by double-forking via
 `setsid` and clearing its environment) without going through OS isolation.
 
 The ownership and authorization layer scopes every API route, Web UI route,
 SSE stream, scheduler gate, and native session tool so confused or
-prompt-injected agents using `tawl` normally cannot cross ownership boundaries
+prompt-injected agents using `yoke` normally cannot cross ownership boundaries
 or invoke privileged control-plane routes. Real filesystem, credential,
 process, and network isolation requires running agents at **I2** (`bwrap` OS
 jail) or higher (**I3/I4** remote sandboxes).
@@ -186,18 +186,18 @@ jail) or higher (**I3/I4** remote sandboxes).
 Additional I1 residuals (not isolated without I2+):
 
 - **Loopback cookie sharing (RFC 6265 section 8.5)**: HTTP cookies are not
-  port-scoped, so the `tawl_ui_session` cookie is not isolated from other
+  port-scoped, so the `yoke_ui_session` cookie is not isolated from other
   loopback HTTP servers run by I0/I1 agents on a different port of `127.0.0.1`.
   Use I2+ (`--unshare-net`) for real isolation. (Planned follow-up: bind the
   UI session to a per-login secret in `sessionStorage` or a dedicated
-  `tawl.localhost` origin.)
-- **`tawl web --open` argv exposure**: passing `--open` supplies the 60-second
+  `yoke.localhost` origin.)
+- **`yoke web --open` argv exposure**: passing `--open` supplies the 60-second
   single-use login URL on the browser launcher's command line, which is visible
   to same-user I1 processes for up to 60 seconds.
 
-Note: `tawl acp` opens `session.db` directly as a human-only local developer
+Note: `yoke acp` opens `session.db` directly as a human-only local developer
 tool and is not exposed to remote or agent callers.
 
-Run `tawl doctor` to inspect the active local isolation level and see warnings
+Run `yoke doctor` to inspect the active local isolation level and see warnings
 whenever the daemon falls back to I1 or has non-retired agents running at
 I0/I1.

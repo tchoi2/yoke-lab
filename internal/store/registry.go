@@ -8,7 +8,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
-	"github.com/tchoi2/tawl/internal/authz"
+	"github.com/tchoi2/yoke/internal/authz"
 )
 
 const registrySchemaSQL = `
@@ -20,7 +20,7 @@ CREATE TABLE IF NOT EXISTS agents (
     charter           TEXT NOT NULL DEFAULT '',
     founding_task_id  TEXT NOT NULL DEFAULT '',
     active_session_id TEXT NOT NULL DEFAULT '',
-    harness           TEXT NOT NULL DEFAULT 'tawl',
+    harness           TEXT NOT NULL DEFAULT 'yoke',
     origin            TEXT NOT NULL DEFAULT 'managed',
     state             TEXT NOT NULL DEFAULT 'idle',
     blocked           INTEGER NOT NULL DEFAULT 0,
@@ -248,7 +248,7 @@ func migrateRegistrySchema(db *sql.DB) error {
 		if _, err := tx.Exec(`
 			INSERT OR IGNORE INTO agents (
 				id, name, kind, charter, active_session_id, harness, state, total_cost_usd, created_at, updated_at, retired_at
-			) VALUES (?, ?, ?, ?, ?, 'tawl', ?, ?, ?, ?, ?)`,
+			) VALUES (?, ?, ?, ?, ?, 'yoke', ?, ?, ?, ?, ?)`,
 			r.id, r.title, r.kind, r.title, r.id, string(state), r.totalCost, r.createdAt, r.updatedAt, retiredAt,
 		); err != nil {
 			return fmt.Errorf("backfill agent %s: %w", r.id, err)
@@ -534,7 +534,7 @@ func (d *DaemonStore) SyncSessionCreated(row SessionIndexRow, foundingTask *Task
 	if _, err := tx.Exec(`
 		INSERT INTO agents (
 			id, name, kind, charter, founding_task_id, active_session_id, harness, owner_principal, visibility, state, total_cost_usd, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, 'tawl', ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, 'yoke', ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			name = excluded.name,
 			charter = CASE WHEN excluded.charter <> '' THEN excluded.charter ELSE agents.charter END,

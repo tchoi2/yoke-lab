@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 func TestParentReportOutboxScrubsSecretsBeforeParentDelivery(t *testing.T) {
@@ -21,13 +21,13 @@ func TestParentReportOutboxScrubsSecretsBeforeParentDelivery(t *testing.T) {
 	now := time.Now().UTC()
 	wd := t.TempDir()
 	if err := ds.UpsertManagedAgent(store.Agent{
-		ID: "parent-1", Name: "Parent", Kind: "lead", Harness: "tawl-native",
+		ID: "parent-1", Name: "Parent", Kind: "lead", Harness: "yoke-native",
 		Origin: store.AgentOriginManaged, State: store.AgentStateIdleWarm,
 	}, "", wd, now); err != nil {
 		t.Fatalf("UpsertManagedAgent(parent-1): %v", err)
 	}
 	if err := ds.UpsertManagedAgent(store.Agent{
-		ID: "child-1", Name: "Child", Kind: "worker", Harness: "tawl-native",
+		ID: "child-1", Name: "Child", Kind: "worker", Harness: "yoke-native",
 		Origin: store.AgentOriginManaged, State: store.AgentStateActive,
 	}, "parent-1", wd, now); err != nil {
 		t.Fatalf("UpsertManagedAgent(child-1): %v", err)

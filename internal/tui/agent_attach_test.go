@@ -13,10 +13,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/api"
-	"github.com/tchoi2/tawl/internal/orchestrator"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/workspace"
+	"github.com/tchoi2/yoke/internal/api"
+	"github.com/tchoi2/yoke/internal/orchestrator"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/workspace"
 )
 
 func TestAgentAttachApp_VimModalKeybindingsAndUserLocks(t *testing.T) {
@@ -66,7 +66,7 @@ func TestAgentAttachApp_VimModalKeybindingsAndUserLocks(t *testing.T) {
 			})
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/agents/agt_1":
 			_ = json.NewEncoder(w).Encode(store.AgentDetail{
-				Agent: store.Agent{ID: "agt_1", Name: "worker-1", State: store.AgentStateActive, Harness: "tawl-native"},
+				Agent: store.Agent{ID: "agt_1", Name: "worker-1", State: store.AgentStateActive, Harness: "yoke-native"},
 				Environment: &store.Environment{
 					Kind:           store.EnvKindRemoteSandbox,
 					DriverName:     "remote-drv",
@@ -87,7 +87,7 @@ func TestAgentAttachApp_VimModalKeybindingsAndUserLocks(t *testing.T) {
 			ID:      "agt_1",
 			Name:    "worker-1",
 			State:   store.AgentStateActive,
-			Harness: "tawl-native",
+			Harness: "yoke-native",
 		},
 		Environment: &store.Environment{
 			Kind:           store.EnvKindRemoteSandbox,
@@ -280,7 +280,7 @@ func TestRunManagedAgentAttach_InlineCommandsSanitizationAndKeepAlive(t *testing
 					ID:           "agt_inline_1",
 					Name:         "my-agent",
 					State:        store.AgentStateIdleWarm,
-					Harness:      "tawl-native",
+					Harness:      "yoke-native",
 					TotalCostUSD: 0.0123,
 				},
 				Environment: &store.Environment{
@@ -297,7 +297,7 @@ func TestRunManagedAgentAttach_InlineCommandsSanitizationAndKeepAlive(t *testing
 					ID:           "agt_inline_1",
 					Name:         "my-agent",
 					State:        store.AgentStateIdleWarm,
-					Harness:      "tawl-native",
+					Harness:      "yoke-native",
 					TotalCostUSD: 0.0123,
 				},
 				Environment: &store.Environment{
@@ -418,7 +418,7 @@ func TestRunManagedAgentAttach_InlineCommandsSanitizationAndKeepAlive(t *testing
 		"KeepAlive ON (lease kal_test_1",
 		"$ ls -la",
 		`inline_exec_ok \x1b[32mgreen\x1b[0m \x1b]52;c;YQ==\x07 \u202erlo`,
-		"Detached from my-agent (agt_inline_1); agent continues running in tawl serve",
+		"Detached from my-agent (agt_inline_1); agent continues running in yoke serve",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("inline attach output missing %q:\n%s", want, out)
@@ -442,7 +442,7 @@ func TestRunManagedAgentAttach_InlineGapResyncPrintsMarkerAndTail(t *testing.T) 
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/agents/agt_gap_1":
 			_ = json.NewEncoder(w).Encode(store.AgentDetail{
-				Agent: store.Agent{ID: "agt_gap_1", Name: "gap-agent", State: store.AgentStateIdleWarm, Harness: "tawl-native"},
+				Agent: store.Agent{ID: "agt_gap_1", Name: "gap-agent", State: store.AgentStateIdleWarm, Harness: "yoke-native"},
 			})
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/agents/agt_gap_1/logs":
 			mu.Lock()
@@ -575,7 +575,7 @@ func TestAgentAttachApp_CtrlCCancelsRunningExecWithoutInterruptingTurn(t *testin
 
 	cli := api.NewRemoteClient(ts.URL, "")
 	det := store.AgentDetail{
-		Agent: store.Agent{ID: "agt_1", Name: "worker-1", State: store.AgentStateActive, Harness: "tawl-native"},
+		Agent: store.Agent{ID: "agt_1", Name: "worker-1", State: store.AgentStateActive, Harness: "yoke-native"},
 	}
 	app := NewAgentAttachApp(cli, det, nil)
 	var wg sync.WaitGroup
@@ -701,7 +701,7 @@ func TestAgentAttachApp_ForwardsExpectedTurnOnInterruptAndCtrlC(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]string{"status": "interrupted"})
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/agents/agt_turn":
 			_ = json.NewEncoder(w).Encode(store.AgentDetail{
-				Agent:          store.Agent{ID: "agt_turn", Name: "turn-worker", State: store.AgentStateActive, Harness: "tawl-native"},
+				Agent:          store.Agent{ID: "agt_turn", Name: "turn-worker", State: store.AgentStateActive, Harness: "yoke-native"},
 				CurrentTurnSeq: detailTurnSeq,
 			})
 		default:
@@ -712,7 +712,7 @@ func TestAgentAttachApp_ForwardsExpectedTurnOnInterruptAndCtrlC(t *testing.T) {
 
 	cli := api.NewRemoteClient(ts.URL, "")
 	det := store.AgentDetail{
-		Agent:          store.Agent{ID: "agt_turn", Name: "turn-worker", State: store.AgentStateActive, Harness: "tawl-native"},
+		Agent:          store.Agent{ID: "agt_turn", Name: "turn-worker", State: store.AgentStateActive, Harness: "yoke-native"},
 		CurrentTurnSeq: 2,
 	}
 	app := NewAgentAttachApp(cli, det, nil)
@@ -782,7 +782,7 @@ func TestAgentAttachApp_CtrlC409ResyncsTurnSeq(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]string{"status": "interrupted"})
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/agents/agt_409":
 			_ = json.NewEncoder(w).Encode(store.AgentDetail{
-				Agent:          store.Agent{ID: "agt_409", Name: "conflict-worker", State: store.AgentStateActive, Harness: "tawl-native"},
+				Agent:          store.Agent{ID: "agt_409", Name: "conflict-worker", State: store.AgentStateActive, Harness: "yoke-native"},
 				CurrentTurnSeq: 2,
 			})
 		default:
@@ -793,7 +793,7 @@ func TestAgentAttachApp_CtrlC409ResyncsTurnSeq(t *testing.T) {
 
 	cli := api.NewRemoteClient(ts.URL, "")
 	app := NewAgentAttachApp(cli, store.AgentDetail{
-		Agent:          store.Agent{ID: "agt_409", Name: "conflict-worker", State: store.AgentStateActive, Harness: "tawl-native"},
+		Agent:          store.Agent{ID: "agt_409", Name: "conflict-worker", State: store.AgentStateActive, Harness: "yoke-native"},
 		CurrentTurnSeq: 1,
 	}, nil)
 	app.onAsync = func(fn func()) { fn() }
@@ -866,7 +866,7 @@ func TestAgentAttach_RenderExactRowCountWithMultilineErrorAndStatus(t *testing.T
 			ID:      "agt_flicker_test",
 			Name:    "demo\nname",
 			State:   store.AgentStateIdleWarm,
-			Harness: "tawl-native",
+			Harness: "yoke-native",
 		},
 		Environment: &store.Environment{
 			ID:             "env_1",

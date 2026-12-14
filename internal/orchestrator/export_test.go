@@ -1,6 +1,6 @@
 package orchestrator
 
-import "github.com/tchoi2/tawl/internal/adapter"
+import "github.com/tchoi2/yoke/internal/adapter"
 
 // SetTestMutantPreSanitizeRealKey injects key into remote Mode B BaseEnv BEFORE
 // sanitizer checks (compiled strictly under `go test`, never in production binaries).

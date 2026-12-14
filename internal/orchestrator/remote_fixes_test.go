@@ -15,19 +15,19 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/adapter/claudecode"
-	"github.com/tchoi2/tawl/internal/adapter/native"
-	"github.com/tchoi2/tawl/internal/adapter/opencode"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/executor"
-	"github.com/tchoi2/tawl/internal/orchestrator"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/sandbox/remote"
-	"github.com/tchoi2/tawl/internal/spec"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/workspace"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/adapter/claudecode"
+	"github.com/tchoi2/yoke/internal/adapter/native"
+	"github.com/tchoi2/yoke/internal/adapter/opencode"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/executor"
+	"github.com/tchoi2/yoke/internal/orchestrator"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/sandbox/remote"
+	"github.com/tchoi2/yoke/internal/spec"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/workspace"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
 )
 
 type stubRemoteExecutor struct{}
@@ -64,7 +64,7 @@ func TestRemoteBlocker1_NonExecutorHarnessRejectedAllLayers(t *testing.T) {
 	defer cancel()
 
 	// Layer 1: spec.Compile(RemotePlacement: true) rejects non-Executor harnesses.
-	ccOnlySpecTOML := `api_version = "fabric.tawl/v1"
+	ccOnlySpecTOML := `api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 
 [metadata]
@@ -78,7 +78,7 @@ min_isolation = "I3"
 [payload]
 permission_mode = "bypassPermissions"
 `
-	dualHarnessSpecTOML := `api_version = "fabric.tawl/v1"
+	dualHarnessSpecTOML := `api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 
 [metadata]
@@ -86,7 +86,7 @@ name = "remote-dual"
 description = "I3 spec listing both native and claude-code"
 
 [execution]
-harnesses = ["tawl-native", "claude-code", "opencode"]
+harnesses = ["yoke-native", "claude-code", "opencode"]
 min_isolation = "I3"
 
 [payload]
@@ -225,17 +225,17 @@ permission_mode = "bypassPermissions"
 		t.Fatalf("Layer 2 (explicit Harness=opencode): want ErrUnsupportedRemoteHarness, got %v", err)
 	}
 
-	// Spawn a valid remote tawl-native agent, then verify Layer 3 (rollover to opencode fails closed
+	// Spawn a valid remote yoke-native agent, then verify Layer 3 (rollover to opencode fails closed
 	// with ErrUnsupportedRemoteHarness, and rollover to claude-code without egress profile fails closed).
 	spawned, err := orch.SpawnManagedAgent(ctx, orchestrator.SpawnRequest{
 		ID:         "agt_remote_native_b1",
 		SpecRef:    "remote-dual",
-		Harness:    "tawl-native",
+		Harness:    "yoke-native",
 		DriverName: "cloud",
 		WorkDir:    hostRepo,
 	})
 	if err != nil {
-		t.Fatalf("SpawnManagedAgent(tawl-native): %v", err)
+		t.Fatalf("SpawnManagedAgent(yoke-native): %v", err)
 	}
 	if _, err := orch.RequestRollover(ctx, orchestrator.RolloverRequest{
 		AgentID:       spawned.Detail.Agent.ID,
@@ -921,7 +921,7 @@ func TestRemoteFix4b_TerminateBestEffortSnapshotsBeforeReap(t *testing.T) {
 	for _, ev := range sink.Events() {
 		if ev.Type == "remote.terminate_snapshot" && ev.AgentID == agentFailID {
 			if ev.Payload["ok"] == false && ev.Payload["work_lost"] == true &&
-				ev.Harness == "tawl-native" && strings.TrimSpace(ev.SessionID) != "" &&
+				ev.Harness == "yoke-native" && strings.TrimSpace(ev.SessionID) != "" &&
 				strings.Contains(fmt.Sprint(ev.Payload["error"]), "turn1 snap blocked") {
 				foundFailEv = true
 			}
@@ -1288,7 +1288,7 @@ func TestRemoteFix6_FencedStartupReconcileReapPendingAndNoStandbyWrites(t *testi
 		{agentBrokenID, "cloud-broken", "sb_orphan_99", "remote://broken/sb_orphan_99"},
 	} {
 		det, err := ds.SpawnManagedAgent(seedFence, store.SpawnManagedAgentReq{
-			Agent:           store.Agent{ID: tc.id, Name: tc.id, Harness: "tawl-native", State: store.AgentStateIdleWarm},
+			Agent:           store.Agent{ID: tc.id, Name: tc.id, Harness: "yoke-native", State: store.AgentStateIdleWarm},
 			WorkDir:         hostRepo,
 			EnvironmentKind: store.EnvKindRemoteSandbox,
 			DriverName:      tc.drv,
@@ -1539,7 +1539,7 @@ func TestRemoteFix7_RetireDeletesSnapshotsOnlyAfterCommit(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = prov.Close() })
 
-	parentSpecTOML := `api_version = "fabric.tawl/v1"
+	parentSpecTOML := `api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 
 [metadata]
@@ -1547,7 +1547,7 @@ name = "remote-parent"
 description = "Parent spec that may spawn"
 
 [execution]
-harnesses = ["tawl-native"]
+harnesses = ["yoke-native"]
 min_isolation = "I3"
 may_spawn = true
 
@@ -1669,14 +1669,14 @@ func TestRemoteFix8_DeniedPathsBlankRejectionAndWakeRecheck(t *testing.T) {
 	// 8(a) + Nit 2 (spec compatibility): specs with blank/whitespace path entries MUST still load
 	// and compile without error, dropping blank entries with a warning in CompiledPolicy.Warnings
 	// while preserving non-blank denied_paths!
-	blankSpecTOML := `api_version = "fabric.tawl/v1"
+	blankSpecTOML := `api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 
 [metadata]
 name = "blank-denied"
 
 [execution]
-harnesses = ["tawl-native"]
+harnesses = ["yoke-native"]
 min_isolation = "I3"
 
 [execution.workspace_policy]
@@ -1688,7 +1688,7 @@ denied_paths = [" ", ".env"]
 	}
 	compBlank, err := spec.Compile(
 		spec.IndexedSpec{Name: "blank-denied", Ref: "spec:blank-denied", Spec: parsedBlank},
-		spec.TawlNativeDescriptor(),
+		spec.YokeNativeDescriptor(),
 		spec.BoundedOverrides{},
 		spec.CompileOptions{RemotePlacement: true, RuntimeIsolation: "I3"},
 	)
@@ -1869,7 +1869,7 @@ denied_paths = [" ", ".env"]
 }
 
 // TestRemoteFix10_CorruptedSnapshotRefRefusesIdleDestroy pins Should-fix 10:
-// deleting/corrupting the pinned snapshot ref refs/tawl/snapshots/<id> in Zone 1's
+// deleting/corrupting the pinned snapshot ref refs/yoke/snapshots/<id> in Zone 1's
 // private git store causes VerifySnapshot to fail, and idle sleep MUST REFUSE to
 // destroy the live sandbox (marking degraded instead) when a fresh snapshot cannot be verified.
 func TestRemoteFix10_CorruptedSnapshotRefRefusesIdleDestroy(t *testing.T) {
@@ -1979,8 +1979,8 @@ func TestRemoteFix10_CorruptedSnapshotRefRefusesIdleDestroy(t *testing.T) {
 	env, _ := ds.GetAgentEnvironment(agentID)
 	sbID := orch.LiveRemoteSandboxID(agentID)
 
-	// Delete the pinned snapshot ref refs/tawl/snapshots/<snapID> from Zone 1's private git store!
-	matches, err := filepath.Glob(filepath.Join(privDir, env.WorkspaceID+"-*", "refs", "tawl", "snapshots", env.LastSnapshotID))
+	// Delete the pinned snapshot ref refs/yoke/snapshots/<snapID> from Zone 1's private git store!
+	matches, err := filepath.Glob(filepath.Join(privDir, env.WorkspaceID+"-*", "refs", "yoke", "snapshots", env.LastSnapshotID))
 	if err != nil || len(matches) != 1 {
 		t.Fatalf("expected 1 pinned snapshot ref file, got %v err=%v", matches, err)
 	}
@@ -2650,7 +2650,7 @@ func TestRemoteFix6_RemovedDriverMarksReapPendingAndPreservesRef(t *testing.T) {
 	hostRepo := initTestGitRepo(t)
 	const agentID = "agt_6_removed_drv"
 	det, err := ds.SpawnManagedAgent(seedFence, store.SpawnManagedAgentReq{
-		Agent:           store.Agent{ID: agentID, Name: agentID, Harness: "tawl-native", State: store.AgentStateIdleWarm},
+		Agent:           store.Agent{ID: agentID, Name: agentID, Harness: "yoke-native", State: store.AgentStateIdleWarm},
 		WorkDir:         hostRepo,
 		EnvironmentKind: store.EnvKindRemoteSandbox,
 		DriverName:      "removed-cloud",
@@ -2820,7 +2820,7 @@ func TestRemoteFix10_MissingBlobObjectRefusesIdleDestroy(t *testing.T) {
 		t.Fatalf("expected 1 private git dir, got %v err=%v", privMatches, err)
 	}
 	gitDir := privMatches[0]
-	lsCmd := exec.Command("git", "ls-tree", "-r", "refs/tawl/snapshots/"+env.LastSnapshotID, "--", "src/precious_blob.txt")
+	lsCmd := exec.Command("git", "ls-tree", "-r", "refs/yoke/snapshots/"+env.LastSnapshotID, "--", "src/precious_blob.txt")
 	lsCmd.Env = append(os.Environ(), "GIT_DIR="+gitDir)
 	lsOut, err := lsCmd.CombinedOutput()
 	if err != nil {
@@ -2889,7 +2889,7 @@ func TestRemoteBugD_ReapPendingBackoffAndCreateVsReaperRace(t *testing.T) {
 	hostRepo := initTestGitRepo(t)
 	const pendingID = "agt_bugD_backoff"
 	det, err := ds.SpawnManagedAgent(seedFence, store.SpawnManagedAgentReq{
-		Agent:           store.Agent{ID: pendingID, Name: pendingID, Harness: "tawl-native", State: store.AgentStateSleeping},
+		Agent:           store.Agent{ID: pendingID, Name: pendingID, Harness: "yoke-native", State: store.AgentStateSleeping},
 		WorkDir:         hostRepo,
 		EnvironmentKind: store.EnvKindRemoteSandbox,
 		DriverName:      "flaky-drv",

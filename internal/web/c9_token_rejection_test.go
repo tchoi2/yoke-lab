@@ -8,16 +8,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/api"
-	"github.com/tchoi2/tawl/internal/c9ingest"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/sessionmanager"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/api"
+	"github.com/tchoi2/yoke/internal/c9ingest"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/sessionmanager"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 func TestC9IngestTokenRejectedWith403OnWebServer(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("TAWL_HOME", tmp)
+	t.Setenv("YOKE_HOME", tmp)
 
 	const adminSecret = "admin-control-plane-token"
 	cfg := config.Default()
@@ -57,7 +57,7 @@ func TestC9IngestTokenRejectedWith403OnWebServer(t *testing.T) {
 		ID:      "agt-other",
 		Name:    "other",
 		Kind:    "worker",
-		Harness: "tawl-native",
+		Harness: "yoke-native",
 		State:   store.AgentStateActive,
 	}, "", tmp, now); err != nil {
 		t.Fatal(err)
@@ -97,7 +97,7 @@ func TestC9IngestTokenRejectedWith403OnWebServer(t *testing.T) {
 		{http.MethodGet, "/v1/approvals", ""},
 		{http.MethodGet, "/v1/sessions/ses-other", ""},
 		{http.MethodPatch, "/v1/sessions/ses-other/config", `{"model":"gpt-x"}`},
-		{http.MethodPost, "/v1/specs/compile", `{"spec_ref":"worker","harness":"tawl-native"}`},
+		{http.MethodPost, "/v1/specs/compile", `{"spec_ref":"worker","harness":"yoke-native"}`},
 		{http.MethodPost, "/v1/agents/agt-other/retire", `{}`},
 		{http.MethodPost, "/v1/agents/agt-other/wake", `{}`},
 		{http.MethodGet, "/", ""},

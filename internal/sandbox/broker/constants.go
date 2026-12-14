@@ -12,18 +12,18 @@ const (
 	// DefaultVirtualHost is the non-loopback virtual hostname mapped to jail-local
 	// 127.0.0.1 inside /etc/hosts. Using a non-loopback hostname prevents Go's
 	// http.ProxyFromEnvironment (and other runtimes) from bypassing HTTP_PROXY.
-	DefaultVirtualHost = "broker.tawl.internal"
+	DefaultVirtualHost = "broker.yoke.internal"
 
 	// DefaultBridgePort is the in-jail loopback port bound by the egress relay.
 	DefaultBridgePort = 18080
 
 	// InJailBrokerSocket is the bind-mount destination of the host egress broker UDS
 	// inside the jailed mount namespace.
-	InJailBrokerSocket = "/run/tawl/broker.sock"
+	InJailBrokerSocket = "/run/yoke/broker.sock"
 
 	// InJailInboundDir is the bind-mount destination of the host inbound socket
 	// directory inside the jailed mount namespace.
-	InJailInboundDir = "/run/tawl/inbound"
+	InJailInboundDir = "/run/yoke/inbound"
 
 	// DefaultInboundSocketName is the default Unix socket filename created inside
 	// InJailInboundDir for the symmetric inbound UDS->TCP bridge.

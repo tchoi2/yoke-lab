@@ -1,6 +1,6 @@
 package tools
 
-import "github.com/tchoi2/tawl/internal/boundedout"
+import "github.com/tchoi2/yoke/internal/boundedout"
 
 const (
 	MaxOutputBytes = boundedout.MaxOutputBytes
@@ -16,8 +16,8 @@ func IsValidSpillID(spillID string) bool {
 	return boundedout.IsValidSpillID(spillID)
 }
 
-// BoundOutput enforces TAWL's 32KB / 2048-line hard cap (retaining 25% head + 75% tail on overflow).
-// When truncated and spillID != "", the full raw text is written to /tmp/tawl-bash-<spillID>.log.
+// BoundOutput enforces YOKE's 32KB / 2048-line hard cap (retaining 25% head + 75% tail on overflow).
+// When truncated and spillID != "", the full raw text is written to /tmp/yoke-bash-<spillID>.log.
 func BoundOutput(raw string, spillID string) BoundedResult {
 	return boundedout.BoundOutput(raw, spillID)
 }

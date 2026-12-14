@@ -1,5 +1,5 @@
 // Package fakedriver provides a self-contained, vendor-neutral fake sandbox
-// driver implementing tawl.sandbox.driver/v1 over stdio JSON-RPC 2.0.
+// driver implementing yoke.sandbox.driver/v1 over stdio JSON-RPC 2.0.
 //
 // Each sandbox is backed by an isolated temporary workspace directory with real
 // os/exec command execution, real file/bundle upload and download, pipe-backed
@@ -30,7 +30,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
 )
 
 const (
@@ -65,7 +65,7 @@ type Config struct {
 	EnableEgressCredentialInjection bool                // Advertise egress_credential_injection=true and accept delegate_egress_credentials=true.
 	EgressProfiles                  map[string][]string // Optional named egress profile -> policy refs map.
 	GatewayCAPath                   string              // Optional gateway CA bundle path reported in EffectiveEgress.GatewayCAPath.
-	RunID                           string              // Optional driver run ID attached as tawl-driver-run label and reported in handshake.
+	RunID                           string              // Optional driver run ID attached as yoke-driver-run label and reported in handshake.
 	RunIDOrigin                     string              // Optional override for DriverRunIDOrigin ("generated" or "configured"); defaults from whether RunID was empty.
 	Now                             func() time.Time
 
@@ -219,7 +219,7 @@ func New(cfg Config) (*Driver, error) {
 	root := strings.TrimSpace(cfg.RootDir)
 	owned := false
 	if root == "" {
-		tmp, err := os.MkdirTemp("", "tawl-fakedriver-*")
+		tmp, err := os.MkdirTemp("", "yoke-fakedriver-*")
 		if err != nil {
 			return nil, fmt.Errorf("create fakedriver root: %w", err)
 		}
@@ -275,7 +275,7 @@ func (d *Driver) NewServer(opts ...sandboxdriver.ServerOption) *sandboxdriver.Se
 // RunCLI parses fake-driver CLI flags and serves NDJSON JSON-RPC 2.0 on in/out.
 func RunCLI(args []string, in io.Reader, out io.Writer, errOut io.Writer) error {
 	cfg := DefaultConfig()
-	fs := flag.NewFlagSet("tawl-fake-sandbox-driver", flag.ContinueOnError)
+	fs := flag.NewFlagSet("yoke-fake-sandbox-driver", flag.ContinueOnError)
 	if errOut != nil {
 		fs.SetOutput(errOut)
 	}
@@ -298,7 +298,7 @@ func RunCLI(args []string, in io.Reader, out io.Writer, errOut io.Writer) error 
 	disableManifest := fs.Bool("disable-manifest", false, "Disable manifest capability (rejects fs.manifest with -32002)")
 	disableSandboxList := fs.Bool("disable-sandbox-list", false, "Disable sandbox_list capability (rejects sandbox.list with -32002)")
 	disableProcSpawn := fs.Bool("disable-proc-spawn", false, "Disable proc_spawn capability (rejects proc.* with -32002)")
-	runID := fs.String("run-id", "", "Optional driver run ID reported in handshake and attached as tawl-driver-run label")
+	runID := fs.String("run-id", "", "Optional driver run ID reported in handshake and attached as yoke-driver-run label")
 	enableEgressCreds := fs.Bool("enable-egress-credential-injection", false, "Advertise egress_credential_injection=true and accept delegate_egress_credentials=true")
 	egressProfilesRaw := fs.String("egress-profiles", "", "Optional named egress profile map (profile=ref[,ref...];...)")
 	gatewayCAPath := fs.String("gateway-ca-path", "", "Optional gateway CA certificate bundle path reported in EffectiveEgress.GatewayCAPath")
@@ -525,11 +525,11 @@ func (d *Driver) CreateSandbox(_ context.Context, req sandboxdriver.CreateSandbo
 	cleanEnv, _ := sandboxdriver.SanitizeSandboxEnv(req.Env)
 	createdAt := d.cfg.Now().UTC()
 	sbLabels := map[string]string{
-		"tawl-driver":     "true",
-		"tawl-driver-run": d.cfg.RunID,
-		"tawl-sandbox-id": sbID,
+		"yoke-driver":     "true",
+		"yoke-driver-run": d.cfg.RunID,
+		"yoke-sandbox-id": sbID,
 	}
-	for _, metaKey := range []string{"tawl-agent-id", "tawl-workspace-id", "tawl-env-id"} {
+	for _, metaKey := range []string{"yoke-agent-id", "yoke-workspace-id", "yoke-env-id"} {
 		if v := strings.TrimSpace(req.Labels[metaKey]); v != "" {
 			sbLabels[metaKey] = v
 		}
@@ -825,7 +825,7 @@ func (d *Driver) DestroySandbox(_ context.Context, req sandboxdriver.DestroySand
 	return sandboxdriver.DestroySandboxResp{SandboxID: sb.id, Destroyed: true}, nil
 }
 
-// RunID returns the driver's configured tawl-driver-run identifier.
+// RunID returns the driver's configured yoke-driver-run identifier.
 func (d *Driver) RunID() string {
 	return d.cfg.RunID
 }
@@ -2616,7 +2616,7 @@ func withinDir(candidate, dir string) bool {
 
 func atomicWriteFile(target string, data []byte, perm fs.FileMode) error {
 	dir := filepath.Dir(target)
-	tmp, err := os.CreateTemp(dir, ".tawl-tmp-*")
+	tmp, err := os.CreateTemp(dir, ".yoke-tmp-*")
 	if err != nil {
 		return err
 	}

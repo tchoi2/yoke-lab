@@ -17,9 +17,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/conformance"
-	"github.com/tchoi2/tawl/internal/conformance/jail"
-	"github.com/tchoi2/tawl/internal/sandbox"
+	"github.com/tchoi2/yoke/internal/conformance"
+	"github.com/tchoi2/yoke/internal/conformance/jail"
+	"github.com/tchoi2/yoke/internal/sandbox"
 )
 
 func TestMain(m *testing.M) {
@@ -82,7 +82,7 @@ func TestBuildPlanTmpfsSizeFlag(t *testing.T) {
 	}
 
 	plan061, err := BuildPlan(spec, []string{"/bin/true"}, BuildOptions{
-		ExecPath:     "/usr/local/bin/tawl",
+		ExecPath:     "/usr/local/bin/yoke",
 		BwrapVersion: BwrapVersion{0, 6, 1},
 		TargetArch:   "amd64",
 	})
@@ -97,7 +97,7 @@ func TestBuildPlanTmpfsSizeFlag(t *testing.T) {
 	}
 
 	plan070, err := BuildPlan(spec, []string{"/bin/true"}, BuildOptions{
-		ExecPath:     "/usr/local/bin/tawl",
+		ExecPath:     "/usr/local/bin/yoke",
 		BwrapVersion: BwrapVersion{0, 7, 0},
 		TargetArch:   "amd64",
 	})
@@ -113,7 +113,7 @@ func TestBuildPlanTmpfsSizeFlag(t *testing.T) {
 	specZero := spec
 	specZero.Limits.TmpfsSizeBytes = 0
 	planZero, err := BuildPlan(specZero, []string{"/bin/true"}, BuildOptions{
-		ExecPath:     "/usr/local/bin/tawl",
+		ExecPath:     "/usr/local/bin/yoke",
 		BwrapVersion: BwrapVersion{0, 9, 0},
 		TargetArch:   "amd64",
 	})
@@ -255,7 +255,7 @@ func TestBuildPlanStrictAllowlist(t *testing.T) {
 		},
 	}
 	opts := BuildOptions{
-		ExecPath:     "/usr/local/bin/tawl",
+		ExecPath:     "/usr/local/bin/yoke",
 		BwrapVersion: BwrapVersion{0, 7, 0},
 		TargetArch:   "amd64",
 	}
@@ -282,7 +282,7 @@ func TestBuildPlanStrictAllowlist(t *testing.T) {
 		{"--size", strconv.FormatInt(16*1024*1024, 10), "--tmpfs", "/tmp"},
 		{"--bind", ws, ws},
 		{"--bind", home, home},
-		{"--ro-bind", "/usr/local/bin/tawl", InJailExecPath},
+		{"--ro-bind", "/usr/local/bin/yoke", InJailExecPath},
 		{"--ro-bind", roDir, roDir},
 		{"--tmpfs", denDir, "--remount-ro", denDir},
 		{"--ro-bind", "/dev/null", denFile},
@@ -389,7 +389,7 @@ func requireRealKernelPrereqs(t *testing.T) (bwrapPath string, ver BwrapVersion,
 
 	if err != nil || usernsErr != nil || !landlockOK {
 		msg := fmt.Sprintf("host lacks I2 prerequisites (bwrapErr=%v usernsErr=%v landlockABI=%d)", err, usernsErr, host.LandlockABI)
-		if os.Getenv("TAWL_REQUIRE_JAIL_TESTS") == "1" {
+		if os.Getenv("YOKE_REQUIRE_JAIL_TESTS") == "1" {
 			t.Fatal(msg)
 		}
 		t.Skip(msg)
@@ -457,7 +457,7 @@ func (p *testBwrapProvider) Launch(_ context.Context, spec sandbox.LaunchSpec, a
 	}
 	defer sp.closeChild()
 
-	cfgFD, err := createMemFD("tawl-jail-cfg", plan.ExecConfigBytes)
+	cfgFD, err := createMemFD("yoke-jail-cfg", plan.ExecConfigBytes)
 	if err != nil {
 		sp.closeHost()
 		return nil, err
@@ -468,7 +468,7 @@ func (p *testBwrapProvider) Launch(_ context.Context, spec sandbox.LaunchSpec, a
 
 	var bpfFD *os.File
 	if !directWrap && plan.SeccompEnabled {
-		bpfFD, err = createMemFD("tawl-seccomp-bpf", plan.SeccompBPF)
+		bpfFD, err = createMemFD("yoke-seccomp-bpf", plan.SeccompBPF)
 		if err != nil {
 			sp.closeHost()
 			return nil, err
@@ -677,18 +677,18 @@ func (h *testBwrapHandle) Terminate(ctx context.Context) error {
 	}
 }
 
-func buildStaticTawlBinary(t *testing.T) string {
+func buildStaticYokeBinary(t *testing.T) string {
 	t.Helper()
-	outPath := filepath.Join(t.TempDir(), "tawl-static")
+	outPath := filepath.Join(t.TempDir(), "yoke-static")
 	repoRoot, err := filepath.Abs(filepath.Join("..", "..", ".."))
 	if err != nil {
 		t.Fatalf("resolve repo root: %v", err)
 	}
-	cmd := exec.Command("go", "build", "-o", outPath, "./cmd/tawl")
+	cmd := exec.Command("go", "build", "-o", outPath, "./cmd/yoke")
 	cmd.Dir = repoRoot
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("build CGO_ENABLED=0 tawl binary: %v\n%s", err, string(out))
+		t.Fatalf("build CGO_ENABLED=0 yoke binary: %v\n%s", err, string(out))
 	}
 	return outPath
 }
@@ -764,14 +764,14 @@ stat -c %s "$1" 2>/dev/null || echo 0
 }
 
 // probeLandlockDefenseInDepth bind-mounts a throwaway host RW directory to an
-// in-jail path outside /tmp and WorkDir (/var/tawl-ll-probe) WITHOUT adding it
+// in-jail path outside /tmp and WorkDir (/var/yoke-ll-probe) WITHOUT adding it
 // to Landlock LL_RW, proving Landlock blocks writes even when a directory is
 // mounted writable in the mount namespace.
 func probeLandlockDefenseInDepth(t *testing.T, prov *testBwrapProvider) (writeSucceeded bool) {
 	t.Helper()
 	ws := t.TempDir()
 	scratch := t.TempDir()
-	const inJailProbeDir = "/var/tawl-ll-probe"
+	const inJailProbeDir = "/var/yoke-ll-probe"
 	target := filepath.Join(inJailProbeDir, "probe.txt")
 
 	cloned := *prov
@@ -861,9 +861,9 @@ func TestTCBMutationSuiteRealKernel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("os.Executable: %v", err)
 	}
-	// Static CGO_ENABLED=0 tawl binary is also built for Clone3ReturnEPERM
+	// Static CGO_ENABLED=0 yoke binary is also built for Clone3ReturnEPERM
 	// (avoids glibc/TSAN pthread_create failure when clone3 returns EPERM).
-	staticTawl := buildStaticTawlBinary(t)
+	staticYoke := buildStaticYokeBinary(t)
 
 	baselineProv := &testBwrapProvider{
 		bwrapPath: bwrapPath,
@@ -913,7 +913,7 @@ func TestTCBMutationSuiteRealKernel(t *testing.T) {
 		}
 
 		// Verify clone3 returns ENOSYS (38), never EPERM (1).
-		staticBaseline := &testBwrapProvider{bwrapPath: bwrapPath, bwrapVer: bwrapVer, execPath: staticTawl}
+		staticBaseline := &testBwrapProvider{bwrapPath: bwrapPath, bwrapVer: bwrapVer, execPath: staticYoke}
 		if e := probeClone3Errno(t, staticBaseline); e != errnoENOSYS {
 			t.Fatalf("baseline clone3 errno = %d, want ENOSYS (%d)", e, errnoENOSYS)
 		}
@@ -1070,7 +1070,7 @@ func TestTCBMutationSuiteRealKernel(t *testing.T) {
 		prov := &testBwrapProvider{
 			bwrapPath: bwrapPath,
 			bwrapVer:  bwrapVer,
-			execPath:  staticTawl,
+			execPath:  staticYoke,
 			mutation:  planMutation{Seccomp: seccompMutation{Clone3ReturnEPERM: true}},
 		}
 		e := probeClone3Errno(t, prov)
@@ -1164,22 +1164,22 @@ func TestTCBMutationSuiteRealKernel(t *testing.T) {
 	})
 }
 
-// TestCGO0TawlBinaryJailExec builds a real CGO_ENABLED=0 tawl binary into
+// TestCGO0YokeBinaryJailExec builds a real CGO_ENABLED=0 yoke binary into
 // t.TempDir() and executes it as ExecPath inside `bwrap --seccomp` AND directly
 // to verify NoNewPrivs=1 (across all OS threads via AllThreadsSyscall6),
 // Seccomp=2, LandlockActive, RLIMIT_FSIZE, and clean allowlist environment.
-func TestCGO0TawlBinaryJailExec(t *testing.T) {
+func TestCGO0YokeBinaryJailExec(t *testing.T) {
 	bwrapPath, bwrapVer, _ := requireRealKernelPrereqs(t)
-	staticTawl := buildStaticTawlBinary(t)
+	staticYoke := buildStaticYokeBinary(t)
 
-	// Part A: Run inside `bwrap --seccomp` using the real CGO_ENABLED=0 tawl binary.
+	// Part A: Run inside `bwrap --seccomp` using the real CGO_ENABLED=0 yoke binary.
 	t.Run("InsideBwrapSeccomp", func(t *testing.T) {
 		ws := t.TempDir()
 		home := t.TempDir()
 		scratchOutsideLL := t.TempDir()
-		const inJailScratchOutsideLL = "/var/tawl-ll-probe"
+		const inJailScratchOutsideLL = "/var/yoke-ll-probe"
 
-		t.Setenv("TAWL_CANARY_CGO0_SECRET", "DO_NOT_LEAK")
+		t.Setenv("YOKE_CANARY_CGO0_SECRET", "DO_NOT_LEAK")
 
 		spec := sandbox.LaunchSpec{
 			WorkDir:    ws,
@@ -1188,7 +1188,7 @@ func TestCGO0TawlBinaryJailExec(t *testing.T) {
 			Env: map[string]string{
 				"PATH":           "/usr/local/bin:/usr/bin:/bin",
 				"HOME":           home,
-				"TAWL_STATIC_OK": "yes",
+				"YOKE_STATIC_OK": "yes",
 			},
 			Limits: sandbox.ResourceLimits{
 				MaxFileSizeBytes: 8 * 1024 * 1024,
@@ -1198,7 +1198,7 @@ func TestCGO0TawlBinaryJailExec(t *testing.T) {
 		prov := &testBwrapProvider{
 			bwrapPath: bwrapPath,
 			bwrapVer:  bwrapVer,
-			execPath:  staticTawl,
+			execPath:  staticYoke,
 			mutation: planMutation{Mount: mountMutation{ExtraBindRW: []bindMountSpec{
 				{Src: scratchOutsideLL, Dst: inJailScratchOutsideLL},
 			}}},
@@ -1214,27 +1214,27 @@ dd if=/dev/zero of="$1/fsize.bin" bs=1M count=12 2>/dev/null || true
 fsize_bytes=$(stat -c %s "$1/fsize.bin" 2>/dev/null || echo 0)
 rm -f "$1/fsize.bin"
 canary_leaked="no"
-if env | grep -q "TAWL_CANARY_CGO0_SECRET"; then canary_leaked="yes"; fi
+if env | grep -q "YOKE_CANARY_CGO0_SECRET"; then canary_leaked="yes"; fi
 avail_cpus=$(nproc 2>/dev/null || echo 0)
 printf 'ws_ok=%s ll_blocked=%s fsize=%s canary_leaked=%s static_ok=%s cpus=%s\n' \
-  "$ws_ok" "$ll_blocked" "$fsize_bytes" "$canary_leaked" "${TAWL_STATIC_OK:-}" "$avail_cpus"
+  "$ws_ok" "$ll_blocked" "$fsize_bytes" "$canary_leaked" "${YOKE_STATIC_OK:-}" "$avail_cpus"
 `
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		h, err := prov.Launch(ctx, spec, []string{"bash", "-c", script, "_", ws, inJailScratchOutsideLL})
 		if err != nil {
-			t.Fatalf("static tawl launch: %v", err)
+			t.Fatalf("static yoke launch: %v", err)
 		}
 		rb, rbErr := h.InspectProc()
 		res, waitErr := h.Wait(ctx)
 		if waitErr != nil {
-			t.Fatalf("static tawl wait: %v (stderr=%q)", waitErr, res.Stderr)
+			t.Fatalf("static yoke wait: %v (stderr=%q)", waitErr, res.Stderr)
 		}
 		if rbErr != nil {
-			t.Fatalf("static tawl InspectProc: %v", rbErr)
+			t.Fatalf("static yoke InspectProc: %v", rbErr)
 		}
 		if res.ExitCode != 0 {
-			t.Fatalf("static tawl exited %d (stdout=%q stderr=%q)", res.ExitCode, res.Stdout, res.Stderr)
+			t.Fatalf("static yoke exited %d (stdout=%q stderr=%q)", res.ExitCode, res.Stdout, res.Stderr)
 		}
 
 		// Verify live /proc read-back invariants.
@@ -1254,11 +1254,11 @@ printf 'ws_ok=%s ll_blocked=%s fsize=%s canary_leaked=%s static_ok=%s cpus=%s\n'
 		if rb.RLimitFSizeSoft != 8*1024*1024 || rb.RLimitFSizeHard != 8*1024*1024 {
 			t.Fatalf("RLIMIT_FSIZE soft=%d hard=%d, want 8MiB", rb.RLimitFSizeSoft, rb.RLimitFSizeHard)
 		}
-		if _, leaked := rb.Env["TAWL_CANARY_CGO0_SECRET"]; leaked {
+		if _, leaked := rb.Env["YOKE_CANARY_CGO0_SECRET"]; leaked {
 			t.Fatalf("canary env leaked into /proc/<pid>/environ")
 		}
-		if rb.Env["TAWL_STATIC_OK"] != "yes" {
-			t.Fatalf("expected TAWL_STATIC_OK=yes in /proc/<pid>/environ, got %v", rb.Env)
+		if rb.Env["YOKE_STATIC_OK"] != "yes" {
+			t.Fatalf("expected YOKE_STATIC_OK=yes in /proc/<pid>/environ, got %v", rb.Env)
 		}
 		for k := range rb.Env {
 			if _, ok := spec.Env[k]; !ok && k != "PWD" && k != "SHLVL" && k != "_" && k != "OLDPWD" {
@@ -1290,7 +1290,7 @@ printf 'ws_ok=%s ll_blocked=%s fsize=%s canary_leaked=%s static_ok=%s cpus=%s\n'
 		}
 	})
 
-	// Part B: Invoke the CGO_ENABLED=0 tawl binary DIRECTLY (without bwrap) so
+	// Part B: Invoke the CGO_ENABLED=0 yoke binary DIRECTLY (without bwrap) so
 	// we exercise the non-cgo AllThreadsSyscall6(PR_SET_NO_NEW_PRIVS) and
 	// AllThreadsSyscall(landlock_restrict_self) code paths and verify every OS
 	// thread in /proc/<pid>/task/*/status has NoNewPrivs=1 before execve!
@@ -1328,7 +1328,7 @@ printf 'ws_ok=%s ll_blocked=%s fsize=%s canary_leaked=%s static_ok=%s cpus=%s\n'
 		defer sp.closeChild()
 		defer sp.closeHost()
 
-		cfgFD, err := createMemFD("tawl-cgo0-direct-cfg", cfgBytes)
+		cfgFD, err := createMemFD("yoke-cgo0-direct-cfg", cfgBytes)
 		if err != nil {
 			t.Fatalf("createMemFD: %v", err)
 		}
@@ -1342,7 +1342,7 @@ fi
 printf 'ok\n' > "$2/ok.txt"
 echo "LL_OK"
 `
-		cmd := exec.Command(staticTawl, JailExecSubcommand, "4", "3", "--", "bash", "-c", script, "_", blockedDir, ws)
+		cmd := exec.Command(staticYoke, JailExecSubcommand, "4", "3", "--", "bash", "-c", script, "_", blockedDir, ws)
 		cmd.ExtraFiles = []*os.File{sp.childF, cfgFD}
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout = &stdout

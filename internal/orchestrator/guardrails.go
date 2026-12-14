@@ -7,13 +7,13 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/agentproc"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/spec"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/workspace"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/agentproc"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/spec"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/workspace"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
 )
 
 // SpawnRequest configures a managed agent spawn with Zone 1 spec pinning and guardrails.
@@ -73,7 +73,7 @@ func (o *Orchestrator) SpawnManagedAgent(ctx context.Context, req SpawnRequest) 
 	if harness == "" && len(resolved.Spec.Execution.Harnesses) > 0 {
 		harness = resolved.Spec.Execution.Harnesses[0]
 	}
-	harness = firstNonEmpty(harness, "tawl-native")
+	harness = firstNonEmpty(harness, "yoke-native")
 
 	drvEntry, isRemote, err := o.resolveRemotePlacement(req, resolved)
 	if err != nil {
@@ -409,7 +409,7 @@ func (o *Orchestrator) checkUntrackedModelBudget(ctx context.Context, model, age
 	}
 	warn := fmt.Sprintf("model %q has unknown pricing running under configured budget (%s) with allow_untracked_cost=true", m, budgetReason)
 	if perTurn {
-		fmt.Fprintf(os.Stderr, "tawl: WARNING: agent %s: %s\n", agentID, warn)
+		fmt.Fprintf(os.Stderr, "yoke: WARNING: agent %s: %s\n", agentID, warn)
 		if o.cfg.Store != nil && strings.TrimSpace(agentID) != "" {
 			_, _ = o.cfg.Store.RecordAgentEvent(agentID, "untracked_cost.warning", warn, o.now())
 		}
@@ -454,7 +454,7 @@ func (o *Orchestrator) compileSpec(resolved spec.IndexedSpec, harness, iso, agen
 }
 
 func (o *Orchestrator) compileSpecWithOptions(resolved spec.IndexedSpec, harness, iso, agentID, sessionID string, strictSec, allowAdv, remotePlacement, remoteProcSpawn bool) (spec.CompiledPolicy, error) {
-	h := firstNonEmpty(strings.TrimSpace(harness), "tawl-native")
+	h := firstNonEmpty(strings.TrimSpace(harness), "yoke-native")
 	desc, ok := o.cfg.Descriptors.Get(h)
 	if !ok {
 		return spec.CompiledPolicy{}, fmt.Errorf("harness %q: %w", h, spec.ErrUnknownHarness)

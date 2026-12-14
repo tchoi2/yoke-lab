@@ -1,4 +1,4 @@
-module github.com/tchoi2/tawl
+module github.com/tchoi2/yoke
 
 go 1.27.4
 

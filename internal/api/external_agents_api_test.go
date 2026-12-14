@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tchoi2/tawl/internal/sessionmanager"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/sessionmanager"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 func TestExternalAgentEndpointsAndClient(t *testing.T) {
@@ -30,8 +30,8 @@ func TestExternalAgentEndpointsAndClient(t *testing.T) {
 
 	// 1. POST /v1/agents with managed: true or origin: "managed" MUST return 400 (not 501).
 	for _, body := range []string{
-		`{"managed":true,"harness":"tawl"}`,
-		`{"origin":"managed","harness":"tawl"}`,
+		`{"managed":true,"harness":"yoke"}`,
+		`{"origin":"managed","harness":"yoke"}`,
 	} {
 		resp, err := http.Post(ts.URL+"/v1/agents", "application/json", strings.NewReader(body))
 		if err != nil {

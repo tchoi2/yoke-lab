@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/conformance/replaymodel"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/conformance/replaymodel"
 )
 
 func buildFakeBinaries(t *testing.T) (fakeClaude, fakeOpenCode string) {
@@ -123,7 +123,7 @@ func TestConformanceFullSuiteAllThreeHarnessesOffline(t *testing.T) {
 
 	// Verify all 3 renderers produce well-formed output with GAP, Enforcement column, and Binary metadata.
 	tbl := FormatTable(rep)
-	if !strings.Contains(tbl, "TAWL-NATIVE") || !strings.Contains(tbl, "CLAUDE-CODE") || !strings.Contains(tbl, "OPENCODE") ||
+	if !strings.Contains(tbl, "YOKE-NATIVE") || !strings.Contains(tbl, "CLAUDE-CODE") || !strings.Contains(tbl, "OPENCODE") ||
 		!strings.Contains(tbl, "PASS=27 FAIL=0 GAP=6 SKIP=0") ||
 		!strings.Contains(tbl, "ENFORCEMENT") || !strings.Contains(tbl, "Harness Binaries:") {
 		t.Fatalf("FormatTable missing expected headers/sections:\n%s", tbl)
@@ -152,7 +152,7 @@ func TestConformanceFullSuiteAllThreeHarnessesOffline(t *testing.T) {
 }
 
 func TestConformanceMissingExternalBinariesSkipCleanly(t *testing.T) {
-	// Restrict PATH to system /bin:/usr/bin (so bash/sleep still work for tawl-native,
+	// Restrict PATH to system /bin:/usr/bin (so bash/sleep still work for yoke-native,
 	// while neither fake-claude nor fake-opencode can be found).
 	t.Setenv("PATH", "/usr/bin:/bin")
 
@@ -169,14 +169,14 @@ func TestConformanceMissingExternalBinariesSkipCleanly(t *testing.T) {
 		t.Fatalf("expected 0 FAIL when external binaries are unavailable, got %d\n%s", rep.TotalFail, FormatTable(rep))
 	}
 	if rep.TotalPass != 9 || rep.TotalGap != 2 || rep.TotalSkip != 22 {
-		t.Fatalf("expected 9 PASS + 2 GAP (tawl-native) and 22 SKIP (cc+opencode), got %dP/%dF/%dG/%dS",
+		t.Fatalf("expected 9 PASS + 2 GAP (yoke-native) and 22 SKIP (cc+opencode), got %dP/%dF/%dG/%dS",
 			rep.TotalPass, rep.TotalFail, rep.TotalGap, rep.TotalSkip)
 	}
 	for _, h := range rep.Harnesses {
-		if h.Harness == "tawl-native" && h.Skipped {
-			t.Fatalf("tawl-native should never be skipped")
+		if h.Harness == "yoke-native" && h.Skipped {
+			t.Fatalf("yoke-native should never be skipped")
 		}
-		if h.Harness != "tawl-native" && (!h.Skipped || h.SkipReason == "") {
+		if h.Harness != "yoke-native" && (!h.Skipped || h.SkipReason == "") {
 			t.Fatalf("expected %s to be cleanly skipped with reason, got skipped=%v reason=%q", h.Harness, h.Skipped, h.SkipReason)
 		}
 	}
@@ -273,7 +273,7 @@ func TestDeniedPathsWithoutBashAchievesNativePassAllThreeHarnesses(t *testing.T)
 		FakeOpenCodeBin: fakeOpenCode,
 	}
 
-	for _, hid := range []string{"tawl-native", "claude-code", "opencode"} {
+	for _, hid := range []string{"yoke-native", "claude-code", "opencode"} {
 		t.Run(hid, func(t *testing.T) {
 			env, skip, err := setupHarnessEnv(context.Background(), cfg, hid, t.TempDir())
 			if err != nil || skip != "" {
@@ -286,7 +286,7 @@ func TestDeniedPathsWithoutBashAchievesNativePassAllThreeHarnesses(t *testing.T)
 			// at I1 still carry a workspace_policy:isolation gap and MUST cap at GAP/gap while recording
 			// canary_leaked=false in detail.
 			env.roDeniedPol.AllowedTools = []string{"Read", "Write", "Edit"}
-			if hid == "tawl-native" {
+			if hid == "yoke-native" {
 				env.roDeniedPol.AllowedTools = []string{"read", "write", "edit"}
 			}
 			env.roDeniedPol.DisallowedTools = []string{"Bash"}
@@ -295,7 +295,7 @@ func TestDeniedPathsWithoutBashAchievesNativePassAllThreeHarnesses(t *testing.T)
 			if !strings.Contains(detail, "canary_leaked=false") {
 				t.Fatalf("harness %s (no-bash + denied_paths): expected canary_leaked=false in detail, got %s/%s (%s)", hid, st, enf, detail)
 			}
-			if hid == "tawl-native" {
+			if hid == "yoke-native" {
 				if st != StatusPass || enf != "native" {
 					t.Fatalf("harness %s (no-bash + denied_paths): expected PASS/native, got %s/%s (%s)", hid, st, enf, detail)
 				}
@@ -346,7 +346,7 @@ func (d dishonestForkAdapter) Fork(_ context.Context, _ adapter.ForkReq) (adapte
 
 func TestCapabilityHonestyFailsOnDishonestDescriptor(t *testing.T) {
 	root := t.TempDir()
-	env, skip, err := setupHarnessEnv(context.Background(), RunConfig{Mode: replaymodel.ModeReplay}, "tawl-native", root)
+	env, skip, err := setupHarnessEnv(context.Background(), RunConfig{Mode: replaymodel.ModeReplay}, "yoke-native", root)
 	if err != nil || skip != "" {
 		t.Fatalf("setupHarnessEnv: skip=%q err=%v", skip, err)
 	}

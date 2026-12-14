@@ -69,13 +69,13 @@ func (s *stubRemoteStream) Close() error {
 func TestRemoteProcTransportSanitizesEnvAndDelegatesStream(t *testing.T) {
 	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-host-sentinel-never-leak")
 	t.Setenv("OPENAI_API_KEY", "sk-openai-host-sentinel")
-	t.Setenv("TAWL_AUTH_TOKEN", "tawl-secret-token")
+	t.Setenv("YOKE_AUTH_TOKEN", "yoke-secret-token")
 
 	var gotReq RemoteProcSpawnSpec
 	stream := newStubRemoteStream("hello-out\n", "hello-err\n", 0)
 	tr := &RemoteProcTransport{
 		SandboxID: "sb_123",
-		Binary:    "/tmp/.tawl/npm-global/bin/claude",
+		Binary:    "/tmp/.yoke/npm-global/bin/claude",
 		WorkDir:   ".",
 		BaseEnv: map[string]string{
 			"HOME":                                     RemoteHarnessHomeDir,
@@ -102,8 +102,8 @@ func TestRemoteProcTransportSanitizesEnvAndDelegatesStream(t *testing.T) {
 		Env: map[string]string{
 			"ANTHROPIC_API_KEY": "sk-ant-spec-sentinel",
 			"OPENAI_API_KEY":    "sk-openai-spec-sentinel",
-			"TAWL_AUTH_TOKEN":   "tok-spec-sentinel",
-			"TAWL_ARP_API_KEY":  "arp-secret",
+			"YOKE_AUTH_TOKEN":   "tok-spec-sentinel",
+			"YOKE_ARP_API_KEY":  "arp-secret",
 			"HOME":              "/home/hostuser",
 			"CLAUDE_CONFIG_DIR": "/home/hostuser/.claude",
 			"SAFE_CUSTOM_VAR":   "allowed-val",
@@ -119,7 +119,7 @@ func TestRemoteProcTransportSanitizesEnvAndDelegatesStream(t *testing.T) {
 	if gotReq.SandboxID != "sb_123" {
 		t.Fatalf("SandboxID = %q, want sb_123", gotReq.SandboxID)
 	}
-	if gotReq.Argv[0] != "/tmp/.tawl/npm-global/bin/claude" {
+	if gotReq.Argv[0] != "/tmp/.yoke/npm-global/bin/claude" {
 		t.Fatalf("argv[0] = %q, want remote binary override", gotReq.Argv[0])
 	}
 	if gotReq.WorkDir != "." {
@@ -134,7 +134,7 @@ func TestRemoteProcTransportSanitizesEnvAndDelegatesStream(t *testing.T) {
 	if gotReq.Env["SAFE_CUSTOM_VAR"] != "allowed-val" {
 		t.Fatalf("SAFE_CUSTOM_VAR = %q, want allowed-val", gotReq.Env["SAFE_CUSTOM_VAR"])
 	}
-	for _, forbidden := range []string{"OPENAI_API_KEY", "TAWL_AUTH_TOKEN", "TAWL_ARP_API_KEY", "CLAUDE_CONFIG_DIR"} {
+	for _, forbidden := range []string{"OPENAI_API_KEY", "YOKE_AUTH_TOKEN", "YOKE_ARP_API_KEY", "CLAUDE_CONFIG_DIR"} {
 		if v, exists := gotReq.Env[forbidden]; exists {
 			t.Fatalf("forbidden env key %s leaked into remote proc: %q", forbidden, v)
 		}

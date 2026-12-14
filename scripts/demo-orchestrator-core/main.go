@@ -14,14 +14,14 @@ import (
 	"sync"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/adapter/native"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/orchestrator"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/spec"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/testutil/fakemodel"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/adapter/native"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/orchestrator"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/spec"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/testutil/fakemodel"
 )
 
 type demoAdapter struct {
@@ -146,13 +146,13 @@ func demo1LeaderFailover(dir string) {
 	must(err, "seed coord lease")
 
 	o1, err := orchestrator.New(orchestrator.Config{
-		Store: ds1, Driver: orchestrator.NewLocalPlacementDriver(ds1, dir, newDemoAdapter("tawl-native")),
+		Store: ds1, Driver: orchestrator.NewLocalPlacementDriver(ds1, dir, newDemoAdapter("yoke-native")),
 		TickInterval: 20 * time.Millisecond,
 		Leader:       orchestrator.LeaderConfig{InstanceID: "orch-1", LeaseTTL: 200 * time.Millisecond, RenewInterval: 50 * time.Millisecond, RetryInterval: 40 * time.Millisecond},
 	})
 	must(err, "new o1")
 	o2, err := orchestrator.New(orchestrator.Config{
-		Store: ds2, Driver: orchestrator.NewLocalPlacementDriver(ds2, dir, newDemoAdapter("tawl-native")),
+		Store: ds2, Driver: orchestrator.NewLocalPlacementDriver(ds2, dir, newDemoAdapter("yoke-native")),
 		TickInterval: 20 * time.Millisecond,
 		Leader:       orchestrator.LeaderConfig{InstanceID: "orch-2", LeaseTTL: 200 * time.Millisecond, RenewInterval: 50 * time.Millisecond, RetryInterval: 40 * time.Millisecond},
 	})
@@ -185,11 +185,11 @@ func demo2RestartDurableSpecBlobs(dir string) {
 	repo := filepath.Join(dir, "specs")
 	must(os.MkdirAll(repo, 0o755), "mkdir specs")
 	specPath := filepath.Join(repo, "auditor.toml")
-	v1Doc := "[metadata]\nname = \"auditor\"\ndescription = \"Auditor v1\"\n[execution]\nharnesses = [\"tawl-native\"]\nmin_isolation = \"I0\"\n[payload]\ninstructions = \"Check v1.\"\ntrimmed = true\n"
+	v1Doc := "[metadata]\nname = \"auditor\"\ndescription = \"Auditor v1\"\n[execution]\nharnesses = [\"yoke-native\"]\nmin_isolation = \"I0\"\n[payload]\ninstructions = \"Check v1.\"\ntrimmed = true\n"
 	must(os.WriteFile(specPath, []byte(v1Doc), 0o600), "write v1")
 	runGit(repo, "init")
-	runGit(repo, "config", "user.email", "demo@tawl.local")
-	runGit(repo, "config", "user.name", "TAWL Demo")
+	runGit(repo, "config", "user.email", "demo@yoke.local")
+	runGit(repo, "config", "user.name", "YOKE Demo")
 	runGit(repo, "add", "auditor.toml")
 	runGit(repo, "commit", "-m", "v1")
 
@@ -229,7 +229,7 @@ func demo3InboxDebounceBatchAndImmediate(dir string) {
 	var mu sync.Mutex
 	cur := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
 	nowFn := func() time.Time { mu.Lock(); defer mu.Unlock(); return cur }
-	adp := newDemoAdapter("tawl-native")
+	adp := newDemoAdapter("yoke-native")
 	orch, err := orchestrator.New(orchestrator.Config{
 		Store: ds, Driver: orchestrator.NewLocalPlacementDriver(ds, dir, adp),
 		Now: nowFn, Leader: orchestrator.LeaderConfig{InstanceID: "demo-inbox", LeaseTTL: time.Hour, Now: nowFn},
@@ -243,7 +243,7 @@ func demo3InboxDebounceBatchAndImmediate(dir string) {
 	}
 
 	for _, id := range []string{"agt-deb", "agt-bat", "agt-imm"} {
-		must(ds.UpsertManagedAgent(store.Agent{ID: id, Name: id, Kind: "worker", Harness: "tawl-native", State: store.AgentStateSleeping}, "", dir, nowFn()), "upsert "+id)
+		must(ds.UpsertManagedAgent(store.Agent{ID: id, Name: id, Kind: "worker", Harness: "yoke-native", State: store.AgentStateSleeping}, "", dir, nowFn()), "upsert "+id)
 	}
 
 	// Debounce 3 webhook events -> 1 coalesced turn.
@@ -302,7 +302,7 @@ func demo4WakeStormAndInteractivePriority(dir string) {
 
 	var mu sync.Mutex
 	activeWorkers, maxWorkers, done, starts, coordPos := 0, 0, 0, 0, -1
-	adp := newDemoAdapter("tawl-native")
+	adp := newDemoAdapter("yoke-native")
 	adp.onRun = func(req adapter.RunTaskReq, _ int) (adapter.TaskOutcome, error) {
 		isW := strings.HasPrefix(req.AgentID, "w-")
 		mu.Lock()
@@ -338,11 +338,11 @@ func demo4WakeStormAndInteractivePriority(dir string) {
 	now := time.Now().UTC()
 	for i := 0; i < 30; i++ {
 		id := fmt.Sprintf("w-%02d", i)
-		must(ds.UpsertManagedAgent(store.Agent{ID: id, Name: id, Kind: "worker", Harness: "tawl-native", State: store.AgentStateSleeping}, "", dir, now), "seed worker")
+		must(ds.UpsertManagedAgent(store.Agent{ID: id, Name: id, Kind: "worker", Harness: "yoke-native", State: store.AgentStateSleeping}, "", dir, now), "seed worker")
 		_, err := ds.EnqueueInboxAndScheduleWake(store.EnqueueInboxReq{AgentID: id, Mode: "follow_up", Urgency: "immediate", Body: "storm"}, now)
 		must(err, "enqueue worker")
 	}
-	must(ds.UpsertManagedAgent(store.Agent{ID: "interactive-owner", Name: "owner", Kind: "coordinator", Harness: "tawl-native", State: store.AgentStateSleeping}, "", dir, now), "seed coord")
+	must(ds.UpsertManagedAgent(store.Agent{ID: "interactive-owner", Name: "owner", Kind: "coordinator", Harness: "yoke-native", State: store.AgentStateSleeping}, "", dir, now), "seed coord")
 	_, err = ds.EnqueueInboxAndScheduleWake(store.EnqueueInboxReq{AgentID: "interactive-owner", Mode: "follow_up", Urgency: "immediate", Body: "priority human"}, now)
 	must(err, "enqueue coord")
 
@@ -387,8 +387,8 @@ func demo5ZeroFDSleepAndCappedParentReport(dir string) {
 	must(err, "new native orch")
 
 	now := time.Now().UTC()
-	must(ds.UpsertManagedAgent(store.Agent{ID: "parent-owner", Name: "parent", Kind: "owner", Harness: "tawl-native", State: store.AgentStateSleeping}, "", workDir, now), "seed parent")
-	must(ds.UpsertManagedAgent(store.Agent{ID: "child-worker", Name: "child", Kind: "worker", Harness: "tawl-native", State: store.AgentStateSleeping}, "parent-owner", workDir, now), "seed child")
+	must(ds.UpsertManagedAgent(store.Agent{ID: "parent-owner", Name: "parent", Kind: "owner", Harness: "yoke-native", State: store.AgentStateSleeping}, "", workDir, now), "seed parent")
+	must(ds.UpsertManagedAgent(store.Agent{ID: "child-worker", Name: "child", Kind: "worker", Harness: "yoke-native", State: store.AgentStateSleeping}, "parent-owner", workDir, now), "seed child")
 	_, err = ds.EnqueueInboxAndScheduleWake(store.EnqueueInboxReq{AgentID: "child-worker", SenderID: "parent-owner", Mode: "follow_up", Urgency: "immediate", Body: "summarize build"}, now)
 	must(err, "enqueue child")
 
@@ -404,7 +404,7 @@ func demo5ZeroFDSleepAndCappedParentReport(dir string) {
 	if len(inb[0].Body) > adapter.DefaultReportCapBytes {
 		log.Fatalf("parent report exceeded 2KB: %d", len(inb[0].Body))
 	}
-	fmt.Printf("[PASS 5/6] Sleeping->Active->IdleWarm->Sleeping: tawl-native OpenStoreCount()=%d after grace; outbox delivered parent_report (%d bytes <= 2048 cap)\n",
+	fmt.Printf("[PASS 5/6] Sleeping->Active->IdleWarm->Sleeping: yoke-native OpenStoreCount()=%d after grace; outbox delivered parent_report (%d bytes <= 2048 cap)\n",
 		nat.OpenStoreCount(), len(inb[0].Body))
 }
 
@@ -415,7 +415,7 @@ func demo6NoTurnReplay(dir string) {
 
 	var mu sync.Mutex
 	var notices []json.RawMessage
-	adp := newDemoAdapter("tawl-native")
+	adp := newDemoAdapter("yoke-native")
 	adp.onStart = func(req adapter.StartOrWakeReq, call int) error {
 		if req.AgentID == "preturn-agent" && call == 1 {
 			return errors.New("pre-turn launch error")
@@ -444,7 +444,7 @@ func demo6NoTurnReplay(dir string) {
 
 	now := time.Now().UTC()
 	for _, id := range []string{"preturn-agent", "midturn-agent"} {
-		must(ds.UpsertManagedAgent(store.Agent{ID: id, Name: id, Kind: "worker", Harness: "tawl-native", State: store.AgentStateSleeping}, "", dir, now), "seed "+id)
+		must(ds.UpsertManagedAgent(store.Agent{ID: id, Name: id, Kind: "worker", Harness: "yoke-native", State: store.AgentStateSleeping}, "", dir, now), "seed "+id)
 		_, err := ds.EnqueueInboxAndScheduleWake(store.EnqueueInboxReq{AgentID: id, Mode: "follow_up", Urgency: "immediate", Body: "run"}, now)
 		must(err, "enqueue "+id)
 	}

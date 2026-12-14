@@ -14,8 +14,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/tchoi2/tawl/internal/executor"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/internal/executor"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
 )
 
 const (

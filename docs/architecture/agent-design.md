@@ -41,13 +41,13 @@ Every `AgentSpec` has three sections with strict ownership:
 ### Contract C10 shape (illustrative YAML)
 
 ```yaml
-apiVersion: fabric.tawl/v1
+apiVersion: fabric.yoke/v1
 kind: AgentSpec
 metadata:
   name: owner
   description: Durable feature or topic owner
 execution:
-  harnesses: [claude-code, opencode, tawl-native]
+  harnesses: [claude-code, opencode, yoke-native]
   default_model: sonnet
   min_isolation: I2
   may_spawn: true
@@ -106,7 +106,7 @@ payload:
 
 A **HarnessDescriptor** is pure data describing a harness's transport, capabilities, and policy slots. Keeping harness differences in data and thin adapters (`HarnessAdapter` seam) prevents harness-specific branching in the orchestrator or registry. Canonical `HarnessDescriptor.capabilities` flags (Contract C1, owned by [runtime-and-adapters.md](./runtime-and-adapters.md)) are `steer`, `interrupt`, `pty_attach`, `fork`, `native_resume`, and `permission_stdio`.
 
-| Field / Capability | Claude Code (Mode B) | `opencode` (Mode B) | Codex (Mode B) | Native engine (`tawl`, Mode A) |
+| Field / Capability | Claude Code (Mode B) | `opencode` (Mode B) | Codex (Mode B) | Native engine (`yoke`, Mode A) |
 |---|---|---|---|---|
 | **Control transport** | Long-lived `claude -p --input-format stream-json --output-format stream-json --verbose --replay-user-messages` | HTTP API / SDK, `opencode acp` (`--standalone` in jails) | `codex app-server`, JSON events | Direct in-process Go loop |
 | **`steer`** | **Yes** (`user` NDJSON mid-turn) | Yes | Verify | Yes |
@@ -172,7 +172,7 @@ flowchart LR
 
 ## 6. Generic Role Presets
 
-Special-purpose coordinator bots (such as a "Chief of Staff") **dissolve as first-class control-plane entities** and become a reusable `coordinator` `AgentSpec` instantiated at any depth. Existing prompt templates (such as `tawl` templates or `.claude/agents/*.md` role files) map directly into version 0 git-backed specs:
+Special-purpose coordinator bots (such as a "Chief of Staff") **dissolve as first-class control-plane entities** and become a reusable `coordinator` `AgentSpec` instantiated at any depth. Existing prompt templates (such as `yoke` templates or `.claude/agents/*.md` role files) map directly into version 0 git-backed specs:
 
 | Role preset (`AgentSpec`) | Founding task? | `may_spawn` | `min_isolation` | `report_cap` | `IdleWarm` grace | Typical model / wake |
 |---|---|---|---|---|---|---|

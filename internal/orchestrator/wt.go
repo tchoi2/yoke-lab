@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/workspace"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/workspace"
 )
 
 // ErrWTPreRemoveBlocked is returned when wt-pre-remove refuses removal because one or more
@@ -85,7 +85,7 @@ func FormatWTPreRemoveBlockingMessage(res WTPreRemoveResult) string {
 		}
 		fmt.Fprintf(&b, "\n  - %s [state=%s]: %s", label, ba.State, strings.Join(ba.Reasons, "; "))
 	}
-	b.WriteString("\nResolve with `tawl agents promote <id>` / `tawl agents retire <id>`, or re-run with `--force-retire` (unsnapshotted remote work will be recorded as work_lost).")
+	b.WriteString("\nResolve with `yoke agents promote <id>` / `yoke agents retire <id>`, or re-run with `--force-retire` (unsnapshotted remote work will be recorded as work_lost).")
 	return b.String()
 }
 
@@ -101,7 +101,7 @@ func defaultWorktreeAgentName(canonPath string) string {
 }
 
 // WTPostCreate validates req.WorktreePath as a git worktree, idempotently registers it as a
-// tawl workspace, and optionally spawns (or reuses an existing non-retired) agent bound to it.
+// yoke workspace, and optionally spawns (or reuses an existing non-retired) agent bound to it.
 func (o *Orchestrator) WTPostCreate(ctx context.Context, req WTPostCreateRequest) (WTPostCreateResult, error) {
 	if ctx == nil {
 		ctx = context.Background()

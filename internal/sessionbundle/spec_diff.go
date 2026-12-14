@@ -5,7 +5,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/tchoi2/tawl/internal/spec"
+	"github.com/tchoi2/yoke/internal/spec"
 )
 
 // PolicyDiffEntry describes one security-relevant field difference between the

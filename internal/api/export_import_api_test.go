@@ -20,13 +20,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/agentproc"
-	"github.com/tchoi2/tawl/internal/authz"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/sessionbundle"
-	"github.com/tchoi2/tawl/internal/sessionmanager"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/agentproc"
+	"github.com/tchoi2/yoke/internal/authz"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/sessionbundle"
+	"github.com/tchoi2/yoke/internal/sessionmanager"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 // codewordProvider is a deterministic provider for the Daemon A -> Daemon B round-trip test.
@@ -240,7 +240,7 @@ func TestExportImportRoundTripTwoDaemonsDifferentPrincipals(t *testing.T) {
 	}
 
 	// Confirm export -> write bundle file.
-	bundlePath := filepath.Join(t.TempDir(), "handoff.tawlsession")
+	bundlePath := filepath.Join(t.TempDir(), "handoff.yokesession")
 	bf, err := os.OpenFile(bundlePath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
 		t.Fatal(err)
@@ -504,7 +504,7 @@ func TestExportImportAuthzMatrix(t *testing.T) {
 		var buf bytes.Buffer
 		mw := multipart.NewWriter(&buf)
 		_ = mw.WriteField("spec", "worker")
-		part, _ := mw.CreateFormFile("bundle", "test.tawlsession")
+		part, _ := mw.CreateFormFile("bundle", "test.yokesession")
 		_, _ = part.Write(bundleBytes)
 		_ = mw.Close()
 		return &buf, mw.FormDataContentType()

@@ -11,13 +11,13 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/tchoi2/tawl/internal/compact"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/executor"
-	"github.com/tchoi2/tawl/internal/prompt"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/tools"
+	"github.com/tchoi2/yoke/internal/compact"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/executor"
+	"github.com/tchoi2/yoke/internal/prompt"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/tools"
 )
 
 type EventType string
@@ -759,7 +759,7 @@ func (e *Engine) compactSubagentNow(ctx context.Context, agentID, runID string, 
 		Effort:          "medium",
 		MaxOutputTokens: sc.MaxOutputTokens,
 		TimeoutSec:      sc.ProviderTimeoutSec,
-		SystemPrompt:    "You are TAWL's subagent context compactor. Produce a concise, lossless technical state summary.",
+		SystemPrompt:    "You are YOKE's subagent context compactor. Produce a concise, lossless technical state summary.",
 		Messages:        []store.Message{{Role: "user", Parts: []store.MessagePart{{Text: sumPrompt}}}},
 	}, provider.StreamCallbacks{})
 	if rel != nil {
@@ -876,7 +876,7 @@ func (e *Engine) RunSubagentAtDepth(ctx context.Context, parentAgentID string, d
 	if readOnly {
 		obsGuard = " Observer guardrail (read_only=true): use bash strictly for non-destructive inspection (rg, find, git status/log/diff, date); never modify files, git state, or processes."
 	}
-	subSys := fmt.Sprintf("You are a focused TAWL subagent (Role: %s, Depth: %d/%d). Operate directly with your available tools (read, bash, etc.) and answer concisely with concrete findings.%s\n\n%s", role, depth, sc.MaxDepth, obsGuard, asm.SystemPrompt)
+	subSys := fmt.Sprintf("You are a focused YOKE subagent (Role: %s, Depth: %d/%d). Operate directly with your available tools (read, bash, etc.) and answer concisely with concrete findings.%s\n\n%s", role, depth, sc.MaxDepth, obsGuard, asm.SystemPrompt)
 	snapID, err := e.Store.CreateConfigSnapshot(store.ConfigSnapshot{
 		ID:             "snap_" + strings.ReplaceAll(uuid.NewString()[:10], "-", ""),
 		Model:          sc.Model,
@@ -931,7 +931,7 @@ func (e *Engine) RunSubagentAtDepth(ctx context.Context, parentAgentID string, d
 	return outcome.FinalText, nil
 }
 
-// CompactNow executes TAWL's two-stage harness compaction inside a Tier-3 'compaction' step.
+// CompactNow executes YOKE's two-stage harness compaction inside a Tier-3 'compaction' step.
 func (e *Engine) CompactNow(ctx context.Context, runID, mode string, tokBefore int) error {
 	sc := e.activeSessionConfig()
 	if mode == "" {
@@ -1017,7 +1017,7 @@ func (e *Engine) CompactNow(ctx context.Context, runID, mode string, tokBefore i
 		Effort:          "medium",
 		MaxOutputTokens: sc.MaxOutputTokens,
 		TimeoutSec:      sc.ProviderTimeoutSec,
-		SystemPrompt:    "You are TAWL's context compactor. Produce a concise, lossless technical state summary.",
+		SystemPrompt:    "You are YOKE's context compactor. Produce a concise, lossless technical state summary.",
 		Messages: []store.Message{
 			{Role: "user", Parts: []store.MessagePart{{Text: sumPrompt}}},
 		},

@@ -12,9 +12,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/agentproc"
-	"github.com/tchoi2/tawl/internal/sandbox"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/agentproc"
+	"github.com/tchoi2/yoke/internal/sandbox"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 // RemoteCheckCmdRunner executes a schedule check_cmd inside a remote agent's sandbox placement.
@@ -225,7 +225,7 @@ func runCheckCmdJailed(
 	sessionID, cwd, command, minIso string,
 	roPaths, deniedPaths []string,
 ) (stdout string, refused bool, refuseReason string, cmdErr error) {
-	isoHome, err := os.MkdirTemp("", "tawl-sched-jail-*")
+	isoHome, err := os.MkdirTemp("", "yoke-sched-jail-*")
 	if err != nil {
 		return "", true, fmt.Sprintf("prepare jailed home: %v", err), nil
 	}

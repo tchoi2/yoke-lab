@@ -57,7 +57,7 @@ func TestEnsureWorktreeWorkspaceAndListAgentsByWorktreePath(t *testing.T) {
 	fence := LeaderFence{LeaseKey: lease.SessionKey, HolderID: lease.HolderID, FenceToken: lease.FenceToken}
 
 	mDet, err := ds.SpawnManagedAgent(fence, SpawnManagedAgentReq{
-		Agent:       Agent{ID: "agt_wt_1", Name: "wt-worker", Harness: "tawl-native"},
+		Agent:       Agent{ID: "agt_wt_1", Name: "wt-worker", Harness: "yoke-native"},
 		WorkDir:     wtPath,
 		WorkspaceID: ws1.ID,
 	}, t0.Add(2*time.Minute))
@@ -81,7 +81,7 @@ func TestEnsureWorktreeWorkspaceAndListAgentsByWorktreePath(t *testing.T) {
 
 	// Another agent in a different directory must NOT match.
 	if _, err := ds.SpawnManagedAgent(fence, SpawnManagedAgentReq{
-		Agent:   Agent{ID: "agt_other", Name: "other", Harness: "tawl-native"},
+		Agent:   Agent{ID: "agt_other", Name: "other", Harness: "yoke-native"},
 		WorkDir: "/tmp/some-other-dir",
 	}, t0.Add(4*time.Minute)); err != nil {
 		t.Fatalf("SpawnManagedAgent(other): %v", err)

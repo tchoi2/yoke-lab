@@ -10,9 +10,9 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/tchoi2/tawl/internal/c9ingest"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/redact"
+	"github.com/tchoi2/yoke/internal/c9ingest"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/redact"
 )
 
 // KnownSecret pairs a secret category with its exact raw value held in-process.
@@ -80,7 +80,7 @@ var (
 	reLocalUID = regexp.MustCompile(`\blocal:uid=\d+\b`)
 
 	reEnvLine = regexp.MustCompile(`^[A-Z][A-Z0-9_]{1,}=.+`)
-	reCredRef = regexp.MustCompile(`(?i)(?:^|[\s/"'=])(\.env(?:\.[a-z0-9_.-]+)?|\.npmrc|\.netrc|\.pypirc|\.pgpass|id_rsa|id_ed25519|id_ecdsa|\.aws/credentials|\.kube/config|\.docker/config\.json|credentials\.json|auth\.json|\.ssh/|\.config/tawl/env)(?:$|[\s"'/:,;])`)
+	reCredRef = regexp.MustCompile(`(?i)(?:^|[\s/"'=])(\.env(?:\.[a-z0-9_.-]+)?|\.npmrc|\.netrc|\.pypirc|\.pgpass|id_rsa|id_ed25519|id_ecdsa|\.aws/credentials|\.kube/config|\.docker/config\.json|credentials\.json|auth\.json|\.ssh/|\.config/yoke/env)(?:$|[\s"'/:,;])`)
 )
 
 var secretPatternRules = []patternRule{
@@ -188,8 +188,8 @@ func CollectDaemonKnownSecrets(cfg config.Config, envFilePath string, activeAgen
 	}
 
 	add("auth_token", cfg.AuthToken)
-	add("auth_token", os.Getenv("TAWL_AUTH_TOKEN"))
-	add("auth_token", os.Getenv("TAWL_TOKEN"))
+	add("auth_token", os.Getenv("YOKE_AUTH_TOKEN"))
+	add("auth_token", os.Getenv("YOKE_TOKEN"))
 
 	add("provider_key", cfg.GeminiAPIKey)
 	add("provider_key", cfg.OpenAIAPIKey)
@@ -213,7 +213,7 @@ func CollectDaemonKnownSecrets(cfg config.Config, envFilePath string, activeAgen
 				strings.Contains(upper, "ANTHROPIC") || strings.Contains(upper, "GOOGLE") ||
 				strings.Contains(upper, "LOCAL_API") {
 				cat = "provider_key"
-			} else if strings.Contains(upper, "AUTH_TOKEN") || upper == "TAWL_TOKEN" {
+			} else if strings.Contains(upper, "AUTH_TOKEN") || upper == "YOKE_TOKEN" {
 				cat = "auth_token"
 			}
 			add(cat, v)
@@ -453,7 +453,7 @@ func (s *Scrubber) rewriteHostIdentity(member, location, text string) string {
 		}
 	}
 	if s.cfg.HostIdentity.DataDir != "" {
-		replaceHost(s.cfg.HostIdentity.DataDir, "<tawl-data>")
+		replaceHost(s.cfg.HostIdentity.DataDir, "<yoke-data>")
 	}
 	if s.cfg.HostIdentity.WorkDir != "" {
 		replaceHost(s.cfg.HostIdentity.WorkDir, "<workspace>")

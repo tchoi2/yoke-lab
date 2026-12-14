@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/testutil/fakeopencode"
+	"github.com/tchoi2/yoke/internal/testutil/fakeopencode"
 )
 
 func TestSSEReaderKeepaliveMultilineAndBound(t *testing.T) {

@@ -3,9 +3,9 @@ package orchestrator
 import (
 	"errors"
 
-	"github.com/tchoi2/tawl/internal/sandbox/remote"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/internal/sandbox/remote"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
 )
 
 // remoteDisposition classifies the single centralized lifecycle action for a remote

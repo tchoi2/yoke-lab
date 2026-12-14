@@ -11,12 +11,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/executor"
-	"github.com/tchoi2/tawl/internal/spec"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/workspace"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/executor"
+	"github.com/tchoi2/yoke/internal/spec"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/workspace"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
 )
 
 const (
@@ -226,7 +226,7 @@ func (o *Orchestrator) validateRemoteHarnessForDriver(
 func remoteClaudeNPMDirs(harnessHomeDir string) (npmPrefix, npmCache, npmHome, npmBin string) {
 	base := path.Dir(strings.TrimSpace(harnessHomeDir))
 	if base == "" || base == "." || base == "/" {
-		base = "/tmp/.tawl"
+		base = "/tmp/.yoke"
 	}
 	npmPrefix = path.Join(base, "npm-global")
 	npmCache = path.Join(base, "npm-cache")
@@ -308,7 +308,7 @@ else
 fi
 `
 	probeRes, err := remoteExec.Exec(ctx, executor.ExecReq{
-		Argv:    []string{"sh", "-c", probeScript, "tawl-probe-claude", claudeBin, npmInstallBin, npmHome},
+		Argv:    []string{"sh", "-c", probeScript, "yoke-probe-claude", claudeBin, npmInstallBin, npmHome},
 		Env:     probeEnv,
 		Timeout: 30 * time.Second,
 	})
@@ -373,7 +373,7 @@ npm install -g --prefix "$prefix" --registry "$registry" --ignore-scripts --no-a
 `
 	instRes, err := remoteExec.Exec(ctx, executor.ExecReq{
 		Argv: []string{
-			"sh", "-c", installScript, "tawl-install-claude",
+			"sh", "-c", installScript, "yoke-install-claude",
 			npmHome, npmPrefix, remoteClaudeNPMRegistry, pkgSpec, emptyUserRC, emptyGlobalRC,
 		},
 		Env:     installEnv,
@@ -409,7 +409,7 @@ fi
 "$bin" --version
 `
 	verRes, err := remoteExec.Exec(ctx, executor.ExecReq{
-		Argv:    []string{"sh", "-c", verifyScript, "tawl-verify-claude", npmInstallBin, npmPrefix, remoteClaudePackageName, pinnedVer, npmHome},
+		Argv:    []string{"sh", "-c", verifyScript, "yoke-verify-claude", npmInstallBin, npmPrefix, remoteClaudePackageName, pinnedVer, npmHome},
 		Env:     probeEnv,
 		Timeout: 30 * time.Second,
 	})
@@ -428,8 +428,8 @@ fi
 }
 
 // buildRemoteClaudeTransport constructs the RemoteProcTransport for a remote Mode B
-// Claude Code turn, setting isolated HOME=/tmp/.tawl/home (or sandbox TMPDIR/.tawl/home),
-// ANTHROPIC_BASE_URL, ANTHROPIC_API_KEY=tawl-placeholder, and documented telemetry/update
+// Claude Code turn, setting isolated HOME=/tmp/.yoke/home (or sandbox TMPDIR/.yoke/home),
+// ANTHROPIC_BASE_URL, ANTHROPIC_API_KEY=yoke-placeholder, and documented telemetry/update
 // disable env vars. NEVER passes any real API key or host ~/.claude path.
 func (o *Orchestrator) buildRemoteClaudeTransport(
 	entry *remoteDriverEntry,
@@ -523,7 +523,7 @@ func (o *Orchestrator) quiesceAdapterBeforeSnapshot(
 	if serr == nil || errors.Is(serr, adapter.ErrNotAwake) {
 		return nil
 	}
-	fmt.Fprintf(os.Stderr, "tawl: WARNING: %s quiesce (adp.Sleep) failed for agent %s (sandbox=%s): %v\n",
+	fmt.Fprintf(os.Stderr, "yoke: WARNING: %s quiesce (adp.Sleep) failed for agent %s (sandbox=%s): %v\n",
 		trigger, agentID, sandboxID, serr)
 	return serr
 }

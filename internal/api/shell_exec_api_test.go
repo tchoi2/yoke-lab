@@ -20,17 +20,17 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/api"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/orchestrator"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/sandbox/remote"
-	"github.com/tchoi2/tawl/internal/sessionmanager"
-	"github.com/tchoi2/tawl/internal/spec"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/workspace"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver/fakedriver"
+	"github.com/tchoi2/yoke/internal/api"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/orchestrator"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/sandbox/remote"
+	"github.com/tchoi2/yoke/internal/sessionmanager"
+	"github.com/tchoi2/yoke/internal/spec"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/workspace"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver/fakedriver"
 )
 
 type shellExecAPITestEnv struct {
@@ -214,7 +214,7 @@ func TestAgentShellExecAPI_ExactTargetHeldLocalAndIngestToken(t *testing.T) {
 	remSpawn, err := env.orch.SpawnManagedAgent(ctx, orchestrator.SpawnRequest{
 		Name:       "alpha-remote-api",
 		SpecRef:    "worker",
-		Harness:    "tawl-native",
+		Harness:    "yoke-native",
 		WorkDir:    env.repoDir,
 		Remote:     true,
 		DriverName: "fake-remote",
@@ -325,7 +325,7 @@ func TestAgentShellAPI_UnixAndTCP_PTYRoundTripResizeDisconnectAndNoGoroutineLeak
 	remSpawn, err := env.orch.SpawnManagedAgent(ctx, orchestrator.SpawnRequest{
 		Name:       "pty-roundtrip",
 		SpecRef:    "worker",
-		Harness:    "tawl-native",
+		Harness:    "yoke-native",
 		WorkDir:    env.repoDir,
 		Remote:     true,
 		DriverName: "fake-remote",
@@ -498,7 +498,7 @@ func TestAgentShellExecAPI_B2_TCPBearerAuthAndUnixPeerCredActor(t *testing.T) {
 	remSpawn, err := env.orch.SpawnManagedAgent(ctx, orchestrator.SpawnRequest{
 		Name:       "b2-auth-agent",
 		SpecRef:    "worker",
-		Harness:    "tawl-native",
+		Harness:    "yoke-native",
 		WorkDir:    env.repoDir,
 		Remote:     true,
 		DriverName: "fake-remote",
@@ -616,7 +616,7 @@ func TestAgentShellAPI_S4_BackpressureNoSilentDropsAndSlowClientClose(t *testing
 	remSpawn, err := env.orch.SpawnManagedAgent(ctx, orchestrator.SpawnRequest{
 		Name:       "s4-backpressure",
 		SpecRef:    "worker",
-		Harness:    "tawl-native",
+		Harness:    "yoke-native",
 		WorkDir:    env.repoDir,
 		Remote:     true,
 		DriverName: "fake-remote",

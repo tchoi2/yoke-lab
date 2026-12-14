@@ -3,11 +3,11 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>TAWL — Agentic Workspace</title>
+  <title>YOKE — Agentic Workspace</title>
   <script>
-    window.TAWL_UI_CSRF = {{json .UICSRFToken}};
+    window.YOKE_UI_CSRF = {{json .UICSRFToken}};
     (function() {
-      const saved = localStorage.getItem('tawl_theme') || 'light';
+      const saved = localStorage.getItem('yoke_theme') || 'light';
       document.documentElement.setAttribute('data-theme', saved);
     })();
   </script>
@@ -19,7 +19,7 @@
   <script type="module">
     import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
     window.__mermaid = mermaid;
-    window.tawlRenderMermaid = async function(root) {
+    window.yokeRenderMermaid = async function(root) {
       if (!window.__mermaid) return;
       const theme = document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'neutral';
       window.__mermaid.initialize({ startOnLoad: false, theme, securityLevel: 'strict' });
@@ -34,7 +34,7 @@
       }
       try { await window.__mermaid.run({ querySelector: '.mermaid:not([data-processed])' }); } catch (_) {}
     };
-    window.tawlRenderMermaid(document.body);
+    window.yokeRenderMermaid(document.body);
   </script>
   <style>
     /* Claude.ai Warm Paper (Light Default) & Warm Charcoal (Dark) Design System */
@@ -470,14 +470,14 @@
       flex-direction: column;
       gap: 3px;
     }
-    @keyframes tawlPulse {
+    @keyframes yokePulse {
       0%, 100% { opacity: 1; transform: scale(1); }
       50% { opacity: 0.45; transform: scale(0.92); }
     }
     .spin-spark {
       display: inline-block;
       color: var(--accent);
-      animation: tawlPulse 1.2s ease-in-out infinite;
+      animation: yokePulse 1.2s ease-in-out infinite;
     }
 
     /* Post-Send Queued / Steer Banner Card */
@@ -1462,7 +1462,7 @@
   <!-- LEFT SIDEBAR: Pinned / Needs Attention / Running / Recent -->
   <aside class="left-nav" id="left-nav">
     <div class="nav-header">
-      <div class="brand-mark"><span class="brand-spark">✶</span> TAWL</div>
+      <div class="brand-mark"><span class="brand-spark">✶</span> YOKE</div>
       <button class="icon-btn" onclick="toggleTheme()" id="theme-btn" title="Toggle Light / Dark theme">☾ Dark</button>
     </div>
 
@@ -1510,7 +1510,7 @@
           </select>
         </div>
         <label style="font-size:11.5px;color:var(--muted);display:flex;align-items:center;gap:6px;">
-          <input type="checkbox" name="worktree" value="1" /> Isolate in git worktree (tawl/&lt;id&gt;)
+          <input type="checkbox" name="worktree" value="1" /> Isolate in git worktree (yoke/&lt;id&gt;)
         </label>
         <textarea class="field-input" name="prompt" rows="2" placeholder="Optional opening prompt..."></textarea>
         <button type="submit" class="send-btn" style="justify-content:center;">Create Session</button>
@@ -1638,7 +1638,7 @@
                 {{if .AnyProviderReady}}
                   <strong>Local GPU ready</strong> &bull; Connect <strong>Gemini</strong>, <strong>Claude</strong>, or <strong>OpenAI</strong> anytime to unlock cloud models like <em>Gemini Neon 4</em>.
                 {{else}}
-                  <strong style="color:var(--accent);">Welcome to TAWL!</strong> Connect a Gemini, Claude, or OpenAI API key to send your first message.
+                  <strong style="color:var(--accent);">Welcome to YOKE!</strong> Connect a Gemini, Claude, or OpenAI API key to send your first message.
                 {{end}}
               </div>
               <div style="display:flex;gap:6px;flex-shrink:0;">
@@ -1651,10 +1651,10 @@
           {{if and (eq (len .Details.Messages) 0) (eq (len .Details.Inbox.Queued) 0)}}
             <div style="text-align:center;padding:56px 20px;color:var(--muted);">
               <div style="font-family:Georgia,serif;font-size:26px;color:var(--text);margin-bottom:8px;">
-                {{if .Details.Session.Title}}{{.Details.Session.Title}}{{else}}How can TAWL help today?{{end}}
+                {{if .Details.Session.Title}}{{.Details.Session.Title}}{{else}}How can YOKE help today?{{end}}
               </div>
               <div style="font-size:13px;">
-                <code>{{.Details.Session.Cwd}}</code> &bull; synced live with <code>tawl</code> TUI
+                <code>{{.Details.Session.Cwd}}</code> &bull; synced live with <code>yoke</code> TUI
               </div>
             </div>
           {{end}}
@@ -1887,9 +1887,9 @@
       </div>
     {{else}}
       <div style="margin:auto;text-align:center;max-width:460px;padding:32px;">
-        <div style="font-family:Georgia,serif;font-size:28px;margin-bottom:10px;">✶ TAWL</div>
+        <div style="font-family:Georgia,serif;font-size:28px;margin-bottom:10px;">✶ YOKE</div>
         <p style="color:var(--muted);font-size:14px;line-height:1.6;">
-          Select a session on the left or start a new conversation. All sessions sync live with your terminal <code>tawl</code> TUI.
+          Select a session on the left or start a new conversation. All sessions sync live with your terminal <code>yoke</code> TUI.
         </p>
       </div>
     {{end}}
@@ -2254,7 +2254,7 @@
           <input type="password" id="key-gemini" class="field-input" placeholder="GEMINI_API_KEY (AIza...)" autocomplete="off" />
           <input type="password" id="key-anthropic" class="field-input" placeholder="ANTHROPIC_API_KEY (sk-ant-...)" autocomplete="off" />
           <input type="password" id="key-openai" class="field-input" placeholder="OPENAI_API_KEY (sk-...)" autocomplete="off" />
-          <button type="button" class="sm-btn primary" id="save-keys-btn" onclick="saveProviderKeys()">Save Keys (0600 ~/.config/tawl/env)</button>
+          <button type="button" class="sm-btn primary" id="save-keys-btn" onclick="saveProviderKeys()">Save Keys (0600 ~/.config/yoke/env)</button>
         </div>
       </details>
     </div>
@@ -2268,7 +2268,7 @@
         <div>
           <div style="font-family:Georgia,serif;font-size:21px;font-weight:600;">New Bot</div>
           <div style="font-size:12px;color:var(--muted);margin-top:2px;">
-            Copies template from <code>{{.TemplatesDir}}/&lt;name&gt;</code> into <code>bots/&lt;slug&gt;</code>, runs <code>git init</code> + initial commit, pins session with <code>.tawl/session.json</code> schedules, and sends its first message.
+            Copies template from <code>{{.TemplatesDir}}/&lt;name&gt;</code> into <code>bots/&lt;slug&gt;</code>, runs <code>git init</code> + initial commit, pins session with <code>.yoke/session.json</code> schedules, and sends its first message.
           </div>
         </div>
         <button type="button" class="icon-btn" onclick="closeBotModal()" style="font-size:16px;">&times;</button>
@@ -2332,7 +2332,7 @@
         </div>
 
         <div class="field-lbl" style="margin-bottom:0;">
-          <span>First Message (from <code>.tawl/session.json</code>, sent immediately on create)</span>
+          <span>First Message (from <code>.yoke/session.json</code>, sent immediately on create)</span>
           <textarea id="bot-first-msg" class="field-input" name="prompt" rows="2"></textarea>
         </div>
 
@@ -2351,7 +2351,7 @@
         <div>
           <div style="font-family:Georgia,serif;font-size:21px;font-weight:600;">Connect Model Providers</div>
           <div style="font-size:12.5px;color:var(--muted);margin-top:2px;">
-            Keys are verified (0 tokens) and saved locally with <code>0600</code> permissions in <code>~/.config/tawl/env</code>.
+            Keys are verified (0 tokens) and saved locally with <code>0600</code> permissions in <code>~/.config/yoke/env</code>.
           </div>
         </div>
         <button type="button" class="icon-btn" onclick="closeKeysModal()" style="font-size:16px;">&times;</button>
@@ -2485,10 +2485,10 @@
       document.getElementById('keys-modal')?.classList.remove('open');
     }
     function dismissOnboardCallout() {
-      localStorage.setItem('tawl_hide_onboard', '1');
+      localStorage.setItem('yoke_hide_onboard', '1');
       document.getElementById('onboard-callout')?.remove();
     }
-    if (localStorage.getItem('tawl_hide_onboard') === '1' && {{.AnyProviderReady}}) {
+    if (localStorage.getItem('yoke_hide_onboard') === '1' && {{.AnyProviderReady}}) {
       document.getElementById('onboard-callout')?.remove();
     }
     async function saveModalProviderKeys() {
@@ -2510,7 +2510,7 @@
       btn.textContent = 'Verifying...';
       const r = await fetch('/ui/providers/keys', {
         method: 'POST',
-        headers: {'Content-Type': 'application/json', 'X-Tawl-UI-CSRF': window.TAWL_UI_CSRF || ''},
+        headers: {'Content-Type': 'application/json', 'X-Yoke-UI-CSRF': window.YOKE_UI_CSRF || ''},
         body: JSON.stringify(payload)
       });
       btn.disabled = false;
@@ -2550,7 +2550,7 @@
       const cur = document.documentElement.getAttribute('data-theme') || 'light';
       const next = cur === 'dark' ? 'light' : 'dark';
       document.documentElement.setAttribute('data-theme', next);
-      localStorage.setItem('tawl_theme', next);
+      localStorage.setItem('yoke_theme', next);
       syncThemeBtn();
     }
     function toggleLeftNav() {
@@ -2562,11 +2562,11 @@
       if (!dr) return;
       dr.classList.toggle('collapsed');
       const hidden = dr.classList.contains('collapsed');
-      localStorage.setItem('tawl_right_collapsed', hidden ? '1' : '0');
+      localStorage.setItem('yoke_right_collapsed', hidden ? '1' : '0');
       btn?.classList.toggle('active-pane', !hidden);
     }
     syncThemeBtn();
-    if (localStorage.getItem('tawl_right_collapsed') === '1') {
+    if (localStorage.getItem('yoke_right_collapsed') === '1') {
       document.getElementById('right-drawer')?.classList.add('collapsed');
       document.getElementById('right-toggle-btn')?.classList.remove('active-pane');
     }
@@ -2577,7 +2577,7 @@
     const SESSION_ID = {{json .Details.Session.ID}};
     let MODELS_CATALOG = {{json .Models}};
     let currentEffort = {{json .Details.Config.Effort}};
-    window.tawlSessionRunning = {{eq .Details.Session.ActiveStatus "running"}};
+    window.yokeSessionRunning = {{eq .Details.Session.ActiveStatus "running"}};
 
     function fmtK(n) {
       return n >= 1000 ? Math.round(n / 1000) + 'k' : String(n);
@@ -2724,7 +2724,7 @@
 
     function syncRunningButtonState() {
       const lbl = document.getElementById('send-btn-label');
-      if (lbl) lbl.textContent = window.tawlSessionRunning ? 'Queue' : 'Send';
+      if (lbl) lbl.textContent = window.yokeSessionRunning ? 'Queue' : 'Send';
     }
 
     syncModelFilterVisibility();
@@ -2780,7 +2780,7 @@
       }
       const mdl = document.getElementById('composer-model').value;
       const eff = document.getElementById('composer-effort').value;
-      const wasRunning = window.tawlSessionRunning;
+      const wasRunning = window.yokeSessionRunning;
       inputEl.value = '';
 
       const resp = await fetch('/v1/sessions/' + encodeURIComponent(SESSION_ID) + '/submissions', {
@@ -2925,7 +2925,7 @@
     window.deleteSchedule = async function(id) {
       await fetch('/ui/schedules/' + encodeURIComponent(id), {
         method: 'DELETE',
-        headers: {'X-Tawl-UI-CSRF': window.TAWL_UI_CSRF || ''}
+        headers: {'X-Yoke-UI-CSRF': window.YOKE_UI_CSRF || ''}
       });
       window.location.reload();
     };
@@ -2949,7 +2949,7 @@
       };
       const r = await fetch('/ui/providers/keys', {
         method: 'POST',
-        headers: {'Content-Type': 'application/json', 'X-Tawl-UI-CSRF': window.TAWL_UI_CSRF || ''},
+        headers: {'Content-Type': 'application/json', 'X-Yoke-UI-CSRF': window.YOKE_UI_CSRF || ''},
         body: JSON.stringify(payload)
       });
       if (r.ok) window.location.reload();
@@ -2981,14 +2981,14 @@
       const codeHolders = [];
       src = src.replace(/```[\s\S]*?```|`[^`\n]+`/g, (m) => {
         const idx = codeHolders.push(m) - 1;
-        return `\x00TAWLCODE${idx}\x00`;
+        return `\x00YOKECODE${idx}\x00`;
       });
 
       // 2. Extract genuine LaTeX blocks BEFORE Markdown runs (protects _subscripts_ & *operators*, and NEVER touches $13,731.25 currency!)
       const mathHolders = [];
       const stashMath = (expr, display) => {
         const idx = mathHolders.push(renderLatexExpr(expr, display)) - 1;
-        return `@@TAWLMATH${idx}@@`;
+        return `@@YOKEMATH${idx}@@`;
       };
 
       // Display math: $$...$$ and \[...\]
@@ -3009,7 +3009,7 @@
       });
 
       // 3. Restore code blocks before Marked parses GFM tables, nested lists, bold+code, links, and ```mermaid``` blocks
-      src = src.replace(/\x00TAWLCODE(\d+)\x00/g, (_, i) => codeHolders[Number(i)]);
+      src = src.replace(/\x00YOKECODE(\d+)\x00/g, (_, i) => codeHolders[Number(i)]);
 
       let html = window.marked ? window.marked.parse(src) : `<p>${escHtml(src)}</p>`;
       if (window.DOMPurify) {
@@ -3017,7 +3017,7 @@
       }
 
       // 4. Substitute pre-rendered KaTeX HTML back into place
-      html = html.replace(/@@TAWLMATH(\d+)@@/g, (_, i) => mathHolders[Number(i)] || '');
+      html = html.replace(/@@YOKEMATH(\d+)@@/g, (_, i) => mathHolders[Number(i)] || '');
       return html;
     }
 
@@ -3031,7 +3031,7 @@
       }
       el.innerHTML = renderMarkdown(raw);
     });
-    if (window.tawlRenderMermaid) window.tawlRenderMermaid(document.body);
+    if (window.yokeRenderMermaid) window.yokeRenderMermaid(document.body);
     document.querySelectorAll('details.tool-pill[data-call-id]').forEach(el => {
       const ioText = el.querySelector('.tool-io-box')?.textContent || '';
       const m = ioText.match(/Created worker session "([^"]+)"/);
@@ -3087,7 +3087,7 @@
 
     const ACTIVE_STEPS_INIT = {{json .Details.ActiveSteps}};
     const ACTIVE_RUN_START = {{json .Details.ActiveRunStart}};
-    let runStartMs = ACTIVE_RUN_START ? Date.parse(ACTIVE_RUN_START) : (window.tawlSessionRunning ? Date.now() : 0);
+    let runStartMs = ACTIVE_RUN_START ? Date.parse(ACTIVE_RUN_START) : (window.yokeSessionRunning ? Date.now() : 0);
     let liveMdRaw = '';
     let liveThoughtRaw = '';
     let activeSpawnCardBody = null;
@@ -3120,7 +3120,7 @@
     }
 
     setInterval(() => {
-      if (!window.tawlSessionRunning || !runStartMs || !elapsedEl) {
+      if (!window.yokeSessionRunning || !runStartMs || !elapsedEl) {
         if (elapsedEl) elapsedEl.textContent = '';
         return;
       }
@@ -3261,11 +3261,11 @@
 
     // Live SSE Stream (syncs Web UI <-> TUI in real time!)
     const es = new EventSource('/v1/sessions/' + encodeURIComponent(SESSION_ID) + '/events');
-    es.addEventListener('tawl', (e) => {
+    es.addEventListener('yoke', (e) => {
       const ev = JSON.parse(e.data);
       if (ev.type === 'submission') {
         if (ev.source === 'steer_promote') return;
-        if (window.tawlSessionRunning || ev.delivery_mode === 'park') {
+        if (window.yokeSessionRunning || ev.delivery_mode === 'park') {
           appendQueuedCard(ev.submission_id, ev.text, ev.delivery_mode, ev.source);
         } else {
           const u = document.createElement('div');
@@ -3276,7 +3276,7 @@
         }
       } else if (ev.type === 'run_start') {
         document.body.dispatchEvent(new CustomEvent('refreshSessionList'));
-        window.tawlSessionRunning = true;
+        window.yokeSessionRunning = true;
         runStartMs = Date.now();
         liveMdRaw = '';
         liveThoughtRaw = '';
@@ -3294,7 +3294,7 @@
         liveTools.innerHTML = '';
         pane.scrollTop = pane.scrollHeight;
       } else if (ev.type === 'thought_delta') {
-        window.tawlSessionRunning = true;
+        window.yokeSessionRunning = true;
         if (!runStartMs) runStartMs = Date.now();
         syncRunningButtonState();
         liveCard.style.display = 'block';
@@ -3308,19 +3308,19 @@
         setLiveStatus(lastLine ? `${prefix}${lastLine}` : (prefix ? `${prefix}thinking...` : 'Thinking...'));
         refreshLiveActivitySummary();
       } else if (ev.type === 'text_delta') {
-        window.tawlSessionRunning = true;
+        window.yokeSessionRunning = true;
         if (!runStartMs) runStartMs = Date.now();
         syncRunningButtonState();
         liveCard.style.display = 'block';
         setLiveStatus('Writing response...');
         liveMdRaw += ev.text || '';
         liveText.innerHTML = renderMarkdown(liveMdRaw);
-        if (liveMdRaw.includes('```mermaid') && window.tawlRenderMermaid) {
-          window.tawlRenderMermaid(liveText);
+        if (liveMdRaw.includes('```mermaid') && window.yokeRenderMermaid) {
+          window.yokeRenderMermaid(liveText);
         }
         pane.scrollTop = pane.scrollHeight;
       } else if (ev.type === 'tool_start') {
-        window.tawlSessionRunning = true;
+        window.yokeSessionRunning = true;
         if (!runStartMs) runStartMs = Date.now();
         liveCard.style.display = 'block';
         const prefix = ev.agent_role ? `[${ev.agent_role}] ` : '';
@@ -3343,7 +3343,7 @@
         const prefix = ev.agent_role ? `[${ev.agent_role}] ` : '';
         setLiveStatus(`${prefix}completed ${ev.tool_name} — thinking...`);
       } else if (ev.type === 'run_end' || ev.type === 'error') {
-        window.tawlSessionRunning = false;
+        window.yokeSessionRunning = false;
         window.location.reload();
       }
     });
@@ -3353,7 +3353,7 @@
   <script>
     (function() {
       const AGENT_ID = {{json .ActiveAgent.ID}};
-      window.tawlAgentActive = {{if eq .ActiveAgent.State "active"}}true{{else}}false{{end}};
+      window.yokeAgentActive = {{if eq .ActiveAgent.State "active"}}true{{else}}false{{end}};
       const pane = document.getElementById('agent-messages-pane');
       const col = document.getElementById('agent-messages-col');
       const liveCard = document.getElementById('agent-live-card');
@@ -3376,7 +3376,7 @@
       }
 
       function syncSendMode() {
-        if (sendLabel) sendLabel.textContent = window.tawlAgentActive ? 'Steer' : 'Send';
+        if (sendLabel) sendLabel.textContent = window.yokeAgentActive ? 'Steer' : 'Send';
       }
 
       window.submitManagedAgentPrompt = async function(ev) {
@@ -3385,10 +3385,10 @@
         const body = (inp && inp.value ? inp.value : '').trim();
         if (!body) return false;
         inp.value = '';
-        const endpoint = window.tawlAgentActive
+        const endpoint = window.yokeAgentActive
           ? '/v1/agents/' + encodeURIComponent(AGENT_ID) + '/steer'
           : '/v1/agents/' + encodeURIComponent(AGENT_ID) + '/inbox';
-        const payload = window.tawlAgentActive
+        const payload = window.yokeAgentActive
           ? { sender_id: 'web', body: body }
           : { sender_id: 'web', mode: 'follow_up', urgency: 'immediate', body: body };
         try {
@@ -3461,9 +3461,9 @@
             snapBadge.textContent = 'snap: ' + ev.snapshot_id;
           }
           if (ev.phase === 'active') {
-            window.tawlAgentActive = true;
+            window.yokeAgentActive = true;
           } else if (ev.phase === 'idle_warm' || ev.phase === 'sleeping' || ev.phase === 'error' || ev.phase === 'degraded' || ev.phase === 'retired') {
-            window.tawlAgentActive = false;
+            window.yokeAgentActive = false;
           }
           syncSendMode();
           if (ev.phase === 'booting' || ev.phase === 'hydrating' || ev.phase === 'rehydrating' || ev.phase === 'snapshotting') {
@@ -3478,7 +3478,7 @@
           col.insertBefore(u, liveCard);
           pane.scrollTop = pane.scrollHeight;
         } else if (ev.type === 'run_start') {
-          window.tawlAgentActive = true;
+          window.yokeAgentActive = true;
           syncSendMode();
           liveRawText = '';
           liveText.textContent = '';
@@ -3489,7 +3489,7 @@
           liveCard.style.display = 'block';
           liveStatus.textContent = 'Reasoning...';
         } else if (ev.type === 'text_delta') {
-          window.tawlAgentActive = true;
+          window.yokeAgentActive = true;
           syncSendMode();
           liveCard.style.display = 'block';
           liveStatus.textContent = 'Streaming...';
@@ -3522,7 +3522,7 @@
           es.close();
           window.location.reload();
         } else if (ev.type === 'run_end') {
-          window.tawlAgentActive = false;
+          window.yokeAgentActive = false;
           syncSendMode();
           window.location.reload();
         }

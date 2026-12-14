@@ -13,10 +13,10 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/engine"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/engine"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 type rpcRequest struct {
@@ -52,7 +52,7 @@ type acpSession struct {
 	cancel context.CancelFunc
 }
 
-// Server implements TAWL Mode 3: Agent Client Protocol (ACP) JSON-RPC 2.0 server over stdio.
+// Server implements YOKE Mode 3: Agent Client Protocol (ACP) JSON-RPC 2.0 server over stdio.
 type Server struct {
 	cfg      config.Config
 	prov     provider.Provider
@@ -184,7 +184,7 @@ func (s *Server) dispatch(ctx context.Context, req rpcRequest) {
 	case "initialize":
 		s.sendResp(req.ID, map[string]any{
 			"protocolVersion": "2025-01-01",
-			"serverInfo":      map[string]string{"name": "tawl-acp", "version": "0.3.0"},
+			"serverInfo":      map[string]string{"name": "yoke-acp", "version": "0.3.0"},
 			"capabilities":    map[string]any{"streaming": true, "sessions": true},
 		}, nil)
 

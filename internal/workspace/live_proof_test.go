@@ -12,15 +12,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/adapter/native"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/conformance/replaymodel"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/sandbox"
-	"github.com/tchoi2/tawl/internal/sandbox/bwrap"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/workspace"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/adapter/native"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/conformance/replaymodel"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/sandbox"
+	"github.com/tchoi2/yoke/internal/sandbox/bwrap"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/workspace"
 )
 
 func TestMain(m *testing.M) {
@@ -65,9 +65,9 @@ func runGitLive(t *testing.T, dir string, args ...string) string {
 		"GIT_CONFIG_GLOBAL=/dev/null",
 		"GIT_TERMINAL_PROMPT=0",
 		"GIT_AUTHOR_NAME=live-proof",
-		"GIT_AUTHOR_EMAIL=live-proof@tawl.local",
+		"GIT_AUTHOR_EMAIL=live-proof@yoke.local",
 		"GIT_COMMITTER_NAME=live-proof",
-		"GIT_COMMITTER_EMAIL=live-proof@tawl.local",
+		"GIT_COMMITTER_EMAIL=live-proof@yoke.local",
 	}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -228,7 +228,7 @@ func assertPromoteRejectedEventContains(t *testing.T, evs []adapter.Event, wantP
 
 // TestLiveProofI1DiffGateRefusesViolationAndExportsCleanBranch proves the full Layer 4
 // pre-promote diff-gate under I1 placement (no OS jail — ONLY the diff-gate can catch it):
-//  1. Real tawl-native harness via replaymodel mutates docs/guide.md (ro) AND .git/hooks/pre-commit (denied)
+//  1. Real yoke-native harness via replaymodel mutates docs/guide.md (ro) AND .git/hooks/pre-commit (denied)
 //     -> ExportGit refuses with ErrPromotionRejected, emits C6 workspace.promote_rejected with BOTH violations,
 //     and never creates the target branch.
 //  2. Clean src/app.go edit passes Diff and ExportGit exports the exact verified snapshot tree
@@ -410,7 +410,7 @@ func TestLiveProofI2BwrapDefenseInDepthAndCleanBranchExport(t *testing.T) {
 	prereqs := prov.Prerequisites(ctx)
 	if !prereqs.Supported {
 		msg := "host lacks Linux I2 prerequisites: " + prereqs.Detail
-		if os.Getenv("TAWL_REQUIRE_JAIL_TESTS") == "1" {
+		if os.Getenv("YOKE_REQUIRE_JAIL_TESTS") == "1" {
 			t.Fatal(msg)
 		}
 		t.Skip(msg)
@@ -600,7 +600,7 @@ func TestLiveProofStaleFenceRejectionSnapshotAndExportGit(t *testing.T) {
 	defer func() { _ = wsStore.Close(ctx) }()
 
 	repo := initLiveProofRepo(t)
-	l1, err := ds.AcquireSessionLease("tawl-native:fence-live", "worker-old", "headless", 10*time.Second, curTime)
+	l1, err := ds.AcquireSessionLease("yoke-native:fence-live", "worker-old", "headless", 10*time.Second, curTime)
 	if err != nil {
 		t.Fatalf("AcquireSessionLease l1: %v", err)
 	}
@@ -618,7 +618,7 @@ func TestLiveProofStaleFenceRejectionSnapshotAndExportGit(t *testing.T) {
 
 	// Expire l1 and take over session lease as worker-new -> fence_token increments to 2.
 	curTime = curTime.Add(20 * time.Second)
-	l2, err := ds.AcquireSessionLease("tawl-native:fence-live", "worker-new", "headless", 30*time.Second, curTime)
+	l2, err := ds.AcquireSessionLease("yoke-native:fence-live", "worker-new", "headless", 30*time.Second, curTime)
 	if err != nil {
 		t.Fatalf("AcquireSessionLease l2: %v", err)
 	}

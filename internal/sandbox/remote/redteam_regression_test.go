@@ -12,11 +12,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/executor"
-	"github.com/tchoi2/tawl/internal/sandbox"
-	"github.com/tchoi2/tawl/internal/sandbox/remote"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver/fakedriver"
+	"github.com/tchoi2/yoke/internal/executor"
+	"github.com/tchoi2/yoke/internal/sandbox"
+	"github.com/tchoi2/yoke/internal/sandbox/remote"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver/fakedriver"
 )
 
 // mockHandler wraps fakedriver.Driver and lets tests override individual RPC responses
@@ -654,7 +654,7 @@ func TestRedteam_RemoteProviderDefeatedVectors(t *testing.T) {
 		}
 	})
 
-	// 5. Case-variant secret keys (anthropic_api_key, Aws_Secret_Access_Key, tawl_auth_token) are scrubbed.
+	// 5. Case-variant secret keys (anthropic_api_key, Aws_Secret_Access_Key, yoke_auth_token) are scrubbed.
 	t.Run("case_variant_secret_keys_scrubbed", func(t *testing.T) {
 		drv, err := fakedriver.New(fakedriver.DefaultConfig())
 		if err != nil {
@@ -668,7 +668,7 @@ func TestRedteam_RemoteProviderDefeatedVectors(t *testing.T) {
 			Env: map[string]string{
 				"anthropic_api_key":     "case-canary-1",
 				"Aws_Secret_Access_Key": "case-canary-2",
-				"tawl_auth_token":       "case-canary-3",
+				"yoke_auth_token":       "case-canary-3",
 				"github_token":          "case-canary-4",
 				"db_password":           "case-canary-5",
 				"SAFE_VAR":              "ok",
@@ -691,12 +691,12 @@ func TestRedteam_RemoteProviderDefeatedVectors(t *testing.T) {
 	})
 }
 
-// TestRedteam_RemoteProviderDriverSubprocessEnvAllowlistAndTawlStrip verifies
+// TestRedteam_RemoteProviderDriverSubprocessEnvAllowlistAndYokeStrip verifies
 // end-to-end through remote.NewProvider that the spawned driver binary receives
 // ONLY the minimal parent runtime allowlist (never parent daemon secrets or
-// TAWL_* authority vars) when DriverEnv is empty, and receives explicit backend
-// credentials while stripping all TAWL_* authority vars when DriverEnv is set.
-func TestRedteam_RemoteProviderDriverSubprocessEnvAllowlistAndTawlStrip(t *testing.T) {
+// YOKE_* authority vars) when DriverEnv is empty, and receives explicit backend
+// credentials while stripping all YOKE_* authority vars when DriverEnv is set.
+func TestRedteam_RemoteProviderDriverSubprocessEnvAllowlistAndYokeStrip(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -705,11 +705,11 @@ func TestRedteam_RemoteProviderDriverSubprocessEnvAllowlistAndTawlStrip(t *testi
 	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-parent-sentinel-12345")
 	t.Setenv("OPENAI_API_KEY", "sk-proj-parent-sentinel-12345")
 	t.Setenv("CUSTOM_PARENT_SECRET", "parent-top-secret")
-	t.Setenv("TAWL_AUTH_TOKEN", "tawl-daemon-secret")
-	t.Setenv("TAWL_TOKEN", "tawl-tok")
-	t.Setenv("TAWL_SOCKET", "/tmp/api.sock")
+	t.Setenv("YOKE_AUTH_TOKEN", "yoke-daemon-secret")
+	t.Setenv("YOKE_TOKEN", "yoke-tok")
+	t.Setenv("YOKE_SOCKET", "/tmp/api.sock")
 
-	// (a) Empty DriverEnv: driver receives PATH and ZERO parent secrets or TAWL_* vars.
+	// (a) Empty DriverEnv: driver receives PATH and ZERO parent secrets or YOKE_* vars.
 	t.Run("empty_driver_env", func(t *testing.T) {
 		dumpPath := filepath.Join(t.TempDir(), "remote-driver-env-a.txt")
 		prov, err := remote.NewProvider(remote.Config{
@@ -736,9 +736,9 @@ func TestRedteam_RemoteProviderDriverSubprocessEnvAllowlistAndTawlStrip(t *testi
 		}
 		for _, forbidden := range []string{
 			"ANTHROPIC_API_KEY=", "OPENAI_API_KEY=", "CUSTOM_PARENT_SECRET=",
-			"TAWL_AUTH_TOKEN=", "TAWL_TOKEN=", "TAWL_SOCKET=",
+			"YOKE_AUTH_TOKEN=", "YOKE_TOKEN=", "YOKE_SOCKET=",
 			"sk-ant-parent-sentinel", "sk-proj-parent-sentinel", "parent-top-secret",
-			"tawl-daemon-secret", "tawl-tok", "/tmp/api.sock",
+			"yoke-daemon-secret", "yoke-tok", "/tmp/api.sock",
 		} {
 			if strings.Contains(envText, forbidden) {
 				t.Errorf("remote.Provider driver env leaked %q", forbidden)
@@ -746,7 +746,7 @@ func TestRedteam_RemoteProviderDriverSubprocessEnvAllowlistAndTawlStrip(t *testi
 		}
 	})
 
-	// (b) Explicit DriverEnv: receives backend credential while stripping TAWL_* authority vars (incl. mixed-case).
+	// (b) Explicit DriverEnv: receives backend credential while stripping YOKE_* authority vars (incl. mixed-case).
 	t.Run("explicit_driver_env", func(t *testing.T) {
 		dumpPath := filepath.Join(t.TempDir(), "remote-driver-env-b.txt")
 		prov, err := remote.NewProvider(remote.Config{
@@ -754,10 +754,10 @@ func TestRedteam_RemoteProviderDriverSubprocessEnvAllowlistAndTawlStrip(t *testi
 			DriverArgs: []string{"--isolation", "I4", "--dump-env-file", dumpPath},
 			DriverEnv: []string{
 				"BACKEND_PROVIDER_API_KEY=provider-cred-ok",
-				"TAWL_AUTH_TOKEN=explicit-tawl-secret",
-				"tawl_auth_token=mixed-tawl-secret",
-				"TAWL_TOKEN=explicit-tawl-tok",
-				"TAWL_SOCKET=/tmp/explicit-api.sock",
+				"YOKE_AUTH_TOKEN=explicit-yoke-secret",
+				"yoke_auth_token=mixed-yoke-secret",
+				"YOKE_TOKEN=explicit-yoke-tok",
+				"YOKE_SOCKET=/tmp/explicit-api.sock",
 			},
 			MinIsolation:     "I4",
 			DisableKeepalive: true,
@@ -780,14 +780,14 @@ func TestRedteam_RemoteProviderDriverSubprocessEnvAllowlistAndTawlStrip(t *testi
 		}
 		for _, line := range strings.Split(strings.TrimSpace(envText), "\n") {
 			if idx := strings.IndexByte(line, '='); idx > 0 {
-				if strings.HasPrefix(strings.ToUpper(line[:idx]), "TAWL_") {
-					t.Errorf("remote.Provider explicit DriverEnv leaked TAWL_* authority var: %q", line)
+				if strings.HasPrefix(strings.ToUpper(line[:idx]), "YOKE_") {
+					t.Errorf("remote.Provider explicit DriverEnv leaked YOKE_* authority var: %q", line)
 				}
 			}
 		}
 		for _, forbidden := range []string{
 			"sk-ant-parent-sentinel", "sk-proj-parent-sentinel", "parent-top-secret",
-			"explicit-tawl-secret", "mixed-tawl-secret", "explicit-tawl-tok", "/tmp/explicit-api.sock",
+			"explicit-yoke-secret", "mixed-yoke-secret", "explicit-yoke-tok", "/tmp/explicit-api.sock",
 		} {
 			if strings.Contains(envText, forbidden) {
 				t.Errorf("remote.Provider driver env leaked %q", forbidden)

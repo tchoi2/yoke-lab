@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	DefaultAPIVersion = "fabric.tawl/v1"
+	DefaultAPIVersion = "fabric.yoke/v1"
 	DefaultKind       = "ViewProfile"
 
 	SourceBuiltin = "builtin"

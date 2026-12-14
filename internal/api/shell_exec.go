@@ -16,12 +16,12 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/authz"
-	"github.com/tchoi2/tawl/internal/orchestrator"
+	"github.com/tchoi2/yoke/internal/authz"
+	"github.com/tchoi2/yoke/internal/orchestrator"
 )
 
 // ShellUpgradeProtocol is the HTTP Upgrade protocol identifier negotiated on POST /v1/agents/{id}/shell.
-const ShellUpgradeProtocol = "tawl-pty/v1"
+const ShellUpgradeProtocol = "yoke-pty/v1"
 
 const (
 	maxShellFrameBytes                   = 1024 * 1024
@@ -40,7 +40,7 @@ type ShellOpenRequest struct {
 	Actor       string   `json:"actor,omitempty"`
 }
 
-// ShellFrame is a single NDJSON message exchanged over a hijacked tawl-pty/v1 connection.
+// ShellFrame is a single NDJSON message exchanged over a hijacked yoke-pty/v1 connection.
 //
 // Client -> Daemon types: "stdin", "resize", "heartbeat", "close"
 // Daemon -> Client types: "ready", "stdout", "warning", "heartbeat_ack", "error", "exit"
@@ -446,7 +446,7 @@ func (c *Client) ExecAgent(ctx context.Context, agentID string, req orchestrator
 	return out, err
 }
 
-// ShellStream wraps an upgraded full-duplex tawl-pty/v1 NDJSON stream to the daemon.
+// ShellStream wraps an upgraded full-duplex yoke-pty/v1 NDJSON stream to the daemon.
 type ShellStream struct {
 	Ready ShellFrame
 
@@ -472,7 +472,7 @@ func (c *Client) OpenAgentShell(ctx context.Context, agentID string, reqBody She
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("connect to %s: %w (is `tawl serve` running?)", c.Target(), err)
+		return nil, fmt.Errorf("connect to %s: %w (is `yoke serve` running?)", c.Target(), err)
 	}
 	if resp.StatusCode >= 400 {
 		defer resp.Body.Close()

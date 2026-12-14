@@ -14,18 +14,18 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/adapter/claudecode"
-	"github.com/tchoi2/tawl/internal/adapter/native"
-	"github.com/tchoi2/tawl/internal/adapter/opencode"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/executor"
-	"github.com/tchoi2/tawl/internal/orchestrator"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/sandbox/remote"
-	"github.com/tchoi2/tawl/internal/spec"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/workspace"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/adapter/claudecode"
+	"github.com/tchoi2/yoke/internal/adapter/native"
+	"github.com/tchoi2/yoke/internal/adapter/opencode"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/executor"
+	"github.com/tchoi2/yoke/internal/orchestrator"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/sandbox/remote"
+	"github.com/tchoi2/yoke/internal/spec"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/workspace"
 )
 
 // fakeStreamJSONClaudeScript is a self-contained python3 fake Claude Code stream-json
@@ -53,7 +53,7 @@ while i < len(args):
     else:
         i += 1
 
-home = os.environ.get("HOME", "/tmp/.tawl/home")
+home = os.environ.get("HOME", "/tmp/.yoke/home")
 sess_dir = os.path.join(home, ".claude", "sessions")
 os.makedirs(sess_dir, exist_ok=True)
 sess_file = os.path.join(sess_dir, f"{session_id}.jsonl")
@@ -377,7 +377,7 @@ func newRemoteModeBHarnessWithDriverArgs(
 			"--isolation", "I3",
 			"--no-suspend",
 			"--egress-profiles", "anthropic-model=pol-anthropic;npm-only=pol-npm",
-			"--gateway-ca-path", "/etc/ssl/certs/tawl-test-gateway-ca.pem",
+			"--gateway-ca-path", "/etc/ssl/certs/yoke-test-gateway-ca.pem",
 		}
 	}
 	prov, err := remote.NewProvider(remote.Config{
@@ -524,7 +524,7 @@ func waitForTaskCount(t *testing.T, ds *store.DaemonStore, agentID string, want 
 }
 
 const remoteModeBCCSpec = `
-api_version = "fabric.tawl/v1"
+api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 [metadata]
 name = "remote-cc"
@@ -775,7 +775,7 @@ func TestRemoteModeB_UsageRecordingAndBudgetEnforcement(t *testing.T) {
 
 func TestRemoteModeB_CapabilityEgressAndVersionPinGates(t *testing.T) {
 	loopbackSpec := `
-api_version = "fabric.tawl/v1"
+api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 [metadata]
 name = "remote-cc-loopback"
@@ -790,7 +790,7 @@ rw_paths = ["**"]
 permission_mode = "bypassPermissions"
 `
 	mismatchVerSpec := `
-api_version = "fabric.tawl/v1"
+api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 [metadata]
 name = "remote-cc-badver"
@@ -805,7 +805,7 @@ rw_paths = ["**"]
 permission_mode = "bypassPermissions"
 `
 	noVerSpec := `
-api_version = "fabric.tawl/v1"
+api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 [metadata]
 name = "remote-cc-nover"
@@ -1167,7 +1167,7 @@ func TestRemoteModeB_SentinelRealKeyNeverEntersSandboxAndMutantCatch(t *testing.
 	const sentinelKey = "sk-ant-SENTINEL-REAL-KEY-NEVER-ENTER-ZONE3-9f8e7d6c"
 	t.Setenv("ANTHROPIC_API_KEY", sentinelKey)
 	t.Setenv("OPENAI_API_KEY", "sk-openai-SENTINEL-NEVER-LEAK")
-	t.Setenv("TAWL_AUTH_TOKEN", "tawl-SENTINEL-TOKEN-NEVER-LEAK")
+	t.Setenv("YOKE_AUTH_TOKEN", "yoke-SENTINEL-TOKEN-NEVER-LEAK")
 
 	realDriverBin := buildFakeDriverBin(t)
 
@@ -1184,7 +1184,7 @@ func TestRemoteModeB_SentinelRealKeyNeverEntersSandboxAndMutantCatch(t *testing.
 			"--isolation", "I3",
 			"--no-suspend",
 			"--egress-profiles", "anthropic-model=pol-anthropic",
-			"--gateway-ca-path", "/etc/ssl/certs/tawl-test-gateway-ca.pem",
+			"--gateway-ca-path", "/etc/ssl/certs/yoke-test-gateway-ca.pem",
 		}
 
 		// Zero pre-sanitize tap: ProcOpener is left nil so ALL turns run through
@@ -1254,13 +1254,13 @@ func TestRemoteModeB_SentinelRealKeyNeverEntersSandboxAndMutantCatch(t *testing.
 				if em["ANTHROPIC_API_KEY"] != adapter.RemotePlaceholderAPIKey {
 					return fmt.Errorf("wire ANTHROPIC_API_KEY=%q want %q", em["ANTHROPIC_API_KEY"], adapter.RemotePlaceholderAPIKey)
 				}
-				if em["NODE_EXTRA_CA_CERTS"] != "/etc/ssl/certs/tawl-test-gateway-ca.pem" {
+				if em["NODE_EXTRA_CA_CERTS"] != "/etc/ssl/certs/yoke-test-gateway-ca.pem" {
 					return fmt.Errorf("wire NODE_EXTRA_CA_CERTS=%q want gateway CA path", em["NODE_EXTRA_CA_CERTS"])
 				}
-				if em["SSL_CERT_FILE"] != "/etc/ssl/certs/tawl-test-gateway-ca.pem" {
+				if em["SSL_CERT_FILE"] != "/etc/ssl/certs/yoke-test-gateway-ca.pem" {
 					return fmt.Errorf("wire SSL_CERT_FILE=%q want gateway CA path", em["SSL_CERT_FILE"])
 				}
-				if em["GIT_SSL_CAINFO"] != "/etc/ssl/certs/tawl-test-gateway-ca.pem" {
+				if em["GIT_SSL_CAINFO"] != "/etc/ssl/certs/yoke-test-gateway-ca.pem" {
 					return fmt.Errorf("wire GIT_SSL_CAINFO=%q want gateway CA path", em["GIT_SSL_CAINFO"])
 				}
 			}
@@ -1327,7 +1327,7 @@ func TestRemoteModeB_SentinelRealKeyNeverEntersSandboxAndMutantCatch(t *testing.
 			return err
 		}
 		grepRes, err := ex.Exec(h.ctx, executor.ExecReq{
-			Argv: []string{"sh", "-c", `grep -rn "SENTINEL" "$1" || true`, "tawl-grep-hh", homeDir},
+			Argv: []string{"sh", "-c", `grep -rn "SENTINEL" "$1" || true`, "yoke-grep-hh", homeDir},
 		})
 		if err != nil {
 			return err
@@ -1740,7 +1740,7 @@ with open(os.path.join(pkg_dir, "package.json"), "w") as pf:
 	if strings.HasSuffix(rec.HOME, "/home") {
 		t.Fatalf("npm install HOME %q must be an isolated temp dir, not harness home", rec.HOME)
 	}
-	if rec.NodeExtraCACerts != "/etc/ssl/certs/tawl-test-gateway-ca.pem" || rec.SSLCertFile != "/etc/ssl/certs/tawl-test-gateway-ca.pem" || rec.GitSSLCAInfo != "/etc/ssl/certs/tawl-test-gateway-ca.pem" {
+	if rec.NodeExtraCACerts != "/etc/ssl/certs/yoke-test-gateway-ca.pem" || rec.SSLCertFile != "/etc/ssl/certs/yoke-test-gateway-ca.pem" || rec.GitSSLCAInfo != "/etc/ssl/certs/yoke-test-gateway-ca.pem" {
 		t.Fatalf("expected gateway CA env forwarded to npm install, got NODE_EXTRA_CA_CERTS=%q SSL_CERT_FILE=%q GIT_SSL_CAINFO=%q", rec.NodeExtraCACerts, rec.SSLCertFile, rec.GitSSLCAInfo)
 	}
 	argLine := strings.Join(rec.Args, " ")
@@ -1777,7 +1777,7 @@ func TestRemoteModeB_S5_NeverForwardsHostAnthropicBase(t *testing.T) {
 	t.Setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:19999")
 
 	specNoBaseURL := `
-api_version = "fabric.tawl/v1"
+api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 [metadata]
 name = "remote-cc-nobase"
@@ -1798,7 +1798,7 @@ permission_mode = "bypassPermissions"
 		"--isolation", "I3",
 		"--no-suspend",
 		"--egress-profiles", "anthropic-model=pol-anthropic",
-		"--gateway-ca-path", "/etc/ssl/certs/tawl-test-gateway-ca.pem",
+		"--gateway-ca-path", "/etc/ssl/certs/yoke-test-gateway-ca.pem",
 	}
 
 	h := newRemoteModeBHarnessWithCustomProvider(t, map[string]string{
@@ -1854,7 +1854,7 @@ permission_mode = "bypassPermissions"
 //	    does not set NODE_EXTRA_CA_CERTS / SSL_CERT_FILE.
 func TestRemoteModeB_GatewayCAEnvAndFailClosedGate(t *testing.T) {
 	loopbackSpec := `
-api_version = "fabric.tawl/v1"
+api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 [metadata]
 name = "remote-cc-loopback"
@@ -1997,7 +1997,7 @@ func TestLocalModeB_MidTurnAndBetweenTurnsBudgetEnforcement(t *testing.T) {
 		t.Fatalf("claudecode.New: %v", err)
 	}
 	localSpec := `
-api_version = "fabric.tawl/v1"
+api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 [metadata]
 name = "local-cc"
@@ -2190,7 +2190,7 @@ func TestRemoteModeB_R2B1_ShutdownAndRecoveryPreservePostTurnWrites(t *testing.T
 		driverArgs := []string{
 			"--isolation", "I3", "--no-suspend",
 			"--egress-profiles", "anthropic-model=pol-anthropic",
-			"--gateway-ca-path", "/etc/ssl/certs/tawl-test-gateway-ca.pem",
+			"--gateway-ca-path", "/etc/ssl/certs/yoke-test-gateway-ca.pem",
 		}
 		prov, err := remote.NewProvider(remote.Config{
 			Name: "cloud", DriverBin: driverBin, DriverArgs: driverArgs,

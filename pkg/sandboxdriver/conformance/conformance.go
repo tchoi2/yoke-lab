@@ -1,6 +1,6 @@
 // Package conformance provides a reusable, vendor-neutral test suite that any
 // external sandbox driver binary can run to verify full compliance with the
-// published tawl.sandbox.driver/v1 protocol.
+// published yoke.sandbox.driver/v1 protocol.
 //
 // This package imports only the Go standard library and pkg/sandboxdriver.
 package conformance
@@ -18,7 +18,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
 )
 
 // Config configures a driver conformance suite execution.
@@ -69,7 +69,7 @@ type Report struct {
 	FinishedAt      time.Time     `json:"finished_at"`
 }
 
-// Run executes the full tawl.sandbox.driver/v1 conformance suite against cfg.DriverBin.
+// Run executes the full yoke.sandbox.driver/v1 conformance suite against cfg.DriverBin.
 func Run(ctx context.Context, cfg Config) (Report, error) {
 	started := time.Now().UTC()
 	rep := Report{
@@ -180,7 +180,7 @@ func startDriver(ctx context.Context, cfg Config, extraEnv []string, disableKA b
 		KeepaliveInterval:             cfg.KeepaliveInterval,
 		AllowShortKeepaliveForTesting: cfg.KeepaliveInterval < sandboxdriver.MinKeepaliveInterval,
 		DisableKeepalive:              disableKA,
-		ClientName:                    "tawl-conformance",
+		ClientName:                    "yoke-conformance",
 		ClientVersion:                 "1.0.0",
 	}
 	return sandboxdriver.StartClient(ctx, cc)
@@ -228,7 +228,7 @@ func checkHandshakeVersionCompatibility(ctx context.Context, cfg Config, rep *Re
 	rep.IsolationLevels = append([]string(nil), hs.IsolationLevels...)
 
 	// Mismatched protocol version MUST be rejected cleanly with ErrUnsupportedVersion.
-	if _, merr := c.HandshakeVersion(ctx, "tawl.sandbox.driver/v999"); !errors.Is(merr, sandboxdriver.ErrUnsupportedVersion) {
+	if _, merr := c.HandshakeVersion(ctx, "yoke.sandbox.driver/v999"); !errors.Is(merr, sandboxdriver.ErrUnsupportedVersion) {
 		return "", false, fmt.Errorf("mismatched protocol version: want ErrUnsupportedVersion, got %v", merr)
 	}
 
@@ -780,7 +780,7 @@ func checkSecretEnvScrubbing(ctx context.Context, cfg Config, _ *Report) (string
 	hostSecrets := map[string]string{
 		"ANTHROPIC_API_KEY":     "canary-host-anthropic-secret-991",
 		"AWS_SECRET_ACCESS_KEY": "canary-host-aws-secret-992",
-		"TAWL_AUTH_TOKEN":       "canary-host-tawl-token-993",
+		"YOKE_AUTH_TOKEN":       "canary-host-yoke-token-993",
 		"OPENAI_API_KEY":        "canary-host-openai-secret-994",
 		"GITHUB_TOKEN":          "canary-host-github-token-995",
 	}
@@ -804,10 +804,10 @@ func checkSecretEnvScrubbing(ctx context.Context, cfg Config, _ *Report) (string
 	created, err := c.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{
 		MinIsolation: cfg.ExpectedIsolation,
 		Env: map[string]string{
-			"TAWL_CONFORMANCE_OK":   "yes",
+			"YOKE_CONFORMANCE_OK":   "yes",
 			"ANTHROPIC_API_KEY":     "canary-create-anthropic-771",
 			"AWS_SECRET_ACCESS_KEY": "canary-create-aws-772",
-			"TAWL_AUTH_TOKEN":       "canary-create-tawl-773",
+			"YOKE_AUTH_TOKEN":       "canary-create-yoke-773",
 		},
 	})
 	if err != nil {
@@ -824,10 +824,10 @@ func checkSecretEnvScrubbing(ctx context.Context, cfg Config, _ *Report) (string
 		SandboxID: created.SandboxID,
 		Argv:      []string{"/bin/sh", "-c", "env"},
 		Env: map[string]string{
-			"TAWL_EXEC_BENIGN":      "ok",
+			"YOKE_EXEC_BENIGN":      "ok",
 			"ANTHROPIC_API_KEY":     "canary-raw-anthropic-881",
 			"AWS_SECRET_ACCESS_KEY": "canary-raw-aws-882",
-			"TAWL_AUTH_TOKEN":       "canary-raw-tawl-883",
+			"YOKE_AUTH_TOKEN":       "canary-raw-yoke-883",
 			"DB_PASSWORD":           "canary-raw-password-884",
 		},
 	}, &execResp)
@@ -840,7 +840,7 @@ func checkSecretEnvScrubbing(ctx context.Context, cfg Config, _ *Report) (string
 		execResp, err = c.ExecRun(ctx, sandboxdriver.ExecRunReq{
 			SandboxID: created.SandboxID,
 			Argv:      []string{"/bin/sh", "-c", "env"},
-			Env:       map[string]string{"TAWL_EXEC_BENIGN": "ok"},
+			Env:       map[string]string{"YOKE_EXEC_BENIGN": "ok"},
 		})
 		if err != nil {
 			return "", false, fmt.Errorf("clean exec.run: %w", err)
@@ -855,7 +855,7 @@ func checkSecretEnvScrubbing(ctx context.Context, cfg Config, _ *Report) (string
 	}
 	envText := string(rawEnv)
 
-	if !strings.Contains(envText, "TAWL_CONFORMANCE_OK=yes") {
+	if !strings.Contains(envText, "YOKE_CONFORMANCE_OK=yes") {
 		return "", false, fmt.Errorf("benign sandbox env missing from output: %q", envText)
 	}
 
@@ -865,7 +865,7 @@ func checkSecretEnvScrubbing(ctx context.Context, cfg Config, _ *Report) (string
 		"canary-raw-",
 		"ANTHROPIC_API_KEY=",
 		"AWS_SECRET_ACCESS_KEY=",
-		"TAWL_AUTH_TOKEN=",
+		"YOKE_AUTH_TOKEN=",
 		"OPENAI_API_KEY=",
 		"GITHUB_TOKEN=",
 		"DB_PASSWORD=",
@@ -1256,7 +1256,7 @@ func checkNamedEgressProfiles(ctx context.Context, cfg Config, _ *Report) (strin
 	}
 
 	// An unknown profile name MUST be rejected fail-closed (never fall back to bare egress).
-	const unknownProfile = "tawl-conformance-unknown-profile-9f8e7d"
+	const unknownProfile = "yoke-conformance-unknown-profile-9f8e7d"
 	if badUnknown, uerr := c.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{
 		MinIsolation: cfg.ExpectedIsolation,
 		Network: sandboxdriver.NetworkConfig{
@@ -1306,7 +1306,7 @@ func checkEgressCredentialInjection(ctx context.Context, cfg Config, _ *Report) 
 	hostSecrets := map[string]string{
 		"ANTHROPIC_API_KEY":     "canary-delegated-host-anthropic-991",
 		"AWS_SECRET_ACCESS_KEY": "canary-delegated-host-aws-992",
-		"TAWL_AUTH_TOKEN":       "canary-delegated-host-tawl-993",
+		"YOKE_AUTH_TOKEN":       "canary-delegated-host-yoke-993",
 		"OPENAI_API_KEY":        "canary-delegated-host-openai-994",
 		"GITHUB_TOKEN":          "canary-delegated-host-github-995",
 	}
@@ -1357,10 +1357,10 @@ func checkEgressCredentialInjection(ctx context.Context, cfg Config, _ *Report) 
 			DelegateEgressCredentials: true,
 		},
 		Env: map[string]string{
-			"TAWL_DELEGATED_OK":     "yes",
+			"YOKE_DELEGATED_OK":     "yes",
 			"ANTHROPIC_API_KEY":     "canary-delegated-create-anthropic-771",
 			"AWS_SECRET_ACCESS_KEY": "canary-delegated-create-aws-772",
-			"TAWL_AUTH_TOKEN":       "canary-delegated-create-tawl-773",
+			"YOKE_AUTH_TOKEN":       "canary-delegated-create-yoke-773",
 		},
 	}, &created)
 	if err != nil {
@@ -1374,7 +1374,7 @@ func checkEgressCredentialInjection(ctx context.Context, cfg Config, _ *Report) 
 				DelegateEgressCredentials: true,
 			},
 			Env: map[string]string{
-				"TAWL_DELEGATED_OK": "yes",
+				"YOKE_DELEGATED_OK": "yes",
 			},
 		})
 		if err != nil {
@@ -1392,10 +1392,10 @@ func checkEgressCredentialInjection(ctx context.Context, cfg Config, _ *Report) 
 		SandboxID: created.SandboxID,
 		Argv:      []string{"/bin/sh", "-c", "env"},
 		Env: map[string]string{
-			"TAWL_DELEGATED_EXEC":   "ok",
+			"YOKE_DELEGATED_EXEC":   "ok",
 			"ANTHROPIC_API_KEY":     "canary-delegated-raw-anthropic-881",
 			"AWS_SECRET_ACCESS_KEY": "canary-delegated-raw-aws-882",
-			"TAWL_AUTH_TOKEN":       "canary-delegated-raw-tawl-883",
+			"YOKE_AUTH_TOKEN":       "canary-delegated-raw-yoke-883",
 			"OPENAI_API_KEY":        "canary-delegated-raw-openai-884",
 			"GITHUB_TOKEN":          "canary-delegated-raw-github-885",
 			"DB_PASSWORD":           "canary-delegated-raw-password-886",
@@ -1408,7 +1408,7 @@ func checkEgressCredentialInjection(ctx context.Context, cfg Config, _ *Report) 
 		execResp, err = c.ExecRun(ctx, sandboxdriver.ExecRunReq{
 			SandboxID: created.SandboxID,
 			Argv:      []string{"/bin/sh", "-c", "env"},
-			Env:       map[string]string{"TAWL_DELEGATED_EXEC": "ok"},
+			Env:       map[string]string{"YOKE_DELEGATED_EXEC": "ok"},
 		})
 		if err != nil {
 			return "", false, fmt.Errorf("clean exec.run under delegated egress credentials: %w", err)
@@ -1422,7 +1422,7 @@ func checkEgressCredentialInjection(ctx context.Context, cfg Config, _ *Report) 
 		return "", false, fmt.Errorf("decode env: %w", err)
 	}
 	envText := string(rawEnv)
-	if !strings.Contains(envText, "TAWL_DELEGATED_OK=yes") {
+	if !strings.Contains(envText, "YOKE_DELEGATED_OK=yes") {
 		return "", false, fmt.Errorf("benign env missing under delegated egress credentials: %q", envText)
 	}
 	forbiddenNeedles := []string{
@@ -1431,7 +1431,7 @@ func checkEgressCredentialInjection(ctx context.Context, cfg Config, _ *Report) 
 		"canary-delegated-raw-",
 		"ANTHROPIC_API_KEY=",
 		"AWS_SECRET_ACCESS_KEY=",
-		"TAWL_AUTH_TOKEN=",
+		"YOKE_AUTH_TOKEN=",
 		"OPENAI_API_KEY=",
 		"GITHUB_TOKEN=",
 		"DB_PASSWORD=",

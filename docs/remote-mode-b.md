@@ -1,6 +1,6 @@
 # Remote Mode B (Claude Code)
 
-tawl runs Mode B (`claude-code`) managed agents inside remote `I3`/`I4` sandboxes without forking the adapter. The host keeps the adapter, state machine, event pipeline, and Zone 1 snapshot stores; the harness process itself runs inside the remote sandbox over `proc.spawn`.
+yoke runs Mode B (`claude-code`) managed agents inside remote `I3`/`I4` sandboxes without forking the adapter. The host keeps the adapter, state machine, event pipeline, and Zone 1 snapshot stores; the harness process itself runs inside the remote sandbox over `proc.spawn`.
 
 ## HarnessTransport seam
 
@@ -16,10 +16,10 @@ tawl runs Mode B (`claude-code`) managed agents inside remote `I3`/`I4` sandboxe
 Remote Mode B placement fails closed at spawn, wake, and rollover unless all of the following hold:
 
 1. **Driver `proc_spawn` capability**: the remote driver must advertise `capabilities.proc_spawn = true`. Drivers without it refuse `claude-code` with an unsupported remote harness error.
-2. **Egress profile required**: the agent must have a non-empty `egress_profile` (from `--egress-profile`, spec `execution.egress`, or driver `egress_profile`) that grants model access with gateway-injected credentials. Without an egress profile, tawl refuses spawn and wake with:
+2. **Egress profile required**: the agent must have a non-empty `egress_profile` (from `--egress-profile`, spec `execution.egress`, or driver `egress_profile`) that grants model access with gateway-injected credentials. Without an egress profile, yoke refuses spawn and wake with:
    `remote Mode B needs an egress profile that grants model access`
-   tawl never falls back to placing a real provider API key in sandbox environment variables.
-3. **Gateway CA discovery (required for egress profiles)**: Claude Code runs on Node, which ignores the OS CA store, and `git` requires `GIT_SSL_CAINFO` to trust an egress gateway MITM CA bundle. When launching with an `egress_profile`, the driver must report the injected egress gateway CA bundle path in `effective_egress.gateway_ca_path` (tawl never hardcodes a CA path). tawl sets `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, and `GIT_SSL_CAINFO` to that path in the remote harness environment (and in fallback `npm` installs), and also sets `GIT_SSL_CAINFO` on Mode A remote `exec` and interactive shell (`pty.open`) sessions whenever `effective_egress.gateway_ca_path` is reported. If a Mode B launch with an `egress_profile` receives an empty or invalid `gateway_ca_path`, launch fails closed with an actionable error.
+   yoke never falls back to placing a real provider API key in sandbox environment variables.
+3. **Gateway CA discovery (required for egress profiles)**: Claude Code runs on Node, which ignores the OS CA store, and `git` requires `GIT_SSL_CAINFO` to trust an egress gateway MITM CA bundle. When launching with an `egress_profile`, the driver must report the injected egress gateway CA bundle path in `effective_egress.gateway_ca_path` (yoke never hardcodes a CA path). yoke sets `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, and `GIT_SSL_CAINFO` to that path in the remote harness environment (and in fallback `npm` installs), and also sets `GIT_SSL_CAINFO` on Mode A remote `exec` and interactive shell (`pty.open`) sessions whenever `effective_egress.gateway_ca_path` is reported. If a Mode B launch with an `egress_profile` receives an empty or invalid `gateway_ca_path`, launch fails closed with an actionable error.
 4. **Loopback replay opt-in (testing only)**: setting `allow_loopback_replay = true` on a `[[sandbox.drivers]]` entry permits omitting `egress_profile` (and does not require `gateway_ca_path`) strictly when `execution.provider_base_url` is a loopback HTTP URL (`http://127.0.0.1:<port>`, `http://[::1]:<port>`, or `http://localhost:<port>`) pointing at a scripted replay server running inside the same sandbox. Non-loopback URLs still require an egress profile.
 
 ## Zero-credential remote environment
@@ -27,10 +27,10 @@ Remote Mode B placement fails closed at spawn, wake, and rollover unless all of 
 `RemoteProcTransport` never inherits host `os.Environ()` and strips host API keys, control-plane authority variables, and host home paths before overlaying transport-enforced variables:
 
 - `ANTHROPIC_BASE_URL`: resolved strictly from spec `execution.provider_base_url`, defaulting to `https://api.anthropic.com`. The host daemon's `anthropic_base` setting is never forwarded into remote sandboxes.
-- `ANTHROPIC_API_KEY=tawl-placeholder`: non-secret placeholder overwritten by the sandbox egress gateway on outbound model requests.
+- `ANTHROPIC_API_KEY=yoke-placeholder`: non-secret placeholder overwritten by the sandbox egress gateway on outbound model requests.
 - `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, and `GIT_SSL_CAINFO`: set to the driver-reported `effective_egress.gateway_ca_path` whenever an `egress_profile` is active (or whenever the driver reports a non-empty `gateway_ca_path`). Mode A remote `exec` and interactive shell (`pty.open`) sessions also receive `GIT_SSL_CAINFO` whenever `gateway_ca_path` is non-empty.
 - `IS_SANDBOX=1`: informs Claude Code it is executing inside an isolated `I3`/`I4` sandbox when container images run as UID 0.
-- `HOME=/tmp/.tawl/home` (plus `CLAUDE_CONFIG_DIR`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME` strictly beneath it).
+- `HOME=/tmp/.yoke/home` (plus `CLAUDE_CONFIG_DIR`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME` strictly beneath it).
 - Telemetry and auto-update disabled via Claude Code's documented environment variables:
   - `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`
   - `DISABLE_AUTOUPDATER=1`
@@ -41,25 +41,25 @@ Remote Mode B placement fails closed at spawn, wake, and rollover unless all of 
 
 Remote Mode B follows an image-first policy:
 
-1. **Preinstalled image (preferred)**: tawl probes `claude --version` (or the driver's `remote_claude_binary`) inside the sandbox using a fresh temporary `HOME`. When `execution.harness_version` (or driver `default_claude_version`) is set, the installed version must match the exact pinned semver or launch fails closed.
-2. **Hardened pinned fallback install**: if the image lacks `claude`, tawl runs the install **before** rehydrating the agent-controlled harness home, using a fresh temporary `HOME`, distinct empty temporary `NPM_CONFIG_USERCONFIG` and `NPM_CONFIG_GLOBALCONFIG` files, explicit `--registry https://registry.npmjs.org/`, `--ignore-scripts`, `--no-audit`, and `--no-fund`, into `/tmp/.tawl/npm-global`, and verifies both installed `package.json` metadata and `--version` match `<pinned>`. Note: the fallback install pins the exact package version (not a tarball SHA-512 integrity hash); prebuilding a pinned image is preferred for strict supply-chain integrity.
+1. **Preinstalled image (preferred)**: yoke probes `claude --version` (or the driver's `remote_claude_binary`) inside the sandbox using a fresh temporary `HOME`. When `execution.harness_version` (or driver `default_claude_version`) is set, the installed version must match the exact pinned semver or launch fails closed.
+2. **Hardened pinned fallback install**: if the image lacks `claude`, yoke runs the install **before** rehydrating the agent-controlled harness home, using a fresh temporary `HOME`, distinct empty temporary `NPM_CONFIG_USERCONFIG` and `NPM_CONFIG_GLOBALCONFIG` files, explicit `--registry https://registry.npmjs.org/`, `--ignore-scripts`, `--no-audit`, and `--no-fund`, into `/tmp/.yoke/npm-global`, and verifies both installed `package.json` metadata and `--version` match `<pinned>`. Note: the fallback install pins the exact package version (not a tarball SHA-512 integrity hash); prebuilding a pinned image is preferred for strict supply-chain integrity.
 3. **Unpinned installs refused**: missing versions, tags (`latest`, `next`), and semver ranges (`^`, `~`, `*`) are rejected.
 
 ## Isolated harness home snapshot and rehydrate
 
-Each remote Mode B agent gets a fresh, per-agent harness home at `/tmp/.tawl/home` inside its sandbox. It is never seeded from the host's `~/.claude` and is never shared across agents.
+Each remote Mode B agent gets a fresh, per-agent harness home at `/tmp/.yoke/home` inside its sandbox. It is never seeded from the host's `~/.claude` and is never shared across agents.
 
-- **Separate Zone 1 manifest root**: after each turn (and after graceful harness sleep), tawl captures `/tmp/.tawl/home` into its own content-addressed Zone 1 manifest root under `<data_dir>/remote-workspace-objects/harness-homes/<agent-id>/`. All sandbox-supplied SHA-256 digests are strictly validated as 64 lowercase hex characters, blobs are verified via `Lstat` + `O_NOFOLLOW` + bounded streaming reads, and restored modes mask setuid, setgid, and sticky bits. Transient tool caches under `HOME` (`.cache`, `.npm`, `.yarn`, `.pnpm-store`, `.bun`, `.cargo`, `.rustup`, `.m2`, `.gradle`, `go`, `node_modules`, `.local/share/uv`, `.local/share/virtualenv`, `.local/pipx`) are excluded so package builds do not exhaust the snapshot byte cap.
-- **No workspace bleed**: because the harness home is snapshotted outside the workspace git store, harness session files never appear in `tawl agents diff` or `tawl agents promote`.
-- **Safe rehydration across symlinks, read-only modes, and kind changes**: on wake into a fresh sandbox, tawl verifies and rehydrates the agent's Zone 1 harness home snapshot into `/tmp/.tawl/home` before starting `claude --resume <native_session_id>`. Rehydration replaces any conflicting pre-created directory, file, or symlink without following symlink targets, writes directories (`0700`) and files (`0600`) writable first, and applies final file modes and deepest-first directory modes (`0555`, `0400`, etc.) only after all writes complete.
+- **Separate Zone 1 manifest root**: after each turn (and after graceful harness sleep), yoke captures `/tmp/.yoke/home` into its own content-addressed Zone 1 manifest root under `<data_dir>/remote-workspace-objects/harness-homes/<agent-id>/`. All sandbox-supplied SHA-256 digests are strictly validated as 64 lowercase hex characters, blobs are verified via `Lstat` + `O_NOFOLLOW` + bounded streaming reads, and restored modes mask setuid, setgid, and sticky bits. Transient tool caches under `HOME` (`.cache`, `.npm`, `.yarn`, `.pnpm-store`, `.bun`, `.cargo`, `.rustup`, `.m2`, `.gradle`, `go`, `node_modules`, `.local/share/uv`, `.local/share/virtualenv`, `.local/pipx`) are excluded so package builds do not exhaust the snapshot byte cap.
+- **No workspace bleed**: because the harness home is snapshotted outside the workspace git store, harness session files never appear in `yoke agents diff` or `yoke agents promote`.
+- **Safe rehydration across symlinks, read-only modes, and kind changes**: on wake into a fresh sandbox, yoke verifies and rehydrates the agent's Zone 1 harness home snapshot into `/tmp/.yoke/home` before starting `claude --resume <native_session_id>`. Rehydration replaces any conflicting pre-created directory, file, or symlink without following symlink targets, writes directories (`0700`) and files (`0600`) writable first, and applies final file modes and deepest-first directory modes (`0555`, `0400`, etc.) only after all writes complete.
 - **Destroy invariant and post-quiesce snapshots**: `snapshot_pending` is persisted before the turn begins. Because a Mode B harness remains running between turns (so background Bash jobs or hooks can write after the turn boundary), idle sleep, retire, rollover, daemon shutdown, and leader-acquire recovery never silently destroy a running Mode B sandbox on a stale turn-boundary snapshot: they quiesce the harness (`Sleep`), then capture and verify a fresh workspace snapshot plus harness-home snapshot before destroying. If no leader fence is held or snapshotting fails, the sandbox is preserved in degraded posture (or retire requires `--discard-unsnapshotted` and records `work_lost` explicitly). Note: on retire, once retirement commits, Zone 1 workspace and harness-home snapshots are cleaned up (promote before retiring if you want to keep changes); and depending on the underlying sandbox driver's signal RPC, detached child processes that escaped the harness process group may outlive harness `Sleep` until the sandbox itself is destroyed.
 
 ## Usage accounting and budget enforcement
 
 Usage and cost are parsed from Claude Code's `stream-json` event stream and recorded on the agent and ledger for both local and remote Mode B:
 
-- **Between turns**: before starting or waking a turn, tawl checks per-agent `budget_usd` and daemon `daily_budget_usd`. Once reached, subsequent turns fail closed permanently (`budget_blocked`) and are never auto-retried.
-- **Mid-turn overrun**: as multi-step `assistant` frames stream in during a turn, the `claudecode` adapter emits `usage.step` deltas tracking the maximum cost per `message.id` across partial streaming frames, and tawl interrupts the active turn (`budget.overrun` event) if the agent's budget is exceeded before the next step runs.
+- **Between turns**: before starting or waking a turn, yoke checks per-agent `budget_usd` and daemon `daily_budget_usd`. Once reached, subsequent turns fail closed permanently (`budget_blocked`) and are never auto-retried.
+- **Mid-turn overrun**: as multi-step `assistant` frames stream in during a turn, the `claudecode` adapter emits `usage.step` deltas tracking the maximum cost per `message.id` across partial streaming frames, and yoke interrupts the active turn (`budget.overrun` event) if the agent's budget is exceeded before the next step runs.
 - **Limitations (honesty note)**:
   - Because the harness talks directly to the model endpoint, a single already-in-flight API request cannot be capped mid-response; enforcement stops any further steps within the turn and prevents subsequent turns.
   - Because Mode B usage and cost are self-reported by the harness over `stream-json`, Mode B budgets are advisory against a hostile agent inside the sandbox. Authoritative cost metering requires metering at the egress gateway.
@@ -67,7 +67,7 @@ Usage and cost are parsed from Claude Code's `stream-json` event stream and reco
 ## Example AgentSpec for remote Mode B
 
 ```toml
-api_version = "fabric.tawl/v1"
+api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 
 [metadata]

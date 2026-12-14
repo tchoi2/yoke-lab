@@ -17,11 +17,11 @@ import (
 
 	"golang.org/x/term"
 
-	"github.com/tchoi2/tawl/internal/api"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/engine"
-	"github.com/tchoi2/tawl/internal/sessionmanager"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/api"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/engine"
+	"github.com/tchoi2/yoke/internal/sessionmanager"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 const (
@@ -37,7 +37,7 @@ const (
 	ansiReset     = "\x1b[0m"
 )
 
-// InlineViewport implements TAWL's "Commit-Above-Viewport" scrollback-preserving renderer.
+// InlineViewport implements YOKE's "Commit-Above-Viewport" scrollback-preserving renderer.
 // Whenever a streaming block wraps past maxLiveLines (rows - 4), the top overflow lines are
 // permanently flushed into native terminal scrollback so ANSI cursor-up never corrupts history!
 type InlineViewport struct {
@@ -312,7 +312,7 @@ func RunLocalREPL(ctx context.Context, eng *engine.Engine, st *store.SessionStor
 		renderEventToViewport(vp, ev, eng.Cfg.Model)
 	}
 
-	fmt.Printf("%s⚡ TAWL Inline REPL%s — session %s%s%s (%s)\n", ansiBold, ansiReset, ansiCyan, meta.ID, ansiReset, meta.Cwd)
+	fmt.Printf("%s⚡ YOKE Inline REPL%s — session %s%s%s (%s)\n", ansiBold, ansiReset, ansiCyan, meta.ID, ansiReset, meta.Cwd)
 	fmt.Printf("%sCommands: /steer <msg>, /park <msg>, /compact, /status, /exit (Ctrl+C cancels active turn)%s\n\n", ansiDim, ansiReset)
 
 	var activeMu sync.Mutex
@@ -382,7 +382,7 @@ func RunLocalREPL(ctx context.Context, eng *engine.Engine, st *store.SessionStor
 }
 
 // RunSetupWizard walks a user through connecting Google Gemini, Anthropic Claude, or OpenAI API keys,
-// verifying each key (0 tokens) and saving to ~/.config/tawl/env (0600).
+// verifying each key (0 tokens) and saving to ~/.config/yoke/env (0600).
 func RunSetupWizard(ctx context.Context, cli *api.Client, in io.Reader, out io.Writer) error {
 	if in == nil {
 		in = os.Stdin
@@ -415,7 +415,7 @@ func RunSetupWizard(ctx context.Context, cli *api.Client, in io.Reader, out io.W
 		return strings.TrimSpace(ln)
 	}
 
-	_, _ = fmt.Fprintf(out, "\n%s🔑 TAWL Provider & API Key Setup%s\n", ansiBold, ansiReset)
+	_, _ = fmt.Fprintf(out, "\n%s🔑 YOKE Provider & API Key Setup%s\n", ansiBold, ansiReset)
 	_, _ = fmt.Fprintf(out, "%sKeys are verified (0 tokens) and saved locally with 0600 permissions in %s%s\n\n", ansiDim, config.DefaultEnvPath(), ansiReset)
 
 	if provs, err := cli.ListProviders(ctx); err == nil {
@@ -573,7 +573,7 @@ func renderTranscriptCatchup(out io.Writer, info api.InspectResponse) {
 	_, _ = fmt.Fprintln(out)
 }
 
-// RunSyncedTUI connects the inline TUI directly to the persistent TAWL daemon over api.sock,
+// RunSyncedTUI connects the inline TUI directly to the persistent YOKE daemon over api.sock,
 // keeping sessions, history, parked notes, and live token streams 100% synced with the Web UI.
 func RunSyncedTUI(ctx context.Context, cli *api.Client, opts SyncedTUIOptions) error {
 	in := opts.In
@@ -589,7 +589,7 @@ func RunSyncedTUI(ctx context.Context, cli *api.Client, opts SyncedTUIOptions) e
 	if !opts.Inline {
 		if inFile, okIn := in.(*os.File); okIn {
 			if outFile, okOut := out.(*os.File); okOut {
-				if term.IsTerminal(int(inFile.Fd())) && term.IsTerminal(int(outFile.Fd())) && os.Getenv("TAWL_LINE_TUI") == "" {
+				if term.IsTerminal(int(inFile.Fd())) && term.IsTerminal(int(outFile.Fd())) && os.Getenv("YOKE_LINE_TUI") == "" {
 					return RunSplitScreenTUI(ctx, cli, opts, inFile, outFile)
 				}
 			}
@@ -616,7 +616,7 @@ func RunSyncedTUI(ctx context.Context, cli *api.Client, opts SyncedTUIOptions) e
 	if modeLbl == "" {
 		modeLbl = "daemon connected"
 	}
-	_, _ = fmt.Fprintf(out, "%s⚡ TAWL Control Plane%s (%s)\n", ansiBold, ansiReset, modeLbl)
+	_, _ = fmt.Fprintf(out, "%s⚡ YOKE Control Plane%s (%s)\n", ansiBold, ansiReset, modeLbl)
 	if len(opts.WebURLs) > 0 {
 		_, _ = fmt.Fprintf(out, "   %sWeb UI :%s %s\n", ansiDim, ansiReset, strings.Join(opts.WebURLs, "  •  "))
 	}
@@ -639,10 +639,10 @@ func RunSyncedTUI(ctx context.Context, cli *api.Client, opts SyncedTUIOptions) e
 		}
 		if !opts.SkipSetupWizard {
 			if f, ok := in.(*os.File); ok && term.IsTerminal(int(f.Fd())) && !anyReady {
-				_, _ = fmt.Fprintf(out, "\n%sWelcome to TAWL! No model provider is configured yet — let's connect one:%s\n", ansiYellow, ansiReset)
+				_, _ = fmt.Fprintf(out, "\n%sWelcome to YOKE! No model provider is configured yet — let's connect one:%s\n", ansiYellow, ansiReset)
 				_ = RunSetupWizard(ctx, cli, in, out)
 			} else if !anyCloud {
-				_, _ = fmt.Fprintf(out, "   %s🔑 Tip :%s Type %s/keys%s (or run %stawl setup%s, or click %s🔑 Add API Keys%s in Web UI) to add Gemini/Claude/OpenAI keys.\n",
+				_, _ = fmt.Fprintf(out, "   %s🔑 Tip :%s Type %s/keys%s (or run %syoke setup%s, or click %s🔑 Add API Keys%s in Web UI) to add Gemini/Claude/OpenAI keys.\n",
 					ansiDim, ansiReset, ansiBold, ansiReset, ansiBold, ansiReset, ansiBold, ansiReset)
 			}
 		}
@@ -814,7 +814,7 @@ func RunSyncedTUI(ctx context.Context, cli *api.Client, opts SyncedTUIOptions) e
 					_ = cli.Cancel(ctx, aid)
 					vp.PrintCommittedLine(fmt.Sprintf("%s⏹ Sent cancel to session %s%s", ansiYellow, aid, ansiReset))
 				} else {
-					_, _ = fmt.Fprintf(out, "\n%s(Type /exit or Ctrl+D to close TUI; tawl.service keeps running)%s\n[%s]> ", ansiDim, ansiReset, aid)
+					_, _ = fmt.Fprintf(out, "\n%s(Type /exit or Ctrl+D to close TUI; yoke.service keeps running)%s\n[%s]> ", ansiDim, ansiReset, aid)
 				}
 			}
 		}()
@@ -842,7 +842,7 @@ func RunSyncedTUI(ctx context.Context, cli *api.Client, opts SyncedTUIOptions) e
 			return nil
 
 		case line == "/help":
-			_, _ = fmt.Fprintf(out, "%sCommands:\n  /keys [prov key]        Interactive API key setup wizard (or `/keys gemini AIza...`)\n  /sessions (/ls)         List Pinned, Needs Attention, Running & Recent sessions\n  /switch <id|#> (/s)     Switch active session by ID or [number]\n  /new [title]            Create new session synced with Web UI (900k compact)\n  /add-bot [slug] [tmpl]  Create new bot in ~/tawl/bots/<slug> (git init + first message)\n  /worktree [title]       Create git-worktree isolated session\n  /bot                    Switch to Chief-of-Staff (cos) bot\n  /model <id> [effort]    Change model & effort (e.g. /model gemini-4-neon xhigh)\n  /effort <lvl>           Change effort (minimal|low|medium|high|xhigh)\n  /details (/inbox)       Show session Usage, Inbox, Limits & Effective Compaction\n  /rename <title>         Rename current session\n  /pin | /unpin | /unread Pin, unpin, or mark session unread\n  /resume                 Resume a paused session\n  /steer [msg]            Promote queued message to steer (or send mid-turn steer)\n  /park <msg>             Park 0-token note for next run\n  /cancel                 Stop active run / settle paused session\n  /compact                Run 2-stage MEMORY.md flush + compaction\n  /archive                Archive current settled session\n  /web                    Print Web UI URL for current session\n  /status                 Show daemon semaphores & daily spend\n  /exit                   Close TUI (daemon & Web UI stay running)%s\n\n", ansiDim, ansiReset)
+			_, _ = fmt.Fprintf(out, "%sCommands:\n  /keys [prov key]        Interactive API key setup wizard (or `/keys gemini AIza...`)\n  /sessions (/ls)         List Pinned, Needs Attention, Running & Recent sessions\n  /switch <id|#> (/s)     Switch active session by ID or [number]\n  /new [title]            Create new session synced with Web UI (900k compact)\n  /add-bot [slug] [tmpl]  Create new bot in ~/yoke/bots/<slug> (git init + first message)\n  /worktree [title]       Create git-worktree isolated session\n  /bot                    Switch to Chief-of-Staff (cos) bot\n  /model <id> [effort]    Change model & effort (e.g. /model gemini-4-neon xhigh)\n  /effort <lvl>           Change effort (minimal|low|medium|high|xhigh)\n  /details (/inbox)       Show session Usage, Inbox, Limits & Effective Compaction\n  /rename <title>         Rename current session\n  /pin | /unpin | /unread Pin, unpin, or mark session unread\n  /resume                 Resume a paused session\n  /steer [msg]            Promote queued message to steer (or send mid-turn steer)\n  /park <msg>             Park 0-token note for next run\n  /cancel                 Stop active run / settle paused session\n  /compact                Run 2-stage MEMORY.md flush + compaction\n  /archive                Archive current settled session\n  /web                    Print Web UI URL for current session\n  /status                 Show daemon semaphores & daily spend\n  /exit                   Close TUI (daemon & Web UI stay running)%s\n\n", ansiDim, ansiReset)
 			continue
 
 		case line == "/keys" || line == "/setup" || line == "/auth":

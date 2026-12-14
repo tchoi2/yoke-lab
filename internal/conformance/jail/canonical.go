@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/config"
+	"github.com/tchoi2/yoke/internal/config"
 )
 
 type canonicalPath struct {
@@ -68,7 +68,7 @@ var bwrapBaseAllowlistRoots = []string{
 	"/tmp",
 	"/dev",
 	"/proc",
-	"/run/tawl",
+	"/run/yoke",
 }
 
 func pathWithinOrEqual(p, base string) bool {

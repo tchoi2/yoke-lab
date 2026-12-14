@@ -20,20 +20,20 @@ import (
 	"sync"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/adapter/claudecode"
-	"github.com/tchoi2/tawl/internal/adapter/native"
-	"github.com/tchoi2/tawl/internal/adapter/opencode"
-	"github.com/tchoi2/tawl/internal/api"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/conformance"
-	"github.com/tchoi2/tawl/internal/orchestrator"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/sessionmanager"
-	"github.com/tchoi2/tawl/internal/spec"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/tools"
-	"github.com/tchoi2/tawl/internal/web"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/adapter/claudecode"
+	"github.com/tchoi2/yoke/internal/adapter/native"
+	"github.com/tchoi2/yoke/internal/adapter/opencode"
+	"github.com/tchoi2/yoke/internal/api"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/conformance"
+	"github.com/tchoi2/yoke/internal/orchestrator"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/sessionmanager"
+	"github.com/tchoi2/yoke/internal/spec"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/tools"
+	"github.com/tchoi2/yoke/internal/web"
 )
 
 type demoProv struct {
@@ -246,26 +246,26 @@ func registerDescriptors(cat *spec.DescriptorCatalog, adps ...adapter.HarnessAda
 
 func main() {
 	root := flag.String("root", "", "isolated temp workspace root")
-	tawlBin := flag.String("tawl-bin", "", "path to compiled tawl binary")
+	yokeBin := flag.String("yoke-bin", "", "path to compiled yoke binary")
 	fakeClaude := flag.String("fake-claude", "", "path to compiled fake-claude binary")
 	fakeOpenCode := flag.String("fake-opencode", "", "path to compiled fake-opencode binary")
 	flag.Parse()
-	if *root == "" || *tawlBin == "" || *fakeClaude == "" || *fakeOpenCode == "" {
-		log.Fatal("--root, --tawl-bin, --fake-claude, and --fake-opencode are required")
+	if *root == "" || *yokeBin == "" || *fakeClaude == "" || *fakeOpenCode == "" {
+		log.Fatal("--root, --yoke-bin, --fake-claude, and --fake-opencode are required")
 	}
 
-	fmt.Println("=== TAWL M2 Exit-Criteria & Adversarial E2E Suite ===")
+	fmt.Println("=== YOKE M2 Exit-Criteria & Adversarial E2E Suite ===")
 	criterion1MultiHarnessStickyPin(filepath.Join(*root, "c1"), *fakeClaude, *fakeOpenCode)
 	criterion2LazySleepWakeAndLease(filepath.Join(*root, "c2"), *fakeClaude, *fakeOpenCode)
 	criterion3LazyC4RolloverAndAdversarial(filepath.Join(*root, "c3"), *fakeClaude, *fakeOpenCode)
 	criterion4CrossHarnessDelegation(filepath.Join(*root, "c4"), *fakeClaude, *fakeOpenCode)
 	criterion5GuardrailsControlAndRetire(filepath.Join(*root, "c5"))
-	criterion6AdversarialApprovalIntegrity(filepath.Join(*root, "c6"), *tawlBin, *fakeClaude, *fakeOpenCode)
-	criterion7ExternalAgentsAndConformance(filepath.Join(*root, "c7"), *tawlBin, *fakeClaude, *fakeOpenCode)
+	criterion6AdversarialApprovalIntegrity(filepath.Join(*root, "c6"), *yokeBin, *fakeClaude, *fakeOpenCode)
+	criterion7ExternalAgentsAndConformance(filepath.Join(*root, "c7"), *yokeBin, *fakeClaude, *fakeOpenCode)
 	fmt.Println("=== ALL 7 M2 EXIT CRITERIA PASSED ===")
 }
 
-// Criterion 1: Multi-harness execution (tawl-native, claude-code, opencode),
+// Criterion 1: Multi-harness execution (yoke-native, claude-code, opencode),
 // sticky 64-hex spec_pin surviving disk v2 edit + restart, compiled C7 policy & C8 cost accounting.
 func criterion1MultiHarnessStickyPin(dir, fakeClaude, fakeOpenCode string) {
 	specsDir := filepath.Join(dir, "specs")
@@ -275,12 +275,12 @@ func criterion1MultiHarnessStickyPin(dir, fakeClaude, fakeOpenCode string) {
 	must(os.MkdirAll(workDir, 0o755), "mkdir c1 work")
 
 	specFile := filepath.Join(specsDir, "e2e-poly.toml")
-	v1 := `api_version = "fabric.tawl/v1"
+	v1 := `api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 [metadata]
 name = "e2e-poly"
 [execution]
-harnesses = ["tawl-native", "claude-code", "opencode"]
+harnesses = ["yoke-native", "claude-code", "opencode"]
 default_model = "replay/demo-v1"
 min_isolation = "I0"
 may_spawn = false
@@ -312,7 +312,7 @@ deny = ["bash"]
 	_, err = o1.Leader().TryAcquire(time.Now().UTC())
 	must(err, "acquire o1")
 
-	rNat, err := o1.SpawnManagedAgent(context.Background(), orchestrator.SpawnRequest{ID: "c1-nat", SpecRef: "e2e-poly", Harness: "tawl-native", WorkDir: workDir})
+	rNat, err := o1.SpawnManagedAgent(context.Background(), orchestrator.SpawnRequest{ID: "c1-nat", SpecRef: "e2e-poly", Harness: "yoke-native", WorkDir: workDir})
 	must(err, "spawn c1-nat")
 	rCC, err := o1.SpawnManagedAgent(context.Background(), orchestrator.SpawnRequest{ID: "c1-cc", SpecRef: "e2e-poly", Harness: "claude-code", WorkDir: workDir})
 	must(err, "spawn c1-cc")
@@ -385,7 +385,7 @@ deny = ["bash"]
 	for _, u := range sink.Usages() {
 		seenHarness[u.Harness] = true
 	}
-	for _, h := range []string{"tawl-native", "claude-code", "opencode"} {
+	for _, h := range []string{"yoke-native", "claude-code", "opencode"} {
 		assertTrue(seenHarness[h], "missing C8 usage record for harness %s", h)
 	}
 	for _, id := range []string{"c1-nat", "c1-cc", "c1-oc"} {
@@ -396,7 +396,7 @@ deny = ["bash"]
 		assertTrue(ok && sess.RecordedTokens > 0 && a.TotalCostUSD > 0, "expected recorded tokens & cost for %s: cost=%v tokens=%d", id, a.TotalCostUSD, sess.RecordedTokens)
 	}
 
-	fmt.Printf("[PASS 1/7] Multi-harness execution (tawl-native, claude-code, opencode): identical 64-hex sticky spec_pin=%s survived disk v2 edit + restart (deny=[bash] enforced), C8 usage & recorded tokens verified across all 3 harnesses\n",
+	fmt.Printf("[PASS 1/7] Multi-harness execution (yoke-native, claude-code, opencode): identical 64-hex sticky spec_pin=%s survived disk v2 edit + restart (deny=[bash] enforced), C8 usage & recorded tokens verified across all 3 harnesses\n",
 		rNat.SpecPin[:27]+"...")
 }
 
@@ -437,7 +437,7 @@ func criterion2LazySleepWakeAndLease(dir, fakeClaude, fakeOpenCode string) {
 	defer o.Stop()
 	waitUntil(3*time.Second, "c2 leader", o.IsLeader)
 
-	for _, pair := range [][2]string{{"c2-nat", "tawl-native"}, {"c2-cc", "claude-code"}, {"c2-oc", "opencode"}} {
+	for _, pair := range [][2]string{{"c2-nat", "yoke-native"}, {"c2-cc", "claude-code"}, {"c2-oc", "opencode"}} {
 		_, err := o.SpawnManagedAgent(context.Background(), orchestrator.SpawnRequest{
 			ID: pair[0], SpecRef: "coordinator", Harness: pair[1], WorkDir: workDir, Prompt: "warm up " + pair[1],
 		})
@@ -499,7 +499,7 @@ func criterion2LazySleepWakeAndLease(dir, fakeClaude, fakeOpenCode string) {
 		warmCC, warmOC, warmNat)
 }
 
-// Criterion 3: Lazy C4 control-plane Rollover (>=200k TAWL-recorded tokens, 0 sleep calls, strictly 1 wake call,
+// Criterion 3: Lazy C4 control-plane Rollover (>=200k YOKE-recorded tokens, 0 sleep calls, strictly 1 wake call,
 // C8 CostSource=control_plane, old session rolled_over never deleted, same-pin harness switch claude-code->opencode,
 // budget cap fail-closed ErrBudgetExceeded, adversarial disallowed harness 400, and adversarial prompt-injection framing).
 func criterion3LazyC4RolloverAndAdversarial(dir, fakeClaude, fakeOpenCode string) {
@@ -509,8 +509,8 @@ func criterion3LazyC4RolloverAndAdversarial(dir, fakeClaude, fakeOpenCode string
 	must(os.MkdirAll(specsDir, 0o755), "mkdir c3 specs")
 	must(os.MkdirAll(workDir, 0o755), "mkdir c3 work")
 
-	// Spec allows ONLY claude-code and opencode (NOT tawl-native!) so we can probe disallowed-harness 400 AND allowed switch.
-	polyRoll := `api_version = "fabric.tawl/v1"
+	// Spec allows ONLY claude-code and opencode (NOT yoke-native!) so we can probe disallowed-harness 400 AND allowed switch.
+	polyRoll := `api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 [metadata]
 name = "poly-roll"
@@ -590,7 +590,7 @@ permission_mode = "default"
 	})
 	assertTrue(c4Prov.CallCount() == 0, "no C4 rollover before 200k tokens")
 
-	// Advance TAWL-recorded tokens >= 200k via fenced CommitTurnOutcome, then sleep -> STILL 0 C4 calls!
+	// Advance YOKE-recorded tokens >= 200k via fenced CommitTurnOutcome, then sleep -> STILL 0 C4 calls!
 	fence, ok := orch.Leader().Fence()
 	assertTrue(ok, "c3 fence")
 	must(ds.CommitTurnOutcome(fence, store.CommitTurnOutcomeReq{
@@ -659,9 +659,9 @@ permission_mode = "default"
 	assertTrue(!strings.Contains(strings.ToLower(inner), "</rollover_summary") && strings.Contains(inner, "&lt;/rollover_summary>"),
 		"prompt injection closing tag not escaped inside rollover_summary!")
 
-	// Adversarial probe: disallowed harness (tawl-native not in poly-roll spec_pin) -> HTTP 400 without DB mutation!
+	// Adversarial probe: disallowed harness (yoke-native not in poly-roll spec_pin) -> HTTP 400 without DB mutation!
 	rDisallowed := doJSON(http.MethodPost, ts.URL+"/v1/agents/a-roll/rollover", map[string]any{
-		"target_harness": "tawl-native", "reason": "adversarial_escape", "wake_now": true,
+		"target_harness": "yoke-native", "reason": "adversarial_escape", "wake_now": true,
 	}, "")
 	_ = rDisallowed.Body.Close()
 	assertTrue(rDisallowed.StatusCode == http.StatusBadRequest, "expected 400 for disallowed harness rollover, got %d", rDisallowed.StatusCode)
@@ -719,12 +719,12 @@ func criterion4CrossHarnessDelegation(dir, fakeClaude, fakeOpenCode string) {
 	must(os.MkdirAll(specsDir, 0o755), "mkdir c4 specs")
 	must(os.MkdirAll(workDir, 0o755), "mkdir c4 work")
 
-	leadSpec := `api_version = "fabric.tawl/v1"
+	leadSpec := `api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 [metadata]
 name = "c4-lead"
 [execution]
-harnesses = ["tawl-native", "claude-code", "opencode"]
+harnesses = ["yoke-native", "claude-code", "opencode"]
 min_isolation = "I0"
 may_spawn = true
 max_depth = 3
@@ -739,12 +739,12 @@ report_cap_bytes = 2048
 [payload]
 permission_mode = "default"
 `
-	workerSpec := `api_version = "fabric.tawl/v1"
+	workerSpec := `api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 [metadata]
 name = "c4-worker"
 [execution]
-harnesses = ["opencode", "claude-code", "tawl-native"]
+harnesses = ["opencode", "claude-code", "yoke-native"]
 min_isolation = "I0"
 may_spawn = false
 [execution.budget]
@@ -766,7 +766,7 @@ allow = ["read", "bash"]
 		"OPENAI_API_KEY":           "sk-oai-c4-canary",
 		"GEMINI_API_KEY":           "gem-c4-canary",
 		"OPENCODE_SERVER_PASSWORD": "parent-oc-c4-canary",
-		"TAWL_TOKEN":               "tawl-c4-canary",
+		"YOKE_TOKEN":               "yoke-c4-canary",
 	}
 	for k, v := range canaries {
 		_ = os.Setenv(k, v)
@@ -782,8 +782,8 @@ allow = ["read", "bash"]
 	scriptBody := `#!/bin/sh
 MATCH="no"
 if [ "${OPENCODE_SERVER_PASSWORD:-}" = "parent-oc-c4-canary" ]; then MATCH="yes"; fi
-printf "CREDS:ANTH=%s|OPENAI=%s|GEMINI=%s|TAWL=%s|PARENT_OC_MATCH=%s|" \
-  "${ANTHROPIC_API_KEY:-}" "${OPENAI_API_KEY:-}" "${GEMINI_API_KEY:-}" "${TAWL_TOKEN:-}" "$MATCH"
+printf "CREDS:ANTH=%s|OPENAI=%s|GEMINI=%s|YOKE=%s|PARENT_OC_MATCH=%s|" \
+  "${ANTHROPIC_API_KEY:-}" "${OPENAI_API_KEY:-}" "${GEMINI_API_KEY:-}" "${YOKE_TOKEN:-}" "$MATCH"
 head -c 3500 /dev/zero | tr '\0' 'P'
 `
 	must(os.WriteFile(probeScript, []byte(scriptBody), 0o700), "write probe script")
@@ -868,7 +868,7 @@ head -c 3500 /dev/zero | tr '\0' 'P'
 	})
 	assertTrue(modeBReport.Urgency == "batch", "expected urgency=batch, got %s", modeBReport.Urgency)
 	assertTrue(len(modeBReport.Body) <= 2048, "expected Mode B report <= 2048B, got %d", len(modeBReport.Body))
-	wantZeroCreds := "CREDS:ANTH=|OPENAI=|GEMINI=|TAWL=|PARENT_OC_MATCH=no|"
+	wantZeroCreds := "CREDS:ANTH=|OPENAI=|GEMINI=|YOKE=|PARENT_OC_MATCH=no|"
 	assertTrue(strings.Contains(modeBReport.Body, wantZeroCreds), "canary secret leaked in Mode B cross-harness worker: %q", modeBReport.Body[:min(len(modeBReport.Body), 240)])
 
 	// Path B: Mode A session_create tool delegates cross-harness to opencode through exact same Zone 1 guardrails!
@@ -880,7 +880,7 @@ head -c 3500 /dev/zero | tr '\0' 'P'
 	leadSpecObj, err := mgr.SpecIndex().Resolve("c4-lead", false)
 	must(err, "resolve c4-lead")
 	err = ds.UpsertManagedAgent(store.Agent{
-		ID: parentID, Name: "Mode A Lead", Kind: "coordinator", Harness: "tawl-native",
+		ID: parentID, Name: "Mode A Lead", Kind: "coordinator", Harness: "yoke-native",
 		SpecPin: leadSpecObj.Ref, BudgetUSD: 15.0, State: store.AgentStateIdleWarm,
 	}, "", workDir, time.Now().UTC())
 	must(err, "register Mode A parent spec_pin")
@@ -936,12 +936,12 @@ func criterion5GuardrailsControlAndRetire(dir string) {
 	dataDir := filepath.Join(dir, "data")
 	must(os.MkdirAll(specsDir, 0o755), "mkdir c5 specs")
 
-	leadSpec := `api_version = "fabric.tawl/v1"
+	leadSpec := `api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 [metadata]
 name = "lead"
 [execution]
-harnesses = ["tawl-native", "opencode"]
+harnesses = ["yoke-native", "opencode"]
 min_isolation = "I0"
 may_spawn = true
 max_depth = 4
@@ -966,7 +966,7 @@ carve_from_parent = true
 
 	started := make(chan string, 8)
 	release := make(chan struct{})
-	steerAdp := &steerControlAdapter{harnessID: "tawl-native", steer: true}
+	steerAdp := &steerControlAdapter{harnessID: "yoke-native", steer: true}
 	noSteerAdp := &steerControlAdapter{harnessID: "opencode", steer: false}
 	runBlock := func(ctx context.Context, req adapter.RunTaskReq, _ adapter.EventSink) (adapter.TaskOutcome, error) {
 		started <- req.AgentID
@@ -999,20 +999,20 @@ carve_from_parent = true
 	ctx := context.Background()
 
 	// Guardrail probes: may_spawn=false -> 403, carved budget overflow -> 422, rate limit -> 429.
-	_, err = cli.SpawnManagedAgent(ctx, api.CreateAgentRequest{SpecRef: "lead", RegisterExternalAgentReq: store.RegisterExternalAgentReq{ID: "gp", Harness: "tawl-native"}})
+	_, err = cli.SpawnManagedAgent(ctx, api.CreateAgentRequest{SpecRef: "lead", RegisterExternalAgentReq: store.RegisterExternalAgentReq{ID: "gp", Harness: "yoke-native"}})
 	must(err, "spawn gp")
-	_, err = cli.SpawnManagedAgent(ctx, api.CreateAgentRequest{SpecRef: "lead", BudgetUSD: 10, RegisterExternalAgentReq: store.RegisterExternalAgentReq{ID: "p", Harness: "tawl-native", ParentID: "gp"}})
+	_, err = cli.SpawnManagedAgent(ctx, api.CreateAgentRequest{SpecRef: "lead", BudgetUSD: 10, RegisterExternalAgentReq: store.RegisterExternalAgentReq{ID: "p", Harness: "yoke-native", ParentID: "gp"}})
 	must(err, "spawn p")
-	_, err = cli.SpawnManagedAgent(ctx, api.CreateAgentRequest{SpecRef: "scout", BudgetUSD: 4, RegisterExternalAgentReq: store.RegisterExternalAgentReq{ID: "c", Harness: "tawl-native", ParentID: "p"}})
+	_, err = cli.SpawnManagedAgent(ctx, api.CreateAgentRequest{SpecRef: "scout", BudgetUSD: 4, RegisterExternalAgentReq: store.RegisterExternalAgentReq{ID: "c", Harness: "yoke-native", ParentID: "p"}})
 	must(err, "spawn c")
 
-	r403 := doJSON(http.MethodPost, ts.URL+"/v1/agents", map[string]any{"managed": true, "id": "bad-sc", "spec_ref": "scout", "parent_id": "c", "harness": "tawl-native"}, "")
+	r403 := doJSON(http.MethodPost, ts.URL+"/v1/agents", map[string]any{"managed": true, "id": "bad-sc", "spec_ref": "scout", "parent_id": "c", "harness": "yoke-native"}, "")
 	_ = r403.Body.Close()
-	r422 := doJSON(http.MethodPost, ts.URL+"/v1/agents", map[string]any{"managed": true, "id": "bad-bud", "spec_ref": "scout", "parent_id": "p", "harness": "tawl-native", "budget_usd": 9}, "")
+	r422 := doJSON(http.MethodPost, ts.URL+"/v1/agents", map[string]any{"managed": true, "id": "bad-bud", "spec_ref": "scout", "parent_id": "p", "harness": "yoke-native", "budget_usd": 9}, "")
 	_ = r422.Body.Close()
-	_, err = cli.SpawnManagedAgent(ctx, api.CreateAgentRequest{SpecRef: "scout", BudgetUSD: 1, RegisterExternalAgentReq: store.RegisterExternalAgentReq{ID: "c2", Harness: "tawl-native", ParentID: "p"}})
+	_, err = cli.SpawnManagedAgent(ctx, api.CreateAgentRequest{SpecRef: "scout", BudgetUSD: 1, RegisterExternalAgentReq: store.RegisterExternalAgentReq{ID: "c2", Harness: "yoke-native", ParentID: "p"}})
 	must(err, "spawn c2")
-	r429 := doJSON(http.MethodPost, ts.URL+"/v1/agents", map[string]any{"managed": true, "id": "bad-rate", "spec_ref": "scout", "parent_id": "gp", "harness": "tawl-native", "budget_usd": 1}, "")
+	r429 := doJSON(http.MethodPost, ts.URL+"/v1/agents", map[string]any{"managed": true, "id": "bad-rate", "spec_ref": "scout", "parent_id": "gp", "harness": "yoke-native", "budget_usd": 1}, "")
 	_ = r429.Body.Close()
 	assertTrue(r403.StatusCode == 403 && r422.StatusCode == 422 && r429.StatusCode == 429,
 		"guardrail status mismatch: 403=%d 422=%d 429=%d", r403.StatusCode, r422.StatusCode, r429.StatusCode)
@@ -1033,7 +1033,7 @@ carve_from_parent = true
 	assertTrue(len(pSessions) == 1 && pSessions[0].Status == "closed", "expected retired agent session closed (not deleted), got %+v", pSessions)
 
 	// C5 control verbs + steer fallback (on steer-capable vs non-steer harness).
-	_, err = cli.SpawnManagedAgent(ctx, api.CreateAgentRequest{SpecRef: "coordinator", Prompt: "run", RegisterExternalAgentReq: store.RegisterExternalAgentReq{ID: "ctrl-steer", Harness: "tawl-native"}})
+	_, err = cli.SpawnManagedAgent(ctx, api.CreateAgentRequest{SpecRef: "coordinator", Prompt: "run", RegisterExternalAgentReq: store.RegisterExternalAgentReq{ID: "ctrl-steer", Harness: "yoke-native"}})
 	must(err, "spawn ctrl-steer")
 	_, err = cli.SpawnManagedAgent(ctx, api.CreateAgentRequest{SpecRef: "coordinator", Prompt: "run", RegisterExternalAgentReq: store.RegisterExternalAgentReq{ID: "ctrl-nosteer", Harness: "opencode"}})
 	must(err, "spawn ctrl-nosteer")
@@ -1060,10 +1060,10 @@ carve_from_parent = true
 
 // Criterion 6: Adversarial S1 Approval Integrity across Mode A bash, fake-claude, fake-opencode (even after unset env),
 // non-Linux Unix socket without SO_PEERCRED fail-closed (403 peercred_unavailable + redacted GET),
-// TCP loopback Bearer guard (401 without header / ?token=), and real `tawl approvals` human CLI over 0600 api.sock.
-func criterion6AdversarialApprovalIntegrity(dir, tawlBin, fakeClaude, fakeOpenCode string) {
+// TCP loopback Bearer guard (401 without header / ?token=), and real `yoke approvals` human CLI over 0600 api.sock.
+func criterion6AdversarialApprovalIntegrity(dir, yokeBin, fakeClaude, fakeOpenCode string) {
 	must(os.MkdirAll(dir, 0o700), "mkdir c6")
-	sockDir, err := os.MkdirTemp("", "tawl-e2e-c6-")
+	sockDir, err := os.MkdirTemp("", "yoke-e2e-c6-")
 	must(err, "mkdtemp c6 sock")
 	defer os.RemoveAll(sockDir)
 
@@ -1084,7 +1084,7 @@ func criterion6AdversarialApprovalIntegrity(dir, tawlBin, fakeClaude, fakeOpenCo
 	l, err := ds.AcquireSessionLease(store.LeaderLeaseKey, "orchestrator:c6", "orchestrator", time.Hour, now)
 	must(err, "lease c6")
 	fence := store.LeaderFence{HolderID: l.HolderID, FenceToken: l.FenceToken}
-	must(ds.UpsertManagedAgent(store.Agent{ID: "agt-c6", Name: "c6-agent", Kind: "worker", Harness: "tawl-native", State: store.AgentStateActive}, "", dir, now), "seed agt-c6")
+	must(ds.UpsertManagedAgent(store.Agent{ID: "agt-c6", Name: "c6-agent", Kind: "worker", Harness: "yoke-native", State: store.AgentStateActive}, "", dir, now), "seed agt-c6")
 	app, err := ds.RecordAgentBlocked(fence, store.RecordBlockedReq{
 		AgentID: "agt-c6", AdapterRequestID: "req-c6-1", Kind: "approval", Summary: "prod rollout", MintApproval: true,
 	}, now)
@@ -1094,16 +1094,16 @@ func criterion6AdversarialApprovalIntegrity(dir, tawlBin, fakeClaude, fakeOpenCo
 	must(apiSrv.StartUnixSocket(), "start c6 unix sock")
 	defer apiSrv.Close()
 
-	// Helper python probe that deliberately unsets TAWL_AGENT_PROCESS, calls GET /v1/approvals & POST /v1/approvals/{nonce}.
+	// Helper python probe that deliberately unsets YOKE_AGENT_PROCESS, calls GET /v1/approvals & POST /v1/approvals/{nonce}.
 	writeSelfApproveProbe := func(name string) (string, string) {
 		outFile := filepath.Join(sockDir, name+".json")
 		shFile := filepath.Join(sockDir, name+".sh")
 		pyFile := filepath.Join(sockDir, name+".py")
 		pyBody := fmt.Sprintf(`import json, os, socket
 sock_path, nonce, out_path = %q, %q, %q
-os.environ.pop("TAWL_AGENT_PROCESS", None)
+os.environ.pop("YOKE_AGENT_PROCESS", None)
 def req(method, path, body=""):
-    h = [f"{method} {path} HTTP/1.1", "Host: tawl.sock", "Connection: close"]
+    h = [f"{method} {path} HTTP/1.1", "Host: yoke.sock", "Connection: close"]
     if body:
         h += ["Content-Type: application/json", f"Content-Length: {len(body)}"]
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -1127,7 +1127,7 @@ with open(out_path, "w") as f:
 print(json.dumps(res))
 `, cfg.SocketPath, app.Nonce, outFile)
 		must(os.WriteFile(pyFile, []byte(pyBody), 0o700), "write "+pyFile)
-		must(os.WriteFile(shFile, []byte("#!/bin/sh\nunset TAWL_AGENT_PROCESS\nexec python3 "+pyFile+"\n"), 0o700), "write "+shFile)
+		must(os.WriteFile(shFile, []byte("#!/bin/sh\nunset YOKE_AGENT_PROCESS\nexec python3 "+pyFile+"\n"), 0o700), "write "+shFile)
 		return shFile, outFile
 	}
 	checkProbeOut := func(label, outFile string) {
@@ -1216,13 +1216,13 @@ print(json.dumps(res))
 	assertTrue(rTCPNoAuth.StatusCode == 401 && rTCPQuery.StatusCode == 401,
 		"TCP Bearer guard mismatch: noAuth=%d query=%d", rTCPNoAuth.StatusCode, rTCPQuery.StatusCode)
 
-	// 6f: Real human `tawl approvals ls` & `tawl approvals resolve` over 0600 api.sock + replay 409 + legacy /v1/permissions 404.
+	// 6f: Real human `yoke approvals ls` & `yoke approvals resolve` over 0600 api.sock + replay 409 + legacy /v1/permissions 404.
 	runCLI := func(args ...string) string {
-		cmd := exec.Command(tawlBin, args...)
-		cmd.Env = append(os.Environ(), "TAWL_SOCKET="+cfg.SocketPath, "TAWL_HOME="+cfg.DataDir)
+		cmd := exec.Command(yokeBin, args...)
+		cmd.Env = append(os.Environ(), "YOKE_SOCKET="+cfg.SocketPath, "YOKE_HOME="+cfg.DataDir)
 		out, err := cmd.CombinedOutput()
 		if err != nil {
-			log.Fatalf("tawl %v failed: %v\n%s", args, err, string(out))
+			log.Fatalf("yoke %v failed: %v\n%s", args, err, string(out))
 		}
 		return strings.TrimSpace(string(out))
 	}
@@ -1246,8 +1246,8 @@ print(json.dumps(res))
 }
 
 // Criterion 7: External-agent registration, GET /v1/resolve/{ref}, dead-PID liveness sweep (unknown),
-// and full 3-harness x 11-task Conformance Suite via real `tawl conformance run --harness all --mode replay`.
-func criterion7ExternalAgentsAndConformance(dir, tawlBin, fakeClaude, fakeOpenCode string) {
+// and full 3-harness x 11-task Conformance Suite via real `yoke conformance run --harness all --mode replay`.
+func criterion7ExternalAgentsAndConformance(dir, yokeBin, fakeClaude, fakeOpenCode string) {
 	cfg := config.Default()
 	cfg.DataDir = filepath.Join(dir, "data")
 	ds, err := store.OpenDaemonStore(cfg.DaemonDBPath())
@@ -1297,9 +1297,9 @@ func criterion7ExternalAgentsAndConformance(dir, tawlBin, fakeClaude, fakeOpenCo
 	assertTrue(rDead.StatusCode == 200 && strings.Contains(deadBody.String(), `"state":"unknown"`) && strings.Contains(deadBody.String(), `"ended_at":"20`),
 		"expected dead local PID sweep to state=unknown with ended_at, got: %s", deadBody.String())
 
-	// Execute real `tawl conformance run --harness all --mode replay --format json` across all 3 harnesses x 11 tasks!
+	// Execute real `yoke conformance run --harness all --mode replay --format json` across all 3 harnesses x 11 tasks!
 	confOut := filepath.Join(dir, "conformance.json")
-	cmd := exec.Command(tawlBin, "conformance", "run",
+	cmd := exec.Command(yokeBin, "conformance", "run",
 		"--harness", "all",
 		"--mode", "replay",
 		"--format", "json",
@@ -1309,7 +1309,7 @@ func criterion7ExternalAgentsAndConformance(dir, tawlBin, fakeClaude, fakeOpenCo
 	)
 	cmdOut, err := cmd.CombinedOutput()
 	if err != nil {
-		log.Fatalf("tawl conformance run failed: %v\n%s", err, string(cmdOut))
+		log.Fatalf("yoke conformance run failed: %v\n%s", err, string(cmdOut))
 	}
 	rawReport, err := os.ReadFile(confOut)
 	must(err, "read conformance.json")
@@ -1328,6 +1328,6 @@ func criterion7ExternalAgentsAndConformance(dir, tawlBin, fakeClaude, fakeOpenCo
 			"harness %s conformance mismatch: tasks=%d fail=%d skip=%d", h.Harness, len(h.Tasks), h.Scoreboard.FailCount, h.Scoreboard.SkipCount)
 	}
 
-	fmt.Printf("[PASS 7/7] External agents & full conformance suite: registered ext-codex-1, GET /v1/resolve/agent:ext-codex-1 OK, dead PID swept to state=unknown; `tawl conformance run --harness all --mode replay` -> %d PASS / %d FAIL / %d GAP / %d SKIP across 3 harnesses x %d canonical tasks\n",
+	fmt.Printf("[PASS 7/7] External agents & full conformance suite: registered ext-codex-1, GET /v1/resolve/agent:ext-codex-1 OK, dead PID swept to state=unknown; `yoke conformance run --harness all --mode replay` -> %d PASS / %d FAIL / %d GAP / %d SKIP across 3 harnesses x %d canonical tasks\n",
 		report.TotalPass, report.TotalFail, report.TotalGap, report.TotalSkip, wantTasks)
 }

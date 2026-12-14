@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 const (
@@ -130,8 +130,8 @@ type MaterializeReq struct {
 	// when RepoPath is empty; all MountPaths are validated for path traversal).
 	Bindings []RepoBinding `json:"bindings,omitempty"`
 
-	// IgnoreInternalDirs lists harness-only runtime directories (e.g. ".tawl",
-	// ".tawl-opencode", ".claude") excluded from working-tree snapshots.
+	// IgnoreInternalDirs lists harness-only runtime directories (e.g. ".yoke",
+	// ".yoke-opencode", ".claude") excluded from working-tree snapshots.
 	// ".git" is NEVER ignored from `.git/` internals checks even if listed here.
 	IgnoreInternalDirs []string `json:"ignore_internal_dirs,omitempty"`
 

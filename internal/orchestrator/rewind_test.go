@@ -14,16 +14,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/adapter/claudecode"
-	"github.com/tchoi2/tawl/internal/adapter/native"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/executor"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/sandbox/remote"
-	"github.com/tchoi2/tawl/internal/spec"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/workspace"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/adapter/claudecode"
+	"github.com/tchoi2/yoke/internal/adapter/native"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/executor"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/sandbox/remote"
+	"github.com/tchoi2/yoke/internal/spec"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/workspace"
 )
 
 var (
@@ -35,13 +35,13 @@ var (
 func buildRewindFakeDriverBin(t *testing.T) string {
 	t.Helper()
 	rewindFakeDriverOnce.Do(func() {
-		dir, err := os.MkdirTemp("", "tawl-rewind-fakedriver-*")
+		dir, err := os.MkdirTemp("", "yoke-rewind-fakedriver-*")
 		if err != nil {
 			rewindFakeDriverErr = err
 			return
 		}
-		bin := filepath.Join(dir, "tawl-fake-sandbox-driver")
-		cmd := exec.Command("go", "build", "-o", bin, "../../cmd/tawl-fake-sandbox-driver")
+		bin := filepath.Join(dir, "yoke-fake-sandbox-driver")
+		cmd := exec.Command("go", "build", "-o", bin, "../../cmd/yoke-fake-sandbox-driver")
 		if out, err := cmd.CombinedOutput(); err != nil {
 			rewindFakeDriverErr = fmt.Errorf("build fake driver: %w\n%s", err, string(out))
 			return
@@ -297,7 +297,7 @@ func setupLocalRewindOrchestrator(t *testing.T, prov provider.Provider) (*Orches
 	t.Cleanup(func() { _ = wsStore.Close(context.Background()) })
 
 	specsIdx := initRewindSpecIndex(t, map[string]string{
-		"local-worker.toml": `api_version = "fabric.tawl/v1"
+		"local-worker.toml": `api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 
 [metadata]
@@ -305,7 +305,7 @@ name = "local-worker"
 description = "Local Mode A worker"
 
 [execution]
-harnesses = ["tawl-native"]
+harnesses = ["yoke-native"]
 min_isolation = "I1"
 
 [payload]
@@ -342,7 +342,7 @@ permission_mode = "bypassPermissions"
 	res, err := orch.SpawnManagedAgent(context.Background(), SpawnRequest{
 		Name:    "local-rwd-agent",
 		SpecRef: "local-worker",
-		Harness: "tawl-native",
+		Harness: "yoke-native",
 		WorkDir: repo,
 	})
 	if err != nil {
@@ -646,7 +646,7 @@ func setupRemoteRewindOrchestratorWithDriverArgs(t *testing.T, prov provider.Pro
 	t.Cleanup(func() { _ = bStore.Close(context.Background()) })
 
 	specsIdx := initRewindSpecIndex(t, map[string]string{
-		"remote-worker.toml": `api_version = "fabric.tawl/v1"
+		"remote-worker.toml": `api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 
 [metadata]
@@ -654,7 +654,7 @@ name = "remote-worker"
 description = "Remote Mode A worker for rewind tests"
 
 [execution]
-harnesses = ["tawl-native"]
+harnesses = ["yoke-native"]
 min_isolation = "I3"
 
 [payload]
@@ -699,7 +699,7 @@ permission_mode = "bypassPermissions"
 	res, err := orch.SpawnManagedAgent(context.Background(), SpawnRequest{
 		Name:       "remote-rwd-agent",
 		SpecRef:    "remote-worker",
-		Harness:    "tawl-native",
+		Harness:    "yoke-native",
 		WorkDir:    repo,
 		Remote:     true,
 		DriverName: "fake-remote",
@@ -1533,13 +1533,13 @@ func TestSF2TransientVerifyFailureDoesNotMarkWorkLost(t *testing.T) {
 }
 
 // TestBAStartupRecoversLeftoverLocalRewindBackups verifies BA item 4:
-// On startup/leader acquisition, leftover `.tawl-rewind-backup-*` dirs in local agent worktrees
+// On startup/leader acquisition, leftover `.yoke-rewind-backup-*` dirs in local agent worktrees
 // are automatically recovered (or reported loudly in durable agent events when files collide).
 func TestBAStartupRecoversLeftoverLocalRewindBackups(t *testing.T) {
 	orch, dstore, agentID, repo := setupLocalRewindOrchestrator(t, &rewindScriptedProvider{})
 
 	// Drop a leftover backup dir with one missing file (auto-recovered) and verify durable event!
-	backupDir := filepath.Join(repo, ".tawl-rewind-backup-crash1")
+	backupDir := filepath.Join(repo, ".yoke-rewind-backup-crash1")
 	if err := os.MkdirAll(backupDir, 0o755); err != nil {
 		t.Fatal(err)
 	}

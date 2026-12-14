@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/discovery"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/discovery"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 func nodeMap(snap Snapshot) map[string]Node {
@@ -175,16 +175,16 @@ func TestExternalSessionAgentJoinAndExplicitParent(t *testing.T) {
 				ParentID: "agt-lead",
 			},
 			{
-				Agent: store.Agent{ID: "tawl-1", Name: "Native CoS", Harness: "tawl", Origin: store.AgentOriginManaged, ActiveSessionID: "tawl-1", State: store.AgentStateActive},
+				Agent: store.Agent{ID: "yoke-1", Name: "Native CoS", Harness: "yoke", Origin: store.AgentOriginManaged, ActiveSessionID: "yoke-1", State: store.AgentStateActive},
 			},
 			{
-				Agent:    store.Agent{ID: "tawl-2", Name: "Native Worker", Harness: "tawl", Origin: store.AgentOriginManaged, ActiveSessionID: "tawl-2", State: store.AgentStateIdle},
-				ParentID: "tawl-1",
+				Agent:    store.Agent{ID: "yoke-2", Name: "Native Worker", Harness: "yoke", Origin: store.AgentOriginManaged, ActiveSessionID: "yoke-2", State: store.AgentStateIdle},
+				ParentID: "yoke-1",
 			},
 		},
-		TawlSessions: []store.SessionIndexRow{
-			{SessionMeta: store.SessionMeta{ID: "tawl-1", Title: "Native CoS", Kind: store.KindBot, Cwd: "/tmp/t1"}, ActiveStatus: "running"},
-			{SessionMeta: store.SessionMeta{ID: "tawl-2", Title: "Native Worker", Kind: store.KindWorker, ParentSessionID: "tawl-1", Cwd: "/tmp/t2"}, ActiveStatus: "idle"},
+		YokeSessions: []store.SessionIndexRow{
+			{SessionMeta: store.SessionMeta{ID: "yoke-1", Title: "Native CoS", Kind: store.KindBot, Cwd: "/tmp/t1"}, ActiveStatus: "running"},
+			{SessionMeta: store.SessionMeta{ID: "yoke-2", Title: "Native Worker", Kind: store.KindWorker, ParentSessionID: "yoke-1", Cwd: "/tmp/t2"}, ActiveStatus: "idle"},
 		},
 		Options: BuildOptions{IncludeInferred: false, IncludeShells: true},
 	})
@@ -215,15 +215,15 @@ func TestExternalSessionAgentJoinAndExplicitParent(t *testing.T) {
 		t.Fatalf("unexpected headless external node: %+v", extHeadless)
 	}
 
-	// Exact explicit_parent edges exist for both pane-bound agents and native tawl sessions.
+	// Exact explicit_parent edges exist for both pane-bound agents and native yoke sessions.
 	if !hasEdge(snap, "pane:%10", "pane:%11", EdgeExplicitParent, ConfidenceExact) {
 		t.Fatalf("missing exact explicit_parent edge pane:%%10 -> pane:%%11")
 	}
-	if !hasEdge(snap, "tawl_session:tawl-1", "tawl_session:tawl-2", EdgeExplicitParent, ConfidenceExact) {
-		t.Fatalf("missing exact explicit_parent edge tawl_session:tawl-1 -> tawl_session:tawl-2")
+	if !hasEdge(snap, "yoke_session:yoke-1", "yoke_session:yoke-2", EdgeExplicitParent, ConfidenceExact) {
+		t.Fatalf("missing exact explicit_parent edge yoke_session:yoke-1 -> yoke_session:yoke-2")
 	}
-	if nm["tawl_session:tawl-1"].ParentID != "ns:tawl" || nm["tawl_session:tawl-2"].ParentID != "tawl_session:tawl-1" {
-		t.Fatalf("unexpected tawl parent links: t1=%q t2=%q", nm["tawl_session:tawl-1"].ParentID, nm["tawl_session:tawl-2"].ParentID)
+	if nm["yoke_session:yoke-1"].ParentID != "ns:yoke" || nm["yoke_session:yoke-2"].ParentID != "yoke_session:yoke-1" {
+		t.Fatalf("unexpected yoke parent links: t1=%q t2=%q", nm["yoke_session:yoke-1"].ParentID, nm["yoke_session:yoke-2"].ParentID)
 	}
 
 	// Status rollup and WaitingWindows rollup on tmux_session:dev!
@@ -420,7 +420,7 @@ func TestMissingTmuxGracefulFallback(t *testing.T) {
 		Host:          "devbox",
 		TmuxAvailable: false,
 		TmuxError:     "no server running",
-		TawlSessions: []store.SessionIndexRow{
+		YokeSessions: []store.SessionIndexRow{
 			{SessionMeta: store.SessionMeta{ID: "s1", Title: "Planner"}, ActiveStatus: "running"},
 		},
 		ExternalSessions: []discovery.ExternalSession{
@@ -435,7 +435,7 @@ func TestMissingTmuxGracefulFallback(t *testing.T) {
 	if snap.TmuxError != "no server running" {
 		t.Fatalf("unexpected TmuxError: %q", snap.TmuxError)
 	}
-	if snap.Summary.TawlSessions != 1 || snap.Summary.ExternalSessions != 1 || snap.Summary.WaitingCount != 1 || snap.Summary.ActiveCount != 1 {
+	if snap.Summary.YokeSessions != 1 || snap.Summary.ExternalSessions != 1 || snap.Summary.WaitingCount != 1 || snap.Summary.ActiveCount != 1 {
 		t.Fatalf("unexpected fallback summary: %+v", snap.Summary)
 	}
 }

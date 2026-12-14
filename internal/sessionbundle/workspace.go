@@ -15,10 +15,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/workspace"
+	"github.com/tchoi2/yoke/internal/workspace"
 )
 
-var defaultExportIgnoreInternalDirs = []string{".tawl", ".claude", ".tawl-opencode"}
+var defaultExportIgnoreInternalDirs = []string{".yoke", ".claude", ".yoke-opencode"}
 
 // WorkspaceCheckpoint identifies a verified historical workspace snapshot tree
 // recorded at a settled turn boundary (used for --at-turn N exports).
@@ -268,7 +268,7 @@ func exportWorkspaceBundle(ctx context.Context, params workspaceExportParams) (e
 		}
 		_ = os.Chmod(tmpBase, 0o700)
 	}
-	tmpStoreDir, err := os.MkdirTemp(tmpBase, "tawl-ws-export-*")
+	tmpStoreDir, err := os.MkdirTemp(tmpBase, "yoke-ws-export-*")
 	if err != nil {
 		return exportedWorkspace{}, fmt.Errorf("create temp workspace store dir: %w", err)
 	}
@@ -534,14 +534,14 @@ func copyTreeViaBundle(ctx context.Context, srcGitDir, dstGitDir, treeOID string
 	ts := strconv.FormatInt(now.Unix(), 10) + " +0000"
 	commitEnv := []string{
 		"GIT_DIR=" + srcGitDir,
-		"GIT_AUTHOR_NAME=tawl-exporter",
-		"GIT_AUTHOR_EMAIL=exporter@tawl.local",
+		"GIT_AUTHOR_NAME=yoke-exporter",
+		"GIT_AUTHOR_EMAIL=exporter@yoke.local",
 		"GIT_AUTHOR_DATE=" + ts,
-		"GIT_COMMITTER_NAME=tawl-exporter",
-		"GIT_COMMITTER_EMAIL=exporter@tawl.local",
+		"GIT_COMMITTER_NAME=yoke-exporter",
+		"GIT_COMMITTER_EMAIL=exporter@yoke.local",
 		"GIT_COMMITTER_DATE=" + ts,
 	}
-	commitOut, err := runHardenedGitEnvStdin(ctx, "", commitEnv, []byte("tawl checkpoint export\n"), "commit-tree", treeOID)
+	commitOut, err := runHardenedGitEnvStdin(ctx, "", commitEnv, []byte("yoke checkpoint export\n"), "commit-tree", treeOID)
 	if err != nil {
 		return fmt.Errorf("commit-tree checkpoint: %w", err)
 	}
@@ -919,14 +919,14 @@ func writeSingleTreeGitBundle(ctx context.Context, privateGitDir, treeOID, objFm
 	ts := strconv.FormatInt(now.Unix(), 10) + " +0000"
 	commitEnv := []string{
 		"GIT_DIR=" + privateGitDir,
-		"GIT_AUTHOR_NAME=tawl-exporter",
-		"GIT_AUTHOR_EMAIL=exporter@tawl.local",
+		"GIT_AUTHOR_NAME=yoke-exporter",
+		"GIT_AUTHOR_EMAIL=exporter@yoke.local",
 		"GIT_AUTHOR_DATE=" + ts,
-		"GIT_COMMITTER_NAME=tawl-exporter",
-		"GIT_COMMITTER_EMAIL=exporter@tawl.local",
+		"GIT_COMMITTER_NAME=yoke-exporter",
+		"GIT_COMMITTER_EMAIL=exporter@yoke.local",
 		"GIT_COMMITTER_DATE=" + ts,
 	}
-	commitOut, err := runHardenedGitEnvStdin(ctx, "", commitEnv, []byte("tawl session export snapshot\n"), "commit-tree", treeOID)
+	commitOut, err := runHardenedGitEnvStdin(ctx, "", commitEnv, []byte("yoke session export snapshot\n"), "commit-tree", treeOID)
 	if err != nil {
 		return fmt.Errorf("commit-tree export: %w", err)
 	}
@@ -1108,7 +1108,7 @@ func importWorkspaceBundle(
 		}
 		_ = os.Chmod(qBase, 0o700)
 	}
-	quarantineRoot, err := os.MkdirTemp(qBase, "tawl-import-quarantine-*")
+	quarantineRoot, err := os.MkdirTemp(qBase, "yoke-import-quarantine-*")
 	if err != nil {
 		return workspaceImportResult{}, noop, fmt.Errorf("create quarantine dir: %w", err)
 	}
@@ -1148,7 +1148,7 @@ func importWorkspaceBundle(
 	if commitOID == "" || !workspace.IsValidHexOID(commitOID, bundleFmt) {
 		return workspaceImportResult{}, noop, fmt.Errorf("%w: workspace.bundle unbundle did not yield a valid commit OID for %q", ErrHostileBundle, srcRef)
 	}
-	const quarantineRef = "refs/tawl/quarantine/import"
+	const quarantineRef = "refs/yoke/quarantine/import"
 	if _, rerr := runHardenedGit(ctx, quarantineRepo, "update-ref", "--no-deref", quarantineRef, commitOID); rerr != nil {
 		return workspaceImportResult{}, noop, fmt.Errorf("%w: bind quarantine ref: %v", ErrHostileBundle, rerr)
 	}
@@ -1183,18 +1183,18 @@ func importWorkspaceBundle(
 	// that single commit into validated.bundle so zero unvalidated objects can enter --repo.
 	ts := strconv.FormatInt(time.Now().UTC().Unix(), 10) + " +0000"
 	cleanCommitOut, cerr := runHardenedGitEnvStdin(ctx, quarantineRepo, []string{
-		"GIT_AUTHOR_NAME=tawl-importer",
-		"GIT_AUTHOR_EMAIL=importer@tawl.local",
+		"GIT_AUTHOR_NAME=yoke-importer",
+		"GIT_AUTHOR_EMAIL=importer@yoke.local",
 		"GIT_AUTHOR_DATE=" + ts,
-		"GIT_COMMITTER_NAME=tawl-importer",
-		"GIT_COMMITTER_EMAIL=importer@tawl.local",
+		"GIT_COMMITTER_NAME=yoke-importer",
+		"GIT_COMMITTER_EMAIL=importer@yoke.local",
 		"GIT_COMMITTER_DATE=" + ts,
-	}, []byte("tawl imported workspace snapshot\n"), "commit-tree", actualTreeOID)
+	}, []byte("yoke imported workspace snapshot\n"), "commit-tree", actualTreeOID)
 	if cerr != nil {
 		return workspaceImportResult{}, noop, fmt.Errorf("build validated snapshot commit: %w", cerr)
 	}
 	cleanCommitOID := strings.TrimSpace(string(cleanCommitOut))
-	const validatedRef = "refs/tawl/quarantine/validated"
+	const validatedRef = "refs/yoke/quarantine/validated"
 	if _, uerr := runHardenedGit(ctx, quarantineRepo, "update-ref", "--no-deref", validatedRef, cleanCommitOID); uerr != nil {
 		return workspaceImportResult{}, noop, fmt.Errorf("bind validated quarantine ref: %w", uerr)
 	}
@@ -1211,8 +1211,8 @@ func importWorkspaceBundle(
 		createdWtDir      string
 		createdBranch     string
 	)
-	importRef := "refs/tawl/imports/" + opts.ImportID
-	branchName := "tawl/import-" + opts.SessionID
+	importRef := "refs/yoke/imports/" + opts.ImportID
+	branchName := "yoke/import-" + opts.SessionID
 
 	rollback := func() {
 		bg := context.Background()

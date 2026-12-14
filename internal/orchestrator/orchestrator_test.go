@@ -12,12 +12,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/adapter/native"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/testutil/fakemodel"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/adapter/native"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/testutil/fakemodel"
 )
 
 type fakeAdapter struct {
@@ -182,8 +182,8 @@ func TestSingletonLeaderFailoverDBDerivedSlotsAndStaleRejection(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	adp1 := newFakeAdapter("tawl-native")
-	adp2 := newFakeAdapter("tawl-native")
+	adp1 := newFakeAdapter("yoke-native")
+	adp2 := newFakeAdapter("yoke-native")
 	drv1 := NewLocalPlacementDriver(ds1, t.TempDir(), adp1)
 	drv2 := NewLocalPlacementDriver(ds2, t.TempDir(), adp2)
 
@@ -296,7 +296,7 @@ func TestSingleInboxDebounceBatchQuorumIdempotencyAndPassive(t *testing.T) {
 		mu.Unlock()
 	}
 
-	adp := newFakeAdapter("tawl-native")
+	adp := newFakeAdapter("yoke-native")
 	drv := NewLocalPlacementDriver(ds, t.TempDir(), adp)
 	orch, err := New(Config{
 		Store:               ds,
@@ -312,7 +312,7 @@ func TestSingleInboxDebounceBatchQuorumIdempotencyAndPassive(t *testing.T) {
 
 	for _, id := range []string{"agt-idem", "agt-debounce", "agt-batch", "agt-passive"} {
 		if err := ds.UpsertManagedAgent(store.Agent{
-			ID: id, Name: id, Kind: "worker", Harness: "tawl-native", State: store.AgentStateSleeping,
+			ID: id, Name: id, Kind: "worker", Harness: "yoke-native", State: store.AgentStateSleeping,
 		}, "", "", nowFn()); err != nil {
 			t.Fatal(err)
 		}
@@ -430,7 +430,7 @@ func TestWakeStormSmoothingAndInteractivePriorityReservation(t *testing.T) {
 		releaseOnce.Do(func() { close(releaseWorkers) })
 	}
 
-	adp := newFakeAdapter("tawl-native")
+	adp := newFakeAdapter("yoke-native")
 	adp.onRun = func(ctx context.Context, req adapter.RunTaskReq, _ int) (adapter.TaskOutcome, error) {
 		isWorker := strings.HasPrefix(req.AgentID, "worker-")
 		mu.Lock()
@@ -490,7 +490,7 @@ func TestWakeStormSmoothingAndInteractivePriorityReservation(t *testing.T) {
 	for i := 0; i < 30; i++ {
 		id := fmt.Sprintf("worker-%02d", i)
 		if err := ds.UpsertManagedAgent(store.Agent{
-			ID: id, Name: id, Kind: "worker", Harness: "tawl-native", State: store.AgentStateSleeping,
+			ID: id, Name: id, Kind: "worker", Harness: "yoke-native", State: store.AgentStateSleeping,
 		}, "", "", now); err != nil {
 			t.Fatal(err)
 		}
@@ -530,7 +530,7 @@ func TestWakeStormSmoothingAndInteractivePriorityReservation(t *testing.T) {
 	// remain queued; it must start and complete inside a reserved interactive slot before releaseWorkers closes.
 	coordNow := time.Now().UTC()
 	if err := ds.UpsertManagedAgent(store.Agent{
-		ID: "coord-interactive", Name: "coord", Kind: "coordinator", Harness: "tawl-native", State: store.AgentStateSleeping,
+		ID: "coord-interactive", Name: "coord", Kind: "coordinator", Harness: "yoke-native", State: store.AgentStateSleeping,
 	}, "", "", coordNow); err != nil {
 		t.Fatal(err)
 	}
@@ -638,12 +638,12 @@ func TestLifecycleSleepingActiveIdleWarmSleepingZeroFDsAndParentReport(t *testin
 
 	now := time.Now().UTC()
 	if err := ds.UpsertManagedAgent(store.Agent{
-		ID: "owner-1", Name: "owner", Kind: "owner", Harness: "tawl-native", State: store.AgentStateSleeping,
+		ID: "owner-1", Name: "owner", Kind: "owner", Harness: "yoke-native", State: store.AgentStateSleeping,
 	}, "", workDir, now); err != nil {
 		t.Fatal(err)
 	}
 	if err := ds.UpsertManagedAgent(store.Agent{
-		ID: "worker-1", Name: "worker", Kind: "worker", Harness: "tawl-native", State: store.AgentStateSleeping,
+		ID: "worker-1", Name: "worker", Kind: "worker", Harness: "yoke-native", State: store.AgentStateSleeping,
 	}, "owner-1", workDir, now); err != nil {
 		t.Fatal(err)
 	}
@@ -705,7 +705,7 @@ func TestNoTurnReplayPreTurnReschedulingVsMidTurnFailure(t *testing.T) {
 		mu             sync.Mutex
 		blockedNotices []json.RawMessage
 	)
-	adp := newFakeAdapter("tawl-native")
+	adp := newFakeAdapter("yoke-native")
 	adp.onStart = func(_ context.Context, req adapter.StartOrWakeReq, call int) error {
 		if req.AgentID == "agt-preturn" && call == 1 {
 			return errors.New("transient spawn failure")
@@ -742,7 +742,7 @@ func TestNoTurnReplayPreTurnReschedulingVsMidTurnFailure(t *testing.T) {
 	now := time.Now().UTC()
 	for _, id := range []string{"agt-preturn", "agt-midturn"} {
 		if err := ds.UpsertManagedAgent(store.Agent{
-			ID: id, Name: id, Kind: "worker", Harness: "tawl-native", State: store.AgentStateSleeping,
+			ID: id, Name: id, Kind: "worker", Harness: "yoke-native", State: store.AgentStateSleeping,
 		}, "", "", now); err != nil {
 			t.Fatal(err)
 		}
@@ -823,7 +823,7 @@ func TestTransactionalOutboxRetryBackoffAndIdempotency(t *testing.T) {
 	}
 
 	flaky := &flakyOutboxDispatcher{failFirst: 2}
-	adp := newFakeAdapter("tawl-native")
+	adp := newFakeAdapter("yoke-native")
 	drv := NewLocalPlacementDriver(ds, t.TempDir(), adp)
 	orch, err := New(Config{
 		Store:             ds,
@@ -843,7 +843,7 @@ func TestTransactionalOutboxRetryBackoffAndIdempotency(t *testing.T) {
 	fence, _ := orch.Leader().Fence()
 
 	if err := ds.UpsertManagedAgent(store.Agent{
-		ID: "agt-outbox", Name: "outbox", Kind: "worker", Harness: "tawl-native", State: store.AgentStateActive,
+		ID: "agt-outbox", Name: "outbox", Kind: "worker", Harness: "yoke-native", State: store.AgentStateActive,
 	}, "", "", nowFn()); err != nil {
 		t.Fatal(err)
 	}

@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 type mockProvider struct {
@@ -37,7 +37,7 @@ func (m *mockProvider) GenerateStream(ctx context.Context, req provider.Generate
 
 func TestWorktreeWorkerNoticeHeartbeatAndNoDeadlock(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("TAWL_HOME", tmp)
+	t.Setenv("YOKE_HOME", tmp)
 	cfg := config.Default()
 	cfg.DataDir = filepath.Join(tmp, "data")
 	cfg.ToolLimit = 1 // Deliberately 1 to prove spawn_agent does NOT deadlock leaf tool_limit!
@@ -48,8 +48,8 @@ func TestWorktreeWorkerNoticeHeartbeatAndNoDeadlock(t *testing.T) {
 	_ = os.MkdirAll(repoDir, 0o755)
 	_ = os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("# App\n"), 0o644)
 	_ = exec.Command("git", "-C", repoDir, "init", "-b", "main").Run()
-	_ = exec.Command("git", "-C", repoDir, "config", "user.email", "test@tawl.local").Run()
-	_ = exec.Command("git", "-C", repoDir, "config", "user.name", "TAWL Test").Run()
+	_ = exec.Command("git", "-C", repoDir, "config", "user.email", "test@yoke.local").Run()
+	_ = exec.Command("git", "-C", repoDir, "config", "user.name", "YOKE Test").Run()
 	_ = exec.Command("git", "-C", repoDir, "add", ".").Run()
 	_ = exec.Command("git", "-C", repoDir, "commit", "-m", "init").Run()
 
@@ -66,7 +66,7 @@ func TestWorktreeWorkerNoticeHeartbeatAndNoDeadlock(t *testing.T) {
 			}
 
 			// Subagent call -> uses leaf tool `read` while parent is inside `spawn_agent` (deadlock test when ToolLimit=1!)
-			if strings.Contains(req.SystemPrompt, "focused TAWL subagent") {
+			if strings.Contains(req.SystemPrompt, "focused YOKE subagent") {
 				if !hasToolResp {
 					return provider.GenerateResult{
 						Parts:       []store.MessagePart{{FunctionCall: &store.FunctionCall{ID: "sub_read", Name: "read", Args: json.RawMessage(`{"path":"README.md"}`)}}},
@@ -179,7 +179,7 @@ func TestWorktreeWorkerNoticeHeartbeatAndNoDeadlock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if wrkMeta.WorktreeBranch != "tawl/wrk-1" || wrkMeta.Cwd == repoDir {
+	if wrkMeta.WorktreeBranch != "yoke/wrk-1" || wrkMeta.Cwd == repoDir {
 		t.Fatalf("expected isolated git worktree, got %+v", wrkMeta)
 	}
 
@@ -236,7 +236,7 @@ func TestWorktreeWorkerNoticeHeartbeatAndNoDeadlock(t *testing.T) {
 
 func TestParentModelInheritanceAndExplicitModelOverride(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("TAWL_HOME", tmp)
+	t.Setenv("YOKE_HOME", tmp)
 	cfg := config.Default()
 	cfg.DataDir = filepath.Join(tmp, "data")
 

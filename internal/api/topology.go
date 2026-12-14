@@ -8,10 +8,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/authz"
-	"github.com/tchoi2/tawl/internal/discovery"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/topology"
+	"github.com/tchoi2/yoke/internal/authz"
+	"github.com/tchoi2/yoke/internal/discovery"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/topology"
 )
 
 const defaultTopologyCacheTTL = 2 * time.Second
@@ -88,10 +88,10 @@ func (s *Server) collectTopologyInput(ctx context.Context, refresh bool) topolog
 		extSessions, _ = discovery.DiscoverClaudeCode(home, nil)
 	}
 
-	var tawlSessions []store.SessionIndexRow
+	var yokeSessions []store.SessionIndexRow
 	var agentInputs []topology.AgentInput
 	if s.mgr != nil {
-		tawlSessions, _ = s.mgr.ListSessions(false)
+		yokeSessions, _ = s.mgr.ListSessions(false)
 
 		extProcs, _ := s.mgr.ListActiveExternalProcesses()
 		extByAgent := make(map[string]store.ExternalProcessView, len(extProcs))
@@ -156,7 +156,7 @@ func (s *Server) collectTopologyInput(ctx context.Context, refresh bool) topolog
 		Panes:            panes,
 		ExternalSessions: extSessions,
 		Agents:           agentInputs,
-		TawlSessions:     tawlSessions,
+		YokeSessions:     yokeSessions,
 		GitResolver:      topology.NewGitResolver(),
 	}
 
@@ -186,14 +186,14 @@ func (s *Server) handleGetTopology(w http.ResponseWriter, r *http.Request) {
 		}
 		in.Agents = filteredAgents
 	}
-	if len(in.TawlSessions) > 0 {
-		filteredSessions := make([]store.SessionIndexRow, 0, len(in.TawlSessions))
-		for _, row := range in.TawlSessions {
+	if len(in.YokeSessions) > 0 {
+		filteredSessions := make([]store.SessionIndexRow, 0, len(in.YokeSessions))
+		for _, row := range in.YokeSessions {
 			if authz.Can(p, authz.VerbRead, sessionAuthzObject(row)) == nil {
 				filteredSessions = append(filteredSessions, row)
 			}
 		}
-		in.TawlSessions = filteredSessions
+		in.YokeSessions = filteredSessions
 	}
 	in.Options = topology.BuildOptions{
 		IncludeInferred: inferred,

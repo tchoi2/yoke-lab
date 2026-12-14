@@ -18,24 +18,24 @@ import (
 func TestSanitizeHarnessEnvStripsSecretsAndInjectsMarkers(t *testing.T) {
 	base := []string{
 		"PATH=/usr/bin:/bin",
-		"TAWL_SOCKET=/run/user/1000/tawl/api.sock",
-		"TAWL_TOKEN=secret-tok",
-		"TAWL_AUTH_TOKEN=secret-auth",
-		"TAWL_CONFIG=/tmp/cfg.toml",
-		"TAWL_HOME=/tmp/home",
-		"TAWL_DATA_DIR=/tmp/data",
-		"TAWL_SERVER=http://127.0.0.1:7070",
+		"YOKE_SOCKET=/run/user/1000/yoke/api.sock",
+		"YOKE_TOKEN=secret-tok",
+		"YOKE_AUTH_TOKEN=secret-auth",
+		"YOKE_CONFIG=/tmp/cfg.toml",
+		"YOKE_HOME=/tmp/home",
+		"YOKE_DATA_DIR=/tmp/data",
+		"YOKE_SERVER=http://127.0.0.1:7070",
 		"TMUX=/tmp/tmux",
 		"TMUX_PANE=%1",
 		"CLAUDECODE=1",
 		"OPENCODE_SERVER_PASSWORD=oldpw",
 		"KEEP_ME=yes",
 	}
-	// Policy.Env attempting to smuggle TAWL_SOCKET or clear TAWL_AGENT_PROCESS must be blocked/overridden.
+	// Policy.Env attempting to smuggle YOKE_SOCKET or clear YOKE_AGENT_PROCESS must be blocked/overridden.
 	extra := map[string]string{
-		"TAWL_SOCKET":        "/evil.sock",
-		"TAWL_AGENT_PROCESS": "0",
-		"TAWL_AGENT_TOKEN":   "spoof",
+		"YOKE_SOCKET":        "/evil.sock",
+		"YOKE_AGENT_PROCESS": "0",
+		"YOKE_AGENT_TOKEN":   "spoof",
 		"CUSTOM_KEY":         "val1",
 	}
 	got := SanitizeHarnessEnv(base, extra, []string{"OPENCODE_SERVER_PASSWORD"}, "agt-1", "real-tok-123")
@@ -46,8 +46,8 @@ func TestSanitizeHarnessEnvStripsSecretsAndInjectsMarkers(t *testing.T) {
 	}
 
 	for _, stripped := range []string{
-		"TAWL_SOCKET", "TAWL_TOKEN", "TAWL_AUTH_TOKEN", "TAWL_CONFIG",
-		"TAWL_HOME", "TAWL_DATA_DIR", "TAWL_SERVER", "TMUX", "TMUX_PANE",
+		"YOKE_SOCKET", "YOKE_TOKEN", "YOKE_AUTH_TOKEN", "YOKE_CONFIG",
+		"YOKE_HOME", "YOKE_DATA_DIR", "YOKE_SERVER", "TMUX", "TMUX_PANE",
 		"CLAUDECODE", "OPENCODE_SERVER_PASSWORD",
 	} {
 		if _, exists := envMap[stripped]; exists {
@@ -70,16 +70,16 @@ func TestStripCrossHarnessCredsRemovesProviderAndDaemonSecrets(t *testing.T) {
 		"GEMINI_API_KEY":           "AIza-1",
 		"GOOGLE_API_KEY":           "AIza-2",
 		"LOCAL_API_KEY":            "local-1",
-		"TAWL_TOKEN":               "tok-1",
-		"TAWL_AUTH_TOKEN":          "auth-1",
-		"TAWL_SOCKET":              "/tmp/api.sock",
-		"TAWL_AGENT_TOKEN":         "atok-1",
-		"TAWL_AGENT_PROCESS":       "1",
-		"TAWL_CONFIG":              "/tmp/cfg.toml",
-		"TAWL_HOME":                "/tmp/home",
-		"TAWL_DATA_DIR":            "/tmp/data",
-		"TAWL_SERVER":              "http://127.0.0.1:7070",
-		"TAWL_SPEC_REF":            "spec:worker@abc",
+		"YOKE_TOKEN":               "tok-1",
+		"YOKE_AUTH_TOKEN":          "auth-1",
+		"YOKE_SOCKET":              "/tmp/api.sock",
+		"YOKE_AGENT_TOKEN":         "atok-1",
+		"YOKE_AGENT_PROCESS":       "1",
+		"YOKE_CONFIG":              "/tmp/cfg.toml",
+		"YOKE_HOME":                "/tmp/home",
+		"YOKE_DATA_DIR":            "/tmp/data",
+		"YOKE_SERVER":              "http://127.0.0.1:7070",
+		"YOKE_SPEC_REF":            "spec:worker@abc",
 		"SAFE_VAR":                 "keep",
 	}
 	got := StripCrossHarnessCreds(in)
@@ -88,7 +88,7 @@ func TestStripCrossHarnessCredsRemovesProviderAndDaemonSecrets(t *testing.T) {
 			t.Fatalf("expected %s stripped from cross-harness env, got %+v", k, got)
 		}
 	}
-	if got["TAWL_SPEC_REF"] != "spec:worker@abc" || got["SAFE_VAR"] != "keep" {
+	if got["YOKE_SPEC_REF"] != "spec:worker@abc" || got["SAFE_VAR"] != "keep" {
 		t.Fatalf("expected non-secret policy vars preserved, got %+v", got)
 	}
 	if StripCrossHarnessCreds(nil) != nil {
@@ -221,7 +221,7 @@ func TestIsAgentProcessAncestryAndPeerCredLinux(t *testing.T) {
 		t.Fatalf("DB process PID ancestor walk failed: aid=%q rsn=%q ok=%v", aid, rsn, ok)
 	}
 
-	// 4. Secondary /proc/<pid>/environ marker test (untracked PID carrying TAWL_AGENT_TOKEN).
+	// 4. Secondary /proc/<pid>/environ marker test (untracked PID carrying YOKE_AGENT_TOKEN).
 	tok := GenerateToken()
 	RegisterToken(tok, "agt-env-only")
 	defer UnregisterToken(tok)

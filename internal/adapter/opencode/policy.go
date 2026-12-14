@@ -13,7 +13,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/tchoi2/tawl/internal/adapter"
+	"github.com/tchoi2/yoke/internal/adapter"
 )
 
 // ErrPolicyMismatchSharedServer is returned when StartOrWake targets an already-running
@@ -37,7 +37,7 @@ type PolicyRule struct {
 	Effect   string `json:"effect"` // "allow" | "deny"
 }
 
-// CompiledPolicy holds the compiled tawl-owned opencode.json document, its canonical
+// CompiledPolicy holds the compiled yoke-owned opencode.json document, its canonical
 // SHA-256 hash for shared-server compatibility enforcement, and per-session policy fields.
 type CompiledPolicy struct {
 	ConfigJSON         []byte
@@ -112,7 +112,7 @@ var (
 	}
 )
 
-// MapCanonicalToolNames maps a canonical/tawl tool name (case-insensitive) to the
+// MapCanonicalToolNames maps a canonical/yoke tool name (case-insensitive) to the
 // OpenCode v2.2.6 tool names it governs (e.g. Bash -> shell + bash, Edit/Write -> patch + edit + write).
 func MapCanonicalToolNames(name string) []string {
 	norm := strings.ToLower(strings.TrimSpace(name))
@@ -164,7 +164,7 @@ type workspacePolicySettings struct {
 	DeniedPaths []string `json:"denied_paths"`
 }
 
-// CompilePolicy compiles a Zone 1 PolicyProfile into a tawl-owned OpenCode v2.2.6
+// CompilePolicy compiles a Zone 1 PolicyProfile into a yoke-owned OpenCode v2.2.6
 // opencode.json document, deterministic server config hash, and per-session Permission.Ruleset.
 // Malformed MCPConfigJSON, SettingsJSON, or unknown PermissionMode fail closed.
 func CompilePolicy(p adapter.PolicyProfile) (CompiledPolicy, error) {

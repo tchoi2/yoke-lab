@@ -9,20 +9,20 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/api"
-	"github.com/tchoi2/tawl/internal/c9ingest"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/sessionmanager"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/api"
+	"github.com/tchoi2/yoke/internal/c9ingest"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/sessionmanager"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 // Regression test (F1): C9 ingest tokens MUST be rejected with 403 Forbidden on web.Server
 // (including loopback requests and /v1/approvals/{nonce}) regardless of Bearer scheme casing
-// ("bearer", "BEARER", "Bearer\t") or multi-value Authorization / X-Tawl-Wsd-Token / ?token= /
-// tawl_auth cookies.
+// ("bearer", "BEARER", "Bearer\t") or multi-value Authorization / X-Yoke-Wsd-Token / ?token= /
+// yoke_auth cookies.
 func TestRedTeam_Web_C9TokenBypassCaseAndMultiHeaderOnLoopbackAndApprovals(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("TAWL_HOME", tmp)
+	t.Setenv("YOKE_HOME", tmp)
 
 	cfg := config.Default()
 	cfg.DataDir = filepath.Join(tmp, "data")
@@ -61,7 +61,7 @@ func TestRedTeam_Web_C9TokenBypassCaseAndMultiHeaderOnLoopbackAndApprovals(t *te
 		ID:      "agt-victim",
 		Name:    "victim",
 		Kind:    "worker",
-		Harness: "tawl-native",
+		Harness: "yoke-native",
 		State:   store.AgentStateActive,
 	}, "", tmp, now); err != nil {
 		t.Fatal(err)
@@ -128,13 +128,13 @@ func TestRedTeam_Web_C9TokenBypassCaseAndMultiHeaderOnLoopbackAndApprovals(t *te
 			bypasses = append(bypasses, fmt.Sprintf("loopback dup Authorization %s %s -> HTTP %d (want 403)", tc.method, tc.path, rec2.Code))
 		}
 
-		// Duplicate X-Tawl-Wsd-Token header + duplicate ?token= query param + duplicate cookie.
+		// Duplicate X-Yoke-Wsd-Token header + duplicate ?token= query param + duplicate cookie.
 		req3 := httptest.NewRequest(tc.method, "http://127.0.0.1:7070"+tc.path+"?token=benign&token="+c9Tok, strings.NewReader(tc.body))
 		req3.RemoteAddr = "127.0.0.1:54321"
-		req3.Header.Add("X-Tawl-Wsd-Token", "benign")
-		req3.Header.Add("X-Tawl-Wsd-Token", c9Tok)
-		req3.AddCookie(&http.Cookie{Name: "tawl_auth", Value: "benign"})
-		req3.AddCookie(&http.Cookie{Name: "tawl_auth", Value: c9Tok})
+		req3.Header.Add("X-Yoke-Wsd-Token", "benign")
+		req3.Header.Add("X-Yoke-Wsd-Token", c9Tok)
+		req3.AddCookie(&http.Cookie{Name: "yoke_auth", Value: "benign"})
+		req3.AddCookie(&http.Cookie{Name: "yoke_auth", Value: c9Tok})
 		req3.Header.Set("Content-Type", "application/json")
 		rec3 := httptest.NewRecorder()
 		h.ServeHTTP(rec3, req3)

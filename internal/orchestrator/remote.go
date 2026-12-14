@@ -13,14 +13,14 @@ import (
 	"sync"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/executor"
-	"github.com/tchoi2/tawl/internal/sandbox/remote"
-	"github.com/tchoi2/tawl/internal/spec"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/workspace"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/executor"
+	"github.com/tchoi2/yoke/internal/sandbox/remote"
+	"github.com/tchoi2/yoke/internal/spec"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/workspace"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
 )
 
 var (
@@ -436,7 +436,7 @@ func (o *Orchestrator) shutdownOneRemoteSandbox(
 	} else if env.State == "degraded" && env.LastError != "" {
 		reason = env.LastError
 	}
-	fmt.Fprintf(os.Stderr, "tawl: WARNING: shutdown preserving unsnapshotted/degraded remote sandbox %q (agent=%s ref=%s disp=%s): %s\n",
+	fmt.Fprintf(os.Stderr, "yoke: WARNING: shutdown preserving unsnapshotted/degraded remote sandbox %q (agent=%s ref=%s disp=%s): %s\n",
 		ls.sandboxID, ls.agentID, ls.remoteRef, disp, reason)
 	if hasFence && isRemote {
 		nextState := "degraded"
@@ -1050,7 +1050,7 @@ func (o *Orchestrator) reconcileOneRemoteAgent(
 				if snapErr != nil {
 					reason = snapErr.Error()
 				}
-				fmt.Fprintf(os.Stderr, "tawl: WARNING: leader-acquire preserving unsnapshotted/degraded remote sandbox %q (agent=%s ref=%s): %s\n",
+				fmt.Fprintf(os.Stderr, "yoke: WARNING: leader-acquire preserving unsnapshotted/degraded remote sandbox %q (agent=%s ref=%s): %s\n",
 					targetID, row.Agent.ID, env.RemoteRef, reason)
 				if uerr := o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, targetID, firstNonEmpty(env.RemoteRef, targetID), "degraded", reason, now); uerr != nil {
 					o.checkLeaseLost(uerr)
@@ -1393,7 +1393,7 @@ func gitEnvC(extra ...string) []string {
 func (o *Orchestrator) remoteMemoryDir(agentID string) string {
 	root := strings.TrimSpace(o.cfg.MemoryRootDir)
 	if root == "" {
-		root = filepath.Join(os.TempDir(), "tawl-agent-memory")
+		root = filepath.Join(os.TempDir(), "yoke-agent-memory")
 	}
 	return filepath.Join(root, sanitizeDirComponent(agentID))
 }
@@ -1937,9 +1937,9 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 			EgressProfile: egressProfile,
 		},
 		Labels: map[string]string{
-			"tawl-agent-id":     agent.ID,
-			"tawl-workspace-id": env.WorkspaceID,
-			"tawl-env-id":       env.ID,
+			"yoke-agent-id":     agent.ID,
+			"yoke-workspace-id": env.WorkspaceID,
+			"yoke-env-id":       env.ID,
 		},
 	})
 	if err != nil {
@@ -2027,7 +2027,7 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 			return nil, wrapped
 		}
 		for _, w := range mh.Warnings {
-			fmt.Fprintf(os.Stderr, "tawl: WARNING: rehydrate agent %s workspace %s: %s\n", agent.ID, env.WorkspaceID, w)
+			fmt.Fprintf(os.Stderr, "yoke: WARNING: rehydrate agent %s workspace %s: %s\n", agent.ID, env.WorkspaceID, w)
 			if o.cfg.EventSink != nil {
 				o.cfg.EventSink.EmitEvent(adapter.Event{
 					SchemaVersion: adapter.SchemaVersionC6,
@@ -2454,7 +2454,7 @@ func (o *Orchestrator) snapshotBeforeTerminate(ctx context.Context, agt store.Ag
 	} else {
 		payload["error"] = snapErr.Error()
 		payload["work_lost"] = true
-		fmt.Fprintf(os.Stderr, "tawl: WARNING: best-effort snapshot before Terminate failed for agent %s (sandbox=%s): %v\n",
+		fmt.Fprintf(os.Stderr, "yoke: WARNING: best-effort snapshot before Terminate failed for agent %s (sandbox=%s): %v\n",
 			agentID, liveSbID, snapErr)
 		rawNotice, _ := json.Marshal(map[string]any{
 			"kind":         "terminate_snapshot_failed",
@@ -2812,7 +2812,7 @@ func (o *Orchestrator) PromoteAgentWorkspace(ctx context.Context, agentID string
 	}
 	targetRef := strings.TrimSpace(req.TargetRef)
 	if targetRef == "" && format == workspace.ExportFormatBranch {
-		targetRef = "tawl/" + detail.Agent.ID
+		targetRef = "yoke/" + detail.Agent.ID
 	}
 
 	pathPol := buildWorkspacePathPolicy(detail.Mount)

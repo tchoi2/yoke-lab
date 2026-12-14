@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/tchoi2/tawl/internal/conformance"
-	"github.com/tchoi2/tawl/internal/sandbox"
+	"github.com/tchoi2/yoke/internal/conformance"
+	"github.com/tchoi2/yoke/internal/sandbox"
 )
 
 // EvaluateProperty applies the mandatory M3 status rules across enforced probe

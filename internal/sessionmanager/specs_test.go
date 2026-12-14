@@ -7,14 +7,14 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/spec"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/spec"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 func TestManagerSpecIndexResolveAndCompile(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("TAWL_HOME", tmp)
+	t.Setenv("YOKE_HOME", tmp)
 
 	specsRepo := filepath.Join(tmp, "specs-repo")
 	if err := os.MkdirAll(specsRepo, 0o755); err != nil {
@@ -27,7 +27,7 @@ name = "deployer"
 description = "Release validation agent"
 
 [execution]
-harnesses = ["claude-code", "opencode", "tawl-native"]
+harnesses = ["claude-code", "opencode", "yoke-native"]
 default_model = "sonnet"
 min_isolation = "I0"
 may_spawn = false
@@ -54,8 +54,8 @@ deny = ["write"]
 	}
 	for _, args := range [][]string{
 		{"init"},
-		{"config", "user.email", "test@tawl.local"},
-		{"config", "user.name", "TAWL Test"},
+		{"config", "user.email", "test@yoke.local"},
+		{"config", "user.name", "YOKE Test"},
 		{"add", "deployer.toml"},
 		{"commit", "-m", "add deployer spec"},
 	} {
@@ -144,7 +144,7 @@ deny = ["write"]
 	}
 	dirtyLocal, err := mgr.CompileSpec(spec.CompileRequest{
 		SpecRef: "spec:deployer",
-		Harness: spec.HarnessTawlNative,
+		Harness: spec.HarnessYokeNative,
 		Remote:  false,
 	})
 	if err != nil {
@@ -155,7 +155,7 @@ deny = ["write"]
 	}
 	if _, err := mgr.CompileSpec(spec.CompileRequest{
 		SpecRef: "spec:deployer",
-		Harness: spec.HarnessTawlNative,
+		Harness: spec.HarnessYokeNative,
 		Remote:  true,
 	}); !errors.Is(err, spec.ErrDirtySpecRemote) {
 		t.Fatalf("expected ErrDirtySpecRemote on dirty spec with Remote=true, got %v", err)

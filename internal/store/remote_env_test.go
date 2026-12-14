@@ -55,7 +55,7 @@ func TestRemoteEnvironmentMigrationIdempotentAndRoundTrip(t *testing.T) {
 
 	// 3. Spawn a local agent (default EnvKindLocalDir) and a remote agent (EnvKindRemoteSandbox).
 	localDet, err := ds.SpawnManagedAgent(fence, SpawnManagedAgentReq{
-		Agent:          Agent{ID: "agt_local_1", Name: "local", Harness: "tawl-native", State: AgentStateIdleWarm},
+		Agent:          Agent{ID: "agt_local_1", Name: "local", Harness: "yoke-native", State: AgentStateIdleWarm},
 		WorkDir:        "/tmp/local-repo",
 		IsolationLevel: "I1",
 	}, now)
@@ -67,7 +67,7 @@ func TestRemoteEnvironmentMigrationIdempotentAndRoundTrip(t *testing.T) {
 	}
 
 	remoteDet, err := ds.SpawnManagedAgent(fence, SpawnManagedAgentReq{
-		Agent:           Agent{ID: "agt_remote_1", Name: "remote", Harness: "tawl-native", State: AgentStateSleeping},
+		Agent:           Agent{ID: "agt_remote_1", Name: "remote", Harness: "yoke-native", State: AgentStateSleeping},
 		WorkDir:         "/tmp/remote-repo",
 		EnvironmentKind: EnvKindRemoteSandbox,
 		DriverName:      "cloud",
@@ -235,7 +235,7 @@ func TestInboxFailedStateMigrationAndFailAgentQueuedInbox(t *testing.T) {
 			id TEXT PRIMARY KEY,
 			name TEXT NOT NULL DEFAULT '',
 			kind TEXT NOT NULL DEFAULT 'worker',
-			harness TEXT NOT NULL DEFAULT 'tawl-native',
+			harness TEXT NOT NULL DEFAULT 'yoke-native',
 			state TEXT NOT NULL DEFAULT 'sleeping',
 			active_session_id TEXT NOT NULL DEFAULT '',
 			founding_task_id TEXT NOT NULL DEFAULT '',
@@ -310,7 +310,7 @@ func TestListRemoteEnvironmentsWithErrors_IncludesPreSandboxFailFast(t *testing.
 	fence := LeaderFence{LeaseKey: LeaderLeaseKey, HolderID: lease.HolderID, FenceToken: lease.FenceToken}
 
 	det, err := ds.SpawnManagedAgent(fence, SpawnManagedAgentReq{
-		Agent:           Agent{ID: "agt_s1_failfast", Name: "failfast", Harness: "tawl-native", State: AgentStateSleeping},
+		Agent:           Agent{ID: "agt_s1_failfast", Name: "failfast", Harness: "yoke-native", State: AgentStateSleeping},
 		WorkDir:         "/tmp/broken-repo",
 		EnvironmentKind: EnvKindRemoteSandbox,
 		DriverName:      "cloud",

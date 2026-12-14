@@ -13,14 +13,14 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/executor"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/redact"
-	"github.com/tchoi2/tawl/internal/spec"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/tracker"
-	"github.com/tchoi2/tawl/internal/workspace"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/executor"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/redact"
+	"github.com/tchoi2/yoke/internal/spec"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/tracker"
+	"github.com/tchoi2/yoke/internal/workspace"
 )
 
 const tsLayout = "2006-01-02T15:04:05.000000000Z"
@@ -1356,7 +1356,7 @@ func isPermanentPreTurnError(err error) bool {
 func (o *Orchestrator) handlePreTurnFailure(fence store.LeaderFence, agent store.Agent, launchErr error) {
 	now := o.now()
 	if errors.Is(launchErr, ErrRemoteReapPending) {
-		fmt.Fprintf(os.Stderr, "tawl: agent %s pre-turn deferred (reap_pending): %v\n", agent.ID, launchErr)
+		fmt.Fprintf(os.Stderr, "yoke: agent %s pre-turn deferred (reap_pending): %v\n", agent.ID, launchErr)
 		// Optional nit: do not burn MaxRescheduleAttempts while awaiting ProcessPendingRemoteReapsOnce.
 		if err := o.cfg.Store.TransitionAgentState(fence, agent.ID, store.AgentStateRescheduling, "", nil, now); err != nil {
 			o.checkLeaseLost(err)
@@ -1384,7 +1384,7 @@ func (o *Orchestrator) handlePreTurnFailure(fence store.LeaderFence, agent store
 		attempt := o.rescheduleAttempts[agent.ID]
 		o.mu.Unlock()
 
-		fmt.Fprintf(os.Stderr, "tawl: agent %s pre-turn failure (attempt %d/%d): %v\n",
+		fmt.Fprintf(os.Stderr, "yoke: agent %s pre-turn failure (attempt %d/%d): %v\n",
 			agent.ID, attempt, o.cfg.MaxRescheduleAttempts, launchErr)
 
 		if attempt <= o.cfg.MaxRescheduleAttempts {
@@ -1399,9 +1399,9 @@ func (o *Orchestrator) handlePreTurnFailure(fence store.LeaderFence, agent store
 			return
 		}
 	} else if permanent {
-		fmt.Fprintf(os.Stderr, "tawl: agent %s permanent pre-turn failure (fail-fast, cause=%s): %v\n", agent.ID, cause, launchErr)
+		fmt.Fprintf(os.Stderr, "yoke: agent %s permanent pre-turn failure (fail-fast, cause=%s): %v\n", agent.ID, cause, launchErr)
 	} else {
-		fmt.Fprintf(os.Stderr, "tawl: agent %s auto-retry pre-turn failure (cause=%s): %v\n", agent.ID, cause, launchErr)
+		fmt.Fprintf(os.Stderr, "yoke: agent %s auto-retry pre-turn failure (cause=%s): %v\n", agent.ID, cause, launchErr)
 	}
 
 	// Terminal pre-turn failure (permanent error or transient retries exhausted):

@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/api"
-	"github.com/tchoi2/tawl/internal/orchestrator"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/api"
+	"github.com/tchoi2/yoke/internal/orchestrator"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 func TestAgentAttachApp_RewindPickerTriggersTimingOverlayAndSanitization(t *testing.T) {
@@ -81,7 +81,7 @@ func TestAgentAttachApp_RewindPickerTriggersTimingOverlayAndSanitization(t *test
 			})
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/agents/agt_rwd":
 			_ = json.NewEncoder(w).Encode(store.AgentDetail{
-				Agent: store.Agent{ID: "agt_rwd", Name: "rwd-worker", State: store.AgentStateSleeping, Harness: "tawl-native"},
+				Agent: store.Agent{ID: "agt_rwd", Name: "rwd-worker", State: store.AgentStateSleeping, Harness: "yoke-native"},
 			})
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/agents/agt_rwd/logs":
 			_ = json.NewEncoder(w).Encode(api.AgentLogsResponse{AgentID: "agt_rwd"})
@@ -93,7 +93,7 @@ func TestAgentAttachApp_RewindPickerTriggersTimingOverlayAndSanitization(t *test
 
 	cli := api.NewRemoteClient(ts.URL, "")
 	app := NewAgentAttachApp(cli, store.AgentDetail{
-		Agent: store.Agent{ID: "agt_rwd", Name: "rwd-worker", State: store.AgentStateIdleWarm, Harness: "tawl-native"},
+		Agent: store.Agent{ID: "agt_rwd", Name: "rwd-worker", State: store.AgentStateIdleWarm, Harness: "yoke-native"},
 	}, nil)
 	app.SetNowFunc(func() time.Time { return curTime })
 	// Run async callbacks synchronously for deterministic test assertions.
@@ -271,7 +271,7 @@ func TestRewindPickerConversationOnlyUndoRedoHint(t *testing.T) {
 			})
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/agents/agt_conv":
 			_ = json.NewEncoder(w).Encode(store.AgentDetail{
-				Agent: store.Agent{ID: "agt_conv", Name: "conv-worker", State: store.AgentStateSleeping, Harness: "tawl-native"},
+				Agent: store.Agent{ID: "agt_conv", Name: "conv-worker", State: store.AgentStateSleeping, Harness: "yoke-native"},
 			})
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/agents/agt_conv/logs":
 			_ = json.NewEncoder(w).Encode(api.AgentLogsResponse{AgentID: "agt_conv"})
@@ -282,7 +282,7 @@ func TestRewindPickerConversationOnlyUndoRedoHint(t *testing.T) {
 	defer ts.Close()
 
 	app := NewAgentAttachApp(api.NewRemoteClient(ts.URL, ""), store.AgentDetail{
-		Agent: store.Agent{ID: "agt_conv", Name: "conv-worker", State: store.AgentStateIdleWarm, Harness: "tawl-native"},
+		Agent: store.Agent{ID: "agt_conv", Name: "conv-worker", State: store.AgentStateIdleWarm, Harness: "yoke-native"},
 	}, nil)
 	app.SetNowFunc(func() time.Time { return now })
 	app.onAsync = func(fn func()) { fn() }

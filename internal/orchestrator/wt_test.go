@@ -11,14 +11,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/adapter/native"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/sandbox/remote"
-	"github.com/tchoi2/tawl/internal/spec"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/workspace"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/adapter/native"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/sandbox/remote"
+	"github.com/tchoi2/yoke/internal/spec"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/workspace"
 )
 
 func runGitOrchWT(t *testing.T, dir string, args ...string) {
@@ -97,7 +97,7 @@ func newTestWTOrch(t *testing.T, withRemote bool) (*Orchestrator, *store.DaemonS
 		t.Cleanup(func() { _ = natAdp.Close() })
 		adp = natAdp
 	} else {
-		adp = newFakeAdapter("tawl-native")
+		adp = newFakeAdapter("yoke-native")
 	}
 	drv := NewLocalPlacementDriver(ds, tmp, adp)
 
@@ -111,8 +111,8 @@ func newTestWTOrch(t *testing.T, withRemote bool) (*Orchestrator, *store.DaemonS
 
 	var bs *workspace.GitBundleStore
 	if withRemote {
-		driverBin := filepath.Join(tmp, "tawl-fake-sandbox-driver")
-		buildCmd := exec.Command("go", "build", "-o", driverBin, "../../cmd/tawl-fake-sandbox-driver")
+		driverBin := filepath.Join(tmp, "yoke-fake-sandbox-driver")
+		buildCmd := exec.Command("go", "build", "-o", driverBin, "../../cmd/yoke-fake-sandbox-driver")
 		if out, err := buildCmd.CombinedOutput(); err != nil {
 			t.Fatalf("build fake driver: %v\n%s", err, string(out))
 		}
@@ -191,7 +191,7 @@ func TestSpawnManagedAgentWorktreeValidationLocalAndRemote(t *testing.T) {
 	remoteRes, err := orch.SpawnManagedAgent(ctx, SpawnRequest{
 		SpecRef:      "worker",
 		Name:         "remote-wt-agent",
-		Harness:      "tawl-native",
+		Harness:      "yoke-native",
 		Remote:       true,
 		WorktreePath: wtDir,
 	})
@@ -385,7 +385,7 @@ func TestWTPreRemoveRemoteUnpromotedChangesSnapshotPendingAndWorkLost(t *testing
 	post, err := orch.WTPostCreate(ctx, WTPostCreateRequest{
 		WorktreePath: wtDir,
 		SpawnSpec:    "worker",
-		Harness:      "tawl-native",
+		Harness:      "yoke-native",
 		Remote:       true,
 		Prompt:       "initial turn",
 	})

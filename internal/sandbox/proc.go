@@ -254,7 +254,7 @@ func VerifyPropertyReadback(propCode string, spec LaunchSpec, verify VerifySpec,
 					}
 					continue
 				}
-				if strings.HasPrefix(k, "TAWL_CANARY_") {
+				if strings.HasPrefix(k, "YOKE_CANARY_") {
 					canaryIssues = append(canaryIssues, fmt.Sprintf("P7: synthetic canary env key %q leaked into /proc/environ", k))
 				} else if isSensitiveEnvKey(k) {
 					otherSensitive++
@@ -681,14 +681,14 @@ func validateP1MountAllowlist(spec LaunchSpec, mounts []MountEntry, hostTmpfsDev
 			continue
 		}
 
-		// 5. Internal runtime /run/tawl (and isolated empty /run tmpfs only — never host /run!).
+		// 5. Internal runtime /run/yoke (and isolated empty /run tmpfs only — never host /run!).
 		if mp == "/run" {
 			if !isIsolatedEmptyTmpfs(m, hostTmpfsDevs) {
 				mismatches = append(mismatches, fmt.Sprintf("P1: host /run mounted into jail (fstype=%s dev=%s prop=%v)", m.FSType, m.DeviceID, m.OptionalFields))
 			}
 			continue
 		}
-		if mountPathMatchesPrefix(mp, "/run/tawl") {
+		if mountPathMatchesPrefix(mp, "/run/yoke") {
 			continue
 		}
 

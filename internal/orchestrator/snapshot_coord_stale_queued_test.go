@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver/fakedriver"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver/fakedriver"
 )
 
 // TestAsyncSnapshotStaleQueuedAfterFullCoverage verifies that when a second
@@ -59,7 +59,7 @@ func TestAsyncSnapshotStaleQueuedAfterFullCoverage(t *testing.T) {
 	orchP.Store(orch)
 	t.Cleanup(func() { ocancel(); orch.Stop() })
 
-	sp, err := orch.SpawnManagedAgent(ctx, SpawnRequest{Name: "stale-queued-success", SpecRef: "worker", Harness: "tawl-native", WorkDir: repo, Remote: true, DriverName: "fake-remote"})
+	sp, err := orch.SpawnManagedAgent(ctx, SpawnRequest{Name: "stale-queued-success", SpecRef: "worker", Harness: "yoke-native", WorkDir: repo, Remote: true, DriverName: "fake-remote"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -189,7 +189,7 @@ func TestAsyncSnapshotErrorPathStaleQueuedDoesNotContinueWithoutLease(t *testing
 	orchP.Store(orch)
 	t.Cleanup(func() { ocancel(); orch.Stop() })
 
-	sp, err := orch.SpawnManagedAgent(ctx, SpawnRequest{Name: "stale-queued-error", SpecRef: "worker", Harness: "tawl-native", WorkDir: repo, Remote: true, DriverName: "fake-remote"})
+	sp, err := orch.SpawnManagedAgent(ctx, SpawnRequest{Name: "stale-queued-error", SpecRef: "worker", Harness: "yoke-native", WorkDir: repo, Remote: true, DriverName: "fake-remote"})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -7,9 +7,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 type stubACPProv struct{}
@@ -44,7 +44,7 @@ func TestACPJSONRPCServer(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := out.String()
-	if !strings.Contains(got, `"name":"tawl-acp"`) || !strings.Contains(got, `"ACP OK"`) {
+	if !strings.Contains(got, `"name":"yoke-acp"`) || !strings.Contains(got, `"ACP OK"`) {
 		t.Fatalf("unexpected ACP output:\n%s", got)
 	}
 }

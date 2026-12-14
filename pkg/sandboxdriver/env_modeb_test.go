@@ -10,7 +10,7 @@ func TestSanitizeSandboxEnvAllowsModeBPlaceholderAndBaseURLOnly(t *testing.T) {
 		"ANTHROPIC_API_KEY":  RemotePlaceholderAPIKey,
 		"ANTHROPIC_BASE_URL": "https://api.anthropic.com",
 		"OPENAI_API_KEY":     "sk-proj-secret1234567890",
-		"TAWL_AUTH_TOKEN":    "secret-token",
+		"YOKE_AUTH_TOKEN":    "secret-token",
 	})
 	if clean["ANTHROPIC_API_KEY"] != RemotePlaceholderAPIKey {
 		t.Fatalf("ANTHROPIC_API_KEY = %q, want %q", clean["ANTHROPIC_API_KEY"], RemotePlaceholderAPIKey)

@@ -15,11 +15,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/orchestrator"
-	"github.com/tchoi2/tawl/internal/sessionmanager"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/orchestrator"
+	"github.com/tchoi2/yoke/internal/sessionmanager"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 type apiFakeAdapter struct {
@@ -122,7 +122,7 @@ func doJSONReq(t *testing.T, method, url string, body any) *http.Response {
 func newControlTestEnv(t *testing.T, specsDir string, maxSpawnsPerMin int, adps ...adapter.HarnessAdapter) (*httptest.Server, *Client, *orchestrator.Orchestrator, *store.DaemonStore) {
 	t.Helper()
 	tmp := t.TempDir()
-	t.Setenv("TAWL_HOME", tmp)
+	t.Setenv("YOKE_HOME", tmp)
 
 	cfg := config.Default()
 	cfg.DataDir = filepath.Join(tmp, "data")
@@ -179,12 +179,12 @@ func newControlTestEnv(t *testing.T, specsDir string, maxSpawnsPerMin int, adps 
 func TestManagedSpawnGuardrailHTTPCodesAndBudgetReturn(t *testing.T) {
 	specsDir := t.TempDir()
 	// Custom spec with tight fanout=2 and max_depth=2 for clean guardrail HTTP code testing.
-	customLead := `api_version = "fabric.tawl/v1"
+	customLead := `api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 [metadata]
 name = "tight-lead"
 [execution]
-harnesses = ["tawl-native"]
+harnesses = ["yoke-native"]
 min_isolation = "I0"
 may_spawn = true
 max_depth = 2
@@ -199,7 +199,7 @@ carve_from_parent = true
 		t.Fatal(err)
 	}
 
-	adp := &apiFakeAdapter{harnessID: "tawl-native", steer: true}
+	adp := &apiFakeAdapter{harnessID: "yoke-native", steer: true}
 	ts, cli, _, ds := newControlTestEnv(t, specsDir, 3, adp)
 	ctx := context.Background()
 
@@ -214,7 +214,7 @@ carve_from_parent = true
 	lead, err := cli.SpawnManagedAgent(ctx, CreateAgentRequest{
 		SpecRef: "tight-lead",
 		RegisterExternalAgentReq: store.RegisterExternalAgentReq{
-			ID: "lead-1", Name: "Lead 1", Harness: "tawl-native",
+			ID: "lead-1", Name: "Lead 1", Harness: "yoke-native",
 		},
 	})
 	if err != nil {
@@ -230,7 +230,7 @@ carve_from_parent = true
 	// 3. Spawn child scout (carves $2 from lead-1's $10).
 	sc1, err := cli.SpawnManagedAgent(ctx, CreateAgentRequest{
 		SpecRef: "scout", BudgetUSD: 2.0,
-		RegisterExternalAgentReq: store.RegisterExternalAgentReq{ID: "scout-1", Harness: "tawl-native", ParentID: "lead-1"},
+		RegisterExternalAgentReq: store.RegisterExternalAgentReq{ID: "scout-1", Harness: "yoke-native", ParentID: "lead-1"},
 	})
 	if err != nil {
 		t.Fatalf("SpawnManagedAgent(scout-1): %v", err)
@@ -241,7 +241,7 @@ carve_from_parent = true
 
 	// 4. scout has may_spawn=false -> spawning under scout-1 MUST return 403 Forbidden!
 	respForb := doJSONReq(t, http.MethodPost, ts.URL+"/v1/agents", map[string]any{
-		"managed": true, "id": "illegal-grandchild", "spec_ref": "scout", "parent_id": "scout-1", "harness": "tawl-native",
+		"managed": true, "id": "illegal-grandchild", "spec_ref": "scout", "parent_id": "scout-1", "harness": "yoke-native",
 	})
 	_ = respForb.Body.Close()
 	if respForb.StatusCode != http.StatusForbidden {
@@ -250,7 +250,7 @@ carve_from_parent = true
 
 	// 5. Over-budget child ($9 > $8 remaining) -> 422 Unprocessable Entity!
 	respBud := doJSONReq(t, http.MethodPost, ts.URL+"/v1/agents", map[string]any{
-		"managed": true, "id": "over-budget", "spec_ref": "scout", "parent_id": "lead-1", "harness": "tawl-native", "budget_usd": 9.0,
+		"managed": true, "id": "over-budget", "spec_ref": "scout", "parent_id": "lead-1", "harness": "yoke-native", "budget_usd": 9.0,
 	})
 	_ = respBud.Body.Close()
 	if respBud.StatusCode != http.StatusUnprocessableEntity {
@@ -260,12 +260,12 @@ carve_from_parent = true
 	// 6. Spawn 2nd child (reaches active fanout=2) -> 3rd active child returns 422 Unprocessable Entity!
 	if _, err := cli.SpawnManagedAgent(ctx, CreateAgentRequest{
 		SpecRef: "scout", BudgetUSD: 2.0,
-		RegisterExternalAgentReq: store.RegisterExternalAgentReq{ID: "scout-2", Harness: "tawl-native", ParentID: "lead-1"},
+		RegisterExternalAgentReq: store.RegisterExternalAgentReq{ID: "scout-2", Harness: "yoke-native", ParentID: "lead-1"},
 	}); err != nil {
 		t.Fatalf("SpawnManagedAgent(scout-2): %v", err)
 	}
 	respFan := doJSONReq(t, http.MethodPost, ts.URL+"/v1/agents", map[string]any{
-		"managed": true, "id": "scout-3-fanout", "spec_ref": "scout", "parent_id": "lead-1", "harness": "tawl-native", "budget_usd": 1.0,
+		"managed": true, "id": "scout-3-fanout", "spec_ref": "scout", "parent_id": "lead-1", "harness": "yoke-native", "budget_usd": 1.0,
 	})
 	_ = respFan.Body.Close()
 	if respFan.StatusCode != http.StatusUnprocessableEntity {
@@ -284,7 +284,7 @@ carve_from_parent = true
 	// 8. Spawn 3rd child (ok, hits MaxSpawnsPerMin=3), retire scout-2, then 4th spawn in same minute -> 429 Too Many Requests!
 	if _, err := cli.SpawnManagedAgent(ctx, CreateAgentRequest{
 		SpecRef: "scout", BudgetUSD: 1.0,
-		RegisterExternalAgentReq: store.RegisterExternalAgentReq{ID: "scout-3", Harness: "tawl-native", ParentID: "lead-1"},
+		RegisterExternalAgentReq: store.RegisterExternalAgentReq{ID: "scout-3", Harness: "yoke-native", ParentID: "lead-1"},
 	}); err != nil {
 		t.Fatalf("SpawnManagedAgent(scout-3): %v", err)
 	}
@@ -294,20 +294,20 @@ carve_from_parent = true
 	// Spawn a separate parent under rate-limited subtree to test 429 (lead-1 has total=3, so use another root for clean 429).
 	if _, err := cli.SpawnManagedAgent(ctx, CreateAgentRequest{
 		SpecRef:                  "coordinator",
-		RegisterExternalAgentReq: store.RegisterExternalAgentReq{ID: "rate-coord", Harness: "tawl-native"},
+		RegisterExternalAgentReq: store.RegisterExternalAgentReq{ID: "rate-coord", Harness: "yoke-native"},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	for i := 1; i <= 3; i++ {
 		if _, err := cli.SpawnManagedAgent(ctx, CreateAgentRequest{
 			SpecRef: "scout", BudgetUSD: 1.0,
-			RegisterExternalAgentReq: store.RegisterExternalAgentReq{ID: fmt.Sprintf("rc-%d", i), Harness: "tawl-native", ParentID: "rate-coord"},
+			RegisterExternalAgentReq: store.RegisterExternalAgentReq{ID: fmt.Sprintf("rc-%d", i), Harness: "yoke-native", ParentID: "rate-coord"},
 		}); err != nil {
 			t.Fatalf("rate child %d: %v", i, err)
 		}
 	}
 	respRate := doJSONReq(t, http.MethodPost, ts.URL+"/v1/agents", map[string]any{
-		"managed": true, "id": "rc-4", "spec_ref": "scout", "parent_id": "rate-coord", "harness": "tawl-native", "budget_usd": 1.0,
+		"managed": true, "id": "rc-4", "spec_ref": "scout", "parent_id": "rate-coord", "harness": "yoke-native", "budget_usd": 1.0,
 	})
 	_ = respRate.Body.Close()
 	if respRate.StatusCode != http.StatusTooManyRequests {
@@ -326,7 +326,7 @@ carve_from_parent = true
 }
 
 func TestC5ControlVerbsAndSingleApprovalRoute(t *testing.T) {
-	steerAdp := &apiFakeAdapter{harnessID: "tawl-native", steer: true}
+	steerAdp := &apiFakeAdapter{harnessID: "yoke-native", steer: true}
 	noSteerAdp := &apiFakeAdapter{harnessID: "opencode", steer: false}
 	startedCh := make(chan string, 4)
 	releaseCh := make(chan struct{})
@@ -345,10 +345,10 @@ func TestC5ControlVerbsAndSingleApprovalRoute(t *testing.T) {
 	ts, cli, orch, ds := newControlTestEnv(t, "", 20, steerAdp, noSteerAdp)
 	ctx := context.Background()
 
-	// Spawn two managed agents: one on steer-capable tawl-native, one on non-steer opencode.
+	// Spawn two managed agents: one on steer-capable yoke-native, one on non-steer opencode.
 	if _, err := cli.SpawnManagedAgent(ctx, CreateAgentRequest{
 		SpecRef: "coordinator", Prompt: "initial work",
-		RegisterExternalAgentReq: store.RegisterExternalAgentReq{ID: "agt-nat", Harness: "tawl-native"},
+		RegisterExternalAgentReq: store.RegisterExternalAgentReq{ID: "agt-nat", Harness: "yoke-native"},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -458,7 +458,7 @@ func TestC5ControlVerbsAndSingleApprovalRoute(t *testing.T) {
 }
 
 func TestLateInterruptExpectedTurnReturns409Conflict(t *testing.T) {
-	adp := &apiFakeAdapter{harnessID: "tawl-native", steer: true}
+	adp := &apiFakeAdapter{harnessID: "yoke-native", steer: true}
 	var (
 		mu          sync.Mutex
 		turnNum     int
@@ -510,7 +510,7 @@ func TestLateInterruptExpectedTurnReturns409Conflict(t *testing.T) {
 		RegisterExternalAgentReq: store.RegisterExternalAgentReq{
 			ID:      "agt-late-int",
 			Name:    "late-int",
-			Harness: "tawl-native",
+			Harness: "yoke-native",
 		},
 	})
 	if err != nil {

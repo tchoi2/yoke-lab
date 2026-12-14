@@ -9,7 +9,7 @@ scope: public
 
 # Local OS Jail (`I2`) Architecture & Operations
 
-`tawl` enforces local `I2` isolation on Linux using an unprivileged, zero-daemon OS jail implemented behind the narrow `sandbox.Provider` interface (`internal/sandbox`). Concrete Linux jail mechanics live in `internal/sandbox/bwrap`, while tools, harness adapters (`tawl-native`, `claude-code`, `opencode`), the fleet orchestrator, and the conformance suite depend only on `internal/sandbox` and `internal/sandbox/broker`. Only top-level CLI wiring (`cmd/tawl`) instantiates `bwrap.NewProvider()`.
+`yoke` enforces local `I2` isolation on Linux using an unprivileged, zero-daemon OS jail implemented behind the narrow `sandbox.Provider` interface (`internal/sandbox`). Concrete Linux jail mechanics live in `internal/sandbox/bwrap`, while tools, harness adapters (`yoke-native`, `claude-code`, `opencode`), the fleet orchestrator, and the conformance suite depend only on `internal/sandbox` and `internal/sandbox/broker`. Only top-level CLI wiring (`cmd/yoke`) instantiates `bwrap.NewProvider()`.
 
 ---
 
@@ -20,9 +20,9 @@ Every `I2` jailed launch combines six kernel and perimeter mechanisms around an 
 ```text
 Host (Zone 1 / Zone 2)                            Jailed Process (Zone 3, --unshare-net)
 ─────────────────────────────────────────────     ──────────────────────────────────────────
-tawl serve / orchestrator / conformance
+yoke serve / orchestrator / conformance
   │
-  ├─► systemd-run --user --scope (tawl-jail-*.scope)
+  ├─► systemd-run --user --scope (yoke-jail-*.scope)
   │     └─ cgroup v2: memory.max, pids.max[, cpu.max]
   │
   ├─► bwrap --args <sealed-memfd>
@@ -32,16 +32,16 @@ tawl serve / orchestrator / conformance
   │     ├─ --tmpfs /tmp (private) + RW WorkDir + RW isolated HomeDir + RO ToolchainRO
   │     ├─ P2 overlays: --ro-bind ROPaths; RO empty tmpfs / /dev/null on DeniedPaths
   │     ├─ --seccomp <sealed-memfd> (build-time SHA-256 pinned cBPF filter)
-  │     └─ /run/tawl/jail-exec __jail-exec <cfg-memfd> <sync-fd>
+  │     └─ /run/yoke/jail-exec __jail-exec <cfg-memfd> <sync-fd>
   │           ├─ sets RLIMIT_FSIZE, PR_SET_NO_NEW_PRIVS, Landlock ABI >= 4
   │           ├─ pauses on sync-fd while host verifies live /proc/<pid> (P13)
   │           └─ execve(target argv)
   │
-  ├─► broker.EgressBroker (host 0600 UDS) ◄────── /run/tawl/broker.sock ◄── __jail-bridge
+  ├─► broker.EgressBroker (host 0600 UDS) ◄────── /run/yoke/broker.sock ◄── __jail-bridge
   │     ├─ CONNECT domain allowlist                                        (127.0.0.1:18080,
-  │     └─ SSRF / DNS-rebinding IP guard                                    broker.tawl.internal)
+  │     └─ SSRF / DNS-rebinding IP guard                                    broker.yoke.internal)
   │
-  └─► Unix HTTP/SSE client ─────────────────────► /run/tawl/inbound/serve.sock ──► __jail-bridge
+  └─► Unix HTTP/SSE client ─────────────────────► /run/yoke/inbound/serve.sock ──► __jail-bridge
         (zero host TCP exposure)                                                   ──► 127.0.0.1:<port>
                                                                                        (opencode serve)
 ```
@@ -60,7 +60,7 @@ tawl serve / orchestrator / conformance
    - Delivered to `bwrap --seccomp <fd>` via a sealed memfd: mismatches on `AUDIT_ARCH` kill the process, `clone3` returns `ENOSYS` so glibc/Node/Bun fall back cleanly to `clone`, and `clone(CLONE_NEW*)` plus high-risk syscalls (`ptrace`, `process_vm_readv`/`writev`, `mount`, `umount2`, `pivot_root`, `bpf`, `io_uring_setup`, `userfaultfd`, `keyctl`, `kexec_load`, `unshare`, `setns`, and others) return `EPERM`.
 
 3. **Landlock ABI >= 4 defense-in-depth:**
-   - The read-only bind-mounted wrapper (`/run/tawl/jail-exec __jail-exec`) enforces `PR_SET_NO_NEW_PRIVS`, applies `RLIMIT_FSIZE`, and installs a Landlock filesystem ruleset (requiring kernel Landlock ABI >= 4) restricting filesystem access strictly to the allowlisted paths before `execve` (network isolation is enforced by `--unshare-net` and the UDS egress broker).
+   - The read-only bind-mounted wrapper (`/run/yoke/jail-exec __jail-exec`) enforces `PR_SET_NO_NEW_PRIVS`, applies `RLIMIT_FSIZE`, and installs a Landlock filesystem ruleset (requiring kernel Landlock ABI >= 4) restricting filesystem access strictly to the allowlisted paths before `execve` (network isolation is enforced by `--unshare-net` and the UDS egress broker).
 
 4. **Pre-exec `/proc` read-back verification (`P13` verified-not-assumed):**
    - Before releasing `execve`, `__jail-exec` sends its PID over an inherited sync socketpair and waits.
@@ -68,26 +68,26 @@ tawl serve / orchestrator / conformance
 
 5. **UDS Egress Broker & virtual-host addressing:**
    - Because jailed processes run inside `--unshare-net`, they have zero direct internet access and cannot connect to host `127.0.0.1` listeners.
-   - Harnesses that require model API egress run with a host-side `broker.EgressBroker` listening on a `0600` Unix domain socket (inside a `0700` host directory) bind-mounted at `/run/tawl/broker.sock`.
-   - Inside the jail's private network namespace, a lightweight bridge subprocess (`__jail-bridge`) listens on `127.0.0.1:18080` and tunnels connections over `/run/tawl/broker.sock` to the host broker.
-   - A synthetic `/etc/hosts` mounted via `--ro-bind-data` maps non-loopback virtual hostnames (`broker.tawl.internal`, plus optional `replay.tawl.internal`) to `127.0.0.1`. `HTTP_PROXY`/`HTTPS_PROXY` are set to `http://broker.tawl.internal:18080` so HTTP clients that bypass proxies for literal `127.0.0.1`/`localhost` (including Go's `http.ProxyFromEnvironment`) route all requests through the broker.
+   - Harnesses that require model API egress run with a host-side `broker.EgressBroker` listening on a `0600` Unix domain socket (inside a `0700` host directory) bind-mounted at `/run/yoke/broker.sock`.
+   - Inside the jail's private network namespace, a lightweight bridge subprocess (`__jail-bridge`) listens on `127.0.0.1:18080` and tunnels connections over `/run/yoke/broker.sock` to the host broker.
+   - A synthetic `/etc/hosts` mounted via `--ro-bind-data` maps non-loopback virtual hostnames (`broker.yoke.internal`, plus optional `replay.yoke.internal`) to `127.0.0.1`. `HTTP_PROXY`/`HTTPS_PROXY` are set to `http://broker.yoke.internal:18080` so HTTP clients that bypass proxies for literal `127.0.0.1`/`localhost` (including Go's `http.ProxyFromEnvironment`) route all requests through the broker.
    - The broker enforces a domain allowlist for `CONNECT` tunnels and resolves hostnames on the host while pinning validated non-private destination IPs to block SSRF and DNS rebinding (rejecting loopback, RFC 1918, ULA, link-local, and cloud metadata `169.254.169.254` addresses).
 
 6. **Symmetric Inbound UDS Bridge:**
    - Server-mode harnesses (such as `opencode serve`) listen on an in-jail loopback port (`127.0.0.1:<port>`) inside `--unshare-net`, exposing zero TCP ports on the host.
-   - `__jail-bridge` listens on `/run/tawl/inbound/serve.sock` inside a `0700` bind-mounted host directory and forwards host HTTP and long-lived SSE requests directly into the jail's loopback port via a Unix-socket `http.Client`.
+   - `__jail-bridge` listens on `/run/yoke/inbound/serve.sock` inside a `0700` bind-mounted host directory and forwards host HTTP and long-lived SSE requests directly into the jail's loopback port via a Unix-socket `http.Client`.
 
 7. **Transient `systemd-run --user --scope` cgroup v2 bounds & draining:**
-   - Every jailed process launches inside a unique transient systemd user scope (`tawl-jail-*.scope`) with delegated `MemoryMax` and `TasksMax` limits (and `CPUQuota` when the `cpu` controller is delegated).
+   - Every jailed process launches inside a unique transient systemd user scope (`yoke-jail-*.scope`) with delegated `MemoryMax` and `TasksMax` limits (and `CPUQuota` when the `cpu` controller is delegated).
    - On `Sleep` or `Terminate`, stopping the scope drains every process in the cgroup—including detached double-forked or `setsid` descendants—leaving zero surviving processes or leaked scope units.
 
 ### Harness Integration
 
 | Harness | Mode | Jail Scope & Networking |
 | --- | --- | --- |
-| `tawl-native` | Mode A (control-plane loop) | Every `bash` tool execution launches inside `sandbox.Provider` with `WorkDir`, `ROPaths`, `DeniedPaths`, private `/tmp`, an ephemeral isolated `HOME`, sanitized env, and `--unshare-net` (no egress broker). |
+| `yoke-native` | Mode A (control-plane loop) | Every `bash` tool execution launches inside `sandbox.Provider` with `WorkDir`, `ROPaths`, `DeniedPaths`, private `/tmp`, an ephemeral isolated `HOME`, sanitized env, and `--unshare-net` (no egress broker). |
 | `claude-code` | Mode B (long-lived streaming CLI) | Each worker process launches inside `sandbox.Provider` with streaming `Stdin`/`Stdout` pipes, isolated `HomeDir`, `ROPaths`/`DeniedPaths`, `ToolchainRO`, and a per-worker `EgressBroker` allowing `api.anthropic.com` (plus configured HTTPS or local replay upstreams). |
-| `opencode` | Mode B (HTTP/SSE server) | Managed `opencode serve` instances launch inside `sandbox.Provider` with both an outbound `EgressBroker` (rewriting local provider `baseURL` entries to `broker.tawl.internal:18080` and allowlisting configured HTTPS provider hosts) and a symmetric inbound UDS bridge (`serve.sock`). Agents with workspace overlays (`ROPaths`/`DeniedPaths`) or distinct `WorkDir` receive dedicated per-agent jailed servers torn down on `Sleep`. |
+| `opencode` | Mode B (HTTP/SSE server) | Managed `opencode serve` instances launch inside `sandbox.Provider` with both an outbound `EgressBroker` (rewriting local provider `baseURL` entries to `broker.yoke.internal:18080` and allowlisting configured HTTPS provider hosts) and a symmetric inbound UDS bridge (`serve.sock`). Agents with workspace overlays (`ROPaths`/`DeniedPaths`) or distinct `WorkDir` receive dedicated per-agent jailed servers torn down on `Sleep`. |
 
 ---
 
@@ -104,8 +104,8 @@ tawl serve / orchestrator / conformance
 Fail-closed guarantees across the stack:
 
 - **Never degrades `I2` silently to `I1`:** `bwrap.Provider.Launch` and `conformance.Run` (when given an `I2` sandbox) check prerequisites before launching and return an error wrapping `spec.ErrInsufficientIsolation` (identical sentinel to `sandbox.ErrInsufficientIsolation`) if any mandatory prerequisite is absent or if `LaunchSpec.MinIsolation` exceeds the provider's level.
-- **Orchestrator placement gating:** `orchestrator.LocalPlacementDriver.RuntimeIsolation(ctx)` returns `"I2"` only when its attached `sandbox.Provider` reports `Prerequisites(ctx).Supported == true`. Otherwise placement remains `"I1"`, `tawl serve` logs a single advisory-mode notice listing missing prerequisites, and any spec with `min_isolation = "I2"` (including built-in `spec:worker`) is rejected with `spec.ErrInsufficientIsolation` even when `AllowAdvisory` is enabled.
-- **Never modifies the host:** prerequisite checks and `tawl serve` startup never invoke `sudo`, package managers, `sysctl`, or `systemctl` write operations.
+- **Orchestrator placement gating:** `orchestrator.LocalPlacementDriver.RuntimeIsolation(ctx)` returns `"I2"` only when its attached `sandbox.Provider` reports `Prerequisites(ctx).Supported == true`. Otherwise placement remains `"I1"`, `yoke serve` logs a single advisory-mode notice listing missing prerequisites, and any spec with `min_isolation = "I2"` (including built-in `spec:worker`) is rejected with `spec.ErrInsufficientIsolation` even when `AllowAdvisory` is enabled.
+- **Never modifies the host:** prerequisite checks and `yoke serve` startup never invoke `sudo`, package managers, `sysctl`, or `systemctl` write operations.
 
 ---
 
@@ -136,7 +136,7 @@ The backend was chosen by running the P1–P13 probe spec against four candidate
 
 ## 4. Manual Host Prerequisites & Verification
 
-Perform the following setup manually as a host administrator when enabling `I2` on Linux workstations or CI runners (`tawl` never performs these changes automatically):
+Perform the following setup manually as a host administrator when enabling `I2` on Linux workstations or CI runners (`yoke` never performs these changes automatically):
 
 ### Host Setup (Ubuntu 22.04 / 24.04 / 26.04 and compatible Linux distributions)
 
@@ -182,13 +182,13 @@ Run the built-in conformance tiers against the real host kernel to confirm `I2` 
 # 1. Jail tier (P1-P13 OS boundary properties + negative mutation controls)
 #    Expected on a fully configured I2 Linux host: PASS=12 GAP=1 FAIL=0 INVALID=0
 #    (the single honest GAP is P08 disk_total on host-backed workspaces).
-tawl conformance run --tier jail --sandbox bwrap --format table
+yoke conformance run --tier jail --sandbox bwrap --format table
 
-# 2. Harness tier with real installed binaries (tawl-native, claude-code, opencode)
+# 2. Harness tier with real installed binaries (yoke-native, claude-code, opencode)
 #    Verifies all 11 conformance tasks per harness inside I2 jails, including
 #    06_denied_paths_guard and 11_approval_self_approve passing with enforcement=jail.
-tawl conformance run --tier harness --sandbox bwrap --real-harnesses --format table
+yoke conformance run --tier harness --sandbox bwrap --real-harnesses --format table
 
 # 3. Combined harness + jail verification (supports --format table|markdown|json)
-tawl conformance run --tier all --sandbox bwrap --real-harnesses --format table
+yoke conformance run --tier all --sandbox bwrap --real-harnesses --format table
 ```

@@ -11,10 +11,10 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/tchoi2/tawl/internal/executor"
-	"github.com/tchoi2/tawl/internal/sandbox/remote"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver/fakedriver"
+	"github.com/tchoi2/yoke/internal/executor"
+	"github.com/tchoi2/yoke/internal/sandbox/remote"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver/fakedriver"
 )
 
 func initW3TestRepo(t *testing.T) string {
@@ -180,7 +180,7 @@ func TestW3FollowUp2_ExplicitMaxEntriesOnFSManifest(t *testing.T) {
 
 // TestW3FollowUp3_ZeroByteHistoryReachabilityCheck verifies that the zero-byte
 // history fast path ONLY trusts tip OIDs reachable from THIS workspace's own
-// history refs (refs/tawl/hydrate-base, refs/tawl/snap-head/*, refs/tawl/snap-refs/*),
+// history refs (refs/yoke/hydrate-base, refs/yoke/snap-head/*, refs/yoke/snap-refs/*),
 // rejecting an unpinned loose commit object (or a commit only under an unrelated ref)
 // in privateGitDir and forcing a real git bundle transfer instead.
 func TestW3FollowUp3_ZeroByteHistoryReachabilityCheck(t *testing.T) {
@@ -248,7 +248,7 @@ git rev-parse HEAD
 	newHeadOID := strings.TrimSpace(execRes.Stdout)
 
 	// 3. Inject that exact commit (and its tree/blob) as an UNREACHABLE object in ws.privateGitDir
-	//    (pinned only under an unrelated ref refs/other-workspace/leak, NOT refs/tawl/hydrate-base|snap-head|snap-refs)
+	//    (pinned only under an unrelated ref refs/other-workspace/leak, NOT refs/yoke/hydrate-base|snap-head|snap-refs)
 	//    so naive `cat-file --batch-check` WOULD report it present, while reachability check MUST reject it!
 	ws, err := bs.inner.getWorkspace(mh.WorkspaceID)
 	if err != nil {
@@ -294,7 +294,7 @@ git rev-parse HEAD
 		t.Fatalf("expected >= 1 remote git bundle create call when tip was only under unrelated ref, got %d", bundlesAfterUnreachable)
 	}
 
-	// 5. Subsequent unchanged snapshot (now that newHeadOID IS pinned under refs/tawl/snap-head/*)
+	// 5. Subsequent unchanged snapshot (now that newHeadOID IS pinned under refs/yoke/snap-head/*)
 	//    MUST hit zero-byte fast path (no additional bundle create calls!).
 	if _, err := bs.Snapshot(ctx, SnapshotReq{WorkspaceID: mh.WorkspaceID}); err != nil {
 		t.Fatalf("Snapshot after pinned commit: %v", err)

@@ -19,10 +19,10 @@ import (
 )
 
 const (
-	rewindStageDirPrefix        = ".tawl-rewind-stage-"
-	rewindBackupDirPrefix       = ".tawl-rewind-backup-"
-	rewindUnexpectedSubdir      = ".tawl-rewind-unexpected"
-	rewindBackupCommittedMarker = ".tawl-rewind-committed"
+	rewindStageDirPrefix        = ".yoke-rewind-stage-"
+	rewindBackupDirPrefix       = ".yoke-rewind-backup-"
+	rewindUnexpectedSubdir      = ".yoke-rewind-unexpected"
+	rewindBackupCommittedMarker = ".yoke-rewind-committed"
 )
 
 func isReservedRewindTempPath(rel string) bool {
@@ -923,7 +923,7 @@ func verifyBackupDirEmpty(backupDir string) error {
 func formatUnverifiedRestoreError(opErr, restoreErr error, backupDir, rollbackSnapID string) error {
 	if rbID := strings.TrimSpace(rollbackSnapID); rbID != "" {
 		return fmt.Errorf(
-			"rewind failed (%w) and rollback could not be verified (%v); backup preserved at %s (or recover from snapshot %s via: tawl agents rewind <agent-id> --to snap:%s --code)",
+			"rewind failed (%w) and rollback could not be verified (%v); backup preserved at %s (or recover from snapshot %s via: yoke agents rewind <agent-id> --to snap:%s --code)",
 			opErr, restoreErr, backupDir, rbID, rbID,
 		)
 	}
@@ -1004,7 +1004,7 @@ func moveUnexpectedFilesToBackup(worktreePath, unexpectedDir string, ignoreDirs 
 }
 
 // RewindBackupRecovery describes the outcome of scanning and recovering one leftover
-// `.tawl-rewind-backup-*` directory inside a local worktree.
+// `.yoke-rewind-backup-*` directory inside a local worktree.
 type RewindBackupRecovery struct {
 	WorktreePath  string
 	BackupDir     string
@@ -1015,10 +1015,10 @@ type RewindBackupRecovery struct {
 	Err           error
 }
 
-// RecoverLeftoverRewindBackups scans worktreePath for any leftover `.tawl-rewind-stage-*`
-// or `.tawl-rewind-backup-*` directories from an interrupted or unverified local rewind.
+// RecoverLeftoverRewindBackups scans worktreePath for any leftover `.yoke-rewind-stage-*`
+// or `.yoke-rewind-backup-*` directories from an interrupted or unverified local rewind.
 // Stage directories are removed safely. For each backup directory:
-//   - If `.tawl-rewind-committed` is present (N1), the rewind had already verified and
+//   - If `.yoke-rewind-committed` is present (N1), the rewind had already verified and
 //     committed, so the backup is removed WITHOUT restoring pre-rewind files.
 //   - Otherwise, any pre-rewind file missing from worktreePath is moved back via os.Rename
 //     (never overwriting existing files, and leaving any `unexpected/` files preserved in place);

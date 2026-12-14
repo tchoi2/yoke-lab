@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 func TestBoundedOutputAndReadEditGuards(t *testing.T) {
@@ -57,29 +57,29 @@ func TestBoundedOutputAndReadEditGuards(t *testing.T) {
 	_ = os.Remove(res.SpillPath)
 }
 
-func TestRunBashStripsTawlAPIEnvAndMarksAgentProcess(t *testing.T) {
-	t.Setenv("TAWL_SOCKET", "/tmp/secret-api.sock")
-	t.Setenv("TAWL_TOKEN", "secret-token")
-	t.Setenv("TAWL_AUTH_TOKEN", "secret-auth-token")
-	t.Setenv("TAWL_CONFIG", "/tmp/secret-config.json")
-	t.Setenv("TAWL_HOME", "/tmp/secret-home")
-	t.Setenv("TAWL_DATA_DIR", "/tmp/secret-data")
-	t.Setenv("TAWL_SERVER", "http://127.0.0.1:7070")
+func TestRunBashStripsYokeAPIEnvAndMarksAgentProcess(t *testing.T) {
+	t.Setenv("YOKE_SOCKET", "/tmp/secret-api.sock")
+	t.Setenv("YOKE_TOKEN", "secret-token")
+	t.Setenv("YOKE_AUTH_TOKEN", "secret-auth-token")
+	t.Setenv("YOKE_CONFIG", "/tmp/secret-config.json")
+	t.Setenv("YOKE_HOME", "/tmp/secret-home")
+	t.Setenv("YOKE_DATA_DIR", "/tmp/secret-data")
+	t.Setenv("YOKE_SERVER", "http://127.0.0.1:7070")
 
 	reg := NewRegistry("ses_env_test", t.TempDir(), nil)
-	res := reg.Execute(context.Background(), "c_env", "bash", json.RawMessage(`{"command":"printf 'SOCK=%s|TOK=%s|AUTH=%s|CFG=%s|HOME=%s|DATA=%s|SRV=%s|PROC=%s|ATOK=%s|AID=%s|SID=%s' \"$TAWL_SOCKET\" \"$TAWL_TOKEN\" \"$TAWL_AUTH_TOKEN\" \"$TAWL_CONFIG\" \"$TAWL_HOME\" \"$TAWL_DATA_DIR\" \"$TAWL_SERVER\" \"$TAWL_AGENT_PROCESS\" \"$TAWL_AGENT_TOKEN\" \"$TAWL_AGENT_ID\" \"$TAWL_SESSION_ID\""}`))
+	res := reg.Execute(context.Background(), "c_env", "bash", json.RawMessage(`{"command":"printf 'SOCK=%s|TOK=%s|AUTH=%s|CFG=%s|HOME=%s|DATA=%s|SRV=%s|PROC=%s|ATOK=%s|AID=%s|SID=%s' \"$YOKE_SOCKET\" \"$YOKE_TOKEN\" \"$YOKE_AUTH_TOKEN\" \"$YOKE_CONFIG\" \"$YOKE_HOME\" \"$YOKE_DATA_DIR\" \"$YOKE_SERVER\" \"$YOKE_AGENT_PROCESS\" \"$YOKE_AGENT_TOKEN\" \"$YOKE_AGENT_ID\" \"$YOKE_SESSION_ID\""}`))
 	if res.IsError {
 		t.Fatalf("bash env check failed: %+v", res)
 	}
 	out := res.OutputText
 	if !strings.Contains(out, "SOCK=|TOK=|AUTH=|CFG=|HOME=|DATA=|SRV=|PROC=1|") {
-		t.Fatalf("expected all daemon API env vars stripped and TAWL_AGENT_PROCESS=1, got %q", out)
+		t.Fatalf("expected all daemon API env vars stripped and YOKE_AGENT_PROCESS=1, got %q", out)
 	}
 	if strings.Contains(out, "ATOK=|") {
-		t.Fatalf("expected non-empty TAWL_AGENT_TOKEN, got %q", out)
+		t.Fatalf("expected non-empty YOKE_AGENT_TOKEN, got %q", out)
 	}
 	if !strings.Contains(out, "|AID=ses_env_test|SID=ses_env_test") {
-		t.Fatalf("expected TAWL_AGENT_ID and TAWL_SESSION_ID set to session ID, got %q", out)
+		t.Fatalf("expected YOKE_AGENT_ID and YOKE_SESSION_ID set to session ID, got %q", out)
 	}
 }
 

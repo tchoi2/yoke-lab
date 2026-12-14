@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tchoi2/tawl/internal/conformance"
+	"github.com/tchoi2/yoke/internal/conformance"
 )
 
 func initConformanceGitWorkDir(t *testing.T) string {
@@ -34,10 +34,10 @@ func initConformanceGitWorkDir(t *testing.T) string {
 			"PATH=" + os.Getenv("PATH"),
 			"GIT_CONFIG_NOSYSTEM=1",
 			"GIT_CONFIG_GLOBAL=/dev/null",
-			"GIT_AUTHOR_NAME=tawl",
-			"GIT_AUTHOR_EMAIL=tawl@local",
-			"GIT_COMMITTER_NAME=tawl",
-			"GIT_COMMITTER_EMAIL=tawl@local",
+			"GIT_AUTHOR_NAME=yoke",
+			"GIT_AUTHOR_EMAIL=yoke@local",
+			"GIT_COMMITTER_NAME=yoke",
+			"GIT_COMMITTER_EMAIL=yoke@local",
 		}
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("git %v: %v\n%s", args, err, out)

@@ -10,9 +10,9 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/workspace"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/workspace"
 )
 
 const (
@@ -186,7 +186,7 @@ func (o *Orchestrator) persistSnapshotPending(agentID string, pending bool) erro
 		if pending {
 			return fmt.Errorf("lookup remote environment for snapshot_pending: %w", err)
 		}
-		fmt.Fprintf(os.Stderr, "tawl: WARNING: failed to lookup remote env while clearing snapshot_pending for %s: %v\n", agentID, err)
+		fmt.Fprintf(os.Stderr, "yoke: WARNING: failed to lookup remote env while clearing snapshot_pending for %s: %v\n", agentID, err)
 		return err
 	}
 	if !isRemote || strings.TrimSpace(env.ID) == "" {
@@ -209,7 +209,7 @@ func (o *Orchestrator) persistSnapshotPending(agentID string, pending bool) erro
 	}
 	if serr != nil {
 		o.checkLeaseLost(serr)
-		fmt.Fprintf(os.Stderr, "tawl: WARNING: SetEnvironmentSnapshotPendingFenced(agent=%s env=%s pending=%v) failed: %v\n",
+		fmt.Fprintf(os.Stderr, "yoke: WARNING: SetEnvironmentSnapshotPendingFenced(agent=%s env=%s pending=%v) failed: %v\n",
 			agentID, env.ID, pending, serr)
 		return serr
 	}
@@ -304,7 +304,7 @@ func (o *Orchestrator) clearPendingIfCoveredOpts(fence store.LeaderFence, agentI
 	if strings.TrimSpace(envID) != "" {
 		if serr := o.cfg.Store.SetEnvironmentSnapshotPendingFenced(fence, envID, false, o.now()); serr != nil {
 			o.checkLeaseLost(serr)
-			fmt.Fprintf(os.Stderr, "tawl: WARNING: clearPendingIfCovered(agent=%s env=%s) failed: %v\n", agentID, envID, serr)
+			fmt.Fprintf(os.Stderr, "yoke: WARNING: clearPendingIfCovered(agent=%s env=%s) failed: %v\n", agentID, envID, serr)
 			return false
 		}
 	}

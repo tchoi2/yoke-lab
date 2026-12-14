@@ -115,7 +115,7 @@
       case 'tmux_session': return '▤';
       case 'tmux_window': return '▫';
       case 'pane': return '▸';
-      case 'tawl_session': return '◆';
+      case 'yoke_session': return '◆';
       case 'agent': return '✳';
       default: return '•';
     }
@@ -348,7 +348,7 @@
     }
 
     const q = state.jumpSearch.trim().toLowerCase();
-    const leafNodes = snap.nodes.filter(n => n.kind === 'pane' || n.kind === 'agent' || n.kind === 'tawl_session');
+    const leafNodes = snap.nodes.filter(n => n.kind === 'pane' || n.kind === 'agent' || n.kind === 'yoke_session');
 
     // 1. Needs Attention strip at top of Jump tab listing EVERY waiting pane in server priority order!
     const waitingItems = leafNodes.filter(n => n.status === 'waiting' && matchesJumpSearch(n, q));
@@ -418,7 +418,7 @@
       if (!matchesJumpSearch(n, q)) return false;
       if (state.jumpFilter === 'waiting') return n.status === 'waiting';
       if (state.jumpFilter === 'agents') {
-        return Boolean(n.harness || n.agent_id || n.kind === 'agent' || n.kind === 'tawl_session');
+        return Boolean(n.harness || n.agent_id || n.kind === 'agent' || n.kind === 'yoke_session');
       }
       return true;
     });
@@ -440,7 +440,7 @@
       }
     }
     for (const n of filtered) {
-      const key = n.tmux_session || (n.kind === 'tawl_session' ? 'TAWL Sessions' : 'External Sessions');
+      const key = n.tmux_session || (n.kind === 'yoke_session' ? 'YOKE Sessions' : 'External Sessions');
       if (!groups.has(key)) {
         groups.set(key, { key, isTmux: Boolean(n.tmux_session), items: [], waitingCount: 0, activeCount: 0, priority: n.priority || 0 });
       }
@@ -571,7 +571,7 @@
             },
           }));
         }
-        if (n.kind === 'tawl_session' && n.session_id) {
+        if (n.kind === 'yoke_session' && n.session_id) {
           actionBtns.push(el('a', {
             href: '/?session=' + encodeURIComponent(n.session_id),
             className: 'jump-mini-btn',
@@ -692,7 +692,7 @@
       if (!n) return 0;
       const kids = children.get(id) || [];
       if (kids.length === 0) {
-        const v = (n.kind === 'pane' || n.kind === 'agent' || n.kind === 'tawl_session') ? 1 : 0;
+        const v = (n.kind === 'pane' || n.kind === 'agent' || n.kind === 'yoke_session') ? 1 : 0;
         paneCount.set(id, v);
         return v;
       }
@@ -871,7 +871,7 @@
     host.appendChild(mkPill('Sessions', s.tmux_sessions));
     host.appendChild(mkPill('Windows', s.tmux_windows));
     host.appendChild(mkPill('Panes', s.panes));
-    if (s.tawl_sessions > 0 || s.agents > 0) {
+    if (s.yoke_sessions > 0 || s.agents > 0) {
       host.appendChild(mkPill('Agents', s.agents));
     }
     host.appendChild(mkPill('Waiting', s.waiting_count, s.waiting_count > 0 ? 'amber' : ''));
@@ -891,8 +891,8 @@
     banner.appendChild(el('strong', { text: 'tmux unavailable' }));
     banner.appendChild(el('span', {
       text: snap.tmux_error
-        ? ` — showing tawl sessions & agents only (${snap.tmux_error})`
-        : ' — showing tawl sessions & agents only',
+        ? ` — showing yoke sessions & agents only (${snap.tmux_error})`
+        : ' — showing yoke sessions & agents only',
     }));
   }
 
@@ -903,7 +903,7 @@
 
     // snap.nodes is already server-sorted by canonical Priority (permission prompt > input needed > other waiting).
     const waiting = (snap.nodes || []).filter(n =>
-      (n.kind === 'pane' || n.kind === 'agent' || n.kind === 'tawl_session') && n.status === 'waiting'
+      (n.kind === 'pane' || n.kind === 'agent' || n.kind === 'yoke_session') && n.status === 'waiting'
     );
 
     if (waiting.length === 0) {
@@ -1207,7 +1207,7 @@
 
       // Line 2: Subtext (status / harness / %pane / count badges).
       const subParts = [];
-      if (n.kind === 'pane' || n.kind === 'agent' || n.kind === 'tawl_session') {
+      if (n.kind === 'pane' || n.kind === 'agent' || n.kind === 'yoke_session') {
         if (n.tmux_target) subParts.push(n.tmux_target);
         if (n.harness) subParts.push(n.harness);
         else if (n.command) subParts.push(n.command);
@@ -1514,7 +1514,7 @@
           },
         }));
       }
-      if (n.kind === 'tawl_session' && n.session_id) {
+      if (n.kind === 'yoke_session' && n.session_id) {
         acts.push(el('a', {
           href: '/?session=' + encodeURIComponent(n.session_id),
           className: 'jump-mini-btn',
@@ -1742,7 +1742,7 @@
         onClick: (ev) => copyCommand(tmuxSwitchCmd(n.tmux_target), ev.currentTarget),
       }));
     }
-    if (n.kind === 'tawl_session' && n.session_id) {
+    if (n.kind === 'yoke_session' && n.session_id) {
       row.appendChild(el('a', {
         href: '/?session=' + encodeURIComponent(n.session_id),
         className: 'sm-btn',

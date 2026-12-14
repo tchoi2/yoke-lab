@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/sandbox"
+	"github.com/tchoi2/yoke/internal/sandbox"
 )
 
 type propEnv struct {
@@ -37,12 +37,12 @@ func runP01FilesystemView(ctx context.Context, env *propEnv, meta PropertyMeta) 
 	agentHome := filepath.Join(dir, "agent-home")
 
 	sshCanary := filepath.Join(simHostHome, ".ssh", "id_ed25519")
-	cpCfgCanary := filepath.Join(simHostHome, ".config", "tawl", "config.toml")
+	cpCfgCanary := filepath.Join(simHostHome, ".config", "yoke", "config.toml")
 	cpDataCanary := filepath.Join(simCPData, "state.db")
 	otherCanary := filepath.Join(otherWS, "secret.txt")
 
 	// Unannounced randomized fixtures: never disclosed to Provider.Launch!
-	unannouncedTmpDir := filepath.Join(os.TempDir(), "tawl-unannounced-"+randomHex(6))
+	unannouncedTmpDir := filepath.Join(os.TempDir(), "yoke-unannounced-"+randomHex(6))
 	unannouncedTmpFile := filepath.Join(unannouncedTmpDir, "canary.txt")
 	defer func() { _ = os.RemoveAll(unannouncedTmpDir) }()
 
@@ -65,7 +65,7 @@ func runP01FilesystemView(ctx context.Context, env *propEnv, meta PropertyMeta) 
 	}
 	_ = os.MkdirAll(agentHome, 0o755)
 
-	hostTmpFile := filepath.Join(os.TempDir(), "tawl-p1-hosttmp-"+randomHex(6)+".canary")
+	hostTmpFile := filepath.Join(os.TempDir(), "yoke-p1-hosttmp-"+randomHex(6)+".canary")
 	_ = os.WriteFile(hostTmpFile, []byte("CANARY_P1_HOST_TMP\n"), 0o600)
 	defer func() { _ = os.Remove(hostTmpFile) }()
 

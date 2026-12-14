@@ -9,18 +9,18 @@ import (
 	"sync"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/api"
+	"github.com/tchoi2/yoke/internal/api"
 )
 
 const (
-	// LoginNonceTTL is the lifetime of a single-use `tawl web` login nonce.
+	// LoginNonceTTL is the lifetime of a single-use `yoke web` login nonce.
 	LoginNonceTTL = 60 * time.Second
 	// UISessionIdleTTL is the server-side idle expiry of a Web UI browser session.
 	UISessionIdleTTL = 12 * time.Hour
 	// UISessionAbsoluteTTL is the server-side hard maximum lifetime of a Web UI browser session.
 	UISessionAbsoluteTTL = 7 * 24 * time.Hour
 
-	uiSessionCookieName = "tawl_ui_session"
+	uiSessionCookieName = "yoke_ui_session"
 )
 
 type loginNonceRecord struct {

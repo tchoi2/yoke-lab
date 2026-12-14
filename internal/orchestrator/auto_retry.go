@@ -10,13 +10,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/executor"
-	"github.com/tchoi2/tawl/internal/sandbox"
-	"github.com/tchoi2/tawl/internal/spec"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/workspace"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/executor"
+	"github.com/tchoi2/yoke/internal/sandbox"
+	"github.com/tchoi2/yoke/internal/spec"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/workspace"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
 )
 
 // Canonical pre-turn launch_failed cause labels recorded in blocked_payload_json.
@@ -310,7 +310,7 @@ func (o *Orchestrator) autoRetryMaxAttempts() int {
 }
 
 // AgentAutoRetryStatus returns a snapshot of the agent's current auto-retry backoff
-// state for API and `tawl agents inspect` visibility, or nil when not applicable.
+// state for API and `yoke agents inspect` visibility, or nil when not applicable.
 func (o *Orchestrator) AgentAutoRetryStatus(agentID string) *store.AgentAutoRetry {
 	aid := strings.TrimSpace(agentID)
 	if aid == "" {

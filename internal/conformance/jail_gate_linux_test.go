@@ -12,11 +12,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/conformance"
-	"github.com/tchoi2/tawl/internal/conformance/replaymodel"
-	"github.com/tchoi2/tawl/internal/sandbox"
-	"github.com/tchoi2/tawl/internal/sandbox/bwrap"
-	"github.com/tchoi2/tawl/internal/spec"
+	"github.com/tchoi2/yoke/internal/conformance"
+	"github.com/tchoi2/yoke/internal/conformance/replaymodel"
+	"github.com/tchoi2/yoke/internal/sandbox"
+	"github.com/tchoi2/yoke/internal/sandbox/bwrap"
+	"github.com/tchoi2/yoke/internal/spec"
 )
 
 func TestMain(m *testing.M) {
@@ -61,7 +61,7 @@ func TestConformanceHarnessTierFailClosedWhenPrereqsMissing(t *testing.T) {
 	}))
 
 	_, err := conformance.Run(context.Background(), conformance.RunConfig{
-		Harnesses: []string{"tawl-native"},
+		Harnesses: []string{"yoke-native"},
 		Mode:      replaymodel.ModeReplay,
 		Sandbox:   prov,
 		WorkRoot:  t.TempDir(),
@@ -79,7 +79,7 @@ func TestConformanceJailedAllThreeHarnessesRealKernel(t *testing.T) {
 	prereqs := prov.Prerequisites(ctx)
 	if !prereqs.Supported {
 		msg := "host lacks Linux I2 prerequisites: " + prereqs.Detail
-		if os.Getenv("TAWL_REQUIRE_JAIL_TESTS") == "1" {
+		if os.Getenv("YOKE_REQUIRE_JAIL_TESTS") == "1" {
 			t.Fatal(msg)
 		}
 		t.Skip(msg)

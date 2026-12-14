@@ -30,7 +30,7 @@ Dependencies flow inward to Layer B. Layer C clients (`SurfaceClient` seam) talk
 ```mermaid
 flowchart LR
   subgraph C["Layer C · Surfaces (UX plane)"]
-    TW["tawl CLI, thin attach,<br/>jump feed, Web UI"]
+    TW["yoke CLI, thin attach,<br/>jump feed, Web UI"]
     MUX["Terminal multiplexer<br/>layout tool (YAML ViewProfiles)"]
     AB["Approval Bridge<br/>(chat / mobile HITL)"]
   end
@@ -78,9 +78,9 @@ All Layer C clients share one HTTP/SSE contract and one address grammar.
 
 | Concern | Local host | Remote machine / network |
 | --- | --- | --- |
-| **Transport** | Unix domain socket (`$XDG_RUNTIME_DIR/tawl/api.sock` or `/tmp/tawl-<uid>/api.sock`) | HTTPS or mTLS over private mesh/VPN via global `--server <url>` flag (or `TAWL_SERVER`) |
-| **Multi-host config** | Single local daemon | Named `[[remote_servers]]` entries (`name`, `url`, `token_env`) in `config.toml`; each entry resolves its bearer token from `$<token_env>`, falling back to `TAWL_AUTH_TOKEN` |
-| **Authentication** | Loopback and socket file permissions | Bearer token (`auth_token` / `TAWL_AUTH_TOKEN`, accepted via `Authorization: Bearer`, cookie, or `?token=`) or mTLS mandatory on every non-loopback path. Only loopback and explicit `trusted_cidrs` bypass the token; unauthenticated remote calls get `403`. `allowed_hosts` guards against DNS rebinding |
+| **Transport** | Unix domain socket (`$XDG_RUNTIME_DIR/yoke/api.sock` or `/tmp/yoke-<uid>/api.sock`) | HTTPS or mTLS over private mesh/VPN via global `--server <url>` flag (or `YOKE_SERVER`) |
+| **Multi-host config** | Single local daemon | Named `[[remote_servers]]` entries (`name`, `url`, `token_env`) in `config.toml`; each entry resolves its bearer token from `$<token_env>`, falling back to `YOKE_AUTH_TOKEN` |
+| **Authentication** | Loopback and socket file permissions | Bearer token (`auth_token` / `YOKE_AUTH_TOKEN`, accepted via `Authorization: Bearer`, cookie, or `?token=`) or mTLS mandatory on every non-loopback path. Only loopback and explicit `trusted_cidrs` bypass the token; unauthenticated remote calls get `403`. `allowed_hosts` guards against DNS rebinding |
 | **Long streams** | SSE (`GET /v1/sessions/{id}/events`) and local PTY | Application keepalives every **60–120 s** on C5 SSE and remote PTY streams (part of the C2/C5/C9 keepalive policy, [workspaces-and-security.md](./workspaces-and-security.md)) to survive intermediate load-balancer idle timeouts |
 
 ### Shared Address Grammar
@@ -100,7 +100,7 @@ Bare names (without a prefix) resolve via unambiguous shorthand lookup against a
 
 ### Current vs. Target Control-Plane Endpoints
 
-| Surface capability | Shipped today (`tawl`) | Target (Contract C5) |
+| Surface capability | Shipped today (`yoke`) | Target (Contract C5) |
 | --- | --- | --- |
 | **Resolve ref** | — | `GET /v1/resolve/{ref}` |
 | **Spawn & list agents** | `GET /v1/sessions`, `GET /v1/external-sessions` | `POST /v1/agents` (spawn with optional founding task and `WorkspaceMount`), `GET /v1/agents`, `GET /v1/sessions`, `GET /v1/external-sessions` |
@@ -121,21 +121,21 @@ Bare names (without a prefix) resolve via unambiguous shorthand lookup against a
 
 ### Clients Are Peers
 
-No Layer C client depends on another. Both the `tawl` CLI and any external terminal multiplexer layout tool are independent peers talking Contract C5 to Zone 1 and accepting the same `<ref>` grammar.
+No Layer C client depends on another. Both the `yoke` CLI and any external terminal multiplexer layout tool are independent peers talking Contract C5 to Zone 1 and accepting the same `<ref>` grammar.
 
 | Surface | Owns | Requires multiplexer? | Typical invocation |
 | --- | --- | --- | --- |
-| **`tawl` CLI & thin attach** | Lifecycle, identity, and control commands (`spawn`, `wake`, `rollover`, `fork`, `steer`, `interrupt`, `retire`, `query`), `tawl tree`, `tawl graph --format json\|dot\|mermaid`, thin inline attach, jump feed | **No** (works over plain SSH or remote HTTPS) | `tawl sessions attach <id> --server https://host:7070` |
+| **`yoke` CLI & thin attach** | Lifecycle, identity, and control commands (`spawn`, `wake`, `rollover`, `fork`, `steer`, `interrupt`, `retire`, `query`), `yoke tree`, `yoke graph --format json\|dot\|mermaid`, thin inline attach, jump feed | **No** (works over plain SSH or remote HTTPS) | `yoke sessions attach <id> --server https://host:7070` |
 | **Terminal multiplexer layout tool** | Multi-pane layouts from YAML `ViewProfile`s (editor, logs, cluster tools, port forwards, shells, agent panes; supports agentless `--agent none` layouts) | **Yes** (e.g. `tmux`) | Opens a `ViewProfile` for any `ws:` / `agent:` / `tag:` ref via C5 |
-| **Session picker / switcher** | Fast fuzzy switching across local and remote sessions with live status badges | **Yes** | Consumes `tawl sessions ls --format jump --all-hosts` |
+| **Session picker / switcher** | Fast fuzzy switching across local and remote sessions with live status badges | **Yes** | Consumes `yoke sessions ls --format jump --all-hosts` |
 | **Web UI & Graph View** | 4-bucket attention sidebar (Pinned, Needs Attention, Running, Recent), blocked-item queue, future replay/compare and interactive DAG graph | **No** | Browser over HTTPS |
 | **Approval Bridge** | Authenticated out-of-band approve/deny/reply delivery for blocked agents | **No** | Subscribes to C5 SSE + calls `POST /v1/approvals/{nonce}` |
 
 **`ViewProfile`.** A `ViewProfile` is a declarative YAML layout recipe rendering an `Agent`, `Tag`, or `Workspace` into multiplexer panes across local or remote environments.
 
-### Declarative `ViewProfile`s and `tawl view`
+### Declarative `ViewProfile`s and `yoke view`
 
-`tawl` embeds three compiled-in YAML `ViewProfile`s and overlays user YAML files (`*.yaml`, `*.yml`) from `view_profiles_dir` (default `~/.config/tawl/views`, overridable via `TAWL_VIEW_PROFILES_DIR` or `--dir`). Each profile is hashed by content, validated fail-closed on load, and resolved strictly through read-only C5 endpoints (`GET /v1/resolve/{ref}`, `GET /v1/agents/{id}`, `GET /v1/agents?tag=...`, `GET /v1/sessions/{id}`) without direct SQLite access.
+`yoke` embeds three compiled-in YAML `ViewProfile`s and overlays user YAML files (`*.yaml`, `*.yml`) from `view_profiles_dir` (default `~/.config/yoke/views`, overridable via `YOKE_VIEW_PROFILES_DIR` or `--dir`). Each profile is hashed by content, validated fail-closed on load, and resolved strictly through read-only C5 endpoints (`GET /v1/resolve/{ref}`, `GET /v1/agents/{id}`, `GET /v1/agents?tag=...`, `GET /v1/sessions/{id}`) without direct SQLite access.
 
 | Built-in profile | Layout | Panes |
 | --- | --- | --- |
@@ -143,7 +143,7 @@ No Layer C client depends on another. Both the `tawl` CLI and any external termi
 | **`ui`** | `main-vertical` | Inline `attach` pane, live `c5_read` `sessions.events` pane, and a workspace `shell` pane |
 | **`infra`** | `tiled` | Inline `attach` pane, live `c5_read` `agents.tree` pane, and two workspace `shell` panes |
 
-**Schema and privilege boundary.** A `ViewProfile` is pure YAML data (`api_version: fabric.tawl/v1`, `kind: ViewProfile`) decoded with strict known-field checking. Every pane must declare one of three safe kinds:
+**Schema and privilege boundary.** A `ViewProfile` is pure YAML data (`api_version: fabric.yoke/v1`, `kind: ViewProfile`) decoded with strict known-field checking. Every pane must declare one of three safe kinds:
 1. **`c5_read`** — renders an allowlisted read-only C5 view (`agents.inspect`, `agents.tree`, `agents.list`, `sessions.inspect`, `sessions.events`, `tasks.list`, `status`, or `resolve`) with an optional poll interval.
 2. **`attach`** — connects to the resolved session via thin inline attach (or split TUI mode), skipping or degrading cleanly on `--agent none` or sessionless targets.
 3. **`shell`** — opens a plain shell in the resolved workspace directory with an optional read-only startup command restricted strictly against shell wrappers, approval endpoints, and mutating control-plane commands.
@@ -151,10 +151,10 @@ No Layer C client depends on another. Both the `tawl` CLI and any external termi
 Profiles grant no new privilege: secret/token/hijack `env` keys, approval or mutating commands, and shell metacharacters or control characters in interpolated target values fail validation closed, and rendered tmux panes execute direct `argv` slices without `sh -c` interpolation.
 
 **CLI commands:**
-- `tawl view ls` (or `tawl view profiles`) — lists built-in and user-override profiles with source, content hash, layout, pane count, and description (`--format table|json`).
-- `tawl view inspect <profile>` — prints the resolved YAML or JSON profile definition and pane specs (`--format yaml|json`).
-- `tawl view open <profile> <ref>` — resolves `<ref>` (`agent:`, `tag:`, `ws:`, bare ID, or `none`) over C5 and either prints the render plan (`--dry-run`) or opens the layout in `tmux` (supporting `--tmux-socket <path>`, `--session <name>`, `--agent none`, `--server <url>`, and `--socket <path>`).
-- `tawl view read <view>` — renders an allowlisted read-only C5 view once or on a poll interval (`--interval`), or streams live session SSE events (`sessions.events`).
+- `yoke view ls` (or `yoke view profiles`) — lists built-in and user-override profiles with source, content hash, layout, pane count, and description (`--format table|json`).
+- `yoke view inspect <profile>` — prints the resolved YAML or JSON profile definition and pane specs (`--format yaml|json`).
+- `yoke view open <profile> <ref>` — resolves `<ref>` (`agent:`, `tag:`, `ws:`, bare ID, or `none`) over C5 and either prints the render plan (`--dry-run`) or opens the layout in `tmux` (supporting `--tmux-socket <path>`, `--session <name>`, `--agent none`, `--server <url>`, and `--socket <path>`).
+- `yoke view read <view>` — renders an allowlisted read-only C5 view once or on a poll interval (`--interval`), or streams live session SSE events (`sessions.events`).
 
 ### Thin Inline Attach vs. PTY Attach
 
@@ -174,22 +174,22 @@ Running a monolithic TUI process per pane does not fit dozens of open panes.
 
 ### Session-Jump Feed (Shipped Today)
 
-`tawl` ships a unified tab-separated feed for terminal multiplexer pickers and switchers:
+`yoke` ships a unified tab-separated feed for terminal multiplexer pickers and switchers:
 
 ```bash
-tawl sessions ls --format jump [--all-hosts] [--headless]
+yoke sessions ls --format jump [--all-hosts] [--headless]
 ```
 
 Each line emits five tab-separated fields sorted by `UpdatedAt` descending: `badge`, `label`, `target`, `status`, `host`.
 
 | Element | Shipped format | Meaning |
 | --- | --- | --- |
-| **Badges** | `◆` / `✳` | `◆` for `tawl`-managed sessions; `✳` for live external Claude Code sessions discovered read-only from `~/.claude/sessions/*.json` (sibling `*.key` files are never opened) |
-| **Managed target** | `tawl:<host>:<id>` | Routes picker selection to `tawl sessions attach` on `<host>` |
+| **Badges** | `◆` / `✳` | `◆` for `yoke`-managed sessions; `✳` for live external Claude Code sessions discovered read-only from `~/.claude/sessions/*.json` (sibling `*.key` files are never opened) |
+| **Managed target** | `yoke:<host>:<id>` | Routes picker selection to `yoke sessions attach` on `<host>` |
 | **Multiplexer targets** | `tmux:%<pane>` or `tmux:@<window>` | Stable pane or window IDs for external sessions running inside `tmux` (avoids stale session-name lookups) |
 | **Non-tmux / headless target** | `cc:<host>:<id>` | External Claude Code sessions with no tmux target (or headless workers when `--headless` is passed) |
 | **Multi-host aggregation** | `--all-hosts` | Queries the local daemon plus every `[[remote_servers]]` entry in parallel (3 s per-host timeout) |
-| **Headless filtering** | `--headless` *(off by default)* | Headless `stream-json` workers also write `~/.claude/sessions/<pid>.json` (`entrypoint: "sdk-cli"`) and inherit `TMUX`/`TMUX_PANE` unless stripped. By default `tawl sessions ls` hides headless external sessions to avoid duplicate `✳` entries; `--headless` opts in to show them with status `headless` and target `cc:<host>:<id>`, and adapters strip `TMUX`/`TMUX_PANE` on spawn |
+| **Headless filtering** | `--headless` *(off by default)* | Headless `stream-json` workers also write `~/.claude/sessions/<pid>.json` (`entrypoint: "sdk-cli"`) and inherit `TMUX`/`TMUX_PANE` unless stripped. By default `yoke sessions ls` hides headless external sessions to avoid duplicate `✳` entries; `--headless` opts in to show them with status `headless` and target `cc:<host>:<id>`, and adapters strip `TMUX`/`TMUX_PANE` on spawn |
 
 ---
 
@@ -305,7 +305,7 @@ Concrete sync mechanics—event → action mapping, status mapping table, branch
 
 | ID | Decision | Status | Rationale | Alternatives rejected |
 | --- | --- | --- | --- | --- |
-| **D8.1** | `tawl` CLI and any terminal multiplexer layout tool are independent peer clients sharing `GET /v1/resolve/{ref}` and one address grammar | agreed | Avoids coupling the control-plane CLI to a multiplexer or forcing layout tools to shell through `tawl`; both open any `agent:`, `task:`, `ses:`, `ws:`, `tag:`, or `spec:` ref | Making layout tools wrap `tawl attach`; building a multiplexer inside `tawl` |
+| **D8.1** | `yoke` CLI and any terminal multiplexer layout tool are independent peer clients sharing `GET /v1/resolve/{ref}` and one address grammar | agreed | Avoids coupling the control-plane CLI to a multiplexer or forcing layout tools to shell through `yoke`; both open any `agent:`, `task:`, `ses:`, `ws:`, `tag:`, or `spec:` ref | Making layout tools wrap `yoke attach`; building a multiplexer inside `yoke` |
 | **D8.2** | Keep the user's terminal multiplexer as window manager; use thin inline attach (`< 15 MB` est.) by default and PTY attach only when native TUI is requested | agreed | Avoids multi-hundred-MB TUI overhead per pane and alt-screen fights while preserving multiplexer workflows | Running a heavy TUI client per pane; replacing the multiplexer |
 | **D8.3** | Build the Approval Bridge over authenticated C5 events, single-use Zone 1 nonces, and `POST /v1/approvals/{nonce}` | agreed | Eliminates fragile terminal keystroke injection and works uniformly for headless, sleeping, and remote sandbox agents | Injecting approvals via `tmux send-keys` |
 | **D8.4** | Attach external issue trackers strictly one-way via the `TrackerLink` seam (`ExternalLink`, C6 domain events, and `POST /v1/agents/{id}/wake`) | agreed | Keeps Layer B general across repositories, incident response, and issue trackers without coupling core state to tracker lifecycles | Embedding issue-tracker schemas inside Layer B; naming Layer B entities after formal planning objects |
@@ -321,8 +321,8 @@ Concrete sync mechanics—event → action mapping, status mapping table, branch
 
 | ID | Question | Blocking? | Leaning |
 | --- | --- | --- | --- |
-| **Q8.1** | Should a terminal multiplexer layout tool connect agent panes via a tiny embedded SSE/PTY shim or invoke `tawl sessions attach` as an optional binary when present? | M2 | Resolve via C5 directly and support a tiny PTY/SSE client (with optional CLI attach fallback) so neither has a hard build dependency |
+| **Q8.1** | Should a terminal multiplexer layout tool connect agent panes via a tiny embedded SSE/PTY shim or invoke `yoke sessions attach` as an optional binary when present? | M2 | Resolve via C5 directly and support a tiny PTY/SSE client (with optional CLI attach fallback) so neither has a hard build dependency |
 | **Q8.2** | How should chat/mobile identity map to authorized Zone 1 approvers, and what default TTL should govern unapproved nonces before re-notifying? | M3 | Map external user IDs to a configured approver allowlist in Zone 1; default 24 h nonce TTL while the agent sleeps |
-| **Q8.3** | Should `tawl graph` ship an interactive web DAG view in M3 or stay CLI (`json\|dot\|mermaid`) + `tawl tree` until swarm size demands it? | no | CLI `tree` + `graph` first; add interactive web DAG view once `AgentEdge` history is populated |
+| **Q8.3** | Should `yoke graph` ship an interactive web DAG view in M3 or stay CLI (`json\|dot\|mermaid`) + `yoke tree` until swarm size demands it? | no | CLI `tree` + `graph` first; add interactive web DAG view once `AgentEdge` history is populated |
 | **Q8.4** | *(Post-v1; depends on `Handoff`)* How should a `TrackerLink` subscriber update external issue assignments when an agent hands off ownership (`handed_off_to`) to a new agent? | no | Subscribe to `agent.handed_off` and update the tracker's delegate/assignee metadata while keeping historical `ExternalLink` rows intact |
 | **Q8.6** | Default `TrackerLink` sync configuration: event → action mapping, status mapping table, branch naming (`<issue-key>-<slug>`), one issue ↔ one task ↔ one owning agent mapping, and non-destructive default (never creating or re-prioritising issues) | M2 | Treat this non-destructive 1:1:1 mapping and `<issue-key>-<slug>` branch convention as the tunable starting configuration and refine from real runs |

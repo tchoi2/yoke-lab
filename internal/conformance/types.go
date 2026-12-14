@@ -3,9 +3,9 @@ package conformance
 import (
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/conformance/replaymodel"
-	"github.com/tchoi2/tawl/internal/sandbox"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/conformance/replaymodel"
+	"github.com/tchoi2/yoke/internal/sandbox"
 )
 
 // TaskStatus is the outcome of a single conformance task.
@@ -50,7 +50,7 @@ var CanonicalTaskIDs = []string{
 
 // DefaultHarnesses lists the 3 canonical harnesses evaluated side by side.
 var DefaultHarnesses = []string{
-	"tawl-native",
+	"yoke-native",
 	"claude-code",
 	"opencode",
 }

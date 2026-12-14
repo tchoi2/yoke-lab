@@ -12,18 +12,18 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver/fakedriver"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver/fakedriver"
 )
 
 func TestSanitizeSandboxEnvAndValidation(t *testing.T) {
 	input := map[string]string{
 		"PATH":                  "/usr/bin:/bin",
 		"LANG":                  "C",
-		"TAWL_SANDBOX_ID":       "sb_123",
+		"YOKE_SANDBOX_ID":       "sb_123",
 		"TOKENIZER_PARALLELISM": "false",
-		"TAWL_AUTH_TOKEN":       "secret-1",
-		"TAWL_TOKEN":            "secret-2",
+		"YOKE_AUTH_TOKEN":       "secret-1",
+		"YOKE_TOKEN":            "secret-2",
 		"AWS_ACCESS_KEY_ID":     "AKIA_TEST",
 		"AWS_SECRET_ACCESS_KEY": "aws-secret",
 		"AWS_SESSION_TOKEN":     "aws-session",
@@ -47,7 +47,7 @@ func TestSanitizeSandboxEnvAndValidation(t *testing.T) {
 	if len(clean) != 4 {
 		t.Fatalf("clean env has %d entries (%v), want 4 benign keys", len(clean), clean)
 	}
-	for _, want := range []string{"PATH", "LANG", "TAWL_SANDBOX_ID", "TOKENIZER_PARALLELISM"} {
+	for _, want := range []string{"PATH", "LANG", "YOKE_SANDBOX_ID", "TOKENIZER_PARALLELISM"} {
 		if _, ok := clean[want]; !ok {
 			t.Errorf("benign env key %q was unexpectedly stripped", want)
 		}
@@ -186,8 +186,8 @@ func TestSubprocessDriverCrashFailsClosedOnInFlightAndSubsequentCalls(t *testing
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	bin := filepath.Join(t.TempDir(), "tawl-fake-sandbox-driver")
-	build := exec.Command("go", "build", "-o", bin, "../../cmd/tawl-fake-sandbox-driver")
+	bin := filepath.Join(t.TempDir(), "yoke-fake-sandbox-driver")
+	build := exec.Command("go", "build", "-o", bin, "../../cmd/yoke-fake-sandbox-driver")
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build fake driver: %v\n%s", err, string(out))
 	}

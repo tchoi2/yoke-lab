@@ -83,8 +83,8 @@ func TestHostGitErrorClassificationUnderNonEnglishLocale(t *testing.T) {
 		}
 	}
 	runRealGit("init", "-q", "-b", "main")
-	runRealGit("config", "user.email", "test@tawl.local")
-	runRealGit("config", "user.name", "TAWL Test")
+	runRealGit("config", "user.email", "test@yoke.local")
+	runRealGit("config", "user.name", "YOKE Test")
 	if err := os.WriteFile(filepath.Join(repoDir, "hello.txt"), []byte("hello\n"), 0o644); err != nil {
 		t.Fatalf("write hello.txt: %v", err)
 	}

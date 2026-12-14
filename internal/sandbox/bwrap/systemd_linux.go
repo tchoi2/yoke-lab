@@ -11,7 +11,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/sandbox"
+	"github.com/tchoi2/yoke/internal/sandbox"
 )
 
 // stopSystemdScope atomically drains a transient systemd user scope via cgroup.kill

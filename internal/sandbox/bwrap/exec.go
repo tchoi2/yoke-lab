@@ -35,7 +35,7 @@ type LandlockRule struct {
 }
 
 // ExecConfig carries the line-serialized wrapper configuration passed to
-// `tawl __jail-exec` over a sealed/rewound memfd (zero environment pollution).
+// `yoke __jail-exec` over a sealed/rewound memfd (zero environment pollution).
 type ExecConfig struct {
 	MaxFileSizeBytes  int64
 	EnableLandlock    bool
@@ -45,13 +45,13 @@ type ExecConfig struct {
 	Chdir             string
 	RestoreAffinity   string   // hex-encoded Linux cpu_set_t mask restored immediately prior to execve
 	Argv              []string // optional target argv passed via sealed memfd (avoids systemd-run argv expansion)
-	BrokerSocket      string   // optional in-jail broker UDS path (e.g. /run/tawl/broker.sock)
+	BrokerSocket      string   // optional in-jail broker UDS path (e.g. /run/yoke/broker.sock)
 	BrokerPort        int      // optional in-jail loopback port for egress relay
-	InboundSocket     string   // optional in-jail inbound UDS path (e.g. /run/tawl/inbound/serve.sock)
+	InboundSocket     string   // optional in-jail inbound UDS path (e.g. /run/yoke/inbound/serve.sock)
 	InboundTargetPort int      // optional in-jail loopback port for inbound reverse relay
 }
 
-// MaybeRunJailExec intercepts `tawl __jail-exec ...` and `tawl __jail-bridge ...`
+// MaybeRunJailExec intercepts `yoke __jail-exec ...` and `yoke __jail-bridge ...`
 // at the very start of main() or TestMain() and exits with the subcommand's
 // return code. For all other invocations it is a zero-cost no-op.
 func MaybeRunJailExec() {

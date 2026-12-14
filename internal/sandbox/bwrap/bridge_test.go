@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tchoi2/tawl/internal/sandbox"
-	"github.com/tchoi2/tawl/internal/sandbox/broker"
+	"github.com/tchoi2/yoke/internal/sandbox"
+	"github.com/tchoi2/yoke/internal/sandbox/broker"
 )
 
 func TestExecConfigBridgeFieldsRoundTrip(t *testing.T) {
@@ -18,12 +18,12 @@ func TestExecConfigBridgeFieldsRoundTrip(t *testing.T) {
 		MaxFileSizeBytes:  8 << 20,
 		EnableLandlock:    true,
 		LandlockMinABI:    4,
-		LandlockRules:     []LandlockRule{{Path: "/usr", Writable: false}, {Path: "/run/tawl/broker.sock", Writable: true}},
+		LandlockRules:     []LandlockRule{{Path: "/usr", Writable: false}, {Path: "/run/yoke/broker.sock", Writable: true}},
 		NoNewPrivs:        true,
 		Chdir:             "/work",
 		BrokerSocket:      broker.InJailBrokerSocket,
 		BrokerPort:        broker.DefaultBridgePort,
-		InboundSocket:     "/run/tawl/inbound/serve.sock",
+		InboundSocket:     "/run/yoke/inbound/serve.sock",
 		InboundTargetPort: 19081,
 		Argv:              []string{"/bin/echo", "hello"},
 	}
@@ -33,9 +33,9 @@ func TestExecConfigBridgeFieldsRoundTrip(t *testing.T) {
 		t.Fatalf("Encode: %v", err)
 	}
 	for _, want := range []string{
-		"BROKER_SOCKET /run/tawl/broker.sock\n",
+		"BROKER_SOCKET /run/yoke/broker.sock\n",
 		"BROKER_PORT 18080\n",
-		"INBOUND_SOCKET /run/tawl/inbound/serve.sock\n",
+		"INBOUND_SOCKET /run/yoke/inbound/serve.sock\n",
 		"INBOUND_TARGET_PORT 19081\n",
 	} {
 		if !strings.Contains(string(raw), want) {
@@ -57,8 +57,8 @@ func TestExecConfigBridgeFieldsRoundTrip(t *testing.T) {
 		{BrokerPort: -1},
 		{BrokerPort: 70000},
 		{InboundTargetPort: 70000},
-		{BrokerSocket: "/run/tawl/bad\nsock"},
-		{InboundSocket: "/run/tawl/bad\x00sock"},
+		{BrokerSocket: "/run/yoke/bad\nsock"},
+		{InboundSocket: "/run/yoke/bad\x00sock"},
 	} {
 		if _, err := bad.Encode(); err == nil {
 			t.Fatalf("expected Encode error for %+v", bad)
@@ -84,7 +84,7 @@ func TestBuildPlanBrokerAndInboundValidation(t *testing.T) {
 	inboundDir := filepath.Join(ws, "inbound")
 
 	opts := BuildOptions{
-		ExecPath:     "/usr/local/bin/tawl",
+		ExecPath:     "/usr/local/bin/yoke",
 		BwrapVersion: BwrapVersion{0, 6, 1},
 		TargetArch:   "amd64",
 	}
@@ -125,12 +125,12 @@ func TestBuildPlanBrokerAndInboundValidation(t *testing.T) {
 		WorkDir: ws,
 		Network: sandbox.NetworkSpec{
 			BrokerSocket: brokerSock,
-			VirtualHosts: []string{"replay.tawl.internal", "127.0.0.1"},
+			VirtualHosts: []string{"replay.yoke.internal", "127.0.0.1"},
 		},
 	}, []string{"/bin/true"}, opts); !errors.Is(err, sandbox.ErrInvalidSpec) {
 		t.Fatalf("expected ErrInvalidSpec for loopback virtual host, got %v", err)
 	}
-	for _, badURL := range []string{"http://127.0.0.1:18080", "http://localhost:18080", "http://[::1]:18080", "ftp://broker.tawl.internal"} {
+	for _, badURL := range []string{"http://127.0.0.1:18080", "http://localhost:18080", "http://[::1]:18080", "ftp://broker.yoke.internal"} {
 		if _, err := BuildPlan(sandbox.LaunchSpec{
 			WorkDir: ws,
 			Network: sandbox.NetworkSpec{
@@ -177,7 +177,7 @@ func TestBuildPlanBrokerAndInboundValidation(t *testing.T) {
 			BlockDirectEgress: true,
 			BlockHostLoopback: true,
 			BrokerSocket:      brokerSock,
-			VirtualHosts:      []string{"replay.tawl.internal", "Broker.Tawl.Internal"},
+			VirtualHosts:      []string{"replay.yoke.internal", "Broker.Yoke.Internal"},
 			InboundSocketDir:  inboundDir,
 			InboundTargetPort: 19090,
 		},
@@ -186,7 +186,7 @@ func TestBuildPlanBrokerAndInboundValidation(t *testing.T) {
 		t.Fatalf("BuildPlan valid broker+inbound: %v", err)
 	}
 
-	wantHosts := "127.0.0.1 localhost broker.tawl.internal replay.tawl.internal\n::1 localhost\n"
+	wantHosts := "127.0.0.1 localhost broker.yoke.internal replay.yoke.internal\n::1 localhost\n"
 	if string(plan.SyntheticHostsBytes) != wantHosts {
 		t.Fatalf("SyntheticHostsBytes = %q, want %q", string(plan.SyntheticHostsBytes), wantHosts)
 	}
@@ -208,7 +208,7 @@ func TestBuildPlanBrokerAndInboundValidation(t *testing.T) {
 	if plan.ExecConfig.BrokerSocket != broker.InJailBrokerSocket || plan.ExecConfig.BrokerPort != broker.DefaultBridgePort {
 		t.Fatalf("unexpected ExecConfig broker fields: %+v", plan.ExecConfig)
 	}
-	if plan.ExecConfig.InboundSocket != "/run/tawl/inbound/serve.sock" || plan.ExecConfig.InboundTargetPort != 19090 {
+	if plan.ExecConfig.InboundSocket != "/run/yoke/inbound/serve.sock" || plan.ExecConfig.InboundTargetPort != 19090 {
 		t.Fatalf("unexpected ExecConfig inbound fields: %+v", plan.ExecConfig)
 	}
 

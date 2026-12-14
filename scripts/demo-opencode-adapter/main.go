@@ -17,9 +17,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/adapter/opencode"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/adapter/opencode"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 func must(err error, label string) {
@@ -563,7 +563,7 @@ func main() {
 	}
 
 	sharedInv := verifyInvocations(filepath.Join(*stateDir, "invocations.jsonl"), sharedRoot)
-	stdIsoRoot := filepath.Join(*workDir, ".tawl-opencode", "standalone-jail-1")
+	stdIsoRoot := filepath.Join(*workDir, ".yoke-opencode", "standalone-jail-1")
 	stdInv := verifyInvocations(filepath.Join(stdIsoRoot, "data", "opencode-fake", "invocations.jsonl"), stdIsoRoot)
 
 	fmt.Printf("\n== Verified invocations: shared=%d standalone=%d env_hygiene=clean auth=401_enforced shared_and_standalone_xdg_isolation=verified\n", sharedInv, stdInv)

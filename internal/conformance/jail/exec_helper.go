@@ -16,7 +16,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/sandbox"
+	"github.com/tchoi2/yoke/internal/sandbox"
 )
 
 var tempEnvMu sync.Mutex

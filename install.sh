@@ -1,22 +1,22 @@
 #!/usr/bin/env bash
-# TAWL One-Command Installer (Linux & macOS)
+# YOKE One-Command Installer (Linux & macOS)
 # Inspired by uv, Ollama, Bun, and Tailscale.
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/tchoi2/tawl/main/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/tchoi2/yoke/main/install.sh | bash
 #
 # With options or inline API key:
-#   GEMINI_API_KEY="AIza..." curl -fsSL https://raw.githubusercontent.com/tchoi2/tawl/main/install.sh | bash
-#   curl -fsSL https://raw.githubusercontent.com/tchoi2/tawl/main/install.sh | bash -s -- --listen 0.0.0.0:7070
+#   GEMINI_API_KEY="AIza..." curl -fsSL https://raw.githubusercontent.com/tchoi2/yoke/main/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/tchoi2/yoke/main/install.sh | bash -s -- --listen 0.0.0.0:7070
 
 set -euo pipefail
 
 # Wrap everything in a function so a truncated `curl | bash` stream never executes partial commands.
-install_tawl() {
-  local REPO="${TAWL_REPO:-tchoi2/tawl}"
-  local VERSION="${TAWL_VERSION:-latest}"
-  local INSTALL_DIR="${TAWL_INSTALL_DIR:-$HOME/.local/bin}"
-  local LISTEN_ADDR="${TAWL_LISTEN:-}"
+install_yoke() {
+  local REPO="${YOKE_REPO:-tchoi2/yoke}"
+  local VERSION="${YOKE_VERSION:-latest}"
+  local INSTALL_DIR="${YOKE_INSTALL_DIR:-$HOME/.local/bin}"
+  local LISTEN_ADDR="${YOKE_LISTEN:-}"
   local FROM_SOURCE=0
   local START_SERVICE=1
   local MODIFY_PATH=1
@@ -38,18 +38,18 @@ install_tawl() {
       --purge)          PURGE=1; shift ;;
       -h|--help)
         cat <<'EOF'
-TAWL Installer — Single-binary Agentic Workflow Loop, Web UI & Synced TUI
+YOKE Installer — Single-binary Agentic Workflow Loop, Web UI & Synced TUI
 
 Usage:
-  curl -fsSL https://raw.githubusercontent.com/tchoi2/tawl/main/install.sh | bash
-  curl -fsSL https://raw.githubusercontent.com/tchoi2/tawl/main/install.sh | bash -s -- [FLAGS]
+  curl -fsSL https://raw.githubusercontent.com/tchoi2/yoke/main/install.sh | bash
+  curl -fsSL https://raw.githubusercontent.com/tchoi2/yoke/main/install.sh | bash -s -- [FLAGS]
 
 Flags:
   --version <tag>     Install a specific release tag (default: latest)
   --install-dir <dir> Binary destination directory (default: ~/.local/bin)
   --listen <addr>     Web UI listen address (default: 0.0.0.0:7070)
   --from-source       Compile static binary from source instead of prebuilt release
-  --repo <slug|path>  GitHub owner/repo or local source path (default: tchoi2/tawl)
+  --repo <slug|path>  GitHub owner/repo or local source path (default: tchoi2/yoke)
   --no-service        Install binary only; do not start background daemon
   --no-modify-path    Do not append ~/.local/bin to shell profiles
   --uninstall         Stop service and remove binary (add --purge to delete data)
@@ -81,25 +81,25 @@ EOF
   warn()  { printf "  %s⚠%s %s\n" "$YELLOW" "$RESET" "$*"; }
   fail()  { printf "  %s✗ Error:%s %s\n" "$RED" "$RESET" "$*" >&2; exit 1; }
 
-  printf "\n%s✶ TAWL%s — Agentic Workflow Loop, Web UI & Synced TUI\n\n" "$BOLD$ORANGE" "$RESET"
+  printf "\n%s✶ YOKE%s — Agentic Workflow Loop, Web UI & Synced TUI\n\n" "$BOLD$ORANGE" "$RESET"
 
   # Handle --uninstall cleanly
   if [[ "$UNINSTALL" -eq 1 ]]; then
-    info "Uninstalling TAWL..."
+    info "Uninstalling YOKE..."
     if [[ "$DRY_RUN" -eq 1 ]]; then
-      ok "[dry-run] Would run 'tawl uninstall' and remove ${INSTALL_DIR}/tawl"
+      ok "[dry-run] Would run 'yoke uninstall' and remove ${INSTALL_DIR}/yoke"
       return 0
     fi
-    if [[ -x "${INSTALL_DIR}/tawl" ]]; then
+    if [[ -x "${INSTALL_DIR}/yoke" ]]; then
       if [[ "$PURGE" -eq 1 ]]; then
-        "${INSTALL_DIR}/tawl" uninstall --purge || true
+        "${INSTALL_DIR}/yoke" uninstall --purge || true
       else
-        "${INSTALL_DIR}/tawl" uninstall || true
+        "${INSTALL_DIR}/yoke" uninstall || true
       fi
-      rm -f "${INSTALL_DIR}/tawl"
-      ok "Removed ${INSTALL_DIR}/tawl"
+      rm -f "${INSTALL_DIR}/yoke"
+      ok "Removed ${INSTALL_DIR}/yoke"
     else
-      warn "No binary found at ${INSTALL_DIR}/tawl"
+      warn "No binary found at ${INSTALL_DIR}/yoke"
     fi
     return 0
   fi
@@ -121,26 +121,26 @@ EOF
   ok "Detected platform: ${BOLD}${OS}/${ARCH}${RESET}"
 
   if ! command -v curl >/dev/null 2>&1; then
-    fail "'curl' is required to download TAWL."
+    fail "'curl' is required to download YOKE."
   fi
 
   if [[ "$DRY_RUN" -eq 1 ]]; then
     info "[dry-run] Planned installation steps:"
-    ok "Install static binary -> ${INSTALL_DIR}/tawl (${OS}/${ARCH}, source=${REPO})"
+    ok "Install static binary -> ${INSTALL_DIR}/yoke (${OS}/${ARCH}, source=${REPO})"
     [[ "$MODIFY_PATH" -eq 1 ]] && ok "Ensure ${INSTALL_DIR} is present in shell PATH (~/.bashrc / ~/.zshrc)"
     if [[ "$START_SERVICE" -eq 1 ]]; then
-      ok "Scaffold ~/.config/tawl/config.toml, ~/.config/tawl/env (0600), and ~/tawl/templates/chief-of-staff"
-      ok "Enable & start background daemon (systemd tawl.service on Linux / launchd on macOS)"
+      ok "Scaffold ~/.config/yoke/config.toml, ~/.config/yoke/env (0600), and ~/yoke/templates/chief-of-staff"
+      ok "Enable & start background daemon (systemd yoke.service on Linux / launchd on macOS)"
     fi
     return 0
   fi
 
-  TAWL_TMP_DIR="$(mktemp -d)"
-  trap '[[ -n "${TAWL_TMP_DIR:-}" ]] && rm -rf "${TAWL_TMP_DIR}"' EXIT
-  local TMP_DIR="$TAWL_TMP_DIR"
+  YOKE_TMP_DIR="$(mktemp -d)"
+  trap '[[ -n "${YOKE_TMP_DIR:-}" ]] && rm -rf "${YOKE_TMP_DIR}"' EXIT
+  local TMP_DIR="$YOKE_TMP_DIR"
 
   mkdir -p "$INSTALL_DIR"
-  local TARGET_BIN="${INSTALL_DIR}/tawl"
+  local TARGET_BIN="${INSTALL_DIR}/yoke"
   local INSTALLED_VIA=""
 
   # Helper: verify SHA-256 checksum on Linux or macOS
@@ -168,7 +168,7 @@ EOF
     fi
 
     if [[ -n "$RELEASE_TAG" ]]; then
-      local ASSET="tawl_${OS}_${ARCH}.tar.gz"
+      local ASSET="yoke_${OS}_${ARCH}.tar.gz"
       local BASE_URL="https://github.com/${REPO}/releases/download/${RELEASE_TAG}"
       info "Downloading prebuilt static binary (${RELEASE_TAG} ${OS}/${ARCH})..."
       if curl -fsSL "${BASE_URL}/${ASSET}" -o "${TMP_DIR}/${ASSET}" 2>/dev/null; then
@@ -181,7 +181,7 @@ EOF
           fi
         fi
         tar -xzf "${TMP_DIR}/${ASSET}" -C "$TMP_DIR"
-        install -m 0755 "${TMP_DIR}/tawl" "${TARGET_BIN}.tmp"
+        install -m 0755 "${TMP_DIR}/yoke" "${TARGET_BIN}.tmp"
         mv -f "${TARGET_BIN}.tmp" "$TARGET_BIN"
         INSTALLED_VIA="release ${RELEASE_TAG}"
       else
@@ -192,7 +192,7 @@ EOF
 
   # 3. Tier B: Zero-Sudo Static Source Build (auto-bootstraps isolated Go toolchain in TMP_DIR if missing!)
   if [[ -z "$INSTALLED_VIA" ]]; then
-    info "Building static TAWL binary (CGO_ENABLED=0) from source..."
+    info "Building static YOKE binary (CGO_ENABLED=0) from source..."
     local SRC_DIR="${TMP_DIR}/src"
     if [[ -d "$REPO" ]]; then
       mkdir -p "$SRC_DIR"
@@ -234,7 +234,7 @@ EOF
       cd "$SRC_DIR"
       GOTOOLCHAIN=auto CGO_ENABLED=0 "$GO_BIN" build -trimpath \
         -ldflags "-s -w -X main.commit=${GIT_SHA}" \
-        -o "${TARGET_BIN}.tmp" ./cmd/tawl
+        -o "${TARGET_BIN}.tmp" ./cmd/yoke
     )
     chmod 0755 "${TARGET_BIN}.tmp"
     mv -f "${TARGET_BIN}.tmp" "$TARGET_BIN"
@@ -249,14 +249,14 @@ EOF
     local EXPORT_LINE="export PATH=\"${INSTALL_DIR}:\$PATH\""
     for rc in "$HOME/.bashrc" "$HOME/.zshrc"; do
       if [[ -f "$rc" ]] && ! grep -Fq "$INSTALL_DIR" "$rc" 2>/dev/null; then
-        printf "\n# Added by TAWL installer\n%s\n" "$EXPORT_LINE" >> "$rc"
+        printf "\n# Added by YOKE installer\n%s\n" "$EXPORT_LINE" >> "$rc"
         PATH_UPDATED=1
       fi
     done
     if [[ -d "$HOME/.config/fish" ]]; then
       local FISH_CFG="$HOME/.config/fish/config.fish"
       if ! grep -Fq "$INSTALL_DIR" "$FISH_CFG" 2>/dev/null; then
-        printf "\n# Added by TAWL installer\nfish_add_path -g %q\n" "$INSTALL_DIR" >> "$FISH_CFG"
+        printf "\n# Added by YOKE installer\nfish_add_path -g %q\n" "$INSTALL_DIR" >> "$FISH_CFG"
         PATH_UPDATED=1
       fi
     fi
@@ -264,7 +264,7 @@ EOF
     [[ "$PATH_UPDATED" -eq 1 ]] && ok "Added ${INSTALL_DIR} to your shell PATH profile"
   fi
 
-  # 5. Bootstrap daemon service, templates (~/tawl/templates/chief-of-staff), and Web UI
+  # 5. Bootstrap daemon service, templates (~/yoke/templates/chief-of-staff), and Web UI
   if [[ "$START_SERVICE" -eq 1 ]]; then
     info "Configuring background daemon, templates & Web UI..."
     local INSTALL_ARGS=(install --user)
@@ -273,15 +273,15 @@ EOF
     fi
     "$TARGET_BIN" "${INSTALL_ARGS[@]}" >/dev/null 2>&1 || true
 
-    # Restart if tawl.service was already running so the newly installed binary takes effect immediately
+    # Restart if yoke.service was already running so the newly installed binary takes effect immediately
     if [[ "$OS" == "linux" ]] && command -v systemctl >/dev/null 2>&1; then
-      systemctl --user restart tawl.service >/dev/null 2>&1 || true
+      systemctl --user restart yoke.service >/dev/null 2>&1 || true
     fi
 
     # Ensure daemon is live (also handles Docker/WSL environments without systemd!)
     local WEB_OUT=""
     WEB_OUT="$("$TARGET_BIN" web 2>/dev/null || true)"
-    ok "Materialized bot templates at ${BOLD}~/tawl/templates/chief-of-staff${RESET}"
+    ok "Materialized bot templates at ${BOLD}~/yoke/templates/chief-of-staff${RESET}"
     if [[ -n "$WEB_OUT" ]]; then
       while IFS= read -r line; do
         [[ -n "$line" ]] && ok "$line"
@@ -290,15 +290,15 @@ EOF
   fi
 
   # 6. Final Quickstart Banner
-  printf "\n%s%s✓ TAWL is installed and ready!%s\n\n" "$BOLD" "$GREEN" "$RESET"
-  printf "  %sOpen Synced TUI:%s     tawl\n" "$BOLD" "$RESET"
-  printf "  %sShow Web UI URL:%s     tawl web\n" "$BOLD" "$RESET"
-  printf "  %sSet Cloud API Keys:%s  tawl setup   %s(or click '🔑 Add API Keys' in Web UI)%s\n" "$BOLD" "$RESET" "$DIM" "$RESET"
-  printf "  %sCreate a New Bot:%s    tawl bots create --id my-cos --dir ~/tawl/bots/my-cos\n" "$BOLD" "$RESET"
+  printf "\n%s%s✓ YOKE is installed and ready!%s\n\n" "$BOLD" "$GREEN" "$RESET"
+  printf "  %sOpen Synced TUI:%s     yoke\n" "$BOLD" "$RESET"
+  printf "  %sShow Web UI URL:%s     yoke web\n" "$BOLD" "$RESET"
+  printf "  %sSet Cloud API Keys:%s  yoke setup   %s(or click '🔑 Add API Keys' in Web UI)%s\n" "$BOLD" "$RESET" "$DIM" "$RESET"
+  printf "  %sCreate a New Bot:%s    yoke bots create --id my-cos --dir ~/yoke/bots/my-cos\n" "$BOLD" "$RESET"
   if [[ "$PATH_UPDATED" -eq 1 ]]; then
     printf "\n  %sNote:%s Restart your shell or run: %sexport PATH=\"%s:\$PATH\"%s\n" "$YELLOW" "$RESET" "$BOLD" "$INSTALL_DIR" "$RESET"
   fi
   printf "\n"
 }
 
-install_tawl "$@"
+install_yoke "$@"

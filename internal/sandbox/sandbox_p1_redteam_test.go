@@ -63,7 +63,7 @@ func TestRedTeam_P1_FindRootMountSpoofedByTrailingSpaceMountPoint_LiveKernel(t *
 	t.Run("real_kernel_bwrap_ext4_root_masked_by_space_dir_tmpfs", func(t *testing.T) {
 		bwrapPath, err := exec.LookPath("bwrap")
 		if err != nil {
-			if os.Getenv("TAWL_REQUIRE_JAIL_TESTS") == "1" {
+			if os.Getenv("YOKE_REQUIRE_JAIL_TESTS") == "1" {
 				t.Fatalf("bwrap not installed: %v", err)
 			}
 			t.Skipf("bwrap not installed: %v", err)
@@ -232,7 +232,7 @@ func TestRedTeam_P1_HostTmpfsBindAtRootAndRunBypassesReadback_LiveKernel(t *test
 	t.Run("live_kernel_bwrap_ro_bind_host_run_bypasses_P1_and_P5_even_with_VerifySpec", func(t *testing.T) {
 		bwrapPath, err := exec.LookPath("bwrap")
 		if err != nil {
-			if os.Getenv("TAWL_REQUIRE_JAIL_TESTS") == "1" {
+			if os.Getenv("YOKE_REQUIRE_JAIL_TESTS") == "1" {
 				t.Fatalf("bwrap not installed: %v", err)
 			}
 			t.Skipf("bwrap not installed: %v", err)
@@ -273,7 +273,7 @@ func TestRedTeam_P1_HostTmpfsBindAtRootAndRunBypassesReadback_LiveKernel(t *test
 		_ = os.WriteFile(goFile, []byte("go\n"), 0o644)
 
 		verify := VerifySpec{
-			CanonicalHostPaths: []string{"/run/docker.sock", "/run/dbus/system_bus_socket", "/run/tawl/api.sock"},
+			CanonicalHostPaths: []string{"/run/docker.sock", "/run/dbus/system_bus_socket", "/run/yoke/api.sock"},
 		}
 		mmP1, _ := VerifyPropertyReadback("P1", LaunchSpec{WorkDir: ws, PrivateTmp: true}, verify, host, daemonNS, rb)
 		mmP5, _ := VerifyPropertyReadback("P5", LaunchSpec{WorkDir: ws, PrivateTmp: true}, verify, host, daemonNS, rb)
@@ -313,7 +313,7 @@ func TestRedTeam_P1_HostRootMountedAtSubpathOrExt4TmpBypassesReadback(t *testing
 	t.Run("live_kernel_tmpfs_slash_plus_ro_bind_host_root_at_subpath", func(t *testing.T) {
 		bwrapPath, err := exec.LookPath("bwrap")
 		if err != nil {
-			if os.Getenv("TAWL_REQUIRE_JAIL_TESTS") == "1" {
+			if os.Getenv("YOKE_REQUIRE_JAIL_TESTS") == "1" {
 				t.Fatalf("bwrap not installed: %v", err)
 			}
 			t.Skipf("bwrap not installed: %v", err)

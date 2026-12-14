@@ -3,7 +3,7 @@ package main
 import (
 	"os"
 
-	"github.com/tchoi2/tawl/internal/wsd"
+	"github.com/tchoi2/yoke/internal/wsd"
 )
 
 func main() {

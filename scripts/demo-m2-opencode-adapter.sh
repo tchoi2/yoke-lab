@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# M2 Phase 1 Slice 3 end-to-end demo: fully isolated (mktemp -d, temp HOME/TAWL_HOME).
+# M2 Phase 1 Slice 3 end-to-end demo: fully isolated (mktemp -d, temp HOME/YOKE_HOME).
 # Uses deterministic scripts/fake-opencode; requires no API keys or external network,
-# and never touches ~/.config/tawl, ~/.local/share/opencode, or any running daemon.
+# and never touches ~/.config/yoke, ~/.local/share/opencode, or any running daemon.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -29,7 +29,7 @@ mkdir -p "$W/home" "$W/data" "$W/work" "$W/fake-state"
 )
 
 export HOME="$W/home"
-export TAWL_HOME="$W/data"
+export YOKE_HOME="$W/data"
 # Intentionally set multiplexer/nested env vars to verify headless env hygiene strips them.
 export TMUX="/tmp/tmux-demo/default,999,0"
 export TMUX_PANE="%999"

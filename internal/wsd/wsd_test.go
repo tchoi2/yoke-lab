@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/c9ingest"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/c9ingest"
 )
 
 type captureRecorder struct {
@@ -286,7 +286,7 @@ func TestRelayStdinMalformedLinesAndCLIEmit(t *testing.T) {
 	cancel()
 	<-done
 
-	// Test CLI `emit` direct helper using ONLY Zone 3 TAWL_WSD_* env vars.
+	// Test CLI `emit` direct helper using ONLY Zone 3 YOKE_WSD_* env vars.
 	t.Setenv(EnvIngestSocket, ingestSock)
 	t.Setenv(EnvToken, tok)
 	t.Setenv(EnvSessionID, "ses-cli")

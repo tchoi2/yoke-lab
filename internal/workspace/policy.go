@@ -9,7 +9,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/tchoi2/tawl/internal/adapter"
+	"github.com/tchoi2/yoke/internal/adapter"
 )
 
 const maxSymlinkHops = 40

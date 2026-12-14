@@ -11,21 +11,21 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/api"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/sessionmanager"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/api"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/sessionmanager"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
-func buildTestTawlBinary(t *testing.T) string {
+func buildTestYokeBinary(t *testing.T) string {
 	t.Helper()
-	bin := filepath.Join(t.TempDir(), "tawl")
-	cmd := exec.Command("go", "build", "-o", bin, "../../cmd/tawl")
+	bin := filepath.Join(t.TempDir(), "yoke")
+	cmd := exec.Command("go", "build", "-o", bin, "../../cmd/yoke")
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &out
 	if err := cmd.Run(); err != nil {
-		t.Fatalf("go build cmd/tawl failed: %v\n%s", err, out.String())
+		t.Fatalf("go build cmd/yoke failed: %v\n%s", err, out.String())
 	}
 	return bin
 }
@@ -37,7 +37,7 @@ func makeIsolatedSocketPath(t *testing.T, name string) string {
 	if len(sock) < 95 {
 		return sock
 	}
-	shortDir, err := os.MkdirTemp("/tmp", "tawl-vp-*")
+	shortDir, err := os.MkdirTemp("/tmp", "yoke-vp-*")
 	if err != nil {
 		t.Fatalf("MkdirTemp: %v", err)
 	}
@@ -53,7 +53,7 @@ func isolatedTmuxEnv(tmpHome string) []string {
 			continue
 		}
 		switch k {
-		case "TMUX", "TMUX_PANE", "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "TAWL_HOME", "TAWL_CONFIG", "TAWL_SOCKET", "TAWL_SERVER":
+		case "TMUX", "TMUX_PANE", "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "YOKE_HOME", "YOKE_CONFIG", "YOKE_SOCKET", "YOKE_SERVER":
 			continue
 		default:
 			env = append(env, kv)
@@ -63,7 +63,7 @@ func isolatedTmuxEnv(tmpHome string) []string {
 		"HOME="+tmpHome,
 		"XDG_CONFIG_HOME="+filepath.Join(tmpHome, "config"),
 		"XDG_DATA_HOME="+filepath.Join(tmpHome, "data"),
-		"TAWL_HOME="+filepath.Join(tmpHome, "tawl-home"),
+		"YOKE_HOME="+filepath.Join(tmpHome, "yoke-home"),
 		"SHELL=/bin/sh",
 	)
 	return env
@@ -119,7 +119,7 @@ func TestLiveThrowawayTmuxSupervisorViewProfile(t *testing.T) {
 		t.Skip("tmux binary not installed")
 	}
 
-	tawlBin := buildTestTawlBinary(t)
+	yokeBin := buildTestYokeBinary(t)
 	ts, cli, mgr, ds := newTestC5Server(t)
 	ctx := context.Background()
 
@@ -183,7 +183,7 @@ func TestLiveThrowawayTmuxSupervisorViewProfile(t *testing.T) {
 	}
 
 	plan, err := Render(supEntry, target, RenderOptions{
-		TawlBin:     tawlBin,
+		YokeBin:     yokeBin,
 		SessionName: "vp-supervisor-proof",
 		ServerURL:   ts.URL,
 		ShellBin:    "/bin/sh",
@@ -260,8 +260,8 @@ func TestLiveThrowawayTmuxSupervisorViewProfile(t *testing.T) {
 		if !strings.Contains(ln, workDir) {
 			t.Fatalf("pane line %d missing workDir %q: %q", i, workDir, ln)
 		}
-		if i < 4 && !strings.HasSuffix(ln, " tawl") {
-			t.Fatalf("pane line %d expected command tawl: %q", i, ln)
+		if i < 4 && !strings.HasSuffix(ln, " yoke") {
+			t.Fatalf("pane line %d expected command yoke: %q", i, ln)
 		}
 		if i == 4 && !strings.HasSuffix(ln, " sh") {
 			t.Fatalf("pane line %d expected command sh: %q", i, ln)
@@ -280,7 +280,7 @@ func TestLiveThrowawayTmuxCLIViewOpenEndToEnd(t *testing.T) {
 		t.Skip("tmux binary not installed")
 	}
 
-	tawlBin := buildTestTawlBinary(t)
+	yokeBin := buildTestYokeBinary(t)
 	ts, _, mgr, _ := newTestC5Server(t)
 
 	workDir := filepath.Join(t.TempDir(), "ui-app")
@@ -308,10 +308,10 @@ func TestLiveThrowawayTmuxCLIViewOpenEndToEnd(t *testing.T) {
 		_ = cmd.Run()
 	})
 
-	// Launch via the compiled `tawl view open` CLI against the throwaway tmux socket.
+	// Launch via the compiled `yoke view open` CLI against the throwaway tmux socket.
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	cliCmd := exec.CommandContext(ctx, tawlBin,
+	cliCmd := exec.CommandContext(ctx, yokeBin,
 		"view", "open", "ui", "agent:ui-dev",
 		"--tmux-socket", tmuxSock,
 		"--session", "vp-cli-ui",
@@ -322,9 +322,9 @@ func TestLiveThrowawayTmuxCLIViewOpenEndToEnd(t *testing.T) {
 	cliCmd.Stdout = &cliOut
 	cliCmd.Stderr = &cliOut
 	if err := cliCmd.Run(); err != nil {
-		t.Fatalf("tawl view open failed: %v\n%s", err, cliOut.String())
+		t.Fatalf("yoke view open failed: %v\n%s", err, cliOut.String())
 	}
-	t.Logf("tawl view open stdout:\n%s", cliOut.String())
+	t.Logf("yoke view open stdout:\n%s", cliOut.String())
 
 	paneList := runThrowawayTmux(t, tmuxSock, isoEnv,
 		"list-panes", "-a", "-F",
@@ -345,7 +345,7 @@ func TestLiveThrowawayTmuxCLIViewOpenEndToEnd(t *testing.T) {
 	t.Logf("CLI ui events pane capture:\n%s", strings.TrimSpace(eventsCap))
 
 	// Verify agentless `--agent none` CLI open on a second window in the same throwaway tmux server.
-	cliAgentless := exec.CommandContext(ctx, tawlBin,
+	cliAgentless := exec.CommandContext(ctx, yokeBin,
 		"view", "open", "ui", "ws:"+workDir,
 		"--agent", "none",
 		"--tmux-socket", tmuxSock,
@@ -357,7 +357,7 @@ func TestLiveThrowawayTmuxCLIViewOpenEndToEnd(t *testing.T) {
 	cliAgentless.Stdout = &agentlessOut
 	cliAgentless.Stderr = &agentlessOut
 	if err := cliAgentless.Run(); err != nil {
-		t.Fatalf("tawl view open --agent none failed: %v\n%s", err, agentlessOut.String())
+		t.Fatalf("yoke view open --agent none failed: %v\n%s", err, agentlessOut.String())
 	}
 	allPanes := runThrowawayTmux(t, tmuxSock, isoEnv, "list-panes", "-a", "-F", "#{session_name} #{window_index} #{pane_title}")
 	// 3 panes in window 0 + 2 panes in window 1 (attach pane skipped when --agent none) = 5 total.
@@ -372,9 +372,9 @@ func TestLiveThrowawayTmuxOverUnixSocketC5(t *testing.T) {
 		t.Skip("tmux binary not installed")
 	}
 
-	tawlBin := buildTestTawlBinary(t)
+	yokeBin := buildTestYokeBinary(t)
 	tmp := t.TempDir()
-	t.Setenv("TAWL_HOME", tmp)
+	t.Setenv("YOKE_HOME", tmp)
 
 	cfg := config.Default()
 	cfg.DataDir = filepath.Join(tmp, "data")
@@ -423,7 +423,7 @@ func TestLiveThrowawayTmuxOverUnixSocketC5(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	cliCmd := exec.CommandContext(ctx, tawlBin,
+	cliCmd := exec.CommandContext(ctx, yokeBin,
 		"view", "open", "infra", "agent:uds-ops",
 		"--tmux-socket", tmuxSock,
 		"--session", "vp-uds-infra",
@@ -434,7 +434,7 @@ func TestLiveThrowawayTmuxOverUnixSocketC5(t *testing.T) {
 	cliCmd.Stdout = &out
 	cliCmd.Stderr = &out
 	if err := cliCmd.Run(); err != nil {
-		t.Fatalf("tawl view open over UDS failed: %v\n%s", err, out.String())
+		t.Fatalf("yoke view open over UDS failed: %v\n%s", err, out.String())
 	}
 
 	treeCap := waitForPaneOutput(t, tmuxSock, isoEnv, "vp-uds-infra:0.1", "uds-ops", "UDS Ops Agent")

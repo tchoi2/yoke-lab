@@ -8,8 +8,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 const (
@@ -18,8 +18,8 @@ const (
 	DefaultHoldChildGrace      = 5 * time.Second
 )
 
-// ErrHoldUnsupported is returned when `tawl agents open` is requested for an agent
-// that is not a local claude-code agent (e.g. remote sandbox or tawl-native) or
+// ErrHoldUnsupported is returned when `yoke agents open` is requested for an agent
+// that is not a local claude-code agent (e.g. remote sandbox or yoke-native) or
 // across mismatched PID namespaces.
 var ErrHoldUnsupported = errors.New("agents open only supports local claude-code agents")
 
@@ -69,7 +69,7 @@ func (o *Orchestrator) holdChildGrace() time.Duration {
 
 // AcquireAgentHold stops the agent's headless worker cleanly, persists an exclusive
 // daemon-owned hold in daemon.db, and returns native_session_id and workdir.
-// It refuses remote agents, non-claude-code agents (pointing to `tawl attach <id>`),
+// It refuses remote agents, non-claude-code agents (pointing to `yoke attach <id>`),
 // cross-PID-namespace wrappers, already-held agents, and agents with an active turn
 // ("agent busy, retry") without interrupting or waiting.
 func (o *Orchestrator) AcquireAgentHold(ctx context.Context, req AcquireHoldRequest) (AcquireHoldResult, error) {
@@ -83,7 +83,7 @@ func (o *Orchestrator) AcquireAgentHold(ctx context.Context, req AcquireHoldRequ
 	daemonNS := o.currentPIDNamespace()
 	reqNS := strings.TrimSpace(req.PIDNSInode)
 	if reqNS != "" && daemonNS != "" && reqNS != daemonNS {
-		return AcquireHoldResult{}, fmt.Errorf("wrapper PID namespace %q differs from daemon PID namespace %q; `tawl agents open` requires the same PID namespace for safe liveness checks: %w", reqNS, daemonNS, ErrHoldUnsupported)
+		return AcquireHoldResult{}, fmt.Errorf("wrapper PID namespace %q differs from daemon PID namespace %q; `yoke agents open` requires the same PID namespace for safe liveness checks: %w", reqNS, daemonNS, ErrHoldUnsupported)
 	}
 
 	fence, ok := o.leader.Fence()
@@ -104,10 +104,10 @@ func (o *Orchestrator) AcquireAgentHold(ctx context.Context, req AcquireHoldRequ
 		return AcquireHoldResult{}, fmt.Errorf("agent %q is retired: %w", agt.ID, store.ErrConflict)
 	}
 	if detail.Environment != nil && detail.Environment.Kind == store.EnvKindRemoteSandbox {
-		return AcquireHoldResult{}, fmt.Errorf("agent %s is a remote agent; use `tawl attach %s` instead: %w", agt.ID, agt.ID, ErrHoldUnsupported)
+		return AcquireHoldResult{}, fmt.Errorf("agent %s is a remote agent; use `yoke attach %s` instead: %w", agt.ID, agt.ID, ErrHoldUnsupported)
 	}
 	if canonicalHarnessName(agt.Harness) != "claude-code" {
-		return AcquireHoldResult{}, fmt.Errorf("agent %s uses harness %q; use `tawl attach %s` instead: %w", agt.ID, agt.Harness, agt.ID, ErrHoldUnsupported)
+		return AcquireHoldResult{}, fmt.Errorf("agent %s uses harness %q; use `yoke attach %s` instead: %w", agt.ID, agt.Harness, agt.ID, ErrHoldUnsupported)
 	}
 	if agt.State == store.AgentStateHeld || detail.Hold != nil {
 		return AcquireHoldResult{}, fmt.Errorf("agent %s: %w", agt.ID, store.ErrAgentAlreadyHeld)

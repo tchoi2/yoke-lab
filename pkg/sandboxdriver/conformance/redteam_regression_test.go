@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/pkg/sandboxdriver/conformance"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver/conformance"
 )
 
 // TestRedteam_ConformancePassesDriverThatIgnoresIncludeGitInternals verifies B-2:
@@ -23,8 +23,8 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver/fakedriver"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver/fakedriver"
 )
 
 type noGitInternalsDriver struct{ *fakedriver.Driver }
@@ -95,7 +95,7 @@ func buildRawTestDriver(t *testing.T, name, mainSrc string) string {
 }
 
 // TestRedteam_ConformancePassesRawWireLegacyV1Driver verifies backward compatibility
-// with pre-extension tawl.sandbox.driver/v1 binaries: a raw wire driver that omits all
+// with pre-extension yoke.sandbox.driver/v1 binaries: a raw wire driver that omits all
 // additive capability fields, ignores unknown JSON fields inside sandbox.create.network,
 // and returns JSON-RPC -32601 (MethodNotFound) on unknown methods like stream.attach
 // MUST pass 100% of conformance.Run.
@@ -109,8 +109,8 @@ import (
 	"os"
 	"strings"
 
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver/fakedriver"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver/fakedriver"
 )
 
 type wireNotifier struct{ fw *sandboxdriver.FrameWriter }
@@ -294,8 +294,8 @@ import (
 	"os"
 	"strings"
 
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver/fakedriver"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver/fakedriver"
 )
 
 func main() {
@@ -407,8 +407,8 @@ import (
 	"os"
 	"time"
 
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver/fakedriver"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver/fakedriver"
 )
 
 type badAttDriver struct {
@@ -507,8 +507,8 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver/fakedriver"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver/fakedriver"
 )
 
 type leakyDelegatedDriver struct {
@@ -577,8 +577,8 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver/fakedriver"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver/fakedriver"
 )
 
 type badIdentityNotifier struct{ inner sandboxdriver.Notifier }

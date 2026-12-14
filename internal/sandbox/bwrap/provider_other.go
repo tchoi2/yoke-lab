@@ -6,7 +6,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/tchoi2/tawl/internal/sandbox"
+	"github.com/tchoi2/yoke/internal/sandbox"
 )
 
 func (p *Provider) launchPlatform(

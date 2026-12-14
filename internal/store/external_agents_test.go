@@ -43,7 +43,7 @@ func TestExternalAgentMigrationFromPreM2DBIsIdempotent(t *testing.T) {
 			charter TEXT NOT NULL DEFAULT '',
 			founding_task_id TEXT NOT NULL DEFAULT '',
 			active_session_id TEXT NOT NULL DEFAULT '',
-			harness TEXT NOT NULL DEFAULT 'tawl',
+			harness TEXT NOT NULL DEFAULT 'yoke',
 			state TEXT NOT NULL DEFAULT 'idle',
 			blocked INTEGER NOT NULL DEFAULT 0,
 			budget_usd REAL NOT NULL DEFAULT 0.0,
@@ -53,7 +53,7 @@ func TestExternalAgentMigrationFromPreM2DBIsIdempotent(t *testing.T) {
 			retired_at TEXT NOT NULL DEFAULT ''
 		);
 		INSERT INTO agents (id, name, kind, charter, active_session_id, harness, state, created_at, updated_at)
-		VALUES ('legacy-managed', 'Legacy Managed', 'standard', 'Legacy', 'legacy-managed', 'tawl', 'idle', '2026-12-07T00:00:00Z', '2026-12-07T00:00:00Z');
+		VALUES ('legacy-managed', 'Legacy Managed', 'standard', 'Legacy', 'legacy-managed', 'yoke', 'idle', '2026-12-07T00:00:00Z', '2026-12-07T00:00:00Z');
 	`); err != nil {
 		t.Fatalf("seed pre-M2 schema: %v", err)
 	}

@@ -18,10 +18,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/authz"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/spec"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/authz"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/spec"
+	"github.com/tchoi2/yoke/internal/store"
 	_ "modernc.org/sqlite"
 )
 
@@ -205,7 +205,7 @@ func buildCanarySessionDB(t *testing.T, dataDir, repoDir string, hostID HostIden
 		AgentID:     "root",
 		SessionID:   "canary-sess",
 		TurnSeq:     1,
-		Harness:     "tawl",
+		Harness:     "yoke",
 		PayloadJSON: string(trajPayload),
 	}); err != nil {
 		t.Fatal(err)
@@ -240,7 +240,7 @@ func buildCanarySessionDB(t *testing.T, dataDir, repoDir string, hostID HostIden
 func TestExportSecretCanariesHostIdentityAndMutants(t *testing.T) {
 	ctx := context.Background()
 	tmpRoot := t.TempDir()
-	dataDir := filepath.Join(tmpRoot, "tawl-data-dir-9911")
+	dataDir := filepath.Join(tmpRoot, "yoke-data-dir-9911")
 	homeDir := filepath.Join(tmpRoot, "fake-home-alice-7722")
 	hostname := "canary-workstation-8833.local"
 	if err := os.MkdirAll(homeDir, 0o700); err != nil {
@@ -251,10 +251,10 @@ func TestExportSecretCanariesHostIdentityAndMutants(t *testing.T) {
 		"src/app.go": "package app\n",
 	})
 	// Create internal dirs that MUST be ignored during workspace export.
-	if err := os.MkdirAll(filepath.Join(repoDir, ".tawl"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(repoDir, ".yoke"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(repoDir, ".tawl", "secret.txt"), []byte("internal-only"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(repoDir, ".yoke", "secret.txt"), []byte("internal-only"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(filepath.Join(repoDir, ".claude"), 0o755); err != nil {
@@ -269,7 +269,7 @@ func TestExportSecretCanariesHostIdentityAndMutants(t *testing.T) {
 		"anthropic":  "sk-ant-api03-CanarySecretValue987654",
 		"github":     "ghp_CanaryGitHubToken1234567890abcdef",
 		"pem":        "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAcanarykeypayload12345\n-----END RSA PRIVATE KEY-----",
-		"auth_token": "tawl-daemon-auth-canary-9f8e7d6c5b4a",
+		"auth_token": "yoke-daemon-auth-canary-9f8e7d6c5b4a",
 		"provider":   "provkey-canary-from-envfile-z8y7x6w5",
 		"shapeless":  "qx7m2p9v4k8w1n6j3b5t",
 	}
@@ -308,12 +308,12 @@ func TestExportSecretCanariesHostIdentityAndMutants(t *testing.T) {
 	}
 
 	// --- Baseline (Production): 0 raw-byte canary hits across EVERY member + 0 freelist pages! ---
-	baseBundle := filepath.Join(tmpRoot, "baseline.tawlsession")
+	baseBundle := filepath.Join(tmpRoot, "baseline.yokesession")
 	baseOpts := ExportOptions{
 		SessionID:    "canary-sess",
 		SourceDBPath: sourceDB,
 		WorkDir:      repoDir,
-		Harness:      spec.HarnessTawlNative,
+		Harness:      spec.HarnessYokeNative,
 		SpecRaw:      specRaw,
 		SpecPin:      specPin,
 		HostIdentity: hostID,
@@ -339,9 +339,9 @@ func TestExportSecretCanariesHostIdentityAndMutants(t *testing.T) {
 	if !bytes.Contains(members[MemberScrubReport], []byte("[REDACTED:")) {
 		t.Fatalf("expected deterministic [REDACTED:<cat>:<n>] placeholders in scrub-report.json")
 	}
-	// Verify .tawl and .claude were NOT included in workspace files.
+	// Verify .yoke and .claude were NOT included in workspace files.
 	for _, fp := range res.PreviewSummary.WorkspaceFiles {
-		if strings.HasPrefix(fp, ".tawl") || strings.HasPrefix(fp, ".claude") {
+		if strings.HasPrefix(fp, ".yoke") || strings.HasPrefix(fp, ".claude") {
 			t.Fatalf("internal dir leaked into workspace export: %s", fp)
 		}
 	}
@@ -366,13 +366,13 @@ func TestExportSecretCanariesHostIdentityAndMutants(t *testing.T) {
 	// --- MUTANT 1: Skip scrubber -> MUST FAIL (caught by self-scan AND raw-byte canary scan)! ---
 	t.Run("Mutant1_SkipScrubber", func(t *testing.T) {
 		mutOpts := baseOpts
-		mutOpts.OutputPath = filepath.Join(tmpRoot, "mut1-selfscan.tawlsession")
+		mutOpts.OutputPath = filepath.Join(tmpRoot, "mut1-selfscan.yokesession")
 		mutOpts.mut = exportMutations{SkipScrubber: true}
 		if _, err := ExportToFile(ctx, mutOpts, ExportRequest{}); !errors.Is(err, ErrRawScanLeak) {
 			t.Fatalf("Mutant1 with self-scan: want ErrRawScanLeak, got %v", err)
 		}
 		// Also verify raw-byte canary scan catches the leak when self-scan is disabled.
-		mutOpts.OutputPath = filepath.Join(tmpRoot, "mut1-raw.tawlsession")
+		mutOpts.OutputPath = filepath.Join(tmpRoot, "mut1-raw.yokesession")
 		mutOpts.mut = exportMutations{SkipScrubber: true, SkipSelfScan: true}
 		if _, err := ExportToFile(ctx, mutOpts, ExportRequest{}); err != nil {
 			t.Fatalf("Mutant1 raw build: %v", err)
@@ -388,7 +388,7 @@ func TestExportSecretCanariesHostIdentityAndMutants(t *testing.T) {
 	// --- MUTANT 2: Skip VACUUM -> MUST FAIL (pre-scrub freelist bytes remain in session.db)! ---
 	t.Run("Mutant2_SkipVacuum", func(t *testing.T) {
 		mutOpts := baseOpts
-		mutOpts.OutputPath = filepath.Join(tmpRoot, "mut2-selfscan.tawlsession")
+		mutOpts.OutputPath = filepath.Join(tmpRoot, "mut2-selfscan.yokesession")
 		mutOpts.mut = exportMutations{
 			SkipVacuum:           true,
 			PlantPreVacuumCanary: canaries["shapeless"],
@@ -396,7 +396,7 @@ func TestExportSecretCanariesHostIdentityAndMutants(t *testing.T) {
 		if _, err := ExportToFile(ctx, mutOpts, ExportRequest{}); !errors.Is(err, ErrRawScanLeak) {
 			t.Fatalf("Mutant2 with self-scan: want ErrRawScanLeak, got %v", err)
 		}
-		mutOpts.OutputPath = filepath.Join(tmpRoot, "mut2-raw.tawlsession")
+		mutOpts.OutputPath = filepath.Join(tmpRoot, "mut2-raw.yokesession")
 		mutOpts.mut = exportMutations{
 			SkipVacuum:           true,
 			SkipSelfScan:         true,
@@ -416,7 +416,7 @@ func TestExportSecretCanariesHostIdentityAndMutants(t *testing.T) {
 	// --- MUTANT 3: Skip known-value scrub -> MUST FAIL (shapeless secret & auth_token leak)! ---
 	t.Run("Mutant3_SkipKnownValueScrub", func(t *testing.T) {
 		mutOpts := baseOpts
-		mutOpts.OutputPath = filepath.Join(tmpRoot, "mut3-raw.tawlsession")
+		mutOpts.OutputPath = filepath.Join(tmpRoot, "mut3-raw.yokesession")
 		mutOpts.mut = exportMutations{
 			SkipKnownValueScrub: true,
 			SkipSelfScan:        true,
@@ -434,7 +434,7 @@ func TestExportSecretCanariesHostIdentityAndMutants(t *testing.T) {
 
 	// --- Cut at turn 1 excludes turn 2 ---
 	t.Run("CutAtTurn1", func(t *testing.T) {
-		cutBundle := filepath.Join(tmpRoot, "turn1.tawlsession")
+		cutBundle := filepath.Join(tmpRoot, "turn1.yokesession")
 		opts := baseOpts
 		opts.OutputPath = cutBundle
 		opts.mut = exportMutations{}
@@ -453,7 +453,7 @@ func TestExportSecretCanariesHostIdentityAndMutants(t *testing.T) {
 
 	// --- --omit-tool-output replaces tool outputs ---
 	t.Run("OmitToolOutput", func(t *testing.T) {
-		omitBundle := filepath.Join(tmpRoot, "omit.tawlsession")
+		omitBundle := filepath.Join(tmpRoot, "omit.yokesession")
 		opts := baseOpts
 		opts.OutputPath = omitBundle
 		opts.mut = exportMutations{}
@@ -504,7 +504,7 @@ func TestExportRefusals(t *testing.T) {
 			Harness:      h,
 			SpecRaw:      specRaw,
 			SpecPin:      specPin,
-			OutputPath:   filepath.Join(tmpRoot, h+".tawlsession"),
+			OutputPath:   filepath.Join(tmpRoot, h+".yokesession"),
 		}, ExportRequest{NoWorkspace: true})
 		if !errors.Is(err, ErrUnsupportedHarness) {
 			t.Fatalf("harness %s: want ErrUnsupportedHarness, got %v", h, err)
@@ -516,10 +516,10 @@ func TestExportRefusals(t *testing.T) {
 		SessionID:    "s1",
 		SourceDBPath: dbPath,
 		WorkDir:      repoDir,
-		Harness:      spec.HarnessTawlNative,
+		Harness:      spec.HarnessYokeNative,
 		SpecRaw:      specRaw,
 		SpecPin:      specPin,
-		OutputPath:   filepath.Join(tmpRoot, "env-refuse.tawlsession"),
+		OutputPath:   filepath.Join(tmpRoot, "env-refuse.yokesession"),
 	}, ExportRequest{})
 	if !errors.Is(err, ErrEnvFileRefused) {
 		t.Fatalf(".env refusal: want ErrEnvFileRefused, got %v", err)
@@ -528,10 +528,10 @@ func TestExportRefusals(t *testing.T) {
 		SessionID:    "s1",
 		SourceDBPath: dbPath,
 		WorkDir:      repoDir,
-		Harness:      spec.HarnessTawlNative,
+		Harness:      spec.HarnessYokeNative,
 		SpecRaw:      specRaw,
 		SpecPin:      specPin,
-		OutputPath:   filepath.Join(tmpRoot, "env-allow.tawlsession"),
+		OutputPath:   filepath.Join(tmpRoot, "env-allow.yokesession"),
 	}, ExportRequest{IncludePaths: []string{".env"}}); err != nil {
 		t.Fatalf(".env with --include-path: unexpected error %v", err)
 	}
@@ -542,10 +542,10 @@ func TestExportRefusals(t *testing.T) {
 		SessionID:    "s1",
 		SourceDBPath: dbPath,
 		WorkDir:      repoDir,
-		Harness:      spec.HarnessTawlNative,
+		Harness:      spec.HarnessYokeNative,
 		SpecRaw:      badSpec,
 		SpecPin:      specPin,
-		OutputPath:   filepath.Join(tmpRoot, "badspec.tawlsession"),
+		OutputPath:   filepath.Join(tmpRoot, "badspec.yokesession"),
 	}, ExportRequest{NoWorkspace: true})
 	if !errors.Is(err, ErrSpecContainsSecret) {
 		t.Fatalf("secret in spec: want ErrSpecContainsSecret, got %v", err)
@@ -562,10 +562,10 @@ func TestExportRefusals(t *testing.T) {
 		SessionID:    "s1",
 		SourceDBPath: dbPath,
 		WorkDir:      repoDir,
-		Harness:      spec.HarnessTawlNative,
+		Harness:      spec.HarnessYokeNative,
 		SpecRaw:      specRaw,
 		SpecPin:      specPin,
-		OutputPath:   filepath.Join(tmpRoot, "active.tawlsession"),
+		OutputPath:   filepath.Join(tmpRoot, "active.yokesession"),
 	}, ExportRequest{NoWorkspace: true})
 	if !errors.Is(err, ErrSessionNotSettled) {
 		t.Fatalf("active run: want ErrSessionNotSettled, got %v", err)
@@ -827,12 +827,12 @@ func TestHostileBundlesRejectedWithZeroLeftovers(t *testing.T) {
 	_ = st.Close()
 
 	specRaw, specPin := defaultWorkerSpec(t)
-	goodBundlePath := filepath.Join(tmpRoot, "good.tawlsession")
+	goodBundlePath := filepath.Join(tmpRoot, "good.yokesession")
 	if _, err := ExportToFile(ctx, ExportOptions{
 		SessionID:    "good",
 		SourceDBPath: srcDB,
 		WorkDir:      srcRepo,
-		Harness:      spec.HarnessTawlNative,
+		Harness:      spec.HarnessYokeNative,
 		SpecRaw:      specRaw,
 		SpecPin:      specPin,
 		OutputPath:   goodBundlePath,
@@ -865,7 +865,7 @@ func TestHostileBundlesRejectedWithZeroLeftovers(t *testing.T) {
 		if len(sessions) != 0 {
 			t.Fatalf("%s left behind %d session(s) in daemon.db", name, len(sessions))
 		}
-		refsOut, err := runHardenedGit(ctx, targetRepo, "for-each-ref", "refs/tawl/imports/")
+		refsOut, err := runHardenedGit(ctx, targetRepo, "for-each-ref", "refs/yoke/imports/")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1039,13 +1039,13 @@ func TestBundledSpecAdoptionRequiresExplicitApproval(t *testing.T) {
 
 	// Custom spec not present in importer's local SpecIndex.
 	customSpec := []byte(`
-schema_version = "tawl.spec/v1"
+schema_version = "yoke.spec/v1"
 [metadata]
 name = "custom-elevated"
 description = "custom bundled spec"
 
 [execution]
-harnesses = ["tawl-native"]
+harnesses = ["yoke-native"]
 min_isolation = "I1"
 may_spawn = true
 egress = "allow_all"
@@ -1054,12 +1054,12 @@ egress = "allow_all"
 rw_paths = ["src/"]
 `)
 	customPin := "spec:custom-elevated@" + spec.FullContentHash(customSpec)
-	bundlePath := filepath.Join(tmpRoot, "custom.tawlsession")
+	bundlePath := filepath.Join(tmpRoot, "custom.yokesession")
 	if _, err := ExportToFile(ctx, ExportOptions{
 		SessionID:    "s",
 		SourceDBPath: srcDB,
 		WorkDir:      srcRepo,
-		Harness:      spec.HarnessTawlNative,
+		Harness:      spec.HarnessYokeNative,
 		SpecRaw:      customSpec,
 		SpecPin:      customPin,
 		OutputPath:   bundlePath,
@@ -1123,7 +1123,7 @@ func TestStagingStorePreviewGateAndExpiry(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "exports-staging")
 	ss := NewStagingStore(dir, time.Hour, func() time.Time { return now })
 
-	tmpBundle := filepath.Join(t.TempDir(), "b.tawlsession")
+	tmpBundle := filepath.Join(t.TempDir(), "b.yokesession")
 	if err := os.WriteFile(tmpBundle, []byte("bundle-bytes"), 0o600); err != nil {
 		t.Fatal(err)
 	}

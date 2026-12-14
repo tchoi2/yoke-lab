@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/tchoi2/tawl/internal/authz"
+	"github.com/tchoi2/yoke/internal/authz"
 	_ "modernc.org/sqlite"
 )
 
@@ -44,7 +44,7 @@ func TestOwnershipMigrationBackfillAndIdempotency(t *testing.T) {
 		`INSERT INTO workspaces (id, name, created_at, updated_at) VALUES ('ws-legacy', 'legacy', '` + ts + `', '` + ts + `')`,
 		`INSERT INTO environments (id, workspace_id, kind, root_path, state, created_at, updated_at) VALUES ('env-legacy', 'ws-legacy', 'local', '/tmp', 'ready', '` + ts + `', '` + ts + `')`,
 		`INSERT INTO sessions_index (id, title, kind, cwd, created_at, updated_at) VALUES ('ses-legacy', 'Legacy', 'standard', '/tmp', '` + ts + `', '` + ts + `')`,
-		`INSERT INTO agents (id, name, kind, harness, origin, state, active_session_id, created_at, updated_at) VALUES ('agt-legacy', 'Legacy Agent', 'worker', 'tawl', 'managed', 'idle', 'ses-legacy', '` + ts + `', '` + ts + `')`,
+		`INSERT INTO agents (id, name, kind, harness, origin, state, active_session_id, created_at, updated_at) VALUES ('agt-legacy', 'Legacy Agent', 'worker', 'yoke', 'managed', 'idle', 'ses-legacy', '` + ts + `', '` + ts + `')`,
 		`INSERT INTO schedules (id, session_id, name, every_sec, prompt, created_at) VALUES ('sch-legacy', 'ses-legacy', 'Legacy Sched', 300, 'ping', '` + ts + `')`,
 		`INSERT INTO tasks (id, agent_id, requester_id, prompt, status, created_at, updated_at) VALUES ('tsk-legacy', 'agt-legacy', 'old-user', 'do work', 'queued', '` + ts + `', '` + ts + `')`,
 		`INSERT INTO inbox (agent_id, sender_id, body, urgency, state, created_at) VALUES ('agt-legacy', 'old-sender', 'hello', 'immediate', 'queued', '` + ts + `')`,

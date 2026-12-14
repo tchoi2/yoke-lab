@@ -1,31 +1,31 @@
-# tawl configuration reference
+# yoke configuration reference
 
-tawl reads settings from four places. Later sources override earlier ones:
+yoke reads settings from four places. Later sources override earlier ones:
 
 1. **Built-in defaults** (listed in the tables below)
-2. **Config file**: `~/.config/tawl/config.toml`, or the path in `$TAWL_CONFIG` or `--config`
-3. **Environment variables**: provider keys also fall back to `~/.config/tawl/env`, a `0600` `KEY=value` file written by `tawl setup`
+2. **Config file**: `~/.config/yoke/config.toml`, or the path in `$YOKE_CONFIG` or `--config`
+3. **Environment variables**: provider keys also fall back to `~/.config/yoke/env`, a `0600` `KEY=value` file written by `yoke setup`
 4. **Command-line flags**, where one exists
 
 ## Paths and transport
 
 | Setting | Config key | Env | Flag | Default |
 |---|---|---|---|---|
-| Config file | — | `TAWL_CONFIG` | `--config` | `~/.config/tawl/config.toml` |
-| Data dir (session DBs, `daemon.db`) | `data_dir` | `TAWL_HOME` | — | `$XDG_DATA_HOME/tawl`, else `~/.local/share/tawl` |
-| API unix socket | `socket_path` | `TAWL_SOCKET` | `serve --socket` | `$XDG_RUNTIME_DIR/tawl/api.sock`, else `/tmp/tawl-<uid>/api.sock` |
-| View profiles override directory | `view_profiles_dir` | `TAWL_VIEW_PROFILES_DIR` | `view --dir` | `~/.config/tawl/views` (`<configDir>/views`) |
+| Config file | — | `YOKE_CONFIG` | `--config` | `~/.config/yoke/config.toml` |
+| Data dir (session DBs, `daemon.db`) | `data_dir` | `YOKE_HOME` | — | `$XDG_DATA_HOME/yoke`, else `~/.local/share/yoke` |
+| API unix socket | `socket_path` | `YOKE_SOCKET` | `serve --socket` | `$XDG_RUNTIME_DIR/yoke/api.sock`, else `/tmp/yoke-<uid>/api.sock` |
+| View profiles override directory | `view_profiles_dir` | `YOKE_VIEW_PROFILES_DIR` | `view --dir` | `~/.config/yoke/views` (`<configDir>/views`) |
 | Web UI + HTTP API listen address | `listen_addr` | — | `serve --listen`, `install --listen` | `0.0.0.0:7070` |
-| Remote server for CLI commands | — | `TAWL_SERVER` | `--server URL` (global) | unset, which means use the local socket |
-| Named remote servers for `--all-hosts` | `[[remote_servers]]` (`name`, `url`, `token_env`) | token from `$<token_env>`, else `TAWL_AUTH_TOKEN` | — | none |
+| Remote server for CLI commands | — | `YOKE_SERVER` | `--server URL` (global) | unset, which means use the local socket |
+| Named remote servers for `--all-hosts` | `[[remote_servers]]` (`name`, `url`, `token_env`) | token from `$<token_env>`, else `YOKE_AUTH_TOKEN` | — | none |
 
-`TAWL_HOME` and `TAWL_SOCKET` override `data_dir` and `socket_path` even when the config file sets them. `tawl sessions ls` skips headless external sessions by default; pass `--headless` (table or `--format jump`) to include them with status `headless` and a `cc:<host>:<id>` target.
+`YOKE_HOME` and `YOKE_SOCKET` override `data_dir` and `socket_path` even when the config file sets them. `yoke sessions ls` skips headless external sessions by default; pass `--headless` (table or `--format jump`) to include them with status `headless` and a `cc:<host>:<id>` target.
 
 ## Web and API security
 
 | Setting | Config key | Env | Default | Notes |
 |---|---|---|---|---|
-| Auth token | `auth_token` | `TAWL_AUTH_TOKEN` | unset | Accepted as `Authorization: Bearer`, the `tawl_auth` cookie, or `?token=`. Remote CLI clients send it as Bearer. |
+| Auth token | `auth_token` | `YOKE_AUTH_TOKEN` | unset | Accepted as `Authorization: Bearer`, the `yoke_auth` cookie, or `?token=`. Remote CLI clients send it as Bearer. |
 | Trusted CIDRs | `trusted_cidrs` | — | `[]` | Clients in these ranges skip the token for standard endpoints. Loopback is always trusted for standard endpoints. LAN and Tailscale ranges are not trusted implicitly. **Exception:** `/v1/agents/{id}/exec` and `/v1/agents/{id}/shell` ALWAYS require a Bearer token over TCP (see below). |
 | Allowed `Host` headers | `allowed_hosts` | — | `localhost`, `127.0.0.1`, `::1` | Guards against DNS rebinding. The machine hostname, `<hostname>.lan`, the listen IP and any private or Tailscale IP literal are also accepted. Add a full Tailscale name (`host.tailnet.ts.net`) here to use it. |
 
@@ -33,33 +33,33 @@ tawl reads settings from four places. Later sources override earlier ones:
 
 The operator escape-hatch endpoints (`POST /v1/agents/{id}/exec` and `POST /v1/agents/{id}/shell`) enforce stricter authentication than general API routes:
 
-- **Over TCP (including loopback `127.0.0.1`/`::1` and any `trusted_cidrs`):** requests **strictly require** a valid `Authorization: Bearer <token>` header matching the daemon's configured `auth_token` (`TAWL_AUTH_TOKEN`). Loopback and `trusted_cidrs` do **not** bypass token verification on these endpoints, and if the daemon has no `auth_token` configured, TCP `exec`/`shell` requests fail closed.
+- **Over TCP (including loopback `127.0.0.1`/`::1` and any `trusted_cidrs`):** requests **strictly require** a valid `Authorization: Bearer <token>` header matching the daemon's configured `auth_token` (`YOKE_AUTH_TOKEN`). Loopback and `trusted_cidrs` do **not** bypass token verification on these endpoints, and if the daemon has no `auth_token` configured, TCP `exec`/`shell` requests fail closed.
 - **Over the local Unix socket (`api.sock`):** local CLI calls authenticate via kernel `SO_PEERCRED` (peer UID/PID) without requiring a TCP Bearer token.
 
-Configure the client-side token for `--server` / `TAWL_SERVER` calls in any of three ways:
+Configure the client-side token for `--server` / `YOKE_SERVER` calls in any of three ways:
 
 1. **Environment variable (highest precedence):**
    ```sh
-   export TAWL_AUTH_TOKEN="your-daemon-token"
-   tawl --server http://127.0.0.1:7070 agents exec <agent-id> -- uname -a
+   export YOKE_AUTH_TOKEN="your-daemon-token"
+   yoke --server http://127.0.0.1:7070 agents exec <agent-id> -- uname -a
    ```
-2. **Global config file (`~/.config/tawl/config.toml`):**
+2. **Global config file (`~/.config/yoke/config.toml`):**
    ```toml
    auth_token = "your-daemon-token"
    ```
-3. **Named remote server (`[[remote_servers]]` in `~/.config/tawl/config.toml`):**
+3. **Named remote server (`[[remote_servers]]` in `~/.config/yoke/config.toml`):**
    ```toml
    [[remote_servers]]
    name = "staging"
-   url = "https://tawl.example.com"
-   token_env = "STAGING_TAWL_TOKEN"   # falls back to TAWL_AUTH_TOKEN if unset
+   url = "https://yoke.example.com"
+   token_env = "STAGING_YOKE_TOKEN"   # falls back to YOKE_AUTH_TOKEN if unset
    ```
 
 ## Models and providers
 
 | Setting | Config key | Env | Flag | Default |
 |---|---|---|---|---|
-| Default model | `model` | `TAWL_MODEL` | `--model` | `gemini-4-neon` |
+| Default model | `model` | `YOKE_MODEL` | `--model` | `gemini-4-neon` |
 | Default effort | `effort` | — | `--effort` | `high` (`minimal\|low\|medium\|high\|xhigh`) |
 | Gemini key | `gemini_api_key` | `GEMINI_API_KEY`, `GOOGLE_API_KEY` | — | unset |
 | Gemini base URL | `gemini_base_url` | — | — | `https://generativelanguage.googleapis.com/v1beta` |
@@ -68,7 +68,7 @@ Configure the client-side token for `--server` / `TAWL_SERVER` calls in any of t
 | Anthropic key / base | `anthropic_api_key` / `anthropic_base_url` | `ANTHROPIC_API_KEY` | — | — / `https://api.anthropic.com` |
 | Local (OpenAI-compatible) key / base | `local_api_key` / `local_base_url` | `LOCAL_API_KEY` | — | `local-ai-lab` / `http://127.0.0.1:8000/v1` |
 | Extra providers | `[[providers]]`: `name`, `kind` (`gemini\|openai\|anthropic`), `base_url`, `api_key` or `api_key_env`, `auth` (`"bearer"` for gemini kinds) | — | — | none |
-| Extra models | `[[models]]`: `id`, `provider`, `label`, `context_window`, `default_max_output`, `efforts`, `default_effort` | — | — | built-in list (`tawl models`) |
+| Extra models | `[[models]]`: `id`, `provider`, `label`, `context_window`, `default_max_output`, `efforts`, `default_effort` | — | — | built-in list (`yoke models`) |
 
 ### Example: Gemini through a gateway
 
@@ -78,7 +78,7 @@ gemini_base_url = "https://llm-gateway.example.com/gemini/v1beta"
 gemini_auth = "bearer"          # if the gateway expects Authorization: Bearer
 ```
 
-Then export `GEMINI_API_KEY` with the gateway's key. For the dev server, set `TAWL_DEV_GEMINI_BASE_URL` and `TAWL_DEV_GEMINI_AUTH` instead and `just up` writes this config.
+Then export `GEMINI_API_KEY` with the gateway's key. For the dev server, set `YOKE_DEV_GEMINI_BASE_URL` and `YOKE_DEV_GEMINI_AUTH` instead and `just up` writes this config.
 
 ## Prompt, compaction and lifecycle
 
@@ -102,28 +102,28 @@ Then export `GEMINI_API_KEY` with the gateway's key. For the dev server, set `TA
 | `per_session_concurrency` | — | `4` | Concurrent runs per session |
 | `api_create_limit` | — | `20` | Sessions created per hour through the API |
 | `api_message_limit` | — | `60` | Messages per hour through the API |
-| `daily_budget_usd` | `TAWL_DAILY_BUDGET_USD` | `0` | Daily spend cap; `0` means unlimited |
-| `allow_untracked_cost` | `TAWL_ALLOW_UNTRACKED_COST` | `false` | Allow models with unknown pricing to run when any budget applies (`daily_budget_usd > 0` or agent/ancestor `budget_usd > 0`); logs a warning per turn when enabled |
+| `daily_budget_usd` | `YOKE_DAILY_BUDGET_USD` | `0` | Daily spend cap; `0` means unlimited |
+| `allow_untracked_cost` | `YOKE_ALLOW_UNTRACKED_COST` | `false` | Allow models with unknown pricing to run when any budget applies (`daily_budget_usd > 0` or agent/ancestor `budget_usd > 0`); logs a warning per turn when enabled |
 
 ### Model pricing categories and budget enforcement
 
-tawl classifies model spend into three categories:
+yoke classifies model spend into three categories:
 
 1. **Tracked** (known per-token rates or free local GPU): counted normally against `daily_budget_usd` and per-agent/ancestor `budget_usd`.
-2. **Capacity-billed** (explicitly declared by a provider's `models_url` via `costTracked: false` or `billing: "capacity"`): counts as an explicit `$0` against budgets (permitted even when budgets are configured) and displays as `capacity-billed ($0)` in `tawl status` and `tawl agents inspect`.
+2. **Capacity-billed** (explicitly declared by a provider's `models_url` via `costTracked: false` or `billing: "capacity"`): counts as an explicit `$0` against budgets (permitted even when budgets are configured) and displays as `capacity-billed ($0)` in `yoke status` and `yoke agents inspect`.
 3. **Untracked** (unknown model name with no pricing table entry and no capacity declaration):
    - When **any budget applies** (`daily_budget_usd > 0` or the agent or any ancestor has `budget_usd > 0`), spawn and turns **fail closed** unless `allow_untracked_cost = true` is explicitly configured (which permits execution with a per-turn warning).
-   - When **no budget applies**, execution is permitted at `$0` and visibly labeled `untracked (<model>)` in `tawl status` and `tawl agents inspect`.
+   - When **no budget applies**, execution is permitted at `$0` and visibly labeled `untracked (<model>)` in `yoke status` and `yoke agents inspect`.
 
-### Per-session limits (`tawl sessions create`)
+### Per-session limits (`yoke sessions create`)
 
 These are set per session, not globally: `--depth` (subagent nesting, default 3), `--agents` (concurrent agents, 4), `--leaf` (concurrent OS tool calls, 8), `--max-rounds` (1024), `--timeout` (provider seconds, 600), `--max-output` (65536).
 
 ## Remote sandbox drivers (`[sandbox]`)
 
-tawl can run Mode A (`tawl-native`) and Mode B (`claude-code`) managed agents inside remote `I3`/`I4` sandboxes by speaking the `tawl.sandbox.driver/v1` protocol to any configured out-of-process driver binary. See [docs/remote-mode-b.md](remote-mode-b.md) for Mode B transport, egress profile, harness home isolation, and budget details.
+yoke can run Mode A (`yoke-native`) and Mode B (`claude-code`) managed agents inside remote `I3`/`I4` sandboxes by speaking the `yoke.sandbox.driver/v1` protocol to any configured out-of-process driver binary. See [docs/remote-mode-b.md](remote-mode-b.md) for Mode B transport, egress profile, harness home isolation, and budget details.
 
-At daemon startup (`tawl serve`), tawl validates `[sandbox]` and statically checks that each configured driver `bin` exists and is executable without opening network connections. Drivers start in state `"unconnected"` in `GET /v1/status` (`tawl status`) and connect lazily on the first remote spawn.
+At daemon startup (`yoke serve`), yoke validates `[sandbox]` and statically checks that each configured driver `bin` exists and is executable without opening network connections. Drivers start in state `"unconnected"` in `GET /v1/status` (`yoke status`) and connect lazily on the first remote spawn.
 
 ### `[sandbox]` settings
 
@@ -138,11 +138,11 @@ At daemon startup (`tawl serve`), tawl validates `[sandbox]` and statically chec
 | Config key | Default | Meaning |
 |---|---|---|
 | `name` | required | Unique driver identifier referenced by `default_driver` and `--driver` |
-| `bin` | required | Path or `PATH` name of the `tawl.sandbox.driver/v1` executable |
+| `bin` | required | Path or `PATH` name of the `yoke.sandbox.driver/v1` executable |
 | `args` | `[]` | Command-line arguments passed to the driver subprocess |
 | `dir` | unset | Working directory for the driver subprocess |
 | `env` | `{}` | Explicit `KEY = "value"` environment variables passed strictly to the driver subprocess (never into sandboxes); takes precedence over `env_from` |
-| `env_from` | `[]` | Allowlist of host environment variable names (or entries in `~/.config/tawl/env`) forwarded strictly to the driver subprocess (control-plane authority variables such as `TAWL_AUTH_TOKEN` and `TAWL_SOCKET` are always stripped) |
+| `env_from` | `[]` | Allowlist of host environment variable names (or entries in `~/.config/yoke/env`) forwarded strictly to the driver subprocess (control-plane authority variables such as `YOKE_AUTH_TOKEN` and `YOKE_SOCKET` are always stripped) |
 | `min_isolation` | `"I3"` | Minimum isolation level required from the driver (`"I3"` or `"I4"`) |
 | `require_attestation_source` | `""` | Optional attestation source requirement (`""`, `"driver_probe"`, or `"control_plane"`) |
 | `allow_delegated_egress_credentials` | `false` | Opt in to drivers advertising `egress_credential_injection` (requires a non-empty `egress_profile` so credentials stay in the egress gateway rather than inside the sandbox) |
@@ -184,14 +184,14 @@ status_timeout = "10s"
 ### Remote Mode A constraints and security boundaries (v1)
 
 - **Git repository required:** Remote placement requires `work_dir` to be a git repository in v1. Spawning a remote agent against a non-git directory fails closed.
-- **Turn-boundary snapshots and non-git state:** After every completed turn, tawl captures a verified Zone 1 snapshot of the workspace. State outside the git workspace -- including installed OS, Python, or Node packages, background processes, and files under `/tmp` or outside the workspace root -- does NOT survive idle sleep, sandbox TTL expiry, crash recovery, or daemon restart. Only git history/branches and workspace files are preserved across rehydration.
-- **Prompt and persona trust split (Zone 1 vs Zone 2):** In v1 remote Mode A, tawl intentionally drops repository skills and repository `.tawl/SYSTEM.md` persona by design so untrusted repository code cannot alter host-trusted agent instructions. Project `AGENTS.md` may be read from the remote workspace, while `MEMORY.md` and user-global instructions stay strictly host-side in Zone 1 and are never read from the sandbox.
-- **Unenforced `denied_paths` opt-in (`allow_unenforced_denied_paths`):** When a driver advertises `path_policy = "none"`, remote `bash` commands bypass `denied_paths` and `ro_paths` inside the sandbox. Spawn and wake therefore fail closed whenever the compiled agent policy has non-empty `denied_paths`, unless `allow_unenforced_denied_paths = true` is explicitly set on that `[[sandbox.drivers]]` entry. Even with the opt-in enabled, Zone 1's Layer 4 pre-promote diff gate remains authoritative and rejects unauthorized writes on `tawl agents promote` (`POST /v1/agents/{id}/promote`).
-- **Diff and promote workflow:** Inspect remote changes read-only with `tawl agents diff <agent-id>` (`GET /v1/agents/{id}/diff`) and promote the latest verified Zone 1 snapshot into a host git branch with `tawl agents promote <agent-id> --ref <branch>` (`POST /v1/agents/{id}/promote`).
+- **Turn-boundary snapshots and non-git state:** After every completed turn, yoke captures a verified Zone 1 snapshot of the workspace. State outside the git workspace -- including installed OS, Python, or Node packages, background processes, and files under `/tmp` or outside the workspace root -- does NOT survive idle sleep, sandbox TTL expiry, crash recovery, or daemon restart. Only git history/branches and workspace files are preserved across rehydration.
+- **Prompt and persona trust split (Zone 1 vs Zone 2):** In v1 remote Mode A, yoke intentionally drops repository skills and repository `.yoke/SYSTEM.md` persona by design so untrusted repository code cannot alter host-trusted agent instructions. Project `AGENTS.md` may be read from the remote workspace, while `MEMORY.md` and user-global instructions stay strictly host-side in Zone 1 and are never read from the sandbox.
+- **Unenforced `denied_paths` opt-in (`allow_unenforced_denied_paths`):** When a driver advertises `path_policy = "none"`, remote `bash` commands bypass `denied_paths` and `ro_paths` inside the sandbox. Spawn and wake therefore fail closed whenever the compiled agent policy has non-empty `denied_paths`, unless `allow_unenforced_denied_paths = true` is explicitly set on that `[[sandbox.drivers]]` entry. Even with the opt-in enabled, Zone 1's Layer 4 pre-promote diff gate remains authoritative and rejects unauthorized writes on `yoke agents promote` (`POST /v1/agents/{id}/promote`).
+- **Diff and promote workflow:** Inspect remote changes read-only with `yoke agents diff <agent-id>` (`GET /v1/agents/{id}/diff`) and promote the latest verified Zone 1 snapshot into a host git branch with `yoke agents promote <agent-id> --ref <branch>` (`POST /v1/agents/{id}/promote`).
 - **Operator escape hatch (`shell`, `exec`, and TUI `!<cmd>`):**
-  - `tawl agents shell <exact-target> [--cols N] [--rows N] [--shell /bin/sh] [--cwd DIR] [--lease-ttl 30s]` opens an interactive PTY through the daemon (`POST /v1/agents/{id}/shell` with `Upgrade: tawl-pty/v1`). Interactive PTY output passes raw terminal bytes through by design so full-screen editors and prompts work natively.
-  - `tawl agents exec <exact-target> [--raw] [--timeout 10m] [--cwd DIR] [--max-output N] [--json] -- <cmd...>` runs a bounded one-shot command through the daemon (`POST /v1/agents/{id}/exec`). A single command argument runs via `/bin/sh -c`; multiple arguments run directly as `argv`. Output is sanitized through terminal escape/bidi escaping by default; pass `--raw` to opt out or `--json` for raw JSON-escaped strings.
-  - In `tawl attach <target>` (both split TUI and `--inline` mode), `!<cmd>` runs a separate daemon `exec` call with sanitized output and never steers or interrupts an active turn; pressing `Ctrl-C` while `!<cmd>` is running cancels only the `!<cmd>` exec without interrupting an active agent turn.
+  - `yoke agents shell <exact-target> [--cols N] [--rows N] [--shell /bin/sh] [--cwd DIR] [--lease-ttl 30s]` opens an interactive PTY through the daemon (`POST /v1/agents/{id}/shell` with `Upgrade: yoke-pty/v1`). Interactive PTY output passes raw terminal bytes through by design so full-screen editors and prompts work natively.
+  - `yoke agents exec <exact-target> [--raw] [--timeout 10m] [--cwd DIR] [--max-output N] [--json] -- <cmd...>` runs a bounded one-shot command through the daemon (`POST /v1/agents/{id}/exec`). A single command argument runs via `/bin/sh -c`; multiple arguments run directly as `argv`. Output is sanitized through terminal escape/bidi escaping by default; pass `--raw` to opt out or `--json` for raw JSON-escaped strings.
+  - In `yoke attach <target>` (both split TUI and `--inline` mode), `!<cmd>` runs a separate daemon `exec` call with sanitized output and never steers or interrupts an active turn; pressing `Ctrl-C` while `!<cmd>` is running cancels only the `!<cmd>` exec without interrupting an active agent turn.
   - All `shell` and `exec` paths are strictly daemon-only, require an exact agent ID or exact name (no prefixes), refuse held/retired/`launch_failed` and local agents, require a valid Bearer `auth_token` over TCP (including loopback and trusted CIDRs; Unix socket calls derive audit actors from `SO_PEERCRED`), never forward host environment variables into the sandbox, hold a daemon-owned TTL keep-awake lease while open, capture a verified Zone 1 snapshot BEFORE releasing the lease (on normal close, client disconnect, lease expiry, or 30m idle close), apply bounded backpressure on PTY output (closing explicitly with `reason=slow_client` rather than silently dropping bytes), enforce bounds (default 2 concurrent shells per agent, 10m exec timeout, 256 KiB default output cap with per-stream truncation marker, `1..500` cols x `1..200` rows resize validation), and record scrubbed `shell.open`, `shell.close`, and `exec` audit events without ever storing PTY keystrokes or command output.
 
 ## Dev server (`just`)
@@ -200,9 +200,9 @@ status_timeout = "10s"
 
 | Env | Default | Meaning |
 |---|---|---|
-| `TAWL_DEV_PORT` | `47171` | Port |
-| `TAWL_DEV_LISTEN` | `127.0.0.1:$TAWL_DEV_PORT` | Listen address; use `0.0.0.0:47171` to expose it |
-| `TAWL_DEV_TOKEN` | `devtok` | Auth token for the dev server |
+| `YOKE_DEV_PORT` | `47171` | Port |
+| `YOKE_DEV_LISTEN` | `127.0.0.1:$YOKE_DEV_PORT` | Listen address; use `0.0.0.0:47171` to expose it |
+| `YOKE_DEV_TOKEN` | `devtok` | Auth token for the dev server |
 | `GEMINI_API_KEY` | — | Model key passed to the dev server |
-| `TAWL_DEV_GEMINI_BASE_URL` | — | If set when `.dev/config.toml` is first written, routes Gemini through this base URL |
-| `TAWL_DEV_GEMINI_AUTH` | — | Set to `bearer` if that gateway expects `Authorization: Bearer` |
+| `YOKE_DEV_GEMINI_BASE_URL` | — | If set when `.dev/config.toml` is first written, routes Gemini through this base URL |
+| `YOKE_DEV_GEMINI_AUTH` | — | Set to `bearer` if that gateway expects `Authorization: Bearer` |

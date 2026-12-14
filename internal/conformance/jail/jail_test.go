@@ -15,9 +15,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/conformance"
-	"github.com/tchoi2/tawl/internal/sandbox"
-	internalSpec "github.com/tchoi2/tawl/internal/spec"
+	"github.com/tchoi2/yoke/internal/conformance"
+	"github.com/tchoi2/yoke/internal/sandbox"
+	internalSpec "github.com/tchoi2/yoke/internal/spec"
 )
 
 func TestRunNoneProviderEndToEnd(t *testing.T) {

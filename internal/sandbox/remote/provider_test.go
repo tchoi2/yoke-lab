@@ -11,16 +11,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/executor"
-	"github.com/tchoi2/tawl/internal/sandbox"
-	"github.com/tchoi2/tawl/internal/sandbox/remote"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/internal/executor"
+	"github.com/tchoi2/yoke/internal/sandbox"
+	"github.com/tchoi2/yoke/internal/sandbox/remote"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
 )
 
 func buildFakeDriverBin(t *testing.T) string {
 	t.Helper()
-	bin := filepath.Join(t.TempDir(), "tawl-fake-sandbox-driver")
-	cmd := exec.Command("go", "build", "-o", bin, "../../../cmd/tawl-fake-sandbox-driver")
+	bin := filepath.Join(t.TempDir(), "yoke-fake-sandbox-driver")
+	cmd := exec.Command("go", "build", "-o", bin, "../../../cmd/yoke-fake-sandbox-driver")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build fake driver binary: %v\n%s", err, string(out))
 	}
@@ -267,7 +267,7 @@ func TestRemoteProviderLaunchAndZeroSecretEnvBoundary(t *testing.T) {
 	driverEnv := append(os.Environ(),
 		"ANTHROPIC_API_KEY=host-driver-only-secret-1",
 		"AWS_SECRET_ACCESS_KEY=host-driver-only-secret-2",
-		"TAWL_AUTH_TOKEN=host-driver-only-secret-3",
+		"YOKE_AUTH_TOKEN=host-driver-only-secret-3",
 	)
 
 	prov, err := remote.NewProvider(remote.Config{
@@ -290,7 +290,7 @@ func TestRemoteProviderLaunchAndZeroSecretEnvBoundary(t *testing.T) {
 			"BENIGN_VAR":            "allowed-value",
 			"ANTHROPIC_API_KEY":     "caller-secret-anthropic",
 			"AWS_SECRET_ACCESS_KEY": "caller-secret-aws",
-			"TAWL_AUTH_TOKEN":       "caller-secret-tawl",
+			"YOKE_AUTH_TOKEN":       "caller-secret-yoke",
 			"GITHUB_TOKEN":          "caller-secret-gh",
 		},
 	}, []string{"/bin/sh", "-c", "sleep 0.25 && env"})
@@ -314,7 +314,7 @@ func TestRemoteProviderLaunchAndZeroSecretEnvBoundary(t *testing.T) {
 		"caller-secret-",
 		"ANTHROPIC_API_KEY=",
 		"AWS_SECRET_ACCESS_KEY=",
-		"TAWL_AUTH_TOKEN=",
+		"YOKE_AUTH_TOKEN=",
 		"GITHUB_TOKEN=",
 	} {
 		if strings.Contains(res.Stdout, forbidden) {
@@ -341,7 +341,7 @@ func TestRemoteProviderLaunchAndZeroSecretEnvBoundary(t *testing.T) {
 		Env: map[string]string{
 			"CLEAN_KEY":       "clean-val",
 			"OPENAI_API_KEY":  "secret-openai",
-			"TAWL_AUTH_TOKEN": "secret-tawl",
+			"YOKE_AUTH_TOKEN": "secret-yoke",
 		},
 	})
 	if err != nil || execRes.ExitCode != 0 {
@@ -350,7 +350,7 @@ func TestRemoteProviderLaunchAndZeroSecretEnvBoundary(t *testing.T) {
 	if !strings.Contains(execRes.Stdout, "CLEAN_KEY=clean-val") {
 		t.Fatalf("missing CLEAN_KEY in stdout: %q", execRes.Stdout)
 	}
-	if strings.Contains(execRes.Stdout, "secret-openai") || strings.Contains(execRes.Stdout, "secret-tawl") {
+	if strings.Contains(execRes.Stdout, "secret-openai") || strings.Contains(execRes.Stdout, "secret-yoke") {
 		t.Fatalf("secret leaked via Executor.Exec: %q", execRes.Stdout)
 	}
 }
@@ -436,7 +436,7 @@ func TestRemoteProvider_ExecutorInjectsGitSSLCAInfoFromEffectiveEgress(t *testin
 	bin := buildFakeDriverBin(t)
 
 	t.Run("with_gateway_ca_path_create_and_reattach", func(t *testing.T) {
-		const caPath = "/run/tawl-test/provider-gateway-ca.pem"
+		const caPath = "/run/yoke-test/provider-gateway-ca.pem"
 		prov, err := remote.NewProvider(remote.Config{
 			DriverBin: bin,
 			DriverArgs: []string{

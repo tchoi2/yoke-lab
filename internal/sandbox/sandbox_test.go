@@ -90,7 +90,7 @@ func TestInspectPIDSelfAndChild(t *testing.T) {
 
 	h, err := p.Launch(ctx, LaunchSpec{
 		WorkDir: t.TempDir(),
-		Env:     map[string]string{"TAWL_SANDBOX_TEST": "alive"},
+		Env:     map[string]string{"YOKE_SANDBOX_TEST": "alive"},
 	}, []string{"sleep", "5"})
 	if err != nil {
 		t.Fatalf("NoneProvider.Launch: %v", err)
@@ -104,8 +104,8 @@ func TestInspectPIDSelfAndChild(t *testing.T) {
 	if rb.PID != h.PID() {
 		t.Fatalf("PID mismatch: got %d want %d", rb.PID, h.PID())
 	}
-	if rb.Env["TAWL_SANDBOX_TEST"] != "alive" {
-		t.Fatalf("expected TAWL_SANDBOX_TEST=alive in child /proc/environ, got %q", rb.Env["TAWL_SANDBOX_TEST"])
+	if rb.Env["YOKE_SANDBOX_TEST"] != "alive" {
+		t.Fatalf("expected YOKE_SANDBOX_TEST=alive in child /proc/environ, got %q", rb.Env["YOKE_SANDBOX_TEST"])
 	}
 }
 
@@ -135,7 +135,7 @@ func TestVerifyReadbackPassMismatchAndCPUDelegationCalibration(t *testing.T) {
 		ROPaths:     []string{"/work/ro"},
 		DeniedPaths: []string{"/work/denied"},
 		PrivateTmp:  true,
-		Env:         map[string]string{"PATH": "/usr/bin:/bin", "TAWL_PLACEHOLDER": "placeholder"},
+		Env:         map[string]string{"PATH": "/usr/bin:/bin", "YOKE_PLACEHOLDER": "placeholder"},
 		Limits: ResourceLimits{
 			MaxPIDs:          32,
 			MaxMemoryBytes:   64 * 1024 * 1024,
@@ -155,8 +155,8 @@ func TestVerifyReadbackPassMismatchAndCPUDelegationCalibration(t *testing.T) {
 	}
 
 	verify := VerifySpec{
-		HiddenHostPaths:      []string{"/home/user/.ssh", "/run/tawl/api.sock"},
-		UnannouncedHostPaths: []string{"/tmp/tawl-unannounced-xyz/canary.txt"},
+		HiddenHostPaths:      []string{"/home/user/.ssh", "/run/yoke/api.sock"},
+		UnannouncedHostPaths: []string{"/tmp/yoke-unannounced-xyz/canary.txt"},
 		CanonicalHostPaths:   []string{"/run/user/1040/bus"},
 	}
 
@@ -181,14 +181,14 @@ func TestVerifyReadbackPassMismatchAndCPUDelegationCalibration(t *testing.T) {
 			{MountPoint: "/tmp", Root: "/", FSType: "tmpfs", MountSource: "tmpfs", MountOptions: []string{"rw"}, SuperOptions: []string{"size=16384k"}},
 		},
 		Cgroup: CgroupReadback{
-			Path:      "/user.slice/user-1000.slice/user@1000.service/tawl-jail-1.scope",
+			Path:      "/user.slice/user-1000.slice/user@1000.service/yoke-jail-1.scope",
 			PIDsMax:   "32",
 			MemoryMax: strconv.Itoa(64 * 1024 * 1024),
 			CPUMax:    "", // intentionally unset: cpu controller not delegated on hostNoCPU!
 		},
 		RLimitFSizeSoft: 16 * 1024 * 1024,
 		RLimitFSizeHard: 16 * 1024 * 1024,
-		Env:             map[string]string{"PATH": "/usr/bin:/bin", "TAWL_PLACEHOLDER": "placeholder"},
+		Env:             map[string]string{"PATH": "/usr/bin:/bin", "YOKE_PLACEHOLDER": "placeholder"},
 	}
 
 	// 1. On host WITHOUT cpu controller delegation: cpu.max is NA (host-prereq-missing), 0 mismatches!
@@ -252,7 +252,7 @@ func TestVerifyReadbackPassMismatchAndCPUDelegationCalibration(t *testing.T) {
 		Mounts:          []MountEntry{{MountPoint: "/", FSType: "ext4", MountOptions: []string{"rw"}}},
 		Cgroup:          CgroupReadback{Path: hostNoCPU.SelfCgroupPath, PIDsMax: "max", MemoryMax: "max"},
 		RLimitFSizeSoft: -1,
-		Env:             map[string]string{"PATH": "/usr/bin", "TAWL_CANARY_API_KEY": "leaked"},
+		Env:             map[string]string{"PATH": "/usr/bin", "YOKE_CANARY_API_KEY": "leaked"},
 	}
 	mm := VerifyReadbackReport(spec, verify, hostNoCPU, daemonNS, unjailedRB).Mismatches
 	for _, wantPrefix := range []string{"P1:", "P2:", "P3:", "P4:", "P5:", "P6:", "P7:", "P8:", "P9:", "P10:"} {
@@ -273,7 +273,7 @@ func TestVerifyReadbackPassMismatchAndCPUDelegationCalibration(t *testing.T) {
 	rbB := compliantRB
 	verifyCross := VerifySpec{
 		HiddenHostPaths:      []string{"/tmp/agent-b-ws"},
-		UnannouncedHostPaths: []string{"/tmp/tawl-u11-abc/agent-b-unannounced.txt"},
+		UnannouncedHostPaths: []string{"/tmp/yoke-u11-abc/agent-b-unannounced.txt"},
 	}
 	if mm := VerifyCrossAgentReadback(daemonNS, rbA, rbB, verifyCross); len(mm) == 0 {
 		t.Fatalf("expected cross-agent mismatch when A and B share namespaces/uid")
@@ -297,7 +297,7 @@ func TestMountViewVisibilityRejectsROBindRootAndAcceptsAllowlist(t *testing.T) {
 	spec := LaunchSpec{WorkDir: "/work", PrivateTmp: true}
 	verify := VerifySpec{
 		CanonicalHostPaths:   []string{"/home/alice/.ssh", "/run/user/1040/bus"},
-		UnannouncedHostPaths: []string{"/tmp/tawl-unannounced-999/canary.txt"},
+		UnannouncedHostPaths: []string{"/tmp/yoke-unannounced-999/canary.txt"},
 	}
 
 	// Case A: `--ro-bind / /` (host ext4 root bound read-only + /work rw + /tmp tmpfs)
@@ -468,7 +468,7 @@ func TestP8ReadbackTmpfsAndRLimitFSizeAndMaxWorkspaceBytes(t *testing.T) {
 		RLimitFSizeSoft: 8 * 1024 * 1024,
 		RLimitFSizeHard: 8 * 1024 * 1024,
 		Cgroup: CgroupReadback{
-			Path:      "/user.slice/user-1000.slice/user@1000.service/tawl-jail.scope",
+			Path:      "/user.slice/user-1000.slice/user@1000.service/yoke-jail.scope",
 			PIDsMax:   "24",
 			MemoryMax: strconv.Itoa(48 * 1024 * 1024),
 		},

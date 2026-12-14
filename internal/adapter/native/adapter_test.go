@@ -12,12 +12,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/adapter/native"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/spec"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/adapter/native"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/spec"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 type collectingSink struct {
@@ -106,15 +106,15 @@ func newTestAdapter(t *testing.T, prov provider.Provider, ptyRunner func(context
 
 func TestNativeDescriptorAndSpecCompileEndToEnd(t *testing.T) {
 	desc := native.Descriptor()
-	if desc.HarnessID != "tawl-native" || desc.LoopLocation != adapter.LoopLocationControlPlane {
+	if desc.HarnessID != "yoke-native" || desc.LoopLocation != adapter.LoopLocationControlPlane {
 		t.Fatalf("unexpected descriptor: %+v", desc)
 	}
 	if err := desc.Validate(); err != nil {
 		t.Fatalf("descriptor validate: %v", err)
 	}
-	specDesc := spec.TawlNativeDescriptor()
+	specDesc := spec.YokeNativeDescriptor()
 	if specDesc.HarnessID != desc.HarnessID || len(specDesc.Slots) != len(desc.Slots) {
-		t.Fatalf("spec.TawlNativeDescriptor mismatch: %+v vs %+v", specDesc, desc)
+		t.Fatalf("spec.YokeNativeDescriptor mismatch: %+v vs %+v", specDesc, desc)
 	}
 
 	// End-to-end: spec.Compile -> native.Adapter workspace_policy enforcement.
@@ -131,7 +131,7 @@ func TestNativeDescriptorAndSpecCompileEndToEnd(t *testing.T) {
 		Spec: spec.AgentSpec{
 			Metadata: spec.Metadata{Name: "guarded"},
 			Execution: spec.ExecutionContract{
-				Harnesses:    []string{"tawl-native"},
+				Harnesses:    []string{"yoke-native"},
 				DefaultModel: "replay/test-model",
 				MinIsolation: "I0",
 				ContextPolicy: spec.ContextPolicy{
@@ -159,7 +159,7 @@ func TestNativeDescriptorAndSpecCompileEndToEnd(t *testing.T) {
 		t.Fatalf("spec.Compile: %v", err)
 	}
 	if len(compiled.Gaps) != 0 {
-		t.Fatalf("expected 0 policy gaps on tawl-native, got %+v", compiled.Gaps)
+		t.Fatalf("expected 0 policy gaps on yoke-native, got %+v", compiled.Gaps)
 	}
 
 	var toolResults []string

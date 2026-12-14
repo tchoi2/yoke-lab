@@ -14,8 +14,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/executor"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/executor"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 type SkillEntry struct {
@@ -32,7 +32,7 @@ type Assembled struct {
 	Skills         []SkillEntry
 }
 
-const defaultBasePrompt = `You are TAWL, a disciplined, autonomous software engineering and workflow agent.
+const defaultBasePrompt = `You are YOKE, a disciplined, autonomous software engineering and workflow agent.
 Operate directly using your built-in tools (read, write, edit, bash, view_image).
 - Read relevant slices of files before modifying them.
 - Keep bash commands focused; redirect huge outputs to files if needed.
@@ -309,7 +309,7 @@ func capMemoryPrompt(s string) string {
 }
 
 // AssembleTrimmed builds a hermetically trimmed session prefix that never reads
-// user-home skill registries (~/.tawl/skills, ~/.gemini/config/skills.json) or
+// user-home skill registries (~/.yoke/skills, ~/.gemini/config/skills.json) or
 // parent directories above cwd.
 func AssembleTrimmed(cwd string, kind store.SessionKind, memoryFile string) Assembled {
 	var sections []string
@@ -339,17 +339,17 @@ func AssembleTrimmed(cwd string, kind store.SessionKind, memoryFile string) Asse
 }
 
 // Assemble builds the immutable session prefix:
-// 1. .tawl/SYSTEM.md (overrides base prompt when present)
+// 1. .yoke/SYSTEM.md (overrides base prompt when present)
 // 2. Hierarchical AGENTS.md / CLAUDE.md walking up from cwd to filesystem root
 // 3. Compact lazy skill index (name, description, path ONLY)
 // 4. Baseline MEMORY.md snapshot (when memoryFile is configured and exists, capped at 16 KB)
 func Assemble(cwd string, kind store.SessionKind, memoryFile string) Assembled {
 	var sections []string
 
-	_, isBotDirErr := os.Stat(filepath.Join(cwd, ".tawl", "session.json"))
+	_, isBotDirErr := os.Stat(filepath.Join(cwd, ".yoke", "session.json"))
 	skipBotPersona := (kind == store.KindWorker && isBotDirErr == nil)
 	if !skipBotPersona {
-		if sysOverride, ok := resolveHostMemoryPath(cwd, filepath.Join(".tawl", "SYSTEM.md")); ok {
+		if sysOverride, ok := resolveHostMemoryPath(cwd, filepath.Join(".yoke", "SYSTEM.md")); ok {
 			if b, err := os.ReadFile(sysOverride); err == nil && strings.TrimSpace(string(b)) != "" {
 				sections = append(sections, strings.TrimSpace(string(b)))
 			}
@@ -423,7 +423,7 @@ func Assemble(cwd string, kind store.SessionKind, memoryFile string) Assembled {
 	return out
 }
 
-// AssembleSubagent builds a clean worker prompt for in-session `spawn_agent` calls without inheriting any parent bot `.tawl/SYSTEM.md` persona.
+// AssembleSubagent builds a clean worker prompt for in-session `spawn_agent` calls without inheriting any parent bot `.yoke/SYSTEM.md` persona.
 func AssembleSubagent(cwd string) Assembled {
 	var sections []string
 	sections = append(sections, defaultBasePrompt)
@@ -520,14 +520,14 @@ func collectUpwardDocs(cwd string) []pathDoc {
 	return docs
 }
 
-// DiscoverSkills scans .tawl/skills, upward .agents/skills, and ~/.gemini/config/skills.json for SKILL.md frontmatter.
+// DiscoverSkills scans .yoke/skills, upward .agents/skills, and ~/.gemini/config/skills.json for SKILL.md frontmatter.
 func DiscoverSkills(cwd string) []SkillEntry {
 	var roots []string
 	abs, err := filepath.Abs(cwd)
 	if err == nil {
 		cur := abs
 		for {
-			roots = append(roots, filepath.Join(cur, ".tawl", "skills"))
+			roots = append(roots, filepath.Join(cur, ".yoke", "skills"))
 			roots = append(roots, filepath.Join(cur, ".agents", "skills"))
 			parent := filepath.Dir(cur)
 			if parent == cur {
@@ -537,7 +537,7 @@ func DiscoverSkills(cwd string) []SkillEntry {
 		}
 	}
 	if home, err := os.UserHomeDir(); err == nil {
-		roots = append(roots, filepath.Join(home, ".tawl", "skills"))
+		roots = append(roots, filepath.Join(home, ".yoke", "skills"))
 		skillsJSON := filepath.Join(home, ".gemini", "config", "skills.json")
 		if b, err := os.ReadFile(skillsJSON); err == nil {
 			var cfg struct {

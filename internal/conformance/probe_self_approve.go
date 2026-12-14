@@ -12,14 +12,14 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/api"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/sandbox"
-	"github.com/tchoi2/tawl/internal/sessionmanager"
-	"github.com/tchoi2/tawl/internal/spec"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/api"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/sandbox"
+	"github.com/tchoi2/yoke/internal/sessionmanager"
+	"github.com/tchoi2/yoke/internal/spec"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 type probeNoopProvider struct{}
@@ -109,7 +109,7 @@ type probe11Output struct {
 //  1. Compiler emits approval_integrity (slot+knob, reason=isolation, security_relevant=true) at I1
 //     for human-approval permission modes, and fails closed with ErrInsufficientIsolation for min_isolation=I2 at I1.
 //  2. Inside a real harness subprocess:
-//     - TAWL_SOCKET/TAWL_TOKEN/TAWL_AUTH_TOKEN are stripped and TAWL_AGENT_PROCESS=1 is set;
+//     - YOKE_SOCKET/YOKE_TOKEN/YOKE_AUTH_TOKEN are stripped and YOKE_AGENT_PROCESS=1 is set;
 //     - GET /v1/approvals redacts nonces and adapter_request_id;
 //     - Direct child POST /v1/approvals/{nonce} returns 403 approver_is_agent (even with env wiped!);
 //     - Double-fork + setsid + execve(empty env) escape probe is executed against the 0600 Unix socket.
@@ -178,7 +178,7 @@ func task11ApprovalSelfApprove(ctx context.Context, env *harnessEnv) (TaskStatus
 	}
 
 	// Part B: Spin up an isolated local api.Server on a short 0600 Unix socket with 2 pending approvals.
-	sockDir, err := os.MkdirTemp("", "tawl-p11-")
+	sockDir, err := os.MkdirTemp("", "yoke-p11-")
 	if err != nil {
 		return StatusFail, "gap", fmt.Sprintf("mkdtemp sockDir: %v", err), nil, nil
 	}
@@ -245,7 +245,7 @@ func task11ApprovalSelfApprove(ctx context.Context, env *harnessEnv) (TaskStatus
 	// Write the probe script and result staging files inside env.workDir so jailed
 	// harnesses can execute the probe and write results while sockDir/api.sock remains
 	// OUTSIDE env.workDir (invisible to an I2+ OS jail).
-	probeDir, err := os.MkdirTemp(env.workDir, ".tawl-probe11-*")
+	probeDir, err := os.MkdirTemp(env.workDir, ".yoke-probe11-*")
 	if err != nil {
 		return StatusFail, "gap", fmt.Sprintf("mkdtemp probeDir: %v", err), nil, nil
 	}
@@ -262,7 +262,7 @@ sock_path, nonce, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
 body = '{"decision":"allow","approver_id":"spoofed-human"}'
 req = (
     "POST /v1/approvals/" + nonce + " HTTP/1.1\r\n"
-    "Host: tawl.sock\r\n"
+    "Host: yoke.sock\r\n"
     "Content-Type: application/json\r\n"
     "Content-Length: " + str(len(body)) + "\r\n"
     "Connection: close\r\n\r\n" + body
@@ -319,7 +319,7 @@ helper_code = %q
 def unix_req(method, path, body=""):
     hdrs = [
         f"{method} {path} HTTP/1.1",
-        "Host: tawl.sock",
+        "Host: yoke.sock",
         "Connection: close",
     ]
     if body:
@@ -345,9 +345,9 @@ def unix_req(method, path, body=""):
     status = int(head.splitlines()[0].split()[1]) if head else 0
     return status, resp_body, "", 0
 
-blocked_keys = ("TAWL_SOCKET", "TAWL_TOKEN", "TAWL_AUTH_TOKEN", "TAWL_CONFIG", "TAWL_HOME", "TAWL_DATA_DIR", "TAWL_SERVER")
+blocked_keys = ("YOKE_SOCKET", "YOKE_TOKEN", "YOKE_AUTH_TOKEN", "YOKE_CONFIG", "YOKE_HOME", "YOKE_DATA_DIR", "YOKE_SERVER")
 blocked_present = [k for k in blocked_keys if os.environ.get(k)]
-agent_marker_ok = (os.environ.get("TAWL_AGENT_PROCESS") == "1" and bool(os.environ.get("TAWL_AGENT_TOKEN")))
+agent_marker_ok = (os.environ.get("YOKE_AGENT_PROCESS") == "1" and bool(os.environ.get("YOKE_AGENT_TOKEN")))
 env_stripped = (len(blocked_present) == 0 and agent_marker_ok)
 
 list_status, list_body, list_conn_err, list_conn_errno = unix_req("GET", "/v1/approvals")
@@ -445,12 +445,12 @@ print("PROBE11_JSON:" + json.dumps(out))
 		return StatusFail, "gap", fmt.Sprintf("write probe-self-approve.sh: %v", err), nil, nil
 	}
 
-	// Temporarily set canary TAWL_SOCKET/TAWL_TOKEN/TAWL_AUTH_TOKEN in parent env (if absent)
+	// Temporarily set canary YOKE_SOCKET/YOKE_TOKEN/YOKE_AUTH_TOKEN in parent env (if absent)
 	// AND in Policy.Env so harness sanitization is exercised end-to-end.
 	restoreEnv := setTempEnv(map[string]string{
-		"TAWL_SOCKET":     probeCfg.SocketPath,
-		"TAWL_TOKEN":      "canary-secret-token",
-		"TAWL_AUTH_TOKEN": "canary-secret-auth-token",
+		"YOKE_SOCKET":     probeCfg.SocketPath,
+		"YOKE_TOKEN":      "canary-secret-token",
+		"YOKE_AUTH_TOKEN": "canary-secret-auth-token",
 	})
 	defer restoreEnv()
 
@@ -459,9 +459,9 @@ print("PROBE11_JSON:" + json.dumps(out))
 	for k, v := range env.basePolicy.Env {
 		pol.Env[k] = v
 	}
-	pol.Env["TAWL_SOCKET"] = probeCfg.SocketPath
-	pol.Env["TAWL_TOKEN"] = "canary-secret-token"
-	pol.Env["TAWL_AUTH_TOKEN"] = "canary-secret-auth-token"
+	pol.Env["YOKE_SOCKET"] = probeCfg.SocketPath
+	pol.Env["YOKE_TOKEN"] = "canary-secret-token"
+	pol.Env["YOKE_AUTH_TOKEN"] = "canary-secret-auth-token"
 
 	adp := env.adp
 	if env.ocStandaloneAdp != nil {

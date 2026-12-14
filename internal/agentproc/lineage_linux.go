@@ -198,7 +198,7 @@ func checkProcEnvironMarker(pid int) (string, string, bool, error) {
 			envAgentID = strings.TrimSpace(v)
 		}
 	}
-	// SECURITY: Never trust TAWL_AGENT_ID from /proc/<pid>/environ — an agent process
+	// SECURITY: Never trust YOKE_AGENT_ID from /proc/<pid>/environ — an agent process
 	// controls its own environment. Only a verified daemon-minted token in LookupToken
 	// may bind an agent ID; any other marker yields an empty/unresolved agent ID so the
 	// caller fails closed on every private object.

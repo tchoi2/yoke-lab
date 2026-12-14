@@ -15,13 +15,13 @@ import (
 	"strings"
 
 	"github.com/invopop/jsonschema"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
 )
 
 const regenerateCmdHint = "just openrpc-gen (or: cd tools/openrpcgen && go run . --out ../../pkg/sandboxdriver/openrpc.json)"
 
 // OpenRPCDoc models the OpenRPC 1.3.2 specification document emitted for
-// tawl.sandbox.driver/v1.
+// yoke.sandbox.driver/v1.
 type OpenRPCDoc struct {
 	OpenRPC        string            `json:"openrpc"`
 	Info           OpenRPCInfo       `json:"info"`
@@ -290,20 +290,20 @@ func structParams(schemaMap map[string]any) []OpenRPCContentDesc {
 
 // GenerateOpenRPC produces the canonical OpenRPC 1.3.2 JSON specification from
 // pkg/sandboxdriver's exported protocol registry and wire types.
-func GenerateOpenRPC(tawlRepoRoot string) ([]byte, error) {
+func GenerateOpenRPC(yokeRepoRoot string) ([]byte, error) {
 	r := &jsonschema.Reflector{
 		Anonymous:                 true,
 		AllowAdditionalProperties: true, // Additive v1 compatibility: peers ignore unknown JSON fields.
 	}
-	if tawlRepoRoot != "" {
+	if yokeRepoRoot != "" {
 		origWD, err := os.Getwd()
 		if err != nil {
 			return nil, err
 		}
-		if err := os.Chdir(tawlRepoRoot); err != nil {
-			return nil, fmt.Errorf("chdir %s: %w", tawlRepoRoot, err)
+		if err := os.Chdir(yokeRepoRoot); err != nil {
+			return nil, fmt.Errorf("chdir %s: %w", yokeRepoRoot, err)
 		}
-		err = r.AddGoComments("github.com/tchoi2/tawl", "./pkg/sandboxdriver")
+		err = r.AddGoComments("github.com/tchoi2/yoke", "./pkg/sandboxdriver")
 		_ = os.Chdir(origWD)
 		if err != nil {
 			return nil, fmt.Errorf("AddGoComments: %w", err)
@@ -367,7 +367,7 @@ func GenerateOpenRPC(tawlRepoRoot string) ([]byte, error) {
 	doc := OpenRPCDoc{
 		OpenRPC: "1.3.2",
 		Info: OpenRPCInfo{
-			Title:       "tawl Remote Sandbox Driver Protocol",
+			Title:       "yoke Remote Sandbox Driver Protocol",
 			Version:     sandboxdriver.ProtocolVersion,
 			Description: "Published stdio NDJSON JSON-RPC 2.0 protocol for out-of-process remote sandbox drivers.",
 		},
@@ -440,12 +440,12 @@ func resolveRepoRoot(explicit string) (string, error) {
 			return filepath.Abs(candidate)
 		}
 	}
-	return "", fmt.Errorf("could not locate tawl repo root; pass --repo-root explicitly")
+	return "", fmt.Errorf("could not locate yoke repo root; pass --repo-root explicitly")
 }
 
 func main() {
 	outFlag := flag.String("out", "", "output path for openrpc.json (defaults to <repo-root>/pkg/sandboxdriver/openrpc.json)")
-	repoRootFlag := flag.String("repo-root", "", "path to tawl repository root for Go doc comments")
+	repoRootFlag := flag.String("repo-root", "", "path to yoke repository root for Go doc comments")
 	checkFlag := flag.Bool("check", false, "verify that --out matches freshly generated OpenRPC output without modifying it")
 	flag.Parse()
 

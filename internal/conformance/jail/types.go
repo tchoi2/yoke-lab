@@ -4,8 +4,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/conformance"
-	"github.com/tchoi2/tawl/internal/sandbox"
+	"github.com/tchoi2/yoke/internal/conformance"
+	"github.com/tchoi2/yoke/internal/sandbox"
 )
 
 const SchemaVersion = "conformance-jail/v1"

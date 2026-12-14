@@ -16,8 +16,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/workspace"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/workspace"
 )
 
 type spyRecorder struct {
@@ -294,7 +294,7 @@ func TestC9IngestAuthAndRevocation(t *testing.T) {
 		t.Fatalf("missing token: status=%d want 401", rec.Code)
 	}
 	// Invalid token -> 403.
-	rec = doJSONReq(srv.Handler(), http.MethodPost, "/v1/c9/sessions/ses-1/events", "tawl_c9_invalid", `{"events":[{"seq":1,"type":"hook.Stop"}]}`)
+	rec = doJSONReq(srv.Handler(), http.MethodPost, "/v1/c9/sessions/ses-1/events", "yoke_c9_invalid", `{"events":[{"seq":1,"type":"hook.Stop"}]}`)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("invalid token: status=%d want 403", rec.Code)
 	}

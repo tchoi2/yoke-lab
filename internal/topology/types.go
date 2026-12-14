@@ -1,14 +1,14 @@
 // Package topology builds a read-only dependency and containment graph across
 // tmux sessions/windows/panes, discovered external sessions, registered agents,
-// and native tawl sessions.
+// and native yoke sessions.
 package topology
 
 import (
 	"context"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/discovery"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/discovery"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 // Node kinds.
@@ -17,7 +17,7 @@ const (
 	KindTmuxSession = "tmux_session"
 	KindTmuxWindow  = "tmux_window"
 	KindPane        = "pane"
-	KindTawlSession = "tawl_session"
+	KindYokeSession = "yoke_session"
 	KindAgent       = "agent"
 )
 
@@ -105,7 +105,7 @@ type BuildInput struct {
 	Panes            []TmuxPane
 	ExternalSessions []discovery.ExternalSession
 	Agents           []AgentInput
-	TawlSessions     []store.SessionIndexRow
+	YokeSessions     []store.SessionIndexRow
 	Options          BuildOptions
 	GitResolver      *GitResolver
 }
@@ -127,7 +127,7 @@ type Summary struct {
 	TmuxSessions     int `json:"tmux_sessions"`
 	TmuxWindows      int `json:"tmux_windows"`
 	Panes            int `json:"panes"`
-	TawlSessions     int `json:"tawl_sessions"`
+	YokeSessions     int `json:"yoke_sessions"`
 	Agents           int `json:"agents"`
 	ExternalSessions int `json:"external_sessions"`
 	WaitingCount     int `json:"waiting_count"`
@@ -150,7 +150,7 @@ type WaitingWindow struct {
 	Priority    int    `json:"priority"`
 }
 
-// Node represents a namespace, tmux session/window/pane, native tawl session, or agent.
+// Node represents a namespace, tmux session/window/pane, native yoke session, or agent.
 type Node struct {
 	ID              string          `json:"id"`
 	Kind            string          `json:"kind"`

@@ -15,11 +15,11 @@ import (
 
 	"golang.org/x/term"
 
-	"github.com/tchoi2/tawl/internal/api"
-	"github.com/tchoi2/tawl/internal/orchestrator"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/termutil"
-	"github.com/tchoi2/tawl/internal/workspace"
+	"github.com/tchoi2/yoke/internal/api"
+	"github.com/tchoi2/yoke/internal/orchestrator"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/termutil"
+	"github.com/tchoi2/yoke/internal/workspace"
 )
 
 // ManagedAgentAttachOptions configures live streaming attach to a managed agent.
@@ -65,7 +65,7 @@ func formatAgentDisplayName(a store.Agent) string {
 }
 
 func formatDetachLine(a store.Agent) string {
-	return fmt.Sprintf("Detached from %s; agent continues running in tawl serve", formatAgentDisplayName(a))
+	return fmt.Sprintf("Detached from %s; agent continues running in yoke serve", formatAgentDisplayName(a))
 }
 
 func formatManagedAgentStatusSummary(d store.AgentDetail, phase orchestrator.AgentLifecyclePhase, keepAlive bool) string {
@@ -270,7 +270,7 @@ const managedAttachHelpText = `Managed-agent attach commands:
   /interrupt | /cancel  Interrupt active turn
   /keepalive [on|off]   Toggle TTL heartbeat keep-awake lease
   /retire               Retire agent and exit attach
-  /detach | /quit       Detach safely (agent keeps running in tawl serve)
+  /detach | /quit       Detach safely (agent keeps running in yoke serve)
   !<cmd>                Run a one-shot command in the remote sandbox (sanitized; never steers)
   /help                 Show this help
 Tip: typing + Enter while a turn is busy steers at the next tool boundary; !<cmd> runs an independent sandbox exec.`
@@ -1307,7 +1307,7 @@ func RunManagedAgentAttach(ctx context.Context, cli *api.Client, opts ManagedAge
 	if !opts.Inline {
 		if inFile, okIn := in.(*os.File); okIn {
 			if outFile, okOut := out.(*os.File); okOut {
-				if term.IsTerminal(int(inFile.Fd())) && term.IsTerminal(int(outFile.Fd())) && os.Getenv("TAWL_LINE_TUI") == "" {
+				if term.IsTerminal(int(inFile.Fd())) && term.IsTerminal(int(outFile.Fd())) && os.Getenv("YOKE_LINE_TUI") == "" {
 					return runManagedAgentSplitTUI(ctx, cli, detail, logsResp, ka, inFile, outFile)
 				}
 			}

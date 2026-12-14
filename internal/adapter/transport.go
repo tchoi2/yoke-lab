@@ -9,18 +9,18 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
 )
 
 const (
 	// RemoteHarnessHomeDir is the default isolated HOME inside a remote sandbox
 	// when TMPDIR is unset or /tmp. Never seeded from the host's home directory.
-	RemoteHarnessHomeDir = "/tmp/.tawl/home"
+	RemoteHarnessHomeDir = "/tmp/.yoke/home"
 
 	// RemotePlaceholderAPIKey is the non-secret placeholder passed into remote
 	// Mode B harness processes. The egress gateway overwrites the auth header
-	// with the real credential on egress; tawl never places real keys in Zone 3.
-	RemotePlaceholderAPIKey = "tawl-placeholder"
+	// with the real credential on egress; yoke never places real keys in Zone 3.
+	RemotePlaceholderAPIKey = "yoke-placeholder"
 )
 
 // ProcessSpec configures launching a harness worker process over a HarnessTransport.
@@ -107,7 +107,7 @@ type RemoteProcTransport struct {
 	// WorkDir optionally overrides ProcessSpec.WorkDir inside the remote sandbox (default ".").
 	WorkDir string
 	// BaseEnv holds transport-enforced remote env vars (HOME, ANTHROPIC_BASE_URL,
-	// ANTHROPIC_API_KEY=tawl-placeholder, telemetry/auto-update disable vars).
+	// ANTHROPIC_API_KEY=yoke-placeholder, telemetry/auto-update disable vars).
 	// BaseEnv always overrides colliding keys from ProcessSpec.Env.
 	BaseEnv map[string]string
 }
@@ -134,14 +134,14 @@ var forbiddenRemoteEnvKeys = map[string]bool{
 	"GH_TOKEN":                 true,
 	"GITHUB_TOKEN":             true,
 	"NPM_TOKEN":                true,
-	"TAWL_AUTH_TOKEN":          true,
-	"TAWL_AUTH_TOKEN_FILE":     true,
-	"TAWL_SOCKET":              true,
-	"TAWL_INGEST_SOCKET":       true,
-	"TAWL_SERVER":              true,
-	"TAWL_CONFIG":              true,
-	"TAWL_HOME":                true,
-	"TAWL_AGENT_TOKEN":         true,
+	"YOKE_AUTH_TOKEN":          true,
+	"YOKE_AUTH_TOKEN_FILE":     true,
+	"YOKE_SOCKET":              true,
+	"YOKE_INGEST_SOCKET":       true,
+	"YOKE_SERVER":              true,
+	"YOKE_CONFIG":              true,
+	"YOKE_HOME":                true,
+	"YOKE_AGENT_TOKEN":         true,
 	"TMUX":                     true,
 	"TMUX_PANE":                true,
 	"CLAUDECODE":               true,
@@ -162,7 +162,7 @@ func isForbiddenRemoteEnvKey(k string) bool {
 	if forbiddenRemoteEnvKeys[u] {
 		return true
 	}
-	if strings.HasPrefix(u, "TAWL_ARP_") || strings.HasPrefix(u, "TAWL_AGENT_") {
+	if strings.HasPrefix(u, "YOKE_ARP_") || strings.HasPrefix(u, "YOKE_AGENT_") {
 		return true
 	}
 	return false

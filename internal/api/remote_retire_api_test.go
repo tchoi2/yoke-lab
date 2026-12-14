@@ -11,14 +11,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter/native"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/orchestrator"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/sandbox/remote"
-	"github.com/tchoi2/tawl/internal/sessionmanager"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/workspace"
+	"github.com/tchoi2/yoke/internal/adapter/native"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/orchestrator"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/sandbox/remote"
+	"github.com/tchoi2/yoke/internal/sessionmanager"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/workspace"
 )
 
 type staticRetireLLM struct{}
@@ -59,26 +59,26 @@ func TestHTTPRetireRemoteAgentCleansUpSnapshotsStrictlyAfterCommit(t *testing.T)
 	defer cancel()
 
 	tmp := t.TempDir()
-	driverBin := filepath.Join(tmp, "tawl-fake-sandbox-driver")
-	buildCmd := exec.Command("go", "build", "-o", driverBin, "../../cmd/tawl-fake-sandbox-driver")
+	driverBin := filepath.Join(tmp, "yoke-fake-sandbox-driver")
+	buildCmd := exec.Command("go", "build", "-o", driverBin, "../../cmd/yoke-fake-sandbox-driver")
 	if out, err := buildCmd.CombinedOutput(); err != nil {
 		t.Fatalf("build fake driver: %v\n%s", err, string(out))
 	}
 
 	// Create a committed spec repo for SpecIndex.
 	specRepo := filepath.Join(tmp, "specs-repo")
-	specDir := filepath.Join(specRepo, ".tawl", "agents")
+	specDir := filepath.Join(specRepo, ".yoke", "agents")
 	if err := os.MkdirAll(specDir, 0o755); err != nil {
 		t.Fatalf("mkdir specs: %v", err)
 	}
-	specTOML := `api_version = "fabric.tawl/v1"
+	specTOML := `api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 
 [metadata]
 name = "remote-parent"
 
 [execution]
-harnesses = ["tawl-native"]
+harnesses = ["yoke-native"]
 min_isolation = "I3"
 may_spawn = true
 max_depth = 2
@@ -90,7 +90,7 @@ max_depth = 2
 	runGitAPI(t, specRepo, "add", ".")
 	runGitAPI(t, specRepo, "commit", "-q", "-m", "add spec")
 
-	t.Setenv("TAWL_HOME", tmp)
+	t.Setenv("YOKE_HOME", tmp)
 	cfg := config.Default()
 	cfg.DataDir = filepath.Join(tmp, "data")
 	cfg.SpecsDir = specDir

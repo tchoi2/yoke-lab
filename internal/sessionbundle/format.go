@@ -9,7 +9,7 @@ import (
 
 const (
 	// FormatVersion is the canonical v1 session bundle format identifier.
-	FormatVersion = "tawl.session-bundle/v1"
+	FormatVersion = "yoke.session-bundle/v1"
 
 	// Member names in fixed required archive order.
 	MemberManifest        = "manifest.json"
@@ -34,7 +34,7 @@ const (
 	OmittedToolOutputMarker = "[omitted at export]"
 
 	// DefaultExportBundleRef is the single commit ref packed inside workspace.bundle.
-	DefaultExportBundleRef = "refs/heads/tawl-export"
+	DefaultExportBundleRef = "refs/heads/yoke-export"
 )
 
 var (
@@ -169,10 +169,10 @@ type WorkspaceManifest struct {
 	TotalBytes   int64  `json:"total_bytes"`
 }
 
-// Manifest is the first member (`manifest.json`) of every `.tawlsession` archive.
+// Manifest is the first member (`manifest.json`) of every `.yokesession` archive.
 type Manifest struct {
 	Format              string                  `json:"format"`
-	TawlVersion         string                  `json:"tawl_version"`
+	YokeVersion         string                  `json:"yoke_version"`
 	Harness             string                  `json:"harness"`
 	Cut                 CutPoint                `json:"cut"`
 	CreatedAt           string                  `json:"created_at"`

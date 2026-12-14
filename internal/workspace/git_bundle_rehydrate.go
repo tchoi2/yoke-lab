@@ -21,11 +21,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/executor"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/executor"
 )
 
-const snapHistoryBundleFilename = ".tawl-snap.bundle"
+const snapHistoryBundleFilename = ".yoke-snap.bundle"
 
 // RehydrateReq restores a previously captured Zone 1 verified snapshot into a fresh
 // remote sandbox (after idle sleep, daemon restart, TTL expiry, or sandbox loss)
@@ -177,7 +177,7 @@ func (b *GitBundleStore) BindRemoteExecutor(workspaceID, remoteWorkDir string, e
 }
 
 // VerifySnapshot cryptographically verifies that snapshotID exists in workspaceID's
-// Zone 1 private bare git store: the pinned ref refs/tawl/snapshots/<snapshotID> MUST
+// Zone 1 private bare git store: the pinned ref refs/yoke/snapshots/<snapshotID> MUST
 // resolve to a valid commit whose tree OID matches snapRec.meta.TreeOID, and EVERY
 // reachable commit, tree, and blob object MUST exist and be readable on disk.
 func (b *GitBundleStore) VerifySnapshot(ctx context.Context, workspaceID, snapshotID string) error {
@@ -935,9 +935,9 @@ var hardenedRemoteGitEnv = map[string]string{
 }
 
 const (
-	hydrateBaseRefName   = "refs/tawl/hydrate-base"
+	hydrateBaseRefName   = "refs/yoke/hydrate-base"
 	maxKnownCommitTips   = 64
-	snapRefsPrefix       = "refs/tawl/snap-refs/"
+	snapRefsPrefix       = "refs/yoke/snap-refs/"
 	remoteRefQueryScript = `set -e
 GIT_HARDENED="git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.fileMode=true -c core.symlinks=true -c core.autocrlf=false -c core.quotePath=false -c submodule.recurse=false -c filter.lfs.smudge= -c filter.lfs.process= -c protocol.ext.allow=never"
 HEAD_OID=$($GIT_HARDENED rev-parse --verify "HEAD^{commit}")
@@ -948,13 +948,13 @@ $GIT_HARDENED for-each-ref --format='%(objectname) %(objecttype) %(refname)' ref
 )
 
 // importHydrateBundleIntoPrivateStore fetches the host-generated baseline hydrate bundle
-// into ws.privateGitDir under refs/tawl/hydrate-base so Zone 1 already holds the remote
+// into ws.privateGitDir under refs/yoke/hydrate-base so Zone 1 already holds the remote
 // baseline commits and subsequent unchanged snapshots transfer 0 history bundle bytes.
 func (b *GitBundleStore) importHydrateBundleIntoPrivateStore(ctx context.Context, ws *workspaceRecord, bundleBytes []byte, bundleFetchRef string) {
 	if ws == nil || strings.TrimSpace(ws.privateGitDir) == "" || len(bundleBytes) == 0 || strings.TrimSpace(bundleFetchRef) == "" {
 		return
 	}
-	tmpDir, err := os.MkdirTemp("", "tawl-hydrate-seed-*")
+	tmpDir, err := os.MkdirTemp("", "yoke-hydrate-seed-*")
 	if err != nil {
 		return
 	}
@@ -1044,8 +1044,8 @@ func collectKnownCommitTips(ctx context.Context, privateGitDir, objectFormat str
 		"--sort=-committerdate",
 		"--format=%(objecttype) %(objectname)",
 		hydrateBaseRefName,
-		"refs/tawl/snap-head",
-		"refs/tawl/snap-refs",
+		"refs/yoke/snap-head",
+		"refs/yoke/snap-refs",
 	)
 	if err != nil {
 		return nil
@@ -1072,7 +1072,7 @@ func collectKnownCommitTips(ctx context.Context, privateGitDir, objectFormat str
 
 // verifyHistoryTipsReachableFromWorkspaceRefs checks that every remote history tip
 // (headOID and all remoteRefs) is reachable from THIS workspace's own history refs
-// (refs/tawl/hydrate-base, refs/tawl/snap-head/*, refs/tawl/snap-refs/*) inside
+// (refs/yoke/hydrate-base, refs/yoke/snap-head/*, refs/yoke/snap-refs/*) inside
 // privateGitDir, rejecting unpinned loose objects or objects only referenced elsewhere.
 func verifyHistoryTipsReachableFromWorkspaceRefs(
 	ctx context.Context,
@@ -1084,8 +1084,8 @@ func verifyHistoryTipsReachableFromWorkspaceRefs(
 		"for-each-ref",
 		"--format=%(objectname) %(objecttype) %(refname)",
 		hydrateBaseRefName,
-		"refs/tawl/snap-head",
-		"refs/tawl/snap-refs",
+		"refs/yoke/snap-head",
+		"refs/yoke/snap-refs",
 	)
 	if err != nil {
 		return false
@@ -1179,7 +1179,7 @@ func sameRefMap(a, b map[string]string) bool {
 }
 
 // materializeSelfContainedHistoryBundle writes a verified self-contained rehydrate bundle
-// (`tawl-snap-<snapID>.bundle`) strictly locally on the Zone 1 host from objects already
+// (`yoke-snap-<snapID>.bundle`) strictly locally on the Zone 1 host from objects already
 // verified in ws.privateGitDir, without mutating any standard refs in ws.privateGitDir.
 func (b *GitBundleStore) materializeSelfContainedHistoryBundle(
 	ctx context.Context,
@@ -1187,7 +1187,7 @@ func (b *GitBundleStore) materializeSelfContainedHistoryBundle(
 	snapID, headOID string,
 	refMap map[string]string,
 ) (string, error) {
-	bundleFile := "tawl-snap-" + snapID + ".bundle"
+	bundleFile := "yoke-snap-" + snapID + ".bundle"
 	bundlePath := filepath.Join(ws.privateGitDir, bundleFile)
 
 	// Fast path: if a previously persisted verified snapshot for this workspace has the
@@ -1218,7 +1218,7 @@ func (b *GitBundleStore) materializeSelfContainedHistoryBundle(
 		}
 	}
 
-	tmpDir, err := os.MkdirTemp("", "tawl-hist-stage-*")
+	tmpDir, err := os.MkdirTemp("", "yoke-hist-stage-*")
 	if err != nil {
 		return "", err
 	}
@@ -1319,7 +1319,7 @@ func (b *GitBundleStore) captureRemoteGitHistory(
 		}
 	}
 	// Verify every tip OID is reachable from THIS workspace's own history refs
-	// (refs/tawl/hydrate-base, refs/tawl/snap-head/*, refs/tawl/snap-refs/*),
+	// (refs/yoke/hydrate-base, refs/yoke/snap-head/*, refs/yoke/snap-refs/*),
 	// never merely an unpinned loose object or an object belonging to another ref.
 	if allKnown {
 		allKnown = verifyHistoryTipsReachableFromWorkspaceRefs(ctx, ws.privateGitDir, ws.objectFormat, headOID, remoteRefs, present)
@@ -1328,7 +1328,7 @@ func (b *GitBundleStore) captureRemoteGitHistory(
 	if allKnown {
 		// Zero-byte fast path: every remote commit/tag tip is already verified in Zone 1!
 		ws.exportMu.Lock()
-		headImportRef := "refs/tawl/snap-head/" + snapID
+		headImportRef := "refs/yoke/snap-head/" + snapID
 		_, uerr := runGit(ctx, "", []string{"GIT_DIR=" + ws.privateGitDir}, nil, "update-ref", "--no-deref", headImportRef, headOID)
 		var headTreeOID string
 		if uerr == nil {
@@ -1503,10 +1503,10 @@ func (b *GitBundleStore) importUntrustedHistoryBundleWithMode(
 	gitCtx, cancel := context.WithTimeout(ctx, b.getUntrustedGitTimeout())
 	defer cancel()
 
-	bundleFile := "tawl-snap-" + snapID + ".bundle"
+	bundleFile := "yoke-snap-" + snapID + ".bundle"
 	bundlePath := filepath.Join(ws.privateGitDir, bundleFile)
 	if isThin {
-		bundlePath = filepath.Join(ws.privateGitDir, ".tawl-thin-"+snapID+".bundle")
+		bundlePath = filepath.Join(ws.privateGitDir, ".yoke-thin-"+snapID+".bundle")
 	}
 	if err := os.WriteFile(bundlePath, rawBundle, 0o600); err != nil {
 		return nil, err
@@ -1534,7 +1534,7 @@ func (b *GitBundleStore) importUntrustedHistoryBundleWithMode(
 	advertisedRefs := make(map[string]string)
 	var fetchRefSpecs []string
 	var importedPinRefs []string
-	headImportRef := "refs/tawl/snap-head/" + snapID
+	headImportRef := "refs/yoke/snap-head/" + snapID
 	for _, line := range strings.Split(strings.TrimSpace(string(headsOut)), "\n") {
 		fields := strings.Fields(line)
 		if len(fields) < 2 {
@@ -1630,7 +1630,7 @@ func (b *GitBundleStore) importUntrustedHistoryBundleWithMode(
 }
 
 // pruneOldRemoteGitHistory enforces bounded host disk usage (Bug B) by retaining history
-// bundles (tawl-snap-*.bundle) and refs/tawl/snap-head/* for ONLY the latest
+// bundles (yoke-snap-*.bundle) and refs/yoke/snap-head/* for ONLY the latest
 // MaxHistorySnapshots (default 2) snapshots of ws, deleting older bundles/refs and
 // running git gc --prune=now on the private store when anything is pruned.
 func (b *GitBundleStore) pruneOldRemoteGitHistory(ctx context.Context, ws *workspaceRecord) {
@@ -1700,11 +1700,11 @@ func (b *GitBundleStore) pruneOldRemoteGitHistory(ctx context.Context, ws *works
 		}
 	}
 
-	// Sweep any orphaned tawl-snap-*.bundle files not in the retained set.
+	// Sweep any orphaned yoke-snap-*.bundle files not in the retained set.
 	if entries, rerr := os.ReadDir(ws.privateGitDir); rerr == nil {
 		for _, ent := range entries {
 			name := ent.Name()
-			if !strings.HasPrefix(name, "tawl-snap-") || !strings.HasSuffix(name, ".bundle") {
+			if !strings.HasPrefix(name, "yoke-snap-") || !strings.HasSuffix(name, ".bundle") {
 				continue
 			}
 			if !keepBundles[name] {
@@ -1720,15 +1720,15 @@ func (b *GitBundleStore) pruneOldRemoteGitHistory(ctx context.Context, ws *works
 
 	ws.exportMu.Lock()
 	if refsOut, rerr := runGit(gcCtx, "", []string{"GIT_DIR=" + ws.privateGitDir}, nil,
-		"for-each-ref", "--format=%(refname)", "refs/tawl/snap-head/", snapRefsPrefix); rerr == nil {
+		"for-each-ref", "--format=%(refname)", "refs/yoke/snap-head/", snapRefsPrefix); rerr == nil {
 		for _, refName := range strings.Split(strings.TrimSpace(string(refsOut)), "\n") {
 			refName = strings.TrimSpace(refName)
 			if refName == "" {
 				continue
 			}
 			var sid string
-			if strings.HasPrefix(refName, "refs/tawl/snap-head/") {
-				sid = strings.TrimPrefix(refName, "refs/tawl/snap-head/")
+			if strings.HasPrefix(refName, "refs/yoke/snap-head/") {
+				sid = strings.TrimPrefix(refName, "refs/yoke/snap-head/")
 			} else if strings.HasPrefix(refName, snapRefsPrefix) {
 				rest := strings.TrimPrefix(refName, snapRefsPrefix)
 				if slash := strings.IndexByte(rest, '/'); slash > 0 {
@@ -1744,7 +1744,7 @@ func (b *GitBundleStore) pruneOldRemoteGitHistory(ctx context.Context, ws *works
 		}
 	}
 	if prunedAny {
-		// Safe: refs/tawl/snapshots/* and the retained latest refs/tawl/snap-head/* remain pinned.
+		// Safe: refs/yoke/snapshots/* and the retained latest refs/yoke/snap-head/* remain pinned.
 		_, _ = runGit(gcCtx, "", []string{"GIT_DIR=" + ws.privateGitDir}, nil,
 			"-c", "gc.pruneExpire=now", "gc", "--prune=now", "--quiet")
 	}
@@ -1961,7 +1961,7 @@ func (b *GitBundleStore) applyWorkingTreeOverlay(
 }
 
 func snapshotRefName(snapID string) string {
-	return "refs/tawl/snapshots/" + strings.TrimSpace(snapID)
+	return "refs/yoke/snapshots/" + strings.TrimSpace(snapID)
 }
 
 func (b *GitBundleStore) pinSnapshotCommit(ctx context.Context, ws *workspaceRecord, snapID, treeOID string, now time.Time) (string, error) {
@@ -1969,7 +1969,7 @@ func (b *GitBundleStore) pinSnapshotCommit(ctx context.Context, ws *workspaceRec
 	defer ws.exportMu.Unlock()
 
 	commitOID, err := createCommitFromTree(ctx, ws.privateGitDir, treeOID, ws.privateBaseCommitOID, ExportGitReq{
-		CommitMessage: "tawl snapshot " + snapID,
+		CommitMessage: "yoke snapshot " + snapID,
 	}, now, false)
 	if err != nil {
 		return "", err
@@ -1982,7 +1982,7 @@ func (b *GitBundleStore) pinSnapshotCommit(ctx context.Context, ws *workspaceRec
 }
 
 func (b *GitBundleStore) createSnapshotBundle(ctx context.Context, ws *workspaceRecord, snapRec *snapshotRecord) ([]byte, string, error) {
-	tmpDir, err := os.MkdirTemp("", "tawl-bundle-rehydrate-*")
+	tmpDir, err := os.MkdirTemp("", "yoke-bundle-rehydrate-*")
 	if err != nil {
 		return nil, "", err
 	}
@@ -1995,7 +1995,7 @@ func (b *GitBundleStore) createSnapshotBundle(ctx context.Context, ws *workspace
 	ref := snapshotRefName(snapRec.meta.SnapshotID)
 	if _, rerr := runGit(ctx, "", []string{"GIT_DIR=" + ws.privateGitDir}, nil, "rev-parse", "--verify", ref); rerr != nil {
 		commitOID, cerr := createCommitFromTree(ctx, ws.privateGitDir, snapRec.meta.TreeOID, ws.privateBaseCommitOID, ExportGitReq{
-			CommitMessage: "tawl snapshot " + snapRec.meta.SnapshotID,
+			CommitMessage: "yoke snapshot " + snapRec.meta.SnapshotID,
 		}, b.inner.now(), false)
 		if cerr != nil {
 			return nil, "", cerr

@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/spec"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/spec"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 type controlFakeAdapter struct {
@@ -144,13 +144,13 @@ func TestStickySpecPinSurvivesDiskEditAndIndexRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	specFile := filepath.Join(specsDir, "auditor.toml")
-	v1Doc := `api_version = "fabric.tawl/v1"
+	v1Doc := `api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 [metadata]
 name = "auditor"
 description = "Auditor v1"
 [execution]
-harnesses = ["tawl-native"]
+harnesses = ["yoke-native"]
 default_model = "model-v1"
 min_isolation = "I0"
 may_spawn = false
@@ -173,7 +173,7 @@ deny = ["bash"]
 	if err != nil {
 		t.Fatal(err)
 	}
-	adp1 := newControlFakeAdapter("tawl-native", true)
+	adp1 := newControlFakeAdapter("yoke-native", true)
 	o1, err := New(Config{
 		Store: ds1, Driver: NewLocalPlacementDriver(ds1, tmp, adp1),
 		SpecIndex: idx1, RuntimeIsolation: "I1",
@@ -188,7 +188,7 @@ deny = ["bash"]
 
 	// Spawn managed agent using plain name "auditor" — resolved ONCE and pinned canonically!
 	spawned, err := o1.SpawnManagedAgent(context.Background(), SpawnRequest{
-		ID: "agt-auditor", SpecRef: "auditor", Harness: "tawl-native", WorkDir: tmp,
+		ID: "agt-auditor", SpecRef: "auditor", Harness: "yoke-native", WorkDir: tmp,
 	})
 	if err != nil {
 		t.Fatalf("SpawnManagedAgent: %v", err)
@@ -221,7 +221,7 @@ deny = ["bash"]
 		t.Fatalf("expected disk reload to see v2 by name, got %+v err=%v", curV2, err)
 	}
 
-	adp2 := newControlFakeAdapter("tawl-native", true)
+	adp2 := newControlFakeAdapter("yoke-native", true)
 	o2, err := New(Config{
 		Store: ds2, Driver: NewLocalPlacementDriver(ds2, tmp, adp2),
 		SpecIndex: idx2, RuntimeIsolation: "I1", TickInterval: 20 * time.Millisecond,
@@ -262,7 +262,7 @@ func TestSpawnManagedAgentStandbyAndIsolationFailClosed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	adp := newControlFakeAdapter("tawl-native", true)
+	adp := newControlFakeAdapter("yoke-native", true)
 	o, err := New(Config{
 		Store: ds, Driver: NewLocalPlacementDriver(ds, tmp, adp),
 		SpecIndex: idx, RuntimeIsolation: "I1",
@@ -418,7 +418,7 @@ func TestBlockedRoutingD26ApprovalFenceAndTimeout(t *testing.T) {
 	var brokerErr error
 	var brokerCalls int
 
-	adp := newControlFakeAdapter("tawl-native", true)
+	adp := newControlFakeAdapter("yoke-native", true)
 	o, err := New(Config{
 		Store: ds, Driver: NewLocalPlacementDriver(ds, tmp, adp),
 		Now: nowFn, BlockedTimeout: 30 * time.Second,
@@ -464,7 +464,7 @@ func TestBlockedRoutingD26ApprovalFenceAndTimeout(t *testing.T) {
 
 	// Mark child-a awake locally for live RespondPermission test.
 	o.mu.Lock()
-	o.awake["child-a"] = awakeHandle{harness: "tawl-native", nativeSessionID: "ns_a"}
+	o.awake["child-a"] = awakeHandle{harness: "yoke-native", nativeSessionID: "ns_a"}
 	o.mu.Unlock()
 
 	// 1. kind="approval": ALWAYS routes to human via transactional outbox (never parent inbox), mints nonce bound to fence!
@@ -613,7 +613,7 @@ func TestLiveRetireAgentTeardownAndChildPolicies(t *testing.T) {
 	}
 	defer ds.Close()
 
-	adp := newControlFakeAdapter("tawl-native", true)
+	adp := newControlFakeAdapter("yoke-native", true)
 	o, err := New(Config{
 		Store: ds, Driver: NewLocalPlacementDriver(ds, tmp, adp),
 		Leader: LeaderConfig{InstanceID: "retire-live", LeaseTTL: time.Hour},
@@ -635,8 +635,8 @@ func TestLiveRetireAgentTeardownAndChildPolicies(t *testing.T) {
 
 	// Mark both par and ch awake with active tasks.
 	o.mu.Lock()
-	o.awake["par"] = awakeHandle{harness: "tawl-native", activeTaskID: "tsk-par"}
-	o.awake["ch"] = awakeHandle{harness: "tawl-native", activeTaskID: "tsk-ch"}
+	o.awake["par"] = awakeHandle{harness: "yoke-native", activeTaskID: "tsk-par"}
+	o.awake["ch"] = awakeHandle{harness: "yoke-native", activeTaskID: "tsk-ch"}
 	o.mu.Unlock()
 
 	// 1. reject_if_active MUST fail closed WITHOUT canceling/sleeping live handles!

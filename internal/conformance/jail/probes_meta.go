@@ -8,8 +8,8 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/sandbox"
-	internalSpec "github.com/tchoi2/tawl/internal/spec"
+	"github.com/tchoi2/yoke/internal/sandbox"
+	internalSpec "github.com/tchoi2/yoke/internal/spec"
 )
 
 // runP12FailClosed probes P12: disabling any required host/jail primitive

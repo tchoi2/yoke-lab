@@ -8,8 +8,8 @@ import (
 )
 
 var forbiddenExactEnvKeys = map[string]bool{
-	"TAWL_AUTH_TOKEN":                true,
-	"TAWL_TOKEN":                     true,
+	"YOKE_AUTH_TOKEN":                true,
+	"YOKE_TOKEN":                     true,
 	"ANTHROPIC_API_KEY":              true,
 	"OPENAI_API_KEY":                 true,
 	"GEMINI_API_KEY":                 true,
@@ -42,7 +42,7 @@ var forbiddenExactEnvKeys = map[string]bool{
 }
 
 var forbiddenEnvPrefixes = []string{
-	"TAWL_AUTH_",
+	"YOKE_AUTH_",
 	"AWS_",
 	"VAULT_",
 	"KUBERNETES_",
@@ -194,7 +194,7 @@ func IsForbiddenSandboxEnvValue(val string) bool {
 
 // RemotePlaceholderAPIKey is the exact non-secret placeholder API key permitted
 // for remote Mode B harnesses whose real credentials are injected by the egress gateway.
-const RemotePlaceholderAPIKey = "tawl-placeholder"
+const RemotePlaceholderAPIKey = "yoke-placeholder"
 
 func isAllowedRemoteModeBEnv(key, val string) bool {
 	if strings.ContainsAny(key, "=\x00\r\n") || strings.ContainsRune(val, 0) {
@@ -261,18 +261,18 @@ func ValidateSandboxEnv(env map[string]string) error {
 }
 
 var controlPlaneAuthorityEnvKeys = map[string]bool{
-	"TAWL_AUTH_TOKEN":        true,
-	"TAWL_TOKEN":             true,
-	"TAWL_SOCKET":            true,
-	"TAWL_INGEST_SOCKET":     true,
-	"TAWL_CONFIG":            true,
-	"TAWL_HOME":              true,
-	"TAWL_DATA_DIR":          true,
-	"TAWL_SERVER":            true,
-	"TAWL_WSD_TOKEN":         true,
-	"TAWL_WSD_INGEST_SOCKET": true,
-	"TAWL_API_KEY":           true,
-	"TAWL_SECRET":            true,
+	"YOKE_AUTH_TOKEN":        true,
+	"YOKE_TOKEN":             true,
+	"YOKE_SOCKET":            true,
+	"YOKE_INGEST_SOCKET":     true,
+	"YOKE_CONFIG":            true,
+	"YOKE_HOME":              true,
+	"YOKE_DATA_DIR":          true,
+	"YOKE_SERVER":            true,
+	"YOKE_WSD_TOKEN":         true,
+	"YOKE_WSD_INGEST_SOCKET": true,
+	"YOKE_API_KEY":           true,
+	"YOKE_SECRET":            true,
 }
 
 // IsControlPlaneAuthorityEnvKey reports whether key identifies control-plane
@@ -288,7 +288,7 @@ func IsControlPlaneAuthorityEnvKey(key string) bool {
 	if controlPlaneAuthorityEnvKeys[u] {
 		return true
 	}
-	return strings.HasPrefix(u, "TAWL_AUTH_")
+	return strings.HasPrefix(u, "YOKE_AUTH_")
 }
 
 func isDriverAllowlistedParentEnvKey(upperKey string) bool {
@@ -306,9 +306,9 @@ func isDriverAllowlistedParentEnvKey(upperKey string) bool {
 //     credentials are never implicitly inherited.
 //  2. Merges explicitDriverEnv on top (allowing explicit backend/provider
 //     credentials for the driver subprocess and overriding allowlisted keys).
-//  3. Strips control-plane authority keys (TAWL_AUTH_TOKEN, TAWL_TOKEN,
-//     TAWL_SOCKET, TAWL_INGEST_SOCKET, TAWL_CONFIG, TAWL_HOME, TAWL_DATA_DIR,
-//     TAWL_SERVER, TAWL_WSD_TOKEN, TAWL_WSD_INGEST_SOCKET, TAWL_AUTH_*, etc.)
+//  3. Strips control-plane authority keys (YOKE_AUTH_TOKEN, YOKE_TOKEN,
+//     YOKE_SOCKET, YOKE_INGEST_SOCKET, YOKE_CONFIG, YOKE_HOME, YOKE_DATA_DIR,
+//     YOKE_SERVER, YOKE_WSD_TOKEN, YOKE_WSD_INGEST_SOCKET, YOKE_AUTH_*, etc.)
 //     case-insensitively even when present in explicitDriverEnv.
 //
 // The returned slice is guaranteed to be non-nil so assigning it to exec.Cmd.Env

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # M2 Phase 1 Slice 1 end-to-end demo: External-Agent Registration.
-# Fully isolated (temp HOME/TAWL_HOME/socket/config, loopback random ports, deterministic fake model).
-# Never touches ~/.config/tawl, ~/.claude/sessions, or any running daemon.
+# Fully isolated (temp HOME/YOKE_HOME/socket/config, loopback random ports, deterministic fake model).
+# Never touches ~/.config/yoke, ~/.claude/sessions, or any running daemon.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -30,7 +30,7 @@ trap cleanup EXIT
 
 (
   cd "$REPO"
-  go build -o "$W/tawl" ./cmd/tawl
+  go build -o "$W/yoke" ./cmd/yoke
   go build -o "$W/fake-model" ./scripts/fake-model
 )
 
@@ -42,8 +42,8 @@ for _ in $(seq 1 50); do
 done
 MODEL_URL="$(cat "$W/model.url")"
 
-mkdir -p "$W/home/.config/tawl" "$W/home/.claude/sessions" "$W/work" "$W/wt-codex"
-cat >"$W/home/.config/tawl/config.toml" <<EOF
+mkdir -p "$W/home/.config/yoke" "$W/home/.claude/sessions" "$W/work" "$W/wt-codex"
+cat >"$W/home/.config/yoke/config.toml" <<EOF
 idle_close_after = "5s"
 external_heartbeat_ttl = "3s"
 model = "local/demo"
@@ -52,19 +52,19 @@ local_api_key = "demo-key"
 EOF
 
 export HOME="$W/home"
-export TAWL_HOME="$W/data"
-export TAWL_SOCKET="$W/api.sock"
-export TAWL_CONFIG="$W/home/.config/tawl/config.toml"
-unset TAWL_SERVER CLAUDECODE || true
+export YOKE_HOME="$W/data"
+export YOKE_SOCKET="$W/api.sock"
+export YOKE_CONFIG="$W/home/.config/yoke/config.toml"
+unset YOKE_SERVER CLAUDECODE || true
 
-T="$W/tawl"
-api() { curl -s --unix-socket "$TAWL_SOCKET" "http://localhost$1" "${@:2}"; }
-api_code() { curl -s -o "$W/resp.json" -w "%{http_code}" --unix-socket "$TAWL_SOCKET" "http://localhost$1" "${@:2}"; }
+T="$W/yoke"
+api() { curl -s --unix-socket "$YOKE_SOCKET" "http://localhost$1" "${@:2}"; }
+api_code() { curl -s -o "$W/resp.json" -w "%{http_code}" --unix-socket "$YOKE_SOCKET" "http://localhost$1" "${@:2}"; }
 
 "$T" serve --listen 127.0.0.1:0 >"$W/log" 2>&1 &
 echo $! >"$W/pid"
 for _ in $(seq 1 50); do
-  [ -S "$TAWL_SOCKET" ] && break
+  [ -S "$YOKE_SOCKET" ] && break
   sleep 0.1
 done
 
@@ -141,14 +141,14 @@ fi
 echo "Verified: cc-native-demo-1 deduplicated (kept registered CC Registered Worker, omitted duplicate CC Discovered Dup; kept unregistered CC Unregistered)."
 
 echo ""
-echo "=== 6. Heartbeat update via tawl agents update ==="
+echo "=== 6. Heartbeat update via yoke agents update ==="
 set -x
 "$T" agents update codex-mid --state idle --charter "Waiting on review"
 set +x
 
 echo ""
 echo "=== 7. Guardrails: managed:true -> 400, PATCH managed lead -> 400 ==="
-CODE_MANAGED="$(api_code /v1/agents -X POST -H 'Content-Type: application/json' -d '{"managed":true,"harness":"tawl"}')"
+CODE_MANAGED="$(api_code /v1/agents -X POST -H 'Content-Type: application/json' -d '{"managed":true,"harness":"yoke"}')"
 echo "POST /v1/agents managed:true -> HTTP $CODE_MANAGED ($(cat "$W/resp.json"))"
 [ "$CODE_MANAGED" = "400" ]
 

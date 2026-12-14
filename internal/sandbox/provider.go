@@ -60,7 +60,7 @@ type ResourceLimits struct {
 const (
 	// InJailIngestSocket is the bind-mount destination inside the OS jail for the
 	// dedicated Zone 1 C9 ingest-only UDS (strictly separate from control-plane api.sock).
-	InJailIngestSocket = "/run/tawl/ingest.sock"
+	InJailIngestSocket = "/run/yoke/ingest.sock"
 )
 
 // NetworkSpec defines network namespace and broker routing constraints (P5, P6).

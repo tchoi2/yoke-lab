@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tchoi2/tawl/internal/conformance"
+	"github.com/tchoi2/yoke/internal/conformance"
 )
 
 // Regression test (H-3, LIVE KERNEL): Mounting the host root filesystem at /host

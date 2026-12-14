@@ -7,15 +7,15 @@ import (
 	"os"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/sandbox"
+	"github.com/tchoi2/yoke/internal/sandbox"
 )
 
 func newScopeUnitName() string {
 	var b [6]byte
 	if _, err := rand.Read(b[:]); err != nil {
-		return fmt.Sprintf("tawl-jail-%d-%d", os.Getpid(), time.Now().UnixNano())
+		return fmt.Sprintf("yoke-jail-%d-%d", os.Getpid(), time.Now().UnixNano())
 	}
-	return "tawl-jail-" + hex.EncodeToString(b[:])
+	return "yoke-jail-" + hex.EncodeToString(b[:])
 }
 
 // buildSystemdScopePrefix returns the `systemd-run --user --scope` prefix

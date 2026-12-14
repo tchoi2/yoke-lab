@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 // LeaseFence binds a workspace mutation (Snapshot, ExportGit, Rewind) to an active

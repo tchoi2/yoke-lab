@@ -23,7 +23,7 @@ func seedLeaderAndAgent(t *testing.T, ds *DaemonStore, agentID string, now time.
 		ID:      agentID,
 		Name:    agentID,
 		Kind:    "worker",
-		Harness: "tawl-native",
+		Harness: "yoke-native",
 		State:   AgentStateSleeping,
 	}, "", "", now); err != nil {
 		t.Fatalf("UpsertManagedAgent: %v", err)
@@ -311,7 +311,7 @@ func TestStaleLeaderFenceRejectedAtomicallyAndRollbackPreserved(t *testing.T) {
 		ID:      "agt-fenced",
 		Name:    "fenced",
 		Kind:    "worker",
-		Harness: "tawl-native",
+		Harness: "yoke-native",
 		State:   AgentStateActive,
 	}, "", "", t0); err != nil {
 		t.Fatal(err)
@@ -475,7 +475,7 @@ func TestSpawnManagedAgentGuardrailsAndStaleFence(t *testing.T) {
 
 	rootDet, err := ds.SpawnManagedAgent(fence, SpawnManagedAgentReq{
 		Agent: Agent{
-			ID: "root-coord", Name: "Root", Kind: "coordinator", Harness: "tawl-native",
+			ID: "root-coord", Name: "Root", Kind: "coordinator", Harness: "yoke-native",
 			SpecRef: "spec:coordinator@123456789012", SpecPin: "spec:coordinator@" + strings.Repeat("a", 64),
 			BudgetUSD: 25.0,
 		},
@@ -1014,7 +1014,7 @@ func TestAgentSessionsTokensAndFencedIdempotentRollover(t *testing.T) {
 		t.Fatalf("UpdateSessionNativeRef: %v", err)
 	}
 
-	// Accumulate TAWL-recorded tokens atomically via CommitTurnOutcome.
+	// Accumulate YOKE-recorded tokens atomically via CommitTurnOutcome.
 	if err := ds.CommitTurnOutcome(fence, CommitTurnOutcomeReq{
 		AgentID: "agt-roll-1", State: AgentStateIdleWarm, DeltaCostUSD: 0.10, DeltaTokens: 120_000,
 	}, t0.Add(2*time.Second)); err != nil {

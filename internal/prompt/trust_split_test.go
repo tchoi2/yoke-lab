@@ -9,9 +9,9 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/tchoi2/tawl/internal/executor"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/internal/executor"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
 )
 
 type promptStubExecutor struct {
@@ -72,7 +72,7 @@ func TestRemoteTrustSplitIgnoresSandboxMemoryAndLoadsZone1Memory(t *testing.T) {
 	fakeWorkDir := filepath.Join(hostRoot, "workspace")
 	_ = os.MkdirAll(fakeWorkDir, 0o700)
 	_ = os.WriteFile(filepath.Join(fakeWorkDir, "MEMORY.md"), []byte(poisonedMemory), 0o600)
-	_ = os.WriteFile(filepath.Join(fakeWorkDir, ".tawl_unused"), []byte("x"), 0o600)
+	_ = os.WriteFile(filepath.Join(fakeWorkDir, ".yoke_unused"), []byte("x"), 0o600)
 
 	// Host Zone 1 MemoryDir with legitimate trusted memory.
 	zone1MemDir := t.TempDir()

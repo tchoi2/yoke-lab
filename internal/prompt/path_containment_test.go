@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 func TestAssembleAndMemoryTailDeltaRefuseUnsafePaths(t *testing.T) {
@@ -71,10 +71,10 @@ func TestPromptUniformSymlinkContainment(t *testing.T) {
 	}
 
 	wsDir := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(wsDir, ".tawl", "skills", "badskill"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(wsDir, ".yoke", "skills", "badskill"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(victimPath, filepath.Join(wsDir, ".tawl", "SYSTEM.md")); err != nil {
+	if err := os.Symlink(victimPath, filepath.Join(wsDir, ".yoke", "SYSTEM.md")); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(victimPath, filepath.Join(wsDir, "AGENTS.md")); err != nil {
@@ -83,7 +83,7 @@ func TestPromptUniformSymlinkContainment(t *testing.T) {
 	if err := os.Symlink(victimPath, filepath.Join(wsDir, "CLAUDE.md")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(victimPath, filepath.Join(wsDir, ".tawl", "skills", "badskill", "SKILL.md")); err != nil {
+	if err := os.Symlink(victimPath, filepath.Join(wsDir, ".yoke", "skills", "badskill", "SKILL.md")); err != nil {
 		t.Fatal(err)
 	}
 

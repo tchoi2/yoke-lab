@@ -9,12 +9,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/orchestrator"
-	"github.com/tchoi2/tawl/internal/sandbox"
-	"github.com/tchoi2/tawl/internal/sandbox/bwrap"
-	"github.com/tchoi2/tawl/internal/spec"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/orchestrator"
+	"github.com/tchoi2/yoke/internal/sandbox"
+	"github.com/tchoi2/yoke/internal/sandbox/bwrap"
+	"github.com/tchoi2/yoke/internal/spec"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 func TestMain(m *testing.M) {
@@ -97,7 +97,7 @@ func TestLocalPlacementDriverIsolationI2UnlockAndFailClosed(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		drv := orchestrator.NewLocalPlacementDriver(ds, tmp, &noopAdapter{harnessID: "tawl-native"})
+		drv := orchestrator.NewLocalPlacementDriver(ds, tmp, &noopAdapter{harnessID: "yoke-native"})
 		drv.SetSandbox(&stubSandboxProvider{
 			name:      "bwrap",
 			level:     "I2",
@@ -130,7 +130,7 @@ func TestLocalPlacementDriverIsolationI2UnlockAndFailClosed(t *testing.T) {
 		spawned, err := o.SpawnManagedAgent(ctx, orchestrator.SpawnRequest{
 			ID:      "agt-worker-i2",
 			SpecRef: "worker",
-			Harness: "tawl-native",
+			Harness: "yoke-native",
 			WorkDir: tmp,
 		})
 		if err != nil {
@@ -155,7 +155,7 @@ func TestLocalPlacementDriverIsolationI2UnlockAndFailClosed(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		drv := orchestrator.NewLocalPlacementDriver(ds, tmp, &noopAdapter{harnessID: "tawl-native"})
+		drv := orchestrator.NewLocalPlacementDriver(ds, tmp, &noopAdapter{harnessID: "yoke-native"})
 		drv.SetSandbox(&stubSandboxProvider{
 			name:      "bwrap",
 			level:     "I2",
@@ -188,7 +188,7 @@ func TestLocalPlacementDriverIsolationI2UnlockAndFailClosed(t *testing.T) {
 		_, err = o.SpawnManagedAgent(ctx, orchestrator.SpawnRequest{
 			ID:      "agt-worker-blocked",
 			SpecRef: "worker",
-			Harness: "tawl-native",
+			Harness: "yoke-native",
 			WorkDir: tmp,
 		})
 		if !errors.Is(err, spec.ErrInsufficientIsolation) {
@@ -200,9 +200,9 @@ func TestLocalPlacementDriverIsolationI2UnlockAndFailClosed(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Resolve(worker): %v", err)
 		}
-		desc, ok := spec.DefaultDescriptorCatalog().Get("tawl-native")
+		desc, ok := spec.DefaultDescriptorCatalog().Get("yoke-native")
 		if !ok {
-			t.Fatalf("missing tawl-native descriptor")
+			t.Fatalf("missing yoke-native descriptor")
 		}
 		_, err = spec.Compile(workerSpec, desc, spec.BoundedOverrides{}, spec.CompileOptions{
 			RuntimeIsolation: o.RuntimeIsolation(),
@@ -224,7 +224,7 @@ func TestOrchestratorRealKernelBwrapPlacementI2(t *testing.T) {
 	prereqs := prov.Prerequisites(ctx)
 	if !prereqs.Supported {
 		msg := "host lacks Linux I2 prerequisites: " + prereqs.Detail
-		if os.Getenv("TAWL_REQUIRE_JAIL_TESTS") == "1" {
+		if os.Getenv("YOKE_REQUIRE_JAIL_TESTS") == "1" {
 			t.Fatal(msg)
 		}
 		t.Skip(msg)
@@ -243,7 +243,7 @@ func TestOrchestratorRealKernelBwrapPlacementI2(t *testing.T) {
 	}
 
 	// Real host bwrap provider -> auto-detected I2 placement unlocks spec:worker.
-	drv := orchestrator.NewLocalPlacementDriver(ds, tmp, &noopAdapter{harnessID: "tawl-native"})
+	drv := orchestrator.NewLocalPlacementDriver(ds, tmp, &noopAdapter{harnessID: "yoke-native"})
 	drv.SetSandbox(prov)
 
 	o, err := orchestrator.New(orchestrator.Config{
@@ -266,7 +266,7 @@ func TestOrchestratorRealKernelBwrapPlacementI2(t *testing.T) {
 	if _, err := o.SpawnManagedAgent(ctx, orchestrator.SpawnRequest{
 		ID:      "agt-real-worker",
 		SpecRef: "worker",
-		Harness: "tawl-native",
+		Harness: "yoke-native",
 		WorkDir: tmp,
 	}); err != nil {
 		t.Fatalf("real-kernel SpawnManagedAgent(spec:worker) failed: %v", err)
@@ -281,7 +281,7 @@ func TestOrchestratorRealKernelBwrapPlacementI2(t *testing.T) {
 			Detail:    "simulated missing pids controller",
 		}
 	}))
-	drvDegraded := orchestrator.NewLocalPlacementDriver(ds, tmp, &noopAdapter{harnessID: "tawl-native"})
+	drvDegraded := orchestrator.NewLocalPlacementDriver(ds, tmp, &noopAdapter{harnessID: "yoke-native"})
 	drvDegraded.SetSandbox(degradedProv)
 
 	oDegraded, err := orchestrator.New(orchestrator.Config{
@@ -304,7 +304,7 @@ func TestOrchestratorRealKernelBwrapPlacementI2(t *testing.T) {
 	if _, err := oDegraded.SpawnManagedAgent(ctx, orchestrator.SpawnRequest{
 		ID:      "agt-degraded-worker",
 		SpecRef: "worker",
-		Harness: "tawl-native",
+		Harness: "yoke-native",
 		WorkDir: tmp,
 	}); !errors.Is(err, spec.ErrInsufficientIsolation) {
 		t.Fatalf("degraded bwrap SpawnManagedAgent(spec:worker): want ErrInsufficientIsolation, got %v", err)

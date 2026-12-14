@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/tchoi2/tawl/internal/adapter"
+	"github.com/tchoi2/yoke/internal/adapter"
 )
 
 // MaxLineBytes is the 16 MB ceiling for a single NDJSON wire frame so large tool

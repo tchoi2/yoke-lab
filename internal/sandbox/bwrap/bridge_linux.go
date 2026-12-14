@@ -17,7 +17,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/sandbox/broker"
+	"github.com/tchoi2/yoke/internal/sandbox/broker"
 )
 
 const bridgeReadyTimeout = 5 * time.Second

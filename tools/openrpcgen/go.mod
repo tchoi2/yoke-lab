@@ -1,10 +1,10 @@
-module github.com/tchoi2/tawl/tools/openrpcgen
+module github.com/tchoi2/yoke/tools/openrpcgen
 
 go 1.27.4
 
 require (
 	github.com/invopop/jsonschema v0.14.0
-	github.com/tchoi2/tawl v0.0.0-00010101000000-000000000000
+	github.com/tchoi2/yoke v0.0.0-00010101000000-000000000000
 )
 
 require (
@@ -14,4 +14,4 @@ require (
 	go.yaml.in/yaml/v4 v4.0.0-rc.2 // indirect
 )
 
-replace github.com/tchoi2/tawl => ../..
+replace github.com/tchoi2/yoke => ../..

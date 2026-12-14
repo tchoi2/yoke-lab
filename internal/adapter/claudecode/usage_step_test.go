@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/provider"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/provider"
 )
 
 // TestAssistantMultiFrameUsageStepTakesMaxPerMessageID verifies S4(b): real Claude Code

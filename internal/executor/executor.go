@@ -7,8 +7,8 @@ import (
 	"context"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/boundedout"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/internal/boundedout"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
 )
 
 const (

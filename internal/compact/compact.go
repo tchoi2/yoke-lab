@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 const defaultCompactGuide = `Summarize the conversation history so far into a crisp, high-signal technical handoff:
@@ -132,7 +132,7 @@ func sanitizeMemoryFileDisplay(cwd, memoryFile string) string {
 }
 
 func LoadCompactGuide(cwd string, customPath ...string) string {
-	rel := ".tawl/COMPACT.md"
+	rel := ".yoke/COMPACT.md"
 	if len(customPath) > 0 && strings.TrimSpace(customPath[0]) != "" {
 		rel = strings.TrimSpace(customPath[0])
 	}

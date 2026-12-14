@@ -12,11 +12,11 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
-	"github.com/tchoi2/tawl/internal/sandbox"
+	"github.com/tchoi2/yoke/internal/sandbox"
 )
 
 const (
-	DefaultAPIVersion = "fabric.tawl/v1"
+	DefaultAPIVersion = "fabric.yoke/v1"
 	DefaultKind       = "AgentSpec"
 
 	MaxDepthCeiling   = 4

@@ -6,13 +6,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 func TestManagerExternalAgentLifecycleSweepAndRetireEvents(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("TAWL_HOME", tmp)
+	t.Setenv("YOKE_HOME", tmp)
 
 	cfg := config.Default()
 	cfg.DataDir = filepath.Join(tmp, "data")
@@ -174,7 +174,7 @@ func TestManagerExternalAgentLifecycleSweepAndRetireEvents(t *testing.T) {
 
 func TestRetireCascadeRejectsUnsettledManagedDescendantAtomically(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("TAWL_HOME", tmp)
+	t.Setenv("YOKE_HOME", tmp)
 
 	cfg := config.Default()
 	cfg.DataDir = filepath.Join(tmp, "data")
@@ -237,7 +237,7 @@ func TestRetireCascadeRejectsUnsettledManagedDescendantAtomically(t *testing.T) 
 
 func TestRetireAgentArchivesLazilyUnloadedManagedSessionDB(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("TAWL_HOME", tmp)
+	t.Setenv("YOKE_HOME", tmp)
 
 	cfg := config.Default()
 	cfg.DataDir = filepath.Join(tmp, "data")

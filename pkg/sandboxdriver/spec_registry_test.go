@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
 )
 
 func parseProtocolConstants(t *testing.T, path string) (methods map[string]string, notifs map[string]string, errCodes map[string]int) {

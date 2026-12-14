@@ -17,7 +17,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/sandbox"
+	"github.com/tchoi2/yoke/internal/sandbox"
 )
 
 const maxDiagStderrBytes = 16 * 1024
@@ -90,7 +90,7 @@ func (p *Provider) resolveExecPath() (string, error) {
 	}
 	self, err := os.Executable()
 	if err != nil {
-		return "", fmt.Errorf("resolve tawl executable path: %w", err)
+		return "", fmt.Errorf("resolve yoke executable path: %w", err)
 	}
 	return cleanAbsPath(self), nil
 }
@@ -190,7 +190,7 @@ func (p *Provider) launchPlatform(
 	}
 	defer sp.closeChild()
 
-	cfgFD, err := createMemFD("tawl-jail-cfg", plan.ExecConfigBytes)
+	cfgFD, err := createMemFD("yoke-jail-cfg", plan.ExecConfigBytes)
 	if err != nil {
 		sp.closeHost()
 		return nil, err
@@ -201,7 +201,7 @@ func (p *Provider) launchPlatform(
 
 	var bpfFD *os.File
 	if plan.SeccompEnabled {
-		bpfFD, err = createMemFD("tawl-seccomp-bpf", plan.SeccompBPF)
+		bpfFD, err = createMemFD("yoke-seccomp-bpf", plan.SeccompBPF)
 		if err != nil {
 			sp.closeHost()
 			return nil, err
@@ -216,7 +216,7 @@ func (p *Provider) launchPlatform(
 			sp.closeHost()
 			return nil, fmt.Errorf("internal synthetic /etc/hosts FD mismatch: slot=%d plan.HostsFD=%d", wantFD, plan.HostsFD)
 		}
-		hostsFD, err = createMemFD("tawl-etc-hosts", plan.SyntheticHostsBytes)
+		hostsFD, err = createMemFD("yoke-etc-hosts", plan.SyntheticHostsBytes)
 		if err != nil {
 			sp.closeHost()
 			return nil, err
@@ -240,7 +240,7 @@ func (p *Provider) launchPlatform(
 		bwrapArgsBuf.WriteByte(0)
 	}
 	argsFDNum := 3 + len(extraFiles)
-	argsFD, err := createMemFD("tawl-bwrap-args", bwrapArgsBuf.Bytes())
+	argsFD, err := createMemFD("yoke-bwrap-args", bwrapArgsBuf.Bytes())
 	if err != nil {
 		sp.closeHost()
 		return nil, err
@@ -387,7 +387,7 @@ func (p *Provider) launchNoMntNSFault(
 	}
 	defer sp.closeChild()
 
-	cfgFD, err := createMemFD("tawl-jail-cfg-nomnt", cfgBytes)
+	cfgFD, err := createMemFD("yoke-jail-cfg-nomnt", cfgBytes)
 	if err != nil {
 		sp.closeHost()
 		return nil, err

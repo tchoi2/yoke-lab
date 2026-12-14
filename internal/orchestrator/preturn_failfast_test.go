@@ -12,13 +12,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter/native"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/orchestrator"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/sandbox/remote"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/workspace"
+	"github.com/tchoi2/yoke/internal/adapter/native"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/orchestrator"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/sandbox/remote"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/workspace"
 )
 
 // wrapDriverWithCreateCounter builds a tiny shell wrapper around driverBin that
@@ -193,7 +193,7 @@ func TestPreTurn_LocalFailureCreatesZeroSandboxesAndFailsFast(t *testing.T) {
 	// Create a parent agent so we verify parent_report notification on fail-fast.
 	const parentID = "agt_parent_failfast"
 	if err := ds.UpsertManagedAgent(store.Agent{
-		ID: parentID, Name: parentID, Kind: "owner", Harness: "tawl-native", State: store.AgentStateSleeping,
+		ID: parentID, Name: parentID, Kind: "owner", Harness: "yoke-native", State: store.AgentStateSleeping,
 	}, "", hostRepo, nowFn()); err != nil {
 		t.Fatalf("UpsertManagedAgent(parent): %v", err)
 	}
@@ -386,7 +386,7 @@ func TestPreTurn_RemoteUploadFailurePreservesLastErrorStopsLoopAndRecovers(t *te
 
 	const parentExhaustID = "agt_parent_exhaust"
 	if err := ds.UpsertManagedAgent(store.Agent{
-		ID: parentExhaustID, Name: parentExhaustID, Kind: "owner", Harness: "tawl-native", State: store.AgentStateSleeping,
+		ID: parentExhaustID, Name: parentExhaustID, Kind: "owner", Harness: "yoke-native", State: store.AgentStateSleeping,
 	}, "", hostRepo, nowFn()); err != nil {
 		t.Fatalf("UpsertManagedAgent(parent): %v", err)
 	}

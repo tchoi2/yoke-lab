@@ -62,9 +62,9 @@ func TestRedTeam_GuardAST_Bypass_ElidedCompositeLitInSliceArrayMap(t *testing.T)
 	}{
 		{
 			name:    "external_pkg_slice_elided_GitWorktreeStoreConfig",
-			relPath: "cmd/tawl/evil_slice.go",
+			relPath: "cmd/yoke/evil_slice.go",
 			src: `package main
-import ws "github.com/tchoi2/tawl/internal/workspace"
+import ws "github.com/tchoi2/yoke/internal/workspace"
 func makeUnfenced() *ws.GitWorktreeStore {
 	return ws.NewGitWorktreeStore([]ws.GitWorktreeStoreConfig{
 		{"", "", nil, true, nil, nil, nil},
@@ -74,9 +74,9 @@ func makeUnfenced() *ws.GitWorktreeStore {
 		},
 		{
 			name:    "external_pkg_array_elided_GitBundleStoreConfig",
-			relPath: "cmd/tawl/evil_bundle.go",
+			relPath: "cmd/yoke/evil_bundle.go",
 			src: `package main
-import ws "github.com/tchoi2/tawl/internal/workspace"
+import ws "github.com/tchoi2/yoke/internal/workspace"
 func makeUnfencedBundle() *ws.GitBundleStore {
 	return ws.NewGitBundleStore([1]ws.GitBundleStoreConfig{
 		{nil, nil, "", "", "", nil, true, nil, nil, 0, 0, nil},
@@ -88,7 +88,7 @@ func makeUnfencedBundle() *ws.GitBundleStore {
 			name:    "external_pkg_map_elided_MaterializeReq",
 			relPath: "internal/orchestrator/evil_mat.go",
 			src: `package orchestrator
-import ws "github.com/tchoi2/tawl/internal/workspace"
+import ws "github.com/tchoi2/yoke/internal/workspace"
 func emptyPolicyReq() ws.MaterializeReq {
 	return map[int]ws.MaterializeReq{
 		0: {"", "", "", "", "", false, nil, nil, ws.PathPolicy{}, "", true, ws.LeaseFence{}},
@@ -147,9 +147,9 @@ func TestRedTeam_GuardAST_Bypass_TypeAliasPositionalLiteral(t *testing.T) {
 	}{
 		{
 			name:    "external_pkg_alias_GitWorktreeStoreConfig",
-			relPath: "cmd/tawl/evil_alias.go",
+			relPath: "cmd/yoke/evil_alias.go",
 			src: `package main
-import ws "github.com/tchoi2/tawl/internal/workspace"
+import ws "github.com/tchoi2/yoke/internal/workspace"
 type prodCfg = ws.GitWorktreeStoreConfig
 func makeUnfenced() *ws.GitWorktreeStore {
 	return ws.NewGitWorktreeStore(prodCfg{"", "", nil, true, nil, nil, nil})
@@ -160,7 +160,7 @@ func makeUnfenced() *ws.GitWorktreeStore {
 			name:    "external_pkg_alias_MaterializeReq",
 			relPath: "internal/orchestrator/evil_alias_req.go",
 			src: `package orchestrator
-import ws "github.com/tchoi2/tawl/internal/workspace"
+import ws "github.com/tchoi2/yoke/internal/workspace"
 type matReq = ws.MaterializeReq
 func sneakyReq() ws.MaterializeReq {
 	return matReq{"", "", "", "", "", false, nil, nil, ws.PathPolicy{}, "", true, ws.LeaseFence{}}
@@ -217,7 +217,7 @@ func TestRedTeam_GuardAST_Bypass_JSONUnmarshalAllowUnfenced(t *testing.T) {
 	src := `package main
 import (
 	"encoding/json"
-	ws "github.com/tchoi2/tawl/internal/workspace"
+	ws "github.com/tchoi2/yoke/internal/workspace"
 )
 func makeUnfencedViaJSON() *ws.GitWorktreeStore {
 	var cfg ws.GitWorktreeStoreConfig
@@ -225,7 +225,7 @@ func makeUnfencedViaJSON() *ws.GitWorktreeStore {
 	return ws.NewGitWorktreeStore(cfg)
 }
 `
-	if viols := runGuardAuditOnSnippet(t, "cmd/tawl/evil_json.go", src); len(viols) == 0 {
+	if viols := runGuardAuditOnSnippet(t, "cmd/yoke/evil_json.go", src); len(viols) == 0 {
 		t.Fatalf("BYPASS CONFIRMED: auditProductionAST returned 0 violations on JSON string referencing AllowUnfencedForTesting!")
 	}
 }
@@ -452,11 +452,11 @@ func sneakyConv(cfg GitWorktreeStoreConfig) *GitWorktreeStore {
 		},
 		{
 			name:    "external_pkg_reflect_field_index",
-			relPath: "cmd/tawl/evil_reflect.go",
+			relPath: "cmd/yoke/evil_reflect.go",
 			src: `package main
 import (
 	"reflect"
-	ws "github.com/tchoi2/tawl/internal/workspace"
+	ws "github.com/tchoi2/yoke/internal/workspace"
 )
 func makeUnfencedReflect() *ws.GitWorktreeStore {
 	var cfg ws.GitWorktreeStoreConfig
@@ -553,17 +553,17 @@ func init() { g.allowUnfenced = true }
 		},
 		{
 			name:    "imported_alias_keyed_bypass_flag",
-			relPath: "cmd/tawl/a.go",
+			relPath: "cmd/yoke/a.go",
 			src: `package main
-import ws "github.com/tchoi2/tawl/internal/workspace"
+import ws "github.com/tchoi2/yoke/internal/workspace"
 func f() { _ = ws.GitWorktreeStoreConfig{AllowUnfencedForTesting: true} }
 `,
 		},
 		{
 			name:    "imported_alias_ptr_unkeyed_literal",
-			relPath: "cmd/tawl/a.go",
+			relPath: "cmd/yoke/a.go",
 			src: `package main
-import ws "github.com/tchoi2/tawl/internal/workspace"
+import ws "github.com/tchoi2/yoke/internal/workspace"
 func f() { _ = &ws.GitWorktreeStoreConfig{"", "", nil, true, nil, nil, nil} }
 `,
 		},

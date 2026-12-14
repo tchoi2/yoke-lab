@@ -9,12 +9,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/executor"
-	"github.com/tchoi2/tawl/internal/sandbox/remote"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver/fakedriver"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/executor"
+	"github.com/tchoi2/yoke/internal/sandbox/remote"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver/fakedriver"
 )
 
 type recordingEventSink struct {
@@ -131,7 +131,7 @@ func TestOrphanScan_ReapsOldOwnRunAndProtectsReferencedYoungForeignAndPending(t 
 		sp, err := orch.SpawnManagedAgent(ctx, SpawnRequest{
 			Name:       name,
 			SpecRef:    "worker",
-			Harness:    "tawl-native",
+			Harness:    "yoke-native",
 			WorkDir:    repo,
 			Remote:     true,
 			DriverName: "fake-remote",
@@ -153,9 +153,9 @@ func TestOrphanScan_ReapsOldOwnRunAndProtectsReferencedYoungForeignAndPending(t 
 			}
 		}
 		fdrv.SeedSandboxForTest(sbID, ref, sandboxdriver.StateRunning, baseNow.Add(-2*time.Hour), map[string]string{
-			"tawl-driver":     "true",
-			"tawl-driver-run": "run-current-daemon",
-			"tawl-sandbox-id": sbID,
+			"yoke-driver":     "true",
+			"yoke-driver-run": "run-current-daemon",
+			"yoke-sandbox-id": sbID,
 		})
 	}
 
@@ -167,27 +167,27 @@ func TestOrphanScan_ReapsOldOwnRunAndProtectsReferencedYoungForeignAndPending(t 
 	// Unreferenced sandboxes:
 	// 1. Old own-run (current run ID) -> MUST BE REAPED!
 	fdrv.SeedSandboxForTest("sb-orphan-old-cur", "ref-orphan-old-cur", sandboxdriver.StateRunning, baseNow.Add(-30*time.Minute), map[string]string{
-		"tawl-driver":     "true",
-		"tawl-driver-run": "run-current-daemon",
-		"tawl-sandbox-id": "sb-orphan-old-cur",
+		"yoke-driver":     "true",
+		"yoke-driver-run": "run-current-daemon",
+		"yoke-sandbox-id": "sb-orphan-old-cur",
 	})
 	// 2. Old own-run (persisted previous run ID across restart) -> MUST BE REAPED!
 	fdrv.SeedSandboxForTest("sb-orphan-old-prev", "ref-orphan-old-prev", sandboxdriver.StateStopped, baseNow.Add(-45*time.Minute), map[string]string{
-		"tawl-driver":     "true",
-		"tawl-driver-run": "run-prev-daemon",
-		"tawl-sandbox-id": "sb-orphan-old-prev",
+		"yoke-driver":     "true",
+		"yoke-driver-run": "run-prev-daemon",
+		"yoke-sandbox-id": "sb-orphan-old-prev",
 	})
 	// 3. Young own-run (<15m grace period) -> MUST NOT BE REAPED (reported only)!
 	fdrv.SeedSandboxForTest("sb-orphan-young", "ref-orphan-young", sandboxdriver.StateRunning, baseNow.Add(-5*time.Minute), map[string]string{
-		"tawl-driver":     "true",
-		"tawl-driver-run": "run-current-daemon",
-		"tawl-sandbox-id": "sb-orphan-young",
+		"yoke-driver":     "true",
+		"yoke-driver-run": "run-current-daemon",
+		"yoke-sandbox-id": "sb-orphan-young",
 	})
 	// 4. Old foreign daemon run ID -> MUST NOT BE REAPED (reported only)!
 	fdrv.SeedSandboxForTest("sb-orphan-foreign", "ref-orphan-foreign", sandboxdriver.StateRunning, baseNow.Add(-3*time.Hour), map[string]string{
-		"tawl-driver":     "true",
-		"tawl-driver-run": "run-another-daemon",
-		"tawl-sandbox-id": "sb-orphan-foreign",
+		"yoke-driver":     "true",
+		"yoke-driver-run": "run-another-daemon",
+		"yoke-sandbox-id": "sb-orphan-foreign",
 	})
 
 	// First verify read-only InspectOrphanSandboxes NEVER destroys anything.
@@ -308,14 +308,14 @@ func TestOrphanScan_MutantsCatchDroppedRunIDAndGraceChecks(t *testing.T) {
 		orch.testMutantSkipOrphanGraceCheck = skipGrace
 
 		fdrv.SeedSandboxForTest("sb-foreign", "ref-foreign", sandboxdriver.StateRunning, baseNow.Add(-time.Hour), map[string]string{
-			"tawl-driver":     "true",
-			"tawl-driver-run": "run-other-daemon",
-			"tawl-sandbox-id": "sb-foreign",
+			"yoke-driver":     "true",
+			"yoke-driver-run": "run-other-daemon",
+			"yoke-sandbox-id": "sb-foreign",
 		})
 		fdrv.SeedSandboxForTest("sb-young", "ref-young", sandboxdriver.StateRunning, baseNow.Add(-2*time.Minute), map[string]string{
-			"tawl-driver":     "true",
-			"tawl-driver-run": "run-own-1",
-			"tawl-sandbox-id": "sb-young",
+			"yoke-driver":     "true",
+			"yoke-driver-run": "run-own-1",
+			"yoke-sandbox-id": "sb-young",
 		})
 
 		rep, err := orch.ScanOrphanSandboxesOnce(ctx)
@@ -374,9 +374,9 @@ func TestReconcileTerminalStateSandboxPassesRemoteRefToFreshDriver(t *testing.T)
 		statusStates: map[string]string{"sb-terminal-1": sandboxdriver.StateStopped},
 	}
 	fdrv.SeedSandboxForTest("sb-terminal-1", "remote://cp-ref-terminal-1", sandboxdriver.StateStopped, time.Now().UTC().Add(-time.Hour), map[string]string{
-		"tawl-driver":     "true",
-		"tawl-driver-run": fdrv.RunID(),
-		"tawl-sandbox-id": "sb-terminal-1",
+		"yoke-driver":     "true",
+		"yoke-driver-run": fdrv.RunID(),
+		"yoke-sandbox-id": "sb-terminal-1",
 	})
 
 	conn := connectReviewProvider(t, recDrv)
@@ -396,7 +396,7 @@ func TestReconcileTerminalStateSandboxPassesRemoteRefToFreshDriver(t *testing.T)
 	sp, err := orch.SpawnManagedAgent(ctx, SpawnRequest{
 		Name:       "term-agent",
 		SpecRef:    "worker",
-		Harness:    "tawl-native",
+		Harness:    "yoke-native",
 		WorkDir:    repo,
 		Remote:     true,
 		DriverName: "fake-remote",
@@ -466,7 +466,7 @@ func TestW3FollowUp1_S3UntrackedReleasesLeaseWithReasonAndEvent(t *testing.T) {
 	sp, err := orch.SpawnManagedAgent(ctx, SpawnRequest{
 		Name:       "s3-lease",
 		SpecRef:    "worker",
-		Harness:    "tawl-native",
+		Harness:    "yoke-native",
 		WorkDir:    repo,
 		Remote:     true,
 		DriverName: "fake-remote",
@@ -577,7 +577,7 @@ func TestAsyncSnapshotSuccessReleasesLeaseAndClearsPendingBeforeWaitReturns(t *t
 	sp, err := orch.SpawnManagedAgent(ctx, SpawnRequest{
 		Name:       "async-success-order",
 		SpecRef:    "worker",
-		Harness:    "tawl-native",
+		Harness:    "yoke-native",
 		WorkDir:    repo,
 		Remote:     true,
 		DriverName: "fake-remote",
@@ -654,7 +654,7 @@ func TestW3FollowUp4_ParallelBoundedRetireCoordinatorDrain(t *testing.T) {
 	parent, err := orch.SpawnManagedAgent(ctx, SpawnRequest{
 		Name:      "retire-parent",
 		SpecRef:   "owner",
-		Harness:   "tawl-native",
+		Harness:   "yoke-native",
 		WorkDir:   repo,
 		BudgetUSD: 50,
 	})
@@ -669,7 +669,7 @@ func TestW3FollowUp4_ParallelBoundedRetireCoordinatorDrain(t *testing.T) {
 		ch, err := orch.SpawnManagedAgent(ctx, SpawnRequest{
 			Name:       "retire-child",
 			SpecRef:    "worker",
-			Harness:    "tawl-native",
+			Harness:    "yoke-native",
 			WorkDir:    repo,
 			ParentID:   parent.Detail.Agent.ID,
 			Remote:     true,
@@ -754,7 +754,7 @@ func TestW3FollowUp5_SleepIdleAndExecAgentSerialization(t *testing.T) {
 	sp, err := orch.SpawnManagedAgent(ctx, SpawnRequest{
 		Name:       "sleep-exec-race",
 		SpecRef:    "worker",
-		Harness:    "tawl-native",
+		Harness:    "yoke-native",
 		WorkDir:    repo,
 		Remote:     true,
 		DriverName: "fake-remote",
@@ -862,7 +862,7 @@ func TestOrphanScan_B1_DriverLostKeepsBindingAndSurvivesScan_AndMutant(t *testin
 		sp, err := orch.SpawnManagedAgent(ctx, SpawnRequest{
 			Name:       "b1-agent",
 			SpecRef:    "worker",
-			Harness:    "tawl-native",
+			Harness:    "yoke-native",
 			WorkDir:    repo,
 			Remote:     true,
 			DriverName: "fake-remote",
@@ -1042,7 +1042,7 @@ func TestOrphanScan_B1_DefenseInDepthDegradedLabelsNeverReaped(t *testing.T) {
 	sp, err := orch.SpawnManagedAgent(ctx, SpawnRequest{
 		Name:       "b1-did",
 		SpecRef:    "worker",
-		Harness:    "tawl-native",
+		Harness:    "yoke-native",
 		WorkDir:    repo,
 		Remote:     true,
 		DriverName: "fake-remote",
@@ -1060,10 +1060,10 @@ func TestOrphanScan_B1_DefenseInDepthDegradedLabelsNeverReaped(t *testing.T) {
 
 	// Seed an old own-run sandbox whose labels map to the degraded workspace/agent even though DB binding is empty.
 	fdrv.SeedSandboxForTest("sb-labeled-degraded", "ref-labeled-degraded", sandboxdriver.StateRunning, baseNow.Add(-2*time.Hour), map[string]string{
-		"tawl-driver":       "true",
-		"tawl-driver-run":   "run-b1-did",
-		"tawl-sandbox-id":   "sb-labeled-degraded",
-		"tawl-workspace-id": sp.Detail.Environment.WorkspaceID,
+		"yoke-driver":       "true",
+		"yoke-driver-run":   "run-b1-did",
+		"yoke-sandbox-id":   "sb-labeled-degraded",
+		"yoke-workspace-id": sp.Detail.Environment.WorkspaceID,
 	})
 
 	rep, err := orch.ScanOrphanSandboxesOnce(ctx)
@@ -1159,7 +1159,7 @@ func TestOrphanScan_S1_MidCreateSlowHydrationNotReaped_AndMutant(t *testing.T) {
 		sp, err := orch.SpawnManagedAgent(ctx, SpawnRequest{
 			Name:       "s1-slow-hydrate",
 			SpecRef:    "worker",
-			Harness:    "tawl-native",
+			Harness:    "yoke-native",
 			WorkDir:    repo,
 			Remote:     true,
 			DriverName: "fake-remote",
@@ -1283,9 +1283,9 @@ func TestOrphanScan_S2_StaleLeaderLeaseExpiredOrSupersededInDBRefusesReap(t *tes
 			}()
 
 			fdrv.SeedSandboxForTest("sb-s2-target", "ref-s2-target", sandboxdriver.StateRunning, curNow.Add(-time.Hour), map[string]string{
-				"tawl-driver":     "true",
-				"tawl-driver-run": "run-s2-gen",
-				"tawl-sandbox-id": "sb-s2-target",
+				"yoke-driver":     "true",
+				"yoke-driver-run": "run-s2-gen",
+				"yoke-sandbox-id": "sb-s2-target",
 			})
 
 			// Advance clock past the leader's 15s TTL WITHOUT renewing in memory (simulating a
@@ -1331,7 +1331,7 @@ func TestOrphanScan_S2_StaleLeaderLeaseExpiredOrSupersededInDBRefusesReap(t *tes
 }
 
 // TestOrphanScan_S3_ConfiguredRunIDReportedNeverReaped verifies Review S3:
-// operator-configured run IDs (origin="configured", e.g. TAWL_ARP_RUN_ID) can collide
+// operator-configured run IDs (origin="configured", e.g. YOKE_ARP_RUN_ID) can collide
 // across daemons, so their unreferenced sandboxes are reported with
 // "configured_run_id_not_reapable" and NEVER destroyed, while randomly generated run IDs
 // (origin="generated") owned by this daemon ARE reaped.
@@ -1378,15 +1378,15 @@ func TestOrphanScan_S3_ConfiguredRunIDReportedNeverReaped(t *testing.T) {
 
 	// 1. Old unreferenced sandbox under operator-configured run ID "default" -> MUST NOT be reaped!
 	fdrv.SeedSandboxForTest("sb-configured-run", "ref-configured-run", sandboxdriver.StateRunning, baseNow.Add(-2*time.Hour), map[string]string{
-		"tawl-driver":     "true",
-		"tawl-driver-run": "default",
-		"tawl-sandbox-id": "sb-configured-run",
+		"yoke-driver":     "true",
+		"yoke-driver-run": "default",
+		"yoke-sandbox-id": "sb-configured-run",
 	})
 	// 2. Old unreferenced sandbox under prior randomly generated run ID -> MUST be reaped!
 	fdrv.SeedSandboxForTest("sb-generated-run", "ref-generated-run", sandboxdriver.StateRunning, baseNow.Add(-2*time.Hour), map[string]string{
-		"tawl-driver":     "true",
-		"tawl-driver-run": "run-prior-generated",
-		"tawl-sandbox-id": "sb-generated-run",
+		"yoke-driver":     "true",
+		"yoke-driver-run": "run-prior-generated",
+		"yoke-sandbox-id": "sb-generated-run",
 	})
 
 	rep, err := orch.ScanOrphanSandboxesOnce(ctx)
@@ -1452,7 +1452,7 @@ func TestOrphanScan_T1_TerminateAfterDriverLostNeverDestroysUnsnapshotted_AndMut
 		sp, err := orch.SpawnManagedAgent(ctx, SpawnRequest{
 			Name:       "t1-term",
 			SpecRef:    "worker",
-			Harness:    "tawl-native",
+			Harness:    "yoke-native",
 			WorkDir:    repo,
 			Remote:     true,
 			DriverName: "fake-remote",
@@ -1499,7 +1499,7 @@ func TestOrphanScan_T1_TerminateAfterDriverLostNeverDestroysUnsnapshotted_AndMut
 			// consistency: o.awake is cleared AND DB agent.State transitions to sleeping even
 			// though Terminate refuses to destroy the degraded sandbox.
 			orch.mu.Lock()
-			orch.awake[agID] = awakeHandle{harness: "tawl-native", nativeSessionID: "sess-refuse"}
+			orch.awake[agID] = awakeHandle{harness: "yoke-native", nativeSessionID: "sess-refuse"}
 			orch.mu.Unlock()
 			if f, ok := orch.leader.Fence(); ok {
 				_ = ds.TransitionAgentState(f, agID, store.AgentStateIdleWarm, "", nil, time.Now().UTC())
@@ -1606,7 +1606,7 @@ func TestOrphanScan_T1_TerminateAfterDriverLostNeverDestroysUnsnapshotted_AndMut
 		sp, err := orch.SpawnManagedAgent(ctx, SpawnRequest{
 			Name:       "t1-dead",
 			SpecRef:    "worker",
-			Harness:    "tawl-native",
+			Harness:    "yoke-native",
 			WorkDir:    repo,
 			Remote:     true,
 			DriverName: "fake-remote",
@@ -1657,7 +1657,7 @@ func TestOrphanScan_T1_TerminateAfterDriverLostNeverDestroysUnsnapshotted_AndMut
 }
 
 // TestOrphanScan_SF1_CreateStampsOwnershipLabelsForDefenseInDepth verifies SF1:
-// ensureRemoteSandboxForTurn stamps tawl-agent-id, tawl-workspace-id, and tawl-env-id
+// ensureRemoteSandboxForTurn stamps yoke-agent-id, yoke-workspace-id, and yoke-env-id
 // onto every created sandbox so B1's label defense-in-depth actually fires in production.
 func TestOrphanScan_SF1_CreateStampsOwnershipLabelsForDefenseInDepth(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -1691,7 +1691,7 @@ func TestOrphanScan_SF1_CreateStampsOwnershipLabelsForDefenseInDepth(t *testing.
 	sp, err := orch.SpawnManagedAgent(ctx, SpawnRequest{
 		Name:       "sf1-labels",
 		SpecRef:    "worker",
-		Harness:    "tawl-native",
+		Harness:    "yoke-native",
 		WorkDir:    repo,
 		Remote:     true,
 		DriverName: "fake-remote",
@@ -1720,14 +1720,14 @@ func TestOrphanScan_SF1_CreateStampsOwnershipLabelsForDefenseInDepth(t *testing.
 	if found == nil {
 		t.Fatalf("created sandbox %q not found in ListSandboxes", sbID)
 	}
-	if found.Labels["tawl-agent-id"] != agID {
-		t.Fatalf("tawl-agent-id = %q, want %q", found.Labels["tawl-agent-id"], agID)
+	if found.Labels["yoke-agent-id"] != agID {
+		t.Fatalf("yoke-agent-id = %q, want %q", found.Labels["yoke-agent-id"], agID)
 	}
-	if found.Labels["tawl-workspace-id"] != sp.Detail.Environment.WorkspaceID {
-		t.Fatalf("tawl-workspace-id = %q, want %q", found.Labels["tawl-workspace-id"], sp.Detail.Environment.WorkspaceID)
+	if found.Labels["yoke-workspace-id"] != sp.Detail.Environment.WorkspaceID {
+		t.Fatalf("yoke-workspace-id = %q, want %q", found.Labels["yoke-workspace-id"], sp.Detail.Environment.WorkspaceID)
 	}
-	if found.Labels["tawl-env-id"] != sp.Detail.Environment.ID {
-		t.Fatalf("tawl-env-id = %q, want %q", found.Labels["tawl-env-id"], sp.Detail.Environment.ID)
+	if found.Labels["yoke-env-id"] != sp.Detail.Environment.ID {
+		t.Fatalf("yoke-env-id = %q, want %q", found.Labels["yoke-env-id"], sp.Detail.Environment.ID)
 	}
 }
 
@@ -1797,7 +1797,7 @@ func TestOrphanScan_SF2_InFlightTurnDriverLostKeepsBinding_AndMutant(t *testing.
 		sp, err := orch.SpawnManagedAgent(ctx, SpawnRequest{
 			Name:       "sf2-inflight",
 			SpecRef:    "worker",
-			Harness:    "tawl-native",
+			Harness:    "yoke-native",
 			WorkDir:    repo,
 			Remote:     true,
 			DriverName: "fake-remote",
@@ -1954,7 +1954,7 @@ func TestOrphanScan_CollectReferencedFailClosedOnStoreErr_AndMutant(t *testing.T
 		sp, err := orch.SpawnManagedAgent(ctx, SpawnRequest{
 			Name:       "fc-agent",
 			SpecRef:    "worker",
-			Harness:    "tawl-native",
+			Harness:    "yoke-native",
 			WorkDir:    repo,
 			Remote:     true,
 			DriverName: "fake-remote",
@@ -1971,13 +1971,13 @@ func TestOrphanScan_CollectReferencedFailClosedOnStoreErr_AndMutant(t *testing.T
 			t.Fatalf("SetEnvironmentSnapshotPendingFenced: %v", err)
 		}
 
-		// Seed an old own-generated-run sandbox protected ONLY by its tawl-agent-id label
+		// Seed an old own-generated-run sandbox protected ONLY by its yoke-agent-id label
 		// (which depends on ListRemoteAgentsForReconcile populating protectedAgents).
 		fdrv.SeedSandboxForTest("sb-fc-protected", "ref-fc-protected", sandboxdriver.StateRunning, baseNow.Add(-2*time.Hour), map[string]string{
-			"tawl-driver":     "true",
-			"tawl-driver-run": "run-collect-fc",
-			"tawl-sandbox-id": "sb-fc-protected",
-			"tawl-agent-id":   agID,
+			"yoke-driver":     "true",
+			"yoke-driver-run": "run-collect-fc",
+			"yoke-sandbox-id": "sb-fc-protected",
+			"yoke-agent-id":   agID,
 		})
 
 		hook := func() error { return injectedErr }

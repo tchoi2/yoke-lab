@@ -6,7 +6,7 @@ import (
 	"context"
 	"errors"
 
-	"github.com/tchoi2/tawl/internal/sandbox"
+	"github.com/tchoi2/yoke/internal/sandbox"
 )
 
 func smokeCheckBwrapUserNS(_ context.Context, _ string) error {

@@ -12,17 +12,17 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/adapter/native"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/orchestrator"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/sandbox/remote"
-	"github.com/tchoi2/tawl/internal/spec"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/testutil/fakemodel"
-	"github.com/tchoi2/tawl/internal/workspace"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/adapter/native"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/orchestrator"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/sandbox/remote"
+	"github.com/tchoi2/yoke/internal/spec"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/testutil/fakemodel"
+	"github.com/tchoi2/yoke/internal/workspace"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
 )
 
 func TestLiveAttach_LifecyclePhaseEnum(t *testing.T) {
@@ -273,9 +273,9 @@ func TestLiveAttach_PrewarmAndTTLKeepAliveLease(t *testing.T) {
 	defer ds.Close()
 
 	// Build fake sandbox driver binary via go build or reuse existing fake driver helper?
-	// Let's use the in-process fake driver binary via `tawl __fake-sandbox-driver` or `go build` of cmd/tawl-fake-sandbox-driver.
+	// Let's use the in-process fake driver binary via `yoke __fake-sandbox-driver` or `go build` of cmd/yoke-fake-sandbox-driver.
 	fakeBin := filepath.Join(tmp, "fake-driver")
-	buildCmd := exec.Command("go", "build", "-o", fakeBin, "../../cmd/tawl-fake-sandbox-driver")
+	buildCmd := exec.Command("go", "build", "-o", fakeBin, "../../cmd/yoke-fake-sandbox-driver")
 	if out, err := buildCmd.CombinedOutput(); err != nil {
 		t.Fatalf("build fake driver: %v (%s)", err, string(out))
 	}
@@ -326,12 +326,12 @@ func TestLiveAttach_PrewarmAndTTLKeepAliveLease(t *testing.T) {
 
 	specsDir := writeErgoTestSpecsRepo(t, map[string]string{
 		"remote-fake.toml": `
-api_version = "fabric.tawl/v1"
+api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 [metadata]
 name = "remote-fake"
 [execution]
-harnesses = ["tawl-native"]
+harnesses = ["yoke-native"]
 default_model = "local/fake"
 min_isolation = "I3"
 [payload]
@@ -381,7 +381,7 @@ permission_mode = "dontAsk"
 	spawned, err := orch.SpawnManagedAgent(ctx, orchestrator.SpawnRequest{
 		Name:    "warm-agent",
 		Remote:  true,
-		Harness: "tawl-native",
+		Harness: "yoke-native",
 		WorkDir: repoDir,
 	})
 	if err != nil {
@@ -667,7 +667,7 @@ func TestLiveAttach_PublishOrderMemoryCapRetireCleanupAndNoPanic(t *testing.T) {
 			Origin:  store.AgentOriginManaged,
 			Kind:    "worker",
 			State:   store.AgentStateSleeping,
-			Harness: "tawl-native",
+			Harness: "yoke-native",
 		},
 	}, time.Now().UTC())
 	if err != nil {
@@ -724,7 +724,7 @@ func TestLiveAttach_PrewarmRefusesLaunchFailedWithZeroCreates(t *testing.T) {
 
 	// Wrap fake driver with a shim script that counts every sandbox.create RPC!
 	fakeBin := filepath.Join(tmp, "fake-driver")
-	if out, err := exec.Command("go", "build", "-o", fakeBin, "../../cmd/tawl-fake-sandbox-driver").CombinedOutput(); err != nil {
+	if out, err := exec.Command("go", "build", "-o", fakeBin, "../../cmd/yoke-fake-sandbox-driver").CombinedOutput(); err != nil {
 		t.Fatalf("build fake driver: %v (%s)", err, string(out))
 	}
 	rpcLog := filepath.Join(tmp, "rpc.log")
@@ -752,12 +752,12 @@ func TestLiveAttach_PrewarmRefusesLaunchFailedWithZeroCreates(t *testing.T) {
 
 	specsDir := writeErgoTestSpecsRepo(t, map[string]string{
 		"remote-fake.toml": `
-api_version = "fabric.tawl/v1"
+api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 [metadata]
 name = "remote-fake"
 [execution]
-harnesses = ["tawl-native"]
+harnesses = ["yoke-native"]
 default_model = "local/fake"
 min_isolation = "I3"
 [payload]
@@ -818,7 +818,7 @@ permission_mode = "dontAsk"
 	spawned, err := orch.SpawnManagedAgent(ctx, orchestrator.SpawnRequest{
 		Name:    "blocked-agent",
 		Remote:  true,
-		Harness: "tawl-native",
+		Harness: "yoke-native",
 		WorkDir: repoDir,
 	})
 	if err != nil {
@@ -868,7 +868,7 @@ func TestLiveAttach_PrewarmVsTurnRaceLoop(t *testing.T) {
 	defer ds.Close()
 
 	fakeBin := filepath.Join(tmp, "fake-driver")
-	if out, err := exec.Command("go", "build", "-o", fakeBin, "../../cmd/tawl-fake-sandbox-driver").CombinedOutput(); err != nil {
+	if out, err := exec.Command("go", "build", "-o", fakeBin, "../../cmd/yoke-fake-sandbox-driver").CombinedOutput(); err != nil {
 		t.Fatalf("build fake driver: %v (%s)", err, string(out))
 	}
 	prov, err := remote.NewProvider(remote.Config{
@@ -890,12 +890,12 @@ func TestLiveAttach_PrewarmVsTurnRaceLoop(t *testing.T) {
 
 	specsDir := writeErgoTestSpecsRepo(t, map[string]string{
 		"remote-fake.toml": `
-api_version = "fabric.tawl/v1"
+api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 [metadata]
 name = "remote-fake"
 [execution]
-harnesses = ["tawl-native"]
+harnesses = ["yoke-native"]
 default_model = "local/fake"
 min_isolation = "I3"
 [payload]
@@ -959,7 +959,7 @@ permission_mode = "dontAsk"
 	for iter := 0; iter < 5; iter++ {
 		spawned, err := orch.SpawnManagedAgent(ctx, orchestrator.SpawnRequest{
 			Remote:  true,
-			Harness: "tawl-native",
+			Harness: "yoke-native",
 			WorkDir: repoDir,
 		})
 		if err != nil {

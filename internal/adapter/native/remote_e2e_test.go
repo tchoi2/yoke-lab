@@ -10,18 +10,18 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/executor"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/sandbox/remote"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/executor"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/sandbox/remote"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
 )
 
 func buildFakeSandboxDriverBin(t *testing.T) string {
 	t.Helper()
-	bin := filepath.Join(t.TempDir(), "tawl-fake-sandbox-driver")
-	cmd := exec.Command("go", "build", "-o", bin, "../../../cmd/tawl-fake-sandbox-driver")
+	bin := filepath.Join(t.TempDir(), "yoke-fake-sandbox-driver")
+	cmd := exec.Command("go", "build", "-o", bin, "../../../cmd/yoke-fake-sandbox-driver")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build fake sandbox driver: %v\n%s", err, string(out))
 	}
@@ -34,7 +34,7 @@ func TestNativeRemoteModeAEndToEndWithFakeDriver(t *testing.T) {
 
 	// Plant a host provider secret to prove it is never leaked into remote sandbox bash.
 	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-host-canary-999999999")
-	t.Setenv("TAWL_AUTH_TOKEN", "host-daemon-auth-canary")
+	t.Setenv("YOKE_AUTH_TOKEN", "host-daemon-auth-canary")
 
 	driverBin := buildFakeSandboxDriverBin(t)
 	sandboxRoot := t.TempDir()
@@ -138,7 +138,7 @@ func TestNativeRemoteModeAEndToEndWithFakeDriver(t *testing.T) {
 						FunctionCall: &store.FunctionCall{
 							ID:   "c_bash",
 							Name: "bash",
-							Args: json.RawMessage(`{"command":"cat notes/hello.txt && printf 'KEY=%s|AUTH=%s' \"$ANTHROPIC_API_KEY\" \"$TAWL_AUTH_TOKEN\""}`),
+							Args: json.RawMessage(`{"command":"cat notes/hello.txt && printf 'KEY=%s|AUTH=%s' \"$ANTHROPIC_API_KEY\" \"$YOKE_AUTH_TOKEN\""}`),
 						},
 					}},
 					InputTokens: 160, OutputTokens: 20,

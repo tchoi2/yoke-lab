@@ -18,14 +18,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/sandbox/remote"
-	"github.com/tchoi2/tawl/internal/spec"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/workspace"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver/fakedriver"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/sandbox/remote"
+	"github.com/tchoi2/yoke/internal/spec"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/workspace"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver/fakedriver"
 )
 
 type autoRetryControllableDriver struct {
@@ -117,7 +117,7 @@ func newAutoRetryTestAdapter() *autoRetryTestAdapter {
 
 func (a *autoRetryTestAdapter) Descriptor() adapter.HarnessDescriptor {
 	return adapter.HarnessDescriptor{
-		HarnessID: "tawl-native",
+		HarnessID: "yoke-native",
 		Capabilities: adapter.Capabilities{
 			RemoteExecutor: true,
 		},
@@ -195,7 +195,7 @@ func (a *autoRetryTestAdapter) promptsFor(agentID string) []string {
 	return append([]string(nil), a.seenPrompts[agentID]...)
 }
 
-const autoRetryRemoteSpecTOML = `api_version = "fabric.tawl/v1"
+const autoRetryRemoteSpecTOML = `api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 
 [metadata]
@@ -203,7 +203,7 @@ name = "remote-worker"
 description = "Remote Mode A worker for auto-retry tests"
 
 [execution]
-harnesses = ["tawl-native"]
+harnesses = ["yoke-native"]
 default_model = "claude-sonnet-4-6"
 min_isolation = "I3"
 
@@ -471,8 +471,8 @@ func TestAutoRetry_SubprocessDriverKillAndReconnectRunsWithoutNewMessage(t *test
 	defer cancel()
 
 	tmp := t.TempDir()
-	driverBin := filepath.Join(tmp, "tawl-fake-sandbox-driver")
-	buildCmd := exec.Command("go", "build", "-o", driverBin, "../../cmd/tawl-fake-sandbox-driver")
+	driverBin := filepath.Join(tmp, "yoke-fake-sandbox-driver")
+	buildCmd := exec.Command("go", "build", "-o", driverBin, "../../cmd/yoke-fake-sandbox-driver")
 	if out, err := buildCmd.CombinedOutput(); err != nil {
 		t.Fatalf("build fake driver: %v\n%s", err, strings.TrimSpace(string(out)))
 	}

@@ -1,5 +1,5 @@
 // Package remote implements a vendor-neutral remote sandbox.Provider backed by
-// an out-of-process driver binary speaking pkg/sandboxdriver (tawl.sandbox.driver/v1).
+// an out-of-process driver binary speaking pkg/sandboxdriver (yoke.sandbox.driver/v1).
 //
 // It enforces fail-closed I3/I4 isolation checks at handshake and sandbox creation,
 // acts as the Zone 1 supervisor of record (polling sandbox.status and recording
@@ -17,9 +17,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/executor"
-	"github.com/tchoi2/tawl/internal/sandbox"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/internal/executor"
+	"github.com/tchoi2/yoke/internal/sandbox"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
 )
 
 const (
@@ -66,8 +66,8 @@ type Config struct {
 	DriverDir string
 	// DriverEnv optionally provides explicit environment variables for the driver
 	// subprocess, merged on top of a minimal safe parent runtime allowlist (PATH,
-	// HOME, TMPDIR, LANG, LC_*). Control-plane authority vars (TAWL_AUTH_TOKEN,
-	// TAWL_TOKEN, TAWL_SOCKET, etc.) are always stripped. Backend/provider
+	// HOME, TMPDIR, LANG, LC_*). Control-plane authority vars (YOKE_AUTH_TOKEN,
+	// YOKE_TOKEN, YOKE_SOCKET, etc.) are always stripped. Backend/provider
 	// credentials belong strictly here and are NEVER sent into sandboxes.
 	DriverEnv []string
 
@@ -800,7 +800,7 @@ func (p *Provider) CreateSandbox(ctx context.Context, req sandboxdriver.CreateSa
 		}
 		destroyCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		if _, derr := cli.DestroySandbox(destroyCtx, sbID); derr != nil && !errors.Is(derr, sandboxdriver.ErrNotFound) {
-			fmt.Fprintf(os.Stderr, "tawl: WARNING: failed to reap rejected remote sandbox %q: %v\n", sbID, derr)
+			fmt.Fprintf(os.Stderr, "yoke: WARNING: failed to reap rejected remote sandbox %q: %v\n", sbID, derr)
 		}
 		cancel()
 	}
@@ -889,7 +889,7 @@ func (p *Provider) CreateSandbox(ctx context.Context, req sandboxdriver.CreateSa
 		close(ts.pollDone)
 		destroyCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		if _, derr := cli.DestroySandboxWithRef(destroyCtx, resp.SandboxID, resp.RemoteRef); derr != nil && !errors.Is(derr, sandboxdriver.ErrNotFound) {
-			fmt.Fprintf(os.Stderr, "tawl: WARNING: failed to reap remote sandbox %q after provider close: %v\n", resp.SandboxID, derr)
+			fmt.Fprintf(os.Stderr, "yoke: WARNING: failed to reap remote sandbox %q after provider close: %v\n", resp.SandboxID, derr)
 		}
 		cancel()
 		return SandboxInstance{}, p.driverLostErr()
@@ -1556,7 +1556,7 @@ func (p *Provider) Close() error {
 				id := ts.instance.SandboxID
 				ref := ts.instance.RemoteRef
 				if _, derr := cli.DestroySandboxWithRef(dCtx, id, ref); derr != nil && !errors.Is(derr, sandboxdriver.ErrNotFound) {
-					fmt.Fprintf(os.Stderr, "tawl: WARNING: provider close failed to destroy remote sandbox %q: %v\n", id, derr)
+					fmt.Fprintf(os.Stderr, "yoke: WARNING: provider close failed to destroy remote sandbox %q: %v\n", id, derr)
 				}
 			}
 			cancel()

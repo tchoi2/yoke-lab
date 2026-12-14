@@ -1,10 +1,10 @@
 package native
 
-import "github.com/tchoi2/tawl/internal/adapter"
+import "github.com/tchoi2/yoke/internal/adapter"
 
-const HarnessID = "tawl-native"
+const HarnessID = "yoke-native"
 
-// Descriptor returns the canonical pure-data HarnessDescriptor for tawl's Mode A native Go engine.
+// Descriptor returns the canonical pure-data HarnessDescriptor for yoke's Mode A native Go engine.
 func Descriptor() adapter.HarnessDescriptor {
 	return adapter.HarnessDescriptor{
 		HarnessID:       HarnessID,

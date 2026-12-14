@@ -10,14 +10,14 @@ import (
 
 func TestChiefOfStaffTemplateOverrideAndBotProvisioning(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("TAWL_HOME", tmp)
+	t.Setenv("YOKE_HOME", tmp)
 
 	if err := EnsureBuiltinTemplatesOnDisk(); err != nil {
 		t.Fatal(err)
 	}
 
 	cosTmplDir := filepath.Join(UserTemplatesDir(), "chief-of-staff")
-	for _, rel := range []string{".tawl/session.json", ".tawl/SYSTEM.md", ".tawl/COMPACT.md", "MEMORY.md", "HEARTBEAT.md", "check.sh"} {
+	for _, rel := range []string{".yoke/session.json", ".yoke/SYSTEM.md", ".yoke/COMPACT.md", "MEMORY.md", "HEARTBEAT.md", "check.sh"} {
 		if _, err := os.Stat(filepath.Join(cosTmplDir, rel)); err != nil {
 			t.Fatalf("expected %s in built-in template dir: %v", rel, err)
 		}
@@ -45,7 +45,7 @@ func TestChiefOfStaffTemplateOverrideAndBotProvisioning(t *testing.T) {
 		}
 	}
 
-	sysBytes, err := os.ReadFile(filepath.Join(cosTmplDir, ".tawl/SYSTEM.md"))
+	sysBytes, err := os.ReadFile(filepath.Join(cosTmplDir, ".yoke/SYSTEM.md"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,7 +62,7 @@ func TestChiefOfStaffTemplateOverrideAndBotProvisioning(t *testing.T) {
 		"session_create",
 		"done: ...",
 		"## Stuck rules",
-		"## Messages from tawl serve",
+		"## Messages from yoke serve",
 		"HEARTBEAT_OK",
 	} {
 		if !strings.Contains(sysStr, want) {
@@ -70,11 +70,11 @@ func TestChiefOfStaffTemplateOverrideAndBotProvisioning(t *testing.T) {
 		}
 	}
 
-	// Verify user directory override under $HOME/tawl/templates/chief-of-staff + custom template discovery
+	// Verify user directory override under $HOME/yoke/templates/chief-of-staff + custom template discovery
 	if err := os.WriteFile(filepath.Join(cosTmplDir, "CUSTOM_NOTE.md"), []byte("user override active\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	customTmpl := filepath.Join(UserTemplatesDir(), "release-manager", ".tawl")
+	customTmpl := filepath.Join(UserTemplatesDir(), "release-manager", ".yoke")
 	if err := os.MkdirAll(customTmpl, 0o755); err != nil {
 		t.Fatal(err)
 	}

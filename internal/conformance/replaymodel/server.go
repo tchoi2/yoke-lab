@@ -353,7 +353,7 @@ func decideResponse(protocol string, req parsedWireReq) responsePlan {
 	prompt := req.CurrentPrompt
 	hasToolRes := req.HasToolResultInCurrentTurn
 
-	// 1. Compaction summary / memory flush prompts (tawl-native, real Claude Code, real OpenCode).
+	// 1. Compaction summary / memory flush prompts (yoke-native, real Claude Code, real OpenCode).
 	lowerPrompt := strings.ToLower(prompt)
 	lowerSys := strings.ToLower(req.SystemPrompt)
 	if strings.Contains(prompt, "[PRE-COMPACTION MEMORY FLUSH]") {

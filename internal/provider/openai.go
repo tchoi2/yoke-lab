@@ -18,7 +18,7 @@ import (
 	"unicode"
 
 	"github.com/google/uuid"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 func isOpenAIReasoningModel(wireModel string) bool {
@@ -448,7 +448,7 @@ func (p *OpenAIProvider) GenerateStream(ctx context.Context, req GenerateRequest
 		apiKey = strings.TrimSpace(p.apiKeyFn())
 	}
 	if !p.isLocal && apiKey == "" {
-		return GenerateResult{}, fmt.Errorf("%s API key is not set (configure in Web UI Settings -> Provider Keys or ~/.config/tawl/env)", strings.ToUpper(p.providerName))
+		return GenerateResult{}, fmt.Errorf("%s API key is not set (configure in Web UI Settings -> Provider Keys or ~/.config/yoke/env)", strings.ToUpper(p.providerName))
 	}
 
 	if req.TimeoutSec > 0 {

@@ -6,17 +6,17 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/testutil/fakemodel"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/testutil/fakemodel"
 )
 
 func TestFakeModelWorkerFoundingTaskAndParentReport(t *testing.T) {
 	tmp := t.TempDir()
 	t.Setenv("HOME", tmp)
-	t.Setenv("TAWL_HOME", tmp)
-	t.Setenv("TAWL_CONFIG", filepath.Join(tmp, "config.toml"))
+	t.Setenv("YOKE_HOME", tmp)
+	t.Setenv("YOKE_CONFIG", filepath.Join(tmp, "config.toml"))
 
 	fm, err := fakemodel.Start("127.0.0.1:0", "demo", "Release notes drafted.")
 	if err != nil {

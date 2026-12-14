@@ -14,13 +14,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/sandbox/remote"
-	"github.com/tchoi2/tawl/internal/spec"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/workspace"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver/fakedriver"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/sandbox/remote"
+	"github.com/tchoi2/yoke/internal/spec"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/workspace"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver/fakedriver"
 )
 
 type reviewControllableDriver struct {
@@ -316,7 +316,7 @@ func runB1CrashBeforeVerify(t *testing.T, skipPersistMarker bool, killSandboxBef
 	spawned, err := orch1.SpawnManagedAgent(ctx, SpawnRequest{
 		Name:       "b1-crash-agent",
 		SpecRef:    "worker",
-		Harness:    "tawl-native",
+		Harness:    "yoke-native",
 		WorkDir:    repo,
 		Remote:     true,
 		DriverName: "fake-remote",
@@ -441,7 +441,7 @@ func runB1CrashBeforeVerify(t *testing.T, skipPersistMarker bool, killSandboxBef
 	}
 	if hasCrashFile {
 		if _, err := orch2.PromoteAgentWorkspace(ctx, agID, PromoteWorkspaceReq{
-			TargetRef: "tawl/b1-crash-recovered",
+			TargetRef: "yoke/b1-crash-recovered",
 		}); err != nil {
 			t.Fatalf("orch2.PromoteAgentWorkspace: %v", err)
 		}
@@ -453,9 +453,9 @@ func runB1CrashBeforeVerify(t *testing.T, skipPersistMarker bool, killSandboxBef
 // an exec followed by a hard daemon crash BEFORE the async snapshot worker verifies
 // MUST be caught by durable snapshot_pending=1 so the restarted orchestrator snapshots
 // the live sandbox BEFORE destroying it, preserving src/crash_survive.txt in diff & promote.
-// Set TAWL_TEST_B1_MUTANT=1 to run with the mutant that drops snapshot_pending (MUST FAIL!).
+// Set YOKE_TEST_B1_MUTANT=1 to run with the mutant that drops snapshot_pending (MUST FAIL!).
 func TestAsyncSnapshotCoord_B1_CrashBeforeVerifySnapshotsOnRestart(t *testing.T) {
-	mutant := os.Getenv("TAWL_TEST_B1_MUTANT") == "1"
+	mutant := os.Getenv("YOKE_TEST_B1_MUTANT") == "1"
 	hasFile, _, _ := runB1CrashBeforeVerify(t, mutant, false)
 	if !hasFile {
 		t.Fatalf("B1 FAILURE: src/crash_survive.txt was LOST across daemon crash before async snapshot verified (mutant=%v)", mutant)
@@ -512,7 +512,7 @@ func TestAsyncSnapshotCoord_S1_NoLostWakeupAgainstConcurrentClearInFlight(t *tes
 	spawned, err := orch.SpawnManagedAgent(ctx, SpawnRequest{
 		Name:       "s1-wakeup-agent",
 		SpecRef:    "worker",
-		Harness:    "tawl-native",
+		Harness:    "yoke-native",
 		WorkDir:    repo,
 		Remote:     true,
 		DriverName: "fake-remote",
@@ -593,7 +593,7 @@ func TestAsyncSnapshotCoord_S2_TerminateDrainsAsyncWorkerNoDoubleSnapshotNoDegra
 	spawned, err := orch.SpawnManagedAgent(ctx, SpawnRequest{
 		Name:       "s2-terminate-agent",
 		SpecRef:    "worker",
-		Harness:    "tawl-native",
+		Harness:    "yoke-native",
 		WorkDir:    repo,
 		Remote:     true,
 		DriverName: "fake-remote",
@@ -695,7 +695,7 @@ func TestAsyncSnapshotCoord_S3_LiveIDMissingAndMismatchExplicitDegradedNoFalseCo
 			spawned, err := orch.SpawnManagedAgent(ctx, SpawnRequest{
 				Name:       "s3-" + tc,
 				SpecRef:    "worker",
-				Harness:    "tawl-native",
+				Harness:    "yoke-native",
 				WorkDir:    repo,
 				Remote:     true,
 				DriverName: "fake-remote",
@@ -774,7 +774,7 @@ func TestAsyncSnapshotCoord_S4_RetryTimerNeverRacesStopWaitGroup(t *testing.T) {
 		spawned, err := orch.SpawnManagedAgent(ctx, SpawnRequest{
 			Name:       fmt.Sprintf("s4-stop-race-%d", iter),
 			SpecRef:    "worker",
-			Harness:    "tawl-native",
+			Harness:    "yoke-native",
 			WorkDir:    repo,
 			Remote:     true,
 			DriverName: "fake-remote",
@@ -816,7 +816,7 @@ func TestAsyncSnapshotCoord_S4_RetryTimerNeverRacesStopWaitGroup(t *testing.T) {
 // TestAsyncSnapshotCoord_R1_ClosedCoordDoesNotClearPendingWhileLaterSeqUncovered pins R1:
 // when seq1 is snapshotting, seq2 is queued, and the coordinator is closed (e.g. Stop() /
 // shutdown) BEFORE seq2 runs, finishing seq1 MUST leave durable snapshot_pending=1 in SQLite!
-// Set TAWL_TEST_R1_MUTANT=1 to drop the coveredSeq>=mutationSeq guard (MUST FAIL!).
+// Set YOKE_TEST_R1_MUTANT=1 to drop the coveredSeq>=mutationSeq guard (MUST FAIL!).
 func TestAsyncSnapshotCoord_R1_ClosedCoordDoesNotClearPendingWhileLaterSeqUncovered(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -840,14 +840,14 @@ func TestAsyncSnapshotCoord_R1_ClosedCoordDoesNotClearPendingWhileLaterSeqUncove
 		ocancel()
 		orch.Stop()
 	})
-	if os.Getenv("TAWL_TEST_R1_MUTANT") == "1" {
+	if os.Getenv("YOKE_TEST_R1_MUTANT") == "1" {
 		orch.testMutantDropR1ClosedGuard = true
 	}
 
 	spawned, err := orch.SpawnManagedAgent(ctx, SpawnRequest{
 		Name:       "r1-closed-guard",
 		SpecRef:    "worker",
-		Harness:    "tawl-native",
+		Harness:    "yoke-native",
 		WorkDir:    repo,
 		Remote:     true,
 		DriverName: "fake-remote",
@@ -907,7 +907,7 @@ func TestAsyncSnapshotCoord_R1_ClosedCoordDoesNotClearPendingWhileLaterSeqUncove
 // snapshot_pending=1 MUST be persisted BEFORE ExecRun begins so a SIGKILL *during* a long-running
 // exec leaves snapshot_pending=1 in SQLite and a restarted orchestrator snapshots BEFORE destroying,
 // preserving the file written mid-exec!
-// Set TAWL_TEST_R2_MUTANT=1 to skip pre-ExecRun persistence (MUST FAIL!).
+// Set YOKE_TEST_R2_MUTANT=1 to skip pre-ExecRun persistence (MUST FAIL!).
 func TestAsyncSnapshotCoord_R2_CrashMidExecSnapshotsOnRestart(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
@@ -926,13 +926,13 @@ func TestAsyncSnapshotCoord_R2_CrashMidExecSnapshotsOnRestart(t *testing.T) {
 	sharedDrv := newReviewControllableDriver(t)
 	conn1 := connectReviewProvider(t, sharedDrv)
 	orch1, cancel1 := newReviewOrchestrator(t, ds, tmp, shadowDir, privDir, conn1.prov, nil)
-	mutant := os.Getenv("TAWL_TEST_R2_MUTANT") == "1"
+	mutant := os.Getenv("YOKE_TEST_R2_MUTANT") == "1"
 	orch1.testMutantR2PendingAfterExec = mutant
 
 	spawned, err := orch1.SpawnManagedAgent(ctx, SpawnRequest{
 		Name:       "r2-mid-exec-crash",
 		SpecRef:    "worker",
-		Harness:    "tawl-native",
+		Harness:    "yoke-native",
 		WorkDir:    repo,
 		Remote:     true,
 		DriverName: "fake-remote",
@@ -1053,7 +1053,7 @@ func TestAsyncSnapshotCoord_R3_FailedPendingWriteFailsClosedBeforeMutation(t *te
 	spawned, err := orch.SpawnManagedAgent(ctx, SpawnRequest{
 		Name:       "r3-fail-closed",
 		SpecRef:    "worker",
-		Harness:    "tawl-native",
+		Harness:    "yoke-native",
 		WorkDir:    repo,
 		Remote:     true,
 		DriverName: "fake-remote",
@@ -1133,7 +1133,7 @@ func TestAsyncSnapshotCoord_R4_ClearPendingIfCoveredNeverClobbersNewerExec(t *te
 	spawned, err := orch.SpawnManagedAgent(ctx, SpawnRequest{
 		Name:       "r4-clear-guard",
 		SpecRef:    "worker",
-		Harness:    "tawl-native",
+		Harness:    "yoke-native",
 		WorkDir:    repo,
 		Remote:     true,
 		DriverName: "fake-remote",
@@ -1227,7 +1227,7 @@ func TestAsyncSnapshotCoord_R5_TerminateEarlyReturnPreservesOpenShellAndPending(
 	spawned, err := orch.SpawnManagedAgent(ctx, SpawnRequest{
 		Name:       "r5-term-early-return",
 		SpecRef:    "worker",
-		Harness:    "tawl-native",
+		Harness:    "yoke-native",
 		WorkDir:    repo,
 		Remote:     true,
 		DriverName: "fake-remote",
@@ -1309,7 +1309,7 @@ func TestAsyncSnapshotCoord_R6_EnsureRecordsWorkLostOnDeadPendingSandboxAndReset
 	spawned, err := orch.SpawnManagedAgent(ctx, SpawnRequest{
 		Name:       "r6-dead-replace",
 		SpecRef:    "worker",
-		Harness:    "tawl-native",
+		Harness:    "yoke-native",
 		WorkDir:    repo,
 		Remote:     true,
 		DriverName: "fake-remote",
@@ -1365,7 +1365,7 @@ func TestAsyncSnapshotCoord_R6_EnsureRecordsWorkLostOnDeadPendingSandboxAndReset
 // when a sandbox dies mid-turn (binding cleared without recording work_lost while snapshot_pending=1),
 // the next ensureRemoteSandboxForTurn binding a fresh replacement sandbox MUST record
 // work_lost=true (crash_unsnapshotted) BEFORE clearing snapshot_pending=0!
-// Set TAWL_TEST_Q1A_MUTANT=1 to skip recording work_lost at replacement bind (MUST FAIL!).
+// Set YOKE_TEST_Q1A_MUTANT=1 to skip recording work_lost at replacement bind (MUST FAIL!).
 func TestAsyncSnapshotCoord_Q1a_MidTurnDeathReplacementBindRecordsWorkLost(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -1389,13 +1389,13 @@ func TestAsyncSnapshotCoord_Q1a_MidTurnDeathReplacementBindRecordsWorkLost(t *te
 		ocancel()
 		orch.Stop()
 	})
-	mutant := os.Getenv("TAWL_TEST_Q1A_MUTANT") == "1"
+	mutant := os.Getenv("YOKE_TEST_Q1A_MUTANT") == "1"
 	orch.testMutantQ1SkipReplaceWorkLost = mutant
 
 	spawned, err := orch.SpawnManagedAgent(ctx, SpawnRequest{
 		Name:       "q1a-midturn-replace",
 		SpecRef:    "worker",
-		Harness:    "tawl-native",
+		Harness:    "yoke-native",
 		WorkDir:    repo,
 		Remote:     true,
 		DriverName: "fake-remote",
@@ -1459,7 +1459,7 @@ func TestAsyncSnapshotCoord_Q1a_MidTurnDeathReplacementBindRecordsWorkLost(t *te
 // TestAsyncSnapshotCoord_Q1b_TerminateWithActiveExecRecordsWorkLost pins Q1(b):
 // if Terminate runs while a remote exec is still active (so clearPendingIfCovered returns false),
 // Terminate MUST record work_lost=true instead of silently destroying the sandbox!
-// Set TAWL_TEST_Q1B_MUTANT=1 to ignore clearPendingIfCovered==false (MUST FAIL!).
+// Set YOKE_TEST_Q1B_MUTANT=1 to ignore clearPendingIfCovered==false (MUST FAIL!).
 func TestAsyncSnapshotCoord_Q1b_TerminateWithActiveExecRecordsWorkLost(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -1483,13 +1483,13 @@ func TestAsyncSnapshotCoord_Q1b_TerminateWithActiveExecRecordsWorkLost(t *testin
 		ocancel()
 		orch.Stop()
 	})
-	mutant := os.Getenv("TAWL_TEST_Q1B_MUTANT") == "1"
+	mutant := os.Getenv("YOKE_TEST_Q1B_MUTANT") == "1"
 	orch.testMutantQ1IgnoreTerminateUncover = mutant
 
 	spawned, err := orch.SpawnManagedAgent(ctx, SpawnRequest{
 		Name:       "q1b-term-active-exec",
 		SpecRef:    "worker",
-		Harness:    "tawl-native",
+		Harness:    "yoke-native",
 		WorkDir:    repo,
 		Remote:     true,
 		DriverName: "fake-remote",
@@ -1563,7 +1563,7 @@ func TestAsyncSnapshotCoord_Q1c_ExecAndShellRefusedWhenStopping(t *testing.T) {
 	spawned, err := orch.SpawnManagedAgent(ctx, SpawnRequest{
 		Name:       "q1c-stopping-refuse",
 		SpecRef:    "worker",
-		Harness:    "tawl-native",
+		Harness:    "yoke-native",
 		WorkDir:    repo,
 		Remote:     true,
 		DriverName: "fake-remote",
@@ -1628,7 +1628,7 @@ func TestAsyncSnapshotCoord_Q2_FailedPTYOpenAndR3RefusalDoNotPinSleep(t *testing
 	spawned, err := orch.SpawnManagedAgent(ctx, SpawnRequest{
 		Name:       "q2-no-pinned-sleep",
 		SpecRef:    "worker",
-		Harness:    "tawl-native",
+		Harness:    "yoke-native",
 		WorkDir:    repo,
 		Remote:     true,
 		DriverName: "fake-remote",
@@ -1695,7 +1695,7 @@ type t1BlockingTurnAdapter struct {
 
 func (a *t1BlockingTurnAdapter) Descriptor() adapter.HarnessDescriptor {
 	return adapter.HarnessDescriptor{
-		HarnessID: "tawl-native",
+		HarnessID: "yoke-native",
 		Capabilities: adapter.Capabilities{
 			RemoteExecutor: true,
 			Steer:          true,
@@ -1800,7 +1800,7 @@ func TestAsyncSnapshotCoord_T1_TerminateMidTurnWithOpenShellNoFalseWorkLost(t *t
 	spawned, err := orch.SpawnManagedAgent(ctx, SpawnRequest{
 		Name:       "t1-midturn-terminate",
 		SpecRef:    "worker",
-		Harness:    "tawl-native",
+		Harness:    "yoke-native",
 		WorkDir:    repo,
 		Remote:     true,
 		DriverName: "fake-remote",

@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/config"
+	"github.com/tchoi2/yoke/internal/config"
 )
 
 // VerifyAPIKey performs a fast 0-token GET /models check to confirm an API key is valid before saving.
@@ -301,7 +301,7 @@ func (r *RouterProvider) liveConfig() config.Config {
 		if len(c.Providers) == 0 && len(r.initCfg.Providers) > 0 {
 			c.Providers = r.initCfg.Providers
 		}
-		if r.initCfg.Model != "" && os.Getenv("TAWL_MODEL") == "" {
+		if r.initCfg.Model != "" && os.Getenv("YOKE_MODEL") == "" {
 			if _, statErr := os.Stat(config.DefaultConfigPath()); statErr != nil {
 				c.Model = r.initCfg.Model
 			}

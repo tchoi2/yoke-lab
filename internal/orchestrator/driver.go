@@ -7,9 +7,9 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/sandbox"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/sandbox"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 // PlacementDriver is the narrow Zone 1 seam between the fleet orchestrator and
@@ -21,7 +21,7 @@ type PlacementDriver interface {
 	TrackActive(agentID string, active bool)
 }
 
-// LocalPlacementDriver routes local (P1) harness IDs ("tawl-native", "claude-code", "opencode")
+// LocalPlacementDriver routes local (P1) harness IDs ("yoke-native", "claude-code", "opencode")
 // directly to registered Phase 1 Contract C1 adapters.
 type LocalPlacementDriver struct {
 	st             store.Store
@@ -66,19 +66,19 @@ func (d *LocalPlacementDriver) Register(harness string, a adapter.HarnessAdapter
 	}
 	d.mu.Lock()
 	d.adapters[key] = a
-	if key == "tawl-native" {
-		if _, exists := d.adapters["tawl"]; !exists {
-			d.adapters["tawl"] = a
+	if key == "yoke-native" {
+		if _, exists := d.adapters["yoke"]; !exists {
+			d.adapters["yoke"] = a
 		}
 	}
 	d.mu.Unlock()
 }
 
-// AdapterFor looks up the HarnessAdapter bound to harness (empty defaults to "tawl-native").
+// AdapterFor looks up the HarnessAdapter bound to harness (empty defaults to "yoke-native").
 func (d *LocalPlacementDriver) AdapterFor(harness string) (adapter.HarnessAdapter, error) {
 	key := strings.TrimSpace(harness)
 	if key == "" {
-		key = "tawl-native"
+		key = "yoke-native"
 	}
 	d.mu.RLock()
 	a, ok := d.adapters[key]

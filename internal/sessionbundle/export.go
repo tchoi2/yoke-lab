@@ -18,9 +18,9 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/tchoi2/tawl/internal/spec"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/workspace"
+	"github.com/tchoi2/yoke/internal/spec"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/workspace"
 	_ "modernc.org/sqlite"
 )
 
@@ -44,7 +44,7 @@ type ExportOptions struct {
 	SpecPin              string
 	SpecPolicy           workspace.PathPolicy
 	RolloverSummary      string
-	TawlVersion          string
+	YokeVersion          string
 	Caps                 BundleCaps
 	HostIdentity         HostIdentity
 	KnownSecrets         []KnownSecret
@@ -66,7 +66,7 @@ type exportMutations struct {
 	PlantPreVacuumCanary string
 }
 
-// ExportResult describes a built `.tawlsession` bundle.
+// ExportResult describes a built `.yokesession` bundle.
 type ExportResult struct {
 	BundlePath      string
 	BundleSHA256    string
@@ -80,14 +80,14 @@ type ExportResult struct {
 // IsSupportedExportHarness reports whether harness is supported by v1 session export.
 func IsSupportedExportHarness(harness string) bool {
 	switch strings.ToLower(strings.TrimSpace(harness)) {
-	case "", "tawl", spec.HarnessTawlNative:
+	case "", "yoke", spec.HarnessYokeNative:
 		return true
 	default:
 		return false
 	}
 }
 
-// ExportToFile builds a scrubbed, self-scanned `.tawlsession` bundle at opts.OutputPath.
+// ExportToFile builds a scrubbed, self-scanned `.yokesession` bundle at opts.OutputPath.
 func ExportToFile(ctx context.Context, opts ExportOptions, req ExportRequest) (ExportResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -96,7 +96,7 @@ func ExportToFile(ctx context.Context, opts ExportOptions, req ExportRequest) (E
 		return ExportResult{}, err
 	}
 	if !IsSupportedExportHarness(opts.Harness) {
-		return ExportResult{}, fmt.Errorf("%w: harness %q is not supported in v1 (only tawl-native sessions are supported; claude-code and opencode store transcripts outside session.db)",
+		return ExportResult{}, fmt.Errorf("%w: harness %q is not supported in v1 (only yoke-native sessions are supported; claude-code and opencode store transcripts outside session.db)",
 			ErrUnsupportedHarness, opts.Harness)
 	}
 	if strings.TrimSpace(opts.SourceDBPath) == "" {
@@ -167,7 +167,7 @@ func ExportToFile(ctx context.Context, opts ExportOptions, req ExportRequest) (E
 		}
 		_ = os.Chmod(tmpBase, 0o700)
 	}
-	tmpDir, err := os.MkdirTemp(tmpBase, "tawl-export-build-*")
+	tmpDir, err := os.MkdirTemp(tmpBase, "yoke-export-build-*")
 	if err != nil {
 		return ExportResult{}, fmt.Errorf("mkdir export temp dir: %w", err)
 	}
@@ -306,14 +306,14 @@ func ExportToFile(ctx context.Context, opts ExportOptions, req ExportRequest) (E
 		members[MemberWorkspaceBundle] = dig
 	}
 
-	tawlVer := strings.TrimSpace(opts.TawlVersion)
-	if tawlVer == "" {
-		tawlVer = "0.6.0"
+	yokeVer := strings.TrimSpace(opts.YokeVersion)
+	if yokeVer == "" {
+		yokeVer = "0.6.0"
 	}
 	manifest := Manifest{
 		Format:              FormatVersion,
-		TawlVersion:         tawlVer,
-		Harness:             spec.HarnessTawlNative,
+		YokeVersion:         yokeVer,
+		Harness:             spec.HarnessYokeNative,
 		Cut:                 cut,
 		CreatedAt:           now.Format(time.RFC3339Nano),
 		ExporterDisplayName: exporterName,
@@ -1198,7 +1198,7 @@ func writeTarGzArchive(destPath string, members []struct {
 	if err := os.MkdirAll(destDir, 0o700); err != nil {
 		return "", 0, fmt.Errorf("mkdir output dir: %w", err)
 	}
-	f, tmpPath, err := createExclusivePrivateTempFile(destDir, "tawlsession")
+	f, tmpPath, err := createExclusivePrivateTempFile(destDir, "yokesession")
 	if err != nil {
 		return "", 0, fmt.Errorf("open temp bundle file: %w", err)
 	}

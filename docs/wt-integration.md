@@ -1,16 +1,16 @@
 # Git Worktree (`wt`) Integration
 
-`tawl` integrates with git worktree managers such as `wt` through two idempotent
-hook subcommands and two `tawl agents spawn` flags:
+`yoke` integrates with git worktree managers such as `wt` through two idempotent
+hook subcommands and two `yoke agents spawn` flags:
 
-- `tawl agents spawn --worktree <path>`: bind a local agent's workspace to an
+- `yoke agents spawn --worktree <path>`: bind a local agent's workspace to an
   existing git worktree, or use that worktree as the git source for `--remote`
   placement. Refuses any path that is not a valid git worktree root.
-- `tawl agents spawn --window [--tmux-session S] [--focus]`: open a tmux window
-  running `tawl attach <id>` after spawning.
-- `tawl hook wt-post-create <worktree-path> [--spawn <spec>] [--window] [--tmux-session S] [--focus] [--remote]`:
+- `yoke agents spawn --window [--tmux-session S] [--focus]`: open a tmux window
+  running `yoke attach <id>` after spawning.
+- `yoke hook wt-post-create <worktree-path> [--spawn <spec>] [--window] [--tmux-session S] [--focus] [--remote]`:
   idempotent post-create entry point for a `wt` hook.
-- `tawl hook wt-pre-remove <worktree-path> [--force-retire]`:
+- `yoke hook wt-pre-remove <worktree-path> [--force-retire]`:
   pre-remove safety gate that prevents deleting a worktree with active,
   unsnapshotted, or unpromoted agents.
 
@@ -19,13 +19,13 @@ hook subcommands and two `tawl agents spawn` flags:
 Bind a local managed agent directly to a git worktree:
 
 ```sh
-tawl agents spawn --spec worker --worktree /path/to/worktree
+yoke agents spawn --spec worker --worktree /path/to/worktree
 ```
 
 Use a git worktree as the repository source for a remote sandbox:
 
 ```sh
-tawl agents spawn --remote --worktree /path/to/worktree
+yoke agents spawn --remote --worktree /path/to/worktree
 ```
 
 `--worktree` verifies with `git` (under `LC_ALL=C`) that the path exists, is
@@ -36,31 +36,31 @@ non-zero exit code.
 
 ## Opening a tmux Window on Spawn
 
-Add `--window` to open a tmux window running `tawl attach <id>` right after the
+Add `--window` to open a tmux window running `yoke attach <id>` right after the
 agent is created:
 
 ```sh
 # Inside tmux: opens a detached window in the current session, named after the
 # agent, with the window index chosen by tmux.
-tawl agents spawn --spec worker --name feat-auth --worktree /path/to/worktree --window
+yoke agents spawn --spec worker --name feat-auth --worktree /path/to/worktree --window
 
 # Open and immediately focus the new window.
-tawl agents spawn --spec worker --name feat-auth --worktree /path/to/worktree --window --focus
+yoke agents spawn --spec worker --name feat-auth --worktree /path/to/worktree --window --focus
 
 # Target an explicit tmux session (works from inside or outside tmux).
-tawl agents spawn --spec worker --name feat-auth --worktree /path/to/worktree --window --tmux-session dev
+yoke agents spawn --spec worker --name feat-auth --worktree /path/to/worktree --window --tmux-session dev
 ```
 
-When invoked outside tmux (`$TMUX` unset) without `--tmux-session`, `tawl`
-prints the exact `tawl attach <id>` command and exits `0` without failing.
+When invoked outside tmux (`$TMUX` unset) without `--tmux-session`, `yoke`
+prints the exact `yoke attach <id>` command and exits `0` without failing.
 `$TMUX` and `$TMUX_TMPDIR` are respected automatically.
 
 ## Wiring `wt` Hooks
 
 ### Post-Create Hook
 
-Call `tawl hook wt-post-create` from your `wt` post-create hook to register the
-worktree as a `tawl` workspace, optionally spawn an agent, and optionally open
+Call `yoke hook wt-post-create` from your `wt` post-create hook to register the
+worktree as a `yoke` workspace, optionally spawn an agent, and optionally open
 its tmux window:
 
 ```sh
@@ -71,33 +71,33 @@ set -euo pipefail
 WORKTREE_PATH="${1:?worktree path required}"
 
 # Register the worktree, spawn (or reuse) a worker agent, and open (or reuse)
-# a detached tmux window running `tawl attach <id>`.
-AGENT_ID="$(tawl hook wt-post-create "$WORKTREE_PATH" --spawn worker --window)"
-echo "tawl agent ready: $AGENT_ID"
+# a detached tmux window running `yoke attach <id>`.
+AGENT_ID="$(yoke hook wt-post-create "$WORKTREE_PATH" --spawn worker --window)"
+echo "yoke agent ready: $AGENT_ID"
 ```
 
 Useful variants:
 
 ```sh
-# Register the worktree as a tawl workspace without spawning an agent:
-tawl hook wt-post-create "$WORKTREE_PATH"
+# Register the worktree as a yoke workspace without spawning an agent:
+yoke hook wt-post-create "$WORKTREE_PATH"
 
 # Spawn a remote agent from the worktree and focus its tmux window:
-tawl hook wt-post-create "$WORKTREE_PATH" --spawn worker --remote --window --focus
+yoke hook wt-post-create "$WORKTREE_PATH" --spawn worker --remote --window --focus
 
 # Target a specific tmux session:
-tawl hook wt-post-create "$WORKTREE_PATH" --spawn worker --window --tmux-session work
+yoke hook wt-post-create "$WORKTREE_PATH" --spawn worker --window --tmux-session work
 ```
 
 **Idempotency:** `wt-post-create` canonicalizes the worktree path (resolving
 symlinks) and reuses any existing workspace and non-retired agent already bound
-to that path. When `--window` is passed, `tawl` tags the created tmux window
-with `@tawl_agent_id` and reuses it on re-runs. Running the hook twice returns
+to that path. When `--window` is passed, `yoke` tags the created tmux window
+with `@yoke_agent_id` and reuses it on re-runs. Running the hook twice returns
 the same agent ID on stdout and creates zero duplicate agents or windows.
 
 ### Pre-Remove Hook
 
-Call `tawl hook wt-pre-remove` from your `wt` pre-remove hook before removing
+Call `yoke hook wt-pre-remove` from your `wt` pre-remove hook before removing
 the worktree directory:
 
 ```sh
@@ -106,7 +106,7 @@ set -euo pipefail
 
 WORKTREE_PATH="${1:?worktree path required}"
 
-tawl hook wt-pre-remove "$WORKTREE_PATH"
+yoke hook wt-pre-remove "$WORKTREE_PATH"
 ```
 
 `wt-pre-remove` finds every non-retired agent bound to the canonical worktree
@@ -123,19 +123,19 @@ each blocking agent ID and reason) if any bound agent:
 Resolve a refusal by promoting and retiring the agent:
 
 ```sh
-tawl agents diff <agent-id> --patch
-tawl agents promote <agent-id>
-tawl agents retire <agent-id>
+yoke agents diff <agent-id> --patch
+yoke agents promote <agent-id>
+yoke agents retire <agent-id>
 ```
 
 Or pass `--force-retire` to retire all agents bound to the worktree before
 removal:
 
 ```sh
-tawl hook wt-pre-remove "$WORKTREE_PATH" --force-retire
+yoke hook wt-pre-remove "$WORKTREE_PATH" --force-retire
 ```
 
 `--force-retire` routes through the standard retire path with
 `--discard-unsnapshotted` semantics: if a remote agent has unsnapshotted work,
-`tawl` durably records `work_lost=true` before tearing down the sandbox rather
+`yoke` durably records `work_lost=true` before tearing down the sandbox rather
 than silently discarding state.

@@ -1,6 +1,6 @@
 package opencode
 
-import "github.com/tchoi2/tawl/internal/adapter"
+import "github.com/tchoi2/yoke/internal/adapter"
 
 const HarnessID = "opencode"
 

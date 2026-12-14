@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/engine"
-	"github.com/tchoi2/tawl/internal/sessionmanager"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/engine"
+	"github.com/tchoi2/yoke/internal/sessionmanager"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 func TestAPIUniformSecretRedactionAndUntrackedCostSurfacing(t *testing.T) {
@@ -37,7 +37,7 @@ func TestAPIUniformSecretRedactionAndUntrackedCostSurfacing(t *testing.T) {
 			ID:      "agt_sec_1",
 			Name:    "secret-worker",
 			Kind:    "worker",
-			Harness: "tawl-native",
+			Harness: "yoke-native",
 			Origin:  store.AgentOriginManaged,
 			State:   store.AgentStateActive,
 		},

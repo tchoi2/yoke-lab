@@ -12,12 +12,12 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tchoi2/tawl/internal/api"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/sessionmanager"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/web"
+	"github.com/tchoi2/yoke/internal/api"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/sessionmanager"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/web"
 )
 
 func TestWrapVisualLinesAndCommitViewport(t *testing.T) {
@@ -54,8 +54,8 @@ func (syncStubProvider) GenerateStream(_ context.Context, _ provider.GenerateReq
 
 func TestWebUIAndTUISessionSync(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("TAWL_HOME", tmp)
-	t.Setenv("TAWL_CONFIG", filepath.Join(tmp, "config.toml"))
+	t.Setenv("YOKE_HOME", tmp)
+	t.Setenv("YOKE_CONFIG", filepath.Join(tmp, "config.toml"))
 	cfg := config.Default()
 	cfg.DataDir = filepath.Join(tmp, "data")
 	cfg.SocketPath = filepath.Join(tmp, "api.sock")
@@ -86,7 +86,7 @@ func TestWebUIAndTUISessionSync(t *testing.T) {
 	ts := httptest.NewServer(webSrv.Handler())
 	defer ts.Close()
 
-	// 1. Sign in via one-time login nonce (matching `tawl web`) and create a session via Web UI HTTP form.
+	// 1. Sign in via one-time login nonce (matching `yoke web`) and create a session via Web UI HTTP form.
 	jar, _ := cookiejar.New(nil)
 	httpClient := &http.Client{
 		Jar:           jar,
@@ -133,14 +133,14 @@ func TestWebUIAndTUISessionSync(t *testing.T) {
 	}
 	_ = respPark.Body.Close()
 
-	// 3. Open `tawl` TUI (with empty SessionID, just like typing `tawl`) -> must auto-sync `web-proj`,
+	// 3. Open `yoke` TUI (with empty SessionID, just like typing `yoke`) -> must auto-sync `web-proj`,
 	// display the parked note from Web UI, send a TUI message, stream the reply, and exit cleanly!
 	cli := api.NewClient(cfg.SocketPath)
 	var tuiOut bytes.Buffer
 	tuiInput := strings.NewReader("/sessions\nhello from synced tui\n/exit\n")
 	if err := RunSyncedTUI(context.Background(), cli, SyncedTUIOptions{
 		Cwd:       tmp,
-		ModeLabel: "systemd: tawl.service",
+		ModeLabel: "systemd: yoke.service",
 		SockPath:  cfg.SocketPath,
 		WebURLs:   []string{ts.URL},
 		In:        tuiInput,
@@ -179,7 +179,7 @@ func TestSplitScreenVimBindingsAndWebUIMirrorLayout(t *testing.T) {
 
 	sessions := []store.SessionIndexRow{
 		{
-			SessionMeta:  store.SessionMeta{ID: "cos", Title: "Chief of Staff", Kind: store.KindBot, Pinned: true, Cwd: "/home/user/tawl/bots/cos"},
+			SessionMeta:  store.SessionMeta{ID: "cos", Title: "Chief of Staff", Kind: store.KindBot, Pinned: true, Cwd: "/home/user/yoke/bots/cos"},
 			Model:        "gemini-4-neon",
 			Effort:       "high",
 			ActiveStatus: "idle",
@@ -198,7 +198,7 @@ func TestSplitScreenVimBindingsAndWebUIMirrorLayout(t *testing.T) {
 	}, nil)
 	app.SetActiveDetails(api.InspectResponse{
 		Session:          sessions[0],
-		SessionDBPath:    "/home/user/.local/share/tawl/sessions/cos/session.db",
+		SessionDBPath:    "/home/user/.local/share/yoke/sessions/cos/session.db",
 		Config:           store.DefaultSessionConfig("gemini-4-neon"),
 		ContextWindow:    1048576,
 		EffectiveCompact: 500000,

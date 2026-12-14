@@ -14,7 +14,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/c9ingest"
+	"github.com/tchoi2/yoke/internal/c9ingest"
 )
 
 const (

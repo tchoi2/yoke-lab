@@ -15,8 +15,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/executor"
-	"github.com/tchoi2/tawl/internal/workspace"
+	"github.com/tchoi2/yoke/internal/executor"
+	"github.com/tchoi2/yoke/internal/workspace"
 )
 
 func initHarnessHomeTestRepo(t *testing.T) string {
@@ -102,7 +102,7 @@ func TestHarnessHomeSeparateManifestRootRoundTripAndIsolation(t *testing.T) {
 		Argv: []string{
 			"sh", "-c",
 			`mkdir -p "$1/.claude/projects/proj1" && printf '{"session":"ses-1","msg":"hello from turn 1"}\n' > "$1/.claude/projects/proj1/ses-1.jsonl" && chmod 0600 "$1/.claude/projects/proj1/ses-1.jsonl" && ln -sfn ses-1.jsonl "$1/.claude/projects/proj1/latest.jsonl" && cat > "$1/.claude/projects/proj1/big.jsonl"`,
-			"tawl-test", home1,
+			"yoke-test", home1,
 		},
 		Stdin:   largePayload,
 		Timeout: 15 * time.Second,
@@ -165,7 +165,7 @@ func TestHarnessHomeSeparateManifestRootRoundTripAndIsolation(t *testing.T) {
 		Argv: []string{
 			"sh", "-c",
 			`cat "$1/.claude/projects/proj1/ses-1.jsonl"; printf 'LINK='; readlink "$1/.claude/projects/proj1/latest.jsonl"; printf 'BIGSHA='; sha256sum "$1/.claude/projects/proj1/big.jsonl" | awk '{print $1}'`,
-			"tawl-check", home2,
+			"yoke-check", home2,
 		},
 		Timeout: 15 * time.Second,
 	})
@@ -191,7 +191,7 @@ func TestHarnessHomeSeparateManifestRootRoundTripAndIsolation(t *testing.T) {
 		t.Fatalf("agentB should have empty harness home, got %q", rehydB)
 	}
 	checkB, err := ex2.Exec(ctx, executor.ExecReq{
-		Argv: []string{"sh", "-c", `test ! -e "$1/.claude/projects/proj1/ses-1.jsonl"`, "tawl-check-b", home2},
+		Argv: []string{"sh", "-c", `test ! -e "$1/.claude/projects/proj1/ses-1.jsonl"`, "yoke-check-b", home2},
 	})
 	if err != nil || checkB.ExitCode != 0 {
 		t.Fatalf("agentA harness home leaked into agentB! err=%v exit=%d", err, checkB.ExitCode)
@@ -268,7 +268,7 @@ func (l *localShellHarnessHomeExec) Exec(ctx context.Context, req executor.ExecR
 // A hostile sandbox supplying a 64-char path-traversal sha256 MUST be rejected with
 // ErrUnsafeRestore and MUST NEVER open any host FIFO, device, or arbitrary host file.
 func TestHarnessHome_B1_SHAPathTraversalHostReadBlocked(t *testing.T) {
-	base, err := os.MkdirTemp("/tmp", "tawl-b1-hh-")
+	base, err := os.MkdirTemp("/tmp", "yoke-b1-hh-")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -313,7 +313,7 @@ func TestHarnessHome_B1_SHAPathTraversalHostReadBlocked(t *testing.T) {
 	})
 	done := make(chan error, 1)
 	go func() {
-		_, serr := bs.SnapshotHarnessHome(context.Background(), "agt", &hostileHarnessHomeExec{walkJSON: string(walk)}, "/tmp/.tawl/home")
+		_, serr := bs.SnapshotHarnessHome(context.Background(), "agt", &hostileHarnessHomeExec{walkJSON: string(walk)}, "/tmp/.yoke/home")
 		done <- serr
 	}()
 	opened := false
@@ -350,7 +350,7 @@ fifoVerified:
 	walkZero, _ := json.Marshal(map[string]any{
 		"entries": []map[string]any{{"path": "z", "kind": "file", "mode": 0o600, "size": 1, "sha256": devZeroSHA}},
 	})
-	if _, err := bs.SnapshotHarnessHome(context.Background(), "agt", &hostileHarnessHomeExec{walkJSON: string(walkZero)}, "/tmp/.tawl/home"); !errors.Is(err, workspace.ErrUnsafeRestore) {
+	if _, err := bs.SnapshotHarnessHome(context.Background(), "agt", &hostileHarnessHomeExec{walkJSON: string(walkZero)}, "/tmp/.yoke/home"); !errors.Is(err, workspace.ErrUnsafeRestore) {
 		t.Fatalf("expected ErrUnsafeRestore for /dev/zero traversal sha256, got %v", err)
 	}
 
@@ -370,7 +370,7 @@ fifoVerified:
 	ctxShort, cancelShort := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancelShort()
 	// Should NOT hang on the FIFO blob; it treats it as invalid and proceeds to fetch (then fails digest mismatch).
-	_, ferr := bs.SnapshotHarnessHome(ctxShort, "agt", &hostileHarnessHomeExec{walkJSON: string(walkGood), readJSON: string(readGood)}, "/tmp/.tawl/home")
+	_, ferr := bs.SnapshotHarnessHome(ctxShort, "agt", &hostileHarnessHomeExec{walkJSON: string(walkGood), readJSON: string(readGood)}, "/tmp/.yoke/home")
 	if ferr == nil || errors.Is(ferr, context.DeadlineExceeded) {
 		t.Fatalf("expected fast non-blocking digest failure on FIFO blob, got %v", ferr)
 	}
@@ -382,7 +382,7 @@ fifoVerified:
 		"entries": []map[string]any{{"path": "big", "kind": "file", "mode": 0o600, "size": 50 * 1024 * 1024, "sha256": strings.Repeat("b", 64)}},
 	})
 	emptyChunk, _ := json.Marshal([]map[string]any{{"path": "big", "offset": 0, "data_b64": ""}})
-	if _, err := bs.SnapshotHarnessHome(context.Background(), "agt", &hostileHarnessHomeExec{walkJSON: string(hugeWalk), readJSON: string(emptyChunk)}, "/tmp/.tawl/home"); err == nil {
+	if _, err := bs.SnapshotHarnessHome(context.Background(), "agt", &hostileHarnessHomeExec{walkJSON: string(hugeWalk), readJSON: string(emptyChunk)}, "/tmp/.yoke/home"); err == nil {
 		t.Fatalf("expected digest mismatch for fake huge file, got nil")
 	}
 
@@ -398,12 +398,12 @@ fifoVerified:
 	walkHost, _ := json.Marshal(map[string]any{
 		"entries": []map[string]any{{"path": "x", "kind": "file", "mode": 0o600, "size": 16, "sha256": hostFileSHA}},
 	})
-	if _, err := bs.SnapshotHarnessHome(context.Background(), "agt", &hostileHarnessHomeExec{walkJSON: string(walkHost)}, "/tmp/.tawl/home"); !errors.Is(err, workspace.ErrUnsafeRestore) {
+	if _, err := bs.SnapshotHarnessHome(context.Background(), "agt", &hostileHarnessHomeExec{walkJSON: string(walkHost)}, "/tmp/.yoke/home"); !errors.Is(err, workspace.ErrUnsafeRestore) {
 		t.Fatalf("baseline: expected ErrUnsafeRestore for host-file traversal, got %v", err)
 	}
 	workspace.SetTestMutantSkipHarnessHomeSHA256Check(true)
 	defer workspace.SetTestMutantSkipHarnessHomeSHA256Check(false)
-	_, mutantErr := bs.SnapshotHarnessHome(context.Background(), "agt", &hostileHarnessHomeExec{walkJSON: string(walkHost)}, "/tmp/.tawl/home")
+	_, mutantErr := bs.SnapshotHarnessHome(context.Background(), "agt", &hostileHarnessHomeExec{walkJSON: string(walkHost)}, "/tmp/.yoke/home")
 	if errors.Is(mutantErr, workspace.ErrUnsafeRestore) {
 		t.Fatalf("B1 mutant escaped: expected ErrUnsafeRestore NOT to fire when SHA-256 check is disabled")
 	}
@@ -437,7 +437,7 @@ func TestHarnessHome_S2_SymlinksKindChangesAndModeMasking(t *testing.T) {
 			ex := &localShellHarnessHomeExec{forceNodeOnly: tc.forceNode}
 			agentID := "agt_s2_" + tc.name
 
-			home1 := filepath.Join(base, "sb1", ".tawl", "home")
+			home1 := filepath.Join(base, "sb1", ".yoke", "home")
 			if _, err := bs.InitOrRehydrateHarnessHome(ctx, agentID, ex, home1); err != nil {
 				t.Fatalf("init home1: %v", err)
 			}
@@ -489,7 +489,7 @@ func TestHarnessHome_S2_SymlinksKindChangesAndModeMasking(t *testing.T) {
 			}
 
 			// Rehydrate into brand-new sandbox home2 (where init pre-creates .claude and .config as dirs!).
-			home2 := filepath.Join(base, "sb2", ".tawl", "home")
+			home2 := filepath.Join(base, "sb2", ".yoke", "home")
 			if _, err := bs.InitOrRehydrateHarnessHome(ctx, agentID, ex, home2); err != nil {
 				t.Fatalf("InitOrRehydrateHarnessHome(home2) MUST succeed after symlinks/kind-change, got: %v", err)
 			}
@@ -570,7 +570,7 @@ func TestHarnessHome_R2S1_ReadOnlyModesAndCacheExclusion(t *testing.T) {
 				})
 				ex := &localShellHarnessHomeExec{forceNodeOnly: tc.forceNode}
 				agentID := "agt_r2s1_" + tc.name + "_" + kind
-				home1 := filepath.Join(base, "sb1", ".tawl", "home")
+				home1 := filepath.Join(base, "sb1", ".yoke", "home")
 				if _, err := bs.InitOrRehydrateHarnessHome(ctx, agentID, ex, home1); err != nil {
 					t.Fatalf("init: %v", err)
 				}
@@ -588,7 +588,7 @@ func TestHarnessHome_R2S1_ReadOnlyModesAndCacheExclusion(t *testing.T) {
 				if _, err := bs.SnapshotHarnessHome(ctx, agentID, ex, home1); err != nil {
 					t.Fatalf("snapshot: %v", err)
 				}
-				home2 := filepath.Join(base, "sb2", ".tawl", "home")
+				home2 := filepath.Join(base, "sb2", ".yoke", "home")
 				t.Cleanup(func() {
 					_ = filepath.Walk(filepath.Join(base, "sb2"), func(p string, i os.FileInfo, _ error) error {
 						if i != nil && i.IsDir() {
@@ -634,7 +634,7 @@ func TestHarnessHome_R2S1_ReadOnlyModesAndCacheExclusion(t *testing.T) {
 		})
 		ex := &localShellHarnessHomeExec{}
 		agentID := "agt_r2s1_cache"
-		home1 := filepath.Join(base, "sb1", ".tawl", "home")
+		home1 := filepath.Join(base, "sb1", ".yoke", "home")
 		if _, err := bs.InitOrRehydrateHarnessHome(ctx, agentID, ex, home1); err != nil {
 			t.Fatal(err)
 		}
@@ -661,7 +661,7 @@ func TestHarnessHome_R2S1_ReadOnlyModesAndCacheExclusion(t *testing.T) {
 		if snap.TotalBytes >= 512*1024 {
 			t.Fatalf("expected excluded caches to keep TotalBytes tiny, got %d", snap.TotalBytes)
 		}
-		home2 := filepath.Join(base, "sb2", ".tawl", "home")
+		home2 := filepath.Join(base, "sb2", ".yoke", "home")
 		if _, err := bs.InitOrRehydrateHarnessHome(ctx, agentID, ex, home2); err != nil {
 			t.Fatalf("rehydrate: %v", err)
 		}

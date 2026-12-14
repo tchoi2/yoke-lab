@@ -23,7 +23,7 @@ func FormatTable(rep SuiteReport) string {
 	if probeSHA == "" {
 		probeSHA = "unknown"
 	}
-	fmt.Fprintf(&b, "TAWL Conformance Suite (%s) | mode=%s | sandbox=%s (%s) | probe_sha=%s | PASS=%d FAIL=%d GAP=%d SKIP=%d\n",
+	fmt.Fprintf(&b, "YOKE Conformance Suite (%s) | mode=%s | sandbox=%s (%s) | probe_sha=%s | PASS=%d FAIL=%d GAP=%d SKIP=%d\n",
 		rep.SchemaVersion, rep.Mode, sandboxName, isoLevel, probeSHA, rep.TotalPass, rep.TotalFail, rep.TotalGap, rep.TotalSkip)
 	for _, line := range rep.HostFingerprint.SummaryLines() {
 		fmt.Fprintf(&b, "  %s\n", line)
@@ -128,7 +128,7 @@ func FormatMarkdown(rep SuiteReport) string {
 	if probeSHA == "" {
 		probeSHA = "unknown"
 	}
-	fmt.Fprintf(&b, "# TAWL Conformance & Cost Scoreboard\n\n")
+	fmt.Fprintf(&b, "# YOKE Conformance & Cost Scoreboard\n\n")
 	fmt.Fprintf(&b, "- **Schema:** `%s`\n", rep.SchemaVersion)
 	fmt.Fprintf(&b, "- **Mode:** `%s`\n", rep.Mode)
 	fmt.Fprintf(&b, "- **Sandbox:** `%s` (`%s`)\n", sandboxName, isoLevel)

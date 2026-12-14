@@ -14,10 +14,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/sandbox/bwrap"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/workspace"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/sandbox/bwrap"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/workspace"
 )
 
 func rtGit(t *testing.T, dir string, args ...string) string {
@@ -30,9 +30,9 @@ func rtGit(t *testing.T, dir string, args ...string) string {
 		"GIT_CONFIG_GLOBAL=/dev/null",
 		"GIT_TERMINAL_PROMPT=0",
 		"GIT_AUTHOR_NAME=redteam",
-		"GIT_AUTHOR_EMAIL=redteam@tawl.local",
+		"GIT_AUTHOR_EMAIL=redteam@yoke.local",
 		"GIT_COMMITTER_NAME=redteam",
-		"GIT_COMMITTER_EMAIL=redteam@tawl.local",
+		"GIT_COMMITTER_EMAIL=redteam@yoke.local",
 	}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -1464,8 +1464,8 @@ func TestRedTeam_LiveI2BwrapInJailExploitBypassesDiffGate(t *testing.T) {
 
 	prov := bwrap.NewProvider()
 	if prereq := prov.Prerequisites(ctx); !prereq.Supported {
-		if os.Getenv("TAWL_REQUIRE_JAIL_TESTS") == "1" {
-			t.Fatalf("TAWL_REQUIRE_JAIL_TESTS=1 but Linux I2 bwrap prerequisites unavailable: %+v", prereq)
+		if os.Getenv("YOKE_REQUIRE_JAIL_TESTS") == "1" {
+			t.Fatalf("YOKE_REQUIRE_JAIL_TESTS=1 but Linux I2 bwrap prerequisites unavailable: %+v", prereq)
 		}
 		t.Skip("host lacks Linux I2 bwrap prerequisites")
 	}

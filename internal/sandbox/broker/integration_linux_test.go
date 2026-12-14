@@ -23,13 +23,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter/opencode"
-	"github.com/tchoi2/tawl/internal/conformance/replaymodel"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/sandbox"
-	"github.com/tchoi2/tawl/internal/sandbox/broker"
-	"github.com/tchoi2/tawl/internal/sandbox/bwrap"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/adapter/opencode"
+	"github.com/tchoi2/yoke/internal/conformance/replaymodel"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/sandbox"
+	"github.com/tchoi2/yoke/internal/sandbox/broker"
+	"github.com/tchoi2/yoke/internal/sandbox/bwrap"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 const (
@@ -44,7 +44,7 @@ func TestMain(m *testing.M) {
 }
 
 // maybeRunBrokerTestProbe executes in-jail Go probe subcommands using the test
-// binary itself (already bind-mounted read-only at /run/tawl/jail-exec) so Go
+// binary itself (already bind-mounted read-only at /run/yoke/jail-exec) so Go
 // stdlib http.ProxyFromEnvironment and provider.NewOpenAIProvider are tested
 // natively inside the real bwrap jail with zero build latency.
 func maybeRunBrokerTestProbe() {
@@ -93,7 +93,7 @@ func runPolicyProbe(args []string) int {
 		out.DirectHostErr = "unexpectedly connected"
 	}
 
-	// 2. CONNECT 169.254.169.254:80 through broker.tawl.internal:18080 MUST return 403.
+	// 2. CONNECT 169.254.169.254:80 through broker.yoke.internal:18080 MUST return 403.
 	if c, err := net.DialTimeout("tcp", brokerHP, 3*time.Second); err != nil {
 		out.Error = "dial broker for CONNECT: " + err.Error()
 		emitJSON(out)
@@ -115,7 +115,7 @@ func runPolicyProbe(args []string) int {
 
 	// 3. Go stdlib http.Client with http.ProxyFromEnvironment:
 	//    (a) GET http://169.254.169.254/latest/meta-data/ -> 403 Forbidden.
-	//    (b) POST http://replay.tawl.internal/v1/chat/completions -> 200 OK via broker.
+	//    (b) POST http://replay.yoke.internal/v1/chat/completions -> 200 OK via broker.
 	client := &http.Client{
 		Transport: &http.Transport{
 			Proxy: http.ProxyFromEnvironment,
@@ -238,7 +238,7 @@ func requireBwrapPrereqs(t *testing.T, ctx context.Context) *bwrap.Provider {
 	prereqs := prov.Prerequisites(ctx)
 	if !prereqs.Supported {
 		msg := "host lacks Linux I2 prerequisites: " + prereqs.Detail
-		if os.Getenv("TAWL_REQUIRE_JAIL_TESTS") == "1" {
+		if os.Getenv("YOKE_REQUIRE_JAIL_TESTS") == "1" {
 			t.Fatal(msg)
 		}
 		t.Skip(msg)
@@ -368,7 +368,7 @@ func TestBwrapEgressBrokerPolicyAndIsolationRealKernel(t *testing.T) {
 	b, err := broker.StartEgressBroker(broker.Config{
 		SocketPath: brokerSock,
 		VirtualRoutes: map[string]*url.URL{
-			"replay.tawl.internal": replayURL,
+			"replay.yoke.internal": replayURL,
 		},
 	})
 	if err != nil {
@@ -397,7 +397,7 @@ func TestBwrapEgressBrokerPolicyAndIsolationRealKernel(t *testing.T) {
 			BrokerSocket:      brokerSock,
 			BrokerHost:        broker.DefaultVirtualHost,
 			BrokerPort:        broker.DefaultBridgePort,
-			VirtualHosts:      []string{"replay.tawl.internal"},
+			VirtualHosts:      []string{"replay.yoke.internal"},
 		},
 		Seccomp: sandbox.SeccompSpec{
 			Enabled:             true,
@@ -410,7 +410,7 @@ func TestBwrapEgressBrokerPolicyAndIsolationRealKernel(t *testing.T) {
 		probePolicySubcmd,
 		hostLn.Addr().String(),
 		net.JoinHostPort(broker.DefaultVirtualHost, strconv.Itoa(broker.DefaultBridgePort)),
-		"http://replay.tawl.internal/v1/chat/completions",
+		"http://replay.yoke.internal/v1/chat/completions",
 	})
 	if err != nil {
 		t.Fatalf("bwrap.Launch: %v", err)
@@ -442,9 +442,9 @@ func TestBwrapEgressBrokerPolicyAndIsolationRealKernel(t *testing.T) {
 		t.Fatalf("GET IMDS via HTTP_PROXY status = %d, want 403", parsed.GetIMDSStatus)
 	}
 	if parsed.ReplayStatus != http.StatusOK || !parsed.ReplayHasSSE {
-		t.Fatalf("Go http.ProxyFromEnvironment to replay.tawl.internal failed: status=%d hasSSE=%v", parsed.ReplayStatus, parsed.ReplayHasSSE)
+		t.Fatalf("Go http.ProxyFromEnvironment to replay.yoke.internal failed: status=%d hasSSE=%v", parsed.ReplayStatus, parsed.ReplayHasSSE)
 	}
-	if !strings.Contains(parsed.HostsContent, broker.DefaultVirtualHost) || !strings.Contains(parsed.HostsContent, "replay.tawl.internal") {
+	if !strings.Contains(parsed.HostsContent, broker.DefaultVirtualHost) || !strings.Contains(parsed.HostsContent, "replay.yoke.internal") {
 		t.Fatalf("synthetic /etc/hosts missing virtual hostnames: %q", parsed.HostsContent)
 	}
 
@@ -556,7 +556,7 @@ srv.serve_forever()
 
 	readyCtx, readyCancel := context.WithTimeout(ctx, 15*time.Second)
 	defer readyCancel()
-	if err := broker.WaitInboundReady(readyCtx, hostInboundSock, "http://inbound.tawl.internal/health"); err != nil {
+	if err := broker.WaitInboundReady(readyCtx, hostInboundSock, "http://inbound.yoke.internal/health"); err != nil {
 		t.Fatalf("WaitInboundReady: %v", err)
 	}
 
@@ -570,7 +570,7 @@ srv.serve_forever()
 
 	// Host HTTP requests over the inbound UDS bridge MUST succeed.
 	cli := broker.NewUnixHTTPClient(hostInboundSock, 5*time.Second)
-	resp, err := cli.Get("http://inbound.tawl.internal/hello")
+	resp, err := cli.Get("http://inbound.yoke.internal/hello")
 	if err != nil {
 		t.Fatalf("GET over inbound UDS: %v", err)
 	}
@@ -580,7 +580,7 @@ srv.serve_forever()
 		t.Fatalf("unexpected GET response: status=%d hdr=%q body=%q", resp.StatusCode, resp.Header.Get("X-Jail-Bridge"), string(rawGet))
 	}
 
-	postResp, err := cli.Post("http://inbound.tawl.internal/echo", "text/plain", strings.NewReader("bridge-body-123"))
+	postResp, err := cli.Post("http://inbound.yoke.internal/echo", "text/plain", strings.NewReader("bridge-body-123"))
 	if err != nil {
 		t.Fatalf("POST over inbound UDS: %v", err)
 	}
@@ -597,7 +597,7 @@ srv.serve_forever()
 }
 
 // ---------------------------------------------------------------------------
-// Test 3: Brokered replaymodel across all 3 harnesses (tawl-native, claude, opencode)
+// Test 3: Brokered replaymodel across all 3 harnesses (yoke-native, claude, opencode)
 // ---------------------------------------------------------------------------
 
 func TestBwrapBrokeredReplayModelThreeHarnessesRealKernel(t *testing.T) {
@@ -606,8 +606,8 @@ func TestBwrapBrokeredReplayModelThreeHarnessesRealKernel(t *testing.T) {
 
 	prov := requireBwrapPrereqs(t, ctx)
 
-	// Subtest 1: tawl-native OpenAI provider (ALWAYS runs on real-kernel Linux CI).
-	t.Run("tawl-native", func(t *testing.T) {
+	// Subtest 1: yoke-native OpenAI provider (ALWAYS runs on real-kernel Linux CI).
+	t.Run("yoke-native", func(t *testing.T) {
 		replaySrv, err := replaymodel.Start(replaymodel.Config{
 			Mode:    replaymodel.ModeReplay,
 			ModelID: "replay-gpt-5",
@@ -629,7 +629,7 @@ func TestBwrapBrokeredReplayModelThreeHarnessesRealKernel(t *testing.T) {
 			SocketPath:      brokerSock,
 			DefaultUpstream: replayURL,
 			VirtualRoutes: map[string]*url.URL{
-				"replay.tawl.internal": replayURL,
+				"replay.yoke.internal": replayURL,
 			},
 		})
 		if err != nil {
@@ -658,7 +658,7 @@ func TestBwrapBrokeredReplayModelThreeHarnessesRealKernel(t *testing.T) {
 				BrokerSocket:      brokerSock,
 				BrokerHost:        broker.DefaultVirtualHost,
 				BrokerPort:        broker.DefaultBridgePort,
-				VirtualHosts:      []string{"replay.tawl.internal"},
+				VirtualHosts:      []string{"replay.yoke.internal"},
 			},
 			Seccomp: sandbox.SeccompSpec{
 				Enabled:             true,
@@ -669,18 +669,18 @@ func TestBwrapBrokeredReplayModelThreeHarnessesRealKernel(t *testing.T) {
 		h, err := prov.Launch(ctx, spec, []string{
 			bwrap.InJailExecPath,
 			probeNativeSubcmd,
-			"http://replay.tawl.internal/v1",
+			"http://replay.yoke.internal/v1",
 			"replay-gpt-5",
 		})
 		if err != nil {
-			t.Fatalf("bwrap.Launch tawl-native probe: %v", err)
+			t.Fatalf("bwrap.Launch yoke-native probe: %v", err)
 		}
 		rb, _ := h.InspectProc()
 
 		res, err := h.Wait(ctx)
 		if err != nil || res.ExitCode != 0 {
 			t.Fatalf(
-				"tawl-native probe failed: rc=%d err=%v stdout=%q stderr=%q broker_allowed=%d broker_denied=%d broker_audit=%+v replay_reqs=%d",
+				"yoke-native probe failed: rc=%d err=%v stdout=%q stderr=%q broker_allowed=%d broker_denied=%d broker_audit=%+v replay_reqs=%d",
 				res.ExitCode, err, res.Stdout, res.Stderr,
 				b.AllowedCount(), b.DeniedCount(), b.AuditLog(), len(replaySrv.RecordedRequests()),
 			)
@@ -689,13 +689,13 @@ func TestBwrapBrokeredReplayModelThreeHarnessesRealKernel(t *testing.T) {
 		lines := strings.Split(strings.TrimSpace(res.Stdout), "\n")
 		var parsed nativeProbeResult
 		if err := json.Unmarshal([]byte(lines[len(lines)-1]), &parsed); err != nil {
-			t.Fatalf("parse tawl-native output: %v (stdout=%q)", err, res.Stdout)
+			t.Fatalf("parse yoke-native output: %v (stdout=%q)", err, res.Stdout)
 		}
-		t.Logf("tawl-native result: models=%v text=%q broker_allowed=%d replay_reqs=%d",
+		t.Logf("yoke-native result: models=%v text=%q broker_allowed=%d replay_reqs=%d",
 			parsed.DiscoveredModels, parsed.ResultText, b.AllowedCount(), len(replaySrv.RecordedRequests()))
 
 		if strings.TrimSpace(parsed.ResultText) == "" {
-			t.Fatalf("expected non-empty completion text from tawl-native")
+			t.Fatalf("expected non-empty completion text from yoke-native")
 		}
 		if b.AllowedCount() < 1 {
 			t.Fatalf("broker AllowedCount = %d, want >= 1", b.AllowedCount())
@@ -742,7 +742,7 @@ func TestBwrapBrokeredReplayModelThreeHarnessesRealKernel(t *testing.T) {
 			SocketPath:      brokerSock,
 			DefaultUpstream: replayURL,
 			VirtualRoutes: map[string]*url.URL{
-				"replay.tawl.internal": replayURL,
+				"replay.yoke.internal": replayURL,
 			},
 		})
 		if err != nil {
@@ -784,7 +784,7 @@ func TestBwrapBrokeredReplayModelThreeHarnessesRealKernel(t *testing.T) {
 				BrokerSocket:      brokerSock,
 				BrokerHost:        broker.DefaultVirtualHost,
 				BrokerPort:        broker.DefaultBridgePort,
-				VirtualHosts:      []string{"replay.tawl.internal"},
+				VirtualHosts:      []string{"replay.yoke.internal"},
 			},
 			Seccomp: sandbox.SeccompSpec{
 				Enabled:             true,
@@ -837,7 +837,7 @@ func TestBwrapBrokeredReplayModelThreeHarnessesRealKernel(t *testing.T) {
 	})
 
 	// Subtest 3: real `opencode serve` inside bwrap with BOTH outbound EgressBroker
-	// AND symmetric Inbound UDS Bridge (/run/tawl/inbound/serve.sock).
+	// AND symmetric Inbound UDS Bridge (/run/yoke/inbound/serve.sock).
 	t.Run("opencode", func(t *testing.T) {
 		ocBin, err := exec.LookPath("opencode")
 		if err != nil {
@@ -876,7 +876,7 @@ func TestBwrapBrokeredReplayModelThreeHarnessesRealKernel(t *testing.T) {
 			SocketPath:      brokerSock,
 			DefaultUpstream: replayURL,
 			VirtualRoutes: map[string]*url.URL{
-				"replay.tawl.internal": replayURL,
+				"replay.yoke.internal": replayURL,
 			},
 		})
 		if err != nil {
@@ -966,7 +966,7 @@ func TestBwrapBrokeredReplayModelThreeHarnessesRealKernel(t *testing.T) {
 				BrokerSocket:      brokerSock,
 				BrokerHost:        broker.DefaultVirtualHost,
 				BrokerPort:        broker.DefaultBridgePort,
-				VirtualHosts:      []string{"replay.tawl.internal"},
+				VirtualHosts:      []string{"replay.yoke.internal"},
 				InboundSocketDir:  inboundDir,
 				InboundSocketName: "serve.sock",
 				InboundTargetPort: inboundPort,
@@ -1000,7 +1000,7 @@ func TestBwrapBrokeredReplayModelThreeHarnessesRealKernel(t *testing.T) {
 		}
 
 		unixHTTP := broker.NewUnixHTTPClient(hostInboundSock, 30*time.Second)
-		const inboundBase = "http://inbound.tawl.internal"
+		const inboundBase = "http://inbound.yoke.internal"
 
 		if isV2 {
 			ocClient := opencode.NewClient(unixHTTP)

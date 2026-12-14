@@ -8,10 +8,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/orchestrator"
-	"github.com/tchoi2/tawl/internal/spec"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/orchestrator"
+	"github.com/tchoi2/yoke/internal/spec"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 type turnFenceAdapter struct {
@@ -33,7 +33,7 @@ func newTurnFenceAdapter() *turnFenceAdapter {
 
 func (a *turnFenceAdapter) Descriptor() adapter.HarnessDescriptor {
 	return adapter.HarnessDescriptor{
-		HarnessID:    "tawl-native",
+		HarnessID:    "yoke-native",
 		LoopLocation: adapter.LoopLocationWorkspace,
 		Slots: map[string]adapter.PolicySlotLevel{
 			"compact_at": adapter.SlotNative, "output_cap": adapter.SlotNative,
@@ -45,7 +45,7 @@ func (a *turnFenceAdapter) Descriptor() adapter.HarnessDescriptor {
 }
 
 func (a *turnFenceAdapter) StartOrWake(_ context.Context, req adapter.StartOrWakeReq) (adapter.StartOrWakeResp, error) {
-	return adapter.StartOrWakeResp{NativeSessionID: "ns_" + req.AgentID, SessionKey: "tawl-native:" + req.AgentID}, nil
+	return adapter.StartOrWakeResp{NativeSessionID: "ns_" + req.AgentID, SessionKey: "yoke-native:" + req.AgentID}, nil
 }
 
 func (a *turnFenceAdapter) RunTask(ctx context.Context, req adapter.RunTaskReq, sink adapter.EventSink) (adapter.TaskOutcome, error) {
@@ -151,7 +151,7 @@ func TestOrchestratorInterruptExpectedTurnFencing(t *testing.T) {
 		ID:      "agt_fence_1",
 		Name:    "fence-worker",
 		SpecRef: "coordinator",
-		Harness: "tawl-native",
+		Harness: "yoke-native",
 		WorkDir: workDir,
 		Prompt:  "turn 1 work",
 	})

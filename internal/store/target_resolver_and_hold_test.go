@@ -25,13 +25,13 @@ func TestResolveAgentTarget_PriorityAmbiguityAndExactOnly(t *testing.T) {
 		}
 	}
 
-	mustUpsert(Agent{ID: "agt_alpha1111", Name: "builder", Kind: "worker", Harness: "tawl-native", State: AgentStateIdleWarm, ActiveSessionID: "ses_owned_alpha"})
-	mustUpsert(Agent{ID: "agt_alpha2222", Name: "reviewer", Kind: "worker", Harness: "tawl-native", State: AgentStateSleeping, ActiveSessionID: "ses_owned_beta"})
-	mustUpsert(Agent{ID: "agt_unique999", Name: "dupname", Kind: "worker", Harness: "tawl-native", State: AgentStateIdleWarm})
-	mustUpsert(Agent{ID: "agt_retired01", Name: "dupname", Kind: "worker", Harness: "tawl-native", State: AgentStateRetired, RetiredAt: formatLeaseTime(now)})
-	mustUpsert(Agent{ID: "agt_onlyret01", Name: "old-only", Kind: "worker", Harness: "tawl-native", State: AgentStateRetired, RetiredAt: formatLeaseTime(now)})
-	mustUpsert(Agent{ID: "agt_dup_live1", Name: "shared", Kind: "worker", Harness: "tawl-native", State: AgentStateIdleWarm})
-	mustUpsert(Agent{ID: "agt_dup_live2", Name: "shared", Kind: "worker", Harness: "tawl-native", State: AgentStateSleeping})
+	mustUpsert(Agent{ID: "agt_alpha1111", Name: "builder", Kind: "worker", Harness: "yoke-native", State: AgentStateIdleWarm, ActiveSessionID: "ses_owned_alpha"})
+	mustUpsert(Agent{ID: "agt_alpha2222", Name: "reviewer", Kind: "worker", Harness: "yoke-native", State: AgentStateSleeping, ActiveSessionID: "ses_owned_beta"})
+	mustUpsert(Agent{ID: "agt_unique999", Name: "dupname", Kind: "worker", Harness: "yoke-native", State: AgentStateIdleWarm})
+	mustUpsert(Agent{ID: "agt_retired01", Name: "dupname", Kind: "worker", Harness: "yoke-native", State: AgentStateRetired, RetiredAt: formatLeaseTime(now)})
+	mustUpsert(Agent{ID: "agt_onlyret01", Name: "old-only", Kind: "worker", Harness: "yoke-native", State: AgentStateRetired, RetiredAt: formatLeaseTime(now)})
+	mustUpsert(Agent{ID: "agt_dup_live1", Name: "shared", Kind: "worker", Harness: "yoke-native", State: AgentStateIdleWarm})
+	mustUpsert(Agent{ID: "agt_dup_live2", Name: "shared", Kind: "worker", Harness: "yoke-native", State: AgentStateSleeping})
 
 	// 1. Exact ID resolves immediately (even when retired).
 	got, err := ds.ResolveAgentTarget("agt_onlyret01", ResolveAgentTargetOpts{RequireExact: true})
@@ -67,8 +67,8 @@ func TestResolveAgentTarget_PriorityAmbiguityAndExactOnly(t *testing.T) {
 	}
 
 	// 3b. Prefix prefers non-retired when retired agent shares prefix.
-	mustUpsert(Agent{ID: "agt_pref_live", Name: "pref-live", Kind: "worker", Harness: "tawl-native", State: AgentStateSleeping})
-	mustUpsert(Agent{ID: "agt_pref_ret", Name: "pref-ret", Kind: "worker", Harness: "tawl-native", State: AgentStateRetired, RetiredAt: formatLeaseTime(now)})
+	mustUpsert(Agent{ID: "agt_pref_live", Name: "pref-live", Kind: "worker", Harness: "yoke-native", State: AgentStateSleeping})
+	mustUpsert(Agent{ID: "agt_pref_ret", Name: "pref-ret", Kind: "worker", Harness: "yoke-native", State: AgentStateRetired, RetiredAt: formatLeaseTime(now)})
 	got, err = ds.ResolveAgentTarget("agt_pref_", ResolveAgentTargetOpts{})
 	if err != nil || got.ID != "agt_pref_live" {
 		t.Fatalf("prefix prefers non-retired: got=%+v err=%v", got, err)
@@ -129,9 +129,9 @@ func TestResolveAgentTarget_PriorityAmbiguityAndExactOnly(t *testing.T) {
 	}
 
 	// 8. S1: RequireExact=true refuses when a legacy agent's exact name collides with another agent's ID prefix or ses_ ID.
-	mustUpsert(Agent{ID: "agt_victim_1234", Name: "victim", Kind: "worker", Harness: "tawl-native", State: AgentStateSleeping, ActiveSessionID: "ses_victim_001"})
-	mustUpsert(Agent{ID: "agt_evil_prefix", Name: "agt_victim", Kind: "worker", Harness: "tawl-native", State: AgentStateSleeping})
-	mustUpsert(Agent{ID: "agt_evil_ses", Name: "ses_victim_001", Kind: "worker", Harness: "tawl-native", State: AgentStateSleeping})
+	mustUpsert(Agent{ID: "agt_victim_1234", Name: "victim", Kind: "worker", Harness: "yoke-native", State: AgentStateSleeping, ActiveSessionID: "ses_victim_001"})
+	mustUpsert(Agent{ID: "agt_evil_prefix", Name: "agt_victim", Kind: "worker", Harness: "yoke-native", State: AgentStateSleeping})
+	mustUpsert(Agent{ID: "agt_evil_ses", Name: "ses_victim_001", Kind: "worker", Harness: "yoke-native", State: AgentStateSleeping})
 	if _, err := ds.ResolveAgentTarget("agt_victim", ResolveAgentTargetOpts{RequireExact: true}); !errors.Is(err, ErrAmbiguousRef) {
 		t.Fatalf("RequireExact name/prefix collision err=%v, want ErrAmbiguousRef", err)
 	}

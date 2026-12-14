@@ -14,10 +14,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/spec"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/spec"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 type fakeC4Provider struct {
@@ -462,7 +462,7 @@ func TestRolloverHarnessSwitchRespectsStickySpecPin(t *testing.T) {
 	if err := os.MkdirAll(specsDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	dualV1 := `api_version = "fabric.tawl/v1"
+	dualV1 := `api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 [metadata]
 name = "dual-role"
@@ -477,7 +477,7 @@ permission_mode = "default"
 allow = ["read"]
 deny = ["bash"]
 `
-	ccOnly := `api_version = "fabric.tawl/v1"
+	ccOnly := `api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 [metadata]
 name = "cc-only"
@@ -668,7 +668,7 @@ func TestCrossHarnessDelegationGuardrailsNoCredLeakAndCappedParentReport(t *test
 	ocAdp.mu.Lock()
 	wReq := ocAdp.wakes[0]
 	ocAdp.mu.Unlock()
-	for _, secretKey := range []string{"ANTHROPIC_API_KEY", "OPENCODE_SERVER_PASSWORD", "TAWL_TOKEN", "OPENAI_API_KEY", "GEMINI_API_KEY"} {
+	for _, secretKey := range []string{"ANTHROPIC_API_KEY", "OPENCODE_SERVER_PASSWORD", "YOKE_TOKEN", "OPENAI_API_KEY", "GEMINI_API_KEY"} {
 		if !slices.Contains(wReq.BlockedEnv, secretKey) {
 			t.Fatalf("expected %s in cross-harness worker BlockedEnv, got %v", secretKey, wReq.BlockedEnv)
 		}

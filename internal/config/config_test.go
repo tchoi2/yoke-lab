@@ -41,19 +41,19 @@ trusted_cidrs = ["192.168.1.0/24", "192.168.9.0/24"]
 	}
 }
 
-func TestRemoteServersAndTawlServerEnv(t *testing.T) {
+func TestRemoteServersAndYokeServerEnv(t *testing.T) {
 	dir := t.TempDir()
 	p := filepath.Join(dir, "config.toml")
 	if err := os.WriteFile(p, []byte(`
 [[remote_servers]]
 name = "devbox"
 url = "https://devbox.example.ts.net:7070"
-token_env = "DEVBOX_TAWL_TOKEN"
+token_env = "DEVBOX_YOKE_TOKEN"
 `), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("TAWL_SERVER", "https://other:7070")
-	t.Setenv("DEVBOX_TAWL_TOKEN", "abc")
+	t.Setenv("YOKE_SERVER", "https://other:7070")
+	t.Setenv("DEVBOX_YOKE_TOKEN", "abc")
 	cfg, err := Load(p)
 	if err != nil {
 		t.Fatal(err)
@@ -201,7 +201,7 @@ func TestViewProfilesDirConfig(t *testing.T) {
 	if err := os.WriteFile(p, []byte("model = \"gemini-4-neon\"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("TAWL_VIEW_PROFILES_DIR", "")
+	t.Setenv("YOKE_VIEW_PROFILES_DIR", "")
 
 	// Default resolves to <configDir>/views when unset in config.toml.
 	cfg, err := Load(p)
@@ -228,7 +228,7 @@ func TestViewProfilesDirConfig(t *testing.T) {
 
 	// Env var overrides config.toml.
 	envDir := filepath.Join(dir, "env-views")
-	t.Setenv("TAWL_VIEW_PROFILES_DIR", envDir)
+	t.Setenv("YOKE_VIEW_PROFILES_DIR", envDir)
 	cfg3, err := Load(p)
 	if err != nil {
 		t.Fatal(err)
@@ -543,8 +543,8 @@ func TestResolveDriverEnv(t *testing.T) {
 		"BACKEND_TOKEN":   "tok-123",
 		"CLOUD_PROJECT":   "proj-a",
 		"UNRELATED_HOST":  "must-not-leak",
-		"TAWL_AUTH_TOKEN": "daemon-secret-must-strip",
-		"TAWL_SOCKET":     "/run/tawl/api.sock",
+		"YOKE_AUTH_TOKEN": "daemon-secret-must-strip",
+		"YOKE_SOCKET":     "/run/yoke/api.sock",
 		"OVERRIDE_ME":     "from-host",
 	}
 	lookup := func(k string) (string, bool) {
@@ -558,14 +558,14 @@ func TestResolveDriverEnv(t *testing.T) {
 		Env: map[string]string{
 			"STATIC_KEY":      "static-val",
 			"OVERRIDE_ME":     "from-config",
-			"TAWL_AUTH_TOKEN": "still-must-strip",
+			"YOKE_AUTH_TOKEN": "still-must-strip",
 		},
 		EnvFrom: []string{
 			"BACKEND_TOKEN",
 			"CLOUD_PROJECT",
 			"MISSING_VAR",
-			"TAWL_AUTH_TOKEN",
-			"TAWL_SOCKET",
+			"YOKE_AUTH_TOKEN",
+			"YOKE_SOCKET",
 			"OVERRIDE_ME",
 		},
 	}
@@ -581,9 +581,9 @@ func TestResolveDriverEnv(t *testing.T) {
 		t.Fatalf("ResolveDriverEnv got %v, want %v", got, want)
 	}
 
-	// Verify nil lookup falls back to process env + ~/.config/tawl/env cleanly.
+	// Verify nil lookup falls back to process env + ~/.config/yoke/env cleanly.
 	cfgDir := t.TempDir()
-	t.Setenv("TAWL_CONFIG", filepath.Join(cfgDir, "config.toml"))
+	t.Setenv("YOKE_CONFIG", filepath.Join(cfgDir, "config.toml"))
 	if err := os.WriteFile(filepath.Join(cfgDir, "env"), []byte("FROM_ENV_FILE=file-secret\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -646,17 +646,17 @@ func TestReadAuthTokenFileAndLoadFromEnv(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Valid 0600 file trims whitespace and loads via TAWL_AUTH_TOKEN_FILE.
+	// 1. Valid 0600 file trims whitespace and loads via YOKE_AUTH_TOKEN_FILE.
 	tokPath := filepath.Join(dir, "token.secret")
 	if err := os.WriteFile(tokPath, []byte("  tok-from-file-123  \n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("TAWL_AUTH_TOKEN", "stale-env-token")
-	t.Setenv("TAWL_AUTH_TOKEN_FILE", tokPath)
+	t.Setenv("YOKE_AUTH_TOKEN", "stale-env-token")
+	t.Setenv("YOKE_AUTH_TOKEN_FILE", tokPath)
 
 	cfg, err := Load(cfgPath)
 	if err != nil {
-		t.Fatalf("Load(0600 TAWL_AUTH_TOKEN_FILE): %v", err)
+		t.Fatalf("Load(0600 YOKE_AUTH_TOKEN_FILE): %v", err)
 	}
 	if cfg.AuthToken != "tok-from-file-123" {
 		t.Fatalf("cfg.AuthToken = %q, want %q", cfg.AuthToken, "tok-from-file-123")
@@ -671,7 +671,7 @@ func TestReadAuthTokenFileAndLoadFromEnv(t *testing.T) {
 			t.Fatalf("expected ReadAuthTokenFile to reject mode %04o", badPerm)
 		}
 		if _, err := Load(cfgPath); err == nil {
-			t.Fatalf("expected config.Load to fail closed on mode %04o TAWL_AUTH_TOKEN_FILE", badPerm)
+			t.Fatalf("expected config.Load to fail closed on mode %04o YOKE_AUTH_TOKEN_FILE", badPerm)
 		}
 	}
 
@@ -697,7 +697,7 @@ func TestReadAuthTokenFileAndLoadFromEnv(t *testing.T) {
 
 func TestDefaultSocketPathIsolatedPerDataDir(t *testing.T) {
 	xdgRun := t.TempDir()
-	t.Setenv("TAWL_SOCKET", "")
+	t.Setenv("YOKE_SOCKET", "")
 	t.Setenv("XDG_RUNTIME_DIR", xdgRun)
 
 	homeA := t.TempDir()
@@ -705,7 +705,7 @@ func TestDefaultSocketPathIsolatedPerDataDir(t *testing.T) {
 
 	t.Setenv("HOME", homeA)
 	t.Setenv("XDG_DATA_HOME", filepath.Join(homeA, ".local", "share"))
-	t.Setenv("TAWL_HOME", "")
+	t.Setenv("YOKE_HOME", "")
 	cfgA := Default()
 
 	t.Setenv("HOME", homeB)
@@ -715,7 +715,7 @@ func TestDefaultSocketPathIsolatedPerDataDir(t *testing.T) {
 	if cfgA.SocketPath == cfgB.SocketPath {
 		t.Fatalf("isolated HOME daemons collided on same SocketPath %q", cfgA.SocketPath)
 	}
-	defaultShared := filepath.Join(xdgRun, "tawl", "api.sock")
+	defaultShared := filepath.Join(xdgRun, "yoke", "api.sock")
 	if cfgA.SocketPath == defaultShared || cfgB.SocketPath == defaultShared {
 		t.Fatalf("isolated HOME daemon used shared primary socket %q (A=%q B=%q)", defaultShared, cfgA.SocketPath, cfgB.SocketPath)
 	}

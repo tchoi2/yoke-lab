@@ -7,7 +7,7 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/tchoi2/tawl/internal/testutil/fakemodel"
+	"github.com/tchoi2/yoke/internal/testutil/fakemodel"
 )
 
 func main() {

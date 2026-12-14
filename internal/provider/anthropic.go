@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 type AnthropicProvider struct {
@@ -46,7 +46,7 @@ func (a *AnthropicProvider) GenerateStream(ctx context.Context, req GenerateRequ
 		apiKey = strings.TrimSpace(a.apiKeyFn())
 	}
 	if apiKey == "" {
-		return GenerateResult{}, fmt.Errorf("ANTHROPIC_API_KEY is not set (configure in Web UI Settings -> Provider Keys or ~/.config/tawl/env)")
+		return GenerateResult{}, fmt.Errorf("ANTHROPIC_API_KEY is not set (configure in Web UI Settings -> Provider Keys or ~/.config/yoke/env)")
 	}
 
 	if req.TimeoutSec > 0 {

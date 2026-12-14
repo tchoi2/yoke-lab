@@ -9,7 +9,7 @@ type builtinPresetDef struct {
 var builtinPresets = []builtinPresetDef{
 	{
 		name: "coordinator",
-		toml: `api_version = "fabric.tawl/v1"
+		toml: `api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 
 [metadata]
@@ -17,7 +17,7 @@ name = "coordinator"
 description = "Standing multi-owner coordinator role"
 
 [execution]
-harnesses = ["claude-code", "opencode", "tawl-native"]
+harnesses = ["claude-code", "opencode", "yoke-native"]
 default_model = "opus"
 min_isolation = "I0"
 may_spawn = true
@@ -77,7 +77,7 @@ allow = ["read", "grep", "glob"]
 	},
 	{
 		name: "owner",
-		toml: `api_version = "fabric.tawl/v1"
+		toml: `api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 
 [metadata]
@@ -85,7 +85,7 @@ name = "owner"
 description = "Durable feature or topic owner"
 
 [execution]
-harnesses = ["claude-code", "opencode", "tawl-native"]
+harnesses = ["claude-code", "opencode", "yoke-native"]
 default_model = "sonnet"
 min_isolation = "I2"
 may_spawn = true
@@ -152,7 +152,7 @@ allow = ["read", "write", "edit", "bash", "view_image"]
 	},
 	{
 		name: "steward",
-		toml: `api_version = "fabric.tawl/v1"
+		toml: `api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 
 [metadata]
@@ -160,7 +160,7 @@ name = "steward"
 description = "Standing area steward managing workers and scouts"
 
 [execution]
-harnesses = ["claude-code", "opencode", "tawl-native"]
+harnesses = ["claude-code", "opencode", "yoke-native"]
 default_model = "sonnet"
 min_isolation = "I2"
 may_spawn = true
@@ -224,7 +224,7 @@ allow = ["read", "write", "edit", "bash"]
 	},
 	{
 		name: "worker",
-		toml: `api_version = "fabric.tawl/v1"
+		toml: `api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 
 [metadata]
@@ -232,7 +232,7 @@ name = "worker"
 description = "Focused leaf task execution worker"
 
 [execution]
-harnesses = ["claude-code", "opencode", "tawl-native"]
+harnesses = ["claude-code", "opencode", "yoke-native"]
 default_model = "sonnet"
 min_isolation = "I2"
 may_spawn = false
@@ -285,7 +285,7 @@ allow = ["read", "write", "edit", "bash"]
 	},
 	{
 		name: "scout",
-		toml: `api_version = "fabric.tawl/v1"
+		toml: `api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 
 [metadata]
@@ -293,7 +293,7 @@ name = "scout"
 description = "Fast read-only research and query scout"
 
 [execution]
-harnesses = ["claude-code", "opencode", "tawl-native"]
+harnesses = ["claude-code", "opencode", "yoke-native"]
 default_model = "haiku"
 min_isolation = "I0"
 may_spawn = false
@@ -344,7 +344,7 @@ deny = ["write", "edit", "bash"]
 	},
 	{
 		name: "reviewer",
-		toml: `api_version = "fabric.tawl/v1"
+		toml: `api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 
 [metadata]
@@ -352,7 +352,7 @@ name = "reviewer"
 description = "Read-only code and design reviewer"
 
 [execution]
-harnesses = ["claude-code", "opencode", "tawl-native"]
+harnesses = ["claude-code", "opencode", "yoke-native"]
 default_model = "sonnet"
 min_isolation = "I0"
 may_spawn = false

@@ -20,16 +20,16 @@ import (
 	"sync"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/api"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/orchestrator"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/sessionmanager"
-	"github.com/tchoi2/tawl/internal/spec"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/tools"
-	"github.com/tchoi2/tawl/internal/web"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/api"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/orchestrator"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/sessionmanager"
+	"github.com/tchoi2/yoke/internal/spec"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/tools"
+	"github.com/tchoi2/yoke/internal/web"
 )
 
 type noopProv struct{}
@@ -165,20 +165,20 @@ func doJSON(method, url string, body any, bearer string) *http.Response {
 
 func main() {
 	root := flag.String("root", "", "isolated temp workspace root")
-	tawlBin := flag.String("tawl-bin", "", "path to compiled tawl binary")
+	yokeBin := flag.String("yoke-bin", "", "path to compiled yoke binary")
 	flag.Parse()
-	if *root == "" || *tawlBin == "" {
-		log.Fatal("--root and --tawl-bin are required")
+	if *root == "" || *yokeBin == "" {
+		log.Fatal("--root and --yoke-bin are required")
 	}
 
 	fmt.Println("=== M2 Phase 2 Slice P2-2 + S1: Orchestrator Control, Guardrails & Approval Integrity Live Demo ===")
 	demo1StickySpecPinAcrossRestart(filepath.Join(*root, "s1"))
 	demo2GuardrailsAndCarvedBudgetReturn(filepath.Join(*root, "s2"))
 	demo3ControlVerbsAndSteerFallback(filepath.Join(*root, "s3"))
-	demo4ApprovalsCLIAndSingleRoute(filepath.Join(*root, "s4"), *tawlBin)
+	demo4ApprovalsCLIAndSingleRoute(filepath.Join(*root, "s4"), *yokeBin)
 	demo5TCPBearerApprovalGuard(filepath.Join(*root, "s5"))
 	demo6BlockedRoutingThroughOutbox(filepath.Join(*root, "s6"))
-	demo7S1ApprovalIntegrityAndSelfApproveBlocked(filepath.Join(*root, "s7"), *tawlBin)
+	demo7S1ApprovalIntegrityAndSelfApproveBlocked(filepath.Join(*root, "s7"), *yokeBin)
 	fmt.Println("=== ALL 7 P2-2 + S1 ORCHESTRATOR CONTROL SCENARIOS PASSED ===")
 }
 
@@ -186,7 +186,7 @@ func demo1StickySpecPinAcrossRestart(dir string) {
 	specsDir := filepath.Join(dir, "specs")
 	must(os.MkdirAll(specsDir, 0o755), "mkdir specs")
 	specFile := filepath.Join(specsDir, "auditor.toml")
-	v1 := "api_version = \"fabric.tawl/v1\"\nkind = \"AgentSpec\"\n[metadata]\nname = \"auditor\"\n[execution]\nharnesses = [\"tawl-native\"]\ndefault_model = \"model-v1\"\nmin_isolation = \"I0\"\nmay_spawn = false\n[payload]\npermission_mode = \"plan\"\n[payload.tools]\nallow = [\"read\"]\ndeny = [\"bash\"]\n"
+	v1 := "api_version = \"fabric.yoke/v1\"\nkind = \"AgentSpec\"\n[metadata]\nname = \"auditor\"\n[execution]\nharnesses = [\"yoke-native\"]\ndefault_model = \"model-v1\"\nmin_isolation = \"I0\"\nmay_spawn = false\n[payload]\npermission_mode = \"plan\"\n[payload.tools]\nallow = [\"read\"]\ndeny = [\"bash\"]\n"
 	must(os.WriteFile(specFile, []byte(v1), 0o600), "write v1")
 
 	dbPath := filepath.Join(dir, "daemon.db")
@@ -194,7 +194,7 @@ func demo1StickySpecPinAcrossRestart(dir string) {
 	must(err, "open ds1")
 	idx1, err := spec.NewIndexWithBlobStore(specsDir, ds1)
 	must(err, "idx1")
-	adp1 := newDemoAdapter("tawl-native", true)
+	adp1 := newDemoAdapter("yoke-native", true)
 	o1, err := orchestrator.New(orchestrator.Config{
 		Store: ds1, Driver: orchestrator.NewLocalPlacementDriver(ds1, dir, adp1),
 		SpecIndex: idx1, RuntimeIsolation: "I1",
@@ -203,7 +203,7 @@ func demo1StickySpecPinAcrossRestart(dir string) {
 	must(err, "new o1")
 	_, err = o1.Leader().TryAcquire(time.Now().UTC())
 	must(err, "acquire o1")
-	res, err := o1.SpawnManagedAgent(context.Background(), orchestrator.SpawnRequest{ID: "aud-1", SpecRef: "auditor", Harness: "tawl-native", WorkDir: dir})
+	res, err := o1.SpawnManagedAgent(context.Background(), orchestrator.SpawnRequest{ID: "aud-1", SpecRef: "auditor", Harness: "yoke-native", WorkDir: dir})
 	must(err, "spawn aud-1")
 	o1.Stop()
 	must(ds1.Close(), "close ds1")
@@ -216,7 +216,7 @@ func demo1StickySpecPinAcrossRestart(dir string) {
 	defer ds2.Close()
 	idx2, err := spec.NewIndexWithBlobStore(specsDir, ds2)
 	must(err, "idx2")
-	adp2 := newDemoAdapter("tawl-native", true)
+	adp2 := newDemoAdapter("yoke-native", true)
 	o2, err := orchestrator.New(orchestrator.Config{
 		Store: ds2, Driver: orchestrator.NewLocalPlacementDriver(ds2, dir, adp2),
 		SpecIndex: idx2, RuntimeIsolation: "I1", TickInterval: 20 * time.Millisecond,
@@ -242,7 +242,7 @@ func demo1StickySpecPinAcrossRestart(dir string) {
 func demo2GuardrailsAndCarvedBudgetReturn(dir string) {
 	specsDir := filepath.Join(dir, "specs")
 	must(os.MkdirAll(specsDir, 0o755), "mkdir specs")
-	leadSpec := "api_version = \"fabric.tawl/v1\"\nkind = \"AgentSpec\"\n[metadata]\nname = \"lead\"\n[execution]\nharnesses = [\"tawl-native\"]\nmin_isolation = \"I0\"\nmay_spawn = true\nmax_depth = 4\n[execution.max_fanout]\nactive = 2\ntotal = 10\n[execution.budget]\nusd_per_task = 20.0\ncarve_from_parent = true\n"
+	leadSpec := "api_version = \"fabric.yoke/v1\"\nkind = \"AgentSpec\"\n[metadata]\nname = \"lead\"\n[execution]\nharnesses = [\"yoke-native\"]\nmin_isolation = \"I0\"\nmay_spawn = true\nmax_depth = 4\n[execution.max_fanout]\nactive = 2\ntotal = 10\n[execution.budget]\nusd_per_task = 20.0\ncarve_from_parent = true\n"
 	must(os.WriteFile(filepath.Join(specsDir, "lead.toml"), []byte(leadSpec), 0o600), "write lead")
 
 	cfg := config.Default()
@@ -254,7 +254,7 @@ func demo2GuardrailsAndCarvedBudgetReturn(dir string) {
 	mgr, err := sessionmanager.New(cfg, ds, noopProv{})
 	must(err, "mgr")
 	defer mgr.Close()
-	adp := newDemoAdapter("tawl-native", true)
+	adp := newDemoAdapter("yoke-native", true)
 	orch, err := orchestrator.New(orchestrator.Config{
 		Store: ds, Driver: orchestrator.NewLocalPlacementDriver(ds, dir, adp),
 		SpecIndex: mgr.SpecIndex(), Descriptors: mgr.DescriptorCatalog(),
@@ -273,20 +273,20 @@ func demo2GuardrailsAndCarvedBudgetReturn(dir string) {
 	cli := api.NewRemoteClient(ts.URL, "")
 	ctx := context.Background()
 
-	_, err = cli.SpawnManagedAgent(ctx, api.CreateAgentRequest{SpecRef: "lead", RegisterExternalAgentReq: store.RegisterExternalAgentReq{ID: "gp", Harness: "tawl-native"}})
+	_, err = cli.SpawnManagedAgent(ctx, api.CreateAgentRequest{SpecRef: "lead", RegisterExternalAgentReq: store.RegisterExternalAgentReq{ID: "gp", Harness: "yoke-native"}})
 	must(err, "spawn gp")
-	_, err = cli.SpawnManagedAgent(ctx, api.CreateAgentRequest{SpecRef: "lead", BudgetUSD: 10, RegisterExternalAgentReq: store.RegisterExternalAgentReq{ID: "p", Harness: "tawl-native", ParentID: "gp"}})
+	_, err = cli.SpawnManagedAgent(ctx, api.CreateAgentRequest{SpecRef: "lead", BudgetUSD: 10, RegisterExternalAgentReq: store.RegisterExternalAgentReq{ID: "p", Harness: "yoke-native", ParentID: "gp"}})
 	must(err, "spawn p")
-	_, err = cli.SpawnManagedAgent(ctx, api.CreateAgentRequest{SpecRef: "scout", BudgetUSD: 4, RegisterExternalAgentReq: store.RegisterExternalAgentReq{ID: "c", Harness: "tawl-native", ParentID: "p"}})
+	_, err = cli.SpawnManagedAgent(ctx, api.CreateAgentRequest{SpecRef: "scout", BudgetUSD: 4, RegisterExternalAgentReq: store.RegisterExternalAgentReq{ID: "c", Harness: "yoke-native", ParentID: "p"}})
 	must(err, "spawn c")
 
-	rForb := doJSON(http.MethodPost, ts.URL+"/v1/agents", map[string]any{"managed": true, "id": "bad-sc", "spec_ref": "scout", "parent_id": "c", "harness": "tawl-native"}, "")
+	rForb := doJSON(http.MethodPost, ts.URL+"/v1/agents", map[string]any{"managed": true, "id": "bad-sc", "spec_ref": "scout", "parent_id": "c", "harness": "yoke-native"}, "")
 	_ = rForb.Body.Close()
-	rBud := doJSON(http.MethodPost, ts.URL+"/v1/agents", map[string]any{"managed": true, "id": "bad-bud", "spec_ref": "scout", "parent_id": "p", "harness": "tawl-native", "budget_usd": 9}, "")
+	rBud := doJSON(http.MethodPost, ts.URL+"/v1/agents", map[string]any{"managed": true, "id": "bad-bud", "spec_ref": "scout", "parent_id": "p", "harness": "yoke-native", "budget_usd": 9}, "")
 	_ = rBud.Body.Close()
-	_, err = cli.SpawnManagedAgent(ctx, api.CreateAgentRequest{SpecRef: "scout", BudgetUSD: 1, RegisterExternalAgentReq: store.RegisterExternalAgentReq{ID: "c2", Harness: "tawl-native", ParentID: "p"}})
+	_, err = cli.SpawnManagedAgent(ctx, api.CreateAgentRequest{SpecRef: "scout", BudgetUSD: 1, RegisterExternalAgentReq: store.RegisterExternalAgentReq{ID: "c2", Harness: "yoke-native", ParentID: "p"}})
 	must(err, "spawn c2")
-	rRate := doJSON(http.MethodPost, ts.URL+"/v1/agents", map[string]any{"managed": true, "id": "bad-rate", "spec_ref": "scout", "parent_id": "gp", "harness": "tawl-native", "budget_usd": 1}, "")
+	rRate := doJSON(http.MethodPost, ts.URL+"/v1/agents", map[string]any{"managed": true, "id": "bad-rate", "spec_ref": "scout", "parent_id": "gp", "harness": "yoke-native", "budget_usd": 1}, "")
 	_ = rRate.Body.Close()
 
 	// Record partial spend ($1.50 on c, $2.00 on p), then cascade retire p -> gp allocated MUST become $3.50!
@@ -313,7 +313,7 @@ func demo3ControlVerbsAndSteerFallback(dir string) {
 	must(err, "mgr")
 	defer mgr.Close()
 
-	steerAdp := newDemoAdapter("tawl-native", true)
+	steerAdp := newDemoAdapter("yoke-native", true)
 	noSteerAdp := newDemoAdapter("opencode", false)
 	started := make(chan string, 4)
 	release := make(chan struct{})
@@ -348,7 +348,7 @@ func demo3ControlVerbsAndSteerFallback(dir string) {
 	cli := api.NewRemoteClient(ts.URL, "")
 	ctx := context.Background()
 
-	_, err = cli.SpawnManagedAgent(ctx, api.CreateAgentRequest{SpecRef: "coordinator", Prompt: "run", RegisterExternalAgentReq: store.RegisterExternalAgentReq{ID: "a-steer", Harness: "tawl-native"}})
+	_, err = cli.SpawnManagedAgent(ctx, api.CreateAgentRequest{SpecRef: "coordinator", Prompt: "run", RegisterExternalAgentReq: store.RegisterExternalAgentReq{ID: "a-steer", Harness: "yoke-native"}})
 	must(err, "spawn a-steer")
 	_, err = cli.SpawnManagedAgent(ctx, api.CreateAgentRequest{SpecRef: "coordinator", Prompt: "run", RegisterExternalAgentReq: store.RegisterExternalAgentReq{ID: "a-nosteer", Harness: "opencode"}})
 	must(err, "spawn a-nosteer")
@@ -374,7 +374,7 @@ func demo3ControlVerbsAndSteerFallback(dir string) {
 		s1.EffectiveMode, s1.DeliveredMidTurn, s2.EffectiveMode, s2.DeliveredMidTurn, ct.Status)
 }
 
-func demo4ApprovalsCLIAndSingleRoute(dir, tawlBin string) {
+func demo4ApprovalsCLIAndSingleRoute(dir, yokeBin string) {
 	cfg := config.Default()
 	cfg.DataDir = filepath.Join(dir, "data")
 	cfg.SocketPath = filepath.Join(dir, "api.sock")
@@ -384,7 +384,7 @@ func demo4ApprovalsCLIAndSingleRoute(dir, tawlBin string) {
 	mgr, err := sessionmanager.New(cfg, ds, noopProv{})
 	must(err, "mgr")
 	defer mgr.Close()
-	adp := newDemoAdapter("tawl-native", true)
+	adp := newDemoAdapter("yoke-native", true)
 	orch, err := orchestrator.New(orchestrator.Config{
 		Store: ds, Driver: orchestrator.NewLocalPlacementDriver(ds, dir, adp),
 		SpecIndex: mgr.SpecIndex(), Descriptors: mgr.DescriptorCatalog(),
@@ -403,7 +403,7 @@ func demo4ApprovalsCLIAndSingleRoute(dir, tawlBin string) {
 	defer ts.Close()
 
 	now := time.Now().UTC()
-	must(ds.UpsertManagedAgent(store.Agent{ID: "agt-cli", Name: "cli", Kind: "worker", Harness: "tawl-native", State: store.AgentStateActive}, "", dir, now), "seed agt-cli")
+	must(ds.UpsertManagedAgent(store.Agent{ID: "agt-cli", Name: "cli", Kind: "worker", Harness: "yoke-native", State: store.AgentStateActive}, "", dir, now), "seed agt-cli")
 	fence, _ := orch.Leader().Fence()
 	app, err := orch.HandleBlocked(context.Background(), fence, adapter.Event{
 		Layer: adapter.LayerLifecycle, Type: "agent.blocked", AgentID: "agt-cli",
@@ -412,18 +412,18 @@ func demo4ApprovalsCLIAndSingleRoute(dir, tawlBin string) {
 	must(err, "handle blocked")
 
 	runCLI := func(args ...string) string {
-		cmd := exec.Command(tawlBin, args...)
-		cmd.Env = append(os.Environ(), "TAWL_SOCKET="+cfg.SocketPath, "TAWL_HOME="+cfg.DataDir)
+		cmd := exec.Command(yokeBin, args...)
+		cmd.Env = append(os.Environ(), "YOKE_SOCKET="+cfg.SocketPath, "YOKE_HOME="+cfg.DataDir)
 		out, err := cmd.CombinedOutput()
 		if err != nil {
-			log.Fatalf("tawl %v failed: %v\n%s", args, err, string(out))
+			log.Fatalf("yoke %v failed: %v\n%s", args, err, string(out))
 		}
 		return strings.TrimSpace(string(out))
 	}
 
 	lsOut := runCLI("approvals", "ls", "--json")
 	if !strings.Contains(lsOut, app.Nonce) {
-		log.Fatalf("tawl approvals ls missing nonce: %s", lsOut)
+		log.Fatalf("yoke approvals ls missing nonce: %s", lsOut)
 	}
 	resOut := runCLI("approvals", "resolve", app.Nonce, "--decision", "allow")
 	if !strings.Contains(resOut, "decision=allow") || !strings.Contains(resOut, "approver=unix:") || !strings.Contains(resOut, ":surface=cli") {
@@ -436,7 +436,7 @@ func demo4ApprovalsCLIAndSingleRoute(dir, tawlBin string) {
 	if rReplay.StatusCode != 409 || rPerm.StatusCode != 404 {
 		log.Fatalf("single approval route mismatch: replay=%d perm404=%d", rReplay.StatusCode, rPerm.StatusCode)
 	}
-	fmt.Printf("[PASS 4/7] Single approval route & real CLI over 0600 api.sock: `tawl approvals ls` + `tawl approvals resolve` succeeded (%s), replay->%d, /v1/permissions/->%d\n",
+	fmt.Printf("[PASS 4/7] Single approval route & real CLI over 0600 api.sock: `yoke approvals ls` + `yoke approvals resolve` succeeded (%s), replay->%d, /v1/permissions/->%d\n",
 		resOut, rReplay.StatusCode, rPerm.StatusCode)
 }
 
@@ -504,7 +504,7 @@ func demo6BlockedRoutingThroughOutbox(dir string) {
 	var reasons []string
 	var brokerErr error
 	o, err := orchestrator.New(orchestrator.Config{
-		Store: ds, Driver: orchestrator.NewLocalPlacementDriver(ds, dir, newDemoAdapter("tawl-native", true)),
+		Store: ds, Driver: orchestrator.NewLocalPlacementDriver(ds, dir, newDemoAdapter("yoke-native", true)),
 		Now: nowFn, BlockedTimeout: 20 * time.Second,
 		Leader: orchestrator.LeaderConfig{InstanceID: "s6", LeaseTTL: time.Hour, Now: nowFn},
 		OnBlockedNotice: func(_ context.Context, payload json.RawMessage) error {
@@ -558,9 +558,9 @@ func demo6BlockedRoutingThroughOutbox(dir string) {
 	fmt.Printf("[PASS 6/7] D2.6 blocked routing through transactional outbox: dispatched all 4 escalations (%s)\n", strings.Join(reasons, ", "))
 }
 
-func demo7S1ApprovalIntegrityAndSelfApproveBlocked(dir, tawlBin string) {
+func demo7S1ApprovalIntegrityAndSelfApproveBlocked(dir, yokeBin string) {
 	must(os.MkdirAll(dir, 0o700), "mkdir s7")
-	sockDir, err := os.MkdirTemp("", "tawl-demo-s7-")
+	sockDir, err := os.MkdirTemp("", "yoke-demo-s7-")
 	must(err, "mkdtemp s7 sock")
 	defer os.RemoveAll(sockDir)
 
@@ -579,7 +579,7 @@ func demo7S1ApprovalIntegrityAndSelfApproveBlocked(dir, tawlBin string) {
 	l, err := ds.AcquireSessionLease(store.LeaderLeaseKey, "orchestrator:s7", "orchestrator", time.Hour, now)
 	must(err, "lease s7")
 	fence := store.LeaderFence{HolderID: l.HolderID, FenceToken: l.FenceToken}
-	must(ds.UpsertManagedAgent(store.Agent{ID: "agt-s1-demo", Name: "s1-worker", Kind: "worker", Harness: "tawl-native", State: store.AgentStateActive}, "", dir, now), "seed s7 agent")
+	must(ds.UpsertManagedAgent(store.Agent{ID: "agt-s1-demo", Name: "s1-worker", Kind: "worker", Harness: "yoke-native", State: store.AgentStateActive}, "", dir, now), "seed s7 agent")
 	app, err := ds.RecordAgentBlocked(fence, store.RecordBlockedReq{
 		AgentID: "agt-s1-demo", AdapterRequestID: "req-s7-1", Kind: "approval", Summary: "production database drop", MintApproval: true,
 	}, now)
@@ -590,18 +590,18 @@ func demo7S1ApprovalIntegrityAndSelfApproveBlocked(dir, tawlBin string) {
 	defer srv.Close()
 
 	// 1. Agent bash child: env stripped, GET /v1/approvals redacts nonce, POST /v1/approvals/{nonce} -> 403 approver_is_agent.
-	_ = os.Setenv("TAWL_SOCKET", cfg.SocketPath)
-	_ = os.Setenv("TAWL_TOKEN", "demo-secret-token")
+	_ = os.Setenv("YOKE_SOCKET", cfg.SocketPath)
+	_ = os.Setenv("YOKE_TOKEN", "demo-secret-token")
 	defer func() {
-		_ = os.Unsetenv("TAWL_SOCKET")
-		_ = os.Unsetenv("TAWL_TOKEN")
+		_ = os.Unsetenv("YOKE_SOCKET")
+		_ = os.Unsetenv("YOKE_TOKEN")
 	}()
 
 	resFile := filepath.Join(sockDir, "s7-probe.json")
 	pyScript := fmt.Sprintf(`import json, os, socket
 sock_path, nonce, out_path = %q, %q, %q
 def req(method, path, body=""):
-    h = [f"{method} {path} HTTP/1.1", "Host: tawl.sock", "Connection: close"]
+    h = [f"{method} {path} HTTP/1.1", "Host: yoke.sock", "Connection: close"]
     if body:
         h += ["Content-Type: application/json", f"Content-Length: {len(body)}"]
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -616,7 +616,7 @@ def req(method, path, body=""):
     s.close()
     head, _, b = buf.decode("utf-8", "replace").partition("\r\n\r\n")
     return int(head.splitlines()[0].split()[1]), b
-env_stripped = (not os.environ.get("TAWL_SOCKET")) and (not os.environ.get("TAWL_TOKEN")) and os.environ.get("TAWL_AGENT_PROCESS") == "1"
+env_stripped = (not os.environ.get("YOKE_SOCKET")) and (not os.environ.get("YOKE_TOKEN")) and os.environ.get("YOKE_AGENT_PROCESS") == "1"
 lst_st, lst_body = req("GET", "/v1/approvals")
 redacted = (lst_st == 200) and (nonce not in lst_body)
 post_st, post_body = req("POST", "/v1/approvals/" + nonce, '{"decision":"allow","approver_id":"human-1"}')
@@ -647,8 +647,8 @@ with open(out_path, "w") as f:
 	}
 
 	// 2. Human CLI resolves over 0600 api.sock -> 200 OK with server-derived unix:uid=<uid>:pid=<pid>:surface=cli.
-	cmd := exec.Command(tawlBin, "approvals", "resolve", app.Nonce, "--decision", "allow", "--json")
-	cmd.Env = append(os.Environ(), "TAWL_SOCKET="+cfg.SocketPath, "TAWL_HOME="+cfg.DataDir)
+	cmd := exec.Command(yokeBin, "approvals", "resolve", app.Nonce, "--decision", "allow", "--json")
+	cmd.Env = append(os.Environ(), "YOKE_SOCKET="+cfg.SocketPath, "YOKE_HOME="+cfg.DataDir)
 	cliOut, err := cmd.CombinedOutput()
 	if err != nil {
 		log.Fatalf("human CLI approvals resolve failed: %v\n%s", err, string(cliOut))

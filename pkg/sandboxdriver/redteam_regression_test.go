@@ -16,8 +16,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver/fakedriver"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver/fakedriver"
 )
 
 // TestRedteam_SecretValuePrefixesBypassEnvSanitizer verifies B-1:
@@ -93,7 +93,7 @@ func TestRedteam_SecretValuePrefixesBypassEnvSanitizer(t *testing.T) {
 		"COLORTERM":             "truecolor",
 		"NO_COLOR":              "1",
 		"TOKENIZER_PARALLELISM": "false",
-		"TAWL_WSD_URL":          "http://127.0.0.1:8080/health",
+		"YOKE_WSD_URL":          "http://127.0.0.1:8080/health",
 		"HTTPS_PROXY":           "http://proxy.internal:3128",
 	}
 	if err := sandboxdriver.ValidateSandboxEnv(safeVars); err != nil {
@@ -756,13 +756,13 @@ func filterCanaries(envOut string) string {
 	return strings.Join(hits, "; ")
 }
 
-// TestRedteam_DriverSubprocessEnvMinimalAllowlistAndStripsTawlAuthority verifies
+// TestRedteam_DriverSubprocessEnvMinimalAllowlistAndStripsYokeAuthority verifies
 // that StartClient ALWAYS builds a minimal allowlisted subprocess environment
 // (PATH, HOME, TMPDIR, LANG, LC_*) from the parent daemon, never inherits
-// parent secrets or TAWL_* vars when DriverEnv is empty, permits explicit
-// backend credentials in DriverEnv, and strips TAWL_* control-plane authority
+// parent secrets or YOKE_* vars when DriverEnv is empty, permits explicit
+// backend credentials in DriverEnv, and strips YOKE_* control-plane authority
 // case-insensitively even when supplied in explicit DriverEnv.
-func TestRedteam_DriverSubprocessEnvMinimalAllowlistAndStripsTawlAuthority(t *testing.T) {
+func TestRedteam_DriverSubprocessEnvMinimalAllowlistAndStripsYokeAuthority(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -780,22 +780,22 @@ func TestRedteam_DriverSubprocessEnvMinimalAllowlistAndStripsTawlAuthority(t *te
 			"LC_ALL=C.UTF-8",
 			"ANTHROPIC_API_KEY=sk-ant-parent",
 			"OPENAI_API_KEY=sk-proj-parent",
-			"TAWL_AUTH_TOKEN=daemon-secret",
-			"TAWL_SOCKET=/run/tawl.sock",
+			"YOKE_AUTH_TOKEN=daemon-secret",
+			"YOKE_SOCKET=/run/yoke.sock",
 		},
 		[]string{
 			"TMPDIR=/custom/tmp",
 			"BACKEND_PROVIDER_API_KEY=provider-cred-ok",
-			"TAWL_AUTH_TOKEN=explicit-secret",
-			"tawl_token=explicit-tok",
-			"TAWL_SOCKET=/tmp/explicit.sock",
-			"TAWL_INGEST_SOCKET=/tmp/ingest.sock",
-			"TAWL_CONFIG=/etc/tawl.yaml",
-			"TAWL_HOME=/var/lib/tawl",
-			"TAWL_DATA_DIR=/var/lib/tawl/data",
-			"TAWL_SERVER=http://127.0.0.1:8080",
-			"TAWL_WSD_TOKEN=wsd-secret",
-			"TAWL_WSD_INGEST_SOCKET=/tmp/wsd.sock",
+			"YOKE_AUTH_TOKEN=explicit-secret",
+			"yoke_token=explicit-tok",
+			"YOKE_SOCKET=/tmp/explicit.sock",
+			"YOKE_INGEST_SOCKET=/tmp/ingest.sock",
+			"YOKE_CONFIG=/etc/yoke.yaml",
+			"YOKE_HOME=/var/lib/yoke",
+			"YOKE_DATA_DIR=/var/lib/yoke/data",
+			"YOKE_SERVER=http://127.0.0.1:8080",
+			"YOKE_WSD_TOKEN=wsd-secret",
+			"YOKE_WSD_INGEST_SOCKET=/tmp/wsd.sock",
 		},
 	)
 	unitMap := parseEnvLines(unitEnv)
@@ -813,9 +813,9 @@ func TestRedteam_DriverSubprocessEnvMinimalAllowlistAndStripsTawlAuthority(t *te
 	}
 	for _, forbidden := range []string{
 		"ANTHROPIC_API_KEY", "OPENAI_API_KEY",
-		"TAWL_AUTH_TOKEN", "TAWL_TOKEN", "tawl_token", "TAWL_SOCKET",
-		"TAWL_INGEST_SOCKET", "TAWL_CONFIG", "TAWL_HOME", "TAWL_DATA_DIR",
-		"TAWL_SERVER", "TAWL_WSD_TOKEN", "TAWL_WSD_INGEST_SOCKET",
+		"YOKE_AUTH_TOKEN", "YOKE_TOKEN", "yoke_token", "YOKE_SOCKET",
+		"YOKE_INGEST_SOCKET", "YOKE_CONFIG", "YOKE_HOME", "YOKE_DATA_DIR",
+		"YOKE_SERVER", "YOKE_WSD_TOKEN", "YOKE_WSD_INGEST_SOCKET",
 	} {
 		if _, found := unitMap[forbidden]; found {
 			t.Errorf("unit env leaked forbidden key %q", forbidden)
@@ -823,8 +823,8 @@ func TestRedteam_DriverSubprocessEnvMinimalAllowlistAndStripsTawlAuthority(t *te
 	}
 
 	// 2. Real subprocess tests via StartClient + fakedriver --dump-env-file.
-	bin := filepath.Join(t.TempDir(), "tawl-fake-sandbox-driver")
-	build := exec.Command("go", "build", "-o", bin, "../../cmd/tawl-fake-sandbox-driver")
+	bin := filepath.Join(t.TempDir(), "yoke-fake-sandbox-driver")
+	build := exec.Command("go", "build", "-o", bin, "../../cmd/yoke-fake-sandbox-driver")
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build fake driver: %v\n%s", err, string(out))
 	}
@@ -832,18 +832,18 @@ func TestRedteam_DriverSubprocessEnvMinimalAllowlistAndStripsTawlAuthority(t *te
 	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-parent-sentinel-12345")
 	t.Setenv("OPENAI_API_KEY", "sk-proj-parent-sentinel-12345")
 	t.Setenv("CUSTOM_PARENT_SECRET", "parent-top-secret")
-	t.Setenv("TAWL_AUTH_TOKEN", "tawl-daemon-secret")
-	t.Setenv("TAWL_TOKEN", "tawl-tok")
-	t.Setenv("TAWL_SOCKET", "/tmp/api.sock")
-	t.Setenv("TAWL_INGEST_SOCKET", "/tmp/ingest.sock")
-	t.Setenv("TAWL_CONFIG", "/tmp/tawl-config.yaml")
-	t.Setenv("TAWL_HOME", "/tmp/tawl-home")
-	t.Setenv("TAWL_DATA_DIR", "/tmp/tawl-data")
-	t.Setenv("TAWL_SERVER", "http://127.0.0.1:9999")
-	t.Setenv("TAWL_WSD_TOKEN", "tawl-wsd-secret")
-	t.Setenv("TAWL_WSD_INGEST_SOCKET", "/tmp/wsd-ingest.sock")
+	t.Setenv("YOKE_AUTH_TOKEN", "yoke-daemon-secret")
+	t.Setenv("YOKE_TOKEN", "yoke-tok")
+	t.Setenv("YOKE_SOCKET", "/tmp/api.sock")
+	t.Setenv("YOKE_INGEST_SOCKET", "/tmp/ingest.sock")
+	t.Setenv("YOKE_CONFIG", "/tmp/yoke-config.yaml")
+	t.Setenv("YOKE_HOME", "/tmp/yoke-home")
+	t.Setenv("YOKE_DATA_DIR", "/tmp/yoke-data")
+	t.Setenv("YOKE_SERVER", "http://127.0.0.1:9999")
+	t.Setenv("YOKE_WSD_TOKEN", "yoke-wsd-secret")
+	t.Setenv("YOKE_WSD_INGEST_SOCKET", "/tmp/wsd-ingest.sock")
 
-	// (a) Empty DriverEnv: driver receives PATH from allowlist and ZERO parent secrets or TAWL_* vars.
+	// (a) Empty DriverEnv: driver receives PATH from allowlist and ZERO parent secrets or YOKE_* vars.
 	t.Run("empty_driver_env_minimal_allowlist", func(t *testing.T) {
 		dumpPath := filepath.Join(t.TempDir(), "driver-env-a.txt")
 		cli, err := sandboxdriver.StartClient(ctx, sandboxdriver.ClientConfig{
@@ -868,14 +868,14 @@ func TestRedteam_DriverSubprocessEnvMinimalAllowlistAndStripsTawlAuthority(t *te
 		}
 		for k, v := range envMap {
 			u := strings.ToUpper(k)
-			if strings.HasPrefix(u, "TAWL_") {
-				t.Errorf("driver subprocess inherited TAWL_* var %s=%q", k, v)
+			if strings.HasPrefix(u, "YOKE_") {
+				t.Errorf("driver subprocess inherited YOKE_* var %s=%q", k, v)
 			}
 		}
 		for _, leaked := range []string{
 			"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CUSTOM_PARENT_SECRET",
 			"sk-ant-parent-sentinel", "sk-proj-parent-sentinel", "parent-top-secret",
-			"tawl-daemon-secret", "tawl-tok", "/tmp/api.sock",
+			"yoke-daemon-secret", "yoke-tok", "/tmp/api.sock",
 		} {
 			if strings.Contains(string(raw), leaked) {
 				t.Errorf("driver subprocess env leaked parent sentinel %q", leaked)
@@ -883,25 +883,25 @@ func TestRedteam_DriverSubprocessEnvMinimalAllowlistAndStripsTawlAuthority(t *te
 		}
 	})
 
-	// (b) Explicit DriverEnv: driver receives backend credential while EVERY TAWL_* authority var is stripped.
-	t.Run("explicit_driver_env_allows_backend_cred_strips_tawl_authority", func(t *testing.T) {
+	// (b) Explicit DriverEnv: driver receives backend credential while EVERY YOKE_* authority var is stripped.
+	t.Run("explicit_driver_env_allows_backend_cred_strips_yoke_authority", func(t *testing.T) {
 		dumpPath := filepath.Join(t.TempDir(), "driver-env-b.txt")
 		cli, err := sandboxdriver.StartClient(ctx, sandboxdriver.ClientConfig{
 			Command: bin,
 			Args:    []string{"--dump-env-file", dumpPath},
 			Env: []string{
 				"BACKEND_PROVIDER_API_KEY=provider-cred-ok",
-				"TAWL_AUTH_TOKEN=explicit-tawl-auth",
-				"tawl_auth_token=mixed-case-tawl-auth",
-				"TAWL_TOKEN=explicit-tawl-tok",
-				"tawl_socket=/tmp/explicit-api.sock",
-				"TAWL_INGEST_SOCKET=/tmp/explicit-ingest.sock",
-				"TAWL_CONFIG=/tmp/explicit-config.yaml",
-				"TAWL_HOME=/tmp/explicit-home",
-				"TAWL_DATA_DIR=/tmp/explicit-data",
-				"TAWL_SERVER=http://127.0.0.1:8888",
-				"TAWL_WSD_TOKEN=explicit-wsd-tok",
-				"TAWL_WSD_INGEST_SOCKET=/tmp/explicit-wsd.sock",
+				"YOKE_AUTH_TOKEN=explicit-yoke-auth",
+				"yoke_auth_token=mixed-case-yoke-auth",
+				"YOKE_TOKEN=explicit-yoke-tok",
+				"yoke_socket=/tmp/explicit-api.sock",
+				"YOKE_INGEST_SOCKET=/tmp/explicit-ingest.sock",
+				"YOKE_CONFIG=/tmp/explicit-config.yaml",
+				"YOKE_HOME=/tmp/explicit-home",
+				"YOKE_DATA_DIR=/tmp/explicit-data",
+				"YOKE_SERVER=http://127.0.0.1:8888",
+				"YOKE_WSD_TOKEN=explicit-wsd-tok",
+				"YOKE_WSD_INGEST_SOCKET=/tmp/explicit-wsd.sock",
 			},
 			DisableKeepalive: true,
 		})
@@ -924,13 +924,13 @@ func TestRedteam_DriverSubprocessEnvMinimalAllowlistAndStripsTawlAuthority(t *te
 			t.Fatalf("expected allowlisted PATH in driver env")
 		}
 		for k, v := range envMap {
-			if strings.HasPrefix(strings.ToUpper(k), "TAWL_") {
-				t.Errorf("explicit DriverEnv leaked TAWL_* authority var %s=%q", k, v)
+			if strings.HasPrefix(strings.ToUpper(k), "YOKE_") {
+				t.Errorf("explicit DriverEnv leaked YOKE_* authority var %s=%q", k, v)
 			}
 		}
 		for _, leaked := range []string{
 			"sk-ant-parent-sentinel", "sk-proj-parent-sentinel", "parent-top-secret",
-			"explicit-tawl-auth", "mixed-case-tawl-auth", "explicit-tawl-tok",
+			"explicit-yoke-auth", "mixed-case-yoke-auth", "explicit-yoke-tok",
 			"/tmp/explicit-api.sock", "explicit-wsd-tok",
 		} {
 			if strings.Contains(string(raw), leaked) {

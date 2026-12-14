@@ -14,7 +14,7 @@ const (
 )
 
 // MethodSpec describes one JSON-RPC 2.0 request/response method in the
-// published tawl.sandbox.driver/v1 wire specification.
+// published yoke.sandbox.driver/v1 wire specification.
 type MethodSpec struct {
 	Name       string
 	Direction  Direction
@@ -26,7 +26,7 @@ type MethodSpec struct {
 }
 
 // NotificationSpec describes one JSON-RPC 2.0 notification in the published
-// tawl.sandbox.driver/v1 wire specification.
+// yoke.sandbox.driver/v1 wire specification.
 type NotificationSpec struct {
 	Name        string
 	Direction   Direction
@@ -36,7 +36,7 @@ type NotificationSpec struct {
 }
 
 // ErrorSpec describes one JSON-RPC 2.0 error code in the published
-// tawl.sandbox.driver/v1 wire specification.
+// yoke.sandbox.driver/v1 wire specification.
 type ErrorSpec struct {
 	Code    int
 	Name    string
@@ -331,7 +331,7 @@ var protocolErrors = []ErrorSpec{
 }
 
 // ProtocolMethods returns a defensive copy of the canonical RPC method registry
-// for tawl.sandbox.driver/v1.
+// for yoke.sandbox.driver/v1.
 func ProtocolMethods() []MethodSpec {
 	out := make([]MethodSpec, len(protocolMethods))
 	for i, m := range protocolMethods {
@@ -346,7 +346,7 @@ func ProtocolMethods() []MethodSpec {
 }
 
 // ProtocolNotifications returns a defensive copy of the canonical notification
-// registry for tawl.sandbox.driver/v1.
+// registry for yoke.sandbox.driver/v1.
 func ProtocolNotifications() []NotificationSpec {
 	out := make([]NotificationSpec, len(protocolNotifications))
 	copy(out, protocolNotifications)
@@ -354,7 +354,7 @@ func ProtocolNotifications() []NotificationSpec {
 }
 
 // ProtocolErrors returns a defensive copy of the canonical error code registry
-// for tawl.sandbox.driver/v1.
+// for yoke.sandbox.driver/v1.
 func ProtocolErrors() []ErrorSpec {
 	out := make([]ErrorSpec, len(protocolErrors))
 	copy(out, protocolErrors)

@@ -395,7 +395,7 @@ func (v prodASTVisitor) Visit(n ast.Node) ast.Visitor {
 //     conversion to guarded workspace structs.
 //  4. ANY use of reflect or unsafe in production files within internal/workspace or
 //     importing internal/workspace.
-//  5. In cmd/tawl/main.go, structural proof that newProductionWorkspaceStore sets
+//  5. In cmd/yoke/main.go, structural proof that newProductionWorkspaceStore sets
 //     FenceValidator: workspace.NewStoreFenceValidator(...) AND cmdServe invokes it.
 func auditProductionAST(fset *token.FileSet, relPath string, fileAST *ast.File, out *prodGuardAudit) {
 	auditProductionASTWithAliases(fset, relPath, fileAST, nil, out)
@@ -421,7 +421,7 @@ func auditProductionASTWithAliases(fset *token.FileSet, relPath string, fileAST 
 		switch impPath {
 		case "reflect", "unsafe":
 			importsReflectOrUnsafe = append(importsReflectOrUnsafe, impPath)
-		case "github.com/tchoi2/tawl/internal/workspace":
+		case "github.com/tchoi2/yoke/internal/workspace":
 			importsWorkspacePkg = true
 		}
 	}
@@ -446,7 +446,7 @@ func auditProductionASTWithAliases(fset *token.FileSet, relPath string, fileAST 
 		out:                out,
 	}, fileAST)
 
-	if normRel == "cmd/tawl/main.go" {
+	if normRel == "cmd/yoke/main.go" {
 		for _, decl := range fileAST.Decls {
 			fn, ok := decl.(*ast.FuncDecl)
 			if !ok || fn.Name == nil || fn.Body == nil {
@@ -489,7 +489,7 @@ func auditProductionASTWithAliases(fset *token.FileSet, relPath string, fileAST 
 //   - ZERO unkeyed positional composite literals (including elided-type slice/array/map literals
 //     and package-scoped type aliases) or struct conversions of guarded workspace types;
 //   - ZERO reflect/unsafe usage in production files referencing internal/workspace;
-//   - cmd/tawl/main.go structurally wires workspace.NewStoreFenceValidator into FenceValidator inside
+//   - cmd/yoke/main.go structurally wires workspace.NewStoreFenceValidator into FenceValidator inside
 //     newProductionWorkspaceStore and invokes it from cmdServe.
 func TestProductionCodeNeverUsesTestingBypassFlags(t *testing.T) {
 	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
@@ -555,9 +555,9 @@ func TestProductionCodeNeverUsesTestingBypassFlags(t *testing.T) {
 		t.Fatalf("production code must NEVER use workspace test-bypass flags or unkeyed config literals:\n%s", strings.Join(audit.violations, "\n"))
 	}
 	if !audit.newProdStoreAssignsFence {
-		t.Fatal("cmd/tawl/main.go newProductionWorkspaceStore must assign FenceValidator: workspace.NewStoreFenceValidator(...)")
+		t.Fatal("cmd/yoke/main.go newProductionWorkspaceStore must assign FenceValidator: workspace.NewStoreFenceValidator(...)")
 	}
 	if !audit.cmdServeCallsNewProdStore {
-		t.Fatal("cmd/tawl/main.go cmdServe must call newProductionWorkspaceStore(...)")
+		t.Fatal("cmd/yoke/main.go cmdServe must call newProductionWorkspaceStore(...)")
 	}
 }

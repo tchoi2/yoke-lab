@@ -54,7 +54,7 @@ type Config struct {
 	// HTTP requests targeting the broker directly (e.g. ANTHROPIC_BASE_URL).
 	DefaultUpstream *url.URL
 
-	// VirtualRoutes maps non-loopback virtual hostnames (e.g. "replay.tawl.internal")
+	// VirtualRoutes maps non-loopback virtual hostnames (e.g. "replay.yoke.internal")
 	// to explicitly authorized host upstreams (e.g. http://127.0.0.1:<replayPort>).
 	// Only registered VirtualRoutes and DefaultUpstream may reach local host upstreams.
 	VirtualRoutes map[string]*url.URL
@@ -623,7 +623,7 @@ func (b *EgressBroker) handleForwardHTTP(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	// 1. Explicit VirtualRoutes match (e.g. http://replay.tawl.internal/v1/...).
+	// 1. Explicit VirtualRoutes match (e.g. http://replay.yoke.internal/v1/...).
 	if vUp, ok := b.virtualRoutes[reqHost]; ok {
 		b.allowed.Add(1)
 		b.recordAudit(AuditEntry{
@@ -637,7 +637,7 @@ func (b *EgressBroker) handleForwardHTTP(w http.ResponseWriter, r *http.Request)
 	}
 
 	// 2. Proxy-form request targeting the broker's own virtual host when DefaultUpstream is configured
-	// (e.g. client sets both ANTHROPIC_BASE_URL=http://broker.tawl.internal:18080 and HTTP_PROXY=http://broker.tawl.internal:18080).
+	// (e.g. client sets both ANTHROPIC_BASE_URL=http://broker.yoke.internal:18080 and HTTP_PROXY=http://broker.yoke.internal:18080).
 	if b.defaultUpstream != nil && reqHost == b.virtualHost {
 		b.allowed.Add(1)
 		b.recordAudit(AuditEntry{

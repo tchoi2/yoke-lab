@@ -10,8 +10,8 @@ import (
 	"sync"
 	"syscall"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/sandbox"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/sandbox"
 )
 
 // LocalTransport launches Claude Code processes locally, using the configured

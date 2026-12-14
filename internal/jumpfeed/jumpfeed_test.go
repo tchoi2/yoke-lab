@@ -11,16 +11,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/api"
-	"github.com/tchoi2/tawl/internal/discovery"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/topology"
+	"github.com/tchoi2/yoke/internal/api"
+	"github.com/tchoi2/yoke/internal/discovery"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/topology"
 )
 
 func TestLineFormatting(t *testing.T) {
-	tl := FromTawl("devbox", []store.SessionIndexRow{{ID: "s1", Title: "fix\tbug", WorktreeBranch: "feat/x", ActiveStatus: "running", UpdatedAt: "2026-12-06T10:00:00Z"}})
-	if got := tl[0].String(); got != "◆\tfix bug [feat/x]\ttawl:devbox:s1\trunning\tdevbox" {
-		t.Fatalf("tawl line %q", got)
+	tl := FromYoke("devbox", []store.SessionIndexRow{{ID: "s1", Title: "fix\tbug", WorktreeBranch: "feat/x", ActiveStatus: "running", UpdatedAt: "2026-12-06T10:00:00Z"}})
+	if got := tl[0].String(); got != "◆\tfix bug [feat/x]\tyoke:devbox:s1\trunning\tdevbox" {
+		t.Fatalf("yoke line %q", got)
 	}
 	cl := FromExternal("devbox", []discovery.ExternalSession{
 		{Harness: "claude-code", ID: "c1", Name: "cc-one", Status: "idle", TmuxTarget: "myrepo:@1.%2"},
@@ -400,9 +400,9 @@ func TestFromManagedAgentsAndCollect(t *testing.T) {
 		t.Fatalf("expected 3 lines (remote agent, local agent, unowned session; retired & owned-dup excluded), got %d: %+v", len(lines), lines)
 	}
 	want := []string{
-		"◆\tsha256-worker [remote:staging-drv I3]\ttawl:devbox:agt_rem_1\tidle_warm\tdevbox",
-		"◆\tlocal-worker [local I2]\ttawl:devbox:agt_local_1\theld\tdevbox",
-		"◆\tlocal-chat\ttawl:devbox:ses_legacy_1\tidle\tdevbox",
+		"◆\tsha256-worker [remote:staging-drv I3]\tyoke:devbox:agt_rem_1\tidle_warm\tdevbox",
+		"◆\tlocal-worker [local I2]\tyoke:devbox:agt_local_1\theld\tdevbox",
+		"◆\tlocal-chat\tyoke:devbox:ses_legacy_1\tidle\tdevbox",
 	}
 	for i, w := range want {
 		if got := lines[i].String(); got != w {

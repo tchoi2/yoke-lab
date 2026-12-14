@@ -15,13 +15,13 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/engine"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/sandbox"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/tools"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/engine"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/sandbox"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/tools"
 )
 
 const defaultLeaseTTL = 30 * time.Second
@@ -39,7 +39,7 @@ type Config struct {
 	PTYRunner func(ctx context.Context, req adapter.AttachPTYReq, sess *store.SessionStore) error
 }
 
-// Adapter wraps tawl's Mode A native Go engine behind Contract C1 (adapter.HarnessAdapter).
+// Adapter wraps yoke's Mode A native Go engine behind Contract C1 (adapter.HarnessAdapter).
 type Adapter struct {
 	cfg Config
 
@@ -85,13 +85,13 @@ func New(cfg Config) (*Adapter, error) {
 
 func defaultPTYRunner(ctx context.Context, req adapter.AttachPTYReq, _ *store.SessionStore) error {
 	if req.Stdout != nil {
-		_, _ = fmt.Fprintf(req.Stdout, "tawl-native interactive session=%s\n", req.NativeSessionID)
+		_, _ = fmt.Fprintf(req.Stdout, "yoke-native interactive session=%s\n", req.NativeSessionID)
 	}
 	<-ctx.Done()
 	return nil
 }
 
-// Descriptor returns the canonical tawl-native HarnessDescriptor.
+// Descriptor returns the canonical yoke-native HarnessDescriptor.
 func (a *Adapter) Descriptor() adapter.HarnessDescriptor {
 	return Descriptor()
 }

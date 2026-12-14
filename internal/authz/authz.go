@@ -150,7 +150,7 @@ func NormalizeVisibility(v string) string {
 	}
 }
 
-// Can is the single canonical authorization gate for tawl state objects.
+// Can is the single canonical authorization gate for yoke state objects.
 //
 // Rules:
 //   - system: allowed (acts for the object's owner).

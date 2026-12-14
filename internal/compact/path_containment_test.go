@@ -16,10 +16,10 @@ func TestLoadCompactGuideAndFlushPromptRefuseUnsafePaths(t *testing.T) {
 	}
 
 	wsDir := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(wsDir, ".tawl"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(wsDir, ".yoke"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(wsDir, ".tawl", "COMPACT.md"), []byte("custom workspace guide"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(wsDir, ".yoke", "COMPACT.md"), []byte("custom workspace guide"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(victimPath, filepath.Join(wsDir, "escape.md")); err != nil {
@@ -47,7 +47,7 @@ func TestLoadCompactGuideAndFlushPromptRefuseUnsafePaths(t *testing.T) {
 		}
 	}
 
-	if got := LoadCompactGuide(wsDir, ".tawl/COMPACT.md"); got != "custom workspace guide" {
+	if got := LoadCompactGuide(wsDir, ".yoke/COMPACT.md"); got != "custom workspace guide" {
 		t.Fatalf("expected valid relative compact guide, got %q", got)
 	}
 }

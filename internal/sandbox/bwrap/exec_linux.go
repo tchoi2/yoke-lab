@@ -74,13 +74,13 @@ type landlockRulesetAttr struct {
 
 func init() {
 	// Pin the main goroutine to the initial TGID OS thread (m0) and cap runtime
-	// parallelism/GC during init() ONLY when invoked as `tawl __jail-exec`:
+	// parallelism/GC during init() ONLY when invoked as `yoke __jail-exec`:
 	//   - keeps main()/TestMain() on the TGID thread even under `go test -race`
 	//     where AllThreadsSyscall falls back to single-thread syscalls;
 	//   - prevents Go GC from spawning 0.25*nproc background mark worker threads
 	//     on high-core hosts (e.g. 48 threads on 192 vCPUs) under tight cgroup
 	//     pids.max ceilings (such as P8 TasksMax=24), with zero env pollution.
-	// For `tawl __jail-bridge`, cap GOMAXPROCS(1) to stay at ~4 OS threads while
+	// For `yoke __jail-bridge`, cap GOMAXPROCS(1) to stay at ~4 OS threads while
 	// keeping normal GC enabled for long-lived proxy traffic.
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
@@ -98,17 +98,17 @@ func runJailExec(args []string) int {
 	runtime.LockOSThread()
 
 	if len(args) < 3 || args[2] != "--" {
-		fmt.Fprintln(os.Stderr, "usage: tawl __jail-exec <cfg_fd> <sync_fd> -- [cmd args...]")
+		fmt.Fprintln(os.Stderr, "usage: yoke __jail-exec <cfg_fd> <sync_fd> -- [cmd args...]")
 		return 126
 	}
 	cfgFD, err := strconv.Atoi(args[0])
 	if err != nil || cfgFD < 3 {
-		fmt.Fprintf(os.Stderr, "tawl __jail-exec: invalid cfg_fd %q (must be >= 3)\n", args[0])
+		fmt.Fprintf(os.Stderr, "yoke __jail-exec: invalid cfg_fd %q (must be >= 3)\n", args[0])
 		return 126
 	}
 	syncFD, err := strconv.Atoi(args[1])
 	if err != nil || (syncFD >= 0 && (syncFD < 3 || syncFD == cfgFD)) {
-		fmt.Fprintf(os.Stderr, "tawl __jail-exec: invalid sync_fd %q\n", args[1])
+		fmt.Fprintf(os.Stderr, "yoke __jail-exec: invalid sync_fd %q\n", args[1])
 		return 126
 	}
 	cliTargetArgv := args[3:]
@@ -124,7 +124,7 @@ func runJailExec(args []string) int {
 	cfg, err := ParseExecConfig(cfgFile)
 	_ = cfgFile.Close()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "tawl __jail-exec: parse config: %v\n", err)
+		fmt.Fprintf(os.Stderr, "yoke __jail-exec: parse config: %v\n", err)
 		return 126
 	}
 
@@ -133,7 +133,7 @@ func runJailExec(args []string) int {
 		targetArgv = cfg.Argv
 	}
 	if len(targetArgv) == 0 || strings.TrimSpace(targetArgv[0]) == "" {
-		fmt.Fprintln(os.Stderr, "tawl __jail-exec: missing target command")
+		fmt.Fprintln(os.Stderr, "yoke __jail-exec: missing target command")
 		return 126
 	}
 
@@ -143,21 +143,21 @@ func runJailExec(args []string) int {
 			Max: uint64(cfg.MaxFileSizeBytes),
 		}
 		if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &lim); err != nil {
-			fmt.Fprintf(os.Stderr, "tawl __jail-exec: setrlimit(RLIMIT_FSIZE=%d): %v\n", cfg.MaxFileSizeBytes, err)
+			fmt.Fprintf(os.Stderr, "yoke __jail-exec: setrlimit(RLIMIT_FSIZE=%d): %v\n", cfg.MaxFileSizeBytes, err)
 			return 126
 		}
 	}
 
 	if cfg.NoNewPrivs || cfg.EnableLandlock {
 		if err := setNoNewPrivs(); err != nil {
-			fmt.Fprintf(os.Stderr, "tawl __jail-exec: PR_SET_NO_NEW_PRIVS: %v\n", err)
+			fmt.Fprintf(os.Stderr, "yoke __jail-exec: PR_SET_NO_NEW_PRIVS: %v\n", err)
 			return 126
 		}
 	}
 
 	if cfg.EnableLandlock {
 		if err := applyLandlock(cfg.LandlockMinABI, cfg.LandlockRules); err != nil {
-			fmt.Fprintf(os.Stderr, "tawl __jail-exec: landlock: %v\n", err)
+			fmt.Fprintf(os.Stderr, "yoke __jail-exec: landlock: %v\n", err)
 			return 126
 		}
 	}
@@ -166,7 +166,7 @@ func runJailExec(args []string) int {
 	if cfg.BrokerSocket != "" || cfg.InboundSocket != "" {
 		proc, err := startJailBridge(cfg)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "tawl __jail-exec: bridge: %v\n", err)
+			fmt.Fprintf(os.Stderr, "yoke __jail-exec: bridge: %v\n", err)
 			return 126
 		}
 		bridgeProc = proc
@@ -180,7 +180,7 @@ func runJailExec(args []string) int {
 	if cfg.Chdir != "" {
 		if err := os.Chdir(cfg.Chdir); err != nil {
 			killBridge()
-			fmt.Fprintf(os.Stderr, "tawl __jail-exec: chdir(%s): %v\n", cfg.Chdir, err)
+			fmt.Fprintf(os.Stderr, "yoke __jail-exec: chdir(%s): %v\n", cfg.Chdir, err)
 			return 126
 		}
 	}
@@ -188,13 +188,13 @@ func runJailExec(args []string) int {
 	if syncFD >= 0 {
 		if err := writeByteEINTR(syncFD, 'R'); err != nil {
 			killBridge()
-			fmt.Fprintf(os.Stderr, "tawl __jail-exec: sync ready write: %v\n", err)
+			fmt.Fprintf(os.Stderr, "yoke __jail-exec: sync ready write: %v\n", err)
 			return 125
 		}
 		ack, err := readByteEINTR(syncFD)
 		if err != nil || ack != 'G' {
 			killBridge()
-			fmt.Fprintf(os.Stderr, "tawl __jail-exec: sync release read: err=%v ack=%q\n", err, ack)
+			fmt.Fprintf(os.Stderr, "yoke __jail-exec: sync release read: err=%v ack=%q\n", err, ack)
 			return 125
 		}
 		_ = syscall.Close(syncFD)
@@ -205,7 +205,7 @@ func runJailExec(args []string) int {
 		resolved, err := exec.LookPath(binPath)
 		if err != nil {
 			killBridge()
-			fmt.Fprintf(os.Stderr, "tawl __jail-exec: lookpath(%s): %v\n", binPath, err)
+			fmt.Fprintf(os.Stderr, "yoke __jail-exec: lookpath(%s): %v\n", binPath, err)
 			return 127
 		}
 		binPath = resolved
@@ -215,19 +215,19 @@ func runJailExec(args []string) int {
 		mask, err := hex.DecodeString(cfg.RestoreAffinity)
 		if err != nil {
 			killBridge()
-			fmt.Fprintf(os.Stderr, "tawl __jail-exec: invalid restore_affinity hex: %v\n", err)
+			fmt.Fprintf(os.Stderr, "yoke __jail-exec: invalid restore_affinity hex: %v\n", err)
 			return 126
 		}
 		if err := setThreadAffinity(mask); err != nil {
 			killBridge()
-			fmt.Fprintf(os.Stderr, "tawl __jail-exec: restore affinity: %v\n", err)
+			fmt.Fprintf(os.Stderr, "yoke __jail-exec: restore affinity: %v\n", err)
 			return 126
 		}
 	}
 
 	if err := syscall.Exec(binPath, targetArgv, os.Environ()); err != nil {
 		killBridge()
-		fmt.Fprintf(os.Stderr, "tawl __jail-exec: exec(%s): %v\n", binPath, err)
+		fmt.Fprintf(os.Stderr, "yoke __jail-exec: exec(%s): %v\n", binPath, err)
 		return 127
 	}
 	return 127

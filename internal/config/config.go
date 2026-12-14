@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
 )
 
 type ProviderConfig struct {
@@ -66,7 +66,7 @@ func (r RemoteServer) Token() string {
 			return v
 		}
 	}
-	return os.Getenv("TAWL_AUTH_TOKEN")
+	return os.Getenv("YOKE_AUTH_TOKEN")
 }
 
 // Config holds global daemon, session, provider, and admission-control settings.
@@ -83,7 +83,7 @@ type Config struct {
 	Server        string         `toml:"-"`
 	RemoteServers []RemoteServer `toml:"remote_servers"`
 
-	// Remote sandbox drivers (tawl.sandbox.driver/v1)
+	// Remote sandbox drivers (yoke.sandbox.driver/v1)
 	Sandbox SandboxConfig `toml:"sandbox"`
 
 	// Web Security
@@ -129,8 +129,8 @@ type Config struct {
 }
 
 // isIsolatedDataDir reports whether dataDir differs from the OS user's default
-// XDG data directory (~/.local/share/tawl), e.g., when a daemon is launched with
-// an isolated HOME, XDG_DATA_HOME, or TAWL_HOME. Isolated instances receive a
+// XDG data directory (~/.local/share/yoke), e.g., when a daemon is launched with
+// an isolated HOME, XDG_DATA_HOME, or YOKE_HOME. Isolated instances receive a
 // deterministic per-dataDir socket subdir under the runtime dir so concurrent
 // isolated daemons never steal each other's or the primary user daemon's socket.
 func isIsolatedDataDir(dataDir string) bool {
@@ -141,27 +141,27 @@ func isIsolatedDataDir(dataDir string) bool {
 	if err != nil || strings.TrimSpace(u.HomeDir) == "" {
 		return false
 	}
-	defaultDir := filepath.Clean(filepath.Join(u.HomeDir, ".local", "share", "tawl"))
+	defaultDir := filepath.Clean(filepath.Join(u.HomeDir, ".local", "share", "yoke"))
 	return filepath.Clean(dataDir) != defaultDir
 }
 
-// Default returns sane, safe-by-default TAWL configuration.
+// Default returns sane, safe-by-default YOKE configuration.
 func Default() Config {
 	home, _ := os.UserHomeDir()
-	dataDir := os.Getenv("TAWL_HOME")
+	dataDir := os.Getenv("YOKE_HOME")
 	if dataDir == "" {
 		if xdgData := os.Getenv("XDG_DATA_HOME"); xdgData != "" {
-			dataDir = filepath.Join(xdgData, "tawl")
+			dataDir = filepath.Join(xdgData, "yoke")
 		} else {
-			dataDir = filepath.Join(home, ".local", "share", "tawl")
+			dataDir = filepath.Join(home, ".local", "share", "yoke")
 		}
 	}
 
-	sockPath := os.Getenv("TAWL_SOCKET")
+	sockPath := os.Getenv("YOKE_SOCKET")
 	if sockPath == "" {
-		baseSockDir := filepath.Join(os.TempDir(), fmt.Sprintf("tawl-%d", os.Getuid()))
+		baseSockDir := filepath.Join(os.TempDir(), fmt.Sprintf("yoke-%d", os.Getuid()))
 		if xdgRun := os.Getenv("XDG_RUNTIME_DIR"); xdgRun != "" {
-			baseSockDir = filepath.Join(xdgRun, "tawl")
+			baseSockDir = filepath.Join(xdgRun, "yoke")
 		}
 		if isIsolatedDataDir(dataDir) {
 			sum := sha256.Sum256([]byte(filepath.Clean(dataDir)))
@@ -179,10 +179,10 @@ func Default() Config {
 	return Config{
 		DataDir:               dataDir,
 		SocketPath:            sockPath,
-		IngestSocketPath:      os.Getenv("TAWL_INGEST_SOCKET"),
+		IngestSocketPath:      os.Getenv("YOKE_INGEST_SOCKET"),
 		ListenAddr:            "0.0.0.0:7070",
 		ViewProfilesDir:       DefaultViewProfilesDir(),
-		AuthToken:             os.Getenv("TAWL_AUTH_TOKEN"),
+		AuthToken:             os.Getenv("YOKE_AUTH_TOKEN"),
 		AllowedHosts:          []string{"localhost", "127.0.0.1", "::1"},
 		Model:                 "gemini-4-neon",
 		Effort:                "high",
@@ -216,32 +216,32 @@ func Default() Config {
 	}
 }
 
-// DefaultConfigPath returns ~/.config/tawl/config.toml (or $TAWL_CONFIG).
+// DefaultConfigPath returns ~/.config/yoke/config.toml (or $YOKE_CONFIG).
 func DefaultConfigPath() string {
-	if p := os.Getenv("TAWL_CONFIG"); p != "" {
+	if p := os.Getenv("YOKE_CONFIG"); p != "" {
 		return p
 	}
 	if xdgCfg := os.Getenv("XDG_CONFIG_HOME"); xdgCfg != "" {
-		return filepath.Join(xdgCfg, "tawl", "config.toml")
+		return filepath.Join(xdgCfg, "yoke", "config.toml")
 	}
 	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".config", "tawl", "config.toml")
+	return filepath.Join(home, ".config", "yoke", "config.toml")
 }
 
-// DefaultEnvPath returns ~/.config/tawl/env alongside DefaultConfigPath().
+// DefaultEnvPath returns ~/.config/yoke/env alongside DefaultConfigPath().
 func DefaultEnvPath() string {
 	return filepath.Join(filepath.Dir(DefaultConfigPath()), "env")
 }
 
-// DefaultViewProfilesDir returns <configDir>/views (or $TAWL_VIEW_PROFILES_DIR).
+// DefaultViewProfilesDir returns <configDir>/views (or $YOKE_VIEW_PROFILES_DIR).
 func DefaultViewProfilesDir() string {
-	if p := strings.TrimSpace(os.Getenv("TAWL_VIEW_PROFILES_DIR")); p != "" {
+	if p := strings.TrimSpace(os.Getenv("YOKE_VIEW_PROFILES_DIR")); p != "" {
 		return p
 	}
 	return filepath.Join(filepath.Dir(DefaultConfigPath()), "views")
 }
 
-// SaveEnvSecrets merges non-empty secret key-value pairs into ~/.config/tawl/env (0600).
+// SaveEnvSecrets merges non-empty secret key-value pairs into ~/.config/yoke/env (0600).
 func SaveEnvSecrets(updates map[string]string) error {
 	envPath := DefaultEnvPath()
 	existing := ReadEnvFile(envPath)
@@ -261,7 +261,7 @@ func SaveEnvSecrets(updates map[string]string) error {
 		return err
 	}
 	var b strings.Builder
-	b.WriteString("# Managed by TAWL (0600)\n")
+	b.WriteString("# Managed by YOKE (0600)\n")
 	for _, k := range []string{"GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "LOCAL_API_KEY"} {
 		if v := existing[k]; v != "" {
 			fmt.Fprintf(&b, "%s=%s\n", k, v)
@@ -358,7 +358,7 @@ func Load(path string) (Config, error) {
 	cfg := Default()
 	if path == "" {
 		path = DefaultConfigPath()
-	} else if os.Getenv("TAWL_VIEW_PROFILES_DIR") == "" {
+	} else if os.Getenv("YOKE_VIEW_PROFILES_DIR") == "" {
 		cfg.ViewProfilesDir = filepath.Join(filepath.Dir(path), "views")
 	}
 	if _, err := os.Stat(path); err == nil {
@@ -366,7 +366,7 @@ func Load(path string) (Config, error) {
 			return cfg, fmt.Errorf("decode config %s: %w", path, err)
 		}
 	}
-	// Environment file (~/.config/tawl/env) fallback + process env overrides
+	// Environment file (~/.config/yoke/env) fallback + process env overrides
 	envMap := ReadEnvFile(filepath.Join(filepath.Dir(path), "env"))
 	if cfg.GeminiAPIKey == "" {
 		if v := envMap["GEMINI_API_KEY"]; v != "" {
@@ -409,43 +409,43 @@ func Load(path string) (Config, error) {
 			}
 		}
 	}
-	if v := os.Getenv("TAWL_SOCKET"); v != "" {
+	if v := os.Getenv("YOKE_SOCKET"); v != "" {
 		cfg.SocketPath = v
 	}
-	if v := os.Getenv("TAWL_INGEST_SOCKET"); v != "" {
+	if v := os.Getenv("YOKE_INGEST_SOCKET"); v != "" {
 		cfg.IngestSocketPath = v
 	}
-	if v := os.Getenv("TAWL_HOME"); v != "" {
+	if v := os.Getenv("YOKE_HOME"); v != "" {
 		cfg.DataDir = v
 	}
-	if v := os.Getenv("TAWL_SPECS_DIR"); v != "" {
+	if v := os.Getenv("YOKE_SPECS_DIR"); v != "" {
 		cfg.SpecsDir = v
 	}
-	if v := os.Getenv("TAWL_VIEW_PROFILES_DIR"); v != "" {
+	if v := os.Getenv("YOKE_VIEW_PROFILES_DIR"); v != "" {
 		cfg.ViewProfilesDir = v
 	}
-	if v := os.Getenv("TAWL_MODEL"); v != "" {
+	if v := os.Getenv("YOKE_MODEL"); v != "" {
 		cfg.Model = v
 	}
-	if v := os.Getenv("TAWL_AUTH_TOKEN"); v != "" {
+	if v := os.Getenv("YOKE_AUTH_TOKEN"); v != "" {
 		cfg.AuthToken = v
 	}
-	if v := strings.TrimSpace(os.Getenv("TAWL_AUTH_TOKEN_FILE")); v != "" {
+	if v := strings.TrimSpace(os.Getenv("YOKE_AUTH_TOKEN_FILE")); v != "" {
 		tok, err := ReadAuthTokenFile(v)
 		if err != nil {
 			return Config{}, err
 		}
 		cfg.AuthToken = tok
 	}
-	if v := os.Getenv("TAWL_SERVER"); v != "" {
+	if v := os.Getenv("YOKE_SERVER"); v != "" {
 		cfg.Server = v
 	}
-	if v := os.Getenv("TAWL_DAILY_BUDGET_USD"); v != "" {
+	if v := os.Getenv("YOKE_DAILY_BUDGET_USD"); v != "" {
 		if f, err := strconv.ParseFloat(v, 64); err == nil {
 			cfg.DailyBudgetUSD = f
 		}
 	}
-	if v := strings.TrimSpace(os.Getenv("TAWL_ALLOW_UNTRACKED_COST")); v != "" {
+	if v := strings.TrimSpace(os.Getenv("YOKE_ALLOW_UNTRACKED_COST")); v != "" {
 		switch strings.ToLower(v) {
 		case "1", "true", "yes":
 			cfg.AllowUntrackedCost = true
@@ -597,7 +597,7 @@ const DefaultSandboxOrphanScanInterval = 10 * time.Minute
 const DefaultSandboxOrphanGracePeriod = 15 * time.Minute
 
 // SandboxConfig configures vendor-neutral out-of-process remote sandbox drivers
-// speaking tawl.sandbox.driver/v1.
+// speaking yoke.sandbox.driver/v1.
 type SandboxConfig struct {
 	DefaultDriver      string                `toml:"default_driver"`
 	DefaultSpec        string                `toml:"default_spec"`
@@ -936,26 +936,26 @@ func LookupEnvWithFile(envFilePath string) func(string) (string, bool) {
 func ReadAuthTokenFile(path string) (string, error) {
 	p := strings.TrimSpace(path)
 	if p == "" {
-		return "", fmt.Errorf("TAWL_AUTH_TOKEN_FILE path is empty")
+		return "", fmt.Errorf("YOKE_AUTH_TOKEN_FILE path is empty")
 	}
 	fi, err := os.Stat(p)
 	if err != nil {
-		return "", fmt.Errorf("stat TAWL_AUTH_TOKEN_FILE %q: %w", p, err)
+		return "", fmt.Errorf("stat YOKE_AUTH_TOKEN_FILE %q: %w", p, err)
 	}
 	if !fi.Mode().IsRegular() {
-		return "", fmt.Errorf("TAWL_AUTH_TOKEN_FILE %q must be a regular file", p)
+		return "", fmt.Errorf("YOKE_AUTH_TOKEN_FILE %q must be a regular file", p)
 	}
 	perm := fi.Mode().Perm()
 	if perm&0o077 != 0 {
-		return "", fmt.Errorf("TAWL_AUTH_TOKEN_FILE %q has insecure permissions %04o (require 0600, no group/other access)", p, perm)
+		return "", fmt.Errorf("YOKE_AUTH_TOKEN_FILE %q has insecure permissions %04o (require 0600, no group/other access)", p, perm)
 	}
 	raw, err := os.ReadFile(p)
 	if err != nil {
-		return "", fmt.Errorf("read TAWL_AUTH_TOKEN_FILE %q: %w", p, err)
+		return "", fmt.Errorf("read YOKE_AUTH_TOKEN_FILE %q: %w", p, err)
 	}
 	tok := strings.TrimSpace(string(raw))
 	if tok == "" {
-		return "", fmt.Errorf("TAWL_AUTH_TOKEN_FILE %q is empty", p)
+		return "", fmt.Errorf("YOKE_AUTH_TOKEN_FILE %q is empty", p)
 	}
 	return tok, nil
 }
@@ -964,9 +964,9 @@ func ReadAuthTokenFile(path string) (string, error) {
 // out-of-process driver subprocess from allowlisted drv.EnvFrom keys and explicit
 // drv.Env entries without leaking arbitrary host environment variables.
 // Explicit drv.Env entries take precedence over drv.EnvFrom for the same key.
-// Control-plane authority variables (TAWL_AUTH_TOKEN, TAWL_SOCKET, etc.) are
+// Control-plane authority variables (YOKE_AUTH_TOKEN, YOKE_SOCKET, etc.) are
 // always stripped. When lookup is nil, ResolveDriverEnv checks process env with
-// fallback to ~/.config/tawl/env.
+// fallback to ~/.config/yoke/env.
 func ResolveDriverEnv(drv SandboxDriverConfig, lookup func(string) (string, bool)) []string {
 	if lookup == nil {
 		lookup = LookupEnvWithFile(DefaultEnvPath())

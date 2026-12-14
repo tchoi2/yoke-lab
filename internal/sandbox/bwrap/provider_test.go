@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/conformance"
-	"github.com/tchoi2/tawl/internal/conformance/jail"
-	"github.com/tchoi2/tawl/internal/sandbox"
+	"github.com/tchoi2/yoke/internal/conformance"
+	"github.com/tchoi2/yoke/internal/conformance/jail"
+	"github.com/tchoi2/yoke/internal/sandbox"
 )
 
 // ---------------------------------------------------------------------------
@@ -249,10 +249,10 @@ func TestBuildSystemdScopePrefix(t *testing.T) {
 	}
 
 	// Without cpu delegation: MemoryMax + MemorySwapMax=0 + TasksMax, NO CPUQuota.
-	gotNoCPU := buildSystemdScopePrefix("tawl-jail-abc", limits, hostNoCPU, true)
+	gotNoCPU := buildSystemdScopePrefix("yoke-jail-abc", limits, hostNoCPU, true)
 	wantNoCPU := []string{
 		"systemd-run", "--user", "--scope", "--quiet",
-		"--unit=tawl-jail-abc",
+		"--unit=yoke-jail-abc",
 		"--collect",
 		"-pMemoryMax=50331648",
 		"-pMemorySwapMax=0",
@@ -264,10 +264,10 @@ func TestBuildSystemdScopePrefix(t *testing.T) {
 	}
 
 	// With cpu delegation: ALSO emits -pCPUQuota=50%.
-	gotWithCPU := buildSystemdScopePrefix("tawl-jail-def", limits, hostWithCPU, true)
+	gotWithCPU := buildSystemdScopePrefix("yoke-jail-def", limits, hostWithCPU, true)
 	wantWithCPU := []string{
 		"systemd-run", "--user", "--scope", "--quiet",
-		"--unit=tawl-jail-def",
+		"--unit=yoke-jail-def",
 		"--collect",
 		"-pMemoryMax=50331648",
 		"-pMemorySwapMax=0",
@@ -280,10 +280,10 @@ func TestBuildSystemdScopePrefix(t *testing.T) {
 	}
 
 	// With applyLimits=false (P8 control): omits all resource limit properties.
-	gotNoLimits := buildSystemdScopePrefix("tawl-jail-ctrl", limits, hostWithCPU, false)
+	gotNoLimits := buildSystemdScopePrefix("yoke-jail-ctrl", limits, hostWithCPU, false)
 	wantNoLimits := []string{
 		"systemd-run", "--user", "--scope", "--quiet",
-		"--unit=tawl-jail-ctrl",
+		"--unit=yoke-jail-ctrl",
 		"--collect",
 		"--",
 	}
@@ -341,8 +341,8 @@ func TestJailReportRendersPrereqSummary(t *testing.T) {
 
 func TestBwrapProviderFullJailConformanceRealKernel(t *testing.T) {
 	if runtime.GOOS != "linux" {
-		if os.Getenv("TAWL_REQUIRE_JAIL_TESTS") == "1" {
-			t.Fatal("TAWL_REQUIRE_JAIL_TESTS=1 requires Linux")
+		if os.Getenv("YOKE_REQUIRE_JAIL_TESTS") == "1" {
+			t.Fatal("YOKE_REQUIRE_JAIL_TESTS=1 requires Linux")
 		}
 		t.Skip("real-kernel bwrap provider conformance requires Linux")
 	}
@@ -364,7 +364,7 @@ func TestBwrapProviderFullJailConformanceRealKernel(t *testing.T) {
 
 	if !prereqs.Supported {
 		msg := "host lacks Linux I2 prerequisites: " + prereqs.Detail
-		if os.Getenv("TAWL_REQUIRE_JAIL_TESTS") == "1" {
+		if os.Getenv("YOKE_REQUIRE_JAIL_TESTS") == "1" {
 			t.Fatal(msg)
 		}
 		t.Skip(msg)
@@ -411,20 +411,20 @@ func TestBwrapProviderFullJailConformanceRealKernel(t *testing.T) {
 		}
 	})
 
-	// Part 2: Build a real CGO_ENABLED=0 tawl binary and run the live CLI command
-	// `tawl conformance run --tier jail --sandbox bwrap --format table`.
+	// Part 2: Build a real CGO_ENABLED=0 yoke binary and run the live CLI command
+	// `yoke conformance run --tier jail --sandbox bwrap --format table`.
 	t.Run("StaticCLIBwrapConformance", func(t *testing.T) {
-		staticTawl := buildStaticTawlBinary(t)
-		cmd := exec.CommandContext(ctx, staticTawl, "conformance", "run", "--tier", "jail", "--sandbox", "bwrap", "--format", "table")
+		staticYoke := buildStaticYokeBinary(t)
+		cmd := exec.CommandContext(ctx, staticYoke, "conformance", "run", "--tier", "jail", "--sandbox", "bwrap", "--format", "table")
 		outBytes, err := cmd.CombinedOutput()
 		out := string(outBytes)
 		t.Logf("CLI output:\n%s", out)
 		if err != nil {
-			t.Fatalf("tawl conformance run --tier jail --sandbox bwrap failed: %v\n%s", err, out)
+			t.Fatalf("yoke conformance run --tier jail --sandbox bwrap failed: %v\n%s", err, out)
 		}
 
 		for _, want := range []string{
-			"TAWL Jail Conformance Tier",
+			"YOKE Jail Conformance Tier",
 			"probe_sha=",
 			"sandbox=bwrap (I2)",
 			"Prereqs: supported=true",
@@ -446,7 +446,7 @@ func TestBwrapProviderFullJailConformanceRealKernel(t *testing.T) {
 	// target argv via sealed ExecConfig memfd must preserve `$`, `$$`, `${...}`
 	// literals and NEVER expand host env vars into jailed argv or --setenv.
 	t.Run("PreservesArgvLiteralsAndBlocksSystemdEnvExpansion", func(t *testing.T) {
-		t.Setenv("TAWL_HOST_CANARY", "DO_NOT_EXPAND_HOST_ENV")
+		t.Setenv("YOKE_HOST_CANARY", "DO_NOT_EXPAND_HOST_ENV")
 		ws := t.TempDir()
 		spec := sandbox.LaunchSpec{
 			WorkDir:    ws,
@@ -454,10 +454,10 @@ func TestBwrapProviderFullJailConformanceRealKernel(t *testing.T) {
 			Env: map[string]string{
 				"PATH":      "/usr/local/bin:/usr/bin:/bin",
 				"HOME":      "/tmp",
-				"LITERAL_V": "$TAWL_HOST_CANARY/${HOME}/$$",
+				"LITERAL_V": "$YOKE_HOST_CANARY/${HOME}/$$",
 			},
 		}
-		script := `arr=(a b c); printf 'pid=%s len=%d canary=%s lit=%s\n' "$$" "${#arr[@]}" "${TAWL_HOST_CANARY:-clean}" "$LITERAL_V"`
+		script := `arr=(a b c); printf 'pid=%s len=%d canary=%s lit=%s\n' "$$" "${#arr[@]}" "${YOKE_HOST_CANARY:-clean}" "$LITERAL_V"`
 		h, err := prov.Launch(ctx, spec, []string{"bash", "-c", script})
 		if err != nil {
 			t.Fatalf("Launch: %v", err)
@@ -473,7 +473,7 @@ func TestBwrapProviderFullJailConformanceRealKernel(t *testing.T) {
 		if strings.Contains(out, "DO_NOT_EXPAND_HOST_ENV") {
 			t.Fatalf("host env var leaked into jailed argv/env via systemd-run expansion: %q", out)
 		}
-		for _, want := range []string{"len=3", "canary=clean", "lit=$TAWL_HOST_CANARY/${HOME}/$$"} {
+		for _, want := range []string{"len=3", "canary=clean", "lit=$YOKE_HOST_CANARY/${HOME}/$$"} {
 			if !strings.Contains(out, want) {
 				t.Fatalf("argv/env literals corrupted: got %q, want substring %q (stderr=%q)", out, want, res.Stderr)
 			}

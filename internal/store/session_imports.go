@@ -27,7 +27,7 @@ CREATE TABLE IF NOT EXISTS session_imports (
 CREATE INDEX IF NOT EXISTS idx_session_imports_session ON session_imports(session_id);
 `
 
-// SessionImport records immutable provenance for a session imported from a .tawlsession bundle.
+// SessionImport records immutable provenance for a session imported from a .yokesession bundle.
 type SessionImport struct {
 	ID                string `json:"id"`
 	SessionID         string `json:"session_id"`

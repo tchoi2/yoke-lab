@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/tchoi2/tawl/internal/authz"
+	"github.com/tchoi2/yoke/internal/authz"
 )
 
 const storeTimeLayout = "2006-01-02T15:04:05.000000000Z"

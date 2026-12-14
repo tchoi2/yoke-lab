@@ -47,7 +47,7 @@ flowchart TB
     TG["Tag"] -.-> AG
   end
   subgraph C["Layer C · Views (disposable)"]
-    CLI["tawl: CLI, attach, tree"]
+    CLI["yoke: CLI, attach, tree"]
     MUX["terminal multiplexer layouts"]
     WEB["web / graph / approval bridge"]
   end
@@ -140,9 +140,9 @@ All inter-agent relationships live in one SQLite table with `valid_from` and `va
 | `depends_on` | A depends on or is blocked on B's output | Any (`0..N`) | Yes |
 | `converged_into` | A was absorbed into B | `0..1` | No |
 
-- **Why keep both `spawned_by` and `reports_to`:** They match at creation and diverge after `Re-home`, `Converge`, or `Handoff`. Enforcing at most one current `reports_to` edge keeps tree navigation (`tawl tree`) and escalation unambiguous while `feeds_into` and `depends_on` form an evolving DAG overlay.
+- **Why keep both `spawned_by` and `reports_to`:** They match at creation and diverge after `Re-home`, `Converge`, or `Handoff`. Enforcing at most one current `reports_to` edge keeps tree navigation (`yoke tree`) and escalation unambiguous while `feeds_into` and `depends_on` form an evolving DAG overlay.
 - **Agents may spawn owner agents freely.** A top-level owner can decompose a large effort into sub-scopes with concrete criteria and spawn a child owner agent per sub-scope (`spawned_by` and `reports_to` the parent), bounded by Zone 1 depth, fan-out, and budget caps (defined in [lifecycle-and-scaling.md](./lifecycle-and-scaling.md)).
-- **Storage and query:** SQLite `agent_edges` queried with recursive CTEs. Exposed via `GET /v1/agents/{id}/tree?depth=` (Contract C5) and `tawl graph --format json|dot|mermaid`. No separate graph database or GraphQL layer is required.
+- **Storage and query:** SQLite `agent_edges` queried with recursive CTEs. Exposed via `GET /v1/agents/{id}/tree?depth=` (Contract C5) and `yoke graph --format json|dot|mermaid`. No separate graph database or GraphQL layer is required.
 
 ---
 

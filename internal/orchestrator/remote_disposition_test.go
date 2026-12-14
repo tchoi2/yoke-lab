@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/sandbox/remote"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/internal/sandbox/remote"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
 )
 
 // TestDecideDispositionTable exhaustively pins the centralized decideDisposition matrix
@@ -206,7 +206,7 @@ func TestRemoteS1_DefenseInDepthAndReapPendingBudgetPreserved(t *testing.T) {
 	fence, _ := o.Leader().Fence()
 
 	const aid = "agt_s1_nit"
-	if err := ds.UpsertManagedAgent(store.Agent{ID: aid, Name: aid, Harness: "tawl-native", State: store.AgentStateSleeping}, "", t.TempDir(), o.now()); err != nil {
+	if err := ds.UpsertManagedAgent(store.Agent{ID: aid, Name: aid, Harness: "yoke-native", State: store.AgentStateSleeping}, "", t.TempDir(), o.now()); err != nil {
 		t.Fatalf("UpsertManagedAgent: %v", err)
 	}
 
@@ -286,7 +286,7 @@ func TestReconcilerIdleReapLoopDoesNotHammerStoreOnTickInterval(t *testing.T) {
 	for i := 0; i < 12; i++ {
 		id := fmt.Sprintf("w-%02d", i)
 		if err := ds.UpsertManagedAgent(store.Agent{
-			ID: id, Name: id, Kind: "worker", Harness: "tawl-native", State: store.AgentStateSleeping,
+			ID: id, Name: id, Kind: "worker", Harness: "yoke-native", State: store.AgentStateSleeping,
 		}, "", "", now); err != nil {
 			t.Fatal(err)
 		}

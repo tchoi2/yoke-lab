@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/spec"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/spec"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 type earlyReturnTurnAdapter struct {
@@ -33,7 +33,7 @@ func newEarlyReturnTurnAdapter() *earlyReturnTurnAdapter {
 
 func (a *earlyReturnTurnAdapter) Descriptor() adapter.HarnessDescriptor {
 	return adapter.HarnessDescriptor{
-		HarnessID:    "tawl-native",
+		HarnessID:    "yoke-native",
 		LoopLocation: adapter.LoopLocationWorkspace,
 		Slots: map[string]adapter.PolicySlotLevel{
 			"compact_at": adapter.SlotNative, "output_cap": adapter.SlotNative,
@@ -45,7 +45,7 @@ func (a *earlyReturnTurnAdapter) Descriptor() adapter.HarnessDescriptor {
 }
 
 func (a *earlyReturnTurnAdapter) StartOrWake(_ context.Context, req adapter.StartOrWakeReq) (adapter.StartOrWakeResp, error) {
-	return adapter.StartOrWakeResp{NativeSessionID: "ns_" + req.AgentID, SessionKey: "tawl-native:" + req.AgentID}, nil
+	return adapter.StartOrWakeResp{NativeSessionID: "ns_" + req.AgentID, SessionKey: "yoke-native:" + req.AgentID}, nil
 }
 
 func (a *earlyReturnTurnAdapter) RunTask(ctx context.Context, req adapter.RunTaskReq, sink adapter.EventSink) (adapter.TaskOutcome, error) {
@@ -157,7 +157,7 @@ func runEarlyReturnTurnSyncScenario(t *testing.T, maxOnlyMutant bool) (interrupt
 		ID:      "agt_t1_drift",
 		Name:    "t1-drift",
 		SpecRef: "coordinator",
-		Harness: "tawl-native",
+		Harness: "yoke-native",
 		WorkDir: filepath.Join(tmp, "ws"),
 		Prompt:  "first turn early-returns",
 	})
@@ -217,9 +217,9 @@ func runEarlyReturnTurnSyncScenario(t *testing.T, maxOnlyMutant bool) (interrupt
 // TestOrchestratorInterrupt_EarlyReturnRealignsToAdapterTurnSeq verifies that when an adapter
 // returns early (e.g. ErrTurnActive) before incrementing its turn counter, the next trusted
 // adapter TurnSeq overwrites h.turnSeq so Interrupt with the adapter-reported seq succeeds.
-// Run with TAWL_TEST_T1_MUTANT=1 to prove the max-only mutant makes this test go RED.
+// Run with YOKE_TEST_T1_MUTANT=1 to prove the max-only mutant makes this test go RED.
 func TestOrchestratorInterrupt_EarlyReturnRealignsToAdapterTurnSeq(t *testing.T) {
-	mutant := os.Getenv("TAWL_TEST_T1_MUTANT") == "1"
+	mutant := os.Getenv("YOKE_TEST_T1_MUTANT") == "1"
 	err, observedSeq, orchSeq := runEarlyReturnTurnSyncScenario(t, mutant)
 	if err != nil {
 		t.Fatalf("Interrupt(expected_turn=%d) failed with %v (orchSeq=%d, mutant=%v)", observedSeq, err, orchSeq, mutant)

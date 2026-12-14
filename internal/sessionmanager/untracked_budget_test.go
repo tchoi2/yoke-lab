@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 func TestSessionManagerUntrackedModelBudgetPolicy(t *testing.T) {
@@ -39,7 +39,7 @@ func TestSessionManagerUntrackedModelBudgetPolicy(t *testing.T) {
 	newMgr := func(t *testing.T, dailyBudget float64, allowUntracked bool) *Manager {
 		t.Helper()
 		tmp := t.TempDir()
-		t.Setenv("TAWL_HOME", tmp)
+		t.Setenv("YOKE_HOME", tmp)
 		cfg := config.Default()
 		cfg.DataDir = filepath.Join(tmp, "data")
 		cfg.DailyBudgetUSD = dailyBudget

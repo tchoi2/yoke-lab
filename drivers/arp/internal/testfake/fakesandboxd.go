@@ -540,9 +540,9 @@ func (f *FakeSandboxd) Start(ctx context.Context, req *connect.Request[sandboxv1
 		return nil
 	}
 
-	// Remap /workspace and /tmp/tawl-* args under rootDir for driver compatibility.
+	// Remap /workspace and /tmp/yoke-* args under rootDir for driver compatibility.
 	for i, arg := range argv {
-		if strings.HasPrefix(arg, "/workspace") || strings.HasPrefix(arg, "/tmp/tawl-") {
+		if strings.HasPrefix(arg, "/workspace") || strings.HasPrefix(arg, "/tmp/yoke-") {
 			argv[i] = f.HostPath(arg)
 		}
 	}

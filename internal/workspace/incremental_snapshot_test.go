@@ -11,12 +11,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/executor"
-	"github.com/tchoi2/tawl/internal/sandbox/remote"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/workspace"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/executor"
+	"github.com/tchoi2/yoke/internal/sandbox/remote"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/workspace"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
 )
 
 type countingManifestExecutor struct {
@@ -76,7 +76,7 @@ func (c *countingManifestExecutor) Exec(ctx context.Context, req executor.ExecRe
 
 func (c *countingManifestExecutor) Read(ctx context.Context, req executor.ReadReq) (executor.ReadResp, error) {
 	resp, err := c.RemoteExecutor.Read(ctx, req)
-	if err == nil && strings.Contains(req.Path, ".tawl-snap.bundle") {
+	if err == nil && strings.Contains(req.Path, ".yoke-snap.bundle") {
 		c.mu.Lock()
 		c.readBundleCalls++
 		c.readBundleBytes += int64(len(resp.Data))
@@ -322,7 +322,7 @@ printf 'untracked\n' > src/extra.txt
 			_, promoteErr := bStore2.ExportGit(ctx, workspace.ExportGitReq{
 				WorkspaceID:         mh.WorkspaceID,
 				CandidateSnapshotID: snapTamper.SnapshotID,
-				TargetRef:           "tawl/tamper-" + format,
+				TargetRef:           "yoke/tamper-" + format,
 				Policy:              pol,
 				Fence:               fence,
 			})
@@ -658,7 +658,7 @@ func (s *spoofThinAsFullBundleExecutor) Exec(ctx context.Context, req executor.E
 }
 
 func (s *spoofThinAsFullBundleExecutor) Read(ctx context.Context, req executor.ReadReq) (executor.ReadResp, error) {
-	if strings.Contains(req.Path, ".tawl-snap.bundle") && len(s.spoofBundle) > 0 {
+	if strings.Contains(req.Path, ".yoke-snap.bundle") && len(s.spoofBundle) > 0 {
 		return executor.ReadResp{Data: s.spoofBundle, Size: int64(len(s.spoofBundle))}, nil
 	}
 	return s.RemoteExecutor.Read(ctx, req)
@@ -724,7 +724,7 @@ git bundle create `+tmpBundlePath+` HEAD --not `+baseOID+`
 
 	// Snapshot forces non-thin fallback, which receives spoofEx.spoofBundle (a bundle with `-<baseOID>`).
 	// Even though baseOID exists in ws.privateGitDir, S5 MUST reject it fail-closed, emit
-	// workspace.history_bundle_rejected naming prerequisite, and NOT store tawl-snap-<id>.bundle!
+	// workspace.history_bundle_rejected naming prerequisite, and NOT store yoke-snap-<id>.bundle!
 	snap, err := bStore.Snapshot(ctx, workspace.SnapshotReq{
 		WorkspaceID: mh.WorkspaceID,
 		Fence:       fence,
@@ -747,7 +747,7 @@ git bundle create `+tmpBundlePath+` HEAD --not `+baseOID+`
 		var evs []adapter.Event = sink.Events()
 		t.Fatalf("expected workspace.history_bundle_rejected with prerequisite error, got events: %+v", evs)
 	}
-	matches, _ := filepath.Glob(filepath.Join(privDir, mh.WorkspaceID+"-*", "tawl-snap-"+snap.SnapshotID+".bundle"))
+	matches, _ := filepath.Glob(filepath.Join(privDir, mh.WorkspaceID+"-*", "yoke-snap-"+snap.SnapshotID+".bundle"))
 	if len(matches) != 0 {
 		t.Fatalf("rejected non-thin prerequisite bundle MUST NOT be stored on disk, found: %v", matches)
 	}

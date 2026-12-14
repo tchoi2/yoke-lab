@@ -9,10 +9,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/authz"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/sandbox/bwrap"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/authz"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/sandbox/bwrap"
+	"github.com/tchoi2/yoke/internal/store"
 	_ "modernc.org/sqlite"
 )
 
@@ -23,7 +23,7 @@ func TestMain(m *testing.M) {
 
 func TestScheduleCheckCmdJailedAtI2AndRefusedWithoutSandbox(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("TAWL_HOME", tmp)
+	t.Setenv("YOKE_HOME", tmp)
 	cfg := config.Default()
 	cfg.DataDir = filepath.Join(tmp, "data")
 
@@ -220,7 +220,7 @@ func TestScheduleCheckCmdJailedAtI2AndRefusedWithoutSandbox(t *testing.T) {
 
 	// Subtest 3: Local I1 session keeps existing human-owner check_cmd behavior AND sanitizes daemon secrets.
 	t.Run("i1_local_session_keeps_human_owner_behavior_and_sanitizes_env", func(t *testing.T) {
-		t.Setenv("TAWL_AUTH_TOKEN", "S4_DAEMON_SECRET_TOKEN_CANARY")
+		t.Setenv("YOKE_AUTH_TOKEN", "S4_DAEMON_SECRET_TOKEN_CANARY")
 		t.Setenv("OPENAI_API_KEY", "sk-S4-PROVIDER-KEY-CANARY")
 		if _, err := mgr.CreateSession(CreateSessionReq{
 			ID:             "ses-i1-check",
@@ -266,7 +266,7 @@ func TestScheduleCheckCmdJailedAtI2AndRefusedWithoutSandbox(t *testing.T) {
 			ID:             "sch-i1-env",
 			SessionID:      "ses-i1-check",
 			OwnerPrincipal: owner,
-			CheckCmd:       `printf "AUTH=%s KEY=%s PROC=%s" "$TAWL_AUTH_TOKEN" "$OPENAI_API_KEY" "$TAWL_AGENT_PROCESS"`,
+			CheckCmd:       `printf "AUTH=%s KEY=%s PROC=%s" "$YOKE_AUTH_TOKEN" "$OPENAI_API_KEY" "$YOKE_AGENT_PROCESS"`,
 		}, parentRow)
 		if refused || runErr != nil {
 			t.Fatalf("unexpected refusal/error on I1 env check: refused=%v reason=%q err=%v", refused, refReason, runErr)
@@ -275,7 +275,7 @@ func TestScheduleCheckCmdJailedAtI2AndRefusedWithoutSandbox(t *testing.T) {
 			t.Fatalf("S4 violation: I1 host check_cmd leaked daemon secrets! out=%q", outStr)
 		}
 		if !strings.Contains(outStr, "PROC=1") {
-			t.Fatalf("expected I1 host check_cmd to carry TAWL_AGENT_PROCESS=1, got %q", outStr)
+			t.Fatalf("expected I1 host check_cmd to carry YOKE_AGENT_PROCESS=1, got %q", outStr)
 		}
 
 		// S4: non-local owner MUST be refused on host I1 path.

@@ -22,7 +22,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/tchoi2/tawl/internal/adapter"
+	"github.com/tchoi2/yoke/internal/adapter"
 )
 
 // diffMutations holds internal unexported fault-injection knobs used exclusively
@@ -356,7 +356,7 @@ func (s *GitWorktreeStore) Materialize(ctx context.Context, req MaterializeReq) 
 		if worktreePath == "" {
 			rootDir := strings.TrimSpace(s.cfg.RootDir)
 			if rootDir == "" {
-				tmpRoot, merr := os.MkdirTemp("", "tawl-ws-*")
+				tmpRoot, merr := os.MkdirTemp("", "yoke-ws-*")
 				if merr != nil {
 					return MountHandle{}, fmt.Errorf("create workspace root: %w", merr)
 				}
@@ -607,7 +607,7 @@ func (s *GitWorktreeStore) initPrivateObjectStore(ctx context.Context, wsID, abs
 		}
 		privDir, err = os.MkdirTemp(realParent, wsID+"-*")
 	} else {
-		privDir, err = os.MkdirTemp("", "tawl-ws-z1-obj-*")
+		privDir, err = os.MkdirTemp("", "yoke-ws-z1-obj-*")
 	}
 	if err != nil {
 		return "", fmt.Errorf("create private object store dir: %w", err)
@@ -1410,7 +1410,7 @@ func (s *GitWorktreeStore) transferTreeToWorkspaceRepo(ctx context.Context, ws *
 	if err != nil {
 		return err
 	}
-	tmpRef := "refs/tawl-transfer/" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	tmpRef := "refs/yoke-transfer/" + strings.ReplaceAll(uuid.NewString(), "-", "")
 	if _, err := s.runGit(ctx, "", []string{"GIT_DIR=" + ws.privateGitDir}, nil, "update-ref", tmpRef, tmpCommit); err != nil {
 		return err
 	}
@@ -1418,7 +1418,7 @@ func (s *GitWorktreeStore) transferTreeToWorkspaceRepo(ctx context.Context, ws *
 		_, _ = runGit(context.Background(), "", []string{"GIT_DIR=" + ws.privateGitDir}, nil, "update-ref", "-d", tmpRef)
 	}()
 
-	tmpDir, err := os.MkdirTemp("", "tawl-ws-xfer-*")
+	tmpDir, err := os.MkdirTemp("", "yoke-ws-xfer-*")
 	if err != nil {
 		return err
 	}
@@ -1536,7 +1536,7 @@ func DiffDirectorySnapshots(
 		canonRoot = filepath.Clean(resolved)
 	}
 
-	tmpGit, err := os.MkdirTemp("", "tawl-ws-shadow-git-*")
+	tmpGit, err := os.MkdirTemp("", "yoke-ws-shadow-git-*")
 	if err != nil {
 		return DiffReport{Blocked: true, Error: err.Error()}, err
 	}
@@ -2023,11 +2023,11 @@ func verifyTreeObject(ctx context.Context, gitDir, treeOID string, disableNoRepl
 func createCommitFromTree(ctx context.Context, gitDir, treeOID, parentCommitOID string, req ExportGitReq, now time.Time, disableNoReplace bool) (string, error) {
 	authorName := strings.TrimSpace(req.AuthorName)
 	if authorName == "" {
-		authorName = "tawl-workspace"
+		authorName = "yoke-workspace"
 	}
 	authorEmail := strings.TrimSpace(req.AuthorEmail)
 	if authorEmail == "" {
-		authorEmail = "workspace@tawl.local"
+		authorEmail = "workspace@yoke.local"
 	}
 	msg := strings.TrimSpace(req.CommitMessage)
 	if msg == "" {
@@ -2387,7 +2387,7 @@ func writeEntriesToGitTree(ctx context.Context, gitDir, objectFormat string, ent
 }
 
 func writeIndexItemsToTree(ctx context.Context, gitDir string, items []indexItem, disableNoReplace bool) (string, error) {
-	idxDir, err := os.MkdirTemp("", "tawl-ws-idx-*")
+	idxDir, err := os.MkdirTemp("", "yoke-ws-idx-*")
 	if err != nil {
 		return "", fmt.Errorf("create temp index dir: %w", err)
 	}

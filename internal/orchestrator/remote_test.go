@@ -14,16 +14,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/adapter/native"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/orchestrator"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/sandbox/remote"
-	"github.com/tchoi2/tawl/internal/spec"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/workspace"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/adapter/native"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/orchestrator"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/sandbox/remote"
+	"github.com/tchoi2/yoke/internal/spec"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/workspace"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
 )
 
 var (
@@ -35,13 +35,13 @@ var (
 func buildFakeDriverBin(t *testing.T) string {
 	t.Helper()
 	fakeDriverBuildOnce.Do(func() {
-		dir, err := os.MkdirTemp("", "tawl-orch-fakedriver-*")
+		dir, err := os.MkdirTemp("", "yoke-orch-fakedriver-*")
 		if err != nil {
 			fakeDriverBuildErr = err
 			return
 		}
-		bin := filepath.Join(dir, "tawl-fake-sandbox-driver")
-		cmd := exec.Command("go", "build", "-o", bin, "../../cmd/tawl-fake-sandbox-driver")
+		bin := filepath.Join(dir, "yoke-fake-sandbox-driver")
+		cmd := exec.Command("go", "build", "-o", bin, "../../cmd/yoke-fake-sandbox-driver")
 		if out, err := cmd.CombinedOutput(); err != nil {
 			fakeDriverBuildErr = fmt.Errorf("build fake driver: %w\n%s", err, string(out))
 			return
@@ -130,7 +130,7 @@ func initCommittedSpecIndex(t *testing.T, specs map[string]string, dirtySpecs ma
 	return idx
 }
 
-const remoteWorkerSpecTOML = `api_version = "fabric.tawl/v1"
+const remoteWorkerSpecTOML = `api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 
 [metadata]
@@ -138,7 +138,7 @@ name = "remote-worker"
 description = "Clean committed remote Mode A worker"
 
 [execution]
-harnesses = ["tawl-native"]
+harnesses = ["yoke-native"]
 min_isolation = "I3"
 
 [execution.workspace_policy]
@@ -148,7 +148,7 @@ rw_paths = ["**"]
 permission_mode = "bypassPermissions"
 `
 
-const remoteDeniedPathsSpecTOML = `api_version = "fabric.tawl/v1"
+const remoteDeniedPathsSpecTOML = `api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 
 [metadata]
@@ -156,7 +156,7 @@ name = "remote-denied"
 description = "Remote spec with denied_paths"
 
 [execution]
-harnesses = ["tawl-native"]
+harnesses = ["yoke-native"]
 min_isolation = "I3"
 
 [execution.workspace_policy]
@@ -843,7 +843,7 @@ func TestRemoteUnifiedRehydrateIdleSleepRestartAndLoss(t *testing.T) {
 		t.Fatalf("expected non-empty snapshot after step 3, got %+v", det3.Environment)
 	}
 
-	// --- Scenario C: Full daemon restart (tawl serve restart + ReconcileRemoteAgentsOnStartup) ---
+	// --- Scenario C: Full daemon restart (yoke serve restart + ReconcileRemoteAgentsOnStartup) ---
 	orch1.Stop()
 	_ = adp1.Close()
 	_ = bs1.Close(context.Background())

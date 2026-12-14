@@ -11,8 +11,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/tchoi2/tawl/internal/authz"
-	"github.com/tchoi2/tawl/internal/orchestrator"
+	"github.com/tchoi2/yoke/internal/authz"
+	"github.com/tchoi2/yoke/internal/orchestrator"
 )
 
 func (s *Server) handleAgentRewindPoints(w http.ResponseWriter, r *http.Request) {

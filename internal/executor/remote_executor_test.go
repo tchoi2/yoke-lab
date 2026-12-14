@@ -12,14 +12,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/executor"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/internal/executor"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
 )
 
 func buildFakeDriverBin(t *testing.T) string {
 	t.Helper()
-	bin := filepath.Join(t.TempDir(), "tawl-fake-sandbox-driver")
-	cmd := exec.Command("go", "build", "-o", bin, "../../cmd/tawl-fake-sandbox-driver")
+	bin := filepath.Join(t.TempDir(), "yoke-fake-sandbox-driver")
+	cmd := exec.Command("go", "build", "-o", bin, "../../cmd/yoke-fake-sandbox-driver")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build fake driver binary: %v\n%s", err, string(out))
 	}
@@ -233,7 +233,7 @@ func TestRemoteExecutorSetsGitTerminalPromptZero(t *testing.T) {
 		t.Fatalf("NewRemoteExecutor: %v", err)
 	}
 
-	callerEnv := map[string]string{"TAWL_BENIGN": "1"}
+	callerEnv := map[string]string{"YOKE_BENIGN": "1"}
 	execResp, err := ex.Exec(ctx, executor.ExecReq{
 		Argv: []string{"/bin/sh", "-c", "env"},
 		Env:  callerEnv,
@@ -288,14 +288,14 @@ func TestRemoteExecutor_WithGatewayCAPathInjectsGitSSLCAInfo(t *testing.T) {
 		t.Fatalf("CreateSandbox: %v", err)
 	}
 
-	const caPath = "/run/tawl-test/gateway-ca-bundle.crt"
+	const caPath = "/run/yoke-test/gateway-ca-bundle.crt"
 
 	t.Run("injects_when_gateway_ca_path_set", func(t *testing.T) {
 		ex, err := executor.NewRemoteExecutor(cli, sb.SandboxID, executor.WithGatewayCAPath(caPath))
 		if err != nil {
 			t.Fatalf("NewRemoteExecutor: %v", err)
 		}
-		callerEnv := map[string]string{"TAWL_BENIGN": "1"}
+		callerEnv := map[string]string{"YOKE_BENIGN": "1"}
 		execResp, err := ex.Exec(ctx, executor.ExecReq{
 			Argv: []string{"/bin/sh", "-c", "printf 'CA=%s\n' \"$GIT_SSL_CAINFO\""},
 			Env:  callerEnv,
@@ -311,7 +311,7 @@ func TestRemoteExecutor_WithGatewayCAPathInjectsGitSSLCAInfo(t *testing.T) {
 		}
 
 		// Caller-supplied GIT_SSL_CAINFO takes precedence over default.
-		const overrideCA = "/run/tawl-test/caller-override-ca.pem"
+		const overrideCA = "/run/yoke-test/caller-override-ca.pem"
 		ovResp, err := ex.Exec(ctx, executor.ExecReq{
 			Argv: []string{"/bin/sh", "-c", "printf 'CA=%s\n' \"$GIT_SSL_CAINFO\""},
 			Env:  map[string]string{"GIT_SSL_CAINFO": overrideCA},

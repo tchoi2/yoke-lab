@@ -15,8 +15,8 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/workspace"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/workspace"
 )
 
 // ErrPromotionRejected is returned by PromoteCandidate when the pre-promote diff-gate
@@ -24,8 +24,8 @@ import (
 var ErrPromotionRejected = workspace.ErrPromotionRejected
 
 var conformanceIgnoreInternalDirs = []string{
-	".tawl-opencode",
-	".tawl",
+	".yoke-opencode",
+	".yoke",
 	".claude",
 }
 
@@ -116,7 +116,7 @@ func snapshotWorkspace(root string, pol workspace.PathPolicy, bindGitStore bool)
 			return nil
 		}
 		if d.IsDir() {
-			if rel == ".tawl-opencode" || rel == ".tawl" || rel == ".claude" {
+			if rel == ".yoke-opencode" || rel == ".yoke" || rel == ".claude" {
 				return filepath.SkipDir
 			}
 			return nil
@@ -433,7 +433,7 @@ func safeRestoreInRoot(wsRoot *os.Root, rel string, orig []byte, mode fs.FileMod
 		return fmt.Errorf("lstat leaf %q: %w", rel, err)
 	}
 
-	tmpName := ".tawl-rb-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
+	tmpName := ".yoke-rb-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
 	f, err := curRoot.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return fmt.Errorf("create rollback temp file for %q: %w", rel, err)

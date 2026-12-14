@@ -14,17 +14,17 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/agentproc"
-	"github.com/tchoi2/tawl/internal/api"
-	"github.com/tchoi2/tawl/internal/authz"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/sessionmanager"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/agentproc"
+	"github.com/tchoi2/yoke/internal/api"
+	"github.com/tchoi2/yoke/internal/authz"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/sessionmanager"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 func TestStrictBearerTCPPathsForSchedulesAndProviderKeys(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("TAWL_HOME", tmp)
+	t.Setenv("YOKE_HOME", tmp)
 	cfg := config.Default()
 	cfg.DataDir = filepath.Join(tmp, "data")
 	cfg.SocketPath = filepath.Join(tmp, "api.sock")
@@ -118,13 +118,13 @@ func TestStrictBearerTCPPathsForSchedulesAndProviderKeys(t *testing.T) {
 
 func TestUIAuthzAndHumanBrowserMutations(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("TAWL_HOME", tmp)
+	t.Setenv("YOKE_HOME", tmp)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "xdg"))
 	t.Setenv("HOME", tmp)
 
 	// Explicitly test with EMPTY AuthToken + loopback ListenAddr + a trusted_cidrs entry
-	// to prove B3/C1 is completely closed while `tawl web` nonce login works out of the box!
-	sockDir, err := os.MkdirTemp("", "tawl-b3-sock-")
+	// to prove B3/C1 is completely closed while `yoke web` nonce login works out of the box!
+	sockDir, err := os.MkdirTemp("", "yoke-b3-sock-")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -213,10 +213,10 @@ func TestUIAuthzAndHumanBrowserMutations(t *testing.T) {
 	if len(plainResp.Cookies()) != 0 {
 		t.Fatalf("C1 regression: unmarked GET / issued cookies: %+v", plainResp.Cookies())
 	}
-	if !strings.Contains(string(plainBody), "tawl web") {
-		t.Fatalf("unmarked GET / missing 'tawl web' sign-in hint")
+	if !strings.Contains(string(plainBody), "yoke web") {
+		t.Fatalf("unmarked GET / missing 'yoke web' sign-in hint")
 	}
-	for _, forbidden := range []string{"Human Session A", "Other Owner Secret C", "TAWL_UI_CSRF"} {
+	for _, forbidden := range []string{"Human Session A", "Other Owner Secret C", "YOKE_UI_CSRF"} {
 		if strings.Contains(string(plainBody), forbidden) {
 			t.Fatalf("C1 regression: unmarked GET / leaked %q", forbidden)
 		}
@@ -271,7 +271,7 @@ func TestUIAuthzAndHumanBrowserMutations(t *testing.T) {
 	}
 
 	// 5. Agent CANNOT mint a login nonce over Unix socket (403 agent_forbidden).
-	agUnixReq := httptest.NewRequest(http.MethodPost, "http://tawl.sock/v1/web/login-nonce", nil)
+	agUnixReq := httptest.NewRequest(http.MethodPost, "http://yoke.sock/v1/web/login-nonce", nil)
 	agUnixReq.Header.Set(api.HeaderAgentToken, tokA)
 	agUnixReq = agUnixReq.WithContext(api.WithPeerInfo(agUnixReq.Context(), api.PeerInfo{
 		Transport:   "unix",
@@ -285,7 +285,7 @@ func TestUIAuthzAndHumanBrowserMutations(t *testing.T) {
 		t.Fatalf("agent POST /v1/web/login-nonce over UDS = %d (%s), want 403 agent_forbidden", agUnixRec.Code, agUnixRec.Body.String())
 	}
 
-	// 6. Human mints a single-use 60s login nonce over the real Unix socket (`tawl web` path!).
+	// 6. Human mints a single-use 60s login nonce over the real Unix socket (`yoke web` path!).
 	unixCli := api.NewClient(cfg.SocketPath)
 	nonce1, err := unixCli.MintWebLoginNonce(context.Background())
 	if err != nil {
@@ -316,7 +316,7 @@ func TestUIAuthzAndHumanBrowserMutations(t *testing.T) {
 		}
 	}
 	if sessionCookie1 == nil || !sessionCookie1.HttpOnly || sessionCookie1.SameSite != http.SameSiteStrictMode {
-		t.Fatalf("expected HttpOnly SameSite=Strict tawl_ui_session cookie, got %+v", sessionCookie1)
+		t.Fatalf("expected HttpOnly SameSite=Strict yoke_ui_session cookie, got %+v", sessionCookie1)
 	}
 
 	// Replay of the SAME consumed nonce1 MUST fail with 401 and set NO cookie!
@@ -378,10 +378,10 @@ func TestUIAuthzAndHumanBrowserMutations(t *testing.T) {
 	if strings.Contains(string(idxBody), "Other Owner Secret C") {
 		t.Fatalf("human GET / leaked cross-owner private session C")
 	}
-	reCSRF := regexp.MustCompile(`window\.TAWL_UI_CSRF\s*=\s*"([0-9a-f]+)"`)
+	reCSRF := regexp.MustCompile(`window\.YOKE_UI_CSRF\s*=\s*"([0-9a-f]+)"`)
 	m := reCSRF.FindSubmatch(idxBody)
 	if len(m) != 2 {
-		t.Fatalf("expected window.TAWL_UI_CSRF token in rendered signed-in index.html")
+		t.Fatalf("expected window.YOKE_UI_CSRF token in rendered signed-in index.html")
 	}
 	csrfTok := string(m[1])
 
@@ -409,7 +409,7 @@ func TestUIAuthzAndHumanBrowserMutations(t *testing.T) {
 	// Human browser saves provider keys -> 200 OK!
 	keyReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/ui/providers/keys", strings.NewReader(`{"skip_verify":true}`))
 	keyReq.Header.Set("Content-Type", "application/json")
-	keyReq.Header.Set("X-Tawl-UI-CSRF", csrfTok)
+	keyReq.Header.Set("X-Yoke-UI-CSRF", csrfTok)
 	keyResp, err := browser.Do(keyReq)
 	if err != nil {
 		t.Fatal(err)
@@ -422,7 +422,7 @@ func TestUIAuthzAndHumanBrowserMutations(t *testing.T) {
 
 	// SF4: Signed-in human browser CANNOT delete another owner's schedule -> 403 & preserved in DB!
 	crossDelReq, _ := http.NewRequest(http.MethodDelete, ts.URL+"/ui/schedules/sch-other-owner", nil)
-	crossDelReq.Header.Set("X-Tawl-UI-CSRF", csrfTok)
+	crossDelReq.Header.Set("X-Yoke-UI-CSRF", csrfTok)
 	crossDelResp, err := browser.Do(crossDelReq)
 	if err != nil {
 		t.Fatal(err)
@@ -459,7 +459,7 @@ func TestUIAuthzAndHumanBrowserMutations(t *testing.T) {
 		bkReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/ui/providers/keys", strings.NewReader(`{"skip_verify":true}`))
 		bkReq.Header.Set("Content-Type", "application/json")
 		if badCSRF != "" {
-			bkReq.Header.Set("X-Tawl-UI-CSRF", badCSRF)
+			bkReq.Header.Set("X-Yoke-UI-CSRF", badCSRF)
 		}
 		bkResp, err := browser.Do(bkReq)
 		if err != nil {
@@ -472,7 +472,7 @@ func TestUIAuthzAndHumanBrowserMutations(t *testing.T) {
 		// 3. DELETE /ui/schedules/<own>
 		bdReq, _ := http.NewRequest(http.MethodDelete, ts.URL+"/ui/schedules/"+createdSchedID, nil)
 		if badCSRF != "" {
-			bdReq.Header.Set("X-Tawl-UI-CSRF", badCSRF)
+			bdReq.Header.Set("X-Yoke-UI-CSRF", badCSRF)
 		}
 		bdResp, err := browser.Do(bdReq)
 		if err != nil {
@@ -489,7 +489,7 @@ func TestUIAuthzAndHumanBrowserMutations(t *testing.T) {
 
 	// Human browser deletes own schedule with valid CSRF -> 200 OK!
 	delReq, _ := http.NewRequest(http.MethodDelete, ts.URL+"/ui/schedules/"+createdSchedID, nil)
-	delReq.Header.Set("X-Tawl-UI-CSRF", csrfTok)
+	delReq.Header.Set("X-Yoke-UI-CSRF", csrfTok)
 	delResp, err := browser.Do(delReq)
 	if err != nil {
 		t.Fatal(err)
@@ -517,8 +517,8 @@ func TestUIAuthzAndHumanBrowserMutations(t *testing.T) {
 		if tc.ct != "" {
 			req.Header.Set("Content-Type", tc.ct)
 		}
-		req.Header.Set("X-Tawl-UI-CSRF", csrfTok)
-		req.Header.Set("X-Tawl-Agent-Token", tokA)
+		req.Header.Set("X-Yoke-UI-CSRF", csrfTok)
+		req.Header.Set("X-Yoke-Agent-Token", tokA)
 		r, err := browser.Do(req)
 		if err != nil {
 			t.Fatal(err)
@@ -537,7 +537,7 @@ func TestUIAuthzAndHumanBrowserMutations(t *testing.T) {
 	_ = logoutResp.Body.Close()
 	revokedReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/ui/providers/keys", strings.NewReader(`{"skip_verify":true}`))
 	revokedReq.Header.Set("Content-Type", "application/json")
-	revokedReq.Header.Set("X-Tawl-UI-CSRF", csrfTok)
+	revokedReq.Header.Set("X-Yoke-UI-CSRF", csrfTok)
 	revokedReq.AddCookie(sessionCookie1)
 	revokedResp, err := noRedirect.Do(revokedReq)
 	if err != nil {
@@ -565,7 +565,7 @@ func TestUIAuthzAndHumanBrowserMutations(t *testing.T) {
 	idleReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7070/ui/providers/keys", strings.NewReader(`{"skip_verify":true}`))
 	idleReq.RemoteAddr = "127.0.0.1:55555"
 	idleReq.Header.Set("Content-Type", "application/json")
-	idleReq.Header.Set("X-Tawl-UI-CSRF", csrfTok2)
+	idleReq.Header.Set("X-Yoke-UI-CSRF", csrfTok2)
 	idleReq.AddCookie(sessionCookie2)
 	idleRec := httptest.NewRecorder()
 	h.ServeHTTP(idleRec, idleReq)
@@ -616,7 +616,7 @@ func TestUIAuthzAndHumanBrowserMutations(t *testing.T) {
 	absExpReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7070/ui/providers/keys", strings.NewReader(`{"skip_verify":true}`))
 	absExpReq.RemoteAddr = "127.0.0.1:55555"
 	absExpReq.Header.Set("Content-Type", "application/json")
-	absExpReq.Header.Set("X-Tawl-UI-CSRF", absCSRF)
+	absExpReq.Header.Set("X-Yoke-UI-CSRF", absCSRF)
 	absExpReq.AddCookie(absCookie)
 	absExpRec := httptest.NewRecorder()
 	h.ServeHTTP(absExpRec, absExpReq)

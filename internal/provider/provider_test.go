@@ -15,8 +15,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 func TestGeminiStreamRetryAndThoughtSignature(t *testing.T) {
@@ -45,7 +45,7 @@ func TestGeminiStreamRetryAndThoughtSignature(t *testing.T) {
 	var streamed string
 	res, err := p.GenerateStream(context.Background(), GenerateRequest{
 		Model:        "gemini-2.5-pro",
-		SystemPrompt: "You are TAWL.",
+		SystemPrompt: "You are YOKE.",
 		Messages: []store.Message{
 			{Role: "user", Parts: []store.MessagePart{{Text: "list files"}}},
 		},
@@ -88,7 +88,7 @@ func TestGeminiStreamRetryAndThoughtSignature(t *testing.T) {
 }
 
 func TestOpenAIVLLMRoutingAndDiscovery(t *testing.T) {
-	t.Setenv("TAWL_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+	t.Setenv("YOKE_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
 	t.Setenv("GEMINI_API_KEY", "")
 	t.Setenv("GOOGLE_API_KEY", "")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -276,7 +276,7 @@ func TestOpenAIResponsesAPIAstraStream(t *testing.T) {
 		Messages: []store.Message{
 			{Role: "user", Parts: []store.MessagePart{{Text: "inspect"}}},
 			{Role: "model", Parts: []store.MessagePart{{FunctionCall: &store.FunctionCall{ID: "call_prev", Name: "read", Args: json.RawMessage(`{"path":"go.mod"}`)}}}},
-			{Role: "user", Parts: []store.MessagePart{{FunctionResponse: &store.FunctionResponse{ID: "call_prev", Name: "read", Response: map[string]any{"output": "module tawl"}}}}},
+			{Role: "user", Parts: []store.MessagePart{{FunctionResponse: &store.FunctionResponse{ID: "call_prev", Name: "read", Response: map[string]any{"output": "module yoke"}}}}},
 		},
 	}, StreamCallbacks{
 		OnThoughtDelta: func(d string) { thoughts += d },
@@ -411,8 +411,8 @@ func closedTestBaseURL(t *testing.T) string {
 
 func isolatedConfig(t *testing.T) config.Config {
 	t.Helper()
-	t.Setenv("TAWL_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
-	t.Setenv("TAWL_MODEL", "")
+	t.Setenv("YOKE_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+	t.Setenv("YOKE_MODEL", "")
 	t.Setenv("GEMINI_API_KEY", "")
 	t.Setenv("GOOGLE_API_KEY", "")
 	t.Setenv("ANTHROPIC_API_KEY", "")

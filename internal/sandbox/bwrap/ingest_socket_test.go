@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/tchoi2/tawl/internal/sandbox"
+	"github.com/tchoi2/yoke/internal/sandbox"
 )
 
 func TestBuildPlanIngestSocketBindAndValidation(t *testing.T) {
@@ -40,7 +40,7 @@ func TestBuildPlanIngestSocketBindAndValidation(t *testing.T) {
 		t.Fatalf("listen unix %s: %v", customCP, err)
 	}
 	t.Cleanup(func() { _ = cpLn.Close() })
-	t.Setenv("TAWL_SOCKET", customCP)
+	t.Setenv("YOKE_SOCKET", customCP)
 
 	symSock := filepath.Join(sockDir, "sym.sock")
 	if err := os.Symlink(ingestSock, symSock); err != nil {
@@ -53,12 +53,12 @@ func TestBuildPlanIngestSocketBindAndValidation(t *testing.T) {
 	}
 
 	opts := BuildOptions{
-		ExecPath:     "/usr/local/bin/tawl",
+		ExecPath:     "/usr/local/bin/yoke",
 		BwrapVersion: BwrapVersion{0, 9, 0},
 		TargetArch:   "amd64",
 	}
 
-	// 1. Valid ingest.sock binds ONLY that single socket to /run/tawl/ingest.sock + Landlock LL_RW.
+	// 1. Valid ingest.sock binds ONLY that single socket to /run/yoke/ingest.sock + Landlock LL_RW.
 	spec := sandbox.LaunchSpec{
 		WorkDir:    ws,
 		PrivateTmp: true,
@@ -70,8 +70,8 @@ func TestBuildPlanIngestSocketBindAndValidation(t *testing.T) {
 		Env: map[string]string{
 			"PATH":                   "/usr/bin:/bin",
 			"HOME":                   "/tmp",
-			"TAWL_WSD_INGEST_SOCKET": InJailIngestSocket,
-			"TAWL_WSD_TOKEN":         "tawl_c9_testtoken",
+			"YOKE_WSD_INGEST_SOCKET": InJailIngestSocket,
+			"YOKE_WSD_TOKEN":         "yoke_c9_testtoken",
 		},
 	}
 	plan, err := BuildPlan(spec, []string{"/bin/true"}, opts)
@@ -104,7 +104,7 @@ func TestBuildPlanIngestSocketBindAndValidation(t *testing.T) {
 		{name: "relative", path: "ingest.sock"},
 		{name: "traversal", path: sockDir + "/../run/ingest.sock"},
 		{name: "api_sock_basename", path: apiSock},
-		{name: "matches_tawl_socket", path: customCP},
+		{name: "matches_yoke_socket", path: customCP},
 		{name: "symlink", path: symSock},
 		{name: "regular_file", path: regularFile},
 		{name: "directory", path: sockDir},
@@ -132,7 +132,7 @@ func TestBuildPlanIngestSocketBindAndValidation(t *testing.T) {
 	}
 
 	// 3. D8.9 env hygiene: passing control-plane env vars in spec.Env fails closed.
-	for _, forbiddenKey := range []string{"TAWL_SOCKET", "TAWL_AUTH_TOKEN", "TAWL_TOKEN", "TAWL_CONFIG", "TAWL_HOME", "TAWL_DATA_DIR", "TAWL_SERVER"} {
+	for _, forbiddenKey := range []string{"YOKE_SOCKET", "YOKE_AUTH_TOKEN", "YOKE_TOKEN", "YOKE_CONFIG", "YOKE_HOME", "YOKE_DATA_DIR", "YOKE_SERVER"} {
 		s := spec
 		s.Env = map[string]string{
 			"PATH":       "/usr/bin:/bin",

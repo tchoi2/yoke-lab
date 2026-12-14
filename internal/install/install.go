@@ -12,11 +12,11 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/api"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/sessionmanager"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/templates"
+	"github.com/tchoi2/yoke/internal/api"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/sessionmanager"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/templates"
 )
 
 type Options struct {
@@ -26,7 +26,7 @@ type Options struct {
 }
 
 type DaemonBootInfo struct {
-	Mode       string   // "systemd: tawl.service" | "background daemon"
+	Mode       string   // "systemd: yoke.service" | "background daemon"
 	StartedNow bool     // true if EnsureDaemonRunning booted it this call
 	UnitPath   string   // systemd unit path if active/installed
 	WebURLs    []string // live clickable HTTP URLs
@@ -35,7 +35,7 @@ type DaemonBootInfo struct {
 func canonicalBinaryPath() (string, error) {
 	home, _ := os.UserHomeDir()
 	if home != "" {
-		preferred := filepath.Join(home, ".local", "bin", "tawl")
+		preferred := filepath.Join(home, ".local", "bin", "yoke")
 		if st, err := os.Stat(preferred); err == nil && !st.IsDir() && st.Mode()&0o111 != 0 {
 			return preferred, nil
 		}
@@ -54,7 +54,7 @@ func renderUnitBody(exe, home, envFile string, userMode bool) string {
 	}
 	pathEnv := fmt.Sprintf("%s/.local/go/bin:%s/miniforge3/envs/m/bin:%s/.local/bin:/usr/local/bin:/usr/bin:/bin", home, home, home)
 	return fmt.Sprintf(`[Unit]
-Description=TAWL Agentic Workflow Loop & Multi-Session Control Plane
+Description=YOKE Agentic Workflow Loop & Multi-Session Control Plane
 After=network-online.target
 
 [Service]
@@ -79,7 +79,7 @@ func ensureConfigFile(cfg config.Config, cfgPath string) error {
 	if _, err := os.Stat(cfgPath); err == nil {
 		return nil
 	}
-	sample := fmt.Sprintf(`# TAWL Configuration
+	sample := fmt.Sprintf(`# YOKE Configuration
 data_dir = %q
 socket_path = %q
 listen_addr = %q
@@ -107,8 +107,8 @@ daily_budget_usd = 0.0
 	return os.WriteFile(cfgPath, []byte(sample), 0o600)
 }
 
-// SyncEnvSecrets persists provider API keys from caller env into ~/.config/tawl/env (0600)
-// so systemd --user tawl.service automatically inherits keys exported in an interactive shell.
+// SyncEnvSecrets persists provider API keys from caller env into ~/.config/yoke/env (0600)
+// so systemd --user yoke.service automatically inherits keys exported in an interactive shell.
 func SyncEnvSecrets() bool {
 	envPath := config.DefaultEnvPath()
 	existing := config.ReadEnvFile(envPath)
@@ -125,7 +125,7 @@ func SyncEnvSecrets() bool {
 	return true
 }
 
-// Install scaffolds config.toml, directories, and tawl.service systemd unit.
+// Install scaffolds config.toml, directories, and yoke.service systemd unit.
 // When DryRun is true, it performs zero filesystem or systemctl mutations.
 func Install(opts Options) (string, error) {
 	exe, err := canonicalBinaryPath()
@@ -158,7 +158,7 @@ func Install(opts Options) (string, error) {
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>Label</key><string>io.tawl.daemon</string>
+  <key>Label</key><string>io.yoke.daemon</string>
   <key>ProgramArguments</key>
   <array>
     <string>%s</string>
@@ -171,7 +171,7 @@ func Install(opts Options) (string, error) {
 </dict>
 </plist>
 `, exe, filepath.Join(cfg.DataDir, "daemon.log"), filepath.Join(cfg.DataDir, "daemon.log"))
-		unitPath = filepath.Join(home, "Library", "LaunchAgents", "io.tawl.daemon.plist")
+		unitPath = filepath.Join(home, "Library", "LaunchAgents", "io.yoke.daemon.plist")
 		if err := os.MkdirAll(filepath.Dir(unitPath), 0o755); err != nil {
 			return "", err
 		}
@@ -184,9 +184,9 @@ func Install(opts Options) (string, error) {
 	}
 
 	if opts.UserMode {
-		unitPath = filepath.Join(home, ".config", "systemd", "user", "tawl.service")
+		unitPath = filepath.Join(home, ".config", "systemd", "user", "yoke.service")
 	} else {
-		unitPath = "/etc/systemd/system/tawl.service"
+		unitPath = "/etc/systemd/system/yoke.service"
 	}
 	if err := os.MkdirAll(filepath.Dir(unitPath), 0o755); err != nil {
 		return "", err
@@ -200,10 +200,10 @@ func Install(opts Options) (string, error) {
 			_ = exec.Command("loginctl", "enable-linger", u.Username).Run()
 		}
 		_ = exec.Command("systemctl", "--user", "daemon-reload").Run()
-		_ = exec.Command("systemctl", "--user", "enable", "--now", "tawl.service").Run()
+		_ = exec.Command("systemctl", "--user", "enable", "--now", "yoke.service").Run()
 	} else {
 		_ = exec.Command("systemctl", "daemon-reload").Run()
-		_ = exec.Command("systemctl", "enable", "--now", "tawl.service").Run()
+		_ = exec.Command("systemctl", "enable", "--now", "yoke.service").Run()
 	}
 	return unitPath, nil
 }
@@ -214,12 +214,12 @@ func Uninstall(purgeData bool) error {
 	cfg := config.Default()
 
 	if runtime.GOOS == "darwin" {
-		plist := filepath.Join(home, "Library", "LaunchAgents", "io.tawl.daemon.plist")
+		plist := filepath.Join(home, "Library", "LaunchAgents", "io.yoke.daemon.plist")
 		_ = exec.Command("launchctl", "unload", "-w", plist).Run()
 		_ = os.Remove(plist)
 	} else {
-		_ = exec.Command("systemctl", "--user", "disable", "--now", "tawl.service").Run()
-		_ = os.Remove(filepath.Join(home, ".config", "systemd", "user", "tawl.service"))
+		_ = exec.Command("systemctl", "--user", "disable", "--now", "yoke.service").Run()
+		_ = os.Remove(filepath.Join(home, ".config", "systemd", "user", "yoke.service"))
 		_ = exec.Command("systemctl", "--user", "daemon-reload").Run()
 	}
 	_ = os.Remove(cfg.SocketPath)
@@ -232,7 +232,7 @@ func Uninstall(purgeData bool) error {
 }
 
 func isCustomEnvOverride() bool {
-	return os.Getenv("TAWL_SOCKET") != "" || os.Getenv("TAWL_HOME") != "" || os.Getenv("TAWL_CONFIG") != ""
+	return os.Getenv("YOKE_SOCKET") != "" || os.Getenv("YOKE_HOME") != "" || os.Getenv("YOKE_CONFIG") != ""
 }
 
 func systemdUserAvailable() bool {
@@ -247,11 +247,11 @@ func systemdUnitActive() bool {
 	if isCustomEnvOverride() {
 		return false
 	}
-	out, err := exec.Command("systemctl", "--user", "is-active", "tawl.service").Output()
+	out, err := exec.Command("systemctl", "--user", "is-active", "yoke.service").Output()
 	return err == nil && strings.TrimSpace(string(out)) == "active"
 }
 
-// EnsureDaemonRunning ensures the TAWL control-plane daemon (systemd tawl.service + Web UI + schedules)
+// EnsureDaemonRunning ensures the YOKE control-plane daemon (systemd yoke.service + Web UI + schedules)
 // is installed, running, and answering on api.sock, and seeds the default Chief-of-Staff bot if empty.
 func EnsureDaemonRunning(ctx context.Context, cfg config.Config) (DaemonBootInfo, error) {
 	SyncEnvSecrets()
@@ -260,7 +260,7 @@ func EnsureDaemonRunning(ctx context.Context, cfg config.Config) (DaemonBootInfo
 	_ = templates.EnsureBuiltinTemplatesOnDisk()
 
 	home, _ := os.UserHomeDir()
-	userUnitPath := filepath.Join(home, ".config", "systemd", "user", "tawl.service")
+	userUnitPath := filepath.Join(home, ".config", "systemd", "user", "yoke.service")
 
 	cli := api.NewClient(cfg.SocketPath)
 	pingCtx, cancelPing := context.WithTimeout(ctx, 500*time.Millisecond)
@@ -281,11 +281,11 @@ func EnsureDaemonRunning(ctx context.Context, cfg config.Config) (DaemonBootInfo
 					_ = os.MkdirAll(filepath.Dir(userUnitPath), 0o755)
 					_ = os.WriteFile(userUnitPath, []byte(unitBody), 0o644)
 					_ = exec.Command("systemctl", "--user", "daemon-reload").Run()
-					_ = exec.Command("systemctl", "--user", "enable", "tawl.service").Run()
+					_ = exec.Command("systemctl", "--user", "enable", "yoke.service").Run()
 				}
 			}
 			if systemdUnitActive() {
-				info.Mode = "systemd: tawl.service"
+				info.Mode = "systemd: yoke.service"
 				info.UnitPath = userUnitPath
 			}
 		}
@@ -296,7 +296,7 @@ func EnsureDaemonRunning(ctx context.Context, cfg config.Config) (DaemonBootInfo
 		return info, nil
 	}
 
-	// Daemon is not running yet — start via systemd --user tawl.service first!
+	// Daemon is not running yet — start via systemd --user yoke.service first!
 	info.StartedNow = true
 	startedSystemd := false
 	if systemdUserAvailable() {
@@ -310,7 +310,7 @@ func EnsureDaemonRunning(ctx context.Context, cfg config.Config) (DaemonBootInfo
 				c()
 				if err == nil {
 					startedSystemd = true
-					info.Mode = "systemd: tawl.service"
+					info.Mode = "systemd: yoke.service"
 					if len(s.WebURLs) > 0 {
 						info.WebURLs = s.WebURLs
 					}
@@ -321,7 +321,7 @@ func EnsureDaemonRunning(ctx context.Context, cfg config.Config) (DaemonBootInfo
 		}
 	}
 
-	// Fallback for non-systemd environments / isolated test overrides: spawn detached `tawl serve`
+	// Fallback for non-systemd environments / isolated test overrides: spawn detached `yoke serve`
 	if !startedSystemd {
 		exe, err := os.Executable()
 		if err != nil {
@@ -338,7 +338,7 @@ func EnsureDaemonRunning(ctx context.Context, cfg config.Config) (DaemonBootInfo
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 		if err := cmd.Start(); err != nil {
 			_ = logFile.Close()
-			return info, fmt.Errorf("failed to start background tawl daemon: %w", err)
+			return info, fmt.Errorf("failed to start background yoke daemon: %w", err)
 		}
 		_ = cmd.Process.Release()
 		_ = logFile.Close()
@@ -359,7 +359,7 @@ func EnsureDaemonRunning(ctx context.Context, cfg config.Config) (DaemonBootInfo
 			time.Sleep(100 * time.Millisecond)
 		}
 		if !ready {
-			return info, fmt.Errorf("timed out waiting for TAWL daemon socket %s (see %s)", cfg.SocketPath, logPath)
+			return info, fmt.Errorf("timed out waiting for YOKE daemon socket %s (see %s)", cfg.SocketPath, logPath)
 		}
 	}
 

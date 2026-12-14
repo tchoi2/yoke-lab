@@ -12,12 +12,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/orchestrator"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/sessionmanager"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/orchestrator"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/sessionmanager"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 type apiRolloverProv struct {
@@ -45,7 +45,7 @@ func (p *apiRolloverProv) Calls() int {
 
 func TestRolloverAndSessionsHTTPEndpoints(t *testing.T) {
 	specsDir := t.TempDir()
-	ccOnlySpec := `api_version = "fabric.tawl/v1"
+	ccOnlySpec := `api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 [metadata]
 name = "cc-locked"

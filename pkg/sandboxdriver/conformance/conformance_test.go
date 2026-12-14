@@ -7,12 +7,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/pkg/sandboxdriver/conformance"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver/conformance"
 )
 
 func TestConformanceSuiteAgainstCompiledFakeDriver(t *testing.T) {
-	bin := filepath.Join(t.TempDir(), "tawl-fake-sandbox-driver")
-	cmd := exec.Command("go", "build", "-o", bin, "../../../cmd/tawl-fake-sandbox-driver")
+	bin := filepath.Join(t.TempDir(), "yoke-fake-sandbox-driver")
+	cmd := exec.Command("go", "build", "-o", bin, "../../../cmd/yoke-fake-sandbox-driver")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build fake driver binary: %v\n%s", err, string(out))
 	}
@@ -49,8 +49,8 @@ func TestConformanceSuiteAgainstCompiledFakeDriver(t *testing.T) {
 }
 
 func TestConformanceSuiteWithAllOptionalCapabilitiesEnabled(t *testing.T) {
-	bin := filepath.Join(t.TempDir(), "tawl-fake-sandbox-driver")
-	cmd := exec.Command("go", "build", "-o", bin, "../../../cmd/tawl-fake-sandbox-driver")
+	bin := filepath.Join(t.TempDir(), "yoke-fake-sandbox-driver")
+	cmd := exec.Command("go", "build", "-o", bin, "../../../cmd/yoke-fake-sandbox-driver")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build fake driver binary: %v\n%s", err, string(out))
 	}
@@ -78,8 +78,8 @@ func TestConformanceSuiteWithAllOptionalCapabilitiesEnabled(t *testing.T) {
 }
 
 func TestConformanceSuiteWithGitWorkspaceExplicitlyDisabled(t *testing.T) {
-	bin := filepath.Join(t.TempDir(), "tawl-fake-sandbox-driver")
-	cmd := exec.Command("go", "build", "-o", bin, "../../../cmd/tawl-fake-sandbox-driver")
+	bin := filepath.Join(t.TempDir(), "yoke-fake-sandbox-driver")
+	cmd := exec.Command("go", "build", "-o", bin, "../../../cmd/yoke-fake-sandbox-driver")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build fake driver binary: %v\n%s", err, string(out))
 	}
@@ -117,8 +117,8 @@ import (
 	"os"
 	"strings"
 
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver/fakedriver"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver/fakedriver"
 )
 
 type legacyDriver struct {
@@ -253,8 +253,8 @@ func main() {
 }
 
 func TestConformanceSuiteFailsOnInvalidPathPolicyAndAttestation(t *testing.T) {
-	bin := filepath.Join(t.TempDir(), "tawl-fake-sandbox-driver")
-	cmd := exec.Command("go", "build", "-o", bin, "../../../cmd/tawl-fake-sandbox-driver")
+	bin := filepath.Join(t.TempDir(), "yoke-fake-sandbox-driver")
+	cmd := exec.Command("go", "build", "-o", bin, "../../../cmd/yoke-fake-sandbox-driver")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build fake driver binary: %v\n%s", err, string(out))
 	}
@@ -287,8 +287,8 @@ func TestConformanceSuiteFailsOnInvalidPathPolicyAndAttestation(t *testing.T) {
 }
 
 func TestConformanceSuiteWithCustomEgressProfiles(t *testing.T) {
-	bin := filepath.Join(t.TempDir(), "tawl-fake-sandbox-driver")
-	cmd := exec.Command("go", "build", "-o", bin, "../../../cmd/tawl-fake-sandbox-driver")
+	bin := filepath.Join(t.TempDir(), "yoke-fake-sandbox-driver")
+	cmd := exec.Command("go", "build", "-o", bin, "../../../cmd/yoke-fake-sandbox-driver")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build fake driver binary: %v\n%s", err, string(out))
 	}

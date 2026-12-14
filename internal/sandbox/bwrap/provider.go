@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/tchoi2/tawl/internal/sandbox"
+	"github.com/tchoi2/yoke/internal/sandbox"
 )
 
 var _ sandbox.Provider = (*Provider)(nil)
@@ -23,7 +23,7 @@ func WithBwrapPath(path string) ProviderOption {
 }
 
 // WithExecPath overrides the host binary path mounted read-only inside the jail
-// at InJailExecPath to execute `tawl __jail-exec` (default: os.Executable()).
+// at InJailExecPath to execute `yoke __jail-exec` (default: os.Executable()).
 func WithExecPath(path string) ProviderOption {
 	return func(p *Provider) {
 		p.execPath = strings.TrimSpace(path)

@@ -132,7 +132,7 @@ func TestImportHistoryRemapsIDsAndPreservesAppendOnlyTriggers(t *testing.T) {
 			AgentID:     "root",
 			SessionID:   "exported",
 			TurnSeq:     1,
-			Harness:     "tawl",
+			Harness:     "yoke",
 			PayloadJSON: `{"ok":true}`,
 		}},
 	})
@@ -180,7 +180,7 @@ func TestImportHistoryRemapsIDsAndPreservesAppendOnlyTriggers(t *testing.T) {
 		CutTurnSeq:        2,
 		CutRunID:          "run_1",
 		SpecPin:           "spec:worker@" + sysHash,
-		WorkspaceRef:      "refs/tawl/imports/imp_1234",
+		WorkspaceRef:      "refs/yoke/imports/imp_1234",
 		ImporterPrincipal: "local:uid=2002",
 		ImportedAt:        time.Now().UTC().Format(time.RFC3339Nano),
 	}

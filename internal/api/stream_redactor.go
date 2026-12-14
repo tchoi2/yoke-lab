@@ -5,7 +5,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/tchoi2/tawl/internal/orchestrator"
+	"github.com/tchoi2/yoke/internal/orchestrator"
 )
 
 const (

@@ -14,17 +14,17 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/tchoi2/tawl/internal/sandbox"
-	"github.com/tchoi2/tawl/internal/sandbox/broker"
+	"github.com/tchoi2/yoke/internal/sandbox"
+	"github.com/tchoi2/yoke/internal/sandbox/broker"
 )
 
 const (
 	// InJailRunDir is the internal runtime directory inside the jail mount view.
-	InJailRunDir = "/run/tawl"
+	InJailRunDir = "/run/yoke"
 
-	// InJailExecPath is the read-only mount target for the tawl binary inside
-	// the jail mount view when executing `tawl __jail-exec`.
-	InJailExecPath = "/run/tawl/jail-exec"
+	// InJailExecPath is the read-only mount target for the yoke binary inside
+	// the jail mount view when executing `yoke __jail-exec`.
+	InJailExecPath = "/run/yoke/jail-exec"
 
 	// InJailIngestSocket is the bind-mount target for the dedicated Zone 1 C9
 	// ingest-only Unix domain socket inside the jail mount view.
@@ -72,7 +72,7 @@ var minimalEtcPaths = []string{
 
 // BuildOptions configures BuildPlan's bubblewrap argument and ExecConfig generation.
 type BuildOptions struct {
-	// ExecPath is the host path to the tawl binary (or test binary) mounted
+	// ExecPath is the host path to the yoke binary (or test binary) mounted
 	// read-only inside the jail at InJailExecPath to execute `__jail-exec`.
 	ExecPath string
 
@@ -479,7 +479,7 @@ func buildPlan(spec sandbox.LaunchSpec, argv []string, opts BuildOptions, mut pl
 			inJailExec = execPath
 		} else {
 			// Host /run is read-only under `--ro-bind / /`; stage wrapper on private /tmp.
-			inJailExec = "/tmp/.tawl-jail-exec"
+			inJailExec = "/tmp/.yoke-jail-exec"
 			bargs = append(bargs, "--ro-bind", execPath, inJailExec)
 		}
 		for _, extraRW := range mut.Mount.ExtraBindRW {
@@ -700,14 +700,14 @@ func buildPlan(spec sandbox.LaunchSpec, argv []string, opts BuildOptions, mut pl
 }
 
 var forbiddenControlPlaneEnvKeys = []string{
-	"TAWL_SOCKET",
-	"TAWL_INGEST_SOCKET",
-	"TAWL_AUTH_TOKEN",
-	"TAWL_TOKEN",
-	"TAWL_CONFIG",
-	"TAWL_HOME",
-	"TAWL_DATA_DIR",
-	"TAWL_SERVER",
+	"YOKE_SOCKET",
+	"YOKE_INGEST_SOCKET",
+	"YOKE_AUTH_TOKEN",
+	"YOKE_TOKEN",
+	"YOKE_CONFIG",
+	"YOKE_HOME",
+	"YOKE_DATA_DIR",
+	"YOKE_SERVER",
 }
 
 func validateIngestSocketPath(raw, brokerSock string) (string, error) {
@@ -765,16 +765,16 @@ func validateIngestSocketPath(raw, brokerSock string) (string, error) {
 		}
 	}
 	addForbidden("broker_socket", brokerSock)
-	addForbidden("TAWL_SOCKET", os.Getenv("TAWL_SOCKET"))
+	addForbidden("YOKE_SOCKET", os.Getenv("YOKE_SOCKET"))
 	if xdgRun := strings.TrimSpace(os.Getenv("XDG_RUNTIME_DIR")); xdgRun != "" {
-		addForbidden("default_api_sock", filepath.Join(xdgRun, "tawl", "api.sock"))
+		addForbidden("default_api_sock", filepath.Join(xdgRun, "yoke", "api.sock"))
 	}
-	addForbidden("default_tmp_api_sock", filepath.Join(os.TempDir(), fmt.Sprintf("tawl-%d", os.Getuid()), "api.sock"))
-	if tawlHome := strings.TrimSpace(os.Getenv("TAWL_HOME")); tawlHome != "" {
-		addForbidden("tawl_home_api_sock", filepath.Join(tawlHome, "api.sock"))
+	addForbidden("default_tmp_api_sock", filepath.Join(os.TempDir(), fmt.Sprintf("yoke-%d", os.Getuid()), "api.sock"))
+	if yokeHome := strings.TrimSpace(os.Getenv("YOKE_HOME")); yokeHome != "" {
+		addForbidden("yoke_home_api_sock", filepath.Join(yokeHome, "api.sock"))
 	}
-	if tawlData := strings.TrimSpace(os.Getenv("TAWL_DATA_DIR")); tawlData != "" {
-		addForbidden("tawl_data_api_sock", filepath.Join(tawlData, "api.sock"))
+	if yokeData := strings.TrimSpace(os.Getenv("YOKE_DATA_DIR")); yokeData != "" {
+		addForbidden("yoke_data_api_sock", filepath.Join(yokeData, "api.sock"))
 	}
 
 	for _, entry := range forbiddenPaths {

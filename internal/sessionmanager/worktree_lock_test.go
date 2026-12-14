@@ -9,9 +9,9 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/workspace"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/workspace"
 )
 
 // TestConcurrentSessionAndWorkspaceWorktreeLock verifies that chat-session git worktree

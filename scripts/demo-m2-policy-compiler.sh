@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # M2 Phase 1 Slice 1b end-to-end demo: Zone 1 Policy Compiler & git-backed AgentSpec@<hash> index.
-# Fully isolated (temp HOME/TAWL_HOME/socket/config, loopback random port, temp git specs repo).
-# Never touches ~/.config/tawl, ~/.claude/sessions, or any running daemon.
+# Fully isolated (temp HOME/YOKE_HOME/socket/config, loopback random port, temp git specs repo).
+# Never touches ~/.config/yoke, ~/.claude/sessions, or any running daemon.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -24,14 +24,14 @@ trap cleanup EXIT
 
 (
   cd "$REPO"
-  go build -o "$W/tawl" ./cmd/tawl
+  go build -o "$W/yoke" ./cmd/yoke
 )
 
 # 1. Initialize a temporary git-backed specs repository and commit a flat custom .toml AgentSpec.
 SPECS_REPO="$W/specs-repo"
-mkdir -p "$SPECS_REPO" "$W/home/.config/tawl"
+mkdir -p "$SPECS_REPO" "$W/home/.config/yoke"
 cat >"$SPECS_REPO/auditor.toml" <<'EOF'
-api_version = "fabric.tawl/v1"
+api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 
 [metadata]
@@ -39,7 +39,7 @@ name = "auditor"
 description = "Git-backed custom read-only security auditor"
 
 [execution]
-harnesses = ["claude-code", "opencode", "tawl-native"]
+harnesses = ["claude-code", "opencode", "yoke-native"]
 default_model = "sonnet"
 min_isolation = "I0"
 may_spawn = false
@@ -92,31 +92,31 @@ EOF
 (
   cd "$SPECS_REPO"
   git init -q
-  git config user.email "demo@tawl.local"
-  git config user.name "TAWL Demo"
+  git config user.email "demo@yoke.local"
+  git config user.name "YOKE Demo"
   git add auditor.toml
   git commit -q -m "feat: add auditor AgentSpec"
 )
 
-cat >"$W/home/.config/tawl/config.toml" <<EOF
+cat >"$W/home/.config/yoke/config.toml" <<EOF
 specs_dir = "$SPECS_REPO"
 idle_close_after = "5s"
 EOF
 
 export HOME="$W/home"
-export TAWL_HOME="$W/data"
-export TAWL_SOCKET="$W/api.sock"
-export TAWL_CONFIG="$W/home/.config/tawl/config.toml"
-unset TAWL_SERVER CLAUDECODE || true
+export YOKE_HOME="$W/data"
+export YOKE_SOCKET="$W/api.sock"
+export YOKE_CONFIG="$W/home/.config/yoke/config.toml"
+unset YOKE_SERVER CLAUDECODE || true
 
-T="$W/tawl"
-api() { curl -s --unix-socket "$TAWL_SOCKET" "http://localhost$1" "${@:2}"; }
-api_code() { curl -s -o "$W/resp.json" -w "%{http_code}" --unix-socket "$TAWL_SOCKET" "http://localhost$1" "${@:2}"; }
+T="$W/yoke"
+api() { curl -s --unix-socket "$YOKE_SOCKET" "http://localhost$1" "${@:2}"; }
+api_code() { curl -s -o "$W/resp.json" -w "%{http_code}" --unix-socket "$YOKE_SOCKET" "http://localhost$1" "${@:2}"; }
 
 "$T" serve --listen 127.0.0.1:0 >"$W/log" 2>&1 &
 echo $! >"$W/pid"
 for _ in $(seq 1 50); do
-  [ -S "$TAWL_SOCKET" ] && break
+  [ -S "$YOKE_SOCKET" ] && break
   sleep 0.1
 done
 
@@ -150,11 +150,11 @@ echo "GET /v1/resolve/spec:auditor@000000000000 -> HTTP $CODE_UNKNOWN ($(cat "$W
 [ "$CODE_UNKNOWN" = "404" ]
 
 echo ""
-echo "=== 3. Compile worker across claude-code, opencode, and tawl-native (C7 profile + C6 policy.gap) ==="
+echo "=== 3. Compile worker across claude-code, opencode, and yoke-native (C7 profile + C6 policy.gap) ==="
 set -x
 "$T" specs compile spec:worker --harness claude-code --json
 "$T" specs compile spec:worker --harness opencode
-"$T" specs compile spec:worker --harness tawl-native
+"$T" specs compile spec:worker --harness yoke-native
 set +x
 CC_WORKER="$("$T" specs compile spec:worker --harness claude-code --json)"
 grep -q '"type": "policy.gap"' <<<"$CC_WORKER"
@@ -162,9 +162,9 @@ grep -q '"knob": "compact_at"' <<<"$CC_WORKER"
 grep -q '"level": "measured"' <<<"$CC_WORKER"
 OC_WORKER="$("$T" specs compile spec:worker --harness opencode --json)"
 grep -q '"gaps": \[\]' <<<"$OC_WORKER"
-NATIVE_WORKER="$("$T" specs compile spec:worker --harness tawl-native --json)"
+NATIVE_WORKER="$("$T" specs compile spec:worker --harness yoke-native --json)"
 grep -q '"gaps": \[\]' <<<"$NATIVE_WORKER"
-echo "Verified: claude-code reports compact_at measured policy.gap C6 event; opencode and tawl-native enforce compact_at natively (0 gaps)."
+echo "Verified: claude-code reports compact_at measured policy.gap C6 event; opencode and yoke-native enforce compact_at natively (0 gaps)."
 
 echo ""
 echo "=== 4. Security-relevant I0 gap fails closed under --strict-security unless --allow-advisory ==="
@@ -205,22 +205,22 @@ echo "=== 6. Dirty working tree detection: uncommitted edit warns locally, fails
 printf '\n# uncommitted local tweak\n' >>"$SPECS_REPO/auditor.toml"
 set -x
 "$T" specs inspect spec:auditor
-"$T" specs compile spec:auditor --harness tawl-native
+"$T" specs compile spec:auditor --harness yoke-native
 set +x
-DIRTY_LOCAL="$("$T" specs compile spec:auditor --harness tawl-native --json)"
+DIRTY_LOCAL="$("$T" specs compile spec:auditor --harness yoke-native --json)"
 grep -q '"dirty": true' <<<"$DIRTY_LOCAL"
 
 CODE_DIRTY_REMOTE="$(api_code /v1/specs/compile -X POST -H 'Content-Type: application/json' \
-  -d '{"spec_ref":"spec:auditor","harness":"tawl-native","remote":true}')"
+  -d '{"spec_ref":"spec:auditor","harness":"yoke-native","remote":true}')"
 echo "POST /v1/specs/compile (dirty spec + remote=true) -> HTTP $CODE_DIRTY_REMOTE ($(cat "$W/resp.json"))"
 [ "$CODE_DIRTY_REMOTE" = "400" ]
 
-if "$T" specs compile spec:auditor --harness tawl-native --remote >/dev/null 2>&1; then
+if "$T" specs compile spec:auditor --harness yoke-native --remote >/dev/null 2>&1; then
   echo "ERROR: expected CLI compile of dirty spec with --remote to fail!" >&2
   exit 1
 fi
 echo "Verified: dirty spec warns locally and fails closed (HTTP 400) for --remote placement; committed pin spec:auditor@${AUDITOR_HASH} stays clean."
-"$T" specs compile "spec:auditor@${AUDITOR_HASH}" --harness tawl-native --remote >/dev/null
+"$T" specs compile "spec:auditor@${AUDITOR_HASH}" --harness yoke-native --remote >/dev/null
 
 echo ""
 echo "=== DEMO COMPLETE: ALL CHECKS PASSED ==="

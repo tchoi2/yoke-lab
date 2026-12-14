@@ -10,7 +10,7 @@ import (
 
 // RenderOptions configures concrete RenderPlan construction.
 type RenderOptions struct {
-	TawlBin     string // default "tawl"
+	YokeBin     string // default "yoke"
 	SessionName string // optional tmux session name override
 	ServerURL   string // optional --server URL override (overrides target.ServerURL)
 	SocketPath  string // optional --socket path override (overrides target.SocketPath)
@@ -78,11 +78,11 @@ func Render(entry IndexedProfile, target ResolvedTarget, opts RenderOptions) (Re
 		return RenderPlan{}, err
 	}
 
-	tawlBin := strings.TrimSpace(opts.TawlBin)
-	if tawlBin == "" {
-		tawlBin = "tawl"
+	yokeBin := strings.TrimSpace(opts.YokeBin)
+	if yokeBin == "" {
+		yokeBin = "yoke"
 	}
-	if err := ValidateInterpPath("tawl_bin", tawlBin); err != nil {
+	if err := ValidateInterpPath("yoke_bin", yokeBin); err != nil {
 		return RenderPlan{}, err
 	}
 
@@ -99,11 +99,11 @@ func Render(entry IndexedProfile, target ResolvedTarget, opts RenderOptions) (Re
 
 	sessionName := strings.TrimSpace(opts.SessionName)
 	if sessionName == "" {
-		sessionName = fmt.Sprintf("tawl-%s-%s", vp.Metadata.Name, target.TargetLabel)
+		sessionName = fmt.Sprintf("yoke-%s-%s", vp.Metadata.Name, target.TargetLabel)
 	}
 	sessionName = sanitizeTmuxName(sessionName)
 	if sessionName == "" {
-		sessionName = "tawl-view"
+		sessionName = "yoke-view"
 	}
 
 	windowName := vp.Metadata.Name
@@ -154,7 +154,7 @@ func Render(entry IndexedProfile, target ResolvedTarget, opts RenderOptions) (Re
 
 		switch pane.Kind {
 		case PaneKindC5Read:
-			argv, degraded, reason, err := buildC5ReadArgv(tawlBin, pane.C5Read, target, vars, connFlags)
+			argv, degraded, reason, err := buildC5ReadArgv(yokeBin, pane.C5Read, target, vars, connFlags)
 			if err != nil {
 				return RenderPlan{}, fmt.Errorf("pane %q: %w", pane.ID, err)
 			}
@@ -185,24 +185,24 @@ func Render(entry IndexedProfile, target ResolvedTarget, opts RenderOptions) (Re
 					planned.Degraded = true
 					planned.DegradedReason = "no target agent/session; opened workspace shell"
 				case "placeholder":
-					argv := append([]string{tawlBin, "view", "read", ViewStatus, "--interval", "5s"}, connFlags...)
+					argv := append([]string{yokeBin, "view", "read", ViewStatus, "--interval", "5s"}, connFlags...)
 					planned.Argv = argv
 					planned.Degraded = true
 					planned.DegradedReason = "no target agent/session; showing C5 status"
 				}
 			case target.SessionID != "":
-				argv := []string{tawlBin, "sessions", "attach", target.SessionID}
+				argv := []string{yokeBin, "sessions", "attach", target.SessionID}
 				if mode != "split" {
 					argv = append(argv, "--inline")
 				}
 				argv = append(argv, connFlags...)
 				planned.Argv = argv
 			default:
-				// Agent exists in C5 registry without an attachable tawl sessions_index row.
-				argv := append([]string{tawlBin, "view", "read", ViewAgentsInspect, "--agent", target.AgentID, "--interval", "2s"}, connFlags...)
+				// Agent exists in C5 registry without an attachable yoke sessions_index row.
+				argv := append([]string{yokeBin, "view", "read", ViewAgentsInspect, "--agent", target.AgentID, "--interval", "2s"}, connFlags...)
 				planned.Argv = argv
 				planned.Degraded = true
-				planned.DegradedReason = "agent has no attachable tawl session; showing live C5 inspect"
+				planned.DegradedReason = "agent has no attachable yoke session; showing live C5 inspect"
 			}
 
 		case PaneKindShell:
@@ -224,7 +224,7 @@ func Render(entry IndexedProfile, target ResolvedTarget, opts RenderOptions) (Re
 				if err := ValidateStartupCommand(interpCmd); err != nil {
 					return RenderPlan{}, fmt.Errorf("pane %q: %w", pane.ID, err)
 				}
-				argv := append([]string{tawlBin, "view", "shell-exec", "--"}, interpCmd...)
+				argv := append([]string{yokeBin, "view", "shell-exec", "--"}, interpCmd...)
 				planned.Argv = argv
 			} else {
 				planned.Argv = []string{shellBin}
@@ -260,7 +260,7 @@ func Render(entry IndexedProfile, target ResolvedTarget, opts RenderOptions) (Re
 	return plan, nil
 }
 
-func buildC5ReadArgv(tawlBin string, spec *C5ReadSpec, target ResolvedTarget, vars map[string]string, connFlags []string) ([]string, bool, string, error) {
+func buildC5ReadArgv(yokeBin string, spec *C5ReadSpec, target ResolvedTarget, vars map[string]string, connFlags []string) ([]string, bool, string, error) {
 	view := spec.View
 	degraded := false
 	reason := ""
@@ -314,7 +314,7 @@ func buildC5ReadArgv(tawlBin string, spec *C5ReadSpec, target ResolvedTarget, va
 		}
 	}
 
-	argv := []string{tawlBin, "view", "read", view}
+	argv := []string{yokeBin, "view", "read", view}
 	switch view {
 	case ViewAgentsInspect:
 		argv = append(argv, "--agent", target.AgentID)

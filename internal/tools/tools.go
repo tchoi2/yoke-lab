@@ -16,12 +16,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/agentproc"
-	"github.com/tchoi2/tawl/internal/executor"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/sandbox"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/internal/agentproc"
+	"github.com/tchoi2/yoke/internal/executor"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/sandbox"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
 )
 
 // SubagentRunner executes an isolated child subagent loop inside the same session.db.
@@ -105,7 +105,7 @@ type Registry struct {
 	cachedModelHint string
 }
 
-// CanonicalToolName normalizes tool names case-insensitively to canonical tawl tool identifiers.
+// CanonicalToolName normalizes tool names case-insensitively to canonical yoke tool identifiers.
 func CanonicalToolName(name string) string {
 	norm := strings.ToLower(strings.TrimSpace(name))
 	switch norm {
@@ -586,7 +586,7 @@ func (r *Registry) Specs() []provider.ToolSpec {
 			specs = append(specs,
 				provider.ToolSpec{
 					Name:        "session_list",
-					Description: "List active (and optionally archived) sessions managed by TAWL.",
+					Description: "List active (and optionally archived) sessions managed by YOKE.",
 					Parameters:  json.RawMessage(`{"type":"object","properties":{"include_archived":{"type":"boolean"}}}`),
 				},
 				provider.ToolSpec{
@@ -613,7 +613,7 @@ func (r *Registry) Specs() []provider.ToolSpec {
 					"template":   map[string]any{"type": "string"},
 					"model":      map[string]any{"type": "string", "description": modelHint},
 					"effort":     map[string]any{"type": "string", "description": "Optional reasoning effort (minimal|low|medium|high|xhigh); omit to inherit parent"},
-					"harness":    map[string]any{"type": "string", "enum": []string{"tawl-native", "claude-code", "opencode"}, "description": "Optional target harness for cross-harness managed worker delegation"},
+					"harness":    map[string]any{"type": "string", "enum": []string{"yoke-native", "claude-code", "opencode"}, "description": "Optional target harness for cross-harness managed worker delegation"},
 					"spec_ref":   map[string]any{"type": "string", "description": "Optional AgentSpec ref (e.g. 'worker', 'scout', 'reviewer') for managed worker delegation"},
 					"budget_usd": map[string]any{"type": "number", "description": "Optional USD budget carved from parent for managed worker delegation"},
 				},
@@ -1142,7 +1142,7 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 			return ExecOutput{}, errors.New("session_create is disabled in read-only mode")
 		}
 		if r.Sessions == nil {
-			return ExecOutput{}, errors.New("session_create requires an active TAWL server")
+			return ExecOutput{}, errors.New("session_create requires an active YOKE server")
 		}
 		var args struct {
 			Title     string  `json:"title"`
@@ -1201,7 +1201,7 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 			return ExecOutput{}, errors.New("session_send is disabled in read-only mode")
 		}
 		if r.Sessions == nil {
-			return ExecOutput{}, errors.New("session_send requires an active TAWL server")
+			return ExecOutput{}, errors.New("session_send requires an active YOKE server")
 		}
 		var args struct {
 			SessionID string `json:"session_id"`
@@ -1227,7 +1227,7 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 			return ExecOutput{}, errors.New("session_message is disabled in read-only mode")
 		}
 		if r.Sessions == nil {
-			return ExecOutput{}, errors.New("session_message requires an active TAWL server")
+			return ExecOutput{}, errors.New("session_message requires an active YOKE server")
 		}
 		var args struct {
 			SessionID string `json:"session_id"`
@@ -1251,7 +1251,7 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 			return ExecOutput{}, errors.New("session_followup is disabled in read-only mode")
 		}
 		if r.Sessions == nil {
-			return ExecOutput{}, errors.New("session_followup requires an active TAWL server")
+			return ExecOutput{}, errors.New("session_followup requires an active YOKE server")
 		}
 		var args struct {
 			SessionID string `json:"session_id"`
@@ -1267,7 +1267,7 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 
 	case "session_list":
 		if r.Sessions == nil {
-			return ExecOutput{}, errors.New("session_list requires an active TAWL server")
+			return ExecOutput{}, errors.New("session_list requires an active YOKE server")
 		}
 		var args struct {
 			IncludeArchived bool `json:"include_archived"`
@@ -1281,7 +1281,7 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 
 	case "session_inspect", "session_read":
 		if r.Sessions == nil {
-			return ExecOutput{}, fmt.Errorf("%s requires an active TAWL server", name)
+			return ExecOutput{}, fmt.Errorf("%s requires an active YOKE server", name)
 		}
 		var args struct {
 			SessionID    string `json:"session_id"`
@@ -1310,7 +1310,7 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 			return ExecOutput{}, fmt.Errorf("%s is disabled in read-only mode", name)
 		}
 		if r.Sessions == nil {
-			return ExecOutput{}, fmt.Errorf("%s requires an active TAWL server", name)
+			return ExecOutput{}, fmt.Errorf("%s requires an active YOKE server", name)
 		}
 		var args struct {
 			SessionID string `json:"session_id"`
@@ -1328,7 +1328,7 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 			return ExecOutput{}, errors.New("session_archive is disabled in read-only mode")
 		}
 		if r.Sessions == nil {
-			return ExecOutput{}, errors.New("session_archive requires an active TAWL server")
+			return ExecOutput{}, errors.New("session_archive requires an active YOKE server")
 		}
 		var args struct {
 			SessionID string `json:"session_id"`
@@ -1358,7 +1358,7 @@ func (r *Registry) runBashRemote(ctx context.Context, callID, command, relCwd st
 		agentproc.EnvAgentProcess: "1",
 	}
 	if r.SessionID != "" {
-		rawEnv["TAWL_SESSION_ID"] = r.SessionID
+		rawEnv["YOKE_SESSION_ID"] = r.SessionID
 		rawEnv["AWL_SESSION_ID"] = r.SessionID
 		rawEnv[agentproc.EnvAgentID] = r.SessionID
 	}
@@ -1465,7 +1465,7 @@ func (r *Registry) runBashBounded(ctx context.Context, callID, command, cwd stri
 	var extraEnv map[string]string
 	if r.SessionID != "" {
 		extraEnv = map[string]string{
-			"TAWL_SESSION_ID": r.SessionID,
+			"YOKE_SESSION_ID": r.SessionID,
 			"AWL_SESSION_ID":  r.SessionID,
 		}
 	}
@@ -1624,7 +1624,7 @@ func (r *Registry) runBashJailed(ctx context.Context, callID, command, cwd strin
 	tctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	isoHome, err := os.MkdirTemp("", "tawl-bash-home-*")
+	isoHome, err := os.MkdirTemp("", "yoke-bash-home-*")
 	if err != nil {
 		return "", -1, false, fmt.Errorf("create isolated bash home: %w", err)
 	}
@@ -1638,7 +1638,7 @@ func (r *Registry) runBashJailed(ctx context.Context, callID, command, cwd strin
 	var extraEnv map[string]string
 	if r.SessionID != "" {
 		extraEnv = map[string]string{
-			"TAWL_SESSION_ID": r.SessionID,
+			"YOKE_SESSION_ID": r.SessionID,
 			"AWL_SESSION_ID":  r.SessionID,
 		}
 	}
@@ -1757,7 +1757,7 @@ func (r *Registry) runBashJailed(ctx context.Context, callID, command, cwd strin
 
 func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".tawl-write-*")
+	tmp, err := os.CreateTemp(dir, ".yoke-write-*")
 	if err != nil {
 		return err
 	}

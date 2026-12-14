@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/conformance"
-	"github.com/tchoi2/tawl/internal/sandbox"
+	"github.com/tchoi2/yoke/internal/conformance"
+	"github.com/tchoi2/yoke/internal/sandbox"
 )
 
 // readBuildInfo is overridden in unit tests to verify VCS build-info parsing.
@@ -46,7 +46,7 @@ func Run(ctx context.Context, cfg RunConfig) (Report, error) {
 	workRoot := strings.TrimSpace(cfg.WorkRoot)
 	ownWorkRoot := false
 	if workRoot == "" {
-		tmp, err := os.MkdirTemp("", "tawl-conformance-jail-*")
+		tmp, err := os.MkdirTemp("", "yoke-conformance-jail-*")
 		if err != nil {
 			return Report{}, fmt.Errorf("create jail conformance work root: %w", err)
 		}

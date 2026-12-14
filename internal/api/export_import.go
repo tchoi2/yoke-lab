@@ -16,13 +16,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/agentproc"
-	"github.com/tchoi2/tawl/internal/authz"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/sessionbundle"
-	"github.com/tchoi2/tawl/internal/spec"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/workspace"
+	"github.com/tchoi2/yoke/internal/agentproc"
+	"github.com/tchoi2/yoke/internal/authz"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/sessionbundle"
+	"github.com/tchoi2/yoke/internal/spec"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/workspace"
 )
 
 // SetIngestTokenLister registers an in-process callback returning active C9 ingest token
@@ -40,8 +40,8 @@ func (s *Server) SetExportEnvFilePath(path string) {
 	s.exportMu.Unlock()
 }
 
-// SetTawlVersion configures the version string embedded in exported bundle manifests.
-func (s *Server) SetTawlVersion(ver string) {
+// SetYokeVersion configures the version string embedded in exported bundle manifests.
+func (s *Server) SetYokeVersion(ver string) {
 	s.exportMu.Lock()
 	s.exportVersion = strings.TrimSpace(ver)
 	s.exportMu.Unlock()
@@ -129,7 +129,7 @@ func (s *Server) resolveExportEnvFilePath() string {
 	if p != "" {
 		return p
 	}
-	if cfgEnv := strings.TrimSpace(os.Getenv("TAWL_CONFIG")); cfgEnv != "" {
+	if cfgEnv := strings.TrimSpace(os.Getenv("YOKE_CONFIG")); cfgEnv != "" {
 		return filepath.Join(filepath.Dir(cfgEnv), "env")
 	}
 	if s.mgr != nil {
@@ -229,13 +229,13 @@ func (s *Server) handleExportSession(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Verify harness is tawl-native (refuse claude-code, opencode, etc. with clear error).
+	// Verify harness is yoke-native (refuse claude-code, opencode, etc. with clear error).
 	harness := ""
 	if agtErr == nil {
 		harness = strings.TrimSpace(agt.Harness)
 	}
 	if !sessionbundle.IsSupportedExportHarness(harness) {
-		writeErr(w, http.StatusUnprocessableEntity, fmt.Errorf("%w: session %q uses harness %q (only tawl-native sessions are supported in v1; claude-code and opencode store transcripts outside session.db)",
+		writeErr(w, http.StatusUnprocessableEntity, fmt.Errorf("%w: session %q uses harness %q (only yoke-native sessions are supported in v1; claude-code and opencode store transcripts outside session.db)",
 			sessionbundle.ErrUnsupportedHarness, id, harness))
 		return
 	}
@@ -295,7 +295,7 @@ func (s *Server) handleExportSession(w http.ResponseWriter, r *http.Request) {
 	// Collect in-process known secrets (never persisted or logged).
 	s.exportMu.RLock()
 	tokenLister := s.ingestTokenLister
-	tawlVer := s.exportVersion
+	yokeVer := s.exportVersion
 	s.exportMu.RUnlock()
 	var activeIngest []string
 	if tokenLister != nil {
@@ -341,7 +341,7 @@ func (s *Server) handleExportSession(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = os.Chmod(stageTmpDir, 0o700)
 	defer func() { _ = os.RemoveAll(stageTmpDir) }()
-	tmpBundlePath := filepath.Join(stageTmpDir, "bundle.tawlsession")
+	tmpBundlePath := filepath.Join(stageTmpDir, "bundle.yokesession")
 
 	// Resolve verified workspace checkpoint for --at-turn N exports.
 	activeSessionID := ""
@@ -361,7 +361,7 @@ func (s *Server) handleExportSession(w http.ResponseWriter, r *http.Request) {
 		SpecPin:         specPin,
 		SpecPolicy:      specPolicy,
 		RolloverSummary: rolloverSummary,
-		TawlVersion:     tawlVer,
+		YokeVersion:     yokeVer,
 		Caps:            s.effectiveBundleCaps(),
 		HostIdentity: sessionbundle.HostIdentity{
 			HomeDir:  homeDir,
@@ -418,10 +418,10 @@ func (s *Server) handleConfirmExportSession(w http.ResponseWriter, r *http.Reque
 	}
 	defer cleanup()
 
-	safeName := sanitizeDownloadFilename(meta.SessionID) + ".tawlsession"
+	safeName := sanitizeDownloadFilename(meta.SessionID) + ".yokesession"
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, safeName))
-	w.Header().Set("X-Tawl-Bundle-SHA256", meta.BundleSHA256)
+	w.Header().Set("X-Yoke-Bundle-SHA256", meta.BundleSHA256)
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.Copy(w, f)
@@ -448,7 +448,7 @@ func (s *Server) handleImportSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = os.Chmod(importTmpBase, 0o700)
-	tmpUpload, err := os.CreateTemp(importTmpBase, "upload-*.tawlsession")
+	tmpUpload, err := os.CreateTemp(importTmpBase, "upload-*.yokesession")
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
@@ -726,7 +726,7 @@ func (c *Client) ExportSession(ctx context.Context, id string, req sessionbundle
 	return out, err
 }
 
-// ConfirmExportSession confirms a staged export and streams the `.tawlsession` bytes into dst.
+// ConfirmExportSession confirms a staged export and streams the `.yokesession` bytes into dst.
 func (c *Client) ConfirmExportSession(ctx context.Context, stagingID string, dst io.Writer) (bundleSHA string, written int64, err error) {
 	req, err := c.newRequest(ctx, http.MethodPost, fmt.Sprintf("/v1/sessions/exports/%s/confirm", url.PathEscape(stagingID)), nil)
 	if err != nil {
@@ -734,7 +734,7 @@ func (c *Client) ConfirmExportSession(ctx context.Context, stagingID string, dst
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return "", 0, fmt.Errorf("connect to %s: %w (is `tawl serve` running?)", c.Target(), err)
+		return "", 0, fmt.Errorf("connect to %s: %w (is `yoke serve` running?)", c.Target(), err)
 	}
 	defer resp.Body.Close()
 
@@ -744,7 +744,7 @@ func (c *Client) ConfirmExportSession(ctx context.Context, stagingID string, dst
 		return "", 0, apiErr
 	}
 	n, err := io.Copy(dst, resp.Body)
-	return resp.Header.Get("X-Tawl-Bundle-SHA256"), n, err
+	return resp.Header.Get("X-Yoke-Bundle-SHA256"), n, err
 }
 
 // ImportSession uploads bundlePath via multipart/form-data to POST /v1/sessions/import.
@@ -809,7 +809,7 @@ func (c *Client) ImportSession(ctx context.Context, bundlePath string, req sessi
 
 	resp, err := c.http.Do(httpReq)
 	if err != nil {
-		return sessionbundle.ImportResult{}, fmt.Errorf("connect to %s: %w (is `tawl serve` running?)", c.Target(), err)
+		return sessionbundle.ImportResult{}, fmt.Errorf("connect to %s: %w (is `yoke serve` running?)", c.Target(), err)
 	}
 	defer resp.Body.Close()
 

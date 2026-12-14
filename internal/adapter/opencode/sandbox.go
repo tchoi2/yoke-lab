@@ -9,8 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/tchoi2/tawl/internal/sandbox"
-	"github.com/tchoi2/tawl/internal/sandbox/broker"
+	"github.com/tchoi2/yoke/internal/sandbox"
+	"github.com/tchoi2/yoke/internal/sandbox/broker"
 )
 
 func hasJailedSandbox(p sandbox.Provider) bool {
@@ -100,7 +100,7 @@ func isLocalUpstreamURL(u *url.URL) bool {
 // rewriteOpencodeForBroker inspects OpenCode config JSON (v2 providers.<name>.settings.baseURL
 // and v1 provider.<name>.options.baseURL) plus OPENCODE_CONFIG_CONTENT / provider base URL
 // env overrides. Loopback/local HTTP upstreams are wired into the EgressBroker as DefaultUpstream
-// + replay.tawl.internal and rewritten to http://broker.tawl.internal:18080<path>; external HTTPS
+// + replay.yoke.internal and rewritten to http://broker.yoke.internal:18080<path>; external HTTPS
 // hosts are added to AllowDomains alongside defaults.
 func rewriteOpencodeForBroker(
 	configJSON []byte,
@@ -151,8 +151,8 @@ func rewriteOpencodeForBroker(
 			if virtualRoutes == nil {
 				virtualRoutes = make(map[string]*url.URL)
 			}
-			if _, exists := virtualRoutes["replay.tawl.internal"]; !exists {
-				virtualRoutes["replay.tawl.internal"] = origin
+			if _, exists := virtualRoutes["replay.yoke.internal"]; !exists {
+				virtualRoutes["replay.yoke.internal"] = origin
 			}
 			pathSuffix := u.EscapedPath()
 			if pathSuffix == "/" {

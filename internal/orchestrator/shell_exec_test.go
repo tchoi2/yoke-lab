@@ -14,14 +14,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/orchestrator"
-	"github.com/tchoi2/tawl/internal/sandbox/remote"
-	"github.com/tchoi2/tawl/internal/spec"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/workspace"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver/fakedriver"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/orchestrator"
+	"github.com/tchoi2/yoke/internal/sandbox/remote"
+	"github.com/tchoi2/yoke/internal/spec"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/workspace"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver/fakedriver"
 )
 
 type shellExecTestHarness struct {
@@ -296,7 +296,7 @@ func spawnRemoteTestAgent(t *testing.T, h *shellExecTestHarness, name string) st
 	res, err := h.orch.SpawnManagedAgent(context.Background(), orchestrator.SpawnRequest{
 		Name:       name,
 		SpecRef:    "worker",
-		Harness:    "tawl-native",
+		Harness:    "yoke-native",
 		WorkDir:    h.repoDir,
 		Remote:     true,
 		DriverName: "fake-remote",
@@ -396,8 +396,8 @@ func TestShellExec_PolicyGates_HeldLocalRetiredAndLaunchFailed(t *testing.T) {
 }
 
 func TestShellExec_HostEnvIsolation_ExecAndPTY(t *testing.T) {
-	t.Setenv("TAWL_HOST_SECRET_CANARY", "secret-host-canary-xyz")
-	t.Setenv("TAWL_HOST_PLAIN_CANARY", "plain-host-canary-xyz")
+	t.Setenv("YOKE_HOST_SECRET_CANARY", "secret-host-canary-xyz")
+	t.Setenv("YOKE_HOST_PLAIN_CANARY", "plain-host-canary-xyz")
 
 	h := setupShellExecHarness(t, nil, nil)
 	defer h.cleanup()
@@ -413,7 +413,7 @@ func TestShellExec_HostEnvIsolation_ExecAndPTY(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ExecAgent env: %v", err)
 	}
-	for _, forbidden := range []string{"TAWL_HOST_SECRET_CANARY", "secret-host-canary-xyz", "TAWL_HOST_PLAIN_CANARY", "plain-host-canary-xyz"} {
+	for _, forbidden := range []string{"YOKE_HOST_SECRET_CANARY", "secret-host-canary-xyz", "YOKE_HOST_PLAIN_CANARY", "plain-host-canary-xyz"} {
 		if strings.Contains(res.Stdout, forbidden) || strings.Contains(res.Stderr, forbidden) {
 			t.Fatalf("host env leaked into exec: found %q in output:\n%s", forbidden, res.Stdout)
 		}
@@ -453,7 +453,7 @@ func TestShellExec_HostEnvIsolation_ExecAndPTY(t *testing.T) {
 	outMu.Lock()
 	ptyOut := outBuf.String()
 	outMu.Unlock()
-	for _, forbidden := range []string{"TAWL_HOST_SECRET_CANARY", "secret-host-canary-xyz", "TAWL_HOST_PLAIN_CANARY", "plain-host-canary-xyz"} {
+	for _, forbidden := range []string{"YOKE_HOST_SECRET_CANARY", "secret-host-canary-xyz", "YOKE_HOST_PLAIN_CANARY", "plain-host-canary-xyz"} {
 		if strings.Contains(ptyOut, forbidden) {
 			t.Fatalf("host env leaked into PTY: found %q in output:\n%s", forbidden, ptyOut)
 		}
@@ -500,7 +500,7 @@ func TestShellExec_ExecSnapshotDiffPromoteTimeoutCapAndAudit(t *testing.T) {
 		t.Fatalf("expected exec_file.txt in diff changes, got %+v", diffRep.Changes)
 	}
 	prom, err := h.orch.PromoteAgentWorkspace(ctx, agt.ID, orchestrator.PromoteWorkspaceReq{
-		TargetRef: "tawl/exec-promoted",
+		TargetRef: "yoke/exec-promoted",
 	})
 	if err != nil {
 		t.Fatalf("PromoteAgentWorkspace: %v", err)
@@ -749,11 +749,11 @@ func TestShellExec_ShellCloseLeaseExpiryIdleTimeoutBoundsAndAudit(t *testing.T) 
 		t.Fatalf("sigkill_edit.txt lost across lease-expiry + idle sleep! diff=%+v", diffSig.Changes)
 	}
 	if _, err := h.orch.PromoteAgentWorkspace(ctx, agt.ID, orchestrator.PromoteWorkspaceReq{
-		TargetRef: "tawl/sigkill-promoted",
+		TargetRef: "yoke/sigkill-promoted",
 	}); err != nil {
 		t.Fatalf("PromoteAgentWorkspace after sigkill: %v", err)
 	}
-	cmd := exec.Command("git", "-C", h.repoDir, "show", "tawl/sigkill-promoted:sigkill_edit.txt")
+	cmd := exec.Command("git", "-C", h.repoDir, "show", "yoke/sigkill-promoted:sigkill_edit.txt")
 	out, err := cmd.CombinedOutput()
 	if err != nil || strings.TrimSpace(string(out)) != "survived-lease-expiry" {
 		t.Fatalf("promoted git file mismatch: err=%v out=%q", err, string(out))
@@ -837,7 +837,7 @@ type blockingRemoteAdapter struct {
 
 func (b *blockingRemoteAdapter) Descriptor() adapter.HarnessDescriptor {
 	return adapter.HarnessDescriptor{
-		HarnessID: "tawl-native",
+		HarnessID: "yoke-native",
 		Capabilities: adapter.Capabilities{
 			RemoteExecutor: true,
 			Steer:          true,
@@ -1469,7 +1469,7 @@ func TestShellExec_F3_GitSSLCAInfoFromEffectiveEgress(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("injects_git_ssl_cainfo_when_gateway_ca_path_reported", func(t *testing.T) {
-		const caPath = "/run/tawl-test/modea-gateway-ca.pem"
+		const caPath = "/run/yoke-test/modea-gateway-ca.pem"
 		h := setupShellExecHarnessWithDriverCfg(t, fakedriver.Config{
 			DriverName:      "fake-shell-drv",
 			IsolationLevels: []string{"I3"},
@@ -1481,7 +1481,7 @@ func TestShellExec_F3_GitSSLCAInfoFromEffectiveEgress(t *testing.T) {
 		resSpawn, err := h.orch.SpawnManagedAgent(ctx, orchestrator.SpawnRequest{
 			Name:          "remote-f3-ca",
 			SpecRef:       "worker",
-			Harness:       "tawl-native",
+			Harness:       "yoke-native",
 			Remote:        true,
 			DriverName:    "fake-remote",
 			EgressProfile: "git-ro",
@@ -1545,7 +1545,7 @@ func TestShellExec_F3_GitSSLCAInfoFromEffectiveEgress(t *testing.T) {
 		resSpawn, err := h.orch.SpawnManagedAgent(ctx, orchestrator.SpawnRequest{
 			Name:          "remote-f3-noca",
 			SpecRef:       "worker",
-			Harness:       "tawl-native",
+			Harness:       "yoke-native",
 			Remote:        true,
 			DriverName:    "fake-remote",
 			EgressProfile: "git-ro",

@@ -1,4 +1,4 @@
-api_version: fabric.tawl/v1
+api_version: fabric.yoke/v1
 kind: ViewProfile
 metadata:
   name: ui

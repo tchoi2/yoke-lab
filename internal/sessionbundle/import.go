@@ -22,9 +22,9 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/tchoi2/tawl/internal/authz"
-	"github.com/tchoi2/tawl/internal/spec"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/authz"
+	"github.com/tchoi2/yoke/internal/spec"
+	"github.com/tchoi2/yoke/internal/store"
 	sqlite "modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
 )
@@ -38,7 +38,7 @@ type ImportRequest struct {
 	Name              string `json:"name,omitempty"`
 }
 
-// ImportResult is returned when a `.tawlsession` bundle is imported successfully.
+// ImportResult is returned when a `.yokesession` bundle is imported successfully.
 type ImportResult struct {
 	SessionID     string              `json:"session_id"`
 	WorkspacePath string              `json:"workspace_path,omitempty"`
@@ -176,7 +176,7 @@ func slugForImportSession(title string) string {
 	return fmt.Sprintf("%s-%s", s, hex.EncodeToString(raw[:]))
 }
 
-// ImportFromReader validates and imports an attacker-supplied `.tawlsession` stream
+// ImportFromReader validates and imports an attacker-supplied `.yokesession` stream
 // on behalf of importer (a verified human principal). On ANY validation or execution error,
 // all temporary files, git refs, worktrees, and DB records are cleaned up with zero leftovers.
 func ImportFromReader(ctx context.Context, r io.Reader, importer authz.Principal, opts ImportOptions, req ImportRequest) (ImportResult, error) {
@@ -212,7 +212,7 @@ func ImportFromReader(ctx context.Context, r io.Reader, importer authz.Principal
 		}
 		_ = os.Chmod(tmpBase, 0o700)
 	}
-	tmpDir, err := os.MkdirTemp(tmpBase, "tawl-import-*")
+	tmpDir, err := os.MkdirTemp(tmpBase, "yoke-import-*")
 	if err != nil {
 		return ImportResult{}, fmt.Errorf("create import temp dir: %w", err)
 	}
@@ -425,7 +425,7 @@ func prepareNoWorkspaceDir(req ImportRequest, importsDir, sessionID string) (str
 	}
 	base := strings.TrimSpace(importsDir)
 	if base == "" {
-		base = filepath.Join(os.TempDir(), "tawl-imports")
+		base = filepath.Join(os.TempDir(), "yoke-imports")
 	}
 	dir := filepath.Join(base, sessionID)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -598,8 +598,8 @@ func extractAndVerifyBundle(r io.Reader, tmpDir string, caps BundleCaps) (extrac
 	if manifest.Format != FormatVersion {
 		return extractedBundle{}, fmt.Errorf("%w: unsupported bundle format %q (want %q)", ErrHostileBundle, manifest.Format, FormatVersion)
 	}
-	if manifest.Harness != spec.HarnessTawlNative {
-		return extractedBundle{}, fmt.Errorf("%w: unsupported bundle harness %q (want %q)", ErrHostileBundle, manifest.Harness, spec.HarnessTawlNative)
+	if manifest.Harness != spec.HarnessYokeNative {
+		return extractedBundle{}, fmt.Errorf("%w: unsupported bundle harness %q (want %q)", ErrHostileBundle, manifest.Harness, spec.HarnessYokeNative)
 	}
 
 	// Verify manifest.Members matches the EXACT set of other members and every SHA-256 + size matches!
@@ -793,7 +793,7 @@ func resolveImportSpec(
 	}
 
 	// Compute compiled policy diff against importer's default ("worker") preset for review / --accept-bundled-spec.
-	desc := spec.TawlNativeDescriptor()
+	desc := spec.YokeNativeDescriptor()
 	baselineSpec, berr := specIndex.Resolve("worker", false)
 	if berr != nil {
 		return resolvedImportSpec{}, fmt.Errorf("resolve importer default spec: %w", berr)

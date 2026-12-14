@@ -1,4 +1,4 @@
-// Package jumpfeed renders tawl + external sessions as tab-separated lines for tmux session-jump.
+// Package jumpfeed renders yoke + external sessions as tab-separated lines for tmux session-jump.
 package jumpfeed
 
 import (
@@ -11,14 +11,14 @@ import (
 	"sync"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/api"
-	"github.com/tchoi2/tawl/internal/discovery"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/topology"
+	"github.com/tchoi2/yoke/internal/api"
+	"github.com/tchoi2/yoke/internal/discovery"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/topology"
 )
 
 const (
-	BadgeTawl       = "◆"
+	BadgeYoke       = "◆"
 	BadgeClaudeCode = "✳"
 	BadgeExternal   = "◇"
 )
@@ -34,7 +34,7 @@ func (l Line) String() string {
 	return strings.Join([]string{clean.Replace(l.Badge), clean.Replace(l.Label), clean.Replace(l.Target), clean.Replace(l.Status), clean.Replace(l.Host)}, "\t")
 }
 
-func FromTawl(host string, rows []store.SessionIndexRow) []Line {
+func FromYoke(host string, rows []store.SessionIndexRow) []Line {
 	out := make([]Line, 0, len(rows))
 	for _, r := range rows {
 		label := r.Title
@@ -45,7 +45,7 @@ func FromTawl(host string, rows []store.SessionIndexRow) []Line {
 			label += " [" + r.WorktreeBranch + "]"
 		}
 		ts, _ := time.Parse(time.RFC3339Nano, r.UpdatedAt)
-		out = append(out, Line{Badge: BadgeTawl, Label: label, Target: "tawl:" + host + ":" + r.ID, Status: r.ActiveStatus, Host: host, UpdatedAt: ts})
+		out = append(out, Line{Badge: BadgeYoke, Label: label, Target: "yoke:" + host + ":" + r.ID, Status: r.ActiveStatus, Host: host, UpdatedAt: ts})
 	}
 	return out
 }
@@ -353,7 +353,7 @@ type Source struct {
 }
 
 // FromManagedAgents converts non-retired managed agents (remote and local) into jumpfeed lines
-// with placement metadata and tawl:<host>:<agent-id> targets so tmux pickers jump via `tawl attach`.
+// with placement metadata and yoke:<host>:<agent-id> targets so tmux pickers jump via `yoke attach`.
 func FromManagedAgents(host string, details []store.AgentDetail) []Line {
 	out := make([]Line, 0, len(details))
 	for _, d := range details {
@@ -400,9 +400,9 @@ func FromManagedAgents(host string, details []store.AgentDetail) []Line {
 			}
 		}
 		out = append(out, Line{
-			Badge:     BadgeTawl,
+			Badge:     BadgeYoke,
 			Label:     label,
-			Target:    "tawl:" + host + ":" + d.Agent.ID,
+			Target:    "yoke:" + host + ":" + d.Agent.ID,
 			Status:    status,
 			Host:      host,
 			UpdatedAt: ts,
@@ -465,7 +465,7 @@ func Collect(ctx context.Context, sources []Source, timeout time.Duration, opts 
 					}
 				}
 			}
-			got := FromTawl(src.Host, filteredRows)
+			got := FromYoke(src.Host, filteredRows)
 			if len(managedDetails) > 0 {
 				got = append(got, FromManagedAgents(src.Host, managedDetails)...)
 			}

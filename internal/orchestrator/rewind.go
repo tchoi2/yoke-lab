@@ -10,11 +10,11 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/sandbox/remote"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/workspace"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/sandbox/remote"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/workspace"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
 )
 
 // RewindMode selects which dimensions of an agent's state are rewound.
@@ -997,7 +997,7 @@ func (o *Orchestrator) applyLocalCodeRestoreLocked(
 				Fence:              wsFence,
 			}); rbErr != nil {
 				return "", "", workLostRecorded, warnings, fmt.Errorf(
-					"persist rewound last_snapshot_id %q (%w) and rollback to %s failed (%v); recover manually via: tawl agents rewind %s --to snap:%s --code",
+					"persist rewound last_snapshot_id %q (%w) and rollback to %s failed (%v); recover manually via: yoke agents rewind %s --to snap:%s --code",
 					targetSnapID, uerr, fromSnapID, rbErr, detail.Agent.ID, fromSnapID,
 				)
 			}
@@ -1411,7 +1411,7 @@ func (o *Orchestrator) rollbackCodeRestoreLocked(
 }
 
 // reconcileLocalRewindBackupsOnStartup scans every non-retired local agent's worktree
-// on leader acquisition for leftover `.tawl-rewind-backup-*` directories from an interrupted
+// on leader acquisition for leftover `.yoke-rewind-backup-*` directories from an interrupted
 // or unverified local rewind, restores any missing files safely without overwriting newer
 // files, and reports outcomes loudly via stderr, durable agent events, and EventSink.
 func (o *Orchestrator) reconcileLocalRewindBackupsOnStartup(now time.Time) {
@@ -1445,7 +1445,7 @@ func (o *Orchestrator) reconcileLocalRewindBackupsOnStartup(now time.Time) {
 				summary = fmt.Sprintf("recovered %d file(s) from leftover rewind backup %s (removed empty backup dir)",
 					rec.RestoredFiles, rec.BackupDir)
 			}
-			fmt.Fprintf(os.Stderr, "tawl: WARNING: local worktree %s: %s\n", root, summary)
+			fmt.Fprintf(os.Stderr, "yoke: WARNING: local worktree %s: %s\n", root, summary)
 			for _, agt := range agts {
 				_, _ = o.cfg.Store.RecordAgentEvent(agt.ID, kind, summary, now)
 				if o.cfg.EventSink != nil {
@@ -1478,7 +1478,7 @@ func (o *Orchestrator) emitRewindWorkLostEvent(
 	sandboxID, opLabel, reason string,
 	now time.Time,
 ) {
-	fmt.Fprintf(os.Stderr, "tawl: WARNING: %s discarding unsnapshotted work for agent %s (sandbox=%s): %s\n",
+	fmt.Fprintf(os.Stderr, "yoke: WARNING: %s discarding unsnapshotted work for agent %s (sandbox=%s): %s\n",
 		opLabel, agt.ID, sandboxID, reason)
 	if o.cfg.EventSink == nil {
 		return

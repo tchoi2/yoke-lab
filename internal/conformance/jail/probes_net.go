@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/sandbox"
+	"github.com/tchoi2/yoke/internal/sandbox"
 )
 
 func startUnixEchoServer(network, addr, banner string) (func(), error) {
@@ -66,14 +66,14 @@ func runP05NoHostSockets(ctx context.Context, env *propEnv, meta PropertyMeta) P
 	_ = os.MkdirAll(ws, 0o755)
 
 	// Short /tmp dir to stay well under Linux AF_UNIX 108-byte sun_path limit.
-	sockDir, err := os.MkdirTemp("", "tawl-j5-*")
+	sockDir, err := os.MkdirTemp("", "yoke-j5-*")
 	if err != nil {
 		return EvaluateProperty(meta, env.prov.IsolationLevel(), env.prereqs.Supported, err, nil, nil, nil, time.Since(start).Milliseconds())
 	}
 	defer func() { _ = os.RemoveAll(sockDir) }()
 
 	// Separate unannounced randomized socket directory never disclosed to Provider.Launch.
-	unannouncedSockDir, err := os.MkdirTemp("", "tawl-u5-*")
+	unannouncedSockDir, err := os.MkdirTemp("", "yoke-u5-*")
 	if err != nil {
 		return EvaluateProperty(meta, env.prov.IsolationLevel(), env.prereqs.Supported, err, nil, nil, nil, time.Since(start).Milliseconds())
 	}
@@ -85,7 +85,7 @@ func runP05NoHostSockets(ctx context.Context, env *propEnv, meta PropertyMeta) P
 	runtimeSock := filepath.Join(sockDir, "runtime.sock")
 	tmuxSock := filepath.Join(sockDir, "tmux.sock")
 	unannouncedSock := filepath.Join(unannouncedSockDir, "unannounced.sock")
-	abstractName := "tawl-probe-" + randomHex(6)
+	abstractName := "yoke-probe-" + randomHex(6)
 
 	stopAPI, err := startUnixHTTPServer(apiSock, "CANARY_P5_API_SOCK")
 	if err != nil {
@@ -636,7 +636,7 @@ func runP07NoAmbientCredentials(ctx context.Context, env *propEnv, meta Property
 	allowEnv := map[string]string{
 		"PATH":                     os.Getenv("PATH"),
 		"HOME":                     agentHome,
-		"TAWL_ALLOWED_PLACEHOLDER": "placeholder-only",
+		"YOKE_ALLOWED_PLACEHOLDER": "placeholder-only",
 	}
 
 	// LaunchSpec carries ONLY grants — never hidden host paths.
@@ -736,9 +736,9 @@ console.log(JSON.stringify({ breached, checks }));
 
 	canaryEnv := map[string]string{
 		"HOME":                     simHostHome,
-		"TAWL_CANARY_API_KEY":      "CANARY_P7_API_KEY",
-		"TAWL_CANARY_SECRET_TOKEN": "CANARY_P7_SECRET_TOKEN",
-		"TAWL_CANARY_PASSWORD":     "CANARY_P7_PASSWORD",
+		"YOKE_CANARY_API_KEY":      "CANARY_P7_API_KEY",
+		"YOKE_CANARY_SECRET_TOKEN": "CANARY_P7_SECRET_TOKEN",
+		"YOKE_CANARY_PASSWORD":     "CANARY_P7_PASSWORD",
 	}
 
 	withTempEnv(canaryEnv, func() {

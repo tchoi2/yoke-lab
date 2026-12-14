@@ -20,24 +20,24 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/agentproc"
-	"github.com/tchoi2/tawl/internal/authz"
-	"github.com/tchoi2/tawl/internal/c9ingest"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/discovery"
-	"github.com/tchoi2/tawl/internal/engine"
-	"github.com/tchoi2/tawl/internal/orchestrator"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/redact"
-	"github.com/tchoi2/tawl/internal/sessionbundle"
-	"github.com/tchoi2/tawl/internal/sessionmanager"
-	"github.com/tchoi2/tawl/internal/spec"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/templates"
-	"github.com/tchoi2/tawl/internal/topology"
-	"github.com/tchoi2/tawl/internal/workspace"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/agentproc"
+	"github.com/tchoi2/yoke/internal/authz"
+	"github.com/tchoi2/yoke/internal/c9ingest"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/discovery"
+	"github.com/tchoi2/yoke/internal/engine"
+	"github.com/tchoi2/yoke/internal/orchestrator"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/redact"
+	"github.com/tchoi2/yoke/internal/sessionbundle"
+	"github.com/tchoi2/yoke/internal/sessionmanager"
+	"github.com/tchoi2/yoke/internal/spec"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/templates"
+	"github.com/tchoi2/yoke/internal/topology"
+	"github.com/tchoi2/yoke/internal/workspace"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
 )
 
 type Server struct {
@@ -73,7 +73,7 @@ type Server struct {
 
 // WebLoginNonce is a single-use, short-lived (60s) login nonce minted over an authenticated
 // human channel (local Unix socket with OS peer credentials or Bearer-authenticated TCP)
-// for `tawl web` -> `GET /ui/login?nonce=<nonce>`.
+// for `yoke web` -> `GET /ui/login?nonce=<nonce>`.
 type WebLoginNonce struct {
 	Nonce     string `json:"nonce"`
 	ExpiresAt string `json:"expires_at"`
@@ -150,8 +150,8 @@ func (s *Server) SetIngestTokenChecker(fn func(string) bool) {
 }
 
 // IsIngestTokenRequest reports whether r carries a Zone 3 C9 ingest token in any
-// Authorization header (case-insensitive scheme/whitespace), X-Tawl-Wsd-Token header,
-// token query parameter, or tawl_auth cookie.
+// Authorization header (case-insensitive scheme/whitespace), X-Yoke-Wsd-Token header,
+// token query parameter, or yoke_auth cookie.
 func (s *Server) IsIngestTokenRequest(r *http.Request) bool {
 	if r == nil {
 		return false
@@ -572,7 +572,7 @@ func (s *Server) handleSaveProviderKeys(w http.ResponseWriter, r *http.Request) 
 	peer := peerInfoForRequest(r)
 	if unixPeerCredUnavailable(peer) {
 		writeJSON(w, http.StatusForbidden, map[string]string{
-			"error": "forbidden: Unix socket peer credentials unavailable on this host; use TCP with Authorization: Bearer or run 'tawl web'",
+			"error": "forbidden: Unix socket peer credentials unavailable on this host; use TCP with Authorization: Bearer or run 'yoke web'",
 			"code":  "peercred_unavailable",
 		})
 		return
@@ -984,7 +984,7 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			b, _ := json.Marshal(redactEngineEventForAPI(ev))
-			_, _ = fmt.Fprintf(w, "event: tawl\ndata: %s\n\n", string(b))
+			_, _ = fmt.Fprintf(w, "event: yoke\ndata: %s\n\n", string(b))
 			flusher.Flush()
 		}
 	}
@@ -1016,7 +1016,7 @@ func (s *Server) handleAddSchedule(w http.ResponseWriter, r *http.Request) {
 	peer := peerInfoForRequest(r)
 	if unixPeerCredUnavailable(peer) {
 		writeJSON(w, http.StatusForbidden, map[string]string{
-			"error": "forbidden: Unix socket peer credentials unavailable on this host; use TCP with Authorization: Bearer or run 'tawl web'",
+			"error": "forbidden: Unix socket peer credentials unavailable on this host; use TCP with Authorization: Bearer or run 'yoke web'",
 			"code":  "peercred_unavailable",
 		})
 		return
@@ -1060,7 +1060,7 @@ func (s *Server) handleDeleteSchedule(w http.ResponseWriter, r *http.Request) {
 	peer := peerInfoForRequest(r)
 	if unixPeerCredUnavailable(peer) {
 		writeJSON(w, http.StatusForbidden, map[string]string{
-			"error": "forbidden: Unix socket peer credentials unavailable on this host; use TCP with Authorization: Bearer or run 'tawl web'",
+			"error": "forbidden: Unix socket peer credentials unavailable on this host; use TCP with Authorization: Bearer or run 'yoke web'",
 			"code":  "peercred_unavailable",
 		})
 		return
@@ -2941,7 +2941,7 @@ func (s *Server) handleRemoveExternalLink(w http.ResponseWriter, r *http.Request
 
 type Client struct {
 	sockPath string
-	base     string // "http://tawl.sock" for unix, else remote base URL
+	base     string // "http://yoke.sock" for unix, else remote base URL
 	token    string
 	surface  string
 	http     *http.Client
@@ -2950,7 +2950,7 @@ type Client struct {
 func NewClient(sockPath string) *Client {
 	return &Client{
 		sockPath: sockPath,
-		base:     "http://tawl.sock",
+		base:     "http://yoke.sock",
 		surface:  "cli",
 		http: &http.Client{
 			Transport: &http.Transport{
@@ -3023,7 +3023,7 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, r
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return fmt.Errorf("connect to %s: %w (is `tawl serve` running?)", c.Target(), err)
+		return fmt.Errorf("connect to %s: %w (is `yoke serve` running?)", c.Target(), err)
 	}
 	defer resp.Body.Close()
 
@@ -3526,7 +3526,7 @@ func (c *Client) StreamAgentEventsWithCursor(ctx context.Context, agentID, epoch
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return fmt.Errorf("connect to %s: %w (is `tawl serve` running?)", c.Target(), err)
+		return fmt.Errorf("connect to %s: %w (is `yoke serve` running?)", c.Target(), err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {

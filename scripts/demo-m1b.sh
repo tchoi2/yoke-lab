@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# M1b end-to-end demo: fully isolated (temp HOME/TAWL_HOME/socket, loopback random ports).
+# M1b end-to-end demo: fully isolated (temp HOME/YOKE_HOME/socket, loopback random ports).
 # Uses a deterministic local fake model server; requires no API keys or external network,
-# and never touches ~/.config/tawl or any running daemon.
+# and never touches ~/.config/yoke or any running daemon.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -26,7 +26,7 @@ trap cleanup EXIT
 
 (
   cd "$REPO"
-  go build -o "$W/tawl" ./cmd/tawl
+  go build -o "$W/yoke" ./cmd/yoke
   go build -o "$W/fake-model" ./scripts/fake-model
 )
 
@@ -38,8 +38,8 @@ for _ in $(seq 1 50); do
 done
 MODEL_URL="$(cat "$W/model.url")"
 
-mkdir -p "$W/home/.config/tawl" "$W/work"
-cat >"$W/home/.config/tawl/config.toml" <<EOF
+mkdir -p "$W/home/.config/yoke" "$W/work"
+cat >"$W/home/.config/yoke/config.toml" <<EOF
 idle_close_after = "5s"
 model = "local/demo"
 local_base_url = "$MODEL_URL"
@@ -47,19 +47,19 @@ local_api_key = "demo-key"
 EOF
 
 export HOME="$W/home"
-export TAWL_HOME="$W/data"
-export TAWL_SOCKET="$W/api.sock"
-export TAWL_CONFIG="$W/home/.config/tawl/config.toml"
-unset TAWL_SERVER CLAUDECODE || true
+export YOKE_HOME="$W/data"
+export YOKE_SOCKET="$W/api.sock"
+export YOKE_CONFIG="$W/home/.config/yoke/config.toml"
+unset YOKE_SERVER CLAUDECODE || true
 
-T="$W/tawl"
-api() { curl -s --unix-socket "$TAWL_SOCKET" "http://localhost$1" "${@:2}"; }
+T="$W/yoke"
+api() { curl -s --unix-socket "$YOKE_SOCKET" "http://localhost$1" "${@:2}"; }
 
 "$T" serve --listen 127.0.0.1:0 >"$W/log" 2>&1 &
 echo $! >"$W/pid"
 P="$(cat "$W/pid")"
 for _ in $(seq 1 50); do
-  [ -S "$TAWL_SOCKET" ] && break
+  [ -S "$YOKE_SOCKET" ] && break
   sleep 0.1
 done
 
@@ -98,7 +98,7 @@ set +x
 fds() { ls -l "/proc/$P/fd" 2>/dev/null | grep -c 'session.db$' || true; }
 sleep 12
 echo "open session.db handles (idle): $(fds)"
-curl -s -N --unix-socket "$TAWL_SOCKET" http://localhost/v1/sessions/lead/events >/dev/null &
+curl -s -N --unix-socket "$YOKE_SOCKET" http://localhost/v1/sessions/lead/events >/dev/null &
 C=$!
 sleep 1
 echo "while watching lead: $(fds)"

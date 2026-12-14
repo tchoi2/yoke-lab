@@ -12,11 +12,11 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/c9ingest"
+	"github.com/tchoi2/yoke/internal/c9ingest"
 )
 
-// MaybeRunWSD intercepts `tawl __wsd ...` at the very start of main() or TestMain()
-// so `/run/tawl/jail-exec __wsd ...` works inside bwrap jails without extra host binaries.
+// MaybeRunWSD intercepts `yoke __wsd ...` at the very start of main() or TestMain()
+// so `/run/yoke/jail-exec __wsd ...` works inside bwrap jails without extra host binaries.
 func MaybeRunWSD() {
 	if len(os.Args) > 1 && os.Args[1] == Subcommand {
 		os.Exit(RunCLI(os.Args[2:]))
@@ -24,7 +24,7 @@ func MaybeRunWSD() {
 }
 
 // RunCLI executes the Zone 3 wsd relay CLI (`run` or `emit`), reading ONLY Zone 3
-// TAWL_WSD_* environment variables (never control-plane socket, auth token, or config).
+// YOKE_WSD_* environment variables (never control-plane socket, auth token, or config).
 func RunCLI(args []string) int {
 	if len(args) > 0 {
 		switch args[0] {
@@ -56,7 +56,7 @@ func runDaemonCLI(args []string) int {
 	}
 
 	ingestSock := fs.String("ingest-socket", defSock, "C9 ingest-only Unix socket path")
-	token := fs.String("token", "", "Per-workspace C9 ingest token (prefer TAWL_WSD_TOKEN env)")
+	token := fs.String("token", "", "Per-workspace C9 ingest token (prefer YOKE_WSD_TOKEN env)")
 	sessionID := fs.String("session", strings.TrimSpace(os.Getenv(EnvSessionID)), "Target session ID")
 	hookSock := fs.String("hook-socket", strings.TrimSpace(os.Getenv(EnvHookSocket)), "Optional local hook UDS path")
 	hookFIFO := fs.String("hook-fifo", strings.TrimSpace(os.Getenv(EnvHookFIFO)), "Optional local hook FIFO path")
@@ -118,7 +118,7 @@ func runEmitCLI(args []string) int {
 
 	ingestSock := fs.String("ingest-socket", defSock, "C9 ingest-only Unix socket path")
 	hookSock := fs.String("hook-socket", strings.TrimSpace(os.Getenv(EnvHookSocket)), "Local wsd hook UDS path (preferred when wsd daemon is running)")
-	token := fs.String("token", "", "Per-workspace C9 ingest token (prefer TAWL_WSD_TOKEN env)")
+	token := fs.String("token", "", "Per-workspace C9 ingest token (prefer YOKE_WSD_TOKEN env)")
 	sessionID := fs.String("session", strings.TrimSpace(os.Getenv(EnvSessionID)), "Target session ID")
 	evType := fs.String("type", "", "Event type (e.g. hook.PreToolUse)")
 	harness := fs.String("harness", "wsd", "Harness name")
@@ -169,7 +169,7 @@ func runEmitCLI(args []string) int {
 	}
 	sid := strings.TrimSpace(*sessionID)
 	if tok == "" || sid == "" {
-		fmt.Fprintln(os.Stderr, "wsd emit: --hook-socket OR (--ingest-socket, --session, and TAWL_WSD_TOKEN) are required")
+		fmt.Fprintln(os.Stderr, "wsd emit: --hook-socket OR (--ingest-socket, --session, and YOKE_WSD_TOKEN) are required")
 		return 2
 	}
 

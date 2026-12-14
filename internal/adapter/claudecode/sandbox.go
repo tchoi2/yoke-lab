@@ -9,8 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/tchoi2/tawl/internal/sandbox"
-	"github.com/tchoi2/tawl/internal/sandbox/broker"
+	"github.com/tchoi2/yoke/internal/sandbox"
+	"github.com/tchoi2/yoke/internal/sandbox/broker"
 )
 
 type preparedJail struct {
@@ -55,7 +55,7 @@ func (a *Adapter) prepareJailedLaunch(
 		return nil, fmt.Errorf("resolve claude binary %q: %w", a.cfg.Binary, err)
 	}
 
-	jailTmpDir, err := os.MkdirTemp("", "tawl-cc-jail-*")
+	jailTmpDir, err := os.MkdirTemp("", "yoke-cc-jail-*")
 	if err != nil {
 		return nil, fmt.Errorf("create claude jail temp dir: %w", err)
 	}
@@ -139,7 +139,7 @@ func (a *Adapter) prepareJailedLaunch(
 				origin := &url.URL{Scheme: scheme, Host: u.Host}
 				defaultUpstream = origin
 				virtualRoutes = map[string]*url.URL{
-					"replay.tawl.internal": origin,
+					"replay.yoke.internal": origin,
 				}
 				pathSuffix := u.EscapedPath()
 				if pathSuffix == "/" {
@@ -234,7 +234,7 @@ func (a *Adapter) prepareJailedLaunch(
 			BrokerSocket:      brokerSock,
 			BrokerHost:        broker.DefaultVirtualHost,
 			BrokerPort:        broker.DefaultBridgePort,
-			VirtualHosts:      []string{"replay.tawl.internal"},
+			VirtualHosts:      []string{"replay.yoke.internal"},
 		},
 		Seccomp: sandbox.SeccompSpec{
 			Enabled:             true,

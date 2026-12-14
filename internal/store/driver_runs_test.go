@@ -44,7 +44,7 @@ func TestDriverRunsPersistenceAndListAllRemoteEnvironments(t *testing.T) {
 	spawn := func(name, sbID, ref, envState string, snapPending bool, retire bool) {
 		t.Helper()
 		det, err := ds.SpawnManagedAgent(fence, SpawnManagedAgentReq{
-			Agent:           Agent{ID: "agt_" + name, Name: name, Kind: "worker", Harness: "tawl-native", State: AgentStateSleeping},
+			Agent:           Agent{ID: "agt_" + name, Name: name, Kind: "worker", Harness: "yoke-native", State: AgentStateSleeping},
 			WorkDir:         "/tmp/repo",
 			EnvironmentKind: EnvKindRemoteSandbox,
 			DriverName:      "cloud",

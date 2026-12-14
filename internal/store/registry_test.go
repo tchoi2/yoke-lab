@@ -37,7 +37,7 @@ func TestRegistryMigrationFromLegacySessionsIndexIsIdempotent(t *testing.T) {
 		INSERT INTO sessions_index (id, title, kind, parent_session_id, cwd, worktree_path, worktree_branch, archived, active_status, created_at, updated_at)
 		VALUES
 			('lead-1', 'Lead Agent', 'standard', '', '/work/repo', '', '', 0, 'idle', '2026-12-07T00:00:00Z', '2026-12-07T00:01:00Z'),
-			('worker-1', 'Auth Worker', 'worker', 'lead-1', '/work/wt/worker-1', '/work/wt/worker-1', 'tawl/worker-1', 0, 'idle', '2026-12-07T00:02:00Z', '2026-12-07T00:03:00Z'),
+			('worker-1', 'Auth Worker', 'worker', 'lead-1', '/work/wt/worker-1', '/work/wt/worker-1', 'yoke/worker-1', 0, 'idle', '2026-12-07T00:02:00Z', '2026-12-07T00:03:00Z'),
 			('old-1', 'Retired Worker', 'worker', 'lead-1', '/work/repo', '', '', 1, 'idle', '2026-12-06T00:00:00Z', '2026-12-06T01:00:00Z');
 	`); err != nil {
 		t.Fatalf("seed legacy sessions_index: %v", err)
@@ -435,7 +435,7 @@ func TestSyncSessionStateRetiredAtAndSyncCreatedConflictRefresh(t *testing.T) {
 	// Seed an existing agent row with blank active_session_id and old charter.
 	if _, err := ds.db.Exec(`
 		INSERT INTO agents (id, name, kind, charter, active_session_id, harness, state, created_at, updated_at)
-		VALUES ('agt-sync-1', 'Old', 'standard', 'Old Charter', '', 'tawl', 'idle', '2026-12-07T00:00:00Z', '2026-12-07T00:00:00Z')`); err != nil {
+		VALUES ('agt-sync-1', 'Old', 'standard', 'Old Charter', '', 'yoke', 'idle', '2026-12-07T00:00:00Z', '2026-12-07T00:00:00Z')`); err != nil {
 		t.Fatalf("seed agent: %v", err)
 	}
 

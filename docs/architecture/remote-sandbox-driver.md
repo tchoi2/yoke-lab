@@ -1,6 +1,6 @@
 ---
 type: design
-title: Remote sandbox driver protocol (tawl.sandbox.driver/v1)
+title: Remote sandbox driver protocol (yoke.sandbox.driver/v1)
 description: Published stdio NDJSON JSON-RPC 2.0 protocol for out-of-process remote sandbox drivers, fail-closed I3/I4 isolation enforcement, Zone 1 liveness supervision, zero-secret env boundary, and reusable conformance testing.
 status: active
 audience: eng
@@ -8,9 +8,9 @@ scope: public
 drafted: 2026-12-09
 ---
 
-# Remote sandbox driver protocol (`tawl.sandbox.driver/v1`)
+# Remote sandbox driver protocol (`yoke.sandbox.driver/v1`)
 
-`tawl` decouples Zone 1 control-plane supervision from remote container and microVM backends behind a published, versioned out-of-process driver protocol. External driver repositories depend strictly on the public `pkg/sandboxdriver` packages -- using only the Go standard library and importing zero `internal/` packages -- and run as standalone subprocesses managed by `internal/sandbox/remote`.
+`yoke` decouples Zone 1 control-plane supervision from remote container and microVM backends behind a published, versioned out-of-process driver protocol. External driver repositories depend strictly on the public `pkg/sandboxdriver` packages -- using only the Go standard library and importing zero `internal/` packages -- and run as standalone subprocesses managed by `internal/sandbox/remote`.
 
 Related documents:
 - Workspaces, checkpoints, `GitBundleStore` (C3), `WorkspaceExecutor` (C2), and four-layer trust model: [workspaces-and-security.md](./workspaces-and-security.md)
@@ -27,13 +27,13 @@ Related documents:
 | `pkg/sandboxdriver/conformance` | Reusable compliance suite (`Run` and `RunGoTest`) executable against any external driver binary. | Go standard library + `pkg/sandboxdriver` only. |
 | `pkg/sandboxdriver/fakedriver` | Self-contained directory-backed fake driver with real command execution, file/bundle transfers, PTY streaming, keepalives, and deterministic fault-injection flags. | Go standard library + `pkg/sandboxdriver` only. |
 
-Thin executable entrypoints are provided as `cmd/tawl-fake-sandbox-driver` and `tawl __fake-sandbox-driver` for subprocess integration testing without external infrastructure.
+Thin executable entrypoints are provided as `cmd/yoke-fake-sandbox-driver` and `yoke __fake-sandbox-driver` for subprocess integration testing without external infrastructure.
 
 ---
 
 ## 2. Transport and framing
 
-- **Protocol version:** `ProtocolVersion = "tawl.sandbox.driver/v1"`.
+- **Protocol version:** `ProtocolVersion = "yoke.sandbox.driver/v1"`.
 - **Transport:** **NDJSON JSON-RPC 2.0 over stdio**. Every message is a single JSON object terminated by `\n` on the driver's `stdin` (control plane -> driver) and `stdout` (driver -> control plane).
 - **Frame bounds & strict decoding:** Both `FrameReader` and `FrameWriter` enforce a configurable per-line ceiling (`DefaultMaxMessageBytes = 64 MiB`). `FrameReader` returns `ErrLimitExceeded` immediately once a frame exceeds the limit without waiting for a trailing `\n`, preventing stalled drivers from wedging the read loop. `Client` rejects missing or `null` JSON-RPC `result` payloads whenever a typed response is expected, and enforces bounded Zone 1 buffers for pending notifications and PTY streams.
 - **Diagnostics (`stderr`):** Driver `stderr` is captured strictly in a bounded diagnostic buffer for logging and error context; `stderr` is never parsed as JSON-RPC.
@@ -43,7 +43,7 @@ Thin executable entrypoints are provided as `cmd/tawl-fake-sandbox-driver` and `
 
 ## 3. Methods, notifications, and machine-readable wire spec
 
-The canonical field-level wire contract for `tawl.sandbox.driver/v1` is published as an **OpenRPC 1.3.2** specification at [`pkg/sandboxdriver/openrpc.json`](../../pkg/sandboxdriver/openrpc.json) (usable directly by Go and non-Go driver implementations in Python, Rust, or TypeScript):
+The canonical field-level wire contract for `yoke.sandbox.driver/v1` is published as an **OpenRPC 1.3.2** specification at [`pkg/sandboxdriver/openrpc.json`](../../pkg/sandboxdriver/openrpc.json) (usable directly by Go and non-Go driver implementations in Python, Rust, or TypeScript):
 
 - **Single source of truth:** `pkg/sandboxdriver/openrpc.json` is generated code-first from `pkg/sandboxdriver`'s Go wire types (`protocol.go`, `codec.go`) and exported protocol registry (`ProtocolMethods`, `ProtocolNotifications`, `ProtocolErrors` in `pkg/sandboxdriver/spec_registry.go`) by the isolated nested module `tools/openrpcgen/` (leaving root `go.mod` / `go.sum` untouched and `pkg/sandboxdriver` 100% stdlib-only).
 - **Wire surface:** Covers all 25 client-to-server RPC `methods` (`driver.handshake`, `sandbox.create/status/destroy/list/suspend/resume`, `exec.run`, `fs.read/write/edit/upload/download/manifest`, `pty.open/write/resize/close`, `proc.spawn/write/close_stdin/kill/credit`, `stream.attach`, `stream.keepalive`), 7 server-to-client `x-notifications` (`pty.output`, `pty.exit`, `proc.stdout`, `proc.stderr`, `proc.exit`, `sandbox.state`, `stream.keepalive`), 67 JSON Schemas in `components.schemas`, and 13 error entries in `components.errors`. Notifications are modeled under top-level `x-notifications` (with `x-direction: "server-to-client"`) to avoid the OpenRPC `methods` name collision on `stream.keepalive`, and schemas keep `additionalProperties` unrestricted for additive `v1` forward compatibility.
@@ -86,7 +86,7 @@ Production clients validate `KeepaliveInterval` within `[60s, 120s]` (`DefaultKe
 
 ### Additive `v1` capability and security extensions
 
-`tawl.sandbox.driver/v1` provides seven optional, capability-gated additive extensions that preserve full source and wire compatibility with existing `v1` drivers and Go `sandboxdriver.Handler` implementations:
+`yoke.sandbox.driver/v1` provides seven optional, capability-gated additive extensions that preserve full source and wire compatibility with existing `v1` drivers and Go `sandboxdriver.Handler` implementations:
 
 1. **Isolation attestation provenance (`attestation` + `require_attestation_source`):**
    - `sandbox.create` and `sandbox.status` may return an optional `attestation` object (`{source, tier?, runtime?, workload_ref?, verified_at?}`) where `source` is strictly `"control_plane"` (verified by a remote orchestration control plane) or `"driver_probe"` (verified by the driver probing the workload), and `tier` (when non-empty) is strictly a canonical isolation level (`"I0"` through `"I4"`). `Client.CreateSandbox` and `Client.SandboxStatus` fail closed on any invalid or whitespace-padded `source` or `tier`.
@@ -108,7 +108,7 @@ Production clients validate `KeepaliveInterval` within `[60s, 120s]` (`DefaultKe
    - `Capabilities.GitWorkspace` is an optional `*bool` whose helper `SupportsGitWorkspace()` defaults to `true` when omitted (`nil`), preserving full compatibility with existing `v1` drivers.
    - Drivers that do not support git bundle/internals operations explicitly advertise `"git_workspace": false` and reject `fs.download(as_git_bundle: true)`, `fs.download(include_git_internals: true)`, and `fs.upload(is_bundle: true)` with `-32002` (`ErrNotSupported`). Zone 1's `Client`, `RemoteExecutor`, and `GitBundleStore` (plus `Server.dispatch`) fail closed with `ErrNotSupported` against `git_workspace: false` drivers instead of silently disabling `.git/` tamper auditing.
 6. **Opt-in delegated Zone 2 egress credential injection (`capabilities.egress_credential_injection` + `network.delegate_egress_credentials`):**
-   - By default (`network.delegate_egress_credentials: false`), `tawl`'s local/control-plane broker handles egress credentials (`egress_credential_boundary: "local_broker"`).
+   - By default (`network.delegate_egress_credentials: false`), `yoke`'s local/control-plane broker handles egress credentials (`egress_credential_boundary: "local_broker"`).
    - Enabling `network.delegate_egress_credentials: true` requires **both** explicit operator opt-in (`remote.Config.AllowDelegatedEgressCredentials: true`) **and** the driver advertising `capabilities.egress_credential_injection: true`; missing either fails closed with `ErrNotSupported` before `sandbox.create` is sent (with `Client.CreateSandbox` independently gating on the negotiated capability).
    - Zone 1 records the effective posture for every remote sandbox in `PlacementPolicyRecord` (`egress_credential_boundary`, `egress_profile`, `attestation_source`, `driver_path_policy`, and `zone1_diff_gate_authoritative: true`), queryable via `Provider.PolicyRecord(sandboxID)`. Full zero-secret Zone 3 environment scrubbing remains enforced unconditionally across `sandbox.create`, `exec.run`, `pty.open`, and `proc.spawn`.
 7. **Bidirectional non-PTY process streams (`capabilities.proc_spawn` + `proc.*`):**
@@ -136,12 +136,12 @@ Production clients validate `KeepaliveInterval` within `[60s, 120s]` (`DefaultKe
 Because a remote sandbox driver is a third-party, network-facing executable, `StartClient` **never** inherits the full parent daemon environment (`cmd.Env` is always set explicitly via `BuildDriverSubprocessEnv`):
 - **Minimal parent allowlist:** Only safe runtime keys (`PATH`, `HOME`, `TMPDIR`, `LANG`, and `LC_*`) are copied from the parent process environment. Parent daemon API keys, cloud credentials, and unrelated environment variables are never inherited.
 - **Explicit backend credentials:** Backend or provider credentials needed by the driver to provision remote infrastructure are passed exclusively through explicit `DriverEnv` (`ClientConfig.Env` / `remote.Config.DriverEnv`), which merges on top of and may override allowlisted runtime keys.
-- **Control-plane authority stripping:** `tawl`'s own control-plane authority variables (`TAWL_AUTH_TOKEN`, `TAWL_TOKEN`, `TAWL_SOCKET`, `TAWL_INGEST_SOCKET`, `TAWL_CONFIG`, `TAWL_HOME`, `TAWL_DATA_DIR`, `TAWL_SERVER`, `TAWL_WSD_TOKEN`, `TAWL_WSD_INGEST_SOCKET`, `TAWL_API_KEY`, `TAWL_SECRET`, and `TAWL_AUTH_*`) are stripped case-insensitively **even when listed in explicit `DriverEnv`**. A driver binary never receives control-plane daemon authority.
+- **Control-plane authority stripping:** `yoke`'s own control-plane authority variables (`YOKE_AUTH_TOKEN`, `YOKE_TOKEN`, `YOKE_SOCKET`, `YOKE_INGEST_SOCKET`, `YOKE_CONFIG`, `YOKE_HOME`, `YOKE_DATA_DIR`, `YOKE_SERVER`, `YOKE_WSD_TOKEN`, `YOKE_WSD_INGEST_SOCKET`, `YOKE_API_KEY`, `YOKE_SECRET`, and `YOKE_AUTH_*`) are stripped case-insensitively **even when listed in explicit `DriverEnv`**. A driver binary never receives control-plane daemon authority.
 
 #### Sandbox RPC environment scrubbing
 
 Backend API credentials needed to provision remote infrastructure belong strictly in Zone 2 or in the driver subprocess's explicit `DriverEnv` -- never inside any sandbox. `pkg/sandboxdriver.SanitizeSandboxEnv` strips (and `ValidateSandboxEnv` / `RejectSecretEnv` rejects with `ErrSecretRejected` without echoing secret values) both:
-- **Forbidden key names:** host-auth and credential keys (`TAWL_AUTH_TOKEN`, `TAWL_TOKEN`, `AWS_*`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `GITHUB_TOKEN`, `GH_TOKEN`, `*_SECRET`, `*_PASSWORD`, `*_PRIVATE_KEY`, `*_ACCESS_KEY`, `KUBECONFIG`, `SSH_AUTH_SOCK`, plus concatenated, hyphenated, dotted, and trailing-digit variants such as `APIKEY`, `MYSECRET`, `MYTOKEN`, `AUTHORIZATION`, `*_PASSPHRASE`, `*_PWD` excluding `OLDPWD`, and `SECRET1`) while preserving safe runtime variables (`PATH`, `HOME`, `TMPDIR`, `PWD`, `OLDPWD`, `TOKENIZER_PARALLELISM`, `TAWL_WSD_*`, etc.).
+- **Forbidden key names:** host-auth and credential keys (`YOKE_AUTH_TOKEN`, `YOKE_TOKEN`, `AWS_*`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `GITHUB_TOKEN`, `GH_TOKEN`, `*_SECRET`, `*_PASSWORD`, `*_PRIVATE_KEY`, `*_ACCESS_KEY`, `KUBECONFIG`, `SSH_AUTH_SOCK`, plus concatenated, hyphenated, dotted, and trailing-digit variants such as `APIKEY`, `MYSECRET`, `MYTOKEN`, `AUTHORIZATION`, `*_PASSPHRASE`, `*_PWD` excluding `OLDPWD`, and `SECRET1`) while preserving safe runtime variables (`PATH`, `HOME`, `TMPDIR`, `PWD`, `OLDPWD`, `TOKENIZER_PARALLELISM`, `YOKE_WSD_*`, etc.).
 - **Forbidden value patterns:** known credential prefixes and formats (`sk-*`, `ghp_*`/`gho_*`/`ghs_*`/`ghu_*`/`ghr_*`, `github_pat_*`, `glpat-*`, `AKIA`/`ASIA` key IDs, `AIza*`, `xox[baprs]-*`, PEM private key headers, case-insensitive `Bearer ` tokens, and credentialed URIs `scheme://user:pass@host`).
 
 Scrubbing/rejection is enforced before `sandbox.create`, `exec.run`, `pty.open`, or `proc.spawn` frames leave the control plane. Conformant drivers also isolate sandbox process environments from the driver host environment.
@@ -159,7 +159,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/pkg/sandboxdriver/conformance"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver/conformance"
 )
 
 func TestDriverConformance(t *testing.T) {
@@ -187,21 +187,21 @@ The conformance suite verifies six core compliance areas plus four capability-ga
 
 ---
 
-## 7. Protocol compatibility policy (`tawl.sandbox.driver/v1`)
+## 7. Protocol compatibility policy (`yoke.sandbox.driver/v1`)
 
-Within `tawl.sandbox.driver/v1`, wire changes are **additive only**:
+Within `yoke.sandbox.driver/v1`, wire changes are **additive only**:
 - New optional request, response, or notification fields may be added; peers ignore unknown JSON fields.
 - New RPC methods or notification types must be gated behind explicit feature flags advertised in `driver.handshake` `capabilities` (and return `-32002` `ErrNotSupported`, or `-32601` Method Not Found on pre-existing drivers, when invoked against drivers that do not advertise the capability).
-- Removing existing fields or methods, narrowing accepted values, or changing the semantics of any existing field is a breaking change and requires bumping the negotiated protocol version to `tawl.sandbox.driver/v2`.
+- Removing existing fields or methods, narrowing accepted values, or changing the semantics of any existing field is a breaking change and requires bumping the negotiated protocol version to `yoke.sandbox.driver/v2`.
 
 ---
 
 ## 8. Workspace snapshot & rehydrate semantics
 
-Remote Mode A (`tawl-native`) workspaces snapshot at every completed turn boundary into Zone 1's private bare git store (`GitBundleStore`) and use one unified rehydrate path across idle sleep (`suspend_resume == false`), daemon restart, sandbox TTL expiry, and unexpected sandbox loss:
+Remote Mode A (`yoke-native`) workspaces snapshot at every completed turn boundary into Zone 1's private bare git store (`GitBundleStore`) and use one unified rehydrate path across idle sleep (`suspend_resume == false`), daemon restart, sandbox TTL expiry, and unexpected sandbox loss:
 
 - **Git history (`HEAD`, local branches, and tags) is preserved:** Each snapshot captures a verified git bundle of `--branches --tags HEAD` (rejecting `refs/replace/*` or unexpected refs) alongside the working-tree snapshot tree OID. On rehydrate into a fresh sandbox, `HEAD` (symbolic branch or detached commit) and local branches/tags are restored intact rather than flattened into a single commit.
 - **Uncommitted changes and untracked files stay uncommitted/untracked:** Working-tree differences relative to `HEAD^{tree}` (tracked edits, deletions, symlinks, and untracked files) are restored as a working-tree overlay on top of the checked-out `HEAD` -- never silently committed into `HEAD`.
-- **Cryptographic verification before destroy:** Idle sleep and graceful shutdown verify that the pinned Zone 1 snapshot ref (`refs/tawl/snapshots/<snapshot_id>`) and its git tree object resolve in Zone 1's private store before destroying any sandbox. Degraded or unsnapshotted sandboxes are preserved rather than blindly destroyed.
+- **Cryptographic verification before destroy:** Idle sleep and graceful shutdown verify that the pinned Zone 1 snapshot ref (`refs/yoke/snapshots/<snapshot_id>`) and its git tree object resolve in Zone 1's private store before destroying any sandbox. Degraded or unsnapshotted sandboxes are preserved rather than blindly destroyed.
 - **Non-git system state does not survive sleep/restart:** State outside the git workspace directory (installed OS packages, background processes, files in `/tmp` or `$HOME`) is ephemeral and does not survive idle sleep, daemon restart, or sandbox replacement.
 

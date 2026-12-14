@@ -1,14 +1,14 @@
 # Session Export and Import
 
-`tawl` supports exporting a settled `tawl-native` session into a portable,
-scrubbed `.tawlsession` archive and importing it into another `tawl` daemon.
+`yoke` supports exporting a settled `yoke-native` session into a portable,
+scrubbed `.yokesession` archive and importing it into another `yoke` daemon.
 The imported session is owned by the importing human principal, starts private
 and idle, and continues with the exported conversation history and workspace
 snapshot.
 
 ## Scope
 
-- Supported harness: `tawl-native` (sessions whose transcript lives in
+- Supported harness: `yoke-native` (sessions whose transcript lives in
   `session.db`). Exporting `claude-code` or `opencode` sessions is refused
   with an explicit error because those harnesses store transcripts outside
   `session.db`.
@@ -19,12 +19,12 @@ snapshot.
   checkpoint exists for turn `N`, export is refused (pass `--no-workspace` for
   transcript-only export or omit `--at-turn`).
 
-## Bundle Format (`.tawlsession`)
+## Bundle Format (`.yokesession`)
 
-A `.tawlsession` file is a gzip-compressed tar archive containing members in
+A `.yokesession` file is a gzip-compressed tar archive containing members in
 fixed order:
 
-1. `manifest.json`: format `tawl.session-bundle/v1`, `tawl` version, harness,
+1. `manifest.json`: format `yoke.session-bundle/v1`, `yoke` version, harness,
    cut (`turn_seq`, `run_id`), timestamp, free-text exporter display name (not
    a principal), source title, model, message/run counts, `spec_pin`,
    `scrub_report_sha256`, optional workspace metadata (`tree_oid`,
@@ -39,7 +39,7 @@ fixed order:
 4. `workspace.bundle` (optional, omitted when `--no-workspace` is set): a
    self-contained single-commit git bundle containing only the verified
    snapshot tree at the cut, gated by the spec `PathPolicy`, excluding
-   internal directories (`.tawl`, `.claude`, `.tawl-opencode`) and
+   internal directories (`.yoke`, `.claude`, `.yoke-opencode`) and
    `.gitignore`d files by default, and scanned blob by blob for secrets.
 5. `scrub-report.json`: deterministic redaction audit log listing member,
    location, category, placeholder (`[REDACTED:<category>:<n>]`), masked
@@ -53,7 +53,7 @@ Default size caps (enforced while streaming): 256 MiB total, 128 MiB for
 
 ```sh
 # 1. Stage the bundle and inspect the scrub + workspace preview (writes nothing to -o):
-tawl sessions export <session-id> -o handoff.tawlsession
+yoke sessions export <session-id> -o handoff.yokesession
 
 # Optional flags:
 #   --at-turn N            Cut after settled turn N (requires turn N checkpoint for workspace)
@@ -64,10 +64,10 @@ tawl sessions export <session-id> -o handoff.tawlsession
 #   --exporter-name <name> Free-text display name recorded in manifest.json
 
 # 2. After reviewing the preview, confirm and write the bundle to disk:
-tawl sessions export --confirm <staging-id> -o handoff.tawlsession
+yoke sessions export --confirm <staging-id> -o handoff.yokesession
 
 # Or preview and confirm in one command:
-tawl sessions export <session-id> --preview --yes -o handoff.tawlsession
+yoke sessions export <session-id> --preview --yes -o handoff.yokesession
 ```
 
 ### Preview Gate and Staging Expiry
@@ -93,7 +93,7 @@ blobs) is scrubbed before insertion:
 - Pattern and JSON-key scrub: AWS/Anthropic/OpenAI/Google/GitHub/Slack tokens,
   PEM private keys, URL credentials, Bearer headers, sensitive env assignments,
   CLI secret flags, hold IDs, sensitive JSON keys, and host paths.
-- Host-identity rewriting: daemon data dir -> `<tawl-data>`, `$HOME` -> `~`,
+- Host-identity rewriting: daemon data dir -> `<yoke-data>`, `$HOME` -> `~`,
   hostname -> `<host>`, and `local:uid=<N>` -> `local:exporter`.
 - Spill files referenced by `tool_executions.spill_path` are only inlined when
   they resolve inside `<data_dir>` up to 512 KiB; otherwise `spill_path` is
@@ -117,24 +117,24 @@ blobs) is scrubbed before insertion:
 ```sh
 # Import into an existing git repository (creates an isolated worktree without
 # modifying your current checkout):
-tawl sessions import handoff.tawlsession --repo /path/to/repo --spec worker
+yoke sessions import handoff.yokesession --repo /path/to/repo --spec worker
 
 # Import into a fresh git repository:
-tawl sessions import handoff.tawlsession --new-repo /path/to/new-repo --spec worker
+yoke sessions import handoff.yokesession --new-repo /path/to/new-repo --spec worker
 
 # Two-step bundled spec approval (first call prints the compiled policy diff and
 # bundled_pin; re-run with the exact pin after review):
-tawl sessions import handoff.tawlsession --new-repo /path/to/new-repo
-tawl sessions import handoff.tawlsession --new-repo /path/to/new-repo --accept-bundled-spec=<bundled_pin>
+yoke sessions import handoff.yokesession --new-repo /path/to/new-repo
+yoke sessions import handoff.yokesession --new-repo /path/to/new-repo --accept-bundled-spec=<bundled_pin>
 
 # Optionally override the imported session title:
-tawl sessions import handoff.tawlsession --new-repo /path/to/new-repo --spec worker --name "Review copy"
+yoke sessions import handoff.yokesession --new-repo /path/to/new-repo --spec worker --name "Review copy"
 ```
 
 After import, continue the session normally:
 
 ```sh
-tawl sessions send <new-session-id> "Continue from the previous turn."
+yoke sessions send <new-session-id> "Continue from the previous turn."
 ```
 
 ### Hostile-Input Defenses
@@ -176,7 +176,7 @@ Bundles are treated as untrusted input end to end:
   absolute or `..` paths, safe symlinks). If validation fails, the importer's
   `--repo` is never touched and zero objects or refs are written to it. Only
   after validation passes is a freshly rebuilt parentless commit of the
-  validated tree transferred into `refs/tawl/imports/<import-id>` and
+  validated tree transferred into `refs/yoke/imports/<import-id>` and
   materialized without running git checkout filters.
 - Atomic cleanup: if any validation or import step fails, all temporary files,
   persisted bundled spec blobs, git refs, worktrees, and database rows are

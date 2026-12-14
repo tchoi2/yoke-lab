@@ -12,8 +12,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 func TestReplayAllThreeWireProtocolsAndWarmCacheHitRate(t *testing.T) {

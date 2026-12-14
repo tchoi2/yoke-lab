@@ -148,7 +148,7 @@ func DefaultSessionConfig(model string) SessionConfig {
 		CompactPercent:     90,
 		ReloadPrompt:       true,
 		MemoryFile:         "MEMORY.md",
-		CompactPromptPath:  ".tawl/COMPACT.md",
+		CompactPromptPath:  ".yoke/COMPACT.md",
 		MaxToolRounds:      1024,
 		ProviderTimeoutSec: 600,
 		MaxOutputTokens:    65_536,
@@ -178,7 +178,7 @@ func (c *SessionConfig) Normalize() {
 		c.MemoryFile = "MEMORY.md"
 	}
 	if c.CompactPromptPath == "" {
-		c.CompactPromptPath = ".tawl/COMPACT.md"
+		c.CompactPromptPath = ".yoke/COMPACT.md"
 	}
 	if c.MaxToolRounds < 1 {
 		c.MaxToolRounds = 1024

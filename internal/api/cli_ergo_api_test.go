@@ -14,10 +14,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/orchestrator"
-	"github.com/tchoi2/tawl/internal/sessionmanager"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/orchestrator"
+	"github.com/tchoi2/yoke/internal/sessionmanager"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 func TestAPITargetResolverAndDestructivePrefixRejection(t *testing.T) {
@@ -47,7 +47,7 @@ func TestAPITargetResolverAndDestructivePrefixRejection(t *testing.T) {
 		t.Fatal(err)
 	}
 	ccAdp := &apiFakeAdapter{harnessID: "claude-code", steer: true}
-	natAdp := &apiFakeAdapter{harnessID: "tawl-native", steer: true}
+	natAdp := &apiFakeAdapter{harnessID: "yoke-native", steer: true}
 
 	orch, err := orchestrator.New(orchestrator.Config{
 		Store:        ds,
@@ -71,9 +71,9 @@ func TestAPITargetResolverAndDestructivePrefixRejection(t *testing.T) {
 	now := time.Now().UTC()
 	for _, a := range []store.Agent{
 		{ID: "agt_unique1234", Name: "alpha-cc", Kind: "worker", Harness: "claude-code", State: store.AgentStateSleeping, ActiveSessionID: "ses_alpha_001"},
-		{ID: "agt_ambig1111", Name: "dup-agent", Kind: "worker", Harness: "tawl-native", State: store.AgentStateSleeping},
-		{ID: "agt_ambig2222", Name: "dup-agent", Kind: "worker", Harness: "tawl-native", State: store.AgentStateSleeping},
-		{ID: "agt_nat_target", Name: "native-one", Kind: "worker", Harness: "tawl-native", State: store.AgentStateSleeping},
+		{ID: "agt_ambig1111", Name: "dup-agent", Kind: "worker", Harness: "yoke-native", State: store.AgentStateSleeping},
+		{ID: "agt_ambig2222", Name: "dup-agent", Kind: "worker", Harness: "yoke-native", State: store.AgentStateSleeping},
+		{ID: "agt_nat_target", Name: "native-one", Kind: "worker", Harness: "yoke-native", State: store.AgentStateSleeping},
 	} {
 		if err := ds.UpsertManagedAgent(a, "", workDir, now); err != nil {
 			t.Fatalf("UpsertManagedAgent(%s): %v", a.ID, err)
@@ -241,11 +241,11 @@ func TestAPITargetResolverAndDestructivePrefixRejection(t *testing.T) {
 		t.Fatalf("DeliverAgentInbox(CreateTask): got=%+v err=%v", deliv, err)
 	}
 
-	// 5. Hold on tawl-native refuses with 400 pointing to `tawl attach <id>`.
+	// 5. Hold on yoke-native refuses with 400 pointing to `yoke attach <id>`.
 	_, err = cli.AcquireAgentHold(ctx, "native-one", orchestrator.AcquireHoldRequest{})
 	var holdErr *APIError
-	if !errors.As(err, &holdErr) || holdErr.StatusCode != http.StatusBadRequest || !strings.Contains(holdErr.Message, "tawl attach agt_nat_target") {
-		t.Fatalf("expected 400 pointing to tawl attach for tawl-native, got %v", err)
+	if !errors.As(err, &holdErr) || holdErr.StatusCode != http.StatusBadRequest || !strings.Contains(holdErr.Message, "yoke attach agt_nat_target") {
+		t.Fatalf("expected 400 pointing to yoke attach for yoke-native, got %v", err)
 	}
 
 	// 6. Retire via exact name succeeds!
@@ -276,7 +276,7 @@ func TestAPIAgentLogsRedactsSensitivePayloadFields(t *testing.T) {
 
 	now := time.Now().UTC()
 	if err := ds.UpsertManagedAgent(store.Agent{
-		ID: "agt_log_1", Name: "logger", Kind: "worker", Harness: "tawl-native", State: store.AgentStateSleeping, ActiveSessionID: "ses_log_1",
+		ID: "agt_log_1", Name: "logger", Kind: "worker", Harness: "yoke-native", State: store.AgentStateSleeping, ActiveSessionID: "ses_log_1",
 	}, "", tmp, now); err != nil {
 		t.Fatal(err)
 	}
@@ -316,7 +316,7 @@ func TestAPIAgentLogsRedactsSensitivePayloadFields(t *testing.T) {
 	// Also seed an agent whose session.db does NOT exist and has a path-traversal NativeSessionID
 	// to verify S2: strictly read-only (never creates session.db) and rejects invalid NativeSessionID!
 	if err := ds.UpsertManagedAgent(store.Agent{
-		ID: "agt_missing_sess", Name: "missing-sess", Kind: "worker", Harness: "tawl-native", State: store.AgentStateSleeping, ActiveSessionID: "ses_never_created",
+		ID: "agt_missing_sess", Name: "missing-sess", Kind: "worker", Harness: "yoke-native", State: store.AgentStateSleeping, ActiveSessionID: "ses_never_created",
 	}, "", tmp, now); err != nil {
 		t.Fatal(err)
 	}

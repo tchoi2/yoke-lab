@@ -22,11 +22,11 @@ import (
 func TestValidateVirtualHost(t *testing.T) {
 	valid := []string{
 		DefaultVirtualHost,
-		"replay.tawl.internal",
-		"api-broker.tawl.internal",
-		"Broker.TAWL.Internal",
+		"replay.yoke.internal",
+		"api-broker.yoke.internal",
+		"Broker.YOKE.Internal",
 		"a1.b2.internal",
-		"broker.tawl.internal.",
+		"broker.yoke.internal.",
 	}
 	for _, h := range valid {
 		if err := ValidateVirtualHost(h); err != nil {
@@ -58,14 +58,14 @@ func TestValidateVirtualHost(t *testing.T) {
 		"ip6-localhost",
 		"ip6-loopback",
 		"broker host",
-		" broker.tawl.internal",
-		"broker.tawl.internal ",
+		" broker.yoke.internal",
+		"broker.yoke.internal ",
 		"broker\nhost",
 		"broker\thost",
-		"broker.tawl.internal:18080",
-		"http://broker.tawl.internal",
-		"-bad.tawl.internal",
-		"bad-.tawl.internal",
+		"broker.yoke.internal:18080",
+		"http://broker.yoke.internal",
+		"-bad.yoke.internal",
+		"bad-.yoke.internal",
 		"a..b.internal",
 		".leading.internal",
 	}
@@ -81,7 +81,7 @@ func TestProxyEnv(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ProxyEnv default: %v", err)
 	}
-	wantURL := "http://broker.tawl.internal:18080"
+	wantURL := "http://broker.yoke.internal:18080"
 	for _, k := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} {
 		if env[k] != wantURL {
 			t.Fatalf("env[%q] = %q, want %q", k, env[k], wantURL)
@@ -94,11 +94,11 @@ func TestProxyEnv(t *testing.T) {
 		}
 	}
 
-	custom, err := ProxyEnv("Custom.Tawl.Internal", 19090)
+	custom, err := ProxyEnv("Custom.Yoke.Internal", 19090)
 	if err != nil {
 		t.Fatalf("ProxyEnv custom: %v", err)
 	}
-	if custom["HTTP_PROXY"] != "http://custom.tawl.internal:19090" {
+	if custom["HTTP_PROXY"] != "http://custom.yoke.internal:19090" {
 		t.Fatalf("custom HTTP_PROXY = %q", custom["HTTP_PROXY"])
 	}
 
@@ -109,8 +109,8 @@ func TestProxyEnv(t *testing.T) {
 		{"127.0.0.1", 18080},
 		{"localhost", 18080},
 		{"::1", 18080},
-		{"broker.tawl.internal", 70000},
-		{"broker.tawl.internal", -1},
+		{"broker.yoke.internal", 70000},
+		{"broker.yoke.internal", -1},
 	} {
 		if _, err := ProxyEnv(bad.host, bad.port); err == nil {
 			t.Fatalf("ProxyEnv(%q, %d) = nil, want error", bad.host, bad.port)
@@ -205,7 +205,7 @@ func TestEgressBrokerAllowlistVirtualRoutesAndStreaming(t *testing.T) {
 		},
 		DefaultUpstream: httpUpURL,
 		VirtualRoutes: map[string]*url.URL{
-			"replay.tawl.internal": httpUpURL,
+			"replay.yoke.internal": httpUpURL,
 		},
 		lookupIP: func(_ context.Context, host string) ([]netip.Addr, error) {
 			switch host {
@@ -243,26 +243,26 @@ func TestEgressBrokerAllowlistVirtualRoutesAndStreaming(t *testing.T) {
 		t.Fatalf("socket mode = %#o, want 0600", fi.Mode().Perm())
 	}
 
-	// (a) Forward HTTP to VirtualRoute (replay.tawl.internal).
-	status, full := sendRawOverUnix(t, sockPath, "POST http://replay.tawl.internal/v1/chat/completions HTTP/1.1\r\nHost: replay.tawl.internal\r\nConnection: close\r\n\r\n")
+	// (a) Forward HTTP to VirtualRoute (replay.yoke.internal).
+	status, full := sendRawOverUnix(t, sockPath, "POST http://replay.yoke.internal/v1/chat/completions HTTP/1.1\r\nHost: replay.yoke.internal\r\nConnection: close\r\n\r\n")
 	if !strings.Contains(status, "200") || !strings.Contains(full, "ok:POST:/v1/chat/completions") {
 		t.Fatalf("virtual route forward failed: status=%q full=%q", status, full)
 	}
 
 	// (b) Origin-form HTTP with Host matching VirtualRoute.
-	status, full = sendRawOverUnix(t, sockPath, "GET /v1/models HTTP/1.1\r\nHost: replay.tawl.internal\r\nConnection: close\r\n\r\n")
+	status, full = sendRawOverUnix(t, sockPath, "GET /v1/models HTTP/1.1\r\nHost: replay.yoke.internal\r\nConnection: close\r\n\r\n")
 	if !strings.Contains(status, "200") || !strings.Contains(full, "ok:GET:/v1/models") {
 		t.Fatalf("virtual route origin-form failed: status=%q full=%q", status, full)
 	}
 
 	// (c) Origin-form HTTP targeting broker DefaultUpstream directly.
-	status, full = sendRawOverUnix(t, sockPath, "POST /v1/messages HTTP/1.1\r\nHost: broker.tawl.internal:18080\r\nConnection: close\r\n\r\n")
+	status, full = sendRawOverUnix(t, sockPath, "POST /v1/messages HTTP/1.1\r\nHost: broker.yoke.internal:18080\r\nConnection: close\r\n\r\n")
 	if !strings.Contains(status, "200") || !strings.Contains(full, "ok:POST:/v1/messages") {
 		t.Fatalf("default upstream origin-form failed: status=%q full=%q", status, full)
 	}
 
 	// (d) Absolute-form HTTP targeting broker's own virtual host routes to DefaultUpstream.
-	status, full = sendRawOverUnix(t, sockPath, "POST http://broker.tawl.internal:18080/v1/messages HTTP/1.1\r\nHost: broker.tawl.internal:18080\r\nConnection: close\r\n\r\n")
+	status, full = sendRawOverUnix(t, sockPath, "POST http://broker.yoke.internal:18080/v1/messages HTTP/1.1\r\nHost: broker.yoke.internal:18080\r\nConnection: close\r\n\r\n")
 	if !strings.Contains(status, "200") || !strings.Contains(full, "ok:POST:/v1/messages") {
 		t.Fatalf("default upstream absolute-form failed: status=%q full=%q", status, full)
 	}
@@ -333,7 +333,7 @@ func TestEgressBrokerAllowlistVirtualRoutesAndStreaming(t *testing.T) {
 
 	// (h) Unbuffered SSE streaming through broker (chunk1 must arrive BEFORE chunkGate closes).
 	sseClient := NewUnixHTTPClient(sockPath, 0)
-	req, err := http.NewRequest(http.MethodGet, "http://replay.tawl.internal/sse", nil)
+	req, err := http.NewRequest(http.MethodGet, "http://replay.yoke.internal/sse", nil)
 	if err != nil {
 		t.Fatalf("new sse req: %v", err)
 	}
@@ -387,7 +387,7 @@ func TestEgressBrokerDefaultDenyWithoutDefaultUpstream(t *testing.T) {
 	}
 	defer func() { _ = b.Close() }()
 
-	st, _ := sendRawOverUnix(t, sockPath, "GET /v1/messages HTTP/1.1\r\nHost: broker.tawl.internal:18080\r\nConnection: close\r\n\r\n")
+	st, _ := sendRawOverUnix(t, sockPath, "GET /v1/messages HTTP/1.1\r\nHost: broker.yoke.internal:18080\r\nConnection: close\r\n\r\n")
 	if !strings.Contains(st, "403") {
 		t.Fatalf("origin-form without DefaultUpstream: got %q, want 403", st)
 	}
@@ -552,12 +552,12 @@ func TestInboundUnixClientStreamingAndWaitReady(t *testing.T) {
 
 	waitCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := WaitInboundReady(waitCtx, sockPath, "http://inbound.tawl.internal/health"); err != nil {
+	if err := WaitInboundReady(waitCtx, sockPath, "http://inbound.yoke.internal/health"); err != nil {
 		t.Fatalf("WaitInboundReady: %v", err)
 	}
 
 	cli := NewUnixHTTPClient(sockPath, 5*time.Second)
-	resp, err := cli.Post("http://inbound.tawl.internal/api/test", "text/plain", strings.NewReader("payload"))
+	resp, err := cli.Post("http://inbound.yoke.internal/api/test", "text/plain", strings.NewReader("payload"))
 	if err != nil {
 		t.Fatalf("Post over unix: %v", err)
 	}
@@ -569,7 +569,7 @@ func TestInboundUnixClientStreamingAndWaitReady(t *testing.T) {
 
 	// Verify streaming with timeout == 0.
 	sseCli := NewUnixHTTPClient(sockPath, 0)
-	sresp, err := sseCli.Get("http://inbound.tawl.internal/stream")
+	sresp, err := sseCli.Get("http://inbound.yoke.internal/stream")
 	if err != nil {
 		t.Fatalf("Get stream over unix: %v", err)
 	}

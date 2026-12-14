@@ -8,8 +8,8 @@ import (
 	"os"
 	"strings"
 
-	"github.com/tchoi2/tawl/internal/authz"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/authz"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 func (s *Server) resolveAgentOwner(agentID string) string {

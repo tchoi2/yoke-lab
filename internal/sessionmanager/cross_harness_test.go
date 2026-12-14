@@ -10,13 +10,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/adapter/opencode"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/orchestrator"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/tools"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/adapter/opencode"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/orchestrator"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/tools"
 )
 
 type crossTestProv struct{}
@@ -48,12 +48,12 @@ func TestModeASessionCreateDelegatesCrossHarnessToOpenCodeNoCredLeakAndCappedRep
 		t.Fatal(err)
 	}
 	// Permissive I0 worker spec allowing bash so the real fake-opencode worker can run the env-leak probe script.
-	probeSpec := `api_version = "fabric.tawl/v1"
+	probeSpec := `api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 [metadata]
 name = "oc-probe-worker"
 [execution]
-harnesses = ["opencode", "tawl-native"]
+harnesses = ["opencode", "yoke-native"]
 min_isolation = "I0"
 may_spawn = false
 [execution.budget]
@@ -75,7 +75,7 @@ allow = ["read", "bash"]
 	t.Setenv("OPENAI_API_KEY", "sk-openai-parent-secret")
 	t.Setenv("GEMINI_API_KEY", "AIza-parent-secret")
 	t.Setenv("OPENCODE_SERVER_PASSWORD", "parent-oc-password-secret")
-	t.Setenv("TAWL_TOKEN", "parent-tawl-token-secret")
+	t.Setenv("YOKE_TOKEN", "parent-yoke-token-secret")
 
 	cfg := config.Default()
 	cfg.DataDir = filepath.Join(tmp, "data")
@@ -152,7 +152,7 @@ allow = ["read", "bash"]
 		t.Fatal("orchestrator did not acquire leader")
 	}
 
-	// Create a Mode A parent session (harness="tawl").
+	// Create a Mode A parent session (harness="yoke").
 	parentMeta, err := mgr.CreateSession(CreateSessionReq{
 		ID:    "ses-modea-parent",
 		Title: "Mode A Parent",
@@ -172,8 +172,8 @@ PARENT_OC_MATCH="no"
 if [ "$OPENCODE_SERVER_PASSWORD" = "parent-oc-password-secret" ]; then
   PARENT_OC_MATCH="LEAKED"
 fi
-printf "ANTH=%s|OPENAI=%s|GEMINI=%s|TAWL=%s|PARENT_OC_MATCH=%s\n" \
-  "$ANTHROPIC_API_KEY" "$OPENAI_API_KEY" "$GEMINI_API_KEY" "$TAWL_TOKEN" "$PARENT_OC_MATCH" > "$OUT"
+printf "ANTH=%s|OPENAI=%s|GEMINI=%s|YOKE=%s|PARENT_OC_MATCH=%s\n" \
+  "$ANTHROPIC_API_KEY" "$OPENAI_API_KEY" "$GEMINI_API_KEY" "$YOKE_TOKEN" "$PARENT_OC_MATCH" > "$OUT"
 cat "$OUT"
 head -c 4500 /dev/zero | tr '\0' 'X'
 `
@@ -235,7 +235,7 @@ head -c 4500 /dev/zero | tr '\0' 'X'
 		t.Fatalf("probe output not written: %v", err)
 	}
 	gotProbe := strings.TrimSpace(string(probeBytes))
-	if gotProbe != "ANTH=|OPENAI=|GEMINI=|TAWL=|PARENT_OC_MATCH=no" {
+	if gotProbe != "ANTH=|OPENAI=|GEMINI=|YOKE=|PARENT_OC_MATCH=no" {
 		t.Fatalf("CREDENTIAL LEAK DETECTED across harnesses! got %q", gotProbe)
 	}
 

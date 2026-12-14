@@ -17,20 +17,20 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/authz"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/engine"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/redact"
-	"github.com/tchoi2/tawl/internal/sandbox"
-	"github.com/tchoi2/tawl/internal/spec"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/templates"
-	"github.com/tchoi2/tawl/internal/tools"
-	"github.com/tchoi2/tawl/internal/tracker"
-	"github.com/tchoi2/tawl/internal/workspace"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/authz"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/engine"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/redact"
+	"github.com/tchoi2/yoke/internal/sandbox"
+	"github.com/tchoi2/yoke/internal/spec"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/templates"
+	"github.com/tchoi2/yoke/internal/tools"
+	"github.com/tchoi2/yoke/internal/tracker"
+	"github.com/tchoi2/yoke/internal/workspace"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
 )
 
 const MaxNoticeBytes = 2048
@@ -525,7 +525,7 @@ func (m *Manager) checkUntrackedModelBudget(ctx context.Context, sessionID, pare
 	}
 	if perTurn {
 		warn := fmt.Sprintf("model %q has unknown pricing running under configured budget (%s) with allow_untracked_cost=true", mod, budgetReason)
-		fmt.Fprintf(os.Stderr, "tawl: WARNING: session %s: %s\n", sessionID, warn)
+		fmt.Fprintf(os.Stderr, "yoke: WARNING: session %s: %s\n", sessionID, warn)
 		if m.daemon != nil && strings.TrimSpace(sessionID) != "" {
 			_, _ = m.daemon.RecordAgentEvent(sessionID, "untracked_cost.warning", warn, time.Now().UTC())
 		}
@@ -934,7 +934,7 @@ func (m *Manager) runActorLoop(act *sessionActor) {
 						AgentID:     meta.ID,
 						TaskID:      activeFoundingTask.ID,
 						SessionID:   meta.ID,
-						Harness:     "tawl",
+						Harness:     "yoke",
 						Trusted:     true,
 						PayloadJSON: string(donePayload),
 					})
@@ -1091,7 +1091,7 @@ func (m *Manager) CreateSession(req CreateSessionReq, fromAgentAPI bool) (store.
 		kind = templates.KindForTemplate(req.Template)
 	}
 
-	// Bots (e.g. Chief-of-Staff) are pinned by default per .tawl/session.json!
+	// Bots (e.g. Chief-of-Staff) are pinned by default per .yoke/session.json!
 	pinned := kind == store.KindBot || req.Template == "chief-of-staff" || id == "cos"
 	if botManifest != nil {
 		pinned = botManifest.Pinned
@@ -1132,7 +1132,7 @@ func (m *Manager) CreateSession(req CreateSessionReq, fromAgentAPI bool) (store.
 		if fromAgentAPI {
 			for _, spec := range catalog {
 				if strings.EqualFold(spec.ID, model) && !spec.Available {
-					return store.SessionMeta{}, fmt.Errorf("cannot create session with model %q: %s API key is not configured yet (add via Web UI 🔑 Add API Keys or `tawl setup`)", model, strings.ToUpper(spec.Provider))
+					return store.SessionMeta{}, fmt.Errorf("cannot create session with model %q: %s API key is not configured yet (add via Web UI 🔑 Add API Keys or `yoke setup`)", model, strings.ToUpper(spec.Provider))
 				}
 			}
 		}
@@ -1160,7 +1160,7 @@ func (m *Manager) CreateSession(req CreateSessionReq, fromAgentAPI bool) (store.
 	scfg.ReloadPrompt = m.cfg.ReloadPrompt
 	scfg.MemoryFile = m.cfg.MemoryFile
 
-	// Apply .tawl/session.json settings when creating a bot from template
+	// Apply .yoke/session.json settings when creating a bot from template
 	if botManifest != nil {
 		scfg.ReloadPrompt = botManifest.ReloadPrompt
 		if len(botManifest.MemoryFiles) > 0 {
@@ -1334,7 +1334,7 @@ func (m *Manager) CreateSession(req CreateSessionReq, fromAgentAPI bool) (store.
 		AgentID:     meta.ID,
 		TaskID:      foundingTaskID,
 		SessionID:   meta.ID,
-		Harness:     "tawl",
+		Harness:     "yoke",
 		Trusted:     true,
 		PayloadJSON: string(spawnPayload),
 	})
@@ -1417,7 +1417,7 @@ func (m *Manager) createGitWorktree(repoDir, sessionID string) (string, string, 
 	if err := os.MkdirAll(filepath.Dir(wtDir), 0o755); err != nil {
 		return "", "", err
 	}
-	branch := "tawl/" + sessionID
+	branch := "yoke/" + sessionID
 	var addOut []byte
 	err = workspace.WithRepoWorktreeLock(repoRoot, func() error {
 		addCmd := exec.Command("git", "-C", repoRoot, "worktree", "add", "-b", branch, wtDir, "HEAD")

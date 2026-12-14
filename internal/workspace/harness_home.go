@@ -20,12 +20,12 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/tchoi2/tawl/internal/executor"
+	"github.com/tchoi2/yoke/internal/executor"
 )
 
 const (
 	// DefaultRemoteHarnessHomeDir is the isolated per-agent HOME inside remote sandboxes.
-	DefaultRemoteHarnessHomeDir = "/tmp/.tawl/home"
+	DefaultRemoteHarnessHomeDir = "/tmp/.yoke/home"
 
 	harnessHomeMaxEntries        = 50000
 	harnessHomeChunkBytes        = 512 * 1024
@@ -36,7 +36,7 @@ const (
 )
 
 // HarnessHomeEntry describes one regular file, directory, or symlink inside an
-// agent's isolated remote harness home (/tmp/.tawl/home). Stored strictly in
+// agent's isolated remote harness home (/tmp/.yoke/home). Stored strictly in
 // Zone 1 as a separate manifest root, never inside the workspace git tree.
 type HarnessHomeEntry struct {
 	Path          string `json:"path"`
@@ -123,9 +123,9 @@ func validateRemoteHarnessHomeDir(dir string) (string, error) {
 }
 
 // ResolveRemoteHarnessHomeDir determines the isolated per-sandbox harness home path.
-// On real container/VM sandboxes (TMPDIR unset or "/tmp") this returns "/tmp/.tawl/home".
+// On real container/VM sandboxes (TMPDIR unset or "/tmp") this returns "/tmp/.yoke/home".
 // On host-process test drivers with per-sandbox TMPDIR (e.g. fakedriver), this returns
-// "$TMPDIR/.tawl/home" so parallel test sandboxes never share host /tmp state.
+// "$TMPDIR/.yoke/home" so parallel test sandboxes never share host /tmp state.
 func (b *GitBundleStore) ResolveRemoteHarnessHomeDir(ctx context.Context, execClient executor.WorkspaceExecutor) (string, error) {
 	if execClient == nil {
 		return "", fmt.Errorf("%w: executor is required", ErrInvalidRequest)
@@ -136,7 +136,7 @@ func (b *GitBundleStore) ResolveRemoteHarnessHomeDir(ctx context.Context, execCl
 	resp, err := execClient.Exec(ctx, executor.ExecReq{
 		Argv: []string{
 			"sh", "-c",
-			`t="${TMPDIR:-/tmp}"; if [ -z "$t" ] || [ "$t" = "/tmp" ]; then printf '/tmp/.tawl/home'; else printf '%s/.tawl/home' "${t%/}"; fi`,
+			`t="${TMPDIR:-/tmp}"; if [ -z "$t" ] || [ "$t" = "/tmp" ]; then printf '/tmp/.yoke/home'; else printf '%s/.yoke/home' "${t%/}"; fi`,
 		},
 		Timeout: 10 * time.Second,
 	})
@@ -575,7 +575,7 @@ func runPortableHarnessHomeScript(
 	// Dispatch to python3 if available, else node (always present in Mode B images).
 	shell := `if command -v python3 >/dev/null 2>&1; then py="$1"; shift; shift; exec python3 -c "$py" "$@"; elif command -v node >/dev/null 2>&1; then shift; js="$1"; shift; exec node -e "$js" "$@"; else echo "neither python3 nor node found inside sandbox" >&2; exit 127; fi`
 	argv := make([]string, 0, 5+len(args))
-	argv = append(argv, "sh", "-c", shell, "tawl-hh", pyScript, nodeScript)
+	argv = append(argv, "sh", "-c", shell, "yoke-hh", pyScript, nodeScript)
 	argv = append(argv, args...)
 	resp, err := execClient.Exec(ctx, executor.ExecReq{
 		Argv:           argv,
@@ -803,7 +803,7 @@ func readZone1Blob(ctx context.Context, blobsDir, expectedSHA string, maxBytes i
 	return out, nil
 }
 
-// SnapshotHarnessHome captures an agent's isolated remote harness home (/tmp/.tawl/home)
+// SnapshotHarnessHome captures an agent's isolated remote harness home (/tmp/.yoke/home)
 // as its OWN separate manifest root in Zone 1 (strictly outside the workspace tree so it
 // never appears in workspace diff or promote), transferring only missing content-addressed
 // blobs and verifying every SHA-256 digest in Zone 1.
@@ -1288,7 +1288,7 @@ func (b *GitBundleStore) InitOrRehydrateHarnessHome(
 		Argv: []string{
 			"sh", "-c",
 			`if [ -e "$1" ] || [ -L "$1" ]; then chmod -R u+rwx -- "$1" 2>/dev/null || true; rm -rf -- "$1"; fi && mkdir -p -m 0700 -- "$1" "$1/.claude" "$1/.config" "$1/.local/share"`,
-			"tawl-hh-init", cleanHome,
+			"yoke-hh-init", cleanHome,
 		},
 		Timeout: 15 * time.Second,
 	})

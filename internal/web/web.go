@@ -17,15 +17,15 @@ import (
 	"unicode"
 
 	"github.com/google/uuid"
-	"github.com/tchoi2/tawl/internal/api"
-	"github.com/tchoi2/tawl/internal/authz"
-	"github.com/tchoi2/tawl/internal/c9ingest"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/orchestrator"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/sessionmanager"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/templates"
+	"github.com/tchoi2/yoke/internal/api"
+	"github.com/tchoi2/yoke/internal/authz"
+	"github.com/tchoi2/yoke/internal/c9ingest"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/orchestrator"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/sessionmanager"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/templates"
 )
 
 //go:embed templates/*.html static/*
@@ -216,7 +216,7 @@ func ListenWarning(cfg config.Config) string {
 	if host == "localhost" || cfg.AuthToken != "" || len(cfg.TrustedCIDRs) > 0 {
 		return ""
 	}
-	return fmt.Sprintf("WARNING: listening on %s with no auth_token: remote clients will be refused. Set TAWL_AUTH_TOKEN (or auth_token in config) to allow remote access.", cfg.ListenAddr)
+	return fmt.Sprintf("WARNING: listening on %s with no auth_token: remote clients will be refused. Set YOKE_AUTH_TOKEN (or auth_token in config) to allow remote access.", cfg.ListenAddr)
 }
 
 func (s *Server) hostAndAuthGuard(next http.Handler) http.Handler {
@@ -271,14 +271,14 @@ func (s *Server) hostAndAuthGuard(next http.Handler) http.Handler {
 			}
 			if qTok := r.URL.Query().Get("token"); qTok != "" && subtle.ConstantTimeCompare([]byte(qTok), []byte(s.cfg.AuthToken)) == 1 {
 				http.SetCookie(w, &http.Cookie{
-					Name:     "tawl_auth",
+					Name:     "yoke_auth",
 					Value:    s.cfg.AuthToken,
 					Path:     "/",
 					HttpOnly: true,
 					SameSite: http.SameSiteLaxMode,
 				})
 			} else {
-				cookie, cerr := r.Cookie("tawl_auth")
+				cookie, cerr := r.Cookie("yoke_auth")
 				validCookie := cerr == nil && subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(s.cfg.AuthToken)) == 1
 				if !validCookie && !authedBearer {
 					http.Error(w, "Unauthorized (provide ?token=... or Authorization: Bearer)", http.StatusUnauthorized)
@@ -932,7 +932,7 @@ func (s *Server) requireUISessionOrBearer(w http.ResponseWriter, r *http.Request
 	if sess, ok := s.validUISession(r); ok {
 		return p, &sess, true
 	}
-	http.Error(w, "Unauthorized: run 'tawl web' to sign in", http.StatusUnauthorized)
+	http.Error(w, "Unauthorized: run 'yoke web' to sign in", http.StatusUnauthorized)
 	return p, nil, false
 }
 
@@ -951,10 +951,10 @@ func (s *Server) authorizeSensitiveUIHuman(w http.ResponseWriter, r *http.Reques
 	}
 	sess, ok := s.validUISession(r)
 	if !ok {
-		http.Error(w, "Unauthorized: run 'tawl web' to sign in", http.StatusUnauthorized)
+		http.Error(w, "Unauthorized: run 'yoke web' to sign in", http.StatusUnauthorized)
 		return p, false
 	}
-	csrf := strings.TrimSpace(r.Header.Get("X-Tawl-UI-CSRF"))
+	csrf := strings.TrimSpace(r.Header.Get("X-Yoke-UI-CSRF"))
 	if csrf == "" {
 		_ = r.ParseForm()
 		csrf = strings.TrimSpace(r.FormValue("ui_csrf"))
@@ -979,13 +979,13 @@ func (s *Server) handleUILogin(w http.ResponseWriter, r *http.Request) {
 		var ok bool
 		owner, ok = s.auth.ConsumeLoginNonce(nonce)
 		if !ok {
-			http.Error(w, "Unauthorized: login nonce is invalid, already used, or expired (run 'tawl web' for a fresh link)", http.StatusUnauthorized)
+			http.Error(w, "Unauthorized: login nonce is invalid, already used, or expired (run 'yoke web' for a fresh link)", http.StatusUnauthorized)
 			return
 		}
 	} else if s.isAuthenticatedBearer(r) {
 		owner = p.EffectiveOwner()
 	} else {
-		http.Error(w, "Unauthorized: missing login nonce (run 'tawl web' in your terminal to sign in)", http.StatusUnauthorized)
+		http.Error(w, "Unauthorized: missing login nonce (run 'yoke web' in your terminal to sign in)", http.StatusUnauthorized)
 		return
 	}
 	if owner == "" {
@@ -1032,7 +1032,7 @@ const signInPageHTML = `<!DOCTYPE html>
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Sign in to TAWL</title>
+  <title>Sign in to YOKE</title>
   <style>
     body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #FAF9F5; color: #1E1D1B; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; }
     .card { background: #FFFFFF; border: 1px solid #E5E2DA; border-radius: 14px; padding: 28px 32px; max-width: 440px; box-shadow: 0 4px 18px rgba(0,0,0,0.06); }
@@ -1043,9 +1043,9 @@ const signInPageHTML = `<!DOCTYPE html>
 </head>
 <body>
   <div class="card">
-    <h1>Sign in to TAWL</h1>
+    <h1>Sign in to YOKE</h1>
     <p>Web UI sessions are minted over the local Unix socket to protect your workspace from unauthenticated local processes.</p>
-    <p>Run <code>tawl web</code> in your terminal and open the single-use login URL it prints (valid for 60 seconds).</p>
+    <p>Run <code>yoke web</code> in your terminal and open the single-use login URL it prints (valid for 60 seconds).</p>
   </div>
 </body>
 </html>
@@ -1072,7 +1072,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p := s.principalForUI(r)
-	// GET / NEVER issues a cookie. Without a valid signed-in UI session (minted via `tawl web` ->
+	// GET / NEVER issues a cookie. Without a valid signed-in UI session (minted via `yoke web` ->
 	// `/ui/login?nonce=...` or Bearer), render a zero-data sign-in page.
 	if p.IsAgent() {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")

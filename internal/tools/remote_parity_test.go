@@ -14,10 +14,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/executor"
-	"github.com/tchoi2/tawl/internal/sandbox"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/internal/executor"
+	"github.com/tchoi2/yoke/internal/sandbox"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
 )
 
 type stubFile struct {
@@ -320,8 +320,8 @@ func TestRemoteBashTimeoutBoundsSpillAndEnvScrub(t *testing.T) {
 	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-host-secret")
 	t.Setenv("OPENAI_API_KEY", "sk-openai-host-secret")
 	t.Setenv("GEMINI_API_KEY", "AIza-host-secret-1234567890abcdef")
-	t.Setenv("TAWL_AUTH_TOKEN", "daemon-auth-secret")
-	t.Setenv("TAWL_SOCKET", "/run/tawl/api.sock")
+	t.Setenv("YOKE_AUTH_TOKEN", "daemon-auth-secret")
+	t.Setenv("YOKE_SOCKET", "/run/yoke/api.sock")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "aws-secret")
 
 	spillDir := t.TempDir()
@@ -345,12 +345,12 @@ func TestRemoteBashTimeoutBoundsSpillAndEnvScrub(t *testing.T) {
 	if stub.lastExec.Cwd != "pkg/sub" {
 		t.Fatalf("unexpected Exec Cwd: %q", stub.lastExec.Cwd)
 	}
-	for _, forbidden := range []string{"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "TAWL_AUTH_TOKEN", "TAWL_SOCKET", "AWS_SECRET_ACCESS_KEY", "TAWL_AGENT_TOKEN"} {
+	for _, forbidden := range []string{"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "YOKE_AUTH_TOKEN", "YOKE_SOCKET", "AWS_SECRET_ACCESS_KEY", "YOKE_AGENT_TOKEN"} {
 		if _, found := stub.lastExec.Env[forbidden]; found {
 			t.Fatalf("forbidden env %q leaked into remote ExecReq.Env: %+v", forbidden, stub.lastExec.Env)
 		}
 	}
-	if stub.lastExec.Env["TAWL_AGENT_PROCESS"] != "1" || stub.lastExec.Env["TAWL_SESSION_ID"] != "ses_remote_bash" {
+	if stub.lastExec.Env["YOKE_AGENT_PROCESS"] != "1" || stub.lastExec.Env["YOKE_SESSION_ID"] != "ses_remote_bash" {
 		t.Fatalf("expected non-secret session markers in ExecReq.Env, got %+v", stub.lastExec.Env)
 	}
 

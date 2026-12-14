@@ -13,17 +13,17 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/sessionmanager"
-	"github.com/tchoi2/tawl/internal/spec"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/sessionmanager"
+	"github.com/tchoi2/yoke/internal/spec"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 func newTestSpecsServer(t *testing.T, specsDir string) (*httptest.Server, *Client, *sessionmanager.Manager) {
 	t.Helper()
 	tmp := t.TempDir()
-	t.Setenv("TAWL_HOME", tmp)
+	t.Setenv("YOKE_HOME", tmp)
 
 	cfg := config.Default()
 	cfg.DataDir = filepath.Join(tmp, "data")
@@ -70,7 +70,7 @@ name = "custom-reviewer"
 description = "Repo-specific security reviewer"
 
 [execution]
-harnesses = ["claude-code", "opencode", "tawl-native"]
+harnesses = ["claude-code", "opencode", "yoke-native"]
 default_model = "sonnet"
 min_isolation = "I0"
 may_spawn = false
@@ -97,8 +97,8 @@ deny = ["write", "edit"]
 	}
 	for _, args := range [][]string{
 		{"init"},
-		{"config", "user.email", "test@tawl.local"},
-		{"config", "user.name", "TAWL Test"},
+		{"config", "user.email", "test@yoke.local"},
+		{"config", "user.name", "YOKE Test"},
 		{"add", "custom-reviewer.toml"},
 		{"commit", "-m", "initial custom spec"},
 	} {
@@ -236,7 +236,7 @@ deny = ["write", "edit"]
 	}
 	dirtyLocal, err := cli.CompileSpec(ctx, spec.CompileRequest{
 		SpecRef: "custom-reviewer",
-		Harness: "tawl-native",
+		Harness: "yoke-native",
 		Remote:  false,
 	})
 	if err != nil {
@@ -247,7 +247,7 @@ deny = ["write", "edit"]
 	}
 	if code := postJSONStatus(t, ts.URL+"/v1/specs/compile", spec.CompileRequest{
 		SpecRef: "custom-reviewer",
-		Harness: "tawl-native",
+		Harness: "yoke-native",
 		Remote:  true,
 	}); code != http.StatusBadRequest {
 		t.Fatalf("dirty remote compile status=%d, want 400", code)
@@ -256,7 +256,7 @@ deny = ["write", "edit"]
 
 func TestSpecBlobsFullDaemonRestartResolution(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("TAWL_HOME", tmp)
+	t.Setenv("YOKE_HOME", tmp)
 
 	specsRepo := filepath.Join(tmp, "specs-repo")
 	if err := os.MkdirAll(specsRepo, 0o755); err != nil {
@@ -269,7 +269,7 @@ name = "release-reviewer"
 description = "Release reviewer v1"
 
 [execution]
-harnesses = ["tawl-native"]
+harnesses = ["yoke-native"]
 min_isolation = "I0"
 may_spawn = false
 
@@ -288,8 +288,8 @@ trimmed = true
 		}
 	}
 	runRepoGit("init")
-	runRepoGit("config", "user.email", "test@tawl.local")
-	runRepoGit("config", "user.name", "TAWL Test")
+	runRepoGit("config", "user.email", "test@yoke.local")
+	runRepoGit("config", "user.name", "YOKE Test")
 	runRepoGit("add", "release-reviewer.toml")
 	runRepoGit("commit", "-m", "v1 spec")
 
@@ -412,7 +412,7 @@ func TestSubmitRoutesThroughSingleInboxWithZeroDebounceAndIdempotency(t *testing
 	// cleanly into daemon.db inbox (queued for orchestrator reconciler) with 0ms debounce.
 	now := time.Now().UTC()
 	if err := ds.UpsertManagedAgent(store.Agent{
-		ID: "agt-orch-1", Name: "orch-worker", Kind: "worker", Harness: "tawl-native", State: store.AgentStateSleeping,
+		ID: "agt-orch-1", Name: "orch-worker", Kind: "worker", Harness: "yoke-native", State: store.AgentStateSleeping,
 	}, "", t.TempDir(), now); err != nil {
 		t.Fatal(err)
 	}

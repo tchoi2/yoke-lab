@@ -1,18 +1,18 @@
 ---
 type: architecture
-title: tawl architecture overview
-description: Hub for tawl's target multi-harness control plane and current-state inventory. Covers motivation, design principles with today's status, functional layers, trust zones, all 15 components, the 6 extension seams, roadmap and v1 cut, and links to every sibling architecture doc.
+title: yoke architecture overview
+description: Hub for yoke's target multi-harness control plane and current-state inventory. Covers motivation, design principles with today's status, functional layers, trust zones, all 15 components, the 6 extension seams, roadmap and v1 cut, and links to every sibling architecture doc.
 status: draft
 audience: eng
 scope: public
 drafted: 2026-12-07
 ---
 
-# `tawl` architecture overview
+# `yoke` architecture overview
 
-`tawl` is evolving from a single-harness Go agent daemon into a lightweight, multi-harness **control plane** that supervises both its own native Go agent loop (**Mode A**) and unmodified external coding harnesses (**Mode B**—such as Claude Code, `opencode`, Codex, and ACP-compatible agents) across local directories, OS jails, and remote container or VM sandboxes.
+`yoke` is evolving from a single-harness Go agent daemon into a lightweight, multi-harness **control plane** that supervises both its own native Go agent loop (**Mode A**) and unmodified external coding harnesses (**Mode B**—such as Claude Code, `opencode`, Codex, and ACP-compatible agents) across local directories, OS jails, and remote container or VM sandboxes.
 
-Start here. For **what runs on `origin/main` today** (stated strictly as verified `file:line` facts), read [current-state.md](./current-state.md). Everything else in this directory specifies **target design**—clearly separated from current behaviour and structured around six pluggable extension seams so `tawl` runs standalone out of the box while plugging cleanly into external gateways, sandboxes, credential brokers, and issue trackers.
+Start here. For **what runs on `origin/main` today** (stated strictly as verified `file:line` facts), read [current-state.md](./current-state.md). Everything else in this directory specifies **target design**—clearly separated from current behaviour and structured around six pluggable extension seams so `yoke` runs standalone out of the box while plugging cleanly into external gateways, sandboxes, credential brokers, and issue trackers.
 
 ---
 
@@ -126,14 +126,14 @@ flowchart TB
 
 Component numbers are fixed across all architecture documents.
 
-| # | Component | Zone | Posture in `tawl` | Primary doc |
+| # | Component | Zone | Posture in `yoke` | Primary doc |
 | --- | --- | --- | --- | --- |
 | 1 | Surfaces and view profiles (incl. greenfield Approval Bridge) | UX | Borrow CLI/mux; build Approval Bridge | [surfaces-and-seams.md](./surfaces-and-seams.md) |
-| 2 | Agent registry and ledger | 1 | Evolve from `tawl` SQLite actor store | [execution-model.md](./execution-model.md), [lifecycle-and-scaling.md](./lifecycle-and-scaling.md) |
+| 2 | Agent registry and ledger | 1 | Evolve from `yoke` SQLite actor store | [execution-model.md](./execution-model.md), [lifecycle-and-scaling.md](./lifecycle-and-scaling.md) |
 | 3 | Orchestrator, task router, and wake queue | 1 | Build (admission, role caps, spawn limits) | [execution-model.md](./execution-model.md), [lifecycle-and-scaling.md](./lifecycle-and-scaling.md) |
 | 4 | WorkspaceStore and checkpoints | 1 | Build (`GitWorktree`/`GitBundle` default) | [workspaces-and-security.md](./workspaces-and-security.md) |
 | 5 | Policy compiler and AgentSpec index | 1 | Build (git-backed specs + `policy.gap`) | [agent-design.md](./agent-design.md) |
-| 6 | Native engine (Mode A) | 1 | Evolve from `tawl` Go loop | [runtime-and-adapters.md](./runtime-and-adapters.md) |
+| 6 | Native engine (Mode A) | 1 | Evolve from `yoke` Go loop | [runtime-and-adapters.md](./runtime-and-adapters.md) |
 | 7 | Trajectory log | 1 | Build (3-layer schema + OTel GenAI export) | [runtime-and-adapters.md](./runtime-and-adapters.md) |
 | 8 | Insights: cost, budgets, conformance | 1 | Build read-only projections + test runner | [runtime-and-adapters.md](./runtime-and-adapters.md) |
 | 9 | **`ModelGateway` seam** | 2 | Extension seam (direct passthrough default) | [runtime-and-adapters.md](./runtime-and-adapters.md) |
@@ -150,14 +150,14 @@ Component numbers are fixed across all architecture documents.
 
 Every environment- or organization-specific integration sits behind one of six named seams with a working standalone default:
 
-| Seam | Contracts | Generic default in `tawl` | Defined in |
+| Seam | Contracts | Generic default in `yoke` | Defined in |
 | --- | --- | --- | --- |
 | **`ModelGateway` + `Provider`** | C4, C8 | Direct native provider HTTP passthrough (Anthropic, OpenAI, Gemini) or local proxy; role-based cache TTL and usage tagging. | [runtime-and-adapters.md](./runtime-and-adapters.md) |
 | **`SandboxProvider` + `WorkspaceExecutor`** | C2 | Local host execution (`LocalHostExecutor`) and zero-daemon OS jails (`bwrap` on Linux, `Seatbelt` on macOS); pluggable remote container/VM RPC with keepalives. | [workspaces-and-security.md](./workspaces-and-security.md) |
 | **`EgressAndCredBroker`** | Layers 1–2 | Local egress proxy with workspace-scoped tokens and a perimeter MCP proxy keeping SaaS OAuth tokens out of Zone 3. | [workspaces-and-security.md](./workspaces-and-security.md) |
 | **`WorkspaceStore`** | C3 | `GitWorktreeStore` (local multi-repo checkouts) and `GitBundleStore` (remote hydrate/promote + diff-gate); swappable for `jj` or copy-on-write filesystems. | [workspaces-and-security.md](./workspaces-and-security.md) |
 | **`TrackerLink`** | Layer A seam | Opaque `ExternalLink` pointers (`provider`, `entity_type`, `external_id`, `relation`) plus outbound domain events (`agent.spawned`, `task.completed`, `agent.blocked`, `pr.opened`); generic GitHub PR/issue adapter example. | [surfaces-and-seams.md](./surfaces-and-seams.md) |
-| **`HarnessAdapter` + `SurfaceClient`** | C1, C5, C9 | Mode A native Go engine + streaming CLI/ACP adapter contract (Claude Code `stream-json`, `opencode`, Codex); standalone `tawl` CLI/attach/web + peer multiplexer layouts & greenfield Approval Bridge. | [runtime-and-adapters.md](./runtime-and-adapters.md), [surfaces-and-seams.md](./surfaces-and-seams.md) |
+| **`HarnessAdapter` + `SurfaceClient`** | C1, C5, C9 | Mode A native Go engine + streaming CLI/ACP adapter contract (Claude Code `stream-json`, `opencode`, Codex); standalone `yoke` CLI/attach/web + peer multiplexer layouts & greenfield Approval Bridge. | [runtime-and-adapters.md](./runtime-and-adapters.md), [surfaces-and-seams.md](./surfaces-and-seams.md) |
 
 ---
 
@@ -165,17 +165,17 @@ Every environment- or organization-specific integration sits behind one of six n
 
 | File | Scope | Read it for |
 | --- | --- | --- |
-| [current-state.md](./current-state.md) | **Today (`origin/main`)** | Verified `file:line` inventory of what `tawl` does now, plus a concept-by-concept gap table to target design. |
+| [current-state.md](./current-state.md) | **Today (`origin/main`)** | Verified `file:line` inventory of what `yoke` does now, plus a concept-by-concept gap table to target design. |
 | [execution-model.md](./execution-model.md) | Target · Layer B | Durable `Agent`, `Task`, `Session`, `Turn`, `AgentEdge` DAG, `Tag`, `ExternalLink`, identity operations, control verbs, single-writer persistence. |
 | [lifecycle-and-scaling.md](./lifecycle-and-scaling.md) | Target · Layer B | `Active`/`IdleWarm`/`Sleeping`/`Hibernated`/`Rescheduling`/`Retired` states, orthogonal `Paused` & `blocked` flags, `Inbox` coalescing, single-writer lease, lazy `Rollover`, wake/spawn/hop guardrails. |
 | [agent-design.md](./agent-design.md) | Target · Layer D | Git-backed `AgentSpec@<hash>` (C10), `HarnessDescriptor`, Policy Compiler & `policy.gap` (C7), built-in role presets. |
 | [workspaces-and-security.md](./workspaces-and-security.md) | Target · Zones 1–3 | `Workspace`, `WorkspaceMount`, `I0–I4` isolation, `WorkspaceStore` (C3), `WorkspaceExecutor` (C2), P1–P5 placements, 4-layer security perimeter, untrusted `wsd` boundary. |
-| [remote-sandbox-driver.md](./remote-sandbox-driver.md) | Active · Zones 1–3 | Published `tawl.sandbox.driver/v1` stdio JSON-RPC 2.0 driver protocol (`pkg/sandboxdriver`), fail-closed `I3`/`I4` remote provider, Zone 1 liveness supervision, zero-secret env boundary, and driver conformance suite. |
+| [remote-sandbox-driver.md](./remote-sandbox-driver.md) | Active · Zones 1–3 | Published `yoke.sandbox.driver/v1` stdio JSON-RPC 2.0 driver protocol (`pkg/sandboxdriver`), fail-closed `I3`/`I4` remote provider, Zone 1 liveness supervision, zero-secret env boundary, and driver conformance suite. |
 | [runtime-and-adapters.md](./runtime-and-adapters.md) | Target · Zones 1–3 | Mode A native engine (C4), Mode B `HarnessAdapter` (C1), long-lived `stream-json` pattern, `wsd` relay (C9), `ModelGateway` caching, Trajectory log (C6), delta usage (C8), Insights. |
 | [surfaces-and-seams.md](./surfaces-and-seams.md) | Target · Layers A & C | Contract C5 API & address grammar (`GET /v1/resolve/{ref}`), peer CLI/multiplexer surfaces, thin attach, Approval Bridge, one-way `TrackerLink` seam. |
 
 **Recommended reading order:**
-- *Evaluating `tawl` today:* `README.md` → `current-state.md`.
+- *Evaluating `yoke` today:* `README.md` → `current-state.md`.
 - *Understanding the multi-agent model:* `execution-model.md` → `lifecycle-and-scaling.md` → `agent-design.md`.
 - *Building an adapter, sandbox, or frontend integration:* `workspaces-and-security.md` → `runtime-and-adapters.md` → `surfaces-and-seams.md`.
 
@@ -187,7 +187,7 @@ Execution proceeds in incremental stages, keeping every stage shippable on a sin
 
 | Stage | Target focus |
 | --- | --- |
-| **Stage 1 · Control plane & surfaces** | Generalize registry tables (`Agent`, `Task`, `AgentEdge`, `Workspace`, `ExternalLink`), 3-layer Trajectory schema, `GET /v1/resolve/{ref}`, authenticated remote CLI/attach, jump feed, and `tawl tree`. |
+| **Stage 1 · Control plane & surfaces** | Generalize registry tables (`Agent`, `Task`, `AgentEdge`, `Workspace`, `ExternalLink`), 3-layer Trajectory schema, `GET /v1/resolve/{ref}`, authenticated remote CLI/attach, jump feed, and `yoke tree`. |
 | **Stage 2 · Two-harness task driver & sleep/wake** | Implement C1 orchestrator + wake queue, first external adapter (long-lived streaming CLI worker with single-writer session lease and delta cost accounting), local `wsd`, lazy `Rollover`, Policy Compiler basics, and side-by-side cost/conformance runner. |
 | **Stage 3 · Isolation, remote executors & views** | Implement `bwrap`/`Seatbelt` local jail driver (P2), pluggable remote `WorkspaceExecutor` (C2) + `GitBundleStore` with Layer 4 pre-promote diff-gate, Zone 2 MCP proxy, declarative `ViewProfile` layouts, and greenfield Approval Bridge. |
 | **Stage 4 · Always-on service, cloud placement & next-gen stores** | Optional standalone control-plane service (with Postgres/Litestream option), remote autonomous sandbox placements (P4/P5), `Hibernated` suspend/resume, and next-generation `WorkspaceStore` backends (`jj`, copy-on-write overlays). |
@@ -199,7 +199,7 @@ Execution proceeds in incremental stages, keeping every stage shippable on a sin
 | **Spawn** with optional founding task (`0..1`); **Tasks** with outcomes; coalescing **Inbox** | **Rewind**, scoped **Fork**, **Handoff**, `Paused` flag (`Pause` / `Unpause` verbs) |
 | **Resume** and lazy control-plane **Rollover**; C1 `Deliver` (`mode: follow_up\|park`, `urgency: immediate\|batch\|passive`) + separate `Interrupt` / `CancelTask` / `Terminate` everywhere; `mode: steer` where `capabilities.steer` is true (falls back to `follow_up`) | **Hibernated** implementation (state is defined in the model; v1 agents go no further than **Sleeping**) |
 | **Active** / **IdleWarm** (grace windows owned by [lifecycle-and-scaling.md](./lifecycle-and-scaling.md): 5–15 min interactive owners, 1–2 min workers) / **Sleeping** states + typed `blocked` flag; single-writer session lease (`AttachPTY` stops headless worker first); delta cost accounting | Automated **Spec upgrades** (pinning by content hash is sufficient for v1) |
-| `reports_to`, `spawned_by`, and `feeds_into` edges; `tawl tree` | Graph visualization UI |
+| `reports_to`, `spawned_by`, and `feeds_into` edges; `yoke tree` | Graph visualization UI |
 | **Mandatory v1 safety rails:** close `session.db` while **Sleeping** (`0` open FDs); wake queue + role concurrency caps; non-overridable depth, fan-out, carved-USD budget, and spawn-rate caps; explicit `Retire` `child_policy` | Remote multi-tenant cloud placement & copy-on-write `WorkspaceStore` backends |
 
 ---
@@ -209,10 +209,10 @@ Execution proceeds in incremental stages, keeping every stage shippable on a sin
 | ID | Decision | Status | Rationale | Alternatives rejected |
 | --- | --- | --- | --- | --- |
 | D0.1 | Keep one minimal control plane (Zone 1: a server with no harness code and no npm/PyPI trees in the process) supervising unmodified external harnesses (Zone 3) | agreed | Preserves low idle footprint and a tiny auditable TCB without rewriting mature upstream coding harnesses. | Adopting a heavy Node/Python harness as the outer control plane; rewriting all harnesses in Go. |
-| D0.2 | Separate four functional layers (A Planning, D Agent design, B Execution, C Views) with one-way dependencies | agreed | Keeps `tawl` standalone and reusable across any issue tracker, role library, or terminal/web UX. | Coupling execution entities to one issue tracker's hierarchy or one TUI process. |
-| D0.3 | Isolate all environment-specific integrations behind six explicit extension seams with local defaults | agreed | Lets `tawl` run out of the box on a laptop while plugging cleanly into managed gateways, sandboxes, and credential brokers. | Hardcoding one cloud sandbox, gateway, or tracker into Zone 1. |
+| D0.2 | Separate four functional layers (A Planning, D Agent design, B Execution, C Views) with one-way dependencies | agreed | Keeps `yoke` standalone and reusable across any issue tracker, role library, or terminal/web UX. | Coupling execution entities to one issue tracker's hierarchy or one TUI process. |
+| D0.3 | Isolate all environment-specific integrations behind six explicit extension seams with local defaults | agreed | Lets `yoke` run out of the box on a laptop while plugging cleanly into managed gateways, sandboxes, and credential brokers. | Hardcoding one cloud sandbox, gateway, or tracker into Zone 1. |
 | D0.4 | Make `Agent` (not a separate container) the durable single-owner node; use `Tag` for ownerless grouping | agreed | Eliminates "two trees" confusion while still supporting ownerless peer batches and multi-repo tags. | Separate container entity above `Session`; overloading tracker "workstream" terminology. |
-| D0.5 | Treat CLI (`tawl`) and terminal multiplexer layouts as peer clients of Contract C5 | agreed | Removes forced dependencies between tools while sharing one `GET /v1/resolve/{ref}` address grammar. | Making the multiplexer require shelling out to `tawl` or embedding tmux management inside `tawl`. |
+| D0.5 | Treat CLI (`yoke`) and terminal multiplexer layouts as peer clients of Contract C5 | agreed | Removes forced dependencies between tools while sharing one `GET /v1/resolve/{ref}` address grammar. | Making the multiplexer require shelling out to `yoke` or embedding tmux management inside `yoke`. |
 | D0.6 | Keep `current-state.md` strictly factual (`origin/main` `file:line`) and separate from target design docs | agreed | Prevents readers and contributors from confusing implemented behaviour with planned architecture. | Mixing current behaviour and future plans in one file; citing unmerged PRs. |
 
 ## 9. Open questions

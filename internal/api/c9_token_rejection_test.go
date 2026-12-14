@@ -8,15 +8,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/c9ingest"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/sessionmanager"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/c9ingest"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/sessionmanager"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 func TestC9IngestTokenRejectedWith403AcrossControlPlaneAPI(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("TAWL_HOME", tmp)
+	t.Setenv("YOKE_HOME", tmp)
 
 	cfg := config.Default()
 	cfg.DataDir = filepath.Join(tmp, "data")
@@ -53,7 +53,7 @@ func TestC9IngestTokenRejectedWith403AcrossControlPlaneAPI(t *testing.T) {
 		ID:      "agt-victim",
 		Name:    "victim",
 		Kind:    "worker",
-		Harness: "tawl-native",
+		Harness: "yoke-native",
 		State:   store.AgentStateActive,
 	}, "", tmp, now); err != nil {
 		t.Fatal(err)
@@ -89,7 +89,7 @@ func TestC9IngestTokenRejectedWith403AcrossControlPlaneAPI(t *testing.T) {
 		{http.MethodGet, "/v1/approvals", ""},
 		{http.MethodGet, "/v1/sessions/ses-victim", ""},
 		{http.MethodPatch, "/v1/sessions/ses-victim/config", `{"model":"gpt-x"}`},
-		{http.MethodPost, "/v1/specs/compile", `{"spec_ref":"worker","harness":"tawl-native"}`},
+		{http.MethodPost, "/v1/specs/compile", `{"spec_ref":"worker","harness":"yoke-native"}`},
 		{http.MethodPost, "/v1/agents/agt-victim/retire", `{}`},
 		{http.MethodPost, "/v1/agents/agt-victim/wake", `{}`},
 		{http.MethodGet, "/v1/status", ""},
@@ -97,7 +97,7 @@ func TestC9IngestTokenRejectedWith403AcrossControlPlaneAPI(t *testing.T) {
 
 	for _, tc := range cases {
 		// 1. Authorization: Bearer <c9_token>
-		req := httptest.NewRequest(tc.method, "http://tawl.local"+tc.path, strings.NewReader(tc.body))
+		req := httptest.NewRequest(tc.method, "http://yoke.local"+tc.path, strings.NewReader(tc.body))
 		req.Header.Set("Authorization", "Bearer "+c9Tok)
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
@@ -106,17 +106,17 @@ func TestC9IngestTokenRejectedWith403AcrossControlPlaneAPI(t *testing.T) {
 			t.Fatalf("Bearer C9 token on %s %s: status=%d want 403 (body=%s)", tc.method, tc.path, rec.Code, rec.Body.String())
 		}
 
-		// 2. X-Tawl-Wsd-Token header
-		reqHdr := httptest.NewRequest(tc.method, "http://tawl.local"+tc.path, strings.NewReader(tc.body))
-		reqHdr.Header.Set("X-Tawl-Wsd-Token", c9Tok)
+		// 2. X-Yoke-Wsd-Token header
+		reqHdr := httptest.NewRequest(tc.method, "http://yoke.local"+tc.path, strings.NewReader(tc.body))
+		reqHdr.Header.Set("X-Yoke-Wsd-Token", c9Tok)
 		recHdr := httptest.NewRecorder()
 		h.ServeHTTP(recHdr, reqHdr)
 		if recHdr.Code != http.StatusForbidden {
-			t.Fatalf("X-Tawl-Wsd-Token on %s %s: status=%d want 403", tc.method, tc.path, recHdr.Code)
+			t.Fatalf("X-Yoke-Wsd-Token on %s %s: status=%d want 403", tc.method, tc.path, recHdr.Code)
 		}
 
 		// 3. ?token=<c9_token> query parameter
-		reqQ := httptest.NewRequest(tc.method, "http://tawl.local"+tc.path+"?token="+c9Tok, strings.NewReader(tc.body))
+		reqQ := httptest.NewRequest(tc.method, "http://yoke.local"+tc.path+"?token="+c9Tok, strings.NewReader(tc.body))
 		recQ := httptest.NewRecorder()
 		h.ServeHTTP(recQ, reqQ)
 		if recQ.Code != http.StatusForbidden {

@@ -1,10 +1,10 @@
-# M1a: Remote control plane and unified session feed (tawl) Implementation Plan
+# M1a: Remote control plane and unified session feed (yoke) Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Make tawl drivable from a second machine over Tailscale, safely, and emit one session feed that lists tawl sessions and live Claude Code sessions together, for tmux session-jump.
+**Goal:** Make yoke drivable from a second machine over Tailscale, safely, and emit one session feed that lists yoke sessions and live Claude Code sessions together, for tmux session-jump.
 
-**Architecture:** The TCP web server already mounts `/v1/` behind `hostAndAuthGuard`. We (1) remove the implicit "any private/CGNAT IP is trusted" rule so every non-loopback request needs the bearer token unless `trusted_cidrs` is set explicitly, (2) let `api.Client` talk to a base URL with a bearer token, (3) add a global `--server` / `TAWL_SERVER` to the CLI, (4) add read-only Claude Code discovery from `~/.claude/sessions/<pid>.json`, exposed at `GET /v1/external-sessions`, and (5) add `tawl sessions list --format jump [--all-hosts]`.
+**Architecture:** The TCP web server already mounts `/v1/` behind `hostAndAuthGuard`. We (1) remove the implicit "any private/CGNAT IP is trusted" rule so every non-loopback request needs the bearer token unless `trusted_cidrs` is set explicitly, (2) let `api.Client` talk to a base URL with a bearer token, (3) add a global `--server` / `YOKE_SERVER` to the CLI, (4) add read-only Claude Code discovery from `~/.claude/sessions/<pid>.json`, exposed at `GET /v1/external-sessions`, and (5) add `yoke sessions list --format jump [--all-hosts]`.
 
 **Tech Stack:** Go 1.27 stdlib only (net/http, encoding/json, os, sync). No new dependencies.
 
@@ -13,23 +13,23 @@
 ## Global Constraints
 
 - No new direct Go dependencies (proposal: control plane stays under 10 direct deps; today there are 4).
-- Every non-loopback HTTP path requires the token (Bearer header, `tawl_auth` cookie, or `?token=`) unless the client IP is inside an **explicitly configured** `trusted_cidrs` entry. Loopback stays trusted.
+- Every non-loopback HTTP path requires the token (Bearer header, `yoke_auth` cookie, or `?token=`) unless the client IP is inside an **explicitly configured** `trusted_cidrs` entry. Loopback stays trusted.
 - Claude Code discovery is **read-only**: read only `~/.claude/sessions/*.json`. Never open `*.key` files or anything else under `~/.claude`. Never write there.
 - Remote mode must never auto-start a local daemon (`install.EnsureDaemonRunning` is skipped when `--server` is set).
 - Keep the existing unix-socket path working unchanged for local use.
-- Tests must not touch a real tmux server, the real `~/.claude`, or the user's running `tawl serve` (use `t.TempDir()`, `httptest`, and an injected home dir).
+- Tests must not touch a real tmux server, the real `~/.claude`, or the user's running `yoke serve` (use `t.TempDir()`, `httptest`, and an injected home dir).
 - Run `go test ./...` and `go vet ./...` green before each commit. Commit after each task with a conventional message ending in the `Co-Authored-By` trailer for your model. Do not push; the human pushes.
 
 ## File Structure
 
 - Modify `internal/web/web.go` — `isTrustedIP`: drop implicit private/CGNAT trust; add startup warning helper.
 - Modify `internal/web/web_test.go` — add auth matrix test.
-- Modify `cmd/tawl/main.go` — warn on non-loopback listen without token; global `--server`; jump format; `--all-hosts`.
+- Modify `cmd/yoke/main.go` — warn on non-loopback listen without token; global `--server`; jump format; `--all-hosts`.
 - Modify `internal/api/api.go` — `Client` gets `base` + `token`; new `NewRemoteClient`; route + client method for external sessions.
 - Create `internal/api/client_test.go` — remote client against `httptest`.
 - Create `internal/discovery/claudecode.go` + `claudecode_test.go` — Claude Code session discovery.
 - Create `internal/jumpfeed/jumpfeed.go` + `jumpfeed_test.go` — feed line formatting and multi-host merge.
-- Modify `internal/config/config.go` — `RemoteServers []RemoteServer` (`[[remote_servers]]` in TOML) and `TAWL_SERVER` handling.
+- Modify `internal/config/config.go` — `RemoteServers []RemoteServer` (`[[remote_servers]]` in TOML) and `YOKE_SERVER` handling.
 
 ---
 
@@ -37,7 +37,7 @@
 
 **Files:**
 - Modify: `internal/web/web.go` (`isTrustedIP`, around lines 128-149)
-- Modify: `cmd/tawl/main.go` (`cmdServe`, after `webSrv` is started, ~line 511)
+- Modify: `cmd/yoke/main.go` (`cmdServe`, after `webSrv` is started, ~line 511)
 - Test: `internal/web/web_test.go`
 
 **Interfaces:**
@@ -140,13 +140,13 @@ func ListenWarning(cfg config.Config) string {
 	if host == "localhost" || cfg.AuthToken != "" || len(cfg.TrustedCIDRs) > 0 {
 		return ""
 	}
-	return fmt.Sprintf("WARNING: listening on %s with no auth_token: remote clients will be refused. Set TAWL_AUTH_TOKEN (or auth_token in config) to allow remote access.", cfg.ListenAddr)
+	return fmt.Sprintf("WARNING: listening on %s with no auth_token: remote clients will be refused. Set YOKE_AUTH_TOKEN (or auth_token in config) to allow remote access.", cfg.ListenAddr)
 }
 ```
 
 Keep `isCGNAT` (still used by the Host-header guard).
 
-In `cmd/tawl/main.go` `cmdServe`, right after the web server starts successfully, add:
+In `cmd/yoke/main.go` `cmdServe`, right after the web server starts successfully, add:
 
 ```go
 	if w := web.ListenWarning(cfg); w != "" {
@@ -162,7 +162,7 @@ Expected: PASS (the existing `TestAPISocketAndWebSecurityGuards` uses `httptest`
 - [ ] **Step 5: Commit**
 
 ```bash
-git add internal/web/web.go internal/web/web_test.go cmd/tawl/main.go
+git add internal/web/web.go internal/web/web_test.go cmd/yoke/main.go
 git commit -m "fix(web): require token for all non-loopback clients unless trusted_cidrs is explicit"
 ```
 
@@ -192,7 +192,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 func TestRemoteClientSendsBearerAndUsesBaseURL(t *testing.T) {
@@ -242,7 +242,7 @@ func TestRemoteClientSSEUsesBaseURL(t *testing.T) {
 }
 ```
 
-Add `"github.com/tchoi2/tawl/internal/engine"` to the imports (`engine.Event` has `Type EventType \`json:"type"\``, so the payload above unmarshals).
+Add `"github.com/tchoi2/yoke/internal/engine"` to the imports (`engine.Event` has `Type EventType \`json:"type"\``, so the payload above unmarshals).
 
 - [ ] **Step 2: Run test to verify it fails**
 
@@ -254,7 +254,7 @@ Expected: FAIL — `NewRemoteClient` undefined.
 ```go
 type Client struct {
 	sockPath string
-	base     string // "http://tawl.sock" for unix, else remote base URL
+	base     string // "http://yoke.sock" for unix, else remote base URL
 	token    string
 	http     *http.Client
 }
@@ -262,7 +262,7 @@ type Client struct {
 func NewClient(sockPath string) *Client {
 	return &Client{
 		sockPath: sockPath,
-		base:     "http://tawl.sock",
+		base:     "http://yoke.sock",
 		http: &http.Client{
 			Transport: &http.Transport{
 				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -301,10 +301,10 @@ func (c *Client) newRequest(ctx context.Context, method, path string, body io.Re
 }
 ```
 
-In `doJSON`, replace `http.NewRequestWithContext(ctx, method, "http://tawl.sock"+path, body)` with `c.newRequest(ctx, method, path, body)` and change the connect error to:
+In `doJSON`, replace `http.NewRequestWithContext(ctx, method, "http://yoke.sock"+path, body)` with `c.newRequest(ctx, method, path, body)` and change the connect error to:
 
 ```go
-		return fmt.Errorf("connect to %s: %w (is `tawl serve` running?)", c.Target(), err)
+		return fmt.Errorf("connect to %s: %w (is `yoke serve` running?)", c.Target(), err)
 ```
 
 In `StreamEventsReady`, replace the request construction with:
@@ -313,7 +313,7 @@ In `StreamEventsReady`, replace the request construction with:
 	req, err := c.newRequest(ctx, http.MethodGet, fmt.Sprintf("/v1/sessions/%s/events", url.PathEscape(sessionID)), nil)
 ```
 
-Grep the file for any other `"http://tawl.sock"` literal and route it through `newRequest` the same way.
+Grep the file for any other `"http://yoke.sock"` literal and route it through `newRequest` the same way.
 
 - [ ] **Step 4: Run tests**
 
@@ -329,20 +329,20 @@ git commit -m "feat(api): remote client over base URL with bearer token"
 
 ---
 
-### Task 3: CLI `--server` / `TAWL_SERVER` and remote config
+### Task 3: CLI `--server` / `YOKE_SERVER` and remote config
 
 **Files:**
 - Modify: `internal/config/config.go` (Config struct, `Load` env section)
-- Modify: `cmd/tawl/main.go` (`run`, `cmdSessions`)
-- Test: `internal/config/config_test.go`, `cmd/tawl/main_test.go` (create if absent)
+- Modify: `cmd/yoke/main.go` (`run`, `cmdSessions`)
+- Test: `internal/config/config_test.go`, `cmd/yoke/main_test.go` (create if absent)
 
 **Interfaces:**
 - Consumes: `api.NewRemoteClient`, `api.NewClient`.
 - Produces:
   - `type RemoteServer struct { Name string \`toml:"name"\`; URL string \`toml:"url"\`; TokenEnv string \`toml:"token_env"\` }` and `Config.RemoteServers []RemoteServer \`toml:"remote_servers"\``.
-  - `Config.Server string` (not in TOML; from `TAWL_SERVER` or `--server`).
-  - `func (r RemoteServer) Token() string` — `os.Getenv(r.TokenEnv)`, falling back to `TAWL_AUTH_TOKEN`.
-  - `func newClient(ctx context.Context, cfg config.Config) (*api.Client, error)` in `cmd/tawl/main.go` — remote when `cfg.Server != ""` (token from `TAWL_AUTH_TOKEN`), else ensures local daemon then unix client.
+  - `Config.Server string` (not in TOML; from `YOKE_SERVER` or `--server`).
+  - `func (r RemoteServer) Token() string` — `os.Getenv(r.TokenEnv)`, falling back to `YOKE_AUTH_TOKEN`.
+  - `func newClient(ctx context.Context, cfg config.Config) (*api.Client, error)` in `cmd/yoke/main.go` — remote when `cfg.Server != ""` (token from `YOKE_AUTH_TOKEN`), else ensures local daemon then unix client.
   - `func extractGlobalFlags(args []string) (server string, rest []string)` — strips `--server X` / `--server=X` from anywhere before the subcommand args.
 
 - [ ] **Step 1: Write the failing tests**
@@ -350,19 +350,19 @@ git commit -m "feat(api): remote client over base URL with bearer token"
 `internal/config/config_test.go`:
 
 ```go
-func TestRemoteServersAndTawlServerEnv(t *testing.T) {
+func TestRemoteServersAndYokeServerEnv(t *testing.T) {
 	dir := t.TempDir()
 	p := filepath.Join(dir, "config.toml")
 	if err := os.WriteFile(p, []byte(`
 [[remote_servers]]
 name = "devbox"
 url = "https://devbox.example.ts.net:7070"
-token_env = "DEVBOX_TAWL_TOKEN"
+token_env = "DEVBOX_YOKE_TOKEN"
 `), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("TAWL_SERVER", "https://other:7070")
-	t.Setenv("DEVBOX_TAWL_TOKEN", "abc")
+	t.Setenv("YOKE_SERVER", "https://other:7070")
+	t.Setenv("DEVBOX_YOKE_TOKEN", "abc")
 	cfg, err := Load(p)
 	if err != nil {
 		t.Fatal(err)
@@ -378,7 +378,7 @@ token_env = "DEVBOX_TAWL_TOKEN"
 
 (Check the existing imports and the `Load(path)` signature in `config_test.go`; add `os`/`path/filepath` if missing.)
 
-`cmd/tawl/main_test.go`:
+`cmd/yoke/main_test.go`:
 
 ```go
 package main
@@ -409,7 +409,7 @@ func TestExtractGlobalFlags(t *testing.T) {
 
 - [ ] **Step 2: Run tests to verify they fail**
 
-Run: `go test ./internal/config/ ./cmd/tawl/ -run 'TestRemoteServers|TestExtractGlobalFlags' -v`
+Run: `go test ./internal/config/ ./cmd/yoke/ -run 'TestRemoteServers|TestExtractGlobalFlags' -v`
 Expected: FAIL — undefined fields/functions.
 
 - [ ] **Step 3: Implement**
@@ -437,19 +437,19 @@ func (r RemoteServer) Token() string {
 			return v
 		}
 	}
-	return os.Getenv("TAWL_AUTH_TOKEN")
+	return os.Getenv("YOKE_AUTH_TOKEN")
 }
 ```
 
-In `Load`, next to the other `TAWL_*` env reads:
+In `Load`, next to the other `YOKE_*` env reads:
 
 ```go
-	if v := os.Getenv("TAWL_SERVER"); v != "" {
+	if v := os.Getenv("YOKE_SERVER"); v != "" {
 		cfg.Server = v
 	}
 ```
 
-`cmd/tawl/main.go`:
+`cmd/yoke/main.go`:
 
 ```go
 // extractGlobalFlags strips --server from args (anywhere) and returns it.
@@ -482,7 +482,7 @@ func newClient(ctx context.Context, cfg config.Config) (*api.Client, error) {
 }
 ```
 
-At the top of `run(args)`: `server, args := extractGlobalFlags(args)` and, if `server != ""`, `os.Setenv("TAWL_SERVER", server)` so every subcommand's `config.Load("")` picks it up. In `cmdSessions`, replace the `EnsureDaemonRunning` + `api.NewClient` lines with:
+At the top of `run(args)`: `server, args := extractGlobalFlags(args)` and, if `server != ""`, `os.Setenv("YOKE_SERVER", server)` so every subcommand's `config.Load("")` picks it up. In `cmdSessions`, replace the `EnsureDaemonRunning` + `api.NewClient` lines with:
 
 ```go
 	cli, err := newClient(ctx, cfg)
@@ -493,7 +493,7 @@ At the top of `run(args)`: `server, args := extractGlobalFlags(args)` and, if `s
 
 Do the same in any other subcommand that builds `api.NewClient(cfg.SocketPath)` after `EnsureDaemonRunning` (grep for both). Leave `serve`, `acp`, `install`, `uninstall`, `setup` untouched — they are local-only; if `--server` is passed to them, return `errors.New("--server is not supported for <cmd>")`.
 
-Add `--server URL` and `TAWL_SERVER` to the usage/help text.
+Add `--server URL` and `YOKE_SERVER` to the usage/help text.
 
 - [ ] **Step 4: Run tests**
 
@@ -503,15 +503,15 @@ Expected: PASS.
 - [ ] **Step 5: Manual end-to-end check (isolated, no real daemon touched)**
 
 ```bash
-go build -o /tmp/tawl-m1a ./cmd/tawl
+go build -o /tmp/yoke-m1a ./cmd/yoke
 export T=$(mktemp -d)
-TAWL_HOME=$T/home TAWL_SOCKET=$T/api.sock TAWL_AUTH_TOKEN=devtok \
-  /tmp/tawl-m1a serve --listen 127.0.0.1:47171 --socket $T/api.sock & SP=$!
+YOKE_HOME=$T/home YOKE_SOCKET=$T/api.sock YOKE_AUTH_TOKEN=devtok \
+  /tmp/yoke-m1a serve --listen 127.0.0.1:47171 --socket $T/api.sock & SP=$!
 sleep 2
 # create via socket, list via remote
-TAWL_HOME=$T/home TAWL_SOCKET=$T/api.sock /tmp/tawl-m1a sessions create --id m1a --title m1a --cwd $T
-TAWL_AUTH_TOKEN=devtok /tmp/tawl-m1a --server http://127.0.0.1:47171 sessions ls
-TAWL_AUTH_TOKEN=wrong  /tmp/tawl-m1a --server http://127.0.0.1:47171 sessions ls   # loopback is trusted, so still works; that is expected
+YOKE_HOME=$T/home YOKE_SOCKET=$T/api.sock /tmp/yoke-m1a sessions create --id m1a --title m1a --cwd $T
+YOKE_AUTH_TOKEN=devtok /tmp/yoke-m1a --server http://127.0.0.1:47171 sessions ls
+YOKE_AUTH_TOKEN=wrong  /tmp/yoke-m1a --server http://127.0.0.1:47171 sessions ls   # loopback is trusted, so still works; that is expected
 kill $SP; rm -rf $T
 ```
 
@@ -520,8 +520,8 @@ Expected: the remote `sessions ls` prints the `m1a` row. (Token rejection for no
 - [ ] **Step 6: Commit**
 
 ```bash
-git add internal/config/ cmd/tawl/
-git commit -m "feat(cli): --server/TAWL_SERVER remote mode and [[remote_servers]] config"
+git add internal/config/ cmd/yoke/
+git commit -m "feat(cli): --server/YOKE_SERVER remote mode and [[remote_servers]] config"
 ```
 
 ---
@@ -758,11 +758,11 @@ git commit -m "feat(discovery): read-only Claude Code session discovery at GET /
 
 ---
 
-### Task 5: `tawl sessions list --format jump [--all-hosts]`
+### Task 5: `yoke sessions list --format jump [--all-hosts]`
 
 **Files:**
 - Create: `internal/jumpfeed/jumpfeed.go`, `internal/jumpfeed/jumpfeed_test.go`
-- Modify: `cmd/tawl/main.go` (`cmdSessions` list branch)
+- Modify: `cmd/yoke/main.go` (`cmdSessions` list branch)
 
 **Interfaces:**
 - Consumes: `store.SessionIndexRow`, `discovery.ExternalSession`, `api.Client.ListSessions`, `api.Client.ListExternalSessions`, `config.RemoteServer`.
@@ -772,14 +772,14 @@ git commit -m "feat(discovery): read-only Claude Code session discovery at GET /
 // Line is one feed entry. Rendered as 5 tab-separated fields:
 //   badge \t label \t target \t status \t host
 // target forms:  "tmux:%<pane>" | "tmux:@<window>" | "tmux:<session>" (switch-client -t)
-//                "tawl:<host>:<session id>"  (tawl --server <url> sessions attach <id>)
+//                "yoke:<host>:<session id>"  (yoke --server <url> sessions attach <id>)
 //                "cc:<host>:<session id>"    (external session without tmux target)
 type Line struct {
 	Badge, Label, Target, Status, Host string
 	UpdatedAt time.Time
 }
 func (l Line) String() string
-func FromTawl(host string, rows []store.SessionIndexRow) []Line
+func FromYoke(host string, rows []store.SessionIndexRow) []Line
 func FromExternal(host string, rows []discovery.ExternalSession) []Line
 type Source struct { Host string; Client *api.Client }
 // Collect queries every source concurrently (per-source timeout), merges, sorts by UpdatedAt desc.
@@ -787,7 +787,7 @@ type Source struct { Host string; Client *api.Client }
 func Collect(ctx context.Context, sources []Source, timeout time.Duration) ([]Line, map[string]error)
 ```
 
-Badges: tawl sessions `◆`, Claude Code `✳`. Label: tawl → `Title` (plus ` [branch]` if `WorktreeBranch`), Claude Code → `Name` or base of `Cwd`. Tabs and newlines inside fields are replaced with spaces. Claude Code `TmuxTarget` `"⑂ repo a:@1.%2"` → target `tmux:%2` (pane ID `.%<n>` when present; else `tmux:@<window>` when `:@<n>` is present; else `tmux:<session>` prefix); empty TmuxTarget → target `cc:<host>:<id>`.
+Badges: yoke sessions `◆`, Claude Code `✳`. Label: yoke → `Title` (plus ` [branch]` if `WorktreeBranch`), Claude Code → `Name` or base of `Cwd`. Tabs and newlines inside fields are replaced with spaces. Claude Code `TmuxTarget` `"⑂ repo a:@1.%2"` → target `tmux:%2` (pane ID `.%<n>` when present; else `tmux:@<window>` when `:@<n>` is present; else `tmux:<session>` prefix); empty TmuxTarget → target `cc:<host>:<id>`.
 
 - [ ] **Step 1: Write the failing test** (`internal/jumpfeed/jumpfeed_test.go`)
 
@@ -803,15 +803,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/api"
-	"github.com/tchoi2/tawl/internal/discovery"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/api"
+	"github.com/tchoi2/yoke/internal/discovery"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 func TestLineFormatting(t *testing.T) {
-	tl := FromTawl("devbox", []store.SessionIndexRow{{ID: "s1", Title: "fix\tbug", WorktreeBranch: "feat/x", ActiveStatus: "running", UpdatedAt: "2026-12-06T10:00:00Z"}})
-	if got := tl[0].String(); got != "◆\tfix bug [feat/x]\ttawl:devbox:s1\trunning\tdevbox" {
-		t.Fatalf("tawl line %q", got)
+	tl := FromYoke("devbox", []store.SessionIndexRow{{ID: "s1", Title: "fix\tbug", WorktreeBranch: "feat/x", ActiveStatus: "running", UpdatedAt: "2026-12-06T10:00:00Z"}})
+	if got := tl[0].String(); got != "◆\tfix bug [feat/x]\tyoke:devbox:s1\trunning\tdevbox" {
+		t.Fatalf("yoke line %q", got)
 	}
 	cl := FromExternal("devbox", []discovery.ExternalSession{
 		{Harness: "claude-code", ID: "c1", Name: "cc-one", Status: "idle", TmuxTarget: "⑂ repo a:@1.%2"},
@@ -859,7 +859,7 @@ Expected: FAIL — package undefined.
 - [ ] **Step 3: Implement** (`internal/jumpfeed/jumpfeed.go`)
 
 ```go
-// Package jumpfeed renders tawl + external sessions as tab-separated lines for tmux session-jump.
+// Package jumpfeed renders yoke + external sessions as tab-separated lines for tmux session-jump.
 package jumpfeed
 
 import (
@@ -870,13 +870,13 @@ import (
 	"sync"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/api"
-	"github.com/tchoi2/tawl/internal/discovery"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/api"
+	"github.com/tchoi2/yoke/internal/discovery"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 const (
-	BadgeTawl       = "◆"
+	BadgeYoke       = "◆"
 	BadgeClaudeCode = "✳"
 )
 
@@ -891,7 +891,7 @@ func (l Line) String() string {
 	return strings.Join([]string{clean.Replace(l.Badge), clean.Replace(l.Label), clean.Replace(l.Target), clean.Replace(l.Status), clean.Replace(l.Host)}, "\t")
 }
 
-func FromTawl(host string, rows []store.SessionIndexRow) []Line {
+func FromYoke(host string, rows []store.SessionIndexRow) []Line {
 	out := make([]Line, 0, len(rows))
 	for _, r := range rows {
 		label := r.Title
@@ -902,7 +902,7 @@ func FromTawl(host string, rows []store.SessionIndexRow) []Line {
 			label += " [" + r.WorktreeBranch + "]"
 		}
 		ts, _ := time.Parse(time.RFC3339Nano, r.UpdatedAt)
-		out = append(out, Line{Badge: BadgeTawl, Label: label, Target: "tawl:" + host + ":" + r.ID, Status: r.ActiveStatus, Host: host, UpdatedAt: ts})
+		out = append(out, Line{Badge: BadgeYoke, Label: label, Target: "yoke:" + host + ":" + r.ID, Status: r.ActiveStatus, Host: host, UpdatedAt: ts})
 	}
 	return out
 }
@@ -952,7 +952,7 @@ func Collect(ctx context.Context, sources []Source, timeout time.Duration) ([]Li
 				mu.Unlock()
 				return
 			}
-			got := FromTawl(src.Host, rows)
+			got := FromYoke(src.Host, rows)
 			if ext, err := src.Client.ListExternalSessions(cctx); err == nil {
 				got = append(got, FromExternal(src.Host, ext)...)
 			} else {
@@ -973,7 +973,7 @@ func Collect(ctx context.Context, sources []Source, timeout time.Duration) ([]Li
 
 Note: in `TestCollectMergesAndReportsErrors`, the "laptop" server 401s on `/v1/sessions`, so its error is set; "devbox" succeeds on both, so `errs["devbox"]` stays nil. `store.SessionIndexRow.UpdatedAt` is an RFC3339 string (`internal/store/types.go:114`).
 
-CLI (`cmd/tawl/main.go`, list branch of `cmdSessions`): add flags
+CLI (`cmd/yoke/main.go`, list branch of `cmdSessions`): add flags
 
 ```go
 		format := fs.String("format", "table", "Output format: table|json|jump")
@@ -996,7 +996,7 @@ Keep `--json` as an alias for `--format json`. For `--format jump`:
 				fmt.Println(l.String())
 			}
 			for h, e := range errs {
-				fmt.Fprintf(os.Stderr, "tawl: %s: %v\n", h, e)
+				fmt.Fprintf(os.Stderr, "yoke: %s: %v\n", h, e)
 			}
 			return nil
 		}
@@ -1009,21 +1009,21 @@ When `cfg.Server` is set, use the server URL's hostname as `host` instead of `os
 Run: `go test ./... 2>&1 | tail -20 && go vet ./...`
 Expected: PASS.
 
-Then, against a throwaway daemon as in Task 3 Step 5, run `/tmp/tawl-m1a sessions ls --format jump`. Expected: one `◆` line for the test session plus `✳` lines for the user's live Claude Code sessions (it reads the real `~/.claude/sessions/*.json` read-only; that is intended).
+Then, against a throwaway daemon as in Task 3 Step 5, run `/tmp/yoke-m1a sessions ls --format jump`. Expected: one `◆` line for the test session plus `✳` lines for the user's live Claude Code sessions (it reads the real `~/.claude/sessions/*.json` read-only; that is intended).
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add internal/jumpfeed/ cmd/tawl/main.go
-git commit -m "feat(cli): sessions ls --format jump [--all-hosts] unified feed of tawl + Claude Code sessions"
+git add internal/jumpfeed/ cmd/yoke/main.go
+git commit -m "feat(cli): sessions ls --format jump [--all-hosts] unified feed of yoke + Claude Code sessions"
 ```
 
 ---
 
 ## Out of scope for this plan (follow-ups)
 
-- **session-jump / tmux-window-palette consumption** lives in `~/.dotfiles/config/tmux/plugins-local/session-jump/` (a different repo). Once this merges, a dotfiles change appends `tawl sessions ls --format jump --all-hosts` lines to the picker and dispatches on the target prefix: `tmux:` → `switch-client -t`; `tawl:<host>:<id>` → `display-popup -E "tawl --server <url> sessions attach <id>"`. The orchestrating Claude Code session does that.
-- **Thin inline attach client**: `tawl sessions attach` (`tui.RunAttachREPL`) already runs over `*api.Client`, so after Task 2 it works remotely. A slimmer attach UI is M2.
+- **session-jump / tmux-window-palette consumption** lives in `~/.dotfiles/config/tmux/plugins-local/session-jump/` (a different repo). Once this merges, a dotfiles change appends `yoke sessions ls --format jump --all-hosts` lines to the picker and dispatches on the target prefix: `tmux:` → `switch-client -t`; `yoke:<host>:<id>` → `display-popup -E "yoke --server <url> sessions attach <id>"`. The orchestrating Claude Code session does that.
+- **Thin inline attach client**: `yoke sessions attach` (`tui.RunAttachREPL`) already runs over `*api.Client`, so after Task 2 it works remotely. A slimmer attach UI is M2.
 - **mTLS**: the bearer token over Tailscale (WireGuard-encrypted) is the M1 mechanism. For HTTPS, use `tailscale serve` in front of `127.0.0.1:7070`, or add TLS flags in M1b.
 - **M1b**: Workspace / RepoBinding / Environment / ExternalRef tables, trajectory schema.
 

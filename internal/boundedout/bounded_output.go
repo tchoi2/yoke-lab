@@ -41,8 +41,8 @@ type BoundedResult struct {
 	TotalLines  int
 }
 
-// BoundOutput enforces TAWL's 32KB / 2048-line hard cap (retaining 25% head + 75% tail on overflow).
-// When truncated and spillID != "", the full raw text is written to <TMPDIR>/tawl-bash-<spillID>.log.
+// BoundOutput enforces YOKE's 32KB / 2048-line hard cap (retaining 25% head + 75% tail on overflow).
+// When truncated and spillID != "", the full raw text is written to <TMPDIR>/yoke-bash-<spillID>.log.
 func BoundOutput(raw string, spillID string) BoundedResult {
 	return BoundOutputWithLimit(raw, spillID, MaxOutputBytes)
 }
@@ -69,7 +69,7 @@ func BoundOutputWithLimit(raw string, spillID string, maxBytes int) BoundedResul
 	var spillPath string
 	if IsValidSpillID(spillID) {
 		tmpDir := filepath.Clean(os.TempDir())
-		p := filepath.Join(tmpDir, fmt.Sprintf("tawl-bash-%s.log", spillID))
+		p := filepath.Join(tmpDir, fmt.Sprintf("yoke-bash-%s.log", spillID))
 		if filepath.Dir(p) == tmpDir {
 			if err := os.WriteFile(p, []byte(raw), 0o600); err == nil {
 				spillPath = p

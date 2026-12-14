@@ -6,7 +6,7 @@ import (
 	"errors"
 	"io"
 
-	"github.com/tchoi2/tawl/internal/executor"
+	"github.com/tchoi2/yoke/internal/executor"
 )
 
 var (

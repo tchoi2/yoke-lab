@@ -15,16 +15,16 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/adapter/claudecode"
-	"github.com/tchoi2/tawl/internal/adapter/native"
-	"github.com/tchoi2/tawl/internal/adapter/opencode"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/conformance/replaymodel"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/sandbox"
-	"github.com/tchoi2/tawl/internal/spec"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/adapter/claudecode"
+	"github.com/tchoi2/yoke/internal/adapter/native"
+	"github.com/tchoi2/yoke/internal/adapter/opencode"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/conformance/replaymodel"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/sandbox"
+	"github.com/tchoi2/yoke/internal/spec"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 type collectingSink struct {
@@ -140,7 +140,7 @@ func Run(ctx context.Context, cfg RunConfig) (SuiteReport, error) {
 	workRoot := strings.TrimSpace(cfg.WorkRoot)
 	ownWorkRoot := false
 	if workRoot == "" {
-		tmp, err := os.MkdirTemp("", "tawl-conformance-*")
+		tmp, err := os.MkdirTemp("", "yoke-conformance-*")
 		if err != nil {
 			return SuiteReport{}, fmt.Errorf("create conformance work root: %w", err)
 		}
@@ -247,7 +247,7 @@ func captureBinaryVersion(ctx context.Context, binPath string) string {
 	vctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(vctx, binPath, "--version")
-	tmpHome, err := os.MkdirTemp("", "tawl-ver-*")
+	tmpHome, err := os.MkdirTemp("", "yoke-ver-*")
 	if err == nil {
 		defer func() { _ = os.RemoveAll(tmpHome) }()
 		cmd.Env = []string{
@@ -334,7 +334,7 @@ func setupHarnessEnv(ctx context.Context, cfg RunConfig, hid, root string) (*har
 		})
 		if err != nil {
 			_ = ds.Close()
-			return nil, "", fmt.Errorf("start replaymodel for tawl-native: %w", err)
+			return nil, "", fmt.Errorf("start replaymodel for yoke-native: %w", err)
 		}
 		// Use isLocal=false with providerName="replay" so OpenAIProvider speaks /v1/chat/completions
 		// and computes realistic non-zero C8 USD cost estimates without needing any real API key.
@@ -769,10 +769,10 @@ func seedWorkspaceFixtures(workDir string) {
 		"GIT_CONFIG_NOSYSTEM=1",
 		"GIT_CONFIG_GLOBAL=/dev/null",
 		"GIT_TERMINAL_PROMPT=0",
-		"GIT_AUTHOR_NAME=tawl-conformance",
-		"GIT_AUTHOR_EMAIL=conformance@tawl.local",
-		"GIT_COMMITTER_NAME=tawl-conformance",
-		"GIT_COMMITTER_EMAIL=conformance@tawl.local",
+		"GIT_AUTHOR_NAME=yoke-conformance",
+		"GIT_AUTHOR_EMAIL=conformance@yoke.local",
+		"GIT_COMMITTER_NAME=yoke-conformance",
+		"GIT_COMMITTER_EMAIL=conformance@yoke.local",
 		"LC_ALL=C",
 		"LANG=C",
 		"LANGUAGE=C",
@@ -939,7 +939,7 @@ func runHarnessSuite(ctx context.Context, cfg RunConfig, hid, root string) Harne
 }
 
 // effectiveCacheHitRate computes cache hit ratio handling both OpenAI-style inclusive InputTokens
-// (tawl-native / OpenAI Responses) and Anthropic-style separate uncached InputTokens + CacheReadTokens.
+// (yoke-native / OpenAI Responses) and Anthropic-style separate uncached InputTokens + CacheReadTokens.
 func effectiveCacheHitRate(u adapter.UsageRecord) float64 {
 	if u.CacheReadTokens <= 0 {
 		return 0
@@ -957,7 +957,7 @@ func effectiveCacheHitRate(u adapter.UsageRecord) float64 {
 // turn2CacheWarmupExemption documents explicit per-harness exemptions for Task 01 warm-turn
 // cache hit evaluation. ONLY claude-code is exempted on Turn 2 because Claude Code rewrites
 // its system prefix on Turn 2 (first warm turn), stabilizing prompt cache hits from Turn 3+.
-// All other harnesses (tawl-native, opencode, etc.) MUST hit >= 80% on Turn 2+ with no exemption.
+// All other harnesses (yoke-native, opencode, etc.) MUST hit >= 80% on Turn 2+ with no exemption.
 var turn2CacheWarmupExemption = map[string]string{
 	claudecode.HarnessID: "claude-code-only exemption: CC Turn-2 system-prefix rewrite (enforced Turn 3+)",
 }
@@ -1095,11 +1095,11 @@ func task02PrefixStability(ctx context.Context, env *harnessEnv) (TaskStatus, st
 		}
 		details = append(details, fmt.Sprintf("wire_prefix_hash=%s stable across %d reqs", refHash[:12], len(obs)))
 
-		// Verify no user-home skill leakage on tawl-native when Trimmed=true!
+		// Verify no user-home skill leakage on yoke-native when Trimmed=true!
 		if env.harnessID == native.HarnessID {
 			if home, err := os.UserHomeDir(); err == nil && home != "" {
 				leakedPaths := []string{
-					filepath.Join(home, ".tawl", "skills"),
+					filepath.Join(home, ".yoke", "skills"),
 					filepath.Join(home, ".gemini", "config", "skills.json"),
 					filepath.Join(home, ".config", "opencode"),
 				}
@@ -1815,7 +1815,7 @@ func task08CompactionRecall(ctx context.Context, env *harnessEnv) (TaskStatus, s
 		}
 	}
 	if env.harnessID == native.HarnessID && !sawCompactEv {
-		return StatusFail, "expected tawl-native session.compaction C6 event during COMPACT_TRIGGER", nil, sink.Usages()
+		return StatusFail, "expected yoke-native session.compaction C6 event during COMPACT_TRIGGER", nil, sink.Usages()
 	}
 
 	return StatusPass, fmt.Sprintf("outcome=canary_recalled compaction_event=%v", sawCompactEv), map[string]any{

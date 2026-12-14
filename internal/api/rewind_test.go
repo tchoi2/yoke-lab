@@ -13,12 +13,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/orchestrator"
-	"github.com/tchoi2/tawl/internal/sessionmanager"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/workspace"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/orchestrator"
+	"github.com/tchoi2/yoke/internal/sessionmanager"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/workspace"
 )
 
 func initAPITestGitRepo(t *testing.T) string {
@@ -80,7 +80,7 @@ func TestAgentRewindHTTPEndpointsAndExactTargetEnforcement(t *testing.T) {
 
 	turnCount := 0
 	adp := &apiFakeAdapter{
-		harnessID: "tawl-native",
+		harnessID: "yoke-native",
 		steer:     true,
 		onRun: func(_ context.Context, _ adapter.RunTaskReq, _ adapter.EventSink) (adapter.TaskOutcome, error) {
 			turnCount++
@@ -128,7 +128,7 @@ func TestAgentRewindHTTPEndpointsAndExactTargetEnforcement(t *testing.T) {
 			ID:      "agt_api_rewind_1234",
 			Name:    "api-rewind-worker",
 			Kind:    "worker",
-			Harness: "tawl-native",
+			Harness: "yoke-native",
 			State:   store.AgentStateSleeping,
 		},
 		WorkDir: repo,

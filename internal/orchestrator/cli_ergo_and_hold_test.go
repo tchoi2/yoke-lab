@@ -12,13 +12,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/executor"
-	"github.com/tchoi2/tawl/internal/orchestrator"
-	"github.com/tchoi2/tawl/internal/sandbox/remote"
-	"github.com/tchoi2/tawl/internal/spec"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/workspace"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/executor"
+	"github.com/tchoi2/yoke/internal/orchestrator"
+	"github.com/tchoi2/yoke/internal/sandbox/remote"
+	"github.com/tchoi2/yoke/internal/spec"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/workspace"
 )
 
 func initGitRepoFormat(t *testing.T, objFmt string) (string, string) {
@@ -93,12 +93,12 @@ func TestRemoteSpawnDefaults_CommitOIDPinning_Isolation_DirtyNotice_AndGates(t *
 	fakeBin := buildFakeDriverBin(t)
 	specsDir := writeErgoTestSpecsRepo(t, map[string]string{
 		"default-remote.toml": `
-api_version = "fabric.tawl/v1"
+api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 [metadata]
 name = "default-remote"
 [execution]
-harnesses = ["tawl-native"]
+harnesses = ["yoke-native"]
 min_isolation = "I1"
 [execution.workspace_policy]
 rw_paths = ["**"]
@@ -106,12 +106,12 @@ rw_paths = ["**"]
 permission_mode = "bypassPermissions"
 `,
 		"high-iso.toml": `
-api_version = "fabric.tawl/v1"
+api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 [metadata]
 name = "high-iso"
 [execution]
-harnesses = ["tawl-native"]
+harnesses = ["yoke-native"]
 min_isolation = "I4"
 [execution.workspace_policy]
 rw_paths = ["**"]
@@ -119,12 +119,12 @@ rw_paths = ["**"]
 permission_mode = "bypassPermissions"
 `,
 		"denied-remote.toml": `
-api_version = "fabric.tawl/v1"
+api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 [metadata]
 name = "denied-remote"
 [execution]
-harnesses = ["tawl-native"]
+harnesses = ["yoke-native"]
 min_isolation = "I3"
 [execution.workspace_policy]
 rw_paths = ["**"]
@@ -133,7 +133,7 @@ denied_paths = ["secrets/**"]
 permission_mode = "bypassPermissions"
 `,
 		"cc-only.toml": `
-api_version = "fabric.tawl/v1"
+api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 [metadata]
 name = "cc-only"
@@ -181,7 +181,7 @@ permission_mode = "bypassPermissions"
 	})
 	defer bundleStore.Close(ctx)
 
-	adp := &remoteTestAdapter{harness: "tawl-native", remoteCap: true}
+	adp := &remoteTestAdapter{harness: "yoke-native", remoteCap: true}
 	ccAdp := &remoteTestAdapter{harness: "claude-code", remoteCap: false}
 	orch, err := orchestrator.New(orchestrator.Config{
 		Store:               ds,
@@ -232,9 +232,9 @@ permission_mode = "bypassPermissions"
 		t.Fatalf("expected dirty checkout notice referencing short SHA %s, got %q", sha1OID[:12], res1.DirtyCheckoutNotice)
 	}
 
-	// 1b. Remote agent MUST be refused by AcquireAgentHold (`tawl agents open`) with pointer to `tawl attach <id>`.
-	if _, err := orch.AcquireAgentHold(ctx, orchestrator.AcquireHoldRequest{AgentID: "agt_remote_sha1"}); !errors.Is(err, orchestrator.ErrHoldUnsupported) || !strings.Contains(err.Error(), "tawl attach agt_remote_sha1") {
-		t.Fatalf("expected ErrHoldUnsupported pointing to tawl attach for remote agent, got %v", err)
+	// 1b. Remote agent MUST be refused by AcquireAgentHold (`yoke agents open`) with pointer to `yoke attach <id>`.
+	if _, err := orch.AcquireAgentHold(ctx, orchestrator.AcquireHoldRequest{AgentID: "agt_remote_sha1"}); !errors.Is(err, orchestrator.ErrHoldUnsupported) || !strings.Contains(err.Error(), "yoke attach agt_remote_sha1") {
+		t.Fatalf("expected ErrHoldUnsupported pointing to yoke attach for remote agent, got %v", err)
 	}
 
 	// 2. SHA-256 repo: explicit branch ref pins to 64-hex OID, clean repo has no dirty notice, max(spec=I4, driver=I3) -> I4.
@@ -296,13 +296,13 @@ permission_mode = "bypassPermissions"
 
 	// 6. ErrDirtySpecRemote semantics remain completely intact when spec file itself is dirty!
 	if err := os.WriteFile(filepath.Join(specsDir, "default-remote.toml"), []byte(`
-api_version = "fabric.tawl/v1"
+api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 [metadata]
 name = "default-remote"
 description = "uncommitted dirty edit"
 [execution]
-harnesses = ["tawl-native"]
+harnesses = ["yoke-native"]
 min_isolation = "I1"
 [execution.workspace_policy]
 rw_paths = ["**"]
@@ -327,12 +327,12 @@ func TestRemoteInterrupt_CommitsInterruptedAndSnapshotsTurnBoundary(t *testing.T
 	hostRepo, _ := initGitRepoFormat(t, workspace.ObjectFormatSHA256)
 	specsDir := writeErgoTestSpecsRepo(t, map[string]string{
 		"remote-worker.toml": `
-api_version = "fabric.tawl/v1"
+api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 [metadata]
 name = "remote-worker"
 [execution]
-harnesses = ["tawl-native"]
+harnesses = ["yoke-native"]
 min_isolation = "I3"
 [execution.workspace_policy]
 rw_paths = ["**"]
@@ -372,7 +372,7 @@ permission_mode = "bypassPermissions"
 	var snapCount atomic.Int32
 
 	adp := &remoteTestAdapter{
-		harness:   "tawl-native",
+		harness:   "yoke-native",
 		remoteCap: true,
 		onRun: func(runCtx context.Context, req adapter.RunTaskReq, _ adapter.EventSink) (adapter.TaskOutcome, error) {
 			// Write a file inside the remote sandbox before getting interrupted!
@@ -612,7 +612,7 @@ func TestAgentHold_LifecycleRecoveryAndRestartPersistence(t *testing.T) {
 			return adapter.TaskOutcome{Status: adapter.TaskCompleted, Report: "ok:" + req.InboxBatch[0].Body}, nil
 		},
 	}
-	natAdp := &remoteTestAdapter{harness: "tawl-native", remoteCap: true}
+	natAdp := &remoteTestAdapter{harness: "yoke-native", remoteCap: true}
 
 	newOrch := func(s *store.DaemonStore) *orchestrator.Orchestrator {
 		o, err := orchestrator.New(orchestrator.Config{
@@ -639,21 +639,21 @@ func TestAgentHold_LifecycleRecoveryAndRestartPersistence(t *testing.T) {
 	orch := newOrch(ds)
 	defer orch.Stop()
 
-	// Seed local claude-code agent, local tawl-native agent, and remote agent.
+	// Seed local claude-code agent, local yoke-native agent, and remote agent.
 	if err := ds.UpsertManagedAgent(store.Agent{
 		ID: "agt_cc_local", Name: "cc-local", Kind: "worker", Harness: "claude-code", State: store.AgentStateSleeping,
 	}, "", workDir, nowFn()); err != nil {
 		t.Fatal(err)
 	}
 	if err := ds.UpsertManagedAgent(store.Agent{
-		ID: "agt_nat_local", Name: "nat-local", Kind: "worker", Harness: "tawl-native", State: store.AgentStateSleeping,
+		ID: "agt_nat_local", Name: "nat-local", Kind: "worker", Harness: "yoke-native", State: store.AgentStateSleeping,
 	}, "", workDir, nowFn()); err != nil {
 		t.Fatal(err)
 	}
 
-	// 1. Refuse tawl-native with pointer to `tawl attach <id>`.
-	if _, err := orch.AcquireAgentHold(ctx, orchestrator.AcquireHoldRequest{AgentID: "agt_nat_local"}); !errors.Is(err, orchestrator.ErrHoldUnsupported) || !strings.Contains(err.Error(), "tawl attach agt_nat_local") {
-		t.Fatalf("expected ErrHoldUnsupported pointing to tawl attach, got %v", err)
+	// 1. Refuse yoke-native with pointer to `yoke attach <id>`.
+	if _, err := orch.AcquireAgentHold(ctx, orchestrator.AcquireHoldRequest{AgentID: "agt_nat_local"}); !errors.Is(err, orchestrator.ErrHoldUnsupported) || !strings.Contains(err.Error(), "yoke attach agt_nat_local") {
+		t.Fatalf("expected ErrHoldUnsupported pointing to yoke attach, got %v", err)
 	}
 
 	// 1b. B3: Cross-PID-namespace wrapper MUST be refused!

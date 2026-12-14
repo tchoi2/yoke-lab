@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 func waitForSessionRuns(t *testing.T, ds *store.DaemonStore, sessionID string, wantRuns int, timeout time.Duration) {
@@ -46,7 +46,7 @@ func countSessionDBSubmissions(t *testing.T, dbPath string) int {
 // marks the daemon.db inbox row delivered.
 func TestModeAInboxHandoffCrashBeforeSessionInsert(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("TAWL_HOME", tmp)
+	t.Setenv("YOKE_HOME", tmp)
 
 	cfg := config.Default()
 	cfg.DataDir = filepath.Join(tmp, "data")
@@ -151,7 +151,7 @@ func TestModeAInboxHandoffCrashBeforeSessionInsert(t *testing.T) {
 // submission on restart: unique inbox_item_id absorbs the replay and daemon.db transitions to delivered.
 func TestModeAInboxHandoffCrashAfterSessionInsertBeforeMark(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("TAWL_HOME", tmp)
+	t.Setenv("YOKE_HOME", tmp)
 
 	cfg := config.Default()
 	cfg.DataDir = filepath.Join(tmp, "data")
@@ -264,7 +264,7 @@ func TestModeAInboxHandoffCrashAfterSessionInsertBeforeMark(t *testing.T) {
 // daemon.db inbox.
 func TestModeAInboxNoBypassWhenAgentRowMissing(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("TAWL_HOME", tmp)
+	t.Setenv("YOKE_HOME", tmp)
 
 	cfg := config.Default()
 	cfg.DataDir = filepath.Join(tmp, "data")

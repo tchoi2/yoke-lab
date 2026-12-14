@@ -20,37 +20,37 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/c9ingest"
+	"github.com/tchoi2/yoke/internal/c9ingest"
 )
 
 const (
-	// Subcommand is the hidden internal subcommand (`tawl __wsd ...`) used inside
-	// bwrap jails via `/run/tawl/jail-exec __wsd ...` with zero extra host binaries.
+	// Subcommand is the hidden internal subcommand (`yoke __wsd ...`) used inside
+	// bwrap jails via `/run/yoke/jail-exec __wsd ...` with zero extra host binaries.
 	Subcommand = "__wsd"
 
-	// EnvIngestSocket specifies the Zone 3 ingest-only UDS path (in-jail default: /run/tawl/ingest.sock).
-	EnvIngestSocket = "TAWL_WSD_INGEST_SOCKET"
+	// EnvIngestSocket specifies the Zone 3 ingest-only UDS path (in-jail default: /run/yoke/ingest.sock).
+	EnvIngestSocket = "YOKE_WSD_INGEST_SOCKET"
 
 	// EnvToken specifies the per-workspace Zone 3 ingest-only bearer token.
-	EnvToken = "TAWL_WSD_TOKEN"
+	EnvToken = "YOKE_WSD_TOKEN"
 
 	// EnvSessionID specifies the target session ID for C9 ingest paths.
-	EnvSessionID = "TAWL_WSD_SESSION_ID"
+	EnvSessionID = "YOKE_WSD_SESSION_ID"
 
 	// EnvHookSocket specifies an optional local in-jail UDS path where hooks emit NDJSON events.
-	EnvHookSocket = "TAWL_WSD_HOOK_SOCKET"
+	EnvHookSocket = "YOKE_WSD_HOOK_SOCKET"
 
 	// EnvHookFIFO specifies an optional local in-jail FIFO path where hooks write NDJSON events.
-	EnvHookFIFO = "TAWL_WSD_HOOK_FIFO"
+	EnvHookFIFO = "YOKE_WSD_HOOK_FIFO"
 
 	// EnvOutboxPath specifies an optional bounded local disk outbox file path.
-	EnvOutboxPath = "TAWL_WSD_OUTBOX_PATH"
+	EnvOutboxPath = "YOKE_WSD_OUTBOX_PATH"
 
 	// EnvKeepalive specifies the C9 application keepalive interval (default 60s).
-	EnvKeepalive = "TAWL_WSD_KEEPALIVE"
+	EnvKeepalive = "YOKE_WSD_KEEPALIVE"
 
 	// DefaultInJailIngestSocket is the standard bind-mount path of the C9 ingest UDS inside a jail.
-	DefaultInJailIngestSocket = "/run/tawl/ingest.sock"
+	DefaultInJailIngestSocket = "/run/yoke/ingest.sock"
 
 	// DefaultKeepaliveInterval is the default C9 keepalive interval (60-120s range).
 	DefaultKeepaliveInterval = c9ingest.DefaultKeepaliveInterval
@@ -69,7 +69,7 @@ const (
 
 func init() {
 	// Keep Go runtime thread count minimal when launched inside cgroup-bounded jails
-	// via `/run/tawl/jail-exec __wsd ...`.
+	// via `/run/yoke/jail-exec __wsd ...`.
 	if len(os.Args) > 1 && os.Args[1] == Subcommand {
 		runtime.GOMAXPROCS(1)
 	}

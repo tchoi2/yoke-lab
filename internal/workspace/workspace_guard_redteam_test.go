@@ -77,7 +77,7 @@ func TestRedTeam_WorkspaceGuard_MissesExistingNonTestProductionBypassFlags(t *te
 // NewStoreFenceValidator reference that is not wired into newProductionWorkspaceStore's FenceValidator.
 func TestRedTeam_WorkspaceGuard_UnkeyedStructLiteralBypassesASTGuard(t *testing.T) {
 	const evilProdSnippet = `package main
-import "github.com/tchoi2/tawl/internal/workspace"
+import "github.com/tchoi2/yoke/internal/workspace"
 func newProductionWorkspaceStore() *workspace.GitWorktreeStore {
 	// Positional struct literal sets AllowUnfencedForTesting=true (4th field) without naming it.
 	return workspace.NewGitWorktreeStore(workspace.GitWorktreeStoreConfig{"/tmp/r", "/tmp/p", nil, true, nil, nil, nil})
@@ -85,13 +85,13 @@ func newProductionWorkspaceStore() *workspace.GitWorktreeStore {
 func deadRef() { _ = workspace.NewStoreFenceValidator }
 `
 	fset := token.NewFileSet()
-	fileAST, err := parser.ParseFile(fset, "cmd/tawl/main.go", evilProdSnippet, 0)
+	fileAST, err := parser.ParseFile(fset, "cmd/yoke/main.go", evilProdSnippet, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	var audit prodGuardAudit
-	auditProductionAST(fset, "cmd/tawl/main.go", fileAST, &audit)
+	auditProductionAST(fset, "cmd/yoke/main.go", fileAST, &audit)
 
 	if len(audit.violations) == 0 {
 		t.Fatal("auditProductionAST failed to catch unkeyed positional GitWorktreeStoreConfig literal")

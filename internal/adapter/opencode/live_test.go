@@ -17,8 +17,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 func writeResponsesSSE(w http.ResponseWriter, flusher http.Flusher, events []struct {
@@ -85,11 +85,11 @@ func emitMockToolCallResponse(w http.ResponseWriter, flusher http.Flusher, respI
 }
 
 // TestLiveOpenCodeV2AuthPolicySteerReportCapAndStandalone is an opt-in live test gated
-// behind TAWL_LIVE_OPENCODE_TEST=1 proving E1, B1, and E2 against the real installed
+// behind YOKE_LIVE_OPENCODE_TEST=1 proving E1, B1, and E2 against the real installed
 // `opencode v2.2.6` binary using a local Go OpenAI Responses SSE mock (zero API keys, zero network).
 func TestLiveOpenCodeV2AuthPolicySteerReportCapAndStandalone(t *testing.T) {
-	if os.Getenv("TAWL_LIVE_OPENCODE_TEST") != "1" {
-		t.Skip("set TAWL_LIVE_OPENCODE_TEST=1 to run live opencode v2 integration test")
+	if os.Getenv("YOKE_LIVE_OPENCODE_TEST") != "1" {
+		t.Skip("set YOKE_LIVE_OPENCODE_TEST=1 to run live opencode v2 integration test")
 	}
 	bin, err := exec.LookPath("opencode")
 	if err != nil {
@@ -264,7 +264,7 @@ func TestLiveOpenCodeV2AuthPolicySteerReportCapAndStandalone(t *testing.T) {
 	t.Logf("[E2 PASS] unauth GET /api/info -> 401 (%s); auth GET /api/info -> 200 version=%s pid=%d",
 		strings.TrimSpace(string(unauthBody)), info.Version, info.PID)
 
-	// === PROOF 2 (B1): GET /api/config contains ONLY tawl's isolated opencode.json ===
+	// === PROOF 2 (B1): GET /api/config contains ONLY yoke's isolated opencode.json ===
 	cfgEntries, err := sharedAdp.client.GetConfig(ctx, srvURL, srvPW, workDir)
 	if err != nil || len(cfgEntries) == 0 {
 		t.Fatalf("B1 FAIL: GetConfig: entries=%+v err=%v", cfgEntries, err)

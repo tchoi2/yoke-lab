@@ -79,7 +79,7 @@ func firstCPUFromMask(mask []byte) ([]byte, bool) {
 }
 
 // currentAffinityHex returns the hex-encoded CPU affinity mask of the calling
-// thread when more than one CPU is permitted, so `tawl __jail-exec` can be
+// thread when more than one CPU is permitted, so `yoke __jail-exec` can be
 // spawned pinned to 1 CPU (keeping Go's runtime at GOMAXPROCS=1 / ~4 OS threads
 // under tight cgroup pids.max) and restore the full CPU mask right before execve.
 func currentAffinityHex() string {
@@ -92,7 +92,7 @@ func currentAffinityHex() string {
 
 // startCmdSingleCPU starts cmd while temporarily pinning ONLY the spawning OS
 // thread to a single permitted CPU, restoring the thread's full affinity mask
-// immediately after fork/exec returns. The child (`bwrap` -> `tawl __jail-exec`)
+// immediately after fork/exec returns. The child (`bwrap` -> `yoke __jail-exec`)
 // inherits the 1-CPU mask so Go's runtime boots with GOMAXPROCS=1 (4 OS threads,
 // never triggering a 0.25*nproc GC mark worker burst under tight TasksMax), and
 // `__jail-exec` restores RestoreAffinity immediately prior to syscall.Exec.

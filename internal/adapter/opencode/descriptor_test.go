@@ -3,7 +3,7 @@ package opencode
 import (
 	"testing"
 
-	"github.com/tchoi2/tawl/internal/adapter"
+	"github.com/tchoi2/yoke/internal/adapter"
 )
 
 func TestDescriptorContract(t *testing.T) {

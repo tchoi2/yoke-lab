@@ -16,9 +16,9 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/sandbox"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/sandbox"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 const (
@@ -324,7 +324,7 @@ func (a *Adapter) ensureSharedServer(ctx context.Context, compiled CompiledPolic
 			a.sharedRoot = root
 			a.sharedRootOwned = false
 		} else {
-			tmpRoot, err := os.MkdirTemp("", "tawl-opencode-shared-*")
+			tmpRoot, err := os.MkdirTemp("", "yoke-opencode-shared-*")
 			if err != nil {
 				return "", "", 0, "", nil, fmt.Errorf("create shared isolated opencode root: %w", err)
 			}
@@ -362,14 +362,14 @@ func (a *Adapter) ensureSharedServer(ctx context.Context, compiled CompiledPolic
 func (a *Adapter) standaloneRoot(agentID, workDir string) (string, error) {
 	seg := sanitizeDirSegment(agentID)
 	if workDir != "" {
-		return filepath.Join(workDir, ".tawl-opencode", seg), nil
+		return filepath.Join(workDir, ".yoke-opencode", seg), nil
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if existing, ok := a.standaloneDir[seg]; ok {
 		return existing, nil
 	}
-	dir, err := os.MkdirTemp("", "tawl-opencode-"+seg+"-")
+	dir, err := os.MkdirTemp("", "yoke-opencode-"+seg+"-")
 	if err != nil {
 		return "", fmt.Errorf("create standalone temp dir: %w", err)
 	}

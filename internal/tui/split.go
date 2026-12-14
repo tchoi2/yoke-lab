@@ -16,12 +16,12 @@ import (
 
 	"golang.org/x/term"
 
-	"github.com/tchoi2/tawl/internal/api"
-	"github.com/tchoi2/tawl/internal/engine"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/sessionmanager"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/templates"
+	"github.com/tchoi2/yoke/internal/api"
+	"github.com/tchoi2/yoke/internal/engine"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/sessionmanager"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/templates"
 )
 
 const (
@@ -557,7 +557,7 @@ func (a *SplitApp) HandleKey(k KeyEvent) (quit bool) {
 				pick := a.models[a.modelCursor]
 				a.mode = ModeNormal
 				if !pick.Available {
-					a.setToastLocked(fmt.Sprintf("%s needs %s API key — run `tawl setup` or use Web UI 🔑 Add API Keys", pick.Label, strings.ToUpper(pick.Provider)), true)
+					a.setToastLocked(fmt.Sprintf("%s needs %s API key — run `yoke setup` or use Web UI 🔑 Add API Keys", pick.Label, strings.ToUpper(pick.Provider)), true)
 				} else {
 					sid := a.activeID
 					mdl := pick.ID
@@ -1216,7 +1216,7 @@ func (a *SplitApp) submitPromptLocked(kind PromptKind, val string) (quit bool) {
 					}
 				})
 			} else {
-				a.setToastLocked("Usage: :keys <gemini|anthropic|openai> <API_KEY> (or run `tawl setup`)", true)
+				a.setToastLocked("Usage: :keys <gemini|anthropic|openai> <API_KEY> (or run `yoke setup`)", true)
 			}
 		case cmd == "archive":
 			sid := a.activeID
@@ -1676,7 +1676,7 @@ func (a *SplitApp) renderSidebarPaneLocked(w, h int) []string {
 	if a.focus == FocusSidebar {
 		hdrFocus = ansiAccent + "● " + ansiReset
 	}
-	lines = append(lines, " "+hdrFocus+ansiBold+ansiAccent+"✶ TAWL"+ansiReset+ansiFgMuted+"  ([ hide)"+ansiReset)
+	lines = append(lines, " "+hdrFocus+ansiBold+ansiAccent+"✶ YOKE"+ansiReset+ansiFgMuted+"  ([ hide)"+ansiReset)
 	lines = append(lines, " "+ansiCyan+"[+n Session]"+ansiReset+" "+ansiAccent+"[+B Bot]"+ansiReset)
 	if a.filterQuery != "" {
 		lines = append(lines, " "+ansiYellow+"Filter: "+a.filterQuery+ansiReset)
@@ -2396,10 +2396,10 @@ func (a *SplitApp) renderModelPickerLocked(cols, rows int) string {
 func (a *SplitApp) renderHelpScreenLocked(cols, rows int) string {
 	help := []string{
 		"",
-		"  " + ansiBold + ansiAccent + "✶ TAWL Split-Pane Vim Keybindings (Press ? or Esc to close)" + ansiReset,
+		"  " + ansiBold + ansiAccent + "✶ YOKE Split-Pane Vim Keybindings (Press ? or Esc to close)" + ansiReset,
 		"  " + ansiFgMuted + strings.Repeat("─", minInt(cols-4, 68)) + ansiReset,
 		"  " + ansiBold + "Global & Panes" + ansiReset,
-		"    Ctrl+D / q / :q      Exit TUI cleanly (tawl.service & Web UI stay running)",
+		"    Ctrl+D / q / :q      Exit TUI cleanly (yoke.service & Web UI stay running)",
 		"    h / l / Tab          Move focus across Sessions Sidebar <-> Chat <-> Details",
 		"    [  or  d             Toggle Left Sidebar ([) / Toggle Right Details Drawer (d)",
 		"",
@@ -2616,7 +2616,7 @@ func RunSplitScreenTUI(ctx context.Context, cli *api.Client, opts SyncedTUIOptio
 				}
 			}
 			if !anyReady {
-				_, _ = fmt.Fprintf(outFile, "\n%sWelcome to TAWL! Let's connect a model provider first:%s\n", ansiYellow, ansiReset)
+				_, _ = fmt.Fprintf(outFile, "\n%sWelcome to YOKE! Let's connect a model provider first:%s\n", ansiYellow, ansiReset)
 				_ = RunSetupWizard(ctx, cli, inFile, outFile)
 			}
 		}
@@ -2694,7 +2694,7 @@ func RunSplitScreenTUI(ctx context.Context, cli *api.Client, opts SyncedTUIOptio
 	defer func() {
 		_, _ = io.WriteString(outFile, ansiMouseOff+ansiShowCur+ansiAltExit)
 		_ = term.Restore(int(inFile.Fd()), oldState)
-		_, _ = fmt.Fprintf(outFile, "%sDetached from TAWL TUI — tawl.service & Web UI remain running.%s\n", ansiDim, ansiReset)
+		_, _ = fmt.Fprintf(outFile, "%sDetached from YOKE TUI — yoke.service & Web UI remain running.%s\n", ansiDim, ansiReset)
 	}()
 	_, _ = io.WriteString(outFile, ansiAltEnter+ansiHideCur+ansiMouseOn)
 

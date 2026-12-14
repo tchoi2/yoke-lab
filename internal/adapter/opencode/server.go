@@ -18,9 +18,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/agentproc"
-	"github.com/tchoi2/tawl/internal/sandbox"
-	"github.com/tchoi2/tawl/internal/sandbox/broker"
+	"github.com/tchoi2/yoke/internal/agentproc"
+	"github.com/tchoi2/yoke/internal/sandbox"
+	"github.com/tchoi2/yoke/internal/sandbox/broker"
 )
 
 const (
@@ -242,7 +242,7 @@ type serverSpawnSpec struct {
 	ExtraEnv       map[string]string
 	BlockedEnv     []string
 	IsolatedRoot   string // REQUIRED for BOTH shared and standalone managed servers
-	ConfigJSON     []byte // tawl-owned opencode.json written into IsolatedRoot before start
+	ConfigJSON     []byte // yoke-owned opencode.json written into IsolatedRoot before start
 	WorkDir        string
 	ROPaths        []string
 	DeniedPaths    []string
@@ -390,7 +390,7 @@ func spawnAndWaitServerJailed(
 	roPaths := anchorSandboxPaths(workDir, spec.ROPaths)
 	deniedPaths := anchorSandboxPaths(workDir, spec.DeniedPaths)
 
-	socketDir, err := os.MkdirTemp("", "tawl-oc-jail-*")
+	socketDir, err := os.MkdirTemp("", "yoke-oc-jail-*")
 	if err != nil {
 		return nil, fmt.Errorf("create opencode jail socket dir: %w", err)
 	}
@@ -466,7 +466,7 @@ func spawnAndWaitServerJailed(
 			BrokerSocket:      brokerSock,
 			BrokerHost:        broker.DefaultVirtualHost,
 			BrokerPort:        broker.DefaultBridgePort,
-			VirtualHosts:      []string{"replay.tawl.internal"},
+			VirtualHosts:      []string{"replay.yoke.internal"},
 			InboundSocketDir:  inboundDir,
 			InboundSocketName: "serve.sock",
 			InboundTargetPort: port,
@@ -496,7 +496,7 @@ func spawnAndWaitServerJailed(
 	unixClient := NewClient(broker.NewUnixHTTPClient(hostInboundSock, 0))
 
 	ms := &managedServer{
-		url:          "http://inbound.tawl.internal",
+		url:          "http://inbound.yoke.internal",
 		password:     password,
 		isolatedRoot: spec.IsolatedRoot,
 		workDir:      workDir,

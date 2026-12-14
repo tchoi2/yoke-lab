@@ -13,10 +13,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/spec"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/spec"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 type pricingBudgetTestHarness struct {
@@ -73,12 +73,12 @@ func newPricingBudgetHarness(t *testing.T, dailyBudget float64, allowUntracked b
 		t.Fatal(err)
 	}
 	writeSpec := func(name, model string, maySpawn bool) {
-		body := fmt.Sprintf(`api_version = "fabric.tawl/v1"
+		body := fmt.Sprintf(`api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 [metadata]
 name = %q
 [execution]
-harnesses = ["tawl-native"]
+harnesses = ["yoke-native"]
 default_model = %q
 min_isolation = "I1"
 [execution.spawning]
@@ -106,7 +106,7 @@ permission_mode = "dontAsk"
 	}
 	t.Cleanup(func() { _ = ds.Close() })
 
-	adp := newFakeAdapter("tawl-native")
+	adp := newFakeAdapter("yoke-native")
 	drv := NewLocalPlacementDriver(ds, workDir, adp)
 	sink := &budgetEventSink{}
 

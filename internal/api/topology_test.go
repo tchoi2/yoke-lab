@@ -12,11 +12,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/discovery"
-	"github.com/tchoi2/tawl/internal/sessionmanager"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/topology"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/discovery"
+	"github.com/tchoi2/yoke/internal/sessionmanager"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/topology"
 )
 
 type fakeTmuxCollector struct {
@@ -40,7 +40,7 @@ func (f *fakeTmuxCollector) ListPanes(ctx context.Context) ([]topology.TmuxPane,
 
 func TestTopologyEndpointFlagsCacheAndFallback(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("TAWL_HOME", tmp)
+	t.Setenv("YOKE_HOME", tmp)
 
 	cfg := config.Default()
 	cfg.DataDir = filepath.Join(tmp, "data")
@@ -56,7 +56,7 @@ func TestTopologyEndpointFlagsCacheAndFallback(t *testing.T) {
 	}
 	t.Cleanup(mgr.Close)
 
-	// Seed a native tawl session + a registered external child agent pointing to tmux pane %2.
+	// Seed a native yoke session + a registered external child agent pointing to tmux pane %2.
 	if _, err := mgr.CreateSession(sessionmanager.CreateSessionReq{
 		ID:    "lead",
 		Title: "Lead",
@@ -156,7 +156,7 @@ func TestTopologyEndpointFlagsCacheAndFallback(t *testing.T) {
 	}
 	wg.Wait()
 
-	// 5. Collector error -> graceful fallback (200 OK, tmux_available=false, tawl sessions preserved).
+	// 5. Collector error -> graceful fallback (200 OK, tmux_available=false, yoke sessions preserved).
 	fakeTmux.mu.Lock()
 	fakeTmux.err = errors.New("no server running")
 	fakeTmux.mu.Unlock()
@@ -173,7 +173,7 @@ func TestTopologyEndpointFlagsCacheAndFallback(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&snapFallback); err != nil {
 		t.Fatalf("decode fallback snapshot: %v", err)
 	}
-	if snapFallback.TmuxAvailable || snapFallback.TmuxError == "" || snapFallback.Summary.TawlSessions != 1 {
+	if snapFallback.TmuxAvailable || snapFallback.TmuxError == "" || snapFallback.Summary.YokeSessions != 1 {
 		t.Fatalf("unexpected fallback snapshot: avail=%v err=%q summary=%+v", snapFallback.TmuxAvailable, snapFallback.TmuxError, snapFallback.Summary)
 	}
 }

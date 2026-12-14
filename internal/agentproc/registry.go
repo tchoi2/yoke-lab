@@ -10,11 +10,11 @@ import (
 
 const (
 	// EnvAgentProcess is injected into every managed harness and Mode A bash subprocess as a secondary marker.
-	EnvAgentProcess = "TAWL_AGENT_PROCESS"
+	EnvAgentProcess = "YOKE_AGENT_PROCESS"
 	// EnvAgentToken holds a per-worker/per-shell random hex token registered in agentproc while active.
-	EnvAgentToken = "TAWL_AGENT_TOKEN"
+	EnvAgentToken = "YOKE_AGENT_TOKEN"
 	// EnvAgentID records the owning agent/session identifier inside the harness subprocess environment.
-	EnvAgentID = "TAWL_AGENT_ID"
+	EnvAgentID = "YOKE_AGENT_ID"
 )
 
 // PeerCred describes OS kernel peer credentials obtained from a Unix domain socket
@@ -30,16 +30,16 @@ type PeerCred struct {
 // BlockedHarnessEnvVars lists API discovery, credential, and nested-session environment variables
 // stripped from every managed harness and Mode A bash subprocess environment.
 var BlockedHarnessEnvVars = []string{
-	"TAWL_SOCKET",
-	"TAWL_INGEST_SOCKET",
-	"TAWL_TOKEN",
-	"TAWL_AUTH_TOKEN",
-	"TAWL_CONFIG",
-	"TAWL_HOME",
-	"TAWL_DATA_DIR",
-	"TAWL_SERVER",
-	"TAWL_WSD_TOKEN",
-	"TAWL_WSD_INGEST_SOCKET",
+	"YOKE_SOCKET",
+	"YOKE_INGEST_SOCKET",
+	"YOKE_TOKEN",
+	"YOKE_AUTH_TOKEN",
+	"YOKE_CONFIG",
+	"YOKE_HOME",
+	"YOKE_DATA_DIR",
+	"YOKE_SERVER",
+	"YOKE_WSD_TOKEN",
+	"YOKE_WSD_INGEST_SOCKET",
 	"OPENCODE_SERVER_PASSWORD",
 	"TMUX",
 	"TMUX_PANE",
@@ -58,19 +58,19 @@ var CrossHarnessCredEnvVars = []string{
 	"GEMINI_API_KEY",
 	"GOOGLE_API_KEY",
 	"LOCAL_API_KEY",
-	"TAWL_TOKEN",
-	"TAWL_AUTH_TOKEN",
-	"TAWL_SOCKET",
-	"TAWL_INGEST_SOCKET",
-	"TAWL_AGENT_TOKEN",
-	"TAWL_AGENT_PROCESS",
-	"TAWL_AGENT_ID",
-	"TAWL_CONFIG",
-	"TAWL_HOME",
-	"TAWL_DATA_DIR",
-	"TAWL_SERVER",
-	"TAWL_WSD_TOKEN",
-	"TAWL_WSD_INGEST_SOCKET",
+	"YOKE_TOKEN",
+	"YOKE_AUTH_TOKEN",
+	"YOKE_SOCKET",
+	"YOKE_INGEST_SOCKET",
+	"YOKE_AGENT_TOKEN",
+	"YOKE_AGENT_PROCESS",
+	"YOKE_AGENT_ID",
+	"YOKE_CONFIG",
+	"YOKE_HOME",
+	"YOKE_DATA_DIR",
+	"YOKE_SERVER",
+	"YOKE_WSD_TOKEN",
+	"YOKE_WSD_INGEST_SOCKET",
 }
 
 // StripCrossHarnessCreds returns a cloned env map with all cross-harness provider keys,
@@ -197,10 +197,10 @@ func SnapshotTokens() []string {
 }
 
 // SanitizeHarnessEnv constructs a clean subprocess environment that:
-//  1. Strips all BlockedHarnessEnvVars (TAWL_SOCKET, TAWL_TOKEN, TAWL_AUTH_TOKEN, TAWL_CONFIG,
-//     TAWL_HOME, TAWL_DATA_DIR, TAWL_SERVER, TMUX, TMUX_PANE, CLAUDECODE) and extraBlocked from
+//  1. Strips all BlockedHarnessEnvVars (YOKE_SOCKET, YOKE_TOKEN, YOKE_AUTH_TOKEN, YOKE_CONFIG,
+//     YOKE_HOME, YOKE_DATA_DIR, YOKE_SERVER, TMUX, TMUX_PANE, CLAUDECODE) and extraBlocked from
 //     both baseEnv and extra.
-//  2. Injects TAWL_AGENT_PROCESS=1, TAWL_AGENT_TOKEN, and TAWL_AGENT_ID AFTER extra so Policy.Env
+//  2. Injects YOKE_AGENT_PROCESS=1, YOKE_AGENT_TOKEN, and YOKE_AGENT_ID AFTER extra so Policy.Env
 //     cannot strip or spoof the marker env vars.
 func SanitizeHarnessEnv(baseEnv []string, extra map[string]string, extraBlocked []string, agentID, agentToken string) []string {
 	blocked := make(map[string]bool, len(BlockedHarnessEnvVars)+len(extraBlocked))

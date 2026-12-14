@@ -16,8 +16,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 var (
@@ -29,7 +29,7 @@ var (
 func buildFakeClaude(t *testing.T) string {
 	t.Helper()
 	fakeClaudeOnce.Do(func() {
-		dir, err := os.MkdirTemp("", "tawl-fake-claude-*")
+		dir, err := os.MkdirTemp("", "yoke-fake-claude-*")
 		if err != nil {
 			fakeClaudeErr = err
 			return

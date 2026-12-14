@@ -6,7 +6,7 @@ import (
 	"strings"
 	"text/tabwriter"
 
-	"github.com/tchoi2/tawl/internal/conformance"
+	"github.com/tchoi2/yoke/internal/conformance"
 )
 
 // FormatTable renders the HostFingerprint header, per-property matrix, and
@@ -17,7 +17,7 @@ func FormatTable(rep Report) string {
 	if probeSHA == "" {
 		probeSHA = "dev"
 	}
-	fmt.Fprintf(&b, "TAWL Jail Conformance Tier (%s) | probe_sha=%s | sandbox=%s (%s) | PASS=%d GAP=%d FAIL=%d INVALID=%d\n",
+	fmt.Fprintf(&b, "YOKE Jail Conformance Tier (%s) | probe_sha=%s | sandbox=%s (%s) | PASS=%d GAP=%d FAIL=%d INVALID=%d\n",
 		rep.SchemaVersion, probeSHA, rep.Provider, rep.IsolationLevel, rep.TotalPass, rep.TotalGap, rep.TotalFail, rep.TotalInvalid)
 	for _, line := range rep.Host.SummaryLines() {
 		fmt.Fprintln(&b, "  "+line)
@@ -66,7 +66,7 @@ func FormatMarkdown(rep Report) string {
 	if probeSHA == "" {
 		probeSHA = "dev"
 	}
-	fmt.Fprintf(&b, "# TAWL Jail Conformance Report (probe_sha=%s)\n\n", escapeMD(probeSHA))
+	fmt.Fprintf(&b, "# YOKE Jail Conformance Report (probe_sha=%s)\n\n", escapeMD(probeSHA))
 	fmt.Fprintf(&b, "- **Schema:** `%s`\n", rep.SchemaVersion)
 	fmt.Fprintf(&b, "- **Probe SHA:** `%s`\n", escapeMD(probeSHA))
 	fmt.Fprintf(&b, "- **Sandbox:** `%s` (`%s`)\n", rep.Provider, rep.IsolationLevel)

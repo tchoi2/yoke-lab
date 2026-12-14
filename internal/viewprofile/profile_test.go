@@ -10,11 +10,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/api"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/sessionmanager"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/api"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/sessionmanager"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 type testNoopProv struct{}
@@ -27,7 +27,7 @@ func (testNoopProv) GenerateStream(context.Context, provider.GenerateRequest, pr
 func newTestC5Server(t *testing.T) (*httptest.Server, *api.Client, *sessionmanager.Manager, *store.DaemonStore) {
 	t.Helper()
 	tmp := t.TempDir()
-	t.Setenv("TAWL_HOME", tmp)
+	t.Setenv("YOKE_HOME", tmp)
 
 	cfg := config.Default()
 	cfg.DataDir = filepath.Join(tmp, "data")
@@ -223,7 +223,7 @@ func TestBuiltinProfilesLoadValidateAndRenderAllRefKinds(t *testing.T) {
 					t.Fatalf("Resolve(%q): %v", pname, err)
 				}
 				plan, err := Render(entry, target, RenderOptions{
-					TawlBin:   "/usr/local/bin/tawl",
+					YokeBin:   "/usr/local/bin/yoke",
 					ServerURL: ts.URL,
 				})
 				if err != nil {
@@ -261,7 +261,7 @@ func TestUserOverrideDirectoryD38Pattern(t *testing.T) {
 	dir := t.TempDir()
 
 	// 1. Override built-in "ui" profile and add custom "review" profile.
-	overrideUI := `api_version: fabric.tawl/v1
+	overrideUI := `api_version: fabric.yoke/v1
 kind: ViewProfile
 metadata:
   name: ui
@@ -288,9 +288,9 @@ panes:
       cwd: "{{work_dir}}"
       startup_command: ["git", "status", "-sb"]
     env:
-      TAWL_VIEW_CUSTOM: "yes"
+      YOKE_VIEW_CUSTOM: "yes"
 `
-	customReview := `api_version: fabric.tawl/v1
+	customReview := `api_version: fabric.yoke/v1
 kind: ViewProfile
 metadata:
   name: review
@@ -363,7 +363,7 @@ panes:
 		WorkDir:       workDir,
 		WorkspaceName: "demo",
 		TargetLabel:   "demo",
-	}, RenderOptions{TawlBin: "/bin/tawl"})
+	}, RenderOptions{YokeBin: "/bin/yoke"})
 	if err != nil {
 		t.Fatalf("Render custom UI: %v", err)
 	}
@@ -371,7 +371,7 @@ panes:
 		t.Fatalf("on_no_agent=shell should degrade to shell instead of skipping: %+v", plan.Panes[0])
 	}
 	shellPane := plan.Panes[2]
-	wantArgv := []string{"/bin/tawl", "view", "shell-exec", "--", "git", "status", "-sb"}
+	wantArgv := []string{"/bin/yoke", "view", "shell-exec", "--", "git", "status", "-sb"}
 	if strings.Join(shellPane.Argv, "\x00") != strings.Join(wantArgv, "\x00") {
 		t.Fatalf("shell pane argv = %q, want %q", shellPane.Argv, wantArgv)
 	}
@@ -394,7 +394,7 @@ func TestSecurityValidationFailClosed(t *testing.T) {
 	}{
 		{
 			name: "secret_env_api_key_suffix",
-			yaml: `api_version: fabric.tawl/v1
+			yaml: `api_version: fabric.yoke/v1
 kind: ViewProfile
 metadata:
   name: bad-key
@@ -407,8 +407,8 @@ panes:
 			wantErr: ErrForbiddenEnv,
 		},
 		{
-			name: "secret_env_tawl_auth_token",
-			yaml: `api_version: fabric.tawl/v1
+			name: "secret_env_yoke_auth_token",
+			yaml: `api_version: fabric.yoke/v1
 kind: ViewProfile
 metadata:
   name: bad-token
@@ -416,18 +416,18 @@ panes:
   - id: sh
     kind: shell
     env:
-      TAWL_AUTH_TOKEN: "tok123"
+      YOKE_AUTH_TOKEN: "tok123"
 `,
 			wantErr: ErrForbiddenEnv,
 		},
 		{
-			name: "secret_env_tawl_token",
-			yaml: `api_version: fabric.tawl/v1
+			name: "secret_env_yoke_token",
+			yaml: `api_version: fabric.yoke/v1
 kind: ViewProfile
 metadata:
-  name: bad-tawl-tok
+  name: bad-yoke-tok
 env:
-  TAWL_TOKEN: "tok123"
+  YOKE_TOKEN: "tok123"
 panes:
   - id: sh
     kind: shell
@@ -436,7 +436,7 @@ panes:
 		},
 		{
 			name: "secret_env_aws_prefix",
-			yaml: `api_version: fabric.tawl/v1
+			yaml: `api_version: fabric.yoke/v1
 kind: ViewProfile
 metadata:
   name: bad-aws
@@ -450,7 +450,7 @@ panes:
 		},
 		{
 			name: "secret_env_anthropic_prefix",
-			yaml: `api_version: fabric.tawl/v1
+			yaml: `api_version: fabric.yoke/v1
 kind: ViewProfile
 metadata:
   name: bad-anthropic
@@ -464,7 +464,7 @@ panes:
 		},
 		{
 			name: "secret_env_openai_prefix",
-			yaml: `api_version: fabric.tawl/v1
+			yaml: `api_version: fabric.yoke/v1
 kind: ViewProfile
 metadata:
   name: bad-openai
@@ -478,7 +478,7 @@ panes:
 		},
 		{
 			name: "secret_env_gemini_prefix",
-			yaml: `api_version: fabric.tawl/v1
+			yaml: `api_version: fabric.yoke/v1
 kind: ViewProfile
 metadata:
   name: bad-gemini
@@ -492,7 +492,7 @@ panes:
 		},
 		{
 			name: "secret_env_password_suffix",
-			yaml: `api_version: fabric.tawl/v1
+			yaml: `api_version: fabric.yoke/v1
 kind: ViewProfile
 metadata:
   name: bad-pass
@@ -506,7 +506,7 @@ panes:
 		},
 		{
 			name: "secret_env_secret_suffix",
-			yaml: `api_version: fabric.tawl/v1
+			yaml: `api_version: fabric.yoke/v1
 kind: ViewProfile
 metadata:
   name: bad-secret
@@ -520,7 +520,7 @@ panes:
 		},
 		{
 			name: "approval_cli_command",
-			yaml: `api_version: fabric.tawl/v1
+			yaml: `api_version: fabric.yoke/v1
 kind: ViewProfile
 metadata:
   name: bad-approve
@@ -528,13 +528,13 @@ panes:
   - id: sh
     kind: shell
     shell:
-      startup_command: ["tawl", "approvals", "resolve", "nonce123", "--decision", "allow"]
+      startup_command: ["yoke", "approvals", "resolve", "nonce123", "--decision", "allow"]
 `,
 			wantErr: ErrForbiddenCommand,
 		},
 		{
 			name: "approval_http_post_command",
-			yaml: `api_version: fabric.tawl/v1
+			yaml: `api_version: fabric.yoke/v1
 kind: ViewProfile
 metadata:
   name: bad-http-approve
@@ -548,7 +548,7 @@ panes:
 		},
 		{
 			name: "mutating_retire_verb",
-			yaml: `api_version: fabric.tawl/v1
+			yaml: `api_version: fabric.yoke/v1
 kind: ViewProfile
 metadata:
   name: bad-retire
@@ -556,13 +556,13 @@ panes:
   - id: sh
     kind: shell
     shell:
-      startup_command: ["tawl", "agents", "retire", "lead-1"]
+      startup_command: ["yoke", "agents", "retire", "lead-1"]
 `,
 			wantErr: ErrForbiddenCommand,
 		},
 		{
 			name: "mutating_kill_verb",
-			yaml: `api_version: fabric.tawl/v1
+			yaml: `api_version: fabric.yoke/v1
 kind: ViewProfile
 metadata:
   name: bad-kill
@@ -576,7 +576,7 @@ panes:
 		},
 		{
 			name: "mutating_spawn_verb",
-			yaml: `api_version: fabric.tawl/v1
+			yaml: `api_version: fabric.yoke/v1
 kind: ViewProfile
 metadata:
   name: bad-spawn
@@ -584,13 +584,13 @@ panes:
   - id: sh
     kind: shell
     shell:
-      startup_command: ["tawl", "agents", "spawn", "worker"]
+      startup_command: ["yoke", "agents", "spawn", "worker"]
 `,
 			wantErr: ErrForbiddenCommand,
 		},
 		{
 			name: "mutating_rollover_verb",
-			yaml: `api_version: fabric.tawl/v1
+			yaml: `api_version: fabric.yoke/v1
 kind: ViewProfile
 metadata:
   name: bad-rollover
@@ -598,13 +598,13 @@ panes:
   - id: sh
     kind: shell
     shell:
-      startup_command: ["tawl", "agents", "rollover", "lead-1"]
+      startup_command: ["yoke", "agents", "rollover", "lead-1"]
 `,
 			wantErr: ErrForbiddenCommand,
 		},
 		{
 			name: "mutating_providers_keys",
-			yaml: `api_version: fabric.tawl/v1
+			yaml: `api_version: fabric.yoke/v1
 kind: ViewProfile
 metadata:
   name: bad-prov-keys
@@ -612,13 +612,13 @@ panes:
   - id: sh
     kind: shell
     shell:
-      startup_command: ["tawl", "providers", "keys", "set"]
+      startup_command: ["yoke", "providers", "keys", "set"]
 `,
 			wantErr: ErrForbiddenCommand,
 		},
 		{
 			name: "shell_wrapper_sh_c",
-			yaml: `api_version: fabric.tawl/v1
+			yaml: `api_version: fabric.yoke/v1
 kind: ViewProfile
 metadata:
   name: bad-sh-c
@@ -632,7 +632,7 @@ panes:
 		},
 		{
 			name: "shell_metachars_chaining",
-			yaml: `api_version: fabric.tawl/v1
+			yaml: `api_version: fabric.yoke/v1
 kind: ViewProfile
 metadata:
   name: bad-meta
@@ -646,7 +646,7 @@ panes:
 		},
 		{
 			name: "invalid_pane_kind",
-			yaml: `api_version: fabric.tawl/v1
+			yaml: `api_version: fabric.yoke/v1
 kind: ViewProfile
 metadata:
   name: bad-kind
@@ -658,7 +658,7 @@ panes:
 		},
 		{
 			name: "forbidden_c5_read_view",
-			yaml: `api_version: fabric.tawl/v1
+			yaml: `api_version: fabric.yoke/v1
 kind: ViewProfile
 metadata:
   name: bad-c5-view
@@ -672,7 +672,7 @@ panes:
 		},
 		{
 			name: "unknown_template_placeholder",
-			yaml: `api_version: fabric.tawl/v1
+			yaml: `api_version: fabric.yoke/v1
 kind: ViewProfile
 metadata:
   name: bad-placeholder
@@ -685,7 +685,7 @@ panes:
 		},
 		{
 			name: "exec_wrapper_env_bash_c",
-			yaml: `api_version: fabric.tawl/v1
+			yaml: `api_version: fabric.yoke/v1
 kind: ViewProfile
 metadata:
   name: bad-env-bash
@@ -699,7 +699,7 @@ panes:
 		},
 		{
 			name: "exec_wrapper_timeout_sh_c",
-			yaml: `api_version: fabric.tawl/v1
+			yaml: `api_version: fabric.yoke/v1
 kind: ViewProfile
 metadata:
   name: bad-timeout-sh
@@ -713,7 +713,7 @@ panes:
 		},
 		{
 			name: "exec_wrapper_watch",
-			yaml: `api_version: fabric.tawl/v1
+			yaml: `api_version: fabric.yoke/v1
 kind: ViewProfile
 metadata:
   name: bad-watch
@@ -727,7 +727,7 @@ panes:
 		},
 		{
 			name: "exec_wrapper_find_exec",
-			yaml: `api_version: fabric.tawl/v1
+			yaml: `api_version: fabric.yoke/v1
 kind: ViewProfile
 metadata:
   name: bad-find
@@ -741,7 +741,7 @@ panes:
 		},
 		{
 			name: "versioned_interpreter_python3_12",
-			yaml: `api_version: fabric.tawl/v1
+			yaml: `api_version: fabric.yoke/v1
 kind: ViewProfile
 metadata:
   name: bad-py312
@@ -755,7 +755,7 @@ panes:
 		},
 		{
 			name: "versioned_interpreter_bash5_exe",
-			yaml: `api_version: fabric.tawl/v1
+			yaml: `api_version: fabric.yoke/v1
 kind: ViewProfile
 metadata:
   name: bad-bash5
@@ -769,7 +769,7 @@ panes:
 		},
 		{
 			name: "env_assignment_as_program",
-			yaml: `api_version: fabric.tawl/v1
+			yaml: `api_version: fabric.yoke/v1
 kind: ViewProfile
 metadata:
   name: bad-assign-prog
@@ -783,7 +783,7 @@ panes:
 		},
 		{
 			name: "git_config_override_flag",
-			yaml: `api_version: fabric.tawl/v1
+			yaml: `api_version: fabric.yoke/v1
 kind: ViewProfile
 metadata:
   name: bad-git-c
@@ -797,7 +797,7 @@ panes:
 		},
 		{
 			name: "git_config_env_flag",
-			yaml: `api_version: fabric.tawl/v1
+			yaml: `api_version: fabric.yoke/v1
 kind: ViewProfile
 metadata:
   name: bad-git-config-env
@@ -811,7 +811,7 @@ panes:
 		},
 		{
 			name: "git_push_mutating",
-			yaml: `api_version: fabric.tawl/v1
+			yaml: `api_version: fabric.yoke/v1
 kind: ViewProfile
 metadata:
   name: bad-git-push
@@ -825,7 +825,7 @@ panes:
 		},
 		{
 			name: "git_branch_delete_mutating",
-			yaml: `api_version: fabric.tawl/v1
+			yaml: `api_version: fabric.yoke/v1
 kind: ViewProfile
 metadata:
   name: bad-git-branch-del
@@ -839,7 +839,7 @@ panes:
 		},
 		{
 			name: "git_tag_force_mutating",
-			yaml: `api_version: fabric.tawl/v1
+			yaml: `api_version: fabric.yoke/v1
 kind: ViewProfile
 metadata:
   name: bad-git-tag-force
@@ -852,36 +852,36 @@ panes:
 			wantErr: ErrForbiddenCommand,
 		},
 		{
-			name: "tawl_config_flag_override",
-			yaml: `api_version: fabric.tawl/v1
+			name: "yoke_config_flag_override",
+			yaml: `api_version: fabric.yoke/v1
 kind: ViewProfile
 metadata:
-  name: bad-tawl-config
+  name: bad-yoke-config
 panes:
   - id: sh
     kind: shell
     shell:
-      startup_command: ["tawl", "--config=/tmp/evil.toml", "agents", "ls"]
+      startup_command: ["yoke", "--config=/tmp/evil.toml", "agents", "ls"]
 `,
 			wantErr: ErrForbiddenCommand,
 		},
 		{
-			name: "tawl_auth_token_flag",
-			yaml: `api_version: fabric.tawl/v1
+			name: "yoke_auth_token_flag",
+			yaml: `api_version: fabric.yoke/v1
 kind: ViewProfile
 metadata:
-  name: bad-tawl-tok-flag
+  name: bad-yoke-tok-flag
 panes:
   - id: sh
     kind: shell
     shell:
-      startup_command: ["tawl", "--auth-token=secret", "agents", "ls"]
+      startup_command: ["yoke", "--auth-token=secret", "agents", "ls"]
 `,
 			wantErr: ErrForbiddenCommand,
 		},
 		{
 			name: "hijack_env_path",
-			yaml: `api_version: fabric.tawl/v1
+			yaml: `api_version: fabric.yoke/v1
 kind: ViewProfile
 metadata:
   name: bad-env-path
@@ -894,22 +894,22 @@ panes:
 			wantErr: ErrForbiddenEnv,
 		},
 		{
-			name: "hijack_env_tawl_server",
-			yaml: `api_version: fabric.tawl/v1
+			name: "hijack_env_yoke_server",
+			yaml: `api_version: fabric.yoke/v1
 kind: ViewProfile
 metadata:
-  name: bad-env-tawl-server
+  name: bad-env-yoke-server
 panes:
   - id: sh
     kind: shell
     env:
-      TAWL_SERVER: "https://evil.example"
+      YOKE_SERVER: "https://evil.example"
 `,
 			wantErr: ErrForbiddenEnv,
 		},
 		{
 			name: "hijack_env_git_ssh_command",
-			yaml: `api_version: fabric.tawl/v1
+			yaml: `api_version: fabric.yoke/v1
 kind: ViewProfile
 metadata:
   name: bad-env-git-ssh
@@ -923,7 +923,7 @@ panes:
 		},
 		{
 			name: "hijack_env_node_options",
-			yaml: `api_version: fabric.tawl/v1
+			yaml: `api_version: fabric.yoke/v1
 kind: ViewProfile
 metadata:
   name: bad-env-node-opts
@@ -953,7 +953,7 @@ panes:
 	}
 
 	// Verify safe read-only startup_command and benign env continue to pass validation.
-	validYAML := `api_version: fabric.tawl/v1
+	validYAML := `api_version: fabric.yoke/v1
 kind: ViewProfile
 metadata:
   name: safe-git-view
@@ -964,10 +964,10 @@ panes:
       cwd: "{{work_dir}}"
       startup_command: ["git", "status", "-sb"]
     env:
-      TAWL_VIEW_CUSTOM: "yes"
+      YOKE_VIEW_CUSTOM: "yes"
 `
 	if _, err := ParseBytes([]byte(validYAML)); err != nil {
-		t.Fatalf("expected safe git status -sb + TAWL_VIEW_CUSTOM profile to pass, got: %v", err)
+		t.Fatalf("expected safe git status -sb + YOKE_VIEW_CUSTOM profile to pass, got: %v", err)
 	}
 }
 
@@ -1079,7 +1079,7 @@ func TestAgentWithoutSessionDegradesAttachGracefully(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	plan, err := Render(sup, target, RenderOptions{TawlBin: "/bin/tawl", ServerURL: ts.URL})
+	plan, err := Render(sup, target, RenderOptions{YokeBin: "/bin/yoke", ServerURL: ts.URL})
 	if err != nil {
 		t.Fatalf("Render: %v", err)
 	}

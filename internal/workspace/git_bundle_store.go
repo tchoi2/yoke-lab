@@ -15,8 +15,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/executor"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/executor"
 )
 
 const (
@@ -29,7 +29,7 @@ const (
 	defaultMaxManifestEntries  int = 300000
 	defaultMaxHistorySnapshots int = 2
 	defaultUntrustedGitTimeout     = 15 * time.Second
-	hydrateBundleFilename          = ".tawl-hydrate.bundle"
+	hydrateBundleFilename          = ".yoke-hydrate.bundle"
 )
 
 // GitBundleStoreConfig configures a remote Contract C3 GitBundleStore that
@@ -757,7 +757,7 @@ func (b *GitBundleStore) getRemoteWorkspace(wsID string) (*workspaceRecord, *rem
 }
 
 func (b *GitBundleStore) createHydrateBundle(ctx context.Context, ws *workspaceRecord, ref string) ([]byte, string, error) {
-	tmpDir, err := os.MkdirTemp("", "tawl-bundle-hydrate-*")
+	tmpDir, err := os.MkdirTemp("", "yoke-bundle-hydrate-*")
 	if err != nil {
 		return nil, "", err
 	}
@@ -921,7 +921,7 @@ func (b *GitBundleStore) captureRemoteSnapshot(
 	now := b.inner.now()
 	snapID := "snap_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
 
-	// Pin the captured snapshot tree as a commit under refs/tawl/snapshots/<snapID> inside
+	// Pin the captured snapshot tree as a commit under refs/yoke/snapshots/<snapID> inside
 	// Zone 1's private bare git object store so it is GC-safe and directly rehydratable.
 	snapCommitOID, cerr := b.pinSnapshotCommit(ctx, ws, snapID, captured.treeOID, now)
 	if cerr != nil {
@@ -985,7 +985,7 @@ func (b *GitBundleStore) captureRemoteSnapshot(
 		b.mu.Unlock()
 	}
 
-	// Bug B: bound host disk by retaining history bundles and refs/tawl/snap-head/* for
+	// Bug B: bound host disk by retaining history bundles and refs/yoke/snap-head/* for
 	// only the latest MaxHistorySnapshots (default 2) snapshots and GCing pruned objects.
 	b.pruneOldRemoteGitHistory(ctx, ws)
 

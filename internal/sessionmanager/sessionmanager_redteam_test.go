@@ -8,10 +8,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/c9ingest"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/c9ingest"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 // Regression test (F11): RecordUntrustedTrajectoryEvent MUST reject archived sessions
@@ -202,7 +202,7 @@ func TestRedTeam_SessionManager_ArchiveAndRetireRevokeC9Tokens(t *testing.T) {
 		ID:              "agt-rev-retire",
 		Name:            "worker-retire",
 		Kind:            "worker",
-		Harness:         "tawl-native",
+		Harness:         "yoke-native",
 		State:           store.AgentStateSleeping,
 		ActiveSessionID: "ses-rev-retire",
 	}, "", tmp, now); err != nil {

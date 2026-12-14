@@ -8,15 +8,15 @@ import (
 	"os"
 	"strings"
 
-	"github.com/tchoi2/tawl/internal/agentproc"
-	"github.com/tchoi2/tawl/internal/authz"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/agentproc"
+	"github.com/tchoi2/yoke/internal/authz"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 const (
-	HeaderSurface      = "X-Tawl-Surface"
-	HeaderAgentProcess = "X-Tawl-Agent-Process"
-	HeaderAgentToken   = "X-Tawl-Agent-Token"
+	HeaderSurface      = "X-Yoke-Surface"
+	HeaderAgentProcess = "X-Yoke-Agent-Process"
+	HeaderAgentToken   = "X-Yoke-Agent-Token"
 )
 
 // PeerInfo captures server-observed transport and OS peer identity for an HTTP request.

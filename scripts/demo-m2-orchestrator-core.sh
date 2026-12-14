@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# M2 Phase 2 Slice P2-1 end-to-end live demo: fully isolated (mktemp -d, temp HOME/TAWL_HOME).
-# Uses tawl-native + deterministic fakemodel + two orchestrator instances sharing one daemon.db.
-# Requires zero API keys and zero external network, and never touches ~/.config/tawl or running daemons.
+# M2 Phase 2 Slice P2-1 end-to-end live demo: fully isolated (mktemp -d, temp HOME/YOKE_HOME).
+# Uses yoke-native + deterministic fakemodel + two orchestrator instances sharing one daemon.db.
+# Requires zero API keys and zero external network, and never touches ~/.config/yoke or running daemons.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -28,6 +28,6 @@ mkdir -p "$W/home" "$W/data" "$W/run"
 )
 
 export HOME="$W/home"
-export TAWL_HOME="$W/data"
+export YOKE_HOME="$W/data"
 
 "$W/demo-orchestrator-core" --root "$W/run"

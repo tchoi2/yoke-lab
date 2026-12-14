@@ -13,11 +13,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/authz"
-	"github.com/tchoi2/tawl/internal/prompt"
-	"github.com/tchoi2/tawl/internal/spec"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/workspace"
+	"github.com/tchoi2/yoke/internal/authz"
+	"github.com/tchoi2/yoke/internal/prompt"
+	"github.com/tchoi2/yoke/internal/spec"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/workspace"
 )
 
 func pocBaseline(t *testing.T, repoFiles map[string]string) (map[string][]byte, string) {
@@ -43,9 +43,9 @@ func pocBaseline(t *testing.T, repoFiles map[string]string) (map[string][]byte, 
 	})
 	_ = st.Close()
 	specRaw, specPin := defaultWorkerSpec(t)
-	out := filepath.Join(tmpRoot, "good.tawlsession")
+	out := filepath.Join(tmpRoot, "good.yokesession")
 	if _, err := ExportToFile(ctx, ExportOptions{
-		SessionID: "good", SourceDBPath: srcDB, WorkDir: srcRepo, Harness: spec.HarnessTawlNative,
+		SessionID: "good", SourceDBPath: srcDB, WorkDir: srcRepo, Harness: spec.HarnessYokeNative,
 		SpecRaw: specRaw, SpecPin: specPin, OutputPath: out,
 	}, ExportRequest{}); err != nil {
 		t.Fatalf("baseline export: %v", err)
@@ -226,12 +226,12 @@ func TestRegressionB2_WorkspaceSecretScanAndGitIgnoreExcluded(t *testing.T) {
 	_, _ = st.InitOrLoadMeta(store.SessionMeta{ID: "w", Title: "w", Cwd: repo}, store.DefaultSessionConfig("m"))
 	_ = st.Close()
 	specRaw, specPin := defaultWorkerSpec(t)
-	out := filepath.Join(tmp, "w.tawlsession")
+	out := filepath.Join(tmp, "w.yokesession")
 
 	// 1. Export MUST REFUSE because tracked app.cfg has known secret and untracked notes.txt has AKIA key!
 	//    ignored.json is excluded by default, so hits must list app.cfg and notes.txt, NOT ignored.json.
 	_, err = ExportToFile(ctx, ExportOptions{
-		SessionID: "w", SourceDBPath: srcDB, WorkDir: repo, Harness: spec.HarnessTawlNative,
+		SessionID: "w", SourceDBPath: srcDB, WorkDir: repo, Harness: spec.HarnessYokeNative,
 		SpecRaw: specRaw, SpecPin: specPin, OutputPath: out,
 		KnownSecrets: []KnownSecret{{Category: "env_file", Value: shapeless}},
 	}, ExportRequest{})
@@ -259,7 +259,7 @@ func TestRegressionB2_WorkspaceSecretScanAndGitIgnoreExcluded(t *testing.T) {
 		t.Fatal(err)
 	}
 	res, err := ExportToFile(ctx, ExportOptions{
-		SessionID: "w", SourceDBPath: srcDB, WorkDir: repo, Harness: spec.HarnessTawlNative,
+		SessionID: "w", SourceDBPath: srcDB, WorkDir: repo, Harness: spec.HarnessYokeNative,
 		SpecRaw: specRaw, SpecPin: specPin, OutputPath: out,
 		KnownSecrets: []KnownSecret{{Category: "env_file", Value: shapeless}},
 	}, ExportRequest{})
@@ -276,9 +276,9 @@ func TestRegressionB2_WorkspaceSecretScanAndGitIgnoreExcluded(t *testing.T) {
 	}
 
 	// 3. Explicit --include-ignored while ignored.json holds the secret MUST REFUSE and report ignored.json!
-	out2 := filepath.Join(tmp, "w2.tawlsession")
+	out2 := filepath.Join(tmp, "w2.yokesession")
 	_, err = ExportToFile(ctx, ExportOptions{
-		SessionID: "w", SourceDBPath: srcDB, WorkDir: repo, Harness: spec.HarnessTawlNative,
+		SessionID: "w", SourceDBPath: srcDB, WorkDir: repo, Harness: spec.HarnessYokeNative,
 		SpecRaw: specRaw, SpecPin: specPin, OutputPath: out2,
 		KnownSecrets: []KnownSecret{{Category: "env_file", Value: shapeless}},
 	}, ExportRequest{IncludeIgnored: true})
@@ -301,7 +301,7 @@ func TestRegressionB2_WorkspaceSecretScanAndGitIgnoreExcluded(t *testing.T) {
 		t.Fatal(err)
 	}
 	res3, err := ExportToFile(ctx, ExportOptions{
-		SessionID: "w", SourceDBPath: srcDB, WorkDir: repo, Harness: spec.HarnessTawlNative,
+		SessionID: "w", SourceDBPath: srcDB, WorkDir: repo, Harness: spec.HarnessYokeNative,
 		SpecRaw: specRaw, SpecPin: specPin, OutputPath: out2,
 		KnownSecrets: []KnownSecret{{Category: "env_file", Value: shapeless}},
 	}, ExportRequest{IncludeIgnored: true})
@@ -327,7 +327,7 @@ func TestRegressionS5_PrePlantedExportTmpIgnoredAndMode0600(t *testing.T) {
 	_, _ = st.InitOrLoadMeta(store.SessionMeta{ID: "w", Title: "w", Cwd: repo}, store.DefaultSessionConfig("m"))
 	_ = st.Close()
 	specRaw, specPin := defaultWorkerSpec(t)
-	out := filepath.Join(tmp, "tawl-export-stage-123.tawlsession")
+	out := filepath.Join(tmp, "yoke-export-stage-123.yokesession")
 	planted := out + ".tmp"
 	if err := os.WriteFile(planted, nil, 0o666); err != nil {
 		t.Fatal(err)
@@ -342,7 +342,7 @@ func TestRegressionS5_PrePlantedExportTmpIgnoredAndMode0600(t *testing.T) {
 	defer attackerHandle.Close()
 
 	if _, err := ExportToFile(ctx, ExportOptions{
-		SessionID: "w", SourceDBPath: srcDB, WorkDir: repo, Harness: spec.HarnessTawlNative,
+		SessionID: "w", SourceDBPath: srcDB, WorkDir: repo, Harness: spec.HarnessYokeNative,
 		SpecRaw: specRaw, SpecPin: specPin, OutputPath: out,
 	}, ExportRequest{NoWorkspace: true}); err != nil {
 		t.Fatalf("ExportToFile: %v", err)
@@ -374,14 +374,14 @@ func TestRegressionS3_TwoStepAcceptBundledSpecAndFullDiff(t *testing.T) {
 	_, _ = st.InitOrLoadMeta(store.SessionMeta{ID: "s3", Title: "s3", Cwd: repo}, store.DefaultSessionConfig("m"))
 	_ = st.Close()
 
-	customSpec := []byte(`api_version = "fabric.tawl/v1"
+	customSpec := []byte(`api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
 
 [metadata]
 name = "custom-s3-review"
 
 [execution]
-harnesses = ["tawl-native"]
+harnesses = ["yoke-native"]
 min_isolation = "I2"
 may_spawn = true
 max_depth = 2
@@ -414,9 +414,9 @@ skills = ["security-audit", "diff-check"]
 permission_mode = "default"
 `)
 	customPin := fmt.Sprintf("spec:custom-s3-review@%s", spec.FullContentHash(customSpec))
-	out := filepath.Join(tmp, "s3.tawlsession")
+	out := filepath.Join(tmp, "s3.yokesession")
 	if _, err := ExportToFile(ctx, ExportOptions{
-		SessionID: "s3", SourceDBPath: srcDB, WorkDir: repo, Harness: spec.HarnessTawlNative,
+		SessionID: "s3", SourceDBPath: srcDB, WorkDir: repo, Harness: spec.HarnessYokeNative,
 		SpecRaw: customSpec, SpecPin: customPin, OutputPath: out,
 	}, ExportRequest{NoWorkspace: true}); err != nil {
 		t.Fatal(err)
@@ -548,8 +548,8 @@ func TestRegressionS6_AtTurnExportsCheckpointTreeOrRefuses(t *testing.T) {
 
 	// 1. Without a checkpoint resolver, --at-turn 1 with workspace MUST REFUSE with ErrNoTurnCheckpoint!
 	if _, err := ExportToFile(ctx, ExportOptions{
-		SessionID: "s6", SourceDBPath: srcDB, WorkDir: repo, Harness: spec.HarnessTawlNative,
-		SpecRaw: specRaw, SpecPin: specPin, OutputPath: filepath.Join(tmp, "refused.tawlsession"),
+		SessionID: "s6", SourceDBPath: srcDB, WorkDir: repo, Harness: spec.HarnessYokeNative,
+		SpecRaw: specRaw, SpecPin: specPin, OutputPath: filepath.Join(tmp, "refused.yokesession"),
 	}, ExportRequest{AtTurn: 1}); !errors.Is(err, ErrNoTurnCheckpoint) {
 		t.Fatalf("S6 REGRESSION: expected ErrNoTurnCheckpoint when no resolver provided, got %v", err)
 	}
@@ -559,9 +559,9 @@ func TestRegressionS6_AtTurnExportsCheckpointTreeOrRefuses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	out1 := filepath.Join(tmp, "turn1.tawlsession")
+	out1 := filepath.Join(tmp, "turn1.yokesession")
 	res1, err := ExportToFile(ctx, ExportOptions{
-		SessionID: "s6", SourceDBPath: srcDB, WorkDir: repo, Harness: spec.HarnessTawlNative,
+		SessionID: "s6", SourceDBPath: srcDB, WorkDir: repo, Harness: spec.HarnessYokeNative,
 		SpecRaw: specRaw, SpecPin: specPin, OutputPath: out1,
 		ResolveTurnWorkspace: func(_ context.Context, turnSeq int) (*WorkspaceCheckpoint, error) {
 			if turnSeq != 1 {
@@ -625,12 +625,12 @@ func TestRegressionNits_BlobRollbackPeriodicSweepAndRoleStatusAllowlist(t *testi
 		_, _ = st.InitOrLoadMeta(store.SessionMeta{ID: "n1", Title: "n1", Cwd: repo}, store.DefaultSessionConfig("m"))
 		_ = st.Close()
 
-		customSpec := []byte("api_version = \"fabric.tawl/v1\"\nkind = \"AgentSpec\"\n[metadata]\nname = \"rollback-spec\"\n[execution]\nharnesses = [\"tawl-native\"]\nmin_isolation = \"I2\"\n")
+		customSpec := []byte("api_version = \"fabric.yoke/v1\"\nkind = \"AgentSpec\"\n[metadata]\nname = \"rollback-spec\"\n[execution]\nharnesses = [\"yoke-native\"]\nmin_isolation = \"I2\"\n")
 		customHash := spec.FullContentHash(customSpec)
 		customPin := fmt.Sprintf("spec:rollback-spec@%s", customHash)
-		out := filepath.Join(tmp, "n1.tawlsession")
+		out := filepath.Join(tmp, "n1.yokesession")
 		if _, err := ExportToFile(ctx, ExportOptions{
-			SessionID: "n1", SourceDBPath: srcDB, WorkDir: repo, Harness: spec.HarnessTawlNative,
+			SessionID: "n1", SourceDBPath: srcDB, WorkDir: repo, Harness: spec.HarnessYokeNative,
 			SpecRaw: customSpec, SpecPin: customPin, OutputPath: out,
 		}, ExportRequest{NoWorkspace: true}); err != nil {
 			t.Fatal(err)
@@ -656,7 +656,7 @@ func TestRegressionNits_BlobRollbackPeriodicSweepAndRoleStatusAllowlist(t *testi
 		baseNow := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
 		curNow := baseNow
 		ss := NewStagingStore(dir, time.Hour, func() time.Time { return curNow })
-		tmpFile := filepath.Join(t.TempDir(), "b.tawlsession")
+		tmpFile := filepath.Join(t.TempDir(), "b.yokesession")
 		_ = os.WriteFile(tmpFile, []byte("x"), 0o600)
 		meta, err := ss.Stage("s1", "local:uid=1001", tmpFile, strings.Repeat("a", 64), 1, []byte("{}"), CutPoint{TurnSeq: 1}, ExportPreviewSummary{})
 		if err != nil {
@@ -719,8 +719,8 @@ func r2Export(t *testing.T, workDir string, req ExportRequest) (ExportResult, er
 	_ = st.Close()
 	specRaw, specPin := defaultWorkerSpec(t)
 	return ExportToFile(context.Background(), ExportOptions{
-		SessionID: "w", SourceDBPath: srcDB, WorkDir: workDir, Harness: spec.HarnessTawlNative,
-		SpecRaw: specRaw, SpecPin: specPin, OutputPath: filepath.Join(tmp, "w.tawlsession"),
+		SessionID: "w", SourceDBPath: srcDB, WorkDir: workDir, Harness: spec.HarnessYokeNative,
+		SpecRaw: specRaw, SpecPin: specPin, OutputPath: filepath.Join(tmp, "w.yokesession"),
 		TempBaseDir: filepath.Join(tmp, "exp-tmp"),
 	}, req)
 }
@@ -877,8 +877,8 @@ func TestRegressionR2_AtTurnCheckpointIgnoreEvaluatedAgainstCheckpointTree(t *te
 	}
 	specRaw, specPin := defaultWorkerSpec(t)
 	res, err := ExportToFile(ctx, ExportOptions{
-		SessionID: "s", SourceDBPath: srcDB, WorkDir: repo, Harness: spec.HarnessTawlNative,
-		SpecRaw: specRaw, SpecPin: specPin, OutputPath: filepath.Join(tmp, "o.tawlsession"),
+		SessionID: "s", SourceDBPath: srcDB, WorkDir: repo, Harness: spec.HarnessYokeNative,
+		SpecRaw: specRaw, SpecPin: specPin, OutputPath: filepath.Join(tmp, "o.yokesession"),
 		TempBaseDir: filepath.Join(tmp, "exp-tmp"),
 		ResolveTurnWorkspace: func(_ context.Context, n int) (*WorkspaceCheckpoint, error) {
 			return &WorkspaceCheckpoint{TurnNumber: 1, SnapshotID: snap.SnapshotID, WorkspaceID: mh.WorkspaceID, PrivateGitDir: gitDir, TreeOID: treeOID, ObjectFormat: objFmt, BaseCommit: commitOID}, nil

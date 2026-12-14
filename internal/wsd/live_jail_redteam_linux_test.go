@@ -10,14 +10,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/api"
-	"github.com/tchoi2/tawl/internal/c9ingest"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/sandbox"
-	"github.com/tchoi2/tawl/internal/sandbox/bwrap"
-	"github.com/tchoi2/tawl/internal/sessionmanager"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/wsd"
+	"github.com/tchoi2/yoke/internal/api"
+	"github.com/tchoi2/yoke/internal/c9ingest"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/sandbox"
+	"github.com/tchoi2/yoke/internal/sandbox/bwrap"
+	"github.com/tchoi2/yoke/internal/sessionmanager"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/wsd"
 )
 
 // Regression test (F2, real kernel I2 jail): Hardlinking host api.sock -> alias.sock
@@ -30,13 +30,13 @@ func TestRedTeam_LiveJail_HardlinkAPISockEscapesToControlPlane(t *testing.T) {
 	prov := bwrap.NewProvider()
 	prereqs := prov.Prerequisites(ctx)
 	if !prereqs.Supported {
-		if os.Getenv("TAWL_REQUIRE_JAIL_TESTS") == "1" {
+		if os.Getenv("YOKE_REQUIRE_JAIL_TESTS") == "1" {
 			t.Fatalf("missing I2 prereqs: %s", prereqs.Detail)
 		}
 		t.Skip(prereqs.Detail)
 	}
 
-	rootDir, err := os.MkdirTemp("", "tawl-rt-hlink-*")
+	rootDir, err := os.MkdirTemp("", "yoke-rt-hlink-*")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,7 +53,7 @@ func TestRedTeam_LiveJail_HardlinkAPISockEscapesToControlPlane(t *testing.T) {
 	}
 
 	apiSock := filepath.Join(runDir, "api.sock")
-	t.Setenv("TAWL_SOCKET", apiSock)
+	t.Setenv("YOKE_SOCKET", apiSock)
 
 	cfg := config.Default()
 	cfg.DataDir = hostDataDir
@@ -118,7 +118,7 @@ func TestRedTeam_LiveJail_HardlinkAPISockEscapesToControlPlane(t *testing.T) {
 	}
 
 	h, err := prov.Launch(ctx, spec, []string{"/bin/sh", "-c",
-		`python3 -c 'import socket; s=socket.socket(socket.AF_UNIX); s.connect("/run/tawl/ingest.sock"); s.sendall(b"GET /v1/sessions/ses-victim HTTP/1.1\r\nHost: tawl.local\r\nConnection: close\r\n\r\n"); print(s.recv(4096).decode(errors="replace"))'`})
+		`python3 -c 'import socket; s=socket.socket(socket.AF_UNIX); s.connect("/run/yoke/ingest.sock"); s.sendall(b"GET /v1/sessions/ses-victim HTTP/1.1\r\nHost: yoke.local\r\nConnection: close\r\n\r\n"); print(s.recv(4096).decode(errors="replace"))'`})
 	if err == nil {
 		t.Cleanup(func() { _ = h.Terminate(context.Background()) })
 		res, _ := h.Wait(ctx)

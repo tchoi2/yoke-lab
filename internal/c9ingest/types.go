@@ -5,13 +5,13 @@ import (
 	"encoding/json"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
+	"github.com/tchoi2/yoke/internal/adapter"
 )
 
 const (
 	// TokenPrefix identifies per-workspace Zone 3 C9 ingest tokens so Zone 1
 	// control-plane servers can unconditionally reject them on every route.
-	TokenPrefix = "tawl_c9_"
+	TokenPrefix = "yoke_c9_"
 
 	// DefaultMaxRequestBytes caps total HTTP request body size for C9 event batches.
 	DefaultMaxRequestBytes = 64 * 1024 // 64 KiB

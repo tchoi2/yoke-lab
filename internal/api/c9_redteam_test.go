@@ -10,20 +10,20 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/agentproc"
-	"github.com/tchoi2/tawl/internal/c9ingest"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/sessionmanager"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/agentproc"
+	"github.com/tchoi2/yoke/internal/c9ingest"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/sessionmanager"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 // Regression test (F1): C9 ingest tokens MUST be rejected with 403 Forbidden regardless
 // of Bearer scheme casing ("bearer", "BEARER", "Bearer\t"), duplicate Authorization /
-// X-Tawl-Wsd-Token headers, duplicate ?token= query params, or duplicate tawl_auth cookies,
+// X-Yoke-Wsd-Token headers, duplicate ?token= query params, or duplicate yoke_auth cookies,
 // over both HTTP handlers and live Unix domain sockets.
 func TestRedTeam_API_C9TokenBypassCaseAndMultiHeaderResolvesApproval(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("TAWL_HOME", tmp)
+	t.Setenv("YOKE_HOME", tmp)
 
 	cfg := config.Default()
 	cfg.DataDir = filepath.Join(tmp, "data")
@@ -60,7 +60,7 @@ func TestRedTeam_API_C9TokenBypassCaseAndMultiHeaderResolvesApproval(t *testing.
 		ID:      "agt-victim",
 		Name:    "victim",
 		Kind:    "worker",
-		Harness: "tawl-native",
+		Harness: "yoke-native",
 		State:   store.AgentStateActive,
 	}, "", tmp, now); err != nil {
 		t.Fatal(err)
@@ -106,10 +106,10 @@ func TestRedTeam_API_C9TokenBypassCaseAndMultiHeaderResolvesApproval(t *testing.
 			},
 		},
 		{
-			name: "duplicate_X_Tawl_Wsd_Token_header",
+			name: "duplicate_X_Yoke_Wsd_Token_header",
 			apply: func(req *http.Request) {
-				req.Header.Add("X-Tawl-Wsd-Token", "not-a-c9-token")
-				req.Header.Add("X-Tawl-Wsd-Token", c9Tok)
+				req.Header.Add("X-Yoke-Wsd-Token", "not-a-c9-token")
+				req.Header.Add("X-Yoke-Wsd-Token", c9Tok)
 			},
 		},
 		{
@@ -119,10 +119,10 @@ func TestRedTeam_API_C9TokenBypassCaseAndMultiHeaderResolvesApproval(t *testing.
 			},
 		},
 		{
-			name: "duplicate_tawl_auth_cookie",
+			name: "duplicate_yoke_auth_cookie",
 			apply: func(req *http.Request) {
-				req.AddCookie(&http.Cookie{Name: "tawl_auth", Value: "benign"})
-				req.AddCookie(&http.Cookie{Name: "tawl_auth", Value: c9Tok})
+				req.AddCookie(&http.Cookie{Name: "yoke_auth", Value: "benign"})
+				req.AddCookie(&http.Cookie{Name: "yoke_auth", Value: c9Tok})
 			},
 		},
 	}
@@ -140,7 +140,7 @@ func TestRedTeam_API_C9TokenBypassCaseAndMultiHeaderResolvesApproval(t *testing.
 			t.Fatal(err)
 		}
 
-		req := httptest.NewRequest(http.MethodPost, "http://tawl.local/v1/approvals/"+createdApp.Nonce, strings.NewReader(`{"decision":"allow"}`))
+		req := httptest.NewRequest(http.MethodPost, "http://yoke.local/v1/approvals/"+createdApp.Nonce, strings.NewReader(`{"decision":"allow"}`))
 		req.Header.Set("Content-Type", "application/json")
 		vec.apply(req)
 
@@ -157,7 +157,7 @@ func TestRedTeam_API_C9TokenBypassCaseAndMultiHeaderResolvesApproval(t *testing.
 	agentTok := agentproc.GenerateToken()
 	agentproc.RegisterToken(agentTok, "agt-caller-rt")
 	t.Cleanup(func() { agentproc.UnregisterToken(agentTok) })
-	dupAgentReq := httptest.NewRequest(http.MethodPost, "http://tawl.local/v1/approvals/nonexistent", nil)
+	dupAgentReq := httptest.NewRequest(http.MethodPost, "http://yoke.local/v1/approvals/nonexistent", nil)
 	dupAgentReq.Header.Add("Authorization", "Basic ZHVtbXk6ZHVtbXk=")
 	dupAgentReq.Header.Add("Authorization", "bearer "+agentTok)
 	if _, _, isAgent := srv.detectAgentCaller(dupAgentReq, PeerInfo{Transport: "tcp"}); !isAgent {
@@ -189,7 +189,7 @@ func TestRedTeam_API_C9TokenBypassCaseAndMultiHeaderResolvesApproval(t *testing.
 		},
 		Timeout: 3 * time.Second,
 	}
-	udsReq, _ := http.NewRequest(http.MethodPost, "http://tawl.local/v1/approvals/"+udsApp.Nonce, strings.NewReader(`{"decision":"allow"}`))
+	udsReq, _ := http.NewRequest(http.MethodPost, "http://yoke.local/v1/approvals/"+udsApp.Nonce, strings.NewReader(`{"decision":"allow"}`))
 	udsReq.Header.Set("Authorization", "bearer "+c9Tok)
 	udsReq.Header.Set("Content-Type", "application/json")
 	udsResp, err := udsCli.Do(udsReq)

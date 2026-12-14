@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/c9ingest"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/c9ingest"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 // Regression test (F9): Untrusted Zone 3 C9 events (Trusted=false, Layer=harness) MUST NEVER
@@ -34,7 +34,7 @@ func TestRedTeam_Orchestrator_UntrustedC9EventMutatesAwakeTurnSeqViaAdapterSinkR
 	// Simulate an active awake agent at authoritative turn 1.
 	orch.mu.Lock()
 	orch.awake["agt-1"] = awakeHandle{
-		harness:      "tawl-native",
+		harness:      "yoke-native",
 		activeTaskID: "task-1",
 		turnSeq:      1,
 	}
@@ -110,7 +110,7 @@ func TestRedTeam_Orchestrator_OnSessionEndedRevokesC9TokensOnSleepTerminateAndRe
 		ID:              "agt-sleep",
 		Name:            "sleep",
 		Kind:            "worker",
-		Harness:         "tawl-native",
+		Harness:         "yoke-native",
 		State:           store.AgentStateIdleWarm,
 		ActiveSessionID: "ses-sleep",
 	}, "", tmp, now); err != nil {
@@ -132,7 +132,7 @@ func TestRedTeam_Orchestrator_OnSessionEndedRevokesC9TokensOnSleepTerminateAndRe
 		ID:              "agt-term",
 		Name:            "term",
 		Kind:            "worker",
-		Harness:         "tawl-native",
+		Harness:         "yoke-native",
 		State:           store.AgentStateActive,
 		ActiveSessionID: "ses-term",
 	}, "", tmp, now); err != nil {
@@ -154,7 +154,7 @@ func TestRedTeam_Orchestrator_OnSessionEndedRevokesC9TokensOnSleepTerminateAndRe
 		ID:              "agt-ret",
 		Name:            "ret",
 		Kind:            "worker",
-		Harness:         "tawl-native",
+		Harness:         "yoke-native",
 		State:           store.AgentStateSleeping,
 		ActiveSessionID: "ses-ret",
 	}, "", tmp, now); err != nil {

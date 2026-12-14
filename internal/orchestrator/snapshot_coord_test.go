@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/orchestrator"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/orchestrator"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 func TestAsyncSnapshotCoord_BurstCoalescingAtMostTwoSnapshots(t *testing.T) {
@@ -411,7 +411,7 @@ func TestAsyncSnapshotCoord_ConcurrentRaceLoopExecSleepDiffPromote(t *testing.T)
 			default:
 				n++
 				if _, err := h.orch.PromoteAgentWorkspace(ctx, agt.ID, orchestrator.PromoteWorkspaceReq{
-					TargetRef: fmt.Sprintf("tawl/race-%d", n),
+					TargetRef: fmt.Sprintf("yoke/race-%d", n),
 				}); err != nil {
 					errCh <- fmt.Errorf("promote %d: %w", n, err)
 					return

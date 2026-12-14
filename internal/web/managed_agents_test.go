@@ -8,13 +8,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/api"
-	"github.com/tchoi2/tawl/internal/authz"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/sessionmanager"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/web"
+	"github.com/tchoi2/yoke/internal/api"
+	"github.com/tchoi2/yoke/internal/authz"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/sessionmanager"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/web"
 )
 
 func TestWebUI_ManagedAgentsSidebarDetailXSSAndRedaction(t *testing.T) {
@@ -52,7 +52,7 @@ func TestWebUI_ManagedAgentsSidebarDetailXSSAndRedaction(t *testing.T) {
 			Origin:  store.AgentOriginManaged,
 			Kind:    "worker",
 			State:   store.AgentStateIdleWarm,
-			Harness: "tawl-native",
+			Harness: "yoke-native",
 		},
 		WorkDir:         tmp,
 		EnvironmentKind: store.EnvKindRemoteSandbox,

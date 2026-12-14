@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/sandbox"
+	"github.com/tchoi2/yoke/internal/sandbox"
 )
 
 // Regression test (F2): Hardlinking api.sock to another filename (same AF_UNIX socket inode,
@@ -32,7 +32,7 @@ func TestRedTeam_Bwrap_IngestSocketHardlinkToAPISockBypass(t *testing.T) {
 		t.Fatalf("listen api.sock: %v", err)
 	}
 	t.Cleanup(func() { _ = ln.Close() })
-	t.Setenv("TAWL_SOCKET", apiSock)
+	t.Setenv("YOKE_SOCKET", apiSock)
 
 	hardlinkSock := filepath.Join(sockDir, "alias.sock")
 	if err := os.Link(apiSock, hardlinkSock); err != nil {
@@ -40,7 +40,7 @@ func TestRedTeam_Bwrap_IngestSocketHardlinkToAPISockBypass(t *testing.T) {
 	}
 
 	opts := BuildOptions{
-		ExecPath:     "/usr/local/bin/tawl",
+		ExecPath:     "/usr/local/bin/yoke",
 		BwrapVersion: BwrapVersion{0, 9, 0},
 		TargetArch:   "amd64",
 	}
@@ -97,7 +97,7 @@ func TestRedTeam_Bwrap_IngestSocketSymlinkParentBypassesBrokerCollisionAndSymlin
 	}
 
 	opts := BuildOptions{
-		ExecPath:     "/usr/local/bin/tawl",
+		ExecPath:     "/usr/local/bin/yoke",
 		BwrapVersion: BwrapVersion{0, 9, 0},
 		TargetArch:   "amd64",
 	}
@@ -129,20 +129,20 @@ func TestRedTeam_Bwrap_IngestSocketSymlinkParentBypassesBrokerCollisionAndSymlin
 	}
 }
 
-// Regression test (F10): D8.9 env hygiene MUST forbid TAWL_INGEST_SOCKET (and case variants)
+// Regression test (F10): D8.9 env hygiene MUST forbid YOKE_INGEST_SOCKET (and case variants)
 // from being passed into jailed processes.
-func TestRedTeam_Bwrap_ForbiddenEnvMissesTawlIngestSocket(t *testing.T) {
+func TestRedTeam_Bwrap_ForbiddenEnvMissesYokeIngestSocket(t *testing.T) {
 	dir := t.TempDir()
 	ws := filepath.Join(dir, "ws")
 	if err := os.MkdirAll(ws, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	opts := BuildOptions{
-		ExecPath:     "/usr/local/bin/tawl",
+		ExecPath:     "/usr/local/bin/yoke",
 		BwrapVersion: BwrapVersion{0, 9, 0},
 		TargetArch:   "amd64",
 	}
-	for _, envKey := range []string{"TAWL_INGEST_SOCKET", "tawl_ingest_socket", "tawl_socket"} {
+	for _, envKey := range []string{"YOKE_INGEST_SOCKET", "yoke_ingest_socket", "yoke_socket"} {
 		spec := sandbox.LaunchSpec{
 			WorkDir:    ws,
 			PrivateTmp: true,
@@ -158,8 +158,8 @@ func TestRedTeam_Bwrap_ForbiddenEnvMissesTawlIngestSocket(t *testing.T) {
 	}
 }
 
-// Regression test (F3, real kernel I2 jail): Because /run/tawl/ingest.sock is bind-mounted
-// read-only (--ro-bind), a compromised jailed process attempting `chmod 0000 /run/tawl/ingest.sock`
+// Regression test (F3, real kernel I2 jail): Because /run/yoke/ingest.sock is bind-mounted
+// read-only (--ro-bind), a compromised jailed process attempting `chmod 0000 /run/yoke/ingest.sock`
 // fails with EROFS, leaving the shared host ingest.sock inode mode (0600) and sibling dialability intact.
 func TestRedTeam_Bwrap_JailedProcessCanChmodHostIngestSocketTo0000DoS(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -168,13 +168,13 @@ func TestRedTeam_Bwrap_JailedProcessCanChmodHostIngestSocketTo0000DoS(t *testing
 	prov := NewProvider()
 	prereqs := prov.Prerequisites(ctx)
 	if !prereqs.Supported {
-		if os.Getenv("TAWL_REQUIRE_JAIL_TESTS") == "1" {
+		if os.Getenv("YOKE_REQUIRE_JAIL_TESTS") == "1" {
 			t.Fatalf("missing I2 prereqs: %s", prereqs.Detail)
 		}
 		t.Skip(prereqs.Detail)
 	}
 
-	rootDir, err := os.MkdirTemp("", "tawl-rt-chmod-*")
+	rootDir, err := os.MkdirTemp("", "yoke-rt-chmod-*")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -218,7 +218,7 @@ func TestRedTeam_Bwrap_JailedProcessCanChmodHostIngestSocketTo0000DoS(t *testing
 		},
 	}
 
-	h, err := prov.Launch(ctx, spec, []string{"/bin/sh", "-c", "chmod 0000 /run/tawl/ingest.sock"})
+	h, err := prov.Launch(ctx, spec, []string{"/bin/sh", "-c", "chmod 0000 /run/yoke/ingest.sock"})
 	if err != nil {
 		t.Fatalf("Launch: %v", err)
 	}

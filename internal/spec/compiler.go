@@ -9,20 +9,20 @@ import (
 	"sync"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/adapter/claudecode"
-	"github.com/tchoi2/tawl/internal/adapter/native"
-	"github.com/tchoi2/tawl/internal/adapter/opencode"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/adapter/claudecode"
+	"github.com/tchoi2/yoke/internal/adapter/native"
+	"github.com/tchoi2/yoke/internal/adapter/opencode"
 )
 
 const (
-	HarnessTawlNative = native.HarnessID
+	HarnessYokeNative = native.HarnessID
 	HarnessClaudeCode = claudecode.HarnessID
 	HarnessOpenCode   = opencode.HarnessID
 )
 
-// TawlNativeDescriptor returns the pure-data HarnessDescriptor for the Mode A native Go engine.
-func TawlNativeDescriptor() adapter.HarnessDescriptor {
+// YokeNativeDescriptor returns the pure-data HarnessDescriptor for the Mode A native Go engine.
+func YokeNativeDescriptor() adapter.HarnessDescriptor {
 	return native.Descriptor()
 }
 
@@ -37,13 +37,13 @@ type DescriptorCatalog struct {
 	descriptors map[string]adapter.HarnessDescriptor
 }
 
-// DefaultDescriptorCatalog returns a catalog preloaded with tawl-native, claude-code, and opencode.
+// DefaultDescriptorCatalog returns a catalog preloaded with yoke-native, claude-code, and opencode.
 func DefaultDescriptorCatalog() *DescriptorCatalog {
 	c := &DescriptorCatalog{
 		descriptors: make(map[string]adapter.HarnessDescriptor, 3),
 	}
 	for _, d := range []adapter.HarnessDescriptor{
-		TawlNativeDescriptor(),
+		YokeNativeDescriptor(),
 		claudecode.Descriptor(),
 		OpenCodeDescriptor(),
 	} {
@@ -260,16 +260,16 @@ func Compile(sp IndexedSpec, desc adapter.HarnessDescriptor, overrides BoundedOv
 	settingsJSON := buildSettingsJSON(sp.Spec, desc)
 
 	env := map[string]string{
-		"TAWL_SPEC_REF": specRef,
+		"YOKE_SPEC_REF": specRef,
 	}
 	if sp.Spec.Execution.MinIsolation != "" {
-		env["TAWL_MIN_ISOLATION"] = sp.Spec.Execution.MinIsolation
+		env["YOKE_MIN_ISOLATION"] = sp.Spec.Execution.MinIsolation
 	}
 	if sp.Spec.Execution.Egress != "" {
-		env["TAWL_EGRESS_PROFILE"] = sp.Spec.Execution.Egress
+		env["YOKE_EGRESS_PROFILE"] = sp.Spec.Execution.Egress
 	}
 	if sp.Spec.Execution.ContextPolicy.CacheTTL != "" {
-		env["TAWL_CACHE_TTL"] = sp.Spec.Execution.ContextPolicy.CacheTTL
+		env["YOKE_CACHE_TTL"] = sp.Spec.Execution.ContextPolicy.CacheTTL
 	}
 
 	profile := adapter.PolicyProfile{

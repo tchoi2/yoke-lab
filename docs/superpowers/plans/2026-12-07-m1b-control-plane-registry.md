@@ -2,9 +2,9 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Build Stage 1 (M1b) of the `tawl` Layer B control plane: place daemon and registry persistence behind a small Go `store.Store` interface (SQLite backend only in M1b; Postgres planned for hosted mode), introduce the core registry schema with idempotent migration from `sessions_index` and a no-op `TrackerLink` seam, add the C6 three-layer append-only trajectory table to `session.db`, close idle `session.db` handles lazily (`0` FDs asleep) with transparent reopen, and expose the C5 read + metadata HTTP API and `tawl agents` CLI.
+**Goal:** Build Stage 1 (M1b) of the `yoke` Layer B control plane: place daemon and registry persistence behind a small Go `store.Store` interface (SQLite backend only in M1b; Postgres planned for hosted mode), introduce the core registry schema with idempotent migration from `sessions_index` and a no-op `TrackerLink` seam, add the C6 three-layer append-only trajectory table to `session.db`, close idle `session.db` handles lazily (`0` FDs asleep) with transparent reopen, and expose the C5 read + metadata HTTP API and `yoke agents` CLI.
 
-**Architecture:** `store.Store` abstracts daemon and registry persistence so `sessionmanager` and `api` never couple directly to SQLite. In M1b, `*store.DaemonStore` (SQLite, keeping its existing `WAL` + `synchronous=NORMAL` + `busy_timeout=5000` pragmas) is the sole backend, holding `agents`, `tasks` (thin execution records with nullable `external_link_id`, created only for spawned/worker founding tasks in M1b—never per chat/root turn), `agent_edges` (typed with `valid_from`/`valid_to` history), `tags`, `agent_tags`, `inbox`, `workspaces`, `repo_bindings`, `environments`, `workspace_mounts`, and `external_links` alongside the preserved `sessions_index` table. A Postgres backend implementing `store.Store` is planned for hosted control-plane mode (not in M1b). A pluggable `tracker.TrackerLink` interface ships with a no-op default (`none`) so domain events dispatch zero-token updates without coupling Layer B to any external issue tracker. Each session's `session.db` keeps `synchronous=NORMAL`, gains an immutable trigger-guarded `trajectory_events` table (`schema_version = "c6/v1"` across `lifecycle`, `trajectory`, and `harness` layers), and is closed automatically once an actor is settled and idle with zero subscribers, transparently reopening on demand. A C5 read + narrow-write HTTP surface (`/v1/agents`, `/v1/agents/{id}`, `/v1/agents/{id}/tree`, `/v1/tasks`, `/v1/resolve/{ref...}`, tag/link endpoints) powers `tawl agents ls|tree|inspect`.
+**Architecture:** `store.Store` abstracts daemon and registry persistence so `sessionmanager` and `api` never couple directly to SQLite. In M1b, `*store.DaemonStore` (SQLite, keeping its existing `WAL` + `synchronous=NORMAL` + `busy_timeout=5000` pragmas) is the sole backend, holding `agents`, `tasks` (thin execution records with nullable `external_link_id`, created only for spawned/worker founding tasks in M1b—never per chat/root turn), `agent_edges` (typed with `valid_from`/`valid_to` history), `tags`, `agent_tags`, `inbox`, `workspaces`, `repo_bindings`, `environments`, `workspace_mounts`, and `external_links` alongside the preserved `sessions_index` table. A Postgres backend implementing `store.Store` is planned for hosted control-plane mode (not in M1b). A pluggable `tracker.TrackerLink` interface ships with a no-op default (`none`) so domain events dispatch zero-token updates without coupling Layer B to any external issue tracker. Each session's `session.db` keeps `synchronous=NORMAL`, gains an immutable trigger-guarded `trajectory_events` table (`schema_version = "c6/v1"` across `lifecycle`, `trajectory`, and `harness` layers), and is closed automatically once an actor is settled and idle with zero subscribers, transparently reopening on demand. A C5 read + narrow-write HTTP surface (`/v1/agents`, `/v1/agents/{id}`, `/v1/agents/{id}/tree`, `/v1/tasks`, `/v1/resolve/{ref...}`, tag/link endpoints) powers `yoke agents ls|tree|inspect`.
 
 **Tech Stack:** Go 1.22+ stdlib (`database/sql`, `net/http` ServeMux method+wildcard routing, `encoding/json`, `flag`, `os/exec`), existing `modernc.org/sqlite` (pure Go, `CGO_ENABLED=0`) and `github.com/google/uuid`. **Zero new direct dependencies.**
 
@@ -20,7 +20,7 @@ This plan covers Stage 1 of [docs/architecture/README.md](../../architecture/REA
 4. **Task 4 implements lazy `session.db` closing:** Stops `recoverExistingSessions()` from eagerly opening settled idle sessions at boot and adds an idle reaper (`idle_close_after`, default `2m`) that closes settled zero-subscriber actors (`0` open `session.db` FDs asleep) with transparent reopen in `ensureActor()`.
 5. **Task 5 adds `TrackerLink` (`none` default), wires registry lifecycle sync, and hooks C6 trajectory emission:** Keeps `agents`, `agent_edges`, and workspace records synced on `CreateSession`/`runActorLoop`/`ArchiveSession`. Enforces the binding `Task` creation rule: **no `Task` row per chat/root turn**; in M1b a `Task` row is created only for a spawned/worker session's founding task (closed when the worker finishes or retires). Emits `agent.spawned` and `task.completed`/`task.failed` to both `trajectory_events` and the pluggable `tracker.TrackerLink` interface.
 6. **Task 6 exposes the C5 HTTP API + `api.Client` methods:** Adds all M1b read endpoints (`GET /v1/agents`, `GET /v1/agents/{id}`, `GET /v1/agents/{id}/tree`, `GET /v1/tasks`, `GET /v1/resolve/{ref...}`) plus tag and external-link add/remove endpoints, automatically inheriting `--server` / bearer-token remote control plane support from M1a.
-7. **Task 7 adds the `tawl agents` CLI & runs end-to-end verification:** Implements `tawl agents ls|tree|inspect` (plus `tag` and `link` subcommands) and verifies the full suite against an isolated temp daemon.
+7. **Task 7 adds the `yoke agents` CLI & runs end-to-end verification:** Implements `yoke agents ls|tree|inspect` (plus `tag` and `link` subcommands) and verifies the full suite against an isolated temp daemon.
 
 **Explicitly Out of Scope (Deferred to M2/M3):**
 - Postgres backend implementation for hosted control-plane mode (planned against `store.Store`; M1b ships SQLite only).
@@ -36,11 +36,11 @@ This plan covers Stage 1 of [docs/architecture/README.md](../../architecture/REA
 
 - **Zero new direct Go dependencies:** Keep `go.mod` direct dependencies at 4 (`< 10` Zone 1 trusted-code budget).
 - **Storage boundary:** `sessionmanager` and `api` MUST consume `store.Store` (never concrete `*store.DaemonStore`). Keep `daemon.db` at its existing SQLite pragmas (`WAL`, `synchronous=NORMAL`, `busy_timeout=5000`, `MaxOpenConns(1)`); `session.db` stays on `synchronous=NORMAL`.
-- **Backward compatibility:** Do not break `OpenDaemonStore(dbPath)` signature, `sessions_index` queries, `/v1/sessions*` routes, `tawl sessions`, or existing TUI/web behavior.
+- **Backward compatibility:** Do not break `OpenDaemonStore(dbPath)` signature, `sessions_index` queries, `/v1/sessions*` routes, `yoke sessions`, or existing TUI/web behavior.
 - **Task creation rule:** Never create a `Task` row for an interactive chat/root turn. In M1b, only spawned/worker sessions (`store.KindWorker`) create a founding `Task` row (with nullable `external_link_id`).
 - **Append-only guarantees:** `trajectory_events` in `session.db` MUST block `DELETE`, `UPDATE`, and `INSERT OR REPLACE` via SQLite triggers (`recursive_triggers=ON`).
 - **Route wildcards:** Go 1.22+ `http.ServeMux` patterns `/v1/resolve/{ref...}` and `/v1/agents/{id}/tags/{tag...}` MUST use `...` wildcards so slash-delimited tags (e.g., `tag:platform/networking`) resolve without `404`.
-- **Test hygiene:** All tests MUST use `t.TempDir()` and `t.Setenv("TAWL_HOME", ...)`; never touch `~/.config/tawl`, `~/.local/share/tawl`, or any running daemon.
+- **Test hygiene:** All tests MUST use `t.TempDir()` and `t.Setenv("YOKE_HOME", ...)`; never touch `~/.config/yoke`, `~/.local/share/yoke`, or any running daemon.
 
 ---
 
@@ -64,9 +64,9 @@ This plan covers Stage 1 of [docs/architecture/README.md](../../architecture/REA
 | Create | `internal/sessionmanager/registry_sync_test.go` | End-to-end manager tests verifying standard turns create 0 tasks, worker spawns create/close founding task, `TrackerLink` receives domain events, C6 trajectory records events, archive retires agent, and tree/tag/link operations work |
 | Modify | `internal/api/api.go` | Register C5 read + tag/link HTTP handlers and add matching `api.Client` methods |
 | Create | `internal/api/agents_api_test.go` | `httptest` coverage for all C5 read endpoints, query filters, `{ref...}` with slashes, `404`/`409` status mapping, and tag/link mutations |
-| Create | `cmd/tawl/agents.go` | `cmdAgents` implementation (`ls`, `tree`, `inspect`, `tag add|rm`, `link add|rm`) and ASCII tree/table renderers |
-| Modify | `cmd/tawl/main.go` | Dispatch `"agents", "agent"` to `cmdAgents(args[1:])` |
-| Create | `cmd/tawl/agents_test.go` | Unit tests for table/tree output and CLI subcommands against `httptest.Server` via `TAWL_SERVER` |
+| Create | `cmd/yoke/agents.go` | `cmdAgents` implementation (`ls`, `tree`, `inspect`, `tag add|rm`, `link add|rm`) and ASCII tree/table renderers |
+| Modify | `cmd/yoke/main.go` | Dispatch `"agents", "agent"` to `cmdAgents(args[1:])` |
+| Create | `cmd/yoke/agents_test.go` | Unit tests for table/tree output and CLI subcommands against `httptest.Server` via `YOKE_SERVER` |
 
 ---
 
@@ -257,7 +257,7 @@ func TestRegistryMigrationFromLegacySessionsIndexIsIdempotent(t *testing.T) {
 		INSERT INTO sessions_index (id, title, kind, parent_session_id, cwd, worktree_path, worktree_branch, archived, active_status, created_at, updated_at)
 		VALUES
 			('lead-1', 'Lead Agent', 'standard', '', '/work/repo', '', '', 0, 'idle', '2026-12-07T00:00:00Z', '2026-12-07T00:01:00Z'),
-			('worker-1', 'Auth Worker', 'worker', 'lead-1', '/work/wt/worker-1', '/work/wt/worker-1', 'tawl/worker-1', 0, 'idle', '2026-12-07T00:02:00Z', '2026-12-07T00:03:00Z'),
+			('worker-1', 'Auth Worker', 'worker', 'lead-1', '/work/wt/worker-1', '/work/wt/worker-1', 'yoke/worker-1', 0, 'idle', '2026-12-07T00:02:00Z', '2026-12-07T00:03:00Z'),
 			('old-1', 'Retired Worker', 'worker', 'lead-1', '/work/repo', '', '', 1, 'idle', '2026-12-06T00:00:00Z', '2026-12-06T01:00:00Z');
 	`); err != nil {
 		t.Fatalf("seed legacy sessions_index: %v", err)
@@ -804,7 +804,7 @@ CREATE TABLE IF NOT EXISTS agents (
     charter           TEXT NOT NULL DEFAULT '',
     founding_task_id  TEXT NOT NULL DEFAULT '',
     active_session_id TEXT NOT NULL DEFAULT '',
-    harness           TEXT NOT NULL DEFAULT 'tawl',
+    harness           TEXT NOT NULL DEFAULT 'yoke',
     state             TEXT NOT NULL DEFAULT 'idle',
     blocked           INTEGER NOT NULL DEFAULT 0,
     budget_usd        REAL NOT NULL DEFAULT 0.0,
@@ -1002,7 +1002,7 @@ func migrateRegistrySchema(db *sql.DB) error {
 		if _, err := tx.Exec(`
 			INSERT OR IGNORE INTO agents (
 				id, name, kind, charter, active_session_id, harness, state, total_cost_usd, created_at, updated_at, retired_at
-			) VALUES (?, ?, ?, ?, ?, 'tawl', ?, ?, ?, ?, ?)`,
+			) VALUES (?, ?, ?, ?, ?, 'yoke', ?, ?, ?, ?, ?)`,
 			r.id, r.title, r.kind, r.title, r.id, string(state), r.totalCost, r.createdAt, r.updatedAt, retiredAt,
 		); err != nil {
 			return fmt.Errorf("backfill agent %s: %w", r.id, err)
@@ -1199,7 +1199,7 @@ func (d *DaemonStore) SyncSessionCreated(row SessionIndexRow, foundingTask *Task
 	if _, err := tx.Exec(`
 		INSERT INTO agents (
 			id, name, kind, charter, founding_task_id, active_session_id, harness, state, total_cost_usd, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, 'tawl', ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, 'yoke', ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			name = excluded.name,
 			founding_task_id = CASE WHEN excluded.founding_task_id <> '' THEN excluded.founding_task_id ELSE agents.founding_task_id END,
@@ -1933,7 +1933,7 @@ CREATE TABLE IF NOT EXISTS trajectory_events (
     task_id        TEXT NOT NULL DEFAULT '',
     session_id     TEXT NOT NULL,
     turn_seq       INTEGER NOT NULL DEFAULT 0,
-    harness        TEXT NOT NULL DEFAULT 'tawl',
+    harness        TEXT NOT NULL DEFAULT 'yoke',
     native_ref     TEXT NOT NULL DEFAULT '',
     trusted        INTEGER NOT NULL DEFAULT 1,
     payload_json   TEXT NOT NULL DEFAULT '{}'
@@ -1995,7 +1995,7 @@ func (s *SessionStore) AppendTrajectoryEvent(ev TrajectoryEvent) (int64, error) 
 		ev.Timestamp = nowUTC()
 	}
 	if ev.Harness == "" {
-		ev.Harness = "tawl"
+		ev.Harness = "yoke"
 	}
 	if ev.PayloadJSON == "" {
 		ev.PayloadJSON = "{}"
@@ -2108,9 +2108,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 func countOpenFDs(t *testing.T) int {
@@ -2124,7 +2124,7 @@ func countOpenFDs(t *testing.T) int {
 
 func TestLazySessionDBCloseReleasesFDsAndReopensTransparently(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("TAWL_HOME", tmp)
+	t.Setenv("YOKE_HOME", tmp)
 
 	cfg := config.Default()
 	cfg.DataDir = filepath.Join(tmp, "data")
@@ -2220,7 +2220,7 @@ func TestLazySessionDBCloseReleasesFDsAndReopensTransparently(t *testing.T) {
 
 func TestRecoverExistingSessionsSkipsSettledIdleOnBoot(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("TAWL_HOME", tmp)
+	t.Setenv("YOKE_HOME", tmp)
 
 	cfg := config.Default()
 	cfg.DataDir = filepath.Join(tmp, "data")
@@ -2565,10 +2565,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/tracker"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/tracker"
 )
 
 type spyTracker struct {
@@ -2595,7 +2595,7 @@ func (s *spyTracker) snapshot() []tracker.DomainEvent {
 
 func TestSessionLifecycleSyncsRegistryFoundingTasksAndTrackerLink(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("TAWL_HOME", tmp)
+	t.Setenv("YOKE_HOME", tmp)
 
 	cfg := config.Default()
 	cfg.DataDir = filepath.Join(tmp, "data")
@@ -2779,7 +2779,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 // DomainEvent carries a Layer B lifecycle event across the one-way TrackerLink seam.
@@ -2823,7 +2823,7 @@ func New(kind string) (TrackerLink, error) {
 
 Make the following updates in `internal/sessionmanager/manager.go`:
 
-1. Add `"encoding/json"` and `"github.com/tchoi2/tawl/internal/tracker"` to imports.
+1. Add `"encoding/json"` and `"github.com/tchoi2/yoke/internal/tracker"` to imports.
 2. Add `tracker tracker.TrackerLink` to `Manager`, initialize it to `tracker.Noop{}` in `New(...)`, and expose `SetTracker(t tracker.TrackerLink)` (guarding `t == nil` by resetting to `tracker.Noop{}`).
 3. In `syncActorIndex(act *sessionActor)`: after `_ = m.daemon.UpsertSessionIndex(row)`, also call `_ = m.daemon.SyncSessionState(row)`.
 4. In `CreateSession`: right after `act := m.registerActor(meta, st)`, create a founding `store.Task` **only when `meta.Kind == store.KindWorker`** (never for `KindStandard`, `KindBot`, or `KindHeartbeat`), persist via `m.daemon.SyncSessionCreated(initRow, foundingTask)`, emit `agent.spawned` to `st.AppendTrajectoryEvent(...)`, and dispatch `agent.spawned` to `m.tracker.OnEvent(...)`:
@@ -2864,7 +2864,7 @@ Make the following updates in `internal/sessionmanager/manager.go`:
 		AgentID:     meta.ID,
 		TaskID:      foundingTaskID,
 		SessionID:   meta.ID,
-		Harness:     "tawl",
+		Harness:     "yoke",
 		Trusted:     true,
 		PayloadJSON: string(spawnPayload),
 	})
@@ -2920,7 +2920,7 @@ Make the following updates in `internal/sessionmanager/manager.go`:
 						AgentID:     act.meta.ID,
 						TaskID:      activeFoundingTask.ID,
 						SessionID:   act.meta.ID,
-						Harness:     "tawl",
+						Harness:     "yoke",
 						Trusted:     true,
 						PayloadJSON: string(donePayload),
 					})
@@ -3038,15 +3038,15 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/sessionmanager"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/sessionmanager"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 func newTestAgentsServer(t *testing.T) (*httptest.Server, *Client, *sessionmanager.Manager) {
 	t.Helper()
 	tmp := t.TempDir()
-	t.Setenv("TAWL_HOME", tmp)
+	t.Setenv("YOKE_HOME", tmp)
 
 	cfg := config.Default()
 	cfg.DataDir = filepath.Join(tmp, "data")
@@ -3457,20 +3457,20 @@ git commit -m "feat(api): expose C5 read endpoints, wildcard resolver, and tag/l
 
 ---
 
-### Task 7: `tawl agents ls|tree|inspect` CLI (+ Tag/Link Subcommands) & Final Verification
+### Task 7: `yoke agents ls|tree|inspect` CLI (+ Tag/Link Subcommands) & Final Verification
 
 **Files:**
-- Create: `cmd/tawl/agents.go`
-- Modify: `cmd/tawl/main.go`
-- Test: `cmd/tawl/agents_test.go`
+- Create: `cmd/yoke/agents.go`
+- Modify: `cmd/yoke/main.go`
+- Test: `cmd/yoke/agents_test.go`
 
 **Interfaces:**
 - Consumes: `newClient(ctx, cfg)`, `(*api.Client).ListAgents`, `GetAgent`, `GetAgentTree`, `ResolveRef`, `AddAgentTag`, `RemoveAgentTag`, `AddExternalLink`, `RemoveExternalLink`
-- Produces: `tawl agents [ls|list|tree|inspect|tag|link]` CLI commands honoring `--server` and `TAWL_SERVER`
+- Produces: `yoke agents [ls|list|tree|inspect|tag|link]` CLI commands honoring `--server` and `YOKE_SERVER`
 
 - [ ] **Step 1: Write failing tests for table/tree rendering and `cmdAgents` subcommands**
 
-Create `cmd/tawl/agents_test.go`:
+Create `cmd/yoke/agents_test.go`:
 
 ```go
 package main
@@ -3483,14 +3483,14 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 func TestWriteAgentsTableAndTreeRendering(t *testing.T) {
 	var buf bytes.Buffer
 	writeAgentsTable(&buf, []store.Agent{
-		{ID: "lead-1", Kind: "standard", State: store.AgentStateActive, Harness: "tawl", TotalCostUSD: 0.125, Name: "Lead"},
-		{ID: "worker-1", Kind: "worker", State: store.AgentStateIdle, Harness: "tawl", TotalCostUSD: 0.01, Name: "Auth Fix"},
+		{ID: "lead-1", Kind: "standard", State: store.AgentStateActive, Harness: "yoke", TotalCostUSD: 0.125, Name: "Lead"},
+		{ID: "worker-1", Kind: "worker", State: store.AgentStateIdle, Harness: "yoke", TotalCostUSD: 0.01, Name: "Auth Fix"},
 	})
 	out := buf.String()
 	if !strings.Contains(out, "lead-1") || !strings.Contains(out, "worker-1") || !strings.Contains(out, "$0.1250") {
@@ -3524,7 +3524,7 @@ func TestCmdAgentsDispatchesAgainstRemoteServer(t *testing.T) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/agents":
 			_ = json.NewEncoder(w).Encode([]store.Agent{
-				{ID: "lead-1", Name: "Lead", Kind: "standard", Harness: "tawl", State: store.AgentStateIdle},
+				{ID: "lead-1", Name: "Lead", Kind: "standard", Harness: "yoke", State: store.AgentStateIdle},
 			})
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/agents/lead-1/tree":
 			_ = json.NewEncoder(w).Encode(store.AgentTreeNode{
@@ -3536,7 +3536,7 @@ func TestCmdAgentsDispatchesAgainstRemoteServer(t *testing.T) {
 			})
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/agents/lead-1":
 			_ = json.NewEncoder(w).Encode(store.AgentDetail{
-				Agent: store.Agent{ID: "lead-1", Name: "Lead", State: store.AgentStateIdle, Harness: "tawl"},
+				Agent: store.Agent{ID: "lead-1", Name: "Lead", State: store.AgentStateIdle, Harness: "yoke"},
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/agents/lead-1/tags":
 			_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
@@ -3548,8 +3548,8 @@ func TestCmdAgentsDispatchesAgainstRemoteServer(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	t.Setenv("TAWL_HOME", t.TempDir())
-	t.Setenv("TAWL_SERVER", ts.URL)
+	t.Setenv("YOKE_HOME", t.TempDir())
+	t.Setenv("YOKE_SERVER", ts.URL)
 
 	for _, argv := range [][]string{
 		{"agents", "ls"},
@@ -3570,12 +3570,12 @@ func TestCmdAgentsDispatchesAgainstRemoteServer(t *testing.T) {
 
 - [ ] **Step 2: Run tests to verify failure**
 
-Run: `go test -v ./cmd/tawl -run 'Test(WriteAgentsTable|CmdAgents)'`
+Run: `go test -v ./cmd/yoke -run 'Test(WriteAgentsTable|CmdAgents)'`
 Expected: FAIL to compile (`writeAgentsTable`, `writeAgentTree` undefined).
 
-- [ ] **Step 3: Create `cmd/tawl/agents.go` and wire dispatch in `cmd/tawl/main.go`**
+- [ ] **Step 3: Create `cmd/yoke/agents.go` and wire dispatch in `cmd/yoke/main.go`**
 
-Create `cmd/tawl/agents.go`:
+Create `cmd/yoke/agents.go`:
 
 ```go
 package main
@@ -3589,8 +3589,8 @@ import (
 	"os"
 	"strings"
 
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 func writeAgentsTable(w io.Writer, agents []store.Agent) {
@@ -3716,7 +3716,7 @@ func cmdAgents(args []string) error {
 			return err
 		}
 		if fs.NArg() < 1 {
-			return fmt.Errorf("usage: tawl agents tree <agent-id> [--depth N] [--json]")
+			return fmt.Errorf("usage: yoke agents tree <agent-id> [--depth N] [--json]")
 		}
 		tree, err := cli.GetAgentTree(ctx, fs.Arg(0), *depth)
 		if err != nil {
@@ -3737,7 +3737,7 @@ func cmdAgents(args []string) error {
 			return err
 		}
 		if fs.NArg() < 1 {
-			return fmt.Errorf("usage: tawl agents inspect <id|ref> [--json]")
+			return fmt.Errorf("usage: yoke agents inspect <id|ref> [--json]")
 		}
 		target := fs.Arg(0)
 		agentID := target
@@ -3773,7 +3773,7 @@ func cmdAgents(args []string) error {
 
 	case "tag":
 		if len(args) < 4 {
-			return fmt.Errorf("usage: tawl agents tag <add|rm> <agent-id> <tag> [--context TEXT]")
+			return fmt.Errorf("usage: yoke agents tag <add|rm> <agent-id> <tag> [--context TEXT]")
 		}
 		sub, agentID, tagName := args[1], args[2], args[3]
 		switch sub {
@@ -3792,7 +3792,7 @@ func cmdAgents(args []string) error {
 
 	case "link":
 		if len(args) < 3 {
-			return fmt.Errorf("usage: tawl agents link <add|rm> <agent-id> ...")
+			return fmt.Errorf("usage: yoke agents link <add|rm> <agent-id> ...")
 		}
 		sub, agentID := args[1], args[2]
 		switch sub {
@@ -3820,7 +3820,7 @@ func cmdAgents(args []string) error {
 			return nil
 		case "rm", "remove", "delete":
 			if len(args) < 4 {
-				return fmt.Errorf("usage: tawl agents link rm <agent-id> <link-id>")
+				return fmt.Errorf("usage: yoke agents link rm <agent-id> <link-id>")
 			}
 			return cli.RemoveExternalLink(ctx, agentID, args[3])
 		default:
@@ -3833,7 +3833,7 @@ func cmdAgents(args []string) error {
 }
 ```
 
-In `cmd/tawl/main.go`, inside `run(args []string)`'s `switch args[0]` block right after `case "sessions", "session":`, add:
+In `cmd/yoke/main.go`, inside `run(args []string)`'s `switch args[0]` block right after `case "sessions", "session":`, add:
 
 ```go
 		case "agents", "agent":
@@ -3842,8 +3842,8 @@ In `cmd/tawl/main.go`, inside `run(args []string)`'s `switch args[0]` block righ
 
 - [ ] **Step 4: Run tests to verify pass**
 
-Run: `go test -v ./cmd/tawl/...`
-Expected: All `cmd/tawl` tests PASS.
+Run: `go test -v ./cmd/yoke/...`
+Expected: All `cmd/yoke` tests PASS.
 
 - [ ] **Step 5: Run full test suite, race detector, vet, and dependency check**
 
@@ -3855,19 +3855,19 @@ go list -m -f '{{if not .Indirect}}{{.Path}}{{end}}' all | grep -v '^$'
 ```
 Expected:
 - `go vet ./...` exits 0 with zero warnings.
-- `go test -race ./...` passes across every package (`internal/store`, `internal/config`, `internal/tracker`, `internal/sessionmanager`, `internal/api`, `internal/web`, `internal/tui`, `cmd/tawl`).
+- `go test -race ./...` passes across every package (`internal/store`, `internal/config`, `internal/tracker`, `internal/sessionmanager`, `internal/api`, `internal/web`, `internal/tui`, `cmd/yoke`).
 - Direct dependencies remain unchanged (`github.com/BurntSushi/toml`, `github.com/google/uuid`, `golang.org/x/term`, `modernc.org/sqlite`).
 
-- [ ] **Step 6: Isolated manual end-to-end verification (never touches `~/.config/tawl` or a running daemon)**
+- [ ] **Step 6: Isolated manual end-to-end verification (never touches `~/.config/yoke` or a running daemon)**
 
 ```bash
 TMP=$(mktemp -d)
-TAWL_HOME="$TMP/data" TAWL_SOCKET="$TMP/api.sock" go run ./cmd/tawl serve --listen 127.0.0.1:0 &
+YOKE_HOME="$TMP/data" YOKE_SOCKET="$TMP/api.sock" go run ./cmd/yoke serve --listen 127.0.0.1:0 &
 SRV_PID=$!
 sleep 1
-TAWL_HOME="$TMP/data" TAWL_SOCKET="$TMP/api.sock" go run ./cmd/tawl sessions create --title "Lead" --cwd "$TMP"
-TAWL_HOME="$TMP/data" TAWL_SOCKET="$TMP/api.sock" go run ./cmd/tawl agents ls
-TAWL_HOME="$TMP/data" TAWL_SOCKET="$TMP/api.sock" go run ./cmd/tawl agents inspect Lead
+YOKE_HOME="$TMP/data" YOKE_SOCKET="$TMP/api.sock" go run ./cmd/yoke sessions create --title "Lead" --cwd "$TMP"
+YOKE_HOME="$TMP/data" YOKE_SOCKET="$TMP/api.sock" go run ./cmd/yoke agents ls
+YOKE_HOME="$TMP/data" YOKE_SOCKET="$TMP/api.sock" go run ./cmd/yoke agents inspect Lead
 kill "$SRV_PID" && wait "$SRV_PID" 2>/dev/null || true
 rm -rf "$TMP"
 ```
@@ -3875,8 +3875,8 @@ rm -rf "$TMP"
 - [ ] **Step 7: Commit**
 
 ```bash
-git add cmd/tawl/agents.go cmd/tawl/agents_test.go cmd/tawl/main.go
-git commit -m "feat(cli): add tawl agents ls|tree|inspect|tag|link subcommands"
+git add cmd/yoke/agents.go cmd/yoke/agents_test.go cmd/yoke/main.go
+git commit -m "feat(cli): add yoke agents ls|tree|inspect|tag|link subcommands"
 ```
 
 ---
@@ -3889,6 +3889,6 @@ git commit -m "feat(cli): add tawl agents ls|tree|inspect|tag|link subcommands"
   - `Task` creation rules (zero tasks per chat/root turn; founding task only for spawned/worker sessions in M1b) + `tracker.TrackerLink` Go interface with `"none"` no-op default: covered in Task 5.
   - C6 three-layer append-only trajectory table in `session.db` (`lifecycle`/`trajectory`/`harness`, `schema_version = "c6/v1"`, immutability triggers, `synchronous=NORMAL`) + emission of `agent.spawned` and `task.completed`/`task.failed`: covered in Tasks 3 & 5.
   - Lazy `session.db` closing on idle (`idle_close_after` default `2m`, `0` FDs asleep, transparent reopen, lazy boot recovery, Linux `/proc/self/fd` test): covered in Task 4.
-  - C5 read API (`GET /v1/agents`, `/v1/agents/{id}`, `/v1/agents/{id}/tree?depth=`, `/v1/tasks`, `/v1/resolve/{ref...}` for `agent:`, `task:`, `ses:`, `ws:`, `tag:`, `spec:` 404 stub + bare shorthand), narrow tag/link writes, and `tawl agents ls|tree|inspect` CLI: covered in Tasks 5, 6, and 7.
+  - C5 read API (`GET /v1/agents`, `/v1/agents/{id}`, `/v1/agents/{id}/tree?depth=`, `/v1/tasks`, `/v1/resolve/{ref...}` for `agent:`, `task:`, `ses:`, `ws:`, `tag:`, `spec:` 404 stub + bare shorthand), narrow tag/link writes, and `yoke agents ls|tree|inspect` CLI: covered in Tasks 5, 6, and 7.
 - **Type & signature consistency:** Every struct (`Agent`, `AgentDetail`, `AgentTreeNode`, `Task` with `*string` `ExternalLinkID`, `ExternalLink`, `ResolvedRef`, `TrajectoryEvent`, `tracker.DomainEvent`), interface (`store.Store`, `tracker.TrackerLink`), sentinel error (`ErrNotFound`, `ErrAmbiguousRef`), method name, and HTTP route matches across Tasks 1–7.
 - **Zero placeholders / zero new direct deps:** Every code block is complete and uses only stdlib + existing `go.mod` dependencies.

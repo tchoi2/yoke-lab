@@ -10,11 +10,11 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/engine"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/sessionmanager"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/engine"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/sessionmanager"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 func TestRemoteClientSendsBearerAndUsesBaseURL(t *testing.T) {
@@ -73,7 +73,7 @@ func (noopProv) GenerateStream(context.Context, provider.GenerateRequest, provid
 func TestListExternalSessionsEndpoint(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	t.Setenv("TAWL_HOME", filepath.Join(home, "tawl"))
+	t.Setenv("YOKE_HOME", filepath.Join(home, "yoke"))
 
 	sessDir := filepath.Join(home, ".claude", "sessions")
 	if err := os.MkdirAll(sessDir, 0o700); err != nil {

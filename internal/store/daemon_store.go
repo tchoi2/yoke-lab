@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/authz"
+	"github.com/tchoi2/yoke/internal/authz"
 	_ "modernc.org/sqlite"
 )
 

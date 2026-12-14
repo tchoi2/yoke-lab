@@ -13,7 +13,7 @@ func TestOpenStoresEnforce0600DBAnd0700DirsFreshAndUpgrade(t *testing.T) {
 	}
 
 	// 1. Fresh creation: daemon.db + session.db and WAL/SHM siblings are 0600, dirs are 0700.
-	freshDataDir := filepath.Join(t.TempDir(), "tawl-fresh")
+	freshDataDir := filepath.Join(t.TempDir(), "yoke-fresh")
 	daemonDBPath := filepath.Join(freshDataDir, "daemon.db")
 	ds, err := OpenDaemonStore(daemonDBPath)
 	if err != nil {
@@ -58,7 +58,7 @@ func TestOpenStoresEnforce0600DBAnd0700DirsFreshAndUpgrade(t *testing.T) {
 	}
 
 	// 2. Upgrade from an old-format data dir where dirs are 0755 and pre-existing DB/WAL/SHM are 0644.
-	legacyDataDir := filepath.Join(t.TempDir(), "tawl-legacy")
+	legacyDataDir := filepath.Join(t.TempDir(), "yoke-legacy")
 	legacySessionsDir := filepath.Join(legacyDataDir, "sessions")
 	legacySessDir := filepath.Join(legacySessionsDir, "ses-old")
 	if err := os.MkdirAll(legacySessDir, 0o755); err != nil {

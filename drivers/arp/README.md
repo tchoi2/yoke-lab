@@ -1,17 +1,17 @@
-# `tawl-arp-driver` (`drivers/arp`)
+# `yoke-arp-driver` (`drivers/arp`)
 
-Standalone nested Go module (`github.com/tchoi2/tawl/drivers/arp`) implementing
-an out-of-process `tawl.sandbox.driver/v1` stdio NDJSON JSON-RPC 2.0 driver for
+Standalone nested Go module (`github.com/tchoi2/yoke/drivers/arp`) implementing
+an out-of-process `yoke.sandbox.driver/v1` stdio NDJSON JSON-RPC 2.0 driver for
 the ARP control plane and `sandboxd` data plane on top of
 `github.com/scaleapi/agent-resource-plane/packages/scale-sandbox-sdk-go`.
 
 ## Module Isolation
 
-- Root `github.com/tchoi2/tawl` has **zero** dependency on `drivers/arp` or any
+- Root `github.com/tchoi2/yoke` has **zero** dependency on `drivers/arp` or any
   `github.com/scaleapi/...` module.
 - `drivers/arp` imports only the stdlib-only public protocol package
-  `github.com/tchoi2/tawl/pkg/sandboxdriver` via
-  `replace github.com/tchoi2/tawl => ../..` (zero imports of root `internal/...`
+  `github.com/tchoi2/yoke/pkg/sandboxdriver` via
+  `replace github.com/tchoi2/yoke => ../..` (zero imports of root `internal/...`
   packages), so any protocol change that breaks the driver fails to compile
   while keeping wire types, NDJSON framing, and server shutdown semantics single-sourced.
 - Non-test driver code talks through `*scalesandbox.Client` and
@@ -25,8 +25,8 @@ Requires access to private `github.com/scaleapi/*` Go modules:
 
 ```bash
 cd drivers/arp
-GOPRIVATE=github.com/scaleapi/* CGO_ENABLED=0 go build -o /tmp/tawl-arp-driver ./cmd/tawl-arp-driver
-/tmp/tawl-arp-driver --version
+GOPRIVATE=github.com/scaleapi/* CGO_ENABLED=0 go build -o /tmp/yoke-arp-driver ./cmd/yoke-arp-driver
+/tmp/yoke-arp-driver --version
 ```
 
 Diagnostics are written strictly to `stderr`; `stdout` carries only NDJSON
@@ -35,7 +35,7 @@ teardown of all active sandboxes created during the session (30 s budget).
 
 ## Advertised Capabilities and Fail-Closed Boundaries
 
-- **Handshake:** `name: "arp"`, `protocol_version: "tawl.sandbox.driver/v1"`,
+- **Handshake:** `name: "arp"`, `protocol_version: "yoke.sandbox.driver/v1"`,
   `keepalive_interval_sec: 60`, `capabilities.exec/upload/download/manifest/sandbox_list/pty/proc_spawn: true`,
   `suspend_resume/push_state: false`, `path_policy: "none"` (enforces workspace
   containment `-32005`, not per-path `ro_paths`/`denied_paths`), and
@@ -43,8 +43,8 @@ teardown of all active sandboxes created during the session (30 s budget).
 - **Optional extensions:** `stream_resume` (`stream.attach` -> `-32002`) is
   unadvertised. `named_egress_profiles` and `egress_credential_injection` are
   advertised (`true`) **only** when at least one profile is configured via
-  `TAWL_ARP_EGRESS_PROFILES` / `--egress-profiles` or
-  `TAWL_ARP_EGRESS_PROFILES_FILE` / `--egress-profiles-file` (along with the
+  `YOKE_ARP_EGRESS_PROFILES` / `--egress-profiles` or
+  `YOKE_ARP_EGRESS_PROFILES_FILE` / `--egress-profiles-file` (along with the
   sorted profile names in `HandshakeResp.egress_profiles`). With no profiles
   configured, both remain `false` and reject requests with `-32002`.
 - **Egress policy:** `network.block_direct_egress` on a VM target and any
@@ -68,7 +68,7 @@ teardown of all active sandboxes created during the session (30 s budget).
   `guest_service=sandboxd` (`I4`/`kvm`).
 - **Default `work_dir`:** `/workspace` for containers and
   `/home/sandbox/workspace` for Linux VMs (Linux VMs run `sandboxd` as non-root
-  `sandbox`), overridable via `TAWL_ARP_WORK_DIR` / `--work-dir` or per-request
+  `sandbox`), overridable via `YOKE_ARP_WORK_DIR` / `--work-dir` or per-request
   `sandbox.create` `work_dir`.
 
 ## Environment Variables and CLI Flags
@@ -95,19 +95,19 @@ fails fast at startup with exit code **2** without echoing the header value.
 | `SANDBOXD_CA_BUNDLE` | — | *(unset)* | PEM CA bundle path for data-plane TLS verification |
 | `SANDBOX_TEAM` | `--team` | *(required)* | Attribution team label attached to every sandbox; missing exits **2** |
 | `SANDBOX_CUSTOMER` | `--customer` | *(required)* | Attribution customer label attached to every sandbox; missing exits **2** |
-| `SANDBOX_PRODUCT` | `--product` | `tawl` | Attribution product label attached to every sandbox |
-| `TAWL_ARP_SANDBOX_TYPE` | `--sandbox-type` | `container` (`auto` if VM image set) | Runtime mode: `container` (`["I3"]`), `vm` (`["I4"]`), or `auto` (`["I3","I4"]`) |
-| `TAWL_ARP_IMAGE` | `--image` | `python:3.12` | Container image (should provide `/bin/sh`, `git`, and `python3`) |
-| `TAWL_ARP_VM_IMAGE` | `--vm-image` | *(unset)* | Linux VM image enabling `I4` |
-| `TAWL_ARP_WORK_DIR` | `--work-dir` | `/workspace` (containers), `/home/sandbox/workspace` (Linux VMs) | Default workspace directory created inside each sandbox |
-| `TAWL_ARP_EGRESS_MODE` | `--egress-mode` | *(unset)* | Optional default container egress mode (`node_gateway`) |
-| `TAWL_ARP_EGRESS_PROFILES` | `--egress-profiles` | *(unset)* | Named egress profile map (`profile=ref[,ref...]` entries separated by `;`; empty RHS = container deny-all, rejected on VMs) |
-| `TAWL_ARP_EGRESS_PROFILES_FILE` | `--egress-profiles-file` | *(unset)* | JSON file mapping profile names to arrays of ARP OutboundPolicy refs (`{profile: [refs]}`) |
-| `TAWL_ARP_GATEWAY_CA_PATH` | `--gateway-ca-path` | *(auto-discovered)* | Path inside sandbox to the egress gateway CA PEM bundle reported in `effective_egress.gateway_ca_path` (forwarded by `tawl` as `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, and `GIT_SSL_CAINFO` for Mode B harnesses and `GIT_SSL_CAINFO` for Mode A remote exec/shell) |
-| `TAWL_ARP_TIMEOUT_SECONDS` | -- | `1800` | Driver `lifecycle.timeout_seconds` TTL (shorter than the 86400 s control-plane default) |
-| `TAWL_ARP_READY_TIMEOUT_SECONDS` | — | `300` | Max seconds to wait for control-plane running + data-plane readiness |
-| `TAWL_ARP_RUN_ID` | — | `run-<random>` | `tawl-driver-run` hygiene label value |
-| `TAWL_ARP_REJECT_SECRET_ENV` | `--reject-secret-env` | `false` | Return `-32007` on forbidden env vars instead of scrubbing |
+| `SANDBOX_PRODUCT` | `--product` | `yoke` | Attribution product label attached to every sandbox |
+| `YOKE_ARP_SANDBOX_TYPE` | `--sandbox-type` | `container` (`auto` if VM image set) | Runtime mode: `container` (`["I3"]`), `vm` (`["I4"]`), or `auto` (`["I3","I4"]`) |
+| `YOKE_ARP_IMAGE` | `--image` | `python:3.12` | Container image (should provide `/bin/sh`, `git`, and `python3`) |
+| `YOKE_ARP_VM_IMAGE` | `--vm-image` | *(unset)* | Linux VM image enabling `I4` |
+| `YOKE_ARP_WORK_DIR` | `--work-dir` | `/workspace` (containers), `/home/sandbox/workspace` (Linux VMs) | Default workspace directory created inside each sandbox |
+| `YOKE_ARP_EGRESS_MODE` | `--egress-mode` | *(unset)* | Optional default container egress mode (`node_gateway`) |
+| `YOKE_ARP_EGRESS_PROFILES` | `--egress-profiles` | *(unset)* | Named egress profile map (`profile=ref[,ref...]` entries separated by `;`; empty RHS = container deny-all, rejected on VMs) |
+| `YOKE_ARP_EGRESS_PROFILES_FILE` | `--egress-profiles-file` | *(unset)* | JSON file mapping profile names to arrays of ARP OutboundPolicy refs (`{profile: [refs]}`) |
+| `YOKE_ARP_GATEWAY_CA_PATH` | `--gateway-ca-path` | *(auto-discovered)* | Path inside sandbox to the egress gateway CA PEM bundle reported in `effective_egress.gateway_ca_path` (forwarded by `yoke` as `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, and `GIT_SSL_CAINFO` for Mode B harnesses and `GIT_SSL_CAINFO` for Mode A remote exec/shell) |
+| `YOKE_ARP_TIMEOUT_SECONDS` | -- | `1800` | Driver `lifecycle.timeout_seconds` TTL (shorter than the 86400 s control-plane default) |
+| `YOKE_ARP_READY_TIMEOUT_SECONDS` | — | `300` | Max seconds to wait for control-plane running + data-plane readiness |
+| `YOKE_ARP_RUN_ID` | — | `run-<random>` | `yoke-driver-run` hygiene label value |
+| `YOKE_ARP_REJECT_SECRET_ENV` | `--reject-secret-env` | `false` | Return `-32007` on forbidden env vars instead of scrubbing |
 | — | `--version` | `false` | Print driver and protocol version to `stderr` and exit |
 
 ## Named Egress Profiles and Credential Injection
@@ -117,7 +117,7 @@ fails fast at startup with exit code **2** without echoing the header value.
 Credentialed egress for ARP sandboxes goes strictly through ARP's node gateway:
 an operator-authored ARP Secret (`${secret.<name>}`) referenced by an
 operator-authored OutboundPolicy attached at sandbox create via
-`external_access`. `tawl` never sees, stores, or forwards credential values and
+`external_access`. `yoke` never sees, stores, or forwards credential values and
 never authors policies or secrets.
 
 ### Configuration Format
@@ -128,10 +128,10 @@ Configure profile-to-policy mappings via env var / CLI flag or JSON file:
 # Semicolon-separated profile=ref[,ref...] entries.
 # An empty right-hand side defines an explicit deny-all profile for containers
 # (external_access=[] + node_gateway); empty-ref profiles are rejected on VMs.
-export TAWL_ARP_EGRESS_PROFILES="git-ro=my-git-ro@3,my-pkgs;offline="
+export YOKE_ARP_EGRESS_PROFILES="git-ro=my-git-ro@3,my-pkgs;offline="
 ```
 
-Or point `TAWL_ARP_EGRESS_PROFILES_FILE` / `--egress-profiles-file` at a JSON
+Or point `YOKE_ARP_EGRESS_PROFILES_FILE` / `--egress-profiles-file` at a JSON
 object mapping profile names to string arrays:
 
 ```json
@@ -196,7 +196,7 @@ in ARP and map them to profile names in your host driver configuration.
    - Sandboxes clone/fetch plain `https://github.com/<owner>/<repo>.git` with
      `GIT_TERMINAL_PROMPT=0` and no credential helper. Push (`git-receive-pack`)
      is refused at the gateway; pushing remains host-side through
-     `tawl agents promote`.
+     `yoke agents promote`.
 2. **Package Registries (`my-pkgs`):**
    - Read-only domain rules for `proxy.golang.org`, `pypi.org` and
      `files.pythonhosted.org`, and `registry.npmjs.org` (`GET`/`HEAD`).
@@ -213,7 +213,7 @@ in ARP and map them to profile names in your host driver configuration.
 ## Own-403 Stderr Warnings and Per-Process Ownership
 
 - `ARPDriver` routes `scalesandbox.ClientConfig.WarningLogger` to driver
-  `stderr` with prefix `tawl-arp-driver: `. Under fine-grained access control,
+  `stderr` with prefix `yoke-arp-driver: `. Under fine-grained access control,
   an HTTP 403 on `DELETE` for a sandbox owned by the current driver instance is
   treated as already gone while emitting an explicit warning on `stderr` (never
   echoing credentials or account IDs).
@@ -225,9 +225,9 @@ in ARP and map them to profile names in your host driver configuration.
 
 ## CI and Testing
 
-`drivers/arp` is intentionally excluded from `tawl`'s GitHub Actions CI because
+`drivers/arp` is intentionally excluded from `yoke`'s GitHub Actions CI because
 fetching `github.com/scaleapi/*` requires private module credentials; root
-`tawl` CI builds and tests with zero `scaleapi` credentials or dependencies.
+`yoke` CI builds and tests with zero `scaleapi` credentials or dependencies.
 
 Run the local verification gate (`gofmt`, `go vet`, and `go test -race`) from
 the repository root:

@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/tchoi2/tawl/internal/authz"
+	"github.com/tchoi2/yoke/internal/authz"
 	_ "modernc.org/sqlite"
 )
 
@@ -75,7 +75,7 @@ CREATE TABLE IF NOT EXISTS session_config (
     compact_percent      INTEGER NOT NULL DEFAULT 90 CHECK (compact_percent BETWEEN 10 AND 100),
     reload_prompt        INTEGER NOT NULL DEFAULT 1 CHECK (reload_prompt IN (0, 1)),
     memory_file          TEXT NOT NULL DEFAULT 'MEMORY.md',
-    compact_prompt_path  TEXT NOT NULL DEFAULT '.tawl/COMPACT.md',
+    compact_prompt_path  TEXT NOT NULL DEFAULT '.yoke/COMPACT.md',
     max_tool_rounds      INTEGER NOT NULL DEFAULT 1024 CHECK (max_tool_rounds >= 1),
     provider_timeout_sec INTEGER NOT NULL DEFAULT 600 CHECK (provider_timeout_sec >= 5),
     max_output_tokens    INTEGER NOT NULL DEFAULT 65536 CHECK (max_output_tokens >= 256),
@@ -366,7 +366,7 @@ CREATE TABLE IF NOT EXISTS trajectory_events (
     task_id        TEXT NOT NULL DEFAULT '',
     session_id     TEXT NOT NULL,
     turn_seq       INTEGER NOT NULL DEFAULT 0,
-    harness        TEXT NOT NULL DEFAULT 'tawl',
+    harness        TEXT NOT NULL DEFAULT 'yoke',
     native_ref     TEXT NOT NULL DEFAULT '',
     trusted        INTEGER NOT NULL DEFAULT 1,
     payload_json   TEXT NOT NULL DEFAULT '{}'
@@ -1660,7 +1660,7 @@ func (s *SessionStore) SettlePausedOrInterrupted(queueContinuation bool) (int, e
 		stepIdx := 0
 		for _, c := range inFlight {
 			stepIdx = c.idx
-			msg := "[PASSIVE_CRASH_RECOVERY] TAWL paused/restarted while '" + c.name + "' (repair_policy=never) was IN_FLIGHT. Side-effecting call was NOT re-executed; inspect workspace state before retrying."
+			msg := "[PASSIVE_CRASH_RECOVERY] YOKE paused/restarted while '" + c.name + "' (repair_policy=never) was IN_FLIGHT. Side-effecting call was NOT re-executed; inspect workspace state before retrying."
 			_, _ = s.db.Exec(`UPDATE tool_executions SET status = 'INTERRUPTED_BY_RESTART', output_text = ?, ended_at = ? WHERE call_id = ?`, msg, now, c.id)
 			respParts = append(respParts, MessagePart{
 				FunctionResponse: &FunctionResponse{
@@ -1681,7 +1681,7 @@ func (s *SessionStore) SettlePausedOrInterrupted(queueContinuation bool) (int, e
 			}
 			for _, p := range msgs[0].Parts {
 				if p.FunctionCall != nil && !covered[p.FunctionCall.ID] {
-					msg := "[PASSIVE_CRASH_RECOVERY] TAWL restarted before '" + p.FunctionCall.Name + "' dispatched. Not executed."
+					msg := "[PASSIVE_CRASH_RECOVERY] YOKE restarted before '" + p.FunctionCall.Name + "' dispatched. Not executed."
 					respParts = append(respParts, MessagePart{
 						FunctionResponse: &FunctionResponse{
 							ID:       p.FunctionCall.ID,
@@ -1786,7 +1786,7 @@ func (s *SessionStore) AppendTrajectoryEvent(ev TrajectoryEvent) (int64, error) 
 		ev.Timestamp = nowUTC()
 	}
 	if ev.Harness == "" {
-		ev.Harness = "tawl"
+		ev.Harness = "yoke"
 	}
 	if ev.PayloadJSON == "" {
 		ev.PayloadJSON = "{}"

@@ -13,12 +13,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/api"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/orchestrator"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/sessionmanager"
-	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/yoke/internal/api"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/orchestrator"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/sessionmanager"
+	"github.com/tchoi2/yoke/internal/store"
 )
 
 func setupLiveAttachAPITestServer(t *testing.T) (*api.Client, *orchestrator.Orchestrator, *store.DaemonStore, func()) {
@@ -90,7 +90,7 @@ func TestAgentLiveAttach_SSERedactionResyncPrewarmAndKeepAlive(t *testing.T) {
 	spawned, err := orch.SpawnManagedAgent(ctx, orchestrator.SpawnRequest{
 		Name:    "sse-alpha",
 		SpecRef: "coordinator",
-		Harness: "tawl-native",
+		Harness: "yoke-native",
 	})
 	if err != nil {
 		t.Fatalf("SpawnManagedAgent: %v", err)
@@ -178,7 +178,7 @@ func TestAgentLiveAttach_SSERedactionResyncPrewarmAndKeepAlive(t *testing.T) {
 		Type:     orchestrator.StreamEventToolStart,
 		AgentID:  aid,
 		ToolName: "bash",
-		Text:     "leaked Bearer supersecrettoken123 MY_API_KEY=topsecret hld_abcdef123456 /home/u/.local/share/tawl/remote-workspace-objects/ws1/snap.bundle",
+		Text:     "leaked Bearer supersecrettoken123 MY_API_KEY=topsecret hld_abcdef123456 /home/u/.local/share/yoke/remote-workspace-objects/ws1/snap.bundle",
 		ToolArgs: `{"cmd":"echo hi","driver_env":"SECRET=1","token":"sk-ant-secret123456","hold_id":"hld_9988776655","bundle_path":"/tmp/remote-workspace-objects/a.bundle"}`,
 	})
 	if err != nil {
@@ -272,7 +272,7 @@ func TestAgentLiveAttach_DropDuringReplayZeroEventsLostAndNoInitialID(t *testing
 	spawned, err := orch.SpawnManagedAgent(ctx, orchestrator.SpawnRequest{
 		Name:    "replay-drop",
 		SpecRef: "coordinator",
-		Harness: "tawl-native",
+		Harness: "yoke-native",
 	})
 	if err != nil {
 		t.Fatalf("SpawnManagedAgent: %v", err)
@@ -440,7 +440,7 @@ func TestAgentLiveAttach_DaemonRestartEpochReset(t *testing.T) {
 	spawned, err := orch1.SpawnManagedAgent(ctx, orchestrator.SpawnRequest{
 		Name:    "restart-agent",
 		SpecRef: "coordinator",
-		Harness: "tawl-native",
+		Harness: "yoke-native",
 	})
 	if err != nil {
 		stop1()
@@ -523,7 +523,7 @@ func TestAgentLiveAttach_SecretSplitAcrossStreamingDeltasRedactedOnSSE(t *testin
 	spawned, err := orch.SpawnManagedAgent(ctx, orchestrator.SpawnRequest{
 		Name:    "split-secret",
 		SpecRef: "coordinator",
-		Harness: "tawl-native",
+		Harness: "yoke-native",
 	})
 	if err != nil {
 		t.Fatalf("SpawnManagedAgent: %v", err)
@@ -615,7 +615,7 @@ func TestAgentLiveAttach_PrewarmLaunchFailedReturnsHTTP409(t *testing.T) {
 	spawned, err := orch.SpawnManagedAgent(ctx, orchestrator.SpawnRequest{
 		Name:    "http-launch-fail",
 		SpecRef: "coordinator",
-		Harness: "tawl-native",
+		Harness: "yoke-native",
 	})
 	if err != nil {
 		t.Fatalf("SpawnManagedAgent: %v", err)

@@ -16,14 +16,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/api"
-	"github.com/tchoi2/tawl/internal/authz"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/discovery"
-	"github.com/tchoi2/tawl/internal/provider"
-	"github.com/tchoi2/tawl/internal/sessionmanager"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/internal/topology"
+	"github.com/tchoi2/yoke/internal/api"
+	"github.com/tchoi2/yoke/internal/authz"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/discovery"
+	"github.com/tchoi2/yoke/internal/provider"
+	"github.com/tchoi2/yoke/internal/sessionmanager"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/topology"
 )
 
 type stubTmuxCollector struct {
@@ -43,7 +43,7 @@ func (noopProv) GenerateStream(context.Context, provider.GenerateRequest, provid
 
 func TestAPISocketAndWebSecurityGuards(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("TAWL_HOME", tmp)
+	t.Setenv("YOKE_HOME", tmp)
 	cfg := config.Default()
 	cfg.DataDir = filepath.Join(tmp, "data")
 	cfg.SocketPath = filepath.Join(tmp, "api.sock")
@@ -94,7 +94,7 @@ func TestAPISocketAndWebSecurityGuards(t *testing.T) {
 	ts := httptest.NewServer(webSrv.Handler())
 	defer ts.Close()
 
-	// Sign in via one-time login nonce (matching `tawl web` -> `/ui/login?nonce=...`).
+	// Sign in via one-time login nonce (matching `yoke web` -> `/ui/login?nonce=...`).
 	jar, _ := cookiejar.New(nil)
 	browserClient := &http.Client{Jar: jar}
 	nonceResp, err := webSrv.MintLoginNonce(authz.DaemonOwner())
@@ -171,8 +171,8 @@ func TestAPISocketAndWebSecurityGuards(t *testing.T) {
 	}
 	_ = botResp.Body.Close()
 
-	if _, err := os.Stat(filepath.Join(customBotRepo, ".tawl", "session.json")); err != nil {
-		t.Fatalf("expected custom-bots/ops-cos/.tawl/session.json: %v", err)
+	if _, err := os.Stat(filepath.Join(customBotRepo, ".yoke", "session.json")); err != nil {
+		t.Fatalf("expected custom-bots/ops-cos/.yoke/session.json: %v", err)
 	}
 	if gitOut, gerr := exec.Command("git", "-C", customBotRepo, "log", "-n", "1", "--oneline").CombinedOutput(); gerr != nil || !strings.Contains(string(gitOut), "initialize chief-of-staff") {
 		t.Fatalf("expected initial git commit in custom-bots/ops-cos, got %v / %s", gerr, string(gitOut))
@@ -280,7 +280,7 @@ func TestExternalAgentEndpointsRequireAuthOnNonLoopback(t *testing.T) {
 	newWebHandler := func(t *testing.T, authToken string) http.Handler {
 		t.Helper()
 		tmp := t.TempDir()
-		t.Setenv("TAWL_HOME", tmp)
+		t.Setenv("YOKE_HOME", tmp)
 
 		cfg := config.Default()
 		cfg.DataDir = filepath.Join(tmp, "data")
@@ -383,7 +383,7 @@ func TestApprovalsResolveOverTCPRequiresBearerEvenOnLoopback(t *testing.T) {
 	setup := func(t *testing.T, authToken string) (http.Handler, *store.DaemonStore, string) {
 		t.Helper()
 		tmp := t.TempDir()
-		t.Setenv("TAWL_HOME", tmp)
+		t.Setenv("YOKE_HOME", tmp)
 
 		cfg := config.Default()
 		cfg.DataDir = filepath.Join(tmp, "data")
@@ -472,7 +472,7 @@ func TestApprovalsResolveOverTCPRequiresBearerEvenOnLoopback(t *testing.T) {
 		func() *http.Request {
 			r := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7070/v1/approvals/"+nonceTok, strings.NewReader(`{"decision":"allow"}`))
 			r.RemoteAddr = "127.0.0.1:54321"
-			r.AddCookie(&http.Cookie{Name: "tawl_auth", Value: secret})
+			r.AddCookie(&http.Cookie{Name: "yoke_auth", Value: secret})
 			return r
 		}(),
 		func() *http.Request {
@@ -524,7 +524,7 @@ func TestApprovalsResolveOverTCPRequiresBearerEvenOnLoopback(t *testing.T) {
 
 func TestTopologyUIMarkupAndAuthGuard(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("TAWL_HOME", tmp)
+	t.Setenv("YOKE_HOME", tmp)
 
 	cfg := config.Default()
 	cfg.DataDir = filepath.Join(tmp, "data")
@@ -648,7 +648,7 @@ func (p largeCatalogProv) PreferredModel(def string) string { return p.models[0]
 
 func TestModelSelectOptgroupsForLargeGatewayCatalog(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("TAWL_HOME", tmp)
+	t.Setenv("YOKE_HOME", tmp)
 
 	cfg := config.Default()
 	cfg.DataDir = filepath.Join(tmp, "data")

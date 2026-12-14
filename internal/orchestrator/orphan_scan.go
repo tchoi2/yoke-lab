@@ -9,10 +9,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/adapter"
-	"github.com/tchoi2/tawl/internal/config"
-	"github.com/tchoi2/tawl/internal/store"
-	"github.com/tchoi2/tawl/pkg/sandboxdriver"
+	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/config"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
 )
 
 const orphanScanDriverTimeout = 30 * time.Second
@@ -114,7 +114,7 @@ func (o *Orchestrator) runOrphanScanLoop(ctx context.Context) {
 //     snapshot_pending), NO in-memory live/creating/provider-tracked sandbox, and NO
 //     degraded/snapshot_pending label mapping references it.
 //  2. It has a non-zero created_at timestamp and is at least OrphanGracePeriod old (default 15m).
-//  3. Its tawl-driver-run label is in this daemon's persisted set of randomly generated
+//  3. Its yoke-driver-run label is in this daemon's persisted set of randomly generated
 //     ("generated") own run IDs (operator-configured run IDs are reported only, never reaped).
 //
 // Every other unreferenced sandbox is reported in report.Orphans and NEVER destroyed.
@@ -130,7 +130,7 @@ func (o *Orchestrator) ScanOrphanSandboxesOnce(ctx context.Context) (OrphanScanR
 }
 
 // InspectOrphanSandboxes performs a strictly read-only leftover-sandbox listing across
-// configured remote drivers (for `tawl sandboxes orphans`, `tawl doctor`, and HTTP API).
+// configured remote drivers (for `yoke sandboxes orphans`, `yoke doctor`, and HTTP API).
 // It NEVER destroys any sandbox.
 func (o *Orchestrator) InspectOrphanSandboxes(ctx context.Context) (OrphanScanReport, error) {
 	report, err := o.scanOrphanSandboxesWithFence(ctx, store.LeaderFence{}, false, false)
@@ -258,16 +258,16 @@ func isSandboxReferenced(snap referencedSandboxSnapshot, sbID, remoteRef string,
 		return true
 	}
 	if len(labels) > 0 {
-		if id := strings.TrimSpace(labels["tawl-sandbox-id"]); id != "" && snap.refs[id] {
+		if id := strings.TrimSpace(labels["yoke-sandbox-id"]); id != "" && snap.refs[id] {
 			return true
 		}
-		if aid := strings.TrimSpace(labels["tawl-agent-id"]); aid != "" && snap.protectedAgents[aid] {
+		if aid := strings.TrimSpace(labels["yoke-agent-id"]); aid != "" && snap.protectedAgents[aid] {
 			return true
 		}
-		if wid := strings.TrimSpace(labels["tawl-workspace-id"]); wid != "" && snap.protectedWorkspace[wid] {
+		if wid := strings.TrimSpace(labels["yoke-workspace-id"]); wid != "" && snap.protectedWorkspace[wid] {
 			return true
 		}
-		if eid := strings.TrimSpace(labels["tawl-env-id"]); eid != "" && snap.protectedEnvs[eid] {
+		if eid := strings.TrimSpace(labels["yoke-env-id"]); eid != "" && snap.protectedEnvs[eid] {
 			return true
 		}
 	}
@@ -438,9 +438,9 @@ func (o *Orchestrator) scanOrphanSandboxesWithFence(
 
 			runID := ""
 			if len(sb.Labels) > 0 {
-				runID = strings.TrimSpace(sb.Labels["tawl-driver-run"])
+				runID = strings.TrimSpace(sb.Labels["yoke-driver-run"])
 			}
-			// Rule 3 (S3): tawl-driver-run MUST be in this daemon's persisted set of randomly
+			// Rule 3 (S3): yoke-driver-run MUST be in this daemon's persisted set of randomly
 			// generated ("generated") own run IDs. Operator-configured run IDs can collide across
 			// daemons, so they are reported only and NEVER reaped.
 			ownRun := runID != "" && reapableRunSet[runID]

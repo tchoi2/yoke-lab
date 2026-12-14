@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tchoi2/tawl/internal/authz"
+	"github.com/tchoi2/yoke/internal/authz"
 )
 
 // TODO(W10/team-mode): include owner_principal in the deterministic workspace ID hash
@@ -22,13 +22,13 @@ func deterministicWorktreeWorkspaceID(canonicalPath string) string {
 }
 
 // EnsureWorktreeWorkspace idempotently registers a canonical git worktree path as a
-// tawl workspace owned by the daemon's local UID principal.
+// yoke workspace owned by the daemon's local UID principal.
 func (d *DaemonStore) EnsureWorktreeWorkspace(canonicalPath, name, branch string, now time.Time) (Workspace, bool, error) {
 	return d.EnsureWorktreeWorkspaceForOwner(canonicalPath, name, branch, authz.DaemonOwner(), now)
 }
 
 // EnsureWorktreeWorkspaceForOwner idempotently registers a canonical git worktree path as a
-// tawl workspace (reusing any existing workspace already bound to canonicalPath via
+// yoke workspace (reusing any existing workspace already bound to canonicalPath via
 // repo_bindings.mount_path or environments.root_path).
 func (d *DaemonStore) EnsureWorktreeWorkspaceForOwner(canonicalPath, name, branch, ownerPrincipal string, now time.Time) (Workspace, bool, error) {
 	canon := strings.TrimSpace(canonicalPath)
