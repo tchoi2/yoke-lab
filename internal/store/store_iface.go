@@ -63,6 +63,7 @@ type Store interface {
 
 	// M2 Phase 2 durable orchestrator state, fenced atomic transitions, single inbox, outbox, and spec blobs.
 	PutSpecBlob(blob SpecBlob, now time.Time) error
+	DeleteSpecBlob(hash string) error
 	GetSpecBlobByHash(hashOrPrefix string) (SpecBlob, error)
 	EnqueueInboxAndScheduleWake(req EnqueueInboxReq, now time.Time) (InboxItem, error)
 	MarkInboxItemDelivered(id int64, now time.Time) (bool, error)
@@ -130,7 +131,6 @@ type Store interface {
 	EnsureWorktreeWorkspace(canonicalPath, name, branch string, now time.Time) (Workspace, bool, error)
 	EnsureWorktreeWorkspaceForOwner(canonicalPath, name, branch, ownerPrincipal string, now time.Time) (Workspace, bool, error)
 	ListAgentsByWorktreePath(canonicalPath string, includeRetired bool) ([]AgentDetail, error)
-
 	// Rewind turn checkpoints, session switching, and durable undo checkpoints.
 	RecordTurnCheckpoint(fence LeaderFence, cp TurnCheckpoint, now time.Time) (TurnCheckpoint, error)
 	ListTurnCheckpoints(agentID, sessionID string, limit int) ([]TurnCheckpoint, error)
@@ -140,6 +140,12 @@ type Store interface {
 	GetLatestUndoneRewind(agentID string) (RewindCheckpoint, bool, error)
 	ListRewindCheckpoints(agentID string, limit int) ([]RewindCheckpoint, error)
 	MarkRewindUndone(fence LeaderFence, rewindID, preUndoSnapshotID string, now time.Time) error
+
+	// Session export/import provenance and spec pin updates.
+	RecordSessionImport(rec SessionImport) error
+	GetSessionImport(sessionID string) (SessionImport, error)
+	UpdateAgentSpecPin(agentID, specRef, specPin string, now time.Time) error
+	DeleteSessionRollback(sessionID string) error
 }
 
 var _ Store = (*DaemonStore)(nil)

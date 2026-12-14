@@ -90,6 +90,23 @@ func (s *GitWorktreeStore) HasWorkspace(workspaceID string) bool {
 	return err == nil
 }
 
+// InspectVerifiedSnapshot cryptographically verifies snapshotID in workspaceID and returns
+// its Zone 1 private bare git dir, tree OID, object format, and commit OID.
+func (s *GitWorktreeStore) InspectVerifiedSnapshot(ctx context.Context, workspaceID, snapshotID string) (privateGitDir, treeOID, objectFormat, commitOID string, err error) {
+	if err = s.VerifySnapshot(ctx, workspaceID, snapshotID); err != nil {
+		return "", "", "", "", err
+	}
+	ws, err := s.getWorkspace(strings.TrimSpace(workspaceID))
+	if err != nil {
+		return "", "", "", "", err
+	}
+	rec, err := s.getSnapshot(strings.TrimSpace(workspaceID), strings.TrimSpace(snapshotID))
+	if err != nil {
+		return "", "", "", "", err
+	}
+	return ws.privateGitDir, strings.TrimSpace(rec.meta.TreeOID), ws.objectFormat, strings.TrimSpace(rec.meta.CommitOID), nil
+}
+
 // VerifySnapshot cryptographically verifies that snapshotID exists in workspaceID's
 // Zone 1 private bare git store and that its tree and every reachable object are readable.
 func (s *GitWorktreeStore) VerifySnapshot(ctx context.Context, workspaceID, snapshotID string) error {

@@ -2,10 +2,13 @@ package config
 
 import (
 	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -125,6 +128,23 @@ type Config struct {
 	AllowUntrackedCost    bool    `toml:"allow_untracked_cost"`    // default false: refuse unknown-pricing models when any budget applies
 }
 
+// isIsolatedDataDir reports whether dataDir differs from the OS user's default
+// XDG data directory (~/.local/share/tawl), e.g., when a daemon is launched with
+// an isolated HOME, XDG_DATA_HOME, or TAWL_HOME. Isolated instances receive a
+// deterministic per-dataDir socket subdir under the runtime dir so concurrent
+// isolated daemons never steal each other's or the primary user daemon's socket.
+func isIsolatedDataDir(dataDir string) bool {
+	if strings.TrimSpace(dataDir) == "" {
+		return false
+	}
+	u, err := user.Current()
+	if err != nil || strings.TrimSpace(u.HomeDir) == "" {
+		return false
+	}
+	defaultDir := filepath.Clean(filepath.Join(u.HomeDir, ".local", "share", "tawl"))
+	return filepath.Clean(dataDir) != defaultDir
+}
+
 // Default returns sane, safe-by-default TAWL configuration.
 func Default() Config {
 	home, _ := os.UserHomeDir()
@@ -139,10 +159,15 @@ func Default() Config {
 
 	sockPath := os.Getenv("TAWL_SOCKET")
 	if sockPath == "" {
+		baseSockDir := filepath.Join(os.TempDir(), fmt.Sprintf("tawl-%d", os.Getuid()))
 		if xdgRun := os.Getenv("XDG_RUNTIME_DIR"); xdgRun != "" {
-			sockPath = filepath.Join(xdgRun, "tawl", "api.sock")
+			baseSockDir = filepath.Join(xdgRun, "tawl")
+		}
+		if isIsolatedDataDir(dataDir) {
+			sum := sha256.Sum256([]byte(filepath.Clean(dataDir)))
+			sockPath = filepath.Join(baseSockDir, "inst-"+hex.EncodeToString(sum[:6]), "api.sock")
 		} else {
-			sockPath = filepath.Join(os.TempDir(), fmt.Sprintf("tawl-%d", os.Getuid()), "api.sock")
+			sockPath = filepath.Join(baseSockDir, "api.sock")
 		}
 	}
 

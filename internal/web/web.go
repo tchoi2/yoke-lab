@@ -311,6 +311,20 @@ func isStrictBearerTCPPath(cleanPath string) bool {
 	if cleanPath == "/v1/web/login-nonce" || strings.HasPrefix(cleanPath, "/v1/web/login-nonce/") {
 		return true
 	}
+	if cleanPath == "/v1/sessions/import" || strings.HasPrefix(cleanPath, "/v1/sessions/import/") {
+		return true
+	}
+	if strings.HasPrefix(cleanPath, "/v1/sessions/exports/") {
+		return true
+	}
+	if strings.HasPrefix(cleanPath, "/v1/sessions/") {
+		rest := strings.TrimPrefix(cleanPath, "/v1/sessions/")
+		if _, suffix, ok := strings.Cut(rest, "/"); ok {
+			if suffix == "export" || strings.HasPrefix(suffix, "export/") {
+				return true
+			}
+		}
+	}
 	if strings.HasPrefix(cleanPath, "/v1/agents/") {
 		rest := strings.TrimPrefix(cleanPath, "/v1/agents/")
 		if _, suffix, ok := strings.Cut(rest, "/"); ok {

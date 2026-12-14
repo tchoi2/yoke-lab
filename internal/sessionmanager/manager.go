@@ -42,30 +42,33 @@ var (
 )
 
 type CreateSessionReq struct {
-	ID                 string            `json:"id,omitempty"`
-	Title              string            `json:"title"`
-	Kind               store.SessionKind `json:"kind,omitempty"`
-	ParentSessionID    string            `json:"parent_session_id,omitempty"`
-	Template           string            `json:"template,omitempty"`
-	Cwd                string            `json:"cwd"`
-	Model              string            `json:"model,omitempty"`
-	Effort             string            `json:"effort,omitempty"`
-	Pinned             *bool             `json:"pinned,omitempty"`
-	Worktree           bool              `json:"worktree"`
-	InitialPrompt      string            `json:"prompt,omitempty"`
-	SendFirstMessage   bool              `json:"send_first_message,omitempty"`
-	MaxDepth           int               `json:"max_depth,omitempty"`
-	MaxAgents          int               `json:"max_agents,omitempty"`
-	MaxLeafTools       int               `json:"max_leaf_tools,omitempty"`
-	MaxToolRounds      int               `json:"max_tool_rounds,omitempty"`
-	ProviderTimeoutSec int               `json:"provider_timeout_sec,omitempty"`
-	MaxOutputTokens    int               `json:"max_output_tokens,omitempty"`
-	CompactMode        string            `json:"compact_mode,omitempty"`
-	CompactTokens      int               `json:"compact_tokens,omitempty"`
-	CompactPercent     int               `json:"compact_percent,omitempty"`
-	OwnerPrincipal     string            `json:"-"` // server-derived only
-	Visibility         string            `json:"visibility,omitempty"`
-	SenderPrincipal    string            `json:"-"` // server-derived only
+	ID                     string            `json:"id,omitempty"`
+	Title                  string            `json:"title"`
+	Kind                   store.SessionKind `json:"kind,omitempty"`
+	ParentSessionID        string            `json:"parent_session_id,omitempty"`
+	Template               string            `json:"template,omitempty"`
+	Cwd                    string            `json:"cwd"`
+	Model                  string            `json:"model,omitempty"`
+	Effort                 string            `json:"effort,omitempty"`
+	Pinned                 *bool             `json:"pinned,omitempty"`
+	Worktree               bool              `json:"worktree"`
+	InitialPrompt          string            `json:"prompt,omitempty"`
+	SendFirstMessage       bool              `json:"send_first_message,omitempty"`
+	MaxDepth               int               `json:"max_depth,omitempty"`
+	MaxAgents              int               `json:"max_agents,omitempty"`
+	MaxLeafTools           int               `json:"max_leaf_tools,omitempty"`
+	MaxToolRounds          int               `json:"max_tool_rounds,omitempty"`
+	ProviderTimeoutSec     int               `json:"provider_timeout_sec,omitempty"`
+	MaxOutputTokens        int               `json:"max_output_tokens,omitempty"`
+	CompactMode            string            `json:"compact_mode,omitempty"`
+	CompactTokens          int               `json:"compact_tokens,omitempty"`
+	CompactPercent         int               `json:"compact_percent,omitempty"`
+	OwnerPrincipal         string            `json:"-"` // server-derived only
+	Visibility             string            `json:"visibility,omitempty"`
+	SenderPrincipal        string            `json:"-"` // server-derived only
+	Origin                 string            `json:"-"` // server-derived only (default "native"; "import" on bundle import)
+	ExistingWorktreePath   string            `json:"-"` // server-derived only (pre-validated import worktree)
+	ExistingWorktreeBranch string            `json:"-"` // server-derived only (pre-validated import worktree branch)
 }
 
 type SessionMetaPatch struct {
@@ -1203,8 +1206,8 @@ func (m *Manager) CreateSession(req CreateSessionReq, fromAgentAPI bool) (store.
 	}
 	scfg.Normalize()
 
-	wtPath, wtBranch := "", ""
-	if req.Worktree && !isBot {
+	wtPath, wtBranch := strings.TrimSpace(req.ExistingWorktreePath), strings.TrimSpace(req.ExistingWorktreeBranch)
+	if wtPath == "" && req.Worktree && !isBot {
 		if p, br, werr := m.createGitWorktree(cwd, id); werr == nil {
 			wtPath = p
 			wtBranch = br
@@ -1239,6 +1242,10 @@ func (m *Manager) CreateSession(req CreateSessionReq, fromAgentAPI bool) (store.
 	}
 	visibility := authz.NormalizeVisibility(req.Visibility)
 
+	origin := strings.TrimSpace(req.Origin)
+	if origin == "" {
+		origin = "native"
+	}
 	meta, err := st.InitOrLoadMeta(store.SessionMeta{
 		ID:              id,
 		Title:           req.Title,
@@ -1250,7 +1257,7 @@ func (m *Manager) CreateSession(req CreateSessionReq, fromAgentAPI bool) (store.
 		WorktreeBranch:  wtBranch,
 		OwnerPrincipal:  ownerPrincipal,
 		Visibility:      visibility,
-		Origin:          "native",
+		Origin:          origin,
 		Pinned:          pinned,
 	}, scfg)
 	if err != nil {

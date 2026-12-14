@@ -2,6 +2,7 @@ package compact
 
 import (
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -71,14 +72,74 @@ func SelectTurnAlignedCut(msgs []store.Message, keepTurnGroups int) (toCompact [
 	return toCompact, toKeep
 }
 
+// resolveWorkspaceRelPath resolves rel strictly within cwd, refusing absolute paths,
+// ".." traversal, and symlinks resolving outside cwd.
+func resolveWorkspaceRelPath(cwd, rel string) (string, bool) {
+	cwd = strings.TrimSpace(cwd)
+	rel = strings.TrimSpace(rel)
+	if cwd == "" || rel == "" || strings.ContainsRune(rel, 0) || strings.ContainsRune(rel, '\\') {
+		return "", false
+	}
+	if filepath.IsAbs(rel) || strings.HasPrefix(rel, "/") {
+		return "", false
+	}
+	cleanRel := filepath.Clean(rel)
+	if cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(filepath.Separator)) || filepath.IsAbs(cleanRel) {
+		return "", false
+	}
+	absBase, err := filepath.Abs(cwd)
+	if err != nil {
+		return "", false
+	}
+	candidate := filepath.Join(absBase, cleanRel)
+	r, err := filepath.Rel(absBase, candidate)
+	if err != nil || r == "." || r == ".." || strings.HasPrefix(r, ".."+string(filepath.Separator)) || filepath.IsAbs(r) {
+		return "", false
+	}
+	realBase := absBase
+	if rb, rerr := filepath.EvalSymlinks(absBase); rerr == nil {
+		realBase = rb
+	}
+	if _, lerr := os.Lstat(candidate); lerr == nil {
+		resolved, rerr := filepath.EvalSymlinks(candidate)
+		if rerr != nil {
+			return "", false
+		}
+		rr, rerr := filepath.Rel(realBase, resolved)
+		if rerr != nil || rr == "." || rr == ".." || strings.HasPrefix(rr, ".."+string(filepath.Separator)) || filepath.IsAbs(rr) {
+			return "", false
+		}
+		return resolved, true
+	}
+	return candidate, true
+}
+
+func sanitizeMemoryFileDisplay(cwd, memoryFile string) string {
+	var safe []string
+	for _, raw := range strings.Split(memoryFile, ",") {
+		mf := strings.TrimSpace(raw)
+		if mf == "" {
+			continue
+		}
+		if _, ok := resolveWorkspaceRelPath(cwd, mf); ok {
+			safe = append(safe, filepath.ToSlash(filepath.Clean(mf)))
+		}
+	}
+	if len(safe) == 0 {
+		return "MEMORY.md"
+	}
+	return strings.Join(safe, ", ")
+}
+
 func LoadCompactGuide(cwd string, customPath ...string) string {
 	rel := ".tawl/COMPACT.md"
 	if len(customPath) > 0 && strings.TrimSpace(customPath[0]) != "" {
 		rel = strings.TrimSpace(customPath[0])
 	}
-	p := rel
-	if !filepath.IsAbs(p) {
-		p = filepath.Join(cwd, p)
+	p, ok := resolveWorkspaceRelPath(cwd, rel)
+	if !ok {
+		log.Printf("compact: ignoring compact_prompt_path %q outside workspace %q; falling back to default guide", rel, cwd)
+		return defaultCompactGuide
 	}
 	if b, err := os.ReadFile(p); err == nil && strings.TrimSpace(string(b)) != "" {
 		return strings.TrimSpace(string(b))
@@ -95,13 +156,14 @@ func BuildMemoryFlushPrompt(cwd, memoryFile string, customPath ...string) string
 // compacted so the isolated flush sub-agent can actually inspect and persist durable state.
 func BuildMemoryFlushPromptWithTurns(cwd, memoryFile string, toCompact []store.Message, customPath ...string) string {
 	guide := LoadCompactGuide(cwd, customPath...)
+	safeMem := sanitizeMemoryFileDisplay(cwd, memoryFile)
 	todayLog := filepath.Join("memory", time.Now().Format("2006-01-02")+".md")
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf(`[PRE-COMPACTION MEMORY FLUSH]
 Context compaction is starting. Before older turns are summarized, persist any durable state, active workers, lessons learned, or open tasks using write/edit to %q (and append daily notes to %q if appropriate).
 Guidance:
 %s
-When finished updating memory files (or if no file edits are needed), reply briefly confirming flush completion.`, memoryFile, todayLog, guide))
+When finished updating memory files (or if no file edits are needed), reply briefly confirming flush completion.`, safeMem, todayLog, guide))
 	if len(toCompact) > 0 {
 		sb.WriteString("\n\n--- CONVERSATION SEGMENT ABOUT TO BE COMPACTED ---\n")
 		sb.WriteString(RenderTranscript(toCompact))

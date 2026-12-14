@@ -470,6 +470,26 @@ func (r *IngestTokenRegistry) ActiveCount() int {
 	return len(r.entries)
 }
 
+// ActiveTokens returns a copy of all currently active raw C9 ingest token values
+// for in-process secret scrubbing (never logged or persisted).
+func (r *IngestTokenRegistry) ActiveTokens() []string {
+	if r == nil {
+		return nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if len(r.entries) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(r.entries))
+	for _, e := range r.entries {
+		if e != nil && !e.revoked.Load() && e.token != "" {
+			out = append(out, e.token)
+		}
+	}
+	return out
+}
+
 // IsKnownToken reports whether rawToken is a Zone 3 C9 ingest token (active,
 // recently revoked, or carrying the reserved TokenPrefix). Control-plane servers
 // use this to reject any C9 token with 403 Forbidden on every control-plane route.

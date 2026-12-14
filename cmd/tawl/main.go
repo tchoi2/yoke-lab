@@ -1086,6 +1086,13 @@ func cmdServe(args []string) error {
 	apiSrv.SetOrchestrator(orch)
 	apiSrv.SetAuthToken(cfg.AuthToken)
 	apiSrv.SetIngestTokenChecker(ingestTokens.IsKnownToken)
+	apiSrv.SetIngestTokenLister(ingestTokens.ActiveTokens)
+	apiSrv.SetTawlVersion(version)
+	cfgEnvPath := config.DefaultEnvPath()
+	if strings.TrimSpace(*cfgPath) != "" {
+		cfgEnvPath = filepath.Join(filepath.Dir(strings.TrimSpace(*cfgPath)), "env")
+	}
+	apiSrv.SetExportEnvFilePath(cfgEnvPath)
 	if err := apiSrv.StartUnixSocket(); err != nil {
 		return err
 	}
@@ -1520,6 +1527,12 @@ func cmdSessions(args []string) error {
 			return errors.New("usage: tawl sessions archive <id>")
 		}
 		return cli.Archive(ctx, args[1])
+
+	case "export":
+		return cmdSessionsExport(ctx, cli, args[1:])
+
+	case "import":
+		return cmdSessionsImport(ctx, cli, args[1:])
 
 	case "schedule":
 		return cmdSchedule(ctx, cli, args[1:])

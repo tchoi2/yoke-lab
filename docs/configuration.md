@@ -85,7 +85,7 @@ Then export `GEMINI_API_KEY` with the gateway's key. For the dev server, set `TA
 | Config key | Flag | Default | Meaning |
 |---|---|---|---|
 | `reload_prompt` | `--reload-prompt` | `true` | Re-read the memory file before each run |
-| `memory_file` | `--memory-file` | `MEMORY.md` | External memory file |
+| `memory_file` | `--memory-file` | `MEMORY.md` | Workspace-relative memory file(s), comma-separated (absolute paths, `..`, and escaping symlinks are ignored with a warning) |
 | `compact_mode` | — | `harness` | `harness` or `native` |
 | `compact_percent` | `--compact-percent` | `90` | Auto-compact at this % of the context window |
 | `compact_tokens` | `--compact-tokens` | `900000` | Token ceiling for auto-compaction (the Chief of Staff bot uses 500k) |

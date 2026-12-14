@@ -143,6 +143,10 @@ func OpenDaemonStore(dbPath string) (*DaemonStore, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate ownership schema: %w", err)
 	}
+	if err := migrateSessionImportsSchema(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate session_imports schema: %w", err)
+	}
 	if err := tightenSQLiteFiles(dbPath); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("tighten daemon db perms: %w", err)

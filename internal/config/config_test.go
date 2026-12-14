@@ -694,3 +694,32 @@ func TestReadAuthTokenFileAndLoadFromEnv(t *testing.T) {
 		t.Fatal("expected missing path to fail closed")
 	}
 }
+
+func TestDefaultSocketPathIsolatedPerDataDir(t *testing.T) {
+	xdgRun := t.TempDir()
+	t.Setenv("TAWL_SOCKET", "")
+	t.Setenv("XDG_RUNTIME_DIR", xdgRun)
+
+	homeA := t.TempDir()
+	homeB := t.TempDir()
+
+	t.Setenv("HOME", homeA)
+	t.Setenv("XDG_DATA_HOME", filepath.Join(homeA, ".local", "share"))
+	t.Setenv("TAWL_HOME", "")
+	cfgA := Default()
+
+	t.Setenv("HOME", homeB)
+	t.Setenv("XDG_DATA_HOME", filepath.Join(homeB, ".local", "share"))
+	cfgB := Default()
+
+	if cfgA.SocketPath == cfgB.SocketPath {
+		t.Fatalf("isolated HOME daemons collided on same SocketPath %q", cfgA.SocketPath)
+	}
+	defaultShared := filepath.Join(xdgRun, "tawl", "api.sock")
+	if cfgA.SocketPath == defaultShared || cfgB.SocketPath == defaultShared {
+		t.Fatalf("isolated HOME daemon used shared primary socket %q (A=%q B=%q)", defaultShared, cfgA.SocketPath, cfgB.SocketPath)
+	}
+	if len(cfgA.SocketPath) >= 100 || len(cfgB.SocketPath) >= 100 {
+		t.Fatalf("isolated SocketPath too long for Unix sun_path: A=%d B=%d", len(cfgA.SocketPath), len(cfgB.SocketPath))
+	}
+}

@@ -30,6 +30,7 @@ import (
 	"github.com/tchoi2/tawl/internal/orchestrator"
 	"github.com/tchoi2/tawl/internal/provider"
 	"github.com/tchoi2/tawl/internal/redact"
+	"github.com/tchoi2/tawl/internal/sessionbundle"
 	"github.com/tchoi2/tawl/internal/sessionmanager"
 	"github.com/tchoi2/tawl/internal/spec"
 	"github.com/tchoi2/tawl/internal/store"
@@ -61,6 +62,13 @@ type Server struct {
 	shellBackpressureWait time.Duration
 	shellOutQueueCap      int
 	webLoginMinter        WebLoginNonceMinter
+
+	exportMu          sync.RWMutex
+	exportStaging     *sessionbundle.StagingStore
+	exportEnvFilePath string
+	exportVersion     string
+	exportCaps        sessionbundle.BundleCaps
+	ingestTokenLister func() []string
 }
 
 // WebLoginNonce is a single-use, short-lived (60s) login nonce minted over an authenticated
@@ -86,6 +94,7 @@ func (s *Server) SetWebLoginNonceMinter(fn WebLoginNonceMinter) {
 func NewServer(mgr *sessionmanager.Manager, sockPath string) *Server {
 	s := &Server{mgr: mgr, sockPath: sockPath}
 	s.httpSrv = &http.Server{Handler: s.Handler()}
+	s.initExportImportLifecycle()
 	return s
 }
 
@@ -180,7 +189,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/external-agents", s.handleListExternalAgents)
 	mux.HandleFunc("GET /v1/topology", s.handleGetTopology)
 	mux.HandleFunc("POST /v1/sessions", s.handleCreateSession)
+	mux.HandleFunc("POST /v1/sessions/import", s.handleImportSession)
+	mux.HandleFunc("POST /v1/sessions/exports/{staging_id}/confirm", s.handleConfirmExportSession)
 	mux.HandleFunc("GET /v1/sessions/{id}", s.handleInspectSession)
+	mux.HandleFunc("POST /v1/sessions/{id}/export", s.handleExportSession)
 	mux.HandleFunc("PATCH /v1/sessions/{id}", s.handlePatchSessionMeta)
 	mux.HandleFunc("PATCH /v1/sessions/{id}/config", s.handlePatchSessionConfig)
 	mux.HandleFunc("POST /v1/sessions/{id}/submissions", s.handleSubmit)
@@ -276,6 +288,12 @@ func (s *Server) StartUnixSocket() error {
 }
 
 func (s *Server) Close() error {
+	s.exportMu.Lock()
+	staging := s.exportStaging
+	s.exportMu.Unlock()
+	if staging != nil {
+		staging.Stop()
+	}
 	if s.httpSrv != nil {
 		_ = s.httpSrv.Close()
 	}

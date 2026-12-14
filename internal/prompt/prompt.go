@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -151,21 +152,68 @@ func AssembleWithOptions(ctx context.Context, opts AssembleOptions) Assembled {
 	return out
 }
 
-// resolveHostMemoryPath resolves a configured memory file path strictly against host
-// Zone 1 memoryDir, preventing relative ".." traversal out of memoryDir.
-func resolveHostMemoryPath(memoryDir, mf string) (string, bool) {
+// resolveHostMemoryPath resolves a configured memory file path strictly within
+// baseDir, refusing absolute paths, relative ".." traversal, and symlinks that escape baseDir.
+func resolveHostMemoryPath(baseDir, mf string) (string, bool) {
+	baseDir = strings.TrimSpace(baseDir)
 	mf = strings.TrimSpace(mf)
-	if mf == "" || strings.ContainsRune(mf, 0) {
+	if baseDir == "" || mf == "" || strings.ContainsRune(mf, 0) || strings.ContainsRune(mf, '\\') {
 		return "", false
 	}
-	if filepath.IsAbs(mf) {
-		return filepath.Clean(mf), true
-	}
-	base := filepath.Clean(memoryDir)
-	candidate := filepath.Clean(filepath.Join(base, mf))
-	rel, err := filepath.Rel(base, candidate)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+	if filepath.IsAbs(mf) || strings.HasPrefix(mf, "/") {
 		return "", false
+	}
+	cleanRel := filepath.Clean(mf)
+	if cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(filepath.Separator)) || filepath.IsAbs(cleanRel) {
+		return "", false
+	}
+	absBase, err := filepath.Abs(baseDir)
+	if err != nil {
+		return "", false
+	}
+	candidate := filepath.Join(absBase, cleanRel)
+	rel, err := filepath.Rel(absBase, candidate)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", false
+	}
+	realBase := absBase
+	if rb, rerr := filepath.EvalSymlinks(absBase); rerr == nil {
+		realBase = rb
+	}
+	if linfo, lerr := os.Lstat(candidate); lerr == nil {
+		resolved, rerr := filepath.EvalSymlinks(candidate)
+		if rerr != nil {
+			// Refuse dangling or unreadable symlinks.
+			if linfo.Mode()&os.ModeSymlink != 0 {
+				return "", false
+			}
+			return "", false
+		}
+		realRel, rerr := filepath.Rel(realBase, resolved)
+		if rerr != nil || realRel == "." || realRel == ".." || strings.HasPrefix(realRel, ".."+string(filepath.Separator)) || filepath.IsAbs(realRel) {
+			return "", false
+		}
+		return resolved, true
+	}
+	// Candidate does not exist yet: verify its deepest existing ancestor stays within realBase.
+	cur := filepath.Dir(candidate)
+	for {
+		if _, serr := os.Lstat(cur); serr == nil {
+			resolvedDir, rerr := filepath.EvalSymlinks(cur)
+			if rerr != nil {
+				return "", false
+			}
+			dirRel, rerr := filepath.Rel(realBase, resolvedDir)
+			if rerr != nil || dirRel == ".." || strings.HasPrefix(dirRel, ".."+string(filepath.Separator)) || filepath.IsAbs(dirRel) {
+				return "", false
+			}
+			break
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
 	}
 	return candidate, true
 }
@@ -182,6 +230,7 @@ func loadHostMemory(memoryDir, memoryFile string) (sections []string, content, s
 		}
 		memPath, ok := resolveHostMemoryPath(memoryDir, mf)
 		if !ok {
+			log.Printf("prompt: ignoring memory_file %q outside %q (must be a workspace-relative path without '..' or escaping symlinks)", mf, memoryDir)
 			continue
 		}
 		if firstPath == "" {
@@ -271,10 +320,13 @@ func AssembleTrimmed(cwd string, kind store.SessionKind, memoryFile string) Asse
 	}
 	sections = append(sections, base)
 
-	// Read workspace-local AGENTS.md / CLAUDE.md only (no upward traversal outside cwd).
+	// Read workspace-local AGENTS.md / CLAUDE.md only (no upward traversal or escaping symlinks).
 	if abs, err := filepath.Abs(cwd); err == nil {
 		for _, name := range []string{"AGENTS.md", "CLAUDE.md"} {
-			p := filepath.Join(abs, name)
+			p, ok := resolveHostMemoryPath(abs, name)
+			if !ok {
+				continue
+			}
 			if b, rerr := os.ReadFile(p); rerr == nil && strings.TrimSpace(string(b)) != "" {
 				sections = append(sections, fmt.Sprintf("<context_rules path=%q>\n%s\n</context_rules>", p, strings.TrimSpace(string(b))))
 			}
@@ -294,14 +346,20 @@ func AssembleTrimmed(cwd string, kind store.SessionKind, memoryFile string) Asse
 func Assemble(cwd string, kind store.SessionKind, memoryFile string) Assembled {
 	var sections []string
 
-	sysOverride := filepath.Join(cwd, ".tawl", "SYSTEM.md")
 	_, isBotDirErr := os.Stat(filepath.Join(cwd, ".tawl", "session.json"))
 	skipBotPersona := (kind == store.KindWorker && isBotDirErr == nil)
 	if !skipBotPersona {
-		if b, err := os.ReadFile(sysOverride); err == nil && strings.TrimSpace(string(b)) != "" {
-			sections = append(sections, strings.TrimSpace(string(b)))
-		} else if b2, err2 := os.ReadFile(filepath.Join(cwd, ".awl", "SYSTEM.md")); err2 == nil && strings.TrimSpace(string(b2)) != "" {
-			sections = append(sections, strings.TrimSpace(string(b2)))
+		if sysOverride, ok := resolveHostMemoryPath(cwd, filepath.Join(".tawl", "SYSTEM.md")); ok {
+			if b, err := os.ReadFile(sysOverride); err == nil && strings.TrimSpace(string(b)) != "" {
+				sections = append(sections, strings.TrimSpace(string(b)))
+			}
+		}
+		if len(sections) == 0 {
+			if awlOverride, ok := resolveHostMemoryPath(cwd, filepath.Join(".awl", "SYSTEM.md")); ok {
+				if b2, err2 := os.ReadFile(awlOverride); err2 == nil && strings.TrimSpace(string(b2)) != "" {
+					sections = append(sections, strings.TrimSpace(string(b2)))
+				}
+			}
 		}
 	}
 	if len(sections) == 0 {
@@ -338,9 +396,10 @@ func Assemble(cwd string, kind store.SessionKind, memoryFile string) Assembled {
 			if mf == "" {
 				continue
 			}
-			memPath := mf
-			if !filepath.IsAbs(memPath) {
-				memPath = filepath.Join(cwd, memPath)
+			memPath, ok := resolveHostMemoryPath(cwd, mf)
+			if !ok {
+				log.Printf("prompt: ignoring memory_file %q outside workspace %q (must be a workspace-relative path without '..' or escaping symlinks)", mf, cwd)
+				continue
 			}
 			if out.MemoryFilePath == "" {
 				out.MemoryFilePath = memPath
@@ -400,9 +459,10 @@ func MemoryTailDelta(cwd, memoryFile, lastSeenSHA256 string) (deltaBlock string,
 		if mf == "" {
 			continue
 		}
-		memPath := mf
-		if !filepath.IsAbs(memPath) {
-			memPath = filepath.Join(cwd, memPath)
+		memPath, ok := resolveHostMemoryPath(cwd, mf)
+		if !ok {
+			log.Printf("prompt: ignoring memory_file %q outside workspace %q (must be a workspace-relative path without '..' or escaping symlinks)", mf, cwd)
+			continue
 		}
 		mb, err := os.ReadFile(memPath)
 		if err != nil {
@@ -442,12 +502,16 @@ func collectUpwardDocs(cwd string) []pathDoc {
 		}
 		cur = parent
 	}
-	// Reverse to root-down so inner directories override outer directories naturally
+	// Reverse to root-down so inner directories override outer directories naturally.
+	// Enforce per-directory symlink containment so a symlinked AGENTS.md/CLAUDE.md cannot read arbitrary host files.
 	var docs []pathDoc
 	for i := len(dirs) - 1; i >= 0; i-- {
 		d := dirs[i]
 		for _, name := range []string{"AGENTS.md", "CLAUDE.md"} {
-			p := filepath.Join(d, name)
+			p, ok := resolveHostMemoryPath(d, name)
+			if !ok {
+				continue
+			}
 			if b, err := os.ReadFile(p); err == nil && strings.TrimSpace(string(b)) != "" {
 				docs = append(docs, pathDoc{path: p, body: strings.TrimSpace(string(b))})
 			}
@@ -503,7 +567,10 @@ func DiscoverSkills(cwd string) []SkillEntry {
 			if !ent.IsDir() {
 				continue
 			}
-			skFile := filepath.Join(r, ent.Name(), "SKILL.md")
+			skFile, ok := resolveHostMemoryPath(r, filepath.Join(ent.Name(), "SKILL.md"))
+			if !ok {
+				continue
+			}
 			name, desc, ok := parseSkillFrontmatter(skFile, ent.Name())
 			if ok {
 				if _, exists := seen[name]; !exists {

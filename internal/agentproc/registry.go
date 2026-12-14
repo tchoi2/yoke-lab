@@ -179,6 +179,23 @@ func LookupToken(tok string) (string, bool) {
 	return aid, ok
 }
 
+// SnapshotTokens returns a copy of all currently registered active agent token values
+// for in-process secret scrubbing (never logged or persisted).
+func SnapshotTokens() []string {
+	regMu.RLock()
+	defer regMu.RUnlock()
+	if len(tokens) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(tokens))
+	for tok := range tokens {
+		if tok != "" {
+			out = append(out, tok)
+		}
+	}
+	return out
+}
+
 // SanitizeHarnessEnv constructs a clean subprocess environment that:
 //  1. Strips all BlockedHarnessEnvVars (TAWL_SOCKET, TAWL_TOKEN, TAWL_AUTH_TOKEN, TAWL_CONFIG,
 //     TAWL_HOME, TAWL_DATA_DIR, TAWL_SERVER, TMUX, TMUX_PANE, CLAUDECODE) and extraBlocked from

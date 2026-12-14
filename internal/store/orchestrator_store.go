@@ -553,6 +553,16 @@ func (d *DaemonStore) PutSpecBlob(blob SpecBlob, now time.Time) error {
 	return err
 }
 
+// DeleteSpecBlob deletes a content-addressed spec blob by exact 64-hex hash (used for import rollback).
+func (d *DaemonStore) DeleteSpecBlob(hash string) error {
+	h := strings.ToLower(strings.TrimSpace(hash))
+	if len(h) != 64 || !isLowerHex(h) {
+		return nil
+	}
+	_, err := d.db.Exec(`DELETE FROM spec_blobs WHERE hash = ?`, h)
+	return err
+}
+
 // GetSpecBlobByHash looks up a spec blob by full 64-hex hash or unambiguous >=12-hex prefix.
 // Returns ErrAmbiguousSpecHash if a prefix matches more than one blob, or ErrNotFound if absent.
 func (d *DaemonStore) GetSpecBlobByHash(hashOrPrefix string) (SpecBlob, error) {
