@@ -541,6 +541,84 @@ func TestW3FollowUp1_S3UntrackedReleasesLeaseWithReasonAndEvent(t *testing.T) {
 	}
 }
 
+// TestAsyncSnapshotSuccessReleasesLeaseAndClearsPendingBeforeWaitReturns pins the
+// success-path ordering invariant of runAsyncSnapshotWorker: when waitForSnapshotCoverage
+// returns nil, BOTH durable snapshot_pending=0 AND async-snapshot keep-awake lease release
+// MUST already be complete (never woken early before releaseAsyncLease finishes).
+func TestAsyncSnapshotSuccessReleasesLeaseAndClearsPendingBeforeWaitReturns(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	tmp := t.TempDir()
+	repo := initReviewGitRepo(t)
+	ds, err := store.OpenDaemonStore(filepath.Join(tmp, "daemon.db"))
+	if err != nil {
+		t.Fatalf("OpenDaemonStore: %v", err)
+	}
+	t.Cleanup(func() { _ = ds.Close() })
+
+	fdrv, err := fakedriver.New(fakedriver.DefaultConfig())
+	if err != nil {
+		t.Fatalf("fakedriver.New: %v", err)
+	}
+	conn := connectReviewProvider(t, fdrv)
+	t.Cleanup(func() {
+		_ = conn.prov.Close()
+		conn.closeTransportOnly()
+	})
+	orch, ocancel := newReviewOrchestrator(t, ds, tmp, filepath.Join(tmp, "shadows"), filepath.Join(tmp, "objects"), conn.prov, func(cfg *Config) {
+		cfg.DisableOrphanScan = true
+	})
+	t.Cleanup(func() {
+		ocancel()
+		orch.Stop()
+	})
+
+	sp, err := orch.SpawnManagedAgent(ctx, SpawnRequest{
+		Name:       "async-success-order",
+		SpecRef:    "worker",
+		Harness:    "tawl-native",
+		WorkDir:    repo,
+		Remote:     true,
+		DriverName: "fake-remote",
+	})
+	if err != nil {
+		t.Fatalf("SpawnManagedAgent: %v", err)
+	}
+	agID := sp.Detail.Agent.ID
+
+	if _, err := orch.ExecAgent(ctx, ExecAgentRequest{AgentID: agID, Command: "true"}); err != nil {
+		t.Fatalf("warmup ExecAgent: %v", err)
+	}
+	if err := orch.waitForSnapshotCoverage(ctx, agID, 0); err != nil {
+		t.Fatalf("warmup coverage: %v", err)
+	}
+	sbID := orch.LiveRemoteSandboxID(agID)
+
+	for i := 0; i < 15; i++ {
+		seq := orch.scheduleAsyncSnapshot(agID, sbID, sbID, "success ordering check")
+		if err := orch.waitForSnapshotCoverage(ctx, agID, seq); err != nil {
+			t.Fatalf("iter %d: waitForSnapshotCoverage: %v", i, err)
+		}
+		if st := orch.RemoteSnapshotState(agID); st.HasLease || st.InFlight {
+			t.Fatalf("iter %d: expected HasLease=false InFlight=false right after waitForSnapshotCoverage, got %+v", i, st)
+		}
+		if orch.HasActiveKeepAlive(agID, orch.now()) {
+			t.Fatalf("iter %d: active keep-awake lease still held right after waitForSnapshotCoverage returned", i)
+		}
+		if orch.HasPendingRemoteSnapshot(agID) {
+			t.Fatalf("iter %d: HasPendingRemoteSnapshot still true right after waitForSnapshotCoverage returned", i)
+		}
+		env, isRemote, eerr := orch.agentRemoteEnv(agID)
+		if eerr != nil || !isRemote {
+			t.Fatalf("iter %d: agentRemoteEnv: isRemote=%v err=%v", i, isRemote, eerr)
+		}
+		if env.SnapshotPending {
+			t.Fatalf("iter %d: durable snapshot_pending still 1 right after waitForSnapshotCoverage returned", i)
+		}
+	}
+}
+
 // TestW3FollowUp4_ParallelBoundedRetireCoordinatorDrain verifies that retiring a parent
 // with multiple child remote agents whose snapshot coordinators are concurrently in-flight
 // drains all coordinators in parallel (bounded by errgroup) rather than sequentially.

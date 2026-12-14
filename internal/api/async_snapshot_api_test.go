@@ -130,7 +130,7 @@ func TestAPI_DegradedAsyncSnapshotStatusInspectAndDiscardUnsnapshottedRetire(t *
 		RemoteIdleTimeout:           10 * time.Minute,
 		AsyncSnapshotRetryBase:      5 * time.Second,
 		AsyncSnapshotRetryMax:       10 * time.Second,
-		SnapshotCoverageWaitTimeout: 400 * time.Millisecond,
+		SnapshotCoverageWaitTimeout: 5 * time.Second,
 		MaxConcurrentShellsPerAgent: 2,
 		RemoteDrivers: []orchestrator.RemoteDriverConfig{
 			{

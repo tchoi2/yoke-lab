@@ -610,8 +610,11 @@ func (o *Orchestrator) ReconcileOnce(ctx context.Context) error {
 	}
 
 	// 1. Reconcile IdleWarm -> Sleeping first (frees FDs/RAM before new wakes).
+	// Do not pre-skip on unlocked o.isInFlight(id): executeTurn holds agentReconcileLock
+	// across CommitTurnOutcome + clearInFlight, so checking o.isInFlight inside
+	// sleepIdleAgent under agentReconcileLock serializes cleanly with a finishing turn.
 	for id := range sleepSet {
-		if wakeSet[id] || o.isInFlight(id) || o.isHeld(id) {
+		if wakeSet[id] || o.isHeld(id) || o.isCreatingRemote(id) {
 			continue
 		}
 		if err := o.sleepIdleAgent(ctx, fence, id, now); o.checkLeaseLost(err) {
@@ -712,7 +715,7 @@ func (o *Orchestrator) sleepIdleAgent(ctx context.Context, fence store.LeaderFen
 	agentMu.Lock()
 	defer agentMu.Unlock()
 
-	if o.isHeld(agentID) || o.isRewinding(agentID) {
+	if o.isInFlight(agentID) || o.isHeld(agentID) || o.isRewinding(agentID) {
 		return nil
 	}
 	agt, err := o.cfg.Store.GetAgent(agentID)
@@ -761,11 +764,19 @@ func (o *Orchestrator) notifySessionEnded(sessionID string) {
 }
 
 func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.Agent) {
-	defer func() {
+	turnSlotReleased := false
+	releaseTurnSlot := func() {
+		if turnSlotReleased {
+			return
+		}
+		turnSlotReleased = true
 		o.cancelAutoRetrySchedule(agent.ID)
 		o.clearInFlight(agent.ID)
-		o.kickQueuedAsyncSnapshotIfAny(agent.ID)
 		o.wakeQueue.Release(agent.Kind)
+	}
+	defer func() {
+		releaseTurnSlot()
+		o.kickQueuedAsyncSnapshotIfAny(agent.ID)
 		o.Notify()
 	}()
 
@@ -829,14 +840,15 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 	}
 
 	var (
-		remoteEnv     store.Environment
-		isRemote      bool
-		liveRemote    *liveRemoteSandbox
-		liveSbID      string
-		liveRef       string
-		wakeExec      executor.WorkspaceExecutor
-		wakeTransport adapter.HarnessTransport
-		wakeMemDir    string
+		remoteEnv             store.Environment
+		isRemote              bool
+		liveRemote            *liveRemoteSandbox
+		liveSbID              string
+		liveRef               string
+		wakeExec              executor.WorkspaceExecutor
+		wakeTransport         adapter.HarnessTransport
+		wakeMemDir            string
+		cleanupSandboxMarkers = func() {}
 	)
 	if env, rem, eerr := o.agentRemoteEnv(agent.ID); eerr != nil {
 		if ctx.Err() == nil {
@@ -880,15 +892,18 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 			}
 			wakeTransport = tr
 		}
-		defer func(sbID string) {
-			if sbID == "" {
+		sandboxMarkersCleaned := false
+		cleanupSandboxMarkers = func() {
+			if sandboxMarkersCleaned || liveSbID == "" {
 				return
 			}
+			sandboxMarkersCleaned = true
 			o.mu.Lock()
-			delete(o.deliberateReap, sbID)
-			delete(o.lostSandboxes, sbID)
+			delete(o.deliberateReap, liveSbID)
+			delete(o.lostSandboxes, liveSbID)
 			o.mu.Unlock()
-		}(liveSbID)
+		}
+		defer cleanupSandboxMarkers()
 		wakeMemDir = o.remoteMemoryDir(agent.ID)
 		if merr := os.MkdirAll(wakeMemDir, 0o700); merr != nil {
 			if ctx.Err() == nil {
@@ -914,10 +929,19 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 		_ = o.cfg.Store.UpdateSessionNativeRef(curFence(), sessionID, wakeResp.NativeSessionID, o.now())
 	}
 
+	releaseTurnLease := func() {}
 	if wakeResp.LeaseToken == 0 {
 		lk, lh := "turn:"+agent.ID, o.leader.HolderID()+":"+uuid.NewString()
 		if tl, lerr := o.cfg.Store.AcquireSessionLeaseWithRole(lk, lh, "headless", agent.Kind, o.cfg.LeaseTTL, o.now()); lerr == nil {
-			defer func() { _ = o.cfg.Store.ReleaseSessionLease(lk, lh, tl.FenceToken) }()
+			released := false
+			releaseTurnLease = func() {
+				if released {
+					return
+				}
+				released = true
+				_ = o.cfg.Store.ReleaseSessionLease(lk, lh, tl.FenceToken)
+			}
+			defer releaseTurnLease()
 		}
 	}
 
@@ -970,7 +994,12 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 		return
 	}
 	if len(items) == 0 {
+		releaseTurnLease()
+		cleanupSandboxMarkers()
+		agentMu.Lock()
 		_ = o.cfg.Store.TransitionAgentState(curFence(), agent.ID, store.AgentStateIdleWarm, now.Add(o.idleGraceFor(agent.Kind)).Format(tsLayout), nil, now)
+		releaseTurnSlot()
+		agentMu.Unlock()
 		return
 	}
 	// R2 + R3 (after empty-inbox no-op return): persist durable snapshot_pending=1 BEFORE
@@ -1029,7 +1058,15 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 		}
 	}
 	o.beginAwakeTurn(agent.ID, taskID)
-	defer o.setAwakeMeta(agent.ID, "", true, 0)
+	awakeMetaCleared := false
+	clearAwakeMeta := func() {
+		if awakeMetaCleared {
+			return
+		}
+		awakeMetaCleared = true
+		o.setAwakeMeta(agent.ID, "", true, 0)
+	}
+	defer clearAwakeMeta()
 	o.consumeInterrupted(agent.ID)
 
 	turnCtx, turnCancel := context.WithCancel(ctx)
@@ -1263,8 +1300,15 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 		}
 	}
 	o.preserveOpenBlocked(&commitReq, agent.ID, finishNow)
+	// Release turn session lease and clear per-sandbox markers before committing idle_warm
+	// and releasing the inFlight slot under agentMu so neither sleepIdleAgent nor a subsequent
+	// turn can observe a stale inFlight flag or have its state clobbered by deferred cleanup.
+	releaseTurnLease()
+	cleanupSandboxMarkers()
+	agentMu.Lock()
 	err = o.cfg.Store.CommitTurnOutcome(curFence(), commitReq, finishNow)
 	if o.checkLeaseLost(err) || err != nil {
+		agentMu.Unlock()
 		return
 	}
 	_, _ = o.cfg.Store.RecordTurnCheckpoint(curFence(), store.TurnCheckpoint{
@@ -1276,6 +1320,9 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 		SnapshotID:      turnSnapID,
 		WorkspaceID:     turnWorkspaceID,
 	}, finishNow)
+	clearAwakeMeta()
+	releaseTurnSlot()
+	agentMu.Unlock()
 	postSnapID := ""
 	postEnvState := ""
 	if isRemote {
@@ -1572,6 +1619,12 @@ func (o *Orchestrator) isInFlight(id string) bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	_, ok := o.inFlight[id]
+	return ok
+}
+func (o *Orchestrator) isCreatingRemote(id string) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	_, ok := o.creatingRemote[id]
 	return ok
 }
 func (o *Orchestrator) clearInFlight(id string) { o.mu.Lock(); delete(o.inFlight, id); o.mu.Unlock() }

@@ -516,10 +516,27 @@ func TestRedteam_FakedriverFSEditHangsOnFIFO(t *testing.T) {
 // must hold firm across GitBundleStore, Zone 1 Layer 4 diff-gate, restore hardening,
 // fencing, and concurrent export safety.
 func TestRedteam_GitBundleStoreDefeatedVectors(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
+	// Each vector / subtest gets its own bounded context (up to 3m, capped by any
+	// outer test deadline) so heavy parallel -race runs never exhaust a single
+	// shared 60s budget across 45+ subtests while still failing cleanly on hangs.
+	vectorCtx := func(t *testing.T) context.Context {
+		t.Helper()
+		timeout := 3 * time.Minute
+		if dl, ok := t.Deadline(); ok {
+			rem := time.Until(dl) - 5*time.Second
+			if rem <= 0 {
+				rem = time.Until(dl)
+			}
+			if rem > 0 && rem < timeout {
+				timeout = rem
+			}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		t.Cleanup(cancel)
+		return ctx
+	}
 
-	setup := func(t *testing.T, pol workspace.PathPolicy) (
+	setup := func(t *testing.T, ctx context.Context, pol workspace.PathPolicy) (
 		localRepo string,
 		ex *executor.RemoteExecutor,
 		bStore *workspace.GitBundleStore,
@@ -629,7 +646,8 @@ func TestRedteam_GitBundleStoreDefeatedVectors(t *testing.T) {
 	for _, tc := range remoteAttackCases {
 		tc := tc
 		t.Run("remote_attack_"+tc.name, func(t *testing.T) {
-			localRepo, ex, bStore, mh, fence, _, sink := setup(t, basePol)
+			ctx := vectorCtx(t)
+			localRepo, ex, bStore, mh, fence, _, sink := setup(t, ctx, basePol)
 			mustExecRemote(t, ctx, ex, tc.cmd)
 
 			expRes, expErr := bStore.ExportGit(ctx, workspace.ExportGitReq{
@@ -651,7 +669,8 @@ func TestRedteam_GitBundleStoreDefeatedVectors(t *testing.T) {
 
 	// 2. Weird filenames (newlines, tabs, quotes) in protected paths.
 	t.Run("weird_filenames_newline_tab_quote", func(t *testing.T) {
-		_, ex, bStore, mh, fence, _, _ := setup(t, basePol)
+		ctx := vectorCtx(t)
+		_, ex, bStore, mh, fence, _, _ := setup(t, ctx, basePol)
 		mustExecRemote(t, ctx, ex, `python3 -c 'open("docs/evil\n100644 deadbeef\tok.go", "w").write("x"); open("docs/\"quoted\".txt", "w").write("y")'`)
 		rep, err := bStore.Diff(ctx, workspace.DiffReq{WorkspaceID: mh.WorkspaceID, Fence: fence})
 		if err == nil && !rep.Blocked {
@@ -683,6 +702,7 @@ func TestRedteam_GitBundleStoreDefeatedVectors(t *testing.T) {
 		for _, tc := range maliciousEntries {
 			tc := tc
 			t.Run(tc.name, func(t *testing.T) {
+				ctx := vectorCtx(t)
 				drv, err := fakedriver.New(fakedriver.DefaultConfig())
 				if err != nil {
 					t.Fatal(err)
@@ -733,7 +753,8 @@ func TestRedteam_GitBundleStoreDefeatedVectors(t *testing.T) {
 
 	// 4. Item 1 fail-closed defaults on GitBundleStore + concurrent bundle export safety.
 	t.Run("item1_fail_closed_defaults_and_concurrent_bundles", func(t *testing.T) {
-		localRepo, ex, bStore, mh, fence, ds, _ := setup(t, basePol)
+		ctx := vectorCtx(t)
+		localRepo, ex, bStore, mh, fence, ds, _ := setup(t, ctx, basePol)
 
 		// 4a. Nil FenceValidator store rejects Snapshot, live Diff, ExportGit.
 		// Use a fresh remote sandbox so M-5 clean-dir hydration applies cleanly.
@@ -863,6 +884,7 @@ func TestRedteam_GitBundleStoreDefeatedVectors(t *testing.T) {
 
 	// 5. Zone 1 Materialize restore hardening against malicious source repo.
 	t.Run("zone1_materialize_blocks_source_repo_smudge_rce_and_escaping_symlink", func(t *testing.T) {
+		ctx := vectorCtx(t)
 		drv, err := fakedriver.New(fakedriver.DefaultConfig())
 		if err != nil {
 			t.Fatal(err)

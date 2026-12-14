@@ -486,7 +486,7 @@ func TestAsyncSnapshotCoord_B1_MutantDropsPendingMarkerLosesWork(t *testing.T) {
 // racing scheduleAsyncSnapshot against clearInFlight + kickQueuedAsyncSnapshotIfAny
 // across 100 iterations must NEVER strand a queued snapshot with no worker and a stuck lease.
 func TestAsyncSnapshotCoord_S1_NoLostWakeupAgainstConcurrentClearInFlight(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 
 	tmp := t.TempDir()

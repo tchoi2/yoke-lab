@@ -1046,7 +1046,7 @@ func TestRemoteFix4c_EnsureSandboxRequeriesStatusAndPreservesDegraded(t *testing
 	}
 	waitForCondition(t, 15*time.Second, "turn 1 degraded", func() bool {
 		det, derr := ds.GetAgentDetail(agentID)
-		return derr == nil && det.Environment != nil && det.Environment.State == "degraded"
+		return derr == nil && det.Agent.State == store.AgentStateIdleWarm && det.Environment != nil && det.Environment.State == "degraded"
 	})
 	sbID := orch.LiveRemoteSandboxID(agentID)
 
@@ -2149,6 +2149,163 @@ func TestRemoteFix9_SuspendResumeConcurrentRaceFree(t *testing.T) {
 
 	close(stopRead)
 	readWG.Wait()
+}
+
+type pauseAfterCommitStore struct {
+	store.Store
+	pause       time.Duration
+	onCommitted func()
+}
+
+func (s *pauseAfterCommitStore) CommitTurnOutcome(fence store.LeaderFence, req store.CommitTurnOutcomeReq, now time.Time) error {
+	err := s.Store.CommitTurnOutcome(fence, req, now)
+	if err == nil {
+		if s.onCommitted != nil {
+			s.onCommitted()
+		}
+		if s.pause > 0 {
+			time.Sleep(s.pause)
+		}
+	}
+	return err
+}
+
+// TestRemoteFix9_TurnCompletionSerializesInFlightClearWithIdleSleep pins the
+// turn-completion -> idle-sleep ordering invariant: as soon as CommitTurnOutcome
+// transitions an agent to AgentStateIdleWarm, an immediate ReconcileOnce after
+// idle expiry MUST serialize with executeTurn's inFlight cleanup and suspend the
+// sandbox rather than skipping idle sleep on a stale inFlight flag.
+func TestRemoteFix9_TurnCompletionSerializesInFlightClearWithIdleSleep(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	driverBin := buildFakeDriverBin(t)
+	tmp := t.TempDir()
+	rawDS, err := store.OpenDaemonStore(filepath.Join(tmp, "daemon.db"))
+	if err != nil {
+		t.Fatalf("OpenDaemonStore: %v", err)
+	}
+	t.Cleanup(func() { _ = rawDS.Close() })
+
+	committedCh := make(chan struct{}, 16)
+	ds := &pauseAfterCommitStore{
+		Store: rawDS,
+		pause: 25 * time.Millisecond,
+		onCommitted: func() {
+			select {
+			case committedCh <- struct{}{}:
+			default:
+			}
+		},
+	}
+
+	prov, err := remote.NewProvider(remote.Config{
+		Name:             "cloud-suspend-order",
+		DriverBin:        driverBin,
+		DriverArgs:       []string{"--isolation", "I3"},
+		MinIsolation:     "I3",
+		DisableKeepalive: true,
+	})
+	if err != nil {
+		t.Fatalf("remote.NewProvider: %v", err)
+	}
+	t.Cleanup(func() { _ = prov.Close() })
+
+	var clockMu sync.Mutex
+	curTime := time.Now().UTC()
+	nowFn := func() time.Time { clockMu.Lock(); defer clockMu.Unlock(); return curTime }
+	advance := func(d time.Duration) { clockMu.Lock(); curTime = curTime.Add(d); clockMu.Unlock() }
+
+	baseCfg := config.Default()
+	baseCfg.DataDir = filepath.Join(tmp, "data")
+	baseCfg.Model = "test-model"
+	natAdp, err := native.New(native.Config{
+		Store: ds,
+		Provider: &scriptedLLMProvider{fn: func(_ context.Context, _ int, _ provider.GenerateRequest) (provider.GenerateResult, error) {
+			return provider.GenerateResult{Parts: []store.MessagePart{{Text: "ok"}}}, nil
+		}},
+		BaseConfig:  baseCfg,
+		SessionsDir: filepath.Join(tmp, "sessions"),
+		Now:         nowFn,
+	})
+	if err != nil {
+		t.Fatalf("native.New: %v", err)
+	}
+	t.Cleanup(func() { _ = natAdp.Close() })
+
+	bs := workspace.NewGitBundleStore(workspace.GitBundleStoreConfig{
+		ShadowRootDir:   filepath.Join(tmp, "shadow"),
+		PrivateStoreDir: filepath.Join(tmp, "priv"),
+		FenceValidator:  &workspace.StoreFenceValidator{Store: ds, Now: nowFn},
+		Now:             nowFn,
+	})
+	t.Cleanup(func() { _ = bs.Close(context.Background()) })
+
+	specIdx := initCommittedSpecIndex(t, map[string]string{"remote-worker.toml": remoteWorkerSpecTOML}, nil)
+	drv := orchestrator.NewLocalPlacementDriver(ds, tmp, natAdp)
+	orch, err := orchestrator.New(orchestrator.Config{
+		Store:               ds,
+		Driver:              drv,
+		BundleStore:         bs,
+		SpecIndex:           specIdx,
+		DefaultRemoteDriver: "cloud-suspend-order",
+		RemoteIdleTimeout:   time.Minute,
+		MemoryRootDir:       filepath.Join(tmp, "mem"),
+		Leader:              orchestrator.LeaderConfig{LeaseTTL: time.Hour, Now: nowFn},
+		RemoteDrivers:       []orchestrator.RemoteDriverConfig{{Name: "cloud-suspend-order", Provider: prov, MinIsolation: "I3"}},
+		Now:                 nowFn,
+	})
+	if err != nil {
+		t.Fatalf("orchestrator.New: %v", err)
+	}
+	t.Cleanup(func() { orch.Stop() })
+
+	if ok, err := orch.Leader().TryAcquire(nowFn()); err != nil || !ok {
+		t.Fatalf("TryAcquire: ok=%v err=%v", ok, err)
+	}
+
+	hostRepo := initTestGitRepo(t)
+	const agentID = "agt_fix9_order"
+	if _, err := orch.SpawnManagedAgent(ctx, orchestrator.SpawnRequest{
+		ID:      agentID,
+		SpecRef: "remote-worker",
+		WorkDir: hostRepo,
+		Prompt:  "Turn 0",
+	}); err != nil {
+		t.Fatalf("SpawnManagedAgent: %v", err)
+	}
+
+	var sbID string
+	for iter := 0; iter < 5; iter++ {
+		if iter > 0 {
+			if _, err := orch.Wake(ctx, orchestrator.WakeRequest{AgentID: agentID, Body: fmt.Sprintf("Turn %d", iter)}); err != nil {
+				t.Fatalf("iter %d: Wake: %v", iter, err)
+			}
+		}
+		if err := orch.ReconcileOnce(ctx); err != nil {
+			t.Fatalf("iter %d: ReconcileOnce(turn): %v", iter, err)
+		}
+		select {
+		case <-committedCh:
+		case <-time.After(15 * time.Second):
+			t.Fatalf("iter %d: timed out waiting for CommitTurnOutcome", iter)
+		}
+		agt, aerr := rawDS.GetAgent(agentID)
+		if aerr != nil || agt.State != store.AgentStateIdleWarm {
+			t.Fatalf("iter %d: expected AgentStateIdleWarm right after CommitTurnOutcome, got state=%q err=%v", iter, agt.State, aerr)
+		}
+		if sbID == "" {
+			sbID = orch.LiveRemoteSandboxID(agentID)
+		}
+
+		advance(2 * time.Minute)
+		if err := orch.ReconcileOnce(ctx); err != nil {
+			t.Fatalf("iter %d: ReconcileOnce(suspend): %v", iter, err)
+		}
+		if got := prov.SandboxState(sbID); got != sandboxdriver.StateSuspended {
+			t.Fatalf("iter %d: expected suspended sandbox %q immediately after IdleWarm + ReconcileOnce, got %q", iter, sbID, got)
+		}
+	}
 }
 
 // TestRemoteFix4a_LeaderAcquireReattachesAndSnapshotsDetachedDegradedSandbox pins Round 2 Partial #4a:

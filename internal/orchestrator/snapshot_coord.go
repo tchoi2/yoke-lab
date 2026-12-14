@@ -484,6 +484,19 @@ func (o *Orchestrator) runAsyncSnapshotWorker(c *remoteSnapshotCoord, sandboxID,
 			return
 		}
 		targetSeq := c.mutationSeq
+		if c.queued {
+			c.queued = false
+			c.queuedSeq = 0
+			if c.queuedDetail != "" {
+				curDetail = c.queuedDetail
+			}
+			if c.queuedSbID != "" {
+				curSbID = c.queuedSbID
+			}
+			if c.queuedRef != "" {
+				curRef = c.queuedRef
+			}
+		}
 		c.mu.Unlock()
 
 		// S3: Inspect live sandbox tracking explicitly. NEVER falsely mark work covered
@@ -496,23 +509,27 @@ func (o *Orchestrator) runAsyncSnapshotWorker(c *remoteSnapshotCoord, sandboxID,
 		if liveID == "" {
 			if c.isClosed() {
 				c.mu.Lock()
-				c.inFlight = false
-				c.queued = false
 				relID, relStop, relDone := c.takeAsyncLeaseForReleaseLocked()
-				c.broadcastLocked()
 				c.mu.Unlock()
 				o.releaseAsyncLease(c.agentID, relID, relStop, relDone)
+				c.mu.Lock()
+				c.inFlight = false
+				c.queued = false
+				c.broadcastLocked()
+				c.mu.Unlock()
 				return
 			}
 			env, isRemote, eerr := o.agentRemoteEnv(c.agentID)
 			if eerr == nil && (!isRemote || (env.State == "retired" && strings.TrimSpace(env.SandboxID) == "")) {
 				c.mu.Lock()
-				c.inFlight = false
-				c.queued = false
 				relID, relStop, relDone := c.takeAsyncLeaseForReleaseLocked()
-				c.broadcastLocked()
 				c.mu.Unlock()
 				o.releaseAsyncLease(c.agentID, relID, relStop, relDone)
+				c.mu.Lock()
+				c.inFlight = false
+				c.queued = false
+				c.broadcastLocked()
+				c.mu.Unlock()
 				return
 			}
 			// Sandbox is untracked (e.g. driver_lost / StateUnknown) while possibly still alive:
@@ -573,8 +590,9 @@ func (o *Orchestrator) runAsyncSnapshotWorker(c *remoteSnapshotCoord, sandboxID,
 
 			c.pendingDBMu.Lock()
 			c.mu.Lock()
-			if targetSeq > c.coveredSeq {
-				c.coveredSeq = targetSeq
+			effectiveCovered := c.coveredSeq
+			if targetSeq > effectiveCovered {
+				effectiveCovered = targetSeq
 			}
 			c.degradedSince = time.Time{}
 			c.lastErr = ""
@@ -585,6 +603,7 @@ func (o *Orchestrator) runAsyncSnapshotWorker(c *remoteSnapshotCoord, sandboxID,
 			// Amendment A5: if a synchronous turn-boundary snapshot is waiting, hand it the
 			// immediate next slot and let it supersede any queued async snapshot!
 			if c.turnPending {
+				c.coveredSeq = effectiveCovered
 				c.inFlight = false
 				c.queued = false
 				c.queuedSeq = 0
@@ -595,7 +614,8 @@ func (o *Orchestrator) runAsyncSnapshotWorker(c *remoteSnapshotCoord, sandboxID,
 			}
 			// Coalesced follow-up: if additional mutations arrived during this snapshot AND no
 			// turn is actively running to supersede them, loop once more (keeping snapshot_pending=1)!
-			if !c.closed && c.coveredSeq < c.mutationSeq {
+			if !c.closed && effectiveCovered < c.mutationSeq {
+				c.coveredSeq = effectiveCovered
 				if turnActiveNow {
 					// A turn started while we were snapshotting; defer to turn-boundary snapshot!
 					c.inFlight = false
@@ -630,15 +650,19 @@ func (o *Orchestrator) runAsyncSnapshotWorker(c *remoteSnapshotCoord, sandboxID,
 			// R1: ONLY clear durable snapshot_pending=0 when coveredSeq >= mutationSeq
 			// (regardless of c.closed!). If the coordinator was closed while a later seq
 			// remained uncovered, leave snapshot_pending=1 intact for shutdown/restart recovery!
-			allCovered := c.coveredSeq >= c.mutationSeq
+			allCovered := effectiveCovered >= c.mutationSeq
 			if o.testMutantDropR1ClosedGuard {
 				allCovered = true
 			}
-			c.inFlight = false
+			// Keep c.inFlight=true and defer exposing c.coveredSeq + c.broadcastLocked()
+			// until AFTER both persistSnapshotPending(false) and releaseAsyncLease complete,
+			// so waitForSnapshotCoverage never wakes while the keep-awake lease or pending=1
+			// is still live. Clear any queued flag already covered by this snapshot before
+			// unlocking so only a brand-new scheduleAsyncSnapshot (which acquires a fresh
+			// lease) can trigger a follow-up iteration.
 			c.queued = false
 			c.queuedSeq = 0
 			relID, relStop, relDone := c.takeAsyncLeaseForReleaseLocked()
-			c.broadcastLocked()
 			c.mu.Unlock()
 
 			if allCovered {
@@ -647,6 +671,56 @@ func (o *Orchestrator) runAsyncSnapshotWorker(c *remoteSnapshotCoord, sandboxID,
 			c.pendingDBMu.Unlock()
 
 			o.releaseAsyncLease(c.agentID, relID, relStop, relDone)
+
+			turnActiveAfter := o.isInFlight(c.agentID)
+			o.mu.Lock()
+			stoppingAfter := o.stopping || (o.ctx != nil && o.ctx.Err() != nil)
+			o.mu.Unlock()
+			c.mu.Lock()
+			if effectiveCovered > c.coveredSeq {
+				c.coveredSeq = effectiveCovered
+			}
+			if c.turnPending {
+				c.inFlight = false
+				c.queued = false
+				c.queuedSeq = 0
+				c.broadcastLocked()
+				c.mu.Unlock()
+				o.Notify()
+				return
+			}
+			if c.queued && c.coveredSeq < c.mutationSeq && !c.closed && !stoppingAfter {
+				if turnActiveAfter {
+					c.inFlight = false
+					c.queuedSeq = c.mutationSeq
+					c.broadcastLocked()
+					c.mu.Unlock()
+					if !o.isInFlight(c.agentID) {
+						o.kickQueuedAsyncSnapshotIfAny(c.agentID)
+					}
+					o.Notify()
+					return
+				}
+				c.queued = false
+				c.queuedSeq = 0
+				if c.queuedDetail != "" {
+					curDetail = c.queuedDetail
+				}
+				if c.queuedSbID != "" {
+					curSbID = c.queuedSbID
+				}
+				if c.queuedRef != "" {
+					curRef = c.queuedRef
+				}
+				c.broadcastLocked()
+				c.mu.Unlock()
+				continue
+			}
+			c.inFlight = false
+			c.queued = false
+			c.queuedSeq = 0
+			c.broadcastLocked()
+			c.mu.Unlock()
 			o.Notify()
 			return
 		}
@@ -692,6 +766,8 @@ func (o *Orchestrator) runAsyncSnapshotWorker(c *remoteSnapshotCoord, sandboxID,
 		} else if releaseLeaseReason != "" {
 			c.cancelRetryTimerLocked()
 			c.nextRetryAt = time.Time{}
+			c.queued = false
+			c.queuedSeq = 0
 			relID, relStop, relDone = c.takeAsyncLeaseForReleaseLocked()
 		}
 		releasing := relID != "" || relStop != nil || relDone != nil
@@ -705,8 +781,26 @@ func (o *Orchestrator) runAsyncSnapshotWorker(c *remoteSnapshotCoord, sandboxID,
 			o.releaseAsyncLease(c.agentID, relID, relStop, relDone)
 			o.recordSnapshotLeaseReleased(c.agentID, curSbID, curRef, releaseLeaseReason, snapErr.Error(), now)
 			turnActiveNow := o.isInFlight(c.agentID)
+			o.mu.Lock()
+			stoppingAfter := o.stopping || (o.ctx != nil && o.ctx.Err() != nil)
+			o.mu.Unlock()
 			c.mu.Lock()
-			if c.queued && !c.closed && !c.turnPending && !turnActiveNow {
+			if c.queued && c.coveredSeq < c.mutationSeq && !c.closed && !c.turnPending && !stoppingAfter {
+				if turnActiveNow {
+					// Intentionally leave c.queued=true after releasing the untracked/replaced
+					// lease while a turn is active: waitForSnapshotCoverage waits until coverage
+					// or its timeout rather than failing fast with ErrSnapshotDegraded, while the
+					// active turn's boundary snapshot (or post-turn kick) handles the newly queued
+					// mutation.
+					c.inFlight = false
+					c.queuedSeq = c.mutationSeq
+					c.broadcastLocked()
+					c.mu.Unlock()
+					if !o.isInFlight(c.agentID) {
+						o.kickQueuedAsyncSnapshotIfAny(c.agentID)
+					}
+					return
+				}
 				c.queued = false
 				c.queuedSeq = 0
 				if c.queuedDetail != "" {
@@ -949,8 +1043,9 @@ func (o *Orchestrator) snapshotRemoteTurnBoundarySynced(
 				}
 				c.pendingDBMu.Lock()
 				c.mu.Lock()
-				if targetSeq > c.coveredSeq {
-					c.coveredSeq = targetSeq
+				effectiveCovered := c.coveredSeq
+				if targetSeq > effectiveCovered {
+					effectiveCovered = targetSeq
 				}
 				c.degradedSince = time.Time{}
 				c.lastErr = ""
@@ -958,9 +1053,10 @@ func (o *Orchestrator) snapshotRemoteTurnBoundarySynced(
 				c.nextRetryAt = time.Time{}
 				c.cancelRetryTimerLocked()
 
-				if !c.closed && c.coveredSeq < c.mutationSeq {
+				if !c.closed && effectiveCovered < c.mutationSeq {
 					// Another exec completed while the turn-boundary snapshot was running:
 					// keep c.inFlight=true and snapshot_pending=1, and kick one coalesced async follow-up!
+					c.coveredSeq = effectiveCovered
 					c.queued = false
 					c.queuedSeq = 0
 					sbID := firstNonEmpty(c.queuedSbID, env.SandboxID)
@@ -983,14 +1079,15 @@ func (o *Orchestrator) snapshotRemoteTurnBoundarySynced(
 
 				// R1: ONLY clear durable snapshot_pending=0 when coveredSeq >= mutationSeq
 				// (never clear if closed with a newer uncovered mutation!).
-				allCovered := c.coveredSeq >= c.mutationSeq
+				allCovered := effectiveCovered >= c.mutationSeq
 				if o.testMutantDropR1ClosedGuard {
 					allCovered = true
 				}
-				c.inFlight = false
+				// Keep c.inFlight=true and defer exposing c.coveredSeq + c.broadcastLocked()
+				// until AFTER both persistSnapshotPending(false) and releaseAsyncLease finish.
 				c.queued = false
+				c.queuedSeq = 0
 				relID, relStop, relDone := c.takeAsyncLeaseForReleaseLocked()
-				c.broadcastLocked()
 				c.mu.Unlock()
 
 				if allCovered {
@@ -999,6 +1096,38 @@ func (o *Orchestrator) snapshotRemoteTurnBoundarySynced(
 				c.pendingDBMu.Unlock()
 
 				o.releaseAsyncLease(agentID, relID, relStop, relDone)
+
+				o.mu.Lock()
+				stoppingAfter := o.stopping || (o.ctx != nil && o.ctx.Err() != nil)
+				o.mu.Unlock()
+				c.mu.Lock()
+				if effectiveCovered > c.coveredSeq {
+					c.coveredSeq = effectiveCovered
+				}
+				if c.queued && c.coveredSeq < c.mutationSeq && !c.closed && !stoppingAfter {
+					c.queued = false
+					c.queuedSeq = 0
+					sbID := firstNonEmpty(c.queuedSbID, env.SandboxID)
+					ref := firstNonEmpty(c.queuedRef, env.RemoteRef)
+					det := firstNonEmpty(c.queuedDetail, "capturing post-turn exec snapshot")
+					c.broadcastLocked()
+					c.mu.Unlock()
+
+					if !o.spawnTracked(func() {
+						o.runAsyncSnapshotWorker(c, sbID, ref, det)
+					}) {
+						c.mu.Lock()
+						c.inFlight = false
+						c.broadcastLocked()
+						c.mu.Unlock()
+					}
+					return snap, nil
+				}
+				c.inFlight = false
+				c.queued = false
+				c.queuedSeq = 0
+				c.broadcastLocked()
+				c.mu.Unlock()
 				return snap, nil
 			}
 
