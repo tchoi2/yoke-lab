@@ -72,6 +72,26 @@ type SandboxListHandler interface {
 	ListSandboxes(ctx context.Context, req ListSandboxesReq) (ListSandboxesResp, error)
 }
 
+// ProcNotifier emits server-to-client JSON-RPC 2.0 notifications for proc.spawn
+// processes (proc.stdout, proc.stderr, proc.exit).
+type ProcNotifier interface {
+	NotifyProcStdout(ProcOutputNotif) error
+	NotifyProcStderr(ProcOutputNotif) error
+	NotifyProcExit(ProcExitNotif) error
+}
+
+// ProcSpawnHandler is an optional extension interface that a Handler may
+// implement to support the proc_spawn capability (proc.spawn, proc.write,
+// proc.close_stdin, proc.kill, proc.credit). Handlers that do not implement
+// ProcSpawnHandler automatically return ErrNotSupported (-32002).
+type ProcSpawnHandler interface {
+	ProcSpawn(ctx context.Context, req ProcSpawnReq, notify ProcNotifier) (ProcSpawnResp, error)
+	ProcWrite(ctx context.Context, req ProcWriteReq) (ProcWriteResp, error)
+	ProcCloseStdin(ctx context.Context, req ProcCloseStdinReq) (ProcCloseStdinResp, error)
+	ProcKill(ctx context.Context, req ProcKillReq) (ProcKillResp, error)
+	ProcCredit(ctx context.Context, req ProcCreditReq) (ProcCreditResp, error)
+}
+
 // ServerOption configures a Server instance.
 type ServerOption func(*Server)
 
@@ -154,6 +174,18 @@ func (n *wireNotifier) NotifySandboxState(p SandboxStateNotif) error {
 
 func (n *wireNotifier) NotifyKeepalive(p KeepaliveNotif) error {
 	return n.fw.WriteNotification(NotifyStreamKeepalive, p)
+}
+
+func (n *wireNotifier) NotifyProcStdout(p ProcOutputNotif) error {
+	return n.fw.WriteNotification(NotifyProcStdout, p)
+}
+
+func (n *wireNotifier) NotifyProcStderr(p ProcOutputNotif) error {
+	return n.fw.WriteNotification(NotifyProcStderr, p)
+}
+
+func (n *wireNotifier) NotifyProcExit(p ProcExitNotif) error {
+	return n.fw.WriteNotification(NotifyProcExit, p)
 }
 
 // Serve reads NDJSON JSON-RPC 2.0 requests from in and writes responses and
@@ -510,6 +542,92 @@ func (s *Server) dispatch(ctx context.Context, msg WireMessage, notify Notifier)
 			return nil, perr
 		}
 		return s.handler.PTYClose(ctx, req)
+
+	case MethodProcSpawn:
+		s.capsMu.RLock()
+		caps := s.handshakeCaps
+		s.capsMu.RUnlock()
+		if caps == nil || !caps.ProcSpawn {
+			return nil, fmt.Errorf("%w: driver does not advertise proc_spawn capability", ErrNotSupported)
+		}
+		h, ok := s.handler.(ProcSpawnHandler)
+		if !ok {
+			return nil, fmt.Errorf("%w: driver does not implement proc_spawn", ErrNotSupported)
+		}
+		req, perr := decodeParams[ProcSpawnReq](msg.Params)
+		if perr != nil {
+			return nil, perr
+		}
+		pn, _ := notify.(ProcNotifier)
+		return h.ProcSpawn(ctx, req, pn)
+
+	case MethodProcWrite:
+		s.capsMu.RLock()
+		caps := s.handshakeCaps
+		s.capsMu.RUnlock()
+		if caps == nil || !caps.ProcSpawn {
+			return nil, fmt.Errorf("%w: driver does not advertise proc_spawn capability", ErrNotSupported)
+		}
+		h, ok := s.handler.(ProcSpawnHandler)
+		if !ok {
+			return nil, fmt.Errorf("%w: driver does not implement proc_spawn", ErrNotSupported)
+		}
+		req, perr := decodeParams[ProcWriteReq](msg.Params)
+		if perr != nil {
+			return nil, perr
+		}
+		return h.ProcWrite(ctx, req)
+
+	case MethodProcCloseStdin:
+		s.capsMu.RLock()
+		caps := s.handshakeCaps
+		s.capsMu.RUnlock()
+		if caps == nil || !caps.ProcSpawn {
+			return nil, fmt.Errorf("%w: driver does not advertise proc_spawn capability", ErrNotSupported)
+		}
+		h, ok := s.handler.(ProcSpawnHandler)
+		if !ok {
+			return nil, fmt.Errorf("%w: driver does not implement proc_spawn", ErrNotSupported)
+		}
+		req, perr := decodeParams[ProcCloseStdinReq](msg.Params)
+		if perr != nil {
+			return nil, perr
+		}
+		return h.ProcCloseStdin(ctx, req)
+
+	case MethodProcKill:
+		s.capsMu.RLock()
+		caps := s.handshakeCaps
+		s.capsMu.RUnlock()
+		if caps == nil || !caps.ProcSpawn {
+			return nil, fmt.Errorf("%w: driver does not advertise proc_spawn capability", ErrNotSupported)
+		}
+		h, ok := s.handler.(ProcSpawnHandler)
+		if !ok {
+			return nil, fmt.Errorf("%w: driver does not implement proc_spawn", ErrNotSupported)
+		}
+		req, perr := decodeParams[ProcKillReq](msg.Params)
+		if perr != nil {
+			return nil, perr
+		}
+		return h.ProcKill(ctx, req)
+
+	case MethodProcCredit:
+		s.capsMu.RLock()
+		caps := s.handshakeCaps
+		s.capsMu.RUnlock()
+		if caps == nil || !caps.ProcSpawn {
+			return nil, fmt.Errorf("%w: driver does not advertise proc_spawn capability", ErrNotSupported)
+		}
+		h, ok := s.handler.(ProcSpawnHandler)
+		if !ok {
+			return nil, fmt.Errorf("%w: driver does not implement proc_spawn", ErrNotSupported)
+		}
+		req, perr := decodeParams[ProcCreditReq](msg.Params)
+		if perr != nil {
+			return nil, perr
+		}
+		return h.ProcCredit(ctx, req)
 
 	case MethodStreamKeepalive:
 		req, perr := decodeParams[KeepaliveReq](msg.Params)

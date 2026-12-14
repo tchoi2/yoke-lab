@@ -35,6 +35,15 @@ const (
 
 	// MaxEgressProfileLen bounds named network.egress_profile identifiers.
 	MaxEgressProfileLen = 128
+
+	// DefaultProcInitialCredits is the default per-proc stdout flow-control window (256 KiB).
+	DefaultProcInitialCredits = 256 * 1024
+
+	// MaxProcCreditWindowBytes bounds the maximum per-proc stdout credit window (64 MiB).
+	MaxProcCreditWindowBytes = 64 * 1024 * 1024
+
+	// MaxProcStderrBytes caps total stderr bytes emitted per spawned proc (64 KiB).
+	MaxProcStderrBytes = 64 * 1024
 )
 
 // Standard JSON-RPC 2.0 method names for tawl.sandbox.driver/v1.
@@ -61,6 +70,12 @@ const (
 	MethodPTYWrite  = "pty.write"
 	MethodPTYResize = "pty.resize"
 	MethodPTYClose  = "pty.close"
+
+	MethodProcSpawn      = "proc.spawn"
+	MethodProcWrite      = "proc.write"
+	MethodProcCloseStdin = "proc.close_stdin"
+	MethodProcKill       = "proc.kill"
+	MethodProcCredit     = "proc.credit"
 
 	MethodStreamKeepalive = "stream.keepalive"
 	MethodStreamAttach    = "stream.attach"
@@ -93,6 +108,9 @@ const (
 const (
 	NotifyPTYOutput       = "pty.output"
 	NotifyPTYExit         = "pty.exit"
+	NotifyProcStdout      = "proc.stdout"
+	NotifyProcStderr      = "proc.stderr"
+	NotifyProcExit        = "proc.exit"
 	NotifySandboxState    = "sandbox.state"
 	NotifyStreamKeepalive = "stream.keepalive"
 )
@@ -369,6 +387,7 @@ type Capabilities struct {
 	Manifest                  bool   `json:"manifest,omitempty"`
 	SandboxList               bool   `json:"sandbox_list,omitempty"`
 	PTY                       bool   `json:"pty"`
+	ProcSpawn                 bool   `json:"proc_spawn,omitempty"`
 	SuspendResume             bool   `json:"suspend_resume"`
 	PushState                 bool   `json:"push_state"`
 	StreamResume              bool   `json:"stream_resume,omitempty"`
@@ -804,4 +823,99 @@ type KeepaliveResp struct {
 type KeepaliveNotif struct {
 	Seq    uint64    `json:"seq"`
 	SentAt time.Time `json:"sent_at"`
+}
+
+// ProcSpawnReq spawns a long-lived, binary-safe, non-PTY process with bidirectional stdio
+// and credit-window stdout flow control (proc.spawn).
+type ProcSpawnReq struct {
+	SandboxID      string            `json:"sandbox_id"`
+	Argv           []string          `json:"argv"`
+	Env            map[string]string `json:"env,omitempty"`
+	WorkDir        string            `json:"workdir,omitempty"`
+	InitialCredits int               `json:"initial_credits,omitempty"`
+}
+
+// ProcSpawnResp returns the opaque process handle identifier for a spawned process (proc.spawn).
+type ProcSpawnResp struct {
+	ProcID string `json:"proc_id"`
+}
+
+// ProcWriteReq sends base64-encoded binary bytes to a spawned process's stdin (proc.write).
+type ProcWriteReq struct {
+	SandboxID string `json:"sandbox_id"`
+	ProcID    string `json:"proc_id"`
+	DataB64   string `json:"data_b64"`
+}
+
+// ProcWriteResp acknowledges bytes written to a spawned process's stdin (proc.write).
+type ProcWriteResp struct {
+	BytesWritten int `json:"bytes_written"`
+}
+
+// ProcCloseStdinReq closes the stdin pipe of a spawned process (proc.close_stdin).
+type ProcCloseStdinReq struct {
+	SandboxID string `json:"sandbox_id"`
+	ProcID    string `json:"proc_id"`
+}
+
+// ProcCloseStdinResp acknowledges closing stdin on a spawned process (proc.close_stdin).
+type ProcCloseStdinResp struct{}
+
+// ProcKillReq delivers a signal ("SIGTERM", "SIGKILL", or "SIGINT"; empty
+// defaults to "SIGTERM") to a spawned process (proc.kill).
+// SIGINT and SIGTERM deliver the signal without stopping stdout/stderr
+// forwarding so processes that trap SIGINT or flush final output on SIGTERM
+// continue streaming until exit. SIGKILL terminates immediately and stops
+// stdout forwarding.
+type ProcKillReq struct {
+	SandboxID string `json:"sandbox_id"`
+	ProcID    string `json:"proc_id"`
+	Signal    string `json:"signal,omitempty"`
+}
+
+// ProcKillResp acknowledges a proc.kill request.
+type ProcKillResp struct{}
+
+// ProcCreditReq grants additional stdout flow-control credit bytes to a spawned process (proc.credit).
+type ProcCreditReq struct {
+	SandboxID string `json:"sandbox_id"`
+	ProcID    string `json:"proc_id"`
+	Bytes     int    `json:"bytes"`
+}
+
+// ProcCreditResp reports the updated stdout credit window after granting credits (proc.credit).
+type ProcCreditResp struct {
+	WindowBytes int `json:"window_bytes,omitempty"`
+}
+
+// ProcOutputNotif is a server-to-client notification carrying ordered base64 stdout or stderr
+// bytes from a spawned process (proc.stdout, proc.stderr).
+type ProcOutputNotif struct {
+	SandboxID string `json:"sandbox_id"`
+	ProcID    string `json:"proc_id"`
+	Seq       uint64 `json:"seq,omitempty"`
+	DataB64   string `json:"data_b64"`
+}
+
+// ProcExitNotif is a server-to-client notification signaling spawned process exit (proc.exit).
+type ProcExitNotif struct {
+	SandboxID string `json:"sandbox_id"`
+	ProcID    string `json:"proc_id"`
+	ExitCode  int    `json:"exit_code"`
+	Error     string `json:"error,omitempty"`
+}
+
+// NormalizeProcSignal validates and normalizes an optional proc.kill signal name
+// to one of "SIGTERM", "SIGKILL", or "SIGINT". Empty defaults to "SIGTERM".
+func NormalizeProcSignal(sig string) (string, error) {
+	switch strings.ToUpper(strings.TrimSpace(sig)) {
+	case "", "TERM", "SIGTERM":
+		return "SIGTERM", nil
+	case "KILL", "SIGKILL":
+		return "SIGKILL", nil
+	case "INT", "SIGINT":
+		return "SIGINT", nil
+	default:
+		return "", fmt.Errorf("%w: unsupported proc.kill signal %q (expected SIGTERM, SIGKILL, or SIGINT)", ErrInvalidParams, sig)
+	}
 }

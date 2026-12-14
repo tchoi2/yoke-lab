@@ -142,7 +142,10 @@ func TestDriverImportBoundaries(t *testing.T) {
 					t.Errorf("%s must not import %q (all CP HTTP goes through scalesandbox)", name, pathVal)
 				}
 				if pathVal == forbiddenSandboxdPrefix || strings.HasPrefix(pathVal, forbiddenSandboxdPrefix+"/") {
-					t.Errorf("%s must not import %q (all DP RPCs go through *scalesandbox.DataPlane)", name, pathVal)
+					// proc.go is the explicit dp.Clients().Process escape hatch for proc.spawn.
+					if !(name == "proc.go" && pathVal == forbiddenSandboxdPrefix+"/gen/sandbox/v1") {
+						t.Errorf("%s must not import %q (all DP RPCs go through *scalesandbox.DataPlane)", name, pathVal)
+					}
 				}
 				if pathVal == forbiddenCPAPIPrefix || strings.HasPrefix(pathVal, forbiddenCPAPIPrefix+"/") {
 					t.Errorf("%s must not import %q directly (use root scalesandbox aliases)", name, pathVal)

@@ -112,6 +112,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		{"stream_resume", checkStreamResume},
 		{"named_egress_profiles", checkNamedEgressProfiles},
 		{"egress_credential_injection", checkEgressCredentialInjection},
+		{"proc_spawn", checkProcSpawn},
 	}
 
 	allPassed := true
@@ -1442,4 +1443,450 @@ func checkEgressCredentialInjection(ctx context.Context, cfg Config, _ *Report) 
 	}
 
 	return "verified opt-in delegate_egress_credentials with zero-secret sandbox env", false, nil
+}
+
+func checkProcSpawn(ctx context.Context, cfg Config, _ *Report) (string, bool, error) {
+	c, err := startDriver(ctx, cfg, nil, true)
+	if err != nil {
+		return "", false, err
+	}
+	defer func() { _ = c.Close() }()
+
+	hs, err := c.Handshake(ctx)
+	if err != nil {
+		return "", false, fmt.Errorf("handshake: %w", err)
+	}
+
+	if !hs.Capabilities.ProcSpawn {
+		var rawResp sandboxdriver.ProcSpawnResp
+		callErr := c.Call(ctx, sandboxdriver.MethodProcSpawn, sandboxdriver.ProcSpawnReq{
+			SandboxID: "nonexistent",
+			Argv:      []string{"/bin/true"},
+		}, &rawResp)
+		var rpcErr *sandboxdriver.RPCError
+		if !errors.Is(callErr, sandboxdriver.ErrNotSupported) &&
+			(!errors.As(callErr, &rpcErr) || rpcErr.Code != sandboxdriver.ErrCodeMethodNotFound) {
+			return "", false, fmt.Errorf("proc.spawn without capability: want ErrNotSupported (-32002) or MethodNotFound (-32601), got %v", callErr)
+		}
+		return "driver does not advertise proc_spawn capability; raw rejection verified", true, nil
+	}
+
+	created, err := c.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{
+		MinIsolation: cfg.ExpectedIsolation,
+	})
+	if err != nil {
+		return "", false, fmt.Errorf("sandbox.create: %w", err)
+	}
+	sbID := created.SandboxID
+	defer func() {
+		_, _ = c.DestroySandbox(context.Background(), sbID)
+	}()
+
+	// 1. Binary-safe bidirectional stdio + close_stdin + monotonic seq + exit 0.
+	catResp, err := c.ProcSpawn(ctx, sandboxdriver.ProcSpawnReq{
+		SandboxID: sbID,
+		Argv:      []string{"/bin/sh", "-c", "cat"},
+	})
+	if err != nil || strings.TrimSpace(catResp.ProcID) == "" {
+		return "", false, fmt.Errorf("proc.spawn cat: resp=%+v err=%v", catResp, err)
+	}
+	var catMu sync.Mutex
+	var catOut bytes.Buffer
+	var lastSeq uint64
+	var seqErr error
+	catExit := make(chan sandboxdriver.ProcExitNotif, 1)
+	unsubCat := c.SubscribeProc(
+		catResp.ProcID,
+		func(n sandboxdriver.ProcOutputNotif) {
+			raw, derr := base64.StdEncoding.DecodeString(n.DataB64)
+			catMu.Lock()
+			defer catMu.Unlock()
+			if derr != nil && seqErr == nil {
+				seqErr = fmt.Errorf("invalid stdout data_b64: %w", derr)
+				return
+			}
+			if n.Seq > 0 {
+				if n.Seq <= lastSeq && seqErr == nil {
+					seqErr = fmt.Errorf("non-monotonic proc.stdout seq %d after %d", n.Seq, lastSeq)
+				}
+				lastSeq = n.Seq
+			}
+			catOut.Write(raw)
+		},
+		nil,
+		func(n sandboxdriver.ProcExitNotif) {
+			select {
+			case catExit <- n:
+			default:
+			}
+		},
+		nil,
+	)
+	defer unsubCat()
+
+	binPayload := []byte{0x00, 0x01, 0x02, 0x7f, 0x80, 0xfe, 0xff, '\r', '\n', 'O', 'K', 0x00}
+	if wResp, err := c.ProcWrite(ctx, sandboxdriver.ProcWriteReq{
+		SandboxID: sbID,
+		ProcID:    catResp.ProcID,
+		DataB64:   base64.StdEncoding.EncodeToString(binPayload),
+	}); err != nil || wResp.BytesWritten != len(binPayload) {
+		return "", false, fmt.Errorf("proc.write binary: resp=%+v err=%v", wResp, err)
+	}
+	if _, err := c.ProcCloseStdin(ctx, sandboxdriver.ProcCloseStdinReq{
+		SandboxID: sbID,
+		ProcID:    catResp.ProcID,
+	}); err != nil {
+		return "", false, fmt.Errorf("proc.close_stdin: %w", err)
+	}
+	select {
+	case ex := <-catExit:
+		if ex.ExitCode != 0 {
+			return "", false, fmt.Errorf("proc.exit cat code=%d err=%q", ex.ExitCode, ex.Error)
+		}
+	case <-time.After(10 * time.Second):
+		return "", false, errors.New("timed out waiting for cat proc.exit")
+	case <-ctx.Done():
+		return "", false, ctx.Err()
+	}
+	catMu.Lock()
+	gotBin := append([]byte(nil), catOut.Bytes()...)
+	gotSeqErr := seqErr
+	catMu.Unlock()
+	if gotSeqErr != nil {
+		return "", false, gotSeqErr
+	}
+	if !bytes.Equal(gotBin, binPayload) {
+		return "", false, fmt.Errorf("proc.stdout binary mismatch: got %x, want %x", gotBin, binPayload)
+	}
+
+	// 1b. ProcWrite whose delivered bytes cause immediate natural exit must succeed (never canceled).
+	immResp, err := c.ProcSpawn(ctx, sandboxdriver.ProcSpawnReq{
+		SandboxID: sbID,
+		Argv:      []string{"/bin/sh", "-c", "IFS= read -r l; printf '%s\\n' \"$l\"; exit 0"},
+	})
+	if err != nil {
+		return "", false, fmt.Errorf("proc.spawn immediate-exit: %w", err)
+	}
+	var immMu sync.Mutex
+	var immOut bytes.Buffer
+	immExit := make(chan sandboxdriver.ProcExitNotif, 1)
+	unsubImm := c.SubscribeProc(
+		immResp.ProcID,
+		func(n sandboxdriver.ProcOutputNotif) {
+			if raw, derr := base64.StdEncoding.DecodeString(n.DataB64); derr == nil {
+				immMu.Lock()
+				immOut.Write(raw)
+				immMu.Unlock()
+			}
+		},
+		nil,
+		func(n sandboxdriver.ProcExitNotif) {
+			select {
+			case immExit <- n:
+			default:
+			}
+		},
+		nil,
+	)
+	defer unsubImm()
+	const immLine = "final-line\n"
+	if wResp, err := c.ProcWrite(ctx, sandboxdriver.ProcWriteReq{
+		SandboxID: sbID,
+		ProcID:    immResp.ProcID,
+		DataB64:   base64.StdEncoding.EncodeToString([]byte(immLine)),
+	}); err != nil || wResp.BytesWritten != len(immLine) {
+		return "", false, fmt.Errorf("proc.write before immediate natural exit: resp=%+v err=%v", wResp, err)
+	}
+	select {
+	case ex := <-immExit:
+		if ex.ExitCode != 0 {
+			return "", false, fmt.Errorf("immediate-exit proc.exit code=%d err=%q", ex.ExitCode, ex.Error)
+		}
+	case <-time.After(10 * time.Second):
+		return "", false, errors.New("timed out waiting for immediate-exit proc.exit")
+	case <-ctx.Done():
+		return "", false, ctx.Err()
+	}
+	immMu.Lock()
+	gotImm := strings.TrimSpace(immOut.String())
+	immMu.Unlock()
+	if gotImm != "final-line" {
+		return "", false, fmt.Errorf("immediate-exit stdout=%q, want final-line", gotImm)
+	}
+
+	// 2. Separate stdout/stderr + non-zero exit code + 64 KiB stderr cap.
+	errResp, err := c.ProcSpawn(ctx, sandboxdriver.ProcSpawnReq{
+		SandboxID: sbID,
+		Argv:      []string{"/bin/sh", "-c", "printf 'proc-out'; printf 'proc-err' >&2; exit 9"},
+	})
+	if err != nil {
+		return "", false, fmt.Errorf("proc.spawn stderr check: %w", err)
+	}
+	var seMu sync.Mutex
+	var seOut, seErr bytes.Buffer
+	seExit := make(chan sandboxdriver.ProcExitNotif, 1)
+	unsubSE := c.SubscribeProc(
+		errResp.ProcID,
+		func(n sandboxdriver.ProcOutputNotif) {
+			if raw, derr := base64.StdEncoding.DecodeString(n.DataB64); derr == nil {
+				seMu.Lock()
+				seOut.Write(raw)
+				seMu.Unlock()
+			}
+		},
+		func(n sandboxdriver.ProcOutputNotif) {
+			if raw, derr := base64.StdEncoding.DecodeString(n.DataB64); derr == nil {
+				seMu.Lock()
+				seErr.Write(raw)
+				seMu.Unlock()
+			}
+		},
+		func(n sandboxdriver.ProcExitNotif) {
+			select {
+			case seExit <- n:
+			default:
+			}
+		},
+		nil,
+	)
+	defer unsubSE()
+
+	select {
+	case ex := <-seExit:
+		if ex.ExitCode != 9 {
+			return "", false, fmt.Errorf("proc.exit code=%d, want 9", ex.ExitCode)
+		}
+	case <-time.After(10 * time.Second):
+		return "", false, errors.New("timed out waiting for stderr proc.exit")
+	case <-ctx.Done():
+		return "", false, ctx.Err()
+	}
+	seMu.Lock()
+	gotOutStr := seOut.String()
+	gotErrStr := seErr.String()
+	seMu.Unlock()
+	if gotOutStr != "proc-out" || gotErrStr != "proc-err" {
+		return "", false, fmt.Errorf("proc stdout/stderr mismatch: stdout=%q stderr=%q", gotOutStr, gotErrStr)
+	}
+
+	capResp, err := c.ProcSpawn(ctx, sandboxdriver.ProcSpawnReq{
+		SandboxID: sbID,
+		Argv:      []string{"/bin/sh", "-c", fmt.Sprintf("head -c %d /dev/zero | tr '\\0' 'E' >&2", sandboxdriver.MaxProcStderrBytes+8192)},
+	})
+	if err != nil {
+		return "", false, fmt.Errorf("proc.spawn stderr cap check: %w", err)
+	}
+	var capMu sync.Mutex
+	var capStderrLen int
+	capExit := make(chan sandboxdriver.ProcExitNotif, 1)
+	unsubCap := c.SubscribeProc(
+		capResp.ProcID,
+		nil,
+		func(n sandboxdriver.ProcOutputNotif) {
+			if raw, derr := base64.StdEncoding.DecodeString(n.DataB64); derr == nil {
+				capMu.Lock()
+				capStderrLen += len(raw)
+				capMu.Unlock()
+			}
+		},
+		func(n sandboxdriver.ProcExitNotif) {
+			select {
+			case capExit <- n:
+			default:
+			}
+		},
+		nil,
+	)
+	defer unsubCap()
+	select {
+	case <-capExit:
+	case <-time.After(10 * time.Second):
+		return "", false, errors.New("timed out waiting for stderr cap proc.exit")
+	case <-ctx.Done():
+		return "", false, ctx.Err()
+	}
+	capMu.Lock()
+	gotCapErr := capStderrLen
+	capMu.Unlock()
+	if gotCapErr != sandboxdriver.MaxProcStderrBytes {
+		return "", false, fmt.Errorf("proc.stderr cap mismatch: got %d bytes, want %d", gotCapErr, sandboxdriver.MaxProcStderrBytes)
+	}
+
+	// 3. Credit-window flow control backpressure + invalid/oversized proc.credit rejection + refill.
+	const totalBytes = 4096
+	const initCredit = 512
+	credResp, err := c.ProcSpawn(ctx, sandboxdriver.ProcSpawnReq{
+		SandboxID:      sbID,
+		Argv:           []string{"/bin/sh", "-c", fmt.Sprintf("head -c %d /dev/zero | tr '\\0' 'X'", totalBytes)},
+		InitialCredits: initCredit,
+	})
+	if err != nil {
+		return "", false, fmt.Errorf("proc.spawn credit test: %w", err)
+	}
+	var credMu sync.Mutex
+	var credGot int
+	credExit := make(chan sandboxdriver.ProcExitNotif, 1)
+	unsubCred := c.SubscribeProc(
+		credResp.ProcID,
+		func(n sandboxdriver.ProcOutputNotif) {
+			if raw, derr := base64.StdEncoding.DecodeString(n.DataB64); derr == nil {
+				credMu.Lock()
+				credGot += len(raw)
+				credMu.Unlock()
+			}
+		},
+		nil,
+		func(n sandboxdriver.ProcExitNotif) {
+			select {
+			case credExit <- n:
+			default:
+			}
+		},
+		nil,
+	)
+	defer unsubCred()
+
+	// Wait briefly while no additional credits are granted; output must stay within initCredit.
+	time.Sleep(150 * time.Millisecond)
+	select {
+	case ex := <-credExit:
+		return "", false, fmt.Errorf("proc exited early (code=%d) despite exhausted credit window", ex.ExitCode)
+	default:
+	}
+	credMu.Lock()
+	beforeGrant := credGot
+	credMu.Unlock()
+	if beforeGrant > initCredit {
+		return "", false, fmt.Errorf("credit window exceeded initial_credits before proc.credit: got %d > %d", beforeGrant, initCredit)
+	}
+
+	// Reject <= 0 and oversized credit grants fail-closed.
+	for _, badBytes := range []int{0, -1} {
+		if _, err := c.ProcCredit(ctx, sandboxdriver.ProcCreditReq{
+			SandboxID: sbID,
+			ProcID:    credResp.ProcID,
+			Bytes:     badBytes,
+		}); !errors.Is(err, sandboxdriver.ErrInvalidParams) {
+			return "", false, fmt.Errorf("proc.credit(bytes=%d): want ErrInvalidParams, got %v", badBytes, err)
+		}
+	}
+	if _, err := c.ProcCredit(ctx, sandboxdriver.ProcCreditReq{
+		SandboxID: sbID,
+		ProcID:    credResp.ProcID,
+		Bytes:     sandboxdriver.MaxProcCreditWindowBytes + 1,
+	}); !errors.Is(err, sandboxdriver.ErrLimitExceeded) {
+		return "", false, fmt.Errorf("proc.credit(oversized): want ErrLimitExceeded, got %v", err)
+	}
+
+	if _, err := c.ProcCredit(ctx, sandboxdriver.ProcCreditReq{
+		SandboxID: sbID,
+		ProcID:    credResp.ProcID,
+		Bytes:     totalBytes * 2,
+	}); err != nil {
+		return "", false, fmt.Errorf("proc.credit: %w", err)
+	}
+	select {
+	case ex := <-credExit:
+		if ex.ExitCode != 0 {
+			return "", false, fmt.Errorf("credit proc.exit code=%d, want 0", ex.ExitCode)
+		}
+	case <-time.After(10 * time.Second):
+		return "", false, errors.New("timed out waiting for credit proc.exit after proc.credit")
+	case <-ctx.Done():
+		return "", false, ctx.Err()
+	}
+	credMu.Lock()
+	afterGrant := credGot
+	credMu.Unlock()
+	if afterGrant != totalBytes {
+		return "", false, fmt.Errorf("credit proc total stdout=%d, want %d", afterGrant, totalBytes)
+	}
+
+	// 4. proc.kill terminates a long-lived process cleanly, and cross-sandbox proc_id is rejected with ErrNotFound.
+	created2, err := c.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{
+		MinIsolation: cfg.ExpectedIsolation,
+	})
+	if err != nil {
+		return "", false, fmt.Errorf("sandbox.create second sandbox: %w", err)
+	}
+	sbID2 := created2.SandboxID
+	defer func() {
+		_, _ = c.DestroySandbox(context.Background(), sbID2)
+	}()
+
+	sleepResp, err := c.ProcSpawn(ctx, sandboxdriver.ProcSpawnReq{
+		SandboxID: sbID,
+		Argv:      []string{"/bin/sh", "-c", "sleep 30"},
+	})
+	if err != nil {
+		return "", false, fmt.Errorf("proc.spawn sleep: %w", err)
+	}
+	sleepExit := make(chan sandboxdriver.ProcExitNotif, 1)
+	unsubSleep := c.SubscribeProc(sleepResp.ProcID, nil, nil, func(n sandboxdriver.ProcExitNotif) {
+		select {
+		case sleepExit <- n:
+		default:
+		}
+	}, nil)
+	defer unsubSleep()
+
+	if _, err := c.ProcKill(ctx, sandboxdriver.ProcKillReq{
+		SandboxID: sbID2,
+		ProcID:    sleepResp.ProcID,
+		Signal:    "SIGKILL",
+	}); !errors.Is(err, sandboxdriver.ErrNotFound) {
+		return "", false, fmt.Errorf("cross-sandbox proc.kill: want ErrNotFound, got %v", err)
+	}
+	if _, err := c.ProcWrite(ctx, sandboxdriver.ProcWriteReq{
+		SandboxID: sbID2,
+		ProcID:    sleepResp.ProcID,
+		DataB64:   base64.StdEncoding.EncodeToString([]byte("x")),
+	}); !errors.Is(err, sandboxdriver.ErrNotFound) {
+		return "", false, fmt.Errorf("cross-sandbox proc.write: want ErrNotFound, got %v", err)
+	}
+
+	if _, err := c.ProcKill(ctx, sandboxdriver.ProcKillReq{
+		SandboxID: sbID,
+		ProcID:    sleepResp.ProcID,
+		Signal:    "SIGKILL",
+	}); err != nil {
+		return "", false, fmt.Errorf("proc.kill: %w", err)
+	}
+	select {
+	case <-sleepExit:
+	case <-time.After(10 * time.Second):
+		return "", false, errors.New("timed out waiting for killed proc.exit")
+	case <-ctx.Done():
+		return "", false, ctx.Err()
+	}
+
+	// 5. sandbox.destroy terminates active procs and emits proc.exit.
+	destroyResp, err := c.ProcSpawn(ctx, sandboxdriver.ProcSpawnReq{
+		SandboxID: sbID2,
+		Argv:      []string{"/bin/sh", "-c", "sleep 30"},
+	})
+	if err != nil {
+		return "", false, fmt.Errorf("proc.spawn destroy check: %w", err)
+	}
+	destroyExit := make(chan sandboxdriver.ProcExitNotif, 1)
+	unsubDestroy := c.SubscribeProc(destroyResp.ProcID, nil, nil, func(n sandboxdriver.ProcExitNotif) {
+		select {
+		case destroyExit <- n:
+		default:
+		}
+	}, nil)
+	defer unsubDestroy()
+
+	if _, err := c.DestroySandbox(ctx, sbID2); err != nil {
+		return "", false, fmt.Errorf("sandbox.destroy active proc: %w", err)
+	}
+	select {
+	case <-destroyExit:
+	case <-time.After(10 * time.Second):
+		return "", false, errors.New("timed out waiting for proc.exit after sandbox.destroy")
+	case <-ctx.Done():
+		return "", false, ctx.Err()
+	}
+
+	return "verified proc.spawn binary stdio, stderr cap, credit-window bounds, cross-sandbox isolation, proc.kill, and destroy cleanup", false, nil
 }

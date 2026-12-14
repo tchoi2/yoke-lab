@@ -21,3 +21,23 @@ func killProcGroup(cmd *exec.Cmd) {
 	}
 	_ = cmd.Process.Kill()
 }
+
+func signalProcGroup(cmd *exec.Cmd, sigName string) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	sig := syscall.SIGTERM
+	switch sigName {
+	case "SIGKILL":
+		sig = syscall.SIGKILL
+	case "SIGINT":
+		sig = syscall.SIGINT
+	}
+	pid := cmd.Process.Pid
+	if pid > 0 {
+		_ = syscall.Kill(-pid, sig)
+	}
+	if sig == syscall.SIGKILL {
+		_ = cmd.Process.Kill()
+	}
+}

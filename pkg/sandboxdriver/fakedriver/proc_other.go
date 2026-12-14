@@ -12,3 +12,7 @@ func killProcGroup(cmd *exec.Cmd) {
 	}
 	_ = cmd.Process.Kill()
 }
+
+func signalProcGroup(cmd *exec.Cmd, _ string) {
+	killProcGroup(cmd)
+}

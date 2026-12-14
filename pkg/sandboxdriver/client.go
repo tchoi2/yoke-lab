@@ -73,6 +73,9 @@ type ClientConfig struct {
 	OnNotification func(method string, params json.RawMessage)
 	OnPTYOutput    func(PTYOutputNotif)
 	OnPTYExit      func(PTYExitNotif)
+	OnProcStdout   func(ProcOutputNotif)
+	OnProcStderr   func(ProcOutputNotif)
+	OnProcExit     func(ProcExitNotif)
 	OnSandboxState func(SandboxStateNotif)
 	OnKeepalive    func(KeepaliveResp, error)
 	// OnStderr receives diagnostic lines from the driver's stderr (never parsed as RPC).
@@ -152,6 +155,28 @@ type ptySubscriber struct {
 	closed   atomic.Bool
 }
 
+type earlyProcItem struct {
+	stdout *ProcOutputNotif
+	stderr *ProcOutputNotif
+	exit   *ProcExitNotif
+}
+
+type earlyProcBuf struct {
+	items     []earlyProcItem
+	bytes     int
+	hasExit   bool
+	createdAt time.Time
+}
+
+type procSubscriber struct {
+	mu       sync.Mutex
+	onStdout func(ProcOutputNotif)
+	onStderr func(ProcOutputNotif)
+	onExit   func(ProcExitNotif)
+	onLost   func(error)
+	closed   atomic.Bool
+}
+
 type stateSubscriber struct {
 	id uint64
 	fn func(SandboxStateNotif)
@@ -209,6 +234,14 @@ type Client struct {
 	streamSandbox   map[string]string
 	attaching       map[string]*streamAttachBarrier
 	streamCursor    map[string]uint64
+
+	procMu         sync.Mutex
+	procLost       bool
+	procLostErr    error
+	procSubs       map[string]*procSubscriber
+	earlyProc      map[string]*earlyProcBuf
+	earlyProcBytes int
+	detachedProcs  map[string]struct{}
 
 	subMu      sync.Mutex
 	nextSubID  uint64
@@ -368,6 +401,9 @@ func newClientCore(r io.Reader, w io.WriteCloser, cfg ClientConfig) *Client {
 		streamSandbox:   make(map[string]string),
 		attaching:       make(map[string]*streamAttachBarrier),
 		streamCursor:    make(map[string]uint64),
+		procSubs:        make(map[string]*procSubscriber),
+		earlyProc:       make(map[string]*earlyProcBuf),
+		detachedProcs:   make(map[string]struct{}),
 		stateSubs:       make(map[uint64]stateSubscriber),
 		lostSubs:        make(map[uint64]lostSubscriber),
 		readDone:        make(chan struct{}),
@@ -632,6 +668,125 @@ func (c *Client) SubscribeStream(
 	}
 }
 
+// SubscribeProc attaches ordered stdout, stderr, exit, and driver-loss callbacks
+// for procID, replaying any early notifications received before SubscribeProc was called.
+func (c *Client) SubscribeProc(
+	procID string,
+	onStdout func(ProcOutputNotif),
+	onStderr func(ProcOutputNotif),
+	onExit func(ProcExitNotif),
+	onLost func(error),
+) (unsub func()) {
+	sub := &procSubscriber{
+		onStdout: onStdout,
+		onStderr: onStderr,
+		onExit:   onExit,
+		onLost:   onLost,
+	}
+
+	c.procMu.Lock()
+	alreadyLost := c.procLost
+	lerr := c.procLostErr
+	delete(c.detachedProcs, procID)
+	early := c.earlyProc[procID]
+	if early != nil {
+		c.earlyProcBytes -= early.bytes
+		if c.earlyProcBytes < 0 {
+			c.earlyProcBytes = 0
+		}
+		delete(c.earlyProc, procID)
+	}
+	sub.mu.Lock()
+	if !alreadyLost {
+		c.procSubs[procID] = sub
+	}
+	c.procMu.Unlock()
+
+	if early != nil {
+		for _, item := range early.items {
+			if sub.closed.Load() {
+				break
+			}
+			if item.stdout != nil && sub.onStdout != nil {
+				sub.onStdout(*item.stdout)
+			}
+			if item.stderr != nil && sub.onStderr != nil && !sub.closed.Load() {
+				sub.onStderr(*item.stderr)
+			}
+			if item.exit != nil && sub.onExit != nil && !sub.closed.Load() {
+				sub.onExit(*item.exit)
+			}
+		}
+	}
+	if alreadyLost && sub.onLost != nil && !sub.closed.Load() {
+		sub.onLost(lerr)
+	}
+	sub.mu.Unlock()
+
+	return func() {
+		sub.closed.Store(true)
+		c.procMu.Lock()
+		if cur, ok := c.procSubs[procID]; ok && cur == sub {
+			delete(c.procSubs, procID)
+			if len(c.detachedProcs) >= 1024 {
+				clear(c.detachedProcs)
+			}
+			c.detachedProcs[procID] = struct{}{}
+		}
+		if eb, ok := c.earlyProc[procID]; ok {
+			c.earlyProcBytes -= eb.bytes
+			if c.earlyProcBytes < 0 {
+				c.earlyProcBytes = 0
+			}
+			delete(c.earlyProc, procID)
+		}
+		c.procMu.Unlock()
+	}
+}
+
+const earlyProcStaleTTL = 30 * time.Second
+
+// ensureEarlyProcSlotLocked frees stale/exited earlyProc buffers (e.g. from timed-out
+// spawns whose proc_id was never subscribed) so earlyProc slots cannot be exhausted.
+func (c *Client) ensureEarlyProcSlotLocked() bool {
+	now := time.Now()
+	for id, eb := range c.earlyProc {
+		if now.Sub(eb.createdAt) >= earlyProcStaleTTL {
+			c.earlyProcBytes -= eb.bytes
+			delete(c.earlyProc, id)
+		}
+	}
+	if c.earlyProcBytes < 0 {
+		c.earlyProcBytes = 0
+	}
+	if len(c.earlyProc) < maxEarlyPTYIDs {
+		return true
+	}
+	// Evict the oldest exited entry first, then the oldest entry overall.
+	var (
+		victimID string
+		victimTS time.Time
+		victimEx bool
+		haveVict bool
+	)
+	for id, eb := range c.earlyProc {
+		if !haveVict || (eb.hasExit && !victimEx) || (eb.hasExit == victimEx && eb.createdAt.Before(victimTS)) {
+			victimID = id
+			victimTS = eb.createdAt
+			victimEx = eb.hasExit
+			haveVict = true
+		}
+	}
+	if haveVict {
+		c.earlyProcBytes -= c.earlyProc[victimID].bytes
+		if c.earlyProcBytes < 0 {
+			c.earlyProcBytes = 0
+		}
+		delete(c.earlyProc, victimID)
+	}
+	return len(c.earlyProc) < maxEarlyPTYIDs
+}
+
 func (c *Client) markDetachedKeyLocked(key string) {
 	if key == "" {
 		return
@@ -857,6 +1012,19 @@ func (c *Client) markLost(cause error) {
 	c.earlyPTYBytes = 0
 	c.ptyMu.Unlock()
 
+	c.procMu.Lock()
+	c.procLost = true
+	c.procLostErr = lerr
+	procSubs := make([]*procSubscriber, 0, len(c.procSubs))
+	for _, s := range c.procSubs {
+		procSubs = append(procSubs, s)
+	}
+	c.procSubs = make(map[string]*procSubscriber)
+	c.earlyProc = make(map[string]*earlyProcBuf)
+	c.detachedProcs = make(map[string]struct{})
+	c.earlyProcBytes = 0
+	c.procMu.Unlock()
+
 	c.subMu.Lock()
 	lostCallbacks := make([]func(error), 0, len(c.lostSubs))
 	for _, ls := range c.lostSubs {
@@ -872,6 +1040,17 @@ func (c *Client) markLost(cause error) {
 	if len(subs) > 0 {
 		go func() {
 			for _, s := range subs {
+				s.mu.Lock()
+				if !s.closed.Load() && s.onLost != nil {
+					s.onLost(lerr)
+				}
+				s.mu.Unlock()
+			}
+		}()
+	}
+	if len(procSubs) > 0 {
+		go func() {
+			for _, s := range procSubs {
 				s.mu.Lock()
 				if !s.closed.Load() && s.onLost != nil {
 					s.onLost(lerr)
@@ -993,6 +1172,17 @@ func (c *Client) enqueueNotif(item queuedNotif) {
 				c.notifQ = c.notifQ[:len(c.notifQ)-1]
 				dropped = true
 				break
+			}
+		}
+		if !dropped {
+			for i := range c.notifQ {
+				if c.notifQ[i].barrier == nil && c.notifQ[i].method != NotifyProcStdout && c.notifQ[i].method != NotifyProcExit {
+					copy(c.notifQ[i:], c.notifQ[i+1:])
+					c.notifQ[len(c.notifQ)-1] = queuedNotif{}
+					c.notifQ = c.notifQ[:len(c.notifQ)-1]
+					dropped = true
+					break
+				}
 			}
 		}
 		if !dropped {
@@ -1371,6 +1561,139 @@ func (c *Client) dispatchNotification(method string, params json.RawMessage, enq
 			}
 			strSub.mu.Unlock()
 		}
+
+	case NotifyProcStdout:
+		var n ProcOutputNotif
+		if err := json.Unmarshal(params, &n); err != nil {
+			return
+		}
+		if c.cfg.OnProcStdout != nil {
+			c.cfg.OnProcStdout(n)
+		}
+		c.procMu.Lock()
+		if c.procLost {
+			c.procMu.Unlock()
+			return
+		}
+		sub := c.procSubs[n.ProcID]
+		if sub == nil {
+			if _, detached := c.detachedProcs[n.ProcID]; detached {
+				c.procMu.Unlock()
+				return
+			}
+			eb := c.earlyProc[n.ProcID]
+			if eb == nil {
+				if !c.ensureEarlyProcSlotLocked() {
+					c.procMu.Unlock()
+					return
+				}
+				eb = &earlyProcBuf{createdAt: time.Now()}
+				c.earlyProc[n.ProcID] = eb
+			}
+			if len(eb.items) < maxEarlyPTYItemsPerID && c.earlyProcBytes+len(n.DataB64) <= maxEarlyPTYGlobalBytes {
+				cp := n
+				eb.items = append(eb.items, earlyProcItem{stdout: &cp})
+				eb.bytes += len(n.DataB64)
+				c.earlyProcBytes += len(n.DataB64)
+			}
+			c.procMu.Unlock()
+			return
+		}
+		c.procMu.Unlock()
+		sub.mu.Lock()
+		if !sub.closed.Load() && sub.onStdout != nil {
+			sub.onStdout(n)
+		}
+		sub.mu.Unlock()
+
+	case NotifyProcStderr:
+		var n ProcOutputNotif
+		if err := json.Unmarshal(params, &n); err != nil {
+			return
+		}
+		if c.cfg.OnProcStderr != nil {
+			c.cfg.OnProcStderr(n)
+		}
+		c.procMu.Lock()
+		if c.procLost {
+			c.procMu.Unlock()
+			return
+		}
+		sub := c.procSubs[n.ProcID]
+		if sub == nil {
+			if _, detached := c.detachedProcs[n.ProcID]; detached {
+				c.procMu.Unlock()
+				return
+			}
+			eb := c.earlyProc[n.ProcID]
+			if eb == nil {
+				if !c.ensureEarlyProcSlotLocked() {
+					c.procMu.Unlock()
+					return
+				}
+				eb = &earlyProcBuf{createdAt: time.Now()}
+				c.earlyProc[n.ProcID] = eb
+			}
+			if len(eb.items) < maxEarlyPTYItemsPerID && c.earlyProcBytes+len(n.DataB64) <= maxEarlyPTYGlobalBytes {
+				cp := n
+				eb.items = append(eb.items, earlyProcItem{stderr: &cp})
+				eb.bytes += len(n.DataB64)
+				c.earlyProcBytes += len(n.DataB64)
+			}
+			c.procMu.Unlock()
+			return
+		}
+		c.procMu.Unlock()
+		sub.mu.Lock()
+		if !sub.closed.Load() && sub.onStderr != nil {
+			sub.onStderr(n)
+		}
+		sub.mu.Unlock()
+
+	case NotifyProcExit:
+		var n ProcExitNotif
+		if err := json.Unmarshal(params, &n); err != nil {
+			return
+		}
+		if c.cfg.OnProcExit != nil {
+			c.cfg.OnProcExit(n)
+		}
+		c.procMu.Lock()
+		if c.procLost {
+			c.procMu.Unlock()
+			return
+		}
+		sub := c.procSubs[n.ProcID]
+		if sub == nil {
+			if _, detached := c.detachedProcs[n.ProcID]; detached {
+				c.procMu.Unlock()
+				return
+			}
+			eb := c.earlyProc[n.ProcID]
+			if eb == nil {
+				if !c.ensureEarlyProcSlotLocked() {
+					c.procMu.Unlock()
+					return
+				}
+				eb = &earlyProcBuf{createdAt: time.Now()}
+				c.earlyProc[n.ProcID] = eb
+			}
+			if !eb.hasExit && len(eb.items) < maxEarlyPTYItemsPerID {
+				cp := n
+				eb.items = append(eb.items, earlyProcItem{exit: &cp})
+				eb.hasExit = true
+			}
+			c.procMu.Unlock()
+			return
+		}
+		// Remove procSubs entry on terminal proc.exit so exited procs never leak map slots.
+		delete(c.procSubs, n.ProcID)
+		c.procMu.Unlock()
+		sub.mu.Lock()
+		if !sub.closed.Load() && sub.onExit != nil {
+			sub.onExit(n)
+		}
+		sub.mu.Unlock()
 
 	case NotifySandboxState:
 		var n SandboxStateNotif
@@ -1823,6 +2146,72 @@ func (c *Client) PTYClose(ctx context.Context, req PTYCloseReq) (PTYCloseResp, e
 	var resp PTYCloseResp
 	if err := c.Call(ctx, MethodPTYClose, req, &resp); err != nil {
 		return PTYCloseResp{}, err
+	}
+	return resp, nil
+}
+
+// ProcSpawn spawns a long-lived, binary-safe, bidirectional stdio process inside a
+// sandbox (capability-gated by Capabilities.ProcSpawn) after enforcing zero-secret env scrubbing.
+func (c *Client) ProcSpawn(ctx context.Context, req ProcSpawnReq) (ProcSpawnResp, error) {
+	if hs, ok := c.HandshakeInfo(); ok && !hs.Capabilities.ProcSpawn {
+		return ProcSpawnResp{}, fmt.Errorf("driver %q does not advertise proc_spawn capability: %w", hs.Name, ErrNotSupported)
+	}
+	cleanEnv, err := c.prepareSandboxEnv(req.Env)
+	if err != nil {
+		return ProcSpawnResp{}, err
+	}
+	req.Env = cleanEnv
+	var resp ProcSpawnResp
+	if err := c.Call(ctx, MethodProcSpawn, req, &resp); err != nil {
+		return ProcSpawnResp{}, err
+	}
+	return resp, nil
+}
+
+// ProcWrite writes base64-encoded binary bytes to a spawned process's stdin.
+func (c *Client) ProcWrite(ctx context.Context, req ProcWriteReq) (ProcWriteResp, error) {
+	if hs, ok := c.HandshakeInfo(); ok && !hs.Capabilities.ProcSpawn {
+		return ProcWriteResp{}, fmt.Errorf("driver %q does not advertise proc_spawn capability: %w", hs.Name, ErrNotSupported)
+	}
+	var resp ProcWriteResp
+	if err := c.Call(ctx, MethodProcWrite, req, &resp); err != nil {
+		return ProcWriteResp{}, err
+	}
+	return resp, nil
+}
+
+// ProcCloseStdin closes stdin on a spawned process.
+func (c *Client) ProcCloseStdin(ctx context.Context, req ProcCloseStdinReq) (ProcCloseStdinResp, error) {
+	if hs, ok := c.HandshakeInfo(); ok && !hs.Capabilities.ProcSpawn {
+		return ProcCloseStdinResp{}, fmt.Errorf("driver %q does not advertise proc_spawn capability: %w", hs.Name, ErrNotSupported)
+	}
+	var resp ProcCloseStdinResp
+	if err := c.Call(ctx, MethodProcCloseStdin, req, &resp); err != nil {
+		return ProcCloseStdinResp{}, err
+	}
+	return resp, nil
+}
+
+// ProcKill sends a signal to a spawned process.
+func (c *Client) ProcKill(ctx context.Context, req ProcKillReq) (ProcKillResp, error) {
+	if hs, ok := c.HandshakeInfo(); ok && !hs.Capabilities.ProcSpawn {
+		return ProcKillResp{}, fmt.Errorf("driver %q does not advertise proc_spawn capability: %w", hs.Name, ErrNotSupported)
+	}
+	var resp ProcKillResp
+	if err := c.Call(ctx, MethodProcKill, req, &resp); err != nil {
+		return ProcKillResp{}, err
+	}
+	return resp, nil
+}
+
+// ProcCredit grants additional stdout flow-control credit bytes to a spawned process.
+func (c *Client) ProcCredit(ctx context.Context, req ProcCreditReq) (ProcCreditResp, error) {
+	if hs, ok := c.HandshakeInfo(); ok && !hs.Capabilities.ProcSpawn {
+		return ProcCreditResp{}, fmt.Errorf("driver %q does not advertise proc_spawn capability: %w", hs.Name, ErrNotSupported)
+	}
+	var resp ProcCreditResp
+	if err := c.Call(ctx, MethodProcCredit, req, &resp); err != nil {
+		return ProcCreditResp{}, err
 	}
 	return resp, nil
 }

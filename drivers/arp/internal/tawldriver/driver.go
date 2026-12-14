@@ -174,8 +174,10 @@ type trackedSandbox struct {
 	createEnv     map[string]string
 	dp            *scalesandbox.DataPlane
 
-	ptyMu sync.Mutex
-	ptys  map[string]*trackedPTY
+	ptyMu  sync.Mutex
+	ptys   map[string]*trackedPTY
+	procMu sync.Mutex
+	procs  map[string]*trackedProc
 }
 
 // ARPDriver implements sandboxdriver.Handler as a thin tawl.sandbox.driver/v1
@@ -192,6 +194,7 @@ type ARPDriver struct {
 	stderrMu       sync.Mutex
 	stderr         io.Writer
 	ptySeq         atomic.Uint64
+	procSeq        atomic.Uint64
 
 	mu        sync.Mutex
 	sandboxes map[string]*trackedSandbox
@@ -207,6 +210,7 @@ var (
 	_ sandboxdriver.Handler            = (*ARPDriver)(nil)
 	_ sandboxdriver.ManifestHandler    = (*ARPDriver)(nil)
 	_ sandboxdriver.SandboxListHandler = (*ARPDriver)(nil)
+	_ sandboxdriver.ProcSpawnHandler   = (*ARPDriver)(nil)
 )
 
 // NewARPDriver validates cfg and builds a ready-to-serve ARPDriver.
@@ -359,6 +363,7 @@ func (d *ARPDriver) Handshake(_ context.Context, req sandboxdriver.HandshakeReq)
 			Manifest:                  true,
 			SandboxList:               true,
 			PTY:                       true,
+			ProcSpawn:                 true,
 			SuspendResume:             false,
 			PushState:                 false,
 			NamedEgressProfiles:       hasProfiles,
@@ -624,6 +629,7 @@ func (d *ARPDriver) CreateSandbox(ctx context.Context, req sandboxdriver.CreateS
 		createEnv:     maps.Clone(cleanEnv),
 		dp:            dp,
 		ptys:          make(map[string]*trackedPTY),
+		procs:         make(map[string]*trackedProc),
 	}
 	d.mu.Lock()
 	if _, dup := d.sandboxes[sbID]; dup {
@@ -998,6 +1004,7 @@ func (d *ARPDriver) reattachSandboxStatus(ctx context.Context, sbID, remoteRef, 
 			attestation:   sdkAtt,
 			dp:            dp,
 			ptys:          make(map[string]*trackedPTY),
+			procs:         make(map[string]*trackedProc),
 		}
 		d.mu.Lock()
 		if _, exists := d.sandboxes[sbID]; !exists && !d.destroyed[sbID] {
@@ -1141,6 +1148,7 @@ func (d *ARPDriver) DestroySandbox(ctx context.Context, req sandboxdriver.Destro
 
 	if tracked {
 		d.closeAllSandboxPTYs(sb)
+		d.closeAllSandboxProcs(sb)
 		if _, err := d.client.DeleteSandbox(ctx, sb.remoteRef); err != nil {
 			return sandboxdriver.DestroySandboxResp{}, fmt.Errorf("delete sandbox %s: %w", sb.remoteRef, err)
 		}
@@ -1708,6 +1716,7 @@ func (d *ARPDriver) Close() error {
 			go func(s *trackedSandbox) {
 				defer wg.Done()
 				d.closeAllSandboxPTYs(s)
+				d.closeAllSandboxProcs(s)
 				if _, err := d.client.DeleteSandbox(ctx, s.remoteRef); err != nil {
 					d.logf("tawl-arp-driver: teardown delete %s failed: %v\n", s.remoteRef, err)
 					errMu.Lock()
@@ -1800,6 +1809,7 @@ func (d *ARPDriver) forgetSandbox(id string, expected *trackedSandbox) {
 	d.mu.Unlock()
 	if matched {
 		d.closeAllSandboxPTYs(sb)
+		d.closeAllSandboxProcs(sb)
 	}
 }
 

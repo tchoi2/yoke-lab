@@ -320,6 +320,17 @@ func (p *Provider) SupportsManifest() bool {
 	return p.handshake.Capabilities.Manifest
 }
 
+// SupportsProcSpawn reports whether the connected driver advertises the optional
+// proc_spawn capability. Returns false before Connect/handshake completes.
+func (p *Provider) SupportsProcSpawn() bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.handshake == nil {
+		return false
+	}
+	return p.handshake.Capabilities.ProcSpawn
+}
+
 // PolicyRecord returns the recorded Zone 1 / Zone 2 PlacementPolicyRecord for sandboxID.
 func (p *Provider) PolicyRecord(sandboxID string) (PlacementPolicyRecord, bool) {
 	p.mu.RLock()

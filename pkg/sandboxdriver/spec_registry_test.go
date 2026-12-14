@@ -294,6 +294,7 @@ func (h *fullDispatchStubHandler) Handshake(_ context.Context, _ sandboxdriver.H
 			Manifest:                  true,
 			SandboxList:               true,
 			PTY:                       true,
+			ProcSpawn:                 true,
 			SuspendResume:             true,
 			PushState:                 true,
 			StreamResume:              true,
@@ -391,6 +392,31 @@ func (h *fullDispatchStubHandler) PTYClose(_ context.Context, _ sandboxdriver.PT
 	return sandboxdriver.PTYCloseResp{}, nil
 }
 
+func (h *fullDispatchStubHandler) ProcSpawn(_ context.Context, _ sandboxdriver.ProcSpawnReq, _ sandboxdriver.ProcNotifier) (sandboxdriver.ProcSpawnResp, error) {
+	h.record(sandboxdriver.MethodProcSpawn)
+	return sandboxdriver.ProcSpawnResp{ProcID: "proc-1"}, nil
+}
+
+func (h *fullDispatchStubHandler) ProcWrite(_ context.Context, _ sandboxdriver.ProcWriteReq) (sandboxdriver.ProcWriteResp, error) {
+	h.record(sandboxdriver.MethodProcWrite)
+	return sandboxdriver.ProcWriteResp{}, nil
+}
+
+func (h *fullDispatchStubHandler) ProcCloseStdin(_ context.Context, _ sandboxdriver.ProcCloseStdinReq) (sandboxdriver.ProcCloseStdinResp, error) {
+	h.record(sandboxdriver.MethodProcCloseStdin)
+	return sandboxdriver.ProcCloseStdinResp{}, nil
+}
+
+func (h *fullDispatchStubHandler) ProcKill(_ context.Context, _ sandboxdriver.ProcKillReq) (sandboxdriver.ProcKillResp, error) {
+	h.record(sandboxdriver.MethodProcKill)
+	return sandboxdriver.ProcKillResp{}, nil
+}
+
+func (h *fullDispatchStubHandler) ProcCredit(_ context.Context, _ sandboxdriver.ProcCreditReq) (sandboxdriver.ProcCreditResp, error) {
+	h.record(sandboxdriver.MethodProcCredit)
+	return sandboxdriver.ProcCreditResp{}, nil
+}
+
 func (h *fullDispatchStubHandler) Keepalive(_ context.Context, req sandboxdriver.KeepaliveReq) (sandboxdriver.KeepaliveResp, error) {
 	h.record(sandboxdriver.MethodStreamKeepalive)
 	return sandboxdriver.KeepaliveResp{Seq: req.Seq, ReceivedAt: time.Now().UTC()}, nil
@@ -410,6 +436,7 @@ var (
 	_ sandboxdriver.StreamResumeHandler = (*fullDispatchStubHandler)(nil)
 	_ sandboxdriver.ManifestHandler     = (*fullDispatchStubHandler)(nil)
 	_ sandboxdriver.SandboxListHandler  = (*fullDispatchStubHandler)(nil)
+	_ sandboxdriver.ProcSpawnHandler    = (*fullDispatchStubHandler)(nil)
 )
 
 func TestServerDispatchesAllRegistryClientMethods(t *testing.T) {

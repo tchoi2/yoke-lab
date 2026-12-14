@@ -14,9 +14,10 @@ the ARP control plane and `sandboxd` data plane on top of
   `replace github.com/tchoi2/tawl => ../..` (zero imports of root `internal/...`
   packages), so any protocol change that breaks the driver fails to compile
   while keeping wire types, NDJSON framing, and server shutdown semantics single-sourced.
-- Non-test driver code talks exclusively through `*scalesandbox.Client` and
-  `*scalesandbox.DataPlane` (zero direct `net/http`, `sandboxd-client-go`, or
-  `gen/cpapi` imports).
+- Non-test driver code talks through `*scalesandbox.Client` and
+  `*scalesandbox.DataPlane`, with `proc.go` using the `dp.Clients().Process`
+  escape hatch for `proc.spawn` bidirectional non-PTY streaming (zero direct
+  `net/http` or `gen/cpapi` imports).
 
 ## Building
 
@@ -35,7 +36,7 @@ teardown of all active sandboxes created during the session (30 s budget).
 ## Advertised Capabilities and Fail-Closed Boundaries
 
 - **Handshake:** `name: "arp"`, `protocol_version: "tawl.sandbox.driver/v1"`,
-  `keepalive_interval_sec: 60`, `capabilities.exec/upload/download/pty: true`,
+  `keepalive_interval_sec: 60`, `capabilities.exec/upload/download/manifest/sandbox_list/pty/proc_spawn: true`,
   `suspend_resume/push_state: false`, `path_policy: "none"` (enforces workspace
   containment `-32005`, not per-path `ro_paths`/`denied_paths`), and
   `git_workspace` omitted (`SupportsGitWorkspace() == true`).
@@ -53,9 +54,13 @@ teardown of all active sandboxes created during the session (30 s budget).
   for containers) and verify control-plane readback fail-closed before readiness
   succeeds.
 - **In-sandbox git ergonomics:** The driver sets `GIT_TERMINAL_PROMPT=0` in the
-  sandbox environment (create, exec, and PTY) so missing gateway routes fail
-  fast instead of hanging for interactive credentials. No git credential helper
-  is configured inside the sandbox.
+  sandbox environment (create, exec, PTY, and `proc.spawn`) so unauthenticated
+  git operations fail fast instead of hanging for interactive credentials. No
+  git credential helper is configured inside the sandbox.
+- **Process lifecycle on driver restart:** Active `proc.spawn` processes are
+  terminated on `sandbox.destroy` and driver graceful shutdown; processes
+  orphaned by an abrupt driver restart keep running inside the remote sandbox
+  until that sandbox is destroyed.
 - **Control-plane attestation:** Isolation tier and runtime are derived strictly
   from control-plane readback via `scalesandbox.AttestFromControlPlane` and
   `scalesandbox.Reattest` (zero guest probes). Containers require

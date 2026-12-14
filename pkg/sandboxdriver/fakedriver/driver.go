@@ -61,6 +61,7 @@ type Config struct {
 	OmitGitWorkspaceCapability      bool                // Omit capabilities.git_workspace (nil) to simulate legacy v1 drivers.
 	DisableManifest                 bool                // Disable manifest capability (rejects fs.manifest with -32002; exercises fallback to full fs.download).
 	DisableSandboxList              bool                // Disable sandbox_list capability (rejects sandbox.list with -32002).
+	DisableProcSpawn                bool                // Disable proc_spawn capability (rejects proc.* with -32002).
 	EnableEgressCredentialInjection bool                // Advertise egress_credential_injection=true and accept delegate_egress_credentials=true.
 	EgressProfiles                  map[string][]string // Optional named egress profile -> policy refs map.
 	RunID                           string              // Optional driver run ID attached as tawl-driver-run label and reported in handshake.
@@ -158,6 +159,7 @@ type fakeSandbox struct {
 	state   string
 	ptys    map[string]*fakePTY
 	streams map[string]*fakePTY
+	procs   map[string]*fakeProc
 }
 
 // Driver implements sandboxdriver.Handler using isolated local temp directories.
@@ -179,6 +181,7 @@ var (
 	_ sandboxdriver.StreamResumeHandler = (*Driver)(nil)
 	_ sandboxdriver.ManifestHandler     = (*Driver)(nil)
 	_ sandboxdriver.SandboxListHandler  = (*Driver)(nil)
+	_ sandboxdriver.ProcSpawnHandler    = (*Driver)(nil)
 )
 
 // New creates a new fake sandbox driver instance.
@@ -293,6 +296,7 @@ func RunCLI(args []string, in io.Reader, out io.Writer, errOut io.Writer) error 
 	omitGitWorkspace := fs.Bool("omit-git-workspace", false, "Omit capabilities.git_workspace (nil) to simulate legacy v1 drivers")
 	disableManifest := fs.Bool("disable-manifest", false, "Disable manifest capability (rejects fs.manifest with -32002)")
 	disableSandboxList := fs.Bool("disable-sandbox-list", false, "Disable sandbox_list capability (rejects sandbox.list with -32002)")
+	disableProcSpawn := fs.Bool("disable-proc-spawn", false, "Disable proc_spawn capability (rejects proc.* with -32002)")
 	runID := fs.String("run-id", "", "Optional driver run ID reported in handshake and attached as tawl-driver-run label")
 	enableEgressCreds := fs.Bool("enable-egress-credential-injection", false, "Advertise egress_credential_injection=true and accept delegate_egress_credentials=true")
 	egressProfilesRaw := fs.String("egress-profiles", "", "Optional named egress profile map (profile=ref[,ref...];...)")
@@ -351,6 +355,7 @@ func RunCLI(args []string, in io.Reader, out io.Writer, errOut io.Writer) error 
 	cfg.OmitGitWorkspaceCapability = *omitGitWorkspace
 	cfg.DisableManifest = *disableManifest
 	cfg.DisableSandboxList = *disableSandboxList
+	cfg.DisableProcSpawn = *disableProcSpawn
 	cfg.RunID = strings.TrimSpace(*runID)
 	cfg.EnableEgressCredentialInjection = *enableEgressCreds
 	if raw := strings.TrimSpace(*egressProfilesRaw); raw != "" {
@@ -409,6 +414,7 @@ func (d *Driver) Handshake(_ context.Context, req sandboxdriver.HandshakeReq) (s
 			Manifest:                  !d.cfg.DisableManifest,
 			SandboxList:               !d.cfg.DisableSandboxList,
 			PTY:                       true,
+			ProcSpawn:                 !d.cfg.DisableProcSpawn,
 			SuspendResume:             d.cfg.SupportSuspendResume,
 			PushState:                 d.cfg.SupportPushState,
 			StreamResume:              !d.cfg.DisableStreamResume,
@@ -543,6 +549,7 @@ func (d *Driver) CreateSandbox(_ context.Context, req sandboxdriver.CreateSandbo
 		state:                     sandboxdriver.StateRunning,
 		ptys:                      make(map[string]*fakePTY),
 		streams:                   make(map[string]*fakePTY),
+		procs:                     make(map[string]*fakeProc),
 	}
 	d.sandboxes[sbID] = sb
 	delete(d.destroyed, sbID)
@@ -903,12 +910,20 @@ func (d *Driver) cleanupSandbox(sb *fakeSandbox) {
 	for _, p := range sb.ptys {
 		ptys = append(ptys, p)
 	}
+	procs := make([]*fakeProc, 0, len(sb.procs))
+	for _, p := range sb.procs {
+		procs = append(procs, p)
+	}
 	sb.ptys = make(map[string]*fakePTY)
 	sb.streams = make(map[string]*fakePTY)
+	sb.procs = make(map[string]*fakeProc)
 	sb.mu.Unlock()
 
 	for _, p := range ptys {
 		closeFakePTY(p)
+	}
+	for _, p := range procs {
+		closeFakeProc(p)
 	}
 	_ = os.RemoveAll(sb.baseDir)
 }
@@ -926,7 +941,15 @@ func (d *Driver) SuspendSandbox(_ context.Context, req sandboxdriver.SuspendSand
 	}
 	sb.mu.Lock()
 	sb.state = sandboxdriver.StateSuspended
+	procs := make([]*fakeProc, 0, len(sb.procs))
+	for _, p := range sb.procs {
+		procs = append(procs, p)
+	}
+	sb.procs = make(map[string]*fakeProc)
 	sb.mu.Unlock()
+	for _, p := range procs {
+		closeFakeProc(p)
+	}
 	if d.cfg.SupportPushState && sb.notify != nil {
 		_ = sb.notify.NotifySandboxState(sandboxdriver.SandboxStateNotif{
 			SandboxID:  sb.id,

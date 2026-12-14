@@ -27,8 +27,8 @@ func TestConformanceSuiteAgainstCompiledFakeDriver(t *testing.T) {
 	if !rep.Passed {
 		t.Fatalf("expected conformance report Passed=true, got %+v", rep)
 	}
-	if len(rep.Checks) != 9 {
-		t.Fatalf("expected 9 conformance checks, got %d", len(rep.Checks))
+	if len(rep.Checks) != 10 {
+		t.Fatalf("expected 10 conformance checks, got %d", len(rep.Checks))
 	}
 	byName := make(map[string]conformance.CheckResult, len(rep.Checks))
 	for _, c := range rep.Checks {
@@ -42,6 +42,9 @@ func TestConformanceSuiteAgainstCompiledFakeDriver(t *testing.T) {
 	}
 	if !byName["egress_credential_injection"].Skipped || !byName["egress_credential_injection"].Passed {
 		t.Fatalf("expected egress_credential_injection to skip cleanly on default fake driver, got %+v", byName["egress_credential_injection"])
+	}
+	if byName["proc_spawn"].Skipped || !byName["proc_spawn"].Passed {
+		t.Fatalf("expected proc_spawn to run and pass on default fake driver, got %+v", byName["proc_spawn"])
 	}
 }
 
@@ -242,7 +245,7 @@ func main() {
 			t.Errorf("core check %s on legacy driver: want Passed=true Skipped=false, got %+v", core, byName[core])
 		}
 	}
-	for _, opt := range []string{"stream_resume", "named_egress_profiles", "egress_credential_injection"} {
+	for _, opt := range []string{"stream_resume", "named_egress_profiles", "egress_credential_injection", "proc_spawn"} {
 		if !byName[opt].Passed || !byName[opt].Skipped {
 			t.Errorf("optional check %s on legacy driver: want Passed=true Skipped=true, got %+v", opt, byName[opt])
 		}

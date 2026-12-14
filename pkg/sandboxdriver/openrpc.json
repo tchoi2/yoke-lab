@@ -1089,6 +1089,285 @@
       "x-direction": "client-to-server"
     },
     {
+      "name": "proc.spawn",
+      "summary": "Spawn a long-lived, binary-safe, bidirectional stdio process inside a sandbox.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "argv",
+          "required": true,
+          "schema": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        {
+          "name": "env",
+          "schema": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          }
+        },
+        {
+          "name": "initial_credits",
+          "schema": {
+            "type": "integer"
+          }
+        },
+        {
+          "name": "sandbox_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "workdir",
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "ProcSpawnResp",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/ProcSpawnResp"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/InvalidParams"
+        },
+        {
+          "$ref": "#/components/errors/NotSupported"
+        },
+        {
+          "$ref": "#/components/errors/NotFound"
+        },
+        {
+          "$ref": "#/components/errors/PathViolation"
+        },
+        {
+          "$ref": "#/components/errors/LimitExceeded"
+        },
+        {
+          "$ref": "#/components/errors/SecretRejected"
+        },
+        {
+          "$ref": "#/components/errors/Internal"
+        }
+      ],
+      "x-capability": "proc_spawn",
+      "x-direction": "client-to-server"
+    },
+    {
+      "name": "proc.write",
+      "summary": "Write base64-encoded binary bytes to a spawned process's stdin.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "data_b64",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "proc_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "sandbox_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "ProcWriteResp",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/ProcWriteResp"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/InvalidParams"
+        },
+        {
+          "$ref": "#/components/errors/NotSupported"
+        },
+        {
+          "$ref": "#/components/errors/NotFound"
+        },
+        {
+          "$ref": "#/components/errors/LimitExceeded"
+        },
+        {
+          "$ref": "#/components/errors/Internal"
+        }
+      ],
+      "x-capability": "proc_spawn",
+      "x-direction": "client-to-server"
+    },
+    {
+      "name": "proc.close_stdin",
+      "summary": "Close stdin on a spawned process.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "proc_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "sandbox_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "ProcCloseStdinResp",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/ProcCloseStdinResp"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/InvalidParams"
+        },
+        {
+          "$ref": "#/components/errors/NotSupported"
+        },
+        {
+          "$ref": "#/components/errors/NotFound"
+        },
+        {
+          "$ref": "#/components/errors/Internal"
+        }
+      ],
+      "x-capability": "proc_spawn",
+      "x-direction": "client-to-server"
+    },
+    {
+      "name": "proc.kill",
+      "summary": "Deliver SIGTERM, SIGINT, or SIGKILL to a spawned process (SIGINT/SIGTERM keep stdout/stderr forwarding active until exit; SIGKILL stops forwarding immediately).",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "proc_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "sandbox_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "signal",
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "ProcKillResp",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/ProcKillResp"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/InvalidParams"
+        },
+        {
+          "$ref": "#/components/errors/NotSupported"
+        },
+        {
+          "$ref": "#/components/errors/NotFound"
+        },
+        {
+          "$ref": "#/components/errors/Internal"
+        }
+      ],
+      "x-capability": "proc_spawn",
+      "x-direction": "client-to-server"
+    },
+    {
+      "name": "proc.credit",
+      "summary": "Grant additional stdout flow-control credit bytes to a spawned process.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "bytes",
+          "required": true,
+          "schema": {
+            "type": "integer"
+          }
+        },
+        {
+          "name": "proc_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "sandbox_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "ProcCreditResp",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/ProcCreditResp"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/InvalidParams"
+        },
+        {
+          "$ref": "#/components/errors/NotSupported"
+        },
+        {
+          "$ref": "#/components/errors/NotFound"
+        },
+        {
+          "$ref": "#/components/errors/LimitExceeded"
+        },
+        {
+          "$ref": "#/components/errors/Internal"
+        }
+      ],
+      "x-capability": "proc_spawn",
+      "x-direction": "client-to-server"
+    },
+    {
       "name": "stream.attach",
       "summary": "Attach or resume an ordered PTY notification stream.",
       "paramStructure": "by-name",
@@ -1248,6 +1527,9 @@
               "enforced"
             ],
             "type": "string"
+          },
+          "proc_spawn": {
+            "type": "boolean"
           },
           "pty": {
             "type": "boolean"
@@ -2248,6 +2530,201 @@
         ],
         "type": "object"
       },
+      "ProcCloseStdinReq": {
+        "description": "ProcCloseStdinReq closes the stdin pipe of a spawned process (proc.close_stdin).",
+        "properties": {
+          "proc_id": {
+            "type": "string"
+          },
+          "sandbox_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sandbox_id",
+          "proc_id"
+        ],
+        "type": "object"
+      },
+      "ProcCloseStdinResp": {
+        "description": "ProcCloseStdinResp acknowledges closing stdin on a spawned process (proc.close_stdin).",
+        "properties": {},
+        "type": "object"
+      },
+      "ProcCreditReq": {
+        "description": "ProcCreditReq grants additional stdout flow-control credit bytes to a spawned process (proc.credit).",
+        "properties": {
+          "bytes": {
+            "type": "integer"
+          },
+          "proc_id": {
+            "type": "string"
+          },
+          "sandbox_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sandbox_id",
+          "proc_id",
+          "bytes"
+        ],
+        "type": "object"
+      },
+      "ProcCreditResp": {
+        "description": "ProcCreditResp reports the updated stdout credit window after granting credits (proc.credit).",
+        "properties": {
+          "window_bytes": {
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "ProcExitNotif": {
+        "description": "ProcExitNotif is a server-to-client notification signaling spawned process exit (proc.exit).",
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "exit_code": {
+            "type": "integer"
+          },
+          "proc_id": {
+            "type": "string"
+          },
+          "sandbox_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sandbox_id",
+          "proc_id",
+          "exit_code"
+        ],
+        "type": "object"
+      },
+      "ProcKillReq": {
+        "description": "ProcKillReq delivers a signal (\"SIGTERM\", \"SIGKILL\", or \"SIGINT\"; empty defaults to \"SIGTERM\") to a spawned process (proc.kill).",
+        "properties": {
+          "proc_id": {
+            "type": "string"
+          },
+          "sandbox_id": {
+            "type": "string"
+          },
+          "signal": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sandbox_id",
+          "proc_id"
+        ],
+        "type": "object"
+      },
+      "ProcKillResp": {
+        "description": "ProcKillResp acknowledges a proc.kill request.",
+        "properties": {},
+        "type": "object"
+      },
+      "ProcOutputNotif": {
+        "description": "ProcOutputNotif is a server-to-client notification carrying ordered base64 stdout or stderr bytes from a spawned process (proc.stdout, proc.stderr).",
+        "properties": {
+          "data_b64": {
+            "type": "string"
+          },
+          "proc_id": {
+            "type": "string"
+          },
+          "sandbox_id": {
+            "type": "string"
+          },
+          "seq": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "sandbox_id",
+          "proc_id",
+          "data_b64"
+        ],
+        "type": "object"
+      },
+      "ProcSpawnReq": {
+        "description": "ProcSpawnReq spawns a long-lived, binary-safe, non-PTY process with bidirectional stdio and credit-window stdout flow control (proc.spawn).",
+        "properties": {
+          "argv": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "env": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "initial_credits": {
+            "type": "integer"
+          },
+          "sandbox_id": {
+            "type": "string"
+          },
+          "workdir": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sandbox_id",
+          "argv"
+        ],
+        "type": "object"
+      },
+      "ProcSpawnResp": {
+        "description": "ProcSpawnResp returns the opaque process handle identifier for a spawned process (proc.spawn).",
+        "properties": {
+          "proc_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "proc_id"
+        ],
+        "type": "object"
+      },
+      "ProcWriteReq": {
+        "description": "ProcWriteReq sends base64-encoded binary bytes to a spawned process's stdin (proc.write).",
+        "properties": {
+          "data_b64": {
+            "type": "string"
+          },
+          "proc_id": {
+            "type": "string"
+          },
+          "sandbox_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sandbox_id",
+          "proc_id",
+          "data_b64"
+        ],
+        "type": "object"
+      },
+      "ProcWriteResp": {
+        "description": "ProcWriteResp acknowledges bytes written to a spawned process's stdin (proc.write).",
+        "properties": {
+          "bytes_written": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "bytes_written"
+        ],
+        "type": "object"
+      },
       "RPCError": {
         "description": "RPCError is a structured JSON-RPC 2.0 error returned over the wire.",
         "properties": {
@@ -2798,6 +3275,114 @@
         }
       ],
       "x-capability": "pty",
+      "x-direction": "server-to-client"
+    },
+    {
+      "name": "proc.stdout",
+      "summary": "Ordered binary-safe base64 stdout chunk from a spawned process.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "data_b64",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "proc_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "sandbox_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "seq",
+          "schema": {
+            "type": "integer"
+          }
+        }
+      ],
+      "x-capability": "proc_spawn",
+      "x-direction": "server-to-client"
+    },
+    {
+      "name": "proc.stderr",
+      "summary": "Ordered bounded base64 stderr chunk from a spawned process.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "data_b64",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "proc_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "sandbox_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "seq",
+          "schema": {
+            "type": "integer"
+          }
+        }
+      ],
+      "x-capability": "proc_spawn",
+      "x-direction": "server-to-client"
+    },
+    {
+      "name": "proc.exit",
+      "summary": "Terminal exit status for a spawned process.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "error",
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "exit_code",
+          "required": true,
+          "schema": {
+            "type": "integer"
+          }
+        },
+        {
+          "name": "proc_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "sandbox_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "x-capability": "proc_spawn",
       "x-direction": "server-to-client"
     },
     {
