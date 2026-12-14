@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -85,7 +86,8 @@ func classifyPreTurnError(err error) (cause string, permanent bool) {
 		errors.Is(err, sandboxdriver.ErrNotSupported),
 		errors.Is(err, executor.ErrNotSupported),
 		errors.Is(err, ErrUnenforcedDeniedPaths),
-		errors.Is(err, ErrRemoteDriverNotFound):
+		errors.Is(err, ErrRemoteDriverNotFound),
+		errors.Is(err, ErrEgressPolicyMismatch):
 		return LaunchCauseBadSpec, true
 
 	case errors.Is(err, sandboxdriver.ErrInvalidParams),
@@ -110,6 +112,12 @@ func classifyPreTurnError(err error) (cause string, permanent bool) {
 
 	if isAuthPreTurnError(err) {
 		return LaunchCauseAuth, true
+	}
+	if isEgressReadbackPreTurnError(err) {
+		return LaunchCauseBadSpec, true
+	}
+	if isBadRequestPreTurnError(err) {
+		return LaunchCauseInvalidParams, true
 	}
 	if isQuotaPreTurnError(err) {
 		return LaunchCauseQuota, true
@@ -147,6 +155,22 @@ func isAuthPreTurnError(err error) bool {
 		}
 	}
 	return false
+}
+
+var badRequestStatusPattern = regexp.MustCompile(`(?i)(?:\b(?:http|status)[ =]400\b|\b400 bad request\b)`)
+
+func isEgressReadbackPreTurnError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "network egress fail-closed")
+}
+
+func isBadRequestPreTurnError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return badRequestStatusPattern.MatchString(err.Error())
 }
 
 func isQuotaPreTurnError(err error) bool {

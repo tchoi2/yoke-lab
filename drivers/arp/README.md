@@ -39,15 +39,23 @@ teardown of all active sandboxes created during the session (30 s budget).
   `suspend_resume/push_state: false`, `path_policy: "none"` (enforces workspace
   containment `-32005`, not per-path `ro_paths`/`denied_paths`), and
   `git_workspace` omitted (`SupportsGitWorkspace() == true`).
-- **Unadvertised extensions:** `stream_resume` (`stream.attach` -> `-32002`),
-  `named_egress_profiles` (`network.egress_profile` -> `-32002`), and
-  `egress_credential_injection` (`network.delegate_egress_credentials` ->
-  `-32002`) are intentionally unadvertised so conformance runs skip them
-  cleanly.
+- **Optional extensions:** `stream_resume` (`stream.attach` -> `-32002`) is
+  unadvertised. `named_egress_profiles` and `egress_credential_injection` are
+  advertised (`true`) **only** when at least one profile is configured via
+  `TAWL_ARP_EGRESS_PROFILES` / `--egress-profiles` or
+  `TAWL_ARP_EGRESS_PROFILES_FILE` / `--egress-profiles-file` (along with the
+  sorted profile names in `HandshakeResp.egress_profiles`). With no profiles
+  configured, both remain `false` and reject requests with `-32002`.
 - **Egress policy:** `network.block_direct_egress` on a VM target and any
   non-empty `network.allowed_domains` are rejected fail-closed with `-32002`
-  before any control-plane call. Container `node_gateway` egress is verified
-  against control-plane readback before readiness succeeds.
+  before any control-plane call. Named profiles attach pre-authored ARP
+  OutboundPolicies through `external_access` (plus `egress_mode=node_gateway`
+  for containers) and verify control-plane readback fail-closed before readiness
+  succeeds.
+- **In-sandbox git ergonomics:** The driver sets `GIT_TERMINAL_PROMPT=0` in the
+  sandbox environment (create, exec, and PTY) so missing gateway routes fail
+  fast instead of hanging for interactive credentials. No git credential helper
+  is configured inside the sandbox.
 - **Control-plane attestation:** Isolation tier and runtime are derived strictly
   from control-plane readback via `scalesandbox.AttestFromControlPlane` and
   `scalesandbox.Reattest` (zero guest probes). Containers require
@@ -88,11 +96,113 @@ fails fast at startup with exit code **2** without echoing the header value.
 | `TAWL_ARP_VM_IMAGE` | `--vm-image` | *(unset)* | Linux VM image enabling `I4` |
 | `TAWL_ARP_WORK_DIR` | `--work-dir` | `/workspace` (containers), `/home/sandbox/workspace` (Linux VMs) | Default workspace directory created inside each sandbox |
 | `TAWL_ARP_EGRESS_MODE` | `--egress-mode` | *(unset)* | Optional default container egress mode (`node_gateway`) |
-| `TAWL_ARP_TIMEOUT_SECONDS` | — | `1800` | Driver `lifecycle.timeout_seconds` TTL (shorter than the 86400 s control-plane default) |
+| `TAWL_ARP_EGRESS_PROFILES` | `--egress-profiles` | *(unset)* | Named egress profile map (`profile=ref[,ref...]` entries separated by `;`; empty RHS = container deny-all, rejected on VMs) |
+| `TAWL_ARP_EGRESS_PROFILES_FILE` | `--egress-profiles-file` | *(unset)* | JSON file mapping profile names to arrays of ARP OutboundPolicy refs (`{profile: [refs]}`) |
+| `TAWL_ARP_TIMEOUT_SECONDS` | -- | `1800` | Driver `lifecycle.timeout_seconds` TTL (shorter than the 86400 s control-plane default) |
 | `TAWL_ARP_READY_TIMEOUT_SECONDS` | — | `300` | Max seconds to wait for control-plane running + data-plane readiness |
 | `TAWL_ARP_RUN_ID` | — | `run-<random>` | `tawl-driver-run` hygiene label value |
 | `TAWL_ARP_REJECT_SECRET_ENV` | `--reject-secret-env` | `false` | Return `-32007` on forbidden env vars instead of scrubbing |
 | — | `--version` | `false` | Print driver and protocol version to `stderr` and exit |
+
+## Named Egress Profiles and Credential Injection
+
+> **Status:** Named egress profiles (`external_access` attachment and in-sandbox gateway verification) are not yet verified live on ARP.
+
+Credentialed egress for ARP sandboxes goes strictly through ARP's node gateway:
+an operator-authored ARP Secret (`${secret.<name>}`) referenced by an
+operator-authored OutboundPolicy attached at sandbox create via
+`external_access`. `tawl` never sees, stores, or forwards credential values and
+never authors policies or secrets.
+
+### Configuration Format
+
+Configure profile-to-policy mappings via env var / CLI flag or JSON file:
+
+```bash
+# Semicolon-separated profile=ref[,ref...] entries.
+# An empty right-hand side defines an explicit deny-all profile for containers
+# (external_access=[] + node_gateway); empty-ref profiles are rejected on VMs.
+export TAWL_ARP_EGRESS_PROFILES="git-ro=my-git-ro@3,my-pkgs;offline="
+```
+
+Or point `TAWL_ARP_EGRESS_PROFILES_FILE` / `--egress-profiles-file` at a JSON
+object mapping profile names to string arrays:
+
+```json
+{
+  "git-ro": ["my-git-ro@3", "my-pkgs"],
+  "offline": []
+}
+```
+
+All entries and ARP policy refs (`name` or `name@rev`, where `rev` is a
+positive integer) are parsed and validated at startup. Any malformed entry,
+invalid ref, or duplicate profile/policy name exits immediately with code **2**.
+
+### Fail-Closed Rules
+
+- **Unknown profile:** Rejected with `-32002` (`ErrNotSupported`), naming the
+  requested profile and listing configured profile names. Never falls back to
+  bare egress.
+- **Credential delegation:** `network.delegate_egress_credentials=true` requires
+  a non-empty `network.egress_profile`; requests without one fail closed with
+  `-32002`.
+- **Dynamic allowlists:** Non-empty `network.allowed_domains` stays rejected
+  with `-32002` because ARP requires pre-authored OutboundPolicies.
+- **Deny-all profiles on VMs:** Empty-ref profiles (such as `offline=`) require
+  container `egress_mode=node_gateway` to enforce deny-all; on a VM target
+  (`vm` mode or `auto` mode at `I4`), attaching `external_access=[]` leaves the
+  VM's default egress, so empty-ref profiles are rejected fail-closed with
+  `-32002` before any control-plane call.
+- **Post-ready readback:** After `WaitReady`, the driver reads back
+  `external_access` and, for containers, `egress_mode == "node_gateway"`. ARP
+  returns attached policies as qualified names (`<namespace>/<name>`) without a
+  revision suffix, so readback matching is order-insensitive on the policy name
+  after the last `/` (when a revision `@rev` is present on readback, pinned
+  refs also require an exact revision match; missing, extra, empty, or
+  malformed readback entries always fail closed). On any mismatch, the sandbox
+  is immediately destroyed and a permanent `-32002` (`ErrNotSupported`) error
+  is returned.
+- **Control-plane 400/403 errors:** HTTP 400 (such as
+  `outbound_policy_host_conflict` or missing gateway pool) and HTTP 403 (such as
+  secret-read denied) surface ARP's scrubbed `code` and `reason` and are
+  classified as definite/non-retryable errors.
+- **Lifecycle and reattach:** The profile name persisted on the environment row
+  is reapplied across wake, snapshot rehydrate, and driver-recovery auto-retry.
+  Editing a profile while an agent sleeps takes effect on the next sandbox
+  creation. On daemon-crash reattach (`sandbox.status` with `remote_ref` and
+  `egress_profile`), the live sandbox's readback `external_access` (and
+  `egress_mode` for containers) is verified against the profile's current refs;
+  any mismatch marks the environment `degraded` with an explicit reason instead
+  of silently adopting the sandbox.
+
+### Recommended OutboundPolicy Shapes
+
+All names below are generic placeholders; author your own secrets and policies
+in ARP and map them to profile names in your host driver configuration.
+
+1. **Read-only Git (`my-git-ro`):**
+   - Domain rule for `github.com` (or your git host) with route matchers
+     (`match_methods` + `match_paths`) allowing **only** `GET */info/refs` and
+     `POST */git-upload-pack`.
+   - Attach a `dynamic_credential` output header injecting `Authorization` from
+     `${secret.<my-git-ro-secret>}` for private repos.
+   - Sandboxes clone/fetch plain `https://github.com/<owner>/<repo>.git` with
+     `GIT_TERMINAL_PROMPT=0` and no credential helper. Push (`git-receive-pack`)
+     is refused at the gateway; pushing remains host-side through
+     `tawl agents promote`.
+2. **Package Registries (`my-pkgs`):**
+   - Read-only domain rules for `proxy.golang.org`, `pypi.org` and
+     `files.pythonhosted.org`, and `registry.npmjs.org` (`GET`/`HEAD`).
+   - Note on scoped npm packages: npm clients encode `@scope/pkg` as
+     `@scope%2Fpkg` in registry URLs, so use host-level scoping (or match rules
+     that account for `%2F`) rather than path-segment prefix rules when allowing
+     scoped npm packages.
+3. **Model API (`my-model-api`):**
+   - Domain rule for the model provider API host with a route output header
+     (`x-api-key` or `authorization`) referencing `${secret.<my-model-secret>}`.
+   - The harness inside the sandbox receives only a non-secret placeholder key
+     value; the gateway overwrites the header at egress with the real secret.
 
 ## Own-403 Stderr Warnings and Per-Process Ownership
 

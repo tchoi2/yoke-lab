@@ -112,24 +112,26 @@ type Config struct {
 
 // StateEvent represents an authoritative Zone 1 observation of a remote sandbox's state.
 type StateEvent struct {
-	SandboxID  string    `json:"sandbox_id"`
-	State      string    `json:"state"`
-	ExitCode   *int      `json:"exit_code,omitempty"`
-	Detail     string    `json:"detail,omitempty"`
-	Source     string    `json:"source"` // "poll" | "push" | "driver_lost" | "lifecycle"
-	ObservedAt time.Time `json:"observed_at"`
+	SandboxID       string                         `json:"sandbox_id"`
+	State           string                         `json:"state"`
+	ExitCode        *int                           `json:"exit_code,omitempty"`
+	Detail          string                         `json:"detail,omitempty"`
+	Source          string                         `json:"source"` // "poll" | "push" | "driver_lost" | "lifecycle"
+	ObservedAt      time.Time                      `json:"observed_at"`
+	EffectiveEgress *sandboxdriver.EffectiveEgress `json:"effective_egress,omitempty"`
 }
 
 // SandboxInstance summarizes a provisioned remote sandbox supervised by Provider.
 type SandboxInstance struct {
-	SandboxID         string                     `json:"sandbox_id"`
-	RemoteRef         string                     `json:"remote_ref,omitempty"`
-	RealizedIsolation string                     `json:"realized_isolation"`
-	WorkDir           string                     `json:"work_dir,omitempty"`
-	State             string                     `json:"state"`
-	CreatedAt         time.Time                  `json:"created_at"`
-	Attestation       *sandboxdriver.Attestation `json:"attestation,omitempty"`
-	PolicyRecord      PlacementPolicyRecord      `json:"policy_record"`
+	SandboxID         string                         `json:"sandbox_id"`
+	RemoteRef         string                         `json:"remote_ref,omitempty"`
+	RealizedIsolation string                         `json:"realized_isolation"`
+	WorkDir           string                         `json:"work_dir,omitempty"`
+	State             string                         `json:"state"`
+	CreatedAt         time.Time                      `json:"created_at"`
+	Attestation       *sandboxdriver.Attestation     `json:"attestation,omitempty"`
+	EffectiveEgress   *sandboxdriver.EffectiveEgress `json:"effective_egress,omitempty"`
+	PolicyRecord      PlacementPolicyRecord          `json:"policy_record"`
 }
 
 type trackedSandbox struct {
@@ -846,6 +848,7 @@ func (p *Provider) CreateSandbox(ctx context.Context, req sandboxdriver.CreateSa
 		State:             resp.State,
 		CreatedAt:         time.Now().UTC(),
 		Attestation:       cloneAttestation(resp.Attestation),
+		EffectiveEgress:   cloneEffectiveEgress(resp.EffectiveEgress),
 		PolicyRecord: PlacementPolicyRecord{
 			EgressCredentialBoundary:   egressBoundary,
 			EgressProfile:              req.Network.EgressProfile,
@@ -856,6 +859,7 @@ func (p *Provider) CreateSandbox(ctx context.Context, req sandboxdriver.CreateSa
 	}
 	ret := inst
 	ret.Attestation = cloneAttestation(resp.Attestation)
+	ret.EffectiveEgress = cloneEffectiveEgress(resp.EffectiveEgress)
 
 	pollCtx, pollCancel := context.WithCancel(context.Background())
 	ts := &trackedSandbox{
@@ -1047,6 +1051,13 @@ func (p *Provider) DetachSandbox(sandboxID string) bool {
 // and, if the sandbox is alive (running, suspended, or creating), registers it for Zone 1
 // tracking and C2 Executor vending so a newly elected leader can snapshot or supervise it.
 func (p *Provider) AttachSandbox(ctx context.Context, sandboxID, remoteRef string) (StateEvent, error) {
+	return p.AttachSandboxWithProfile(ctx, sandboxID, remoteRef, "")
+}
+
+// AttachSandboxWithProfile queries authoritative sandbox.status for an existing/detached
+// sandboxID, verifying live egress readback against egressProfile when non-empty. If an
+// egress mismatch is reported, it does NOT register the sandbox for reuse.
+func (p *Provider) AttachSandboxWithProfile(ctx context.Context, sandboxID, remoteRef, egressProfile string) (StateEvent, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1057,9 +1068,12 @@ func (p *Provider) AttachSandbox(ctx context.Context, sandboxID, remoteRef strin
 	if _, err := p.Connect(ctx); err != nil {
 		return StateEvent{}, err
 	}
-	ev, err := p.pollStatusWithRef(ctx, sandboxID, remoteRef)
+	ev, err := p.pollStatus(ctx, sandboxID, remoteRef, egressProfile)
 	if err != nil {
 		return ev, err
+	}
+	if ev.EffectiveEgress != nil && ev.EffectiveEgress.Mismatch {
+		return ev, nil
 	}
 	switch ev.State {
 	case sandboxdriver.StateRunning, sandboxdriver.StateSuspended:
@@ -1151,10 +1165,16 @@ func (p *Provider) ResumeSandbox(ctx context.Context, sandboxID string) error {
 // Whenever status cannot be read (RPC error, timeout, malformed state, or driver loss),
 // it records and emits StateUnknown ("unknown") — NEVER "running".
 func (p *Provider) PollStatus(ctx context.Context, sandboxID string) (StateEvent, error) {
-	return p.pollStatusWithRef(ctx, sandboxID, "")
+	return p.pollStatus(ctx, sandboxID, "", "")
 }
 
-func (p *Provider) pollStatusWithRef(ctx context.Context, sandboxID, remoteRef string) (StateEvent, error) {
+// PollStatusWithProfile queries sandbox.status while verifying live egress policy
+// readback against egressProfile when non-empty.
+func (p *Provider) PollStatusWithProfile(ctx context.Context, sandboxID, egressProfile string) (StateEvent, error) {
+	return p.pollStatus(ctx, sandboxID, "", egressProfile)
+}
+
+func (p *Provider) pollStatus(ctx context.Context, sandboxID, remoteRef, egressProfile string) (StateEvent, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1184,7 +1204,7 @@ func (p *Provider) pollStatusWithRef(ctx context.Context, sandboxID, remoteRef s
 	pollCtx, cancel := context.WithTimeout(ctx, p.cfg.StatusTimeout)
 	defer cancel()
 
-	resp, err := cli.SandboxStatusWithRef(pollCtx, sandboxID, remoteRef)
+	resp, err := cli.SandboxStatusWithProfile(pollCtx, sandboxID, remoteRef, egressProfile)
 	if err != nil {
 		isAttErr := hasMalformedAttestation(resp.Attestation)
 		if isAttErr {
@@ -1287,19 +1307,35 @@ func (p *Provider) pollStatusWithRef(ctx context.Context, sandboxID, remoteRef s
 		} else if p.cfg.RequireAttestationSource == "" {
 			ts.attestationFailed = false
 		}
+		if resp.EffectiveEgress != nil {
+			ts.instance.EffectiveEgress = cloneEffectiveEgress(resp.EffectiveEgress)
+		}
 	}
 	p.mu.Unlock()
 
 	ev := StateEvent{
-		SandboxID:  sandboxID,
-		State:      resp.State,
-		ExitCode:   resp.ExitCode,
-		Detail:     resp.Detail,
-		Source:     "poll",
-		ObservedAt: obsAt,
+		SandboxID:       sandboxID,
+		State:           resp.State,
+		ExitCode:        resp.ExitCode,
+		Detail:          resp.Detail,
+		Source:          "poll",
+		ObservedAt:      obsAt,
+		EffectiveEgress: cloneEffectiveEgress(resp.EffectiveEgress),
 	}
 	p.recordObservedState(sandboxID, resp.State, resp.ExitCode, resp.Detail, "poll", obsAt, false)
 	return ev, nil
+}
+
+func cloneEffectiveEgress(e *sandboxdriver.EffectiveEgress) *sandboxdriver.EffectiveEgress {
+	if e == nil {
+		return nil
+	}
+	cp := *e
+	if e.PolicyRefs != nil {
+		cp.PolicyRefs = make([]string, len(e.PolicyRefs))
+		copy(cp.PolicyRefs, e.PolicyRefs)
+	}
+	return &cp
 }
 
 // SandboxState returns the Zone 1 supervisor's latest authoritative state for sandboxID.

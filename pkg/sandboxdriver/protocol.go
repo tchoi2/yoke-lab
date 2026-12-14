@@ -404,6 +404,15 @@ type HandshakeReq struct {
 	ClientVersion   string `json:"client_version,omitempty"`
 }
 
+// EffectiveEgress reports the realized egress policy posture observed on a sandbox.
+type EffectiveEgress struct {
+	Profile        string   `json:"profile,omitempty"`
+	Mode           string   `json:"mode,omitempty"`
+	PolicyRefs     []string `json:"policy_refs"`
+	Mismatch       bool     `json:"mismatch,omitempty"`
+	MismatchReason string   `json:"mismatch_reason,omitempty"`
+}
+
 // HandshakeResp describes driver identity, isolation support, and capabilities.
 type HandshakeResp struct {
 	ProtocolVersion      string       `json:"protocol_version"`
@@ -414,6 +423,7 @@ type HandshakeResp struct {
 	KeepaliveIntervalSec int          `json:"keepalive_interval_sec"`
 	DriverRunID          string       `json:"driver_run_id,omitempty"`
 	DriverRunIDOrigin    string       `json:"driver_run_id_origin,omitempty"`
+	EgressProfiles       []string     `json:"egress_profiles,omitempty"`
 }
 
 // ResourceLimits conveys requested compute and storage limits to a remote sandbox.
@@ -450,12 +460,13 @@ type CreateSandboxReq struct {
 
 // CreateSandboxResp reports the provisioned sandbox identity and realized isolation.
 type CreateSandboxResp struct {
-	SandboxID         string       `json:"sandbox_id"`
-	RealizedIsolation string       `json:"realized_isolation"`
-	State             string       `json:"state"`
-	RemoteRef         string       `json:"remote_ref,omitempty"`
-	WorkDir           string       `json:"work_dir,omitempty"`
-	Attestation       *Attestation `json:"attestation,omitempty"`
+	SandboxID         string           `json:"sandbox_id"`
+	RealizedIsolation string           `json:"realized_isolation"`
+	State             string           `json:"state"`
+	RemoteRef         string           `json:"remote_ref,omitempty"`
+	WorkDir           string           `json:"work_dir,omitempty"`
+	Attestation       *Attestation     `json:"attestation,omitempty"`
+	EffectiveEgress   *EffectiveEgress `json:"effective_egress,omitempty"`
 }
 
 // StatusSandboxReq queries authoritative sandbox state (sandbox.status).
@@ -464,16 +475,20 @@ type StatusSandboxReq struct {
 	// RemoteRef optionally carries the driver-returned control-plane reference so a freshly
 	// restarted driver subprocess can re-attach to a surviving remote sandbox after daemon crash.
 	RemoteRef string `json:"remote_ref,omitempty"`
+	// EgressProfile optionally carries the expected named egress profile persisted in Zone 1
+	// so reattach verifies the live sandbox's attached policies against the profile's current refs.
+	EgressProfile string `json:"egress_profile,omitempty"`
 }
 
 // StatusSandboxResp reports authoritative sandbox state (sandbox.status).
 type StatusSandboxResp struct {
-	SandboxID   string       `json:"sandbox_id"`
-	State       string       `json:"state"`
-	ExitCode    *int         `json:"exit_code,omitempty"`
-	Detail      string       `json:"detail,omitempty"`
-	ObservedAt  time.Time    `json:"observed_at"`
-	Attestation *Attestation `json:"attestation,omitempty"`
+	SandboxID       string           `json:"sandbox_id"`
+	State           string           `json:"state"`
+	ExitCode        *int             `json:"exit_code,omitempty"`
+	Detail          string           `json:"detail,omitempty"`
+	ObservedAt      time.Time        `json:"observed_at"`
+	Attestation     *Attestation     `json:"attestation,omitempty"`
+	EffectiveEgress *EffectiveEgress `json:"effective_egress,omitempty"`
 }
 
 // DestroySandboxReq tears down a remote sandbox cleanly (sandbox.destroy).

@@ -110,6 +110,21 @@ func (r *RemoteExecutor) SupportsManifest() bool {
 	return false
 }
 
+// withGitTerminalPromptDisabled returns a shallow copy of env with
+// GIT_TERMINAL_PROMPT=0 set unless the caller explicitly provided a value.
+// This ensures git fails fast on missing gateway routes instead of hanging for
+// interactive credentials. It never configures any git credential helper.
+func withGitTerminalPromptDisabled(env map[string]string) map[string]string {
+	out := make(map[string]string, len(env)+1)
+	for k, v := range env {
+		out[k] = v
+	}
+	if _, ok := out["GIT_TERMINAL_PROMPT"]; !ok {
+		out["GIT_TERMINAL_PROMPT"] = "0"
+	}
+	return out
+}
+
 func (r *RemoteExecutor) checkAlive() error {
 	if r == nil || r.client == nil {
 		return ErrDriverLost
@@ -233,7 +248,7 @@ func (r *RemoteExecutor) Exec(ctx context.Context, req ExecReq) (ExecResp, error
 		SandboxID:      r.sandboxID,
 		Argv:           req.Argv,
 		Cwd:            req.Cwd,
-		Env:            req.Env,
+		Env:            withGitTerminalPromptDisabled(req.Env),
 		TimeoutMS:      req.Timeout.Milliseconds(),
 		StdinB64:       stdinB64,
 		MaxOutputBytes: wireMax,
@@ -428,7 +443,7 @@ func (r *RemoteExecutor) PTYAttach(ctx context.Context, req PTYAttachReq) (PTYSt
 		SandboxID: r.sandboxID,
 		Argv:      req.Argv,
 		Cwd:       req.Cwd,
-		Env:       req.Env,
+		Env:       withGitTerminalPromptDisabled(req.Env),
 		Cols:      req.Cols,
 		Rows:      req.Rows,
 	})

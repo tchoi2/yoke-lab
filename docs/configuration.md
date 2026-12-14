@@ -145,9 +145,9 @@ At daemon startup (`tawl serve`), tawl validates `[sandbox]` and statically chec
 | `env_from` | `[]` | Allowlist of host environment variable names (or entries in `~/.config/tawl/env`) forwarded strictly to the driver subprocess (control-plane authority variables such as `TAWL_AUTH_TOKEN` and `TAWL_SOCKET` are always stripped) |
 | `min_isolation` | `"I3"` | Minimum isolation level required from the driver (`"I3"` or `"I4"`) |
 | `require_attestation_source` | `""` | Optional attestation source requirement (`""`, `"driver_probe"`, or `"control_plane"`) |
-| `allow_delegated_egress_credentials` | `false` | Opt in to drivers that require delegated egress credentials |
+| `allow_delegated_egress_credentials` | `false` | Opt in to drivers advertising `egress_credential_injection` (requires a non-empty `egress_profile` so credentials stay in the egress gateway rather than inside the sandbox) |
 | `allow_unenforced_denied_paths` | `false` | Opt in to spawning agents with non-empty `denied_paths` on drivers that advertise `path_policy = "none"` (see below) |
-| `egress_profile` | unset | Default named egress profile passed on sandbox creation when neither the spawn request nor the agent spec specifies one |
+| `egress_profile` | unset | Default named egress profile passed on sandbox creation when neither the spawn request nor the agent spec specifies one; requires `named_egress_profiles`, fails closed if unknown, persists across wake/rehydrate/auto-retry, and is verified on daemon-crash reattach (mismatch marks the environment `degraded`; profile edits while sleeping apply on next create) |
 | `keepalive_interval` | driver default | Interval for driver keepalive pings (Go duration string, e.g. `"30s"`) |
 | `keepalive_timeout` | driver default | Timeout for each keepalive ping (Go duration string, e.g. `"10s"`) |
 | `max_missed_keepalives` | driver default | Consecutive missed keepalives before marking the driver lost (`>= 0`) |

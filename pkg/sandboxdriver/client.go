@@ -1615,10 +1615,21 @@ func (c *Client) SandboxStatus(ctx context.Context, sandboxID string) (StatusSan
 // SandboxStatusWithRef queries authoritative sandbox state, optionally supplying a persisted
 // RemoteRef so a freshly restarted driver process can re-attach to a surviving sandbox.
 func (c *Client) SandboxStatusWithRef(ctx context.Context, sandboxID, remoteRef string) (StatusSandboxResp, error) {
+	return c.SandboxStatusWithProfile(ctx, sandboxID, remoteRef, "")
+}
+
+// SandboxStatusWithProfile queries authoritative sandbox state, optionally supplying a persisted
+// RemoteRef and expected EgressProfile so reattach can verify live egress policy readback.
+func (c *Client) SandboxStatusWithProfile(ctx context.Context, sandboxID, remoteRef, egressProfile string) (StatusSandboxResp, error) {
+	egressProfile = strings.TrimSpace(egressProfile)
+	if err := ValidateEgressProfile(egressProfile); err != nil {
+		return StatusSandboxResp{}, err
+	}
 	var resp StatusSandboxResp
 	if err := c.Call(ctx, MethodSandboxStatus, StatusSandboxReq{
-		SandboxID: sandboxID,
-		RemoteRef: strings.TrimSpace(remoteRef),
+		SandboxID:     sandboxID,
+		RemoteRef:     strings.TrimSpace(remoteRef),
+		EgressProfile: egressProfile,
 	}, &resp); err != nil {
 		return StatusSandboxResp{}, err
 	}

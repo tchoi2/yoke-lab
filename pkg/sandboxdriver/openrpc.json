@@ -168,6 +168,13 @@
       "paramStructure": "by-name",
       "params": [
         {
+          "name": "egress_profile",
+          "schema": {
+            "description": "EgressProfile optionally carries the expected named egress profile persisted in Zone 1\nso reattach verifies the live sandbox's attached policies against the profile's current refs.",
+            "type": "string"
+          }
+        },
+        {
           "name": "remote_ref",
           "schema": {
             "description": "RemoteRef optionally carries the driver-returned control-plane reference so a freshly\nrestarted driver subprocess can re-attach to a surviving remote sandbox after daemon crash.",
@@ -1329,6 +1336,9 @@
           "attestation": {
             "$ref": "#/components/schemas/Attestation"
           },
+          "effective_egress": {
+            "$ref": "#/components/schemas/EffectiveEgress"
+          },
           "realized_isolation": {
             "enum": [
               "I0",
@@ -1430,6 +1440,33 @@
         "required": [
           "path",
           "kind"
+        ],
+        "type": "object"
+      },
+      "EffectiveEgress": {
+        "description": "EffectiveEgress reports the realized egress policy posture observed on a sandbox.",
+        "properties": {
+          "mismatch": {
+            "type": "boolean"
+          },
+          "mismatch_reason": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "policy_refs": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "profile": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "policy_refs"
         ],
         "type": "object"
       },
@@ -1824,6 +1861,12 @@
           },
           "driver_version": {
             "type": "string"
+          },
+          "egress_profiles": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "isolation_levels": {
             "items": {
@@ -2323,6 +2366,10 @@
       "StatusSandboxReq": {
         "description": "StatusSandboxReq queries authoritative sandbox state (sandbox.status).",
         "properties": {
+          "egress_profile": {
+            "description": "EgressProfile optionally carries the expected named egress profile persisted in Zone 1\nso reattach verifies the live sandbox's attached policies against the profile's current refs.",
+            "type": "string"
+          },
           "remote_ref": {
             "description": "RemoteRef optionally carries the driver-returned control-plane reference so a freshly\nrestarted driver subprocess can re-attach to a surviving remote sandbox after daemon crash.",
             "type": "string"
@@ -2344,6 +2391,9 @@
           },
           "detail": {
             "type": "string"
+          },
+          "effective_egress": {
+            "$ref": "#/components/schemas/EffectiveEgress"
           },
           "exit_code": {
             "type": [

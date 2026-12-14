@@ -51,32 +51,47 @@ type Config struct {
 	KeepaliveIntervalSec            int
 	SupportSuspendResume            bool
 	SupportPushState                bool
-	AttestationSource               string // Optional attestation source ("", "driver_probe", "control_plane", or fault value).
-	FaultStatusAttestationSource    string // Optional override for sandbox.status attestation source (fault/downgrade testing).
-	PathPolicy                      string // Informational capabilities.path_policy ("none", "ro_mounts", "enforced", or fault value).
-	DisableStreamResume             bool   // Disable stream_resume capability (omits stream_id/seq; rejects stream.attach with -32002).
-	StreamReplayCapacity            int    // Bounded per-PTY monotonic-seq replay ring buffer capacity (default 256).
-	DisableNamedEgressProfiles      bool   // Disable named_egress_profiles capability (rejects non-empty egress_profile with -32002).
-	DisableGitWorkspace             bool   // Advertise git_workspace=false and reject as_git_bundle/include_git_internals with -32002.
-	OmitGitWorkspaceCapability      bool   // Omit capabilities.git_workspace (nil) to simulate legacy v1 drivers.
-	DisableManifest                 bool   // Disable manifest capability (rejects fs.manifest with -32002; exercises fallback to full fs.download).
-	DisableSandboxList              bool   // Disable sandbox_list capability (rejects sandbox.list with -32002).
-	EnableEgressCredentialInjection bool   // Advertise egress_credential_injection=true and accept delegate_egress_credentials=true.
-	RunID                           string // Optional driver run ID attached as tawl-driver-run label and reported in handshake.
-	RunIDOrigin                     string // Optional override for DriverRunIDOrigin ("generated" or "configured"); defaults from whether RunID was empty.
+	AttestationSource               string              // Optional attestation source ("", "driver_probe", "control_plane", or fault value).
+	FaultStatusAttestationSource    string              // Optional override for sandbox.status attestation source (fault/downgrade testing).
+	PathPolicy                      string              // Informational capabilities.path_policy ("none", "ro_mounts", "enforced", or fault value).
+	DisableStreamResume             bool                // Disable stream_resume capability (omits stream_id/seq; rejects stream.attach with -32002).
+	StreamReplayCapacity            int                 // Bounded per-PTY monotonic-seq replay ring buffer capacity (default 256).
+	DisableNamedEgressProfiles      bool                // Disable named_egress_profiles capability (rejects non-empty egress_profile with -32002).
+	DisableGitWorkspace             bool                // Advertise git_workspace=false and reject as_git_bundle/include_git_internals with -32002).
+	OmitGitWorkspaceCapability      bool                // Omit capabilities.git_workspace (nil) to simulate legacy v1 drivers.
+	DisableManifest                 bool                // Disable manifest capability (rejects fs.manifest with -32002; exercises fallback to full fs.download).
+	DisableSandboxList              bool                // Disable sandbox_list capability (rejects sandbox.list with -32002).
+	EnableEgressCredentialInjection bool                // Advertise egress_credential_injection=true and accept delegate_egress_credentials=true.
+	EgressProfiles                  map[string][]string // Optional named egress profile -> policy refs map.
+	RunID                           string              // Optional driver run ID attached as tawl-driver-run label and reported in handshake.
+	RunIDOrigin                     string              // Optional override for DriverRunIDOrigin ("generated" or "configured"); defaults from whether RunID was empty.
 	Now                             func() time.Time
 
 	// Fault injection controls for testing fail-closed Zone 1 supervision.
-	FaultStatusError     bool
-	FaultStatusMalformed bool
-	FaultStatusUnknown   bool
-	FaultDestroyError    bool
-	FaultUploadError     bool
-	FaultCrashAfterCalls int
-	FaultCrashOnMethod   string
-	FaultProtocolVersion string
-	FaultExecDelayMS     int
-	CrashFunc            func() // Defaults to os.Exit(137).
+	FaultStatusError            bool
+	FaultStatusMalformed        bool
+	FaultStatusUnknown          bool
+	FaultDestroyError           bool
+	FaultUploadError            bool
+	FaultEgressReadbackMismatch bool
+	FaultEgressReadbackRefs     []string
+	FaultStatusEgressMismatch   bool
+	FaultCrashAfterCalls        int
+	FaultCrashOnMethod          string
+	FaultProtocolVersion        string
+	FaultExecDelayMS            int
+	CrashFunc                   func() // Defaults to os.Exit(137).
+}
+
+func defaultEgressProfiles() map[string][]string {
+	return map[string][]string{
+		"offline":         {},
+		"restricted":      {"policy-restricted@1"},
+		"git-pr":          {"policy-git-pr@1"},
+		"github-pr":       {"policy-github-pr@1"},
+		"dev-cluster":     {"policy-dev-cluster@1"},
+		"package-install": {"policy-package-install@1"},
+	}
 }
 
 // DefaultConfig returns standard defaults for a conformant I3/I4 fake driver.
@@ -90,6 +105,7 @@ func DefaultConfig() Config {
 		SupportPushState:     true,
 		PathPolicy:           sandboxdriver.PathPolicyNone,
 		StreamReplayCapacity: defaultStreamReplayCapacity,
+		EgressProfiles:       defaultEgressProfiles(),
 	}
 }
 
@@ -127,6 +143,7 @@ type fakeSandbox struct {
 	remoteRef                 string
 	realizedIsolation         string
 	egressProfile             string
+	effectivePolicyRefs       []string
 	delegateEgressCredentials bool
 	baseDir                   string
 	workDir                   string
@@ -145,15 +162,16 @@ type fakeSandbox struct {
 
 // Driver implements sandboxdriver.Handler using isolated local temp directories.
 type Driver struct {
-	cfg          Config
-	rootDir      string
-	ownedRootDir bool
-	callCount    atomic.Int64
-	mu           sync.Mutex
-	sandboxes    map[string]*fakeSandbox
-	destroyed    map[string]bool
-	closed       bool
-	closeOnce    sync.Once
+	cfg            Config
+	rootDir        string
+	ownedRootDir   bool
+	callCount      atomic.Int64
+	mu             sync.Mutex
+	egressProfiles map[string][]string
+	sandboxes      map[string]*fakeSandbox
+	destroyed      map[string]bool
+	closed         bool
+	closeOnce      sync.Once
 }
 
 var (
@@ -191,6 +209,9 @@ func New(cfg Config) (*Driver, error) {
 	if cfg.Now == nil {
 		cfg.Now = func() time.Time { return time.Now().UTC() }
 	}
+	if cfg.EgressProfiles == nil && !cfg.DisableNamedEgressProfiles {
+		cfg.EgressProfiles = defaultEgressProfiles()
+	}
 	root := strings.TrimSpace(cfg.RootDir)
 	owned := false
 	if root == "" {
@@ -213,12 +234,14 @@ func New(cfg Config) (*Driver, error) {
 	if resolved, err := filepath.EvalSymlinks(root); err == nil {
 		root = filepath.Clean(resolved)
 	}
+	profiles := cloneProfileMap(cfg.EgressProfiles)
 	return &Driver{
-		cfg:          cfg,
-		rootDir:      root,
-		ownedRootDir: owned,
-		sandboxes:    make(map[string]*fakeSandbox),
-		destroyed:    make(map[string]bool),
+		cfg:            cfg,
+		rootDir:        root,
+		ownedRootDir:   owned,
+		egressProfiles: profiles,
+		sandboxes:      make(map[string]*fakeSandbox),
+		destroyed:      make(map[string]bool),
 	}, nil
 }
 
@@ -272,11 +295,14 @@ func RunCLI(args []string, in io.Reader, out io.Writer, errOut io.Writer) error 
 	disableSandboxList := fs.Bool("disable-sandbox-list", false, "Disable sandbox_list capability (rejects sandbox.list with -32002)")
 	runID := fs.String("run-id", "", "Optional driver run ID reported in handshake and attached as tawl-driver-run label")
 	enableEgressCreds := fs.Bool("enable-egress-credential-injection", false, "Advertise egress_credential_injection=true and accept delegate_egress_credentials=true")
+	egressProfilesRaw := fs.String("egress-profiles", "", "Optional named egress profile map (profile=ref[,ref...];...)")
 	faultStatusErr := fs.Bool("fault-status-error", false, "Fault injection: return RPC error on sandbox.status")
 	faultStatusMalformed := fs.Bool("fault-status-malformed", false, "Fault injection: return invalid state on sandbox.status")
 	faultStatusUnknown := fs.Bool("fault-status-unknown", false, "Fault injection: return valid RPC success with state=unknown on sandbox.status")
 	faultDestroyErr := fs.Bool("fault-destroy-error", false, "Fault injection: return RPC error on sandbox.destroy")
 	faultUploadErr := fs.Bool("fault-upload-error", false, "Fault injection: return RPC error on fs.upload")
+	faultEgressReadback := fs.Bool("fault-egress-readback-mismatch", false, "Fault injection: simulate egress readback mismatch on sandbox.create")
+	faultStatusEgress := fs.Bool("fault-status-egress-mismatch", false, "Fault injection: simulate egress policy mismatch on sandbox.status")
 	faultCrashAfter := fs.Int("fault-crash-after", 0, "Fault injection: exit abruptly after N RPC requests")
 	faultCrashMethod := fs.String("fault-crash-on-method", "", "Fault injection: exit abruptly when receiving method")
 	faultProtoVer := fs.String("fault-protocol-version", "", "Fault injection: return mismatched protocol_version in handshake")
@@ -327,11 +353,20 @@ func RunCLI(args []string, in io.Reader, out io.Writer, errOut io.Writer) error 
 	cfg.DisableSandboxList = *disableSandboxList
 	cfg.RunID = strings.TrimSpace(*runID)
 	cfg.EnableEgressCredentialInjection = *enableEgressCreds
+	if raw := strings.TrimSpace(*egressProfilesRaw); raw != "" {
+		parsed, perr := parseFakeEgressProfiles(raw)
+		if perr != nil {
+			return perr
+		}
+		cfg.EgressProfiles = parsed
+	}
 	cfg.FaultStatusError = *faultStatusErr
 	cfg.FaultStatusMalformed = *faultStatusMalformed
 	cfg.FaultStatusUnknown = *faultStatusUnknown
 	cfg.FaultDestroyError = *faultDestroyErr
 	cfg.FaultUploadError = *faultUploadErr
+	cfg.FaultEgressReadbackMismatch = *faultEgressReadback
+	cfg.FaultStatusEgressMismatch = *faultStatusEgress
 	cfg.FaultCrashAfterCalls = *faultCrashAfter
 	cfg.FaultCrashOnMethod = strings.TrimSpace(*faultCrashMethod)
 	cfg.FaultProtocolVersion = strings.TrimSpace(*faultProtoVer)
@@ -358,6 +393,10 @@ func (d *Driver) Handshake(_ context.Context, req sandboxdriver.HandshakeReq) (s
 	if !d.cfg.OmitGitWorkspaceCapability {
 		gitWorkspace = sandboxdriver.BoolPtr(!d.cfg.DisableGitWorkspace)
 	}
+	var profileNames []string
+	if !d.cfg.DisableNamedEgressProfiles {
+		profileNames = d.sortedEgressProfileNames()
+	}
 	return sandboxdriver.HandshakeResp{
 		ProtocolVersion: protoVer,
 		Name:            d.cfg.DriverName,
@@ -381,6 +420,7 @@ func (d *Driver) Handshake(_ context.Context, req sandboxdriver.HandshakeReq) (s
 		KeepaliveIntervalSec: d.cfg.KeepaliveIntervalSec,
 		DriverRunID:          d.cfg.RunID,
 		DriverRunIDOrigin:    d.cfg.RunIDOrigin,
+		EgressProfiles:       profileNames,
 	}, nil
 }
 
@@ -393,6 +433,25 @@ func (d *Driver) CreateSandbox(_ context.Context, req sandboxdriver.CreateSandbo
 	}
 	if req.Network.DelegateEgressCredentials && !d.cfg.EnableEgressCredentialInjection {
 		return sandboxdriver.CreateSandboxResp{}, fmt.Errorf("%w: egress_credential_injection capability is disabled", sandboxdriver.ErrNotSupported)
+	}
+	if req.Network.DelegateEgressCredentials && req.Network.EgressProfile == "" {
+		return sandboxdriver.CreateSandboxResp{}, fmt.Errorf("%w: network.delegate_egress_credentials requires a non-empty network.egress_profile", sandboxdriver.ErrNotSupported)
+	}
+
+	var (
+		hasProfile   bool
+		wantRefs     []string
+		readbackRefs []string
+	)
+	if req.Network.EgressProfile != "" {
+		refs, ok, configured := d.resolveEgressProfile(req.Network.EgressProfile)
+		if !ok {
+			return sandboxdriver.CreateSandboxResp{}, fmt.Errorf("%w: unknown network.egress_profile %q (configured profiles: %s)",
+				sandboxdriver.ErrNotSupported, req.Network.EgressProfile, strings.Join(configured, ", "))
+		}
+		hasProfile = true
+		wantRefs = refs
+		readbackRefs = cloneNonNilStrings(refs)
 	}
 
 	realized := strings.TrimSpace(d.cfg.ReportedIsolation)
@@ -440,6 +499,20 @@ func (d *Driver) CreateSandbox(_ context.Context, req sandboxdriver.CreateSandbo
 		}
 	}
 
+	if hasProfile {
+		if d.cfg.FaultEgressReadbackMismatch {
+			readbackRefs = []string{"tampered-policy@999"}
+		} else if d.cfg.FaultEgressReadbackRefs != nil {
+			readbackRefs = cloneNonNilStrings(d.cfg.FaultEgressReadbackRefs)
+		}
+		if !policyRefsMatch(wantRefs, readbackRefs) {
+			d.mu.Unlock()
+			_ = os.RemoveAll(baseDir)
+			return sandboxdriver.CreateSandboxResp{}, fmt.Errorf("network egress fail-closed: profile %q requested external_access=%v, read back %v (sandbox destroyed)",
+				req.Network.EgressProfile, wantRefs, readbackRefs)
+		}
+	}
+
 	cleanEnv, _ := sandboxdriver.SanitizeSandboxEnv(req.Env)
 	createdAt := d.cfg.Now().UTC()
 	sbLabels := map[string]string{
@@ -457,6 +530,7 @@ func (d *Driver) CreateSandbox(_ context.Context, req sandboxdriver.CreateSandbo
 		remoteRef:                 "remote://" + d.cfg.DriverName + "/" + sbID,
 		realizedIsolation:         realized,
 		egressProfile:             req.Network.EgressProfile,
+		effectivePolicyRefs:       cloneNonNilStrings(readbackRefs),
 		delegateEgressCredentials: req.Network.DelegateEgressCredentials,
 		baseDir:                   baseDir,
 		workDir:                   workDir,
@@ -493,6 +567,15 @@ func (d *Driver) CreateSandbox(_ context.Context, req sandboxdriver.CreateSandbo
 		}
 	}
 
+	var effEgress *sandboxdriver.EffectiveEgress
+	if hasProfile {
+		effEgress = &sandboxdriver.EffectiveEgress{
+			Profile:    sb.egressProfile,
+			Mode:       "node_gateway",
+			PolicyRefs: cloneNonNilStrings(sb.effectivePolicyRefs),
+		}
+	}
+
 	return sandboxdriver.CreateSandboxResp{
 		SandboxID:         sb.id,
 		RealizedIsolation: sb.realizedIsolation,
@@ -500,6 +583,7 @@ func (d *Driver) CreateSandbox(_ context.Context, req sandboxdriver.CreateSandbo
 		RemoteRef:         sb.remoteRef,
 		WorkDir:           ".",
 		Attestation:       att,
+		EffectiveEgress:   effEgress,
 	}, nil
 }
 
@@ -512,6 +596,39 @@ func (d *Driver) SandboxEgressProfile(sandboxID string) (string, bool) {
 		return "", false
 	}
 	return sb.egressProfile, true
+}
+
+// SandboxEffectivePolicyRefs returns the recorded effective egress policy refs for sandboxID.
+func (d *Driver) SandboxEffectivePolicyRefs(sandboxID string) ([]string, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	sb, ok := d.sandboxes[strings.TrimSpace(sandboxID)]
+	if !ok {
+		return nil, false
+	}
+	return cloneNonNilStrings(sb.effectivePolicyRefs), true
+}
+
+// SetEgressProfileRefs updates or removes a named egress profile mapping on the fake driver
+// (primarily for testing reattach mismatch when a profile's refs change across daemon restart).
+func (d *Driver) SetEgressProfileRefs(profile string, refs []string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.egressProfiles == nil {
+		d.egressProfiles = make(map[string][]string)
+	}
+	if refs == nil {
+		delete(d.egressProfiles, profile)
+		return
+	}
+	d.egressProfiles[profile] = cloneNonNilStrings(refs)
+}
+
+// ActiveSandboxCount returns the number of currently tracked sandboxes.
+func (d *Driver) ActiveSandboxCount() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return len(d.sandboxes)
 }
 
 // SandboxDelegateEgressCredentials returns whether sandboxID requested delegated egress credentials.
@@ -586,11 +703,64 @@ func (d *Driver) SandboxStatus(_ context.Context, req sandboxdriver.StatusSandbo
 			VerifiedAt:  time.Now().UTC(),
 		}
 	}
+	var effEgress *sandboxdriver.EffectiveEgress
+	checkProfile := strings.TrimSpace(req.EgressProfile)
+	if checkProfile == "" {
+		checkProfile = sb.egressProfile
+	}
+	if checkProfile != "" || d.cfg.FaultStatusEgressMismatch {
+		gotRefs := cloneNonNilStrings(sb.effectivePolicyRefs)
+		effEgress = &sandboxdriver.EffectiveEgress{
+			Profile:    checkProfile,
+			Mode:       "node_gateway",
+			PolicyRefs: gotRefs,
+		}
+		if d.cfg.FaultStatusEgressMismatch {
+			reason := fmt.Sprintf("reattach egress mismatch: simulated readback drift for profile %q", checkProfile)
+			effEgress.Mismatch = true
+			effEgress.MismatchReason = reason
+			return sandboxdriver.StatusSandboxResp{
+				SandboxID:       sb.id,
+				State:           sandboxdriver.StateUnknown,
+				Detail:          reason,
+				ObservedAt:      time.Now().UTC(),
+				EffectiveEgress: effEgress,
+			}, nil
+		}
+		if req.EgressProfile != "" && len(d.egressProfiles) > 0 {
+			wantRefs, ok, configured := d.resolveEgressProfile(req.EgressProfile)
+			if !ok {
+				reason := fmt.Sprintf("reattach egress mismatch: profile %q is not configured (configured: %s)", req.EgressProfile, strings.Join(configured, ", "))
+				effEgress.Mismatch = true
+				effEgress.MismatchReason = reason
+				return sandboxdriver.StatusSandboxResp{
+					SandboxID:       sb.id,
+					State:           sandboxdriver.StateUnknown,
+					Detail:          reason,
+					ObservedAt:      time.Now().UTC(),
+					EffectiveEgress: effEgress,
+				}, nil
+			}
+			if !policyRefsMatch(wantRefs, gotRefs) {
+				reason := fmt.Sprintf("reattach egress mismatch: profile %q expects external_access=%v, live sandbox has %v", req.EgressProfile, wantRefs, gotRefs)
+				effEgress.Mismatch = true
+				effEgress.MismatchReason = reason
+				return sandboxdriver.StatusSandboxResp{
+					SandboxID:       sb.id,
+					State:           sandboxdriver.StateUnknown,
+					Detail:          reason,
+					ObservedAt:      time.Now().UTC(),
+					EffectiveEgress: effEgress,
+				}, nil
+			}
+		}
+	}
 	return sandboxdriver.StatusSandboxResp{
-		SandboxID:   sb.id,
-		State:       st,
-		ObservedAt:  time.Now().UTC(),
-		Attestation: att,
+		SandboxID:       sb.id,
+		State:           st,
+		ObservedAt:      time.Now().UTC(),
+		Attestation:     att,
+		EffectiveEgress: effEgress,
 	}, nil
 }
 
@@ -793,12 +963,13 @@ func (d *Driver) ResumeSandbox(_ context.Context, req sandboxdriver.ResumeSandbo
 
 func (d *Driver) buildCleanSandboxEnv(sb *fakeSandbox, extra map[string]string) []string {
 	merged := map[string]string{
-		"PATH":   os.Getenv("PATH"),
-		"HOME":   sb.homeDir,
-		"TMPDIR": sb.tmpDir,
-		"LANG":   "C",
-		"LC_ALL": "C",
-		"TERM":   "xterm-256color",
+		"PATH":                os.Getenv("PATH"),
+		"HOME":                sb.homeDir,
+		"TMPDIR":              sb.tmpDir,
+		"LANG":                "C",
+		"LC_ALL":              "C",
+		"TERM":                "xterm-256color",
+		"GIT_TERMINAL_PROMPT": "0",
 	}
 	for k, v := range sb.env {
 		if !sandboxdriver.IsForbiddenSandboxEnvKey(k) && !sandboxdriver.IsForbiddenSandboxEnvValue(v) {
@@ -2534,4 +2705,135 @@ func randomHex(nBytes int) string {
 		return strconv.FormatInt(time.Now().UnixNano(), 16)
 	}
 	return hex.EncodeToString(b)
+}
+
+func cloneNonNilStrings(src []string) []string {
+	out := make([]string, len(src))
+	copy(out, src)
+	return out
+}
+
+func cloneProfileMap(src map[string][]string) map[string][]string {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string][]string, len(src))
+	for k, v := range src {
+		out[k] = cloneNonNilStrings(v)
+	}
+	return out
+}
+
+func (d *Driver) sortedEgressProfileNames() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.egressProfiles) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(d.egressProfiles))
+	for k := range d.egressProfiles {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	return names
+}
+
+func (d *Driver) resolveEgressProfile(profile string) (refs []string, ok bool, configured []string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.egressProfiles) == 0 {
+		return nil, false, nil
+	}
+	configured = make([]string, 0, len(d.egressProfiles))
+	for k := range d.egressProfiles {
+		configured = append(configured, k)
+	}
+	sort.Strings(configured)
+	r, exists := d.egressProfiles[profile]
+	if !exists {
+		return nil, false, configured
+	}
+	return cloneNonNilStrings(r), true, configured
+}
+
+func parseFakeEgressProfiles(raw string) (map[string][]string, error) {
+	out := make(map[string][]string)
+	for _, entry := range strings.Split(raw, ";") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			return nil, fmt.Errorf("invalid --egress-profiles: empty entry in %q", raw)
+		}
+		name, rhs, ok := strings.Cut(entry, "=")
+		if !ok {
+			return nil, fmt.Errorf("invalid --egress-profiles entry %q: expected profile=ref[,ref...]", entry)
+		}
+		name = strings.TrimSpace(name)
+		if name == "" {
+			return nil, fmt.Errorf("invalid --egress-profiles entry %q: empty profile name", entry)
+		}
+		if err := sandboxdriver.ValidateEgressProfile(name); err != nil {
+			return nil, fmt.Errorf("invalid --egress-profiles profile %q: %w", name, err)
+		}
+		if _, dup := out[name]; dup {
+			return nil, fmt.Errorf("invalid --egress-profiles: duplicate profile %q", name)
+		}
+		rhs = strings.TrimSpace(rhs)
+		if rhs == "" {
+			out[name] = []string{}
+			continue
+		}
+		parts := strings.Split(rhs, ",")
+		refs := make([]string, 0, len(parts))
+		for _, p := range parts {
+			ref := strings.TrimSpace(p)
+			if ref == "" {
+				return nil, fmt.Errorf("invalid --egress-profiles entry %q: empty policy ref", entry)
+			}
+			refs = append(refs, ref)
+		}
+		out[name] = refs
+	}
+	return out, nil
+}
+
+func splitFakePolicyRef(ref string) (name, rev string, pinned bool) {
+	if idx := strings.IndexByte(ref, '@'); idx >= 0 {
+		return ref[:idx], ref[idx+1:], true
+	}
+	return ref, "", false
+}
+
+func policyRefsMatch(want, got []string) bool {
+	if len(want) != len(got) {
+		return false
+	}
+	if len(want) == 0 {
+		return true
+	}
+	type parsed struct {
+		rev    string
+		pinned bool
+	}
+	gotByName := make(map[string]parsed, len(got))
+	for _, g := range got {
+		gName, gRev, gPinned := splitFakePolicyRef(strings.TrimSpace(g))
+		if gName == "" {
+			return false
+		}
+		if _, dup := gotByName[gName]; dup {
+			return false
+		}
+		gotByName[gName] = parsed{rev: gRev, pinned: gPinned}
+	}
+	for _, w := range want {
+		wName, wRev, wPinned := splitFakePolicyRef(strings.TrimSpace(w))
+		g, ok := gotByName[wName]
+		if !ok {
+			return false
+		}
+		if wPinned && (!g.pinned || g.rev != wRev) {
+			return false
+		}
+	}
+	return true
 }

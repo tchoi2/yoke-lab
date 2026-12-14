@@ -165,3 +165,69 @@ func TestMainRejectsMissingAttributionEnvWithExitCode2(t *testing.T) {
 		})
 	}
 }
+
+func TestMainEgressProfilesFlagsAndValidation(t *testing.T) {
+	bin := buildDriverBinary(t)
+
+	t.Run("valid_egress_profiles_file_advertises_capabilities", func(t *testing.T) {
+		profFile := filepath.Join(t.TempDir(), "profiles.json")
+		if err := os.WriteFile(profFile, []byte(`{"git-ro":["my-git-ro@3"],"offline":[]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		reqLine := `{"jsonrpc":"2.0","id":1,"method":"driver.handshake","params":{"protocol_version":"tawl.sandbox.driver/v1"}}` + "\n"
+		cmd := exec.Command(bin,
+			"--base-url", "https://sandbox.example.com/v0beta1/sandbox",
+			"--egress-profiles-file", profFile,
+		)
+		cmd.Stdin = strings.NewReader(reqLine)
+		cmd.Env = []string{
+			"PATH=" + os.Getenv("PATH"),
+			"SANDBOX_TEAM=test-team",
+			"SANDBOX_CUSTOMER=test-customer",
+		}
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("driver handshake with --egress-profiles-file failed: %v (stderr=%q)", err, stderr.String())
+		}
+		var env sandboxdriver.WireMessage
+		if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &env); err != nil {
+			t.Fatalf("unmarshal handshake: %v", err)
+		}
+		var hs sandboxdriver.HandshakeResp
+		if err := json.Unmarshal(env.Result, &hs); err != nil {
+			t.Fatalf("unmarshal handshake result: %v", err)
+		}
+		if !hs.Capabilities.NamedEgressProfiles || !hs.Capabilities.EgressCredentialInjection {
+			t.Fatalf("expected named_egress_profiles and egress_credential_injection=true, got %+v", hs.Capabilities)
+		}
+		if strings.Join(hs.EgressProfiles, ",") != "git-ro,offline" {
+			t.Fatalf("EgressProfiles = %v, want [git-ro offline]", hs.EgressProfiles)
+		}
+	})
+
+	t.Run("malformed_egress_profiles_exits_2", func(t *testing.T) {
+		cmd := exec.Command(bin,
+			"--base-url", "https://sandbox.example.com/v0beta1/sandbox",
+			"--egress-profiles", "git-ro=bad@0",
+		)
+		cmd.Stdin = strings.NewReader("")
+		cmd.Env = []string{
+			"PATH=" + os.Getenv("PATH"),
+			"SANDBOX_TEAM=test-team",
+			"SANDBOX_CUSTOMER=test-customer",
+		}
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != exitCodeConfigError {
+			t.Fatalf("malformed --egress-profiles: want exit code %d, got err=%v stderr=%q", exitCodeConfigError, err, stderr.String())
+		}
+		if stdout.Len() != 0 {
+			t.Fatalf("config error must not write to stdout, got %q", stdout.String())
+		}
+	})
+}

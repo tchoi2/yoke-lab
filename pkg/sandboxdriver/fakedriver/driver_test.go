@@ -602,5 +602,85 @@ func TestFakeDriverDisableFlagsAndCapabilityToggles(t *testing.T) {
 		if del, ok := drv.SandboxDelegateEgressCredentials(sb.SandboxID); !ok || !del {
 			t.Fatalf("SandboxDelegateEgressCredentials = (%v, %v), want (true, true)", del, ok)
 		}
+		if sb.EffectiveEgress == nil || sb.EffectiveEgress.Profile != "git-pr" || len(sb.EffectiveEgress.PolicyRefs) != 1 || sb.EffectiveEgress.PolicyRefs[0] != "policy-git-pr@1" {
+			t.Fatalf("unexpected EffectiveEgress: %+v", sb.EffectiveEgress)
+		}
+		if refs, ok := drv.SandboxEffectivePolicyRefs(sb.SandboxID); !ok || len(refs) != 1 || refs[0] != "policy-git-pr@1" {
+			t.Fatalf("SandboxEffectivePolicyRefs = (%v, %v), want ([policy-git-pr@1], true)", refs, ok)
+		}
+	})
+
+	// 3. Configurable profile map, unknown profile rejection, DelegateEgressCredentials without profile,
+	//    fail-closed readback mismatch destroy, and reattach mismatch detection.
+	t.Run("profile_map_readback_mismatch_and_reattach_drift", func(t *testing.T) {
+		cfg := fakedriver.DefaultConfig()
+		cfg.EnableEgressCredentialInjection = true
+		cfg.EgressProfiles = map[string][]string{
+			"git-ro":  {"my-git-ro@3", "my-pkgs"},
+			"offline": {},
+		}
+		drv, err := fakedriver.New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = drv.Close() }()
+
+		// Unknown profile fails closed.
+		if _, err := drv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{
+			MinIsolation: "I3",
+			Network:      sandboxdriver.NetworkConfig{EgressProfile: "missing-profile"},
+		}, nil); !errors.Is(err, sandboxdriver.ErrNotSupported) {
+			t.Fatalf("unknown profile: want ErrNotSupported, got %v", err)
+		}
+
+		// DelegateEgressCredentials without profile fails closed.
+		if _, err := drv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{
+			MinIsolation: "I3",
+			Network:      sandboxdriver.NetworkConfig{DelegateEgressCredentials: true},
+		}, nil); !errors.Is(err, sandboxdriver.ErrNotSupported) {
+			t.Fatalf("DelegateEgressCredentials without profile: want ErrNotSupported, got %v", err)
+		}
+
+		// Known profile succeeds and returns effective refs on create and status.
+		sb, err := drv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{
+			MinIsolation: "I3",
+			Network:      sandboxdriver.NetworkConfig{EgressProfile: "git-ro"},
+		}, nil)
+		if err != nil {
+			t.Fatalf("CreateSandbox(git-ro): %v", err)
+		}
+		if sb.EffectiveEgress == nil || strings.Join(sb.EffectiveEgress.PolicyRefs, ",") != "my-git-ro@3,my-pkgs" {
+			t.Fatalf("unexpected EffectiveEgress: %+v", sb.EffectiveEgress)
+		}
+
+		// Mutating profile refs triggers mismatch on SandboxStatus with EgressProfile.
+		drv.SetEgressProfileRefs("git-ro", []string{"my-git-ro@4", "my-pkgs"})
+		st, err := drv.SandboxStatus(ctx, sandboxdriver.StatusSandboxReq{
+			SandboxID:     sb.SandboxID,
+			RemoteRef:     sb.RemoteRef,
+			EgressProfile: "git-ro",
+		})
+		if err != nil || st.State != sandboxdriver.StateUnknown || st.EffectiveEgress == nil || !st.EffectiveEgress.Mismatch {
+			t.Fatalf("expected egress mismatch on drifted profile, got st=%+v err=%v", st, err)
+		}
+
+		// Readback mismatch fault knob destroys sandbox fail-closed (0 active sandboxes).
+		faultCfg := fakedriver.DefaultConfig()
+		faultCfg.EgressProfiles = map[string][]string{"git-ro": {"my-git-ro@3"}}
+		faultCfg.FaultEgressReadbackMismatch = true
+		faultDrv, err := fakedriver.New(faultCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = faultDrv.Close() }()
+		if _, err := faultDrv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{
+			MinIsolation: "I3",
+			Network:      sandboxdriver.NetworkConfig{EgressProfile: "git-ro"},
+		}, nil); err == nil {
+			t.Fatal("expected FaultEgressReadbackMismatch to fail closed, got nil")
+		}
+		if faultDrv.ActiveSandboxCount() != 0 {
+			t.Fatalf("expected 0 active sandboxes after readback mismatch destroy, got %d", faultDrv.ActiveSandboxCount())
+		}
 	})
 }

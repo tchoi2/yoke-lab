@@ -96,21 +96,24 @@ type Config struct {
 	Client       *scalesandbox.Client      // Optional pre-built SDK client override
 	TokenFile    string                    // Optional rotating bearer token file (--token-file / SANDBOX_API_TOKEN_FILE)
 
-	Team              string
-	Customer          string
-	Product           string
-	RunID             string
-	SandboxType       string // "", "container", "vm", "auto"
-	ContainerImage    string
-	VMImage           string
-	WorkDir           string
-	DefaultEgressMode string // "", "node_gateway"
-	TimeoutSeconds    int
-	ReadyTimeout      time.Duration
-	PollInterval      time.Duration
-	PTYCloseGrace     time.Duration
-	RejectSecretEnv   bool
-	DriverVersion     string
+	Team               string
+	Customer           string
+	Product            string
+	RunID              string
+	SandboxType        string // "", "container", "vm", "auto"
+	ContainerImage     string
+	VMImage            string
+	WorkDir            string
+	DefaultEgressMode  string              // "", "node_gateway"
+	EgressProfilesRaw  string              // Raw TAWL_ARP_EGRESS_PROFILES / --egress-profiles string
+	EgressProfilesFile string              // Optional TAWL_ARP_EGRESS_PROFILES_FILE / --egress-profiles-file JSON path
+	EgressProfiles     map[string][]string // Optional direct profile->refs map (validated at startup)
+	TimeoutSeconds     int
+	ReadyTimeout       time.Duration
+	PollInterval       time.Duration
+	PTYCloseGrace      time.Duration
+	RejectSecretEnv    bool
+	DriverVersion      string
 
 	Now    func() time.Time
 	Stderr io.Writer
@@ -134,21 +137,23 @@ func ConfigFromEnv() (Config, error) {
 	}
 
 	return Config{
-		ClientConfig:      sdkCfg,
-		TokenFile:         strings.TrimSpace(os.Getenv("SANDBOX_API_TOKEN_FILE")),
-		Team:              strings.TrimSpace(os.Getenv("SANDBOX_TEAM")),
-		Customer:          strings.TrimSpace(os.Getenv("SANDBOX_CUSTOMER")),
-		Product:           strings.TrimSpace(os.Getenv("SANDBOX_PRODUCT")),
-		RunID:             strings.TrimSpace(os.Getenv("TAWL_ARP_RUN_ID")),
-		SandboxType:       strings.ToLower(strings.TrimSpace(os.Getenv("TAWL_ARP_SANDBOX_TYPE"))),
-		ContainerImage:    strings.TrimSpace(os.Getenv("TAWL_ARP_IMAGE")),
-		VMImage:           strings.TrimSpace(os.Getenv("TAWL_ARP_VM_IMAGE")),
-		WorkDir:           strings.TrimSpace(os.Getenv("TAWL_ARP_WORK_DIR")),
-		DefaultEgressMode: strings.ToLower(strings.TrimSpace(os.Getenv("TAWL_ARP_EGRESS_MODE"))),
-		TimeoutSeconds:    timeoutSec,
-		ReadyTimeout:      readyTimeout,
-		RejectSecretEnv:   rejectSecret,
-		Stderr:            os.Stderr,
+		ClientConfig:       sdkCfg,
+		TokenFile:          strings.TrimSpace(os.Getenv("SANDBOX_API_TOKEN_FILE")),
+		Team:               strings.TrimSpace(os.Getenv("SANDBOX_TEAM")),
+		Customer:           strings.TrimSpace(os.Getenv("SANDBOX_CUSTOMER")),
+		Product:            strings.TrimSpace(os.Getenv("SANDBOX_PRODUCT")),
+		RunID:              strings.TrimSpace(os.Getenv("TAWL_ARP_RUN_ID")),
+		SandboxType:        strings.ToLower(strings.TrimSpace(os.Getenv("TAWL_ARP_SANDBOX_TYPE"))),
+		ContainerImage:     strings.TrimSpace(os.Getenv("TAWL_ARP_IMAGE")),
+		VMImage:            strings.TrimSpace(os.Getenv("TAWL_ARP_VM_IMAGE")),
+		WorkDir:            strings.TrimSpace(os.Getenv("TAWL_ARP_WORK_DIR")),
+		DefaultEgressMode:  strings.ToLower(strings.TrimSpace(os.Getenv("TAWL_ARP_EGRESS_MODE"))),
+		EgressProfilesRaw:  strings.TrimSpace(os.Getenv("TAWL_ARP_EGRESS_PROFILES")),
+		EgressProfilesFile: strings.TrimSpace(os.Getenv("TAWL_ARP_EGRESS_PROFILES_FILE")),
+		TimeoutSeconds:     timeoutSec,
+		ReadyTimeout:       readyTimeout,
+		RejectSecretEnv:    rejectSecret,
+		Stderr:             os.Stderr,
 	}, nil
 }
 
@@ -160,13 +165,14 @@ type trackedPTY struct {
 }
 
 type trackedSandbox struct {
-	id          string
-	remoteRef   string
-	workDir     string
-	sandboxType scalesandbox.SandboxType
-	attestation *scalesandbox.Attestation
-	createEnv   map[string]string
-	dp          *scalesandbox.DataPlane
+	id            string
+	remoteRef     string
+	workDir       string
+	sandboxType   scalesandbox.SandboxType
+	egressProfile string
+	attestation   *scalesandbox.Attestation
+	createEnv     map[string]string
+	dp            *scalesandbox.DataPlane
 
 	ptyMu sync.Mutex
 	ptys  map[string]*trackedPTY
@@ -176,23 +182,25 @@ type trackedSandbox struct {
 // protocol translator strictly on top of *scalesandbox.Client and
 // *scalesandbox.DataPlane.
 type ARPDriver struct {
-	cfg           Config
-	runIDOrigin   string
-	mode          string // "container", "vm", "auto"
-	isolationList []string
-	client        *scalesandbox.Client
-	now           func() time.Time
-	stderrMu      sync.Mutex
-	stderr        io.Writer
-	ptySeq        atomic.Uint64
+	cfg            Config
+	runIDOrigin    string
+	mode           string // "container", "vm", "auto"
+	isolationList  []string
+	egressProfiles map[string][]string
+	client         *scalesandbox.Client
+	now            func() time.Time
+	stderrMu       sync.Mutex
+	stderr         io.Writer
+	ptySeq         atomic.Uint64
 
 	mu        sync.Mutex
 	sandboxes map[string]*trackedSandbox
 	destroyed map[string]bool
 	closeOnce sync.Once
 
-	// Unexported test-only mutant seam for R7 ownership-label verification test.
-	testMutantSkipReattachLabels bool
+	// Unexported test-only mutant seams for security invariant tests.
+	testMutantSkipReattachLabels                bool
+	testMutantKeepSandboxOnEgressReadbackFailed bool
 }
 
 var (
@@ -249,6 +257,11 @@ func NewARPDriver(cfg Config) (*ARPDriver, error) {
 		return nil, fmt.Errorf("unsupported TAWL_ARP_EGRESS_MODE %q (only \"node_gateway\" or empty is supported)", cfg.DefaultEgressMode)
 	}
 
+	egressProfiles, err := resolveConfigEgressProfiles(cfg)
+	if err != nil {
+		return nil, err
+	}
+
 	mode, isoList, err := resolveDriverMode(cfg.SandboxType, cfg.VMImage)
 	if err != nil {
 		return nil, err
@@ -264,14 +277,15 @@ func NewARPDriver(cfg Config) (*ARPDriver, error) {
 	}
 
 	d := &ARPDriver{
-		cfg:           cfg,
-		runIDOrigin:   runIDOrigin,
-		mode:          mode,
-		isolationList: isoList,
-		now:           nowFn,
-		stderr:        stderr,
-		sandboxes:     make(map[string]*trackedSandbox),
-		destroyed:     make(map[string]bool),
+		cfg:            cfg,
+		runIDOrigin:    runIDOrigin,
+		mode:           mode,
+		isolationList:  isoList,
+		egressProfiles: egressProfiles,
+		now:            nowFn,
+		stderr:         stderr,
+		sandboxes:      make(map[string]*trackedSandbox),
+		destroyed:      make(map[string]bool),
 	}
 
 	if cfg.Client != nil {
@@ -332,25 +346,29 @@ func (d *ARPDriver) Handshake(_ context.Context, req sandboxdriver.HandshakeReq)
 		return sandboxdriver.HandshakeResp{}, fmt.Errorf("%w: got %q, want %q", sandboxdriver.ErrUnsupportedVersion, req.ProtocolVersion, sandboxdriver.ProtocolVersion)
 	}
 	levels := append([]string(nil), d.isolationList...)
+	hasProfiles := len(d.egressProfiles) > 0
 	return sandboxdriver.HandshakeResp{
 		ProtocolVersion: sandboxdriver.ProtocolVersion,
 		Name:            DriverName,
 		DriverVersion:   d.cfg.DriverVersion,
 		IsolationLevels: levels,
 		Capabilities: sandboxdriver.Capabilities{
-			Exec:          true,
-			Upload:        true,
-			Download:      true,
-			Manifest:      true,
-			SandboxList:   true,
-			PTY:           true,
-			SuspendResume: false,
-			PushState:     false,
-			PathPolicy:    sandboxdriver.PathPolicyNone,
+			Exec:                      true,
+			Upload:                    true,
+			Download:                  true,
+			Manifest:                  true,
+			SandboxList:               true,
+			PTY:                       true,
+			SuspendResume:             false,
+			PushState:                 false,
+			NamedEgressProfiles:       hasProfiles,
+			EgressCredentialInjection: hasProfiles,
+			PathPolicy:                sandboxdriver.PathPolicyNone,
 		},
 		KeepaliveIntervalSec: DefaultKeepaliveIntervalSec,
 		DriverRunID:          sanitizeK8sLabelValue(d.cfg.RunID),
 		DriverRunIDOrigin:    d.runIDOrigin,
+		EgressProfiles:       d.sortedEgressProfileNames(),
 	}, nil
 }
 
@@ -367,15 +385,45 @@ func (d *ARPDriver) CreateSandbox(ctx context.Context, req sandboxdriver.CreateS
 	if len(req.Network.AllowedDomains) > 0 {
 		return sandboxdriver.CreateSandboxResp{}, fmt.Errorf("%w: dynamic allowed_domains cannot be enforced by ARP sandbox create without matching pre-authored outbound policies (fail-closed)", sandboxdriver.ErrNotSupported)
 	}
-	if req.Network.EgressProfile != "" {
-		return sandboxdriver.CreateSandboxResp{}, fmt.Errorf("%w: network.egress_profile is not supported (named_egress_profiles capability not advertised)", sandboxdriver.ErrNotSupported)
+	if err := sandboxdriver.ValidateEgressProfile(req.Network.EgressProfile); err != nil {
+		return sandboxdriver.CreateSandboxResp{}, err
 	}
+	hasProfiles := len(d.egressProfiles) > 0
 	if req.Network.DelegateEgressCredentials {
-		return sandboxdriver.CreateSandboxResp{}, fmt.Errorf("%w: network.delegate_egress_credentials is not supported (egress_credential_injection capability not advertised)", sandboxdriver.ErrNotSupported)
+		if !hasProfiles {
+			return sandboxdriver.CreateSandboxResp{}, fmt.Errorf("%w: network.delegate_egress_credentials is not supported (egress_credential_injection capability not advertised)", sandboxdriver.ErrNotSupported)
+		}
+		if req.Network.EgressProfile == "" {
+			return sandboxdriver.CreateSandboxResp{}, fmt.Errorf("%w: network.delegate_egress_credentials requires a non-empty network.egress_profile", sandboxdriver.ErrNotSupported)
+		}
 	}
-	wantNodeGateway := req.Network.BlockDirectEgress || d.cfg.DefaultEgressMode == "node_gateway"
+
+	var (
+		attachedProfile string
+		wantPolicyRefs  []string
+		hasProfile      bool
+	)
+	if req.Network.EgressProfile != "" {
+		if !hasProfiles {
+			return sandboxdriver.CreateSandboxResp{}, fmt.Errorf("%w: network.egress_profile is not supported (named_egress_profiles capability not advertised)", sandboxdriver.ErrNotSupported)
+		}
+		refs, ok := d.egressProfiles[req.Network.EgressProfile]
+		if !ok {
+			return sandboxdriver.CreateSandboxResp{}, fmt.Errorf("%w: unknown network.egress_profile %q (configured profiles: %s)",
+				sandboxdriver.ErrNotSupported, req.Network.EgressProfile, strings.Join(d.sortedEgressProfileNames(), ", "))
+		}
+		attachedProfile = req.Network.EgressProfile
+		wantPolicyRefs = make([]string, len(refs))
+		copy(wantPolicyRefs, refs)
+		hasProfile = true
+	}
+
+	wantNodeGateway := req.Network.BlockDirectEgress || d.cfg.DefaultEgressMode == "node_gateway" || hasProfile
 	if req.Network.BlockDirectEgress && targetType == scalesandbox.SandboxTypeVM {
 		return sandboxdriver.CreateSandboxResp{}, fmt.Errorf("%w: block_direct_egress cannot be guaranteed fail-closed on ARP VM sandboxes (no node_gateway egress_mode toggle)", sandboxdriver.ErrNotSupported)
+	}
+	if hasProfile && len(wantPolicyRefs) == 0 && targetType == scalesandbox.SandboxTypeVM {
+		return sandboxdriver.CreateSandboxResp{}, fmt.Errorf("%w: deny-all egress_profile %q (empty policy refs) cannot be guaranteed fail-closed on ARP VM sandboxes (no node_gateway egress_mode toggle)", sandboxdriver.ErrNotSupported, attachedProfile)
 	}
 
 	// 2. Validate compute limits, work_dir, and caller-supplied env; reserve sandbox_id.
@@ -393,6 +441,7 @@ func (d *ARPDriver) CreateSandbox(ctx context.Context, req sandboxdriver.CreateS
 	if err != nil {
 		return sandboxdriver.CreateSandboxResp{}, err
 	}
+	cleanEnv = ensureGitTerminalPromptDisabled(cleanEnv)
 
 	sbID := strings.TrimSpace(req.SandboxID)
 	if sbID == "" {
@@ -455,6 +504,9 @@ func (d *ARPDriver) CreateSandbox(ctx context.Context, req sandboxdriver.CreateS
 		if wantNodeGateway {
 			containerReq.EgressMode = scalesandbox.Ptr(scalesandbox.ContainerEgressModeNodeGateway)
 		}
+		if hasProfile {
+			containerReq.ExternalAccess = scalesandbox.ContainerExternalAccessRefs(wantPolicyRefs...)
+		}
 		created, err = d.client.CreateContainerSandbox(ctx, containerReq)
 	} else {
 		vmReq := &scalesandbox.VMSandboxCreate{
@@ -467,10 +519,13 @@ func (d *ARPDriver) CreateSandbox(ctx context.Context, req sandboxdriver.CreateS
 			Env:          envPtr,
 			Labels:       scalesandbox.Ptr(labels),
 		}
+		if hasProfile {
+			vmReq.ExternalAccess = scalesandbox.VMExternalAccessRefs(wantPolicyRefs...)
+		}
 		created, err = d.client.CreateVMSandbox(ctx, vmReq)
 	}
 	if err != nil {
-		return sandboxdriver.CreateSandboxResp{}, fmt.Errorf("arp create sandbox: %w", err)
+		return sandboxdriver.CreateSandboxResp{}, formatARPCreateError(err)
 	}
 	remoteID := strings.TrimSpace(created.ID)
 	if remoteID == "" {
@@ -498,14 +553,45 @@ func (d *ARPDriver) CreateSandbox(ctx context.Context, req sandboxdriver.CreateS
 		return sandboxdriver.CreateSandboxResp{}, err
 	}
 
-	// 6. Verify container node-gateway readback fail-closed.
-	if targetType == scalesandbox.SandboxTypeContainer && wantNodeGateway {
-		gotEgressMode := derefString(readyResp.EgressMode)
-		if strings.ToLower(strings.TrimSpace(gotEgressMode)) != "node_gateway" {
-			return sandboxdriver.CreateSandboxResp{}, fmt.Errorf("network egress fail-closed: requested egress_mode=\"node_gateway\", read back %q (sandbox destroyed)", gotEgressMode)
+	// 6. Verify egress readback fail-closed (external_access + container node_gateway).
+	// Wrap readback mismatches in ErrNotSupported so orchestrator auto-retry treats them
+	// as permanent/non-retryable rather than looping create->destroy. Reap explicitly
+	// here so the error reports "(sandbox destroyed)" only when DeleteSandbox succeeds.
+	reapOnEgressMismatch := func(skipReap bool) string {
+		committed = true
+		if skipReap {
+			return "sandbox kept by test mutant"
+		}
+		delCtx, cancel := context.WithTimeout(context.Background(), defaultDeleteCallTimeout)
+		defer cancel()
+		if _, derr := d.client.DeleteSandbox(delCtx, remoteID); derr != nil {
+			d.logf("tawl-arp-driver: failed to reap unverified sandbox %s: %v\n", remoteID, derr)
+			return fmt.Sprintf("sandbox destroy failed: %v", derr)
+		}
+		return "sandbox destroyed"
+	}
+
+	var effectiveEgress *sandboxdriver.EffectiveEgress
+	gotEgressMode := strings.ToLower(strings.TrimSpace(derefString(readyResp.EgressMode)))
+	if hasProfile {
+		gotRefs, rerr := verifyEgressReadback(attachedProfile, targetType, wantPolicyRefs, gotEgressMode, readyResp.ExternalAccess)
+		if rerr != nil {
+			reapNote := reapOnEgressMismatch(d.testMutantKeepSandboxOnEgressReadbackFailed)
+			return sandboxdriver.CreateSandboxResp{}, fmt.Errorf("%w: network egress fail-closed: %v (%s)", sandboxdriver.ErrNotSupported, rerr, reapNote)
+		}
+		effectiveEgress = &sandboxdriver.EffectiveEgress{
+			Profile:    attachedProfile,
+			Mode:       gotEgressMode,
+			PolicyRefs: gotRefs,
+		}
+	} else if targetType == scalesandbox.SandboxTypeContainer && wantNodeGateway {
+		if gotEgressMode != "node_gateway" {
+			reapNote := reapOnEgressMismatch(false)
+			return sandboxdriver.CreateSandboxResp{}, fmt.Errorf("%w: network egress fail-closed: requested egress_mode=\"node_gateway\", read back %q (%s)", sandboxdriver.ErrNotSupported, derefString(readyResp.EgressMode), reapNote)
 		}
 		if req.Network.BlockDirectEgress && readyResp.ExternalAccess != nil && len(*readyResp.ExternalAccess) > 0 {
-			return sandboxdriver.CreateSandboxResp{}, fmt.Errorf("network egress fail-closed: block_direct_egress requested with no allowed domains, but read back external_access=%v (sandbox destroyed)", *readyResp.ExternalAccess)
+			reapNote := reapOnEgressMismatch(false)
+			return sandboxdriver.CreateSandboxResp{}, fmt.Errorf("%w: network egress fail-closed: block_direct_egress requested with no allowed domains, but read back external_access=%v (%s)", sandboxdriver.ErrNotSupported, *readyResp.ExternalAccess, reapNote)
 		}
 	}
 
@@ -529,14 +615,15 @@ func (d *ARPDriver) CreateSandbox(ctx context.Context, req sandboxdriver.CreateS
 	}
 
 	sb := &trackedSandbox{
-		id:          sbID,
-		remoteRef:   remoteID,
-		workDir:     workDir,
-		sandboxType: targetType,
-		attestation: sdkAtt,
-		createEnv:   maps.Clone(cleanEnv),
-		dp:          dp,
-		ptys:        make(map[string]*trackedPTY),
+		id:            sbID,
+		remoteRef:     remoteID,
+		workDir:       workDir,
+		sandboxType:   targetType,
+		egressProfile: attachedProfile,
+		attestation:   sdkAtt,
+		createEnv:     maps.Clone(cleanEnv),
+		dp:            dp,
+		ptys:          make(map[string]*trackedPTY),
 	}
 	d.mu.Lock()
 	if _, dup := d.sandboxes[sbID]; dup {
@@ -555,6 +642,7 @@ func (d *ARPDriver) CreateSandbox(ctx context.Context, req sandboxdriver.CreateS
 		RemoteRef:         remoteID,
 		WorkDir:           workDir,
 		Attestation:       wireAttestation(sdkAtt),
+		EffectiveEgress:   effectiveEgress,
 	}, nil
 }
 
@@ -666,10 +754,13 @@ func wireAttestation(a *scalesandbox.Attestation) *sandboxdriver.Attestation {
 // SandboxStatus queries ARP Control Plane GET /{id}, refreshes control-plane
 // isolation attestation via scalesandbox.Reattest, and maps to canonical states.
 func (d *ARPDriver) SandboxStatus(ctx context.Context, req sandboxdriver.StatusSandboxReq) (sandboxdriver.StatusSandboxResp, error) {
+	if err := sandboxdriver.ValidateEgressProfile(req.EgressProfile); err != nil {
+		return sandboxdriver.StatusSandboxResp{}, err
+	}
 	sb, err := d.lookupSandbox(req.SandboxID)
 	if err != nil {
 		if errors.Is(err, sandboxdriver.ErrNotFound) && strings.TrimSpace(req.RemoteRef) != "" {
-			return d.reattachSandboxStatus(ctx, strings.TrimSpace(req.SandboxID), strings.TrimSpace(req.RemoteRef))
+			return d.reattachSandboxStatus(ctx, strings.TrimSpace(req.SandboxID), strings.TrimSpace(req.RemoteRef), strings.TrimSpace(req.EgressProfile))
 		}
 		return sandboxdriver.StatusSandboxResp{}, err
 	}
@@ -700,11 +791,27 @@ func (d *ARPDriver) SandboxStatus(ctx context.Context, req sandboxdriver.StatusS
 		}, nil
 	}
 
+	checkProfile := strings.TrimSpace(req.EgressProfile)
+	if checkProfile == "" {
+		checkProfile = sb.egressProfile
+	}
+	effEgress := d.evaluateStatusEgress(checkProfile, sb.sandboxType, resp)
+	if state == sandboxdriver.StateRunning && effEgress != nil && effEgress.Mismatch {
+		return sandboxdriver.StatusSandboxResp{
+			SandboxID:       sb.id,
+			State:           sandboxdriver.StateUnknown,
+			Detail:          effEgress.MismatchReason,
+			ObservedAt:      now,
+			EffectiveEgress: effEgress,
+		}, nil
+	}
+
 	out := sandboxdriver.StatusSandboxResp{
-		SandboxID:  sb.id,
-		State:      state,
-		Detail:     derefString(resp.StatusMessage),
-		ObservedAt: now,
+		SandboxID:       sb.id,
+		State:           state,
+		Detail:          derefString(resp.StatusMessage),
+		ObservedAt:      now,
+		EffectiveEgress: effEgress,
 	}
 	if attErr == nil {
 		out.Attestation = wireAttestation(nextAtt)
@@ -738,12 +845,59 @@ func decodeWorkDirLabel(val string) (string, error) {
 	return ValidateWorkDir(string(raw))
 }
 
+func (d *ARPDriver) evaluateStatusEgress(profile string, targetType scalesandbox.SandboxType, resp *scalesandbox.SandboxResponse) *sandboxdriver.EffectiveEgress {
+	gotMode := strings.ToLower(strings.TrimSpace(derefString(resp.EgressMode)))
+	gotRefs := []string{}
+	if resp.ExternalAccess != nil && len(*resp.ExternalAccess) > 0 {
+		gotRefs = make([]string, len(*resp.ExternalAccess))
+		copy(gotRefs, *resp.ExternalAccess)
+	}
+	if profile == "" {
+		if gotMode == "" && resp.ExternalAccess == nil {
+			return nil
+		}
+		return &sandboxdriver.EffectiveEgress{
+			Mode:       gotMode,
+			PolicyRefs: gotRefs,
+		}
+	}
+	wantRefs, ok := d.egressProfiles[profile]
+	if !ok {
+		configured := strings.Join(d.sortedEgressProfileNames(), ", ")
+		if configured == "" {
+			configured = "none"
+		}
+		return &sandboxdriver.EffectiveEgress{
+			Profile:        profile,
+			Mode:           gotMode,
+			PolicyRefs:     gotRefs,
+			Mismatch:       true,
+			MismatchReason: fmt.Sprintf("reattach egress mismatch: profile %q is not configured on driver (configured: %s)", profile, configured),
+		}
+	}
+	if _, err := verifyEgressReadback(profile, targetType, wantRefs, gotMode, resp.ExternalAccess); err != nil {
+		return &sandboxdriver.EffectiveEgress{
+			Profile:        profile,
+			Mode:           gotMode,
+			PolicyRefs:     gotRefs,
+			Mismatch:       true,
+			MismatchReason: fmt.Sprintf("reattach egress mismatch: %v", err),
+		}
+	}
+	return &sandboxdriver.EffectiveEgress{
+		Profile:    profile,
+		Mode:       gotMode,
+		PolicyRefs: gotRefs,
+	}
+}
+
 // reattachSandboxStatus queries the ARP control plane by persisted RemoteRef when a freshly
 // started driver subprocess has no in-memory tracking entry for sbID (e.g. after a hard daemon
 // crash or leader failover). It verifies ownership labels (tawl-driver=true and tawl-sandbox-id),
 // restores the original persisted workDir from tawl-workdir, checks control-plane attestation,
-// and connects DataPlane strictly when StateRunning (never registering a nil DataPlane).
-func (d *ARPDriver) reattachSandboxStatus(ctx context.Context, sbID, remoteRef string) (sandboxdriver.StatusSandboxResp, error) {
+// verifies live egress readback against expectedProfile's current refs, and connects DataPlane
+// strictly when StateRunning (never registering a nil DataPlane or mismatched egress sandbox).
+func (d *ARPDriver) reattachSandboxStatus(ctx context.Context, sbID, remoteRef, expectedProfile string) (sandboxdriver.StatusSandboxResp, error) {
 	d.mu.Lock()
 	wasDestroyed := d.destroyed[sbID]
 	d.mu.Unlock()
@@ -812,6 +966,18 @@ func (d *ARPDriver) reattachSandboxStatus(ctx context.Context, sbID, remoteRef s
 		}, nil
 	}
 
+	// Verify live egress readback against expectedProfile's current refs before adopting!
+	effEgress := d.evaluateStatusEgress(expectedProfile, targetType, resp)
+	if state == sandboxdriver.StateRunning && effEgress != nil && effEgress.Mismatch {
+		return sandboxdriver.StatusSandboxResp{
+			SandboxID:       sbID,
+			State:           sandboxdriver.StateUnknown,
+			Detail:          effEgress.MismatchReason,
+			ObservedAt:      now,
+			EffectiveEgress: effEgress,
+		}, nil
+	}
+
 	// R7: ONLY register when StateRunning with a valid non-nil DataPlane client (never register dp=nil).
 	if state == sandboxdriver.StateRunning {
 		dp, dpErr := d.client.DataPlane(resp)
@@ -824,13 +990,14 @@ func (d *ARPDriver) reattachSandboxStatus(ctx context.Context, sbID, remoteRef s
 			}, nil
 		}
 		sb := &trackedSandbox{
-			id:          sbID,
-			remoteRef:   remoteRef,
-			workDir:     workDir,
-			sandboxType: targetType,
-			attestation: sdkAtt,
-			dp:          dp,
-			ptys:        make(map[string]*trackedPTY),
+			id:            sbID,
+			remoteRef:     remoteRef,
+			workDir:       workDir,
+			sandboxType:   targetType,
+			egressProfile: expectedProfile,
+			attestation:   sdkAtt,
+			dp:            dp,
+			ptys:          make(map[string]*trackedPTY),
 		}
 		d.mu.Lock()
 		if _, exists := d.sandboxes[sbID]; !exists && !d.destroyed[sbID] {
@@ -840,10 +1007,11 @@ func (d *ARPDriver) reattachSandboxStatus(ctx context.Context, sbID, remoteRef s
 	}
 
 	out := sandboxdriver.StatusSandboxResp{
-		SandboxID:  sbID,
-		State:      state,
-		Detail:     derefString(resp.StatusMessage),
-		ObservedAt: now,
+		SandboxID:       sbID,
+		State:           state,
+		Detail:          derefString(resp.StatusMessage),
+		ObservedAt:      now,
+		EffectiveEgress: effEgress,
 	}
 	if attErr == nil {
 		out.Attestation = wireAttestation(sdkAtt)
@@ -1104,7 +1272,7 @@ func (d *ARPDriver) ExecRun(ctx context.Context, req sandboxdriver.ExecRunReq) (
 
 	res, err := sb.dp.Exec(ctx, scalesandbox.ExecRequest{
 		Argv:           req.Argv,
-		Env:            mergeStringMaps(sb.createEnv, callerEnv),
+		Env:            ensureGitTerminalPromptDisabled(mergeStringMaps(sb.createEnv, callerEnv)),
 		WorkingDir:     absCwd,
 		Stdin:          stdinBytes,
 		Timeout:        time.Duration(req.TimeoutMS) * time.Millisecond,
@@ -1396,10 +1564,7 @@ func (d *ARPDriver) PTYOpen(ctx context.Context, req sandboxdriver.PTYOpenReq, n
 	if err != nil {
 		return sandboxdriver.PTYOpenResp{}, err
 	}
-	mergedEnv := mergeStringMaps(sb.createEnv, callerEnv)
-	if mergedEnv == nil {
-		mergedEnv = map[string]string{}
-	}
+	mergedEnv := ensureGitTerminalPromptDisabled(mergeStringMaps(sb.createEnv, callerEnv))
 	if _, ok := mergedEnv["TERM"]; !ok {
 		mergedEnv["TERM"] = defaultPTYTerm
 	}

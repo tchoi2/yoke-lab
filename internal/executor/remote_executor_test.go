@@ -206,3 +206,61 @@ func TestRemoteExecutorSIGKILLDriverFailsClosed(t *testing.T) {
 		t.Fatalf("Read after SIGKILL: want ErrDriverLost, got %v", err)
 	}
 }
+
+func TestRemoteExecutorSetsGitTerminalPromptZero(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	bin := buildFakeDriverBin(t)
+	cli, err := sandboxdriver.StartClient(ctx, sandboxdriver.ClientConfig{
+		Command:          bin,
+		DisableKeepalive: true,
+	})
+	if err != nil {
+		t.Fatalf("StartClient: %v", err)
+	}
+	t.Cleanup(func() { _ = cli.Close() })
+
+	if _, err := cli.Handshake(ctx); err != nil {
+		t.Fatalf("Handshake: %v", err)
+	}
+	sb, err := cli.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I3"})
+	if err != nil {
+		t.Fatalf("CreateSandbox: %v", err)
+	}
+	ex, err := executor.NewRemoteExecutor(cli, sb.SandboxID)
+	if err != nil {
+		t.Fatalf("NewRemoteExecutor: %v", err)
+	}
+
+	callerEnv := map[string]string{"TAWL_BENIGN": "1"}
+	execResp, err := ex.Exec(ctx, executor.ExecReq{
+		Argv: []string{"/bin/sh", "-c", "env"},
+		Env:  callerEnv,
+	})
+	if err != nil || execResp.ExitCode != 0 {
+		t.Fatalf("Exec env: resp=%+v err=%v", execResp, err)
+	}
+	if _, mutated := callerEnv["GIT_TERMINAL_PROMPT"]; mutated {
+		t.Fatalf("Exec must not mutate caller Env map: %v", callerEnv)
+	}
+	if !strings.Contains(execResp.Stdout, "GIT_TERMINAL_PROMPT=0") {
+		t.Fatalf("expected GIT_TERMINAL_PROMPT=0 in RemoteExecutor.Exec env, got:\n%s", execResp.Stdout)
+	}
+	if strings.Contains(execResp.Stdout, "credential.helper") {
+		t.Fatalf("must not set any git credential helper in sandbox env, got:\n%s", execResp.Stdout)
+	}
+
+	ptyStream, err := ex.PTYAttach(ctx, executor.PTYAttachReq{
+		Argv: []string{"/bin/sh", "-c", "echo GTP=$GIT_TERMINAL_PROMPT; exit 0"},
+		Env:  callerEnv,
+	})
+	if err != nil {
+		t.Fatalf("PTYAttach: %v", err)
+	}
+	defer func() { _ = ptyStream.Close() }()
+	outBytes, _ := io.ReadAll(ptyStream)
+	if !strings.Contains(string(outBytes), "GTP=0") {
+		t.Fatalf("expected GIT_TERMINAL_PROMPT=0 in RemoteExecutor.PTYAttach env, got %q", string(outBytes))
+	}
+}

@@ -66,24 +66,25 @@ type FakeCP struct {
 	handler  func(http.ResponseWriter, *http.Request, []byte) bool
 
 	// Stateful sandbox store knobs (guard via mu or methods below).
-	Sandboxes           map[string]SandboxRecord
-	DPURL               string
-	DPSubdomainURL      string
-	PollsBeforeRunning  int
-	PollCount           map[string]int
-	Seq                 int
-	FailNextDeletes     int
-	FailDeleteStatus    int
-	ForbidCreate        bool
-	ForbidGetIDs        map[string]bool
-	ForbidUpdateIDs     map[string]bool
-	ForbidDeleteIDs     map[string]bool
-	ForbidMissingDelete bool
-	OverrideSandboxType *string
-	OverrideProfile     *string
-	OverrideEgress      *string
-	OverrideGuestSvc    *string
-	DeletedIDs          []string
+	Sandboxes              map[string]SandboxRecord
+	DPURL                  string
+	DPSubdomainURL         string
+	PollsBeforeRunning     int
+	PollCount              map[string]int
+	Seq                    int
+	FailNextDeletes        int
+	FailDeleteStatus       int
+	ForbidCreate           bool
+	ForbidGetIDs           map[string]bool
+	ForbidUpdateIDs        map[string]bool
+	ForbidDeleteIDs        map[string]bool
+	ForbidMissingDelete    bool
+	OverrideSandboxType    *string
+	OverrideProfile        *string
+	OverrideEgress         *string
+	OverrideExternalAccess *[]string
+	OverrideGuestSvc       *string
+	DeletedIDs             []string
 }
 
 // NewFakeCP starts a FakeCP server and registers t.Cleanup to close it.
@@ -356,13 +357,33 @@ func (cp *FakeCP) serveDefaultSandbox(w http.ResponseWriter, r *http.Request, bo
 				}
 			}
 		}
+		tenantNS := strings.TrimSpace(r.Header.Get("x-selected-account-id"))
+		if tenantNS == "" {
+			tenantNS = strings.TrimSpace(r.Header.Get("x-tenant-id"))
+		}
+		if tenantNS == "" {
+			tenantNS = "default"
+		}
 		var extAccess []string
 		if rawExt, ok := req["external_access"].([]any); ok {
+			extAccess = make([]string, 0, len(rawExt))
 			for _, item := range rawExt {
 				if s, ok := item.(string); ok {
-					extAccess = append(extAccess, s)
+					// Real ARP SandboxResponse.external_access returns
+					// qualified_name ("<namespace>/<name>") with no revision.
+					name := strings.TrimSpace(s)
+					if idx := strings.IndexByte(name, '@'); idx >= 0 {
+						name = name[:idx]
+					}
+					if !strings.ContainsRune(name, '/') {
+						name = tenantNS + "/" + name
+					}
+					extAccess = append(extAccess, name)
 				}
 			}
+		}
+		if cp.OverrideExternalAccess != nil {
+			extAccess = append([]string(nil), (*cp.OverrideExternalAccess)...)
 		}
 
 		status := "pending"

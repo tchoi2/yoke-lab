@@ -183,8 +183,21 @@ func (o *Orchestrator) SpawnManagedAgent(ctx context.Context, req SpawnRequest) 
 				iso, drvEntry.name, driverMaxIso, spec.ErrInsufficientIsolation)
 		}
 		if egressProfile != "" && !hs.Capabilities.NamedEgressProfiles {
-			return SpawnResult{}, fmt.Errorf("remote driver %q does not advertise named_egress_profiles capability (egress_profile=%q)",
-				drvEntry.name, egressProfile)
+			return SpawnResult{}, fmt.Errorf("remote driver %q does not advertise named_egress_profiles capability (egress_profile=%q): %w",
+				drvEntry.name, egressProfile, sandboxdriver.ErrNotSupported)
+		}
+		if egressProfile != "" && len(hs.EgressProfiles) > 0 {
+			known := false
+			for _, p := range hs.EgressProfiles {
+				if p == egressProfile {
+					known = true
+					break
+				}
+			}
+			if !known {
+				return SpawnResult{}, fmt.Errorf("unknown egress_profile %q for remote driver %q (configured profiles: %s): %w",
+					egressProfile, drvEntry.name, strings.Join(hs.EgressProfiles, ", "), sandboxdriver.ErrNotSupported)
+			}
 		}
 
 		compiled, err = o.compileSpecWithOptions(resolved, harness, iso, agentID, "", req.StrictSecurity, req.AllowAdvisory, true)

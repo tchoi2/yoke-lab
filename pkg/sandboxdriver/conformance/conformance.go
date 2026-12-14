@@ -40,6 +40,11 @@ type Config struct {
 	KeepaliveInterval time.Duration
 	// Timeout bounds the entire conformance suite execution (default 60s).
 	Timeout time.Duration
+	// KnownEgressProfile optionally names a configured egress profile for the
+	// named_egress_profiles and egress_credential_injection checks when the driver
+	// advertises those capabilities. If empty, the suite uses the first profile
+	// advertised in HandshakeResp.EgressProfiles or falls back to "offline".
+	KnownEgressProfile string
 }
 
 // CheckResult records the outcome of one conformance check.
@@ -1200,6 +1205,18 @@ func checkStreamResume(ctx context.Context, cfg Config, _ *Report) (string, bool
 		ptyResp.StreamID, afterSeq), false, nil
 }
 
+func selectKnownEgressProfile(cfg Config, hs sandboxdriver.HandshakeResp) string {
+	if p := strings.TrimSpace(cfg.KnownEgressProfile); p != "" {
+		return p
+	}
+	for _, p := range hs.EgressProfiles {
+		if t := strings.TrimSpace(p); t != "" {
+			return t
+		}
+	}
+	return "offline"
+}
+
 func checkNamedEgressProfiles(ctx context.Context, cfg Config, _ *Report) (string, bool, error) {
 	c, err := startDriver(ctx, cfg, nil, true)
 	if err != nil {
@@ -1237,25 +1254,51 @@ func checkNamedEgressProfiles(ctx context.Context, cfg Config, _ *Report) (strin
 		}
 	}
 
-	// A valid profile name MUST NOT return ErrNotSupported when capability is advertised.
+	// An unknown profile name MUST be rejected fail-closed (never fall back to bare egress).
+	const unknownProfile = "tawl-conformance-unknown-profile-9f8e7d"
+	if badUnknown, uerr := c.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{
+		MinIsolation: cfg.ExpectedIsolation,
+		Network: sandboxdriver.NetworkConfig{
+			EgressProfile: unknownProfile,
+		},
+	}); uerr == nil {
+		_, _ = c.DestroySandbox(context.Background(), badUnknown.SandboxID)
+		return "", false, fmt.Errorf("driver accepted unknown network.egress_profile %q instead of failing closed", unknownProfile)
+	} else if !errors.Is(uerr, sandboxdriver.ErrNotSupported) && !errors.Is(uerr, sandboxdriver.ErrNotFound) {
+		return "", false, fmt.Errorf("unknown network.egress_profile %q: want ErrNotSupported or ErrNotFound, got %v", unknownProfile, uerr)
+	}
+
+	// A known profile MUST be accepted and report its effective egress refs in create or status.
+	knownProfile := selectKnownEgressProfile(cfg, hs)
 	created, err := c.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{
 		MinIsolation: cfg.ExpectedIsolation,
 		Network: sandboxdriver.NetworkConfig{
-			EgressProfile: "offline",
+			EgressProfile: knownProfile,
 		},
 	})
 	if err != nil {
-		if errors.Is(err, sandboxdriver.ErrNotSupported) {
-			return "", false, fmt.Errorf("driver advertised named_egress_profiles=true yet returned ErrNotSupported: %w", err)
-		}
-		if !errors.Is(err, sandboxdriver.ErrNotFound) {
-			return "", false, fmt.Errorf("sandbox.create with network.egress_profile=offline: %w", err)
-		}
-	} else {
+		return "", false, fmt.Errorf("sandbox.create with known network.egress_profile=%q: %w", knownProfile, err)
+	}
+	defer func() {
 		_, _ = c.DestroySandbox(context.Background(), created.SandboxID)
+	}()
+
+	eff := created.EffectiveEgress
+	if eff == nil {
+		st, serr := c.SandboxStatusWithProfile(ctx, created.SandboxID, created.RemoteRef, knownProfile)
+		if serr != nil {
+			return "", false, fmt.Errorf("sandbox.status after create with profile %q: %w", knownProfile, serr)
+		}
+		eff = st.EffectiveEgress
+	}
+	if eff == nil {
+		return "", false, fmt.Errorf("driver accepted known profile %q but omitted effective_egress in both sandbox.create and sandbox.status", knownProfile)
+	}
+	if eff.PolicyRefs == nil {
+		return "", false, fmt.Errorf("driver returned effective_egress for profile %q with nil policy_refs", knownProfile)
 	}
 
-	return "verified named_egress_profiles capability and malformed profile rejection", false, nil
+	return fmt.Sprintf("verified named_egress_profiles (known=%q refs=%v, unknown rejected, malformed rejected)", knownProfile, eff.PolicyRefs), false, nil
 }
 
 func checkEgressCredentialInjection(ctx context.Context, cfg Config, _ *Report) (string, bool, error) {
@@ -1288,12 +1331,28 @@ func checkEgressCredentialInjection(ctx context.Context, cfg Config, _ *Report) 
 		return "skipped: driver does not advertise capabilities.egress_credential_injection", true, nil
 	}
 
-	// Probe raw wire sandbox.create with delegate_egress_credentials=true and canary secrets
-	// to verify driver-side enforcement (either scrubbing or ErrSecretRejected).
+	// delegate_egress_credentials=true WITHOUT a profile MUST be rejected fail-closed.
+	if badNoProfile, nerr := c.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{
+		MinIsolation: cfg.ExpectedIsolation,
+		Network: sandboxdriver.NetworkConfig{
+			DelegateEgressCredentials: true,
+		},
+	}); nerr == nil {
+		_, _ = c.DestroySandbox(context.Background(), badNoProfile.SandboxID)
+		return "", false, errors.New("driver accepted delegate_egress_credentials=true without network.egress_profile")
+	} else if !errors.Is(nerr, sandboxdriver.ErrNotSupported) && !errors.Is(nerr, sandboxdriver.ErrInvalidParams) {
+		return "", false, fmt.Errorf("delegate_egress_credentials=true without profile: want ErrNotSupported or ErrInvalidParams, got %v", nerr)
+	}
+
+	knownProfile := selectKnownEgressProfile(cfg, hs)
+
+	// Probe raw wire sandbox.create with delegate_egress_credentials=true, a known profile,
+	// and canary secrets to verify driver-side enforcement (either scrubbing or ErrSecretRejected).
 	var created sandboxdriver.CreateSandboxResp
 	err = c.Call(ctx, sandboxdriver.MethodSandboxCreate, sandboxdriver.CreateSandboxReq{
 		MinIsolation: cfg.ExpectedIsolation,
 		Network: sandboxdriver.NetworkConfig{
+			EgressProfile:             knownProfile,
 			DelegateEgressCredentials: true,
 		},
 		Env: map[string]string{
@@ -1310,6 +1369,7 @@ func checkEgressCredentialInjection(ctx context.Context, cfg Config, _ *Report) 
 		created, err = c.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{
 			MinIsolation: cfg.ExpectedIsolation,
 			Network: sandboxdriver.NetworkConfig{
+				EgressProfile:             knownProfile,
 				DelegateEgressCredentials: true,
 			},
 			Env: map[string]string{

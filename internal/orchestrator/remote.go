@@ -42,6 +42,10 @@ var (
 	// teardown by ProcessPendingRemoteReapsOnce; pre-turn wake retries waiting on reap_pending
 	// do not burn the agent's MaxRescheduleAttempts budget.
 	ErrRemoteReapPending = errors.New("remote sandbox awaits pending reap")
+
+	// ErrEgressPolicyMismatch is returned fail-closed when a live remote sandbox's
+	// observed egress policy posture does not match its configured egress profile.
+	ErrEgressPolicyMismatch = errors.New("remote sandbox egress policy mismatch")
 )
 
 // RemoteDriverConfig registers a named out-of-process remote sandbox provider with Orchestrator.
@@ -866,7 +870,29 @@ func (o *Orchestrator) reconcileOneRemoteAgent(
 		} else if _, cerr := o.ensureDriverConnected(opCtx, entry); cerr != nil {
 			pollErr = cerr
 		} else {
-			pollEv, pollErr = entry.cfg.Provider.AttachSandbox(opCtx, targetID, env.RemoteRef)
+			pollEv, pollErr = entry.cfg.Provider.AttachSandboxWithProfile(opCtx, targetID, env.RemoteRef, env.EgressProfile)
+		}
+
+		// Reattach egress verification: never silently adopt or blindly destroy a sandbox
+		// whose live egress policies diverge from the configured profile; mark degraded.
+		if pollErr == nil && pollEv.EffectiveEgress != nil && pollEv.EffectiveEgress.Mismatch {
+			if hasDriver && entry != nil && entry.cfg.Provider != nil {
+				entry.cfg.Provider.DetachSandbox(targetID)
+			}
+			reason := firstNonEmpty(
+				strings.TrimSpace(pollEv.EffectiveEgress.MismatchReason),
+				strings.TrimSpace(pollEv.Detail),
+				fmt.Sprintf("reattach egress policy mismatch for profile %q", env.EgressProfile),
+			)
+			if uerr := o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, targetID, firstNonEmpty(env.RemoteRef, targetID), "degraded", reason, now); uerr != nil {
+				o.checkLeaseLost(uerr)
+				return false, uerr
+			}
+			if terr := transitionCrashLeftActiveToSleeping(); terr != nil {
+				return false, terr
+			}
+			o.emitLifecyclePhase(row.Agent.ID, PhaseDegraded, reason, store.AgentStateSleeping, "degraded", env.LastSnapshotID)
+			return false, nil
 		}
 
 		disp := decideDisposition(env, pollEv, pollErr, snapshotVerified)
@@ -1448,7 +1474,19 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 	if hasExisting && exHydrated {
 		// Fix #4c + Structural Ask: re-query authoritative PollStatus and route ALL
 		// teardown/preservation decisions through decideDisposition (typed errors only).
-		statusEv, pollErr := entry.cfg.Provider.PollStatus(ctx, exSandboxID)
+		statusEv, pollErr := entry.cfg.Provider.PollStatusWithProfile(ctx, exSandboxID, env.EgressProfile)
+		if pollErr == nil && statusEv.EffectiveEgress != nil && statusEv.EffectiveEgress.Mismatch {
+			reason := firstNonEmpty(
+				strings.TrimSpace(statusEv.EffectiveEgress.MismatchReason),
+				strings.TrimSpace(statusEv.Detail),
+				fmt.Sprintf("egress policy mismatch for profile %q", env.EgressProfile),
+			)
+			if uerr := o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, exSandboxID, exRemoteRef, "degraded", reason, o.now()); uerr != nil {
+				o.checkLeaseLost(uerr)
+			}
+			o.emitLifecyclePhase(agent.ID, PhaseDegraded, reason, agent.State, "degraded", env.LastSnapshotID)
+			return nil, fmt.Errorf("refusing to use remote sandbox %q: %s: %w", exSandboxID, reason, ErrEgressPolicyMismatch)
+		}
 		if pollErr == nil && statusEv.State == sandboxdriver.StateRunning {
 			if exSuspended {
 				o.mu.Lock()
@@ -1521,7 +1559,20 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 		// or apply decideDisposition so a preserved sandbox and its unsnapshotted work are NEVER orphaned.
 		if persistedID := firstNonEmpty(strings.TrimSpace(env.SandboxID), strings.TrimSpace(env.RemoteRef)); persistedID != "" {
 			persistedRef := firstNonEmpty(strings.TrimSpace(env.RemoteRef), persistedID)
-			statusEv, pollErr := entry.cfg.Provider.AttachSandbox(ctx, persistedID, persistedRef)
+			statusEv, pollErr := entry.cfg.Provider.AttachSandboxWithProfile(ctx, persistedID, persistedRef, env.EgressProfile)
+			if pollErr == nil && statusEv.EffectiveEgress != nil && statusEv.EffectiveEgress.Mismatch {
+				entry.cfg.Provider.DetachSandbox(persistedID)
+				reason := firstNonEmpty(
+					strings.TrimSpace(statusEv.EffectiveEgress.MismatchReason),
+					strings.TrimSpace(statusEv.Detail),
+					fmt.Sprintf("reattach egress policy mismatch for profile %q", env.EgressProfile),
+				)
+				if uerr := o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, persistedID, persistedRef, "degraded", reason, o.now()); uerr != nil {
+					o.checkLeaseLost(uerr)
+				}
+				o.emitLifecyclePhase(agent.ID, PhaseDegraded, reason, agent.State, "degraded", env.LastSnapshotID)
+				return nil, fmt.Errorf("refusing to adopt remote sandbox %q: %s: %w", persistedID, reason, ErrEgressPolicyMismatch)
+			}
 
 			reusePersisted := func(stateLabel string) (*liveRemoteSandbox, error) {
 				reExec, eerr := entry.cfg.Provider.Executor(persistedID)
@@ -1729,13 +1780,17 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 		}
 	}
 
+	egressProfile := strings.TrimSpace(env.EgressProfile)
+	if prepReh != nil && o.testMutantDropEgressProfileOnRehydrate {
+		egressProfile = ""
+	}
 	o.emitLifecyclePhase(agent.ID, PhaseBooting, "creating remote sandbox", agent.State, "booting", env.LastSnapshotID)
 	inst, err := entry.cfg.Provider.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{
 		MinIsolation: mountIso,
 		ROPaths:      append([]string(nil), pathPol.ROPaths...),
 		DeniedPaths:  append([]string(nil), pathPol.DeniedPaths...),
 		Network: sandboxdriver.NetworkConfig{
-			EgressProfile: strings.TrimSpace(env.EgressProfile),
+			EgressProfile: egressProfile,
 		},
 		Labels: map[string]string{
 			"tawl-agent-id":     agent.ID,
@@ -2267,7 +2322,16 @@ func (o *Orchestrator) recoverDetachedBeforeTerminate(
 	if _, cerr := o.ensureDriverConnected(opCtx, entry); cerr != nil {
 		return refuse(cerr.Error())
 	}
-	pollEv, pollErr := entry.cfg.Provider.AttachSandbox(opCtx, persistedID, persistedRef)
+	pollEv, pollErr := entry.cfg.Provider.AttachSandboxWithProfile(opCtx, persistedID, persistedRef, env.EgressProfile)
+	if pollErr == nil && pollEv.EffectiveEgress != nil && pollEv.EffectiveEgress.Mismatch {
+		entry.cfg.Provider.DetachSandbox(persistedID)
+		reason := firstNonEmpty(
+			strings.TrimSpace(pollEv.EffectiveEgress.MismatchReason),
+			strings.TrimSpace(pollEv.Detail),
+			fmt.Sprintf("reattach egress policy mismatch for profile %q", env.EgressProfile),
+		)
+		return refuse(reason)
+	}
 
 	if pollErr == nil && pollEv.State == sandboxdriver.StateRunning {
 		reExec, eerr := entry.cfg.Provider.Executor(persistedID)

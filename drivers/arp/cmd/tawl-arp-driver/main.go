@@ -49,6 +49,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs.StringVar(&cfg.VMImage, "vm-image", cfg.VMImage, "VM image enabling I4 support (env: TAWL_ARP_VM_IMAGE)")
 	fs.StringVar(&cfg.WorkDir, "work-dir", cfg.WorkDir, "default workspace directory inside sandbox (defaults: /workspace for containers, /home/sandbox/workspace for Linux VMs; env: TAWL_ARP_WORK_DIR)")
 	fs.StringVar(&cfg.DefaultEgressMode, "egress-mode", cfg.DefaultEgressMode, "default container egress mode: '' or 'node_gateway' (env: TAWL_ARP_EGRESS_MODE)")
+	fs.StringVar(&cfg.EgressProfilesRaw, "egress-profiles", cfg.EgressProfilesRaw, "named egress profile map 'profile=ref[,ref...];...' (env: TAWL_ARP_EGRESS_PROFILES)")
+	fs.StringVar(&cfg.EgressProfilesFile, "egress-profiles-file", cfg.EgressProfilesFile, "JSON file mapping egress profile names to ARP policy ref lists (env: TAWL_ARP_EGRESS_PROFILES_FILE)")
 	fs.BoolVar(&cfg.RejectSecretEnv, "reject-secret-env", cfg.RejectSecretEnv, "reject forbidden secret env vars with -32007 instead of scrubbing (env: TAWL_ARP_REJECT_SECRET_ENV)")
 	fs.BoolVar(&showVersion, "version", false, "print protocol and driver version to stderr and exit")
 

@@ -182,6 +182,7 @@ type Orchestrator struct {
 	testMutantSwallowCollectRefAgentsErr    bool
 	testMutantAutoRetryDefiniteError        bool
 	testMutantMaxOnlyTurnSeq                bool
+	testMutantDropEgressProfileOnRehydrate  bool
 	testSetPendingErrHook                   atomic.Pointer[func(envID string, pending bool) error]
 	testListRemoteAgentsForReconcileErrHook atomic.Pointer[func() error]
 }

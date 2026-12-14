@@ -557,8 +557,8 @@ func TestFullLifecycleExecFSUploadDownloadPTYAndTeardown(t *testing.T) {
 	if creq.Lifecycle == nil || creq.Lifecycle.TimeoutSeconds == nil || *creq.Lifecycle.TimeoutSeconds != defaultTimeoutSeconds {
 		t.Fatalf("expected default driver lifecycle.timeout_seconds=%d, got %+v", defaultTimeoutSeconds, creq.Lifecycle)
 	}
-	if creq.Env == nil || (*creq.Env)["TAWL_CONFORMANCE_OK"] != "yes" || len(*creq.Env) != 1 {
-		t.Fatalf("expected scrubbed create env with only TAWL_CONFORMANCE_OK, got %v", creq.Env)
+	if creq.Env == nil || (*creq.Env)["TAWL_CONFORMANCE_OK"] != "yes" || (*creq.Env)["GIT_TERMINAL_PROMPT"] != "0" || len(*creq.Env) != 2 {
+		t.Fatalf("expected scrubbed create env with TAWL_CONFORMANCE_OK and GIT_TERMINAL_PROMPT=0, got %v", creq.Env)
 	}
 
 	// 2. Status mapping across running / completed / failed / inconsistent / suspend / resume.

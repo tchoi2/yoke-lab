@@ -283,6 +283,40 @@ func TestConformanceSuiteFailsOnInvalidPathPolicyAndAttestation(t *testing.T) {
 	})
 }
 
+func TestConformanceSuiteWithCustomEgressProfiles(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "tawl-fake-sandbox-driver")
+	cmd := exec.Command("go", "build", "-o", bin, "../../../cmd/tawl-fake-sandbox-driver")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build fake driver binary: %v\n%s", err, string(out))
+	}
+
+	rep, err := conformance.Run(t.Context(), conformance.Config{
+		DriverBin: bin,
+		DriverArgs: []string{
+			"--isolation", "I3,I4",
+			"--egress-profiles", "git-ro=my-git-ro@3,my-pkgs;offline=",
+			"--enable-egress-credential-injection",
+		},
+		ExpectedIsolation:  "I4",
+		KnownEgressProfile: "git-ro",
+		KeepaliveInterval:  100 * time.Millisecond,
+		Timeout:            45 * time.Second,
+	})
+	if err != nil || !rep.Passed {
+		t.Fatalf("conformance with custom --egress-profiles failed: err=%v rep=%+v", err, rep)
+	}
+	byName := make(map[string]conformance.CheckResult, len(rep.Checks))
+	for _, c := range rep.Checks {
+		byName[c.Name] = c
+	}
+	if byName["named_egress_profiles"].Skipped || !byName["named_egress_profiles"].Passed {
+		t.Fatalf("named_egress_profiles check failed: %+v", byName["named_egress_profiles"])
+	}
+	if byName["egress_credential_injection"].Skipped || !byName["egress_credential_injection"].Passed {
+		t.Fatalf("egress_credential_injection check failed: %+v", byName["egress_credential_injection"])
+	}
+}
+
 func writeTestFile(path, content string) error {
 	return os.WriteFile(path, []byte(content), 0o600)
 }

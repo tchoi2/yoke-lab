@@ -366,6 +366,9 @@ func (s *Server) dispatch(ctx context.Context, msg WireMessage, notify Notifier)
 		if perr != nil {
 			return nil, perr
 		}
+		if err := ValidateEgressProfile(req.EgressProfile); err != nil {
+			return nil, err
+		}
 		return s.handler.SandboxStatus(ctx, req)
 
 	case MethodSandboxDestroy:
