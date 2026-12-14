@@ -146,6 +146,19 @@ func (c *countingHandler) PTYClose(ctx context.Context, req sandboxdriver.PTYClo
 
 func setupShellExecHarness(t *testing.T, tweakCfg func(*orchestrator.Config), extraAdapter adapter.HarnessAdapter) *shellExecTestHarness {
 	t.Helper()
+	return setupShellExecHarnessWithDriverCfg(t, fakedriver.Config{
+		DriverName:      "fake-shell-drv",
+		IsolationLevels: []string{"I3"},
+	}, tweakCfg, extraAdapter)
+}
+
+func setupShellExecHarnessWithDriverCfg(
+	t *testing.T,
+	drvCfg fakedriver.Config,
+	tweakCfg func(*orchestrator.Config),
+	extraAdapter adapter.HarnessAdapter,
+) *shellExecTestHarness {
+	t.Helper()
 	tmp := t.TempDir()
 	repo := initTestGitRepo(t)
 	specs := initCommittedSpecIndex(t, map[string]string{
@@ -162,10 +175,7 @@ func setupShellExecHarness(t *testing.T, tweakCfg func(*orchestrator.Config), ex
 	s2cR, s2cW := io.Pipe()
 
 	var creates atomic.Int32
-	fakeDrv, err := fakedriver.New(fakedriver.Config{
-		DriverName:      "fake-shell-drv",
-		IsolationLevels: []string{"I3"},
-	})
+	fakeDrv, err := fakedriver.New(drvCfg)
 	if err != nil {
 		t.Fatalf("fakedriver.New: %v", err)
 	}
@@ -1453,4 +1463,135 @@ func TestShellExec_Nit1_PerStreamTruncationAndFailedEnsureAudit(t *testing.T) {
 	if !foundFailAudit {
 		t.Fatalf("expected scrubbed exec audit event on failed ensure, got %+v", events)
 	}
+}
+
+func TestShellExec_F3_GitSSLCAInfoFromEffectiveEgress(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("injects_git_ssl_cainfo_when_gateway_ca_path_reported", func(t *testing.T) {
+		const caPath = "/run/tawl-test/modea-gateway-ca.pem"
+		h := setupShellExecHarnessWithDriverCfg(t, fakedriver.Config{
+			DriverName:      "fake-shell-drv",
+			IsolationLevels: []string{"I3"},
+			EgressProfiles:  map[string][]string{"git-ro": {"pol-git-ro"}},
+			GatewayCAPath:   caPath,
+		}, nil, nil)
+		defer h.cleanup()
+
+		resSpawn, err := h.orch.SpawnManagedAgent(ctx, orchestrator.SpawnRequest{
+			Name:          "remote-f3-ca",
+			SpecRef:       "worker",
+			Harness:       "tawl-native",
+			Remote:        true,
+			DriverName:    "fake-remote",
+			EgressProfile: "git-ro",
+			WorkDir:       h.repoDir,
+		})
+		if err != nil {
+			t.Fatalf("SpawnManagedAgent: %v", err)
+		}
+		agt := resSpawn.Detail.Agent
+
+		// Mode A remote ExecRun must receive GIT_SSL_CAINFO=<caPath>.
+		execRes, err := h.orch.ExecAgent(ctx, orchestrator.ExecAgentRequest{
+			AgentID: agt.ID,
+			Command: `printf 'EXEC_CA=%s\n' "$GIT_SSL_CAINFO"`,
+		})
+		if err != nil || execRes.ExitCode != 0 {
+			t.Fatalf("ExecAgent: res=%+v err=%v", execRes, err)
+		}
+		if strings.TrimSpace(execRes.Stdout) != "EXEC_CA="+caPath {
+			t.Fatalf("expected ExecAgent GIT_SSL_CAINFO=%q, got %q", caPath, execRes.Stdout)
+		}
+
+		// Mode A remote PTYOpen (interactive shell) must receive GIT_SSL_CAINFO=<caPath>.
+		var outBuf bytes.Buffer
+		var outMu sync.Mutex
+		sh, err := h.orch.OpenAgentShell(ctx, orchestrator.OpenShellRequest{
+			AgentID: agt.ID,
+			Argv:    []string{"/bin/sh", "-c", `printf 'PTY_CA=%s\n' "$GIT_SSL_CAINFO"; exit 0`},
+		}, orchestrator.ShellCallbacks{
+			OnOutput: func(chunk []byte) {
+				outMu.Lock()
+				outBuf.Write(chunk)
+				outMu.Unlock()
+			},
+		})
+		if err != nil {
+			t.Fatalf("OpenAgentShell: %v", err)
+		}
+		select {
+		case <-sh.Closed():
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for shell exit")
+		}
+		outMu.Lock()
+		gotPTY := outBuf.String()
+		outMu.Unlock()
+		if !strings.Contains(gotPTY, "PTY_CA="+caPath) {
+			t.Fatalf("expected OpenAgentShell GIT_SSL_CAINFO=%q, got %q", caPath, gotPTY)
+		}
+	})
+
+	t.Run("omits_git_ssl_cainfo_when_gateway_ca_path_empty", func(t *testing.T) {
+		h := setupShellExecHarnessWithDriverCfg(t, fakedriver.Config{
+			DriverName:      "fake-shell-drv",
+			IsolationLevels: []string{"I3"},
+			EgressProfiles:  map[string][]string{"git-ro": {"pol-git-ro"}},
+			// Intentionally NO GatewayCAPath!
+		}, nil, nil)
+		defer h.cleanup()
+
+		resSpawn, err := h.orch.SpawnManagedAgent(ctx, orchestrator.SpawnRequest{
+			Name:          "remote-f3-noca",
+			SpecRef:       "worker",
+			Harness:       "tawl-native",
+			Remote:        true,
+			DriverName:    "fake-remote",
+			EgressProfile: "git-ro",
+			WorkDir:       h.repoDir,
+		})
+		if err != nil {
+			t.Fatalf("SpawnManagedAgent: %v", err)
+		}
+		agt := resSpawn.Detail.Agent
+
+		execRes, err := h.orch.ExecAgent(ctx, orchestrator.ExecAgentRequest{
+			AgentID: agt.ID,
+			Command: `if [ -z "${GIT_SSL_CAINFO+x}" ]; then printf 'UNSET\n'; else printf 'SET=%s\n' "$GIT_SSL_CAINFO"; fi`,
+		})
+		if err != nil || execRes.ExitCode != 0 {
+			t.Fatalf("ExecAgent: res=%+v err=%v", execRes, err)
+		}
+		if strings.TrimSpace(execRes.Stdout) != "UNSET" {
+			t.Fatalf("expected GIT_SSL_CAINFO unset in ExecAgent when GatewayCAPath is empty, got %q", execRes.Stdout)
+		}
+
+		var outBuf bytes.Buffer
+		var outMu sync.Mutex
+		sh, err := h.orch.OpenAgentShell(ctx, orchestrator.OpenShellRequest{
+			AgentID: agt.ID,
+			Argv:    []string{"/bin/sh", "-c", `if [ -z "${GIT_SSL_CAINFO+x}" ]; then printf 'PTY_UNSET\n'; else printf 'PTY_SET=%s\n' "$GIT_SSL_CAINFO"; fi; exit 0`},
+		}, orchestrator.ShellCallbacks{
+			OnOutput: func(chunk []byte) {
+				outMu.Lock()
+				outBuf.Write(chunk)
+				outMu.Unlock()
+			},
+		})
+		if err != nil {
+			t.Fatalf("OpenAgentShell: %v", err)
+		}
+		select {
+		case <-sh.Closed():
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for shell exit")
+		}
+		outMu.Lock()
+		gotPTY := outBuf.String()
+		outMu.Unlock()
+		if !strings.Contains(gotPTY, "PTY_UNSET") {
+			t.Fatalf("expected GIT_SSL_CAINFO unset in OpenAgentShell when GatewayCAPath is empty, got %q", gotPTY)
+		}
+	})
 }

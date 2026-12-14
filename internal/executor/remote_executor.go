@@ -34,6 +34,16 @@ func WithDefaultOutputCapBytes(n int) RemoteExecutorOption {
 	}
 }
 
+// WithGatewayCAPath sets the driver-reported egress gateway CA bundle path
+// (from EffectiveEgress.GatewayCAPath). When non-empty, Exec and PTYAttach
+// inject GIT_SSL_CAINFO=<path> unless explicitly provided by the caller so git
+// trusts the egress gateway MITM CA bundle.
+func WithGatewayCAPath(caPath string) RemoteExecutorOption {
+	return func(r *RemoteExecutor) {
+		r.gatewayCAPath = strings.TrimSpace(caPath)
+	}
+}
+
 // RemoteExecutor implements Contract C2 (WorkspaceExecutor) over an out-of-process
 // pkg/sandboxdriver.Client. Keepalives (60–120s in production) are maintained by the
 // underlying client, and every operation fails closed with ErrDriverLost if the driver
@@ -42,6 +52,7 @@ type RemoteExecutor struct {
 	client           *sandboxdriver.Client
 	sandboxID        string
 	defaultOutputCap int
+	gatewayCAPath    string
 }
 
 var (
@@ -121,6 +132,16 @@ func withGitTerminalPromptDisabled(env map[string]string) map[string]string {
 	}
 	if _, ok := out["GIT_TERMINAL_PROMPT"]; !ok {
 		out["GIT_TERMINAL_PROMPT"] = "0"
+	}
+	return out
+}
+
+func (r *RemoteExecutor) execEnv(env map[string]string) map[string]string {
+	out := withGitTerminalPromptDisabled(env)
+	if r != nil && r.gatewayCAPath != "" {
+		if _, ok := out["GIT_SSL_CAINFO"]; !ok {
+			out["GIT_SSL_CAINFO"] = r.gatewayCAPath
+		}
 	}
 	return out
 }
@@ -248,7 +269,7 @@ func (r *RemoteExecutor) Exec(ctx context.Context, req ExecReq) (ExecResp, error
 		SandboxID:      r.sandboxID,
 		Argv:           req.Argv,
 		Cwd:            req.Cwd,
-		Env:            withGitTerminalPromptDisabled(req.Env),
+		Env:            r.execEnv(req.Env),
 		TimeoutMS:      req.Timeout.Milliseconds(),
 		StdinB64:       stdinB64,
 		MaxOutputBytes: wireMax,
@@ -443,7 +464,7 @@ func (r *RemoteExecutor) PTYAttach(ctx context.Context, req PTYAttachReq) (PTYSt
 		SandboxID: r.sandboxID,
 		Argv:      req.Argv,
 		Cwd:       req.Cwd,
-		Env:       withGitTerminalPromptDisabled(req.Env),
+		Env:       r.execEnv(req.Env),
 		Cols:      req.Cols,
 		Rows:      req.Rows,
 	})

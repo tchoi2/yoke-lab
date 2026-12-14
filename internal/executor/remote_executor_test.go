@@ -264,3 +264,103 @@ func TestRemoteExecutorSetsGitTerminalPromptZero(t *testing.T) {
 		t.Fatalf("expected GIT_TERMINAL_PROMPT=0 in RemoteExecutor.PTYAttach env, got %q", string(outBytes))
 	}
 }
+
+func TestRemoteExecutor_WithGatewayCAPathInjectsGitSSLCAInfo(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	bin := buildFakeDriverBin(t)
+	cli, err := sandboxdriver.StartClient(ctx, sandboxdriver.ClientConfig{
+		Command:          bin,
+		Args:             []string{"--isolation", "I3"},
+		DisableKeepalive: true,
+	})
+	if err != nil {
+		t.Fatalf("StartClient: %v", err)
+	}
+	t.Cleanup(func() { _ = cli.Close() })
+
+	if _, err := cli.Handshake(ctx); err != nil {
+		t.Fatalf("Handshake: %v", err)
+	}
+	sb, err := cli.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I3"})
+	if err != nil {
+		t.Fatalf("CreateSandbox: %v", err)
+	}
+
+	const caPath = "/run/tawl-test/gateway-ca-bundle.crt"
+
+	t.Run("injects_when_gateway_ca_path_set", func(t *testing.T) {
+		ex, err := executor.NewRemoteExecutor(cli, sb.SandboxID, executor.WithGatewayCAPath(caPath))
+		if err != nil {
+			t.Fatalf("NewRemoteExecutor: %v", err)
+		}
+		callerEnv := map[string]string{"TAWL_BENIGN": "1"}
+		execResp, err := ex.Exec(ctx, executor.ExecReq{
+			Argv: []string{"/bin/sh", "-c", "printf 'CA=%s\n' \"$GIT_SSL_CAINFO\""},
+			Env:  callerEnv,
+		})
+		if err != nil || execResp.ExitCode != 0 {
+			t.Fatalf("Exec: resp=%+v err=%v", execResp, err)
+		}
+		if _, mutated := callerEnv["GIT_SSL_CAINFO"]; mutated {
+			t.Fatalf("Exec must not mutate caller Env map: %v", callerEnv)
+		}
+		if strings.TrimSpace(execResp.Stdout) != "CA="+caPath {
+			t.Fatalf("expected GIT_SSL_CAINFO=%q in RemoteExecutor.Exec, got %q", caPath, execResp.Stdout)
+		}
+
+		// Caller-supplied GIT_SSL_CAINFO takes precedence over default.
+		const overrideCA = "/run/tawl-test/caller-override-ca.pem"
+		ovResp, err := ex.Exec(ctx, executor.ExecReq{
+			Argv: []string{"/bin/sh", "-c", "printf 'CA=%s\n' \"$GIT_SSL_CAINFO\""},
+			Env:  map[string]string{"GIT_SSL_CAINFO": overrideCA},
+		})
+		if err != nil || ovResp.ExitCode != 0 {
+			t.Fatalf("Exec override: resp=%+v err=%v", ovResp, err)
+		}
+		if strings.TrimSpace(ovResp.Stdout) != "CA="+overrideCA {
+			t.Fatalf("expected caller override GIT_SSL_CAINFO=%q, got %q", overrideCA, ovResp.Stdout)
+		}
+
+		ptyStream, err := ex.PTYAttach(ctx, executor.PTYAttachReq{
+			Argv: []string{"/bin/sh", "-c", "echo PTY_CA=$GIT_SSL_CAINFO; exit 0"},
+			Env:  callerEnv,
+		})
+		if err != nil {
+			t.Fatalf("PTYAttach: %v", err)
+		}
+		defer func() { _ = ptyStream.Close() }()
+		outBytes, _ := io.ReadAll(ptyStream)
+		if !strings.Contains(string(outBytes), "PTY_CA="+caPath) {
+			t.Fatalf("expected GIT_SSL_CAINFO=%q in RemoteExecutor.PTYAttach, got %q", caPath, string(outBytes))
+		}
+	})
+
+	t.Run("omits_when_gateway_ca_path_empty", func(t *testing.T) {
+		ex, err := executor.NewRemoteExecutor(cli, sb.SandboxID, executor.WithGatewayCAPath(""))
+		if err != nil {
+			t.Fatalf("NewRemoteExecutor: %v", err)
+		}
+		execResp, err := ex.Exec(ctx, executor.ExecReq{
+			Argv: []string{"/bin/sh", "-c", "printf 'CA=%s\n' \"$GIT_SSL_CAINFO\""},
+		})
+		if err != nil || execResp.ExitCode != 0 {
+			t.Fatalf("Exec: resp=%+v err=%v", execResp, err)
+		}
+		if strings.TrimSpace(execResp.Stdout) != "CA=" {
+			t.Fatalf("expected empty GIT_SSL_CAINFO when GatewayCAPath is empty, got %q", execResp.Stdout)
+		}
+		ptyStream, err := ex.PTYAttach(ctx, executor.PTYAttachReq{
+			Argv: []string{"/bin/sh", "-c", "echo PTY_CA=$GIT_SSL_CAINFO; exit 0"},
+		})
+		if err != nil {
+			t.Fatalf("PTYAttach: %v", err)
+		}
+		defer func() { _ = ptyStream.Close() }()
+		outBytes, _ := io.ReadAll(ptyStream)
+		if strings.Contains(string(outBytes), caPath) || !strings.Contains(string(outBytes), "PTY_CA=") {
+			t.Fatalf("expected empty GIT_SSL_CAINFO in PTYAttach when GatewayCAPath is empty, got %q", string(outBytes))
+		}
+	})
+}

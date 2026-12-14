@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"path"
 	"regexp"
 	"strings"
@@ -355,6 +356,7 @@ fi
 	if ca := strings.TrimSpace(gatewayCAPath); ca != "" {
 		installEnv["NODE_EXTRA_CA_CERTS"] = ca
 		installEnv["SSL_CERT_FILE"] = ca
+		installEnv["GIT_SSL_CAINFO"] = ca
 	}
 	installScript := `
 home="$1"
@@ -467,9 +469,10 @@ func (o *Orchestrator) buildRemoteClaudeTransport(
 		"GIT_TERMINAL_PROMPT":                      "0",
 	}
 
-	// Node ignores the OS CA store: when running with a real egress profile (not the
-	// plain-HTTP loopback replay override), require a driver-reported gateway CA path
-	// and pass both NODE_EXTRA_CA_CERTS and SSL_CERT_FILE into the harness env.
+	// Node ignores the OS CA store and git requires GIT_SSL_CAINFO for a custom CA bundle:
+	// when running with a real egress profile (not the plain-HTTP loopback replay override),
+	// require a driver-reported gateway CA path; whenever gateway_ca_path is known, pass
+	// NODE_EXTRA_CA_CERTS, SSL_CERT_FILE, and GIT_SSL_CAINFO into the harness env.
 	if strings.TrimSpace(live.egressProfile) != "" {
 		drvName := live.driverName
 		if drvName == "" && entry != nil {
@@ -478,9 +481,11 @@ func (o *Orchestrator) buildRemoteClaudeTransport(
 		if err := validateGatewayCAPath(agent.ID, drvName, live.egressProfile, live.gatewayCAPath); err != nil {
 			return nil, err
 		}
-		caPath := strings.TrimSpace(live.gatewayCAPath)
+	}
+	if caPath := strings.TrimSpace(live.gatewayCAPath); caPath != "" {
 		baseEnv["NODE_EXTRA_CA_CERTS"] = caPath
 		baseEnv["SSL_CERT_FILE"] = caPath
+		baseEnv["GIT_SSL_CAINFO"] = caPath
 	}
 
 	o.mu.Lock()
@@ -500,19 +505,85 @@ func (o *Orchestrator) buildRemoteClaudeTransport(
 	return tr, nil
 }
 
+// quiesceAdapterBeforeSnapshot calls adp.Sleep before a post-quiesce snapshot,
+// never silently discarding non-ErrNotAwake errors. Any sleep error is logged to
+// stderr and returned so the caller can record it in the post-quiesce snapshot
+// event while still safely attempting the verified Zone 1 snapshot (N3: detached
+// child processes or a slow/failing Sleep must never bypass the verified snapshot
+// requirement before destroy).
+func (o *Orchestrator) quiesceAdapterBeforeSnapshot(
+	ctx context.Context,
+	adp adapter.HarnessAdapter,
+	agentID, trigger, sandboxID string,
+) error {
+	if adp == nil {
+		return nil
+	}
+	serr := adp.Sleep(ctx, agentID)
+	if serr == nil || errors.Is(serr, adapter.ErrNotAwake) {
+		return nil
+	}
+	fmt.Fprintf(os.Stderr, "tawl: WARNING: %s quiesce (adp.Sleep) failed for agent %s (sandbox=%s): %v\n",
+		trigger, agentID, sandboxID, serr)
+	return serr
+}
+
 // snapshotModeBPostQuiesce captures a fresh verified Zone 1 workspace snapshot
 // AND harness-home snapshot after a remote Mode B harness has been quiesced
 // (via adp.Sleep / Terminate). In Mode B the harness process keeps running
 // between turns, so background Bash jobs or hooks can mutate the workspace
 // after the turn-boundary snapshot cleared snapshot_pending (#52).
+// Any non-nil sleepErr from the preceding adp.Sleep call is recorded in the
+// emitted C6 remote.post_quiesce_snapshot event (matching documented N3) while
+// still capturing and verifying the snapshot before allowing destroy.
 func (o *Orchestrator) snapshotModeBPostQuiesce(
 	ctx context.Context,
 	fence store.LeaderFence,
 	agentID string,
 	env store.Environment,
+	trigger string,
+	sleepErr error,
 ) (workspace.Snapshot, error) {
+	now := o.now()
+	sandboxID := o.LiveRemoteSandboxID(agentID)
+	if sandboxID == "" {
+		sandboxID = firstNonEmpty(strings.TrimSpace(env.SandboxID), strings.TrimSpace(env.RemoteRef))
+	}
+	emitPostQuiesceEvent := func(snap workspace.Snapshot, snapErr error) {
+		if o.cfg.EventSink == nil {
+			return
+		}
+		payload := map[string]any{
+			"agent_id":     agentID,
+			"workspace_id": env.WorkspaceID,
+			"sandbox_id":   sandboxID,
+			"trigger":      trigger,
+			"ok":           snapErr == nil,
+		}
+		if snapErr == nil && strings.TrimSpace(snap.SnapshotID) != "" {
+			payload["snapshot_id"] = snap.SnapshotID
+		}
+		if snapErr != nil {
+			payload["error"] = snapErr.Error()
+		}
+		if sleepErr != nil {
+			payload["sleep_err"] = sleepErr.Error()
+		}
+		o.cfg.EventSink.EmitEvent(adapter.Event{
+			SchemaVersion: adapter.SchemaVersionC6,
+			Timestamp:     now,
+			Layer:         adapter.LayerWorkspace,
+			Type:          "remote.post_quiesce_snapshot",
+			AgentID:       agentID,
+			Trusted:       true,
+			Payload:       payload,
+		})
+	}
+
 	if o.cfg.BundleStore == nil {
-		return workspace.Snapshot{}, errors.New("BundleStore is required for Mode B post-quiesce snapshot")
+		err := errors.New("BundleStore is required for Mode B post-quiesce snapshot")
+		emitPostQuiesceEvent(workspace.Snapshot{}, err)
+		return workspace.Snapshot{}, err
 	}
 	o.mu.Lock()
 	skipWorkspace := o.testMutantSkipModeBPostQuiesceSnapshot
@@ -525,16 +596,24 @@ func (o *Orchestrator) snapshotModeBPostQuiesce(
 		// AND (for remote Mode B agents) the harness-home snapshot in a single pass (N1).
 		snap, serr = o.snapshotRemoteTurnBoundary(ctx, fence, agentID, env)
 		if serr != nil {
-			return workspace.Snapshot{}, fmt.Errorf("post-quiesce workspace snapshot failed: %w", serr)
+			err := fmt.Errorf("post-quiesce workspace snapshot failed: %w", serr)
+			emitPostQuiesceEvent(workspace.Snapshot{}, err)
+			return workspace.Snapshot{}, err
 		}
 		if verr := o.cfg.BundleStore.VerifySnapshot(ctx, env.WorkspaceID, snap.SnapshotID); verr != nil {
-			return workspace.Snapshot{}, fmt.Errorf("post-quiesce workspace snapshot verification failed for %q: %w", snap.SnapshotID, verr)
+			err := fmt.Errorf("post-quiesce workspace snapshot verification failed for %q: %w", snap.SnapshotID, verr)
+			emitPostQuiesceEvent(workspace.Snapshot{}, err)
+			return workspace.Snapshot{}, err
 		}
+		emitPostQuiesceEvent(snap, nil)
 		return snap, nil
 	}
 	if hhErr := o.snapshotAndVerifyRemoteHarnessHome(ctx, agentID, env); hhErr != nil {
-		return workspace.Snapshot{}, fmt.Errorf("post-quiesce harness home snapshot failed: %w", hhErr)
+		err := fmt.Errorf("post-quiesce harness home snapshot failed: %w", hhErr)
+		emitPostQuiesceEvent(workspace.Snapshot{}, err)
+		return workspace.Snapshot{}, err
 	}
+	emitPostQuiesceEvent(snap, nil)
 	return snap, nil
 }
 

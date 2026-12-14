@@ -452,6 +452,19 @@ func (o *Orchestrator) ActiveShellCount(agentID string) int {
 	return len(o.activeShells[strings.TrimSpace(agentID)])
 }
 
+// remoteGatewayCAEnv returns a minimal sandbox-only env map containing
+// GIT_SSL_CAINFO when the driver reported EffectiveEgress.GatewayCAPath,
+// or nil when no gateway CA path is known. Host env is NEVER forwarded.
+func remoteGatewayCAEnv(caPath string) map[string]string {
+	ca := strings.TrimSpace(caPath)
+	if ca == "" {
+		return nil
+	}
+	return map[string]string{
+		"GIT_SSL_CAINFO": ca,
+	}
+}
+
 // ExecAgent executes a bounded non-interactive command inside a managed remote agent's
 // sandbox through the daemon, captures a verified Zone 1 snapshot before releasing its
 // keep-awake lease, and records a scrubbed audit event with zero output persisted.
@@ -559,6 +572,7 @@ func (o *Orchestrator) ExecAgent(ctx context.Context, req ExecAgentRequest) (Exe
 	o.mu.Lock()
 	sandboxID := lr.sandboxID
 	remoteRef := lr.remoteRef
+	gatewayCAPath := strings.TrimSpace(lr.gatewayCAPath)
 	o.mu.Unlock()
 
 	cli := entry.cfg.Provider.Client()
@@ -599,12 +613,13 @@ func (o *Orchestrator) ExecAgent(ctx context.Context, req ExecAgentRequest) (Exe
 	execCtx, execCancel := context.WithTimeout(ctx, timeout+execContextSlack)
 	defer execCancel()
 
-	// Host env is NEVER forwarded: Env is strictly nil so only the sandbox's own env applies.
+	// Host env is NEVER forwarded: only the sandbox's own env applies, plus
+	// GIT_SSL_CAINFO when the driver reported EffectiveEgress.GatewayCAPath.
 	resp, execErr := cli.ExecRun(execCtx, sandboxdriver.ExecRunReq{
 		SandboxID:      sandboxID,
 		Argv:           argv,
 		Cwd:            cwd,
-		Env:            nil,
+		Env:            remoteGatewayCAEnv(gatewayCAPath),
 		TimeoutMS:      timeout.Milliseconds(),
 		MaxOutputBytes: maxOut,
 	})
@@ -1001,6 +1016,7 @@ func (o *Orchestrator) OpenAgentShell(ctx context.Context, req OpenShellRequest,
 	o.mu.Lock()
 	sbID := lr.sandboxID
 	remRef := lr.remoteRef
+	gatewayCAPath := strings.TrimSpace(lr.gatewayCAPath)
 	o.mu.Unlock()
 	sh.mu.Lock()
 	sh.SandboxID = sbID
@@ -1020,7 +1036,8 @@ func (o *Orchestrator) OpenAgentShell(ctx context.Context, req OpenShellRequest,
 		markedPending = true
 	}
 
-	// Host env is NEVER forwarded into the PTY: Env is strictly nil.
+	// Host env is NEVER forwarded into the PTY: only GIT_SSL_CAINFO is injected when
+	// the driver reported EffectiveEgress.GatewayCAPath.
 	// Dispatch PTYOpen on a detached bounded context while selecting on openCtx.Done() so
 	// cancellation returns immediately AND any late in-flight PTYOpen response is closed
 	// automatically rather than leaking an orphaned remote PTY.
@@ -1032,7 +1049,7 @@ func (o *Orchestrator) OpenAgentShell(ctx context.Context, req OpenShellRequest,
 		SandboxID: sbID,
 		Argv:      argv,
 		Cwd:       cwd,
-		Env:       nil,
+		Env:       remoteGatewayCAEnv(gatewayCAPath),
 		Cols:      cols,
 		Rows:      rows,
 	}

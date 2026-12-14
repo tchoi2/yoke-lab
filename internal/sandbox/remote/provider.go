@@ -1097,7 +1097,10 @@ func (p *Provider) AttachSandboxWithProfile(ctx context.Context, sandboxID, remo
 		p.mu.Unlock()
 		return ev, p.driverLostErr()
 	}
-	if _, exists := p.sandboxes[sandboxID]; exists {
+	if existing, exists := p.sandboxes[sandboxID]; exists {
+		if ev.EffectiveEgress != nil {
+			existing.instance.EffectiveEgress = cloneEffectiveEgress(ev.EffectiveEgress)
+		}
 		p.mu.Unlock()
 		return ev, nil
 	}
@@ -1114,6 +1117,7 @@ func (p *Provider) AttachSandboxWithProfile(ctx context.Context, sandboxID, remo
 			RealizedIsolation: p.maxIsolation,
 			State:             ev.State,
 			CreatedAt:         time.Now().UTC(),
+			EffectiveEgress:   cloneEffectiveEgress(ev.EffectiveEgress),
 		},
 		requiredMinRank: minRank,
 		realizedRank:    realizedRank,
@@ -1393,12 +1397,20 @@ func (p *Provider) Executor(sandboxID string) (*executor.RemoteExecutor, error) 
 	}
 	p.mu.RLock()
 	cli := p.client
-	_, exists := p.sandboxes[sandboxID]
+	ts, exists := p.sandboxes[sandboxID]
+	var gatewayCAPath string
+	if exists && ts != nil && ts.instance.EffectiveEgress != nil {
+		gatewayCAPath = strings.TrimSpace(ts.instance.EffectiveEgress.GatewayCAPath)
+	}
 	p.mu.RUnlock()
 	if !exists {
 		return nil, fmt.Errorf("%w: sandbox %q", ErrSandboxNotFound, sandboxID)
 	}
-	return executor.NewRemoteExecutor(cli, sandboxID)
+	var opts []executor.RemoteExecutorOption
+	if gatewayCAPath != "" {
+		opts = append(opts, executor.WithGatewayCAPath(gatewayCAPath))
+	}
+	return executor.NewRemoteExecutor(cli, sandboxID, opts...)
 }
 
 // Launch implements sandbox.Provider.Launch by provisioning a remote sandbox that

@@ -429,3 +429,102 @@ func TestRemoteProviderReconnectAndProbeHealthAfterCrash(t *testing.T) {
 	}
 	_ = prov.DestroySandbox(ctx, sb.SandboxID)
 }
+
+func TestRemoteProvider_ExecutorInjectsGitSSLCAInfoFromEffectiveEgress(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	bin := buildFakeDriverBin(t)
+
+	t.Run("with_gateway_ca_path_create_and_reattach", func(t *testing.T) {
+		const caPath = "/run/tawl-test/provider-gateway-ca.pem"
+		prov, err := remote.NewProvider(remote.Config{
+			DriverBin: bin,
+			DriverArgs: []string{
+				"--isolation", "I3",
+				"--egress-profiles", "git-ro=pol-git",
+				"--gateway-ca-path", caPath,
+			},
+			MinIsolation:     "I3",
+			DisableKeepalive: true,
+			PollInterval:     200 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewProvider: %v", err)
+		}
+		defer func() { _ = prov.Close() }()
+
+		sb, err := prov.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{
+			MinIsolation: "I3",
+			Network:      sandboxdriver.NetworkConfig{EgressProfile: "git-ro"},
+		})
+		if err != nil {
+			t.Fatalf("CreateSandbox: %v", err)
+		}
+		ex, err := prov.Executor(sb.SandboxID)
+		if err != nil {
+			t.Fatalf("Executor: %v", err)
+		}
+		res, err := ex.Exec(ctx, executor.ExecReq{
+			Argv: []string{"/bin/sh", "-c", "printf 'CA=%s\n' \"$GIT_SSL_CAINFO\""},
+		})
+		if err != nil || res.ExitCode != 0 {
+			t.Fatalf("Exec: res=%+v err=%v", res, err)
+		}
+		if strings.TrimSpace(res.Stdout) != "CA="+caPath {
+			t.Fatalf("expected GIT_SSL_CAINFO=%q after CreateSandbox, got %q", caPath, res.Stdout)
+		}
+
+		// Detach and reattach via AttachSandboxWithProfile: Executor must still receive GIT_SSL_CAINFO.
+		prov.DetachSandbox(sb.SandboxID)
+		if _, err := prov.AttachSandboxWithProfile(ctx, sb.SandboxID, sb.RemoteRef, "git-ro"); err != nil {
+			t.Fatalf("AttachSandboxWithProfile: %v", err)
+		}
+		ex2, err := prov.Executor(sb.SandboxID)
+		if err != nil {
+			t.Fatalf("Executor after reattach: %v", err)
+		}
+		res2, err := ex2.Exec(ctx, executor.ExecReq{
+			Argv: []string{"/bin/sh", "-c", "printf 'CA=%s\n' \"$GIT_SSL_CAINFO\""},
+		})
+		if err != nil || res2.ExitCode != 0 {
+			t.Fatalf("Exec after reattach: res=%+v err=%v", res2, err)
+		}
+		if strings.TrimSpace(res2.Stdout) != "CA="+caPath {
+			t.Fatalf("expected GIT_SSL_CAINFO=%q after AttachSandboxWithProfile, got %q", caPath, res2.Stdout)
+		}
+		_ = prov.DestroySandbox(ctx, sb.SandboxID)
+	})
+
+	t.Run("without_gateway_ca_path_omits_git_ssl_cainfo", func(t *testing.T) {
+		prov, err := remote.NewProvider(remote.Config{
+			DriverBin:        bin,
+			DriverArgs:       []string{"--isolation", "I3"},
+			MinIsolation:     "I3",
+			DisableKeepalive: true,
+			PollInterval:     200 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewProvider: %v", err)
+		}
+		defer func() { _ = prov.Close() }()
+
+		sb, err := prov.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I3"})
+		if err != nil {
+			t.Fatalf("CreateSandbox: %v", err)
+		}
+		ex, err := prov.Executor(sb.SandboxID)
+		if err != nil {
+			t.Fatalf("Executor: %v", err)
+		}
+		res, err := ex.Exec(ctx, executor.ExecReq{
+			Argv: []string{"/bin/sh", "-c", "printf 'CA=%s\n' \"$GIT_SSL_CAINFO\""},
+		})
+		if err != nil || res.ExitCode != 0 {
+			t.Fatalf("Exec: res=%+v err=%v", res, err)
+		}
+		if strings.TrimSpace(res.Stdout) != "CA=" {
+			t.Fatalf("expected empty GIT_SSL_CAINFO when driver reports no GatewayCAPath, got %q", res.Stdout)
+		}
+		_ = prov.DestroySandbox(ctx, sb.SandboxID)
+	})
+}

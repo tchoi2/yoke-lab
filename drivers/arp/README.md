@@ -103,6 +103,7 @@ fails fast at startup with exit code **2** without echoing the header value.
 | `TAWL_ARP_EGRESS_MODE` | `--egress-mode` | *(unset)* | Optional default container egress mode (`node_gateway`) |
 | `TAWL_ARP_EGRESS_PROFILES` | `--egress-profiles` | *(unset)* | Named egress profile map (`profile=ref[,ref...]` entries separated by `;`; empty RHS = container deny-all, rejected on VMs) |
 | `TAWL_ARP_EGRESS_PROFILES_FILE` | `--egress-profiles-file` | *(unset)* | JSON file mapping profile names to arrays of ARP OutboundPolicy refs (`{profile: [refs]}`) |
+| `TAWL_ARP_GATEWAY_CA_PATH` | `--gateway-ca-path` | *(auto-discovered)* | Path inside sandbox to the egress gateway CA PEM bundle reported in `effective_egress.gateway_ca_path` (forwarded by `tawl` as `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, and `GIT_SSL_CAINFO` for Mode B harnesses and `GIT_SSL_CAINFO` for Mode A remote exec/shell) |
 | `TAWL_ARP_TIMEOUT_SECONDS` | -- | `1800` | Driver `lifecycle.timeout_seconds` TTL (shorter than the 86400 s control-plane default) |
 | `TAWL_ARP_READY_TIMEOUT_SECONDS` | — | `300` | Max seconds to wait for control-plane running + data-plane readiness |
 | `TAWL_ARP_RUN_ID` | — | `run-<random>` | `tawl-driver-run` hygiene label value |

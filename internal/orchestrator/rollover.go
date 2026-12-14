@@ -330,9 +330,10 @@ func (o *Orchestrator) prepareWakeSession(ctx context.Context, curFence func() s
 		}
 	}
 
+	var quiesceErr error
 	if o.isAwake(agent.ID) || prev.harness != "" {
 		if oldAdp, aerr := o.cfg.Driver.AdapterFor(oldHarness); aerr == nil {
-			_ = oldAdp.Sleep(ctx, agent.ID)
+			quiesceErr = o.quiesceAdapterBeforeSnapshot(ctx, oldAdp, agent.ID, "rollover", o.LiveRemoteSandboxID(agent.ID))
 		}
 		o.clearAwake(agent.ID)
 	}
@@ -343,7 +344,7 @@ func (o *Orchestrator) prepareWakeSession(ctx context.Context, curFence func() s
 		if env, isRemote, eerr := o.agentRemoteEnv(agent.ID); eerr == nil && isRemote {
 			if liveSbID := o.LiveRemoteSandboxID(agent.ID); liveSbID != "" {
 				fence := curFence()
-				if _, qerr := o.snapshotModeBPostQuiesce(ctx, fence, agent.ID, env); qerr != nil {
+				if _, qerr := o.snapshotModeBPostQuiesce(ctx, fence, agent.ID, env, "rollover", quiesceErr); qerr != nil {
 					now := o.now()
 					_ = o.cfg.Store.SetEnvironmentSnapshotPendingFenced(fence, env.ID, true, now)
 					o.markRemoteSnapshotDegraded(fence, agent, env, liveSbID, env.RemoteRef, fmt.Errorf("pre-rollover %w", qerr), now)

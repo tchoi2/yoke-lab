@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -313,12 +314,13 @@ func (o *Orchestrator) Terminate(ctx context.Context, agentID string) error {
 	}
 	o.cancelOpeningShellsForAgent(agt.ID, "agent_terminated")
 
+	var quiesceErr error
 	if adp != nil && o.isLive(agt.ID) {
 		if terr := adp.Terminate(ctx, agt.ID); terr != nil && !errors.Is(terr, adapter.ErrNotAwake) {
 			if !errors.Is(terr, adapter.ErrUnsupportedCapability) {
 				return terr
 			}
-			_ = adp.Sleep(ctx, agt.ID)
+			quiesceErr = o.quiesceAdapterBeforeSnapshot(ctx, adp, agt.ID, "terminate", o.LiveRemoteSandboxID(agt.ID))
 		}
 	}
 	// R5 + S2: now past all early returns and committed to snapshotBeforeTerminate.
@@ -331,7 +333,7 @@ func (o *Orchestrator) Terminate(ctx context.Context, agentID string) error {
 	// (including reattaching a detached degraded/snapshot_pending sandbox after driver_lost).
 	// If a detached degraded/snapshot_pending sandbox cannot be snapshotted and is not confirmed
 	// dead, refuse Terminate without destroying it so unsnapshotted work is never silently lost.
-	snapErr, snapNotice, refuseErr := o.snapshotBeforeTerminate(ctx, agt)
+	snapErr, snapNotice, refuseErr := o.snapshotBeforeTerminate(ctx, agt, quiesceErr)
 	if refuseErr != nil {
 		// Harness and shells have already been torn down above; keep o.awake and DB agent
 		// state consistent (sleeping) while preserving the degraded/bound remote sandbox intact.
@@ -519,6 +521,7 @@ func (o *Orchestrator) prepareRetireWithTargets(ctx context.Context, agentID str
 
 	// Step A: Quiesce all live adapter handles BEFORE taking post-quiesce Mode B snapshots
 	// or destroying any remote sandboxes.
+	quiesceErrs := make(map[string]error)
 	for _, t := range targets {
 		o.resetAutoRetry(t.ID)
 		o.mu.Lock()
@@ -532,8 +535,11 @@ func (o *Orchestrator) prepareRetireWithTargets(ctx context.Context, agentID str
 			if h.activeTaskID != "" {
 				_ = adp.CancelTask(ctx, t.ID, h.activeTaskID)
 			}
-			if serr := adp.Sleep(ctx, t.ID); serr != nil && !errors.Is(serr, adapter.ErrNotAwake) {
-				_ = adp.Terminate(ctx, t.ID)
+			if serr := o.quiesceAdapterBeforeSnapshot(ctx, adp, t.ID, "retire", o.LiveRemoteSandboxID(t.ID)); serr != nil {
+				quiesceErrs[t.ID] = serr
+				if terr := adp.Terminate(ctx, t.ID); terr != nil && !errors.Is(terr, adapter.ErrNotAwake) {
+					fmt.Fprintf(os.Stderr, "tawl: WARNING: retire fallback Terminate failed for agent %s: %v\n", t.ID, terr)
+				}
 			}
 		}
 		o.clearAwake(t.ID)
@@ -591,7 +597,7 @@ func (o *Orchestrator) prepareRetireWithTargets(ctx context.Context, agentID str
 		if !hasFence {
 			return "", nil, fmt.Errorf("agent %q cannot capture pre-retire Mode B snapshot without leader lease: %w", t.ID, store.ErrLeaseLost)
 		}
-		if _, qerr := o.snapshotModeBPostQuiesce(ctx, fence, t.ID, env); qerr != nil {
+		if _, qerr := o.snapshotModeBPostQuiesce(ctx, fence, t.ID, env, "retire", quiesceErrs[t.ID]); qerr != nil {
 			_ = o.cfg.Store.SetEnvironmentSnapshotPendingFenced(fence, env.ID, true, now)
 			o.markRemoteSnapshotDegraded(fence, t, env, liveSbID, env.RemoteRef, fmt.Errorf("pre-retire %w", qerr), now)
 			return "", nil, fmt.Errorf(

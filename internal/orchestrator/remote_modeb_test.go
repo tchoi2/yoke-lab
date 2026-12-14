@@ -338,15 +338,17 @@ func (s *recordingModeBSink) snapshotEvents() []adapter.Event {
 }
 
 type modeBTestHarness struct {
-	ctx   context.Context
-	tmp   string
-	repo  string
-	ds    *store.DaemonStore
-	prov  *remote.Provider
-	bs    *workspace.GitBundleStore
-	orch  *orchestrator.Orchestrator
-	sink  *recordingModeBSink
-	ccAdp *claudecode.Adapter
+	ctx    context.Context
+	cancel context.CancelFunc
+	tmp    string
+	repo   string
+	ds     *store.DaemonStore
+	prov   *remote.Provider
+	bs     *workspace.GitBundleStore
+	drv    *orchestrator.LocalPlacementDriver
+	orch   *orchestrator.Orchestrator
+	sink   *recordingModeBSink
+	ccAdp  *claudecode.Adapter
 }
 
 func newRemoteModeBHarnessWithDriverArgs(
@@ -468,15 +470,17 @@ func newRemoteModeBHarnessWithDriverArgs(
 	waitForModeB(t, 5*time.Second, func() bool { return orch.IsLeader() }, "leader acquired")
 
 	return &modeBTestHarness{
-		ctx:   ctx,
-		tmp:   tmp,
-		repo:  repo,
-		ds:    ds,
-		prov:  prov,
-		bs:    bs,
-		orch:  orch,
-		sink:  sink,
-		ccAdp: ccAdp,
+		ctx:    ctx,
+		cancel: cancel,
+		tmp:    tmp,
+		repo:   repo,
+		ds:     ds,
+		prov:   prov,
+		bs:     bs,
+		drv:    drv,
+		orch:   orch,
+		sink:   sink,
+		ccAdp:  ccAdp,
 	}
 }
 
@@ -1145,15 +1149,17 @@ func newRemoteModeBHarnessWithCustomProvider(
 	waitForModeB(t, 5*time.Second, func() bool { return orch.IsLeader() }, "leader acquired")
 
 	return &modeBTestHarness{
-		ctx:   ctx,
-		tmp:   tmp,
-		repo:  repo,
-		ds:    ds,
-		prov:  prov,
-		bs:    bs,
-		orch:  orch,
-		sink:  sink,
-		ccAdp: ccAdp,
+		ctx:    ctx,
+		cancel: cancel,
+		tmp:    tmp,
+		repo:   repo,
+		ds:     ds,
+		prov:   prov,
+		bs:     bs,
+		drv:    drv,
+		orch:   orch,
+		sink:   sink,
+		ccAdp:  ccAdp,
 	}
 }
 
@@ -1253,6 +1259,9 @@ func TestRemoteModeB_SentinelRealKeyNeverEntersSandboxAndMutantCatch(t *testing.
 				}
 				if em["SSL_CERT_FILE"] != "/etc/ssl/certs/tawl-test-gateway-ca.pem" {
 					return fmt.Errorf("wire SSL_CERT_FILE=%q want gateway CA path", em["SSL_CERT_FILE"])
+				}
+				if em["GIT_SSL_CAINFO"] != "/etc/ssl/certs/tawl-test-gateway-ca.pem" {
+					return fmt.Errorf("wire GIT_SSL_CAINFO=%q want gateway CA path", em["GIT_SSL_CAINFO"])
 				}
 			}
 		}
@@ -1636,6 +1645,7 @@ rec = {
     "NPM_CONFIG_IGNORE_SCRIPTS": os.environ.get("NPM_CONFIG_IGNORE_SCRIPTS", ""),
     "NODE_EXTRA_CA_CERTS": os.environ.get("NODE_EXTRA_CA_CERTS", ""),
     "SSL_CERT_FILE": os.environ.get("SSL_CERT_FILE", ""),
+    "GIT_SSL_CAINFO": os.environ.get("GIT_SSL_CAINFO", ""),
     "home_has_npmrc": os.path.exists(os.path.join(os.environ.get("HOME", ""), ".npmrc")),
     "harness_home_exists_during_install": os.path.exists(os.path.join(os.path.dirname(prefix), "home", ".npmrc")),
 }
@@ -1702,6 +1712,7 @@ with open(os.path.join(pkg_dir, "package.json"), "w") as pf:
 		NPMConfigIgnoreScripts         string   `json:"NPM_CONFIG_IGNORE_SCRIPTS"`
 		NodeExtraCACerts               string   `json:"NODE_EXTRA_CA_CERTS"`
 		SSLCertFile                    string   `json:"SSL_CERT_FILE"`
+		GitSSLCAInfo                   string   `json:"GIT_SSL_CAINFO"`
 		HomeHasNPMRC                   bool     `json:"home_has_npmrc"`
 		HarnessHomeExistsDuringInstall bool     `json:"harness_home_exists_during_install"`
 	}
@@ -1729,8 +1740,8 @@ with open(os.path.join(pkg_dir, "package.json"), "w") as pf:
 	if strings.HasSuffix(rec.HOME, "/home") {
 		t.Fatalf("npm install HOME %q must be an isolated temp dir, not harness home", rec.HOME)
 	}
-	if rec.NodeExtraCACerts != "/etc/ssl/certs/tawl-test-gateway-ca.pem" || rec.SSLCertFile != "/etc/ssl/certs/tawl-test-gateway-ca.pem" {
-		t.Fatalf("expected gateway CA env forwarded to npm install, got NODE_EXTRA_CA_CERTS=%q SSL_CERT_FILE=%q", rec.NodeExtraCACerts, rec.SSLCertFile)
+	if rec.NodeExtraCACerts != "/etc/ssl/certs/tawl-test-gateway-ca.pem" || rec.SSLCertFile != "/etc/ssl/certs/tawl-test-gateway-ca.pem" || rec.GitSSLCAInfo != "/etc/ssl/certs/tawl-test-gateway-ca.pem" {
+		t.Fatalf("expected gateway CA env forwarded to npm install, got NODE_EXTRA_CA_CERTS=%q SSL_CERT_FILE=%q GIT_SSL_CAINFO=%q", rec.NodeExtraCACerts, rec.SSLCertFile, rec.GitSSLCAInfo)
 	}
 	argLine := strings.Join(rec.Args, " ")
 	for _, want := range []string{"--registry https://registry.npmjs.org/", "--ignore-scripts", "--no-audit", "--no-fund", "@anthropic-ai/claude-code@2.1.72"} {
@@ -1888,9 +1899,9 @@ permission_mode = "bypassPermissions"
 		if len(wEnvs) == 0 {
 			t.Fatalf("expected recorded wire env")
 		}
-		if wEnvs[0]["NODE_EXTRA_CA_CERTS"] != caPath || wEnvs[0]["SSL_CERT_FILE"] != caPath {
-			t.Fatalf("expected NODE_EXTRA_CA_CERTS & SSL_CERT_FILE=%q, got NODE=%q SSL=%q",
-				caPath, wEnvs[0]["NODE_EXTRA_CA_CERTS"], wEnvs[0]["SSL_CERT_FILE"])
+		if wEnvs[0]["NODE_EXTRA_CA_CERTS"] != caPath || wEnvs[0]["SSL_CERT_FILE"] != caPath || wEnvs[0]["GIT_SSL_CAINFO"] != caPath {
+			t.Fatalf("expected NODE_EXTRA_CA_CERTS, SSL_CERT_FILE & GIT_SSL_CAINFO=%q, got NODE=%q SSL=%q GIT=%q",
+				caPath, wEnvs[0]["NODE_EXTRA_CA_CERTS"], wEnvs[0]["SSL_CERT_FILE"], wEnvs[0]["GIT_SSL_CAINFO"])
 		}
 	})
 
@@ -1953,9 +1964,9 @@ permission_mode = "bypassPermissions"
 		if len(wEnvs) == 0 {
 			t.Fatalf("expected recorded wire env")
 		}
-		if wEnvs[0]["NODE_EXTRA_CA_CERTS"] != "" || wEnvs[0]["SSL_CERT_FILE"] != "" {
-			t.Fatalf("loopback replay without egress profile should not set gateway CA env, got NODE=%q SSL=%q",
-				wEnvs[0]["NODE_EXTRA_CA_CERTS"], wEnvs[0]["SSL_CERT_FILE"])
+		if wEnvs[0]["NODE_EXTRA_CA_CERTS"] != "" || wEnvs[0]["SSL_CERT_FILE"] != "" || wEnvs[0]["GIT_SSL_CAINFO"] != "" {
+			t.Fatalf("loopback replay without egress profile should not set gateway CA env, got NODE=%q SSL=%q GIT=%q",
+				wEnvs[0]["NODE_EXTRA_CA_CERTS"], wEnvs[0]["SSL_CERT_FILE"], wEnvs[0]["GIT_SSL_CAINFO"])
 		}
 	})
 }
@@ -2288,6 +2299,414 @@ func TestRemoteModeB_R2B1_ShutdownAndRecoveryPreservePostTurnWrites(t *testing.T
 		}
 		if !foundBG {
 			t.Fatalf("R2-B1 RECOVERY VIOLATION: bg_recover.txt lost during leader-acquire reconciliation! diff=%+v", d.Changes)
+		}
+	})
+}
+
+// F1 regression test:
+//   - shutdownRemoteSandboxes runs Mode B post-quiesce snapshots + destroys in bounded parallel
+//     (max 4 concurrent agents) rather than sequentially at up to 10s per agent.
+//   - A failing post-quiesce snapshot on one agent preserves its sandbox (#52) without blocking
+//     sibling cleanups.
+//   - Cancelling leaderCtx before/during shutdown preserves running Mode B sandboxes (#52).
+func TestRemoteModeB_F1_ShutdownParallelBoundedAndIsolatesFailures(t *testing.T) {
+	t.Run("parallel_bounded_max4_and_isolates_failing_agent", func(t *testing.T) {
+		const (
+			numAgents    = 6
+			failIdx      = 2
+			hookDelay    = 900 * time.Millisecond
+			failAgentID  = "agt_f1_2"
+			maxAllowedIn = 4
+		)
+		var (
+			inShutdown     atomic.Bool
+			inFlight       atomic.Int32
+			maxInFlight    atomic.Int32
+			hookCalls      atomic.Int32
+			hookTimeMu     sync.Mutex
+			firstHookEnter time.Time
+			lastHookExit   time.Time
+		)
+		h := newRemoteModeBHarness(t, map[string]string{"remote-cc.toml": remoteModeBCCSpec},
+			func(_ *orchestrator.RemoteDriverConfig, cfg *orchestrator.Config) {
+				cfg.WakeQueue = orchestrator.WakeQueueConfig{
+					MaxActive:       numAgents + 2,
+					Burst:           numAgents + 2,
+					ColdBootsPerSec: 100,
+				}
+				cfg.RemoteSnapshotHook = func(ctx context.Context, agentID, _ string) error {
+					if !inShutdown.Load() {
+						return nil
+					}
+					enteredAt := time.Now()
+					hookTimeMu.Lock()
+					if firstHookEnter.IsZero() || enteredAt.Before(firstHookEnter) {
+						firstHookEnter = enteredAt
+					}
+					hookTimeMu.Unlock()
+
+					hookCalls.Add(1)
+					cur := inFlight.Add(1)
+					for {
+						prev := maxInFlight.Load()
+						if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+							break
+						}
+					}
+					defer func() {
+						exitedAt := time.Now()
+						hookTimeMu.Lock()
+						if exitedAt.After(lastHookExit) {
+							lastHookExit = exitedAt
+						}
+						hookTimeMu.Unlock()
+						inFlight.Add(-1)
+					}()
+					select {
+					case <-time.After(hookDelay):
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+					if agentID == failAgentID {
+						return errors.New("injected F1 shutdown post-quiesce snapshot failure")
+					}
+					return nil
+				}
+			})
+
+		agentIDs := make([]string, numAgents)
+		execs := make([]*executor.RemoteExecutor, numAgents)
+		for i := 0; i < numAgents; i++ {
+			aid := fmt.Sprintf("agt_f1_%d", i)
+			bgName := fmt.Sprintf("bg_%d.txt", i)
+			sp, err := h.orch.SpawnManagedAgent(h.ctx, orchestrator.SpawnRequest{
+				ID: aid, Name: aid, SpecRef: "remote-cc", Harness: "claude-code",
+				DriverName: "cloud", EgressProfile: "anthropic-model", WorkDir: h.repo,
+				Prompt: fmt.Sprintf("WRITE:a_%d.txt:turn1 BGWRITE:%s:post-turn-%d", i, bgName, i),
+			})
+			if err != nil {
+				t.Fatalf("spawn %s: %v", aid, err)
+			}
+			agentIDs[i] = sp.Detail.Agent.ID
+		}
+
+		for i, aid := range agentIDs {
+			tasks := waitForTaskCount(t, h.ds, aid, 1, 25*time.Second)
+			if tasks[0].Status != store.TaskStatusCompleted {
+				t.Fatalf("agent %s turn 1 failed: %s", aid, tasks[0].Report)
+			}
+			sbID := h.orch.LiveRemoteSandboxID(aid)
+			if sbID == "" {
+				t.Fatalf("agent %s missing live sandbox", aid)
+			}
+			ex, err := h.prov.Executor(sbID)
+			if err != nil {
+				t.Fatalf("Executor(%s): %v", aid, err)
+			}
+			execs[i] = ex
+			bgName := fmt.Sprintf("bg_%d.txt", i)
+			waitForModeB(t, 5*time.Second, func() bool {
+				_, rerr := ex.Read(h.ctx, executor.ReadReq{Path: bgName})
+				return rerr == nil
+			}, bgName+" written")
+		}
+
+		// Arm slow/faulty shutdown snapshot hook and run Stop().
+		inShutdown.Store(true)
+		h.orch.Stop()
+
+		if gotCalls := hookCalls.Load(); gotCalls != numAgents {
+			t.Fatalf("expected %d shutdown snapshot hook calls, got %d", numAgents, gotCalls)
+		}
+		gotMax := maxInFlight.Load()
+		if gotMax < 2 || gotMax > maxAllowedIn {
+			t.Fatalf("F1 concurrency bound violated: maxInFlight=%d, want in [2, %d]", gotMax, maxAllowedIn)
+		}
+		// Sequential execution of numAgents hooks sleeping hookDelay each has a hard lower
+		// bound of numAgents * hookDelay (6 * 900ms = 5.4s); bounded max-4 parallelism
+		// finishes in 2 waves (~1.8s + minor snapshot overhead), strictly below seqFloor.
+		hookSpan := lastHookExit.Sub(firstHookEnter)
+		seqFloor := time.Duration(numAgents) * hookDelay
+		if hookSpan >= seqFloor {
+			t.Fatalf("F1 expected parallel shutdown hook span strictly faster than sequential floor %s, took %s (maxInFlight=%d)",
+				seqFloor, hookSpan, gotMax)
+		}
+
+		// Verify all healthy siblings captured post-turn bg files and destroyed their sandboxes,
+		// while the 1 failing agent preserved its sandbox intact (#52)!
+		for i, aid := range agentIDs {
+			env, err := h.ds.GetAgentEnvironment(aid)
+			if err != nil {
+				t.Fatalf("GetAgentEnvironment(%s): %v", aid, err)
+			}
+			bgName := fmt.Sprintf("bg_%d.txt", i)
+			if i == failIdx {
+				if got, rerr := execs[i].Read(h.ctx, executor.ReadReq{Path: bgName}); rerr != nil || !strings.Contains(string(got.Data), fmt.Sprintf("post-turn-%d", i)) {
+					t.Fatalf("F1/#52 VIOLATION: failing agent %s sandbox must be kept alive, read err=%v data=%q", aid, rerr, string(got.Data))
+				}
+				if env.State != "degraded" || !env.WorkLost || env.SandboxID == "" {
+					t.Fatalf("expected failing agent %s env degraded+work_lost+bound, got %+v", aid, env)
+				}
+				continue
+			}
+			if env.SandboxID != "" || env.State != "sleeping" {
+				t.Fatalf("expected healthy sibling %s cleaned up (sleeping, unbound), got %+v", aid, env)
+			}
+			if _, rerr := execs[i].Read(h.ctx, executor.ReadReq{Path: bgName}); rerr == nil {
+				t.Fatalf("expected healthy sibling %s sandbox to be destroyed after verified snapshot", aid)
+			}
+			d, derr := h.bs.Diff(h.ctx, workspace.DiffReq{WorkspaceID: env.WorkspaceID, CandidateSnapshotID: env.LastSnapshotID})
+			if derr != nil {
+				t.Fatalf("Diff(%s): %v", aid, derr)
+			}
+			foundBG := false
+			for _, c := range d.Changes {
+				if c.Path == bgName {
+					foundBG = true
+				}
+			}
+			if !foundBG {
+				t.Fatalf("expected healthy sibling %s snapshot %s to capture %s, diff=%+v", aid, env.LastSnapshotID, bgName, d.Changes)
+			}
+		}
+
+		foundUnsnapEv := false
+		for _, ev := range h.sink.snapshotEvents() {
+			if ev.Type == "remote.shutdown_unsnapshotted" && ev.AgentID == failAgentID {
+				foundUnsnapEv = true
+				break
+			}
+		}
+		if !foundUnsnapEv {
+			t.Fatalf("expected remote.shutdown_unsnapshotted event for failing agent %s", failAgentID)
+		}
+	})
+
+	t.Run("leader_ctx_cancelled_preserves_running_modeb_sandbox", func(t *testing.T) {
+		h := newRemoteModeBHarness(t, map[string]string{"remote-cc.toml": remoteModeBCCSpec}, nil)
+		sp, err := h.orch.SpawnManagedAgent(h.ctx, orchestrator.SpawnRequest{
+			ID: "agt_f1_ctx", Name: "f1-ctx", SpecRef: "remote-cc", Harness: "claude-code",
+			DriverName: "cloud", EgressProfile: "anthropic-model", WorkDir: h.repo,
+			Prompt: "WRITE:a.txt:turn1 BGWRITE:bg_ctx.txt:after-turn-ctx",
+		})
+		if err != nil {
+			t.Fatalf("spawn: %v", err)
+		}
+		aid := sp.Detail.Agent.ID
+		waitForTaskCount(t, h.ds, aid, 1, 15*time.Second)
+		sb1 := h.orch.LiveRemoteSandboxID(aid)
+		ex, err := h.prov.Executor(sb1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitForModeB(t, 5*time.Second, func() bool {
+			_, rerr := ex.Read(h.ctx, executor.ReadReq{Path: "bg_ctx.txt"})
+			return rerr == nil
+		}, "bg_ctx.txt written")
+
+		// Cancel parent context (which cancels leaderCtx) before Stop():
+		// per-agent shutdown ctx derives from leaderCtx, so shutdown must NOT destroy
+		// the running Mode B sandbox without a fresh verified post-quiesce snapshot.
+		h.cancel()
+		h.orch.Stop()
+
+		readCtx, readCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer readCancel()
+		if got, rerr := ex.Read(readCtx, executor.ReadReq{Path: "bg_ctx.txt"}); rerr != nil || !strings.Contains(string(got.Data), "after-turn-ctx") {
+			t.Fatalf("F1/#52 VIOLATION: cancelled leaderCtx must preserve running Mode B sandbox, read err=%v data=%q", rerr, string(got.Data))
+		}
+	})
+}
+
+type sleepErrorWrappingAdapter struct {
+	adapter.HarnessAdapter
+	mu       sync.Mutex
+	sleepErr error
+}
+
+func (a *sleepErrorWrappingAdapter) setSleepErr(err error) {
+	a.mu.Lock()
+	a.sleepErr = err
+	a.mu.Unlock()
+}
+
+func (a *sleepErrorWrappingAdapter) Sleep(ctx context.Context, agentID string) error {
+	a.mu.Lock()
+	injected := a.sleepErr
+	a.mu.Unlock()
+	if injected != nil {
+		return injected
+	}
+	return a.HarnessAdapter.Sleep(ctx, agentID)
+}
+
+// F2 regression test:
+// When adp.Sleep returns an error before a post-quiesce snapshot, the error is logged
+// and recorded in the emitted remote.post_quiesce_snapshot event (sleep_err), while
+// still attempting the verified Zone 1 snapshot and strictly upholding the #52 destroy
+// invariant (preserving the sandbox if the snapshot fails).
+func TestRemoteModeB_F2_SleepErrorRecordedBeforePostQuiesceSnapshot(t *testing.T) {
+	t.Run("shutdown_records_sleep_err_and_captures_post_quiesce_snapshot", func(t *testing.T) {
+		h := newRemoteModeBHarness(t, map[string]string{"remote-cc.toml": remoteModeBCCSpec}, nil)
+		wrapped := &sleepErrorWrappingAdapter{HarnessAdapter: h.ccAdp}
+		h.drv.Register("claude-code", wrapped)
+
+		sp, err := h.orch.SpawnManagedAgent(h.ctx, orchestrator.SpawnRequest{
+			ID: "agt_f2_ok", Name: "f2-ok", SpecRef: "remote-cc", Harness: "claude-code",
+			DriverName: "cloud", EgressProfile: "anthropic-model", WorkDir: h.repo,
+			Prompt: "WRITE:a.txt:turn1 BGWRITE:bg_f2.txt:after-turn-f2",
+		})
+		if err != nil {
+			t.Fatalf("spawn: %v", err)
+		}
+		aid := sp.Detail.Agent.ID
+		waitForTaskCount(t, h.ds, aid, 1, 15*time.Second)
+		sb1 := h.orch.LiveRemoteSandboxID(aid)
+		ex, err := h.prov.Executor(sb1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitForModeB(t, 5*time.Second, func() bool {
+			_, rerr := ex.Read(h.ctx, executor.ReadReq{Path: "bg_f2.txt"})
+			return rerr == nil
+		}, "bg_f2.txt written")
+
+		const wantErr = "simulated shutdown sleep signal timeout"
+		wrapped.setSleepErr(errors.New(wantErr))
+		h.orch.Stop()
+
+		// Verify remote.post_quiesce_snapshot recorded sleep_err and succeeded.
+		found := false
+		for _, ev := range h.sink.snapshotEvents() {
+			if ev.Type != "remote.post_quiesce_snapshot" || ev.AgentID != aid {
+				continue
+			}
+			if ev.Payload["trigger"] == "shutdown" && ev.Payload["ok"] == true && ev.Payload["sleep_err"] == wantErr && ev.Payload["snapshot_id"] != "" {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected remote.post_quiesce_snapshot event with sleep_err=%q and ok=true, got events: %+v", wantErr, h.sink.snapshotEvents())
+		}
+
+		// Verify post-turn file was captured into Zone 1 snapshot before destroy.
+		env, err := h.ds.GetAgentEnvironment(aid)
+		if err != nil {
+			t.Fatalf("GetAgentEnvironment: %v", err)
+		}
+		d, err := h.bs.Diff(h.ctx, workspace.DiffReq{WorkspaceID: env.WorkspaceID, CandidateSnapshotID: env.LastSnapshotID})
+		if err != nil {
+			t.Fatalf("Diff: %v", err)
+		}
+		hasBG := false
+		for _, c := range d.Changes {
+			if c.Path == "bg_f2.txt" {
+				hasBG = true
+			}
+		}
+		if !hasBG {
+			t.Fatalf("expected bg_f2.txt captured in snapshot %s despite Sleep error, diff=%+v", env.LastSnapshotID, d.Changes)
+		}
+	})
+
+	t.Run("shutdown_sleep_err_and_snapshot_failure_preserves_sandbox", func(t *testing.T) {
+		var failSnap atomic.Bool
+		h := newRemoteModeBHarness(t, map[string]string{"remote-cc.toml": remoteModeBCCSpec},
+			func(_ *orchestrator.RemoteDriverConfig, cfg *orchestrator.Config) {
+				cfg.RemoteSnapshotHook = func(_ context.Context, _, _ string) error {
+					if failSnap.Load() {
+						return errors.New("injected post-quiesce snapshot error")
+					}
+					return nil
+				}
+			})
+		wrapped := &sleepErrorWrappingAdapter{HarnessAdapter: h.ccAdp}
+		h.drv.Register("claude-code", wrapped)
+
+		sp, err := h.orch.SpawnManagedAgent(h.ctx, orchestrator.SpawnRequest{
+			ID: "agt_f2_fail", Name: "f2-fail", SpecRef: "remote-cc", Harness: "claude-code",
+			DriverName: "cloud", EgressProfile: "anthropic-model", WorkDir: h.repo,
+			Prompt: "WRITE:a.txt:turn1 BGWRITE:bg_f2_fail.txt:preserve-me",
+		})
+		if err != nil {
+			t.Fatalf("spawn: %v", err)
+		}
+		aid := sp.Detail.Agent.ID
+		waitForTaskCount(t, h.ds, aid, 1, 15*time.Second)
+		sb1 := h.orch.LiveRemoteSandboxID(aid)
+		ex, err := h.prov.Executor(sb1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitForModeB(t, 5*time.Second, func() bool {
+			_, rerr := ex.Read(h.ctx, executor.ReadReq{Path: "bg_f2_fail.txt"})
+			return rerr == nil
+		}, "bg_f2_fail.txt written")
+
+		const wantErr = "simulated sleep RPC failure"
+		wrapped.setSleepErr(errors.New(wantErr))
+		failSnap.Store(true)
+		h.orch.Stop()
+
+		// #52 invariant: sandbox MUST be preserved (still readable) when post-quiesce snapshot fails!
+		if got, rerr := ex.Read(h.ctx, executor.ReadReq{Path: "bg_f2_fail.txt"}); rerr != nil || !strings.Contains(string(got.Data), "preserve-me") {
+			t.Fatalf("F2/#52 VIOLATION: sandbox must be preserved when snapshot fails after Sleep error, read err=%v data=%q", rerr, string(got.Data))
+		}
+
+		foundPostQuiesce := false
+		foundShutdownUnsnap := false
+		for _, ev := range h.sink.snapshotEvents() {
+			if ev.AgentID != aid {
+				continue
+			}
+			if ev.Type == "remote.post_quiesce_snapshot" && ev.Payload["ok"] == false && ev.Payload["sleep_err"] == wantErr && ev.Payload["error"] != "" {
+				foundPostQuiesce = true
+			}
+			if ev.Type == "remote.shutdown_unsnapshotted" && ev.Payload["sleep_err"] == wantErr {
+				foundShutdownUnsnap = true
+			}
+		}
+		if !foundPostQuiesce {
+			t.Fatalf("expected failed remote.post_quiesce_snapshot event with sleep_err=%q, got %+v", wantErr, h.sink.snapshotEvents())
+		}
+		if !foundShutdownUnsnap {
+			t.Fatalf("expected remote.shutdown_unsnapshotted event with sleep_err=%q, got %+v", wantErr, h.sink.snapshotEvents())
+		}
+	})
+
+	t.Run("retire_records_sleep_err_in_post_quiesce_event", func(t *testing.T) {
+		h := newRemoteModeBHarness(t, map[string]string{"remote-cc.toml": remoteModeBCCSpec}, nil)
+		wrapped := &sleepErrorWrappingAdapter{HarnessAdapter: h.ccAdp}
+		h.drv.Register("claude-code", wrapped)
+
+		sp, err := h.orch.SpawnManagedAgent(h.ctx, orchestrator.SpawnRequest{
+			ID: "agt_f2_retire", Name: "f2-retire", SpecRef: "remote-cc", Harness: "claude-code",
+			DriverName: "cloud", EgressProfile: "anthropic-model", WorkDir: h.repo,
+			Prompt: "WRITE:a.txt:turn1",
+		})
+		if err != nil {
+			t.Fatalf("spawn: %v", err)
+		}
+		aid := sp.Detail.Agent.ID
+		waitForTaskCount(t, h.ds, aid, 1, 15*time.Second)
+
+		const wantErr = "simulated retire sleep error"
+		wrapped.setSleepErr(errors.New(wantErr))
+		if _, err := h.orch.RetireAgentWithOptions(h.ctx, aid, store.RetireRejectIfActive, orchestrator.RetireOptions{}, nil); err != nil {
+			t.Fatalf("RetireAgentWithOptions: %v", err)
+		}
+
+		found := false
+		for _, ev := range h.sink.snapshotEvents() {
+			if ev.Type == "remote.post_quiesce_snapshot" && ev.AgentID == aid &&
+				ev.Payload["trigger"] == "retire" && ev.Payload["ok"] == true && ev.Payload["sleep_err"] == wantErr {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected retire remote.post_quiesce_snapshot event with sleep_err=%q, got %+v", wantErr, h.sink.snapshotEvents())
 		}
 	})
 }

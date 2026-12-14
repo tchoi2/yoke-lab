@@ -165,6 +165,7 @@ type Orchestrator struct {
 
 	ctx          context.Context
 	cancel       context.CancelFunc
+	leaderCtx    context.Context
 	leaderCancel context.CancelFunc
 	stopping     bool
 	wg           sync.WaitGroup
@@ -377,6 +378,7 @@ func (o *Orchestrator) Start(parent context.Context) {
 	o.mu.Lock()
 	o.ctx, o.cancel = context.WithCancel(parent)
 	leaderCtx, leaderCancel := context.WithCancel(parent)
+	o.leaderCtx = leaderCtx
 	o.leaderCancel = leaderCancel
 	ctx := o.ctx
 	o.mu.Unlock()
@@ -472,6 +474,7 @@ func (o *Orchestrator) Stop() {
 		o.mu.Lock()
 		o.stopping = true
 		cancel := o.cancel
+		leaderCtx := o.leaderCtx
 		leaderCancel := o.leaderCancel
 		o.mu.Unlock()
 		if cancel != nil {
@@ -485,7 +488,7 @@ func (o *Orchestrator) Stop() {
 		// Run shutdownRemoteSandboxes while leadership is still held so Mode B
 		// post-quiesce snapshots (and Mode A final snapshots) can persist fenced
 		// Zone 1 snapshots cleanly before releasing leadership (R2-B1).
-		o.shutdownRemoteSandboxes()
+		o.shutdownRemoteSandboxes(leaderCtx)
 		o.stopRemoteDrivers()
 		if o.eventHub != nil {
 			o.eventHub.closeAll()
