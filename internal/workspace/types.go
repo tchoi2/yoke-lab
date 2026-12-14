@@ -200,11 +200,12 @@ type ForkReq struct {
 	Bindings     []RepoBinding `json:"bindings,omitempty"`
 }
 
-// RewindReq requests restoring workspace files in place to an earlier checkpoint (post-v1).
+// RewindReq requests restoring workspace files in place to an earlier checkpoint.
 type RewindReq struct {
-	WorkspaceID  string     `json:"workspace_id"`
-	CheckpointID string     `json:"checkpoint_id"`
-	Fence        LeaseFence `json:"fence"`
+	WorkspaceID        string     `json:"workspace_id"`
+	CheckpointID       string     `json:"checkpoint_id"`
+	RollbackSnapshotID string     `json:"rollback_snapshot_id,omitempty"`
+	Fence              LeaseFence `json:"fence"`
 }
 
 // PathPolicy declares Zone 1 Layer 4 pre-promote path restrictions.

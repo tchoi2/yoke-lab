@@ -77,6 +77,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     status           TEXT NOT NULL DEFAULT 'queued',
     outcome          TEXT NOT NULL DEFAULT '',
     report           TEXT NOT NULL DEFAULT '',
+    snapshot_id      TEXT NOT NULL DEFAULT '',
     created_at       TEXT NOT NULL,
     updated_at       TEXT NOT NULL,
     completed_at     TEXT NOT NULL DEFAULT ''
@@ -426,18 +427,19 @@ func upsertTaskTx(tx *sql.Tx, t Task) error {
 	res, err := tx.Exec(`
 		INSERT INTO tasks (
 			id, agent_id, session_id, requester_id, requester_principal, external_link_id, idempotency_key,
-			prompt, status, outcome, report, created_at, updated_at, completed_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			prompt, status, outcome, report, snapshot_id, created_at, updated_at, completed_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			external_link_id = COALESCE(excluded.external_link_id, tasks.external_link_id),
 			status = excluded.status,
 			outcome = excluded.outcome,
 			report = excluded.report,
+			snapshot_id = CASE WHEN excluded.snapshot_id <> '' THEN excluded.snapshot_id ELSE tasks.snapshot_id END,
 			updated_at = excluded.updated_at,
 			completed_at = excluded.completed_at
 		WHERE tasks.agent_id = excluded.agent_id`,
 		t.ID, t.AgentID, t.SessionID, t.RequesterID, reqPrincipal, nullStringPtr(t.ExternalLinkID), t.IdempotencyKey,
-		t.Prompt, string(t.Status), t.Outcome, t.Report, t.CreatedAt, t.UpdatedAt, t.CompletedAt,
+		t.Prompt, string(t.Status), t.Outcome, t.Report, strings.TrimSpace(t.SnapshotID), t.CreatedAt, t.UpdatedAt, t.CompletedAt,
 	)
 	if err != nil {
 		return err
@@ -1021,7 +1023,7 @@ func scanTask(scanner interface{ Scan(...any) error }) (Task, error) {
 	var extLink sql.NullString
 	err := scanner.Scan(
 		&t.ID, &t.AgentID, &t.SessionID, &t.RequesterID, &t.RequesterPrincipal, &extLink, &t.IdempotencyKey,
-		&t.Prompt, &statusStr, &t.Outcome, &t.Report, &t.CreatedAt, &t.UpdatedAt, &t.CompletedAt,
+		&t.Prompt, &statusStr, &t.Outcome, &t.Report, &t.SnapshotID, &t.CreatedAt, &t.UpdatedAt, &t.CompletedAt,
 	)
 	t.Status = TaskStatus(statusStr)
 	if extLink.Valid && extLink.String != "" {
@@ -1046,7 +1048,7 @@ func (d *DaemonStore) ListTasks(f TaskFilter) ([]Task, error) {
 		args = append(args, f.Status)
 	}
 	q := `SELECT id, agent_id, session_id, requester_id, requester_principal, external_link_id, idempotency_key,
-	             prompt, status, outcome, report, created_at, updated_at, completed_at FROM tasks`
+	             prompt, status, outcome, report, snapshot_id, created_at, updated_at, completed_at FROM tasks`
 	if len(where) > 0 {
 		q += ` WHERE ` + strings.Join(where, " AND ")
 	}
@@ -1072,7 +1074,7 @@ func (d *DaemonStore) ListTasks(f TaskFilter) ([]Task, error) {
 func (d *DaemonStore) GetTask(id string) (Task, error) {
 	row := d.db.QueryRow(`
 		SELECT id, agent_id, session_id, requester_id, requester_principal, external_link_id, idempotency_key,
-		       prompt, status, outcome, report, created_at, updated_at, completed_at
+		       prompt, status, outcome, report, snapshot_id, created_at, updated_at, completed_at
 		FROM tasks WHERE id = ?`, id)
 	t, err := scanTask(row)
 	if errors.Is(err, sql.ErrNoRows) {

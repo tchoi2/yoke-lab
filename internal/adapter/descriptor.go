@@ -28,6 +28,7 @@ type Capabilities struct {
 	Interrupt       bool `json:"interrupt"`
 	PTYAttach       bool `json:"pty_attach"`
 	Fork            bool `json:"fork"`
+	ForkAtTurn      bool `json:"fork_at_turn,omitempty"`
 	NativeResume    bool `json:"native_resume"`
 	PermissionSTDIO bool `json:"permission_stdio"`
 	RemoteExecutor  bool `json:"remote_executor,omitempty"`

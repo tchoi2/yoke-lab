@@ -235,9 +235,53 @@ type Task struct {
 	Status             TaskStatus `json:"status"`
 	Outcome            string     `json:"outcome,omitempty"`
 	Report             string     `json:"report,omitempty"`
+	SnapshotID         string     `json:"snapshot_id,omitempty"`
 	CreatedAt          string     `json:"created_at"`
 	UpdatedAt          string     `json:"updated_at"`
 	CompletedAt        string     `json:"completed_at,omitempty"`
+}
+
+// TurnCheckpoint records one completed turn boundary on an agent session for /rewind.
+type TurnCheckpoint struct {
+	ID              int64  `json:"id"`
+	AgentID         string `json:"agent_id"`
+	SessionID       string `json:"session_id"`
+	NativeSessionID string `json:"native_session_id,omitempty"`
+	TaskID          string `json:"task_id,omitempty"`
+	TurnNumber      int    `json:"turn_number"`
+	Prompt          string `json:"prompt"`
+	SnapshotID      string `json:"snapshot_id,omitempty"`
+	WorkspaceID     string `json:"workspace_id,omitempty"`
+	CreatedAt       string `json:"created_at"`
+}
+
+// RewindCheckpoint records a durable rewind operation so Undo survives restarts.
+type RewindCheckpoint struct {
+	ID                string `json:"id"`
+	AgentID           string `json:"agent_id"`
+	Mode              string `json:"mode"` // "code" | "conversation" | "both"
+	TargetTurn        int    `json:"target_turn,omitempty"`
+	TargetSnapshotID  string `json:"target_snapshot_id,omitempty"`
+	FromSnapshotID    string `json:"from_snapshot_id,omitempty"`
+	ToSnapshotID      string `json:"to_snapshot_id,omitempty"`
+	FromSessionID     string `json:"from_session_id,omitempty"`
+	ToSessionID       string `json:"to_session_id,omitempty"`
+	FromNativeSession string `json:"from_native_session,omitempty"`
+	ToNativeSession   string `json:"to_native_session,omitempty"`
+	DiscardedUnsnap   bool   `json:"discarded_unsnapshotted,omitempty"`
+	PreUndoSnapshotID string `json:"pre_undo_snapshot_id,omitempty"`
+	CreatedAt         string `json:"created_at"`
+	UndoneAt          string `json:"undone_at,omitempty"`
+}
+
+// SwitchSessionReq atomically switches an agent's active session (used by Conversation rewind and Undo).
+type SwitchSessionReq struct {
+	AgentID                 string
+	FromSessionID           string
+	NewSessionID            string
+	NativeSessionID         string
+	ReactivateExisting      bool
+	CopyTurnCheckpointsUpTo int
 }
 
 type TaskFilter struct {

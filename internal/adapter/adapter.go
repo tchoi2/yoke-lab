@@ -168,6 +168,7 @@ type ForkReq struct {
 	WorkDir        string        `json:"work_dir"`
 	Policy         PolicyProfile `json:"policy"`
 	Prompt         string        `json:"prompt,omitempty"`
+	AtTurn         int           `json:"at_turn,omitempty"`
 }
 
 // ForkResp returns the created native session ID.

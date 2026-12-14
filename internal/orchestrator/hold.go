@@ -116,6 +116,10 @@ func (o *Orchestrator) AcquireAgentHold(ctx context.Context, req AcquireHoldRequ
 	// Atomically check busy / held under o.mu and reserve o.held[agt.ID] BEFORE stopping
 	// the headless worker so ReconcileOnce cannot start a turn concurrently.
 	o.mu.Lock()
+	if _, rw := o.rewinding[agt.ID]; rw {
+		o.mu.Unlock()
+		return AcquireHoldResult{}, fmt.Errorf("agent %s is rewinding: %w", agt.ID, ErrRewindActive)
+	}
 	if _, busy := o.inFlight[agt.ID]; busy || agt.State == store.AgentStateActive {
 		o.mu.Unlock()
 		return AcquireHoldResult{}, fmt.Errorf("agent %s: %w", agt.ID, store.ErrAgentBusy)

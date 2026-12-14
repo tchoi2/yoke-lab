@@ -215,6 +215,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/agents/{id}/retire", s.handleRetireAgent)
 	mux.HandleFunc("GET /v1/agents/{id}/diff", s.handleDiffAgentWorkspace)
 	mux.HandleFunc("POST /v1/agents/{id}/promote", s.handlePromoteAgentWorkspace)
+	mux.HandleFunc("GET /v1/agents/{id}/rewind-points", s.handleAgentRewindPoints)
+	mux.HandleFunc("POST /v1/agents/{id}/rewind", s.handleAgentRewind)
+	mux.HandleFunc("POST /v1/agents/{id}/rewind/undo", s.handleAgentRewindUndo)
 	mux.HandleFunc("POST /v1/agents/{id}/hold", s.handleAcquireAgentHold)
 	mux.HandleFunc("POST /v1/agents/{id}/hold/heartbeat", s.handleHeartbeatAgentHold)
 	mux.HandleFunc("DELETE /v1/agents/{id}/hold", s.handleReleaseAgentHold)
@@ -1138,6 +1141,10 @@ func writeOrchestratorErr(w http.ResponseWriter, err error) {
 		errors.Is(err, orchestrator.ErrUnsnapshottedWork),
 		errors.Is(err, orchestrator.ErrMaxShellsExceeded),
 		errors.Is(err, orchestrator.ErrShellCancelled),
+		errors.Is(err, orchestrator.ErrRewindActive),
+		errors.Is(err, orchestrator.ErrRewindNoVerifiedSnap),
+		errors.Is(err, orchestrator.ErrRewindNothingToUndo),
+		errors.Is(err, orchestrator.ErrRewindSnapshotRequired),
 		errors.Is(err, workspace.ErrSnapshotNotFound),
 		errors.Is(err, workspace.ErrWorkspaceNotFound),
 		errors.Is(err, workspace.ErrPromotionRejected),
@@ -1157,10 +1164,14 @@ func writeOrchestratorErr(w http.ResponseWriter, err error) {
 		errors.Is(err, orchestrator.ErrShellExecLocalUnsupported),
 		errors.Is(err, orchestrator.ErrInvalidShellDimensions),
 		errors.Is(err, orchestrator.ErrInvalidExecRequest),
+		errors.Is(err, orchestrator.ErrRewindNoTarget),
+		errors.Is(err, orchestrator.ErrRewindInvalidTarget),
+		errors.Is(err, orchestrator.ErrRewindInvalidMode),
 		errors.Is(err, sandboxdriver.ErrInvalidParams),
 		errors.Is(err, sandboxdriver.ErrPathViolation):
 		writeErr(w, http.StatusBadRequest, err)
-	case errors.Is(err, sandboxdriver.ErrNotSupported):
+	case errors.Is(err, sandboxdriver.ErrNotSupported),
+		errors.Is(err, adapter.ErrUnsupportedCapability):
 		writeErr(w, http.StatusNotImplemented, err)
 	case errors.Is(err, sandboxdriver.ErrTimeout),
 		errors.Is(err, context.DeadlineExceeded):

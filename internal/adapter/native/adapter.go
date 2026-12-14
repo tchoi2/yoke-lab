@@ -1397,9 +1397,17 @@ func (a *Adapter) Fork(_ context.Context, req adapter.ForkReq) (adapter.ForkResp
 		}
 	}
 
-	// Update session_meta.id in the forked copy without touching source.
+	// Update session_meta.id (and truncate turns > AtTurn when requested) in the isolated forked copy
+	// without ever mutating the source session.db.
+	if req.AtTurn > 0 {
+		if err := store.TruncateForkedSessionDBAtTurn(dstPath, dstID, req.AtTurn); err != nil {
+			_ = os.RemoveAll(filepath.Dir(dstPath))
+			return adapter.ForkResp{}, fmt.Errorf("native Fork at turn %d: %w", req.AtTurn, err)
+		}
+	}
 	dstStore, err := store.OpenSessionStore(dstPath)
 	if err != nil {
+		_ = os.RemoveAll(filepath.Dir(dstPath))
 		return adapter.ForkResp{}, fmt.Errorf("native Fork: open target session: %w", err)
 	}
 	_, _ = dstStore.DB().Exec(`UPDATE session_meta SET id = ?, origin = ?`, dstID, "fork:"+srcID)

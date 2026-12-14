@@ -314,8 +314,9 @@ func isStrictBearerTCPPath(cleanPath string) bool {
 	if strings.HasPrefix(cleanPath, "/v1/agents/") {
 		rest := strings.TrimPrefix(cleanPath, "/v1/agents/")
 		if _, suffix, ok := strings.Cut(rest, "/"); ok {
-			if suffix == "exec" || suffix == "shell" ||
-				strings.HasPrefix(suffix, "exec/") || strings.HasPrefix(suffix, "shell/") {
+			if suffix == "exec" || suffix == "shell" || suffix == "rewind" ||
+				strings.HasPrefix(suffix, "exec/") || strings.HasPrefix(suffix, "shell/") ||
+				strings.HasPrefix(suffix, "rewind/") {
 				return true
 			}
 		}

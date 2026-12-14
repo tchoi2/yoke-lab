@@ -1285,6 +1285,9 @@ func (a *Adapter) Fork(ctx context.Context, req adapter.ForkReq) (adapter.ForkRe
 	if req.SourceNativeID == req.TargetNativeID {
 		return adapter.ForkResp{}, fmt.Errorf("fork: target_native_id must differ from source_native_id")
 	}
+	if req.AtTurn > 0 {
+		return adapter.ForkResp{}, fmt.Errorf("claude-code adapter does not support turn-level conversation rewind (at_turn=%d): %w", req.AtTurn, adapter.ErrUnsupportedCapability)
+	}
 
 	args := buildForkArgs(req)
 	agentToken := agentproc.GenerateToken()

@@ -491,10 +491,54 @@ func (b *GitBundleStore) Fork(ctx context.Context, req ForkReq) (Workspace, erro
 	return b.inner.Fork(ctx, req)
 }
 
-// Rewind is part of the canonical Contract C3 WorkspaceStore interface and is
-// deferred past v1.
+// Rewind verifies that req.CheckpointID exists in Zone 1's private store, validates
+// the single-writer fence, and updates the workspace's active snapshot pointer so
+// subsequent Diff/Promote/Rehydrate operations target that verified snapshot.
+// Remote sandbox recycling is orchestrated by the caller through the snapshot-then-destroy path.
 func (b *GitBundleStore) Rewind(ctx context.Context, req RewindReq) (Snapshot, error) {
-	return b.inner.Rewind(ctx, req)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return Snapshot{}, err
+	}
+	wsID := strings.TrimSpace(req.WorkspaceID)
+	snapID := strings.TrimSpace(req.CheckpointID)
+	if wsID == "" {
+		return Snapshot{}, fmt.Errorf("%w: empty workspace_id", ErrWorkspaceNotFound)
+	}
+	_ = b.ensureLoaded(wsID)
+	ws, err := b.inner.getWorkspace(wsID)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	if err := b.inner.validateFence(ctx, ws, req.Fence, true); err != nil {
+		return Snapshot{}, err
+	}
+	if err := b.VerifySnapshot(ctx, wsID, snapID); err != nil {
+		return Snapshot{}, err
+	}
+	rec, err := b.inner.getSnapshot(wsID, snapID)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	b.inner.mu.Lock()
+	ws.latestSnapshotID = rec.meta.SnapshotID
+	b.inner.mu.Unlock()
+	if b.persistsSnapshots() {
+		rwd := ""
+		b.mu.RLock()
+		if rws, ok := b.remotes[wsID]; ok {
+			rwd = rws.remoteWorkDir
+		} else {
+			rwd = b.manifestWorkDirs[wsID]
+		}
+		b.mu.RUnlock()
+		if perr := b.saveWorkspaceManifest(wsID, rwd); perr != nil {
+			return Snapshot{}, fmt.Errorf("persist remote workspace manifest after rewind: %w", perr)
+		}
+	}
+	return rec.meta, nil
 }
 
 // Diff evaluates a remote workspace candidate against its Zone 1 baseline using

@@ -253,17 +253,19 @@ func (k *keepAliveController) Disable() {
 }
 
 type managedCommandOutcome struct {
-	Output  string
-	IsError bool
-	Detach  bool
-	Retired bool
-	Refresh bool
+	Output     string
+	IsError    bool
+	Detach     bool
+	Retired    bool
+	Refresh    bool
+	ReloadLogs bool
 }
 
 const managedAttachHelpText = `Managed-agent attach commands:
   /status               Show agent, placement, sandbox, snapshot, cost, and error summary
   /diff                 Show read-only verified snapshot diff + patch
   /promote [branch]     Promote verified snapshot to host git branch (exact canonical ID)
+  /rewind [turn:N|undo] Open rewind picker or rewind Code/Conversation/Both (Normal: u or Esc Esc)
   /steer <msg>          Steer active turn at next tool boundary
   /interrupt | /cancel  Interrupt active turn
   /keepalive [on|off]   Toggle TTL heartbeat keep-awake lease
@@ -368,6 +370,9 @@ func executeManagedAgentLine(
 			Output:  fmt.Sprintf("Promoted workspace %s -> %s (commit %s, %d file(s))", safeTerm(res.WorkspaceID), safeTerm(res.TargetRef), safeTerm(res.CommitOID), len(res.Diff.Changes)),
 			Refresh: true,
 		}
+
+	case line == "/rewind" || strings.HasPrefix(line, "/rewind "):
+		return executeRewindSlashCommand(ctx, cli, aid, strings.TrimPrefix(line, "/rewind"))
 
 	case line == "/interrupt" || line == "/cancel":
 		if err := cli.InterruptAgent(ctx, aid, expectedTurn); err != nil {
@@ -481,10 +486,13 @@ type AgentAttachApp struct {
 	streamEpoch string
 	lastSeq     int64
 
-	mode        VimMode
-	showSidebar bool
-	pendingG    bool
-	scroll      int // lines scrolled up from bottom
+	mode            VimMode
+	showSidebar     bool
+	pendingG        bool
+	lastNormalEscAt time.Time
+	rewindPicker    *rewindPickerState
+	scroll          int // lines scrolled up from bottom
+	nowFn           func() time.Time
 
 	composerRunes []rune
 	composerPos   int
@@ -517,6 +525,7 @@ func NewAgentAttachApp(cli *api.Client, detail store.AgentDetail, ka *keepAliveC
 		turnSeq:     detail.CurrentTurnSeq,
 		mode:        ModeInsert,
 		showSidebar: false,
+		nowFn:       time.Now,
 		parentCtx:   context.Background(),
 		execCancels: make(map[uint64]context.CancelFunc),
 	}
@@ -852,10 +861,15 @@ func (a *AgentAttachApp) handleKeyLocked(k KeyEvent, pendingAsync *func()) (quit
 		return false
 	}
 
+	if a.hasOpenOverlayLocked() {
+		return a.handleRewindPickerKeyLocked(k, pendingAsync)
+	}
+
 	if a.mode == ModeInsert {
 		switch k.Kind {
 		case KeyEsc:
 			a.mode = ModeNormal
+			a.lastNormalEscAt = time.Time{}
 			return false
 		case KeyCtrlC:
 			if len(a.composerRunes) > 0 {
@@ -866,6 +880,7 @@ func (a *AgentAttachApp) handleKeyLocked(k KeyEvent, pendingAsync *func()) (quit
 				a.setToastLocked("Cancelled running !<cmd>", false)
 			} else {
 				a.mode = ModeNormal
+				a.lastNormalEscAt = time.Time{}
 			}
 			return false
 		case KeyCtrlS, KeyCtrlP:
@@ -881,6 +896,10 @@ func (a *AgentAttachApp) handleKeyLocked(k KeyEvent, pendingAsync *func()) (quit
 			}
 			if text == "/quit" || text == "/exit" || text == "/detach" {
 				return true
+			}
+			if text == "/rewind" {
+				a.openRewindPickerLocked(pendingAsync)
+				return false
 			}
 			isExec := strings.HasPrefix(text, "!")
 			baseCtx := a.parentCtx
@@ -933,6 +952,16 @@ func (a *AgentAttachApp) handleKeyLocked(k KeyEvent, pendingAsync *func()) (quit
 					a.retired = true
 				}
 				a.mu.Unlock()
+				if res.ReloadLogs {
+					if logs, lerr := cli.GetAgentLogs(baseCtx, det.Agent.ID, 50); lerr == nil {
+						a.LoadHistory(logs)
+						if res.Output != "" {
+							a.mu.Lock()
+							a.appendEntryLocked("system", res.Output)
+							a.mu.Unlock()
+						}
+					}
+				}
 				if res.Refresh {
 					if fresh, err := cli.GetAgent(baseCtx, det.Agent.ID); err == nil {
 						a.UpdateDetail(fresh)
@@ -947,6 +976,19 @@ func (a *AgentAttachApp) handleKeyLocked(k KeyEvent, pendingAsync *func()) (quit
 	}
 
 	// NORMAL MODE (Vim)
+	if k.Kind == KeyEsc {
+		a.pendingG = false
+		now := a.now()
+		if !a.lastNormalEscAt.IsZero() && now.Sub(a.lastNormalEscAt) <= rewindEscDoubleWindow {
+			a.lastNormalEscAt = time.Time{}
+			a.openRewindPickerLocked(pendingAsync)
+			return false
+		}
+		a.lastNormalEscAt = now
+		return false
+	}
+	a.lastNormalEscAt = time.Time{}
+
 	if k.Kind == KeyRune && k.Rune == 'g' {
 		if a.pendingG {
 			a.pendingG = false
@@ -1032,6 +1074,8 @@ func (a *AgentAttachApp) handleKeyLocked(k KeyEvent, pendingAsync *func()) (quit
 			a.scroll = 0
 		case '[':
 			a.showSidebar = !a.showSidebar
+		case 'u':
+			a.openRewindPickerLocked(pendingAsync)
 		}
 	}
 	return false
@@ -1082,59 +1126,63 @@ func (a *AgentAttachApp) Render(cols, rows int) string {
 	}
 
 	var body []string
-	if a.showSidebar {
-		body = append(body, ansiCyan+"─── Agent Info (press [ to hide) ───"+ansiReset)
-		for _, ln := range strings.Split(formatManagedAgentStatusSummary(a.detail, a.phase, a.ka != nil && a.ka.Active()), "\n") {
-			body = append(body, ansiDim+"  "+singleLine(ln)+ansiReset)
+	if a.rewindPicker != nil && a.rewindPicker.open {
+		body = append(body, a.renderRewindPickerLinesLocked(cols)...)
+	} else {
+		if a.showSidebar {
+			body = append(body, ansiCyan+"─── Agent Info (press [ to hide) ───"+ansiReset)
+			for _, ln := range strings.Split(formatManagedAgentStatusSummary(a.detail, a.phase, a.ka != nil && a.ka.Active()), "\n") {
+				body = append(body, ansiDim+"  "+singleLine(ln)+ansiReset)
+			}
+			body = append(body, ansiCyan+"────────────────────────────────────"+ansiReset)
 		}
-		body = append(body, ansiCyan+"────────────────────────────────────"+ansiReset)
-	}
-	if lastErr != "" {
-		for idx, ln := range wrapPlainWidth(lastErr, wrapW) {
-			if idx == 0 {
-				body = append(body, ansiRed+"⚠ last_error: "+singleLine(ln)+ansiReset)
-			} else {
-				body = append(body, ansiRed+"  "+singleLine(ln)+ansiReset)
+		if lastErr != "" {
+			for idx, ln := range wrapPlainWidth(lastErr, wrapW) {
+				if idx == 0 {
+					body = append(body, ansiRed+"⚠ last_error: "+singleLine(ln)+ansiReset)
+				} else {
+					body = append(body, ansiRed+"  "+singleLine(ln)+ansiReset)
+				}
 			}
 		}
-	}
-	if len(a.entries) == 0 && a.liveText == "" {
-		body = append(body, ansiDim+"(Attached live — type a prompt and press Enter; /help for commands; Ctrl-D or /detach to leave running)"+ansiReset)
-	}
-	for _, e := range a.entries {
-		var prefix string
-		switch e.Kind {
-		case "user":
-			prefix = ansiCyan + "you> " + ansiReset
-		case "assistant":
-			prefix = ansiGreen + "agent> " + ansiReset
-		case "tool":
-			prefix = ansiDim
-		case "error":
-			prefix = ansiRed + "err> " + ansiReset
-		default:
-			prefix = ansiYellow + "• " + ansiReset
+		if len(a.entries) == 0 && a.liveText == "" {
+			body = append(body, ansiDim+"(Attached live — type a prompt and press Enter; /help for commands; Ctrl-D or /detach to leave running)"+ansiReset)
 		}
-		wrapped := wrapPlainWidth(e.Text, wrapW)
-		for idx, ln := range wrapped {
-			if idx == 0 {
-				body = append(body, prefix+singleLine(ln)+ansiReset)
-			} else {
-				body = append(body, "  "+singleLine(ln))
+		for _, e := range a.entries {
+			var prefix string
+			switch e.Kind {
+			case "user":
+				prefix = ansiCyan + "you> " + ansiReset
+			case "assistant":
+				prefix = ansiGreen + "agent> " + ansiReset
+			case "tool":
+				prefix = ansiDim
+			case "error":
+				prefix = ansiRed + "err> " + ansiReset
+			default:
+				prefix = ansiYellow + "• " + ansiReset
+			}
+			wrapped := wrapPlainWidth(e.Text, wrapW)
+			for idx, ln := range wrapped {
+				if idx == 0 {
+					body = append(body, prefix+singleLine(ln)+ansiReset)
+				} else {
+					body = append(body, "  "+singleLine(ln))
+				}
 			}
 		}
-	}
-	if a.liveText != "" {
-		for idx, ln := range wrapPlainWidth(a.liveText, wrapW) {
-			if idx == 0 {
-				body = append(body, ansiGreen+"agent> "+ansiReset+singleLine(ln))
-			} else {
-				body = append(body, "  "+singleLine(ln))
+		if a.liveText != "" {
+			for idx, ln := range wrapPlainWidth(a.liveText, wrapW) {
+				if idx == 0 {
+					body = append(body, ansiGreen+"agent> "+ansiReset+singleLine(ln))
+				} else {
+					body = append(body, "  "+singleLine(ln))
+				}
 			}
 		}
-	}
-	if a.liveStatus != "" {
-		body = append(body, ansiDim+"… "+singleLine(safeTerm(a.liveStatus))+ansiReset)
+		if a.liveStatus != "" {
+			body = append(body, ansiDim+"… "+singleLine(safeTerm(a.liveStatus))+ansiReset)
+		}
 	}
 
 	// Reserve 1 header row, 1 divider, 1 composer row, 1 status bar row.
@@ -1181,9 +1229,11 @@ func (a *AgentAttachApp) Render(cols, rows int) string {
 	if a.mode == ModeInsert {
 		modeBg = ansiBgModeI
 	}
-	hint := "Esc:NORMAL  Enter:send/steer  Ctrl-D:detach  /help"
-	if a.mode == ModeNormal {
-		hint = "i:INSERT  [:info  j/k:scroll  Ctrl-C:interrupt  q/Ctrl-D:detach"
+	hint := "Esc:NORMAL  Enter:send/steer  Ctrl-D:detach  /rewind  /help"
+	if a.rewindPicker != nil && a.rewindPicker.open {
+		hint = "j/k:select  Tab/1/2/3:mode  Enter:rewind  Esc:close"
+	} else if a.mode == ModeNormal {
+		hint = "i:INSERT  u/Esc Esc:rewind  [:info  j/k:scroll  Ctrl-C:interrupt  q/Ctrl-D:detach"
 	}
 	if a.toastMsg != "" && time.Now().Before(a.toastExpiresAt) {
 		hint = singleLine(a.toastMsg)
@@ -1485,7 +1535,7 @@ func runManagedAgentInline(
 			}
 		}
 	}
-	_, _ = fmt.Fprintf(out, "%sCommands: /status /diff /promote /steer /interrupt /keepalive /retire /detach !<cmd> /help%s\n", ansiDim, ansiReset)
+	_, _ = fmt.Fprintf(out, "%sCommands: /status /diff /promote /rewind /steer /interrupt /keepalive /retire /detach !<cmd> /help%s\n", ansiDim, ansiReset)
 
 	streamCtx, cancelStream := context.WithCancel(ctx)
 	defer cancelStream()

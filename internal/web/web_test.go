@@ -728,3 +728,28 @@ func TestModelSelectOptgroupsForLargeGatewayCatalog(t *testing.T) {
 		}
 	}
 }
+
+func TestIsStrictBearerTCPPath_IncludesRewindEndpoints(t *testing.T) {
+	strict := []string{
+		"/v1/agents/agt_123/rewind",
+		"/v1/agents/agt_123/rewind/undo",
+		"/v1/agents/agt_123/exec",
+		"/v1/agents/agt_123/shell",
+		"/v1/approvals/app_1",
+	}
+	for _, p := range strict {
+		if !isStrictBearerTCPPath(p) {
+			t.Fatalf("S6: expected %q to require strict Bearer auth over TCP", p)
+		}
+	}
+	nonStrict := []string{
+		"/v1/agents/agt_123/rewind-points",
+		"/v1/agents/agt_123/diff",
+		"/v1/agents/agt_123",
+	}
+	for _, p := range nonStrict {
+		if isStrictBearerTCPPath(p) {
+			t.Fatalf("expected read-only path %q NOT to be in strict Bearer TCP list", p)
+		}
+	}
+}

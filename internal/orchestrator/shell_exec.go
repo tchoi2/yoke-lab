@@ -255,6 +255,9 @@ func (o *Orchestrator) validateShellExecTarget(agentID string) (store.AgentDetai
 	if err := o.checkNotHeld(agt.ID, agt.State); err != nil {
 		return store.AgentDetail{}, store.LeaderFence{}, nil, err
 	}
+	if o.isRewinding(agt.ID) {
+		return store.AgentDetail{}, store.LeaderFence{}, nil, fmt.Errorf("agent %q is currently rewinding: %w", agt.ID, ErrRewindActive)
+	}
 	if agt.State == store.AgentStateRetired {
 		return store.AgentDetail{}, store.LeaderFence{}, nil, fmt.Errorf("agent %q is retired: %w", agt.ID, store.ErrConflict)
 	}
@@ -507,6 +510,10 @@ func (o *Orchestrator) ExecAgent(ctx context.Context, req ExecAgentRequest) (Exe
 		o.mu.Unlock()
 		agentMu.Unlock()
 		return ExecAgentResult{}, fmt.Errorf("orchestrator is shutting down: %w", context.Canceled)
+	}
+	if _, rw := o.rewinding[agt.ID]; rw {
+		o.mu.Unlock()
+		return ExecAgentResult{}, fmt.Errorf("agent %q is currently rewinding: %w", agt.ID, ErrRewindActive)
 	}
 	if o.activeExecs == nil {
 		o.activeExecs = make(map[string]int)
@@ -879,6 +886,10 @@ func (o *Orchestrator) OpenAgentShell(ctx context.Context, req OpenShellRequest,
 	if o.stopping {
 		o.mu.Unlock()
 		return nil, fmt.Errorf("orchestrator is shutting down: %w", context.Canceled)
+	}
+	if _, rw := o.rewinding[agt.ID]; rw {
+		o.mu.Unlock()
+		return nil, fmt.Errorf("agent %q is currently rewinding: %w", agt.ID, ErrRewindActive)
 	}
 	if o.activeShells == nil {
 		o.activeShells = make(map[string]map[string]*AgentShell)

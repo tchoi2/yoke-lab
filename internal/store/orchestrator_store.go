@@ -361,6 +361,39 @@ CREATE TABLE IF NOT EXISTS agent_holds (
     heartbeat_at       TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS agent_turn_checkpoints (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    agent_id          TEXT NOT NULL REFERENCES agents(id),
+    session_id        TEXT NOT NULL DEFAULT '',
+    native_session_id TEXT NOT NULL DEFAULT '',
+    task_id           TEXT NOT NULL DEFAULT '',
+    turn_number       INTEGER NOT NULL,
+    prompt            TEXT NOT NULL DEFAULT '',
+    snapshot_id       TEXT NOT NULL DEFAULT '',
+    workspace_id      TEXT NOT NULL DEFAULT '',
+    created_at        TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_turn_checkpoints_agent_sess ON agent_turn_checkpoints(agent_id, session_id, turn_number DESC);
+
+CREATE TABLE IF NOT EXISTS agent_rewinds (
+    id                  TEXT PRIMARY KEY,
+    agent_id            TEXT NOT NULL REFERENCES agents(id),
+    mode                TEXT NOT NULL CHECK (mode IN ('code','conversation','both')),
+    target_turn         INTEGER NOT NULL DEFAULT 0,
+    target_snapshot_id  TEXT NOT NULL DEFAULT '',
+    from_snapshot_id    TEXT NOT NULL DEFAULT '',
+    to_snapshot_id      TEXT NOT NULL DEFAULT '',
+    from_session_id     TEXT NOT NULL DEFAULT '',
+    to_session_id       TEXT NOT NULL DEFAULT '',
+    from_native_session TEXT NOT NULL DEFAULT '',
+    to_native_session   TEXT NOT NULL DEFAULT '',
+    discarded_unsnap     INTEGER NOT NULL DEFAULT 0,
+    pre_undo_snapshot_id TEXT NOT NULL DEFAULT '',
+    created_at           TEXT NOT NULL,
+    undone_at            TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_agent_rewinds_agent ON agent_rewinds(agent_id, created_at DESC);
+
 -- driver_runs is append-only and intentionally unpruned (tiny row footprint)
 -- so long-lived daemons never forget prior own-generated run IDs across restarts.
 CREATE TABLE IF NOT EXISTS driver_runs (
@@ -427,6 +460,8 @@ func migrateOrchestratorSchema(db *sql.DB) error {
 		`ALTER TABLE agent_holds ADD COLUMN wrapper_start_time INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE agent_holds ADD COLUMN child_start_time INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE agent_holds ADD COLUMN pid_ns_inode TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE tasks ADD COLUMN snapshot_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE agent_rewinds ADD COLUMN pre_undo_snapshot_id TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE driver_runs ADD COLUMN origin TEXT NOT NULL DEFAULT 'configured'`,
 	}
 	for _, stmt := range postAlterStmts {
@@ -1272,18 +1307,19 @@ func upsertTaskTxAt(tx *sql.Tx, t Task, nowStr string) error {
 	res, err := tx.Exec(`
 		INSERT INTO tasks (
 			id, agent_id, session_id, requester_id, requester_principal, external_link_id, idempotency_key,
-			prompt, status, outcome, report, created_at, updated_at, completed_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			prompt, status, outcome, report, snapshot_id, created_at, updated_at, completed_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			external_link_id = COALESCE(excluded.external_link_id, tasks.external_link_id),
 			status = excluded.status,
 			outcome = excluded.outcome,
 			report = excluded.report,
+			snapshot_id = CASE WHEN excluded.snapshot_id <> '' THEN excluded.snapshot_id ELSE tasks.snapshot_id END,
 			updated_at = excluded.updated_at,
 			completed_at = excluded.completed_at
 		WHERE tasks.agent_id = excluded.agent_id`,
 		t.ID, t.AgentID, t.SessionID, t.RequesterID, reqPrincipal, nullStringPtr(t.ExternalLinkID), t.IdempotencyKey,
-		t.Prompt, string(t.Status), t.Outcome, t.Report, t.CreatedAt, t.UpdatedAt, t.CompletedAt,
+		t.Prompt, string(t.Status), t.Outcome, t.Report, strings.TrimSpace(t.SnapshotID), t.CreatedAt, t.UpdatedAt, t.CompletedAt,
 	)
 	if err != nil {
 		return err
@@ -2671,7 +2707,7 @@ func (d *DaemonStore) CancelTask(taskID string, now time.Time) (Task, error) {
 
 	t, err := scanTask(tx.QueryRow(`
 		SELECT id, agent_id, session_id, requester_id, requester_principal, external_link_id, idempotency_key,
-		       prompt, status, outcome, report, created_at, updated_at, completed_at
+		       prompt, status, outcome, report, snapshot_id, created_at, updated_at, completed_at
 		FROM tasks WHERE id = ?`, id))
 	if err != nil {
 		return Task{}, err
@@ -3342,9 +3378,21 @@ func (d *DaemonStore) UpdateEnvironmentBindingFenced(fence LeaderFence, envID, s
 }
 
 // UpdateEnvironmentLastSnapshot atomically verifies the leader fence, persists the
-// latest verified Zone 1 snapshot ID for envID, and clears any degraded posture back
-// to "running" once a fresh snapshot succeeds.
+// latest verified Zone 1 snapshot ID for envID, clears work_lost (since a fresh
+// verified snapshot succeeded), and clears any degraded posture back to "running".
 func (d *DaemonStore) UpdateEnvironmentLastSnapshot(fence LeaderFence, envID, snapshotID string, now time.Time) error {
+	return d.updateEnvironmentLastSnapshot(fence, envID, snapshotID, false, now)
+}
+
+// UpdateEnvironmentLastSnapshotPreserveWorkLost atomically verifies the leader fence and
+// updates last_snapshot_id WITHOUT clearing any recorded work_lost flag or metadata.
+// Used by rewind restores and rollback compensation paths so destroying unsnapshotted
+// work can never have its durable work_lost record erased.
+func (d *DaemonStore) UpdateEnvironmentLastSnapshotPreserveWorkLost(fence LeaderFence, envID, snapshotID string, now time.Time) error {
+	return d.updateEnvironmentLastSnapshot(fence, envID, snapshotID, true, now)
+}
+
+func (d *DaemonStore) updateEnvironmentLastSnapshot(fence LeaderFence, envID, snapshotID string, preserveWorkLost bool, now time.Time) error {
 	id := strings.TrimSpace(envID)
 	if id == "" {
 		return fmt.Errorf("update environment last_snapshot_id: empty env_id")
@@ -3362,7 +3410,7 @@ func (d *DaemonStore) UpdateEnvironmentLastSnapshot(fence LeaderFence, envID, sn
 	if err := assertLeaderFenceTx(tx, fence, nowStr); err != nil {
 		return err
 	}
-	res, err := tx.Exec(`
+	query := `
 		UPDATE environments
 		SET last_snapshot_id = ?,
 		    last_error = '',
@@ -3372,9 +3420,16 @@ func (d *DaemonStore) UpdateEnvironmentLastSnapshot(fence LeaderFence, envID, sn
 		    work_lost_at = '',
 		    state = CASE WHEN state = 'degraded' THEN 'running' ELSE state END,
 		    updated_at = ?
-		WHERE id = ? AND state <> 'retired'`,
-		strings.TrimSpace(snapshotID), nowStr, id,
-	)
+		WHERE id = ? AND state <> 'retired'`
+	if preserveWorkLost {
+		query = `
+		UPDATE environments
+		SET last_snapshot_id = ?,
+		    state = CASE WHEN state = 'degraded' THEN 'running' ELSE state END,
+		    updated_at = ?
+		WHERE id = ? AND state <> 'retired'`
+	}
+	res, err := tx.Exec(query, strings.TrimSpace(snapshotID), nowStr, id)
 	if err != nil {
 		return err
 	}

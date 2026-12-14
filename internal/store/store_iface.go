@@ -105,6 +105,7 @@ type Store interface {
 	UpdateEnvironmentRemoteRef(envID, remoteRef, state, lastErr string, now time.Time) error
 	UpdateEnvironmentBindingFenced(fence LeaderFence, envID, sandboxID, remoteRef, state, lastErr string, now time.Time) error
 	UpdateEnvironmentLastSnapshot(fence LeaderFence, envID, snapshotID string, now time.Time) error
+	UpdateEnvironmentLastSnapshotPreserveWorkLost(fence LeaderFence, envID, snapshotID string, now time.Time) error
 	SetEnvironmentSnapshotPendingFenced(fence LeaderFence, envID string, pending bool, now time.Time) error
 	ListRemoteAgentsForReconcile() ([]RemoteAgentEnvironment, error)
 	ListRemoteEnvironmentsWithErrors() ([]RemoteAgentEnvironment, error)
@@ -125,11 +126,20 @@ type Store interface {
 	GetAgentHold(agentID string) (AgentHold, error)
 	ListAgentHolds() ([]AgentHold, error)
 	EnsureAgentSessionNativeRef(fence LeaderFence, agentID, harness, nativeSessionID string, now time.Time) (AgentSession, error)
-
 	// Git worktree workspace registration and lookup.
 	EnsureWorktreeWorkspace(canonicalPath, name, branch string, now time.Time) (Workspace, bool, error)
 	EnsureWorktreeWorkspaceForOwner(canonicalPath, name, branch, ownerPrincipal string, now time.Time) (Workspace, bool, error)
 	ListAgentsByWorktreePath(canonicalPath string, includeRetired bool) ([]AgentDetail, error)
+
+	// Rewind turn checkpoints, session switching, and durable undo checkpoints.
+	RecordTurnCheckpoint(fence LeaderFence, cp TurnCheckpoint, now time.Time) (TurnCheckpoint, error)
+	ListTurnCheckpoints(agentID, sessionID string, limit int) ([]TurnCheckpoint, error)
+	SwitchAgentSessionFenced(fence LeaderFence, req SwitchSessionReq, now time.Time) (AgentSession, error)
+	RecordRewindCheckpoint(fence LeaderFence, cp RewindCheckpoint, now time.Time) (RewindCheckpoint, error)
+	GetLatestUndoableRewind(agentID string) (RewindCheckpoint, bool, error)
+	GetLatestUndoneRewind(agentID string) (RewindCheckpoint, bool, error)
+	ListRewindCheckpoints(agentID string, limit int) ([]RewindCheckpoint, error)
+	MarkRewindUndone(fence LeaderFence, rewindID, preUndoSnapshotID string, now time.Time) error
 }
 
 var _ Store = (*DaemonStore)(nil)

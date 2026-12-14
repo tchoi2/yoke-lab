@@ -355,12 +355,12 @@ func TestGitBundleStoreHardeningEdgeCasesAndDriverLoss(t *testing.T) {
 	})
 	t.Cleanup(func() { _ = bStore.Close(context.Background()) })
 
-	// 1. Fork and Rewind return documented ErrNotImplemented.
+	// 1. Fork returns ErrNotImplemented; Rewind validates workspace existence.
 	if _, err := bStore.Fork(ctx, workspace.ForkReq{}); !errors.Is(err, workspace.ErrNotImplemented) {
 		t.Fatalf("Fork: want ErrNotImplemented, got %v", err)
 	}
-	if _, err := bStore.Rewind(ctx, workspace.RewindReq{}); !errors.Is(err, workspace.ErrNotImplemented) {
-		t.Fatalf("Rewind: want ErrNotImplemented, got %v", err)
+	if _, err := bStore.Rewind(ctx, workspace.RewindReq{}); !errors.Is(err, workspace.ErrWorkspaceNotFound) {
+		t.Fatalf("Rewind empty req: want ErrWorkspaceNotFound, got %v", err)
 	}
 
 	// 2. Empty policy at Materialize fails closed with ErrPolicyUnbound.
@@ -683,4 +683,111 @@ func TestGitBundleStoreGitWorkspaceCapabilityGating(t *testing.T) {
 			t.Fatalf("Diff on legacy omitted git_workspace driver: err=%v rep=%+v", err, rep)
 		}
 	})
+}
+
+// TestGitBundleStoreRewindUndoAfterRehydratePreservesCleanDiffAndBlocksTampered verifies
+// that rehydrating an earlier snapshot (after a remote rewind) into a fresh sandbox rebases
+// other CLEAN historical snapshots (e.g. a pre-rewind snapshot for Undo) to the new sandbox's
+// synthetic `.git/` baseline without falsely flagging `.git/HEAD` as tampering, while NEVER
+// rebasing or laundering a historical snapshot that had genuine `.git/` tampering.
+func TestGitBundleStoreRewindUndoAfterRehydratePreservesCleanDiffAndBlocksTampered(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	driverBin := buildFakeDriverBinaryForWorkspace(t)
+	localRepo := initLiveProofRepo(t)
+	prov, sb1, ex1 := startRemoteSandboxForTest(t, ctx, driverBin)
+
+	bStore := workspace.NewGitBundleStore(workspace.GitBundleStoreConfig{
+		Executor:                ex1,
+		ShadowRootDir:           t.TempDir(),
+		PrivateStoreDir:         t.TempDir(),
+		AllowUnfencedForTesting: true,
+	})
+	t.Cleanup(func() { _ = bStore.Close(context.Background()) })
+
+	mh, err := bStore.Materialize(ctx, workspace.MaterializeReq{
+		EnvID:    sb1.SandboxID,
+		RepoPath: localRepo,
+		Policy:   workspace.PathPolicy{RWPaths: []string{"**"}, DeniedPaths: []string{".git/hooks/"}},
+	})
+	if err != nil {
+		t.Fatalf("Materialize: %v", err)
+	}
+
+	// Turn 1: clean write -> snap1.
+	mustExecRemote(t, ctx, ex1, `printf 'turn-1-content\n' > a.txt`)
+	snap1, err := bStore.Snapshot(ctx, workspace.SnapshotReq{WorkspaceID: mh.WorkspaceID})
+	if err != nil {
+		t.Fatalf("Snapshot turn 1: %v", err)
+	}
+
+	// Turn 2: clean edit -> snap2 (also serves as pre-rewind snapshot for Undo).
+	mustExecRemote(t, ctx, ex1, `printf 'turn-2-content\n' > a.txt`)
+	snap2, err := bStore.Snapshot(ctx, workspace.SnapshotReq{WorkspaceID: mh.WorkspaceID})
+	if err != nil {
+		t.Fatalf("Snapshot turn 2: %v", err)
+	}
+
+	// Also capture a genuinely tampered snapshot (modifies .git/hooks/pre-commit) -> snapTampered.
+	mustExecRemote(t, ctx, ex1, `mkdir -p .git/hooks && printf '#!/bin/sh\necho pwn\n' > .git/hooks/pre-commit`)
+	snapTampered, err := bStore.Snapshot(ctx, workspace.SnapshotReq{WorkspaceID: mh.WorkspaceID})
+	if err != nil {
+		t.Fatalf("Snapshot tampered: %v", err)
+	}
+
+	// Rewind to snap1 and rehydrate into a brand-new sandbox sb2 (creates synthetic snapshot commit HEAD).
+	if _, err := bStore.Rewind(ctx, workspace.RewindReq{WorkspaceID: mh.WorkspaceID, CheckpointID: snap1.SnapshotID}); err != nil {
+		t.Fatalf("Rewind to snap1: %v", err)
+	}
+	sb2, err := prov.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I4"})
+	if err != nil {
+		t.Fatalf("CreateSandbox sb2: %v", err)
+	}
+	ex2, err := prov.Executor(sb2.SandboxID)
+	if err != nil {
+		t.Fatalf("Executor sb2: %v", err)
+	}
+	if _, err := bStore.Rehydrate(ctx, workspace.RehydrateReq{
+		WorkspaceID: mh.WorkspaceID,
+		EnvID:       sb2.SandboxID,
+		SnapshotID:  snap1.SnapshotID,
+		Executor:    ex2,
+	}); err != nil {
+		t.Fatalf("Rehydrate snap1 into sb2: %v", err)
+	}
+
+	// Undo back to clean snap2 -> Diff MUST NOT be blocked by a false `.git/HEAD` violation!
+	if _, err := bStore.Rewind(ctx, workspace.RewindReq{WorkspaceID: mh.WorkspaceID, CheckpointID: snap2.SnapshotID}); err != nil {
+		t.Fatalf("Rewind (undo) to snap2: %v", err)
+	}
+	repClean, err := bStore.Diff(ctx, workspace.DiffReq{
+		WorkspaceID:         mh.WorkspaceID,
+		CandidateSnapshotID: snap2.SnapshotID,
+		IncludePatch:        true,
+	})
+	if err != nil {
+		t.Fatalf("Diff snap2 after rehydrate: %v", err)
+	}
+	if repClean.Blocked {
+		t.Fatalf("clean snap2 falsely blocked after rehydrate+undo: violations=%+v", repClean.Violations)
+	}
+	if !strings.Contains(repClean.Patch, "+turn-2-content") {
+		t.Fatalf("snap2 diff missing +turn-2-content: %s", repClean.Patch)
+	}
+
+	// Rewinding to snapTampered MUST STILL be blocked (tampering NEVER laundered by rehydrate!).
+	if _, err := bStore.Rewind(ctx, workspace.RewindReq{WorkspaceID: mh.WorkspaceID, CheckpointID: snapTampered.SnapshotID}); err != nil {
+		t.Fatalf("Rewind to snapTampered: %v", err)
+	}
+	repBad, err := bStore.Diff(ctx, workspace.DiffReq{
+		WorkspaceID:         mh.WorkspaceID,
+		CandidateSnapshotID: snapTampered.SnapshotID,
+	})
+	if err != nil {
+		t.Fatalf("Diff snapTampered: %v", err)
+	}
+	if !repBad.Blocked || len(repBad.Violations) == 0 {
+		t.Fatalf("tampered snapshot was laundered by rehydrate! rep=%+v", repBad)
+	}
 }

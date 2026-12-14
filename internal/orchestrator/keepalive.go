@@ -277,6 +277,9 @@ func (o *Orchestrator) PrewarmRemoteAgent(ctx context.Context, agentID string) (
 		}
 		return PrewarmResult{}, fmt.Errorf("agent %q is blocked (launch_failed): %w", agt.ID, store.ErrConflict)
 	}
+	if o.isRewinding(agt.ID) {
+		return PrewarmResult{}, fmt.Errorf("agent %q rewind is in progress: %w", agt.ID, ErrRewindActive)
+	}
 	if o.isInFlight(agt.ID) || agt.State == store.AgentStateActive {
 		return PrewarmResult{AgentID: agt.ID, Status: "active", Phase: PhaseActive}, nil
 	}
@@ -286,6 +289,10 @@ func (o *Orchestrator) PrewarmRemoteAgent(ctx context.Context, agentID string) (
 	}
 
 	o.mu.Lock()
+	if _, rw := o.rewinding[agt.ID]; rw {
+		o.mu.Unlock()
+		return PrewarmResult{}, fmt.Errorf("agent %q rewind is in progress: %w", agt.ID, ErrRewindActive)
+	}
 	if live, hasLive := o.remoteSandboxes[agt.ID]; hasLive && live != nil && live.hydrated && !live.suspended {
 		snapID := live.lastSnapshotID
 		o.mu.Unlock()
@@ -318,6 +325,9 @@ func (o *Orchestrator) PrewarmRemoteAgent(ctx context.Context, agentID string) (
 		if f, ok := o.leader.Fence(); ok {
 			curFence = f
 		}
+		if o.isRewinding(agt.ID) {
+			return
+		}
 		lr, err := o.ensureRemoteSandboxForTurn(runCtx, curFence, agt, adp, env)
 		if err != nil {
 			if runCtx.Err() == nil {
@@ -336,7 +346,7 @@ func (o *Orchestrator) PrewarmRemoteAgent(ctx context.Context, agentID string) (
 		if f, ok := o.leader.Fence(); ok {
 			curFence = f
 		}
-		if o.isInFlight(agt.ID) || o.isHeld(agt.ID) {
+		if o.isInFlight(agt.ID) || o.isHeld(agt.ID) || o.isRewinding(agt.ID) {
 			return
 		}
 		latest, gerr := o.cfg.Store.GetAgent(agt.ID)

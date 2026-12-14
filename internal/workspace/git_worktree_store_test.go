@@ -107,13 +107,13 @@ func sha256File(t *testing.T, p string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func TestForkAndRewindReturnNotImplemented(t *testing.T) {
+func TestForkReturnsNotImplementedAndRewindValidatesWorkspace(t *testing.T) {
 	st := NewGitWorktreeStore(GitWorktreeStoreConfig{})
 	if _, err := st.Fork(context.Background(), ForkReq{SnapshotID: "snap_1"}); !errors.Is(err, ErrNotImplemented) {
 		t.Fatalf("Fork: want ErrNotImplemented, got %v", err)
 	}
-	if _, err := st.Rewind(context.Background(), RewindReq{WorkspaceID: "ws_1", CheckpointID: "chk_1"}); !errors.Is(err, ErrNotImplemented) {
-		t.Fatalf("Rewind: want ErrNotImplemented, got %v", err)
+	if _, err := st.Rewind(context.Background(), RewindReq{WorkspaceID: "ws_1", CheckpointID: "chk_1"}); !errors.Is(err, ErrWorkspaceNotFound) {
+		t.Fatalf("Rewind unknown workspace: want ErrWorkspaceNotFound, got %v", err)
 	}
 }
 

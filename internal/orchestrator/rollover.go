@@ -231,7 +231,7 @@ func (o *Orchestrator) prepareWakeSession(ctx context.Context, curFence func() s
 		return wakeSessionPlan{
 			agent: agent, adp: adp, workDir: workDir, policy: pol,
 			sessionID:       firstNonEmpty(activeSess.ID, agent.ActiveSessionID, agent.ID),
-			nativeSessionID: firstNonEmpty(prev.nativeSessionID, activeSess.NativeSessionID),
+			nativeSessionID: firstNonEmpty(activeSess.NativeSessionID, prev.nativeSessionID),
 			wakeMode:        adapter.WakeModeAuto, blockedEnv: blockedEnv,
 		}, false, nil
 	}

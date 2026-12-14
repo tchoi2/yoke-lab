@@ -138,6 +138,7 @@ type Orchestrator struct {
 	mu                  sync.Mutex
 	inFlight            map[string]struct{}
 	held                map[string]struct{}
+	rewinding           map[string]struct{}
 	awake               map[string]awakeHandle
 	interruptedAgents   map[string]struct{}
 	rescheduleAttempts  map[string]int
@@ -169,22 +170,32 @@ type Orchestrator struct {
 	stopOnce sync.Once
 
 	// Unexported test-only seams for mutant & fault-injection verification (never exported in Config).
-	testMutantSkipPersistPending            bool
-	testMutantDropR1ClosedGuard             bool
-	testMutantR2PendingAfterExec            bool
-	testMutantQ1SkipReplaceWorkLost         bool
-	testMutantQ1IgnoreTerminateUncover      bool
-	testMutantSkipOrphanRunIDCheck          bool
-	testMutantSkipOrphanGraceCheck          bool
-	testMutantUnbindOnDriverLost            bool
-	testMutantSkipCreatingRemoteRef         bool
-	testMutantTerminateSkipDetachedRecovery bool
-	testMutantSwallowCollectRefAgentsErr    bool
-	testMutantAutoRetryDefiniteError        bool
-	testMutantMaxOnlyTurnSeq                bool
-	testMutantDropEgressProfileOnRehydrate  bool
-	testSetPendingErrHook                   atomic.Pointer[func(envID string, pending bool) error]
-	testListRemoteAgentsForReconcileErrHook atomic.Pointer[func() error]
+	testMutantSkipPersistPending                      bool
+	testMutantDropR1ClosedGuard                       bool
+	testMutantR2PendingAfterExec                      bool
+	testMutantQ1SkipReplaceWorkLost                   bool
+	testMutantQ1IgnoreTerminateUncover                bool
+	testMutantSkipOrphanRunIDCheck                    bool
+	testMutantSkipOrphanGraceCheck                    bool
+	testMutantUnbindOnDriverLost                      bool
+	testMutantSkipCreatingRemoteRef                   bool
+	testMutantTerminateSkipDetachedRecovery           bool
+	testMutantSwallowCollectRefAgentsErr              bool
+	testMutantAutoRetryDefiniteError                  bool
+	testMutantMaxOnlyTurnSeq                          bool
+	testMutantDropEgressProfileOnRehydrate            bool
+	testMutantSkipPreRewindSnapshot                   bool
+	testMutantB1DiscardBypassesWorkLostAndReapPending bool
+	testMutantBBRollbackClearsWorkLost                bool
+	testMutantS1SkipRewindReservation                 bool
+	testSetPendingErrHook                             atomic.Pointer[func(envID string, pending bool) error]
+	testListRemoteAgentsForReconcileErrHook           atomic.Pointer[func() error]
+	testPreRewindSnapshotHook                         func(ctx context.Context, agentID string) error
+	testVerifyCurrentSnapHook                         func(ctx context.Context, workspaceID, snapshotID string) error
+	testFailConversationForkHook                      func(agentID string) error
+	testRewindMidpointHook                            func(agentID string)
+	testFailRewindPersistHook                         func(agentID string) error
+	testFailMarkUndoneHook                            func(agentID string) error
 }
 
 func (o *Orchestrator) setTestSetPendingErrHook(fn func(envID string, pending bool) error) {
@@ -286,6 +297,7 @@ func New(cfg Config) (*Orchestrator, error) {
 		orphanScanNotifyCh: make(chan struct{}, 1),
 		inFlight:           make(map[string]struct{}),
 		held:               make(map[string]struct{}),
+		rewinding:          make(map[string]struct{}),
 		awake:              make(map[string]awakeHandle),
 		interruptedAgents:  make(map[string]struct{}),
 		rescheduleAttempts: make(map[string]int),
@@ -313,6 +325,7 @@ func New(cfg Config) (*Orchestrator, error) {
 		recCtx, cancel := context.WithTimeout(o.ctx, 15*time.Second)
 		_, _ = o.reconcileRemoteAgentsWithFence(recCtx, fence)
 		_ = o.reconcileAgentHolds(fence, o.now())
+		o.reconcileLocalRewindBackupsOnStartup(o.now())
 		o.seedUnavailableDriversOnAcquire()
 		cancel()
 		if userOnAcquire != nil {
@@ -679,7 +692,7 @@ func (o *Orchestrator) sleepIdleAgent(ctx context.Context, fence store.LeaderFen
 	agentMu.Lock()
 	defer agentMu.Unlock()
 
-	if o.isHeld(agentID) {
+	if o.isHeld(agentID) || o.isRewinding(agentID) {
 		return nil
 	}
 	agt, err := o.cfg.Store.GetAgent(agentID)
@@ -927,6 +940,9 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 			}
 			return
 		}
+	} else {
+		// Best-effort attach local git worktree before turn so baseline + per-turn snapshots exist for /rewind.
+		_, _ = o.ensureLocalWorkspaceAttached(ctx, curFence(), agent)
 	}
 
 	batch := make([]adapter.InboxMessage, 0, len(items)+1)
@@ -1061,6 +1077,10 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 		}
 	}
 	syncExtraTasks()
+	var (
+		turnSnapID      string
+		turnWorkspaceID string
+	)
 	if isRemote && liveRemote != nil {
 		if latest, gerr := o.cfg.Store.GetAgent(agent.ID); gerr == nil && latest.State == store.AgentStateRetired {
 			return
@@ -1106,7 +1126,7 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 			commitReq.Task.Report = cappedReport
 			commitReq.OutboxItems = outboxItems
 			syncExtraTasks()
-		} else if _, snapErr := o.snapshotRemoteTurnBoundarySynced(ctx, curFence(), agent.ID, remoteEnv); snapErr != nil {
+		} else if snap, snapErr := o.snapshotRemoteTurnBoundarySynced(ctx, curFence(), agent.ID, remoteEnv); snapErr != nil {
 			if latest, gerr := o.cfg.Store.GetAgent(agent.ID); gerr == nil && latest.State == store.AgentStateRetired {
 				return
 			}
@@ -1157,6 +1177,12 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 				})
 			}
 		} else {
+			turnSnapID = snap.SnapshotID
+			turnWorkspaceID = remoteEnv.WorkspaceID
+			if commitReq.Task != nil {
+				commitReq.Task.SnapshotID = turnSnapID
+				syncExtraTasks()
+			}
 			// Fix #3: successful snapshot clears any prior snapshot_failed block & degraded posture.
 			commitReq.Blocked = false
 			commitReq.BlockedKind = ""
@@ -1169,12 +1195,30 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 				commitReq.ScheduleIdleSleep = false
 			}
 		}
+	} else if !isRemote {
+		if snap, wsID, serr := o.snapshotLocalTurnBoundary(ctx, curFence(), agent); serr == nil && snap.SnapshotID != "" {
+			turnSnapID = snap.SnapshotID
+			turnWorkspaceID = wsID
+			if commitReq.Task != nil {
+				commitReq.Task.SnapshotID = turnSnapID
+				syncExtraTasks()
+			}
+		}
 	}
 	o.preserveOpenBlocked(&commitReq, agent.ID, finishNow)
 	err = o.cfg.Store.CommitTurnOutcome(curFence(), commitReq, finishNow)
 	if o.checkLeaseLost(err) || err != nil {
 		return
 	}
+	_, _ = o.cfg.Store.RecordTurnCheckpoint(curFence(), store.TurnCheckpoint{
+		AgentID:         agent.ID,
+		SessionID:       sessionID,
+		NativeSessionID: wakeResp.NativeSessionID,
+		TaskID:          taskID,
+		Prompt:          strings.Join(promptParts, "\n\n"),
+		SnapshotID:      turnSnapID,
+		WorkspaceID:     turnWorkspaceID,
+	}, finishNow)
 	postSnapID := ""
 	postEnvState := ""
 	if isRemote {
@@ -1499,6 +1543,53 @@ func (o *Orchestrator) resetReschedule(id string) {
 	delete(o.rescheduleAttempts, id)
 	o.mu.Unlock()
 }
+func (o *Orchestrator) isRewinding(id string) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	_, ok := o.rewinding[strings.TrimSpace(id)]
+	return ok
+}
+
+// tryReserveRewind atomically verifies no turn, remote-create, exec, shell, hold, or
+// concurrent rewind is active for id and sets o.rewinding[id] under o.mu (S1).
+func (o *Orchestrator) tryReserveRewind(id string) error {
+	aid := strings.TrimSpace(id)
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	_, inFlight := o.inFlight[aid]
+	_, creating := o.creatingRemote[aid]
+	_, held := o.held[aid]
+	_, rw := o.rewinding[aid]
+	activeExecs := o.activeExecs[aid]
+	activeShells := len(o.activeShells[aid])
+	if held {
+		return fmt.Errorf("agent %q is held: %w", aid, store.ErrAgentHeld)
+	}
+	if inFlight || creating || rw || activeExecs > 0 || activeShells > 0 {
+		return fmt.Errorf(
+			"agent %q has active work (in_flight=%v creating=%v rewinding=%v execs=%d shells=%d): %w",
+			aid, inFlight, creating, rw, activeExecs, activeShells, ErrRewindActive,
+		)
+	}
+	if !o.testMutantS1SkipRewindReservation {
+		if o.rewinding == nil {
+			o.rewinding = make(map[string]struct{})
+		}
+		o.rewinding[aid] = struct{}{}
+	}
+	return nil
+}
+
+// releaseRewind clears the S1 rewind reservation and pokes the reconciler so any inbox
+// items queued during the rewind run immediately on the new session/workspace state.
+func (o *Orchestrator) releaseRewind(id string) {
+	aid := strings.TrimSpace(id)
+	o.mu.Lock()
+	delete(o.rewinding, aid)
+	o.mu.Unlock()
+	o.Notify()
+}
+
 func (o *Orchestrator) markInFlight(id string) bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -1506,6 +1597,9 @@ func (o *Orchestrator) markInFlight(id string) bool {
 		return false
 	}
 	if _, held := o.held[id]; held {
+		return false
+	}
+	if _, rw := o.rewinding[id]; rw {
 		return false
 	}
 	o.inFlight[id] = struct{}{}

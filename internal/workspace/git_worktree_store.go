@@ -737,12 +737,6 @@ func (s *GitWorktreeStore) Fork(_ context.Context, _ ForkReq) (Workspace, error)
 	return Workspace{}, fmt.Errorf("WorkspaceStore.Fork: %w", ErrNotImplemented)
 }
 
-// Rewind is part of the canonical Contract C3 WorkspaceStore interface and is
-// deferred past v1.
-func (s *GitWorktreeStore) Rewind(_ context.Context, _ RewindReq) (Snapshot, error) {
-	return Snapshot{}, fmt.Errorf("WorkspaceStore.Rewind: %w", ErrNotImplemented)
-}
-
 // Diff computes a git-based diff between base and candidate snapshots strictly in
 // Zone 1's private object store and enforces the workspace's bound Layer 4 PathPolicy
 // fail-closed (D4.5). When CandidateSnapshotID is empty, Diff atomically captures a
@@ -2803,6 +2797,9 @@ func normalizeIgnoreDirs(raw []string) []string {
 }
 
 func shouldIgnoreInternalDir(rel string, ignoreDirs []string) bool {
+	if isReservedRewindTempPath(rel) {
+		return true
+	}
 	for _, d := range ignoreDirs {
 		if rel == d || strings.HasPrefix(rel, d+"/") {
 			return true

@@ -631,6 +631,24 @@ func (b *GitBundleStore) ApplyPreparedRehydrate(
 		baseSnap.meta.GitInternalsHash = remoteInternals.Digest
 		snapRec.gitInternals = remoteInternals
 		snapRec.meta.GitInternalsHash = remoteInternals.Digest
+		// Also rebase any other clean historical snapshot belonging to this workspace
+		// (e.g., a pre-rewind snapshot taken in the prior sandbox) whose `.git/`
+		// internals had ZERO violations relative to the previous baseline, so that
+		// rewinding or undoing back to it after a rehydrate does not falsely flag the
+		// fresh sandbox's synthetic `.git/HEAD` commit OID as tampering. Any snapshot
+		// with prior `.git/` violations is NEVER rebased so tampering cannot be laundered.
+		for _, other := range b.inner.snapshots {
+			if other == nil || other == baseSnap || other == snapRec || other.meta.WorkspaceID != wsID {
+				continue
+			}
+			if other.gitInternals == nil {
+				continue
+			}
+			if otherViols, oerr := diffGitInternals(baseGitInternals, other.gitInternals, allowedExported); oerr == nil && len(otherViols) == 0 {
+				other.gitInternals = remoteInternals
+				other.meta.GitInternalsHash = remoteInternals.Digest
+			}
+		}
 		b.inner.mu.Unlock()
 	}
 

@@ -1259,6 +1259,9 @@ func cmdAgents(args []string) error {
 		writeAgentPromote(os.Stdout, res)
 		return nil
 
+	case "rewind":
+		return runAgentsRewind(ctx, cli, args[1:], os.Stdout)
+
 	case "attach":
 		pos, flagArgs := splitPositionalAndFlags(args[1:], map[string]bool{"inline": true, "keep-awake": true})
 		fs := flag.NewFlagSet("agents attach", flag.ContinueOnError)
@@ -1608,7 +1611,7 @@ func cmdAgents(args []string) error {
 		}
 
 	default:
-		return fmt.Errorf("unknown agents subcommand %q (expected ls|spawn|send|steer|wake|interrupt|logs|diff|promote|attach|shell|exec|open|tree|inspect|register|update|retire|tag|link)", args[0])
+		return fmt.Errorf("unknown agents subcommand %q (expected ls|spawn|send|steer|wake|interrupt|logs|diff|promote|rewind|attach|shell|exec|open|tree|inspect|register|update|retire|tag|link)", args[0])
 	}
 }
 

@@ -25,6 +25,7 @@ func Descriptor() adapter.HarnessDescriptor {
 			Interrupt:       true,
 			PTYAttach:       true,
 			Fork:            true,
+			ForkAtTurn:      true,
 			NativeResume:    true,
 			PermissionSTDIO: true,
 			RemoteExecutor:  true,
