@@ -25,6 +25,9 @@ type SpawnRequest struct {
 	StrictSecurity, AllowAdvisory                                              bool
 	Remote                                                                     bool
 	DriverName, EgressProfile, RepoRef                                         string
+	OwnerPrincipal                                                             string `json:"-"` // server-derived only
+	Visibility                                                                 string `json:"visibility,omitempty"`
+	SenderPrincipal                                                            string `json:"-"` // server-derived only
 }
 
 // SpawnResult returns the persisted managed AgentDetail, canonical spec pin, and compiled C7 policy.
@@ -108,7 +111,7 @@ func (o *Orchestrator) SpawnManagedAgent(ctx context.Context, req SpawnRequest) 
 			return SpawnResult{}, werr
 		}
 		workDir = wtInfo.Path
-		ws, _, wserr := o.cfg.Store.EnsureWorktreeWorkspace(wtInfo.Path, "", wtInfo.Branch, o.now())
+		ws, _, wserr := o.cfg.Store.EnsureWorktreeWorkspaceForOwner(wtInfo.Path, "", wtInfo.Branch, req.OwnerPrincipal, o.now())
 		if wserr != nil {
 			return SpawnResult{}, fmt.Errorf("register worktree workspace %q: %w", wtInfo.Path, wserr)
 		}
@@ -299,15 +302,33 @@ func (o *Orchestrator) SpawnManagedAgent(ctx context.Context, req SpawnRequest) 
 	accessMode := firstNonEmpty(strings.TrimSpace(req.AccessMode), map[bool]string{true: "ro", false: "rw"}[strings.EqualFold(strings.TrimSpace(resolved.Spec.Payload.PermissionMode), "plan")])
 	var foundingTask *store.Task
 	prompt, sender := strings.TrimSpace(req.Prompt), firstNonEmpty(strings.TrimSpace(req.SenderID), parentID)
+	senderPrincipal := strings.TrimSpace(req.SenderPrincipal)
+	if senderPrincipal == "" && parentID != "" {
+		senderPrincipal = "agent:" + parentID
+	}
 	if prompt != "" {
-		foundingTask = &store.Task{ID: "tsk_" + uuid.NewString(), RequesterID: sender, IdempotencyKey: strings.TrimSpace(req.IdempotencyKey), Prompt: prompt, Status: store.TaskStatusQueued}
+		foundingTask = &store.Task{
+			ID:                 "tsk_" + uuid.NewString(),
+			RequesterID:        sender,
+			RequesterPrincipal: senderPrincipal,
+			IdempotencyKey:     strings.TrimSpace(req.IdempotencyKey),
+			Prompt:             prompt,
+			Status:             store.TaskStatusQueued,
+		}
 	}
 	detail, err := o.cfg.Store.SpawnManagedAgent(fence, store.SpawnManagedAgentReq{
 		Agent: store.Agent{
 			ID: agentID, Name: strings.TrimSpace(req.Name),
-			Kind:    firstNonEmpty(strings.TrimSpace(req.Kind), resolved.Name, "worker"),
-			SpecRef: resolved.Ref, SpecPin: specPin, Charter: strings.TrimSpace(req.Charter),
-			Harness: harness, Origin: store.AgentOriginManaged, State: store.AgentStateSleeping, BudgetUSD: budgetUSD,
+			Kind:           firstNonEmpty(strings.TrimSpace(req.Kind), resolved.Name, "worker"),
+			SpecRef:        resolved.Ref,
+			SpecPin:        specPin,
+			Charter:        strings.TrimSpace(req.Charter),
+			Harness:        harness,
+			Origin:         store.AgentOriginManaged,
+			OwnerPrincipal: strings.TrimSpace(req.OwnerPrincipal),
+			Visibility:     strings.TrimSpace(req.Visibility),
+			State:          store.AgentStateSleeping,
+			BudgetUSD:      budgetUSD,
 		},
 		ParentID: parentID, WorkDir: workDir,
 		EnvironmentKind: envKind, DriverName: driverName, WorkspaceID: workspaceID,
@@ -316,7 +337,8 @@ func (o *Orchestrator) SpawnManagedAgent(ctx context.Context, req SpawnRequest) 
 		AccessMode:     accessMode, RWPaths: rwPaths,
 		ROPaths: roPaths, DeniedPaths: deniedPaths,
 		FoundingTask: foundingTask, InitialPrompt: prompt, InitialSenderID: sender,
-		InitialIdempotencyKey: strings.TrimSpace(req.IdempotencyKey), Guardrails: limits,
+		InitialSenderPrincipal: senderPrincipal,
+		InitialIdempotencyKey:  strings.TrimSpace(req.IdempotencyKey), Guardrails: limits,
 	}, now)
 	if err != nil {
 		o.checkLeaseLost(err)

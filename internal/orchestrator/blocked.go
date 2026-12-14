@@ -212,7 +212,7 @@ func (o *Orchestrator) ResolveApprovalWithMeta(ctx context.Context, nonce, decis
 	if txt := strings.TrimSpace(replyText); txt != "" {
 		body += " " + txt
 	}
-	if _, err := o.cfg.Store.EnqueueInboxAndScheduleWake(store.EnqueueInboxReq{AgentID: app.AgentID, SenderID: firstNonEmpty(app.ApproverID, "approver"), Mode: "follow_up", Urgency: "immediate", IdempotencyKey: "approval:" + app.Nonce, Body: body}, now); err != nil {
+	if _, err := o.cfg.Store.EnqueueInboxAndScheduleWake(store.EnqueueInboxReq{AgentID: app.AgentID, SenderID: firstNonEmpty(app.ApproverID, "approver"), SenderPrincipal: firstNonEmpty(app.ApproverPrincipal, meta.ApproverPrincipal), Mode: "follow_up", Urgency: "immediate", IdempotencyKey: "approval:" + app.Nonce, Body: body}, now); err != nil {
 		return app, err
 	}
 	o.Notify()

@@ -1,6 +1,7 @@
 package redact
 
 import (
+	"encoding/json"
 	"regexp"
 	"strings"
 )
@@ -89,4 +90,63 @@ func ScrubArgv(argv []string) []string {
 		out[i] = ScrubLogSecrets(arg)
 	}
 	return out
+}
+
+// IsSensitiveKey reports whether a JSON object key name holds secret or host-sensitive data.
+func IsSensitiveKey(k string) bool {
+	low := strings.ToLower(strings.TrimSpace(k))
+	for _, needle := range []string{
+		"token", "secret", "password", "api_key", "apikey", "authorization",
+		"credential", "private_key", "bundle_path", "session_db_path", "driver_env", "env", "hold_id",
+	} {
+		if strings.Contains(low, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+// RedactValue recursively redacts sensitive keys and secret string values inside decoded JSON structures.
+func RedactValue(v any) any {
+	switch tv := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(tv))
+		for k, val := range tv {
+			if IsSensitiveKey(k) {
+				out[k] = "[redacted]"
+			} else {
+				out[k] = RedactValue(val)
+			}
+		}
+		return out
+	case []any:
+		out := make([]any, len(tv))
+		for i, item := range tv {
+			out[i] = RedactValue(item)
+		}
+		return out
+	case string:
+		return ScrubLogSecrets(tv)
+	default:
+		return v
+	}
+}
+
+// RedactPayloadJSON redacts sensitive keys and secret patterns in a JSON payload string,
+// falling back to ScrubLogSecrets when raw is not valid JSON.
+func RedactPayloadJSON(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "{}" {
+		return trimmed
+	}
+	var parsed any
+	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+		return ScrubLogSecrets(trimmed)
+	}
+	redacted := RedactValue(parsed)
+	b, err := json.Marshal(redacted)
+	if err != nil {
+		return ScrubLogSecrets(trimmed)
+	}
+	return string(b)
 }

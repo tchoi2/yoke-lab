@@ -14,6 +14,7 @@ type Store interface {
 	ListSessions(includeArchived bool) ([]SessionIndexRow, error)
 	GetSessionIndex(id string) (SessionIndexRow, error)
 	AddSchedule(sc Schedule) error
+	GetSchedule(id string) (Schedule, error)
 	ListSchedules(sessionID string) ([]Schedule, error)
 	DeleteSchedule(id string) error
 	UpdateScheduleState(id, activeSessionID, lastRunAt, lastStatus string) error
@@ -116,6 +117,7 @@ type Store interface {
 	MarkEnvironmentWorkLost(fence LeaderFence, envID, kind, summary string, now time.Time) error
 	ListWorkLostNotices(agentID string, limit int) ([]WorkLostNotice, error)
 	RecordAgentEvent(agentID, kind, summary string, now time.Time) (AgentEvent, error)
+	RecordAgentEventWithActor(agentID, kind, summary, actorPrincipal string, now time.Time) (AgentEvent, error)
 	ListAgentEvents(agentID string, limit int) ([]AgentEvent, error)
 	AcquireAgentHold(fence LeaderFence, hold AgentHold, now time.Time) (AgentHold, error)
 	HeartbeatAgentHold(fence LeaderFence, agentID, holdID string, childPID int, childStartTime uint64, now time.Time) (AgentHold, error)
@@ -126,6 +128,7 @@ type Store interface {
 
 	// Git worktree workspace registration and lookup.
 	EnsureWorktreeWorkspace(canonicalPath, name, branch string, now time.Time) (Workspace, bool, error)
+	EnsureWorktreeWorkspaceForOwner(canonicalPath, name, branch, ownerPrincipal string, now time.Time) (Workspace, bool, error)
 	ListAgentsByWorktreePath(canonicalPath string, includeRetired bool) ([]AgentDetail, error)
 }
 

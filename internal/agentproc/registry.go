@@ -17,12 +17,14 @@ const (
 	EnvAgentID = "TAWL_AGENT_ID"
 )
 
-// PeerCred describes OS kernel peer credentials obtained from a Unix domain socket (SO_PEERCRED on Linux).
+// PeerCred describes OS kernel peer credentials obtained from a Unix domain socket
+// (SO_PEERCRED on Linux; LOCAL_PEERCRED/LOCAL_PEERPID on macOS).
 type PeerCred struct {
-	UID   uint32
-	GID   uint32
-	PID   int
-	Valid bool
+	UID       uint32
+	GID       uint32
+	PID       int
+	StartTime uint64 // Linux /proc/<pid>/stat field 22 captured at accept to pin against PID reuse
+	Valid     bool
 }
 
 // BlockedHarnessEnvVars lists API discovery, credential, and nested-session environment variables

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tchoi2/tawl/internal/authz"
 	_ "modernc.org/sqlite"
 )
 
@@ -138,6 +139,10 @@ func OpenDaemonStore(dbPath string) (*DaemonStore, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate orchestrator schema: %w", err)
 	}
+	if err := migrateOwnershipSchema(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate ownership schema: %w", err)
+	}
 	if err := tightenSQLiteFiles(dbPath); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("tighten daemon db perms: %w", err)
@@ -150,6 +155,67 @@ func (d *DaemonStore) Close() error {
 		return nil
 	}
 	return d.db.Close()
+}
+
+// migrateOwnershipSchema idempotently adds ownership, visibility, and server-derived principal
+// columns to every state table in daemon.db (audit §4b) and backfills any empty values once
+// with the daemon's own local UID principal.
+func migrateOwnershipSchema(db *sql.DB) error {
+	alterStmts := []string{
+		`ALTER TABLE agents ADD COLUMN owner_principal TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE agents ADD COLUMN visibility TEXT NOT NULL DEFAULT 'private'`,
+		`ALTER TABLE sessions_index ADD COLUMN owner_principal TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE sessions_index ADD COLUMN visibility TEXT NOT NULL DEFAULT 'private'`,
+		`ALTER TABLE workspaces ADD COLUMN owner_principal TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE environments ADD COLUMN owner_principal TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE environments ADD COLUMN remote_principal TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE schedules ADD COLUMN owner_principal TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE tasks ADD COLUMN requester_principal TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE inbox ADD COLUMN sender_principal TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE approvals ADD COLUMN owner_principal TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE approvals ADD COLUMN approver_principal TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE agent_events ADD COLUMN actor_principal TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE usage_ledger ADD COLUMN principal TEXT NOT NULL DEFAULT ''`,
+	}
+	for _, stmt := range alterStmts {
+		if _, err := db.Exec(stmt); err != nil {
+			if !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+				return fmt.Errorf("ownership alter (%s): %w", stmt, err)
+			}
+		}
+	}
+
+	daemonOwner := authz.DaemonOwner()
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	backfills := []struct {
+		query string
+		args  []any
+	}{
+		{`UPDATE agents SET owner_principal = ? WHERE owner_principal = ''`, []any{daemonOwner}},
+		{`UPDATE agents SET visibility = 'private' WHERE visibility = ''`, nil},
+		{`UPDATE sessions_index SET owner_principal = COALESCE((SELECT a.owner_principal FROM agents a WHERE (a.id = sessions_index.id OR a.active_session_id = sessions_index.id) AND a.owner_principal <> '' LIMIT 1), ?) WHERE owner_principal = ''`, []any{daemonOwner}},
+		{`UPDATE sessions_index SET visibility = 'private' WHERE visibility = ''`, nil},
+		{`UPDATE workspaces SET owner_principal = ? WHERE owner_principal = ''`, []any{daemonOwner}},
+		{`UPDATE environments SET owner_principal = ? WHERE owner_principal = ''`, []any{daemonOwner}},
+		{`UPDATE schedules SET owner_principal = COALESCE((SELECT s.owner_principal FROM sessions_index s WHERE s.id = schedules.session_id AND s.owner_principal <> ''), ?) WHERE owner_principal = ''`, []any{daemonOwner}},
+		{`UPDATE tasks SET requester_principal = ? WHERE requester_principal = ''`, []any{daemonOwner}},
+		{`UPDATE inbox SET sender_principal = ? WHERE sender_principal = ''`, []any{daemonOwner}},
+		{`UPDATE approvals SET owner_principal = COALESCE((SELECT a.owner_principal FROM agents a WHERE a.id = approvals.agent_id AND a.owner_principal <> ''), ?) WHERE owner_principal = ''`, []any{daemonOwner}},
+		{`UPDATE approvals SET approver_principal = owner_principal WHERE resolved_at <> '' AND approver_principal = ''`, nil},
+		{`UPDATE agent_events SET actor_principal = ? WHERE actor_principal = ''`, []any{daemonOwner}},
+		{`UPDATE usage_ledger SET principal = ? WHERE principal = ''`, []any{daemonOwner}},
+	}
+	for _, bf := range backfills {
+		if _, err := tx.Exec(bf.query, bf.args...); err != nil {
+			return fmt.Errorf("ownership backfill (%s): %w", bf.query, err)
+		}
+	}
+	return tx.Commit()
 }
 
 func (d *DaemonStore) UpsertSessionIndex(row SessionIndexRow) error {
@@ -168,14 +234,22 @@ func (d *DaemonStore) UpsertSessionIndex(row SessionIndexRow) error {
 	if row.CreatedAt == "" {
 		row.CreatedAt = row.UpdatedAt
 	}
+	owner := strings.TrimSpace(row.OwnerPrincipal)
+	if owner == "" {
+		owner = authz.DaemonOwner()
+	}
+	vis := authz.NormalizeVisibility(row.Visibility)
 	_, err := d.db.Exec(`
 		INSERT INTO sessions_index (
 			id, agent_id, title, kind, parent_session_id, template, cwd, worktree_path, worktree_branch,
+			owner_principal, visibility,
 			model, effort, pinned, unread, archived, active_status, is_settled, last_run_failed,
 			total_runs, input_tokens, cached_tokens, output_tokens, total_cost_usd, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			agent_id = CASE WHEN sessions_index.agent_id = '' THEN excluded.agent_id ELSE sessions_index.agent_id END,
+			owner_principal = CASE WHEN sessions_index.owner_principal = '' THEN excluded.owner_principal ELSE sessions_index.owner_principal END,
+			visibility = CASE WHEN sessions_index.visibility = '' THEN excluded.visibility ELSE sessions_index.visibility END,
 			title = excluded.title,
 			worktree_path = excluded.worktree_path,
 			worktree_branch = excluded.worktree_branch,
@@ -194,7 +268,7 @@ func (d *DaemonStore) UpsertSessionIndex(row SessionIndexRow) error {
 			total_cost_usd = excluded.total_cost_usd,
 			updated_at = excluded.updated_at`,
 		row.ID, row.ID, row.Title, string(row.Kind), row.ParentSessionID, row.Template, row.Cwd,
-		row.WorktreePath, row.WorktreeBranch, row.Model, row.Effort,
+		row.WorktreePath, row.WorktreeBranch, owner, vis, row.Model, row.Effort,
 		boolInt(row.Pinned), boolInt(row.Unread), boolInt(row.Archived),
 		row.ActiveStatus, boolInt(row.IsSettled), boolInt(row.LastRunFailed),
 		row.TotalRuns, row.InputTokens, row.CachedTokens, row.OutputTokens, row.TotalCostUSD,
@@ -210,6 +284,7 @@ func (d *DaemonStore) SetSessionArchived(id string, archived bool) error {
 
 const sessionIndexSelectCols = `
 	id, title, kind, parent_session_id, template, cwd, worktree_path, worktree_branch,
+	owner_principal, visibility,
 	model, effort, pinned, unread, archived, active_status, is_settled, last_run_failed,
 	total_runs, input_tokens, cached_tokens, output_tokens, total_cost_usd, created_at, updated_at`
 
@@ -219,12 +294,13 @@ func scanSessionIndexRow(scanner interface{ Scan(...any) error }) (SessionIndexR
 	var pinned, unread, arch, settled, failed int
 	err := scanner.Scan(
 		&r.ID, &r.Title, &kindStr, &r.ParentSessionID, &r.Template, &r.Cwd,
-		&r.WorktreePath, &r.WorktreeBranch, &r.Model, &r.Effort,
+		&r.WorktreePath, &r.WorktreeBranch, &r.OwnerPrincipal, &r.Visibility, &r.Model, &r.Effort,
 		&pinned, &unread, &arch, &r.ActiveStatus, &settled, &failed,
 		&r.TotalRuns, &r.InputTokens, &r.CachedTokens, &r.OutputTokens, &r.TotalCostUSD,
 		&r.CreatedAt, &r.UpdatedAt,
 	)
 	r.Kind = SessionKind(kindStr)
+	r.Visibility = authz.NormalizeVisibility(r.Visibility)
 	r.Pinned = pinned != 0
 	r.Unread = unread != 0
 	r.Archived = arch != 0
@@ -271,21 +347,40 @@ func (d *DaemonStore) AddSchedule(sc Schedule) error {
 	if sc.CreatedAt == "" {
 		sc.CreatedAt = nowUTC()
 	}
+	owner := strings.TrimSpace(sc.OwnerPrincipal)
+	if owner == "" {
+		_ = d.db.QueryRow(`SELECT owner_principal FROM sessions_index WHERE id = ?`, sc.SessionID).Scan(&owner)
+	}
+	if strings.TrimSpace(owner) == "" {
+		owner = authz.DaemonOwner()
+	}
 	_, err := d.db.Exec(`
-		INSERT INTO schedules (id, session_id, name, every_sec, hours_window, check_cmd, target_mode, prompt, enabled, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		sc.ID, sc.SessionID, sc.Name, sc.EverySec, sc.HoursWindow, sc.CheckCmd, sc.TargetMode, sc.Prompt, boolInt(sc.Enabled), sc.CreatedAt,
+		INSERT INTO schedules (id, session_id, owner_principal, name, every_sec, hours_window, check_cmd, target_mode, prompt, enabled, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		sc.ID, sc.SessionID, owner, sc.Name, sc.EverySec, sc.HoursWindow, sc.CheckCmd, sc.TargetMode, sc.Prompt, boolInt(sc.Enabled), sc.CreatedAt,
 	)
 	return err
+}
+
+func (d *DaemonStore) GetSchedule(id string) (Schedule, error) {
+	var sc Schedule
+	var en int
+	err := d.db.QueryRow(`SELECT id, session_id, owner_principal, name, every_sec, hours_window, check_cmd, target_mode, prompt, enabled, active_session_id, last_run_at, last_status, created_at FROM schedules WHERE id = ?`, id).
+		Scan(&sc.ID, &sc.SessionID, &sc.OwnerPrincipal, &sc.Name, &sc.EverySec, &sc.HoursWindow, &sc.CheckCmd, &sc.TargetMode, &sc.Prompt, &en, &sc.ActiveSessionID, &sc.LastRunAt, &sc.LastStatus, &sc.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Schedule{}, fmt.Errorf("schedule %q: %w", id, ErrNotFound)
+	}
+	sc.Enabled = en != 0
+	return sc, err
 }
 
 func (d *DaemonStore) ListSchedules(sessionID string) ([]Schedule, error) {
 	var rows *sql.Rows
 	var err error
 	if sessionID != "" {
-		rows, err = d.db.Query(`SELECT id, session_id, name, every_sec, hours_window, check_cmd, target_mode, prompt, enabled, active_session_id, last_run_at, last_status, created_at FROM schedules WHERE session_id = ? ORDER BY created_at ASC`, sessionID)
+		rows, err = d.db.Query(`SELECT id, session_id, owner_principal, name, every_sec, hours_window, check_cmd, target_mode, prompt, enabled, active_session_id, last_run_at, last_status, created_at FROM schedules WHERE session_id = ? ORDER BY created_at ASC`, sessionID)
 	} else {
-		rows, err = d.db.Query(`SELECT id, session_id, name, every_sec, hours_window, check_cmd, target_mode, prompt, enabled, active_session_id, last_run_at, last_status, created_at FROM schedules ORDER BY created_at ASC`)
+		rows, err = d.db.Query(`SELECT id, session_id, owner_principal, name, every_sec, hours_window, check_cmd, target_mode, prompt, enabled, active_session_id, last_run_at, last_status, created_at FROM schedules ORDER BY created_at ASC`)
 	}
 	if err != nil {
 		return nil, err
@@ -295,7 +390,7 @@ func (d *DaemonStore) ListSchedules(sessionID string) ([]Schedule, error) {
 	for rows.Next() {
 		var sc Schedule
 		var en int
-		if err := rows.Scan(&sc.ID, &sc.SessionID, &sc.Name, &sc.EverySec, &sc.HoursWindow, &sc.CheckCmd, &sc.TargetMode, &sc.Prompt, &en, &sc.ActiveSessionID, &sc.LastRunAt, &sc.LastStatus, &sc.CreatedAt); err != nil {
+		if err := rows.Scan(&sc.ID, &sc.SessionID, &sc.OwnerPrincipal, &sc.Name, &sc.EverySec, &sc.HoursWindow, &sc.CheckCmd, &sc.TargetMode, &sc.Prompt, &en, &sc.ActiveSessionID, &sc.LastRunAt, &sc.LastStatus, &sc.CreatedAt); err != nil {
 			return nil, err
 		}
 		sc.Enabled = en != 0
@@ -347,10 +442,20 @@ func (d *DaemonStore) RecordUsage(u UsageRecord) error {
 	if u.Timestamp == "" {
 		u.Timestamp = nowUTC()
 	}
+	principal := strings.TrimSpace(u.Principal)
+	if principal == "" && strings.TrimSpace(u.SessionID) != "" {
+		_ = d.db.QueryRow(`SELECT owner_principal FROM sessions_index WHERE id = ?`, u.SessionID).Scan(&principal)
+		if strings.TrimSpace(principal) == "" {
+			_ = d.db.QueryRow(`SELECT owner_principal FROM agents WHERE id = ? OR active_session_id = ? LIMIT 1`, u.SessionID, u.SessionID).Scan(&principal)
+		}
+	}
+	if strings.TrimSpace(principal) == "" {
+		principal = authz.DaemonOwner()
+	}
 	_, err := d.db.Exec(`
-		INSERT INTO usage_ledger (day, timestamp, session_id, parent_session_id, kind, model, input_tokens, cached_tokens, output_tokens, cost_usd, cost_capacity_billed, cost_untracked, cost_untracked_reason)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		u.Day, u.Timestamp, u.SessionID, u.ParentSessionID, string(u.Kind), u.Model,
+		INSERT INTO usage_ledger (day, timestamp, session_id, parent_session_id, principal, kind, model, input_tokens, cached_tokens, output_tokens, cost_usd, cost_capacity_billed, cost_untracked, cost_untracked_reason)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		u.Day, u.Timestamp, u.SessionID, u.ParentSessionID, principal, string(u.Kind), u.Model,
 		u.InputTokens, u.CachedTokens, u.OutputTokens, u.CostUSD,
 		boolInt(u.CostCapacityBilled), boolInt(u.CostUntracked), strings.TrimSpace(u.CostUntrackedReason),
 	)

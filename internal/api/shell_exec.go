@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/tchoi2/tawl/internal/authz"
 	"github.com/tchoi2/tawl/internal/orchestrator"
 )
 
@@ -61,24 +62,35 @@ type ShellFrame struct {
 	Error             string `json:"error,omitempty"`
 }
 
-// authorizeShellExec enforces B2:
+// authorizeShellExec enforces B2 and W10 owner scoping:
 //   - Over Unix socket (0600): permitted without Bearer token; audit actor is derived
 //     strictly from OS SO_PEERCRED (`unix:<uid>`), never from request body/headers.
 //   - Over TCP (including loopback and trusted CIDRs): requires a valid Authorization: Bearer
 //     token (401 Unauthorized otherwise); audit actor is `"bearer-token"`.
-func (s *Server) authorizeShellExec(w http.ResponseWriter, r *http.Request) (actor string, ok bool) {
+//   - Target agent authorization is enforced via authz.Can (rejecting an agent: caller
+//     targeting an agent with a different owner with 403 Forbidden).
+func (s *Server) authorizeShellExec(w http.ResponseWriter, r *http.Request) (actor string, actorPrincipal string, ok bool) {
 	peer := peerInfoForRequest(r)
+	p := s.principalFromRequest(r)
 	if peer.Transport == "unix" {
-		if peer.HasPeerCred && peer.UID >= 0 {
-			return fmt.Sprintf("unix:%d", peer.UID), true
+		if p.IsAgent() && p.EffectiveOwner() == "" {
+			writeErr(w, http.StatusForbidden, fmt.Errorf("%w: unresolved agent caller cannot invoke shell/exec", authz.ErrForbidden))
+			return "", "", false
 		}
-		return "unix:unknown", true
+		if peer.HasPeerCred && peer.UID >= 0 {
+			return fmt.Sprintf("unix:%d", peer.UID), p.String(), true
+		}
+		return "unix:unknown", p.String(), true
 	}
 	if !peer.AuthenticatedBearer && !s.hasValidBearerToken(r) {
 		writeErr(w, http.StatusUnauthorized, fmt.Errorf("unauthorized: /exec and /shell over TCP require Authorization: Bearer"))
-		return "", false
+		return "", "", false
 	}
-	return "bearer-token", true
+	if p.IsAgent() && p.EffectiveOwner() == "" {
+		writeErr(w, http.StatusForbidden, fmt.Errorf("%w: unresolved agent caller cannot invoke shell/exec", authz.ErrForbidden))
+		return "", "", false
+	}
+	return "bearer-token", p.String(), true
 }
 
 func (s *Server) shellBackpressureParams() (queueCap int, wait time.Duration) {
@@ -100,12 +112,12 @@ func (s *Server) handleAgentExec(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("orchestrator is not configured"))
 		return
 	}
-	actor, ok := s.authorizeShellExec(w, r)
+	actor, actorPrincipal, ok := s.authorizeShellExec(w, r)
 	if !ok {
 		return
 	}
-	// Require exact agent ID or exact agent name (never prefix or ses_ ID).
-	id, ok := s.resolveAgentID(w, r.PathValue("id"), true)
+	// Require exact agent ID or exact agent name (never prefix or ses_ ID) and check authz.Can.
+	id, ok := s.resolveAgentID(w, r, r.PathValue("id"), true, authz.VerbWrite)
 	if !ok {
 		return
 	}
@@ -117,8 +129,9 @@ func (s *Server) handleAgentExec(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	req.AgentID = id
-	// Always overwrite actor with server-derived peer identity (never trust client JSON).
+	// Always overwrite actor and actor_principal with server-derived peer identity (never trust client JSON).
 	req.Actor = actor
+	req.ActorPrincipal = actorPrincipal
 
 	res, err := s.orch.ExecAgent(r.Context(), req)
 	if err != nil {
@@ -133,18 +146,18 @@ func (s *Server) handleAgentShell(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("orchestrator is not configured"))
 		return
 	}
-	actor, ok := s.authorizeShellExec(w, r)
+	actor, actorPrincipal, ok := s.authorizeShellExec(w, r)
+	if !ok {
+		return
+	}
+	// Require exact agent ID or exact agent name (never prefix or ses_ ID) and check authz.Can.
+	id, ok := s.resolveAgentID(w, r, r.PathValue("id"), true, authz.VerbWrite)
 	if !ok {
 		return
 	}
 	if !strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), ShellUpgradeProtocol) {
 		w.Header().Set("Upgrade", ShellUpgradeProtocol)
 		writeErr(w, http.StatusUpgradeRequired, fmt.Errorf("shell endpoint requires Upgrade: %s", ShellUpgradeProtocol))
-		return
-	}
-	// Require exact agent ID or exact agent name (never prefix or ses_ ID).
-	id, ok := s.resolveAgentID(w, r.PathValue("id"), true)
-	if !ok {
 		return
 	}
 	var req ShellOpenRequest
@@ -217,13 +230,14 @@ func (s *Server) handleAgentShell(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sh, err := s.orch.OpenAgentShell(r.Context(), orchestrator.OpenShellRequest{
-		AgentID:  id,
-		Actor:    actor,
-		Argv:     req.Argv,
-		Cwd:      req.Cwd,
-		Cols:     req.Cols,
-		Rows:     req.Rows,
-		LeaseTTL: leaseTTL,
+		AgentID:        id,
+		Actor:          actor,
+		ActorPrincipal: actorPrincipal,
+		Argv:           req.Argv,
+		Cwd:            req.Cwd,
+		Cols:           req.Cols,
+		Rows:           req.Rows,
+		LeaseTTL:       leaseTTL,
 	}, orchestrator.ShellCallbacks{
 		OnOutput: func(data []byte) {
 			if len(data) == 0 {

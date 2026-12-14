@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/tchoi2/tawl/internal/authz"
 )
 
 const storeTimeLayout = "2006-01-02T15:04:05.000000000Z"
@@ -44,7 +45,7 @@ func ValidateRetireChildPolicy(policy RetireChildPolicy) (RetireChildPolicy, err
 	}
 }
 
-func ensureWorkspacePortableTx(tx *sql.Tx, agentID, name, cwd, wtPath, wtBranch, nowStr string) error {
+func ensureWorkspacePortableTx(tx *sql.Tx, agentID, name, cwd, wtPath, wtBranch, ownerPrincipal, nowStr string) error {
 	rootPath := strings.TrimSpace(cwd)
 	wtPath = strings.TrimSpace(wtPath)
 	wtBranch = strings.TrimSpace(wtBranch)
@@ -54,6 +55,10 @@ func ensureWorkspacePortableTx(tx *sql.Tx, agentID, name, cwd, wtPath, wtBranch,
 	if rootPath == "" {
 		return nil
 	}
+	owner := strings.TrimSpace(ownerPrincipal)
+	if owner == "" {
+		owner = authz.DaemonOwner()
+	}
 	wsID := "ws_" + agentID
 	envID := "env_" + agentID
 	iso := "I1"
@@ -61,10 +66,10 @@ func ensureWorkspacePortableTx(tx *sql.Tx, agentID, name, cwd, wtPath, wtBranch,
 		iso = "I2"
 	}
 	if _, err := tx.Exec(`
-		INSERT INTO workspaces (id, name, created_at, updated_at)
-		VALUES (?, ?, ?, ?)
+		INSERT INTO workspaces (id, name, owner_principal, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO NOTHING`,
-		wsID, name, nowStr, nowStr,
+		wsID, name, owner, nowStr, nowStr,
 	); err != nil {
 		return err
 	}
@@ -77,10 +82,10 @@ func ensureWorkspacePortableTx(tx *sql.Tx, agentID, name, cwd, wtPath, wtBranch,
 		return err
 	}
 	if _, err := tx.Exec(`
-		INSERT INTO environments (id, workspace_id, kind, root_path, state, created_at, updated_at)
-		VALUES (?, ?, 'local_dir', ?, 'ready', ?, ?)
+		INSERT INTO environments (id, workspace_id, kind, root_path, owner_principal, state, created_at, updated_at)
+		VALUES (?, ?, 'local_dir', ?, ?, 'ready', ?, ?)
 		ON CONFLICT(id) DO NOTHING`,
-		envID, wsID, rootPath, nowStr, nowStr,
+		envID, wsID, rootPath, owner, nowStr, nowStr,
 	); err != nil {
 		return err
 	}
@@ -157,21 +162,30 @@ func (d *DaemonStore) RegisterExternalAgent(req RegisterExternalAgentReq, now ti
 		return AgentDetail{}, fmt.Errorf("agent %q already exists: %w", id, ErrConflict)
 	}
 
+	owner := strings.TrimSpace(req.OwnerPrincipal)
 	if parentID != "" {
-		var parentExists int
-		if err := tx.QueryRow(`SELECT COUNT(1) FROM agents WHERE id = ?`, parentID).Scan(&parentExists); err != nil {
+		var parentOwner string
+		if err := tx.QueryRow(`SELECT owner_principal FROM agents WHERE id = ?`, parentID).Scan(&parentOwner); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return AgentDetail{}, fmt.Errorf("parent agent %q: %w", parentID, ErrNotFound)
+			}
 			return AgentDetail{}, err
 		}
-		if parentExists == 0 {
-			return AgentDetail{}, fmt.Errorf("parent agent %q: %w", parentID, ErrNotFound)
+		// Children always inherit their parent's owner_principal.
+		if strings.TrimSpace(parentOwner) != "" {
+			owner = strings.TrimSpace(parentOwner)
 		}
 	}
+	if owner == "" {
+		owner = authz.DaemonOwner()
+	}
+	vis := authz.NormalizeVisibility(req.Visibility)
 
 	if _, err := tx.Exec(`
 		INSERT INTO agents (
-			id, name, kind, charter, active_session_id, harness, origin, state, blocked, created_at, updated_at, retired_at
-		) VALUES (?, ?, ?, ?, '', ?, ?, ?, 0, ?, ?, '')`,
-		id, name, kind, charter, harness, AgentOriginExternal, string(state), nowStr, nowStr,
+			id, name, kind, charter, active_session_id, harness, origin, owner_principal, visibility, state, blocked, created_at, updated_at, retired_at
+		) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, ?, 0, ?, ?, '')`,
+		id, name, kind, charter, harness, AgentOriginExternal, owner, vis, string(state), nowStr, nowStr,
 	); err != nil {
 		return AgentDetail{}, err
 	}
@@ -199,7 +213,7 @@ func (d *DaemonStore) RegisterExternalAgent(req RegisterExternalAgentReq, now ti
 	}
 
 	if strings.TrimSpace(req.Cwd) != "" || strings.TrimSpace(req.WorktreePath) != "" {
-		if err := ensureWorkspacePortableTx(tx, id, name, req.Cwd, req.WorktreePath, req.WorktreeBranch, nowStr); err != nil {
+		if err := ensureWorkspacePortableTx(tx, id, name, req.Cwd, req.WorktreePath, req.WorktreeBranch, owner, nowStr); err != nil {
 			return AgentDetail{}, err
 		}
 	}

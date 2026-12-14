@@ -91,6 +91,7 @@ const (
 type ExecAgentRequest struct {
 	AgentID        string   `json:"agent_id,omitempty"`
 	Actor          string   `json:"actor,omitempty"`
+	ActorPrincipal string   `json:"-"` // server-derived only
 	Argv           []string `json:"argv,omitempty"`
 	Command        string   `json:"command,omitempty"`
 	Cwd            string   `json:"cwd,omitempty"`
@@ -114,13 +115,14 @@ type ExecAgentResult struct {
 
 // OpenShellRequest configures a daemon-owned interactive PTY shell inside a remote agent's sandbox.
 type OpenShellRequest struct {
-	AgentID  string        `json:"agent_id,omitempty"`
-	Actor    string        `json:"actor,omitempty"`
-	Argv     []string      `json:"argv,omitempty"`
-	Cwd      string        `json:"cwd,omitempty"`
-	Cols     int           `json:"cols,omitempty"`
-	Rows     int           `json:"rows,omitempty"`
-	LeaseTTL time.Duration `json:"-"`
+	AgentID        string        `json:"agent_id,omitempty"`
+	Actor          string        `json:"actor,omitempty"`
+	ActorPrincipal string        `json:"-"` // server-derived only
+	Argv           []string      `json:"argv,omitempty"`
+	Cwd            string        `json:"cwd,omitempty"`
+	Cols           int           `json:"cols,omitempty"`
+	Rows           int           `json:"rows,omitempty"`
+	LeaseTTL       time.Duration `json:"-"`
 }
 
 // ShellCallbacks delivers asynchronous PTY output, concurrent-turn warnings, and teardown status.
@@ -378,6 +380,10 @@ func (o *Orchestrator) markRemoteEnvSnapshotDegraded(
 }
 
 func (o *Orchestrator) recordAuditEvent(agentID, kind string, payload map[string]any) {
+	actorPrincipal := ""
+	if ap, ok := payload["actor_principal"].(string); ok {
+		actorPrincipal = strings.TrimSpace(ap)
+	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return
@@ -385,7 +391,11 @@ func (o *Orchestrator) recordAuditEvent(agentID, kind string, payload map[string
 	summary := redact.ScrubLogSecrets(string(raw))
 	now := o.now()
 	if o.cfg.Store != nil {
-		_, _ = o.cfg.Store.RecordAgentEvent(agentID, kind, summary, now)
+		if actorPrincipal != "" {
+			_, _ = o.cfg.Store.RecordAgentEventWithActor(agentID, kind, summary, actorPrincipal, now)
+		} else {
+			_, _ = o.cfg.Store.RecordAgentEvent(agentID, kind, summary, now)
+		}
 	}
 	_, _ = o.PublishAgentEvent(AgentStreamEvent{
 		Type:      StreamEventAudit,
@@ -527,12 +537,13 @@ func (o *Orchestrator) ExecAgent(ctx context.Context, req ExecAgentRequest) (Exe
 	lr, err := o.ensureRemoteSandboxForTurn(ctx, fence, agt, adp, env)
 	if err != nil {
 		o.recordAuditEvent(agt.ID, "exec", map[string]any{
-			"actor":       actor,
-			"argv":        redact.ScrubArgv(argv),
-			"cwd":         cwd,
-			"exit_code":   -1,
-			"duration_ms": max(int64(0), o.now().Sub(started).Milliseconds()),
-			"error":       redact.ScrubLogSecrets(err.Error()),
+			"actor":           actor,
+			"actor_principal": req.ActorPrincipal,
+			"argv":            redact.ScrubArgv(argv),
+			"cwd":             cwd,
+			"exit_code":       -1,
+			"duration_ms":     max(int64(0), o.now().Sub(started).Milliseconds()),
+			"error":           redact.ScrubLogSecrets(err.Error()),
 		})
 		return ExecAgentResult{}, err
 	}
@@ -546,12 +557,13 @@ func (o *Orchestrator) ExecAgent(ctx context.Context, req ExecAgentRequest) (Exe
 	cli := entry.cfg.Provider.Client()
 	if cli == nil || !cli.Alive() {
 		o.recordAuditEvent(agt.ID, "exec", map[string]any{
-			"actor":       actor,
-			"argv":        redact.ScrubArgv(argv),
-			"cwd":         cwd,
-			"exit_code":   -1,
-			"duration_ms": max(int64(0), o.now().Sub(started).Milliseconds()),
-			"error":       remote.ErrDriverLost.Error(),
+			"actor":           actor,
+			"actor_principal": req.ActorPrincipal,
+			"argv":            redact.ScrubArgv(argv),
+			"cwd":             cwd,
+			"exit_code":       -1,
+			"duration_ms":     max(int64(0), o.now().Sub(started).Milliseconds()),
+			"error":           remote.ErrDriverLost.Error(),
 		})
 		return ExecAgentResult{}, remote.ErrDriverLost
 	}
@@ -562,12 +574,13 @@ func (o *Orchestrator) ExecAgent(ctx context.Context, req ExecAgentRequest) (Exe
 	if o.cfg.BundleStore != nil && !o.testMutantR2PendingAfterExec {
 		if _, perr := o.markRemoteMutationPending(agt.ID); perr != nil {
 			o.recordAuditEvent(agt.ID, "exec", map[string]any{
-				"actor":       actor,
-				"argv":        redact.ScrubArgv(argv),
-				"cwd":         cwd,
-				"exit_code":   -1,
-				"duration_ms": max(int64(0), o.now().Sub(started).Milliseconds()),
-				"error":       redact.ScrubLogSecrets(perr.Error()),
+				"actor":           actor,
+				"actor_principal": req.ActorPrincipal,
+				"argv":            redact.ScrubArgv(argv),
+				"cwd":             cwd,
+				"exit_code":       -1,
+				"duration_ms":     max(int64(0), o.now().Sub(started).Milliseconds()),
+				"error":           redact.ScrubLogSecrets(perr.Error()),
 			})
 			return ExecAgentResult{}, fmt.Errorf("persist snapshot_pending before exec: %w", perr)
 		}
@@ -608,13 +621,14 @@ func (o *Orchestrator) ExecAgent(ctx context.Context, req ExecAgentRequest) (Exe
 
 	if execErr != nil {
 		o.recordAuditEvent(agt.ID, "exec", map[string]any{
-			"actor":       actor,
-			"argv":        redact.ScrubArgv(argv),
-			"cwd":         cwd,
-			"exit_code":   -1,
-			"duration_ms": durMS,
-			"error":       redact.ScrubLogSecrets(execErr.Error()),
-			"snapshot_id": snapID,
+			"actor":           actor,
+			"actor_principal": req.ActorPrincipal,
+			"argv":            redact.ScrubArgv(argv),
+			"cwd":             cwd,
+			"exit_code":       -1,
+			"duration_ms":     durMS,
+			"error":           redact.ScrubLogSecrets(execErr.Error()),
+			"snapshot_id":     snapID,
 		})
 		return ExecAgentResult{}, execErr
 	}
@@ -667,15 +681,16 @@ func (o *Orchestrator) ExecAgent(ctx context.Context, req ExecAgentRequest) (Exe
 
 	// Audit event records metadata ONLY — NEVER stdout/stderr output!
 	o.recordAuditEvent(agt.ID, "exec", map[string]any{
-		"actor":        actor,
-		"argv":         redact.ScrubArgv(argv),
-		"cwd":          cwd,
-		"exit_code":    result.ExitCode,
-		"duration_ms":  result.DurationMS,
-		"stdout_bytes": result.StdoutBytes,
-		"stderr_bytes": result.StderrBytes,
-		"truncated":    result.Truncated,
-		"snapshot_id":  result.SnapshotID,
+		"actor":           actor,
+		"actor_principal": req.ActorPrincipal,
+		"argv":            redact.ScrubArgv(argv),
+		"cwd":             cwd,
+		"exit_code":       result.ExitCode,
+		"duration_ms":     result.DurationMS,
+		"stdout_bytes":    result.StdoutBytes,
+		"stderr_bytes":    result.StderrBytes,
+		"truncated":       result.Truncated,
+		"snapshot_id":     result.SnapshotID,
 	})
 
 	return result, nil
@@ -692,14 +707,15 @@ type AgentShell struct {
 	LeaseTTL          time.Duration
 	ActiveTurnWarning string
 
-	orch       *Orchestrator
-	driverName string
-	provider   *remote.Provider
-	envID      string
-	actor      string
-	argv       []string
-	cwd        string
-	startedAt  time.Time
+	orch           *Orchestrator
+	driverName     string
+	provider       *remote.Provider
+	envID          string
+	actor          string
+	actorPrincipal string
+	argv           []string
+	cwd            string
+	startedAt      time.Time
 
 	callbacks ShellCallbacks
 	unsubPTY  func()
@@ -842,6 +858,7 @@ func (o *Orchestrator) OpenAgentShell(ctx context.Context, req OpenShellRequest,
 		provider:       entry.cfg.Provider,
 		envID:          env.ID,
 		actor:          actor,
+		actorPrincipal: strings.TrimSpace(req.ActorPrincipal),
 		argv:           argv,
 		cwd:            cwd,
 		startedAt:      now,
@@ -1125,12 +1142,13 @@ func (o *Orchestrator) OpenAgentShell(ctx context.Context, req OpenShellRequest,
 
 	// Audit event records open metadata ONLY — NEVER keystrokes or PTY output!
 	o.recordAuditEvent(agt.ID, "shell.open", map[string]any{
-		"actor":    actor,
-		"shell_id": shellID,
-		"argv":     redact.ScrubArgv(argv),
-		"cwd":      cwd,
-		"cols":     cols,
-		"rows":     rows,
+		"actor":           actor,
+		"actor_principal": strings.TrimSpace(req.ActorPrincipal),
+		"shell_id":        shellID,
+		"argv":            redact.ScrubArgv(argv),
+		"cwd":             cwd,
+		"cols":            cols,
+		"rows":            rows,
 	})
 
 	go sh.runWatchdog()
@@ -1358,15 +1376,16 @@ func (s *AgentShell) closeWithOptions(reason string, skipSnapshot bool) (snapsho
 		s.mu.Unlock()
 
 		auditPayload := map[string]any{
-			"actor":       s.actor,
-			"shell_id":    s.ID,
-			"argv":        redact.ScrubArgv(s.argv),
-			"exit_code":   ec,
-			"duration_ms": durMS,
-			"bytes_in":    bytesIn,
-			"bytes_out":   bytesOut,
-			"reason":      reason,
-			"snapshot_id": snapID,
+			"actor":           s.actor,
+			"actor_principal": s.actorPrincipal,
+			"shell_id":        s.ID,
+			"argv":            redact.ScrubArgv(s.argv),
+			"exit_code":       ec,
+			"duration_ms":     durMS,
+			"bytes_in":        bytesIn,
+			"bytes_out":       bytesOut,
+			"reason":          reason,
+			"snapshot_id":     snapID,
 		}
 		if snapErr != nil {
 			auditPayload["snapshot_error"] = redact.ScrubLogSecrets(snapErr.Error())

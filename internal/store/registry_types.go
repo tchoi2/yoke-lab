@@ -24,6 +24,7 @@ var (
 	ErrApprovalNotFound            = errors.New("approval not found")
 	ErrApprovalConsumed            = errors.New("approval already resolved")
 	ErrApprovalExpired             = errors.New("approval expired")
+	ErrApprovalForbidden           = errors.New("approval forbidden: approver does not own agent")
 )
 
 type AgentState string
@@ -65,11 +66,12 @@ type AgentHold struct {
 
 // AgentEvent represents a durable control-plane audit/lifecycle event recorded on an agent.
 type AgentEvent struct {
-	ID        int64  `json:"id"`
-	AgentID   string `json:"agent_id"`
-	Kind      string `json:"kind"`
-	Summary   string `json:"summary"`
-	CreatedAt string `json:"created_at"`
+	ID             int64  `json:"id"`
+	AgentID        string `json:"agent_id"`
+	Kind           string `json:"kind"`
+	Summary        string `json:"summary"`
+	ActorPrincipal string `json:"actor_principal,omitempty"`
+	CreatedAt      string `json:"created_at"`
 }
 
 const (
@@ -122,6 +124,8 @@ type Agent struct {
 	ActiveSessionID         string     `json:"active_session_id,omitempty"`
 	Harness                 string     `json:"harness"`
 	Origin                  string     `json:"origin"`
+	OwnerPrincipal          string     `json:"owner_principal,omitempty"`
+	Visibility              string     `json:"visibility,omitempty"`
 	StateSource             string     `json:"state_source"`
 	State                   AgentState `json:"state"`
 	Blocked                 bool       `json:"blocked"`
@@ -202,6 +206,8 @@ type RegisterExternalAgentReq struct {
 	TmuxTarget      string   `json:"tmux_target,omitempty"`
 	NativeSessionID string   `json:"native_session_id,omitempty"`
 	Tags            []string `json:"tags,omitempty"`
+	OwnerPrincipal  string   `json:"-"` // server-derived only; never accepted from JSON body
+	Visibility      string   `json:"visibility,omitempty"`
 }
 
 type ExternalAgentPatch struct {
@@ -218,19 +224,20 @@ type ExternalAgentPatch struct {
 // Task is a thin execution record; planning fields live in the external tracker (Layer A).
 // Created only for (a) a spawned/worker session's founding task or (b) an explicit work-item request.
 type Task struct {
-	ID             string     `json:"id"`
-	AgentID        string     `json:"agent_id"`
-	SessionID      string     `json:"session_id,omitempty"`
-	RequesterID    string     `json:"requester_id,omitempty"`
-	ExternalLinkID *string    `json:"external_link_id,omitempty"`
-	IdempotencyKey string     `json:"idempotency_key,omitempty"`
-	Prompt         string     `json:"prompt,omitempty"`
-	Status         TaskStatus `json:"status"`
-	Outcome        string     `json:"outcome,omitempty"`
-	Report         string     `json:"report,omitempty"`
-	CreatedAt      string     `json:"created_at"`
-	UpdatedAt      string     `json:"updated_at"`
-	CompletedAt    string     `json:"completed_at,omitempty"`
+	ID                 string     `json:"id"`
+	AgentID            string     `json:"agent_id"`
+	SessionID          string     `json:"session_id,omitempty"`
+	RequesterID        string     `json:"requester_id,omitempty"`
+	RequesterPrincipal string     `json:"requester_principal,omitempty"`
+	ExternalLinkID     *string    `json:"external_link_id,omitempty"`
+	IdempotencyKey     string     `json:"idempotency_key,omitempty"`
+	Prompt             string     `json:"prompt,omitempty"`
+	Status             TaskStatus `json:"status"`
+	Outcome            string     `json:"outcome,omitempty"`
+	Report             string     `json:"report,omitempty"`
+	CreatedAt          string     `json:"created_at"`
+	UpdatedAt          string     `json:"updated_at"`
+	CompletedAt        string     `json:"completed_at,omitempty"`
 }
 
 type TaskFilter struct {
@@ -257,29 +264,31 @@ type Tag struct {
 }
 
 type InboxItem struct {
-	ID             int64  `json:"id"`
-	AgentID        string `json:"agent_id"`
-	SenderID       string `json:"sender_id,omitempty"`
-	Mode           string `json:"mode"`
-	Urgency        string `json:"urgency"`
-	IdempotencyKey string `json:"idempotency_key,omitempty"`
-	DedupeKey      string `json:"dedupe_key,omitempty"`
-	Body           string `json:"body"`
-	State          string `json:"state"`
-	FailReason     string `json:"fail_reason,omitempty"`
-	TaskID         string `json:"task_id,omitempty"`
-	AvailableAt    string `json:"available_at,omitempty"`
-	CreatedAt      string `json:"created_at"`
-	DeliveredAt    string `json:"delivered_at,omitempty"`
+	ID              int64  `json:"id"`
+	AgentID         string `json:"agent_id"`
+	SenderID        string `json:"sender_id,omitempty"`
+	SenderPrincipal string `json:"sender_principal,omitempty"`
+	Mode            string `json:"mode"`
+	Urgency         string `json:"urgency"`
+	IdempotencyKey  string `json:"idempotency_key,omitempty"`
+	DedupeKey       string `json:"dedupe_key,omitempty"`
+	Body            string `json:"body"`
+	State           string `json:"state"`
+	FailReason      string `json:"fail_reason,omitempty"`
+	TaskID          string `json:"task_id,omitempty"`
+	AvailableAt     string `json:"available_at,omitempty"`
+	CreatedAt       string `json:"created_at"`
+	DeliveredAt     string `json:"delivered_at,omitempty"`
 }
 
 type Workspace struct {
-	ID          string `json:"id"`
-	Name        string `json:"name,omitempty"`
-	Description string `json:"description,omitempty"`
-	RootPath    string `json:"root_path,omitempty"`
-	CreatedAt   string `json:"created_at"`
-	UpdatedAt   string `json:"updated_at"`
+	ID             string `json:"id"`
+	Name           string `json:"name,omitempty"`
+	Description    string `json:"description,omitempty"`
+	OwnerPrincipal string `json:"owner_principal,omitempty"`
+	RootPath       string `json:"root_path,omitempty"`
+	CreatedAt      string `json:"created_at"`
+	UpdatedAt      string `json:"updated_at"`
 }
 
 type RepoBinding struct {
@@ -302,6 +311,8 @@ type Environment struct {
 	WorkspaceID     string `json:"workspace_id"`
 	Kind            string `json:"kind"`
 	RootPath        string `json:"root_path,omitempty"`
+	OwnerPrincipal  string `json:"owner_principal,omitempty"`
+	RemotePrincipal string `json:"remote_principal,omitempty"`
 	DriverName      string `json:"driver_name,omitempty"`
 	SandboxID       string `json:"sandbox_id,omitempty"`
 	RemoteRef       string `json:"remote_ref,omitempty"`

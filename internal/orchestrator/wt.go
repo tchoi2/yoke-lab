@@ -18,17 +18,19 @@ var ErrWTPreRemoveBlocked = errors.New("worktree has agents blocking removal")
 
 // WTPostCreateRequest configures an idempotent `wt` post-create hook invocation.
 type WTPostCreateRequest struct {
-	WorktreePath  string `json:"worktree_path"`
-	SpawnSpec     string `json:"spawn_spec,omitempty"`
-	Name          string `json:"name,omitempty"`
-	Kind          string `json:"kind,omitempty"`
-	Harness       string `json:"harness,omitempty"`
-	Isolation     string `json:"isolation_level,omitempty"`
-	Remote        bool   `json:"remote,omitempty"`
-	DriverName    string `json:"driver,omitempty"`
-	EgressProfile string `json:"egress_profile,omitempty"`
-	RepoRef       string `json:"repo_ref,omitempty"`
-	Prompt        string `json:"prompt,omitempty"`
+	WorktreePath    string `json:"worktree_path"`
+	SpawnSpec       string `json:"spawn_spec,omitempty"`
+	Name            string `json:"name,omitempty"`
+	Kind            string `json:"kind,omitempty"`
+	Harness         string `json:"harness,omitempty"`
+	Isolation       string `json:"isolation_level,omitempty"`
+	Remote          bool   `json:"remote,omitempty"`
+	DriverName      string `json:"driver,omitempty"`
+	EgressProfile   string `json:"egress_profile,omitempty"`
+	RepoRef         string `json:"repo_ref,omitempty"`
+	Prompt          string `json:"prompt,omitempty"`
+	OwnerPrincipal  string `json:"-"`
+	SenderPrincipal string `json:"-"`
 }
 
 // WTPostCreateResult reports the workspace and optional agent bound to a git worktree.
@@ -113,7 +115,7 @@ func (o *Orchestrator) WTPostCreate(ctx context.Context, req WTPostCreateRequest
 	mu.Lock()
 	defer mu.Unlock()
 
-	ws, createdWS, err := o.cfg.Store.EnsureWorktreeWorkspace(wtInfo.Path, "", wtInfo.Branch, o.now())
+	ws, createdWS, err := o.cfg.Store.EnsureWorktreeWorkspaceForOwner(wtInfo.Path, "", wtInfo.Branch, req.OwnerPrincipal, o.now())
 	if err != nil {
 		return WTPostCreateResult{}, fmt.Errorf("register worktree workspace %q: %w", wtInfo.Path, err)
 	}
@@ -146,18 +148,20 @@ func (o *Orchestrator) WTPostCreate(ctx context.Context, req WTPostCreateRequest
 		name = defaultWorktreeAgentName(wtInfo.Path)
 	}
 	spawnRes, err := o.SpawnManagedAgent(ctx, SpawnRequest{
-		Name:           name,
-		Kind:           strings.TrimSpace(req.Kind),
-		SpecRef:        strings.TrimSpace(req.SpawnSpec),
-		Harness:        strings.TrimSpace(req.Harness),
-		WorkDir:        wtInfo.Path,
-		WorktreePath:   wtInfo.Path,
-		IsolationLevel: strings.TrimSpace(req.Isolation),
-		Remote:         req.Remote,
-		DriverName:     strings.TrimSpace(req.DriverName),
-		EgressProfile:  strings.TrimSpace(req.EgressProfile),
-		RepoRef:        strings.TrimSpace(req.RepoRef),
-		Prompt:         strings.TrimSpace(req.Prompt),
+		Name:            name,
+		Kind:            strings.TrimSpace(req.Kind),
+		SpecRef:         strings.TrimSpace(req.SpawnSpec),
+		Harness:         strings.TrimSpace(req.Harness),
+		WorkDir:         wtInfo.Path,
+		WorktreePath:    wtInfo.Path,
+		IsolationLevel:  strings.TrimSpace(req.Isolation),
+		Remote:          req.Remote,
+		DriverName:      strings.TrimSpace(req.DriverName),
+		EgressProfile:   strings.TrimSpace(req.EgressProfile),
+		RepoRef:         strings.TrimSpace(req.RepoRef),
+		Prompt:          strings.TrimSpace(req.Prompt),
+		OwnerPrincipal:  strings.TrimSpace(req.OwnerPrincipal),
+		SenderPrincipal: strings.TrimSpace(req.SenderPrincipal),
 	})
 	if err != nil {
 		return WTPostCreateResult{}, err

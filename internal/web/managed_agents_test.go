@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/tchoi2/tawl/internal/api"
+	"github.com/tchoi2/tawl/internal/authz"
 	"github.com/tchoi2/tawl/internal/config"
 	"github.com/tchoi2/tawl/internal/provider"
 	"github.com/tchoi2/tawl/internal/sessionmanager"
@@ -124,9 +125,24 @@ func TestWebUI_ManagedAgentsSidebarDetailXSSAndRedaction(t *testing.T) {
 	}
 	h := webSrv.Handler()
 
+	// Sign in via one-time login nonce.
+	maNonce, err := webSrv.MintLoginNonce(authz.DaemonOwner())
+	if err != nil {
+		t.Fatal(err)
+	}
+	loginReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1"+maNonce.LoginPath, nil)
+	loginReq.RemoteAddr = "127.0.0.1:4242"
+	loginRec := httptest.NewRecorder()
+	h.ServeHTTP(loginRec, loginReq)
+	if loginRec.Code != http.StatusSeeOther || len(loginRec.Result().Cookies()) == 0 {
+		t.Fatalf("GET /ui/login status=%d", loginRec.Code)
+	}
+	uiCookie := loginRec.Result().Cookies()[0]
+
 	// 1. Sidebar GET / lists both managed agents with placement badges and held/error badges.
 	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/", nil)
 	req.RemoteAddr = "127.0.0.1:4242"
+	req.AddCookie(uiCookie)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -156,6 +172,7 @@ func TestWebUI_ManagedAgentsSidebarDetailXSSAndRedaction(t *testing.T) {
 	// 2. Selecting managed agent GET /?agent=<id> loads live SSE view, diff button, interrupt button, escaped last_error.
 	req2 := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/?agent="+remDet.Agent.ID, nil)
 	req2.RemoteAddr = "127.0.0.1:4242"
+	req2.AddCookie(uiCookie)
 	rec2 := httptest.NewRecorder()
 	h.ServeHTTP(rec2, req2)
 	if rec2.Code != http.StatusOK {
@@ -188,6 +205,7 @@ func TestWebUI_ManagedAgentsSidebarDetailXSSAndRedaction(t *testing.T) {
 	// 3. HTMX sidebar partial /ui/sessions-list includes managed agents too.
 	req3 := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/ui/sessions-list?active_agent="+remDet.Agent.ID, nil)
 	req3.RemoteAddr = "127.0.0.1:4242"
+	req3.AddCookie(uiCookie)
 	rec3 := httptest.NewRecorder()
 	h.ServeHTTP(rec3, req3)
 	if rec3.Code != http.StatusOK || !strings.Contains(rec3.Body.String(), "[remote:staging-drv I3]") {

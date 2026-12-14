@@ -110,17 +110,19 @@ func (f *fakeCrossHarnessSessions) CreateWorkerSession(_ context.Context, _, _, 
 	return store.SessionMeta{ID: "local-w1", Cwd: "/tmp"}, nil
 }
 func (f *fakeCrossHarnessSessions) AvailableModelsHint() string { return "" }
-func (f *fakeCrossHarnessSessions) SendToSession(context.Context, string, string, store.DeliveryMode) error {
+func (f *fakeCrossHarnessSessions) SendToSession(context.Context, string, string, string, store.DeliveryMode) error {
 	return nil
 }
-func (f *fakeCrossHarnessSessions) ListSessionsSummary(context.Context, bool) (string, error) {
+func (f *fakeCrossHarnessSessions) ListSessionsSummary(context.Context, string, bool) (string, error) {
 	return "", nil
 }
-func (f *fakeCrossHarnessSessions) InspectSessionSummary(context.Context, string, int) (string, error) {
+func (f *fakeCrossHarnessSessions) InspectSessionSummary(context.Context, string, string, int) (string, error) {
 	return "", nil
 }
-func (f *fakeCrossHarnessSessions) CancelSessionRun(context.Context, string) error { return nil }
-func (f *fakeCrossHarnessSessions) ArchiveTargetSession(context.Context, string) error {
+func (f *fakeCrossHarnessSessions) CancelSessionRun(context.Context, string, string) error {
+	return nil
+}
+func (f *fakeCrossHarnessSessions) ArchiveTargetSession(context.Context, string, string) error {
 	return nil
 }
 func (f *fakeCrossHarnessSessions) SpawnManagedWorker(_ context.Context, req CrossHarnessWorkerReq) (CrossHarnessWorkerResp, error) {

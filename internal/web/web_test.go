@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/tchoi2/tawl/internal/api"
+	"github.com/tchoi2/tawl/internal/authz"
 	"github.com/tchoi2/tawl/internal/config"
 	"github.com/tchoi2/tawl/internal/discovery"
 	"github.com/tchoi2/tawl/internal/provider"
@@ -92,8 +94,21 @@ func TestAPISocketAndWebSecurityGuards(t *testing.T) {
 	ts := httptest.NewServer(webSrv.Handler())
 	defer ts.Close()
 
+	// Sign in via one-time login nonce (matching `tawl web` -> `/ui/login?nonce=...`).
+	jar, _ := cookiejar.New(nil)
+	browserClient := &http.Client{Jar: jar}
+	nonceResp, err := webSrv.MintLoginNonce(authz.DaemonOwner())
+	if err != nil {
+		t.Fatal(err)
+	}
+	loginResp, err := browserClient.Get(ts.URL + nonceResp.LoginPath)
+	if err != nil || loginResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected login redirect to 200 OK, got %v / %v", loginResp, err)
+	}
+	_ = loginResp.Body.Close()
+
 	// Verify SSR renders Claude-style Light default, Pinned + Recent groups, Gemini Neon 4 (1049k), and Right Details Pane!
-	resp, err := http.Get(ts.URL + "/?session=ui-test")
+	resp, err := browserClient.Get(ts.URL + "/?session=ui-test")
 	if err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 OK on Web UI, got %v / %v", resp, err)
 	}
@@ -122,7 +137,7 @@ func TestAPISocketAndWebSecurityGuards(t *testing.T) {
 	}
 
 	// Verify Chief-of-Staff session uses 500k effective compaction!
-	cosResp, err := http.Get(ts.URL + "/?session=cos")
+	cosResp, err := browserClient.Get(ts.URL + "/?session=cos")
 	if err != nil || cosResp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 OK on /?session=cos, got %v / %v", cosResp, err)
 	}
@@ -137,6 +152,7 @@ func TestAPISocketAndWebSecurityGuards(t *testing.T) {
 		t.Fatalf("expected New Bot modal to render editable bot-cwd-input directory field")
 	}
 	noRedirectClient := &http.Client{
+		Jar:           jar,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	customBotRepo := filepath.Join(tmp, "custom-bots", "ops-cos")
@@ -542,9 +558,23 @@ func TestTopologyUIMarkupAndAuthGuard(t *testing.T) {
 	}
 	h := webSrv.Handler()
 
-	// 1. Verify / renders Jump tab + Topology workspace markup and /static/topology.js is embedded.
+	// 1. Verify / renders Jump tab + Topology workspace markup and /static/topology.js is embedded (signed-in browser).
+	topoNonce, err := webSrv.MintLoginNonce(authz.DaemonOwner())
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqLogin := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7070"+topoNonce.LoginPath, nil)
+	reqLogin.RemoteAddr = "127.0.0.1:55555"
+	recLogin := httptest.NewRecorder()
+	h.ServeHTTP(recLogin, reqLogin)
+	if recLogin.Code != http.StatusSeeOther || len(recLogin.Result().Cookies()) == 0 {
+		t.Fatalf("GET /ui/login failed: code=%d cookies=%v", recLogin.Code, recLogin.Result().Cookies())
+	}
+	topoCookie := recLogin.Result().Cookies()[0]
+
 	reqIdx := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7070/", nil)
 	reqIdx.RemoteAddr = "127.0.0.1:55555"
+	reqIdx.AddCookie(topoCookie)
 	recIdx := httptest.NewRecorder()
 	h.ServeHTTP(recIdx, reqIdx)
 	if recIdx.Code != http.StatusOK {
@@ -666,8 +696,20 @@ func TestModelSelectOptgroupsForLargeGatewayCatalog(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	gwNonce, err := webSrv.MintLoginNonce(authz.DaemonOwner())
+	if err != nil {
+		t.Fatal(err)
+	}
+	gwLoginReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7070"+gwNonce.LoginPath, nil)
+	gwLoginReq.RemoteAddr = "127.0.0.1:54321"
+	gwLoginRec := httptest.NewRecorder()
+	webSrv.Handler().ServeHTTP(gwLoginRec, gwLoginReq)
+	if gwLoginRec.Code != http.StatusSeeOther || len(gwLoginRec.Result().Cookies()) == 0 {
+		t.Fatalf("login failed: code=%d", gwLoginRec.Code)
+	}
 	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7070/?session=gw-ui", nil)
 	req.RemoteAddr = "127.0.0.1:54321"
+	req.AddCookie(gwLoginRec.Result().Cookies()[0])
 	rec := httptest.NewRecorder()
 	webSrv.Handler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {

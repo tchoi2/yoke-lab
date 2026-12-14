@@ -664,11 +664,19 @@ func (a *Adapter) StartOrWake(ctx context.Context, req adapter.StartOrWakeReq) (
 	if title == "" {
 		title = req.AgentID
 	}
+	ownerPrincipal := ""
+	if a.cfg.Store != nil && strings.TrimSpace(req.AgentID) != "" {
+		if agt, aerr := a.cfg.Store.GetAgent(req.AgentID); aerr == nil {
+			ownerPrincipal = agt.OwnerPrincipal
+		}
+	}
 	if _, err := sessStore.InitOrLoadMeta(store.SessionMeta{
-		ID:    nativeSID,
-		Title: title,
-		Kind:  store.KindStandard,
-		Cwd:   workDir,
+		ID:             nativeSID,
+		Title:          title,
+		Kind:           store.KindStandard,
+		Cwd:            workDir,
+		OwnerPrincipal: ownerPrincipal,
+		Origin:         "native",
 	}, scfg); err != nil {
 		cleanupOnErr()
 		return adapter.StartOrWakeResp{}, err
@@ -1394,7 +1402,7 @@ func (a *Adapter) Fork(_ context.Context, req adapter.ForkReq) (adapter.ForkResp
 	if err != nil {
 		return adapter.ForkResp{}, fmt.Errorf("native Fork: open target session: %w", err)
 	}
-	_, _ = dstStore.DB().Exec(`UPDATE session_meta SET id = ?`, dstID)
+	_, _ = dstStore.DB().Exec(`UPDATE session_meta SET id = ?, origin = ?`, dstID, "fork:"+srcID)
 	_ = dstStore.Close()
 
 	return adapter.ForkResp{NativeSessionID: dstID}, nil

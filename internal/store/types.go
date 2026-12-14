@@ -107,6 +107,9 @@ type SessionMeta struct {
 	Cwd             string      `json:"cwd"`
 	WorktreePath    string      `json:"worktree_path,omitempty"`
 	WorktreeBranch  string      `json:"worktree_branch,omitempty"`
+	OwnerPrincipal  string      `json:"owner_principal,omitempty"`
+	Visibility      string      `json:"visibility,omitempty"`
+	Origin          string      `json:"origin,omitempty"`
 	Pinned          bool        `json:"pinned"`
 	Unread          bool        `json:"unread"`
 	Archived        bool        `json:"archived"`
@@ -441,6 +444,7 @@ type ToolExecution struct {
 type Schedule struct {
 	ID              string `json:"id"`
 	SessionID       string `json:"session_id"`
+	OwnerPrincipal  string `json:"owner_principal,omitempty"`
 	Name            string `json:"name"`
 	EverySec        int    `json:"every_sec"`
 	HoursWindow     string `json:"hours_window,omitempty"`
@@ -459,6 +463,7 @@ type UsageRecord struct {
 	Timestamp           string      `json:"timestamp"`
 	SessionID           string      `json:"session_id"`
 	ParentSessionID     string      `json:"parent_session_id,omitempty"`
+	Principal           string      `json:"principal,omitempty"`
 	Kind                SessionKind `json:"kind"`
 	Model               string      `json:"model"`
 	InputTokens         int         `json:"input_tokens"`

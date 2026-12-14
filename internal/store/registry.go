@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/tchoi2/tawl/internal/authz"
 )
 
 const registrySchemaSQL = `
@@ -327,6 +328,52 @@ func ensureDefaultWorkspaceTx(tx *sql.Tx, agentID, name, cwd, wtPath, wtBranch, 
 	return nil
 }
 
+func ensureDefaultWorkspaceWithOwnerTx(tx *sql.Tx, agentID, name, cwd, wtPath, wtBranch, ownerPrincipal, createdAt, updatedAt string) error {
+	if cwd == "" {
+		return nil
+	}
+	owner := strings.TrimSpace(ownerPrincipal)
+	if owner == "" {
+		owner = authz.DaemonOwner()
+	}
+	wsID := "ws_" + agentID
+	envID := "env_" + agentID
+	iso := "I1"
+	if wtPath != "" {
+		iso = "I2"
+	}
+	if _, err := tx.Exec(`
+		INSERT OR IGNORE INTO workspaces (id, name, owner_principal, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?)`,
+		wsID, name, owner, createdAt, updatedAt,
+	); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`
+		INSERT OR IGNORE INTO repo_bindings (workspace_id, mount_path, ref, mode, created_at)
+		VALUES (?, ?, ?, 'rw', ?)`,
+		wsID, cwd, wtBranch, createdAt,
+	); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`
+		INSERT OR IGNORE INTO environments (id, workspace_id, kind, root_path, owner_principal, state, created_at, updated_at)
+		VALUES (?, ?, 'local_dir', ?, ?, 'ready', ?, ?)`,
+		envID, wsID, cwd, owner, createdAt, updatedAt,
+	); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`
+		INSERT OR IGNORE INTO workspace_mounts (
+			agent_id, workspace_id, environment_id, isolation_level, access_mode, active, created_at, updated_at
+		) VALUES (?, ?, ?, ?, 'rw', 1, ?, ?)`,
+		agentID, wsID, envID, iso, createdAt, updatedAt,
+	); err != nil {
+		return err
+	}
+	return nil
+}
+
 func ensureParentEdgesTx(tx *sql.Tx, childID, parentID, validFrom string) error {
 	var parentExists int
 	if err := tx.QueryRow(`SELECT COUNT(1) FROM agents WHERE id = ?`, parentID).Scan(&parentExists); err != nil {
@@ -372,11 +419,15 @@ func upsertTaskTx(tx *sql.Tx, t Task) error {
 	if t.Status == "" {
 		t.Status = TaskStatusQueued
 	}
+	reqPrincipal := strings.TrimSpace(t.RequesterPrincipal)
+	if reqPrincipal == "" {
+		reqPrincipal = authz.DaemonOwner()
+	}
 	res, err := tx.Exec(`
 		INSERT INTO tasks (
-			id, agent_id, session_id, requester_id, external_link_id, idempotency_key,
+			id, agent_id, session_id, requester_id, requester_principal, external_link_id, idempotency_key,
 			prompt, status, outcome, report, created_at, updated_at, completed_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			external_link_id = COALESCE(excluded.external_link_id, tasks.external_link_id),
 			status = excluded.status,
@@ -385,7 +436,7 @@ func upsertTaskTx(tx *sql.Tx, t Task) error {
 			updated_at = excluded.updated_at,
 			completed_at = excluded.completed_at
 		WHERE tasks.agent_id = excluded.agent_id`,
-		t.ID, t.AgentID, t.SessionID, t.RequesterID, nullStringPtr(t.ExternalLinkID), t.IdempotencyKey,
+		t.ID, t.AgentID, t.SessionID, t.RequesterID, reqPrincipal, nullStringPtr(t.ExternalLinkID), t.IdempotencyKey,
 		t.Prompt, string(t.Status), t.Outcome, t.Report, t.CreatedAt, t.UpdatedAt, t.CompletedAt,
 	)
 	if err != nil {
@@ -430,20 +481,40 @@ func (d *DaemonStore) SyncSessionCreated(row SessionIndexRow, foundingTask *Task
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	// Children inherit their parent's owner_principal; a spawner can never pick a different owner.
+	owner := strings.TrimSpace(row.OwnerPrincipal)
+	if row.ParentSessionID != "" && row.ParentSessionID != row.ID {
+		var parentOwner string
+		_ = tx.QueryRow(`SELECT owner_principal FROM sessions_index WHERE id = ?`, row.ParentSessionID).Scan(&parentOwner)
+		if strings.TrimSpace(parentOwner) == "" {
+			_ = tx.QueryRow(`SELECT owner_principal FROM agents WHERE id = ?`, row.ParentSessionID).Scan(&parentOwner)
+		}
+		if strings.TrimSpace(parentOwner) != "" {
+			owner = strings.TrimSpace(parentOwner)
+		}
+	}
+	if owner == "" {
+		owner = authz.DaemonOwner()
+	}
+	vis := authz.NormalizeVisibility(row.Visibility)
+
 	if _, err := tx.Exec(`
 		INSERT INTO sessions_index (
 			id, agent_id, title, kind, parent_session_id, template, cwd, worktree_path, worktree_branch,
+			owner_principal, visibility,
 			model, effort, pinned, unread, archived, active_status, is_settled, last_run_failed,
 			total_runs, input_tokens, cached_tokens, output_tokens, total_cost_usd, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			agent_id = CASE WHEN sessions_index.agent_id = '' THEN excluded.agent_id ELSE sessions_index.agent_id END,
+			owner_principal = CASE WHEN sessions_index.owner_principal = '' THEN excluded.owner_principal ELSE sessions_index.owner_principal END,
+			visibility = CASE WHEN sessions_index.visibility = '' THEN excluded.visibility ELSE sessions_index.visibility END,
 			title = excluded.title,
 			active_status = excluded.active_status,
 			total_cost_usd = excluded.total_cost_usd,
 			updated_at = excluded.updated_at`,
 		row.ID, row.ID, row.Title, string(row.Kind), row.ParentSessionID, row.Template, row.Cwd,
-		row.WorktreePath, row.WorktreeBranch, row.Model, row.Effort,
+		row.WorktreePath, row.WorktreeBranch, owner, vis, row.Model, row.Effort,
 		boolInt(row.Pinned), boolInt(row.Unread), boolInt(row.Archived),
 		row.ActiveStatus, boolInt(row.IsSettled), boolInt(row.LastRunFailed),
 		row.TotalRuns, row.InputTokens, row.CachedTokens, row.OutputTokens, row.TotalCostUSD,
@@ -460,18 +531,20 @@ func (d *DaemonStore) SyncSessionCreated(row SessionIndexRow, foundingTask *Task
 
 	if _, err := tx.Exec(`
 		INSERT INTO agents (
-			id, name, kind, charter, founding_task_id, active_session_id, harness, state, total_cost_usd, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, 'tawl', ?, ?, ?, ?)
+			id, name, kind, charter, founding_task_id, active_session_id, harness, owner_principal, visibility, state, total_cost_usd, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, 'tawl', ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			name = excluded.name,
 			charter = CASE WHEN excluded.charter <> '' THEN excluded.charter ELSE agents.charter END,
 			founding_task_id = CASE WHEN agents.founding_task_id = '' THEN excluded.founding_task_id ELSE agents.founding_task_id END,
 			active_session_id = excluded.active_session_id,
+			owner_principal = CASE WHEN agents.owner_principal = '' THEN excluded.owner_principal ELSE agents.owner_principal END,
+			visibility = CASE WHEN agents.visibility = '' THEN excluded.visibility ELSE agents.visibility END,
 			state = excluded.state,
 			total_cost_usd = excluded.total_cost_usd,
 			updated_at = excluded.updated_at,
 			retired_at = CASE WHEN excluded.state = 'retired' THEN CASE WHEN agents.retired_at <> '' THEN agents.retired_at ELSE excluded.updated_at END ELSE '' END`,
-		row.ID, row.Title, string(row.Kind), row.Title, foundingID, row.ID, string(state), row.TotalCostUSD, row.CreatedAt, row.UpdatedAt,
+		row.ID, row.Title, string(row.Kind), row.Title, foundingID, row.ID, owner, vis, string(state), row.TotalCostUSD, row.CreatedAt, row.UpdatedAt,
 	); err != nil {
 		return err
 	}
@@ -487,7 +560,7 @@ func (d *DaemonStore) SyncSessionCreated(row SessionIndexRow, foundingTask *Task
 			return err
 		}
 	}
-	if err := ensureDefaultWorkspaceTx(tx, row.ID, row.Title, row.Cwd, row.WorktreePath, row.WorktreeBranch, row.CreatedAt, row.UpdatedAt); err != nil {
+	if err := ensureDefaultWorkspaceWithOwnerTx(tx, row.ID, row.Title, row.Cwd, row.WorktreePath, row.WorktreeBranch, owner, row.CreatedAt, row.UpdatedAt); err != nil {
 		return err
 	}
 	if row.ParentSessionID != "" && row.ParentSessionID != row.ID {
@@ -539,7 +612,7 @@ func stateSourceForOrigin(origin string) string {
 
 const agentSelectCols = `
 	id, name, kind, spec_ref, spec_pin, charter, founding_task_id, active_session_id,
-	harness, origin, state, blocked, blocked_kind, blocked_payload_json, blocked_at, idle_warm_until,
+	harness, origin, owner_principal, visibility, state, blocked, blocked_kind, blocked_payload_json, blocked_at, idle_warm_until,
 	depth, budget_usd, allocated_child_budget_usd, total_cost_usd, cost_capacity_billed, cost_capacity_models, cost_untracked, cost_untracked_models,
 	pending_rollover_mode, pending_rollover_harness, pending_rollover_reason,
 	created_at, updated_at, retired_at`
@@ -588,7 +661,7 @@ func scanAgent(scanner interface{ Scan(...any) error }) (Agent, error) {
 	var capacityModelsRaw, untrackedModelsRaw string
 	err := scanner.Scan(
 		&a.ID, &a.Name, &a.Kind, &a.SpecRef, &a.SpecPin, &a.Charter, &a.FoundingTaskID, &a.ActiveSessionID,
-		&a.Harness, &a.Origin, &stateStr, &blocked, &a.BlockedKind, &a.BlockedPayloadJSON, &a.BlockedAt, &a.IdleWarmUntil,
+		&a.Harness, &a.Origin, &a.OwnerPrincipal, &a.Visibility, &stateStr, &blocked, &a.BlockedKind, &a.BlockedPayloadJSON, &a.BlockedAt, &a.IdleWarmUntil,
 		&a.Depth, &a.BudgetUSD, &a.AllocatedChildBudgetUSD, &a.TotalCostUSD, &costCapacity, &capacityModelsRaw, &costUntracked, &untrackedModelsRaw,
 		&a.PendingRolloverMode, &a.PendingRolloverHarness, &a.PendingRolloverReason,
 		&a.CreatedAt, &a.UpdatedAt, &a.RetiredAt,
@@ -596,6 +669,7 @@ func scanAgent(scanner interface{ Scan(...any) error }) (Agent, error) {
 	if a.Origin == "" {
 		a.Origin = AgentOriginManaged
 	}
+	a.Visibility = authz.NormalizeVisibility(a.Visibility)
 	a.StateSource = stateSourceForOrigin(a.Origin)
 	a.State = AgentState(stateStr)
 	a.Blocked = blocked != 0
@@ -609,7 +683,7 @@ func scanAgent(scanner interface{ Scan(...any) error }) (Agent, error) {
 func (d *DaemonStore) ListAgents(f AgentFilter) ([]Agent, error) {
 	var args []any
 	q := `SELECT a.id, a.name, a.kind, a.spec_ref, a.spec_pin, a.charter, a.founding_task_id, a.active_session_id,
-	             a.harness, a.origin, a.state, a.blocked, a.blocked_kind, a.blocked_payload_json, a.blocked_at, a.idle_warm_until,
+	             a.harness, a.origin, a.owner_principal, a.visibility, a.state, a.blocked, a.blocked_kind, a.blocked_payload_json, a.blocked_at, a.idle_warm_until,
 	             a.depth, a.budget_usd, a.allocated_child_budget_usd, a.total_cost_usd, a.cost_capacity_billed, a.cost_capacity_models, a.cost_untracked, a.cost_untracked_models,
 	             a.pending_rollover_mode, a.pending_rollover_harness, a.pending_rollover_reason,
 	             a.created_at, a.updated_at, a.retired_at
@@ -837,7 +911,7 @@ func (d *DaemonStore) GetAgentTree(rootID string, maxDepth int) (*AgentTreeNode,
 		)
 		SELECT t.agent_id, t.parent_id, t.depth,
 		       a.id, a.name, a.kind, a.spec_ref, a.spec_pin, a.charter, a.founding_task_id, a.active_session_id,
-		       a.harness, a.origin, a.state, a.blocked, a.blocked_kind, a.blocked_payload_json, a.blocked_at, a.idle_warm_until,
+		       a.harness, a.origin, a.owner_principal, a.visibility, a.state, a.blocked, a.blocked_kind, a.blocked_payload_json, a.blocked_at, a.idle_warm_until,
 		       a.depth, a.budget_usd, a.allocated_child_budget_usd, a.total_cost_usd, a.cost_capacity_billed, a.cost_capacity_models, a.cost_untracked, a.cost_untracked_models,
 		       a.pending_rollover_mode, a.pending_rollover_harness, a.pending_rollover_reason,
 		       a.created_at, a.updated_at, a.retired_at
@@ -870,13 +944,14 @@ func (d *DaemonStore) GetAgentTree(rootID string, maxDepth int) (*AgentTreeNode,
 		if err := rows.Scan(
 			&agentID, &parentID, &depth,
 			&a.ID, &a.Name, &a.Kind, &a.SpecRef, &a.SpecPin, &a.Charter, &a.FoundingTaskID, &a.ActiveSessionID,
-			&a.Harness, &a.Origin, &stateStr, &blocked, &a.BlockedKind, &a.BlockedPayloadJSON, &a.BlockedAt, &a.IdleWarmUntil,
+			&a.Harness, &a.Origin, &a.OwnerPrincipal, &a.Visibility, &stateStr, &blocked, &a.BlockedKind, &a.BlockedPayloadJSON, &a.BlockedAt, &a.IdleWarmUntil,
 			&a.Depth, &a.BudgetUSD, &a.AllocatedChildBudgetUSD, &a.TotalCostUSD, &costCapacity, &capacityModelsRaw, &costUntracked, &untrackedModelsRaw,
 			&a.PendingRolloverMode, &a.PendingRolloverHarness, &a.PendingRolloverReason,
 			&a.CreatedAt, &a.UpdatedAt, &a.RetiredAt,
 		); err != nil {
 			return nil, err
 		}
+		a.Visibility = authz.NormalizeVisibility(a.Visibility)
 		a.CostCapacityBilled = costCapacity != 0
 		a.CostCapacityModels = parseUntrackedModels(capacityModelsRaw)
 		a.CostUntracked = costUntracked != 0
@@ -945,7 +1020,7 @@ func scanTask(scanner interface{ Scan(...any) error }) (Task, error) {
 	var statusStr string
 	var extLink sql.NullString
 	err := scanner.Scan(
-		&t.ID, &t.AgentID, &t.SessionID, &t.RequesterID, &extLink, &t.IdempotencyKey,
+		&t.ID, &t.AgentID, &t.SessionID, &t.RequesterID, &t.RequesterPrincipal, &extLink, &t.IdempotencyKey,
 		&t.Prompt, &statusStr, &t.Outcome, &t.Report, &t.CreatedAt, &t.UpdatedAt, &t.CompletedAt,
 	)
 	t.Status = TaskStatus(statusStr)
@@ -970,7 +1045,7 @@ func (d *DaemonStore) ListTasks(f TaskFilter) ([]Task, error) {
 		where = append(where, `status = ?`)
 		args = append(args, f.Status)
 	}
-	q := `SELECT id, agent_id, session_id, requester_id, external_link_id, idempotency_key,
+	q := `SELECT id, agent_id, session_id, requester_id, requester_principal, external_link_id, idempotency_key,
 	             prompt, status, outcome, report, created_at, updated_at, completed_at FROM tasks`
 	if len(where) > 0 {
 		q += ` WHERE ` + strings.Join(where, " AND ")
@@ -996,7 +1071,7 @@ func (d *DaemonStore) ListTasks(f TaskFilter) ([]Task, error) {
 
 func (d *DaemonStore) GetTask(id string) (Task, error) {
 	row := d.db.QueryRow(`
-		SELECT id, agent_id, session_id, requester_id, external_link_id, idempotency_key,
+		SELECT id, agent_id, session_id, requester_id, requester_principal, external_link_id, idempotency_key,
 		       prompt, status, outcome, report, created_at, updated_at, completed_at
 		FROM tasks WHERE id = ?`, id)
 	t, err := scanTask(row)
@@ -1232,7 +1307,7 @@ func (d *DaemonStore) ResolveAgentTarget(ref string, opts ResolveAgentTargetOpts
 	// 4. Owning session ID (e.g. ses_...).
 	sesRows, err := d.db.Query(`
 		SELECT DISTINCT a.id, a.name, a.kind, a.spec_ref, a.spec_pin, a.charter, a.founding_task_id, a.active_session_id,
-		       a.harness, a.origin, a.state, a.blocked, a.blocked_kind, a.blocked_payload_json, a.blocked_at, a.idle_warm_until,
+		       a.harness, a.origin, a.owner_principal, a.visibility, a.state, a.blocked, a.blocked_kind, a.blocked_payload_json, a.blocked_at, a.idle_warm_until,
 		       a.depth, a.budget_usd, a.allocated_child_budget_usd, a.total_cost_usd, a.cost_capacity_billed, a.cost_capacity_models, a.cost_untracked, a.cost_untracked_models,
 		       a.pending_rollover_mode, a.pending_rollover_harness, a.pending_rollover_reason,
 		       a.created_at, a.updated_at, a.retired_at
@@ -1287,7 +1362,7 @@ func (d *DaemonStore) findConflictingPrefixOrSessionMatches(key, excludeID strin
 
 	sRows, err := d.db.Query(`
 		SELECT DISTINCT a.id, a.name, a.kind, a.spec_ref, a.spec_pin, a.charter, a.founding_task_id, a.active_session_id,
-		       a.harness, a.origin, a.state, a.blocked, a.blocked_kind, a.blocked_payload_json, a.blocked_at, a.idle_warm_until,
+		       a.harness, a.origin, a.owner_principal, a.visibility, a.state, a.blocked, a.blocked_kind, a.blocked_payload_json, a.blocked_at, a.idle_warm_until,
 		       a.depth, a.budget_usd, a.allocated_child_budget_usd, a.total_cost_usd, a.cost_capacity_billed, a.cost_capacity_models, a.cost_untracked, a.cost_untracked_models,
 		       a.pending_rollover_mode, a.pending_rollover_harness, a.pending_rollover_reason,
 		       a.created_at, a.updated_at, a.retired_at
@@ -1469,7 +1544,7 @@ func (d *DaemonStore) resolveWorkspaceKey(ref, key string) (ResolvedRef, error) 
 	}
 	var ws Workspace
 	err := d.db.QueryRow(`
-		SELECT w.id, w.name, w.description,
+		SELECT w.id, w.name, w.description, w.owner_principal,
 		       COALESCE(
 		         (SELECT e.root_path FROM environments e WHERE e.workspace_id = w.id AND e.root_path <> '' ORDER BY e.created_at ASC LIMIT 1),
 		         (SELECT rb.mount_path FROM repo_bindings rb WHERE rb.workspace_id = w.id AND rb.mount_path <> '' ORDER BY rb.created_at ASC LIMIT 1),
@@ -1478,11 +1553,11 @@ func (d *DaemonStore) resolveWorkspaceKey(ref, key string) (ResolvedRef, error) 
 		       w.created_at, w.updated_at
 		FROM workspaces w
 		WHERE w.id = ?`, key).
-		Scan(&ws.ID, &ws.Name, &ws.Description, &ws.RootPath, &ws.CreatedAt, &ws.UpdatedAt)
+		Scan(&ws.ID, &ws.Name, &ws.Description, &ws.OwnerPrincipal, &ws.RootPath, &ws.CreatedAt, &ws.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		// Fall back to matching workspace by registered root_path or repo_bindings.mount_path.
 		rows, qerr := d.db.Query(`
-			SELECT DISTINCT w.id, w.name, w.description,
+			SELECT DISTINCT w.id, w.name, w.description, w.owner_principal,
 			       COALESCE(
 			         (SELECT e.root_path FROM environments e WHERE e.workspace_id = w.id AND e.root_path <> '' ORDER BY e.created_at ASC LIMIT 1),
 			         (SELECT rb.mount_path FROM repo_bindings rb WHERE rb.workspace_id = w.id AND rb.mount_path <> '' ORDER BY rb.created_at ASC LIMIT 1),
@@ -1501,7 +1576,7 @@ func (d *DaemonStore) resolveWorkspaceKey(ref, key string) (ResolvedRef, error) 
 		var matches []Workspace
 		for rows.Next() {
 			var m Workspace
-			if serr := rows.Scan(&m.ID, &m.Name, &m.Description, &m.RootPath, &m.CreatedAt, &m.UpdatedAt); serr != nil {
+			if serr := rows.Scan(&m.ID, &m.Name, &m.Description, &m.OwnerPrincipal, &m.RootPath, &m.CreatedAt, &m.UpdatedAt); serr != nil {
 				return ResolvedRef{}, serr
 			}
 			matches = append(matches, m)

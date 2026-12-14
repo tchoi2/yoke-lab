@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/tchoi2/tawl/internal/authz"
 )
 
 // LeaderLeaseKey is the singleton session_leases key elected by the active orchestrator.
@@ -62,6 +63,7 @@ type OutboxItem struct {
 type Approval struct {
 	Nonce             string `json:"nonce"`
 	AgentID           string `json:"agent_id"`
+	OwnerPrincipal    string `json:"owner_principal,omitempty"`
 	SessionID         string `json:"session_id,omitempty"`
 	TurnSeq           int    `json:"turn_seq,omitempty"`
 	FenceToken        int64  `json:"fence_token,omitempty"`
@@ -72,6 +74,7 @@ type Approval struct {
 	ResolvedAt        string `json:"resolved_at,omitempty"`
 	Decision          string `json:"decision,omitempty"`
 	ApproverID        string `json:"approver_id,omitempty"`
+	ApproverPrincipal string `json:"approver_principal,omitempty"`
 	ApproverTransport string `json:"approver_transport,omitempty"`
 	ApproverUID       int    `json:"approver_uid"`
 	ApproverPID       int    `json:"approver_pid,omitempty"`
@@ -81,11 +84,12 @@ type Approval struct {
 
 // ApprovalResolutionMeta records server-derived provenance for an approval resolution.
 type ApprovalResolutionMeta struct {
-	ApproverID string
-	Transport  string // unix | tcp
-	PeerUID    int    // SO_PEERCRED UID on unix (-1 on tcp/unknown)
-	PeerPID    int    // SO_PEERCRED PID on unix (0 on tcp/unknown)
-	Surface    string // cli | web | tui
+	ApproverID        string
+	ApproverPrincipal string
+	Transport         string // unix | tcp
+	PeerUID           int    // SO_PEERCRED UID on unix (-1 on tcp/unknown)
+	PeerPID           int    // SO_PEERCRED PID on unix (0 on tcp/unknown)
+	Surface           string // cli | web | tui
 }
 
 // HardMaxSpawnDepth is the non-overridable Zone 1 maximum agent spawn nesting depth.
@@ -104,25 +108,27 @@ type SpawnGuardrailLimits struct {
 
 // SpawnManagedAgentReq configures an atomic fenced managed agent spawn.
 type SpawnManagedAgentReq struct {
-	Agent                 Agent
-	ParentID              string
-	WorkDir               string
-	EnvironmentKind       string // "" / "local_dir" | "remote_sandbox"
-	DriverName            string
-	WorkspaceID           string
-	RemoteRef             string
-	EgressProfile         string
-	RepoRef               string
-	IsolationLevel        string
-	AccessMode            string
-	RWPaths               []string
-	ROPaths               []string
-	DeniedPaths           []string
-	FoundingTask          *Task
-	InitialPrompt         string
-	InitialSenderID       string
-	InitialIdempotencyKey string
-	Guardrails            SpawnGuardrailLimits
+	Agent                  Agent
+	ParentID               string
+	WorkDir                string
+	EnvironmentKind        string // "" / "local_dir" | "remote_sandbox"
+	DriverName             string
+	WorkspaceID            string
+	RemoteRef              string
+	RemotePrincipal        string
+	EgressProfile          string
+	RepoRef                string
+	IsolationLevel         string
+	AccessMode             string
+	RWPaths                []string
+	ROPaths                []string
+	DeniedPaths            []string
+	FoundingTask           *Task
+	InitialPrompt          string
+	InitialSenderID        string
+	InitialSenderPrincipal string
+	InitialIdempotencyKey  string
+	Guardrails             SpawnGuardrailLimits
 }
 
 // RecordBlockedReq commits an agent's blocked state, optional single-use approval nonce,
@@ -145,17 +151,18 @@ type RecordBlockedReq struct {
 
 // EnqueueInboxReq configures atomic inbox enqueue + wake timer scheduling.
 type EnqueueInboxReq struct {
-	AgentID        string
-	SenderID       string
-	Mode           string // steer | follow_up | park | report
-	Urgency        string // immediate | batch | passive
-	IdempotencyKey string
-	DedupeKey      string
-	Body           string
-	TaskID         string        // optional pre-created task ID for this inbox item
-	Debounce       time.Duration // 0ms for direct human input
-	BatchWindow    time.Duration
-	BatchQuorum    int
+	AgentID         string
+	SenderID        string
+	SenderPrincipal string
+	Mode            string // steer | follow_up | park | report
+	Urgency         string // immediate | batch | passive
+	IdempotencyKey  string
+	DedupeKey       string
+	Body            string
+	TaskID          string        // optional pre-created task ID for this inbox item
+	Debounce        time.Duration // 0ms for direct human input
+	BatchWindow     time.Duration
+	BatchQuorum     int
 }
 
 // CommitTurnOutcomeReq commits an agent's post-turn state, cost delta, optional task,
@@ -173,6 +180,7 @@ type CommitTurnOutcomeReq struct {
 	CostUntrackedReason string
 	UsageModel          string
 	UsageSessionID      string
+	UsagePrincipal      string
 	UsageInputTokens    int
 	UsageCachedTokens   int
 	UsageOutputTokens   int
@@ -229,6 +237,7 @@ type ControlPlaneUsageReq struct {
 	AgentID         string
 	SessionID       string
 	ParentSessionID string
+	Principal       string
 	Kind            string
 	Model           string
 	InputTokens     int64
@@ -612,14 +621,14 @@ func migrateInboxStateCheckAllowFailed(db *sql.DB) error {
 func scanInboxItem(scanner interface{ Scan(...any) error }) (InboxItem, error) {
 	var it InboxItem
 	err := scanner.Scan(
-		&it.ID, &it.AgentID, &it.SenderID, &it.Mode, &it.Urgency,
+		&it.ID, &it.AgentID, &it.SenderID, &it.SenderPrincipal, &it.Mode, &it.Urgency,
 		&it.IdempotencyKey, &it.DedupeKey, &it.Body, &it.State,
 		&it.FailReason, &it.TaskID, &it.AvailableAt, &it.CreatedAt, &it.DeliveredAt,
 	)
 	return it, err
 }
 
-const inboxSelectCols = `id, agent_id, sender_id, mode, urgency, idempotency_key, dedupe_key, body, state, fail_reason, task_id, available_at, created_at, delivered_at`
+const inboxSelectCols = `id, agent_id, sender_id, sender_principal, mode, urgency, idempotency_key, dedupe_key, body, state, fail_reason, task_id, available_at, created_at, delivered_at`
 
 func upsertWakeTimerTx(tx *sql.Tx, agentID, kind, dedupeKey, payloadJSON, wakeAtStr, nowStr string, keepEarliest bool) error {
 	if strings.TrimSpace(payloadJSON) == "" {
@@ -763,6 +772,11 @@ func enqueueInboxTx(tx *sql.Tx, req EnqueueInboxReq, now time.Time) (InboxItem, 
 	var item InboxItem
 	debounced := false
 
+	senderPrincipal := strings.TrimSpace(req.SenderPrincipal)
+	if senderPrincipal == "" {
+		senderPrincipal = authz.DaemonOwner()
+	}
+
 	// 2. Dedupe / debounce window: coalesce queued items sharing (agent_id, dedupe_key).
 	if dedupeKey != "" {
 		existing, gerr := scanInboxItem(tx.QueryRow(`
@@ -776,10 +790,10 @@ func enqueueInboxTx(tx *sql.Tx, req EnqueueInboxReq, now time.Time) (InboxItem, 
 		if gerr == nil {
 			updated, uerr := scanInboxItem(tx.QueryRow(`
 				UPDATE inbox
-				SET sender_id = ?, mode = ?, urgency = ?, body = ?, available_at = ?
+				SET sender_id = ?, sender_principal = ?, mode = ?, urgency = ?, body = ?, available_at = ?
 				WHERE id = ?
 				RETURNING `+inboxSelectCols,
-				strings.TrimSpace(req.SenderID), mode, urgency, req.Body, availStr, existing.ID,
+				strings.TrimSpace(req.SenderID), senderPrincipal, mode, urgency, req.Body, availStr, existing.ID,
 			))
 			if uerr != nil {
 				return InboxItem{}, uerr
@@ -795,10 +809,10 @@ func enqueueInboxTx(tx *sql.Tx, req EnqueueInboxReq, now time.Time) (InboxItem, 
 	taskID := strings.TrimSpace(req.TaskID)
 	if !debounced {
 		inserted, ierr := scanInboxItem(tx.QueryRow(`
-			INSERT INTO inbox (agent_id, sender_id, mode, urgency, idempotency_key, dedupe_key, body, state, task_id, available_at, created_at, delivered_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, '')
+			INSERT INTO inbox (agent_id, sender_id, sender_principal, mode, urgency, idempotency_key, dedupe_key, body, state, task_id, available_at, created_at, delivered_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, '')
 			RETURNING `+inboxSelectCols,
-			agentID, strings.TrimSpace(req.SenderID), mode, urgency, idemKey, dedupeKey, req.Body, taskID, availStr, nowStr,
+			agentID, strings.TrimSpace(req.SenderID), senderPrincipal, mode, urgency, idemKey, dedupeKey, req.Body, taskID, availStr, nowStr,
 		))
 		if ierr != nil {
 			return InboxItem{}, ierr
@@ -806,11 +820,12 @@ func enqueueInboxTx(tx *sql.Tx, req EnqueueInboxReq, now time.Time) (InboxItem, 
 		item = inserted
 		if taskID != "" {
 			if err := upsertTaskTxAt(tx, Task{
-				ID:          taskID,
-				AgentID:     agentID,
-				RequesterID: strings.TrimSpace(req.SenderID),
-				Prompt:      req.Body,
-				Status:      TaskStatusQueued,
+				ID:                 taskID,
+				AgentID:            agentID,
+				RequesterID:        strings.TrimSpace(req.SenderID),
+				RequesterPrincipal: senderPrincipal,
+				Prompt:             req.Body,
+				Status:             TaskStatusQueued,
 			}, nowStr); err != nil {
 				return InboxItem{}, err
 			}
@@ -1250,11 +1265,15 @@ func upsertTaskTxAt(tx *sql.Tx, t Task, nowStr string) error {
 	if t.Status == "" {
 		t.Status = TaskStatusQueued
 	}
+	reqPrincipal := strings.TrimSpace(t.RequesterPrincipal)
+	if reqPrincipal == "" {
+		reqPrincipal = authz.DaemonOwner()
+	}
 	res, err := tx.Exec(`
 		INSERT INTO tasks (
-			id, agent_id, session_id, requester_id, external_link_id, idempotency_key,
+			id, agent_id, session_id, requester_id, requester_principal, external_link_id, idempotency_key,
 			prompt, status, outcome, report, created_at, updated_at, completed_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			external_link_id = COALESCE(excluded.external_link_id, tasks.external_link_id),
 			status = excluded.status,
@@ -1263,7 +1282,7 @@ func upsertTaskTxAt(tx *sql.Tx, t Task, nowStr string) error {
 			updated_at = excluded.updated_at,
 			completed_at = excluded.completed_at
 		WHERE tasks.agent_id = excluded.agent_id`,
-		t.ID, t.AgentID, t.SessionID, t.RequesterID, nullStringPtr(t.ExternalLinkID), t.IdempotencyKey,
+		t.ID, t.AgentID, t.SessionID, t.RequesterID, reqPrincipal, nullStringPtr(t.ExternalLinkID), t.IdempotencyKey,
 		t.Prompt, string(t.Status), t.Outcome, t.Report, t.CreatedAt, t.UpdatedAt, t.CompletedAt,
 	)
 	if err != nil {
@@ -1378,13 +1397,20 @@ func (d *DaemonStore) CommitTurnOutcome(fence LeaderFence, req CommitTurnOutcome
 		if modelName == "" {
 			modelName = strings.TrimSpace(req.CostUntrackedModel)
 		}
+		usagePrincipal := strings.TrimSpace(req.UsagePrincipal)
+		if usagePrincipal == "" {
+			_ = tx.QueryRow(`SELECT owner_principal FROM agents WHERE id = ?`, agentID).Scan(&usagePrincipal)
+		}
+		if strings.TrimSpace(usagePrincipal) == "" {
+			usagePrincipal = authz.DaemonOwner()
+		}
 		if _, err := tx.Exec(`
 			INSERT OR IGNORE INTO usage_ledger (
-				day, timestamp, session_id, parent_session_id, kind, model,
+				day, timestamp, session_id, parent_session_id, principal, kind, model,
 				input_tokens, cached_tokens, output_tokens, cost_usd,
 				cost_capacity_billed, cost_untracked, cost_untracked_reason, dedupe_key
-			) VALUES (?, ?, ?, '', 'worker', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			day, nowStr, sessID, modelName,
+			) VALUES (?, ?, ?, '', ?, 'worker', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			day, nowStr, sessID, usagePrincipal, modelName,
 			req.UsageInputTokens, req.UsageCachedTokens, req.UsageOutputTokens, deltaCost,
 			boolInt(req.CostCapacityBilled), boolInt(req.CostUntracked), strings.TrimSpace(req.CostUntrackedReason), dk,
 		); err != nil {
@@ -1662,12 +1688,31 @@ func (d *DaemonStore) UpsertManagedAgent(a Agent, parentID, workDir string, now 
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	owner := strings.TrimSpace(a.OwnerPrincipal)
+	parentID = strings.TrimSpace(parentID)
+	if parentID != "" && parentID != a.ID {
+		var parentOwner string
+		if err := tx.QueryRow(`SELECT owner_principal FROM agents WHERE id = ?`, parentID).Scan(&parentOwner); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("parent agent %q: %w", parentID, ErrNotFound)
+			}
+			return err
+		}
+		if strings.TrimSpace(parentOwner) != "" {
+			owner = strings.TrimSpace(parentOwner)
+		}
+	}
+	if owner == "" {
+		owner = authz.DaemonOwner()
+	}
+	vis := authz.NormalizeVisibility(a.Visibility)
+
 	if _, err := tx.Exec(`
 		INSERT INTO agents (
 			id, name, kind, spec_ref, spec_pin, charter, founding_task_id, active_session_id,
-			harness, origin, state, blocked, blocked_kind, blocked_payload_json, blocked_at, idle_warm_until,
+			harness, origin, owner_principal, visibility, state, blocked, blocked_kind, blocked_payload_json, blocked_at, idle_warm_until,
 			depth, budget_usd, allocated_child_budget_usd, total_cost_usd, created_at, updated_at, retired_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			name = excluded.name,
 			kind = excluded.kind,
@@ -1675,26 +1720,20 @@ func (d *DaemonStore) UpsertManagedAgent(a Agent, parentID, workDir string, now 
 			spec_pin = excluded.spec_pin,
 			charter = excluded.charter,
 			harness = excluded.harness,
+			owner_principal = CASE WHEN agents.owner_principal = '' THEN excluded.owner_principal ELSE agents.owner_principal END,
+			visibility = CASE WHEN agents.visibility = '' THEN excluded.visibility ELSE agents.visibility END,
 			state = excluded.state,
 			depth = excluded.depth,
 			budget_usd = excluded.budget_usd,
 			updated_at = excluded.updated_at`,
 		a.ID, a.Name, a.Kind, a.SpecRef, a.SpecPin, a.Charter, a.FoundingTaskID, a.ActiveSessionID,
-		a.Harness, a.Origin, string(a.State), boolInt(a.Blocked), a.BlockedKind, a.BlockedPayloadJSON, a.BlockedAt, a.IdleWarmUntil,
+		a.Harness, a.Origin, owner, vis, string(a.State), boolInt(a.Blocked), a.BlockedKind, a.BlockedPayloadJSON, a.BlockedAt, a.IdleWarmUntil,
 		a.Depth, a.BudgetUSD, a.AllocatedChildBudgetUSD, a.TotalCostUSD, a.CreatedAt, a.UpdatedAt, a.RetiredAt,
 	); err != nil {
 		return err
 	}
 
-	parentID = strings.TrimSpace(parentID)
 	if parentID != "" && parentID != a.ID {
-		var parentExists int
-		if err := tx.QueryRow(`SELECT COUNT(1) FROM agents WHERE id = ?`, parentID).Scan(&parentExists); err != nil {
-			return err
-		}
-		if parentExists == 0 {
-			return fmt.Errorf("parent agent %q: %w", parentID, ErrNotFound)
-		}
 		for _, et := range []EdgeType{EdgeSpawnedBy, EdgeReportsTo} {
 			var edgeExists int
 			if err := tx.QueryRow(`
@@ -1722,7 +1761,7 @@ func (d *DaemonStore) UpsertManagedAgent(a Agent, parentID, workDir string, now 
 			return err
 		}
 		if mountExists == 0 {
-			if err := ensureWorkspacePortableTx(tx, a.ID, a.Name, workDir, "", "", nowStr); err != nil {
+			if err := ensureWorkspacePortableTx(tx, a.ID, a.Name, workDir, "", "", owner, nowStr); err != nil {
 				return err
 			}
 		}
@@ -1813,13 +1852,17 @@ func generateRandomHexNonce() (string, error) {
 
 func ensureManagedWorkspaceTx(
 	tx *sql.Tx,
-	agentID, name, workDir, envKind, driverName, workspaceID, remoteRef, egressProfile, repoRef, iso, accessMode string,
+	agentID, name, workDir, envKind, driverName, workspaceID, remoteRef, remotePrincipal, egressProfile, repoRef, iso, accessMode, ownerPrincipal string,
 	rwPaths, roPaths, deniedPaths []string,
 	nowStr string,
 ) error {
 	rootPath := strings.TrimSpace(workDir)
 	if rootPath == "" {
 		return nil
+	}
+	owner := strings.TrimSpace(ownerPrincipal)
+	if owner == "" {
+		owner = authz.DaemonOwner()
 	}
 	kind := strings.TrimSpace(envKind)
 	if kind == "" {
@@ -1835,10 +1878,10 @@ func ensureManagedWorkspaceTx(
 		repoMode = "ro"
 	}
 	if _, err := tx.Exec(`
-		INSERT INTO workspaces (id, name, created_at, updated_at)
-		VALUES (?, ?, ?, ?)
+		INSERT INTO workspaces (id, name, owner_principal, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO NOTHING`,
-		wsID, name, nowStr, nowStr,
+		wsID, name, owner, nowStr, nowStr,
 	); err != nil {
 		return err
 	}
@@ -1856,11 +1899,11 @@ func ensureManagedWorkspaceTx(
 	}
 	if _, err := tx.Exec(`
 		INSERT INTO environments (
-			id, workspace_id, kind, root_path, driver_name, remote_ref,
+			id, workspace_id, kind, root_path, owner_principal, remote_principal, driver_name, remote_ref,
 			egress_profile, repo_ref, last_snapshot_id, state, last_error, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, '', ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, '', ?, ?)
 		ON CONFLICT(id) DO NOTHING`,
-		envID, wsID, kind, rootPath, strings.TrimSpace(driverName), strings.TrimSpace(remoteRef),
+		envID, wsID, kind, rootPath, owner, strings.TrimSpace(remotePrincipal), strings.TrimSpace(driverName), strings.TrimSpace(remoteRef),
 		strings.TrimSpace(egressProfile), strings.TrimSpace(repoRef), envState, nowStr, nowStr,
 	); err != nil {
 		return err
@@ -1986,6 +2029,7 @@ func (d *DaemonStore) SpawnManagedAgent(fence LeaderFence, req SpawnManagedAgent
 		return AgentDetail{}, fmt.Errorf("agent %q already exists: %w", a.ID, ErrConflict)
 	}
 
+	owner := strings.TrimSpace(a.OwnerPrincipal)
 	subtreeRootID := ""
 	if parentID != "" {
 		res, err := tx.Exec(`UPDATE agents SET updated_at = updated_at WHERE id = ?`, parentID)
@@ -1998,15 +2042,19 @@ func (d *DaemonStore) SpawnManagedAgent(fence LeaderFence, req SpawnManagedAgent
 			return AgentDetail{}, fmt.Errorf("parent agent %q: %w", parentID, ErrNotFound)
 		}
 
-		var pState string
+		var pState, pOwner string
 		var pDepth int
 		var pBudget, pCost, pAllocated float64
 		if err := tx.QueryRow(`
-			SELECT state, depth, budget_usd, total_cost_usd, allocated_child_budget_usd
+			SELECT state, owner_principal, depth, budget_usd, total_cost_usd, allocated_child_budget_usd
 			FROM agents
 			WHERE id = ?`, parentID,
-		).Scan(&pState, &pDepth, &pBudget, &pCost, &pAllocated); err != nil {
+		).Scan(&pState, &pOwner, &pDepth, &pBudget, &pCost, &pAllocated); err != nil {
 			return AgentDetail{}, err
+		}
+		// Children always inherit their parent's owner_principal; a spawner can never pick a different owner.
+		if strings.TrimSpace(pOwner) != "" {
+			owner = strings.TrimSpace(pOwner)
 		}
 		if AgentState(pState) == AgentStateRetired {
 			return AgentDetail{}, fmt.Errorf("parent agent %q is retired: %w", parentID, ErrSpawnForbidden)
@@ -2137,14 +2185,20 @@ func (d *DaemonStore) SpawnManagedAgent(fence LeaderFence, req SpawnManagedAgent
 		foundingTask = &ft
 	}
 
+	if owner == "" {
+		owner = authz.DaemonOwner()
+	}
+	a.OwnerPrincipal = owner
+	a.Visibility = authz.NormalizeVisibility(a.Visibility)
+
 	if _, err := tx.Exec(`
 		INSERT INTO agents (
 			id, name, kind, spec_ref, spec_pin, charter, founding_task_id, active_session_id,
-			harness, origin, state, blocked, blocked_kind, blocked_payload_json, blocked_at, idle_warm_until,
+			harness, origin, owner_principal, visibility, state, blocked, blocked_kind, blocked_payload_json, blocked_at, idle_warm_until,
 			depth, budget_usd, allocated_child_budget_usd, total_cost_usd, created_at, updated_at, retired_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', '', '', '', ?, ?, 0.0, 0.0, ?, ?, '')`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', '', '', '', ?, ?, 0.0, 0.0, ?, ?, '')`,
 		a.ID, a.Name, a.Kind, strings.TrimSpace(a.SpecRef), strings.TrimSpace(a.SpecPin), a.Charter,
-		a.FoundingTaskID, a.ActiveSessionID, a.Harness, AgentOriginManaged, string(a.State),
+		a.FoundingTaskID, a.ActiveSessionID, a.Harness, AgentOriginManaged, a.OwnerPrincipal, a.Visibility, string(a.State),
 		a.Depth, a.BudgetUSD, nowStr, nowStr,
 	); err != nil {
 		return AgentDetail{}, err
@@ -2182,7 +2236,7 @@ func (d *DaemonStore) SpawnManagedAgent(fence LeaderFence, req SpawnManagedAgent
 	if strings.TrimSpace(req.WorkDir) != "" {
 		if err := ensureManagedWorkspaceTx(
 			tx, a.ID, a.Name, req.WorkDir, envKind, req.DriverName, req.WorkspaceID,
-			req.RemoteRef, req.EgressProfile, req.RepoRef, iso, accessMode,
+			req.RemoteRef, req.RemotePrincipal, req.EgressProfile, req.RepoRef, iso, accessMode, a.OwnerPrincipal,
 			req.RWPaths, req.ROPaths, req.DeniedPaths, nowStr,
 		); err != nil {
 			return AgentDetail{}, err
@@ -2190,20 +2244,32 @@ func (d *DaemonStore) SpawnManagedAgent(fence LeaderFence, req SpawnManagedAgent
 	}
 
 	if foundingTask != nil {
+		if strings.TrimSpace(foundingTask.RequesterPrincipal) == "" {
+			if sp := strings.TrimSpace(req.InitialSenderPrincipal); sp != "" {
+				foundingTask.RequesterPrincipal = sp
+			} else {
+				foundingTask.RequesterPrincipal = a.OwnerPrincipal
+			}
+		}
 		if err := upsertTaskTxAt(tx, *foundingTask, nowStr); err != nil {
 			return AgentDetail{}, err
 		}
 	}
 
 	if strings.TrimSpace(req.InitialPrompt) != "" {
+		senderPrincipal := strings.TrimSpace(req.InitialSenderPrincipal)
+		if senderPrincipal == "" {
+			senderPrincipal = a.OwnerPrincipal
+		}
 		if _, err := enqueueInboxTx(tx, EnqueueInboxReq{
-			AgentID:        a.ID,
-			SenderID:       strings.TrimSpace(req.InitialSenderID),
-			Mode:           "follow_up",
-			Urgency:        "immediate",
-			IdempotencyKey: strings.TrimSpace(req.InitialIdempotencyKey),
-			Body:           req.InitialPrompt,
-			Debounce:       0,
+			AgentID:         a.ID,
+			SenderID:        strings.TrimSpace(req.InitialSenderID),
+			SenderPrincipal: senderPrincipal,
+			Mode:            "follow_up",
+			Urgency:         "immediate",
+			IdempotencyKey:  strings.TrimSpace(req.InitialIdempotencyKey),
+			Body:            req.InitialPrompt,
+			Debounce:        0,
 		}, now); err != nil {
 			return AgentDetail{}, err
 		}
@@ -2215,13 +2281,13 @@ func (d *DaemonStore) SpawnManagedAgent(fence LeaderFence, req SpawnManagedAgent
 	return d.GetAgentDetail(a.ID)
 }
 
-const approvalSelectCols = `nonce, agent_id, session_id, turn_seq, fence_token, adapter_request_id, kind, summary, expires_at, resolved_at, decision, approver_id, approver_transport, approver_uid, approver_pid, approver_surface, created_at`
+const approvalSelectCols = `nonce, agent_id, owner_principal, session_id, turn_seq, fence_token, adapter_request_id, kind, summary, expires_at, resolved_at, decision, approver_id, approver_principal, approver_transport, approver_uid, approver_pid, approver_surface, created_at`
 
 func scanApproval(scanner interface{ Scan(...any) error }) (Approval, error) {
 	var a Approval
 	err := scanner.Scan(
-		&a.Nonce, &a.AgentID, &a.SessionID, &a.TurnSeq, &a.FenceToken, &a.AdapterRequestID,
-		&a.Kind, &a.Summary, &a.ExpiresAt, &a.ResolvedAt, &a.Decision, &a.ApproverID,
+		&a.Nonce, &a.AgentID, &a.OwnerPrincipal, &a.SessionID, &a.TurnSeq, &a.FenceToken, &a.AdapterRequestID,
+		&a.Kind, &a.Summary, &a.ExpiresAt, &a.ResolvedAt, &a.Decision, &a.ApproverID, &a.ApproverPrincipal,
 		&a.ApproverTransport, &a.ApproverUID, &a.ApproverPID, &a.ApproverSurface, &a.CreatedAt,
 	)
 	return a, err
@@ -2277,6 +2343,12 @@ func (d *DaemonStore) RecordAgentBlocked(fence LeaderFence, req RecordBlockedReq
 		return Approval{}, fmt.Errorf("agent %q: %w", agentID, ErrNotFound)
 	}
 
+	var agentOwner string
+	_ = tx.QueryRow(`SELECT owner_principal FROM agents WHERE id = ?`, agentID).Scan(&agentOwner)
+	if strings.TrimSpace(agentOwner) == "" {
+		agentOwner = authz.DaemonOwner()
+	}
+
 	var minted Approval
 	if req.MintApproval {
 		nonce := strings.TrimSpace(req.Nonce)
@@ -2299,6 +2371,7 @@ func (d *DaemonStore) RecordAgentBlocked(fence LeaderFence, req RecordBlockedReq
 		minted = Approval{
 			Nonce:            nonce,
 			AgentID:          agentID,
+			OwnerPrincipal:   agentOwner,
 			SessionID:        strings.TrimSpace(req.SessionID),
 			TurnSeq:          req.TurnSeq,
 			FenceToken:       fence.FenceToken,
@@ -2311,11 +2384,11 @@ func (d *DaemonStore) RecordAgentBlocked(fence LeaderFence, req RecordBlockedReq
 		}
 		if _, err := tx.Exec(`
 			INSERT INTO approvals (
-				nonce, agent_id, session_id, turn_seq, fence_token, adapter_request_id,
-				kind, summary, expires_at, resolved_at, decision, approver_id,
+				nonce, agent_id, owner_principal, session_id, turn_seq, fence_token, adapter_request_id,
+				kind, summary, expires_at, resolved_at, decision, approver_id, approver_principal,
 				approver_transport, approver_uid, approver_pid, approver_surface, created_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', '', -1, 0, '', ?)`,
-			minted.Nonce, minted.AgentID, minted.SessionID, minted.TurnSeq, minted.FenceToken,
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', '', '', -1, 0, '', ?)`,
+			minted.Nonce, minted.AgentID, minted.OwnerPrincipal, minted.SessionID, minted.TurnSeq, minted.FenceToken,
 			minted.AdapterRequestID, minted.Kind, minted.Summary, minted.ExpiresAt, minted.CreatedAt,
 		); err != nil {
 			return Approval{}, err
@@ -2431,6 +2504,7 @@ func (d *DaemonStore) ResolveApprovalWithMeta(nonce, decision string, meta Appro
 	}
 	nowStr := formatLeaseTime(now)
 	approver := strings.TrimSpace(meta.ApproverID)
+	approverPrincipal := strings.TrimSpace(meta.ApproverPrincipal)
 	transport := strings.TrimSpace(meta.Transport)
 	surface := strings.TrimSpace(meta.Surface)
 	peerUID := meta.PeerUID
@@ -2469,13 +2543,21 @@ func (d *DaemonStore) ResolveApprovalWithMeta(nonce, decision string, meta Appro
 	if app.ExpiresAt != "" && app.ExpiresAt < nowStr {
 		return Approval{}, fmt.Errorf("approval %q: %w", n, ErrApprovalExpired)
 	}
+	// Approvals resolve ONLY when approver_principal matches the approval's owner_principal.
+	if approverPrincipal != "" && strings.TrimSpace(app.OwnerPrincipal) != "" && approverPrincipal != strings.TrimSpace(app.OwnerPrincipal) {
+		return Approval{}, fmt.Errorf("approval %q (owner=%s, approver=%s): %w", n, app.OwnerPrincipal, approverPrincipal, ErrApprovalForbidden)
+	}
+	storedApproverPrincipal := approverPrincipal
+	if storedApproverPrincipal == "" {
+		storedApproverPrincipal = app.OwnerPrincipal
+	}
 
 	res, err := tx.Exec(`
 		UPDATE approvals
-		SET resolved_at = ?, decision = ?, approver_id = ?,
+		SET resolved_at = ?, decision = ?, approver_id = ?, approver_principal = ?,
 		    approver_transport = ?, approver_uid = ?, approver_pid = ?, approver_surface = ?
 		WHERE nonce = ? AND resolved_at = ''`,
-		nowStr, dec, approver, transport, peerUID, peerPID, surface, n,
+		nowStr, dec, approver, storedApproverPrincipal, transport, peerUID, peerPID, surface, n,
 	)
 	if err != nil {
 		return Approval{}, err
@@ -2489,6 +2571,7 @@ func (d *DaemonStore) ResolveApprovalWithMeta(nonce, decision string, meta Appro
 	app.ResolvedAt = nowStr
 	app.Decision = dec
 	app.ApproverID = approver
+	app.ApproverPrincipal = storedApproverPrincipal
 	app.ApproverTransport = transport
 	app.ApproverUID = peerUID
 	app.ApproverPID = peerPID
@@ -2587,7 +2670,7 @@ func (d *DaemonStore) CancelTask(taskID string, now time.Time) (Task, error) {
 	}
 
 	t, err := scanTask(tx.QueryRow(`
-		SELECT id, agent_id, session_id, requester_id, external_link_id, idempotency_key,
+		SELECT id, agent_id, session_id, requester_id, requester_principal, external_link_id, idempotency_key,
 		       prompt, status, outcome, report, created_at, updated_at, completed_at
 		FROM tasks WHERE id = ?`, id))
 	if err != nil {
@@ -2963,17 +3046,25 @@ func (d *DaemonStore) RecordControlPlaneUsage(req ControlPlaneUsageReq, now time
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	usagePrincipal := strings.TrimSpace(req.Principal)
+	if usagePrincipal == "" && strings.TrimSpace(req.AgentID) != "" {
+		_ = tx.QueryRow(`SELECT owner_principal FROM agents WHERE id = ?`, strings.TrimSpace(req.AgentID)).Scan(&usagePrincipal)
+	}
+	if strings.TrimSpace(usagePrincipal) == "" {
+		usagePrincipal = authz.DaemonOwner()
+	}
+
 	if dedupe != "" {
 		var id int64
 		err = tx.QueryRow(`
 			INSERT INTO usage_ledger (
-				day, timestamp, session_id, parent_session_id, kind, model,
+				day, timestamp, session_id, parent_session_id, principal, kind, model,
 				input_tokens, cached_tokens, output_tokens, cost_usd, dedupe_key
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(dedupe_key) WHERE dedupe_key <> '' DO NOTHING
 			RETURNING id`,
 			day, nowStr, strings.TrimSpace(req.SessionID), strings.TrimSpace(req.ParentSessionID),
-			kind, strings.TrimSpace(req.Model), req.InputTokens, req.CachedTokens, req.OutputTokens, cost, dedupe,
+			usagePrincipal, kind, strings.TrimSpace(req.Model), req.InputTokens, req.CachedTokens, req.OutputTokens, cost, dedupe,
 		).Scan(&id)
 		if errors.Is(err, sql.ErrNoRows) {
 			if cerr := tx.Commit(); cerr != nil {
@@ -2987,11 +3078,11 @@ func (d *DaemonStore) RecordControlPlaneUsage(req ControlPlaneUsageReq, now time
 	} else {
 		if _, err := tx.Exec(`
 			INSERT INTO usage_ledger (
-				day, timestamp, session_id, parent_session_id, kind, model,
+				day, timestamp, session_id, parent_session_id, principal, kind, model,
 				input_tokens, cached_tokens, output_tokens, cost_usd, dedupe_key
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')`,
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')`,
 			day, nowStr, strings.TrimSpace(req.SessionID), strings.TrimSpace(req.ParentSessionID),
-			kind, strings.TrimSpace(req.Model), req.InputTokens, req.CachedTokens, req.OutputTokens, cost,
+			usagePrincipal, kind, strings.TrimSpace(req.Model), req.InputTokens, req.CachedTokens, req.OutputTokens, cost,
 		); err != nil {
 			return false, err
 		}
@@ -3092,7 +3183,7 @@ func (d *DaemonStore) UpdateSessionNativeRef(fence LeaderFence, sessionID, nativ
 }
 
 const environmentSelectCols = `
-	id, workspace_id, kind, root_path, driver_name, sandbox_id, remote_ref,
+	id, workspace_id, kind, root_path, owner_principal, remote_principal, driver_name, sandbox_id, remote_ref,
 	egress_profile, repo_ref, last_snapshot_id, snapshot_pending, state, last_error,
 	work_lost, work_lost_kind, work_lost_summary, work_lost_at, created_at, updated_at`
 
@@ -3100,7 +3191,7 @@ func scanEnvironment(scanner interface{ Scan(...any) error }) (Environment, erro
 	var e Environment
 	var snapshotPendingInt, workLostInt int
 	err := scanner.Scan(
-		&e.ID, &e.WorkspaceID, &e.Kind, &e.RootPath, &e.DriverName, &e.SandboxID, &e.RemoteRef,
+		&e.ID, &e.WorkspaceID, &e.Kind, &e.RootPath, &e.OwnerPrincipal, &e.RemotePrincipal, &e.DriverName, &e.SandboxID, &e.RemoteRef,
 		&e.EgressProfile, &e.RepoRef, &e.LastSnapshotID, &snapshotPendingInt, &e.State, &e.LastError,
 		&workLostInt, &e.WorkLostKind, &e.WorkLostSummary, &e.WorkLostAt, &e.CreatedAt, &e.UpdatedAt,
 	)
@@ -3121,7 +3212,7 @@ func (d *DaemonStore) getEnvironmentByID(envID string) (Environment, error) {
 // GetAgentEnvironment returns the active Environment row bound to agentID.
 func (d *DaemonStore) GetAgentEnvironment(agentID string) (Environment, error) {
 	row := d.db.QueryRow(`
-		SELECT e.id, e.workspace_id, e.kind, e.root_path, e.driver_name, e.sandbox_id, e.remote_ref,
+		SELECT e.id, e.workspace_id, e.kind, e.root_path, e.owner_principal, e.remote_principal, e.driver_name, e.sandbox_id, e.remote_ref,
 		       e.egress_profile, e.repo_ref, e.last_snapshot_id, e.snapshot_pending, e.state, e.last_error,
 		       e.work_lost, e.work_lost_kind, e.work_lost_summary, e.work_lost_at, e.created_at, e.updated_at
 		FROM workspace_mounts wm
@@ -3350,11 +3441,11 @@ func (d *DaemonStore) SetEnvironmentSnapshotPendingFenced(fence LeaderFence, env
 func (d *DaemonStore) ListRemoteAgentsForReconcile() ([]RemoteAgentEnvironment, error) {
 	rows, err := d.db.Query(`
 		SELECT a.id, a.name, a.kind, a.spec_ref, a.spec_pin, a.charter, a.founding_task_id, a.active_session_id,
-		       a.harness, a.origin, a.state, a.blocked, a.blocked_kind, a.blocked_payload_json, a.blocked_at, a.idle_warm_until,
+		       a.harness, a.origin, a.owner_principal, a.visibility, a.state, a.blocked, a.blocked_kind, a.blocked_payload_json, a.blocked_at, a.idle_warm_until,
 		       a.depth, a.budget_usd, a.allocated_child_budget_usd, a.total_cost_usd, a.cost_capacity_billed, a.cost_capacity_models, a.cost_untracked, a.cost_untracked_models,
 		       a.pending_rollover_mode, a.pending_rollover_harness, a.pending_rollover_reason,
 		       a.created_at, a.updated_at, a.retired_at,
-		       e.id, e.workspace_id, e.kind, e.root_path, e.driver_name, e.sandbox_id, e.remote_ref,
+		       e.id, e.workspace_id, e.kind, e.root_path, e.owner_principal, e.remote_principal, e.driver_name, e.sandbox_id, e.remote_ref,
 		       e.egress_profile, e.repo_ref, e.last_snapshot_id, e.snapshot_pending, e.state, e.last_error,
 		       e.work_lost, e.work_lost_kind, e.work_lost_summary, e.work_lost_at, e.created_at, e.updated_at
 		FROM agents a
@@ -3382,11 +3473,11 @@ func (d *DaemonStore) ListRemoteAgentsForReconcile() ([]RemoteAgentEnvironment, 
 func (d *DaemonStore) ListRemoteEnvironmentsWithErrors() ([]RemoteAgentEnvironment, error) {
 	rows, err := d.db.Query(`
 		SELECT a.id, a.name, a.kind, a.spec_ref, a.spec_pin, a.charter, a.founding_task_id, a.active_session_id,
-		       a.harness, a.origin, a.state, a.blocked, a.blocked_kind, a.blocked_payload_json, a.blocked_at, a.idle_warm_until,
+		       a.harness, a.origin, a.owner_principal, a.visibility, a.state, a.blocked, a.blocked_kind, a.blocked_payload_json, a.blocked_at, a.idle_warm_until,
 		       a.depth, a.budget_usd, a.allocated_child_budget_usd, a.total_cost_usd, a.cost_capacity_billed, a.cost_capacity_models, a.cost_untracked, a.cost_untracked_models,
 		       a.pending_rollover_mode, a.pending_rollover_harness, a.pending_rollover_reason,
 		       a.created_at, a.updated_at, a.retired_at,
-		       e.id, e.workspace_id, e.kind, e.root_path, e.driver_name, e.sandbox_id, e.remote_ref,
+		       e.id, e.workspace_id, e.kind, e.root_path, e.owner_principal, e.remote_principal, e.driver_name, e.sandbox_id, e.remote_ref,
 		       e.egress_profile, e.repo_ref, e.last_snapshot_id, e.snapshot_pending, e.state, e.last_error,
 		       e.work_lost, e.work_lost_kind, e.work_lost_summary, e.work_lost_at, e.created_at, e.updated_at
 		FROM agents a
@@ -3411,9 +3502,7 @@ func (d *DaemonStore) ListRemoteEnvironmentsWithErrors() ([]RemoteAgentEnvironme
 // unmounted rows) so leftover-sandbox scans NEVER reap any sandbox referenced by any row.
 func (d *DaemonStore) ListAllRemoteEnvironments() ([]Environment, error) {
 	rows, err := d.db.Query(`
-		SELECT id, workspace_id, kind, root_path, driver_name, sandbox_id, remote_ref,
-		       egress_profile, repo_ref, last_snapshot_id, snapshot_pending, state, last_error,
-		       work_lost, work_lost_kind, work_lost_summary, work_lost_at, created_at, updated_at
+		SELECT `+environmentSelectCols+`
 		FROM environments
 		WHERE kind = ?
 		ORDER BY created_at ASC, id ASC`,
@@ -3425,17 +3514,10 @@ func (d *DaemonStore) ListAllRemoteEnvironments() ([]Environment, error) {
 	defer rows.Close()
 	out := []Environment{}
 	for rows.Next() {
-		var e Environment
-		var snapshotPendingInt, workLostInt int
-		if err := rows.Scan(
-			&e.ID, &e.WorkspaceID, &e.Kind, &e.RootPath, &e.DriverName, &e.SandboxID, &e.RemoteRef,
-			&e.EgressProfile, &e.RepoRef, &e.LastSnapshotID, &snapshotPendingInt, &e.State, &e.LastError,
-			&workLostInt, &e.WorkLostKind, &e.WorkLostSummary, &e.WorkLostAt, &e.CreatedAt, &e.UpdatedAt,
-		); err != nil {
-			return nil, err
+		e, serr := scanEnvironment(rows)
+		if serr != nil {
+			return nil, serr
 		}
-		e.SnapshotPending = snapshotPendingInt != 0
-		e.WorkLost = workLostInt != 0
 		out = append(out, e)
 	}
 	return out, rows.Err()
@@ -3537,16 +3619,17 @@ func scanRemoteAgentEnvironments(rows *sql.Rows) ([]RemoteAgentEnvironment, erro
 		var e Environment
 		if err := rows.Scan(
 			&a.ID, &a.Name, &a.Kind, &a.SpecRef, &a.SpecPin, &a.Charter, &a.FoundingTaskID, &a.ActiveSessionID,
-			&a.Harness, &a.Origin, &stateStr, &blocked, &a.BlockedKind, &a.BlockedPayloadJSON, &a.BlockedAt, &a.IdleWarmUntil,
+			&a.Harness, &a.Origin, &a.OwnerPrincipal, &a.Visibility, &stateStr, &blocked, &a.BlockedKind, &a.BlockedPayloadJSON, &a.BlockedAt, &a.IdleWarmUntil,
 			&a.Depth, &a.BudgetUSD, &a.AllocatedChildBudgetUSD, &a.TotalCostUSD, &costCapacity, &capacityModelsRaw, &costUntracked, &untrackedModelsRaw,
 			&a.PendingRolloverMode, &a.PendingRolloverHarness, &a.PendingRolloverReason,
 			&a.CreatedAt, &a.UpdatedAt, &a.RetiredAt,
-			&e.ID, &e.WorkspaceID, &e.Kind, &e.RootPath, &e.DriverName, &e.SandboxID, &e.RemoteRef,
+			&e.ID, &e.WorkspaceID, &e.Kind, &e.RootPath, &e.OwnerPrincipal, &e.RemotePrincipal, &e.DriverName, &e.SandboxID, &e.RemoteRef,
 			&e.EgressProfile, &e.RepoRef, &e.LastSnapshotID, &snapshotPendingInt, &e.State, &e.LastError,
 			&workLostInt, &e.WorkLostKind, &e.WorkLostSummary, &e.WorkLostAt, &e.CreatedAt, &e.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
+		a.Visibility = authz.NormalizeVisibility(a.Visibility)
 		a.CostCapacityBilled = costCapacity != 0
 		a.CostCapacityModels = parseUntrackedModels(capacityModelsRaw)
 		a.CostUntracked = costUntracked != 0
@@ -3742,13 +3825,24 @@ func (d *DaemonStore) ListWorkLostNotices(agentID string, limit int) ([]WorkLost
 	return out, nil
 }
 
-// RecordAgentEvent persists a durable control-plane audit/lifecycle event for agentID.
+// RecordAgentEvent persists a durable control-plane audit/lifecycle event for agentID
+// attributed to the internal "system" principal.
 func (d *DaemonStore) RecordAgentEvent(agentID, kind, summary string, now time.Time) (AgentEvent, error) {
+	return d.RecordAgentEventWithActor(agentID, kind, summary, authz.System().String(), now)
+}
+
+// RecordAgentEventWithActor persists a durable control-plane audit/lifecycle event for agentID
+// with an explicit server-derived actor_principal.
+func (d *DaemonStore) RecordAgentEventWithActor(agentID, kind, summary, actorPrincipal string, now time.Time) (AgentEvent, error) {
 	aid := strings.TrimSpace(agentID)
 	k := strings.TrimSpace(kind)
 	s := strings.TrimSpace(summary)
 	if aid == "" || k == "" || s == "" {
 		return AgentEvent{}, fmt.Errorf("agent_id, kind, and summary are required")
+	}
+	actor := strings.TrimSpace(actorPrincipal)
+	if actor == "" {
+		actor = authz.System().String()
 	}
 	if now.IsZero() {
 		now = time.Now().UTC()
@@ -3756,11 +3850,11 @@ func (d *DaemonStore) RecordAgentEvent(agentID, kind, summary string, now time.T
 	nowStr := formatLeaseTime(now)
 	var ev AgentEvent
 	err := d.db.QueryRow(`
-		INSERT INTO agent_events (agent_id, kind, summary, created_at)
-		VALUES (?, ?, ?, ?)
-		RETURNING id, agent_id, kind, summary, created_at`,
-		aid, k, s, nowStr,
-	).Scan(&ev.ID, &ev.AgentID, &ev.Kind, &ev.Summary, &ev.CreatedAt)
+		INSERT INTO agent_events (agent_id, kind, summary, actor_principal, created_at)
+		VALUES (?, ?, ?, ?, ?)
+		RETURNING id, agent_id, kind, summary, actor_principal, created_at`,
+		aid, k, s, actor, nowStr,
+	).Scan(&ev.ID, &ev.AgentID, &ev.Kind, &ev.Summary, &ev.ActorPrincipal, &ev.CreatedAt)
 	return ev, err
 }
 
@@ -3774,7 +3868,7 @@ func (d *DaemonStore) ListAgentEvents(agentID string, limit int) ([]AgentEvent, 
 		limit = 50
 	}
 	rows, err := d.db.Query(`
-		SELECT id, agent_id, kind, summary, created_at
+		SELECT id, agent_id, kind, summary, actor_principal, created_at
 		FROM agent_events
 		WHERE agent_id = ?
 		ORDER BY id DESC
@@ -3788,7 +3882,7 @@ func (d *DaemonStore) ListAgentEvents(agentID string, limit int) ([]AgentEvent, 
 	out := []AgentEvent{}
 	for rows.Next() {
 		var ev AgentEvent
-		if err := rows.Scan(&ev.ID, &ev.AgentID, &ev.Kind, &ev.Summary, &ev.CreatedAt); err != nil {
+		if err := rows.Scan(&ev.ID, &ev.AgentID, &ev.Kind, &ev.Summary, &ev.ActorPrincipal, &ev.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, ev)

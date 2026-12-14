@@ -1,4 +1,4 @@
-//go:build !linux
+//go:build !linux && !darwin
 
 package agentproc
 
@@ -16,8 +16,13 @@ func ReadUnixPeerCred(_ net.Conn) (PeerCred, bool) {
 	return PeerCred{}, false
 }
 
-// IsAgentProcess checks direct PID membership on non-Linux hosts; full ppid ancestry walking
-// requires Linux /proc/<pid>/stat (header and token markers still apply cross-platform).
+// IsAgentProcessPinned delegates to IsAgentProcess on platforms without /proc starttime pinning.
+func IsAgentProcessPinned(peerPID int, _ uint64, dbAgentPIDs map[int]string) (string, string, bool) {
+	return IsAgentProcess(peerPID, dbAgentPIDs)
+}
+
+// IsAgentProcess checks direct PID membership on non-Linux/non-Darwin hosts; full ppid ancestry
+// walking requires Linux /proc/<pid>/stat or macOS LOCAL_PEERPID.
 func IsAgentProcess(peerPID int, dbAgentPIDs map[int]string) (string, string, bool) {
 	if peerPID <= 0 {
 		return "", "", false

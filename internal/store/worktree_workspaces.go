@@ -9,20 +9,35 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/tchoi2/tawl/internal/authz"
 )
 
+// TODO(W10/team-mode): include owner_principal in the deterministic workspace ID hash
+// (e.g. sha256(ownerPrincipal + "\x00" + canonicalPath)) before enabling multi-user shared
+// daemons so two owners binding the same path do not collide on a single workspace row.
 func deterministicWorktreeWorkspaceID(canonicalPath string) string {
 	sum := sha256.Sum256([]byte(canonicalPath))
 	return "ws_wt_" + hex.EncodeToString(sum[:8])
 }
 
 // EnsureWorktreeWorkspace idempotently registers a canonical git worktree path as a
+// tawl workspace owned by the daemon's local UID principal.
+func (d *DaemonStore) EnsureWorktreeWorkspace(canonicalPath, name, branch string, now time.Time) (Workspace, bool, error) {
+	return d.EnsureWorktreeWorkspaceForOwner(canonicalPath, name, branch, authz.DaemonOwner(), now)
+}
+
+// EnsureWorktreeWorkspaceForOwner idempotently registers a canonical git worktree path as a
 // tawl workspace (reusing any existing workspace already bound to canonicalPath via
 // repo_bindings.mount_path or environments.root_path).
-func (d *DaemonStore) EnsureWorktreeWorkspace(canonicalPath, name, branch string, now time.Time) (Workspace, bool, error) {
+func (d *DaemonStore) EnsureWorktreeWorkspaceForOwner(canonicalPath, name, branch, ownerPrincipal string, now time.Time) (Workspace, bool, error) {
 	canon := strings.TrimSpace(canonicalPath)
 	if canon == "" {
 		return Workspace{}, false, fmt.Errorf("canonical worktree path is required")
+	}
+	owner := strings.TrimSpace(ownerPrincipal)
+	if owner == "" {
+		owner = authz.DaemonOwner()
 	}
 	if now.IsZero() {
 		now = time.Now().UTC()
@@ -43,7 +58,7 @@ func (d *DaemonStore) EnsureWorktreeWorkspace(canonicalPath, name, branch string
 	// Reuse any existing workspace already bound to canonicalPath.
 	var ws Workspace
 	err = tx.QueryRow(`
-		SELECT w.id, w.name, w.description, w.created_at, w.updated_at
+		SELECT w.id, w.name, w.description, w.owner_principal, w.created_at, w.updated_at
 		FROM workspaces w
 		LEFT JOIN repo_bindings rb ON rb.workspace_id = w.id
 		LEFT JOIN environments e ON e.workspace_id = w.id
@@ -51,7 +66,7 @@ func (d *DaemonStore) EnsureWorktreeWorkspace(canonicalPath, name, branch string
 		   OR (e.root_path <> '' AND e.root_path = ?)
 		ORDER BY w.created_at ASC, w.id ASC
 		LIMIT 1`, canon, canon,
-	).Scan(&ws.ID, &ws.Name, &ws.Description, &ws.CreatedAt, &ws.UpdatedAt)
+	).Scan(&ws.ID, &ws.Name, &ws.Description, &ws.OwnerPrincipal, &ws.CreatedAt, &ws.UpdatedAt)
 	if err == nil {
 		ws.RootPath = canon
 		if _, err := tx.Exec(`
@@ -74,10 +89,10 @@ func (d *DaemonStore) EnsureWorktreeWorkspace(canonicalPath, name, branch string
 
 	wsID := deterministicWorktreeWorkspaceID(canon)
 	res, err := tx.Exec(`
-		INSERT INTO workspaces (id, name, description, created_at, updated_at)
-		VALUES (?, ?, 'git worktree', ?, ?)
+		INSERT INTO workspaces (id, name, description, owner_principal, created_at, updated_at)
+		VALUES (?, ?, 'git worktree', ?, ?, ?)
 		ON CONFLICT(id) DO NOTHING`,
-		wsID, wsName, nowStr, nowStr,
+		wsID, wsName, owner, nowStr, nowStr,
 	)
 	if err != nil {
 		return Workspace{}, false, err
@@ -96,9 +111,9 @@ func (d *DaemonStore) EnsureWorktreeWorkspace(canonicalPath, name, branch string
 	}
 
 	if err := tx.QueryRow(`
-		SELECT id, name, description, created_at, updated_at
+		SELECT id, name, description, owner_principal, created_at, updated_at
 		FROM workspaces WHERE id = ?`, wsID,
-	).Scan(&ws.ID, &ws.Name, &ws.Description, &ws.CreatedAt, &ws.UpdatedAt); err != nil {
+	).Scan(&ws.ID, &ws.Name, &ws.Description, &ws.OwnerPrincipal, &ws.CreatedAt, &ws.UpdatedAt); err != nil {
 		return Workspace{}, false, err
 	}
 	ws.RootPath = canon

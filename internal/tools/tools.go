@@ -55,14 +55,15 @@ type CrossHarnessController interface {
 }
 
 // SessionController provides cross-session worker orchestration (via SessionManager or api.sock).
+// Every read/mutate method accepts callerSessionID so Zone 1 enforces owner-based authorization.
 type SessionController interface {
 	CreateWorkerSession(ctx context.Context, parentID, title, cwd, prompt, template, model, effort string, worktree bool) (store.SessionMeta, error)
 	AvailableModelsHint() string
-	SendToSession(ctx context.Context, sessionID, message string, mode store.DeliveryMode) error
-	ListSessionsSummary(ctx context.Context, includeArchived bool) (string, error)
-	InspectSessionSummary(ctx context.Context, sessionID string, tailMessages int) (string, error)
-	CancelSessionRun(ctx context.Context, sessionID string) error
-	ArchiveTargetSession(ctx context.Context, sessionID string) error
+	SendToSession(ctx context.Context, callerSessionID, sessionID, message string, mode store.DeliveryMode) error
+	ListSessionsSummary(ctx context.Context, callerSessionID string, includeArchived bool) (string, error)
+	InspectSessionSummary(ctx context.Context, callerSessionID, sessionID string, tailMessages int) (string, error)
+	CancelSessionRun(ctx context.Context, callerSessionID, sessionID string) error
+	ArchiveTargetSession(ctx context.Context, callerSessionID, sessionID string) error
 }
 
 // ExecOutput captures the result of a single tool call.
@@ -1216,7 +1217,7 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 		} else if args.Mode == string(store.DeliveryPark) {
 			mode = store.DeliveryPark
 		}
-		if err := r.Sessions.SendToSession(ctx, args.SessionID, args.Message, mode); err != nil {
+		if err := r.Sessions.SendToSession(ctx, r.SessionID, args.SessionID, args.Message, mode); err != nil {
 			return ExecOutput{}, err
 		}
 		return ExecOutput{OutputText: fmt.Sprintf("Delivered (%s) message to session %s", mode, args.SessionID)}, nil
@@ -1240,7 +1241,7 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 		if args.Steer {
 			mode = store.DeliverySteer
 		}
-		if err := r.Sessions.SendToSession(ctx, args.SessionID, args.Message, mode); err != nil {
+		if err := r.Sessions.SendToSession(ctx, r.SessionID, args.SessionID, args.Message, mode); err != nil {
 			return ExecOutput{}, err
 		}
 		return ExecOutput{OutputText: fmt.Sprintf("Delivered (%s) message to session %s", mode, args.SessionID)}, nil
@@ -1259,7 +1260,7 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 		if err := json.Unmarshal(rawArgs, &args); err != nil || args.SessionID == "" || args.Message == "" {
 			return ExecOutput{}, errors.New("session_followup requires 'session_id' and 'message'")
 		}
-		if err := r.Sessions.SendToSession(ctx, args.SessionID, args.Message, store.DeliveryFollowUp); err != nil {
+		if err := r.Sessions.SendToSession(ctx, r.SessionID, args.SessionID, args.Message, store.DeliveryFollowUp); err != nil {
 			return ExecOutput{}, err
 		}
 		return ExecOutput{OutputText: fmt.Sprintf("Queued follow_up request on session %s", args.SessionID)}, nil
@@ -1272,7 +1273,7 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 			IncludeArchived bool `json:"include_archived"`
 		}
 		_ = json.Unmarshal(rawArgs, &args)
-		txt, err := r.Sessions.ListSessionsSummary(ctx, args.IncludeArchived)
+		txt, err := r.Sessions.ListSessionsSummary(ctx, r.SessionID, args.IncludeArchived)
 		if err != nil {
 			return ExecOutput{}, err
 		}
@@ -1295,7 +1296,7 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 		if args.TailMessages > 20 {
 			args.TailMessages = 20
 		}
-		txt, err := r.Sessions.InspectSessionSummary(ctx, args.SessionID, args.TailMessages)
+		txt, err := r.Sessions.InspectSessionSummary(ctx, r.SessionID, args.SessionID, args.TailMessages)
 		if err != nil {
 			return ExecOutput{}, err
 		}
@@ -1317,7 +1318,7 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 		if err := json.Unmarshal(rawArgs, &args); err != nil || args.SessionID == "" {
 			return ExecOutput{}, fmt.Errorf("%s requires 'session_id'", name)
 		}
-		if err := r.Sessions.CancelSessionRun(ctx, args.SessionID); err != nil {
+		if err := r.Sessions.CancelSessionRun(ctx, r.SessionID, args.SessionID); err != nil {
 			return ExecOutput{}, err
 		}
 		return ExecOutput{OutputText: fmt.Sprintf("Stopped active run on session %s", args.SessionID)}, nil
@@ -1335,7 +1336,7 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 		if err := json.Unmarshal(rawArgs, &args); err != nil || args.SessionID == "" {
 			return ExecOutput{}, errors.New("session_archive requires 'session_id'")
 		}
-		if err := r.Sessions.ArchiveTargetSession(ctx, args.SessionID); err != nil {
+		if err := r.Sessions.ArchiveTargetSession(ctx, r.SessionID, args.SessionID); err != nil {
 			return ExecOutput{}, err
 		}
 		return ExecOutput{OutputText: fmt.Sprintf("Archived settled session %s", args.SessionID)}, nil

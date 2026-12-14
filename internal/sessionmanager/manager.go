@@ -18,9 +18,12 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/tchoi2/tawl/internal/adapter"
+	"github.com/tchoi2/tawl/internal/authz"
 	"github.com/tchoi2/tawl/internal/config"
 	"github.com/tchoi2/tawl/internal/engine"
 	"github.com/tchoi2/tawl/internal/provider"
+	"github.com/tchoi2/tawl/internal/redact"
+	"github.com/tchoi2/tawl/internal/sandbox"
 	"github.com/tchoi2/tawl/internal/spec"
 	"github.com/tchoi2/tawl/internal/store"
 	"github.com/tchoi2/tawl/internal/templates"
@@ -35,6 +38,7 @@ const MaxNoticeBytes = 2048
 var (
 	ErrDailyBudgetExceeded = errors.New("daily non-interactive USD budget exceeded")
 	ErrSessionArchived     = errors.New("session is archived")
+	ErrSessionExists       = errors.New("session already exists")
 )
 
 type CreateSessionReq struct {
@@ -59,6 +63,9 @@ type CreateSessionReq struct {
 	CompactMode        string            `json:"compact_mode,omitempty"`
 	CompactTokens      int               `json:"compact_tokens,omitempty"`
 	CompactPercent     int               `json:"compact_percent,omitempty"`
+	OwnerPrincipal     string            `json:"-"` // server-derived only
+	Visibility         string            `json:"visibility,omitempty"`
+	SenderPrincipal    string            `json:"-"` // server-derived only
 }
 
 type SessionMetaPatch struct {
@@ -158,6 +165,8 @@ type ManagerStatus struct {
 	RemoteEnvironmentErrors []RemoteEnvironmentError `json:"remote_environment_errors,omitempty"`
 	WorkLostCount           int                      `json:"work_lost_count,omitempty"`
 	WorkLostNotices         []store.WorkLostNotice   `json:"work_lost_notices,omitempty"`
+	LocalIsolation          string                   `json:"local_isolation,omitempty"`
+	I1AgentCount            int                      `json:"i1_agent_count,omitempty"`
 }
 
 type FullSessionDetails struct {
@@ -292,6 +301,8 @@ type Manager struct {
 	nowFn               func() time.Time
 	crossHarnessSpawner func(ctx context.Context, req tools.CrossHarnessWorkerReq) (tools.CrossHarnessWorkerResp, error)
 	sessionTokenRevoker func(sessionID string) int
+	sandbox             sandbox.Provider
+	remoteCheckRunner   RemoteCheckCmdRunner
 
 	// Optional hooks for deterministic concurrency & crash-recovery tests (nil in production).
 	testAfterStopHook           func(id string)
@@ -558,7 +569,7 @@ func (m *Manager) acquireLeafToolSlot(ctx context.Context) (func(), error) {
 	}
 }
 
-func (m *Manager) syncActorIndex(act *sessionActor) store.SessionIndexRow {
+func (m *Manager) buildActorIndexRow(act *sessionActor) store.SessionIndexRow {
 	meta, err := act.store.GetMeta()
 	if err == nil {
 		act.mu.Lock()
@@ -572,7 +583,7 @@ func (m *Manager) syncActorIndex(act *sessionActor) store.SessionIndexRow {
 	usage := act.store.UsageTotals()
 	failed := act.store.LastRunFailed()
 
-	row := store.SessionIndexRow{
+	return store.SessionIndexRow{
 		SessionMeta:   meta,
 		Model:         sc.Model,
 		Effort:        sc.Effort,
@@ -585,6 +596,10 @@ func (m *Manager) syncActorIndex(act *sessionActor) store.SessionIndexRow {
 		OutputTokens:  usage.OutputTokens,
 		TotalCostUSD:  usage.TotalCostUSD,
 	}
+}
+
+func (m *Manager) syncActorIndex(act *sessionActor) store.SessionIndexRow {
+	row := m.buildActorIndexRow(act)
 	_ = m.daemon.UpsertSessionIndex(row)
 	_ = m.daemon.SyncSessionState(row)
 	return row
@@ -996,7 +1011,24 @@ func (m *Manager) CreateSession(req CreateSessionReq, fromAgentAPI bool) (store.
 	isBot := req.Kind == store.KindBot || (req.Kind == "" && strings.TrimSpace(req.Template) != "")
 
 	id := strings.TrimSpace(req.ID)
-	if id == "" {
+	if id != "" {
+		// Never allow CreateSession to hijack, re-initialize, or widen visibility on an existing ID.
+		m.mu.Lock()
+		_, actorExists := m.actors[id]
+		m.mu.Unlock()
+		if actorExists {
+			return store.SessionMeta{}, fmt.Errorf("%w: %s", ErrSessionExists, id)
+		}
+		if _, err := m.daemon.GetSessionIndex(id); err == nil {
+			return store.SessionMeta{}, fmt.Errorf("%w: %s", ErrSessionExists, id)
+		}
+		if _, err := m.daemon.GetAgent(id); err == nil {
+			return store.SessionMeta{}, fmt.Errorf("%w: %s", ErrSessionExists, id)
+		}
+		if _, err := os.Stat(m.cfg.SessionDBPath(id)); err == nil {
+			return store.SessionMeta{}, fmt.Errorf("%w: %s", ErrSessionExists, id)
+		}
+	} else {
 		if isBot {
 			base := req.Title
 			if strings.TrimSpace(base) == "" {
@@ -1193,6 +1225,20 @@ func (m *Manager) CreateSession(req CreateSessionReq, fromAgentAPI bool) (store.
 		return store.SessionMeta{}, err
 	}
 
+	// Children always inherit their parent's owner_principal; a spawner can never pick a different owner.
+	ownerPrincipal := strings.TrimSpace(req.OwnerPrincipal)
+	if req.ParentSessionID != "" {
+		if parentRow, perr := m.daemon.GetSessionIndex(req.ParentSessionID); perr == nil && strings.TrimSpace(parentRow.OwnerPrincipal) != "" {
+			ownerPrincipal = strings.TrimSpace(parentRow.OwnerPrincipal)
+		} else if parentAgt, aerr := m.daemon.GetAgent(req.ParentSessionID); aerr == nil && strings.TrimSpace(parentAgt.OwnerPrincipal) != "" {
+			ownerPrincipal = strings.TrimSpace(parentAgt.OwnerPrincipal)
+		}
+	}
+	if ownerPrincipal == "" {
+		ownerPrincipal = authz.DaemonOwner()
+	}
+	visibility := authz.NormalizeVisibility(req.Visibility)
+
 	meta, err := st.InitOrLoadMeta(store.SessionMeta{
 		ID:              id,
 		Title:           req.Title,
@@ -1202,6 +1248,9 @@ func (m *Manager) CreateSession(req CreateSessionReq, fromAgentAPI bool) (store.
 		Cwd:             cwd,
 		WorktreePath:    wtPath,
 		WorktreeBranch:  wtBranch,
+		OwnerPrincipal:  ownerPrincipal,
+		Visibility:      visibility,
+		Origin:          "native",
 		Pinned:          pinned,
 	}, scfg)
 	if err != nil {
@@ -1209,26 +1258,57 @@ func (m *Manager) CreateSession(req CreateSessionReq, fromAgentAPI bool) (store.
 		return store.SessionMeta{}, err
 	}
 
-	act := m.registerActor(meta, st)
+	senderPrincipal := strings.TrimSpace(req.SenderPrincipal)
+	if senderPrincipal == "" {
+		if meta.ParentSessionID != "" {
+			senderPrincipal = "agent:" + meta.ParentSessionID
+		} else {
+			senderPrincipal = ownerPrincipal
+		}
+	}
 
 	var foundingTask *store.Task
 	if meta.Kind == store.KindWorker {
 		if brief := strings.TrimSpace(req.InitialPrompt); brief != "" {
 			foundingTask = &store.Task{
-				ID:          "tsk_" + uuid.NewString(),
-				AgentID:     meta.ID,
-				SessionID:   meta.ID,
-				RequesterID: meta.ParentSessionID,
-				Prompt:      brief,
-				Status:      store.TaskStatusQueued,
+				ID:                 "tsk_" + uuid.NewString(),
+				AgentID:            meta.ID,
+				SessionID:          meta.ID,
+				RequesterID:        meta.ParentSessionID,
+				RequesterPrincipal: senderPrincipal,
+				Prompt:             brief,
+				Status:             store.TaskStatusQueued,
 			}
 		}
 	}
 
-	initRow := m.syncActorIndex(act)
+	// Sync initial session + agent row BEFORE launching the background actor goroutine so
+	// owner_principal and visibility are persisted atomically on the initial INSERT.
+	scNow, _ := st.GetSessionConfig()
+	dsNow := st.DeriveState(false)
+	usageNow := st.UsageTotals()
+	meta.OwnerPrincipal = ownerPrincipal
+	meta.Visibility = visibility
+	initRow := store.SessionIndexRow{
+		SessionMeta:   meta,
+		Model:         scNow.Model,
+		Effort:        scNow.Effort,
+		ActiveStatus:  dsNow.UIState,
+		IsSettled:     dsNow.IsSettled,
+		LastRunFailed: st.LastRunFailed(),
+		TotalRuns:     usageNow.TotalRuns,
+		InputTokens:   usageNow.InputTokens,
+		CachedTokens:  usageNow.CachedTokens,
+		OutputTokens:  usageNow.OutputTokens,
+		TotalCostUSD:  usageNow.TotalCostUSD,
+	}
 	if serr := m.daemon.SyncSessionCreated(initRow, foundingTask); serr != nil {
+		_ = st.Close()
 		return store.SessionMeta{}, fmt.Errorf("sync session created: %w", serr)
 	}
+
+	act := m.registerActor(meta, st)
+	m.syncActorIndex(act)
 
 	foundingTaskID := ""
 	if foundingTask != nil {
@@ -1260,15 +1340,16 @@ func (m *Manager) CreateSession(req CreateSessionReq, fromAgentAPI bool) (store.
 
 	for _, ds := range defaultSchedules {
 		_ = m.daemon.AddSchedule(store.Schedule{
-			ID:          "sch_" + strings.ReplaceAll(uuid.NewString()[:8], "-", ""),
-			SessionID:   meta.ID,
-			Name:        ds.Name,
-			EverySec:    ds.EverySec,
-			HoursWindow: ds.HoursWindow,
-			CheckCmd:    ds.CheckCmd,
-			TargetMode:  ds.TargetMode,
-			Prompt:      ds.Prompt,
-			Enabled:     true,
+			ID:             "sch_" + strings.ReplaceAll(uuid.NewString()[:8], "-", ""),
+			SessionID:      meta.ID,
+			OwnerPrincipal: ownerPrincipal,
+			Name:           ds.Name,
+			EverySec:       ds.EverySec,
+			HoursWindow:    ds.HoursWindow,
+			CheckCmd:       ds.CheckCmd,
+			TargetMode:     ds.TargetMode,
+			Prompt:         ds.Prompt,
+			Enabled:        true,
 		})
 	}
 
@@ -1279,7 +1360,12 @@ func (m *Manager) CreateSession(req CreateSessionReq, fromAgentAPI bool) (store.
 		src = "bot_first_message"
 	}
 	if firstPrompt != "" {
-		_, _ = m.Submit(meta.ID, store.DeliveryFollowUp, src, firstPrompt, nil)
+		_, _ = m.SubmitWithOptions(meta.ID, SubmitOptions{
+			Mode:            store.DeliveryFollowUp,
+			Source:          src,
+			SenderPrincipal: senderPrincipal,
+			Content:         firstPrompt,
+		})
 	} else {
 		m.syncActorIndex(act)
 	}
@@ -1340,15 +1426,16 @@ func (m *Manager) createGitWorktree(repoDir, sessionID string) (string, string, 
 }
 
 type SubmitOptions struct {
-	ExplicitKind   store.SubmissionKind
-	Mode           store.DeliveryMode
-	Source         string
-	Content        string
-	Attachments    []string
-	IdempotencyKey string
-	DedupeKey      string
-	Urgency        string
-	Debounce       time.Duration
+	ExplicitKind    store.SubmissionKind
+	Mode            store.DeliveryMode
+	Source          string
+	SenderPrincipal string
+	Content         string
+	Attachments     []string
+	IdempotencyKey  string
+	DedupeKey       string
+	Urgency         string
+	Debounce        time.Duration
 }
 
 // SubmitResult captures the durable inbox ID, harness submission ID, and normalized effective delivery mode.
@@ -1422,14 +1509,15 @@ func (m *Manager) SubmitWithResult(sessionID string, opts SubmitOptions) (Submit
 					effectiveMode = store.DeliveryFollowUp
 				}
 				item, ierr := m.daemon.EnqueueInboxAndScheduleWake(store.EnqueueInboxReq{
-					AgentID:        sessionID,
-					SenderID:       opts.Source,
-					Mode:           string(effectiveMode),
-					Urgency:        urgency,
-					IdempotencyKey: opts.IdempotencyKey,
-					DedupeKey:      opts.DedupeKey,
-					Body:           opts.Content,
-					Debounce:       opts.Debounce,
+					AgentID:         sessionID,
+					SenderID:        opts.Source,
+					SenderPrincipal: opts.SenderPrincipal,
+					Mode:            string(effectiveMode),
+					Urgency:         urgency,
+					IdempotencyKey:  opts.IdempotencyKey,
+					DedupeKey:       opts.DedupeKey,
+					Body:            opts.Content,
+					Debounce:        opts.Debounce,
 				}, m.now())
 				if ierr != nil {
 					return SubmitResult{}, ierr
@@ -1479,14 +1567,15 @@ func (m *Manager) SubmitWithResult(sessionID string, opts SubmitOptions) (Submit
 		// On crash between (1)-(2) or (2)-(3), ReconcilePendingInbox replays queued items on restart.
 		now := m.now()
 		inboxItem, ierr := m.daemon.EnqueueInboxAndScheduleWake(store.EnqueueInboxReq{
-			AgentID:        sessionID,
-			SenderID:       opts.Source,
-			Mode:           string(effectiveMode),
-			Urgency:        urgency,
-			IdempotencyKey: opts.IdempotencyKey,
-			DedupeKey:      opts.DedupeKey,
-			Body:           opts.Content,
-			Debounce:       opts.Debounce,
+			AgentID:         sessionID,
+			SenderID:        opts.Source,
+			SenderPrincipal: opts.SenderPrincipal,
+			Mode:            string(effectiveMode),
+			Urgency:         urgency,
+			IdempotencyKey:  opts.IdempotencyKey,
+			DedupeKey:       opts.DedupeKey,
+			Body:            opts.Content,
+			Debounce:        opts.Debounce,
 		}, now)
 		if ierr != nil {
 			act.mu.Unlock()
@@ -2204,56 +2293,132 @@ func (m *Manager) SpawnManagedWorker(ctx context.Context, req tools.CrossHarness
 	return fn(ctx, req)
 }
 
-func (m *Manager) SendToSession(ctx context.Context, sessionID, message string, mode store.DeliveryMode) error {
+func (m *Manager) principalForCallerSession(callerSessionID string) authz.Principal {
+	cid := strings.TrimSpace(callerSessionID)
+	if cid == "" {
+		return authz.Agent("", "", "session_tool")
+	}
+	if row, err := m.daemon.GetSessionIndex(cid); err == nil {
+		return authz.Agent(cid, row.OwnerPrincipal, "session_tool")
+	}
+	if agt, err := m.daemon.GetAgent(cid); err == nil {
+		return authz.Agent(cid, agt.OwnerPrincipal, "session_tool")
+	}
+	return authz.Agent(cid, "", "session_tool")
+}
+
+func (m *Manager) authorizeSessionToolTarget(callerSessionID, targetSessionID string, verb authz.Verb) (authz.Principal, error) {
+	caller := m.principalForCallerSession(callerSessionID)
+	tid := strings.TrimSpace(targetSessionID)
+	var obj authz.Object
+	if row, err := m.daemon.GetSessionIndex(tid); err == nil {
+		obj = authz.Object{
+			Kind:           "session",
+			ID:             row.ID,
+			OwnerPrincipal: row.OwnerPrincipal,
+			Visibility:     row.Visibility,
+		}
+	} else if agt, aerr := m.daemon.GetAgent(tid); aerr == nil {
+		obj = authz.Object{
+			Kind:           "agent",
+			ID:             agt.ID,
+			OwnerPrincipal: agt.OwnerPrincipal,
+			Visibility:     agt.Visibility,
+		}
+	} else {
+		return caller, fmt.Errorf("session %q not found", targetSessionID)
+	}
+	if err := authz.Can(caller, verb, obj); err != nil {
+		return caller, err
+	}
+	return caller, nil
+}
+
+func (m *Manager) SendToSession(ctx context.Context, callerSessionID, sessionID, message string, mode store.DeliveryMode) error {
+	caller, err := m.authorizeSessionToolTarget(callerSessionID, sessionID, authz.VerbWrite)
+	if err != nil {
+		return err
+	}
 	if err := m.daemon.CheckAndRecordRate("api_message", m.cfg.APIMessageLimitHourly); err != nil {
 		return err
 	}
-	_, err := m.Submit(sessionID, mode, "session_send", message, nil)
+	_, err = m.SubmitWithOptions(sessionID, SubmitOptions{
+		Mode:            mode,
+		Source:          "session_send",
+		SenderPrincipal: caller.String(),
+		Content:         message,
+	})
 	return err
 }
 
-func (m *Manager) ListSessionsSummary(ctx context.Context, includeArchived bool) (string, error) {
+func (m *Manager) ListSessionsSummary(ctx context.Context, callerSessionID string, includeArchived bool) (string, error) {
+	caller := m.principalForCallerSession(callerSessionID)
 	rows, err := m.ListSessions(includeArchived)
 	if err != nil {
 		return "", err
 	}
-	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("Sessions (%d):\n", len(rows)))
+	visible := make([]store.SessionIndexRow, 0, len(rows))
 	for _, r := range rows {
+		if authz.Can(caller, authz.VerbRead, authz.Object{
+			Kind:           "session",
+			ID:             r.ID,
+			OwnerPrincipal: r.OwnerPrincipal,
+			Visibility:     r.Visibility,
+		}) == nil {
+			visible = append(visible, r)
+		}
+	}
+	var sb strings.Builder
+	sb.WriteString(fmt.Sprintf("Sessions (%d):\n", len(visible)))
+	for _, r := range visible {
 		sb.WriteString(fmt.Sprintf("- %s | kind=%s | status=%s | settled=%v | model=%s(%s) | runs=%d | cost=$%.4f | title=%q | branch=%s\n",
 			r.ID, r.Kind, r.ActiveStatus, r.IsSettled, r.Model, r.Effort, r.TotalRuns, r.TotalCostUSD, r.Title, r.WorktreeBranch))
 	}
 	return sb.String(), nil
 }
 
-func (m *Manager) InspectSessionSummary(ctx context.Context, sessionID string, tailMessages int) (string, error) {
+func (m *Manager) InspectSessionSummary(ctx context.Context, callerSessionID, sessionID string, tailMessages int) (string, error) {
+	if _, err := m.authorizeSessionToolTarget(callerSessionID, sessionID, authz.VerbRead); err != nil {
+		return "", err
+	}
 	row, msgs, err := m.InspectSession(sessionID, tailMessages)
 	if err != nil {
 		return "", err
 	}
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("Session %s (%s) — kind=%s status=%s settled=%v cwd=%s branch=%s runs=%d cost=$%.4f\n",
-		row.ID, row.Title, row.Kind, row.ActiveStatus, row.IsSettled, row.Cwd, row.WorktreeBranch, row.TotalRuns, row.TotalCostUSD))
+		row.ID, redact.ScrubLogSecrets(row.Title), row.Kind, row.ActiveStatus, row.IsSettled, redact.ScrubLogSecrets(row.Cwd), row.WorktreeBranch, row.TotalRuns, row.TotalCostUSD))
 	for _, msg := range msgs {
 		sb.WriteString(fmt.Sprintf("\n[%s @ %s]\n", msg.Role, msg.CreatedAt))
 		for _, p := range msg.Parts {
 			if p.FunctionCall != nil {
-				sb.WriteString(fmt.Sprintf("  call %s(%s)\n", p.FunctionCall.Name, string(p.FunctionCall.Args)))
+				sb.WriteString(fmt.Sprintf("  call %s(%s)\n", p.FunctionCall.Name, redact.RedactPayloadJSON(string(p.FunctionCall.Args))))
 			} else if p.FunctionResponse != nil {
-				sb.WriteString(fmt.Sprintf("  result %s: %v\n", p.FunctionResponse.Name, p.FunctionResponse.Response["output"]))
+				outVal := p.FunctionResponse.Response["output"]
+				if s, ok := outVal.(string); ok {
+					sb.WriteString(fmt.Sprintf("  result %s: %s\n", p.FunctionResponse.Name, redact.ScrubLogSecrets(s)))
+				} else {
+					sb.WriteString(fmt.Sprintf("  result %s: %v\n", p.FunctionResponse.Name, redact.RedactValue(outVal)))
+				}
 			} else if !p.Thought && p.Text != "" {
-				sb.WriteString(p.Text + "\n")
+				sb.WriteString(redact.ScrubLogSecrets(p.Text) + "\n")
 			}
 		}
 	}
 	return sb.String(), nil
 }
 
-func (m *Manager) CancelSessionRun(ctx context.Context, sessionID string) error {
+func (m *Manager) CancelSessionRun(ctx context.Context, callerSessionID, sessionID string) error {
+	if _, err := m.authorizeSessionToolTarget(callerSessionID, sessionID, authz.VerbWrite); err != nil {
+		return err
+	}
 	return m.CancelRun(sessionID)
 }
 
-func (m *Manager) ArchiveTargetSession(ctx context.Context, sessionID string) error {
+func (m *Manager) ArchiveTargetSession(ctx context.Context, callerSessionID, sessionID string) error {
+	if _, err := m.authorizeSessionToolTarget(callerSessionID, sessionID, authz.VerbWrite); err != nil {
+		return err
+	}
 	return m.ArchiveSession(sessionID)
 }
 
@@ -2418,21 +2583,33 @@ func (m *Manager) TriggerScheduleNow(sc store.Schedule) {
 	}
 
 	parentIdx, err := m.daemon.GetSessionIndex(sc.SessionID)
-	if err != nil || parentIdx.Archived {
+	if err != nil {
+		_ = m.daemon.UpdateScheduleState(sc.ID, "", nowStr, fmt.Sprintf("refused: owning session unavailable (%v)", err))
+		return
+	}
+	if parentIdx.Archived {
+		_ = m.daemon.UpdateScheduleState(sc.ID, "", nowStr, "refused: owning session is archived")
 		return
 	}
 
 	checkStdout := ""
 	if strings.TrimSpace(sc.CheckCmd) != "" {
 		cctx, cancel := context.WithTimeout(m.ctx, 30*time.Second)
-		cmd := exec.CommandContext(cctx, "bash", "-c", sc.CheckCmd)
-		cmd.Dir = parentIdx.Cwd
-		out, cmdErr := cmd.CombinedOutput()
+		out, refused, refuseReason, cmdErr := m.runScheduleCheckCmd(cctx, sc, parentIdx)
 		cancel()
-		checkStdout = strings.TrimSpace(string(out))
+		if refused {
+			_ = m.daemon.UpdateScheduleState(sc.ID, "", nowStr, "refused: "+refuseReason)
+			return
+		}
+		checkStdout = out
 		if cmdErr != nil {
 			failPrompt := fmt.Sprintf("Check %q failed (%v).\n\n<check_output>\n%s\n</check_output>", sc.Name, cmdErr, checkStdout)
-			_, _ = m.Submit(sc.SessionID, store.DeliveryFollowUp, "schedule:"+sc.Name, failPrompt, nil)
+			_, _ = m.SubmitWithOptions(sc.SessionID, SubmitOptions{
+				Mode:            store.DeliveryFollowUp,
+				Source:          "schedule:" + sc.Name,
+				SenderPrincipal: authz.System().String(),
+				Content:         failPrompt,
+			})
 			_ = m.daemon.UpdateScheduleState(sc.ID, "", nowStr, "check_failed")
 			return
 		}

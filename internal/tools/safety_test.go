@@ -17,21 +17,21 @@ type stubSessionController struct {
 func (s *stubSessionController) CreateWorkerSession(ctx context.Context, parentID, title, cwd, prompt, template, model, effort string, worktree bool) (store.SessionMeta, error) {
 	return store.SessionMeta{}, nil
 }
-func (s *stubSessionController) AvailableModelsHint() string   { return s.hint }
+func (s *stubSessionController) AvailableModelsHint() string    { return s.hint }
 func (s *stubSessionController) ProviderKeyFingerprint() string { return s.fp }
-func (s *stubSessionController) SendToSession(ctx context.Context, sessionID, message string, mode store.DeliveryMode) error {
+func (s *stubSessionController) SendToSession(ctx context.Context, callerSessionID, sessionID, message string, mode store.DeliveryMode) error {
 	return nil
 }
-func (s *stubSessionController) ListSessionsSummary(ctx context.Context, includeArchived bool) (string, error) {
+func (s *stubSessionController) ListSessionsSummary(ctx context.Context, callerSessionID string, includeArchived bool) (string, error) {
 	return "", nil
 }
-func (s *stubSessionController) InspectSessionSummary(ctx context.Context, sessionID string, tailMessages int) (string, error) {
+func (s *stubSessionController) InspectSessionSummary(ctx context.Context, callerSessionID, sessionID string, tailMessages int) (string, error) {
 	return "", nil
 }
-func (s *stubSessionController) CancelSessionRun(ctx context.Context, sessionID string) error {
+func (s *stubSessionController) CancelSessionRun(ctx context.Context, callerSessionID, sessionID string) error {
 	return nil
 }
-func (s *stubSessionController) ArchiveTargetSession(ctx context.Context, sessionID string) error {
+func (s *stubSessionController) ArchiveTargetSession(ctx context.Context, callerSessionID, sessionID string) error {
 	return nil
 }
 

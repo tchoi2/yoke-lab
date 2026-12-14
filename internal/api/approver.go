@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/tchoi2/tawl/internal/agentproc"
+	"github.com/tchoi2/tawl/internal/authz"
 	"github.com/tchoi2/tawl/internal/store"
 )
 
@@ -23,7 +24,8 @@ type PeerInfo struct {
 	Transport           string // "unix" | "tcp"
 	UID                 int    // SO_PEERCRED UID on unix (-1 when unknown/TCP)
 	GID                 int    // SO_PEERCRED GID on unix (-1 when unknown/TCP)
-	PID                 int    // SO_PEERCRED PID on unix (0 when unknown/TCP)
+	PID                 int    // SO_PEERCRED / LOCAL_PEERPID PID on unix (0 when unknown/TCP)
+	PeerStartTime       uint64 // Linux /proc/<pid>/stat starttime captured at accept (0 when unavailable)
 	HasPeerCred         bool
 	RemoteAddr          string
 	AuthenticatedBearer bool
@@ -106,6 +108,7 @@ func deriveApproverMeta(r *http.Request) (store.ApprovalResolutionMeta, PeerInfo
 				meta.PeerPID = peer.PID
 			}
 			meta.ApproverID = fmt.Sprintf("unix:uid=%d:pid=%d:surface=%s", peer.UID, meta.PeerPID, surface)
+			meta.ApproverPrincipal = authz.LocalUID(peer.UID).String()
 		} else {
 			meta.ApproverID = fmt.Sprintf("unix:unknown_peer:surface=%s", surface)
 		}
@@ -120,6 +123,7 @@ func deriveApproverMeta(r *http.Request) (store.ApprovalResolutionMeta, PeerInfo
 		remoteHost = "unknown"
 	}
 	meta.ApproverID = fmt.Sprintf("tcp:bearer:remote=%s:surface=%s", remoteHost, surface)
+	meta.ApproverPrincipal = authz.DaemonOwner()
 	return meta, peer
 }
 
@@ -140,7 +144,7 @@ func (s *Server) detectAgentCaller(r *http.Request, peer PeerInfo) (agentID stri
 				dbPIDs = pids
 			}
 		}
-		if aid, why, ok := agentproc.IsAgentProcess(peer.PID, dbPIDs); ok {
+		if aid, why, ok := agentproc.IsAgentProcessPinned(peer.PID, peer.PeerStartTime, dbPIDs); ok {
 			return aid, why, true
 		}
 	}

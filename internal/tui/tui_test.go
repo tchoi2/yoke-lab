@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
@@ -85,10 +86,22 @@ func TestWebUIAndTUISessionSync(t *testing.T) {
 	ts := httptest.NewServer(webSrv.Handler())
 	defer ts.Close()
 
-	// 1. Create a session via the Web UI HTTP form (simulating browser user)
+	// 1. Sign in via one-time login nonce (matching `tawl web`) and create a session via Web UI HTTP form.
+	jar, _ := cookiejar.New(nil)
 	httpClient := &http.Client{
+		Jar:           jar,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error { return http.ErrUseLastResponse },
 	}
+	loginNonce, err := api.NewClient(cfg.SocketPath).MintWebLoginNonce(context.Background())
+	if err != nil {
+		t.Fatalf("MintWebLoginNonce: %v", err)
+	}
+	respLogin, err := httpClient.Get(ts.URL + loginNonce.LoginPath)
+	if err != nil || respLogin.StatusCode != http.StatusSeeOther {
+		t.Fatalf("GET /ui/login failed: %v / %v", respLogin, err)
+	}
+	_ = respLogin.Body.Close()
+
 	createForm := url.Values{
 		"id":    {"web-proj"},
 		"title": {"Web Created Project"},
@@ -144,7 +157,7 @@ func TestWebUIAndTUISessionSync(t *testing.T) {
 	}
 
 	// 4. Fetch the Web UI HTML and verify the TUI turn + model response are synced back in the browser!
-	respIndex, err := http.Get(ts.URL + "/?session=web-proj")
+	respIndex, err := httpClient.Get(ts.URL + "/?session=web-proj")
 	if err != nil {
 		t.Fatal(err)
 	}

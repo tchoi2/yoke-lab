@@ -22,6 +22,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/tchoi2/tawl/internal/adapter"
 	"github.com/tchoi2/tawl/internal/agentproc"
+	"github.com/tchoi2/tawl/internal/authz"
 	"github.com/tchoi2/tawl/internal/c9ingest"
 	"github.com/tchoi2/tawl/internal/config"
 	"github.com/tchoi2/tawl/internal/discovery"
@@ -59,6 +60,27 @@ type Server struct {
 	authToken             string
 	shellBackpressureWait time.Duration
 	shellOutQueueCap      int
+	webLoginMinter        WebLoginNonceMinter
+}
+
+// WebLoginNonce is a single-use, short-lived (60s) login nonce minted over an authenticated
+// human channel (local Unix socket with OS peer credentials or Bearer-authenticated TCP)
+// for `tawl web` -> `GET /ui/login?nonce=<nonce>`.
+type WebLoginNonce struct {
+	Nonce     string `json:"nonce"`
+	ExpiresAt string `json:"expires_at"`
+	TTLSec    int    `json:"ttl_sec"`
+	LoginPath string `json:"login_path"`
+}
+
+// WebLoginNonceMinter mints a single-use Web UI login nonce bound to ownerPrincipal.
+type WebLoginNonceMinter func(ownerPrincipal string) (WebLoginNonce, error)
+
+// SetWebLoginNonceMinter registers the Web UI login nonce minter (wired by web.NewServer).
+func (s *Server) SetWebLoginNonceMinter(fn WebLoginNonceMinter) {
+	s.authMu.Lock()
+	s.webLoginMinter = fn
+	s.authMu.Unlock()
 }
 
 func NewServer(mgr *sessionmanager.Manager, sockPath string) *Server {
@@ -152,6 +174,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/templates", s.handleTemplates)
 	mux.HandleFunc("GET /v1/providers", s.handleProviders)
 	mux.HandleFunc("POST /v1/providers/keys", s.handleSaveProviderKeys)
+	mux.HandleFunc("POST /v1/web/login-nonce", s.handleMintWebLoginNonce)
 	mux.HandleFunc("GET /v1/sessions", s.handleListSessions)
 	mux.HandleFunc("GET /v1/external-sessions", s.handleListExternalSessions)
 	mux.HandleFunc("GET /v1/external-agents", s.handleListExternalAgents)
@@ -211,7 +234,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/resolve/{ref...}", s.handleResolveRef)
 	mux.HandleFunc("POST /v1/hooks/wt/post-create", s.handleHookWTPostCreate)
 	mux.HandleFunc("POST /v1/hooks/wt/pre-remove", s.handleHookWTPreRemove)
-	return s.rejectIngestTokens(mux)
+	return s.rejectIngestTokens(s.derivePrincipalMiddleware(mux))
 }
 
 func (s *Server) StartUnixSocket() error {
@@ -237,6 +260,7 @@ func (s *Server) StartUnixSocket() error {
 			info.UID = int(cred.UID)
 			info.GID = int(cred.GID)
 			info.PID = cred.PID
+			info.PeerStartTime = cred.StartTime
 			info.HasPeerCred = true
 		}
 		return WithPeerInfo(ctx, info)
@@ -269,8 +293,10 @@ func writeErr(w http.ResponseWriter, code int, err error) {
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	p := s.principalFromRequest(r)
 	st := s.mgr.Status()
 	if s.orch != nil {
+		st.LocalIsolation = s.orch.RuntimeIsolation()
 		drivers := s.orch.DriverStatuses()
 		if len(drivers) > 0 {
 			st.SandboxDrivers = make([]sessionmanager.SandboxDriverStatus, 0, len(drivers))
@@ -287,9 +313,35 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if ds := s.mgr.DaemonStore(); ds != nil {
+		if agents, aerr := ds.ListAgents(store.AgentFilter{IncludeRetired: false}); aerr == nil {
+			i1Count := 0
+			for _, agt := range agents {
+				if authz.Can(p, authz.VerbRead, agentAuthzObject(agt)) != nil {
+					continue
+				}
+				det, derr := ds.GetAgentDetail(agt.ID)
+				if derr != nil {
+					continue
+				}
+				if det.Environment != nil && det.Environment.Kind == store.EnvKindRemoteSandbox {
+					continue
+				}
+				iso := "I1"
+				if det.Mount != nil && strings.TrimSpace(det.Mount.IsolationLevel) != "" {
+					iso = strings.ToUpper(strings.TrimSpace(det.Mount.IsolationLevel))
+				}
+				if iso == "I0" || iso == "I1" {
+					i1Count++
+				}
+			}
+			st.I1AgentCount = i1Count
+		}
 		if rows, err := ds.ListRemoteAgentsForReconcile(); err == nil {
 			for _, row := range rows {
 				if row.Environment.State != "reap_pending" {
+					continue
+				}
+				if authz.Can(p, authz.VerbRead, agentAuthzObject(row.Agent)) != nil {
 					continue
 				}
 				st.ReapPendingEnvironments = append(st.ReapPendingEnvironments, sessionmanager.ReapPendingEnvironment{
@@ -306,6 +358,9 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		}
 		if errRows, err := ds.ListRemoteEnvironmentsWithErrors(); err == nil {
 			for _, row := range errRows {
+				if authz.Can(p, authz.VerbRead, agentAuthzObject(row.Agent)) != nil {
+					continue
+				}
 				degradedSince := ""
 				if row.Environment.State == "degraded" {
 					if s.orch != nil {
@@ -338,11 +393,18 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if notices, err := ds.ListWorkLostNotices("", 50); err == nil && len(notices) > 0 {
-			for i := range notices {
-				notices[i].Error = scrubLogSecrets(notices[i].Error)
+			filtered := make([]store.WorkLostNotice, 0, len(notices))
+			for _, n := range notices {
+				if !s.canReadAgentID(p, n.AgentID) {
+					continue
+				}
+				n.Error = scrubLogSecrets(n.Error)
+				filtered = append(filtered, n)
 			}
-			st.WorkLostCount = len(notices)
-			st.WorkLostNotices = notices
+			if len(filtered) > 0 {
+				st.WorkLostCount = len(filtered)
+				st.WorkLostNotices = filtered
+			}
 		}
 		if holds, err := ds.ListAgentHolds(); err == nil && len(holds) > 0 {
 			st.HeldAgents = make([]sessionmanager.HeldAgentStatus, 0, len(holds))
@@ -350,10 +412,15 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 				name := ""
 				state := string(store.AgentStateHeld)
 				if agt, aerr := ds.GetAgent(h.AgentID); aerr == nil {
+					if authz.Can(p, authz.VerbRead, agentAuthzObject(agt)) != nil {
+						continue
+					}
 					name = agt.Name
 					if agt.State != "" {
 						state = string(agt.State)
 					}
+				} else if !p.IsSystem() {
+					continue
 				}
 				st.HeldAgents = append(st.HeldAgents, sessionmanager.HeldAgentStatus{
 					AgentID:     h.AgentID,
@@ -372,6 +439,17 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleOrphanSandboxes(w http.ResponseWriter, r *http.Request) {
+	p := s.principalFromRequest(r)
+	if authz.Can(p, authz.VerbRead, authz.Object{
+		Kind:           "sandboxes",
+		OwnerPrincipal: authz.DaemonOwner(),
+		Visibility:     authz.VisibilityPrivate,
+	}) != nil {
+		writeJSON(w, http.StatusOK, orchestrator.OrphanScanReport{
+			Orphans: []orchestrator.OrphanSandbox{},
+		})
+		return
+	}
 	if s.orch == nil {
 		writeJSON(w, http.StatusOK, orchestrator.OrphanScanReport{
 			Orphans: []orchestrator.OrphanSandbox{},
@@ -418,7 +496,73 @@ type SaveProviderKeysResponse struct {
 	Verified  []string                  `json:"verified,omitempty"`
 }
 
+// HandleSaveProviderKeys exposes the provider-key verification and save handler for
+// same-origin authenticated Web UI routes (after they verify human UI session + CSRF).
+func (s *Server) HandleSaveProviderKeys(w http.ResponseWriter, r *http.Request) {
+	s.handleSaveProviderKeys(w, r)
+}
+
+func (s *Server) handleMintWebLoginNonce(w http.ResponseWriter, r *http.Request) {
+	peer := peerInfoForRequest(r)
+	if peer.Transport == "unix" {
+		if unixPeerCredUnavailable(peer) {
+			writeJSON(w, http.StatusForbidden, map[string]string{
+				"error": "forbidden: Unix socket peer credentials unavailable on this host; use TCP with Authorization: Bearer",
+				"code":  "peercred_unavailable",
+			})
+			return
+		}
+	} else {
+		if !peer.AuthenticatedBearer && !s.hasValidBearerToken(r) {
+			writeErr(w, http.StatusUnauthorized, fmt.Errorf("unauthorized: minting a web login nonce over TCP requires Authorization: Bearer"))
+			return
+		}
+	}
+	p := s.principalFromRequest(r)
+	if p.IsAgent() {
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error": "forbidden: agent callers cannot mint Web UI login nonces",
+			"code":  "agent_forbidden",
+		})
+		return
+	}
+	owner := p.EffectiveOwner()
+	if owner == "" {
+		writeErr(w, http.StatusForbidden, fmt.Errorf("%w: cannot determine human owner principal", authz.ErrForbidden))
+		return
+	}
+	s.authMu.RLock()
+	minter := s.webLoginMinter
+	s.authMu.RUnlock()
+	if minter == nil {
+		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("web UI login nonce minter is not configured"))
+		return
+	}
+	res, err := minter(owner)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, res)
+}
+
 func (s *Server) handleSaveProviderKeys(w http.ResponseWriter, r *http.Request) {
+	peer := peerInfoForRequest(r)
+	if unixPeerCredUnavailable(peer) {
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error": "forbidden: Unix socket peer credentials unavailable on this host; use TCP with Authorization: Bearer or run 'tawl web'",
+			"code":  "peercred_unavailable",
+		})
+		return
+	}
+	if p := s.principalFromRequest(r); p.IsAgent() {
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error": "forbidden: agent callers cannot modify provider keys",
+			"code":  "agent_forbidden",
+		})
+		return
+	}
 	var req SaveProviderKeysRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
@@ -471,19 +615,32 @@ func (s *Server) handleSaveProviderKeys(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
+	p := s.principalFromRequest(r)
 	incArch := r.URL.Query().Get("archived") == "1" || r.URL.Query().Get("archived") == "true"
 	rows, err := s.mgr.ListSessions(incArch)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	if rows == nil {
-		rows = []store.SessionIndexRow{}
+	visible := make([]store.SessionIndexRow, 0, len(rows))
+	for _, row := range rows {
+		if authz.Can(p, authz.VerbRead, sessionAuthzObject(row)) == nil {
+			visible = append(visible, row)
+		}
 	}
-	writeJSON(w, http.StatusOK, rows)
+	writeJSON(w, http.StatusOK, visible)
 }
 
 func (s *Server) handleListExternalSessions(w http.ResponseWriter, r *http.Request) {
+	p := s.principalFromRequest(r)
+	if authz.Can(p, authz.VerbRead, authz.Object{
+		Kind:           "external_sessions",
+		OwnerPrincipal: authz.DaemonOwner(),
+		Visibility:     authz.VisibilityPrivate,
+	}) != nil {
+		writeJSON(w, http.StatusOK, []discovery.ExternalSession{})
+		return
+	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -498,13 +655,29 @@ func (s *Server) handleListExternalSessions(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
+	p := s.principalFromRequest(r)
+	if !p.IsSystem() && p.EffectiveOwner() == "" {
+		writeErr(w, http.StatusForbidden, fmt.Errorf("%w: unresolved agent principal cannot create sessions", authz.ErrForbidden))
+		return
+	}
 	var req sessionmanager.CreateSessionReq
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	if parentID := strings.TrimSpace(req.ParentSessionID); parentID != "" {
+		if _, ok := s.resolveSession(w, r, parentID, authz.VerbWrite); !ok {
+			return
+		}
+	}
+	req.OwnerPrincipal = p.EffectiveOwner()
+	req.SenderPrincipal = p.String()
 	meta, err := s.mgr.CreateSession(req, false)
 	if err != nil {
+		if errors.Is(err, sessionmanager.ErrSessionExists) {
+			writeErr(w, http.StatusConflict, err)
+			return
+		}
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
@@ -531,7 +704,11 @@ type InspectResponse struct {
 }
 
 func (s *Server) handleInspectSession(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
+	row, ok := s.resolveSession(w, r, r.PathValue("id"), authz.VerbRead)
+	if !ok {
+		return
+	}
+	id := row.ID
 	tail := 50
 	if t, err := strconv.Atoi(r.URL.Query().Get("tail")); err == nil && t > 0 {
 		tail = t
@@ -562,7 +739,11 @@ func (s *Server) handleInspectSession(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePatchSessionMeta(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
+	sesRow, ok := s.resolveSession(w, r, r.PathValue("id"), authz.VerbWrite)
+	if !ok {
+		return
+	}
+	id := sesRow.ID
 	var patch sessionmanager.SessionMetaPatch
 	if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
@@ -577,7 +758,11 @@ func (s *Server) handlePatchSessionMeta(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handlePatchSessionConfig(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
+	sesRow, ok := s.resolveSession(w, r, r.PathValue("id"), authz.VerbWrite)
+	if !ok {
+		return
+	}
+	id := sesRow.ID
 	var patch sessionmanager.SessionConfigPatch
 	if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
@@ -602,7 +787,12 @@ type SubmitRequest struct {
 }
 
 func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
+	sesRow, ok := s.resolveSession(w, r, r.PathValue("id"), authz.VerbWrite)
+	if !ok {
+		return
+	}
+	id := sesRow.ID
+	p := s.principalFromRequest(r)
 	var req SubmitRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
@@ -627,11 +817,12 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		src = "api"
 	}
 	res, err := s.mgr.SubmitWithResult(id, sessionmanager.SubmitOptions{
-		Mode:           req.DeliveryMode,
-		Source:         src,
-		Content:        req.Content,
-		IdempotencyKey: req.IdempotencyKey,
-		DedupeKey:      req.DedupeKey,
+		Mode:            req.DeliveryMode,
+		Source:          src,
+		SenderPrincipal: p.String(),
+		Content:         req.Content,
+		IdempotencyKey:  req.IdempotencyKey,
+		DedupeKey:       req.DedupeKey,
 	})
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
@@ -647,7 +838,11 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSteerSubmission(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
+	sesRow, ok := s.resolveSession(w, r, r.PathValue("id"), authz.VerbWrite)
+	if !ok {
+		return
+	}
+	id := sesRow.ID
 	subID, err := strconv.ParseInt(r.PathValue("subID"), 10, 64)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
@@ -661,7 +856,11 @@ func (s *Server) handleSteerSubmission(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleWithdrawSubmission(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
+	sesRow, ok := s.resolveSession(w, r, r.PathValue("id"), authz.VerbWrite)
+	if !ok {
+		return
+	}
+	id := sesRow.ID
 	subID, err := strconv.ParseInt(r.PathValue("subID"), 10, 64)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
@@ -675,7 +874,11 @@ func (s *Server) handleWithdrawSubmission(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
+	sesRow, ok := s.resolveSession(w, r, r.PathValue("id"), authz.VerbWrite)
+	if !ok {
+		return
+	}
+	id := sesRow.ID
 	if err := s.mgr.ResumeSession(id); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
@@ -684,7 +887,11 @@ func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
+	sesRow, ok := s.resolveSession(w, r, r.PathValue("id"), authz.VerbWrite)
+	if !ok {
+		return
+	}
+	id := sesRow.ID
 	if err := s.mgr.CancelRun(id); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
@@ -693,7 +900,11 @@ func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCompact(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
+	sesRow, ok := s.resolveSession(w, r, r.PathValue("id"), authz.VerbWrite)
+	if !ok {
+		return
+	}
+	id := sesRow.ID
 	var req struct {
 		Mode string `json:"mode"`
 	}
@@ -706,7 +917,11 @@ func (s *Server) handleCompact(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleArchive(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
+	sesRow, ok := s.resolveSession(w, r, r.PathValue("id"), authz.VerbWrite)
+	if !ok {
+		return
+	}
+	id := sesRow.ID
 	if err := s.mgr.ArchiveSession(id); err != nil {
 		writeErr(w, http.StatusConflict, err)
 		return
@@ -715,7 +930,11 @@ func (s *Server) handleArchive(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
+	sesRow, ok := s.resolveSession(w, r, r.PathValue("id"), authz.VerbRead)
+	if !ok {
+		return
+	}
+	id := sesRow.ID
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
@@ -751,19 +970,44 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListSchedules(w http.ResponseWriter, r *http.Request) {
+	p := s.principalFromRequest(r)
 	sid := r.URL.Query().Get("session_id")
 	list, err := s.mgr.DaemonStore().ListSchedules(sid)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	if list == nil {
-		list = []store.Schedule{}
+	visible := make([]store.Schedule, 0, len(list))
+	for _, sc := range list {
+		if authz.Can(p, authz.VerbRead, authz.Object{
+			Kind:           "schedule",
+			ID:             sc.ID,
+			OwnerPrincipal: sc.OwnerPrincipal,
+			Visibility:     authz.VisibilityPrivate,
+		}) == nil {
+			visible = append(visible, sc)
+		}
 	}
-	writeJSON(w, http.StatusOK, list)
+	writeJSON(w, http.StatusOK, visible)
 }
 
 func (s *Server) handleAddSchedule(w http.ResponseWriter, r *http.Request) {
+	peer := peerInfoForRequest(r)
+	if unixPeerCredUnavailable(peer) {
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error": "forbidden: Unix socket peer credentials unavailable on this host; use TCP with Authorization: Bearer or run 'tawl web'",
+			"code":  "peercred_unavailable",
+		})
+		return
+	}
+	p := s.principalFromRequest(r)
+	if p.IsAgent() {
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error": "forbidden: agent callers cannot create schedules",
+			"code":  "agent_forbidden",
+		})
+		return
+	}
 	var sc store.Schedule
 	if err := json.NewDecoder(r.Body).Decode(&sc); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
@@ -773,6 +1017,13 @@ func (s *Server) handleAddSchedule(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("session_id and name are required"))
 		return
 	}
+	sesRow, ok := s.resolveSession(w, r, sc.SessionID, authz.VerbWrite)
+	if !ok {
+		return
+	}
+	sc.SessionID = sesRow.ID
+	// Owner is always server-derived (never client-supplied).
+	sc.OwnerPrincipal = p.EffectiveOwner()
 	if sc.ID == "" {
 		sc.ID = "sch_" + strings.ReplaceAll(uuid.NewString()[:8], "-", "")
 	}
@@ -785,7 +1036,37 @@ func (s *Server) handleAddSchedule(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteSchedule(w http.ResponseWriter, r *http.Request) {
+	peer := peerInfoForRequest(r)
+	if unixPeerCredUnavailable(peer) {
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error": "forbidden: Unix socket peer credentials unavailable on this host; use TCP with Authorization: Bearer or run 'tawl web'",
+			"code":  "peercred_unavailable",
+		})
+		return
+	}
+	p := s.principalFromRequest(r)
+	if p.IsAgent() {
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error": "forbidden: agent callers cannot delete schedules",
+			"code":  "agent_forbidden",
+		})
+		return
+	}
 	id := r.PathValue("id")
+	if sc, err := s.mgr.DaemonStore().GetSchedule(id); err == nil {
+		if aerr := authz.Can(p, authz.VerbWrite, authz.Object{
+			Kind:           "schedule",
+			ID:             sc.ID,
+			OwnerPrincipal: sc.OwnerPrincipal,
+			Visibility:     authz.VisibilityPrivate,
+		}); aerr != nil {
+			writeErr(w, http.StatusForbidden, aerr)
+			return
+		}
+	} else if !errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
 	if err := s.mgr.DaemonStore().DeleteSchedule(id); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
@@ -795,6 +1076,8 @@ func (s *Server) handleDeleteSchedule(w http.ResponseWriter, r *http.Request) {
 
 func writeStoreErr(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, authz.ErrForbidden), errors.Is(err, store.ErrApprovalForbidden):
+		writeErr(w, http.StatusForbidden, err)
 	case errors.Is(err, store.ErrNotFound):
 		writeErr(w, http.StatusNotFound, err)
 	case errors.Is(err, store.ErrExactTargetRequired),
@@ -818,20 +1101,13 @@ func writeStoreErr(w http.ResponseWriter, err error) {
 	}
 }
 
-func (s *Server) resolveAgentID(w http.ResponseWriter, raw string, requireExact bool) (string, bool) {
-	agt, err := s.mgr.ResolveAgentTarget(raw, store.ResolveAgentTargetOpts{RequireExact: requireExact})
-	if err != nil {
-		writeStoreErr(w, err)
-		return "", false
-	}
-	return agt.ID, true
-}
-
 func writeOrchestratorErr(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, store.ErrLeaseLost):
 		writeErr(w, http.StatusServiceUnavailable, err)
-	case errors.Is(err, store.ErrSpawnForbidden):
+	case errors.Is(err, authz.ErrForbidden),
+		errors.Is(err, store.ErrSpawnForbidden),
+		errors.Is(err, store.ErrApprovalForbidden):
 		writeErr(w, http.StatusForbidden, err)
 	case errors.Is(err, store.ErrMaxDepthExceeded),
 		errors.Is(err, store.ErrFanoutExceeded),
@@ -1044,22 +1320,38 @@ type RetireAgentRequest struct {
 }
 
 func (s *Server) handleListExternalAgents(w http.ResponseWriter, r *http.Request) {
+	p := s.principalFromRequest(r)
 	views, err := s.mgr.ListActiveExternalProcesses()
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	if views == nil {
-		views = []store.ExternalProcessView{}
+	visible := make([]store.ExternalProcessView, 0, len(views))
+	for _, v := range views {
+		if s.canReadAgentID(p, v.AgentID) {
+			visible = append(visible, v)
+		}
 	}
-	writeJSON(w, http.StatusOK, views)
+	writeJSON(w, http.StatusOK, visible)
 }
 
 func (s *Server) handleRegisterAgent(w http.ResponseWriter, r *http.Request) {
+	p := s.principalFromRequest(r)
+	if !p.IsSystem() && p.EffectiveOwner() == "" {
+		writeErr(w, http.StatusForbidden, fmt.Errorf("%w: unresolved agent principal cannot spawn or register agents", authz.ErrForbidden))
+		return
+	}
 	var req CreateAgentRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
+	}
+	if parentID := strings.TrimSpace(req.ParentID); parentID != "" {
+		resolvedParent, ok := s.resolveAgentID(w, r, parentID, false, authz.VerbWrite)
+		if !ok {
+			return
+		}
+		req.ParentID = resolvedParent
 	}
 	origin := strings.ToLower(strings.TrimSpace(req.Origin))
 	if req.Managed || origin == store.AgentOriginManaged {
@@ -1076,30 +1368,33 @@ func (s *Server) handleRegisterAgent(w http.ResponseWriter, r *http.Request) {
 			workDir = strings.TrimSpace(req.Cwd)
 		}
 		res, err := s.orch.SpawnManagedAgent(r.Context(), orchestrator.SpawnRequest{
-			ID:             req.ID,
-			Name:           req.Name,
-			Kind:           req.Kind,
-			SpecRef:        req.SpecRef,
-			Harness:        req.Harness,
-			ParentID:       req.ParentID,
-			Charter:        req.Charter,
-			WorkDir:        workDir,
-			WorktreePath:   strings.TrimSpace(req.WorktreePath),
-			BudgetUSD:      req.BudgetUSD,
-			Prompt:         req.Prompt,
-			SenderID:       req.SenderID,
-			IdempotencyKey: req.IdempotencyKey,
-			IsolationLevel: req.IsolationLevel,
-			AccessMode:     req.AccessMode,
-			RWPaths:        req.RWPaths,
-			ROPaths:        req.ROPaths,
-			DeniedPaths:    req.DeniedPaths,
-			StrictSecurity: req.StrictSecurity,
-			AllowAdvisory:  req.AllowAdvisory,
-			Remote:         req.Remote,
-			DriverName:     req.Driver,
-			EgressProfile:  req.EgressProfile,
-			RepoRef:        req.RepoRef,
+			ID:              req.ID,
+			Name:            req.Name,
+			Kind:            req.Kind,
+			SpecRef:         req.SpecRef,
+			Harness:         req.Harness,
+			ParentID:        req.ParentID,
+			Charter:         req.Charter,
+			WorkDir:         workDir,
+			WorktreePath:    strings.TrimSpace(req.WorktreePath),
+			BudgetUSD:       req.BudgetUSD,
+			Prompt:          req.Prompt,
+			SenderID:        req.SenderID,
+			SenderPrincipal: p.String(),
+			OwnerPrincipal:  p.EffectiveOwner(),
+			Visibility:      req.Visibility,
+			IdempotencyKey:  req.IdempotencyKey,
+			IsolationLevel:  req.IsolationLevel,
+			AccessMode:      req.AccessMode,
+			RWPaths:         req.RWPaths,
+			ROPaths:         req.ROPaths,
+			DeniedPaths:     req.DeniedPaths,
+			StrictSecurity:  req.StrictSecurity,
+			AllowAdvisory:   req.AllowAdvisory,
+			Remote:          req.Remote,
+			DriverName:      req.Driver,
+			EgressProfile:   req.EgressProfile,
+			RepoRef:         req.RepoRef,
 		})
 		if err != nil {
 			writeOrchestratorErr(w, err)
@@ -1118,7 +1413,9 @@ func (s *Server) handleRegisterAgent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("invalid origin %q (expected external|managed)", req.Origin))
 		return
 	}
-	detail, err := s.mgr.RegisterExternalAgent(req.RegisterExternalAgentReq)
+	extReq := req.RegisterExternalAgentReq
+	extReq.OwnerPrincipal = p.EffectiveOwner()
+	detail, err := s.mgr.RegisterExternalAgent(extReq)
 	if err != nil {
 		writeStoreErr(w, err)
 		return
@@ -1127,7 +1424,7 @@ func (s *Server) handleRegisterAgent(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpdateExternalAgent(w http.ResponseWriter, r *http.Request) {
-	id, ok := s.resolveAgentID(w, r.PathValue("id"), false)
+	id, ok := s.resolveAgentID(w, r, r.PathValue("id"), false, authz.VerbWrite)
 	if !ok {
 		return
 	}
@@ -1149,7 +1446,7 @@ func (s *Server) handleAgentInbox(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("orchestrator is not configured"))
 		return
 	}
-	id, ok := s.resolveAgentID(w, r.PathValue("id"), false)
+	id, ok := s.resolveAgentID(w, r, r.PathValue("id"), false, authz.VerbWrite)
 	if !ok {
 		return
 	}
@@ -1159,6 +1456,8 @@ func (s *Server) handleAgentInbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.AgentID = id
+	// Always derive sender_principal from the server-verified caller principal (body sender_id is display-only).
+	req.SenderPrincipal = s.principalFromRequest(r).String()
 	res, err := s.orch.DeliverInbox(r.Context(), req)
 	if err != nil {
 		writeOrchestratorErr(w, err)
@@ -1172,7 +1471,7 @@ func (s *Server) handleAgentSteer(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("orchestrator is not configured"))
 		return
 	}
-	id, ok := s.resolveAgentID(w, r.PathValue("id"), false)
+	id, ok := s.resolveAgentID(w, r, r.PathValue("id"), false, authz.VerbWrite)
 	if !ok {
 		return
 	}
@@ -1186,13 +1485,14 @@ func (s *Server) handleAgentSteer(w http.ResponseWriter, r *http.Request) {
 		body = req.Content
 	}
 	res, err := s.orch.DeliverInbox(r.Context(), orchestrator.InboxDeliverRequest{
-		AgentID:        id,
-		SenderID:       req.SenderID,
-		Mode:           "steer",
-		Urgency:        "immediate",
-		Body:           body,
-		IdempotencyKey: req.IdempotencyKey,
-		CreateTask:     req.CreateTask,
+		AgentID:         id,
+		SenderID:        req.SenderID,
+		SenderPrincipal: s.principalFromRequest(r).String(),
+		Mode:            "steer",
+		Urgency:         "immediate",
+		Body:            body,
+		IdempotencyKey:  req.IdempotencyKey,
+		CreateTask:      req.CreateTask,
 	})
 	if err != nil {
 		writeOrchestratorErr(w, err)
@@ -1206,7 +1506,7 @@ func (s *Server) handleAgentWake(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("orchestrator is not configured"))
 		return
 	}
-	id, ok := s.resolveAgentID(w, r.PathValue("id"), false)
+	id, ok := s.resolveAgentID(w, r, r.PathValue("id"), false, authz.VerbWrite)
 	if !ok {
 		return
 	}
@@ -1218,6 +1518,7 @@ func (s *Server) handleAgentWake(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	req.AgentID = id
+	req.SenderPrincipal = s.principalFromRequest(r).String()
 	res, err := s.orch.Wake(r.Context(), req)
 	if err != nil {
 		writeOrchestratorErr(w, err)
@@ -1231,7 +1532,7 @@ func (s *Server) handleAgentRollover(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("orchestrator is not configured"))
 		return
 	}
-	id, ok := s.resolveAgentID(w, r.PathValue("id"), false)
+	id, ok := s.resolveAgentID(w, r, r.PathValue("id"), false, authz.VerbWrite)
 	if !ok {
 		return
 	}
@@ -1252,7 +1553,7 @@ func (s *Server) handleAgentRollover(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListAgentSessions(w http.ResponseWriter, r *http.Request) {
-	id, ok := s.resolveAgentID(w, r.PathValue("id"), false)
+	id, ok := s.resolveAgentID(w, r, r.PathValue("id"), false, authz.VerbRead)
 	if !ok {
 		return
 	}
@@ -1284,16 +1585,7 @@ func scrubLogSecrets(s string) string {
 }
 
 func isSensitiveLogKey(k string) bool {
-	low := strings.ToLower(strings.TrimSpace(k))
-	for _, needle := range []string{
-		"token", "secret", "password", "api_key", "apikey", "authorization",
-		"credential", "private_key", "bundle_path", "session_db_path", "driver_env", "env", "hold_id",
-	} {
-		if strings.Contains(low, needle) {
-			return true
-		}
-	}
-	return false
+	return redact.IsSensitiveKey(k)
 }
 
 // redactAgentStreamEvent applies the exact same secret/env/hold_id/bundle-path redaction
@@ -1308,45 +1600,11 @@ func redactAgentStreamEvent(ev orchestrator.AgentStreamEvent) orchestrator.Agent
 }
 
 func redactLogValue(v any) any {
-	switch tv := v.(type) {
-	case map[string]any:
-		out := make(map[string]any, len(tv))
-		for k, val := range tv {
-			if isSensitiveLogKey(k) {
-				out[k] = "[redacted]"
-			} else {
-				out[k] = redactLogValue(val)
-			}
-		}
-		return out
-	case []any:
-		out := make([]any, len(tv))
-		for i, item := range tv {
-			out[i] = redactLogValue(item)
-		}
-		return out
-	case string:
-		return scrubLogSecrets(tv)
-	default:
-		return v
-	}
+	return redact.RedactValue(v)
 }
 
 func redactPayloadJSON(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || trimmed == "{}" {
-		return trimmed
-	}
-	var parsed any
-	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
-		return scrubLogSecrets(trimmed)
-	}
-	redacted := redactLogValue(parsed)
-	b, err := json.Marshal(redacted)
-	if err != nil {
-		return scrubLogSecrets(trimmed)
-	}
-	return string(b)
+	return redact.RedactPayloadJSON(raw)
 }
 
 func formatLogMessageText(parts []store.MessagePart) string {
@@ -1373,7 +1631,7 @@ func formatLogMessageText(parts []store.MessagePart) string {
 }
 
 func (s *Server) handleAgentLogs(w http.ResponseWriter, r *http.Request) {
-	id, ok := s.resolveAgentID(w, r.PathValue("id"), false)
+	id, ok := s.resolveAgentID(w, r, r.PathValue("id"), false, authz.VerbRead)
 	if !ok {
 		return
 	}
@@ -1520,7 +1778,7 @@ func (s *Server) handleAgentEventsSSE(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 		return
 	}
-	id, ok := s.resolveAgentID(w, r.PathValue("id"), false)
+	id, ok := s.resolveAgentID(w, r, r.PathValue("id"), false, authz.VerbRead)
 	if !ok {
 		return
 	}
@@ -1630,7 +1888,7 @@ func (s *Server) handleAgentPrewarm(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("orchestrator is not configured"))
 		return
 	}
-	id, ok := s.resolveAgentID(w, r.PathValue("id"), false)
+	id, ok := s.resolveAgentID(w, r, r.PathValue("id"), false, authz.VerbWrite)
 	if !ok {
 		return
 	}
@@ -1651,7 +1909,7 @@ func (s *Server) handleAgentKeepAlive(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("orchestrator is not configured"))
 		return
 	}
-	id, ok := s.resolveAgentID(w, r.PathValue("id"), false)
+	id, ok := s.resolveAgentID(w, r, r.PathValue("id"), false, authz.VerbWrite)
 	if !ok {
 		return
 	}
@@ -1675,7 +1933,7 @@ func (s *Server) handleAgentKeepAliveRelease(w http.ResponseWriter, r *http.Requ
 		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("orchestrator is not configured"))
 		return
 	}
-	id, ok := s.resolveAgentID(w, r.PathValue("id"), false)
+	id, ok := s.resolveAgentID(w, r, r.PathValue("id"), false, authz.VerbWrite)
 	if !ok {
 		return
 	}
@@ -1707,7 +1965,7 @@ func (s *Server) handleAgentInterrupt(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("orchestrator is not configured"))
 		return
 	}
-	id, ok := s.resolveAgentID(w, r.PathValue("id"), true)
+	id, ok := s.resolveAgentID(w, r, r.PathValue("id"), true, authz.VerbWrite)
 	if !ok {
 		return
 	}
@@ -1734,7 +1992,7 @@ func (s *Server) handleAgentTerminate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("orchestrator is not configured"))
 		return
 	}
-	id, ok := s.resolveAgentID(w, r.PathValue("id"), true)
+	id, ok := s.resolveAgentID(w, r, r.PathValue("id"), true, authz.VerbWrite)
 	if !ok {
 		return
 	}
@@ -1747,6 +2005,14 @@ func (s *Server) handleAgentTerminate(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleCancelTask(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if t, gerr := s.mgr.DaemonStore().GetTask(id); gerr == nil {
+		if agt, aerr := s.mgr.DaemonStore().GetAgent(t.AgentID); aerr == nil {
+			if cerr := authz.Can(s.principalFromRequest(r), authz.VerbWrite, agentAuthzObject(agt)); cerr != nil {
+				writeErr(w, http.StatusForbidden, cerr)
+				return
+			}
+		}
+	}
 	var task store.Task
 	var err error
 	if s.orch != nil {
@@ -1762,6 +2028,7 @@ func (s *Server) handleCancelTask(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListApprovals(w http.ResponseWriter, r *http.Request) {
+	p := s.principalFromRequest(r)
 	q := r.URL.Query()
 	openOnly := !(q.Get("all") == "1" || q.Get("all") == "true")
 	limit := 100
@@ -1775,18 +2042,29 @@ func (s *Server) handleListApprovals(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	if list == nil {
-		list = []store.Approval{}
-	}
-	peer := peerInfoForRequest(r)
-	_, _, isAgent := s.detectAgentCaller(r, peer)
-	if isAgent || unixPeerCredUnavailable(peer) {
-		for i := range list {
-			list[i].Nonce = ""
-			list[i].AdapterRequestID = ""
+	visible := make([]store.Approval, 0, len(list))
+	for _, app := range list {
+		vis := authz.VisibilityPrivate
+		if agt, aerr := s.mgr.DaemonStore().GetAgent(app.AgentID); aerr == nil {
+			vis = agt.Visibility
+		}
+		if authz.Can(p, authz.VerbRead, authz.Object{
+			Kind:           "approval",
+			ID:             app.Nonce,
+			OwnerPrincipal: app.OwnerPrincipal,
+			Visibility:     vis,
+		}) == nil {
+			visible = append(visible, app)
 		}
 	}
-	writeJSON(w, http.StatusOK, list)
+	peer := peerInfoForRequest(r)
+	if p.IsAgent() || unixPeerCredUnavailable(peer) {
+		for i := range visible {
+			visible[i].Nonce = ""
+			visible[i].AdapterRequestID = ""
+		}
+	}
+	writeJSON(w, http.StatusOK, visible)
 }
 
 func (s *Server) handleResolveApproval(w http.ResponseWriter, r *http.Request) {
@@ -1798,15 +2076,17 @@ func (s *Server) handleResolveApproval(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	if agentID, reason, isAgent := s.detectAgentCaller(r, peer); isAgent {
+	p := s.principalFromRequest(r)
+	if p.IsAgent() {
 		writeJSON(w, http.StatusForbidden, map[string]string{
 			"error":    "approver_is_agent",
 			"code":     "approver_is_agent",
-			"agent_id": agentID,
-			"reason":   reason,
+			"agent_id": p.ID,
+			"reason":   p.Reason,
 		})
 		return
 	}
+	meta.ApproverPrincipal = p.String()
 	var req ResolveApprovalRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
@@ -1830,7 +2110,7 @@ func (s *Server) handleResolveApproval(w http.ResponseWriter, r *http.Request) {
 				body += " " + strings.TrimSpace(text)
 			}
 			_, _ = s.mgr.DaemonStore().EnqueueInboxAndScheduleWake(store.EnqueueInboxReq{
-				AgentID: app.AgentID, SenderID: app.ApproverID, Mode: "follow_up", Urgency: "immediate",
+				AgentID: app.AgentID, SenderID: app.ApproverID, SenderPrincipal: app.ApproverPrincipal, Mode: "follow_up", Urgency: "immediate",
 				IdempotencyKey: "approval:" + app.Nonce, Body: body,
 			}, now)
 		}
@@ -1843,7 +2123,7 @@ func (s *Server) handleResolveApproval(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRetireAgent(w http.ResponseWriter, r *http.Request) {
-	id, ok := s.resolveAgentID(w, r.PathValue("id"), true)
+	id, ok := s.resolveAgentID(w, r, r.PathValue("id"), true, authz.VerbWrite)
 	if !ok {
 		return
 	}
@@ -1883,7 +2163,7 @@ func (s *Server) handleDiffAgentWorkspace(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("orchestrator is not configured"))
 		return
 	}
-	id, ok := s.resolveAgentID(w, r.PathValue("id"), false)
+	id, ok := s.resolveAgentID(w, r, r.PathValue("id"), false, authz.VerbRead)
 	if !ok {
 		return
 	}
@@ -2042,7 +2322,7 @@ func (s *Server) handlePromoteAgentWorkspace(w http.ResponseWriter, r *http.Requ
 		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("orchestrator is not configured"))
 		return
 	}
-	agentID, ok := s.resolveAgentID(w, r.PathValue("id"), true)
+	agentID, ok := s.resolveAgentID(w, r, r.PathValue("id"), true, authz.VerbWrite)
 	if !ok {
 		return
 	}
@@ -2097,7 +2377,7 @@ func (s *Server) handleAcquireAgentHold(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("orchestrator is not configured"))
 		return
 	}
-	id, ok := s.resolveAgentID(w, r.PathValue("id"), true)
+	id, ok := s.resolveAgentID(w, r, r.PathValue("id"), true, authz.VerbWrite)
 	if !ok {
 		return
 	}
@@ -2122,7 +2402,7 @@ func (s *Server) handleHeartbeatAgentHold(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("orchestrator is not configured"))
 		return
 	}
-	id, ok := s.resolveAgentID(w, r.PathValue("id"), true)
+	id, ok := s.resolveAgentID(w, r, r.PathValue("id"), true, authz.VerbWrite)
 	if !ok {
 		return
 	}
@@ -2144,7 +2424,7 @@ func (s *Server) handleReleaseAgentHold(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("orchestrator is not configured"))
 		return
 	}
-	id, ok := s.resolveAgentID(w, r.PathValue("id"), true)
+	id, ok := s.resolveAgentID(w, r, r.PathValue("id"), true, authz.VerbWrite)
 	if !ok {
 		return
 	}
@@ -2174,10 +2454,11 @@ func (s *Server) handleReleaseAgentHold(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
+	p := s.principalFromRequest(r)
 	q := r.URL.Query()
 	includeRetired := q.Get("include_retired") == "1" || q.Get("include_retired") == "true" || q.Get("all") == "1"
 	wantDetails := q.Get("details") == "1" || q.Get("details") == "true"
-	agents, err := s.mgr.ListAgents(store.AgentFilter{
+	rawAgents, err := s.mgr.ListAgents(store.AgentFilter{
 		State:          q.Get("state"),
 		Tag:            q.Get("tag"),
 		Origin:         q.Get("origin"),
@@ -2187,6 +2468,12 @@ func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
+	}
+	agents := make([]store.Agent, 0, len(rawAgents))
+	for _, a := range rawAgents {
+		if authz.Can(p, authz.VerbRead, agentAuthzObject(a)) == nil {
+			agents = append(agents, a)
+		}
 	}
 	if wantDetails {
 		details := make([]store.AgentDetail, 0, len(agents))
@@ -2345,7 +2632,7 @@ func redactAgentDetailForAPI(d store.AgentDetail) store.AgentDetail {
 }
 
 func (s *Server) handleGetAgent(w http.ResponseWriter, r *http.Request) {
-	id, ok := s.resolveAgentID(w, r.PathValue("id"), false)
+	id, ok := s.resolveAgentID(w, r, r.PathValue("id"), false, authz.VerbRead)
 	if !ok {
 		return
 	}
@@ -2372,7 +2659,7 @@ func (s *Server) handleGetAgent(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetAgentTree(w http.ResponseWriter, r *http.Request) {
-	id, ok := s.resolveAgentID(w, r.PathValue("id"), false)
+	id, ok := s.resolveAgentID(w, r, r.PathValue("id"), false, authz.VerbRead)
 	if !ok {
 		return
 	}
@@ -2391,6 +2678,7 @@ func (s *Server) handleGetAgentTree(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
+	p := s.principalFromRequest(r)
 	q := r.URL.Query()
 	limit := 100
 	if raw := q.Get("limit"); raw != "" {
@@ -2398,7 +2686,7 @@ func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 			limit = n
 		}
 	}
-	tasks, err := s.mgr.ListTasks(store.TaskFilter{
+	rawTasks, err := s.mgr.ListTasks(store.TaskFilter{
 		AgentID: q.Get("agent_id"),
 		Status:  q.Get("status"),
 		Limit:   limit,
@@ -2407,19 +2695,88 @@ func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	for i := range tasks {
-		tasks[i].Prompt = scrubLogSecrets(tasks[i].Prompt)
-		tasks[i].Report = scrubLogSecrets(tasks[i].Report)
+	tasks := make([]store.Task, 0, len(rawTasks))
+	for _, tk := range rawTasks {
+		if !s.canReadAgentID(p, tk.AgentID) {
+			continue
+		}
+		tk.Prompt = scrubLogSecrets(tk.Prompt)
+		tk.Report = scrubLogSecrets(tk.Report)
+		tasks = append(tasks, tk)
 	}
 	writeJSON(w, http.StatusOK, tasks)
 }
 
 func (s *Server) handleResolveRef(w http.ResponseWriter, r *http.Request) {
+	p := s.principalFromRequest(r)
 	ref := r.PathValue("ref")
 	res, err := s.mgr.ResolveRef(ref)
 	if err != nil {
 		writeStoreErr(w, err)
 		return
+	}
+	switch res.Kind {
+	case "agent":
+		if res.Agent != nil {
+			if cerr := authz.Can(p, authz.VerbRead, agentAuthzObject(*res.Agent)); cerr != nil {
+				writeErr(w, http.StatusForbidden, cerr)
+				return
+			}
+		}
+	case "session":
+		if res.Session != nil {
+			if cerr := authz.Can(p, authz.VerbRead, sessionAuthzObject(*res.Session)); cerr != nil {
+				writeErr(w, http.StatusForbidden, cerr)
+				return
+			}
+		}
+	case "task":
+		if res.Task != nil && !s.canReadAgentID(p, res.Task.AgentID) {
+			writeErr(w, http.StatusForbidden, fmt.Errorf("%w: principal %s cannot read task %q", authz.ErrForbidden, p.String(), res.Task.ID))
+			return
+		}
+	case "workspace":
+		if res.Workspace != nil {
+			if cerr := authz.Can(p, authz.VerbRead, authz.Object{
+				Kind:           "workspace",
+				ID:             res.Workspace.ID,
+				OwnerPrincipal: res.Workspace.OwnerPrincipal,
+				Visibility:     authz.VisibilityPrivate,
+			}); cerr != nil {
+				writeErr(w, http.StatusForbidden, cerr)
+				return
+			}
+		}
+	case "link":
+		if res.Agent != nil {
+			if cerr := authz.Can(p, authz.VerbRead, agentAuthzObject(*res.Agent)); cerr != nil {
+				writeErr(w, http.StatusForbidden, cerr)
+				return
+			}
+		}
+		if len(res.Matches) > 0 {
+			filtered := make([]store.ExternalLinkMatch, 0, len(res.Matches))
+			for _, m := range res.Matches {
+				if m.Agent != nil && authz.Can(p, authz.VerbRead, agentAuthzObject(*m.Agent)) != nil {
+					continue
+				}
+				filtered = append(filtered, m)
+			}
+			if len(filtered) == 0 {
+				writeErr(w, http.StatusForbidden, fmt.Errorf("%w: principal %s cannot read link %q", authz.ErrForbidden, p.String(), ref))
+				return
+			}
+			res.Matches = filtered
+		}
+	}
+	if len(res.Agents) > 0 {
+		filtered := make([]store.AgentSummary, 0, len(res.Agents))
+		for _, a := range res.Agents {
+			if s.canReadAgentID(p, a.ID) {
+				filtered = append(filtered, a)
+			}
+		}
+		res.Agents = filtered
 	}
 	writeJSON(w, http.StatusOK, redactResolvedRefForAPI(res))
 }
@@ -2484,7 +2841,7 @@ func (s *Server) handleCompileSpec(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAddAgentTag(w http.ResponseWriter, r *http.Request) {
-	id, ok := s.resolveAgentID(w, r.PathValue("id"), false)
+	id, ok := s.resolveAgentID(w, r, r.PathValue("id"), false, authz.VerbWrite)
 	if !ok {
 		return
 	}
@@ -2501,7 +2858,7 @@ func (s *Server) handleAddAgentTag(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRemoveAgentTag(w http.ResponseWriter, r *http.Request) {
-	id, ok := s.resolveAgentID(w, r.PathValue("id"), false)
+	id, ok := s.resolveAgentID(w, r, r.PathValue("id"), false, authz.VerbWrite)
 	if !ok {
 		return
 	}
@@ -2513,7 +2870,7 @@ func (s *Server) handleRemoveAgentTag(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAddExternalLink(w http.ResponseWriter, r *http.Request) {
-	id, ok := s.resolveAgentID(w, r.PathValue("id"), false)
+	id, ok := s.resolveAgentID(w, r, r.PathValue("id"), false, authz.VerbWrite)
 	if !ok {
 		return
 	}
@@ -2532,7 +2889,7 @@ func (s *Server) handleAddExternalLink(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRemoveExternalLink(w http.ResponseWriter, r *http.Request) {
-	id, ok := s.resolveAgentID(w, r.PathValue("id"), false)
+	id, ok := s.resolveAgentID(w, r, r.PathValue("id"), false, authz.VerbWrite)
 	if !ok {
 		return
 	}
@@ -2774,6 +3131,12 @@ func (c *Client) AddSchedule(ctx context.Context, sc store.Schedule) (store.Sche
 
 func (c *Client) DeleteSchedule(ctx context.Context, id string) error {
 	return c.doJSON(ctx, http.MethodDelete, "/v1/schedules/"+url.PathEscape(id), nil, nil)
+}
+
+func (c *Client) MintWebLoginNonce(ctx context.Context) (WebLoginNonce, error) {
+	var out WebLoginNonce
+	err := c.doJSON(ctx, http.MethodPost, "/v1/web/login-nonce", nil, &out)
+	return out, err
 }
 
 func (c *Client) StreamEvents(ctx context.Context, sessionID string, onEvent func(engine.Event)) error {

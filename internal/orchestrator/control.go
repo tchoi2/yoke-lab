@@ -22,15 +22,16 @@ var ErrTurnMismatch = errors.New("interrupt expected_turn does not match active 
 
 // InboxDeliverRequest delivers an inbound message to an agent using orthogonal (Mode, Urgency).
 type InboxDeliverRequest struct {
-	AgentID        string        `json:"agent_id,omitempty"`
-	SenderID       string        `json:"sender_id,omitempty"`
-	Mode           string        `json:"mode,omitempty"`
-	Urgency        string        `json:"urgency,omitempty"`
-	Body           string        `json:"body"`
-	IdempotencyKey string        `json:"idempotency_key,omitempty"`
-	DedupeKey      string        `json:"dedupe_key,omitempty"`
-	CreateTask     bool          `json:"create_task,omitempty"`
-	Debounce       time.Duration `json:"-"`
+	AgentID         string        `json:"agent_id,omitempty"`
+	SenderID        string        `json:"sender_id,omitempty"`
+	SenderPrincipal string        `json:"-"` // server-derived only; never accepted from JSON body
+	Mode            string        `json:"mode,omitempty"`
+	Urgency         string        `json:"urgency,omitempty"`
+	Body            string        `json:"body"`
+	IdempotencyKey  string        `json:"idempotency_key,omitempty"`
+	DedupeKey       string        `json:"dedupe_key,omitempty"`
+	CreateTask      bool          `json:"create_task,omitempty"`
+	Debounce        time.Duration `json:"-"`
 }
 
 // InboxDeliverResult describes how an inbound message was accepted or injected mid-turn.
@@ -45,15 +46,16 @@ type InboxDeliverResult struct {
 
 // WakeRequest triggers an immediate wake on an agent with optional trigger/link metadata.
 type WakeRequest struct {
-	AgentID        string          `json:"agent_id,omitempty"`
-	SenderID       string          `json:"sender_id,omitempty"`
-	IdempotencyKey string          `json:"idempotency_key,omitempty"`
-	TriggerSource  string          `json:"trigger_source,omitempty"`
-	ExternalLinkID string          `json:"external_link_id,omitempty"`
-	WakeMode       string          `json:"wake_mode,omitempty"`
-	TargetHarness  string          `json:"target_harness,omitempty"`
-	Payload        json.RawMessage `json:"payload,omitempty"`
-	Body           string          `json:"body,omitempty"`
+	AgentID         string          `json:"agent_id,omitempty"`
+	SenderID        string          `json:"sender_id,omitempty"`
+	SenderPrincipal string          `json:"-"` // server-derived only; never accepted from JSON body
+	IdempotencyKey  string          `json:"idempotency_key,omitempty"`
+	TriggerSource   string          `json:"trigger_source,omitempty"`
+	ExternalLinkID  string          `json:"external_link_id,omitempty"`
+	WakeMode        string          `json:"wake_mode,omitempty"`
+	TargetHarness   string          `json:"target_harness,omitempty"`
+	Payload         json.RawMessage `json:"payload,omitempty"`
+	Body            string          `json:"body,omitempty"`
 }
 
 // WakeResult confirms an accepted wake delivery.
@@ -132,7 +134,7 @@ func (o *Orchestrator) DeliverInbox(ctx context.Context, req InboxDeliverRequest
 			}
 		}
 	}
-	item, err := o.cfg.Store.EnqueueInboxAndScheduleWake(store.EnqueueInboxReq{AgentID: agt.ID, SenderID: req.SenderID, Mode: enqMode, Urgency: urgency, IdempotencyKey: req.IdempotencyKey, DedupeKey: req.DedupeKey, Body: req.Body, TaskID: preTaskID, Debounce: debounce}, o.now())
+	item, err := o.cfg.Store.EnqueueInboxAndScheduleWake(store.EnqueueInboxReq{AgentID: agt.ID, SenderID: req.SenderID, SenderPrincipal: req.SenderPrincipal, Mode: enqMode, Urgency: urgency, IdempotencyKey: req.IdempotencyKey, DedupeKey: req.DedupeKey, Body: req.Body, TaskID: preTaskID, Debounce: debounce}, o.now())
 	if err != nil || item.State == "delivered" {
 		return InboxDeliverResult{AgentID: agt.ID, InboxItemID: item.ID, TaskID: item.TaskID, Mode: requested, EffectiveMode: item.Mode, DeliveredMidTurn: item.Mode == "steer"}, err
 	}
@@ -220,7 +222,7 @@ func (o *Orchestrator) Wake(_ context.Context, req WakeRequest) (WakeResult, err
 			_ = o.cfg.Store.CancelAgentTimers(fence, agt.ID, "wake", o.now())
 		}
 	}
-	item, err := o.cfg.Store.EnqueueInboxAndScheduleWake(store.EnqueueInboxReq{AgentID: agt.ID, SenderID: firstNonEmpty(strings.TrimSpace(req.SenderID), strings.TrimSpace(req.TriggerSource), "wake"), Mode: "follow_up", Urgency: "immediate", IdempotencyKey: req.IdempotencyKey, Body: body}, o.now())
+	item, err := o.cfg.Store.EnqueueInboxAndScheduleWake(store.EnqueueInboxReq{AgentID: agt.ID, SenderID: firstNonEmpty(strings.TrimSpace(req.SenderID), strings.TrimSpace(req.TriggerSource), "wake"), SenderPrincipal: req.SenderPrincipal, Mode: "follow_up", Urgency: "immediate", IdempotencyKey: req.IdempotencyKey, Body: body}, o.now())
 	if err != nil {
 		return WakeResult{}, err
 	}

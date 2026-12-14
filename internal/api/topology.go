@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tchoi2/tawl/internal/authz"
 	"github.com/tchoi2/tawl/internal/discovery"
 	"github.com/tchoi2/tawl/internal/store"
 	"github.com/tchoi2/tawl/internal/topology"
@@ -173,7 +174,27 @@ func (s *Server) handleGetTopology(w http.ResponseWriter, r *http.Request) {
 	shells := parseBoolQuery(q, "shells", true)
 	refresh := parseBoolQuery(q, "refresh", false)
 
+	p := s.principalFromRequest(r)
 	in := s.collectTopologyInput(r.Context(), refresh)
+	// Filter cached topology inputs per caller principal so private objects of another owner never leak.
+	if len(in.Agents) > 0 {
+		filteredAgents := make([]topology.AgentInput, 0, len(in.Agents))
+		for _, ai := range in.Agents {
+			if authz.Can(p, authz.VerbRead, agentAuthzObject(ai.Agent)) == nil {
+				filteredAgents = append(filteredAgents, ai)
+			}
+		}
+		in.Agents = filteredAgents
+	}
+	if len(in.TawlSessions) > 0 {
+		filteredSessions := make([]store.SessionIndexRow, 0, len(in.TawlSessions))
+		for _, row := range in.TawlSessions {
+			if authz.Can(p, authz.VerbRead, sessionAuthzObject(row)) == nil {
+				filteredSessions = append(filteredSessions, row)
+			}
+		}
+		in.TawlSessions = filteredSessions
+	}
 	in.Options = topology.BuildOptions{
 		IncludeInferred: inferred,
 		IncludeShells:   shells,

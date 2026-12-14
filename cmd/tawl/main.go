@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
@@ -350,18 +351,100 @@ func cmdBots(verb string, args []string) error {
 }
 
 func cmdWeb(args []string) error {
+	fs := flag.NewFlagSet("web", flag.ContinueOnError)
+	openBrowser := fs.Bool("open", false, "Open the one-time login URL in your default browser")
+	asJSON := fs.Bool("json", false, "Output login URL and nonce metadata as JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
 	cfg, err := config.Load("")
 	if err != nil {
 		return err
 	}
-	boot, err := install.EnsureDaemonRunning(context.Background(), cfg)
+	ctx := context.Background()
+	var webURLs []string
+	var mode string
+	if cfg.Server != "" {
+		mode = "remote"
+		webURLs = []string{strings.TrimRight(cfg.Server, "/")}
+	} else {
+		// Connect to existing daemon socket if present; otherwise auto-start daemon.
+		if _, serr := os.Stat(cfg.SocketPath); serr == nil {
+			mode = "running"
+		} else {
+			boot, berr := install.EnsureDaemonRunning(ctx, cfg)
+			if berr != nil {
+				return berr
+			}
+			mode = boot.Mode
+			webURLs = boot.WebURLs
+		}
+	}
+	cli, err := newClient(ctx, cfg)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("⚡ TAWL Control Plane (%s)\n", boot.Mode)
-	for _, u := range boot.WebURLs {
-		fmt.Printf("  🌐 %s\n", u)
+	nonceResp, err := cli.MintWebLoginNonce(ctx)
+	if err != nil {
+		return err
 	}
+	if len(webURLs) == 0 {
+		if st, serr := cli.Status(ctx); serr == nil && len(st.WebURLs) > 0 {
+			webURLs = st.WebURLs
+		}
+	}
+	baseURL := ""
+	for _, u := range webURLs {
+		if strings.Contains(u, "127.0.0.1") || strings.Contains(u, "localhost") {
+			baseURL = strings.TrimRight(u, "/")
+			break
+		}
+	}
+	if baseURL == "" && len(webURLs) > 0 {
+		baseURL = strings.TrimRight(webURLs[0], "/")
+	}
+	if baseURL == "" {
+		addr := strings.TrimSpace(cfg.ListenAddr)
+		if addr == "" {
+			addr = "127.0.0.1:7070"
+		}
+		if strings.HasPrefix(addr, "0.0.0.0:") {
+			addr = "127.0.0.1:" + strings.TrimPrefix(addr, "0.0.0.0:")
+		} else if strings.HasPrefix(addr, ":") {
+			addr = "127.0.0.1" + addr
+		}
+		baseURL = "http://" + addr
+	}
+	loginPath := nonceResp.LoginPath
+	if loginPath == "" {
+		loginPath = "/ui/login?nonce=" + nonceResp.Nonce
+	}
+	loginURL := baseURL + loginPath
+	if *openBrowser {
+		var openCmd *exec.Cmd
+		switch runtime.GOOS {
+		case "darwin":
+			openCmd = exec.Command("open", loginURL)
+		default:
+			openCmd = exec.Command("xdg-open", loginURL)
+		}
+		_ = openCmd.Start()
+	}
+	if *asJSON {
+		b, _ := json.MarshalIndent(map[string]any{
+			"mode":       mode,
+			"url":        loginURL,
+			"login_path": loginPath,
+			"nonce":      nonceResp.Nonce,
+			"expires_at": nonceResp.ExpiresAt,
+			"ttl_sec":    nonceResp.TTLSec,
+			"web_urls":   webURLs,
+		}, "", "  ")
+		fmt.Println(string(b))
+		return nil
+	}
+	fmt.Printf("TAWL Web UI (%s) - single-use login URL (expires in %ds):\n", mode, nonceResp.TTLSec)
+	fmt.Printf("  %s\n", loginURL)
 	return nil
 }
 
@@ -900,6 +983,7 @@ func cmdServe(args []string) error {
 	drv := orchestrator.NewLocalPlacementDriver(dstore, defaultWorkDir, natAdp, ccAdp, ocAdp)
 	if activeSandbox != nil {
 		drv.SetSandbox(activeSandbox)
+		mgr.SetSandbox(activeSandbox)
 	}
 	orch, err := orchestrator.New(orchestrator.Config{
 		Store:                    dstore,
@@ -933,15 +1017,20 @@ func cmdServe(args []string) error {
 		if specRef == "" {
 			specRef = "worker"
 		}
+		senderPrincipal := ""
+		if pid := strings.TrimSpace(req.ParentID); pid != "" {
+			senderPrincipal = "agent:" + pid
+		}
 		res, err := orch.SpawnManagedAgent(ctx, orchestrator.SpawnRequest{
-			Name:      req.Title,
-			SpecRef:   specRef,
-			Harness:   req.Harness,
-			ParentID:  req.ParentID,
-			WorkDir:   req.Cwd,
-			BudgetUSD: req.BudgetUSD,
-			Prompt:    req.Prompt,
-			SenderID:  req.ParentID,
+			Name:            req.Title,
+			SpecRef:         specRef,
+			Harness:         req.Harness,
+			ParentID:        req.ParentID,
+			WorkDir:         req.Cwd,
+			BudgetUSD:       req.BudgetUSD,
+			Prompt:          req.Prompt,
+			SenderID:        req.ParentID,
+			SenderPrincipal: senderPrincipal,
 		})
 		if err != nil {
 			return tools.CrossHarnessWorkerResp{}, err
@@ -952,6 +1041,27 @@ func cmdServe(args []string) error {
 			SpecPin:        res.SpecPin,
 			FoundingTaskID: res.FoundingTaskID,
 		}, nil
+	})
+	mgr.SetRemoteCheckCmdRunner(func(ctx context.Context, agentID, checkCmd string) (string, int, error) {
+		res, err := orch.ExecAgent(ctx, orchestrator.ExecAgentRequest{
+			AgentID:        agentID,
+			Actor:          "scheduler",
+			ActorPrincipal: "system",
+			Command:        checkCmd,
+			TimeoutSec:     30,
+		})
+		if err != nil {
+			return "", -1, err
+		}
+		out := strings.TrimSpace(res.Stdout)
+		if s := strings.TrimSpace(res.Stderr); s != "" {
+			if out != "" {
+				out += "\n" + s
+			} else {
+				out = s
+			}
+		}
+		return out, res.ExitCode, nil
 	})
 	orch.Start(serveCtx)
 	defer orch.Stop()

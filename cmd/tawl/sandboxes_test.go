@@ -60,4 +60,30 @@ func TestWriteOrphanSandboxesAndDoctorText(t *testing.T) {
 	if !strings.Contains(okBuf.String(), "Summary: OK") {
 		t.Fatalf("expected Summary: OK for clean doctor report:\n%s", okBuf.String())
 	}
+
+	var i2Buf bytes.Buffer
+	stI2 := st
+	stI2.LocalIsolation = "I2"
+	writeDoctorText(&i2Buf, stI2, orchestrator.OrphanScanReport{GracePeriod: "15m0s"})
+	if !strings.Contains(i2Buf.String(), "Local isolation: I2") || !strings.Contains(i2Buf.String(), "Summary: OK") {
+		t.Fatalf("expected clean I2 doctor output:\n%s", i2Buf.String())
+	}
+
+	var i1Buf bytes.Buffer
+	stI1 := st
+	stI1.LocalIsolation = "I1"
+	stI1.I1AgentCount = 2
+	writeDoctorText(&i1Buf, stI1, orchestrator.OrphanScanReport{GracePeriod: "15m0s"})
+	i1Out := i1Buf.String()
+	for _, want := range []string{
+		"WARNING: local daemon default isolation is I1",
+		"same OS user and can read daemon files directly",
+		"2 non-retired local agent(s) are running at I0/I1",
+		"local isolation fallback to I1",
+		"2 agent(s) running at I0/I1",
+	} {
+		if !strings.Contains(i1Out, want) {
+			t.Fatalf("expected I1 warning containing %q, got:\n%s", want, i1Out)
+		}
+	}
 }

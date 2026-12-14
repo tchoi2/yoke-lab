@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/tchoi2/tawl/internal/authz"
 	_ "modernc.org/sqlite"
 )
 
@@ -422,6 +423,25 @@ func OpenSessionStore(dbPath string) (*SessionStore, error) {
 			return nil, fmt.Errorf("migrate submissions inbox_item_id: %w", err)
 		}
 	}
+	for _, stmt := range []string{
+		`ALTER TABLE session_meta ADD COLUMN owner_principal TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE session_meta ADD COLUMN origin TEXT NOT NULL DEFAULT 'native'`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			if !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+				_ = db.Close()
+				return nil, fmt.Errorf("migrate session_meta (%s): %w", stmt, err)
+			}
+		}
+	}
+	if _, err := db.Exec(`UPDATE session_meta SET owner_principal = ? WHERE owner_principal = ''`, authz.DaemonOwner()); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("backfill session_meta owner_principal: %w", err)
+	}
+	if _, err := db.Exec(`UPDATE session_meta SET origin = 'native' WHERE origin = ''`); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("backfill session_meta origin: %w", err)
+	}
 	if _, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_submissions_inbox_item_id ON submissions(inbox_item_id) WHERE inbox_item_id > 0`); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("create submissions inbox_item_id index: %w", err)
@@ -512,12 +532,18 @@ func (s *SessionStore) InitOrLoadMeta(meta SessionMeta, initCfg ...SessionConfig
 	if meta.Kind == "" {
 		meta.Kind = KindStandard
 	}
+	if strings.TrimSpace(meta.OwnerPrincipal) == "" {
+		meta.OwnerPrincipal = authz.DaemonOwner()
+	}
+	if strings.TrimSpace(meta.Origin) == "" {
+		meta.Origin = "native"
+	}
 	pinnedInt, unreadInt, archInt := boolInt(meta.Pinned), boolInt(meta.Unread), boolInt(meta.Archived)
 	_, err = s.db.Exec(`
-		INSERT INTO session_meta (id, title, kind, parent_session_id, template, cwd, worktree_path, worktree_branch, pinned, unread, archived, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		INSERT INTO session_meta (id, title, kind, parent_session_id, template, cwd, worktree_path, worktree_branch, owner_principal, origin, pinned, unread, archived, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		meta.ID, meta.Title, string(meta.Kind), meta.ParentSessionID, meta.Template,
-		meta.Cwd, meta.WorktreePath, meta.WorktreeBranch, pinnedInt, unreadInt, archInt, meta.CreatedAt, meta.UpdatedAt,
+		meta.Cwd, meta.WorktreePath, meta.WorktreeBranch, meta.OwnerPrincipal, meta.Origin, pinnedInt, unreadInt, archInt, meta.CreatedAt, meta.UpdatedAt,
 	)
 	if err != nil {
 		return SessionMeta{}, fmt.Errorf("insert session_meta: %w", err)
@@ -544,15 +570,27 @@ func (s *SessionStore) GetMeta() (SessionMeta, error) {
 	var kindStr string
 	var pinned, unread, arch int
 	err := s.db.QueryRow(`
-		SELECT id, title, kind, parent_session_id, template, cwd, worktree_path, worktree_branch, pinned, unread, archived, created_at, updated_at
+		SELECT id, title, kind, parent_session_id, template, cwd, worktree_path, worktree_branch, owner_principal, origin, pinned, unread, archived, created_at, updated_at
 		FROM session_meta LIMIT 1`).Scan(
 		&m.ID, &m.Title, &kindStr, &m.ParentSessionID, &m.Template,
-		&m.Cwd, &m.WorktreePath, &m.WorktreeBranch, &pinned, &unread, &arch, &m.CreatedAt, &m.UpdatedAt,
+		&m.Cwd, &m.WorktreePath, &m.WorktreeBranch, &m.OwnerPrincipal, &m.Origin, &pinned, &unread, &arch, &m.CreatedAt, &m.UpdatedAt,
 	)
+	if err != nil && strings.Contains(strings.ToLower(err.Error()), "no such column") {
+		// Graceful fallback for pre-W10 session.db opened via OpenSessionStoreReadOnly.
+		err = s.db.QueryRow(`
+			SELECT id, title, kind, parent_session_id, template, cwd, worktree_path, worktree_branch, pinned, unread, archived, created_at, updated_at
+			FROM session_meta LIMIT 1`).Scan(
+			&m.ID, &m.Title, &kindStr, &m.ParentSessionID, &m.Template,
+			&m.Cwd, &m.WorktreePath, &m.WorktreeBranch, &pinned, &unread, &arch, &m.CreatedAt, &m.UpdatedAt,
+		)
+	}
 	if err != nil {
 		return SessionMeta{}, err
 	}
 	m.Kind = SessionKind(kindStr)
+	if strings.TrimSpace(m.Origin) == "" {
+		m.Origin = "native"
+	}
 	m.Pinned = pinned != 0
 	m.Unread = unread != 0
 	m.Archived = arch != 0

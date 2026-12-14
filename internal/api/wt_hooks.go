@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"net/http"
 
+	"github.com/tchoi2/tawl/internal/authz"
 	"github.com/tchoi2/tawl/internal/orchestrator"
 	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/tawl/internal/workspace"
 )
 
 func (s *Server) handleHookWTPostCreate(w http.ResponseWriter, r *http.Request) {
@@ -20,6 +22,23 @@ func (s *Server) handleHookWTPostCreate(w http.ResponseWriter, r *http.Request) 
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
+	}
+	p := s.principalFromRequest(r)
+	if !p.IsSystem() && p.EffectiveOwner() == "" {
+		writeErr(w, http.StatusForbidden, fmt.Errorf("%w: unresolved agent principal cannot invoke wt-post-create", authz.ErrForbidden))
+		return
+	}
+	req.OwnerPrincipal = p.EffectiveOwner()
+	req.SenderPrincipal = p.String()
+	if canon, cerr := workspace.CanonicalizeWorktreePath(req.WorktreePath); cerr == nil && s.mgr != nil && s.mgr.DaemonStore() != nil {
+		if existing, lerr := s.mgr.DaemonStore().ListAgentsByWorktreePath(canon, false); lerr == nil {
+			for _, det := range existing {
+				if aerr := authz.Can(p, authz.VerbWrite, agentAuthzObject(det.Agent)); aerr != nil {
+					writeErr(w, http.StatusForbidden, aerr)
+					return
+				}
+			}
+		}
 	}
 	res, err := s.orch.WTPostCreate(r.Context(), req)
 	if err != nil {
@@ -38,6 +57,25 @@ func (s *Server) handleHookWTPreRemove(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
+	}
+	p := s.principalFromRequest(r)
+	if !p.IsSystem() && p.EffectiveOwner() == "" {
+		writeErr(w, http.StatusForbidden, fmt.Errorf("%w: unresolved agent principal cannot invoke wt-pre-remove", authz.ErrForbidden))
+		return
+	}
+	verb := authz.VerbRead
+	if req.ForceRetire {
+		verb = authz.VerbWrite
+	}
+	if canon, cerr := workspace.CanonicalizeWorktreePath(req.WorktreePath); cerr == nil && s.mgr != nil && s.mgr.DaemonStore() != nil {
+		if existing, lerr := s.mgr.DaemonStore().ListAgentsByWorktreePath(canon, false); lerr == nil {
+			for _, det := range existing {
+				if aerr := authz.Can(p, verb, agentAuthzObject(det.Agent)); aerr != nil {
+					writeErr(w, http.StatusForbidden, aerr)
+					return
+				}
+			}
+		}
 	}
 	res, err := s.orch.WTPreRemove(r.Context(), req, func(agentID string, policy store.RetireChildPolicy) (store.Agent, error) {
 		return s.mgr.RetireAgent(agentID, policy)

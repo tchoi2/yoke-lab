@@ -1,0 +1,203 @@
+# Security and Ownership Model
+
+This document describes the current principal, ownership, authorization, and
+isolation model implemented by `tawl`.
+
+## Principals
+
+Every HTTP API request and internal session tool call runs under a
+server-derived `Principal` (`internal/authz`):
+
+- `local:uid=<N>` -- A local human user, derived from `SO_PEERCRED` on the
+  Unix domain socket (`api.sock`, mode `0600`) or mapped to the daemon's own
+  local UID for authenticated single-user TCP / loopback requests.
+- `agent:<id>` (acting for `<owner_principal>`) -- An agent process detected
+  on every route via:
+  1. `SO_PEERCRED` PID and `/proc/<pid>` ancestry against the daemon's live
+     agent process table (`internal/agentproc`).
+  2. `X-Tawl-Agent-Token` (or `/proc/<pid>/environ` `TAWL_AGENT_TOKEN`)
+     matched against daemon-minted per-agent tokens.
+  3. `X-Tawl-Agent-Process` or `/proc/<pid>/environ` marker variables without
+     a verified token -- these always yield an unresolved `agent:` principal
+     with empty owner (`TAWL_AGENT_ID` from process environ is never trusted).
+  The daemon resolves `<owner_principal>` from the persisted agent or session
+  record in `daemon.db`. An unresolved `agent:` principal has an empty owner
+  and fails closed on all private objects. Note that over TCP, agent detection
+  relies on headers or tokens the caller chooses to send (`X-Tawl-Agent-Token`,
+  `X-Tawl-Agent-Process`, or an agent token in `Authorization: Bearer`),
+  whereas local Unix domain socket connections additionally verify OS peer
+  credentials (`SO_PEERCRED` on Linux; `LOCAL_PEERCRED`/`LOCAL_PEERPID` on
+  macOS) and process ancestry. On Unix sockets, "not an agent" is a positive
+  finding: if the peer process has already exited (e.g. fd handoff), any
+  ancestry hop is unreadable before PID 1, or the peer's `/proc/<pid>/stat`
+  start time changes (PID reuse), the daemon fails closed to an unresolved
+  `agent:` principal (`peer_unresolvable`) which is refused on all sensitive
+  routes and private objects.
+- `system` -- Internal daemon components (scheduler, reconciler, lifecycle
+  workers). `system` acts for the target object's owner.
+
+## Ownership and Visibility
+
+Durable state tables in `daemon.db` and `session.db` record explicit ownership:
+
+- `agents`, `sessions_index`: `owner_principal`, `visibility` (default
+  `'private'`; allowed values: `'private'`, `'shared_ro'`, `'shared'`).
+- `workspaces`, `environments`, `schedules`, `approvals`: `owner_principal`
+  (`environments` also records `remote_principal` for remote sandbox bindings).
+- `session_meta` (in each `session.db`): `owner_principal`, `origin`.
+- Audit and message tables persist server-derived actor identity:
+  - `inbox.sender_principal`
+  - `tasks.requester_principal`
+  - `approvals.approver_principal`
+  - `agent_events.actor_principal`
+  - `usage_ledger.principal`
+
+Body-supplied `sender_id` and `requester_id` fields are display-only metadata
+and never override the stored server-derived principal.
+
+Child agents and child sessions unconditionally inherit their parent's
+`owner_principal`. A spawner or API caller cannot choose or spoof an owner.
+
+Existing databases opened after upgrade run an idempotent schema migration and
+one-shot backfill that stamps empty ownership columns with the daemon user's
+`local:uid=<N>` and `'private'` visibility.
+
+Note for future multi-user / team-mode work: `deterministicWorktreeWorkspaceID`
+currently hashes only the canonical worktree path (`ws_wt_<sha256(path)>`) and
+will need to incorporate the owner principal before multiple human owners share
+one daemon.
+
+## Authorization Boundary
+
+All API route checks and native session tools call the single canonical
+function `internal/authz.Can(principal, verb, object)`:
+
+- **Human owner (`local:uid=N`)**: allowed on objects where
+  `object.owner_principal == principal`, and allowed read access on objects
+  with visibility `'shared'` or `'shared_ro'`.
+- **Agent (`agent:<id>` acting for `owner`)**: allowed on all agents and
+  sessions owned by the same `owner_principal` (itself, children, siblings,
+  and other root agents of the same owner), and allowed read access on
+  `'shared'` / `'shared_ro'` objects. Denied (`403 Forbidden`) on any private
+  object with a different `owner_principal`, and denied on all private objects
+  when `ActsFor` is unresolved.
+- **`system`**: allowed on any object (acting for the object's owner).
+
+### Enforcement Points
+
+- **Agent routes**: `resolveAgentID` enforces `authz.Can` on every
+  `/v1/agents/{id}/*` endpoint (inspect, logs, tree, inbox, steer, wake,
+  interrupt, terminate, retire, exec, shell, workspace diff/promote, and SSE
+  event streams).
+- **Session routes**: `resolveSession` enforces `authz.Can` on every
+  `/v1/sessions/{id}/*` endpoint (inspect, patch, config, submissions, steer,
+  withdraw, resume, cancel, compact, archive, and SSE event streams).
+- **List and aggregate endpoints**: `/v1/sessions`, `/v1/agents`,
+  `/v1/external-agents`, `/v1/tasks`, `/v1/approvals`, `/v1/schedules`,
+  `/v1/topology`, `/v1/status`, and `/v1/resolve` filter out private objects
+  the caller is not authorized to read.
+- **Native session tools**: `session_list`, `session_inspect`, `session_send`,
+  `session_cancel`, and `session_archive` pass the caller's session ID and
+  enforce `authz.Can` against the caller's `owner_principal`.
+  `InspectSessionSummary` redacts sensitive keys and secret patterns (API keys,
+  bearer tokens, passwords) before returning tool arguments or output.
+- **Approvals**: `agent:` callers cannot resolve approvals (`403
+  approver_is_agent`), approval nonces are redacted from `GET /v1/approvals`
+  for agent callers, and approval resolution requires
+  `approver_principal == owner_principal`.
+
+### Sensitive Routes Restricted to Human Callers and Bearer TCP
+
+The following routes reject all `agent:` callers with `403 Forbidden`
+regardless of owner, fail closed (`403 peercred_unavailable`) on Unix sockets
+when OS `SO_PEERCRED` is unavailable, and require `Authorization: Bearer
+<token>` over TCP (never bypassed by loopback or `trusted_cidrs`):
+
+- `POST /v1/schedules` and `DELETE /v1/schedules/{id}`
+- `POST /v1/providers/keys`
+- `POST /v1/web/login-nonce`
+- `POST /v1/approvals/{nonce}`
+- `POST /v1/agents/{id}/exec` and `POST /v1/agents/{id}/shell` (require Bearer
+  over TCP; `agent:` callers targeting another owner are rejected with `403`)
+
+The embedded Web UI (`/`, `/ui/*`) runs under the same principal middleware and
+`authz.Can` enforcement and NEVER mints a session cookie on `GET /`:
+
+- **Nonce login (`tawl web`)**: `tawl web` requests a 32-byte single-use login
+  nonce (valid for 60 seconds) via `POST /v1/web/login-nonce` over the local
+  Unix socket (refusing `agent:` callers and peercred-unavailable hosts) or
+  over Bearer-authenticated TCP, and prints `http://<host>/ui/login?nonce=<nonce>`.
+- **Per-login browser sessions (`GET /ui/login`)**: atomically consumes the
+  single-use nonce (or accepts valid `Authorization: Bearer`) and issues a
+  per-login random `HttpOnly`, `SameSite=Strict` (`Secure` over TLS) cookie
+  `tawl_ui_session` paired with a per-login CSRF token (`window.TAWL_UI_CSRF`
+  and hidden `ui_csrf` form field). Sessions expire server-side after 12 hours
+  idle or 7 days absolute, and can be revoked via `POST /ui/logout`.
+- **Zero-data sign-in page**: `GET /` without a valid UI session (including
+  unauthenticated loopback and `trusted_cidrs` callers without Bearer) renders
+  only a static "run `tawl web` to sign in" page with no workspace data and no
+  `Set-Cookie` header.
+- **Host header check**: requests whose `Host` header does not match the
+  configured listen address, loopback (`localhost`/`127.0.0.1`/`::1`), or
+  explicitly configured `allowed_hosts` are rejected with `403 Forbidden` to
+  block DNS rebinding.
+- **Sensitive UI mutations**: `POST /ui/providers/keys`,
+  `POST /ui/sessions/{id}/schedules`, and `DELETE /ui/schedules/{id}` reject
+  all `agent:` callers (`403`) and require either `Authorization: Bearer` or a
+  valid `tawl_ui_session` cookie paired with its matching per-login CSRF token.
+
+## Scheduler `check_cmd` Placement Execution
+
+Scheduled `check_cmd` gates execute under the owning session's placement rather
+than unconditionally running on the host:
+
+- **Local I2+ (`bwrap`)**: `check_cmd` launches inside the same `bwrap` OS
+  jail profile as the session (workspace bind, `ro_paths`, `denied_paths`,
+  private `/tmp`, network/seccomp policy, sanitized environment). Host-only
+  files outside the jail are unreadable. If the sandbox provider or host
+  prerequisites are unavailable, the daemon refuses cleanly without falling
+  back to the host and records `refused: <reason>` on the schedule.
+- **Remote placement (I3/I4)**: `check_cmd` executes inside the owning remote
+  sandbox via the orchestrator exec path; if unavailable, the daemon refuses
+  cleanly and records `refused: <reason>` without falling back to the host.
+- **Local I1 (human owner)**: existing local I1 schedules continue to run via
+  `bash -c` on the host only when placement lookup definitively reports no
+  higher-isolation mount and the owner is a `local:` human principal, using a
+  sanitized environment that strips daemon tokens and provider API keys. Any
+  placement lookup error or missing/archived owning session records
+  `refused: <reason>` on the schedule.
+
+## Isolation Honesty (I1 vs I2+)
+
+At isolation level **I1** (no OS jail), an agent process runs as the same OS
+user as the `tawl` daemon. A malicious or determined agent at I1 can read
+daemon files directly from the host filesystem (`daemon.db`, `session.db`,
+`~/.config/tawl/env`, and host credentials such as `~/.claude`), and can evade
+best-effort process-lineage detection (for example by double-forking via
+`setsid` and clearing its environment) without going through OS isolation.
+
+The ownership and authorization layer scopes every API route, Web UI route,
+SSE stream, scheduler gate, and native session tool so confused or
+prompt-injected agents using `tawl` normally cannot cross ownership boundaries
+or invoke privileged control-plane routes. Real filesystem, credential,
+process, and network isolation requires running agents at **I2** (`bwrap` OS
+jail) or higher (**I3/I4** remote sandboxes).
+
+Additional I1 residuals (not isolated without I2+):
+
+- **Loopback cookie sharing (RFC 6265 section 8.5)**: HTTP cookies are not
+  port-scoped, so the `tawl_ui_session` cookie is not isolated from other
+  loopback HTTP servers run by I0/I1 agents on a different port of `127.0.0.1`.
+  Use I2+ (`--unshare-net`) for real isolation. (Planned follow-up: bind the
+  UI session to a per-login secret in `sessionStorage` or a dedicated
+  `tawl.localhost` origin.)
+- **`tawl web --open` argv exposure**: passing `--open` supplies the 60-second
+  single-use login URL on the browser launcher's command line, which is visible
+  to same-user I1 processes for up to 60 seconds.
+
+Note: `tawl acp` opens `session.db` directly as a human-only local developer
+tool and is not exposed to remote or agent callers.
+
+Run `tawl doctor` to inspect the active local isolation level and see warnings
+whenever the daemon falls back to I1 or has non-retired agents running at
+I0/I1.

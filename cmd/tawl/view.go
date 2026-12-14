@@ -174,6 +174,13 @@ func writeStatusText(w io.Writer, st sessionmanager.ManagerStatus) {
 	fmt.Fprintf(w, "Model slots:     %d/%d (API share %d/%d)\n", st.ModelInFlight, st.ModelLimit, st.APIShareUsed, st.APIModelShare)
 	fmt.Fprintf(w, "Tool slots:      %d/%d\n", st.ToolInFlight, st.ToolLimit)
 	fmt.Fprintf(w, "Today spend:     %s\n", formatCostDisplay(st.TodaySpendUSD, st.CostCapacityBilled, st.CostCapacityModels, st.CostUntracked, st.CostUntrackedModels))
+	if st.LocalIsolation != "" {
+		if st.I1AgentCount > 0 {
+			fmt.Fprintf(w, "Local isolation: %s (%d active agent(s) at I0/I1)\n", sanitizeForTerminal(st.LocalIsolation), st.I1AgentCount)
+		} else {
+			fmt.Fprintf(w, "Local isolation: %s\n", sanitizeForTerminal(st.LocalIsolation))
+		}
+	}
 	if len(st.WebURLs) > 0 {
 		fmt.Fprintf(w, "Web URLs:        %s\n", strings.Join(st.WebURLs, ", "))
 	}

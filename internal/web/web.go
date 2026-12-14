@@ -4,6 +4,7 @@ import (
 	"crypto/subtle"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html/template"
 	"math"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/tchoi2/tawl/internal/api"
+	"github.com/tchoi2/tawl/internal/authz"
 	"github.com/tchoi2/tawl/internal/c9ingest"
 	"github.com/tchoi2/tawl/internal/config"
 	"github.com/tchoi2/tawl/internal/orchestrator"
@@ -30,13 +32,36 @@ import (
 var templateFS embed.FS
 
 type Server struct {
-	cfg     config.Config
-	mgr     *sessionmanager.Manager
-	apiSrv  *api.Server
-	tmpl    *template.Template
-	cidrs   []*net.IPNet
-	hosts   map[string]bool
-	httpSrv *http.Server
+	cfg            config.Config
+	mgr            *sessionmanager.Manager
+	apiSrv         *api.Server
+	tmpl           *template.Template
+	cidrs          []*net.IPNet
+	hosts          map[string]bool
+	loopbackListen bool
+	httpSrv        *http.Server
+	auth           *uiAuthStore
+}
+
+// MintLoginNonce mints a single-use 60s Web UI login nonce bound to ownerPrincipal.
+func (s *Server) MintLoginNonce(ownerPrincipal string) (api.WebLoginNonce, error) {
+	return s.auth.MintLoginNonce(ownerPrincipal)
+}
+
+// RevokeUISession revokes an active Web UI browser session server-side.
+func (s *Server) RevokeUISession(sessionID string) {
+	s.auth.RevokeSession(sessionID)
+}
+
+// SetClockForTest overrides the UI auth store clock (intended for deterministic expiry tests).
+func (s *Server) SetClockForTest(fn func() time.Time) {
+	s.auth.mu.Lock()
+	if fn == nil {
+		s.auth.now = time.Now
+	} else {
+		s.auth.now = fn
+	}
+	s.auth.mu.Unlock()
 }
 
 func formatK(tokens int) string {
@@ -68,16 +93,34 @@ func NewServer(cfg config.Config, mgr *sessionmanager.Manager, apiSrv *api.Serve
 		apiSrv: apiSrv,
 		tmpl:   t,
 		hosts:  make(map[string]bool),
+		auth:   newUIAuthStore(),
 	}
+	if apiSrv != nil {
+		apiSrv.SetWebLoginNonceMinter(s.auth.MintLoginNonce)
+	}
+	// Always allow loopback hosts.
+	s.hosts["localhost"] = true
+	s.hosts["127.0.0.1"] = true
+	s.hosts["::1"] = true
 	for _, h := range cfg.AllowedHosts {
-		s.hosts[strings.ToLower(strings.TrimSpace(h))] = true
+		if lh := strings.ToLower(strings.TrimSpace(h)); lh != "" {
+			s.hosts[lh] = true
+		}
 	}
-	if listenHost, _, err := net.SplitHostPort(cfg.ListenAddr); err == nil && listenHost != "" && listenHost != "0.0.0.0" && listenHost != "::" {
-		s.hosts[strings.ToLower(listenHost)] = true
+	if listenHost, _, err := net.SplitHostPort(cfg.ListenAddr); err == nil && listenHost != "" {
+		lh := strings.ToLower(strings.Trim(listenHost, "[]"))
+		if lh == "localhost" || (net.ParseIP(lh) != nil && net.ParseIP(lh).IsLoopback()) {
+			s.loopbackListen = true
+		}
+		if lh != "0.0.0.0" && lh != "::" {
+			s.hosts[lh] = true
+		}
 	}
-	if hn, err := os.Hostname(); err == nil && hn != "" {
-		s.hosts[strings.ToLower(hn)] = true
-		s.hosts[strings.ToLower(hn)+".lan"] = true
+	if !s.loopbackListen {
+		if hn, err := os.Hostname(); err == nil && hn != "" {
+			s.hosts[strings.ToLower(hn)] = true
+			s.hosts[strings.ToLower(hn)+".lan"] = true
+		}
 	}
 	for _, cidrStr := range cfg.TrustedCIDRs {
 		if _, ipnet, err := net.ParseCIDR(strings.TrimSpace(cidrStr)); err == nil {
@@ -92,15 +135,23 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /static/", http.FileServerFS(templateFS))
 	mux.Handle("/v1/", s.apiSrv.Handler())
 	mux.HandleFunc("GET /{$}", s.handleIndex)
+	mux.HandleFunc("GET /ui/login", s.handleUILogin)
+	mux.HandleFunc("POST /ui/logout", s.handleUILogout)
 	mux.HandleFunc("GET /ui/status", s.handleStatusPartial)
 	mux.HandleFunc("GET /ui/sessions-list", s.handleSessionsPartial)
 	mux.HandleFunc("POST /ui/sessions/create", s.handleUICreate)
 	mux.HandleFunc("POST /ui/sessions/{id}/send", s.handleUISend)
 	mux.HandleFunc("POST /ui/sessions/{id}/archive", s.handleUIArchive)
 	mux.HandleFunc("POST /ui/sessions/{id}/schedules", s.handleUIAddSchedule)
+	mux.HandleFunc("DELETE /ui/schedules/{id}", s.handleUIDeleteSchedule)
+	mux.HandleFunc("POST /ui/providers/keys", s.handleUISaveProviderKeys)
 
 	cop := http.NewCrossOriginProtection()
-	return s.hostAndAuthGuard(cop.Handler(mux))
+	var h http.Handler = mux
+	if s.apiSrv != nil {
+		h = s.apiSrv.DerivePrincipalMiddleware(h)
+	}
+	return s.hostAndAuthGuard(cop.Handler(h))
 }
 
 func (s *Server) Start() error {
@@ -176,7 +227,9 @@ func (s *Server) hostAndAuthGuard(next http.Handler) http.Handler {
 		}
 		reqHost = strings.ToLower(strings.Trim(reqHost, "[]"))
 		if !s.hosts[reqHost] {
-			if ip := net.ParseIP(reqHost); ip == nil || (!ip.IsLoopback() && !ip.IsPrivate() && !isCGNAT(ip)) {
+			ip := net.ParseIP(reqHost)
+			allowedIP := ip != nil && (ip.IsLoopback() || (!s.loopbackListen && (ip.IsPrivate() || isCGNAT(ip))))
+			if !allowedIP {
 				http.Error(w, "Forbidden Host header (DNS rebinding guard)", http.StatusForbidden)
 				return
 			}
@@ -247,6 +300,15 @@ func (s *Server) hostAndAuthGuard(next http.Handler) http.Handler {
 
 func isStrictBearerTCPPath(cleanPath string) bool {
 	if cleanPath == "/v1/approvals" || strings.HasPrefix(cleanPath, "/v1/approvals/") {
+		return true
+	}
+	if cleanPath == "/v1/schedules" || strings.HasPrefix(cleanPath, "/v1/schedules/") {
+		return true
+	}
+	if cleanPath == "/v1/providers/keys" || strings.HasPrefix(cleanPath, "/v1/providers/keys/") {
+		return true
+	}
+	if cleanPath == "/v1/web/login-nonce" || strings.HasPrefix(cleanPath, "/v1/web/login-nonce/") {
 		return true
 	}
 	if strings.HasPrefix(cleanPath, "/v1/agents/") {
@@ -669,6 +731,7 @@ type indexViewData struct {
 	AnyProviderReady      bool
 	AnyCloudKeySet        bool
 	DefaultCwd            string
+	UICSRFToken           string
 }
 
 func (s *Server) buildManagedAgentView(d store.AgentDetail) ManagedAgentView {
@@ -769,16 +832,212 @@ func scrubAgentTasks(tasks []store.Task) []store.Task {
 	return tasks
 }
 
-func (s *Server) listManagedAgentViews() []ManagedAgentView {
+func (s *Server) principalForUI(r *http.Request) authz.Principal {
+	if s.apiSrv != nil {
+		return s.apiSrv.PrincipalFromRequest(r)
+	}
+	return authz.LocalUID(os.Getuid())
+}
+
+func (s *Server) filterSessionsForPrincipal(p authz.Principal, rows []store.SessionIndexRow) []store.SessionIndexRow {
+	out := make([]store.SessionIndexRow, 0, len(rows))
+	for _, row := range rows {
+		if authz.Can(p, authz.VerbRead, authz.Object{
+			Kind:           "session",
+			ID:             row.ID,
+			OwnerPrincipal: row.OwnerPrincipal,
+			Visibility:     row.Visibility,
+		}) == nil {
+			out = append(out, row)
+		}
+	}
+	return out
+}
+
+func (s *Server) listManagedAgentViewsForPrincipal(p authz.Principal) []ManagedAgentView {
 	details, err := s.mgr.ListManagedAgentDetails(false)
 	if err != nil || len(details) == 0 {
 		return nil
 	}
 	out := make([]ManagedAgentView, 0, len(details))
 	for _, d := range details {
-		out = append(out, s.buildManagedAgentView(d))
+		if authz.Can(p, authz.VerbRead, authz.Object{
+			Kind:           "agent",
+			ID:             d.Agent.ID,
+			OwnerPrincipal: d.Agent.OwnerPrincipal,
+			Visibility:     d.Agent.Visibility,
+		}) == nil {
+			out = append(out, s.buildManagedAgentView(d))
+		}
 	}
 	return out
+}
+
+func (s *Server) validUISession(r *http.Request) (uiSessionRecord, bool) {
+	if s.auth == nil || r == nil {
+		return uiSessionRecord{}, false
+	}
+	cookie, err := r.Cookie(uiSessionCookieName)
+	if err != nil {
+		return uiSessionRecord{}, false
+	}
+	return s.auth.ValidateSession(cookie.Value)
+}
+
+func (s *Server) isAuthenticatedBearer(r *http.Request) bool {
+	peer, hasPeer := api.PeerInfoFromContext(r.Context())
+	return hasPeer && peer.AuthenticatedBearer
+}
+
+func (s *Server) isRequestTLS(r *http.Request) bool {
+	return r != nil && (r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https"))
+}
+
+// requireUISessionOrBearer enforces that a /ui/* request comes from either a signed-in
+// human browser session (minted via /ui/login?nonce=... or Bearer) or a Bearer-authenticated client.
+// Plain loopback and trusted_cidrs requests without a session or Bearer are rejected with 401.
+func (s *Server) requireUISessionOrBearer(w http.ResponseWriter, r *http.Request) (authz.Principal, *uiSessionRecord, bool) {
+	p := s.principalForUI(r)
+	if p.IsAgent() {
+		// Allow agent read/write checks downstream when Bearer is absent? No: /ui/* is human browser UI.
+		// If an agent hits /ui/* with agent markers, still preserve exact authz semantics on read/write
+		// and refuse sensitive mutations with 403.
+		if s.isAuthenticatedBearer(r) {
+			return p, nil, true
+		}
+		if sess, ok := s.validUISession(r); ok {
+			return p, &sess, true
+		}
+		http.Error(w, "Forbidden: agent callers cannot access Web UI without authorization", http.StatusForbidden)
+		return p, nil, false
+	}
+	if s.isAuthenticatedBearer(r) {
+		return p, nil, true
+	}
+	if sess, ok := s.validUISession(r); ok {
+		return p, &sess, true
+	}
+	http.Error(w, "Unauthorized: run 'tawl web' to sign in", http.StatusUnauthorized)
+	return p, nil, false
+}
+
+// authorizeSensitiveUIHuman guards sensitive human-only Web UI mutations (schedules, provider keys):
+//   - Always rejects agent principals with 403 Forbidden.
+//   - Requires EITHER valid Bearer auth OR a valid per-login browser UI session cookie paired with
+//     its matching per-login CSRF token (minted only via /ui/login?nonce=... or Bearer).
+func (s *Server) authorizeSensitiveUIHuman(w http.ResponseWriter, r *http.Request) (authz.Principal, bool) {
+	p := s.principalForUI(r)
+	if p.IsAgent() {
+		http.Error(w, "Forbidden: agent callers cannot perform this operation", http.StatusForbidden)
+		return p, false
+	}
+	if s.isAuthenticatedBearer(r) {
+		return p, true
+	}
+	sess, ok := s.validUISession(r)
+	if !ok {
+		http.Error(w, "Unauthorized: run 'tawl web' to sign in", http.StatusUnauthorized)
+		return p, false
+	}
+	csrf := strings.TrimSpace(r.Header.Get("X-Tawl-UI-CSRF"))
+	if csrf == "" {
+		_ = r.ParseForm()
+		csrf = strings.TrimSpace(r.FormValue("ui_csrf"))
+	}
+	if !csrfMatches(sess.CSRFToken, csrf) {
+		http.Error(w, "Unauthorized: missing or invalid UI CSRF token", http.StatusUnauthorized)
+		return p, false
+	}
+	return p, true
+}
+
+func (s *Server) handleUILogin(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	p := s.principalForUI(r)
+	if p.IsAgent() {
+		http.Error(w, "Forbidden: agent callers cannot sign in to Web UI", http.StatusForbidden)
+		return
+	}
+
+	var owner string
+	if nonce := strings.TrimSpace(r.URL.Query().Get("nonce")); nonce != "" {
+		var ok bool
+		owner, ok = s.auth.ConsumeLoginNonce(nonce)
+		if !ok {
+			http.Error(w, "Unauthorized: login nonce is invalid, already used, or expired (run 'tawl web' for a fresh link)", http.StatusUnauthorized)
+			return
+		}
+	} else if s.isAuthenticatedBearer(r) {
+		owner = p.EffectiveOwner()
+	} else {
+		http.Error(w, "Unauthorized: missing login nonce (run 'tawl web' in your terminal to sign in)", http.StatusUnauthorized)
+		return
+	}
+	if owner == "" {
+		http.Error(w, "Forbidden: unable to resolve owner principal", http.StatusForbidden)
+		return
+	}
+
+	sess, err := s.auth.CreateSession(owner)
+	if err != nil {
+		http.Error(w, "failed to create UI session", http.StatusInternalServerError)
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     uiSessionCookieName,
+		Value:    sess.ID,
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   s.isRequestTLS(r),
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   int(UISessionAbsoluteTTL.Seconds()),
+	})
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+func (s *Server) handleUILogout(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if cookie, err := r.Cookie(uiSessionCookieName); err == nil {
+		s.auth.RevokeSession(cookie.Value)
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     uiSessionCookieName,
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   s.isRequestTLS(r),
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   -1,
+	})
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+const signInPageHTML = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sign in to TAWL</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #FAF9F5; color: #1E1D1B; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; }
+    .card { background: #FFFFFF; border: 1px solid #E5E2DA; border-radius: 14px; padding: 28px 32px; max-width: 440px; box-shadow: 0 4px 18px rgba(0,0,0,0.06); }
+    h1 { margin: 0 0 10px 0; font-size: 20px; }
+    p { margin: 0 0 14px 0; font-size: 14px; line-height: 1.5; color: #57534E; }
+    code { background: #F3F1EA; border: 1px solid #E5E2DA; border-radius: 6px; padding: 3px 7px; font-size: 13px; color: #1E1D1B; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Sign in to TAWL</h1>
+    <p>Web UI sessions are minted over the local Unix socket to protect your workspace from unauthenticated local processes.</p>
+    <p>Run <code>tawl web</code> in your terminal and open the single-use login URL it prints (valid for 60 seconds).</p>
+  </div>
+</body>
+</html>
+`
+
+func (s *Server) listManagedAgentViews() []ManagedAgentView {
+	return s.listManagedAgentViewsForPrincipal(authz.LocalUID(os.Getuid()))
 }
 
 func splitArchived(rows []store.SessionIndexRow) (active []store.SessionIndexRow, archived []store.SessionIndexRow) {
@@ -797,20 +1056,61 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	showArch := r.URL.Query().Get("archived") == "1"
-	activeID := r.URL.Query().Get("session")
-	activeAgentRef := strings.TrimSpace(r.URL.Query().Get("agent"))
-
-	// Clear unread badge when clicking into an unread session from the sidebar (?read=1)
-	if activeID != "" && r.URL.Query().Get("read") == "1" {
-		f := false
-		_, _ = s.mgr.UpdateSessionMeta(activeID, sessionmanager.SessionMetaPatch{Unread: &f})
+	p := s.principalForUI(r)
+	// GET / NEVER issues a cookie. Without a valid signed-in UI session (minted via `tawl web` ->
+	// `/ui/login?nonce=...` or Bearer), render a zero-data sign-in page.
+	if p.IsAgent() {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(signInPageHTML))
+		return
+	}
+	sess, hasSession := s.validUISession(r)
+	if !hasSession && !s.isAuthenticatedBearer(r) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(signInPageHTML))
+		return
 	}
 
-	allSessions, _ := s.mgr.ListSessions(showArch)
+	showArch := r.URL.Query().Get("archived") == "1"
+	activeID := strings.TrimSpace(r.URL.Query().Get("session"))
+	activeAgentRef := strings.TrimSpace(r.URL.Query().Get("agent"))
+
+	// Enforce authorization on explicitly requested ?session= or ?agent= targets.
+	if activeID != "" && s.apiSrv != nil {
+		if _, ok := s.apiSrv.ResolveSession(w, r, activeID, authz.VerbRead); !ok {
+			return
+		}
+	}
+
+	// Clear unread badge when clicking into an unread session from the sidebar (?read=1).
+	// On shared read-only sessions, skip the unread-clear instead of returning 403.
+	if activeID != "" && r.URL.Query().Get("read") == "1" {
+		canClear := true
+		if row, rerr := s.mgr.DaemonStore().GetSessionIndex(activeID); rerr == nil {
+			if authz.Can(p, authz.VerbWrite, authz.Object{
+				Kind:           "session",
+				ID:             row.ID,
+				OwnerPrincipal: row.OwnerPrincipal,
+				Visibility:     row.Visibility,
+			}) != nil {
+				canClear = false
+			}
+		}
+		if canClear {
+			f := false
+			_, _ = s.mgr.UpdateSessionMeta(activeID, sessionmanager.SessionMetaPatch{Unread: &f})
+		}
+	}
+
+	rawSessions, _ := s.mgr.ListSessions(showArch)
+	allSessions := s.filterSessionsForPrincipal(p, rawSessions)
 	activeList, archivedList := splitArchived(allSessions)
 	groups := store.GroupSessionsForSidebar(activeList)
-	managedAgents := s.listManagedAgentViews()
+	managedAgents := s.listManagedAgentViewsForPrincipal(p)
 
 	var (
 		activeAgent   *ManagedAgentView
@@ -819,6 +1119,13 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		agentTasks    []store.Task
 	)
 	if activeAgentRef != "" {
+		if s.apiSrv != nil {
+			resolvedID, ok := s.apiSrv.ResolveAgentID(w, r, activeAgentRef, false, authz.VerbRead)
+			if !ok {
+				return
+			}
+			activeAgentRef = resolvedID
+		}
 		if agt, aerr := s.mgr.ResolveAgentTarget(activeAgentRef, store.ResolveAgentTargetOpts{}); aerr == nil {
 			if det, derr := s.mgr.GetAgentDetail(agt.ID); derr == nil {
 				v := s.buildManagedAgentView(det)
@@ -863,9 +1170,15 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	if subCompact <= 0 {
 		subCompact = 900_000
 	}
+	uiCSRF := ""
+	if hasSession {
+		uiCSRF = sess.CSRFToken
+	}
+	st := s.mgr.Status()
+	st.ActiveSessions = len(activeList)
 	models := s.mgr.CatalogModels()
 	data := indexViewData{
-		Status:                s.mgr.Status(),
+		Status:                st,
 		Sessions:              activeList,
 		Groups:                groups,
 		ArchivedList:          archivedList,
@@ -886,6 +1199,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		AnyProviderReady:      anyReady,
 		AnyCloudKeySet:        anyCloud,
 		DefaultCwd:            cwd,
+		UICSRFToken:           uiCSRF,
 	}
 	if activeID != "" {
 		if det, err := s.mgr.InspectSessionFull(activeID, 150); err == nil {
@@ -898,13 +1212,26 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleStatusPartial(w http.ResponseWriter, r *http.Request) {
+	p, _, ok := s.requireUISessionOrBearer(w, r)
+	if !ok {
+		return
+	}
+	st := s.mgr.Status()
+	if rawSessions, err := s.mgr.ListSessions(false); err == nil {
+		st.ActiveSessions = len(s.filterSessionsForPrincipal(p, rawSessions))
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_ = s.tmpl.ExecuteTemplate(w, "status_partial", s.mgr.Status())
+	_ = s.tmpl.ExecuteTemplate(w, "status_partial", st)
 }
 
 func (s *Server) handleSessionsPartial(w http.ResponseWriter, r *http.Request) {
+	p, _, ok := s.requireUISessionOrBearer(w, r)
+	if !ok {
+		return
+	}
 	showArch := r.URL.Query().Get("archived") == "1"
-	allSessions, _ := s.mgr.ListSessions(showArch)
+	rawSessions, _ := s.mgr.ListSessions(showArch)
+	allSessions := s.filterSessionsForPrincipal(p, rawSessions)
 	activeList, archivedList := splitArchived(allSessions)
 	data := indexViewData{
 		Sessions:      activeList,
@@ -912,7 +1239,7 @@ func (s *Server) handleSessionsPartial(w http.ResponseWriter, r *http.Request) {
 		ArchivedList:  archivedList,
 		ShowArchived:  showArch,
 		ActiveID:      r.URL.Query().Get("active"),
-		ManagedAgents: s.listManagedAgentViews(),
+		ManagedAgents: s.listManagedAgentViewsForPrincipal(p),
 		ActiveAgentID: r.URL.Query().Get("active_agent"),
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -920,6 +1247,14 @@ func (s *Server) handleSessionsPartial(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUICreate(w http.ResponseWriter, r *http.Request) {
+	p, _, ok := s.requireUISessionOrBearer(w, r)
+	if !ok {
+		return
+	}
+	if !p.IsSystem() && p.EffectiveOwner() == "" {
+		http.Error(w, "Forbidden: unresolved agent principal cannot create sessions", http.StatusForbidden)
+		return
+	}
 	_ = r.ParseForm()
 	isBot := r.FormValue("is_bot") == "1"
 	req := sessionmanager.CreateSessionReq{
@@ -932,6 +1267,8 @@ func (s *Server) handleUICreate(w http.ResponseWriter, r *http.Request) {
 		Worktree:         !isBot && r.FormValue("worktree") == "1",
 		InitialPrompt:    strings.TrimSpace(r.FormValue("prompt")),
 		SendFirstMessage: isBot,
+		OwnerPrincipal:   p.EffectiveOwner(),
+		SenderPrincipal:  p.String(),
 	}
 	if isBot {
 		req.Kind = store.KindBot
@@ -941,6 +1278,10 @@ func (s *Server) handleUICreate(w http.ResponseWriter, r *http.Request) {
 	}
 	meta, err := s.mgr.CreateSession(req, false)
 	if err != nil {
+		if errors.Is(err, sessionmanager.ErrSessionExists) {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -948,7 +1289,16 @@ func (s *Server) handleUICreate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUISend(w http.ResponseWriter, r *http.Request) {
+	p, _, ok := s.requireUISessionOrBearer(w, r)
+	if !ok {
+		return
+	}
 	id := r.PathValue("id")
+	if s.apiSrv != nil {
+		if _, ok := s.apiSrv.ResolveSession(w, r, id, authz.VerbWrite); !ok {
+			return
+		}
+	}
 	_ = r.ParseForm()
 	content := strings.TrimSpace(r.FormValue("content"))
 	mode := store.DeliveryMode(r.FormValue("mode"))
@@ -972,11 +1322,12 @@ func (s *Server) handleUISend(w http.ResponseWriter, r *http.Request) {
 	if content != "" {
 		var err error
 		subRes, err = s.mgr.SubmitWithResult(id, sessionmanager.SubmitOptions{
-			Mode:           mode,
-			Source:         "web",
-			Content:        content,
-			IdempotencyKey: strings.TrimSpace(r.FormValue("idempotency_key")),
-			DedupeKey:      strings.TrimSpace(r.FormValue("dedupe_key")),
+			Mode:            mode,
+			Source:          "web",
+			SenderPrincipal: p.String(),
+			Content:         content,
+			IdempotencyKey:  strings.TrimSpace(r.FormValue("idempotency_key")),
+			DedupeKey:       strings.TrimSpace(r.FormValue("dedupe_key")),
 		})
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -998,7 +1349,15 @@ func (s *Server) handleUISend(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUIArchive(w http.ResponseWriter, r *http.Request) {
+	if _, _, ok := s.requireUISessionOrBearer(w, r); !ok {
+		return
+	}
 	id := r.PathValue("id")
+	if s.apiSrv != nil {
+		if _, ok := s.apiSrv.ResolveSession(w, r, id, authz.VerbWrite); !ok {
+			return
+		}
+	}
 	if err := s.mgr.ArchiveSession(id); err != nil {
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
@@ -1007,7 +1366,18 @@ func (s *Server) handleUIArchive(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUIAddSchedule(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.authorizeSensitiveUIHuman(w, r)
+	if !ok {
+		return
+	}
 	id := r.PathValue("id")
+	if s.apiSrv != nil {
+		sesRow, sok := s.apiSrv.ResolveSession(w, r, id, authz.VerbWrite)
+		if !sok {
+			return
+		}
+		id = sesRow.ID
+	}
 	_ = r.ParseForm()
 	name := strings.TrimSpace(r.FormValue("name"))
 	if name == "" {
@@ -1019,15 +1389,56 @@ func (s *Server) handleUIAddSchedule(w http.ResponseWriter, r *http.Request) {
 		dur = 15 * time.Minute
 	}
 	_ = s.mgr.DaemonStore().AddSchedule(store.Schedule{
-		ID:          "sch_" + strings.ReplaceAll(uuid.NewString()[:8], "-", ""),
-		SessionID:   id,
-		Name:        name,
-		EverySec:    int(dur.Seconds()),
-		HoursWindow: strings.TrimSpace(r.FormValue("hours")),
-		CheckCmd:    strings.TrimSpace(r.FormValue("check_cmd")),
-		TargetMode:  strings.TrimSpace(r.FormValue("target_mode")),
-		Prompt:      strings.TrimSpace(r.FormValue("prompt")),
-		Enabled:     true,
+		ID:             "sch_" + strings.ReplaceAll(uuid.NewString()[:8], "-", ""),
+		SessionID:      id,
+		OwnerPrincipal: p.EffectiveOwner(),
+		Name:           name,
+		EverySec:       int(dur.Seconds()),
+		HoursWindow:    strings.TrimSpace(r.FormValue("hours")),
+		CheckCmd:       strings.TrimSpace(r.FormValue("check_cmd")),
+		TargetMode:     strings.TrimSpace(r.FormValue("target_mode")),
+		Prompt:         strings.TrimSpace(r.FormValue("prompt")),
+		Enabled:        true,
 	})
 	http.Redirect(w, r, "/?session="+id, http.StatusSeeOther)
+}
+
+func (s *Server) handleUIDeleteSchedule(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.authorizeSensitiveUIHuman(w, r)
+	if !ok {
+		return
+	}
+	id := r.PathValue("id")
+	if sc, err := s.mgr.DaemonStore().GetSchedule(id); err == nil {
+		if aerr := authz.Can(p, authz.VerbWrite, authz.Object{
+			Kind:           "schedule",
+			ID:             sc.ID,
+			OwnerPrincipal: sc.OwnerPrincipal,
+			Visibility:     authz.VisibilityPrivate,
+		}); aerr != nil {
+			http.Error(w, "Forbidden", http.StatusForbidden)
+			return
+		}
+	} else if !errors.Is(err, store.ErrNotFound) {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if err := s.mgr.DaemonStore().DeleteSchedule(id); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(map[string]string{"status": "deleted"})
+}
+
+func (s *Server) handleUISaveProviderKeys(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.authorizeSensitiveUIHuman(w, r); !ok {
+		return
+	}
+	if s.apiSrv == nil {
+		http.Error(w, "api server unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	s.apiSrv.HandleSaveProviderKeys(w, r)
 }
