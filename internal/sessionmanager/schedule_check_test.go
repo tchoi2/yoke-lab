@@ -352,3 +352,42 @@ func TestScheduleCheckCmdJailedAtI2AndRefusedWithoutSandbox(t *testing.T) {
 		}
 	})
 }
+
+func TestRunCheckCmdLocalHostDrainsOutputBeforeClosingPipe(t *testing.T) {
+	tmp := t.TempDir()
+	wsDir := filepath.Join(tmp, "ws")
+	if err := os.MkdirAll(wsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.DataDir = filepath.Join(tmp, "data")
+	ds, err := store.OpenDaemonStore(cfg.DaemonDBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ds.Close()
+	mgr, err := New(cfg, ds, ownershipNoopProv{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	owner := "local:uid=1000"
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	for i := 0; i < 100; i++ {
+		out, refused, reason, err := mgr.runScheduleCheckCmd(ctx, store.Schedule{
+			ID:             "sch-pipe-drain",
+			SessionID:      "ses-pipe-drain",
+			OwnerPrincipal: owner,
+			CheckCmd:       "printf ok-pipe-drain",
+		}, store.SessionIndexRow{SessionMeta: store.SessionMeta{ID: "ses-pipe-drain", Cwd: wsDir, OwnerPrincipal: owner}})
+		if err != nil || refused {
+			t.Fatalf("iter %d: unexpected err=%v refused=%v reason=%q", i, err, refused, reason)
+		}
+		if out != "ok-pipe-drain" {
+			t.Fatalf("iter %d: truncated/empty output due to pipe close race: got %q, want %q", i, out, "ok-pipe-drain")
+		}
+	}
+}

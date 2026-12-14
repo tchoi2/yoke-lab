@@ -206,8 +206,13 @@ func (m *Manager) runScheduleCheckCmd(ctx context.Context, sc store.Schedule, pa
 		}
 	}()
 	waitErr := cmd.Wait()
+	select {
+	case <-readDone:
+	case <-time.After(200 * time.Millisecond):
+		_ = pr.Close()
+		<-readDone
+	}
 	_ = pr.Close()
-	<-readDone
 	outMu.Lock()
 	outStr := strings.TrimSpace(outBuf.String())
 	outMu.Unlock()
