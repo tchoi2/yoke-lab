@@ -681,8 +681,6 @@ func (o *Orchestrator) runAsyncSnapshotWorker(c *remoteSnapshotCoord, sandboxID,
 		c.retryCount++
 		delay := o.computeAsyncRetryDelay(c.retryCount)
 		c.nextRetryAt = now.Add(delay)
-		c.inFlight = false
-		c.queued = false
 		shouldScheduleRetry := allowRetry && !c.closed && !c.turnPending && !stopping
 		if shouldScheduleRetry {
 			c.cancelRetryTimerLocked()
@@ -698,13 +696,33 @@ func (o *Orchestrator) runAsyncSnapshotWorker(c *remoteSnapshotCoord, sandboxID,
 		}
 		releasing := relID != "" || relStop != nil || relDone != nil
 		if !releasing {
+			c.inFlight = false
+			c.queued = false
 			c.broadcastLocked()
 		}
 		c.mu.Unlock()
 		if releasing {
 			o.releaseAsyncLease(c.agentID, relID, relStop, relDone)
 			o.recordSnapshotLeaseReleased(c.agentID, curSbID, curRef, releaseLeaseReason, snapErr.Error(), now)
+			turnActiveNow := o.isInFlight(c.agentID)
 			c.mu.Lock()
+			if c.queued && !c.closed && !c.turnPending && !turnActiveNow {
+				c.queued = false
+				c.queuedSeq = 0
+				if c.queuedDetail != "" {
+					curDetail = c.queuedDetail
+				}
+				if c.queuedSbID != "" {
+					curSbID = c.queuedSbID
+				}
+				if c.queuedRef != "" {
+					curRef = c.queuedRef
+				}
+				c.mu.Unlock()
+				continue
+			}
+			c.inFlight = false
+			c.queued = false
 			c.broadcastLocked()
 			c.mu.Unlock()
 		}
