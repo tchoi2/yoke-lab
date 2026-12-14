@@ -51,6 +51,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs.StringVar(&cfg.DefaultEgressMode, "egress-mode", cfg.DefaultEgressMode, "default container egress mode: '' or 'node_gateway' (env: TAWL_ARP_EGRESS_MODE)")
 	fs.StringVar(&cfg.EgressProfilesRaw, "egress-profiles", cfg.EgressProfilesRaw, "named egress profile map 'profile=ref[,ref...];...' (env: TAWL_ARP_EGRESS_PROFILES)")
 	fs.StringVar(&cfg.EgressProfilesFile, "egress-profiles-file", cfg.EgressProfilesFile, "JSON file mapping egress profile names to ARP policy ref lists (env: TAWL_ARP_EGRESS_PROFILES_FILE)")
+	fs.StringVar(&cfg.GatewayCAPath, "gateway-ca-path", cfg.GatewayCAPath, "path inside sandbox to the egress gateway CA PEM bundle reported in effective_egress.gateway_ca_path (env: TAWL_ARP_GATEWAY_CA_PATH)")
 	fs.BoolVar(&cfg.RejectSecretEnv, "reject-secret-env", cfg.RejectSecretEnv, "reject forbidden secret env vars with -32007 instead of scrubbing (env: TAWL_ARP_REJECT_SECRET_ENV)")
 	fs.BoolVar(&showVersion, "version", false, "print protocol and driver version to stderr and exit")
 

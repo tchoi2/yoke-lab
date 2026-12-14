@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -101,6 +103,8 @@ type ExecutionContract struct {
 	WorkspacePolicy WorkspacePolicy      `toml:"workspace_policy" json:"workspace_policy,omitempty"`
 	Egress          string               `toml:"egress" json:"egress,omitempty"`
 	Capabilities    []string             `toml:"capabilities" json:"capabilities,omitempty"`
+	HarnessVersion  string               `toml:"harness_version" json:"harness_version,omitempty"`
+	ProviderBaseURL string               `toml:"provider_base_url" json:"provider_base_url,omitempty"`
 }
 
 // ContextSource is one entry in an AgentSpec's ordered ContextRecipe (D3.3).
@@ -284,6 +288,17 @@ func (s AgentSpec) Validate() error {
 	if cp.OutputCapShellBytes < 0 {
 		return fmt.Errorf("execution.context_policy.output_cap_shell_bytes must be non-negative: %w", ErrInvalidSpec)
 	}
+	if hv := strings.TrimSpace(exec.HarnessVersion); hv != "" {
+		if err := ValidatePinnedHarnessVersion(hv); err != nil {
+			return fmt.Errorf("execution.harness_version: %w: %w", err, ErrInvalidSpec)
+		}
+	}
+	if bu := strings.TrimSpace(exec.ProviderBaseURL); bu != "" {
+		u, uerr := url.Parse(bu)
+		if uerr != nil || (u.Scheme != "http" && u.Scheme != "https") || strings.TrimSpace(u.Host) == "" {
+			return fmt.Errorf("execution.provider_base_url %q must be a valid http(s) URL: %w", bu, ErrInvalidSpec)
+		}
+	}
 
 	for i, src := range s.ContextRecipe {
 		if strings.TrimSpace(src.Source) == "" {
@@ -332,4 +347,19 @@ func NormalizePathPatterns(field string, paths []string) ([]string, string) {
 		warn = fmt.Sprintf("%s dropped %d blank/whitespace-only path entry(s)", field, dropped)
 	}
 	return out, warn
+}
+
+var pinnedSemverRE = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$`)
+
+// ValidatePinnedHarnessVersion validates that v is an exact pinned semver version
+// (e.g. "2.1.72" or "1.0.24-beta.1") and refuses unpinned tags or ranges ("latest", "^1.0.0", "*").
+func ValidatePinnedHarnessVersion(v string) error {
+	s := strings.TrimSpace(v)
+	if s == "" {
+		return errors.New("harness version is empty (unpinned installs are refused)")
+	}
+	if !pinnedSemverRE.MatchString(s) {
+		return fmt.Errorf("harness version %q must be an exact pinned semver (e.g. 2.1.72); tags and ranges are refused", v)
+	}
+	return nil
 }

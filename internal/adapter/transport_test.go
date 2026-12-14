@@ -1,0 +1,182 @@
+package adapter
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"strings"
+	"sync"
+	"testing"
+)
+
+type stubRemoteStream struct {
+	stdinR *io.PipeReader
+	stdinW *io.PipeWriter
+	stdout io.ReadCloser
+	stderr io.ReadCloser
+
+	mu          sync.Mutex
+	signals     []string
+	killed      bool
+	stdinClosed bool
+	closed      bool
+	exitCode    int
+	waitErr     error
+}
+
+func newStubRemoteStream(stdout, stderr string, exitCode int) *stubRemoteStream {
+	sr, sw := io.Pipe()
+	return &stubRemoteStream{
+		stdinR:   sr,
+		stdinW:   sw,
+		stdout:   io.NopCloser(strings.NewReader(stdout)),
+		stderr:   io.NopCloser(strings.NewReader(stderr)),
+		exitCode: exitCode,
+	}
+}
+
+func (s *stubRemoteStream) Stdin() io.WriteCloser { return s.stdinW }
+func (s *stubRemoteStream) Stdout() io.ReadCloser { return s.stdout }
+func (s *stubRemoteStream) Stderr() io.ReadCloser { return s.stderr }
+func (s *stubRemoteStream) Signal(sig string) error {
+	s.mu.Lock()
+	s.signals = append(s.signals, sig)
+	s.mu.Unlock()
+	return nil
+}
+func (s *stubRemoteStream) Kill() error {
+	s.mu.Lock()
+	s.killed = true
+	s.mu.Unlock()
+	return nil
+}
+func (s *stubRemoteStream) CloseStdin() error {
+	s.mu.Lock()
+	s.stdinClosed = true
+	s.mu.Unlock()
+	return s.stdinW.Close()
+}
+func (s *stubRemoteStream) Wait() (int, error) { return s.exitCode, s.waitErr }
+func (s *stubRemoteStream) Close() error {
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
+	_ = s.stdinW.Close()
+	_ = s.stdinR.Close()
+	return nil
+}
+
+func TestRemoteProcTransportSanitizesEnvAndDelegatesStream(t *testing.T) {
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-host-sentinel-never-leak")
+	t.Setenv("OPENAI_API_KEY", "sk-openai-host-sentinel")
+	t.Setenv("TAWL_AUTH_TOKEN", "tawl-secret-token")
+
+	var gotReq RemoteProcSpawnSpec
+	stream := newStubRemoteStream("hello-out\n", "hello-err\n", 0)
+	tr := &RemoteProcTransport{
+		SandboxID: "sb_123",
+		Binary:    "/tmp/.tawl/npm-global/bin/claude",
+		WorkDir:   ".",
+		BaseEnv: map[string]string{
+			"HOME":                                     RemoteHarnessHomeDir,
+			"ANTHROPIC_API_KEY":                        RemotePlaceholderAPIKey,
+			"ANTHROPIC_BASE_URL":                       "https://api.anthropic.com",
+			"DISABLE_AUTOUPDATER":                      "1",
+			"DISABLE_TELEMETRY":                        "1",
+			"DISABLE_ERROR_REPORTING":                  "1",
+			"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+		},
+		Opener: RemoteProcOpenerFunc(func(_ context.Context, req RemoteProcSpawnSpec) (RemoteProcStream, error) {
+			gotReq = req
+			return stream, nil
+		}),
+	}
+
+	if !tr.IsRemote() {
+		t.Fatalf("expected IsRemote() == true")
+	}
+
+	proc, err := tr.Start(context.Background(), ProcessSpec{
+		Argv:    []string{"/host/bin/claude", "-p", "--output-format", "stream-json"},
+		WorkDir: "/host/work/dir",
+		Env: map[string]string{
+			"ANTHROPIC_API_KEY": "sk-ant-spec-sentinel",
+			"OPENAI_API_KEY":    "sk-openai-spec-sentinel",
+			"TAWL_AUTH_TOKEN":   "tok-spec-sentinel",
+			"TAWL_ARP_API_KEY":  "arp-secret",
+			"HOME":              "/home/hostuser",
+			"CLAUDE_CONFIG_DIR": "/home/hostuser/.claude",
+			"SAFE_CUSTOM_VAR":   "allowed-val",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	if proc.PID() != 0 {
+		t.Fatalf("remote PID = %d, want 0", proc.PID())
+	}
+	if gotReq.SandboxID != "sb_123" {
+		t.Fatalf("SandboxID = %q, want sb_123", gotReq.SandboxID)
+	}
+	if gotReq.Argv[0] != "/tmp/.tawl/npm-global/bin/claude" {
+		t.Fatalf("argv[0] = %q, want remote binary override", gotReq.Argv[0])
+	}
+	if gotReq.WorkDir != "." {
+		t.Fatalf("WorkDir = %q, want '.'", gotReq.WorkDir)
+	}
+	if gotReq.Env["ANTHROPIC_API_KEY"] != RemotePlaceholderAPIKey {
+		t.Fatalf("ANTHROPIC_API_KEY = %q, want %q", gotReq.Env["ANTHROPIC_API_KEY"], RemotePlaceholderAPIKey)
+	}
+	if gotReq.Env["HOME"] != RemoteHarnessHomeDir {
+		t.Fatalf("HOME = %q, want %q", gotReq.Env["HOME"], RemoteHarnessHomeDir)
+	}
+	if gotReq.Env["SAFE_CUSTOM_VAR"] != "allowed-val" {
+		t.Fatalf("SAFE_CUSTOM_VAR = %q, want allowed-val", gotReq.Env["SAFE_CUSTOM_VAR"])
+	}
+	for _, forbidden := range []string{"OPENAI_API_KEY", "TAWL_AUTH_TOKEN", "TAWL_ARP_API_KEY", "CLAUDE_CONFIG_DIR"} {
+		if v, exists := gotReq.Env[forbidden]; exists {
+			t.Fatalf("forbidden env key %s leaked into remote proc: %q", forbidden, v)
+		}
+	}
+	for k, v := range gotReq.Env {
+		if strings.Contains(v, "sentinel") {
+			t.Fatalf("sentinel value leaked via env %s=%q", k, v)
+		}
+	}
+
+	// Verify stdio + signal + kill + close_stdin + wait + close delegation.
+	go func() {
+		_, _ = proc.Stdin().Write([]byte("ping\n"))
+		_ = proc.Stdin().Close()
+	}()
+	inData, err := io.ReadAll(stream.stdinR)
+	if err != nil || string(inData) != "ping\n" {
+		t.Fatalf("stdin read = %q err=%v", string(inData), err)
+	}
+	var outBuf, errBuf bytes.Buffer
+	_, _ = io.Copy(&outBuf, proc.Stdout())
+	_, _ = io.Copy(&errBuf, proc.Stderr())
+	if outBuf.String() != "hello-out\n" || errBuf.String() != "hello-err\n" {
+		t.Fatalf("stdout=%q stderr=%q", outBuf.String(), errBuf.String())
+	}
+	if err := proc.Signal("INT"); err != nil {
+		t.Fatalf("Signal: %v", err)
+	}
+	if err := proc.Kill(); err != nil {
+		t.Fatalf("Kill: %v", err)
+	}
+	code, err := proc.Wait()
+	if err != nil || code != 0 {
+		t.Fatalf("Wait = (%d, %v), want (0, nil)", code, err)
+	}
+	if err := proc.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	stream.mu.Lock()
+	defer stream.mu.Unlock()
+	if !stream.stdinClosed || !stream.killed || !stream.closed || len(stream.signals) != 1 || stream.signals[0] != "INT" {
+		t.Fatalf("unexpected stream state: stdinClosed=%v killed=%v closed=%v signals=%v",
+			stream.stdinClosed, stream.killed, stream.closed, stream.signals)
+	}
+}

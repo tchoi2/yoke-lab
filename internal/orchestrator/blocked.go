@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/tchoi2/tawl/internal/adapter"
@@ -20,6 +21,73 @@ type turnEventSink struct {
 	curFence                   func() store.LeaderFence
 	agentID, sessionID, taskID string
 	next                       adapter.EventSink
+
+	agentBudgetUSD  float64
+	priorCostUSD    float64
+	onBudgetOverrun func(reason string)
+
+	budgetMu          sync.Mutex
+	midTurnCostUSD    float64
+	budgetExceeded    bool
+	budgetOverrunText string
+}
+
+func (s *turnEventSink) recordMidTurnCost(stepDelta, cumulativeTotal float64, ev adapter.Event) {
+	if s.agentBudgetUSD <= 0 {
+		return
+	}
+	var (
+		trigger bool
+		reason  string
+	)
+	s.budgetMu.Lock()
+	if cumulativeTotal > 0 && cumulativeTotal > s.midTurnCostUSD {
+		s.midTurnCostUSD = cumulativeTotal
+	} else if stepDelta > 0 {
+		s.midTurnCostUSD += stepDelta
+	}
+	totalSpend := s.priorCostUSD + s.midTurnCostUSD
+	if !s.budgetExceeded && totalSpend >= s.agentBudgetUSD {
+		s.budgetExceeded = true
+		reason = fmt.Sprintf("mid-turn budget overrun: agent %q spend $%.4f reached budget $%.4f (in-flight turn killed)", s.agentID, totalSpend, s.agentBudgetUSD)
+		s.budgetOverrunText = reason
+		trigger = true
+	}
+	s.budgetMu.Unlock()
+
+	if trigger {
+		overrunEv := adapter.Event{
+			SchemaVersion: adapter.SchemaVersionC6,
+			Timestamp:     s.orch.now(),
+			Layer:         adapter.LayerLifecycle,
+			Type:          "budget.overrun",
+			AgentID:       s.agentID,
+			SessionID:     s.sessionID,
+			TaskID:        s.taskID,
+			TurnSeq:       ev.TurnSeq,
+			Harness:       ev.Harness,
+			Trusted:       true,
+			Payload: map[string]any{
+				"budget_usd":     s.agentBudgetUSD,
+				"prior_cost_usd": s.priorCostUSD,
+				"turn_cost_usd":  s.midTurnCostUSD,
+				"reason":         reason,
+			},
+		}
+		s.orch.publishAdapterEvent(overrunEv)
+		if s.next != nil {
+			s.next.EmitEvent(overrunEv)
+		}
+		if s.onBudgetOverrun != nil {
+			s.onBudgetOverrun(reason)
+		}
+	}
+}
+
+func (s *turnEventSink) budgetOverrunStatus() (exceeded bool, reason string, observedCost float64) {
+	s.budgetMu.Lock()
+	defer s.budgetMu.Unlock()
+	return s.budgetExceeded, s.budgetOverrunText, s.midTurnCostUSD
 }
 
 func (s *turnEventSink) EmitEvent(ev adapter.Event) {
@@ -30,6 +98,18 @@ func (s *turnEventSink) EmitEvent(ev adapter.Event) {
 	s.orch.publishAdapterEvent(ev)
 	if s.next != nil {
 		s.next.EmitEvent(ev)
+	}
+	if ev.Trusted && ev.Layer == adapter.LayerHarness && ev.Type == "usage.step" && ev.Payload != nil {
+		var stepCost, totalCost float64
+		if f, ok := ev.Payload["cost_usd"].(float64); ok {
+			stepCost = f
+		}
+		if f, ok := ev.Payload["total_cost_usd"].(float64); ok {
+			totalCost = f
+		}
+		if stepCost > 0 || totalCost > 0 {
+			s.recordMidTurnCost(stepCost, totalCost, ev)
+		}
 	}
 	if ev.Trusted && ev.Layer == adapter.LayerLifecycle && ev.Type == "agent.blocked" {
 		_, _ = s.orch.HandleBlocked(s.ctx, s.curFence(), ev)

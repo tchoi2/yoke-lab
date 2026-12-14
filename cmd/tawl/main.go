@@ -837,6 +837,9 @@ func newProductionRemoteDrivers(cfg config.Config) ([]orchestrator.RemoteDriverC
 			MinIsolation:               d.EffectiveMinIsolation(),
 			DefaultEgressProfile:       strings.TrimSpace(d.EgressProfile),
 			AllowUnenforcedDeniedPaths: d.AllowUnenforcedDeniedPaths,
+			AllowLoopbackReplay:        d.AllowLoopbackReplay,
+			RemoteClaudeBinary:         strings.TrimSpace(d.RemoteClaudeBinary),
+			DefaultClaudeVersion:       strings.TrimSpace(d.DefaultClaudeVersion),
 		})
 	}
 	return driverCfgs, provs, nil

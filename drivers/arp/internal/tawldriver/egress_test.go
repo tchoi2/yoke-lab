@@ -638,3 +638,50 @@ func TestARPDriver_GitTerminalPromptDisabledInExecAndPTY(t *testing.T) {
 		t.Fatalf("must not set any git credential helper, got:\n%s", envText)
 	}
 }
+
+func TestARPDriver_GatewayCAPathReportedAndValidated(t *testing.T) {
+	ctx := context.Background()
+	dp := testfake.NewFakeSandboxd(t)
+	cp := testfake.NewFakeCP(t, dp.URL())
+
+	// Invalid relative gateway CA path MUST fail closed at driver startup.
+	if _, err := NewARPDriver(Config{
+		ClientConfig:      scalesandbox.ClientConfig{BaseURL: cp.URL()},
+		Team:              "t",
+		Customer:          "c",
+		Product:           "p",
+		EgressProfilesRaw: "anthropic=pol-anthropic@1",
+		GatewayCAPath:     "relative/ca.pem",
+	}); err == nil {
+		t.Fatalf("expected invalid relative GatewayCAPath to fail NewARPDriver")
+	}
+
+	const wantCA = "/etc/ssl/certs/arp-node-gateway-ca.pem"
+	drv := newTestDriver(t, cp, func(cfg *Config) {
+		cfg.EgressProfilesRaw = "anthropic=pol-anthropic@1"
+		cfg.GatewayCAPath = wantCA
+	})
+
+	cr, err := drv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{
+		MinIsolation: "I3",
+		Network:      sandboxdriver.NetworkConfig{EgressProfile: "anthropic"},
+	}, newRecordNotifier())
+	if err != nil {
+		t.Fatalf("CreateSandbox: %v", err)
+	}
+	if cr.EffectiveEgress == nil || cr.EffectiveEgress.GatewayCAPath != wantCA {
+		t.Fatalf("expected CreateSandbox EffectiveEgress.GatewayCAPath=%q, got %+v", wantCA, cr.EffectiveEgress)
+	}
+
+	st, err := drv.SandboxStatus(ctx, sandboxdriver.StatusSandboxReq{
+		SandboxID:     cr.SandboxID,
+		RemoteRef:     cr.RemoteRef,
+		EgressProfile: "anthropic",
+	})
+	if err != nil {
+		t.Fatalf("SandboxStatus: %v", err)
+	}
+	if st.EffectiveEgress == nil || st.EffectiveEgress.GatewayCAPath != wantCA {
+		t.Fatalf("expected SandboxStatus EffectiveEgress.GatewayCAPath=%q, got %+v", wantCA, st.EffectiveEgress)
+	}
+}

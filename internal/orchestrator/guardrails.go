@@ -130,9 +130,6 @@ func (o *Orchestrator) SpawnManagedAgent(ctx context.Context, req SpawnRequest) 
 	)
 
 	if isRemote {
-		if err := o.validateRemoteHarness(harness); err != nil {
-			return SpawnResult{}, err
-		}
 		if o.cfg.BundleStore == nil {
 			return SpawnResult{}, fmt.Errorf("remote placement requires BundleStore configured on orchestrator")
 		}
@@ -158,6 +155,9 @@ func (o *Orchestrator) SpawnManagedAgent(ctx context.Context, req SpawnRequest) 
 		hs, cerr := o.ensureDriverConnected(ctx, drvEntry)
 		if cerr != nil {
 			return SpawnResult{}, cerr
+		}
+		if err := o.validateRemoteHarnessForDriver(drvEntry, hs, harness, egressProfile, &resolved); err != nil {
+			return SpawnResult{}, err
 		}
 
 		driverMaxIso := drvEntry.cfg.Provider.IsolationLevel()
@@ -203,7 +203,7 @@ func (o *Orchestrator) SpawnManagedAgent(ctx context.Context, req SpawnRequest) 
 			}
 		}
 
-		compiled, err = o.compileSpecWithOptions(resolved, harness, iso, agentID, "", req.StrictSecurity, req.AllowAdvisory, true)
+		compiled, err = o.compileSpecWithOptions(resolved, harness, iso, agentID, "", req.StrictSecurity, req.AllowAdvisory, true, driverSupportsProcSpawn(drvEntry, hs))
 		if err != nil {
 			return SpawnResult{}, err
 		}
@@ -267,7 +267,7 @@ func (o *Orchestrator) SpawnManagedAgent(ctx context.Context, req SpawnRequest) 
 		if isoRank(iso) > isoRank(runtimeIso) {
 			return SpawnResult{}, fmt.Errorf("requested isolation %s exceeds placement isolation %s: %w", iso, runtimeIso, spec.ErrInsufficientIsolation)
 		}
-		compiled, err = o.compileSpecWithOptions(resolved, harness, iso, agentID, "", req.StrictSecurity, req.AllowAdvisory, false)
+		compiled, err = o.compileSpecWithOptions(resolved, harness, iso, agentID, "", req.StrictSecurity, req.AllowAdvisory, false, false)
 		if err != nil {
 			return SpawnResult{}, err
 		}
@@ -450,10 +450,10 @@ func isoRank(level string) int {
 }
 
 func (o *Orchestrator) compileSpec(resolved spec.IndexedSpec, harness, iso, agentID, sessionID string, strictSec, allowAdv bool) (spec.CompiledPolicy, error) {
-	return o.compileSpecWithOptions(resolved, harness, iso, agentID, sessionID, strictSec, allowAdv, false)
+	return o.compileSpecWithOptions(resolved, harness, iso, agentID, sessionID, strictSec, allowAdv, false, false)
 }
 
-func (o *Orchestrator) compileSpecWithOptions(resolved spec.IndexedSpec, harness, iso, agentID, sessionID string, strictSec, allowAdv, remotePlacement bool) (spec.CompiledPolicy, error) {
+func (o *Orchestrator) compileSpecWithOptions(resolved spec.IndexedSpec, harness, iso, agentID, sessionID string, strictSec, allowAdv, remotePlacement, remoteProcSpawn bool) (spec.CompiledPolicy, error) {
 	h := firstNonEmpty(strings.TrimSpace(harness), "tawl-native")
 	desc, ok := o.cfg.Descriptors.Get(h)
 	if !ok {
@@ -461,6 +461,7 @@ func (o *Orchestrator) compileSpecWithOptions(resolved spec.IndexedSpec, harness
 	}
 	return spec.Compile(resolved, desc, spec.BoundedOverrides{}, spec.CompileOptions{
 		RemotePlacement:  remotePlacement,
+		RemoteProcSpawn:  remoteProcSpawn,
 		RuntimeIsolation: firstNonEmpty(strings.TrimSpace(iso), strings.TrimSpace(o.cfg.RuntimeIsolation), "I1"),
 		StrictSecurity:   strictSec, AllowAdvisory: allowAdv, AgentID: agentID, SessionID: sessionID, Now: o.now(),
 	})
@@ -535,15 +536,25 @@ func (o *Orchestrator) resolveAgentPolicyForHarness(agent store.Agent, harness, 
 		}
 		mountIso := ""
 		remotePlacement := false
+		remoteProcSpawn := false
 		if detail, derr := o.cfg.Store.GetAgentDetail(agent.ID); derr == nil {
 			if detail.Mount != nil {
 				mountIso = strings.TrimSpace(detail.Mount.IsolationLevel)
 			}
 			if detail.Environment != nil && detail.Environment.Kind == store.EnvKindRemoteSandbox {
 				remotePlacement = true
+				if entry, ok := o.remoteDrivers[strings.TrimSpace(detail.Environment.DriverName)]; ok && entry != nil {
+					entry.mu.Lock()
+					var hs sandboxdriver.HandshakeResp
+					if entry.handshake != nil {
+						hs = *entry.handshake
+					}
+					entry.mu.Unlock()
+					remoteProcSpawn = driverSupportsProcSpawn(entry, hs)
+				}
 			}
 		}
-		compiled, err := o.compileSpecWithOptions(resolved, h, mountIso, agent.ID, sid, false, false, remotePlacement)
+		compiled, err := o.compileSpecWithOptions(resolved, h, mountIso, agent.ID, sid, false, false, remotePlacement, remoteProcSpawn)
 		if err != nil {
 			return adapter.PolicyProfile{}, err
 		}

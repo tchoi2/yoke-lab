@@ -19,12 +19,13 @@ func Descriptor() adapter.HarnessDescriptor {
 			"workspace_policy": adapter.SlotMeasured,
 		},
 		Capabilities: adapter.Capabilities{
-			Steer:           true,
-			Interrupt:       true,
-			PTYAttach:       true,
-			Fork:            true,
-			NativeResume:    true,
-			PermissionSTDIO: true,
+			Steer:               true,
+			Interrupt:           true,
+			PTYAttach:           true,
+			Fork:                true,
+			NativeResume:        true,
+			PermissionSTDIO:     true,
+			RemoteProcTransport: true,
 		},
 	}
 }

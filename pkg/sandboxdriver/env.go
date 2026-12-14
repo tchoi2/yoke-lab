@@ -192,6 +192,39 @@ func IsForbiddenSandboxEnvValue(val string) bool {
 	return false
 }
 
+// RemotePlaceholderAPIKey is the exact non-secret placeholder API key permitted
+// for remote Mode B harnesses whose real credentials are injected by the egress gateway.
+const RemotePlaceholderAPIKey = "tawl-placeholder"
+
+func isAllowedRemoteModeBEnv(key, val string) bool {
+	if strings.ContainsAny(key, "=\x00\r\n") || strings.ContainsRune(val, 0) {
+		return false
+	}
+	u := strings.ToUpper(strings.TrimSpace(key))
+	switch u {
+	case "ANTHROPIC_API_KEY":
+		// Strictly ONLY the exact non-secret placeholder is permitted; every other value
+		// (real keys, empty strings, arbitrary tokens) remains forbidden.
+		return val == RemotePlaceholderAPIKey
+	case "ANTHROPIC_BASE_URL":
+		if val == "" || IsForbiddenSandboxEnvValue(val) {
+			return false
+		}
+		lower := strings.ToLower(strings.TrimSpace(val))
+		if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
+			return false
+		}
+		// Never permit embedded userinfo (user:pass@host or user@host).
+		rest := lower[strings.Index(lower, "://")+3:]
+		if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+			rest = rest[:slash]
+		}
+		return rest != "" && !strings.Contains(rest, "@")
+	default:
+		return false
+	}
+}
+
 // SanitizeSandboxEnv removes all forbidden credential and host-auth environment
 // variables (checking both key names and value patterns) before transmitting env
 // to a remote sandbox. It returns a new clean map and a deterministically sorted
@@ -201,7 +234,7 @@ func SanitizeSandboxEnv(env map[string]string) (clean map[string]string, strippe
 		return nil, nil
 	}
 	for k, v := range env {
-		if IsForbiddenSandboxEnvKey(k) || IsForbiddenSandboxEnvValue(v) {
+		if !isAllowedRemoteModeBEnv(k, v) && (IsForbiddenSandboxEnvKey(k) || IsForbiddenSandboxEnvValue(v)) {
 			stripped = append(stripped, k)
 			continue
 		}

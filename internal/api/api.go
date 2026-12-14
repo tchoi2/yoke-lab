@@ -1176,6 +1176,10 @@ func writeOrchestratorErr(w http.ResponseWriter, err error) {
 	case errors.Is(err, sandboxdriver.ErrTimeout),
 		errors.Is(err, context.DeadlineExceeded):
 		writeErr(w, http.StatusGatewayTimeout, err)
+	case errors.Is(err, orchestrator.ErrRemoteModeBEgressProfileRequired),
+		errors.Is(err, orchestrator.ErrUnpinnedHarnessInstall),
+		errors.Is(err, orchestrator.ErrHarnessVersionMismatch):
+		writeErr(w, http.StatusBadRequest, err)
 	case errors.Is(err, spec.ErrDirtySpecRemote),
 		errors.Is(err, spec.ErrOverrideRequiresIdle),
 		errors.Is(err, spec.ErrOverrideWeakensPolicy),
@@ -2798,6 +2802,10 @@ func writeSpecErr(w http.ResponseWriter, err error) {
 		writeErr(w, http.StatusNotFound, err)
 	case errors.Is(err, spec.ErrAmbiguousHash):
 		writeErr(w, http.StatusConflict, err)
+	case errors.Is(err, orchestrator.ErrRemoteModeBEgressProfileRequired),
+		errors.Is(err, orchestrator.ErrUnpinnedHarnessInstall),
+		errors.Is(err, orchestrator.ErrHarnessVersionMismatch):
+		writeErr(w, http.StatusBadRequest, err)
 	case errors.Is(err, spec.ErrDirtySpecRemote),
 		errors.Is(err, spec.ErrOverrideRequiresIdle),
 		errors.Is(err, spec.ErrOverrideWeakensPolicy),

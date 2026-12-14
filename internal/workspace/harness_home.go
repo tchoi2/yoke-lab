@@ -1,0 +1,1486 @@
+package workspace
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/tchoi2/tawl/internal/executor"
+)
+
+const (
+	// DefaultRemoteHarnessHomeDir is the isolated per-agent HOME inside remote sandboxes.
+	DefaultRemoteHarnessHomeDir = "/tmp/.tawl/home"
+
+	harnessHomeMaxEntries        = 50000
+	harnessHomeChunkBytes        = 512 * 1024
+	harnessHomeBatchMaxRawBytes  = 512 * 1024
+	harnessHomeExecOutputCap     = 2 * 1024 * 1024
+	harnessHomeExecTimeout       = 60 * time.Second
+	harnessHomeRetainedSnapshots = 3
+)
+
+// HarnessHomeEntry describes one regular file, directory, or symlink inside an
+// agent's isolated remote harness home (/tmp/.tawl/home). Stored strictly in
+// Zone 1 as a separate manifest root, never inside the workspace git tree.
+type HarnessHomeEntry struct {
+	Path          string `json:"path"`
+	Kind          string `json:"kind"` // "file" | "dir" | "symlink"
+	Mode          uint32 `json:"mode"`
+	Size          int64  `json:"size,omitempty"`
+	SHA256        string `json:"sha256,omitempty"`
+	SymlinkTarget string `json:"symlink_target,omitempty"`
+}
+
+// HarnessHomeSnapshot is the verified Zone 1 metadata for one per-agent harness
+// home snapshot, completely separate from workspace snapshots/diff/promote.
+type HarnessHomeSnapshot struct {
+	SnapshotID     string    `json:"snapshot_id"`
+	AgentID        string    `json:"agent_id"`
+	ManifestSHA256 string    `json:"manifest_sha256"`
+	EntryCount     int       `json:"entry_count"`
+	TotalBytes     int64     `json:"total_bytes"`
+	CreatedAt      time.Time `json:"created_at"`
+}
+
+type persistedHarnessHomeSnapshot struct {
+	Meta    HarnessHomeSnapshot `json:"meta"`
+	Entries []HarnessHomeEntry  `json:"entries"`
+}
+
+type harnessHomeLatestRef struct {
+	SnapshotID     string    `json:"snapshot_id"`
+	AgentID        string    `json:"agent_id"`
+	ManifestSHA256 string    `json:"manifest_sha256"`
+	UpdatedAt      time.Time `json:"updated_at"`
+}
+
+func (b *GitBundleStore) harnessHomeLock(agentID string) *sync.Mutex {
+	key := "hh:" + strings.TrimSpace(agentID)
+	return b.workspaceLock(key)
+}
+
+func sanitizeHarnessHomeAgentID(agentID string) (string, error) {
+	id := strings.TrimSpace(agentID)
+	if id == "" {
+		return "", fmt.Errorf("%w: agent_id is required for harness home", ErrInvalidRequest)
+	}
+	if strings.ContainsAny(id, "/\\\x00") || id == "." || id == ".." {
+		return "", fmt.Errorf("%w: invalid agent_id %q for harness home", ErrInvalidRequest, agentID)
+	}
+	var sb strings.Builder
+	for _, r := range id {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
+			sb.WriteRune(r)
+		} else {
+			sb.WriteByte('_')
+		}
+	}
+	sum := sha256.Sum256([]byte(id))
+	return sb.String() + "-" + hex.EncodeToString(sum[:6]), nil
+}
+
+func (b *GitBundleStore) harnessHomeRootDir(agentID string) (string, error) {
+	base := strings.TrimSpace(b.cfg.PrivateStoreDir)
+	if base == "" {
+		return "", fmt.Errorf("%w: PrivateStoreDir is not configured for harness home storage", ErrInvalidRequest)
+	}
+	dirName, err := sanitizeHarnessHomeAgentID(agentID)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(base, "harness-homes", dirName), nil
+}
+
+func validateRemoteHarnessHomeDir(dir string) (string, error) {
+	d := strings.TrimSpace(dir)
+	if d == "" {
+		return "", fmt.Errorf("%w: remote harness home dir is empty", ErrInvalidRequest)
+	}
+	if strings.ContainsAny(d, "\x00\r\n") || !strings.HasPrefix(d, "/") {
+		return "", fmt.Errorf("%w: invalid remote harness home dir %q", ErrUnsafeRestore, dir)
+	}
+	clean := path.Clean(d)
+	if clean == "/" || clean == "/tmp" || clean == "/workspace" || strings.Contains(clean, "/../") {
+		return "", fmt.Errorf("%w: unsafe remote harness home dir %q", ErrUnsafeRestore, dir)
+	}
+	return clean, nil
+}
+
+// ResolveRemoteHarnessHomeDir determines the isolated per-sandbox harness home path.
+// On real container/VM sandboxes (TMPDIR unset or "/tmp") this returns "/tmp/.tawl/home".
+// On host-process test drivers with per-sandbox TMPDIR (e.g. fakedriver), this returns
+// "$TMPDIR/.tawl/home" so parallel test sandboxes never share host /tmp state.
+func (b *GitBundleStore) ResolveRemoteHarnessHomeDir(ctx context.Context, execClient executor.WorkspaceExecutor) (string, error) {
+	if execClient == nil {
+		return "", fmt.Errorf("%w: executor is required", ErrInvalidRequest)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	resp, err := execClient.Exec(ctx, executor.ExecReq{
+		Argv: []string{
+			"sh", "-c",
+			`t="${TMPDIR:-/tmp}"; if [ -z "$t" ] || [ "$t" = "/tmp" ]; then printf '/tmp/.tawl/home'; else printf '%s/.tawl/home' "${t%/}"; fi`,
+		},
+		Timeout: 10 * time.Second,
+	})
+	if err != nil {
+		return "", fmt.Errorf("resolve remote harness home dir: %w", err)
+	}
+	if resp.ExitCode != 0 {
+		return "", fmt.Errorf("resolve remote harness home dir failed (exit %d): %s", resp.ExitCode, strings.TrimSpace(resp.Stderr))
+	}
+	return validateRemoteHarnessHomeDir(resp.Stdout)
+}
+
+const pyWalkHarnessHomeScript = `
+import hashlib, json, os, stat, sys
+
+root = sys.argv[1]
+max_entries = int(sys.argv[2])
+entries = []
+
+EXCLUDED_TOP_DIRS = {
+    ".cache", ".npm", ".yarn", ".pnpm-store", ".bun",
+    ".cargo", ".rustup", ".m2", ".gradle", ".ivy2", ".sbt",
+    ".nuget", ".pyenv", ".nvm", ".rbenv", "go", "node_modules", ".Trash",
+}
+EXCLUDED_REL_DIRS = {
+    ".local/share/uv",
+    ".local/share/virtualenv",
+    ".local/pipx",
+}
+
+def is_excluded_dir(rel_path):
+    top = rel_path.split("/", 1)[0]
+    return top in EXCLUDED_TOP_DIRS or rel_path in EXCLUDED_REL_DIRS
+
+if os.path.isdir(root) and not os.path.islink(root):
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames.sort()
+        filenames.sort()
+        rel_dir = os.path.relpath(dirpath, root)
+        if rel_dir != ".":
+            rel_dir_posix = rel_dir.replace(os.sep, "/")
+            if is_excluded_dir(rel_dir_posix):
+                dirnames[:] = []
+                continue
+            st = os.lstat(dirpath)
+            entries.append({
+                "path": rel_dir_posix,
+                "kind": "dir",
+                "mode": stat.S_IMODE(st.st_mode) & 0o777,
+            })
+            if len(entries) > max_entries:
+                sys.stderr.write("harness home entry limit exceeded\n")
+                sys.exit(2)
+        for name in list(dirnames):
+            full = os.path.join(dirpath, name)
+            rel = os.path.relpath(full, root).replace(os.sep, "/")
+            st = os.lstat(full)
+            if stat.S_ISLNK(st.st_mode):
+                if not is_excluded_dir(rel):
+                    entries.append({
+                        "path": rel,
+                        "kind": "symlink",
+                        "mode": stat.S_IMODE(st.st_mode) & 0o777,
+                        "symlink_target": os.readlink(full),
+                    })
+                dirnames.remove(name)
+                if len(entries) > max_entries:
+                    sys.stderr.write("harness home entry limit exceeded\n")
+                    sys.exit(2)
+            elif is_excluded_dir(rel):
+                dirnames.remove(name)
+        for name in filenames:
+            full = os.path.join(dirpath, name)
+            st = os.lstat(full)
+            rel = os.path.relpath(full, root).replace(os.sep, "/")
+            if stat.S_ISLNK(st.st_mode):
+                entries.append({
+                    "path": rel,
+                    "kind": "symlink",
+                    "mode": stat.S_IMODE(st.st_mode) & 0o777,
+                    "symlink_target": os.readlink(full),
+                })
+            elif stat.S_ISREG(st.st_mode):
+                h = hashlib.sha256()
+                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                fd = os.open(full, flags)
+                try:
+                    with os.fdopen(fd, "rb") as f:
+                        while True:
+                            chunk = f.read(65536)
+                            if not chunk:
+                                break
+                            h.update(chunk)
+                except Exception:
+                    raise
+                entries.append({
+                    "path": rel,
+                    "kind": "file",
+                    "mode": stat.S_IMODE(st.st_mode) & 0o777,
+                    "size": st.st_size,
+                    "sha256": h.hexdigest(),
+                })
+            if len(entries) > max_entries:
+                sys.stderr.write("harness home entry limit exceeded\n")
+                sys.exit(2)
+
+json.dump({"entries": entries}, sys.stdout)
+`
+
+const nodeWalkHarnessHomeScript = `
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+
+const root = process.argv[1];
+const maxEntries = parseInt(process.argv[2], 10);
+const entries = [];
+
+const EXCLUDED_TOP_DIRS = new Set([
+  '.cache', '.npm', '.yarn', '.pnpm-store', '.bun',
+  '.cargo', '.rustup', '.m2', '.gradle', '.ivy2', '.sbt',
+  '.nuget', '.pyenv', '.nvm', '.rbenv', 'go', 'node_modules', '.Trash',
+]);
+const EXCLUDED_REL_DIRS = new Set([
+  '.local/share/uv',
+  '.local/share/virtualenv',
+  '.local/pipx',
+]);
+
+function isExcludedDir(rel) {
+  const top = rel.split('/', 1)[0];
+  return EXCLUDED_TOP_DIRS.has(top) || EXCLUDED_REL_DIRS.has(rel);
+}
+
+function walk(dir) {
+  let names;
+  try { names = fs.readdirSync(dir).sort(); } catch { return; }
+  for (const name of names) {
+    const full = path.join(dir, name);
+    const st = fs.lstatSync(full);
+    const rel = path.relative(root, full).split(path.sep).join('/');
+    if (st.isSymbolicLink()) {
+      if (!isExcludedDir(rel)) {
+        entries.push({ path: rel, kind: 'symlink', mode: st.mode & 0o777, symlink_target: fs.readlinkSync(full) });
+      }
+    } else if (st.isDirectory()) {
+      if (isExcludedDir(rel)) continue;
+      entries.push({ path: rel, kind: 'dir', mode: st.mode & 0o777 });
+      if (entries.length > maxEntries) { process.stderr.write('harness home entry limit exceeded\n'); process.exit(2); }
+      walk(full);
+    } else if (st.isFile()) {
+      const data = fs.readFileSync(full);
+      const hash = crypto.createHash('sha256').update(data).digest('hex');
+      entries.push({ path: rel, kind: 'file', mode: st.mode & 0o777, size: st.size, sha256: hash });
+    }
+    if (entries.length > maxEntries) { process.stderr.write('harness home entry limit exceeded\n'); process.exit(2); }
+  }
+}
+
+try {
+  const rst = fs.lstatSync(root);
+  if (rst.isDirectory() && !rst.isSymbolicLink()) walk(root);
+} catch {}
+process.stdout.write(JSON.stringify({ entries }));
+`
+
+const pyReadBatchScript = `
+import base64, json, os, sys
+
+root = sys.argv[1]
+reqs = json.load(sys.stdin)
+out = []
+for item in reqs:
+    rel = item["path"]
+    off = int(item.get("offset", 0))
+    length = int(item.get("length", -1))
+    full = os.path.join(root, rel)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(full, flags)
+    try:
+        if off > 0:
+            os.lseek(fd, off, os.SEEK_SET)
+        chunks = []
+        rem = length
+        while True:
+            n = 65536 if rem < 0 else min(65536, rem)
+            if n == 0:
+                break
+            b = os.read(fd, n)
+            if not b:
+                break
+            chunks.append(b)
+            if rem > 0:
+                rem -= len(b)
+        data = b"".join(chunks)
+    finally:
+        os.close(fd)
+    out.append({"path": rel, "offset": off, "data_b64": base64.b64encode(data).decode("ascii")})
+json.dump(out, sys.stdout)
+`
+
+const nodeReadBatchScript = `
+const fs = require('fs');
+const path = require('path');
+
+const root = process.argv[1];
+const reqs = JSON.parse(fs.readFileSync(0, 'utf8'));
+const out = [];
+for (const item of reqs) {
+  const full = path.join(root, item.path);
+  const st = fs.lstatSync(full);
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new Error('not a regular file: ' + item.path);
+  }
+  const off = item.offset || 0;
+  const len = item.length > 0 ? item.length : Math.max(0, st.size - off);
+  const buf = Buffer.alloc(len);
+  const fd = fs.openSync(full, 'r');
+  try {
+    const n = len > 0 ? fs.readSync(fd, buf, 0, len, off) : 0;
+    out.push({ path: item.path, offset: off, data_b64: buf.subarray(0, n).toString('base64') });
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+process.stdout.write(JSON.stringify(out));
+`
+
+const pyWriteBatchScript = `
+import base64, json, os, shutil, stat, sys
+
+root = sys.argv[1]
+ops = json.load(sys.stdin)
+
+def make_tree_writable(full):
+    st = os.lstat(full)
+    if stat.S_ISLNK(st.st_mode):
+        return
+    if stat.S_ISDIR(st.st_mode):
+        try:
+            os.chmod(full, (stat.S_IMODE(st.st_mode) & 0o777) | 0o700)
+        except OSError:
+            pass
+        for dirpath, dirnames, _ in os.walk(full, followlinks=False):
+            for d in list(dirnames):
+                sub = os.path.join(dirpath, d)
+                try:
+                    sst = os.lstat(sub)
+                    if stat.S_ISDIR(sst.st_mode) and not stat.S_ISLNK(sst.st_mode):
+                        os.chmod(sub, (stat.S_IMODE(sst.st_mode) & 0o777) | 0o700)
+                except OSError:
+                    pass
+
+def remove_existing(full):
+    if not os.path.lexists(full):
+        return
+    st = os.lstat(full)
+    if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+        make_tree_writable(full)
+        shutil.rmtree(full)
+    else:
+        os.unlink(full)
+
+def ensure_real_parent_dirs(rel):
+    parts = [p for p in rel.split("/")[:-1] if p and p != "."]
+    cur = root
+    for p in parts:
+        cur = os.path.join(cur, p)
+        if os.path.lexists(cur):
+            st = os.lstat(cur)
+            if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
+                remove_existing(cur)
+                os.mkdir(cur, 0o700)
+            else:
+                # Ensure parent dir stays writable while writing children; final dir
+                # modes are applied deepest-first in the trailing chmod pass (R2-S1).
+                if (stat.S_IMODE(st.st_mode) & 0o700) != 0o700:
+                    os.chmod(cur, (stat.S_IMODE(st.st_mode) & 0o777) | 0o700)
+        else:
+            os.mkdir(cur, 0o700)
+
+for op in ops:
+    kind = op["kind"]
+    rel = op["path"]
+    full = os.path.join(root, rel)
+    if kind == "dir":
+        ensure_real_parent_dirs(rel)
+        if os.path.lexists(full):
+            st = os.lstat(full)
+            if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
+                remove_existing(full)
+                os.mkdir(full, 0o700)
+            else:
+                os.chmod(full, 0o700)
+        else:
+            os.mkdir(full, 0o700)
+    elif kind == "file":
+        ensure_real_parent_dirs(rel)
+        append = bool(op.get("append", False))
+        if not append and os.path.lexists(full):
+            remove_existing(full)
+        data = base64.b64decode(op.get("data_b64", ""))
+        flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        flags |= os.O_APPEND if append else os.O_TRUNC
+        fd = os.open(full, flags, 0o600)
+        try:
+            view = memoryview(data)
+            written = 0
+            while written < len(view):
+                written += os.write(fd, view[written:])
+        finally:
+            os.close(fd)
+    elif kind == "symlink":
+        ensure_real_parent_dirs(rel)
+        remove_existing(full)
+        os.symlink(op["symlink_target"], full)
+    elif kind == "chmod":
+        if os.path.lexists(full):
+            st = os.lstat(full)
+            if not stat.S_ISLNK(st.st_mode):
+                fallback = 0o700 if stat.S_ISDIR(st.st_mode) else 0o600
+                mode = (int(op.get("mode", fallback)) & 0o777) or fallback
+                os.chmod(full, mode)
+`
+
+const nodeWriteBatchScript = `
+const fs = require('fs');
+const path = require('path');
+
+const root = process.argv[1];
+const ops = JSON.parse(fs.readFileSync(0, 'utf8'));
+
+function lstatOrNull(p) {
+  try { return fs.lstatSync(p); } catch { return null; }
+}
+
+function makeTreeWritable(full) {
+  const st = lstatOrNull(full);
+  if (!st || st.isSymbolicLink() || !st.isDirectory()) return;
+  try { fs.chmodSync(full, (st.mode & 0o777) | 0o700); } catch {}
+  let names = [];
+  try { names = fs.readdirSync(full); } catch { return; }
+  for (const name of names) {
+    const sub = path.join(full, name);
+    const sst = lstatOrNull(sub);
+    if (sst && sst.isDirectory() && !sst.isSymbolicLink()) {
+      makeTreeWritable(sub);
+    }
+  }
+}
+
+function removeExisting(full) {
+  const st = lstatOrNull(full);
+  if (!st) return;
+  if (st.isDirectory() && !st.isSymbolicLink()) {
+    makeTreeWritable(full);
+    fs.rmSync(full, { recursive: true, force: true });
+  } else {
+    fs.unlinkSync(full);
+  }
+}
+
+function ensureRealParentDirs(rel) {
+  const parts = rel.split('/').slice(0, -1).filter((p) => p && p !== '.');
+  let cur = root;
+  for (const p of parts) {
+    cur = path.join(cur, p);
+    const st = lstatOrNull(cur);
+    if (st) {
+      if (!st.isDirectory() || st.isSymbolicLink()) {
+        removeExisting(cur);
+        fs.mkdirSync(cur, { mode: 0o700 });
+      } else if ((st.mode & 0o700) !== 0o700) {
+        fs.chmodSync(cur, (st.mode & 0o777) | 0o700);
+      }
+    } else {
+      fs.mkdirSync(cur, { mode: 0o700 });
+    }
+  }
+}
+
+for (const op of ops) {
+  const full = path.join(root, op.path);
+  if (op.kind === 'dir') {
+    ensureRealParentDirs(op.path);
+    const st = lstatOrNull(full);
+    if (st) {
+      if (!st.isDirectory() || st.isSymbolicLink()) {
+        removeExisting(full);
+        fs.mkdirSync(full, { mode: 0o700 });
+      } else {
+        fs.chmodSync(full, 0o700);
+      }
+    } else {
+      fs.mkdirSync(full, { mode: 0o700 });
+    }
+  } else if (op.kind === 'file') {
+    ensureRealParentDirs(op.path);
+    if (!op.append) {
+      removeExisting(full);
+    }
+    const data = Buffer.from(op.data_b64 || '', 'base64');
+    const nofollow = fs.constants.O_NOFOLLOW || 0;
+    const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | nofollow | (op.append ? fs.constants.O_APPEND : fs.constants.O_TRUNC);
+    const fd = fs.openSync(full, flags, 0o600);
+    try {
+      let written = 0;
+      while (written < data.length) {
+        written += fs.writeSync(fd, data, written, data.length - written);
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+  } else if (op.kind === 'symlink') {
+    ensureRealParentDirs(op.path);
+    removeExisting(full);
+    fs.symlinkSync(op.symlink_target, full);
+  } else if (op.kind === 'chmod') {
+    const st = lstatOrNull(full);
+    if (st && !st.isSymbolicLink()) {
+      const fallback = st.isDirectory() ? 0o700 : 0o600;
+      const mode = ((op.mode || fallback) & 0o777) || fallback;
+      fs.chmodSync(full, mode);
+    }
+  }
+}
+`
+
+func runPortableHarnessHomeScript(
+	ctx context.Context,
+	execClient executor.WorkspaceExecutor,
+	pyScript, nodeScript string,
+	args []string,
+	stdin []byte,
+) (executor.ExecResp, error) {
+	// Dispatch to python3 if available, else node (always present in Mode B images).
+	shell := `if command -v python3 >/dev/null 2>&1; then py="$1"; shift; shift; exec python3 -c "$py" "$@"; elif command -v node >/dev/null 2>&1; then shift; js="$1"; shift; exec node -e "$js" "$@"; else echo "neither python3 nor node found inside sandbox" >&2; exit 127; fi`
+	argv := make([]string, 0, 5+len(args))
+	argv = append(argv, "sh", "-c", shell, "tawl-hh", pyScript, nodeScript)
+	argv = append(argv, args...)
+	resp, err := execClient.Exec(ctx, executor.ExecReq{
+		Argv:           argv,
+		Stdin:          stdin,
+		Timeout:        harnessHomeExecTimeout,
+		MaxOutputBytes: harnessHomeExecOutputCap,
+	})
+	if err != nil {
+		return resp, err
+	}
+	if resp.Truncated {
+		return resp, fmt.Errorf("harness home helper output truncated")
+	}
+	if resp.ExitCode != 0 {
+		return resp, fmt.Errorf("harness home helper exited %d: %s", resp.ExitCode, strings.TrimSpace(resp.Stderr))
+	}
+	return resp, nil
+}
+
+func computeHarnessHomeManifestSHA256(entries []HarnessHomeEntry) (string, error) {
+	raw, err := json.Marshal(entries)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func writeFileAtomic0600(dst string, data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+		return err
+	}
+	tmp := dst + ".tmp." + uuid.NewString()
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// testMutantSkipHarnessHomeSHA256Check is strictly toggled via export_test.go
+// during security-mutant regression tests to prove the B1 PoC catches traversal.
+var testMutantSkipHarnessHomeSHA256Check bool
+
+// isValidHarnessHomeSHA256Hex strictly requires ^[0-9a-f]{64}$ so sandbox-supplied
+// digests can never traverse paths on the host filesystem.
+func isValidHarnessHomeSHA256Hex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	if testMutantSkipHarnessHomeSHA256Check {
+		return true
+	}
+	return isValidSHA256Hex(s)
+}
+
+func isValidHarnessHomeSnapshotID(sid string) bool {
+	if sid == "" || len(sid) > 64 {
+		return false
+	}
+	for i := 0; i < len(sid); i++ {
+		c := sid[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func sanitizeHarnessHomeMode(mode, fallback uint32) uint32 {
+	masked := mode & 0o777
+	if masked == 0 {
+		return fallback & 0o777
+	}
+	return masked
+}
+
+func resolveZone1BlobPath(blobsDir, digest string) (string, error) {
+	if !isValidHarnessHomeSHA256Hex(digest) {
+		return "", fmt.Errorf("%w: invalid zone 1 blob digest %q", ErrUnsafeRestore, digest)
+	}
+	cleanDir := filepath.Clean(blobsDir)
+	p := filepath.Join(cleanDir, digest)
+	if !testMutantSkipHarnessHomeSHA256Check && (filepath.Dir(p) != cleanDir || filepath.Base(p) != digest) {
+		return "", fmt.Errorf("%w: blob digest %q escapes blobs dir", ErrUnsafeRestore, digest)
+	}
+	return p, nil
+}
+
+func (b *GitBundleStore) harnessHomeMaxBytes() int64 {
+	if b.cfg.MaxDownloadBytes > 0 {
+		return b.cfg.MaxDownloadBytes
+	}
+	return defaultMaxDownloadBytes
+}
+
+// verifyZone1Blob validates digest format, confirms the blob path is a regular
+// file strictly inside blobsDir (never following symlinks or blocking on FIFOs),
+// caps the read at maxBytes, honors ctx, and checks its SHA-256 digest.
+func verifyZone1Blob(ctx context.Context, blobsDir, expectedSHA string, maxBytes int64) bool {
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
+	blobPath, err := resolveZone1BlobPath(blobsDir, expectedSHA)
+	if err != nil {
+		return false
+	}
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxDownloadBytes
+	}
+	fi, err := os.Lstat(blobPath)
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() < 0 || fi.Size() > maxBytes {
+		return false
+	}
+	f, err := os.OpenFile(blobPath, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() || st.Size() < 0 || st.Size() > maxBytes {
+		return false
+	}
+
+	h := sha256.New()
+	lr := io.LimitReader(f, maxBytes+1)
+	var total int64
+	var buf [32 * 1024]byte
+	for {
+		if ctx != nil && ctx.Err() != nil {
+			return false
+		}
+		n, rerr := lr.Read(buf[:])
+		if n > 0 {
+			total += int64(n)
+			if total > maxBytes {
+				return false
+			}
+			_, _ = h.Write(buf[:n])
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return false
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil)) == expectedSHA
+}
+
+// readZone1Blob safely reads and verifies a content-addressed Zone 1 blob
+// strictly inside blobsDir without ever calling os.ReadFile on an unvalidated path.
+func readZone1Blob(ctx context.Context, blobsDir, expectedSHA string, maxBytes int64) ([]byte, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	blobPath, err := resolveZone1BlobPath(blobsDir, expectedSHA)
+	if err != nil {
+		return nil, err
+	}
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxDownloadBytes
+	}
+	fi, err := os.Lstat(blobPath)
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: zone 1 blob %s is not a regular file", ErrUnsafeRestore, expectedSHA)
+	}
+	if fi.Size() < 0 || fi.Size() > maxBytes {
+		return nil, fmt.Errorf("zone 1 blob %s size %d exceeds cap %d", expectedSHA, fi.Size(), maxBytes)
+	}
+	f, err := os.OpenFile(blobPath, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: zone 1 blob %s changed to non-regular file", ErrUnsafeRestore, expectedSHA)
+	}
+	if st.Size() < 0 || st.Size() > maxBytes {
+		return nil, fmt.Errorf("zone 1 blob %s size %d exceeds cap %d", expectedSHA, st.Size(), maxBytes)
+	}
+
+	h := sha256.New()
+	lr := io.LimitReader(f, maxBytes+1)
+	var out []byte
+	var buf [32 * 1024]byte
+	for {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		n, rerr := lr.Read(buf[:])
+		if n > 0 {
+			if int64(len(out))+int64(n) > maxBytes {
+				return nil, fmt.Errorf("zone 1 blob %s exceeded max size %d while reading", expectedSHA, maxBytes)
+			}
+			out = append(out, buf[:n]...)
+			_, _ = h.Write(buf[:n])
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return nil, rerr
+		}
+	}
+	if got := hex.EncodeToString(h.Sum(nil)); got != expectedSHA {
+		return nil, fmt.Errorf("zone 1 blob %s digest mismatch: got %s", expectedSHA, got)
+	}
+	return out, nil
+}
+
+// SnapshotHarnessHome captures an agent's isolated remote harness home (/tmp/.tawl/home)
+// as its OWN separate manifest root in Zone 1 (strictly outside the workspace tree so it
+// never appears in workspace diff or promote), transferring only missing content-addressed
+// blobs and verifying every SHA-256 digest in Zone 1.
+func (b *GitBundleStore) SnapshotHarnessHome(
+	ctx context.Context,
+	agentID string,
+	execClient executor.WorkspaceExecutor,
+	remoteHomeDir string,
+) (HarnessHomeSnapshot, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return HarnessHomeSnapshot{}, err
+	}
+	if execClient == nil {
+		return HarnessHomeSnapshot{}, fmt.Errorf("%w: executor is required", ErrInvalidRequest)
+	}
+	cleanHome, err := validateRemoteHarnessHomeDir(remoteHomeDir)
+	if err != nil {
+		return HarnessHomeSnapshot{}, err
+	}
+	rootDir, err := b.harnessHomeRootDir(agentID)
+	if err != nil {
+		return HarnessHomeSnapshot{}, err
+	}
+
+	mu := b.harnessHomeLock(agentID)
+	mu.Lock()
+	defer mu.Unlock()
+
+	blobsDir := filepath.Join(rootDir, "blobs")
+	snapsDir := filepath.Join(rootDir, "snapshots")
+	if err := os.MkdirAll(blobsDir, 0o700); err != nil {
+		return HarnessHomeSnapshot{}, fmt.Errorf("create harness home blobs dir: %w", err)
+	}
+	if err := os.MkdirAll(snapsDir, 0o700); err != nil {
+		return HarnessHomeSnapshot{}, fmt.Errorf("create harness home snapshots dir: %w", err)
+	}
+
+	walkResp, err := runPortableHarnessHomeScript(
+		ctx, execClient,
+		pyWalkHarnessHomeScript, nodeWalkHarnessHomeScript,
+		[]string{cleanHome, strconv.Itoa(harnessHomeMaxEntries)},
+		nil,
+	)
+	if err != nil {
+		return HarnessHomeSnapshot{}, fmt.Errorf("walk remote harness home %q: %w", cleanHome, err)
+	}
+
+	var parsed struct {
+		Entries []HarnessHomeEntry `json:"entries"`
+	}
+	if err := json.Unmarshal([]byte(walkResp.Stdout), &parsed); err != nil {
+		return HarnessHomeSnapshot{}, fmt.Errorf("decode harness home manifest: %w", err)
+	}
+
+	maxBytes := b.harnessHomeMaxBytes()
+
+	entries := make([]HarnessHomeEntry, 0, len(parsed.Entries))
+	var totalBytes int64
+	seenPaths := make(map[string]bool, len(parsed.Entries))
+	for _, e := range parsed.Entries {
+		if err := ctx.Err(); err != nil {
+			return HarnessHomeSnapshot{}, err
+		}
+		normPath, nerr := NormalizeRelPath(e.Path)
+		if nerr != nil {
+			return HarnessHomeSnapshot{}, fmt.Errorf("%w: unsafe harness home entry %q: %v", ErrUnsafeRestore, e.Path, nerr)
+		}
+		if seenPaths[normPath] {
+			return HarnessHomeSnapshot{}, fmt.Errorf("%w: duplicate harness home entry %q", ErrUnsafeRestore, normPath)
+		}
+		seenPaths[normPath] = true
+		e.Path = normPath
+		switch e.Kind {
+		case "dir":
+			e.Size = 0
+			e.SHA256 = ""
+			e.SymlinkTarget = ""
+			e.Mode = sanitizeHarnessHomeMode(e.Mode, 0o700)
+		case "symlink":
+			e.Size = 0
+			e.SHA256 = ""
+			e.Mode = sanitizeHarnessHomeMode(e.Mode, 0o777)
+			if strings.ContainsRune(e.SymlinkTarget, 0) {
+				return HarnessHomeSnapshot{}, fmt.Errorf("%w: NUL in harness home symlink %q", ErrUnsafeRestore, normPath)
+			}
+		case "file":
+			if e.Size < 0 {
+				return HarnessHomeSnapshot{}, fmt.Errorf("%w: negative size on harness home entry %q", ErrUnsafeRestore, normPath)
+			}
+			totalBytes += e.Size
+			if totalBytes > maxBytes {
+				return HarnessHomeSnapshot{}, fmt.Errorf("harness home size %d exceeds max_download_bytes %d", totalBytes, maxBytes)
+			}
+			e.SHA256 = strings.ToLower(strings.TrimSpace(e.SHA256))
+			if !isValidHarnessHomeSHA256Hex(e.SHA256) {
+				return HarnessHomeSnapshot{}, fmt.Errorf("%w: invalid sha256 on harness home file %q", ErrUnsafeRestore, normPath)
+			}
+			e.Mode = sanitizeHarnessHomeMode(e.Mode, 0o600)
+		default:
+			continue
+		}
+		entries = append(entries, e)
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Path < entries[j].Path })
+
+	// Identify regular files whose content-addressed blobs are not yet verified in Zone 1.
+	type fetchItem struct {
+		entry HarnessHomeEntry
+	}
+	missing := make([]fetchItem, 0)
+	seenMissingSHA := make(map[string]bool)
+	for _, e := range entries {
+		if err := ctx.Err(); err != nil {
+			return HarnessHomeSnapshot{}, err
+		}
+		if e.Kind != "file" {
+			continue
+		}
+		if verifyZone1Blob(ctx, blobsDir, e.SHA256, maxBytes) || seenMissingSHA[e.SHA256] {
+			continue
+		}
+		seenMissingSHA[e.SHA256] = true
+		missing = append(missing, fetchItem{entry: e})
+	}
+
+	type readReqItem struct {
+		Path   string `json:"path"`
+		Offset int64  `json:"offset"`
+		Length int64  `json:"length"`
+	}
+	type readRespItem struct {
+		Path    string `json:"path"`
+		Offset  int64  `json:"offset"`
+		DataB64 string `json:"data_b64"`
+	}
+
+	fetchBatch := func(reqs []readReqItem) ([]readRespItem, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		inBytes, merr := json.Marshal(reqs)
+		if merr != nil {
+			return nil, merr
+		}
+		resp, rerr := runPortableHarnessHomeScript(
+			ctx, execClient,
+			pyReadBatchScript, nodeReadBatchScript,
+			[]string{cleanHome},
+			inBytes,
+		)
+		if rerr != nil {
+			return nil, rerr
+		}
+		var out []readRespItem
+		if uerr := json.Unmarshal([]byte(resp.Stdout), &out); uerr != nil {
+			return nil, fmt.Errorf("decode harness home blob batch: %w", uerr)
+		}
+		return out, nil
+	}
+
+	// Fetch small files in batches and large files in bounded chunks, verifying SHA-256 in Zone 1.
+	var batchReqs []readReqItem
+	var batchEntries []HarnessHomeEntry
+	var batchBytes int64
+	var downloadedBytes int64
+
+	flushSmallBatch := func() error {
+		if len(batchReqs) == 0 {
+			return nil
+		}
+		resps, ferr := fetchBatch(batchReqs)
+		if ferr != nil {
+			return ferr
+		}
+		if len(resps) != len(batchEntries) {
+			return fmt.Errorf("harness home batch read returned %d items, want %d", len(resps), len(batchEntries))
+		}
+		for i, item := range resps {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			want := batchEntries[i]
+			raw, derr := base64.StdEncoding.DecodeString(item.DataB64)
+			if derr != nil {
+				return fmt.Errorf("decode harness home file %q: %w", want.Path, derr)
+			}
+			downloadedBytes += int64(len(raw))
+			if downloadedBytes > maxBytes {
+				return fmt.Errorf("harness home downloaded bytes %d exceeds max_download_bytes %d", downloadedBytes, maxBytes)
+			}
+			sum := sha256.Sum256(raw)
+			gotSHA := hex.EncodeToString(sum[:])
+			if gotSHA != want.SHA256 {
+				return fmt.Errorf("harness home file %q digest mismatch: got %s want %s", want.Path, gotSHA, want.SHA256)
+			}
+			blobPath, perr := resolveZone1BlobPath(blobsDir, want.SHA256)
+			if perr != nil {
+				return perr
+			}
+			if werr := writeFileAtomic0600(blobPath, raw); werr != nil {
+				return fmt.Errorf("write harness home blob %s: %w", want.SHA256, werr)
+			}
+		}
+		batchReqs = batchReqs[:0]
+		batchEntries = batchEntries[:0]
+		batchBytes = 0
+		return nil
+	}
+
+	for _, m := range missing {
+		if err := ctx.Err(); err != nil {
+			return HarnessHomeSnapshot{}, err
+		}
+		e := m.entry
+		if e.Size > harnessHomeChunkBytes {
+			if err := flushSmallBatch(); err != nil {
+				return HarnessHomeSnapshot{}, err
+			}
+			// Never pre-allocate from sandbox-reported e.Size; grow while reading up to the cap.
+			var buf []byte
+			for off := int64(0); off < e.Size; off += harnessHomeChunkBytes {
+				if err := ctx.Err(); err != nil {
+					return HarnessHomeSnapshot{}, err
+				}
+				n := min(int64(harnessHomeChunkBytes), e.Size-off)
+				resps, ferr := fetchBatch([]readReqItem{{Path: e.Path, Offset: off, Length: n}})
+				if ferr != nil {
+					return HarnessHomeSnapshot{}, fmt.Errorf("read harness home file %q chunk at %d: %w", e.Path, off, ferr)
+				}
+				if len(resps) != 1 {
+					return HarnessHomeSnapshot{}, fmt.Errorf("read harness home file %q chunk: unexpected response count %d", e.Path, len(resps))
+				}
+				chunk, derr := base64.StdEncoding.DecodeString(resps[0].DataB64)
+				if derr != nil {
+					return HarnessHomeSnapshot{}, fmt.Errorf("decode harness home file %q chunk: %w", e.Path, derr)
+				}
+				if int64(len(chunk)) > n {
+					return HarnessHomeSnapshot{}, fmt.Errorf("%w: harness home file %q chunk exceeded requested length (%d > %d)", ErrUnsafeRestore, e.Path, len(chunk), n)
+				}
+				downloadedBytes += int64(len(chunk))
+				if downloadedBytes > maxBytes || int64(len(buf))+int64(len(chunk)) > maxBytes {
+					return HarnessHomeSnapshot{}, fmt.Errorf("harness home downloaded bytes exceeds max_download_bytes %d", maxBytes)
+				}
+				buf = append(buf, chunk...)
+				if len(chunk) == 0 {
+					break
+				}
+			}
+			sum := sha256.Sum256(buf)
+			gotSHA := hex.EncodeToString(sum[:])
+			if gotSHA != e.SHA256 {
+				return HarnessHomeSnapshot{}, fmt.Errorf("harness home large file %q digest mismatch: got %s want %s", e.Path, gotSHA, e.SHA256)
+			}
+			blobPath, perr := resolveZone1BlobPath(blobsDir, e.SHA256)
+			if perr != nil {
+				return HarnessHomeSnapshot{}, perr
+			}
+			if werr := writeFileAtomic0600(blobPath, buf); werr != nil {
+				return HarnessHomeSnapshot{}, fmt.Errorf("write harness home blob %s: %w", e.SHA256, werr)
+			}
+			continue
+		}
+		if len(batchReqs) > 0 && batchBytes+e.Size > harnessHomeBatchMaxRawBytes {
+			if err := flushSmallBatch(); err != nil {
+				return HarnessHomeSnapshot{}, err
+			}
+		}
+		batchReqs = append(batchReqs, readReqItem{Path: e.Path, Offset: 0, Length: e.Size})
+		batchEntries = append(batchEntries, e)
+		batchBytes += e.Size
+	}
+	if err := flushSmallBatch(); err != nil {
+		return HarnessHomeSnapshot{}, err
+	}
+
+	manifestSHA, err := computeHarnessHomeManifestSHA256(entries)
+	if err != nil {
+		return HarnessHomeSnapshot{}, err
+	}
+	now := b.cfg.Now().UTC()
+	snapID := "hh_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
+	meta := HarnessHomeSnapshot{
+		SnapshotID:     snapID,
+		AgentID:        strings.TrimSpace(agentID),
+		ManifestSHA256: manifestSHA,
+		EntryCount:     len(entries),
+		TotalBytes:     totalBytes,
+		CreatedAt:      now,
+	}
+	persisted := persistedHarnessHomeSnapshot{
+		Meta:    meta,
+		Entries: entries,
+	}
+	snapRaw, err := json.MarshalIndent(persisted, "", "  ")
+	if err != nil {
+		return HarnessHomeSnapshot{}, err
+	}
+	if err := writeFileAtomic0600(filepath.Join(snapsDir, snapID+".json"), snapRaw); err != nil {
+		return HarnessHomeSnapshot{}, fmt.Errorf("persist harness home snapshot %q: %w", snapID, err)
+	}
+	latestRaw, err := json.MarshalIndent(harnessHomeLatestRef{
+		SnapshotID:     snapID,
+		AgentID:        meta.AgentID,
+		ManifestSHA256: manifestSHA,
+		UpdatedAt:      now,
+	}, "", "  ")
+	if err != nil {
+		return HarnessHomeSnapshot{}, err
+	}
+	if err := writeFileAtomic0600(filepath.Join(rootDir, "latest.json"), latestRaw); err != nil {
+		return HarnessHomeSnapshot{}, fmt.Errorf("persist harness home latest ref: %w", err)
+	}
+
+	b.pruneOldHarnessHomeSnapshotFiles(snapsDir, snapID)
+	return meta, nil
+}
+
+func (b *GitBundleStore) pruneOldHarnessHomeSnapshotFiles(snapsDir, keepSnapID string) {
+	dirEntries, err := os.ReadDir(snapsDir)
+	if err != nil || len(dirEntries) <= harnessHomeRetainedSnapshots {
+		return
+	}
+	type snapFile struct {
+		name    string
+		modTime time.Time
+	}
+	var files []snapFile
+	for _, de := range dirEntries {
+		if de.IsDir() || !strings.HasSuffix(de.Name(), ".json") {
+			continue
+		}
+		if de.Name() == keepSnapID+".json" {
+			continue
+		}
+		info, ierr := de.Info()
+		if ierr != nil {
+			continue
+		}
+		files = append(files, snapFile{name: de.Name(), modTime: info.ModTime()})
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].modTime.After(files[j].modTime) })
+	keepOther := harnessHomeRetainedSnapshots - 1
+	if keepOther < 0 {
+		keepOther = 0
+	}
+	for i := keepOther; i < len(files); i++ {
+		_ = os.Remove(filepath.Join(snapsDir, files[i].name))
+	}
+}
+
+// VerifyHarnessHomeSnapshot cryptographically verifies that snapshotID for agentID
+// exists in Zone 1, its manifest SHA-256 matches, and every regular file blob exists
+// and hashes to its recorded SHA-256 digest.
+func (b *GitBundleStore) VerifyHarnessHomeSnapshot(agentID, snapshotID string) error {
+	return b.verifyHarnessHomeSnapshotCtx(context.Background(), agentID, snapshotID)
+}
+
+func (b *GitBundleStore) verifyHarnessHomeSnapshotCtx(ctx context.Context, agentID, snapshotID string) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	rootDir, err := b.harnessHomeRootDir(agentID)
+	if err != nil {
+		return err
+	}
+	sid := strings.TrimSpace(snapshotID)
+	if !isValidHarnessHomeSnapshotID(sid) {
+		return fmt.Errorf("%w: invalid harness home snapshot_id %q", ErrInvalidRequest, snapshotID)
+	}
+	snapsDir := filepath.Clean(filepath.Join(rootDir, "snapshots"))
+	snapPath := filepath.Join(snapsDir, sid+".json")
+	if filepath.Dir(snapPath) != snapsDir {
+		return fmt.Errorf("%w: invalid harness home snapshot_id %q", ErrUnsafeRestore, snapshotID)
+	}
+	raw, err := os.ReadFile(snapPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("%w: harness home snapshot %q", ErrSnapshotNotFound, sid)
+		}
+		return fmt.Errorf("read harness home snapshot %q: %w", sid, err)
+	}
+	var persisted persistedHarnessHomeSnapshot
+	if err := json.Unmarshal(raw, &persisted); err != nil {
+		return fmt.Errorf("decode harness home snapshot %q: %w", sid, err)
+	}
+	if persisted.Meta.AgentID != strings.TrimSpace(agentID) {
+		return fmt.Errorf("harness home snapshot %q agent mismatch: got %q want %q", sid, persisted.Meta.AgentID, agentID)
+	}
+	gotManifestSHA, err := computeHarnessHomeManifestSHA256(persisted.Entries)
+	if err != nil {
+		return err
+	}
+	if gotManifestSHA != persisted.Meta.ManifestSHA256 {
+		return fmt.Errorf("harness home snapshot %q manifest digest mismatch: got %s want %s", sid, gotManifestSHA, persisted.Meta.ManifestSHA256)
+	}
+	blobsDir := filepath.Join(rootDir, "blobs")
+	maxBytes := b.harnessHomeMaxBytes()
+	for _, e := range persisted.Entries {
+		if _, nerr := NormalizeRelPath(e.Path); nerr != nil {
+			return fmt.Errorf("%w: harness home snapshot %q unsafe path %q", ErrUnsafeRestore, sid, e.Path)
+		}
+		if e.Kind == "file" {
+			if !isValidHarnessHomeSHA256Hex(e.SHA256) {
+				return fmt.Errorf("%w: harness home snapshot %q invalid sha256 %q for %q", ErrUnsafeRestore, sid, e.SHA256, e.Path)
+			}
+			if !verifyZone1Blob(ctx, blobsDir, e.SHA256, maxBytes) {
+				return fmt.Errorf("harness home snapshot %q missing or corrupt blob %s for %q", sid, e.SHA256, e.Path)
+			}
+		}
+	}
+	return nil
+}
+
+// VerifyLatestHarnessHome checks whether agentID has a persisted Zone 1 harness home
+// snapshot and verifies its manifest and blobs. Returns (false, nil) when no harness
+// home snapshot has been captured yet.
+func (b *GitBundleStore) VerifyLatestHarnessHome(agentID string) (bool, error) {
+	rootDir, err := b.harnessHomeRootDir(agentID)
+	if err != nil {
+		return false, err
+	}
+	raw, err := os.ReadFile(filepath.Join(rootDir, "latest.json"))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	var latest harnessHomeLatestRef
+	if err := json.Unmarshal(raw, &latest); err != nil {
+		return true, fmt.Errorf("decode harness home latest.json: %w", err)
+	}
+	if latest.AgentID != strings.TrimSpace(agentID) {
+		return true, fmt.Errorf("harness home latest.json agent mismatch: got %q want %q", latest.AgentID, agentID)
+	}
+	if err := b.VerifyHarnessHomeSnapshot(agentID, latest.SnapshotID); err != nil {
+		return true, err
+	}
+	return true, nil
+}
+
+// InitOrRehydrateHarnessHome initializes a fresh isolated remote harness home inside
+// the sandbox (never seeded from host ~/.claude) and, if a verified Zone 1 harness
+// home snapshot exists for agentID, rehydrates all entries into remoteHomeDir BEFORE
+// the harness starts so --resume continuity works across sleep/wake.
+func (b *GitBundleStore) InitOrRehydrateHarnessHome(
+	ctx context.Context,
+	agentID string,
+	execClient executor.WorkspaceExecutor,
+	remoteHomeDir string,
+) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if execClient == nil {
+		return "", fmt.Errorf("%w: executor is required", ErrInvalidRequest)
+	}
+	cleanHome, err := validateRemoteHarnessHomeDir(remoteHomeDir)
+	if err != nil {
+		return "", err
+	}
+	rootDir, err := b.harnessHomeRootDir(agentID)
+	if err != nil {
+		return "", err
+	}
+
+	mu := b.harnessHomeLock(agentID)
+	mu.Lock()
+	defer mu.Unlock()
+
+	// Always start from a clean per-agent directory inside the sandbox.
+	// Make any pre-existing read-only subdirs writable before rm -rf (R2-S1).
+	initResp, err := execClient.Exec(ctx, executor.ExecReq{
+		Argv: []string{
+			"sh", "-c",
+			`if [ -e "$1" ] || [ -L "$1" ]; then chmod -R u+rwx -- "$1" 2>/dev/null || true; rm -rf -- "$1"; fi && mkdir -p -m 0700 -- "$1" "$1/.claude" "$1/.config" "$1/.local/share"`,
+			"tawl-hh-init", cleanHome,
+		},
+		Timeout: 15 * time.Second,
+	})
+	if err != nil {
+		return "", fmt.Errorf("initialize remote harness home %q: %w", cleanHome, err)
+	}
+	if initResp.ExitCode != 0 {
+		return "", fmt.Errorf("initialize remote harness home %q failed (exit %d): %s", cleanHome, initResp.ExitCode, strings.TrimSpace(initResp.Stderr))
+	}
+
+	latestRaw, err := os.ReadFile(filepath.Join(rootDir, "latest.json"))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", nil
+		}
+		return "", fmt.Errorf("read harness home latest ref: %w", err)
+	}
+	var latest harnessHomeLatestRef
+	if err := json.Unmarshal(latestRaw, &latest); err != nil {
+		return "", fmt.Errorf("decode harness home latest ref: %w", err)
+	}
+	if err := b.verifyHarnessHomeSnapshotCtx(ctx, agentID, latest.SnapshotID); err != nil {
+		return "", fmt.Errorf("verify harness home snapshot %q before rehydrate: %w", latest.SnapshotID, err)
+	}
+
+	snapRaw, err := os.ReadFile(filepath.Join(rootDir, "snapshots", strings.TrimSpace(latest.SnapshotID)+".json"))
+	if err != nil {
+		return "", err
+	}
+	var persisted persistedHarnessHomeSnapshot
+	if err := json.Unmarshal(snapRaw, &persisted); err != nil {
+		return "", err
+	}
+
+	type writeOp struct {
+		Kind          string `json:"kind"`
+		Path          string `json:"path"`
+		Mode          uint32 `json:"mode,omitempty"`
+		DataB64       string `json:"data_b64,omitempty"`
+		Append        bool   `json:"append,omitempty"`
+		SymlinkTarget string `json:"symlink_target,omitempty"`
+	}
+
+	var ops []writeOp
+	var opsRawBytes int64
+	flushOps := func() error {
+		if len(ops) == 0 {
+			return nil
+		}
+		inBytes, merr := json.Marshal(ops)
+		if merr != nil {
+			return merr
+		}
+		if _, werr := runPortableHarnessHomeScript(
+			ctx, execClient,
+			pyWriteBatchScript, nodeWriteBatchScript,
+			[]string{cleanHome},
+			inBytes,
+		); werr != nil {
+			return fmt.Errorf("rehydrate harness home batch into %q: %w", cleanHome, werr)
+		}
+		ops = ops[:0]
+		opsRawBytes = 0
+		return nil
+	}
+
+	blobsDir := filepath.Join(rootDir, "blobs")
+	maxBytes := b.harnessHomeMaxBytes()
+	// 1. Directories first (modes strictly masked against setuid/setgid/sticky).
+	for _, e := range persisted.Entries {
+		if e.Kind != "dir" {
+			continue
+		}
+		ops = append(ops, writeOp{Kind: "dir", Path: e.Path, Mode: sanitizeHarnessHomeMode(e.Mode, 0o700)})
+		if len(ops) >= 256 {
+			if err := flushOps(); err != nil {
+				return "", err
+			}
+		}
+	}
+	// 2. Regular files (chunked when larger than harnessHomeChunkBytes).
+	for _, e := range persisted.Entries {
+		if e.Kind != "file" {
+			continue
+		}
+		data, rerr := readZone1Blob(ctx, blobsDir, e.SHA256, maxBytes)
+		if rerr != nil {
+			return "", fmt.Errorf("read Zone 1 harness home blob %s: %w", e.SHA256, rerr)
+		}
+		fileMode := sanitizeHarnessHomeMode(e.Mode, 0o600)
+		if len(data) <= harnessHomeChunkBytes {
+			if len(ops) > 0 && opsRawBytes+int64(len(data)) > harnessHomeBatchMaxRawBytes {
+				if err := flushOps(); err != nil {
+					return "", err
+				}
+			}
+			ops = append(ops, writeOp{
+				Kind:    "file",
+				Path:    e.Path,
+				Mode:    fileMode,
+				DataB64: base64.StdEncoding.EncodeToString(data),
+			})
+			opsRawBytes += int64(len(data))
+			continue
+		}
+		if err := flushOps(); err != nil {
+			return "", err
+		}
+		for off := 0; off < len(data); off += harnessHomeChunkBytes {
+			end := min(off+harnessHomeChunkBytes, len(data))
+			ops = append(ops, writeOp{
+				Kind:    "file",
+				Path:    e.Path,
+				Mode:    fileMode,
+				DataB64: base64.StdEncoding.EncodeToString(data[off:end]),
+				Append:  off > 0,
+			})
+			if err := flushOps(); err != nil {
+				return "", err
+			}
+		}
+	}
+	// 3. Symlinks (replaces any pre-created dir/file/symlink without following targets).
+	for _, e := range persisted.Entries {
+		if e.Kind != "symlink" {
+			continue
+		}
+		ops = append(ops, writeOp{Kind: "symlink", Path: e.Path, SymlinkTarget: e.SymlinkTarget})
+		if len(ops) >= 256 {
+			if err := flushOps(); err != nil {
+				return "", err
+			}
+		}
+	}
+	// 4. R2-S1: Apply final file modes after all writes (so read-only chunked files
+	//    like 0400 >512 KiB succeed), then apply final dir modes deepest-first (so
+	//    0555 dirs never block creating children).
+	for _, e := range persisted.Entries {
+		if e.Kind != "file" {
+			continue
+		}
+		ops = append(ops, writeOp{Kind: "chmod", Path: e.Path, Mode: sanitizeHarnessHomeMode(e.Mode, 0o600)})
+		if len(ops) >= 256 {
+			if err := flushOps(); err != nil {
+				return "", err
+			}
+		}
+	}
+	var dirEntries []HarnessHomeEntry
+	for _, e := range persisted.Entries {
+		if e.Kind == "dir" {
+			dirEntries = append(dirEntries, e)
+		}
+	}
+	sort.Slice(dirEntries, func(i, j int) bool {
+		di := strings.Count(dirEntries[i].Path, "/")
+		dj := strings.Count(dirEntries[j].Path, "/")
+		if di != dj {
+			return di > dj
+		}
+		return dirEntries[i].Path > dirEntries[j].Path
+	})
+	for _, e := range dirEntries {
+		ops = append(ops, writeOp{Kind: "chmod", Path: e.Path, Mode: sanitizeHarnessHomeMode(e.Mode, 0o700)})
+		if len(ops) >= 256 {
+			if err := flushOps(); err != nil {
+				return "", err
+			}
+		}
+	}
+	if err := flushOps(); err != nil {
+		return "", err
+	}
+
+	return latest.SnapshotID, nil
+}
+
+// CleanupHarnessHome removes an agent's persisted Zone 1 harness home manifest root
+// and blobs (called on agent retire).
+func (b *GitBundleStore) CleanupHarnessHome(agentID string) error {
+	rootDir, err := b.harnessHomeRootDir(agentID)
+	if err != nil {
+		return err
+	}
+	mu := b.harnessHomeLock(agentID)
+	mu.Lock()
+	defer mu.Unlock()
+	return os.RemoveAll(rootDir)
+}
+
+// HarnessHomeZone1Dir returns the Zone 1 directory for agentID's harness home store
+// (primarily for security audit / sentinel grep tests).
+func (b *GitBundleStore) HarnessHomeZone1Dir(agentID string) (string, error) {
+	return b.harnessHomeRootDir(agentID)
+}

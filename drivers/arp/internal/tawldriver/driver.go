@@ -108,6 +108,7 @@ type Config struct {
 	EgressProfilesRaw  string              // Raw TAWL_ARP_EGRESS_PROFILES / --egress-profiles string
 	EgressProfilesFile string              // Optional TAWL_ARP_EGRESS_PROFILES_FILE / --egress-profiles-file JSON path
 	EgressProfiles     map[string][]string // Optional direct profile->refs map (validated at startup)
+	GatewayCAPath      string              // Optional TAWL_ARP_GATEWAY_CA_PATH / --gateway-ca-path reported in EffectiveEgress.GatewayCAPath
 	TimeoutSeconds     int
 	ReadyTimeout       time.Duration
 	PollInterval       time.Duration
@@ -150,6 +151,7 @@ func ConfigFromEnv() (Config, error) {
 		DefaultEgressMode:  strings.ToLower(strings.TrimSpace(os.Getenv("TAWL_ARP_EGRESS_MODE"))),
 		EgressProfilesRaw:  strings.TrimSpace(os.Getenv("TAWL_ARP_EGRESS_PROFILES")),
 		EgressProfilesFile: strings.TrimSpace(os.Getenv("TAWL_ARP_EGRESS_PROFILES_FILE")),
+		GatewayCAPath:      strings.TrimSpace(os.Getenv("TAWL_ARP_GATEWAY_CA_PATH")),
 		TimeoutSeconds:     timeoutSec,
 		ReadyTimeout:       readyTimeout,
 		RejectSecretEnv:    rejectSecret,
@@ -170,6 +172,7 @@ type trackedSandbox struct {
 	workDir       string
 	sandboxType   scalesandbox.SandboxType
 	egressProfile string
+	gatewayCAPath string
 	attestation   *scalesandbox.Attestation
 	createEnv     map[string]string
 	dp            *scalesandbox.DataPlane
@@ -256,6 +259,10 @@ func NewARPDriver(cfg Config) (*ARPDriver, error) {
 	}
 	if cfg.PTYCloseGrace <= 0 {
 		cfg.PTYCloseGrace = defaultPTYCloseGrace
+	}
+	cfg.GatewayCAPath = strings.TrimSpace(cfg.GatewayCAPath)
+	if cfg.GatewayCAPath != "" && (!strings.HasPrefix(cfg.GatewayCAPath, "/") || strings.ContainsAny(cfg.GatewayCAPath, "\x00\r\n")) {
+		return nil, fmt.Errorf("invalid TAWL_ARP_GATEWAY_CA_PATH %q: must be an absolute path without control characters", cfg.GatewayCAPath)
 	}
 	if cfg.DefaultEgressMode != "" && cfg.DefaultEgressMode != "node_gateway" {
 		return nil, fmt.Errorf("unsupported TAWL_ARP_EGRESS_MODE %q (only \"node_gateway\" or empty is supported)", cfg.DefaultEgressMode)
@@ -619,12 +626,21 @@ func (d *ARPDriver) CreateSandbox(ctx context.Context, req sandboxdriver.CreateS
 		return sandboxdriver.CreateSandboxResp{}, fmt.Errorf("create workspace dir %q: %w", workDir, mapConnectError(err))
 	}
 
+	gatewayCAPath := d.cfg.GatewayCAPath
+	if effectiveEgress != nil {
+		if gatewayCAPath == "" && effectiveEgress.Mode == "node_gateway" {
+			gatewayCAPath = discoverSandboxGatewayCAPath(ctx, dp)
+		}
+		effectiveEgress.GatewayCAPath = gatewayCAPath
+	}
+
 	sb := &trackedSandbox{
 		id:            sbID,
 		remoteRef:     remoteID,
 		workDir:       workDir,
 		sandboxType:   targetType,
 		egressProfile: attachedProfile,
+		gatewayCAPath: gatewayCAPath,
 		attestation:   sdkAtt,
 		createEnv:     maps.Clone(cleanEnv),
 		dp:            dp,
@@ -802,6 +818,9 @@ func (d *ARPDriver) SandboxStatus(ctx context.Context, req sandboxdriver.StatusS
 		checkProfile = sb.egressProfile
 	}
 	effEgress := d.evaluateStatusEgress(checkProfile, sb.sandboxType, resp)
+	if effEgress != nil && effEgress.GatewayCAPath == "" && sb.gatewayCAPath != "" {
+		effEgress.GatewayCAPath = sb.gatewayCAPath
+	}
 	if state == sandboxdriver.StateRunning && effEgress != nil && effEgress.Mismatch {
 		return sandboxdriver.StatusSandboxResp{
 			SandboxID:       sb.id,
@@ -891,10 +910,35 @@ func (d *ARPDriver) evaluateStatusEgress(profile string, targetType scalesandbox
 		}
 	}
 	return &sandboxdriver.EffectiveEgress{
-		Profile:    profile,
-		Mode:       gotMode,
-		PolicyRefs: gotRefs,
+		Profile:       profile,
+		Mode:          gotMode,
+		PolicyRefs:    gotRefs,
+		GatewayCAPath: d.cfg.GatewayCAPath,
 	}
+}
+
+// discoverSandboxGatewayCAPath inspects only the sandbox's own runtime-injected
+// NODE_EXTRA_CA_CERTS or SSL_CERT_FILE environment variables and verifies the
+// referenced regular file exists. It never guesses or hardcodes any path.
+func discoverSandboxGatewayCAPath(ctx context.Context, dp *scalesandbox.DataPlane) string {
+	if dp == nil {
+		return ""
+	}
+	pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	res, err := dp.Exec(pctx, scalesandbox.ExecRequest{
+		Argv:           []string{"sh", "-c", `for v in "$NODE_EXTRA_CA_CERTS" "$SSL_CERT_FILE"; do if [ -n "$v" ] && [ -f "$v" ]; then printf '%s' "$v"; exit 0; fi; done`},
+		Timeout:        5 * time.Second,
+		MaxOutputBytes: 4096,
+	})
+	if err != nil || res.ExitCode != 0 {
+		return ""
+	}
+	p := strings.TrimSpace(string(res.Stdout))
+	if !strings.HasPrefix(p, "/") || strings.ContainsAny(p, "\x00\r\n") {
+		return ""
+	}
+	return p
 }
 
 // reattachSandboxStatus queries the ARP control plane by persisted RemoteRef when a freshly
@@ -995,12 +1039,20 @@ func (d *ARPDriver) reattachSandboxStatus(ctx context.Context, sbID, remoteRef, 
 				ObservedAt: now,
 			}, nil
 		}
+		gwCA := d.cfg.GatewayCAPath
+		if effEgress != nil {
+			if gwCA == "" && effEgress.Mode == "node_gateway" {
+				gwCA = discoverSandboxGatewayCAPath(ctx, dp)
+			}
+			effEgress.GatewayCAPath = gwCA
+		}
 		sb := &trackedSandbox{
 			id:            sbID,
 			remoteRef:     remoteRef,
 			workDir:       workDir,
 			sandboxType:   targetType,
 			egressProfile: expectedProfile,
+			gatewayCAPath: gwCA,
 			attestation:   sdkAtt,
 			dp:            dp,
 			ptys:          make(map[string]*trackedPTY),

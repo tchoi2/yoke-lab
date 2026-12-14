@@ -428,6 +428,7 @@ type EffectiveEgress struct {
 	Profile        string   `json:"profile,omitempty"`
 	Mode           string   `json:"mode,omitempty"`
 	PolicyRefs     []string `json:"policy_refs"`
+	GatewayCAPath  string   `json:"gateway_ca_path,omitempty"`
 	Mismatch       bool     `json:"mismatch,omitempty"`
 	MismatchReason string   `json:"mismatch_reason,omitempty"`
 }

@@ -598,14 +598,20 @@ type SandboxDriverConfig struct {
 	// compiled policy contains denied_paths even when the driver does not advertise
 	// capabilities.path_policy="enforced" (remote bash cannot enforce denied_paths in-sandbox;
 	// Zone 1's Layer 4 pre-promote diff gate remains authoritative for writes on promote).
-	AllowUnenforcedDeniedPaths bool   `toml:"allow_unenforced_denied_paths"`
-	EgressProfile              string `toml:"egress_profile"`
-	KeepaliveInterval          string `toml:"keepalive_interval"`
-	KeepaliveTimeout           string `toml:"keepalive_timeout"`
-	MaxMissedKeepalives        int    `toml:"max_missed_keepalives"`
-	PollInterval               string `toml:"poll_interval"`
-	StatusTimeout              string `toml:"status_timeout"`
-	RejectSecretEnv            bool   `toml:"reject_secret_env"`
+	AllowUnenforcedDeniedPaths bool `toml:"allow_unenforced_denied_paths"`
+	// AllowLoopbackReplay permits remote Mode B without an egress_profile ONLY when
+	// the agent's provider_base_url points strictly to an in-sandbox loopback HTTP server
+	// (e.g. http://127.0.0.1:<port>) for credential-free scripted replay proofs/tests.
+	AllowLoopbackReplay  bool   `toml:"allow_loopback_replay"`
+	RemoteClaudeBinary   string `toml:"remote_claude_binary"`
+	DefaultClaudeVersion string `toml:"default_claude_version"`
+	EgressProfile        string `toml:"egress_profile"`
+	KeepaliveInterval    string `toml:"keepalive_interval"`
+	KeepaliveTimeout     string `toml:"keepalive_timeout"`
+	MaxMissedKeepalives  int    `toml:"max_missed_keepalives"`
+	PollInterval         string `toml:"poll_interval"`
+	StatusTimeout        string `toml:"status_timeout"`
+	RejectSecretEnv      bool   `toml:"reject_secret_env"`
 }
 
 // EffectiveMinIsolation returns the driver's normalized minimum isolation level,
@@ -738,6 +744,11 @@ func (s SandboxConfig) Validate() error {
 				return fmt.Errorf("sandbox.drivers[%q]: egress_profile: %w", name, err)
 			}
 		}
+		if cv := strings.TrimSpace(drv.DefaultClaudeVersion); cv != "" {
+			if !isPinnedSemver(cv) {
+				return fmt.Errorf("sandbox.drivers[%q]: default_claude_version %q must be an exact pinned semver (e.g. 2.1.72)", name, cv)
+			}
+		}
 
 		if ks := strings.TrimSpace(drv.KeepaliveInterval); ks != "" {
 			d, err := time.ParseDuration(ks)
@@ -805,6 +816,40 @@ func isValidEnvVarName(name string) bool {
 			}
 		} else if !isLetter && !isDigit {
 			return false
+		}
+	}
+	return true
+}
+
+func isPinnedSemver(v string) bool {
+	s := strings.TrimSpace(v)
+	if s == "" {
+		return false
+	}
+	main, pre, hasPre := strings.Cut(s, "-")
+	parts := strings.Split(main, ".")
+	if len(parts) != 3 {
+		return false
+	}
+	for _, p := range parts {
+		if p == "" {
+			return false
+		}
+		for i := 0; i < len(p); i++ {
+			if p[i] < '0' || p[i] > '9' {
+				return false
+			}
+		}
+	}
+	if hasPre {
+		if pre == "" {
+			return false
+		}
+		for i := 0; i < len(pre); i++ {
+			c := pre[i]
+			if !((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '.' || c == '-') {
+				return false
+			}
 		}
 	}
 	return true

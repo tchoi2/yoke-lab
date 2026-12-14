@@ -16,7 +16,9 @@ import (
 	"github.com/tchoi2/tawl/internal/adapter"
 	"github.com/tchoi2/tawl/internal/agentproc"
 	"github.com/tchoi2/tawl/internal/provider"
+	"github.com/tchoi2/tawl/internal/spec"
 	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/tawl/pkg/sandboxdriver"
 )
 
 const (
@@ -160,10 +162,27 @@ func (o *Orchestrator) RequestRollover(_ context.Context, req RolloverRequest) (
 
 func (o *Orchestrator) validateRolloverHarness(agent store.Agent, targetHarness string) (adapter.PolicyProfile, error) {
 	target := firstNonEmpty(strings.TrimSpace(targetHarness), agent.Harness)
-	if _, isRemote, _ := o.agentRemoteEnv(agent.ID); isRemote {
-		if err := o.validateRemoteHarness(target); err != nil {
+	var resolvedSpec *spec.IndexedSpec
+	if pin := strings.TrimSpace(agent.SpecPin); pin != "" {
+		if r, rerr := o.resolvePinnedSpec(pin); rerr == nil {
+			resolvedSpec = &r
+		}
+	}
+	remoteProcSpawn := false
+	if env, isRemote, _ := o.agentRemoteEnv(agent.ID); isRemote {
+		entry := o.remoteDrivers[strings.TrimSpace(env.DriverName)]
+		var hs sandboxdriver.HandshakeResp
+		if entry != nil {
+			entry.mu.Lock()
+			if entry.handshake != nil {
+				hs = *entry.handshake
+			}
+			entry.mu.Unlock()
+		}
+		if err := o.validateRemoteHarnessForDriver(entry, hs, target, env.EgressProfile, resolvedSpec); err != nil {
 			return adapter.PolicyProfile{}, err
 		}
+		remoteProcSpawn = driverSupportsProcSpawn(entry, hs)
 	}
 	if _, err := o.cfg.Driver.AdapterFor(target); err != nil {
 		return adapter.PolicyProfile{}, err
@@ -183,7 +202,7 @@ func (o *Orchestrator) validateRolloverHarness(agent store.Agent, targetHarness 
 				remotePlacement = true
 			}
 		}
-		compiled, err := o.compileSpecWithOptions(resolved, target, mountIso, agent.ID, agent.ActiveSessionID, false, false, remotePlacement)
+		compiled, err := o.compileSpecWithOptions(resolved, target, mountIso, agent.ID, agent.ActiveSessionID, false, false, remotePlacement, remoteProcSpawn)
 		if err != nil {
 			return adapter.PolicyProfile{}, err
 		}
@@ -316,6 +335,22 @@ func (o *Orchestrator) prepareWakeSession(ctx context.Context, curFence func() s
 			_ = oldAdp.Sleep(ctx, agent.ID)
 		}
 		o.clearAwake(agent.ID)
+	}
+	// B2 (#52): If rolling over from a live remote Mode B harness, capture a fresh
+	// verified workspace + harness-home snapshot after quiesce so post-turn writes
+	// from background processes are preserved before the session rolls over.
+	if o.isRemoteModeBHarness(oldHarness) {
+		if env, isRemote, eerr := o.agentRemoteEnv(agent.ID); eerr == nil && isRemote {
+			if liveSbID := o.LiveRemoteSandboxID(agent.ID); liveSbID != "" {
+				fence := curFence()
+				if _, qerr := o.snapshotModeBPostQuiesce(ctx, fence, agent.ID, env); qerr != nil {
+					now := o.now()
+					_ = o.cfg.Store.SetEnvironmentSnapshotPendingFenced(fence, env.ID, true, now)
+					o.markRemoteSnapshotDegraded(fence, agent, env, liveSbID, env.RemoteRef, fmt.Errorf("pre-rollover %w", qerr), now)
+					return wakeSessionPlan{}, false, fmt.Errorf("pre-rollover %w", qerr)
+				}
+			}
+		}
 	}
 	rollNow, idemKey := o.now(), ""
 	if oldSID != "" {

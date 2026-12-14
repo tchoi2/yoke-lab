@@ -121,7 +121,7 @@ These are set per session, not globally: `--depth` (subagent nesting, default 3)
 
 ## Remote sandbox drivers (`[sandbox]`)
 
-tawl can run Mode A (`tawl-native`) managed agents inside remote `I3`/`I4` sandboxes by speaking the `tawl.sandbox.driver/v1` protocol to any configured out-of-process driver binary.
+tawl can run Mode A (`tawl-native`) and Mode B (`claude-code`) managed agents inside remote `I3`/`I4` sandboxes by speaking the `tawl.sandbox.driver/v1` protocol to any configured out-of-process driver binary. See [docs/remote-mode-b.md](remote-mode-b.md) for Mode B transport, egress profile, harness home isolation, and budget details.
 
 At daemon startup (`tawl serve`), tawl validates `[sandbox]` and statically checks that each configured driver `bin` exists and is executable without opening network connections. Drivers start in state `"unconnected"` in `GET /v1/status` (`tawl status`) and connect lazily on the first remote spawn.
 
@@ -147,6 +147,9 @@ At daemon startup (`tawl serve`), tawl validates `[sandbox]` and statically chec
 | `require_attestation_source` | `""` | Optional attestation source requirement (`""`, `"driver_probe"`, or `"control_plane"`) |
 | `allow_delegated_egress_credentials` | `false` | Opt in to drivers advertising `egress_credential_injection` (requires a non-empty `egress_profile` so credentials stay in the egress gateway rather than inside the sandbox) |
 | `allow_unenforced_denied_paths` | `false` | Opt in to spawning agents with non-empty `denied_paths` on drivers that advertise `path_policy = "none"` (see below) |
+| `allow_loopback_replay` | `false` | Opt in to running remote Mode B without an `egress_profile` strictly when `execution.provider_base_url` is an in-sandbox loopback HTTP URL (`http://127.0.0.1:<port>`) for credential-free replay testing |
+| `remote_claude_binary` | `"claude"` | Binary name or path checked first inside remote sandboxes for Mode B `claude-code` |
+| `default_claude_version` | unset | Optional default exact pinned semver for `@anthropic-ai/claude-code` when a spec omits `execution.harness_version` |
 | `egress_profile` | unset | Default named egress profile passed on sandbox creation when neither the spawn request nor the agent spec specifies one; requires `named_egress_profiles`, fails closed if unknown, persists across wake/rehydrate/auto-retry, and is verified on daemon-crash reattach (mismatch marks the environment `degraded`; profile edits while sleeping apply on next create) |
 | `keepalive_interval` | driver default | Interval for driver keepalive pings (Go duration string, e.g. `"30s"`) |
 | `keepalive_timeout` | driver default | Timeout for each keepalive ping (Go duration string, e.g. `"10s"`) |

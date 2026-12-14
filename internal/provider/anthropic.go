@@ -222,6 +222,27 @@ func (a *AnthropicProvider) GenerateStream(ctx context.Context, req GenerateRequ
 	}, nil
 }
 
+// EstimateAnthropicCostUSD estimates USD cost for an Anthropic API step from token counts.
+func EstimateAnthropicCostUSD(model string, inputTokens, cacheWriteTokens, cacheReadTokens, outputTokens int64) float64 {
+	inRate, cacheWriteRate, cacheReadRate, outRate := anthropicPricingPerMillion(model)
+	if inputTokens < 0 {
+		inputTokens = 0
+	}
+	if cacheWriteTokens < 0 {
+		cacheWriteTokens = 0
+	}
+	if cacheReadTokens < 0 {
+		cacheReadTokens = 0
+	}
+	if outputTokens < 0 {
+		outputTokens = 0
+	}
+	return (float64(inputTokens)/1_000_000.0)*inRate +
+		(float64(cacheWriteTokens)/1_000_000.0)*cacheWriteRate +
+		(float64(cacheReadTokens)/1_000_000.0)*cacheReadRate +
+		(float64(outputTokens)/1_000_000.0)*outRate
+}
+
 func buildAnthropicPayload(req GenerateRequest) (string, map[string]any) {
 	_, wireModel := SplitProviderModel(req.Model)
 	if wireModel == "" {

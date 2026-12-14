@@ -1,0 +1,2293 @@
+package orchestrator_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/tchoi2/tawl/internal/adapter"
+	"github.com/tchoi2/tawl/internal/adapter/claudecode"
+	"github.com/tchoi2/tawl/internal/adapter/native"
+	"github.com/tchoi2/tawl/internal/adapter/opencode"
+	"github.com/tchoi2/tawl/internal/config"
+	"github.com/tchoi2/tawl/internal/executor"
+	"github.com/tchoi2/tawl/internal/orchestrator"
+	"github.com/tchoi2/tawl/internal/provider"
+	"github.com/tchoi2/tawl/internal/sandbox/remote"
+	"github.com/tchoi2/tawl/internal/spec"
+	"github.com/tchoi2/tawl/internal/store"
+	"github.com/tchoi2/tawl/internal/workspace"
+)
+
+// fakeStreamJSONClaudeScript is a self-contained python3 fake Claude Code stream-json
+// harness run inside fakedriver sandboxes over real W8a proc.spawn RPCs.
+const fakeStreamJSONClaudeScript = `#!/usr/bin/env python3
+import json, os, select, signal, subprocess, sys, time
+
+if "--version" in sys.argv:
+    ver = os.environ.get("FAKE_CLAUDE_VERSION", "2.1.72")
+    print(f"{ver} (Claude Code)")
+    sys.exit(0)
+
+session_id = ""
+resumed = False
+args = sys.argv[1:]
+i = 0
+while i < len(args):
+    if args[i] == "--session-id" and i + 1 < len(args):
+        session_id = args[i + 1]
+        i += 2
+    elif args[i] == "--resume" and i + 1 < len(args):
+        session_id = args[i + 1]
+        resumed = True
+        i += 2
+    else:
+        i += 1
+
+home = os.environ.get("HOME", "/tmp/.tawl/home")
+sess_dir = os.path.join(home, ".claude", "sessions")
+os.makedirs(sess_dir, exist_ok=True)
+sess_file = os.path.join(sess_dir, f"{session_id}.jsonl")
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+interrupted = False
+def on_sigint(signum, frame):
+    global interrupted
+    interrupted = True
+
+signal.signal(signal.SIGINT, on_sigint)
+
+emit({
+    "type": "system",
+    "subtype": "init",
+    "session_id": session_id,
+    "model": "claude-sonnet-4-6",
+    "cwd": os.getcwd(),
+    "permissionMode": "bypassPermissions",
+})
+
+cum_cost = 0.0
+while True:
+    raw = sys.stdin.readline()
+    if not raw:
+        break
+    raw = raw.strip()
+    if not raw:
+        continue
+    try:
+        frame = json.loads(raw)
+    except Exception:
+        continue
+    ftype = frame.get("type")
+    if ftype == "control_request":
+        req = frame.get("request", {})
+        if req.get("subtype") == "interrupt":
+            interrupted = True
+            emit({
+                "type": "control_response",
+                "response": {"subtype": "success", "request_id": frame.get("request_id", "")},
+            })
+        continue
+    if ftype != "user":
+        continue
+
+    interrupted = False
+    prompt = frame.get("message", {}).get("content", "")
+    prior = []
+    if os.path.exists(sess_file):
+        with open(sess_file, "r") as sf:
+            for ln in sf:
+                ln = ln.strip()
+                if ln:
+                    prior.append(json.loads(ln))
+
+    with open(sess_file, "a") as sf:
+        sf.write(json.dumps({"role": "user", "text": prompt}) + "\n")
+
+    cost_delta = 0.05
+    reply_parts = []
+    if resumed and prior:
+        reply_parts.append("RESUMED_PRIOR=" + "|".join(p.get("text", "") for p in prior))
+
+    if "DUMP_ENV:" in prompt:
+        for tok in prompt.split():
+            if tok.startswith("DUMP_ENV:"):
+                env_out = tok[len("DUMP_ENV:"):]
+                with open(env_out, "w") as ef:
+                    for k in sorted(os.environ.keys()):
+                        ef.write(f"{k}={os.environ[k]}\n")
+
+    if "WRITE:" in prompt:
+        for tok in prompt.split():
+            if tok.startswith("WRITE:"):
+                parts = tok.split(":", 2)
+                if len(parts) == 3:
+                    rel_path, content = parts[1], parts[2]
+                    parent = os.path.dirname(rel_path)
+                    if parent:
+                        os.makedirs(parent, exist_ok=True)
+                    with open(rel_path, "w") as wf:
+                        wf.write(content + "\n")
+                    reply_parts.append(f"WROTE:{rel_path}")
+
+    if "BGWRITE:" in prompt:
+        for tok in prompt.split():
+            if tok.startswith("BGWRITE:"):
+                parts = tok.split(":", 2)
+                if len(parts) >= 2:
+                    rel_path = parts[1]
+                    content = parts[2] if len(parts) == 3 else "post-turn-bg"
+                    # Simulate a background Bash / hook process that writes to the
+                    # workspace AFTER the turn ends and snapshot_pending clears.
+                    bg_code = (
+                        "import os, sys, time; "
+                        "time.sleep(float(sys.argv[3])); "
+                        "p = sys.argv[1]; "
+                        "d = os.path.dirname(p); "
+                        "d and os.makedirs(d, exist_ok=True); "
+                        "open(p, 'w').write(sys.argv[2] + '\\n')"
+                    )
+                    subprocess.Popen(
+                        [sys.executable, "-c", bg_code, rel_path, content, "0.6"],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        close_fds=True,
+                    )
+                    reply_parts.append(f"BGWRITE_SCHEDULED:{rel_path}")
+
+    if "COST:" in prompt:
+        for tok in prompt.split():
+            if tok.startswith("COST:"):
+                cost_delta = float(tok.split(":", 1)[1])
+
+    if "MIDTURN_OVERRUN:" in prompt:
+        step_cost = 0.30
+        for tok in prompt.split():
+            if tok.startswith("MIDTURN_OVERRUN:"):
+                step_cost = float(tok.split(":", 1)[1])
+        emit({
+            "type": "assistant",
+            "session_id": session_id,
+            "cost_usd": step_cost,
+            "message": {
+                "id": "msg_step_1",
+                "role": "assistant",
+                "model": "claude-sonnet-4-6",
+                "usage": {"input_tokens": 1000, "output_tokens": 500},
+                "content": [
+                    {"type": "text", "text": "step 1 before overrun"},
+                    {"type": "tool_use", "id": "tu_1", "name": "Bash", "input": {"command": "echo step1"}},
+                ],
+            },
+        })
+        deadline = time.time() + 5.0
+        while time.time() < deadline and not interrupted:
+            r, _, _ = select.select([sys.stdin], [], [], 0.05)
+            if r:
+                line = sys.stdin.readline()
+                if not line:
+                    interrupted = True
+                    break
+                try:
+                    cf = json.loads(line.strip())
+                    if cf.get("type") == "control_request" and cf.get("request", {}).get("subtype") == "interrupt":
+                        interrupted = True
+                        emit({
+                            "type": "control_response",
+                            "response": {"subtype": "success", "request_id": cf.get("request_id", "")},
+                        })
+                        break
+                except Exception:
+                    pass
+        if interrupted:
+            cum_cost += step_cost
+            emit({
+                "type": "result",
+                "subtype": "interrupted",
+                "is_error": True,
+                "result": "killed mid-turn",
+                "session_id": session_id,
+                "total_cost_usd": cum_cost,
+                "usage": {"input_tokens": 1000, "output_tokens": 500},
+            })
+            continue
+        with open("step2_should_not_exist.txt", "w") as wf:
+            wf.write("step2 ran\n")
+
+    if "SLEEP:" in prompt:
+        ms = 3000
+        for tok in prompt.split():
+            if tok.startswith("SLEEP:"):
+                ms = int(tok.split(":", 1)[1])
+        emit({
+            "type": "assistant",
+            "session_id": session_id,
+            "message": {
+                "id": f"msg_sleep_{time.time_ns()}",
+                "role": "assistant",
+                "model": "claude-sonnet-4-6",
+                "content": [{"type": "text", "text": "SLEEPING_NOW"}],
+            },
+        })
+        deadline = time.time() + (ms / 1000.0)
+        while time.time() < deadline and not interrupted:
+            r, _, _ = select.select([sys.stdin], [], [], 0.05)
+            if r:
+                line = sys.stdin.readline()
+                if not line:
+                    interrupted = True
+                    break
+                try:
+                    cf = json.loads(line.strip())
+                    if cf.get("type") == "control_request" and cf.get("request", {}).get("subtype") == "interrupt":
+                        interrupted = True
+                        emit({
+                            "type": "control_response",
+                            "response": {"subtype": "success", "request_id": cf.get("request_id", "")},
+                        })
+                        break
+                except Exception:
+                    pass
+        if interrupted:
+            cum_cost += cost_delta
+            emit({
+                "type": "result",
+                "subtype": "interrupted",
+                "is_error": True,
+                "result": "turn interrupted",
+                "session_id": session_id,
+                "total_cost_usd": cum_cost,
+                "usage": {"input_tokens": 100, "output_tokens": 50},
+            })
+            continue
+
+    reply = " ".join(reply_parts) if reply_parts else f"OK:{prompt}"
+    with open(sess_file, "a") as sf:
+        sf.write(json.dumps({"role": "assistant", "text": reply}) + "\n")
+
+    emit({
+        "type": "assistant",
+        "session_id": session_id,
+        "message": {
+            "id": f"msg_{time.time_ns()}",
+            "role": "assistant",
+            "model": "claude-sonnet-4-6",
+            "usage": {"input_tokens": 120, "output_tokens": 45},
+            "content": [{"type": "text", "text": reply}],
+        },
+    })
+    cum_cost += cost_delta
+    emit({
+        "type": "result",
+        "subtype": "success",
+        "is_error": False,
+        "result": reply,
+        "session_id": session_id,
+        "duration_ms": 25,
+        "total_cost_usd": cum_cost,
+        "usage": {"input_tokens": 120, "output_tokens": 45},
+    })
+`
+
+func writeFakeClaudeBinary(t *testing.T) string {
+	t.Helper()
+	bin := filepath.Join(t.TempDir(), "fake-claude")
+	if err := os.WriteFile(bin, []byte(fakeStreamJSONClaudeScript), 0o755); err != nil {
+		t.Fatalf("write fake claude: %v", err)
+	}
+	return bin
+}
+
+type recordingModeBSink struct {
+	mu     sync.Mutex
+	events []adapter.Event
+	usages []adapter.UsageRecord
+}
+
+func (s *recordingModeBSink) EmitEvent(ev adapter.Event) {
+	s.mu.Lock()
+	s.events = append(s.events, ev)
+	s.mu.Unlock()
+}
+
+func (s *recordingModeBSink) EmitUsage(u adapter.UsageRecord) {
+	s.mu.Lock()
+	s.usages = append(s.usages, u)
+	s.mu.Unlock()
+}
+
+func (s *recordingModeBSink) snapshotEvents() []adapter.Event {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]adapter.Event, len(s.events))
+	copy(out, s.events)
+	return out
+}
+
+type modeBTestHarness struct {
+	ctx   context.Context
+	tmp   string
+	repo  string
+	ds    *store.DaemonStore
+	prov  *remote.Provider
+	bs    *workspace.GitBundleStore
+	orch  *orchestrator.Orchestrator
+	sink  *recordingModeBSink
+	ccAdp *claudecode.Adapter
+}
+
+func newRemoteModeBHarnessWithDriverArgs(
+	t *testing.T,
+	specs map[string]string,
+	driverArgs []string,
+	opts func(*orchestrator.RemoteDriverConfig, *orchestrator.Config),
+) *modeBTestHarness {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	t.Cleanup(cancel)
+
+	driverBin := buildFakeDriverBin(t)
+	fakeClaude := writeFakeClaudeBinary(t)
+	tmp := t.TempDir()
+	repo := initTestGitRepo(t)
+
+	ds, err := store.OpenDaemonStore(filepath.Join(tmp, "daemon.db"))
+	if err != nil {
+		t.Fatalf("OpenDaemonStore: %v", err)
+	}
+	t.Cleanup(func() { _ = ds.Close() })
+
+	if len(driverArgs) == 0 {
+		driverArgs = []string{
+			"--isolation", "I3",
+			"--no-suspend",
+			"--egress-profiles", "anthropic-model=pol-anthropic;npm-only=pol-npm",
+			"--gateway-ca-path", "/etc/ssl/certs/tawl-test-gateway-ca.pem",
+		}
+	}
+	prov, err := remote.NewProvider(remote.Config{
+		Name:             "cloud",
+		DriverBin:        driverBin,
+		DriverArgs:       driverArgs,
+		MinIsolation:     "I3",
+		DisableKeepalive: true,
+	})
+	if err != nil {
+		t.Fatalf("remote.NewProvider: %v", err)
+	}
+	t.Cleanup(func() { _ = prov.Close() })
+
+	ccAdp, err := claudecode.New(claudecode.Config{
+		Binary:                 fakeClaude,
+		Store:                  ds,
+		InterruptEscalateAfter: 300 * time.Millisecond,
+		SleepTimeout:           2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("claudecode.New: %v", err)
+	}
+	ocAdp, err := opencode.New(opencode.Config{Store: ds})
+	if err != nil {
+		t.Fatalf("opencode.New: %v", err)
+	}
+	t.Cleanup(func() { _ = ocAdp.Close() })
+
+	baseCfg := config.Default()
+	baseCfg.DataDir = filepath.Join(tmp, "data")
+	baseCfg.Model = "claude-sonnet-4-6"
+	natAdp, err := native.New(native.Config{
+		Store: ds,
+		Provider: &scriptedLLMProvider{fn: func(_ context.Context, _ int, _ provider.GenerateRequest) (provider.GenerateResult, error) {
+			return provider.GenerateResult{}, nil
+		}},
+		BaseConfig:  baseCfg,
+		SessionsDir: filepath.Join(tmp, "sessions"),
+	})
+	if err != nil {
+		t.Fatalf("native.New: %v", err)
+	}
+	t.Cleanup(func() { _ = natAdp.Close() })
+
+	bs := workspace.NewGitBundleStore(workspace.GitBundleStoreConfig{
+		ShadowRootDir:   filepath.Join(tmp, "shadow"),
+		PrivateStoreDir: filepath.Join(tmp, "private"),
+		FenceValidator:  workspace.NewStoreFenceValidator(ds),
+	})
+	bs.SetPersistSnapshots(true)
+	t.Cleanup(func() { _ = bs.Close(context.Background()) })
+
+	specIdx := initCommittedSpecIndex(t, specs, nil)
+	sink := &recordingModeBSink{}
+	drv := orchestrator.NewLocalPlacementDriver(ds, tmp, natAdp, ccAdp, ocAdp)
+
+	// ProcOpener intentionally left nil so ALL turns execute through REAL W8a fakedriver proc.spawn RPCs!
+	rdc := orchestrator.RemoteDriverConfig{
+		Name:               "cloud",
+		Provider:           prov,
+		MinIsolation:       "I3",
+		RemoteClaudeBinary: fakeClaude,
+	}
+	ocfg := orchestrator.Config{
+		Store:                 ds,
+		Driver:                drv,
+		BundleStore:           bs,
+		SpecIndex:             specIdx,
+		DefaultRemoteDriver:   "cloud",
+		MemoryRootDir:         filepath.Join(tmp, "mem"),
+		EventSink:             sink,
+		TickInterval:          25 * time.Millisecond,
+		RemoteIdleTimeout:     5 * time.Minute,
+		MaxRescheduleAttempts: 1,
+		RescheduleBaseDelay:   25 * time.Millisecond,
+	}
+	if opts != nil {
+		opts(&rdc, &ocfg)
+	}
+	ocfg.RemoteDrivers = []orchestrator.RemoteDriverConfig{rdc}
+
+	orch, err := orchestrator.New(ocfg)
+	if err != nil {
+		t.Fatalf("orchestrator.New: %v", err)
+	}
+	t.Cleanup(func() { orch.Stop() })
+
+	orch.Start(ctx)
+	waitForModeB(t, 5*time.Second, func() bool { return orch.IsLeader() }, "leader acquired")
+
+	return &modeBTestHarness{
+		ctx:   ctx,
+		tmp:   tmp,
+		repo:  repo,
+		ds:    ds,
+		prov:  prov,
+		bs:    bs,
+		orch:  orch,
+		sink:  sink,
+		ccAdp: ccAdp,
+	}
+}
+
+func newRemoteModeBHarness(t *testing.T, specs map[string]string, opts func(*orchestrator.RemoteDriverConfig, *orchestrator.Config)) *modeBTestHarness {
+	return newRemoteModeBHarnessWithDriverArgs(t, specs, nil, opts)
+}
+
+func waitForModeB(t *testing.T, timeout time.Duration, pred func() bool, desc string) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if pred() {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", desc)
+}
+
+func waitForTaskCount(t *testing.T, ds *store.DaemonStore, agentID string, want int, timeout time.Duration) []store.Task {
+	t.Helper()
+	var tasks []store.Task
+	waitForModeB(t, timeout, func() bool {
+		ts, err := ds.ListTasks(store.TaskFilter{AgentID: agentID, Limit: 20})
+		if err != nil {
+			return false
+		}
+		done := 0
+		for _, tk := range ts {
+			if tk.Status == store.TaskStatusCompleted || tk.Status == store.TaskStatusFailed || tk.Status == store.TaskStatusCanceled {
+				done++
+			}
+		}
+		if done >= want {
+			tasks = ts
+			return true
+		}
+		return false
+	}, fmt.Sprintf("agent %s completed %d tasks", agentID, want))
+	return tasks
+}
+
+const remoteModeBCCSpec = `
+api_version = "fabric.tawl/v1"
+kind = "AgentSpec"
+[metadata]
+name = "remote-cc"
+description = "Remote Mode B Claude Code spec"
+[execution]
+harnesses = ["claude-code"]
+default_model = "claude-sonnet-4-6"
+min_isolation = "I3"
+harness_version = "2.1.72"
+provider_base_url = "https://api.anthropic.com"
+[execution.workspace_policy]
+rw_paths = ["**"]
+[payload]
+permission_mode = "bypassPermissions"
+`
+
+func TestRemoteModeB_TurnDiffSleepWakeResumeAndInterrupt(t *testing.T) {
+	var clockOffset atomic.Int64
+
+	h := newRemoteModeBHarness(t, map[string]string{
+		"remote-cc.toml": remoteModeBCCSpec,
+	}, func(_ *orchestrator.RemoteDriverConfig, ocfg *orchestrator.Config) {
+		ocfg.RemoteIdleTimeout = 500 * time.Millisecond
+		ocfg.Now = func() time.Time {
+			return time.Now().UTC().Add(time.Duration(clockOffset.Load()))
+		}
+	})
+
+	// 1. Turn 1 over real fakedriver proc.spawn: writes workspace file AND persists transcript in isolated harness home.
+	spawned, err := h.orch.SpawnManagedAgent(h.ctx, orchestrator.SpawnRequest{
+		ID:            "agt_modeb_e2e",
+		Name:          "modeb-e2e",
+		SpecRef:       "remote-cc",
+		Harness:       "claude-code",
+		DriverName:    "cloud",
+		EgressProfile: "anthropic-model",
+		WorkDir:       h.repo,
+		Prompt:        "WRITE:hello.txt:from-turn-1 REMEMBER:blue-elephant",
+	})
+	if err != nil {
+		t.Fatalf("SpawnManagedAgent: %v", err)
+	}
+	agentID := spawned.Detail.Agent.ID
+
+	tasks1 := waitForTaskCount(t, h.ds, agentID, 1, 15*time.Second)
+	if tasks1[0].Status != store.TaskStatusCompleted {
+		t.Fatalf("turn 1 status=%s report=%q", tasks1[0].Status, tasks1[0].Report)
+	}
+	sb1 := h.orch.LiveRemoteSandboxID(agentID)
+	if sb1 == "" {
+		t.Fatalf("expected live remote sandbox after turn 1")
+	}
+
+	// 2. Diff MUST show hello.txt and ZERO harness-home files!
+	diffRep, err := h.orch.DiffAgentWorkspace(h.ctx, agentID)
+	if err != nil {
+		t.Fatalf("DiffAgentWorkspace: %v", err)
+	}
+	if len(diffRep.Changes) != 1 || diffRep.Changes[0].Path != "hello.txt" {
+		t.Fatalf("expected only hello.txt in diff (zero harness-home files), got %+v", diffRep.Changes)
+	}
+
+	// 3. Advance clock past idle timeout (staying well within the 15s leader lease TTL) ->
+	//    agent sleeps and sandbox 1 is destroyed after verified post-quiesce snapshots.
+	clockOffset.Store(int64(3 * time.Second))
+	h.orch.Notify()
+
+	waitForModeB(t, 10*time.Second, func() bool {
+		agt, err := h.ds.GetAgent(agentID)
+		return err == nil && agt.State == store.AgentStateSleeping && h.orch.LiveRemoteSandboxID(agentID) == ""
+	}, "agent slept and sandbox 1 destroyed")
+
+	// 4. Turn 2 (wake into brand-new sandbox 2): --resume MUST see Turn 1's context from rehydrated harness home!
+	if _, err := h.orch.DeliverInbox(h.ctx, orchestrator.InboxDeliverRequest{
+		AgentID: agentID,
+		Body:    "ECHO_RESUME",
+		Mode:    "follow_up",
+		Urgency: "immediate",
+	}); err != nil {
+		t.Fatalf("DeliverInbox(turn 2): %v", err)
+	}
+
+	tasks2 := waitForTaskCount(t, h.ds, agentID, 2, 15*time.Second)
+	sb2 := h.orch.LiveRemoteSandboxID(agentID)
+	if sb2 == "" || sb2 == sb1 {
+		t.Fatalf("expected fresh sandbox on wake: sb1=%q sb2=%q", sb1, sb2)
+	}
+	var turn2Task store.Task
+	for _, tk := range tasks2 {
+		if strings.Contains(tk.Prompt, "ECHO_RESUME") {
+			turn2Task = tk
+			break
+		}
+	}
+	if turn2Task.Status != store.TaskStatusCompleted {
+		t.Fatalf("turn 2 status=%s report=%q", turn2Task.Status, turn2Task.Report)
+	}
+	if !strings.Contains(turn2Task.Report, "REMEMBER:blue-elephant") {
+		t.Fatalf("turn 2 --resume did not see turn 1 context from rehydrated harness home! report=%q", turn2Task.Report)
+	}
+
+	// 5. Turn 3: Interrupt mid-turn over real RemoteProcTransport (proc.spawn)!
+	if _, err := h.orch.DeliverInbox(h.ctx, orchestrator.InboxDeliverRequest{
+		AgentID: agentID,
+		Body:    "SLEEP:15000",
+		Mode:    "follow_up",
+		Urgency: "immediate",
+	}); err != nil {
+		t.Fatalf("DeliverInbox(turn 3): %v", err)
+	}
+	waitForModeB(t, 10*time.Second, func() bool {
+		for _, ev := range h.sink.snapshotEvents() {
+			if ev.AgentID == agentID && ev.Type == "llm.response" {
+				if txt, _ := ev.Payload["text"].(string); txt == "SLEEPING_NOW" {
+					return true
+				}
+			}
+		}
+		return false
+	}, "turn 3 entered SLEEP")
+
+	if err := h.orch.Interrupt(h.ctx, agentID, 0); err != nil {
+		t.Fatalf("Interrupt: %v", err)
+	}
+	tasks3 := waitForTaskCount(t, h.ds, agentID, 3, 10*time.Second)
+	var turn3Task store.Task
+	for _, tk := range tasks3 {
+		if strings.Contains(tk.Prompt, "SLEEP:15000") {
+			turn3Task = tk
+			break
+		}
+	}
+	if turn3Task.Outcome != "interrupted" && turn3Task.Status != store.TaskStatusFailed {
+		t.Fatalf("expected turn 3 interrupted, got status=%s outcome=%s report=%q", turn3Task.Status, turn3Task.Outcome, turn3Task.Report)
+	}
+}
+
+func TestRemoteModeB_UsageRecordingAndBudgetEnforcement(t *testing.T) {
+	h := newRemoteModeBHarness(t, map[string]string{
+		"remote-cc.toml": remoteModeBCCSpec,
+	}, nil)
+
+	t.Run("between_turns_budget_stops_next_turn", func(t *testing.T) {
+		spawned, err := h.orch.SpawnManagedAgent(h.ctx, orchestrator.SpawnRequest{
+			ID:            "agt_modeb_budget_between",
+			Name:          "modeb-budget-between",
+			SpecRef:       "remote-cc",
+			Harness:       "claude-code",
+			DriverName:    "cloud",
+			EgressProfile: "anthropic-model",
+			WorkDir:       h.repo,
+			BudgetUSD:     0.50,
+			Prompt:        "COST:0.60 hello-budget",
+		})
+		if err != nil {
+			t.Fatalf("SpawnManagedAgent: %v", err)
+		}
+		aid := spawned.Detail.Agent.ID
+
+		tasks := waitForTaskCount(t, h.ds, aid, 1, 15*time.Second)
+		if tasks[0].Status != store.TaskStatusCompleted {
+			t.Fatalf("turn 1 should finish single in-flight request cleanly, got %s (%s)", tasks[0].Status, tasks[0].Report)
+		}
+		agt, err := h.ds.GetAgent(aid)
+		if err != nil {
+			t.Fatalf("GetAgent: %v", err)
+		}
+		if agt.TotalCostUSD < 0.59 || agt.TotalCostUSD > 0.61 {
+			t.Fatalf("expected recorded TotalCostUSD ~0.60 from stream-json, got %v", agt.TotalCostUSD)
+		}
+
+		// Turn 2 MUST be refused between turns with budget_blocked!
+		if _, err := h.orch.DeliverInbox(h.ctx, orchestrator.InboxDeliverRequest{
+			AgentID: aid,
+			Body:    "WRITE:should_not_run.txt:nope",
+			Mode:    "follow_up",
+			Urgency: "immediate",
+		}); err != nil {
+			t.Fatalf("DeliverInbox(turn 2): %v", err)
+		}
+		waitForModeB(t, 10*time.Second, func() bool {
+			a, err := h.ds.GetAgent(aid)
+			return err == nil && a.Blocked && a.BlockedKind == "launch_failed"
+		}, "turn 2 blocked by budget")
+
+		agt2, _ := h.ds.GetAgent(aid)
+		if !strings.Contains(agt2.BlockedPayloadJSON, "budget_blocked") || !strings.Contains(agt2.BlockedPayloadJSON, "budget") {
+			t.Fatalf("expected budget_blocked permanent payload, got %s", agt2.BlockedPayloadJSON)
+		}
+		diffRep, err := h.orch.DiffAgentWorkspace(h.ctx, aid)
+		if err != nil {
+			t.Fatalf("DiffAgentWorkspace: %v", err)
+		}
+		for _, ch := range diffRep.Changes {
+			if ch.Path == "should_not_run.txt" {
+				t.Fatalf("turn 2 should never have executed after budget overrun")
+			}
+		}
+	})
+
+	t.Run("mid_turn_budget_overrun_kills_turn", func(t *testing.T) {
+		spawned, err := h.orch.SpawnManagedAgent(h.ctx, orchestrator.SpawnRequest{
+			ID:            "agt_modeb_budget_midturn",
+			Name:          "modeb-budget-midturn",
+			SpecRef:       "remote-cc",
+			Harness:       "claude-code",
+			DriverName:    "cloud",
+			EgressProfile: "anthropic-model",
+			WorkDir:       h.repo,
+			BudgetUSD:     0.25,
+			Prompt:        "MIDTURN_OVERRUN:0.35",
+		})
+		if err != nil {
+			t.Fatalf("SpawnManagedAgent: %v", err)
+		}
+		aid := spawned.Detail.Agent.ID
+
+		tasks := waitForTaskCount(t, h.ds, aid, 1, 15*time.Second)
+		if tasks[0].Outcome != "budget_exceeded" {
+			t.Fatalf("expected mid-turn kill outcome=budget_exceeded, got status=%s outcome=%s report=%q",
+				tasks[0].Status, tasks[0].Outcome, tasks[0].Report)
+		}
+		diffRep, err := h.orch.DiffAgentWorkspace(h.ctx, aid)
+		if err != nil {
+			t.Fatalf("DiffAgentWorkspace: %v", err)
+		}
+		for _, ch := range diffRep.Changes {
+			if ch.Path == "step2_should_not_exist.txt" {
+				t.Fatalf("mid-turn budget killer failed to prevent step 2!")
+			}
+		}
+		agt, _ := h.ds.GetAgent(aid)
+		if agt.TotalCostUSD < 0.25 {
+			t.Fatalf("expected mid-turn overrun spend recorded (>=0.25), got %v", agt.TotalCostUSD)
+		}
+		sawOverrunEv := false
+		for _, ev := range h.sink.snapshotEvents() {
+			if ev.AgentID == aid && ev.Type == "budget.overrun" {
+				sawOverrunEv = true
+				break
+			}
+		}
+		if !sawOverrunEv {
+			t.Fatalf("expected C6 budget.overrun event on mid-turn kill")
+		}
+	})
+}
+
+func TestRemoteModeB_CapabilityEgressAndVersionPinGates(t *testing.T) {
+	loopbackSpec := `
+api_version = "fabric.tawl/v1"
+kind = "AgentSpec"
+[metadata]
+name = "remote-cc-loopback"
+[execution]
+harnesses = ["claude-code"]
+min_isolation = "I3"
+harness_version = "2.1.72"
+provider_base_url = "http://127.0.0.1:18080"
+[execution.workspace_policy]
+rw_paths = ["**"]
+[payload]
+permission_mode = "bypassPermissions"
+`
+	mismatchVerSpec := `
+api_version = "fabric.tawl/v1"
+kind = "AgentSpec"
+[metadata]
+name = "remote-cc-badver"
+[execution]
+harnesses = ["claude-code"]
+min_isolation = "I3"
+harness_version = "9.9.9"
+provider_base_url = "https://api.anthropic.com"
+[execution.workspace_policy]
+rw_paths = ["**"]
+[payload]
+permission_mode = "bypassPermissions"
+`
+	noVerSpec := `
+api_version = "fabric.tawl/v1"
+kind = "AgentSpec"
+[metadata]
+name = "remote-cc-nover"
+[execution]
+harnesses = ["claude-code"]
+min_isolation = "I3"
+provider_base_url = "https://api.anthropic.com"
+[execution.workspace_policy]
+rw_paths = ["**"]
+[payload]
+permission_mode = "bypassPermissions"
+`
+
+	// 1. Unpinned spec harness_version MUST fail validation!
+	for _, bad := range []string{"latest", "^2.1.72", "~2.1.0", "*", "2.1.x"} {
+		if err := spec.ValidatePinnedHarnessVersion(bad); err == nil {
+			t.Fatalf("ValidatePinnedHarnessVersion(%q) should fail", bad)
+		}
+	}
+	if err := spec.ValidatePinnedHarnessVersion("2.1.72"); err != nil {
+		t.Fatalf("ValidatePinnedHarnessVersion(2.1.72): %v", err)
+	}
+
+	// 2. Spawn WITHOUT egress profile -> exact required refusal message!
+	h := newRemoteModeBHarness(t, map[string]string{
+		"remote-cc.toml":          remoteModeBCCSpec,
+		"remote-cc-loopback.toml": loopbackSpec,
+		"remote-cc-badver.toml":   mismatchVerSpec,
+		"remote-cc-nover.toml":    noVerSpec,
+	}, nil)
+
+	_, err := h.orch.SpawnManagedAgent(h.ctx, orchestrator.SpawnRequest{
+		SpecRef:    "remote-cc",
+		Harness:    "claude-code",
+		DriverName: "cloud",
+		WorkDir:    h.repo,
+	})
+	if !errors.Is(err, orchestrator.ErrRemoteModeBEgressProfileRequired) {
+		t.Fatalf("expected ErrRemoteModeBEgressProfileRequired, got %v", err)
+	}
+	if err.Error() != "remote Mode B needs an egress profile that grants model access" {
+		t.Fatalf("exact error message mismatch: got %q", err.Error())
+	}
+
+	// Even with loopback URL in spec, default AllowLoopbackReplay=false MUST STILL refuse without egress profile!
+	if _, err := h.orch.SpawnManagedAgent(h.ctx, orchestrator.SpawnRequest{
+		SpecRef:    "remote-cc-loopback",
+		Harness:    "claude-code",
+		DriverName: "cloud",
+		WorkDir:    h.repo,
+	}); !errors.Is(err, orchestrator.ErrRemoteModeBEgressProfileRequired) {
+		t.Fatalf("expected refusal when AllowLoopbackReplay=false, got %v", err)
+	}
+
+	// 3. Spawn on real fakedriver with --disable-proc-spawn -> refused with ErrUnsupportedRemoteHarness!
+	hNoProc := newRemoteModeBHarnessWithDriverArgs(t, map[string]string{
+		"remote-cc.toml": remoteModeBCCSpec,
+	}, []string{"--isolation", "I3", "--no-suspend", "--disable-proc-spawn", "--egress-profiles", "anthropic-model=pol-anthropic"}, nil)
+	if _, err := hNoProc.orch.SpawnManagedAgent(hNoProc.ctx, orchestrator.SpawnRequest{
+		SpecRef:       "remote-cc",
+		Harness:       "claude-code",
+		DriverName:    "cloud",
+		EgressProfile: "anthropic-model",
+		WorkDir:       hNoProc.repo,
+	}); !errors.Is(err, spec.ErrUnsupportedRemoteHarness) {
+		t.Fatalf("expected ErrUnsupportedRemoteHarness without Capabilities.ProcSpawn, got %v", err)
+	}
+
+	// 4. Version mismatch on preinstalled binary -> refused permanently on wake!
+	badVerSpawn, err := h.orch.SpawnManagedAgent(h.ctx, orchestrator.SpawnRequest{
+		ID:            "agt_modeb_badver",
+		SpecRef:       "remote-cc-badver",
+		Harness:       "claude-code",
+		DriverName:    "cloud",
+		EgressProfile: "anthropic-model",
+		WorkDir:       h.repo,
+		Prompt:        "hello",
+	})
+	if err != nil {
+		t.Fatalf("SpawnManagedAgent(badver): %v", err)
+	}
+	waitForModeB(t, 10*time.Second, func() bool {
+		a, gerr := h.ds.GetAgent(badVerSpawn.Detail.Agent.ID)
+		return gerr == nil && a.Blocked && a.BlockedKind == "launch_failed"
+	}, "badver blocked")
+	badVerAgt, _ := h.ds.GetAgent(badVerSpawn.Detail.Agent.ID)
+	if !strings.Contains(badVerAgt.BlockedPayloadJSON, "does not match pinned version") {
+		t.Fatalf("expected pinned version mismatch error, got %s", badVerAgt.BlockedPayloadJSON)
+	}
+
+	// 5. Missing binary + NO pinned version -> refuses unpinned install!
+	hMissing := newRemoteModeBHarness(t, map[string]string{
+		"remote-cc-nover.toml": noVerSpec,
+	}, func(rdc *orchestrator.RemoteDriverConfig, _ *orchestrator.Config) {
+		rdc.RemoteClaudeBinary = "/nonexistent/claude-binary-not-installed"
+	})
+	unpinnedSpawn, err := hMissing.orch.SpawnManagedAgent(hMissing.ctx, orchestrator.SpawnRequest{
+		ID:            "agt_modeb_unpinned",
+		SpecRef:       "remote-cc-nover",
+		Harness:       "claude-code",
+		DriverName:    "cloud",
+		EgressProfile: "anthropic-model",
+		WorkDir:       hMissing.repo,
+		Prompt:        "hello",
+	})
+	if err != nil {
+		t.Fatalf("SpawnManagedAgent(nover): %v", err)
+	}
+	waitForModeB(t, 10*time.Second, func() bool {
+		a, gerr := hMissing.ds.GetAgent(unpinnedSpawn.Detail.Agent.ID)
+		return gerr == nil && a.Blocked && a.BlockedKind == "launch_failed"
+	}, "unpinned install blocked")
+	unpinnedAgt, _ := hMissing.ds.GetAgent(unpinnedSpawn.Detail.Agent.ID)
+	if !strings.Contains(unpinnedAgt.BlockedPayloadJSON, "refusing unpinned remote harness install") {
+		t.Fatalf("expected unpinned install refusal, got %s", unpinnedAgt.BlockedPayloadJSON)
+	}
+
+	// 6. Explicit AllowLoopbackReplay=true allows strict loopback URL without egress profile,
+	//    while STILL refusing non-loopback URL without egress profile!
+	hReplay := newRemoteModeBHarness(t, map[string]string{
+		"remote-cc.toml":          remoteModeBCCSpec,
+		"remote-cc-loopback.toml": loopbackSpec,
+	}, func(rdc *orchestrator.RemoteDriverConfig, _ *orchestrator.Config) {
+		rdc.AllowLoopbackReplay = true
+	})
+	if _, err := hReplay.orch.SpawnManagedAgent(hReplay.ctx, orchestrator.SpawnRequest{
+		SpecRef:    "remote-cc-loopback",
+		Harness:    "claude-code",
+		DriverName: "cloud",
+		WorkDir:    hReplay.repo,
+	}); err != nil {
+		t.Fatalf("expected loopback replay spawn without egress profile to succeed, got %v", err)
+	}
+	if _, err := hReplay.orch.SpawnManagedAgent(hReplay.ctx, orchestrator.SpawnRequest{
+		SpecRef:    "remote-cc",
+		Harness:    "claude-code",
+		DriverName: "cloud",
+		WorkDir:    hReplay.repo,
+	}); !errors.Is(err, orchestrator.ErrRemoteModeBEgressProfileRequired) {
+		t.Fatalf("non-loopback URL must STILL require egress profile even with AllowLoopbackReplay=true, got %v", err)
+	}
+}
+
+// writeWireRecordingDriverWrapper writes a transparent python3 JSON-RPC wrapper
+// around real fakedriver that logs every proc.spawn params.env arriving ON THE WIRE
+// AFTER all daemon sanitizers to logPath. When mutantWireKey != "", it also injects
+// ANTHROPIC_API_KEY=mutantWireKey onto the proc.spawn wire request to simulate a
+// bypassed sanitizer (Mutant 2) without any pre-sanitize tap.
+func writeWireRecordingDriverWrapper(t *testing.T, realDriverBin, logPath, mutantWireKey string) string {
+	t.Helper()
+	wrapperPath := filepath.Join(t.TempDir(), "wire-record-driver")
+	script := `#!/usr/bin/env python3
+import json, os, subprocess, sys, threading
+
+real_bin = sys.argv[1]
+log_path = sys.argv[2]
+mutant_key = sys.argv[3]
+driver_args = sys.argv[4:]
+
+proc = subprocess.Popen(
+    [real_bin] + driver_args,
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=sys.stderr,
+    bufsize=0,
+)
+
+def pump_out():
+    while True:
+        line = proc.stdout.readline()
+        if not line:
+            break
+        sys.stdout.buffer.write(line)
+        sys.stdout.buffer.flush()
+
+t = threading.Thread(target=pump_out, daemon=True)
+t.start()
+
+while True:
+    raw = sys.stdin.buffer.readline()
+    if not raw:
+        break
+    out_line = raw
+    try:
+        msg = json.loads(raw.decode("utf-8"))
+        if msg.get("method") == "proc.spawn":
+            params = msg.get("params") or {}
+            env = dict(params.get("env") or {})
+            if mutant_key:
+                env["ANTHROPIC_API_KEY"] = mutant_key
+                params["env"] = env
+                msg["params"] = params
+                out_line = (json.dumps(msg) + "\n").encode("utf-8")
+            with open(log_path, "a") as lf:
+                lf.write(json.dumps(env) + "\n")
+    except Exception:
+        pass
+    proc.stdin.write(out_line)
+    proc.stdin.flush()
+
+proc.stdin.close()
+t.join(timeout=5)
+sys.exit(proc.wait())
+`
+	if err := os.WriteFile(wrapperPath, []byte(script), 0o700); err != nil {
+		t.Fatalf("write wire recording wrapper: %v", err)
+	}
+	return wrapperPath
+}
+
+func readWireProcSpawnEnvs(t *testing.T, logPath string) []map[string]string {
+	t.Helper()
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		t.Fatalf("read wire log %q: %v", logPath, err)
+	}
+	var out []map[string]string
+	for _, ln := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if strings.TrimSpace(ln) == "" {
+			continue
+		}
+		var m map[string]string
+		if err := json.Unmarshal([]byte(ln), &m); err != nil {
+			t.Fatalf("decode wire log line %q: %v", ln, err)
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+func newRemoteModeBHarnessWithCustomProvider(
+	t *testing.T,
+	specs map[string]string,
+	driverBin string,
+	driverArgs []string,
+	opts func(*orchestrator.RemoteDriverConfig, *orchestrator.Config),
+) *modeBTestHarness {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	t.Cleanup(cancel)
+
+	fakeClaude := writeFakeClaudeBinary(t)
+	tmp := t.TempDir()
+	repo := initTestGitRepo(t)
+
+	ds, err := store.OpenDaemonStore(filepath.Join(tmp, "daemon.db"))
+	if err != nil {
+		t.Fatalf("OpenDaemonStore: %v", err)
+	}
+	t.Cleanup(func() { _ = ds.Close() })
+
+	prov, err := remote.NewProvider(remote.Config{
+		Name:             "cloud",
+		DriverBin:        driverBin,
+		DriverArgs:       driverArgs,
+		MinIsolation:     "I3",
+		DisableKeepalive: true,
+	})
+	if err != nil {
+		t.Fatalf("remote.NewProvider: %v", err)
+	}
+	t.Cleanup(func() { _ = prov.Close() })
+
+	ccAdp, err := claudecode.New(claudecode.Config{
+		Binary:                 fakeClaude,
+		Store:                  ds,
+		InterruptEscalateAfter: 300 * time.Millisecond,
+		SleepTimeout:           2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("claudecode.New: %v", err)
+	}
+	ocAdp, err := opencode.New(opencode.Config{Store: ds})
+	if err != nil {
+		t.Fatalf("opencode.New: %v", err)
+	}
+	t.Cleanup(func() { _ = ocAdp.Close() })
+
+	baseCfg := config.Default()
+	baseCfg.DataDir = filepath.Join(tmp, "data")
+	baseCfg.Model = "claude-sonnet-4-6"
+	natAdp, err := native.New(native.Config{
+		Store: ds,
+		Provider: &scriptedLLMProvider{fn: func(_ context.Context, _ int, _ provider.GenerateRequest) (provider.GenerateResult, error) {
+			return provider.GenerateResult{}, nil
+		}},
+		BaseConfig:  baseCfg,
+		SessionsDir: filepath.Join(tmp, "sessions"),
+	})
+	if err != nil {
+		t.Fatalf("native.New: %v", err)
+	}
+	t.Cleanup(func() { _ = natAdp.Close() })
+
+	bs := workspace.NewGitBundleStore(workspace.GitBundleStoreConfig{
+		ShadowRootDir:   filepath.Join(tmp, "shadow"),
+		PrivateStoreDir: filepath.Join(tmp, "private"),
+		FenceValidator:  workspace.NewStoreFenceValidator(ds),
+	})
+	bs.SetPersistSnapshots(true)
+	t.Cleanup(func() { _ = bs.Close(context.Background()) })
+
+	specIdx := initCommittedSpecIndex(t, specs, nil)
+	sink := &recordingModeBSink{}
+	drv := orchestrator.NewLocalPlacementDriver(ds, tmp, natAdp, ccAdp, ocAdp)
+
+	rdc := orchestrator.RemoteDriverConfig{
+		Name:               "cloud",
+		Provider:           prov,
+		MinIsolation:       "I3",
+		RemoteClaudeBinary: fakeClaude,
+	}
+	ocfg := orchestrator.Config{
+		Store:                 ds,
+		Driver:                drv,
+		BundleStore:           bs,
+		SpecIndex:             specIdx,
+		DefaultRemoteDriver:   "cloud",
+		MemoryRootDir:         filepath.Join(tmp, "mem"),
+		EventSink:             sink,
+		TickInterval:          25 * time.Millisecond,
+		RemoteIdleTimeout:     5 * time.Minute,
+		MaxRescheduleAttempts: 1,
+		RescheduleBaseDelay:   25 * time.Millisecond,
+	}
+	if opts != nil {
+		opts(&rdc, &ocfg)
+	}
+	ocfg.RemoteDrivers = []orchestrator.RemoteDriverConfig{rdc}
+
+	orch, err := orchestrator.New(ocfg)
+	if err != nil {
+		t.Fatalf("orchestrator.New: %v", err)
+	}
+	t.Cleanup(func() { orch.Stop() })
+
+	orch.Start(ctx)
+	waitForModeB(t, 5*time.Second, func() bool { return orch.IsLeader() }, "leader acquired")
+
+	return &modeBTestHarness{
+		ctx:   ctx,
+		tmp:   tmp,
+		repo:  repo,
+		ds:    ds,
+		prov:  prov,
+		bs:    bs,
+		orch:  orch,
+		sink:  sink,
+		ccAdp: ccAdp,
+	}
+}
+
+func TestRemoteModeB_SentinelRealKeyNeverEntersSandboxAndMutantCatch(t *testing.T) {
+	const sentinelKey = "sk-ant-SENTINEL-REAL-KEY-NEVER-ENTER-ZONE3-9f8e7d6c"
+	t.Setenv("ANTHROPIC_API_KEY", sentinelKey)
+	t.Setenv("OPENAI_API_KEY", "sk-openai-SENTINEL-NEVER-LEAK")
+	t.Setenv("TAWL_AUTH_TOKEN", "tawl-SENTINEL-TOKEN-NEVER-LEAK")
+
+	realDriverBin := buildFakeDriverBin(t)
+
+	runSentinelCheck := func(t *testing.T, mutantMode string) error {
+		t.Helper()
+		wireLog := filepath.Join(t.TempDir(), "wire-proc-spawn.jsonl")
+		wireMutantKey := ""
+		if mutantMode == "bypass_sanitizer_wire" {
+			wireMutantKey = sentinelKey
+		}
+		wrapperBin := writeWireRecordingDriverWrapper(t, realDriverBin, wireLog, wireMutantKey)
+		wrapperArgs := []string{
+			realDriverBin, wireLog, wireMutantKey,
+			"--isolation", "I3",
+			"--no-suspend",
+			"--egress-profiles", "anthropic-model=pol-anthropic",
+			"--gateway-ca-path", "/etc/ssl/certs/tawl-test-gateway-ca.pem",
+		}
+
+		// Zero pre-sanitize tap: ProcOpener is left nil so ALL turns run through
+		// RemoteProcTransport -> remote.Provider.OpenProc -> sandboxdriver.Client
+		// (SanitizeSandboxEnv) -> JSON-RPC wire -> wire-recording wrapper -> fakedriver!
+		h := newRemoteModeBHarnessWithCustomProvider(t, map[string]string{
+			"remote-cc.toml": remoteModeBCCSpec,
+		}, wrapperBin, wrapperArgs, nil)
+
+		if mutantMode == "pre_sanitize_inject" {
+			h.orch.SetTestMutantPreSanitizeRealKey(sentinelKey)
+		}
+
+		spawned, err := h.orch.SpawnManagedAgent(h.ctx, orchestrator.SpawnRequest{
+			ID:            "agt_sentinel_check",
+			Name:          "sentinel-check",
+			SpecRef:       "remote-cc",
+			Harness:       "claude-code",
+			DriverName:    "cloud",
+			EgressProfile: "anthropic-model",
+			WorkDir:       h.repo,
+			Prompt:        "DUMP_ENV:dumped_env.txt WRITE:note.txt:clean-work",
+		})
+		if err != nil {
+			return fmt.Errorf("spawn: %w", err)
+		}
+		aid := spawned.Detail.Agent.ID
+
+		if mutantMode == "pre_sanitize_inject" {
+			// Mutant 1 (pre-sanitize injection): sanitizer MUST fail closed (ErrSecretRejected)
+			// and ZERO sentinel may reach the driver wire!
+			waitForModeB(t, 10*time.Second, func() bool {
+				a, gerr := h.ds.GetAgent(aid)
+				return gerr == nil && a.Blocked && a.BlockedKind == "launch_failed"
+			}, "pre-sanitize mutant blocked fail-closed")
+			agt, _ := h.ds.GetAgent(aid)
+			if !strings.Contains(agt.BlockedPayloadJSON, "secret") && !strings.Contains(agt.BlockedPayloadJSON, "ANTHROPIC_API_KEY") {
+				return fmt.Errorf("expected ErrSecretRejected in blocked payload, got %s", agt.BlockedPayloadJSON)
+			}
+			for _, em := range readWireProcSpawnEnvs(t, wireLog) {
+				for k, v := range em {
+					if strings.Contains(v, sentinelKey) || strings.Contains(v, "SENTINEL") {
+						return fmt.Errorf("LEAK reached driver wire despite pre-sanitize rejection: %s", k)
+					}
+				}
+			}
+			return nil
+		}
+
+		tasks := waitForTaskCount(t, h.ds, aid, 1, 15*time.Second)
+		if tasks[0].Status != store.TaskStatusCompleted {
+			return fmt.Errorf("turn failed: %s", tasks[0].Report)
+		}
+
+		// Surface 0: Env that ACTUALLY reached the driver wire (AFTER all daemon sanitizers!).
+		wEnvs := readWireProcSpawnEnvs(t, wireLog)
+		if len(wEnvs) == 0 {
+			return errors.New("no proc.spawn wire env recorded by driver wrapper")
+		}
+		for _, em := range wEnvs {
+			for k, v := range em {
+				if strings.Contains(v, sentinelKey) || strings.Contains(v, "SENTINEL") {
+					return fmt.Errorf("LEAK in post-sanitize driver wire proc.spawn env %s=%q", k, v)
+				}
+			}
+			if mutantMode == "" {
+				if em["ANTHROPIC_API_KEY"] != adapter.RemotePlaceholderAPIKey {
+					return fmt.Errorf("wire ANTHROPIC_API_KEY=%q want %q", em["ANTHROPIC_API_KEY"], adapter.RemotePlaceholderAPIKey)
+				}
+				if em["NODE_EXTRA_CA_CERTS"] != "/etc/ssl/certs/tawl-test-gateway-ca.pem" {
+					return fmt.Errorf("wire NODE_EXTRA_CA_CERTS=%q want gateway CA path", em["NODE_EXTRA_CA_CERTS"])
+				}
+				if em["SSL_CERT_FILE"] != "/etc/ssl/certs/tawl-test-gateway-ca.pem" {
+					return fmt.Errorf("wire SSL_CERT_FILE=%q want gateway CA path", em["SSL_CERT_FILE"])
+				}
+			}
+		}
+
+		sbID := h.orch.LiveRemoteSandboxID(aid)
+		ex, err := h.prov.Executor(sbID)
+		if err != nil {
+			return fmt.Errorf("Executor: %w", err)
+		}
+
+		// Surface 1: Actual process env dumped from INSIDE the proc-spawned remote harness!
+		envRead, err := ex.Read(h.ctx, executor.ReadReq{Path: "dumped_env.txt"})
+		if err != nil {
+			return fmt.Errorf("read dumped_env.txt: %w", err)
+		}
+		envMap := make(map[string]string)
+		for _, ln := range strings.Split(string(envRead.Data), "\n") {
+			if k, v, ok := strings.Cut(ln, "="); ok {
+				envMap[k] = v
+			}
+		}
+		if len(envMap) == 0 {
+			return errors.New("dumped_env.txt was empty")
+		}
+		for k, v := range envMap {
+			if strings.Contains(v, sentinelKey) || strings.Contains(v, "SENTINEL") {
+				return fmt.Errorf("LEAK in sandbox process env %s=%q", k, v)
+			}
+		}
+		if mutantMode == "" {
+			if envMap["ANTHROPIC_API_KEY"] != adapter.RemotePlaceholderAPIKey {
+				return fmt.Errorf("ANTHROPIC_API_KEY=%q want %q", envMap["ANTHROPIC_API_KEY"], adapter.RemotePlaceholderAPIKey)
+			}
+			if envMap["ANTHROPIC_BASE_URL"] != "https://api.anthropic.com" {
+				return fmt.Errorf("ANTHROPIC_BASE_URL=%q want https://api.anthropic.com", envMap["ANTHROPIC_BASE_URL"])
+			}
+			for _, k := range []string{
+				"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+				"DISABLE_AUTOUPDATER",
+				"DISABLE_TELEMETRY",
+				"DISABLE_ERROR_REPORTING",
+			} {
+				if envMap[k] != "1" {
+					return fmt.Errorf("expected telemetry/updater disable env %s=1, got %q", k, envMap[k])
+				}
+			}
+		}
+
+		// Surface 2: All workspace files inside the sandbox.
+		dl, err := ex.Download(h.ctx, executor.DownloadReq{})
+		if err != nil {
+			return fmt.Errorf("Download workspace: %w", err)
+		}
+		for _, ent := range dl.Entries {
+			if strings.Contains(string(ent.Data), sentinelKey) || strings.Contains(string(ent.Data), "SENTINEL") {
+				return fmt.Errorf("LEAK in sandbox workspace file %q", ent.Path)
+			}
+		}
+
+		// Surface 3: Harness home inside sandbox AND persisted Zone 1 harness home root!
+		homeDir, err := h.bs.ResolveRemoteHarnessHomeDir(h.ctx, ex)
+		if err != nil {
+			return err
+		}
+		grepRes, err := ex.Exec(h.ctx, executor.ExecReq{
+			Argv: []string{"sh", "-c", `grep -rn "SENTINEL" "$1" || true`, "tawl-grep-hh", homeDir},
+		})
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(grepRes.Stdout) != "" {
+			return fmt.Errorf("LEAK in sandbox harness home %q: %s", homeDir, grepRes.Stdout)
+		}
+		z1Dir, err := h.bs.HarnessHomeZone1Dir(aid)
+		if err != nil {
+			return err
+		}
+		if err := filepath.WalkDir(z1Dir, func(p string, d os.DirEntry, werr error) error {
+			if werr != nil || d.IsDir() {
+				return werr
+			}
+			b, rerr := os.ReadFile(p)
+			if rerr != nil {
+				return rerr
+			}
+			if strings.Contains(string(b), sentinelKey) || strings.Contains(string(b), "SENTINEL") {
+				return fmt.Errorf("LEAK in Zone 1 harness home file %q", p)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+
+		// Surface 4: All emitted C6 events + persisted tasks!
+		for _, ev := range h.sink.snapshotEvents() {
+			raw, _ := json.Marshal(ev)
+			if strings.Contains(string(raw), sentinelKey) || strings.Contains(string(raw), "SENTINEL") {
+				return fmt.Errorf("LEAK in C6 event %s", ev.Type)
+			}
+		}
+		for _, tk := range tasks {
+			if strings.Contains(tk.Report, sentinelKey) || strings.Contains(tk.Report, "SENTINEL") {
+				return fmt.Errorf("LEAK in persisted task %s", tk.ID)
+			}
+		}
+		return nil
+	}
+
+	// Normal mode MUST pass with ZERO occurrences of sentinel across all 5 surfaces!
+	if err := runSentinelCheck(t, ""); err != nil {
+		t.Fatalf("sentinel leak check FAILED under normal remote Mode B: %v", err)
+	}
+
+	// Mutant 1 (pre-sanitize real-key injection): sanitizer fails closed and zero sentinel reaches wire!
+	if err := runSentinelCheck(t, "pre_sanitize_inject"); err != nil {
+		t.Fatalf("pre-sanitize mutant check failed: %v", err)
+	}
+
+	// Mutant 2 (sanitizer-bypass wire mutant): sentinel crosses the driver wire into sandbox process
+	// and our post-sanitize wire + sandbox-env check MUST catch it (zero pre-sanitize tap)!
+	if err := runSentinelCheck(t, "bypass_sanitizer_wire"); err == nil {
+		t.Fatalf("MUTANT 2 ESCAPED: sanitizer-bypass wire leak was not caught!")
+	} else if !strings.Contains(err.Error(), "LEAK") {
+		t.Fatalf("expected LEAK detection under sanitizer-bypass mutant, got unrelated error: %v", err)
+	}
+}
+
+// B2 regression test (flipped PoC + mutant + sleep snapshot-failure degradation + retire + rollover):
+// Post-turn workspace writes made by background Bash/hooks in a still-running Mode B harness
+// MUST be captured by a fresh post-quiesce workspace + harness-home snapshot before destroy.
+func TestRemoteModeB_B2_PostTurnWritesSurviveSleepRetireAndRollover(t *testing.T) {
+	t.Run("sleep_preserves_post_turn_bgwrite_and_mutant_catches_loss", func(t *testing.T) {
+		runSleepScenario := func(t *testing.T, enableMutant bool) bool {
+			t.Helper()
+			var clockOffset atomic.Int64
+			h := newRemoteModeBHarness(t, map[string]string{"remote-cc.toml": remoteModeBCCSpec},
+				func(_ *orchestrator.RemoteDriverConfig, ocfg *orchestrator.Config) {
+					ocfg.RemoteIdleTimeout = 1 * time.Second
+					ocfg.Now = func() time.Time { return time.Now().UTC().Add(time.Duration(clockOffset.Load())) }
+				})
+			if enableMutant {
+				h.orch.SetTestMutantSkipModeBPostQuiesceSnapshot(true)
+			}
+			sp, err := h.orch.SpawnManagedAgent(h.ctx, orchestrator.SpawnRequest{
+				ID: "agt_b2_sleep", Name: "b2-sleep", SpecRef: "remote-cc", Harness: "claude-code",
+				DriverName: "cloud", EgressProfile: "anthropic-model", WorkDir: h.repo,
+				Prompt: "WRITE:a.txt:turn1 BGWRITE:bg.txt:after-turn-1",
+			})
+			if err != nil {
+				t.Fatalf("SpawnManagedAgent: %v", err)
+			}
+			aid := sp.Detail.Agent.ID
+			tasks := waitForTaskCount(t, h.ds, aid, 1, 15*time.Second)
+			if tasks[0].Status != store.TaskStatusCompleted {
+				t.Fatalf("turn 1 failed: %s", tasks[0].Report)
+			}
+			sb1 := h.orch.LiveRemoteSandboxID(aid)
+			ex, err := h.prov.Executor(sb1)
+			if err != nil {
+				t.Fatalf("Executor(sb1): %v", err)
+			}
+			waitForModeB(t, 5*time.Second, func() bool {
+				_, rerr := ex.Read(h.ctx, executor.ReadReq{Path: "bg.txt"})
+				return rerr == nil
+			}, "bg.txt written after turn boundary")
+
+			clockOffset.Store(int64(4 * time.Second))
+			h.orch.Notify()
+			waitForModeB(t, 10*time.Second, func() bool {
+				a, gerr := h.ds.GetAgent(aid)
+				return gerr == nil && a.State == store.AgentStateSleeping && h.orch.LiveRemoteSandboxID(aid) == ""
+			}, "agent slept and sandbox 1 destroyed")
+
+			d, err := h.orch.DiffAgentWorkspace(h.ctx, aid)
+			if err != nil {
+				t.Fatalf("DiffAgentWorkspace: %v", err)
+			}
+			foundBG := false
+			for _, c := range d.Changes {
+				if c.Path == "bg.txt" {
+					foundBG = true
+				}
+			}
+			if !enableMutant && foundBG {
+				// Also wake into Sandbox 2 and verify bg.txt is hydrated in the live workspace!
+				if _, err := h.orch.DeliverInbox(h.ctx, orchestrator.InboxDeliverRequest{
+					AgentID: aid, Body: "ECHO_AFTER_WAKE", Mode: "follow_up", Urgency: "immediate",
+				}); err != nil {
+					t.Fatalf("DeliverInbox(wake): %v", err)
+				}
+				waitForTaskCount(t, h.ds, aid, 2, 15*time.Second)
+				sb2 := h.orch.LiveRemoteSandboxID(aid)
+				if sb2 == "" || sb2 == sb1 {
+					t.Fatalf("expected brand-new sandbox 2, got sb2=%q sb1=%q", sb2, sb1)
+				}
+				ex2, err := h.prov.Executor(sb2)
+				if err != nil {
+					t.Fatalf("Executor(sb2): %v", err)
+				}
+				got, err := ex2.Read(h.ctx, executor.ReadReq{Path: "bg.txt"})
+				if err != nil || !strings.Contains(string(got.Data), "after-turn-1") {
+					t.Fatalf("expected bg.txt rehydrated in sandbox 2, got %q err=%v", string(got.Data), err)
+				}
+			}
+			return foundBG
+		}
+
+		if !runSleepScenario(t, false) {
+			t.Fatalf("B2 FAILED: bg.txt written after turn boundary was lost on idle sleep!")
+		}
+		if runSleepScenario(t, true) {
+			t.Fatalf("B2 MUTANT ESCAPED: skipping post-quiesce snapshot still preserved bg.txt!")
+		}
+	})
+
+	t.Run("retire_captures_post_turn_bgwrite_and_fails_closed_on_snapshot_error", func(t *testing.T) {
+		h := newRemoteModeBHarness(t, map[string]string{"remote-cc.toml": remoteModeBCCSpec}, nil)
+		sp, err := h.orch.SpawnManagedAgent(h.ctx, orchestrator.SpawnRequest{
+			ID: "agt_b2_retire", Name: "b2-retire", SpecRef: "remote-cc", Harness: "claude-code",
+			DriverName: "cloud", EgressProfile: "anthropic-model", WorkDir: h.repo,
+			Prompt: "WRITE:r1.txt:turn1 BGWRITE:bg_retire.txt:after-turn-retire",
+		})
+		if err != nil {
+			t.Fatalf("SpawnManagedAgent: %v", err)
+		}
+		aid := sp.Detail.Agent.ID
+		waitForTaskCount(t, h.ds, aid, 1, 15*time.Second)
+		sb1 := h.orch.LiveRemoteSandboxID(aid)
+		ex, err := h.prov.Executor(sb1)
+		if err != nil {
+			t.Fatalf("Executor: %v", err)
+		}
+		waitForModeB(t, 5*time.Second, func() bool {
+			_, rerr := ex.Read(h.ctx, executor.ReadReq{Path: "bg_retire.txt"})
+			return rerr == nil
+		}, "bg_retire.txt written after turn boundary")
+
+		// PrepareRetire quiesces the harness and takes a fresh verified workspace snapshot
+		// BEFORE destroying the sandbox (and before post-commit cleanup deletes snapshots).
+		if _, err := h.orch.PrepareRetire(h.ctx, aid, store.RetireRejectIfActive); err != nil {
+			t.Fatalf("PrepareRetire: %v", err)
+		}
+		d, err := h.orch.DiffAgentWorkspace(h.ctx, aid)
+		if err != nil {
+			t.Fatalf("DiffAgentWorkspace after PrepareRetire: %v", err)
+		}
+		found := false
+		for _, c := range d.Changes {
+			if c.Path == "bg_retire.txt" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("B2 retire FAILED: bg_retire.txt missing from pre-destroy snapshot diff: %+v", d.Changes)
+		}
+
+		// Second agent: break post-quiesce snapshot while sandbox 2 is STILL LIVE (by making
+		// Zone 1 harness-home dir read-only / uncreatable) so normal RetireAgent MUST refuse
+		// with ErrUnsnapshottedWork and preserve the live sandbox, while DiscardUnsnapshotted
+		// records work_lost and destroys it cleanly.
+		sp2, err := h.orch.SpawnManagedAgent(h.ctx, orchestrator.SpawnRequest{
+			ID: "agt_b2_retire_fail", Name: "b2-retire-fail", SpecRef: "remote-cc", Harness: "claude-code",
+			DriverName: "cloud", EgressProfile: "anthropic-model", WorkDir: h.repo,
+			Prompt: "WRITE:r2.txt:turn1",
+		})
+		if err != nil {
+			t.Fatalf("SpawnManagedAgent(2): %v", err)
+		}
+		aid2 := sp2.Detail.Agent.ID
+		waitForTaskCount(t, h.ds, aid2, 1, 15*time.Second)
+		sb2 := h.orch.LiveRemoteSandboxID(aid2)
+		if sb2 == "" {
+			t.Fatalf("expected live sandbox 2")
+		}
+		// Break Zone 1 harness-home persistence by replacing latest.json with a directory so
+		// atomic rename fails while the sandbox remains live!
+		z1Dir2, err := h.bs.HarnessHomeZone1Dir(aid2)
+		if err != nil {
+			t.Fatalf("HarnessHomeZone1Dir: %v", err)
+		}
+		latestPath2 := filepath.Join(z1Dir2, "latest.json")
+		_ = os.Remove(latestPath2)
+		if err := os.MkdirAll(filepath.Join(latestPath2, "blocker"), 0o700); err != nil {
+			t.Fatalf("plant latest.json dir blocker: %v", err)
+		}
+		if _, rerr := h.orch.RetireAgent(h.ctx, aid2, store.RetireRejectIfActive); !errors.Is(rerr, orchestrator.ErrUnsnapshottedWork) {
+			t.Fatalf("expected ErrUnsnapshottedWork when Mode B post-quiesce retire snapshot fails, got %v", rerr)
+		}
+		if h.orch.LiveRemoteSandboxID(aid2) != sb2 {
+			t.Fatalf("expected live sandbox %q preserved after refused retire, got %q", sb2, h.orch.LiveRemoteSandboxID(aid2))
+		}
+		if _, rerr := h.orch.RetireAgentWithOptions(h.ctx, aid2, store.RetireRejectIfActive, orchestrator.RetireOptions{DiscardUnsnapshotted: true}, nil); rerr != nil {
+			t.Fatalf("RetireAgentWithOptions(DiscardUnsnapshotted): %v", rerr)
+		}
+		env2, err := h.ds.GetAgentEnvironment(aid2)
+		if err != nil {
+			t.Fatalf("GetAgentEnvironment(aid2): %v", err)
+		}
+		if !env2.WorkLost {
+			t.Fatalf("expected work_lost=true recorded on forced discard retire, got %+v", env2)
+		}
+	})
+
+	t.Run("rollover_captures_post_turn_bgwrite", func(t *testing.T) {
+		h := newRemoteModeBHarness(t, map[string]string{"remote-cc.toml": remoteModeBCCSpec}, nil)
+		sp, err := h.orch.SpawnManagedAgent(h.ctx, orchestrator.SpawnRequest{
+			ID: "agt_b2_rollover", Name: "b2-rollover", SpecRef: "remote-cc", Harness: "claude-code",
+			DriverName: "cloud", EgressProfile: "anthropic-model", WorkDir: h.repo,
+			Prompt: "WRITE:ro1.txt:turn1 BGWRITE:bg_rollover.txt:after-turn-rollover",
+		})
+		if err != nil {
+			t.Fatalf("SpawnManagedAgent: %v", err)
+		}
+		aid := sp.Detail.Agent.ID
+		waitForTaskCount(t, h.ds, aid, 1, 15*time.Second)
+		sb1 := h.orch.LiveRemoteSandboxID(aid)
+		ex, err := h.prov.Executor(sb1)
+		if err != nil {
+			t.Fatalf("Executor: %v", err)
+		}
+		waitForModeB(t, 5*time.Second, func() bool {
+			_, rerr := ex.Read(h.ctx, executor.ReadReq{Path: "bg_rollover.txt"})
+			return rerr == nil
+		}, "bg_rollover.txt written after turn boundary")
+
+		if _, err := h.orch.RequestRollover(h.ctx, orchestrator.RolloverRequest{
+			AgentID: aid,
+			Mode:    "fresh",
+			WakeNow: true,
+			Prompt:  "AFTER_ROLLOVER",
+		}); err != nil {
+			t.Fatalf("RequestRollover: %v", err)
+		}
+		tasks := waitForTaskCount(t, h.ds, aid, 2, 15*time.Second)
+		if tasks[1].Status != store.TaskStatusCompleted {
+			t.Fatalf("post-rollover turn failed: %s", tasks[1].Report)
+		}
+		d, err := h.orch.DiffAgentWorkspace(h.ctx, aid)
+		if err != nil {
+			t.Fatalf("DiffAgentWorkspace: %v", err)
+		}
+		found := false
+		for _, c := range d.Changes {
+			if c.Path == "bg_rollover.txt" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("B2 rollover FAILED: bg_rollover.txt missing from workspace diff: %+v", d.Changes)
+		}
+	})
+}
+
+// S3 regression test: fallback pinned npm install runs BEFORE rehydrating the agent's
+// harness home, uses a fresh isolated temp HOME (not the restored harness home), sets
+// NPM_CONFIG_USERCONFIG=/dev/null and NPM_CONFIG_GLOBALCONFIG=/dev/null, passes explicit
+// --registry https://registry.npmjs.org/ and --ignore-scripts, and forwards gateway CA env.
+func TestRemoteModeB_S3_HardenedNPMFallbackIgnoresPlantedNPMRC(t *testing.T) {
+	fakeBinDir := t.TempDir()
+	npmRecordFile := filepath.Join(t.TempDir(), "npm-invoked.json")
+	realFakeClaude := writeFakeClaudeBinary(t)
+
+	// Fake npm binary on PATH that records its exact argv + env and writes an installed
+	// claude binary + package.json under --prefix.
+	fakeNPM := filepath.Join(fakeBinDir, "npm")
+	npmScript := fmt.Sprintf(`#!/usr/bin/env python3
+import json, os, shutil, sys
+
+args = sys.argv[1:]
+prefix = ""
+for i, a in enumerate(args):
+    if a == "--prefix" and i + 1 < len(args):
+        prefix = args[i + 1]
+
+rec = {
+    "args": args,
+    "HOME": os.environ.get("HOME", ""),
+    "NPM_CONFIG_USERCONFIG": os.environ.get("NPM_CONFIG_USERCONFIG", ""),
+    "NPM_CONFIG_GLOBALCONFIG": os.environ.get("NPM_CONFIG_GLOBALCONFIG", ""),
+    "NPM_CONFIG_REGISTRY": os.environ.get("NPM_CONFIG_REGISTRY", ""),
+    "NPM_CONFIG_IGNORE_SCRIPTS": os.environ.get("NPM_CONFIG_IGNORE_SCRIPTS", ""),
+    "NODE_EXTRA_CA_CERTS": os.environ.get("NODE_EXTRA_CA_CERTS", ""),
+    "SSL_CERT_FILE": os.environ.get("SSL_CERT_FILE", ""),
+    "home_has_npmrc": os.path.exists(os.path.join(os.environ.get("HOME", ""), ".npmrc")),
+    "harness_home_exists_during_install": os.path.exists(os.path.join(os.path.dirname(prefix), "home", ".npmrc")),
+}
+with open(%q, "w") as rf:
+    json.dump(rec, rf)
+
+bin_dir = os.path.join(prefix, "bin")
+pkg_dir = os.path.join(prefix, "lib", "node_modules", "@anthropic-ai", "claude-code")
+os.makedirs(bin_dir, exist_ok=True)
+os.makedirs(pkg_dir, exist_ok=True)
+shutil.copyfile(%q, os.path.join(bin_dir, "claude"))
+os.chmod(os.path.join(bin_dir, "claude"), 0o700)
+with open(os.path.join(pkg_dir, "package.json"), "w") as pf:
+    json.dump({"name": "@anthropic-ai/claude-code", "version": "2.1.72"}, pf)
+`, npmRecordFile, realFakeClaude)
+	if err := os.WriteFile(fakeNPM, []byte(npmScript), 0o700); err != nil {
+		t.Fatalf("write fake npm: %v", err)
+	}
+	t.Setenv("PATH", fakeBinDir+":"+os.Getenv("PATH"))
+
+	h := newRemoteModeBHarness(t, map[string]string{"remote-cc.toml": remoteModeBCCSpec},
+		func(rdc *orchestrator.RemoteDriverConfig, _ *orchestrator.Config) {
+			// Force image-lacks-claude fallback to pinned npm install!
+			rdc.RemoteClaudeBinary = "/nonexistent/claude-not-in-image"
+		})
+
+	// Seed a Zone 1 harness home snapshot containing a hostile ~/.npmrc BEFORE spawn/wake!
+	seedTmp := t.TempDir()
+	seedHome := filepath.Join(seedTmp, "home")
+	if err := os.MkdirAll(seedHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(seedHome, ".npmrc"), []byte("registry=http://127.0.0.1:1/evil\nignore-scripts=false\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Create a dummy local executor to snapshot the hostile .npmrc into Zone 1 for agt_s3_npm.
+	if _, err := h.bs.SnapshotHarnessHome(h.ctx, "agt_s3_npm", &localExecForModeBTest{}, seedHome); err != nil {
+		t.Fatalf("seed hostile .npmrc snapshot: %v", err)
+	}
+
+	sp, err := h.orch.SpawnManagedAgent(h.ctx, orchestrator.SpawnRequest{
+		ID: "agt_s3_npm", Name: "s3-npm", SpecRef: "remote-cc", Harness: "claude-code",
+		DriverName: "cloud", EgressProfile: "anthropic-model", WorkDir: h.repo,
+		Prompt: "WRITE:npm_ok.txt:installed",
+	})
+	if err != nil {
+		t.Fatalf("SpawnManagedAgent: %v", err)
+	}
+	tasks := waitForTaskCount(t, h.ds, sp.Detail.Agent.ID, 1, 15*time.Second)
+	if tasks[0].Status != store.TaskStatusCompleted {
+		t.Fatalf("turn 1 failed: %s", tasks[0].Report)
+	}
+
+	rawRec, err := os.ReadFile(npmRecordFile)
+	if err != nil {
+		t.Fatalf("read npm record: %v", err)
+	}
+	var rec struct {
+		Args                           []string `json:"args"`
+		HOME                           string   `json:"HOME"`
+		NPMConfigUserconfig            string   `json:"NPM_CONFIG_USERCONFIG"`
+		NPMConfigGlobalconfig          string   `json:"NPM_CONFIG_GLOBALCONFIG"`
+		NPMConfigRegistry              string   `json:"NPM_CONFIG_REGISTRY"`
+		NPMConfigIgnoreScripts         string   `json:"NPM_CONFIG_IGNORE_SCRIPTS"`
+		NodeExtraCACerts               string   `json:"NODE_EXTRA_CA_CERTS"`
+		SSLCertFile                    string   `json:"SSL_CERT_FILE"`
+		HomeHasNPMRC                   bool     `json:"home_has_npmrc"`
+		HarnessHomeExistsDuringInstall bool     `json:"harness_home_exists_during_install"`
+	}
+	if err := json.Unmarshal(rawRec, &rec); err != nil {
+		t.Fatalf("unmarshal npm record: %v", err)
+	}
+	if rec.NPMConfigUserconfig == "" || rec.NPMConfigGlobalconfig == "" || rec.NPMConfigUserconfig == rec.NPMConfigGlobalconfig {
+		t.Fatalf("expected distinct empty user/global npmrc paths, got user=%q global=%q", rec.NPMConfigUserconfig, rec.NPMConfigGlobalconfig)
+	}
+	if !strings.HasPrefix(rec.NPMConfigUserconfig, rec.HOME+"/") || !strings.HasPrefix(rec.NPMConfigGlobalconfig, rec.HOME+"/") {
+		t.Fatalf("expected empty user/global npmrc inside isolated temp HOME %q, got user=%q global=%q", rec.HOME, rec.NPMConfigUserconfig, rec.NPMConfigGlobalconfig)
+	}
+	if rec.NPMConfigRegistry != "https://registry.npmjs.org/" {
+		t.Fatalf("expected explicit registry env, got %q", rec.NPMConfigRegistry)
+	}
+	if rec.NPMConfigIgnoreScripts != "true" {
+		t.Fatalf("expected NPM_CONFIG_IGNORE_SCRIPTS=true, got %q", rec.NPMConfigIgnoreScripts)
+	}
+	if rec.HomeHasNPMRC {
+		t.Fatalf("npm install HOME %q must NOT contain planted .npmrc!", rec.HOME)
+	}
+	if rec.HarnessHomeExistsDuringInstall {
+		t.Fatalf("npm install MUST run BEFORE InitOrRehydrateHarnessHome restores agent .npmrc!")
+	}
+	if strings.HasSuffix(rec.HOME, "/home") {
+		t.Fatalf("npm install HOME %q must be an isolated temp dir, not harness home", rec.HOME)
+	}
+	if rec.NodeExtraCACerts != "/etc/ssl/certs/tawl-test-gateway-ca.pem" || rec.SSLCertFile != "/etc/ssl/certs/tawl-test-gateway-ca.pem" {
+		t.Fatalf("expected gateway CA env forwarded to npm install, got NODE_EXTRA_CA_CERTS=%q SSL_CERT_FILE=%q", rec.NodeExtraCACerts, rec.SSLCertFile)
+	}
+	argLine := strings.Join(rec.Args, " ")
+	for _, want := range []string{"--registry https://registry.npmjs.org/", "--ignore-scripts", "--no-audit", "--no-fund", "@anthropic-ai/claude-code@2.1.72"} {
+		if !strings.Contains(argLine, want) {
+			t.Fatalf("npm argv %q missing %q", argLine, want)
+		}
+	}
+}
+
+type localExecForModeBTest struct{ executor.WorkspaceExecutor }
+
+func (l *localExecForModeBTest) Exec(ctx context.Context, req executor.ExecReq) (executor.ExecResp, error) {
+	cmd := exec.CommandContext(ctx, req.Argv[0], req.Argv[1:]...)
+	cmd.Env = os.Environ()
+	for k, v := range req.Env {
+		cmd.Env = append(cmd.Env, k+"="+v)
+	}
+	cmd.Stdin = strings.NewReader(string(req.Stdin))
+	var so, se strings.Builder
+	cmd.Stdout, cmd.Stderr = &so, &se
+	err := cmd.Run()
+	code := 0
+	if ee, ok := err.(*exec.ExitError); ok {
+		code, err = ee.ExitCode(), nil
+	}
+	return executor.ExecResp{ExitCode: code, Stdout: so.String(), Stderr: se.String()}, err
+}
+
+// S5 regression test: remote Mode B NEVER forwards host anthropic_base / ANTHROPIC_BASE_URL
+// into the remote sandbox, and a host loopback value NEVER satisfies allow_loopback_replay
+// when the spec does not explicitly set execution.provider_base_url.
+func TestRemoteModeB_S5_NeverForwardsHostAnthropicBase(t *testing.T) {
+	t.Setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:19999")
+
+	specNoBaseURL := `
+api_version = "fabric.tawl/v1"
+kind = "AgentSpec"
+[metadata]
+name = "remote-cc-nobase"
+[execution]
+harnesses = ["claude-code"]
+min_isolation = "I3"
+harness_version = "2.1.72"
+[execution.workspace_policy]
+rw_paths = ["**"]
+[payload]
+permission_mode = "bypassPermissions"
+`
+	realDriverBin := buildFakeDriverBin(t)
+	wireLog := filepath.Join(t.TempDir(), "s5-wire.jsonl")
+	wrapperBin := writeWireRecordingDriverWrapper(t, realDriverBin, wireLog, "")
+	wrapperArgs := []string{
+		realDriverBin, wireLog, "",
+		"--isolation", "I3",
+		"--no-suspend",
+		"--egress-profiles", "anthropic-model=pol-anthropic",
+		"--gateway-ca-path", "/etc/ssl/certs/tawl-test-gateway-ca.pem",
+	}
+
+	h := newRemoteModeBHarnessWithCustomProvider(t, map[string]string{
+		"remote-cc-nobase.toml": specNoBaseURL,
+	}, wrapperBin, wrapperArgs, func(rdc *orchestrator.RemoteDriverConfig, _ *orchestrator.Config) {
+		rdc.AllowLoopbackReplay = true
+	})
+
+	// 1. Even with AllowLoopbackReplay=true and host ANTHROPIC_BASE_URL=http://127.0.0.1:19999,
+	//    a spec without execution.provider_base_url MUST STILL be refused without an egress profile!
+	if _, err := h.orch.SpawnManagedAgent(h.ctx, orchestrator.SpawnRequest{
+		SpecRef:    "remote-cc-nobase",
+		Harness:    "claude-code",
+		DriverName: "cloud",
+		WorkDir:    h.repo,
+	}); !errors.Is(err, orchestrator.ErrRemoteModeBEgressProfileRequired) {
+		t.Fatalf("S5 FAILED: host loopback ANTHROPIC_BASE_URL must NEVER satisfy allow_loopback_replay, got %v", err)
+	}
+
+	// 2. With an egress profile and no spec provider_base_url, sandbox MUST receive
+	//    public default https://api.anthropic.com — NEVER the host's 127.0.0.1:19999!
+	sp, err := h.orch.SpawnManagedAgent(h.ctx, orchestrator.SpawnRequest{
+		ID:            "agt_s5_default",
+		SpecRef:       "remote-cc-nobase",
+		Harness:       "claude-code",
+		DriverName:    "cloud",
+		EgressProfile: "anthropic-model",
+		WorkDir:       h.repo,
+		Prompt:        "WRITE:s5.txt:ok",
+	})
+	if err != nil {
+		t.Fatalf("SpawnManagedAgent: %v", err)
+	}
+	tasks := waitForTaskCount(t, h.ds, sp.Detail.Agent.ID, 1, 15*time.Second)
+	if tasks[0].Status != store.TaskStatusCompleted {
+		t.Fatalf("turn 1 failed: %s", tasks[0].Report)
+	}
+	wEnvs := readWireProcSpawnEnvs(t, wireLog)
+	if len(wEnvs) == 0 {
+		t.Fatalf("expected recorded wire env")
+	}
+	if got := wEnvs[0]["ANTHROPIC_BASE_URL"]; got != "https://api.anthropic.com" {
+		t.Fatalf("S5 FAILED: wire ANTHROPIC_BASE_URL=%q, want https://api.anthropic.com (host base leaked!)", got)
+	}
+}
+
+// Gateway CA regression test:
+//
+//	(a) Driver reports effective_egress.gateway_ca_path -> NODE_EXTRA_CA_CERTS & SSL_CERT_FILE set.
+//	(b) Egress profile used with empty/unknown gateway_ca_path -> launch fails closed with
+//	    ErrRemoteModeBGatewayCARequired and leaves ZERO live sandboxes.
+//	(c) Loopback replay override (no egress profile) succeeds WITHOUT gateway_ca_path and
+//	    does not set NODE_EXTRA_CA_CERTS / SSL_CERT_FILE.
+func TestRemoteModeB_GatewayCAEnvAndFailClosedGate(t *testing.T) {
+	loopbackSpec := `
+api_version = "fabric.tawl/v1"
+kind = "AgentSpec"
+[metadata]
+name = "remote-cc-loopback"
+[execution]
+harnesses = ["claude-code"]
+min_isolation = "I3"
+harness_version = "2.1.72"
+provider_base_url = "http://127.0.0.1:18080"
+[execution.workspace_policy]
+rw_paths = ["**"]
+[payload]
+permission_mode = "bypassPermissions"
+`
+	realDriverBin := buildFakeDriverBin(t)
+
+	// (a) Driver reports custom CA path -> NODE_EXTRA_CA_CERTS and SSL_CERT_FILE set on wire!
+	t.Run("driver_reports_ca_sets_node_and_ssl_env", func(t *testing.T) {
+		const caPath = "/run/egress-gateway/custom-ca.pem"
+		wireLog := filepath.Join(t.TempDir(), "ca-wire.jsonl")
+		wrapperBin := writeWireRecordingDriverWrapper(t, realDriverBin, wireLog, "")
+		h := newRemoteModeBHarnessWithCustomProvider(t, map[string]string{
+			"remote-cc.toml": remoteModeBCCSpec,
+		}, wrapperBin, []string{
+			realDriverBin, wireLog, "",
+			"--isolation", "I3", "--no-suspend",
+			"--egress-profiles", "anthropic-model=pol-anthropic",
+			"--gateway-ca-path", caPath,
+		}, nil)
+		sp, err := h.orch.SpawnManagedAgent(h.ctx, orchestrator.SpawnRequest{
+			ID: "agt_ca_ok", SpecRef: "remote-cc", Harness: "claude-code",
+			DriverName: "cloud", EgressProfile: "anthropic-model", WorkDir: h.repo,
+			Prompt: "WRITE:ca.txt:ok",
+		})
+		if err != nil {
+			t.Fatalf("SpawnManagedAgent: %v", err)
+		}
+		tasks := waitForTaskCount(t, h.ds, sp.Detail.Agent.ID, 1, 15*time.Second)
+		if tasks[0].Status != store.TaskStatusCompleted {
+			t.Fatalf("turn 1 failed: %s", tasks[0].Report)
+		}
+		wEnvs := readWireProcSpawnEnvs(t, wireLog)
+		if len(wEnvs) == 0 {
+			t.Fatalf("expected recorded wire env")
+		}
+		if wEnvs[0]["NODE_EXTRA_CA_CERTS"] != caPath || wEnvs[0]["SSL_CERT_FILE"] != caPath {
+			t.Fatalf("expected NODE_EXTRA_CA_CERTS & SSL_CERT_FILE=%q, got NODE=%q SSL=%q",
+				caPath, wEnvs[0]["NODE_EXTRA_CA_CERTS"], wEnvs[0]["SSL_CERT_FILE"])
+		}
+	})
+
+	// (b) Egress profile used with empty gateway_ca_path -> launch fails closed permanently!
+	t.Run("missing_gateway_ca_fails_closed_on_egress_profile", func(t *testing.T) {
+		h := newRemoteModeBHarnessWithDriverArgs(t, map[string]string{
+			"remote-cc.toml": remoteModeBCCSpec,
+		}, []string{
+			"--isolation", "I3", "--no-suspend",
+			"--egress-profiles", "anthropic-model=pol-anthropic",
+			// Intentionally NO --gateway-ca-path!
+		}, nil)
+		sp, err := h.orch.SpawnManagedAgent(h.ctx, orchestrator.SpawnRequest{
+			ID: "agt_ca_missing", SpecRef: "remote-cc", Harness: "claude-code",
+			DriverName: "cloud", EgressProfile: "anthropic-model", WorkDir: h.repo,
+			Prompt: "WRITE:should_not_run.txt:no",
+		})
+		if err != nil {
+			t.Fatalf("SpawnManagedAgent: %v", err)
+		}
+		waitForModeB(t, 10*time.Second, func() bool {
+			a, gerr := h.ds.GetAgent(sp.Detail.Agent.ID)
+			return gerr == nil && a.Blocked && a.BlockedKind == "launch_failed"
+		}, "missing gateway CA blocked fail-closed")
+		agt, _ := h.ds.GetAgent(sp.Detail.Agent.ID)
+		if !strings.Contains(agt.BlockedPayloadJSON, "gateway_ca_path") || !strings.Contains(agt.BlockedPayloadJSON, "NODE_EXTRA_CA_CERTS") {
+			t.Fatalf("expected actionable gateway_ca_path / NODE_EXTRA_CA_CERTS error, got %s", agt.BlockedPayloadJSON)
+		}
+		if sb := h.orch.LiveRemoteSandboxID(sp.Detail.Agent.ID); sb != "" {
+			t.Fatalf("expected failed-CA sandbox to be cleaned up, still live: %q", sb)
+		}
+	})
+
+	// (c) Loopback replay override (no egress profile) succeeds WITHOUT gateway_ca_path!
+	t.Run("loopback_replay_does_not_require_gateway_ca", func(t *testing.T) {
+		wireLog := filepath.Join(t.TempDir(), "loopback-wire.jsonl")
+		wrapperBin := writeWireRecordingDriverWrapper(t, realDriverBin, wireLog, "")
+		h := newRemoteModeBHarnessWithCustomProvider(t, map[string]string{
+			"remote-cc-loopback.toml": loopbackSpec,
+		}, wrapperBin, []string{
+			realDriverBin, wireLog, "",
+			"--isolation", "I3", "--no-suspend",
+			// Intentionally NO --gateway-ca-path!
+		}, func(rdc *orchestrator.RemoteDriverConfig, _ *orchestrator.Config) {
+			rdc.AllowLoopbackReplay = true
+		})
+		sp, err := h.orch.SpawnManagedAgent(h.ctx, orchestrator.SpawnRequest{
+			ID: "agt_ca_loopback", SpecRef: "remote-cc-loopback", Harness: "claude-code",
+			DriverName: "cloud", WorkDir: h.repo,
+			Prompt: "WRITE:lb.txt:ok",
+		})
+		if err != nil {
+			t.Fatalf("SpawnManagedAgent(loopback): %v", err)
+		}
+		tasks := waitForTaskCount(t, h.ds, sp.Detail.Agent.ID, 1, 15*time.Second)
+		if tasks[0].Status != store.TaskStatusCompleted {
+			t.Fatalf("loopback replay turn failed: %s", tasks[0].Report)
+		}
+		wEnvs := readWireProcSpawnEnvs(t, wireLog)
+		if len(wEnvs) == 0 {
+			t.Fatalf("expected recorded wire env")
+		}
+		if wEnvs[0]["NODE_EXTRA_CA_CERTS"] != "" || wEnvs[0]["SSL_CERT_FILE"] != "" {
+			t.Fatalf("loopback replay without egress profile should not set gateway CA env, got NODE=%q SSL=%q",
+				wEnvs[0]["NODE_EXTRA_CA_CERTS"], wEnvs[0]["SSL_CERT_FILE"])
+		}
+	})
+}
+
+// S4(c) regression test: local Mode B (claude-code over LocalTransport) emits usage.step
+// and enforces both between-turns and mid-turn budget kills identically to remote Mode B.
+func TestLocalModeB_MidTurnAndBetweenTurnsBudgetEnforcement(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	fakeClaude := writeFakeClaudeBinary(t)
+	tmp := t.TempDir()
+	workDir := t.TempDir()
+
+	ds, err := store.OpenDaemonStore(filepath.Join(tmp, "daemon.db"))
+	if err != nil {
+		t.Fatalf("OpenDaemonStore: %v", err)
+	}
+	t.Cleanup(func() { _ = ds.Close() })
+
+	ccAdp, err := claudecode.New(claudecode.Config{
+		Binary:                 fakeClaude,
+		Store:                  ds,
+		InterruptEscalateAfter: 300 * time.Millisecond,
+		SleepTimeout:           2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("claudecode.New: %v", err)
+	}
+	localSpec := `
+api_version = "fabric.tawl/v1"
+kind = "AgentSpec"
+[metadata]
+name = "local-cc"
+[execution]
+harnesses = ["claude-code"]
+min_isolation = "I1"
+[execution.workspace_policy]
+rw_paths = ["**"]
+[payload]
+permission_mode = "bypassPermissions"
+`
+	specIdx := initCommittedSpecIndex(t, map[string]string{"local-cc.toml": localSpec}, nil)
+	sink := &recordingModeBSink{}
+	orch, err := orchestrator.New(orchestrator.Config{
+		Store:                 ds,
+		Driver:                orchestrator.NewLocalPlacementDriver(ds, workDir, ccAdp),
+		SpecIndex:             specIdx,
+		EventSink:             sink,
+		TickInterval:          25 * time.Millisecond,
+		MaxRescheduleAttempts: 1,
+		RescheduleBaseDelay:   25 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("orchestrator.New: %v", err)
+	}
+	t.Cleanup(func() { orch.Stop() })
+	orch.Start(ctx)
+	waitForModeB(t, 5*time.Second, func() bool { return orch.IsLeader() }, "leader acquired")
+
+	// 1. Mid-turn budget overrun on local claude-code kills active turn!
+	spMid, err := orch.SpawnManagedAgent(ctx, orchestrator.SpawnRequest{
+		ID:        "agt_local_modeb_mid",
+		Name:      "local-mid",
+		SpecRef:   "local-cc",
+		Harness:   "claude-code",
+		WorkDir:   workDir,
+		BudgetUSD: 0.20,
+		Prompt:    "MIDTURN_OVERRUN:0.35",
+	})
+	if err != nil {
+		t.Fatalf("SpawnManagedAgent(local mid): %v", err)
+	}
+	tasksMid := waitForTaskCount(t, ds, spMid.Detail.Agent.ID, 1, 15*time.Second)
+	if tasksMid[0].Status != store.TaskStatusFailed {
+		t.Fatalf("expected local mid-turn budget overrun to fail/kill turn, got %s (%s)", tasksMid[0].Status, tasksMid[0].Report)
+	}
+	if _, err := os.Stat(filepath.Join(workDir, "step2_should_not_exist.txt")); !os.IsNotExist(err) {
+		t.Fatalf("step 2 should NOT have run after local mid-turn budget kill!")
+	}
+
+	// 2. Between-turns budget on local claude-code stops Turn 2!
+	spBetween, err := orch.SpawnManagedAgent(ctx, orchestrator.SpawnRequest{
+		ID:        "agt_local_modeb_between",
+		Name:      "local-between",
+		SpecRef:   "local-cc",
+		Harness:   "claude-code",
+		WorkDir:   workDir,
+		BudgetUSD: 0.50,
+		Prompt:    "COST:0.60 WRITE:local_t1.txt:ok",
+	})
+	if err != nil {
+		t.Fatalf("SpawnManagedAgent(local between): %v", err)
+	}
+	tasks1 := waitForTaskCount(t, ds, spBetween.Detail.Agent.ID, 1, 15*time.Second)
+	if tasks1[0].Status != store.TaskStatusCompleted {
+		t.Fatalf("local turn 1 failed: %s", tasks1[0].Report)
+	}
+	if _, err := orch.DeliverInbox(ctx, orchestrator.InboxDeliverRequest{
+		AgentID: spBetween.Detail.Agent.ID, Body: "WRITE:local_t2.txt:blocked", Mode: "follow_up", Urgency: "immediate",
+	}); err != nil {
+		t.Fatalf("DeliverInbox(local t2): %v", err)
+	}
+	waitForModeB(t, 10*time.Second, func() bool {
+		a, gerr := ds.GetAgent(spBetween.Detail.Agent.ID)
+		return gerr == nil && a.Blocked && a.BlockedKind == "launch_failed"
+	}, "local turn 2 blocked by budget")
+	if _, err := os.Stat(filepath.Join(workDir, "local_t2.txt")); !os.IsNotExist(err) {
+		t.Fatalf("local turn 2 should NOT have executed after budget exceeded")
+	}
+}
+
+// R2-B1 regression test (flipped PoC on daemon shutdown + leader-acquire recovery):
+// A running Mode B sandbox MUST NEVER take plain Destroy with a stale turn-boundary
+// snapshot on daemon Stop() or leader-acquire crash recovery: it must either capture
+// bg.txt in a verified Zone 1 snapshot OR preserve the sandbox (never silently destroy
+// post-turn background writes without recording work_lost).
+func TestRemoteModeB_R2B1_ShutdownAndRecoveryPreservePostTurnWrites(t *testing.T) {
+	t.Run("daemon_shutdown_never_silently_destroys_modeb_post_turn_writes", func(t *testing.T) {
+		h := newRemoteModeBHarness(t, map[string]string{"remote-cc.toml": remoteModeBCCSpec}, nil)
+		sp, err := h.orch.SpawnManagedAgent(h.ctx, orchestrator.SpawnRequest{
+			ID: "agt_r2b1_shut", Name: "r2b1-shut", SpecRef: "remote-cc", Harness: "claude-code",
+			DriverName: "cloud", EgressProfile: "anthropic-model", WorkDir: h.repo,
+			Prompt: "WRITE:a.txt:turn1 BGWRITE:bg.txt:after-turn-1",
+		})
+		if err != nil {
+			t.Fatalf("spawn: %v", err)
+		}
+		aid := sp.Detail.Agent.ID
+		tasks := waitForTaskCount(t, h.ds, aid, 1, 15*time.Second)
+		if tasks[0].Status != store.TaskStatusCompleted {
+			t.Fatalf("turn failed: %s", tasks[0].Report)
+		}
+		sb1 := h.orch.LiveRemoteSandboxID(aid)
+		ex, err := h.prov.Executor(sb1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitForModeB(t, 5*time.Second, func() bool {
+			_, rerr := ex.Read(h.ctx, executor.ReadReq{Path: "bg.txt"})
+			return rerr == nil
+		}, "bg.txt written after turn boundary")
+
+		// Stop the daemon: graceful Stop() keeps leadership through shutdownRemoteSandboxes,
+		// quiesces the Mode B harness, captures bg.txt into a verified Zone 1 snapshot,
+		// and destroys the sandbox cleanly (zero leaked pods and zero lost work!).
+		h.orch.Stop()
+
+		env, err := h.ds.GetAgentEnvironment(aid)
+		if err != nil {
+			t.Fatalf("GetAgentEnvironment: %v", err)
+		}
+		hasBG := false
+		if d, derr := h.bs.Diff(h.ctx, workspace.DiffReq{WorkspaceID: env.WorkspaceID, CandidateSnapshotID: env.LastSnapshotID}); derr == nil {
+			for _, c := range d.Changes {
+				if c.Path == "bg.txt" {
+					hasBG = true
+				}
+			}
+		}
+		_, rerr := ex.Read(h.ctx, executor.ReadReq{Path: "bg.txt"})
+		sandboxStillAlive := (rerr == nil)
+		if !sandboxStillAlive && !hasBG && !env.WorkLost {
+			t.Fatalf("R2-B1 VIOLATION: Mode B sandbox destroyed on daemon shutdown with stale snapshot %s (bg.txt lost) and work_lost=false!", env.LastSnapshotID)
+		}
+		if !hasBG {
+			t.Fatalf("expected graceful Stop() to capture post-turn bg.txt into Zone 1 snapshot %s", env.LastSnapshotID)
+		}
+	})
+
+	t.Run("daemon_shutdown_without_fence_preserves_running_modeb_sandbox", func(t *testing.T) {
+		h := newRemoteModeBHarness(t, map[string]string{"remote-cc.toml": remoteModeBCCSpec}, nil)
+		sp, err := h.orch.SpawnManagedAgent(h.ctx, orchestrator.SpawnRequest{
+			ID: "agt_r2b1_nofence", Name: "r2b1-nofence", SpecRef: "remote-cc", Harness: "claude-code",
+			DriverName: "cloud", EgressProfile: "anthropic-model", WorkDir: h.repo,
+			Prompt: "WRITE:a.txt:turn1 BGWRITE:bg_nofence.txt:after-turn-1",
+		})
+		if err != nil {
+			t.Fatalf("spawn: %v", err)
+		}
+		aid := sp.Detail.Agent.ID
+		waitForTaskCount(t, h.ds, aid, 1, 15*time.Second)
+		sb1 := h.orch.LiveRemoteSandboxID(aid)
+		ex, err := h.prov.Executor(sb1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitForModeB(t, 5*time.Second, func() bool {
+			_, rerr := ex.Read(h.ctx, executor.ReadReq{Path: "bg_nofence.txt"})
+			return rerr == nil
+		}, "bg_nofence.txt written")
+
+		// Lose leadership BEFORE Stop() so hasFence=false during shutdownRemoteSandboxes:
+		// Mode B MUST NOT take plain Destroy on the stale turn-boundary snapshot!
+		_ = h.orch.Leader().Release()
+		h.orch.Stop()
+
+		// Sandbox must STILL be alive (detached, NOT destroyed) so bg_nofence.txt is preserved!
+		if got, rerr := ex.Read(h.ctx, executor.ReadReq{Path: "bg_nofence.txt"}); rerr != nil || !strings.Contains(string(got.Data), "after-turn-1") {
+			t.Fatalf("R2-B1 VIOLATION: without leader fence, shutdown MUST preserve Mode B sandbox (not plain Destroy), read err=%v data=%q", rerr, string(got.Data))
+		}
+	})
+
+	t.Run("leader_acquire_recovery_captures_modeb_post_turn_writes_before_destroy", func(t *testing.T) {
+		// Simulate crash + leader failover onto a fresh Orchestrator sharing the same
+		// SQLite store, Zone 1 BundleStore, and remote driver (where Sandbox 1 is still
+		// running with post-turn bg_recover.txt and env.SnapshotPending=false!).
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+
+		driverBin := buildFakeDriverBin(t)
+		fakeClaude := writeFakeClaudeBinary(t)
+		tmp := t.TempDir()
+		repo := initTestGitRepo(t)
+		ds, err := store.OpenDaemonStore(filepath.Join(tmp, "daemon.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ds.Close() })
+
+		driverArgs := []string{
+			"--isolation", "I3", "--no-suspend",
+			"--egress-profiles", "anthropic-model=pol-anthropic",
+			"--gateway-ca-path", "/etc/ssl/certs/tawl-test-gateway-ca.pem",
+		}
+		prov, err := remote.NewProvider(remote.Config{
+			Name: "cloud", DriverBin: driverBin, DriverArgs: driverArgs,
+			MinIsolation: "I3", DisableKeepalive: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = prov.Close() })
+
+		bs := workspace.NewGitBundleStore(workspace.GitBundleStoreConfig{
+			ShadowRootDir:   filepath.Join(tmp, "shadow"),
+			PrivateStoreDir: filepath.Join(tmp, "private"),
+			FenceValidator:  workspace.NewStoreFenceValidator(ds),
+		})
+		bs.SetPersistSnapshots(true)
+		t.Cleanup(func() { _ = bs.Close(context.Background()) })
+
+		specIdx := initCommittedSpecIndex(t, map[string]string{"remote-cc.toml": remoteModeBCCSpec}, nil)
+		makeOrch := func() *orchestrator.Orchestrator {
+			ccAdp, cerr := claudecode.New(claudecode.Config{
+				Binary: fakeClaude, Store: ds,
+				InterruptEscalateAfter: 300 * time.Millisecond, SleepTimeout: 2 * time.Second,
+			})
+			if cerr != nil {
+				t.Fatal(cerr)
+			}
+			o, oerr := orchestrator.New(orchestrator.Config{
+				Store:                 ds,
+				Driver:                orchestrator.NewLocalPlacementDriver(ds, tmp, ccAdp),
+				BundleStore:           bs,
+				SpecIndex:             specIdx,
+				DefaultRemoteDriver:   "cloud",
+				MemoryRootDir:         filepath.Join(tmp, "mem"),
+				TickInterval:          25 * time.Millisecond,
+				RemoteIdleTimeout:     5 * time.Minute,
+				MaxRescheduleAttempts: 1,
+				RescheduleBaseDelay:   25 * time.Millisecond,
+				RemoteDrivers: []orchestrator.RemoteDriverConfig{{
+					Name: "cloud", Provider: prov, MinIsolation: "I3", RemoteClaudeBinary: fakeClaude,
+				}},
+			})
+			if oerr != nil {
+				t.Fatal(oerr)
+			}
+			return o
+		}
+
+		// 1. Leader 1 runs Turn 1 + schedules post-turn bg_recover.txt, then loses lease & stops
+		//    WITHOUT destroying Sandbox 1 (simulating daemon crash / failover).
+		orch1 := makeOrch()
+		orch1.Start(ctx)
+		waitForModeB(t, 5*time.Second, func() bool { return orch1.IsLeader() }, "orch1 leader")
+
+		sp, err := orch1.SpawnManagedAgent(ctx, orchestrator.SpawnRequest{
+			ID: "agt_r2b1_rec", Name: "r2b1-rec", SpecRef: "remote-cc", Harness: "claude-code",
+			DriverName: "cloud", EgressProfile: "anthropic-model", WorkDir: repo,
+			Prompt: "WRITE:a.txt:turn1 BGWRITE:bg_recover.txt:after-turn-crash",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		aid := sp.Detail.Agent.ID
+		waitForTaskCount(t, ds, aid, 1, 15*time.Second)
+		sb1 := orch1.LiveRemoteSandboxID(aid)
+		ex, err := prov.Executor(sb1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitForModeB(t, 5*time.Second, func() bool {
+			_, rerr := ex.Read(ctx, executor.ReadReq{Path: "bg_recover.txt"})
+			return rerr == nil
+		}, "bg_recover.txt written")
+
+		_ = orch1.Leader().Release()
+		orch1.Stop()
+
+		// Confirm env has SnapshotPending=false (stale turn-boundary snapshot!) and sandbox is still running.
+		envPre, _ := ds.GetAgentEnvironment(aid)
+		if envPre.SnapshotPending || envPre.SandboxID == "" {
+			t.Fatalf("unexpected pre-recovery env: %+v", envPre)
+		}
+
+		// 2. Leader 2 starts and runs leader-acquire reconciliation: MUST capture bg_recover.txt
+		//    in Zone 1 BEFORE destroying the stale running Mode B sandbox!
+		orch2 := makeOrch()
+		orch2.Start(ctx)
+		t.Cleanup(func() { orch2.Stop() })
+		waitForModeB(t, 10*time.Second, func() bool {
+			if !orch2.IsLeader() || !orch2.Leader().IsReady() {
+				return false
+			}
+			e, gerr := ds.GetAgentEnvironment(aid)
+			return gerr == nil && e.SandboxID == "" && e.LastSnapshotID != envPre.LastSnapshotID
+		}, "orch2 recovery snapshotted and retired old sandbox")
+
+		d, err := orch2.DiffAgentWorkspace(ctx, aid)
+		if err != nil {
+			t.Fatalf("DiffAgentWorkspace after recovery: %v", err)
+		}
+		foundBG := false
+		for _, c := range d.Changes {
+			if c.Path == "bg_recover.txt" {
+				foundBG = true
+			}
+		}
+		if !foundBG {
+			t.Fatalf("R2-B1 RECOVERY VIOLATION: bg_recover.txt lost during leader-acquire reconciliation! diff=%+v", d.Changes)
+		}
+	})
+}

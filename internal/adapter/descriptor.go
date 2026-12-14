@@ -24,14 +24,15 @@ const (
 
 // Capabilities declares the native control features supported by a harness adapter.
 type Capabilities struct {
-	Steer           bool `json:"steer"`
-	Interrupt       bool `json:"interrupt"`
-	PTYAttach       bool `json:"pty_attach"`
-	Fork            bool `json:"fork"`
-	ForkAtTurn      bool `json:"fork_at_turn,omitempty"`
-	NativeResume    bool `json:"native_resume"`
-	PermissionSTDIO bool `json:"permission_stdio"`
-	RemoteExecutor  bool `json:"remote_executor,omitempty"`
+	Steer               bool `json:"steer"`
+	Interrupt           bool `json:"interrupt"`
+	PTYAttach           bool `json:"pty_attach"`
+	Fork                bool `json:"fork"`
+	ForkAtTurn          bool `json:"fork_at_turn,omitempty"`
+	NativeResume        bool `json:"native_resume"`
+	PermissionSTDIO     bool `json:"permission_stdio"`
+	RemoteExecutor      bool `json:"remote_executor,omitempty"`
+	RemoteProcTransport bool `json:"remote_proc_transport,omitempty"`
 }
 
 // HarnessDescriptor is pure data describing a harness's transport, policy slots, and capabilities.

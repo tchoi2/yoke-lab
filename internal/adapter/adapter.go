@@ -85,6 +85,7 @@ type StartOrWakeReq struct {
 	HolderID        string                     `json:"holder_id,omitempty"`
 	Role            string                     `json:"role,omitempty"`
 	Executor        executor.WorkspaceExecutor `json:"-"`
+	Transport       HarnessTransport           `json:"-"`
 	MemoryDir       string                     `json:"-"`
 }
 
@@ -162,13 +163,14 @@ type AttachPTYReq struct {
 
 // ForkReq creates an isolated conversation branch under a caller-chosen deterministic UUID.
 type ForkReq struct {
-	AgentID        string        `json:"agent_id,omitempty"`
-	SourceNativeID string        `json:"source_native_id"`
-	TargetNativeID string        `json:"target_native_id"`
-	WorkDir        string        `json:"work_dir"`
-	Policy         PolicyProfile `json:"policy"`
-	Prompt         string        `json:"prompt,omitempty"`
-	AtTurn         int           `json:"at_turn,omitempty"`
+	AgentID        string           `json:"agent_id,omitempty"`
+	SourceNativeID string           `json:"source_native_id"`
+	TargetNativeID string           `json:"target_native_id"`
+	WorkDir        string           `json:"work_dir"`
+	Policy         PolicyProfile    `json:"policy"`
+	Prompt         string           `json:"prompt,omitempty"`
+	AtTurn         int              `json:"at_turn,omitempty"`
+	Transport      HarnessTransport `json:"-"`
 }
 
 // ForkResp returns the created native session ID.

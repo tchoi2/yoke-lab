@@ -207,13 +207,14 @@ permission_mode = "bypassPermissions"
 
 	hostRepo := initTestGitRepo(t)
 
-	// Layer 2: SpawnManagedAgent rejects remote spec resolving to claude-code or explicit opencode.
+	// Layer 2: SpawnManagedAgent rejects remote spec resolving to claude-code without egress profile
+	// (remote Mode B requires an egress profile) and rejects explicit opencode with ErrUnsupportedRemoteHarness.
 	if _, err := orch.SpawnManagedAgent(ctx, orchestrator.SpawnRequest{
 		SpecRef:    "remote-cc-only",
 		DriverName: "cloud",
 		WorkDir:    hostRepo,
-	}); !errors.Is(err, spec.ErrUnsupportedRemoteHarness) {
-		t.Fatalf("Layer 2 (spec harnesses[0]=claude-code): want ErrUnsupportedRemoteHarness, got %v", err)
+	}); !errors.Is(err, orchestrator.ErrRemoteModeBEgressProfileRequired) {
+		t.Fatalf("Layer 2 (spec harnesses[0]=claude-code without egress profile): want ErrRemoteModeBEgressProfileRequired, got %v", err)
 	}
 	if _, err := orch.SpawnManagedAgent(ctx, orchestrator.SpawnRequest{
 		SpecRef:    "remote-dual",
@@ -224,7 +225,8 @@ permission_mode = "bypassPermissions"
 		t.Fatalf("Layer 2 (explicit Harness=opencode): want ErrUnsupportedRemoteHarness, got %v", err)
 	}
 
-	// Spawn a valid remote tawl-native agent, then verify Layer 3 (rollover to claude-code fails closed).
+	// Spawn a valid remote tawl-native agent, then verify Layer 3 (rollover to opencode fails closed
+	// with ErrUnsupportedRemoteHarness, and rollover to claude-code without egress profile fails closed).
 	spawned, err := orch.SpawnManagedAgent(ctx, orchestrator.SpawnRequest{
 		ID:         "agt_remote_native_b1",
 		SpecRef:    "remote-dual",
@@ -239,8 +241,15 @@ permission_mode = "bypassPermissions"
 		AgentID:       spawned.Detail.Agent.ID,
 		Mode:          "fresh",
 		TargetHarness: "claude-code",
+	}); !errors.Is(err, orchestrator.ErrRemoteModeBEgressProfileRequired) {
+		t.Fatalf("Layer 3 (rollover to claude-code without egress profile): want ErrRemoteModeBEgressProfileRequired, got %v", err)
+	}
+	if _, err := orch.RequestRollover(ctx, orchestrator.RolloverRequest{
+		AgentID:       spawned.Detail.Agent.ID,
+		Mode:          "fresh",
+		TargetHarness: "opencode",
 	}); !errors.Is(err, spec.ErrUnsupportedRemoteHarness) {
-		t.Fatalf("Layer 3 (rollover to claude-code): want ErrUnsupportedRemoteHarness, got %v", err)
+		t.Fatalf("Layer 3 (rollover to opencode): want ErrUnsupportedRemoteHarness, got %v", err)
 	}
 }
 

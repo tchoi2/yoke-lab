@@ -435,6 +435,7 @@ func (o *Orchestrator) prepareRetireWithTargets(ctx context.Context, agentID str
 	// remote mutations are covered by a verified Zone 1 snapshot (waiting a bounded duration
 	// and attempting recovery if degraded). If still uncovered and !DiscardUnsnapshotted, fail
 	// closed with a clear error naming --discard-unsnapshotted!
+	workLostRecorded := make(map[string]bool, len(targets))
 	for _, t := range targets {
 		env, isRemote, eerr := o.agentRemoteEnv(t.ID)
 		if eerr != nil || !isRemote {
@@ -479,6 +480,7 @@ func (o *Orchestrator) prepareRetireWithTargets(ctx context.Context, agentID str
 			_ = o.cfg.Store.MarkEnvironmentWorkLost(fence, env.ID, "discard_unsnapshotted", summary, now)
 			_ = o.cfg.Store.SetEnvironmentSnapshotPendingFenced(fence, env.ID, false, now)
 		}
+		workLostRecorded[t.ID] = true
 		if o.cfg.EventSink != nil {
 			o.cfg.EventSink.EmitEvent(adapter.Event{
 				SchemaVersion: adapter.SchemaVersionC6,
@@ -515,17 +517,15 @@ func (o *Orchestrator) prepareRetireWithTargets(ctx context.Context, agentID str
 		_ = drainGroup.Wait()
 	}
 
-	targetIDs := make([]string, 0, len(targets))
+	// Step A: Quiesce all live adapter handles BEFORE taking post-quiesce Mode B snapshots
+	// or destroying any remote sandboxes.
 	for _, t := range targets {
-		targetIDs = append(targetIDs, t.ID)
 		o.resetAutoRetry(t.ID)
 		o.mu.Lock()
 		h, live := o.awake[t.ID]
 		_, inflight := o.inFlight[t.ID]
 		o.mu.Unlock()
 		if !live && !inflight {
-			o.reapRemoteSandbox(ctx, t.ID, false, "retire")
-			o.notifySessionEnded(t.ActiveSessionID)
 			continue
 		}
 		if adp, aerr := o.cfg.Driver.AdapterFor(t.Harness); aerr == nil {
@@ -537,6 +537,74 @@ func (o *Orchestrator) prepareRetireWithTargets(ctx context.Context, agentID str
 			}
 		}
 		o.clearAwake(t.ID)
+	}
+
+	// Step B (B2 / #52): For remote Mode B targets with a live sandbox, background Bash
+	// or hooks could have mutated the workspace after the last turn-boundary snapshot.
+	// Now that the harness has quiesced, take a fresh verified workspace + harness-home
+	// snapshot BEFORE destroying any sandbox; fail closed (keep sandbox degraded) unless
+	// DiscardUnsnapshotted is explicitly set (in which case record work_lost explicitly).
+	for _, t := range targets {
+		if !o.isRemoteModeBHarness(t.Harness) {
+			continue
+		}
+		env, isRemote, eerr := o.agentRemoteEnv(t.ID)
+		if eerr != nil || !isRemote {
+			continue
+		}
+		liveSbID := o.LiveRemoteSandboxID(t.ID)
+		if liveSbID == "" {
+			continue
+		}
+		now := o.now()
+		if opts.DiscardUnsnapshotted {
+			if !workLostRecorded[t.ID] {
+				reason := "discard_unsnapshotted before remote Mode B post-quiesce snapshot"
+				summary := fmt.Sprintf("discard_unsnapshotted (sandbox=%s): %s", liveSbID, reason)
+				if fence, ok := o.leader.Fence(); ok {
+					_ = o.cfg.Store.MarkEnvironmentWorkLost(fence, env.ID, "discard_unsnapshotted", summary, now)
+					_ = o.cfg.Store.SetEnvironmentSnapshotPendingFenced(fence, env.ID, false, now)
+				}
+				workLostRecorded[t.ID] = true
+				if o.cfg.EventSink != nil {
+					o.cfg.EventSink.EmitEvent(adapter.Event{
+						SchemaVersion: adapter.SchemaVersionC6,
+						Timestamp:     now,
+						Layer:         adapter.LayerWorkspace,
+						Type:          "remote.retire_discard_unsnapshotted",
+						AgentID:       t.ID,
+						SessionID:     t.ActiveSessionID,
+						Harness:       t.Harness,
+						Trusted:       true,
+						Payload: map[string]any{
+							"workspace_id": env.WorkspaceID,
+							"sandbox_id":   liveSbID,
+							"work_lost":    true,
+							"reason":       reason,
+						},
+					})
+				}
+			}
+			continue
+		}
+		fence, hasFence := o.leader.Fence()
+		if !hasFence {
+			return "", nil, fmt.Errorf("agent %q cannot capture pre-retire Mode B snapshot without leader lease: %w", t.ID, store.ErrLeaseLost)
+		}
+		if _, qerr := o.snapshotModeBPostQuiesce(ctx, fence, t.ID, env); qerr != nil {
+			_ = o.cfg.Store.SetEnvironmentSnapshotPendingFenced(fence, env.ID, true, now)
+			o.markRemoteSnapshotDegraded(fence, t, env, liveSbID, env.RemoteRef, fmt.Errorf("pre-retire %w", qerr), now)
+			return "", nil, fmt.Errorf(
+				"agent %q has unsnapshotted remote Mode B changes (%v); wait for snapshot recovery or retry with --discard-unsnapshotted to force destroy and record work_lost: %w",
+				t.ID, qerr, ErrUnsnapshottedWork,
+			)
+		}
+	}
+
+	// Step C: Reap remote sandboxes and emit session-ended notifications.
+	targetIDs := make([]string, 0, len(targets))
+	for _, t := range targets {
+		targetIDs = append(targetIDs, t.ID)
 		o.reapRemoteSandbox(ctx, t.ID, false, "retire")
 		o.notifySessionEnded(t.ActiveSessionID)
 	}

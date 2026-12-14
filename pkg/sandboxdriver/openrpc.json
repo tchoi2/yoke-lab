@@ -1728,6 +1728,9 @@
       "EffectiveEgress": {
         "description": "EffectiveEgress reports the realized egress policy posture observed on a sandbox.",
         "properties": {
+          "gateway_ca_path": {
+            "type": "string"
+          },
           "mismatch": {
             "type": "boolean"
           },

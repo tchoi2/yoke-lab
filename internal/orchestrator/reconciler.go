@@ -163,11 +163,13 @@ type Orchestrator struct {
 	remoteWatchWG       sync.WaitGroup
 	eventHub            *agentEventHub
 
-	ctx      context.Context
-	cancel   context.CancelFunc
-	stopping bool
-	wg       sync.WaitGroup
-	stopOnce sync.Once
+	ctx          context.Context
+	cancel       context.CancelFunc
+	leaderCancel context.CancelFunc
+	stopping     bool
+	wg           sync.WaitGroup
+	leaderWG     sync.WaitGroup
+	stopOnce     sync.Once
 
 	// Unexported test-only seams for mutant & fault-injection verification (never exported in Config).
 	testMutantSkipPersistPending                      bool
@@ -184,6 +186,9 @@ type Orchestrator struct {
 	testMutantAutoRetryDefiniteError                  bool
 	testMutantMaxOnlyTurnSeq                          bool
 	testMutantDropEgressProfileOnRehydrate            bool
+	testMutantSkipModeBPostQuiesceSnapshot            bool
+	testMutantPreSanitizeRealKey                      string
+	testMutantBypassSanitizerWrapOpener               func(adapter.RemoteProcOpener) adapter.RemoteProcOpener
 	testMutantSkipPreRewindSnapshot                   bool
 	testMutantB1DiscardBypassesWorkLostAndReapPending bool
 	testMutantBBRollbackClearsWorkLost                bool
@@ -371,11 +376,15 @@ func (o *Orchestrator) Start(parent context.Context) {
 	}
 	o.mu.Lock()
 	o.ctx, o.cancel = context.WithCancel(parent)
+	leaderCtx, leaderCancel := context.WithCancel(parent)
+	o.leaderCancel = leaderCancel
 	ctx := o.ctx
 	o.mu.Unlock()
 
-	o.wg.Add(6)
-	go func() { defer o.wg.Done(); o.leader.Run(ctx) }()
+	o.leaderWG.Add(1)
+	go func() { defer o.leaderWG.Done(); o.leader.Run(leaderCtx) }()
+
+	o.wg.Add(5)
 	go func() { defer o.wg.Done(); o.runLoop(ctx, o.notifyCh, func() { _ = o.ReconcileOnce(ctx) }) }()
 	go func() {
 		defer o.wg.Done()
@@ -463,6 +472,7 @@ func (o *Orchestrator) Stop() {
 		o.mu.Lock()
 		o.stopping = true
 		cancel := o.cancel
+		leaderCancel := o.leaderCancel
 		o.mu.Unlock()
 		if cancel != nil {
 			cancel()
@@ -472,11 +482,18 @@ func (o *Orchestrator) Stop() {
 		o.wg.Wait()
 		o.stopAllSnapshotCoords()
 		o.closeAllShells("daemon_shutdown")
+		// Run shutdownRemoteSandboxes while leadership is still held so Mode B
+		// post-quiesce snapshots (and Mode A final snapshots) can persist fenced
+		// Zone 1 snapshots cleanly before releasing leadership (R2-B1).
 		o.shutdownRemoteSandboxes()
 		o.stopRemoteDrivers()
 		if o.eventHub != nil {
 			o.eventHub.closeAll()
 		}
+		if leaderCancel != nil {
+			leaderCancel()
+		}
+		o.leaderWG.Wait()
 		_ = o.leader.Release()
 	})
 }
@@ -801,15 +818,22 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 		}
 		return
 	}
+	if berr := o.checkTurnBudget(agent); berr != nil {
+		if ctx.Err() == nil {
+			o.handlePreTurnFailure(curFence(), agent, berr)
+		}
+		return
+	}
 
 	var (
-		remoteEnv  store.Environment
-		isRemote   bool
-		liveRemote *liveRemoteSandbox
-		liveSbID   string
-		liveRef    string
-		wakeExec   executor.WorkspaceExecutor
-		wakeMemDir string
+		remoteEnv     store.Environment
+		isRemote      bool
+		liveRemote    *liveRemoteSandbox
+		liveSbID      string
+		liveRef       string
+		wakeExec      executor.WorkspaceExecutor
+		wakeTransport adapter.HarnessTransport
+		wakeMemDir    string
 	)
 	if env, rem, eerr := o.agentRemoteEnv(agent.ID); eerr != nil {
 		if ctx.Err() == nil {
@@ -817,9 +841,10 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 		}
 		return
 	} else if rem {
-		if !adp.Descriptor().Capabilities.RemoteExecutor {
+		caps := adp.Descriptor().Capabilities
+		if !caps.RemoteExecutor && !caps.RemoteProcTransport {
 			if ctx.Err() == nil {
-				o.handlePreTurnFailure(curFence(), agent, fmt.Errorf("adapter %q does not honor remote WorkspaceExecutor: %w", agent.Harness, spec.ErrUnsupportedRemoteHarness))
+				o.handlePreTurnFailure(curFence(), agent, fmt.Errorf("adapter %q does not support remote placement: %w", agent.Harness, spec.ErrUnsupportedRemoteHarness))
 			}
 			return
 		}
@@ -836,8 +861,22 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 		o.mu.Lock()
 		liveSbID = lr.sandboxID
 		liveRef = lr.remoteRef
-		wakeExec = lr.exec
+		isModeB := lr.isRemoteModeB
+		if !isModeB {
+			wakeExec = lr.exec
+		}
 		o.mu.Unlock()
+		if isModeB {
+			entry := o.remoteDrivers[strings.TrimSpace(lr.driverName)]
+			tr, terr := o.buildRemoteClaudeTransport(entry, lr, agent)
+			if terr != nil {
+				if ctx.Err() == nil {
+					o.handlePreTurnFailure(curFence(), agent, terr)
+				}
+				return
+			}
+			wakeTransport = tr
+		}
 		defer func(sbID string) {
 			if sbID == "" {
 				return
@@ -860,7 +899,7 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 	wakeResp, err := adp.StartOrWake(ctx, adapter.StartOrWakeReq{
 		AgentID: agent.ID, SessionID: sessionID, NativeSessionID: plan.nativeSessionID,
 		Title: agent.Name, WorkDir: workDir, WakeMode: plan.wakeMode, Policy: pol, BlockedEnv: plan.blockedEnv, Role: agent.Kind,
-		Executor: wakeExec, MemoryDir: wakeMemDir,
+		Executor: wakeExec, Transport: wakeTransport, MemoryDir: wakeMemDir,
 	})
 	if err != nil {
 		if ctx.Err() == nil {
@@ -990,21 +1029,28 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 	defer o.setAwakeMeta(agent.ID, "", true, 0)
 	o.consumeInterrupted(agent.ID)
 
+	turnCtx, turnCancel := context.WithCancel(ctx)
+	defer turnCancel()
+
 	sink := &turnEventSink{
 		orch: o, ctx: ctx, curFence: curFence,
 		agentID: agent.ID, sessionID: sessionID, taskID: taskID, next: o.cfg.EventSink,
+		agentBudgetUSD:  agent.BudgetUSD,
+		priorCostUSD:    agent.TotalCostUSD,
+		onBudgetOverrun: func(_ string) { turnCancel() },
 	}
 	// Execute opaque turn; once started, failures NEVER auto-replay.
-	outcome, runErr := adp.RunTask(ctx, adapter.RunTaskReq{
+	outcome, runErr := adp.RunTask(turnCtx, adapter.RunTaskReq{
 		AgentID: agent.ID, TaskID: taskID, SessionID: sessionID, InboxBatch: batch,
 	}, sink)
 	wasInterrupted := o.consumeInterrupted(agent.ID)
+	budgetExceeded, budgetReason, observedStepCost := sink.budgetOverrunStatus()
 	if ctx.Err() != nil && errors.Is(runErr, context.Canceled) {
 		return
 	}
 
 	finishNow := o.now()
-	failed := runErr != nil || (outcome.Status != "" && outcome.Status != adapter.TaskCompleted)
+	failed := runErr != nil || budgetExceeded || (outcome.Status != "" && outcome.Status != adapter.TaskCompleted)
 	if wasInterrupted && (failed || outcome.Status == "" || outcome.Status == adapter.TaskCanceled) {
 		failed = true
 	}
@@ -1014,11 +1060,15 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 		if outcome.Status != "" && outcome.Status != adapter.TaskCompleted {
 			outcomeLabel = string(outcome.Status)
 		}
-		if wasInterrupted {
+		if budgetExceeded {
+			outcomeLabel = "budget_exceeded"
+		} else if wasInterrupted {
 			outcomeLabel = "interrupted"
 		}
-		if rawReport == "" {
-			if wasInterrupted {
+		if rawReport == "" || budgetExceeded {
+			if budgetExceeded {
+				rawReport = firstNonEmpty(budgetReason, store.ErrBudgetExceeded.Error())
+			} else if wasInterrupted {
 				rawReport = "turn interrupted"
 			} else {
 				rawReport = firstNonEmpty(errString(runErr), outcome.Error, "turn failed")
@@ -1040,11 +1090,15 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 	if deltaTokens < 0 {
 		deltaTokens = 0
 	}
+	deltaCostUSD := outcome.UsageDelta.CostUSD
+	if budgetExceeded && observedStepCost > deltaCostUSD {
+		deltaCostUSD = observedStepCost
+	}
 	commitReq := store.CommitTurnOutcomeReq{
 		AgentID:             agent.ID,
 		State:               store.AgentStateIdleWarm,
 		IdleWarmUntil:       finishNow.Add(o.idleGraceFor(agent.Kind)),
-		DeltaCostUSD:        outcome.UsageDelta.CostUSD,
+		DeltaCostUSD:        deltaCostUSD,
 		DeltaTokens:         deltaTokens,
 		CostCapacityBilled:  outcome.UsageDelta.CostCapacityBilled,
 		CostCapacityModel:   outcome.UsageDelta.Model,

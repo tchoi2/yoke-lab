@@ -64,6 +64,7 @@ type Config struct {
 	DisableProcSpawn                bool                // Disable proc_spawn capability (rejects proc.* with -32002).
 	EnableEgressCredentialInjection bool                // Advertise egress_credential_injection=true and accept delegate_egress_credentials=true.
 	EgressProfiles                  map[string][]string // Optional named egress profile -> policy refs map.
+	GatewayCAPath                   string              // Optional gateway CA bundle path reported in EffectiveEgress.GatewayCAPath.
 	RunID                           string              // Optional driver run ID attached as tawl-driver-run label and reported in handshake.
 	RunIDOrigin                     string              // Optional override for DriverRunIDOrigin ("generated" or "configured"); defaults from whether RunID was empty.
 	Now                             func() time.Time
@@ -300,6 +301,7 @@ func RunCLI(args []string, in io.Reader, out io.Writer, errOut io.Writer) error 
 	runID := fs.String("run-id", "", "Optional driver run ID reported in handshake and attached as tawl-driver-run label")
 	enableEgressCreds := fs.Bool("enable-egress-credential-injection", false, "Advertise egress_credential_injection=true and accept delegate_egress_credentials=true")
 	egressProfilesRaw := fs.String("egress-profiles", "", "Optional named egress profile map (profile=ref[,ref...];...)")
+	gatewayCAPath := fs.String("gateway-ca-path", "", "Optional gateway CA certificate bundle path reported in EffectiveEgress.GatewayCAPath")
 	faultStatusErr := fs.Bool("fault-status-error", false, "Fault injection: return RPC error on sandbox.status")
 	faultStatusMalformed := fs.Bool("fault-status-malformed", false, "Fault injection: return invalid state on sandbox.status")
 	faultStatusUnknown := fs.Bool("fault-status-unknown", false, "Fault injection: return valid RPC success with state=unknown on sandbox.status")
@@ -358,6 +360,7 @@ func RunCLI(args []string, in io.Reader, out io.Writer, errOut io.Writer) error 
 	cfg.DisableProcSpawn = *disableProcSpawn
 	cfg.RunID = strings.TrimSpace(*runID)
 	cfg.EnableEgressCredentialInjection = *enableEgressCreds
+	cfg.GatewayCAPath = strings.TrimSpace(*gatewayCAPath)
 	if raw := strings.TrimSpace(*egressProfilesRaw); raw != "" {
 		parsed, perr := parseFakeEgressProfiles(raw)
 		if perr != nil {
@@ -577,9 +580,10 @@ func (d *Driver) CreateSandbox(_ context.Context, req sandboxdriver.CreateSandbo
 	var effEgress *sandboxdriver.EffectiveEgress
 	if hasProfile {
 		effEgress = &sandboxdriver.EffectiveEgress{
-			Profile:    sb.egressProfile,
-			Mode:       "node_gateway",
-			PolicyRefs: cloneNonNilStrings(sb.effectivePolicyRefs),
+			Profile:       sb.egressProfile,
+			Mode:          "node_gateway",
+			PolicyRefs:    cloneNonNilStrings(sb.effectivePolicyRefs),
+			GatewayCAPath: strings.TrimSpace(d.cfg.GatewayCAPath),
 		}
 	}
 
@@ -718,9 +722,10 @@ func (d *Driver) SandboxStatus(_ context.Context, req sandboxdriver.StatusSandbo
 	if checkProfile != "" || d.cfg.FaultStatusEgressMismatch {
 		gotRefs := cloneNonNilStrings(sb.effectivePolicyRefs)
 		effEgress = &sandboxdriver.EffectiveEgress{
-			Profile:    checkProfile,
-			Mode:       "node_gateway",
-			PolicyRefs: gotRefs,
+			Profile:       checkProfile,
+			Mode:          "node_gateway",
+			PolicyRefs:    gotRefs,
+			GatewayCAPath: strings.TrimSpace(d.cfg.GatewayCAPath),
 		}
 		if d.cfg.FaultStatusEgressMismatch {
 			reason := fmt.Sprintf("reattach egress mismatch: simulated readback drift for profile %q", checkProfile)

@@ -120,6 +120,7 @@ func (o BoundedOverrides) IsEmpty() bool {
 // CompileOptions controls placement, idle-gate, and security enforcement during Zone 1 policy compilation.
 type CompileOptions struct {
 	RemotePlacement  bool      `json:"remote_placement,omitempty"`
+	RemoteProcSpawn  bool      `json:"remote_proc_spawn,omitempty"`
 	RuntimeIsolation string    `json:"runtime_isolation,omitempty"`
 	AgentIdle        bool      `json:"agent_idle,omitempty"`
 	StrictSecurity   bool      `json:"strict_security,omitempty"`
@@ -187,9 +188,12 @@ func Compile(sp IndexedSpec, desc adapter.HarnessDescriptor, overrides BoundedOv
 	if opts.RemotePlacement && sp.Dirty {
 		return CompiledPolicy{}, fmt.Errorf("spec %q has uncommitted changes: %w", specRef, ErrDirtySpecRemote)
 	}
-	if opts.RemotePlacement && !desc.Capabilities.RemoteExecutor {
-		return CompiledPolicy{}, fmt.Errorf("harness %q does not honor WorkspaceExecutor and cannot run in remote placement: %w",
-			desc.HarnessID, ErrUnsupportedRemoteHarness)
+	if opts.RemotePlacement {
+		canRemote := desc.Capabilities.RemoteExecutor || (desc.Capabilities.RemoteProcTransport && opts.RemoteProcSpawn)
+		if !canRemote {
+			return CompiledPolicy{}, fmt.Errorf("harness %q does not support remote placement on this driver: %w",
+				desc.HarnessID, ErrUnsupportedRemoteHarness)
+		}
 	}
 
 	var warnings []string

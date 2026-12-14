@@ -130,9 +130,11 @@ type AssistantMessage struct {
 
 // AssistantFrame represents {"type":"assistant","message":{...}}.
 type AssistantFrame struct {
-	Type      string           `json:"type"`
-	SessionID string           `json:"session_id,omitempty"`
-	Message   AssistantMessage `json:"message"`
+	Type         string           `json:"type"`
+	SessionID    string           `json:"session_id,omitempty"`
+	CostUSD      float64          `json:"cost_usd,omitempty"`
+	TotalCostUSD float64          `json:"total_cost_usd,omitempty"`
+	Message      AssistantMessage `json:"message"`
 }
 
 // UserFrame represents {"type":"user","message":{...}}.
