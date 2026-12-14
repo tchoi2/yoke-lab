@@ -1630,9 +1630,31 @@ func (c *Client) SandboxStatusWithRef(ctx context.Context, sandboxID, remoteRef 
 
 // DestroySandbox tears down a remote sandbox idempotently.
 func (c *Client) DestroySandbox(ctx context.Context, sandboxID string) (DestroySandboxResp, error) {
+	return c.DestroySandboxWithRef(ctx, sandboxID, "")
+}
+
+// DestroySandboxWithRef tears down a remote sandbox idempotently, optionally supplying a
+// persisted RemoteRef so a freshly restarted driver process can delete a remote sandbox.
+func (c *Client) DestroySandboxWithRef(ctx context.Context, sandboxID, remoteRef string) (DestroySandboxResp, error) {
 	var resp DestroySandboxResp
-	if err := c.Call(ctx, MethodSandboxDestroy, DestroySandboxReq{SandboxID: sandboxID}, &resp); err != nil {
+	if err := c.Call(ctx, MethodSandboxDestroy, DestroySandboxReq{
+		SandboxID: sandboxID,
+		RemoteRef: strings.TrimSpace(remoteRef),
+	}, &resp); err != nil {
 		return DestroySandboxResp{}, err
+	}
+	return resp, nil
+}
+
+// ListSandboxes lists driver-managed remote sandboxes in the driver's configured scope
+// (capability-gated by Capabilities.SandboxList).
+func (c *Client) ListSandboxes(ctx context.Context, req ListSandboxesReq) (ListSandboxesResp, error) {
+	if hs, ok := c.HandshakeInfo(); ok && !hs.Capabilities.SandboxList {
+		return ListSandboxesResp{}, fmt.Errorf("driver %q does not support sandbox_list capability: %w", hs.Name, ErrNotSupported)
+	}
+	var resp ListSandboxesResp
+	if err := c.Call(ctx, MethodSandboxList, req, &resp); err != nil {
+		return ListSandboxesResp{}, err
 	}
 	return resp, nil
 }

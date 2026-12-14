@@ -15,6 +15,7 @@ import (
 	"io"
 	"maps"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -176,6 +177,7 @@ type trackedSandbox struct {
 // *scalesandbox.DataPlane.
 type ARPDriver struct {
 	cfg           Config
+	runIDOrigin   string
 	mode          string // "container", "vm", "auto"
 	isolationList []string
 	client        *scalesandbox.Client
@@ -194,8 +196,9 @@ type ARPDriver struct {
 }
 
 var (
-	_ sandboxdriver.Handler         = (*ARPDriver)(nil)
-	_ sandboxdriver.ManifestHandler = (*ARPDriver)(nil)
+	_ sandboxdriver.Handler            = (*ARPDriver)(nil)
+	_ sandboxdriver.ManifestHandler    = (*ARPDriver)(nil)
+	_ sandboxdriver.SandboxListHandler = (*ARPDriver)(nil)
 )
 
 // NewARPDriver validates cfg and builds a ready-to-serve ARPDriver.
@@ -225,8 +228,10 @@ func NewARPDriver(cfg Config) (*ARPDriver, error) {
 	}
 	cfg.Product = defaultStr(strings.TrimSpace(cfg.Product), defaultAttributionProd)
 	cfg.DriverVersion = defaultStr(cfg.DriverVersion, DefaultDriverVersion)
-	if cfg.RunID == "" {
+	runIDOrigin := sandboxdriver.DriverRunIDOriginConfigured
+	if strings.TrimSpace(cfg.RunID) == "" {
 		cfg.RunID = fmt.Sprintf("run-%s", randomHex(runIDHexBytes))
+		runIDOrigin = sandboxdriver.DriverRunIDOriginGenerated
 	}
 	if cfg.TimeoutSeconds <= 0 {
 		cfg.TimeoutSeconds = defaultTimeoutSeconds
@@ -260,6 +265,7 @@ func NewARPDriver(cfg Config) (*ARPDriver, error) {
 
 	d := &ARPDriver{
 		cfg:           cfg,
+		runIDOrigin:   runIDOrigin,
 		mode:          mode,
 		isolationList: isoList,
 		now:           nowFn,
@@ -336,12 +342,15 @@ func (d *ARPDriver) Handshake(_ context.Context, req sandboxdriver.HandshakeReq)
 			Upload:        true,
 			Download:      true,
 			Manifest:      true,
+			SandboxList:   true,
 			PTY:           true,
 			SuspendResume: false,
 			PushState:     false,
 			PathPolicy:    sandboxdriver.PathPolicyNone,
 		},
 		KeepaliveIntervalSec: DefaultKeepaliveIntervalSec,
+		DriverRunID:          sanitizeK8sLabelValue(d.cfg.RunID),
+		DriverRunIDOrigin:    d.runIDOrigin,
 	}, nil
 }
 
@@ -415,6 +424,11 @@ func (d *ARPDriver) CreateSandbox(ctx context.Context, req sandboxdriver.CreateS
 		"tawl-driver-run": sanitizeK8sLabelValue(d.cfg.RunID),
 		"tawl-sandbox-id": sanitizeK8sLabelValue(sbID),
 		"tawl-workdir":    encWD,
+	}
+	for _, metaKey := range []string{"tawl-agent-id", "tawl-workspace-id", "tawl-env-id"} {
+		if v := strings.TrimSpace(req.Labels[metaKey]); v != "" {
+			labels[metaKey] = sanitizeK8sLabelValue(v)
+		}
 	}
 	var envPtr *map[string]string
 	if len(cleanEnv) > 0 {
@@ -857,18 +871,104 @@ func mapARPStatus(arpStatus scalesandbox.SandboxStatus) string {
 	}
 }
 
+// matchesDriverScope returns true iff labels prove the sandbox is managed by
+// tawl's driver within this driver's configured team/customer/product scope.
+func (d *ARPDriver) matchesDriverScope(labels map[string]string) bool {
+	if len(labels) == 0 {
+		return false
+	}
+	return labels["tawl-driver"] == "true" &&
+		labels["team"] == sanitizeK8sLabelValue(d.cfg.Team) &&
+		labels["customer"] == sanitizeK8sLabelValue(d.cfg.Customer) &&
+		labels["product"] == sanitizeK8sLabelValue(d.cfg.Product)
+}
+
+// ListSandboxes lists ARP sandboxes labelled tawl-driver=true within this driver's
+// configured team/customer/product scope.
+func (d *ARPDriver) ListSandboxes(ctx context.Context, req sandboxdriver.ListSandboxesReq) (sandboxdriver.ListSandboxesResp, error) {
+	items, err := d.client.ListSandboxes(ctx, scalesandbox.ListOptions{})
+	if err != nil {
+		return sandboxdriver.ListSandboxesResp{}, fmt.Errorf("arp list sandboxes: %w", err)
+	}
+	out := make([]sandboxdriver.ListedSandbox, 0, len(items))
+	for _, sb := range items {
+		if !d.matchesDriverScope(sb.Labels) {
+			continue
+		}
+		matched := true
+		for k, want := range req.Labels {
+			if sb.Labels[k] != want {
+				matched = false
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		var lbls map[string]string
+		if len(sb.Labels) > 0 {
+			lbls = maps.Clone(sb.Labels)
+		}
+		out = append(out, sandboxdriver.ListedSandbox{
+			SandboxID: sb.Labels["tawl-sandbox-id"],
+			RemoteRef: sb.ID,
+			Status:    mapARPStatus(sb.Status),
+			CreatedAt: sb.CreatedAt.UTC(),
+			Labels:    lbls,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		if out[i].RemoteRef != out[j].RemoteRef {
+			return out[i].RemoteRef < out[j].RemoteRef
+		}
+		return out[i].SandboxID < out[j].SandboxID
+	})
+	return sandboxdriver.ListSandboxesResp{Sandboxes: out}, nil
+}
+
 // DestroySandbox tears down active PTYs and idempotently deletes the remote ARP
 // sandbox via scalesandbox.Client.DeleteSandbox (which enforces own-403
-// idempotency, warnings, and foreign-403 errors).
+// idempotency, warnings, and foreign-403 errors). When the sandbox is not in the
+// local in-memory map (e.g. fresh driver after daemon restart, terminal-state
+// sandbox, or orphan cleanup), req.RemoteRef is verified against ownership labels
+// (tawl-driver=true, matching team/customer/product, and matching tawl-sandbox-id)
+// before calling DeleteSandbox.
 func (d *ARPDriver) DestroySandbox(ctx context.Context, req sandboxdriver.DestroySandboxReq) (sandboxdriver.DestroySandboxResp, error) {
 	sbID := strings.TrimSpace(req.SandboxID)
-	if sbID == "" {
-		return sandboxdriver.DestroySandboxResp{}, fmt.Errorf("%w: sandbox_id is required", sandboxdriver.ErrInvalidParams)
+	remoteRef := strings.TrimSpace(req.RemoteRef)
+	if sbID == "" && remoteRef == "" {
+		return sandboxdriver.DestroySandboxResp{}, fmt.Errorf("%w: sandbox_id or remote_ref is required", sandboxdriver.ErrInvalidParams)
 	}
 
 	d.mu.Lock()
-	sb, tracked := d.sandboxes[sbID]
-	wasDestroyed := d.destroyed[sbID]
+	var (
+		sb      *trackedSandbox
+		tracked bool
+	)
+	if sbID != "" {
+		sb, tracked = d.sandboxes[sbID]
+	}
+	if !tracked && remoteRef != "" {
+		for _, cand := range d.sandboxes {
+			if cand != nil && cand.remoteRef == remoteRef {
+				if sbID != "" && cand.id != sbID {
+					d.mu.Unlock()
+					return sandboxdriver.DestroySandboxResp{}, fmt.Errorf(
+						"destroy refused: remote_ref %s is tracked under sandbox_id %q, not %q",
+						remoteRef, cand.id, sbID,
+					)
+				}
+				sb = cand
+				tracked = true
+				sbID = cand.id
+				break
+			}
+		}
+	}
+	wasDestroyed := (sbID != "" && d.destroyed[sbID]) || (remoteRef != "" && d.destroyed[remoteRef])
 	d.mu.Unlock()
 
 	if tracked {
@@ -877,22 +977,79 @@ func (d *ARPDriver) DestroySandbox(ctx context.Context, req sandboxdriver.Destro
 			return sandboxdriver.DestroySandboxResp{}, fmt.Errorf("delete sandbox %s: %w", sb.remoteRef, err)
 		}
 		d.mu.Lock()
-		if d.sandboxes[sbID] == sb {
-			delete(d.sandboxes, sbID)
-			d.destroyed[sbID] = true
+		if d.sandboxes[sb.id] == sb {
+			delete(d.sandboxes, sb.id)
+			d.destroyed[sb.id] = true
+			if sb.remoteRef != "" {
+				d.destroyed[sb.remoteRef] = true
+			}
 		}
 		d.mu.Unlock()
-		return sandboxdriver.DestroySandboxResp{SandboxID: sbID, Destroyed: true}, nil
+		return sandboxdriver.DestroySandboxResp{SandboxID: sb.id, Destroyed: true}, nil
 	}
 	if wasDestroyed {
-		return sandboxdriver.DestroySandboxResp{SandboxID: sbID, Destroyed: true}, nil
+		return sandboxdriver.DestroySandboxResp{SandboxID: defaultStr(sbID, remoteRef), Destroyed: true}, nil
 	}
 
-	if strings.HasPrefix(sbID, arpIDPrefix) {
-		if _, err := d.client.DeleteSandbox(ctx, sbID); err != nil {
-			return sandboxdriver.DestroySandboxResp{}, fmt.Errorf("delete sandbox %s: %w", sbID, err)
-		}
+	targetRemoteRef := remoteRef
+	if targetRemoteRef == "" && strings.HasPrefix(sbID, arpIDPrefix) {
+		targetRemoteRef = sbID
 	}
+	if targetRemoteRef != "" {
+		resp, err := d.client.GetSandbox(ctx, targetRemoteRef)
+		if err != nil {
+			if scalesandbox.IsNotFound(err) {
+				if remoteRef != "" {
+					d.mu.Lock()
+					if sbID != "" {
+						if _, exists := d.sandboxes[sbID]; !exists {
+							d.destroyed[sbID] = true
+						}
+					}
+					d.destroyed[targetRemoteRef] = true
+					d.mu.Unlock()
+					return sandboxdriver.DestroySandboxResp{SandboxID: defaultStr(sbID, targetRemoteRef), Destroyed: true}, nil
+				}
+				// Legacy arp: SandboxID path (empty RemoteRef): when GET returns 404, still issue
+				// DeleteSandbox so previously-owned 403 warning vs foreign-unowned 403 error semantics
+				// remain preserved on control planes where DELETE returns 403 on missing/foreign IDs.
+				resp = nil
+			} else {
+				return sandboxdriver.DestroySandboxResp{}, fmt.Errorf("verify sandbox %s before destroy: %w", targetRemoteRef, err)
+			}
+		}
+		if resp != nil {
+			if !d.matchesDriverScope(resp.Labels) {
+				return sandboxdriver.DestroySandboxResp{}, fmt.Errorf(
+					"destroy refused: ownership label mismatch for %s (tawl-driver=%q team=%q customer=%q product=%q)",
+					targetRemoteRef, resp.Labels["tawl-driver"], resp.Labels["team"], resp.Labels["customer"], resp.Labels["product"],
+				)
+			}
+			if sbID != "" && sbID != targetRemoteRef {
+				wantSB := sanitizeK8sLabelValue(sbID)
+				gotSB := resp.Labels["tawl-sandbox-id"]
+				if gotSB != wantSB {
+					return sandboxdriver.DestroySandboxResp{}, fmt.Errorf(
+						"destroy refused: ownership label mismatch for %s (tawl-sandbox-id=%q want=%q)",
+						targetRemoteRef, gotSB, wantSB,
+					)
+				}
+			}
+		}
+		if _, err := d.client.DeleteSandbox(ctx, targetRemoteRef); err != nil {
+			return sandboxdriver.DestroySandboxResp{}, fmt.Errorf("delete sandbox %s: %w", targetRemoteRef, err)
+		}
+		d.mu.Lock()
+		if sbID != "" {
+			if _, exists := d.sandboxes[sbID]; !exists {
+				d.destroyed[sbID] = true
+			}
+		}
+		d.destroyed[targetRemoteRef] = true
+		d.mu.Unlock()
+		return sandboxdriver.DestroySandboxResp{SandboxID: defaultStr(sbID, targetRemoteRef), Destroyed: true}, nil
+	}
+
 	d.mu.Lock()
 	if _, exists := d.sandboxes[sbID]; !exists {
 		d.destroyed[sbID] = true

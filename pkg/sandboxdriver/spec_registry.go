@@ -77,6 +77,15 @@ var protocolMethods = []MethodSpec{
 		Errors:     []string{"InvalidParams", "Internal"},
 	},
 	{
+		Name:       MethodSandboxList,
+		Direction:  DirectionClientToServer,
+		Summary:    "List driver-managed remote sandboxes in the driver's configured scope.",
+		ParamsType: ListSandboxesReq{},
+		ResultType: ListSandboxesResp{},
+		Errors:     []string{"InvalidParams", "NotSupported", "Internal"},
+		Capability: "sandbox_list",
+	},
+	{
 		Name:       MethodSandboxSuspend,
 		Direction:  DirectionClientToServer,
 		Summary:    "Suspend a running sandbox.",

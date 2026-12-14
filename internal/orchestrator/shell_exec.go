@@ -469,11 +469,33 @@ func (o *Orchestrator) ExecAgent(ctx context.Context, req ExecAgentRequest) (Exe
 	cwd := strings.TrimSpace(req.Cwd)
 
 	leaseID := "exec_kal_" + uuid.NewString()
+	leaseTTL := timeout + 30*time.Second
+	if leaseTTL < time.Duration(DefaultKeepAliveTTLSeconds)*time.Second {
+		leaseTTL = time.Duration(DefaultKeepAliveTTLSeconds) * time.Second
+	}
+
+	// Serialize taking the live-exec slot + keep-awake lease under agentReconcileLock
+	// against sleepIdleAgent so an idle sleep pass can NEVER race and destroy the sandbox
+	// after ExecAgent has begun admission. Respect ctx while waiting for the lock and
+	// re-validate target state after acquiring it in case sleep/retire/hold ran while waiting.
+	agentMu := o.agentReconcileLock(agt.ID)
+	if err := agentMu.LockContext(ctx); err != nil {
+		return ExecAgentResult{}, err
+	}
+	if detail2, fence2, entry2, verr := o.validateShellExecTarget(req.AgentID); verr != nil {
+		agentMu.Unlock()
+		return ExecAgentResult{}, verr
+	} else {
+		detail, fence, entry = detail2, fence2, entry2
+		agt = detail.Agent
+		env = *detail.Environment
+	}
 	o.mu.Lock()
 	// Q1(c): refuse new execs once orchestrator shutdown has begun so a late exec cannot
 	// race shutdownRemoteSandboxes' final snapshot and destroy!
 	if o.stopping {
 		o.mu.Unlock()
+		agentMu.Unlock()
 		return ExecAgentResult{}, fmt.Errorf("orchestrator is shutting down: %w", context.Canceled)
 	}
 	if o.activeExecs == nil {
@@ -481,12 +503,8 @@ func (o *Orchestrator) ExecAgent(ctx context.Context, req ExecAgentRequest) (Exe
 	}
 	o.activeExecs[agt.ID]++
 	o.mu.Unlock()
-
-	leaseTTL := timeout + 30*time.Second
-	if leaseTTL < time.Duration(DefaultKeepAliveTTLSeconds)*time.Second {
-		leaseTTL = time.Duration(DefaultKeepAliveTTLSeconds) * time.Second
-	}
 	o.acquireInternalKeepAlive(agt.ID, leaseID, "exec:"+actor, leaseTTL)
+	agentMu.Unlock()
 
 	defer func() {
 		o.mu.Lock()

@@ -82,6 +82,9 @@ type Config struct {
 	DefaultRemoteSpec           string
 	RemoteIdleTimeout           time.Duration
 	DisableRemoteIdleTimeout    bool
+	OrphanScanInterval          time.Duration
+	DisableOrphanScan           bool
+	OrphanGracePeriod           time.Duration
 	RemoteReapBaseBackoff       time.Duration
 	RemoteReapMaxBackoff        time.Duration
 	AutoRetryBaseBackoff        time.Duration
@@ -124,11 +127,13 @@ type Orchestrator struct {
 	wakeQueue  *WakeQueue
 	dispatcher OutboxDispatcher
 
-	notifyCh         chan struct{}
-	outboxNotifyCh   chan struct{}
-	reapNotifyCh     chan struct{}
-	ticks            atomic.Int64
-	reapPendingDirty atomic.Bool
+	notifyCh           chan struct{}
+	outboxNotifyCh     chan struct{}
+	reapNotifyCh       chan struct{}
+	orphanScanNotifyCh chan struct{}
+	orphanScanMu       sync.Mutex
+	ticks              atomic.Int64
+	reapPendingDirty   atomic.Bool
 
 	mu                  sync.Mutex
 	inFlight            map[string]struct{}
@@ -142,15 +147,18 @@ type Orchestrator struct {
 	sandboxToAgent      map[string]string
 	bundleExecutors     map[string]executor.WorkspaceExecutor
 	deliberateReap      map[string]string
-	lostSandboxes       map[string]string
+	lostSandboxes       map[string]lostSandboxRecord
 	creatingRemote      map[string]struct{}
+	creatingSandboxRefs map[string]creatingSandboxRef
 	reapBackoff         map[string]remoteReapBackoff
-	agentReconcileLocks map[string]*sync.Mutex
+	agentReconcileLocks map[string]*agentMutex
 	keepAliveLeases     map[string]map[string]keepAliveEntry
 	prewarming          map[string]struct{}
 	activeShells        map[string]map[string]*AgentShell
 	activeExecs         map[string]int
 	snapshotCoords      map[string]*remoteSnapshotCoord
+	lastOrphanScanAt    time.Time
+	lastOrphanReaped    int
 	remoteWatchWG       sync.WaitGroup
 	eventHub            *agentEventHub
 
@@ -161,14 +169,21 @@ type Orchestrator struct {
 	stopOnce sync.Once
 
 	// Unexported test-only seams for mutant & fault-injection verification (never exported in Config).
-	testMutantSkipPersistPending       bool
-	testMutantDropR1ClosedGuard        bool
-	testMutantR2PendingAfterExec       bool
-	testMutantQ1SkipReplaceWorkLost    bool
-	testMutantQ1IgnoreTerminateUncover bool
-	testMutantAutoRetryDefiniteError   bool
-	testMutantMaxOnlyTurnSeq           bool
-	testSetPendingErrHook              atomic.Pointer[func(envID string, pending bool) error]
+	testMutantSkipPersistPending            bool
+	testMutantDropR1ClosedGuard             bool
+	testMutantR2PendingAfterExec            bool
+	testMutantQ1SkipReplaceWorkLost         bool
+	testMutantQ1IgnoreTerminateUncover      bool
+	testMutantSkipOrphanRunIDCheck          bool
+	testMutantSkipOrphanGraceCheck          bool
+	testMutantUnbindOnDriverLost            bool
+	testMutantSkipCreatingRemoteRef         bool
+	testMutantTerminateSkipDetachedRecovery bool
+	testMutantSwallowCollectRefAgentsErr    bool
+	testMutantAutoRetryDefiniteError        bool
+	testMutantMaxOnlyTurnSeq                bool
+	testSetPendingErrHook                   atomic.Pointer[func(envID string, pending bool) error]
+	testListRemoteAgentsForReconcileErrHook atomic.Pointer[func() error]
 }
 
 func (o *Orchestrator) setTestSetPendingErrHook(fn func(envID string, pending bool) error) {
@@ -267,6 +282,7 @@ func New(cfg Config) (*Orchestrator, error) {
 		notifyCh:           make(chan struct{}, 1),
 		outboxNotifyCh:     make(chan struct{}, 1),
 		reapNotifyCh:       make(chan struct{}, 1),
+		orphanScanNotifyCh: make(chan struct{}, 1),
 		inFlight:           make(map[string]struct{}),
 		held:               make(map[string]struct{}),
 		awake:              make(map[string]awakeHandle),
@@ -308,6 +324,9 @@ func New(cfg Config) (*Orchestrator, error) {
 		if o.reapPendingDirty.Load() {
 			o.notifyReap()
 		}
+		if len(o.remoteDrivers) > 0 {
+			o.notifyOrphanScan()
+		}
 		if userOnReady != nil {
 			userOnReady()
 		}
@@ -341,7 +360,7 @@ func (o *Orchestrator) Start(parent context.Context) {
 	ctx := o.ctx
 	o.mu.Unlock()
 
-	o.wg.Add(5)
+	o.wg.Add(6)
 	go func() { defer o.wg.Done(); o.leader.Run(ctx) }()
 	go func() { defer o.wg.Done(); o.runLoop(ctx, o.notifyCh, func() { _ = o.ReconcileOnce(ctx) }) }()
 	go func() {
@@ -351,6 +370,10 @@ func (o *Orchestrator) Start(parent context.Context) {
 	go func() {
 		defer o.wg.Done()
 		o.runReapLoop(ctx)
+	}()
+	go func() {
+		defer o.wg.Done()
+		o.runOrphanScanLoop(ctx)
 	}()
 	go func() {
 		defer o.wg.Done()
@@ -1045,17 +1068,25 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 			// Sandbox was deliberately reaped by RetireAgent/Terminate during the turn.
 			return
 		}
-		lossDetail, wasLost := o.consumeLostSandbox(liveSbID)
+		loss, wasLost := o.consumeLostSandbox(liveSbID)
 		if wasLost || o.LiveRemoteSandboxID(agent.ID) != liveSbID {
 			// Blocker 2: unexpected mid-turn sandbox loss MUST commit the turn as failed/interrupted
 			// and transition the agent to sleeping so the next Wake rehydrates from last_snapshot_id.
+			// B1: when loss is uncertain (driver_lost / StateUnknown), the remote sandbox may still
+			// be alive with unsnapshotted work — keep sandbox_id and remote_ref on the degraded row
+			// so reconcile/reattach can snapshot before destroying and orphan scan will never reap it.
+			lossDetail := loss.detail
 			if lossDetail == "" {
 				lossDetail = fmt.Sprintf("remote sandbox %s lost mid-turn", liveSbID)
 			}
 			_ = adp.Sleep(ctx, agent.ID)
 			o.clearAwake(agent.ID)
 			o.notifySessionEnded(sessionID)
-			_ = o.cfg.Store.UpdateEnvironmentBindingFenced(curFence(), remoteEnv.ID, "", "", "sleeping", lossDetail, finishNow)
+			if loss.uncertain && !o.testMutantUnbindOnDriverLost {
+				_ = o.cfg.Store.UpdateEnvironmentBindingFenced(curFence(), remoteEnv.ID, liveSbID, liveRef, "degraded", lossDetail, finishNow)
+			} else {
+				_ = o.cfg.Store.UpdateEnvironmentBindingFenced(curFence(), remoteEnv.ID, "", "", "sleeping", lossDetail, finishNow)
+			}
 
 			failed = true
 			taskStatus, outcomeLabel = store.TaskStatusFailed, "interrupted"

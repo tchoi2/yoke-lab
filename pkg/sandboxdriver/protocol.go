@@ -44,6 +44,7 @@ const (
 	MethodSandboxCreate  = "sandbox.create"
 	MethodSandboxStatus  = "sandbox.status"
 	MethodSandboxDestroy = "sandbox.destroy"
+	MethodSandboxList    = "sandbox.list"
 	MethodSandboxSuspend = "sandbox.suspend"
 	MethodSandboxResume  = "sandbox.resume"
 
@@ -78,6 +79,14 @@ const (
 	PathPolicyNone     = "none"
 	PathPolicyROMounts = "ro_mounts"
 	PathPolicyEnforced = "enforced"
+)
+
+// DriverRunIDOrigin values describe how a driver's tawl-driver-run ID was obtained.
+// Only randomly generated run IDs ("generated") are eligible for automatic orphan reaping;
+// operator-configured run IDs ("configured") are reported only to prevent cross-daemon collisions.
+const (
+	DriverRunIDOriginGenerated  = "generated"
+	DriverRunIDOriginConfigured = "configured"
 )
 
 // JSON-RPC 2.0 server-to-client notification method names.
@@ -358,6 +367,7 @@ type Capabilities struct {
 	Upload                    bool   `json:"upload"`
 	Download                  bool   `json:"download"`
 	Manifest                  bool   `json:"manifest,omitempty"`
+	SandboxList               bool   `json:"sandbox_list,omitempty"`
 	PTY                       bool   `json:"pty"`
 	SuspendResume             bool   `json:"suspend_resume"`
 	PushState                 bool   `json:"push_state"`
@@ -402,6 +412,8 @@ type HandshakeResp struct {
 	IsolationLevels      []string     `json:"isolation_levels"`
 	Capabilities         Capabilities `json:"capabilities"`
 	KeepaliveIntervalSec int          `json:"keepalive_interval_sec"`
+	DriverRunID          string       `json:"driver_run_id,omitempty"`
+	DriverRunIDOrigin    string       `json:"driver_run_id_origin,omitempty"`
 }
 
 // ResourceLimits conveys requested compute and storage limits to a remote sandbox.
@@ -433,6 +445,7 @@ type CreateSandboxReq struct {
 	Limits       ResourceLimits    `json:"limits,omitempty"`
 	Network      NetworkConfig     `json:"network,omitempty"`
 	Env          map[string]string `json:"env,omitempty"`
+	Labels       map[string]string `json:"labels,omitempty"`
 }
 
 // CreateSandboxResp reports the provisioned sandbox identity and realized isolation.
@@ -466,12 +479,35 @@ type StatusSandboxResp struct {
 // DestroySandboxReq tears down a remote sandbox cleanly (sandbox.destroy).
 type DestroySandboxReq struct {
 	SandboxID string `json:"sandbox_id"`
+	// RemoteRef optionally carries the driver-returned control-plane reference so a freshly
+	// restarted driver subprocess can tear down a remote sandbox (including terminal-state
+	// or orphaned sandboxes) after daemon restart.
+	RemoteRef string `json:"remote_ref,omitempty"`
 }
 
 // DestroySandboxResp acknowledges idempotent sandbox teardown.
 type DestroySandboxResp struct {
 	SandboxID string `json:"sandbox_id"`
 	Destroyed bool   `json:"destroyed"`
+}
+
+// ListSandboxesReq lists driver-managed remote sandboxes in the driver's configured scope (sandbox.list).
+type ListSandboxesReq struct {
+	Labels map[string]string `json:"labels,omitempty"`
+}
+
+// ListedSandbox describes one remote sandbox observed by sandbox.list.
+type ListedSandbox struct {
+	SandboxID string            `json:"sandbox_id"`
+	RemoteRef string            `json:"remote_ref"`
+	Status    string            `json:"status"`
+	CreatedAt time.Time         `json:"created_at"`
+	Labels    map[string]string `json:"labels,omitempty"`
+}
+
+// ListSandboxesResp returns remote sandboxes observed by sandbox.list.
+type ListSandboxesResp struct {
+	Sandboxes []ListedSandbox `json:"sandboxes,omitempty"`
 }
 
 // SuspendSandboxReq requests suspending a sandbox (sandbox.suspend).

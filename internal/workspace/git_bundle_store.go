@@ -20,11 +20,16 @@ import (
 )
 
 const (
-	defaultMaxBundleBytes      int64 = 64 * 1024 * 1024
-	defaultMaxDownloadBytes    int64 = 64 * 1024 * 1024
-	defaultMaxHistorySnapshots int   = 2
-	defaultUntrustedGitTimeout       = 15 * time.Second
-	hydrateBundleFilename            = ".tawl-hydrate.bundle"
+	defaultMaxBundleBytes   int64 = 64 * 1024 * 1024
+	defaultMaxDownloadBytes int64 = 64 * 1024 * 1024
+	// defaultMaxManifestEntries bounds the entry count passed explicitly on fs.manifest.
+	// Sized to fit inside the 48 MiB walk manifest / 64 MiB JSON-RPC frame budget
+	// (~150 bytes/entry JSON) while supporting 100k-300k-entry repos incrementally;
+	// repos exceeding the frame or entry cap cleanly fall back to full download.
+	defaultMaxManifestEntries  int = 300000
+	defaultMaxHistorySnapshots int = 2
+	defaultUntrustedGitTimeout     = 15 * time.Second
+	hydrateBundleFilename          = ".tawl-hydrate.bundle"
 )
 
 // GitBundleStoreConfig configures a remote Contract C3 GitBundleStore that
@@ -57,6 +62,9 @@ type GitBundleStoreConfig struct {
 	MaxBundleBytes int64
 	// MaxDownloadBytes bounds remote candidate download size (default 64 MiB).
 	MaxDownloadBytes int64
+	// MaxManifestEntries bounds fs.manifest entry count passed explicitly by the host
+	// (default 300000, matching the single-frame manifest budget; falls back on truncation or ErrLimitExceeded).
+	MaxManifestEntries int
 	// Now overrides the clock for deterministic timestamps in tests.
 	Now func() time.Time
 }
@@ -96,6 +104,9 @@ func NewGitBundleStore(cfg GitBundleStoreConfig) *GitBundleStore {
 	}
 	if cfg.MaxDownloadBytes <= 0 {
 		cfg.MaxDownloadBytes = defaultMaxDownloadBytes
+	}
+	if cfg.MaxManifestEntries <= 0 {
+		cfg.MaxManifestEntries = defaultMaxManifestEntries
 	}
 	if cfg.Now == nil {
 		cfg.Now = func() time.Time { return time.Now().UTC() }

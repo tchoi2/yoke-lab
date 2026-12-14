@@ -64,6 +64,14 @@ type ManifestHandler interface {
 	FSManifest(ctx context.Context, req FSManifestReq) (FSManifestResp, error)
 }
 
+// SandboxListHandler is an optional extension interface that a Handler may
+// implement to support the sandbox_list capability (sandbox.list).
+// Handlers that do not implement SandboxListHandler automatically return
+// ErrNotSupported (-32002) when sandbox.list is invoked.
+type SandboxListHandler interface {
+	ListSandboxes(ctx context.Context, req ListSandboxesReq) (ListSandboxesResp, error)
+}
+
 // ServerOption configures a Server instance.
 type ServerOption func(*Server)
 
@@ -366,6 +374,23 @@ func (s *Server) dispatch(ctx context.Context, msg WireMessage, notify Notifier)
 			return nil, perr
 		}
 		return s.handler.DestroySandbox(ctx, req)
+
+	case MethodSandboxList:
+		s.capsMu.RLock()
+		caps := s.handshakeCaps
+		s.capsMu.RUnlock()
+		if caps == nil || !caps.SandboxList {
+			return nil, ErrNotSupported
+		}
+		h, ok := s.handler.(SandboxListHandler)
+		if !ok {
+			return nil, ErrNotSupported
+		}
+		req, perr := decodeParams[ListSandboxesReq](msg.Params)
+		if perr != nil {
+			return nil, perr
+		}
+		return h.ListSandboxes(ctx, req)
 
 	case MethodSandboxSuspend:
 		req, perr := decodeParams[SuspendSandboxReq](msg.Params)

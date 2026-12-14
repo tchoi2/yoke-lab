@@ -143,6 +143,10 @@ func run(args []string) error {
 			return cmdAttach(args[1:])
 		case "status":
 			return cmdStatus(args[1:])
+		case "doctor":
+			return cmdDoctor(args[1:])
+		case "sandboxes", "sandbox":
+			return cmdSandboxes(args[1:])
 		case "approvals", "approval":
 			return cmdApprovals(args[1:])
 		case "specs", "spec":
@@ -798,6 +802,15 @@ func cmdServe(args []string) error {
 		return err
 	}
 	disableRemoteIdle := remoteIdleTimeout == 0
+	orphanScanInterval, err := cfg.Sandbox.OrphanScanIntervalDuration()
+	if err != nil {
+		return err
+	}
+	disableOrphanScan := orphanScanInterval == 0
+	orphanGracePeriod, err := cfg.Sandbox.OrphanGracePeriodDuration()
+	if err != nil {
+		return err
+	}
 
 	dstore, err := store.OpenDaemonStore(cfg.DaemonDBPath())
 	if err != nil {
@@ -898,6 +911,9 @@ func cmdServe(args []string) error {
 		DefaultRemoteSpec:        strings.TrimSpace(cfg.Sandbox.DefaultSpec),
 		RemoteIdleTimeout:        remoteIdleTimeout,
 		DisableRemoteIdleTimeout: disableRemoteIdle,
+		OrphanScanInterval:       orphanScanInterval,
+		DisableOrphanScan:        disableOrphanScan,
+		OrphanGracePeriod:        orphanGracePeriod,
 		MemoryRootDir:            filepath.Join(cfg.DataDir, "agent-memory"),
 		Provider:                 prov,
 		SpecIndex:                mgr.SpecIndex(),

@@ -292,6 +292,7 @@ func (h *fullDispatchStubHandler) Handshake(_ context.Context, _ sandboxdriver.H
 			Upload:                    true,
 			Download:                  true,
 			Manifest:                  true,
+			SandboxList:               true,
 			PTY:                       true,
 			SuspendResume:             true,
 			PushState:                 true,
@@ -318,6 +319,11 @@ func (h *fullDispatchStubHandler) SandboxStatus(_ context.Context, _ sandboxdriv
 func (h *fullDispatchStubHandler) DestroySandbox(_ context.Context, _ sandboxdriver.DestroySandboxReq) (sandboxdriver.DestroySandboxResp, error) {
 	h.record(sandboxdriver.MethodSandboxDestroy)
 	return sandboxdriver.DestroySandboxResp{SandboxID: "sb-1", Destroyed: true}, nil
+}
+
+func (h *fullDispatchStubHandler) ListSandboxes(_ context.Context, _ sandboxdriver.ListSandboxesReq) (sandboxdriver.ListSandboxesResp, error) {
+	h.record(sandboxdriver.MethodSandboxList)
+	return sandboxdriver.ListSandboxesResp{}, nil
 }
 
 func (h *fullDispatchStubHandler) SuspendSandbox(_ context.Context, _ sandboxdriver.SuspendSandboxReq) (sandboxdriver.SuspendSandboxResp, error) {
@@ -403,6 +409,7 @@ var (
 	_ sandboxdriver.Handler             = (*fullDispatchStubHandler)(nil)
 	_ sandboxdriver.StreamResumeHandler = (*fullDispatchStubHandler)(nil)
 	_ sandboxdriver.ManifestHandler     = (*fullDispatchStubHandler)(nil)
+	_ sandboxdriver.SandboxListHandler  = (*fullDispatchStubHandler)(nil)
 )
 
 func TestServerDispatchesAllRegistryClientMethods(t *testing.T) {

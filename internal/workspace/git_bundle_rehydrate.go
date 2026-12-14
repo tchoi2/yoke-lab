@@ -1052,6 +1052,102 @@ func collectKnownCommitTips(ctx context.Context, privateGitDir, objectFormat str
 	return tips
 }
 
+// verifyHistoryTipsReachableFromWorkspaceRefs checks that every remote history tip
+// (headOID and all remoteRefs) is reachable from THIS workspace's own history refs
+// (refs/tawl/hydrate-base, refs/tawl/snap-head/*, refs/tawl/snap-refs/*) inside
+// privateGitDir, rejecting unpinned loose objects or objects only referenced elsewhere.
+func verifyHistoryTipsReachableFromWorkspaceRefs(
+	ctx context.Context,
+	privateGitDir, objectFormat, headOID string,
+	remoteRefs []remoteRefInfo,
+	present map[string]string,
+) bool {
+	out, err := runGit(ctx, "", []string{"GIT_DIR=" + privateGitDir}, nil,
+		"for-each-ref",
+		"--format=%(objectname) %(objecttype) %(refname)",
+		hydrateBaseRefName,
+		"refs/tawl/snap-head",
+		"refs/tawl/snap-refs",
+	)
+	if err != nil {
+		return false
+	}
+
+	var wsRefs []string
+	wsTagOIDs := make(map[string]bool)
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) != 3 {
+			continue
+		}
+		oid := strings.ToLower(fields[0])
+		otype := fields[1]
+		refname := fields[2]
+		if !isValidHexOID(oid, objectFormat) {
+			continue
+		}
+		wsRefs = append(wsRefs, refname)
+		if otype == "tag" {
+			wsTagOIDs[oid] = true
+		}
+	}
+	if len(wsRefs) == 0 {
+		return false
+	}
+
+	seenCommit := make(map[string]bool, len(remoteRefs)+1)
+	commitTips := make([]string, 0, len(remoteRefs)+1)
+	addCommit := func(oid string) {
+		norm := strings.ToLower(strings.TrimSpace(oid))
+		if norm != "" && !seenCommit[norm] {
+			seenCommit[norm] = true
+			commitTips = append(commitTips, norm)
+		}
+	}
+	addCommit(headOID)
+
+	for _, rf := range remoteRefs {
+		switch present[rf.oid] {
+		case "commit":
+			addCommit(rf.oid)
+		case "tag":
+			if !wsTagOIDs[rf.oid] {
+				return false
+			}
+			peeled, perr := runGit(ctx, "", []string{"GIT_DIR=" + privateGitDir}, nil,
+				"rev-parse", "--verify", rf.oid+"^{commit}")
+			if perr != nil {
+				return false
+			}
+			peeledOID := strings.ToLower(strings.TrimSpace(string(peeled)))
+			if !isValidHexOID(peeledOID, objectFormat) {
+				return false
+			}
+			addCommit(peeledOID)
+		default:
+			return false
+		}
+	}
+
+	var stdinBuf bytes.Buffer
+	for _, tip := range commitTips {
+		stdinBuf.WriteString(tip)
+		stdinBuf.WriteByte('\n')
+	}
+	stdinBuf.WriteString("--not\n")
+	for _, ref := range wsRefs {
+		stdinBuf.WriteString(ref)
+		stdinBuf.WriteByte('\n')
+	}
+
+	revOut, rerr := runGit(ctx, "", []string{"GIT_DIR=" + privateGitDir}, stdinBuf.Bytes(),
+		"rev-list", "--max-count=1", "--stdin")
+	if rerr != nil {
+		return false
+	}
+	return strings.TrimSpace(string(revOut)) == ""
+}
+
 func sameRefMap(a, b map[string]string) bool {
 	if len(a) != len(b) {
 		return false
@@ -1203,6 +1299,12 @@ func (b *GitBundleStore) captureRemoteGitHistory(
 				break
 			}
 		}
+	}
+	// Verify every tip OID is reachable from THIS workspace's own history refs
+	// (refs/tawl/hydrate-base, refs/tawl/snap-head/*, refs/tawl/snap-refs/*),
+	// never merely an unpinned loose object or an object belonging to another ref.
+	if allKnown {
+		allKnown = verifyHistoryTipsReachableFromWorkspaceRefs(ctx, ws.privateGitDir, ws.objectFormat, headOID, remoteRefs, present)
 	}
 
 	if allKnown {

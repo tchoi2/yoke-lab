@@ -6,13 +6,15 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/tchoi2/tawl/internal/adapter"
 	"github.com/tchoi2/tawl/internal/store"
+	"golang.org/x/sync/errgroup"
 )
+
+const maxParallelRetireDrains = 8
 
 // ErrTurnMismatch is returned by Interrupt when a caller supplies a non-zero
 // expected_turn that does not match the agent's currently active turn.
@@ -286,7 +288,7 @@ func (o *Orchestrator) Terminate(ctx context.Context, agentID string) error {
 	// committed to snapshotBeforeTerminate!
 	o.cancelOpeningShellsForAgent(agt.ID, "agent_terminated")
 
-	var agentMu *sync.Mutex
+	var agentMu *agentMutex
 	if aid != "" {
 		agentMu = o.agentReconcileLock(aid)
 		agentMu.Lock()
@@ -323,9 +325,23 @@ func (o *Orchestrator) Terminate(ctx context.Context, agentID string) error {
 	// cancelOpeningShellsForAgent before locking agentMu.
 	o.closeShellsForAgent(agt.ID, "agent_terminated", true)
 	o.drainAndStopSnapshotCoord(ctx, agt.ID)
-	// Fix #4b: attempt a best-effort Zone 1 snapshot before forcefully destroying a live remote sandbox,
-	// recording any failure as a C6 agent event + durable outbox notice + env.LastError so lost work is visible.
-	snapErr, snapNotice := o.snapshotBeforeTerminate(ctx, agt)
+	// Fix #4b + T1: attempt a Zone 1 snapshot before forcefully destroying a remote sandbox
+	// (including reattaching a detached degraded/snapshot_pending sandbox after driver_lost).
+	// If a detached degraded/snapshot_pending sandbox cannot be snapshotted and is not confirmed
+	// dead, refuse Terminate without destroying it so unsnapshotted work is never silently lost.
+	snapErr, snapNotice, refuseErr := o.snapshotBeforeTerminate(ctx, agt)
+	if refuseErr != nil {
+		// Harness and shells have already been torn down above; keep o.awake and DB agent
+		// state consistent (sleeping) while preserving the degraded/bound remote sandbox intact.
+		o.clearAwake(agt.ID)
+		o.notifySessionEnded(agt.ActiveSessionID)
+		if fence, ok := o.leader.Fence(); ok && agt.State != store.AgentStateRetired {
+			o.checkLeaseLost(o.cfg.Store.TransitionAgentState(fence, agt.ID, store.AgentStateSleeping, "", nil, o.now()))
+		}
+		unlockAgentMu()
+		o.closeShellsForAgent(agt.ID, "agent_terminated", true)
+		return refuseErr
+	}
 	// R4: drain/release any coordinator created by a racing late exec during snapshotBeforeTerminate.
 	o.drainAndStopSnapshotCoord(ctx, agt.ID)
 	reapNote := ""
@@ -481,12 +497,26 @@ func (o *Orchestrator) prepareRetireWithTargets(ctx context.Context, agentID str
 		}
 	}
 
+	// Drain shells and snapshot coordinators in parallel bounded by an errgroup so
+	// cascading retires do not serialize up to N * shellExecSnapshotTimeout.
+	if len(targets) > 0 {
+		var drainGroup errgroup.Group
+		drainGroup.SetLimit(maxParallelRetireDrains)
+		for _, t := range targets {
+			tid := t.ID
+			drainGroup.Go(func() error {
+				o.closeShellsForAgent(tid, "agent_retired", true)
+				o.drainAndStopSnapshotCoord(ctx, tid)
+				return nil
+			})
+		}
+		_ = drainGroup.Wait()
+	}
+
 	targetIDs := make([]string, 0, len(targets))
 	for _, t := range targets {
 		targetIDs = append(targetIDs, t.ID)
 		o.resetAutoRetry(t.ID)
-		o.closeShellsForAgent(t.ID, "agent_retired", true)
-		o.drainAndStopSnapshotCoord(ctx, t.ID)
 		o.mu.Lock()
 		h, live := o.awake[t.ID]
 		_, inflight := o.inFlight[t.ID]

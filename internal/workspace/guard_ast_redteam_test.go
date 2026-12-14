@@ -34,7 +34,7 @@ func TestRedTeam_GuardAST_Bypass_ElidedCompositeLitInSliceArrayMap(t *testing.T)
 	}
 
 	bcfgFromArray := [1]GitBundleStoreConfig{
-		{nil, nil, "", "", "", nil, true, nil, nil, 0, 0, nil},
+		{nil, nil, "", "", "", nil, true, nil, nil, 0, 0, 0, nil},
 	}[0]
 	bst := NewGitBundleStore(bcfgFromArray)
 	if !bst.inner.allowUnfenced {

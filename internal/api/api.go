@@ -147,6 +147,7 @@ func (s *Server) rejectIngestTokens(next http.Handler) http.Handler {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/status", s.handleStatus)
+	mux.HandleFunc("GET /v1/sandboxes/orphans", s.handleOrphanSandboxes)
 	mux.HandleFunc("GET /v1/models", s.handleModels)
 	mux.HandleFunc("GET /v1/templates", s.handleTemplates)
 	mux.HandleFunc("GET /v1/providers", s.handleProviders)
@@ -368,6 +369,27 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *Server) handleOrphanSandboxes(w http.ResponseWriter, r *http.Request) {
+	if s.orch == nil {
+		writeJSON(w, http.StatusOK, orchestrator.OrphanScanReport{
+			Orphans: []orchestrator.OrphanSandbox{},
+		})
+		return
+	}
+	rep, err := s.orch.InspectOrphanSandboxes(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, fmt.Errorf("inspect orphan sandboxes: %s", scrubLogSecrets(err.Error())))
+		return
+	}
+	for i := range rep.Errors {
+		rep.Errors[i].Error = scrubLogSecrets(rep.Errors[i].Error)
+	}
+	for i := range rep.Orphans {
+		rep.Orphans[i].Reason = scrubLogSecrets(rep.Orphans[i].Reason)
+	}
+	writeJSON(w, http.StatusOK, rep)
 }
 
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
@@ -2650,6 +2672,12 @@ func (c *Client) Status(ctx context.Context) (sessionmanager.ManagerStatus, erro
 	var st sessionmanager.ManagerStatus
 	err := c.doJSON(ctx, http.MethodGet, "/v1/status", nil, &st)
 	return st, err
+}
+
+func (c *Client) ListOrphanSandboxes(ctx context.Context) (orchestrator.OrphanScanReport, error) {
+	var rep orchestrator.OrphanScanReport
+	err := c.doJSON(ctx, http.MethodGet, "/v1/sandboxes/orphans", nil, &rep)
+	return rep, err
 }
 
 func (c *Client) ListSessions(ctx context.Context, includeArchived bool) ([]store.SessionIndexRow, error) {

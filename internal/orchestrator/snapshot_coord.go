@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/tchoi2/tawl/internal/adapter"
 	"github.com/tchoi2/tawl/internal/store"
 	"github.com/tchoi2/tawl/internal/workspace"
 )
@@ -487,9 +488,10 @@ func (o *Orchestrator) runAsyncSnapshotWorker(c *remoteSnapshotCoord, sandboxID,
 
 		// S3: Inspect live sandbox tracking explicitly. NEVER falsely mark work covered
 		// when a sandbox disappears from memory (e.g. driver_lost/StateUnknown), and NEVER
-		// silently return while holding a lease when liveID != curSbID!
+		// silently hold the async-snapshot lease until terminate when untracked or replaced!
 		var snapErr error
 		allowRetry := true
+		releaseLeaseReason := ""
 		liveID := o.LiveRemoteSandboxID(c.agentID)
 		if liveID == "" {
 			if c.isClosed() {
@@ -514,13 +516,18 @@ func (o *Orchestrator) runAsyncSnapshotWorker(c *remoteSnapshotCoord, sandboxID,
 				return
 			}
 			// Sandbox is untracked (e.g. driver_lost / StateUnknown) while possibly still alive:
-			// leave coveredSeq unchanged AND leave B1 snapshot_pending=1 set!
+			// leave coveredSeq unchanged AND leave B1 snapshot_pending=1 set, and release the
+			// keep-awake lease with an explicit recorded reason + C6 event instead of holding
+			// it indefinitely until terminate.
 			snapErr = errors.New("remote sandbox is untracked (driver lost or state unknown); unsnapshotted changes preserved as pending")
+			allowRetry = false
+			releaseLeaseReason = "sandbox_untracked"
 		} else if curSbID != "" && liveID != curSbID {
 			// Sandbox was replaced before pending mutations on curSbID were verified:
-			// NEVER claim curSbID's mutations are covered and NEVER stall waiters for 30s!
+			// NEVER claim curSbID's mutations are covered and NEVER hold the lease or stall waiters!
 			snapErr = fmt.Errorf("remote sandbox changed from %q to %q before pending snapshot verified", curSbID, liveID)
 			allowRetry = false
+			releaseLeaseReason = "sandbox_replaced"
 		} else {
 			if curSbID == "" {
 				curSbID = liveID
@@ -657,6 +664,11 @@ func (o *Orchestrator) runAsyncSnapshotWorker(c *remoteSnapshotCoord, sandboxID,
 			}
 		}
 
+		var (
+			relID   string
+			relStop chan struct{}
+			relDone chan struct{}
+		)
 		now := o.now()
 		o.mu.Lock()
 		stopping := o.stopping || (o.ctx != nil && o.ctx.Err() != nil)
@@ -679,10 +691,46 @@ func (o *Orchestrator) runAsyncSnapshotWorker(c *remoteSnapshotCoord, sandboxID,
 			c.retryTimer = time.AfterFunc(delay, func() {
 				o.triggerDegradedSnapshotRetry(c, retrySbID, retryRef)
 			})
+		} else if releaseLeaseReason != "" {
+			c.cancelRetryTimerLocked()
+			c.nextRetryAt = time.Time{}
+			relID, relStop, relDone = c.takeAsyncLeaseForReleaseLocked()
 		}
-		c.broadcastLocked()
+		releasing := relID != "" || relStop != nil || relDone != nil
+		if !releasing {
+			c.broadcastLocked()
+		}
 		c.mu.Unlock()
+		if releasing {
+			o.releaseAsyncLease(c.agentID, relID, relStop, relDone)
+			o.recordSnapshotLeaseReleased(c.agentID, curSbID, curRef, releaseLeaseReason, snapErr.Error(), now)
+			c.mu.Lock()
+			c.broadcastLocked()
+			c.mu.Unlock()
+		}
 		return
+	}
+}
+
+func (o *Orchestrator) recordSnapshotLeaseReleased(agentID, sandboxID, remoteRef, reason, errDetail string, now time.Time) {
+	payload := map[string]any{
+		"agent_id":   agentID,
+		"sandbox_id": sandboxID,
+		"remote_ref": remoteRef,
+		"reason":     reason,
+		"error":      errDetail,
+	}
+	o.recordAuditEvent(agentID, "snapshot_lease_released", payload)
+	if o.cfg.EventSink != nil {
+		o.cfg.EventSink.EmitEvent(adapter.Event{
+			SchemaVersion: adapter.SchemaVersionC6,
+			Timestamp:     now,
+			Layer:         adapter.LayerWorkspace,
+			Type:          "remote.snapshot_lease_released",
+			AgentID:       agentID,
+			Trusted:       true,
+			Payload:       payload,
+		})
 	}
 }
 
@@ -698,6 +746,29 @@ func (o *Orchestrator) triggerDegradedSnapshotRetry(c *remoteSnapshotCoord, sand
 	o.mu.Unlock()
 
 	if o.LiveRemoteSandboxID(c.agentID) == "" {
+		// S3 follow-up: if the sandbox became untracked before the retry timer fired,
+		// release the async-snapshot lease with an explicit recorded reason + event
+		// rather than silently dropping the timer and holding the lease until terminate.
+		c.mu.Lock()
+		c.retryTimer = nil
+		c.nextRetryAt = time.Time{}
+		if c.closed || c.inFlight || c.turnPending || c.coveredSeq >= c.mutationSeq {
+			c.mu.Unlock()
+			return
+		}
+		relID, relStop, relDone := c.takeAsyncLeaseForReleaseLocked()
+		if c.lastErr == "" {
+			c.lastErr = "remote sandbox is untracked during degraded snapshot retry"
+		}
+		lastErr := c.lastErr
+		c.mu.Unlock()
+		if relID != "" || relStop != nil || relDone != nil {
+			o.releaseAsyncLease(c.agentID, relID, relStop, relDone)
+			o.recordSnapshotLeaseReleased(c.agentID, sandboxID, remoteRef, "sandbox_untracked_on_retry", lastErr, o.now())
+		}
+		c.mu.Lock()
+		c.broadcastLocked()
+		c.mu.Unlock()
 		return
 	}
 	c.mu.Lock()

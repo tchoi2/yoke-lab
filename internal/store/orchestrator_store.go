@@ -351,6 +351,16 @@ CREATE TABLE IF NOT EXISTS agent_holds (
     held_at            TEXT NOT NULL,
     heartbeat_at       TEXT NOT NULL
 );
+
+-- driver_runs is append-only and intentionally unpruned (tiny row footprint)
+-- so long-lived daemons never forget prior own-generated run IDs across restarts.
+CREATE TABLE IF NOT EXISTS driver_runs (
+    driver_name TEXT NOT NULL,
+    run_id      TEXT NOT NULL,
+    origin      TEXT NOT NULL DEFAULT 'configured',
+    created_at  TEXT NOT NULL,
+    PRIMARY KEY (driver_name, run_id)
+);
 `
 
 func migrateOrchestratorSchema(db *sql.DB) error {
@@ -408,6 +418,7 @@ func migrateOrchestratorSchema(db *sql.DB) error {
 		`ALTER TABLE agent_holds ADD COLUMN wrapper_start_time INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE agent_holds ADD COLUMN child_start_time INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE agent_holds ADD COLUMN pid_ns_inode TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE driver_runs ADD COLUMN origin TEXT NOT NULL DEFAULT 'configured'`,
 	}
 	for _, stmt := range postAlterStmts {
 		if _, err := db.Exec(stmt); err != nil {
@@ -3393,6 +3404,126 @@ func (d *DaemonStore) ListRemoteEnvironmentsWithErrors() ([]RemoteAgentEnvironme
 	}
 	defer rows.Close()
 	return scanRemoteAgentEnvironments(rows)
+}
+
+// ListAllRemoteEnvironments returns EVERY remote_sandbox row from the environments table
+// regardless of state (including retired, reap_pending, degraded, snapshot_pending, and
+// unmounted rows) so leftover-sandbox scans NEVER reap any sandbox referenced by any row.
+func (d *DaemonStore) ListAllRemoteEnvironments() ([]Environment, error) {
+	rows, err := d.db.Query(`
+		SELECT id, workspace_id, kind, root_path, driver_name, sandbox_id, remote_ref,
+		       egress_profile, repo_ref, last_snapshot_id, snapshot_pending, state, last_error,
+		       work_lost, work_lost_kind, work_lost_summary, work_lost_at, created_at, updated_at
+		FROM environments
+		WHERE kind = ?
+		ORDER BY created_at ASC, id ASC`,
+		EnvKindRemoteSandbox,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Environment{}
+	for rows.Next() {
+		var e Environment
+		var snapshotPendingInt, workLostInt int
+		if err := rows.Scan(
+			&e.ID, &e.WorkspaceID, &e.Kind, &e.RootPath, &e.DriverName, &e.SandboxID, &e.RemoteRef,
+			&e.EgressProfile, &e.RepoRef, &e.LastSnapshotID, &snapshotPendingInt, &e.State, &e.LastError,
+			&workLostInt, &e.WorkLostKind, &e.WorkLostSummary, &e.WorkLostAt, &e.CreatedAt, &e.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		e.SnapshotPending = snapshotPendingInt != 0
+		e.WorkLost = workLostInt != 0
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// RecordDriverRun idempotently persists a driver run ID (tawl-driver-run) and its origin
+// ("generated" vs "configured") used by this daemon so restarts and failover preserve
+// ownership. Unknown/empty origin defaults fail-closed to "configured" (never auto-reaped).
+func (d *DaemonStore) RecordDriverRun(driverName, runID, origin string, now time.Time) error {
+	driverName = strings.TrimSpace(driverName)
+	runID = strings.TrimSpace(runID)
+	if driverName == "" || runID == "" {
+		return nil
+	}
+	normOrigin := strings.ToLower(strings.TrimSpace(origin))
+	if normOrigin != "generated" {
+		normOrigin = "configured"
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	_, err := d.db.Exec(
+		`INSERT OR IGNORE INTO driver_runs (driver_name, run_id, origin, created_at) VALUES (?, ?, ?, ?)`,
+		driverName, runID, normOrigin, formatLeaseTime(now),
+	)
+	return err
+}
+
+// ListDriverRuns returns all persisted run IDs recorded for driverName (or across all
+// drivers when driverName is empty), ordered deterministically.
+func (d *DaemonStore) ListDriverRuns(driverName string) ([]string, error) {
+	driverName = strings.TrimSpace(driverName)
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if driverName == "" {
+		rows, err = d.db.Query(`SELECT DISTINCT run_id FROM driver_runs ORDER BY run_id ASC`)
+	} else {
+		rows, err = d.db.Query(`SELECT run_id FROM driver_runs WHERE driver_name = ? ORDER BY run_id ASC`, driverName)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []string{}
+	for rows.Next() {
+		var rid string
+		if err := rows.Scan(&rid); err != nil {
+			return nil, err
+		}
+		if rid != "" {
+			out = append(out, rid)
+		}
+	}
+	return out, rows.Err()
+}
+
+// ListReapableDriverRuns returns only randomly generated ("generated" origin) run IDs
+// recorded by this daemon for driverName (or across all drivers when driverName is empty).
+// Operator-configured run IDs are excluded so copied configs/env vars can never cause two
+// daemons to reap each other's sandboxes.
+func (d *DaemonStore) ListReapableDriverRuns(driverName string) ([]string, error) {
+	driverName = strings.TrimSpace(driverName)
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if driverName == "" {
+		rows, err = d.db.Query(`SELECT DISTINCT run_id FROM driver_runs WHERE origin = 'generated' ORDER BY run_id ASC`)
+	} else {
+		rows, err = d.db.Query(`SELECT run_id FROM driver_runs WHERE driver_name = ? AND origin = 'generated' ORDER BY run_id ASC`, driverName)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []string{}
+	for rows.Next() {
+		var rid string
+		if err := rows.Scan(&rid); err != nil {
+			return nil, err
+		}
+		if rid != "" {
+			out = append(out, rid)
+		}
+	}
+	return out, rows.Err()
 }
 
 func scanRemoteAgentEnvironments(rows *sql.Rows) ([]RemoteAgentEnvironment, error) {

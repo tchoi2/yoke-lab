@@ -60,7 +60,11 @@ type Config struct {
 	DisableGitWorkspace             bool   // Advertise git_workspace=false and reject as_git_bundle/include_git_internals with -32002.
 	OmitGitWorkspaceCapability      bool   // Omit capabilities.git_workspace (nil) to simulate legacy v1 drivers.
 	DisableManifest                 bool   // Disable manifest capability (rejects fs.manifest with -32002; exercises fallback to full fs.download).
+	DisableSandboxList              bool   // Disable sandbox_list capability (rejects sandbox.list with -32002).
 	EnableEgressCredentialInjection bool   // Advertise egress_credential_injection=true and accept delegate_egress_credentials=true.
+	RunID                           string // Optional driver run ID attached as tawl-driver-run label and reported in handshake.
+	RunIDOrigin                     string // Optional override for DriverRunIDOrigin ("generated" or "configured"); defaults from whether RunID was empty.
+	Now                             func() time.Time
 
 	// Fault injection controls for testing fail-closed Zone 1 supervision.
 	FaultStatusError     bool
@@ -129,6 +133,8 @@ type fakeSandbox struct {
 	homeDir                   string
 	tmpDir                    string
 	env                       map[string]string
+	labels                    map[string]string
+	createdAt                 time.Time
 	notify                    sandboxdriver.Notifier
 
 	mu      sync.Mutex
@@ -154,6 +160,7 @@ var (
 	_ sandboxdriver.Handler             = (*Driver)(nil)
 	_ sandboxdriver.StreamResumeHandler = (*Driver)(nil)
 	_ sandboxdriver.ManifestHandler     = (*Driver)(nil)
+	_ sandboxdriver.SandboxListHandler  = (*Driver)(nil)
 )
 
 // New creates a new fake sandbox driver instance.
@@ -172,6 +179,17 @@ func New(cfg Config) (*Driver, error) {
 	}
 	if cfg.StreamReplayCapacity <= 0 {
 		cfg.StreamReplayCapacity = defaultStreamReplayCapacity
+	}
+	if strings.TrimSpace(cfg.RunID) == "" {
+		cfg.RunID = "run-" + randomHex(8)
+		if strings.TrimSpace(cfg.RunIDOrigin) == "" {
+			cfg.RunIDOrigin = sandboxdriver.DriverRunIDOriginGenerated
+		}
+	} else if strings.TrimSpace(cfg.RunIDOrigin) == "" {
+		cfg.RunIDOrigin = sandboxdriver.DriverRunIDOriginConfigured
+	}
+	if cfg.Now == nil {
+		cfg.Now = func() time.Time { return time.Now().UTC() }
 	}
 	root := strings.TrimSpace(cfg.RootDir)
 	owned := false
@@ -251,6 +269,8 @@ func RunCLI(args []string, in io.Reader, out io.Writer, errOut io.Writer) error 
 	disableGitWorkspace := fs.Bool("disable-git-workspace", false, "Advertise git_workspace=false and reject as_git_bundle/include_git_internals with -32002")
 	omitGitWorkspace := fs.Bool("omit-git-workspace", false, "Omit capabilities.git_workspace (nil) to simulate legacy v1 drivers")
 	disableManifest := fs.Bool("disable-manifest", false, "Disable manifest capability (rejects fs.manifest with -32002)")
+	disableSandboxList := fs.Bool("disable-sandbox-list", false, "Disable sandbox_list capability (rejects sandbox.list with -32002)")
+	runID := fs.String("run-id", "", "Optional driver run ID reported in handshake and attached as tawl-driver-run label")
 	enableEgressCreds := fs.Bool("enable-egress-credential-injection", false, "Advertise egress_credential_injection=true and accept delegate_egress_credentials=true")
 	faultStatusErr := fs.Bool("fault-status-error", false, "Fault injection: return RPC error on sandbox.status")
 	faultStatusMalformed := fs.Bool("fault-status-malformed", false, "Fault injection: return invalid state on sandbox.status")
@@ -304,6 +324,8 @@ func RunCLI(args []string, in io.Reader, out io.Writer, errOut io.Writer) error 
 	cfg.DisableGitWorkspace = *disableGitWorkspace
 	cfg.OmitGitWorkspaceCapability = *omitGitWorkspace
 	cfg.DisableManifest = *disableManifest
+	cfg.DisableSandboxList = *disableSandboxList
+	cfg.RunID = strings.TrimSpace(*runID)
 	cfg.EnableEgressCredentialInjection = *enableEgressCreds
 	cfg.FaultStatusError = *faultStatusErr
 	cfg.FaultStatusMalformed = *faultStatusMalformed
@@ -346,6 +368,7 @@ func (d *Driver) Handshake(_ context.Context, req sandboxdriver.HandshakeReq) (s
 			Upload:                    true,
 			Download:                  true,
 			Manifest:                  !d.cfg.DisableManifest,
+			SandboxList:               !d.cfg.DisableSandboxList,
 			PTY:                       true,
 			SuspendResume:             d.cfg.SupportSuspendResume,
 			PushState:                 d.cfg.SupportPushState,
@@ -356,6 +379,8 @@ func (d *Driver) Handshake(_ context.Context, req sandboxdriver.HandshakeReq) (s
 			EgressCredentialInjection: d.cfg.EnableEgressCredentialInjection,
 		},
 		KeepaliveIntervalSec: d.cfg.KeepaliveIntervalSec,
+		DriverRunID:          d.cfg.RunID,
+		DriverRunIDOrigin:    d.cfg.RunIDOrigin,
 	}, nil
 }
 
@@ -416,6 +441,17 @@ func (d *Driver) CreateSandbox(_ context.Context, req sandboxdriver.CreateSandbo
 	}
 
 	cleanEnv, _ := sandboxdriver.SanitizeSandboxEnv(req.Env)
+	createdAt := d.cfg.Now().UTC()
+	sbLabels := map[string]string{
+		"tawl-driver":     "true",
+		"tawl-driver-run": d.cfg.RunID,
+		"tawl-sandbox-id": sbID,
+	}
+	for _, metaKey := range []string{"tawl-agent-id", "tawl-workspace-id", "tawl-env-id"} {
+		if v := strings.TrimSpace(req.Labels[metaKey]); v != "" {
+			sbLabels[metaKey] = v
+		}
+	}
 	sb := &fakeSandbox{
 		id:                        sbID,
 		remoteRef:                 "remote://" + d.cfg.DriverName + "/" + sbID,
@@ -427,6 +463,8 @@ func (d *Driver) CreateSandbox(_ context.Context, req sandboxdriver.CreateSandbo
 		homeDir:                   homeDir,
 		tmpDir:                    tmpDir,
 		env:                       cleanEnv,
+		labels:                    sbLabels,
+		createdAt:                 createdAt,
 		notify:                    notify,
 		state:                     sandboxdriver.StateRunning,
 		ptys:                      make(map[string]*fakePTY),
@@ -561,11 +599,32 @@ func (d *Driver) DestroySandbox(_ context.Context, req sandboxdriver.DestroySand
 		return sandboxdriver.DestroySandboxResp{}, errors.New("simulated sandbox destroy error")
 	}
 	id := strings.TrimSpace(req.SandboxID)
+	ref := strings.TrimSpace(req.RemoteRef)
 	d.mu.Lock()
 	sb, ok := d.sandboxes[id]
+	if !ok && ref != "" {
+		for candID, cand := range d.sandboxes {
+			if cand != nil && cand.remoteRef == ref {
+				if id != "" && candID != id {
+					d.mu.Unlock()
+					return sandboxdriver.DestroySandboxResp{}, fmt.Errorf(
+						"destroy refused: remote_ref %s is tracked under sandbox_id %q, not %q",
+						ref, candID, id,
+					)
+				}
+				sb = cand
+				id = candID
+				ok = true
+				break
+			}
+		}
+	}
 	if ok {
 		delete(d.sandboxes, id)
 		d.destroyed[id] = true
+		if sb.remoteRef != "" {
+			d.destroyed[sb.remoteRef] = true
+		}
 	}
 	d.mu.Unlock()
 
@@ -578,10 +637,93 @@ func (d *Driver) DestroySandbox(_ context.Context, req sandboxdriver.DestroySand
 			SandboxID:  sb.id,
 			State:      sandboxdriver.StateStopped,
 			Detail:     "destroyed",
-			ObservedAt: time.Now().UTC(),
+			ObservedAt: d.cfg.Now().UTC(),
 		})
 	}
 	return sandboxdriver.DestroySandboxResp{SandboxID: sb.id, Destroyed: true}, nil
+}
+
+// RunID returns the driver's configured tawl-driver-run identifier.
+func (d *Driver) RunID() string {
+	return d.cfg.RunID
+}
+
+// SeedSandboxForTest inserts a synthetic sandbox record directly into the fake driver
+// (for testing orphan scanning across run IDs, grace periods, and remote_ref teardown).
+func (d *Driver) SeedSandboxForTest(sbID, remoteRef, state string, createdAt time.Time, labels map[string]string) {
+	if strings.TrimSpace(state) == "" {
+		state = sandboxdriver.StateRunning
+	}
+	if strings.TrimSpace(remoteRef) == "" {
+		remoteRef = "remote://" + d.cfg.DriverName + "/" + sbID
+	}
+	lblCopy := make(map[string]string, len(labels))
+	for k, v := range labels {
+		lblCopy[k] = v
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.sandboxes[sbID] = &fakeSandbox{
+		id:        sbID,
+		remoteRef: remoteRef,
+		state:     state,
+		createdAt: createdAt.UTC(),
+		labels:    lblCopy,
+		ptys:      make(map[string]*fakePTY),
+		streams:   make(map[string]*fakePTY),
+	}
+	delete(d.destroyed, sbID)
+	delete(d.destroyed, remoteRef)
+}
+
+// ListSandboxes returns all currently tracked sandboxes in the fake driver matching req.Labels.
+func (d *Driver) ListSandboxes(_ context.Context, req sandboxdriver.ListSandboxesReq) (sandboxdriver.ListSandboxesResp, error) {
+	if d.cfg.DisableSandboxList {
+		return sandboxdriver.ListSandboxesResp{}, sandboxdriver.ErrNotSupported
+	}
+	d.mu.Lock()
+	out := make([]sandboxdriver.ListedSandbox, 0, len(d.sandboxes))
+	for _, sb := range d.sandboxes {
+		if sb == nil {
+			continue
+		}
+		matched := true
+		for k, want := range req.Labels {
+			if sb.labels[k] != want {
+				matched = false
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		sb.mu.Lock()
+		st := sb.state
+		sb.mu.Unlock()
+		lbls := make(map[string]string, len(sb.labels))
+		for k, v := range sb.labels {
+			lbls[k] = v
+		}
+		out = append(out, sandboxdriver.ListedSandbox{
+			SandboxID: sb.id,
+			RemoteRef: sb.remoteRef,
+			Status:    st,
+			CreatedAt: sb.createdAt,
+			Labels:    lbls,
+		})
+	}
+	d.mu.Unlock()
+
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		if out[i].RemoteRef != out[j].RemoteRef {
+			return out[i].RemoteRef < out[j].RemoteRef
+		}
+		return out[i].SandboxID < out[j].SandboxID
+	})
+	return sandboxdriver.ListSandboxesResp{Sandboxes: out}, nil
 }
 
 func (d *Driver) cleanupSandbox(sb *fakeSandbox) {

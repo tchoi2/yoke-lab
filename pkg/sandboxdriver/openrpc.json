@@ -75,6 +75,15 @@
           }
         },
         {
+          "name": "labels",
+          "schema": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          }
+        },
+        {
           "name": "limits",
           "schema": {
             "$ref": "#/components/schemas/ResourceLimits"
@@ -199,6 +208,13 @@
       "paramStructure": "by-name",
       "params": [
         {
+          "name": "remote_ref",
+          "schema": {
+            "description": "RemoteRef optionally carries the driver-returned control-plane reference so a freshly\nrestarted driver subprocess can tear down a remote sandbox (including terminal-state\nor orphaned sandboxes) after daemon restart.",
+            "type": "string"
+          }
+        },
+        {
           "name": "sandbox_id",
           "required": true,
           "schema": {
@@ -221,6 +237,42 @@
           "$ref": "#/components/errors/Internal"
         }
       ],
+      "x-direction": "client-to-server"
+    },
+    {
+      "name": "sandbox.list",
+      "summary": "List driver-managed remote sandboxes in the driver's configured scope.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "labels",
+          "schema": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "ListSandboxesResp",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/ListSandboxesResp"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/InvalidParams"
+        },
+        {
+          "$ref": "#/components/errors/NotSupported"
+        },
+        {
+          "$ref": "#/components/errors/Internal"
+        }
+      ],
+      "x-capability": "sandbox_list",
       "x-direction": "client-to-server"
     },
     {
@@ -1196,6 +1248,9 @@
           "push_state": {
             "type": "boolean"
           },
+          "sandbox_list": {
+            "type": "boolean"
+          },
           "stream_resume": {
             "type": "boolean"
           },
@@ -1226,6 +1281,12 @@
             "type": "array"
           },
           "env": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "labels": {
             "additionalProperties": {
               "type": "string"
             },
@@ -1308,6 +1369,10 @@
       "DestroySandboxReq": {
         "description": "DestroySandboxReq tears down a remote sandbox cleanly (sandbox.destroy).",
         "properties": {
+          "remote_ref": {
+            "description": "RemoteRef optionally carries the driver-returned control-plane reference so a freshly\nrestarted driver subprocess can tear down a remote sandbox (including terminal-state\nor orphaned sandboxes) after daemon restart.",
+            "type": "string"
+          },
           "sandbox_id": {
             "type": "string"
           }
@@ -1751,6 +1816,12 @@
           "capabilities": {
             "$ref": "#/components/schemas/Capabilities"
           },
+          "driver_run_id": {
+            "type": "string"
+          },
+          "driver_run_id_origin": {
+            "type": "string"
+          },
           "driver_version": {
             "type": "string"
           },
@@ -1837,6 +1908,61 @@
         "required": [
           "seq",
           "received_at"
+        ],
+        "type": "object"
+      },
+      "ListSandboxesReq": {
+        "description": "ListSandboxesReq lists driver-managed remote sandboxes in the driver's configured scope (sandbox.list).",
+        "properties": {
+          "labels": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          }
+        },
+        "type": "object"
+      },
+      "ListSandboxesResp": {
+        "description": "ListSandboxesResp returns remote sandboxes observed by sandbox.list.",
+        "properties": {
+          "sandboxes": {
+            "items": {
+              "$ref": "#/components/schemas/ListedSandbox"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "ListedSandbox": {
+        "description": "ListedSandbox describes one remote sandbox observed by sandbox.list.",
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "labels": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "remote_ref": {
+            "type": "string"
+          },
+          "sandbox_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sandbox_id",
+          "remote_ref",
+          "status",
+          "created_at"
         ],
         "type": "object"
       },

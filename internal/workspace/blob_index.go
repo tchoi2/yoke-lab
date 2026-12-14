@@ -400,15 +400,23 @@ func (b *GitBundleStore) captureRemoteTreeIncremental(
 		paths = []string{remoteWorkDir}
 	}
 
+	maxEntries := b.cfg.MaxManifestEntries
+	if maxEntries <= 0 {
+		maxEntries = defaultMaxManifestEntries
+	}
 	mResp, merr := mex.Manifest(ctx, executor.ManifestReq{
 		Paths:               paths,
 		IncludeGitInternals: true,
 		IgnoreDirs:          ws.ignoreInternalDirs,
+		MaxEntries:          maxEntries,
 	})
 	if merr != nil {
-		// Propagate hard security/transport/cancellation errors directly; fall back to full download
-		// only if manifest is unsupported.
-		if errors.Is(merr, executor.ErrNotSupported) || errors.Is(merr, sandboxdriver.ErrNotSupported) {
+		// Fall back cleanly to full download when fs.manifest is unsupported OR exceeded
+		// the driver's manifest frame/entry budget (ErrLimitExceeded), while continuing
+		// to propagate hard security/transport/cancellation errors directly.
+		if errors.Is(merr, executor.ErrNotSupported) ||
+			errors.Is(merr, sandboxdriver.ErrNotSupported) ||
+			errors.Is(merr, sandboxdriver.ErrLimitExceeded) {
 			return b.downloadAndHashRemote(ctx, ws, ex, remoteWorkDir)
 		}
 		return capturedTree{}, nil, fmt.Errorf("remote workspace manifest: %w", merr)

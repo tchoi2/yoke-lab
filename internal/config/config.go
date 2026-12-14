@@ -561,13 +561,25 @@ func (c Config) DaemonDBPath() string {
 // transitions to sleeping (after a verified Zone 1 snapshot).
 const DefaultSandboxIdleTimeout = 15 * time.Minute
 
+// DefaultSandboxOrphanScanInterval is the default cadence for the leader-only
+// leftover-sandbox cleanup scan.
+const DefaultSandboxOrphanScanInterval = 10 * time.Minute
+
+// DefaultSandboxOrphanGracePeriod is the default minimum sandbox age before an
+// unreferenced own-run sandbox may be reaped (protects in-flight creates).
+// Operators configuring a custom orphan_grace_period should keep it strictly
+// greater than the remote driver's sandbox create/ready timeout.
+const DefaultSandboxOrphanGracePeriod = 15 * time.Minute
+
 // SandboxConfig configures vendor-neutral out-of-process remote sandbox drivers
 // speaking tawl.sandbox.driver/v1.
 type SandboxConfig struct {
-	DefaultDriver string                `toml:"default_driver"`
-	DefaultSpec   string                `toml:"default_spec"`
-	IdleTimeout   string                `toml:"idle_timeout"`
-	Drivers       []SandboxDriverConfig `toml:"drivers"`
+	DefaultDriver      string                `toml:"default_driver"`
+	DefaultSpec        string                `toml:"default_spec"`
+	IdleTimeout        string                `toml:"idle_timeout"`
+	OrphanScanInterval string                `toml:"orphan_scan_interval"`
+	OrphanGracePeriod  string                `toml:"orphan_grace_period"`
+	Drivers            []SandboxDriverConfig `toml:"drivers"`
 }
 
 // SandboxDriverConfig defines a single [[sandbox.drivers]] entry mapping cleanly
@@ -627,6 +639,44 @@ func (s SandboxConfig) IdleTimeoutDuration() (time.Duration, error) {
 	return d, nil
 }
 
+// OrphanScanIntervalDuration parses SandboxConfig.OrphanScanInterval (default 10m when unset;
+// "0" / "off" / "false" / "disabled" returns 0 to disable periodic scanning).
+func (s SandboxConfig) OrphanScanIntervalDuration() (time.Duration, error) {
+	v := strings.TrimSpace(strings.ToLower(s.OrphanScanInterval))
+	if v == "" {
+		return DefaultSandboxOrphanScanInterval, nil
+	}
+	switch v {
+	case "0", "0s", "0m", "0h", "off", "false", "disabled":
+		return 0, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		return 0, fmt.Errorf("sandbox.orphan_scan_interval %q: %w", s.OrphanScanInterval, err)
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("sandbox.orphan_scan_interval %q must not be negative", s.OrphanScanInterval)
+	}
+	return d, nil
+}
+
+// OrphanGracePeriodDuration parses SandboxConfig.OrphanGracePeriod (default 15m when unset).
+// Must be a positive duration so in-flight creates always have a non-zero safety margin.
+func (s SandboxConfig) OrphanGracePeriodDuration() (time.Duration, error) {
+	v := strings.TrimSpace(strings.ToLower(s.OrphanGracePeriod))
+	if v == "" {
+		return DefaultSandboxOrphanGracePeriod, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		return 0, fmt.Errorf("sandbox.orphan_grace_period %q: %w", s.OrphanGracePeriod, err)
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("sandbox.orphan_grace_period %q must be positive", s.OrphanGracePeriod)
+	}
+	return d, nil
+}
+
 // ValidateSandboxConfig validates the [sandbox] configuration block statically
 // without spawning drivers or making network calls.
 func (c Config) ValidateSandboxConfig() error {
@@ -636,6 +686,12 @@ func (c Config) ValidateSandboxConfig() error {
 // Validate checks sandbox defaults and every [[sandbox.drivers]] entry statically.
 func (s SandboxConfig) Validate() error {
 	if _, err := s.IdleTimeoutDuration(); err != nil {
+		return err
+	}
+	if _, err := s.OrphanScanIntervalDuration(); err != nil {
+		return err
+	}
+	if _, err := s.OrphanGracePeriodDuration(); err != nil {
 		return err
 	}
 	if strings.ContainsRune(s.DefaultSpec, 0) {

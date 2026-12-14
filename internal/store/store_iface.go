@@ -107,6 +107,10 @@ type Store interface {
 	SetEnvironmentSnapshotPendingFenced(fence LeaderFence, envID string, pending bool, now time.Time) error
 	ListRemoteAgentsForReconcile() ([]RemoteAgentEnvironment, error)
 	ListRemoteEnvironmentsWithErrors() ([]RemoteAgentEnvironment, error)
+	ListAllRemoteEnvironments() ([]Environment, error)
+	RecordDriverRun(driverName, runID, origin string, now time.Time) error
+	ListDriverRuns(driverName string) ([]string, error)
+	ListReapableDriverRuns(driverName string) ([]string, error)
 	ReconcileRemoteAgentOnStartup(fence LeaderFence, agentID, envID string, now time.Time) error
 	MarkRemoteEnvironmentReapPending(fence LeaderFence, agentID, envID, lastErr string, now time.Time) error
 	MarkEnvironmentWorkLost(fence LeaderFence, envID, kind, summary string, now time.Time) error
