@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/adapter/agy"
 	"github.com/tchoi2/yoke/internal/authz"
 	"github.com/tchoi2/yoke/internal/store"
 	"golang.org/x/sync/errgroup"
@@ -184,7 +185,7 @@ func (o *Orchestrator) Steer(ctx context.Context, agentID, senderID, body, idemp
 }
 
 // Wake enqueues an immediate wake message for agentID and pokes the reconciler.
-func (o *Orchestrator) Wake(_ context.Context, req WakeRequest) (WakeResult, error) {
+func (o *Orchestrator) Wake(ctx context.Context, req WakeRequest) (WakeResult, error) {
 	agt, err := o.nonRetiredAgent(req.AgentID)
 	if err != nil {
 		return WakeResult{}, err
@@ -192,6 +193,18 @@ func (o *Orchestrator) Wake(_ context.Context, req WakeRequest) (WakeResult, err
 	wakeMode, body := firstNonEmpty(strings.TrimSpace(req.WakeMode), "auto"), strings.TrimSpace(req.Body)
 	targetHarness := strings.TrimSpace(req.TargetHarness)
 	lowMode := strings.ToLower(wakeMode)
+	if lowMode == "fresh" {
+		if p, ok := authz.PrincipalFromContext(ctx); ok && p.IsAgent() {
+			return WakeResult{}, fmt.Errorf("%w: agent principals may not invoke wake --mode fresh", authz.ErrForbidden)
+		}
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(req.SenderPrincipal)), "agent:") {
+			return WakeResult{}, fmt.Errorf("%w: agent principals may not invoke wake --mode fresh", authz.ErrForbidden)
+		}
+		if agt.Blocked && agt.BlockedKind == LaunchCauseAgyVersionUnsupported {
+			return WakeResult{}, fmt.Errorf("%w: agent %q is blocked by unsupported agy version; install pinned agy %s before waking",
+				agy.ErrAgyVersionUnsupported, agt.ID, agy.PinnedAgyVersion)
+		}
+	}
 	if req.SkipSnapshot && !req.ForceRecover {
 		return WakeResult{}, fmt.Errorf("skip_snapshot requires force_recover=true")
 	}

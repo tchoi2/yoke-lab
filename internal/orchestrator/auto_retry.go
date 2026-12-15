@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/adapter/agy"
 	"github.com/tchoi2/yoke/internal/executor"
 	"github.com/tchoi2/yoke/internal/sandbox"
 	"github.com/tchoi2/yoke/internal/spec"
@@ -21,15 +22,16 @@ import (
 
 // Canonical pre-turn launch_failed cause labels recorded in blocked_payload_json.
 const (
-	LaunchCauseDriverUnavailable = "driver_unavailable"
-	LaunchCauseLeaseHeld         = "lease_held"
-	LaunchCauseTransient         = "transient"
-	LaunchCausePermanent         = "permanent"
-	LaunchCauseBadSpec           = "bad_spec"
-	LaunchCauseInvalidParams     = "invalid_params"
-	LaunchCauseAuth              = "auth"
-	LaunchCauseQuota             = "quota"
-	LaunchCauseBudgetBlocked     = "budget_blocked"
+	LaunchCauseDriverUnavailable     = "driver_unavailable"
+	LaunchCauseLeaseHeld             = "lease_held"
+	LaunchCauseTransient             = "transient"
+	LaunchCausePermanent             = "permanent"
+	LaunchCauseBadSpec               = "bad_spec"
+	LaunchCauseInvalidParams         = "invalid_params"
+	LaunchCauseAuth                  = "auth"
+	LaunchCauseQuota                 = "quota"
+	LaunchCauseBudgetBlocked         = "budget_blocked"
+	LaunchCauseAgyVersionUnsupported = "agy_version_unsupported"
 )
 
 const (
@@ -70,6 +72,12 @@ func classifyPreTurnError(err error) (cause string, permanent bool) {
 		return LaunchCauseLeaseHeld, false
 	}
 	switch {
+	case errors.Is(err, workspace.ErrUntrustedHarnessConfig):
+		return workspace.BlockedKindUntrustedHarnessConfig, true
+
+	case errors.Is(err, agy.ErrAgyVersionUnsupported):
+		return LaunchCauseAgyVersionUnsupported, true
+
 	case errors.Is(err, store.ErrUntrackedModelBudgetBlocked),
 		errors.Is(err, store.ErrBudgetExceeded):
 		return LaunchCauseBudgetBlocked, true

@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/adapter/agy"
 	"github.com/tchoi2/yoke/internal/executor"
 	"github.com/tchoi2/yoke/internal/provider"
 	"github.com/tchoi2/yoke/internal/redact"
@@ -96,6 +97,7 @@ type Config struct {
 	SnapshotCoverageWaitTimeout time.Duration
 	AsyncSnapshotLeaseTTL       time.Duration
 	BundleStore                 *workspace.GitBundleStore
+	PlaceholderLedger           *workspace.PlaceholderLedger
 	MemoryRootDir               string
 	RemoteSnapshotHook          func(ctx context.Context, agentID, workspaceID string) error
 	ProcAlive                   func(pid int, expectedStartTime uint64) bool
@@ -358,6 +360,9 @@ func New(cfg Config) (*Orchestrator, error) {
 		o.wakeQueue.SeedActiveCounts(activeByRole)
 		// Recover any leftover local rewind backup directories before capturing crash-recovery snapshots.
 		o.reconcileLocalRewindBackupsOnStartup(o.now())
+		if o.cfg.PlaceholderLedger != nil {
+			_, _, _ = o.cfg.PlaceholderLedger.CleanupStale()
+		}
 		// Keep OnAcquire fast and bounded (well under leader LeaseTTL, where renewal is not running):
 		// 1. Reap prior-epoch daemon headless leases (DB-only).
 		// 2. Run bounded remote startup reconcile.
@@ -669,9 +674,14 @@ func (o *Orchestrator) ReconcileOnce(ctx context.Context) error {
 			if o.hasActiveHoldIntent(id, now) {
 				continue
 			}
+			freshRecovery := strings.EqualFold(strings.TrimSpace(agt.PendingRolloverMode), "fresh")
+			blockedByVersion := agt.Blocked && agt.BlockedKind == LaunchCauseAgyVersionUnsupported
+			blockedByRecoverable := agt.Blocked && (agt.BlockedKind == "launch_failed" || agt.BlockedKind == workspace.BlockedKindUntrustedHarnessConfig)
 			if agt.State != store.AgentStateActive &&
 				agt.State != store.AgentStateRescheduling &&
-				!(agt.Blocked && (agt.BlockedKind == "launch_failed" || agt.BlockedKind == BlockedKindCrashRecoveryStalled)) &&
+				!(agt.Blocked && agt.BlockedKind == BlockedKindCrashRecoveryStalled) &&
+				!blockedByVersion &&
+				(freshRecovery || !blockedByRecoverable) &&
 				o.hasEligibleImmediate(id, nowStr) {
 				wakeSet[id] = true
 			}
@@ -732,7 +742,11 @@ func (o *Orchestrator) ReconcileOnce(ctx context.Context) error {
 		if agt.Blocked && agt.BlockedKind == BlockedKindCrashRecoveryStalled {
 			continue
 		}
-		if agt.Blocked && agt.BlockedKind == "launch_failed" && !timerWakeSet[id] {
+		freshRecovery := strings.EqualFold(strings.TrimSpace(agt.PendingRolloverMode), "fresh")
+		if agt.Blocked && agt.BlockedKind == LaunchCauseAgyVersionUnsupported && !timerWakeSet[id] {
+			continue
+		}
+		if agt.Blocked && (agt.BlockedKind == "launch_failed" || agt.BlockedKind == workspace.BlockedKindUntrustedHarnessConfig) && !timerWakeSet[id] && !freshRecovery {
 			continue
 		}
 		if cnt, cerr := o.cfg.Store.CountQueuedInbox(id); cerr != nil || cnt == 0 {
@@ -1031,6 +1045,17 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 	}
 
 	turnHolderID := o.daemonHeadlessHolderID(curFence(), agent.ID)
+	var preTurnConfigScan workspace.HarnessConfigScanResult
+	if !isRemote && needsAgyWorkspaceConfigGate(agent.Harness) {
+		var gateErr error
+		preTurnConfigScan, gateErr = o.runPreTurnHarnessConfigGate(ctx, curFence(), agent, workDir, pol)
+		if gateErr != nil {
+			if ctx.Err() == nil {
+				o.handlePreTurnFailure(curFence(), agent, gateErr)
+			}
+			return
+		}
+	}
 	wakeResp, err := adp.StartOrWake(ctx, adapter.StartOrWakeReq{
 		AgentID: agent.ID, SessionID: sessionID, NativeSessionID: plan.nativeSessionID, HolderID: turnHolderID,
 		Title: agent.Name, WorkDir: workDir, WakeMode: plan.wakeMode, Policy: pol, BlockedEnv: plan.blockedEnv, Role: agent.Kind,
@@ -1247,6 +1272,7 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 		AgentID: agent.ID, TaskID: taskID, SessionID: sessionID, InboxBatch: batch,
 	}, sink)
 	if nsid := strings.TrimSpace(outcome.NativeSessionID); nsid != "" && nsid != wakeResp.NativeSessionID {
+		wakeResp.NativeSessionID = nsid
 		_ = o.cfg.Store.UpdateSessionNativeRef(curFence(), sessionID, nsid, o.now())
 		o.mu.Lock()
 		if cur, ok := o.awake[agent.ID]; ok {
@@ -1462,6 +1488,7 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 			}
 		}
 	} else if !isRemote {
+		o.runPostTurnHarnessConfigScan(ctx, curFence(), agent, adp, sessionID, taskID, workDir, pol, preTurnConfigScan, finishNow)
 		if snap, wsID, serr := o.snapshotLocalTurnBoundary(ctx, curFence(), agent); serr == nil && snap.SnapshotID != "" {
 			turnSnapID = snap.SnapshotID
 			turnWorkspaceID = wsID
@@ -1470,6 +1497,79 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 				syncExtraTasks()
 			}
 		}
+	}
+	if runErr != nil && errors.Is(runErr, workspace.ErrUntrustedHarnessConfig) {
+		recoveryCmd := fmt.Sprintf("yoke agents wake %s --mode fresh", agent.ID)
+		payload, _ := json.Marshal(map[string]any{
+			"kind":             workspace.BlockedKindUntrustedHarnessConfig,
+			"permanent":        true,
+			"cause":            workspace.BlockedKindUntrustedHarnessConfig,
+			"agent_id":         agent.ID,
+			"task_id":          taskID,
+			"recovery_mode":    "fresh",
+			"recovery_command": recoveryCmd,
+			"error":            runErr.Error(),
+		})
+		commitReq.State = store.AgentStateSleeping
+		commitReq.IdleWarmUntil = time.Time{}
+		commitReq.ScheduleIdleSleep = false
+		commitReq.Blocked = true
+		commitReq.BlockedKind = workspace.BlockedKindUntrustedHarnessConfig
+		commitReq.BlockedPayloadJSON = string(payload)
+		commitReq.BlockedAt = finishNow
+		commitReq.OutboxItems = append(commitReq.OutboxItems, store.OutboxItem{
+			Kind:        "blocked_notice",
+			DedupeKey:   fmt.Sprintf("%s:%s:%s", workspace.BlockedKindUntrustedHarnessConfig, agent.ID, taskID),
+			PayloadJSON: string(payload),
+		})
+		_, _ = o.cfg.Store.RecordAgentEvent(agent.ID, workspace.EventTypeUntrustedHarnessConfigBlocked, runErr.Error(), finishNow)
+		if o.cfg.EventSink != nil {
+			o.cfg.EventSink.EmitEvent(adapter.Event{
+				SchemaVersion: adapter.SchemaVersionC6,
+				Timestamp:     finishNow,
+				Layer:         adapter.LayerHarness,
+				Type:          workspace.EventTypeUntrustedHarnessConfigBlocked,
+				AgentID:       agent.ID,
+				TaskID:        taskID,
+				SessionID:     sessionID,
+				Harness:       agent.Harness,
+				Trusted:       true,
+				Payload: map[string]any{
+					"error":            runErr.Error(),
+					"recovery_mode":    "fresh",
+					"recovery_command": recoveryCmd,
+				},
+			})
+		}
+		if adp != nil {
+			_ = adp.Sleep(ctx, agent.ID)
+		}
+		o.clearAwake(agent.ID)
+	} else if runErr != nil && errors.Is(runErr, agy.ErrAgyVersionUnsupported) {
+		payload, _ := json.Marshal(map[string]any{
+			"kind":      LaunchCauseAgyVersionUnsupported,
+			"permanent": true,
+			"cause":     LaunchCauseAgyVersionUnsupported,
+			"agent_id":  agent.ID,
+			"task_id":   taskID,
+			"error":     runErr.Error(),
+		})
+		commitReq.State = store.AgentStateSleeping
+		commitReq.IdleWarmUntil = time.Time{}
+		commitReq.ScheduleIdleSleep = false
+		commitReq.Blocked = true
+		commitReq.BlockedKind = LaunchCauseAgyVersionUnsupported
+		commitReq.BlockedPayloadJSON = string(payload)
+		commitReq.BlockedAt = finishNow
+		commitReq.OutboxItems = append(commitReq.OutboxItems, store.OutboxItem{
+			Kind:        "blocked_notice",
+			DedupeKey:   fmt.Sprintf("%s:%s:%s", LaunchCauseAgyVersionUnsupported, agent.ID, taskID),
+			PayloadJSON: string(payload),
+		})
+		if adp != nil {
+			_ = adp.Sleep(ctx, agent.ID)
+		}
+		o.clearAwake(agent.ID)
 	}
 	o.preserveOpenBlocked(&commitReq, agent.ID, finishNow)
 	var scheduleNextAfterIntegrityRecycle bool
@@ -1834,7 +1934,13 @@ func (o *Orchestrator) handlePreTurnFailureInternal(fence store.LeaderFence, age
 	}
 
 	taskID := "launch_" + uuid.NewString()
-	if agent.FoundingTaskID != "" {
+	for _, it := range promptItems {
+		if tid := strings.TrimSpace(it.TaskID); tid != "" {
+			taskID = tid
+			break
+		}
+	}
+	if strings.HasPrefix(taskID, "launch_") && agent.FoundingTaskID != "" {
 		if ft, terr := o.cfg.Store.GetTask(agent.FoundingTaskID); terr == nil && ft.Status == store.TaskStatusQueued {
 			taskID = ft.ID
 			if ft.Prompt != "" {
@@ -1863,22 +1969,68 @@ func (o *Orchestrator) handlePreTurnFailureInternal(fence store.LeaderFence, age
 	if permanent {
 		prefix = "launch failed (permanent): "
 	}
+	blockedKind := "launch_failed"
+	var blockedPayload []byte
+	var untrustedErr *workspace.UntrustedHarnessConfigError
+	if errors.As(launchErr, &untrustedErr) || errors.Is(launchErr, workspace.ErrUntrustedHarnessConfig) {
+		blockedKind = workspace.BlockedKindUntrustedHarnessConfig
+		prefix = ""
+		var paths, modified []string
+		var trustOptIn bool
+		if untrustedErr != nil {
+			paths = untrustedErr.Paths
+			modified = untrustedErr.ModifiedPaths
+			trustOptIn = untrustedErr.TrustOptIn
+		}
+		blockedPayload, _ = json.Marshal(map[string]any{
+			"kind":           blockedKind,
+			"permanent":      true,
+			"cause":          cause,
+			"agent_id":       agent.ID,
+			"task_id":        taskID,
+			"paths":          paths,
+			"modified_paths": modified,
+			"trust_opt_in":   trustOptIn,
+			"error":          launchErr.Error(),
+		})
+		_, _ = o.cfg.Store.RecordAgentEvent(agent.ID, workspace.EventTypeUntrustedHarnessConfigBlocked, launchErr.Error(), now)
+		if o.cfg.EventSink != nil {
+			o.cfg.EventSink.EmitEvent(adapter.Event{
+				SchemaVersion: adapter.SchemaVersionC6,
+				Timestamp:     now,
+				Layer:         adapter.LayerHarness,
+				Type:          workspace.EventTypeUntrustedHarnessConfigBlocked,
+				AgentID:       agent.ID,
+				TaskID:        taskID,
+				SessionID:     agent.ActiveSessionID,
+				Harness:       agent.Harness,
+				Trusted:       true,
+				Payload: map[string]any{
+					"paths":          paths,
+					"modified_paths": modified,
+					"trust_opt_in":   trustOptIn,
+					"error":          launchErr.Error(),
+				},
+			})
+		}
+	} else {
+		blockedPayload, _ = json.Marshal(launchFailedPayload{
+			Kind:      "launch_failed",
+			Permanent: permanent,
+			Cause:     cause,
+			Driver:    driverName,
+			AgentID:   agent.ID,
+			TaskID:    taskID,
+			Error:     launchErr.Error(),
+		})
+	}
 	capped, _ := adapter.CapReport(prefix+launchErr.Error(), o.cfg.ReportCapBytes)
-	blockedPayload, _ := json.Marshal(launchFailedPayload{
-		Kind:      "launch_failed",
-		Permanent: permanent,
-		Cause:     cause,
-		Driver:    driverName,
-		AgentID:   agent.ID,
-		TaskID:    taskID,
-		Error:     launchErr.Error(),
-	})
 	outboxItems := o.buildTurnOutbox(agent, taskID, agent.ActiveSessionID, "failed", capped, true)
 	if err := o.cfg.Store.CommitTurnOutcome(fence, store.CommitTurnOutcomeReq{
 		AgentID:            agent.ID,
 		State:              store.AgentStateSleeping,
 		Blocked:            true,
-		BlockedKind:        "launch_failed",
+		BlockedKind:        blockedKind,
 		BlockedPayloadJSON: string(blockedPayload),
 		BlockedAt:          now,
 		OutboxItems:        outboxItems,

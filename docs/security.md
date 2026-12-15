@@ -339,6 +339,178 @@ Additional I1 residuals (not isolated without I2+):
 Note: `yoke acp` opens `session.db` directly as a human-only local developer
 tool and is not exposed to remote or agent callers.
 
+## Workspace Executable Harness Config Gate
+
+Some external harnesses (such as `agy`) automatically discover and execute
+workspace extension files (`hooks.json`, `mcp_config.json`, `plugins.json`,
+`plugins.txt`, `plugins/**`, and custom agent definitions under `agents/**`)
+under `.agents/`, `.agent/`, `_agents/`, and `_agent/`, as well as
+`plugins.json` and `plugins.txt` directly in walked directories from the
+working directory up to the VCS root. Because these extensions execute outside
+`--settings permissions.deny` and become a host supply-chain vector if promoted
+into the user's repository, `yoke` enforces a fail-closed gate across the turn
+and promotion lifecycle:
+
+- **Per-turn process isolation**: `agy` hot-reloads workspace `hooks.json` and
+  `mcp_config.json` mid-session across turns of a single process, so `yoke`
+  spawns one `agy` process per turn and resumes with `--conversation <id>`.
+- **Per-conversation custom main agent whitelist, DB integrity verification, and
+  PreToolUse deny hook (known limitation: no `agy` subagents)**: when starting a
+  new `agy` conversation, `yoke` generates a random 32-hex custom main agent
+  name and compiles a minimal native tool whitelist from the spec policy
+  (`read_file`, `write_file`, `edit_file`, `run_command`, `update_steps`,
+  dropping `run_command` when `command(*)` is denied, dropping
+  `write_file`/`edit_file`/`run_command` in `plan` mode, and omitting
+  `manage_task`, `define_subagent`, `invoke_subagent`, `manage_subagents`,
+  `swarm`, and `run_workflow`). `yoke` persists the random agent name and
+  compiled tool whitelist per conversation in Zone 1 `daemon.db`, writes
+  `$HOME/.gemini/config/agents/<name>.md` (`mainAgent: true`,
+  `inheritCustomizations: false`), and launches `agy --agent <name>`. Because
+  `agy` stores the agent definition inside `conversations/<id>.db` and ignores
+  `--agent` on resume, `yoke` keeps the custom agent name fixed per
+  conversation and checks two conditions before every resume:
+  - *Policy change or missing guard -> fresh conversation*: if a policy change
+    alters the compiled tool whitelist between turns, or if Zone 1 has no guard
+    record for a conversation ID (for example after an import, rehydrate, or
+    crash before guard persistence), `yoke` does not resume the old `agy`
+    conversation; instead it starts a fresh `agy` conversation with a new random
+    32-hex agent name and the new whitelist and emits an explicit
+    `harness.conversation_reset` event. Note that existing session exports
+    referencing the superseded `previous_conversation_id` dangle after a
+    conversation reset.
+  - *Version pin and resume integrity verification*: `yoke` pins the local `agy`
+    binary to version `1.5.31` (failing closed with `agy_version_unsupported` on
+    mismatch) so SQLite DDL and protobuf schema assumptions cannot silently
+    drift. After Turn 1 completes, `yoke` strictly verifies
+    `trajectory_metadata_blob` row `'main'` and pins its SHA-256 digest in Zone
+    1 `daemon.db`. Before every resume, `ScrubAndVerifyConversationDB` verifies
+    the Zone 1 guard's `agent_id` ownership, opens `conversations/<id>.db` with
+    `PRAGMA trusted_schema = OFF`, runs `PRAGMA wal_checkpoint(TRUNCATE)`
+    requiring `busy == 0` followed by `PRAGMA quick_check` requiring `"ok"`,
+    pins every `sqlite_master` table and index DDL to the exact `agy 1.5.31`
+    schema, verifies strictly one TEXT `'main'` row exists in
+    `trajectory_metadata_blob`, and validates the blob via the SHA-256 byte-pin
+    fast-path or (on pin absence or mismatch) a strict recursive protobuf
+    allowlist verifier (rejecting any unknown field, duplicate singular field,
+    non-builtin `NamedItem` pattern oneof, disallowed `AgentConfig` fields such
+    as MCP servers or custom tools, any agent-source URI differing from the
+    exact isolated `$HOME` agent file path, or byte mismatch between fields
+    `4.7.18` and `10.18`). Any violation fails closed and blocks the agent with
+    `blocked_kind = "untrusted_harness_config"` without spawning `agy`; human
+    or system principals can recover a tamper-blocked agent into a clean
+    conversation via `yoke agents wake <agent> --mode fresh` (or `--fresh`;
+    agent principals are denied `403`, and `agy_version_unsupported` blocks
+    cannot be bypassed by `--mode fresh`).
+  - *Second layer*: `yoke` writes an unconditional `PreToolUse` deny hook at
+    `$HOME/.gemini/config/hooks.json` (pointing to a read-only static script
+    outside `$HOME` and the workspace) matching
+    `define_subagent|invoke_subagent|manage_subagents|browser_subagent|swarm|run_workflow|schedule|send_message`,
+    emits `manage_task(*)` in `--settings` `permissions.deny` in `plan` mode and
+    whenever `command(*)` is denied, and adds literal-directory denies
+    `write_file(<HOME>/.gemini)` and `edit_file(<HOME>/.gemini)`. As a known
+    limitation, `yoke`'s `agy` harness intentionally disables `agy` subagents,
+    swarm, and workflow tools so a turn cannot trigger nested session-start
+    extension reloads (for example via branch-mode subagent worktrees).
+- **Jail read-only extension and worktree masks (I2+ `bwrap`)**: inside the
+  local `bwrap` jail, `yoke` mounts read-only masks over `.agents`, `.agent`,
+  `_agents`, `_agent`, `plugins.json`, and `plugins.txt` in the workspace and
+  any in-jail directories up to the VCS root, binds yoke's generated custom
+  main agent and hooks files read-only, and mounts an empty read-only tmpfs
+  mask over `$HOME/.gemini/antigravity-cli/worktrees` so branch/share worktrees
+  cannot be created inside the jail even if the tool whitelist and hook layer
+  were bypassed. When a workspace extension path does not yet exist on disk,
+  `yoke` durably records the path in a daemon-side fsynced placeholder ledger
+  under `<data_dir>/agy-mask-placeholders.json` (two-phase: pending entry
+  fsynced before creation, then exact device, inode, mode, and mtime fsynced
+  before launch), binds the temporary empty read-only mountpoint for the
+  duration of the turn, and removes it on exit. On daemon startup and before
+  every pre-turn scan, `yoke` sweeps stale ledgered placeholders only if they
+  are still strictly unchanged (same device/inode, non-symlink, exact
+  mode/mtime, empty dir or 0-byte regular file); any modified or non-ledgered
+  path is never removed and fails closed as untrusted. `yoke`'s workspace
+  scanner, snapshot, and diff ignore strictly unchanged ledgered placeholders;
+  in a host-attached repository, these temporary mountpoints remain visible to
+  host `git status` only while a turn is actively running. When
+  `execution.agy.trust_workspace_extensions = true`, existing base-verified
+  dotdirs are bound read-only (still unwritable inside the jail), while
+  missing dotdirs, `plugins.json`, and `plugins.txt` remain masked read-only.
+- **Pre-turn scan against Zone 1 baseline**: before every `agy` turn, `yoke`
+  walks from `cwd` up to the VCS root without following symlinks and inspects
+  all four extension dotdirs (including `agents/**` across all four spellings
+  so workspace agent files cannot shadow yoke's custom main agent) plus
+  `plugins.json` and `plugins.txt` in every walked directory. Base-file
+  verification reads exclusively from Zone 1's verified private bare git store
+  (never from the agent's own `.git` directory) with sanitized git environment
+  variables, disabled hooks/fsmonitor, and cryptographic blob-digest
+  verification; if the Zone 1 baseline cannot be resolved, verification fails
+  closed. `plugins.json`, `plugins.txt`, and `agents/**` are always refused,
+  even with opt-in. Any other extension file is allowed only when it is a
+  regular file byte-identical to the verified Zone 1 baseline AND the spec
+  explicitly sets `execution.agy.trust_workspace_extensions = true`.
+  Agent-created, modified, uncommitted, or symlinked extension files are never
+  trusted; any failure blocks the agent with
+  `blocked_kind = "untrusted_harness_config"`. Note that when a spec opts in to
+  `trust_workspace_extensions = true`, a trusted baseline `hooks.json` can still
+  invoke helper scripts inside the workspace that an agent modifies during a
+  turn.
+- **Post-turn scan**: after every turn, `yoke` rescans the workspace and
+  records a `harness.untrusted_config_detected` event if new or modified
+  extension files appeared.
+- **Isolated HOME allowlist and conversation DB scrub**: before every turn,
+  `yoke` wipes the agent's isolated `$HOME` without following symlinks,
+  preserving only
+  `.gemini/antigravity-cli/conversations/<pinned-id>.db{,-wal,-shm}` before
+  regenerating the per-conversation custom main agent and PreToolUse hook files.
+  Before resuming an existing conversation DB, `yoke` opens it with
+  `PRAGMA trusted_schema = OFF`, checkpoints WAL (`busy == 0`), pins every
+  `sqlite_master` table and index DDL to the exact `agy 1.5.31` schema (failing
+  closed on any trigger, view, virtual table, unexpected object, or altered
+  DDL), verifies `trajectory_metadata_blob` row `'main'` against Zone 1's
+  SHA-256 byte-pin and strict recursive protobuf allowlist, and scrubs
+  `steps.permissions` to `NULL` before a final `busy == 0` WAL checkpoint.
+  Session policy is written to a mode-`0600` `--settings` file outside both
+  `$HOME` and the workspace.
+- **Plan mode and subagent cost accounting**: when `permission_mode = "plan"`,
+  `yoke` omits mutating tools from the main agent's whitelist AND compiles
+  explicit `permissions.deny` rules blocking all mutating `agy` tools because
+  `agy --mode plan` has no effect while slash commands are disabled. As defense
+  in depth, if any subagent activity ever appears in the stream, `yoke` marks
+  the turn's usage record `cost_untracked = true` (`subagent_usage_unreported`)
+  because subagent gateway requests are not reported in the parent stream's
+  step usage.
+- **Diff and promote gate**: `yoke agents diff` labels matching extension paths
+  (including `plugins.json`, `plugins.txt`, and `agents/**`) as
+  `executable-harness-config`, and `yoke agents promote` refuses to promote
+  while any labeled path is in the diff unless `--allow-harness-config` is
+  explicitly passed.
+- **Residual threats and uncovered surfaces**:
+  - *Local Mode A gateway credential*: in local Mode A, the real
+    `AGY_LLM_GATEWAY_API_KEY` is passed into the local `bwrap` jail (the same
+    posture as local Claude Code; broker-side credential injection is a planned
+    follow-up).
+  - *Other conversation DB tables*: `yoke` pins the exact SQLite DDL of every
+    table in `conversations/<id>.db`, scrubs `steps.permissions`, and strictly
+    verifies `trajectory_metadata_blob` row `'main'`, but the contents of other
+    conversation tables (`executor_metadata`, `gen_metadata`,
+    `parent_references`, `battle_mode_infos`) are not content-checked.
+  - *Files not covered by the extension scanner*: `codeium.yaml` /
+    `.codeium.yml` (which `agy` searches upward to `/`), `.gemini/config.json`,
+    and prompt/context directories `.agents/{skills,rules,workflows}` are not
+    blocked by the executable extension gate (none executed shell commands
+    during verification).
+  - *Tool whitelist boundary*: without OS-level read-only masks (for example at
+    I1 or in environments without `bwrap`), the custom main-agent whitelist and
+    PreToolUse hook rely on `agy` honoring its own tool restrictions rather
+    than kernel enforcement.
+  - *Background-process race window and I1 limitation*: outside I2+ `bwrap`
+    read-only masks, a detached background process left running from a previous
+    turn could race the millisecond window between the pre-turn scan and `agy`
+    startup to plant an extension file just before `agy` reads it. At I1 (no OS
+    jail), a child detached via `setsid` survives process-group teardown and
+    reopens this race window; any planted file is still caught by the post-turn
+    scan, blocked on the next turn, and refused by `yoke agents promote`
+    without `--allow-harness-config`.
+
 ## Remote Mode B In-Sandbox Policy Boundary
 
 In remote Mode B (`claude-code` and `opencode` running inside an `I3`/`I4`

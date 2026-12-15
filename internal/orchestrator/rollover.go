@@ -14,7 +14,9 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/adapter/agy"
 	"github.com/tchoi2/yoke/internal/agentproc"
+	"github.com/tchoi2/yoke/internal/authz"
 	"github.com/tchoi2/yoke/internal/provider"
 	"github.com/tchoi2/yoke/internal/spec"
 	"github.com/tchoi2/yoke/internal/store"
@@ -125,7 +127,7 @@ func FormatUntrustedRolloverContext(charter, memoryExcerpt, summary string, capB
 
 // RequestRollover lazily flags an agent for rollover at its next wake without running any provider call.
 // If target_harness differs from agent.Harness, it validates fail-closed against sticky agents.spec_pin.
-func (o *Orchestrator) RequestRollover(_ context.Context, req RolloverRequest) (RolloverResult, error) {
+func (o *Orchestrator) RequestRollover(ctx context.Context, req RolloverRequest) (RolloverResult, error) {
 	agt, err := o.nonRetiredAgent(req.AgentID)
 	if err != nil {
 		return RolloverResult{}, err
@@ -133,6 +135,15 @@ func (o *Orchestrator) RequestRollover(_ context.Context, req RolloverRequest) (
 	mode, err := normalizeRolloverMode(req.Mode)
 	if err != nil {
 		return RolloverResult{}, err
+	}
+	if mode == "fresh" {
+		if p, ok := authz.PrincipalFromContext(ctx); ok && p.IsAgent() {
+			return RolloverResult{}, fmt.Errorf("%w: agent principals may not invoke rollover mode=fresh", authz.ErrForbidden)
+		}
+		if agt.Blocked && agt.BlockedKind == LaunchCauseAgyVersionUnsupported {
+			return RolloverResult{}, fmt.Errorf("%w: agent %q is blocked by unsupported agy version; install pinned agy %s before waking",
+				agy.ErrAgyVersionUnsupported, agt.ID, agy.PinnedAgyVersion)
+		}
 	}
 	target := firstNonEmpty(strings.TrimSpace(req.TargetHarness), agt.Harness)
 	if target != agt.Harness {

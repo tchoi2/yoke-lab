@@ -17,7 +17,7 @@ name = "coordinator"
 description = "Standing multi-owner coordinator role"
 
 [execution]
-harnesses = ["claude-code", "opencode", "yoke-native"]
+harnesses = ["agy", "claude-code", "opencode", "yoke-native"]
 default_model = "opus"
 min_isolation = "I0"
 may_spawn = true
@@ -85,7 +85,7 @@ name = "owner"
 description = "Durable feature or topic owner"
 
 [execution]
-harnesses = ["claude-code", "opencode", "yoke-native"]
+harnesses = ["agy", "claude-code", "opencode", "yoke-native"]
 default_model = "sonnet"
 min_isolation = "I2"
 may_spawn = true
@@ -160,7 +160,7 @@ name = "steward"
 description = "Standing area steward managing workers and scouts"
 
 [execution]
-harnesses = ["claude-code", "opencode", "yoke-native"]
+harnesses = ["agy", "claude-code", "opencode", "yoke-native"]
 default_model = "sonnet"
 min_isolation = "I2"
 may_spawn = true
@@ -232,7 +232,7 @@ name = "worker"
 description = "Focused leaf task execution worker"
 
 [execution]
-harnesses = ["claude-code", "opencode", "yoke-native"]
+harnesses = ["agy", "claude-code", "opencode", "yoke-native"]
 default_model = "sonnet"
 min_isolation = "I2"
 may_spawn = false
@@ -293,7 +293,7 @@ name = "scout"
 description = "Fast read-only research and query scout"
 
 [execution]
-harnesses = ["claude-code", "opencode", "yoke-native"]
+harnesses = ["agy", "claude-code", "opencode", "yoke-native"]
 default_model = "haiku"
 min_isolation = "I0"
 may_spawn = false
@@ -352,7 +352,7 @@ name = "reviewer"
 description = "Read-only code and design reviewer"
 
 [execution]
-harnesses = ["claude-code", "opencode", "yoke-native"]
+harnesses = ["agy", "claude-code", "opencode", "yoke-native"]
 default_model = "sonnet"
 min_isolation = "I0"
 may_spawn = false

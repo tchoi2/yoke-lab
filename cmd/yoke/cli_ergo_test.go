@@ -230,6 +230,13 @@ func TestCLIAgentErgonomicsVerbsDiffPatchRemoteSpawnAndOpen(t *testing.T) {
 	if gotWake.WakeMode != "fresh" {
 		t.Fatalf("unexpected wake req: %+v", gotWake)
 	}
+	gotWake = orchestrator.WakeRequest{}
+	if _, _, err := captureStdoutStderr(t, func() error { return run([]string{"agents", "wake", "my-worker", "--fresh"}) }); err != nil {
+		t.Fatalf("wake --fresh: %v", err)
+	}
+	if gotWake.WakeMode != "fresh" {
+		t.Fatalf("unexpected wake --fresh req: %+v", gotWake)
+	}
 	if _, _, err := captureStdoutStderr(t, func() error { return run([]string{"agents", "interrupt", "my-worker"}) }); err != nil {
 		t.Fatalf("interrupt: %v", err)
 	}

@@ -58,6 +58,7 @@ var CrossHarnessCredEnvVars = []string{
 	"GEMINI_API_KEY",
 	"GOOGLE_API_KEY",
 	"LOCAL_API_KEY",
+	"AGY_LLM_GATEWAY_API_KEY",
 	"YOKE_TOKEN",
 	"YOKE_AUTH_TOKEN",
 	"YOKE_SOCKET",

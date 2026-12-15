@@ -613,7 +613,7 @@ func (r *Registry) Specs() []provider.ToolSpec {
 					"template":   map[string]any{"type": "string"},
 					"model":      map[string]any{"type": "string", "description": modelHint},
 					"effort":     map[string]any{"type": "string", "description": "Optional reasoning effort (minimal|low|medium|high|xhigh); omit to inherit parent"},
-					"harness":    map[string]any{"type": "string", "enum": []string{"yoke-native", "claude-code", "opencode"}, "description": "Optional target harness for cross-harness managed worker delegation"},
+					"harness":    map[string]any{"type": "string", "enum": []string{"yoke-native", "claude-code", "opencode", "agy"}, "description": "Optional target harness for cross-harness managed worker delegation"},
 					"spec_ref":   map[string]any{"type": "string", "description": "Optional AgentSpec ref (e.g. 'worker', 'scout', 'reviewer') for managed worker delegation"},
 					"budget_usd": map[string]any{"type": "number", "description": "Optional USD budget carved from parent for managed worker delegation"},
 				},

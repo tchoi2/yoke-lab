@@ -92,6 +92,11 @@ type WorkspacePolicy struct {
 	DeniedPaths []string `toml:"denied_paths" json:"denied_paths,omitempty"`
 }
 
+// AgyExecutionPolicy declares agy-specific execution options.
+type AgyExecutionPolicy struct {
+	TrustWorkspaceExtensions bool `toml:"trust_workspace_extensions" json:"trust_workspace_extensions,omitempty"`
+}
+
 // ExecutionContract is the small, typed Layer B / Zone 1 + Zone 2 contract section (D3.3).
 type ExecutionContract struct {
 	Harnesses       []string             `toml:"harnesses" json:"harnesses,omitempty"`
@@ -105,6 +110,7 @@ type ExecutionContract struct {
 	BlockedRouting  BlockedRoutingPolicy `toml:"blocked_routing" json:"blocked_routing,omitempty"`
 	ContextPolicy   ContextPolicy        `toml:"context_policy" json:"context_policy,omitempty"`
 	WorkspacePolicy WorkspacePolicy      `toml:"workspace_policy" json:"workspace_policy,omitempty"`
+	Agy             AgyExecutionPolicy   `toml:"agy" json:"agy,omitempty"`
 	Egress          string               `toml:"egress" json:"egress,omitempty"`
 	Capabilities    []string             `toml:"capabilities" json:"capabilities,omitempty"`
 	HarnessVersion  string               `toml:"harness_version" json:"harness_version,omitempty"`

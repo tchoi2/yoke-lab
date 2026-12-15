@@ -56,12 +56,28 @@ func estimateOpenAICostUSD(wireModel string, inTok, cachedTok, outTok int) float
 	return cost
 }
 
+// EstimateCatalogCostUSD computes an estimated USD cost for known priced models
+// across the model catalog (Gemini, Claude, OpenAI). Unrecognized or unpriced
+// models return (0.0, false) so callers can mark the turn CostUntracked.
+func EstimateCatalogCostUSD(model string, inputTokens, cachedTokens, outputTokens int64) (float64, bool) {
+	if inputTokens < 0 {
+		inputTokens = 0
+	}
+	if cachedTokens < 0 {
+		cachedTokens = 0
+	}
+	if outputTokens < 0 {
+		outputTokens = 0
+	}
+	return estimateOpenAICost(model, int(inputTokens), int(cachedTokens), int(outputTokens))
+}
+
 // estimateOpenAICost computes an estimated USD cost for known priced model families.
 // Unrecognized/self-hosted model names return (0.0, false) instead of fabricating GPT-4.1 rates.
 func estimateOpenAICost(wireModel string, inTok, cachedTok, outTok int) (float64, bool) {
 	low := strings.ToLower(strings.TrimSpace(wireModel))
-	// Strip optional leading gateway vendor segment (e.g. "openai/gpt-5.4", "anthropic/claude-sonnet-4-6", "google/gemini-2.5-pro").
-	for _, prefix := range []string{"openai/", "anthropic/", "google/", "vertex/", "azure/"} {
+	// Strip optional leading gateway vendor segment (e.g. "openai/gpt-5.4", "anthropic/claude-sonnet-4-6", "google/gemini-2.5-pro", "gemini/gemini-2.5-pro").
+	for _, prefix := range []string{"openai/", "anthropic/", "google/", "gemini/", "vertex/", "azure/"} {
 		if strings.HasPrefix(low, prefix) {
 			low = strings.TrimPrefix(low, prefix)
 			break

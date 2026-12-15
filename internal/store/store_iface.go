@@ -136,6 +136,8 @@ type Store interface {
 	GetAgentHold(agentID string) (AgentHold, error)
 	ListAgentHolds() ([]AgentHold, error)
 	EnsureAgentSessionNativeRef(fence LeaderFence, agentID, harness, nativeSessionID string, now time.Time) (AgentSession, error)
+	UpsertAgyConversationGuard(guard AgyConversationGuard, now time.Time) error
+	GetAgyConversationGuard(convID string) (AgyConversationGuard, bool, error)
 	// Git worktree workspace registration and lookup.
 	EnsureWorktreeWorkspace(canonicalPath, name, branch string, now time.Time) (Workspace, bool, error)
 	EnsureWorktreeWorkspaceForOwner(canonicalPath, name, branch, ownerPrincipal string, now time.Time) (Workspace, bool, error)

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/adapter/agy"
 	"github.com/tchoi2/yoke/internal/adapter/claudecode"
 	"github.com/tchoi2/yoke/internal/adapter/native"
 	"github.com/tchoi2/yoke/internal/adapter/opencode"
@@ -19,6 +20,7 @@ const (
 	HarnessYokeNative = native.HarnessID
 	HarnessClaudeCode = claudecode.HarnessID
 	HarnessOpenCode   = opencode.HarnessID
+	HarnessAgy        = agy.HarnessID
 )
 
 // YokeNativeDescriptor returns the pure-data HarnessDescriptor for the Mode A native Go engine.
@@ -31,21 +33,27 @@ func OpenCodeDescriptor() adapter.HarnessDescriptor {
 	return opencode.Descriptor()
 }
 
+// AgyDescriptor returns the pure-data HarnessDescriptor for the Antigravity CLI (agy) harness.
+func AgyDescriptor() adapter.HarnessDescriptor {
+	return agy.Descriptor()
+}
+
 // DescriptorCatalog stores pure-data HarnessDescriptors keyed by harness_id (Q3.1).
 type DescriptorCatalog struct {
 	mu          sync.RWMutex
 	descriptors map[string]adapter.HarnessDescriptor
 }
 
-// DefaultDescriptorCatalog returns a catalog preloaded with yoke-native, claude-code, and opencode.
+// DefaultDescriptorCatalog returns a catalog preloaded with yoke-native, claude-code, opencode, and agy.
 func DefaultDescriptorCatalog() *DescriptorCatalog {
 	c := &DescriptorCatalog{
-		descriptors: make(map[string]adapter.HarnessDescriptor, 3),
+		descriptors: make(map[string]adapter.HarnessDescriptor, 4),
 	}
 	for _, d := range []adapter.HarnessDescriptor{
 		YokeNativeDescriptor(),
 		claudecode.Descriptor(),
 		OpenCodeDescriptor(),
+		AgyDescriptor(),
 	} {
 		c.descriptors[d.HarnessID] = d.Clone()
 	}
@@ -282,16 +290,17 @@ func Compile(sp IndexedSpec, desc adapter.HarnessDescriptor, overrides BoundedOv
 	}
 
 	profile := adapter.PolicyProfile{
-		Model:           sp.Spec.Execution.DefaultModel,
-		AuthMode:        authMode,
-		PermissionMode:  sp.Spec.Payload.PermissionMode,
-		AllowedTools:    allowedTools,
-		DisallowedTools: disallowedTools,
-		MCPConfigJSON:   mcpConfigJSON,
-		SettingsJSON:    settingsJSON,
-		ReportCapBytes:  sp.Spec.Execution.ContextPolicy.ReportCapBytes,
-		Trimmed:         sp.Spec.Payload.Trimmed,
-		Env:             env,
+		Model:                    sp.Spec.Execution.DefaultModel,
+		AuthMode:                 authMode,
+		PermissionMode:           sp.Spec.Payload.PermissionMode,
+		AllowedTools:             allowedTools,
+		DisallowedTools:          disallowedTools,
+		MCPConfigJSON:            mcpConfigJSON,
+		SettingsJSON:             settingsJSON,
+		ReportCapBytes:           sp.Spec.Execution.ContextPolicy.ReportCapBytes,
+		Trimmed:                  sp.Spec.Payload.Trimmed,
+		TrustWorkspaceExtensions: sp.Spec.Execution.Agy.TrustWorkspaceExtensions,
+		Env:                      env,
 	}
 
 	now := opts.Now

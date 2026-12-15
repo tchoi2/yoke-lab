@@ -90,6 +90,35 @@ func (s *GitWorktreeStore) HasWorkspace(workspaceID string) bool {
 	return err == nil
 }
 
+// BaselineInfo returns the immutable baseline commit OID recorded when workspaceID
+// was materialized (empty if the repository had no HEAD commit at materialize time).
+func (s *GitWorktreeStore) BaselineInfo(workspaceID string) (baseCommitOID string, ok bool) {
+	ws, err := s.getWorkspace(strings.TrimSpace(workspaceID))
+	if err != nil {
+		return "", false
+	}
+	rec, err := s.getSnapshot(ws.id, ws.baseSnapshotID)
+	if err != nil {
+		return "", false
+	}
+	return strings.TrimSpace(rec.meta.CommitOID), true
+}
+
+// InspectVerifiedBaseline cryptographically verifies the baseline snapshot recorded
+// when workspaceID was materialized and returns its Zone 1 private bare git dir,
+// baseline tree OID, and object format ("sha1" or "sha256").
+func (s *GitWorktreeStore) InspectVerifiedBaseline(ctx context.Context, workspaceID string) (privateGitDir, baseTreeOID, objectFormat string, err error) {
+	ws, err := s.getWorkspace(strings.TrimSpace(workspaceID))
+	if err != nil {
+		return "", "", "", err
+	}
+	priv, treeOID, objFmt, _, err := s.InspectVerifiedSnapshot(ctx, ws.id, ws.baseSnapshotID)
+	if err != nil {
+		return "", "", "", err
+	}
+	return priv, treeOID, objFmt, nil
+}
+
 // InspectVerifiedSnapshot cryptographically verifies snapshotID in workspaceID and returns
 // its Zone 1 private bare git dir, tree OID, object format, and commit OID.
 func (s *GitWorktreeStore) InspectVerifiedSnapshot(ctx context.Context, workspaceID, snapshotID string) (privateGitDir, treeOID, objectFormat, commitOID string, err error) {

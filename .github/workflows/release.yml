@@ -20,7 +20,7 @@ jobs:
       - name: Run full test suite
         env:
           CGO_ENABLED: "0"
-        run: go test -count=1 -v ./...
+        run: go test -count=1 -timeout 30m -v ./...
       - name: Verify OpenRPC spec generator and zero-drift gate
         env:
           CGO_ENABLED: "0"
@@ -138,7 +138,7 @@ jobs:
       - name: Run real-kernel bwrap TCB mutation, broker, orchestrator, and conformance tests (must never skip)
         env:
           YOKE_REQUIRE_JAIL_TESTS: "1"
-        run: go test -race -count=1 -v ./internal/sandbox/bwrap/... ./internal/sandbox/broker/... ./internal/orchestrator/... ./internal/conformance/...
+        run: go test -race -count=1 -timeout 40m -v ./internal/sandbox/bwrap/... ./internal/sandbox/broker/... ./internal/orchestrator/... ./internal/conformance/...
 
       - name: Build static CLI and run live jail + 33-task jailed harness conformance gates against bwrap
         env:

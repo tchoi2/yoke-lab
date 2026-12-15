@@ -1320,6 +1320,8 @@ func inferHarnessFromCommand(cmd string) string {
 		return "codex"
 	case c == "opencode":
 		return "opencode"
+	case c == "agy" || c == "antigravity":
+		return "agy"
 	case c == "yoke":
 		return "yoke"
 	case c == "aider":

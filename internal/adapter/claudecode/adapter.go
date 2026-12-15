@@ -437,6 +437,7 @@ func buildHeadlessEnv(extra map[string]string, extraBlocked []string, agentID, a
 		"GEMINI_API_KEY",
 		"GOOGLE_API_KEY",
 		"LOCAL_API_KEY",
+		"AGY_LLM_GATEWAY_API_KEY",
 	}, extraBlocked...)
 	return agentproc.SanitizeHarnessEnv(os.Environ(), extra, blocked, agentID, agentToken)
 }

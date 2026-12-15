@@ -456,7 +456,7 @@ func (s *GitWorktreeStore) Materialize(ctx context.Context, req MaterializeReq) 
 	}
 
 	// Hash the baseline working tree strictly into Zone 1's private object store.
-	captured, err := captureWorkingTree(ctx, absWorktree, privateGitDir, objectFormat, ignoreDirs, s.mut.DisableNoReplaceObjects)
+	captured, err := captureWorkingTreeWithLedger(ctx, absWorktree, privateGitDir, objectFormat, ignoreDirs, s.mut.DisableNoReplaceObjects, s.getPlaceholderLedger())
 	if err != nil {
 		cleanupOnErr()
 		return MountHandle{}, fmt.Errorf("capture baseline tree: %w", err)
@@ -1118,6 +1118,12 @@ func (s *GitWorktreeStore) diffInternal(ctx context.Context, req DiffReq, emitEv
 		}
 	}
 
+	for i := range changes {
+		if IsExecutableHarnessConfigChange(changes[i]) {
+			changes[i].Labels = append(changes[i].Labels, LabelExecutableHarnessConfig)
+		}
+	}
+
 	sortChanges(changes)
 	sortViolations(violations)
 	rep.Changes = changes
@@ -1263,6 +1269,30 @@ func (s *GitWorktreeStore) ExportGit(ctx context.Context, req ExportGitReq) (Exp
 	if diffRep.Blocked || len(diffRep.Violations) > 0 {
 		s.emitPromoteRejected(req.EventSink, diffRep, req.EventMeta)
 		return res, fmt.Errorf("%w: %d violation(s)", ErrPromotionRejected, len(diffRep.Violations))
+	}
+	if !req.AllowHarnessConfig {
+		var hcPaths []string
+		for _, ch := range diffRep.Changes {
+			if HasExecutableHarnessConfigLabel(ch) {
+				hcPaths = append(hcPaths, ch.Path)
+				diffRep.Violations = append(diffRep.Violations, Violation{
+					Path:    ch.Path,
+					OldPath: ch.OldPath,
+					Policy:  LabelExecutableHarnessConfig,
+					Action:  ch.Action,
+					Target:  ch.Target,
+					Detail:  "executable harness config path requires --allow-harness-config to promote",
+				})
+			}
+		}
+		if len(hcPaths) > 0 {
+			sortViolations(diffRep.Violations)
+			diffRep.Blocked = true
+			diffRep.Error = fmt.Sprintf("refusing to promote executable harness config path(s) [%s] without --allow-harness-config", strings.Join(hcPaths, ", "))
+			res.Diff = diffRep
+			s.emitPromoteRejected(req.EventSink, diffRep, req.EventMeta)
+			return res, fmt.Errorf("%w: %s", ErrPromotionRejected, diffRep.Error)
+		}
 	}
 	if strings.TrimSpace(diffRep.CandidateTreeOID) == "" {
 		diffRep.Blocked = true
@@ -1749,7 +1779,7 @@ func (s *GitWorktreeStore) captureSnapshot(ctx context.Context, ws *workspaceRec
 	if ws.privateGitDir == "" {
 		return nil, fmt.Errorf("workspace %q missing Zone 1 private object store", ws.id)
 	}
-	captured, err := captureWorkingTree(ctx, ws.worktreePath, ws.privateGitDir, ws.objectFormat, ws.ignoreInternalDirs, s.mut.DisableNoReplaceObjects)
+	captured, err := captureWorkingTreeWithLedger(ctx, ws.worktreePath, ws.privateGitDir, ws.objectFormat, ws.ignoreInternalDirs, s.mut.DisableNoReplaceObjects, s.getPlaceholderLedger())
 	if err != nil {
 		return nil, fmt.Errorf("capture working tree: %w", err)
 	}
@@ -2260,6 +2290,10 @@ func writeLooseGitBlob(gitDir, objectFormat string, data []byte) (string, error)
 // store (zero TOCTOU symlink following, zero host file exfiltration), and writes the immutable
 // git tree object.
 func captureWorkingTree(ctx context.Context, worktreePath, targetGitDir, objectFormat string, ignoreDirs []string, disableNoReplace bool) (capturedTree, error) {
+	return captureWorkingTreeWithLedger(ctx, worktreePath, targetGitDir, objectFormat, ignoreDirs, disableNoReplace, nil)
+}
+
+func captureWorkingTreeWithLedger(ctx context.Context, worktreePath, targetGitDir, objectFormat string, ignoreDirs []string, disableNoReplace bool, ledger *PlaceholderLedger) (capturedTree, error) {
 	fmtName, err := validateObjectFormat(objectFormat)
 	if err != nil {
 		return capturedTree{}, err
@@ -2307,6 +2341,11 @@ func captureWorkingTree(ctx context.Context, worktreePath, targetGitDir, objectF
 
 			// Root `.git` entry (dir, file, or symlink) is handled separately by captureGitInternals.
 			if rel == ".git" {
+				continue
+			}
+
+			// Ignore strictly unchanged bwrap extension-mask placeholders created by yoke.
+			if ledger != nil && ledger.IsUnchangedPlaceholder(filepath.Join(worktreePath, filepath.FromSlash(rel))) {
 				continue
 			}
 

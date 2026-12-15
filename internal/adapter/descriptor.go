@@ -77,16 +77,17 @@ func (d HarnessDescriptor) Validate() error {
 // PolicyProfile is the compiled Contract C7 handoff from Zone 1 to a Zone 3 adapter.
 // Zone 1 compiles launch policies; the adapter only executes them.
 type PolicyProfile struct {
-	Model           string            `json:"model,omitempty"`
-	AuthMode        string            `json:"auth_mode,omitempty"`
-	PermissionMode  string            `json:"permission_mode,omitempty"`
-	AllowedTools    []string          `json:"allowed_tools,omitempty"`
-	DisallowedTools []string          `json:"disallowed_tools,omitempty"`
-	MCPConfigJSON   string            `json:"mcp_config_json,omitempty"`
-	SettingsJSON    string            `json:"settings_json,omitempty"`
-	ReportCapBytes  int               `json:"report_cap_bytes,omitempty"`
-	Trimmed         bool              `json:"trimmed,omitempty"`
-	Env             map[string]string `json:"env,omitempty"`
+	Model                    string            `json:"model,omitempty"`
+	AuthMode                 string            `json:"auth_mode,omitempty"`
+	PermissionMode           string            `json:"permission_mode,omitempty"`
+	AllowedTools             []string          `json:"allowed_tools,omitempty"`
+	DisallowedTools          []string          `json:"disallowed_tools,omitempty"`
+	MCPConfigJSON            string            `json:"mcp_config_json,omitempty"`
+	SettingsJSON             string            `json:"settings_json,omitempty"`
+	ReportCapBytes           int               `json:"report_cap_bytes,omitempty"`
+	Trimmed                  bool              `json:"trimmed,omitempty"`
+	TrustWorkspaceExtensions bool              `json:"trust_workspace_extensions,omitempty"`
+	Env                      map[string]string `json:"env,omitempty"`
 }
 
 // LoadDescriptorOverride reads and validates a local JSON HarnessDescriptor override file (Q3.1).

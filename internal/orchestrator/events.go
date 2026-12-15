@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/tchoi2/yoke/internal/adapter"
 	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/workspace"
 )
 
 // AgentLifecyclePhase is the closed, typed enum of orchestrator lifecycle phases emitted
@@ -813,7 +814,7 @@ func deriveLifecyclePhaseFromDetail(d store.AgentDetail) AgentLifecyclePhase {
 	if d.Agent.Blocked && d.Agent.BlockedKind == "snapshot_failed" {
 		return PhaseDegraded
 	}
-	if d.Agent.Blocked && d.Agent.BlockedKind == "launch_failed" {
+	if d.Agent.Blocked && (d.Agent.BlockedKind == "launch_failed" || d.Agent.BlockedKind == workspace.BlockedKindUntrustedHarnessConfig) {
 		return PhaseError
 	}
 	switch d.Agent.State {

@@ -78,12 +78,13 @@ type DriverStatus struct {
 // PromoteWorkspaceReq configures promoting a remote agent's verified Zone 1 snapshot
 // back to the host git repository through the Layer 4 pre-promote diff gate.
 type PromoteWorkspaceReq struct {
-	TargetRef     string                 `json:"target_ref,omitempty"`
-	Format        workspace.ExportFormat `json:"format,omitempty"` // default "branch"
-	BundlePath    string                 `json:"bundle_path,omitempty"`
-	CommitMessage string                 `json:"commit_message,omitempty"`
-	AuthorName    string                 `json:"author_name,omitempty"`
-	AuthorEmail   string                 `json:"author_email,omitempty"`
+	TargetRef          string                 `json:"target_ref,omitempty"`
+	Format             workspace.ExportFormat `json:"format,omitempty"` // default "branch"
+	BundlePath         string                 `json:"bundle_path,omitempty"`
+	CommitMessage      string                 `json:"commit_message,omitempty"`
+	AuthorName         string                 `json:"author_name,omitempty"`
+	AuthorEmail        string                 `json:"author_email,omitempty"`
+	AllowHarnessConfig bool                   `json:"allow_harness_config,omitempty"`
 }
 
 type remoteDriverEntry struct {
@@ -2951,6 +2952,7 @@ func (o *Orchestrator) PromoteAgentWorkspace(ctx context.Context, agentID string
 		CommitMessage:       strings.TrimSpace(req.CommitMessage),
 		AuthorName:          strings.TrimSpace(req.AuthorName),
 		AuthorEmail:         strings.TrimSpace(req.AuthorEmail),
+		AllowHarnessConfig:  req.AllowHarnessConfig,
 		Fence:               workspace.FromLeaderFence(fence),
 		EventSink:           o.cfg.EventSink,
 		EventMeta: workspace.EventMeta{

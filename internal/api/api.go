@@ -22,6 +22,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/adapter/agy"
 	"github.com/tchoi2/yoke/internal/agentproc"
 	"github.com/tchoi2/yoke/internal/authz"
 	"github.com/tchoi2/yoke/internal/c9ingest"
@@ -1422,7 +1423,8 @@ func writeOrchestratorErr(w http.ResponseWriter, err error) {
 		errors.Is(err, store.ErrFanoutExceeded),
 		errors.Is(err, store.ErrBudgetExceeded),
 		errors.Is(err, store.ErrUntrackedModelBudgetBlocked),
-		errors.Is(err, orchestrator.ErrUnenforcedDeniedPaths):
+		errors.Is(err, orchestrator.ErrUnenforcedDeniedPaths),
+		errors.Is(err, agy.ErrAgyVersionUnsupported):
 		writeErr(w, http.StatusUnprocessableEntity, err)
 	case errors.Is(err, store.ErrSpawnRateLimited):
 		writeErr(w, http.StatusTooManyRequests, err)
@@ -1530,13 +1532,14 @@ type CreateAgentRequest struct {
 }
 
 type PromoteAgentRequest struct {
-	TargetRef     string                 `json:"target_ref,omitempty"`
-	Branch        string                 `json:"branch,omitempty"`
-	Format        workspace.ExportFormat `json:"format,omitempty"`
-	BundlePath    string                 `json:"bundle_path,omitempty"`
-	CommitMessage string                 `json:"commit_message,omitempty"`
-	AuthorName    string                 `json:"author_name,omitempty"`
-	AuthorEmail   string                 `json:"author_email,omitempty"`
+	TargetRef          string                 `json:"target_ref,omitempty"`
+	Branch             string                 `json:"branch,omitempty"`
+	Format             workspace.ExportFormat `json:"format,omitempty"`
+	BundlePath         string                 `json:"bundle_path,omitempty"`
+	CommitMessage      string                 `json:"commit_message,omitempty"`
+	AuthorName         string                 `json:"author_name,omitempty"`
+	AuthorEmail        string                 `json:"author_email,omitempty"`
+	AllowHarnessConfig bool                   `json:"allow_harness_config,omitempty"`
 }
 
 type PromoteErrorResponse struct {
@@ -1847,6 +1850,10 @@ func (s *Server) handleAgentWake(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, fmt.Errorf("%w: agent principals cannot invoke force_recover or skip_snapshot", authz.ErrForbidden))
 		return
 	}
+	if strings.EqualFold(strings.TrimSpace(req.WakeMode), "fresh") && p.IsAgent() {
+		writeErr(w, http.StatusForbidden, fmt.Errorf("%w: agent principals may not invoke wake --mode fresh", authz.ErrForbidden))
+		return
+	}
 	req.AgentID = id
 	req.SenderPrincipal = p.String()
 	res, err := s.orch.Wake(r.Context(), req)
@@ -1872,6 +1879,10 @@ func (s *Server) handleAgentRollover(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, err)
 			return
 		}
+	}
+	if strings.EqualFold(strings.TrimSpace(req.Mode), "fresh") && s.principalFromRequest(r).IsAgent() {
+		writeErr(w, http.StatusForbidden, fmt.Errorf("%w: agent principals may not invoke rollover mode=fresh", authz.ErrForbidden))
+		return
 	}
 	req.AgentID = id
 	res, err := s.orch.RequestRollover(r.Context(), req)
@@ -2693,12 +2704,13 @@ func (s *Server) handlePromoteAgentWorkspace(w http.ResponseWriter, r *http.Requ
 		bundlePath = confined
 	}
 	res, err := s.orch.PromoteAgentWorkspace(r.Context(), agentID, orchestrator.PromoteWorkspaceReq{
-		TargetRef:     targetRef,
-		Format:        req.Format,
-		BundlePath:    bundlePath,
-		CommitMessage: req.CommitMessage,
-		AuthorName:    req.AuthorName,
-		AuthorEmail:   req.AuthorEmail,
+		TargetRef:          targetRef,
+		Format:             req.Format,
+		BundlePath:         bundlePath,
+		CommitMessage:      req.CommitMessage,
+		AuthorName:         req.AuthorName,
+		AuthorEmail:        req.AuthorEmail,
+		AllowHarnessConfig: req.AllowHarnessConfig,
 	})
 	if err != nil {
 		if errors.Is(err, workspace.ErrPromotionRejected) {

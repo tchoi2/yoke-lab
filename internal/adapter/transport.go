@@ -25,13 +25,14 @@ const (
 
 // ProcessSpec configures launching a harness worker process over a HarnessTransport.
 type ProcessSpec struct {
-	Argv         []string
-	Env          map[string]string
-	WorkDir      string
-	AgentID      string
-	AgentToken   string
-	BlockedEnv   []string
-	SettingsJSON string
+	Argv                     []string
+	Env                      map[string]string
+	WorkDir                  string
+	AgentID                  string
+	AgentToken               string
+	BlockedEnv               []string
+	SettingsJSON             string
+	TrustWorkspaceExtensions bool
 	// InitialCredits optionally configures proc.spawn initial stdout credits for remote transports.
 	InitialCredits int
 }
@@ -142,6 +143,7 @@ var forbiddenRemoteEnvKeys = map[string]bool{
 	"TOGETHER_API_KEY":             true,
 	"FIREWORKS_API_KEY":            true,
 	"LOCAL_API_KEY":                true,
+	"AGY_LLM_GATEWAY_API_KEY":      true,
 	"OPENCODE_SERVER_PASSWORD":     true,
 	"OPENCODE_CONFIG":              true,
 	"OPENCODE_CONFIG_DIR":          true,

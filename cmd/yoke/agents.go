@@ -529,20 +529,28 @@ func writeAgentDiff(w io.Writer, rep workspace.DiffReport) {
 		fmt.Fprintln(w, "  (no changes)")
 	} else {
 		for _, ch := range rep.Changes {
+			labelSuffix := ""
+			if len(ch.Labels) > 0 {
+				safeLabels := make([]string, 0, len(ch.Labels))
+				for _, lbl := range ch.Labels {
+					safeLabels = append(safeLabels, sanitizeForTerminal(lbl))
+				}
+				labelSuffix = "  [" + strings.Join(safeLabels, ", ") + "]"
+			}
 			switch ch.Action {
 			case "add":
-				fmt.Fprintf(w, "  A  %s\n", sanitizeForTerminal(ch.Path))
+				fmt.Fprintf(w, "  A  %s%s\n", sanitizeForTerminal(ch.Path), labelSuffix)
 			case "modify":
-				fmt.Fprintf(w, "  M  %s\n", sanitizeForTerminal(ch.Path))
+				fmt.Fprintf(w, "  M  %s%s\n", sanitizeForTerminal(ch.Path), labelSuffix)
 			case "delete":
-				fmt.Fprintf(w, "  D  %s\n", sanitizeForTerminal(ch.Path))
+				fmt.Fprintf(w, "  D  %s%s\n", sanitizeForTerminal(ch.Path), labelSuffix)
 			case "rename":
-				fmt.Fprintf(w, "  R  %s -> %s\n", sanitizeForTerminal(ch.OldPath), sanitizeForTerminal(ch.Path))
+				fmt.Fprintf(w, "  R  %s -> %s%s\n", sanitizeForTerminal(ch.OldPath), sanitizeForTerminal(ch.Path), labelSuffix)
 			default:
 				if ch.Target != "" {
-					fmt.Fprintf(w, "  %s  %s -> %s\n", sanitizeForTerminal(ch.Action), sanitizeForTerminal(ch.Path), sanitizeForTerminal(ch.Target))
+					fmt.Fprintf(w, "  %s  %s -> %s%s\n", sanitizeForTerminal(ch.Action), sanitizeForTerminal(ch.Path), sanitizeForTerminal(ch.Target), labelSuffix)
 				} else {
-					fmt.Fprintf(w, "  %s  %s\n", sanitizeForTerminal(ch.Action), sanitizeForTerminal(ch.Path))
+					fmt.Fprintf(w, "  %s  %s%s\n", sanitizeForTerminal(ch.Action), sanitizeForTerminal(ch.Path), labelSuffix)
 				}
 			}
 		}
@@ -955,6 +963,7 @@ func cmdAgents(args []string) error {
 			res orchestrator.InboxDeliverResult
 			err error
 		)
+		sendStart := time.Now().UTC()
 		if *steerFlag {
 			res, err = cli.SteerAgentWithRequest(ctx, target, api.SteerAgentRequest{
 				SenderID:   "human",
@@ -1045,6 +1054,23 @@ func cmdAgents(args []string) error {
 				return nil
 			}
 			if detail.Agent.Blocked && settledTask == nil {
+				// If the agent was already blocked before this send, give the
+				// reconciler a brief window to evaluate the newly enqueued turn
+				// (which either clears Blocked or re-blocks with a fresh BlockedAt).
+				if waitTaskID != "" && detail.Agent.BlockedAt != "" && time.Since(sendStart) < 3*time.Second {
+					blockedTS, perr := time.Parse(time.RFC3339Nano, detail.Agent.BlockedAt)
+					if perr != nil {
+						blockedTS, perr = time.Parse(time.RFC3339, detail.Agent.BlockedAt)
+					}
+					if perr == nil && blockedTS.Before(sendStart.Add(-50*time.Millisecond)) {
+						select {
+						case <-waitCtx.Done():
+							return fmt.Errorf("timed out after %s waiting for agent %s to settle (state=%s)", waitDur, canonicalID, detail.Agent.State)
+						case <-ticker.C:
+							continue
+						}
+					}
+				}
 				if *asJSON {
 					b, _ := json.MarshalIndent(map[string]any{
 						"delivery": res,
@@ -1101,9 +1127,10 @@ func cmdAgents(args []string) error {
 		return nil
 
 	case "wake":
-		pos, flagArgs := splitPositionalAndFlags(args[1:], map[string]bool{"json": true, "force-recover": true, "skip-snapshot": true})
+		pos, flagArgs := splitPositionalAndFlags(args[1:], map[string]bool{"json": true, "fresh": true, "force-recover": true, "skip-snapshot": true})
 		fs := flag.NewFlagSet("agents wake", flag.ContinueOnError)
 		mode := fs.String("mode", "auto", "Wake mode: auto|resume|fresh")
+		fresh := fs.Bool("fresh", false, "Alias for --mode fresh (start a fresh conversation)")
 		forceRecover := fs.Bool("force-recover", false, "Clear crash_recovery_stalled block and trigger a fresh local crash recovery attempt")
 		skipSnapshot := fs.Bool("skip-snapshot", false, "With --force-recover, recover stalled local agent to sleeping without taking a Zone 1 snapshot")
 		asJSON := fs.Bool("json", false, "Output JSON")
@@ -1111,12 +1138,15 @@ func cmdAgents(args []string) error {
 			return err
 		}
 		if len(pos) < 1 || strings.TrimSpace(pos[0]) == "" {
-			return fmt.Errorf("usage: yoke agents wake <target> [--mode auto|resume|fresh] [--force-recover [--skip-snapshot]] [--json]")
+			return fmt.Errorf("usage: yoke agents wake <target> [--mode auto|resume|fresh] [--fresh] [--force-recover [--skip-snapshot]] [--json]")
 		}
 		if *skipSnapshot && !*forceRecover {
 			return fmt.Errorf("--skip-snapshot requires --force-recover")
 		}
 		wakeMode := strings.ToLower(strings.TrimSpace(*mode))
+		if *fresh {
+			wakeMode = "fresh"
+		}
 		switch wakeMode {
 		case "", "auto", "resume", "fresh", "rollover:summary":
 		default:
@@ -1226,13 +1256,14 @@ func cmdAgents(args []string) error {
 		bundlePath := fs.String("bundle-path", "", "Output bundle path when --format bundle")
 		authorName := fs.String("author-name", "", "Optional git commit author name")
 		authorEmail := fs.String("author-email", "", "Optional git commit author email")
+		allowHarnessConfig := fs.Bool("allow-harness-config", false, "Allow promoting executable harness config paths (hooks, MCP, plugins)")
 		asJSON := fs.Bool("json", false, "Output JSON")
 		agentID, err := parsePositionalAndFlags(fs, args[1:])
 		if err != nil {
 			return err
 		}
 		if strings.TrimSpace(agentID) == "" {
-			return fmt.Errorf("usage: yoke agents promote <agent-id> [--ref BRANCH] [--message MSG] [--format branch|patch|bundle] [--json]")
+			return fmt.Errorf("usage: yoke agents promote <agent-id> [--ref BRANCH] [--message MSG] [--format branch|patch|bundle] [--allow-harness-config] [--json]")
 		}
 		finalRef := strings.TrimSpace(*targetRef)
 		if finalRef == "" {
@@ -1252,12 +1283,13 @@ func cmdAgents(args []string) error {
 			}
 		}
 		res, err := cli.PromoteAgentWorkspace(ctx, agentID, api.PromoteAgentRequest{
-			TargetRef:     finalRef,
-			Format:        workspace.ExportFormat(strings.TrimSpace(*format)),
-			BundlePath:    finalBundle,
-			CommitMessage: finalMsg,
-			AuthorName:    *authorName,
-			AuthorEmail:   *authorEmail,
+			TargetRef:          finalRef,
+			Format:             workspace.ExportFormat(strings.TrimSpace(*format)),
+			BundlePath:         finalBundle,
+			CommitMessage:      finalMsg,
+			AuthorName:         *authorName,
+			AuthorEmail:        *authorEmail,
+			AllowHarnessConfig: *allowHarnessConfig,
 		})
 		if err != nil {
 			return formatPromoteError(err)

@@ -250,14 +250,15 @@ type DiffReq struct {
 
 // FileChange records one diff entry between base and candidate snapshots.
 type FileChange struct {
-	Path    string `json:"path"`
-	OldPath string `json:"old_path,omitempty"`
-	Action  string `json:"action"` // "add" | "modify" | "delete" | "rename" | "mode_change" | "type_change" | "symlink"
-	OldMode string `json:"old_mode,omitempty"`
-	NewMode string `json:"new_mode,omitempty"`
-	OldOID  string `json:"old_oid,omitempty"`
-	NewOID  string `json:"new_oid,omitempty"`
-	Target  string `json:"target,omitempty"`
+	Path    string   `json:"path"`
+	OldPath string   `json:"old_path,omitempty"`
+	Action  string   `json:"action"` // "add" | "modify" | "delete" | "rename" | "mode_change" | "type_change" | "symlink"
+	OldMode string   `json:"old_mode,omitempty"`
+	NewMode string   `json:"new_mode,omitempty"`
+	OldOID  string   `json:"old_oid,omitempty"`
+	NewOID  string   `json:"new_oid,omitempty"`
+	Target  string   `json:"target,omitempty"`
+	Labels  []string `json:"labels,omitempty"`
 }
 
 // Violation identifies one Layer 4 pre-promote policy violation.
@@ -315,6 +316,7 @@ type ExportGitReq struct {
 	CommitMessage       string            `json:"commit_message,omitempty"`
 	AuthorName          string            `json:"author_name,omitempty"`
 	AuthorEmail         string            `json:"author_email,omitempty"`
+	AllowHarnessConfig  bool              `json:"allow_harness_config,omitempty"`
 	Fence               LeaseFence        `json:"fence"`
 	EventSink           adapter.EventSink `json:"-"`
 	EventMeta           EventMeta         `json:"event_meta,omitempty"`

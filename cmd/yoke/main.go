@@ -21,6 +21,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/tchoi2/yoke/internal/acp"
 	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/adapter/agy"
 	"github.com/tchoi2/yoke/internal/adapter/claudecode"
 	"github.com/tchoi2/yoke/internal/adapter/native"
 	"github.com/tchoi2/yoke/internal/adapter/opencode"
@@ -1036,6 +1037,33 @@ func cmdServe(args []string) error {
 	}
 	defer ocAdp.Close()
 
+	placeholderLedger, err := workspace.OpenPlaceholderLedger(filepath.Join(cfg.DataDir, "agy-mask-placeholders.json"))
+	if err != nil {
+		return fmt.Errorf("open mask placeholder ledger: %w", err)
+	}
+	if removed, preserved, cerr := placeholderLedger.CleanupStale(); cerr != nil {
+		return fmt.Errorf("cleanup stale mask placeholders on startup: %w", cerr)
+	} else {
+		if len(removed) > 0 {
+			fmt.Fprintf(os.Stderr, "yoke serve: cleaned %d stale workspace mask placeholder(s) on startup\n", len(removed))
+		}
+		if len(preserved) > 0 {
+			fmt.Fprintf(os.Stderr, "yoke serve: warning: preserved %d modified workspace mask path(s) for fail-closed scan: %v\n", len(preserved), preserved)
+		}
+	}
+
+	agyAdp, err := agy.New(agy.Config{
+		Binary:            strings.TrimSpace(os.Getenv("YOKE_AGY_BIN")),
+		Store:             dstore,
+		Sandbox:           activeSandbox,
+		HomeRootDir:       filepath.Join(cfg.DataDir, "agy-homes"),
+		PlaceholderLedger: placeholderLedger,
+	})
+	if err != nil {
+		return err
+	}
+	defer agyAdp.Close()
+
 	if gitWarn, gerr := workspace.ValidateHostGitForPersistedWorkspaces(
 		serveCtx,
 		filepath.Join(cfg.DataDir, "workspace-objects"),
@@ -1047,6 +1075,7 @@ func cmdServe(args []string) error {
 	}
 
 	wsStore := newProductionWorkspaceStore(cfg, dstore)
+	wsStore.SetPlaceholderLedger(placeholderLedger)
 	defer func() { _ = wsStore.Close(context.Background()) }()
 
 	bundleStore := newProductionBundleStore(cfg, dstore)
@@ -1056,7 +1085,7 @@ func cmdServe(args []string) error {
 	mgr.SetSessionTokenRevoker(ingestTokens.RevokeSession)
 
 	defaultWorkDir, _ := os.Getwd()
-	drv := orchestrator.NewLocalPlacementDriver(dstore, defaultWorkDir, natAdp, ccAdp, ocAdp)
+	drv := orchestrator.NewLocalPlacementDriver(dstore, defaultWorkDir, natAdp, ccAdp, ocAdp, agyAdp)
 	if activeSandbox != nil {
 		drv.SetSandbox(activeSandbox)
 		mgr.SetSandbox(activeSandbox)
@@ -1066,6 +1095,7 @@ func cmdServe(args []string) error {
 		Driver:                   drv,
 		WorkspaceStore:           wsStore,
 		BundleStore:              bundleStore,
+		PlaceholderLedger:        placeholderLedger,
 		RemoteDrivers:            remoteDriverCfgs,
 		DefaultRemoteDriver:      strings.TrimSpace(cfg.Sandbox.DefaultDriver),
 		DefaultRemoteSpec:        strings.TrimSpace(cfg.Sandbox.DefaultSpec),

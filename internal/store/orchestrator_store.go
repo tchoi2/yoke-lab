@@ -346,6 +346,17 @@ CREATE TABLE IF NOT EXISTS agent_events (
 );
 CREATE INDEX IF NOT EXISTS idx_agent_events_agent ON agent_events(agent_id, id DESC);
 
+CREATE TABLE IF NOT EXISTS agy_conversation_guards (
+    conversation_id     TEXT PRIMARY KEY,
+    agent_id            TEXT NOT NULL DEFAULT '',
+    custom_agent_name   TEXT NOT NULL,
+    tool_whitelist_json TEXT NOT NULL,
+    main_blob_sha256    TEXT NOT NULL DEFAULT '',
+    agy_version         TEXT NOT NULL DEFAULT '',
+    created_at          TEXT NOT NULL,
+    updated_at          TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS agent_holds (
     agent_id           TEXT PRIMARY KEY REFERENCES agents(id),
     hold_id            TEXT NOT NULL,
@@ -464,6 +475,8 @@ func migrateOrchestratorSchema(db *sql.DB) error {
 		`ALTER TABLE tasks ADD COLUMN snapshot_id TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE agent_rewinds ADD COLUMN pre_undo_snapshot_id TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE driver_runs ADD COLUMN origin TEXT NOT NULL DEFAULT 'configured'`,
+		`ALTER TABLE agy_conversation_guards ADD COLUMN main_blob_sha256 TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE agy_conversation_guards ADD COLUMN agy_version TEXT NOT NULL DEFAULT ''`,
 	}
 	for _, stmt := range postAlterStmts {
 		if _, err := db.Exec(stmt); err != nil {
@@ -4889,4 +4902,72 @@ func (d *DaemonStore) UpdateEnvironmentRootDevFenced(
 		return err
 	}
 	return tx.Commit()
+}
+
+// AgyConversationGuard records the Zone 1-authoritative custom main agent name
+// and compiled tool whitelist bound to an agy conversation ID. Because agy
+// persists the agent definition inside conversations/<id>.db and ignores
+// --agent on resume, yoke verifies conversations/<id>.db against this Zone 1
+// record before every resume and starts a fresh conversation on policy change.
+type AgyConversationGuard struct {
+	ConversationID    string
+	AgentID           string
+	CustomAgentName   string
+	ToolWhitelistJSON string
+	MainBlobSHA256    string
+	AgyVersion        string
+	CreatedAt         string
+	UpdatedAt         string
+}
+
+// UpsertAgyConversationGuard persists (or updates) the Zone 1 custom main-agent
+// name, canonical tool-whitelist JSON, optional main-blob SHA-256 byte-pin, and
+// pinned agy version bound to convID.
+func (d *DaemonStore) UpsertAgyConversationGuard(guard AgyConversationGuard, now time.Time) error {
+	cid := strings.TrimSpace(guard.ConversationID)
+	name := strings.TrimSpace(guard.CustomAgentName)
+	wl := strings.TrimSpace(guard.ToolWhitelistJSON)
+	if cid == "" || name == "" || wl == "" {
+		return fmt.Errorf("upsert agy conversation guard: conversation_id, custom_agent_name, and tool_whitelist_json are required")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStr := now.UTC().Format(time.RFC3339Nano)
+	blobSHA := strings.ToLower(strings.TrimSpace(guard.MainBlobSHA256))
+	agyVer := strings.TrimSpace(guard.AgyVersion)
+	_, err := d.db.Exec(`
+		INSERT INTO agy_conversation_guards (conversation_id, agent_id, custom_agent_name, tool_whitelist_json, main_blob_sha256, agy_version, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(conversation_id) DO UPDATE SET
+			agent_id = excluded.agent_id,
+			custom_agent_name = excluded.custom_agent_name,
+			tool_whitelist_json = excluded.tool_whitelist_json,
+			main_blob_sha256 = CASE WHEN excluded.main_blob_sha256 <> '' THEN excluded.main_blob_sha256 ELSE agy_conversation_guards.main_blob_sha256 END,
+			agy_version = CASE WHEN excluded.agy_version <> '' THEN excluded.agy_version ELSE agy_conversation_guards.agy_version END,
+			updated_at = excluded.updated_at`,
+		cid, strings.TrimSpace(guard.AgentID), name, wl, blobSHA, agyVer, nowStr, nowStr,
+	)
+	return err
+}
+
+// GetAgyConversationGuard retrieves the Zone 1 custom main-agent guard bound to convID.
+func (d *DaemonStore) GetAgyConversationGuard(convID string) (AgyConversationGuard, bool, error) {
+	cid := strings.TrimSpace(convID)
+	if cid == "" {
+		return AgyConversationGuard{}, false, nil
+	}
+	var g AgyConversationGuard
+	err := d.db.QueryRow(`
+		SELECT conversation_id, agent_id, custom_agent_name, tool_whitelist_json, main_blob_sha256, agy_version, created_at, updated_at
+		FROM agy_conversation_guards
+		WHERE conversation_id = ?`, cid,
+	).Scan(&g.ConversationID, &g.AgentID, &g.CustomAgentName, &g.ToolWhitelistJSON, &g.MainBlobSHA256, &g.AgyVersion, &g.CreatedAt, &g.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return AgyConversationGuard{}, false, nil
+	}
+	if err != nil {
+		return AgyConversationGuard{}, false, err
+	}
+	return g, true, nil
 }
