@@ -370,9 +370,7 @@ report = "\n".join(report_parts) if report_parts else "OK"
 emit({"event": "step_update", "conversation_id": conv_id, "step_update": {"step_index": 1, "step_type": "agent_response", "state": "DONE", "text_delta": report, "usage": {"input_tokens": 120, "output_tokens": 30}}})
 emit({"event": "result", "conversation_id": conv_id, "result": {"status": "SUCCESS", "finished_reason": "stop", "response": report}})
 `, version, string(ddlJSONBytes))
-	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
-		t.Fatalf("write fake agy: %v", err)
-	}
+	orchestrator.WriteTestExecFile(t, bin, []byte(script), 0o755)
 	return bin
 }
 

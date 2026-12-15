@@ -3,9 +3,14 @@
 package sandboxdriver
 
 import (
+	"errors"
 	"os/exec"
 	"syscall"
 )
+
+func isETXTBSY(err error) bool {
+	return errors.Is(err, syscall.ETXTBSY)
+}
 
 func configureSubprocessAttr(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

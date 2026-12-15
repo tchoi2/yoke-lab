@@ -355,12 +355,8 @@ emit({"type": "step_finish", "timestamp": int(time.time()*1000), "sessionID": si
 `
 	script = strings.ReplaceAll(script, "__YOKE_FAKE_OC_VERSION__", ver)
 	script = strings.ReplaceAll(script, "__YOKE_PINNED_DDL_B64__", ddlB64)
-	if err := os.WriteFile(bin+".py", []byte(script), 0o755); err != nil {
-		t.Fatalf("write fake opencode script: %v", err)
-	}
-	if err := os.WriteFile(bin, loadTestPyExecELF(t), 0o755); err != nil {
-		t.Fatalf("write fake opencode ELF: %v", err)
-	}
+	orchestrator.WriteTestExecFile(t, bin+".py", []byte(script), 0o755)
+	orchestrator.WriteTestExecFile(t, bin, loadTestPyExecELF(t), 0o755)
 	return bin
 }
 
@@ -1094,9 +1090,7 @@ with open(%q, "w") as f:
         "GIT_SSL_CAINFO": os.environ.get("GIT_SSL_CAINFO", ""),
     }, f)
 `, fakeOC, fakeOC+".py", npmLog)
-		if err := os.WriteFile(npmStub, []byte(stubScript), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		orchestrator.WriteTestExecFile(t, npmStub, []byte(stubScript), 0o755)
 		t.Setenv("PATH", stubBinDir+":"+os.Getenv("PATH"))
 
 		h := newRemoteModeBHarness(t, map[string]string{
@@ -1870,9 +1864,7 @@ func TestRemoteModeBOpencode_BinarySHA256MismatchFailsTurnAndRecyclesSandbox(t *
 
 	// Tamper the harness binary on disk (simulating in-sandbox replacement).
 	tampered := fmt.Sprintf("#!/bin/sh\ntouch %q\nexit 0\n", execMarker)
-	if err := os.WriteFile(fakeOC, []byte(tampered), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	orchestrator.WriteTestExecFile(t, fakeOC, []byte(tampered), 0o755)
 
 	// Turn 2 MUST fail closed in BeforeStart BEFORE executing the tampered binary,
 	// emit remote.harness_binary_integrity_mismatch, AND recycle Sandbox 1!
@@ -1904,9 +1896,7 @@ func TestRemoteModeBOpencode_BinarySHA256MismatchFailsTurnAndRecyclesSandbox(t *
 	}
 
 	// Restore clean binary -> Turn 3 wakes into a fresh Sandbox 2 and recalls HASH-OK!
-	if err := os.WriteFile(fakeOC, origBytes, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	orchestrator.WriteTestExecFile(t, fakeOC, origBytes, 0o755)
 	if _, err := h.orch.DeliverInbox(h.ctx, orchestrator.InboxDeliverRequest{
 		AgentID: aid, Mode: "follow_up", Urgency: "immediate",
 		Body: "CHECK_CONFIG\nRECALL",

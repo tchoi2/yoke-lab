@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/tchoi2/yoke/internal/adapter"
 	"github.com/tchoi2/yoke/internal/sandbox"
@@ -95,13 +96,6 @@ func (t *LocalTransport) Start(ctx context.Context, spec adapter.ProcessSpec) (a
 		}, nil
 	}
 
-	cmd := exec.Command(spec.Argv[0], args...)
-	if spec.WorkDir != "" {
-		cmd.Dir = spec.WorkDir
-	}
-	cmd.Env = buildHeadlessEnv(spec.Env, spec.BlockedEnv, spec.AgentID, spec.AgentToken)
-	configureCmdProcAttr(cmd)
-
 	stdinR, stdinW, perr := os.Pipe()
 	if perr != nil {
 		return nil, fmt.Errorf("stdin pipe: %w", perr)
@@ -120,18 +114,55 @@ func (t *LocalTransport) Start(ctx context.Context, spec adapter.ProcessSpec) (a
 		_ = stdoutW.Close()
 		return nil, fmt.Errorf("stderr pipe: %w", perr)
 	}
-	cmd.Stdin = stdinR
-	cmd.Stdout = stdoutW
-	cmd.Stderr = stderrW
 
-	if serr := cmd.Start(); serr != nil {
-		_ = stdinR.Close()
-		_ = stdinW.Close()
-		_ = stdoutR.Close()
-		_ = stdoutW.Close()
-		_ = stderrR.Close()
-		_ = stderrW.Close()
-		return nil, fmt.Errorf("spawn agy worker: %w", serr)
+	var cmd *exec.Cmd
+	env := buildHeadlessEnv(spec.Env, spec.BlockedEnv, spec.AgentID, spec.AgentToken)
+	const maxETXTBSYAttempts = 20
+	delay := 5 * time.Millisecond
+	for attempt := 0; attempt < maxETXTBSYAttempts; attempt++ {
+		c := exec.Command(spec.Argv[0], args...)
+		if spec.WorkDir != "" {
+			c.Dir = spec.WorkDir
+		}
+		c.Env = env
+		configureCmdProcAttr(c)
+		c.Stdin = stdinR
+		c.Stdout = stdoutW
+		c.Stderr = stderrW
+
+		serr := c.Start()
+		if serr == nil {
+			cmd = c
+			break
+		}
+		if !errors.Is(serr, syscall.ETXTBSY) || attempt == maxETXTBSYAttempts-1 {
+			_ = stdinR.Close()
+			_ = stdinW.Close()
+			_ = stdoutR.Close()
+			_ = stdoutW.Close()
+			_ = stderrR.Close()
+			_ = stderrW.Close()
+			return nil, fmt.Errorf("spawn agy worker: %w", serr)
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			_ = stdinR.Close()
+			_ = stdinW.Close()
+			_ = stdoutR.Close()
+			_ = stdoutW.Close()
+			_ = stderrR.Close()
+			_ = stderrW.Close()
+			return nil, fmt.Errorf("spawn agy worker: %w", ctx.Err())
+		}
+		if delay < 50*time.Millisecond {
+			delay *= 2
+			if delay > 50*time.Millisecond {
+				delay = 50 * time.Millisecond
+			}
+		}
 	}
 	_ = stdinR.Close()
 	_ = stdoutW.Close()

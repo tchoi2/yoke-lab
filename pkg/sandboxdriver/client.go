@@ -293,17 +293,25 @@ func StartClient(ctx context.Context, cfg ClientConfig) (*Client, error) {
 		return nil, fmt.Errorf("create driver stderr pipe: %w", err)
 	}
 
-	cmd := exec.Command(normCfg.Command, normCfg.Args...)
-	if normCfg.Dir != "" {
-		cmd.Dir = normCfg.Dir
-	}
-	cmd.Env = BuildDriverSubprocessEnv(os.Environ(), normCfg.Env)
-	cmd.Stdin = stdinR
-	cmd.Stdout = stdoutW
-	cmd.Stderr = stderrW
-	configureSubprocessAttr(cmd)
-
-	if err := cmd.Start(); err != nil {
+	var cmd *exec.Cmd
+	env := BuildDriverSubprocessEnv(os.Environ(), normCfg.Env)
+	err = retryStartOnETXTBSY(ctx, func() error {
+		c := exec.Command(normCfg.Command, normCfg.Args...)
+		if normCfg.Dir != "" {
+			c.Dir = normCfg.Dir
+		}
+		c.Env = env
+		c.Stdin = stdinR
+		c.Stdout = stdoutW
+		c.Stderr = stderrW
+		configureSubprocessAttr(c)
+		if serr := c.Start(); serr != nil {
+			return serr
+		}
+		cmd = c
+		return nil
+	})
+	if err != nil {
 		_ = stdinR.Close()
 		_ = stdinW.Close()
 		_ = stdoutR.Close()
@@ -328,6 +336,43 @@ func StartClient(ctx context.Context, cfg ClientConfig) (*Client, error) {
 	go c.stderrLoop(stderrR)
 	go c.waitLoop()
 	return c, nil
+}
+
+// retryStartOnETXTBSY retries exec.Cmd.Start on transient Linux ETXTBSY errors,
+// which occur when another goroutine forks between a newly written script/binary's
+// open(O_WRONLY) and close() and the child has not yet completed execve().
+func retryStartOnETXTBSY(ctx context.Context, start func() error) error {
+	const maxAttempts = 20
+	delay := 5 * time.Millisecond
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		err := start()
+		if err == nil || !isETXTBSY(err) {
+			return err
+		}
+		lastErr = err
+		if attempt == maxAttempts-1 {
+			break
+		}
+		timer := time.NewTimer(delay)
+		if ctx != nil {
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			}
+		} else {
+			<-timer.C
+		}
+		if delay < 50*time.Millisecond {
+			delay *= 2
+			if delay > 50*time.Millisecond {
+				delay = 50 * time.Millisecond
+			}
+		}
+	}
+	return lastErr
 }
 
 // NewClientFromStreams wraps an existing bidirectional stdio/pipe pair (for in-process

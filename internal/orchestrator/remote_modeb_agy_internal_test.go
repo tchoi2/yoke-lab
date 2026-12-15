@@ -146,9 +146,7 @@ func TestRemoteModeBAgy_WorkspacePythonModuleHijackBlocked(t *testing.T) {
 	}
 	fakeBin := filepath.Join(root, "agy")
 	binBody := []byte("#!/bin/sh\necho 1.5.31\n")
-	if err := os.WriteFile(fakeBin, binBody, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	WriteTestExecFile(t, fakeBin, binBody, 0o755)
 	sum := sha256.Sum256(binBody)
 	wantSHA := hex.EncodeToString(sum[:])
 
@@ -665,9 +663,7 @@ func TestRemoteModeBAgy_SiblingDirCapFailsClosedAndEmitsEvent(t *testing.T) {
 	}
 	fakeBin := filepath.Join(root, "agy")
 	binBody := []byte("#!/bin/sh\necho 1.5.31\n")
-	if err := os.WriteFile(fakeBin, binBody, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	WriteTestExecFile(t, fakeBin, binBody, 0o755)
 	sum := sha256.Sum256(binBody)
 	wantSHA := hex.EncodeToString(sum[:])
 

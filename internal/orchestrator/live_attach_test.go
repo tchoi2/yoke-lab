@@ -733,9 +733,7 @@ func TestLiveAttach_PrewarmRefusesLaunchFailedWithZeroCreates(t *testing.T) {
 	rpcLog := filepath.Join(tmp, "rpc.log")
 	shimBin := filepath.Join(tmp, "driver-shim.sh")
 	shimScript := "#!/bin/sh\ntee -a " + rpcLog + " | exec " + fakeBin + " \"$@\"\n"
-	if err := os.WriteFile(shimBin, []byte(shimScript), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	orchestrator.WriteTestExecFile(t, shimBin, []byte(shimScript), 0o755)
 
 	prov, err := remote.NewProvider(remote.Config{
 		Name:         "test-remote",

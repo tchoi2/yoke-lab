@@ -131,9 +131,7 @@ else
   printf '{"event":"result","result":{"conversation_id":"%%s","status":"SUCCESS","response":"resumed-ok"}}\n' "$CONV"
 fi
 `, freshCounterFile, freshCounterFile, seedDB, homeCheckFile, homeCheckFile, homeCheckFile, homeCheckFile)
-	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	WriteTestExecFile(t, stub, []byte(script), 0o755)
 
 	agyHomesDir := filepath.Join(t.TempDir(), "agy-homes")
 	agyAdp, err := agy.New(agy.Config{
@@ -507,9 +505,7 @@ func TestAgyVersionUnsupportedBlockNotBypassedByWakeFresh(t *testing.T) {
 	defer func() { _ = st.Close() }()
 
 	badStub := filepath.Join(t.TempDir(), "bad-ver-agy.sh")
-	if err := os.WriteFile(badStub, []byte("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"1.5.32\"; exit 0; fi\nexit 0\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	WriteTestExecFile(t, badStub, []byte("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"1.5.32\"; exit 0; fi\nexit 0\n"), 0o755)
 	agyAdp, err := agy.New(agy.Config{Binary: badStub, Store: st, HomeRootDir: filepath.Join(t.TempDir(), "homes")})
 	if err != nil {
 		t.Fatal(err)

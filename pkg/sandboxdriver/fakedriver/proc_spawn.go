@@ -84,31 +84,46 @@ func (d *Driver) ProcSpawn(_ context.Context, req sandboxdriver.ProcSpawnReq, no
 		runDir = resolved
 	}
 
-	cmd := exec.Command(req.Argv[0], req.Argv[1:]...)
-	cmd.Dir = runDir
-	cmd.Env = d.buildCleanSandboxEnv(sb, req.Env)
-	setProcGroup(cmd)
+	var (
+		cmd        *exec.Cmd
+		stdinPipe  io.WriteCloser
+		stdoutPipe io.ReadCloser
+		stderrPipe io.ReadCloser
+	)
+	env := d.buildCleanSandboxEnv(sb, req.Env)
+	if err := retryStartOnETXTBSY(context.Background(), func() error {
+		c := exec.Command(req.Argv[0], req.Argv[1:]...)
+		c.Dir = runDir
+		c.Env = env
+		setProcGroup(c)
 
-	stdinPipe, err := cmd.StdinPipe()
-	if err != nil {
-		return sandboxdriver.ProcSpawnResp{}, err
-	}
-	stdoutPipe, err := cmd.StdoutPipe()
-	if err != nil {
-		_ = stdinPipe.Close()
-		return sandboxdriver.ProcSpawnResp{}, err
-	}
-	stderrPipe, err := cmd.StderrPipe()
-	if err != nil {
-		_ = stdinPipe.Close()
-		_ = stdoutPipe.Close()
-		return sandboxdriver.ProcSpawnResp{}, err
-	}
-
-	if err := cmd.Start(); err != nil {
-		_ = stdinPipe.Close()
-		_ = stdoutPipe.Close()
-		_ = stderrPipe.Close()
+		inP, perr := c.StdinPipe()
+		if perr != nil {
+			return perr
+		}
+		outP, perr := c.StdoutPipe()
+		if perr != nil {
+			_ = inP.Close()
+			return perr
+		}
+		errP, perr := c.StderrPipe()
+		if perr != nil {
+			_ = inP.Close()
+			_ = outP.Close()
+			return perr
+		}
+		if serr := c.Start(); serr != nil {
+			_ = inP.Close()
+			_ = outP.Close()
+			_ = errP.Close()
+			return serr
+		}
+		cmd = c
+		stdinPipe = inP
+		stdoutPipe = outP
+		stderrPipe = errP
+		return nil
+	}); err != nil {
 		return sandboxdriver.ProcSpawnResp{}, fmt.Errorf("proc start %q: %w", req.Argv[0], err)
 	}
 
@@ -388,4 +403,38 @@ func closeFakeProc(p *fakeProc) {
 		killProcGroup(p.cmd)
 		<-p.done
 	}
+}
+
+func retryStartOnETXTBSY(ctx context.Context, start func() error) error {
+	const maxAttempts = 20
+	delay := 5 * time.Millisecond
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		err := start()
+		if err == nil || !isETXTBSY(err) {
+			return err
+		}
+		lastErr = err
+		if attempt == maxAttempts-1 {
+			break
+		}
+		timer := time.NewTimer(delay)
+		if ctx != nil {
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			}
+		} else {
+			<-timer.C
+		}
+		if delay < 50*time.Millisecond {
+			delay *= 2
+			if delay > 50*time.Millisecond {
+				delay = 50 * time.Millisecond
+			}
+		}
+	}
+	return lastErr
 }

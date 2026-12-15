@@ -1,6 +1,8 @@
 package orchestrator
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/tchoi2/yoke/internal/adapter"
@@ -74,6 +76,44 @@ func (o *Orchestrator) SetTestClaudeIntegrityExecErrHook(fn func(agentID string)
 	o.mu.Lock()
 	o.testClaudeIntegrityExecErrHook = fn
 	o.mu.Unlock()
+}
+
+// WriteExecFileAtomic writes an executable file atomically via a temporary file
+// in the target directory (write -> close -> chmod -> rename) so concurrent
+// readers/executors never observe a truncated or partially written executable.
+func WriteExecFileAtomic(path string, data []byte, perm os.FileMode) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-exec-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Chmod(tmpName, perm); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
+}
+
+// WriteTestExecFile writes an executable test script/binary atomically and fails
+// t on error.
+func WriteTestExecFile(t *testing.T, path string, data []byte, perm os.FileMode) {
+	t.Helper()
+	if err := WriteExecFileAtomic(path, data, perm); err != nil {
+		t.Fatalf("write exec file %s: %v", path, err)
+	}
 }
 
 // OpencodePinnedSchemaV226DDL returns a copy of the exact sqlite_master DDL

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"os/exec"
@@ -1136,18 +1137,49 @@ func TestInterruptDoesNotStealResultFromDoneCh(t *testing.T) {
 	}
 }
 
+func writeTestExecScript(t *testing.T, path, body string, perm os.FileMode) {
+	t.Helper()
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-exec-*")
+	if err != nil {
+		t.Fatalf("create temp script %s: %v", path, err)
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.WriteString(body); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		t.Fatalf("write temp script %s: %v", path, err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		t.Fatalf("close temp script %s: %v", path, err)
+	}
+	if err := os.Chmod(tmpName, perm); err != nil {
+		_ = os.Remove(tmpName)
+		t.Fatalf("chmod temp script %s: %v", path, err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		t.Fatalf("rename temp script %s: %v", path, err)
+	}
+}
+
 func TestStartOrWakeDoesNotReturnDyingWorkerInTeardown(t *testing.T) {
 	// Spawn a real helper script that closes stdout immediately (so runReader exits its
-	// read loop) while staying alive for 350ms (so runReader is blocked in cmd.Wait()).
+	// read loop and marks w.closed = true) while staying alive until releaseFile is
+	// created (so runReader stays deterministically blocked in proc.Wait() regardless
+	// of host load).
 	env := newTestEnv(t, nil)
 	ctx := context.Background()
 	sid := uuid.NewString()
 
+	releaseFile := filepath.Join(env.dir, "release-dying-worker")
+	t.Cleanup(func() {
+		_ = os.WriteFile(releaseFile, []byte("go"), 0o600)
+	})
+
 	dyingScript := filepath.Join(env.dir, "dying-worker.sh")
-	scriptBody := "#!/bin/sh\nexec 1>&-\nsleep 0.35\nexit 0\n"
-	if err := os.WriteFile(dyingScript, []byte(scriptBody), 0o700); err != nil {
-		t.Fatalf("write dying script: %v", err)
-	}
+	scriptBody := fmt.Sprintf("#!/bin/sh\nexec 1>&-\nwhile [ ! -f %q ]; do sleep 0.01; done\nexit 0\n", releaseFile)
+	writeTestExecScript(t, dyingScript, scriptBody, 0o700)
 
 	// Start the dying worker using the custom script.
 	realBin := env.adp.cfg.Binary
@@ -1163,8 +1195,32 @@ func TestStartOrWakeDoesNotReturnDyingWorkerInTeardown(t *testing.T) {
 		t.Fatalf("StartOrWake dying: %v", err)
 	}
 
-	// Give the script ~60ms to close stdout so runReader exits its read loop and blocks in cmd.Wait().
-	time.Sleep(60 * time.Millisecond)
+	// Wait deterministically until runReader has observed stdout EOF and marked
+	// w.closed = true (now blocked in proc.Wait() waiting on releaseFile).
+	deadline := time.Now().Add(5 * time.Second)
+	enteredTeardown := false
+	for time.Now().Before(deadline) {
+		w := env.adp.getWorker("agent-dying")
+		if w == nil {
+			t.Fatalf("dying worker disappeared before releaseFile was created")
+		}
+		w.mu.Lock()
+		closed := w.closed
+		w.mu.Unlock()
+		if closed {
+			select {
+			case <-w.exitedCh:
+				t.Fatalf("dying worker exited before releaseFile was created")
+			default:
+			}
+			enteredTeardown = true
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !enteredTeardown {
+		t.Fatalf("dying worker never entered teardown (w.closed=false after 5s)")
+	}
 
 	// Switch back to fake-claude for the replacement worker.
 	env.adp.cfg.Binary = realBin
@@ -1182,17 +1238,34 @@ func TestStartOrWakeDoesNotReturnDyingWorkerInTeardown(t *testing.T) {
 		t.Fatalf("StartOrWake with short ctx during teardown: err=%v, want context.DeadlineExceeded (must not return dying worker)", err)
 	}
 
-	// With sufficient timeout, StartOrWake must wait for teardown and spawn a FRESH worker with a new PID.
-	resp2, err := env.adp.StartOrWake(ctx, adapter.StartOrWakeReq{
-		AgentID:         "agent-dying",
-		NativeSessionID: sid,
-		WorkDir:         env.dir,
-		WakeMode:        adapter.WakeModeResume,
-		Policy:          env.policy(),
-	})
-	if err != nil {
-		t.Fatalf("StartOrWake replacement: %v", err)
+	// Start replacement StartOrWake while dying worker is still in teardown, then
+	// release the dying script so teardown completes and StartOrWake spawns a FRESH worker.
+	type wakeRes struct {
+		resp adapter.StartOrWakeResp
+		err  error
 	}
+	resCh := make(chan wakeRes, 1)
+	go func() {
+		r, werr := env.adp.StartOrWake(ctx, adapter.StartOrWakeReq{
+			AgentID:         "agent-dying",
+			NativeSessionID: sid,
+			WorkDir:         env.dir,
+			WakeMode:        adapter.WakeModeResume,
+			Policy:          env.policy(),
+		})
+		resCh <- wakeRes{resp: r, err: werr}
+	}()
+
+	// Release the dying worker so proc.Wait() finishes and StartOrWake proceeds.
+	if err := os.WriteFile(releaseFile, []byte("go"), 0o600); err != nil {
+		t.Fatalf("write releaseFile: %v", err)
+	}
+
+	res := <-resCh
+	if res.err != nil {
+		t.Fatalf("StartOrWake replacement: %v", res.err)
+	}
+	resp2 := res.resp
 	if resp2.PID == resp1.PID {
 		t.Fatalf("StartOrWake returned dying PID %d instead of spawning fresh worker", resp1.PID)
 	}
@@ -1333,9 +1406,7 @@ func TestAttachPTYLostLeaseCancelsPTYAndProcessGroup(t *testing.T) {
 	grandchildPIDFile := filepath.Join(env.dir, "grandchild.pid")
 	ptyScript := filepath.Join(env.dir, "pty-group.sh")
 	scriptBody := "#!/bin/sh\nsleep 30 &\necho $! > " + grandchildPIDFile + "\nwait\n"
-	if err := os.WriteFile(ptyScript, []byte(scriptBody), 0o700); err != nil {
-		t.Fatalf("write pty script: %v", err)
-	}
+	writeTestExecScript(t, ptyScript, scriptBody, 0o700)
 	env.adp.cfg.Binary = ptyScript
 
 	var gotHasCancel bool
@@ -1417,9 +1488,7 @@ func TestAttachPTYLostLeaseCancelsPTYAndProcessGroup(t *testing.T) {
 	forkGrandchildFile := filepath.Join(env.dir, "fork-gc.pid")
 	forkScript := filepath.Join(env.dir, "fork-group.sh")
 	forkBody := "#!/bin/sh\nsleep 30 &\necho $! > " + forkGrandchildFile + "\nwait\n"
-	if err := os.WriteFile(forkScript, []byte(forkBody), 0o700); err != nil {
-		t.Fatalf("write fork script: %v", err)
-	}
+	writeTestExecScript(t, forkScript, forkBody, 0o700)
 	env.adp.cfg.Binary = forkScript
 
 	forkCtx, forkCancel := context.WithCancel(ctx)

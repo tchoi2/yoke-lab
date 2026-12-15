@@ -38,9 +38,7 @@ while IFS= read -r line; do
   printf '%%s\n' "$line"
 done | exec %q "$@"
 `, countFile, driverBin)
-	if err := os.WriteFile(wrapper, []byte(script), 0o755); err != nil {
-		t.Fatalf("write counting driver wrapper: %v", err)
-	}
+	orchestrator.WriteTestExecFile(t, wrapper, []byte(script), 0o755)
 	return wrapper
 }
 

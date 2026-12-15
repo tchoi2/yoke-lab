@@ -1070,20 +1070,34 @@ func (d *Driver) ExecRun(ctx context.Context, req sandboxdriver.ExecRunReq) (san
 		maxOut = defaultExecMaxOutBytes
 	}
 
-	cmd := exec.Command(req.Argv[0], req.Argv[1:]...)
-	cmd.Dir = runDir
-	cmd.Env = d.buildCleanSandboxEnv(sb, req.Env)
-	setProcGroup(cmd)
-	if len(stdinBytes) > 0 {
-		cmd.Stdin = bytes.NewReader(stdinBytes)
-	}
-	stdoutBuf := newBoundedHeadTailWriter(maxOut)
-	stderrBuf := newBoundedHeadTailWriter(maxOut)
-	cmd.Stdout = stdoutBuf
-	cmd.Stderr = stderrBuf
-
+	var (
+		cmd       *exec.Cmd
+		stdoutBuf *boundedHeadTailWriter
+		stderrBuf *boundedHeadTailWriter
+	)
+	env := d.buildCleanSandboxEnv(sb, req.Env)
 	started := time.Now()
-	if err := cmd.Start(); err != nil {
+	err = retryStartOnETXTBSY(execCtx, func() error {
+		c := exec.Command(req.Argv[0], req.Argv[1:]...)
+		c.Dir = runDir
+		c.Env = env
+		setProcGroup(c)
+		if len(stdinBytes) > 0 {
+			c.Stdin = bytes.NewReader(stdinBytes)
+		}
+		outB := newBoundedHeadTailWriter(maxOut)
+		errB := newBoundedHeadTailWriter(maxOut)
+		c.Stdout = outB
+		c.Stderr = errB
+		if serr := c.Start(); serr != nil {
+			return serr
+		}
+		cmd = c
+		stdoutBuf = outB
+		stderrBuf = errB
+		return nil
+	})
+	if err != nil {
 		return sandboxdriver.ExecRunResp{}, fmt.Errorf("exec start %q: %w", req.Argv[0], err)
 	}
 
@@ -2211,27 +2225,44 @@ func (d *Driver) PTYOpen(_ context.Context, req sandboxdriver.PTYOpenReq, notify
 	envOverlay["COLUMNS"] = strconv.Itoa(cols)
 	envOverlay["LINES"] = strconv.Itoa(rows)
 
-	cmd := exec.Command(argv[0], argv[1:]...)
-	cmd.Dir = runDir
-	cmd.Env = d.buildCleanSandboxEnv(sb, envOverlay)
-	setProcGroup(cmd)
+	var (
+		cmd       *exec.Cmd
+		stdinPipe io.WriteCloser
+		stdoutR   *os.File
+		stdoutW   *os.File
+	)
+	env := d.buildCleanSandboxEnv(sb, envOverlay)
+	err = retryStartOnETXTBSY(context.Background(), func() error {
+		c := exec.Command(argv[0], argv[1:]...)
+		c.Dir = runDir
+		c.Env = env
+		setProcGroup(c)
 
-	stdinPipe, err := cmd.StdinPipe()
-	if err != nil {
-		return sandboxdriver.PTYOpenResp{}, err
-	}
-	stdoutR, stdoutW, err := os.Pipe()
-	if err != nil {
-		_ = stdinPipe.Close()
-		return sandboxdriver.PTYOpenResp{}, err
-	}
-	cmd.Stdout = stdoutW
-	cmd.Stderr = stdoutW
+		inP, perr := c.StdinPipe()
+		if perr != nil {
+			return perr
+		}
+		outR, outW, perr := os.Pipe()
+		if perr != nil {
+			_ = inP.Close()
+			return perr
+		}
+		c.Stdout = outW
+		c.Stderr = outW
 
-	if err := cmd.Start(); err != nil {
-		_ = stdinPipe.Close()
-		_ = stdoutR.Close()
-		_ = stdoutW.Close()
+		if serr := c.Start(); serr != nil {
+			_ = inP.Close()
+			_ = outR.Close()
+			_ = outW.Close()
+			return serr
+		}
+		cmd = c
+		stdinPipe = inP
+		stdoutR = outR
+		stdoutW = outW
+		return nil
+	})
+	if err != nil {
 		return sandboxdriver.PTYOpenResp{}, fmt.Errorf("pty start %q: %w", argv[0], err)
 	}
 	_ = stdoutW.Close()

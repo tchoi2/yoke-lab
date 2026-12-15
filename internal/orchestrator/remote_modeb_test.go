@@ -425,12 +425,8 @@ func writeFakeClaudeBinary(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "fake-claude")
-	if err := os.WriteFile(bin+".py", []byte(fakeStreamJSONClaudeScript), 0o755); err != nil {
-		t.Fatalf("write fake claude script: %v", err)
-	}
-	if err := os.WriteFile(bin, loadTestPyExecELF(t), 0o755); err != nil {
-		t.Fatalf("write fake claude ELF: %v", err)
-	}
+	orchestrator.WriteTestExecFile(t, bin+".py", []byte(fakeStreamJSONClaudeScript), 0o755)
+	orchestrator.WriteTestExecFile(t, bin, loadTestPyExecELF(t), 0o755)
 	return bin
 }
 
@@ -1154,9 +1150,7 @@ proc.stdin.close()
 t.join(timeout=5)
 sys.exit(proc.wait())
 `
-	if err := os.WriteFile(wrapperPath, []byte(script), 0o700); err != nil {
-		t.Fatalf("write wire recording wrapper: %v", err)
-	}
+	orchestrator.WriteTestExecFile(t, wrapperPath, []byte(script), 0o700)
 	return wrapperPath
 }
 
@@ -1813,9 +1807,7 @@ os.chmod(os.path.join(bin_dir, "claude.py"), 0o700)
 with open(os.path.join(pkg_dir, "package.json"), "w") as pf:
     json.dump({"name": "@anthropic-ai/claude-code", "version": "2.1.72"}, pf)
 `, npmRecordFile, realFakeClaude, realFakeClaude+".py")
-	if err := os.WriteFile(fakeNPM, []byte(npmScript), 0o700); err != nil {
-		t.Fatalf("write fake npm: %v", err)
-	}
+	orchestrator.WriteTestExecFile(t, fakeNPM, []byte(npmScript), 0o700)
 	t.Setenv("PATH", fakeBinDir+":"+os.Getenv("PATH"))
 
 	h := newRemoteModeBHarness(t, map[string]string{"remote-cc.toml": remoteModeBCCSpec},
@@ -3313,9 +3305,7 @@ func TestRemoteModeBClaude_BinarySHA256MismatchFailsTurnAndRecyclesSandbox(t *te
 
 			// Tamper the claude binary on disk (simulating in-sandbox replacement).
 			tampered := fmt.Sprintf("#!/bin/sh\ntouch %q\nexit 0\n", execMarker)
-			if err := os.WriteFile(fakeClaude, []byte(tampered), 0o755); err != nil {
-				t.Fatal(err)
-			}
+			orchestrator.WriteTestExecFile(t, fakeClaude, []byte(tampered), 0o755)
 
 			if !stopWorkerBeforeTurn2 {
 				// Live awake-worker path: restore clean binary the instant Sandbox 1 is
@@ -3325,7 +3315,7 @@ func TestRemoteModeBClaude_BinarySHA256MismatchFailsTurnAndRecyclesSandbox(t *te
 				// queued items lost!
 				h.sink.setOnEvent(func(ev adapter.Event) {
 					if ev.AgentID == aid && ev.Type == "remote.sandbox_recycled" {
-						_ = os.WriteFile(fakeClaude, origBytes, 0o755)
+						_ = orchestrator.WriteExecFileAtomic(fakeClaude, origBytes, 0o755)
 					}
 				})
 				if _, err := h.orch.DeliverInbox(h.ctx, orchestrator.InboxDeliverRequest{
@@ -3403,9 +3393,7 @@ func TestRemoteModeBClaude_BinarySHA256MismatchFailsTurnAndRecyclesSandbox(t *te
 			}
 
 			// Restore clean binary -> Turn 3 wakes into fresh Sandbox 2 and resumes Turn 1 context!
-			if err := os.WriteFile(fakeClaude, origBytes, 0o755); err != nil {
-				t.Fatal(err)
-			}
+			orchestrator.WriteTestExecFile(t, fakeClaude, origBytes, 0o755)
 			if _, err := h.orch.DeliverInbox(h.ctx, orchestrator.InboxDeliverRequest{
 				AgentID: aid, Mode: "follow_up", Urgency: "immediate",
 				Body: "TURN3_RECOVER",

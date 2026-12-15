@@ -488,9 +488,7 @@ if [ -f %q ]; then
 fi
 exec %q "$@"
 `, downFile, driverBin)
-	if err := os.WriteFile(wrapperBin, []byte(wrapperScript), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	WriteTestExecFile(t, wrapperBin, []byte(wrapperScript), 0o755)
 
 	prov, err := remote.NewProvider(remote.Config{
 		Name:             "cloud",
@@ -1076,9 +1074,7 @@ if [ "$LC_ALL" != "C" ] || [ "$LANG" != "C" ]; then
 fi
 exec %q "$@"
 `, realGit)
-	if err := os.WriteFile(shimPath, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	WriteTestExecFile(t, shimPath, []byte(script), 0o755)
 	t.Setenv("PATH", shimDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("LC_ALL", "fr_FR.UTF-8")
 	t.Setenv("LANG", "de_DE.UTF-8")
