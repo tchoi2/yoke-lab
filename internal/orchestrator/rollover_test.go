@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/authz"
 	"github.com/tchoi2/yoke/internal/provider"
 	"github.com/tchoi2/yoke/internal/spec"
 	"github.com/tchoi2/yoke/internal/store"
@@ -1199,5 +1200,71 @@ func TestConcurrentWakeFreshDuringSummaryGenerationPreservesRollover(t *testing.
 	}
 	if c4.CallCount() != 1 {
 		t.Fatalf("expected strictly 1 C4 summary call, got %d", c4.CallCount())
+	}
+}
+
+func TestRequestRollover_RejectsAgentSenderPrincipalWithoutCtxPrincipal(t *testing.T) {
+	tmp := t.TempDir()
+	ds, err := store.OpenDaemonStore(filepath.Join(tmp, "daemon.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ds.Close()
+
+	ccAdp := &rolloverFakeAdapter{harnessID: "claude-code"}
+	o, err := New(Config{
+		Store: ds, Driver: NewLocalPlacementDriver(ds, tmp, ccAdp),
+		Leader: LeaderConfig{InstanceID: "rollover-sender-principal", LeaseTTL: time.Hour},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	if err := ds.UpsertManagedAgent(store.Agent{
+		ID: "agt-roll-sp", Name: "roll-sp", Kind: "worker", Harness: "claude-code", State: store.AgentStateSleeping,
+	}, "", tmp, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify SenderPrincipal is never deserialized from client JSON bodies.
+	var decoded RolloverRequest
+	if err := json.Unmarshal([]byte(`{"mode":"fresh","sender_principal":"local:1000"}`), &decoded); err != nil {
+		t.Fatalf("unmarshal RolloverRequest: %v", err)
+	}
+	if decoded.SenderPrincipal != "" {
+		t.Fatalf("RolloverRequest.SenderPrincipal must ignore JSON input, got %q", decoded.SenderPrincipal)
+	}
+
+	// Agent SenderPrincipal without any authz.Principal in ctx MUST be refused for mode=fresh.
+	for _, sp := range []string{"agent:agt-caller", "AGENT:agt-caller", "  agent:agt-caller  ", "agent"} {
+		if _, err := o.RequestRollover(context.Background(), RolloverRequest{
+			AgentID:         "agt-roll-sp",
+			Mode:            "fresh",
+			SenderPrincipal: sp,
+		}); !errors.Is(err, authz.ErrForbidden) {
+			t.Fatalf("RequestRollover(mode=fresh, SenderPrincipal=%q) err=%v, want authz.ErrForbidden", sp, err)
+		}
+	}
+
+	// Verify pending rollover was NOT persisted on refusal.
+	agt, err := ds.GetAgent("agt-roll-sp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if agt.PendingRolloverMode != "" {
+		t.Fatalf("expected empty pending rollover after forbidden request, got %q", agt.PendingRolloverMode)
+	}
+
+	// Non-agent SenderPrincipal (local human) succeeds cleanly.
+	res, err := o.RequestRollover(context.Background(), RolloverRequest{
+		AgentID:         "agt-roll-sp",
+		Mode:            "fresh",
+		SenderPrincipal: authz.LocalUID(1000).String(),
+	})
+	if err != nil {
+		t.Fatalf("human SenderPrincipal RequestRollover(mode=fresh) failed: %v", err)
+	}
+	if res.Mode != "fresh" || res.Status != "pending_next_wake" {
+		t.Fatalf("unexpected rollover result: %+v", res)
 	}
 }

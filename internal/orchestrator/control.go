@@ -184,6 +184,11 @@ func (o *Orchestrator) Steer(ctx context.Context, agentID, senderID, body, idemp
 	return o.DeliverInbox(ctx, InboxDeliverRequest{AgentID: agentID, SenderID: senderID, Mode: "steer", Urgency: "immediate", Body: body, IdempotencyKey: idempotencyKey})
 }
 
+func isAgentSenderPrincipal(raw string) bool {
+	sp := strings.ToLower(strings.TrimSpace(raw))
+	return sp == authz.KindAgent || strings.HasPrefix(sp, authz.KindAgent+":")
+}
+
 // Wake enqueues an immediate wake message for agentID and pokes the reconciler.
 func (o *Orchestrator) Wake(ctx context.Context, req WakeRequest) (WakeResult, error) {
 	agt, err := o.nonRetiredAgent(req.AgentID)
@@ -197,7 +202,7 @@ func (o *Orchestrator) Wake(ctx context.Context, req WakeRequest) (WakeResult, e
 		if p, ok := authz.PrincipalFromContext(ctx); ok && p.IsAgent() {
 			return WakeResult{}, fmt.Errorf("%w: agent principals may not invoke wake --mode fresh", authz.ErrForbidden)
 		}
-		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(req.SenderPrincipal)), "agent:") {
+		if isAgentSenderPrincipal(req.SenderPrincipal) {
 			return WakeResult{}, fmt.Errorf("%w: agent principals may not invoke wake --mode fresh", authz.ErrForbidden)
 		}
 		if agt.Blocked && agt.BlockedKind == LaunchCauseAgyVersionUnsupported {
@@ -209,8 +214,7 @@ func (o *Orchestrator) Wake(ctx context.Context, req WakeRequest) (WakeResult, e
 		return WakeResult{}, fmt.Errorf("skip_snapshot requires force_recover=true")
 	}
 	if req.ForceRecover || req.SkipSnapshot {
-		sp := strings.TrimSpace(req.SenderPrincipal)
-		if strings.HasPrefix(sp, authz.KindAgent+":") || sp == authz.KindAgent {
+		if isAgentSenderPrincipal(req.SenderPrincipal) {
 			return WakeResult{}, fmt.Errorf("%w: agent principals cannot invoke force_recover or skip_snapshot", authz.ErrForbidden)
 		}
 	}

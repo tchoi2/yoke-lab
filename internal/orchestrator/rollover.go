@@ -38,14 +38,15 @@ var rolloverTagRE = regexp.MustCompile(`(?i)<\s*(/?)\s*rollover_summary\b`)
 
 // RolloverRequest schedules a lazy rollover (and optional harness switch) for an agent's next wake.
 type RolloverRequest struct {
-	AgentID        string `json:"agent_id,omitempty"`
-	Mode           string `json:"mode,omitempty"` // rollover:summary (default) | fresh
-	TargetHarness  string `json:"target_harness,omitempty"`
-	Reason         string `json:"reason,omitempty"`
-	WakeNow        bool   `json:"wake_now,omitempty"`
-	Prompt         string `json:"prompt,omitempty"`
-	SenderID       string `json:"sender_id,omitempty"`
-	IdempotencyKey string `json:"idempotency_key,omitempty"`
+	AgentID         string `json:"agent_id,omitempty"`
+	Mode            string `json:"mode,omitempty"` // rollover:summary (default) | fresh
+	TargetHarness   string `json:"target_harness,omitempty"`
+	Reason          string `json:"reason,omitempty"`
+	WakeNow         bool   `json:"wake_now,omitempty"`
+	Prompt          string `json:"prompt,omitempty"`
+	SenderID        string `json:"sender_id,omitempty"`
+	SenderPrincipal string `json:"-"` // server-derived only; never accepted from JSON body
+	IdempotencyKey  string `json:"idempotency_key,omitempty"`
 }
 
 // RolloverResult confirms a lazily scheduled (or wake-queued) rollover.
@@ -140,6 +141,9 @@ func (o *Orchestrator) RequestRollover(ctx context.Context, req RolloverRequest)
 		if p, ok := authz.PrincipalFromContext(ctx); ok && p.IsAgent() {
 			return RolloverResult{}, fmt.Errorf("%w: agent principals may not invoke rollover mode=fresh", authz.ErrForbidden)
 		}
+		if isAgentSenderPrincipal(req.SenderPrincipal) {
+			return RolloverResult{}, fmt.Errorf("%w: agent principals may not invoke rollover mode=fresh", authz.ErrForbidden)
+		}
 		if agt.Blocked && agt.BlockedKind == LaunchCauseAgyVersionUnsupported {
 			return RolloverResult{}, fmt.Errorf("%w: agent %q is blocked by unsupported agy version; install pinned agy %s before waking",
 				agy.ErrAgyVersionUnsupported, agt.ID, agy.PinnedAgyVersion)
@@ -159,7 +163,8 @@ func (o *Orchestrator) RequestRollover(ctx context.Context, req RolloverRequest)
 	if req.WakeNow {
 		item, err := o.cfg.Store.EnqueueInboxAndScheduleWake(store.EnqueueInboxReq{
 			AgentID: agt.ID, SenderID: firstNonEmpty(strings.TrimSpace(req.SenderID), "rollover"),
-			Mode: "follow_up", Urgency: "immediate", IdempotencyKey: req.IdempotencyKey,
+			SenderPrincipal: req.SenderPrincipal,
+			Mode:            "follow_up", Urgency: "immediate", IdempotencyKey: req.IdempotencyKey,
 			Body: firstNonEmpty(strings.TrimSpace(req.Prompt), fmt.Sprintf("Rollover wake (%s -> %s)", mode, target)),
 		}, now)
 		if err != nil {

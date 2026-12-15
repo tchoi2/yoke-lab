@@ -85,12 +85,12 @@ func (o *Orchestrator) holdIntentTTL() time.Duration {
 
 // canRegisterHoldIntent reports whether ctx's caller principal is eligible to
 // register a short-lived hold-request fairness intent on ErrAgentBusy.
-// Human (local) and internal daemon (system) callers may register intents;
-// agent:* callers are explicitly rejected so an agent can never starve siblings.
+// Only explicit human (local) and internal daemon (system) principals may
+// register intents; agent:* callers and contexts without a principal are rejected.
 func canRegisterHoldIntent(ctx context.Context) bool {
 	p, ok := authz.PrincipalFromContext(ctx)
 	if !ok {
-		return true
+		return false
 	}
 	if p.IsAgent() {
 		return false

@@ -1358,11 +1358,17 @@ func (a *Adapter) CancelTask(ctx context.Context, agentID, taskID string) error 
 	}
 	if !w.currentTask.canceled {
 		w.currentTask.canceled = true
-		close(w.currentTask.cancelCh)
+		if w.currentTask.cancelCh != nil {
+			close(w.currentTask.cancelCh)
+		}
 	}
+	skipServerInterrupt := !w.isRemoteRun && !w.currentTask.promptDispatched
 	turnSeq := w.turnSeq
 	w.mu.Unlock()
 
+	if skipServerInterrupt {
+		return nil
+	}
 	return a.Interrupt(ctx, agentID, turnSeq)
 }
 

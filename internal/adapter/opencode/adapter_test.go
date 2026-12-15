@@ -1980,3 +1980,163 @@ func TestCancelTaskConcurrentWithStreamDisconnectNoRace(t *testing.T) {
 		ts.Close()
 	}
 }
+
+func TestPreDispatchCancelTaskEmitsSingleCanceledEvent(t *testing.T) {
+	srv, _ := fakeopencode.NewServer(fakeopencode.Options{StateDir: t.TempDir()})
+
+	var mu sync.Mutex
+	eventCalls := 0
+	dropFirst := make(chan struct{})
+	var dropFirstOnce sync.Once
+	closeDropFirst := func() { dropFirstOnce.Do(func() { close(dropFirst) }) }
+
+	secondEntered := make(chan struct{})
+	allowSecond := make(chan struct{})
+	var allowSecondOnce sync.Once
+	closeAllowSecond := func() { allowSecondOnce.Do(func() { close(allowSecond) }) }
+
+	var promptCalls atomic.Int32
+	var interruptCalls atomic.Int32
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/event" {
+			mu.Lock()
+			eventCalls++
+			callNum := eventCalls
+			mu.Unlock()
+			if callNum == 1 {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("data: {\"id\":\"evt_0\",\"type\":\"server.connected\",\"data\":{}}\n\n"))
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
+				select {
+				case <-dropFirst:
+				case <-r.Context().Done():
+				}
+				return
+			}
+			if callNum == 2 {
+				close(secondEntered)
+				select {
+				case <-allowSecond:
+				case <-r.Context().Done():
+					return
+				}
+			}
+		}
+		if strings.HasSuffix(r.URL.Path, "/prompt") {
+			promptCalls.Add(1)
+		}
+		if strings.HasSuffix(r.URL.Path, "/interrupt") {
+			interruptCalls.Add(1)
+		}
+		srv.Handler().ServeHTTP(w, r)
+	}))
+	t.Cleanup(func() {
+		closeDropFirst()
+		closeAllowSecond()
+		srv.Close()
+		ts.CloseClientConnections()
+		ts.Close()
+	})
+
+	env := newTestEnv(t, func(cfg *Config) { cfg.ServerURL = ts.URL })
+	ctx := context.Background()
+
+	if _, err := env.adp.StartOrWake(ctx, adapter.StartOrWakeReq{
+		AgentID: "agent-predispatch-cancel",
+		WorkDir: env.dir,
+		Policy:  env.policy(),
+	}); err != nil {
+		t.Fatalf("StartOrWake: %v", err)
+	}
+
+	var canceledCount atomic.Int32
+	type runRes struct {
+		out adapter.TaskOutcome
+		err error
+	}
+	done := make(chan runRes, 1)
+	go func() {
+		out, err := env.adp.RunTask(ctx, adapter.RunTaskReq{
+			AgentID: "agent-predispatch-cancel",
+			TaskID:  "tsk-predispatch-cancel",
+			Prompt:  "should never dispatch",
+		}, adapter.CallbackSink{
+			OnEvent: func(ev adapter.Event) {
+				switch ev.Type {
+				case "turn.started":
+					// Drop SSE stream before RunTask reaches PostPrompt so RunTask parks
+					// deterministically in the pre-dispatch reconnect wait (!promptDispatched).
+					closeDropFirst()
+					select {
+					case <-secondEntered:
+					case <-time.After(5 * time.Second):
+						t.Errorf("timed out waiting for pre-dispatch SSE reconnect")
+						closeAllowSecond()
+					}
+				case "task.canceled":
+					canceledCount.Add(1)
+				}
+			},
+		})
+		done <- runRes{out: out, err: err}
+	}()
+
+	select {
+	case <-secondEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for worker to enter pre-dispatch SSE reconnect")
+	}
+
+	// Wait until the worker's streamConnected is false and RunTask is parked pre-dispatch.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		w := env.adp.getWorker("agent-predispatch-cancel")
+		if w != nil {
+			w.mu.Lock()
+			parked := !w.streamConnected && w.turnActive && w.currentTask != nil && !w.currentTask.promptDispatched
+			w.mu.Unlock()
+			if parked {
+				break
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// CancelTask twice while parked pre-dispatch; both must succeed without posting /interrupt.
+	if err := env.adp.CancelTask(ctx, "agent-predispatch-cancel", "tsk-predispatch-cancel"); err != nil {
+		t.Fatalf("first pre-dispatch CancelTask: %v", err)
+	}
+	if err := env.adp.CancelTask(ctx, "agent-predispatch-cancel", "tsk-predispatch-cancel"); err != nil {
+		t.Fatalf("second pre-dispatch CancelTask: %v", err)
+	}
+
+	select {
+	case res := <-done:
+		if !errors.Is(res.err, context.Canceled) {
+			t.Fatalf("RunTask err=%v, want context.Canceled", res.err)
+		}
+		if res.out.Status != adapter.TaskCanceled {
+			t.Fatalf("RunTask status=%q, want %q", res.out.Status, adapter.TaskCanceled)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for RunTask to cancel pre-dispatch")
+	}
+
+	// Allow the reconnected SSE stream to finish and settle briefly to ensure no late duplicate event arrives.
+	closeAllowSecond()
+	time.Sleep(30 * time.Millisecond)
+
+	if got := canceledCount.Load(); got != 1 {
+		t.Fatalf("task.canceled emitted %d times, want exactly 1", got)
+	}
+	if got := promptCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 /prompt calls on pre-dispatch cancel, got %d", got)
+	}
+	if got := interruptCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 /interrupt calls on pre-dispatch cancel, got %d", got)
+	}
+}

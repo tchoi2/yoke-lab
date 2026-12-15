@@ -1951,3 +1951,114 @@ func TestAsyncSnapshotCoord_T1_TerminateMidTurnWithOpenShellNoFalseWorkLost(t *t
 		t.Fatalf("T1 FAILURE: expected SnapshotPending=false after clearPendingIfCoveredForTerminate")
 	}
 }
+
+// TestSnapshotCoord_StoppingSkipsQueuedFollowUpCycle verifies that once orchestrator
+// shutdown sets o.stopping=true while an async snapshot is in flight, a queued follow-up
+// mutation does NOT re-enter another snapshot cycle and preserves durable snapshot_pending=1.
+func TestSnapshotCoord_StoppingSkipsQueuedFollowUpCycle(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	tmp := t.TempDir()
+	repo := initReviewGitRepo(t)
+	ds, err := store.OpenDaemonStore(filepath.Join(tmp, "daemon.db"))
+	if err != nil {
+		t.Fatalf("OpenDaemonStore: %v", err)
+	}
+	t.Cleanup(func() { _ = ds.Close() })
+
+	drv := newReviewControllableDriver(t)
+	conn := connectReviewProvider(t, drv)
+	t.Cleanup(func() {
+		_ = conn.prov.Close()
+		conn.closeTransportOnly()
+	})
+	orch, ocancel := newReviewOrchestrator(t, ds, tmp, filepath.Join(tmp, "shadows"), filepath.Join(tmp, "objects"), conn.prov, nil)
+	t.Cleanup(func() {
+		ocancel()
+		orch.Stop()
+	})
+
+	spawned, err := orch.SpawnManagedAgent(ctx, SpawnRequest{
+		Name:       "snap-stop-followup",
+		SpecRef:    "worker",
+		Harness:    "yoke-native",
+		WorkDir:    repo,
+		Remote:     true,
+		DriverName: "fake-remote",
+	})
+	if err != nil {
+		t.Fatalf("SpawnManagedAgent: %v", err)
+	}
+	agID := spawned.Detail.Agent.ID
+
+	// Establish a live remote sandbox and let initial snapshot finish.
+	if _, err := orch.ExecAgent(ctx, ExecAgentRequest{AgentID: agID, Command: "echo init > init.txt"}); err != nil {
+		t.Fatalf("initial ExecAgent: %v", err)
+	}
+	if err := orch.waitForSnapshotCoverage(ctx, agID, 0); err != nil {
+		t.Fatalf("initial waitForSnapshotCoverage: %v", err)
+	}
+	sbID := orch.LiveRemoteSandboxID(agID)
+	if sbID == "" {
+		t.Fatal("expected live remote sandbox ID")
+	}
+
+	// Block the next snapshot in FSManifest so we can queue a second mutation and set o.stopping=true.
+	drv.setBlockManifest(true)
+	t.Cleanup(func() { drv.setBlockManifest(false) })
+	beforeManifests := drv.manifestCount.Load()
+
+	seq1 := orch.scheduleAsyncSnapshot(agID, sbID, "", "cycle-1")
+	select {
+	case <-drv.manifestHitCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for cycle-1 snapshot to enter FSManifest")
+	}
+
+	// Queue a follow-up mutation while cycle-1 is in flight, then mark orchestrator stopping.
+	seq2 := orch.scheduleAsyncSnapshot(agID, sbID, "", "cycle-2-while-stopping")
+	if seq2 <= seq1 {
+		t.Fatalf("expected seq2 (%d) > seq1 (%d)", seq2, seq1)
+	}
+
+	orch.mu.Lock()
+	orch.stopping = true
+	orch.mu.Unlock()
+	defer func() {
+		orch.mu.Lock()
+		orch.stopping = false
+		orch.mu.Unlock()
+	}()
+
+	// Release cycle-1 snapshot: worker MUST exit cleanly without entering cycle-2.
+	drv.setBlockManifest(false)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if !orch.RemoteSnapshotState(agID).InFlight {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	st := orch.RemoteSnapshotState(agID)
+	if st.InFlight {
+		t.Fatalf("expected async snapshot worker to exit when stopping, got %+v", st)
+	}
+	if st.HasLease {
+		t.Fatalf("expected async snapshot lease released when stopping, got %+v", st)
+	}
+	if got := drv.manifestCount.Load() - beforeManifests; got != 1 {
+		t.Fatalf("expected exactly 1 FSManifest call (no re-entry while stopping), got %d", got)
+	}
+	if st.CoveredSeq >= st.MutationSeq {
+		t.Fatalf("expected seq2 uncovered after shutdown exit, got covered=%d mut=%d", st.CoveredSeq, st.MutationSeq)
+	}
+	envAfter, err := ds.GetAgentEnvironment(agID)
+	if err != nil {
+		t.Fatalf("GetAgentEnvironment: %v", err)
+	}
+	if !envAfter.SnapshotPending {
+		t.Fatal("expected durable snapshot_pending=true preserved when follow-up skipped on shutdown")
+	}
+}

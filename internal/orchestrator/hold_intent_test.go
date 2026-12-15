@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/authz"
 	"github.com/tchoi2/yoke/internal/store"
 )
 
@@ -169,8 +170,9 @@ func TestHoldIntent_TOCTOUTurnAdmissionAndRetireCleanup(t *testing.T) {
 		t.Fatal("RetireAgent did not delete holdIntents entry")
 	}
 
-	// 4. Retired agent and ErrRewindActive MUST NOT register a hold intent.
-	if _, err := orch.AcquireAgentHold(ctx, AcquireHoldRequest{AgentID: agt.ID}); !errors.Is(err, store.ErrConflict) {
+	// 4. Retired agent and ErrRewindActive MUST NOT register a hold intent even with a human principal.
+	humanCtx := authz.WithPrincipal(ctx, authz.LocalUID(1000))
+	if _, err := orch.AcquireAgentHold(humanCtx, AcquireHoldRequest{AgentID: agt.ID}); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("AcquireAgentHold on retired agent: err=%v, want ErrConflict", err)
 	}
 	if orch.HasActiveHoldIntent(agt.ID) {
@@ -190,7 +192,7 @@ func TestHoldIntent_TOCTOUTurnAdmissionAndRetireCleanup(t *testing.T) {
 	orch.mu.Lock()
 	orch.rewinding[agtRw.ID] = struct{}{}
 	orch.mu.Unlock()
-	if _, err := orch.AcquireAgentHold(ctx, AcquireHoldRequest{AgentID: agtRw.ID}); !errors.Is(err, ErrRewindActive) {
+	if _, err := orch.AcquireAgentHold(humanCtx, AcquireHoldRequest{AgentID: agtRw.ID}); !errors.Is(err, ErrRewindActive) {
 		t.Fatalf("AcquireAgentHold while rewinding: err=%v, want ErrRewindActive", err)
 	}
 	orch.mu.Lock()
@@ -199,5 +201,26 @@ func TestHoldIntent_TOCTOUTurnAdmissionAndRetireCleanup(t *testing.T) {
 	orch.mu.Unlock()
 	if rwIntent {
 		t.Fatal("ErrRewindActive must not register hold intent")
+	}
+}
+
+func TestCanRegisterHoldIntent(t *testing.T) {
+	cases := []struct {
+		name string
+		ctx  context.Context
+		want bool
+	}{
+		{name: "missing_principal_defaults_false", ctx: context.Background(), want: false},
+		{name: "agent_principal_rejected", ctx: authz.WithPrincipal(context.Background(), authz.Agent("agt_1", "local:1000", "tok")), want: false},
+		{name: "unknown_kind_rejected", ctx: authz.WithPrincipal(context.Background(), authz.Principal{Kind: "other", ID: "x"}), want: false},
+		{name: "local_human_allowed", ctx: authz.WithPrincipal(context.Background(), authz.LocalUID(1000)), want: true},
+		{name: "system_allowed", ctx: authz.WithPrincipal(context.Background(), authz.System()), want: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := canRegisterHoldIntent(tc.ctx); got != tc.want {
+				t.Fatalf("canRegisterHoldIntent(%s) = %v, want %v", tc.name, got, tc.want)
+			}
+		})
 	}
 }

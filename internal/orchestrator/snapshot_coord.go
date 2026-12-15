@@ -470,12 +470,31 @@ func (o *Orchestrator) computeAsyncRetryDelay(retryCount int) time.Duration {
 	return delay
 }
 
+func (o *Orchestrator) isShuttingDown() bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.stopping || (o.ctx != nil && o.ctx.Err() != nil)
+}
+
 func (o *Orchestrator) runAsyncSnapshotWorker(c *remoteSnapshotCoord, sandboxID, remoteRef, detail string) {
 	curSbID := sandboxID
 	curRef := remoteRef
 	curDetail := detail
 
 	for {
+		if o.isShuttingDown() {
+			c.mu.Lock()
+			relID, relStop, relDone := c.takeAsyncLeaseForReleaseLocked()
+			c.mu.Unlock()
+			o.releaseAsyncLease(c.agentID, relID, relStop, relDone)
+			c.mu.Lock()
+			c.inFlight = false
+			c.queued = false
+			c.queuedSeq = 0
+			c.broadcastLocked()
+			c.mu.Unlock()
+			return
+		}
 		c.mu.Lock()
 		if c.closed {
 			c.inFlight = false
@@ -587,6 +606,7 @@ func (o *Orchestrator) runAsyncSnapshotWorker(c *remoteSnapshotCoord, sandboxID,
 
 		if snapErr == nil {
 			turnActiveNow := o.isInFlight(c.agentID)
+			stoppingNow := o.isShuttingDown()
 
 			c.pendingDBMu.Lock()
 			c.mu.Lock()
@@ -613,8 +633,9 @@ func (o *Orchestrator) runAsyncSnapshotWorker(c *remoteSnapshotCoord, sandboxID,
 				return
 			}
 			// Coalesced follow-up: if additional mutations arrived during this snapshot AND no
-			// turn is actively running to supersede them, loop once more (keeping snapshot_pending=1)!
-			if !c.closed && effectiveCovered < c.mutationSeq {
+			// turn is actively running to supersede them (and orchestrator is not shutting down),
+			// loop once more (keeping snapshot_pending=1)!
+			if !c.closed && !stoppingNow && effectiveCovered < c.mutationSeq {
 				c.coveredSeq = effectiveCovered
 				if turnActiveNow {
 					// A turn started while we were snapshotting; defer to turn-boundary snapshot!
@@ -673,9 +694,7 @@ func (o *Orchestrator) runAsyncSnapshotWorker(c *remoteSnapshotCoord, sandboxID,
 			o.releaseAsyncLease(c.agentID, relID, relStop, relDone)
 
 			turnActiveAfter := o.isInFlight(c.agentID)
-			o.mu.Lock()
-			stoppingAfter := o.stopping || (o.ctx != nil && o.ctx.Err() != nil)
-			o.mu.Unlock()
+			stoppingAfter := o.isShuttingDown()
 			c.mu.Lock()
 			if effectiveCovered > c.coveredSeq {
 				c.coveredSeq = effectiveCovered
@@ -744,9 +763,7 @@ func (o *Orchestrator) runAsyncSnapshotWorker(c *remoteSnapshotCoord, sandboxID,
 			relDone chan struct{}
 		)
 		now := o.now()
-		o.mu.Lock()
-		stopping := o.stopping || (o.ctx != nil && o.ctx.Err() != nil)
-		o.mu.Unlock()
+		stopping := o.isShuttingDown()
 		c.mu.Lock()
 		if c.degradedSince.IsZero() {
 			c.degradedSince = now
@@ -781,9 +798,7 @@ func (o *Orchestrator) runAsyncSnapshotWorker(c *remoteSnapshotCoord, sandboxID,
 			o.releaseAsyncLease(c.agentID, relID, relStop, relDone)
 			o.recordSnapshotLeaseReleased(c.agentID, curSbID, curRef, releaseLeaseReason, snapErr.Error(), now)
 			turnActiveNow := o.isInFlight(c.agentID)
-			o.mu.Lock()
-			stoppingAfter := o.stopping || (o.ctx != nil && o.ctx.Err() != nil)
-			o.mu.Unlock()
+			stoppingAfter := o.isShuttingDown()
 			c.mu.Lock()
 			if c.queued && c.coveredSeq < c.mutationSeq && !c.closed && !c.turnPending && !stoppingAfter {
 				if turnActiveNow {
@@ -847,15 +862,9 @@ func (o *Orchestrator) recordSnapshotLeaseReleased(agentID, sandboxID, remoteRef
 }
 
 func (o *Orchestrator) triggerDegradedSnapshotRetry(c *remoteSnapshotCoord, sandboxID, remoteRef string) {
-	if c == nil {
+	if c == nil || o.isShuttingDown() {
 		return
 	}
-	o.mu.Lock()
-	if o.stopping || (o.ctx != nil && o.ctx.Err() != nil) {
-		o.mu.Unlock()
-		return
-	}
-	o.mu.Unlock()
 
 	if o.LiveRemoteSandboxID(c.agentID) == "" {
 		// S3 follow-up: if the sandbox became untracked before the retry timer fired,
@@ -908,6 +917,9 @@ func (o *Orchestrator) triggerDegradedSnapshotRetry(c *remoteSnapshotCoord, sand
 // queued and uncovered with no snapshot currently in flight (e.g. if a turn exits early
 // without reaching its turn-boundary snapshot, or when Diff/Promote/Retire waits).
 func (o *Orchestrator) kickQueuedAsyncSnapshotIfAny(agentID string) {
+	if o.isShuttingDown() {
+		return
+	}
 	c := o.getSnapshotCoord(agentID)
 	if c == nil {
 		return
@@ -952,6 +964,9 @@ func (o *Orchestrator) kickQueuedAsyncSnapshotIfAny(agentID string) {
 // kickImmediateRecoverySnapshotIfDegraded triggers one immediate retry attempt when an agent
 // is in degraded snapshot posture with uncovered mutations (used by Retire before failing).
 func (o *Orchestrator) kickImmediateRecoverySnapshotIfDegraded(agentID string) {
+	if o.isShuttingDown() {
+		return
+	}
 	c := o.getSnapshotCoord(agentID)
 	if c == nil {
 		return
@@ -1041,6 +1056,7 @@ func (o *Orchestrator) snapshotRemoteTurnBoundarySynced(
 						_ = o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, sbID, ref, "running", "", o.now())
 					}
 				}
+				stoppingNow := o.isShuttingDown()
 				c.pendingDBMu.Lock()
 				c.mu.Lock()
 				effectiveCovered := c.coveredSeq
@@ -1053,7 +1069,7 @@ func (o *Orchestrator) snapshotRemoteTurnBoundarySynced(
 				c.nextRetryAt = time.Time{}
 				c.cancelRetryTimerLocked()
 
-				if !c.closed && effectiveCovered < c.mutationSeq {
+				if !c.closed && !stoppingNow && effectiveCovered < c.mutationSeq {
 					// Another exec completed while the turn-boundary snapshot was running:
 					// keep c.inFlight=true and snapshot_pending=1, and kick one coalesced async follow-up!
 					c.coveredSeq = effectiveCovered
@@ -1097,9 +1113,7 @@ func (o *Orchestrator) snapshotRemoteTurnBoundarySynced(
 
 				o.releaseAsyncLease(agentID, relID, relStop, relDone)
 
-				o.mu.Lock()
-				stoppingAfter := o.stopping || (o.ctx != nil && o.ctx.Err() != nil)
-				o.mu.Unlock()
+				stoppingAfter := o.isShuttingDown()
 				c.mu.Lock()
 				if effectiveCovered > c.coveredSeq {
 					c.coveredSeq = effectiveCovered
@@ -1134,9 +1148,7 @@ func (o *Orchestrator) snapshotRemoteTurnBoundarySynced(
 			// Turn-boundary snapshot failed -> mark coordinator degraded, keep lease held
 			// and snapshot_pending=1, schedule capped exponential backoff retries!
 			now := o.now()
-			o.mu.Lock()
-			stopping := o.stopping || (o.ctx != nil && o.ctx.Err() != nil)
-			o.mu.Unlock()
+			stopping := o.isShuttingDown()
 			c.mu.Lock()
 			if c.degradedSince.IsZero() {
 				c.degradedSince = now

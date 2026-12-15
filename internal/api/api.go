@@ -1880,11 +1880,13 @@ func (s *Server) handleAgentRollover(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if strings.EqualFold(strings.TrimSpace(req.Mode), "fresh") && s.principalFromRequest(r).IsAgent() {
+	p := s.principalFromRequest(r)
+	if strings.EqualFold(strings.TrimSpace(req.Mode), "fresh") && p.IsAgent() {
 		writeErr(w, http.StatusForbidden, fmt.Errorf("%w: agent principals may not invoke rollover mode=fresh", authz.ErrForbidden))
 		return
 	}
 	req.AgentID = id
+	req.SenderPrincipal = p.String()
 	res, err := s.orch.RequestRollover(r.Context(), req)
 	if err != nil {
 		writeOrchestratorErr(w, err)
