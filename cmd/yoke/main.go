@@ -902,6 +902,13 @@ func newProductionRemoteDrivers(cfg config.Config) ([]orchestrator.RemoteDriverC
 			DefaultClaudeVersion:       strings.TrimSpace(d.DefaultClaudeVersion),
 			RemoteOpencodeBinary:       strings.TrimSpace(d.RemoteOpencodeBinary),
 			DefaultOpencodeVersion:     strings.TrimSpace(d.DefaultOpencodeVersion),
+			RemoteAgyBinary:            strings.TrimSpace(d.RemoteAgyBinary),
+			DefaultAgyVersion:          strings.TrimSpace(d.DefaultAgyVersion),
+			AgyInstallURL:              strings.TrimSpace(d.AgyInstallURL),
+			AgyInstallSHA512:           strings.ToLower(strings.TrimSpace(d.AgyInstallSHA512)),
+			AgyGatewayURL:              strings.TrimSpace(d.AgyGatewayURL),
+			AgyGatewayWireProtocol:     strings.ToLower(strings.TrimSpace(d.AgyGatewayWireProtocol)),
+			AgyGatewayModels:           append([]string(nil), d.AgyGatewayModels...),
 		})
 	}
 	return driverCfgs, provs, nil

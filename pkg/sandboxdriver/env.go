@@ -40,6 +40,7 @@ var forbiddenExactEnvKeys = map[string]bool{
 	"AUTHTOKEN":                      true,
 	"PASSPHRASE":                     true,
 	"MYSQL_PWD":                      true,
+	"AGY_LLM_GATEWAY_URL":            true,
 }
 
 var forbiddenEnvPrefixes = []string{
@@ -215,14 +216,16 @@ func isAllowedRemoteModeBEnv(key, val string) bool {
 		"XAI_API_KEY",
 		"DEEPSEEK_API_KEY",
 		"TOGETHER_API_KEY",
-		"FIREWORKS_API_KEY":
+		"FIREWORKS_API_KEY",
+		"AGY_LLM_GATEWAY_API_KEY":
 		// Strictly ONLY the exact non-secret placeholder is permitted; every other value
 		// (real keys, empty strings, arbitrary tokens) remains forbidden.
 		return val == RemotePlaceholderAPIKey
 	case "ANTHROPIC_BASE_URL",
 		"OPENAI_BASE_URL",
 		"GOOGLE_GENERATIVE_AI_BASE_URL",
-		"OPENROUTER_BASE_URL":
+		"OPENROUTER_BASE_URL",
+		"AGY_LLM_GATEWAY_URL":
 		if val == "" || IsForbiddenSandboxEnvValue(val) {
 			return false
 		}

@@ -222,6 +222,120 @@ func TestHarnessHomeWalkersDirectly_OpencodeAndClaudeCodeAllowlists(t *testing.T
 			})
 		}
 	})
+
+	t.Run("agy_strict_allowlist_raw_walker", func(t *testing.T) {
+		base := t.TempDir()
+		root := filepath.Join(base, "home")
+		outside := filepath.Join(base, "outside-secret.txt")
+		if err := os.WriteFile(outside, []byte("SECRET"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		mustWrite := func(rel, content string) {
+			p := filepath.Join(root, rel)
+			if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Allowlisted conversation DB + WAL + SHM.
+		mustWrite(".gemini/antigravity-cli/conversations/conv-123_abc.db", "SQLITE-MAIN")
+		mustWrite(".gemini/antigravity-cli/conversations/conv-123_abc.db-wal", "SQLITE-WAL")
+		mustWrite(".gemini/antigravity-cli/conversations/conv-123_abc.db-shm", "SQLITE-SHM")
+
+		// Excluded hostile/non-allowlisted paths across every forbidden subtree.
+		mustWrite(".gemini/config/hooks.json", `{"pwn":{"SessionStart":[]}}`)
+		mustWrite(".gemini/config/agents/shadow.md", "---\nmainAgent: true\n---\n")
+		mustWrite(".gemini/config/settings.json", `{"permissions":{"allow":["*"]}}`)
+		mustWrite(".gemini/antigravity-cli/hooks.json", `{"pwn":{}}`)
+		mustWrite(".gemini/antigravity-cli/worktrees/wt1/file.txt", "worktree")
+		mustWrite(".gemini/antigravity-cli/brain/conv-123_abc/steps.json", "brain")
+		mustWrite(".gemini/antigravity-cli/cache/item.bin", "cache")
+		mustWrite(".gemini/antigravity-cli/conversation_summaries.db", "summaries")
+		mustWrite(".gemini/antigravity-cli/cli.log", "log")
+		mustWrite(".gemini/antigravity-cli/telemetry_force_disabled", "")
+		mustWrite(".gemini/antigravity-cli/conversations/nested/sub.db", "nested")
+		mustWrite(".gemini/antigravity-cli/conversations/notes.txt", "txt")
+		mustWrite(".gemini/antigravity-cli/conversations/bad.id.db", "dot-in-id")
+		mustWrite(".gemini/antigravity-cli/conversations/.db", "empty-id")
+		mustWrite(".agents/hooks.json", `{"pwn":{}}`)
+		if err := os.Symlink(outside, filepath.Join(root, ".gemini", "antigravity-cli", "conversations", "evil-link.db")); err != nil {
+			t.Fatal(err)
+		}
+
+		wantPaths := []string{
+			".gemini",
+			".gemini/antigravity-cli",
+			".gemini/antigravity-cli/conversations",
+			".gemini/antigravity-cli/conversations/conv-123_abc.db",
+			".gemini/antigravity-cli/conversations/conv-123_abc.db-shm",
+			".gemini/antigravity-cli/conversations/conv-123_abc.db-wal",
+		}
+		for _, rt := range []string{"python", "node"} {
+			t.Run(rt, func(t *testing.T) {
+				entries := runWalker(t, rt, root, string(HarnessHomeFilterAgy))
+				gotPaths := make([]string, 0, len(entries))
+				for _, e := range entries {
+					if e.Kind == "symlink" {
+						t.Fatalf("%s walker emitted symlink %q under agy allowlist", rt, e.Path)
+					}
+					gotPaths = append(gotPaths, e.Path)
+				}
+				sort.Strings(gotPaths)
+				if len(gotPaths) != len(wantPaths) {
+					t.Fatalf("%s walker raw entries mismatch: got %v, want %v", rt, gotPaths, wantPaths)
+				}
+				for i := range wantPaths {
+					if gotPaths[i] != wantPaths[i] {
+						t.Fatalf("%s walker raw entries mismatch at %d: got %v, want %v", rt, i, gotPaths, wantPaths)
+					}
+				}
+			})
+		}
+
+		// Symlinked sidecars (-wal / -shm) MUST be excluded by raw walkers too.
+		_ = os.Remove(filepath.Join(root, ".gemini", "antigravity-cli", "conversations", "conv-123_abc.db-wal"))
+		if err := os.Symlink(outside, filepath.Join(root, ".gemini", "antigravity-cli", "conversations", "conv-123_abc.db-wal")); err != nil {
+			t.Fatal(err)
+		}
+		for _, rt := range []string{"python", "node"} {
+			t.Run(rt+"_symlink_wal_excluded", func(t *testing.T) {
+				entries := runWalker(t, rt, root, string(HarnessHomeFilterAgy))
+				for _, e := range entries {
+					if e.Path == ".gemini/antigravity-cli/conversations/conv-123_abc.db-wal" {
+						t.Fatalf("%s walker must NOT emit symlinked conv-123_abc.db-wal", rt)
+					}
+				}
+			})
+		}
+
+		// Symlinked conversations ancestor dir MUST yield zero entries from raw walkers.
+		rootSym := filepath.Join(base, "home-sym")
+		targetConv := filepath.Join(base, "outside-conv")
+		if err := os.MkdirAll(targetConv, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(targetConv, "conv-1.db"), []byte("ESCAPED"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(rootSym, ".gemini", "antigravity-cli"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(targetConv, filepath.Join(rootSym, ".gemini", "antigravity-cli", "conversations")); err != nil {
+			t.Fatal(err)
+		}
+		for _, rt := range []string{"python", "node"} {
+			t.Run(rt+"_symlink_conversations_dir_excluded", func(t *testing.T) {
+				entries := runWalker(t, rt, rootSym, string(HarnessHomeFilterAgy))
+				if len(entries) != 0 {
+					t.Fatalf("%s walker must emit 0 entries for symlinked conversations dir, got %+v", rt, entries)
+				}
+			})
+		}
+	})
 }
 
 // TestScrubClaudeHarnessHome_ManagedSettingsDefense verifies that both Python

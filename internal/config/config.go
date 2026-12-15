@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/user"
@@ -673,18 +674,25 @@ type SandboxDriverConfig struct {
 	// AllowLoopbackReplay permits remote Mode B without an egress_profile ONLY when
 	// the agent's provider_base_url points strictly to an in-sandbox loopback HTTP server
 	// (e.g. http://127.0.0.1:<port>) for credential-free scripted replay proofs/tests.
-	AllowLoopbackReplay    bool   `toml:"allow_loopback_replay"`
-	RemoteClaudeBinary     string `toml:"remote_claude_binary"`
-	DefaultClaudeVersion   string `toml:"default_claude_version"`
-	RemoteOpencodeBinary   string `toml:"remote_opencode_binary"`
-	DefaultOpencodeVersion string `toml:"default_opencode_version"`
-	EgressProfile          string `toml:"egress_profile"`
-	KeepaliveInterval      string `toml:"keepalive_interval"`
-	KeepaliveTimeout       string `toml:"keepalive_timeout"`
-	MaxMissedKeepalives    int    `toml:"max_missed_keepalives"`
-	PollInterval           string `toml:"poll_interval"`
-	StatusTimeout          string `toml:"status_timeout"`
-	RejectSecretEnv        bool   `toml:"reject_secret_env"`
+	AllowLoopbackReplay    bool     `toml:"allow_loopback_replay"`
+	RemoteClaudeBinary     string   `toml:"remote_claude_binary"`
+	DefaultClaudeVersion   string   `toml:"default_claude_version"`
+	RemoteOpencodeBinary   string   `toml:"remote_opencode_binary"`
+	DefaultOpencodeVersion string   `toml:"default_opencode_version"`
+	RemoteAgyBinary        string   `toml:"remote_agy_binary"`
+	DefaultAgyVersion      string   `toml:"default_agy_version"`
+	AgyInstallURL          string   `toml:"agy_install_url"`
+	AgyInstallSHA512       string   `toml:"agy_install_sha512"`
+	AgyGatewayURL          string   `toml:"agy_gateway_url"`
+	AgyGatewayWireProtocol string   `toml:"agy_gateway_wire_protocol"`
+	AgyGatewayModels       []string `toml:"agy_gateway_models"`
+	EgressProfile          string   `toml:"egress_profile"`
+	KeepaliveInterval      string   `toml:"keepalive_interval"`
+	KeepaliveTimeout       string   `toml:"keepalive_timeout"`
+	MaxMissedKeepalives    int      `toml:"max_missed_keepalives"`
+	PollInterval           string   `toml:"poll_interval"`
+	StatusTimeout          string   `toml:"status_timeout"`
+	RejectSecretEnv        bool     `toml:"reject_secret_env"`
 }
 
 // EffectiveMinIsolation returns the driver's normalized minimum isolation level,
@@ -825,6 +833,36 @@ func (s SandboxConfig) Validate() error {
 		if ov := strings.TrimSpace(drv.DefaultOpencodeVersion); ov != "" {
 			if !isPinnedSemver(ov) {
 				return fmt.Errorf("sandbox.drivers[%q]: default_opencode_version %q must be an exact pinned semver (e.g. 2.2.6)", name, ov)
+			}
+		}
+		if av := strings.TrimSpace(drv.DefaultAgyVersion); av != "" {
+			if !isPinnedSemver(av) {
+				return fmt.Errorf("sandbox.drivers[%q]: default_agy_version %q must be an exact pinned semver (e.g. 1.5.31)", name, av)
+			}
+		}
+		agyURL := strings.TrimSpace(drv.AgyInstallURL)
+		agySHA := strings.TrimSpace(drv.AgyInstallSHA512)
+		if (agyURL != "") != (agySHA != "") {
+			return fmt.Errorf("sandbox.drivers[%q]: agy_install_url and agy_install_sha512 must be configured together", name)
+		}
+		if agyURL != "" {
+			if !isValidHTTPURLNoUserinfo(agyURL) {
+				return fmt.Errorf("sandbox.drivers[%q]: agy_install_url %q must be a valid http(s) URL without userinfo", name, agyURL)
+			}
+		}
+		if agySHA != "" {
+			if !isValidSHA512Hex(agySHA) {
+				return fmt.Errorf("sandbox.drivers[%q]: agy_install_sha512 must be a 128-character hex SHA-512 digest", name)
+			}
+		}
+		if gwURL := strings.TrimSpace(drv.AgyGatewayURL); gwURL != "" {
+			if !isValidHTTPURLNoUserinfo(gwURL) {
+				return fmt.Errorf("sandbox.drivers[%q]: agy_gateway_url %q must be a valid http(s) URL without userinfo", name, gwURL)
+			}
+		}
+		if wp := strings.ToLower(strings.TrimSpace(drv.AgyGatewayWireProtocol)); wp != "" {
+			if wp != "openai" && wp != "genai" {
+				return fmt.Errorf("sandbox.drivers[%q]: agy_gateway_wire_protocol %q must be \"openai\" or \"genai\"", name, drv.AgyGatewayWireProtocol)
 			}
 		}
 
@@ -1045,4 +1083,36 @@ func ResolveDriverEnv(drv SandboxDriverConfig, lookup func(string) (string, bool
 	}
 	sort.Strings(out)
 	return out
+}
+
+func isValidSHA512Hex(s string) bool {
+	if len(s) != 128 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidHTTPURLNoUserinfo(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.ContainsAny(s, " \t\r\n\x00") {
+		return false
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	if strings.TrimSpace(u.Host) == "" || u.User != nil {
+		return false
+	}
+	return true
 }

@@ -15,7 +15,7 @@ func TestAgySpecTrustWorkspaceExtensionsAndCatalog(t *testing.T) {
 	if desc.HarnessID != "agy" || desc.LoopLocation != adapter.LoopLocationWorkspace {
 		t.Fatalf("unexpected agy descriptor: %+v", desc)
 	}
-	if !desc.Capabilities.Interrupt || !desc.Capabilities.NativeResume || desc.Capabilities.Steer {
+	if !desc.Capabilities.Interrupt || !desc.Capabilities.NativeResume || desc.Capabilities.Steer || !desc.Capabilities.RemoteProcTransport {
 		t.Fatalf("unexpected agy capabilities: %+v", desc.Capabilities)
 	}
 

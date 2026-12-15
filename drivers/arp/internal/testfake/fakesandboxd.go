@@ -529,7 +529,7 @@ func (f *FakeSandboxd) Start(ctx context.Context, req *connect.Request[sandboxv1
 		return connect.NewError(connect.CodeInvalidArgument, errors.New("empty command"))
 	}
 
-	if f.FailPython3Exit.Load() && argv[0] == "python3" {
+	if f.FailPython3Exit.Load() && (argv[0] == "python3" || (argv[0] == "/bin/sh" && len(argv) >= 4 && argv[3] == "yoke-arp-walk")) {
 		_ = stream.Send(&sandboxv1.ProcessEvent{Event: &sandboxv1.ProcessEvent_Start{Start: &sandboxv1.StartEvent{Pid: fakePython3PID}}})
 		_ = stream.Send(&sandboxv1.ProcessEvent{Event: &sandboxv1.ProcessEvent_End{End: &sandboxv1.EndEvent{ExitCode: commandNotFoundExitCode, Error: "python3: not found"}}})
 		return nil

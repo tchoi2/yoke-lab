@@ -172,6 +172,16 @@ const (
 	// paths — including data/opencode/snapshot/ undo git repos, state/, config/,
 	// home/, cache/, and symlinks — are excluded.
 	HarnessHomeFilterOpencode HarnessHomeFilter = "opencode"
+
+	// HarnessHomeFilterAgy restricts snapshot and rehydrate to a strict
+	// allowlist of only the SQLite conversation files required for agy
+	// --conversation resume (.gemini/antigravity-cli/conversations/<id>.db,
+	// .db-wal, .db-shm, plus their real directory ancestors .gemini,
+	// .gemini/antigravity-cli, and .gemini/antigravity-cli/conversations).
+	// All other paths -- including .gemini/config/, hooks.json, agents/,
+	// worktrees/, brain/, cache/, conversation_summaries.db, and symlinks --
+	// are excluded.
+	HarnessHomeFilterAgy HarnessHomeFilter = "agy"
 )
 
 // HarnessHomeOption customizes SnapshotHarnessHome and InitOrRehydrateHarnessHome.
@@ -252,8 +262,53 @@ func isAllowedHarnessHomeEntry(filter HarnessHomeFilter, relPath, kind string) b
 			return false
 		}
 	}
+	if filter == HarnessHomeFilterAgy {
+		switch kind {
+		case "dir":
+			return norm == ".gemini" ||
+				norm == ".gemini/antigravity-cli" ||
+				norm == ".gemini/antigravity-cli/conversations"
+		case "file":
+			const prefix = ".gemini/antigravity-cli/conversations/"
+			if !strings.HasPrefix(norm, prefix) {
+				return false
+			}
+			base := strings.TrimPrefix(norm, prefix)
+			if strings.Contains(base, "/") {
+				return false
+			}
+			return isValidAgyConversationDBFilename(base)
+		default:
+			return false
+		}
+	}
 	if isExcludedHarnessHomePath(norm) {
 		return false
+	}
+	return true
+}
+
+func isValidAgyConversationDBFilename(base string) bool {
+	var id string
+	switch {
+	case strings.HasSuffix(base, ".db-wal"):
+		id = strings.TrimSuffix(base, ".db-wal")
+	case strings.HasSuffix(base, ".db-shm"):
+		id = strings.TrimSuffix(base, ".db-shm")
+	case strings.HasSuffix(base, ".db"):
+		id = strings.TrimSuffix(base, ".db")
+	default:
+		return false
+	}
+	if len(id) == 0 || len(id) > 128 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+		if !ok {
+			return false
+		}
 	}
 	return true
 }
@@ -299,7 +354,7 @@ func filterHarnessHomeEntries(filter HarnessHomeFilter, in []HarnessHomeEntry) [
 }
 
 const pyWalkHarnessHomeScript = `
-import hashlib, json, os, stat, sys
+import hashlib, json, os, re, stat, sys
 
 root = sys.argv[1]
 max_entries = int(sys.argv[2])
@@ -425,6 +480,50 @@ if os.path.isdir(root) and not os.path.islink(root):
                 append_entry({"path": "data", "kind": "dir", "mode": stat.S_IMODE(dst.st_mode) & 0o777})
                 append_entry({"path": "data/opencode", "kind": "dir", "mode": stat.S_IMODE(ost.st_mode) & 0o777})
                 for item in oc_files:
+                    append_entry(item)
+    elif filter_mode == "agy":
+        gem_dir = os.path.join(root, ".gemini")
+        cli_dir = os.path.join(gem_dir, "antigravity-cli")
+        conv_dir = os.path.join(cli_dir, "conversations")
+        try:
+            gst = os.lstat(gem_dir)
+            cst = os.lstat(cli_dir)
+            vst = os.lstat(conv_dir)
+        except OSError:
+            gst = cst = vst = None
+        if (
+            gst is not None and stat.S_ISDIR(gst.st_mode) and not stat.S_ISLNK(gst.st_mode)
+            and cst is not None and stat.S_ISDIR(cst.st_mode) and not stat.S_ISLNK(cst.st_mode)
+            and vst is not None and stat.S_ISDIR(vst.st_mode) and not stat.S_ISLNK(vst.st_mode)
+        ):
+            agy_re = re.compile(r"^[A-Za-z0-9_-]{1,128}\.db(?:-wal|-shm)?$")
+            agy_files = []
+            try:
+                names = sorted(os.listdir(conv_dir))
+            except OSError:
+                names = []
+            for fname in names:
+                if not agy_re.match(fname):
+                    continue
+                full = os.path.join(conv_dir, fname)
+                try:
+                    st = os.lstat(full)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                    continue
+                agy_files.append({
+                    "path": ".gemini/antigravity-cli/conversations/" + fname,
+                    "kind": "file",
+                    "mode": stat.S_IMODE(st.st_mode) & 0o777,
+                    "size": st.st_size,
+                    "sha256": hash_regular_file(full),
+                })
+            if agy_files:
+                append_entry({"path": ".gemini", "kind": "dir", "mode": stat.S_IMODE(gst.st_mode) & 0o777})
+                append_entry({"path": ".gemini/antigravity-cli", "kind": "dir", "mode": stat.S_IMODE(cst.st_mode) & 0o777})
+                append_entry({"path": ".gemini/antigravity-cli/conversations", "kind": "dir", "mode": stat.S_IMODE(vst.st_mode) & 0o777})
+                for item in agy_files:
                     append_entry(item)
     else:
         for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
@@ -622,6 +721,42 @@ if (rst && rst.isDirectory() && !rst.isSymbolicLink()) {
         pushEntry({ path: 'data', kind: 'dir', mode: dst.mode & 0o777 });
         pushEntry({ path: 'data/opencode', kind: 'dir', mode: ost.mode & 0o777 });
         for (const item of ocFiles) pushEntry(item);
+      }
+    }
+  } else if (filterMode === 'agy') {
+    const gemDir = path.join(root, '.gemini');
+    const cliDir = path.join(gemDir, 'antigravity-cli');
+    const convDir = path.join(cliDir, 'conversations');
+    const gst = lstatOrNull(gemDir);
+    const cst = lstatOrNull(cliDir);
+    const vst = lstatOrNull(convDir);
+    if (
+      gst && gst.isDirectory() && !gst.isSymbolicLink() &&
+      cst && cst.isDirectory() && !cst.isSymbolicLink() &&
+      vst && vst.isDirectory() && !vst.isSymbolicLink()
+    ) {
+      const agyRe = /^[A-Za-z0-9_-]{1,128}\.db(?:-wal|-shm)?$/;
+      const agyFiles = [];
+      let names = [];
+      try { names = fs.readdirSync(convDir).sort(); } catch {}
+      for (const fname of names) {
+        if (!agyRe.test(fname)) continue;
+        const full = path.join(convDir, fname);
+        const st = lstatOrNull(full);
+        if (!st || st.isSymbolicLink() || !st.isFile()) continue;
+        agyFiles.push({
+          path: '.gemini/antigravity-cli/conversations/' + fname,
+          kind: 'file',
+          mode: st.mode & 0o777,
+          size: st.size,
+          sha256: hashRegularFile(full),
+        });
+      }
+      if (agyFiles.length > 0) {
+        pushEntry({ path: '.gemini', kind: 'dir', mode: gst.mode & 0o777 });
+        pushEntry({ path: '.gemini/antigravity-cli', kind: 'dir', mode: cst.mode & 0o777 });
+        pushEntry({ path: '.gemini/antigravity-cli/conversations', kind: 'dir', mode: vst.mode & 0o777 });
+        for (const item of agyFiles) pushEntry(item);
       }
     }
   } else {
@@ -1603,13 +1738,11 @@ func runPortableHarnessHomeScript(
 	args []string,
 	stdin []byte,
 ) (executor.ExecResp, error) {
-	// Dispatch to python3 if available, else node (always present in Mode B images).
-	shell := `if command -v python3 >/dev/null 2>&1; then py="$1"; shift; shift; exec python3 -c "$py" "$@"; elif command -v node >/dev/null 2>&1; then shift; js="$1"; shift; exec node -e "$js" "$@"; else echo "neither python3 nor node found inside sandbox" >&2; exit 127; fi`
-	argv := make([]string, 0, 5+len(args))
-	argv = append(argv, "sh", "-c", shell, "yoke-hh", pyScript, nodeScript)
-	argv = append(argv, args...)
-	resp, err := execClient.Exec(ctx, executor.ExecReq{
-		Argv:           argv,
+	resp, err := RunHardenedRemoteScript(ctx, execClient, HardenedRemoteScriptReq{
+		Tag:            "yoke-hh",
+		PyScript:       pyScript,
+		NodeScript:     nodeScript,
+		Args:           args,
 		Stdin:          stdin,
 		Timeout:        harnessHomeExecTimeout,
 		MaxOutputBytes: harnessHomeExecOutputCap,
@@ -2352,10 +2485,14 @@ func (b *GitBundleStore) InitOrRehydrateHarnessHome(
 
 	// Always start from a clean per-agent directory inside the sandbox.
 	// Make any pre-existing read-only subdirs writable before rm -rf (R2-S1).
+	initShell := `if [ -e "$1" ] || [ -L "$1" ]; then chmod -R u+rwx -- "$1" 2>/dev/null || true; rm -rf -- "$1"; fi && mkdir -p -m 0700 -- "$1" "$1/.claude" "$1/.config" "$1/.local/share"`
+	if resolvedOpts.filter == HarnessHomeFilterAgy {
+		initShell = `if [ -e "$1" ] || [ -L "$1" ]; then chmod -R u+rwx -- "$1" 2>/dev/null || true; rm -rf -- "$1"; fi && mkdir -p -m 0700 -- "$1"`
+	}
 	initResp, err := execClient.Exec(ctx, executor.ExecReq{
 		Argv: []string{
 			"sh", "-c",
-			`if [ -e "$1" ] || [ -L "$1" ]; then chmod -R u+rwx -- "$1" 2>/dev/null || true; rm -rf -- "$1"; fi && mkdir -p -m 0700 -- "$1" "$1/.claude" "$1/.config" "$1/.local/share"`,
+			initShell,
 			"yoke-hh-init", cleanHome,
 		},
 		Timeout: 15 * time.Second,

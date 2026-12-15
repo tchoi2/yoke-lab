@@ -97,6 +97,22 @@ func (o *Orchestrator) runPostTurnHarnessConfigScan(
 		PlaceholderLedger:        o.cfg.PlaceholderLedger,
 	})
 	if err != nil {
+		summary := fmt.Sprintf("post-turn workspace harness config scan failed: %v", err)
+		_, _ = o.cfg.Store.RecordAgentEvent(agent.ID, "harness.post_turn_scan_failed", summary, now)
+		if o.cfg.EventSink != nil {
+			o.cfg.EventSink.EmitEvent(adapter.Event{
+				SchemaVersion: adapter.SchemaVersionC6,
+				Timestamp:     now,
+				Layer:         adapter.LayerHarness,
+				Type:          "harness.post_turn_scan_failed",
+				AgentID:       agent.ID,
+				TaskID:        taskID,
+				SessionID:     sessionID,
+				Harness:       agent.Harness,
+				Trusted:       true,
+				Payload:       map[string]any{"error": err.Error(), "remote": false},
+			})
+		}
 		return
 	}
 
@@ -117,6 +133,165 @@ func (o *Orchestrator) runPostTurnHarnessConfigScan(
 	}
 
 	summary := fmt.Sprintf("detected untrusted executable harness config after turn: [%s]", strings.Join(detected, ", "))
+	_, _ = o.cfg.Store.RecordAgentEvent(agent.ID, workspace.EventTypeUntrustedHarnessConfigDetected, summary, now)
+	if o.cfg.EventSink != nil {
+		o.cfg.EventSink.EmitEvent(adapter.Event{
+			SchemaVersion: adapter.SchemaVersionC6,
+			Timestamp:     now,
+			Layer:         adapter.LayerHarness,
+			Type:          workspace.EventTypeUntrustedHarnessConfigDetected,
+			AgentID:       agent.ID,
+			TaskID:        taskID,
+			SessionID:     sessionID,
+			Harness:       agent.Harness,
+			Trusted:       true,
+			Payload: map[string]any{
+				"paths":          detected,
+				"modified_paths": postScan.ModifiedPaths,
+			},
+		})
+	}
+	if adp != nil {
+		_ = adp.Sleep(ctx, agent.ID)
+	}
+	o.clearAwake(agent.ID)
+}
+
+func (o *Orchestrator) resolveRemoteVerifiedBaseline(ctx context.Context, workspaceID string) (privateGitDir, baseTreeOID, objectFormat string) {
+	if o == nil || o.cfg.BundleStore == nil || strings.TrimSpace(workspaceID) == "" {
+		return "", "", ""
+	}
+	if priv, treeOID, objFmt, err := o.cfg.BundleStore.InspectVerifiedBaseline(ctx, workspaceID); err == nil {
+		return priv, treeOID, objFmt
+	}
+	return "", "", ""
+}
+
+// runPreTurnRemoteHarnessConfigGate scans a remote sandbox workspace from
+// workDir up to the VCS root before launching an agy turn, comparing any
+// regular-file hits strictly against Zone 1's verified baseline.
+func (o *Orchestrator) runPreTurnRemoteHarnessConfigGate(
+	ctx context.Context,
+	agent store.Agent,
+	live *liveRemoteSandbox,
+	pol adapter.PolicyProfile,
+) (workspace.HarnessConfigScanResult, error) {
+	if !needsAgyWorkspaceConfigGate(agent.Harness) {
+		return workspace.HarnessConfigScanResult{Allowed: true}, nil
+	}
+	if live == nil {
+		return workspace.HarnessConfigScanResult{}, fmt.Errorf("remote workspace harness config scan: remote sandbox is not hydrated")
+	}
+	o.mu.Lock()
+	remoteExec := live.exec
+	workDir := strings.TrimSpace(live.remoteWorkDir)
+	wsID := live.workspaceID
+	o.mu.Unlock()
+	if remoteExec == nil {
+		return workspace.HarnessConfigScanResult{}, fmt.Errorf("remote workspace harness config scan: remote executor is nil")
+	}
+	if workDir == "" {
+		workDir = "."
+	}
+	privDir, baseTreeOID, objFmt := o.resolveRemoteVerifiedBaseline(ctx, wsID)
+	res, err := workspace.ScanRemoteWorkspaceHarnessConfig(ctx, workspace.RemoteHarnessConfigScanReq{
+		Executor:                 remoteExec,
+		WorkDir:                  workDir,
+		PrivateGitDir:            privDir,
+		BaseTreeOID:              baseTreeOID,
+		ObjectFormat:             objFmt,
+		TrustWorkspaceExtensions: pol.TrustWorkspaceExtensions,
+	})
+	if err != nil {
+		// Fail closed for this turn without misclassifying driver/transport/context
+		// infra errors as untrusted_harness_config tamper; only !res.Allowed below
+		// wraps ErrUntrustedHarnessConfig.
+		return res, fmt.Errorf("remote workspace harness config scan failed: %w", err)
+	}
+	if !res.Allowed {
+		return res, res.Err(pol.TrustWorkspaceExtensions)
+	}
+	return res, nil
+}
+
+// runPostTurnRemoteHarnessConfigScan rescans a remote sandbox workspace after an
+// agy turn and records a durable event + C6 event if any new or modified
+// executable harness config files appeared during the turn.
+func (o *Orchestrator) runPostTurnRemoteHarnessConfigScan(
+	ctx context.Context,
+	agent store.Agent,
+	adp adapter.HarnessAdapter,
+	live *liveRemoteSandbox,
+	sessionID string,
+	taskID string,
+	pol adapter.PolicyProfile,
+	preScan workspace.HarnessConfigScanResult,
+	now time.Time,
+) {
+	if !needsAgyWorkspaceConfigGate(agent.Harness) || live == nil {
+		return
+	}
+	o.mu.Lock()
+	remoteExec := live.exec
+	workDir := strings.TrimSpace(live.remoteWorkDir)
+	wsID := live.workspaceID
+	o.mu.Unlock()
+	if remoteExec == nil {
+		return
+	}
+	if workDir == "" {
+		workDir = "."
+	}
+	privDir, baseTreeOID, objFmt := o.resolveRemoteVerifiedBaseline(ctx, wsID)
+	postScan, err := workspace.ScanRemoteWorkspaceHarnessConfig(ctx, workspace.RemoteHarnessConfigScanReq{
+		Executor:                 remoteExec,
+		WorkDir:                  workDir,
+		PrivateGitDir:            privDir,
+		BaseTreeOID:              baseTreeOID,
+		ObjectFormat:             objFmt,
+		TrustWorkspaceExtensions: pol.TrustWorkspaceExtensions,
+	})
+	if err != nil {
+		summary := fmt.Sprintf("post-turn remote workspace harness config scan failed: %v", err)
+		_, _ = o.cfg.Store.RecordAgentEvent(agent.ID, "harness.post_turn_scan_failed", summary, now)
+		if o.cfg.EventSink != nil {
+			o.cfg.EventSink.EmitEvent(adapter.Event{
+				SchemaVersion: adapter.SchemaVersionC6,
+				Timestamp:     now,
+				Layer:         adapter.LayerHarness,
+				Type:          "harness.post_turn_scan_failed",
+				AgentID:       agent.ID,
+				TaskID:        taskID,
+				SessionID:     sessionID,
+				Harness:       agent.Harness,
+				Trusted:       true,
+				Payload:       map[string]any{"error": err.Error(), "remote": true},
+			})
+		}
+		if adp != nil {
+			_ = adp.Sleep(ctx, agent.ID)
+		}
+		o.clearAwake(agent.ID)
+		return
+	}
+
+	prePaths := make(map[string]workspace.HarnessConfigHit, len(preScan.Hits))
+	for _, h := range preScan.Hits {
+		prePaths[h.Path] = h
+	}
+
+	var detected []string
+	for _, h := range postScan.Hits {
+		prev, existed := prePaths[h.Path]
+		if !existed || !h.MatchesBaseCommit || prev.Kind != h.Kind || prev.MatchesBaseCommit != h.MatchesBaseCommit {
+			detected = append(detected, h.Path)
+		}
+	}
+	if len(detected) == 0 {
+		return
+	}
+
+	summary := fmt.Sprintf("detected untrusted executable harness config after remote turn: [%s]", strings.Join(detected, ", "))
 	_, _ = o.cfg.Store.RecordAgentEvent(agent.ID, workspace.EventTypeUntrustedHarnessConfigDetected, summary, now)
 	if o.cfg.EventSink != nil {
 		o.cfg.EventSink.EmitEvent(adapter.Event{

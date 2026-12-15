@@ -54,11 +54,12 @@ func (e *ConversationTamperError) Unwrap() []error {
 // row 'main' of `trajectory_metadata_blob` before an existing agy conversation
 // may resume.
 type ConversationGuardExpectation struct {
-	ConversationID  string
-	CustomAgentName string
-	ToolWhitelist   []string
-	IsoHome         string
-	MainBlobSHA256  string
+	ConversationID   string
+	CustomAgentName  string
+	ToolWhitelist    []string
+	IsoHome          string
+	MainBlobSHA256   string
+	ExpectedHooksDir string
 }
 
 // ExpectedConversationDBTableDDL pins the exact sqlite_master.sql DDL for every
@@ -550,7 +551,14 @@ func VerifyTrajectoryMetadataBlob(blob []byte, exp ConversationGuardExpectation)
 	if !bytes.Equal(f4Resolved, f10Resolved) {
 		return errors.New("field 4.7.18 and field 10.18 DeclarativeAgentConfig bytes are not equal")
 	}
-	if err := verifyDeclarativeAgentConfig(f4Resolved, expectedURI, expectedTools); err != nil {
+	expectedHooksDir := ""
+	if strings.TrimSpace(exp.ExpectedHooksDir) != "" {
+		expectedHooksDir = filepath.ToSlash(cleanAbsPath(exp.ExpectedHooksDir))
+		if expectedHooksDir == "" || expectedHooksDir == "/" {
+			return errors.New("expected hooks directory is invalid")
+		}
+	}
+	if err := verifyDeclarativeAgentConfig(f4Resolved, expectedURI, expectedHooksDir, expectedTools); err != nil {
 		return fmt.Errorf("field 4.7.18/10.18: %w", err)
 	}
 	return nil
@@ -750,7 +758,7 @@ func verifyActiveAgentConfig(msg []byte, expectedURI string) ([]byte, error) {
 }
 
 // DeclarativeAgentConfig (field 4.7.18 and 10.18): ONLY {1, 4}, both required, singular wt=2.
-func verifyDeclarativeAgentConfig(msg []byte, expectedURI string, expectedTools map[string]bool) error {
+func verifyDeclarativeAgentConfig(msg []byte, expectedURI, expectedHooksDir string, expectedTools map[string]bool) error {
 	fields, err := decodeProtobufFields(msg)
 	if err != nil {
 		return fmt.Errorf("parse DeclarativeAgentConfig: %w", err)
@@ -790,7 +798,7 @@ func verifyDeclarativeAgentConfig(msg []byte, expectedURI string, expectedTools 
 	if err := verifyDeclarativeComponentConfig(compMsg, expectedTools); err != nil {
 		return fmt.Errorf("field 1: %w", err)
 	}
-	if err := verifyCustomizationDiscovery(discMsg, expectedURI); err != nil {
+	if err := verifyCustomizationDiscovery(discMsg, expectedURI, expectedHooksDir); err != nil {
 		return fmt.Errorf("field 4: %w", err)
 	}
 	return nil
@@ -928,14 +936,16 @@ func verifyStrictNamedItem(msg []byte, kind string) (string, error) {
 }
 
 // customization_discovery (field 4): ONLY {1, 2, 4, 7, 8, 9}, all singular,
-// with observed zero-value sub-messages and required exact source URI field 8.
-func verifyCustomizationDiscovery(msg []byte, expectedURI string) error {
+// with observed zero-value sub-messages, required exact source URI field 8, and
+// exact HooksDiscoveryConfig field 9 (no hooks path unless expectedHooksDir is set).
+func verifyCustomizationDiscovery(msg []byte, expectedURI, expectedHooksDir string) error {
 	fields, err := decodeProtobufFields(msg)
 	if err != nil {
 		return fmt.Errorf("parse customization_discovery: %w", err)
 	}
 	seen := make(map[uint64]bool)
 	hasURI := false
+	hasHooksCfg := false
 	for _, f := range fields {
 		switch f.num {
 		case 1:
@@ -945,13 +955,21 @@ func verifyCustomizationDiscovery(msg []byte, expectedURI string) error {
 			if err := verifyZeroVarintSubmsg(f.bytesVal, 2, "customization_discovery.field1"); err != nil {
 				return err
 			}
-		case 2, 4, 7, 9:
+		case 2, 4, 7:
 			if err := requireSingularWireType(seen, f, 2, "customization_discovery"); err != nil {
 				return err
 			}
 			if err := verifyZeroVarintSubmsg(f.bytesVal, 1, fmt.Sprintf("customization_discovery.field%d", f.num)); err != nil {
 				return err
 			}
+		case 9:
+			if err := requireSingularWireType(seen, f, 2, "customization_discovery"); err != nil {
+				return err
+			}
+			if err := verifyHooksDiscoveryConfig(f.bytesVal, expectedHooksDir); err != nil {
+				return err
+			}
+			hasHooksCfg = true
 		case 8:
 			if err := requireSingularWireType(seen, f, 2, "customization_discovery"); err != nil {
 				return err
@@ -967,6 +985,67 @@ func verifyCustomizationDiscovery(msg []byte, expectedURI string) error {
 	}
 	if !hasURI {
 		return errors.New("customization_discovery missing required source URI field 8")
+	}
+	if expectedHooksDir != "" && !hasHooksCfg {
+		return errors.New("customization_discovery missing required hooks config field 9")
+	}
+	return nil
+}
+
+// verifyHooksDiscoveryConfig validates customization_discovery.field9
+// (HooksDiscoveryConfig):
+//   - field 1 MUST be singular varint 0 (user/workspace hook inheritance disabled).
+//   - when expectedHooksDir == "", NO other fields are allowed.
+//   - when expectedHooksDir != "", field 2 MUST be singular sub-message
+//     containing ONLY field 3 equal to expectedHooksDir.
+func verifyHooksDiscoveryConfig(msg []byte, expectedHooksDir string) error {
+	if expectedHooksDir == "" {
+		return verifyZeroVarintSubmsg(msg, 1, "customization_discovery.field9")
+	}
+	fields, err := decodeProtobufFields(msg)
+	if err != nil {
+		return fmt.Errorf("parse customization_discovery.field9: %w", err)
+	}
+	seen := make(map[uint64]bool)
+	var hookPath string
+	hasPath := false
+	for _, f := range fields {
+		switch f.num {
+		case 1:
+			if err := requireSingularWireType(seen, f, 0, "customization_discovery.field9"); err != nil {
+				return err
+			}
+			if f.varint != 0 {
+				return fmt.Errorf("customization_discovery.field9 field 1 expected 0, got %d", f.varint)
+			}
+		case 2:
+			if err := requireSingularWireType(seen, f, 2, "customization_discovery.field9"); err != nil {
+				return err
+			}
+			sub, serr := decodeProtobufFields(f.bytesVal)
+			if serr != nil {
+				return fmt.Errorf("parse customization_discovery.field9.field2: %w", serr)
+			}
+			subSeen := make(map[uint64]bool)
+			for _, sf := range sub {
+				if sf.num != 3 {
+					return fmt.Errorf("disallowed customization_discovery.field9.field2 field %d (wire_type=%d)", sf.num, sf.wireType)
+				}
+				if err := requireSingularWireType(subSeen, sf, 2, "customization_discovery.field9.field2"); err != nil {
+					return err
+				}
+				hookPath = string(sf.bytesVal)
+				hasPath = true
+			}
+		default:
+			return fmt.Errorf("disallowed customization_discovery.field9 field %d (wire_type=%d)", f.num, f.wireType)
+		}
+	}
+	if !seen[1] {
+		return errors.New("customization_discovery.field9 missing expected zero varint field 1")
+	}
+	if !hasPath || hookPath != expectedHooksDir {
+		return fmt.Errorf("customization_discovery.field9 hooks path %q (present=%v) does not equal expected %q", hookPath, hasPath, expectedHooksDir)
 	}
 	return nil
 }
@@ -1064,6 +1143,13 @@ func BuildTestTrajectoryMetadataBlob(convID, agentName string, tools []string) [
 // `trajectory_metadata_blob` 'main' protobuf pinned to isoHome for unit and
 // integration tests.
 func BuildTestTrajectoryMetadataBlobForHome(convID, isoHome, agentName string, tools []string) []byte {
+	return BuildTestTrajectoryMetadataBlobForHomeWithHooks(convID, isoHome, agentName, tools, "")
+}
+
+// BuildTestTrajectoryMetadataBlobForHomeWithHooks encodes a valid agy 1.5.31
+// `trajectory_metadata_blob` 'main' protobuf pinned to isoHome and optional
+// explicit hooksDir (`customization_discovery.field9.field2.field3`).
+func BuildTestTrajectoryMetadataBlobForHomeWithHooks(convID, isoHome, agentName string, tools []string, hooksDir string) []byte {
 	cleanHome := cleanAbsPath(isoHome)
 	if cleanHome == "" {
 		cleanHome = "/isolated"
@@ -1082,7 +1168,11 @@ func BuildTestTrajectoryMetadataBlobForHome(convID, isoHome, agentName string, t
 	srcMeta = appendPBBytes(srcMeta, 4, appendPBVarint(nil, 1, 0))
 	srcMeta = appendPBBytes(srcMeta, 7, appendPBVarint(nil, 1, 0))
 	srcMeta = appendPBBytes(srcMeta, 8, []byte(srcURI))
-	srcMeta = appendPBBytes(srcMeta, 9, appendPBVarint(nil, 1, 0))
+	f9 := appendPBVarint(nil, 1, 0)
+	if hd := filepath.ToSlash(cleanAbsPath(hooksDir)); hd != "" && hd != "/" {
+		f9 = appendPBBytes(f9, 2, appendPBBytes(nil, 3, []byte(hd)))
+	}
+	srcMeta = appendPBBytes(srcMeta, 9, f9)
 
 	var resolved []byte
 	resolved = appendPBBytes(resolved, 1, toolCfg)

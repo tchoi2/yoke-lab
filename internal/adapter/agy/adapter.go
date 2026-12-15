@@ -36,6 +36,11 @@ const (
 	// EventTypeConversationReset is emitted when an agy turn starts a fresh
 	// conversation because policy changed the compiled tool whitelist.
 	EventTypeConversationReset = "harness.conversation_reset"
+
+	// EventTypeConversationDBVerifyFailed is recorded when post-turn Zone 1
+	// conversation DB verification or guard persistence fails instead of being
+	// silently dropped.
+	EventTypeConversationDBVerifyFailed = "harness.conversation_db_verify_failed"
 )
 
 // ErrConversationIDMismatch is returned when agy emits a conversation_id that
@@ -56,19 +61,29 @@ type BeforeStartReq struct {
 	Policy               adapter.PolicyProfile
 }
 
-// BeforeStartResp returns the settings path, agent name, and optional remote
-// agy version materialized/verified by BeforeStartHook.
+// BeforeStartResp returns the settings path, agent name, remote agy version,
+// and optional verified trajectory_metadata_blob SHA-256 materialized/verified
+// by BeforeStartHook.
 type BeforeStartResp struct {
-	SettingsPath string
-	AgentName    string
-	AgyVersion   string
-	Cleanup      func()
+	SettingsPath           string
+	AgentName              string
+	AgyVersion             string
+	VerifiedMainBlobSHA256 string
+	Cleanup                func()
 }
 
 // BeforeStartHook is an optional interface that a HarnessTransport may implement
 // to run per-turn HOME wipe and settings materialization inside a remote sandbox.
 type BeforeStartHook interface {
 	BeforeStart(ctx context.Context, req BeforeStartReq) (BeforeStartResp, error)
+}
+
+// PostTurnDBVerifyHook is an optional interface that a remote HarnessTransport
+// may implement to pull and verify the newly created conversation SQLite DB
+// after Turn 1 completes cleanly so Zone 1 pins MainBlobSHA256 for remote
+// conversations identically to local Mode A.
+type PostTurnDBVerifyHook interface {
+	VerifyConversationDB(ctx context.Context, convID string, guard *ConversationGuardExpectation) (string, error)
 }
 
 // Config configures the Antigravity CLI (agy) HarnessAdapter.
@@ -786,13 +801,37 @@ func (a *Adapter) RunTask(ctx context.Context, req adapter.RunTaskReq, sink adap
 				return adapter.TaskOutcome{Status: adapter.TaskFailed, TurnSeq: turnSeq, NativeSessionID: pinnedConvID, Error: verr.Error()}, verr
 			}
 			verifiedVersion = strings.TrimSpace(bresp.AgyVersion)
+		} else if transport.IsRemote() {
+			if bresp.Cleanup != nil {
+				bresp.Cleanup()
+			}
+			verr := &AgyVersionUnsupportedError{
+				Binary:   a.cfg.Binary,
+				Detected: "",
+				Pinned:   PinnedAgyVersion,
+			}
+			return adapter.TaskOutcome{Status: adapter.TaskFailed, TurnSeq: turnSeq, NativeSessionID: pinnedConvID, Error: verr.Error()}, verr
+		}
+		if pinnedConvID != "" && bresp.VerifiedMainBlobSHA256 != "" && bresp.VerifiedMainBlobSHA256 != savedMainBlobSHA {
+			savedMainBlobSHA = bresp.VerifiedMainBlobSHA256
+			_ = a.cfg.Store.UpsertAgyConversationGuard(store.AgyConversationGuard{
+				ConversationID:    pinnedConvID,
+				AgentID:           req.AgentID,
+				CustomAgentName:   agentName,
+				ToolWhitelistJSON: wantWhitelistJSON,
+				MainBlobSHA256:    bresp.VerifiedMainBlobSHA256,
+				AgyVersion:        verifiedVersion,
+			}, a.now())
 		}
 		settingsPath = bresp.SettingsPath
 		if strings.TrimSpace(bresp.AgentName) != "" {
 			agentName = strings.TrimSpace(bresp.AgentName)
 		}
 		cleanupSettings = bresp.Cleanup
-	} else if !transport.IsRemote() {
+	} else if transport.IsRemote() {
+		rerr := errors.New("agy remote transport must implement BeforeStartHook for HOME wipe, DB guard verification, and version pinning")
+		return adapter.TaskOutcome{Status: adapter.TaskFailed, TurnSeq: turnSeq, NativeSessionID: pinnedConvID, Error: rerr.Error()}, rerr
+	} else {
 		if werr := WipeIsolatedHomeAllowlist(isoHome, pinnedConvID); werr != nil {
 			return adapter.TaskOutcome{Status: adapter.TaskFailed, TurnSeq: turnSeq, NativeSessionID: pinnedConvID, Error: werr.Error()}, werr
 		}
@@ -1283,26 +1322,78 @@ func (a *Adapter) RunTask(ctx context.Context, req adapter.RunTaskReq, sink adap
 	}
 	<-stderrDoneCh
 
-	// After Turn 1 completes cleanly on a local conversation, strictly verify the
-	// newly created trajectory_metadata_blob 'main' row and pin its SHA-256 in
-	// Zone 1 so subsequent resumes fast-path identical bytes and catch any drift.
-	if streamErr == nil && expectedConvID != "" && savedMainBlobSHA == "" && !transport.IsRemote() && isoHome != "" {
-		if dbPath, derr := ConversationDBPath(isoHome, expectedConvID); derr == nil {
-			if blobSHA, serr := ScrubAndVerifyConversationDB(dbPath, &ConversationGuardExpectation{
-				ConversationID:  expectedConvID,
-				CustomAgentName: agentName,
-				ToolWhitelist:   toolWhitelist,
-				IsoHome:         isoHome,
-			}); serr == nil && blobSHA != "" {
+	// After Turn 1 completes cleanly, strictly verify the newly created
+	// trajectory_metadata_blob 'main' row and pin its SHA-256 in Zone 1 so
+	// subsequent resumes fast-path identical bytes and catch any drift.
+	if streamErr == nil && expectedConvID != "" && savedMainBlobSHA == "" {
+		recordDBVerifyErr := func(phase string, verr error) {
+			if verr == nil {
+				return
+			}
+			summary := fmt.Sprintf("post-turn agy conversation DB %s failed for %s: %v", phase, expectedConvID, verr)
+			_, _ = a.cfg.Store.RecordAgentEvent(req.AgentID, EventTypeConversationDBVerifyFailed, summary, a.now())
+			if sink != nil {
+				sink.EmitEvent(adapter.Event{
+					SchemaVersion: adapter.SchemaVersionC6,
+					Timestamp:     a.now(),
+					Layer:         adapter.LayerHarness,
+					Type:          EventTypeConversationDBVerifyFailed,
+					AgentID:       req.AgentID,
+					TaskID:        req.TaskID,
+					SessionID:     sessionID,
+					TurnSeq:       turnSeq,
+					Harness:       HarnessID,
+					NativeRef:     expectedConvID,
+					Trusted:       true,
+					Payload: map[string]any{
+						"phase":           phase,
+						"conversation_id": expectedConvID,
+						"error":           verr.Error(),
+					},
+				})
+			}
+		}
+		postGuard := &ConversationGuardExpectation{
+			ConversationID:  expectedConvID,
+			CustomAgentName: agentName,
+			ToolWhitelist:   toolWhitelist,
+			IsoHome:         isoHome,
+		}
+		if !transport.IsRemote() && isoHome != "" {
+			if dbPath, derr := ConversationDBPath(isoHome, expectedConvID); derr != nil {
+				recordDBVerifyErr("path", derr)
+			} else if blobSHA, serr := ScrubAndVerifyConversationDB(dbPath, postGuard); serr != nil {
+				recordDBVerifyErr("verify", serr)
+			} else if blobSHA != "" {
 				savedMainBlobSHA = blobSHA
-				_ = a.cfg.Store.UpsertAgyConversationGuard(store.AgyConversationGuard{
+				if uerr := a.cfg.Store.UpsertAgyConversationGuard(store.AgyConversationGuard{
 					ConversationID:    expectedConvID,
 					AgentID:           req.AgentID,
 					CustomAgentName:   agentName,
 					ToolWhitelistJSON: wantWhitelistJSON,
 					MainBlobSHA256:    blobSHA,
 					AgyVersion:        verifiedVersion,
-				}, a.now())
+				}, a.now()); uerr != nil {
+					recordDBVerifyErr("upsert", uerr)
+				}
+			}
+		} else if transport.IsRemote() {
+			if verifier, ok := transport.(PostTurnDBVerifyHook); ok {
+				if blobSHA, serr := verifier.VerifyConversationDB(ctx, expectedConvID, postGuard); serr != nil {
+					recordDBVerifyErr("remote_verify", serr)
+				} else if blobSHA != "" {
+					savedMainBlobSHA = blobSHA
+					if uerr := a.cfg.Store.UpsertAgyConversationGuard(store.AgyConversationGuard{
+						ConversationID:    expectedConvID,
+						AgentID:           req.AgentID,
+						CustomAgentName:   agentName,
+						ToolWhitelistJSON: wantWhitelistJSON,
+						MainBlobSHA256:    blobSHA,
+						AgyVersion:        verifiedVersion,
+					}, a.now()); uerr != nil {
+						recordDBVerifyErr("remote_upsert", uerr)
+					}
+				}
 			}
 		}
 	}

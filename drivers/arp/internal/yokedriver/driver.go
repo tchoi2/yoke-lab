@@ -1882,9 +1882,13 @@ func (d *ARPDriver) lookupPTY(sandboxID, ptyID string) (*trackedSandbox, *tracke
 // symlinkCheckScript inspects every existing prefix component of rel under workDir
 // to guarantee no symlink escapes workDir, and optionally rejects a final symlink.
 // Arguments: $1=workDir, $2=relPath, $3="1"|"0" (rejectFinalSymlink).
+// Pins cwd to "/", clears PYTHON* env vars, and invokes trusted absolute
+// python3 with `-I -S -B` so workspace-planted modules can never hijack the check.
 const symlinkCheckScript = `
-if command -v python3 >/dev/null 2>&1; then
-  exec python3 -c '
+cd / || exit 44
+unset PYTHONPATH PYTHONHOME PYTHONSTARTUP PYTHONUSERBASE PYTHONINSPECT PYTHONWARNINGS PYTHONOPTIMIZE PYTHONNOUSERSITE
+export PYTHONDONTWRITEBYTECODE=1
+py='
 import os, sys
 root, rel, rej = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
 real_root = os.path.realpath(root)
@@ -1900,7 +1904,11 @@ for i, p in enumerate(parts):
         resolved = os.path.realpath(cur)
         if resolved != real_root and not resolved.startswith(real_root + "/"):
             sys.exit(42)
-' "$1" "$2" "$3"
+'
+if [ -x /usr/bin/python3 ]; then
+  exec /usr/bin/python3 -I -S -B -c "$py" "$1" "$2" "$3"
+elif [ -x /usr/local/bin/python3 ]; then
+  exec /usr/local/bin/python3 -I -S -B -c "$py" "$1" "$2" "$3"
 else
   real_root=$(realpath "$1" 2>/dev/null) || exit 44
   target=$(realpath -m "$1/$2" 2>/dev/null) || exit 44
@@ -1920,7 +1928,7 @@ func (d *ARPDriver) verifySymlinkContainment(ctx context.Context, sb *trackedSan
 	argv := []string{"/bin/sh", "-c", symlinkCheckScript, "check", sb.workDir, relPath, rej}
 	res, err := sb.dp.Exec(ctx, scalesandbox.ExecRequest{
 		Argv:           argv,
-		WorkingDir:     sb.workDir,
+		WorkingDir:     "/",
 		Timeout:        symlinkCheckTimeout,
 		MaxOutputBytes: symlinkCheckMaxOutputBytes,
 	})

@@ -1013,9 +1013,9 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 				}
 				return
 			}
-			if canonicalHarnessName(agent.Harness) == "claude-code" && tr.BeforeStart != nil {
-				origBeforeStart := tr.BeforeStart
-				tr.BeforeStart = func(bctx context.Context) (map[string]string, error) {
+			if rpt, ok := tr.(*adapter.RemoteProcTransport); ok && canonicalHarnessName(agent.Harness) == "claude-code" && rpt.BeforeStart != nil {
+				origBeforeStart := rpt.BeforeStart
+				rpt.BeforeStart = func(bctx context.Context) (map[string]string, error) {
 					claudeBeforeStartRan.Store(true)
 					return origBeforeStart(bctx)
 				}
@@ -1046,9 +1046,13 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 
 	turnHolderID := o.daemonHeadlessHolderID(curFence(), agent.ID)
 	var preTurnConfigScan workspace.HarnessConfigScanResult
-	if !isRemote && needsAgyWorkspaceConfigGate(agent.Harness) {
+	if needsAgyWorkspaceConfigGate(agent.Harness) {
 		var gateErr error
-		preTurnConfigScan, gateErr = o.runPreTurnHarnessConfigGate(ctx, curFence(), agent, workDir, pol)
+		if isRemote {
+			preTurnConfigScan, gateErr = o.runPreTurnRemoteHarnessConfigGate(ctx, agent, liveRemote, pol)
+		} else {
+			preTurnConfigScan, gateErr = o.runPreTurnHarnessConfigGate(ctx, curFence(), agent, workDir, pol)
+		}
 		if gateErr != nil {
 			if ctx.Err() == nil {
 				o.handlePreTurnFailure(curFence(), agent, gateErr)
@@ -1486,6 +1490,9 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 				commitReq.IdleWarmUntil = time.Time{}
 				commitReq.ScheduleIdleSleep = false
 			}
+		}
+		if needsAgyWorkspaceConfigGate(agent.Harness) {
+			o.runPostTurnRemoteHarnessConfigScan(ctx, agent, adp, liveRemote, sessionID, taskID, pol, preTurnConfigScan, finishNow)
 		}
 	} else if !isRemote {
 		o.runPostTurnHarnessConfigScan(ctx, curFence(), agent, adp, sessionID, taskID, workDir, pol, preTurnConfigScan, finishNow)
@@ -1956,7 +1963,7 @@ func (o *Orchestrator) handlePreTurnFailureInternal(fence store.LeaderFence, age
 		}
 		if env.State != "reap_pending" && env.State != "degraded" && env.State != "retired" {
 			nextState := env.State
-			if env.Kind == store.EnvKindRemoteSandbox {
+			if env.Kind == store.EnvKindRemoteSandbox && !errors.Is(launchErr, workspace.ErrUntrustedHarnessConfig) {
 				nextState = "error"
 			}
 			if uerr := o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, env.SandboxID, env.RemoteRef, nextState, launchErr.Error(), now); o.checkLeaseLost(uerr) {
@@ -2013,6 +2020,18 @@ func (o *Orchestrator) handlePreTurnFailureInternal(fence store.LeaderFence, age
 				},
 			})
 		}
+	} else if errors.Is(launchErr, agy.ErrAgyVersionUnsupported) {
+		blockedKind = LaunchCauseAgyVersionUnsupported
+		prefix = ""
+		blockedPayload, _ = json.Marshal(map[string]any{
+			"kind":      blockedKind,
+			"permanent": true,
+			"cause":     cause,
+			"driver":    driverName,
+			"agent_id":  agent.ID,
+			"task_id":   taskID,
+			"error":     launchErr.Error(),
+		})
 	} else {
 		blockedPayload, _ = json.Marshal(launchFailedPayload{
 			Kind:      "launch_failed",

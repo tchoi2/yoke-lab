@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/adapter/agy"
 	"github.com/tchoi2/yoke/internal/adapter/opencode"
 	"github.com/tchoi2/yoke/internal/executor"
 	"github.com/tchoi2/yoke/internal/spec"
@@ -98,6 +99,8 @@ func harnessHomeFilterForHarness(harness string) workspace.HarnessHomeFilter {
 		return workspace.HarnessHomeFilterClaudeCode
 	case "opencode":
 		return workspace.HarnessHomeFilterOpencode
+	case "agy":
+		return workspace.HarnessHomeFilterAgy
 	default:
 		return workspace.HarnessHomeFilterDefault
 	}
@@ -267,6 +270,10 @@ func resolveRemoteModeBPinnedVersion(harness string, entry *remoteDriverEntry, r
 			if ov := strings.TrimSpace(entry.cfg.DefaultOpencodeVersion); ov != "" {
 				return ov
 			}
+		case "agy":
+			if av := strings.TrimSpace(entry.cfg.DefaultAgyVersion); av != "" {
+				return av
+			}
 		default:
 			if cv := strings.TrimSpace(entry.cfg.DefaultClaudeVersion); cv != "" {
 				return cv
@@ -377,8 +384,19 @@ func (o *Orchestrator) validateRemoteHarnessForDriver(
 		return fmt.Errorf("execution.auth_mode %q is only supported for harness \"claude-code\" (got %q): %w",
 			authMode, h, spec.ErrInvalidSpec)
 	}
+	if h == "agy" {
+		if resolveRemoteAgyGatewayURL(entry, resolved) == "" {
+			return fmt.Errorf("remote Mode B agy requires execution.provider_base_url (or driver agy_gateway_url)")
+		}
+		if _, werr := resolveRemoteAgyWireProtocol(entry, resolved); werr != nil {
+			return werr
+		}
+	}
 	if strings.TrimSpace(egressProfile) == "" {
 		baseURL := o.resolveRemoteModeBBaseURL(h, model, resolved)
+		if h == "agy" {
+			baseURL = resolveRemoteAgyGatewayURL(entry, resolved)
+		}
 		allowLoopback := entry != nil && entry.cfg.AllowLoopbackReplay && isStrictLoopbackHTTPURL(baseURL)
 		if !allowLoopback {
 			return ErrRemoteModeBEgressProfileRequired
@@ -387,6 +405,11 @@ func (o *Orchestrator) validateRemoteHarnessForDriver(
 	if pinned := resolveRemoteModeBPinnedVersion(h, entry, resolved); pinned != "" {
 		if err := spec.ValidatePinnedHarnessVersion(pinned); err != nil {
 			return fmt.Errorf("%v: %w", err, ErrUnpinnedHarnessInstall)
+		}
+		if h == "agy" {
+			if err := agy.VerifyAgyVersionString("agy", pinned); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -521,11 +544,11 @@ func buildRemotePolicyPosture(pol adapter.PolicyProfile, mount *store.WorkspaceM
 
 func permissionModeStrictness(mode string) int {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "bypasspermissions":
+	case "bypasspermissions", "auto":
 		return 0
 	case "dontask":
 		return 1
-	case "acceptedits":
+	case "acceptedits", "accept-edits", "accept_edits":
 		return 2
 	case "", "default":
 		return 3
@@ -868,6 +891,7 @@ func applyGatewayCAEnv(env map[string]string, caPath string) {
 	}
 	env["NODE_EXTRA_CA_CERTS"] = ca
 	env["SSL_CERT_FILE"] = ca
+	env["AGY_LLM_GATEWAY_CA_CERT"] = ca
 	env["GIT_SSL_CAINFO"] = ca
 }
 
@@ -957,6 +981,7 @@ def _yoke_discover_node_module_dirs(node_real, pkg_root, harness_home=""):
     )
     env = dict(os.environ)
     env["NODE_PATH"] = ""
+    env.pop("NODE_OPTIONS", None)
     try:
         res = _yoke_subprocess.run(
             [node_real, "--no-warnings", "-e", probe, pkg_root],
@@ -1343,6 +1368,7 @@ function _yokeDiscoverNodeModuleDirs(nodeReal, pkgRoot, harnessHome) {
     ");" +
     "process.stdout.write(JSON.stringify(out));";
   const env = Object.assign({}, process.env, { NODE_PATH: '' });
+  delete env.NODE_OPTIONS;
   let stdout = '';
   try {
     stdout = _yokeChildProc.execFileSync(nodeReal, ['--no-warnings', '-e', probe, pkgRoot], {
@@ -1649,10 +1675,12 @@ process.stdout.write(JSON.stringify({ bin_mismatch: false, got_sha256: gotSHA, w
 const remoteBinaryStatCacheMaxBytes = 4 * 1024 * 1024
 
 func hashRemoteBinaryBaseline(ctx context.Context, remoteExec executor.WorkspaceExecutor, binPath, harnessHomeDir string) (string, []byte, error) {
-	shell := `if command -v python3 >/dev/null 2>&1; then python3 -c "$1" "$3" "$4" --json; elif command -v node >/dev/null 2>&1; then node -e "$2" "$3" "$4" --json; else echo "neither python3 nor node available to hash harness binary" >&2; exit 127; fi`
-	res, err := remoteExec.Exec(ctx, executor.ExecReq{
-		Argv:    []string{"sh", "-c", shell, "yoke-hash-bin", pyHashBinaryScript, nodeHashBinaryScript, binPath, harnessHomeDir},
-		Timeout: 30 * time.Second,
+	res, err := workspace.RunHardenedRemoteScript(ctx, remoteExec, workspace.HardenedRemoteScriptReq{
+		Tag:        "yoke-hash-bin",
+		PyScript:   pyHashBinaryScript,
+		NodeScript: nodeHashBinaryScript,
+		Args:       []string{binPath, harnessHomeDir, "--json"},
+		Timeout:    30 * time.Second,
 	})
 	if err != nil {
 		return "", nil, fmt.Errorf("hash remote harness binary %q: %w", binPath, err)
@@ -1722,11 +1750,13 @@ func verifyRemoteClaudeBinarySHA256(
 	if len(statCacheJSON) > 0 && len(statCacheJSON[0]) > 0 {
 		stdinBytes = statCacheJSON[0]
 	}
-	shell := `if command -v python3 >/dev/null 2>&1; then python3 -c "$1" "$3" "$4" "$5"; elif command -v node >/dev/null 2>&1; then node -e "$2" "$3" "$4" "$5"; else echo "neither python3 nor node available to verify harness binary" >&2; exit 127; fi`
-	res, err := remoteExec.Exec(ctx, executor.ExecReq{
-		Argv:    []string{"sh", "-c", shell, "yoke-verify-bin", pyVerifyBinaryScript, nodeVerifyBinaryScript, binPath, want, harnessHomeDir},
-		Stdin:   stdinBytes,
-		Timeout: 30 * time.Second,
+	res, err := workspace.RunHardenedRemoteScript(ctx, remoteExec, workspace.HardenedRemoteScriptReq{
+		Tag:        "yoke-verify-bin",
+		PyScript:   pyVerifyBinaryScript,
+		NodeScript: nodeVerifyBinaryScript,
+		Args:       []string{binPath, want, harnessHomeDir},
+		Stdin:      stdinBytes,
+		Timeout:    30 * time.Second,
 	})
 	if err != nil {
 		return "", fmt.Errorf("verify remote claude binary %q: %w", binPath, err)
@@ -1851,6 +1881,7 @@ func (o *Orchestrator) verifyRemoteClaudeTurnIntegrity(
 type remoteModeBHarnessBaseline struct {
 	Bin                  string
 	BinSHA256            string
+	HarnessVersion       string
 	StatCacheJSON        []byte
 	OpencodeSchemaSHA256 string
 }
@@ -1876,6 +1907,10 @@ func (o *Orchestrator) ensureRemoteModeBHarness(
 	harness := canonicalHarnessName(agent.Harness)
 	resolvedSpec := o.resolveAgentPinnedSpec(agent)
 	pinnedVer := resolveRemoteModeBPinnedVersion(harness, entry, resolvedSpec)
+
+	if harness == "agy" {
+		return o.ensureRemoteAgyHarness(ctx, remoteExec, entry, harnessHomeDir, gatewayCAPath, pinnedVer)
+	}
 
 	var (
 		binName    string
@@ -1979,6 +2014,7 @@ fi
 		return remoteModeBHarnessBaseline{
 			Bin:                  foundPath,
 			BinSHA256:            binSHA,
+			HarnessVersion:       gotVer,
 			StatCacheJSON:        statCache,
 			OpencodeSchemaSHA256: ocSchemaSHA,
 		}, nil
@@ -2094,29 +2130,49 @@ npm install -g --prefix "$prefix" --registry "$registry" --ignore-scripts --no-a
 		}
 	}
 
+	pkgJSONPath := path.Join(npmPrefix, "lib", "node_modules", wantPkg, "package.json")
+	pkgVerifyPy := `import json, os, sys
+p, want_pkg, want_ver = sys.argv[1], sys.argv[2], sys.argv[3]
+if os.path.isfile(p):
+    with open(p, "r", encoding="utf-8") as f:
+        doc = json.load(f)
+    if doc.get("name") != want_pkg or doc.get("version") != want_ver:
+        sys.stderr.write("package.json mismatch: " + str(doc.get("name")) + "@" + str(doc.get("version")) + "\n")
+        sys.exit(2)
+`
+	pkgVerifyNode := `const fs = require("fs");
+const [p, wantPkg, wantVer] = process.argv.slice(1);
+if (fs.existsSync(p) && fs.lstatSync(p).isFile()) {
+  const doc = JSON.parse(fs.readFileSync(p, "utf8"));
+  if (doc.name !== wantPkg || doc.version !== wantVer) {
+    process.stderr.write("package.json mismatch: " + doc.name + "@" + doc.version + "\n");
+    process.exit(2);
+  }
+}
+`
+	pkgRes, perr := workspace.RunHardenedRemoteScript(ctx, remoteExec, workspace.HardenedRemoteScriptReq{
+		Tag:        "yoke-verify-pkg-" + binName,
+		PyScript:   pkgVerifyPy,
+		NodeScript: pkgVerifyNode,
+		Args:       []string{pkgJSONPath, wantPkg, pinnedVer},
+		Timeout:    15 * time.Second,
+	})
+	if perr != nil {
+		return remoteModeBHarnessBaseline{}, fmt.Errorf("verify installed %s package.json: %w", binName, perr)
+	}
+	if pkgRes.ExitCode != 0 && pkgRes.ExitCode != 127 {
+		return remoteModeBHarnessBaseline{}, fmt.Errorf("verify installed %s package.json exited %d: %s", binName, pkgRes.ExitCode, strings.TrimSpace(firstNonEmpty(pkgRes.Stderr, pkgRes.Stdout)))
+	}
+
 	verifyScript := `
 bin="$1"
-prefix="$2"
-want_pkg="$3"
-want_ver="$4"
-home="$5"
+home="$2"
 mkdir -p -m 0700 -- "$home"
 trap 'rm -rf -- "$home"' EXIT
-pkg_json="$prefix/lib/node_modules/$want_pkg/package.json"
-if [ -f "$pkg_json" ] && command -v node >/dev/null 2>&1; then
-  node -e '
-const fs = require("fs");
-const doc = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-if (doc.name !== process.argv[2] || doc.version !== process.argv[3]) {
-  process.stderr.write("package.json mismatch: " + doc.name + "@" + doc.version + "\n");
-  process.exit(2);
-}
-' "$pkg_json" "$want_pkg" "$want_ver"
-fi
 "$bin" --version
 `
 	verRes, err := remoteExec.Exec(ctx, executor.ExecReq{
-		Argv:    []string{"sh", "-c", verifyScript, "yoke-verify-" + binName, npmInstallBin, npmPrefix, wantPkg, pinnedVer, npmHome},
+		Argv:    []string{"/bin/sh", "-c", verifyScript, "yoke-verify-" + binName, npmInstallBin, npmHome},
 		Env:     probeEnv,
 		Timeout: 30 * time.Second,
 	})
@@ -2145,6 +2201,7 @@ fi
 	return remoteModeBHarnessBaseline{
 		Bin:                  npmInstallBin,
 		BinSHA256:            binSHA,
+		HarnessVersion:       gotVer,
 		StatCacheJSON:        statCache,
 		OpencodeSchemaSHA256: ocSchemaSHA,
 	}, nil
@@ -2982,24 +3039,13 @@ func prepareRemoteOpencodeTurnWithCache(
 		}
 	}
 	b64 := base64.StdEncoding.EncodeToString(configJSON)
-	shellScript := `
-if command -v python3 >/dev/null 2>&1; then
-  python3 -c "$1" "$3" "$4" "$5" "$6" "$7" "$8"
-elif command -v node >/dev/null 2>&1; then
-  node --no-warnings -e "$2" "$3" "$4" "$5" "$6" "$7" "$8"
-else
-  echo "neither python3 nor node available to prepare remote opencode turn safely" >&2
-  exit 127
-fi
-`
-	res, err := remoteExec.Exec(ctx, executor.ExecReq{
-		Argv: []string{
-			"sh", "-c", shellScript, "yoke-prepare-opencode-turn",
-			pyPrepareOpencodeTurnScript, nodePrepareOpencodeTurnScript,
-			homeRoot, cfgRoot, b64, strings.TrimSpace(binPath), strings.TrimSpace(expectedBinSHA256), schemaSHA,
-		},
-		Stdin:   statCacheJSON,
-		Timeout: 30 * time.Second,
+	res, err := workspace.RunHardenedRemoteScript(ctx, remoteExec, workspace.HardenedRemoteScriptReq{
+		Tag:        "yoke-prepare-opencode-turn",
+		PyScript:   pyPrepareOpencodeTurnScript,
+		NodeScript: nodePrepareOpencodeTurnScript,
+		Args:       []string{homeRoot, cfgRoot, b64, strings.TrimSpace(binPath), strings.TrimSpace(expectedBinSHA256), schemaSHA},
+		Stdin:      statCacheJSON,
+		Timeout:    30 * time.Second,
 	})
 	if err != nil {
 		return prepareOpencodeTurnResult{}, fmt.Errorf("prepare remote opencode turn: %w", err)
@@ -3071,10 +3117,12 @@ func scrubRemoteOpencodeDBOnly(ctx context.Context, remoteExec executor.Workspac
 	if len(expectedSchemaSHA256) > 0 && strings.TrimSpace(expectedSchemaSHA256[0]) != "" {
 		schemaSHA = strings.TrimSpace(expectedSchemaSHA256[0])
 	}
-	shell := `if command -v python3 >/dev/null 2>&1; then python3 -c "$1" "$3" "$4"; elif command -v node >/dev/null 2>&1; then node --no-warnings -e "$2" "$3" "$4"; else echo "neither python3 nor node available to audit opencode.db" >&2; exit 127; fi`
-	res, err := remoteExec.Exec(ctx, executor.ExecReq{
-		Argv:    []string{"sh", "-c", shell, "yoke-audit-opencode-db", pyScrubOpencodeDBOnlyScript, nodeScrubOpencodeDBOnlyScript, harnessHomeDir, schemaSHA},
-		Timeout: 15 * time.Second,
+	res, err := workspace.RunHardenedRemoteScript(ctx, remoteExec, workspace.HardenedRemoteScriptReq{
+		Tag:        "yoke-audit-opencode-db",
+		PyScript:   pyScrubOpencodeDBOnlyScript,
+		NodeScript: nodeScrubOpencodeDBOnlyScript,
+		Args:       []string{harnessHomeDir, schemaSHA},
+		Timeout:    15 * time.Second,
 	})
 	if err != nil {
 		return 0, 0, 0, fmt.Errorf("audit opencode.db: %w", err)
@@ -3132,7 +3180,7 @@ func (o *Orchestrator) buildRemoteModeBTransport(
 	live *liveRemoteSandbox,
 	agent store.Agent,
 	policy adapter.PolicyProfile,
-) (*adapter.RemoteProcTransport, error) {
+) (adapter.HarnessTransport, error) {
 	opener, err := o.remoteProcOpener(entry)
 	if err != nil {
 		return nil, err
@@ -3152,6 +3200,7 @@ func (o *Orchestrator) buildRemoteModeBTransport(
 	homeDir := strings.TrimSpace(live.harnessHomeDir)
 	liveBin := strings.TrimSpace(live.remoteHarnessBin)
 	liveBinSHA := strings.TrimSpace(live.remoteHarnessBinSHA256)
+	liveHarnessVer := strings.TrimSpace(live.remoteHarnessVersion)
 	liveBinStatCache := live.remoteHarnessBinStatCache
 	liveOpencodeSchemaSHA := strings.TrimSpace(live.remoteOpencodeSchemaSHA256)
 	liveManagedSHA := strings.TrimSpace(live.remoteManagedSettingsSHA256)
@@ -3175,6 +3224,14 @@ func (o *Orchestrator) buildRemoteModeBTransport(
 
 	if homeDir == "" {
 		homeDir = adapter.RemoteHarnessHomeDir
+	}
+
+	if harness == "agy" {
+		return o.buildRemoteAgyTransport(
+			entry, live, agent, policy, resolvedSpec, opener,
+			homeDir, liveBin, liveBinSHA, liveHarnessVer, liveWorkDir, liveSandboxID, liveWorkspaceID,
+			liveExec, liveEgressProfile, liveDriverName, liveGatewayCA,
+		)
 	}
 
 	var (

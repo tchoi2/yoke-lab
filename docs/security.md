@@ -513,10 +513,11 @@ and promotion lifecycle:
 
 ## Remote Mode B In-Sandbox Policy Boundary
 
-In remote Mode B (`claude-code` and `opencode` running inside an `I3`/`I4`
-sandbox), an agent that has executed shell commands controls everything owned
-by its UID inside that sandbox for the remainder of that sandbox lifetime
-(including background processes, which Mode B preserves across turns).
+In remote Mode B (`claude-code`, `opencode`, and `agy` running inside an
+`I3`/`I4` sandbox), an agent that has executed shell commands controls
+everything owned by its UID inside that sandbox for the remainder of that
+sandbox lifetime (including background processes, which Mode B preserves across
+turns).
 
 - **Sandbox lifetime is the trust boundary:** within a single live sandbox,
   in-sandbox harness policy enforcement is only as strong as the loosest
@@ -526,6 +527,49 @@ by its UID inside that sandbox for the remainder of that sandbox lifetime
   workspace paths) -- or when a persisted Mode B sandbox is reattached after a
   daemon restart with unknown prior history -- `yoke` snapshots after quiesce,
   destroys the sandbox, and wakes into a fresh sandbox before running the turn.
+- **Remote `agy` tool-whitelist and filesystem security residual:** in remote
+  Mode B, `agy` runs without OS-level `bwrap` read-only masks over workspace
+  extension dotdirs or `$HOME/.gemini/antigravity-cli/worktrees`. With the
+  custom main-agent `tools:` whitelist (`inheritCustomizations: false` plus
+  explicit `hooks: ["<HOME>/.gemini/config"]`), the mounted `PreToolUse`
+  subagent-deny and workspace-boundary write/edit guard hooks (`deny-subagent.sh`
+  and `guard-write.sh`, blocking outside-workspace writes including plain files
+  directly inside `/` -> `workDir` ancestor directories such as
+  `<workDir>/../file`, `/proc/self/root/...` traversals, and symlink escapes),
+  and per-turn re-enumerated sibling-directory `write_file(<dir>)`/`edit_file(<dir>)`
+  denies (covering every directory outside the `/` -> `workDir` path chain),
+  the remote in-sandbox boundary still relies on `agy` honoring its own tool
+  whitelist, `PreToolUse` hooks, and `permissions.deny` rules rather than
+  OS-level masks. In addition:
+  - All in-sandbox Python and Node helpers execute via the shared hardened
+    launcher (`cd /`, trusted absolute `/usr/bin/python3 -I -S -B` or
+    `/usr/local/bin/python3 -I -S -B` and trusted absolute `/usr/local/bin/node`
+    or `/usr/bin/node` with `PYTHON*`, `NODE_OPTIONS`, and `NODE_PATH` cleared
+    and `PYTHONDONTWRITEBYTECODE=1`), preventing workspace-planted modules
+    (`json.py`, `hashlib.py`, `sitecustomize.py`, etc.) from executing or
+    leaving `__pycache__` artifacts. Note that the trusted interpreters
+    themselves at those absolute paths are not SHA-256 hashed; they are
+    protected by the outside-workspace write guards and the bash-deny posture
+    (and an agent with a shell tool already controls everything owned by its
+    UID inside the sandbox).
+  - User `PreToolUse` hooks in `agy` fail open if the hook process cannot be
+    executed at all (for example if the hook binary is missing or fails to
+    exec). Inside `guard-write.sh`, both the interpreter script and the outer
+    shell wrapper catch all runtime/parse errors and emit an explicit deny,
+    and the fail-closed Layer 1 `settings.json` sibling-directory deny list
+    (which refuses to launch `agy` rather than silently truncating if the
+    enumeration cap is exceeded) acts as the backstop when a hook fails to
+    execute.
+  - Pulling `conversations/<id>.db` (and optional `.db-wal`) into Zone 1 avoids
+    trusting an in-sandbox SQLite/protobuf parser, but within a single sandbox
+    lifetime when a shell tool is enabled, a lingering same-UID process could
+    still swap the DB, custom main agent file, `hooks.json`, `settings.json`,
+    or `agy` binary in the window after `BeforeStart` verification (point-in-time
+    check). A hard OS boundary inside the sandbox awaits per-process non-root
+    UID support in the sandbox driver. Zone 1 still enforces the pre-turn and
+    post-turn remote workspace extension scan against the verified git
+    baseline, the strict `conversations/<id>.db*` harness-home snapshot
+    allowlist, and the Layer 4 pre-promote diff gate.
 - **Tripwires vs real enforcement:** per-turn random `O_EXCL` config
   directories, `opencode.db` permission and `schedule` table scrubbing,
   `/etc/claude-code` managed-settings baseline verification, and pre-spawn
@@ -644,6 +688,35 @@ row contents in `project.commands`, `instruction_entry`, `instruction_state`,
 `kv`, and `credential` are DDL-pinned only and not content-checked; real
 enforcement for any text or metadata stored there comes from the sandbox
 isolation boundary, egress gateway policy, and Zone 1 diff/promote gates.
+
+For remote Mode B `agy` agents, the Zone 1 harness-home snapshot (in both
+in-sandbox Python/Node walkers and host Go filtering) and rehydration enforce a
+strict allowlist retaining only regular SQLite conversation files matching
+`.gemini/antigravity-cli/conversations/<valid-id>.db`, `.db-wal`, and `.db-shm`
+(plus their real directory ancestors), excluding `.gemini/config/`,
+`hooks.json`, `agents/`, `worktrees/`, `brain/`, `cache/`, and all symlinks.
+Before every turn, `BeforeStart` wipes all non-allowlisted paths under
+`/tmp/.yoke/home`, re-enumerates outside-workspace sibling directories along
+the `/` -> `workDir` chain, pulls the pinned conversation DB (and optional
+`.db-wal`, never `.db-shm`) into Zone 1 for canonical Go
+`ScrubAndVerifyConversationDB` verification against Zone 1's
+`agy_conversation_guards` (`1.5.31` exact DDL pin, `PRAGMA quick_check`,
+exact remote `IsoHome` agent-source URI pin, strict recursive protobuf
+allowlist, `MainBlobSHA256` byte-pin, and `steps.permissions` scrub),
+unconditionally pushes the verified DB bytes back atomically
+(`O_CREAT|O_EXCL|O_NOFOLLOW`, unlinking `-wal`/`-shm` and verifying post-rename
+size and SHA-256), writes compiled `settings.json` (with `<HOME>/.gemini` and
+sibling-directory write/edit denies) and static `deny-subagent.sh` into a
+fresh per-turn random `O_EXCL` directory outside `HOME` and the workspace,
+regenerates the per-conversation custom main agent and `PreToolUse` deny hook,
+verifies the `agy` binary SHA-256 baseline, and runs the remote workspace
+extension scan against Zone 1's verified baseline. Missing `.db` when a Zone 1
+guard exists or orphan `-wal`/`-shm` sidecars fail closed with
+`untrusted_harness_config`. Note that within a single sandbox lifetime when a
+shell tool is enabled, `BeforeStart` verification is point-in-time: a running
+same-UID process could modify files after `BeforeStart` finishes; hard
+in-sandbox OS isolation awaits per-process non-root UID support in the sandbox
+driver.
 
 Run `yoke doctor` to inspect the active local isolation level and see warnings
 whenever the daemon falls back to I1 or has non-retired agents running at

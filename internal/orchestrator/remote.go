@@ -60,6 +60,13 @@ type RemoteDriverConfig struct {
 	DefaultClaudeVersion       string
 	RemoteOpencodeBinary       string
 	DefaultOpencodeVersion     string
+	RemoteAgyBinary            string
+	DefaultAgyVersion          string
+	AgyInstallURL              string
+	AgyInstallSHA512           string
+	AgyGatewayURL              string
+	AgyGatewayWireProtocol     string
+	AgyGatewayModels           []string
 	// ProcOpener optionally overrides the proc.spawn opener (used in custom tests).
 	ProcOpener adapter.RemoteProcOpener
 }
@@ -119,6 +126,7 @@ type liveRemoteSandbox struct {
 	harnessHomeDir              string
 	remoteHarnessBin            string
 	remoteHarnessBinSHA256      string
+	remoteHarnessVersion        string
 	remoteHarnessBinStatCache   []byte // Zone 1 in-memory per-file stat-cache (never stored on sandbox disk)
 	remoteOpencodeSchemaSHA256  string
 	remoteManagedSettingsSHA256 string
@@ -2077,6 +2085,7 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 		harnessHomeDir              string
 		remoteHarnessBin            string
 		remoteHarnessBinSHA256      string
+		remoteHarnessVersion        string
 		remoteHarnessBinStatCache   []byte
 		remoteOpencodeSchemaSHA256  string
 		remoteManagedSettingsSHA256 string
@@ -2101,7 +2110,7 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 			o.emitLifecyclePhase(agent.ID, PhaseError, wrapped.Error(), agent.State, "error", env.LastSnapshotID)
 			return nil, wrapped
 		}
-		// Run harness probe / fallback pinned npm install BEFORE rehydrating the
+		// Run harness probe / fallback pinned install BEFORE rehydrating the
 		// agent-controlled harness home so no restored ~/.npmrc can influence npm.
 		hBase, cerr := o.ensureRemoteModeBHarness(ctx, remoteExec, entry, agent, hd, gatewayCAPath)
 		if cerr != nil {
@@ -2149,6 +2158,7 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 		harnessHomeDir = hd
 		remoteHarnessBin = hBase.Bin
 		remoteHarnessBinSHA256 = hBase.BinSHA256
+		remoteHarnessVersion = hBase.HarnessVersion
 		remoteHarnessBinStatCache = hBase.StatCacheJSON
 		remoteOpencodeSchemaSHA256 = hBase.OpencodeSchemaSHA256
 		remoteWorkDir = resolveRemoteWorkDir(ctx, remoteExec)
@@ -2171,6 +2181,7 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 		harnessHomeDir:              harnessHomeDir,
 		remoteHarnessBin:            remoteHarnessBin,
 		remoteHarnessBinSHA256:      remoteHarnessBinSHA256,
+		remoteHarnessVersion:        remoteHarnessVersion,
 		remoteHarnessBinStatCache:   remoteHarnessBinStatCache,
 		remoteOpencodeSchemaSHA256:  remoteOpencodeSchemaSHA256,
 		remoteManagedSettingsSHA256: remoteManagedSettingsSHA256,

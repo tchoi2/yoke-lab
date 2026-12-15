@@ -222,7 +222,9 @@ func (t *RemoteProcTransport) Start(ctx context.Context, spec ProcessSpec) (Tran
 		}
 		// Never let spec.Env point HOME, PWD, or config/XDG dirs at a host path or disable config isolation.
 		switch strings.ToUpper(strings.TrimSpace(k)) {
-		case "HOME", "PWD", "NODE_PATH", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "CLAUDE_CONFIG_DIR", "OPENCODE_DISABLE_PROJECT_CONFIG":
+		case "HOME", "PWD", "NODE_PATH", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
+			"CLAUDE_CONFIG_DIR", "OPENCODE_DISABLE_PROJECT_CONFIG",
+			"AGY_LLM_GATEWAY_URL", "AGY_LLM_GATEWAY_WIRE_PROTOCOL", "AGY_LLM_GATEWAY_MODELS", "AGY_LLM_GATEWAY_CA_CERT":
 			continue
 		}
 		env[k] = v

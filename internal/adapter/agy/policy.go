@@ -21,6 +21,13 @@ const (
 	// emits an explicit deny JSON response (since user PreToolUse hooks fail
 	// open on execution errors).
 	PreToolUseDenyScriptBody = "#!/bin/sh\ncat >/dev/null\nprintf '{\"decision\":\"deny\",\"reason\":\"yoke: subagent, swarm, and workflow tools are disabled\"}\\n'\n"
+
+	// PreToolUseWriteGuardMatcher matches every agy file-mutating tool so the
+	// remote Mode B PreToolUse write guard denies writes/edits outside the
+	// workspace (including plain files in ancestor directories such as
+	// `<workDir>/../file`, `/proc/self/root/...` traversals, and symlinks
+	// escaping the workspace) even when `--dangerously-skip-permissions` is active.
+	PreToolUseWriteGuardMatcher = "write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|sed_file|notebook_edit"
 )
 
 // ToolWhitelistOptions controls optional tools that may be included in the
@@ -61,8 +68,11 @@ func GenerateRandomAgentName() (string, error) {
 // set (read_file, write_file, edit_file, run_command, update_steps), drops
 // run_command when command(*) is denied, drops write_file and edit_file in plan
 // mode (or when write/edit is denied), optionally adds search_web/ask_question
-// only when explicitly permitted, keeps manage_task out, and NEVER includes
-// define_subagent, invoke_subagent, manage_subagents, swarm, or run_workflow.
+// only when explicitly permitted, omits manage_task from the agent frontmatter
+// (note: agy 1.5.31 still offers its internal manage_task tool alongside
+// run_command, where it is inert and also denied in settings.json whenever
+// plan mode or command(*) deny is active), and NEVER includes define_subagent,
+// invoke_subagent, manage_subagents, swarm, or run_workflow.
 func CompileToolWhitelist(profile adapter.PolicyProfile, opts ToolWhitelistOptions) []string {
 	denyRead := false
 	denyWrite := false
@@ -200,6 +210,15 @@ func CompileToolWhitelist(profile adapter.PolicyProfile, opts ToolWhitelistOptio
 // RenderCustomMainAgentMarkdown renders the YAML frontmatter and body for
 // yoke's per-turn custom main agent file (`<HOME>/.gemini/config/agents/<name>.md`).
 func RenderCustomMainAgentMarkdown(agentName string, tools []string) string {
+	return RenderCustomMainAgentMarkdownWithHooks(agentName, tools, nil)
+}
+
+// RenderCustomMainAgentMarkdownWithHooks renders the YAML frontmatter and body
+// for yoke's per-turn custom main agent file, keeping `inheritCustomizations: false`
+// (so workspace `.agents/` customizations are never loaded) while optionally
+// mounting explicit yoke-owned hook directories (e.g. `<HOME>/.gemini/config`)
+// via the `hooks:` frontmatter field so yoke's own PreToolUse hooks fire.
+func RenderCustomMainAgentMarkdownWithHooks(agentName string, tools []string, hooksDirs []string) string {
 	cleanTools := make([]string, 0, len(tools))
 	for _, t := range tools {
 		nt := strings.TrimSpace(t)
@@ -208,33 +227,66 @@ func RenderCustomMainAgentMarkdown(agentName string, tools []string) string {
 		}
 		cleanTools = append(cleanTools, nt)
 	}
+	var hooksLine string
+	cleanHooks := make([]string, 0, len(hooksDirs))
+	for _, h := range hooksDirs {
+		ch := cleanAbsPath(h)
+		if ch != "" && ch != "/" {
+			if q, err := json.Marshal(ch); err == nil {
+				cleanHooks = append(cleanHooks, string(q))
+			}
+		}
+	}
+	if len(cleanHooks) > 0 {
+		hooksLine = fmt.Sprintf("hooks: [%s]\n", strings.Join(cleanHooks, ", "))
+	}
 	return fmt.Sprintf(
-		"---\nname: %s\ndescription: yoke policy-compiled main agent\nmainAgent: true\ntools: [%s]\ninheritCustomizations: false\n---\n# Instructions\nFollow the user's instructions within your configured tool permissions.\n",
+		"---\nname: %s\ndescription: yoke policy-compiled main agent\nmainAgent: true\ntools: [%s]\ninheritCustomizations: false\n%s---\n# Instructions\nFollow the user's instructions within your configured tool permissions.\n",
 		strings.TrimSpace(agentName),
 		strings.Join(cleanTools, ", "),
+		hooksLine,
 	)
 }
 
 // RenderPreToolUseDenyHooksJSON renders the global PreToolUse deny hook config
 // written to `<HOME>/.gemini/config/hooks.json` before every turn.
 func RenderPreToolUseDenyHooksJSON(scriptPath string) (string, error) {
-	sp := strings.TrimSpace(scriptPath)
+	return RenderPreToolUseGuardHooksJSON(scriptPath, "")
+}
+
+// RenderPreToolUseGuardHooksJSON renders `<HOME>/.gemini/config/hooks.json`
+// combining yoke's unconditional subagent/swarm/workflow PreToolUse deny hook
+// with an optional PreToolUse workspace-boundary write/edit guard hook.
+func RenderPreToolUseGuardHooksJSON(denySubagentScriptPath, writeGuardScriptPath string) (string, error) {
+	sp := strings.TrimSpace(denySubagentScriptPath)
 	if sp == "" {
 		return "", fmt.Errorf("pre-tool deny script path is required")
 	}
-	doc := map[string]any{
-		"yoke-guard": map[string]any{
-			"PreToolUse": []map[string]any{
+	entries := []map[string]any{
+		{
+			"matcher": PreToolUseDenyMatcher,
+			"hooks": []map[string]any{
 				{
-					"matcher": PreToolUseDenyMatcher,
-					"hooks": []map[string]any{
-						{
-							"type":    "command",
-							"command": sp,
-						},
-					},
+					"type":    "command",
+					"command": sp,
 				},
 			},
+		},
+	}
+	if wp := strings.TrimSpace(writeGuardScriptPath); wp != "" {
+		entries = append(entries, map[string]any{
+			"matcher": PreToolUseWriteGuardMatcher,
+			"hooks": []map[string]any{
+				{
+					"type":    "command",
+					"command": wp,
+				},
+			},
+		})
+	}
+	doc := map[string]any{
+		"yoke-guard": map[string]any{
+			"PreToolUse": entries,
 		},
 	}
 	b, err := json.Marshal(doc)
@@ -242,6 +294,231 @@ func RenderPreToolUseDenyHooksJSON(scriptPath string) (string, error) {
 		return "", fmt.Errorf("marshal agy PreToolUse deny hooks: %w", err)
 	}
 	return string(b) + "\n", nil
+}
+
+const preToolUseWriteGuardPy = `
+import json, os, sys
+
+def deny(reason):
+    sys.stdout.write(json.dumps({"decision": "deny", "reason": reason}) + "\n")
+    sys.stdout.flush()
+    sys.exit(0)
+
+def inside(cand, root):
+    return bool(root) and root != "/" and (cand == root or cand.startswith(root + os.sep))
+
+try:
+    if len(sys.argv) < 3:
+        deny("yoke: write guard error (fail closed)")
+    abs_ws_raw = sys.argv[1]
+    real_ws_raw = sys.argv[2]
+    if not abs_ws_raw or not os.path.isabs(abs_ws_raw):
+        deny("yoke: write guard error (fail closed)")
+    abs_ws = os.path.normpath(abs_ws_raw)
+    real_ws = os.path.realpath(real_ws_raw)
+    if abs_ws == "/" or not real_ws or real_ws == "/":
+        deny("yoke: write guard error (fail closed)")
+    gemini_dir = os.path.normpath(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3] else ""
+
+    raw_stdin = sys.stdin.read()
+    ev = json.loads(raw_stdin)
+    if not isinstance(ev, dict):
+        deny("yoke: invalid PreToolUse payload")
+    tc = ev.get("toolCall")
+    if not isinstance(tc, dict):
+        deny("yoke: invalid PreToolUse toolCall")
+    args = tc.get("args")
+    if not isinstance(args, dict):
+        deny("yoke: invalid PreToolUse toolCall args")
+
+    path_keys = ("Path", "path", "TargetFile", "target_file", "FilePath", "file_path", "NotebookPath", "notebook_path")
+    raw = ""
+    for key in path_keys:
+        if key in args and args[key] is not None:
+            v = args[key]
+            if not isinstance(v, str):
+                deny("yoke: non-string file path in write tool call")
+            if "\x00" in v:
+                deny("yoke: NUL byte in file path")
+            sv = v.strip()
+            if sv:
+                raw = sv
+                break
+    if not raw:
+        deny("yoke: missing file path in write tool call")
+    if "\x00" in raw:
+        deny("yoke: NUL byte in file path")
+
+    p = raw if os.path.isabs(raw) else os.path.join(abs_ws, raw)
+    p_norm = os.path.normpath(p)
+    p_real = os.path.realpath(p)
+    if not p_real or "\x00" in p_real:
+        deny("yoke: write guard error (fail closed)")
+
+    if gemini_dir and (inside(p_norm, gemini_dir) or inside(p_real, gemini_dir)):
+        deny("yoke: write to harness home .gemini is denied")
+
+    norm_ok = (p_norm.startswith(abs_ws + os.sep) or p_norm.startswith(real_ws + os.sep))
+    real_ok = p_real.startswith(real_ws + os.sep)
+    if not (norm_ok and real_ok):
+        deny("yoke: write outside workspace is denied")
+
+    sys.stdout.write(json.dumps({"decision": "allow"}) + "\n")
+    sys.stdout.flush()
+except SystemExit:
+    raise
+except BaseException:
+    deny("yoke: write guard error (fail closed)")
+`
+
+const preToolUseWriteGuardNode = `
+const fs = require('fs');
+const path = require('path');
+
+function deny(reason) {
+  process.stdout.write(JSON.stringify({ decision: 'deny', reason }) + '\n');
+  process.exit(0);
+}
+
+function inside(cand, root) {
+  return Boolean(root) && root !== '/' && (cand === root || cand.startsWith(root + path.sep));
+}
+
+function isPlainObject(v) {
+  return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+function resolveRealPath(target) {
+  const norm = path.normalize(target);
+  const parts = [];
+  let cur = norm;
+  while (true) {
+    try {
+      const rp = fs.realpathSync(cur);
+      return parts.length ? path.join(rp, ...parts.reverse()) : rp;
+    } catch (e) {
+      if (!e || (e.code !== 'ENOENT' && e.code !== 'ENOTDIR')) {
+        throw e;
+      }
+      const parent = path.dirname(cur);
+      if (parent === cur) return norm;
+      parts.push(path.basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+try {
+  const absWSRaw = process.argv[1] || '';
+  const realWSRaw = process.argv[2] || absWSRaw;
+  if (!absWSRaw || !path.isAbsolute(absWSRaw)) {
+    deny('yoke: write guard error (fail closed)');
+  }
+  const absWS = path.normalize(absWSRaw);
+  const realWS = fs.realpathSync(realWSRaw);
+  if (absWS === '/' || !realWS || realWS === '/') {
+    deny('yoke: write guard error (fail closed)');
+  }
+  const geminiDir = process.argv[3] ? path.normalize(process.argv[3]) : '';
+
+  const ev = JSON.parse(fs.readFileSync(0, 'utf8'));
+  if (!isPlainObject(ev)) deny('yoke: invalid PreToolUse payload');
+  const tc = ev.toolCall;
+  if (!isPlainObject(tc)) deny('yoke: invalid PreToolUse toolCall');
+  const args = tc.args;
+  if (!isPlainObject(args)) deny('yoke: invalid PreToolUse toolCall args');
+
+  const pathKeys = ['Path', 'path', 'TargetFile', 'target_file', 'FilePath', 'file_path', 'NotebookPath', 'notebook_path'];
+  let raw = '';
+  for (const key of pathKeys) {
+    if (Object.prototype.hasOwnProperty.call(args, key) && args[key] !== undefined && args[key] !== null) {
+      const v = args[key];
+      if (typeof v !== 'string') deny('yoke: non-string file path in write tool call');
+      if (v.includes('\0')) deny('yoke: NUL byte in file path');
+      const sv = v.trim();
+      if (sv) {
+        raw = sv;
+        break;
+      }
+    }
+  }
+  if (!raw) deny('yoke: missing file path in write tool call');
+  if (raw.includes('\0')) deny('yoke: NUL byte in file path');
+
+  const p = path.isAbsolute(raw) ? raw : path.join(absWS, raw);
+  const pNorm = path.normalize(p);
+  const pReal = resolveRealPath(p);
+  if (!pReal || pReal.includes('\0')) {
+    deny('yoke: write guard error (fail closed)');
+  }
+
+  if (geminiDir && (inside(pNorm, geminiDir) || inside(pReal, geminiDir))) {
+    deny('yoke: write to harness home .gemini is denied');
+  }
+  const normOK = pNorm.startsWith(absWS + path.sep) || pNorm.startsWith(realWS + path.sep);
+  const realOK = pReal.startsWith(realWS + path.sep);
+  if (!(normOK && realOK)) {
+    deny('yoke: write outside workspace is denied');
+  }
+  process.stdout.write(JSON.stringify({ decision: 'allow' }) + '\n');
+} catch (_) {
+  deny('yoke: write guard error (fail closed)');
+}
+`
+
+// RenderPreToolUseWriteGuardScript renders a hardened POSIX shell PreToolUse
+// hook script that enforces workspace-only write/edit boundaries even when
+// `--dangerously-skip-permissions` is active. It pins cwd to "/", clears
+// Python/Node import-hijack env vars, dispatches strictly to trusted absolute
+// interpreter paths (Python 3 `-I -S -B` or Node `--no-warnings`), wraps both
+// interpreter bodies and the outer shell wrapper in a fail-closed deny handler,
+// and rejects any lexical (`..`, `/proc/self/root/...`), NUL-byte, malformed
+// payload, or symlink escape outside workDir.
+func RenderPreToolUseWriteGuardScript(absWorkDir, realWorkDir, homeDir string) (string, error) {
+	absWD := cleanAbsPath(absWorkDir)
+	realWD := cleanAbsPath(realWorkDir)
+	if absWD == "" || absWD == "/" {
+		return "", fmt.Errorf("write guard requires non-root absolute workdir, got %q", absWorkDir)
+	}
+	if realWD == "" || realWD == "/" {
+		realWD = absWD
+	}
+	geminiDir := ""
+	if cleanHome := cleanAbsPath(homeDir); cleanHome != "" && cleanHome != "/" {
+		geminiDir = filepath.Join(cleanHome, ".gemini")
+	}
+	shQuote := func(s string) string {
+		return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'"
+	}
+	var b strings.Builder
+	b.WriteString("#!/bin/sh\n")
+	b.WriteString("deny_fc() {\n")
+	b.WriteString("  printf '{\"decision\":\"deny\",\"reason\":\"yoke: write guard error (fail closed)\"}\\n'\n")
+	b.WriteString("  exit 0\n")
+	b.WriteString("}\n")
+	b.WriteString("cd / || deny_fc\n")
+	b.WriteString("unset PYTHONPATH PYTHONHOME PYTHONSTARTUP PYTHONUSERBASE PYTHONINSPECT PYTHONWARNINGS PYTHONOPTIMIZE PYTHONNOUSERSITE NODE_OPTIONS NODE_PATH\n")
+	b.WriteString("export NODE_PATH=\"\"\n")
+	b.WriteString("export PYTHONDONTWRITEBYTECODE=1\n")
+	b.WriteString("if [ -x /usr/bin/python3 ]; then\n")
+	fmt.Fprintf(&b, "  out=$(/usr/bin/python3 -I -S -B -c %s %s %s %s 2>/dev/null) || deny_fc\n",
+		shQuote(preToolUseWriteGuardPy), shQuote(absWD), shQuote(realWD), shQuote(geminiDir))
+	b.WriteString("elif [ -x /usr/local/bin/python3 ]; then\n")
+	fmt.Fprintf(&b, "  out=$(/usr/local/bin/python3 -I -S -B -c %s %s %s %s 2>/dev/null) || deny_fc\n",
+		shQuote(preToolUseWriteGuardPy), shQuote(absWD), shQuote(realWD), shQuote(geminiDir))
+	b.WriteString("elif [ -x /usr/local/bin/node ]; then\n")
+	fmt.Fprintf(&b, "  out=$(/usr/local/bin/node --no-warnings -e %s %s %s %s 2>/dev/null) || deny_fc\n",
+		shQuote(preToolUseWriteGuardNode), shQuote(absWD), shQuote(realWD), shQuote(geminiDir))
+	b.WriteString("elif [ -x /usr/bin/node ]; then\n")
+	fmt.Fprintf(&b, "  out=$(/usr/bin/node --no-warnings -e %s %s %s %s 2>/dev/null) || deny_fc\n",
+		shQuote(preToolUseWriteGuardNode), shQuote(absWD), shQuote(realWD), shQuote(geminiDir))
+	b.WriteString("else\n")
+	b.WriteString("  cat >/dev/null\n")
+	b.WriteString("  deny_fc\n")
+	b.WriteString("fi\n")
+	b.WriteString("[ -n \"$out\" ] || deny_fc\n")
+	b.WriteString("printf '%s\\n' \"$out\"\n")
+	return b.String(), nil
 }
 
 // allowedAgySettingsKeys is the exact set of top-level keys accepted by `agy --settings`.
@@ -268,13 +545,23 @@ func CompileSettingsJSON(profile adapter.PolicyProfile) (string, error) {
 // When homeDir is non-empty, it also emits literal-directory deny rules for
 // `<homeDir>/.gemini` (without `/**`, which agy does not match on HOME paths).
 func CompileSettingsJSONForHome(profile adapter.PolicyProfile, homeDir string) (string, error) {
+	return CompileSettingsJSONForHomeAndDenyDirs(profile, homeDir, nil)
+}
+
+// CompileSettingsJSONForHomeAndDenyDirs compiles a Zone 1 PolicyProfile into a
+// strictly validated JSON object for `agy --settings`, emitting literal-dir
+// `write_file(<dir>)` and `edit_file(<dir>)` deny rules for `<homeDir>/.gemini`
+// AND every absolute directory in extraDenyDirs (such as all outside-workspace
+// sibling directories along the `/` -> `workDir` chain so writes outside the
+// workspace are denied even when `--dangerously-skip-permissions` is active).
+func CompileSettingsJSONForHomeAndDenyDirs(profile adapter.PolicyProfile, homeDir string, extraDenyDirs []string) (string, error) {
 	settings := map[string]any{
 		"allowNonWorkspaceAccess": false,
 		"disableSlashCommands":    true,
 	}
 
 	roPaths, deniedPaths := extractWorkspacePolicyPaths(profile.SettingsJSON)
-	denyRules := compileDenyRules(profile.PermissionMode, profile.DisallowedTools, roPaths, deniedPaths, homeDir)
+	denyRules := compileDenyRules(profile.PermissionMode, profile.DisallowedTools, roPaths, deniedPaths, homeDir, extraDenyDirs)
 	allowRules := compileAllowRules(profile.AllowedTools)
 
 	if len(denyRules) > 0 || len(allowRules) > 0 {
@@ -346,7 +633,7 @@ var planModeDenyRules = []string{
 	"schedule(*)",
 }
 
-func compileDenyRules(permissionMode string, disallowedTools, roPaths, deniedPaths []string, homeDir string) []string {
+func compileDenyRules(permissionMode string, disallowedTools, roPaths, deniedPaths []string, homeDir string, extraDenyDirs []string) []string {
 	var rules []string
 	if strings.EqualFold(strings.TrimSpace(permissionMode), "plan") {
 		rules = append(rules, planModeDenyRules...)
@@ -359,6 +646,14 @@ func compileDenyRules(permissionMode string, disallowedTools, roPaths, deniedPat
 			fmt.Sprintf("write_file(%s)", geminiDir),
 			fmt.Sprintf("edit_file(%s)", geminiDir),
 		)
+	}
+	for _, rawDir := range extraDenyDirs {
+		if cleanDir := cleanAbsPath(rawDir); cleanDir != "" && cleanDir != "/" {
+			rules = append(rules,
+				fmt.Sprintf("write_file(%s)", cleanDir),
+				fmt.Sprintf("edit_file(%s)", cleanDir),
+			)
+		}
 	}
 	for _, raw := range disallowedTools {
 		rules = append(rules, mapToolToAgyRules(raw)...)

@@ -1231,3 +1231,13 @@ func (b *GitBundleStore) downloadAndHashRemote(
 func (b *GitBundleStore) writeRemoteSnapshotTree(ctx context.Context, ws *workspaceRecord, items []indexItem) (string, error) {
 	return writeIndexItemsToTree(ctx, ws.privateGitDir, items, b.inner.mut.DisableNoReplaceObjects)
 }
+
+// InspectVerifiedBaseline cryptographically verifies the baseline snapshot recorded
+// in Zone 1 when workspaceID was materialized and returns its Zone 1 private bare
+// git dir, baseline tree OID, and object format ("sha1" or "sha256").
+func (b *GitBundleStore) InspectVerifiedBaseline(ctx context.Context, workspaceID string) (privateGitDir, baseTreeOID, objectFormat string, err error) {
+	if b == nil || b.inner == nil {
+		return "", "", "", fmt.Errorf("%w: bundle store is not initialized", ErrInvalidRequest)
+	}
+	return b.inner.InspectVerifiedBaseline(ctx, workspaceID)
+}

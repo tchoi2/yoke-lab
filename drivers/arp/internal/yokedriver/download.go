@@ -507,6 +507,31 @@ func (d *ARPDriver) downloadGitBundle(ctx context.Context, sb *trackedSandbox, r
 	}, nil
 }
 
+// hardenedPythonWalkShell pins cwd to "/", clears Python import-hijack env vars,
+// disables bytecode writes, and executes Python 3 strictly via trusted absolute
+// interpreter paths with `-I -S -B` (isolated, no-site, no-bytecode) so
+// workspace-planted modules (base64.py, json.py, os.py, sitecustomize.py, etc.)
+// can never hijack driver workspace walks.
+const hardenedPythonWalkShell = `cd / || exit 126
+unset PYTHONPATH PYTHONHOME PYTHONSTARTUP PYTHONUSERBASE PYTHONINSPECT PYTHONWARNINGS PYTHONOPTIMIZE PYTHONNOUSERSITE
+export PYTHONDONTWRITEBYTECODE=1
+py="$1"; shift
+if [ -x /usr/bin/python3 ]; then
+  exec /usr/bin/python3 -I -S -B -c "$py" "$@"
+elif [ -x /usr/local/bin/python3 ]; then
+  exec /usr/local/bin/python3 -I -S -B -c "$py" "$@"
+else
+  echo "python3 not found at trusted absolute paths" >&2
+  exit 127
+fi`
+
+func hardenedPythonWalkArgv(script string, args ...string) []string {
+	argv := make([]string, 0, 5+len(args))
+	argv = append(argv, "/bin/sh", "-c", hardenedPythonWalkShell, "yoke-arp-walk", script)
+	argv = append(argv, args...)
+	return argv
+}
+
 func (d *ARPDriver) downloadEntries(ctx context.Context, sb *trackedSandbox, req sandboxdriver.FSDownloadReq, maxBytes int64) (sandboxdriver.FSDownloadResp, error) {
 	normPaths := make([]string, 0, len(req.Paths))
 	for _, p := range req.Paths {
@@ -547,8 +572,8 @@ func (d *ARPDriver) downloadEntries(ctx context.Context, sb *trackedSandbox, req
 		pathsArg = "@stdin"
 		stdinBytes = pathsJSON
 	}
-	argv := []string{
-		"python3", "-c", pythonWalkScript,
+	argv := hardenedPythonWalkArgv(
+		pythonWalkScript,
 		sb.workDir,
 		outPath,
 		incGit,
@@ -557,12 +582,12 @@ func (d *ARPDriver) downloadEntries(ctx context.Context, sb *trackedSandbox, req
 		string(ignoreJSON),
 		"0",
 		"0",
-	}
+	)
 
 	res, err := sb.dp.Exec(ctx, scalesandbox.ExecRequest{
 		Argv:           argv,
 		Stdin:          stdinBytes,
-		WorkingDir:     sb.workDir,
+		WorkingDir:     "/",
 		Timeout:        workspaceWalkTimeout,
 		MaxOutputBytes: internalCmdMaxOutputBytes,
 	})
@@ -645,8 +670,8 @@ func (d *ARPDriver) manifestEntries(ctx context.Context, sb *trackedSandbox, req
 		pathsArg = "@stdin"
 		stdinBytes = pathsJSON
 	}
-	argv := []string{
-		"python3", "-c", pythonWalkScript,
+	argv := hardenedPythonWalkArgv(
+		pythonWalkScript,
 		sb.workDir,
 		outPath,
 		incGit,
@@ -655,12 +680,12 @@ func (d *ARPDriver) manifestEntries(ctx context.Context, sb *trackedSandbox, req
 		string(ignoreJSON),
 		"1",
 		strconv.Itoa(req.MaxEntries),
-	}
+	)
 
 	res, err := sb.dp.Exec(ctx, scalesandbox.ExecRequest{
 		Argv:           argv,
 		Stdin:          stdinBytes,
-		WorkingDir:     sb.workDir,
+		WorkingDir:     "/",
 		Timeout:        workspaceWalkTimeout,
 		MaxOutputBytes: internalCmdMaxOutputBytes,
 	})

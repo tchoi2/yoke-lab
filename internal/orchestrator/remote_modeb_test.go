@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/adapter/agy"
 	"github.com/tchoi2/yoke/internal/adapter/claudecode"
 	"github.com/tchoi2/yoke/internal/adapter/native"
 	"github.com/tchoi2/yoke/internal/adapter/opencode"
@@ -540,6 +541,11 @@ func newRemoteModeBHarnessWithDriverArgs(
 		t.Fatalf("opencode.New: %v", err)
 	}
 	t.Cleanup(func() { _ = ocAdp.Close() })
+	agyAdp, err := agy.New(agy.Config{Store: ds})
+	if err != nil {
+		t.Fatalf("agy.New: %v", err)
+	}
+	t.Cleanup(func() { _ = agyAdp.Close() })
 
 	baseCfg := config.Default()
 	baseCfg.DataDir = filepath.Join(tmp, "data")
@@ -567,7 +573,7 @@ func newRemoteModeBHarnessWithDriverArgs(
 
 	specIdx := initCommittedSpecIndex(t, specs, nil)
 	sink := &recordingModeBSink{}
-	drv := orchestrator.NewLocalPlacementDriver(ds, tmp, natAdp, ccAdp, ocAdp)
+	drv := orchestrator.NewLocalPlacementDriver(ds, tmp, natAdp, ccAdp, ocAdp, agyAdp)
 
 	// ProcOpener intentionally left nil so ALL turns execute through REAL W8a fakedriver proc.spawn RPCs!
 	rdc := orchestrator.RemoteDriverConfig{
@@ -1224,6 +1230,11 @@ func newRemoteModeBHarnessWithCustomProvider(
 		t.Fatalf("opencode.New: %v", err)
 	}
 	t.Cleanup(func() { _ = ocAdp.Close() })
+	agyAdp, err := agy.New(agy.Config{Store: ds})
+	if err != nil {
+		t.Fatalf("agy.New: %v", err)
+	}
+	t.Cleanup(func() { _ = agyAdp.Close() })
 
 	baseCfg := config.Default()
 	baseCfg.DataDir = filepath.Join(tmp, "data")
@@ -1251,7 +1262,7 @@ func newRemoteModeBHarnessWithCustomProvider(
 
 	specIdx := initCommittedSpecIndex(t, specs, nil)
 	sink := &recordingModeBSink{}
-	drv := orchestrator.NewLocalPlacementDriver(ds, tmp, natAdp, ccAdp, ocAdp)
+	drv := orchestrator.NewLocalPlacementDriver(ds, tmp, natAdp, ccAdp, ocAdp, agyAdp)
 
 	rdc := orchestrator.RemoteDriverConfig{
 		Name:               "cloud",

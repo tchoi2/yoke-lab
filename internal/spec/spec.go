@@ -94,7 +94,9 @@ type WorkspacePolicy struct {
 
 // AgyExecutionPolicy declares agy-specific execution options.
 type AgyExecutionPolicy struct {
-	TrustWorkspaceExtensions bool `toml:"trust_workspace_extensions" json:"trust_workspace_extensions,omitempty"`
+	TrustWorkspaceExtensions bool     `toml:"trust_workspace_extensions" json:"trust_workspace_extensions,omitempty"`
+	GatewayWireProtocol      string   `toml:"gateway_wire_protocol" json:"gateway_wire_protocol,omitempty"`
+	GatewayModels            []string `toml:"gateway_models" json:"gateway_models,omitempty"`
 }
 
 // ExecutionContract is the small, typed Layer B / Zone 1 + Zone 2 contract section (D3.3).
@@ -159,6 +161,7 @@ func (s AgentSpec) Clone() AgentSpec {
 	out.Execution.WorkspacePolicy.RWPaths = cloneStrings(s.Execution.WorkspacePolicy.RWPaths)
 	out.Execution.WorkspacePolicy.ROPaths = cloneStrings(s.Execution.WorkspacePolicy.ROPaths)
 	out.Execution.WorkspacePolicy.DeniedPaths = cloneStrings(s.Execution.WorkspacePolicy.DeniedPaths)
+	out.Execution.Agy.GatewayModels = cloneStrings(s.Execution.Agy.GatewayModels)
 	if s.ContextRecipe != nil {
 		out.ContextRecipe = make([]ContextSource, len(s.ContextRecipe))
 		copy(out.ContextRecipe, s.ContextRecipe)
@@ -325,6 +328,11 @@ func (s AgentSpec) Validate() error {
 		if !hasClaude {
 			return fmt.Errorf("execution.auth_mode %q is only supported for harness \"claude-code\" and requires \"claude-code\" in execution.harnesses: %w",
 				authMode, ErrInvalidSpec)
+		}
+	}
+	if wp := strings.ToLower(strings.TrimSpace(exec.Agy.GatewayWireProtocol)); wp != "" {
+		if wp != "openai" && wp != "genai" {
+			return fmt.Errorf("execution.agy.gateway_wire_protocol %q must be \"openai\" or \"genai\": %w", exec.Agy.GatewayWireProtocol, ErrInvalidSpec)
 		}
 	}
 
