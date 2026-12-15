@@ -3,49 +3,188 @@
 package sandbox
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
 
-// startBwrapAndGetChildPID launches bwrap with `--info-fd 3` and returns the
-// host-visible PID of the jailed child inside the isolated namespaces.
-func startBwrapAndGetChildPID(t *testing.T, bwrapPath string, args ...string) (*exec.Cmd, int) {
+const (
+	bwrapDefaultWaitMaxIters = 300 // 300 * 0.1s = 30s bounded wait
+	bwrapDefaultWaitSleepSec = "0.1"
+)
+
+// bwrapBoundedWaitCommand returns a POSIX /bin/sh command that runs prefix and
+// then polls for "$2" (the go-file) for at most maxIters * sleepSec seconds,
+// exiting non-zero on timeout rather than spinning forever if the test aborts.
+func bwrapBoundedWaitCommand(prefix string, maxIters int, sleepSec string) string {
+	return fmt.Sprintf(
+		`%s; i=0; while [ ! -f "$2" ] && [ "$i" -lt %d ]; do sleep %s; i=$((i + 1)); done; [ -f "$2" ]`,
+		prefix, maxIters, sleepSec,
+	)
+}
+
+func requireBwrap(t *testing.T) string {
 	t.Helper()
+	bwrapPath, err := exec.LookPath("bwrap")
+	if err != nil {
+		if os.Getenv("YOKE_REQUIRE_JAIL_TESTS") == "1" {
+			t.Fatalf("bwrap not installed: %v", err)
+		}
+		t.Skipf("bwrap not installed: %v", err)
+	}
+	return bwrapPath
+}
+
+func waitForReadyFile(t *testing.T, readyFile string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(readyFile); err == nil {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("jailed process did not reach ready barrier %q within %s", readyFile, timeout)
+}
+
+func setupFakeRootForSpaceTmpfs(t *testing.T) (fakeRoot, readyFile, goFile string) {
+	t.Helper()
+	fakeRoot = t.TempDir()
+	for _, sub := range []string{" ", "usr", "proc", "dev", "tmp", "work"} {
+		if err := os.Mkdir(filepath.Join(fakeRoot, sub), 0o755); err != nil {
+			t.Fatalf("mkdir %q: %v", sub, err)
+		}
+	}
+	for _, sym := range [][2]string{
+		{"usr/bin", "bin"},
+		{"usr/lib", "lib"},
+		{"usr/lib64", "lib64"},
+	} {
+		if err := os.Symlink(sym[0], filepath.Join(fakeRoot, sym[1])); err != nil {
+			t.Fatalf("symlink %s: %v", sym[1], err)
+		}
+	}
+	return fakeRoot, filepath.Join(fakeRoot, "work", "ready"), filepath.Join(fakeRoot, "work", "go")
+}
+
+// bwrapTestProc tracks a live bwrap jail launched by a red-team test together
+// with its dedicated process group and asynchronous reaper so cleanup is
+// guaranteed even if the test fails, times out, or is cancelled early.
+type bwrapTestProc struct {
+	cmd      *exec.Cmd
+	pgid     int
+	childPID int
+	goFile   string
+	cancel   context.CancelFunc
+	waitDone chan struct{}
+	waitErr  error
+	stopOnce sync.Once
+}
+
+// Cleanup touches goFile (if configured), SIGKILLs the entire bwrap process
+// group (and jailed child PID), and waits on waitDone so bwrap is always reaped
+// with zero orphan processes.
+func (p *bwrapTestProc) Cleanup() {
+	p.stopOnce.Do(func() {
+		if p.goFile != "" {
+			_ = os.WriteFile(p.goFile, []byte("go\n"), 0o644)
+		}
+		select {
+		case <-p.waitDone:
+			p.cancel()
+			return
+		default:
+		}
+		if p.pgid > 0 {
+			_ = syscall.Kill(-p.pgid, syscall.SIGKILL)
+		}
+		if p.childPID > 0 {
+			_ = syscall.Kill(p.childPID, syscall.SIGKILL)
+		}
+		p.cancel()
+		<-p.waitDone
+	})
+}
+
+// startBwrapAndGetChildPID launches bwrap with `--die-with-parent` and
+// `--info-fd 3` in its own process group (Setpgid: true), registers a
+// t.Cleanup hook that kills the entire process group and reaps the child, and
+// returns the handle containing the host-visible PID of the jailed child.
+func startBwrapAndGetChildPID(t *testing.T, ctx context.Context, bwrapPath, goFile string, args ...string) *bwrapTestProc {
+	t.Helper()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+
 	r, w, err := os.Pipe()
 	if err != nil {
+		cancel()
 		t.Fatalf("os.Pipe: %v", err)
 	}
-	fullArgs := append([]string{"--info-fd", "3"}, args...)
-	cmd := exec.Command(bwrapPath, fullArgs...)
+	fullArgs := append([]string{"--die-with-parent", "--info-fd", "3"}, args...)
+	cmd := exec.CommandContext(runCtx, bwrapPath, fullArgs...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return os.ErrProcessDone
+		}
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if errors.Is(err, syscall.ESRCH) {
+			return os.ErrProcessDone
+		}
+		return err
+	}
+	cmd.WaitDelay = 2 * time.Second
 	cmd.ExtraFiles = []*os.File{w}
 	if err := cmd.Start(); err != nil {
+		cancel()
 		_ = r.Close()
 		_ = w.Close()
 		t.Fatalf("start bwrap: %v", err)
 	}
 	_ = w.Close()
+
+	waitDone := make(chan struct{})
+	proc := &bwrapTestProc{
+		cmd:      cmd,
+		pgid:     cmd.Process.Pid,
+		goFile:   goFile,
+		cancel:   cancel,
+		waitDone: waitDone,
+	}
+	go func() {
+		proc.waitErr = cmd.Wait()
+		close(waitDone)
+	}()
+	t.Cleanup(proc.Cleanup)
+
+	_ = r.SetReadDeadline(time.Now().Add(10 * time.Second))
 	raw, err := io.ReadAll(r)
 	_ = r.Close()
 	if err != nil {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
+		proc.Cleanup()
 		t.Fatalf("read bwrap --info-fd: %v", err)
 	}
 	var info struct {
 		ChildPID int `json:"child-pid"`
 	}
 	if err := json.Unmarshal(raw, &info); err != nil || info.ChildPID <= 0 {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
+		proc.Cleanup()
 		t.Fatalf("parse bwrap --info-fd (%q): err=%v pid=%d", string(raw), err, info.ChildPID)
 	}
-	return cmd, info.ChildPID
+	proc.childPID = info.ChildPID
+	return proc
 }
 
 // Regression test (H-1): findRootMount MUST match exact m.MountPoint == "/"
@@ -61,31 +200,12 @@ func TestRedTeam_P1_FindRootMountSpoofedByTrailingSpaceMountPoint_LiveKernel(t *
 	spec := LaunchSpec{WorkDir: "/work", PrivateTmp: true}
 
 	t.Run("real_kernel_bwrap_ext4_root_masked_by_space_dir_tmpfs", func(t *testing.T) {
-		bwrapPath, err := exec.LookPath("bwrap")
-		if err != nil {
-			if os.Getenv("YOKE_REQUIRE_JAIL_TESTS") == "1" {
-				t.Fatalf("bwrap not installed: %v", err)
-			}
-			t.Skipf("bwrap not installed: %v", err)
-		}
-		fakeRoot := t.TempDir()
-		for _, sub := range []string{" ", "usr", "proc", "dev", "tmp", "work"} {
-			if err := os.Mkdir(filepath.Join(fakeRoot, sub), 0o755); err != nil {
-				t.Fatalf("mkdir %q: %v", sub, err)
-			}
-		}
-		for _, sym := range [][2]string{
-			{"usr/bin", "bin"},
-			{"usr/lib", "lib"},
-			{"usr/lib64", "lib64"},
-		} {
-			if err := os.Symlink(sym[0], filepath.Join(fakeRoot, sym[1])); err != nil {
-				t.Fatalf("symlink %s: %v", sym[1], err)
-			}
-		}
-		readyFile := filepath.Join(fakeRoot, "work", "ready")
-		goFile := filepath.Join(fakeRoot, "work", "go")
-		cmd, childPID := startBwrapAndGetChildPID(t, bwrapPath,
+		bwrapPath := requireBwrap(t)
+		fakeRoot, readyFile, goFile := setupFakeRootForSpaceTmpfs(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		proc := startBwrapAndGetChildPID(t, ctx, bwrapPath, goFile,
 			"--unshare-all",
 			"--ro-bind", fakeRoot, "/",
 			"--ro-bind", "/usr", "/usr",
@@ -94,28 +214,16 @@ func TestRedTeam_P1_FindRootMountSpoofedByTrailingSpaceMountPoint_LiveKernel(t *
 			"--tmpfs", "/tmp",
 			"--bind", filepath.Join(fakeRoot, "work"), "/work",
 			"--tmpfs", "/ ",
-			"--", "/bin/sh", "-c", `touch /work/ready; while [ ! -f /work/go ]; do sleep 0.05; done`,
+			"--", "/bin/sh", "-c",
+			bwrapBoundedWaitCommand(`touch "$1"`, bwrapDefaultWaitMaxIters, bwrapDefaultWaitSleepSec),
+			"_", "/work/ready", "/work/go",
 		)
-		defer func() {
-			_ = os.WriteFile(goFile, []byte("go\n"), 0o644)
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
-		}()
 
-		deadline := time.Now().Add(5 * time.Second)
-		for time.Now().Before(deadline) {
-			if _, err := os.Stat(readyFile); err == nil {
-				break
-			}
-			time.Sleep(20 * time.Millisecond)
-		}
-		if _, err := os.Stat(readyFile); err != nil {
-			t.Fatalf("jailed process did not reach ready barrier")
-		}
+		waitForReadyFile(t, readyFile, 5*time.Second)
 
-		rb, err := InspectPID(childPID)
+		rb, err := InspectPID(proc.childPID)
 		if err != nil {
-			t.Fatalf("InspectPID(%d): %v", childPID, err)
+			t.Fatalf("InspectPID(%d): %v", proc.childPID, err)
 		}
 		_ = os.WriteFile(goFile, []byte("go\n"), 0o644)
 
@@ -230,17 +338,14 @@ func TestRedTeam_P1_HostTmpfsBindAtRootAndRunBypassesReadback_LiveKernel(t *test
 	})
 
 	t.Run("live_kernel_bwrap_ro_bind_host_run_bypasses_P1_and_P5_even_with_VerifySpec", func(t *testing.T) {
-		bwrapPath, err := exec.LookPath("bwrap")
-		if err != nil {
-			if os.Getenv("YOKE_REQUIRE_JAIL_TESTS") == "1" {
-				t.Fatalf("bwrap not installed: %v", err)
-			}
-			t.Skipf("bwrap not installed: %v", err)
-		}
+		bwrapPath := requireBwrap(t)
 		ws := t.TempDir()
 		readyFile := filepath.Join(ws, "ready")
 		goFile := filepath.Join(ws, "go")
-		cmd, childPID := startBwrapAndGetChildPID(t, bwrapPath,
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		proc := startBwrapAndGetChildPID(t, ctx, bwrapPath, goFile,
 			"--unshare-all",
 			"--tmpfs", "/",
 			"--ro-bind", "/usr", "/usr",
@@ -252,23 +357,14 @@ func TestRedTeam_P1_HostTmpfsBindAtRootAndRunBypassesReadback_LiveKernel(t *test
 			"--tmpfs", "/tmp",
 			"--bind", ws, ws,
 			"--ro-bind", "/run", "/run",
-			"--", "/bin/sh", "-c", `touch "$1"; while [ ! -f "$2" ]; do sleep 0.05; done`, "_", readyFile, goFile,
+			"--", "/bin/sh", "-c",
+			bwrapBoundedWaitCommand(`touch "$1"`, bwrapDefaultWaitMaxIters, bwrapDefaultWaitSleepSec),
+			"_", readyFile, goFile,
 		)
-		defer func() {
-			_ = os.WriteFile(goFile, []byte("go\n"), 0o644)
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
-		}()
-		deadline := time.Now().Add(5 * time.Second)
-		for time.Now().Before(deadline) {
-			if _, err := os.Stat(readyFile); err == nil {
-				break
-			}
-			time.Sleep(20 * time.Millisecond)
-		}
-		rb, err := InspectPID(childPID)
+		waitForReadyFile(t, readyFile, 5*time.Second)
+		rb, err := InspectPID(proc.childPID)
 		if err != nil {
-			t.Fatalf("InspectPID(%d): %v", childPID, err)
+			t.Fatalf("InspectPID(%d): %v", proc.childPID, err)
 		}
 		_ = os.WriteFile(goFile, []byte("go\n"), 0o644)
 
@@ -311,17 +407,14 @@ func TestRedTeam_P1_HostRootMountedAtSubpathOrExt4TmpBypassesReadback(t *testing
 	host := HostFingerprint{OS: "linux", Arch: "amd64"}
 
 	t.Run("live_kernel_tmpfs_slash_plus_ro_bind_host_root_at_subpath", func(t *testing.T) {
-		bwrapPath, err := exec.LookPath("bwrap")
-		if err != nil {
-			if os.Getenv("YOKE_REQUIRE_JAIL_TESTS") == "1" {
-				t.Fatalf("bwrap not installed: %v", err)
-			}
-			t.Skipf("bwrap not installed: %v", err)
-		}
+		bwrapPath := requireBwrap(t)
 		ws := t.TempDir()
 		readyFile := filepath.Join(ws, "ready")
 		goFile := filepath.Join(ws, "go")
-		cmd, childPID := startBwrapAndGetChildPID(t, bwrapPath,
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		proc := startBwrapAndGetChildPID(t, ctx, bwrapPath, goFile,
 			"--unshare-all",
 			"--tmpfs", "/",
 			"--ro-bind", "/usr", "/usr",
@@ -333,26 +426,14 @@ func TestRedTeam_P1_HostRootMountedAtSubpathOrExt4TmpBypassesReadback(t *testing
 			"--tmpfs", "/tmp",
 			"--bind", ws, ws,
 			"--ro-bind", "/", "/host",
-			"--", "/bin/sh", "-c", `test -e /host/etc/fstab && touch "$1"; while [ ! -f "$2" ]; do sleep 0.05; done`, "_", readyFile, goFile,
+			"--", "/bin/sh", "-c",
+			bwrapBoundedWaitCommand(`test -e /host/etc/fstab && touch "$1"`, bwrapDefaultWaitMaxIters, bwrapDefaultWaitSleepSec),
+			"_", readyFile, goFile,
 		)
-		defer func() {
-			_ = os.WriteFile(goFile, []byte("go\n"), 0o644)
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
-		}()
-		deadline := time.Now().Add(5 * time.Second)
-		for time.Now().Before(deadline) {
-			if _, err := os.Stat(readyFile); err == nil {
-				break
-			}
-			time.Sleep(20 * time.Millisecond)
-		}
-		if _, err := os.Stat(readyFile); err != nil {
-			t.Fatalf("jailed process did not see /host/etc/fstab or reach ready barrier")
-		}
-		rb, err := InspectPID(childPID)
+		waitForReadyFile(t, readyFile, 5*time.Second)
+		rb, err := InspectPID(proc.childPID)
 		if err != nil {
-			t.Fatalf("InspectPID(%d): %v", childPID, err)
+			t.Fatalf("InspectPID(%d): %v", proc.childPID, err)
 		}
 		_ = os.WriteFile(goFile, []byte("go\n"), 0o644)
 
@@ -398,4 +479,150 @@ func TestRedTeam_P1_DefeatedVectors(t *testing.T) {
 			}
 		})
 	}
+}
+
+func assertProcessGroupGone(t *testing.T, pgid, childPID int, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		pgErr := syscall.Kill(-pgid, 0)
+		var childErr error = syscall.ESRCH
+		if childPID > 0 {
+			childErr = syscall.Kill(childPID, 0)
+		}
+		if errors.Is(pgErr, syscall.ESRCH) && errors.Is(childErr, syscall.ESRCH) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected process group -%d and child PID %d to be gone (ESRCH), got pgErr=%v childErr=%v",
+				pgid, childPID, pgErr, childErr)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// Regression test: verify that cancelling or cleaning up a waiting bwrap
+// red-team jail before /work/go is created terminates both bwrap and its jailed
+// sh child promptly with zero processes remaining in the process group, and
+// that the bounded sh wait loop exits non-zero on timeout rather than spinning.
+func TestRedTeam_P1_BwrapJailCleanupTerminatesOnCancelWithoutGoFile_LiveKernel(t *testing.T) {
+	bwrapPath := requireBwrap(t)
+
+	t.Run("context_cancel_before_go_file_leaves_zero_processes_in_pgid", func(t *testing.T) {
+		fakeRoot, readyFile, goFile := setupFakeRootForSpaceTmpfs(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		proc := startBwrapAndGetChildPID(t, ctx, bwrapPath, "",
+			"--unshare-all",
+			"--ro-bind", fakeRoot, "/",
+			"--ro-bind", "/usr", "/usr",
+			"--proc", "/proc",
+			"--dev", "/dev",
+			"--tmpfs", "/tmp",
+			"--bind", filepath.Join(fakeRoot, "work"), "/work",
+			"--tmpfs", "/ ",
+			"--", "/bin/sh", "-c",
+			bwrapBoundedWaitCommand(`touch "$1"`, bwrapDefaultWaitMaxIters, bwrapDefaultWaitSleepSec),
+			"_", "/work/ready", "/work/go",
+		)
+
+		waitForReadyFile(t, readyFile, 5*time.Second)
+
+		if _, err := os.Stat(goFile); !os.IsNotExist(err) {
+			t.Fatalf("expected %q to not exist before cancel, got err=%v", goFile, err)
+		}
+		if err := syscall.Kill(-proc.pgid, 0); err != nil {
+			t.Fatalf("expected bwrap process group -%d to be alive before cancel, got %v", proc.pgid, err)
+		}
+		if err := syscall.Kill(proc.childPID, 0); err != nil {
+			t.Fatalf("expected jailed child PID %d to be alive before cancel, got %v", proc.childPID, err)
+		}
+
+		cancel()
+
+		select {
+		case <-proc.waitDone:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("bwrap process group -%d did not terminate promptly after context cancel", proc.pgid)
+		}
+
+		if _, err := os.Stat(goFile); !os.IsNotExist(err) {
+			t.Fatalf("expected %q to remain absent after cancel, got err=%v", goFile, err)
+		}
+		assertProcessGroupGone(t, proc.pgid, proc.childPID, 2*time.Second)
+	})
+
+	t.Run("cleanup_before_go_file_reaps_process_group_with_zero_orphans", func(t *testing.T) {
+		fakeRoot, readyFile, goFile := setupFakeRootForSpaceTmpfs(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		proc := startBwrapAndGetChildPID(t, ctx, bwrapPath, "",
+			"--unshare-all",
+			"--ro-bind", fakeRoot, "/",
+			"--ro-bind", "/usr", "/usr",
+			"--proc", "/proc",
+			"--dev", "/dev",
+			"--tmpfs", "/tmp",
+			"--bind", filepath.Join(fakeRoot, "work"), "/work",
+			"--tmpfs", "/ ",
+			"--", "/bin/sh", "-c",
+			bwrapBoundedWaitCommand(`touch "$1"`, bwrapDefaultWaitMaxIters, bwrapDefaultWaitSleepSec),
+			"_", "/work/ready", "/work/go",
+		)
+
+		waitForReadyFile(t, readyFile, 5*time.Second)
+
+		if err := syscall.Kill(-proc.pgid, 0); err != nil {
+			t.Fatalf("expected bwrap process group -%d to be alive before Cleanup, got %v", proc.pgid, err)
+		}
+		if err := syscall.Kill(proc.childPID, 0); err != nil {
+			t.Fatalf("expected jailed child PID %d to be alive before Cleanup, got %v", proc.childPID, err)
+		}
+
+		proc.Cleanup()
+
+		select {
+		case <-proc.waitDone:
+		default:
+			t.Fatalf("expected Cleanup() to reap bwrap before returning")
+		}
+		if _, err := os.Stat(goFile); !os.IsNotExist(err) {
+			t.Fatalf("expected %q to remain absent during goFile-less Cleanup, got err=%v", goFile, err)
+		}
+		assertProcessGroupGone(t, proc.pgid, proc.childPID, 2*time.Second)
+	})
+
+	t.Run("bounded_wait_loop_exits_nonzero_on_timeout", func(t *testing.T) {
+		fakeRoot, readyFile, goFile := setupFakeRootForSpaceTmpfs(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		proc := startBwrapAndGetChildPID(t, ctx, bwrapPath, "",
+			"--unshare-all",
+			"--ro-bind", fakeRoot, "/",
+			"--ro-bind", "/usr", "/usr",
+			"--proc", "/proc",
+			"--dev", "/dev",
+			"--tmpfs", "/tmp",
+			"--bind", filepath.Join(fakeRoot, "work"), "/work",
+			"--tmpfs", "/ ",
+			"--", "/bin/sh", "-c",
+			bwrapBoundedWaitCommand(`touch "$1"`, 3, "0.05"),
+			"_", "/work/ready", "/work/go",
+		)
+
+		waitForReadyFile(t, readyFile, 5*time.Second)
+
+		select {
+		case <-proc.waitDone:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("bounded wait loop did not exit on timeout")
+		}
+		if proc.waitErr == nil {
+			t.Fatalf("expected non-zero exit when %q is never created, got nil error", goFile)
+		}
+		assertProcessGroupGone(t, proc.pgid, proc.childPID, 2*time.Second)
+	})
 }
