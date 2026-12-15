@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -324,6 +325,107 @@ func TestCompileDirtySpecAndHarnessAllowlist(t *testing.T) {
 	}
 	if !out.Dirty || len(out.Warnings) == 0 {
 		t.Fatalf("expected Dirty=true and warning, got %+v", out)
+	}
+}
+
+func TestCompileDirtySpecRemoteHintsAllReasons(t *testing.T) {
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+
+	cat := DefaultDescriptorCatalog()
+	nativeDesc, _ := cat.Get("yoke-native")
+	specPath := filepath.Join(fakeHome, ".config", "yoke", "specs", "role.toml")
+
+	baseSpec := func(path string, reason DirtyReason) IndexedSpec {
+		return IndexedSpec{
+			Ref:         "spec:custom-role@abcdef123456",
+			Name:        "custom-role",
+			Hash:        "abcdef123456",
+			Path:        path,
+			Dirty:       true,
+			DirtyReason: reason,
+			Spec: AgentSpec{
+				Metadata: Metadata{Name: "custom-role"},
+				Execution: ExecutionContract{
+					Harnesses:    []string{"yoke-native"},
+					MinIsolation: "I2",
+				},
+			},
+		}
+	}
+
+	cases := []struct {
+		name      string
+		sp        IndexedSpec
+		wantParts []string
+	}{
+		{
+			name: "not_in_git_repo",
+			sp:   baseSpec(specPath, DirtyNotInGitRepo),
+			wantParts: []string{
+				"spec:custom-role@abcdef123456",
+				"~/.config/yoke/specs/role.toml",
+				"not in a git repository",
+				`git -C ~/.config/yoke/specs init && git -C ~/.config/yoke/specs add role.toml && git -C ~/.config/yoke/specs commit -m "track spec"`,
+				"--spec worker",
+			},
+		},
+		{
+			name: "untracked",
+			sp:   baseSpec(specPath, DirtyUntracked),
+			wantParts: []string{
+				"~/.config/yoke/specs/role.toml",
+				"untracked or gitignored",
+				`git -C ~/.config/yoke/specs add role.toml && git -C ~/.config/yoke/specs commit -m "add spec"`,
+				"--spec worker",
+			},
+		},
+		{
+			name: "uncommitted",
+			sp:   baseSpec(specPath, DirtyUncommitted),
+			wantParts: []string{
+				"~/.config/yoke/specs/role.toml",
+				"uncommitted changes in git",
+				`git -C ~/.config/yoke/specs add role.toml && git -C ~/.config/yoke/specs commit -m "update spec"`,
+				`git -C ~/.config/yoke/specs checkout -- role.toml`,
+				"--spec worker",
+			},
+		},
+		{
+			name: "stored_pin",
+			sp:   baseSpec("", DirtyStoredPin),
+			wantParts: []string{
+				"spec:custom-role@abcdef123456",
+				"pinned to a dirty spec snapshot",
+				"specs_dir",
+				"yoke specs ls",
+				"DIRTY=no",
+				"--spec worker",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Compile(tc.sp, nativeDesc, BoundedOverrides{}, CompileOptions{RemotePlacement: true})
+			if !errors.Is(err, ErrDirtySpecRemote) {
+				t.Fatalf("expected ErrDirtySpecRemote, got %v", err)
+			}
+			msg := err.Error()
+			for _, want := range tc.wantParts {
+				if !strings.Contains(msg, want) {
+					t.Fatalf("%s error missing %q:\n%s", tc.name, want, msg)
+				}
+			}
+
+			localOut, lerr := Compile(tc.sp, nativeDesc, BoundedOverrides{}, CompileOptions{RemotePlacement: false})
+			if lerr != nil {
+				t.Fatalf("%s local compile failed: %v", tc.name, lerr)
+			}
+			if !localOut.Dirty || len(localOut.Warnings) == 0 {
+				t.Fatalf("%s local compile expected dirty warning, got %+v", tc.name, localOut)
+			}
+		})
 	}
 }
 

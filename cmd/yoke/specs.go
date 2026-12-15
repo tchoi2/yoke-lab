@@ -38,6 +38,39 @@ func writeSpecsTable(w io.Writer, specs []spec.IndexedSpec) {
 	}
 }
 
+func writeSpecsTableVerbose(w io.Writer, specs []spec.IndexedSpec) {
+	fmt.Fprintf(w, "%-16s %-14s %-8s %-6s %-16s %-5s %-6s %-32s %s\n",
+		"NAME", "HASH", "SOURCE", "DIRTY", "DIRTY_REASON", "ISO", "SPAWN", "HARNESSES", "PATH")
+	for _, s := range specs {
+		dirty := "no"
+		if s.Dirty {
+			dirty = "yes"
+		}
+		reason := string(s.DirtyReason)
+		if reason == "" {
+			reason = "-"
+		}
+		spawn := "no"
+		if s.Spec.Execution.MaySpawn {
+			spawn = "yes"
+		}
+		iso := s.Spec.Execution.MinIsolation
+		if iso == "" {
+			iso = "-"
+		}
+		harnesses := strings.Join(s.Spec.Execution.Harnesses, ",")
+		if harnesses == "" {
+			harnesses = "*"
+		}
+		path := s.Path
+		if path == "" {
+			path = "-"
+		}
+		fmt.Fprintf(w, "%-16s %-14s %-8s %-6s %-16s %-5s %-6s %-32s %s\n",
+			s.Name, s.Hash, s.Source, dirty, reason, iso, spawn, harnesses, path)
+	}
+}
+
 func writeSpecInspect(w io.Writer, s spec.IndexedSpec) {
 	fmt.Fprintf(w, "Ref:         %s\n", s.Ref)
 	fmt.Fprintf(w, "Name:        %s\n", s.Name)
@@ -47,7 +80,11 @@ func writeSpecInspect(w io.Writer, s spec.IndexedSpec) {
 		fmt.Fprintf(w, " (%s)", s.Path)
 	}
 	fmt.Fprintln(w)
-	fmt.Fprintf(w, "Dirty:       %v\n", s.Dirty)
+	if s.Dirty && s.DirtyReason != "" {
+		fmt.Fprintf(w, "Dirty:       %v (%s)\n", s.Dirty, s.DirtyReason)
+	} else {
+		fmt.Fprintf(w, "Dirty:       %v\n", s.Dirty)
+	}
 	if s.Spec.Metadata.Description != "" {
 		fmt.Fprintf(w, "Description: %s\n", s.Spec.Metadata.Description)
 	}
@@ -131,6 +168,8 @@ func cmdSpecs(args []string) error {
 	if len(args) == 0 || args[0] == "ls" || args[0] == "list" {
 		fs := flag.NewFlagSet("specs ls", flag.ContinueOnError)
 		asJSON := fs.Bool("json", false, "Output JSON")
+		verbose := fs.Bool("verbose", false, "Show dirty reason and file path")
+		verboseShort := fs.Bool("v", false, "Alias for --verbose")
 		if len(args) > 0 {
 			if err := fs.Parse(args[1:]); err != nil {
 				return err
@@ -145,7 +184,11 @@ func cmdSpecs(args []string) error {
 			fmt.Println(string(b))
 			return nil
 		}
-		writeSpecsTable(os.Stdout, specs)
+		if *verbose || *verboseShort {
+			writeSpecsTableVerbose(os.Stdout, specs)
+		} else {
+			writeSpecsTable(os.Stdout, specs)
+		}
 		return nil
 	}
 

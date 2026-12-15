@@ -22,6 +22,17 @@ const (
 	SourceFile    = "file"
 )
 
+// DirtyReason explains why an IndexedSpec is marked dirty (blocking remote placement).
+type DirtyReason string
+
+const (
+	DirtyReasonNone   DirtyReason = ""
+	DirtyNotInGitRepo DirtyReason = "not_in_git_repo"
+	DirtyUntracked    DirtyReason = "untracked"
+	DirtyUncommitted  DirtyReason = "uncommitted"
+	DirtyStoredPin    DirtyReason = "stored_pin"
+)
+
 // SpecBlobStore persists content-addressed AgentSpec raw bytes across daemon restarts (D3.1/D3.2).
 type SpecBlobStore interface {
 	PutSpecBlob(blob store.SpecBlob, now time.Time) error
@@ -30,15 +41,16 @@ type SpecBlobStore interface {
 
 // IndexedSpec is an immutable indexed AgentSpec entry with its git-blob content hash and dirty flag.
 type IndexedSpec struct {
-	Ref      string    `json:"ref"`
-	Name     string    `json:"name"`
-	Hash     string    `json:"hash"`
-	FullHash string    `json:"full_hash,omitempty"`
-	Source   string    `json:"source"`
-	Path     string    `json:"path,omitempty"`
-	Dirty    bool      `json:"dirty"`
-	Spec     AgentSpec `json:"spec"`
-	raw      []byte
+	Ref         string      `json:"ref"`
+	Name        string      `json:"name"`
+	Hash        string      `json:"hash"`
+	FullHash    string      `json:"full_hash,omitempty"`
+	Source      string      `json:"source"`
+	Path        string      `json:"path,omitempty"`
+	Dirty       bool        `json:"dirty"`
+	DirtyReason DirtyReason `json:"dirty_reason,omitempty"`
+	Spec        AgentSpec   `json:"spec"`
+	raw         []byte
 }
 
 // CanonicalPin returns the sticky full-hash pin `spec:<name>@<64-hex-hash>`.
@@ -292,17 +304,18 @@ func scanSpecsDir(dir string) ([]IndexedSpec, error) {
 		seenNames[sp.Metadata.Name] = absPath
 		fullHash := FullContentHash(raw)
 		shortHash := fullHash[:12]
-		dirty := isGitFileDirty(absPath)
+		dirty, dirtyReason := gitFileDirtyReason(absPath)
 		entries = append(entries, IndexedSpec{
-			Ref:      fmt.Sprintf("spec:%s@%s", sp.Metadata.Name, shortHash),
-			Name:     sp.Metadata.Name,
-			Hash:     shortHash,
-			FullHash: fullHash,
-			Source:   SourceFile,
-			Path:     absPath,
-			Dirty:    dirty,
-			Spec:     sp,
-			raw:      append([]byte(nil), raw...),
+			Ref:         fmt.Sprintf("spec:%s@%s", sp.Metadata.Name, shortHash),
+			Name:        sp.Metadata.Name,
+			Hash:        shortHash,
+			FullHash:    fullHash,
+			Source:      SourceFile,
+			Path:        absPath,
+			Dirty:       dirty,
+			DirtyReason: dirtyReason,
+			Spec:        sp,
+			raw:         append([]byte(nil), raw...),
 		})
 	}
 	return entries, nil
@@ -326,28 +339,161 @@ func cleanGitEnv(env []string) []string {
 	return append(out, "LC_ALL=C", "LANG=C", "LANGUAGE=C")
 }
 
-// isGitFileDirty checks whether a disk spec file is cleanly committed in git (D3.1).
-// It fails closed (returns true / dirty) unless BOTH:
-//  1. `git ls-files --error-unmatch -- <file>` succeeds (tracked in git, not non-git or gitignored), AND
-//  2. `git status --porcelain -- <file>` succeeds with empty output (matches HEAD cleanly).
-func isGitFileDirty(absPath string) bool {
+// gitFileDirtyReason checks whether a disk spec file is cleanly committed in git (D3.1)
+// and returns the exact DirtyReason when it fails closed.
+// A file is clean (false, DirtyReasonNone) only when ALL hold:
+//  1. `git -C dir rev-parse --is-inside-work-tree` outputs "true" (otherwise DirtyNotInGitRepo),
+//  2. `git -C dir ls-files --error-unmatch -- <file>` succeeds (otherwise DirtyUntracked), AND
+//  3. `git -C dir status --porcelain -- <file>` succeeds with empty output (otherwise DirtyUncommitted).
+func gitFileDirtyReason(absPath string) (bool, DirtyReason) {
 	dir := filepath.Dir(absPath)
 	base := filepath.Base(absPath)
 	env := cleanGitEnv(os.Environ())
 
+	revCmd := exec.Command("git", "-C", dir, "rev-parse", "--is-inside-work-tree")
+	revCmd.Env = env
+	revOut, err := revCmd.Output()
+	if err != nil || strings.TrimSpace(string(revOut)) != "true" {
+		return true, DirtyNotInGitRepo
+	}
+
 	trackCmd := exec.Command("git", "-C", dir, "ls-files", "--error-unmatch", "--", base)
 	trackCmd.Env = env
 	if err := trackCmd.Run(); err != nil {
-		return true
+		return true, DirtyUntracked
 	}
 
 	statusCmd := exec.Command("git", "-C", dir, "status", "--porcelain", "--", base)
 	statusCmd.Env = env
 	out, err := statusCmd.Output()
-	if err != nil {
+	if err != nil || len(strings.TrimSpace(string(out))) > 0 {
+		return true, DirtyUncommitted
+	}
+	return false, DirtyReasonNone
+}
+
+func displaySpecPath(absPath string) string {
+	p := strings.TrimSpace(absPath)
+	if p == "" {
+		return ""
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		home = filepath.Clean(home)
+		if p == home {
+			return "~"
+		}
+		prefix := home + string(filepath.Separator)
+		if strings.HasPrefix(p, prefix) {
+			return "~" + p[len(home):]
+		}
+	}
+	return p
+}
+
+func isSafeShellArg(s string) bool {
+	if s == "" {
+		return false
+	}
+	if s == "~" {
 		return true
 	}
-	return len(strings.TrimSpace(string(out))) > 0
+	start := 0
+	if strings.HasPrefix(s, "~/") {
+		start = 2
+	}
+	for i := start; i < len(s); i++ {
+		c := s[i]
+		ok := (c >= 'a' && c <= 'z') ||
+			(c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') ||
+			c == '_' || c == '.' || c == '/' || c == ':' || c == '@' || c == '+' || c == '-'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func shellQuoteArg(s string) string {
+	if s == "" {
+		return "''"
+	}
+	if isSafeShellArg(s) {
+		return s
+	}
+	if strings.HasPrefix(s, "~/") {
+		return "~/" + "'" + strings.ReplaceAll(s[2:], "'", `'\''`) + "'"
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func formatDirtySpecRemoteError(sp IndexedSpec, specRef string) error {
+	ref := strings.TrimSpace(specRef)
+	if ref == "" {
+		ref = strings.TrimSpace(sp.Ref)
+	}
+	if ref == "" {
+		name := strings.TrimSpace(sp.Name)
+		if name == "" {
+			name = strings.TrimSpace(sp.Spec.Metadata.Name)
+		}
+		if sp.Hash != "" && name != "" {
+			ref = fmt.Sprintf("spec:%s@%s", name, sp.Hash)
+		} else if name != "" {
+			ref = "spec:" + name
+		}
+	}
+
+	rawPath := strings.TrimSpace(sp.Path)
+	reason := sp.DirtyReason
+	if reason == DirtyReasonNone && rawPath != "" {
+		reason = DirtyUncommitted
+	}
+
+	if rawPath != "" {
+		dispPath := displaySpecPath(rawPath)
+		dirArg := shellQuoteArg(displaySpecPath(filepath.Dir(rawPath)))
+		baseArg := shellQuoteArg(filepath.Base(rawPath))
+		switch reason {
+		case DirtyNotInGitRepo:
+			return fmt.Errorf(
+				"spec %q (%s) is not in a git repository: %w; fix: git -C %s init && git -C %s add %s && git -C %s commit -m \"track spec\" (yoke picks the change up automatically), or use a built-in spec such as --spec worker",
+				ref, dispPath, ErrDirtySpecRemote, dirArg, dirArg, baseArg, dirArg,
+			)
+		case DirtyUntracked:
+			return fmt.Errorf(
+				"spec %q (%s) is untracked or gitignored in git: %w; fix: git -C %s add %s && git -C %s commit -m \"add spec\" (yoke picks the change up automatically), or use a built-in spec such as --spec worker",
+				ref, dispPath, ErrDirtySpecRemote, dirArg, baseArg, dirArg,
+			)
+		case DirtyUncommitted:
+			return fmt.Errorf(
+				"spec %q (%s) has uncommitted changes in git: %w; fix: git -C %s add %s && git -C %s commit -m \"update spec\" (or git -C %s checkout -- %s to revert; yoke picks the change up automatically), or use a built-in spec such as --spec worker",
+				ref, dispPath, ErrDirtySpecRemote, dirArg, baseArg, dirArg, dirArg, baseArg,
+			)
+		}
+	}
+
+	return fmt.Errorf(
+		"spec %q is pinned to a dirty spec snapshot: %w; commit the spec file in your specs_dir git repo (yoke picks the change up automatically; check `yoke specs ls` for DIRTY=no), or spawn a new agent with a clean/built-in spec such as --spec worker",
+		ref, ErrDirtySpecRemote,
+	)
+}
+
+func formatDirtySpecLocalWarning(sp IndexedSpec, specRef string) string {
+	pathSuffix := ""
+	if p := displaySpecPath(sp.Path); p != "" {
+		pathSuffix = fmt.Sprintf(" (%s)", p)
+	}
+	switch sp.DirtyReason {
+	case DirtyNotInGitRepo:
+		return fmt.Sprintf("spec %s%s is not in a git repository (dirty local placement)", specRef, pathSuffix)
+	case DirtyUntracked:
+		return fmt.Sprintf("spec %s%s is untracked or gitignored in git (dirty local placement)", specRef, pathSuffix)
+	case DirtyStoredPin:
+		return fmt.Sprintf("spec %s is pinned to a dirty spec snapshot (dirty local placement)", specRef)
+	default:
+		return fmt.Sprintf("spec %s%s has uncommitted working tree changes (dirty local placement)", specRef, pathSuffix)
+	}
 }
 
 // List returns all currently active specs (one per role name), sorted by Name ascending.
@@ -383,19 +529,24 @@ func parseStoredBlob(blob store.SpecBlob) (IndexedSpec, error) {
 	}
 	shortHash := fullHash[:12]
 	dirty := strings.HasSuffix(blob.Source, ":dirty")
+	dirtyReason := DirtyReasonNone
+	if dirty {
+		dirtyReason = DirtyStoredPin
+	}
 	source := strings.TrimSuffix(blob.Source, ":dirty")
 	if source == "" {
 		source = SourceFile
 	}
 	return IndexedSpec{
-		Ref:      fmt.Sprintf("spec:%s@%s", sp.Metadata.Name, shortHash),
-		Name:     sp.Metadata.Name,
-		Hash:     shortHash,
-		FullHash: fullHash,
-		Source:   source,
-		Dirty:    dirty,
-		Spec:     sp,
-		raw:      append([]byte(nil), blob.Raw...),
+		Ref:         fmt.Sprintf("spec:%s@%s", sp.Metadata.Name, shortHash),
+		Name:        sp.Metadata.Name,
+		Hash:        shortHash,
+		FullHash:    fullHash,
+		Source:      source,
+		Dirty:       dirty,
+		DirtyReason: dirtyReason,
+		Spec:        sp,
+		raw:         append([]byte(nil), blob.Raw...),
 	}, nil
 }
 
@@ -482,7 +633,7 @@ func (idx *Index) Resolve(ref string, remotePlacement bool) (IndexedSpec, error)
 		return IndexedSpec{}, fmt.Errorf("spec %q: %w", ref, ErrNotFound)
 	}
 	if remotePlacement && entry.Dirty {
-		return IndexedSpec{}, fmt.Errorf("spec %q has uncommitted working tree changes: %w", entry.Ref, ErrDirtySpecRemote)
+		return IndexedSpec{}, formatDirtySpecRemoteError(entry, entry.Ref)
 	}
 	return entry.Clone(), nil
 }

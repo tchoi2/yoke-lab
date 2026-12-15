@@ -274,8 +274,8 @@ min_isolation = "I2"
 	if err != nil {
 		t.Fatalf("Resolve(non-git local): %v", err)
 	}
-	if !localSpec.Dirty {
-		t.Fatalf("expected non-git disk spec Dirty=true, got false")
+	if !localSpec.Dirty || localSpec.DirtyReason != DirtyNotInGitRepo {
+		t.Fatalf("expected non-git disk spec Dirty=true reason=%q, got Dirty=%v reason=%q", DirtyNotInGitRepo, localSpec.Dirty, localSpec.DirtyReason)
 	}
 	if _, err := nonGitIdx.Resolve("spec:local-only", true); !errors.Is(err, ErrDirtySpecRemote) {
 		t.Fatalf("expected ErrDirtySpecRemote for non-git disk spec, got %v", err)
@@ -325,8 +325,8 @@ min_isolation = "I2"
 	if err != nil {
 		t.Fatalf("Resolve(gitignored local): %v", err)
 	}
-	if !ignoredLocal.Dirty {
-		t.Fatalf("expected gitignored disk spec Dirty=true, got false")
+	if !ignoredLocal.Dirty || ignoredLocal.DirtyReason != DirtyUntracked {
+		t.Fatalf("expected gitignored disk spec Dirty=true reason=%q, got Dirty=%v reason=%q", DirtyUntracked, ignoredLocal.Dirty, ignoredLocal.DirtyReason)
 	}
 	if _, err := repoIdx.Resolve("spec:ignored-role", true); !errors.Is(err, ErrDirtySpecRemote) {
 		t.Fatalf("expected ErrDirtySpecRemote for gitignored disk spec, got %v", err)
@@ -336,8 +336,8 @@ min_isolation = "I2"
 	if err != nil {
 		t.Fatalf("Resolve(staged local): %v", err)
 	}
-	if !stagedLocal.Dirty {
-		t.Fatalf("expected staged-but-uncommitted spec Dirty=true, got false")
+	if !stagedLocal.Dirty || stagedLocal.DirtyReason != DirtyUncommitted {
+		t.Fatalf("expected staged-but-uncommitted spec Dirty=true reason=%q, got Dirty=%v reason=%q", DirtyUncommitted, stagedLocal.Dirty, stagedLocal.DirtyReason)
 	}
 	if _, err := repoIdx.Resolve("spec:staged-role", true); !errors.Is(err, ErrDirtySpecRemote) {
 		t.Fatalf("expected ErrDirtySpecRemote for staged-but-uncommitted spec, got %v", err)
@@ -510,5 +510,180 @@ trimmed = true
 	}
 	if _, err := idx2.Resolve("spec:auditor@123456789abc", false); !errors.Is(err, ErrAmbiguousHash) {
 		t.Fatalf("expected ErrAmbiguousHash on colliding 12-hex prefix, got %v", err)
+	}
+}
+
+func TestDirtySpecReasonsAndActionableRemoteHints(t *testing.T) {
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+
+	specBody := func(name, desc string) string {
+		return "[metadata]\nname = \"" + name + "\"\ndescription = \"" + desc + "\"\n\n[execution]\nmin_isolation = \"I2\"\n"
+	}
+
+	// 1. not_in_git_repo (under $HOME -> shortened to ~ in display path and git -C command).
+	nonGitDir := filepath.Join(fakeHome, ".config", "yoke", "specs")
+	if err := os.MkdirAll(nonGitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	nonGitFile := filepath.Join(nonGitDir, "custom.toml")
+	if err := os.WriteFile(nonGitFile, []byte(specBody("custom", "outside git")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	nonGitIdx, err := NewIndex(nonGitDir)
+	if err != nil {
+		t.Fatalf("NewIndex(non-git): %v", err)
+	}
+	spNonGit, err := nonGitIdx.Resolve("spec:custom", false)
+	if err != nil {
+		t.Fatalf("Resolve(non-git local): %v", err)
+	}
+	if !spNonGit.Dirty || spNonGit.DirtyReason != DirtyNotInGitRepo {
+		t.Fatalf("want Dirty=true reason=%q, got Dirty=%v reason=%q", DirtyNotInGitRepo, spNonGit.Dirty, spNonGit.DirtyReason)
+	}
+	if cloned := spNonGit.Clone(); cloned.DirtyReason != DirtyNotInGitRepo {
+		t.Fatalf("Clone() dropped DirtyReason: got %q", cloned.DirtyReason)
+	}
+	_, err = nonGitIdx.Resolve("spec:custom", true)
+	if !errors.Is(err, ErrDirtySpecRemote) {
+		t.Fatalf("not_in_git_repo remote: want ErrDirtySpecRemote, got %v", err)
+	}
+	for _, want := range []string{
+		"~/.config/yoke/specs/custom.toml",
+		"is not in a git repository",
+		`git -C ~/.config/yoke/specs init && git -C ~/.config/yoke/specs add custom.toml && git -C ~/.config/yoke/specs commit -m "track spec"`,
+		"--spec worker",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("not_in_git_repo error missing %q:\n%s", want, err.Error())
+		}
+	}
+
+	// 2. untracked (inside a git repo, not git-added; also test spaces in directory name for shell quoting).
+	repoDir := filepath.Join(fakeHome, "my specs")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repoDir, "init")
+	untrackedFile := filepath.Join(repoDir, "untracked.toml")
+	if err := os.WriteFile(untrackedFile, []byte(specBody("untracked-role", "untracked spec")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	repoIdx, err := NewIndex(repoDir)
+	if err != nil {
+		t.Fatalf("NewIndex(repo): %v", err)
+	}
+	spUntracked, err := repoIdx.Resolve("spec:untracked-role", false)
+	if err != nil {
+		t.Fatalf("Resolve(untracked local): %v", err)
+	}
+	if !spUntracked.Dirty || spUntracked.DirtyReason != DirtyUntracked {
+		t.Fatalf("want Dirty=true reason=%q, got Dirty=%v reason=%q", DirtyUntracked, spUntracked.Dirty, spUntracked.DirtyReason)
+	}
+	_, err = repoIdx.Resolve("spec:untracked-role", true)
+	if !errors.Is(err, ErrDirtySpecRemote) {
+		t.Fatalf("untracked remote: want ErrDirtySpecRemote, got %v", err)
+	}
+	for _, want := range []string{
+		"~/my specs/untracked.toml",
+		"is untracked or gitignored in git",
+		`git -C ~/'my specs' add untracked.toml && git -C ~/'my specs' commit -m "add spec"`,
+		"--spec worker",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("untracked error missing %q:\n%s", want, err.Error())
+		}
+	}
+
+	// Commit cleanly -> Dirty=false and DirtyReason="".
+	runGit(t, repoDir, "add", "untracked.toml")
+	runGit(t, repoDir, "commit", "-m", "add spec")
+	if err := repoIdx.Reload(); err != nil {
+		t.Fatalf("Reload(clean): %v", err)
+	}
+	spClean, err := repoIdx.Resolve("spec:untracked-role", true)
+	if err != nil {
+		t.Fatalf("Resolve(clean remote): %v", err)
+	}
+	if spClean.Dirty || spClean.DirtyReason != DirtyReasonNone {
+		t.Fatalf("want clean spec Dirty=false reason=%q, got Dirty=%v reason=%q", DirtyReasonNone, spClean.Dirty, spClean.DirtyReason)
+	}
+
+	// 3. uncommitted (tracked in git, modified in working tree).
+	if err := os.WriteFile(untrackedFile, []byte(specBody("untracked-role", "modified spec")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := repoIdx.Reload(); err != nil {
+		t.Fatalf("Reload(uncommitted): %v", err)
+	}
+	spUncommitted, err := repoIdx.Resolve("spec:untracked-role", false)
+	if err != nil {
+		t.Fatalf("Resolve(uncommitted local): %v", err)
+	}
+	if !spUncommitted.Dirty || spUncommitted.DirtyReason != DirtyUncommitted {
+		t.Fatalf("want Dirty=true reason=%q, got Dirty=%v reason=%q", DirtyUncommitted, spUncommitted.Dirty, spUncommitted.DirtyReason)
+	}
+	_, err = repoIdx.Resolve("spec:untracked-role", true)
+	if !errors.Is(err, ErrDirtySpecRemote) {
+		t.Fatalf("uncommitted remote: want ErrDirtySpecRemote, got %v", err)
+	}
+	for _, want := range []string{
+		"~/my specs/untracked.toml",
+		"has uncommitted changes in git",
+		`git -C ~/'my specs' add untracked.toml && git -C ~/'my specs' commit -m "update spec"`,
+		`git -C ~/'my specs' checkout -- untracked.toml`,
+		"--spec worker",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("uncommitted error missing %q:\n%s", want, err.Error())
+		}
+	}
+
+	// 4. stored_pin (loaded from DB blob marked :dirty with no live disk match after restart).
+	dbPath := filepath.Join(t.TempDir(), "daemon.db")
+	ds, err := store.OpenDaemonStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenDaemonStore: %v", err)
+	}
+	defer ds.Close()
+
+	dirtyRaw := []byte(specBody("pinned-dirty", "dirty stored snapshot"))
+	dirtyFullHash := FullContentHash(dirtyRaw)
+	if err := ds.PutSpecBlob(store.SpecBlob{
+		Hash:   dirtyFullHash,
+		Name:   "pinned-dirty",
+		Raw:    dirtyRaw,
+		Source: SourceFile + ":dirty",
+	}, time.Now().UTC()); err != nil {
+		t.Fatalf("PutSpecBlob: %v", err)
+	}
+
+	pinIdx, err := NewIndexWithBlobStore("", ds)
+	if err != nil {
+		t.Fatalf("NewIndexWithBlobStore: %v", err)
+	}
+	pinRef := "spec:pinned-dirty@" + dirtyFullHash[:12]
+	spStored, err := pinIdx.Resolve(pinRef, false)
+	if err != nil {
+		t.Fatalf("Resolve(stored_pin local): %v", err)
+	}
+	if !spStored.Dirty || spStored.DirtyReason != DirtyStoredPin {
+		t.Fatalf("want Dirty=true reason=%q, got Dirty=%v reason=%q", DirtyStoredPin, spStored.Dirty, spStored.DirtyReason)
+	}
+	_, err = pinIdx.Resolve(pinRef, true)
+	if !errors.Is(err, ErrDirtySpecRemote) {
+		t.Fatalf("stored_pin remote: want ErrDirtySpecRemote, got %v", err)
+	}
+	for _, want := range []string{
+		pinRef,
+		"pinned to a dirty spec snapshot",
+		"specs_dir",
+		"yoke specs ls",
+		"DIRTY=no",
+		"--spec worker",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("stored_pin error missing %q:\n%s", want, err.Error())
+		}
 	}
 }

@@ -186,7 +186,7 @@ func Compile(sp IndexedSpec, desc adapter.HarnessDescriptor, overrides BoundedOv
 	}
 
 	if opts.RemotePlacement && sp.Dirty {
-		return CompiledPolicy{}, fmt.Errorf("spec %q has uncommitted changes: %w", specRef, ErrDirtySpecRemote)
+		return CompiledPolicy{}, formatDirtySpecRemoteError(sp, specRef)
 	}
 	if opts.RemotePlacement {
 		canRemote := desc.Capabilities.RemoteExecutor || (desc.Capabilities.RemoteProcTransport && opts.RemoteProcSpawn)
@@ -198,7 +198,7 @@ func Compile(sp IndexedSpec, desc adapter.HarnessDescriptor, overrides BoundedOv
 
 	var warnings []string
 	if sp.Dirty {
-		warnings = append(warnings, fmt.Sprintf("spec %s has uncommitted working tree changes (dirty local placement)", specRef))
+		warnings = append(warnings, formatDirtySpecLocalWarning(sp, specRef))
 	}
 
 	if len(sp.Spec.Execution.Harnesses) > 0 && !slices.Contains(sp.Spec.Execution.Harnesses, desc.HarnessID) {
