@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/tchoi2/yoke/internal/store"
@@ -131,6 +132,27 @@ func sanitizeMemoryFileDisplay(cwd, memoryFile string) string {
 	return strings.Join(safe, ", ")
 }
 
+var (
+	ignoredCompactPromptWarnMu sync.Mutex
+	ignoredCompactPromptWarned = make(map[string]struct{})
+)
+
+func warnIgnoredCompactPromptOnce(cwd, rel string) {
+	key := cwd + "\x00" + rel
+	ignoredCompactPromptWarnMu.Lock()
+	if _, ok := ignoredCompactPromptWarned[key]; ok {
+		ignoredCompactPromptWarnMu.Unlock()
+		return
+	}
+	if len(ignoredCompactPromptWarned) >= 4096 {
+		ignoredCompactPromptWarnMu.Unlock()
+		return
+	}
+	ignoredCompactPromptWarned[key] = struct{}{}
+	ignoredCompactPromptWarnMu.Unlock()
+	log.Printf("compact: ignoring compact_prompt_path %q outside workspace %q; falling back to default guide", rel, cwd)
+}
+
 func LoadCompactGuide(cwd string, customPath ...string) string {
 	rel := ".yoke/COMPACT.md"
 	if len(customPath) > 0 && strings.TrimSpace(customPath[0]) != "" {
@@ -138,7 +160,7 @@ func LoadCompactGuide(cwd string, customPath ...string) string {
 	}
 	p, ok := resolveWorkspaceRelPath(cwd, rel)
 	if !ok {
-		log.Printf("compact: ignoring compact_prompt_path %q outside workspace %q; falling back to default guide", rel, cwd)
+		warnIgnoredCompactPromptOnce(cwd, rel)
 		return defaultCompactGuide
 	}
 	if b, err := os.ReadFile(p); err == nil && strings.TrimSpace(string(b)) != "" {

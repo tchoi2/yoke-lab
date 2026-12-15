@@ -144,3 +144,71 @@ func TestBuildPlanIngestSocketBindAndValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildPlanForbiddenSocketsRejectsCustomControlPlaneSocket(t *testing.T) {
+	dir := t.TempDir()
+	ws := filepath.Join(dir, "ws")
+	sockDir := filepath.Join(dir, "run")
+	for _, d := range []string{ws, sockDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("YOKE_SOCKET", "")
+
+	// Custom control-plane socket not named api.sock and not in YOKE_SOCKET env.
+	customCP := filepath.Join(sockDir, "daemon-control.sock")
+	cpLn, err := net.Listen("unix", customCP)
+	if err != nil {
+		t.Fatalf("listen %s: %v", customCP, err)
+	}
+	t.Cleanup(func() { _ = cpLn.Close() })
+
+	// Legitimate distinct ingest socket.
+	ingestSock := filepath.Join(sockDir, "ingest.sock")
+	inLn, err := net.Listen("unix", ingestSock)
+	if err != nil {
+		t.Fatalf("listen %s: %v", ingestSock, err)
+	}
+	t.Cleanup(func() { _ = inLn.Close() })
+
+	opts := BuildOptions{
+		ExecPath:         "/usr/local/bin/yoke",
+		BwrapVersion:     BwrapVersion{0, 9, 0},
+		TargetArch:       "amd64",
+		ForbiddenSockets: []string{customCP},
+	}
+
+	baseSpec := sandbox.LaunchSpec{
+		WorkDir:    ws,
+		PrivateTmp: true,
+		Network: sandbox.NetworkSpec{
+			BlockDirectEgress: true,
+			BlockHostLoopback: true,
+		},
+		Env: map[string]string{
+			"PATH": "/usr/bin:/bin",
+			"HOME": "/tmp",
+		},
+	}
+
+	// Passing customCP as IngestSocket MUST fail closed via ForbiddenSockets.
+	badSpec := baseSpec
+	badSpec.Network.IngestSocket = customCP
+	if _, err := BuildPlan(badSpec, []string{"/bin/true"}, opts); !errors.Is(err, sandbox.ErrInvalidSpec) {
+		t.Fatalf("expected ErrInvalidSpec when IngestSocket matches ForbiddenSockets entry %q, got %v", customCP, err)
+	}
+
+	// Distinct ingest.sock continues to succeed.
+	goodSpec := baseSpec
+	goodSpec.Network.IngestSocket = ingestSock
+	if _, err := BuildPlan(goodSpec, []string{"/bin/true"}, opts); err != nil {
+		t.Fatalf("expected distinct ingest socket to succeed with ForbiddenSockets set, got %v", err)
+	}
+
+	// WithForbiddenSockets records configured paths on Provider.
+	prov := NewProvider(WithForbiddenSockets(customCP))
+	if len(prov.forbiddenSockets) != 1 || prov.forbiddenSockets[0] != customCP {
+		t.Fatalf("WithForbiddenSockets did not wire paths onto Provider: %+v", prov.forbiddenSockets)
+	}
+}

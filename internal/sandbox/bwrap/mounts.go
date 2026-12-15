@@ -100,6 +100,11 @@ type BuildOptions struct {
 
 	// TargetArch optionally overrides runtime.GOARCH for seccomp filter selection.
 	TargetArch string
+
+	// ForbiddenSockets lists additional host Unix socket paths (such as the
+	// active daemon's control-plane socket) that must never be bind-mounted
+	// inside the jail as IngestSocket, checked by both canonical path and inode.
+	ForbiddenSockets []string
 }
 
 // LaunchPlan holds the deterministic bubblewrap argument vector, serialized
@@ -226,7 +231,7 @@ func buildPlan(spec sandbox.LaunchSpec, argv []string, opts BuildOptions, mut pl
 		hasIngest  bool
 	)
 	if strings.TrimSpace(spec.Network.IngestSocket) != "" {
-		validated, verr := validateIngestSocketPath(spec.Network.IngestSocket, brokerSock)
+		validated, verr := validateIngestSocketPath(spec.Network.IngestSocket, brokerSock, opts.ForbiddenSockets)
 		if verr != nil {
 			return LaunchPlan{}, verr
 		}
@@ -710,7 +715,7 @@ var forbiddenControlPlaneEnvKeys = []string{
 	"YOKE_SERVER",
 }
 
-func validateIngestSocketPath(raw, brokerSock string) (string, error) {
+func validateIngestSocketPath(raw, brokerSock string, extraForbidden []string) (string, error) {
 	if strings.ContainsAny(raw, "\x00\r\n") {
 		return "", fmt.Errorf("ingest_socket %q contains forbidden control characters: %w", raw, sandbox.ErrInvalidSpec)
 	}
@@ -766,6 +771,9 @@ func validateIngestSocketPath(raw, brokerSock string) (string, error) {
 	}
 	addForbidden("broker_socket", brokerSock)
 	addForbidden("YOKE_SOCKET", os.Getenv("YOKE_SOCKET"))
+	for _, fp := range extraForbidden {
+		addForbidden("control_plane_socket", fp)
+	}
 	if xdgRun := strings.TrimSpace(os.Getenv("XDG_RUNTIME_DIR")); xdgRun != "" {
 		addForbidden("default_api_sock", filepath.Join(xdgRun, "yoke", "api.sock"))
 	}

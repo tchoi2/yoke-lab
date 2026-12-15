@@ -1,6 +1,8 @@
 package prompt
 
 import (
+	"bytes"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -99,5 +101,25 @@ func TestPromptUniformSymlinkContainment(t *testing.T) {
 	trimmed := AssembleTrimmed(wsDir, store.KindStandard, "")
 	if strings.Contains(trimmed.SystemPrompt, canary) {
 		t.Fatalf("AssembleTrimmed leaked victim content via escaping symlink")
+	}
+}
+
+func TestIgnoredMemoryFileWarnsOncePerPath(t *testing.T) {
+	wsDir := t.TempDir()
+	badPath := "../unique-warn-once-memory.md"
+
+	var buf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(origOut)
+
+	for i := 0; i < 5; i++ {
+		_ = Assemble(wsDir, store.KindStandard, badPath)
+		_, _ = MemoryTailDelta(wsDir, badPath, "")
+	}
+
+	got := strings.Count(buf.String(), badPath)
+	if got != 1 {
+		t.Fatalf("expected warning for %q to be logged exactly once across repeated calls, got %d (log=%q)", badPath, got, buf.String())
 	}
 }

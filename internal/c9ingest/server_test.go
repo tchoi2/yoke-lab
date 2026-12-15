@@ -592,3 +592,76 @@ func TestC9IngestAcceptsToolEventsUntrustedWithoutAffectingAuditToolEvents(t *te
 		t.Fatalf("expected exactly 1 violation for .secrets/real.key (untrusted C9 events must neither suppress nor forge), got: %+v", viols)
 	}
 }
+
+func TestC9IngestSocketOwnershipAndInodeCheckedClose(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "yoke-c9-sk-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+
+	instDir := filepath.Join(dir, "inst-abcdef012345")
+	sock := filepath.Join(instDir, "ingest.sock")
+
+	a := NewServer(Config{SocketPath: sock})
+	if err := a.StartUnixSocket(); err != nil {
+		t.Fatalf("server A StartUnixSocket: %v", err)
+	}
+
+	// Second server targeting the same live ingest socket MUST fail without unlinking it.
+	b := NewServer(Config{SocketPath: sock})
+	if err := b.StartUnixSocket(); err == nil {
+		_ = b.Close()
+		_ = a.Close()
+		t.Fatalf("expected second ingest server on live socket %s to fail", sock)
+	}
+	_ = b.Close()
+	if _, err := os.Lstat(sock); err != nil {
+		_ = a.Close()
+		t.Fatalf("refused server B Close unlinked live ingest socket: %v", err)
+	}
+	conn, err := net.Dial("unix", sock)
+	if err != nil {
+		_ = a.Close()
+		t.Fatalf("live ingest socket unreachable after server B Close: %v", err)
+	}
+	_ = conn.Close()
+
+	// Closing A removes its own socket and the now-empty inst-* parent directory.
+	if err := a.Close(); err != nil {
+		t.Fatalf("server A Close: %v", err)
+	}
+	if _, err := os.Stat(instDir); !os.IsNotExist(err) {
+		t.Fatalf("expected empty inst-* dir %s to be removed on Close, err=%v", instDir, err)
+	}
+
+	// Inode-checked unlink: replacing the socket file with a different inode prevents A from unlinking it.
+	sock2 := filepath.Join(dir, "ingest2.sock")
+	repPath := filepath.Join(dir, "rep.sock")
+	c := NewServer(Config{SocketPath: sock2})
+	if err := c.StartUnixSocket(); err != nil {
+		t.Fatalf("server C StartUnixSocket: %v", err)
+	}
+	repLn, err := net.Listen("unix", repPath)
+	if err != nil {
+		_ = c.Close()
+		t.Fatalf("listen replacement: %v", err)
+	}
+	if ul, ok := repLn.(*net.UnixListener); ok {
+		ul.SetUnlinkOnClose(false)
+	}
+	defer func() {
+		_ = repLn.Close()
+		_ = os.Remove(sock2)
+	}()
+	if err := os.Rename(repPath, sock2); err != nil {
+		_ = c.Close()
+		t.Fatalf("rename replacement: %v", err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatalf("server C Close: %v", err)
+	}
+	if _, err := os.Lstat(sock2); err != nil {
+		t.Fatalf("server C Close unlinked replacement socket with different inode: %v", err)
+	}
+}

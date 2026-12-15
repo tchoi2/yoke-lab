@@ -723,3 +723,62 @@ func TestDefaultSocketPathIsolatedPerDataDir(t *testing.T) {
 		t.Fatalf("isolated SocketPath too long for Unix sun_path: A=%d B=%d", len(cfgA.SocketPath), len(cfgB.SocketPath))
 	}
 }
+
+func TestLoadIsolatesSocketFromEffectiveConfigDataDir(t *testing.T) {
+	xdgRun := t.TempDir()
+	t.Setenv("YOKE_SOCKET", "")
+	t.Setenv("YOKE_INGEST_SOCKET", "")
+	t.Setenv("YOKE_HOME", "")
+	t.Setenv("XDG_RUNTIME_DIR", xdgRun)
+
+	// 1. config.toml setting data_dir without socket_path MUST isolate SocketPath & IngestSocketPath
+	// into an inst-* subdir based on the effective DataDir after config loads.
+	dir := t.TempDir()
+	customDataDir := filepath.Join(dir, "isolated-data")
+	cfgPath := filepath.Join(dir, "config.toml")
+	if err := os.WriteFile(cfgPath, []byte("data_dir = "+`"`+customDataDir+`"`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	defaultShared := filepath.Join(xdgRun, "yoke", "api.sock")
+	if cfg.SocketPath == defaultShared {
+		t.Fatalf("config.toml data_dir=%q collided with primary shared socket %q", customDataDir, defaultShared)
+	}
+	if !strings.HasPrefix(filepath.Base(filepath.Dir(cfg.SocketPath)), "inst-") {
+		t.Fatalf("expected isolated inst-* subdir for config.toml data_dir, got %q", cfg.SocketPath)
+	}
+	wantIngest := filepath.Join(filepath.Dir(cfg.SocketPath), "ingest.sock")
+	if cfg.IngestSocketPath != wantIngest {
+		t.Fatalf("IngestSocketPath=%q, want %q", cfg.IngestSocketPath, wantIngest)
+	}
+
+	// 2. Explicit socket_path in config.toml is preserved verbatim.
+	explicitSock := filepath.Join(dir, "explicit.sock")
+	if err := os.WriteFile(cfgPath, []byte("data_dir = "+`"`+customDataDir+`"`+"\nsocket_path = "+`"`+explicitSock+`"`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgExplicit, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load(explicit): %v", err)
+	}
+	if cfgExplicit.SocketPath != explicitSock {
+		t.Fatalf("explicit socket_path=%q, want %q", cfgExplicit.SocketPath, explicitSock)
+	}
+
+	// 3. YOKE_HOME overrides config.toml data_dir and drives the isolated socket hash.
+	otherDataDir := filepath.Join(dir, "env-override-data")
+	if err := os.WriteFile(cfgPath, []byte("data_dir = "+`"`+customDataDir+`"`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("YOKE_HOME", otherDataDir)
+	cfgEnvHome, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load(YOKE_HOME): %v", err)
+	}
+	if cfgEnvHome.SocketPath == cfg.SocketPath {
+		t.Fatalf("expected YOKE_HOME=%q to derive distinct isolated socket from %q, both got %q", otherDataDir, customDataDir, cfgEnvHome.SocketPath)
+	}
+}

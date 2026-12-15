@@ -105,34 +105,67 @@ func runHardenedGitEnvStdin(ctx context.Context, dir string, extraEnv []string, 
 }
 
 // resolveUserGlobalExcludesFile locates the user's configured global git excludes file
-// (core.excludesfile from ~/.gitconfig or $XDG_CONFIG_HOME/git/config, falling back to
-// $XDG_CONFIG_HOME/git/ignore or ~/.config/git/ignore) using read-only pure-Go parsing
-// without loading arbitrary global git config (hooks, filters, aliases, or includes).
-func resolveUserGlobalExcludesFile() string {
+// via `GIT_CONFIG_NOSYSTEM=1 git config --global --includes --type=path --get core.excludesfile`
+// (honoring [include] and [includeIf] directives while never reading repo-local .git/config),
+// falling back to $XDG_CONFIG_HOME/git/ignore or ~/.config/git/ignore when unset.
+func resolveUserGlobalExcludesFile(ctx context.Context, workDir string) string {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cmdCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
 	home, _ := os.UserHomeDir()
 	xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME"))
 
-	var cfgCandidates []string
-	if xdg != "" {
-		cfgCandidates = append(cfgCandidates, filepath.Join(xdg, "git", "config"))
-	} else if home != "" {
-		cfgCandidates = append(cfgCandidates, filepath.Join(home, ".config", "git", "config"))
+	base := os.Environ()
+	env := make([]string, 0, len(base)+6)
+	for _, kv := range base {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		switch k {
+		case "LC_ALL", "LANG", "LANGUAGE", "LC_MESSAGES",
+			"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX",
+			"GIT_CONFIG", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_PARAMETERS",
+			"GIT_CONFIG_COUNT", "GIT_CONFIG_NOSYSTEM":
+			continue
+		default:
+			env = append(env, kv)
+		}
 	}
-	if home != "" {
-		cfgCandidates = append(cfgCandidates, filepath.Join(home, ".gitconfig"))
-	}
+	env = append(env,
+		"GIT_TERMINAL_PROMPT=0",
+		"LC_ALL=C",
+		"LANG=C",
+		"LANGUAGE=C",
+		"GIT_CONFIG_NOSYSTEM=1",
+	)
 
-	configured := ""
-	for _, cfgPath := range cfgCandidates {
-		if v := parseCoreExcludesFile(cfgPath, home); v != "" {
-			configured = v
+	cmd := exec.CommandContext(cmdCtx, "git", "config", "--global", "--includes", "--type=path", "--get", "core.excludesfile")
+	cmd.Env = env
+	if wd := strings.TrimSpace(workDir); wd != "" {
+		if info, err := os.Stat(wd); err == nil && info.IsDir() {
+			cmd.Dir = wd
 		}
 	}
-	if configured != "" {
-		if info, err := os.Stat(configured); err == nil && info.Mode().IsRegular() {
-			return configured
+	if cmd.Dir == "" && home != "" {
+		if info, err := os.Stat(home); err == nil && info.IsDir() {
+			cmd.Dir = home
 		}
-		return ""
+	}
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	if err := cmd.Run(); err == nil {
+		configured := strings.TrimRight(stdout.String(), "\r\n")
+		if configured != "" {
+			cleaned := filepath.Clean(configured)
+			if info, serr := os.Stat(cleaned); serr == nil && info.Mode().IsRegular() {
+				return cleaned
+			}
+			return ""
+		}
 	}
 
 	var defaultIgnore string
@@ -147,51 +180,6 @@ func resolveUserGlobalExcludesFile() string {
 		}
 	}
 	return ""
-}
-
-func parseCoreExcludesFile(cfgPath, home string) string {
-	data, err := os.ReadFile(cfgPath)
-	if err != nil {
-		return ""
-	}
-	inCore := false
-	found := ""
-	sc := bufio.NewScanner(bytes.NewReader(data))
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
-			continue
-		}
-		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
-			sec := strings.ToLower(strings.TrimSpace(line[1 : len(line)-1]))
-			inCore = (sec == "core")
-			continue
-		}
-		if !inCore {
-			continue
-		}
-		k, v, ok := strings.Cut(line, "=")
-		if !ok {
-			continue
-		}
-		if strings.ToLower(strings.TrimSpace(k)) != "excludesfile" {
-			continue
-		}
-		// Strip inline comments outside quotes and unquote simple string literals.
-		val := strings.TrimSpace(v)
-		if len(val) >= 2 && val[0] == '"' && val[len(val)-1] == '"' {
-			val = val[1 : len(val)-1]
-		} else if idx := strings.IndexAny(val, "#;"); idx >= 0 {
-			val = strings.TrimSpace(val[:idx])
-		}
-		if strings.HasPrefix(val, "~/") && home != "" {
-			val = filepath.Join(home, val[2:])
-		}
-		if val != "" {
-			found = filepath.Clean(val)
-		}
-	}
-	return found
 }
 
 // isEnvLikePath reports whether a repo-relative path looks like a dotenv file
@@ -275,7 +263,7 @@ func exportWorkspaceBundle(ctx context.Context, params workspaceExportParams) (e
 	_ = os.Chmod(tmpStoreDir, 0o700)
 	defer func() { _ = os.RemoveAll(tmpStoreDir) }()
 
-	globalExcludes := resolveUserGlobalExcludesFile()
+	globalExcludes := resolveUserGlobalExcludesFile(ctx, params.WorkDir)
 
 	var (
 		privateGitDir string
@@ -289,7 +277,8 @@ func exportWorkspaceBundle(ctx context.Context, params workspaceExportParams) (e
 
 	if params.Checkpoint != nil {
 		cp := params.Checkpoint
-		privateGitDir = strings.TrimSpace(cp.PrivateGitDir)
+		origPrivateGitDir := strings.TrimSpace(cp.PrivateGitDir)
+		privateGitDir = origPrivateGitDir
 		candidateTree = strings.TrimSpace(cp.TreeOID)
 		objFmt = strings.TrimSpace(cp.ObjectFormat)
 		baseCommit = strings.TrimSpace(cp.BaseCommit)
@@ -314,7 +303,7 @@ func exportWorkspaceBundle(ctx context.Context, params workspaceExportParams) (e
 		privateGitDir = scratchGitDir
 
 		// Evaluate ignore rules directly against the checkpoint tree's own .gitignore files,
-		// repository .git/info/exclude, and user global excludes (fail closed on any error).
+		// repository .git/info/exclude (live or snapshotted), and user global excludes (fail closed on any error).
 		if !params.IncludeIgnored {
 			repoRoot := ""
 			if wd := strings.TrimSpace(params.WorkDir); wd != "" {
@@ -324,7 +313,7 @@ func exportWorkspaceBundle(ctx context.Context, params workspaceExportParams) (e
 					}
 				}
 			}
-			ignoredSet, ierr := listIgnoredPathsInCheckpointTree(ctx, privateGitDir, candidateTree, baseCommit, repoRoot, globalExcludes, tmpStoreDir)
+			ignoredSet, ierr := listIgnoredPathsInCheckpointTree(ctx, privateGitDir, origPrivateGitDir, candidateTree, baseCommit, repoRoot, params.WorkDir, globalExcludes, tmpStoreDir)
 			if ierr != nil {
 				return exportedWorkspace{}, fmt.Errorf("evaluate ignored files on checkpoint tree: %w", ierr)
 			}
@@ -586,12 +575,13 @@ func listGitIgnoredPaths(ctx context.Context, workDir, globalExcludes string) (m
 }
 
 // listIgnoredPathsInCheckpointTree evaluates .gitignore files stored inside treeOID itself,
-// plus repository .git/info/exclude (when present) and the user's global excludes file,
-// against every entry of treeOID using a temporary index. Already-tracked files in baseCommit
-// are preserved (matching git's standard ignore semantics); any git error fails closed.
+// plus repository .git/info/exclude (from the live repo or the snapshot stored in
+// origPrivateGitDir) and the user's global excludes file, against every entry of treeOID
+// using a temporary index. Already-tracked files in baseCommit are preserved (matching git's
+// standard ignore semantics); any missing repo exclude source or git error fails closed.
 func listIgnoredPathsInCheckpointTree(
 	ctx context.Context,
-	privateGitDir, treeOID, baseCommit, repoRoot, globalExcludes, tmpDir string,
+	privateGitDir, origPrivateGitDir, treeOID, baseCommit, repoRoot, workDir, globalExcludes, tmpDir string,
 ) (map[string]bool, error) {
 	rawTree, err := runHardenedGitEnvStdin(ctx, "", []string{"GIT_DIR=" + privateGitDir}, nil, "ls-tree", "-r", "-z", treeOID)
 	if err != nil {
@@ -654,21 +644,48 @@ func listIgnoredPathsInCheckpointTree(
 		}
 	}
 
-	// Copy repository .git/info/exclude into scratch privateGitDir if present.
+	// Copy repository .git/info/exclude into scratch privateGitDir from the live repo
+	// when reachable, or fall back to the snapshotted copy recorded in origPrivateGitDir.
+	// If neither is available, fail closed instead of silently dropping .git/info/exclude.
 	if repoRoot != "" {
-		if infoDirOut, ierr := runHardenedGit(ctx, repoRoot, "rev-parse", "--git-path", "info/exclude"); ierr == nil {
-			excSrc := strings.TrimSpace(string(infoDirOut))
-			if !filepath.IsAbs(excSrc) {
-				excSrc = filepath.Join(repoRoot, excSrc)
+		infoDirOut, ierr := runHardenedGit(ctx, repoRoot, "rev-parse", "--git-path", "info/exclude")
+		if ierr != nil {
+			return nil, fmt.Errorf("resolve repository info/exclude: %w", ierr)
+		}
+		excSrc := strings.TrimSpace(string(infoDirOut))
+		if !filepath.IsAbs(excSrc) {
+			excSrc = filepath.Join(repoRoot, excSrc)
+		}
+		data, rerr := os.ReadFile(excSrc)
+		if rerr != nil && !os.IsNotExist(rerr) {
+			return nil, fmt.Errorf("read repository info/exclude: %w", rerr)
+		}
+		if len(data) > 0 {
+			dstInfo := filepath.Join(privateGitDir, "info")
+			if merr := os.MkdirAll(dstInfo, 0o700); merr != nil {
+				return nil, merr
 			}
-			if data, rerr := os.ReadFile(excSrc); rerr == nil && len(data) > 0 {
-				dstInfo := filepath.Join(privateGitDir, "info")
-				if merr := os.MkdirAll(dstInfo, 0o700); merr != nil {
-					return nil, merr
-				}
-				if werr := os.WriteFile(filepath.Join(dstInfo, "exclude"), data, 0o600); werr != nil {
-					return nil, werr
-				}
+			if werr := os.WriteFile(filepath.Join(dstInfo, "exclude"), data, 0o600); werr != nil {
+				return nil, werr
+			}
+		}
+	} else {
+		snapExcPath := filepath.Join(origPrivateGitDir, "info", "yoke-source-exclude")
+		fi, serr := os.Lstat(snapExcPath)
+		if serr != nil || !fi.Mode().IsRegular() {
+			return nil, fmt.Errorf("workspace %q is no longer a readable git repository and checkpoint has no saved .git/info/exclude snapshot (pass --include-ignored or --no-workspace)", workDir)
+		}
+		data, rerr := os.ReadFile(snapExcPath)
+		if rerr != nil {
+			return nil, fmt.Errorf("read saved info/exclude snapshot: %w", rerr)
+		}
+		if len(data) > 0 {
+			dstInfo := filepath.Join(privateGitDir, "info")
+			if merr := os.MkdirAll(dstInfo, 0o700); merr != nil {
+				return nil, merr
+			}
+			if werr := os.WriteFile(filepath.Join(dstInfo, "exclude"), data, 0o600); werr != nil {
+				return nil, werr
 			}
 		}
 	}

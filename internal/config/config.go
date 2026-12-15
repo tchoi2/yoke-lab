@@ -130,9 +130,10 @@ type Config struct {
 
 // isIsolatedDataDir reports whether dataDir differs from the OS user's default
 // XDG data directory (~/.local/share/yoke), e.g., when a daemon is launched with
-// an isolated HOME, XDG_DATA_HOME, or YOKE_HOME. Isolated instances receive a
-// deterministic per-dataDir socket subdir under the runtime dir so concurrent
-// isolated daemons never steal each other's or the primary user daemon's socket.
+// an isolated HOME, XDG_DATA_HOME, YOKE_HOME, or data_dir in config.toml.
+// Isolated instances receive a deterministic per-dataDir socket subdir under the
+// runtime dir so concurrent isolated daemons never steal each other's or the
+// primary user daemon's socket.
 func isIsolatedDataDir(dataDir string) bool {
 	if strings.TrimSpace(dataDir) == "" {
 		return false
@@ -141,8 +142,28 @@ func isIsolatedDataDir(dataDir string) bool {
 	if err != nil || strings.TrimSpace(u.HomeDir) == "" {
 		return false
 	}
+	cleanData := filepath.Clean(dataDir)
+	if absData, err := filepath.Abs(cleanData); err == nil {
+		cleanData = absData
+	}
 	defaultDir := filepath.Clean(filepath.Join(u.HomeDir, ".local", "share", "yoke"))
-	return filepath.Clean(dataDir) != defaultDir
+	return cleanData != defaultDir
+}
+
+func defaultSocketPathForDataDir(dataDir string) string {
+	baseSockDir := filepath.Join(os.TempDir(), fmt.Sprintf("yoke-%d", os.Getuid()))
+	if xdgRun := os.Getenv("XDG_RUNTIME_DIR"); xdgRun != "" {
+		baseSockDir = filepath.Join(xdgRun, "yoke")
+	}
+	if isIsolatedDataDir(dataDir) {
+		cleanData := filepath.Clean(dataDir)
+		if absData, err := filepath.Abs(cleanData); err == nil {
+			cleanData = absData
+		}
+		sum := sha256.Sum256([]byte(cleanData))
+		return filepath.Join(baseSockDir, "inst-"+hex.EncodeToString(sum[:6]), "api.sock")
+	}
+	return filepath.Join(baseSockDir, "api.sock")
 }
 
 // Default returns sane, safe-by-default YOKE configuration.
@@ -159,16 +180,7 @@ func Default() Config {
 
 	sockPath := os.Getenv("YOKE_SOCKET")
 	if sockPath == "" {
-		baseSockDir := filepath.Join(os.TempDir(), fmt.Sprintf("yoke-%d", os.Getuid()))
-		if xdgRun := os.Getenv("XDG_RUNTIME_DIR"); xdgRun != "" {
-			baseSockDir = filepath.Join(xdgRun, "yoke")
-		}
-		if isIsolatedDataDir(dataDir) {
-			sum := sha256.Sum256([]byte(filepath.Clean(dataDir)))
-			sockPath = filepath.Join(baseSockDir, "inst-"+hex.EncodeToString(sum[:6]), "api.sock")
-		} else {
-			sockPath = filepath.Join(baseSockDir, "api.sock")
-		}
+		sockPath = defaultSocketPathForDataDir(dataDir)
 	}
 
 	apiKey := os.Getenv("GEMINI_API_KEY")
@@ -361,9 +373,18 @@ func Load(path string) (Config, error) {
 	} else if os.Getenv("YOKE_VIEW_PROFILES_DIR") == "" {
 		cfg.ViewProfilesDir = filepath.Join(filepath.Dir(path), "views")
 	}
+	socketExplicit := strings.TrimSpace(os.Getenv("YOKE_SOCKET")) != ""
+	ingestSocketExplicit := strings.TrimSpace(os.Getenv("YOKE_INGEST_SOCKET")) != ""
 	if _, err := os.Stat(path); err == nil {
-		if _, err := toml.DecodeFile(path, &cfg); err != nil {
+		md, err := toml.DecodeFile(path, &cfg)
+		if err != nil {
 			return cfg, fmt.Errorf("decode config %s: %w", path, err)
+		}
+		if md.IsDefined("socket_path") && strings.TrimSpace(cfg.SocketPath) != "" {
+			socketExplicit = true
+		}
+		if md.IsDefined("ingest_socket_path") && strings.TrimSpace(cfg.IngestSocketPath) != "" {
+			ingestSocketExplicit = true
 		}
 	}
 	// Environment file (~/.config/yoke/env) fallback + process env overrides
@@ -411,12 +432,20 @@ func Load(path string) (Config, error) {
 	}
 	if v := os.Getenv("YOKE_SOCKET"); v != "" {
 		cfg.SocketPath = v
+		socketExplicit = true
 	}
 	if v := os.Getenv("YOKE_INGEST_SOCKET"); v != "" {
 		cfg.IngestSocketPath = v
+		ingestSocketExplicit = true
 	}
 	if v := os.Getenv("YOKE_HOME"); v != "" {
 		cfg.DataDir = v
+	}
+	if !socketExplicit {
+		cfg.SocketPath = defaultSocketPathForDataDir(cfg.DataDir)
+		if !ingestSocketExplicit {
+			cfg.IngestSocketPath = ""
+		}
 	}
 	if v := os.Getenv("YOKE_SPECS_DIR"); v != "" {
 		cfg.SpecsDir = v

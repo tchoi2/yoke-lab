@@ -27,7 +27,7 @@ const (
 	DefaultMaxScrubReportBytes     int64 = 16 * 1024 * 1024  // 16 MiB
 	DefaultMaxSpillInlineBytes     int64 = 512 * 1024        // 512 KiB
 	DefaultMaxRowBytes             int64 = 16 * 1024 * 1024  // 16 MiB
-	DefaultMaxTotalRows                  = 100_000           // max total rows across imported session.db tables
+	DefaultMaxTotalRows                  = 100_000           // max total rows across exported/imported session.db tables
 	DefaultStagingTTL                    = time.Hour
 
 	// OmittedToolOutputMarker replaces tool outputs when --omit-tool-output is set.

@@ -874,6 +874,12 @@ func cmdServe(args []string) error {
 	}
 	cfg.Normalize()
 
+	dataLock, err := api.AcquireDataDirLock(cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	defer dataLock.Close()
+
 	remoteDriverCfgs, remoteProvs, err := newProductionRemoteDrivers(cfg)
 	if err != nil {
 		return err
@@ -918,7 +924,7 @@ func cmdServe(args []string) error {
 		activeSandbox sandbox.Provider
 		runtimeIso    = "I1"
 	)
-	bwrapProv := bwrap.NewProvider()
+	bwrapProv := bwrap.NewProvider(bwrap.WithForbiddenSockets(cfg.SocketPath))
 	prereqCtx, prereqCancel := context.WithTimeout(serveCtx, 5*time.Second)
 	prereqs := bwrapProv.Prerequisites(prereqCtx)
 	prereqCancel()
@@ -1083,6 +1089,7 @@ func cmdServe(args []string) error {
 	defer ingestSrv.Close()
 
 	apiSrv := api.NewServer(mgr, cfg.SocketPath)
+	apiSrv.SetDataDirLockHeld(true)
 	apiSrv.SetOrchestrator(orch)
 	apiSrv.SetAuthToken(cfg.AuthToken)
 	apiSrv.SetIngestTokenChecker(ingestTokens.IsKnownToken)

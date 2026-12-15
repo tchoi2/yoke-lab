@@ -54,9 +54,20 @@ func (s *Server) SetBundleCaps(caps sessionbundle.BundleCaps) {
 	s.exportMu.Unlock()
 }
 
-// initExportImportLifecycle eagerly sweeps stale export/import temp and quarantine dirs
-// under DataDir and starts the background staging expiry sweeper at server startup.
+// initExportImportLifecycle records that export/import lifecycle initialization
+// has run (caller must already hold the DataDir flock) and sweeps stale .tmp dirs.
 func (s *Server) initExportImportLifecycle() {
+	s.sockMu.Lock()
+	if s.exportLifecycleDone {
+		s.sockMu.Unlock()
+		return
+	}
+	s.exportLifecycleDone = true
+	s.sockMu.Unlock()
+	s.runExportImportLifecycle()
+}
+
+func (s *Server) runExportImportLifecycle() {
 	if s.mgr == nil {
 		return
 	}
@@ -118,6 +129,12 @@ func (s *Server) effectiveBundleCaps() sessionbundle.BundleCaps {
 	}
 	if caps.MaxRowBytes <= 0 {
 		caps.MaxRowBytes = d.MaxRowBytes
+	}
+	if caps.MaxTotalHistoryBytes <= 0 {
+		caps.MaxTotalHistoryBytes = d.MaxTotalHistoryBytes
+	}
+	if caps.MaxTotalRows <= 0 {
+		caps.MaxTotalRows = d.MaxTotalRows
 	}
 	return caps
 }

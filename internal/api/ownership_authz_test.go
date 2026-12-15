@@ -24,6 +24,7 @@ import (
 
 type ownershipTestFixture struct {
 	ts       *httptest.Server
+	srv      *Server
 	ds       *store.DaemonStore
 	mgr      *sessionmanager.Manager
 	orch     *orchestrator.Orchestrator
@@ -127,6 +128,7 @@ func newOwnershipTestFixture(t *testing.T) *ownershipTestFixture {
 	})
 
 	srv := NewServer(mgr, cfg.SocketPath)
+	t.Cleanup(func() { _ = srv.Close() })
 	srv.SetOrchestrator(orch)
 	srv.SetAuthToken("w10-test-bearer")
 	ts := httptest.NewServer(srv.Handler())
@@ -134,6 +136,7 @@ func newOwnershipTestFixture(t *testing.T) *ownershipTestFixture {
 
 	return &ownershipTestFixture{
 		ts:       ts,
+		srv:      srv,
 		ds:       ds,
 		mgr:      mgr,
 		orch:     orch,
@@ -544,6 +547,7 @@ func TestOwnership_ProcEnvironAgentIDSpoofingRejected(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	_ = f.srv.Close()
 	sockPath := filepath.Join(sockDir, "api.sock")
 	udsSrv := NewServer(f.mgr, sockPath)
 	udsSrv.SetOrchestrator(f.orch)
@@ -618,7 +622,9 @@ print(body)
 
 func TestOwnership_UnixPeerCredUnavailableFailsClosed(t *testing.T) {
 	f := newOwnershipTestFixture(t)
+	_ = f.srv.Close()
 	srv := NewServer(f.mgr, filepath.Join(t.TempDir(), "api.sock"))
+	t.Cleanup(func() { _ = srv.Close() })
 	srv.SetOrchestrator(f.orch)
 	h := srv.Handler()
 

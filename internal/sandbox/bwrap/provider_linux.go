@@ -177,8 +177,9 @@ func (p *Provider) launchPlatform(
 	}
 
 	plan, err := buildPlan(effectiveSpec, argv, BuildOptions{
-		ExecPath:     execPath,
-		BwrapVersion: ver,
+		ExecPath:         execPath,
+		BwrapVersion:     ver,
+		ForbiddenSockets: p.forbiddenSockets,
 	}, mut)
 	if err != nil {
 		return nil, err

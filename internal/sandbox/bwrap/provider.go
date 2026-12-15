@@ -38,14 +38,28 @@ func WithPrereqFunc(fn func(context.Context) sandbox.PrereqReport) ProviderOptio
 	}
 }
 
+// WithForbiddenSockets registers additional host Unix socket paths (such as the
+// active daemon's control-plane SocketPath) that must never be mounted inside
+// a jail as an ingest socket.
+func WithForbiddenSockets(paths ...string) ProviderOption {
+	return func(p *Provider) {
+		for _, path := range paths {
+			if s := strings.TrimSpace(path); s != "" {
+				p.forbiddenSockets = append(p.forbiddenSockets, s)
+			}
+		}
+	}
+}
+
 // Provider implements sandbox.Provider for Linux I2 local OS jails using
 // bubblewrap, a build-time pinned cBPF seccomp filter, Landlock ABI >= 4,
 // RLIMIT_FSIZE, pre-exec /proc read-back verification (P13), and transient
 // `systemd-run --user --scope` cgroup v2 bounds and draining.
 type Provider struct {
-	bwrapPath string
-	execPath  string
-	prereqFn  func(context.Context) sandbox.PrereqReport
+	bwrapPath        string
+	execPath         string
+	prereqFn         func(context.Context) sandbox.PrereqReport
+	forbiddenSockets []string
 }
 
 // NewProvider constructs a production I2 bwrap sandbox.Provider.

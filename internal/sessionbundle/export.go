@@ -129,8 +129,9 @@ func ExportToFile(ctx context.Context, opts ExportOptions, req ExportRequest) (E
 			ErrSessionNotSettled, ds.LiveRuns, ds.OpenSteps)
 	}
 
-	// 2. Choose settled turn cut boundary and read allow-listed source rows up to cut.
-	snapshot, cut, err := readSourceUpToCut(srcStore.DB(), req.AtTurn)
+	// 2. Choose settled turn cut boundary and read allow-listed source rows up to cut,
+	//    enforcing the same total row-count cap as import.
+	snapshot, cut, err := readSourceUpToCut(srcStore.DB(), req.AtTurn, caps.MaxTotalRows)
 	if err != nil {
 		return ExportResult{}, err
 	}
@@ -410,9 +411,20 @@ type sourceCutSnapshot struct {
 	trajectoryEvents []store.TrajectoryEvent
 }
 
-func readSourceUpToCut(db *sql.DB, atTurn int) (sourceCutSnapshot, CutPoint, error) {
+func readSourceUpToCut(db *sql.DB, atTurn int, maxRows int) (sourceCutSnapshot, CutPoint, error) {
 	if atTurn < 0 {
 		return sourceCutSnapshot{}, CutPoint{}, fmt.Errorf("%w: at_turn must be >= 0 (got %d)", ErrInvalidCutTurn, atTurn)
+	}
+	if maxRows <= 0 {
+		maxRows = DefaultMaxTotalRows
+	}
+	totalRows := 0
+	chargeRow := func(where string) error {
+		totalRows++
+		if maxRows > 0 && totalRows > maxRows {
+			return fmt.Errorf("%w: exported row count (%d) exceeded limit (%d) at %s", ErrBundleCapExceeded, totalRows, maxRows, where)
+		}
+		return nil
 	}
 	var out sourceCutSnapshot
 
@@ -428,6 +440,9 @@ func readSourceUpToCut(db *sql.DB, atTurn int) (sourceCutSnapshot, CutPoint, err
 	)
 	if err != nil {
 		return sourceCutSnapshot{}, CutPoint{}, fmt.Errorf("read session_meta: %w", err)
+	}
+	if err := chargeRow("session_meta"); err != nil {
+		return sourceCutSnapshot{}, CutPoint{}, err
 	}
 	out.meta.Kind = store.SessionKind(kindStr)
 
@@ -496,6 +511,9 @@ func readSourceUpToCut(db *sql.DB, atTurn int) (sourceCutSnapshot, CutPoint, err
 			continue
 		}
 		if r.CreatedSeq <= cutSeq && r.SettledSeq != nil && *r.SettledSeq <= cutSeq {
+			if err := chargeRow("runs"); err != nil {
+				return sourceCutSnapshot{}, CutPoint{}, err
+			}
 			out.runs = append(out.runs, r)
 			keptRunIDs[r.ID] = true
 			keptAgentIDs[r.AgentID] = true
@@ -509,6 +527,9 @@ func readSourceUpToCut(db *sql.DB, atTurn int) (sourceCutSnapshot, CutPoint, err
 	} else {
 		for _, stp := range steps {
 			if keptRunIDs[stp.RunID] && stp.State == store.StepStateSettled {
+				if err := chargeRow("steps"); err != nil {
+					return sourceCutSnapshot{}, CutPoint{}, err
+				}
 				out.steps = append(out.steps, stp)
 				keptAgentIDs[stp.AgentID] = true
 			}
@@ -521,6 +542,9 @@ func readSourceUpToCut(db *sql.DB, atTurn int) (sourceCutSnapshot, CutPoint, err
 	} else {
 		for _, sub := range subs {
 			if sub.SettledSeq != nil && sub.ConsumedRun != "" && keptRunIDs[sub.ConsumedRun] {
+				if err := chargeRow("submissions"); err != nil {
+					return sourceCutSnapshot{}, CutPoint{}, err
+				}
 				out.submissions = append(out.submissions, sub)
 				keptAgentIDs[sub.AgentID] = true
 			}
@@ -541,6 +565,9 @@ func readSourceUpToCut(db *sql.DB, atTurn int) (sourceCutSnapshot, CutPoint, err
 			keep = true
 		}
 		if keep {
+			if err := chargeRow("messages"); err != nil {
+				return sourceCutSnapshot{}, CutPoint{}, err
+			}
 			out.messages = append(out.messages, m)
 			keptMsgIDs[m.ID] = true
 			keptAgentIDs[m.AgentID] = true
@@ -556,6 +583,9 @@ func readSourceUpToCut(db *sql.DB, atTurn int) (sourceCutSnapshot, CutPoint, err
 	for _, c := range allComps {
 		runOK := c.RunID == "" || keptRunIDs[c.RunID]
 		if runOK && keptMsgIDs[c.UpToMessageID] && keptMsgIDs[c.SummaryMessageID] {
+			if err := chargeRow("compactions"); err != nil {
+				return sourceCutSnapshot{}, CutPoint{}, err
+			}
 			out.compactions = append(out.compactions, c)
 			keptCompIDs[c.ID] = true
 			keptAgentIDs[c.AgentID] = true
@@ -575,6 +605,9 @@ func readSourceUpToCut(db *sql.DB, atTurn int) (sourceCutSnapshot, CutPoint, err
 	}
 	for _, te := range allTools {
 		if keptRunIDs[te.RunID] {
+			if err := chargeRow("tool_executions"); err != nil {
+				return sourceCutSnapshot{}, CutPoint{}, err
+			}
 			out.toolExecutions = append(out.toolExecutions, te)
 			keptAgentIDs[te.AgentID] = true
 		}
@@ -586,15 +619,18 @@ func readSourceUpToCut(db *sql.DB, atTurn int) (sourceCutSnapshot, CutPoint, err
 		return sourceCutSnapshot{}, CutPoint{}, err
 	}
 	for _, ev := range allTraj {
+		keep := false
 		if atTurn == 0 {
-			out.trajectoryEvents = append(out.trajectoryEvents, ev)
-			continue
-		}
-		if ev.TurnSeq > 0 {
-			if ev.TurnSeq <= cut.TurnSeq {
-				out.trajectoryEvents = append(out.trajectoryEvents, ev)
-			}
+			keep = true
+		} else if ev.TurnSeq > 0 {
+			keep = ev.TurnSeq <= cut.TurnSeq
 		} else if cutEndedAt == "" || ev.Timestamp <= cutEndedAt {
+			keep = true
+		}
+		if keep {
+			if err := chargeRow("trajectory_events"); err != nil {
+				return sourceCutSnapshot{}, CutPoint{}, err
+			}
 			out.trajectoryEvents = append(out.trajectoryEvents, ev)
 		}
 	}
@@ -621,6 +657,9 @@ func readSourceUpToCut(db *sql.DB, atTurn int) (sourceCutSnapshot, CutPoint, err
 	}
 	for _, a := range allAgents {
 		if keptAgentIDs[a.ID] {
+			if err := chargeRow("agents"); err != nil {
+				return sourceCutSnapshot{}, CutPoint{}, err
+			}
 			out.agents = append(out.agents, a)
 		}
 	}
@@ -633,6 +672,9 @@ func readSourceUpToCut(db *sql.DB, atTurn int) (sourceCutSnapshot, CutPoint, err
 	referencedBlobs := make(map[string]bool)
 	for _, snap := range allSnaps {
 		if keptSnapIDs[snap.ID] {
+			if err := chargeRow("config_snapshots"); err != nil {
+				return sourceCutSnapshot{}, CutPoint{}, err
+			}
 			out.configSnapshots = append(out.configSnapshots, snap)
 			if snap.SystemPromptSHA256 != "" {
 				referencedBlobs[snap.SystemPromptSHA256] = true
@@ -657,6 +699,9 @@ func readSourceUpToCut(db *sql.DB, atTurn int) (sourceCutSnapshot, CutPoint, err
 	}
 	for _, b := range allBlobs {
 		if referencedBlobs[b.SHA256] {
+			if err := chargeRow("blobs"); err != nil {
+				return sourceCutSnapshot{}, CutPoint{}, err
+			}
 			out.blobs = append(out.blobs, b)
 		}
 	}

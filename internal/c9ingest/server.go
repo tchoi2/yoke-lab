@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/tchoi2/yoke/internal/adapter"
@@ -75,9 +76,11 @@ type Server struct {
 	tokens *IngestTokenRegistry
 	nowFn  func() time.Time
 
-	mu       sync.Mutex
-	httpSrv  *http.Server
-	listener net.Listener
+	mu            sync.Mutex
+	httpSrv       *http.Server
+	listener      net.Listener
+	boundSockPath string
+	boundSockInfo os.FileInfo
 
 	accepted             atomic.Int64
 	deduplicated         atomic.Int64
@@ -233,7 +236,15 @@ func (s *Server) StartUnixSocket() error {
 	}
 
 	if lerr == nil {
-		if err := os.Remove(absSock); err != nil {
+		conn, dialErr := net.DialTimeout("unix", absSock, 500*time.Millisecond)
+		if dialErr == nil {
+			_ = conn.Close()
+			return fmt.Errorf("c9ingest: unix socket %q is already active (another listener is running)", absSock)
+		}
+		if !errors.Is(dialErr, syscall.ECONNREFUSED) && !errors.Is(dialErr, syscall.ENOENT) && !os.IsNotExist(dialErr) {
+			return fmt.Errorf("c9ingest: probe existing socket %q: %w", absSock, dialErr)
+		}
+		if err := os.Remove(absSock); err != nil && !os.IsNotExist(err) {
 			return fmt.Errorf("c9ingest: remove stale socket %q: %w", absSock, err)
 		}
 	}
@@ -242,15 +253,25 @@ func (s *Server) StartUnixSocket() error {
 	if err != nil {
 		return fmt.Errorf("c9ingest: listen unix %s: %w", absSock, err)
 	}
+	if ul, ok := ln.(*net.UnixListener); ok {
+		ul.SetUnlinkOnClose(false)
+	}
 	if err := os.Chmod(absSock, 0o600); err != nil {
 		_ = ln.Close()
 		_ = os.Remove(absSock)
 		return fmt.Errorf("c9ingest: chmod 0600 %s: %w", absSock, err)
 	}
+	boundFI, statErr := os.Lstat(absSock)
+	if statErr != nil {
+		_ = ln.Close()
+		return fmt.Errorf("c9ingest: stat bound socket %s: %w", absSock, statErr)
+	}
 
 	s.mu.Lock()
 	s.cfg.SocketPath = absSock
 	s.listener = ln
+	s.boundSockPath = absSock
+	s.boundSockInfo = boundFI
 	s.mu.Unlock()
 
 	go func() {
@@ -259,13 +280,36 @@ func (s *Server) StartUnixSocket() error {
 	return nil
 }
 
-// Close shuts down the ingest UDS listener and removes the socket file.
+func isInstSocketDirName(base string) bool {
+	if !strings.HasPrefix(base, "inst-") || len(base) != len("inst-")+12 {
+		return false
+	}
+	for _, r := range base[len("inst-"):] {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func removeEmptyInstDir(sockPath string) {
+	dir := filepath.Dir(sockPath)
+	if isInstSocketDirName(filepath.Base(dir)) {
+		_ = os.Remove(dir)
+	}
+}
+
+// Close shuts down the ingest UDS listener and removes the socket file only if
+// its on-disk inode still matches the socket bound by this server.
 func (s *Server) Close() error {
 	s.mu.Lock()
 	srv := s.httpSrv
 	ln := s.listener
-	sock := s.cfg.SocketPath
+	boundPath := s.boundSockPath
+	boundFI := s.boundSockInfo
 	s.listener = nil
+	s.boundSockPath = ""
+	s.boundSockInfo = nil
 	s.mu.Unlock()
 
 	var firstErr error
@@ -277,10 +321,11 @@ func (s *Server) Close() error {
 	if ln != nil {
 		_ = ln.Close()
 	}
-	if sock != "" {
-		if fi, err := os.Lstat(sock); err == nil && fi.Mode()&os.ModeSocket != 0 {
-			_ = os.Remove(sock)
+	if boundPath != "" && boundFI != nil {
+		if curFI, err := os.Lstat(boundPath); err == nil && curFI.Mode()&os.ModeSocket != 0 && os.SameFile(boundFI, curFI) {
+			_ = os.Remove(boundPath)
 		}
+		removeEmptyInstDir(boundPath)
 	}
 	return firstErr
 }

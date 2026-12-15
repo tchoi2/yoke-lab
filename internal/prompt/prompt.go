@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/tchoi2/yoke/internal/executor"
@@ -218,6 +219,27 @@ func resolveHostMemoryPath(baseDir, mf string) (string, bool) {
 	return candidate, true
 }
 
+var (
+	ignoredMemoryWarnMu sync.Mutex
+	ignoredMemoryWarned = make(map[string]struct{})
+)
+
+func warnIgnoredMemoryFileOnce(baseDir, mf string) {
+	key := baseDir + "\x00" + mf
+	ignoredMemoryWarnMu.Lock()
+	if _, ok := ignoredMemoryWarned[key]; ok {
+		ignoredMemoryWarnMu.Unlock()
+		return
+	}
+	if len(ignoredMemoryWarned) >= 4096 {
+		ignoredMemoryWarnMu.Unlock()
+		return
+	}
+	ignoredMemoryWarned[key] = struct{}{}
+	ignoredMemoryWarnMu.Unlock()
+	log.Printf("prompt: ignoring memory_file %q outside %q (must be a workspace-relative path without '..' or escaping symlinks)", mf, baseDir)
+}
+
 func loadHostMemory(memoryDir, memoryFile string) (sections []string, content, shaHex, firstPath string) {
 	if strings.TrimSpace(memoryDir) == "" || strings.TrimSpace(memoryFile) == "" {
 		return nil, "", "", ""
@@ -230,7 +252,7 @@ func loadHostMemory(memoryDir, memoryFile string) (sections []string, content, s
 		}
 		memPath, ok := resolveHostMemoryPath(memoryDir, mf)
 		if !ok {
-			log.Printf("prompt: ignoring memory_file %q outside %q (must be a workspace-relative path without '..' or escaping symlinks)", mf, memoryDir)
+			warnIgnoredMemoryFileOnce(memoryDir, mf)
 			continue
 		}
 		if firstPath == "" {
@@ -274,6 +296,7 @@ func MemoryTailDeltaForOptions(opts AssembleOptions, lastSeenSHA256 string) (del
 			}
 			memPath, ok := resolveHostMemoryPath(memDir, mf)
 			if !ok {
+				warnIgnoredMemoryFileOnce(memDir, mf)
 				continue
 			}
 			mb, err := os.ReadFile(memPath)
@@ -398,7 +421,7 @@ func Assemble(cwd string, kind store.SessionKind, memoryFile string) Assembled {
 			}
 			memPath, ok := resolveHostMemoryPath(cwd, mf)
 			if !ok {
-				log.Printf("prompt: ignoring memory_file %q outside workspace %q (must be a workspace-relative path without '..' or escaping symlinks)", mf, cwd)
+				warnIgnoredMemoryFileOnce(cwd, mf)
 				continue
 			}
 			if out.MemoryFilePath == "" {
@@ -461,7 +484,7 @@ func MemoryTailDelta(cwd, memoryFile, lastSeenSHA256 string) (deltaBlock string,
 		}
 		memPath, ok := resolveHostMemoryPath(cwd, mf)
 		if !ok {
-			log.Printf("prompt: ignoring memory_file %q outside workspace %q (must be a workspace-relative path without '..' or escaping symlinks)", mf, cwd)
+			warnIgnoredMemoryFileOnce(cwd, mf)
 			continue
 		}
 		mb, err := os.ReadFile(memPath)
