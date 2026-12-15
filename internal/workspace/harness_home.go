@@ -149,11 +149,131 @@ func (b *GitBundleStore) ResolveRemoteHarnessHomeDir(ctx context.Context, execCl
 	return validateRemoteHarnessHomeDir(resp.Stdout)
 }
 
+// HarnessHomeFilter selects which paths under the remote harness home are
+// permitted during snapshot and rehydrate.
+type HarnessHomeFilter string
+
+const (
+	// HarnessHomeFilterDefault keeps generic harness-home files while excluding
+	// bulky transient package caches.
+	HarnessHomeFilterDefault HarnessHomeFilter = ""
+
+	// HarnessHomeFilterClaudeCode restricts snapshot and rehydrate to a strict
+	// allowlist of only the transcript files required for claude --resume
+	// (regular .jsonl files and real ancestor directories under .claude/projects/).
+	// All settings, .claude.json, hooks, agents, plugins, commands, skills,
+	// symlinks, and other files are excluded.
+	HarnessHomeFilterClaudeCode HarnessHomeFilter = "claude-code"
+)
+
+// HarnessHomeOption customizes SnapshotHarnessHome and InitOrRehydrateHarnessHome.
+type HarnessHomeOption func(*harnessHomeOptions)
+
+type harnessHomeOptions struct {
+	filter HarnessHomeFilter
+}
+
+// WithHarnessHomeFilter sets the path filter applied during harness-home
+// snapshot and rehydrate.
+func WithHarnessHomeFilter(filter HarnessHomeFilter) HarnessHomeOption {
+	return func(o *harnessHomeOptions) {
+		o.filter = filter
+	}
+}
+
+func resolveHarnessHomeOptions(opts []HarnessHomeOption) harnessHomeOptions {
+	var o harnessHomeOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&o)
+		}
+	}
+	return o
+}
+
+func hasDotDotSegment(raw string) bool {
+	for _, seg := range strings.Split(raw, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+// isAllowedHarnessHomeEntry is the single self-contained allowlist gate for
+// harness-home paths, enforced as defense in depth on both SnapshotHarnessHome
+// and InitOrRehydrateHarnessHome.
+func isAllowedHarnessHomeEntry(filter HarnessHomeFilter, relPath, kind string) bool {
+	if hasDotDotSegment(relPath) {
+		return false
+	}
+	norm, err := NormalizeRelPath(relPath)
+	if err != nil {
+		return false
+	}
+	if filter != HarnessHomeFilterClaudeCode {
+		return true
+	}
+	parts := strings.Split(norm, "/")
+	if len(parts) < 1 || parts[0] != ".claude" {
+		return false
+	}
+	switch kind {
+	case "dir":
+		if len(parts) == 1 {
+			return true
+		}
+		return parts[1] == "projects"
+	case "file":
+		if len(parts) < 4 || parts[1] != "projects" {
+			return false
+		}
+		base := parts[len(parts)-1]
+		return strings.HasSuffix(base, ".jsonl") && len(base) > len(".jsonl")
+	default:
+		return false
+	}
+}
+
+func filterHarnessHomeEntries(filter HarnessHomeFilter, in []HarnessHomeEntry) []HarnessHomeEntry {
+	if filter == HarnessHomeFilterDefault {
+		return in
+	}
+	allowed := make([]HarnessHomeEntry, 0, len(in))
+	neededDirs := make(map[string]bool)
+	for _, e := range in {
+		if !isAllowedHarnessHomeEntry(filter, e.Path, e.Kind) {
+			continue
+		}
+		allowed = append(allowed, e)
+		if e.Kind == "file" {
+			cur := path.Dir(e.Path)
+			for cur != "." && cur != "/" && cur != "" {
+				neededDirs[cur] = true
+				next := path.Dir(cur)
+				if next == cur {
+					break
+				}
+				cur = next
+			}
+		}
+	}
+	out := make([]HarnessHomeEntry, 0, len(allowed))
+	for _, e := range allowed {
+		if e.Kind == "dir" && !neededDirs[e.Path] {
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
 const pyWalkHarnessHomeScript = `
 import hashlib, json, os, stat, sys
 
 root = sys.argv[1]
 max_entries = int(sys.argv[2])
+filter_mode = sys.argv[3] if len(sys.argv) > 3 else ""
 entries = []
 
 EXCLUDED_TOP_DIRS = {
@@ -171,77 +291,120 @@ def is_excluded_dir(rel_path):
     top = rel_path.split("/", 1)[0]
     return top in EXCLUDED_TOP_DIRS or rel_path in EXCLUDED_REL_DIRS
 
+def hash_regular_file(full):
+    h = hashlib.sha256()
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(full, flags)
+    with os.fdopen(fd, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+def append_entry(item):
+    entries.append(item)
+    if len(entries) > max_entries:
+        sys.stderr.write("harness home entry limit exceeded\n")
+        sys.exit(2)
+
 if os.path.isdir(root) and not os.path.islink(root):
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        dirnames.sort()
-        filenames.sort()
-        rel_dir = os.path.relpath(dirpath, root)
-        if rel_dir != ".":
-            rel_dir_posix = rel_dir.replace(os.sep, "/")
-            if is_excluded_dir(rel_dir_posix):
-                dirnames[:] = []
-                continue
-            st = os.lstat(dirpath)
-            entries.append({
-                "path": rel_dir_posix,
-                "kind": "dir",
-                "mode": stat.S_IMODE(st.st_mode) & 0o777,
-            })
-            if len(entries) > max_entries:
-                sys.stderr.write("harness home entry limit exceeded\n")
-                sys.exit(2)
-        for name in list(dirnames):
-            full = os.path.join(dirpath, name)
-            rel = os.path.relpath(full, root).replace(os.sep, "/")
-            st = os.lstat(full)
-            if stat.S_ISLNK(st.st_mode):
-                if not is_excluded_dir(rel):
-                    entries.append({
+    if filter_mode == "claude-code":
+        claude_dir = os.path.join(root, ".claude")
+        proj_dir = os.path.join(claude_dir, "projects")
+        try:
+            cst = os.lstat(claude_dir)
+            pst = os.lstat(proj_dir)
+        except OSError:
+            cst = pst = None
+        if (
+            cst is not None and stat.S_ISDIR(cst.st_mode) and not stat.S_ISLNK(cst.st_mode)
+            and pst is not None and stat.S_ISDIR(pst.st_mode) and not stat.S_ISLNK(pst.st_mode)
+        ):
+            append_entry({"path": ".claude", "kind": "dir", "mode": stat.S_IMODE(cst.st_mode) & 0o777})
+            for dirpath, dirnames, filenames in os.walk(proj_dir, followlinks=False):
+                dirnames.sort()
+                filenames.sort()
+                rel_dir = os.path.relpath(dirpath, root).replace(os.sep, "/")
+                dst = os.lstat(dirpath)
+                if stat.S_ISLNK(dst.st_mode) or not stat.S_ISDIR(dst.st_mode):
+                    dirnames[:] = []
+                    continue
+                append_entry({"path": rel_dir, "kind": "dir", "mode": stat.S_IMODE(dst.st_mode) & 0o777})
+                for name in list(dirnames):
+                    full = os.path.join(dirpath, name)
+                    st = os.lstat(full)
+                    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                        dirnames.remove(name)
+                parts = rel_dir.split("/")
+                if len(parts) < 3:
+                    continue
+                for name in filenames:
+                    if not name.endswith(".jsonl") or len(name) <= len(".jsonl"):
+                        continue
+                    full = os.path.join(dirpath, name)
+                    st = os.lstat(full)
+                    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                        continue
+                    rel = os.path.relpath(full, root).replace(os.sep, "/")
+                    append_entry({
+                        "path": rel,
+                        "kind": "file",
+                        "mode": stat.S_IMODE(st.st_mode) & 0o777,
+                        "size": st.st_size,
+                        "sha256": hash_regular_file(full),
+                    })
+    else:
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            dirnames.sort()
+            filenames.sort()
+            rel_dir = os.path.relpath(dirpath, root)
+            if rel_dir != ".":
+                rel_dir_posix = rel_dir.replace(os.sep, "/")
+                if is_excluded_dir(rel_dir_posix):
+                    dirnames[:] = []
+                    continue
+                st = os.lstat(dirpath)
+                append_entry({
+                    "path": rel_dir_posix,
+                    "kind": "dir",
+                    "mode": stat.S_IMODE(st.st_mode) & 0o777,
+                })
+            for name in list(dirnames):
+                full = os.path.join(dirpath, name)
+                rel = os.path.relpath(full, root).replace(os.sep, "/")
+                st = os.lstat(full)
+                if stat.S_ISLNK(st.st_mode):
+                    if not is_excluded_dir(rel):
+                        append_entry({
+                            "path": rel,
+                            "kind": "symlink",
+                            "mode": stat.S_IMODE(st.st_mode) & 0o777,
+                            "symlink_target": os.readlink(full),
+                        })
+                    dirnames.remove(name)
+                elif is_excluded_dir(rel):
+                    dirnames.remove(name)
+            for name in filenames:
+                full = os.path.join(dirpath, name)
+                st = os.lstat(full)
+                rel = os.path.relpath(full, root).replace(os.sep, "/")
+                if stat.S_ISLNK(st.st_mode):
+                    append_entry({
                         "path": rel,
                         "kind": "symlink",
                         "mode": stat.S_IMODE(st.st_mode) & 0o777,
                         "symlink_target": os.readlink(full),
                     })
-                dirnames.remove(name)
-                if len(entries) > max_entries:
-                    sys.stderr.write("harness home entry limit exceeded\n")
-                    sys.exit(2)
-            elif is_excluded_dir(rel):
-                dirnames.remove(name)
-        for name in filenames:
-            full = os.path.join(dirpath, name)
-            st = os.lstat(full)
-            rel = os.path.relpath(full, root).replace(os.sep, "/")
-            if stat.S_ISLNK(st.st_mode):
-                entries.append({
-                    "path": rel,
-                    "kind": "symlink",
-                    "mode": stat.S_IMODE(st.st_mode) & 0o777,
-                    "symlink_target": os.readlink(full),
-                })
-            elif stat.S_ISREG(st.st_mode):
-                h = hashlib.sha256()
-                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-                fd = os.open(full, flags)
-                try:
-                    with os.fdopen(fd, "rb") as f:
-                        while True:
-                            chunk = f.read(65536)
-                            if not chunk:
-                                break
-                            h.update(chunk)
-                except Exception:
-                    raise
-                entries.append({
-                    "path": rel,
-                    "kind": "file",
-                    "mode": stat.S_IMODE(st.st_mode) & 0o777,
-                    "size": st.st_size,
-                    "sha256": h.hexdigest(),
-                })
-            if len(entries) > max_entries:
-                sys.stderr.write("harness home entry limit exceeded\n")
-                sys.exit(2)
+                elif stat.S_ISREG(st.st_mode):
+                    append_entry({
+                        "path": rel,
+                        "kind": "file",
+                        "mode": stat.S_IMODE(st.st_mode) & 0o777,
+                        "size": st.st_size,
+                        "sha256": hash_regular_file(full),
+                    })
 
 json.dump({"entries": entries}, sys.stdout)
 `
@@ -253,6 +416,7 @@ const crypto = require('crypto');
 
 const root = process.argv[1];
 const maxEntries = parseInt(process.argv[2], 10);
+const filterMode = process.argv[3] || '';
 const entries = [];
 
 const EXCLUDED_TOP_DIRS = new Set([
@@ -271,6 +435,52 @@ function isExcludedDir(rel) {
   return EXCLUDED_TOP_DIRS.has(top) || EXCLUDED_REL_DIRS.has(rel);
 }
 
+function lstatOrNull(p) {
+  try { return fs.lstatSync(p); } catch { return null; }
+}
+
+function pushEntry(item) {
+  entries.push(item);
+  if (entries.length > maxEntries) {
+    process.stderr.write('harness home entry limit exceeded\n');
+    process.exit(2);
+  }
+}
+
+function hashRegularFile(full) {
+  const nofollow = fs.constants.O_NOFOLLOW || 0;
+  const fd = fs.openSync(full, fs.constants.O_RDONLY | nofollow);
+  try {
+    const h = crypto.createHash('sha256');
+    const buf = Buffer.allocUnsafe(65536);
+    while (true) {
+      const n = fs.readSync(fd, buf, 0, buf.length, null);
+      if (n <= 0) break;
+      h.update(buf.subarray(0, n));
+    }
+    return h.digest('hex');
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function walkClaudeProjects(dir, depth) {
+  let names;
+  try { names = fs.readdirSync(dir).sort(); } catch { return; }
+  for (const name of names) {
+    const full = path.join(dir, name);
+    const st = lstatOrNull(full);
+    if (!st || st.isSymbolicLink()) continue;
+    const rel = path.relative(root, full).split(path.sep).join('/');
+    if (st.isDirectory()) {
+      pushEntry({ path: rel, kind: 'dir', mode: st.mode & 0o777 });
+      walkClaudeProjects(full, depth + 1);
+    } else if (st.isFile() && depth >= 1 && name.endsWith('.jsonl') && name.length > 6) {
+      pushEntry({ path: rel, kind: 'file', mode: st.mode & 0o777, size: st.size, sha256: hashRegularFile(full) });
+    }
+  }
+}
+
 function walk(dir) {
   let names;
   try { names = fs.readdirSync(dir).sort(); } catch { return; }
@@ -280,42 +490,71 @@ function walk(dir) {
     const rel = path.relative(root, full).split(path.sep).join('/');
     if (st.isSymbolicLink()) {
       if (!isExcludedDir(rel)) {
-        entries.push({ path: rel, kind: 'symlink', mode: st.mode & 0o777, symlink_target: fs.readlinkSync(full) });
+        pushEntry({ path: rel, kind: 'symlink', mode: st.mode & 0o777, symlink_target: fs.readlinkSync(full) });
       }
     } else if (st.isDirectory()) {
       if (isExcludedDir(rel)) continue;
-      entries.push({ path: rel, kind: 'dir', mode: st.mode & 0o777 });
-      if (entries.length > maxEntries) { process.stderr.write('harness home entry limit exceeded\n'); process.exit(2); }
+      pushEntry({ path: rel, kind: 'dir', mode: st.mode & 0o777 });
       walk(full);
     } else if (st.isFile()) {
-      const data = fs.readFileSync(full);
-      const hash = crypto.createHash('sha256').update(data).digest('hex');
-      entries.push({ path: rel, kind: 'file', mode: st.mode & 0o777, size: st.size, sha256: hash });
+      pushEntry({ path: rel, kind: 'file', mode: st.mode & 0o777, size: st.size, sha256: hashRegularFile(full) });
     }
-    if (entries.length > maxEntries) { process.stderr.write('harness home entry limit exceeded\n'); process.exit(2); }
   }
 }
 
-try {
-  const rst = fs.lstatSync(root);
-  if (rst.isDirectory() && !rst.isSymbolicLink()) walk(root);
-} catch {}
+const rst = lstatOrNull(root);
+if (rst && rst.isDirectory() && !rst.isSymbolicLink()) {
+  if (filterMode === 'claude-code') {
+    const claudeDir = path.join(root, '.claude');
+    const projDir = path.join(claudeDir, 'projects');
+    const cst = lstatOrNull(claudeDir);
+    const pst = lstatOrNull(projDir);
+    if (cst && cst.isDirectory() && !cst.isSymbolicLink() && pst && pst.isDirectory() && !pst.isSymbolicLink()) {
+      pushEntry({ path: '.claude', kind: 'dir', mode: cst.mode & 0o777 });
+      pushEntry({ path: '.claude/projects', kind: 'dir', mode: pst.mode & 0o777 });
+      walkClaudeProjects(projDir, 0);
+    }
+  } else {
+    walk(root);
+  }
+}
 process.stdout.write(JSON.stringify({ entries }));
 `
 
 const pyReadBatchScript = `
-import base64, json, os, sys
+import base64, json, os, stat, sys
 
 root = sys.argv[1]
 reqs = json.load(sys.stdin)
+
+def open_rel_nofollow(rel):
+    parts = [p for p in rel.split("/") if p and p != "."]
+    if not parts or any(p == ".." for p in parts):
+        raise ValueError("unsafe path: " + rel)
+    rst = os.lstat(root)
+    if stat.S_ISLNK(rst.st_mode) or not stat.S_ISDIR(rst.st_mode):
+        raise ValueError("root is not a real directory")
+    cur = root
+    for p in parts[:-1]:
+        cur = os.path.join(cur, p)
+        st = os.lstat(cur)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise ValueError("non-dir or symlink ancestor: " + rel)
+    full = os.path.join(cur, parts[-1])
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(full, flags)
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        os.close(fd)
+        raise ValueError("not a regular file: " + rel)
+    return fd
+
 out = []
 for item in reqs:
     rel = item["path"]
     off = int(item.get("offset", 0))
     length = int(item.get("length", -1))
-    full = os.path.join(root, rel)
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(full, flags)
+    fd = open_rel_nofollow(rel)
     try:
         if off > 0:
             os.lseek(fd, off, os.SEEK_SET)
@@ -344,17 +583,41 @@ const path = require('path');
 
 const root = process.argv[1];
 const reqs = JSON.parse(fs.readFileSync(0, 'utf8'));
+
+function openRelNoFollow(rel) {
+  const parts = rel.split('/').filter((p) => p && p !== '.');
+  if (parts.length === 0 || parts.some((p) => p === '..')) {
+    throw new Error('unsafe path: ' + rel);
+  }
+  const rst = fs.lstatSync(root);
+  if (rst.isSymbolicLink() || !rst.isDirectory()) {
+    throw new Error('root is not a real directory');
+  }
+  let cur = root;
+  for (let i = 0; i < parts.length - 1; i++) {
+    cur = path.join(cur, parts[i]);
+    const st = fs.lstatSync(cur);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error('non-dir or symlink ancestor: ' + rel);
+    }
+  }
+  const full = path.join(cur, parts[parts.length - 1]);
+  const nofollow = fs.constants.O_NOFOLLOW || 0;
+  const fd = fs.openSync(full, fs.constants.O_RDONLY | nofollow);
+  const st = fs.fstatSync(fd);
+  if (!st.isFile()) {
+    fs.closeSync(fd);
+    throw new Error('not a regular file: ' + rel);
+  }
+  return { fd, size: st.size };
+}
+
 const out = [];
 for (const item of reqs) {
-  const full = path.join(root, item.path);
-  const st = fs.lstatSync(full);
-  if (st.isSymbolicLink() || !st.isFile()) {
-    throw new Error('not a regular file: ' + item.path);
-  }
+  const { fd, size } = openRelNoFollow(item.path);
   const off = item.offset || 0;
-  const len = item.length > 0 ? item.length : Math.max(0, st.size - off);
+  const len = item.length > 0 ? item.length : Math.max(0, size - off);
   const buf = Buffer.alloc(len);
-  const fd = fs.openSync(full, 'r');
   try {
     const n = len > 0 ? fs.readSync(fd, buf, 0, len, off) : 0;
     out.push({ path: item.path, offset: off, data_b64: buf.subarray(0, n).toString('base64') });
@@ -364,6 +627,221 @@ for (const item of reqs) {
 }
 process.stdout.write(JSON.stringify(out));
 `
+
+const pyScrubClaudeHarnessHomeScript = `
+import os, stat, sys
+
+root = sys.argv[1]
+
+def safe_chmod_dir(p, mode):
+    try:
+        os.chmod(p, (mode & 0o777) | 0o700)
+    except OSError:
+        pass
+
+def safe_remove(p):
+    try:
+        st = os.lstat(p)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        os.unlink(p)
+        return
+    safe_chmod_dir(p, stat.S_IMODE(st.st_mode))
+    for name in os.listdir(p):
+        safe_remove(os.path.join(p, name))
+    os.rmdir(p)
+
+def scrub_projects(dir_path, depth):
+    st = os.lstat(dir_path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        safe_remove(dir_path)
+        return
+    safe_chmod_dir(dir_path, stat.S_IMODE(st.st_mode))
+    for name in os.listdir(dir_path):
+        full = os.path.join(dir_path, name)
+        cst = os.lstat(full)
+        if stat.S_ISLNK(cst.st_mode):
+            os.unlink(full)
+        elif stat.S_ISDIR(cst.st_mode):
+            scrub_projects(full, depth + 1)
+        elif stat.S_ISREG(cst.st_mode):
+            if depth >= 1 and name.endswith(".jsonl") and len(name) > len(".jsonl"):
+                continue
+            os.unlink(full)
+        else:
+            os.unlink(full)
+
+if not os.path.lexists(root):
+    os.makedirs(os.path.join(root, ".claude"), mode=0o700, exist_ok=True)
+    sys.exit(0)
+
+rst = os.lstat(root)
+if stat.S_ISLNK(rst.st_mode) or not stat.S_ISDIR(rst.st_mode):
+    sys.stderr.write("harness home root is not a real directory\n")
+    sys.exit(2)
+
+safe_chmod_dir(root, stat.S_IMODE(rst.st_mode))
+
+for name in os.listdir(root):
+    lower = name.lower()
+    full = os.path.join(root, name)
+    if lower == ".claude.json" or lower.startswith(".claude.json."):
+        safe_remove(full)
+    elif lower == ".claude" and name != ".claude":
+        safe_remove(full)
+
+claude_dir = os.path.join(root, ".claude")
+if os.path.lexists(claude_dir):
+    cst = os.lstat(claude_dir)
+    if stat.S_ISLNK(cst.st_mode) or not stat.S_ISDIR(cst.st_mode):
+        safe_remove(claude_dir)
+        os.mkdir(claude_dir, 0o700)
+    else:
+        safe_chmod_dir(claude_dir, stat.S_IMODE(cst.st_mode))
+        for name in os.listdir(claude_dir):
+            full = os.path.join(claude_dir, name)
+            if name == "projects":
+                scrub_projects(full, 0)
+            else:
+                safe_remove(full)
+else:
+    os.mkdir(claude_dir, 0o700)
+`
+
+const nodeScrubClaudeHarnessHomeScript = `
+const fs = require('fs');
+const path = require('path');
+
+const root = process.argv[1];
+
+function lstatOrNull(p) {
+  try { return fs.lstatSync(p); } catch { return null; }
+}
+
+function safeChmodDir(p, mode) {
+  try { fs.chmodSync(p, (mode & 0o777) | 0o700); } catch {}
+}
+
+function safeRemove(p) {
+  const st = lstatOrNull(p);
+  if (!st) return;
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    fs.unlinkSync(p);
+    return;
+  }
+  safeChmodDir(p, st.mode);
+  for (const name of fs.readdirSync(p)) {
+    safeRemove(path.join(p, name));
+  }
+  fs.rmdirSync(p);
+}
+
+function scrubProjects(dirPath, depth) {
+  const st = lstatOrNull(dirPath);
+  if (!st) return;
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    safeRemove(dirPath);
+    return;
+  }
+  safeChmodDir(dirPath, st.mode);
+  for (const name of fs.readdirSync(dirPath)) {
+    const full = path.join(dirPath, name);
+    const cst = lstatOrNull(full);
+    if (!cst) continue;
+    if (cst.isSymbolicLink()) {
+      fs.unlinkSync(full);
+    } else if (cst.isDirectory()) {
+      scrubProjects(full, depth + 1);
+    } else if (cst.isFile()) {
+      if (depth >= 1 && name.endsWith('.jsonl') && name.length > 6) {
+        continue;
+      }
+      fs.unlinkSync(full);
+    } else {
+      fs.unlinkSync(full);
+    }
+  }
+}
+
+const rst = lstatOrNull(root);
+if (!rst) {
+  fs.mkdirSync(path.join(root, '.claude'), { recursive: true, mode: 0o700 });
+  process.exit(0);
+}
+if (rst.isSymbolicLink() || !rst.isDirectory()) {
+  process.stderr.write('harness home root is not a real directory\n');
+  process.exit(2);
+}
+
+safeChmodDir(root, rst.mode);
+
+for (const name of fs.readdirSync(root)) {
+  const lower = name.toLowerCase();
+  const full = path.join(root, name);
+  if (lower === '.claude.json' || lower.startsWith('.claude.json.')) {
+    safeRemove(full);
+  } else if (lower === '.claude' && name !== '.claude') {
+    safeRemove(full);
+  }
+}
+
+const claudeDir = path.join(root, '.claude');
+const cst = lstatOrNull(claudeDir);
+if (cst) {
+  if (cst.isSymbolicLink() || !cst.isDirectory()) {
+    safeRemove(claudeDir);
+    fs.mkdirSync(claudeDir, { mode: 0o700 });
+  } else {
+    safeChmodDir(claudeDir, cst.mode);
+    for (const name of fs.readdirSync(claudeDir)) {
+      const full = path.join(claudeDir, name);
+      if (name === 'projects') {
+        scrubProjects(full, 0);
+      } else {
+        safeRemove(full);
+      }
+    }
+  }
+} else {
+  fs.mkdirSync(claudeDir, { mode: 0o700 });
+}
+`
+
+// ScrubClaudeHarnessHome symlink-safely removes all non-allowlisted Claude Code
+// configuration and extension files (.claude.json, .claude/settings*.json,
+// .claude/{hooks,agents,plugins,commands,skills}, symlinks, and any other file
+// outside .claude/projects/.../*.jsonl) from remoteHomeDir before launching
+// Claude Code. Read-only directories and files are made writable without
+// following symlinks, and symlink targets outside remoteHomeDir are never touched.
+func ScrubClaudeHarnessHome(
+	ctx context.Context,
+	execClient executor.WorkspaceExecutor,
+	remoteHomeDir string,
+) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if execClient == nil {
+		return fmt.Errorf("%w: executor is required", ErrInvalidRequest)
+	}
+	cleanHome, err := validateRemoteHarnessHomeDir(remoteHomeDir)
+	if err != nil {
+		return err
+	}
+	if _, err := runPortableHarnessHomeScript(
+		ctx, execClient,
+		pyScrubClaudeHarnessHomeScript, nodeScrubClaudeHarnessHomeScript,
+		[]string{cleanHome},
+		nil,
+	); err != nil {
+		return fmt.Errorf("scrub remote claude harness home %q: %w", cleanHome, err)
+	}
+	return nil
+}
 
 const pyWriteBatchScript = `
 import base64, json, os, shutil, stat, sys
@@ -812,6 +1290,7 @@ func (b *GitBundleStore) SnapshotHarnessHome(
 	agentID string,
 	execClient executor.WorkspaceExecutor,
 	remoteHomeDir string,
+	opts ...HarnessHomeOption,
 ) (HarnessHomeSnapshot, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -830,6 +1309,7 @@ func (b *GitBundleStore) SnapshotHarnessHome(
 	if err != nil {
 		return HarnessHomeSnapshot{}, err
 	}
+	resolvedOpts := resolveHarnessHomeOptions(opts)
 
 	mu := b.harnessHomeLock(agentID)
 	mu.Lock()
@@ -844,10 +1324,14 @@ func (b *GitBundleStore) SnapshotHarnessHome(
 		return HarnessHomeSnapshot{}, fmt.Errorf("create harness home snapshots dir: %w", err)
 	}
 
+	walkArgs := []string{cleanHome, strconv.Itoa(harnessHomeMaxEntries)}
+	if resolvedOpts.filter != HarnessHomeFilterDefault {
+		walkArgs = append(walkArgs, string(resolvedOpts.filter))
+	}
 	walkResp, err := runPortableHarnessHomeScript(
 		ctx, execClient,
 		pyWalkHarnessHomeScript, nodeWalkHarnessHomeScript,
-		[]string{cleanHome, strconv.Itoa(harnessHomeMaxEntries)},
+		walkArgs,
 		nil,
 	)
 	if err != nil {
@@ -870,6 +1354,9 @@ func (b *GitBundleStore) SnapshotHarnessHome(
 		if err := ctx.Err(); err != nil {
 			return HarnessHomeSnapshot{}, err
 		}
+		if hasDotDotSegment(e.Path) {
+			return HarnessHomeSnapshot{}, fmt.Errorf("%w: unsafe harness home entry %q: path contains '..' segment", ErrUnsafeRestore, e.Path)
+		}
 		normPath, nerr := NormalizeRelPath(e.Path)
 		if nerr != nil {
 			return HarnessHomeSnapshot{}, fmt.Errorf("%w: unsafe harness home entry %q: %v", ErrUnsafeRestore, e.Path, nerr)
@@ -879,6 +1366,9 @@ func (b *GitBundleStore) SnapshotHarnessHome(
 		}
 		seenPaths[normPath] = true
 		e.Path = normPath
+		if !isAllowedHarnessHomeEntry(resolvedOpts.filter, normPath, e.Kind) {
+			continue
+		}
 		switch e.Kind {
 		case "dir":
 			e.Size = 0
@@ -910,6 +1400,7 @@ func (b *GitBundleStore) SnapshotHarnessHome(
 		}
 		entries = append(entries, e)
 	}
+	entries = filterHarnessHomeEntries(resolvedOpts.filter, entries)
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Path < entries[j].Path })
 
 	// Identify regular files whose content-addressed blobs are not yet verified in Zone 1.
@@ -1207,6 +1698,9 @@ func (b *GitBundleStore) verifyHarnessHomeSnapshotCtx(ctx context.Context, agent
 	blobsDir := filepath.Join(rootDir, "blobs")
 	maxBytes := b.harnessHomeMaxBytes()
 	for _, e := range persisted.Entries {
+		if hasDotDotSegment(e.Path) {
+			return fmt.Errorf("%w: harness home snapshot %q unsafe path %q", ErrUnsafeRestore, sid, e.Path)
+		}
 		if _, nerr := NormalizeRelPath(e.Path); nerr != nil {
 			return fmt.Errorf("%w: harness home snapshot %q unsafe path %q", ErrUnsafeRestore, sid, e.Path)
 		}
@@ -1259,6 +1753,7 @@ func (b *GitBundleStore) InitOrRehydrateHarnessHome(
 	agentID string,
 	execClient executor.WorkspaceExecutor,
 	remoteHomeDir string,
+	opts ...HarnessHomeOption,
 ) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1277,6 +1772,7 @@ func (b *GitBundleStore) InitOrRehydrateHarnessHome(
 	if err != nil {
 		return "", err
 	}
+	resolvedOpts := resolveHarnessHomeOptions(opts)
 
 	mu := b.harnessHomeLock(agentID)
 	mu.Lock()
@@ -1322,6 +1818,10 @@ func (b *GitBundleStore) InitOrRehydrateHarnessHome(
 	if err := json.Unmarshal(snapRaw, &persisted); err != nil {
 		return "", err
 	}
+	// Go-side defense in depth: re-apply the active harness-home filter before
+	// writing anything into the sandbox so even pre-existing Zone 1 snapshots
+	// cannot rehydrate excluded config/extension paths.
+	rehydrateEntries := filterHarnessHomeEntries(resolvedOpts.filter, persisted.Entries)
 
 	type writeOp struct {
 		Kind          string `json:"kind"`
@@ -1358,7 +1858,7 @@ func (b *GitBundleStore) InitOrRehydrateHarnessHome(
 	blobsDir := filepath.Join(rootDir, "blobs")
 	maxBytes := b.harnessHomeMaxBytes()
 	// 1. Directories first (modes strictly masked against setuid/setgid/sticky).
-	for _, e := range persisted.Entries {
+	for _, e := range rehydrateEntries {
 		if e.Kind != "dir" {
 			continue
 		}
@@ -1370,7 +1870,7 @@ func (b *GitBundleStore) InitOrRehydrateHarnessHome(
 		}
 	}
 	// 2. Regular files (chunked when larger than harnessHomeChunkBytes).
-	for _, e := range persisted.Entries {
+	for _, e := range rehydrateEntries {
 		if e.Kind != "file" {
 			continue
 		}
@@ -1412,7 +1912,7 @@ func (b *GitBundleStore) InitOrRehydrateHarnessHome(
 		}
 	}
 	// 3. Symlinks (replaces any pre-created dir/file/symlink without following targets).
-	for _, e := range persisted.Entries {
+	for _, e := range rehydrateEntries {
 		if e.Kind != "symlink" {
 			continue
 		}
@@ -1423,10 +1923,10 @@ func (b *GitBundleStore) InitOrRehydrateHarnessHome(
 			}
 		}
 	}
-	// 4. R2-S1: Apply final file modes after all writes (so read-only chunked files
+	// 4. Apply final file modes after all writes (so read-only chunked files
 	//    like 0400 >512 KiB succeed), then apply final dir modes deepest-first (so
 	//    0555 dirs never block creating children).
-	for _, e := range persisted.Entries {
+	for _, e := range rehydrateEntries {
 		if e.Kind != "file" {
 			continue
 		}
@@ -1438,7 +1938,7 @@ func (b *GitBundleStore) InitOrRehydrateHarnessHome(
 		}
 	}
 	var dirEntries []HarnessHomeEntry
-	for _, e := range persisted.Entries {
+	for _, e := range rehydrateEntries {
 		if e.Kind == "dir" {
 			dirEntries = append(dirEntries, e)
 		}

@@ -3,6 +3,7 @@ package adapter
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"strings"
 	"sync"
@@ -178,5 +179,48 @@ func TestRemoteProcTransportSanitizesEnvAndDelegatesStream(t *testing.T) {
 	if !stream.stdinClosed || !stream.killed || !stream.closed || len(stream.signals) != 1 || stream.signals[0] != "INT" {
 		t.Fatalf("unexpected stream state: stdinClosed=%v killed=%v closed=%v signals=%v",
 			stream.stdinClosed, stream.killed, stream.closed, stream.signals)
+	}
+}
+
+func TestRemoteProcTransportBeforeStartHookOrderingAndFailClosed(t *testing.T) {
+	var order []string
+	stream := newStubRemoteStream("", "", 0)
+	tr := &RemoteProcTransport{
+		SandboxID: "sb_hook",
+		BeforeStart: func(_ context.Context) error {
+			order = append(order, "before_start")
+			return nil
+		},
+		Opener: RemoteProcOpenerFunc(func(_ context.Context, _ RemoteProcSpawnSpec) (RemoteProcStream, error) {
+			order = append(order, "open_proc")
+			return stream, nil
+		}),
+	}
+	proc, err := tr.Start(context.Background(), ProcessSpec{Argv: []string{"claude"}})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	_ = proc.Close()
+	if len(order) != 2 || order[0] != "before_start" || order[1] != "open_proc" {
+		t.Fatalf("unexpected execution order: %v", order)
+	}
+
+	openCalled := false
+	wantErr := errors.New("scrub failed")
+	trFail := &RemoteProcTransport{
+		SandboxID: "sb_hook_fail",
+		BeforeStart: func(_ context.Context) error {
+			return wantErr
+		},
+		Opener: RemoteProcOpenerFunc(func(_ context.Context, _ RemoteProcSpawnSpec) (RemoteProcStream, error) {
+			openCalled = true
+			return stream, nil
+		}),
+	}
+	if _, err := trFail.Start(context.Background(), ProcessSpec{Argv: []string{"claude"}}); !errors.Is(err, wantErr) {
+		t.Fatalf("expected BeforeStart error %v, got %v", wantErr, err)
+	}
+	if openCalled {
+		t.Fatalf("OpenProc must not be called when BeforeStart fails")
 	}
 }

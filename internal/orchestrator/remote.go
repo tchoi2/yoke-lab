@@ -110,6 +110,7 @@ type liveRemoteSandbox struct {
 	suspended       bool
 	lastSnapshotID  string
 	isRemoteModeB   bool
+	harness         string
 	egressProfile   string
 	gatewayCAPath   string
 	harnessHomeDir  string
@@ -1734,6 +1735,7 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 					hydrated:        true,
 					lastSnapshotID:  env.LastSnapshotID,
 					isRemoteModeB:   isModeB,
+					harness:         canonicalHarnessName(agent.Harness),
 					egressProfile:   strings.TrimSpace(env.EgressProfile),
 					gatewayCAPath:   reGatewayCA,
 					harnessHomeDir:  reHomeDir,
@@ -2080,7 +2082,8 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 			o.emitLifecyclePhase(agent.ID, PhaseError, cerr.Error(), agent.State, "error", env.LastSnapshotID)
 			return nil, cerr
 		}
-		if _, rerr := o.cfg.BundleStore.InitOrRehydrateHarnessHome(ctx, agent.ID, remoteExec, hd); rerr != nil {
+		hhOpts := harnessHomeOptionsForHarness(agent.Harness)
+		if _, rerr := o.cfg.BundleStore.InitOrRehydrateHarnessHome(ctx, agent.ID, remoteExec, hd, hhOpts...); rerr != nil {
 			wrapped := fmt.Errorf("init/rehydrate remote harness home for agent %q: %w", agent.ID, rerr)
 			cleanupNewSandbox(wrapped.Error())
 			o.emitLifecyclePhase(agent.ID, PhaseError, wrapped.Error(), agent.State, "error", env.LastSnapshotID)
@@ -2101,6 +2104,7 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 		hydrated:        true,
 		lastSnapshotID:  env.LastSnapshotID,
 		isRemoteModeB:   isModeB,
+		harness:         canonicalHarnessName(agent.Harness),
 		egressProfile:   strings.TrimSpace(env.EgressProfile),
 		gatewayCAPath:   gatewayCAPath,
 		harnessHomeDir:  harnessHomeDir,

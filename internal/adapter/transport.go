@@ -110,6 +110,10 @@ type RemoteProcTransport struct {
 	// ANTHROPIC_API_KEY=yoke-placeholder, telemetry/auto-update disable vars).
 	// BaseEnv always overrides colliding keys from ProcessSpec.Env.
 	BaseEnv map[string]string
+	// BeforeStart optionally runs inside the sandbox immediately before
+	// Opener.OpenProc on every Start call (e.g., to scrub untrusted harness-home
+	// configuration and extension files). A non-nil error aborts Start fail-closed.
+	BeforeStart func(ctx context.Context) error
 }
 
 var _ HarnessTransport = (*RemoteProcTransport)(nil)
@@ -210,6 +214,12 @@ func (t *RemoteProcTransport) Start(ctx context.Context, spec ProcessSpec) (Tran
 	maps.Copy(env, t.BaseEnv)
 	if err := sandboxdriver.ValidateSandboxEnv(env); err != nil {
 		return nil, fmt.Errorf("remote proc transport env rejected for sandbox %q: %w", sbID, err)
+	}
+
+	if t.BeforeStart != nil {
+		if err := t.BeforeStart(ctx); err != nil {
+			return nil, fmt.Errorf("remote proc transport before-start hook for sandbox %q: %w", sbID, err)
+		}
 	}
 
 	stream, err := t.Opener.OpenProc(ctx, RemoteProcSpawnSpec{

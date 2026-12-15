@@ -201,3 +201,16 @@ tool and is not exposed to remote or agent callers.
 Run `yoke doctor` to inspect the active local isolation level and see warnings
 whenever the daemon falls back to I1 or has non-retired agents running at
 I0/I1.
+
+## Remote Mode B Harness Home Isolation
+
+For remote Mode B `claude-code` agents, the Zone 1 harness-home snapshot and
+rehydration enforce a strict allowlist retaining only regular `*.jsonl` files
+at any depth under `.claude/projects/<project>/` (plus their real directory
+ancestors), and `BeforeStart` scrubs all other files under `/tmp/.yoke/home`
+before every spawn or wake.
+
+Note on auto-memory: Claude Code honours
+`~/.claude/projects/<enc>/memory/MEMORY.md` regardless of `--setting-sources`.
+Both the `BeforeStart` scrub and the snapshot allowlist drop it; it only
+injects text into the agent's own context and grants no privilege.

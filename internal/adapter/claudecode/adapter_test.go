@@ -1524,5 +1524,23 @@ func TestAttachPTYDoesNotStopUnrelatedSessionUnderSameAgentID(t *testing.T) {
 	}
 }
 
-
-
+func TestBuildHeadlessArgsAlwaysIsolatesSettingsAndMCP(t *testing.T) {
+	for _, resume := range []bool{false, true} {
+		args := buildHeadlessArgs(adapter.StartOrWakeReq{AgentID: "agt-flags"}, "ses-123", resume)
+		joined := strings.Join(args, " ")
+		if !slices.Contains(args, "--strict-mcp-config") {
+			t.Fatalf("resume=%v: missing --strict-mcp-config in %v", resume, args)
+		}
+		if !slices.Contains(args, "--disable-slash-commands") {
+			t.Fatalf("resume=%v: missing --disable-slash-commands in %v", resume, args)
+		}
+		idx := slices.Index(args, "--setting-sources")
+		if idx < 0 || idx+1 >= len(args) || args[idx+1] != "" {
+			t.Fatalf("resume=%v: expected --setting-sources \"\" in %q", resume, joined)
+		}
+		mcpIdx := slices.Index(args, "--mcp-config")
+		if mcpIdx < 0 || mcpIdx+1 >= len(args) || args[mcpIdx+1] != defaultEmptyMCPConfig {
+			t.Fatalf("resume=%v: expected default empty --mcp-config in %q", resume, joined)
+		}
+	}
+}

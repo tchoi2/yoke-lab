@@ -75,6 +75,20 @@ func isStrictLoopbackHTTPURL(raw string) bool {
 	return host == "127.0.0.1" || host == "::1" || host == "localhost"
 }
 
+func harnessHomeFilterForHarness(harness string) workspace.HarnessHomeFilter {
+	if canonicalHarnessName(harness) == "claude-code" {
+		return workspace.HarnessHomeFilterClaudeCode
+	}
+	return workspace.HarnessHomeFilterDefault
+}
+
+func harnessHomeOptionsForHarness(harness string) []workspace.HarnessHomeOption {
+	if f := harnessHomeFilterForHarness(harness); f != workspace.HarnessHomeFilterDefault {
+		return []workspace.HarnessHomeOption{workspace.WithHarnessHomeFilter(f)}
+	}
+	return nil
+}
+
 func (o *Orchestrator) isRemoteModeBHarness(harness string) bool {
 	if o == nil || o.cfg.Descriptors == nil {
 		return false
@@ -495,12 +509,22 @@ func (o *Orchestrator) buildRemoteClaudeTransport(
 		baseEnv["ANTHROPIC_API_KEY"] = preSanitizeKey
 	}
 
+	var beforeStart func(context.Context) error
+	if live.exec != nil && canonicalHarnessName(agent.Harness) == "claude-code" {
+		execClient := live.exec
+		targetHome := homeDir
+		beforeStart = func(ctx context.Context) error {
+			return workspace.ScrubClaudeHarnessHome(ctx, execClient, targetHome)
+		}
+	}
+
 	tr := &adapter.RemoteProcTransport{
-		SandboxID: live.sandboxID,
-		Opener:    opener,
-		Binary:    bin,
-		WorkDir:   ".",
-		BaseEnv:   baseEnv,
+		SandboxID:   live.sandboxID,
+		Opener:      opener,
+		Binary:      bin,
+		WorkDir:     ".",
+		BaseEnv:     baseEnv,
+		BeforeStart: beforeStart,
 	}
 	return tr, nil
 }
@@ -674,13 +698,20 @@ func (o *Orchestrator) snapshotAndVerifyRemoteHarnessHome(ctx context.Context, a
 	var (
 		remoteExec executor.WorkspaceExecutor
 		homeDir    string
+		harness    string
 	)
 	o.mu.Lock()
 	if live := o.remoteSandboxes[agentID]; live != nil {
 		remoteExec = live.exec
 		homeDir = live.harnessHomeDir
+		harness = live.harness
 	}
 	o.mu.Unlock()
+	if harness == "" && o.cfg.Store != nil {
+		if agt, aerr := o.cfg.Store.GetAgent(agentID); aerr == nil {
+			harness = agt.Harness
+		}
+	}
 	if remoteExec == nil {
 		sbID := firstNonEmpty(strings.TrimSpace(env.SandboxID), strings.TrimSpace(env.RemoteRef))
 		if sbID != "" {
@@ -699,7 +730,8 @@ func (o *Orchestrator) snapshotAndVerifyRemoteHarnessHome(ctx context.Context, a
 		}
 		homeDir = hd
 	}
-	hhSnap, err := o.cfg.BundleStore.SnapshotHarnessHome(ctx, agentID, remoteExec, homeDir)
+	hhOpts := harnessHomeOptionsForHarness(harness)
+	hhSnap, err := o.cfg.BundleStore.SnapshotHarnessHome(ctx, agentID, remoteExec, homeDir, hhOpts...)
 	if err != nil {
 		return err
 	}
