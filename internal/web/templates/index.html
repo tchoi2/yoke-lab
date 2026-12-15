@@ -482,6 +482,16 @@
       color: var(--accent);
       animation: yokePulse 1.2s ease-in-out infinite;
     }
+    .agent-pulse-dot {
+      display: inline-block;
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--accent);
+      box-shadow: 0 0 0 3px var(--accent-soft);
+      flex-shrink: 0;
+      animation: yokePulse 1.2s ease-in-out infinite;
+    }
 
     /* Post-Send Queued / Steer Banner Card */
     .queued-card {
@@ -1592,7 +1602,16 @@
         {{else if .ActiveAgent}}
           <span style="font-weight:600;font-size:14.5px;">{{.ActiveAgent.Name}}</span>
           <span class="badge {{if .ActiveAgent.IsRemote}}accent{{end}}">[{{.ActiveAgent.PlacementBadge}}]</span>
-          <span class="badge {{if eq .ActiveAgent.Phase "active"}}green{{else if .ActiveAgent.HasError}}red{{else if .ActiveAgent.IsHeld}}amber{{end}}" id="agent-phase-badge">{{.ActiveAgent.Phase}}</span>
+          <span class="badge {{if eq .ActiveAgent.Phase "active"}}green{{else if .ActiveAgent.HasError}}red{{else if or .ActiveAgent.IsDegraded .ActiveAgent.IsHeld .ActiveAgent.Blocked}}amber{{end}}" id="agent-phase-badge">{{.ActiveAgent.Phase}}</span>
+          {{if .ActiveAgent.Blocked}}
+            <span class="badge {{if .ActiveAgent.HasError}}red{{else}}amber{{end}}" id="agent-blocked-badge">Blocked: {{if .ActiveAgent.BlockedKind}}{{.ActiveAgent.BlockedKind}}{{else}}blocked{{end}}</span>
+          {{end}}
+          {{if .ActiveAgent.IsDegraded}}
+            <span class="badge amber" id="agent-degraded-badge">Degraded</span>
+          {{end}}
+          {{if .ActiveAgent.SnapshotPending}}
+            <span class="badge amber" id="agent-unsnapshotted-badge">Unsnapshotted</span>
+          {{end}}
           {{if .ActiveAgent.IsHeld}}
             <span class="badge amber">held</span>
           {{end}}
@@ -1623,10 +1642,13 @@
           {{end}}
           <button class="icon-btn active-pane" id="right-toggle-btn" onclick="toggleRightPane()">◫ Session Details</button>
         {{else if .ActiveAgent}}
+          <button type="button" class="sm-btn" id="agent-logs-btn" onclick="toggleManagedAgentLogs()">Logs</button>
           {{if .ActiveAgent.IsRemote}}
             <button type="button" class="sm-btn" id="agent-diff-btn" onclick="toggleManagedAgentDiff()">Diff</button>
           {{end}}
-          <button type="button" class="sm-btn danger" id="agent-interrupt-btn" onclick="interruptManagedAgent()">⏹ Interrupt</button>
+          <button type="button" class="sm-btn" id="agent-wake-btn" onclick="wakeManagedAgent()" {{if eq .ActiveAgent.State "retired"}}disabled title="Agent is retired"{{end}}>↻ Retry / Wake</button>
+          <button type="button" class="sm-btn danger" id="agent-interrupt-btn" onclick="interruptManagedAgent()" {{if eq .ActiveAgent.State "retired"}}disabled title="Agent is retired"{{end}}>⏹ Interrupt</button>
+          <button type="button" class="sm-btn danger" id="agent-retire-btn" onclick="retireManagedAgent()" {{if eq .ActiveAgent.State "retired"}}disabled title="Agent is retired"{{end}}>Retire</button>
         {{end}}
         </div>
       </div>
@@ -1827,17 +1849,77 @@
     {{else if .ActiveAgent}}
       <div class="messages-scroll" id="agent-messages-pane">
         <div class="messages-col" id="agent-messages-col">
-          <div style="font-size:12px;color:var(--muted);display:flex;flex-wrap:wrap;gap:10px;padding:4px 2px;">
+          <div style="font-size:12px;color:var(--muted);display:flex;flex-wrap:wrap;align-items:center;gap:10px;padding:4px 2px;">
             <span>ID: <code>{{.ActiveAgent.ID}}</code></span>
             <span>Harness: <code>{{.ActiveAgent.Harness}}</code></span>
             <span>State: <strong id="agent-state-text">{{.ActiveAgent.State}}</strong></span>
+            <span class="badge" id="agent-sse-health">Connecting...</span>
+            {{if .ActiveAgent.EnvState}}<span>Env: <code id="agent-env-state-text">{{.ActiveAgent.EnvState}}</code></span>{{end}}
             {{if .ActiveAgent.SandboxID}}<span>Sandbox: <code>{{.ActiveAgent.SandboxID}}</code></span>{{end}}
+            {{if .ActiveAgent.Blocked}}<span class="badge {{if .ActiveAgent.HasError}}red{{else}}amber{{end}}">Blocked: {{if .ActiveAgent.BlockedKind}}{{.ActiveAgent.BlockedKind}}{{else}}blocked{{end}}</span>{{end}}
+            {{if .ActiveAgent.IsDegraded}}<span class="badge amber">Degraded</span>{{end}}
+            {{if .ActiveAgent.SnapshotPending}}<span class="badge amber">Unsnapshotted</span>{{end}}
           </div>
-          {{if .ActiveAgent.LastError}}
-            <div id="agent-error-banner" style="background:var(--red-soft);border:1px solid var(--red);border-radius:12px;padding:10px 14px;font-size:13px;color:var(--red);">
-              <strong>⚠ Error:</strong> {{.ActiveAgent.LastError}}
+          {{if eq .ActiveAgent.State "retired"}}
+            <div id="agent-retired-banner" style="background:var(--card);border:1px solid var(--border-strong);border-radius:12px;padding:10px 14px;font-size:13px;color:var(--muted);">
+              <strong>Agent is retired.</strong> Actions and messaging are disabled; read-only logs remain available.
             </div>
           {{end}}
+          {{if or .ActiveAgent.LastError .ActiveAgent.HasError .ActiveAgent.Blocked .ActiveAgent.IsDegraded}}
+            <div id="agent-error-banner" style="background:{{if or .ActiveAgent.HasError .ActiveAgent.LastError}}var(--red-soft){{else}}var(--amber-soft){{end}};border:1px solid {{if or .ActiveAgent.HasError .ActiveAgent.LastError}}var(--red){{else}}var(--amber){{end}};border-radius:12px;padding:10px 14px;font-size:13px;color:{{if or .ActiveAgent.HasError .ActiveAgent.LastError}}var(--red){{else}}var(--amber){{end}};display:flex;flex-direction:column;gap:8px;">
+              <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
+                {{if .ActiveAgent.LastError}}
+                  <strong>⚠ Error:</strong>
+                  <span>{{.ActiveAgent.LastError}}</span>
+                {{else if .ActiveAgent.Blocked}}
+                  <strong>⚠ Blocked:</strong>
+                  <span>{{if .ActiveAgent.BlockedKind}}{{.ActiveAgent.BlockedKind}}{{else}}blocked{{end}}</span>
+                {{else if .ActiveAgent.IsDegraded}}
+                  <strong>⚠ Degraded:</strong>
+                  <span>Remote environment snapshot is degraded.</span>
+                {{else}}
+                  <strong>⚠ Error:</strong>
+                  <span>Managed agent is in an error state.</span>
+                {{end}}
+              </div>
+              <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;">
+                {{if .ActiveAgent.Blocked}}
+                  <span class="badge {{if .ActiveAgent.HasError}}red{{else}}amber{{end}}">Blocked: {{if .ActiveAgent.BlockedKind}}{{.ActiveAgent.BlockedKind}}{{else}}blocked{{end}}</span>
+                {{end}}
+                {{if .ActiveAgent.IsDegraded}}
+                  <span class="badge amber">Degraded</span>
+                {{end}}
+                {{if .ActiveAgent.SnapshotPending}}
+                  <span class="badge amber">Unsnapshotted</span>
+                {{end}}
+                {{if ne .ActiveAgent.State "retired"}}
+                  <button type="button" class="sm-btn agent-banner-action" onclick="wakeManagedAgent()">↻ Retry / Wake</button>
+                  <button type="button" class="sm-btn" onclick="toggleManagedAgentLogs()">Logs</button>
+                  <button type="button" class="sm-btn danger agent-banner-action" onclick="retireManagedAgent()">Retire</button>
+                {{else}}
+                  <button type="button" class="sm-btn" onclick="toggleManagedAgentLogs()">Logs</button>
+                {{end}}
+              </div>
+            </div>
+          {{end}}
+          <div id="agent-action-status" role="status" aria-live="polite" style="display:none;border-radius:10px;padding:8px 12px;font-size:12.5px;"></div>
+          <div id="agent-retire-confirm" style="display:none;background:var(--card);border:1px solid var(--red);border-radius:12px;padding:10px 14px;font-size:12.5px;">
+            <div id="agent-retire-confirm-msg" style="margin-bottom:8px;color:var(--text);"></div>
+            <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+              <button type="button" class="sm-btn danger" id="agent-retire-confirm-btn" onclick="confirmRetireManagedAgent()">Confirm Retire</button>
+              <button type="button" class="sm-btn" id="agent-retire-cancel-btn" onclick="cancelRetireConfirm()">Cancel</button>
+            </div>
+          </div>
+          <div id="agent-logs-panel" style="display:none;background:var(--card);border:1px solid var(--border-strong);border-radius:12px;padding:12px 14px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:8px;">
+              <strong style="font-size:13px;">Agent Logs (read-only, scrubbed)</strong>
+              <div style="display:flex;gap:6px;align-items:center;">
+                <button type="button" class="sm-btn" onclick="loadManagedAgentLogs()">↻ Refresh</button>
+                <button type="button" class="icon-btn" onclick="document.getElementById('agent-logs-panel').style.display='none'">&times;</button>
+              </div>
+            </div>
+            <pre id="agent-logs-content" style="margin:0;white-space:pre-wrap;font-size:12px;max-height:360px;overflow:auto;"></pre>
+          </div>
           <div id="agent-diff-panel" style="display:none;background:var(--card);border:1px solid var(--border-strong);border-radius:12px;padding:12px 14px;">
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
               <strong style="font-size:13px;">Workspace Diff (read-only verified snapshot)</strong>
@@ -1867,22 +1949,27 @@
               Connected live to managed agent <code>{{.ActiveAgent.ID}}</code>. Send a prompt below to wake or steer it.
             </div>
           {{end}}
-          <div id="agent-live-card" class="msg-assistant" style="display:none;border-left:3px solid var(--accent);padding-left:12px;">
-            <div id="agent-live-status" style="font-size:12px;color:var(--muted);margin-bottom:6px;"></div>
+          <div id="agent-live-card" class="msg-assistant" style="{{if eq .ActiveAgent.State "active"}}display:block;{{else}}display:none;{{end}}border-left:3px solid var(--accent);padding-left:12px;">
+            <div style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted);margin-bottom:6px;">
+              <span id="agent-live-spinner" class="agent-pulse-dot" aria-hidden="true"></span>
+              <span id="agent-live-status">{{if eq .ActiveAgent.State "active"}}Working...{{end}}</span>
+              <span id="agent-live-elapsed" style="margin-left:auto;font-variant-numeric:tabular-nums;"></span>
+            </div>
             <div id="agent-live-tools" style="font-size:12px;color:var(--muted);display:flex;flex-direction:column;gap:4px;margin-bottom:6px;"></div>
             <div id="agent-live-text" class="md-content"></div>
           </div>
         </div>
       </div>
       <div class="composer-wrap">
+        <div id="agent-composer-error" role="alert" style="display:none;background:var(--red-soft);border:1px solid var(--red);border-radius:10px;padding:7px 11px;margin-bottom:6px;font-size:12px;color:var(--red);"></div>
         <form id="agent-composer-form" class="composer-box" onsubmit="return submitManagedAgentPrompt(event)">
-          <textarea id="agent-prompt-input" class="composer-input" rows="2" placeholder="Message managed agent (auto-steers if active; wakes &amp; rehydrates if sleeping)..." onkeydown="if(event.key==='Enter' && !event.shiftKey){event.preventDefault();submitManagedAgentPrompt(event);}"></textarea>
+          <textarea id="agent-prompt-input" class="composer-input" rows="2" {{if eq .ActiveAgent.State "retired"}}disabled placeholder="Agent is retired — messaging disabled"{{else}}placeholder="Message managed agent (auto-steers if active; wakes &amp; rehydrates if sleeping)..."{{end}} onkeydown="if(event.key==='Enter' && !event.shiftKey){event.preventDefault();submitManagedAgentPrompt(event);}"></textarea>
           <div class="composer-bar">
             <div class="composer-left" style="font-size:11.5px;color:var(--muted);" id="agent-composer-hint">
-              Enter to send &bull; auto-steers during active turn
+              {{if eq .ActiveAgent.State "retired"}}Agent is retired{{else}}Enter to send &bull; auto-steers during active turn{{end}}
             </div>
             <div class="composer-right">
-              <button type="submit" class="send-btn" id="agent-send-btn">
+              <button type="submit" class="send-btn" id="agent-send-btn" {{if eq .ActiveAgent.State "retired"}}disabled{{end}}>
                 <span id="agent-send-label">{{if eq .ActiveAgent.State "active"}}Steer{{else}}Send{{end}}</span> &uarr;
               </button>
             </div>
@@ -3304,11 +3391,13 @@
     }
 
     // Live SSE Stream (syncs Web UI <-> TUI in real time!)
+    let sawLiveSessionTurn = false;
     const es = new EventSource('/v1/sessions/' + encodeURIComponent(SESSION_ID) + '/events');
     es.addEventListener('yoke', (e) => {
       const ev = JSON.parse(e.data);
       if (ev.type === 'submission') {
         if (ev.source === 'steer_promote') return;
+        sawLiveSessionTurn = true;
         if (window.yokeSessionRunning || ev.delivery_mode === 'park') {
           appendQueuedCard(ev.submission_id, ev.text, ev.delivery_mode, ev.source);
         } else {
@@ -3319,6 +3408,7 @@
           pane.scrollTop = pane.scrollHeight;
         }
       } else if (ev.type === 'run_start') {
+        sawLiveSessionTurn = true;
         document.body.dispatchEvent(new CustomEvent('refreshSessionList'));
         window.yokeSessionRunning = true;
         runStartMs = Date.now();
@@ -3338,6 +3428,7 @@
         liveTools.innerHTML = '';
         pane.scrollTop = pane.scrollHeight;
       } else if (ev.type === 'thought_delta') {
+        sawLiveSessionTurn = true;
         window.yokeSessionRunning = true;
         if (!runStartMs) runStartMs = Date.now();
         syncRunningButtonState();
@@ -3352,6 +3443,7 @@
         setLiveStatus(lastLine ? `${prefix}${lastLine}` : (prefix ? `${prefix}thinking...` : 'Thinking...'));
         refreshLiveActivitySummary();
       } else if (ev.type === 'text_delta') {
+        sawLiveSessionTurn = true;
         window.yokeSessionRunning = true;
         if (!runStartMs) runStartMs = Date.now();
         syncRunningButtonState();
@@ -3364,6 +3456,7 @@
         }
         pane.scrollTop = pane.scrollHeight;
       } else if (ev.type === 'tool_start') {
+        sawLiveSessionTurn = true;
         window.yokeSessionRunning = true;
         if (!runStartMs) runStartMs = Date.now();
         liveCard.style.display = 'block';
@@ -3388,7 +3481,46 @@
         setLiveStatus(`${prefix}completed ${ev.tool_name} — thinking...`);
       } else if (ev.type === 'run_end' || ev.type === 'error') {
         window.yokeSessionRunning = false;
-        window.location.reload();
+        syncRunningButtonState();
+        document.body.dispatchEvent(new CustomEvent('refreshSessionList'));
+        if (ev.type === 'error' && ev.text) {
+          liveCard.style.display = 'block';
+          const errRow = document.createElement('div');
+          errRow.style.color = 'var(--red)';
+          errRow.textContent = '✗ ' + ev.text;
+          liveTools.appendChild(errRow);
+        }
+        if (sawLiveSessionTurn) {
+          sawLiveSessionTurn = false;
+          const reloadKey = 'yoke_session_reload_' + SESSION_ID;
+          let canReload = false;
+          try {
+            const nowMs = Date.now();
+            const lastMs = Number(window.sessionStorage.getItem(reloadKey) || '0');
+            if (!lastMs || (nowMs - lastMs) >= 10000) {
+              window.sessionStorage.setItem(reloadKey, String(nowMs));
+              canReload = true;
+            }
+          } catch (_) {
+            canReload = false;
+          }
+          if (canReload) {
+            window.location.reload();
+          } else if (ev.type === 'run_end' && liveMdRaw.trim()) {
+            const msgEl = document.createElement('div');
+            msgEl.className = 'msg-assistant';
+            const mdEl = document.createElement('div');
+            mdEl.className = 'md-content';
+            while (liveText.firstChild) {
+              mdEl.appendChild(liveText.firstChild);
+            }
+            msgEl.appendChild(mdEl);
+            col.insertBefore(msgEl, liveCard);
+            liveMdRaw = '';
+            liveCard.style.display = 'none';
+            pane.scrollTop = pane.scrollHeight;
+          }
+        }
       }
     });
   </script>
@@ -3397,18 +3529,171 @@
   <script>
     (function() {
       const AGENT_ID = {{json .ActiveAgent.ID}};
+      const AGENT_NAME = {{json .ActiveAgent.Name}};
+      const AGENT_STREAM_EPOCH = {{json .ActiveAgent.StreamEpoch}};
+      const AGENT_STREAM_SEQ = {{json .ActiveAgent.LastStreamSeq}};
       window.yokeAgentActive = {{if eq .ActiveAgent.State "active"}}true{{else}}false{{end}};
+      window.yokeAgentRetired = {{if eq .ActiveAgent.State "retired"}}true{{else}}false{{end}};
       const pane = document.getElementById('agent-messages-pane');
       const col = document.getElementById('agent-messages-col');
       const liveCard = document.getElementById('agent-live-card');
+      const liveSpinner = document.getElementById('agent-live-spinner');
       const liveStatus = document.getElementById('agent-live-status');
+      const liveElapsed = document.getElementById('agent-live-elapsed');
       const liveTools = document.getElementById('agent-live-tools');
       const liveText = document.getElementById('agent-live-text');
+      const sseHealthBadge = document.getElementById('agent-sse-health');
       const phaseBadge = document.getElementById('agent-phase-badge');
       const snapBadge = document.getElementById('agent-snap-badge');
       const stateText = document.getElementById('agent-state-text');
       const sendLabel = document.getElementById('agent-send-label');
+      const actionStatusEl = document.getElementById('agent-action-status');
+      const composerErrorEl = document.getElementById('agent-composer-error');
+      const retireConfirmEl = document.getElementById('agent-retire-confirm');
+      const retireConfirmMsg = document.getElementById('agent-retire-confirm-msg');
+      const retireConfirmBtn = document.getElementById('agent-retire-confirm-btn');
+      let retireDiscardPending = false;
       let liveRawText = '';
+      let sawLiveTurn = false;
+      let liveWorkingStartMs = 0;
+      let liveTimerId = null;
+      let liveStatusLabel = '';
+
+      function formatElapsedSec(ms) {
+        const secs = Math.max(0, Math.floor(ms / 1000));
+        if (secs < 60) return secs + 's';
+        const mins = Math.floor(secs / 60);
+        const rem = secs % 60;
+        return mins + 'm ' + rem + 's';
+      }
+
+      function renderLiveStatus() {
+        if (liveStatus) liveStatus.textContent = liveStatusLabel || 'Working...';
+        if (liveElapsed) {
+          liveElapsed.textContent = liveWorkingStartMs
+            ? ('Working · ' + formatElapsedSec(Date.now() - liveWorkingStartMs))
+            : '';
+        }
+      }
+
+      function startLiveWorking(label) {
+        if (liveCard) liveCard.style.display = 'block';
+        if (liveSpinner) liveSpinner.style.display = 'inline-block';
+        if (label) liveStatusLabel = label;
+        if (!liveWorkingStartMs) liveWorkingStartMs = Date.now();
+        if (!liveTimerId) {
+          liveTimerId = window.setInterval(renderLiveStatus, 1000);
+        }
+        renderLiveStatus();
+        if (pane) pane.scrollTop = pane.scrollHeight;
+      }
+
+      function stopLiveWorking(hideCard) {
+        if (liveTimerId) {
+          window.clearInterval(liveTimerId);
+          liveTimerId = null;
+        }
+        liveWorkingStartMs = 0;
+        liveStatusLabel = '';
+        if (liveElapsed) liveElapsed.textContent = '';
+        if (liveSpinner) liveSpinner.style.display = 'none';
+        if (hideCard && liveCard) {
+          liveCard.style.display = 'none';
+          if (liveStatus) liveStatus.textContent = '';
+        }
+      }
+
+      function setSSEHealth(state) {
+        if (!sseHealthBadge) return;
+        if (state === 'live') {
+          sseHealthBadge.className = 'badge green';
+          sseHealthBadge.textContent = 'Live';
+        } else {
+          sseHealthBadge.className = 'badge amber';
+          sseHealthBadge.textContent = 'Reconnecting...';
+        }
+      }
+
+      if (window.yokeAgentActive) {
+        startLiveWorking('Working...');
+      }
+
+      async function readAPIError(resp) {
+        let msg = 'HTTP ' + resp.status;
+        try {
+          const raw = await resp.text();
+          if (raw) {
+            try {
+              const parsed = JSON.parse(raw);
+              if (parsed && typeof parsed.error === 'string' && parsed.error.trim()) {
+                msg = parsed.error.trim();
+              } else if (raw.trim()) {
+                msg = raw.trim();
+              }
+            } catch (_) {
+              if (raw.trim()) msg = raw.trim();
+            }
+          }
+        } catch (_) {}
+        return msg;
+      }
+
+      function setActionStatus(kind, msg) {
+        if (!actionStatusEl) return;
+        if (!msg) {
+          actionStatusEl.style.display = 'none';
+          actionStatusEl.textContent = '';
+          return;
+        }
+        actionStatusEl.style.display = 'block';
+        if (kind === 'error') {
+          actionStatusEl.style.background = 'var(--red-soft)';
+          actionStatusEl.style.border = '1px solid var(--red)';
+          actionStatusEl.style.color = 'var(--red)';
+        } else if (kind === 'success') {
+          actionStatusEl.style.background = 'var(--card)';
+          actionStatusEl.style.border = '1px solid var(--green)';
+          actionStatusEl.style.color = 'var(--green)';
+        } else {
+          actionStatusEl.style.background = 'var(--card)';
+          actionStatusEl.style.border = '1px solid var(--border-strong)';
+          actionStatusEl.style.color = 'var(--text)';
+        }
+        actionStatusEl.textContent = msg;
+      }
+
+      function setComposerError(msg) {
+        if (!composerErrorEl) return;
+        if (!msg) {
+          composerErrorEl.style.display = 'none';
+          composerErrorEl.textContent = '';
+          return;
+        }
+        composerErrorEl.style.display = 'block';
+        composerErrorEl.textContent = msg;
+      }
+
+      function applyRetiredUIState() {
+        window.yokeAgentRetired = true;
+        window.yokeAgentActive = false;
+        syncSendMode();
+        const inp = document.getElementById('agent-prompt-input');
+        const sendBtn = document.getElementById('agent-send-btn');
+        const hint = document.getElementById('agent-composer-hint');
+        if (inp) {
+          inp.disabled = true;
+          inp.placeholder = 'Agent is retired — messaging disabled';
+        }
+        if (sendBtn) sendBtn.disabled = true;
+        if (hint) hint.textContent = 'Agent is retired';
+        ['agent-wake-btn', 'agent-interrupt-btn', 'agent-retire-btn'].forEach(id => {
+          const btn = document.getElementById(id);
+          if (btn) btn.disabled = true;
+        });
+        document.querySelectorAll('.agent-banner-action').forEach(btn => {
+          btn.disabled = true;
+        });
+      }
 
       function safeRenderMd(raw) {
         if (window.marked && window.DOMPurify) {
@@ -3425,10 +3710,11 @@
 
       window.submitManagedAgentPrompt = async function(ev) {
         if (ev) ev.preventDefault();
+        if (window.yokeAgentRetired) return false;
         const inp = document.getElementById('agent-prompt-input');
         const body = (inp && inp.value ? inp.value : '').trim();
         if (!body) return false;
-        inp.value = '';
+        setComposerError('');
         const endpoint = window.yokeAgentActive
           ? '/v1/agents/' + encodeURIComponent(AGENT_ID) + '/steer'
           : '/v1/agents/' + encodeURIComponent(AGENT_ID) + '/inbox';
@@ -3443,27 +3729,213 @@
             body: JSON.stringify(payload)
           });
           if (!resp.ok) {
-            const errEl = document.createElement('div');
-            errEl.style.color = 'var(--red)';
-            errEl.textContent = 'Send failed (HTTP ' + resp.status + ')';
-            col.insertBefore(errEl, liveCard);
+            const errMsg = await readAPIError(resp);
+            setComposerError('Send failed (HTTP ' + resp.status + '): ' + errMsg);
+            return false;
           }
+          const wasActive = window.yokeAgentActive;
+          inp.value = '';
+          startLiveWorking(wasActive ? 'Steer queued...' : 'Queued — waking agent...');
         } catch (e) {
-          const errEl = document.createElement('div');
-          errEl.style.color = 'var(--red)';
-          errEl.textContent = 'Send error: ' + String(e);
-          col.insertBefore(errEl, liveCard);
+          setComposerError('Send error: ' + String(e));
         }
         return false;
       };
 
+      window.wakeManagedAgent = async function() {
+        if (window.yokeAgentRetired) return;
+        setActionStatus('info', 'Sending retry / wake request...');
+        const wakeBtn = document.getElementById('agent-wake-btn');
+        if (wakeBtn) wakeBtn.disabled = true;
+        try {
+          const resp = await fetch('/v1/agents/' + encodeURIComponent(AGENT_ID) + '/wake', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: window.yokeCSRFHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify({ trigger_source: 'web', wake_mode: 'auto' })
+          });
+          if (!resp.ok) {
+            const errMsg = await readAPIError(resp);
+            setActionStatus('error', 'Retry / Wake failed (HTTP ' + resp.status + '): ' + errMsg);
+            if (wakeBtn && !window.yokeAgentRetired) wakeBtn.disabled = false;
+            return;
+          }
+          let statusLabel = 'accepted';
+          try {
+            const data = await resp.json();
+            if (data && data.status) statusLabel = String(data.status);
+          } catch (_) {}
+          setActionStatus('success', 'Retry / Wake ' + statusLabel + ' — refreshing agent state...');
+          document.body.dispatchEvent(new CustomEvent('refreshSessionList'));
+          window.setTimeout(() => window.location.reload(), 600);
+        } catch (e) {
+          setActionStatus('error', 'Retry / Wake error: ' + String(e));
+          if (wakeBtn && !window.yokeAgentRetired) wakeBtn.disabled = false;
+        }
+      };
+
+      window.loadManagedAgentLogs = async function() {
+        const pre = document.getElementById('agent-logs-content');
+        if (!pre) return;
+        pre.textContent = 'Loading scrubbed agent logs...';
+        try {
+          const resp = await fetch('/v1/agents/' + encodeURIComponent(AGENT_ID) + '/logs?tail=50', {
+            credentials: 'same-origin'
+          });
+          if (!resp.ok) {
+            const errMsg = await readAPIError(resp);
+            pre.textContent = 'Logs unavailable (HTTP ' + resp.status + '): ' + errMsg;
+            return;
+          }
+          const data = await resp.json();
+          const lines = [];
+          lines.push(
+            'Agent: ' + (data.agent_id || AGENT_ID) +
+            '  State: ' + (data.state || '') +
+            '  Phase: ' + (data.lifecycle_phase || '') +
+            '  Harness: ' + (data.harness || '')
+          );
+          if (Array.isArray(data.events) && data.events.length > 0) {
+            lines.push('');
+            lines.push('--- Events (' + data.events.length + ') ---');
+            data.events.forEach(ev => {
+              lines.push('[' + (ev.created_at || '') + '] ' + (ev.kind || 'event') + ': ' + (ev.summary || ''));
+            });
+          }
+          if (Array.isArray(data.tasks) && data.tasks.length > 0) {
+            lines.push('');
+            lines.push('--- Tasks (' + data.tasks.length + ') ---');
+            data.tasks.forEach(tsk => {
+              let row = '[' + (tsk.status || '') + '] ' + (tsk.id || '');
+              if (tsk.outcome) row += ' (' + tsk.outcome + ')';
+              if (tsk.prompt) row += ' prompt: ' + tsk.prompt;
+              if (tsk.report) row += ' | report: ' + tsk.report;
+              lines.push(row);
+            });
+          }
+          if (Array.isArray(data.messages) && data.messages.length > 0) {
+            lines.push('');
+            lines.push('--- Messages (' + data.messages.length + ') ---');
+            data.messages.forEach(m => {
+              lines.push('[' + (m.created_at || '') + '] ' + (m.role || '') + ': ' + (m.text || ''));
+            });
+          }
+          if (Array.isArray(data.trajectory_events) && data.trajectory_events.length > 0) {
+            lines.push('');
+            lines.push('--- Trajectory (' + data.trajectory_events.length + ') ---');
+            data.trajectory_events.forEach(tev => {
+              lines.push('[' + (tev.timestamp || '') + '] #' + (tev.seq || 0) + ' ' + (tev.type || '') + ' ' + (tev.payload_json || ''));
+            });
+          }
+          if (
+            (!data.events || data.events.length === 0) &&
+            (!data.tasks || data.tasks.length === 0) &&
+            (!data.messages || data.messages.length === 0) &&
+            (!data.trajectory_events || data.trajectory_events.length === 0)
+          ) {
+            lines.push('');
+            lines.push('(no log entries yet)');
+          }
+          pre.textContent = lines.join('\n');
+        } catch (e) {
+          pre.textContent = 'Logs error: ' + String(e);
+        }
+      };
+
+      window.toggleManagedAgentLogs = async function() {
+        const panel = document.getElementById('agent-logs-panel');
+        if (!panel) return;
+        if (panel.style.display === 'block') {
+          panel.style.display = 'none';
+          return;
+        }
+        panel.style.display = 'block';
+        await window.loadManagedAgentLogs();
+      };
+
+      function isUnsnapshottedRetireConflict(msg) {
+        return /unsnapshotted|discard[-_]unsnapshotted|snapshot_pending|degraded/i.test(msg || '');
+      }
+
+      window.retireManagedAgent = function() {
+        if (window.yokeAgentRetired || !retireConfirmEl || !retireConfirmMsg || !retireConfirmBtn) return;
+        retireDiscardPending = false;
+        retireConfirmMsg.textContent = 'Retire agent "' + AGENT_NAME + '" (' + AGENT_ID + ')? Active child agents will block retirement.';
+        retireConfirmBtn.textContent = 'Confirm Retire';
+        retireConfirmBtn.disabled = false;
+        retireConfirmEl.style.display = 'block';
+      };
+
+      window.cancelRetireConfirm = function() {
+        retireDiscardPending = false;
+        if (retireConfirmEl) retireConfirmEl.style.display = 'none';
+      };
+
+      window.confirmRetireManagedAgent = async function() {
+        if (window.yokeAgentRetired) return;
+        const discardFlag = retireDiscardPending === true;
+        if (retireConfirmBtn) retireConfirmBtn.disabled = true;
+        setActionStatus('info', discardFlag ? 'Discarding unsnapshotted work and retiring agent...' : 'Retiring agent...');
+        const payload = { child_policy: 'reject_if_active' };
+        if (discardFlag) {
+          payload.discard_unsnapshotted = true;
+        }
+        try {
+          const resp = await fetch('/v1/agents/' + encodeURIComponent(AGENT_ID) + '/retire', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: window.yokeCSRFHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify(payload)
+          });
+          if (resp.ok) {
+            window.cancelRetireConfirm();
+            applyRetiredUIState();
+            setActionStatus('success', 'Agent retired.');
+            document.body.dispatchEvent(new CustomEvent('refreshSessionList'));
+            window.setTimeout(() => window.location.reload(), 600);
+            return;
+          }
+          const errMsg = await readAPIError(resp);
+          if (resp.status === 409 && !discardFlag && isUnsnapshottedRetireConflict(errMsg)) {
+            retireDiscardPending = true;
+            setActionStatus('error', 'Retire refused (HTTP 409): ' + errMsg);
+            if (retireConfirmMsg) {
+              retireConfirmMsg.textContent = errMsg + ' — Discard unsnapshotted work and retire? This permanently discards unsnapshotted changes and records work_lost.';
+            }
+            if (retireConfirmBtn) {
+              retireConfirmBtn.textContent = 'Discard unsnapshotted work & retire';
+              retireConfirmBtn.disabled = false;
+            }
+            if (retireConfirmEl) retireConfirmEl.style.display = 'block';
+            return;
+          }
+          window.cancelRetireConfirm();
+          setActionStatus('error', 'Retire failed (HTTP ' + resp.status + '): ' + errMsg);
+        } catch (e) {
+          window.cancelRetireConfirm();
+          setActionStatus('error', 'Retire error: ' + String(e));
+        }
+      };
+
       window.interruptManagedAgent = async function() {
-        await fetch('/v1/agents/' + encodeURIComponent(AGENT_ID) + '/interrupt', {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: window.yokeCSRFHeaders({ 'Content-Type': 'application/json' }),
-          body: '{}'
-        });
+        if (window.yokeAgentRetired) return;
+        setActionStatus('info', 'Sending interrupt...');
+        try {
+          const resp = await fetch('/v1/agents/' + encodeURIComponent(AGENT_ID) + '/interrupt', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: window.yokeCSRFHeaders({ 'Content-Type': 'application/json' }),
+            body: '{}'
+          });
+          if (!resp.ok) {
+            const errMsg = await readAPIError(resp);
+            setActionStatus('error', 'Interrupt failed (HTTP ' + resp.status + '): ' + errMsg);
+            return;
+          }
+          setActionStatus('success', 'Interrupt sent.');
+        } catch (e) {
+          setActionStatus('error', 'Interrupt error: ' + String(e));
+        }
       };
 
       window.toggleManagedAgentDiff = async function() {
@@ -3473,7 +3945,9 @@
         panel.style.display = 'block';
         pre.textContent = 'Loading verified snapshot diff...';
         try {
-          const resp = await fetch('/v1/agents/' + encodeURIComponent(AGENT_ID) + '/diff?patch=1');
+          const resp = await fetch('/v1/agents/' + encodeURIComponent(AGENT_ID) + '/diff?patch=1', {
+            credentials: 'same-origin'
+          });
           const data = await resp.json();
           if (!resp.ok) {
             pre.textContent = 'Diff unavailable: ' + (data.error || ('HTTP ' + resp.status));
@@ -3496,8 +3970,19 @@
         }
       };
 
-      const es = new EventSource('/v1/agents/' + encodeURIComponent(AGENT_ID) + '/events');
+      const esParams = new URLSearchParams();
+      if (AGENT_STREAM_EPOCH) esParams.set('epoch', AGENT_STREAM_EPOCH);
+      if (AGENT_STREAM_SEQ > 0) esParams.set('after_seq', String(AGENT_STREAM_SEQ));
+      const esQuery = esParams.toString();
+      const es = new EventSource('/v1/agents/' + encodeURIComponent(AGENT_ID) + '/events' + (esQuery ? '?' + esQuery : ''));
+      es.onopen = function() {
+        setSSEHealth('live');
+      };
+      es.onerror = function() {
+        setSSEHealth('reconnecting');
+      };
       es.addEventListener('agent', (e) => {
+        setSSEHealth('live');
         const ev = JSON.parse(e.data);
         if (ev.type === 'lifecycle') {
           if (phaseBadge && ev.phase) phaseBadge.textContent = ev.phase;
@@ -3508,47 +3993,52 @@
           }
           if (ev.phase === 'active') {
             window.yokeAgentActive = true;
-          } else if (ev.phase === 'idle_warm' || ev.phase === 'sleeping' || ev.phase === 'error' || ev.phase === 'degraded' || ev.phase === 'retired') {
+            if (!liveWorkingStartMs) startLiveWorking('Working...');
+          } else if (ev.phase === 'retired' || ev.agent_state === 'retired') {
+            applyRetiredUIState();
+            stopLiveWorking(!liveRawText.trim());
+          } else if (ev.phase === 'idle_warm' || ev.phase === 'sleeping' || ev.phase === 'error' || ev.phase === 'degraded') {
             window.yokeAgentActive = false;
+            if (!sawLiveTurn || ev.phase === 'error' || ev.phase === 'degraded') {
+              stopLiveWorking(!liveRawText.trim());
+            }
           }
           syncSendMode();
           if (ev.phase === 'booting' || ev.phase === 'hydrating' || ev.phase === 'rehydrating' || ev.phase === 'snapshotting') {
-            liveCard.style.display = 'block';
-            liveStatus.textContent = ev.phase + (ev.text ? ' — ' + ev.text : '...');
+            startLiveWorking(ev.phase + (ev.text ? ' — ' + ev.text : '...'));
           }
           document.body.dispatchEvent(new CustomEvent('refreshSessionList'));
         } else if (ev.type === 'submission') {
+          sawLiveTurn = true;
           const u = document.createElement('div');
           u.className = 'msg-user';
           u.textContent = (ev.delivery_mode === 'steer' ? '[steer] ' : '') + (ev.text || '');
           col.insertBefore(u, liveCard);
-          pane.scrollTop = pane.scrollHeight;
+          startLiveWorking(ev.delivery_mode === 'steer' ? 'Steer delivered...' : 'Queued — waking agent...');
         } else if (ev.type === 'run_start') {
+          sawLiveTurn = true;
           window.yokeAgentActive = true;
           syncSendMode();
           liveRawText = '';
           liveText.textContent = '';
           liveTools.textContent = '';
-          liveCard.style.display = 'block';
-          liveStatus.textContent = 'Thinking...';
+          startLiveWorking('Thinking...');
         } else if (ev.type === 'thought_delta') {
-          liveCard.style.display = 'block';
-          liveStatus.textContent = 'Reasoning...';
+          sawLiveTurn = true;
+          startLiveWorking('Reasoning...');
         } else if (ev.type === 'text_delta') {
+          sawLiveTurn = true;
           window.yokeAgentActive = true;
           syncSendMode();
-          liveCard.style.display = 'block';
-          liveStatus.textContent = 'Streaming...';
           liveRawText += ev.text || '';
           liveText.innerHTML = safeRenderMd(liveRawText);
-          pane.scrollTop = pane.scrollHeight;
+          startLiveWorking('Streaming...');
         } else if (ev.type === 'tool_start') {
-          liveCard.style.display = 'block';
+          sawLiveTurn = true;
           const row = document.createElement('div');
           row.textContent = '▶ ' + (ev.tool_name || 'tool');
           liveTools.appendChild(row);
-          liveStatus.textContent = 'Running ' + (ev.tool_name || 'tool') + '...';
-          pane.scrollTop = pane.scrollHeight;
+          startLiveWorking('Running ' + (ev.tool_name || 'tool') + '...');
         } else if (ev.type === 'tool_end') {
           const row = document.createElement('div');
           row.textContent = (ev.is_error ? '✗ ' : '✓ ') + (ev.tool_name || 'tool');
@@ -3559,18 +4049,58 @@
           row.style.color = 'var(--red)';
           row.textContent = '✗ ' + (ev.text || 'error');
           liveTools.appendChild(row);
+          stopLiveWorking(false);
         } else if (ev.type === 'gap') {
           const banner = document.createElement('div');
           banner.style.color = 'var(--amber)';
           banner.style.fontSize = '12px';
-          banner.textContent = '[gap (' + (ev.reason || 'resync') + ') — resyncing transcript...]';
-          col.insertBefore(banner, liveCard);
-          es.close();
-          window.location.reload();
+          const reloadKey = 'yoke_agent_gap_reload_' + AGENT_ID;
+          let canReload = false;
+          try {
+            const nowMs = Date.now();
+            const lastMs = Number(window.sessionStorage.getItem(reloadKey) || '0');
+            if (!lastMs || (nowMs - lastMs) >= 10000) {
+              window.sessionStorage.setItem(reloadKey, String(nowMs));
+              canReload = true;
+            }
+          } catch (_) {
+            canReload = false;
+          }
+          if (canReload) {
+            banner.textContent = '[gap (' + (ev.reason || 'resync') + ') — resyncing transcript...]';
+            col.insertBefore(banner, liveCard);
+            es.close();
+            window.location.reload();
+          } else {
+            banner.textContent = '[gap (' + (ev.reason || 'resync') + ') — reload paused to prevent loop; refresh manually if needed]';
+            col.insertBefore(banner, liveCard);
+          }
         } else if (ev.type === 'run_end') {
           window.yokeAgentActive = false;
           syncSendMode();
-          window.location.reload();
+          if (sawLiveTurn) {
+            if (liveRawText.trim()) {
+              const msgEl = document.createElement('div');
+              msgEl.className = 'msg-assistant';
+              const mdEl = document.createElement('div');
+              mdEl.className = 'md-content';
+              while (liveText.firstChild) {
+                mdEl.appendChild(liveText.firstChild);
+              }
+              if (!mdEl.childNodes.length) {
+                mdEl.textContent = liveRawText;
+              }
+              msgEl.appendChild(mdEl);
+              col.insertBefore(msgEl, liveCard);
+              pane.scrollTop = pane.scrollHeight;
+            }
+            liveRawText = '';
+            liveText.textContent = '';
+            liveTools.textContent = '';
+            sawLiveTurn = false;
+          }
+          stopLiveWorking(true);
+          document.body.dispatchEvent(new CustomEvent('refreshSessionList'));
         }
       });
     })();
@@ -3632,6 +4162,8 @@
             <span class="badge amber">degraded</span>
           {{else if .IsHeld}}
             <span class="badge amber">held</span>
+          {{else if .Blocked}}
+            <span class="badge amber">blocked</span>
           {{else}}
             <span class="badge">{{.State}}</span>
           {{end}}

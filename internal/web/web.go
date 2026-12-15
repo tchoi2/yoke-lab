@@ -795,21 +795,27 @@ func groupModelsByProvider(models []provider.ModelSpec) []ModelGroup {
 }
 
 type ManagedAgentView struct {
-	ID             string
-	Name           string
-	State          string
-	Phase          string
-	Harness        string
-	PlacementBadge string
-	IsRemote       bool
-	IsHeld         bool
-	HasError       bool
-	IsDegraded     bool
-	LastError      string
-	SnapshotID     string
-	SandboxID      string
-	TotalCostUSD   float64
-	Detail         store.AgentDetail
+	ID              string
+	Name            string
+	State           string
+	Phase           string
+	StreamEpoch     string
+	LastStreamSeq   int64
+	Harness         string
+	PlacementBadge  string
+	IsRemote        bool
+	IsHeld          bool
+	HasError        bool
+	IsDegraded      bool
+	Blocked         bool
+	BlockedKind     string
+	EnvState        string
+	SnapshotPending bool
+	LastError       string
+	SnapshotID      string
+	SandboxID       string
+	TotalCostUSD    float64
+	Detail          store.AgentDetail
 }
 
 type indexViewData struct {
@@ -845,6 +851,7 @@ func (s *Server) buildManagedAgentView(d store.AgentDetail) ManagedAgentView {
 		h.HoldID = ""
 		d.Hold = &h
 	}
+	d.Agent.BlockedPayloadJSON = ""
 	name := strings.TrimSpace(d.Agent.Name)
 	if name == "" {
 		name = d.Agent.ID
@@ -868,18 +875,30 @@ func (s *Server) buildManagedAgentView(d store.AgentDetail) ManagedAgentView {
 		badge = fmt.Sprintf("local %s", iso)
 	}
 	phase := orchestrator.DeriveLifecyclePhaseFromDetail(d)
+	var (
+		streamEpoch   string
+		lastStreamSeq int64
+	)
 	if s.apiSrv != nil && s.apiSrv.Orchestrator() != nil {
 		phase = s.apiSrv.Orchestrator().CurrentLifecyclePhase(d.Agent.ID)
+		streamEpoch = s.apiSrv.Orchestrator().StreamEpoch()
+		lastStreamSeq = s.apiSrv.Orchestrator().LastAgentEventSeq(d.Agent.ID)
 	}
 	lastErr := ""
 	snapID := ""
 	sbID := ""
-	hasErr := d.Agent.Blocked && d.Agent.BlockedKind == "launch_failed"
+	envState := ""
+	snapshotPending := false
+	blocked := d.Agent.Blocked
+	blockedKind := api.ScrubLogSecrets(strings.TrimSpace(d.Agent.BlockedKind))
+	hasErr := d.Agent.Blocked && (d.Agent.BlockedKind == "launch_failed" || d.Agent.BlockedKind == "untrusted_harness_config" || d.Agent.BlockedKind == "rollover_failed")
 	isDeg := d.Agent.Blocked && d.Agent.BlockedKind == "snapshot_failed"
 	if d.Environment != nil {
 		lastErr = api.ScrubLogSecrets(d.Environment.LastError)
 		snapID = d.Environment.LastSnapshotID
 		sbID = d.Environment.SandboxID
+		envState = strings.TrimSpace(d.Environment.State)
+		snapshotPending = d.Environment.SnapshotPending
 		if d.Environment.State == "error" || lastErr != "" {
 			hasErr = true
 		}
@@ -888,21 +907,27 @@ func (s *Server) buildManagedAgentView(d store.AgentDetail) ManagedAgentView {
 		}
 	}
 	return ManagedAgentView{
-		ID:             d.Agent.ID,
-		Name:           name,
-		State:          string(d.Agent.State),
-		Phase:          string(phase),
-		Harness:        d.Agent.Harness,
-		PlacementBadge: badge,
-		IsRemote:       isRemote,
-		IsHeld:         d.Agent.State == store.AgentStateHeld || d.Hold != nil,
-		HasError:       hasErr,
-		IsDegraded:     isDeg,
-		LastError:      lastErr,
-		SnapshotID:     snapID,
-		SandboxID:      sbID,
-		TotalCostUSD:   d.Agent.TotalCostUSD,
-		Detail:         d,
+		ID:              d.Agent.ID,
+		Name:            name,
+		State:           string(d.Agent.State),
+		Phase:           string(phase),
+		StreamEpoch:     streamEpoch,
+		LastStreamSeq:   lastStreamSeq,
+		Harness:         d.Agent.Harness,
+		PlacementBadge:  badge,
+		IsRemote:        isRemote,
+		IsHeld:          d.Agent.State == store.AgentStateHeld || d.Hold != nil,
+		HasError:        hasErr,
+		IsDegraded:      isDeg,
+		Blocked:         blocked,
+		BlockedKind:     blockedKind,
+		EnvState:        envState,
+		SnapshotPending: snapshotPending,
+		LastError:       lastErr,
+		SnapshotID:      snapID,
+		SandboxID:       sbID,
+		TotalCostUSD:    d.Agent.TotalCostUSD,
+		Detail:          d,
 	}
 }
 
