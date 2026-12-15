@@ -1272,15 +1272,21 @@ func TestOrphanScan_S2_StaleLeaderLeaseExpiredOrSupersededInDBRefusesReap(t *tes
 				conn.closeTransportOnly()
 			}()
 
-			orch, ocancel := newReviewOrchestrator(t, ds, tmp, filepath.Join(tmp, "shadows"), filepath.Join(tmp, "objects"), conn.prov, func(cfg *Config) {
+			// Construct the orchestrator WITHOUT starting its background reconciler/outbox/renew
+			// loops (which tick every 30ms and would observe ErrLeaseLost and call leader.MarkLost()
+			// concurrently). Acquire leadership synchronously so this test deterministically simulates
+			// a paused ex-leader whose in-memory leader.Fence() remains true until verifyLeaderFenceInDB.
+			orch := newReviewOrchestratorUnstarted(t, ds, tmp, filepath.Join(tmp, "shadows"), filepath.Join(tmp, "objects"), conn.prov, func(cfg *Config) {
 				cfg.Now = nowFn
 				cfg.OrphanGracePeriod = 15 * time.Minute
 				cfg.DisableOrphanScan = true
 			})
-			defer func() {
-				ocancel()
-				orch.Stop()
-			}()
+			defer orch.Stop()
+
+			acquired, err := orch.Leader().TryAcquire(nowFn())
+			if err != nil || !acquired {
+				t.Fatalf("Leader.TryAcquire: acquired=%v err=%v", acquired, err)
+			}
 
 			fdrv.SeedSandboxForTest("sb-s2-target", "ref-s2-target", sandboxdriver.StateRunning, curNow.Add(-time.Hour), map[string]string{
 				"yoke-driver":     "true",
@@ -1303,13 +1309,16 @@ func TestOrphanScan_S2_StaleLeaderLeaseExpiredOrSupersededInDBRefusesReap(t *tes
 			}
 
 			// Sanity: ex-leader still thinks it leads in memory before calling ScanOrphanSandboxesOnce!
-			if !orch.leader.IsLeader() {
-				t.Fatalf("sanity: expected stale ex-leader in-memory IsLeader()=true before scan")
+			if !orch.leader.IsLeader() || !orch.leader.IsReady() {
+				t.Fatalf("sanity: expected stale ex-leader in-memory IsLeader()=true && IsReady()=true before scan")
 			}
 
 			rep, err := orch.ScanOrphanSandboxesOnce(ctx)
 			if !errors.Is(err, store.ErrLeaseLost) {
 				t.Fatalf("expected store.ErrLeaseLost from stale ex-leader scan, got rep=%+v err=%v", rep, err)
+			}
+			if len(rep.KnownRunIDs) == 0 {
+				t.Fatalf("expected scan to connect/list and fail at verifyLeaderFenceInDB rather than short-circuiting before scan, got rep=%+v", rep)
 			}
 			if len(rep.Reaped) != 0 {
 				t.Fatalf("stale ex-leader MUST reap 0 sandboxes, got %+v", rep.Reaped)

@@ -224,14 +224,14 @@ func (cp *connectedReviewProvider) closeTransportOnly() {
 	<-cp.done
 }
 
-func newReviewOrchestrator(
+func newReviewOrchestratorUnstarted(
 	t *testing.T,
 	ds *store.DaemonStore,
 	tmpDir string,
 	shadowDir, privDir string,
 	remProv *remote.Provider,
 	mut func(*Config),
-) (*Orchestrator, context.CancelFunc) {
+) *Orchestrator {
 	t.Helper()
 	bundleStore := workspace.NewGitBundleStore(workspace.GitBundleStoreConfig{
 		ShadowRootDir:   shadowDir,
@@ -278,6 +278,19 @@ func newReviewOrchestrator(
 	if err != nil {
 		t.Fatalf("orchestrator.New: %v", err)
 	}
+	return orch
+}
+
+func newReviewOrchestrator(
+	t *testing.T,
+	ds *store.DaemonStore,
+	tmpDir string,
+	shadowDir, privDir string,
+	remProv *remote.Provider,
+	mut func(*Config),
+) (*Orchestrator, context.CancelFunc) {
+	t.Helper()
+	orch := newReviewOrchestratorUnstarted(t, ds, tmpDir, shadowDir, privDir, remProv, mut)
 	ctx, cancel := context.WithCancel(context.Background())
 	orch.Start(ctx)
 	dl := time.Now().Add(10 * time.Second)
