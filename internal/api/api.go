@@ -2708,7 +2708,11 @@ func (s *Server) handleAcquireAgentHold(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	req.AgentID = id
-	res, err := s.orch.AcquireAgentHold(r.Context(), req)
+	ctx := r.Context()
+	if _, ok := authz.PrincipalFromContext(ctx); !ok {
+		ctx = authz.WithPrincipal(ctx, s.principalFromRequest(r))
+	}
+	res, err := s.orch.AcquireAgentHold(ctx, req)
 	if err != nil {
 		writeOrchestratorErr(w, err)
 		return

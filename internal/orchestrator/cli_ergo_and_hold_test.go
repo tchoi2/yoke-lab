@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/authz"
 	"github.com/tchoi2/yoke/internal/executor"
 	"github.com/tchoi2/yoke/internal/orchestrator"
 	"github.com/tchoi2/yoke/internal/sandbox/remote"
@@ -850,6 +851,10 @@ func TestAgentHold_LifecycleRecoveryAndRestartPersistence(t *testing.T) {
 	}
 }
 
+// TestAgentHoldAcquireVsReconcileWakeConcurrency proves that human hold
+// acquisition succeeds promptly without starvation even under 100% inbox
+// saturation (3ms delivery/reconcile loop vs 5ms turns) with zero overlapping
+// writers.
 func TestAgentHoldAcquireVsReconcileWakeConcurrency(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -901,12 +906,13 @@ func TestAgentHoldAcquireVsReconcileWakeConcurrency(t *testing.T) {
 	}
 
 	var wg sync.WaitGroup
-	// Goroutine 1: continuously enqueue inbox work and trigger ReconcileOnce.
+	// Goroutine 1: continuously enqueue inbox work and trigger ReconcileOnce at
+	// 3ms pacing (100% inbox saturation) until stopLoop closes.
 	stopLoop := make(chan struct{})
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		for i := 0; i < 30; i++ {
+		for {
 			select {
 			case <-stopLoop:
 				return
@@ -914,14 +920,25 @@ func TestAgentHoldAcquireVsReconcileWakeConcurrency(t *testing.T) {
 			}
 			_, _ = orch.DeliverInbox(ctx, orchestrator.InboxDeliverRequest{AgentID: "agt_race_cc", Body: "msg"})
 			_ = orch.ReconcileOnce(ctx)
-			time.Sleep(3 * time.Millisecond)
+			select {
+			case <-stopLoop:
+				return
+			case <-time.After(3 * time.Millisecond):
+			}
 		}
 	}()
 
-	// Goroutine 2: repeatedly race AcquireAgentHold against ReconcileOnce; whenever hold succeeds,
-	// verify zero concurrent headless turn runs while held, then release cleanly.
+	// Goroutine 2: repeatedly race AcquireAgentHold against ReconcileOnce until
+	// we have acquired at least minAcquires times (proving hold-request fairness
+	// intent prevents starvation under 100% saturation) or the deadline expires;
+	// whenever hold succeeds, verify zero concurrent headless turn runs while
+	// held, then release cleanly.
+	const minAcquires = 3
+	deadline := time.Now().Add(10 * time.Second)
 	acquiredCount := 0
-	for i := 0; i < 30; i++ {
+	attempts := 0
+	for acquiredCount < minAcquires && time.Now().Before(deadline) {
+		attempts++
 		h, herr := orch.AcquireAgentHold(ctx, orchestrator.AcquireHoldRequest{
 			AgentID:          "agt_race_cc",
 			WrapperPID:       7001,
@@ -931,6 +948,8 @@ func TestAgentHoldAcquireVsReconcileWakeConcurrency(t *testing.T) {
 		})
 		if herr != nil {
 			if !errors.Is(herr, store.ErrAgentBusy) && !errors.Is(herr, store.ErrAgentAlreadyHeld) {
+				close(stopLoop)
+				wg.Wait()
 				t.Fatalf("unexpected AcquireAgentHold error in race loop: %v", herr)
 			}
 			time.Sleep(4 * time.Millisecond)
@@ -945,6 +964,8 @@ func TestAgentHoldAcquireVsReconcileWakeConcurrency(t *testing.T) {
 		time.Sleep(4 * time.Millisecond)
 		activeWriters.Add(-1)
 		if _, rerr := orch.ReleaseAgentHold(ctx, "agt_race_cc", h.HoldID, false); rerr != nil {
+			close(stopLoop)
+			wg.Wait()
 			t.Fatalf("ReleaseAgentHold in race loop: %v", rerr)
 		}
 	}
@@ -954,7 +975,441 @@ func TestAgentHoldAcquireVsReconcileWakeConcurrency(t *testing.T) {
 	if overlapFound.Load() {
 		t.Fatal("detected concurrent writer overlap between AcquireAgentHold and ReconcileOnce turn execution!")
 	}
-	if acquiredCount == 0 {
-		t.Fatal("expected at least one successful AcquireAgentHold during race loop")
+	if acquiredCount < minAcquires {
+		t.Fatalf("expected at least %d successful AcquireAgentHold calls within 10s under 100%% saturation, got %d after %d attempts", minAcquires, acquiredCount, attempts)
+	}
+}
+
+func TestAgentHoldIntent_AgentPrincipalRegistersNoIntent(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	tmp := t.TempDir()
+	ds, err := store.OpenDaemonStore(filepath.Join(tmp, "daemon.db"))
+	if err != nil {
+		t.Fatalf("OpenDaemonStore: %v", err)
+	}
+	defer ds.Close()
+
+	workDir := t.TempDir()
+	turn1Started := make(chan struct{})
+	releaseTurn1 := make(chan struct{})
+	turn2Done := make(chan struct{})
+	var turnCount atomic.Int32
+	ccAdp := &remoteTestAdapter{
+		harness: "claude-code",
+		onRun: func(_ context.Context, _ adapter.RunTaskReq, _ adapter.EventSink) (adapter.TaskOutcome, error) {
+			n := turnCount.Add(1)
+			if n == 1 {
+				close(turn1Started)
+				<-releaseTurn1
+			} else if n == 2 {
+				close(turn2Done)
+			}
+			return adapter.TaskOutcome{Status: adapter.TaskCompleted, Report: "ok"}, nil
+		},
+	}
+
+	orch, err := orchestrator.New(orchestrator.Config{
+		Store:               ds,
+		Driver:              orchestrator.NewLocalPlacementDriver(ds, workDir, ccAdp),
+		ProcAlive:           func(_ int, _ uint64) bool { return true },
+		SessionProcAlive:    func(_ string) bool { return false },
+		PIDNamespace:        func() string { return "pid:[1]" },
+		TickInterval:        10 * time.Millisecond,
+		HoldIntentTTL:       5 * time.Second,
+		WorkerIdleWarmGrace: 10 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("orchestrator.New: %v", err)
+	}
+	orch.Start(ctx)
+	defer orch.Stop()
+	waitForOrchLeader(t, orch)
+
+	if err := ds.UpsertManagedAgent(store.Agent{
+		ID: "agt_intent_agent_prin", Name: "intent-agent-prin", Kind: "worker", Harness: "claude-code", State: store.AgentStateSleeping,
+	}, "", workDir, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := orch.DeliverInbox(ctx, orchestrator.InboxDeliverRequest{AgentID: "agt_intent_agent_prin", Body: "turn-1"}); err != nil {
+		t.Fatal(err)
+	}
+	<-turn1Started
+
+	// Sibling agent principal hitting ErrAgentBusy MUST return ErrAgentBusy and register NO intent.
+	agentCtx := authz.WithPrincipal(ctx, authz.Agent("agt_sibling", authz.LocalUID(1000).String(), "header_agent_token"))
+	if _, err := orch.AcquireAgentHold(agentCtx, orchestrator.AcquireHoldRequest{
+		AgentID: "agt_intent_agent_prin", WrapperPID: 7001, PIDNSInode: "pid:[1]",
+	}); !errors.Is(err, store.ErrAgentBusy) {
+		t.Fatalf("agent principal AcquireAgentHold while busy: err=%v, want ErrAgentBusy", err)
+	}
+	if orch.HasActiveHoldIntent("agt_intent_agent_prin") {
+		t.Fatal("agent principal MUST NOT register a hold-request fairness intent")
+	}
+
+	// Queue turn 2 and release turn 1: turn 2 must run immediately without waiting for any 5s intent TTL.
+	if _, err := orch.DeliverInbox(ctx, orchestrator.InboxDeliverRequest{AgentID: "agt_intent_agent_prin", Body: "turn-2"}); err != nil {
+		t.Fatal(err)
+	}
+	close(releaseTurn1)
+
+	select {
+	case <-turn2Done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected turn 2 to run unimpeded after agent-principal busy reject")
+	}
+}
+
+func TestAgentHoldIntent_ExpiryResumesQueuedWorkWithoutLostWake(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	tmp := t.TempDir()
+	ds, err := store.OpenDaemonStore(filepath.Join(tmp, "daemon.db"))
+	if err != nil {
+		t.Fatalf("OpenDaemonStore: %v", err)
+	}
+	defer ds.Close()
+
+	workDir := t.TempDir()
+	turn1Started := make(chan struct{})
+	releaseTurn1 := make(chan struct{})
+	turn2Started := make(chan struct{})
+	var turnCount atomic.Int32
+	ccAdp := &remoteTestAdapter{
+		harness: "claude-code",
+		onRun: func(_ context.Context, _ adapter.RunTaskReq, _ adapter.EventSink) (adapter.TaskOutcome, error) {
+			n := turnCount.Add(1)
+			if n == 1 {
+				close(turn1Started)
+				<-releaseTurn1
+			} else if n == 2 {
+				close(turn2Started)
+			}
+			return adapter.TaskOutcome{Status: adapter.TaskCompleted, Report: "ok"}, nil
+		},
+	}
+
+	// Very long TickInterval proves the expiry wake fires via Notify() with zero lost wakes.
+	orch, err := orchestrator.New(orchestrator.Config{
+		Store:               ds,
+		Driver:              orchestrator.NewLocalPlacementDriver(ds, workDir, ccAdp),
+		ProcAlive:           func(_ int, _ uint64) bool { return true },
+		SessionProcAlive:    func(_ string) bool { return false },
+		PIDNamespace:        func() string { return "pid:[1]" },
+		TickInterval:        10 * time.Minute,
+		HoldIntentTTL:       80 * time.Millisecond,
+		WorkerIdleWarmGrace: 10 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("orchestrator.New: %v", err)
+	}
+	orch.Start(ctx)
+	defer orch.Stop()
+	waitForOrchLeader(t, orch)
+
+	if err := ds.UpsertManagedAgent(store.Agent{
+		ID: "agt_intent_expiry", Name: "intent-expiry", Kind: "worker", Harness: "claude-code", State: store.AgentStateSleeping,
+	}, "", workDir, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := orch.DeliverInbox(ctx, orchestrator.InboxDeliverRequest{AgentID: "agt_intent_expiry", Body: "turn-1"}); err != nil {
+		t.Fatal(err)
+	}
+	<-turn1Started
+
+	// Human principal registers intent via busy AcquireAgentHold, then never retries.
+	humanCtx := authz.WithPrincipal(ctx, authz.LocalUID(1000))
+	if _, err := orch.AcquireAgentHold(humanCtx, orchestrator.AcquireHoldRequest{
+		AgentID: "agt_intent_expiry", WrapperPID: 7001, PIDNSInode: "pid:[1]",
+	}); !errors.Is(err, store.ErrAgentBusy) {
+		t.Fatalf("AcquireAgentHold while busy: err=%v, want ErrAgentBusy", err)
+	}
+	if !orch.HasActiveHoldIntent("agt_intent_expiry") {
+		t.Fatal("expected active hold intent after human busy AcquireAgentHold")
+	}
+
+	// Queue turn 2 and finish turn 1; turn 2 must NOT start before intent expires.
+	if _, err := orch.DeliverInbox(ctx, orchestrator.InboxDeliverRequest{AgentID: "agt_intent_expiry", Body: "turn-2"}); err != nil {
+		t.Fatal(err)
+	}
+	close(releaseTurn1)
+
+	select {
+	case <-turn2Started:
+		t.Fatal("turn 2 started while hold intent was still active")
+	case <-time.After(30 * time.Millisecond):
+	}
+	if cnt, err := ds.CountQueuedInbox("agt_intent_expiry"); err != nil || cnt != 1 {
+		t.Fatalf("queued inbox item should remain queued during active intent: cnt=%d err=%v", cnt, err)
+	}
+
+	// Without any manual ReconcileOnce or retry, expiry timer wakes the reconciler and runs turn 2.
+	select {
+	case <-turn2Started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected queued inbox item to run automatically after hold intent expiry (lost wake)")
+	}
+	if orch.HasActiveHoldIntent("agt_intent_expiry") {
+		t.Fatal("expected hold intent to be cleared after expiry")
+	}
+}
+
+func TestAgentHoldIntent_NonBusyErrorsAndCancelAndRetire(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	tmp := t.TempDir()
+	ds, err := store.OpenDaemonStore(filepath.Join(tmp, "daemon.db"))
+	if err != nil {
+		t.Fatalf("OpenDaemonStore: %v", err)
+	}
+	defer ds.Close()
+
+	workDir := t.TempDir()
+	turn1Started := make(chan struct{})
+	releaseTurn1 := make(chan struct{})
+	turn2Started := make(chan struct{})
+	var turnCount atomic.Int32
+	ccAdp := &remoteTestAdapter{
+		harness: "claude-code",
+		onRun: func(_ context.Context, _ adapter.RunTaskReq, _ adapter.EventSink) (adapter.TaskOutcome, error) {
+			n := turnCount.Add(1)
+			if n == 1 {
+				close(turn1Started)
+				<-releaseTurn1
+			} else if n == 2 {
+				close(turn2Started)
+			}
+			return adapter.TaskOutcome{Status: adapter.TaskCompleted, Report: "ok"}, nil
+		},
+	}
+	natAdp := &remoteTestAdapter{harness: "yoke-native"}
+
+	orch, err := orchestrator.New(orchestrator.Config{
+		Store:               ds,
+		Driver:              orchestrator.NewLocalPlacementDriver(ds, workDir, ccAdp, natAdp),
+		ProcAlive:           func(_ int, _ uint64) bool { return true },
+		SessionProcAlive:    func(_ string) bool { return false },
+		PIDNamespace:        func() string { return "pid:[1]" },
+		TickInterval:        10 * time.Minute,
+		HoldIntentTTL:       5 * time.Second,
+		WorkerIdleWarmGrace: 10 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("orchestrator.New: %v", err)
+	}
+	orch.Start(ctx)
+	defer orch.Stop()
+	waitForOrchLeader(t, orch)
+
+	now := time.Now().UTC()
+	if err := ds.UpsertManagedAgent(store.Agent{
+		ID: "agt_nonbusy_nat", Name: "nonbusy-nat", Kind: "worker", Harness: "yoke-native", State: store.AgentStateSleeping,
+	}, "", workDir, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := ds.UpsertManagedAgent(store.Agent{
+		ID: "agt_nonbusy_cc", Name: "nonbusy-cc", Kind: "worker", Harness: "claude-code", State: store.AgentStateSleeping,
+	}, "", workDir, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// ErrHoldUnsupported must NOT register an intent.
+	if _, err := orch.AcquireAgentHold(ctx, orchestrator.AcquireHoldRequest{
+		AgentID: "agt_nonbusy_nat", WrapperPID: 7001, PIDNSInode: "pid:[1]",
+	}); !errors.Is(err, orchestrator.ErrHoldUnsupported) {
+		t.Fatalf("want ErrHoldUnsupported, got %v", err)
+	}
+	if orch.HasActiveHoldIntent("agt_nonbusy_nat") {
+		t.Fatal("ErrHoldUnsupported must not register hold intent")
+	}
+
+	// Acquire hold, then verify ErrAgentAlreadyHeld does NOT register an intent.
+	h, err := orch.AcquireAgentHold(ctx, orchestrator.AcquireHoldRequest{
+		AgentID: "agt_nonbusy_cc", WrapperPID: 7001, PIDNSInode: "pid:[1]",
+	})
+	if err != nil {
+		t.Fatalf("AcquireAgentHold: %v", err)
+	}
+	if _, err := orch.AcquireAgentHold(ctx, orchestrator.AcquireHoldRequest{
+		AgentID: "agt_nonbusy_cc", WrapperPID: 7002, PIDNSInode: "pid:[1]",
+	}); !errors.Is(err, store.ErrAgentAlreadyHeld) {
+		t.Fatalf("want ErrAgentAlreadyHeld, got %v", err)
+	}
+	if orch.HasActiveHoldIntent("agt_nonbusy_cc") {
+		t.Fatal("ErrAgentAlreadyHeld must not register hold intent")
+	}
+	if _, err := orch.ReleaseAgentHold(ctx, "agt_nonbusy_cc", h.HoldID, false); err != nil {
+		t.Fatalf("ReleaseAgentHold: %v", err)
+	}
+
+	// System principal registers intent on ErrAgentBusy; CancelAgentHoldIntent clears it and resumes turn 2.
+	if _, err := orch.DeliverInbox(ctx, orchestrator.InboxDeliverRequest{AgentID: "agt_nonbusy_cc", Body: "turn-1"}); err != nil {
+		t.Fatal(err)
+	}
+	<-turn1Started
+	sysCtx := authz.WithPrincipal(ctx, authz.System())
+	if _, err := orch.AcquireAgentHold(sysCtx, orchestrator.AcquireHoldRequest{
+		AgentID: "agt_nonbusy_cc", WrapperPID: 7001, PIDNSInode: "pid:[1]",
+	}); !errors.Is(err, store.ErrAgentBusy) {
+		t.Fatalf("system principal AcquireAgentHold while busy: err=%v, want ErrAgentBusy", err)
+	}
+	if !orch.HasActiveHoldIntent("agt_nonbusy_cc") {
+		t.Fatal("expected system principal to register hold intent on ErrAgentBusy")
+	}
+	if _, err := orch.DeliverInbox(ctx, orchestrator.InboxDeliverRequest{AgentID: "agt_nonbusy_cc", Body: "turn-2"}); err != nil {
+		t.Fatal(err)
+	}
+	close(releaseTurn1)
+	time.Sleep(25 * time.Millisecond)
+	orch.CancelAgentHoldIntent("agt_nonbusy_cc")
+	if orch.HasActiveHoldIntent("agt_nonbusy_cc") {
+		t.Fatal("CancelAgentHoldIntent did not clear intent")
+	}
+	select {
+	case <-turn2Started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected turn 2 to run promptly after CancelAgentHoldIntent")
+	}
+}
+
+func TestAgentHoldIntent_ScheduledTimerDeferredUntilExpiry(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	tmp := t.TempDir()
+	ds, err := store.OpenDaemonStore(filepath.Join(tmp, "daemon.db"))
+	if err != nil {
+		t.Fatalf("OpenDaemonStore: %v", err)
+	}
+	defer ds.Close()
+
+	var clockMu sync.Mutex
+	curNow := time.Date(2026, 12, 15, 16, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curNow
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		curNow = curNow.Add(d)
+		clockMu.Unlock()
+	}
+
+	workDir := t.TempDir()
+	turn1Started := make(chan struct{})
+	releaseTurn1 := make(chan struct{})
+	turn1Committed := make(chan struct{})
+	turn2Done := make(chan struct{})
+	var turnCount atomic.Int32
+	ccAdp := &remoteTestAdapter{
+		harness: "claude-code",
+		onRun: func(_ context.Context, _ adapter.RunTaskReq, _ adapter.EventSink) (adapter.TaskOutcome, error) {
+			n := turnCount.Add(1)
+			if n == 1 {
+				close(turn1Started)
+				<-releaseTurn1
+			} else if n == 2 {
+				defer close(turn2Done)
+			}
+			return adapter.TaskOutcome{Status: adapter.TaskCompleted, Report: "ok"}, nil
+		},
+	}
+
+	orch, err := orchestrator.New(orchestrator.Config{
+		Store:               ds,
+		Driver:              orchestrator.NewLocalPlacementDriver(ds, workDir, ccAdp),
+		ProcAlive:           func(_ int, _ uint64) bool { return true },
+		SessionProcAlive:    func(_ string) bool { return false },
+		PIDNamespace:        func() string { return "pid:[1]" },
+		TickInterval:        10 * time.Minute,
+		HoldIntentTTL:       2 * time.Second,
+		WorkerIdleWarmGrace: 10 * time.Minute,
+		Now:                 nowFn,
+	})
+	if err != nil {
+		t.Fatalf("orchestrator.New: %v", err)
+	}
+	orch.Start(ctx)
+	defer orch.Stop()
+	waitForOrchLeader(t, orch)
+
+	if err := ds.UpsertManagedAgent(store.Agent{
+		ID: "agt_intent_timer", Name: "intent-timer", Kind: "worker", Harness: "claude-code", State: store.AgentStateSleeping,
+	}, "", workDir, nowFn()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start turn 1 and trigger busy AcquireAgentHold to register a 2s hold intent at t0.
+	if _, err := orch.DeliverInbox(ctx, orchestrator.InboxDeliverRequest{AgentID: "agt_intent_timer", Body: "turn-1"}); err != nil {
+		t.Fatal(err)
+	}
+	<-turn1Started
+
+	if _, err := orch.AcquireAgentHold(ctx, orchestrator.AcquireHoldRequest{
+		AgentID: "agt_intent_timer", WrapperPID: 7001, PIDNSInode: "pid:[1]",
+	}); !errors.Is(err, store.ErrAgentBusy) {
+		t.Fatalf("AcquireAgentHold while busy: err=%v, want ErrAgentBusy", err)
+	}
+
+	// Enqueue a batch-urgency message whose wake depends strictly on its scheduled batch_flush timer
+	// due at t0+500ms (inside the 2s hold intent window).
+	if _, err := ds.EnqueueInboxAndScheduleWake(store.EnqueueInboxReq{
+		AgentID:     "agt_intent_timer",
+		SenderID:    "worker-child",
+		Mode:        "report",
+		Urgency:     "batch",
+		Body:        "batched report",
+		BatchWindow: 500 * time.Millisecond,
+		BatchQuorum: 5,
+	}, nowFn()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Finish turn 1 and wait until agent returns to IdleWarm.
+	close(releaseTurn1)
+	go func() {
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if a, gerr := ds.GetAgent("agt_intent_timer"); gerr == nil && a.State == store.AgentStateIdleWarm {
+				close(turn1Committed)
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+	select {
+	case <-turn1Committed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for turn 1 to commit IdleWarm")
+	}
+
+	// Advance fake clock to t0+600ms: batch_flush timer is DUE, hold intent is STILL ACTIVE (expires t0+2s).
+	advance(600 * time.Millisecond)
+	if err := orch.ReconcileOnce(ctx); err != nil {
+		t.Fatalf("ReconcileOnce during active intent: %v", err)
+	}
+	if turnCount.Load() != 1 {
+		t.Fatalf("timer-triggered turn ran during active hold intent: turnCount=%d", turnCount.Load())
+	}
+	if cnt, err := ds.CountQueuedInbox("agt_intent_timer"); err != nil || cnt != 1 {
+		t.Fatalf("batch inbox item should remain queued during active intent: cnt=%d err=%v", cnt, err)
+	}
+
+	// Advance fake clock past intent expiry (t0+2.5s): ReconcileOnce MUST now claim the deferred
+	// batch_flush timer and execute turn 2 cleanly!
+	advance(1900 * time.Millisecond)
+	if err := orch.ReconcileOnce(ctx); err != nil {
+		t.Fatalf("ReconcileOnce after intent expiry: %v", err)
+	}
+	select {
+	case <-turn2Done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected deferred batch_flush wake timer to fire cleanly after hold intent expired")
 	}
 }

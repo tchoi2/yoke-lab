@@ -1180,3 +1180,74 @@ func TestUsageLedgerDayUsesUTCAndSpendUSDForDayMatchesClock(t *testing.T) {
 		t.Fatalf("TodaySpendUSD(nonInteractiveOnly=true) = %.4f, want 0.1000", got)
 	}
 }
+
+func TestClaimDueTimersExcludingWakeAgents(t *testing.T) {
+	ds, err := OpenDaemonStore(filepath.Join(t.TempDir(), "daemon.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ds.Close()
+
+	t0 := time.Date(2026, 12, 15, 16, 0, 0, 0, time.UTC)
+	lease, err := ds.AcquireSessionLease(LeaderLeaseKey, "orchestrator:node-1", "orchestrator", 30*time.Second, t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fence := LeaderFence{HolderID: lease.HolderID, FenceToken: lease.FenceToken}
+
+	for _, id := range []string{"agt-excl", "agt-other"} {
+		if err := ds.UpsertManagedAgent(Agent{
+			ID: id, Name: id, Kind: "worker", Harness: "claude-code", State: AgentStateIdleWarm,
+		}, "", t.TempDir(), t0); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	dueAt := t0.Add(time.Second)
+	if err := ds.ScheduleWakeTimer(fence, "agt-excl", "wake", "k-wake-excl", "{}", dueAt, t0); err != nil {
+		t.Fatal(err)
+	}
+	if err := ds.ScheduleWakeTimer(fence, "agt-excl", "batch_flush", "k-batch-excl", "{}", dueAt, t0); err != nil {
+		t.Fatal(err)
+	}
+	if err := ds.ScheduleWakeTimer(fence, "agt-excl", "idle_sleep", "k-idle-excl", "{}", dueAt, t0); err != nil {
+		t.Fatal(err)
+	}
+	if err := ds.ScheduleWakeTimer(fence, "agt-other", "wake", "k-wake-other", "{}", dueAt, t0); err != nil {
+		t.Fatal(err)
+	}
+
+	// While agt-excl is excluded, its wake and batch_flush timers stay unfired,
+	// while its idle_sleep timer and agt-other's wake timer are claimed normally.
+	claimed, err := ds.ClaimDueTimersExcludingWakeAgents(fence, 10, dueAt, []string{"agt-excl"})
+	if err != nil {
+		t.Fatalf("ClaimDueTimersExcludingWakeAgents: %v", err)
+	}
+	if len(claimed) != 2 {
+		t.Fatalf("expected 2 claimed timers (idle_sleep + other wake), got %+v", claimed)
+	}
+	for _, tm := range claimed {
+		if tm.AgentID == "agt-excl" && (tm.Kind == "wake" || tm.Kind == "batch_flush") {
+			t.Fatalf("excluded agent wake timer was prematurely claimed: %+v", tm)
+		}
+	}
+
+	// Once exclusion lifts, both deferred wake timers for agt-excl are claimed.
+	after, err := ds.ClaimDueTimersExcludingWakeAgents(fence, 10, dueAt.Add(time.Second), nil)
+	if err != nil {
+		t.Fatalf("ClaimDueTimersExcludingWakeAgents(unblocked): %v", err)
+	}
+	if len(after) != 2 {
+		t.Fatalf("expected 2 deferred timers claimed after exclusion lifted, got %+v", after)
+	}
+	kinds := map[string]bool{}
+	for _, tm := range after {
+		if tm.AgentID != "agt-excl" {
+			t.Fatalf("unexpected agent %q in deferred timers", tm.AgentID)
+		}
+		kinds[tm.Kind] = true
+	}
+	if !kinds["wake"] || !kinds["batch_flush"] {
+		t.Fatalf("expected wake and batch_flush timers, got %+v", after)
+	}
+}

@@ -641,6 +641,7 @@ func (o *Orchestrator) RetireAgentWithOptions(
 	o.cleanupRetiredRemoteWorkspaces(ctx, targetIDs)
 	for _, tid := range targetIDs {
 		o.clearKeepAlives(tid)
+		o.clearHoldIntent(tid)
 		o.emitLifecyclePhase(tid, PhaseRetired, "agent retired", store.AgentStateRetired, "retired", "")
 		o.deleteAgentEventChannel(tid)
 	}

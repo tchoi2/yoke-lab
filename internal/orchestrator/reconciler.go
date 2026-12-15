@@ -102,6 +102,7 @@ type Config struct {
 	SessionProcAlive            func(nativeSessionID string) bool
 	PIDNamespace                func() string
 	HoldChildGrace              time.Duration
+	HoldIntentTTL               time.Duration
 	AgentEventBuffer            int
 	MaxConcurrentShellsPerAgent int
 	ShellIdleTimeout            time.Duration
@@ -138,6 +139,8 @@ type Orchestrator struct {
 	mu                  sync.Mutex
 	inFlight            map[string]struct{}
 	held                map[string]struct{}
+	holdIntents         map[string]holdIntentEntry
+	holdIntentGen       uint64
 	rewinding           map[string]struct{}
 	awake               map[string]awakeHandle
 	interruptedAgents   map[string]struct{}
@@ -303,6 +306,7 @@ func New(cfg Config) (*Orchestrator, error) {
 		orphanScanNotifyCh: make(chan struct{}, 1),
 		inFlight:           make(map[string]struct{}),
 		held:               make(map[string]struct{}),
+		holdIntents:        make(map[string]holdIntentEntry),
 		rewinding:          make(map[string]struct{}),
 		awake:              make(map[string]awakeHandle),
 		interruptedAgents:  make(map[string]struct{}),
@@ -473,6 +477,7 @@ func (o *Orchestrator) Stop() {
 	o.stopOnce.Do(func() {
 		o.mu.Lock()
 		o.stopping = true
+		o.clearAllHoldIntentsLocked()
 		cancel := o.cancel
 		leaderCtx := o.leaderCtx
 		leaderCancel := o.leaderCancel
@@ -556,7 +561,8 @@ func (o *Orchestrator) ReconcileOnce(ctx context.Context) error {
 	}
 	o.reapExpiredOrIdleShells(now)
 
-	timers, err := o.cfg.Store.ClaimDueTimers(fence, 64, now)
+	excludedWakeAgents := o.activeHoldIntentAgents(now)
+	timers, err := o.cfg.Store.ClaimDueTimersExcludingWakeAgents(fence, 64, now, excludedWakeAgents)
 	if err != nil {
 		o.checkLeaseLost(err)
 		return err
@@ -568,6 +574,14 @@ func (o *Orchestrator) ReconcileOnce(ctx context.Context) error {
 	for _, tm := range timers {
 		switch tm.Kind {
 		case "wake", "batch_flush":
+			if o.hasActiveHoldIntent(tm.AgentID, o.now()) {
+				wakeAt := now
+				if parsed, ok := parseHoldTime(tm.WakeAt); ok {
+					wakeAt = parsed
+				}
+				_ = o.cfg.Store.ScheduleWakeTimer(fence, tm.AgentID, tm.Kind, tm.DedupeKey, tm.PayloadJSON, wakeAt, o.now())
+				continue
+			}
 			if strings.HasPrefix(tm.DedupeKey, autoRetryTimerDedupePrefix) {
 				if o.prepareAutoRetryWake(tm, now) {
 					wakeSet[tm.AgentID] = true
@@ -599,6 +613,9 @@ func (o *Orchestrator) ReconcileOnce(ctx context.Context) error {
 			}
 			if agt.State == store.AgentStateIdleWarm && agt.IdleWarmUntil != "" && agt.IdleWarmUntil <= nowStr {
 				sleepSet[id] = true
+			}
+			if o.hasActiveHoldIntent(id, now) {
+				continue
 			}
 			if agt.State != store.AgentStateActive &&
 				agt.State != store.AgentStateRescheduling &&
@@ -643,7 +660,7 @@ func (o *Orchestrator) ReconcileOnce(ctx context.Context) error {
 	}
 	candidates := make([]store.Agent, 0, len(wakeSet))
 	for id := range wakeSet {
-		if o.isInFlight(id) || o.isHeld(id) {
+		if o.isInFlight(id) || o.isHeld(id) || o.hasActiveHoldIntent(id, now) {
 			continue
 		}
 		if reapPendingAgents[id] {
@@ -780,10 +797,18 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 		o.Notify()
 	}()
 
+	admitNow := o.now()
 	o.mu.Lock()
 	ctx := o.ctx
 	prevHandle := o.awake[agent.ID]
+	blockedByHold := o.hasActiveHoldIntentLocked(agent.ID, admitNow)
+	if !blockedByHold {
+		_, blockedByHold = o.held[agent.ID]
+	}
 	o.mu.Unlock()
+	if blockedByHold {
+		return
+	}
 
 	curFence := func() store.LeaderFence {
 		if f, ok := o.leader.Fence(); ok {
@@ -1744,6 +1769,7 @@ func (o *Orchestrator) releaseRewind(id string) {
 }
 
 func (o *Orchestrator) markInFlight(id string) bool {
+	now := o.now()
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if _, exists := o.inFlight[id]; exists {
@@ -1753,6 +1779,9 @@ func (o *Orchestrator) markInFlight(id string) bool {
 		return false
 	}
 	if _, rw := o.rewinding[id]; rw {
+		return false
+	}
+	if o.hasActiveHoldIntentLocked(id, now) {
 		return false
 	}
 	o.inFlight[id] = struct{}{}

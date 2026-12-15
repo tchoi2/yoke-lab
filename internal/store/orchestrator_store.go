@@ -967,6 +967,13 @@ func (d *DaemonStore) MarkInboxItemDelivered(id int64, now time.Time) (bool, err
 
 // ClaimDueTimers atomically marks due unfired wake_timers with fired_at = now under the leader fence.
 func (d *DaemonStore) ClaimDueTimers(fence LeaderFence, limit int, now time.Time) ([]WakeTimer, error) {
+	return d.ClaimDueTimersExcludingWakeAgents(fence, limit, now, nil)
+}
+
+// ClaimDueTimersExcludingWakeAgents atomically marks due unfired wake_timers with fired_at = now
+// under the leader fence, skipping wake-triggering timers ('wake', 'batch_flush') for agents in
+// excludeWakeAgentIDs so those timers stay due until the exclusion lifts.
+func (d *DaemonStore) ClaimDueTimersExcludingWakeAgents(fence LeaderFence, limit int, now time.Time, excludeWakeAgentIDs []string) ([]WakeTimer, error) {
 	if limit <= 0 {
 		limit = 64
 	}
@@ -974,6 +981,22 @@ func (d *DaemonStore) ClaimDueTimers(fence LeaderFence, limit int, now time.Time
 		now = time.Now().UTC()
 	}
 	nowStr := formatLeaseTime(now)
+
+	cleanExcluded := make([]string, 0, len(excludeWakeAgentIDs))
+	if len(excludeWakeAgentIDs) > 0 {
+		seen := make(map[string]struct{}, len(excludeWakeAgentIDs))
+		for _, raw := range excludeWakeAgentIDs {
+			id := strings.TrimSpace(raw)
+			if id == "" {
+				continue
+			}
+			if _, dup := seen[id]; dup {
+				continue
+			}
+			seen[id] = struct{}{}
+			cleanExcluded = append(cleanExcluded, id)
+		}
+	}
 
 	tx, err := d.db.Begin()
 	if err != nil {
@@ -985,14 +1008,35 @@ func (d *DaemonStore) ClaimDueTimers(fence LeaderFence, limit int, now time.Time
 		return nil, err
 	}
 
-	rows, err := tx.Query(`
-		SELECT id
-		FROM wake_timers
-		WHERE fired_at = '' AND wake_at <= ?
-		ORDER BY wake_at ASC, id ASC
-		LIMIT ?`,
-		nowStr, limit,
-	)
+	var rows *sql.Rows
+	if len(cleanExcluded) == 0 {
+		rows, err = tx.Query(`
+			SELECT id
+			FROM wake_timers
+			WHERE fired_at = '' AND wake_at <= ?
+			ORDER BY wake_at ASC, id ASC
+			LIMIT ?`,
+			nowStr, limit,
+		)
+	} else {
+		placeholders := strings.Repeat("?,", len(cleanExcluded))
+		placeholders = placeholders[:len(placeholders)-1]
+		args := make([]any, 0, len(cleanExcluded)+2)
+		args = append(args, nowStr)
+		for _, id := range cleanExcluded {
+			args = append(args, id)
+		}
+		args = append(args, limit)
+		rows, err = tx.Query(`
+			SELECT id
+			FROM wake_timers
+			WHERE fired_at = '' AND wake_at <= ?
+			  AND NOT (agent_id IN (`+placeholders+`) AND kind IN ('wake', 'batch_flush'))
+			ORDER BY wake_at ASC, id ASC
+			LIMIT ?`,
+			args...,
+		)
+	}
 	if err != nil {
 		return nil, err
 	}

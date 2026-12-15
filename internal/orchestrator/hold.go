@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/authz"
 	"github.com/tchoi2/yoke/internal/store"
 )
 
@@ -16,7 +17,15 @@ const (
 	DefaultAgentHoldTTLSeconds = 30
 	MaxAgentHoldTTLSeconds     = 300
 	DefaultHoldChildGrace      = 5 * time.Second
+	defaultHoldIntentTTL       = 2 * time.Second
+	holdIntentTimerSlack       = 5 * time.Millisecond
 )
+
+type holdIntentEntry struct {
+	expiresAt time.Time
+	timer     *time.Timer
+	gen       uint64
+}
 
 // ErrHoldUnsupported is returned when `yoke agents open` is requested for an agent
 // that is not a local claude-code agent (e.g. remote sandbox or yoke-native) or
@@ -65,6 +74,165 @@ func (o *Orchestrator) holdChildGrace() time.Duration {
 		return o.cfg.HoldChildGrace
 	}
 	return DefaultHoldChildGrace
+}
+
+func (o *Orchestrator) holdIntentTTL() time.Duration {
+	if o.cfg.HoldIntentTTL > 0 {
+		return o.cfg.HoldIntentTTL
+	}
+	return defaultHoldIntentTTL
+}
+
+// canRegisterHoldIntent reports whether ctx's caller principal is eligible to
+// register a short-lived hold-request fairness intent on ErrAgentBusy.
+// Human (local) and internal daemon (system) callers may register intents;
+// agent:* callers are explicitly rejected so an agent can never starve siblings.
+func canRegisterHoldIntent(ctx context.Context) bool {
+	p, ok := authz.PrincipalFromContext(ctx)
+	if !ok {
+		return true
+	}
+	if p.IsAgent() {
+		return false
+	}
+	return p.Kind == authz.KindLocal || p.Kind == authz.KindSystem
+}
+
+func (o *Orchestrator) setHoldIntentLocked(agentID string, now time.Time) {
+	if o.stopping {
+		return
+	}
+	ttl := o.holdIntentTTL()
+	exp := now.Add(ttl)
+	if o.holdIntents == nil {
+		o.holdIntents = make(map[string]holdIntentEntry)
+	}
+	if prev, ok := o.holdIntents[agentID]; ok && prev.timer != nil {
+		prev.timer.Stop()
+	}
+	o.holdIntentGen++
+	gen := o.holdIntentGen
+	t := time.AfterFunc(ttl+holdIntentTimerSlack, func() {
+		o.onHoldIntentTimer(agentID, gen)
+	})
+	o.holdIntents[agentID] = holdIntentEntry{
+		expiresAt: exp,
+		timer:     t,
+		gen:       gen,
+	}
+}
+
+func (o *Orchestrator) onHoldIntentTimer(agentID string, gen uint64) {
+	o.mu.Lock()
+	if o.stopping {
+		o.mu.Unlock()
+		return
+	}
+	ent, ok := o.holdIntents[agentID]
+	if !ok || ent.gen != gen {
+		o.mu.Unlock()
+		return
+	}
+	if o.now().Before(ent.expiresAt) {
+		o.mu.Unlock()
+		return
+	}
+	delete(o.holdIntents, agentID)
+	o.mu.Unlock()
+	o.Notify()
+}
+
+func (o *Orchestrator) hasActiveHoldIntentLocked(agentID string, now time.Time) bool {
+	ent, ok := o.holdIntents[agentID]
+	if !ok {
+		return false
+	}
+	if !now.Before(ent.expiresAt) {
+		if ent.timer != nil {
+			ent.timer.Stop()
+		}
+		delete(o.holdIntents, agentID)
+		return false
+	}
+	return true
+}
+
+func (o *Orchestrator) hasActiveHoldIntent(agentID string, now time.Time) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.hasActiveHoldIntentLocked(agentID, now)
+}
+
+// HasActiveHoldIntent reports whether an unexpired human/system hold-request
+// fairness intent is currently active for agentID.
+func (o *Orchestrator) HasActiveHoldIntent(agentID string) bool {
+	aid := strings.TrimSpace(agentID)
+	if aid == "" {
+		return false
+	}
+	now := o.now()
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.hasActiveHoldIntentLocked(aid, now)
+}
+
+func (o *Orchestrator) activeHoldIntentAgents(now time.Time) []string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if len(o.holdIntents) == 0 {
+		return nil
+	}
+	var out []string
+	for id := range o.holdIntents {
+		if o.hasActiveHoldIntentLocked(id, now) {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func (o *Orchestrator) clearHoldIntentLocked(agentID string) {
+	if ent, ok := o.holdIntents[agentID]; ok {
+		if ent.timer != nil {
+			ent.timer.Stop()
+		}
+		delete(o.holdIntents, agentID)
+	}
+}
+
+func (o *Orchestrator) clearHoldIntent(agentID string) {
+	aid := strings.TrimSpace(agentID)
+	if aid == "" {
+		return
+	}
+	o.mu.Lock()
+	o.clearHoldIntentLocked(aid)
+	o.mu.Unlock()
+}
+
+func (o *Orchestrator) clearAllHoldIntentsLocked() {
+	for id, ent := range o.holdIntents {
+		if ent.timer != nil {
+			ent.timer.Stop()
+		}
+		delete(o.holdIntents, id)
+	}
+}
+
+// CancelAgentHoldIntent explicitly clears any active hold-request fairness intent
+// for agentID and pokes the reconciler so queued work can resume immediately.
+func (o *Orchestrator) CancelAgentHoldIntent(agentID string) {
+	aid := strings.TrimSpace(agentID)
+	if aid == "" {
+		return
+	}
+	o.mu.Lock()
+	_, had := o.holdIntents[aid]
+	o.clearHoldIntentLocked(aid)
+	o.mu.Unlock()
+	if had {
+		o.Notify()
+	}
 }
 
 // AcquireAgentHold stops the agent's headless worker cleanly, persists an exclusive
@@ -121,6 +289,9 @@ func (o *Orchestrator) AcquireAgentHold(ctx context.Context, req AcquireHoldRequ
 		return AcquireHoldResult{}, fmt.Errorf("agent %s is rewinding: %w", agt.ID, ErrRewindActive)
 	}
 	if _, busy := o.inFlight[agt.ID]; busy || agt.State == store.AgentStateActive {
+		if canRegisterHoldIntent(ctx) {
+			o.setHoldIntentLocked(agt.ID, o.now())
+		}
 		o.mu.Unlock()
 		return AcquireHoldResult{}, fmt.Errorf("agent %s: %w", agt.ID, store.ErrAgentBusy)
 	}
@@ -129,13 +300,18 @@ func (o *Orchestrator) AcquireAgentHold(ctx context.Context, req AcquireHoldRequ
 		return AcquireHoldResult{}, fmt.Errorf("agent %s: %w", agt.ID, store.ErrAgentAlreadyHeld)
 	}
 	o.held[agt.ID] = struct{}{}
+	o.clearHoldIntentLocked(agt.ID)
 	o.mu.Unlock()
 
 	committed := false
+	registerBusyIntentOnRollback := false
 	defer func() {
 		if !committed {
 			o.mu.Lock()
 			delete(o.held, agt.ID)
+			if registerBusyIntentOnRollback {
+				o.setHoldIntentLocked(agt.ID, o.now())
+			}
 			o.mu.Unlock()
 		}
 	}()
@@ -211,6 +387,9 @@ func (o *Orchestrator) AcquireAgentHold(ctx context.Context, req AcquireHoldRequ
 	}, now)
 	if err != nil {
 		o.checkLeaseLost(err)
+		if errors.Is(err, store.ErrAgentBusy) && canRegisterHoldIntent(ctx) {
+			registerBusyIntentOnRollback = true
+		}
 		return AcquireHoldResult{}, err
 	}
 	committed = true
@@ -322,6 +501,7 @@ func (o *Orchestrator) releaseHoldWithFence(fence store.LeaderFence, agentID, ho
 	}
 	o.mu.Lock()
 	delete(o.held, agentID)
+	o.clearHoldIntentLocked(agentID)
 	o.mu.Unlock()
 
 	if o.cfg.EventSink != nil {

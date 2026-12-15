@@ -667,3 +667,37 @@ func TestOwnership_WTHooksRejectUnresolvedAgent(t *testing.T) {
 		}
 	}
 }
+
+func TestOwnership_AcquireHoldIntent_HumanRegistersAgentDoesNot(t *testing.T) {
+	f := newOwnershipTestFixture(t)
+
+	// Mark a local claude-code agent owned by ownerA as active so POST /hold returns 409 ErrAgentBusy.
+	now := time.Now().UTC()
+	if err := f.ds.UpsertManagedAgent(store.Agent{
+		ID:             "agt_hold_busy",
+		Name:           "hold-busy",
+		Kind:           "worker",
+		Harness:        "claude-code",
+		State:          store.AgentStateActive,
+		OwnerPrincipal: f.ownerA,
+		Visibility:     authz.VisibilityPrivate,
+	}, "", f.workDir, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Agent caller (X-Yoke-Agent-Token) hitting ErrAgentBusy returns 409 and registers NO hold intent.
+	if code, body := f.doReq(t, http.MethodPost, "/v1/agents/agt_hold_busy/hold", f.tokA, `{}`); code != http.StatusConflict {
+		t.Fatalf("agent POST /hold while busy = %d (%s), want 409", code, string(body))
+	}
+	if f.orch.HasActiveHoldIntent("agt_hold_busy") {
+		t.Fatal("agent HTTP caller MUST NOT register hold-request fairness intent")
+	}
+
+	// 2. Human caller (no agent token) hitting ErrAgentBusy returns 409 and DOES register hold intent.
+	if code, body := f.doReq(t, http.MethodPost, "/v1/agents/agt_hold_busy/hold", "", `{}`); code != http.StatusConflict {
+		t.Fatalf("human POST /hold while busy = %d (%s), want 409", code, string(body))
+	}
+	if !f.orch.HasActiveHoldIntent("agt_hold_busy") {
+		t.Fatal("human HTTP caller MUST register hold-request fairness intent on ErrAgentBusy")
+	}
+}

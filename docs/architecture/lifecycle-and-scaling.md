@@ -123,6 +123,7 @@ External CLI harnesses commonly store transcripts as local files (such as append
 Component 2 therefore enforces a **single-writer session lease** with a monotonic fencing token:
 - Every **Turn** ends with a **Checkpoint** (`{workspace_snapshot_id, native_session_id, transcript_pos, trace_pos}`) validated against the lease fencing token so stale or restarted processes cannot overwrite newer state.
 - **Interactive attach sequence:** Acquire the session lease → cleanly stop/sleep any running headless worker (close stdin, wait for clean exit; fallback `SIGINT` → `SIGTERM`) → launch the interactive harness terminal (preserving interactive slash commands) → on exit, release the lease back to **Sleeping**.
+- **Hold-request fairness intent:** When a human or system caller receives `ErrAgentBusy` while requesting an interactive hold (e.g., `yoke agents open`), the orchestrator records a brief 2 s fairness intent that yields new turn admission and defers wake-timer consumption for that agent without dropping queued inbox work, and expires automatically if the caller stops retrying (agent callers cannot register an intent).
 
 ## 4. Wake modes and harness adapter mechanics
 

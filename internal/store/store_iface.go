@@ -68,6 +68,7 @@ type Store interface {
 	EnqueueInboxAndScheduleWake(req EnqueueInboxReq, now time.Time) (InboxItem, error)
 	MarkInboxItemDelivered(id int64, now time.Time) (bool, error)
 	ClaimDueTimers(fence LeaderFence, limit int, now time.Time) ([]WakeTimer, error)
+	ClaimDueTimersExcludingWakeAgents(fence LeaderFence, limit int, now time.Time, excludeWakeAgentIDs []string) ([]WakeTimer, error)
 	ScheduleWakeTimer(fence LeaderFence, agentID, kind, dedupeKey, payloadJSON string, wakeAt, now time.Time) error
 	CancelAgentTimers(fence LeaderFence, agentID, kind string, now time.Time) error
 	DrainAgentInbox(fence LeaderFence, agentID string, now time.Time) ([]InboxItem, error)
