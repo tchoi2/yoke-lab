@@ -187,6 +187,7 @@ func TestCLIAgentErgonomicsVerbsDiffPatchRemoteSpawnAndOpen(t *testing.T) {
 	t.Setenv("YOKE_HOME", tmp)
 	t.Setenv("YOKE_CONFIG", cfgPath)
 	t.Setenv("YOKE_SERVER", ts.URL)
+	t.Setenv("YOKE_AUTH_TOKEN", "test-cli-token")
 
 	// 1. spawn --remote uses [sandbox] default_driver + default_spec + positional prompt + prints dirty notice on stderr.
 	so, se, err := captureStdoutStderr(t, func() error {
@@ -300,6 +301,7 @@ func TestCLIAgentsOpenHeartbeatLossAndInitRegistrationFailureStopChild(t *testin
 		t.Setenv("HOME", tmp)
 		t.Setenv("YOKE_HOME", tmp)
 		t.Setenv("YOKE_SERVER", ts.URL)
+		t.Setenv("YOKE_AUTH_TOKEN", "test-cli-token")
 		t.Setenv("YOKE_CLAUDE_BIN", stubBin)
 
 		if err := run([]string{"agents", "open", "cc-a", "--ttl", "2s"}); err == nil {
@@ -342,6 +344,7 @@ func TestCLIAgentsOpenHeartbeatLossAndInitRegistrationFailureStopChild(t *testin
 		t.Setenv("HOME", tmp)
 		t.Setenv("YOKE_HOME", tmp)
 		t.Setenv("YOKE_SERVER", ts.URL)
+		t.Setenv("YOKE_AUTH_TOKEN", "test-cli-token")
 		t.Setenv("YOKE_CLAUDE_BIN", stubBin)
 
 		_, se, err := captureStdoutStderr(t, func() error {
@@ -449,6 +452,7 @@ func TestCLITerminalSanitizationForDiffLogsInspectAndJSONRaw(t *testing.T) {
 	t.Setenv("HOME", tmp)
 	t.Setenv("YOKE_HOME", tmp)
 	t.Setenv("YOKE_SERVER", ts.URL)
+	t.Setenv("YOKE_AUTH_TOKEN", "test-cli-token")
 
 	jsonOut, _, err := captureStdoutStderr(t, func() error {
 		return run([]string{"agents", "diff", "agt_1", "--patch", "--json"})

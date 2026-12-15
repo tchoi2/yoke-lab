@@ -38,7 +38,10 @@ func cmdAttach(args []string) error {
 	if strings.TrimSpace(*sockFlag) != "" {
 		cli = api.NewClient(strings.TrimSpace(*sockFlag))
 	} else if cfg.Server != "" {
-		cli = api.NewRemoteClient(cfg.Server, cfg.AuthToken)
+		cli, err = newRemoteCLIClient(cfg.Server, cfg.AuthToken)
+		if err != nil {
+			return err
+		}
 	} else {
 		cli, err = newClient(ctx, cfg)
 		if err != nil {

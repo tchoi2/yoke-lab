@@ -6,6 +6,9 @@
   <title>YOKE — Agentic Workspace</title>
   <script>
     window.YOKE_UI_CSRF = {{json .UICSRFToken}};
+    window.yokeCSRFHeaders = function(extra) {
+      return Object.assign({ 'X-Yoke-UI-CSRF': window.YOKE_UI_CSRF || '' }, extra || {});
+    };
     (function() {
       const saved = localStorage.getItem('yoke_theme') || 'light';
       document.documentElement.setAttribute('data-theme', saved);
@@ -1485,6 +1488,7 @@
       </div>
 
       <form id="add-session-form" action="/ui/sessions/create" method="POST" style="display:none;background:var(--card);border:1px solid var(--border);border-radius:12px;padding:10px;margin-top:6px;flex-direction:column;gap:7px;box-shadow:var(--shadow);">
+        <input type="hidden" name="ui_csrf" value="{{.UICSRFToken}}" />
         <div style="display:flex;justify-content:space-between;align-items:center;font-size:11.5px;font-weight:600;color:var(--muted);">
           <span>New Ad-hoc / Worker Session (900k compact)</span>
           <button type="button" class="icon-btn" style="padding:1px 6px;" onclick="toggleAddSessionForm()">&times;</button>
@@ -2275,6 +2279,7 @@
       </div>
 
       <form action="/ui/sessions/create" method="POST" style="display:flex;flex-direction:column;gap:10px;margin-top:10px;">
+        <input type="hidden" name="ui_csrf" value="{{.UICSRFToken}}" />
         <input type="hidden" name="is_bot" value="1" />
 
         <div class="field-lbl" style="margin-bottom:0;">
@@ -2700,7 +2705,8 @@
       currentEffort = eff;
       await fetch('/v1/sessions/' + encodeURIComponent(SESSION_ID) + '/config', {
         method: 'PATCH',
-        headers: {'Content-Type': 'application/json'},
+        credentials: 'same-origin',
+        headers: window.yokeCSRFHeaders({'Content-Type': 'application/json'}),
         body: JSON.stringify({ model: mdl, effort: eff })
       });
       // If user just selected an unconfigured cloud model (e.g. Gemini Neon 4), immediately prompt for that provider's API key!
@@ -2785,7 +2791,8 @@
 
       const resp = await fetch('/v1/sessions/' + encodeURIComponent(SESSION_ID) + '/submissions', {
         method: 'POST',
-        headers: {'Content-Type': 'application/json'},
+        credentials: 'same-origin',
+        headers: window.yokeCSRFHeaders({'Content-Type': 'application/json'}),
         body: JSON.stringify({ content, delivery_mode: 'follow_up', source: 'web', model: mdl, effort: eff })
       });
       if (resp.ok) {
@@ -2804,7 +2811,8 @@
       inputEl.value = '';
       const resp = await fetch('/v1/sessions/' + encodeURIComponent(SESSION_ID) + '/submissions', {
         method: 'POST',
-        headers: {'Content-Type': 'application/json'},
+        credentials: 'same-origin',
+        headers: window.yokeCSRFHeaders({'Content-Type': 'application/json'}),
         body: JSON.stringify({ content, delivery_mode: 'park', source: 'web' })
       });
       if (resp.ok) {
@@ -2814,7 +2822,11 @@
     }
 
     window.steerSubmission = async function(subId) {
-      const r = await fetch('/v1/sessions/' + encodeURIComponent(SESSION_ID) + '/submissions/' + subId + '/steer', { method: 'POST' });
+      const r = await fetch('/v1/sessions/' + encodeURIComponent(SESSION_ID) + '/submissions/' + subId + '/steer', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: window.yokeCSRFHeaders()
+      });
       if (r.ok) {
         const b = document.getElementById('qsub-badge-' + subId);
         if (b) {
@@ -2826,7 +2838,11 @@
     };
 
     window.withdrawSubmission = async function(subId) {
-      const r = await fetch('/v1/sessions/' + encodeURIComponent(SESSION_ID) + '/submissions/' + subId + '/withdraw', { method: 'POST' });
+      const r = await fetch('/v1/sessions/' + encodeURIComponent(SESSION_ID) + '/submissions/' + subId + '/withdraw', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: window.yokeCSRFHeaders()
+      });
       if (r.ok) document.getElementById('qsub-' + subId)?.remove();
     };
 
@@ -2840,7 +2856,8 @@
     window.patchMeta = async function(body) {
       const r = await fetch('/v1/sessions/' + encodeURIComponent(SESSION_ID), {
         method: 'PATCH',
-        headers: {'Content-Type': 'application/json'},
+        credentials: 'same-origin',
+        headers: window.yokeCSRFHeaders({'Content-Type': 'application/json'}),
         body: JSON.stringify(body)
       });
       if (r.ok) window.location.href = '/?session=' + encodeURIComponent(SESSION_ID);
@@ -2871,7 +2888,11 @@
     };
 
     window.archiveSession = async function() {
-      const r = await fetch('/v1/sessions/' + encodeURIComponent(SESSION_ID) + '/archive', { method: 'POST' });
+      const r = await fetch('/v1/sessions/' + encodeURIComponent(SESSION_ID) + '/archive', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: window.yokeCSRFHeaders()
+      });
       if (r.ok) {
         window.location.href = '/';
       } else {
@@ -2881,17 +2902,29 @@
     };
 
     window.resumeSession = async function() {
-      await fetch('/v1/sessions/' + encodeURIComponent(SESSION_ID) + '/resume', { method: 'POST' });
+      await fetch('/v1/sessions/' + encodeURIComponent(SESSION_ID) + '/resume', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: window.yokeCSRFHeaders()
+      });
       window.location.reload();
     };
 
     window.cancelSession = async function() {
-      await fetch('/v1/sessions/' + encodeURIComponent(SESSION_ID) + '/cancel', { method: 'POST' });
+      await fetch('/v1/sessions/' + encodeURIComponent(SESSION_ID) + '/cancel', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: window.yokeCSRFHeaders()
+      });
       setTimeout(() => window.location.reload(), 250);
     };
 
     window.compactNow = async function() {
-      await fetch('/v1/sessions/' + encodeURIComponent(SESSION_ID) + '/compact', { method: 'POST' });
+      await fetch('/v1/sessions/' + encodeURIComponent(SESSION_ID) + '/compact', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: window.yokeCSRFHeaders()
+      });
       window.location.reload();
     };
 
@@ -2912,7 +2945,8 @@
       };
       const r = await fetch('/v1/sessions/' + encodeURIComponent(SESSION_ID) + '/config', {
         method: 'PATCH',
-        headers: {'Content-Type': 'application/json'},
+        credentials: 'same-origin',
+        headers: window.yokeCSRFHeaders({'Content-Type': 'application/json'}),
         body: JSON.stringify(payload)
       });
       const btn = document.getElementById('save-cfg-btn');
@@ -2936,7 +2970,8 @@
       const eff = document.getElementById('composer-effort').value;
       await fetch('/v1/sessions/' + encodeURIComponent(SESSION_ID) + '/submissions', {
         method: 'POST',
-        headers: {'Content-Type': 'application/json'},
+        credentials: 'same-origin',
+        headers: window.yokeCSRFHeaders({'Content-Type': 'application/json'}),
         body: JSON.stringify({ content: text, delivery_mode: 'follow_up', source: 'web', model: mdl, effort: eff })
       });
     };
@@ -3394,7 +3429,8 @@
         try {
           const resp = await fetch(endpoint, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            credentials: 'same-origin',
+            headers: window.yokeCSRFHeaders({ 'Content-Type': 'application/json' }),
             body: JSON.stringify(payload)
           });
           if (!resp.ok) {
@@ -3415,7 +3451,8 @@
       window.interruptManagedAgent = async function() {
         await fetch('/v1/agents/' + encodeURIComponent(AGENT_ID) + '/interrupt', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          credentials: 'same-origin',
+          headers: window.yokeCSRFHeaders({ 'Content-Type': 'application/json' }),
           body: '{}'
         });
       };

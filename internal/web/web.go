@@ -17,6 +17,7 @@ import (
 	"unicode"
 
 	"github.com/google/uuid"
+	"github.com/tchoi2/yoke/internal/agentproc"
 	"github.com/tchoi2/yoke/internal/api"
 	"github.com/tchoi2/yoke/internal/authz"
 	"github.com/tchoi2/yoke/internal/c9ingest"
@@ -151,7 +152,7 @@ func (s *Server) Handler() http.Handler {
 	if s.apiSrv != nil {
 		h = s.apiSrv.DerivePrincipalMiddleware(h)
 	}
-	return s.hostAndAuthGuard(cop.Handler(h))
+	return s.hostAndPreAuthGuard(cop.Handler(s.tcpAuthGuard(h)))
 }
 
 func (s *Server) Start() error {
@@ -181,7 +182,7 @@ func isCGNAT(ip net.IP) bool {
 	return ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127
 }
 
-func (s *Server) isTrustedIP(remoteAddr string) bool {
+func (s *Server) isLoopbackOrTrustedCIDR(remoteAddr string) bool {
 	host, _, err := net.SplitHostPort(remoteAddr)
 	if err != nil {
 		host = remoteAddr
@@ -193,8 +194,6 @@ func (s *Server) isTrustedIP(remoteAddr string) bool {
 	if ip.IsLoopback() {
 		return true
 	}
-	// Only explicitly configured CIDRs are trusted without a token.
-	// (Previously any RFC1918/CGNAT address was trusted when trusted_cidrs was empty.)
 	for _, n := range s.cidrs {
 		if n.Contains(ip) {
 			return true
@@ -219,7 +218,79 @@ func ListenWarning(cfg config.Config) string {
 	return fmt.Sprintf("WARNING: listening on %s with no auth_token: remote clients will be refused. Set YOKE_AUTH_TOKEN (or auth_token in config) to allow remote access.", cfg.ListenAddr)
 }
 
-func (s *Server) hostAndAuthGuard(next http.Handler) http.Handler {
+func rawRequestURIPath(rawURI string) string {
+	if rawURI == "" {
+		return ""
+	}
+	p, _, _ := strings.Cut(rawURI, "?")
+	p, _, _ = strings.Cut(p, "#")
+	if idx := strings.Index(p, "://"); idx >= 0 {
+		rest := p[idx+3:]
+		if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+			p = rest[slash:]
+		} else {
+			p = ""
+		}
+	}
+	return p
+}
+
+// hasEncodedSlashInV1Path reports whether r targets any /v1/ path while containing
+// an encoded slash (%2F or %2f) in r.URL.RawPath or the path portion of r.RequestURI.
+// Rejecting encoded slashes before routing prevents path-segment normalization bypasses.
+func hasEncodedSlashInV1Path(r *http.Request) bool {
+	if r == nil || r.URL == nil {
+		return false
+	}
+	cleanPath := path.Clean(r.URL.Path)
+	rawPath := r.URL.RawPath
+	reqURIPath := rawRequestURIPath(r.RequestURI)
+
+	rawLower := strings.ToLower(rawPath)
+	uriLower := strings.ToLower(reqURIPath)
+	isV1 := cleanPath == "/v1" || strings.HasPrefix(cleanPath, "/v1/") ||
+		r.URL.Path == "/v1" || strings.HasPrefix(r.URL.Path, "/v1/") ||
+		strings.HasPrefix(rawLower, "/v1/") || strings.HasPrefix(rawLower, "/v1%2f") ||
+		strings.HasPrefix(uriLower, "/v1/") || strings.HasPrefix(uriLower, "/v1%2f")
+	if !isV1 {
+		return false
+	}
+	return strings.Contains(rawLower, "%2f") || strings.Contains(uriLower, "%2f")
+}
+
+func isSafeHTTPMethod(method string) bool {
+	return method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions
+}
+
+func checkUICSRF(r *http.Request, expected string) bool {
+	csrf := strings.TrimSpace(r.Header.Get("X-Yoke-UI-CSRF"))
+	if csrf == "" {
+		ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+		if ct == "" || strings.HasPrefix(ct, "application/x-www-form-urlencoded") || strings.HasPrefix(ct, "multipart/form-data") {
+			_ = r.ParseForm()
+			csrf = strings.TrimSpace(r.FormValue("ui_csrf"))
+		}
+	}
+	return csrfMatches(expected, csrf)
+}
+
+func (s *Server) checkTCPBearer(r *http.Request) (adminBearer bool, agentBearer bool) {
+	for _, auth := range r.Header.Values("Authorization") {
+		fields := strings.Fields(strings.TrimSpace(auth))
+		if len(fields) == 2 && strings.EqualFold(fields[0], "bearer") {
+			tok := fields[1]
+			if s.cfg.AuthToken != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(s.cfg.AuthToken)) == 1 {
+				adminBearer = true
+			}
+			if _, ok := agentproc.LookupToken(tok); ok {
+				agentBearer = true
+			}
+		}
+	}
+	return adminBearer, agentBearer
+}
+
+func (s *Server) hostAndPreAuthGuard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		reqHost := r.Host
 		if h, _, err := net.SplitHostPort(reqHost); err == nil {
@@ -243,58 +314,124 @@ func (s *Server) hostAndAuthGuard(next http.Handler) http.Handler {
 			return
 		}
 
-		// Strictly require Authorization: Bearer <auth_token> for all /v1/approvals routes over TCP
-		// (both GET nonce listing and POST resolution), even from loopback or trusted CIDRs.
-		authedBearer := false
-		if s.cfg.AuthToken != "" {
-			for _, auth := range r.Header.Values("Authorization") {
-				fields := strings.Fields(strings.TrimSpace(auth))
-				if len(fields) == 2 && strings.EqualFold(fields[0], "bearer") {
-					if subtle.ConstantTimeCompare([]byte(fields[1]), []byte(s.cfg.AuthToken)) == 1 {
-						authedBearer = true
-					}
-				}
-			}
-		}
-		cleanPath := path.Clean(r.URL.Path)
-		if isStrictBearerTCPPath(cleanPath) {
-			if !authedBearer {
-				http.Error(w, "Unauthorized (sensitive control-plane routes over TCP require Authorization: Bearer)", http.StatusUnauthorized)
-				return
-			}
+		// Reject encoded slashes (%2F / %2f) in /v1/ paths before any routing or auth matching.
+		if hasEncodedSlashInV1Path(r) {
+			http.Error(w, "Bad Request: encoded slash is not permitted in /v1/ paths", http.StatusBadRequest)
+			return
 		}
 
-		if !s.isTrustedIP(r.RemoteAddr) {
-			if s.cfg.AuthToken == "" {
-				http.Error(w, "Forbidden untrusted client IP", http.StatusForbidden)
-				return
-			}
-			if qTok := r.URL.Query().Get("token"); qTok != "" && subtle.ConstantTimeCompare([]byte(qTok), []byte(s.cfg.AuthToken)) == 1 {
-				http.SetCookie(w, &http.Cookie{
-					Name:     "yoke_auth",
-					Value:    s.cfg.AuthToken,
-					Path:     "/",
-					HttpOnly: true,
-					SameSite: http.SameSiteLaxMode,
-				})
-			} else {
-				cookie, cerr := r.Cookie("yoke_auth")
-				validCookie := cerr == nil && subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(s.cfg.AuthToken)) == 1
-				if !validCookie && !authedBearer {
-					http.Error(w, "Unauthorized (provide ?token=... or Authorization: Bearer)", http.StatusUnauthorized)
-					return
-				}
-			}
-		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// tcpAuthGuard is the single outer authentication middleware for all TCP requests,
+// executing before any mux routing. Loopback and trusted_cidrs are NEVER implicitly
+// trusted to access /v1/* or data-rendering /ui/* routes.
+func (s *Server) tcpAuthGuard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		authedAdminBearer, authedAgentBearer := s.checkTCPBearer(r)
 
 		r = r.WithContext(api.WithPeerInfo(r.Context(), api.PeerInfo{
 			Transport:           "tcp",
 			UID:                 -1,
 			GID:                 -1,
 			RemoteAddr:          r.RemoteAddr,
-			AuthenticatedBearer: authedBearer,
+			AuthenticatedBearer: authedAdminBearer,
 		}))
-		next.ServeHTTP(w, r)
+
+		p := s.principalForUI(r)
+		if s.apiSrv != nil {
+			r = r.WithContext(authz.WithPrincipal(r.Context(), p))
+		}
+
+		cleanPath := path.Clean(r.URL.Path)
+		if r.URL.Path == "/" {
+			cleanPath = "/"
+		}
+		isV1 := cleanPath == "/v1" || strings.HasPrefix(cleanPath, "/v1/") ||
+			r.URL.Path == "/v1" || strings.HasPrefix(r.URL.Path, "/v1/")
+		isStatic := (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+			(cleanPath == "/static" || strings.HasPrefix(cleanPath, "/static/"))
+		isPublicUIPage := (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+			(r.URL.Path == "/" || cleanPath == "/ui/login")
+		isLogout := r.Method == http.MethodPost && cleanPath == "/ui/logout"
+
+		uiCookie, uiCookieErr := r.Cookie(uiSessionCookieName)
+		hasUICookie := uiCookieErr == nil && strings.TrimSpace(uiCookie.Value) != ""
+		sess, hasValidUISession := s.validUISession(r)
+
+		remoteDisallowed := !s.isLoopbackOrTrustedCIDR(r.RemoteAddr) && s.cfg.AuthToken == ""
+
+		if isV1 {
+			if hasUICookie && p.IsAgent() {
+				http.Error(w, "Forbidden: agent callers cannot use Web UI session cookies", http.StatusForbidden)
+				return
+			}
+			if isStrictBearerTCPPath(cleanPath) {
+				if !authedAdminBearer {
+					http.Error(w, "Unauthorized (sensitive control-plane routes over TCP require Authorization: Bearer)", http.StatusUnauthorized)
+					return
+				}
+				next.ServeHTTP(w, r)
+				return
+			}
+			if authedAdminBearer || authedAgentBearer {
+				next.ServeHTTP(w, r)
+				return
+			}
+			if hasValidUISession {
+				if !isSafeHTTPMethod(r.Method) {
+					csrf := strings.TrimSpace(r.Header.Get("X-Yoke-UI-CSRF"))
+					if !csrfMatches(sess.CSRFToken, csrf) {
+						http.Error(w, "Unauthorized: missing or invalid X-Yoke-UI-CSRF header", http.StatusUnauthorized)
+						return
+					}
+				}
+				next.ServeHTTP(w, r)
+				return
+			}
+			if remoteDisallowed {
+				http.Error(w, "Forbidden untrusted client IP", http.StatusForbidden)
+				return
+			}
+			http.Error(w, "Unauthorized: TCP /v1 API requires Authorization: Bearer <token> or a signed-in Web UI session (run 'yoke web login')", http.StatusUnauthorized)
+			return
+		}
+
+		if isStatic || isPublicUIPage || isLogout {
+			if remoteDisallowed && !hasValidUISession {
+				http.Error(w, "Forbidden untrusted client IP", http.StatusForbidden)
+				return
+			}
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		if hasUICookie && p.IsAgent() {
+			http.Error(w, "Forbidden: agent callers cannot use Web UI session cookies", http.StatusForbidden)
+			return
+		}
+		if authedAdminBearer {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if hasValidUISession {
+			if !isSafeHTTPMethod(r.Method) && !checkUICSRF(r, sess.CSRFToken) {
+				http.Error(w, "Unauthorized: missing or invalid UI CSRF token", http.StatusUnauthorized)
+				return
+			}
+			next.ServeHTTP(w, r)
+			return
+		}
+		if remoteDisallowed {
+			http.Error(w, "Forbidden untrusted client IP", http.StatusForbidden)
+			return
+		}
+		if p.IsAgent() {
+			http.Error(w, "Forbidden: agent callers cannot access Web UI without authorization", http.StatusForbidden)
+			return
+		}
+		http.Error(w, "Unauthorized: run 'yoke web login' to sign in", http.StatusUnauthorized)
 	})
 }
 
@@ -914,14 +1051,8 @@ func (s *Server) isRequestTLS(r *http.Request) bool {
 func (s *Server) requireUISessionOrBearer(w http.ResponseWriter, r *http.Request) (authz.Principal, *uiSessionRecord, bool) {
 	p := s.principalForUI(r)
 	if p.IsAgent() {
-		// Allow agent read/write checks downstream when Bearer is absent? No: /ui/* is human browser UI.
-		// If an agent hits /ui/* with agent markers, still preserve exact authz semantics on read/write
-		// and refuse sensitive mutations with 403.
 		if s.isAuthenticatedBearer(r) {
 			return p, nil, true
-		}
-		if sess, ok := s.validUISession(r); ok {
-			return p, &sess, true
 		}
 		http.Error(w, "Forbidden: agent callers cannot access Web UI without authorization", http.StatusForbidden)
 		return p, nil, false
@@ -1045,7 +1176,7 @@ const signInPageHTML = `<!DOCTYPE html>
   <div class="card">
     <h1>Sign in to YOKE</h1>
     <p>Web UI sessions are minted over the local Unix socket to protect your workspace from unauthenticated local processes.</p>
-    <p>Run <code>yoke web</code> in your terminal and open the single-use login URL it prints (valid for 60 seconds).</p>
+    <p>Run <code>yoke web login</code> (or <code>yoke ui</code>) in your terminal and open the single-use login URL it prints (valid for 60 seconds).</p>
   </div>
 </body>
 </html>

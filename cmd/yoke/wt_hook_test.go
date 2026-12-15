@@ -103,6 +103,7 @@ func startCLITestDaemon(t *testing.T) (serverURL string, ds *store.DaemonStore, 
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
 	t.Setenv("YOKE_SERVER", ts.URL)
+	t.Setenv("YOKE_AUTH_TOKEN", "test-cli-token")
 	return ts.URL, ds, orch, tmp
 }
 

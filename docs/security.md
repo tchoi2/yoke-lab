@@ -106,37 +106,73 @@ function `internal/authz.Can(principal, verb, object)`:
   for agent callers, and approval resolution requires
   `approver_principal == owner_principal`.
 
-### Sensitive Routes Restricted to Human Callers and Bearer TCP
+### TCP Authentication and Web UI Access
+
+Loopback (`127.0.0.1` / `::1`) and `trusted_cidrs` are NEVER implicitly trusted
+on the TCP listener. One outer authentication middleware guards all TCP traffic
+before any routing:
+
+- **Encoded-slash rejection**: any request targeting `/v1/` whose raw path or
+  request URI path contains `%2F` or `%2f` is rejected with `400 Bad Request`
+  before routing.
+- **Every `/v1/*` route over TCP** requires either:
+  1. A valid `Authorization: Bearer <token>` header (the configured
+     `auth_token`, or a daemon-minted per-agent token for non-privileged agent
+     routes), OR
+  2. A valid signed-in human Web UI session cookie (`yoke_ui_session`), paired
+     with the matching `X-Yoke-UI-CSRF` header on every non-GET/HEAD/OPTIONS
+     request (missing or mismatched CSRF returns `401 Unauthorized`).
+  Agent principals presenting a `yoke_ui_session` cookie are always rejected
+  with `403 Forbidden`. Unauthenticated loopback requests to any `/v1/*` route
+  receive `401 Unauthorized` (unauthenticated remote requests when `auth_token`
+  is unset fail closed with `403 Forbidden`).
+- **Unix domain socket (`api.sock`)**: unchanged. Local CLI calls authenticate
+  via `0600`/`0700` filesystem permissions and OS `SO_PEERCRED` peer UID/PID
+  without needing a TCP token.
+- **CLI over TCP (`--server http://...` / `YOKE_SERVER`)**: requires a Bearer
+  token configured via `YOKE_AUTH_TOKEN`, `YOKE_AUTH_TOKEN_FILE` (mode `0600`),
+  or `auth_token` in `~/.config/yoke/config.toml`.
+
+### Sensitive Routes Restricted to Human Callers and Strict Bearer TCP
 
 The following routes reject all `agent:` callers with `403 Forbidden`
 regardless of owner, fail closed (`403 peercred_unavailable`) on Unix sockets
-when OS `SO_PEERCRED` is unavailable, and require `Authorization: Bearer
-<token>` over TCP (never bypassed by loopback or `trusted_cidrs`):
+when OS `SO_PEERCRED` is unavailable, and strictly require the configured
+`Authorization: Bearer <auth_token>` over TCP (neither UI session cookies nor
+agent tokens are accepted):
 
 - `POST /v1/schedules` and `DELETE /v1/schedules/{id}`
 - `POST /v1/providers/keys`
 - `POST /v1/web/login-nonce`
-- `POST /v1/approvals/{nonce}`
-- `POST /v1/agents/{id}/exec` and `POST /v1/agents/{id}/shell` (require Bearer
-  over TCP; `agent:` callers targeting another owner are rejected with `403`)
+- `GET /v1/approvals` and `POST /v1/approvals/{nonce}`
+- `POST /v1/sessions/{id}/export`, `POST /v1/sessions/exports/{staging_id}/confirm`,
+  and `POST /v1/sessions/import`
+- `POST /v1/agents/{id}/exec`, `POST /v1/agents/{id}/shell`,
+  `POST /v1/agents/{id}/rewind`, and `POST /v1/agents/{id}/rewind/undo`
 
-The embedded Web UI (`/`, `/ui/*`) runs under the same principal middleware and
-`authz.Can` enforcement and NEVER mints a session cookie on `GET /`:
+The embedded Web UI (`/`, `/ui/*`, `/static/*`) runs under the same outer
+middleware, principal derivation, and `authz.Can` enforcement and NEVER mints a
+session cookie on `GET /` or trusts loopback for `/ui/login`:
 
-- **Nonce login (`yoke web`)**: `yoke web` requests a 32-byte single-use login
+- **Nonce login (`yoke web login` / `yoke ui`)**: `yoke web login` (also
+  available as `yoke ui` and `yoke web`) requests a 32-byte single-use login
   nonce (valid for 60 seconds) via `POST /v1/web/login-nonce` over the local
-  Unix socket (refusing `agent:` callers and peercred-unavailable hosts) or
-  over Bearer-authenticated TCP, and prints `http://<host>/ui/login?nonce=<nonce>`.
+  Unix socket (authenticated by peer UID, refusing `agent:` callers and
+  peercred-unavailable hosts) or over Bearer-authenticated TCP, and prints or
+  opens `http://<host>/ui/login?nonce=<nonce>`. Pass `--no-open` to print
+  without launching a browser or `--open` to open it automatically.
 - **Per-login browser sessions (`GET /ui/login`)**: atomically consumes the
-  single-use nonce (or accepts valid `Authorization: Bearer`) and issues a
-  per-login random `HttpOnly`, `SameSite=Strict` (`Secure` over TLS) cookie
-  `yoke_ui_session` paired with a per-login CSRF token (`window.YOKE_UI_CSRF`
-  and hidden `ui_csrf` form field). Sessions expire server-side after 12 hours
-  idle or 7 days absolute, and can be revoked via `POST /ui/logout`.
-- **Zero-data sign-in page**: `GET /` without a valid UI session (including
-  unauthenticated loopback and `trusted_cidrs` callers without Bearer) renders
-  only a static "run `yoke web` to sign in" page with no workspace data and no
-  `Set-Cookie` header.
+  single-use nonce (or accepts valid configured `Authorization: Bearer`) and
+  issues a per-login random `HttpOnly`, `SameSite=Strict` (`Secure` over TLS)
+  cookie `yoke_ui_session` paired with a per-login CSRF token
+  (`window.YOKE_UI_CSRF` and hidden `ui_csrf` form field). Sessions expire
+  server-side after 12 hours idle or 7 days absolute, and can be revoked via
+  `POST /ui/logout`.
+- **Public assets vs data-rendering pages**: static assets under `/static/*`
+  and the zero-data sign-in page on `GET /` (no workspace data and no
+  `Set-Cookie` header) stay public. Every data-rendering page and `/ui/*`
+  endpoint requires a valid session (and matching CSRF token on mutations) or
+  configured Bearer auth.
 - **Host header check**: requests whose `Host` header does not match the
   configured listen address, loopback (`localhost`/`127.0.0.1`/`::1`), or
   explicitly configured `allowed_hosts` are rejected with `403 Forbidden` to

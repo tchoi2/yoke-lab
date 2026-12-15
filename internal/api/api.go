@@ -201,80 +201,110 @@ func (s *Server) rejectIngestTokens(next http.Handler) http.Handler {
 	})
 }
 
+// Route describes an HTTP route registered on Server.Handler().
+type Route struct {
+	Method  string
+	Pattern string
+}
+
+type routeEntry struct {
+	method  string
+	pattern string
+	handler http.HandlerFunc
+}
+
+func (s *Server) routeTable() []routeEntry {
+	return []routeEntry{
+		{http.MethodGet, "/v1/status", s.handleStatus},
+		{http.MethodGet, "/v1/sandboxes/orphans", s.handleOrphanSandboxes},
+		{http.MethodGet, "/v1/models", s.handleModels},
+		{http.MethodGet, "/v1/templates", s.handleTemplates},
+		{http.MethodGet, "/v1/providers", s.handleProviders},
+		{http.MethodPost, "/v1/providers/keys", s.handleSaveProviderKeys},
+		{http.MethodPost, "/v1/web/login-nonce", s.handleMintWebLoginNonce},
+		{http.MethodGet, "/v1/sessions", s.handleListSessions},
+		{http.MethodGet, "/v1/external-sessions", s.handleListExternalSessions},
+		{http.MethodGet, "/v1/external-agents", s.handleListExternalAgents},
+		{http.MethodGet, "/v1/topology", s.handleGetTopology},
+		{http.MethodPost, "/v1/sessions", s.handleCreateSession},
+		{http.MethodPost, "/v1/sessions/import", s.handleImportSession},
+		{http.MethodPost, "/v1/sessions/exports/{staging_id}/confirm", s.handleConfirmExportSession},
+		{http.MethodGet, "/v1/sessions/{id}", s.handleInspectSession},
+		{http.MethodPost, "/v1/sessions/{id}/export", s.handleExportSession},
+		{http.MethodPatch, "/v1/sessions/{id}", s.handlePatchSessionMeta},
+		{http.MethodPatch, "/v1/sessions/{id}/config", s.handlePatchSessionConfig},
+		{http.MethodPost, "/v1/sessions/{id}/submissions", s.handleSubmit},
+		{http.MethodPost, "/v1/sessions/{id}/submissions/{subID}/steer", s.handleSteerSubmission},
+		{http.MethodPost, "/v1/sessions/{id}/submissions/{subID}/withdraw", s.handleWithdrawSubmission},
+		{http.MethodPost, "/v1/sessions/{id}/resume", s.handleResume},
+		{http.MethodPost, "/v1/sessions/{id}/cancel", s.handleCancel},
+		{http.MethodPost, "/v1/sessions/{id}/compact", s.handleCompact},
+		{http.MethodPost, "/v1/sessions/{id}/archive", s.handleArchive},
+		{http.MethodGet, "/v1/sessions/{id}/events", s.handleEventsSSE},
+		{http.MethodGet, "/v1/schedules", s.handleListSchedules},
+		{http.MethodPost, "/v1/schedules", s.handleAddSchedule},
+		{http.MethodDelete, "/v1/schedules/{id}", s.handleDeleteSchedule},
+		{http.MethodGet, "/v1/agents", s.handleListAgents},
+		{http.MethodPost, "/v1/agents", s.handleRegisterAgent},
+		{http.MethodGet, "/v1/agents/{id}", s.handleGetAgent},
+		{http.MethodPatch, "/v1/agents/{id}", s.handleUpdateExternalAgent},
+		{http.MethodPost, "/v1/agents/{id}/inbox", s.handleAgentInbox},
+		{http.MethodPost, "/v1/agents/{id}/steer", s.handleAgentSteer},
+		{http.MethodPost, "/v1/agents/{id}/wake", s.handleAgentWake},
+		{http.MethodPost, "/v1/agents/{id}/rollover", s.handleAgentRollover},
+		{http.MethodGet, "/v1/agents/{id}/sessions", s.handleListAgentSessions},
+		{http.MethodGet, "/v1/agents/{id}/logs", s.handleAgentLogs},
+		{http.MethodGet, "/v1/agents/{id}/events", s.handleAgentEventsSSE},
+		{http.MethodPost, "/v1/agents/{id}/prewarm", s.handleAgentPrewarm},
+		{http.MethodPost, "/v1/agents/{id}/keepalive", s.handleAgentKeepAlive},
+		{http.MethodDelete, "/v1/agents/{id}/keepalive", s.handleAgentKeepAliveRelease},
+		{http.MethodPost, "/v1/agents/{id}/interrupt", s.handleAgentInterrupt},
+		{http.MethodPost, "/v1/agents/{id}/terminate", s.handleAgentTerminate},
+		{http.MethodPost, "/v1/agents/{id}/exec", s.handleAgentExec},
+		{http.MethodPost, "/v1/agents/{id}/shell", s.handleAgentShell},
+		{http.MethodPost, "/v1/agents/{id}/retire", s.handleRetireAgent},
+		{http.MethodGet, "/v1/agents/{id}/diff", s.handleDiffAgentWorkspace},
+		{http.MethodPost, "/v1/agents/{id}/promote", s.handlePromoteAgentWorkspace},
+		{http.MethodGet, "/v1/agents/{id}/rewind-points", s.handleAgentRewindPoints},
+		{http.MethodPost, "/v1/agents/{id}/rewind", s.handleAgentRewind},
+		{http.MethodPost, "/v1/agents/{id}/rewind/undo", s.handleAgentRewindUndo},
+		{http.MethodPost, "/v1/agents/{id}/hold", s.handleAcquireAgentHold},
+		{http.MethodPost, "/v1/agents/{id}/hold/heartbeat", s.handleHeartbeatAgentHold},
+		{http.MethodDelete, "/v1/agents/{id}/hold", s.handleReleaseAgentHold},
+		{http.MethodPost, "/v1/agents/{id}/hold/release", s.handleReleaseAgentHold},
+		{http.MethodGet, "/v1/agents/{id}/tree", s.handleGetAgentTree},
+		{http.MethodPost, "/v1/agents/{id}/tags", s.handleAddAgentTag},
+		{http.MethodDelete, "/v1/agents/{id}/tags/{tag...}", s.handleRemoveAgentTag},
+		{http.MethodPost, "/v1/agents/{id}/links", s.handleAddExternalLink},
+		{http.MethodDelete, "/v1/agents/{id}/links/{linkID}", s.handleRemoveExternalLink},
+		{http.MethodGet, "/v1/tasks", s.handleListTasks},
+		{http.MethodPost, "/v1/tasks/{id}/cancel", s.handleCancelTask},
+		{http.MethodGet, "/v1/approvals", s.handleListApprovals},
+		{http.MethodPost, "/v1/approvals/{nonce}", s.handleResolveApproval},
+		{http.MethodGet, "/v1/specs", s.handleListSpecs},
+		{http.MethodPost, "/v1/specs/compile", s.handleCompileSpec},
+		{http.MethodGet, "/v1/specs/{ref...}", s.handleGetSpec},
+		{http.MethodGet, "/v1/resolve/{ref...}", s.handleResolveRef},
+		{http.MethodPost, "/v1/hooks/wt/post-create", s.handleHookWTPostCreate},
+		{http.MethodPost, "/v1/hooks/wt/pre-remove", s.handleHookWTPreRemove},
+	}
+}
+
+// RegisteredRoutes returns the method and path pattern of every route registered on Handler().
+func (s *Server) RegisteredRoutes() []Route {
+	entries := s.routeTable()
+	out := make([]Route, len(entries))
+	for i, e := range entries {
+		out[i] = Route{Method: e.method, Pattern: e.pattern}
+	}
+	return out
+}
+
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /v1/status", s.handleStatus)
-	mux.HandleFunc("GET /v1/sandboxes/orphans", s.handleOrphanSandboxes)
-	mux.HandleFunc("GET /v1/models", s.handleModels)
-	mux.HandleFunc("GET /v1/templates", s.handleTemplates)
-	mux.HandleFunc("GET /v1/providers", s.handleProviders)
-	mux.HandleFunc("POST /v1/providers/keys", s.handleSaveProviderKeys)
-	mux.HandleFunc("POST /v1/web/login-nonce", s.handleMintWebLoginNonce)
-	mux.HandleFunc("GET /v1/sessions", s.handleListSessions)
-	mux.HandleFunc("GET /v1/external-sessions", s.handleListExternalSessions)
-	mux.HandleFunc("GET /v1/external-agents", s.handleListExternalAgents)
-	mux.HandleFunc("GET /v1/topology", s.handleGetTopology)
-	mux.HandleFunc("POST /v1/sessions", s.handleCreateSession)
-	mux.HandleFunc("POST /v1/sessions/import", s.handleImportSession)
-	mux.HandleFunc("POST /v1/sessions/exports/{staging_id}/confirm", s.handleConfirmExportSession)
-	mux.HandleFunc("GET /v1/sessions/{id}", s.handleInspectSession)
-	mux.HandleFunc("POST /v1/sessions/{id}/export", s.handleExportSession)
-	mux.HandleFunc("PATCH /v1/sessions/{id}", s.handlePatchSessionMeta)
-	mux.HandleFunc("PATCH /v1/sessions/{id}/config", s.handlePatchSessionConfig)
-	mux.HandleFunc("POST /v1/sessions/{id}/submissions", s.handleSubmit)
-	mux.HandleFunc("POST /v1/sessions/{id}/submissions/{subID}/steer", s.handleSteerSubmission)
-	mux.HandleFunc("POST /v1/sessions/{id}/submissions/{subID}/withdraw", s.handleWithdrawSubmission)
-	mux.HandleFunc("POST /v1/sessions/{id}/resume", s.handleResume)
-	mux.HandleFunc("POST /v1/sessions/{id}/cancel", s.handleCancel)
-	mux.HandleFunc("POST /v1/sessions/{id}/compact", s.handleCompact)
-	mux.HandleFunc("POST /v1/sessions/{id}/archive", s.handleArchive)
-	mux.HandleFunc("GET /v1/sessions/{id}/events", s.handleEventsSSE)
-	mux.HandleFunc("GET /v1/schedules", s.handleListSchedules)
-	mux.HandleFunc("POST /v1/schedules", s.handleAddSchedule)
-	mux.HandleFunc("DELETE /v1/schedules/{id}", s.handleDeleteSchedule)
-	mux.HandleFunc("GET /v1/agents", s.handleListAgents)
-	mux.HandleFunc("POST /v1/agents", s.handleRegisterAgent)
-	mux.HandleFunc("GET /v1/agents/{id}", s.handleGetAgent)
-	mux.HandleFunc("PATCH /v1/agents/{id}", s.handleUpdateExternalAgent)
-	mux.HandleFunc("POST /v1/agents/{id}/inbox", s.handleAgentInbox)
-	mux.HandleFunc("POST /v1/agents/{id}/steer", s.handleAgentSteer)
-	mux.HandleFunc("POST /v1/agents/{id}/wake", s.handleAgentWake)
-	mux.HandleFunc("POST /v1/agents/{id}/rollover", s.handleAgentRollover)
-	mux.HandleFunc("GET /v1/agents/{id}/sessions", s.handleListAgentSessions)
-	mux.HandleFunc("GET /v1/agents/{id}/logs", s.handleAgentLogs)
-	mux.HandleFunc("GET /v1/agents/{id}/events", s.handleAgentEventsSSE)
-	mux.HandleFunc("POST /v1/agents/{id}/prewarm", s.handleAgentPrewarm)
-	mux.HandleFunc("POST /v1/agents/{id}/keepalive", s.handleAgentKeepAlive)
-	mux.HandleFunc("DELETE /v1/agents/{id}/keepalive", s.handleAgentKeepAliveRelease)
-	mux.HandleFunc("POST /v1/agents/{id}/interrupt", s.handleAgentInterrupt)
-	mux.HandleFunc("POST /v1/agents/{id}/terminate", s.handleAgentTerminate)
-	mux.HandleFunc("POST /v1/agents/{id}/exec", s.handleAgentExec)
-	mux.HandleFunc("POST /v1/agents/{id}/shell", s.handleAgentShell)
-	mux.HandleFunc("POST /v1/agents/{id}/retire", s.handleRetireAgent)
-	mux.HandleFunc("GET /v1/agents/{id}/diff", s.handleDiffAgentWorkspace)
-	mux.HandleFunc("POST /v1/agents/{id}/promote", s.handlePromoteAgentWorkspace)
-	mux.HandleFunc("GET /v1/agents/{id}/rewind-points", s.handleAgentRewindPoints)
-	mux.HandleFunc("POST /v1/agents/{id}/rewind", s.handleAgentRewind)
-	mux.HandleFunc("POST /v1/agents/{id}/rewind/undo", s.handleAgentRewindUndo)
-	mux.HandleFunc("POST /v1/agents/{id}/hold", s.handleAcquireAgentHold)
-	mux.HandleFunc("POST /v1/agents/{id}/hold/heartbeat", s.handleHeartbeatAgentHold)
-	mux.HandleFunc("DELETE /v1/agents/{id}/hold", s.handleReleaseAgentHold)
-	mux.HandleFunc("POST /v1/agents/{id}/hold/release", s.handleReleaseAgentHold)
-	mux.HandleFunc("GET /v1/agents/{id}/tree", s.handleGetAgentTree)
-	mux.HandleFunc("POST /v1/agents/{id}/tags", s.handleAddAgentTag)
-	mux.HandleFunc("DELETE /v1/agents/{id}/tags/{tag...}", s.handleRemoveAgentTag)
-	mux.HandleFunc("POST /v1/agents/{id}/links", s.handleAddExternalLink)
-	mux.HandleFunc("DELETE /v1/agents/{id}/links/{linkID}", s.handleRemoveExternalLink)
-	mux.HandleFunc("GET /v1/tasks", s.handleListTasks)
-	mux.HandleFunc("POST /v1/tasks/{id}/cancel", s.handleCancelTask)
-	mux.HandleFunc("GET /v1/approvals", s.handleListApprovals)
-	mux.HandleFunc("POST /v1/approvals/{nonce}", s.handleResolveApproval)
-	mux.HandleFunc("GET /v1/specs", s.handleListSpecs)
-	mux.HandleFunc("POST /v1/specs/compile", s.handleCompileSpec)
-	mux.HandleFunc("GET /v1/specs/{ref...}", s.handleGetSpec)
-	mux.HandleFunc("GET /v1/resolve/{ref...}", s.handleResolveRef)
-	mux.HandleFunc("POST /v1/hooks/wt/post-create", s.handleHookWTPostCreate)
-	mux.HandleFunc("POST /v1/hooks/wt/pre-remove", s.handleHookWTPreRemove)
+	for _, e := range s.routeTable() {
+		mux.HandleFunc(e.method+" "+e.pattern, e.handler)
+	}
 	return s.rejectIngestTokens(s.derivePrincipalMiddleware(mux))
 }
 
@@ -3171,6 +3201,27 @@ func (c *Client) newRequest(ctx context.Context, method, path string, body io.Re
 	return req, nil
 }
 
+func (c *Client) decodeAPIError(resp *http.Response) error {
+	apiErr := &APIError{StatusCode: resp.StatusCode}
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8*1024))
+	trimmed := strings.TrimSpace(string(raw))
+	if len(raw) > 0 {
+		_ = json.Unmarshal(raw, apiErr)
+		if apiErr.Message == "" {
+			apiErr.Message = trimmed
+		}
+	}
+	if c.sockPath == "" && resp.StatusCode == http.StatusUnauthorized {
+		hint := "configure a Bearer token via YOKE_AUTH_TOKEN, YOKE_AUTH_TOKEN_FILE, or auth_token in ~/.config/yoke/config.toml (or omit --server to use the local Unix socket)"
+		if apiErr.Message == "" {
+			apiErr.Message = fmt.Sprintf("authentication required for TCP server %s: %s", c.base, hint)
+		} else if !strings.Contains(apiErr.Message, "YOKE_AUTH_TOKEN") {
+			apiErr.Message = fmt.Sprintf("%s (%s)", apiErr.Message, hint)
+		}
+	}
+	return apiErr
+}
+
 func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, respOut any) error {
 	var body io.Reader
 	if reqBody != nil {
@@ -3194,9 +3245,7 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, r
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
-		apiErr := &APIError{StatusCode: resp.StatusCode}
-		_ = json.NewDecoder(resp.Body).Decode(apiErr)
-		return apiErr
+		return c.decodeAPIError(resp)
 	}
 	if respOut != nil {
 		return json.NewDecoder(resp.Body).Decode(respOut)
@@ -3357,6 +3406,9 @@ func (c *Client) StreamEventsReady(ctx context.Context, sessionID string, onRead
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		if c.sockPath == "" && resp.StatusCode == http.StatusUnauthorized {
+			return c.decodeAPIError(resp)
+		}
 		return fmt.Errorf("SSE HTTP %d", resp.StatusCode)
 	}
 	if onReady != nil {
@@ -3696,9 +3748,7 @@ func (c *Client) StreamAgentEventsWithCursor(ctx context.Context, agentID, epoch
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		apiErr := &APIError{StatusCode: resp.StatusCode}
-		_ = json.NewDecoder(resp.Body).Decode(apiErr)
-		return apiErr
+		return c.decodeAPIError(resp)
 	}
 	if onReady != nil {
 		onReady()

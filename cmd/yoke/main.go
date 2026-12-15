@@ -103,9 +103,18 @@ func extractGlobalFlags(args []string) (string, []string) {
 	return server, rest
 }
 
+func newRemoteCLIClient(serverURL, authToken string) (*api.Client, error) {
+	srv := strings.TrimSpace(serverURL)
+	tok := strings.TrimSpace(authToken)
+	if tok == "" {
+		return nil, fmt.Errorf("TCP server %q requires an auth token: set YOKE_AUTH_TOKEN, YOKE_AUTH_TOKEN_FILE, or auth_token in ~/.config/yoke/config.toml (or omit --server to use the local Unix socket)", srv)
+	}
+	return api.NewRemoteClient(srv, tok), nil
+}
+
 func newClient(ctx context.Context, cfg config.Config) (*api.Client, error) {
 	if cfg.Server != "" {
-		return api.NewRemoteClient(cfg.Server, cfg.AuthToken), nil
+		return newRemoteCLIClient(cfg.Server, cfg.AuthToken)
 	}
 	if _, err := install.EnsureDaemonRunning(ctx, cfg); err != nil {
 		return nil, err
@@ -171,7 +180,7 @@ func run(args []string) error {
 		case "version", "--version", "-v", "-V":
 			fmt.Printf("yoke v%s (%s) %s/%s\n", strings.TrimPrefix(version, "v"), commit, runtime.GOOS, runtime.GOARCH)
 			return nil
-		case "web":
+		case "web", "ui":
 			return cmdWeb(args[1:])
 		case "models":
 			return cmdModels()
@@ -351,11 +360,18 @@ func cmdBots(verb string, args []string) error {
 }
 
 func cmdWeb(args []string) error {
+	if len(args) > 0 && args[0] == "login" {
+		args = args[1:]
+	}
 	fs := flag.NewFlagSet("web", flag.ContinueOnError)
 	openBrowser := fs.Bool("open", false, "Open the one-time login URL in your default browser")
+	noOpen := fs.Bool("no-open", false, "Print the one-time login URL without opening a browser")
 	asJSON := fs.Bool("json", false, "Output login URL and nonce metadata as JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unknown web subcommand %q (try: yoke web login [--open|--no-open] [--json])", fs.Arg(0))
 	}
 	cfg, err := config.Load("")
 	if err != nil {
@@ -420,7 +436,7 @@ func cmdWeb(args []string) error {
 		loginPath = "/ui/login?nonce=" + nonceResp.Nonce
 	}
 	loginURL := baseURL + loginPath
-	if *openBrowser {
+	if *openBrowser && !*noOpen {
 		var openCmd *exec.Cmd
 		switch runtime.GOOS {
 		case "darwin":
@@ -1247,7 +1263,10 @@ func cmdSessions(args []string) error {
 		if strings.TrimSpace(*sockFlag) != "" {
 			cli = api.NewClient(strings.TrimSpace(*sockFlag))
 		} else if cfg.Server != "" {
-			cli = api.NewRemoteClient(cfg.Server, cfg.AuthToken)
+			cli, err = newRemoteCLIClient(cfg.Server, cfg.AuthToken)
+			if err != nil {
+				return err
+			}
 		} else {
 			cli, err = newClient(ctx, cfg)
 			if err != nil {

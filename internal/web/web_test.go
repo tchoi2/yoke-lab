@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -151,12 +152,18 @@ func TestAPISocketAndWebSecurityGuards(t *testing.T) {
 	if !strings.Contains(html, `id="bot-cwd-input"`) {
 		t.Fatalf("expected New Bot modal to render editable bot-cwd-input directory field")
 	}
+	reCSRF := regexp.MustCompile(`window\.YOKE_UI_CSRF\s*=\s*"([0-9a-f]+)"`)
+	csrfMatch := reCSRF.FindStringSubmatch(html)
+	if len(csrfMatch) != 2 {
+		t.Fatalf("expected window.YOKE_UI_CSRF in rendered Web UI HTML")
+	}
 	noRedirectClient := &http.Client{
 		Jar:           jar,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	customBotRepo := filepath.Join(tmp, "custom-bots", "ops-cos")
 	botForm := url.Values{
+		"ui_csrf":  {csrfMatch[1]},
 		"is_bot":   {"1"},
 		"template": {"chief-of-staff"},
 		"title":    {"Ops Chief"},
@@ -246,15 +253,15 @@ func TestAuthRequiredForNonLoopback(t *testing.T) {
 		{"8.8.8.8:5555", false},
 	}
 	for _, c := range cases {
-		if got := s.isTrustedIP(c.addr); got != c.want {
-			t.Errorf("isTrustedIP(%s)=%v want %v", c.addr, got, c.want)
+		if got := s.isLoopbackOrTrustedCIDR(c.addr); got != c.want {
+			t.Errorf("isLoopbackOrTrustedCIDR(%s)=%v want %v", c.addr, got, c.want)
 		}
 	}
 
 	_, n, _ := net.ParseCIDR("100.64.0.0/10")
 	s.cidrs = []*net.IPNet{n}
-	if !s.isTrustedIP("100.101.1.2:5555") {
-		t.Errorf("explicit trusted_cidrs must still be honoured")
+	if !s.isLoopbackOrTrustedCIDR("100.101.1.2:5555") {
+		t.Errorf("explicit trusted_cidrs must still be recognized for remote IP gate")
 	}
 }
 

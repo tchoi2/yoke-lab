@@ -912,7 +912,7 @@ func runViewShellExec(args []string) error {
 
 func newViewC5Client(ctx context.Context, cfg config.Config, serverURL, socketPath string, allowLocalFallback bool) (*api.Client, error) {
 	if serverURL != "" {
-		return api.NewRemoteClient(serverURL, cfg.AuthToken), nil
+		return newRemoteCLIClient(serverURL, cfg.AuthToken)
 	}
 	if socketPath != "" {
 		return api.NewClient(socketPath), nil

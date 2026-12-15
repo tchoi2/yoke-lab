@@ -177,6 +177,7 @@ func TestCmdSessionsCreateKindAndParent(t *testing.T) {
 	t.Setenv("HOME", tmp)
 	t.Setenv("YOKE_HOME", tmp)
 	t.Setenv("YOKE_SERVER", ts.URL)
+	t.Setenv("YOKE_AUTH_TOKEN", "test-cli-token")
 
 	// Invalid --kind rejected.
 	if err := run([]string{"sessions", "create", "--kind", "bogus", "--cwd", tmp}); err == nil {

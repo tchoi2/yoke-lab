@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -102,10 +103,23 @@ func TestWebUIAndTUISessionSync(t *testing.T) {
 	}
 	_ = respLogin.Body.Close()
 
+	respHome, err := httpClient.Get(ts.URL + "/")
+	if err != nil || respHome.StatusCode != http.StatusOK {
+		t.Fatalf("GET / after login failed: %v / %v", respHome, err)
+	}
+	homeBody, _ := io.ReadAll(respHome.Body)
+	_ = respHome.Body.Close()
+	csrfMatch := regexp.MustCompile(`window\.YOKE_UI_CSRF\s*=\s*"([0-9a-f]+)"`).FindSubmatch(homeBody)
+	if len(csrfMatch) != 2 {
+		t.Fatalf("expected window.YOKE_UI_CSRF in signed-in Web UI HTML")
+	}
+	csrfTok := string(csrfMatch[1])
+
 	createForm := url.Values{
-		"id":    {"web-proj"},
-		"title": {"Web Created Project"},
-		"cwd":   {tmp},
+		"ui_csrf": {csrfTok},
+		"id":      {"web-proj"},
+		"title":   {"Web Created Project"},
+		"cwd":     {tmp},
 	}
 	reqCreate, _ := http.NewRequest(http.MethodPost, ts.URL+"/ui/sessions/create", strings.NewReader(createForm.Encode()))
 	reqCreate.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -121,6 +135,7 @@ func TestWebUIAndTUISessionSync(t *testing.T) {
 
 	// 2. Park a note in that session via the Web UI
 	parkForm := url.Values{
+		"ui_csrf": {csrfTok},
 		"content": {"remember web note"},
 		"mode":    {"park"},
 	}

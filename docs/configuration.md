@@ -25,29 +25,44 @@ yoke reads settings from four places. Later sources override earlier ones:
 
 | Setting | Config key | Env | Default | Notes |
 |---|---|---|---|---|
-| Auth token | `auth_token` | `YOKE_AUTH_TOKEN` | unset | Accepted as `Authorization: Bearer`, the `yoke_auth` cookie, or `?token=`. Remote CLI clients send it as Bearer. |
-| Trusted CIDRs | `trusted_cidrs` | — | `[]` | Clients in these ranges skip the token for standard endpoints. Loopback is always trusted for standard endpoints. LAN and Tailscale ranges are not trusted implicitly. **Exception:** `/v1/agents/{id}/exec` and `/v1/agents/{id}/shell` ALWAYS require a Bearer token over TCP (see below). |
-| Allowed `Host` headers | `allowed_hosts` | — | `localhost`, `127.0.0.1`, `::1` | Guards against DNS rebinding. The machine hostname, `<hostname>.lan`, the listen IP and any private or Tailscale IP literal are also accepted. Add a full Tailscale name (`host.tailnet.ts.net`) here to use it. |
+| Auth token | `auth_token` | `YOKE_AUTH_TOKEN`, `YOKE_AUTH_TOKEN_FILE` | unset | Required for CLI `--server` / `YOKE_SERVER` and non-browser TCP API calls via `Authorization: Bearer <token>`. `YOKE_AUTH_TOKEN_FILE` must point to a `0600` regular file. |
+| Trusted CIDRs | `trusted_cidrs` | -- | `[]` | Allows clients in these ranges to reach the sign-in page and static assets when `auth_token` is unset. Never bypasses `/v1/*` or data-rendering `/ui/*` authentication. |
+| Allowed `Host` headers | `allowed_hosts` | -- | `localhost`, `127.0.0.1`, `::1` | Guards against DNS rebinding. The machine hostname, `<hostname>.lan`, the listen IP and any private or Tailscale IP literal are also accepted. Add a full Tailscale name (`host.tailnet.ts.net`) here to use it. |
 
-### TCP authentication for `/v1/agents/{id}/exec` and `/v1/agents/{id}/shell`
+### Accessing the Web UI (`yoke web login` / `yoke ui`)
 
-The operator escape-hatch endpoints (`POST /v1/agents/{id}/exec` and `POST /v1/agents/{id}/shell`) enforce stricter authentication than general API routes:
+Loopback TCP connections are never implicitly trusted. To sign in from a browser on the same machine without pasting an API token:
 
-- **Over TCP (including loopback `127.0.0.1`/`::1` and any `trusted_cidrs`):** requests **strictly require** a valid `Authorization: Bearer <token>` header matching the daemon's configured `auth_token` (`YOKE_AUTH_TOKEN`). Loopback and `trusted_cidrs` do **not** bypass token verification on these endpoints, and if the daemon has no `auth_token` configured, TCP `exec`/`shell` requests fail closed.
-- **Over the local Unix socket (`api.sock`):** local CLI calls authenticate via kernel `SO_PEERCRED` (peer UID/PID) without requiring a TCP Bearer token.
+```sh
+yoke web login          # prints a single-use 60s login URL (alias: yoke ui)
+yoke web login --open   # prints and opens the login URL in your default browser
+```
 
-Configure the client-side token for `--server` / `YOKE_SERVER` calls in any of three ways:
+`yoke web login` authenticates to the local Unix socket (`api.sock`, mode `0600`, verified by peer UID, refusing agent processes), mints a single-use nonce URL (`http://127.0.0.1:7070/ui/login?nonce=...`), and exchanges it for an `HttpOnly`, `SameSite=Strict` `yoke_ui_session` cookie paired with a per-session `X-Yoke-UI-CSRF` header for mutations. Static assets (`/static/*`) and the zero-data sign-in page on `GET /` remain public; every `/v1/*` route and data-rendering `/ui/*` route requires authentication.
 
-1. **Environment variable (highest precedence):**
+### TCP API authentication (`--server` / `YOKE_SERVER`)
+
+Every `/v1/*` route over TCP (including loopback `127.0.0.1`/`::1` and any `trusted_cidrs`) requires either a valid `Authorization: Bearer <token>` header or a signed-in human Web UI session cookie (plus `X-Yoke-UI-CSRF` on non-GET requests). Sensitive control-plane routes (`/v1/approvals/*`, `/v1/schedules/*`, `/v1/providers/keys`, `/v1/web/login-nonce`, `/v1/sessions/*/export`, `/v1/sessions/exports/*/confirm`, `/v1/sessions/import`, `/v1/agents/*/exec`, `/v1/agents/*/shell`, `/v1/agents/*/rewind*`) strictly require the configured `Authorization: Bearer <auth_token>` over TCP and fail closed if `auth_token` is unset.
+
+Local CLI calls without `--server` / `YOKE_SERVER` talk over the private Unix socket (`api.sock`) authenticated by kernel `SO_PEERCRED` (peer UID/PID) without requiring a TCP token.
+
+Configure the client-side token for `--server` / `YOKE_SERVER` calls in any of four ways:
+
+1. **Token file (highest precedence, mode `0600` required):**
+   ```sh
+   export YOKE_AUTH_TOKEN_FILE="$HOME/.config/yoke/auth_token"
+   yoke --server http://127.0.0.1:7070 sessions ls
+   ```
+2. **Environment variable:**
    ```sh
    export YOKE_AUTH_TOKEN="your-daemon-token"
    yoke --server http://127.0.0.1:7070 agents exec <agent-id> -- uname -a
    ```
-2. **Global config file (`~/.config/yoke/config.toml`):**
+3. **Global config file (`~/.config/yoke/config.toml`):**
    ```toml
    auth_token = "your-daemon-token"
    ```
-3. **Named remote server (`[[remote_servers]]` in `~/.config/yoke/config.toml`):**
+4. **Named remote server (`[[remote_servers]]` in `~/.config/yoke/config.toml`):**
    ```toml
    [[remote_servers]]
    name = "staging"

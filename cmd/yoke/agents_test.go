@@ -77,6 +77,7 @@ func TestCmdAgentsDispatchesAgainstRemoteServer(t *testing.T) {
 	t.Setenv("HOME", tmp)
 	t.Setenv("YOKE_HOME", tmp)
 	t.Setenv("YOKE_SERVER", ts.URL)
+	t.Setenv("YOKE_AUTH_TOKEN", "test-cli-token")
 
 	for _, argv := range [][]string{
 		{"agents", "ls"},
@@ -197,6 +198,7 @@ func TestCmdAgentsRegisterUpdateRetireAndFilter(t *testing.T) {
 	t.Setenv("HOME", tmp)
 	t.Setenv("YOKE_HOME", tmp)
 	t.Setenv("YOKE_SERVER", ts.URL)
+	t.Setenv("YOKE_AUTH_TOKEN", "test-cli-token")
 
 	if err := run([]string{
 		"agents", "register",

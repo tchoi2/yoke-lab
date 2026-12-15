@@ -239,6 +239,7 @@ func TestCmdAgentsSpawnDiffPromoteInspectAndStatus(t *testing.T) {
 	t.Setenv("HOME", tmp)
 	t.Setenv("YOKE_HOME", tmp)
 	t.Setenv("YOKE_SERVER", ts.URL)
+	t.Setenv("YOKE_AUTH_TOKEN", "test-cli-token")
 
 	// 1. yoke agents spawn (human-readable + --json)
 	out, err := captureStdout(t, func() error {

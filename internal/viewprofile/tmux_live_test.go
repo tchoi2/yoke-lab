@@ -58,7 +58,7 @@ func isolatedTmuxEnv(tmpHome string) []string {
 			continue
 		}
 		switch k {
-		case "TMUX", "TMUX_PANE", "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "YOKE_HOME", "YOKE_CONFIG", "YOKE_SOCKET", "YOKE_SERVER":
+		case "TMUX", "TMUX_PANE", "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "YOKE_HOME", "YOKE_CONFIG", "YOKE_SOCKET", "YOKE_SERVER", "YOKE_AUTH_TOKEN", "YOKE_AUTH_TOKEN_FILE":
 			continue
 		default:
 			env = append(env, kv)
@@ -69,6 +69,7 @@ func isolatedTmuxEnv(tmpHome string) []string {
 		"XDG_CONFIG_HOME="+filepath.Join(tmpHome, "config"),
 		"XDG_DATA_HOME="+filepath.Join(tmpHome, "data"),
 		"YOKE_HOME="+filepath.Join(tmpHome, "yoke-home"),
+		"YOKE_AUTH_TOKEN=test-viewprofile-token",
 		"SHELL=/bin/sh",
 	)
 	return env
