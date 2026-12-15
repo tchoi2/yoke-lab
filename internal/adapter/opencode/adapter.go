@@ -414,23 +414,25 @@ type activeTurn struct {
 	doneCh     chan turnDone
 	finishedCh chan struct{}
 	finishOnce sync.Once
+	cancelCh   chan struct{}
 
-	canceled        bool
-	interrupted     bool
-	finalizing      bool
-	sawProgress     bool
-	model           string
-	provider        string
-	lastText        string
-	textBuf         strings.Builder
-	textKey         string
-	sawDeltaForKey  bool
-	turnErr         string
-	usage           usageAcc
-	toolNames       map[string]string
-	emittedToolCall map[string]bool
-	emittedToolRes  map[string]bool
-	startedAt       time.Time
+	canceled         bool
+	interrupted      bool
+	finalizing       bool
+	promptDispatched bool
+	sawProgress      bool
+	model            string
+	provider         string
+	lastText         string
+	textBuf          strings.Builder
+	textKey          string
+	sawDeltaForKey   bool
+	turnErr          string
+	usage            usageAcc
+	toolNames        map[string]string
+	emittedToolCall  map[string]bool
+	emittedToolRes   map[string]bool
+	startedAt        time.Time
 }
 
 func (t *activeTurn) markFinished() {
@@ -977,6 +979,7 @@ func (a *Adapter) RunTask(ctx context.Context, req adapter.RunTaskReq, sink adap
 			sink:            sink,
 			doneCh:          doneCh,
 			finishedCh:      make(chan struct{}),
+			cancelCh:        make(chan struct{}),
 			model:           w.policy.Model,
 			startedAt:       a.now(),
 			toolNames:       make(map[string]string),
@@ -1013,6 +1016,68 @@ func (a *Adapter) RunTask(ctx context.Context, req adapter.RunTaskReq, sink adap
 				"idempotency_key": req.IdempotencyKey,
 			},
 		})
+	}
+
+	// Re-check stream readiness atomically right before posting the prompt so an idle SSE
+	// drop occurring between turn reservation (or turn.started emission) and PostPrompt
+	// reconnects cleanly rather than aborting the turn before any prompt is sent.
+	for {
+		w.mu.Lock()
+		if w.closed || w.currentTask != turn {
+			w.mu.Unlock()
+			select {
+			case res := <-doneCh:
+				return res.outcome, res.err
+			default:
+				return adapter.TaskOutcome{}, adapter.ErrNotAwake
+			}
+		}
+		if turn.canceled {
+			w.mu.Unlock()
+			if !w.cancelPreDispatchTurn(turn, context.Canceled) {
+				res := <-doneCh
+				return res.outcome, res.err
+			}
+			return adapter.TaskOutcome{
+				Status:          adapter.TaskCanceled,
+				TurnSeq:         turnSeq,
+				NativeSessionID: w.getNativeSessionID(),
+				Error:           context.Canceled.Error(),
+			}, context.Canceled
+		}
+		if !w.streamConnected {
+			readyCh := w.streamReadyCh
+			w.mu.Unlock()
+			select {
+			case <-readyCh:
+				continue
+			case res := <-doneCh:
+				return res.outcome, res.err
+			case <-w.exitedCh:
+				select {
+				case res := <-doneCh:
+					return res.outcome, res.err
+				default:
+					return adapter.TaskOutcome{}, adapter.ErrNotAwake
+				}
+			case <-turn.cancelCh:
+				continue
+			case <-ctx.Done():
+				if !w.cancelPreDispatchTurn(turn, ctx.Err()) {
+					res := <-doneCh
+					return res.outcome, res.err
+				}
+				return adapter.TaskOutcome{
+					Status:          adapter.TaskCanceled,
+					TurnSeq:         turnSeq,
+					NativeSessionID: w.getNativeSessionID(),
+					Error:           ctx.Err().Error(),
+				}, ctx.Err()
+			}
+		}
+		turn.promptDispatched = true
+		w.mu.Unlock()
+		break
 	}
 
 	postCtx, postCancel := context.WithCancel(w.streamCtx)
@@ -1055,8 +1120,9 @@ func (a *Adapter) RunTask(ctx context.Context, req adapter.RunTaskReq, sink adap
 			}
 		case <-ctx.Done():
 			w.mu.Lock()
-			if w.currentTask == turn {
+			if w.currentTask == turn && !turn.canceled {
 				turn.canceled = true
+				close(turn.cancelCh)
 			}
 			w.mu.Unlock()
 
@@ -1116,6 +1182,56 @@ func (w *worker) failTurnIfMatches(turn *activeTurn, err error) bool {
 			Trusted:       true,
 			Payload: map[string]any{
 				"reason": "post_prompt_failed",
+				"error":  safeErr,
+			},
+		})
+	}
+
+	w.mu.Lock()
+	if w.currentTask == turn {
+		w.turnActive = false
+		w.currentTask = nil
+	}
+	clear(w.pendingPerms)
+	w.mu.Unlock()
+	turn.markFinished()
+	return true
+}
+
+func (w *worker) cancelPreDispatchTurn(turn *activeTurn, err error) bool {
+	w.mu.Lock()
+	if w.currentTask != turn || turn.finalizing {
+		w.mu.Unlock()
+		return false
+	}
+	turn.finalizing = true
+	if !turn.canceled {
+		turn.canceled = true
+		close(turn.cancelCh)
+	}
+	nativeSID := w.nativeSessionID
+	sink := turn.sink
+	taskID := turn.taskID
+	sessionID := turn.sessionID
+	turnSeq := turn.turnSeq
+	w.mu.Unlock()
+
+	safeErr := sanitizeSecret(err.Error(), w.serverPassword)
+	if sink != nil {
+		sink.EmitEvent(adapter.Event{
+			SchemaVersion: adapter.SchemaVersionC6,
+			Timestamp:     w.adapter.now(),
+			Layer:         adapter.LayerLifecycle,
+			Type:          "task.canceled",
+			AgentID:       w.agentID,
+			TaskID:        taskID,
+			SessionID:     sessionID,
+			TurnSeq:       turnSeq,
+			Harness:       HarnessID,
+			NativeRef:     nativeSID,
+			Trusted:       true,
+			Payload: map[string]any{
+				"reason": "canceled_before_dispatch",
 				"error":  safeErr,
 			},
 		})
@@ -1240,7 +1356,10 @@ func (a *Adapter) CancelTask(ctx context.Context, agentID, taskID string) error 
 		w.mu.Unlock()
 		return nil
 	}
-	w.currentTask.canceled = true
+	if !w.currentTask.canceled {
+		w.currentTask.canceled = true
+		close(w.currentTask.cancelCh)
+	}
 	turnSeq := w.turnSeq
 	w.mu.Unlock()
 
@@ -1695,25 +1814,28 @@ func (w *worker) runEventLoop(initialStream *EventStream) {
 	for {
 		ev, err := es.NextEvent()
 		if err != nil {
-			_ = es.Close()
-
 			var newReady chan struct{}
 			w.mu.Lock()
 			closed := w.closed
-			active := w.turnActive
-			if !closed && w.streamCtx.Err() == nil && !active && !(w.standaloneSrv != nil && w.standaloneSrv.Exited()) {
+			midTurn := w.turnActive && (w.currentTask == nil || w.currentTask.promptDispatched)
+			standaloneExited := w.standaloneSrv != nil && w.standaloneSrv.Exited()
+			if w.activeStream == es {
+				w.activeStream = nil
+			}
+			if !closed && w.streamCtx.Err() == nil && !midTurn && !standaloneExited {
 				w.streamConnected = false
 				newReady = make(chan struct{})
 				w.streamReadyCh = newReady
-				w.activeStream = nil
 			}
 			w.mu.Unlock()
+
+			_ = es.Close()
 
 			if closed || w.streamCtx.Err() != nil {
 				break
 			}
 
-			if active || (w.standaloneSrv != nil && w.standaloneSrv.Exited()) {
+			if midTurn || standaloneExited {
 				if !errors.Is(err, io.EOF) {
 					loopErr = err
 				} else {
@@ -1761,6 +1883,12 @@ func (w *worker) runEventLoop(initialStream *EventStream) {
 	w.mu.Lock()
 	w.closed = true
 	w.exitErr = loopErr
+	crashedTurn := w.currentTask
+	if crashedTurn != nil && !crashedTurn.finalizing {
+		crashedTurn.finalizing = true
+	} else {
+		crashedTurn = nil
+	}
 	w.mu.Unlock()
 
 	w.streamCancel()
@@ -1774,13 +1902,9 @@ func (w *worker) runEventLoop(initialStream *EventStream) {
 
 	w.mu.Lock()
 	clear(w.pendingPerms)
-	crashedTurn := w.currentTask
 	var crashedCanceled bool
-	if crashedTurn != nil && !crashedTurn.finalizing {
-		crashedTurn.finalizing = true
+	if crashedTurn != nil {
 		crashedCanceled = crashedTurn.canceled
-	} else {
-		crashedTurn = nil
 	}
 	w.turnActive = false
 	w.currentTask = nil

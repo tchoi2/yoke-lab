@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1402,7 +1403,18 @@ func TestIdleSSEReconnectGatesRunTaskAndNeverMissesEvents(t *testing.T) {
 
 	var mu sync.Mutex
 	eventCalls := 0
+	dropFirst := make(chan struct{})
+	var dropFirstOnce sync.Once
+	closeDropFirst := func() { dropFirstOnce.Do(func() { close(dropFirst) }) }
+
+	secondEntered := make(chan struct{})
+	allowSecond := make(chan struct{})
+	var allowSecondOnce sync.Once
+	closeAllowSecond := func() { allowSecondOnce.Do(func() { close(allowSecond) }) }
+
 	secondConnected := make(chan struct{})
+	var promptBeforeSecond atomic.Bool
+
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/event" {
 			mu.Lock()
@@ -1416,17 +1428,34 @@ func TestIdleSSEReconnectGatesRunTaskAndNeverMissesEvents(t *testing.T) {
 				if f, ok := w.(http.Flusher); ok {
 					f.Flush()
 				}
-				time.Sleep(30 * time.Millisecond)
+				select {
+				case <-dropFirst:
+				case <-r.Context().Done():
+				}
 				return
 			}
 			if callNum == 2 {
-				time.Sleep(80 * time.Millisecond)
+				close(secondEntered)
+				select {
+				case <-allowSecond:
+				case <-r.Context().Done():
+					return
+				}
 				close(secondConnected)
+			}
+		}
+		if strings.HasSuffix(r.URL.Path, "/prompt") {
+			select {
+			case <-secondConnected:
+			default:
+				promptBeforeSecond.Store(true)
 			}
 		}
 		srv.Handler().ServeHTTP(w, r)
 	}))
 	t.Cleanup(func() {
+		closeDropFirst()
+		closeAllowSecond()
 		srv.Close()
 		ts.CloseClientConnections()
 		ts.Close()
@@ -1443,16 +1472,165 @@ func TestIdleSSEReconnectGatesRunTaskAndNeverMissesEvents(t *testing.T) {
 		t.Fatalf("StartOrWake: %v", err)
 	}
 
-	time.Sleep(50 * time.Millisecond)
-	out, err := env.adp.RunTask(ctx, adapter.RunTaskReq{
-		AgentID: "agent-reconn",
-		TaskID:  "tsk-reconn",
-		Prompt:  "REMEMBER:AFTER-RECONNECT",
-	}, nil)
-	if err != nil || out.Status != adapter.TaskCompleted || !strings.Contains(out.Report, "AFTER-RECONNECT") {
-		t.Fatalf("RunTask across idle SSE reconnect failed: out=%+v err=%v", out, err)
+	// Deterministically drop the idle SSE stream after StartOrWake returns, then wait
+	// until the worker has entered idle reconnect (streamConnected == false) before
+	// invoking RunTask.
+	closeDropFirst()
+	select {
+	case <-secondEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for idle SSE reconnect attempt")
 	}
 
+	type runRes struct {
+		out adapter.TaskOutcome
+		err error
+	}
+	runDone := make(chan runRes, 1)
+	go func() {
+		out, err := env.adp.RunTask(ctx, adapter.RunTaskReq{
+			AgentID: "agent-reconn",
+			TaskID:  "tsk-reconn",
+			Prompt:  "REMEMBER:AFTER-RECONNECT",
+		}, nil)
+		runDone <- runRes{out: out, err: err}
+	}()
+
+	// Verify RunTask stays gated while the second SSE connection is still pending.
+	select {
+	case res := <-runDone:
+		t.Fatalf("RunTask returned before SSE reconnect completed: out=%+v err=%v", res.out, res.err)
+	case <-time.After(30 * time.Millisecond):
+	}
+	if promptBeforeSecond.Load() {
+		t.Fatalf("RunTask posted /prompt before second SSE connection was established")
+	}
+
+	closeAllowSecond()
+
+	var res runRes
+	select {
+	case res = <-runDone:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for RunTask after SSE reconnect")
+	}
+	if res.err != nil || res.out.Status != adapter.TaskCompleted || !strings.Contains(res.out.Report, "AFTER-RECONNECT") {
+		t.Fatalf("RunTask across idle SSE reconnect failed: out=%+v err=%v", res.out, res.err)
+	}
+
+	select {
+	case <-secondConnected:
+	default:
+		t.Fatalf("expected second SSE connection to have been established")
+	}
+	if promptBeforeSecond.Load() {
+		t.Fatalf("RunTask posted /prompt before second SSE connection was established")
+	}
+}
+
+func TestIdleSSEDropDuringPreDispatchReconnectsCleanly(t *testing.T) {
+	srv, _ := fakeopencode.NewServer(fakeopencode.Options{StateDir: t.TempDir()})
+
+	var mu sync.Mutex
+	eventCalls := 0
+	dropFirst := make(chan struct{})
+	var dropFirstOnce sync.Once
+	closeDropFirst := func() { dropFirstOnce.Do(func() { close(dropFirst) }) }
+
+	secondEntered := make(chan struct{})
+	allowSecond := make(chan struct{})
+	var allowSecondOnce sync.Once
+	closeAllowSecond := func() { allowSecondOnce.Do(func() { close(allowSecond) }) }
+
+	secondConnected := make(chan struct{})
+	var promptBeforeSecond atomic.Bool
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/event" {
+			mu.Lock()
+			eventCalls++
+			callNum := eventCalls
+			mu.Unlock()
+			if callNum == 1 {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("data: {\"id\":\"evt_0\",\"type\":\"server.connected\",\"data\":{}}\n\n"))
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
+				select {
+				case <-dropFirst:
+				case <-r.Context().Done():
+				}
+				return
+			}
+			if callNum == 2 {
+				close(secondEntered)
+				select {
+				case <-allowSecond:
+				case <-r.Context().Done():
+					return
+				}
+				close(secondConnected)
+			}
+		}
+		if strings.HasSuffix(r.URL.Path, "/prompt") {
+			select {
+			case <-secondConnected:
+			default:
+				promptBeforeSecond.Store(true)
+			}
+		}
+		srv.Handler().ServeHTTP(w, r)
+	}))
+	t.Cleanup(func() {
+		closeDropFirst()
+		closeAllowSecond()
+		srv.Close()
+		ts.CloseClientConnections()
+		ts.Close()
+	})
+
+	env := newTestEnv(t, func(cfg *Config) { cfg.ServerURL = ts.URL })
+	ctx := context.Background()
+
+	if _, err := env.adp.StartOrWake(ctx, adapter.StartOrWakeReq{
+		AgentID: "agent-predispatch",
+		WorkDir: env.dir,
+		Policy:  env.policy(),
+	}); err != nil {
+		t.Fatalf("StartOrWake: %v", err)
+	}
+
+	// Trigger the idle SSE drop inside turn.started (after turn reservation, before PostPrompt).
+	out, err := env.adp.RunTask(ctx, adapter.RunTaskReq{
+		AgentID: "agent-predispatch",
+		TaskID:  "tsk-predispatch",
+		Prompt:  "REMEMBER:PRE-DISPATCH-RECONNECT",
+	}, adapter.CallbackSink{
+		OnEvent: func(ev adapter.Event) {
+			if ev.Type == "turn.started" {
+				closeDropFirst()
+				select {
+				case <-secondEntered:
+				case <-time.After(5 * time.Second):
+					t.Errorf("timed out waiting for pre-dispatch SSE reconnect")
+					closeAllowSecond()
+					return
+				}
+				go func() {
+					time.Sleep(20 * time.Millisecond)
+					closeAllowSecond()
+				}()
+			}
+		},
+	})
+	if err != nil || out.Status != adapter.TaskCompleted || !strings.Contains(out.Report, "PRE-DISPATCH-RECONNECT") {
+		t.Fatalf("RunTask across pre-dispatch SSE reconnect failed: out=%+v err=%v", out, err)
+	}
+	if promptBeforeSecond.Load() {
+		t.Fatalf("RunTask posted /prompt before second SSE connection was established")
+	}
 	select {
 	case <-secondConnected:
 	default:
