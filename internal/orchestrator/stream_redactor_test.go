@@ -3203,3 +3203,669 @@ func TestStreamSecretRedactor_MaxAgentHeldBytes256KiB(t *testing.T) {
 		}
 	}
 }
+
+func overflowFillEvents(mode string, active bool) []AgentStreamEvent {
+	switch mode {
+	case "carry":
+		evs := make([]AgentStreamEvent, 0, maxOpenStreamBuffers)
+		for i := 1; i <= maxOpenStreamBuffers; i++ {
+			evs = append(evs, AgentStreamEvent{
+				Type:   StreamEventToolChunk,
+				CallID: fmt.Sprintf("fill_%d", i),
+				Text:   "x",
+			})
+		}
+		return evs
+	case "tomb":
+		txt := "x"
+		if active {
+			txt = "export API_KEY="
+		}
+		total := maxStreamTombstones + 200
+		evs := make([]AgentStreamEvent, 0, total)
+		for i := 1; i <= total; i++ {
+			evs = append(evs, AgentStreamEvent{
+				Type:   StreamEventToolChunk,
+				CallID: fmt.Sprintf("fill_%d", i),
+				Text:   txt,
+			})
+		}
+		return evs
+	case "bytes":
+		evs := make([]AgentStreamEvent, 0, 641)
+		pad500 := strings.Repeat("a", 500)
+		for i := 1; i <= 640; i++ {
+			evs = append(evs, AgentStreamEvent{
+				Type:   StreamEventToolChunk,
+				CallID: fmt.Sprintf("fill_%d", i),
+				Text:   pad500,
+			})
+		}
+		evs = append(evs, AgentStreamEvent{
+			Type:   StreamEventToolChunk,
+			CallID: "fill_big",
+			Text:   strings.Repeat("b", 15000),
+		})
+		return evs
+	default:
+		panic("unknown overflow fill mode: " + mode)
+	}
+}
+
+func runStreamOverflowCutSweep(t *testing.T, in string, cuts []int, mode string, fill []AgentStreamEvent) map[int]string {
+	t.Helper()
+	// Batch cuts into groups of <= 48 distinct CallIDs (strictly < maxOpenStreamBuffers)
+	// so every cut starts un-evicted, then ONE overflow flood evicts/fail-closes the whole
+	// batch identically while keeping runtime fast even under -race.
+	results := make(map[int]string, len(cuts))
+	const batchSize = 48
+	for start := 0; start < len(cuts); start += batchSize {
+		end := start + batchSize
+		if end > len(cuts) {
+			end = len(cuts)
+		}
+		batch := cuts[start:end]
+		r := newStreamSecretRedactor()
+		var out []AgentStreamEvent
+		for _, cut := range batch {
+			out = append(out, r.Process(AgentStreamEvent{
+				Type:   StreamEventToolChunk,
+				CallID: fmt.Sprintf("cut_%d", cut),
+				Text:   in[:cut],
+			})...)
+		}
+		for _, ev := range fill {
+			out = append(out, r.Process(ev)...)
+		}
+		if mode == "tomb" && !r.tombstoneOverflowed {
+			t.Fatalf("mode=tomb expected tombstoneOverflowed=true after fill")
+		}
+		if mode == "bytes" {
+			if held := r.totalHeldBytes(); held > maxAgentHeldBytes {
+				t.Fatalf("mode=bytes exceeded maxAgentHeldBytes: %d > %d", held, maxAgentHeldBytes)
+			}
+			for _, cut := range batch {
+				k := streamDeltaKey{evType: StreamEventToolChunk, callID: fmt.Sprintf("cut_%d", cut)}
+				if ts, ok := r.tombstones[k]; ok && ts.hold == holdNone && len(ts.carry) > 0 {
+					t.Fatalf("mode=bytes cut=%d carry tombstone was not fail-closed", cut)
+				}
+			}
+		}
+		for _, cut := range batch {
+			cid := fmt.Sprintf("cut_%d", cut)
+			out = append(out, r.Process(AgentStreamEvent{Type: StreamEventToolChunk, CallID: cid, Text: in[cut:]})...)
+			out = append(out, r.Process(AgentStreamEvent{Type: StreamEventToolEnd, CallID: cid})...)
+		}
+		out = append(out, r.Process(AgentStreamEvent{Type: StreamEventRunEnd})...)
+		out = append(out, r.Flush()...)
+
+		builders := make(map[string]*strings.Builder, len(batch))
+		for _, ev := range out {
+			if ev.Type == StreamEventToolChunk && strings.HasPrefix(ev.CallID, "cut_") {
+				b := builders[ev.CallID]
+				if b == nil {
+					b = &strings.Builder{}
+					builders[ev.CallID] = b
+				}
+				b.WriteString(ev.Text)
+			}
+		}
+		for _, cut := range batch {
+			cid := fmt.Sprintf("cut_%d", cut)
+			if b := builders[cid]; b != nil {
+				results[cut] = b.String()
+			} else {
+				results[cut] = ""
+			}
+		}
+	}
+	return results
+}
+
+func TestStreamSecretRedactor_OverflowFailCloseCarryAndAuthNewline(t *testing.T) {
+	const sec = "hunter2Xk7PlmQzR5"
+
+	t.Run("failCloseCarry_never_emits_last_line", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			carry    string
+			wantText string
+			wantHold holdKind
+		}{
+			{
+				name:     "single_quoted_multiword_no_newline",
+				carry:    "run --password '" + sec + " with space'",
+				wantText: "[redacted]",
+				wantHold: holdInVal,
+			},
+			{
+				name:     "double_quoted_multiword_no_newline",
+				carry:    `run --password "` + sec + ` sp"`,
+				wantText: "[redacted]",
+				wantHold: holdInVal,
+			},
+			{
+				name:     "json_quoted_multiword_no_newline",
+				carry:    `{"api_key":"` + sec + ` with sp"}`,
+				wantText: "[redacted]",
+				wantHold: holdInVal,
+			},
+			{
+				name:     "multiline_emits_only_complete_prior_lines",
+				carry:    "safe prior line\nrun --password '" + sec + " with space'",
+				wantText: "safe prior line\n[redacted]",
+				wantHold: holdInVal,
+			},
+			{
+				name:     "pem_prefix_with_prior_line",
+				carry:    "key follows:\n-----",
+				wantText: "key follows:\n[redacted]",
+				wantHold: holdInPEM,
+			},
+			{
+				name:     "pem_prefix_same_line_emits_only_redacted",
+				carry:    "prefix --password '" + sec + " with -----",
+				wantText: "[redacted]",
+				wantHold: holdInPEM,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				ev, emit, nextTS := failCloseCarry([]byte(tc.carry), true, AgentStreamEvent{Type: StreamEventToolChunk, CallID: "c0"})
+				if !emit {
+					t.Fatalf("expected emitted event for %q", tc.carry)
+				}
+				if ev.Text != tc.wantText {
+					t.Fatalf("got %q, want %q", ev.Text, tc.wantText)
+				}
+				if nextTS.hold != tc.wantHold {
+					t.Fatalf("got hold=%d, want %d", nextTS.hold, tc.wantHold)
+				}
+				if leaked := findLeakedSecretSubstring(ev.Text, sec); leaked != "" {
+					t.Fatalf("leaked %q in %q", leaked, ev.Text)
+				}
+			})
+		}
+	})
+
+	t.Run("all_secret_classes_tomb_and_bytes_overflow", func(t *testing.T) {
+		inputs := []string{
+			"run --password '" + sec + " with space' tail\n",
+			`run --password "` + sec + ` sp" tail` + "\n",
+			"curl -H 'Authorization: Bearer " + sec + "' x\n",
+			"Authorization: Bearer " + sec + " more\n",
+			"Authorization: Bearer\n" + sec + "\n",
+			`{"api_key": "` + sec + `"} tail` + "\n",
+			`{"api_key":"` + sec + ` with sp"} tail` + "\n",
+			"export API_KEY=" + sec + " done\n",
+			"  password: " + sec + " tail\n",
+			"-u bob:" + sec + " x\n",
+			"https://user:" + sec + "@host/x y\n",
+			"PASSWORD = " + sec + " tail\n",
+		}
+		modes := []struct {
+			name   string
+			mode   string
+			active bool
+		}{
+			{"tomb_carry", "tomb", false},
+			{"tomb_active", "tomb", true},
+			{"bytes", "bytes", false},
+		}
+		for _, m := range modes {
+			fill := overflowFillEvents(m.mode, m.active)
+			for _, in := range inputs {
+				cuts := make([]int, 0, len(in)-1)
+				for cut := 1; cut < len(in); cut++ {
+					cuts = append(cuts, cut)
+				}
+				gotByCut := runStreamOverflowCutSweep(t, in, cuts, m.mode, fill)
+				for _, cut := range cuts {
+					got := gotByCut[cut]
+					if strings.Contains(got, sec[:10]) || strings.Contains(got, sec[6:]) || findLeakedSecretSubstring(got, sec) != "" {
+						t.Fatalf("mode=%s input=%q cut=%d first=%q leaked secret in %q", m.name, in, cut, in[:cut], got)
+					}
+				}
+			}
+		}
+	})
+
+	t.Run("single_key_512B_carry_cap_with_closed_quotes", func(t *testing.T) {
+		fillCarry := overflowFillEvents("carry", false)
+		pads := []string{
+			strings.Repeat("a", 600),
+			strings.Repeat("a", 480),
+			strings.Repeat("a", 300) + " " + strings.Repeat("b", 300),
+		}
+		vals := []string{
+			"--password='" + sec + " with space'",
+			" --password '" + sec + " with space'",
+			` {"api_key":"` + sec + ` with sp"}`,
+			" --password '" + sec + " " + strings.Repeat("w ", 280) + "end'",
+		}
+		for _, pad := range pads {
+			for _, val := range vals {
+				in := pad + val + " tail\n"
+				if strings.Contains(redact.ScrubLogSecrets(in), sec[:10]) {
+					t.Fatalf("whole-string ScrubLogSecrets did not redact %q", val)
+				}
+				step := 1
+				if len(val) > 200 {
+					step = 7
+				}
+				var cuts []int
+				for cut := len(pad); cut < len(in); cut += step {
+					cuts = append(cuts, cut)
+				}
+				gotByCut := runStreamOverflowCutSweep(t, in, cuts, "carry", fillCarry)
+				for _, cut := range cuts {
+					got := gotByCut[cut]
+					if leaked := findLeakedSecretSubstring(got, sec); leaked != "" {
+						t.Fatalf("padLen=%d valLen=%d cut=%d leaked %q in tail %q", len(pad), len(val), cut, leaked, got[max(0, len(got)-100):])
+					}
+				}
+			}
+		}
+	})
+
+	t.Run("multiline_and_auth_newline_overflow_all_modes", func(t *testing.T) {
+		inputs := []string{
+			"Authorization: Bearer\n" + sec + "\nnext_safe_line\n",
+			"Authorization: Bearer   \r\n  " + sec + " extra_on_tok_line\nnext_safe_line\n",
+			"Authorization:\n  Bearer " + sec + "\n",
+			"curl -H 'Authorization: Bearer " + sec + "'\n",
+			"foo Bearer\n" + sec + "\n",
+		}
+		modes := []struct {
+			name   string
+			mode   string
+			active bool
+		}{
+			{"carry", "carry", false},
+			{"tomb_carry", "tomb", false},
+			{"tomb_active", "tomb", true},
+			{"bytes", "bytes", false},
+		}
+		for _, m := range modes {
+			fill := overflowFillEvents(m.mode, m.active)
+			for _, in := range inputs {
+				if strings.Contains(redact.ScrubLogSecrets(in), sec[:10]) {
+					t.Fatalf("whole-string ScrubLogSecrets did not redact %q", in)
+				}
+				cuts := make([]int, 0, len(in)-1)
+				for cut := 1; cut < len(in); cut++ {
+					cuts = append(cuts, cut)
+				}
+				gotByCut := runStreamOverflowCutSweep(t, in, cuts, m.mode, fill)
+				for _, cut := range cuts {
+					got := gotByCut[cut]
+					if leaked := findLeakedSecretSubstring(got, sec); leaked != "" {
+						t.Fatalf("mode=%s input=%q cut=%d first=%q leaked %q in %q", m.name, in, cut, in[:cut], leaked, got)
+					}
+				}
+			}
+		}
+	})
+}
+
+func runStreamOverflowScenario(first string, fill []AgentStreamEvent, rest []string) ([]AgentStreamEvent, string) {
+	r := newStreamSecretRedactor()
+	var out []AgentStreamEvent
+	out = append(out, r.Process(AgentStreamEvent{Type: StreamEventToolChunk, CallID: "c0", Text: first})...)
+	for _, ev := range fill {
+		out = append(out, r.Process(ev)...)
+	}
+	for _, chunk := range rest {
+		out = append(out, r.Process(AgentStreamEvent{Type: StreamEventToolChunk, CallID: "c0", Text: chunk})...)
+	}
+	out = append(out, r.Process(AgentStreamEvent{Type: StreamEventToolEnd, CallID: "c0"})...)
+	out = append(out, r.Process(AgentStreamEvent{Type: StreamEventRunEnd})...)
+	out = append(out, r.Flush()...)
+
+	var c0 strings.Builder
+	for _, ev := range out {
+		if ev.Type == StreamEventToolChunk && ev.CallID == "c0" {
+			c0.WriteString(ev.Text)
+		}
+	}
+	return out, c0.String()
+}
+
+func TestStreamSecretRedactor_PEMSurvivalUnderActiveHoldTombstoneOverflow(t *testing.T) {
+	const sec = "hunter2Xk7PlmQzR5"
+	body := "MIIE" + sec + "\nline2" + sec + "B\nline3" + sec + "C\n-----END RSA PRIVATE KEY-----\nafter\n"
+	in := "-----BEGIN RSA PRIVATE KEY-----\n" + body
+	const pre = "key follows:\n"
+
+	t.Run("pem_cuts_1_to_40_carry_tomb_bytes", func(t *testing.T) {
+		for _, mode := range []string{"carry", "tomb", "bytes"} {
+			fill := overflowFillEvents(mode, false)
+			for _, p := range []string{"", pre} {
+				full := p + in
+				want := redact.ScrubLogSecrets(full)
+				cuts := make([]int, 0, 40)
+				for cut := 1; cut <= 40; cut++ {
+					cuts = append(cuts, len(p)+cut)
+				}
+				gotByCut := runStreamOverflowCutSweep(t, full, cuts, mode, fill)
+				for idx, c := range cuts {
+					cut := idx + 1
+					got := gotByCut[c]
+					if leaked := findLeakedSecretSubstring(got, sec); leaked != "" {
+						t.Fatalf("mode=%s prefix=%v cut=%d leaked %q in %q", mode, p != "", cut, leaked, got)
+					}
+					if mode == "carry" && got != want {
+						t.Fatalf("carry mode prefix=%v cut=%d mismatch:\n got=%q\nwant=%q", p != "", cut, got, want)
+					}
+					if !strings.Contains(got, "after\n") {
+						t.Fatalf("mode=%s prefix=%v cut=%d lost trailing prose in %q", mode, p != "", cut, got)
+					}
+				}
+			}
+		}
+	})
+
+	t.Run("active_hold_pem_survives_4296_active_hold_tombstones", func(t *testing.T) {
+		fillActive := overflowFillEvents("tomb", true)
+		fillCarry := overflowFillEvents("tomb", false)
+
+		for _, cut := range []int{33, 37, 45} {
+			_, got := runStreamOverflowScenario(in[:cut], fillActive, []string{in[cut:]})
+			if leaked := findLeakedSecretSubstring(got, sec); leaked != "" {
+				t.Fatalf("active-tomb cut=%d first=%q leaked %q in %q", cut, in[:cut], leaked, got)
+			}
+			if !strings.Contains(got, "[redacted]") || !strings.Contains(got, "after\n") {
+				t.Fatalf("active-tomb cut=%d unexpected output %q", cut, got)
+			}
+		}
+
+		// Split continuation across multiple deltas after overflow.
+		for _, cut := range []int{5, 33} {
+			parts := []string{in[cut:40], in[40:60], in[60:]}
+			for _, tc := range []struct {
+				name string
+				fill []AgentStreamEvent
+			}{
+				{"tomb_carry_multi", fillCarry},
+				{"tomb_active_multi", fillActive},
+			} {
+				_, got := runStreamOverflowScenario(in[:cut], tc.fill, parts)
+				if leaked := findLeakedSecretSubstring(got, sec); leaked != "" {
+					t.Fatalf("%s cut=%d leaked %q in %q", tc.name, cut, leaked, got)
+				}
+				if !strings.Contains(got, "after\n") {
+					t.Fatalf("%s cut=%d lost trailing prose in %q", tc.name, cut, got)
+				}
+			}
+		}
+	})
+
+	t.Run("all_pem_tombstone_flood_escalates_fail_closed", func(t *testing.T) {
+		r := newStreamSecretRedactor()
+		var out []AgentStreamEvent
+		out = append(out, r.Process(AgentStreamEvent{Type: StreamEventToolChunk, CallID: "c_pem", Text: in[:33]})...)
+		total := maxStreamTombstones + maxOpenStreamBuffers + 64
+		for i := 0; i < total; i++ {
+			out = append(out, r.Process(AgentStreamEvent{
+				Type:   StreamEventToolChunk,
+				CallID: fmt.Sprintf("pem_fill_%d", i),
+				Text:   "-----BEGIN RSA PRIVATE KEY-----\nM",
+			})...)
+			if len(r.tombstones) > maxStreamTombstones {
+				t.Fatalf("tombstones %d exceeded cap %d", len(r.tombstones), maxStreamTombstones)
+			}
+		}
+		if !r.multiLineHoldOverflowed {
+			t.Fatalf("expected multiLineHoldOverflowed=true after %d concurrent PEM streams", total)
+		}
+		out = append(out, r.Process(AgentStreamEvent{Type: StreamEventToolChunk, CallID: "c_pem", Text: in[33:]})...)
+		out = append(out, r.Process(AgentStreamEvent{Type: StreamEventToolEnd, CallID: "c_pem"})...)
+		out = append(out, r.Process(AgentStreamEvent{Type: StreamEventRunEnd})...)
+		out = append(out, r.Flush()...)
+
+		var got strings.Builder
+		for _, ev := range out {
+			if ev.Type == StreamEventToolChunk && ev.CallID == "c_pem" {
+				got.WriteString(ev.Text)
+			}
+		}
+		if leaked := findLeakedSecretSubstring(got.String(), sec); leaked != "" {
+			t.Fatalf("all-PEM flood leaked %q in %q", leaked, got.String())
+		}
+		if !strings.Contains(got.String(), "[redacted]") || !strings.Contains(got.String(), "after\n") {
+			t.Fatalf("all-PEM flood unexpected output %q", got.String())
+		}
+	})
+
+	t.Run("tombstone_eviction_priority_tiers", func(t *testing.T) {
+		r := newStreamSecretRedactor()
+		kPEM := streamDeltaKey{evType: StreamEventToolChunk, callID: "pem"}
+		kAuth := streamDeltaKey{evType: StreamEventToolChunk, callID: "auth"}
+		kEnv := streamDeltaKey{evType: StreamEventToolChunk, callID: "env"}
+		kCarry := streamDeltaKey{evType: StreamEventToolChunk, callID: "carry"}
+		kLine := streamDeltaKey{evType: StreamEventToolChunk, callID: "line"}
+
+		r.putTombstone(kPEM, holdTombstone{hold: holdInPEM, holdSrc: holdSrcPEM, holdRedacted: true})
+		r.putTombstone(kAuth, holdTombstone{hold: holdInVal, holdSrc: holdSrcLineEOL, holdIsAuthHeader: true, holdRedacted: true})
+		r.putTombstone(kEnv, holdTombstone{hold: holdAwaitVal, holdSrc: holdSrcEnvKey, holdForceRedact: true})
+		r.putTombstone(kCarry, holdTombstone{hold: holdNone, carry: []byte("abc"), last: AgentStreamEvent{Type: StreamEventToolChunk, CallID: "carry"}})
+		r.putTombstone(kLine, holdTombstone{hold: holdNone, bufAtLineStart: false, lineState: lineMid})
+
+		// Fill remaining slots up to maxStreamTombstones with single-line active holds.
+		for i := len(r.tombstones); i < maxStreamTombstones; i++ {
+			r.putTombstone(streamDeltaKey{evType: StreamEventToolChunk, callID: fmt.Sprintf("s_%d", i)}, holdTombstone{
+				hold:            holdAwaitVal,
+				holdSrc:         holdSrcEnvKey,
+				holdForceRedact: true,
+			})
+		}
+
+		// First overflow must evict Tier 0 (pure line-state) first.
+		r.putTombstone(streamDeltaKey{evType: StreamEventToolChunk, callID: "ovf_1"}, holdTombstone{
+			hold:            holdAwaitVal,
+			holdSrc:         holdSrcEnvKey,
+			holdForceRedact: true,
+		})
+		if _, ok := r.tombstones[kLine]; ok {
+			t.Fatalf("expected Tier 0 pure line-state tombstone to be evicted first")
+		}
+		if _, ok := r.tombstones[kCarry]; !ok {
+			t.Fatalf("expected Tier 1 carry tombstone to remain after first overflow")
+		}
+
+		// Second overflow must evict Tier 1 (carry-only) before any active hold.
+		evictedOut := r.putTombstone(streamDeltaKey{evType: StreamEventToolChunk, callID: "ovf_2"}, holdTombstone{
+			hold:            holdAwaitVal,
+			holdSrc:         holdSrcEnvKey,
+			holdForceRedact: true,
+		})
+		if _, ok := r.tombstones[kCarry]; ok {
+			t.Fatalf("expected Tier 1 carry tombstone to be evicted second")
+		}
+		if len(evictedOut) != 1 || evictedOut[0].Text != "[redacted]" {
+			t.Fatalf("expected fail-closed [redacted] on evicted carry, got %+v", evictedOut)
+		}
+		if _, ok := r.tombstones[kEnv]; !ok {
+			t.Fatalf("expected Tier 2 active hold to remain before Tier 2 eviction")
+		}
+
+		// Third overflow must evict Tier 2 (single-line active hold) while keeping Tier 3 (auth) and Tier 4 (PEM).
+		r.putTombstone(streamDeltaKey{evType: StreamEventToolChunk, callID: "ovf_3"}, holdTombstone{
+			hold:            holdAwaitVal,
+			holdSrc:         holdSrcEnvKey,
+			holdForceRedact: true,
+		})
+		if _, ok := r.tombstones[kEnv]; ok {
+			t.Fatalf("expected oldest Tier 2 single-line active hold to be evicted third")
+		}
+		if _, ok := r.tombstones[kAuth]; !ok {
+			t.Fatalf("expected Tier 3 multi-line auth tombstone to survive single-line overflow")
+		}
+		if _, ok := r.tombstones[kPEM]; !ok {
+			t.Fatalf("expected Tier 4 PEM tombstone to survive single-line overflow")
+		}
+		if r.multiLineHoldOverflowed {
+			t.Fatalf("expected multiLineHoldOverflowed=false when only Tiers 0..2 were evicted")
+		}
+	})
+}
+
+func TestStreamSecretRedactor_FlushForToolEndOrdersTextBeforeToolCarry(t *testing.T) {
+	t.Run("named_call_id_evicted_tool_carry_after_pending_text", func(t *testing.T) {
+		r := newStreamSecretRedactor()
+		var out []AgentStreamEvent
+		out = append(out, r.Process(AgentStreamEvent{Type: StreamEventToolChunk, CallID: "c0", Text: "tool carry"})...)
+		for i := 1; i <= maxOpenStreamBuffers; i++ {
+			out = append(out, r.Process(AgentStreamEvent{
+				Type:   StreamEventToolChunk,
+				CallID: fmt.Sprintf("fill_%d", i),
+				Text:   "x",
+			})...)
+		}
+		// c0 is now in a carry tombstone; add buffered text_delta before tool_end(c0).
+		out = append(out, r.Process(AgentStreamEvent{Type: StreamEventTextDelta, Text: "assistant commentary"})...)
+		endOut := r.Process(AgentStreamEvent{Type: StreamEventToolEnd, CallID: "c0"})
+		out = append(out, endOut...)
+
+		textIdx, toolIdx, endIdx := -1, -1, -1
+		for i, ev := range endOut {
+			switch {
+			case ev.Type == StreamEventTextDelta && ev.Text == "assistant commentary":
+				textIdx = i
+			case ev.Type == StreamEventToolChunk && ev.CallID == "c0" && ev.Text == "tool carry":
+				toolIdx = i
+			case ev.Type == StreamEventToolEnd && ev.CallID == "c0":
+				endIdx = i
+			}
+		}
+		if textIdx < 0 || toolIdx < 0 || endIdx < 0 {
+			t.Fatalf("missing expected events in tool_end flush: %+v", endOut)
+		}
+		if !(textIdx < toolIdx && toolIdx < endIdx) {
+			t.Fatalf("expected text_delta (%d) < evicted tool_chunk (%d) < tool_end (%d), got %+v", textIdx, toolIdx, endIdx, endOut)
+		}
+	})
+
+	t.Run("empty_call_id_evicted_tool_carry_after_pending_thought", func(t *testing.T) {
+		r := newStreamSecretRedactor()
+		r.Process(AgentStreamEvent{Type: StreamEventToolChunk, CallID: "c0", Text: "tool carry"})
+		for i := 1; i <= maxOpenStreamBuffers; i++ {
+			r.Process(AgentStreamEvent{
+				Type:   StreamEventToolChunk,
+				CallID: fmt.Sprintf("fill_%d", i),
+				Text:   "x",
+			})
+		}
+		r.Process(AgentStreamEvent{Type: StreamEventThoughtDelta, Text: "thought note"})
+		endOut := r.Process(AgentStreamEvent{Type: StreamEventToolEnd})
+
+		thoughtIdx, toolIdx, endIdx := -1, -1, -1
+		for i, ev := range endOut {
+			switch {
+			case ev.Type == StreamEventThoughtDelta && ev.Text == "thought note":
+				thoughtIdx = i
+			case ev.Type == StreamEventToolChunk && ev.CallID == "c0" && ev.Text == "tool carry":
+				toolIdx = i
+			case ev.Type == StreamEventToolEnd:
+				endIdx = i
+			}
+		}
+		if thoughtIdx < 0 || toolIdx < 0 || endIdx < 0 {
+			t.Fatalf("missing expected events in empty-callID tool_end flush: %+v", endOut)
+		}
+		if !(thoughtIdx < toolIdx && toolIdx < endIdx) {
+			t.Fatalf("expected thought_delta (%d) < evicted tool_chunk (%d) < tool_end (%d), got %+v", thoughtIdx, toolIdx, endIdx, endOut)
+		}
+	})
+}
+
+func TestStreamSecretRedactor_MultiStreamEvictionParityFuzz(t *testing.T) {
+	frags := []string{
+		"export API_KEY=", "hunter2Xk7PlmQzFZ", " ", "\n", "password: ", "  ", "'", "\"",
+		"Authorization: Bearer ", "-H ", "--password ", `{"token": "`, `"}`, "ok ", "PASS ",
+		"ghp_AbCdEfGhIjKlMnOpQrStUvWxYz012345", "https://u:", "@h/",
+		"-----BEGIN RSA PRIVATE KEY-----\n", "-----END RSA PRIVATE KEY-----\n",
+		"- ", "> ", "x=", "Plan:", "abc", "\u00e9", "\u65e5\u672c",
+	}
+	rng := rand.New(rand.NewSource(7))
+	runEvs := func(evs []AgentStreamEvent) []AgentStreamEvent {
+		r := newStreamSecretRedactor()
+		var out []AgentStreamEvent
+		for _, ev := range evs {
+			out = append(out, r.Process(ev)...)
+		}
+		out = append(out, r.Flush()...)
+		return out
+	}
+	collectStream := func(evs []AgentStreamEvent, callID string) string {
+		var b strings.Builder
+		for _, ev := range evs {
+			if ev.Type == StreamEventToolChunk && ev.CallID == callID {
+				b.WriteString(ev.Text)
+			}
+		}
+		return b.String()
+	}
+
+	const iters = 60
+	for it := 0; it < iters; it++ {
+		nS := 70 + rng.Intn(20)
+		texts := make([]string, nS)
+		for s := range texts {
+			var b strings.Builder
+			for k := 0; k < 2+rng.Intn(8); k++ {
+				b.WriteString(frags[rng.Intn(len(frags))])
+			}
+			texts[s] = b.String()
+		}
+		type chunk struct {
+			s    int
+			text string
+		}
+		var chunks []chunk
+		pos := make([]int, nS)
+		for {
+			var live []int
+			for s := range texts {
+				if pos[s] < len(texts[s]) {
+					live = append(live, s)
+				}
+			}
+			if len(live) == 0 {
+				break
+			}
+			s := live[rng.Intn(len(live))]
+			n := 1 + rng.Intn(12)
+			if pos[s]+n > len(texts[s]) {
+				n = len(texts[s]) - pos[s]
+			}
+			chunks = append(chunks, chunk{s, texts[s][pos[s] : pos[s]+n]})
+			pos[s] += n
+		}
+		var evs []AgentStreamEvent
+		single := make([][]AgentStreamEvent, nS)
+		for _, c := range chunks {
+			e := AgentStreamEvent{Type: StreamEventToolChunk, CallID: fmt.Sprintf("s%d", c.s), Text: c.text}
+			evs = append(evs, e)
+			single[c.s] = append(single[c.s], e)
+		}
+		for _, s := range rng.Perm(nS) {
+			e := AgentStreamEvent{Type: StreamEventToolEnd, CallID: fmt.Sprintf("s%d", s)}
+			evs = append(evs, e)
+			single[s] = append(single[s], e)
+		}
+		out := runEvs(evs)
+		for s := range texts {
+			id := fmt.Sprintf("s%d", s)
+			got := collectStream(out, id)
+			base := collectStream(runEvs(single[s]), id)
+			whole := redact.ScrubLogSecrets(texts[s])
+			if got != base {
+				t.Fatalf("iter=%d stream=%s mismatch vs single-stream baseline:\n  in=%q\n got=%q\nbase=%q", it, id, texts[s], got, base)
+			}
+			if strings.Contains(got, "hunter2Xk7Pl") && !strings.Contains(whole, "hunter2Xk7Pl") {
+				t.Fatalf("iter=%d stream=%s leaked secret:\n   in=%q\n  got=%q\nwhole=%q", it, id, texts[s], got, whole)
+			}
+		}
+	}
+}

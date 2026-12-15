@@ -116,8 +116,87 @@ type holdTombstone struct {
 	pemSawEnd          bool
 	lineState          lineStartState
 	bufAtLineStart     bool
+	authTail           [16]byte
+	authTailLen        uint8
 	carry              []byte
 	last               AgentStreamEvent
+}
+
+const (
+	tombstoneTierLineState  = 0 // holdNone with zero-byte carry (pure line-start state)
+	tombstoneTierCarry      = 1 // holdNone with non-empty carry bytes
+	tombstoneTierSingleLine = 2 // single-line active holds (env/flag/auth/yaml/non-auth EOL)
+	tombstoneTierMultiLine  = 3 // multi-line non-PEM active holds (quoted values, Authorization headers)
+	tombstoneTierPEM        = 4 // active PEM private key blocks
+	numTombstoneTiers       = 5
+)
+
+func tombstoneEvictTier(ts holdTombstone) int {
+	switch {
+	case ts.hold == holdNone && len(ts.carry) == 0:
+		return tombstoneTierLineState
+	case ts.hold == holdNone:
+		return tombstoneTierCarry
+	case ts.hold == holdInPEM:
+		return tombstoneTierPEM
+	case ts.hold == holdInQuote || ts.holdIsAuthHeader:
+		return tombstoneTierMultiLine
+	default:
+		return tombstoneTierSingleLine
+	}
+}
+
+type tombstoneQueue struct {
+	keys []streamDeltaKey
+	head int
+}
+
+func (q *tombstoneQueue) len() int {
+	return len(q.keys) - q.head
+}
+
+func (q *tombstoneQueue) push(k streamDeltaKey) {
+	q.keys = append(q.keys, k)
+}
+
+func (q *tombstoneQueue) pop() (streamDeltaKey, bool) {
+	if q.head >= len(q.keys) {
+		return streamDeltaKey{}, false
+	}
+	k := q.keys[q.head]
+	q.keys[q.head] = streamDeltaKey{}
+	q.head++
+	if q.head == len(q.keys) {
+		q.keys = q.keys[:0]
+		q.head = 0
+	} else if q.head >= 256 && q.head*2 >= len(q.keys) {
+		n := copy(q.keys, q.keys[q.head:])
+		clear(q.keys[n:])
+		q.keys = q.keys[:n]
+		q.head = 0
+	}
+	return k, true
+}
+
+func (q *tombstoneQueue) remove(target streamDeltaKey) {
+	for i := q.head; i < len(q.keys); i++ {
+		if q.keys[i] == target {
+			copy(q.keys[i:], q.keys[i+1:])
+			q.keys[len(q.keys)-1] = streamDeltaKey{}
+			q.keys = q.keys[:len(q.keys)-1]
+			if q.head == len(q.keys) {
+				q.keys = q.keys[:0]
+				q.head = 0
+			}
+			return
+		}
+	}
+}
+
+func (q *tombstoneQueue) clear() {
+	clear(q.keys)
+	q.keys = q.keys[:0]
+	q.head = 0
 }
 
 type streamDeltaBuf struct {
@@ -147,6 +226,8 @@ type streamDeltaBuf struct {
 	quoteEscaped       bool
 	pemSawEnd          bool
 	pemEndPos          int
+	authTail           [16]byte
+	authTailLen        uint8
 }
 
 func newStreamDeltaBuf() *streamDeltaBuf {
@@ -178,15 +259,16 @@ func newStreamDeltaBuf() *streamDeltaBuf {
 //     tiny fixed-size holdTombstone (capped at 4096) for evicted active holds so
 //     subsequent deltas on an evicted stream never leak the remaining secret tail.
 type streamSecretRedactor struct {
-	order               []streamDeltaKey
-	pending             map[streamDeltaKey]*streamDeltaBuf
-	lastKey             streamDeltaKey
-	lastBuf             *streamDeltaBuf
-	ingestSeq           int64
-	tombstones          map[streamDeltaKey]holdTombstone
-	tombstoneOrder      []streamDeltaKey
-	tombstoneCarryBytes int
-	tombstoneOverflowed bool
+	order                   []streamDeltaKey
+	pending                 map[streamDeltaKey]*streamDeltaBuf
+	lastKey                 streamDeltaKey
+	lastBuf                 *streamDeltaBuf
+	ingestSeq               int64
+	tombstones              map[streamDeltaKey]holdTombstone
+	tombstoneTiers          [numTombstoneTiers]tombstoneQueue
+	tombstoneCarryBytes     int
+	tombstoneOverflowed     bool
+	multiLineHoldOverflowed bool
 }
 
 func newStreamSecretRedactor() *streamSecretRedactor {
@@ -285,6 +367,97 @@ func endsWithSensitiveAuthKeywordBytes(line []byte) bool {
 		}
 	}
 	return false
+}
+
+func endsWithAuthKeywordPrefixBytes(line []byte) bool {
+	trimmed := bytes.TrimRight(line, " \t")
+	if len(trimmed) == 0 {
+		return false
+	}
+	for _, kw := range redact.SensitiveAuthKeywords {
+		maxLen := len(kw)
+		if len(trimmed) < maxLen {
+			maxLen = len(trimmed)
+		}
+		for n := 1; n <= maxLen; n++ {
+			if equalFoldASCIIBytes(trimmed[len(trimmed)-n:], kw[:n]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func captureAuthTail(prev, line []byte) ([16]byte, uint8) {
+	var out [16]byte
+	if nl := bytes.LastIndexAny(line, "\r\n"); nl >= 0 {
+		prev = nil
+		line = line[nl+1:]
+	}
+	trimmed := bytes.TrimRight(line, " \t")
+	hasTrailSpace := len(trimmed) < len(line)
+	if len(trimmed) == 0 {
+		if len(prev) == 0 {
+			return out, 0
+		}
+		prevTrim := bytes.TrimRight(prev, " \t")
+		if len(prevTrim) == 0 {
+			return out, 0
+		}
+		hasTrailSpace = hasTrailSpace || len(prevTrim) < len(prev)
+		maxKeep := len(out)
+		if hasTrailSpace {
+			maxKeep--
+		}
+		if len(prevTrim) > maxKeep {
+			prevTrim = prevTrim[len(prevTrim)-maxKeep:]
+		}
+		n := copy(out[:], prevTrim)
+		if hasTrailSpace {
+			out[n] = ' '
+			n++
+		}
+		return out, uint8(n)
+	}
+	maxKeep := len(out)
+	if hasTrailSpace {
+		maxKeep--
+	}
+	if len(trimmed) >= maxKeep {
+		n := copy(out[:], trimmed[len(trimmed)-maxKeep:])
+		if hasTrailSpace {
+			out[n] = ' '
+			n++
+		}
+		return out, uint8(n)
+	}
+	needPrev := maxKeep - len(trimmed)
+	if len(prev) > needPrev {
+		prev = prev[len(prev)-needPrev:]
+	}
+	n := copy(out[:], prev)
+	n += copy(out[n:], trimmed)
+	if hasTrailSpace {
+		out[n] = ' '
+		n++
+	}
+	return out, uint8(n)
+}
+
+func endsWithAuthKeywordWithTail(tail, curLine []byte) bool {
+	if len(tail) == 0 {
+		return endsWithSensitiveAuthKeywordBytes(curLine)
+	}
+	if len(bytes.TrimRight(curLine, " \t")) == 0 {
+		return endsWithSensitiveAuthKeywordBytes(tail)
+	}
+	var combined [32]byte
+	if len(curLine) > len(combined)-len(tail) {
+		return endsWithSensitiveAuthKeywordBytes(curLine)
+	}
+	n := copy(combined[:], tail)
+	n += copy(combined[n:], curLine)
+	return endsWithSensitiveAuthKeywordBytes(combined[:n])
 }
 
 func isYAMLAuthSchemeBytes(tok []byte) bool {
@@ -591,6 +764,7 @@ func (st *streamDeltaBuf) resetHoldState() {
 	st.quoteEscaped = false
 	st.pemSawEnd = false
 	st.pemEndPos = 0
+	st.authTailLen = 0
 }
 
 func (st *streamDeltaBuf) toTombstone() holdTombstone {
@@ -609,6 +783,8 @@ func (st *streamDeltaBuf) toTombstone() holdTombstone {
 		pemSawEnd:          st.pemSawEnd,
 		lineState:          st.lineState,
 		bufAtLineStart:     st.bufAtLineStart,
+		authTail:           st.authTail,
+		authTailLen:        st.authTailLen,
 	}
 }
 
@@ -627,6 +803,8 @@ func (st *streamDeltaBuf) applyTombstone(ts holdTombstone) {
 	st.pemSawEnd = ts.pemSawEnd
 	st.lineState = ts.lineState
 	st.bufAtLineStart = ts.bufAtLineStart
+	st.authTail = ts.authTail
+	st.authTailLen = ts.authTailLen
 	st.holdStart = 0
 	st.valStart = 0
 }
@@ -862,6 +1040,9 @@ func (st *streamDeltaBuf) maybeFlushOrCap(out *strings.Builder, batchOnly bool) 
 				st.trimFront(cut)
 				st.holdStart = 0
 			} else if st.hold != holdInPEM {
+				if st.hold == holdInVal && st.holdSrc == holdSrcLineEOL {
+					st.authTail, st.authTailLen = captureAuthTail(st.authTail[:st.authTailLen], st.buf[st.holdStart:])
+				}
 				if len(st.buf) > 0 {
 					st.bufAtLineStart = st.buf[len(st.buf)-1] == '\n'
 				}
@@ -1025,7 +1206,7 @@ func (st *streamDeltaBuf) feedRune(r rune, raw []byte, out *strings.Builder) {
 				if r == '\n' || r == '\r' {
 					st.lineState = lineLeadWS
 				}
-				if st.holdForceRedact {
+				if st.holdForceRedact && !st.holdRedacted {
 					st.holdStart = len(st.buf)
 				}
 				return
@@ -1036,7 +1217,7 @@ func (st *streamDeltaBuf) feedRune(r rune, raw []byte, out *strings.Builder) {
 				st.buf = append(st.buf, raw...)
 				st.tokStart = len(st.buf)
 				st.lineState = lineMid
-				if st.holdForceRedact {
+				if st.holdForceRedact && !st.holdRedacted {
 					st.holdStart = len(st.buf)
 				}
 				return
@@ -1047,7 +1228,7 @@ func (st *streamDeltaBuf) feedRune(r rune, raw []byte, out *strings.Builder) {
 				st.buf = append(st.buf, raw...)
 				st.tokStart = len(st.buf)
 				st.lineState = lineMid
-				if st.holdForceRedact {
+				if st.holdForceRedact && !st.holdRedacted {
 					st.holdStart = len(st.buf)
 				}
 				return
@@ -1061,7 +1242,7 @@ func (st *streamDeltaBuf) feedRune(r rune, raw []byte, out *strings.Builder) {
 				if r == ' ' || r == '\t' {
 					st.yamlSawSpace = true
 					st.buf = append(st.buf, raw...)
-					if st.holdForceRedact {
+					if st.holdForceRedact && !st.holdRedacted {
 						st.holdStart = len(st.buf)
 					}
 					return
@@ -1088,7 +1269,7 @@ func (st *streamDeltaBuf) feedRune(r rune, raw []byte, out *strings.Builder) {
 				if r == ' ' || r == '\t' {
 					st.yamlSawSpace = true
 					st.buf = append(st.buf, raw...)
-					if st.holdForceRedact {
+					if st.holdForceRedact && !st.holdRedacted {
 						st.holdStart = len(st.buf)
 					}
 					return
@@ -1121,7 +1302,7 @@ func (st *streamDeltaBuf) feedRune(r rune, raw []byte, out *strings.Builder) {
 				if r == '\n' || r == '\r' {
 					st.lineState = lineLeadWS
 				}
-				if st.holdForceRedact {
+				if st.holdForceRedact && !st.holdRedacted {
 					st.holdStart = len(st.buf)
 				}
 				return
@@ -1182,25 +1363,52 @@ func (st *streamDeltaBuf) feedRune(r rune, raw []byte, out *strings.Builder) {
 		case holdInVal:
 			if isHoldValEnd(st.holdSrc, r) {
 				if st.holdSrc == holdSrcLineEOL && st.holdForceRedact && (r == '\n' || r == '\r') && st.holdStart <= len(st.buf) {
-					// After 4096-tombstone overflow, if an unknown stream's first line ends
-					// with a PEM header ("...PRIVATE KEY-----"), upgrade to holdInPEM so the
-					// entire PEM body is swallowed until -----END ... PRIVATE KEY-----.
+					// After tombstone or carry overflow, if the line ends with a PEM header
+					// ("...PRIVATE KEY-----"), upgrade to holdInPEM so the entire PEM body is
+					// swallowed until -----END ... PRIVATE KEY-----.
 					if bytes.Contains(bytes.ToUpper(st.buf[st.holdStart:]), []byte("PRIVATE KEY-----")) {
 						st.hold = holdInPEM
 						st.holdSrc = holdSrcPEM
 						st.pemSawEnd = false
 						st.pemEndPos = 0
+						st.authTailLen = 0
 						st.buf = append(st.buf, raw...)
 						st.lineState = lineLeadWS
 						return
 					}
+					// If the line ends with a sensitive auth keyword (e.g. "Authorization: Bearer\n<token>"),
+					// continue holding across the newline so the token on the next line is redacted.
+					if endsWithAuthKeywordWithTail(st.authTail[:st.authTailLen], st.buf[st.holdStart:]) {
+						if !st.holdRedacted {
+							if st.holdStart > 0 {
+								out.WriteString(scrubChunk(st.buf[:st.holdStart], st.bufAtLineStart))
+							}
+							out.WriteString("[redacted]")
+							st.holdRedacted = true
+						}
+						st.buf = st.buf[:0]
+						st.spans = st.spans[:0]
+						st.tokStart = 0
+						st.lastWS = 0
+						st.noWSBefore = 0
+						st.holdStart = 0
+						st.valStart = 0
+						st.authTailLen = 0
+						st.hold = holdAwaitVal
+						st.holdSrc = holdSrcAuth
+						st.holdIsAuthHeader = true
+						st.lineState = lineLeadWS
+						st.bufAtLineStart = true
+						return
+					}
 				}
 				if st.holdSrc == holdSrcLineEOL && st.holdIsAuthHeader && st.valStart <= len(st.buf) {
-					if endsWithSensitiveAuthKeywordBytes(st.buf[st.valStart:]) {
+					if endsWithAuthKeywordWithTail(st.authTail[:st.authTailLen], st.buf[st.valStart:]) {
 						// E.g. "Authorization: Bearer\n<token>" or "Authorization: ... Bearer\n<token>"
 						// -> keep holding across newline for the Bearer token (and remainder of that line).
 						st.hold = holdAwaitVal
 						st.holdSrc = holdSrcAuth
+						st.authTailLen = 0
 						st.buf = append(st.buf, raw...)
 						if r == '\n' || r == '\r' {
 							st.lineState = lineLeadWS
@@ -1550,6 +1758,9 @@ func (st *streamDeltaBuf) flushMidTurn() (string, bool) {
 		// holdInVal, holdInQuote, holdInPEM: emit fail-closed now and keep holdRedacted=true
 		// so trailing bytes of the same secret arriving in a later delta are discarded.
 		saved := st.toTombstone()
+		if st.hold == holdInVal && st.holdSrc == holdSrcLineEOL {
+			saved.authTail, saved.authTailLen = captureAuthTail(st.authTail[:st.authTailLen], st.buf[st.holdStart:])
+		}
 		res := st.flushRemaining()
 		saved.holdRedacted = true
 		saved.bufAtLineStart = st.bufAtLineStart
@@ -1583,7 +1794,9 @@ func isPEMPrefixCarry(carry []byte) (int, bool) {
 
 // failCloseCarry redacts an undecided carry buffer fail-closed (used ONLY when
 // the 4096-key tombstone cap, 256 KiB byte budget, or 512B single-key carry cap
-// overflows). PEM prefixes switch into holdInPEM to swallow until
+// overflows). It NEVER emits any fragment of the carry's trailing incomplete line
+// (emitting only complete lines up through the last newline plus "[redacted]"),
+// and PEM prefixes switch into holdInPEM to swallow until
 // -----END ... PRIVATE KEY----- rather than stopping at EOL.
 func failCloseCarry(carry []byte, bufAtLineStart bool, last AgentStreamEvent) (AgentStreamEvent, bool, holdTombstone) {
 	if len(carry) == 0 {
@@ -1593,10 +1806,14 @@ func failCloseCarry(carry []byte, bufAtLineStart bool, last AgentStreamEvent) (A
 			bufAtLineStart: bufAtLineStart,
 		}
 	}
-	if pemIdx, isPEM := isPEMPrefixCarry(carry); isPEM {
+	lastNL := bytes.LastIndexByte(carry, '\n')
+	if lastCR := bytes.LastIndexByte(carry, '\r'); lastCR > lastNL {
+		lastNL = lastCR
+	}
+	if _, isPEM := isPEMPrefixCarry(carry); isPEM {
 		var b strings.Builder
-		if pemIdx > 0 {
-			b.WriteString(scrubChunk(carry[:pemIdx], bufAtLineStart))
+		if lastNL >= 0 {
+			b.WriteString(scrubChunk(carry[:lastNL+1], bufAtLineStart))
 		}
 		b.WriteString("[redacted]")
 		ev := last
@@ -1611,8 +1828,7 @@ func failCloseCarry(carry []byte, bufAtLineStart bool, last AgentStreamEvent) (A
 			bufAtLineStart:  false,
 		}
 	}
-	lastByte := carry[len(carry)-1]
-	if lastByte == '\n' || lastByte == '\r' {
+	if lastNL == len(carry)-1 {
 		text := scrubChunk(carry, bufAtLineStart)
 		ev := last
 		ev.Text = text
@@ -1622,59 +1838,105 @@ func failCloseCarry(carry []byte, bufAtLineStart bool, last AgentStreamEvent) (A
 			bufAtLineStart: true,
 		}
 	}
-	cutLimit := len(carry)
-	if openIdx, unclosed := hasUnclosedQuoteOnLastLine(carry); unclosed && openIdx < cutLimit {
-		cutLimit = openIdx
-	}
-	wsPos := 0
-	for i := cutLimit; i > 0; i-- {
-		if isASCIIWhitespace(rune(carry[i-1])) {
-			wsPos = i
-			break
-		}
-	}
 	var b strings.Builder
-	if wsPos > 0 {
-		b.WriteString(scrubChunk(carry[:wsPos], bufAtLineStart))
+	if lastNL >= 0 {
+		b.WriteString(scrubChunk(carry[:lastNL+1], bufAtLineStart))
 	}
 	b.WriteString("[redacted]")
 	ev := last
 	ev.Text = b.String()
+	tail, tailLen := captureAuthTail(nil, carry[lastNL+1:])
+	isAuthPrefix := endsWithAuthKeywordPrefixBytes(carry[lastNL+1:])
 	return ev, true, holdTombstone{
-		hold:            holdInVal,
-		holdSrc:         holdSrcLineEOL,
-		holdRedacted:    true,
-		holdForceRedact: true,
-		lineState:       lineMid,
-		bufAtLineStart:  false,
+		hold:             holdInVal,
+		holdSrc:          holdSrcLineEOL,
+		holdRedacted:     true,
+		holdForceRedact:  true,
+		holdIsAuthHeader: isAuthPrefix,
+		lineState:        lineMid,
+		bufAtLineStart:   false,
+		authTail:         tail,
+		authTailLen:      tailLen,
 	}
 }
 
 func (r *streamSecretRedactor) putTombstone(k streamDeltaKey, ts holdTombstone) []AgentStreamEvent {
 	var out []AgentStreamEvent
 	if old, exists := r.tombstones[k]; exists {
+		oldTier := tombstoneEvictTier(old)
+		newTier := tombstoneEvictTier(ts)
 		r.tombstoneCarryBytes -= len(old.carry)
 		r.tombstones[k] = ts
 		r.tombstoneCarryBytes += len(ts.carry)
+		if oldTier != newTier {
+			r.tombstoneTiers[oldTier].remove(k)
+			r.tombstoneTiers[newTier].push(k)
+		}
 		return nil
 	}
-	for len(r.tombstones) >= maxStreamTombstones && len(r.tombstoneOrder) > 0 {
-		oldest := r.tombstoneOrder[0]
-		r.tombstoneOrder = r.tombstoneOrder[1:]
-		if oldTS, ok := r.tombstones[oldest]; ok {
-			r.tombstoneCarryBytes -= len(oldTS.carry)
-			delete(r.tombstones, oldest)
-			if oldTS.hold == holdNone && len(oldTS.carry) > 0 {
-				if ev, emit, _ := failCloseCarry(oldTS.carry, oldTS.bufAtLineStart, oldTS.last); emit {
-					out = append(out, ev)
-				}
+	newTier := tombstoneEvictTier(ts)
+	for len(r.tombstones) >= maxStreamTombstones {
+		victimTier := -1
+		for tier := 0; tier < numTombstoneTiers; tier++ {
+			if r.tombstoneTiers[tier].len() > 0 {
+				victimTier = tier
+				break
 			}
 		}
+		if victimTier < 0 {
+			break
+		}
+		if victimTier > newTier {
+			// Never evict a higher-priority active hold (e.g. holdInPEM) to store a
+			// lower-priority tombstone; fail-close the incoming tombstone instead.
+			if ts.hold == holdNone && len(ts.carry) > 0 {
+				ev, emit, nextTS := failCloseCarry(ts.carry, ts.bufAtLineStart, ts.last)
+				if emit {
+					out = append(out, ev)
+				}
+				if nextTS.hold == holdInPEM || nextTS.holdIsAuthHeader {
+					ts = nextTS
+					newTier = tombstoneEvictTier(nextTS)
+					continue
+				}
+			}
+			r.tombstoneOverflowed = true
+			if newTier >= tombstoneTierMultiLine {
+				r.multiLineHoldOverflowed = true
+			}
+			return out
+		}
+		oldest, ok := r.tombstoneTiers[victimTier].pop()
+		if !ok {
+			continue
+		}
+		oldTS, exists := r.tombstones[oldest]
+		if !exists {
+			continue
+		}
+		r.tombstoneCarryBytes -= len(oldTS.carry)
+		if oldTS.hold == holdNone && len(oldTS.carry) > 0 {
+			ev, emit, nextTS := failCloseCarry(oldTS.carry, oldTS.bufAtLineStart, oldTS.last)
+			if emit {
+				out = append(out, ev)
+			}
+			if nextTS.hold == holdInPEM || nextTS.holdIsAuthHeader {
+				// Promote PEM-prefix or auth-keyword-prefix carry to a zero-byte multi-line hold
+				// instead of dropping it, so split PEM headers and Bearer\n<token> never leak.
+				r.tombstones[oldest] = nextTS
+				r.tombstoneTiers[tombstoneEvictTier(nextTS)].push(oldest)
+				continue
+			}
+		}
+		delete(r.tombstones, oldest)
 		r.tombstoneOverflowed = true
+		if victimTier >= tombstoneTierMultiLine {
+			r.multiLineHoldOverflowed = true
+		}
 	}
 	r.tombstones[k] = ts
 	r.tombstoneCarryBytes += len(ts.carry)
-	r.tombstoneOrder = append(r.tombstoneOrder, k)
+	r.tombstoneTiers[newTier].push(k)
 	return out
 }
 
@@ -1685,12 +1947,7 @@ func (r *streamSecretRedactor) takeTombstone(k streamDeltaKey) (holdTombstone, b
 	}
 	r.tombstoneCarryBytes -= len(ts.carry)
 	delete(r.tombstones, k)
-	for i, tk := range r.tombstoneOrder {
-		if tk == k {
-			r.tombstoneOrder = append(r.tombstoneOrder[:i], r.tombstoneOrder[i+1:]...)
-			break
-		}
-	}
+	r.tombstoneTiers[tombstoneEvictTier(ts)].remove(k)
 	return ts, true
 }
 
@@ -1698,30 +1955,28 @@ func (r *streamSecretRedactor) takeTombstone(k streamDeltaKey) (holdTombstone, b
 // a zero-byte fail-closed tombstone (with PEM detection) to bring totalHeldBytes
 // back within maxAgentHeldBytes.
 func (r *streamSecretRedactor) failCloseOldestCarryTombstone() []AgentStreamEvent {
-	for _, tk := range r.tombstoneOrder {
-		ts, ok := r.tombstones[tk]
-		if !ok || ts.hold != holdNone || len(ts.carry) == 0 {
+	for {
+		tk, ok := r.tombstoneTiers[tombstoneTierCarry].pop()
+		if !ok {
+			return nil
+		}
+		ts, exists := r.tombstones[tk]
+		if !exists || ts.hold != holdNone || len(ts.carry) == 0 {
 			continue
 		}
 		r.tombstoneCarryBytes -= len(ts.carry)
 		ev, emit, nextTS := failCloseCarry(ts.carry, ts.bufAtLineStart, ts.last)
 		if nextTS.hold != holdNone || !nextTS.bufAtLineStart || nextTS.lineState != lineLeadWS {
 			r.tombstones[tk] = nextTS
+			r.tombstoneTiers[tombstoneEvictTier(nextTS)].push(tk)
 		} else {
 			delete(r.tombstones, tk)
-			for i, k := range r.tombstoneOrder {
-				if k == tk {
-					r.tombstoneOrder = append(r.tombstoneOrder[:i], r.tombstoneOrder[i+1:]...)
-					break
-				}
-			}
 		}
 		if emit {
 			return []AgentStreamEvent{ev}
 		}
 		return nil
 	}
-	return nil
 }
 
 func (r *streamSecretRedactor) sortKeysByIngest(keys []streamDeltaKey) {
@@ -1740,7 +1995,9 @@ func (r *streamSecretRedactor) sortKeysByIngest(keys []streamDeltaKey) {
 func (r *streamSecretRedactor) flushAll() []AgentStreamEvent {
 	var out []AgentStreamEvent
 	// Flush any evicted no-hold carry tombstones cleanly through ScrubLogSecrets.
-	for _, tk := range r.tombstoneOrder {
+	carryQ := &r.tombstoneTiers[tombstoneTierCarry]
+	for i := carryQ.head; i < len(carryQ.keys); i++ {
+		tk := carryQ.keys[i]
 		ts, ok := r.tombstones[tk]
 		if !ok || ts.hold != holdNone || len(ts.carry) == 0 {
 			continue
@@ -1779,9 +2036,12 @@ func (r *streamSecretRedactor) flushAll() []AgentStreamEvent {
 	clear(r.pending)
 	r.lastBuf = nil
 	clear(r.tombstones)
-	r.tombstoneOrder = r.tombstoneOrder[:0]
+	for i := range r.tombstoneTiers {
+		r.tombstoneTiers[i].clear()
+	}
 	r.tombstoneCarryBytes = 0
 	r.tombstoneOverflowed = false
+	r.multiLineHoldOverflowed = false
 	return out
 }
 
@@ -1877,7 +2137,7 @@ func (r *streamSecretRedactor) flushTextAndThoughtMidTurn(exclude AgentStreamEve
 }
 
 func (r *streamSecretRedactor) flushForToolEnd(callID string) []AgentStreamEvent {
-	var out []AgentStreamEvent
+	out := r.flushTextAndThoughtMidTurn("")
 	if callID != "" {
 		if ts, ok := r.takeTombstone(streamDeltaKey{evType: StreamEventToolChunk, callID: callID}); ok && ts.hold == holdNone && len(ts.carry) > 0 {
 			if text := scrubChunk(ts.carry, ts.bufAtLineStart); text != "" {
@@ -1888,9 +2148,12 @@ func (r *streamSecretRedactor) flushForToolEnd(callID string) []AgentStreamEvent
 		}
 	} else {
 		var toFlush []streamDeltaKey
-		for _, tk := range r.tombstoneOrder {
-			if tk.evType == StreamEventToolChunk {
-				toFlush = append(toFlush, tk)
+		for tier := 0; tier < numTombstoneTiers; tier++ {
+			q := &r.tombstoneTiers[tier]
+			for i := q.head; i < len(q.keys); i++ {
+				if q.keys[i].evType == StreamEventToolChunk {
+					toFlush = append(toFlush, q.keys[i])
+				}
 			}
 		}
 		for _, tk := range toFlush {
@@ -1903,7 +2166,6 @@ func (r *streamSecretRedactor) flushForToolEnd(callID string) []AgentStreamEvent
 			}
 		}
 	}
-	out = append(out, r.flushTextAndThoughtMidTurn("")...)
 
 	var keys []streamDeltaKey
 	for _, k := range r.order {
@@ -1932,39 +2194,6 @@ func (r *streamSecretRedactor) flushForToolEnd(callID string) []AgentStreamEvent
 		r.removeKey(k)
 	}
 	return out
-}
-
-func hasUnclosedQuoteOnLastLine(buf []byte) (int, bool) {
-	start := bytes.LastIndexByte(buf, '\n') + 1
-	var q byte
-	openIdx := -1
-	escaped := false
-	for i := start; i < len(buf); i++ {
-		b := buf[i]
-		if q == 0 {
-			if b == '"' || b == '\'' {
-				q = b
-				openIdx = i
-				escaped = false
-			}
-			continue
-		}
-		if q == '"' {
-			if escaped {
-				escaped = false
-				continue
-			}
-			if b == '\\' {
-				escaped = true
-				continue
-			}
-		}
-		if b == q {
-			q = 0
-			openIdx = -1
-		}
-	}
-	return openIdx, q != 0
 }
 
 // evictHoldNoneToCarry evicts a no-hold buffer without over-redacting: it emits ONLY
@@ -2183,9 +2412,16 @@ func (r *streamSecretRedactor) Process(ev AgentStreamEvent) []AgentStreamEvent {
 						st.lineState = ts.lineState
 					}
 				}
+			} else if r.multiLineHoldOverflowed {
+				// Fail closed when multi-line or PEM active-hold tombstones overflowed > 4096:
+				// absorb/redact until -----END ... PRIVATE KEY----- or stream/turn end.
+				st.hold = holdInPEM
+				st.holdSrc = holdSrcPEM
+				st.holdForceRedact = true
 			} else if r.tombstoneOverflowed {
 				// Fail closed when tombstones overflowed > 4096 evictions:
-				// absorb/redact up to EOL (or full PEM block) on any unknown stream.
+				// absorb/redact up to EOL (or full PEM block / Authorization: Bearer\n<token>)
+				// on any unknown stream.
 				st.hold = holdInVal
 				st.holdSrc = holdSrcLineEOL
 				st.holdForceRedact = true
