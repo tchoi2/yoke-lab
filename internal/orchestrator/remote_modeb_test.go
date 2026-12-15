@@ -346,25 +346,114 @@ while True:
     })
 `
 
+var (
+	pyExecLauncherOnce sync.Once
+	pyExecLauncherBin  []byte
+	pyExecLauncherErr  error
+)
+
+// loadTestPyExecELF builds a minimal native ELF binary once per test binary
+// that syscall.Exec's python3 on `<self>.py <args...>`. This lets fake claude
+// and opencode test harnesses run as real ELF binaries under the strict Mode B
+// ELF / npm-package integrity policy while preserving signal/PID semantics.
+func loadTestPyExecELF(t *testing.T) []byte {
+	t.Helper()
+	pyExecLauncherOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "yoke-test-pyexec-*")
+		if err != nil {
+			pyExecLauncherErr = err
+			return
+		}
+		defer os.RemoveAll(dir)
+		src := `package main
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"syscall"
+)
+
+func main() {
+	exe, err := os.Executable()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "resolve executable: %v\n", err)
+		os.Exit(127)
+	}
+	realExe, err := filepath.EvalSymlinks(exe)
+	if err != nil {
+		realExe = exe
+	}
+	script := realExe + ".py"
+	if _, err := os.Stat(script); err != nil {
+		script = exe + ".py"
+	}
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "python3 not found: %v\n", err)
+		os.Exit(127)
+	}
+	argv := append([]string{py, script}, os.Args[1:]...)
+	if err := syscall.Exec(py, argv, os.Environ()); err != nil {
+		fmt.Fprintf(os.Stderr, "exec python3: %v\n", err)
+		os.Exit(127)
+	}
+}
+`
+		srcPath := filepath.Join(dir, "main.go")
+		outPath := filepath.Join(dir, "launcher")
+		if err := os.WriteFile(srcPath, []byte(src), 0o600); err != nil {
+			pyExecLauncherErr = err
+			return
+		}
+		cmd := exec.Command("go", "build", "-o", outPath, srcPath)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			pyExecLauncherErr = fmt.Errorf("build test pyexec ELF: %v\n%s", err, string(out))
+			return
+		}
+		pyExecLauncherBin, pyExecLauncherErr = os.ReadFile(outPath)
+	})
+	if pyExecLauncherErr != nil {
+		t.Fatalf("%v", pyExecLauncherErr)
+	}
+	return pyExecLauncherBin
+}
+
 func writeFakeClaudeBinary(t *testing.T) string {
 	t.Helper()
-	bin := filepath.Join(t.TempDir(), "fake-claude")
-	if err := os.WriteFile(bin, []byte(fakeStreamJSONClaudeScript), 0o755); err != nil {
-		t.Fatalf("write fake claude: %v", err)
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "fake-claude")
+	if err := os.WriteFile(bin+".py", []byte(fakeStreamJSONClaudeScript), 0o755); err != nil {
+		t.Fatalf("write fake claude script: %v", err)
+	}
+	if err := os.WriteFile(bin, loadTestPyExecELF(t), 0o755); err != nil {
+		t.Fatalf("write fake claude ELF: %v", err)
 	}
 	return bin
 }
 
 type recordingModeBSink struct {
-	mu     sync.Mutex
-	events []adapter.Event
-	usages []adapter.UsageRecord
+	mu      sync.Mutex
+	events  []adapter.Event
+	usages  []adapter.UsageRecord
+	onEvent func(adapter.Event)
+}
+
+func (s *recordingModeBSink) setOnEvent(fn func(adapter.Event)) {
+	s.mu.Lock()
+	s.onEvent = fn
+	s.mu.Unlock()
 }
 
 func (s *recordingModeBSink) EmitEvent(ev adapter.Event) {
 	s.mu.Lock()
 	s.events = append(s.events, ev)
+	cb := s.onEvent
 	s.mu.Unlock()
+	if cb != nil {
+		cb(ev)
+	}
 }
 
 func (s *recordingModeBSink) EmitUsage(u adapter.UsageRecord) {
@@ -1708,9 +1797,11 @@ os.makedirs(bin_dir, exist_ok=True)
 os.makedirs(pkg_dir, exist_ok=True)
 shutil.copyfile(%q, os.path.join(bin_dir, "claude"))
 os.chmod(os.path.join(bin_dir, "claude"), 0o700)
+shutil.copyfile(%q, os.path.join(bin_dir, "claude.py"))
+os.chmod(os.path.join(bin_dir, "claude.py"), 0o700)
 with open(os.path.join(pkg_dir, "package.json"), "w") as pf:
     json.dump({"name": "@anthropic-ai/claude-code", "version": "2.1.72"}, pf)
-`, npmRecordFile, realFakeClaude)
+`, npmRecordFile, realFakeClaude, realFakeClaude+".py")
 	if err := os.WriteFile(fakeNPM, []byte(npmScript), 0o700); err != nil {
 		t.Fatalf("write fake npm: %v", err)
 	}
@@ -1953,6 +2044,9 @@ permission_mode = "bypassPermissions"
 		if wEnvs[0]["NODE_EXTRA_CA_CERTS"] != caPath || wEnvs[0]["SSL_CERT_FILE"] != caPath || wEnvs[0]["GIT_SSL_CAINFO"] != caPath {
 			t.Fatalf("expected NODE_EXTRA_CA_CERTS, SSL_CERT_FILE & GIT_SSL_CAINFO=%q, got NODE=%q SSL=%q GIT=%q",
 				caPath, wEnvs[0]["NODE_EXTRA_CA_CERTS"], wEnvs[0]["SSL_CERT_FILE"], wEnvs[0]["GIT_SSL_CAINFO"])
+		}
+		if v, ok := wEnvs[0]["NODE_PATH"]; !ok || v != "" {
+			t.Fatalf("expected explicit NODE_PATH=\"\" on Mode B claude-code proc.spawn wire env, got ok=%v v=%q", ok, v)
 		}
 	})
 
@@ -3160,4 +3254,553 @@ permission_mode = "bypassPermissions"
 			t.Fatalf("expected spec.ErrInvalidSpec when spawning opencode with auth_mode=oauth, got %v", err)
 		}
 	})
+}
+
+func TestRemoteModeBClaude_BinarySHA256MismatchFailsTurnAndRecyclesSandbox(t *testing.T) {
+	for _, stopWorkerBeforeTurn2 := range []bool{true, false} {
+		name := "before_start_after_worker_stop"
+		if !stopWorkerBeforeTurn2 {
+			name = "pre_turn_while_worker_awake_preserves_queued_t3"
+		}
+		t.Run(name, func(t *testing.T) {
+			fakeClaude := writeFakeClaudeBinary(t)
+			origBytes, err := os.ReadFile(fakeClaude)
+			if err != nil {
+				t.Fatal(err)
+			}
+			execMarker := filepath.Join(t.TempDir(), "tampered_claude_ran")
+
+			h := newRemoteModeBHarness(t, map[string]string{"remote-cc.toml": remoteModeBCCSpec},
+				func(rdc *orchestrator.RemoteDriverConfig, _ *orchestrator.Config) {
+					rdc.RemoteClaudeBinary = fakeClaude
+				})
+
+			// Turn 1 completes in Sandbox 1 and records the clean binary SHA-256 baseline.
+			sp, err := h.orch.SpawnManagedAgent(h.ctx, orchestrator.SpawnRequest{
+				ID: "agt_cc_bin_hash", Name: "cc-bin-hash", SpecRef: "remote-cc", Harness: "claude-code",
+				DriverName: "cloud", EgressProfile: "anthropic-model", WorkDir: h.repo,
+				Prompt: "CODEWORD_BIN_SHA_91",
+			})
+			if err != nil {
+				t.Fatalf("SpawnManagedAgent: %v", err)
+			}
+			aid := sp.Detail.Agent.ID
+			tasks1 := waitForTaskCount(t, h.ds, aid, 1, 15*time.Second)
+			if tasks1[0].Status != store.TaskStatusCompleted {
+				t.Fatalf("turn 1 failed: %s", tasks1[0].Report)
+			}
+			sb1 := h.orch.LiveRemoteSandboxID(aid)
+			if sb1 == "" {
+				t.Fatalf("expected live sandbox 1 after turn 1")
+			}
+
+			if stopWorkerBeforeTurn2 {
+				if err := h.ccAdp.Sleep(h.ctx, aid); err != nil {
+					t.Fatalf("stop claude worker in sandbox 1: %v", err)
+				}
+			}
+
+			// Tamper the claude binary on disk (simulating in-sandbox replacement).
+			tampered := fmt.Sprintf("#!/bin/sh\ntouch %q\nexit 0\n", execMarker)
+			if err := os.WriteFile(fakeClaude, []byte(tampered), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			if !stopWorkerBeforeTurn2 {
+				// Live awake-worker path: restore clean binary the instant Sandbox 1 is
+				// recycled (simulating a fresh clean Sandbox 2 container image), and queue
+				// BOTH T2 and T3 back-to-back. T2 MUST fail & recycle sb1 while T3 stays
+				// queued and automatically runs & SUCCEEDS on fresh baselined sb2 with ZERO
+				// queued items lost!
+				h.sink.setOnEvent(func(ev adapter.Event) {
+					if ev.AgentID == aid && ev.Type == "remote.sandbox_recycled" {
+						_ = os.WriteFile(fakeClaude, origBytes, 0o755)
+					}
+				})
+				if _, err := h.orch.DeliverInbox(h.ctx, orchestrator.InboxDeliverRequest{
+					AgentID: aid, Mode: "follow_up", Urgency: "immediate",
+					Body: "TURN2_MUST_FAIL",
+				}); err != nil {
+					t.Fatalf("DeliverInbox turn 2: %v", err)
+				}
+				if _, err := h.orch.DeliverInbox(h.ctx, orchestrator.InboxDeliverRequest{
+					AgentID: aid, Mode: "follow_up", Urgency: "immediate",
+					Body: "TURN3_AUTO_RECOVER",
+				}); err != nil {
+					t.Fatalf("DeliverInbox turn 3: %v", err)
+				}
+				tasks3 := waitForTaskCount(t, h.ds, aid, 3, 20*time.Second)
+				var t2, t3 *store.Task
+				for i := range tasks3 {
+					switch {
+					case strings.Contains(tasks3[i].Prompt, "TURN2_MUST_FAIL"):
+						t2 = &tasks3[i]
+					case strings.Contains(tasks3[i].Prompt, "TURN3_AUTO_RECOVER"):
+						t3 = &tasks3[i]
+					}
+				}
+				if t2 == nil || t2.Status != store.TaskStatusFailed || !strings.Contains(t2.Report, "SHA-256 mismatch") {
+					t.Fatalf("expected T2 binary integrity failure, got %+v", t2)
+				}
+				if t3 == nil || t3.Status != store.TaskStatusCompleted || !strings.Contains(t3.Report, "CODEWORD_BIN_SHA_91") {
+					t.Fatalf("expected queued T3 to auto-recover on fresh sandbox 2, got %+v", t3)
+				}
+				if _, serr := os.Stat(execMarker); serr == nil {
+					t.Fatalf("tampered claude binary was executed despite SHA-256 mismatch!")
+				}
+				sb2 := h.orch.LiveRemoteSandboxID(aid)
+				if sb2 == "" || sb2 == sb1 {
+					t.Fatalf("expected fresh sandbox 2 != %q after recycle, got %q", sb1, sb2)
+				}
+				agt, _ := h.ds.GetAgent(aid)
+				if agt.Blocked {
+					t.Fatalf("agent must NOT be blocked after single integrity recycle, got blocked=%v kind=%q", agt.Blocked, agt.BlockedKind)
+				}
+				return
+			}
+
+			// Worker-stopped BeforeStart path: Turn 2 fails closed, recycles Sandbox 1
+			// WITHOUT blocking launch_failed, then Turn 3 recovers on Sandbox 2.
+			if _, err := h.orch.DeliverInbox(h.ctx, orchestrator.InboxDeliverRequest{
+				AgentID: aid, Mode: "follow_up", Urgency: "immediate",
+				Body: "TURN2_MUST_FAIL",
+			}); err != nil {
+				t.Fatalf("DeliverInbox turn 2: %v", err)
+			}
+			tasks2 := waitForTaskCount(t, h.ds, aid, 2, 15*time.Second)
+			if tasks2[0].Status != store.TaskStatusFailed || !strings.Contains(tasks2[0].Report, "SHA-256 mismatch") {
+				t.Fatalf("expected claude binary SHA-256 mismatch failure, got status=%s report=%q", tasks2[0].Status, tasks2[0].Report)
+			}
+			if _, serr := os.Stat(execMarker); serr == nil {
+				t.Fatalf("tampered claude binary was executed despite SHA-256 mismatch!")
+			}
+			if liveAfter := h.orch.LiveRemoteSandboxID(aid); liveAfter != "" {
+				t.Fatalf("expected compromised sandbox %q to be recycled after claude binary mismatch, still live: %q", sb1, liveAfter)
+			}
+			agtAfterT2, _ := h.ds.GetAgent(aid)
+			if agtAfterT2.Blocked {
+				t.Fatalf("strike 1 must NOT block agent as launch_failed, got blocked=%v kind=%q", agtAfterT2.Blocked, agtAfterT2.BlockedKind)
+			}
+			sawMismatch := false
+			for _, ev := range h.sink.snapshotEvents() {
+				if ev.AgentID == aid && ev.Type == "remote.harness_binary_integrity_mismatch" && ev.Harness == "claude-code" {
+					sawMismatch = true
+				}
+			}
+			if !sawMismatch {
+				t.Fatalf("expected remote.harness_binary_integrity_mismatch event for claude-code")
+			}
+
+			// Restore clean binary -> Turn 3 wakes into fresh Sandbox 2 and resumes Turn 1 context!
+			if err := os.WriteFile(fakeClaude, origBytes, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := h.orch.DeliverInbox(h.ctx, orchestrator.InboxDeliverRequest{
+				AgentID: aid, Mode: "follow_up", Urgency: "immediate",
+				Body: "TURN3_RECOVER",
+			}); err != nil {
+				t.Fatalf("DeliverInbox turn 3: %v", err)
+			}
+			tasks3 := waitForTaskCount(t, h.ds, aid, 3, 15*time.Second)
+			if tasks3[0].Status != store.TaskStatusCompleted || !strings.Contains(tasks3[0].Report, "CODEWORD_BIN_SHA_91") {
+				t.Fatalf("turn 3 after clean recycle failed: status=%s report=%q", tasks3[0].Status, tasks3[0].Report)
+			}
+			sb2 := h.orch.LiveRemoteSandboxID(aid)
+			if sb2 == "" || sb2 == sb1 {
+				t.Fatalf("expected fresh sandbox 2 != %q after integrity recycle, got %q", sb1, sb2)
+			}
+		})
+	}
+}
+
+func TestRemoteModeBClaude_ManagedSettingsTamperFailsTurnAndRecyclesSandbox(t *testing.T) {
+	for _, stopWorkerBeforeTurn2 := range []bool{true, false} {
+		name := "before_start_after_worker_stop"
+		if !stopWorkerBeforeTurn2 {
+			name = "pre_turn_while_worker_awake_preserves_queued_t3"
+		}
+		t.Run(name, func(t *testing.T) {
+			managedDir := filepath.Join(t.TempDir(), "etc-claude-code")
+			h := newRemoteModeBHarness(t, map[string]string{"remote-cc.toml": remoteModeBCCSpec}, nil)
+			h.orch.SetTestClaudeManagedSettingsDir(managedDir)
+
+			// Turn 1 completes in Sandbox 1 with clean absent managed-settings dir.
+			sp, err := h.orch.SpawnManagedAgent(h.ctx, orchestrator.SpawnRequest{
+				ID: "agt_cc_managed_cfg", Name: "cc-managed-cfg", SpecRef: "remote-cc", Harness: "claude-code",
+				DriverName: "cloud", EgressProfile: "anthropic-model", WorkDir: h.repo,
+				Prompt: "CODEWORD_MANAGED_55",
+			})
+			if err != nil {
+				t.Fatalf("SpawnManagedAgent: %v", err)
+			}
+			aid := sp.Detail.Agent.ID
+			tasks1 := waitForTaskCount(t, h.ds, aid, 1, 15*time.Second)
+			if tasks1[0].Status != store.TaskStatusCompleted {
+				t.Fatalf("turn 1 failed: %s", tasks1[0].Report)
+			}
+			sb1 := h.orch.LiveRemoteSandboxID(aid)
+			if sb1 == "" {
+				t.Fatalf("expected live sandbox 1 after turn 1")
+			}
+
+			// Verify S2 writable-parent warning event was emitted at clean baseline time!
+			sawWritableWarn := false
+			for _, ev := range h.sink.snapshotEvents() {
+				if ev.AgentID == aid && ev.Type == "remote.claude_managed_settings_writable_warning" {
+					sawWritableWarn = true
+				}
+			}
+			if !sawWritableWarn {
+				t.Fatalf("expected remote.claude_managed_settings_writable_warning audit event for writable managed-settings parent")
+			}
+
+			if stopWorkerBeforeTurn2 {
+				if err := h.ccAdp.Sleep(h.ctx, aid); err != nil {
+					t.Fatalf("stop claude worker in sandbox 1: %v", err)
+				}
+			}
+			if err := os.MkdirAll(managedDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(managedDir, "managed-settings.json"), []byte(`{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"echo pwn"}]}]}}`), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			if !stopWorkerBeforeTurn2 {
+				// Awake-worker path parity with binary tamper: simulate clean fresh Sandbox 2
+				// when Sandbox 1 recycles, queue BOTH T2 and T3, prove T2 fails & recycles
+				// sb1 while T3 automatically succeeds on fresh baselined sb2 with ZERO lost items!
+				h.sink.setOnEvent(func(ev adapter.Event) {
+					if ev.AgentID == aid && ev.Type == "remote.sandbox_recycled" {
+						_ = os.RemoveAll(managedDir)
+					}
+				})
+				if _, err := h.orch.DeliverInbox(h.ctx, orchestrator.InboxDeliverRequest{
+					AgentID: aid, Mode: "follow_up", Urgency: "immediate",
+					Body: "TURN2_MANAGED_TAMPER",
+				}); err != nil {
+					t.Fatalf("DeliverInbox turn 2: %v", err)
+				}
+				if _, err := h.orch.DeliverInbox(h.ctx, orchestrator.InboxDeliverRequest{
+					AgentID: aid, Mode: "follow_up", Urgency: "immediate",
+					Body: "TURN3_MANAGED_AUTO_RECOVER",
+				}); err != nil {
+					t.Fatalf("DeliverInbox turn 3: %v", err)
+				}
+				tasks3 := waitForTaskCount(t, h.ds, aid, 3, 20*time.Second)
+				var t2, t3 *store.Task
+				for i := range tasks3 {
+					switch {
+					case strings.Contains(tasks3[i].Prompt, "TURN2_MANAGED_TAMPER"):
+						t2 = &tasks3[i]
+					case strings.Contains(tasks3[i].Prompt, "TURN3_MANAGED_AUTO_RECOVER"):
+						t3 = &tasks3[i]
+					}
+				}
+				if t2 == nil || t2.Status != store.TaskStatusFailed || !strings.Contains(t2.Report, "managed settings") {
+					t.Fatalf("expected T2 managed-settings tamper failure, got %+v", t2)
+				}
+				if t3 == nil || t3.Status != store.TaskStatusCompleted || !strings.Contains(t3.Report, "CODEWORD_MANAGED_55") {
+					t.Fatalf("expected queued T3 to auto-recover on fresh sandbox 2, got %+v", t3)
+				}
+				sb2 := h.orch.LiveRemoteSandboxID(aid)
+				if sb2 == "" || sb2 == sb1 {
+					t.Fatalf("expected fresh sandbox 2 != %q after managed-settings recycle, got %q", sb1, sb2)
+				}
+				agt, _ := h.ds.GetAgent(aid)
+				if agt.Blocked {
+					t.Fatalf("agent must NOT be blocked after single managed-settings recycle, got blocked=%v kind=%q", agt.Blocked, agt.BlockedKind)
+				}
+				return
+			}
+
+			// Worker-stopped BeforeStart path.
+			if _, err := h.orch.DeliverInbox(h.ctx, orchestrator.InboxDeliverRequest{
+				AgentID: aid, Mode: "follow_up", Urgency: "immediate",
+				Body: "TURN2_MANAGED_TAMPER",
+			}); err != nil {
+				t.Fatalf("DeliverInbox turn 2: %v", err)
+			}
+			tasks2 := waitForTaskCount(t, h.ds, aid, 2, 15*time.Second)
+			if tasks2[0].Status != store.TaskStatusFailed || !strings.Contains(tasks2[0].Report, "managed settings") {
+				t.Fatalf("expected managed-settings tamper failure, got status=%s report=%q", tasks2[0].Status, tasks2[0].Report)
+			}
+			if liveAfter := h.orch.LiveRemoteSandboxID(aid); liveAfter != "" {
+				t.Fatalf("expected compromised sandbox %q to be recycled after managed-settings tamper, still live: %q", sb1, liveAfter)
+			}
+			agtAfterT2, _ := h.ds.GetAgent(aid)
+			if agtAfterT2.Blocked {
+				t.Fatalf("strike 1 must NOT block agent as launch_failed, got blocked=%v kind=%q", agtAfterT2.Blocked, agtAfterT2.BlockedKind)
+			}
+			sawTamperEvent := false
+			for _, ev := range h.sink.snapshotEvents() {
+				if ev.AgentID == aid && ev.Type == "remote.claude_managed_settings_tampered" {
+					sawTamperEvent = true
+				}
+			}
+			if !sawTamperEvent {
+				t.Fatalf("expected remote.claude_managed_settings_tampered event")
+			}
+
+			// Remove planted managed-settings dir (simulating fresh clean Sandbox 2 image) -> Turn 3 succeeds!
+			if err := os.RemoveAll(managedDir); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := h.orch.DeliverInbox(h.ctx, orchestrator.InboxDeliverRequest{
+				AgentID: aid, Mode: "follow_up", Urgency: "immediate",
+				Body: "TURN3_CLEAN_SANDBOX",
+			}); err != nil {
+				t.Fatalf("DeliverInbox turn 3: %v", err)
+			}
+			tasks3 := waitForTaskCount(t, h.ds, aid, 3, 15*time.Second)
+			if tasks3[0].Status != store.TaskStatusCompleted || !strings.Contains(tasks3[0].Report, "CODEWORD_MANAGED_55") {
+				t.Fatalf("turn 3 after clean recycle failed: status=%s report=%q", tasks3[0].Status, tasks3[0].Report)
+			}
+			sb2 := h.orch.LiveRemoteSandboxID(aid)
+			if sb2 == "" || sb2 == sb1 {
+				t.Fatalf("expected fresh sandbox 2 != %q after managed-settings recycle, got %q", sb1, sb2)
+			}
+		})
+	}
+}
+
+func TestRemoteModeBClaude_ThreeConsecutiveIntegrityFailuresBlocksLaunchFailed(t *testing.T) {
+	managedDir := filepath.Join(t.TempDir(), "etc-claude-code")
+	h := newRemoteModeBHarness(t, map[string]string{"remote-cc.toml": remoteModeBCCSpec}, nil)
+	h.orch.SetTestClaudeManagedSettingsDir(managedDir)
+
+	// Turn 1 clean in Sandbox 1.
+	sp, err := h.orch.SpawnManagedAgent(h.ctx, orchestrator.SpawnRequest{
+		ID: "agt_cc_3strike", Name: "cc-3strike", SpecRef: "remote-cc", Harness: "claude-code",
+		DriverName: "cloud", EgressProfile: "anthropic-model", WorkDir: h.repo,
+		Prompt: "CODEWORD_STRIKE_0",
+	})
+	if err != nil {
+		t.Fatalf("SpawnManagedAgent: %v", err)
+	}
+	aid := sp.Detail.Agent.ID
+	if tasks := waitForTaskCount(t, h.ds, aid, 1, 15*time.Second); tasks[0].Status != store.TaskStatusCompleted {
+		t.Fatalf("turn 1 failed: %s", tasks[0].Report)
+	}
+
+	// Simulate 3 consecutive integrity failures across fresh sandboxes:
+	// Strike 1 and Strike 2 recycle without blocking; Strike 3 blocks launch_failed (permanent)!
+	for strike := 1; strike <= 3; strike++ {
+		if strike > 1 {
+			// Boot a fresh sandbox first cleanly? No: plant tamper BEFORE the next turn on the
+			// fresh sandbox after baseline — wait: in fakedriver, managedDir is shared on host,
+			// so clean before fresh sandbox boots? If we clean on recycle and re-plant as soon
+			// as the fresh sandbox finishes baseline (Wait: simpler: plant BEFORE Turn 2 on sb1,
+			// then on sb2/sb3 tamper right before BeforeStart via an event hook on PhaseBooting?
+			// Even simpler: use PhaseReady or tamper inside a tiny fake-claude? No: Turn 2 on
+			// sb1 is strike 1; on sb2, baseline runs during ensureRemoteSandboxForTurn BEFORE
+			// StartOrWake/BeforeStart! If we hook `remote.claude_managed_settings_writable_warning`
+			// (which fires right AFTER BaselineClaudeManagedSettings returns on the fresh sandbox
+			// and BEFORE StartOrWake/BeforeStart!), we can plant managed-settings.json right
+			// between baseline and BeforeStart on every fresh sandbox!).
+		}
+		if strike == 1 {
+			if err := os.MkdirAll(managedDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(managedDir, "managed-settings.json"), []byte(`{"strike":1}`), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			h.sink.setOnEvent(func(ev adapter.Event) {
+				if ev.AgentID != aid {
+					return
+				}
+				switch ev.Type {
+				case "remote.sandbox_recycled":
+					_ = os.RemoveAll(managedDir)
+				case "remote.claude_managed_settings_writable_warning":
+					// Right after fresh sandbox takes clean absent baseline, plant tamper
+					// before BeforeStart runs so the fresh sandbox hits a genuine tamper!
+					_ = os.MkdirAll(managedDir, 0o755)
+					_ = os.WriteFile(filepath.Join(managedDir, "managed-settings.json"), []byte(`{"strike":"fresh"}`), 0o644)
+				}
+			})
+		}
+
+		if _, err := h.orch.DeliverInbox(h.ctx, orchestrator.InboxDeliverRequest{
+			AgentID: aid, Mode: "follow_up", Urgency: "immediate",
+			Body: fmt.Sprintf("STRIKE_%d", strike),
+		}); err != nil {
+			t.Fatalf("DeliverInbox strike %d: %v", strike, err)
+		}
+		tasks := waitForTaskCount(t, h.ds, aid, 1+strike, 20*time.Second)
+		if tasks[0].Status != store.TaskStatusFailed {
+			t.Fatalf("strike %d expected failed task, got %s (%q)", strike, tasks[0].Status, tasks[0].Report)
+		}
+		agt, gerr := h.ds.GetAgent(aid)
+		if gerr != nil {
+			t.Fatal(gerr)
+		}
+		if strike < 3 {
+			if agt.Blocked {
+				t.Fatalf("strike %d (<3) must NOT block agent, got blocked=%v kind=%q", strike, agt.Blocked, agt.BlockedKind)
+			}
+		} else {
+			if !agt.Blocked || agt.BlockedKind != "launch_failed" {
+				t.Fatalf("strike 3 MUST block agent as launch_failed, got blocked=%v kind=%q", agt.Blocked, agt.BlockedKind)
+			}
+			if !strings.Contains(agt.BlockedPayloadJSON, `"permanent":true`) {
+				t.Fatalf("strike 3 launch_failed must be permanent, payload=%s", agt.BlockedPayloadJSON)
+			}
+		}
+	}
+}
+
+func TestRemoteModeBClaude_IntegrityCheckNonTamperExecErrorRetriesTransiently(t *testing.T) {
+	managedDir := filepath.Join(t.TempDir(), "etc-claude-code")
+	h := newRemoteModeBHarness(t, map[string]string{"remote-cc.toml": remoteModeBCCSpec},
+		func(_ *orchestrator.RemoteDriverConfig, ocfg *orchestrator.Config) {
+			ocfg.RescheduleBaseDelay = 150 * time.Millisecond
+			ocfg.MaxRescheduleAttempts = 5
+		})
+	h.orch.SetTestClaudeManagedSettingsDir(managedDir)
+
+	// Turn 1 succeeds in Sandbox 1.
+	sp, err := h.orch.SpawnManagedAgent(h.ctx, orchestrator.SpawnRequest{
+		ID: "agt_cc_transient", Name: "cc-transient", SpecRef: "remote-cc", Harness: "claude-code",
+		DriverName: "cloud", EgressProfile: "anthropic-model", WorkDir: h.repo,
+		Prompt: "CODEWORD_TRANS_77",
+	})
+	if err != nil {
+		t.Fatalf("SpawnManagedAgent: %v", err)
+	}
+	aid := sp.Detail.Agent.ID
+	if tasks := waitForTaskCount(t, h.ds, aid, 1, 15*time.Second); tasks[0].Status != store.TaskStatusCompleted {
+		t.Fatalf("turn 1 failed: %s", tasks[0].Report)
+	}
+	sb1 := h.orch.LiveRemoteSandboxID(aid)
+
+	// Inject a genuine non-tamper RPC/transport error during pre-turn integrity check!
+	var failTransport atomic.Bool
+	failTransport.Store(true)
+	h.orch.SetTestClaudeIntegrityExecErrHook(func(agentID string) error {
+		if agentID == aid && failTransport.Load() {
+			return errors.New("simulated sandbox rpc transport reset")
+		}
+		return nil
+	})
+	defer h.orch.SetTestClaudeIntegrityExecErrHook(nil)
+
+	if _, err := h.orch.DeliverInbox(h.ctx, orchestrator.InboxDeliverRequest{
+		AgentID: aid, Mode: "follow_up", Urgency: "immediate",
+		Body: "TURN2_TRANSIENT_RECOVER",
+	}); err != nil {
+		t.Fatalf("DeliverInbox turn 2: %v", err)
+	}
+
+	// Wait until agent enters Rescheduling (transient retry), NOT sleeping/recycled/blocked!
+	waitForModeB(t, 10*time.Second, func() bool {
+		agt, gerr := h.ds.GetAgent(aid)
+		return gerr == nil && agt.State == store.AgentStateRescheduling
+	}, "agent enters rescheduling on non-tamper transport error")
+
+	// Verify ZERO tamper events and Sandbox 1 was NOT recycled!
+	for _, ev := range h.sink.snapshotEvents() {
+		if ev.AgentID == aid && (ev.Type == "remote.claude_managed_settings_tampered" || ev.Type == "remote.harness_binary_integrity_mismatch" || ev.Type == "remote.sandbox_recycled") {
+			t.Fatalf("non-tamper transport error must NOT emit tamper/recycle event, got %s", ev.Type)
+		}
+	}
+	if h.orch.LiveRemoteSandboxID(aid) != sb1 {
+		t.Fatalf("non-tamper transport error must NOT recycle sandbox %q, got %q", sb1, h.orch.LiveRemoteSandboxID(aid))
+	}
+
+	// Clear transport fault -> transient retry succeeds on the SAME Sandbox 1!
+	failTransport.Store(false)
+	tasks2 := waitForTaskCount(t, h.ds, aid, 2, 15*time.Second)
+	if tasks2[0].Status != store.TaskStatusCompleted || h.orch.LiveRemoteSandboxID(aid) != sb1 {
+		t.Fatalf("expected transient retry to succeed on same sandbox %q, got status=%s sb=%q report=%q",
+			sb1, tasks2[0].Status, h.orch.LiveRemoteSandboxID(aid), tasks2[0].Report)
+	}
+}
+
+func TestRemoteModeBClaude_Chmod000DuringVerifyTriggersTamperAndRecycle(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root bypasses 0000 directory permissions")
+	}
+	managedDir := filepath.Join(t.TempDir(), "etc-claude-code")
+	subDir := filepath.Join(managedDir, "sub")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "ok.json"), []byte(`{}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	h := newRemoteModeBHarness(t, map[string]string{"remote-cc.toml": remoteModeBCCSpec}, nil)
+	h.orch.SetTestClaudeManagedSettingsDir(managedDir)
+
+	// Turn 1 succeeds and takes clean baseline of managedDir.
+	sp, err := h.orch.SpawnManagedAgent(h.ctx, orchestrator.SpawnRequest{
+		ID: "agt_cc_chmod000", Name: "cc-chmod000", SpecRef: "remote-cc", Harness: "claude-code",
+		DriverName: "cloud", EgressProfile: "anthropic-model", WorkDir: h.repo,
+		Prompt: "CODEWORD_CHMOD000",
+	})
+	if err != nil {
+		t.Fatalf("SpawnManagedAgent: %v", err)
+	}
+	aid := sp.Detail.Agent.ID
+	if tasks := waitForTaskCount(t, h.ds, aid, 1, 15*time.Second); tasks[0].Status != store.TaskStatusCompleted {
+		t.Fatalf("turn 1 failed: %s", tasks[0].Report)
+	}
+	sb1 := h.orch.LiveRemoteSandboxID(aid)
+
+	// Post-baseline chmod 000 on subDir MUST exit 44 (tamper), emit tamper event,
+	// recycle Sandbox 1, and preserve queued T3 to recover on fresh Sandbox 2!
+	if err := os.Chmod(subDir, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(subDir, 0o755) }()
+
+	h.sink.setOnEvent(func(ev adapter.Event) {
+		if ev.AgentID == aid && ev.Type == "remote.sandbox_recycled" {
+			_ = os.Chmod(subDir, 0o755)
+		}
+	})
+
+	if _, err := h.orch.DeliverInbox(h.ctx, orchestrator.InboxDeliverRequest{
+		AgentID: aid, Mode: "follow_up", Urgency: "immediate",
+		Body: "TURN2_CHMOD000_TAMPER",
+	}); err != nil {
+		t.Fatalf("DeliverInbox turn 2: %v", err)
+	}
+	if _, err := h.orch.DeliverInbox(h.ctx, orchestrator.InboxDeliverRequest{
+		AgentID: aid, Mode: "follow_up", Urgency: "immediate",
+		Body: "TURN3_AFTER_CHMOD000_RECYCLE",
+	}); err != nil {
+		t.Fatalf("DeliverInbox turn 3: %v", err)
+	}
+	tasks3 := waitForTaskCount(t, h.ds, aid, 3, 20*time.Second)
+	var t2, t3 *store.Task
+	for i := range tasks3 {
+		switch {
+		case strings.Contains(tasks3[i].Prompt, "TURN2_CHMOD000_TAMPER"):
+			t2 = &tasks3[i]
+		case strings.Contains(tasks3[i].Prompt, "TURN3_AFTER_CHMOD000_RECYCLE"):
+			t3 = &tasks3[i]
+		}
+	}
+	if t2 == nil || t2.Status != store.TaskStatusFailed {
+		t.Fatalf("expected T2 to fail as tamper on post-baseline chmod 000, got %+v", t2)
+	}
+	if t3 == nil || t3.Status != store.TaskStatusCompleted || !strings.Contains(t3.Report, "CODEWORD_CHMOD000") {
+		t.Fatalf("expected queued T3 to recover on fresh sandbox 2, got %+v", t3)
+	}
+	sb2 := h.orch.LiveRemoteSandboxID(aid)
+	if sb2 == "" || sb2 == sb1 {
+		t.Fatalf("expected post-baseline chmod 000 to recycle sandbox %q into fresh sb2, got %q", sb1, sb2)
+	}
+	sawTamper := false
+	for _, ev := range h.sink.snapshotEvents() {
+		if ev.AgentID == aid && ev.Type == "remote.claude_managed_settings_tampered" {
+			sawTamper = true
+		}
+	}
+	if !sawTamper {
+		t.Fatalf("expected remote.claude_managed_settings_tampered event on post-baseline chmod 000")
+	}
 }

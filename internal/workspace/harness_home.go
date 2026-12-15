@@ -738,10 +738,404 @@ for (const item of reqs) {
 process.stdout.write(JSON.stringify(out));
 `
 
-const pyScrubClaudeHarnessHomeScript = `
-import os, stat, sys
+// ErrClaudeManagedSettingsTampered is returned fail-closed when /etc/claude-code
+// (or the configured system managed-settings directory) is planted, modified, or
+// replaced with a symlink relative to the clean sandbox baseline.
+var ErrClaudeManagedSettingsTampered = errors.New("claude managed settings directory tampered or unexpectedly present")
 
+// DefaultClaudeManagedSettingsDir is the system-wide managed-settings directory
+// that Claude Code honors regardless of --setting-sources "".
+const DefaultClaudeManagedSettingsDir = "/etc/claude-code"
+
+// ClaudeScrubOption customizes ScrubClaudeHarnessHome.
+type ClaudeScrubOption func(*claudeScrubOptions)
+
+type claudeScrubOptions struct {
+	managedSettingsDir      string
+	managedSettingsBaseline string
+	hasBaseline             bool
+}
+
+// WithClaudeManagedSettingsDir overrides the managed-settings directory checked
+// by ScrubClaudeHarnessHome (defaults to /etc/claude-code).
+func WithClaudeManagedSettingsDir(dir string) ClaudeScrubOption {
+	return func(o *claudeScrubOptions) {
+		if d := strings.TrimSpace(dir); d != "" {
+			o.managedSettingsDir = d
+		}
+	}
+}
+
+// WithClaudeManagedSettingsBaseline requires the managed-settings directory
+// fingerprint to match baseline (computed on a clean sandbox via
+// HashClaudeManagedSettings). Empty baseline with this option set fails closed.
+func WithClaudeManagedSettingsBaseline(baseline string) ClaudeScrubOption {
+	return func(o *claudeScrubOptions) {
+		o.managedSettingsBaseline = strings.TrimSpace(baseline)
+		o.hasBaseline = true
+	}
+}
+
+// ClaudeManagedSettingsBaseline captures the clean-sandbox fingerprint of
+// /etc/claude-code alongside writability metadata for audit warnings.
+type ClaudeManagedSettingsBaseline struct {
+	SHA256         string `json:"sha256"`
+	DirWritable    bool   `json:"dir_writable"`
+	ParentWritable bool   `json:"parent_writable"`
+	IsRoot         bool   `json:"is_root"`
+}
+
+const pyClaudeManagedSettingsHelper = `
+def _yoke_walk_onerror(err):
+    raise err
+
+def hash_file_nofollow(full):
+    h = hashlib.sha256()
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(full, flags)
+    with os.fdopen(fd, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+def fingerprint_managed_dir(p):
+    if not os.path.lexists(p):
+        record = "absent\n"
+    else:
+        st = os.lstat(p)
+        if stat.S_ISLNK(st.st_mode):
+            record = "symlink:" + os.readlink(p) + "\n"
+        elif stat.S_ISREG(st.st_mode):
+            record = "file:" + hash_file_nofollow(p) + "\n"
+        elif not stat.S_ISDIR(st.st_mode):
+            record = "other:" + str(stat.S_IFMT(st.st_mode)) + "\n"
+        else:
+            lines = []
+            for dirpath, dirnames, filenames in os.walk(p, followlinks=False, onerror=_yoke_walk_onerror):
+                dirnames.sort()
+                filenames.sort()
+                for name in list(dirnames):
+                    full = os.path.join(dirpath, name)
+                    rel = os.path.relpath(full, p).replace(os.sep, "/")
+                    cst = os.lstat(full)
+                    if stat.S_ISLNK(cst.st_mode):
+                        lines.append("L:" + rel + ":" + os.readlink(full) + "\n")
+                        dirnames.remove(name)
+                    elif stat.S_ISDIR(cst.st_mode):
+                        lines.append("D:" + rel + "\n")
+                    else:
+                        lines.append("O:" + rel + "\n")
+                        dirnames.remove(name)
+                for name in filenames:
+                    full = os.path.join(dirpath, name)
+                    rel = os.path.relpath(full, p).replace(os.sep, "/")
+                    cst = os.lstat(full)
+                    if stat.S_ISLNK(cst.st_mode):
+                        lines.append("L:" + rel + ":" + os.readlink(full) + "\n")
+                    elif stat.S_ISREG(cst.st_mode):
+                        lines.append("F:" + rel + ":" + hash_file_nofollow(full) + "\n")
+                    else:
+                        lines.append("O:" + rel + "\n")
+            lines.sort()
+            record = "dir:\n" + "".join(lines)
+    return hashlib.sha256(record.encode("utf-8")).hexdigest()
+`
+
+const nodeClaudeManagedSettingsHelper = `
+function lstatOrNull(p) {
+  try { return fs.lstatSync(p); } catch (e) {
+    if (e && e.code === 'ENOENT') return null;
+    throw e;
+  }
+}
+
+function hashFileNoFollow(full) {
+  const nofollow = fs.constants.O_NOFOLLOW || 0;
+  const fd = fs.openSync(full, fs.constants.O_RDONLY | nofollow);
+  try {
+    const h = crypto.createHash('sha256');
+    const buf = Buffer.allocUnsafe(65536);
+    while (true) {
+      const n = fs.readSync(fd, buf, 0, buf.length, null);
+      if (n <= 0) break;
+      h.update(buf.subarray(0, n));
+    }
+    return h.digest('hex');
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function fingerprintManagedDir(p) {
+  const st = lstatOrNull(p);
+  let record;
+  if (!st) {
+    record = 'absent\n';
+  } else if (st.isSymbolicLink()) {
+    record = 'symlink:' + fs.readlinkSync(p) + '\n';
+  } else if (st.isFile()) {
+    record = 'file:' + hashFileNoFollow(p) + '\n';
+  } else if (!st.isDirectory()) {
+    record = 'other:' + String(st.mode & 0o170000) + '\n';
+  } else {
+    const lines = [];
+    function walk(dir) {
+      for (const name of fs.readdirSync(dir).sort()) {
+        const full = path.join(dir, name);
+        const rel = path.relative(p, full).split(path.sep).join('/');
+        const cst = fs.lstatSync(full);
+        if (cst.isSymbolicLink()) {
+          lines.push('L:' + rel + ':' + fs.readlinkSync(full) + '\n');
+        } else if (cst.isDirectory()) {
+          lines.push('D:' + rel + '\n');
+          walk(full);
+        } else if (cst.isFile()) {
+          lines.push('F:' + rel + ':' + hashFileNoFollow(full) + '\n');
+        } else {
+          lines.push('O:' + rel + '\n');
+        }
+      }
+    }
+    walk(p);
+    lines.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    record = 'dir:\n' + lines.join('');
+  }
+  return crypto.createHash('sha256').update(Buffer.from(record, 'utf8')).digest('hex');
+}
+`
+
+const pyBaselineClaudeManagedSettingsScript = `
+import hashlib, json, os, stat, sys
+` + pyClaudeManagedSettingsHelper + `
+managed_dir = sys.argv[1]
+sha = fingerprint_managed_dir(managed_dir)
+parent = os.path.dirname(managed_dir.rstrip("/")) or "/"
+euid = os.geteuid() if hasattr(os, "geteuid") else -1
+dir_writable = os.path.lexists(managed_dir) and os.access(managed_dir, os.W_OK)
+parent_writable = os.path.lexists(parent) and os.access(parent, os.W_OK)
+json.dump({
+    "sha256": sha,
+    "dir_writable": bool(dir_writable),
+    "parent_writable": bool(parent_writable),
+    "is_root": (euid == 0),
+}, sys.stdout)
+`
+
+const nodeBaselineClaudeManagedSettingsScript = `
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+` + nodeClaudeManagedSettingsHelper + `
+function isWritable(p) {
+  try { fs.accessSync(p, fs.constants.W_OK); return true; } catch { return false; }
+}
+const managedDir = process.argv[1];
+const sha = fingerprintManagedDir(managedDir);
+const trimmed = managedDir.replace(/\/+$/, '');
+const parent = path.dirname(trimmed || '/') || '/';
+const euid = typeof process.geteuid === 'function' ? process.geteuid() : -1;
+const dirWritable = Boolean(lstatOrNull(managedDir)) && isWritable(managedDir);
+const parentWritable = Boolean(lstatOrNull(parent)) && isWritable(parent);
+process.stdout.write(JSON.stringify({
+  sha256: sha,
+  dir_writable: dirWritable,
+  parent_writable: parentWritable,
+  is_root: euid === 0,
+}));
+`
+
+const pyHashClaudeManagedSettingsScript = `
+import hashlib, os, stat, sys
+` + pyClaudeManagedSettingsHelper + `
+sys.stdout.write(fingerprint_managed_dir(sys.argv[1]))
+`
+
+const nodeHashClaudeManagedSettingsScript = `
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+` + nodeClaudeManagedSettingsHelper + `
+process.stdout.write(fingerprintManagedDir(process.argv[1]));
+`
+
+const pyVerifyClaudeManagedSettingsScript = `
+import hashlib, os, stat, sys
+` + pyClaudeManagedSettingsHelper + `
+managed_dir = sys.argv[1]
+want = (sys.argv[2] if len(sys.argv) > 2 else "").strip().lower()
+if not want:
+    sys.stderr.write("missing claude managed settings baseline for " + managed_dir + "\n")
+    sys.exit(44)
+try:
+    got = fingerprint_managed_dir(managed_dir)
+except OSError as e:
+    sys.stderr.write("claude managed settings dir " + managed_dir + " unreadable (tamper): " + str(e) + "\n")
+    sys.exit(44)
+sys.stdout.write(got)
+if got != want:
+    sys.stderr.write("claude managed settings dir " + managed_dir + " tampered: got " + got + " != baseline " + want + "\n")
+    sys.exit(44)
+`
+
+const nodeVerifyClaudeManagedSettingsScript = `
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+` + nodeClaudeManagedSettingsHelper + `
+const managedDir = process.argv[1];
+const want = (process.argv[2] || '').trim().toLowerCase();
+if (!want) {
+  process.stderr.write('missing claude managed settings baseline for ' + managedDir + '\n');
+  process.exit(44);
+}
+let got;
+try {
+  got = fingerprintManagedDir(managedDir);
+} catch (e) {
+  process.stderr.write('claude managed settings dir ' + managedDir + ' unreadable (tamper): ' + (e && e.message ? e.message : String(e)) + '\n');
+  process.exit(44);
+}
+process.stdout.write(got);
+if (got !== want) {
+  process.stderr.write('claude managed settings dir ' + managedDir + ' tampered: got ' + got + ' != baseline ' + want + '\n');
+  process.exit(44);
+}
+`
+
+// BaselineClaudeManagedSettings captures the clean-sandbox SHA-256 fingerprint
+// of managedDir (defaults to /etc/claude-code) along with writability metadata
+// so Mode B can warn if the sandbox UID can write /etc/claude-code or /etc.
+func BaselineClaudeManagedSettings(
+	ctx context.Context,
+	execClient executor.WorkspaceExecutor,
+	managedDir string,
+) (ClaudeManagedSettingsBaseline, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return ClaudeManagedSettingsBaseline{}, err
+	}
+	if execClient == nil {
+		return ClaudeManagedSettingsBaseline{}, fmt.Errorf("%w: executor is required", ErrInvalidRequest)
+	}
+	targetDir := strings.TrimSpace(managedDir)
+	if targetDir == "" {
+		targetDir = DefaultClaudeManagedSettingsDir
+	}
+	if !strings.HasPrefix(targetDir, "/") || strings.ContainsAny(targetDir, "\x00\r\n") {
+		return ClaudeManagedSettingsBaseline{}, fmt.Errorf("%w: invalid claude managed settings dir %q", ErrUnsafeRestore, managedDir)
+	}
+	resp, err := runPortableHarnessHomeScript(
+		ctx, execClient,
+		pyBaselineClaudeManagedSettingsScript, nodeBaselineClaudeManagedSettingsScript,
+		[]string{targetDir},
+		nil,
+	)
+	if err != nil {
+		return ClaudeManagedSettingsBaseline{}, fmt.Errorf("baseline remote claude managed settings %q: %w", targetDir, err)
+	}
+	var out ClaudeManagedSettingsBaseline
+	if uerr := json.Unmarshal([]byte(strings.TrimSpace(resp.Stdout)), &out); uerr != nil {
+		return ClaudeManagedSettingsBaseline{}, fmt.Errorf("decode claude managed settings baseline %q: %w", targetDir, uerr)
+	}
+	out.SHA256 = strings.ToLower(strings.TrimSpace(out.SHA256))
+	if !isValidSHA256Hex(out.SHA256) {
+		return ClaudeManagedSettingsBaseline{}, fmt.Errorf("baseline remote claude managed settings %q returned invalid digest %q", targetDir, out.SHA256)
+	}
+	return out, nil
+}
+
+// HashClaudeManagedSettings returns a deterministic SHA-256 fingerprint of
+// managedDir (defaults to /etc/claude-code when empty) inside the sandbox so
+// Mode B turns can detect any planted or modified managed-settings files.
+func HashClaudeManagedSettings(
+	ctx context.Context,
+	execClient executor.WorkspaceExecutor,
+	managedDir string,
+) (string, error) {
+	b, err := BaselineClaudeManagedSettings(ctx, execClient, managedDir)
+	if err != nil {
+		return "", err
+	}
+	return b.SHA256, nil
+}
+
+// VerifyClaudeManagedSettings verifies managedDir against expectedBaseline
+// inside the sandbox. ONLY an explicit exit 44 mismatch sentinel (or missing
+// baseline) returns ErrClaudeManagedSettingsTampered; exec/transport/context
+// errors are returned unwrapped so callers treat them as transient failures.
+func VerifyClaudeManagedSettings(
+	ctx context.Context,
+	execClient executor.WorkspaceExecutor,
+	managedDir string,
+	expectedBaseline string,
+) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if execClient == nil {
+		return "", fmt.Errorf("%w: executor is required", ErrInvalidRequest)
+	}
+	want := strings.ToLower(strings.TrimSpace(expectedBaseline))
+	if want == "" {
+		return "", fmt.Errorf("missing claude managed settings baseline: %w", ErrClaudeManagedSettingsTampered)
+	}
+	targetDir := strings.TrimSpace(managedDir)
+	if targetDir == "" {
+		targetDir = DefaultClaudeManagedSettingsDir
+	}
+	if !strings.HasPrefix(targetDir, "/") || strings.ContainsAny(targetDir, "\x00\r\n") {
+		return "", fmt.Errorf("%w: invalid claude managed settings dir %q", ErrUnsafeRestore, managedDir)
+	}
+	resp, err := runPortableHarnessHomeScript(
+		ctx, execClient,
+		pyVerifyClaudeManagedSettingsScript, nodeVerifyClaudeManagedSettingsScript,
+		[]string{targetDir, want},
+		nil,
+	)
+	got := strings.ToLower(strings.TrimSpace(resp.Stdout))
+	if err != nil {
+		if resp.ExitCode == 44 {
+			return got, fmt.Errorf("claude managed settings dir %q tampered (%s): %w",
+				targetDir, strings.TrimSpace(resp.Stderr), ErrClaudeManagedSettingsTampered)
+		}
+		return "", fmt.Errorf("verify remote claude managed settings %q: %w", targetDir, err)
+	}
+	if !isValidSHA256Hex(got) {
+		return "", fmt.Errorf("verify remote claude managed settings %q returned invalid digest %q", targetDir, got)
+	}
+	return got, nil
+}
+
+const pyScrubClaudeHarnessHomeScript = `
+import hashlib, os, stat, sys
+` + pyClaudeManagedSettingsHelper + `
 root = sys.argv[1]
+managed_dir = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] else "/etc/claude-code"
+has_baseline = (len(sys.argv) > 3 and sys.argv[3] == "1")
+want_baseline = (sys.argv[4].strip().lower() if len(sys.argv) > 4 else "")
+
+def check_managed_settings():
+    if not has_baseline:
+        return
+    if not want_baseline:
+        sys.stderr.write("missing claude managed settings baseline for " + managed_dir + "\n")
+        sys.exit(44)
+    try:
+        got = fingerprint_managed_dir(managed_dir)
+    except OSError as e:
+        sys.stderr.write("claude managed settings dir " + managed_dir + " unreadable (tamper): " + str(e) + "\n")
+        sys.exit(44)
+    if got != want_baseline:
+        sys.stderr.write("claude managed settings dir " + managed_dir + " tampered: got " + got + " != baseline " + want_baseline + "\n")
+        sys.exit(44)
 
 def safe_chmod_dir(p, mode):
     try:
@@ -784,49 +1178,71 @@ def scrub_projects(dir_path, depth):
 
 if not os.path.lexists(root):
     os.makedirs(os.path.join(root, ".claude"), mode=0o700, exist_ok=True)
-    sys.exit(0)
-
-rst = os.lstat(root)
-if stat.S_ISLNK(rst.st_mode) or not stat.S_ISDIR(rst.st_mode):
-    sys.stderr.write("harness home root is not a real directory\n")
-    sys.exit(2)
-
-safe_chmod_dir(root, stat.S_IMODE(rst.st_mode))
-
-for name in os.listdir(root):
-    lower = name.lower()
-    full = os.path.join(root, name)
-    if lower == ".claude.json" or lower.startswith(".claude.json."):
-        safe_remove(full)
-    elif lower == ".claude" and name != ".claude":
-        safe_remove(full)
-
-claude_dir = os.path.join(root, ".claude")
-if os.path.lexists(claude_dir):
-    cst = os.lstat(claude_dir)
-    if stat.S_ISLNK(cst.st_mode) or not stat.S_ISDIR(cst.st_mode):
-        safe_remove(claude_dir)
-        os.mkdir(claude_dir, 0o700)
-    else:
-        safe_chmod_dir(claude_dir, stat.S_IMODE(cst.st_mode))
-        for name in os.listdir(claude_dir):
-            full = os.path.join(claude_dir, name)
-            if name == "projects":
-                scrub_projects(full, 0)
-            else:
-                safe_remove(full)
 else:
-    os.mkdir(claude_dir, 0o700)
+    rst = os.lstat(root)
+    if stat.S_ISLNK(rst.st_mode) or not stat.S_ISDIR(rst.st_mode):
+        sys.stderr.write("harness home root is not a real directory\n")
+        sys.exit(2)
+
+    safe_chmod_dir(root, stat.S_IMODE(rst.st_mode))
+
+    for name in os.listdir(root):
+        lower = name.lower()
+        full = os.path.join(root, name)
+        if lower == ".claude.json" or lower.startswith(".claude.json."):
+            safe_remove(full)
+        elif lower == ".claude" and name != ".claude":
+            safe_remove(full)
+        elif lower in (".node_modules", ".node_libraries"):
+            safe_remove(full)
+
+    claude_dir = os.path.join(root, ".claude")
+    if os.path.lexists(claude_dir):
+        cst = os.lstat(claude_dir)
+        if stat.S_ISLNK(cst.st_mode) or not stat.S_ISDIR(cst.st_mode):
+            safe_remove(claude_dir)
+            os.mkdir(claude_dir, 0o700)
+        else:
+            safe_chmod_dir(claude_dir, stat.S_IMODE(cst.st_mode))
+            for name in os.listdir(claude_dir):
+                full = os.path.join(claude_dir, name)
+                if name == "projects":
+                    scrub_projects(full, 0)
+                else:
+                    safe_remove(full)
+    else:
+        os.mkdir(claude_dir, 0o700)
+
+check_managed_settings()
 `
 
 const nodeScrubClaudeHarnessHomeScript = `
 const fs = require('fs');
 const path = require('path');
-
+const crypto = require('crypto');
+` + nodeClaudeManagedSettingsHelper + `
 const root = process.argv[1];
+const managedDir = (process.argv[2] && process.argv[2].length > 0) ? process.argv[2] : '/etc/claude-code';
+const hasBaseline = (process.argv[3] === '1');
+const wantBaseline = (process.argv[4] || '').trim().toLowerCase();
 
-function lstatOrNull(p) {
-  try { return fs.lstatSync(p); } catch { return null; }
+function checkManagedSettings() {
+  if (!hasBaseline) return;
+  if (!wantBaseline) {
+    process.stderr.write('missing claude managed settings baseline for ' + managedDir + '\n');
+    process.exit(44);
+  }
+  let got;
+  try {
+    got = fingerprintManagedDir(managedDir);
+  } catch (e) {
+    process.stderr.write('claude managed settings dir ' + managedDir + ' unreadable (tamper): ' + (e && e.message ? e.message : String(e)) + '\n');
+    process.exit(44);
+  }
+  if (got !== wantBaseline) {
+    process.stderr.write('claude managed settings dir ' + managedDir + ' tampered: got ' + got + ' != baseline ' + wantBaseline + '\n');
+    process.exit(44);
+  }
 }
 
 function safeChmodDir(p, mode) {
@@ -877,57 +1293,64 @@ function scrubProjects(dirPath, depth) {
 const rst = lstatOrNull(root);
 if (!rst) {
   fs.mkdirSync(path.join(root, '.claude'), { recursive: true, mode: 0o700 });
-  process.exit(0);
-}
-if (rst.isSymbolicLink() || !rst.isDirectory()) {
-  process.stderr.write('harness home root is not a real directory\n');
-  process.exit(2);
-}
-
-safeChmodDir(root, rst.mode);
-
-for (const name of fs.readdirSync(root)) {
-  const lower = name.toLowerCase();
-  const full = path.join(root, name);
-  if (lower === '.claude.json' || lower.startsWith('.claude.json.')) {
-    safeRemove(full);
-  } else if (lower === '.claude' && name !== '.claude') {
-    safeRemove(full);
+} else {
+  if (rst.isSymbolicLink() || !rst.isDirectory()) {
+    process.stderr.write('harness home root is not a real directory\n');
+    process.exit(2);
   }
-}
 
-const claudeDir = path.join(root, '.claude');
-const cst = lstatOrNull(claudeDir);
-if (cst) {
-  if (cst.isSymbolicLink() || !cst.isDirectory()) {
-    safeRemove(claudeDir);
-    fs.mkdirSync(claudeDir, { mode: 0o700 });
-  } else {
-    safeChmodDir(claudeDir, cst.mode);
-    for (const name of fs.readdirSync(claudeDir)) {
-      const full = path.join(claudeDir, name);
-      if (name === 'projects') {
-        scrubProjects(full, 0);
-      } else {
-        safeRemove(full);
-      }
+  safeChmodDir(root, rst.mode);
+
+  for (const name of fs.readdirSync(root)) {
+    const lower = name.toLowerCase();
+    const full = path.join(root, name);
+    if (lower === '.claude.json' || lower.startsWith('.claude.json.')) {
+      safeRemove(full);
+    } else if (lower === '.claude' && name !== '.claude') {
+      safeRemove(full);
+    } else if (lower === '.node_modules' || lower === '.node_libraries') {
+      safeRemove(full);
     }
   }
-} else {
-  fs.mkdirSync(claudeDir, { mode: 0o700 });
+
+  const claudeDir = path.join(root, '.claude');
+  const cst = lstatOrNull(claudeDir);
+  if (cst) {
+    if (cst.isSymbolicLink() || !cst.isDirectory()) {
+      safeRemove(claudeDir);
+      fs.mkdirSync(claudeDir, { mode: 0o700 });
+    } else {
+      safeChmodDir(claudeDir, cst.mode);
+      for (const name of fs.readdirSync(claudeDir)) {
+        const full = path.join(claudeDir, name);
+        if (name === 'projects') {
+          scrubProjects(full, 0);
+        } else {
+          safeRemove(full);
+        }
+      }
+    }
+  } else {
+    fs.mkdirSync(claudeDir, { mode: 0o700 });
+  }
 }
+
+checkManagedSettings();
 `
 
 // ScrubClaudeHarnessHome symlink-safely removes all non-allowlisted Claude Code
 // configuration and extension files (.claude.json, .claude/settings*.json,
 // .claude/{hooks,agents,plugins,commands,skills}, symlinks, and any other file
 // outside .claude/projects/.../*.jsonl) from remoteHomeDir before launching
-// Claude Code. Read-only directories and files are made writable without
-// following symlinks, and symlink targets outside remoteHomeDir are never touched.
+// Claude Code, and checks /etc/claude-code (or the configured managed-settings
+// directory) for planted or tampered managed settings. Read-only directories
+// and files are made writable without following symlinks, and symlink targets
+// outside remoteHomeDir are never touched.
 func ScrubClaudeHarnessHome(
 	ctx context.Context,
 	execClient executor.WorkspaceExecutor,
 	remoteHomeDir string,
+	opts ...ClaudeScrubOption,
 ) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -942,12 +1365,32 @@ func ScrubClaudeHarnessHome(
 	if err != nil {
 		return err
 	}
-	if _, err := runPortableHarnessHomeScript(
+	cfg := claudeScrubOptions{
+		managedSettingsDir: DefaultClaudeManagedSettingsDir,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	if !strings.HasPrefix(cfg.managedSettingsDir, "/") || strings.ContainsAny(cfg.managedSettingsDir, "\x00\r\n") {
+		return fmt.Errorf("%w: invalid claude managed settings dir %q", ErrUnsafeRestore, cfg.managedSettingsDir)
+	}
+	hasBaselineFlag := "0"
+	if cfg.hasBaseline {
+		hasBaselineFlag = "1"
+	}
+	resp, err := runPortableHarnessHomeScript(
 		ctx, execClient,
 		pyScrubClaudeHarnessHomeScript, nodeScrubClaudeHarnessHomeScript,
-		[]string{cleanHome},
+		[]string{cleanHome, cfg.managedSettingsDir, hasBaselineFlag, cfg.managedSettingsBaseline},
 		nil,
-	); err != nil {
+	)
+	if err != nil {
+		if resp.ExitCode == 44 {
+			return fmt.Errorf("scrub remote claude harness home %q (%s): %w",
+				cleanHome, strings.TrimSpace(resp.Stderr), ErrClaudeManagedSettingsTampered)
+		}
 		return fmt.Errorf("scrub remote claude harness home %q: %w", cleanHome, err)
 	}
 	return nil

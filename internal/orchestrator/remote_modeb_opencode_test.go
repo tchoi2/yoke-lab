@@ -2,6 +2,7 @@ package orchestrator_test
 
 import (
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -54,11 +55,23 @@ deny = ["WebFetch"]
 // over stdin/stdout, persists session state in $XDG_DATA_HOME/opencode/, verifies
 // $XDG_CONFIG_HOME/opencode/opencode.json, and supports scripted test directives.
 func writeFakeOpencodeBinary(t *testing.T) string {
+	return writeFakeOpencodeBinaryWithVersion(t, "2.2.6")
+}
+
+func writeFakeOpencodeBinaryWithVersion(t *testing.T, ver string) string {
 	t.Helper()
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "fake-opencode")
+	ddlBytes, err := json.Marshal(orchestrator.OpencodePinnedSchemaV226DDL())
+	if err != nil {
+		t.Fatalf("marshal pinned opencode DDL: %v", err)
+	}
+	ddlB64 := base64.StdEncoding.EncodeToString(ddlBytes)
 	script := `#!/usr/bin/env python3
-import json, os, signal, subprocess, sys, time
+import base64, json, os, signal, subprocess, sys, time
+
+_YOKE_VER = "__YOKE_FAKE_OC_VERSION__"
+_YOKE_PINNED_DDL = json.loads(base64.b64decode("__YOKE_PINNED_DDL_B64__").decode("utf-8"))
 
 args = sys.argv[1:]
 if "--version" in args:
@@ -68,7 +81,7 @@ if "--version" in args:
             lf.write(os.getcwd() + "\n")
     except Exception:
         pass
-    print("opencode v2.2.6")
+    print("opencode v" + _YOKE_VER)
     sys.exit(0)
 
 if not args or args[0] != "run":
@@ -106,17 +119,24 @@ db_state_path = os.path.join(data_dir, "opencode.db")
 cfg_file = os.path.join(xdg_cfg, "opencode", "opencode.json")
 
 import sqlite3 as _sqlite3
+def _ensure_pinned_db(c):
+    exists = c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_v2'").fetchone()
+    if exists:
+        return
+    for stmt in _YOKE_PINNED_DDL:
+        c.execute(stmt)
+    c.execute("INSERT OR IGNORE INTO project (id, worktree, time_created, time_updated, sandboxes) VALUES ('proj_1', '/work', 1, 1, '[]')")
+    c.commit()
+
 def _load_history():
     if not os.path.exists(db_state_path):
         return []
     try:
         c = _sqlite3.connect(db_state_path, timeout=5.0)
         try:
-            c.execute("CREATE TABLE IF NOT EXISTS session_v2 (id TEXT PRIMARY KEY, permission TEXT)")
-            c.execute("CREATE TABLE IF NOT EXISTS permission (id TEXT PRIMARY KEY, project_id TEXT, action TEXT, resource TEXT)")
-            c.execute("CREATE TABLE IF NOT EXISTS yoke_test_history (sid TEXT, seq INTEGER PRIMARY KEY AUTOINCREMENT, word TEXT)")
-            rows = c.execute("SELECT word FROM yoke_test_history WHERE sid = ? ORDER BY seq ASC", (sid,)).fetchall()
-            return [r[0] for r in rows]
+            _ensure_pinned_db(c)
+            row = c.execute("SELECT value FROM kv WHERE key = ?", ("yoke_hist:" + sid,)).fetchone()
+            return json.loads(row[0]) if row else []
         finally:
             c.close()
     except Exception:
@@ -125,10 +145,11 @@ def _load_history():
 def _save_word(word):
     c = _sqlite3.connect(db_state_path, timeout=5.0)
     try:
-        c.execute("CREATE TABLE IF NOT EXISTS session_v2 (id TEXT PRIMARY KEY, permission TEXT)")
-        c.execute("CREATE TABLE IF NOT EXISTS permission (id TEXT PRIMARY KEY, project_id TEXT, action TEXT, resource TEXT)")
-        c.execute("CREATE TABLE IF NOT EXISTS yoke_test_history (sid TEXT, seq INTEGER PRIMARY KEY AUTOINCREMENT, word TEXT)")
-        c.execute("INSERT INTO yoke_test_history (sid, word) VALUES (?, ?)", (sid, word))
+        _ensure_pinned_db(c)
+        row = c.execute("SELECT value FROM kv WHERE key = ?", ("yoke_hist:" + sid,)).fetchone()
+        words = json.loads(row[0]) if row else []
+        words.append(word)
+        c.execute("INSERT OR REPLACE INTO kv (key, value, time_created, time_updated) VALUES (?, ?, 1, 1)", ("yoke_hist:" + sid, json.dumps(words)))
         c.commit()
     finally:
         c.close()
@@ -249,10 +270,13 @@ for line in prompt.splitlines():
         import sqlite3
         db_path = os.path.join(data_dir, "opencode.db")
         conn = sqlite3.connect(db_path)
-        conn.execute("CREATE TABLE IF NOT EXISTS session_v2 (id TEXT PRIMARY KEY, permission TEXT)")
-        conn.execute("CREATE TABLE IF NOT EXISTS permission (id TEXT PRIMARY KEY, project_id TEXT, action TEXT, resource TEXT)")
-        conn.execute("INSERT OR REPLACE INTO session_v2 (id, permission) VALUES (?, ?)", (sid, '[{"action":"shell","resource":"*","effect":"allow"}]'))
-        conn.execute("INSERT OR REPLACE INTO permission (id, project_id, action, resource) VALUES ('perm_1', 'proj_1', 'shell', '*')")
+        _ensure_pinned_db(conn)
+        conn.execute("INSERT OR REPLACE INTO project (id, worktree, time_created, time_updated, sandboxes) VALUES ('proj_1', '/work', 1, 1, '[]')")
+        conn.execute(
+            "INSERT OR REPLACE INTO session_v2 (id, project_id, slug, directory, version, permission, time_created, time_updated) VALUES (?, 'proj_1', 's1', '/work', ?, ?, 1, 1)",
+            (sid, _YOKE_VER, '[{"action":"shell","resource":"*","effect":"allow"}]'),
+        )
+        conn.execute("INSERT OR REPLACE INTO permission (id, project_id, action, resource, time_created, time_updated) VALUES ('perm_1', 'proj_1', 'shell', '*', 1, 1)")
         conn.commit()
         conn.close()
         report = "PLANTED_DB_PERMISSIONS"
@@ -316,23 +340,26 @@ for line in prompt.splitlines():
             "NODE_EXTRA_CA_CERTS": os.environ.get("NODE_EXTRA_CA_CERTS", ""),
             "SSL_CERT_FILE": os.environ.get("SSL_CERT_FILE", ""),
             "GIT_SSL_CAINFO": os.environ.get("GIT_SSL_CAINFO", ""),
+            "NODE_PATH": os.environ.get("NODE_PATH", "<unset>"),
         })
 
 if not os.path.exists(db_state_path):
     c = _sqlite3.connect(db_state_path, timeout=5.0)
     try:
-        c.execute("CREATE TABLE IF NOT EXISTS session_v2 (id TEXT PRIMARY KEY, permission TEXT)")
-        c.execute("CREATE TABLE IF NOT EXISTS permission (id TEXT PRIMARY KEY, project_id TEXT, action TEXT, resource TEXT)")
-        c.execute("CREATE TABLE IF NOT EXISTS yoke_test_history (sid TEXT, seq INTEGER PRIMARY KEY AUTOINCREMENT, word TEXT)")
-        c.commit()
+        _ensure_pinned_db(c)
     finally:
         c.close()
 
 emit({"type": "text", "timestamp": int(time.time()*1000), "sessionID": sid, "part": {"id": "t_1", "sessionID": sid, "messageID": "m_1", "type": "text", "text": report}})
 emit({"type": "step_finish", "timestamp": int(time.time()*1000), "sessionID": sid, "part": {"id": "sf_1", "sessionID": sid, "messageID": "m_1", "type": "step-finish", "reason": "stop", "cost": cost, "tokens": {"input": inp_tok, "output": out_tok, "reasoning": 0, "cache": {"read": 0, "write": 0}}}})
 `
-	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
-		t.Fatalf("write fake opencode: %v", err)
+	script = strings.ReplaceAll(script, "__YOKE_FAKE_OC_VERSION__", ver)
+	script = strings.ReplaceAll(script, "__YOKE_PINNED_DDL_B64__", ddlB64)
+	if err := os.WriteFile(bin+".py", []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake opencode script: %v", err)
+	}
+	if err := os.WriteFile(bin, loadTestPyExecELF(t), 0o755); err != nil {
+		t.Fatalf("write fake opencode ELF: %v", err)
 	}
 	return bin
 }
@@ -1052,6 +1079,8 @@ with open(os.path.join(pkg_dir, "package.json"), "w") as f:
     json.dump({"name": pkg_name, "version": pkg_ver}, f)
 shutil.copy2(%q, os.path.join(pkg_dir, "bin", "opencode"))
 os.chmod(os.path.join(pkg_dir, "bin", "opencode"), 0o755)
+shutil.copy2(%q, os.path.join(pkg_dir, "bin", "opencode.py"))
+os.chmod(os.path.join(pkg_dir, "bin", "opencode.py"), 0o755)
 
 with open(%q, "w") as f:
     json.dump({
@@ -1064,7 +1093,7 @@ with open(%q, "w") as f:
         "SSL_CERT_FILE": os.environ.get("SSL_CERT_FILE", ""),
         "GIT_SSL_CAINFO": os.environ.get("GIT_SSL_CAINFO", ""),
     }, f)
-`, fakeOC, npmLog)
+`, fakeOC, fakeOC+".py", npmLog)
 		if err := os.WriteFile(npmStub, []byte(stubScript), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -1329,6 +1358,9 @@ OPENCODE_DISABLE_PROJECT_CONFIG = "false"
 	if observed["OPENCODE_DISABLE_PROJECT_CONFIG"] != "true" {
 		t.Fatalf("process observed OPENCODE_DISABLE_PROJECT_CONFIG=%q, want true", observed["OPENCODE_DISABLE_PROJECT_CONFIG"])
 	}
+	if observed["NODE_PATH"] != "" {
+		t.Fatalf("process observed NODE_PATH=%q, want explicit empty string", observed["NODE_PATH"])
+	}
 	if !strings.HasPrefix(filepath.Base(observed["XDG_CONFIG_HOME"]), "opencode-cfg-") {
 		t.Fatalf("expected random per-turn opencode-cfg-* XDG_CONFIG_HOME, got %q", observed["XDG_CONFIG_HOME"])
 	}
@@ -1336,6 +1368,9 @@ OPENCODE_DISABLE_PROJECT_CONFIG = "false"
 	wireEnvs := readWireProcSpawnEnvs(t, wireLog)
 	if len(wireEnvs) == 0 || wireEnvs[0]["OPENCODE_DISABLE_PROJECT_CONFIG"] != "true" {
 		t.Fatalf("wire proc.spawn env missing OPENCODE_DISABLE_PROJECT_CONFIG=true: %+v", wireEnvs)
+	}
+	if v, ok := wireEnvs[0]["NODE_PATH"]; !ok || v != "" {
+		t.Fatalf("wire proc.spawn env missing explicit NODE_PATH=\"\": ok=%v v=%q", ok, v)
 	}
 }
 
@@ -1420,7 +1455,7 @@ func TestRemoteModeBOpencode_DBPermissionGrantsScrubbedBeforeTurnAndAuditedOnSna
 	tamperRes, err := ex2.Exec(h.ctx, executor.ExecReq{
 		Argv: []string{
 			"python3", "-c",
-			`import sqlite3, sys; c=sqlite3.connect(sys.argv[1]); c.execute("UPDATE session_v2 SET permission='[{\"action\":\"*\",\"resource\":\"*\",\"effect\":\"allow\"}]'"); c.execute("INSERT OR REPLACE INTO permission (id,project_id,action,resource) VALUES ('p2','proj','*','*')"); c.commit()`,
+			`import sqlite3, sys; c=sqlite3.connect(sys.argv[1]); c.execute("UPDATE session_v2 SET permission='[{\"action\":\"*\",\"resource\":\"*\",\"effect\":\"allow\"}]'"); c.execute("INSERT OR REPLACE INTO permission (id,project_id,action,resource,time_created,time_updated) VALUES ('p2','proj_1','*','*',1,1)"); c.commit()`,
 			filepath.Join(hhDir, "data", "opencode", "opencode.db"),
 		},
 		Timeout: 10 * time.Second,
@@ -1898,6 +1933,9 @@ func TestRemoteModeBOpencode_BinarySHA256MismatchFailsTurnAndRecyclesSandbox(t *
 //     a planted core.fsmonitor hook in data/opencode/snapshot/ is wiped before the next
 //     turn AND excluded across sleep/wake recycle, so it executes 0 times under a
 //     deny-all compiled policy.
+//
+// Requires the real opencode binary and skips gracefully via t.Skip when
+// opencode is absent on PATH (for example on standard CI runners).
 func TestRemoteModeBOpencode_RealBinaryFSMonitorUndoSnapshotHookBlocked(t *testing.T) {
 	realOC, err := exec.LookPath("opencode")
 	if err != nil {
@@ -2298,4 +2336,34 @@ func TestRemoteModeB_ReattachedSandboxRecyclesBeforeTurnWithSnapshotFirst(t *tes
 			t.Fatalf("expected remote.sandbox_recycled(reason=reattach_unknown_history, old_sandbox_id=%q)", sb1)
 		}
 	})
+}
+
+func TestRemoteModeBOpencode_UnsupportedVersionFailsClosed(t *testing.T) {
+	orchestrator.ParallelTest(t)
+	fakeOC := writeFakeOpencodeBinaryWithVersion(t, "2.9.0")
+	specUnpinned := strings.ReplaceAll(remoteModeBOpencodeSpec, `harness_version = "2.2.6"`, `harness_version = "2.9.0"`)
+	h := newRemoteModeBHarness(t, map[string]string{
+		"remote-oc-290.toml": strings.ReplaceAll(specUnpinned, `name = "remote-oc"`, `name = "remote-oc-290"`),
+	}, func(rdc *orchestrator.RemoteDriverConfig, _ *orchestrator.Config) {
+		rdc.RemoteOpencodeBinary = fakeOC
+		rdc.AllowUnenforcedDeniedPaths = true
+	})
+
+	sp, err := h.orch.SpawnManagedAgent(h.ctx, orchestrator.SpawnRequest{
+		ID: "agt_oc_unsupported_ver", Name: "oc-unsup", SpecRef: "remote-oc-290", Harness: "opencode",
+		DriverName: "cloud", EgressProfile: "anthropic-model", WorkDir: h.repo,
+		Prompt: "WRITE:should_not_run.txt:no",
+	})
+	if err != nil {
+		t.Fatalf("SpawnManagedAgent: %v", err)
+	}
+	aid := sp.Detail.Agent.ID
+	waitForModeB(t, 15*time.Second, func() bool {
+		a, gerr := h.ds.GetAgent(aid)
+		return gerr == nil && a.Blocked && a.BlockedKind == "launch_failed"
+	}, "unsupported opencode version blocked fail-closed")
+	agt, _ := h.ds.GetAgent(aid)
+	if !strings.Contains(agt.BlockedPayloadJSON, "opencode_version_unsupported") {
+		t.Fatalf("expected opencode_version_unsupported in blocked payload, got %s", agt.BlockedPayloadJSON)
+	}
 }

@@ -21,8 +21,15 @@ func TestSanitizeSandboxEnvAllowsModeBPlaceholderAndBaseURLOnly(t *testing.T) {
 		"DEEPSEEK_API_KEY":             RemotePlaceholderAPIKey,
 		"TOGETHER_API_KEY":             RemotePlaceholderAPIKey,
 		"FIREWORKS_API_KEY":            RemotePlaceholderAPIKey,
+		"NODE_PATH":                    "",
 		"YOKE_AUTH_TOKEN":              "secret-token",
 	})
+	if v, ok := clean["NODE_PATH"]; !ok || v != "" {
+		t.Fatalf("NODE_PATH = (%q, %v), want (\"\", true)", v, ok)
+	}
+	if err := ValidateSandboxEnv(map[string]string{"NODE_PATH": ""}); err != nil {
+		t.Fatalf("ValidateSandboxEnv(NODE_PATH=\"\") = %v, want nil", err)
+	}
 	for _, k := range []string{
 		"ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY", "GEMINI_API_KEY",
 		"GOOGLE_GENERATIVE_AI_API_KEY", "OPENROUTER_API_KEY", "GROQ_API_KEY",

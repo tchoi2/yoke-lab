@@ -96,7 +96,8 @@ func classifyPreTurnError(err error) (cause string, permanent bool) {
 		errors.Is(err, ErrRemoteModeBEgressProfileRequired),
 		errors.Is(err, ErrRemoteModeBGatewayCARequired),
 		errors.Is(err, ErrUnpinnedHarnessInstall),
-		errors.Is(err, ErrHarnessVersionMismatch):
+		errors.Is(err, ErrHarnessVersionMismatch),
+		errors.Is(err, ErrOpencodeVersionUnsupported):
 		return LaunchCauseBadSpec, true
 
 	case errors.Is(err, sandboxdriver.ErrInvalidParams),

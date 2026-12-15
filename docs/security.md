@@ -347,15 +347,23 @@ by its UID inside that sandbox for the remainder of that sandbox lifetime
   daemon restart with unknown prior history -- `yoke` snapshots after quiesce,
   destroys the sandbox, and wakes into a fresh sandbox before running the turn.
 - **Tripwires vs real enforcement:** per-turn random `O_EXCL` config
-  directories, `opencode.db` permission scrubbing, and pre-spawn binary
-  SHA-256 verification are defense-in-depth hygiene and tamper tripwires, not
-  cryptographic guarantees against a same-UID process inside a compromised
-  sandbox. In particular, there is an inherent hash-then-exec TOCTOU window
-  between `BeforeStart` hashing the harness binary and `proc.spawn` executing
-  it, and a same-UID process can still locate a random config directory after
-  creation. Real enforcement comes from the `I3`/`I4` sandbox isolation
-  boundary, the external egress gateway policy, the absence of real credentials
-  inside the sandbox, and host-side Zone 1 diff and promote gates.
+  directories, `opencode.db` permission and `schedule` table scrubbing,
+  `/etc/claude-code` managed-settings baseline verification, and pre-spawn
+  binary SHA-256 verification (for both `claude-code` and `opencode`) are
+  defense-in-depth hygiene and tamper tripwires, not cryptographic guarantees
+  against a same-UID process inside a compromised sandbox. In particular:
+  - These checks are point-in-time: there is an inherent hash-then-exec TOCTOU
+    window between `BeforeStart` verifying the binary or `/etc/claude-code` and
+    `proc.spawn` executing, and a lingering background job could plant and
+    remove files between checks.
+  - The in-sandbox verifiers execute via the sandbox's `python3` or `node`
+    interpreter, and `/etc/claude-code` fingerprinting records symlink targets
+    verbatim without following symlinks into target files.
+  - A same-UID process can still locate a random config directory after
+    creation.
+  Real enforcement comes from the `I3`/`I4` sandbox isolation boundary, the
+  external egress gateway policy, the absence of real credentials inside the
+  sandbox, and host-side Zone 1 diff and promote gates.
 
 ## Remote Mode B Harness Home Isolation
 
@@ -363,7 +371,59 @@ For remote Mode B `claude-code` agents, the Zone 1 harness-home snapshot and
 rehydration enforce a strict allowlist retaining only regular `*.jsonl` files
 at any depth under `.claude/projects/<project>/` (plus their real directory
 ancestors), and `BeforeStart` scrubs all other files under `/tmp/.yoke/home`
-before every spawn or wake.
+before every spawn or wake. On clean sandbox creation (never on reattached
+sandboxes), `yoke` baselines:
+
+- **Harness binary / npm package integrity:** if `realpath(bin)` is a native
+  ELF binary, `yoke` hashes `realpath(bin)` directly. If `realpath(bin)` is a
+  Node JS entry (`.js`/`.mjs`/`.cjs` or a `node` shebang), `yoke` locates the
+  enclosing `package.json` (requiring a valid `version` and refusing any
+  package root inside the harness home), queries the resolved `node` binary
+  itself with `NODE_PATH=""` for `require('module').globalPaths` (covering
+  `<node prefix>/lib/node`, `$HOME/.node_modules`, and `$HOME/.node_libraries`)
+  plus `require('module')._nodeModulePaths(pkgRoot)`, computes a deterministic
+  SHA-256 manifest of every regular file and symlink link target under the
+  package root and every returned module-resolution directory (recording
+  explicit absent markers so newly created directories trip verification, and
+  failing closed on unreadable directories), and includes `realpath(node)` and
+  its SHA-256. Symlinks in the manifest record only the link target string, not
+  the target file's content. Any other shell or script wrapper fails closed at
+  baseline. Mode B also strips caller `NODE_PATH`, sets `NODE_PATH=""` in the
+  remote harness environment, and wipes `$HOME/.node_modules` and
+  `$HOME/.node_libraries` (symlink-safely) in `BeforeStart`.
+  - **Verification cost and Zone 1 stat-cache:** hashing large global
+    `node_modules` trees from scratch on every turn would add per-turn I/O
+    latency. At baseline, `yoke` records an in-memory Zone 1 per-file
+    stat-cache `(dev, ino, size, mtime_ns, ctime_ns) -> sha256` on the live
+    sandbox state (never persisted to or trusted from sandbox disk) and streams
+    it via stdin to subsequent verifiers in the same sandbox lifetime. Regular
+    files matching all five stat fields reuse the Zone 1 baseline digest
+    without re-reading bytes; any overwrite, rename, `chmod`, or `utimes`
+    backdating changes `ctime_ns` (or `ino`/`size`/`mtime_ns`) and forces a
+    fresh read and hash check (failing closed with tamper on mismatch or
+    error).
+- **`/etc/claude-code` managed settings:** `yoke` computes a deterministic
+  SHA-256 fingerprint of `/etc/claude-code` (recording only symlink link target
+  strings without following symlinks into target files, and failing closed on
+  unreadable directories) and emits a warning event
+  (`remote.claude_managed_settings_writable_warning`) if `/etc/claude-code` or
+  `/etc` is writable by the sandbox UID (or if the sandbox runs as root).
+
+Both baselines are verified before every turn (`BeforeStart` on worker launch
+or restart, and pre-turn verification when reusing an awake worker). A genuine
+mismatch -- or a post-baseline `OSError` such as an unreadable (`0000`)
+directory or file encountered during verification -- fails the current turn,
+emits a tamper event, recycles the sandbox (snapshot-first) while preserving
+queued inbox items for a fresh sandbox, and blocks the agent (`launch_failed`)
+after 3 consecutive integrity failures across fresh sandboxes. Exec, transport,
+and context errors are treated as transient retries with no tamper event and no
+sandbox recycle.
+
+Note on `/etc/claude-code` managed settings: Claude Code honors
+`/etc/claude-code/managed-settings.json` (and `/etc/claude-code/managed-settings.d/`)
+regardless of `--setting-sources ""`. Remote Mode B containers should run as a
+non-root UID and/or never ship a writable `/etc/claude-code` directory so an
+in-sandbox turn cannot plant system managed settings.
 
 Note on auto-memory: Claude Code honours
 `~/.claude/projects/<enc>/memory/MEMORY.md` regardless of `--setting-sources`.
@@ -375,12 +435,35 @@ in-sandbox walkers and host Go filtering) and rehydration enforce a strict
 allowlist retaining only regular SQLite files `data/opencode/opencode.db`,
 `data/opencode/opencode.db-wal`, and `data/opencode/opencode.db-shm` (plus
 their real directory ancestors `data` and `data/opencode`), excluding
-`data/opencode/snapshot/`, `state/`, `config/`, `home/`, `cache/`, and all
-symlinks. Before every turn, `BeforeStart` scrubs all non-allowlisted paths
-under `/tmp/.yoke/home`, refuses symlinked DB or `-wal`/`-shm` sidecars,
-scrubs `opencode.db` permission grants fail-closed, and writes compiled policy
-into a fresh per-turn random `O_EXCL` `XDG_CONFIG_HOME` directory outside the
-snapshot root.
+`data/opencode/snapshot/`, `data/opencode/shell/`, `state/`, `config/`,
+`home/`, `cache/`, and all symlinks. Before every turn, `BeforeStart` scrubs
+non-allowlisted paths under `/tmp/.yoke/home` (keeping a real
+`data/opencode/shell/` directory unscrubbed within a single live sandbox
+lifetime for background-job output retrieval, never across sleep/wake/recycle),
+refuses symlinked DB or `-wal`/`-shm` sidecars, verifies the exact pinned
+`opencode` SQLite `sqlite_master` schema DDL for `opencode v2.2.6` (any other
+`opencode` version fails closed permanently as a `BadSpec` launch block with
+`opencode_version_unsupported`, and any extra, missing, or altered table,
+index, column, `DEFAULT` clause, `CHECK`/`GENERATED` definition, trigger, or
+view fails closed), scrubs `opencode.db` permission grants and `schedule` table
+rows fail-closed (with `PRAGMA trusted_schema = OFF`, verifying zero remaining
+rows post-commit), and writes compiled policy into a fresh per-turn random
+`O_EXCL` `XDG_CONFIG_HOME` directory outside the snapshot root. Across
+sleep/wake and policy-tightening recycles, the `opencode.db` snapshot scrub
+additionally executes `DELETE FROM job` and `DELETE FROM session_inbox` (with
+the same pinned-schema check and post-commit zero-row verification) so stale
+recovery jobs or queued session prompts cannot replay under a tightened policy.
+If an agent carries a half-migrated or older-version `opencode.db` that fails
+the pinned DDL check, `yoke` preserves the sandbox in `degraded` posture rather
+than discarding work; operators recover with `yoke agents wake <id> --mode fresh`.
+
+Residual on `opencode.db` content checking: while the exact DDL of all 24
+tables and 21 indexes is pinned and `session_v2.permission`, `permission`,
+`schedule`, and (on snapshot) `job` and `session_inbox` are actively scrubbed,
+row contents in `project.commands`, `instruction_entry`, `instruction_state`,
+`kv`, and `credential` are DDL-pinned only and not content-checked; real
+enforcement for any text or metadata stored there comes from the sandbox
+isolation boundary, egress gateway policy, and Zone 1 diff/promote gates.
 
 Run `yoke doctor` to inspect the active local isolation level and see warnings
 whenever the daemon falls back to I1 or has non-retired agents running at

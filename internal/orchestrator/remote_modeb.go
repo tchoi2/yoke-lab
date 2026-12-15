@@ -885,10 +885,314 @@ func resolveRemoteWorkDir(ctx context.Context, remoteExec executor.WorkspaceExec
 	return strings.TrimSpace(res.Stdout)
 }
 
+const pyHashBinaryHelper = `
+import json as _yoke_json
+import subprocess as _yoke_subprocess
+
+class _YokeUnsupportedBinaryError(Exception):
+    pass
+
+def _yoke_walk_onerror(err):
+    raise err
+
+def _yoke_stat_tuple(st):
+    return [str(st.st_dev), str(st.st_ino), str(st.st_size), str(st.st_mtime_ns), str(st.st_ctime_ns)]
+
+def _yoke_sha256_file_nofollow(p):
+    h = hashlib.sha256()
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(p, flags)
+    with os.fdopen(fd, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+def _yoke_sha256_file_cached(p, st, cache_in=None, cache_out=None, stats=None):
+    tup = _yoke_stat_tuple(st)
+    if isinstance(cache_in, dict):
+        ent = cache_in.get(p)
+        if (
+            isinstance(ent, list)
+            and len(ent) == 6
+            and ent[:5] == tup
+            and isinstance(ent[5], str)
+            and len(ent[5]) == 64
+        ):
+            if isinstance(stats, dict):
+                stats["cache_hits"] = stats.get("cache_hits", 0) + 1
+            return ent[5]
+    digest = _yoke_sha256_file_nofollow(p)
+    if isinstance(stats, dict):
+        stats["cache_misses"] = stats.get("cache_misses", 0) + 1
+    if isinstance(cache_out, dict):
+        cache_out[p] = tup + [digest]
+    return digest
+
+def _yoke_load_stat_cache_stdin():
+    try:
+        if sys.stdin is None or sys.stdin.isatty():
+            return None
+        raw = sys.stdin.read().strip()
+        if not raw:
+            return None
+        doc = _yoke_json.loads(raw)
+        if isinstance(doc, dict):
+            return doc
+    except Exception:
+        pass
+    return None
+
+def _yoke_discover_node_module_dirs(node_real, pkg_root, harness_home=""):
+    probe = (
+        "const m=require('module');"
+        "const p=process.argv[1];"
+        "const out=[].concat("
+        "Array.isArray(m.globalPaths)?m.globalPaths:[],"
+        "typeof m._nodeModulePaths==='function'?m._nodeModulePaths(p):[]"
+        ");"
+        "process.stdout.write(JSON.stringify(out));"
+    )
+    env = dict(os.environ)
+    env["NODE_PATH"] = ""
+    try:
+        res = _yoke_subprocess.run(
+            [node_real, "--no-warnings", "-e", probe, pkg_root],
+            env=env,
+            stdout=_yoke_subprocess.PIPE,
+            stderr=_yoke_subprocess.PIPE,
+            timeout=10,
+        )
+    except Exception as e:
+        raise _YokeUnsupportedBinaryError("failed to query node module resolution paths from " + node_real + ": " + str(e))
+    if res.returncode != 0:
+        err_txt = res.stderr.decode("utf-8", "replace").strip()
+        raise _YokeUnsupportedBinaryError("node module path probe exited " + str(res.returncode) + ": " + err_txt)
+    try:
+        raw_paths = _yoke_json.loads(res.stdout.decode("utf-8"))
+    except Exception as e:
+        raise _YokeUnsupportedBinaryError("invalid JSON from node module path probe: " + str(e))
+    if not isinstance(raw_paths, list):
+        raise _YokeUnsupportedBinaryError("node module path probe returned non-list")
+
+    seen = set()
+    dirs = []
+    pkg_clean = os.path.normpath(pkg_root).rstrip("/")
+    def _add(p):
+        if not isinstance(p, str):
+            return
+        p = p.strip()
+        if not p:
+            return
+        norm = os.path.normpath(p)
+        if norm == pkg_clean or norm.startswith(pkg_clean + "/"):
+            return
+        if norm not in seen:
+            seen.add(norm)
+            dirs.append(norm)
+
+    for rp in raw_paths:
+        _add(rp)
+    for hb in (os.environ.get("HOME", ""), harness_home):
+        hb = hb.strip()
+        if not hb:
+            continue
+        for sub in (".node_modules", ".node_libraries"):
+            _add(os.path.join(hb, sub))
+    dirs.sort()
+    return dirs
+
+def _yoke_parse_node_shebang(head):
+    if not head.startswith(b"#!"):
+        return False, ""
+    line = head.split(b"\n", 1)[0].decode("utf-8", "replace")[2:].strip()
+    parts = line.split()
+    if not parts:
+        return False, ""
+    first_base = os.path.basename(parts[0])
+    if first_base == "node":
+        return True, parts[0]
+    if first_base == "env":
+        for tok in parts[1:]:
+            if tok.startswith("-"):
+                continue
+            if os.path.basename(tok) == "node":
+                return True, (tok if "/" in tok else "")
+            break
+    return False, ""
+
+def _yoke_find_pkg_root(real_path):
+    cur = os.path.dirname(real_path)
+    while cur and cur != "/":
+        pj = os.path.join(cur, "package.json")
+        if os.path.lexists(pj):
+            st = os.lstat(pj)
+            if stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+                return os.path.realpath(cur)
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return ""
+
+def _yoke_path_within(child, root):
+    if not root:
+        return False
+    c = os.path.realpath(child)
+    r = os.path.realpath(root) if os.path.lexists(root) else os.path.normpath(root)
+    return c == r or c.startswith(r.rstrip("/") + "/")
+
+def _yoke_hash_resolved_binary(resolved_path, real_path, file_size, harness_home="", cache_in=None, cache_out=None, stats=None):
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(real_path, flags)
+    try:
+        head = os.read(fd, 512)
+    finally:
+        os.close(fd)
+
+    # (a) Native ELF binary: hash realpath(bin) directly.
+    if head[:4] == b"\x7fELF":
+        return _yoke_sha256_file_cached(real_path, os.lstat(real_path), cache_in, cache_out, stats)
+
+    # (b) Node JS package entry: require .js/.mjs/.cjs extension or node shebang,
+    #     enclosing package.json with valid version, and manifest + node SHA-256.
+    lower_base = os.path.basename(real_path).lower()
+    is_js_ext = lower_base.endswith(".js") or lower_base.endswith(".mjs") or lower_base.endswith(".cjs")
+    is_node_shebang, explicit_node = _yoke_parse_node_shebang(head)
+    if not is_js_ext and not is_node_shebang:
+        raise _YokeUnsupportedBinaryError(
+            "unsupported harness binary format (expected ELF binary or Node JS package entry; shell/script wrappers are refused): " + real_path
+        )
+
+    node_cand = explicit_node if explicit_node else (shutil.which("node") or "")
+    if not node_cand or not os.path.lexists(node_cand):
+        raise _YokeUnsupportedBinaryError("node runtime not found for JS harness entry: " + real_path)
+    node_real = os.path.realpath(node_cand)
+    nst = os.lstat(node_real)
+    if stat.S_ISLNK(nst.st_mode) or not stat.S_ISREG(nst.st_mode):
+        raise _YokeUnsupportedBinaryError("node runtime is not a regular file: " + node_real)
+    node_sha = _yoke_sha256_file_cached(node_real, nst, cache_in, cache_out, stats)
+
+    pkg_root = _yoke_find_pkg_root(real_path)
+    if not pkg_root:
+        raise _YokeUnsupportedBinaryError("JS harness entry has no enclosing package.json: " + real_path)
+
+    if harness_home and _yoke_path_within(pkg_root, harness_home):
+        raise _YokeUnsupportedBinaryError(
+            "JS harness package root " + pkg_root + " must not reside inside harness home " + harness_home
+        )
+
+    pj_path = os.path.join(pkg_root, "package.json")
+    try:
+        with open(pj_path, "rb") as pf:
+            pkg_doc = _yoke_json.loads(pf.read().decode("utf-8"))
+    except Exception as e:
+        raise _YokeUnsupportedBinaryError("malformed package.json under " + pkg_root + ": " + str(e))
+    pkg_ver = pkg_doc.get("version") if isinstance(pkg_doc, dict) else None
+    if not isinstance(pkg_ver, str) or not pkg_ver.strip():
+        raise _YokeUnsupportedBinaryError("package.json missing valid version field under " + pkg_root)
+    pkg_ver = pkg_ver.strip()
+
+    lines = []
+    for dirpath, dirnames, filenames in os.walk(pkg_root, followlinks=False, onerror=_yoke_walk_onerror):
+        dirnames.sort()
+        filenames.sort()
+        for name in list(dirnames):
+            full = os.path.join(dirpath, name)
+            rel = os.path.relpath(full, pkg_root).replace(os.sep, "/")
+            cst = os.lstat(full)
+            if stat.S_ISLNK(cst.st_mode):
+                lines.append("L:" + rel + ":" + os.readlink(full) + "\n")
+                dirnames.remove(name)
+            elif stat.S_ISDIR(cst.st_mode):
+                lines.append("D:" + rel + "\n")
+            else:
+                lines.append("O:" + rel + "\n")
+                dirnames.remove(name)
+        for name in filenames:
+            full = os.path.join(dirpath, name)
+            rel = os.path.relpath(full, pkg_root).replace(os.sep, "/")
+            cst = os.lstat(full)
+            if stat.S_ISLNK(cst.st_mode):
+                lines.append("L:" + rel + ":" + os.readlink(full) + "\n")
+            elif stat.S_ISREG(cst.st_mode):
+                lines.append("F:" + rel + ":" + _yoke_sha256_file_cached(full, cst, cache_in, cache_out, stats) + "\n")
+            else:
+                lines.append("O:" + rel + "\n")
+    lines.sort()
+
+    def _hash_ext_tree(target_dir, tag, skip_real=""):
+        out = []
+        if not os.path.lexists(target_dir):
+            return [tag + ":ABSENT:" + target_dir + "\n"]
+        tst = os.lstat(target_dir)
+        if stat.S_ISLNK(tst.st_mode):
+            return [tag + ":L:" + target_dir + ":" + os.readlink(target_dir) + "\n"]
+        if stat.S_ISREG(tst.st_mode):
+            return [tag + ":F:" + target_dir + ":" + _yoke_sha256_file_cached(target_dir, tst, cache_in, cache_out, stats) + "\n"]
+        if not stat.S_ISDIR(tst.st_mode):
+            return [tag + ":O:" + target_dir + "\n"]
+        troot = os.path.realpath(target_dir)
+        out.append(tag + ":D:" + target_dir + "\n")
+        for dirpath, dirnames, filenames in os.walk(troot, followlinks=False, onerror=_yoke_walk_onerror):
+            dirnames.sort()
+            filenames.sort()
+            for name in list(dirnames):
+                full = os.path.join(dirpath, name)
+                if skip_real and os.path.realpath(full) == skip_real:
+                    dirnames.remove(name)
+                    continue
+                rel = os.path.relpath(full, troot).replace(os.sep, "/")
+                cst = os.lstat(full)
+                if stat.S_ISLNK(cst.st_mode):
+                    out.append(tag + ":" + target_dir + ":L:" + rel + ":" + os.readlink(full) + "\n")
+                    dirnames.remove(name)
+                elif stat.S_ISDIR(cst.st_mode):
+                    out.append(tag + ":" + target_dir + ":D:" + rel + "\n")
+                else:
+                    out.append(tag + ":" + target_dir + ":O:" + rel + "\n")
+                    dirnames.remove(name)
+            for name in filenames:
+                full = os.path.join(dirpath, name)
+                rel = os.path.relpath(full, troot).replace(os.sep, "/")
+                cst = os.lstat(full)
+                if stat.S_ISLNK(cst.st_mode):
+                    out.append(tag + ":" + target_dir + ":L:" + rel + ":" + os.readlink(full) + "\n")
+                elif stat.S_ISREG(cst.st_mode):
+                    out.append(tag + ":" + target_dir + ":F:" + rel + ":" + _yoke_sha256_file_cached(full, cst, cache_in, cache_out, stats) + "\n")
+                else:
+                    out.append(tag + ":" + target_dir + ":O:" + rel + "\n")
+        out.sort()
+        return out
+
+    # Derive Node's exact module-resolution search directories directly from node_real
+    # (require('module').globalPaths including <prefix>/lib/node, $HOME/.node_modules,
+    # $HOME/.node_libraries, plus require('module')._nodeModulePaths(pkg_root)).
+    mod_dirs = _yoke_discover_node_module_dirs(node_real, pkg_root, harness_home)
+    ext_lines = []
+    for cand in mod_dirs:
+        ext_lines.extend(_hash_ext_tree(cand, "MP", pkg_root))
+
+    rel_entry = os.path.relpath(real_path, pkg_root).replace(os.sep, "/")
+    record = (
+        "npm-pkg-v3\n"
+        + "node:" + node_real + ":" + node_sha + "\n"
+        + "pkg_version:" + pkg_ver + "\n"
+        + "entry:" + rel_entry + "\n"
+        + "".join(lines)
+        + "".join(ext_lines)
+    )
+    return hashlib.sha256(record.encode("utf-8")).hexdigest()
+`
+
 const pyHashBinaryScript = `
 import hashlib, os, shutil, stat, sys
-
+` + pyHashBinaryHelper + `
 bin_arg = sys.argv[1]
+harness_home = sys.argv[2] if len(sys.argv) > 2 else ""
+want_json = (len(sys.argv) > 3 and sys.argv[3] == "--json")
 resolved = bin_arg if "/" in bin_arg else (shutil.which(bin_arg) or "")
 if not resolved:
     sys.stderr.write("binary not found: " + bin_arg + "\n")
@@ -898,22 +1202,61 @@ st = os.lstat(real)
 if not stat.S_ISREG(st.st_mode):
     sys.stderr.write("binary is not a regular file: " + real + "\n")
     sys.exit(3)
-h = hashlib.sha256()
-with open(real, "rb") as f:
-    while True:
-        chunk = f.read(65536)
-        if not chunk:
-            break
-        h.update(chunk)
-sys.stdout.write(h.hexdigest())
+try:
+    cache_out = {} if want_json else None
+    digest = _yoke_hash_resolved_binary(resolved, real, st.st_size, harness_home, None, cache_out, None)
+    if want_json:
+        _yoke_json.dump({"sha256": digest, "stat_cache": cache_out}, sys.stdout, separators=(",", ":"))
+    else:
+        sys.stdout.write(digest)
+except _YokeUnsupportedBinaryError as e:
+    sys.stderr.write(str(e) + "\n")
+    sys.exit(4)
 `
 
-const nodeHashBinaryScript = `
-const fs = require('fs');
-const crypto = require('crypto');
-const path = require('path');
+const pyVerifyBinaryScript = `
+import hashlib, json, os, shutil, stat, sys
+` + pyHashBinaryHelper + `
+bin_arg = sys.argv[1]
+want_sha = (sys.argv[2] if len(sys.argv) > 2 else "").strip().lower()
+harness_home = sys.argv[3] if len(sys.argv) > 3 else ""
+if not want_sha:
+    sys.stderr.write("missing expected harness binary sha256 baseline\n")
+    sys.exit(44)
+if not bin_arg:
+    sys.stderr.write("missing harness binary path\n")
+    sys.exit(44)
+resolved = bin_arg if "/" in bin_arg else (shutil.which(bin_arg) or "")
+if not resolved or not os.path.lexists(resolved):
+    sys.stderr.write("harness binary missing: " + bin_arg + "\n")
+    sys.exit(44)
+cache_in = _yoke_load_stat_cache_stdin()
+stats = {"cache_hits": 0, "cache_misses": 0}
+try:
+    real = os.path.realpath(resolved)
+    st = os.lstat(real)
+    if not stat.S_ISREG(st.st_mode):
+        sys.stderr.write("harness binary is not a regular file: " + real + "\n")
+        sys.exit(44)
+    got_sha = _yoke_hash_resolved_binary(resolved, real, st.st_size, harness_home, cache_in, None, stats)
+except (_YokeUnsupportedBinaryError, OSError) as e:
+    sys.stderr.write(str(e) + "\n")
+    json.dump({"bin_mismatch": True, "got_sha256": "", "want_sha256": want_sha, "cache_hits": stats["cache_hits"], "cache_misses": stats["cache_misses"]}, sys.stdout)
+    sys.exit(44)
+if got_sha != want_sha:
+    json.dump({"bin_mismatch": True, "got_sha256": got_sha, "want_sha256": want_sha, "cache_hits": stats["cache_hits"], "cache_misses": stats["cache_misses"]}, sys.stdout)
+    sys.exit(44)
+json.dump({"bin_mismatch": False, "got_sha256": got_sha, "want_sha256": want_sha, "cache_hits": stats["cache_hits"], "cache_misses": stats["cache_misses"]}, sys.stdout)
+`
 
-function whichBin(name) {
+const nodeHashBinaryHelper = `
+const _yokeChildProc = require('child_process');
+
+class _YokeUnsupportedBinaryError extends Error {
+  constructor(msg) { super(msg); this.name = '_YokeUnsupportedBinaryError'; }
+}
+
+function _yokeWhichBin(name) {
   if (name.includes('/')) return name;
   for (const dir of (process.env.PATH || '').split(':')) {
     if (!dir) continue;
@@ -926,8 +1269,312 @@ function whichBin(name) {
   return '';
 }
 
+function _yokeLstatOrNull(p) {
+  try { return fs.lstatSync(p, { bigint: true }); } catch (e) {
+    if (e && e.code === 'ENOENT') return null;
+    throw e;
+  }
+}
+
+function _yokeStatTuple(st) {
+  return [st.dev.toString(), st.ino.toString(), st.size.toString(), st.mtimeNs.toString(), st.ctimeNs.toString()];
+}
+
+function _yokeSha256FileNoFollow(p) {
+  const nofollow = fs.constants.O_NOFOLLOW || 0;
+  const fd = fs.openSync(p, fs.constants.O_RDONLY | nofollow);
+  try {
+    const h = crypto.createHash('sha256');
+    const buf = Buffer.allocUnsafe(65536);
+    while (true) {
+      const n = fs.readSync(fd, buf, 0, buf.length, null);
+      if (n <= 0) break;
+      h.update(buf.subarray(0, n));
+    }
+    return h.digest('hex');
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function _yokeSha256FileCached(p, st, cacheIn, cacheOut, stats) {
+  const tup = _yokeStatTuple(st);
+  if (cacheIn && typeof cacheIn === 'object' && Object.prototype.hasOwnProperty.call(cacheIn, p)) {
+    const ent = cacheIn[p];
+    if (
+      Array.isArray(ent) &&
+      ent.length === 6 &&
+      ent[0] === tup[0] &&
+      ent[1] === tup[1] &&
+      ent[2] === tup[2] &&
+      ent[3] === tup[3] &&
+      ent[4] === tup[4] &&
+      typeof ent[5] === 'string' &&
+      ent[5].length === 64
+    ) {
+      if (stats) stats.cache_hits = (stats.cache_hits || 0) + 1;
+      return ent[5];
+    }
+  }
+  const digest = _yokeSha256FileNoFollow(p);
+  if (stats) stats.cache_misses = (stats.cache_misses || 0) + 1;
+  if (cacheOut) cacheOut[p] = tup.concat([digest]);
+  return digest;
+}
+
+function _yokeLoadStatCacheStdin() {
+  try {
+    if (process.stdin && process.stdin.isTTY) return null;
+    const raw = fs.readFileSync(0, 'utf8').trim();
+    if (!raw) return null;
+    const doc = JSON.parse(raw);
+    if (doc && typeof doc === 'object' && !Array.isArray(doc)) return doc;
+  } catch {}
+  return null;
+}
+
+function _yokeDiscoverNodeModuleDirs(nodeReal, pkgRoot, harnessHome) {
+  const probe =
+    "const m=require('module');" +
+    "const p=process.argv[1];" +
+    "const out=[].concat(" +
+    "Array.isArray(m.globalPaths)?m.globalPaths:[]," +
+    "typeof m._nodeModulePaths==='function'?m._nodeModulePaths(p):[]" +
+    ");" +
+    "process.stdout.write(JSON.stringify(out));";
+  const env = Object.assign({}, process.env, { NODE_PATH: '' });
+  let stdout = '';
+  try {
+    stdout = _yokeChildProc.execFileSync(nodeReal, ['--no-warnings', '-e', probe, pkgRoot], {
+      env,
+      encoding: 'utf8',
+      timeout: 10000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  } catch (e) {
+    throw new _YokeUnsupportedBinaryError(
+      'failed to query node module resolution paths from ' + nodeReal + ': ' + (e && e.message ? e.message : String(e))
+    );
+  }
+  let rawPaths;
+  try {
+    rawPaths = JSON.parse(stdout);
+  } catch (e) {
+    throw new _YokeUnsupportedBinaryError('invalid JSON from node module path probe: ' + (e && e.message ? e.message : String(e)));
+  }
+  if (!Array.isArray(rawPaths)) {
+    throw new _YokeUnsupportedBinaryError('node module path probe returned non-list');
+  }
+  const seen = new Set();
+  const dirs = [];
+  const pkgClean = path.normalize(pkgRoot).replace(/\/+$/, '');
+  function add(p) {
+    if (typeof p !== 'string') return;
+    const trimmed = p.trim();
+    if (!trimmed) return;
+    const norm = path.normalize(trimmed).replace(/\/+$/, '') || '/';
+    if (norm === pkgClean || norm.startsWith(pkgClean + '/')) return;
+    if (!seen.has(norm)) {
+      seen.add(norm);
+      dirs.push(norm);
+    }
+  }
+  for (const rp of rawPaths) add(rp);
+  for (const rawHB of [process.env.HOME || '', harnessHome || '']) {
+    const hb = rawHB.trim();
+    if (!hb) continue;
+    for (const sub of ['.node_modules', '.node_libraries']) {
+      add(path.join(hb, sub));
+    }
+  }
+  dirs.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  return dirs;
+}
+
+function _yokeParseNodeShebang(head) {
+  if (head.length < 2 || head[0] !== 0x23 || head[1] !== 0x21) return [false, ''];
+  const nl = head.indexOf(0x0a);
+  const line = (nl >= 0 ? head.subarray(2, nl) : head.subarray(2)).toString('utf8').trim();
+  const parts = line.split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return [false, ''];
+  const firstBase = path.basename(parts[0]);
+  if (firstBase === 'node') return [true, parts[0]];
+  if (firstBase === 'env') {
+    for (let i = 1; i < parts.length; i++) {
+      const tok = parts[i];
+      if (tok.startsWith('-')) continue;
+      if (path.basename(tok) === 'node') return [true, tok.includes('/') ? tok : ''];
+      break;
+    }
+  }
+  return [false, ''];
+}
+
+function _yokeFindPkgRoot(realPath) {
+  let cur = path.dirname(realPath);
+  while (cur && cur !== '/') {
+    const pj = path.join(cur, 'package.json');
+    const st = _yokeLstatOrNull(pj);
+    if (st && st.isFile() && !st.isSymbolicLink()) {
+      return fs.realpathSync(cur);
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return '';
+}
+
+function _yokePathWithin(child, root) {
+  if (!root) return false;
+  const c = fs.realpathSync(child);
+  const r = _yokeLstatOrNull(root) ? fs.realpathSync(root) : path.resolve(root);
+  const rClean = r.replace(/\/+$/, '');
+  return c === r || c.startsWith(rClean + '/');
+}
+
+function _yokeHashResolvedBinary(resolvedPath, realPath, fileSize, harnessHome, cacheIn, cacheOut, stats) {
+  const nofollow = fs.constants.O_NOFOLLOW || 0;
+  const fd = fs.openSync(realPath, fs.constants.O_RDONLY | nofollow);
+  let head;
+  try {
+    const buf = Buffer.allocUnsafe(512);
+    const n = fs.readSync(fd, buf, 0, buf.length, 0);
+    head = buf.subarray(0, Math.max(0, n));
+  } finally {
+    fs.closeSync(fd);
+  }
+
+  // (a) Native ELF binary: hash realpath(bin) directly.
+  if (head.length >= 4 && head[0] === 0x7f && head[1] === 0x45 && head[2] === 0x4c && head[3] === 0x46) {
+    return _yokeSha256FileCached(realPath, fs.lstatSync(realPath, { bigint: true }), cacheIn, cacheOut, stats);
+  }
+
+  // (b) Node JS package entry: require .js/.mjs/.cjs extension or node shebang,
+  //     enclosing package.json with valid version, and manifest + node SHA-256.
+  const lowerBase = path.basename(realPath).toLowerCase();
+  const isJsExt = lowerBase.endsWith('.js') || lowerBase.endsWith('.mjs') || lowerBase.endsWith('.cjs');
+  const [isNodeShebang, explicitNode] = _yokeParseNodeShebang(head);
+  if (!isJsExt && !isNodeShebang) {
+    throw new _YokeUnsupportedBinaryError(
+      'unsupported harness binary format (expected ELF binary or Node JS package entry; shell/script wrappers are refused): ' + realPath
+    );
+  }
+
+  const nodeCand = explicitNode || _yokeWhichBin('node');
+  if (!nodeCand || !_yokeLstatOrNull(nodeCand)) {
+    throw new _YokeUnsupportedBinaryError('node runtime not found for JS harness entry: ' + realPath);
+  }
+  const nodeReal = fs.realpathSync(nodeCand);
+  const nst = fs.lstatSync(nodeReal, { bigint: true });
+  if (nst.isSymbolicLink() || !nst.isFile()) {
+    throw new _YokeUnsupportedBinaryError('node runtime is not a regular file: ' + nodeReal);
+  }
+  const nodeSha = _yokeSha256FileCached(nodeReal, nst, cacheIn, cacheOut, stats);
+
+  const pkgRoot = _yokeFindPkgRoot(realPath);
+  if (!pkgRoot) {
+    throw new _YokeUnsupportedBinaryError('JS harness entry has no enclosing package.json: ' + realPath);
+  }
+
+  if (harnessHome && _yokePathWithin(pkgRoot, harnessHome)) {
+    throw new _YokeUnsupportedBinaryError(
+      'JS harness package root ' + pkgRoot + ' must not reside inside harness home ' + harnessHome
+    );
+  }
+
+  let pkgDoc;
+  try {
+    pkgDoc = JSON.parse(fs.readFileSync(path.join(pkgRoot, 'package.json'), 'utf8'));
+  } catch (e) {
+    throw new _YokeUnsupportedBinaryError('malformed package.json under ' + pkgRoot + ': ' + (e && e.message ? e.message : String(e)));
+  }
+  if (!pkgDoc || typeof pkgDoc !== 'object' || typeof pkgDoc.version !== 'string' || !pkgDoc.version.trim()) {
+    throw new _YokeUnsupportedBinaryError('package.json missing valid version field under ' + pkgRoot);
+  }
+  const pkgVer = pkgDoc.version.trim();
+
+  const lines = [];
+  function walk(dir) {
+    for (const name of fs.readdirSync(dir).sort()) {
+      const full = path.join(dir, name);
+      const rel = path.relative(pkgRoot, full).split(path.sep).join('/');
+      const cst = fs.lstatSync(full, { bigint: true });
+      if (cst.isSymbolicLink()) {
+        lines.push('L:' + rel + ':' + fs.readlinkSync(full) + '\n');
+      } else if (cst.isDirectory()) {
+        lines.push('D:' + rel + '\n');
+        walk(full);
+      } else if (cst.isFile()) {
+        lines.push('F:' + rel + ':' + _yokeSha256FileCached(full, cst, cacheIn, cacheOut, stats) + '\n');
+      } else {
+        lines.push('O:' + rel + '\n');
+      }
+    }
+  }
+  walk(pkgRoot);
+  lines.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+  function hashExtTree(targetDir, tag, skipReal) {
+    const tst = _yokeLstatOrNull(targetDir);
+    if (!tst) return [tag + ':ABSENT:' + targetDir + '\n'];
+    if (tst.isSymbolicLink()) return [tag + ':L:' + targetDir + ':' + fs.readlinkSync(targetDir) + '\n'];
+    if (tst.isFile()) return [tag + ':F:' + targetDir + ':' + _yokeSha256FileCached(targetDir, tst, cacheIn, cacheOut, stats) + '\n'];
+    if (!tst.isDirectory()) return [tag + ':O:' + targetDir + '\n'];
+    const troot = fs.realpathSync(targetDir);
+    const out = [tag + ':D:' + targetDir + '\n'];
+    function walkExt(dir) {
+      for (const name of fs.readdirSync(dir).sort()) {
+        const full = path.join(dir, name);
+        const cst = fs.lstatSync(full, { bigint: true });
+        if (cst.isDirectory() && !cst.isSymbolicLink() && skipReal && fs.realpathSync(full) === skipReal) {
+          continue;
+        }
+        const rel = path.relative(troot, full).split(path.sep).join('/');
+        if (cst.isSymbolicLink()) {
+          out.push(tag + ':' + targetDir + ':L:' + rel + ':' + fs.readlinkSync(full) + '\n');
+        } else if (cst.isDirectory()) {
+          out.push(tag + ':' + targetDir + ':D:' + rel + '\n');
+          walkExt(full);
+        } else if (cst.isFile()) {
+          out.push(tag + ':' + targetDir + ':F:' + rel + ':' + _yokeSha256FileCached(full, cst, cacheIn, cacheOut, stats) + '\n');
+        } else {
+          out.push(tag + ':' + targetDir + ':O:' + rel + '\n');
+        }
+      }
+    }
+    walkExt(troot);
+    out.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    return out;
+  }
+
+  const modDirs = _yokeDiscoverNodeModuleDirs(nodeReal, pkgRoot, harnessHome);
+  const extLines = [];
+  for (const cand of modDirs) {
+    for (const ln of hashExtTree(cand, 'MP', pkgRoot)) extLines.push(ln);
+  }
+
+  const relEntry = path.relative(pkgRoot, realPath).split(path.sep).join('/');
+  const record =
+    'npm-pkg-v3\n' +
+    'node:' + nodeReal + ':' + nodeSha + '\n' +
+    'pkg_version:' + pkgVer + '\n' +
+    'entry:' + relEntry + '\n' +
+    lines.join('') +
+    extLines.join('');
+  return crypto.createHash('sha256').update(Buffer.from(record, 'utf8')).digest('hex');
+}
+`
+
+const nodeHashBinaryScript = `
+const fs = require('fs');
+const crypto = require('crypto');
+const path = require('path');
+` + nodeHashBinaryHelper + `
 const binArg = process.argv[1];
-const resolved = whichBin(binArg);
+const harnessHome = process.argv[2] || '';
+const wantJSON = process.argv[3] === '--json';
+const resolved = _yokeWhichBin(binArg);
 if (!resolved) {
   process.stderr.write('binary not found: ' + binArg + '\n');
   process.exit(2);
@@ -938,27 +1585,274 @@ if (!st.isFile()) {
   process.stderr.write('binary is not a regular file: ' + real + '\n');
   process.exit(3);
 }
-const h = crypto.createHash('sha256').update(fs.readFileSync(real)).digest('hex');
-process.stdout.write(h);
+try {
+  const cacheOut = wantJSON ? {} : null;
+  const digest = _yokeHashResolvedBinary(resolved, real, st.size, harnessHome, null, cacheOut, null);
+  if (wantJSON) {
+    process.stdout.write(JSON.stringify({ sha256: digest, stat_cache: cacheOut }));
+  } else {
+    process.stdout.write(digest);
+  }
+} catch (e) {
+  if (e && e.name === '_YokeUnsupportedBinaryError') {
+    process.stderr.write(e.message + '\n');
+    process.exit(4);
+  }
+  throw e;
+}
 `
 
-func hashRemoteBinarySHA256(ctx context.Context, remoteExec executor.WorkspaceExecutor, binPath string) (string, error) {
-	shell := `if command -v python3 >/dev/null 2>&1; then python3 -c "$1" "$3"; elif command -v node >/dev/null 2>&1; then node -e "$2" "$3"; else echo "neither python3 nor node available to hash harness binary" >&2; exit 127; fi`
+const nodeVerifyBinaryScript = `
+const fs = require('fs');
+const crypto = require('crypto');
+const path = require('path');
+` + nodeHashBinaryHelper + `
+const binArg = process.argv[1] || '';
+const wantSHA = (process.argv[2] || '').trim().toLowerCase();
+const harnessHome = process.argv[3] || '';
+if (!wantSHA) {
+  process.stderr.write('missing expected harness binary sha256 baseline\n');
+  process.exit(44);
+}
+if (!binArg) {
+  process.stderr.write('missing harness binary path\n');
+  process.exit(44);
+}
+const resolved = _yokeWhichBin(binArg);
+if (!resolved || !_yokeLstatOrNull(resolved)) {
+  process.stderr.write('harness binary missing: ' + binArg + '\n');
+  process.exit(44);
+}
+const cacheIn = _yokeLoadStatCacheStdin();
+const stats = { cache_hits: 0, cache_misses: 0 };
+let gotSHA;
+try {
+  const real = fs.realpathSync(resolved);
+  const st = fs.lstatSync(real);
+  if (!st.isFile()) {
+    process.stderr.write('harness binary is not a regular file: ' + real + '\n');
+    process.exit(44);
+  }
+  gotSHA = _yokeHashResolvedBinary(resolved, real, st.size, harnessHome, cacheIn, null, stats);
+} catch (e) {
+  process.stderr.write((e && e.message ? e.message : String(e)) + '\n');
+  process.stdout.write(JSON.stringify({ bin_mismatch: true, got_sha256: '', want_sha256: wantSHA, cache_hits: stats.cache_hits, cache_misses: stats.cache_misses }));
+  process.exit(44);
+}
+if (gotSHA !== wantSHA) {
+  process.stdout.write(JSON.stringify({ bin_mismatch: true, got_sha256: gotSHA, want_sha256: wantSHA, cache_hits: stats.cache_hits, cache_misses: stats.cache_misses }));
+  process.exit(44);
+}
+process.stdout.write(JSON.stringify({ bin_mismatch: false, got_sha256: gotSHA, want_sha256: wantSHA, cache_hits: stats.cache_hits, cache_misses: stats.cache_misses }));
+`
+
+const remoteBinaryStatCacheMaxBytes = 4 * 1024 * 1024
+
+func hashRemoteBinaryBaseline(ctx context.Context, remoteExec executor.WorkspaceExecutor, binPath, harnessHomeDir string) (string, []byte, error) {
+	shell := `if command -v python3 >/dev/null 2>&1; then python3 -c "$1" "$3" "$4" --json; elif command -v node >/dev/null 2>&1; then node -e "$2" "$3" "$4" --json; else echo "neither python3 nor node available to hash harness binary" >&2; exit 127; fi`
 	res, err := remoteExec.Exec(ctx, executor.ExecReq{
-		Argv:    []string{"sh", "-c", shell, "yoke-hash-bin", pyHashBinaryScript, nodeHashBinaryScript, binPath},
-		Timeout: 15 * time.Second,
+		Argv:    []string{"sh", "-c", shell, "yoke-hash-bin", pyHashBinaryScript, nodeHashBinaryScript, binPath, harnessHomeDir},
+		Timeout: 30 * time.Second,
 	})
 	if err != nil {
-		return "", fmt.Errorf("hash remote harness binary %q: %w", binPath, err)
+		return "", nil, fmt.Errorf("hash remote harness binary %q: %w", binPath, err)
 	}
 	if res.ExitCode != 0 {
-		return "", fmt.Errorf("hash remote harness binary %q exited %d: %s", binPath, res.ExitCode, strings.TrimSpace(firstNonEmpty(res.Stderr, res.Stdout)))
+		return "", nil, fmt.Errorf("hash remote harness binary %q exited %d: %s", binPath, res.ExitCode, strings.TrimSpace(firstNonEmpty(res.Stderr, res.Stdout)))
 	}
-	got := strings.ToLower(strings.TrimSpace(res.Stdout))
+	var parsed struct {
+		SHA256    string          `json:"sha256"`
+		StatCache json.RawMessage `json:"stat_cache"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(res.Stdout)), &parsed); err != nil {
+		return "", nil, fmt.Errorf("decode remote harness binary baseline %q: %w", binPath, err)
+	}
+	got := strings.ToLower(strings.TrimSpace(parsed.SHA256))
 	if len(got) != 64 {
-		return "", fmt.Errorf("hash remote harness binary %q returned invalid digest %q", binPath, got)
+		return "", nil, fmt.Errorf("hash remote harness binary %q returned invalid digest %q", binPath, got)
 	}
-	return got, nil
+	var cacheBytes []byte
+	if len(parsed.StatCache) > 0 && len(parsed.StatCache) <= remoteBinaryStatCacheMaxBytes {
+		cacheBytes = append([]byte(nil), parsed.StatCache...)
+	}
+	return got, cacheBytes, nil
+}
+
+func hashRemoteBinarySHA256(ctx context.Context, remoteExec executor.WorkspaceExecutor, binPath, harnessHomeDir string) (string, error) {
+	sha, _, err := hashRemoteBinaryBaseline(ctx, remoteExec, binPath, harnessHomeDir)
+	return sha, err
+}
+
+func (o *Orchestrator) claudeManagedSettingsDir() string {
+	o.mu.Lock()
+	dir := strings.TrimSpace(o.testClaudeManagedSettingsDir)
+	o.mu.Unlock()
+	if dir != "" {
+		return dir
+	}
+	return workspace.DefaultClaudeManagedSettingsDir
+}
+
+// verifyRemoteClaudeBinarySHA256 verifies binPath against expectedBinSHA256 inside
+// the sandbox. ONLY an explicit exit 44 sentinel (or missing baseline) returns
+// ErrRemoteHarnessBinaryIntegrity; exec/transport/context errors are returned
+// unwrapped so callers treat them as transient failures.
+func verifyRemoteClaudeBinarySHA256(
+	ctx context.Context,
+	remoteExec executor.WorkspaceExecutor,
+	binPath string,
+	expectedBinSHA256 string,
+	harnessHomeDir string,
+	statCacheJSON ...[]byte,
+) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if remoteExec == nil {
+		return "", errors.New("verify remote claude binary: remote executor is required")
+	}
+	want := strings.ToLower(strings.TrimSpace(expectedBinSHA256))
+	if want == "" {
+		return "", fmt.Errorf("missing expected claude binary sha256 baseline for %q: %w", binPath, ErrRemoteHarnessBinaryIntegrity)
+	}
+	var stdinBytes []byte
+	if len(statCacheJSON) > 0 && len(statCacheJSON[0]) > 0 {
+		stdinBytes = statCacheJSON[0]
+	}
+	shell := `if command -v python3 >/dev/null 2>&1; then python3 -c "$1" "$3" "$4" "$5"; elif command -v node >/dev/null 2>&1; then node -e "$2" "$3" "$4" "$5"; else echo "neither python3 nor node available to verify harness binary" >&2; exit 127; fi`
+	res, err := remoteExec.Exec(ctx, executor.ExecReq{
+		Argv:    []string{"sh", "-c", shell, "yoke-verify-bin", pyVerifyBinaryScript, nodeVerifyBinaryScript, binPath, want, harnessHomeDir},
+		Stdin:   stdinBytes,
+		Timeout: 30 * time.Second,
+	})
+	if err != nil {
+		return "", fmt.Errorf("verify remote claude binary %q: %w", binPath, err)
+	}
+	var parsed struct {
+		BinMismatch bool   `json:"bin_mismatch"`
+		GotSHA256   string `json:"got_sha256"`
+		WantSHA256  string `json:"want_sha256"`
+	}
+	if raw := strings.TrimSpace(res.Stdout); raw != "" {
+		_ = json.Unmarshal([]byte(raw), &parsed)
+	}
+	if res.ExitCode == 44 {
+		detail := strings.TrimSpace(firstNonEmpty(res.Stderr, res.Stdout))
+		if parsed.BinMismatch && parsed.GotSHA256 != "" {
+			return parsed.GotSHA256, fmt.Errorf("claude binary %q sha256 %s != expected %s: %w", binPath, parsed.GotSHA256, want, ErrRemoteHarnessBinaryIntegrity)
+		}
+		return parsed.GotSHA256, fmt.Errorf("claude binary %q integrity check failed (%s): %w", binPath, detail, ErrRemoteHarnessBinaryIntegrity)
+	}
+	if res.ExitCode != 0 {
+		return "", fmt.Errorf("verify remote claude binary %q exited %d: %s", binPath, res.ExitCode, strings.TrimSpace(firstNonEmpty(res.Stderr, res.Stdout)))
+	}
+	if len(parsed.GotSHA256) != 64 {
+		return "", fmt.Errorf("verify remote claude binary %q returned invalid digest %q", binPath, parsed.GotSHA256)
+	}
+	return parsed.GotSHA256, nil
+}
+
+func (o *Orchestrator) emitHarnessBinaryIntegrityMismatch(agentID, harness, sandboxID, bin, wantSHA, gotSHA string) {
+	if o == nil || o.cfg.EventSink == nil {
+		return
+	}
+	o.cfg.EventSink.EmitEvent(adapter.Event{
+		SchemaVersion: adapter.SchemaVersionC6,
+		Timestamp:     o.now(),
+		Layer:         adapter.LayerWorkspace,
+		Type:          "remote.harness_binary_integrity_mismatch",
+		AgentID:       agentID,
+		Harness:       harness,
+		Trusted:       true,
+		Payload: map[string]any{
+			"agent_id":    agentID,
+			"sandbox_id":  sandboxID,
+			"binary":      bin,
+			"want_sha256": wantSHA,
+			"got_sha256":  gotSHA,
+		},
+	})
+}
+
+func (o *Orchestrator) emitClaudeManagedSettingsTampered(agentID, sandboxID, managedDir, detail string) {
+	if o == nil || o.cfg.EventSink == nil {
+		return
+	}
+	o.cfg.EventSink.EmitEvent(adapter.Event{
+		SchemaVersion: adapter.SchemaVersionC6,
+		Timestamp:     o.now(),
+		Layer:         adapter.LayerWorkspace,
+		Type:          "remote.claude_managed_settings_tampered",
+		AgentID:       agentID,
+		Harness:       "claude-code",
+		Trusted:       true,
+		Payload: map[string]any{
+			"agent_id":             agentID,
+			"sandbox_id":           sandboxID,
+			"managed_settings_dir": managedDir,
+			"detail":               detail,
+		},
+	})
+}
+
+// verifyRemoteClaudeTurnIntegrity enforces the /etc/claude-code managed-settings
+// baseline and claude binary SHA-256 tripwire on turns that reuse an already-awake
+// long-lived claude-code stream-json worker process.
+func (o *Orchestrator) verifyRemoteClaudeTurnIntegrity(
+	ctx context.Context,
+	live *liveRemoteSandbox,
+	agent store.Agent,
+) error {
+	if live == nil {
+		return fmt.Errorf("remote Mode B transport (claude-code) requires a live sandbox")
+	}
+	o.mu.Lock()
+	liveExec := live.exec
+	liveBin := strings.TrimSpace(live.remoteHarnessBin)
+	liveBinSHA := strings.TrimSpace(live.remoteHarnessBinSHA256)
+	liveBinStatCache := live.remoteHarnessBinStatCache
+	liveManagedSHA := strings.TrimSpace(live.remoteManagedSettingsSHA256)
+	liveHomeDir := strings.TrimSpace(live.harnessHomeDir)
+	liveSandboxID := live.sandboxID
+	testErrHook := o.testClaudeIntegrityExecErrHook
+	o.mu.Unlock()
+	if liveExec == nil {
+		return fmt.Errorf("remote Mode B transport (claude-code) requires a live remote executor (sandbox=%q)", liveSandboxID)
+	}
+	if testErrHook != nil {
+		if err := testErrHook(agent.ID); err != nil {
+			return err
+		}
+	}
+	if liveBin == "" {
+		liveBin = "claude"
+	}
+	managedDir := o.claudeManagedSettingsDir()
+	if _, merr := workspace.VerifyClaudeManagedSettings(ctx, liveExec, managedDir, liveManagedSHA); merr != nil {
+		if errors.Is(merr, workspace.ErrClaudeManagedSettingsTampered) {
+			o.markRemoteSandboxRecycleRequired(live, "managed_settings_tampered")
+			o.emitClaudeManagedSettingsTampered(agent.ID, liveSandboxID, managedDir, merr.Error())
+		}
+		return merr
+	}
+	if gotSHA, berr := verifyRemoteClaudeBinarySHA256(ctx, liveExec, liveBin, liveBinSHA, liveHomeDir, liveBinStatCache); berr != nil {
+		if errors.Is(berr, ErrRemoteHarnessBinaryIntegrity) {
+			o.markRemoteSandboxRecycleRequired(live, "binary_integrity_mismatch")
+			o.emitHarnessBinaryIntegrityMismatch(agent.ID, "claude-code", liveSandboxID, liveBin, liveBinSHA, gotSHA)
+		}
+		return berr
+	}
+	return nil
+}
+
+type remoteModeBHarnessBaseline struct {
+	Bin                  string
+	BinSHA256            string
+	StatCacheJSON        []byte
+	OpencodeSchemaSHA256 string
 }
 
 // ensureRemoteModeBHarness enforces the image-first + hardened pinned npm fallback policy
@@ -970,7 +1864,7 @@ func hashRemoteBinarySHA256(ctx context.Context, remoteExec executor.WorkspaceEx
 //     with a fresh temp HOME (never agent-controlled harness home), distinct empty temporary
 //     NPM_CONFIG_USERCONFIG and NPM_CONFIG_GLOBALCONFIG files, explicit --registry and
 //     --ignore-scripts, and verifies both installed package.json metadata and --version.
-//  4. Returns the resolved binary path AND its SHA-256 digest for per-turn integrity checks.
+//  4. Returns the resolved binary path, its SHA-256 digest, Zone 1 stat-cache, and pinned schema digest.
 func (o *Orchestrator) ensureRemoteModeBHarness(
 	ctx context.Context,
 	remoteExec executor.WorkspaceExecutor,
@@ -978,7 +1872,7 @@ func (o *Orchestrator) ensureRemoteModeBHarness(
 	agent store.Agent,
 	harnessHomeDir string,
 	gatewayCAPath string,
-) (string, string, error) {
+) (remoteModeBHarnessBaseline, error) {
 	harness := canonicalHarnessName(agent.Harness)
 	resolvedSpec := o.resolveAgentPinnedSpec(agent)
 	pinnedVer := resolveRemoteModeBPinnedVersion(harness, entry, resolvedSpec)
@@ -1052,7 +1946,7 @@ fi
 		Timeout: 30 * time.Second,
 	})
 	if err != nil {
-		return "", "", fmt.Errorf("probe remote %s binary: %w", binName, err)
+		return remoteModeBHarnessBaseline{}, fmt.Errorf("probe remote %s binary: %w", binName, err)
 	}
 
 	if probeRes.ExitCode == 0 {
@@ -1067,19 +1961,40 @@ fi
 		}
 		gotVer := parseHarnessVersionOutput(probeRes.Stdout)
 		if pinnedVer != "" && gotVer != pinnedVer {
-			return "", "", fmt.Errorf("remote %s binary %q version %q does not match pinned version %q: %w",
+			return remoteModeBHarnessBaseline{}, fmt.Errorf("remote %s binary %q version %q does not match pinned version %q: %w",
 				binName, foundPath, gotVer, pinnedVer, ErrHarnessVersionMismatch)
 		}
-		binSHA, herr := hashRemoteBinarySHA256(ctx, remoteExec, foundPath)
-		if herr != nil {
-			return "", "", herr
+		var ocSchemaSHA string
+		if isOpencode {
+			var verr error
+			ocSchemaSHA, verr = lookupOpencodePinnedSchemaSHA256(gotVer)
+			if verr != nil {
+				return remoteModeBHarnessBaseline{}, verr
+			}
 		}
-		return foundPath, binSHA, nil
+		binSHA, statCache, herr := hashRemoteBinaryBaseline(ctx, remoteExec, foundPath, harnessHomeDir)
+		if herr != nil {
+			return remoteModeBHarnessBaseline{}, herr
+		}
+		return remoteModeBHarnessBaseline{
+			Bin:                  foundPath,
+			BinSHA256:            binSHA,
+			StatCacheJSON:        statCache,
+			OpencodeSchemaSHA256: ocSchemaSHA,
+		}, nil
 	}
 
 	// Image lacks harness binary: fallback to hardened pinned npm install (strictly refuse unpinned!).
 	if err := spec.ValidatePinnedHarnessVersion(pinnedVer); err != nil {
-		return "", "", fmt.Errorf("%s binary %q not found in sandbox image (%v): %w", binName, defaultBin, err, ErrUnpinnedHarnessInstall)
+		return remoteModeBHarnessBaseline{}, fmt.Errorf("%s binary %q not found in sandbox image (%v): %w", binName, defaultBin, err, ErrUnpinnedHarnessInstall)
+	}
+	var ocSchemaSHA string
+	if isOpencode {
+		var verr error
+		ocSchemaSHA, verr = lookupOpencodePinnedSchemaSHA256(pinnedVer)
+		if verr != nil {
+			return remoteModeBHarnessBaseline{}, verr
+		}
 	}
 
 	emptyUserRC := path.Join(npmHome, "empty-user.npmrc")
@@ -1104,7 +2019,7 @@ fi
 		// into <prefix>/bin/opencode.
 		platPkg, perr := detectRemoteOpencodeNPMPackage(ctx, remoteExec)
 		if perr != nil {
-			return "", "", perr
+			return remoteModeBHarnessBaseline{}, perr
 		}
 		wantPkg = platPkg
 		pkgSpec := wantPkg + "@" + pinnedVer
@@ -1140,10 +2055,10 @@ ln -sf -- "$src_bin" "$target_bin"
 			Timeout: remoteHarnessInstallTimeout,
 		})
 		if err != nil {
-			return "", "", fmt.Errorf("install pinned %s inside remote sandbox: %w", pkgSpec, err)
+			return remoteModeBHarnessBaseline{}, fmt.Errorf("install pinned %s inside remote sandbox: %w", pkgSpec, err)
 		}
 		if instRes.ExitCode != 0 {
-			return "", "", fmt.Errorf("install pinned %s inside remote sandbox exited %d: %s",
+			return remoteModeBHarnessBaseline{}, fmt.Errorf("install pinned %s inside remote sandbox exited %d: %s",
 				pkgSpec, instRes.ExitCode, strings.TrimSpace(firstNonEmpty(instRes.Stderr, instRes.Stdout)))
 		}
 	} else {
@@ -1171,10 +2086,10 @@ npm install -g --prefix "$prefix" --registry "$registry" --ignore-scripts --no-a
 			Timeout: remoteHarnessInstallTimeout,
 		})
 		if err != nil {
-			return "", "", fmt.Errorf("install pinned %s inside remote sandbox: %w", pkgSpec, err)
+			return remoteModeBHarnessBaseline{}, fmt.Errorf("install pinned %s inside remote sandbox: %w", pkgSpec, err)
 		}
 		if instRes.ExitCode != 0 {
-			return "", "", fmt.Errorf("install pinned %s inside remote sandbox exited %d: %s",
+			return remoteModeBHarnessBaseline{}, fmt.Errorf("install pinned %s inside remote sandbox exited %d: %s",
 				pkgSpec, instRes.ExitCode, strings.TrimSpace(firstNonEmpty(instRes.Stderr, instRes.Stdout)))
 		}
 	}
@@ -1206,21 +2121,33 @@ fi
 		Timeout: 30 * time.Second,
 	})
 	if err != nil {
-		return "", "", fmt.Errorf("verify installed %s binary: %w", binName, err)
+		return remoteModeBHarnessBaseline{}, fmt.Errorf("verify installed %s binary: %w", binName, err)
 	}
 	if verRes.ExitCode != 0 {
-		return "", "", fmt.Errorf("verify installed %s binary exited %d: %s", binName, verRes.ExitCode, strings.TrimSpace(verRes.Stderr))
+		return remoteModeBHarnessBaseline{}, fmt.Errorf("verify installed %s binary exited %d: %s", binName, verRes.ExitCode, strings.TrimSpace(verRes.Stderr))
 	}
 	gotVer := parseHarnessVersionOutput(verRes.Stdout)
 	if gotVer != pinnedVer {
-		return "", "", fmt.Errorf("installed %s version %q does not match pinned version %q: %w",
+		return remoteModeBHarnessBaseline{}, fmt.Errorf("installed %s version %q does not match pinned version %q: %w",
 			binName, gotVer, pinnedVer, ErrHarnessVersionMismatch)
 	}
-	binSHA, herr := hashRemoteBinarySHA256(ctx, remoteExec, npmInstallBin)
-	if herr != nil {
-		return "", "", herr
+	if isOpencode {
+		var verr error
+		ocSchemaSHA, verr = lookupOpencodePinnedSchemaSHA256(gotVer)
+		if verr != nil {
+			return remoteModeBHarnessBaseline{}, verr
+		}
 	}
-	return npmInstallBin, binSHA, nil
+	binSHA, statCache, herr := hashRemoteBinaryBaseline(ctx, remoteExec, npmInstallBin, harnessHomeDir)
+	if herr != nil {
+		return remoteModeBHarnessBaseline{}, herr
+	}
+	return remoteModeBHarnessBaseline{
+		Bin:                  npmInstallBin,
+		BinSHA256:            binSHA,
+		StatCacheJSON:        statCache,
+		OpencodeSchemaSHA256: ocSchemaSHA,
+	}, nil
 }
 
 func detectRemoteOpencodeNPMPackage(ctx context.Context, remoteExec executor.WorkspaceExecutor) (string, error) {
@@ -1258,14 +2185,258 @@ printf '%s %s\n' "$arch" "$libc"
 	return remoteOpencodePackagePrefix + archTag, nil
 }
 
+const pyScrubOpencodeDBHelper = `
+import hashlib as _yoke_hashlib
+
+_YOKE_DEFAULT_OPENCODE_SCHEMA_SHA256 = "` + opencodeSchemaV226SHA256 + `"
+
+def _yoke_quote_sql_ident(name):
+    return '"' + name.replace('"', '""') + '"'
+
+def _yoke_assert_regular_or_absent(p, label):
+    if not os.path.lexists(p):
+        return False
+    st = os.lstat(p)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise RuntimeError(label + " is not a regular file (symlink or special file refused)")
+    return True
+
+def _yoke_verify_opencode_schema_ddl(conn, want_schema_sha):
+    want = (want_schema_sha or _YOKE_DEFAULT_OPENCODE_SCHEMA_SHA256).strip().lower()
+    if not want:
+        raise RuntimeError("missing pinned opencode.db schema sha256")
+    bad_objs = conn.execute(
+        "SELECT type, name FROM sqlite_master WHERE type IN ('trigger', 'view')"
+    ).fetchall()
+    if bad_objs:
+        raise RuntimeError("opencode.db contains disallowed triggers/views: " + ", ".join(f"{t}:{n}" for t, n in bad_objs))
+    all_rows = conn.execute("SELECT type, name, tbl_name, sql FROM sqlite_master").fetchall()
+    explicit = []
+    for otype, oname, tbl_name, sql_text in all_rows:
+        if sql_text is None:
+            if not (otype == "index" and isinstance(oname, str) and oname.startswith("sqlite_autoindex_")):
+                raise RuntimeError(f"opencode.db unexpected null-sql sqlite_master row: {otype}:{oname}")
+            continue
+        explicit.append([str(otype), str(oname), str(tbl_name), str(sql_text)])
+    explicit.sort(key=lambda r: (r[0], r[1], r[2], r[3]))
+    blob = json.dumps(explicit, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    got = _yoke_hashlib.sha256(blob).hexdigest()
+    if got != want:
+        raise RuntimeError(f"opencode.db DDL schema mismatch: got {got} != pinned {want}")
+
+def scrub_opencode_db(db_path, want_schema_sha="", scrub_queues=False):
+    _yoke_assert_regular_or_absent(db_path + "-wal", "opencode.db-wal")
+    _yoke_assert_regular_or_absent(db_path + "-shm", "opencode.db-shm")
+    if not _yoke_assert_regular_or_absent(db_path, "opencode.db"):
+        return 0, 0, 0, 0, 0
+    conn = sqlite3.connect(db_path, timeout=5.0)
+    try:
+        conn.execute("PRAGMA trusted_schema = OFF")
+        conn.execute("BEGIN IMMEDIATE")
+        _yoke_verify_opencode_schema_ddl(conn, want_schema_sha)
+        reserved = conn.execute(
+            "SELECT type, name FROM sqlite_master WHERE lower(name) IN ('session_v2', 'permission', 'schedule', 'job', 'session_inbox')"
+        ).fetchall()
+        tables = {}
+        for otype, oname in reserved:
+            if otype != "table":
+                raise RuntimeError(f"opencode.db reserved name {oname!r} held by non-table object type {otype!r}")
+            key = oname.lower()
+            if key in tables:
+                raise RuntimeError(f"opencode.db duplicate case-variant table for {key!r}")
+            tables[key] = oname
+        if "session_v2" not in tables or "permission" not in tables:
+            raise RuntimeError(f"opencode.db schema mismatch: expected tables session_v2 and permission, found {sorted(tables.keys())}")
+        if scrub_queues and ("job" not in tables or "session_inbox" not in tables):
+            raise RuntimeError(f"opencode.db schema mismatch: expected tables job and session_inbox, found {sorted(tables.keys())}")
+        ses_tbl = _yoke_quote_sql_ident(tables["session_v2"])
+        perm_tbl = _yoke_quote_sql_ident(tables["permission"])
+        cols = {}
+        for row in conn.execute(f"PRAGMA table_info({ses_tbl})"):
+            cols[row[1].lower()] = row[1]
+        if "permission" not in cols:
+            raise RuntimeError("opencode.db schema mismatch: session_v2 table missing permission column")
+        perm_col = _yoke_quote_sql_ident(cols["permission"])
+        ses_rows = int(conn.execute(f"SELECT COUNT(*) FROM {ses_tbl} WHERE {perm_col} IS NOT NULL AND TRIM({perm_col}) != ''").fetchone()[0])
+        perm_rows = int(conn.execute(f"SELECT COUNT(*) FROM {perm_tbl}").fetchone()[0])
+        has_schedule = "schedule" in tables
+        sched_tbl = _yoke_quote_sql_ident(tables["schedule"]) if has_schedule else ""
+        sched_rows = int(conn.execute(f"SELECT COUNT(*) FROM {sched_tbl}").fetchone()[0]) if has_schedule else 0
+        job_tbl = _yoke_quote_sql_ident(tables["job"]) if scrub_queues else ""
+        inbox_tbl = _yoke_quote_sql_ident(tables["session_inbox"]) if scrub_queues else ""
+        job_rows = int(conn.execute(f"SELECT COUNT(*) FROM {job_tbl}").fetchone()[0]) if scrub_queues else 0
+        inbox_rows = int(conn.execute(f"SELECT COUNT(*) FROM {inbox_tbl}").fetchone()[0]) if scrub_queues else 0
+        conn.execute(f"UPDATE {ses_tbl} SET {perm_col} = NULL WHERE {perm_col} IS NOT NULL")
+        conn.execute(f"DELETE FROM {perm_tbl}")
+        if has_schedule:
+            conn.execute(f"DELETE FROM {sched_tbl}")
+        if scrub_queues:
+            conn.execute(f"DELETE FROM {job_tbl}")
+            conn.execute(f"DELETE FROM {inbox_tbl}")
+        conn.commit()
+        post_ses = int(conn.execute(f"SELECT COUNT(*) FROM {ses_tbl} WHERE {perm_col} IS NOT NULL AND TRIM({perm_col}) != ''").fetchone()[0])
+        post_perm = int(conn.execute(f"SELECT COUNT(*) FROM {perm_tbl}").fetchone()[0])
+        post_sched = int(conn.execute(f"SELECT COUNT(*) FROM {sched_tbl}").fetchone()[0]) if has_schedule else 0
+        post_job = int(conn.execute(f"SELECT COUNT(*) FROM {job_tbl}").fetchone()[0]) if scrub_queues else 0
+        post_inbox = int(conn.execute(f"SELECT COUNT(*) FROM {inbox_tbl}").fetchone()[0]) if scrub_queues else 0
+        if post_ses != 0 or post_perm != 0 or post_sched != 0 or post_job != 0 or post_inbox != 0:
+            raise RuntimeError(
+                f"opencode.db post-commit verification failed: remaining rows session_v2.permission={post_ses} permission={post_perm} schedule={post_sched} job={post_job} session_inbox={post_inbox}"
+            )
+        return ses_rows, perm_rows, sched_rows, job_rows, inbox_rows
+    finally:
+        conn.close()
+`
+
+const nodeScrubOpencodeDBHelper = `
+const _yokeDBCrypto = require('crypto');
+const _YOKE_DEFAULT_OPENCODE_SCHEMA_SHA256 = '` + opencodeSchemaV226SHA256 + `';
+
+function _yokeQuoteSQLIdent(name) {
+  return '"' + String(name).replace(/"/g, '""') + '"';
+}
+
+function _yokeAssertRegularOrAbsentDB(p, label) {
+  let st = null;
+  try { st = fs.lstatSync(p); } catch (e) {
+    if (e && e.code === 'ENOENT') return false;
+    throw e;
+  }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new Error(label + ' is not a regular file (symlink or special file refused)');
+  }
+  return true;
+}
+
+function _yokeVerifyOpencodeSchemaDDL(db, wantSchemaSHA) {
+  const want = String(wantSchemaSHA || _YOKE_DEFAULT_OPENCODE_SCHEMA_SHA256).trim().toLowerCase();
+  if (!want) {
+    throw new Error('missing pinned opencode.db schema sha256');
+  }
+  const badObjs = db.prepare("SELECT type, name FROM sqlite_master WHERE type IN ('trigger', 'view')").all();
+  if (badObjs.length > 0) {
+    throw new Error('opencode.db contains disallowed triggers/views: ' + badObjs.map((r) => r.type + ':' + r.name).join(', '));
+  }
+  const allRows = db.prepare('SELECT type, name, tbl_name, sql FROM sqlite_master').all();
+  const explicit = [];
+  for (const r of allRows) {
+    if (r.sql === null || r.sql === undefined) {
+      if (!(r.type === 'index' && String(r.name).startsWith('sqlite_autoindex_'))) {
+        throw new Error('opencode.db unexpected null-sql sqlite_master row: ' + r.type + ':' + r.name);
+      }
+      continue;
+    }
+    explicit.push([String(r.type), String(r.name), String(r.tbl_name), String(r.sql)]);
+  }
+  explicit.sort((a, b) => {
+    for (let i = 0; i < 4; i++) {
+      if (a[i] < b[i]) return -1;
+      if (a[i] > b[i]) return 1;
+    }
+    return 0;
+  });
+  const got = _yokeDBCrypto.createHash('sha256').update(Buffer.from(JSON.stringify(explicit), 'utf8')).digest('hex');
+  if (got !== want) {
+    throw new Error('opencode.db DDL schema mismatch: got ' + got + ' != pinned ' + want);
+  }
+}
+
+function scrubOpencodeDB(dbPath, wantSchemaSHA, scrubQueues) {
+  _yokeAssertRegularOrAbsentDB(dbPath + '-wal', 'opencode.db-wal');
+  _yokeAssertRegularOrAbsentDB(dbPath + '-shm', 'opencode.db-shm');
+  if (!_yokeAssertRegularOrAbsentDB(dbPath, 'opencode.db')) return [0, 0, 0, 0, 0];
+  const { DatabaseSync } = require('node:sqlite');
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec('PRAGMA trusted_schema = OFF');
+    db.exec('BEGIN IMMEDIATE');
+    let sesRows = 0, permRows = 0, schedRows = 0, jobRows = 0, inboxRows = 0;
+    let sesTbl = '', permTbl = '', permCol = '', schedTbl = '', jobTbl = '', inboxTbl = '';
+    let hasSchedule = false;
+    try {
+      _yokeVerifyOpencodeSchemaDDL(db, wantSchemaSHA);
+      const reserved = db.prepare("SELECT type, name FROM sqlite_master WHERE lower(name) IN ('session_v2', 'permission', 'schedule', 'job', 'session_inbox')").all();
+      const tables = new Map();
+      for (const r of reserved) {
+        if (r.type !== 'table') {
+          throw new Error('opencode.db reserved name ' + JSON.stringify(r.name) + ' held by non-table object type ' + JSON.stringify(r.type));
+        }
+        const key = String(r.name).toLowerCase();
+        if (tables.has(key)) {
+          throw new Error('opencode.db duplicate case-variant table for ' + key);
+        }
+        tables.set(key, String(r.name));
+      }
+      if (!tables.has('session_v2') || !tables.has('permission')) {
+        throw new Error('opencode.db schema mismatch: expected tables session_v2 and permission, found ' + Array.from(tables.keys()).sort().join(','));
+      }
+      if (scrubQueues && (!tables.has('job') || !tables.has('session_inbox'))) {
+        throw new Error('opencode.db schema mismatch: expected tables job and session_inbox, found ' + Array.from(tables.keys()).sort().join(','));
+      }
+      sesTbl = _yokeQuoteSQLIdent(tables.get('session_v2'));
+      permTbl = _yokeQuoteSQLIdent(tables.get('permission'));
+      const cols = new Map();
+      for (const r of db.prepare('PRAGMA table_info(' + sesTbl + ')').all()) {
+        cols.set(String(r.name).toLowerCase(), String(r.name));
+      }
+      if (!cols.has('permission')) {
+        throw new Error('opencode.db schema mismatch: session_v2 table missing permission column');
+      }
+      permCol = _yokeQuoteSQLIdent(cols.get('permission'));
+      sesRows = Number(db.prepare('SELECT COUNT(*) AS c FROM ' + sesTbl + ' WHERE ' + permCol + " IS NOT NULL AND TRIM(" + permCol + ") != ''").get().c || 0);
+      permRows = Number(db.prepare('SELECT COUNT(*) AS c FROM ' + permTbl).get().c || 0);
+      hasSchedule = tables.has('schedule');
+      if (hasSchedule) {
+        schedTbl = _yokeQuoteSQLIdent(tables.get('schedule'));
+        schedRows = Number(db.prepare('SELECT COUNT(*) AS c FROM ' + schedTbl).get().c || 0);
+      }
+      if (scrubQueues) {
+        jobTbl = _yokeQuoteSQLIdent(tables.get('job'));
+        inboxTbl = _yokeQuoteSQLIdent(tables.get('session_inbox'));
+        jobRows = Number(db.prepare('SELECT COUNT(*) AS c FROM ' + jobTbl).get().c || 0);
+        inboxRows = Number(db.prepare('SELECT COUNT(*) AS c FROM ' + inboxTbl).get().c || 0);
+      }
+      db.exec('UPDATE ' + sesTbl + ' SET ' + permCol + ' = NULL WHERE ' + permCol + ' IS NOT NULL');
+      db.exec('DELETE FROM ' + permTbl);
+      if (hasSchedule) {
+        db.exec('DELETE FROM ' + schedTbl);
+      }
+      if (scrubQueues) {
+        db.exec('DELETE FROM ' + jobTbl);
+        db.exec('DELETE FROM ' + inboxTbl);
+      }
+      db.exec('COMMIT');
+    } catch (e) {
+      try { db.exec('ROLLBACK'); } catch {}
+      throw e;
+    }
+    const postSes = Number(db.prepare('SELECT COUNT(*) AS c FROM ' + sesTbl + ' WHERE ' + permCol + " IS NOT NULL AND TRIM(" + permCol + ") != ''").get().c || 0);
+    const postPerm = Number(db.prepare('SELECT COUNT(*) AS c FROM ' + permTbl).get().c || 0);
+    const postSched = hasSchedule ? Number(db.prepare('SELECT COUNT(*) AS c FROM ' + schedTbl).get().c || 0) : 0;
+    const postJob = scrubQueues ? Number(db.prepare('SELECT COUNT(*) AS c FROM ' + jobTbl).get().c || 0) : 0;
+    const postInbox = scrubQueues ? Number(db.prepare('SELECT COUNT(*) AS c FROM ' + inboxTbl).get().c || 0) : 0;
+    if (postSes !== 0 || postPerm !== 0 || postSched !== 0 || postJob !== 0 || postInbox !== 0) {
+      throw new Error(
+        'opencode.db post-commit verification failed: remaining rows session_v2.permission=' + postSes +
+        ' permission=' + postPerm + ' schedule=' + postSched + ' job=' + postJob + ' session_inbox=' + postInbox
+      );
+    }
+    return [sesRows, permRows, schedRows, jobRows, inboxRows];
+  } finally {
+    db.close();
+  }
+}
+`
+
 const pyPrepareOpencodeTurnScript = `
 import base64, errno, hashlib, json, os, shutil, sqlite3, stat, sys
-
+` + pyHashBinaryHelper + pyScrubOpencodeDBHelper + `
 home_root = sys.argv[1]
 cfg_root = sys.argv[2]
 raw = base64.b64decode(sys.argv[3])
 bin_arg = sys.argv[4]
 want_sha = sys.argv[5].strip().lower()
+want_schema_sha = (sys.argv[6].strip().lower() if len(sys.argv) > 6 else "")
 
 def ensure_real_dir(p):
     if os.path.lexists(p):
@@ -1362,30 +2533,12 @@ def scrub_opencode_harness_home(root):
         for entry in list(os.listdir(oc_dir)):
             if entry in allow:
                 continue
-            wipe_path_safe(os.path.join(oc_dir, entry))
-
-def scrub_opencode_db(db_path):
-    assert_regular_or_absent(db_path + "-wal", "opencode.db-wal")
-    assert_regular_or_absent(db_path + "-shm", "opencode.db-shm")
-    if not assert_regular_or_absent(db_path, "opencode.db"):
-        return 0, 0
-    conn = sqlite3.connect(db_path, timeout=5.0)
-    try:
-        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('session_v2', 'permission')")}
-        if "session_v2" not in tables or "permission" not in tables:
-            raise RuntimeError(f"opencode.db schema mismatch: expected tables session_v2 and permission, found {sorted(tables)}")
-        cols = {row[1] for row in conn.execute("PRAGMA table_info(session_v2)")}
-        if "permission" not in cols:
-            raise RuntimeError("opencode.db schema mismatch: session_v2 table missing permission column")
-        ses_rows = conn.execute("SELECT COUNT(*) FROM session_v2 WHERE permission IS NOT NULL AND TRIM(permission) != ''").fetchone()[0]
-        perm_rows = conn.execute("SELECT COUNT(*) FROM permission").fetchone()[0]
-        conn.execute("BEGIN IMMEDIATE")
-        conn.execute("UPDATE session_v2 SET permission = NULL WHERE permission IS NOT NULL")
-        conn.execute("DELETE FROM permission")
-        conn.commit()
-        return int(ses_rows), int(perm_rows)
-    finally:
-        conn.close()
+            full = os.path.join(oc_dir, entry)
+            if entry == "shell":
+                sst = os.lstat(full)
+                if stat.S_ISDIR(sst.st_mode) and not stat.S_ISLNK(sst.st_mode):
+                    continue
+            wipe_path_safe(full)
 
 os.makedirs(os.path.dirname(home_root), exist_ok=True)
 try:
@@ -1395,6 +2548,8 @@ except Exception as e:
     sys.exit(43)
 for rel in ("home", "data", "state", "cache"):
     ensure_real_dir(os.path.join(home_root, rel))
+for nm_name in (".node_modules", ".node_libraries"):
+    wipe_path_safe(os.path.join(home_root, "home", nm_name))
 
 cfg_parent = os.path.dirname(cfg_root)
 os.makedirs(cfg_parent, exist_ok=True)
@@ -1449,7 +2604,7 @@ if os.path.lexists(data_oc):
         sys.stderr.write("data/opencode is not a real directory\n")
         sys.exit(43)
 try:
-    ses_perm_rows, perm_table_rows = scrub_opencode_db(os.path.join(data_oc, "opencode.db"))
+    ses_perm_rows, perm_table_rows, sched_table_rows, _, _ = scrub_opencode_db(os.path.join(data_oc, "opencode.db"), want_schema_sha, False)
 except Exception as e:
     sys.stderr.write("opencode.db scrub failed: " + str(e) + "\n")
     sys.exit(43)
@@ -1457,28 +2612,34 @@ except Exception as e:
 # Verify harness binary SHA-256 AFTER config creation and DB scrub, immediately before spawn.
 if not want_sha:
     sys.stderr.write("missing expected harness binary sha256 baseline\n")
-    sys.exit(42)
+    sys.exit(44)
 got_sha = ""
 if not bin_arg:
     sys.stderr.write("missing harness binary path\n")
-    sys.exit(42)
+    sys.exit(44)
 resolved = bin_arg if "/" in bin_arg else (shutil.which(bin_arg) or "")
-if not resolved:
+if not resolved or not os.path.lexists(resolved):
     sys.stderr.write("harness binary missing: " + bin_arg + "\n")
-    sys.exit(42)
-real_bin = os.path.realpath(resolved)
-bst = os.lstat(real_bin)
-if not stat.S_ISREG(bst.st_mode):
-    sys.stderr.write("harness binary is not a regular file: " + real_bin + "\n")
-    sys.exit(42)
-h = hashlib.sha256()
-with open(real_bin, "rb") as f:
-    while True:
-        chunk = f.read(65536)
-        if not chunk:
-            break
-        h.update(chunk)
-got_sha = h.hexdigest()
+    sys.exit(44)
+cache_in = _yoke_load_stat_cache_stdin()
+try:
+    real_bin = os.path.realpath(resolved)
+    bst = os.lstat(real_bin)
+    if not stat.S_ISREG(bst.st_mode):
+        sys.stderr.write("harness binary is not a regular file: " + real_bin + "\n")
+        sys.exit(44)
+    got_sha = _yoke_hash_resolved_binary(resolved, real_bin, bst.st_size, home_root, cache_in, None, None)
+except (_YokeUnsupportedBinaryError, OSError) as e:
+    sys.stderr.write(str(e) + "\n")
+    json.dump({
+        "bin_mismatch": True,
+        "got_sha256": "",
+        "want_sha256": want_sha,
+        "session_perm_rows": ses_perm_rows,
+        "perm_table_rows": perm_table_rows,
+        "schedule_table_rows": sched_table_rows,
+    }, sys.stdout)
+    sys.exit(44)
 if got_sha != want_sha:
     json.dump({
         "bin_mismatch": True,
@@ -1486,14 +2647,16 @@ if got_sha != want_sha:
         "want_sha256": want_sha,
         "session_perm_rows": ses_perm_rows,
         "perm_table_rows": perm_table_rows,
+        "schedule_table_rows": sched_table_rows,
     }, sys.stdout)
-    sys.exit(42)
+    sys.exit(44)
 
 json.dump({
     "bin_mismatch": False,
     "got_sha256": got_sha,
     "session_perm_rows": ses_perm_rows,
     "perm_table_rows": perm_table_rows,
+    "schedule_table_rows": sched_table_rows,
 }, sys.stdout)
 `
 
@@ -1501,12 +2664,13 @@ const nodePrepareOpencodeTurnScript = `
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-
+` + nodeHashBinaryHelper + nodeScrubOpencodeDBHelper + `
 const homeRoot = process.argv[1];
 const cfgRoot = process.argv[2];
 const raw = Buffer.from(process.argv[3], 'base64');
 const binArg = process.argv[4] || '';
 const wantSHA = (process.argv[5] || '').trim().toLowerCase();
+const wantSchemaSHA = (process.argv[6] || '').trim().toLowerCase();
 
 function lstatOrNull(p) {
   try { return fs.lstatSync(p); } catch (e) {
@@ -1618,56 +2782,14 @@ function scrubOpencodeHarnessHome(root) {
     }
     for (const entry of fs.readdirSync(ocDir)) {
       if (allow.has(entry)) continue;
-      wipePathSafe(path.join(ocDir, entry));
+      const full = path.join(ocDir, entry);
+      if (entry === 'shell') {
+        const sst = lstatOrNull(full);
+        if (sst && sst.isDirectory() && !sst.isSymbolicLink()) continue;
+      }
+      wipePathSafe(full);
     }
   }
-}
-
-function scrubOpencodeDB(dbPath) {
-  assertRegularOrAbsent(dbPath + '-wal', 'opencode.db-wal');
-  assertRegularOrAbsent(dbPath + '-shm', 'opencode.db-shm');
-  if (!assertRegularOrAbsent(dbPath, 'opencode.db')) return [0, 0];
-  const { DatabaseSync } = require('node:sqlite');
-  const db = new DatabaseSync(dbPath);
-  try {
-    const trows = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('session_v2', 'permission')").all();
-    const tables = new Set(trows.map((r) => r.name));
-    if (!tables.has('session_v2') || !tables.has('permission')) {
-      throw new Error('opencode.db schema mismatch: expected tables session_v2 and permission, found ' + Array.from(tables).sort().join(','));
-    }
-    const crows = db.prepare('PRAGMA table_info(session_v2)').all();
-    const cols = new Set(crows.map((r) => r.name));
-    if (!cols.has('permission')) {
-      throw new Error('opencode.db schema mismatch: session_v2 table missing permission column');
-    }
-    const sesRows = Number(db.prepare("SELECT COUNT(*) AS c FROM session_v2 WHERE permission IS NOT NULL AND TRIM(permission) != ''").get().c || 0);
-    const permRows = Number(db.prepare('SELECT COUNT(*) AS c FROM permission').get().c || 0);
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      db.exec('UPDATE session_v2 SET permission = NULL WHERE permission IS NOT NULL');
-      db.exec('DELETE FROM permission');
-      db.exec('COMMIT');
-    } catch (e) {
-      try { db.exec('ROLLBACK'); } catch {}
-      throw e;
-    }
-    return [sesRows, permRows];
-  } finally {
-    db.close();
-  }
-}
-
-function whichBin(name) {
-  if (name.includes('/')) return name;
-  for (const dir of (process.env.PATH || '').split(':')) {
-    if (!dir) continue;
-    const cand = path.join(dir, name);
-    try {
-      fs.accessSync(cand, fs.constants.X_OK);
-      return cand;
-    } catch {}
-  }
-  return '';
 }
 
 fs.mkdirSync(path.dirname(homeRoot), { recursive: true });
@@ -1679,6 +2801,9 @@ try {
 }
 for (const rel of ['home', 'data', 'state', 'cache']) {
   ensureRealDir(path.join(homeRoot, rel));
+}
+for (const nmName of ['.node_modules', '.node_libraries']) {
+  wipePathSafe(path.join(homeRoot, 'home', nmName));
 }
 
 const cfgParent = path.dirname(cfgRoot);
@@ -1728,9 +2853,9 @@ if (dst && (dst.isSymbolicLink() || !dst.isDirectory())) {
   process.stderr.write('data/opencode is not a real directory\n');
   process.exit(43);
 }
-let sesPermRows = 0, permTableRows = 0;
+let sesPermRows = 0, permTableRows = 0, schedTableRows = 0;
 try {
-  [sesPermRows, permTableRows] = scrubOpencodeDB(path.join(dataOC, 'opencode.db'));
+  [sesPermRows, permTableRows, schedTableRows] = scrubOpencodeDB(path.join(dataOC, 'opencode.db'), wantSchemaSHA, false);
 } catch (e) {
   process.stderr.write('opencode.db scrub failed: ' + (e && e.message ? e.message : String(e)) + '\n');
   process.exit(43);
@@ -1738,24 +2863,39 @@ try {
 
 if (!wantSHA) {
   process.stderr.write('missing expected harness binary sha256 baseline\n');
-  process.exit(42);
+  process.exit(44);
 }
 if (!binArg) {
   process.stderr.write('missing harness binary path\n');
-  process.exit(42);
+  process.exit(44);
 }
-const resolved = whichBin(binArg);
-if (!resolved) {
+const resolved = _yokeWhichBin(binArg);
+if (!resolved || !lstatOrNull(resolved)) {
   process.stderr.write('harness binary missing: ' + binArg + '\n');
-  process.exit(42);
+  process.exit(44);
 }
-const realBin = fs.realpathSync(resolved);
-const bst = fs.lstatSync(realBin);
-if (!bst.isFile()) {
-  process.stderr.write('harness binary is not a regular file: ' + realBin + '\n');
-  process.exit(42);
+const cacheIn = _yokeLoadStatCacheStdin();
+let gotSHA;
+try {
+  const realBin = fs.realpathSync(resolved);
+  const bst = fs.lstatSync(realBin);
+  if (!bst.isFile()) {
+    process.stderr.write('harness binary is not a regular file: ' + realBin + '\n');
+    process.exit(44);
+  }
+  gotSHA = _yokeHashResolvedBinary(resolved, realBin, bst.size, homeRoot, cacheIn, null, null);
+} catch (e) {
+  process.stderr.write((e && e.message ? e.message : String(e)) + '\n');
+  process.stdout.write(JSON.stringify({
+    bin_mismatch: true,
+    got_sha256: '',
+    want_sha256: wantSHA,
+    session_perm_rows: sesPermRows,
+    perm_table_rows: permTableRows,
+    schedule_table_rows: schedTableRows,
+  }));
+  process.exit(44);
 }
-const gotSHA = crypto.createHash('sha256').update(fs.readFileSync(realBin)).digest('hex');
 if (gotSHA !== wantSHA) {
   process.stdout.write(JSON.stringify({
     bin_mismatch: true,
@@ -1763,8 +2903,9 @@ if (gotSHA !== wantSHA) {
     want_sha256: wantSHA,
     session_perm_rows: sesPermRows,
     perm_table_rows: permTableRows,
+    schedule_table_rows: schedTableRows,
   }));
-  process.exit(42);
+  process.exit(44);
 }
 
 process.stdout.write(JSON.stringify({
@@ -1772,15 +2913,17 @@ process.stdout.write(JSON.stringify({
   got_sha256: gotSHA,
   session_perm_rows: sesPermRows,
   perm_table_rows: permTableRows,
+  schedule_table_rows: schedTableRows,
 }));
 `
 
 type prepareOpencodeTurnResult struct {
-	BinMismatch     bool   `json:"bin_mismatch"`
-	GotSHA256       string `json:"got_sha256"`
-	WantSHA256      string `json:"want_sha256"`
-	SessionPermRows int    `json:"session_perm_rows"`
-	PermTableRows   int    `json:"perm_table_rows"`
+	BinMismatch       bool   `json:"bin_mismatch"`
+	GotSHA256         string `json:"got_sha256"`
+	WantSHA256        string `json:"want_sha256"`
+	SessionPermRows   int    `json:"session_perm_rows"`
+	PermTableRows     int    `json:"perm_table_rows"`
+	ScheduleTableRows int    `json:"schedule_table_rows"`
 }
 
 // prepareRemoteOpencodeTurn runs before EVERY opencode turn: creates a fresh per-turn
@@ -1795,6 +2938,25 @@ func prepareRemoteOpencodeTurn(
 	configJSON []byte,
 	binPath string,
 	expectedBinSHA256 string,
+	expectedSchemaSHA256 ...string,
+) (prepareOpencodeTurnResult, error) {
+	schemaSHA := opencodeSchemaV226SHA256
+	if len(expectedSchemaSHA256) > 0 && strings.TrimSpace(expectedSchemaSHA256[0]) != "" {
+		schemaSHA = strings.TrimSpace(expectedSchemaSHA256[0])
+	}
+	return prepareRemoteOpencodeTurnWithCache(ctx, remoteExec, harnessHomeDir, configDir, configJSON, binPath, expectedBinSHA256, schemaSHA, nil)
+}
+
+func prepareRemoteOpencodeTurnWithCache(
+	ctx context.Context,
+	remoteExec executor.WorkspaceExecutor,
+	harnessHomeDir string,
+	configDir string,
+	configJSON []byte,
+	binPath string,
+	expectedBinSHA256 string,
+	expectedSchemaSHA256 string,
+	statCacheJSON []byte,
 ) (prepareOpencodeTurnResult, error) {
 	if remoteExec == nil {
 		return prepareOpencodeTurnResult{}, errors.New("prepare remote opencode turn: remote executor is required")
@@ -1802,6 +2964,10 @@ func prepareRemoteOpencodeTurn(
 	wantSHA := strings.TrimSpace(expectedBinSHA256)
 	if wantSHA == "" {
 		return prepareOpencodeTurnResult{}, fmt.Errorf("missing expected opencode binary sha256 baseline for %q: %w", binPath, ErrRemoteHarnessBinaryIntegrity)
+	}
+	schemaSHA := strings.TrimSpace(expectedSchemaSHA256)
+	if schemaSHA == "" {
+		schemaSHA = opencodeSchemaV226SHA256
 	}
 	homeRoot := strings.TrimSpace(harnessHomeDir)
 	if homeRoot == "" {
@@ -1818,9 +2984,9 @@ func prepareRemoteOpencodeTurn(
 	b64 := base64.StdEncoding.EncodeToString(configJSON)
 	shellScript := `
 if command -v python3 >/dev/null 2>&1; then
-  python3 -c "$1" "$3" "$4" "$5" "$6" "$7"
+  python3 -c "$1" "$3" "$4" "$5" "$6" "$7" "$8"
 elif command -v node >/dev/null 2>&1; then
-  node --no-warnings -e "$2" "$3" "$4" "$5" "$6" "$7"
+  node --no-warnings -e "$2" "$3" "$4" "$5" "$6" "$7" "$8"
 else
   echo "neither python3 nor node available to prepare remote opencode turn safely" >&2
   exit 127
@@ -1830,9 +2996,10 @@ fi
 		Argv: []string{
 			"sh", "-c", shellScript, "yoke-prepare-opencode-turn",
 			pyPrepareOpencodeTurnScript, nodePrepareOpencodeTurnScript,
-			homeRoot, cfgRoot, b64, strings.TrimSpace(binPath), strings.TrimSpace(expectedBinSHA256),
+			homeRoot, cfgRoot, b64, strings.TrimSpace(binPath), strings.TrimSpace(expectedBinSHA256), schemaSHA,
 		},
-		Timeout: 20 * time.Second,
+		Stdin:   statCacheJSON,
+		Timeout: 30 * time.Second,
 	})
 	if err != nil {
 		return prepareOpencodeTurnResult{}, fmt.Errorf("prepare remote opencode turn: %w", err)
@@ -1841,9 +3008,9 @@ fi
 	if raw := strings.TrimSpace(res.Stdout); raw != "" {
 		_ = json.Unmarshal([]byte(raw), &parsed)
 	}
-	if res.ExitCode == 42 {
+	if res.ExitCode == 44 {
 		detail := strings.TrimSpace(firstNonEmpty(res.Stderr, res.Stdout))
-		if parsed.BinMismatch {
+		if parsed.BinMismatch && parsed.GotSHA256 != "" {
 			return parsed, fmt.Errorf("opencode binary %q sha256 %s != expected %s: %w",
 				binPath, parsed.GotSHA256, parsed.WantSHA256, ErrRemoteHarnessBinaryIntegrity)
 		}
@@ -1861,124 +3028,73 @@ fi
 
 const pyScrubOpencodeDBOnlyScript = `
 import json, os, sqlite3, stat, sys
-
+` + pyScrubOpencodeDBHelper + `
 db_path = os.path.join(sys.argv[1], "data", "opencode", "opencode.db")
-for p, label in ((db_path + "-wal", "opencode.db-wal"), (db_path + "-shm", "opencode.db-shm")):
-    if os.path.lexists(p):
-        sst = os.lstat(p)
-        if stat.S_ISLNK(sst.st_mode) or not stat.S_ISREG(sst.st_mode):
-            sys.stderr.write(label + " is not a regular file\n")
-            sys.exit(43)
-if not os.path.lexists(db_path):
-    json.dump({"session_perm_rows": 0, "perm_table_rows": 0}, sys.stdout)
-    sys.exit(0)
-st = os.lstat(db_path)
-if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-    sys.stderr.write("opencode.db is not a regular file\n")
-    sys.exit(43)
-conn = sqlite3.connect(db_path, timeout=5.0)
+want_schema_sha = (sys.argv[2].strip().lower() if len(sys.argv) > 2 else "")
 try:
-    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('session_v2', 'permission')")}
-    if "session_v2" not in tables or "permission" not in tables:
-        sys.stderr.write(f"opencode.db schema mismatch: expected session_v2 and permission, found {sorted(tables)}\n")
-        sys.exit(43)
-    cols = {row[1] for row in conn.execute("PRAGMA table_info(session_v2)")}
-    if "permission" not in cols:
-        sys.stderr.write("opencode.db schema mismatch: session_v2 missing permission column\n")
-        sys.exit(43)
-    ses_rows = int(conn.execute("SELECT COUNT(*) FROM session_v2 WHERE permission IS NOT NULL AND TRIM(permission) != ''").fetchone()[0])
-    perm_rows = int(conn.execute("SELECT COUNT(*) FROM permission").fetchone()[0])
-    if ses_rows > 0 or perm_rows > 0:
-        conn.execute("BEGIN IMMEDIATE")
-        conn.execute("UPDATE session_v2 SET permission = NULL WHERE permission IS NOT NULL")
-        conn.execute("DELETE FROM permission")
-        conn.commit()
-    json.dump({"session_perm_rows": ses_rows, "perm_table_rows": perm_rows}, sys.stdout)
-finally:
-    conn.close()
+    ses_rows, perm_rows, sched_rows, job_rows, inbox_rows = scrub_opencode_db(db_path, want_schema_sha, True)
+except Exception as e:
+    sys.stderr.write("opencode.db scrub failed: " + str(e) + "\n")
+    sys.exit(43)
+json.dump({
+    "session_perm_rows": ses_rows,
+    "perm_table_rows": perm_rows,
+    "schedule_table_rows": sched_rows,
+    "job_table_rows": job_rows,
+    "session_inbox_rows": inbox_rows,
+}, sys.stdout)
 `
 
 const nodeScrubOpencodeDBOnlyScript = `
 const fs = require('fs');
 const path = require('path');
-
+` + nodeScrubOpencodeDBHelper + `
 const dbPath = path.join(process.argv[1], 'data', 'opencode', 'opencode.db');
-for (const [p, label] of [[dbPath + '-wal', 'opencode.db-wal'], [dbPath + '-shm', 'opencode.db-shm']]) {
-  let sst = null;
-  try { sst = fs.lstatSync(p); } catch (e) { if (e.code !== 'ENOENT') throw e; }
-  if (sst && (sst.isSymbolicLink() || !sst.isFile())) {
-    process.stderr.write(label + ' is not a regular file\n');
-    process.exit(43);
-  }
-}
-let st = null;
-try { st = fs.lstatSync(dbPath); } catch (e) {
-  if (e.code === 'ENOENT') {
-    process.stdout.write(JSON.stringify({ session_perm_rows: 0, perm_table_rows: 0 }));
-    process.exit(0);
-  }
-  throw e;
-}
-if (st.isSymbolicLink() || !st.isFile()) {
-  process.stderr.write('opencode.db is not a regular file\n');
-  process.exit(43);
-}
-const { DatabaseSync } = require('node:sqlite');
-const db = new DatabaseSync(dbPath);
+const wantSchemaSHA = (process.argv[2] || '').trim().toLowerCase();
 try {
-  const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('session_v2', 'permission')").all().map((r) => r.name));
-  if (!tables.has('session_v2') || !tables.has('permission')) {
-    process.stderr.write('opencode.db schema mismatch: expected session_v2 and permission\n');
-    process.exit(43);
-  }
-  const cols = new Set(db.prepare('PRAGMA table_info(session_v2)').all().map((r) => r.name));
-  if (!cols.has('permission')) {
-    process.stderr.write('opencode.db schema mismatch: session_v2 missing permission column\n');
-    process.exit(43);
-  }
-  const sesRows = Number(db.prepare("SELECT COUNT(*) AS c FROM session_v2 WHERE permission IS NOT NULL AND TRIM(permission) != ''").get().c || 0);
-  const permRows = Number(db.prepare('SELECT COUNT(*) AS c FROM permission').get().c || 0);
-  if (sesRows > 0 || permRows > 0) {
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      db.exec('UPDATE session_v2 SET permission = NULL WHERE permission IS NOT NULL');
-      db.exec('DELETE FROM permission');
-      db.exec('COMMIT');
-    } catch (e) {
-      try { db.exec('ROLLBACK'); } catch {}
-      throw e;
-    }
-  }
-  process.stdout.write(JSON.stringify({ session_perm_rows: sesRows, perm_table_rows: permRows }));
-} finally {
-  db.close();
+  const [sesRows, permRows, schedRows, jobRows, inboxRows] = scrubOpencodeDB(dbPath, wantSchemaSHA, true);
+  process.stdout.write(JSON.stringify({
+    session_perm_rows: sesRows,
+    perm_table_rows: permRows,
+    schedule_table_rows: schedRows,
+    job_table_rows: jobRows,
+    session_inbox_rows: inboxRows,
+  }));
+} catch (e) {
+  process.stderr.write('opencode.db scrub failed: ' + (e && e.message ? e.message : String(e)) + '\n');
+  process.exit(43);
 }
 `
 
-func scrubRemoteOpencodeDBOnly(ctx context.Context, remoteExec executor.WorkspaceExecutor, harnessHomeDir string) (int, int, error) {
-	shell := `if command -v python3 >/dev/null 2>&1; then python3 -c "$1" "$3"; elif command -v node >/dev/null 2>&1; then node --no-warnings -e "$2" "$3"; else echo "neither python3 nor node available to audit opencode.db" >&2; exit 127; fi`
+func scrubRemoteOpencodeDBOnly(ctx context.Context, remoteExec executor.WorkspaceExecutor, harnessHomeDir string, expectedSchemaSHA256 ...string) (int, int, int, error) {
+	schemaSHA := opencodeSchemaV226SHA256
+	if len(expectedSchemaSHA256) > 0 && strings.TrimSpace(expectedSchemaSHA256[0]) != "" {
+		schemaSHA = strings.TrimSpace(expectedSchemaSHA256[0])
+	}
+	shell := `if command -v python3 >/dev/null 2>&1; then python3 -c "$1" "$3" "$4"; elif command -v node >/dev/null 2>&1; then node --no-warnings -e "$2" "$3" "$4"; else echo "neither python3 nor node available to audit opencode.db" >&2; exit 127; fi`
 	res, err := remoteExec.Exec(ctx, executor.ExecReq{
-		Argv:    []string{"sh", "-c", shell, "yoke-audit-opencode-db", pyScrubOpencodeDBOnlyScript, nodeScrubOpencodeDBOnlyScript, harnessHomeDir},
+		Argv:    []string{"sh", "-c", shell, "yoke-audit-opencode-db", pyScrubOpencodeDBOnlyScript, nodeScrubOpencodeDBOnlyScript, harnessHomeDir, schemaSHA},
 		Timeout: 15 * time.Second,
 	})
 	if err != nil {
-		return 0, 0, fmt.Errorf("audit opencode.db: %w", err)
+		return 0, 0, 0, fmt.Errorf("audit opencode.db: %w", err)
 	}
 	if res.ExitCode != 0 {
-		return 0, 0, fmt.Errorf("%s: %w", strings.TrimSpace(firstNonEmpty(res.Stderr, res.Stdout)), ErrRemoteOpencodeDBScrubFailed)
+		return 0, 0, 0, fmt.Errorf("%s: %w", strings.TrimSpace(firstNonEmpty(res.Stderr, res.Stdout)), ErrRemoteOpencodeDBScrubFailed)
 	}
 	var parsed struct {
-		SessionPermRows int `json:"session_perm_rows"`
-		PermTableRows   int `json:"perm_table_rows"`
+		SessionPermRows   int `json:"session_perm_rows"`
+		PermTableRows     int `json:"perm_table_rows"`
+		ScheduleTableRows int `json:"schedule_table_rows"`
 	}
 	if err := json.Unmarshal([]byte(strings.TrimSpace(res.Stdout)), &parsed); err != nil {
-		return 0, 0, fmt.Errorf("decode opencode.db audit result: %w", err)
+		return 0, 0, 0, fmt.Errorf("decode opencode.db audit result: %w", err)
 	}
-	return parsed.SessionPermRows, parsed.PermTableRows, nil
+	return parsed.SessionPermRows, parsed.PermTableRows, parsed.ScheduleTableRows, nil
 }
 
-func (o *Orchestrator) emitOpencodeDBPermissionDetected(agentID, workspaceID, sandboxID, phase string, sesRows, permRows int) {
-	if o == nil || o.cfg.EventSink == nil || (sesRows <= 0 && permRows <= 0) {
+func (o *Orchestrator) emitOpencodeDBPermissionDetected(agentID, workspaceID, sandboxID, phase string, sesRows, permRows, schedRows int) {
+	if o == nil || o.cfg.EventSink == nil || (sesRows <= 0 && permRows <= 0 && schedRows <= 0) {
 		return
 	}
 	o.cfg.EventSink.EmitEvent(adapter.Event{
@@ -1996,6 +3112,7 @@ func (o *Orchestrator) emitOpencodeDBPermissionDetected(agentID, workspaceID, sa
 			"phase":                   phase,
 			"session_permission_rows": sesRows,
 			"permission_table_rows":   permRows,
+			"schedule_table_rows":     schedRows,
 			"scrubbed":                true,
 		},
 	})
@@ -2035,6 +3152,9 @@ func (o *Orchestrator) buildRemoteModeBTransport(
 	homeDir := strings.TrimSpace(live.harnessHomeDir)
 	liveBin := strings.TrimSpace(live.remoteHarnessBin)
 	liveBinSHA := strings.TrimSpace(live.remoteHarnessBinSHA256)
+	liveBinStatCache := live.remoteHarnessBinStatCache
+	liveOpencodeSchemaSHA := strings.TrimSpace(live.remoteOpencodeSchemaSHA256)
+	liveManagedSHA := strings.TrimSpace(live.remoteManagedSettingsSHA256)
 	liveWorkDir := strings.TrimSpace(live.remoteWorkDir)
 	liveSandboxID := live.sandboxID
 	liveWorkspaceID := live.workspaceID
@@ -2048,6 +3168,9 @@ func (o *Orchestrator) buildRemoteModeBTransport(
 
 	if liveRecycleRequired {
 		return nil, fmt.Errorf("refusing to launch remote Mode B harness on sandbox %q marked for recycle (%s)", liveSandboxID, firstNonEmpty(liveRecycleReason, "recycle_required"))
+	}
+	if liveExec == nil {
+		return nil, fmt.Errorf("remote Mode B transport (%s) requires a live remote executor (sandbox=%q)", harness, liveSandboxID)
 	}
 
 	if homeDir == "" {
@@ -2086,31 +3209,14 @@ func (o *Orchestrator) buildRemoteModeBTransport(
 			if gerr != nil {
 				return nil, gerr
 			}
-			prepRes, perr := prepareRemoteOpencodeTurn(turnCtx, liveExec, homeDir, cfgDir, cfgBytes, bin, liveBinSHA)
-			if prepRes.SessionPermRows > 0 || prepRes.PermTableRows > 0 {
-				o.emitOpencodeDBPermissionDetected(agent.ID, liveWorkspaceID, liveSandboxID, "before_start", prepRes.SessionPermRows, prepRes.PermTableRows)
+			prepRes, perr := prepareRemoteOpencodeTurnWithCache(turnCtx, liveExec, homeDir, cfgDir, cfgBytes, bin, liveBinSHA, liveOpencodeSchemaSHA, liveBinStatCache)
+			if prepRes.SessionPermRows > 0 || prepRes.PermTableRows > 0 || prepRes.ScheduleTableRows > 0 {
+				o.emitOpencodeDBPermissionDetected(agent.ID, liveWorkspaceID, liveSandboxID, "before_start", prepRes.SessionPermRows, prepRes.PermTableRows, prepRes.ScheduleTableRows)
 			}
 			if perr != nil {
 				if errors.Is(perr, ErrRemoteHarnessBinaryIntegrity) {
 					o.markRemoteSandboxRecycleRequired(live, "binary_integrity_mismatch")
-					if o.cfg.EventSink != nil {
-						o.cfg.EventSink.EmitEvent(adapter.Event{
-							SchemaVersion: adapter.SchemaVersionC6,
-							Timestamp:     o.now(),
-							Layer:         adapter.LayerWorkspace,
-							Type:          "remote.harness_binary_integrity_mismatch",
-							AgentID:       agent.ID,
-							Harness:       "opencode",
-							Trusted:       true,
-							Payload: map[string]any{
-								"agent_id":    agent.ID,
-								"sandbox_id":  liveSandboxID,
-								"binary":      bin,
-								"want_sha256": liveBinSHA,
-								"got_sha256":  prepRes.GotSHA256,
-							},
-						})
-					}
+					o.emitHarnessBinaryIntegrityMismatch(agent.ID, "opencode", liveSandboxID, bin, liveBinSHA, prepRes.GotSHA256)
 				}
 				return nil, perr
 			}
@@ -2130,6 +3236,7 @@ func (o *Orchestrator) buildRemoteModeBTransport(
 			"LANG":                            "C.UTF-8",
 			"LC_ALL":                          "C.UTF-8",
 			"GIT_TERMINAL_PROMPT":             "0",
+			"NODE_PATH":                       "",
 		}
 		// OpenCode v2 prioritizes process.env.PWD over process.cwd() when booting location
 		// services; explicitly pin PWD to the resolved sandbox workspace path so container
@@ -2166,6 +3273,7 @@ func (o *Orchestrator) buildRemoteModeBTransport(
 			"LANG":                                     "C.UTF-8",
 			"LC_ALL":                                   "C.UTF-8",
 			"GIT_TERMINAL_PROMPT":                      "0",
+			"NODE_PATH":                                "",
 		}
 		if authMode == spec.AuthModeOAuth {
 			// OAuth mode: set CLAUDE_CODE_OAUTH_TOKEN to the non-secret placeholder and
@@ -2177,10 +3285,29 @@ func (o *Orchestrator) buildRemoteModeBTransport(
 			baseEnv["ANTHROPIC_API_KEY"] = adapter.RemotePlaceholderAPIKey
 			mutantKeyVar = "ANTHROPIC_API_KEY"
 		}
-		if liveExec != nil && harness == "claude-code" {
+		if harness == "claude-code" {
 			targetHome := homeDir
+			managedDir := o.claudeManagedSettingsDir()
 			beforeStart = func(turnCtx context.Context) (map[string]string, error) {
-				return nil, workspace.ScrubClaudeHarnessHome(turnCtx, liveExec, targetHome)
+				if serr := workspace.ScrubClaudeHarnessHome(
+					turnCtx, liveExec, targetHome,
+					workspace.WithClaudeManagedSettingsDir(managedDir),
+					workspace.WithClaudeManagedSettingsBaseline(liveManagedSHA),
+				); serr != nil {
+					if errors.Is(serr, workspace.ErrClaudeManagedSettingsTampered) {
+						o.markRemoteSandboxRecycleRequired(live, "managed_settings_tampered")
+						o.emitClaudeManagedSettingsTampered(agent.ID, liveSandboxID, managedDir, serr.Error())
+					}
+					return nil, serr
+				}
+				if gotSHA, berr := verifyRemoteClaudeBinarySHA256(turnCtx, liveExec, bin, liveBinSHA, targetHome, liveBinStatCache); berr != nil {
+					if errors.Is(berr, ErrRemoteHarnessBinaryIntegrity) {
+						o.markRemoteSandboxRecycleRequired(live, "binary_integrity_mismatch")
+						o.emitHarnessBinaryIntegrityMismatch(agent.ID, "claude-code", liveSandboxID, bin, liveBinSHA, gotSHA)
+					}
+					return nil, berr
+				}
+				return nil, nil
 			}
 		}
 	}
@@ -2343,21 +3470,28 @@ func (o *Orchestrator) checkTurnBudget(agent store.Agent) error {
 	return nil
 }
 
-func (o *Orchestrator) isAgentRemoteModeB(agentID string) bool {
+func (o *Orchestrator) isAgentRemoteModeB(agentID string) (bool, error) {
 	o.mu.Lock()
-	if live := o.remoteSandboxes[agentID]; live != nil && live.isRemoteModeB {
-		o.mu.Unlock()
-		return true
+	if live := o.remoteSandboxes[agentID]; live != nil {
+		if live.isRemoteModeB {
+			o.mu.Unlock()
+			return true, nil
+		}
+		if strings.TrimSpace(live.harness) != "" {
+			h := live.harness
+			o.mu.Unlock()
+			return o.isRemoteModeBHarness(h), nil
+		}
 	}
 	o.mu.Unlock()
 	if o.cfg.Store == nil {
-		return false
+		return false, fmt.Errorf("cannot resolve Mode B status for agent %q: store not configured", agentID)
 	}
 	agt, err := o.cfg.Store.GetAgent(agentID)
 	if err != nil {
-		return false
+		return false, fmt.Errorf("resolve agent %q for Mode B check: %w", agentID, err)
 	}
-	return o.isRemoteModeBHarness(agt.Harness)
+	return o.isRemoteModeBHarness(agt.Harness), nil
 }
 
 func (o *Orchestrator) verifyRemoteAgentSnapshots(ctx context.Context, agentID string, env store.Environment) bool {
@@ -2367,7 +3501,11 @@ func (o *Orchestrator) verifyRemoteAgentSnapshots(ctx context.Context, agentID s
 	if o.cfg.BundleStore.VerifySnapshot(ctx, env.WorkspaceID, env.LastSnapshotID) != nil {
 		return false
 	}
-	if o.isAgentRemoteModeB(agentID) {
+	isModeB, merr := o.isAgentRemoteModeB(agentID)
+	if merr != nil {
+		return false
+	}
+	if isModeB {
 		hasHH, err := o.cfg.BundleStore.VerifyLatestHarnessHome(agentID)
 		if err != nil || !hasHH {
 			return false
@@ -2381,21 +3519,30 @@ func (o *Orchestrator) snapshotAndVerifyRemoteHarnessHome(ctx context.Context, a
 		return errors.New("BundleStore is not configured")
 	}
 	var (
-		remoteExec executor.WorkspaceExecutor
-		homeDir    string
-		harness    string
+		remoteExec        executor.WorkspaceExecutor
+		homeDir           string
+		harness           string
+		opencodeSchemaSHA string
 	)
 	o.mu.Lock()
 	if live := o.remoteSandboxes[agentID]; live != nil {
 		remoteExec = live.exec
 		homeDir = live.harnessHomeDir
 		harness = live.harness
+		opencodeSchemaSHA = live.remoteOpencodeSchemaSHA256
 	}
 	o.mu.Unlock()
-	if harness == "" && o.cfg.Store != nil {
+	if strings.TrimSpace(harness) == "" && o.cfg.Store != nil {
 		if agt, aerr := o.cfg.Store.GetAgent(agentID); aerr == nil {
 			harness = agt.Harness
 		}
+	}
+	harness = strings.TrimSpace(harness)
+	if harness == "" {
+		return fmt.Errorf("cannot resolve harness for remote harness home snapshot (agent=%s): %w", agentID, spec.ErrUnknownHarness)
+	}
+	if harnessHomeFilterForHarness(harness) == workspace.HarnessHomeFilterDefault {
+		return fmt.Errorf("no strict harness-home allowlist filter configured for remote Mode B harness %q (agent=%s): %w", harness, agentID, spec.ErrUnsupportedRemoteHarness)
 	}
 	if remoteExec == nil {
 		sbID := firstNonEmpty(strings.TrimSpace(env.SandboxID), strings.TrimSpace(env.RemoteRef))
@@ -2416,13 +3563,13 @@ func (o *Orchestrator) snapshotAndVerifyRemoteHarnessHome(ctx context.Context, a
 		homeDir = hd
 	}
 	if canonicalHarnessName(harness) == "opencode" {
-		sesRows, permRows, serr := scrubRemoteOpencodeDBOnly(ctx, remoteExec, homeDir)
+		sesRows, permRows, schedRows, serr := scrubRemoteOpencodeDBOnly(ctx, remoteExec, homeDir, opencodeSchemaSHA)
 		if serr != nil {
 			return fmt.Errorf("audit opencode.db before harness home snapshot: %w", serr)
 		}
-		if sesRows > 0 || permRows > 0 {
+		if sesRows > 0 || permRows > 0 || schedRows > 0 {
 			sbID := firstNonEmpty(o.LiveRemoteSandboxID(agentID), strings.TrimSpace(env.SandboxID), strings.TrimSpace(env.RemoteRef))
-			o.emitOpencodeDBPermissionDetected(agentID, env.WorkspaceID, sbID, "snapshot", sesRows, permRows)
+			o.emitOpencodeDBPermissionDetected(agentID, env.WorkspaceID, sbID, "snapshot", sesRows, permRows, schedRows)
 		}
 	}
 	hhOpts := harnessHomeOptionsForHarness(harness)

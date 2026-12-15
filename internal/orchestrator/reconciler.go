@@ -146,36 +146,37 @@ type Orchestrator struct {
 	localRecPassCh   chan struct{}
 	localRecNotifyCh chan struct{}
 
-	mu                  sync.Mutex
-	inFlight            map[string]struct{}
-	held                map[string]struct{}
-	holdIntents         map[string]holdIntentEntry
-	holdIntentGen       uint64
-	rewinding           map[string]struct{}
-	awake               map[string]awakeHandle
-	interruptedAgents   map[string]struct{}
-	rescheduleAttempts  map[string]int
-	leaseHeldSince      map[string]time.Time
-	autoRetries         map[string]*agentAutoRetryState
-	remoteDrivers       map[string]*remoteDriverEntry
-	remoteSandboxes     map[string]*liveRemoteSandbox
-	sandboxToAgent      map[string]string
-	bundleExecutors     map[string]executor.WorkspaceExecutor
-	deliberateReap      map[string]string
-	lostSandboxes       map[string]lostSandboxRecord
-	creatingRemote      map[string]struct{}
-	creatingSandboxRefs map[string]creatingSandboxRef
-	reapBackoff         map[string]remoteReapBackoff
-	agentReconcileLocks map[string]*agentMutex
-	keepAliveLeases     map[string]map[string]keepAliveEntry
-	prewarming          map[string]struct{}
-	activeShells        map[string]map[string]*AgentShell
-	activeExecs         map[string]int
-	snapshotCoords      map[string]*remoteSnapshotCoord
-	lastOrphanScanAt    time.Time
-	lastOrphanReaped    int
-	remoteWatchWG       sync.WaitGroup
-	eventHub            *agentEventHub
+	mu                           sync.Mutex
+	inFlight                     map[string]struct{}
+	held                         map[string]struct{}
+	holdIntents                  map[string]holdIntentEntry
+	holdIntentGen                uint64
+	rewinding                    map[string]struct{}
+	awake                        map[string]awakeHandle
+	interruptedAgents            map[string]struct{}
+	rescheduleAttempts           map[string]int
+	consecutiveIntegrityFailures map[string]int
+	leaseHeldSince               map[string]time.Time
+	autoRetries                  map[string]*agentAutoRetryState
+	remoteDrivers                map[string]*remoteDriverEntry
+	remoteSandboxes              map[string]*liveRemoteSandbox
+	sandboxToAgent               map[string]string
+	bundleExecutors              map[string]executor.WorkspaceExecutor
+	deliberateReap               map[string]string
+	lostSandboxes                map[string]lostSandboxRecord
+	creatingRemote               map[string]struct{}
+	creatingSandboxRefs          map[string]creatingSandboxRef
+	reapBackoff                  map[string]remoteReapBackoff
+	agentReconcileLocks          map[string]*agentMutex
+	keepAliveLeases              map[string]map[string]keepAliveEntry
+	prewarming                   map[string]struct{}
+	activeShells                 map[string]map[string]*AgentShell
+	activeExecs                  map[string]int
+	snapshotCoords               map[string]*remoteSnapshotCoord
+	lastOrphanScanAt             time.Time
+	lastOrphanReaped             int
+	remoteWatchWG                sync.WaitGroup
+	eventHub                     *agentEventHub
 
 	ctx          context.Context
 	cancel       context.CancelFunc
@@ -203,6 +204,8 @@ type Orchestrator struct {
 	testMutantDropEgressProfileOnRehydrate            bool
 	testMutantSkipModeBPostQuiesceSnapshot            bool
 	testMutantPreSanitizeRealKey                      string
+	testClaudeManagedSettingsDir                      string
+	testClaudeIntegrityExecErrHook                    func(agentID string) error
 	testMutantBypassSanitizerWrapOpener               func(adapter.RemoteProcOpener) adapter.RemoteProcOpener
 	testMutantSkipPreRewindSnapshot                   bool
 	testMutantB1DiscardBypassesWorkLostAndReapPending bool
@@ -925,6 +928,7 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 		wakeExec              executor.WorkspaceExecutor
 		wakeTransport         adapter.HarnessTransport
 		wakeMemDir            string
+		claudeBeforeStartRan  atomic.Bool
 		cleanupSandboxMarkers = func() {}
 	)
 	if env, rem, eerr := o.agentRemoteEnv(agent.ID); eerr != nil {
@@ -995,6 +999,13 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 				}
 				return
 			}
+			if canonicalHarnessName(agent.Harness) == "claude-code" && tr.BeforeStart != nil {
+				origBeforeStart := tr.BeforeStart
+				tr.BeforeStart = func(bctx context.Context) (map[string]string, error) {
+					claudeBeforeStartRan.Store(true)
+					return origBeforeStart(bctx)
+				}
+			}
 			wakeTransport = tr
 		}
 		sandboxMarkersCleaned := false
@@ -1026,10 +1037,30 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 		Executor: wakeExec, Transport: wakeTransport, MemoryDir: wakeMemDir,
 	})
 	if err != nil {
+		if isRemote && liveRemote != nil && isRemoteIntegrityTamperError(err) {
+			o.handleRemoteIntegrityTamperPreTurn(ctx, curFence(), agent, adp, remoteEnv, liveRemote, err)
+			return
+		}
 		if ctx.Err() == nil {
 			o.handlePreTurnFailure(curFence(), agent, err)
 		}
 		return
+	}
+	// If claude-code reused an already-awake long-lived worker process, StartOrWake
+	// did not invoke transport.Start / BeforeStart. Still enforce the per-turn
+	// /etc/claude-code managed-settings baseline and binary SHA-256 tripwire before
+	// dispatching the next turn.
+	if isRemote && liveRemote != nil && canonicalHarnessName(agent.Harness) == "claude-code" && !claudeBeforeStartRan.Load() {
+		if ierr := o.verifyRemoteClaudeTurnIntegrity(ctx, liveRemote, agent); ierr != nil {
+			if isRemoteIntegrityTamperError(ierr) {
+				o.handleRemoteIntegrityTamperPreTurn(ctx, curFence(), agent, adp, remoteEnv, liveRemote, ierr)
+				return
+			}
+			if ctx.Err() == nil {
+				o.handlePreTurnFailure(curFence(), agent, ierr)
+			}
+			return
+		}
 	}
 	if wakeResp.NativeSessionID != "" {
 		_ = o.cfg.Store.UpdateSessionNativeRef(curFence(), sessionID, wakeResp.NativeSessionID, o.now())
@@ -1441,11 +1472,35 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 		}
 	}
 	o.preserveOpenBlocked(&commitReq, agent.ID, finishNow)
+	var scheduleNextAfterIntegrityRecycle bool
 	if isRemote && liveRemote != nil && o.isRemoteSandboxRecycleRequired(liveRemote) {
 		if rerr := o.recycleRemoteModeBSandboxAfterIntegrityFailure(ctx, curFence(), agent, adp, remoteEnv); rerr == nil {
 			commitReq.State = store.AgentStateSleeping
 			commitReq.IdleWarmUntil = time.Time{}
+			if isRemoteIntegrityTamperError(runErr) {
+				strikes := o.recordRemoteIntegrityFailure(agent.ID)
+				if strikes >= maxConsecutiveIntegrityFailures {
+					_, _ = o.cfg.Store.FailAgentQueuedInbox(curFence(), agent.ID, runErr.Error(), finishNow)
+					bp, _ := json.Marshal(launchFailedPayload{
+						Kind:      "launch_failed",
+						Permanent: true,
+						Cause:     LaunchCausePermanent,
+						Driver:    strings.TrimSpace(remoteEnv.DriverName),
+						AgentID:   agent.ID,
+						TaskID:    taskID,
+						Error:     runErr.Error(),
+					})
+					commitReq.Blocked = true
+					commitReq.BlockedKind = "launch_failed"
+					commitReq.BlockedPayloadJSON = string(bp)
+					commitReq.BlockedAt = finishNow
+				} else {
+					scheduleNextAfterIntegrityRecycle = true
+				}
+			}
 		}
+	} else if !failed {
+		o.resetRemoteIntegrityFailures(agent.ID)
 	}
 	// Release turn session lease and clear per-sandbox markers before committing idle_warm
 	// and releasing the inFlight slot under agentMu so neither sleepIdleAgent nor a subsequent
@@ -1457,6 +1512,11 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 	if o.checkLeaseLost(err) || err != nil {
 		agentMu.Unlock()
 		return
+	}
+	if scheduleNextAfterIntegrityRecycle {
+		if cnt, cerr := o.cfg.Store.CountQueuedInbox(agent.ID); cerr == nil && cnt > 0 {
+			_ = o.cfg.Store.ScheduleWakeTimer(curFence(), agent.ID, "wake", "integrity-recycle:"+agent.ID, "{}", finishNow, finishNow)
+		}
 	}
 	_, _ = o.cfg.Store.RecordTurnCheckpoint(curFence(), store.TurnCheckpoint{
 		AgentID:         agent.ID,
@@ -1500,9 +1560,146 @@ func isPermanentPreTurnError(err error) bool {
 	return permanent
 }
 
-func (o *Orchestrator) handlePreTurnFailure(fence store.LeaderFence, agent store.Agent, launchErr error) {
+const maxConsecutiveIntegrityFailures = 3
+
+func isRemoteIntegrityTamperError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, ErrRemoteHarnessBinaryIntegrity) ||
+		errors.Is(err, workspace.ErrClaudeManagedSettingsTampered)
+}
+
+func (o *Orchestrator) recordRemoteIntegrityFailure(agentID string) int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.consecutiveIntegrityFailures == nil {
+		o.consecutiveIntegrityFailures = make(map[string]int)
+	}
+	o.consecutiveIntegrityFailures[agentID]++
+	return o.consecutiveIntegrityFailures[agentID]
+}
+
+func (o *Orchestrator) resetRemoteIntegrityFailures(agentID string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	delete(o.consecutiveIntegrityFailures, agentID)
+}
+
+// handleRemoteIntegrityTamperPreTurn is the unified recovery path for BOTH
+// binary SHA-256 tamper and /etc/claude-code managed-settings tamper detected
+// before a turn runs:
+//   - Always recycles the compromised sandbox (snapshot-first before destroy).
+//   - On strikes 1 and 2, fails ONLY the current turn cleanly, preserves all
+//     remaining queued inbox items (never calling FailAgentQueuedInbox or
+//     marking launch_failed), and schedules an immediate wake so the next turn
+//     boots a fresh baselined sandbox.
+//   - After 3 consecutive integrity failures across fresh sandboxes (indicating
+//     a compromised base image), blocks the agent permanently as launch_failed.
+func (o *Orchestrator) handleRemoteIntegrityTamperPreTurn(
+	ctx context.Context,
+	fence store.LeaderFence,
+	agent store.Agent,
+	adp adapter.HarnessAdapter,
+	remoteEnv store.Environment,
+	liveRemote *liveRemoteSandbox,
+	tamperErr error,
+) {
+	if liveRemote != nil && o.isRemoteSandboxRecycleRequired(liveRemote) {
+		if rerr := o.recycleRemoteModeBSandboxAfterIntegrityFailure(ctx, fence, agent, adp, remoteEnv); rerr != nil {
+			// Recycle failed: do NOT increment fresh-sandbox integrity strikes; route
+			// cleanly to handlePreTurnFailure so recycle can be retried.
+			if ctx.Err() == nil {
+				o.handlePreTurnFailure(fence, agent, rerr)
+			}
+			return
+		}
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	strikes := o.recordRemoteIntegrityFailure(agent.ID)
+	if strikes >= maxConsecutiveIntegrityFailures {
+		o.handlePreTurnPermanentFailure(fence, agent, tamperErr)
+		return
+	}
+
 	now := o.now()
-	if errors.Is(launchErr, ErrRemoteReapPending) {
+	o.resetReschedule(agent.ID)
+	o.resetAutoRetry(agent.ID)
+
+	// Consume ONLY the earliest queued inbox item for the failed turn so any
+	// subsequent queued items remain intact and run automatically on the fresh
+	// recycled sandbox.
+	var (
+		taskID     string
+		taskPrompt string
+	)
+	if earliest, lerr := o.cfg.Store.ListAgentInbox(agent.ID, "queued", 1); lerr == nil && len(earliest) > 0 {
+		drained, derr := o.cfg.Store.DrainAgentInboxUpTo(fence, agent.ID, earliest[0].ID, now)
+		if o.checkLeaseLost(derr) {
+			return
+		}
+		if derr == nil && len(drained) > 0 {
+			taskID = strings.TrimSpace(drained[0].TaskID)
+			taskPrompt = strings.TrimSpace(drained[0].Body)
+		}
+	}
+	if taskPrompt == "" {
+		taskPrompt = "pre-turn integrity check"
+	}
+	if taskID == "" && agent.FoundingTaskID != "" {
+		if ft, terr := o.cfg.Store.GetTask(agent.FoundingTaskID); terr == nil && ft.Status == store.TaskStatusQueued {
+			taskID = ft.ID
+			if ft.Prompt != "" {
+				taskPrompt = ft.Prompt
+			}
+		}
+	}
+	if taskID == "" {
+		taskID = "tsk_" + uuid.NewString()
+	}
+
+	capped, _ := adapter.CapReport(tamperErr.Error(), o.cfg.ReportCapBytes)
+	outboxItems := o.buildTurnOutbox(agent, taskID, agent.ActiveSessionID, "failed", capped, true)
+	if err := o.cfg.Store.CommitTurnOutcome(fence, store.CommitTurnOutcomeReq{
+		AgentID:     agent.ID,
+		State:       store.AgentStateSleeping,
+		Blocked:     false,
+		OutboxItems: outboxItems,
+		Task: &store.Task{
+			ID:          taskID,
+			AgentID:     agent.ID,
+			SessionID:   agent.ActiveSessionID,
+			Prompt:      taskPrompt,
+			Status:      store.TaskStatusFailed,
+			Outcome:     "failed",
+			Report:      capped,
+			CompletedAt: now.Format(tsLayout),
+		},
+	}, now); err != nil {
+		o.checkLeaseLost(err)
+		return
+	}
+	if cnt, cerr := o.cfg.Store.CountQueuedInbox(agent.ID); cerr == nil && cnt > 0 {
+		_ = o.cfg.Store.ScheduleWakeTimer(fence, agent.ID, "wake", "integrity-recycle:"+agent.ID, "{}", now, now)
+	}
+	o.notifySessionEnded(agent.ActiveSessionID)
+	o.emitLifecyclePhase(agent.ID, PhaseSleeping, "sandbox recycled after integrity failure", store.AgentStateSleeping, "sleeping", "")
+	o.notifyOutbox()
+}
+
+func (o *Orchestrator) handlePreTurnFailure(fence store.LeaderFence, agent store.Agent, launchErr error) {
+	o.handlePreTurnFailureInternal(fence, agent, launchErr, false)
+}
+
+func (o *Orchestrator) handlePreTurnPermanentFailure(fence store.LeaderFence, agent store.Agent, launchErr error) {
+	o.handlePreTurnFailureInternal(fence, agent, launchErr, true)
+}
+
+func (o *Orchestrator) handlePreTurnFailureInternal(fence store.LeaderFence, agent store.Agent, launchErr error, forcePermanent bool) {
+	now := o.now()
+	if !forcePermanent && errors.Is(launchErr, ErrRemoteReapPending) {
 		fmt.Fprintf(os.Stderr, "yoke: agent %s pre-turn deferred (reap_pending): %v\n", agent.ID, launchErr)
 		// Optional nit: do not burn MaxRescheduleAttempts while awaiting ProcessPendingRemoteReapsOnce.
 		if err := o.cfg.Store.TransitionAgentState(fence, agent.ID, store.AgentStateRescheduling, "", nil, now); err != nil {
@@ -1525,6 +1722,10 @@ func (o *Orchestrator) handlePreTurnFailure(fence store.LeaderFence, agent store
 	o.mu.Unlock()
 
 	cause, permanent := classifyPreTurnError(launchErr)
+	if forcePermanent {
+		cause = LaunchCausePermanent
+		permanent = true
+	}
 	if !permanent && !isAutoRetryTurn {
 		o.mu.Lock()
 		o.rescheduleAttempts[agent.ID]++

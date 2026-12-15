@@ -19,6 +19,13 @@ var parallelTestSem = make(chan struct{}, maxParallelTests)
 // internal (package orchestrator) and external (package orchestrator_test) tests
 // in the same test binary. Must only be called on top-level tests (never inside
 // a subtest whose parent already holds a slot).
+//
+// Exclusion rules -- do NOT opt a test into ParallelTest if it:
+//   - calls t.Setenv, os.Setenv, or os.Chdir (mutates process-wide state)
+//   - mutates shared package globals, hooks, or test mutant flags
+//   - runs real bwrap jails
+//   - binds fixed ports, shares tmux sockets, or relies on the default XDG_RUNTIME_DIR
+//   - asserts tight real-clock upper-bound deadlines
 func ParallelTest(t *testing.T) {
 	t.Helper()
 	t.Parallel()
@@ -49,4 +56,30 @@ func (o *Orchestrator) SetTestMutantSkipModeBPostQuiesceSnapshot(skip bool) {
 	o.mu.Lock()
 	o.testMutantSkipModeBPostQuiesceSnapshot = skip
 	o.mu.Unlock()
+}
+
+// SetTestClaudeManagedSettingsDir overrides the system managed-settings directory
+// inspected by remote Mode B claude-code baseline and BeforeStart checks
+// (compiled strictly under `go test`, never in production binaries).
+func (o *Orchestrator) SetTestClaudeManagedSettingsDir(dir string) {
+	o.mu.Lock()
+	o.testClaudeManagedSettingsDir = dir
+	o.mu.Unlock()
+}
+
+// SetTestClaudeIntegrityExecErrHook injects a synthetic exec/transport error
+// into remote Mode B claude-code pre-turn integrity verification so tests can
+// verify non-tamper transport errors retry transiently without tamper events.
+func (o *Orchestrator) SetTestClaudeIntegrityExecErrHook(fn func(agentID string) error) {
+	o.mu.Lock()
+	o.testClaudeIntegrityExecErrHook = fn
+	o.mu.Unlock()
+}
+
+// OpencodePinnedSchemaV226DDL returns a copy of the exact sqlite_master DDL
+// statements pinned for opencode v2.2.6 (compiled strictly under `go test`).
+func OpencodePinnedSchemaV226DDL() []string {
+	out := make([]string, len(opencodePinnedSchemaV226DDL))
+	copy(out, opencodePinnedSchemaV226DDL)
+	return out
 }

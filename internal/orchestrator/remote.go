@@ -102,26 +102,29 @@ type remoteDriverEntry struct {
 
 // liveRemoteSandbox fields are strictly guarded by o.mu after insertion into o.remoteSandboxes.
 type liveRemoteSandbox struct {
-	driverName             string
-	envID                  string
-	workspaceID            string
-	sandboxID              string
-	remoteRef              string
-	exec                   *executor.RemoteExecutor
-	hydrated               bool
-	suspended              bool
-	lastSnapshotID         string
-	isRemoteModeB          bool
-	harness                string
-	egressProfile          string
-	gatewayCAPath          string
-	harnessHomeDir         string
-	remoteHarnessBin       string
-	remoteHarnessBinSHA256 string
-	remoteWorkDir          string
-	priorPolicies          []remotePolicyPosture
-	recycleRequired        bool
-	recycleReason          string
+	driverName                  string
+	envID                       string
+	workspaceID                 string
+	sandboxID                   string
+	remoteRef                   string
+	exec                        *executor.RemoteExecutor
+	hydrated                    bool
+	suspended                   bool
+	lastSnapshotID              string
+	isRemoteModeB               bool
+	harness                     string
+	egressProfile               string
+	gatewayCAPath               string
+	harnessHomeDir              string
+	remoteHarnessBin            string
+	remoteHarnessBinSHA256      string
+	remoteHarnessBinStatCache   []byte // Zone 1 in-memory per-file stat-cache (never stored on sandbox disk)
+	remoteOpencodeSchemaSHA256  string
+	remoteManagedSettingsSHA256 string
+	remoteWorkDir               string
+	priorPolicies               []remotePolicyPosture
+	recycleRequired             bool
+	recycleReason               string
 }
 
 type remoteReapBackoff struct {
@@ -304,7 +307,14 @@ func (o *Orchestrator) shutdownOneRemoteSandbox(
 
 	entry := o.remoteDrivers[ls.driverName]
 	env, isRemote, _ := o.agentRemoteEnv(ls.agentID)
-	isModeB := ls.isRemoteModeB || o.isAgentRemoteModeB(ls.agentID)
+	isModeB := ls.isRemoteModeB
+	if !isModeB {
+		mb, merr := o.isAgentRemoteModeB(ls.agentID)
+		if merr != nil || mb {
+			// Fail closed on shutdown lookup error: require Mode B post-quiesce snapshot.
+			isModeB = true
+		}
+	}
 
 	var (
 		pollEv  remote.StateEvent
@@ -2063,11 +2073,14 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 	}
 
 	var (
-		harnessHomeDir         string
-		remoteHarnessBin       string
-		remoteHarnessBinSHA256 string
-		remoteWorkDir          string
-		gatewayCAPath          string
+		harnessHomeDir              string
+		remoteHarnessBin            string
+		remoteHarnessBinSHA256      string
+		remoteHarnessBinStatCache   []byte
+		remoteOpencodeSchemaSHA256  string
+		remoteManagedSettingsSHA256 string
+		remoteWorkDir               string
+		gatewayCAPath               string
 	)
 	if inst.EffectiveEgress != nil {
 		gatewayCAPath = strings.TrimSpace(inst.EffectiveEgress.GatewayCAPath)
@@ -2089,11 +2102,41 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 		}
 		// Run harness probe / fallback pinned npm install BEFORE rehydrating the
 		// agent-controlled harness home so no restored ~/.npmrc can influence npm.
-		hb, hsha, cerr := o.ensureRemoteModeBHarness(ctx, remoteExec, entry, agent, hd, gatewayCAPath)
+		hBase, cerr := o.ensureRemoteModeBHarness(ctx, remoteExec, entry, agent, hd, gatewayCAPath)
 		if cerr != nil {
 			cleanupNewSandbox(cerr.Error())
 			o.emitLifecyclePhase(agent.ID, PhaseError, cerr.Error(), agent.State, "error", env.LastSnapshotID)
 			return nil, cerr
+		}
+		if canonicalHarnessName(agent.Harness) == "claude-code" {
+			managedDir := o.claudeManagedSettingsDir()
+			mb, merr := workspace.BaselineClaudeManagedSettings(ctx, remoteExec, managedDir)
+			if merr != nil {
+				wrapped := fmt.Errorf("baseline claude managed settings for agent %q: %w", agent.ID, merr)
+				cleanupNewSandbox(wrapped.Error())
+				o.emitLifecyclePhase(agent.ID, PhaseError, wrapped.Error(), agent.State, "error", env.LastSnapshotID)
+				return nil, wrapped
+			}
+			remoteManagedSettingsSHA256 = mb.SHA256
+			if (mb.DirWritable || mb.ParentWritable || mb.IsRoot) && o.cfg.EventSink != nil {
+				o.cfg.EventSink.EmitEvent(adapter.Event{
+					SchemaVersion: adapter.SchemaVersionC6,
+					Timestamp:     o.now(),
+					Layer:         adapter.LayerWorkspace,
+					Type:          "remote.claude_managed_settings_writable_warning",
+					AgentID:       agent.ID,
+					Harness:       "claude-code",
+					Trusted:       true,
+					Payload: map[string]any{
+						"agent_id":             agent.ID,
+						"sandbox_id":           inst.SandboxID,
+						"managed_settings_dir": managedDir,
+						"dir_writable":         mb.DirWritable,
+						"parent_writable":      mb.ParentWritable,
+						"is_root":              mb.IsRoot,
+					},
+				})
+			}
 		}
 		hhOpts := harnessHomeOptionsForHarness(agent.Harness)
 		if _, rerr := o.cfg.BundleStore.InitOrRehydrateHarnessHome(ctx, agent.ID, remoteExec, hd, hhOpts...); rerr != nil {
@@ -2103,29 +2146,34 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 			return nil, wrapped
 		}
 		harnessHomeDir = hd
-		remoteHarnessBin = hb
-		remoteHarnessBinSHA256 = hsha
+		remoteHarnessBin = hBase.Bin
+		remoteHarnessBinSHA256 = hBase.BinSHA256
+		remoteHarnessBinStatCache = hBase.StatCacheJSON
+		remoteOpencodeSchemaSHA256 = hBase.OpencodeSchemaSHA256
 		remoteWorkDir = resolveRemoteWorkDir(ctx, remoteExec)
 	}
 
 	remoteRef := firstNonEmpty(strings.TrimSpace(inst.RemoteRef), inst.SandboxID)
 	live := &liveRemoteSandbox{
-		driverName:             entry.name,
-		envID:                  env.ID,
-		workspaceID:            env.WorkspaceID,
-		sandboxID:              inst.SandboxID,
-		remoteRef:              remoteRef,
-		exec:                   remoteExec,
-		hydrated:               true,
-		lastSnapshotID:         env.LastSnapshotID,
-		isRemoteModeB:          isModeB,
-		harness:                canonicalHarnessName(agent.Harness),
-		egressProfile:          strings.TrimSpace(env.EgressProfile),
-		gatewayCAPath:          gatewayCAPath,
-		harnessHomeDir:         harnessHomeDir,
-		remoteHarnessBin:       remoteHarnessBin,
-		remoteHarnessBinSHA256: remoteHarnessBinSHA256,
-		remoteWorkDir:          remoteWorkDir,
+		driverName:                  entry.name,
+		envID:                       env.ID,
+		workspaceID:                 env.WorkspaceID,
+		sandboxID:                   inst.SandboxID,
+		remoteRef:                   remoteRef,
+		exec:                        remoteExec,
+		hydrated:                    true,
+		lastSnapshotID:              env.LastSnapshotID,
+		isRemoteModeB:               isModeB,
+		harness:                     canonicalHarnessName(agent.Harness),
+		egressProfile:               strings.TrimSpace(env.EgressProfile),
+		gatewayCAPath:               gatewayCAPath,
+		harnessHomeDir:              harnessHomeDir,
+		remoteHarnessBin:            remoteHarnessBin,
+		remoteHarnessBinSHA256:      remoteHarnessBinSHA256,
+		remoteHarnessBinStatCache:   remoteHarnessBinStatCache,
+		remoteOpencodeSchemaSHA256:  remoteOpencodeSchemaSHA256,
+		remoteManagedSettingsSHA256: remoteManagedSettingsSHA256,
+		remoteWorkDir:               remoteWorkDir,
 	}
 	// Bug D: insert into o.remoteSandboxes BEFORE persisting binding to SQLite (rolling back on error)
 	// so a concurrent reaper can never observe a persisted sandbox_id missing from the in-memory map.
@@ -2188,7 +2236,11 @@ func (o *Orchestrator) snapshotRemoteTurnBoundary(
 	if verr := o.cfg.BundleStore.VerifySnapshot(ctx, env.WorkspaceID, snap.SnapshotID); verr != nil {
 		return workspace.Snapshot{}, fmt.Errorf("verify snapshot %q in Zone 1 store: %w", snap.SnapshotID, verr)
 	}
-	if o.isAgentRemoteModeB(agentID) {
+	isModeB, merr := o.isAgentRemoteModeB(agentID)
+	if merr != nil {
+		return workspace.Snapshot{}, fmt.Errorf("determine Mode B status for agent %q before harness home snapshot: %w", agentID, merr)
+	}
+	if isModeB {
 		if hhErr := o.snapshotAndVerifyRemoteHarnessHome(ctx, agentID, env); hhErr != nil {
 			return workspace.Snapshot{}, fmt.Errorf("snapshot remote harness home for agent %q: %w", agentID, hhErr)
 		}
