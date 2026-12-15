@@ -207,8 +207,8 @@ permission_mode = "bypassPermissions"
 
 	hostRepo := initTestGitRepo(t)
 
-	// Layer 2: SpawnManagedAgent rejects remote spec resolving to claude-code without egress profile
-	// (remote Mode B requires an egress profile) and rejects explicit opencode with ErrUnsupportedRemoteHarness.
+	// Layer 2: SpawnManagedAgent rejects remote Mode B specs resolving to claude-code or
+	// explicit opencode without an egress profile (remote Mode B requires an egress profile).
 	if _, err := orch.SpawnManagedAgent(ctx, orchestrator.SpawnRequest{
 		SpecRef:    "remote-cc-only",
 		DriverName: "cloud",
@@ -221,12 +221,12 @@ permission_mode = "bypassPermissions"
 		Harness:    "opencode",
 		DriverName: "cloud",
 		WorkDir:    hostRepo,
-	}); !errors.Is(err, spec.ErrUnsupportedRemoteHarness) {
-		t.Fatalf("Layer 2 (explicit Harness=opencode): want ErrUnsupportedRemoteHarness, got %v", err)
+	}); !errors.Is(err, orchestrator.ErrRemoteModeBEgressProfileRequired) {
+		t.Fatalf("Layer 2 (explicit Harness=opencode without egress profile): want ErrRemoteModeBEgressProfileRequired, got %v", err)
 	}
 
-	// Spawn a valid remote yoke-native agent, then verify Layer 3 (rollover to opencode fails closed
-	// with ErrUnsupportedRemoteHarness, and rollover to claude-code without egress profile fails closed).
+	// Spawn a valid remote yoke-native agent, then verify Layer 3 (rollover to claude-code or
+	// opencode without an egress profile fails closed with ErrRemoteModeBEgressProfileRequired).
 	spawned, err := orch.SpawnManagedAgent(ctx, orchestrator.SpawnRequest{
 		ID:         "agt_remote_native_b1",
 		SpecRef:    "remote-dual",
@@ -248,8 +248,8 @@ permission_mode = "bypassPermissions"
 		AgentID:       spawned.Detail.Agent.ID,
 		Mode:          "fresh",
 		TargetHarness: "opencode",
-	}); !errors.Is(err, spec.ErrUnsupportedRemoteHarness) {
-		t.Fatalf("Layer 3 (rollover to opencode): want ErrUnsupportedRemoteHarness, got %v", err)
+	}); !errors.Is(err, orchestrator.ErrRemoteModeBEgressProfileRequired) {
+		t.Fatalf("Layer 3 (rollover to opencode without egress profile): want ErrRemoteModeBEgressProfileRequired, got %v", err)
 	}
 }
 

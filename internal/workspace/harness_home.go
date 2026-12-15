@@ -164,6 +164,14 @@ const (
 	// All settings, .claude.json, hooks, agents, plugins, commands, skills,
 	// symlinks, and other files are excluded.
 	HarnessHomeFilterClaudeCode HarnessHomeFilter = "claude-code"
+
+	// HarnessHomeFilterOpencode restricts snapshot and rehydrate to a strict
+	// allowlist of only the SQLite database files required for OpenCode session
+	// continuity (data/opencode/opencode.db, opencode.db-wal, opencode.db-shm,
+	// plus their real directory ancestors data and data/opencode). All other
+	// paths — including data/opencode/snapshot/ undo git repos, state/, config/,
+	// home/, cache/, and symlinks — are excluded.
+	HarnessHomeFilterOpencode HarnessHomeFilter = "opencode"
 )
 
 // HarnessHomeOption customizes SnapshotHarnessHome and InitOrRehydrateHarnessHome.
@@ -211,33 +219,55 @@ func isAllowedHarnessHomeEntry(filter HarnessHomeFilter, relPath, kind string) b
 	if err != nil {
 		return false
 	}
-	if filter != HarnessHomeFilterClaudeCode {
-		return true
-	}
-	parts := strings.Split(norm, "/")
-	if len(parts) < 1 || parts[0] != ".claude" {
-		return false
-	}
-	switch kind {
-	case "dir":
-		if len(parts) == 1 {
-			return true
-		}
-		return parts[1] == "projects"
-	case "file":
-		if len(parts) < 4 || parts[1] != "projects" {
+	if filter == HarnessHomeFilterClaudeCode {
+		parts := strings.Split(norm, "/")
+		if len(parts) < 1 || parts[0] != ".claude" {
 			return false
 		}
-		base := parts[len(parts)-1]
-		return strings.HasSuffix(base, ".jsonl") && len(base) > len(".jsonl")
-	default:
+		switch kind {
+		case "dir":
+			if len(parts) == 1 {
+				return true
+			}
+			return parts[1] == "projects"
+		case "file":
+			if len(parts) < 4 || parts[1] != "projects" {
+				return false
+			}
+			base := parts[len(parts)-1]
+			return strings.HasSuffix(base, ".jsonl") && len(base) > len(".jsonl")
+		default:
+			return false
+		}
+	}
+	if filter == HarnessHomeFilterOpencode {
+		switch kind {
+		case "dir":
+			return norm == "data" || norm == "data/opencode"
+		case "file":
+			return norm == "data/opencode/opencode.db" ||
+				norm == "data/opencode/opencode.db-wal" ||
+				norm == "data/opencode/opencode.db-shm"
+		default:
+			return false
+		}
+	}
+	if isExcludedHarnessHomePath(norm) {
 		return false
 	}
+	return true
 }
 
 func filterHarnessHomeEntries(filter HarnessHomeFilter, in []HarnessHomeEntry) []HarnessHomeEntry {
 	if filter == HarnessHomeFilterDefault {
-		return in
+		out := make([]HarnessHomeEntry, 0, len(in))
+		for _, e := range in {
+			if !isAllowedHarnessHomeEntry(filter, e.Path, e.Kind) {
+				continue
+			}
+			out = append(out, e)
+		}
+		return out
 	}
 	allowed := make([]HarnessHomeEntry, 0, len(in))
 	neededDirs := make(map[string]bool)
@@ -277,7 +307,7 @@ filter_mode = sys.argv[3] if len(sys.argv) > 3 else ""
 entries = []
 
 EXCLUDED_TOP_DIRS = {
-    ".cache", ".npm", ".yarn", ".pnpm-store", ".bun",
+    ".cache", "cache", "config", ".npm", ".yarn", ".pnpm-store", ".bun",
     ".cargo", ".rustup", ".m2", ".gradle", ".ivy2", ".sbt",
     ".nuget", ".pyenv", ".nvm", ".rbenv", "go", "node_modules", ".Trash",
 }
@@ -285,11 +315,19 @@ EXCLUDED_REL_DIRS = {
     ".local/share/uv",
     ".local/share/virtualenv",
     ".local/pipx",
+    ".config/opencode",
 }
 
 def is_excluded_dir(rel_path):
-    top = rel_path.split("/", 1)[0]
-    return top in EXCLUDED_TOP_DIRS or rel_path in EXCLUDED_REL_DIRS
+    parts = rel_path.split("/")
+    top = parts[0]
+    if top in EXCLUDED_TOP_DIRS or rel_path in EXCLUDED_REL_DIRS:
+        return True
+    if top == "home" and len(parts) > 1:
+        sub = "/".join(parts[1:])
+        if parts[1] in EXCLUDED_TOP_DIRS or sub in EXCLUDED_REL_DIRS:
+            return True
+    return False
 
 def hash_regular_file(full):
     h = hashlib.sha256()
@@ -355,6 +393,39 @@ if os.path.isdir(root) and not os.path.islink(root):
                         "size": st.st_size,
                         "sha256": hash_regular_file(full),
                     })
+    elif filter_mode == "opencode":
+        data_dir = os.path.join(root, "data")
+        oc_dir = os.path.join(data_dir, "opencode")
+        try:
+            dst = os.lstat(data_dir)
+            ost = os.lstat(oc_dir)
+        except OSError:
+            dst = ost = None
+        if (
+            dst is not None and stat.S_ISDIR(dst.st_mode) and not stat.S_ISLNK(dst.st_mode)
+            and ost is not None and stat.S_ISDIR(ost.st_mode) and not stat.S_ISLNK(ost.st_mode)
+        ):
+            oc_files = []
+            for fname in ("opencode.db", "opencode.db-wal", "opencode.db-shm"):
+                full = os.path.join(oc_dir, fname)
+                try:
+                    st = os.lstat(full)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                    continue
+                oc_files.append({
+                    "path": "data/opencode/" + fname,
+                    "kind": "file",
+                    "mode": stat.S_IMODE(st.st_mode) & 0o777,
+                    "size": st.st_size,
+                    "sha256": hash_regular_file(full),
+                })
+            if oc_files:
+                append_entry({"path": "data", "kind": "dir", "mode": stat.S_IMODE(dst.st_mode) & 0o777})
+                append_entry({"path": "data/opencode", "kind": "dir", "mode": stat.S_IMODE(ost.st_mode) & 0o777})
+                for item in oc_files:
+                    append_entry(item)
     else:
         for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
             dirnames.sort()
@@ -390,6 +461,8 @@ if os.path.isdir(root) and not os.path.islink(root):
                 full = os.path.join(dirpath, name)
                 st = os.lstat(full)
                 rel = os.path.relpath(full, root).replace(os.sep, "/")
+                if is_excluded_dir(rel):
+                    continue
                 if stat.S_ISLNK(st.st_mode):
                     append_entry({
                         "path": rel,
@@ -420,7 +493,7 @@ const filterMode = process.argv[3] || '';
 const entries = [];
 
 const EXCLUDED_TOP_DIRS = new Set([
-  '.cache', '.npm', '.yarn', '.pnpm-store', '.bun',
+  '.cache', 'cache', 'config', '.npm', '.yarn', '.pnpm-store', '.bun',
   '.cargo', '.rustup', '.m2', '.gradle', '.ivy2', '.sbt',
   '.nuget', '.pyenv', '.nvm', '.rbenv', 'go', 'node_modules', '.Trash',
 ]);
@@ -428,11 +501,22 @@ const EXCLUDED_REL_DIRS = new Set([
   '.local/share/uv',
   '.local/share/virtualenv',
   '.local/pipx',
+  '.config/opencode',
 ]);
 
 function isExcludedDir(rel) {
-  const top = rel.split('/', 1)[0];
-  return EXCLUDED_TOP_DIRS.has(top) || EXCLUDED_REL_DIRS.has(rel);
+  const parts = rel.split('/');
+  const top = parts[0];
+  if (EXCLUDED_TOP_DIRS.has(top) || EXCLUDED_REL_DIRS.has(rel)) {
+    return true;
+  }
+  if (top === 'home' && parts.length > 1) {
+    const sub = parts.slice(1).join('/');
+    if (EXCLUDED_TOP_DIRS.has(parts[1]) || EXCLUDED_REL_DIRS.has(sub)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function lstatOrNull(p) {
@@ -497,6 +581,7 @@ function walk(dir) {
       pushEntry({ path: rel, kind: 'dir', mode: st.mode & 0o777 });
       walk(full);
     } else if (st.isFile()) {
+      if (isExcludedDir(rel)) continue;
       pushEntry({ path: rel, kind: 'file', mode: st.mode & 0o777, size: st.size, sha256: hashRegularFile(full) });
     }
   }
@@ -513,6 +598,31 @@ if (rst && rst.isDirectory() && !rst.isSymbolicLink()) {
       pushEntry({ path: '.claude', kind: 'dir', mode: cst.mode & 0o777 });
       pushEntry({ path: '.claude/projects', kind: 'dir', mode: pst.mode & 0o777 });
       walkClaudeProjects(projDir, 0);
+    }
+  } else if (filterMode === 'opencode') {
+    const dataDir = path.join(root, 'data');
+    const ocDir = path.join(dataDir, 'opencode');
+    const dst = lstatOrNull(dataDir);
+    const ost = lstatOrNull(ocDir);
+    if (dst && dst.isDirectory() && !dst.isSymbolicLink() && ost && ost.isDirectory() && !ost.isSymbolicLink()) {
+      const ocFiles = [];
+      for (const fname of ['opencode.db', 'opencode.db-wal', 'opencode.db-shm']) {
+        const full = path.join(ocDir, fname);
+        const st = lstatOrNull(full);
+        if (!st || st.isSymbolicLink() || !st.isFile()) continue;
+        ocFiles.push({
+          path: 'data/opencode/' + fname,
+          kind: 'file',
+          mode: st.mode & 0o777,
+          size: st.size,
+          sha256: hashRegularFile(full),
+        });
+      }
+      if (ocFiles.length > 0) {
+        pushEntry({ path: 'data', kind: 'dir', mode: dst.mode & 0o777 });
+        pushEntry({ path: 'data/opencode', kind: 'dir', mode: ost.mode & 0o777 });
+        for (const item of ocFiles) pushEntry(item);
+      }
     }
   } else {
     walk(root);
@@ -1073,6 +1183,22 @@ func runPortableHarnessHomeScript(
 	return resp, nil
 }
 
+func isExcludedHarnessHomePath(normPath string) bool {
+	if normPath == "config" || strings.HasPrefix(normPath, "config/") {
+		return true
+	}
+	if normPath == "home/config" || strings.HasPrefix(normPath, "home/config/") {
+		return true
+	}
+	if normPath == ".config/opencode" || strings.HasPrefix(normPath, ".config/opencode/") {
+		return true
+	}
+	if normPath == "home/.config/opencode" || strings.HasPrefix(normPath, "home/.config/opencode/") {
+		return true
+	}
+	return false
+}
+
 func computeHarnessHomeManifestSHA256(entries []HarnessHomeEntry) (string, error) {
 	raw, err := json.Marshal(entries)
 	if err != nil {
@@ -1360,6 +1486,9 @@ func (b *GitBundleStore) SnapshotHarnessHome(
 		normPath, nerr := NormalizeRelPath(e.Path)
 		if nerr != nil {
 			return HarnessHomeSnapshot{}, fmt.Errorf("%w: unsafe harness home entry %q: %v", ErrUnsafeRestore, e.Path, nerr)
+		}
+		if isExcludedHarnessHomePath(normPath) {
+			continue
 		}
 		if seenPaths[normPath] {
 			return HarnessHomeSnapshot{}, fmt.Errorf("%w: duplicate harness home entry %q", ErrUnsafeRestore, normPath)

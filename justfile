@@ -56,7 +56,7 @@ openrpc-check:
 test pkg="./...":
     go test -count=1 -timeout 30m {{pkg}}
 
-# Run race detector tests with explicit timeout (internal/sandbox/bwrap -race -count=3 exceeds Go's 10m default)
+# Run race detector tests with explicit timeout (internal/sandbox/bwrap and internal/workspace -race -count=3 exceed Go's 10m default)
 test-race pkg="./..." count="3":
     go test -race -count={{count}} -timeout 40m {{pkg}}
 

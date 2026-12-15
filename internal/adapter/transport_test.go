@@ -184,15 +184,18 @@ func TestRemoteProcTransportSanitizesEnvAndDelegatesStream(t *testing.T) {
 
 func TestRemoteProcTransportBeforeStartHookOrderingAndFailClosed(t *testing.T) {
 	var order []string
+	var gotEnv map[string]string
 	stream := newStubRemoteStream("", "", 0)
 	tr := &RemoteProcTransport{
 		SandboxID: "sb_hook",
-		BeforeStart: func(_ context.Context) error {
+		BaseEnv:   map[string]string{"XDG_CONFIG_HOME": "/tmp/.yoke/old-cfg"},
+		BeforeStart: func(_ context.Context) (map[string]string, error) {
 			order = append(order, "before_start")
-			return nil
+			return map[string]string{"XDG_CONFIG_HOME": "/tmp/.yoke/opencode-cfg-rand"}, nil
 		},
-		Opener: RemoteProcOpenerFunc(func(_ context.Context, _ RemoteProcSpawnSpec) (RemoteProcStream, error) {
+		Opener: RemoteProcOpenerFunc(func(_ context.Context, spec RemoteProcSpawnSpec) (RemoteProcStream, error) {
 			order = append(order, "open_proc")
+			gotEnv = spec.Env
 			return stream, nil
 		}),
 	}
@@ -204,13 +207,16 @@ func TestRemoteProcTransportBeforeStartHookOrderingAndFailClosed(t *testing.T) {
 	if len(order) != 2 || order[0] != "before_start" || order[1] != "open_proc" {
 		t.Fatalf("unexpected execution order: %v", order)
 	}
+	if gotEnv["XDG_CONFIG_HOME"] != "/tmp/.yoke/opencode-cfg-rand" {
+		t.Fatalf("expected BeforeStart extraEnv to override BaseEnv XDG_CONFIG_HOME, got %q", gotEnv["XDG_CONFIG_HOME"])
+	}
 
 	openCalled := false
 	wantErr := errors.New("scrub failed")
 	trFail := &RemoteProcTransport{
 		SandboxID: "sb_hook_fail",
-		BeforeStart: func(_ context.Context) error {
-			return wantErr
+		BeforeStart: func(_ context.Context) (map[string]string, error) {
+			return nil, wantErr
 		},
 		Opener: RemoteProcOpenerFunc(func(_ context.Context, _ RemoteProcSpawnSpec) (RemoteProcStream, error) {
 			openCalled = true

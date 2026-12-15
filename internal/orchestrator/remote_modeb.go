@@ -2,16 +2,22 @@ package orchestrator
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"path"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/adapter/opencode"
 	"github.com/tchoi2/yoke/internal/executor"
 	"github.com/tchoi2/yoke/internal/spec"
 	"github.com/tchoi2/yoke/internal/store"
@@ -20,10 +26,11 @@ import (
 )
 
 const (
-	defaultAnthropicBaseURL    = "https://api.anthropic.com"
-	remoteClaudeNPMRegistry    = "https://registry.npmjs.org/"
-	remoteClaudePackageName    = "@anthropic-ai/claude-code"
-	remoteClaudeInstallTimeout = 5 * time.Minute
+	defaultAnthropicBaseURL     = "https://api.anthropic.com"
+	remoteHarnessNPMRegistry    = "https://registry.npmjs.org/"
+	remoteClaudePackageName     = "@anthropic-ai/claude-code"
+	remoteOpencodePackagePrefix = "@opencode/cli-linux-"
+	remoteHarnessInstallTimeout = 5 * time.Minute
 )
 
 var (
@@ -34,8 +41,8 @@ var (
 
 	// ErrRemoteModeBGatewayCARequired is returned fail-closed when launching a remote
 	// Mode B harness with an egress profile and the sandbox driver did not report
-	// effective_egress.gateway_ca_path (Node ignores the OS CA store and requires
-	// NODE_EXTRA_CA_CERTS to trust the egress gateway's MITM CA).
+	// effective_egress.gateway_ca_path (Node/OpenCode/git require CA env vars to trust
+	// the egress gateway's MITM CA).
 	ErrRemoteModeBGatewayCARequired = errors.New("remote Mode B with an egress profile requires a driver-reported gateway CA path")
 
 	// ErrUnpinnedHarnessInstall is returned fail-closed when a remote sandbox image lacks
@@ -45,17 +52,27 @@ var (
 	// ErrHarnessVersionMismatch is returned fail-closed when a preinstalled remote harness
 	// binary's reported version does not match the pinned spec version.
 	ErrHarnessVersionMismatch = errors.New("remote harness version mismatch")
+
+	// ErrRemoteHarnessBinaryIntegrity is returned fail-closed when the remote harness
+	// binary's SHA-256 changes between initial probe/install and turn execution.
+	ErrRemoteHarnessBinaryIntegrity = errors.New("remote harness binary SHA-256 mismatch")
+
+	// ErrRemoteOpencodeDBScrubFailed is returned fail-closed when opencode.db exists
+	// inside the harness home and cannot be scrubbed (including schema changes).
+	ErrRemoteOpencodeDBScrubFailed = errors.New("remote opencode.db permission scrub failed")
 )
 
-var claudeSemverExtractRE = regexp.MustCompile(`\b([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?)\b`)
+// harnessSemverExtractRE extracts an exact semver from outputs such as
+// "2.1.72 (Claude Code)" and "opencode v2.2.6".
+var harnessSemverExtractRE = regexp.MustCompile(`(?:^|[\svV])([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?)\b`)
 
-func parseClaudeVersionOutput(raw string) string {
+func parseHarnessVersionOutput(raw string) string {
 	for _, line := range strings.Split(raw, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "PATH=") {
 			continue
 		}
-		if m := claudeSemverExtractRE.FindStringSubmatch(line); len(m) == 2 {
+		if m := harnessSemverExtractRE.FindStringSubmatch(line); len(m) == 2 {
 			return m[1]
 		}
 	}
@@ -76,10 +93,14 @@ func isStrictLoopbackHTTPURL(raw string) bool {
 }
 
 func harnessHomeFilterForHarness(harness string) workspace.HarnessHomeFilter {
-	if canonicalHarnessName(harness) == "claude-code" {
+	switch strings.ToLower(canonicalHarnessName(harness)) {
+	case "claude-code":
 		return workspace.HarnessHomeFilterClaudeCode
+	case "opencode":
+		return workspace.HarnessHomeFilterOpencode
+	default:
+		return workspace.HarnessHomeFilterDefault
 	}
-	return workspace.HarnessHomeFilterDefault
 }
 
 func harnessHomeOptionsForHarness(harness string) []workspace.HarnessHomeOption {
@@ -112,27 +133,136 @@ func (o *Orchestrator) resolveAgentPinnedSpec(agent store.Agent) *spec.IndexedSp
 	return &resolved
 }
 
-// resolveRemoteModeBBaseURL returns ONLY the spec's execution.provider_base_url or
-// the public Anthropic default. It NEVER forwards the host daemon's anthropic_base
-// setting into a remote sandbox (S5).
-func (o *Orchestrator) resolveRemoteModeBBaseURL(resolved *spec.IndexedSpec) string {
+type opencodeProviderEnvSpec struct {
+	providerID     string
+	apiKeyVars     []string
+	baseURLVar     string
+	defaultBaseURL string
+}
+
+var opencodeProviderSpecs = map[string]opencodeProviderEnvSpec{
+	"anthropic": {
+		providerID:     "anthropic",
+		apiKeyVars:     []string{"ANTHROPIC_API_KEY"},
+		baseURLVar:     "ANTHROPIC_BASE_URL",
+		defaultBaseURL: "https://api.anthropic.com",
+	},
+	"openai": {
+		providerID:     "openai",
+		apiKeyVars:     []string{"OPENAI_API_KEY"},
+		baseURLVar:     "OPENAI_BASE_URL",
+		defaultBaseURL: "https://api.openai.com/v1",
+	},
+	"google": {
+		providerID:     "google",
+		apiKeyVars:     []string{"GOOGLE_GENERATIVE_AI_API_KEY", "GEMINI_API_KEY"},
+		baseURLVar:     "GOOGLE_GENERATIVE_AI_BASE_URL",
+		defaultBaseURL: "https://generativelanguage.googleapis.com",
+	},
+	"gemini": {
+		providerID:     "google",
+		apiKeyVars:     []string{"GOOGLE_GENERATIVE_AI_API_KEY", "GEMINI_API_KEY"},
+		baseURLVar:     "GOOGLE_GENERATIVE_AI_BASE_URL",
+		defaultBaseURL: "https://generativelanguage.googleapis.com",
+	},
+	"openrouter": {
+		providerID:     "openrouter",
+		apiKeyVars:     []string{"OPENROUTER_API_KEY"},
+		baseURLVar:     "OPENROUTER_BASE_URL",
+		defaultBaseURL: "https://openrouter.ai/api/v1",
+	},
+	"groq": {
+		providerID:     "groq",
+		apiKeyVars:     []string{"GROQ_API_KEY"},
+		defaultBaseURL: "https://api.groq.com/openai/v1",
+	},
+	"mistral": {
+		providerID:     "mistral",
+		apiKeyVars:     []string{"MISTRAL_API_KEY"},
+		defaultBaseURL: "https://api.mistral.ai/v1",
+	},
+	"xai": {
+		providerID:     "xai",
+		apiKeyVars:     []string{"XAI_API_KEY"},
+		defaultBaseURL: "https://api.x.ai/v1",
+	},
+	"deepseek": {
+		providerID:     "deepseek",
+		apiKeyVars:     []string{"DEEPSEEK_API_KEY"},
+		defaultBaseURL: "https://api.deepseek.com",
+	},
+	"together": {
+		providerID:     "together",
+		apiKeyVars:     []string{"TOGETHER_API_KEY"},
+		defaultBaseURL: "https://api.together.xyz/v1",
+	},
+	"fireworks": {
+		providerID:     "fireworks",
+		apiKeyVars:     []string{"FIREWORKS_API_KEY"},
+		defaultBaseURL: "https://api.fireworks.ai/inference/v1",
+	},
+}
+
+func resolveOpencodeProviderSpec(model string) (opencodeProviderEnvSpec, error) {
+	m := strings.TrimSpace(model)
+	if prov, _, ok := strings.Cut(m, "/"); ok {
+		key := strings.ToLower(strings.TrimSpace(prov))
+		if ps, exists := opencodeProviderSpecs[key]; exists {
+			return ps, nil
+		}
+		return opencodeProviderEnvSpec{}, fmt.Errorf("unsupported remote opencode provider %q for model %q", key, model)
+	}
+	lower := strings.ToLower(m)
+	switch {
+	case strings.HasPrefix(lower, "gpt-"), strings.HasPrefix(lower, "o1"), strings.HasPrefix(lower, "o3"), strings.HasPrefix(lower, "o4"):
+		return opencodeProviderSpecs["openai"], nil
+	case strings.HasPrefix(lower, "gemini"):
+		return opencodeProviderSpecs["google"], nil
+	default:
+		return opencodeProviderSpecs["anthropic"], nil
+	}
+}
+
+func resolveRemoteModeBExplicitBaseURL(resolved *spec.IndexedSpec) string {
 	if resolved != nil {
 		if bu := strings.TrimSpace(resolved.Spec.Execution.ProviderBaseURL); bu != "" {
 			return bu
 		}
 	}
+	return ""
+}
+
+// resolveRemoteModeBBaseURL returns ONLY the spec's execution.provider_base_url or
+// the provider's public default. It NEVER forwards the host daemon's provider base URL
+// settings (anthropic_base, openai_base, etc.) into a remote sandbox.
+func (o *Orchestrator) resolveRemoteModeBBaseURL(harness, model string, resolved *spec.IndexedSpec) string {
+	if bu := resolveRemoteModeBExplicitBaseURL(resolved); bu != "" {
+		return bu
+	}
+	if canonicalHarnessName(harness) == "opencode" {
+		if ps, err := resolveOpencodeProviderSpec(model); err == nil && ps.defaultBaseURL != "" {
+			return ps.defaultBaseURL
+		}
+	}
 	return defaultAnthropicBaseURL
 }
 
-func resolveRemoteModeBPinnedVersion(entry *remoteDriverEntry, resolved *spec.IndexedSpec) string {
+func resolveRemoteModeBPinnedVersion(harness string, entry *remoteDriverEntry, resolved *spec.IndexedSpec) string {
 	if resolved != nil {
 		if hv := strings.TrimSpace(resolved.Spec.Execution.HarnessVersion); hv != "" {
 			return hv
 		}
 	}
 	if entry != nil {
-		if cv := strings.TrimSpace(entry.cfg.DefaultClaudeVersion); cv != "" {
-			return cv
+		switch canonicalHarnessName(harness) {
+		case "opencode":
+			if ov := strings.TrimSpace(entry.cfg.DefaultOpencodeVersion); ov != "" {
+				return ov
+			}
+		default:
+			if cv := strings.TrimSpace(entry.cfg.DefaultClaudeVersion); cv != "" {
+				return cv
+			}
 		}
 	}
 	return ""
@@ -222,14 +352,23 @@ func (o *Orchestrator) validateRemoteHarnessForDriver(
 		return fmt.Errorf("remote driver %q does not advertise proc_spawn capability required for remote Mode B harness %q: %w",
 			drvName, desc.HarnessID, spec.ErrUnsupportedRemoteHarness)
 	}
+	model := ""
+	if resolved != nil {
+		model = strings.TrimSpace(resolved.Spec.Execution.DefaultModel)
+	}
+	if h == "opencode" {
+		if _, perr := resolveOpencodeProviderSpec(model); perr != nil {
+			return perr
+		}
+	}
 	if strings.TrimSpace(egressProfile) == "" {
-		baseURL := o.resolveRemoteModeBBaseURL(resolved)
+		baseURL := o.resolveRemoteModeBBaseURL(h, model, resolved)
 		allowLoopback := entry != nil && entry.cfg.AllowLoopbackReplay && isStrictLoopbackHTTPURL(baseURL)
 		if !allowLoopback {
 			return ErrRemoteModeBEgressProfileRequired
 		}
 	}
-	if pinned := resolveRemoteModeBPinnedVersion(entry, resolved); pinned != "" {
+	if pinned := resolveRemoteModeBPinnedVersion(h, entry, resolved); pinned != "" {
 		if err := spec.ValidatePinnedHarnessVersion(pinned); err != nil {
 			return fmt.Errorf("%v: %w", err, ErrUnpinnedHarnessInstall)
 		}
@@ -237,7 +376,446 @@ func (o *Orchestrator) validateRemoteHarnessForDriver(
 	return nil
 }
 
-func remoteClaudeNPMDirs(harnessHomeDir string) (npmPrefix, npmCache, npmHome, npmBin string) {
+func generateRandomOpencodeConfigDir(harnessHomeDir string) (string, error) {
+	base := path.Dir(strings.TrimSpace(harnessHomeDir))
+	if base == "" || base == "." || base == "/" {
+		base = "/tmp/.yoke"
+	}
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", fmt.Errorf("generate random opencode config dir: %w", err)
+	}
+	return path.Join(base, "opencode-cfg-"+hex.EncodeToString(raw[:])), nil
+}
+
+// remotePolicyPosture captures the comparable policy dimensions used to detect
+// policy tightening across turns in a live remote Mode B sandbox lifetime.
+// Note: it compares MCP server names only (ignoring MCP config changes under
+// the same server name) and parses only workspace_policy from SettingsJSON
+// (ignoring other SettingsJSON fields).
+type remotePolicyPosture struct {
+	permissionMode  string
+	allowedTools    []string // canonical lowercased tool names; empty = unrestricted
+	disallowedTools []string // canonical lowercased tool names
+	rwPaths         []string
+	roPaths         []string
+	deniedPaths     []string
+	mcpServers      []string
+	trimmed         bool
+}
+
+func normalizePolicyToolSet(names []string) []string {
+	if len(names) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(names)*2)
+	out := make([]string, 0, len(names)*2)
+	for _, raw := range names {
+		for _, mapped := range opencode.MapCanonicalToolNames(raw) {
+			if !seen[mapped] {
+				seen[mapped] = true
+				out = append(out, mapped)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func normalizePolicyStringSlice(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		s = strings.TrimSpace(s)
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func parseMCPServerNames(mcpJSON string) []string {
+	raw := strings.TrimSpace(mcpJSON)
+	if raw == "" {
+		return nil
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+		return nil
+	}
+	var servers map[string]any
+	if s, ok := doc["mcpServers"].(map[string]any); ok {
+		servers = s
+	} else if s, ok := doc["servers"].(map[string]any); ok {
+		servers = s
+	} else {
+		servers = doc
+	}
+	out := make([]string, 0, len(servers))
+	for k := range servers {
+		if name := strings.TrimSpace(k); name != "" {
+			out = append(out, name)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func buildRemotePolicyPosture(pol adapter.PolicyProfile, mount *store.WorkspaceMount) remotePolicyPosture {
+	var rwPaths, roPaths, deniedPaths []string
+	if mount != nil {
+		wp := buildWorkspacePathPolicy(mount)
+		rwPaths = append(rwPaths, wp.RWPaths...)
+		roPaths = append(roPaths, wp.ROPaths...)
+		deniedPaths = append(deniedPaths, wp.DeniedPaths...)
+	}
+	if s := strings.TrimSpace(pol.SettingsJSON); s != "" {
+		var doc struct {
+			WorkspacePolicy *struct {
+				RWPaths     []string `json:"rw_paths"`
+				ROPaths     []string `json:"ro_paths"`
+				DeniedPaths []string `json:"denied_paths"`
+			} `json:"workspace_policy"`
+		}
+		if json.Unmarshal([]byte(s), &doc) == nil && doc.WorkspacePolicy != nil {
+			if len(doc.WorkspacePolicy.RWPaths) > 0 {
+				rwPaths = doc.WorkspacePolicy.RWPaths
+			}
+			roPaths = append(roPaths, doc.WorkspacePolicy.ROPaths...)
+			deniedPaths = append(deniedPaths, doc.WorkspacePolicy.DeniedPaths...)
+		}
+	}
+	return remotePolicyPosture{
+		permissionMode:  strings.ToLower(strings.TrimSpace(pol.PermissionMode)),
+		allowedTools:    normalizePolicyToolSet(pol.AllowedTools),
+		disallowedTools: normalizePolicyToolSet(pol.DisallowedTools),
+		rwPaths:         normalizePolicyStringSlice(rwPaths),
+		roPaths:         normalizePolicyStringSlice(roPaths),
+		deniedPaths:     normalizePolicyStringSlice(deniedPaths),
+		mcpServers:      parseMCPServerNames(pol.MCPConfigJSON),
+		trimmed:         pol.Trimmed,
+	}
+}
+
+func permissionModeStrictness(mode string) int {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "bypasspermissions":
+		return 0
+	case "dontask":
+		return 1
+	case "acceptedits":
+		return 2
+	case "", "default":
+		return 3
+	case "plan":
+		return 4
+	default:
+		return 5
+	}
+}
+
+func sliceHasElementNotIn(candidates, baseline []string) bool {
+	if len(candidates) == 0 {
+		return false
+	}
+	baseSet := make(map[string]bool, len(baseline))
+	for _, b := range baseline {
+		baseSet[b] = true
+	}
+	for _, c := range candidates {
+		if !baseSet[c] {
+			return true
+		}
+	}
+	return false
+}
+
+func slicesEqualStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func posturesEqual(a, b remotePolicyPosture) bool {
+	return a.permissionMode == b.permissionMode &&
+		a.trimmed == b.trimmed &&
+		slicesEqualStrings(a.allowedTools, b.allowedTools) &&
+		slicesEqualStrings(a.disallowedTools, b.disallowedTools) &&
+		slicesEqualStrings(a.rwPaths, b.rwPaths) &&
+		slicesEqualStrings(a.roPaths, b.roPaths) &&
+		slicesEqualStrings(a.deniedPaths, b.deniedPaths) &&
+		slicesEqualStrings(a.mcpServers, b.mcpServers)
+}
+
+// isRemotePolicyTighter reports whether next is strictly tighter than prev in any
+// enforceable dimension (permission mode, denied/allowed tools, workspace paths,
+// MCP servers, or trimmed tool surface). Used to trigger a full sandbox recycle
+// before running a tighter turn in a previously looser sandbox lifetime.
+func isRemotePolicyTighter(prev, next remotePolicyPosture) bool {
+	if permissionModeStrictness(next.permissionMode) > permissionModeStrictness(prev.permissionMode) {
+		return true
+	}
+	// Newly denied tools.
+	if sliceHasElementNotIn(next.disallowedTools, prev.disallowedTools) {
+		return true
+	}
+	// Unrestricted tools -> explicit allowlist, or allowlist narrowed.
+	if len(prev.allowedTools) == 0 && len(next.allowedTools) > 0 {
+		return true
+	}
+	if len(prev.allowedTools) > 0 && len(next.allowedTools) > 0 && sliceHasElementNotIn(prev.allowedTools, next.allowedTools) {
+		return true
+	}
+	// Workspace paths narrowed: newly denied or newly read-only paths, or dropped rw_paths.
+	if sliceHasElementNotIn(next.deniedPaths, prev.deniedPaths) {
+		return true
+	}
+	if sliceHasElementNotIn(next.roPaths, prev.roPaths) {
+		return true
+	}
+	if len(prev.rwPaths) == 0 && len(next.rwPaths) > 0 && !slicesEqualStrings(next.rwPaths, []string{"**"}) {
+		return true
+	}
+	if len(prev.rwPaths) > 0 && sliceHasElementNotIn(prev.rwPaths, next.rwPaths) {
+		return true
+	}
+	// Trimmed enabled or previously available MCP server removed.
+	if !prev.trimmed && next.trimmed {
+		return true
+	}
+	if sliceHasElementNotIn(prev.mcpServers, next.mcpServers) {
+		return true
+	}
+	return false
+}
+
+func (l *liveRemoteSandbox) isTighterThanPriorLocked(next remotePolicyPosture) bool {
+	for _, prev := range l.priorPolicies {
+		if isRemotePolicyTighter(prev, next) {
+			return true
+		}
+	}
+	return false
+}
+
+func (l *liveRemoteSandbox) recordPolicyPostureLocked(p remotePolicyPosture) {
+	for _, existing := range l.priorPolicies {
+		if posturesEqual(existing, p) {
+			return
+		}
+	}
+	l.priorPolicies = append(l.priorPolicies, p)
+}
+
+func (o *Orchestrator) recordRemoteModeBPolicyPosture(agentID string, live *liveRemoteSandbox, pol adapter.PolicyProfile) {
+	if live == nil {
+		return
+	}
+	var mount *store.WorkspaceMount
+	if o.cfg.Store != nil {
+		if detail, err := o.cfg.Store.GetAgentDetail(agentID); err == nil {
+			mount = detail.Mount
+		}
+	}
+	posture := buildRemotePolicyPosture(pol, mount)
+	o.mu.Lock()
+	if live.isRemoteModeB {
+		live.recordPolicyPostureLocked(posture)
+	}
+	o.mu.Unlock()
+}
+
+func (o *Orchestrator) isRemoteSandboxRecycleRequired(live *liveRemoteSandbox) bool {
+	if live == nil {
+		return false
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return live.recycleRequired
+}
+
+func (o *Orchestrator) markRemoteSandboxRecycleRequired(live *liveRemoteSandbox, reason string) {
+	if live == nil {
+		return
+	}
+	o.mu.Lock()
+	live.recycleRequired = true
+	if strings.TrimSpace(reason) != "" {
+		live.recycleReason = strings.TrimSpace(reason)
+	}
+	o.mu.Unlock()
+}
+
+// recycleRemoteModeBSandboxBeforeTurn checks whether the agent's live remote Mode B
+// sandbox must be recycled before starting the next turn (either because a previous
+// binary-integrity check flagged it or because the new turn's policy is tighter than
+// any earlier turn in the same sandbox lifetime). Recycling reuses the quiesce +
+// post-quiesce snapshot + destroy path so every leftover background process is killed
+// before waking into a fresh sandbox.
+func (o *Orchestrator) recycleRemoteModeBSandboxBeforeTurn(
+	ctx context.Context,
+	fence store.LeaderFence,
+	agent store.Agent,
+	adp adapter.HarnessAdapter,
+	env store.Environment,
+	pol adapter.PolicyProfile,
+) (store.Environment, error) {
+	if !o.isRemoteModeBHarness(agent.Harness) {
+		return env, nil
+	}
+	agentMu := o.agentReconcileLock(agent.ID)
+	agentMu.Lock()
+	defer agentMu.Unlock()
+
+	var mount *store.WorkspaceMount
+	if o.cfg.Store != nil {
+		if detail, derr := o.cfg.Store.GetAgentDetail(agent.ID); derr == nil {
+			mount = detail.Mount
+			if detail.Environment != nil {
+				env = *detail.Environment
+			}
+		}
+	}
+	nextPosture := buildRemotePolicyPosture(pol, mount)
+
+	o.mu.Lock()
+	live := o.remoteSandboxes[agent.ID]
+	var reason string
+	if live != nil && live.isRemoteModeB && live.hydrated {
+		if live.recycleRequired {
+			reason = firstNonEmpty(live.recycleReason, "integrity_recycle")
+		} else if live.isTighterThanPriorLocked(nextPosture) {
+			reason = "policy_tightened"
+		}
+	}
+	o.mu.Unlock()
+
+	if reason == "" {
+		return env, nil
+	}
+	if err := o.recycleLiveRemoteModeBSandboxLocked(ctx, fence, agent, adp, env, live, reason); err != nil {
+		return env, err
+	}
+	if refreshed, rerr := o.cfg.Store.GetAgentEnvironment(agent.ID); rerr == nil {
+		return refreshed, nil
+	}
+	return env, nil
+}
+
+func (o *Orchestrator) recycleRemoteModeBSandboxAfterIntegrityFailure(
+	ctx context.Context,
+	fence store.LeaderFence,
+	agent store.Agent,
+	adp adapter.HarnessAdapter,
+	env store.Environment,
+) error {
+	agentMu := o.agentReconcileLock(agent.ID)
+	agentMu.Lock()
+	defer agentMu.Unlock()
+
+	if refreshed, rerr := o.cfg.Store.GetAgentEnvironment(agent.ID); rerr == nil {
+		env = refreshed
+	}
+	o.mu.Lock()
+	live := o.remoteSandboxes[agent.ID]
+	reason := ""
+	if live != nil && live.recycleRequired {
+		reason = firstNonEmpty(live.recycleReason, "binary_integrity_mismatch")
+	}
+	o.mu.Unlock()
+	if live == nil || reason == "" {
+		return nil
+	}
+	return o.recycleLiveRemoteModeBSandboxLocked(ctx, fence, agent, adp, env, live, reason)
+}
+
+func (o *Orchestrator) recycleLiveRemoteModeBSandboxLocked(
+	ctx context.Context,
+	fence store.LeaderFence,
+	agent store.Agent,
+	adp adapter.HarnessAdapter,
+	env store.Environment,
+	live *liveRemoteSandbox,
+	reason string,
+) error {
+	o.mu.Lock()
+	if o.remoteSandboxes[agent.ID] != live {
+		o.mu.Unlock()
+		return nil
+	}
+	liveDriver := live.driverName
+	liveSbID := live.sandboxID
+	liveRef := live.remoteRef
+	liveWsID := live.workspaceID
+	o.mu.Unlock()
+
+	now := o.now()
+	sleepErr := o.quiesceAdapterBeforeSnapshot(ctx, adp, agent.ID, "recycle:"+reason, liveSbID)
+	o.clearAwake(agent.ID)
+
+	snap, qerr := o.snapshotModeBPostQuiesce(ctx, fence, agent.ID, env, "recycle:"+reason, sleepErr)
+	if qerr != nil {
+		_ = o.cfg.Store.SetEnvironmentSnapshotPendingFenced(fence, env.ID, true, now)
+		o.markRemoteSnapshotDegraded(fence, agent, env, liveSbID, liveRef, fmt.Errorf("pre-recycle %w", qerr), now)
+		return fmt.Errorf("recycle remote sandbox %q (%s): %w", liveSbID, reason, qerr)
+	}
+	_ = o.cfg.Store.SetEnvironmentSnapshotPendingFenced(fence, env.ID, false, now)
+
+	entry := o.remoteDrivers[strings.TrimSpace(liveDriver)]
+	o.mu.Lock()
+	delete(o.sandboxToAgent, liveDriver+":"+liveSbID)
+	if o.remoteSandboxes[agent.ID] == live {
+		delete(o.remoteSandboxes, agent.ID)
+	}
+	o.mu.Unlock()
+	o.bindBundleExecutor(liveWsID, liveSbID, nil)
+
+	if entry != nil && entry.cfg.Provider != nil {
+		if derr := entry.cfg.Provider.DestroySandboxWithRef(ctx, liveSbID, liveRef); derr != nil && !isTypedSandboxNotFound(derr) {
+			if merr := o.cfg.Store.MarkRemoteEnvironmentReapPending(fence, agent.ID, env.ID, derr.Error(), now); merr != nil {
+				return merr
+			}
+			o.notifyReap()
+			return fmt.Errorf("destroy recycled sandbox %q: %w", liveSbID, ErrRemoteReapPending)
+		}
+	}
+	_ = o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, "", "", "sleeping", "", now)
+
+	if o.cfg.EventSink != nil {
+		o.cfg.EventSink.EmitEvent(adapter.Event{
+			SchemaVersion: adapter.SchemaVersionC6,
+			Timestamp:     now,
+			Layer:         adapter.LayerWorkspace,
+			Type:          "remote.sandbox_recycled",
+			AgentID:       agent.ID,
+			SessionID:     agent.ActiveSessionID,
+			Harness:       agent.Harness,
+			Trusted:       true,
+			Payload: map[string]any{
+				"agent_id":       agent.ID,
+				"workspace_id":   env.WorkspaceID,
+				"old_sandbox_id": liveSbID,
+				"reason":         reason,
+				"snapshot_id":    snap.SnapshotID,
+			},
+		})
+	}
+	return nil
+}
+
+func remoteHarnessNPMDirs(harnessHomeDir, binName string) (npmPrefix, npmCache, npmHome, npmBin string) {
 	base := path.Dir(strings.TrimSpace(harnessHomeDir))
 	if base == "" || base == "." || base == "/" {
 		base = "/tmp/.yoke"
@@ -245,18 +823,10 @@ func remoteClaudeNPMDirs(harnessHomeDir string) (npmPrefix, npmCache, npmHome, n
 	npmPrefix = path.Join(base, "npm-global")
 	npmCache = path.Join(base, "npm-cache")
 	npmHome = path.Join(base, "npm-install-home")
-	npmBin = path.Join(npmPrefix, "bin", "claude")
+	npmBin = path.Join(npmPrefix, "bin", binName)
 	return npmPrefix, npmCache, npmHome, npmBin
 }
 
-// ensureRemoteClaudeHarness enforces the image-first + hardened pinned npm fallback policy:
-//  1. Checks if the configured claude binary (or previously installed <base>/npm-global/bin/claude)
-//     exists inside the sandbox and runs --version with an isolated temp HOME.
-//  2. If present and a pinned version is configured, verifies the installed version matches exactly.
-//  3. If missing, refuses unpinned installs; otherwise installs @anthropic-ai/claude-code@<pinned>
-//     with a fresh temp HOME (never agent-controlled harness home), distinct empty temporary
-//     NPM_CONFIG_USERCONFIG and NPM_CONFIG_GLOBALCONFIG files, explicit --registry and
-//     --ignore-scripts, and verifies both installed package.json metadata and --version.
 func validateGatewayCAPath(agentID, driverName, egressProfile, caPath string) error {
 	p := strings.TrimSpace(caPath)
 	if p == "" {
@@ -275,31 +845,170 @@ func validateGatewayCAPath(agentID, driverName, egressProfile, caPath string) er
 	return nil
 }
 
-func (o *Orchestrator) ensureRemoteClaudeHarness(
+func applyGatewayCAEnv(env map[string]string, caPath string) {
+	ca := strings.TrimSpace(caPath)
+	if ca == "" {
+		return
+	}
+	env["NODE_EXTRA_CA_CERTS"] = ca
+	env["SSL_CERT_FILE"] = ca
+	env["GIT_SSL_CAINFO"] = ca
+}
+
+func resolveRemoteWorkDir(ctx context.Context, remoteExec executor.WorkspaceExecutor) string {
+	if remoteExec == nil {
+		return ""
+	}
+	res, err := remoteExec.Exec(ctx, executor.ExecReq{
+		Argv:    []string{"sh", "-c", "pwd"},
+		Timeout: 10 * time.Second,
+	})
+	if err != nil || res.ExitCode != 0 {
+		return ""
+	}
+	return strings.TrimSpace(res.Stdout)
+}
+
+const pyHashBinaryScript = `
+import hashlib, os, shutil, stat, sys
+
+bin_arg = sys.argv[1]
+resolved = bin_arg if "/" in bin_arg else (shutil.which(bin_arg) or "")
+if not resolved:
+    sys.stderr.write("binary not found: " + bin_arg + "\n")
+    sys.exit(2)
+real = os.path.realpath(resolved)
+st = os.lstat(real)
+if not stat.S_ISREG(st.st_mode):
+    sys.stderr.write("binary is not a regular file: " + real + "\n")
+    sys.exit(3)
+h = hashlib.sha256()
+with open(real, "rb") as f:
+    while True:
+        chunk = f.read(65536)
+        if not chunk:
+            break
+        h.update(chunk)
+sys.stdout.write(h.hexdigest())
+`
+
+const nodeHashBinaryScript = `
+const fs = require('fs');
+const crypto = require('crypto');
+const path = require('path');
+
+function whichBin(name) {
+  if (name.includes('/')) return name;
+  for (const dir of (process.env.PATH || '').split(':')) {
+    if (!dir) continue;
+    const cand = path.join(dir, name);
+    try {
+      fs.accessSync(cand, fs.constants.X_OK);
+      return cand;
+    } catch {}
+  }
+  return '';
+}
+
+const binArg = process.argv[1];
+const resolved = whichBin(binArg);
+if (!resolved) {
+  process.stderr.write('binary not found: ' + binArg + '\n');
+  process.exit(2);
+}
+const real = fs.realpathSync(resolved);
+const st = fs.lstatSync(real);
+if (!st.isFile()) {
+  process.stderr.write('binary is not a regular file: ' + real + '\n');
+  process.exit(3);
+}
+const h = crypto.createHash('sha256').update(fs.readFileSync(real)).digest('hex');
+process.stdout.write(h);
+`
+
+func hashRemoteBinarySHA256(ctx context.Context, remoteExec executor.WorkspaceExecutor, binPath string) (string, error) {
+	shell := `if command -v python3 >/dev/null 2>&1; then python3 -c "$1" "$3"; elif command -v node >/dev/null 2>&1; then node -e "$2" "$3"; else echo "neither python3 nor node available to hash harness binary" >&2; exit 127; fi`
+	res, err := remoteExec.Exec(ctx, executor.ExecReq{
+		Argv:    []string{"sh", "-c", shell, "yoke-hash-bin", pyHashBinaryScript, nodeHashBinaryScript, binPath},
+		Timeout: 15 * time.Second,
+	})
+	if err != nil {
+		return "", fmt.Errorf("hash remote harness binary %q: %w", binPath, err)
+	}
+	if res.ExitCode != 0 {
+		return "", fmt.Errorf("hash remote harness binary %q exited %d: %s", binPath, res.ExitCode, strings.TrimSpace(firstNonEmpty(res.Stderr, res.Stdout)))
+	}
+	got := strings.ToLower(strings.TrimSpace(res.Stdout))
+	if len(got) != 64 {
+		return "", fmt.Errorf("hash remote harness binary %q returned invalid digest %q", binPath, got)
+	}
+	return got, nil
+}
+
+// ensureRemoteModeBHarness enforces the image-first + hardened pinned npm fallback policy
+// for all remote Mode B harnesses (claude-code and opencode):
+//  1. Probes the configured binary (or previously installed <base>/npm-global/bin/<bin>)
+//     inside the sandbox using an isolated temporary HOME.
+//  2. If present and a pinned version is configured, verifies the installed version matches exactly.
+//  3. If missing, refuses unpinned installs; otherwise installs the exact pinned package
+//     with a fresh temp HOME (never agent-controlled harness home), distinct empty temporary
+//     NPM_CONFIG_USERCONFIG and NPM_CONFIG_GLOBALCONFIG files, explicit --registry and
+//     --ignore-scripts, and verifies both installed package.json metadata and --version.
+//  4. Returns the resolved binary path AND its SHA-256 digest for per-turn integrity checks.
+func (o *Orchestrator) ensureRemoteModeBHarness(
 	ctx context.Context,
 	remoteExec executor.WorkspaceExecutor,
 	entry *remoteDriverEntry,
 	agent store.Agent,
 	harnessHomeDir string,
 	gatewayCAPath string,
-) (string, error) {
+) (string, string, error) {
+	harness := canonicalHarnessName(agent.Harness)
 	resolvedSpec := o.resolveAgentPinnedSpec(agent)
-	pinnedVer := resolveRemoteModeBPinnedVersion(entry, resolvedSpec)
+	pinnedVer := resolveRemoteModeBPinnedVersion(harness, entry, resolvedSpec)
 
-	claudeBin := "claude"
-	if entry != nil && strings.TrimSpace(entry.cfg.RemoteClaudeBinary) != "" {
-		claudeBin = strings.TrimSpace(entry.cfg.RemoteClaudeBinary)
+	var (
+		binName    string
+		defaultBin string
+		probeEnv   map[string]string
+		isOpencode = harness == "opencode"
+	)
+	if isOpencode {
+		binName = "opencode"
+		defaultBin = "opencode"
+		if entry != nil && strings.TrimSpace(entry.cfg.RemoteOpencodeBinary) != "" {
+			defaultBin = strings.TrimSpace(entry.cfg.RemoteOpencodeBinary)
+		}
+	} else {
+		binName = "claude"
+		defaultBin = "claude"
+		if entry != nil && strings.TrimSpace(entry.cfg.RemoteClaudeBinary) != "" {
+			defaultBin = strings.TrimSpace(entry.cfg.RemoteClaudeBinary)
+		}
 	}
 
-	npmPrefix, npmCache, npmHome, npmInstallBin := remoteClaudeNPMDirs(harnessHomeDir)
+	npmPrefix, npmCache, npmHome, npmInstallBin := remoteHarnessNPMDirs(harnessHomeDir, binName)
 
-	probeEnv := map[string]string{
-		"HOME":                    npmHome,
-		"CLAUDE_CONFIG_DIR":       path.Join(npmHome, ".claude"),
-		"DISABLE_AUTOUPDATER":     "1",
-		"DISABLE_TELEMETRY":       "1",
-		"DISABLE_ERROR_REPORTING": "1",
-		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+	if isOpencode {
+		probeEnv = map[string]string{
+			"HOME":                            path.Join(npmHome, "home"),
+			"XDG_CONFIG_HOME":                 path.Join(npmHome, "config"),
+			"XDG_DATA_HOME":                   path.Join(npmHome, "data"),
+			"XDG_STATE_HOME":                  path.Join(npmHome, "state"),
+			"XDG_CACHE_HOME":                  path.Join(npmHome, "cache"),
+			"OPENCODE_DISABLE_PROJECT_CONFIG": "true",
+			"OPENCODE_DISABLE_AUTOUPDATE":     "true",
+			"OPENCODE_DISABLE_MODELS_FETCH":   "true",
+		}
+	} else {
+		probeEnv = map[string]string{
+			"HOME":                    npmHome,
+			"CLAUDE_CONFIG_DIR":       path.Join(npmHome, ".claude"),
+			"DISABLE_AUTOUPDATER":     "1",
+			"DISABLE_TELEMETRY":       "1",
+			"DISABLE_ERROR_REPORTING": "1",
+			"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+		}
 	}
 
 	probeScript := `
@@ -322,16 +1031,16 @@ else
 fi
 `
 	probeRes, err := remoteExec.Exec(ctx, executor.ExecReq{
-		Argv:    []string{"sh", "-c", probeScript, "yoke-probe-claude", claudeBin, npmInstallBin, npmHome},
+		Argv:    []string{"sh", "-c", probeScript, "yoke-probe-" + binName, defaultBin, npmInstallBin, npmHome},
 		Env:     probeEnv,
 		Timeout: 30 * time.Second,
 	})
 	if err != nil {
-		return "", fmt.Errorf("probe remote claude binary: %w", err)
+		return "", "", fmt.Errorf("probe remote %s binary: %w", binName, err)
 	}
 
 	if probeRes.ExitCode == 0 {
-		foundPath := claudeBin
+		foundPath := defaultBin
 		for _, line := range strings.Split(probeRes.Stdout, "\n") {
 			if strings.HasPrefix(line, "PATH=") {
 				if p := strings.TrimSpace(strings.TrimPrefix(line, "PATH=")); p != "" {
@@ -340,39 +1049,91 @@ fi
 				break
 			}
 		}
-		gotVer := parseClaudeVersionOutput(probeRes.Stdout)
+		gotVer := parseHarnessVersionOutput(probeRes.Stdout)
 		if pinnedVer != "" && gotVer != pinnedVer {
-			return "", fmt.Errorf("remote claude binary %q version %q does not match pinned version %q: %w",
-				foundPath, gotVer, pinnedVer, ErrHarnessVersionMismatch)
+			return "", "", fmt.Errorf("remote %s binary %q version %q does not match pinned version %q: %w",
+				binName, foundPath, gotVer, pinnedVer, ErrHarnessVersionMismatch)
 		}
-		return foundPath, nil
+		binSHA, herr := hashRemoteBinarySHA256(ctx, remoteExec, foundPath)
+		if herr != nil {
+			return "", "", herr
+		}
+		return foundPath, binSHA, nil
 	}
 
-	// Image lacks claude: fallback to hardened pinned npm install (strictly refuse unpinned!).
+	// Image lacks harness binary: fallback to hardened pinned npm install (strictly refuse unpinned!).
 	if err := spec.ValidatePinnedHarnessVersion(pinnedVer); err != nil {
-		return "", fmt.Errorf("claude binary %q not found in sandbox image (%v): %w", claudeBin, err, ErrUnpinnedHarnessInstall)
+		return "", "", fmt.Errorf("%s binary %q not found in sandbox image (%v): %w", binName, defaultBin, err, ErrUnpinnedHarnessInstall)
 	}
 
-	pkgSpec := remoteClaudePackageName + "@" + pinnedVer
 	emptyUserRC := path.Join(npmHome, "empty-user.npmrc")
 	emptyGlobalRC := path.Join(npmHome, "empty-global.npmrc")
 	installEnv := map[string]string{
 		"HOME":                      npmHome,
 		"NPM_CONFIG_USERCONFIG":     emptyUserRC,
 		"NPM_CONFIG_GLOBALCONFIG":   emptyGlobalRC,
-		"NPM_CONFIG_REGISTRY":       remoteClaudeNPMRegistry,
+		"NPM_CONFIG_REGISTRY":       remoteHarnessNPMRegistry,
 		"NPM_CONFIG_IGNORE_SCRIPTS": "true",
 		"NPM_CONFIG_AUDIT":          "false",
 		"NPM_CONFIG_FUND":           "false",
 		"NPM_CONFIG_PREFIX":         npmPrefix,
 		"NPM_CONFIG_CACHE":          npmCache,
 	}
-	if ca := strings.TrimSpace(gatewayCAPath); ca != "" {
-		installEnv["NODE_EXTRA_CA_CERTS"] = ca
-		installEnv["SSL_CERT_FILE"] = ca
-		installEnv["GIT_SSL_CAINFO"] = ca
-	}
-	installScript := `
+	applyGatewayCAEnv(installEnv, gatewayCAPath)
+
+	var wantPkg string
+	if isOpencode {
+		// Install the exact platform-specific @opencode/cli-linux-<arch>[{-musl}] package
+		// directly with --ignore-scripts (zero postinstall scripts needed) and link its binary
+		// into <prefix>/bin/opencode.
+		platPkg, perr := detectRemoteOpencodeNPMPackage(ctx, remoteExec)
+		if perr != nil {
+			return "", "", perr
+		}
+		wantPkg = platPkg
+		pkgSpec := wantPkg + "@" + pinnedVer
+		installScript := `
+home="$1"
+prefix="$2"
+registry="$3"
+pkg_spec="$4"
+user_rc="$5"
+global_rc="$6"
+pkg_name="$7"
+target_bin="$8"
+rm -rf -- "$home" && mkdir -p -m 0700 -- "$home"
+trap 'rm -rf -- "$home"' EXIT
+: > "$user_rc"
+: > "$global_rc"
+npm install -g --prefix "$prefix" --registry "$registry" --ignore-scripts --no-audit --no-fund "$pkg_spec" || exit $?
+src_bin="$prefix/lib/node_modules/$pkg_name/bin/opencode"
+if [ ! -f "$src_bin" ]; then
+  echo "installed opencode binary missing at $src_bin" >&2
+  exit 3
+fi
+chmod 0755 "$src_bin"
+mkdir -p -- "$(dirname "$target_bin")"
+ln -sf -- "$src_bin" "$target_bin"
+`
+		instRes, err := remoteExec.Exec(ctx, executor.ExecReq{
+			Argv: []string{
+				"sh", "-c", installScript, "yoke-install-opencode",
+				npmHome, npmPrefix, remoteHarnessNPMRegistry, pkgSpec, emptyUserRC, emptyGlobalRC, wantPkg, npmInstallBin,
+			},
+			Env:     installEnv,
+			Timeout: remoteHarnessInstallTimeout,
+		})
+		if err != nil {
+			return "", "", fmt.Errorf("install pinned %s inside remote sandbox: %w", pkgSpec, err)
+		}
+		if instRes.ExitCode != 0 {
+			return "", "", fmt.Errorf("install pinned %s inside remote sandbox exited %d: %s",
+				pkgSpec, instRes.ExitCode, strings.TrimSpace(firstNonEmpty(instRes.Stderr, instRes.Stdout)))
+		}
+	} else {
+		wantPkg = remoteClaudePackageName
+		pkgSpec := wantPkg + "@" + pinnedVer
+		installScript := `
 home="$1"
 prefix="$2"
 registry="$3"
@@ -385,20 +1146,21 @@ trap 'rm -rf -- "$home"' EXIT
 : > "$global_rc"
 npm install -g --prefix "$prefix" --registry "$registry" --ignore-scripts --no-audit --no-fund "$pkg"
 `
-	instRes, err := remoteExec.Exec(ctx, executor.ExecReq{
-		Argv: []string{
-			"sh", "-c", installScript, "yoke-install-claude",
-			npmHome, npmPrefix, remoteClaudeNPMRegistry, pkgSpec, emptyUserRC, emptyGlobalRC,
-		},
-		Env:     installEnv,
-		Timeout: remoteClaudeInstallTimeout,
-	})
-	if err != nil {
-		return "", fmt.Errorf("install pinned %s inside remote sandbox: %w", pkgSpec, err)
-	}
-	if instRes.ExitCode != 0 {
-		return "", fmt.Errorf("install pinned %s inside remote sandbox exited %d: %s",
-			pkgSpec, instRes.ExitCode, strings.TrimSpace(firstNonEmpty(instRes.Stderr, instRes.Stdout)))
+		instRes, err := remoteExec.Exec(ctx, executor.ExecReq{
+			Argv: []string{
+				"sh", "-c", installScript, "yoke-install-claude",
+				npmHome, npmPrefix, remoteHarnessNPMRegistry, pkgSpec, emptyUserRC, emptyGlobalRC,
+			},
+			Env:     installEnv,
+			Timeout: remoteHarnessInstallTimeout,
+		})
+		if err != nil {
+			return "", "", fmt.Errorf("install pinned %s inside remote sandbox: %w", pkgSpec, err)
+		}
+		if instRes.ExitCode != 0 {
+			return "", "", fmt.Errorf("install pinned %s inside remote sandbox exited %d: %s",
+				pkgSpec, instRes.ExitCode, strings.TrimSpace(firstNonEmpty(instRes.Stderr, instRes.Stdout)))
+		}
 	}
 
 	verifyScript := `
@@ -423,103 +1185,997 @@ fi
 "$bin" --version
 `
 	verRes, err := remoteExec.Exec(ctx, executor.ExecReq{
-		Argv:    []string{"sh", "-c", verifyScript, "yoke-verify-claude", npmInstallBin, npmPrefix, remoteClaudePackageName, pinnedVer, npmHome},
+		Argv:    []string{"sh", "-c", verifyScript, "yoke-verify-" + binName, npmInstallBin, npmPrefix, wantPkg, pinnedVer, npmHome},
 		Env:     probeEnv,
 		Timeout: 30 * time.Second,
 	})
 	if err != nil {
-		return "", fmt.Errorf("verify installed claude binary: %w", err)
+		return "", "", fmt.Errorf("verify installed %s binary: %w", binName, err)
 	}
 	if verRes.ExitCode != 0 {
-		return "", fmt.Errorf("verify installed claude binary exited %d: %s", verRes.ExitCode, strings.TrimSpace(verRes.Stderr))
+		return "", "", fmt.Errorf("verify installed %s binary exited %d: %s", binName, verRes.ExitCode, strings.TrimSpace(verRes.Stderr))
 	}
-	gotVer := parseClaudeVersionOutput(verRes.Stdout)
+	gotVer := parseHarnessVersionOutput(verRes.Stdout)
 	if gotVer != pinnedVer {
-		return "", fmt.Errorf("installed claude version %q does not match pinned version %q: %w",
-			gotVer, pinnedVer, ErrHarnessVersionMismatch)
+		return "", "", fmt.Errorf("installed %s version %q does not match pinned version %q: %w",
+			binName, gotVer, pinnedVer, ErrHarnessVersionMismatch)
 	}
-	return npmInstallBin, nil
+	binSHA, herr := hashRemoteBinarySHA256(ctx, remoteExec, npmInstallBin)
+	if herr != nil {
+		return "", "", herr
+	}
+	return npmInstallBin, binSHA, nil
 }
 
-// buildRemoteClaudeTransport constructs the RemoteProcTransport for a remote Mode B
-// Claude Code turn, setting isolated HOME=/tmp/.yoke/home (or sandbox TMPDIR/.yoke/home),
-// ANTHROPIC_BASE_URL, ANTHROPIC_API_KEY=yoke-placeholder, and documented telemetry/update
-// disable env vars. NEVER passes any real API key or host ~/.claude path.
-func (o *Orchestrator) buildRemoteClaudeTransport(
+func detectRemoteOpencodeNPMPackage(ctx context.Context, remoteExec executor.WorkspaceExecutor) (string, error) {
+	detectScript := `
+arch=$(uname -m 2>/dev/null || echo unknown)
+libc=glibc
+if [ -f /etc/alpine-release ] || (ldd --version 2>&1 | grep -qi musl); then
+  libc=musl
+fi
+printf '%s %s\n' "$arch" "$libc"
+`
+	res, err := remoteExec.Exec(ctx, executor.ExecReq{
+		Argv:    []string{"sh", "-c", detectScript},
+		Timeout: 10 * time.Second,
+	})
+	if err != nil {
+		return "", fmt.Errorf("detect remote sandbox architecture for opencode install: %w", err)
+	}
+	fields := strings.Fields(strings.TrimSpace(res.Stdout))
+	if len(fields) == 0 {
+		return "", fmt.Errorf("detect remote sandbox architecture for opencode install: empty uname output")
+	}
+	var archTag string
+	switch fields[0] {
+	case "x86_64", "amd64":
+		archTag = "x64"
+	case "aarch64", "arm64":
+		archTag = "arm64"
+	default:
+		return "", fmt.Errorf("unsupported remote sandbox architecture %q for pinned opencode npm install", fields[0])
+	}
+	if len(fields) > 1 && fields[1] == "musl" {
+		archTag += "-musl"
+	}
+	return remoteOpencodePackagePrefix + archTag, nil
+}
+
+const pyPrepareOpencodeTurnScript = `
+import base64, errno, hashlib, json, os, shutil, sqlite3, stat, sys
+
+home_root = sys.argv[1]
+cfg_root = sys.argv[2]
+raw = base64.b64decode(sys.argv[3])
+bin_arg = sys.argv[4]
+want_sha = sys.argv[5].strip().lower()
+
+def ensure_real_dir(p):
+    if os.path.lexists(p):
+        st = os.lstat(p)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            os.unlink(p)
+        else:
+            fd = os.open(p, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                os.fchmod(fd, 0o700)
+            finally:
+                os.close(fd)
+            return
+    os.mkdir(p, 0o700)
+
+def fchmod_dir_nofollow(p):
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(p, flags)
+    except OSError:
+        return
+    try:
+        st = os.fstat(fd)
+        if stat.S_ISDIR(st.st_mode):
+            os.fchmod(fd, (stat.S_IMODE(st.st_mode) & 0o777) | 0o700)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+def make_tree_writable(p):
+    fchmod_dir_nofollow(p)
+    for dirpath, dirnames, _ in os.walk(p, followlinks=False):
+        for d in list(dirnames):
+            sub = os.path.join(dirpath, d)
+            try:
+                sst = os.lstat(sub)
+                if stat.S_ISLNK(sst.st_mode):
+                    dirnames.remove(d)
+                elif stat.S_ISDIR(sst.st_mode):
+                    fchmod_dir_nofollow(sub)
+            except OSError:
+                pass
+
+def wipe_path_safe(p):
+    if not os.path.lexists(p):
+        return
+    st = os.lstat(p)
+    if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+        make_tree_writable(p)
+        shutil.rmtree(p)
+    else:
+        os.unlink(p)
+
+def assert_regular_or_absent(p, label):
+    if not os.path.lexists(p):
+        return False
+    st = os.lstat(p)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise RuntimeError(label + " is not a regular file (symlink or special file refused)")
+    return True
+
+def scrub_opencode_harness_home(root):
+    if os.path.lexists(root):
+        rst = os.lstat(root)
+        if stat.S_ISLNK(rst.st_mode) or not stat.S_ISDIR(rst.st_mode):
+            raise RuntimeError("harness home root is not a real directory")
+        fchmod_dir_nofollow(root)
+    else:
+        os.mkdir(root, 0o700)
+    for entry in list(os.listdir(root)):
+        if entry == "data":
+            continue
+        wipe_path_safe(os.path.join(root, entry))
+    data_dir = os.path.join(root, "data")
+    if os.path.lexists(data_dir):
+        dst = os.lstat(data_dir)
+        if stat.S_ISLNK(dst.st_mode) or not stat.S_ISDIR(dst.st_mode):
+            raise RuntimeError("harness home data dir is not a real directory")
+        fchmod_dir_nofollow(data_dir)
+        for entry in list(os.listdir(data_dir)):
+            if entry == "opencode":
+                continue
+            wipe_path_safe(os.path.join(data_dir, entry))
+    oc_dir = os.path.join(data_dir, "opencode")
+    if os.path.lexists(oc_dir):
+        ost = os.lstat(oc_dir)
+        if stat.S_ISLNK(ost.st_mode) or not stat.S_ISDIR(ost.st_mode):
+            raise RuntimeError("data/opencode is not a real directory")
+        fchmod_dir_nofollow(oc_dir)
+        allow = {"opencode.db", "opencode.db-wal", "opencode.db-shm"}
+        for fname in allow:
+            assert_regular_or_absent(os.path.join(oc_dir, fname), fname)
+        for entry in list(os.listdir(oc_dir)):
+            if entry in allow:
+                continue
+            wipe_path_safe(os.path.join(oc_dir, entry))
+
+def scrub_opencode_db(db_path):
+    assert_regular_or_absent(db_path + "-wal", "opencode.db-wal")
+    assert_regular_or_absent(db_path + "-shm", "opencode.db-shm")
+    if not assert_regular_or_absent(db_path, "opencode.db"):
+        return 0, 0
+    conn = sqlite3.connect(db_path, timeout=5.0)
+    try:
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('session_v2', 'permission')")}
+        if "session_v2" not in tables or "permission" not in tables:
+            raise RuntimeError(f"opencode.db schema mismatch: expected tables session_v2 and permission, found {sorted(tables)}")
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(session_v2)")}
+        if "permission" not in cols:
+            raise RuntimeError("opencode.db schema mismatch: session_v2 table missing permission column")
+        ses_rows = conn.execute("SELECT COUNT(*) FROM session_v2 WHERE permission IS NOT NULL AND TRIM(permission) != ''").fetchone()[0]
+        perm_rows = conn.execute("SELECT COUNT(*) FROM permission").fetchone()[0]
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("UPDATE session_v2 SET permission = NULL WHERE permission IS NOT NULL")
+        conn.execute("DELETE FROM permission")
+        conn.commit()
+        return int(ses_rows), int(perm_rows)
+    finally:
+        conn.close()
+
+os.makedirs(os.path.dirname(home_root), exist_ok=True)
+try:
+    scrub_opencode_harness_home(home_root)
+except Exception as e:
+    sys.stderr.write("opencode harness home scrub failed: " + str(e) + "\n")
+    sys.exit(43)
+for rel in ("home", "data", "state", "cache"):
+    ensure_real_dir(os.path.join(home_root, rel))
+
+cfg_parent = os.path.dirname(cfg_root)
+os.makedirs(cfg_parent, exist_ok=True)
+fchmod_dir_nofollow(cfg_parent)
+
+# Clean up any prior per-turn opencode-cfg-* or legacy opencode-config dirs safely.
+try:
+    for entry in os.listdir(cfg_parent):
+        if entry == "opencode-config" or entry.startswith("opencode-cfg-"):
+            full = os.path.join(cfg_parent, entry)
+            if full != cfg_root:
+                try:
+                    wipe_path_safe(full)
+                except OSError:
+                    pass
+except OSError:
+    pass
+
+# Create fresh per-turn random config dir strictly with O_EXCL mkdir semantics (EEXIST = race).
+try:
+    os.mkdir(cfg_root, 0o700)
+except OSError as e:
+    if e.errno == errno.EEXIST:
+        sys.stderr.write("opencode config dir already exists (concurrent tamper race): " + cfg_root + "\n")
+        sys.exit(41)
+    raise
+
+cfg_dir = os.path.join(cfg_root, "opencode")
+os.mkdir(cfg_dir, 0o700)
+cfg_path = os.path.join(cfg_dir, "opencode.json")
+tmp_path = os.path.join(cfg_dir, "opencode.json.yoke.tmp")
+
+flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+fd = os.open(tmp_path, flags, 0o600)
+try:
+    with os.fdopen(fd, "wb") as f:
+        f.write(raw)
+except Exception:
+    try:
+        os.unlink(tmp_path)
+    except OSError:
+        pass
+    raise
+os.replace(tmp_path, cfg_path)
+os.chmod(cfg_path, 0o600)
+
+# Scrub persisted DB permission grants (fail closed on error or schema change).
+data_oc = os.path.join(home_root, "data", "opencode")
+if os.path.lexists(data_oc):
+    dst = os.lstat(data_oc)
+    if stat.S_ISLNK(dst.st_mode) or not stat.S_ISDIR(dst.st_mode):
+        sys.stderr.write("data/opencode is not a real directory\n")
+        sys.exit(43)
+try:
+    ses_perm_rows, perm_table_rows = scrub_opencode_db(os.path.join(data_oc, "opencode.db"))
+except Exception as e:
+    sys.stderr.write("opencode.db scrub failed: " + str(e) + "\n")
+    sys.exit(43)
+
+# Verify harness binary SHA-256 AFTER config creation and DB scrub, immediately before spawn.
+if not want_sha:
+    sys.stderr.write("missing expected harness binary sha256 baseline\n")
+    sys.exit(42)
+got_sha = ""
+if not bin_arg:
+    sys.stderr.write("missing harness binary path\n")
+    sys.exit(42)
+resolved = bin_arg if "/" in bin_arg else (shutil.which(bin_arg) or "")
+if not resolved:
+    sys.stderr.write("harness binary missing: " + bin_arg + "\n")
+    sys.exit(42)
+real_bin = os.path.realpath(resolved)
+bst = os.lstat(real_bin)
+if not stat.S_ISREG(bst.st_mode):
+    sys.stderr.write("harness binary is not a regular file: " + real_bin + "\n")
+    sys.exit(42)
+h = hashlib.sha256()
+with open(real_bin, "rb") as f:
+    while True:
+        chunk = f.read(65536)
+        if not chunk:
+            break
+        h.update(chunk)
+got_sha = h.hexdigest()
+if got_sha != want_sha:
+    json.dump({
+        "bin_mismatch": True,
+        "got_sha256": got_sha,
+        "want_sha256": want_sha,
+        "session_perm_rows": ses_perm_rows,
+        "perm_table_rows": perm_table_rows,
+    }, sys.stdout)
+    sys.exit(42)
+
+json.dump({
+    "bin_mismatch": False,
+    "got_sha256": got_sha,
+    "session_perm_rows": ses_perm_rows,
+    "perm_table_rows": perm_table_rows,
+}, sys.stdout)
+`
+
+const nodePrepareOpencodeTurnScript = `
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+
+const homeRoot = process.argv[1];
+const cfgRoot = process.argv[2];
+const raw = Buffer.from(process.argv[3], 'base64');
+const binArg = process.argv[4] || '';
+const wantSHA = (process.argv[5] || '').trim().toLowerCase();
+
+function lstatOrNull(p) {
+  try { return fs.lstatSync(p); } catch (e) {
+    if (e.code === 'ENOENT') return null;
+    throw e;
+  }
+}
+
+function fchmodDirNoFollow(p) {
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY || 0) | (fs.constants.O_NOFOLLOW || 0);
+  let fd;
+  try {
+    fd = fs.openSync(p, flags);
+  } catch {
+    return;
+  }
+  try {
+    const st = fs.fstatSync(fd);
+    if (st.isDirectory()) {
+      fs.fchmodSync(fd, (st.mode & 0o777) | 0o700);
+    }
+  } catch {} finally {
+    fs.closeSync(fd);
+  }
+}
+
+function ensureRealDir(p) {
+  const st = lstatOrNull(p);
+  if (st) {
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      fs.unlinkSync(p);
+    } else {
+      fchmodDirNoFollow(p);
+      return;
+    }
+  }
+  fs.mkdirSync(p, { mode: 0o700 });
+}
+
+function makeTreeWritable(p) {
+  fchmodDirNoFollow(p);
+  let names = [];
+  try { names = fs.readdirSync(p); } catch { return; }
+  for (const name of names) {
+    const sub = path.join(p, name);
+    const sst = lstatOrNull(sub);
+    if (sst && sst.isDirectory() && !sst.isSymbolicLink()) {
+      makeTreeWritable(sub);
+    }
+  }
+}
+
+function wipePathSafe(p) {
+  const st = lstatOrNull(p);
+  if (!st) return;
+  if (st.isDirectory() && !st.isSymbolicLink()) {
+    makeTreeWritable(p);
+    fs.rmSync(p, { recursive: true, force: true });
+  } else {
+    fs.unlinkSync(p);
+  }
+}
+
+function assertRegularOrAbsent(p, label) {
+  const st = lstatOrNull(p);
+  if (!st) return false;
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new Error(label + ' is not a regular file (symlink or special file refused)');
+  }
+  return true;
+}
+
+function scrubOpencodeHarnessHome(root) {
+  const rst = lstatOrNull(root);
+  if (rst) {
+    if (rst.isSymbolicLink() || !rst.isDirectory()) {
+      throw new Error('harness home root is not a real directory');
+    }
+    fchmodDirNoFollow(root);
+  } else {
+    fs.mkdirSync(root, { mode: 0o700 });
+  }
+  for (const entry of fs.readdirSync(root)) {
+    if (entry === 'data') continue;
+    wipePathSafe(path.join(root, entry));
+  }
+  const dataDir = path.join(root, 'data');
+  const dst = lstatOrNull(dataDir);
+  if (dst) {
+    if (dst.isSymbolicLink() || !dst.isDirectory()) {
+      throw new Error('harness home data dir is not a real directory');
+    }
+    fchmodDirNoFollow(dataDir);
+    for (const entry of fs.readdirSync(dataDir)) {
+      if (entry === 'opencode') continue;
+      wipePathSafe(path.join(dataDir, entry));
+    }
+  }
+  const ocDir = path.join(dataDir, 'opencode');
+  const ost = lstatOrNull(ocDir);
+  if (ost) {
+    if (ost.isSymbolicLink() || !ost.isDirectory()) {
+      throw new Error('data/opencode is not a real directory');
+    }
+    fchmodDirNoFollow(ocDir);
+    const allow = new Set(['opencode.db', 'opencode.db-wal', 'opencode.db-shm']);
+    for (const fname of allow) {
+      assertRegularOrAbsent(path.join(ocDir, fname), fname);
+    }
+    for (const entry of fs.readdirSync(ocDir)) {
+      if (allow.has(entry)) continue;
+      wipePathSafe(path.join(ocDir, entry));
+    }
+  }
+}
+
+function scrubOpencodeDB(dbPath) {
+  assertRegularOrAbsent(dbPath + '-wal', 'opencode.db-wal');
+  assertRegularOrAbsent(dbPath + '-shm', 'opencode.db-shm');
+  if (!assertRegularOrAbsent(dbPath, 'opencode.db')) return [0, 0];
+  const { DatabaseSync } = require('node:sqlite');
+  const db = new DatabaseSync(dbPath);
+  try {
+    const trows = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('session_v2', 'permission')").all();
+    const tables = new Set(trows.map((r) => r.name));
+    if (!tables.has('session_v2') || !tables.has('permission')) {
+      throw new Error('opencode.db schema mismatch: expected tables session_v2 and permission, found ' + Array.from(tables).sort().join(','));
+    }
+    const crows = db.prepare('PRAGMA table_info(session_v2)').all();
+    const cols = new Set(crows.map((r) => r.name));
+    if (!cols.has('permission')) {
+      throw new Error('opencode.db schema mismatch: session_v2 table missing permission column');
+    }
+    const sesRows = Number(db.prepare("SELECT COUNT(*) AS c FROM session_v2 WHERE permission IS NOT NULL AND TRIM(permission) != ''").get().c || 0);
+    const permRows = Number(db.prepare('SELECT COUNT(*) AS c FROM permission').get().c || 0);
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.exec('UPDATE session_v2 SET permission = NULL WHERE permission IS NOT NULL');
+      db.exec('DELETE FROM permission');
+      db.exec('COMMIT');
+    } catch (e) {
+      try { db.exec('ROLLBACK'); } catch {}
+      throw e;
+    }
+    return [sesRows, permRows];
+  } finally {
+    db.close();
+  }
+}
+
+function whichBin(name) {
+  if (name.includes('/')) return name;
+  for (const dir of (process.env.PATH || '').split(':')) {
+    if (!dir) continue;
+    const cand = path.join(dir, name);
+    try {
+      fs.accessSync(cand, fs.constants.X_OK);
+      return cand;
+    } catch {}
+  }
+  return '';
+}
+
+fs.mkdirSync(path.dirname(homeRoot), { recursive: true });
+try {
+  scrubOpencodeHarnessHome(homeRoot);
+} catch (e) {
+  process.stderr.write('opencode harness home scrub failed: ' + (e && e.message ? e.message : String(e)) + '\n');
+  process.exit(43);
+}
+for (const rel of ['home', 'data', 'state', 'cache']) {
+  ensureRealDir(path.join(homeRoot, rel));
+}
+
+const cfgParent = path.dirname(cfgRoot);
+fs.mkdirSync(cfgParent, { recursive: true });
+fchmodDirNoFollow(cfgParent);
+
+try {
+  for (const entry of fs.readdirSync(cfgParent)) {
+    if (entry === 'opencode-config' || entry.startsWith('opencode-cfg-')) {
+      const full = path.join(cfgParent, entry);
+      if (full !== cfgRoot) {
+        try { wipePathSafe(full); } catch {}
+      }
+    }
+  }
+} catch {}
+
+try {
+  fs.mkdirSync(cfgRoot, { mode: 0o700 });
+} catch (e) {
+  if (e && e.code === 'EEXIST') {
+    process.stderr.write('opencode config dir already exists (concurrent tamper race): ' + cfgRoot + '\n');
+    process.exit(41);
+  }
+  throw e;
+}
+
+const cfgDir = path.join(cfgRoot, 'opencode');
+fs.mkdirSync(cfgDir, { mode: 0o700 });
+const cfgPath = path.join(cfgDir, 'opencode.json');
+const tmpPath = path.join(cfgDir, 'opencode.json.yoke.tmp');
+
+const nofollow = fs.constants.O_NOFOLLOW || 0;
+const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | nofollow;
+const fd = fs.openSync(tmpPath, flags, 0o600);
+try {
+  fs.writeFileSync(fd, raw);
+} finally {
+  fs.closeSync(fd);
+}
+fs.renameSync(tmpPath, cfgPath);
+fs.chmodSync(cfgPath, 0o600);
+
+const dataOC = path.join(homeRoot, 'data', 'opencode');
+const dst = lstatOrNull(dataOC);
+if (dst && (dst.isSymbolicLink() || !dst.isDirectory())) {
+  process.stderr.write('data/opencode is not a real directory\n');
+  process.exit(43);
+}
+let sesPermRows = 0, permTableRows = 0;
+try {
+  [sesPermRows, permTableRows] = scrubOpencodeDB(path.join(dataOC, 'opencode.db'));
+} catch (e) {
+  process.stderr.write('opencode.db scrub failed: ' + (e && e.message ? e.message : String(e)) + '\n');
+  process.exit(43);
+}
+
+if (!wantSHA) {
+  process.stderr.write('missing expected harness binary sha256 baseline\n');
+  process.exit(42);
+}
+if (!binArg) {
+  process.stderr.write('missing harness binary path\n');
+  process.exit(42);
+}
+const resolved = whichBin(binArg);
+if (!resolved) {
+  process.stderr.write('harness binary missing: ' + binArg + '\n');
+  process.exit(42);
+}
+const realBin = fs.realpathSync(resolved);
+const bst = fs.lstatSync(realBin);
+if (!bst.isFile()) {
+  process.stderr.write('harness binary is not a regular file: ' + realBin + '\n');
+  process.exit(42);
+}
+const gotSHA = crypto.createHash('sha256').update(fs.readFileSync(realBin)).digest('hex');
+if (gotSHA !== wantSHA) {
+  process.stdout.write(JSON.stringify({
+    bin_mismatch: true,
+    got_sha256: gotSHA,
+    want_sha256: wantSHA,
+    session_perm_rows: sesPermRows,
+    perm_table_rows: permTableRows,
+  }));
+  process.exit(42);
+}
+
+process.stdout.write(JSON.stringify({
+  bin_mismatch: false,
+  got_sha256: gotSHA,
+  session_perm_rows: sesPermRows,
+  perm_table_rows: permTableRows,
+}));
+`
+
+type prepareOpencodeTurnResult struct {
+	BinMismatch     bool   `json:"bin_mismatch"`
+	GotSHA256       string `json:"got_sha256"`
+	WantSHA256      string `json:"want_sha256"`
+	SessionPermRows int    `json:"session_perm_rows"`
+	PermTableRows   int    `json:"perm_table_rows"`
+}
+
+// prepareRemoteOpencodeTurn runs before EVERY opencode turn: creates a fresh per-turn
+// random-suffix O_EXCL XDG_CONFIG_HOME outside harnessHomeDir containing ONLY yoke's
+// compiled opencode.json (0600), scrubs opencode.db permission tables fail-closed, and
+// verifies the harness binary SHA-256 right before proc.spawn.
+func prepareRemoteOpencodeTurn(
+	ctx context.Context,
+	remoteExec executor.WorkspaceExecutor,
+	harnessHomeDir string,
+	configDir string,
+	configJSON []byte,
+	binPath string,
+	expectedBinSHA256 string,
+) (prepareOpencodeTurnResult, error) {
+	if remoteExec == nil {
+		return prepareOpencodeTurnResult{}, errors.New("prepare remote opencode turn: remote executor is required")
+	}
+	wantSHA := strings.TrimSpace(expectedBinSHA256)
+	if wantSHA == "" {
+		return prepareOpencodeTurnResult{}, fmt.Errorf("missing expected opencode binary sha256 baseline for %q: %w", binPath, ErrRemoteHarnessBinaryIntegrity)
+	}
+	homeRoot := strings.TrimSpace(harnessHomeDir)
+	if homeRoot == "" {
+		homeRoot = adapter.RemoteHarnessHomeDir
+	}
+	cfgRoot := strings.TrimSpace(configDir)
+	if cfgRoot == "" {
+		var err error
+		cfgRoot, err = generateRandomOpencodeConfigDir(homeRoot)
+		if err != nil {
+			return prepareOpencodeTurnResult{}, err
+		}
+	}
+	b64 := base64.StdEncoding.EncodeToString(configJSON)
+	shellScript := `
+if command -v python3 >/dev/null 2>&1; then
+  python3 -c "$1" "$3" "$4" "$5" "$6" "$7"
+elif command -v node >/dev/null 2>&1; then
+  node --no-warnings -e "$2" "$3" "$4" "$5" "$6" "$7"
+else
+  echo "neither python3 nor node available to prepare remote opencode turn safely" >&2
+  exit 127
+fi
+`
+	res, err := remoteExec.Exec(ctx, executor.ExecReq{
+		Argv: []string{
+			"sh", "-c", shellScript, "yoke-prepare-opencode-turn",
+			pyPrepareOpencodeTurnScript, nodePrepareOpencodeTurnScript,
+			homeRoot, cfgRoot, b64, strings.TrimSpace(binPath), strings.TrimSpace(expectedBinSHA256),
+		},
+		Timeout: 20 * time.Second,
+	})
+	if err != nil {
+		return prepareOpencodeTurnResult{}, fmt.Errorf("prepare remote opencode turn: %w", err)
+	}
+	var parsed prepareOpencodeTurnResult
+	if raw := strings.TrimSpace(res.Stdout); raw != "" {
+		_ = json.Unmarshal([]byte(raw), &parsed)
+	}
+	if res.ExitCode == 42 {
+		detail := strings.TrimSpace(firstNonEmpty(res.Stderr, res.Stdout))
+		if parsed.BinMismatch {
+			return parsed, fmt.Errorf("opencode binary %q sha256 %s != expected %s: %w",
+				binPath, parsed.GotSHA256, parsed.WantSHA256, ErrRemoteHarnessBinaryIntegrity)
+		}
+		return parsed, fmt.Errorf("opencode binary %q integrity check failed (%s): %w",
+			binPath, detail, ErrRemoteHarnessBinaryIntegrity)
+	}
+	if res.ExitCode == 43 {
+		return parsed, fmt.Errorf("%s: %w", strings.TrimSpace(firstNonEmpty(res.Stderr, res.Stdout)), ErrRemoteOpencodeDBScrubFailed)
+	}
+	if res.ExitCode != 0 {
+		return parsed, fmt.Errorf("prepare remote opencode turn exited %d: %s", res.ExitCode, strings.TrimSpace(firstNonEmpty(res.Stderr, res.Stdout)))
+	}
+	return parsed, nil
+}
+
+const pyScrubOpencodeDBOnlyScript = `
+import json, os, sqlite3, stat, sys
+
+db_path = os.path.join(sys.argv[1], "data", "opencode", "opencode.db")
+for p, label in ((db_path + "-wal", "opencode.db-wal"), (db_path + "-shm", "opencode.db-shm")):
+    if os.path.lexists(p):
+        sst = os.lstat(p)
+        if stat.S_ISLNK(sst.st_mode) or not stat.S_ISREG(sst.st_mode):
+            sys.stderr.write(label + " is not a regular file\n")
+            sys.exit(43)
+if not os.path.lexists(db_path):
+    json.dump({"session_perm_rows": 0, "perm_table_rows": 0}, sys.stdout)
+    sys.exit(0)
+st = os.lstat(db_path)
+if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+    sys.stderr.write("opencode.db is not a regular file\n")
+    sys.exit(43)
+conn = sqlite3.connect(db_path, timeout=5.0)
+try:
+    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('session_v2', 'permission')")}
+    if "session_v2" not in tables or "permission" not in tables:
+        sys.stderr.write(f"opencode.db schema mismatch: expected session_v2 and permission, found {sorted(tables)}\n")
+        sys.exit(43)
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(session_v2)")}
+    if "permission" not in cols:
+        sys.stderr.write("opencode.db schema mismatch: session_v2 missing permission column\n")
+        sys.exit(43)
+    ses_rows = int(conn.execute("SELECT COUNT(*) FROM session_v2 WHERE permission IS NOT NULL AND TRIM(permission) != ''").fetchone()[0])
+    perm_rows = int(conn.execute("SELECT COUNT(*) FROM permission").fetchone()[0])
+    if ses_rows > 0 or perm_rows > 0:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("UPDATE session_v2 SET permission = NULL WHERE permission IS NOT NULL")
+        conn.execute("DELETE FROM permission")
+        conn.commit()
+    json.dump({"session_perm_rows": ses_rows, "perm_table_rows": perm_rows}, sys.stdout)
+finally:
+    conn.close()
+`
+
+const nodeScrubOpencodeDBOnlyScript = `
+const fs = require('fs');
+const path = require('path');
+
+const dbPath = path.join(process.argv[1], 'data', 'opencode', 'opencode.db');
+for (const [p, label] of [[dbPath + '-wal', 'opencode.db-wal'], [dbPath + '-shm', 'opencode.db-shm']]) {
+  let sst = null;
+  try { sst = fs.lstatSync(p); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+  if (sst && (sst.isSymbolicLink() || !sst.isFile())) {
+    process.stderr.write(label + ' is not a regular file\n');
+    process.exit(43);
+  }
+}
+let st = null;
+try { st = fs.lstatSync(dbPath); } catch (e) {
+  if (e.code === 'ENOENT') {
+    process.stdout.write(JSON.stringify({ session_perm_rows: 0, perm_table_rows: 0 }));
+    process.exit(0);
+  }
+  throw e;
+}
+if (st.isSymbolicLink() || !st.isFile()) {
+  process.stderr.write('opencode.db is not a regular file\n');
+  process.exit(43);
+}
+const { DatabaseSync } = require('node:sqlite');
+const db = new DatabaseSync(dbPath);
+try {
+  const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('session_v2', 'permission')").all().map((r) => r.name));
+  if (!tables.has('session_v2') || !tables.has('permission')) {
+    process.stderr.write('opencode.db schema mismatch: expected session_v2 and permission\n');
+    process.exit(43);
+  }
+  const cols = new Set(db.prepare('PRAGMA table_info(session_v2)').all().map((r) => r.name));
+  if (!cols.has('permission')) {
+    process.stderr.write('opencode.db schema mismatch: session_v2 missing permission column\n');
+    process.exit(43);
+  }
+  const sesRows = Number(db.prepare("SELECT COUNT(*) AS c FROM session_v2 WHERE permission IS NOT NULL AND TRIM(permission) != ''").get().c || 0);
+  const permRows = Number(db.prepare('SELECT COUNT(*) AS c FROM permission').get().c || 0);
+  if (sesRows > 0 || permRows > 0) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.exec('UPDATE session_v2 SET permission = NULL WHERE permission IS NOT NULL');
+      db.exec('DELETE FROM permission');
+      db.exec('COMMIT');
+    } catch (e) {
+      try { db.exec('ROLLBACK'); } catch {}
+      throw e;
+    }
+  }
+  process.stdout.write(JSON.stringify({ session_perm_rows: sesRows, perm_table_rows: permRows }));
+} finally {
+  db.close();
+}
+`
+
+func scrubRemoteOpencodeDBOnly(ctx context.Context, remoteExec executor.WorkspaceExecutor, harnessHomeDir string) (int, int, error) {
+	shell := `if command -v python3 >/dev/null 2>&1; then python3 -c "$1" "$3"; elif command -v node >/dev/null 2>&1; then node --no-warnings -e "$2" "$3"; else echo "neither python3 nor node available to audit opencode.db" >&2; exit 127; fi`
+	res, err := remoteExec.Exec(ctx, executor.ExecReq{
+		Argv:    []string{"sh", "-c", shell, "yoke-audit-opencode-db", pyScrubOpencodeDBOnlyScript, nodeScrubOpencodeDBOnlyScript, harnessHomeDir},
+		Timeout: 15 * time.Second,
+	})
+	if err != nil {
+		return 0, 0, fmt.Errorf("audit opencode.db: %w", err)
+	}
+	if res.ExitCode != 0 {
+		return 0, 0, fmt.Errorf("%s: %w", strings.TrimSpace(firstNonEmpty(res.Stderr, res.Stdout)), ErrRemoteOpencodeDBScrubFailed)
+	}
+	var parsed struct {
+		SessionPermRows int `json:"session_perm_rows"`
+		PermTableRows   int `json:"perm_table_rows"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(res.Stdout)), &parsed); err != nil {
+		return 0, 0, fmt.Errorf("decode opencode.db audit result: %w", err)
+	}
+	return parsed.SessionPermRows, parsed.PermTableRows, nil
+}
+
+func (o *Orchestrator) emitOpencodeDBPermissionDetected(agentID, workspaceID, sandboxID, phase string, sesRows, permRows int) {
+	if o == nil || o.cfg.EventSink == nil || (sesRows <= 0 && permRows <= 0) {
+		return
+	}
+	o.cfg.EventSink.EmitEvent(adapter.Event{
+		SchemaVersion: adapter.SchemaVersionC6,
+		Timestamp:     o.now(),
+		Layer:         adapter.LayerWorkspace,
+		Type:          "remote.harness_home_permission_state_detected",
+		AgentID:       agentID,
+		Harness:       "opencode",
+		Trusted:       true,
+		Payload: map[string]any{
+			"agent_id":                agentID,
+			"workspace_id":            workspaceID,
+			"sandbox_id":              sandboxID,
+			"phase":                   phase,
+			"session_permission_rows": sesRows,
+			"permission_table_rows":   permRows,
+			"scrubbed":                true,
+		},
+	})
+}
+
+// buildRemoteModeBTransport constructs the RemoteProcTransport for a remote Mode B
+// harness turn (claude-code or opencode), pinning isolated HOME/XDG dirs under
+// /tmp/.yoke/home (or sandbox TMPDIR/.yoke/home), placeholder API keys ONLY,
+// spec-only provider_base_url (never host daemon base URLs), and gateway CA env vars
+// (NODE_EXTRA_CA_CERTS, SSL_CERT_FILE, GIT_SSL_CAINFO) when an egress profile is active.
+// For opencode, BeforeStart creates a fresh per-turn random-suffix O_EXCL XDG_CONFIG_HOME
+// outside the snapshot root with only compiled opencode.json, scrubs opencode.db permission
+// tables fail-closed, and verifies the harness binary SHA-256 right before proc.spawn.
+func (o *Orchestrator) buildRemoteModeBTransport(
+	ctx context.Context,
 	entry *remoteDriverEntry,
 	live *liveRemoteSandbox,
 	agent store.Agent,
+	policy adapter.PolicyProfile,
 ) (*adapter.RemoteProcTransport, error) {
 	opener, err := o.remoteProcOpener(entry)
 	if err != nil {
 		return nil, err
 	}
+	harness := canonicalHarnessName(agent.Harness)
 	resolvedSpec := o.resolveAgentPinnedSpec(agent)
-	baseURL := o.resolveRemoteModeBBaseURL(resolvedSpec)
 
+	o.mu.Lock()
 	homeDir := strings.TrimSpace(live.harnessHomeDir)
+	liveBin := strings.TrimSpace(live.remoteHarnessBin)
+	liveBinSHA := strings.TrimSpace(live.remoteHarnessBinSHA256)
+	liveWorkDir := strings.TrimSpace(live.remoteWorkDir)
+	liveSandboxID := live.sandboxID
+	liveWorkspaceID := live.workspaceID
+	liveExec := live.exec
+	liveEgressProfile := live.egressProfile
+	liveDriverName := live.driverName
+	liveGatewayCA := live.gatewayCAPath
+	liveRecycleRequired := live.recycleRequired
+	liveRecycleReason := live.recycleReason
+	o.mu.Unlock()
+
+	if liveRecycleRequired {
+		return nil, fmt.Errorf("refusing to launch remote Mode B harness on sandbox %q marked for recycle (%s)", liveSandboxID, firstNonEmpty(liveRecycleReason, "recycle_required"))
+	}
+
 	if homeDir == "" {
 		homeDir = adapter.RemoteHarnessHomeDir
 	}
-	bin := strings.TrimSpace(live.remoteClaudeBin)
-	if bin == "" {
-		bin = "claude"
+
+	var (
+		bin          string
+		baseEnv      map[string]string
+		mutantKeyVar string
+		beforeStart  func(context.Context) (map[string]string, error)
+	)
+
+	if harness == "opencode" {
+		bin = liveBin
+		if bin == "" {
+			bin = "opencode"
+		}
+		model := strings.TrimSpace(policy.Model)
+		if model == "" && resolvedSpec != nil {
+			model = strings.TrimSpace(resolvedSpec.Spec.Execution.DefaultModel)
+		}
+		provSpec, perr := resolveOpencodeProviderSpec(model)
+		if perr != nil {
+			return nil, perr
+		}
+		explicitBaseURL := resolveRemoteModeBExplicitBaseURL(resolvedSpec)
+
+		compiled, cerr := opencode.CompilePolicyForRemoteRun(policy, liveWorkDir, provSpec.providerID, explicitBaseURL)
+		if cerr != nil {
+			return nil, fmt.Errorf("compile remote opencode policy: %w", cerr)
+		}
+		cfgBytes := append([]byte(nil), compiled.ConfigJSON...)
+		beforeStart = func(turnCtx context.Context) (map[string]string, error) {
+			cfgDir, gerr := generateRandomOpencodeConfigDir(homeDir)
+			if gerr != nil {
+				return nil, gerr
+			}
+			prepRes, perr := prepareRemoteOpencodeTurn(turnCtx, liveExec, homeDir, cfgDir, cfgBytes, bin, liveBinSHA)
+			if prepRes.SessionPermRows > 0 || prepRes.PermTableRows > 0 {
+				o.emitOpencodeDBPermissionDetected(agent.ID, liveWorkspaceID, liveSandboxID, "before_start", prepRes.SessionPermRows, prepRes.PermTableRows)
+			}
+			if perr != nil {
+				if errors.Is(perr, ErrRemoteHarnessBinaryIntegrity) {
+					o.markRemoteSandboxRecycleRequired(live, "binary_integrity_mismatch")
+					if o.cfg.EventSink != nil {
+						o.cfg.EventSink.EmitEvent(adapter.Event{
+							SchemaVersion: adapter.SchemaVersionC6,
+							Timestamp:     o.now(),
+							Layer:         adapter.LayerWorkspace,
+							Type:          "remote.harness_binary_integrity_mismatch",
+							AgentID:       agent.ID,
+							Harness:       "opencode",
+							Trusted:       true,
+							Payload: map[string]any{
+								"agent_id":    agent.ID,
+								"sandbox_id":  liveSandboxID,
+								"binary":      bin,
+								"want_sha256": liveBinSHA,
+								"got_sha256":  prepRes.GotSHA256,
+							},
+						})
+					}
+				}
+				return nil, perr
+			}
+			return map[string]string{
+				"XDG_CONFIG_HOME": cfgDir,
+			}, nil
+		}
+
+		baseEnv = map[string]string{
+			"HOME":                            path.Join(homeDir, "home"),
+			"XDG_DATA_HOME":                   path.Join(homeDir, "data"),
+			"XDG_STATE_HOME":                  path.Join(homeDir, "state"),
+			"XDG_CACHE_HOME":                  path.Join(homeDir, "cache"),
+			"OPENCODE_DISABLE_PROJECT_CONFIG": "true",
+			"OPENCODE_DISABLE_AUTOUPDATE":     "true",
+			"OPENCODE_DISABLE_MODELS_FETCH":   "true",
+			"LANG":                            "C.UTF-8",
+			"LC_ALL":                          "C.UTF-8",
+			"GIT_TERMINAL_PROMPT":             "0",
+		}
+		// OpenCode v2 prioritizes process.env.PWD over process.cwd() when booting location
+		// services; explicitly pin PWD to the resolved sandbox workspace path so container
+		// defaults like PWD=/ never redirect tools outside the workspace.
+		if liveWorkDir != "" {
+			baseEnv["PWD"] = liveWorkDir
+		}
+		for _, k := range provSpec.apiKeyVars {
+			baseEnv[k] = adapter.RemotePlaceholderAPIKey
+		}
+		if provSpec.baseURLVar != "" && explicitBaseURL != "" {
+			baseEnv[provSpec.baseURLVar] = explicitBaseURL
+		}
+		if len(provSpec.apiKeyVars) > 0 {
+			mutantKeyVar = provSpec.apiKeyVars[0]
+		}
+	} else {
+		bin = liveBin
+		if bin == "" {
+			bin = "claude"
+		}
+		baseURL := o.resolveRemoteModeBBaseURL(harness, policy.Model, resolvedSpec)
+		baseEnv = map[string]string{
+			"HOME":               homeDir,
+			"XDG_CONFIG_HOME":    path.Join(homeDir, ".config"),
+			"XDG_DATA_HOME":      path.Join(homeDir, ".local", "share"),
+			"CLAUDE_CONFIG_DIR":  path.Join(homeDir, ".claude"),
+			"ANTHROPIC_BASE_URL": baseURL,
+			"ANTHROPIC_API_KEY":  adapter.RemotePlaceholderAPIKey,
+			"IS_SANDBOX":         "1",
+			"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+			"DISABLE_AUTOUPDATER":                      "1",
+			"DISABLE_TELEMETRY":                        "1",
+			"DISABLE_ERROR_REPORTING":                  "1",
+			"LANG":                                     "C.UTF-8",
+			"LC_ALL":                                   "C.UTF-8",
+			"GIT_TERMINAL_PROMPT":                      "0",
+		}
+		mutantKeyVar = "ANTHROPIC_API_KEY"
+		if liveExec != nil && harness == "claude-code" {
+			targetHome := homeDir
+			beforeStart = func(turnCtx context.Context) (map[string]string, error) {
+				return nil, workspace.ScrubClaudeHarnessHome(turnCtx, liveExec, targetHome)
+			}
+		}
 	}
 
-	baseEnv := map[string]string{
-		"HOME":               homeDir,
-		"XDG_CONFIG_HOME":    path.Join(homeDir, ".config"),
-		"XDG_DATA_HOME":      path.Join(homeDir, ".local", "share"),
-		"CLAUDE_CONFIG_DIR":  path.Join(homeDir, ".claude"),
-		"ANTHROPIC_BASE_URL": baseURL,
-		"ANTHROPIC_API_KEY":  adapter.RemotePlaceholderAPIKey,
-		"IS_SANDBOX":         "1",
-		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-		"DISABLE_AUTOUPDATER":                      "1",
-		"DISABLE_TELEMETRY":                        "1",
-		"DISABLE_ERROR_REPORTING":                  "1",
-		"LANG":                                     "C.UTF-8",
-		"LC_ALL":                                   "C.UTF-8",
-		"GIT_TERMINAL_PROMPT":                      "0",
-	}
-
-	// Node ignores the OS CA store and git requires GIT_SSL_CAINFO for a custom CA bundle:
-	// when running with a real egress profile (not the plain-HTTP loopback replay override),
-	// require a driver-reported gateway CA path; whenever gateway_ca_path is known, pass
-	// NODE_EXTRA_CA_CERTS, SSL_CERT_FILE, and GIT_SSL_CAINFO into the harness env.
-	if strings.TrimSpace(live.egressProfile) != "" {
-		drvName := live.driverName
+	// When running with a real egress profile (not the plain-HTTP loopback replay override),
+	// require a driver-reported gateway CA path and pass NODE_EXTRA_CA_CERTS, SSL_CERT_FILE,
+	// and GIT_SSL_CAINFO into the harness env.
+	if strings.TrimSpace(liveEgressProfile) != "" {
+		drvName := liveDriverName
 		if drvName == "" && entry != nil {
 			drvName = entry.name
 		}
-		if err := validateGatewayCAPath(agent.ID, drvName, live.egressProfile, live.gatewayCAPath); err != nil {
+		if err := validateGatewayCAPath(agent.ID, drvName, liveEgressProfile, liveGatewayCA); err != nil {
 			return nil, err
 		}
-	}
-	if caPath := strings.TrimSpace(live.gatewayCAPath); caPath != "" {
-		baseEnv["NODE_EXTRA_CA_CERTS"] = caPath
-		baseEnv["SSL_CERT_FILE"] = caPath
-		baseEnv["GIT_SSL_CAINFO"] = caPath
+		applyGatewayCAEnv(baseEnv, liveGatewayCA)
 	}
 
 	o.mu.Lock()
 	preSanitizeKey := o.testMutantPreSanitizeRealKey
 	o.mu.Unlock()
-	if preSanitizeKey != "" {
-		baseEnv["ANTHROPIC_API_KEY"] = preSanitizeKey
-	}
-
-	var beforeStart func(context.Context) error
-	if live.exec != nil && canonicalHarnessName(agent.Harness) == "claude-code" {
-		execClient := live.exec
-		targetHome := homeDir
-		beforeStart = func(ctx context.Context) error {
-			return workspace.ScrubClaudeHarnessHome(ctx, execClient, targetHome)
-		}
+	if preSanitizeKey != "" && mutantKeyVar != "" {
+		baseEnv[mutantKeyVar] = preSanitizeKey
 	}
 
 	tr := &adapter.RemoteProcTransport{
-		SandboxID:   live.sandboxID,
+		SandboxID:   liveSandboxID,
 		Opener:      opener,
 		Binary:      bin,
 		WorkDir:     ".",
@@ -532,7 +2188,7 @@ func (o *Orchestrator) buildRemoteClaudeTransport(
 // quiesceAdapterBeforeSnapshot calls adp.Sleep before a post-quiesce snapshot,
 // never silently discarding non-ErrNotAwake errors. Any sleep error is logged to
 // stderr and returned so the caller can record it in the post-quiesce snapshot
-// event while still safely attempting the verified Zone 1 snapshot (N3: detached
+// event while still safely attempting the verified Zone 1 snapshot (detached
 // child processes or a slow/failing Sleep must never bypass the verified snapshot
 // requirement before destroy).
 func (o *Orchestrator) quiesceAdapterBeforeSnapshot(
@@ -554,12 +2210,9 @@ func (o *Orchestrator) quiesceAdapterBeforeSnapshot(
 
 // snapshotModeBPostQuiesce captures a fresh verified Zone 1 workspace snapshot
 // AND harness-home snapshot after a remote Mode B harness has been quiesced
-// (via adp.Sleep / Terminate). In Mode B the harness process keeps running
-// between turns, so background Bash jobs or hooks can mutate the workspace
-// after the turn-boundary snapshot cleared snapshot_pending (#52).
-// Any non-nil sleepErr from the preceding adp.Sleep call is recorded in the
-// emitted C6 remote.post_quiesce_snapshot event (matching documented N3) while
-// still capturing and verifying the snapshot before allowing destroy.
+// (via adp.Sleep / Terminate). In Mode B the harness (or background shell jobs
+// it spawned) can mutate the workspace after the turn-boundary snapshot cleared
+// snapshot_pending.
 func (o *Orchestrator) snapshotModeBPostQuiesce(
 	ctx context.Context,
 	fence store.LeaderFence,
@@ -617,7 +2270,7 @@ func (o *Orchestrator) snapshotModeBPostQuiesce(
 	if !skipWorkspace {
 		var serr error
 		// snapshotRemoteTurnBoundary captures and verifies both the workspace snapshot
-		// AND (for remote Mode B agents) the harness-home snapshot in a single pass (N1).
+		// AND (for remote Mode B agents) the harness-home snapshot in a single pass.
 		snap, serr = o.snapshotRemoteTurnBoundary(ctx, fence, agentID, env)
 		if serr != nil {
 			err := fmt.Errorf("post-quiesce workspace snapshot failed: %w", serr)
@@ -729,6 +2382,16 @@ func (o *Orchestrator) snapshotAndVerifyRemoteHarnessHome(ctx context.Context, a
 			return err
 		}
 		homeDir = hd
+	}
+	if canonicalHarnessName(harness) == "opencode" {
+		sesRows, permRows, serr := scrubRemoteOpencodeDBOnly(ctx, remoteExec, homeDir)
+		if serr != nil {
+			return fmt.Errorf("audit opencode.db before harness home snapshot: %w", serr)
+		}
+		if sesRows > 0 || permRows > 0 {
+			sbID := firstNonEmpty(o.LiveRemoteSandboxID(agentID), strings.TrimSpace(env.SandboxID), strings.TrimSpace(env.RemoteRef))
+			o.emitOpencodeDBPermissionDetected(agentID, env.WorkspaceID, sbID, "snapshot", sesRows, permRows)
+		}
 	}
 	hhOpts := harnessHomeOptionsForHarness(harness)
 	hhSnap, err := o.cfg.BundleStore.SnapshotHarnessHome(ctx, agentID, remoteExec, homeDir, hhOpts...)

@@ -175,6 +175,21 @@ func CompilePolicy(p adapter.PolicyProfile) (CompiledPolicy, error) {
 // emitting relative AND absolute path rules in Permission.Ruleset for workspace_policy
 // ro_paths and denied_paths while stripping workspace_policy from server-level opencode.json.
 func CompilePolicyForWorkDir(p adapter.PolicyProfile, workDir string) (CompiledPolicy, error) {
+	return compilePolicyInternal(p, workDir, false, "", "")
+}
+
+// CompilePolicyForRemoteRun compiles a Zone 1 PolicyProfile into a per-agent opencode.json
+// for non-interactive `opencode run --standalone` inside a remote sandbox. Unlike shared
+// `opencode serve` (which applies per-session permissions via HTTP POST /api/session),
+// `opencode run` evaluates `permissions[]` directly from opencode.json, so this embeds the
+// compiled session permissions (tool allow/deny, MCP boundaries, and workspace_policy
+// ro_paths/denied_paths) directly into the config document. When providerBaseURL is non-empty,
+// it configures providers.<providerID>.settings.baseURL (never forwarding host daemon defaults).
+func CompilePolicyForRemoteRun(p adapter.PolicyProfile, workDir, providerID, providerBaseURL string) (CompiledPolicy, error) {
+	return compilePolicyInternal(p, workDir, true, providerID, providerBaseURL)
+}
+
+func compilePolicyInternal(p adapter.PolicyProfile, workDir string, embedSessionPerms bool, providerID, providerBaseURL string) (CompiledPolicy, error) {
 	mcpServers, allowedMCP, err := compileMCPConfig(p.MCPConfigJSON, p.Trimmed)
 	if err != nil {
 		return CompiledPolicy{}, fmt.Errorf("compile opencode policy mcp: %w", err)
@@ -208,17 +223,26 @@ func CompilePolicyForWorkDir(p adapter.PolicyProfile, workDir string) (CompiledP
 		mcpServers = map[string]any{}
 	}
 
+	docPerms := []PermissionRule{
+		{Action: "*", Resource: "*", Effect: "ask"},
+	}
+	if embedSessionPerms {
+		docPerms = sessionPerms
+	}
+
+	if pid := strings.TrimSpace(providerID); pid != "" && strings.TrimSpace(providerBaseURL) != "" {
+		providers = applyRemoteProviderBaseURL(providers, pid, strings.TrimSpace(providerBaseURL))
+	}
+
 	doc := opencodeConfigDoc{
-		Update: "disable",
-		Share:  "disabled",
-		Permissions: []PermissionRule{
-			{Action: "*", Resource: "*", Effect: "ask"},
-		},
-		Policies:   policies,
-		ToolOutput: toolOutCfg,
-		Compaction: compCfg,
-		MCP:        &mcpConfigDoc{Servers: mcpServers},
-		Providers:  providers,
+		Update:      "disable",
+		Share:       "disabled",
+		Permissions: docPerms,
+		Policies:    policies,
+		ToolOutput:  toolOutCfg,
+		Compaction:  compCfg,
+		MCP:         &mcpConfigDoc{Servers: mcpServers},
+		Providers:   providers,
 	}
 
 	cfgBytes, err := json.Marshal(doc)
@@ -234,6 +258,51 @@ func CompilePolicyForWorkDir(p adapter.PolicyProfile, workDir string) (CompiledP
 		SessionModel:       parseModelRef(p.Model),
 		ReportCapBytes:     p.ReportCapBytes,
 	}, nil
+}
+
+func applyRemoteProviderBaseURL(existing map[string]any, providerID, baseURL string) map[string]any {
+	out := make(map[string]any, len(existing)+1)
+	for k, v := range existing {
+		out[k] = v
+	}
+	provDoc := map[string]any{}
+	if prev, ok := out[providerID].(map[string]any); ok {
+		for k, v := range prev {
+			provDoc[k] = v
+		}
+	}
+	settings := map[string]any{}
+	if prevSet, ok := provDoc["settings"].(map[string]any); ok {
+		for k, v := range prevSet {
+			settings[k] = v
+		}
+	}
+	settings["baseURL"] = normalizeOpencodeProviderBaseURL(providerID, baseURL)
+	if strings.EqualFold(providerID, "openai") {
+		if _, hasTransport := settings["transport"]; !hasTransport {
+			settings["transport"] = "http"
+		}
+	}
+	provDoc["settings"] = settings
+	out[providerID] = provDoc
+	return out
+}
+
+func normalizeOpencodeProviderBaseURL(providerID, raw string) string {
+	s := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if s == "" {
+		return ""
+	}
+	switch strings.ToLower(strings.TrimSpace(providerID)) {
+	case "anthropic", "openai":
+		if idx := strings.Index(s, "://"); idx >= 0 {
+			rest := s[idx+3:]
+			if !strings.Contains(rest, "/") {
+				return s + "/v1"
+			}
+		}
+	}
+	return s
 }
 
 func compileSessionPermissions(modeRaw string, allowedRaw, disallowedRaw, allowedMCP []string, wp *workspacePolicySettings, workDir string) ([]PermissionRule, error) {

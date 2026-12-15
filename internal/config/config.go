@@ -673,16 +673,18 @@ type SandboxDriverConfig struct {
 	// AllowLoopbackReplay permits remote Mode B without an egress_profile ONLY when
 	// the agent's provider_base_url points strictly to an in-sandbox loopback HTTP server
 	// (e.g. http://127.0.0.1:<port>) for credential-free scripted replay proofs/tests.
-	AllowLoopbackReplay  bool   `toml:"allow_loopback_replay"`
-	RemoteClaudeBinary   string `toml:"remote_claude_binary"`
-	DefaultClaudeVersion string `toml:"default_claude_version"`
-	EgressProfile        string `toml:"egress_profile"`
-	KeepaliveInterval    string `toml:"keepalive_interval"`
-	KeepaliveTimeout     string `toml:"keepalive_timeout"`
-	MaxMissedKeepalives  int    `toml:"max_missed_keepalives"`
-	PollInterval         string `toml:"poll_interval"`
-	StatusTimeout        string `toml:"status_timeout"`
-	RejectSecretEnv      bool   `toml:"reject_secret_env"`
+	AllowLoopbackReplay    bool   `toml:"allow_loopback_replay"`
+	RemoteClaudeBinary     string `toml:"remote_claude_binary"`
+	DefaultClaudeVersion   string `toml:"default_claude_version"`
+	RemoteOpencodeBinary   string `toml:"remote_opencode_binary"`
+	DefaultOpencodeVersion string `toml:"default_opencode_version"`
+	EgressProfile          string `toml:"egress_profile"`
+	KeepaliveInterval      string `toml:"keepalive_interval"`
+	KeepaliveTimeout       string `toml:"keepalive_timeout"`
+	MaxMissedKeepalives    int    `toml:"max_missed_keepalives"`
+	PollInterval           string `toml:"poll_interval"`
+	StatusTimeout          string `toml:"status_timeout"`
+	RejectSecretEnv        bool   `toml:"reject_secret_env"`
 }
 
 // EffectiveMinIsolation returns the driver's normalized minimum isolation level,
@@ -818,6 +820,11 @@ func (s SandboxConfig) Validate() error {
 		if cv := strings.TrimSpace(drv.DefaultClaudeVersion); cv != "" {
 			if !isPinnedSemver(cv) {
 				return fmt.Errorf("sandbox.drivers[%q]: default_claude_version %q must be an exact pinned semver (e.g. 2.1.72)", name, cv)
+			}
+		}
+		if ov := strings.TrimSpace(drv.DefaultOpencodeVersion); ov != "" {
+			if !isPinnedSemver(ov) {
+				return fmt.Errorf("sandbox.drivers[%q]: default_opencode_version %q must be an exact pinned semver (e.g. 2.2.6)", name, ov)
 			}
 		}
 

@@ -165,6 +165,8 @@ At daemon startup (`yoke serve`), yoke validates `[sandbox]` and statically chec
 | `allow_loopback_replay` | `false` | Opt in to running remote Mode B without an `egress_profile` strictly when `execution.provider_base_url` is an in-sandbox loopback HTTP URL (`http://127.0.0.1:<port>`) for credential-free replay testing |
 | `remote_claude_binary` | `"claude"` | Binary name or path checked first inside remote sandboxes for Mode B `claude-code` |
 | `default_claude_version` | unset | Optional default exact pinned semver for `@anthropic-ai/claude-code` when a spec omits `execution.harness_version` |
+| `remote_opencode_binary` | `"opencode"` | Binary name or path checked first inside remote sandboxes for Mode B `opencode` |
+| `default_opencode_version` | unset | Optional default exact pinned semver for `@opencode/cli` (installed via the platform-specific `@opencode/cli-linux-<arch>` package with `--ignore-scripts`) when a spec omits `execution.harness_version` |
 | `egress_profile` | unset | Default named egress profile passed on sandbox creation when neither the spawn request nor the agent spec specifies one; requires `named_egress_profiles`, fails closed if unknown, persists across wake/rehydrate/auto-retry, and is verified on daemon-crash reattach (mismatch marks the environment `degraded`; profile edits while sleeping apply on next create) |
 | `keepalive_interval` | driver default | Interval for driver keepalive pings (Go duration string, e.g. `"30s"`) |
 | `keepalive_timeout` | driver default | Timeout for each keepalive ping (Go duration string, e.g. `"10s"`) |

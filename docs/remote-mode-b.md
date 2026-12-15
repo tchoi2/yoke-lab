@@ -1,72 +1,89 @@
-# Remote Mode B (Claude Code)
+# Remote Mode B (Claude Code and OpenCode)
 
-yoke runs Mode B (`claude-code`) managed agents inside remote `I3`/`I4` sandboxes without forking the adapter. The host keeps the adapter, state machine, event pipeline, and Zone 1 snapshot stores; the harness process itself runs inside the remote sandbox over `proc.spawn`.
+yoke runs Mode B managed agents (`claude-code` and `opencode`) inside remote `I3`/`I4` sandboxes without forking the adapters. The host keeps the adapter, state machine, event pipeline, and Zone 1 snapshot stores; the harness process itself runs inside the remote sandbox over `proc.spawn`.
 
 ## HarnessTransport seam
 
 `internal/adapter` defines `HarnessTransport` (`Start`, `Stdin`, `Stdout`, `Stderr`, `Signal`, `Kill`, `Wait`, `Close`) with two implementations:
 
-- **`LocalTransport` (`internal/adapter/claudecode`)**: wraps the local jailed OS sandbox (`bwrap` + egress broker) or local process-group `exec.Cmd` launch with unchanged local behaviour.
+- **Local execution**: `claudecode` uses `LocalTransport` (jailed OS sandbox or local process-group `exec.Cmd`), and `opencode` uses its local authenticated HTTP/SSE `opencode serve` path with unchanged local behaviour.
 - **`RemoteProcTransport` (`internal/adapter`)**: launches the harness inside a remote sandbox via `proc.spawn`, streaming binary-safe NDJSON stdio and signals (`INT`, `TERM`, `KILL`) over the driver connection.
 
-`claude-code` (`stream-json` over stdio) runs unchanged across both transports, including mid-turn steer (`mode=steer`), fenced interrupt (`control_request` with `SIGINT` escalation), permission prompts, and `--resume`.
+Process models over `RemoteProcTransport`:
+
+- **`claude-code`**: runs `claude` in `stream-json` stdio mode across both transports, including mid-turn steer (`mode=steer`), fenced interrupt (`control_request` with `SIGINT` escalation), permission prompts, and `--resume`.
+- **`opencode`**: runs one non-interactive `opencode run --standalone --format json --session <ses_...>` process per turn over stdio (prompt delivered over stdin), resuming sessions across turns and across sleep/wake by session ID. yoke never runs `opencode serve` or exposes an HTTP bridge inside remote sandboxes. Interrupt sends `proc.kill` (`KILL`) to the remote process group (`<= 1s`). Mid-turn `mode=steer` is unsupported in remote per-turn stdio mode and returns `ErrUnsupportedCapability`.
 
 ## Capability, egress profile, and gateway CA gates
 
 Remote Mode B placement fails closed at spawn, wake, and rollover unless all of the following hold:
 
-1. **Driver `proc_spawn` capability**: the remote driver must advertise `capabilities.proc_spawn = true`. Drivers without it refuse `claude-code` with an unsupported remote harness error.
+1. **Driver `proc_spawn` capability**: the remote driver must advertise `capabilities.proc_spawn = true`. Drivers without it refuse `claude-code` and `opencode` with an unsupported remote harness error.
 2. **Egress profile required**: the agent must have a non-empty `egress_profile` (from `--egress-profile`, spec `execution.egress`, or driver `egress_profile`) that grants model access with gateway-injected credentials. Without an egress profile, yoke refuses spawn and wake with:
    `remote Mode B needs an egress profile that grants model access`
    yoke never falls back to placing a real provider API key in sandbox environment variables.
-3. **Gateway CA discovery (required for egress profiles)**: Claude Code runs on Node, which ignores the OS CA store, and `git` requires `GIT_SSL_CAINFO` to trust an egress gateway MITM CA bundle. When launching with an `egress_profile`, the driver must report the injected egress gateway CA bundle path in `effective_egress.gateway_ca_path` (yoke never hardcodes a CA path). yoke sets `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, and `GIT_SSL_CAINFO` to that path in the remote harness environment (and in fallback `npm` installs), and also sets `GIT_SSL_CAINFO` on Mode A remote `exec` and interactive shell (`pty.open`) sessions whenever `effective_egress.gateway_ca_path` is reported. If a Mode B launch with an `egress_profile` receives an empty or invalid `gateway_ca_path`, launch fails closed with an actionable error.
+3. **Gateway CA discovery (required for egress profiles)**: Node, OpenCode, and git clients inside sandboxes require explicit CA configuration to trust an egress gateway CA. When launching with an `egress_profile`, the driver must report the injected egress gateway CA bundle path in `effective_egress.gateway_ca_path` (yoke never hardcodes a CA path). yoke sets `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, and `GIT_SSL_CAINFO` to that path in the remote harness environment (and in fallback `npm` installs), and also sets `GIT_SSL_CAINFO` on Mode A remote `exec` and interactive shell (`pty.open`) sessions whenever `effective_egress.gateway_ca_path` is reported. If the driver reports an empty or invalid `gateway_ca_path`, launch fails closed with an actionable error.
 4. **Loopback replay opt-in (testing only)**: setting `allow_loopback_replay = true` on a `[[sandbox.drivers]]` entry permits omitting `egress_profile` (and does not require `gateway_ca_path`) strictly when `execution.provider_base_url` is a loopback HTTP URL (`http://127.0.0.1:<port>`, `http://[::1]:<port>`, or `http://localhost:<port>`) pointing at a scripted replay server running inside the same sandbox. Non-loopback URLs still require an egress profile.
 
 ## Zero-credential remote environment
 
-`RemoteProcTransport` never inherits host `os.Environ()` and strips host API keys, control-plane authority variables, and host home paths before overlaying transport-enforced variables:
+`RemoteProcTransport` never inherits host `os.Environ()` and strips host API keys, control-plane authority variables, `OPENCODE_CONFIG*` overrides, and host home/XDG paths before overlaying transport-enforced variables:
 
-- `ANTHROPIC_BASE_URL`: resolved strictly from spec `execution.provider_base_url`, defaulting to `https://api.anthropic.com`. The host daemon's `anthropic_base` setting is never forwarded into remote sandboxes.
-- `ANTHROPIC_API_KEY=yoke-placeholder`: non-secret placeholder overwritten by the sandbox egress gateway on outbound model requests.
-- `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, and `GIT_SSL_CAINFO`: set to the driver-reported `effective_egress.gateway_ca_path` whenever an `egress_profile` is active (or whenever the driver reports a non-empty `gateway_ca_path`). Mode A remote `exec` and interactive shell (`pty.open`) sessions also receive `GIT_SSL_CAINFO` whenever `gateway_ca_path` is non-empty.
-- `IS_SANDBOX=1`: informs Claude Code it is executing inside an isolated `I3`/`I4` sandbox when container images run as UID 0.
-- `HOME=/tmp/.yoke/home` (plus `CLAUDE_CONFIG_DIR`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME` strictly beneath it).
-- Telemetry and auto-update disabled via Claude Code's documented environment variables:
-  - `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`
-  - `DISABLE_AUTOUPDATER=1`
-  - `DISABLE_TELEMETRY=1`
-  - `DISABLE_ERROR_REPORTING=1`
+- **Placeholder keys only**: the active provider API key env var (for `claude-code`: `ANTHROPIC_API_KEY`; for `opencode`: the configured model's provider env var such as `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GOOGLE_GENERATIVE_AI_API_KEY`/`GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `GROQ_API_KEY`, `MISTRAL_API_KEY`, `XAI_API_KEY`, `DEEPSEEK_API_KEY`, `TOGETHER_API_KEY`, or `FIREWORKS_API_KEY`) is set strictly to the non-secret literal `yoke-placeholder`, which the sandbox egress gateway overwrites on outbound model requests. Every other value fails closed with `ErrSecretRejected`.
+- **Base URL isolation**: base URLs come strictly from spec `execution.provider_base_url` or the provider's public default. Host daemon base URLs (`anthropic_base`, `OPENAI_BASE_URL`, etc.) are never forwarded into remote sandboxes. For `opencode`, an explicit `provider_base_url` is written into `providers.<provider>.settings.baseURL` in compiled `opencode.json`.
+- **Gateway CA**: `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, and `GIT_SSL_CAINFO` are set to the driver-reported `effective_egress.gateway_ca_path` whenever an `egress_profile` is active (or whenever the driver reports a non-empty `gateway_ca_path`). Mode A remote `exec` and interactive shell (`pty.open`) sessions also receive `GIT_SSL_CAINFO` whenever `gateway_ca_path` is non-empty.
+- **Claude Code specifics**:
+  - `IS_SANDBOX=1`
+  - `HOME=/tmp/.yoke/home` (plus `CLAUDE_CONFIG_DIR`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME` strictly beneath it)
+  - `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, `DISABLE_AUTOUPDATER=1`, `DISABLE_TELEMETRY=1`, `DISABLE_ERROR_REPORTING=1`
+- **OpenCode specifics**:
+  - `HOME=/tmp/.yoke/home/home`, `XDG_DATA_HOME=/tmp/.yoke/home/data`, `XDG_STATE_HOME=/tmp/.yoke/home/state`, `XDG_CACHE_HOME=/tmp/.yoke/home/cache`
+  - `XDG_CONFIG_HOME=/tmp/.yoke/opencode-cfg-<random>` (strictly **outside** the `/tmp/.yoke/home` harness-home snapshot root, created with a fresh cryptographic random suffix and `O_EXCL` mkdir semantics before every turn)
+  - `OPENCODE_DISABLE_PROJECT_CONFIG=true`, `OPENCODE_DISABLE_AUTOUPDATE=true`, `OPENCODE_DISABLE_MODELS_FETCH=true`
+  - **Per-turn config isolation, harness-home scrub, DB permission scrub, and binary integrity tripwire**: yoke compiles the per-session permission ruleset (`permissions[]`, including tool allow/deny, MCP boundaries, and `workspace_policy` `ro_paths`/`denied_paths`) into `opencode.json`. Before **every** turn, yoke:
+    1. Symlink-safely scrubs `/tmp/.yoke/home` to retain only allowlisted SQLite files (`data/opencode/opencode.db`, `opencode.db-wal`, `opencode.db-shm`), wiping `data/opencode/snapshot/` (OpenCode's undo-snapshot git repo), `state/`, `home/`, `cache/`, and any other unallowlisted paths, and fails closed if `opencode.db`, `opencode.db-wal`, or `opencode.db-shm` is a symlink or non-regular file.
+    2. Cleans up prior per-turn config directories (without following symlinks) and creates a fresh random `/tmp/.yoke/opencode-cfg-<random>` directory with `O_EXCL` semantics containing **only** compiled `opencode.json` (`0600`), failing cleanly on `EEXIST`. A same-UID process can still find the random config dir; the random name only defeats planting at a fixed path.
+    3. Scrubs persisted permission grants in `/tmp/.yoke/home/data/opencode/opencode.db` (`UPDATE session_v2 SET permission = NULL; DELETE FROM permission;`), failing closed if the database exists and scrubbing fails or required schema tables/columns are missing. Snapshot capture also audits and scrubs these tables and emits `remote.harness_home_permission_state_detected` if non-empty rows are found.
+    4. Verifies the SHA-256 of `realpath(bin)` immediately after config creation and before `proc.spawn`, failing closed if the baseline is missing or mismatched and recycling the sandbox on mismatch. Note: this check is a **tripwire**, not a security guarantee against a compromised in-sandbox process running under the same UID (there is a hash-then-exec TOCTOU window, and if an image ships the `opencode-ai` npm wrapper script instead of linking directly to the platform binary, `realpath(bin)` hashes the wrapper script rather than the resolved platform binary).
+- **Sandbox-lifetime policy boundary, recycle on tightening, and reattach recycle**: within a single sandbox lifetime, an agent that has executed shell commands controls everything owned by its UID inside the sandbox (including lingering background jobs, which Mode B deliberately preserves across turns). In-sandbox harness policy enforcement is therefore only as strong as the **loosest earlier turn** in that sandbox lifetime. Whenever a new turn's effective policy is strictly tighter than any earlier turn in the same sandbox (for example, newly denied tools, narrowed allowed tools, `plan` mode enabled, or narrowed workspace paths) -- or whenever a persisted Mode B sandbox (`claude-code` or `opencode`) is reattached after a daemon restart with unknown prior policy history and binary state -- yoke quiesces the harness, captures a verified post-quiesce workspace and allowlisted harness-home snapshot, destroys the sandbox (killing all lingering background processes), and wakes into a fresh sandbox (taking a fresh binary SHA-256 baseline) before running the turn. Real security enforcement comes from the sandbox boundary itself, the egress gateway policy, the absence of real credentials in the sandbox, and host-side Zone 1 diff/promote gates.
 
 ## Harness installation and version pinning
 
 Remote Mode B follows an image-first policy:
 
-1. **Preinstalled image (preferred)**: yoke probes `claude --version` (or the driver's `remote_claude_binary`) inside the sandbox using a fresh temporary `HOME`. When `execution.harness_version` (or driver `default_claude_version`) is set, the installed version must match the exact pinned semver or launch fails closed.
-2. **Hardened pinned fallback install**: if the image lacks `claude`, yoke runs the install **before** rehydrating the agent-controlled harness home, using a fresh temporary `HOME`, distinct empty temporary `NPM_CONFIG_USERCONFIG` and `NPM_CONFIG_GLOBALCONFIG` files, explicit `--registry https://registry.npmjs.org/`, `--ignore-scripts`, `--no-audit`, and `--no-fund`, into `/tmp/.yoke/npm-global`, and verifies both installed `package.json` metadata and `--version` match `<pinned>`. Note: the fallback install pins the exact package version (not a tarball SHA-512 integrity hash); prebuilding a pinned image is preferred for strict supply-chain integrity.
+1. **Preinstalled image (preferred)**: yoke probes `claude --version` (or `remote_claude_binary`) or `opencode --version` (or `remote_opencode_binary`) inside the sandbox using a fresh temporary `HOME`. When `execution.harness_version` (or driver `default_claude_version` / `default_opencode_version`) is set, the installed version must match the exact pinned semver or launch fails closed.
+2. **Hardened pinned fallback install**: if the image lacks the binary, yoke runs the install **before** rehydrating the agent-controlled harness home, using a fresh temporary `HOME`, distinct empty temporary `NPM_CONFIG_USERCONFIG` and `NPM_CONFIG_GLOBALCONFIG` files, explicit `--registry https://registry.npmjs.org/`, `--ignore-scripts`, `--no-audit`, and `--no-fund`, into `/tmp/.yoke/npm-global`, and verifies both installed `package.json` metadata and `--version` match `<pinned>`:
+   - `claude-code`: installs `@anthropic-ai/claude-code@<pinned>`.
+   - `opencode`: detects sandbox architecture and libc (`x64`/`arm64`, `glibc`/`musl`) and installs the exact platform package `@opencode/cli-linux-<arch>@<pinned>` directly with `--ignore-scripts` (zero postinstall scripts), linking its `bin/opencode` into `/tmp/.yoke/npm-global/bin/opencode`.
+   - Note: fallback installs pin the exact package version (not a tarball SHA-512 integrity hash); prebuilding a pinned image is preferred for strict supply-chain integrity.
 3. **Unpinned installs refused**: missing versions, tags (`latest`, `next`), and semver ranges (`^`, `~`, `*`) are rejected.
 
 ## Isolated harness home snapshot and rehydrate
 
-Each remote Mode B agent gets a fresh, per-agent harness home at `/tmp/.yoke/home` inside its sandbox. It is never seeded from the host's `~/.claude` and is never shared across agents.
+Each remote Mode B agent gets a fresh, per-agent harness home at `/tmp/.yoke/home` inside its sandbox. It is never seeded from the host's `~/.claude` or `~/.config/opencode` and is never shared across agents.
 
 - **Strict allowlist for Claude Code**: for `claude-code`, both Zone 1 snapshotting (`SnapshotHarnessHome`) and sandbox rehydration (`InitOrRehydrateHarnessHome`) enforce a strict allowlist that retains **only** regular `*.jsonl` files at any depth under `.claude/projects/<project>/` (and their real directory ancestors). All configuration, extension, auto-memory (`memory/MEMORY.md`), and symlink paths -- including `.claude/settings*.json`, `.claude.json`, `.claude/.claude.json`, `.claude/hooks/`, `.claude/agents/`, `.claude/plugins/`, `.claude/commands/`, `.claude/skills/`, and any symlinks or non-`.jsonl` files -- are excluded on both snapshot and rehydrate.
-- **Pre-launch symlink-safe scrub**: on every `claude-code` spawn or wake (including re-attached or restarted sandboxes), `RemoteProcTransport.BeforeStart` runs a symlink-safe scrub inside `/tmp/.yoke/home` using `lstat` (never following symlinks, and making read-only `0555`/`0400` directories and files writable before removal) to wipe `.claude.json`, `.claude/settings*.json`, `.claude/{hooks,agents,plugins,commands,skills}`, and every other non-allowlisted entry under `.claude/` before launching `claude` with `--setting-sources ""`, `--strict-mcp-config`, `--mcp-config '{"mcpServers":{}}'`, `--settings '{}'`, and `--disable-slash-commands`.
-- **Separate Zone 1 manifest root**: after each turn (and after graceful harness sleep), yoke captures `/tmp/.yoke/home` into its own content-addressed Zone 1 manifest root under `<data_dir>/remote-workspace-objects/harness-homes/<agent-id>/`. All sandbox-supplied SHA-256 digests are strictly validated as 64 lowercase hex characters, blobs are verified via `Lstat` + `O_NOFOLLOW` + bounded streaming reads, and restored modes mask setuid, setgid, and sticky bits. For non-allowlisted harnesses, transient tool caches under `HOME` (`.cache`, `.npm`, `.yarn`, `.pnpm-store`, `.bun`, `.cargo`, `.rustup`, `.m2`, `.gradle`, `go`, `node_modules`, `.local/share/uv`, `.local/share/virtualenv`, `.local/pipx`) are excluded so package builds do not exhaust the snapshot byte cap.
-- **No workspace bleed**: because the harness home is snapshotted outside the workspace git store, harness session files never appear in `yoke agents diff` or `yoke agents promote`.
-- **Safe rehydration across symlinks, read-only modes, and kind changes**: on wake into a fresh sandbox, yoke verifies and rehydrates the agent's Zone 1 harness home snapshot into `/tmp/.yoke/home` before starting `claude --resume <native_session_id>`. Rehydration replaces any conflicting pre-created directory, file, or symlink without following symlink targets, writes directories (`0700`) and files (`0600`) writable first, and applies final file modes and deepest-first directory modes (`0555`, `0400`, etc.) only after all writes complete.
-- **Destroy invariant and post-quiesce snapshots**: `snapshot_pending` is persisted before the turn begins. Because a Mode B harness remains running between turns (so background Bash jobs or hooks can write after the turn boundary), idle sleep, retire, rollover, daemon shutdown, and leader-acquire recovery never silently destroy a running Mode B sandbox on a stale turn-boundary snapshot: they quiesce the harness (`Sleep`), then capture and verify a fresh workspace snapshot plus harness-home snapshot before destroying. If no leader fence is held or snapshotting fails, the sandbox is preserved in degraded posture (or retire requires `--discard-unsnapshotted` and records `work_lost` explicitly). Note: on retire, once retirement commits, Zone 1 workspace and harness-home snapshots are cleaned up (promote before retiring if you want to keep changes); and depending on the underlying sandbox driver's signal RPC, detached child processes that escaped the harness process group may outlive harness `Sleep` until the sandbox itself is destroyed.
+- **Pre-launch symlink-safe scrub (Claude Code)**: on every `claude-code` spawn or wake (including re-attached or restarted sandboxes), `RemoteProcTransport.BeforeStart` runs a symlink-safe scrub inside `/tmp/.yoke/home` using `lstat` (never following symlinks, and making read-only `0555`/`0400` directories and files writable before removal) to wipe `.claude.json`, `.claude/settings*.json`, `.claude/{hooks,agents,plugins,commands,skills}`, and every other non-allowlisted entry under `.claude/` before launching `claude` with `--setting-sources ""`, `--strict-mcp-config`, `--mcp-config '{"mcpServers":{}}'`, `--settings '{}'`, and `--disable-slash-commands`.
+- **Strict allowlist for OpenCode**: for `opencode` (`HarnessHomeFilterOpencode`), both Zone 1 snapshotting (`SnapshotHarnessHome`, including the Python and Node in-sandbox walkers) and sandbox rehydration (`InitOrRehydrateHarnessHome`) enforce a strict allowlist that retains **only** regular SQLite session files `data/opencode/opencode.db`, `data/opencode/opencode.db-wal`, and `data/opencode/opencode.db-shm` (plus their real directory ancestors `data` and `data/opencode`). All other paths -- including `data/opencode/snapshot/` (OpenCode's undo-snapshot git repository), `state/`, `config/`, `home/`, `cache/`, and all symlinks -- are excluded on snapshot and rehydrate and scrubbed by `BeforeStart` before every turn.
+- **Separate Zone 1 manifest root**: after each turn (and after graceful harness sleep), yoke captures `/tmp/.yoke/home` into its own content-addressed Zone 1 manifest root under `<data_dir>/remote-workspace-objects/harness-homes/<agent-id>/`. All sandbox-supplied SHA-256 digests are strictly validated as 64 lowercase hex characters, blobs are verified via `Lstat` + `O_NOFOLLOW` + bounded streaming reads, and restored modes mask setuid, setgid, and sticky bits. For non-allowlisted harnesses, transient tool caches under `HOME` (`.cache`, `cache`, `.npm`, `.yarn`, `.pnpm-store`, `.bun`, `.cargo`, `.rustup`, `.m2`, `.gradle`, `go`, `node_modules`, `.local/share/uv`, `.local/share/virtualenv`, `.local/pipx`) are excluded so package builds do not exhaust the snapshot byte cap.
+- **No workspace bleed**: because the harness home is snapshotted outside the workspace git store, harness session files (`~/.claude` transcripts, OpenCode SQLite `data/opencode/opencode.db`) never appear in `yoke agents diff` or `yoke agents promote`.
+- **Safe rehydration across symlinks, read-only modes, and kind changes**: on wake into a fresh sandbox, yoke verifies and rehydrates the agent's Zone 1 harness home snapshot (`claude-code` allowlisted `.jsonl` transcripts only; OpenCode allowlisted `data/opencode/opencode.db{,-wal,-shm}` only) into `/tmp/.yoke/home` before starting the resumed session. For OpenCode, `BeforeStart` additionally scrubs non-allowlisted harness-home entries and `opencode.db` permission grants fail-closed, creates a fresh per-turn random `O_EXCL` `/tmp/.yoke/opencode-cfg-<random>` directory containing only yoke's compiled `opencode.json`, and verifies the harness binary SHA-256 before every turn. Rehydration replaces any conflicting pre-created directory, file, or symlink without following symlink targets, writes directories (`0700`) and files (`0600`) writable first, and applies final file modes and deepest-first directory modes (`0555`, `0400`, etc.) only after all writes complete.
+- **Destroy invariant and post-quiesce snapshots**: `snapshot_pending` is persisted before the turn begins. Because a Mode B harness (or background shell jobs spawned during a turn) can write after the turn boundary, idle sleep, retire, rollover, daemon shutdown, and leader-acquire recovery never silently destroy a running Mode B sandbox on a stale turn-boundary snapshot: they quiesce the harness (`Sleep`), then capture and verify a fresh workspace snapshot plus harness-home snapshot before destroying. If no leader fence is held or snapshotting fails, the sandbox is preserved in degraded posture (or retire requires `--discard-unsnapshotted` and records `work_lost` explicitly). Note: on retire, once retirement commits, Zone 1 workspace and harness-home snapshots are cleaned up (promote before retiring if you want to keep changes); and depending on the underlying sandbox driver's signal RPC, detached child processes that escaped the harness process group may outlive harness `Sleep` until the sandbox itself is destroyed.
 
 ## Usage accounting and budget enforcement
 
-Usage and cost are parsed from Claude Code's `stream-json` event stream and recorded on the agent and ledger for both local and remote Mode B:
+Usage and cost are parsed from the harness JSON event stream (`stream-json` for `claude-code`; `step_finish` events with exact `cost` and `tokens` for `opencode v2`) and recorded on the agent and ledger for both local and remote Mode B:
 
 - **Between turns**: before starting or waking a turn, yoke checks per-agent `budget_usd` and daemon `daily_budget_usd`. Once reached, subsequent turns fail closed permanently (`budget_blocked`) and are never auto-retried.
-- **Mid-turn overrun**: as multi-step `assistant` frames stream in during a turn, the `claudecode` adapter emits `usage.step` deltas tracking the maximum cost per `message.id` across partial streaming frames, and yoke interrupts the active turn (`budget.overrun` event) if the agent's budget is exceeded before the next step runs.
+- **Mid-turn overrun**: as multi-step frames stream in during a turn, both adapters emit `usage.step` deltas, and yoke interrupts/kills the active turn (`budget.overrun` event) if the agent's budget is exceeded before the next step runs.
+- **Untracked cost**: if `opencode run` reports non-zero token usage with zero cost (for example, an unpriced custom model), if a turn is killed mid-step before `step_finish` reports cost, or if a turn spawns subagents (whose model cost is not reported in the parent `opencode run` JSON stream), yoke records `cost_untracked = true` and never estimates cost or silently accounts partial/killed turns as complete `$0` spend.
 - **Limitations (honesty note)**:
   - Because the harness talks directly to the model endpoint, a single already-in-flight API request cannot be capped mid-response; enforcement stops any further steps within the turn and prevents subsequent turns.
-  - Because Mode B usage and cost are self-reported by the harness over `stream-json`, Mode B budgets are advisory against a hostile agent inside the sandbox. Authoritative cost metering requires metering at the egress gateway.
+  - Because Mode B usage and cost are self-reported by the harness over stdio JSON, Mode B budgets are advisory against a hostile agent inside the sandbox. Authoritative cost metering requires metering at the egress gateway.
 
-## Example AgentSpec for remote Mode B
+## Example AgentSpecs for remote Mode B
+
+### Claude Code
 
 ```toml
 api_version = "fabric.yoke/v1"
@@ -86,6 +103,33 @@ provider_base_url = "https://api.anthropic.com"
 
 [execution.workspace_policy]
 rw_paths = ["**"]
+
+[payload]
+permission_mode = "bypassPermissions"
+```
+
+### OpenCode
+
+```toml
+api_version = "fabric.yoke/v1"
+kind = "AgentSpec"
+
+[metadata]
+name = "remote-opencode"
+description = "Remote Mode B OpenCode worker"
+
+[execution]
+harnesses = ["opencode"]
+default_model = "openai/gpt-5.4"
+min_isolation = "I3"
+egress = "openai-model"
+harness_version = "2.2.6"
+provider_base_url = "https://api.openai.com/v1"
+
+[execution.workspace_policy]
+rw_paths = ["**"]
+ro_paths = ["docs"]
+denied_paths = ["secrets"]
 
 [payload]
 permission_mode = "bypassPermissions"

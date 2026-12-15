@@ -38,12 +38,13 @@ func TestDescriptorContract(t *testing.T) {
 	}
 
 	wantCaps := adapter.Capabilities{
-		Steer:           true,
-		Interrupt:       true,
-		PTYAttach:       true,
-		Fork:            true,
-		NativeResume:    true,
-		PermissionSTDIO: false,
+		Steer:               true,
+		Interrupt:           true,
+		PTYAttach:           true,
+		Fork:                true,
+		NativeResume:        true,
+		PermissionSTDIO:     false,
+		RemoteProcTransport: true,
 	}
 	if d.Capabilities != wantCaps {
 		t.Fatalf("Capabilities = %+v, want %+v", d.Capabilities, wantCaps)

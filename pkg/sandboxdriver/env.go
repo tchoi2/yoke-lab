@@ -202,11 +202,24 @@ func isAllowedRemoteModeBEnv(key, val string) bool {
 	}
 	u := strings.ToUpper(strings.TrimSpace(key))
 	switch u {
-	case "ANTHROPIC_API_KEY":
+	case "ANTHROPIC_API_KEY",
+		"OPENAI_API_KEY",
+		"GEMINI_API_KEY",
+		"GOOGLE_GENERATIVE_AI_API_KEY",
+		"OPENROUTER_API_KEY",
+		"GROQ_API_KEY",
+		"MISTRAL_API_KEY",
+		"XAI_API_KEY",
+		"DEEPSEEK_API_KEY",
+		"TOGETHER_API_KEY",
+		"FIREWORKS_API_KEY":
 		// Strictly ONLY the exact non-secret placeholder is permitted; every other value
 		// (real keys, empty strings, arbitrary tokens) remains forbidden.
 		return val == RemotePlaceholderAPIKey
-	case "ANTHROPIC_BASE_URL":
+	case "ANTHROPIC_BASE_URL",
+		"OPENAI_BASE_URL",
+		"GOOGLE_GENERATIVE_AI_BASE_URL",
+		"OPENROUTER_BASE_URL":
 		if val == "" || IsForbiddenSandboxEnvValue(val) {
 			return false
 		}

@@ -21,12 +21,13 @@ func Descriptor() adapter.HarnessDescriptor {
 			"workspace_policy": adapter.SlotMeasured,
 		},
 		Capabilities: adapter.Capabilities{
-			Steer:           true,
-			Interrupt:       true,
-			PTYAttach:       true,
-			Fork:            true,
-			NativeResume:    true,
-			PermissionSTDIO: false, // Permissions are mediated via HTTP permission endpoint.
+			Steer:               true,
+			Interrupt:           true,
+			PTYAttach:           true,
+			Fork:                true,
+			NativeResume:        true,
+			PermissionSTDIO:     false, // Permissions are mediated via HTTP permission endpoint locally; opencode.json permissions[] remotely.
+			RemoteProcTransport: true,
 		},
 	}
 }

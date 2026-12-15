@@ -458,6 +458,9 @@ type worker struct {
 	standaloneSrv  *managedServer
 	policy         adapter.PolicyProfile
 	compiled       CompiledPolicy
+	isRemoteRun    bool
+	transport      adapter.HarnessTransport
+	blockedEnv     []string
 
 	streamCtx    context.Context
 	streamCancel context.CancelFunc
@@ -467,6 +470,7 @@ type worker struct {
 	turnActive      bool
 	turnSeq         int
 	currentTask     *activeTurn
+	activeProc      adapter.TransportProcess
 	pendingPerms    map[string]*pendingPerm
 	closed          bool
 	exitErr         error
@@ -474,7 +478,8 @@ type worker struct {
 	streamReadyCh   chan struct{}
 	activeStream    *EventStream
 
-	exitedCh chan struct{}
+	exitedCh        chan struct{}
+	remoteCloseOnce sync.Once
 
 	renewStopOnce sync.Once
 	renewStopCh   chan struct{}
@@ -542,7 +547,25 @@ func (w *worker) runRenewer() {
 				w.closed = true
 				active := w.turnActive
 				nsid := w.nativeSessionID
+				proc := w.activeProc
+				isRemote := w.isRemoteRun
 				w.mu.Unlock()
+
+				if isRemote {
+					if proc != nil {
+						_ = proc.Kill()
+					}
+					w.streamCancel()
+					w.adapter.mu.Lock()
+					if w.adapter.workers[w.agentID] == w {
+						delete(w.adapter.workers, w.agentID)
+					}
+					w.adapter.mu.Unlock()
+					w.remoteCloseOnce.Do(func() {
+						close(w.exitedCh)
+					})
+					return
+				}
 
 				if active && nsid != "" {
 					abortCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
@@ -591,6 +614,10 @@ func (a *Adapter) StartOrWake(ctx context.Context, req adapter.StartOrWakeReq) (
 	compiled, err := CompilePolicyForWorkDir(req.Policy, req.WorkDir)
 	if err != nil {
 		return adapter.StartOrWakeResp{}, err
+	}
+
+	if req.Transport != nil {
+		return a.startOrWakeRemote(ctx, req, compiled)
 	}
 
 	lock := a.agentLock(req.AgentID)
@@ -897,6 +924,9 @@ func (a *Adapter) RunTask(ctx context.Context, req adapter.RunTaskReq, sink adap
 	if w == nil {
 		return adapter.TaskOutcome{}, adapter.ErrNotAwake
 	}
+	if w.isRemoteRun {
+		return a.runRemoteTask(ctx, w, req, sink)
+	}
 	prompt := coalescePrompt(req)
 	if strings.TrimSpace(prompt) == "" {
 		return adapter.TaskOutcome{}, fmt.Errorf("run task: empty prompt and inbox_batch")
@@ -1126,6 +1156,16 @@ func (a *Adapter) Deliver(ctx context.Context, req adapter.DeliverReq) error {
 	w.mu.Unlock()
 
 	if active {
+		if w.isRemoteRun {
+			switch req.Mode {
+			case adapter.ModeSteer:
+				return fmt.Errorf("deliver: remote opencode run does not support mid-turn steer: %w", adapter.ErrUnsupportedCapability)
+			case adapter.ModeFollowUp, adapter.ModePark:
+				return adapter.ErrTurnActive
+			default:
+				return fmt.Errorf("deliver: unsupported mode %q", req.Mode)
+			}
+		}
 		switch req.Mode {
 		case adapter.ModeSteer:
 			_, err := w.httpClient().PostPrompt(ctx, serverURL, serverPW, nativeSID, PostPromptReq{
@@ -1165,6 +1205,14 @@ func (a *Adapter) Interrupt(ctx context.Context, agentID string, expectedTurn in
 		return nil
 	}
 	w.currentTask.interrupted = true
+	if w.isRemoteRun {
+		proc := w.activeProc
+		w.mu.Unlock()
+		if proc == nil {
+			return nil
+		}
+		return proc.Kill()
+	}
 	nativeSID := w.nativeSessionID
 	serverURL := w.serverURL
 	serverPW := w.serverPassword
@@ -1314,6 +1362,9 @@ func (a *Adapter) Terminate(ctx context.Context, agentID string) error {
 }
 
 func (a *Adapter) stopWorkerGraceful(ctx context.Context, w *worker) error {
+	if w.isRemoteRun {
+		return a.stopRemoteWorker(ctx, w)
+	}
 	w.mu.Lock()
 	w.closed = true
 	w.mu.Unlock()
@@ -1334,6 +1385,9 @@ func (a *Adapter) stopWorkerGraceful(ctx context.Context, w *worker) error {
 }
 
 func (a *Adapter) stopWorkerForce(w *worker) error {
+	if w.isRemoteRun {
+		return a.stopRemoteWorker(context.Background(), w)
+	}
 	w.mu.Lock()
 	w.closed = true
 	active := w.turnActive

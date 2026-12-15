@@ -58,6 +58,8 @@ type RemoteDriverConfig struct {
 	AllowLoopbackReplay        bool
 	RemoteClaudeBinary         string
 	DefaultClaudeVersion       string
+	RemoteOpencodeBinary       string
+	DefaultOpencodeVersion     string
 	// ProcOpener optionally overrides the proc.spawn opener (used in custom tests).
 	ProcOpener adapter.RemoteProcOpener
 }
@@ -100,21 +102,26 @@ type remoteDriverEntry struct {
 
 // liveRemoteSandbox fields are strictly guarded by o.mu after insertion into o.remoteSandboxes.
 type liveRemoteSandbox struct {
-	driverName      string
-	envID           string
-	workspaceID     string
-	sandboxID       string
-	remoteRef       string
-	exec            *executor.RemoteExecutor
-	hydrated        bool
-	suspended       bool
-	lastSnapshotID  string
-	isRemoteModeB   bool
-	harness         string
-	egressProfile   string
-	gatewayCAPath   string
-	harnessHomeDir  string
-	remoteClaudeBin string
+	driverName             string
+	envID                  string
+	workspaceID            string
+	sandboxID              string
+	remoteRef              string
+	exec                   *executor.RemoteExecutor
+	hydrated               bool
+	suspended              bool
+	lastSnapshotID         string
+	isRemoteModeB          bool
+	harness                string
+	egressProfile          string
+	gatewayCAPath          string
+	harnessHomeDir         string
+	remoteHarnessBin       string
+	remoteHarnessBinSHA256 string
+	remoteWorkDir          string
+	priorPolicies          []remotePolicyPosture
+	recycleRequired        bool
+	recycleReason          string
 }
 
 type remoteReapBackoff struct {
@@ -1700,7 +1707,7 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 					entry.cfg.Provider.DetachSandbox(persistedID)
 					return nil, fmt.Errorf("re-bind bundle executor for preserved sandbox %q: %w", persistedID, berr)
 				}
-				var reHomeDir, reClaudeBin, reGatewayCA string
+				var reHomeDir, reGatewayCA string
 				if statusEv.EffectiveEgress != nil {
 					reGatewayCA = strings.TrimSpace(statusEv.EffectiveEgress.GatewayCAPath)
 				}
@@ -1716,15 +1723,13 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 						entry.cfg.Provider.DetachSandbox(persistedID)
 						return nil, fmt.Errorf("resolve harness home on preserved sandbox %q: %w", persistedID, herr)
 					}
-					cb, cerr := o.ensureRemoteClaudeHarness(ctx, reExec, entry, agent, hd, reGatewayCA)
-					if cerr != nil {
-						entry.cfg.Provider.DetachSandbox(persistedID)
-						return nil, cerr
-					}
 					reHomeDir = hd
-					reClaudeBin = cb
 				}
 				o.bindBundleExecutor(env.WorkspaceID, persistedID, reExec)
+				// A reattached Mode B sandbox (claude-code or opencode) has unknown
+				// prior policy history and binary integrity across the daemon restart:
+				// NEVER run ensureRemoteModeBHarness or take the binary SHA-256 baseline
+				// from it; mark it for pre-turn snapshot-and-recycle into a fresh sandbox.
 				reattached := &liveRemoteSandbox{
 					driverName:      entry.name,
 					envID:           env.ID,
@@ -1739,7 +1744,13 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 					egressProfile:   strings.TrimSpace(env.EgressProfile),
 					gatewayCAPath:   reGatewayCA,
 					harnessHomeDir:  reHomeDir,
-					remoteClaudeBin: reClaudeBin,
+					recycleRequired: isModeB,
+					recycleReason: func() string {
+						if isModeB {
+							return "reattach_unknown_history"
+						}
+						return ""
+					}(),
 				}
 				o.mu.Lock()
 				o.remoteSandboxes[agent.ID] = reattached
@@ -2052,9 +2063,11 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 	}
 
 	var (
-		harnessHomeDir  string
-		remoteClaudeBin string
-		gatewayCAPath   string
+		harnessHomeDir         string
+		remoteHarnessBin       string
+		remoteHarnessBinSHA256 string
+		remoteWorkDir          string
+		gatewayCAPath          string
 	)
 	if inst.EffectiveEgress != nil {
 		gatewayCAPath = strings.TrimSpace(inst.EffectiveEgress.GatewayCAPath)
@@ -2074,9 +2087,9 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 			o.emitLifecyclePhase(agent.ID, PhaseError, wrapped.Error(), agent.State, "error", env.LastSnapshotID)
 			return nil, wrapped
 		}
-		// S3: Run harness probe / fallback pinned npm install BEFORE rehydrating the
+		// Run harness probe / fallback pinned npm install BEFORE rehydrating the
 		// agent-controlled harness home so no restored ~/.npmrc can influence npm.
-		cb, cerr := o.ensureRemoteClaudeHarness(ctx, remoteExec, entry, agent, hd, gatewayCAPath)
+		hb, hsha, cerr := o.ensureRemoteModeBHarness(ctx, remoteExec, entry, agent, hd, gatewayCAPath)
 		if cerr != nil {
 			cleanupNewSandbox(cerr.Error())
 			o.emitLifecyclePhase(agent.ID, PhaseError, cerr.Error(), agent.State, "error", env.LastSnapshotID)
@@ -2090,25 +2103,29 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 			return nil, wrapped
 		}
 		harnessHomeDir = hd
-		remoteClaudeBin = cb
+		remoteHarnessBin = hb
+		remoteHarnessBinSHA256 = hsha
+		remoteWorkDir = resolveRemoteWorkDir(ctx, remoteExec)
 	}
 
 	remoteRef := firstNonEmpty(strings.TrimSpace(inst.RemoteRef), inst.SandboxID)
 	live := &liveRemoteSandbox{
-		driverName:      entry.name,
-		envID:           env.ID,
-		workspaceID:     env.WorkspaceID,
-		sandboxID:       inst.SandboxID,
-		remoteRef:       remoteRef,
-		exec:            remoteExec,
-		hydrated:        true,
-		lastSnapshotID:  env.LastSnapshotID,
-		isRemoteModeB:   isModeB,
-		harness:         canonicalHarnessName(agent.Harness),
-		egressProfile:   strings.TrimSpace(env.EgressProfile),
-		gatewayCAPath:   gatewayCAPath,
-		harnessHomeDir:  harnessHomeDir,
-		remoteClaudeBin: remoteClaudeBin,
+		driverName:             entry.name,
+		envID:                  env.ID,
+		workspaceID:            env.WorkspaceID,
+		sandboxID:              inst.SandboxID,
+		remoteRef:              remoteRef,
+		exec:                   remoteExec,
+		hydrated:               true,
+		lastSnapshotID:         env.LastSnapshotID,
+		isRemoteModeB:          isModeB,
+		harness:                canonicalHarnessName(agent.Harness),
+		egressProfile:          strings.TrimSpace(env.EgressProfile),
+		gatewayCAPath:          gatewayCAPath,
+		harnessHomeDir:         harnessHomeDir,
+		remoteHarnessBin:       remoteHarnessBin,
+		remoteHarnessBinSHA256: remoteHarnessBinSHA256,
+		remoteWorkDir:          remoteWorkDir,
 	}
 	// Bug D: insert into o.remoteSandboxes BEFORE persisting binding to SQLite (rolling back on error)
 	// so a concurrent reaper can never observe a persisted sandbox_id missing from the in-memory map.

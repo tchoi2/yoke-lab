@@ -856,6 +856,8 @@ func newProductionRemoteDrivers(cfg config.Config) ([]orchestrator.RemoteDriverC
 			AllowLoopbackReplay:        d.AllowLoopbackReplay,
 			RemoteClaudeBinary:         strings.TrimSpace(d.RemoteClaudeBinary),
 			DefaultClaudeVersion:       strings.TrimSpace(d.DefaultClaudeVersion),
+			RemoteOpencodeBinary:       strings.TrimSpace(d.RemoteOpencodeBinary),
+			DefaultOpencodeVersion:     strings.TrimSpace(d.DefaultOpencodeVersion),
 		})
 	}
 	return driverCfgs, provs, nil

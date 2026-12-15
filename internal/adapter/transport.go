@@ -111,9 +111,12 @@ type RemoteProcTransport struct {
 	// BaseEnv always overrides colliding keys from ProcessSpec.Env.
 	BaseEnv map[string]string
 	// BeforeStart optionally runs inside the sandbox immediately before
-	// Opener.OpenProc on every Start call (e.g., to scrub untrusted harness-home
-	// configuration and extension files). A non-nil error aborts Start fail-closed.
-	BeforeStart func(ctx context.Context) error
+	// Opener.OpenProc on every Start() call (e.g., scrubbing untrusted harness-home
+	// config/extension files, creating a per-turn isolated config directory,
+	// scrubbing harness DB state, and verifying binary integrity). Any returned env
+	// entries are merged into the process environment (overriding BaseEnv) and
+	// re-validated before spawning. A non-nil error aborts Start fail-closed.
+	BeforeStart func(ctx context.Context) (map[string]string, error)
 }
 
 var _ HarnessTransport = (*RemoteProcTransport)(nil)
@@ -124,38 +127,49 @@ func (t *RemoteProcTransport) IsRemote() bool { return true }
 // forbiddenRemoteEnvKeys are stripped from ProcessSpec.Env before launching inside a remote
 // sandbox so real host credentials and control-plane authority vars never cross into Zone 3.
 var forbiddenRemoteEnvKeys = map[string]bool{
-	"ANTHROPIC_API_KEY":        true,
-	"ANTHROPIC_AUTH_TOKEN":     true,
-	"CLAUDE_CODE_OAUTH_TOKEN":  true,
-	"OPENAI_API_KEY":           true,
-	"GEMINI_API_KEY":           true,
-	"GOOGLE_API_KEY":           true,
-	"LOCAL_API_KEY":            true,
-	"OPENCODE_SERVER_PASSWORD": true,
-	"AWS_ACCESS_KEY_ID":        true,
-	"AWS_SECRET_ACCESS_KEY":    true,
-	"AWS_SESSION_TOKEN":        true,
-	"GH_TOKEN":                 true,
-	"GITHUB_TOKEN":             true,
-	"NPM_TOKEN":                true,
-	"YOKE_AUTH_TOKEN":          true,
-	"YOKE_AUTH_TOKEN_FILE":     true,
-	"YOKE_SOCKET":              true,
-	"YOKE_INGEST_SOCKET":       true,
-	"YOKE_SERVER":              true,
-	"YOKE_CONFIG":              true,
-	"YOKE_HOME":                true,
-	"YOKE_AGENT_TOKEN":         true,
-	"TMUX":                     true,
-	"TMUX_PANE":                true,
-	"CLAUDECODE":               true,
-	"XDG_RUNTIME_DIR":          true,
-	"DBUS_SESSION_BUS_ADDRESS": true,
-	"SSH_AUTH_SOCK":            true,
-	"SSH_AGENT_PID":            true,
-	"GPG_AGENT_INFO":           true,
-	"DISPLAY":                  true,
-	"WAYLAND_DISPLAY":          true,
+	"ANTHROPIC_API_KEY":            true,
+	"ANTHROPIC_AUTH_TOKEN":         true,
+	"CLAUDE_CODE_OAUTH_TOKEN":      true,
+	"OPENAI_API_KEY":               true,
+	"GEMINI_API_KEY":               true,
+	"GOOGLE_API_KEY":               true,
+	"GOOGLE_GENERATIVE_AI_API_KEY": true,
+	"OPENROUTER_API_KEY":           true,
+	"GROQ_API_KEY":                 true,
+	"MISTRAL_API_KEY":              true,
+	"XAI_API_KEY":                  true,
+	"DEEPSEEK_API_KEY":             true,
+	"TOGETHER_API_KEY":             true,
+	"FIREWORKS_API_KEY":            true,
+	"LOCAL_API_KEY":                true,
+	"OPENCODE_SERVER_PASSWORD":     true,
+	"OPENCODE_CONFIG":              true,
+	"OPENCODE_CONFIG_DIR":          true,
+	"OPENCODE_CONFIG_CONTENT":      true,
+	"AWS_ACCESS_KEY_ID":            true,
+	"AWS_SECRET_ACCESS_KEY":        true,
+	"AWS_SESSION_TOKEN":            true,
+	"GH_TOKEN":                     true,
+	"GITHUB_TOKEN":                 true,
+	"NPM_TOKEN":                    true,
+	"YOKE_AUTH_TOKEN":              true,
+	"YOKE_AUTH_TOKEN_FILE":         true,
+	"YOKE_SOCKET":                  true,
+	"YOKE_INGEST_SOCKET":           true,
+	"YOKE_SERVER":                  true,
+	"YOKE_CONFIG":                  true,
+	"YOKE_HOME":                    true,
+	"YOKE_AGENT_TOKEN":             true,
+	"TMUX":                         true,
+	"TMUX_PANE":                    true,
+	"CLAUDECODE":                   true,
+	"XDG_RUNTIME_DIR":              true,
+	"DBUS_SESSION_BUS_ADDRESS":     true,
+	"SSH_AUTH_SOCK":                true,
+	"SSH_AGENT_PID":                true,
+	"GPG_AGENT_INFO":               true,
+	"DISPLAY":                      true,
+	"WAYLAND_DISPLAY":              true,
 }
 
 func isForbiddenRemoteEnvKey(k string) bool {
@@ -204,9 +218,9 @@ func (t *RemoteProcTransport) Start(ctx context.Context, spec ProcessSpec) (Tran
 		if isForbiddenRemoteEnvKey(k) {
 			continue
 		}
-		// Never let spec.Env point HOME or config dirs at a host path.
+		// Never let spec.Env point HOME, PWD, or config/XDG dirs at a host path or disable config isolation.
 		switch strings.ToUpper(strings.TrimSpace(k)) {
-		case "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "CLAUDE_CONFIG_DIR":
+		case "HOME", "PWD", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "CLAUDE_CONFIG_DIR", "OPENCODE_DISABLE_PROJECT_CONFIG":
 			continue
 		}
 		env[k] = v
@@ -215,10 +229,16 @@ func (t *RemoteProcTransport) Start(ctx context.Context, spec ProcessSpec) (Tran
 	if err := sandboxdriver.ValidateSandboxEnv(env); err != nil {
 		return nil, fmt.Errorf("remote proc transport env rejected for sandbox %q: %w", sbID, err)
 	}
-
 	if t.BeforeStart != nil {
-		if err := t.BeforeStart(ctx); err != nil {
-			return nil, fmt.Errorf("remote proc transport before-start hook for sandbox %q: %w", sbID, err)
+		extraEnv, err := t.BeforeStart(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("remote proc transport pre-start hook for sandbox %q: %w", sbID, err)
+		}
+		if len(extraEnv) > 0 {
+			maps.Copy(env, extraEnv)
+			if err := sandboxdriver.ValidateSandboxEnv(env); err != nil {
+				return nil, fmt.Errorf("remote proc transport pre-start env rejected for sandbox %q: %w", sbID, err)
+			}
 		}
 	}
 

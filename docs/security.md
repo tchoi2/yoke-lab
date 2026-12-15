@@ -243,9 +243,31 @@ Additional I1 residuals (not isolated without I2+):
 Note: `yoke acp` opens `session.db` directly as a human-only local developer
 tool and is not exposed to remote or agent callers.
 
-Run `yoke doctor` to inspect the active local isolation level and see warnings
-whenever the daemon falls back to I1 or has non-retired agents running at
-I0/I1.
+## Remote Mode B In-Sandbox Policy Boundary
+
+In remote Mode B (`claude-code` and `opencode` running inside an `I3`/`I4`
+sandbox), an agent that has executed shell commands controls everything owned
+by its UID inside that sandbox for the remainder of that sandbox lifetime
+(including background processes, which Mode B preserves across turns).
+
+- **Sandbox lifetime is the trust boundary:** within a single live sandbox,
+  in-sandbox harness policy enforcement is only as strong as the loosest
+  earlier turn executed in that sandbox lifetime. When a turn's effective
+  policy is tighter than any earlier turn in the current sandbox (such as
+  newly denied tools, narrowed allowed tools, read-only/plan mode, or narrowed
+  workspace paths) -- or when a persisted Mode B sandbox is reattached after a
+  daemon restart with unknown prior history -- `yoke` snapshots after quiesce,
+  destroys the sandbox, and wakes into a fresh sandbox before running the turn.
+- **Tripwires vs real enforcement:** per-turn random `O_EXCL` config
+  directories, `opencode.db` permission scrubbing, and pre-spawn binary
+  SHA-256 verification are defense-in-depth hygiene and tamper tripwires, not
+  cryptographic guarantees against a same-UID process inside a compromised
+  sandbox. In particular, there is an inherent hash-then-exec TOCTOU window
+  between `BeforeStart` hashing the harness binary and `proc.spawn` executing
+  it, and a same-UID process can still locate a random config directory after
+  creation. Real enforcement comes from the `I3`/`I4` sandbox isolation
+  boundary, the external egress gateway policy, the absence of real credentials
+  inside the sandbox, and host-side Zone 1 diff and promote gates.
 
 ## Remote Mode B Harness Home Isolation
 
@@ -259,3 +281,19 @@ Note on auto-memory: Claude Code honours
 `~/.claude/projects/<enc>/memory/MEMORY.md` regardless of `--setting-sources`.
 Both the `BeforeStart` scrub and the snapshot allowlist drop it; it only
 injects text into the agent's own context and grants no privilege.
+
+For remote Mode B `opencode` agents, the Zone 1 harness-home snapshot (in both
+in-sandbox walkers and host Go filtering) and rehydration enforce a strict
+allowlist retaining only regular SQLite files `data/opencode/opencode.db`,
+`data/opencode/opencode.db-wal`, and `data/opencode/opencode.db-shm` (plus
+their real directory ancestors `data` and `data/opencode`), excluding
+`data/opencode/snapshot/`, `state/`, `config/`, `home/`, `cache/`, and all
+symlinks. Before every turn, `BeforeStart` scrubs all non-allowlisted paths
+under `/tmp/.yoke/home`, refuses symlinked DB or `-wal`/`-shm` sidecars,
+scrubs `opencode.db` permission grants fail-closed, and writes compiled policy
+into a fresh per-turn random `O_EXCL` `XDG_CONFIG_HOME` directory outside the
+snapshot root.
+
+Run `yoke doctor` to inspect the active local isolation level and see warnings
+whenever the daemon falls back to I1 or has non-retired agents running at
+I0/I1.

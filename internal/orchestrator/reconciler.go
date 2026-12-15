@@ -865,6 +865,14 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 		}
 		remoteEnv = env
 		isRemote = true
+		if rcyEnv, rcyErr := o.recycleRemoteModeBSandboxBeforeTurn(ctx, curFence(), agent, adp, remoteEnv, pol); rcyErr != nil {
+			if ctx.Err() == nil {
+				o.handlePreTurnFailure(curFence(), agent, rcyErr)
+			}
+			return
+		} else if rcyEnv.ID != "" {
+			remoteEnv = rcyEnv
+		}
 		lr, rerr := o.ensureRemoteSandboxForTurn(ctx, curFence(), agent, adp, remoteEnv)
 		if rerr != nil {
 			if ctx.Err() == nil {
@@ -872,7 +880,27 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 			}
 			return
 		}
+		if o.isRemoteSandboxRecycleRequired(lr) {
+			rcyEnv, rcyErr := o.recycleRemoteModeBSandboxBeforeTurn(ctx, curFence(), agent, adp, remoteEnv, pol)
+			if rcyErr != nil {
+				if ctx.Err() == nil {
+					o.handlePreTurnFailure(curFence(), agent, rcyErr)
+				}
+				return
+			}
+			if rcyEnv.ID != "" {
+				remoteEnv = rcyEnv
+			}
+			lr, rerr = o.ensureRemoteSandboxForTurn(ctx, curFence(), agent, adp, remoteEnv)
+			if rerr != nil {
+				if ctx.Err() == nil {
+					o.handlePreTurnFailure(curFence(), agent, rerr)
+				}
+				return
+			}
+		}
 		liveRemote = lr
+		o.recordRemoteModeBPolicyPosture(agent.ID, lr, pol)
 		o.mu.Lock()
 		liveSbID = lr.sandboxID
 		liveRef = lr.remoteRef
@@ -883,7 +911,7 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 		o.mu.Unlock()
 		if isModeB {
 			entry := o.remoteDrivers[strings.TrimSpace(lr.driverName)]
-			tr, terr := o.buildRemoteClaudeTransport(entry, lr, agent)
+			tr, terr := o.buildRemoteModeBTransport(ctx, entry, lr, agent, pol)
 			if terr != nil {
 				if ctx.Err() == nil {
 					o.handlePreTurnFailure(curFence(), agent, terr)
@@ -1083,6 +1111,15 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 	outcome, runErr := adp.RunTask(turnCtx, adapter.RunTaskReq{
 		AgentID: agent.ID, TaskID: taskID, SessionID: sessionID, InboxBatch: batch,
 	}, sink)
+	if nsid := strings.TrimSpace(outcome.NativeSessionID); nsid != "" && nsid != wakeResp.NativeSessionID {
+		_ = o.cfg.Store.UpdateSessionNativeRef(curFence(), sessionID, nsid, o.now())
+		o.mu.Lock()
+		if cur, ok := o.awake[agent.ID]; ok {
+			cur.nativeSessionID = nsid
+			o.awake[agent.ID] = cur
+		}
+		o.mu.Unlock()
+	}
 	wasInterrupted := o.consumeInterrupted(agent.ID)
 	budgetExceeded, budgetReason, observedStepCost := sink.budgetOverrunStatus()
 	if ctx.Err() != nil && errors.Is(runErr, context.Canceled) {
@@ -1300,6 +1337,12 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 		}
 	}
 	o.preserveOpenBlocked(&commitReq, agent.ID, finishNow)
+	if isRemote && liveRemote != nil && o.isRemoteSandboxRecycleRequired(liveRemote) {
+		if rerr := o.recycleRemoteModeBSandboxAfterIntegrityFailure(ctx, curFence(), agent, adp, remoteEnv); rerr == nil {
+			commitReq.State = store.AgentStateSleeping
+			commitReq.IdleWarmUntil = time.Time{}
+		}
+	}
 	// Release turn session lease and clear per-sandbox markers before committing idle_warm
 	// and releasing the inFlight slot under agentMu so neither sleepIdleAgent nor a subsequent
 	// turn can observe a stale inFlight flag or have its state clobbered by deferred cleanup.

@@ -393,6 +393,7 @@ type modeBTestHarness struct {
 	orch   *orchestrator.Orchestrator
 	sink   *recordingModeBSink
 	ccAdp  *claudecode.Adapter
+	ocAdp  *opencode.Adapter
 }
 
 func newRemoteModeBHarnessWithDriverArgs(
@@ -525,6 +526,7 @@ func newRemoteModeBHarnessWithDriverArgs(
 		orch:   orch,
 		sink:   sink,
 		ccAdp:  ccAdp,
+		ocAdp:  ocAdp,
 	}
 }
 
@@ -1204,6 +1206,7 @@ func newRemoteModeBHarnessWithCustomProvider(
 		orch:   orch,
 		sink:   sink,
 		ccAdp:  ccAdp,
+		ocAdp:  ocAdp,
 	}
 }
 
