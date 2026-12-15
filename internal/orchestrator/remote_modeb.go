@@ -247,6 +247,14 @@ func (o *Orchestrator) resolveRemoteModeBBaseURL(harness, model string, resolved
 	return defaultAnthropicBaseURL
 }
 
+func resolveRemoteModeBAuthMode(policy adapter.PolicyProfile, resolved *spec.IndexedSpec) (string, error) {
+	raw := strings.TrimSpace(policy.AuthMode)
+	if raw == "" && resolved != nil {
+		raw = strings.TrimSpace(resolved.Spec.Execution.AuthMode)
+	}
+	return spec.NormalizeAuthMode(raw)
+}
+
 func resolveRemoteModeBPinnedVersion(harness string, entry *remoteDriverEntry, resolved *spec.IndexedSpec) string {
 	if resolved != nil {
 		if hv := strings.TrimSpace(resolved.Spec.Execution.HarnessVersion); hv != "" {
@@ -360,6 +368,14 @@ func (o *Orchestrator) validateRemoteHarnessForDriver(
 		if _, perr := resolveOpencodeProviderSpec(model); perr != nil {
 			return perr
 		}
+	}
+	authMode, amErr := resolveRemoteModeBAuthMode(adapter.PolicyProfile{}, resolved)
+	if amErr != nil {
+		return fmt.Errorf("execution.auth_mode: %w: %w", amErr, spec.ErrInvalidSpec)
+	}
+	if authMode == spec.AuthModeOAuth && h != "claude-code" {
+		return fmt.Errorf("execution.auth_mode %q is only supported for harness \"claude-code\" (got %q): %w",
+			authMode, h, spec.ErrInvalidSpec)
 	}
 	if strings.TrimSpace(egressProfile) == "" {
 		baseURL := o.resolveRemoteModeBBaseURL(h, model, resolved)
@@ -2006,6 +2022,14 @@ func (o *Orchestrator) buildRemoteModeBTransport(
 	}
 	harness := canonicalHarnessName(agent.Harness)
 	resolvedSpec := o.resolveAgentPinnedSpec(agent)
+	authMode, amErr := resolveRemoteModeBAuthMode(policy, resolvedSpec)
+	if amErr != nil {
+		return nil, fmt.Errorf("execution.auth_mode: %w: %w", amErr, spec.ErrInvalidSpec)
+	}
+	if authMode == spec.AuthModeOAuth && harness != "claude-code" {
+		return nil, fmt.Errorf("execution.auth_mode %q is only supported for harness \"claude-code\" (got %q): %w",
+			authMode, harness, spec.ErrInvalidSpec)
+	}
 
 	o.mu.Lock()
 	homeDir := strings.TrimSpace(live.harnessHomeDir)
@@ -2134,7 +2158,6 @@ func (o *Orchestrator) buildRemoteModeBTransport(
 			"XDG_DATA_HOME":      path.Join(homeDir, ".local", "share"),
 			"CLAUDE_CONFIG_DIR":  path.Join(homeDir, ".claude"),
 			"ANTHROPIC_BASE_URL": baseURL,
-			"ANTHROPIC_API_KEY":  adapter.RemotePlaceholderAPIKey,
 			"IS_SANDBOX":         "1",
 			"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
 			"DISABLE_AUTOUPDATER":                      "1",
@@ -2144,7 +2167,16 @@ func (o *Orchestrator) buildRemoteModeBTransport(
 			"LC_ALL":                                   "C.UTF-8",
 			"GIT_TERMINAL_PROMPT":                      "0",
 		}
-		mutantKeyVar = "ANTHROPIC_API_KEY"
+		if authMode == spec.AuthModeOAuth {
+			// OAuth mode: set CLAUDE_CODE_OAUTH_TOKEN to the non-secret placeholder and
+			// omit ANTHROPIC_API_KEY completely (ANTHROPIC_API_KEY takes precedence in
+			// Claude Code and would override OAuth).
+			baseEnv["CLAUDE_CODE_OAUTH_TOKEN"] = adapter.RemotePlaceholderAPIKey
+			mutantKeyVar = "CLAUDE_CODE_OAUTH_TOKEN"
+		} else {
+			baseEnv["ANTHROPIC_API_KEY"] = adapter.RemotePlaceholderAPIKey
+			mutantKeyVar = "ANTHROPIC_API_KEY"
+		}
 		if liveExec != nil && harness == "claude-code" {
 			targetHome := homeDir
 			beforeStart = func(turnCtx context.Context) (map[string]string, error) {

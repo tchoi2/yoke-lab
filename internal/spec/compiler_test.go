@@ -681,3 +681,77 @@ func TestCompileApprovalIntegrityGapAndMinIsolationI2(t *testing.T) {
 		}
 	}
 }
+
+func TestCompileAuthModeThreadingAndFailClosed(t *testing.T) {
+	cat := DefaultDescriptorCatalog()
+	ccDesc, _ := cat.Get(HarnessClaudeCode)
+	ocDesc, _ := cat.Get(HarnessOpenCode)
+	nativeDesc, _ := cat.Get(HarnessYokeNative)
+
+	makeSpec := func(harnesses []string, authMode string) IndexedSpec {
+		return IndexedSpec{
+			Name: "auth-mode-test",
+			Ref:  "spec:auth-mode-test@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			Spec: AgentSpec{
+				APIVersion: DefaultAPIVersion,
+				Kind:       DefaultKind,
+				Metadata:   Metadata{Name: "auth-mode-test"},
+				Execution: ExecutionContract{
+					Harnesses:    harnesses,
+					MinIsolation: "I3",
+					AuthMode:     authMode,
+				},
+				Payload: OpaquePayload{PermissionMode: "bypassPermissions"},
+			},
+		}
+	}
+
+	// Default (empty) auth_mode compiles to "api_key".
+	outDefault, err := Compile(makeSpec([]string{HarnessClaudeCode}, ""), ccDesc, BoundedOverrides{}, CompileOptions{
+		RemotePlacement:  true,
+		RemoteProcSpawn:  true,
+		RuntimeIsolation: "I3",
+	})
+	if err != nil {
+		t.Fatalf("Compile(default): %v", err)
+	}
+	if outDefault.Profile.AuthMode != AuthModeAPIKey {
+		t.Fatalf("default Profile.AuthMode = %q, want %q", outDefault.Profile.AuthMode, AuthModeAPIKey)
+	}
+
+	// Explicit "oauth" compiles cleanly for claude-code and threads into Profile.AuthMode.
+	multiOAuth := makeSpec([]string{HarnessClaudeCode, HarnessOpenCode, HarnessYokeNative}, AuthModeOAuth)
+	outOAuth, err := Compile(multiOAuth, ccDesc, BoundedOverrides{}, CompileOptions{
+		RemotePlacement:  true,
+		RemoteProcSpawn:  true,
+		RuntimeIsolation: "I3",
+	})
+	if err != nil {
+		t.Fatalf("Compile(oauth, claude-code): %v", err)
+	}
+	if outOAuth.Profile.AuthMode != AuthModeOAuth {
+		t.Fatalf("oauth Profile.AuthMode = %q, want %q", outOAuth.Profile.AuthMode, AuthModeOAuth)
+	}
+
+	// Compiling the same oauth spec for opencode or yoke-native MUST fail closed.
+	if _, err := Compile(multiOAuth, ocDesc, BoundedOverrides{}, CompileOptions{
+		RemotePlacement:  true,
+		RemoteProcSpawn:  true,
+		RuntimeIsolation: "I3",
+	}); !errors.Is(err, ErrInvalidSpec) {
+		t.Fatalf("Compile(oauth, opencode): want ErrInvalidSpec, got %v", err)
+	}
+	if _, err := Compile(multiOAuth, nativeDesc, BoundedOverrides{}, CompileOptions{
+		RemotePlacement:  true,
+		RuntimeIsolation: "I3",
+	}); !errors.Is(err, ErrInvalidSpec) {
+		t.Fatalf("Compile(oauth, yoke-native): want ErrInvalidSpec, got %v", err)
+	}
+
+	// Unknown auth_mode MUST fail closed.
+	if _, err := Compile(makeSpec([]string{HarnessClaudeCode}, "unknown"), ccDesc, BoundedOverrides{}, CompileOptions{
+		RuntimeIsolation: "I3",
+	}); !errors.Is(err, ErrInvalidSpec) {
+		t.Fatalf("Compile(unknown auth_mode): want ErrInvalidSpec, got %v", err)
+	}
+}

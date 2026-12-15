@@ -202,6 +202,18 @@ func TestZone1CeilingValidation(t *testing.T) {
 			name: "empty context_recipe source",
 			spec: AgentSpec{Metadata: Metadata{Name: "badrecipe"}, ContextRecipe: []ContextSource{{Source: ""}}},
 		},
+		{
+			name: "invalid auth_mode",
+			spec: AgentSpec{Metadata: Metadata{Name: "badauth"}, Execution: ExecutionContract{Harnesses: []string{"claude-code"}, AuthMode: "bearer"}},
+		},
+		{
+			name: "oauth auth_mode without claude-code in harnesses",
+			spec: AgentSpec{Metadata: Metadata{Name: "oauth-opencode"}, Execution: ExecutionContract{Harnesses: []string{"opencode"}, AuthMode: AuthModeOAuth}},
+		},
+		{
+			name: "oauth auth_mode with empty harnesses",
+			spec: AgentSpec{Metadata: Metadata{Name: "oauth-empty"}, Execution: ExecutionContract{AuthMode: AuthModeOAuth}},
+		},
 	}
 
 	for _, tc := range cases {
@@ -211,5 +223,55 @@ func TestZone1CeilingValidation(t *testing.T) {
 				t.Fatalf("case %q: expected ErrInvalidSpec, got %v", tc.name, err)
 			}
 		})
+	}
+}
+
+func TestParseAuthModeValidation(t *testing.T) {
+	validTOML := func(harnesses, authLine string) string {
+		return "api_version = \"fabric.yoke/v1\"\nkind = \"AgentSpec\"\n[metadata]\nname = \"cc-auth\"\n[execution]\nharnesses = " + harnesses + "\n" + authLine + "\n"
+	}
+
+	// Default (omitted) normalizes to api_key.
+	spDefault, err := ParseBytes([]byte(validTOML(`["claude-code"]`, "")), ".toml")
+	if err != nil {
+		t.Fatalf("ParseBytes(default auth_mode): %v", err)
+	}
+	if mode, merr := NormalizeAuthMode(spDefault.Execution.AuthMode); merr != nil || mode != AuthModeAPIKey {
+		t.Fatalf("NormalizeAuthMode(default) = (%q, %v), want (%q, nil)", mode, merr, AuthModeAPIKey)
+	}
+
+	// Explicit api_key works for any harness.
+	spAPIKey, err := ParseBytes([]byte(validTOML(`["opencode"]`, `auth_mode = "api_key"`)), ".toml")
+	if err != nil {
+		t.Fatalf("ParseBytes(api_key): %v", err)
+	}
+	if spAPIKey.Execution.AuthMode != AuthModeAPIKey {
+		t.Fatalf("AuthMode = %q, want %q", spAPIKey.Execution.AuthMode, AuthModeAPIKey)
+	}
+
+	// Explicit oauth works when claude-code is in harnesses (TOML and JSON).
+	spOAuth, err := ParseBytes([]byte(validTOML(`["claude-code"]`, `auth_mode = "oauth"`)), ".toml")
+	if err != nil {
+		t.Fatalf("ParseBytes(oauth): %v", err)
+	}
+	if spOAuth.Execution.AuthMode != AuthModeOAuth {
+		t.Fatalf("AuthMode = %q, want %q", spOAuth.Execution.AuthMode, AuthModeOAuth)
+	}
+
+	jsonOAuth := `{"api_version":"fabric.yoke/v1","kind":"AgentSpec","metadata":{"name":"cc-json"},"execution":{"harnesses":["claude-code"],"auth_mode":"oauth"}}`
+	spJSON, err := ParseBytes([]byte(jsonOAuth), ".json")
+	if err != nil {
+		t.Fatalf("ParseBytes(json oauth): %v", err)
+	}
+	if spJSON.Execution.AuthMode != AuthModeOAuth {
+		t.Fatalf("json AuthMode = %q, want %q", spJSON.Execution.AuthMode, AuthModeOAuth)
+	}
+
+	// Invalid auth_mode and unsupported harness fail closed.
+	if _, err := ParseBytes([]byte(validTOML(`["claude-code"]`, `auth_mode = "magic"`)), ".toml"); !errors.Is(err, ErrInvalidSpec) {
+		t.Fatalf("expected ErrInvalidSpec for unknown auth_mode, got %v", err)
+	}
+	if _, err := ParseBytes([]byte(validTOML(`["opencode"]`, `auth_mode = "oauth"`)), ".toml"); !errors.Is(err, ErrInvalidSpec) {
+		t.Fatalf("expected ErrInvalidSpec for oauth with opencode, got %v", err)
 	}
 }

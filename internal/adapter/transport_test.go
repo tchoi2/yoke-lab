@@ -230,3 +230,59 @@ func TestRemoteProcTransportBeforeStartHookOrderingAndFailClosed(t *testing.T) {
 		t.Fatalf("OpenProc must not be called when BeforeStart fails")
 	}
 }
+
+func TestRemoteProcTransportOAuthModeOmitsAnthropicAPIKey(t *testing.T) {
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-host-api-key-sentinel")
+	t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-"+"ant-"+"oat01-host-oauth-sentinel")
+
+	var gotReq RemoteProcSpawnSpec
+	stream := newStubRemoteStream("", "", 0)
+	tr := &RemoteProcTransport{
+		SandboxID: "sb_oauth",
+		Binary:    "claude",
+		WorkDir:   ".",
+		BaseEnv: map[string]string{
+			"HOME":                    RemoteHarnessHomeDir,
+			"ANTHROPIC_BASE_URL":      "https://api.anthropic.com",
+			"CLAUDE_CODE_OAUTH_TOKEN": RemotePlaceholderAPIKey,
+		},
+		Opener: RemoteProcOpenerFunc(func(_ context.Context, req RemoteProcSpawnSpec) (RemoteProcStream, error) {
+			gotReq = req
+			return stream, nil
+		}),
+	}
+	proc, err := tr.Start(context.Background(), ProcessSpec{
+		Argv: []string{"claude", "-p"},
+		Env: map[string]string{
+			"ANTHROPIC_API_KEY":       "sk-ant-spec-must-be-stripped",
+			"CLAUDE_CODE_OAUTH_TOKEN": "sk-" + "ant-" + "oat01-spec-must-be-stripped",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Start(oauth): %v", err)
+	}
+	_ = proc.Close()
+
+	if gotReq.Env["CLAUDE_CODE_OAUTH_TOKEN"] != RemotePlaceholderAPIKey {
+		t.Fatalf("CLAUDE_CODE_OAUTH_TOKEN = %q, want %q", gotReq.Env["CLAUDE_CODE_OAUTH_TOKEN"], RemotePlaceholderAPIKey)
+	}
+	if v, exists := gotReq.Env["ANTHROPIC_API_KEY"]; exists {
+		t.Fatalf("ANTHROPIC_API_KEY must be omitted in oauth mode, got %q", v)
+	}
+
+	// Real-looking CLAUDE_CODE_OAUTH_TOKEN in BaseEnv MUST fail closed.
+	trBad := &RemoteProcTransport{
+		SandboxID: "sb_oauth_bad",
+		Binary:    "claude",
+		BaseEnv: map[string]string{
+			"CLAUDE_CODE_OAUTH_TOKEN": "sk-" + "ant-" + "oat01-real-secret-token-1234567890",
+		},
+		Opener: RemoteProcOpenerFunc(func(_ context.Context, _ RemoteProcSpawnSpec) (RemoteProcStream, error) {
+			t.Fatal("OpenProc must not be called for real CLAUDE_CODE_OAUTH_TOKEN")
+			return stream, nil
+		}),
+	}
+	if _, err := trBad.Start(context.Background(), ProcessSpec{Argv: []string{"claude"}}); err == nil {
+		t.Fatal("expected real CLAUDE_CODE_OAUTH_TOKEN in BaseEnv to fail closed")
+	}
+}

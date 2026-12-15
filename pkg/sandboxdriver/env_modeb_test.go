@@ -8,6 +8,7 @@ import (
 func TestSanitizeSandboxEnvAllowsModeBPlaceholderAndBaseURLOnly(t *testing.T) {
 	clean, stripped := SanitizeSandboxEnv(map[string]string{
 		"ANTHROPIC_API_KEY":            RemotePlaceholderAPIKey,
+		"CLAUDE_CODE_OAUTH_TOKEN":      RemotePlaceholderAPIKey,
 		"ANTHROPIC_BASE_URL":           "https://api.anthropic.com",
 		"OPENAI_API_KEY":               RemotePlaceholderAPIKey,
 		"OPENAI_BASE_URL":              "https://api.openai.com/v1",
@@ -23,7 +24,7 @@ func TestSanitizeSandboxEnvAllowsModeBPlaceholderAndBaseURLOnly(t *testing.T) {
 		"YOKE_AUTH_TOKEN":              "secret-token",
 	})
 	for _, k := range []string{
-		"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY",
+		"ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY", "GEMINI_API_KEY",
 		"GOOGLE_GENERATIVE_AI_API_KEY", "OPENROUTER_API_KEY", "GROQ_API_KEY",
 		"MISTRAL_API_KEY", "XAI_API_KEY", "DEEPSEEK_API_KEY",
 		"TOGETHER_API_KEY", "FIREWORKS_API_KEY",
@@ -48,6 +49,10 @@ func TestSanitizeSandboxEnvAllowsModeBPlaceholderAndBaseURLOnly(t *testing.T) {
 		env  map[string]string
 	}{
 		{"real_anthropic_key", map[string]string{"ANTHROPIC_API_KEY": "sk-ant-real-key-1234567890"}},
+		{"real_claude_oauth_token", map[string]string{"CLAUDE_CODE_OAUTH_TOKEN": "sk-" + "ant-" + "oat01-real-oauth-token-1234567890"}},
+		{"non_placeholder_claude_oauth_token", map[string]string{"CLAUDE_CODE_OAUTH_TOKEN": "not-the-placeholder"}},
+		{"prefix_suffix_claude_oauth_token", map[string]string{"CLAUDE_CODE_OAUTH_TOKEN": RemotePlaceholderAPIKey + "-extra"}},
+		{"empty_claude_oauth_token", map[string]string{"CLAUDE_CODE_OAUTH_TOKEN": ""}},
 		{"real_openai_key", map[string]string{"OPENAI_API_KEY": "sk-proj-secret1234567890"}},
 		{"real_gemini_key", map[string]string{"GEMINI_API_KEY": "AIzaSyRealSecretKey1234567890"}},
 		{"real_openrouter_key", map[string]string{"OPENROUTER_API_KEY": "sk-or-v1-realkey1234567890"}},

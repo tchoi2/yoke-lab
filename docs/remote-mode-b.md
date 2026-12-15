@@ -29,7 +29,7 @@ Remote Mode B placement fails closed at spawn, wake, and rollover unless all of 
 
 `RemoteProcTransport` never inherits host `os.Environ()` and strips host API keys, control-plane authority variables, `OPENCODE_CONFIG*` overrides, and host home/XDG paths before overlaying transport-enforced variables:
 
-- **Placeholder keys only**: the active provider API key env var (for `claude-code`: `ANTHROPIC_API_KEY`; for `opencode`: the configured model's provider env var such as `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GOOGLE_GENERATIVE_AI_API_KEY`/`GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `GROQ_API_KEY`, `MISTRAL_API_KEY`, `XAI_API_KEY`, `DEEPSEEK_API_KEY`, `TOGETHER_API_KEY`, or `FIREWORKS_API_KEY`) is set strictly to the non-secret literal `yoke-placeholder`, which the sandbox egress gateway overwrites on outbound model requests. Every other value fails closed with `ErrSecretRejected`.
+- **Placeholder credentials only**: the active provider credential env var (for `claude-code`: `ANTHROPIC_API_KEY` when `execution.auth_mode` is `"api_key"` or omitted, or `CLAUDE_CODE_OAUTH_TOKEN` when `execution.auth_mode = "oauth"` with `ANTHROPIC_API_KEY` omitted; for `opencode`: the configured model's provider env var such as `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GOOGLE_GENERATIVE_AI_API_KEY`/`GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `GROQ_API_KEY`, `MISTRAL_API_KEY`, `XAI_API_KEY`, `DEEPSEEK_API_KEY`, `TOGETHER_API_KEY`, or `FIREWORKS_API_KEY`) is set strictly to the non-secret literal `yoke-placeholder`, which the sandbox egress gateway overwrites on outbound model requests. Every other value (including real API keys or OAuth tokens such as `sk-ant-oat01-...`) fails closed with `ErrSecretRejected`.
 - **Base URL isolation**: base URLs come strictly from spec `execution.provider_base_url` or the provider's public default. Host daemon base URLs (`anthropic_base`, `OPENAI_BASE_URL`, etc.) are never forwarded into remote sandboxes. For `opencode`, an explicit `provider_base_url` is written into `providers.<provider>.settings.baseURL` in compiled `opencode.json`.
 - **Gateway CA**: `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, and `GIT_SSL_CAINFO` are set to the driver-reported `effective_egress.gateway_ca_path` whenever an `egress_profile` is active (or whenever the driver reports a non-empty `gateway_ca_path`). Mode A remote `exec` and interactive shell (`pty.open`) sessions also receive `GIT_SSL_CAINFO` whenever `gateway_ca_path` is non-empty.
 - **Claude Code specifics**:
@@ -46,6 +46,26 @@ Remote Mode B placement fails closed at spawn, wake, and rollover unless all of 
     3. Scrubs persisted permission grants in `/tmp/.yoke/home/data/opencode/opencode.db` (`UPDATE session_v2 SET permission = NULL; DELETE FROM permission;`), failing closed if the database exists and scrubbing fails or required schema tables/columns are missing. Snapshot capture also audits and scrubs these tables and emits `remote.harness_home_permission_state_detected` if non-empty rows are found.
     4. Verifies the SHA-256 of `realpath(bin)` immediately after config creation and before `proc.spawn`, failing closed if the baseline is missing or mismatched and recycling the sandbox on mismatch. Note: this check is a **tripwire**, not a security guarantee against a compromised in-sandbox process running under the same UID (there is a hash-then-exec TOCTOU window, and if an image ships the `opencode-ai` npm wrapper script instead of linking directly to the platform binary, `realpath(bin)` hashes the wrapper script rather than the resolved platform binary).
 - **Sandbox-lifetime policy boundary, recycle on tightening, and reattach recycle**: within a single sandbox lifetime, an agent that has executed shell commands controls everything owned by its UID inside the sandbox (including lingering background jobs, which Mode B deliberately preserves across turns). In-sandbox harness policy enforcement is therefore only as strong as the **loosest earlier turn** in that sandbox lifetime. Whenever a new turn's effective policy is strictly tighter than any earlier turn in the same sandbox (for example, newly denied tools, narrowed allowed tools, `plan` mode enabled, or narrowed workspace paths) -- or whenever a persisted Mode B sandbox (`claude-code` or `opencode`) is reattached after a daemon restart with unknown prior policy history and binary state -- yoke quiesces the harness, captures a verified post-quiesce workspace and allowlisted harness-home snapshot, destroys the sandbox (killing all lingering background processes), and wakes into a fresh sandbox (taking a fresh binary SHA-256 baseline) before running the turn. Real security enforcement comes from the sandbox boundary itself, the egress gateway policy, the absence of real credentials in the sandbox, and host-side Zone 1 diff/promote gates.
+
+## Claude Code authentication modes
+
+Remote Mode B `claude-code` supports three gateway authentication patterns controlled by `execution.auth_mode` and `execution.provider_base_url`:
+
+1. **`api_key` (direct provider API key, default)**:
+   - Configure `auth_mode = "api_key"` (or omit `auth_mode`) with `provider_base_url` omitted or set to `https://api.anthropic.com`.
+   - yoke sets `ANTHROPIC_API_KEY=yoke-placeholder` and never sets `CLAUDE_CODE_OAUTH_TOKEN`.
+   - Claude Code sends `x-api-key: yoke-placeholder`; the egress gateway overwrites `x-api-key` with the real Anthropic API key on outbound requests.
+2. **LLM gateway / proxy (`api_key` mode with `provider_base_url`)**:
+   - Configure `auth_mode = "api_key"` (or omit `auth_mode`) and set `provider_base_url` to the LLM proxy or gateway base URL.
+   - yoke sets `ANTHROPIC_API_KEY=yoke-placeholder` and `ANTHROPIC_BASE_URL=<provider_base_url>`.
+   - Claude Code sends `x-api-key: yoke-placeholder` to the proxy; the egress gateway strips `x-api-key` and injects the proxy's `Authorization: Bearer <token>` header on outbound requests.
+3. **`oauth` (subscription / `claude setup-token`)**:
+   - Configure `auth_mode = "oauth"` (supported strictly for `claude-code`; spec validation and policy compilation fail closed if `"claude-code"` is not in `execution.harnesses` or when compiling/launching any other harness).
+   - yoke sets `CLAUDE_CODE_OAUTH_TOKEN=yoke-placeholder` and omits `ANTHROPIC_API_KEY` completely (`ANTHROPIC_API_KEY` takes precedence in Claude Code and would override OAuth).
+   - `pkg/sandboxdriver` allows `CLAUDE_CODE_OAUTH_TOKEN` strictly when its value equals `yoke-placeholder`; real tokens (e.g. `sk-ant-oat01-...`) and all other values fail closed with `ErrSecretRejected`.
+   - Claude Code sends `Authorization: Bearer yoke-placeholder` along with its OAuth `anthropic-beta` header and no `x-api-key` header.
+   - Store a long-lived token generated via `claude setup-token` in the egress gateway's secret store as `Bearer <token>` and configure the gateway to overwrite the outbound `authorization` header.
+   - **Refresh scope**: upstream OAuth refresh lifecycle (exchanging refresh tokens for short-lived access tokens) is out of scope for static credential-injection gateways; rotate the stored `claude setup-token` in the gateway secret store when needed.
 
 ## Harness installation and version pinning
 
@@ -83,7 +103,7 @@ Usage and cost are parsed from the harness JSON event stream (`stream-json` for 
 
 ## Example AgentSpecs for remote Mode B
 
-### Claude Code
+### Claude Code (API key, default)
 
 ```toml
 api_version = "fabric.yoke/v1"
@@ -100,6 +120,33 @@ min_isolation = "I3"
 egress = "anthropic-model"
 harness_version = "2.1.72"
 provider_base_url = "https://api.anthropic.com"
+auth_mode = "api_key"
+
+[execution.workspace_policy]
+rw_paths = ["**"]
+
+[payload]
+permission_mode = "bypassPermissions"
+```
+
+### Claude Code (OAuth via `claude setup-token`)
+
+```toml
+api_version = "fabric.yoke/v1"
+kind = "AgentSpec"
+
+[metadata]
+name = "remote-claude-oauth"
+description = "Remote Mode B Claude Code OAuth worker"
+
+[execution]
+harnesses = ["claude-code"]
+default_model = "claude-sonnet-4-6"
+min_isolation = "I3"
+egress = "anthropic-oauth"
+harness_version = "2.1.72"
+provider_base_url = "https://api.anthropic.com"
+auth_mode = "oauth"
 
 [execution.workspace_policy]
 rw_paths = ["**"]

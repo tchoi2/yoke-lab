@@ -22,6 +22,10 @@ const (
 	MaxDepthCeiling   = 4
 	MinReportCapBytes = 2048
 	MaxReportCapBytes = 8192
+
+	// Remote Mode B authentication modes for execution.auth_mode.
+	AuthModeAPIKey = "api_key"
+	AuthModeOAuth  = "oauth"
 )
 
 var (
@@ -105,6 +109,7 @@ type ExecutionContract struct {
 	Capabilities    []string             `toml:"capabilities" json:"capabilities,omitempty"`
 	HarnessVersion  string               `toml:"harness_version" json:"harness_version,omitempty"`
 	ProviderBaseURL string               `toml:"provider_base_url" json:"provider_base_url,omitempty"`
+	AuthMode        string               `toml:"auth_mode" json:"auth_mode,omitempty"`
 }
 
 // ContextSource is one entry in an AgentSpec's ordered ContextRecipe (D3.3).
@@ -299,6 +304,23 @@ func (s AgentSpec) Validate() error {
 			return fmt.Errorf("execution.provider_base_url %q must be a valid http(s) URL: %w", bu, ErrInvalidSpec)
 		}
 	}
+	authMode, amErr := NormalizeAuthMode(exec.AuthMode)
+	if amErr != nil {
+		return fmt.Errorf("execution.auth_mode: %w: %w", amErr, ErrInvalidSpec)
+	}
+	if authMode == AuthModeOAuth {
+		hasClaude := false
+		for _, h := range exec.Harnesses {
+			if strings.TrimSpace(h) == "claude-code" {
+				hasClaude = true
+				break
+			}
+		}
+		if !hasClaude {
+			return fmt.Errorf("execution.auth_mode %q is only supported for harness \"claude-code\" and requires \"claude-code\" in execution.harnesses: %w",
+				authMode, ErrInvalidSpec)
+		}
+	}
 
 	for i, src := range s.ContextRecipe {
 		if strings.TrimSpace(src.Source) == "" {
@@ -362,4 +384,17 @@ func ValidatePinnedHarnessVersion(v string) error {
 		return fmt.Errorf("harness version %q must be an exact pinned semver (e.g. 2.1.72); tags and ranges are refused", v)
 	}
 	return nil
+}
+
+// NormalizeAuthMode trims and validates execution.auth_mode, defaulting empty
+// values to AuthModeAPIKey ("api_key"). Unknown values fail closed.
+func NormalizeAuthMode(raw string) (string, error) {
+	switch strings.TrimSpace(raw) {
+	case "", AuthModeAPIKey:
+		return AuthModeAPIKey, nil
+	case AuthModeOAuth:
+		return AuthModeOAuth, nil
+	default:
+		return "", fmt.Errorf("unsupported auth_mode %q (expected %q or %q)", raw, AuthModeAPIKey, AuthModeOAuth)
+	}
 }

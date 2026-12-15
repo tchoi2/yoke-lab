@@ -206,6 +206,15 @@ func Compile(sp IndexedSpec, desc adapter.HarnessDescriptor, overrides BoundedOv
 			desc.HarnessID, sp.Name, sp.Spec.Execution.Harnesses, ErrHarnessNotAllowed)
 	}
 
+	authMode, amErr := NormalizeAuthMode(sp.Spec.Execution.AuthMode)
+	if amErr != nil {
+		return CompiledPolicy{}, fmt.Errorf("execution.auth_mode: %w: %w", amErr, ErrInvalidSpec)
+	}
+	if authMode == AuthModeOAuth && desc.HarnessID != HarnessClaudeCode {
+		return CompiledPolicy{}, fmt.Errorf("execution.auth_mode %q is only supported for harness %q (got %q): %w",
+			authMode, HarnessClaudeCode, desc.HarnessID, ErrInvalidSpec)
+	}
+
 	// Fail closed immediately when placement isolation is below spec.min_isolation (NEVER bypassed by AllowAdvisory).
 	minIso := strings.TrimSpace(sp.Spec.Execution.MinIsolation)
 	effectiveIso := minIso
@@ -274,6 +283,7 @@ func Compile(sp IndexedSpec, desc adapter.HarnessDescriptor, overrides BoundedOv
 
 	profile := adapter.PolicyProfile{
 		Model:           sp.Spec.Execution.DefaultModel,
+		AuthMode:        authMode,
 		PermissionMode:  sp.Spec.Payload.PermissionMode,
 		AllowedTools:    allowedTools,
 		DisallowedTools: disallowedTools,

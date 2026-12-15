@@ -107,7 +107,7 @@ type RemoteProcTransport struct {
 	// WorkDir optionally overrides ProcessSpec.WorkDir inside the remote sandbox (default ".").
 	WorkDir string
 	// BaseEnv holds transport-enforced remote env vars (HOME, ANTHROPIC_BASE_URL,
-	// ANTHROPIC_API_KEY=yoke-placeholder, telemetry/auto-update disable vars).
+	// ANTHROPIC_API_KEY/CLAUDE_CODE_OAUTH_TOKEN=yoke-placeholder, telemetry/auto-update disable vars).
 	// BaseEnv always overrides colliding keys from ProcessSpec.Env.
 	BaseEnv map[string]string
 	// BeforeStart optionally runs inside the sandbox immediately before

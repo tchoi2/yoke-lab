@@ -2898,3 +2898,266 @@ func TestRemoteModeB_ClaudeHarnessHomeAllowlistAndBeforeStartScrub(t *testing.T)
 		}
 	})
 }
+
+func TestRemoteModeB_ClaudeCodeAuthModesAndOAuthPlaceholderGate(t *testing.T) {
+	const (
+		hostAPIKeySentinel = "sk-" + "ant-" + "HOST-API-KEY-SENTINEL-MUST-NOT-LEAK"
+		hostOAuthSentinel  = "sk-" + "ant-" + "oat01-HOST-OAUTH-SENTINEL-MUST-NOT-LEAK"
+		realOAuthMutant    = "sk-" + "ant-" + "oat01-REAL-OAUTH-MUTANT-MUST-REJECT-12345"
+	)
+	t.Setenv("ANTHROPIC_API_KEY", hostAPIKeySentinel)
+	t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", hostOAuthSentinel)
+
+	const remoteModeBCCOAuthSpec = `api_version = "fabric.yoke/v1"
+kind = "AgentSpec"
+
+[metadata]
+name = "remote-cc-oauth"
+description = "Remote Mode B Claude Code OAuth worker"
+
+[execution]
+harnesses = ["claude-code"]
+default_model = "claude-sonnet-4-6"
+min_isolation = "I3"
+egress = "anthropic-model"
+harness_version = "2.1.72"
+provider_base_url = "https://api.anthropic.com"
+auth_mode = "oauth"
+
+[payload]
+permission_mode = "bypassPermissions"
+`
+
+	const remoteModeBCCMultiOAuthSpec = `api_version = "fabric.yoke/v1"
+kind = "AgentSpec"
+
+[metadata]
+name = "remote-cc-multi-oauth"
+description = "Multi-harness spec with oauth auth_mode"
+
+[execution]
+harnesses = ["claude-code", "opencode"]
+default_model = "claude-sonnet-4-6"
+min_isolation = "I3"
+egress = "anthropic-model"
+harness_version = "2.1.72"
+auth_mode = "oauth"
+
+[payload]
+permission_mode = "bypassPermissions"
+`
+
+	realDriverBin := buildFakeDriverBin(t)
+
+	readEnvFile := func(t *testing.T, data []byte) map[string]string {
+		t.Helper()
+		m := make(map[string]string)
+		for _, ln := range strings.Split(string(data), "\n") {
+			if k, v, ok := strings.Cut(ln, "="); ok {
+				m[k] = v
+			}
+		}
+		return m
+	}
+
+	t.Run("oauth_sets_placeholder_oauth_token_and_omits_api_key", func(t *testing.T) {
+		wireLog := filepath.Join(t.TempDir(), "wire-oauth.jsonl")
+		wrapperBin := writeWireRecordingDriverWrapper(t, realDriverBin, wireLog, "")
+		wrapperArgs := []string{
+			realDriverBin, wireLog, "",
+			"--isolation", "I3",
+			"--no-suspend",
+			"--egress-profiles", "anthropic-model=pol-anthropic",
+			"--gateway-ca-path", "/etc/ssl/certs/yoke-test-gateway-ca.pem",
+		}
+		h := newRemoteModeBHarnessWithCustomProvider(t, map[string]string{
+			"remote-cc-oauth.toml": remoteModeBCCOAuthSpec,
+		}, wrapperBin, wrapperArgs, nil)
+
+		sp, err := h.orch.SpawnManagedAgent(h.ctx, orchestrator.SpawnRequest{
+			ID:            "agt_cc_oauth",
+			Name:          "cc-oauth",
+			SpecRef:       "remote-cc-oauth",
+			Harness:       "claude-code",
+			DriverName:    "cloud",
+			EgressProfile: "anthropic-model",
+			WorkDir:       h.repo,
+			Prompt:        "DUMP_ENV:oauth_env.txt",
+		})
+		if err != nil {
+			t.Fatalf("SpawnManagedAgent(oauth): %v", err)
+		}
+		if sp.CompiledPolicy.Profile.AuthMode != spec.AuthModeOAuth {
+			t.Fatalf("CompiledPolicy.Profile.AuthMode = %q, want %q", sp.CompiledPolicy.Profile.AuthMode, spec.AuthModeOAuth)
+		}
+
+		aid := sp.Detail.Agent.ID
+		tasks := waitForTaskCount(t, h.ds, aid, 1, 15*time.Second)
+		if tasks[0].Status != store.TaskStatusCompleted {
+			t.Fatalf("oauth turn failed: %s", tasks[0].Report)
+		}
+
+		wEnvs := readWireProcSpawnEnvs(t, wireLog)
+		if len(wEnvs) == 0 {
+			t.Fatal("expected proc.spawn wire env")
+		}
+		for _, em := range wEnvs {
+			if em["CLAUDE_CODE_OAUTH_TOKEN"] != adapter.RemotePlaceholderAPIKey {
+				t.Fatalf("wire CLAUDE_CODE_OAUTH_TOKEN = %q, want %q", em["CLAUDE_CODE_OAUTH_TOKEN"], adapter.RemotePlaceholderAPIKey)
+			}
+			if v, exists := em["ANTHROPIC_API_KEY"]; exists {
+				t.Fatalf("wire env MUST omit ANTHROPIC_API_KEY in oauth mode, got %q", v)
+			}
+		}
+
+		sbID := h.orch.LiveRemoteSandboxID(aid)
+		ex, err := h.prov.Executor(sbID)
+		if err != nil {
+			t.Fatalf("Executor: %v", err)
+		}
+		envRead, err := ex.Read(h.ctx, executor.ReadReq{Path: "oauth_env.txt"})
+		if err != nil {
+			t.Fatalf("read oauth_env.txt: %v", err)
+		}
+		envMap := readEnvFile(t, envRead.Data)
+		if envMap["CLAUDE_CODE_OAUTH_TOKEN"] != adapter.RemotePlaceholderAPIKey {
+			t.Fatalf("sandbox CLAUDE_CODE_OAUTH_TOKEN = %q, want %q", envMap["CLAUDE_CODE_OAUTH_TOKEN"], adapter.RemotePlaceholderAPIKey)
+		}
+		if v, exists := envMap["ANTHROPIC_API_KEY"]; exists {
+			t.Fatalf("sandbox process env MUST omit ANTHROPIC_API_KEY in oauth mode, got %q", v)
+		}
+	})
+
+	t.Run("default_api_key_sets_api_key_and_omits_oauth_token", func(t *testing.T) {
+		wireLog := filepath.Join(t.TempDir(), "wire-apikey.jsonl")
+		wrapperBin := writeWireRecordingDriverWrapper(t, realDriverBin, wireLog, "")
+		wrapperArgs := []string{
+			realDriverBin, wireLog, "",
+			"--isolation", "I3",
+			"--no-suspend",
+			"--egress-profiles", "anthropic-model=pol-anthropic",
+			"--gateway-ca-path", "/etc/ssl/certs/yoke-test-gateway-ca.pem",
+		}
+		h := newRemoteModeBHarnessWithCustomProvider(t, map[string]string{
+			"remote-cc.toml": remoteModeBCCSpec,
+		}, wrapperBin, wrapperArgs, nil)
+
+		sp, err := h.orch.SpawnManagedAgent(h.ctx, orchestrator.SpawnRequest{
+			ID:            "agt_cc_apikey",
+			Name:          "cc-apikey",
+			SpecRef:       "remote-cc",
+			Harness:       "claude-code",
+			DriverName:    "cloud",
+			EgressProfile: "anthropic-model",
+			WorkDir:       h.repo,
+			Prompt:        "DUMP_ENV:apikey_env.txt",
+		})
+		if err != nil {
+			t.Fatalf("SpawnManagedAgent(api_key): %v", err)
+		}
+		if sp.CompiledPolicy.Profile.AuthMode != spec.AuthModeAPIKey {
+			t.Fatalf("CompiledPolicy.Profile.AuthMode = %q, want %q", sp.CompiledPolicy.Profile.AuthMode, spec.AuthModeAPIKey)
+		}
+
+		aid := sp.Detail.Agent.ID
+		tasks := waitForTaskCount(t, h.ds, aid, 1, 15*time.Second)
+		if tasks[0].Status != store.TaskStatusCompleted {
+			t.Fatalf("api_key turn failed: %s", tasks[0].Report)
+		}
+
+		wEnvs := readWireProcSpawnEnvs(t, wireLog)
+		if len(wEnvs) == 0 {
+			t.Fatal("expected proc.spawn wire env")
+		}
+		for _, em := range wEnvs {
+			if em["ANTHROPIC_API_KEY"] != adapter.RemotePlaceholderAPIKey {
+				t.Fatalf("wire ANTHROPIC_API_KEY = %q, want %q", em["ANTHROPIC_API_KEY"], adapter.RemotePlaceholderAPIKey)
+			}
+			if v, exists := em["CLAUDE_CODE_OAUTH_TOKEN"]; exists {
+				t.Fatalf("wire env MUST omit CLAUDE_CODE_OAUTH_TOKEN in api_key mode, got %q", v)
+			}
+		}
+
+		sbID := h.orch.LiveRemoteSandboxID(aid)
+		ex, err := h.prov.Executor(sbID)
+		if err != nil {
+			t.Fatalf("Executor: %v", err)
+		}
+		envRead, err := ex.Read(h.ctx, executor.ReadReq{Path: "apikey_env.txt"})
+		if err != nil {
+			t.Fatalf("read apikey_env.txt: %v", err)
+		}
+		envMap := readEnvFile(t, envRead.Data)
+		if envMap["ANTHROPIC_API_KEY"] != adapter.RemotePlaceholderAPIKey {
+			t.Fatalf("sandbox ANTHROPIC_API_KEY = %q, want %q", envMap["ANTHROPIC_API_KEY"], adapter.RemotePlaceholderAPIKey)
+		}
+		if v, exists := envMap["CLAUDE_CODE_OAUTH_TOKEN"]; exists {
+			t.Fatalf("sandbox process env MUST omit CLAUDE_CODE_OAUTH_TOKEN in api_key mode, got %q", v)
+		}
+	})
+
+	t.Run("real_oauth_token_mutant_fails_closed_before_wire", func(t *testing.T) {
+		wireLog := filepath.Join(t.TempDir(), "wire-oauth-mutant.jsonl")
+		wrapperBin := writeWireRecordingDriverWrapper(t, realDriverBin, wireLog, "")
+		wrapperArgs := []string{
+			realDriverBin, wireLog, "",
+			"--isolation", "I3",
+			"--no-suspend",
+			"--egress-profiles", "anthropic-model=pol-anthropic",
+			"--gateway-ca-path", "/etc/ssl/certs/yoke-test-gateway-ca.pem",
+		}
+		h := newRemoteModeBHarnessWithCustomProvider(t, map[string]string{
+			"remote-cc-oauth.toml": remoteModeBCCOAuthSpec,
+		}, wrapperBin, wrapperArgs, nil)
+		h.orch.SetTestMutantPreSanitizeRealKey(realOAuthMutant)
+
+		sp, err := h.orch.SpawnManagedAgent(h.ctx, orchestrator.SpawnRequest{
+			ID:            "agt_cc_oauth_mutant",
+			Name:          "cc-oauth-mutant",
+			SpecRef:       "remote-cc-oauth",
+			Harness:       "claude-code",
+			DriverName:    "cloud",
+			EgressProfile: "anthropic-model",
+			WorkDir:       h.repo,
+			Prompt:        "DUMP_ENV:should_not_run.txt",
+		})
+		if err != nil {
+			t.Fatalf("SpawnManagedAgent(oauth mutant): %v", err)
+		}
+		aid := sp.Detail.Agent.ID
+		waitForModeB(t, 10*time.Second, func() bool {
+			a, gerr := h.ds.GetAgent(aid)
+			return gerr == nil && a.Blocked && a.BlockedKind == "launch_failed"
+		}, "oauth real-token mutant blocked fail-closed")
+
+		agt, _ := h.ds.GetAgent(aid)
+		if !strings.Contains(agt.BlockedPayloadJSON, "secret") && !strings.Contains(agt.BlockedPayloadJSON, "CLAUDE_CODE_OAUTH_TOKEN") {
+			t.Fatalf("expected ErrSecretRejected / CLAUDE_CODE_OAUTH_TOKEN in blocked payload, got %s", agt.BlockedPayloadJSON)
+		}
+		for _, em := range readWireProcSpawnEnvs(t, wireLog) {
+			for k, v := range em {
+				if strings.Contains(v, realOAuthMutant) || strings.Contains(v, "MUTANT") {
+					t.Fatalf("real OAuth token leaked to wire env %s", k)
+				}
+			}
+		}
+	})
+
+	t.Run("oauth_rejected_for_non_claude_harness_at_spawn", func(t *testing.T) {
+		h := newRemoteModeBHarness(t, map[string]string{
+			"remote-cc-multi-oauth.toml": remoteModeBCCMultiOAuthSpec,
+		}, nil)
+		if _, err := h.orch.SpawnManagedAgent(h.ctx, orchestrator.SpawnRequest{
+			ID:            "agt_oc_oauth_bad",
+			Name:          "oc-oauth-bad",
+			SpecRef:       "remote-cc-multi-oauth",
+			Harness:       "opencode",
+			DriverName:    "cloud",
+			EgressProfile: "anthropic-model",
+			WorkDir:       h.repo,
+			Prompt:        "should fail closed",
+		}); !errors.Is(err, spec.ErrInvalidSpec) {
+			t.Fatalf("expected spec.ErrInvalidSpec when spawning opencode with auth_mode=oauth, got %v", err)
+		}
+	})
+}

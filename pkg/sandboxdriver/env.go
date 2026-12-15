@@ -11,6 +11,7 @@ var forbiddenExactEnvKeys = map[string]bool{
 	"YOKE_AUTH_TOKEN":                true,
 	"YOKE_TOKEN":                     true,
 	"ANTHROPIC_API_KEY":              true,
+	"CLAUDE_CODE_OAUTH_TOKEN":        true,
 	"OPENAI_API_KEY":                 true,
 	"GEMINI_API_KEY":                 true,
 	"GOOGLE_API_KEY":                 true,
@@ -192,8 +193,9 @@ func IsForbiddenSandboxEnvValue(val string) bool {
 	return false
 }
 
-// RemotePlaceholderAPIKey is the exact non-secret placeholder API key permitted
-// for remote Mode B harnesses whose real credentials are injected by the egress gateway.
+// RemotePlaceholderAPIKey is the exact non-secret placeholder credential permitted
+// for remote Mode B harnesses (both API key and OAuth placeholder env vars) whose
+// real credentials are injected by the egress gateway.
 const RemotePlaceholderAPIKey = "yoke-placeholder"
 
 func isAllowedRemoteModeBEnv(key, val string) bool {
@@ -203,6 +205,7 @@ func isAllowedRemoteModeBEnv(key, val string) bool {
 	u := strings.ToUpper(strings.TrimSpace(key))
 	switch u {
 	case "ANTHROPIC_API_KEY",
+		"CLAUDE_CODE_OAUTH_TOKEN",
 		"OPENAI_API_KEY",
 		"GEMINI_API_KEY",
 		"GOOGLE_GENERATIVE_AI_API_KEY",

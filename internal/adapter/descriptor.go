@@ -78,6 +78,7 @@ func (d HarnessDescriptor) Validate() error {
 // Zone 1 compiles launch policies; the adapter only executes them.
 type PolicyProfile struct {
 	Model           string            `json:"model,omitempty"`
+	AuthMode        string            `json:"auth_mode,omitempty"`
 	PermissionMode  string            `json:"permission_mode,omitempty"`
 	AllowedTools    []string          `json:"allowed_tools,omitempty"`
 	DisallowedTools []string          `json:"disallowed_tools,omitempty"`
