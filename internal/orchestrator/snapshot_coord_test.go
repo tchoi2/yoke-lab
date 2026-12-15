@@ -16,6 +16,7 @@ import (
 )
 
 func TestAsyncSnapshotCoord_BurstCoalescingAtMostTwoSnapshots(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	var snapCount atomic.Int32
 	firstSnapEntered := make(chan struct{}, 1)
 	releaseFirstSnap := make(chan struct{})
@@ -105,6 +106,7 @@ func TestAsyncSnapshotCoord_BurstCoalescingAtMostTwoSnapshots(t *testing.T) {
 }
 
 func TestAsyncSnapshotCoord_TurnBoundarySupersedesBurstOfExecsInExactOneSnapshot(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	var snapCount atomic.Int32
 	blk := &blockingRemoteAdapter{
 		startedCh: make(chan struct{}, 2),
@@ -185,6 +187,7 @@ func TestAsyncSnapshotCoord_TurnBoundarySupersedesBurstOfExecsInExactOneSnapshot
 }
 
 func TestAsyncSnapshotCoord_DegradedBackoffLeaseHeldAndDiscardUnsnapshottedRetire(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	var failSnap atomic.Bool
 	var attempts atomic.Int32
 	failSnap.Store(true)
@@ -274,6 +277,7 @@ func TestAsyncSnapshotCoord_DegradedBackoffLeaseHeldAndDiscardUnsnapshottedRetir
 }
 
 func TestAsyncSnapshotCoord_DegradedRecoversOnBackoffRetryAndAllowsCleanSleep(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	var failSnap atomic.Bool
 	failSnap.Store(true)
 
@@ -324,6 +328,7 @@ func TestAsyncSnapshotCoord_DegradedRecoversOnBackoffRetryAndAllowsCleanSleep(t 
 }
 
 func TestAsyncSnapshotCoord_ConcurrentRaceLoopExecSleepDiffPromote(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	h := setupShellExecHarness(t, func(cfg *orchestrator.Config) {
 		cfg.RemoteIdleTimeout = 60 * time.Millisecond
 		cfg.TickInterval = 15 * time.Millisecond

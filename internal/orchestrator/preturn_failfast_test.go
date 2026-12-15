@@ -98,6 +98,7 @@ func initTestSHA256GitRepo(t *testing.T) string {
 //     and blocked_notice are emitted, env.LastError is persisted, and subsequent ReconcileOnce
 //     ticks NEVER re-wake the agent into an infinite loop.
 func TestPreTurn_LocalFailureCreatesZeroSandboxesAndFailsFast(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
@@ -291,6 +292,7 @@ func TestPreTurn_LocalFailureCreatesZeroSandboxesAndFailsFast(t *testing.T) {
 //   - When the transient error is resolved and a NEW inbox item arrives, the agent
 //     wakes cleanly, succeeds, and clears env.LastError and Blocked.
 func TestPreTurn_RemoteUploadFailurePreservesLastErrorStopsLoopAndRecovers(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
@@ -525,6 +527,7 @@ func TestPreTurn_RemoteUploadFailurePreservesLastErrorStopsLoopAndRecovers(t *te
 // TestRemoteSHA256Repo_FullTurnSleepRehydrateAndPromote verifies end-to-end
 // remote orchestrator execution against a real SHA-256 git repository.
 func TestRemoteSHA256Repo_FullTurnSleepRehydrateAndPromote(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 

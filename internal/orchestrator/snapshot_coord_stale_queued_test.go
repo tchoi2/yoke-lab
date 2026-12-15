@@ -19,6 +19,7 @@ import (
 // and the single snapshot covers that newer mutationSeq and releases its lease,
 // the worker does NOT loop into a second, lease-less snapshot on the stale queued flag.
 func TestAsyncSnapshotStaleQueuedAfterFullCoverage(t *testing.T) {
+	ParallelTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	tmp := t.TempDir()
@@ -128,6 +129,7 @@ func (s *hookEventSink) EmitUsage(adapter.UsageRecord) {}
 // before the worker released its lease does NOT launch a second loop iteration
 // without a keep-awake lease or double-increment retryCount.
 func TestAsyncSnapshotErrorPathStaleQueuedDoesNotContinueWithoutLease(t *testing.T) {
+	ParallelTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 

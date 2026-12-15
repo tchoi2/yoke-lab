@@ -461,6 +461,7 @@ func TestShellExec_HostEnvIsolation_ExecAndPTY(t *testing.T) {
 }
 
 func TestShellExec_ExecSnapshotDiffPromoteTimeoutCapAndAudit(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	h := setupShellExecHarness(t, nil, nil)
 	defer h.cleanup()
 	ctx := context.Background()
@@ -577,6 +578,7 @@ func TestShellExec_ExecSnapshotDiffPromoteTimeoutCapAndAudit(t *testing.T) {
 }
 
 func TestShellExec_ShellCloseLeaseExpiryIdleTimeoutBoundsAndAudit(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	// Short idle timeout & lease TTL for fast deterministic testing of all lifecycle paths.
 	h := setupShellExecHarness(t, func(cfg *orchestrator.Config) {
 		cfg.RemoteIdleTimeout = 250 * time.Millisecond
@@ -761,6 +763,7 @@ func TestShellExec_ShellCloseLeaseExpiryIdleTimeoutBoundsAndAudit(t *testing.T) 
 }
 
 func TestShellExec_IdleTimeoutClosesAndSnapshotsBeforeLeaseRelease(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	h := setupShellExecHarness(t, func(cfg *orchestrator.Config) {
 		cfg.ShellIdleTimeout = 400 * time.Millisecond
 		cfg.ShellLeaseTTL = 10 * time.Second // lease stays alive; idle timeout must fire first!
@@ -876,6 +879,7 @@ func (b *blockingRemoteAdapter) Fork(context.Context, adapter.ForkReq) (adapter.
 }
 
 func TestShellExec_ConcurrentTurnWarningWithoutBlocking(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	blk := &blockingRemoteAdapter{
 		startedCh: make(chan struct{}, 2),
 		releaseCh: make(chan struct{}),
@@ -955,6 +959,7 @@ func TestShellExec_ConcurrentTurnWarningWithoutBlocking(t *testing.T) {
 }
 
 func TestShellExec_B1_RaceOpenWithTerminateRetireAndStop(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	t.Run("Terminate_during_cold_boot_and_PTYOpen", func(t *testing.T) {
 		h := setupShellExecHarness(t, nil, nil)
 		defer h.cleanup()
@@ -1231,6 +1236,7 @@ func TestShellExec_B1_RaceOpenWithTerminateRetireAndStop(t *testing.T) {
 }
 
 func TestShellExec_S1_SnapshotFailureDoesNotOverrideActiveTurn(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	var failSnap atomic.Bool
 	blk := &blockingRemoteAdapter{
 		startedCh: make(chan struct{}, 2),
@@ -1406,6 +1412,7 @@ func TestShellExec_S2_ReconcilerReapsExpiredShellAsynchronously(t *testing.T) {
 }
 
 func TestShellExec_Nit1_PerStreamTruncationAndFailedEnsureAudit(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	h := setupShellExecHarness(t, nil, nil)
 	defer h.cleanup()
 	ctx := context.Background()
@@ -1466,6 +1473,7 @@ func TestShellExec_Nit1_PerStreamTruncationAndFailedEnsureAudit(t *testing.T) {
 }
 
 func TestShellExec_F3_GitSSLCAInfoFromEffectiveEgress(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	ctx := context.Background()
 
 	t.Run("injects_git_ssl_cainfo_when_gateway_ca_path_reported", func(t *testing.T) {

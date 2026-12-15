@@ -371,6 +371,7 @@ func (h *autoRetryHarness) driveUntilLaunchFailed(t *testing.T, ctx context.Cont
 }
 
 func TestAutoRetry_DriverDownThenRecoversViaProbeRunsWithoutNewMessage(t *testing.T) {
+	ParallelTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -464,6 +465,7 @@ func TestAutoRetry_DriverDownThenRecoversViaProbeRunsWithoutNewMessage(t *testin
 }
 
 func TestAutoRetry_SubprocessDriverKillAndReconnectRunsWithoutNewMessage(t *testing.T) {
+	ParallelTest(t)
 	if runtime.GOOS == "windows" {
 		t.Skip("SIGKILL subprocess test is Unix-only")
 	}
@@ -607,6 +609,7 @@ exec %q "$@"
 }
 
 func TestAutoRetry_RecoveryViaFirstSuccessfulRPC(t *testing.T) {
+	ParallelTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -744,6 +747,7 @@ func TestAutoRetry_DefiniteErrorsNeverAutoRetriedAndMutant(t *testing.T) {
 }
 
 func TestAutoRetry_NeverRetriesBudgetBlockedHeldOrRetired(t *testing.T) {
+	ParallelTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -873,6 +877,7 @@ func TestAutoRetry_NeverRetriesBudgetBlockedHeldOrRetired(t *testing.T) {
 }
 
 func TestAutoRetry_ExponentialBackoffCapAndResets(t *testing.T) {
+	ParallelTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
@@ -1005,6 +1010,7 @@ func TestAutoRetry_ExponentialBackoffCapAndResets(t *testing.T) {
 }
 
 func TestAutoRetry_MaxBackoffCap15mEnforcedEndToEnd(t *testing.T) {
+	ParallelTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 

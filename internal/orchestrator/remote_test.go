@@ -218,6 +218,7 @@ func waitForCondition(t *testing.T, timeout time.Duration, desc string, cond fun
 }
 
 func TestRemoteSpawnFailClosedGates(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -414,6 +415,7 @@ func TestRemoteSpawnFailClosedGates(t *testing.T) {
 }
 
 func TestRemoteModeAEndToEndTurnDiffPromote(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
@@ -591,6 +593,7 @@ func TestRemoteModeAEndToEndTurnDiffPromote(t *testing.T) {
 }
 
 func TestRemoteUnifiedRehydrateIdleSleepRestartAndLoss(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
@@ -927,6 +930,7 @@ func TestRemoteUnifiedRehydrateIdleSleepRestartAndLoss(t *testing.T) {
 }
 
 func TestRemoteFailedSnapshotDegradedPosture(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -1071,6 +1075,7 @@ func TestRemoteFailedSnapshotDegradedPosture(t *testing.T) {
 }
 
 func TestRemoteRetireAgentReapsLiveSandbox(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 

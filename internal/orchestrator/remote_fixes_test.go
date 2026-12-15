@@ -60,6 +60,7 @@ func (stubRemoteExecutor) PTYAttach(context.Context, executor.PTYAttachReq) (exe
 //  3. RequestRollover rejects rolling over a remote agent to claude-code / opencode.
 //  4. claudecode.Adapter.StartOrWake & opencode.Adapter.StartOrWake reject non-nil Executor.
 func TestRemoteBlocker1_NonExecutorHarnessRejectedAllLayers(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -258,6 +259,7 @@ permission_mode = "bypassPermissions"
 // commit the turn as failed/interrupted and transition the agent to sleeping (NEVER
 // stuck active forever!), and the next Wake MUST rehydrate from last_snapshot_id.
 func TestRemoteBlocker2_MidTurnSandboxLossCommitsFailedAndRehydrates(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
@@ -469,6 +471,7 @@ func TestRemoteBlocker2_MidTurnSandboxLossCommitsFailedAndRehydrates(t *testing.
 // turn/snapshot resets env.state to "running", clears last_error & snapshot_failed block,
 // and enables idle sleep to destroy the sandbox normally.
 func TestRemoteFix3_DegradedClearsAfterSuccessfulSnapshot(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
@@ -616,6 +619,7 @@ func TestRemoteFix3_DegradedClearsAfterSuccessfulSnapshot(t *testing.T) {
 // Stop() snapshots healthy sandboxes before destroying them, and detaches degraded/unsnapshotted
 // sandboxes so neither Stop() nor Provider.Close() destroys their unpersisted work.
 func TestRemoteFix4a_GracefulStopSnapshotsAndPreservesDegradedSandbox(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
@@ -749,6 +753,7 @@ func TestRemoteFix4a_GracefulStopSnapshotsAndPreservesDegradedSandbox(t *testing
 // Terminate attempts a best-effort Zone 1 snapshot before reaping the live remote sandbox
 // and emits C6 remote.terminate_snapshot recording success or failure.
 func TestRemoteFix4b_TerminateBestEffortSnapshotsBeforeReap(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
@@ -958,6 +963,7 @@ func TestRemoteFix4b_TerminateBestEffortSnapshotsBeforeReap(t *testing.T) {
 // sandbox, reuses a degraded sandbox that is still running, and refuses to destroy a degraded
 // sandbox whose status is unreadable/unknown without first capturing a verified snapshot.
 func TestRemoteFix4c_EnsureSandboxRequeriesStatusAndPreservesDegraded(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
@@ -1071,6 +1077,7 @@ func TestRemoteFix4c_EnsureSandboxRequeriesStatusAndPreservesDegraded(t *testing
 // losing a remote sandbox during Turn 1 BEFORE its first snapshot is captured MUST NOT
 // cause a permanent Materialize collision on Turn 2; Turn 2 re-materializes ws_<id> cleanly.
 func TestRemoteFix5_SandboxLostBeforeFirstSnapshotRecoversCleanly(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
@@ -1227,6 +1234,7 @@ func TestRemoteFix5_SandboxLostBeforeFirstSnapshotRecoversCleanly(t *testing.T) 
 
 // TestRemoteFix6_FencedStartupReconcileReapPendingAndNoStandbyWrites pins Should-fix 6(a), 6(b), and 6(c).
 func TestRemoteFix6_FencedStartupReconcileReapPendingAndNoStandbyWrites(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
@@ -1516,6 +1524,7 @@ func TestRemoteFix6_FencedStartupReconcileReapPendingAndNoStandbyWrites(t *testi
 // PrepareRetire and failed RetireAgent (e.g. ErrActiveChildren) MUST preserve Zone 1
 // snapshots; snapshots are cleaned up strictly AFTER store.RetireAgent commits.
 func TestRemoteFix7_RetireDeletesSnapshotsOnlyAfterCommit(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
@@ -1663,6 +1672,7 @@ permission_mode = "bypassPermissions"
 //	    never wiping the spec's denied_paths or bypassing the gate.
 //	(b) The denied_paths vs path_policy gate is re-checked on EVERY wake / new sandbox creation.
 func TestRemoteFix8_DeniedPathsBlankRejectionAndWakeRecheck(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
@@ -1873,6 +1883,7 @@ denied_paths = [" ", ".env"]
 // private git store causes VerifySnapshot to fail, and idle sleep MUST REFUSE to
 // destroy the live sandbox (marking degraded instead) when a fresh snapshot cannot be verified.
 func TestRemoteFix10_CorruptedSnapshotRefRefusesIdleDestroy(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
@@ -2014,6 +2025,7 @@ func TestRemoteFix10_CorruptedSnapshotRefRefusesIdleDestroy(t *testing.T) {
 // exercises the suspend -> resume path (mutating liveRemoteSandbox.suspended under o.mu)
 // concurrently with LiveRemoteSandboxID/DriverStatuses readers under -race.
 func TestRemoteFix9_SuspendResumeConcurrentRaceFree(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
@@ -2176,6 +2188,7 @@ func (s *pauseAfterCommitStore) CommitTurnOutcome(fence store.LeaderFence, req s
 // idle expiry MUST serialize with executeTurn's inFlight cleanup and suspend the
 // sandbox rather than skipping idle sleep on a stale inFlight flag.
 func TestRemoteFix9_TurnCompletionSerializesInFlightClearWithIdleSleep(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
@@ -2314,6 +2327,7 @@ func TestRemoteFix9_TurnCompletionSerializesInFlightClearWithIdleSleep(t *testin
 // sandbox if the snapshot fails; once snapshot succeeds, it persists last_snapshot_id and then
 // destroys cleanly with zero lost work.
 func TestRemoteFix4a_LeaderAcquireReattachesAndSnapshotsDetachedDegradedSandbox(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
@@ -2520,6 +2534,7 @@ func TestRemoteFix4a_LeaderAcquireReattachesAndSnapshotsDetachedDegradedSandbox(
 // when PollStatus succeeds (err == nil) and returns StateUnknown, ensureRemoteSandboxForTurn
 // MUST NOT treat the sandbox as dead or destroy it.
 func TestRemoteFix4c_PollSuccessStateUnknownDoesNotDestroySandbox(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
@@ -2694,6 +2709,7 @@ func TestRemoteFix6_RemovedDriverMarksReapPendingAndPreservesRef(t *testing.T) {
 // and root tree remain intact) MUST fail VerifySnapshot and cause idle sleep to refuse
 // destroying the live sandbox.
 func TestRemoteFix10_MissingBlobObjectRefusesIdleDestroy(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
@@ -2864,6 +2880,7 @@ func TestRemoteFix10_MissingBlobObjectRefusesIdleDestroy(t *testing.T) {
 //     with in-flight ensureRemoteSandboxForTurn creates NEVER destroys a newly created
 //     sandbox and triggers ZERO data races under -race.
 func TestRemoteBugD_ReapPendingBackoffAndCreateVsReaperRace(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
@@ -3103,6 +3120,7 @@ func TestRemoteBugD_ReapPendingBackoffAndCreateVsReaperRace(t *testing.T) {
 // MUST consult persisted env.SandboxID, re-attach & reuse the SAME sandbox (never creating
 // a fresh sandbox and orphaning unsnapshotted work).
 func TestRemoteN1_KeepThenWakeReusesPreservedSandbox(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
@@ -3302,6 +3320,7 @@ func TestRemoteN1_KeepThenWakeReusesPreservedSandbox(t *testing.T) {
 // (even when leader-acquire reconcile decides dispositionKeep on its preserved sandbox),
 // leader-acquire reconcile transitions the agent row to AgentStateSleeping so Wake succeeds!
 func TestRemoteN1_CrashLeftActiveReconcilesToSleepingAndWakes(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
@@ -3484,6 +3503,7 @@ func TestRemoteN2_NoSilentDestroySandboxInNonTestCode(t *testing.T) {
 // teardown, sandbox_id/remote_ref MUST be retained with state='reap_pending' and later
 // reaped & cleared by ProcessPendingRemoteReapsOnce once the driver recovers.
 func TestRemoteN2_FailedDestroyRetainsRefAndReapsLater(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
@@ -3718,6 +3738,7 @@ func TestRemoteN2_FailedDestroyRetainsRefAndReapsLater(t *testing.T) {
 // targeting the same agent are serialized per agent so recovery snapshot & destroy run
 // strictly once (no double recovery snapshot and no double destroy) under -race.
 func TestRemoteH2_ConcurrentReconcileAndReapLoopSerializedPerAgent(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
@@ -3890,6 +3911,7 @@ func TestRemoteH2_ConcurrentReconcileAndReapLoopSerializedPerAgent(t *testing.T)
 //  3. While a turn is actively in flight, a direct ReconcileRemoteAgentsOnStartup call MUST
 //     skip the in-flight agent and NEVER tear down its live sandbox.
 func TestRemoteS1_NoTurnDuringOnAcquireAndInFlightProtected(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 

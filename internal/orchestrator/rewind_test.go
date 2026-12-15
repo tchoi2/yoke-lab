@@ -352,6 +352,7 @@ permission_mode = "bypassPermissions"
 }
 
 func TestRewindAndUndoRoundTripCodeConversationAndBoth(t *testing.T) {
+	ParallelTest(t)
 	ctx := context.Background()
 	prov := &rewindScriptedProvider{
 		toolCallsByQ: map[string]struct {
@@ -529,6 +530,7 @@ func TestRewindBothAtomicityRollsBackCodeOnConversationFailure(t *testing.T) {
 }
 
 func TestRewindRefusedWhileTurnExecShellActiveOrHeldOrRetired(t *testing.T) {
+	ParallelTest(t)
 	ctx := context.Background()
 	prov := &rewindScriptedProvider{
 		toolCallsByQ: map[string]struct {
@@ -711,6 +713,7 @@ permission_mode = "bypassPermissions"
 }
 
 func TestRemoteRewindCodeAndUndoRoundTrip(t *testing.T) {
+	ParallelTest(t)
 	ctx := context.Background()
 	prov := &rewindScriptedProvider{
 		toolCallsByQ: map[string]struct {
@@ -1536,6 +1539,7 @@ func TestSF2TransientVerifyFailureDoesNotMarkWorkLost(t *testing.T) {
 // On startup/leader acquisition, leftover `.yoke-rewind-backup-*` dirs in local agent worktrees
 // are automatically recovered (or reported loudly in durable agent events when files collide).
 func TestBAStartupRecoversLeftoverLocalRewindBackups(t *testing.T) {
+	ParallelTest(t)
 	orch, dstore, agentID, repo := setupLocalRewindOrchestrator(t, &rewindScriptedProvider{})
 
 	// Drop a leftover backup dir with one missing file (auto-recovered) and verify durable event!
@@ -1574,6 +1578,7 @@ func TestBAStartupRecoversLeftoverLocalRewindBackups(t *testing.T) {
 // TestNit2PrewarmRemoteAgentRefusesWhileRewinding verifies Nit 2:
 // PrewarmRemoteAgent MUST check o.rewinding and refuse with ErrRewindActive while a rewind is active.
 func TestNit2PrewarmRemoteAgentRefusesWhileRewinding(t *testing.T) {
+	ParallelTest(t)
 	ctx := context.Background()
 	orch, _, _, agentID := setupRemoteRewindOrchestrator(t, &rewindScriptedProvider{})
 

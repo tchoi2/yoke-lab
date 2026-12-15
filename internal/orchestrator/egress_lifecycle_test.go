@@ -410,6 +410,7 @@ func TestEgressProfile_SurvivesWakeAndRehydrateWithMutant(t *testing.T) {
 }
 
 func TestEgressProfile_SurvivesAutoRetryAndRejectsHTTP400And403(t *testing.T) {
+	ParallelTest(t)
 	// 1. Classify remote 400 / 403 create errors as definite (permanent=true, never auto-retried).
 	for _, tc := range []struct {
 		name      string
@@ -544,6 +545,7 @@ func TestEgressProfile_SurvivesAutoRetryAndRejectsHTTP400And403(t *testing.T) {
 }
 
 func TestEgressProfile_ReattachMismatchMarksDegradedNeverAdoptsOrDestroys(t *testing.T) {
+	ParallelTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 

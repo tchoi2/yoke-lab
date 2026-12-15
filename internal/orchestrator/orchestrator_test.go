@@ -411,6 +411,7 @@ func TestSingleInboxDebounceBatchQuorumIdempotencyAndPassive(t *testing.T) {
 }
 
 func TestWakeStormSmoothingAndInteractivePriorityReservation(t *testing.T) {
+	ParallelTest(t)
 	ds, err := store.OpenDaemonStore(filepath.Join(t.TempDir(), "daemon.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -695,6 +696,7 @@ func TestLifecycleSleepingActiveIdleWarmSleepingZeroFDsAndParentReport(t *testin
 }
 
 func TestNoTurnReplayPreTurnReschedulingVsMidTurnFailure(t *testing.T) {
+	ParallelTest(t)
 	ds, err := store.OpenDaemonStore(filepath.Join(t.TempDir(), "daemon.db"))
 	if err != nil {
 		t.Fatal(err)

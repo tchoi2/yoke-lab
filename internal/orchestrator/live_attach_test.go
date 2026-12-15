@@ -248,6 +248,7 @@ func makeThrowawayGitRepoForLiveAttach(t *testing.T, objFmt string) string {
 }
 
 func TestLiveAttach_PrewarmAndTTLKeepAliveLease(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	ctx := context.Background()
 	tmp := t.TempDir()
 	repoDir := makeThrowawayGitRepoForLiveAttach(t, "sha256")
@@ -712,6 +713,7 @@ func TestLiveAttach_PublishOrderMemoryCapRetireCleanupAndNoPanic(t *testing.T) {
 }
 
 func TestLiveAttach_PrewarmRefusesLaunchFailedWithZeroCreates(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	ctx := context.Background()
 	tmp := t.TempDir()
 	repoDir := makeThrowawayGitRepoForLiveAttach(t, "sha256")
@@ -857,6 +859,7 @@ permission_mode = "dontAsk"
 }
 
 func TestLiveAttach_PrewarmVsTurnRaceLoop(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	ctx := context.Background()
 	tmp := t.TempDir()
 	repoDir := makeThrowawayGitRepoForLiveAttach(t, "sha256")

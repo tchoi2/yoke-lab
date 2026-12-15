@@ -588,6 +588,7 @@ permission_mode = "bypassPermissions"
 `
 
 func TestRemoteModeB_TurnDiffSleepWakeResumeAndInterrupt(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	var clockOffset atomic.Int64
 
 	h := newRemoteModeBHarness(t, map[string]string{
@@ -709,6 +710,7 @@ func TestRemoteModeB_TurnDiffSleepWakeResumeAndInterrupt(t *testing.T) {
 }
 
 func TestRemoteModeB_UsageRecordingAndBudgetEnforcement(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	h := newRemoteModeBHarness(t, map[string]string{
 		"remote-cc.toml": remoteModeBCCSpec,
 	}, nil)
@@ -820,6 +822,7 @@ func TestRemoteModeB_UsageRecordingAndBudgetEnforcement(t *testing.T) {
 }
 
 func TestRemoteModeB_CapabilityEgressAndVersionPinGates(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	loopbackSpec := `
 api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
@@ -1900,6 +1903,7 @@ permission_mode = "bypassPermissions"
 //	(c) Loopback replay override (no egress profile) succeeds WITHOUT gateway_ca_path and
 //	    does not set NODE_EXTRA_CA_CERTS / SSL_CERT_FILE.
 func TestRemoteModeB_GatewayCAEnvAndFailClosedGate(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	loopbackSpec := `
 api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
@@ -2021,6 +2025,7 @@ permission_mode = "bypassPermissions"
 // S4(c) regression test: local Mode B (claude-code over LocalTransport) emits usage.step
 // and enforces both between-turns and mid-turn budget kills identically to remote Mode B.
 func TestLocalModeB_MidTurnAndBetweenTurnsBudgetEnforcement(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -2132,6 +2137,7 @@ permission_mode = "bypassPermissions"
 // bg.txt in a verified Zone 1 snapshot OR preserve the sandbox (never silently destroy
 // post-turn background writes without recording work_lost).
 func TestRemoteModeB_R2B1_ShutdownAndRecoveryPreservePostTurnWrites(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	t.Run("daemon_shutdown_never_silently_destroys_modeb_post_turn_writes", func(t *testing.T) {
 		h := newRemoteModeBHarness(t, map[string]string{"remote-cc.toml": remoteModeBCCSpec}, nil)
 		sp, err := h.orch.SpawnManagedAgent(h.ctx, orchestrator.SpawnRequest{
@@ -2593,6 +2599,7 @@ func (a *sleepErrorWrappingAdapter) Sleep(ctx context.Context, agentID string) e
 // still attempting the verified Zone 1 snapshot and strictly upholding the #52 destroy
 // invariant (preserving the sandbox if the snapshot fails).
 func TestRemoteModeB_F2_SleepErrorRecordedBeforePostQuiesceSnapshot(t *testing.T) {
+	orchestrator.ParallelTest(t)
 	t.Run("shutdown_records_sleep_err_and_captures_post_quiesce_snapshot", func(t *testing.T) {
 		h := newRemoteModeBHarness(t, map[string]string{"remote-cc.toml": remoteModeBCCSpec}, nil)
 		wrapped := &sleepErrorWrappingAdapter{HarnessAdapter: h.ccAdp}

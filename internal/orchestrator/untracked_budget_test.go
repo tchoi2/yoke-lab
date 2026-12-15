@@ -148,6 +148,7 @@ func (h *pricingBudgetTestHarness) runTurnSync(t *testing.T, ag store.Agent) {
 }
 
 func TestOrchestratorUntrackedModelBudgetEnforcement(t *testing.T) {
+	ParallelTest(t)
 	ctx := context.Background()
 
 	// 1. daily_budget_usd > 0 + truly unknown model (allow_untracked_cost=false) -> refused fail-closed!

@@ -74,6 +74,7 @@ func (d *refRecordingDriver) DestroySandbox(ctx context.Context, req sandboxdriv
 // leftover-sandbox cleanup rules AND verifies persistence of known run IDs across restart,
 // read-only inspection, and C6 sandbox.reaped_orphan event emission.
 func TestOrphanScan_ReapsOldOwnRunAndProtectsReferencedYoungForeignAndPending(t *testing.T) {
+	ParallelTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -434,6 +435,7 @@ func TestReconcileTerminalStateSandboxPassesRemoteRefToFreshDriver(t *testing.T)
 // an explicit reason + C6 remote.snapshot_lease_released event instead of holding the
 // lease until terminate, while preserving snapshot_pending=1 and coveredSeq < mutationSeq.
 func TestW3FollowUp1_S3UntrackedReleasesLeaseWithReasonAndEvent(t *testing.T) {
+	ParallelTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -723,6 +725,7 @@ func TestW3FollowUp4_ParallelBoundedRetireCoordinatorDrain(t *testing.T) {
 // sleepIdleAgent are strictly serialized via agentReconcileLock so sleepIdleAgent
 // can NEVER destroy a sandbox out from under an admitted ExecAgent under -race.
 func TestW3FollowUp5_SleepIdleAndExecAgentSerialization(t *testing.T) {
+	ParallelTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -1669,6 +1672,7 @@ func TestOrphanScan_T1_TerminateAfterDriverLostNeverDestroysUnsnapshotted_AndMut
 // ensureRemoteSandboxForTurn stamps yoke-agent-id, yoke-workspace-id, and yoke-env-id
 // onto every created sandbox so B1's label defense-in-depth actually fires in production.
 func TestOrphanScan_SF1_CreateStampsOwnershipLabelsForDefenseInDepth(t *testing.T) {
+	ParallelTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 

@@ -154,6 +154,7 @@ func newTestWTOrch(t *testing.T, withRemote bool) (*Orchestrator, *store.DaemonS
 }
 
 func TestSpawnManagedAgentWorktreeValidationLocalAndRemote(t *testing.T) {
+	ParallelTest(t)
 	ctx := context.Background()
 	orch, _, _, tmp := newTestWTOrch(t, true)
 	_, wtDir := makeTestGitWorktree(t, tmp, "spawn", "feat/spawn")
@@ -210,6 +211,7 @@ func TestSpawnManagedAgentWorktreeValidationLocalAndRemote(t *testing.T) {
 }
 
 func TestWTPostCreateIdempotencyAndConcurrentSafety(t *testing.T) {
+	ParallelTest(t)
 	ctx := context.Background()
 	orch, ds, _, tmp := newTestWTOrch(t, false)
 	_, wtDir := makeTestGitWorktree(t, tmp, "postcreate", "feat/idem")
@@ -372,6 +374,7 @@ func TestWTPreRemoveRefusalsAndForceRetire(t *testing.T) {
 }
 
 func TestWTPreRemoveRemoteUnpromotedChangesSnapshotPendingAndWorkLost(t *testing.T) {
+	ParallelTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 

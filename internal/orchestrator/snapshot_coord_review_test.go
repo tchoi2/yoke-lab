@@ -580,6 +580,7 @@ func TestAsyncSnapshotCoord_S1_NoLostWakeupAgainstConcurrentClearInFlight(t *tes
 //  2. Drain/stop the in-flight async snapshot worker BEFORE snapshotBeforeTerminate & reap.
 //  3. Never allow the dying async worker to overwrite env.State="sleeping" with "degraded".
 func TestAsyncSnapshotCoord_S2_TerminateDrainsAsyncWorkerNoDoubleSnapshotNoDegradedOverwrite(t *testing.T) {
+	ParallelTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -677,6 +678,7 @@ func TestAsyncSnapshotCoord_S2_TerminateDrainsAsyncWorkerNoDoubleSnapshotNoDegra
 //     holding the lease and stalling waitForSnapshotCoverage for 30s; it must mark degraded
 //     explicitly and wake waiters immediately!
 func TestAsyncSnapshotCoord_S3_LiveIDMissingAndMismatchExplicitDegradedNoFalseCoverage(t *testing.T) {
+	ParallelTest(t)
 	for _, tc := range []string{"liveID_empty", "liveID_mismatch"} {
 		t.Run(tc, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -768,6 +770,7 @@ func TestAsyncSnapshotCoord_S3_LiveIDMissingAndMismatchExplicitDegradedNoFalseCo
 // rapid degraded retry timers firing concurrently with Stop()'s o.wg.Wait() must NEVER
 // race or panic under -race.
 func TestAsyncSnapshotCoord_S4_RetryTimerNeverRacesStopWaitGroup(t *testing.T) {
+	ParallelTest(t)
 	for iter := 0; iter < 6; iter++ {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		tmp := t.TempDir()
@@ -1120,6 +1123,7 @@ func TestAsyncSnapshotCoord_R3_FailedPendingWriteFailsClosedBeforeMutation(t *te
 // clearPendingIfCovered MUST NOT overwrite snapshot_pending=1 when a newer mutationSeq
 // arrived or an exec is still active (as in shutdownRemoteSandboxes / snapshotBeforeTerminate).
 func TestAsyncSnapshotCoord_R4_ClearPendingIfCoveredNeverClobbersNewerExec(t *testing.T) {
+	ParallelTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -1214,6 +1218,7 @@ func TestAsyncSnapshotCoord_R4_ClearPendingIfCoveredNeverClobbersNewerExec(t *te
 // if Terminate returns early (e.g. agent is held), open shells MUST NOT be closed with
 // skipSnapshot=true and durable snapshot_pending MUST remain set!
 func TestAsyncSnapshotCoord_R5_TerminateEarlyReturnPreservesOpenShellAndPending(t *testing.T) {
+	ParallelTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -1296,6 +1301,7 @@ func TestAsyncSnapshotCoord_R5_TerminateEarlyReturnPreservesOpenShellAndPending(
 // it MUST record work_lost=true (crash_unsnapshotted) and cleanly reset snapshot_pending=0 on
 // the replacement sandbox once bound!
 func TestAsyncSnapshotCoord_R6_EnsureRecordsWorkLostOnDeadPendingSandboxAndResetsOnReplace(t *testing.T) {
+	ParallelTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -1763,6 +1769,7 @@ func (a *t1BlockingTurnAdapter) Fork(context.Context, adapter.ForkReq) (adapter.
 // (even though executeTurn's defer has not yet cleared o.inFlight[agentID] or a shell is
 // still in closing state when snapshotBeforeTerminate runs).
 func TestAsyncSnapshotCoord_T1_TerminateMidTurnWithOpenShellNoFalseWorkLost(t *testing.T) {
+	ParallelTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
