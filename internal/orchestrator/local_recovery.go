@@ -19,12 +19,15 @@ import (
 )
 
 const (
-	localCrashInterruptedReason         = "daemon_restarted_mid_turn: daemon restarted while local turn was in flight"
-	BlockedKindCrashRecoveryStalled     = "crash_recovery_stalled"
-	defaultLocalRecoveryAgentTimeout    = 15 * time.Second
-	defaultLocalRecoveryBaseBackoff     = 5 * time.Second
-	defaultLocalRecoveryMaxBackoff      = 5 * time.Minute
-	localRecoveryMaxConsecutiveTimeouts = 5
+	localCrashInterruptedReason                  = "daemon_restarted_mid_turn: daemon restarted while local turn was in flight"
+	BlockedKindCrashRecoveryStalled              = "crash_recovery_stalled"
+	WorkLostKindWorktreeMissing                  = "worktree_missing"
+	WorkLostKindWorktreeMissingOperatorConfirmed = "worktree_missing_operator_confirmed"
+	WorkLostKindCrashRecoverySnapshotFailed      = "crash_recovery_snapshot_failed"
+	defaultLocalRecoveryAgentTimeout             = 15 * time.Second
+	defaultLocalRecoveryBaseBackoff              = 5 * time.Second
+	defaultLocalRecoveryMaxBackoff               = 5 * time.Minute
+	localRecoveryMaxConsecutiveTimeouts          = 5
 )
 
 // ErrCrashRecoveryInProgress is returned by immediate-action paths (Exec, Shell, Rewind,
@@ -58,6 +61,10 @@ type localWorkspaceRecoveryOutcome struct {
 	createdWorkspace     bool
 	createdPrivateGitDir string
 	transientErr         error
+}
+
+func resolveLocalRecoveryWorkLostKind(outcome localWorkspaceRecoveryOutcome) string {
+	return firstNonEmpty(strings.TrimSpace(outcome.workLostKind), WorkLostKindCrashRecoverySnapshotFailed)
 }
 
 type workspaceRehydrator interface {
@@ -1027,7 +1034,10 @@ func (o *Orchestrator) reconcileOneLocalAgentWithOpts(
 			}
 			if wsID := strings.TrimSpace(detail.Environment.WorkspaceID); wsID != "" && strings.TrimSpace(detail.Environment.LastSnapshotID) != "" {
 				if rehyd, ok := o.cfg.WorkspaceStore.(workspaceRehydrator); ok {
+					wsMu := o.localWorkspaceLock(wsID)
+					wsMu.Lock()
 					_ = rehyd.RehydrateWorkspace(wsID)
+					wsMu.Unlock()
 				}
 			}
 		}
@@ -1047,6 +1057,8 @@ func (o *Orchestrator) reconcileOneLocalAgentWithOpts(
 		outcome          localWorkspaceRecoveryOutcome
 		cleanupNewWSOnce = func() {
 			if outcome.createdWorkspace && wsID != "" && o.cfg.WorkspaceStore != nil {
+				wsMu := o.localWorkspaceLock(wsID)
+				wsMu.Lock()
 				if gc, ok := o.cfg.WorkspaceStore.(guardedWorkspaceCleaner); ok {
 					if strings.TrimSpace(outcome.createdPrivateGitDir) != "" {
 						_ = gc.CleanupUnmanagedIfPrivateDirMatches(context.Background(), wsID, outcome.createdPrivateGitDir)
@@ -1054,6 +1066,7 @@ func (o *Orchestrator) reconcileOneLocalAgentWithOpts(
 				} else if cl, ok := o.cfg.WorkspaceStore.(workspaceCleaner); ok {
 					_ = cl.Cleanup(context.Background(), wsID)
 				}
+				wsMu.Unlock()
 				outcome.createdWorkspace = false
 				outcome.createdPrivateGitDir = ""
 			}
@@ -1075,7 +1088,7 @@ func (o *Orchestrator) reconcileOneLocalAgentWithOpts(
 					if priorSnapID != "" {
 						outcome = localWorkspaceRecoveryOutcome{
 							workLost:        true,
-							workLostKind:    "worktree_missing_operator_confirmed",
+							workLostKind:    WorkLostKindWorktreeMissingOperatorConfirmed,
 							workLostSummary: fmt.Sprintf("local_crash_recovery (workspace=%s): local workspace has empty root_path on --skip-snapshot", wsID),
 						}
 					} else {
@@ -1088,7 +1101,7 @@ func (o *Orchestrator) reconcileOneLocalAgentWithOpts(
 					if missing {
 						outcome = localWorkspaceRecoveryOutcome{
 							workLost:        true,
-							workLostKind:    "worktree_missing_operator_confirmed",
+							workLostKind:    WorkLostKindWorktreeMissingOperatorConfirmed,
 							workLostSummary: fmt.Sprintf("local_crash_recovery (workspace=%s): local worktree %q missing on --skip-snapshot: %v", wsID, rootPath, merr),
 						}
 					} else {
@@ -1129,7 +1142,10 @@ func (o *Orchestrator) reconcileOneLocalAgentWithOpts(
 			}
 		} else if wsID != "" && priorSnapID != "" {
 			if rehyd, ok := o.cfg.WorkspaceStore.(workspaceRehydrator); ok {
+				wsMu := o.localWorkspaceLock(wsID)
+				wsMu.Lock()
 				_ = rehyd.RehydrateWorkspace(wsID)
+				wsMu.Unlock()
 			}
 		}
 	}
@@ -1152,7 +1168,7 @@ func (o *Orchestrator) reconcileOneLocalAgentWithOpts(
 		req.RecoverySnapshotID = outcome.snapshotID
 		if outcome.workLost {
 			req.WorkLost = true
-			req.WorkLostKind = firstNonEmpty(strings.TrimSpace(outcome.workLostKind), "crash_recovery_snapshot_failed")
+			req.WorkLostKind = resolveLocalRecoveryWorkLostKind(outcome)
 			req.WorkLostSummary = outcome.workLostSummary
 			req.EventKind = "work_lost"
 			req.EventSummary = outcome.workLostSummary
@@ -1258,6 +1274,7 @@ func (o *Orchestrator) reconcileOneLocalAgentWithOpts(
 		if outcome.workLost {
 			evType = "local.reconcile_work_lost"
 			payload["work_lost"] = true
+			payload["work_lost_kind"] = req.WorkLostKind
 			payload["reason"] = outcome.workLostSummary
 		}
 		o.cfg.EventSink.EmitEvent(adapter.Event{
@@ -1320,6 +1337,7 @@ func (o *Orchestrator) recoverLocalWorkspaceOnCrash(
 		if hasPriorSnapshot {
 			return localWorkspaceRecoveryOutcome{
 				workLost:        true,
+				workLostKind:    WorkLostKindWorktreeMissing,
 				workLostSummary: fmt.Sprintf("local_crash_recovery (workspace=%s): local workspace has empty root_path", wsID),
 			}
 		}
@@ -1335,6 +1353,7 @@ func (o *Orchestrator) recoverLocalWorkspaceOnCrash(
 		if isWorkLost {
 			return localWorkspaceRecoveryOutcome{
 				workLost:        true,
+				workLostKind:    WorkLostKindWorktreeMissing,
 				workLostSummary: fmt.Sprintf("local_crash_recovery (workspace=%s): local worktree %q unavailable: %v", wsID, rootPath, werr),
 			}
 		}
@@ -1369,6 +1388,9 @@ func (o *Orchestrator) recoverLocalWorkspaceOnCrash(
 				return "", herr
 			}
 		}
+		wsMu := o.localWorkspaceLock(wsID)
+		wsMu.Lock()
+		defer wsMu.Unlock()
 		snap, serr := o.cfg.WorkspaceStore.Snapshot(ctx, workspace.SnapshotReq{
 			WorkspaceID: wsID,
 			Fence:       workspace.FromLeaderFence(fence),
@@ -1383,6 +1405,9 @@ func (o *Orchestrator) recoverLocalWorkspaceOnCrash(
 	}
 
 	rehydrate := func() error {
+		wsMu := o.localWorkspaceLock(wsID)
+		wsMu.Lock()
+		defer wsMu.Unlock()
 		if rehyd, ok := o.cfg.WorkspaceStore.(workspaceRehydrator); ok {
 			return rehyd.RehydrateWorkspace(wsID)
 		}
@@ -1402,6 +1427,9 @@ func (o *Orchestrator) recoverLocalWorkspaceOnCrash(
 		if !ok {
 			return "", "", fmt.Errorf("workspace store does not support legacy HEAD attach")
 		}
+		wsMu := o.localWorkspaceLock(wsID)
+		wsMu.Lock()
+		defer wsMu.Unlock()
 		mh, recSnap, merr := lm.MaterializeLegacyFromHEAD(ctx, materializeReq)
 		if merr != nil {
 			return "", "", merr
@@ -1420,6 +1448,9 @@ func (o *Orchestrator) recoverLocalWorkspaceOnCrash(
 		// Note: plain Materialize preserves all crash-left working-tree contents intact on
 		// disk and in the Zone 1 snapshot, folding them into the new baseline snapshot (so
 		// immediate post-recovery Diff against that baseline is empty).
+		wsMu := o.localWorkspaceLock(wsID)
+		wsMu.Lock()
+		defer wsMu.Unlock()
 		mh, merr := o.cfg.WorkspaceStore.Materialize(ctx, materializeReq)
 		if merr != nil {
 			return "", "", merr

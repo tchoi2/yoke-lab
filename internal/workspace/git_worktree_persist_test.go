@@ -1033,3 +1033,277 @@ func TestGitWorktreeStore_CleanupUnmanagedIfPrivateDirMatchesAndWorktreeDev(t *t
 		t.Fatalf("managed worktree must remain untouched after refused cleanup: %v", serr)
 	}
 }
+
+func TestGitWorktreeStore_CleanupPersistedColdRestartCorruptAndIdempotent(t *testing.T) {
+	ctx := context.Background()
+	pol := workspace.PathPolicy{RWPaths: []string{"**"}}
+	privRoot := filepath.Join(t.TempDir(), "objs")
+
+	repoActive := initRepoWithFormat(t, workspace.ObjectFormatSHA1)
+	repoCold := initRepoWithFormat(t, workspace.ObjectFormatSHA1)
+	repoCorrupt := initRepoWithFormat(t, workspace.ObjectFormatSHA1)
+	repoSibling := initRepoWithFormat(t, workspace.ObjectFormatSHA1)
+
+	st1 := workspace.NewGitWorktreeStore(workspace.GitWorktreeStoreConfig{
+		PrivateStoreDir:         privRoot,
+		AllowUnfencedForTesting: true,
+	})
+	st1.SetPersistSnapshots(true)
+
+	mhActive, err := st1.Materialize(ctx, workspace.MaterializeReq{
+		WorkspaceID: "ws_retire", RepoPath: repoActive, WorktreePath: repoActive, AttachExisting: true, Policy: pol,
+	})
+	if err != nil {
+		t.Fatalf("Materialize(ws_retire): %v", err)
+	}
+	mhCold, err := st1.Materialize(ctx, workspace.MaterializeReq{
+		WorkspaceID: "ws_cold", RepoPath: repoCold, WorktreePath: repoCold, AttachExisting: true, Policy: pol,
+	})
+	if err != nil {
+		t.Fatalf("Materialize(ws_cold): %v", err)
+	}
+	mhCorrupt, err := st1.Materialize(ctx, workspace.MaterializeReq{
+		WorkspaceID: "ws_corrupt", RepoPath: repoCorrupt, WorktreePath: repoCorrupt, AttachExisting: true, Policy: pol,
+	})
+	if err != nil {
+		t.Fatalf("Materialize(ws_corrupt): %v", err)
+	}
+	// Sibling has prefix-similar ID "ws_retire-1" to prove orphan cleanup never collides.
+	mhSibling, err := st1.Materialize(ctx, workspace.MaterializeReq{
+		WorkspaceID: "ws_retire-1", RepoPath: repoSibling, WorktreePath: repoSibling, AttachExisting: true, Policy: pol,
+	})
+	if err != nil {
+		t.Fatalf("Materialize(ws_retire-1): %v", err)
+	}
+
+	// 1. In-memory cleanup removes private object store + manifest while preserving attached worktree.
+	if err := st1.Cleanup(ctx, "ws_retire"); err != nil {
+		t.Fatalf("Cleanup(ws_retire): %v", err)
+	}
+	if _, err := os.Stat(mhActive.PrivateGitDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected ws_retire private store removed, got err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(privRoot, "ws_retire.manifest.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected ws_retire manifest removed, got err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(repoActive, "README.md")); err != nil {
+		t.Fatalf("attached local worktree must be preserved on Cleanup: %v", err)
+	}
+	// Prefix-similar sibling MUST be completely untouched.
+	if _, err := os.Stat(mhSibling.PrivateGitDir); err != nil {
+		t.Fatalf("sibling private store must remain intact: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(privRoot, "ws_retire-1.manifest.json")); err != nil {
+		t.Fatalf("sibling manifest must remain intact: %v", err)
+	}
+
+	// Simulate daemon restart: Close(st1) preserves persisted stores; st2 starts cold (empty maps).
+	if err := st1.Close(ctx); err != nil {
+		t.Fatalf("st1.Close: %v", err)
+	}
+
+	// Corrupt ws_corrupt's manifest JSON and leave a stray temp manifest file behind.
+	if err := os.WriteFile(filepath.Join(privRoot, "ws_corrupt.manifest.json"), []byte("{not-json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	strayTmp := filepath.Join(privRoot, "ws_corrupt.manifest.json.tmp.deadbeef")
+	if err := os.WriteFile(strayTmp, []byte("partial"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	st2 := workspace.NewGitWorktreeStore(workspace.GitWorktreeStoreConfig{
+		PrivateStoreDir:         privRoot,
+		AllowUnfencedForTesting: true,
+	})
+	st2.SetPersistSnapshots(true)
+	defer func() { _ = st2.Close(ctx) }()
+
+	// 2. Cold store Cleanup (fresh store with zero prior calls or rehydration) removes
+	//    persisted private object store + manifest.
+	if err := st2.Cleanup(ctx, "ws_cold"); err != nil {
+		t.Fatalf("cold Cleanup(ws_cold): %v", err)
+	}
+	if st2.HasWorkspace("ws_cold") {
+		t.Fatalf("expected ws_cold absent after cold Cleanup")
+	}
+	if _, err := os.Stat(mhCold.PrivateGitDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected ws_cold private store removed on cold Cleanup, got err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(privRoot, "ws_cold.manifest.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected ws_cold manifest removed on cold Cleanup, got err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(repoCold, "README.md")); err != nil {
+		t.Fatalf("attached local worktree must remain intact after cold Cleanup: %v", err)
+	}
+
+	// 3. Cold store Cleanup on corrupt manifest still removes corrupt manifest, temp file, and private store.
+	if err := st2.Cleanup(ctx, "ws_corrupt"); err != nil {
+		t.Fatalf("cold Cleanup(ws_corrupt): %v", err)
+	}
+	if _, err := os.Stat(mhCorrupt.PrivateGitDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected ws_corrupt orphan private store removed, got err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(privRoot, "ws_corrupt.manifest.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected ws_corrupt manifest removed, got err=%v", err)
+	}
+	if _, err := os.Stat(strayTmp); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected stray temp manifest removed, got err=%v", err)
+	}
+
+	// 4. Sibling workspace is STILL completely intact and rehydrates cleanly!
+	if err := st2.RehydrateWorkspace("ws_retire-1"); err != nil {
+		t.Fatalf("sibling RehydrateWorkspace failed after cleanups: %v", err)
+	}
+	if _, err := os.Stat(mhSibling.PrivateGitDir); err != nil {
+		t.Fatalf("sibling private store missing: %v", err)
+	}
+
+	// 5. Idempotency: calling Cleanup twice or on missing/empty workspace returns nil.
+	if err := st2.Cleanup(ctx, "ws_cold"); err != nil {
+		t.Fatalf("second Cleanup(ws_cold) must be idempotent, got %v", err)
+	}
+	if err := st2.Cleanup(ctx, "ws_never_existed"); err != nil {
+		t.Fatalf("Cleanup(ws_never_existed) must be idempotent, got %v", err)
+	}
+	if err := st2.Cleanup(ctx, ""); err != nil {
+		t.Fatalf("Cleanup(empty) must return nil, got %v", err)
+	}
+}
+
+func TestGitWorktreeStore_CleanupRejectsCrossWorkspaceManifestSpoofing(t *testing.T) {
+	ctx := context.Background()
+	pol := workspace.PathPolicy{RWPaths: []string{"**"}}
+	privRoot := filepath.Join(t.TempDir(), "objs")
+	repoB := initRepoWithFormat(t, workspace.ObjectFormatSHA1)
+
+	st1 := workspace.NewGitWorktreeStore(workspace.GitWorktreeStoreConfig{
+		PrivateStoreDir:         privRoot,
+		AllowUnfencedForTesting: true,
+	})
+	st1.SetPersistSnapshots(true)
+
+	mhB, err := st1.Materialize(ctx, workspace.MaterializeReq{
+		WorkspaceID: "ws_B", RepoPath: repoB, WorktreePath: repoB, AttachExisting: true, Policy: pol,
+	})
+	if err != nil {
+		t.Fatalf("Materialize(ws_B): %v", err)
+	}
+	if err := st1.Close(ctx); err != nil {
+		t.Fatalf("st1.Close: %v", err)
+	}
+
+	// 1. Corrupt manifest for ws_X pointing private_git_dir directly at sibling ws_B's store.
+	spoofCorrupt := fmt.Sprintf(`{"workspace_id":"ws_X","private_git_dir":%q}`, mhB.PrivateGitDir)
+	manifestX := filepath.Join(privRoot, "ws_X.manifest.json")
+	if err := os.WriteFile(manifestX, []byte(spoofCorrupt), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Well-formed manifest for ws_Y cloned from ws_B with workspace_id swapped to ws_Y
+	//    but private_git_dir still pointing at ws_B's store.
+	rawB, err := os.ReadFile(filepath.Join(privRoot, "ws_B.manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	spoofValid := strings.Replace(string(rawB), `"workspace_id": "ws_B"`, `"workspace_id": "ws_Y"`, 1)
+	manifestY := filepath.Join(privRoot, "ws_Y.manifest.json")
+	if err := os.WriteFile(manifestY, []byte(spoofValid), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Symlink named ws_Z-123456 pointing at ws_B's private store.
+	symlinkZ := filepath.Join(privRoot, "ws_Z-123456")
+	if err := os.Symlink(mhB.PrivateGitDir, symlinkZ); err != nil {
+		t.Fatal(err)
+	}
+	manifestZ := filepath.Join(privRoot, "ws_Z.manifest.json")
+	if err := os.WriteFile(manifestZ, []byte(fmt.Sprintf(`{"workspace_id":"ws_Z","private_git_dir":%q}`, symlinkZ)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	st2 := workspace.NewGitWorktreeStore(workspace.GitWorktreeStoreConfig{
+		PrivateStoreDir:         privRoot,
+		AllowUnfencedForTesting: true,
+	})
+	st2.SetPersistSnapshots(true)
+	defer func() { _ = st2.Close(ctx) }()
+
+	for _, id := range []string{"ws_X", "ws_Y", "ws_Z"} {
+		if err := st2.Cleanup(ctx, id); err != nil {
+			t.Fatalf("Cleanup(%s): %v", id, err)
+		}
+		if _, serr := os.Stat(filepath.Join(privRoot, id+".manifest.json")); !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("expected spoofed manifest %s removed, stat err=%v", id, serr)
+		}
+	}
+
+	// Sibling ws_B's private store and manifest MUST remain completely intact and usable!
+	if _, err := os.Stat(mhB.PrivateGitDir); err != nil {
+		t.Fatalf("BUG: spoofed Cleanup deleted sibling ws_B private store %q: %v", mhB.PrivateGitDir, err)
+	}
+	if _, err := os.Stat(filepath.Join(privRoot, "ws_B.manifest.json")); err != nil {
+		t.Fatalf("sibling ws_B manifest missing: %v", err)
+	}
+	if err := st2.RehydrateWorkspace("ws_B"); err != nil {
+		t.Fatalf("sibling ws_B RehydrateWorkspace failed after spoofed Cleanup: %v", err)
+	}
+	if err := st2.VerifySnapshot(ctx, "ws_B", mhB.BaseSnapshotID); err != nil {
+		t.Fatalf("sibling ws_B VerifySnapshot failed after spoofed Cleanup: %v", err)
+	}
+}
+
+func TestGitWorktreeStore_ConcurrentSnapshotAndCleanupNoOrphanManifest(t *testing.T) {
+	ctx := context.Background()
+	pol := workspace.PathPolicy{RWPaths: []string{"**"}}
+	privRoot := filepath.Join(t.TempDir(), "objs")
+	repo := initRepoWithFormat(t, workspace.ObjectFormatSHA1)
+
+	st := workspace.NewGitWorktreeStore(workspace.GitWorktreeStoreConfig{
+		PrivateStoreDir:         privRoot,
+		AllowUnfencedForTesting: true,
+	})
+	st.SetPersistSnapshots(true)
+	defer func() { _ = st.Close(ctx) }()
+
+	for iter := 0; iter < 12; iter++ {
+		wsID := fmt.Sprintf("ws_race_%d", iter)
+		if err := os.WriteFile(filepath.Join(repo, "tick.txt"), []byte(fmt.Sprintf("iter-%d\n", iter)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.Materialize(ctx, workspace.MaterializeReq{
+			WorkspaceID: wsID, RepoPath: repo, WorktreePath: repo, AttachExisting: true, Policy: pol,
+		}); err != nil {
+			t.Fatalf("iter %d Materialize: %v", iter, err)
+		}
+
+		start := make(chan struct{})
+		doneSnap := make(chan struct{})
+		doneClean := make(chan struct{})
+		go func() {
+			defer close(doneSnap)
+			<-start
+			_, _ = st.Snapshot(ctx, workspace.SnapshotReq{WorkspaceID: wsID})
+		}()
+		go func() {
+			defer close(doneClean)
+			<-start
+			_ = st.Cleanup(ctx, wsID)
+		}()
+		close(start)
+		<-doneSnap
+		<-doneClean
+
+		if _, serr := os.Stat(filepath.Join(privRoot, wsID+".manifest.json")); !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("iter %d: BUG: orphan manifest recreated after concurrent Cleanup: stat err=%v", iter, serr)
+		}
+		entries, err := os.ReadDir(privRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), wsID+".manifest.json") || strings.HasPrefix(e.Name(), wsID+"-") {
+				t.Fatalf("iter %d: leftover private store artifact %q after concurrent Cleanup", iter, e.Name())
+			}
+		}
+	}
+}

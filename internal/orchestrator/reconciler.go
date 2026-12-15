@@ -170,6 +170,7 @@ type Orchestrator struct {
 	creatingSandboxRefs          map[string]creatingSandboxRef
 	reapBackoff                  map[string]remoteReapBackoff
 	agentReconcileLocks          map[string]*agentMutex
+	localWorkspaceLocks          map[string]*sync.Mutex
 	keepAliveLeases              map[string]map[string]keepAliveEntry
 	prewarming                   map[string]struct{}
 	activeShells                 map[string]map[string]*AgentShell
@@ -227,6 +228,7 @@ type Orchestrator struct {
 	testLocalRecoverySnapshotHook                     func(ctx context.Context, agentID, workspaceID string) error
 	testLocalReconcileStoreErrHook                    func(agentID string) error
 	testBeforeExecRewindCheckHook                     func(agentID string)
+	testAfterWorkspaceHasNonRetiredCheckHook          func(workspaceID string)
 	testStatDevFn                                     func(path string) (uint64, bool)
 }
 
@@ -321,31 +323,32 @@ func New(cfg Config) (*Orchestrator, error) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	o := &Orchestrator{
-		cfg:                cfg,
-		wakeQueue:          NewWakeQueue(wqCfg),
-		notifyCh:           make(chan struct{}, 1),
-		outboxNotifyCh:     make(chan struct{}, 1),
-		reapNotifyCh:       make(chan struct{}, 1),
-		orphanScanNotifyCh: make(chan struct{}, 1),
-		localRecQueue:      make(map[string]*localRecoveryEntry),
-		localRecPassCh:     make(chan struct{}),
-		localRecNotifyCh:   make(chan struct{}, 1),
-		inFlight:           make(map[string]struct{}),
-		held:               make(map[string]struct{}),
-		holdIntents:        make(map[string]holdIntentEntry),
-		rewinding:          make(map[string]struct{}),
-		awake:              make(map[string]awakeHandle),
-		interruptedAgents:  make(map[string]struct{}),
-		rescheduleAttempts: make(map[string]int),
-		leaseHeldSince:     make(map[string]time.Time),
-		autoRetries:        make(map[string]*agentAutoRetryState),
-		keepAliveLeases:    make(map[string]map[string]keepAliveEntry),
-		prewarming:         make(map[string]struct{}),
-		activeShells:       make(map[string]map[string]*AgentShell),
-		activeExecs:        make(map[string]int),
-		eventHub:           newAgentEventHub(cfg.AgentEventBuffer, defaultAgentEventHistoryLimit),
-		ctx:                ctx,
-		cancel:             cancel,
+		cfg:                 cfg,
+		wakeQueue:           NewWakeQueue(wqCfg),
+		notifyCh:            make(chan struct{}, 1),
+		outboxNotifyCh:      make(chan struct{}, 1),
+		reapNotifyCh:        make(chan struct{}, 1),
+		orphanScanNotifyCh:  make(chan struct{}, 1),
+		localRecQueue:       make(map[string]*localRecoveryEntry),
+		localRecPassCh:      make(chan struct{}),
+		localRecNotifyCh:    make(chan struct{}, 1),
+		inFlight:            make(map[string]struct{}),
+		held:                make(map[string]struct{}),
+		holdIntents:         make(map[string]holdIntentEntry),
+		rewinding:           make(map[string]struct{}),
+		awake:               make(map[string]awakeHandle),
+		interruptedAgents:   make(map[string]struct{}),
+		rescheduleAttempts:  make(map[string]int),
+		leaseHeldSince:      make(map[string]time.Time),
+		autoRetries:         make(map[string]*agentAutoRetryState),
+		keepAliveLeases:     make(map[string]map[string]keepAliveEntry),
+		prewarming:          make(map[string]struct{}),
+		activeShells:        make(map[string]map[string]*AgentShell),
+		activeExecs:         make(map[string]int),
+		localWorkspaceLocks: make(map[string]*sync.Mutex),
+		eventHub:            newAgentEventHub(cfg.AgentEventBuffer, defaultAgentEventHistoryLimit),
+		ctx:                 ctx,
+		cancel:              cancel,
 	}
 	o.reapPendingDirty.Store(true)
 
@@ -419,6 +422,31 @@ func (o *Orchestrator) RuntimeIsolation() string {
 // WorkspaceStore returns the configured Contract C3 WorkspaceStore (if any).
 func (o *Orchestrator) WorkspaceStore() workspace.WorkspaceStore {
 	return o.cfg.WorkspaceStore
+}
+
+// localWorkspaceLock returns a per-workspace-ID mutex serializing retired local
+// workspace cleanup (workspaceHasNonRetiredAgent + WorkspaceStore.Cleanup) against
+// local workspace attach, materialize, rehydrate, snapshot, diff, rewind, and export.
+//
+// Strict lock order (never invert):
+//
+//	agentReconcileLock(agentID) -> localWorkspaceLock(wsID) -> o.mu -> WorkspaceStore.mu
+//
+// Callers MUST NEVER hold o.mu when calling localWorkspaceLock or locking the returned
+// mutex, and MUST hold at most one localWorkspaceLock at a time.
+func (o *Orchestrator) localWorkspaceLock(workspaceID string) *sync.Mutex {
+	wsID := strings.TrimSpace(workspaceID)
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.localWorkspaceLocks == nil {
+		o.localWorkspaceLocks = make(map[string]*sync.Mutex)
+	}
+	m, ok := o.localWorkspaceLocks[wsID]
+	if !ok {
+		m = &sync.Mutex{}
+		o.localWorkspaceLocks[wsID] = m
+	}
+	return m
 }
 
 // Start launches leadership election, reconciler loop, and outbox worker goroutines.

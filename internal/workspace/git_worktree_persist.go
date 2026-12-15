@@ -101,6 +101,7 @@ func (s *GitWorktreeStore) saveWorkspaceManifest(wsID string) error {
 		s.mu.RUnlock()
 		return fmt.Errorf("%w: %q", ErrWorkspaceNotFound, wsID)
 	}
+	wsPtr := ws
 	snaps := make(map[string]persistedSnapshotRecord)
 	for sid, rec := range s.snapshots {
 		if rec.meta.WorkspaceID != wsID {
@@ -176,9 +177,20 @@ func (s *GitWorktreeStore) saveWorkspaceManifest(wsID string) error {
 		_ = os.Remove(tmpPath)
 		return err
 	}
-	if err := os.Rename(tmpPath, mp); err != nil {
+	// Serialize the final rename against Cleanup under s.mu so a concurrent Cleanup
+	// can never be followed by a stale rename recreating an orphan manifest on disk.
+	s.mu.Lock()
+	cur, stillRegistered := s.workspaces[wsID]
+	if !stillRegistered || cur != wsPtr {
+		s.mu.Unlock()
 		_ = os.Remove(tmpPath)
-		return err
+		return fmt.Errorf("%w: %q", ErrWorkspaceNotFound, wsID)
+	}
+	renameErr := os.Rename(tmpPath, mp)
+	s.mu.Unlock()
+	if renameErr != nil {
+		_ = os.Remove(tmpPath)
+		return renameErr
 	}
 	if dirF, derr := os.Open(filepath.Dir(mp)); derr == nil {
 		_ = dirF.Sync()
@@ -219,6 +231,125 @@ func (s *GitWorktreeStore) ReadManifestWorktreeDev(workspaceID string) uint64 {
 		return 0
 	}
 	return readManifestWorktreeDevFromPath(s.manifestPath(workspaceID))
+}
+
+func isAllASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isPrivateStoreDirNameForWorkspace(base, wsID string) bool {
+	prefix := wsID + "-"
+	return strings.HasPrefix(base, prefix) && isAllASCIIDigits(base[len(prefix):])
+}
+
+// validatePersistedPrivateGitDir verifies that privDir resolves to a direct child of
+// PrivateStoreDir whose base name strictly matches initPrivateObjectStore's naming
+// contract ("<wsID>-<all ASCII digits>"). Any path pointing outside PrivateStoreDir,
+// into a nested directory, or into another workspace's private store (including via
+// symlink) is rejected and returns "".
+func (s *GitWorktreeStore) validatePersistedPrivateGitDir(wsID, privDir string) string {
+	parent := strings.TrimSpace(s.cfg.PrivateStoreDir)
+	privDir = strings.TrimSpace(privDir)
+	if parent == "" || privDir == "" || s.manifestPath(wsID) == "" {
+		return ""
+	}
+	absParent, err := filepath.Abs(parent)
+	if err != nil {
+		return ""
+	}
+	realParent := filepath.Clean(absParent)
+	if resolved, rerr := filepath.EvalSymlinks(realParent); rerr == nil {
+		realParent = filepath.Clean(resolved)
+	}
+	absPriv, err := filepath.Abs(privDir)
+	if err != nil {
+		return ""
+	}
+	realPriv := filepath.Clean(absPriv)
+	if resolved, rerr := filepath.EvalSymlinks(realPriv); rerr == nil {
+		realPriv = filepath.Clean(resolved)
+	}
+	if filepath.Dir(realPriv) != realParent {
+		return ""
+	}
+	if !isPrivateStoreDirNameForWorkspace(filepath.Base(realPriv), wsID) {
+		return ""
+	}
+	return realPriv
+}
+
+// readPersistedPrivateGitDirForCleanup extracts private_git_dir from an on-disk manifest
+// even if full rehydration failed (for example, corrupt object format or missing base
+// snapshot), accepting the path ONLY if it resolves to a direct child of PrivateStoreDir
+// matching "<wsID>-<all ASCII digits>".
+func (s *GitWorktreeStore) readPersistedPrivateGitDirForCleanup(wsID string) string {
+	mp := s.manifestPath(wsID)
+	if mp == "" {
+		return ""
+	}
+	raw, err := os.ReadFile(mp)
+	if err != nil {
+		return ""
+	}
+	var m struct {
+		WorkspaceID   string `json:"workspace_id"`
+		PrivateGitDir string `json:"private_git_dir"`
+	}
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return ""
+	}
+	if strings.TrimSpace(m.WorkspaceID) != wsID {
+		return ""
+	}
+	return s.validatePersistedPrivateGitDir(wsID, m.PrivateGitDir)
+}
+
+// cleanupOrphanPrivateStoreEntries removes any leftover Zone 1 private object store
+// directories (<wsID>-<digits>) and temp manifest files (<wsID>.manifest.json.tmp.*)
+// directly under PrivateStoreDir for wsID. Because initPrivateObjectStore uses
+// os.MkdirTemp(parent, wsID+"-*"), suffixes are pure ASCII digits (never containing '-'),
+// which makes "<wsID>-<digits>" collision-free across all workspace IDs.
+func (s *GitWorktreeStore) cleanupOrphanPrivateStoreEntries(wsID string) error {
+	parent := strings.TrimSpace(s.cfg.PrivateStoreDir)
+	if parent == "" || s.manifestPath(wsID) == "" {
+		return nil
+	}
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	dirPrefix := wsID + "-"
+	tmpPrefix := wsID + ".manifest.json.tmp."
+	var firstErr error
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.Type()&os.ModeSymlink != 0 {
+			continue
+		}
+		fullPath := filepath.Join(parent, name)
+		switch {
+		case entry.IsDir() && strings.HasPrefix(name, dirPrefix) && isAllASCIIDigits(name[len(dirPrefix):]):
+			if rerr := os.RemoveAll(fullPath); rerr != nil && !errors.Is(rerr, os.ErrNotExist) && firstErr == nil {
+				firstErr = rerr
+			}
+		case !entry.IsDir() && strings.HasPrefix(name, tmpPrefix):
+			if rerr := os.Remove(fullPath); rerr != nil && !errors.Is(rerr, os.ErrNotExist) && firstErr == nil {
+				firstErr = rerr
+			}
+		}
+	}
+	return firstErr
 }
 
 // CleanupUnmanagedIfPrivateDirMatches removes an attached (non-managed) workspace's
@@ -291,6 +422,9 @@ func (s *GitWorktreeStore) ensureLoaded(wsID string) error {
 	}
 	if _, ok := m.Snapshots[m.BaseSnapshotID]; !ok {
 		return fmt.Errorf("%w: workspace manifest %q missing base snapshot %q", ErrUnsafeRestore, wsID, m.BaseSnapshotID)
+	}
+	if s.validatePersistedPrivateGitDir(wsID, m.PrivateGitDir) == "" {
+		return fmt.Errorf("%w: workspace manifest %q private_git_dir %q violates private store naming contract", ErrUnsafeRestore, wsID, m.PrivateGitDir)
 	}
 	if info, serr := os.Stat(m.PrivateGitDir); serr != nil || !info.IsDir() {
 		return fmt.Errorf("%w: private object store %q missing for workspace %q", ErrWorkspaceNotFound, m.PrivateGitDir, wsID)

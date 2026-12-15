@@ -173,7 +173,7 @@ Identity/lineage operations and live-turn control verbs are separate surfaces.
 | **Cancel task** | Cooperatively end one `Task` with outcome `canceled`; the `Agent` stays alive. | v1 |
 | **Terminate** | Forcefully stop the agent's live `Process` now. | v1 (escalation if `Interrupt` times out) |
 | **Pause / Unpause** | Orthogonal manual hold via the `Paused` flag: suppresses wakes until unpaused (distinct from idle `Sleeping`). | Later (both the `Paused` flag and `Pause`/`Unpause` verbs are post-v1) |
-| **Retire** | Stop the agent permanently; close founding task if present; keep history, memory, and graph. | v1. Requires explicit `child_policy`: `reject_if_active` (default), `cascade_retire`, or `reparent_to_grandparent`. |
+| **Retire** | Stop the agent permanently; close founding task if present; purge private workspace snapshot history while keeping transcript history, memory, and graph. | v1. Requires explicit `child_policy`: `reject_if_active` (default), `cascade_retire`, or `reparent_to_grandparent`. |
 | **Delete** | Purge history, ledger rows, and storage. | Later |
 | **Query** | Read status, tasks, inbox, and tree from Zone 1 at zero token and zero wake cost. | v1 |
 

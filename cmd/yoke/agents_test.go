@@ -3,8 +3,11 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"flag"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
@@ -252,5 +255,37 @@ func TestCmdAgentsRegisterUpdateRetireAndFilter(t *testing.T) {
 	}
 	if gotRetirePolicy != "reparent_to_grandparent" {
 		t.Fatalf("retire child_policy=%q want reparent_to_grandparent", gotRetirePolicy)
+	}
+}
+
+func TestAgentsRetireHelpDocumentsWorkspaceHistoryPurge(t *testing.T) {
+	ts := httptest.NewServer(http.NotFoundHandler())
+	defer ts.Close()
+	tmp := t.TempDir()
+	t.Setenv("HOME", tmp)
+	t.Setenv("YOKE_HOME", tmp)
+	t.Setenv("YOKE_SERVER", ts.URL)
+	t.Setenv("YOKE_AUTH_TOKEN", "test-cli-token")
+
+	oldStderr := os.Stderr
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stderr = w
+	cmdErr := run([]string{"agents", "retire", "--help"})
+	_ = w.Close()
+	os.Stderr = oldStderr
+
+	var buf bytes.Buffer
+	_, _ = buf.ReadFrom(r)
+	_ = r.Close()
+
+	if !errors.Is(cmdErr, flag.ErrHelp) {
+		t.Fatalf("expected flag.ErrHelp, got %v", cmdErr)
+	}
+	helpOut := buf.String()
+	if !strings.Contains(helpOut, "purges its private workspace snapshot history") || !strings.Contains(helpOut, "--no-workspace") {
+		t.Fatalf("expected retire help to document workspace history purge and --no-workspace, got:\n%s", helpOut)
 	}
 }

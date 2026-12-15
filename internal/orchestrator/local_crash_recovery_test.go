@@ -741,6 +741,9 @@ func TestLocalAgentCrashRecovery_FailClosedRecordsWorkLost(t *testing.T) {
 			if !afterDet.WorkLost || afterDet.Environment == nil || !afterDet.Environment.WorkLost {
 				t.Fatalf("expected WorkLost=true recorded on environment, got detail.WorkLost=%v env=%+v", afterDet.WorkLost, afterDet.Environment)
 			}
+			if afterDet.Environment.WorkLostKind != WorkLostKindWorktreeMissing {
+				t.Fatalf("expected WorkLostKind=%q for missing/replaced worktree, got %q", WorkLostKindWorktreeMissing, afterDet.Environment.WorkLostKind)
+			}
 			agentEvs, err := ds.ListAgentEvents(det.Agent.ID, 10)
 			if err != nil {
 				t.Fatalf("ListAgentEvents: %v", err)
@@ -759,10 +762,16 @@ func TestLocalAgentCrashRecovery_FailClosedRecordsWorkLost(t *testing.T) {
 			if err != nil || len(notices) == 0 {
 				t.Fatalf("expected work_lost notice in ListWorkLostNotices, got notices=%+v err=%v", notices, err)
 			}
+			if notices[0].Kind != WorkLostKindWorktreeMissing {
+				t.Fatalf("expected WorkLostNotice.Kind=%q, got %q", WorkLostKindWorktreeMissing, notices[0].Kind)
+			}
 			evMu.Lock()
 			foundC6 := false
 			for _, ev := range events {
 				if ev.Type == "local.reconcile_work_lost" && ev.Trusted {
+					if kind, _ := ev.Payload["work_lost_kind"].(string); kind != WorkLostKindWorktreeMissing {
+						t.Fatalf("expected C6 local.reconcile_work_lost work_lost_kind=%q, got %#v", WorkLostKindWorktreeMissing, ev.Payload["work_lost_kind"])
+					}
 					foundC6 = true
 					break
 				}
@@ -2930,6 +2939,9 @@ func TestLocalAgentCrashRecovery_WorktreeDevAndSkipSnapshotAudit(t *testing.T) {
 		if !det.WorkLost || det.Environment == nil || !det.Environment.WorkLost {
 			t.Fatalf("expected work_lost=true when deleted together with parent on same st_dev, got det=%+v env=%+v", det.WorkLost, det.Environment)
 		}
+		if det.Environment.WorkLostKind != WorkLostKindWorktreeMissing {
+			t.Fatalf("expected WorkLostKind=%q when deleted with parent on same st_dev, got %q", WorkLostKindWorktreeMissing, det.Environment.WorkLostKind)
+		}
 	})
 
 	t.Run("empty_mountpoint_different_dev_stalls_never_work_lost", func(t *testing.T) {
@@ -3169,6 +3181,561 @@ func TestLocalAgentCrashRecovery_TransientFIFORecoversWithRealSnapshotOnAttempt2
 	if err != nil || diffRes.Blocked || len(diffRes.Changes) != 1 || diffRes.Changes[0].Path != "keep.txt" {
 		t.Fatalf("expected recovered snapshot diff showing keep.txt, got rep=%+v err=%v", diffRes, err)
 	}
+}
+
+func TestLocalAgentCrashRecovery_WorkLostKindDistinguishesWorktreeMissingVsSnapshotFailure(t *testing.T) {
+	// 1. Deleted/missing worktree outcomes resolve to "worktree_missing".
+	if got := resolveLocalRecoveryWorkLostKind(localWorkspaceRecoveryOutcome{
+		workLost:     true,
+		workLostKind: WorkLostKindWorktreeMissing,
+	}); got != "worktree_missing" {
+		t.Fatalf("missing worktree kind = %q, want worktree_missing", got)
+	}
+
+	// 2. Operator --skip-snapshot missing worktree resolves to "worktree_missing_operator_confirmed".
+	if got := resolveLocalRecoveryWorkLostKind(localWorkspaceRecoveryOutcome{
+		workLost:     true,
+		workLostKind: WorkLostKindWorktreeMissingOperatorConfirmed,
+	}); got != "worktree_missing_operator_confirmed" {
+		t.Fatalf("operator skip-snapshot kind = %q, want worktree_missing_operator_confirmed", got)
+	}
+
+	// 3. Snapshot-failure work_lost outcome (empty workLostKind) still resolves to
+	//    "crash_recovery_snapshot_failed" and persists that exact kind in daemon.db.
+	snapFailKind := resolveLocalRecoveryWorkLostKind(localWorkspaceRecoveryOutcome{
+		workLost:        true,
+		workLostSummary: "local_crash_recovery: snapshot failed",
+	})
+	if snapFailKind != "crash_recovery_snapshot_failed" {
+		t.Fatalf("snapshot-failure fallback kind = %q, want crash_recovery_snapshot_failed", snapFailKind)
+	}
+
+	ds, err := store.OpenDaemonStore(filepath.Join(t.TempDir(), "daemon.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ds.Close() }()
+
+	now := time.Now().UTC()
+	lease, err := ds.AcquireSessionLease(store.LeaderLeaseKey, "orch-kind", "orchestrator", time.Minute, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fence := store.LeaderFence{LeaseKey: store.LeaderLeaseKey, HolderID: lease.HolderID, FenceToken: lease.FenceToken}
+	repo := initLocalCrashGitRepo(t)
+	det, err := ds.SpawnManagedAgent(fence, store.SpawnManagedAgentReq{
+		Agent: store.Agent{
+			ID:      "agt_snap_fail_kind",
+			Name:    "snap-fail-kind",
+			Kind:    "worker",
+			Harness: "yoke-native",
+			State:   store.AgentStateSleeping,
+		},
+		WorkDir:         repo,
+		EnvironmentKind: store.EnvKindLocalDir,
+		IsolationLevel:  "I2",
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ds.TransitionAgentState(fence, det.Agent.ID, store.AgentStateActive, "", nil, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ds.ReconcileLocalAgentOnStartup(fence, store.ReconcileLocalAgentStartupReq{
+		AgentID:           det.Agent.ID,
+		EnvID:             det.Environment.ID,
+		InterruptedReason: localCrashInterruptedReason,
+		WorkLost:          true,
+		WorkLostKind:      snapFailKind,
+		WorkLostSummary:   "local_crash_recovery: snapshot failed",
+		EventKind:         "work_lost",
+		EventSummary:      "local_crash_recovery: snapshot failed",
+	}, now); err != nil {
+		t.Fatalf("ReconcileLocalAgentOnStartup: %v", err)
+	}
+	after, err := ds.GetAgentDetail(det.Agent.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !after.WorkLost || after.Environment == nil || after.Environment.WorkLostKind != "crash_recovery_snapshot_failed" {
+		t.Fatalf("expected persisted WorkLostKind=crash_recovery_snapshot_failed, got detail.WorkLost=%v env=%+v", after.WorkLost, after.Environment)
+	}
+}
+
+func TestLocalRetireWorkspaceCleanup_ActiveColdRestartSiblingAndShared(t *testing.T) {
+	ctx := context.Background()
+
+	listEntriesForWS := func(t *testing.T, privDir, wsID string) []string {
+		t.Helper()
+		entries, err := os.ReadDir(privDir)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			t.Fatalf("ReadDir(%s): %v", privDir, err)
+		}
+		var matches []string
+		for _, e := range entries {
+			name := e.Name()
+			if name == wsID+".manifest.json" ||
+				strings.HasPrefix(name, wsID+".manifest.json.tmp.") ||
+				(strings.HasPrefix(name, wsID+"-") && !strings.Contains(name[len(wsID)+1:], "-")) {
+				matches = append(matches, name)
+			}
+		}
+		return matches
+	}
+
+	t.Run("active_then_retired_cleans_store_preserves_worktree_and_siblings", func(t *testing.T) {
+		tmp := t.TempDir()
+		ds, err := store.OpenDaemonStore(filepath.Join(tmp, "daemon.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = ds.Close() }()
+
+		privDir := filepath.Join(tmp, "workspace-objects")
+		ws := workspace.NewGitWorktreeStore(workspace.GitWorktreeStoreConfig{
+			PrivateStoreDir: privDir,
+			FenceValidator:  workspace.NewStoreFenceValidator(ds),
+		})
+		ws.SetPersistSnapshots(true)
+		defer func() { _ = ws.Close(ctx) }()
+
+		adp := newControlFakeAdapter("yoke-native", true)
+		o, err := New(Config{
+			Store:          ds,
+			Driver:         NewLocalPlacementDriver(ds, tmp, adp),
+			WorkspaceStore: ws,
+			Leader:         LeaderConfig{InstanceID: "retire-local-active", LeaseTTL: time.Minute},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer o.Stop()
+		if ok, err := o.Leader().TryAcquire(time.Now().UTC()); err != nil || !ok {
+			t.Fatalf("TryAcquire: ok=%v err=%v", ok, err)
+		}
+		fence, _ := o.Leader().Fence()
+		now := time.Now().UTC()
+
+		repoParent := initLocalCrashGitRepo(t)
+		repoChild := initLocalCrashGitRepo(t)
+		repoSibling := initLocalCrashGitRepo(t)
+
+		limits := store.SpawnGuardrailLimits{ParentMaySpawn: true, MaxSpawnsPerMin: 20}
+		detParent, err := ds.SpawnManagedAgent(fence, store.SpawnManagedAgentReq{
+			Agent:           store.Agent{ID: "agt_loc_parent", Name: "loc-parent", Kind: "worker", Harness: "yoke-native", State: store.AgentStateSleeping},
+			WorkDir:         repoParent,
+			EnvironmentKind: store.EnvKindLocalDir,
+			IsolationLevel:  "I2",
+			Guardrails:      limits,
+		}, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		detChild, err := ds.SpawnManagedAgent(fence, store.SpawnManagedAgentReq{
+			Agent:           store.Agent{ID: "agt_loc_child", Name: "loc-child", Kind: "worker", Harness: "yoke-native", State: store.AgentStateSleeping},
+			ParentID:        detParent.Agent.ID,
+			WorkDir:         repoChild,
+			EnvironmentKind: store.EnvKindLocalDir,
+			IsolationLevel:  "I2",
+			Guardrails:      limits,
+		}, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		detSibling, err := ds.SpawnManagedAgent(fence, store.SpawnManagedAgentReq{
+			Agent:           store.Agent{ID: "agt_loc_sibling", Name: "loc-sibling", Kind: "worker", Harness: "yoke-native", State: store.AgentStateSleeping},
+			WorkDir:         repoSibling,
+			EnvironmentKind: store.EnvKindLocalDir,
+			IsolationLevel:  "I2",
+		}, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Attach and persist all three local workspaces into Zone 1 private store.
+		for _, a := range []store.Agent{detParent.Agent, detChild.Agent, detSibling.Agent} {
+			if _, ok := o.ensureLocalWorkspaceAttached(ctx, fence, a); !ok {
+				t.Fatalf("ensureLocalWorkspaceAttached(%s) failed", a.ID)
+			}
+		}
+		// Mark parent awake to simulate an active local agent before retirement.
+		o.mu.Lock()
+		o.awake[detParent.Agent.ID] = awakeHandle{harness: "yoke-native", activeTaskID: "tsk_parent_active"}
+		o.mu.Unlock()
+
+		// 1. Failed retire (active child rejected) MUST NOT clean up parent or child stores.
+		if _, err := o.RetireAgent(ctx, detParent.Agent.ID, store.RetireRejectIfActive); !errors.Is(err, store.ErrActiveChildren) {
+			t.Fatalf("expected ErrActiveChildren, got %v", err)
+		}
+		if got := listEntriesForWS(t, privDir, detParent.Environment.WorkspaceID); len(got) != 2 {
+			t.Fatalf("parent persisted store/manifest must survive failed retire, got %v", got)
+		}
+		if got := listEntriesForWS(t, privDir, detChild.Environment.WorkspaceID); len(got) != 2 {
+			t.Fatalf("child persisted store/manifest must survive failed retire, got %v", got)
+		}
+
+		// 2. Cascade retire commits -> parent & child stores/manifests removed; worktrees & sibling preserved!
+		if _, err := o.RetireAgent(ctx, detParent.Agent.ID, store.RetireCascade); err != nil {
+			t.Fatalf("RetireAgent(cascade): %v", err)
+		}
+		if got := listEntriesForWS(t, privDir, detParent.Environment.WorkspaceID); len(got) != 0 {
+			t.Fatalf("expected zero leftover files for retired parent ws %s, got %v", detParent.Environment.WorkspaceID, got)
+		}
+		if got := listEntriesForWS(t, privDir, detChild.Environment.WorkspaceID); len(got) != 0 {
+			t.Fatalf("expected zero leftover files for retired child ws %s, got %v", detChild.Environment.WorkspaceID, got)
+		}
+		if _, err := os.Stat(filepath.Join(repoParent, "README.md")); err != nil {
+			t.Fatalf("local parent git worktree must remain intact on disk: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(repoChild, "README.md")); err != nil {
+			t.Fatalf("local child git worktree must remain intact on disk: %v", err)
+		}
+		if got := listEntriesForWS(t, privDir, detSibling.Environment.WorkspaceID); len(got) != 2 {
+			t.Fatalf("sibling persisted store/manifest must remain untouched, got %v", got)
+		}
+		if _, err := ws.Snapshot(ctx, workspace.SnapshotReq{
+			WorkspaceID: detSibling.Environment.WorkspaceID,
+			Fence:       workspace.FromLeaderFence(fence),
+		}); err != nil {
+			t.Fatalf("sibling workspace must remain functional after peer retire: %v", err)
+		}
+	})
+
+	t.Run("cold_restart_retire_cleans_persisted_store_without_rehydrate", func(t *testing.T) {
+		tmp := t.TempDir()
+		ds, err := store.OpenDaemonStore(filepath.Join(tmp, "daemon.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = ds.Close() }()
+
+		privDir := filepath.Join(tmp, "workspace-objects")
+		repoRetire := initLocalCrashGitRepo(t)
+		repoKeep := initLocalCrashGitRepo(t)
+
+		// Daemon 1: spawn two local agents, attach workspaces, persist to disk, and shut down.
+		lease1, err := ds.AcquireSessionLease(store.LeaderLeaseKey, "orch-d1", "orchestrator", time.Minute, time.Now().UTC())
+		if err != nil {
+			t.Fatal(err)
+		}
+		fence1 := store.LeaderFence{LeaseKey: store.LeaderLeaseKey, HolderID: lease1.HolderID, FenceToken: lease1.FenceToken}
+		now := time.Now().UTC()
+
+		detRetire, err := ds.SpawnManagedAgent(fence1, store.SpawnManagedAgentReq{
+			Agent:           store.Agent{ID: "agt_cold_retire", Name: "cold-retire", Kind: "worker", Harness: "yoke-native", State: store.AgentStateSleeping},
+			WorkDir:         repoRetire,
+			EnvironmentKind: store.EnvKindLocalDir,
+			IsolationLevel:  "I2",
+		}, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		detKeep, err := ds.SpawnManagedAgent(fence1, store.SpawnManagedAgentReq{
+			Agent:           store.Agent{ID: "agt_cold_keep", Name: "cold-keep", Kind: "worker", Harness: "yoke-native", State: store.AgentStateSleeping},
+			WorkDir:         repoKeep,
+			EnvironmentKind: store.EnvKindLocalDir,
+			IsolationLevel:  "I2",
+		}, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ws1 := workspace.NewGitWorktreeStore(workspace.GitWorktreeStoreConfig{
+			PrivateStoreDir: privDir,
+			FenceValidator:  workspace.NewStoreFenceValidator(ds),
+		})
+		ws1.SetPersistSnapshots(true)
+		for _, pair := range []struct {
+			det  store.AgentDetail
+			repo string
+		}{{detRetire, repoRetire}, {detKeep, repoKeep}} {
+			mh, merr := ws1.Materialize(ctx, workspace.MaterializeReq{
+				WorkspaceID:    pair.det.Environment.WorkspaceID,
+				EnvID:          pair.det.Environment.ID,
+				RepoPath:       pair.repo,
+				WorktreePath:   pair.repo,
+				AttachExisting: true,
+				Policy:         workspace.PathPolicy{RWPaths: []string{"**"}},
+				Fence:          workspace.FromLeaderFence(fence1),
+			})
+			if merr != nil {
+				t.Fatalf("Materialize(%s): %v", pair.det.Agent.ID, merr)
+			}
+			if uerr := ds.UpdateEnvironmentLastSnapshot(fence1, pair.det.Environment.ID, mh.BaseSnapshotID, now); uerr != nil {
+				t.Fatal(uerr)
+			}
+		}
+		if err := ws1.Close(ctx); err != nil {
+			t.Fatalf("ws1.Close: %v", err)
+		}
+		_ = ds.ExpireStaleLeaderLease()
+
+		// Confirm both persisted stores survived ws1.Close().
+		if got := listEntriesForWS(t, privDir, detRetire.Environment.WorkspaceID); len(got) != 2 {
+			t.Fatalf("expected persisted store+manifest for agt_cold_retire after Close, got %v", got)
+		}
+		if got := listEntriesForWS(t, privDir, detKeep.Environment.WorkspaceID); len(got) != 2 {
+			t.Fatalf("expected persisted store+manifest for agt_cold_keep after Close, got %v", got)
+		}
+
+		// Daemon 2: fresh cold GitWorktreeStore (nothing loaded in memory); retire agt_cold_retire immediately.
+		ws2 := workspace.NewGitWorktreeStore(workspace.GitWorktreeStoreConfig{
+			PrivateStoreDir: privDir,
+			FenceValidator:  workspace.NewStoreFenceValidator(ds),
+		})
+		ws2.SetPersistSnapshots(true)
+		defer func() { _ = ws2.Close(ctx) }()
+
+		o2, err := New(Config{
+			Store:          ds,
+			Driver:         NewLocalPlacementDriver(ds, tmp, newControlFakeAdapter("yoke-native", true)),
+			WorkspaceStore: ws2,
+			Leader:         LeaderConfig{InstanceID: "orch-d2", LeaseTTL: time.Minute},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer o2.Stop()
+		if ok, err := o2.Leader().TryAcquire(time.Now().UTC()); err != nil || !ok {
+			t.Fatalf("o2 TryAcquire: ok=%v err=%v", ok, err)
+		}
+		// Retire immediately on the fresh cold store with zero prior rehydration or turns.
+		if _, err := o2.RetireAgent(ctx, detRetire.Agent.ID, store.RetireRejectIfActive); err != nil {
+			t.Fatalf("RetireAgent(cold): %v", err)
+		}
+		if ws2.HasWorkspace(detRetire.Environment.WorkspaceID) {
+			t.Fatalf("expected %s absent from workspace store after cold RetireAgent", detRetire.Environment.WorkspaceID)
+		}
+
+		if got := listEntriesForWS(t, privDir, detRetire.Environment.WorkspaceID); len(got) != 0 {
+			t.Fatalf("expected zero leftover files for cold-retired ws %s, got %v", detRetire.Environment.WorkspaceID, got)
+		}
+		if _, err := os.Stat(filepath.Join(repoRetire, "README.md")); err != nil {
+			t.Fatalf("attached local git worktree must remain intact after cold retire: %v", err)
+		}
+		if got := listEntriesForWS(t, privDir, detKeep.Environment.WorkspaceID); len(got) != 2 {
+			t.Fatalf("sleeping sibling persisted store+manifest must remain untouched, got %v", got)
+		}
+		if err := ws2.RehydrateWorkspace(detKeep.Environment.WorkspaceID); err != nil {
+			t.Fatalf("sibling RehydrateWorkspace failed after peer cold retire: %v", err)
+		}
+		// Idempotent repeat cleanup returns nil.
+		if err := ws2.Cleanup(ctx, detRetire.Environment.WorkspaceID); err != nil {
+			t.Fatalf("repeat Cleanup must be idempotent, got %v", err)
+		}
+	})
+
+	t.Run("shared_workspace_preserved_until_last_agent_retires", func(t *testing.T) {
+		tmp := t.TempDir()
+		ds, err := store.OpenDaemonStore(filepath.Join(tmp, "daemon.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = ds.Close() }()
+
+		privDir := filepath.Join(tmp, "workspace-objects")
+		ws := workspace.NewGitWorktreeStore(workspace.GitWorktreeStoreConfig{
+			PrivateStoreDir: privDir,
+			FenceValidator:  workspace.NewStoreFenceValidator(ds),
+		})
+		ws.SetPersistSnapshots(true)
+		defer func() { _ = ws.Close(ctx) }()
+
+		o, err := New(Config{
+			Store:          ds,
+			Driver:         NewLocalPlacementDriver(ds, tmp, newControlFakeAdapter("yoke-native", true)),
+			WorkspaceStore: ws,
+			Leader:         LeaderConfig{InstanceID: "retire-shared-ws", LeaseTTL: time.Minute},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer o.Stop()
+		if ok, err := o.Leader().TryAcquire(time.Now().UTC()); err != nil || !ok {
+			t.Fatalf("TryAcquire: ok=%v err=%v", ok, err)
+		}
+		fence, _ := o.Leader().Fence()
+		now := time.Now().UTC()
+
+		sharedRepo := initLocalCrashGitRepo(t)
+		wsRec, _, err := ds.EnsureWorktreeWorkspace(sharedRepo, "shared-wt", "main", now)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		detA, err := ds.SpawnManagedAgent(fence, store.SpawnManagedAgentReq{
+			Agent:           store.Agent{ID: "agt_shared_a", Name: "shared-a", Kind: "worker", Harness: "yoke-native", State: store.AgentStateSleeping},
+			WorkspaceID:     wsRec.ID,
+			WorkDir:         sharedRepo,
+			EnvironmentKind: store.EnvKindLocalDir,
+			IsolationLevel:  "I2",
+		}, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		detB, err := ds.SpawnManagedAgent(fence, store.SpawnManagedAgentReq{
+			Agent:           store.Agent{ID: "agt_shared_b", Name: "shared-b", Kind: "worker", Harness: "yoke-native", State: store.AgentStateSleeping},
+			WorkspaceID:     wsRec.ID,
+			WorkDir:         sharedRepo,
+			EnvironmentKind: store.EnvKindLocalDir,
+			IsolationLevel:  "I2",
+		}, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := o.ensureLocalWorkspaceAttached(ctx, fence, detA.Agent); !ok {
+			t.Fatalf("ensureLocalWorkspaceAttached(shared) failed")
+		}
+		if got := listEntriesForWS(t, privDir, wsRec.ID); len(got) != 2 {
+			t.Fatalf("expected persisted store+manifest for shared ws %s, got %v", wsRec.ID, got)
+		}
+
+		// Retiring only agent A MUST preserve the shared private store + manifest for agent B.
+		if _, err := o.RetireAgent(ctx, detA.Agent.ID, store.RetireRejectIfActive); err != nil {
+			t.Fatalf("RetireAgent(A): %v", err)
+		}
+		if got := listEntriesForWS(t, privDir, wsRec.ID); len(got) != 2 {
+			t.Fatalf("shared workspace store must stay intact while sibling B is non-retired, got %v", got)
+		}
+
+		// Retiring agent B (the last non-retired agent on wsRec.ID) MUST clean up the store + manifest!
+		if _, err := o.RetireAgent(ctx, detB.Agent.ID, store.RetireRejectIfActive); err != nil {
+			t.Fatalf("RetireAgent(B): %v", err)
+		}
+		if got := listEntriesForWS(t, privDir, wsRec.ID); len(got) != 0 {
+			t.Fatalf("expected shared workspace store removed after last agent retired, got %v", got)
+		}
+		if _, err := os.Stat(filepath.Join(sharedRepo, "README.md")); err != nil {
+			t.Fatalf("shared local git worktree must remain intact on disk: %v", err)
+		}
+	})
+
+	t.Run("toctou_concurrent_spawn_attach_snapshot_survives_retire_cleanup", func(t *testing.T) {
+		tmp := t.TempDir()
+		ds, err := store.OpenDaemonStore(filepath.Join(tmp, "daemon.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = ds.Close() }()
+
+		privDir := filepath.Join(tmp, "workspace-objects")
+		ws := workspace.NewGitWorktreeStore(workspace.GitWorktreeStoreConfig{
+			PrivateStoreDir: privDir,
+			FenceValidator:  workspace.NewStoreFenceValidator(ds),
+		})
+		ws.SetPersistSnapshots(true)
+		defer func() { _ = ws.Close(ctx) }()
+
+		o, err := New(Config{
+			Store:          ds,
+			Driver:         NewLocalPlacementDriver(ds, tmp, newControlFakeAdapter("yoke-native", true)),
+			WorkspaceStore: ws,
+			Leader:         LeaderConfig{InstanceID: "retire-toctou", LeaseTTL: time.Minute},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer o.Stop()
+		if ok, err := o.Leader().TryAcquire(time.Now().UTC()); err != nil || !ok {
+			t.Fatalf("TryAcquire: ok=%v err=%v", ok, err)
+		}
+		fence, _ := o.Leader().Fence()
+		now := time.Now().UTC()
+
+		sharedRepo := initLocalCrashGitRepo(t)
+		wsRec, _, err := ds.EnsureWorktreeWorkspace(sharedRepo, "toctou-wt", "main", now)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Spawn and attach agent A on the shared worktree workspace.
+		detA, err := ds.SpawnManagedAgent(fence, store.SpawnManagedAgentReq{
+			Agent:           store.Agent{ID: "agt_toctou_a", Name: "toctou-a", Kind: "worker", Harness: "yoke-native", State: store.AgentStateSleeping},
+			WorkspaceID:     wsRec.ID,
+			WorkDir:         sharedRepo,
+			EnvironmentKind: store.EnvKindLocalDir,
+			IsolationLevel:  "I2",
+		}, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := o.ensureLocalWorkspaceAttached(ctx, fence, detA.Agent); !ok {
+			t.Fatalf("ensureLocalWorkspaceAttached(A) failed")
+		}
+
+		var (
+			detB   store.AgentDetail
+			bSnap  workspace.Snapshot
+			bErr   error
+			bDone  = make(chan struct{})
+			hooked atomic.Bool
+		)
+		// Deterministically interleave right AFTER A's workspaceHasNonRetiredAgent check returns
+		// false and BEFORE A's WorkspaceStore.Cleanup runs: spawn B into the same workspace and
+		// attempt B's attach+snapshot concurrently. With localWorkspaceLock(wsID), B MUST block
+		// until A finishes Cleanup, then materialize a fresh store and snapshot cleanly.
+		o.testAfterWorkspaceHasNonRetiredCheckHook = func(gotWSID string) {
+			if gotWSID != wsRec.ID || !hooked.CompareAndSwap(false, true) {
+				return
+			}
+			var serr error
+			detB, serr = ds.SpawnManagedAgent(fence, store.SpawnManagedAgentReq{
+				Agent:           store.Agent{ID: "agt_toctou_b", Name: "toctou-b", Kind: "worker", Harness: "yoke-native", State: store.AgentStateSleeping},
+				WorkspaceID:     wsRec.ID,
+				WorkDir:         sharedRepo,
+				EnvironmentKind: store.EnvKindLocalDir,
+				IsolationLevel:  "I2",
+			}, time.Now().UTC())
+			if serr != nil {
+				bErr = serr
+				close(bDone)
+				return
+			}
+			if werr := os.WriteFile(filepath.Join(sharedRepo, "b-work.txt"), []byte("agent B edit\n"), 0o644); werr != nil {
+				bErr = werr
+				close(bDone)
+				return
+			}
+			go func() {
+				defer close(bDone)
+				bSnap, _, bErr = o.snapshotLocalTurnBoundary(ctx, fence, detB.Agent)
+			}()
+			// B's snapshotLocalTurnBoundary MUST stay serialized behind A's localWorkspaceLock
+			// rather than mounting/snapshotting into A's about-to-be-deleted store!
+			select {
+			case <-bDone:
+				bErr = fmt.Errorf("TOCTOU BUG: agent B finished attach/snapshot before agent A released localWorkspaceLock")
+			case <-time.After(60 * time.Millisecond):
+			}
+		}
+
+		if _, err := o.RetireAgent(ctx, detA.Agent.ID, store.RetireRejectIfActive); err != nil {
+			t.Fatalf("RetireAgent(A): %v", err)
+		}
+		if !hooked.Load() {
+			t.Fatalf("expected testAfterWorkspaceHasNonRetiredCheckHook to fire for %s", wsRec.ID)
+		}
+		<-bDone
+		if bErr != nil {
+			t.Fatalf("agent B snapshotLocalTurnBoundary failed: %v", bErr)
+		}
+		if strings.TrimSpace(bSnap.SnapshotID) == "" {
+			t.Fatalf("expected non-empty snapshot ID for agent B")
+		}
+		if err := ws.VerifySnapshot(ctx, wsRec.ID, bSnap.SnapshotID); err != nil {
+			t.Fatalf("BUG: agent B's snapshot %s did not survive agent A's retire cleanup: %v", bSnap.SnapshotID, err)
+		}
+		if got := listEntriesForWS(t, privDir, wsRec.ID); len(got) != 2 {
+			t.Fatalf("expected agent B's persisted store+manifest intact on disk, got %v", got)
+		}
+		diffRep, err := o.DiffAgentWorkspace(ctx, detB.Agent.ID)
+		if err != nil || diffRep.Blocked {
+			t.Fatalf("expected DiffAgentWorkspace(B) to succeed cleanly, got rep=%+v err=%v", diffRep, err)
+		}
+	})
 }
 
 func waitUntil(t *testing.T, timeout time.Duration, cond func() bool, desc string) {

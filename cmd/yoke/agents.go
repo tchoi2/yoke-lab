@@ -1479,6 +1479,12 @@ func cmdAgents(args []string) error {
 		childPolicy := fs.String("child-policy", string(store.RetireRejectIfActive), "Child policy: reject_if_active|cascade_retire|reparent_to_grandparent")
 		discardUnsnapshotted := fs.Bool("discard-unsnapshotted", false, "Force retire and destroy even if remote snapshot is pending/degraded (records work_lost)")
 		asJSON := fs.Bool("json", false, "Output JSON")
+		fs.Usage = func() {
+			out := fs.Output()
+			_, _ = fmt.Fprintln(out, "Usage: yoke agents retire <id> [--child-policy reject_if_active|cascade_retire|reparent_to_grandparent] [--discard-unsnapshotted] [--json]")
+			_, _ = fmt.Fprintln(out, "Permanently retires an agent and purges its private workspace snapshot history (attached local git worktrees on disk are preserved; promote or export before retiring, or use `yoke sessions export --no-workspace` afterwards).")
+			fs.PrintDefaults()
+		}
 		agentID, err := parsePositionalAndFlags(fs, args[1:])
 		if err != nil {
 			return err

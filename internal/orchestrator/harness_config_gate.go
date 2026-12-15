@@ -27,6 +27,9 @@ func needsAgyWorkspaceConfigGate(harness string) bool {
 // returns empty strings so ScanWorkspaceHarnessConfig fails closed on any hit.
 func (o *Orchestrator) resolveAgentVerifiedBaseline(ctx context.Context, fence store.LeaderFence, agent store.Agent) (privateGitDir, baseTreeOID, objectFormat string) {
 	if env, ok := o.ensureLocalWorkspaceAttached(ctx, fence, agent); ok && env.WorkspaceID != "" {
+		wsMu := o.localWorkspaceLock(env.WorkspaceID)
+		wsMu.Lock()
+		defer wsMu.Unlock()
 		if insp, ok := o.cfg.WorkspaceStore.(workspaceVerifiedBaselineInspector); ok {
 			if priv, treeOID, objFmt, err := insp.InspectVerifiedBaseline(ctx, env.WorkspaceID); err == nil {
 				return priv, treeOID, objFmt

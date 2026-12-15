@@ -18,6 +18,11 @@ snapshot.
   a verified turn checkpoint snapshot recorded for turn `N` is required; if no
   checkpoint exists for turn `N`, export is refused (pass `--no-workspace` for
   transcript-only export or omit `--at-turn`).
+- Retired agents: retiring an agent permanently purges its private workspace
+  snapshot history (while keeping conversation transcripts, memory, and graph
+  records in `daemon.db`). Export any desired workspace snapshot before calling
+  `yoke agents retire`, or pass `--no-workspace` to export a retired agent's
+  transcript only.
 
 ## Bundle Format (`.yokesession`)
 

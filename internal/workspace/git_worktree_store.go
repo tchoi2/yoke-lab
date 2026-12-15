@@ -1486,12 +1486,17 @@ func (s *GitWorktreeStore) transferTreeToWorkspaceRepo(ctx context.Context, ws *
 }
 
 // Cleanup removes a managed worktree, Zone 1-private object store, and persisted manifest
-// created by Materialize and unregisters the workspace.
+// created by Materialize and unregisters the workspace. It is idempotent and also cleans
+// persisted private stores/manifests on disk when the workspace has not yet been rehydrated
+// into memory (for example, right after a daemon restart) or when a manifest is corrupt.
 func (s *GitWorktreeStore) Cleanup(ctx context.Context, workspaceID string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	wsID := strings.TrimSpace(workspaceID)
+	if wsID == "" {
+		return nil
+	}
 	if s.persistsSnapshots() {
 		_ = s.ensureLoaded(wsID)
 	}
@@ -1505,27 +1510,37 @@ func (s *GitWorktreeStore) Cleanup(ctx context.Context, workspaceID string) erro
 			}
 		}
 	}
-	s.mu.Unlock()
+	var privateGitDir string
+	if ok {
+		privateGitDir = strings.TrimSpace(ws.privateGitDir)
+	} else {
+		privateGitDir = s.readPersistedPrivateGitDirForCleanup(wsID)
+	}
 	var firstErr error
 	if mp := s.manifestPath(wsID); mp != "" {
 		if rerr := os.Remove(mp); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
 			firstErr = rerr
 		}
 	}
-	if !ok {
-		return firstErr
-	}
-	if ws.privateGitDir != "" {
-		if err := os.RemoveAll(ws.privateGitDir); err != nil && firstErr == nil {
+	s.mu.Unlock()
+
+	if privateGitDir != "" {
+		if err := os.RemoveAll(privateGitDir); err != nil && !errors.Is(err, os.ErrNotExist) && firstErr == nil {
 			firstErr = err
 		}
+	}
+	if err := s.cleanupOrphanPrivateStoreEntries(wsID); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	if !ok {
+		return firstErr
 	}
 	if ws.managedWorktree {
 		wtMu := repoWorktreeLock(ws.repoPath)
 		wtMu.Lock()
 		_, _ = runGit(ctx, ws.repoPath, nil, nil, "worktree", "remove", "--force", ws.worktreePath)
 		wtMu.Unlock()
-		if err := os.RemoveAll(ws.worktreePath); err != nil && firstErr == nil {
+		if err := os.RemoveAll(ws.worktreePath); err != nil && !errors.Is(err, os.ErrNotExist) && firstErr == nil {
 			firstErr = err
 		}
 	}
@@ -1815,6 +1830,10 @@ func (s *GitWorktreeStore) captureSnapshot(ctx context.Context, ws *workspaceRec
 	}
 
 	s.mu.Lock()
+	if cur, exists := s.workspaces[ws.id]; !exists || cur != ws {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("%w: %q", ErrWorkspaceNotFound, ws.id)
+	}
 	parentID := ws.latestSnapshotID
 	rec := &snapshotRecord{
 		meta: Snapshot{
@@ -1890,6 +1909,9 @@ func snapshotSourceInfoExclude(gitCommonDir, gitDir, privateGitDir string) {
 			return
 		}
 		data = b
+	}
+	if st, serr := os.Stat(privateGitDir); serr != nil || !st.IsDir() {
+		return
 	}
 	dstInfo := filepath.Join(privateGitDir, "info")
 	if err := os.MkdirAll(dstInfo, 0o700); err != nil {

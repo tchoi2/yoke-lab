@@ -689,16 +689,87 @@ func (o *Orchestrator) RetireAgentWithOptions(
 	if err != nil {
 		return store.Agent{}, err
 	}
+	for _, tid := range targetIDs {
+		o.clearLocalRecoveryState(tid)
+	}
 	o.cleanupRetiredRemoteWorkspaces(ctx, targetIDs)
+	o.cleanupRetiredLocalWorkspaces(ctx, targetIDs)
 	for _, tid := range targetIDs {
 		o.clearKeepAlives(tid)
 		o.clearHoldIntent(tid)
-		o.clearLocalRecoveryState(tid)
 		o.clearLeaseHeldSince(tid)
 		o.emitLifecyclePhase(tid, PhaseRetired, "agent retired", store.AgentStateRetired, "retired", "")
 		o.deleteAgentEventChannel(tid)
 	}
 	return retired, nil
+}
+
+// cleanupRetiredLocalWorkspaces removes persisted Zone 1 private object stores and
+// workspace manifests for retired local agents strictly AFTER retirement commits in
+// store.Store. Attached local worktrees on disk are preserved (managedWorktree=false),
+// and shared workspaces still bound to another non-retired agent are left intact.
+func (o *Orchestrator) cleanupRetiredLocalWorkspaces(ctx context.Context, agentIDs []string) {
+	if o.cfg.WorkspaceStore == nil || len(agentIDs) == 0 {
+		return
+	}
+	cleaner, ok := o.cfg.WorkspaceStore.(workspaceCleaner)
+	if !ok {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	fence, hasFence := o.leader.Fence()
+	seenWS := make(map[string]bool, len(agentIDs))
+	for _, aid := range agentIDs {
+		detail, err := o.cfg.Store.GetAgentDetail(aid)
+		if err != nil || detail.Environment == nil {
+			continue
+		}
+		if detail.Agent.State != store.AgentStateRetired {
+			continue
+		}
+		env := *detail.Environment
+		if env.Kind != store.EnvKindLocalDir {
+			continue
+		}
+		if hasFence && env.State != "retired" {
+			_ = o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, "", "", "retired", "", o.now())
+		}
+		wsID := strings.TrimSpace(env.WorkspaceID)
+		if wsID == "" || seenWS[wsID] {
+			continue
+		}
+		seenWS[wsID] = true
+		func() {
+			wsMu := o.localWorkspaceLock(wsID)
+			wsMu.Lock()
+			defer wsMu.Unlock()
+			if o.workspaceHasNonRetiredAgent(wsID) {
+				return
+			}
+			if o.testAfterWorkspaceHasNonRetiredCheckHook != nil {
+				o.testAfterWorkspaceHasNonRetiredCheckHook(wsID)
+			}
+			if cerr := cleaner.Cleanup(ctx, wsID); cerr != nil {
+				fmt.Fprintf(os.Stderr, "yoke: WARNING: failed to clean up local workspace %s for retired agent %s: %v\n", wsID, aid, cerr)
+			}
+		}()
+	}
+}
+
+func (o *Orchestrator) workspaceHasNonRetiredAgent(wsID string) bool {
+	res, err := o.cfg.Store.ResolveRef("ws:" + wsID)
+	if err != nil {
+		// Fail safe on transient store errors so we never delete a sibling agent's shared store.
+		return !errors.Is(err, store.ErrNotFound)
+	}
+	for _, a := range res.Agents {
+		if a.State != store.AgentStateRetired {
+			return true
+		}
+	}
+	return false
 }
 
 // RetireAgentWithCommit unifies direct Orchestrator.RetireAgent and the HTTP API retire

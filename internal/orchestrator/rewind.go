@@ -177,6 +177,9 @@ func (o *Orchestrator) verifyAgentSnapshot(ctx context.Context, detail store.Age
 	if o.cfg.WorkspaceStore == nil {
 		return fmt.Errorf("local workspace store is not configured")
 	}
+	wsMu := o.localWorkspaceLock(wsID)
+	wsMu.Lock()
+	defer wsMu.Unlock()
 	if v, ok := o.cfg.WorkspaceStore.(snapshotVerifier); ok {
 		return v.VerifySnapshot(ctx, wsID, snapID)
 	}
@@ -198,7 +201,27 @@ func (o *Orchestrator) ensureLocalWorkspaceAttached(ctx context.Context, fence s
 		return store.Environment{}, false
 	}
 	detail, err := o.cfg.Store.GetAgentDetail(agt.ID)
-	if err != nil || detail.Environment == nil || detail.Environment.Kind != store.EnvKindLocalDir {
+	if err != nil || detail.Agent.State == store.AgentStateRetired || detail.Environment == nil || detail.Environment.Kind != store.EnvKindLocalDir {
+		return store.Environment{}, false
+	}
+	wsID := strings.TrimSpace(detail.Environment.WorkspaceID)
+	if wsID == "" || strings.TrimSpace(detail.Environment.RootPath) == "" {
+		return store.Environment{}, false
+	}
+	wsMu := o.localWorkspaceLock(wsID)
+	wsMu.Lock()
+	defer wsMu.Unlock()
+	return o.ensureLocalWorkspaceAttachedLocked(ctx, fence, agt)
+}
+
+// ensureLocalWorkspaceAttachedLocked performs the local workspace attach under
+// localWorkspaceLock(wsID) (caller must hold wsMu).
+func (o *Orchestrator) ensureLocalWorkspaceAttachedLocked(ctx context.Context, fence store.LeaderFence, agt store.Agent) (store.Environment, bool) {
+	if o.cfg.WorkspaceStore == nil {
+		return store.Environment{}, false
+	}
+	detail, err := o.cfg.Store.GetAgentDetail(agt.ID)
+	if err != nil || detail.Agent.State == store.AgentStateRetired || detail.Environment == nil || detail.Environment.Kind != store.EnvKindLocalDir {
 		return store.Environment{}, false
 	}
 	env := *detail.Environment
@@ -240,20 +263,37 @@ func (o *Orchestrator) ensureLocalWorkspaceAttached(ctx context.Context, fence s
 }
 
 func (o *Orchestrator) snapshotLocalTurnBoundary(ctx context.Context, fence store.LeaderFence, agt store.Agent) (workspace.Snapshot, string, error) {
-	env, ok := o.ensureLocalWorkspaceAttached(ctx, fence, agt)
-	if !ok {
+	if o.cfg.WorkspaceStore == nil {
 		return workspace.Snapshot{}, "", nil
 	}
-	snap, err := o.cfg.WorkspaceStore.Snapshot(ctx, workspace.SnapshotReq{
+	detail, err := o.cfg.Store.GetAgentDetail(agt.ID)
+	if err != nil || detail.Agent.State == store.AgentStateRetired || detail.Environment == nil || detail.Environment.Kind != store.EnvKindLocalDir {
+		return workspace.Snapshot{}, "", nil
+	}
+	wsID := strings.TrimSpace(detail.Environment.WorkspaceID)
+	if wsID == "" || strings.TrimSpace(detail.Environment.RootPath) == "" {
+		return workspace.Snapshot{}, "", nil
+	}
+	wsMu := o.localWorkspaceLock(wsID)
+	wsMu.Lock()
+	env, ok := o.ensureLocalWorkspaceAttachedLocked(ctx, fence, agt)
+	if !ok {
+		wsMu.Unlock()
+		return workspace.Snapshot{}, "", nil
+	}
+	snap, serr := o.cfg.WorkspaceStore.Snapshot(ctx, workspace.SnapshotReq{
 		WorkspaceID: env.WorkspaceID,
 		Fence:       workspace.FromLeaderFence(fence),
 	})
-	if err != nil {
-		return workspace.Snapshot{}, env.WorkspaceID, err
+	if serr != nil {
+		wsMu.Unlock()
+		return workspace.Snapshot{}, env.WorkspaceID, serr
 	}
-	if err := o.cfg.Store.UpdateEnvironmentLastSnapshot(fence, env.ID, snap.SnapshotID, o.now()); err != nil {
-		o.checkLeaseLost(err)
-		return workspace.Snapshot{}, env.WorkspaceID, err
+	uerr := o.cfg.Store.UpdateEnvironmentLastSnapshot(fence, env.ID, snap.SnapshotID, o.now())
+	wsMu.Unlock()
+	if uerr != nil {
+		o.checkLeaseLost(uerr)
+		return workspace.Snapshot{}, env.WorkspaceID, uerr
 	}
 	return snap, env.WorkspaceID, nil
 }
@@ -954,6 +994,9 @@ func (o *Orchestrator) applyLocalCodeRestoreLocked(
 	if o.cfg.WorkspaceStore == nil {
 		return "", "", false, nil, fmt.Errorf("local workspace store is not configured")
 	}
+	wsMu := o.localWorkspaceLock(env.WorkspaceID)
+	wsMu.Lock()
+	defer wsMu.Unlock()
 	wsFence := workspace.FromLeaderFence(fence)
 	var workLostKind, workLostSummary string
 	if !o.testMutantSkipPreRewindSnapshot {
@@ -1412,12 +1455,16 @@ func (o *Orchestrator) rollbackCodeRestoreLocked(
 		return nil
 	}
 	if o.cfg.WorkspaceStore != nil {
-		if _, err := o.cfg.WorkspaceStore.Rewind(ctx, workspace.RewindReq{
+		wsMu := o.localWorkspaceLock(env.WorkspaceID)
+		wsMu.Lock()
+		_, err := o.cfg.WorkspaceStore.Rewind(ctx, workspace.RewindReq{
 			WorkspaceID:        env.WorkspaceID,
 			CheckpointID:       fromSnapID,
 			RollbackSnapshotID: currentSnapID,
 			Fence:              wsFence,
-		}); err != nil {
+		})
+		wsMu.Unlock()
+		if err != nil {
 			return err
 		}
 	}

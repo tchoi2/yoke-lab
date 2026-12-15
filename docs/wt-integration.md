@@ -128,6 +128,12 @@ yoke agents promote <agent-id>
 yoke agents retire <agent-id>
 ```
 
+Note: `yoke agents retire` permanently purges the retired agent's private
+Zone 1 workspace snapshot history once no other non-retired agent shares that
+workspace (while leaving the attached local git worktree directory on disk for
+`wt` to manage). Promote or export before retiring, or use
+`yoke sessions export --no-workspace` afterwards.
+
 Or pass `--force-retire` to retire all agents bound to the worktree before
 removal:
 
