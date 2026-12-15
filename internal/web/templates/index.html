@@ -2866,6 +2866,15 @@
     window.renameSession = () => patchMeta({ title: document.getElementById('rename-input').value });
     window.togglePin = (pinned) => patchMeta({ pinned });
     window.toggleUnread = (unread) => patchMeta({ unread });
+    window.markSessionRead = function(sessionId) {
+      if (!sessionId) return;
+      fetch('/ui/sessions/' + encodeURIComponent(sessionId) + '/read', {
+        method: 'POST',
+        credentials: 'same-origin',
+        keepalive: true,
+        headers: window.yokeCSRFHeaders()
+      }).catch(() => {});
+    };
 
     window.copyTextValue = async function(val, btnId) {
       try { await navigator.clipboard.writeText(val); } catch (_) {}
@@ -3580,7 +3589,8 @@
 
 {{define "session_item"}}
   <a class="sess-link {{if eq .Row.ID .ActiveID}}active{{end}}"
-     href="/?session={{.Row.ID}}{{if .Row.Unread}}&read=1{{end}}{{if .ShowArchived}}&archived=1{{end}}">
+     {{if .Row.Unread}}data-session-id="{{.Row.ID}}" onclick="markSessionRead(this.dataset.sessionId)"{{end}}
+     href="/?session={{.Row.ID}}{{if .ShowArchived}}&archived=1{{end}}">
     <div class="sess-row1">
       <span class="sess-title-txt">
         {{if .Row.Pinned}}<span title="Pinned" style="color:var(--accent);margin-right:3px;">📌</span>{{end}}

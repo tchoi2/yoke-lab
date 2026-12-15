@@ -736,27 +736,42 @@ func TestModelSelectOptgroupsForLargeGatewayCatalog(t *testing.T) {
 	}
 }
 
-func TestIsStrictBearerTCPPath_IncludesRewindEndpoints(t *testing.T) {
-	strict := []string{
-		"/v1/agents/agt_123/rewind",
-		"/v1/agents/agt_123/rewind/undo",
-		"/v1/agents/agt_123/exec",
-		"/v1/agents/agt_123/shell",
-		"/v1/approvals/app_1",
+func TestStrictTCPBearerRoutes_IncludesRewindEndpoints(t *testing.T) {
+	srv := api.NewServer(nil, "")
+	strict := map[string]bool{}
+	for _, rt := range srv.RegisteredRoutes() {
+		strict[rt.Method+" "+rt.Pattern] = rt.StrictTCPBearer
 	}
-	for _, p := range strict {
-		if !isStrictBearerTCPPath(p) {
-			t.Fatalf("S6: expected %q to require strict Bearer auth over TCP", p)
+	mustBeStrict := []string{
+		http.MethodPost + " /v1/agents/{id}/rewind",
+		http.MethodPost + " /v1/agents/{id}/rewind/undo",
+		http.MethodPost + " /v1/agents/{id}/exec",
+		http.MethodPost + " /v1/agents/{id}/shell",
+		http.MethodPost + " /v1/approvals/{nonce}",
+		http.MethodGet + " /v1/approvals",
+		http.MethodGet + " /v1/schedules",
+		http.MethodPost + " /v1/schedules",
+		http.MethodDelete + " /v1/schedules/{id}",
+		http.MethodPost + " /v1/providers/keys",
+		http.MethodPost + " /v1/web/login-nonce",
+	}
+	for _, pat := range mustBeStrict {
+		if !strict[pat] {
+			t.Fatalf("expected %q to require strict Bearer auth over TCP", pat)
 		}
 	}
 	nonStrict := []string{
-		"/v1/agents/agt_123/rewind-points",
-		"/v1/agents/agt_123/diff",
-		"/v1/agents/agt_123",
+		http.MethodGet + " /v1/agents/{id}/rewind-points",
+		http.MethodGet + " /v1/agents/{id}/diff",
+		http.MethodGet + " /v1/agents/{id}",
 	}
-	for _, p := range nonStrict {
-		if isStrictBearerTCPPath(p) {
-			t.Fatalf("expected read-only path %q NOT to be in strict Bearer TCP list", p)
+	for _, pat := range nonStrict {
+		v, ok := strict[pat]
+		if !ok {
+			t.Fatalf("expected route %q to be registered", pat)
+		}
+		if v {
+			t.Fatalf("expected read-only route %q NOT to require strict Bearer over TCP", pat)
 		}
 	}
 }

@@ -142,6 +142,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /ui/sessions-list", s.handleSessionsPartial)
 	mux.HandleFunc("POST /ui/sessions/create", s.handleUICreate)
 	mux.HandleFunc("POST /ui/sessions/{id}/send", s.handleUISend)
+	mux.HandleFunc("POST /ui/sessions/{id}/read", s.handleUIMarkRead)
 	mux.HandleFunc("POST /ui/sessions/{id}/archive", s.handleUIArchive)
 	mux.HandleFunc("POST /ui/sessions/{id}/schedules", s.handleUIAddSchedule)
 	mux.HandleFunc("DELETE /ui/schedules/{id}", s.handleUIDeleteSchedule)
@@ -235,12 +236,13 @@ func rawRequestURIPath(rawURI string) string {
 	return p
 }
 
-// hasEncodedSlashInV1Path reports whether r targets any /v1/ path while containing
-// an encoded slash (%2F or %2f) in r.URL.RawPath or the path portion of r.RequestURI.
-// Rejecting encoded slashes before routing prevents path-segment normalization bypasses.
-func hasEncodedSlashInV1Path(r *http.Request) bool {
+// hasDisallowedV1PathEncoding reports whether r targets any /v1/ path while containing
+// an encoded slash (%2F / %2f) or encoded dot (%2E / %2e) in r.URL.RawPath or the path
+// portion of r.RequestURI. Rejecting both before routing prevents path-segment
+// normalization discrepancies between middleware and http.ServeMux.
+func hasDisallowedV1PathEncoding(r *http.Request) (string, bool) {
 	if r == nil || r.URL == nil {
-		return false
+		return "", false
 	}
 	cleanPath := path.Clean(r.URL.Path)
 	rawPath := r.URL.RawPath
@@ -253,9 +255,15 @@ func hasEncodedSlashInV1Path(r *http.Request) bool {
 		strings.HasPrefix(rawLower, "/v1/") || strings.HasPrefix(rawLower, "/v1%2f") ||
 		strings.HasPrefix(uriLower, "/v1/") || strings.HasPrefix(uriLower, "/v1%2f")
 	if !isV1 {
-		return false
+		return "", false
 	}
-	return strings.Contains(rawLower, "%2f") || strings.Contains(uriLower, "%2f")
+	if strings.Contains(rawLower, "%2f") || strings.Contains(uriLower, "%2f") {
+		return "encoded slash is not permitted in /v1/ paths", true
+	}
+	if strings.Contains(rawLower, "%2e") || strings.Contains(uriLower, "%2e") {
+		return "encoded dot is not permitted in /v1/ paths", true
+	}
+	return "", false
 }
 
 func isSafeHTTPMethod(method string) bool {
@@ -314,9 +322,10 @@ func (s *Server) hostAndPreAuthGuard(next http.Handler) http.Handler {
 			return
 		}
 
-		// Reject encoded slashes (%2F / %2f) in /v1/ paths before any routing or auth matching.
-		if hasEncodedSlashInV1Path(r) {
-			http.Error(w, "Bad Request: encoded slash is not permitted in /v1/ paths", http.StatusBadRequest)
+		// Reject encoded slashes (%2F / %2f) and encoded dots (%2E / %2e) in /v1/ paths
+		// before any routing or auth matching.
+		if reason, bad := hasDisallowedV1PathEncoding(r); bad {
+			http.Error(w, "Bad Request: "+reason, http.StatusBadRequest)
 			return
 		}
 
@@ -356,23 +365,19 @@ func (s *Server) tcpAuthGuard(next http.Handler) http.Handler {
 			(r.URL.Path == "/" || cleanPath == "/ui/login")
 		isLogout := r.Method == http.MethodPost && cleanPath == "/ui/logout"
 
+		remoteDisallowed := !s.isLoopbackOrTrustedCIDR(r.RemoteAddr) && s.cfg.AuthToken == ""
+		if remoteDisallowed {
+			http.Error(w, "Forbidden untrusted client IP", http.StatusForbidden)
+			return
+		}
+
 		uiCookie, uiCookieErr := r.Cookie(uiSessionCookieName)
 		hasUICookie := uiCookieErr == nil && strings.TrimSpace(uiCookie.Value) != ""
 		sess, hasValidUISession := s.validUISession(r)
 
-		remoteDisallowed := !s.isLoopbackOrTrustedCIDR(r.RemoteAddr) && s.cfg.AuthToken == ""
-
 		if isV1 {
 			if hasUICookie && p.IsAgent() {
 				http.Error(w, "Forbidden: agent callers cannot use Web UI session cookies", http.StatusForbidden)
-				return
-			}
-			if isStrictBearerTCPPath(cleanPath) {
-				if !authedAdminBearer {
-					http.Error(w, "Unauthorized (sensitive control-plane routes over TCP require Authorization: Bearer)", http.StatusUnauthorized)
-					return
-				}
-				next.ServeHTTP(w, r)
 				return
 			}
 			if authedAdminBearer || authedAgentBearer {
@@ -390,19 +395,11 @@ func (s *Server) tcpAuthGuard(next http.Handler) http.Handler {
 				next.ServeHTTP(w, r)
 				return
 			}
-			if remoteDisallowed {
-				http.Error(w, "Forbidden untrusted client IP", http.StatusForbidden)
-				return
-			}
 			http.Error(w, "Unauthorized: TCP /v1 API requires Authorization: Bearer <token> or a signed-in Web UI session (run 'yoke web login')", http.StatusUnauthorized)
 			return
 		}
 
 		if isStatic || isPublicUIPage || isLogout {
-			if remoteDisallowed && !hasValidUISession {
-				http.Error(w, "Forbidden untrusted client IP", http.StatusForbidden)
-				return
-			}
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -423,56 +420,12 @@ func (s *Server) tcpAuthGuard(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if remoteDisallowed {
-			http.Error(w, "Forbidden untrusted client IP", http.StatusForbidden)
-			return
-		}
 		if p.IsAgent() {
 			http.Error(w, "Forbidden: agent callers cannot access Web UI without authorization", http.StatusForbidden)
 			return
 		}
 		http.Error(w, "Unauthorized: run 'yoke web login' to sign in", http.StatusUnauthorized)
 	})
-}
-
-func isStrictBearerTCPPath(cleanPath string) bool {
-	if cleanPath == "/v1/approvals" || strings.HasPrefix(cleanPath, "/v1/approvals/") {
-		return true
-	}
-	if cleanPath == "/v1/schedules" || strings.HasPrefix(cleanPath, "/v1/schedules/") {
-		return true
-	}
-	if cleanPath == "/v1/providers/keys" || strings.HasPrefix(cleanPath, "/v1/providers/keys/") {
-		return true
-	}
-	if cleanPath == "/v1/web/login-nonce" || strings.HasPrefix(cleanPath, "/v1/web/login-nonce/") {
-		return true
-	}
-	if cleanPath == "/v1/sessions/import" || strings.HasPrefix(cleanPath, "/v1/sessions/import/") {
-		return true
-	}
-	if strings.HasPrefix(cleanPath, "/v1/sessions/exports/") {
-		return true
-	}
-	if strings.HasPrefix(cleanPath, "/v1/sessions/") {
-		rest := strings.TrimPrefix(cleanPath, "/v1/sessions/")
-		if _, suffix, ok := strings.Cut(rest, "/"); ok {
-			if suffix == "export" || strings.HasPrefix(suffix, "export/") {
-				return true
-			}
-		}
-	}
-	if strings.HasPrefix(cleanPath, "/v1/agents/") {
-		rest := strings.TrimPrefix(cleanPath, "/v1/agents/")
-		if _, suffix, ok := strings.Cut(rest, "/"); ok {
-			if suffix == "exec" || suffix == "shell" || suffix == "rewind" ||
-				strings.HasPrefix(suffix, "exec/") || strings.HasPrefix(suffix, "shell/") ||
-				strings.HasPrefix(suffix, "rewind/") {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func (s *Server) isIngestTokenRequest(r *http.Request) bool {
@@ -1232,26 +1185,6 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Clear unread badge when clicking into an unread session from the sidebar (?read=1).
-	// On shared read-only sessions, skip the unread-clear instead of returning 403.
-	if activeID != "" && r.URL.Query().Get("read") == "1" {
-		canClear := true
-		if row, rerr := s.mgr.DaemonStore().GetSessionIndex(activeID); rerr == nil {
-			if authz.Can(p, authz.VerbWrite, authz.Object{
-				Kind:           "session",
-				ID:             row.ID,
-				OwnerPrincipal: row.OwnerPrincipal,
-				Visibility:     row.Visibility,
-			}) != nil {
-				canClear = false
-			}
-		}
-		if canClear {
-			f := false
-			_, _ = s.mgr.UpdateSessionMeta(activeID, sessionmanager.SessionMetaPatch{Unread: &f})
-		}
-	}
-
 	rawSessions, _ := s.mgr.ListSessions(showArch)
 	allSessions := s.filterSessionsForPrincipal(p, rawSessions)
 	activeList, archivedList := splitArchived(allSessions)
@@ -1492,6 +1425,36 @@ func (s *Server) handleUISend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.Redirect(w, r, "/?session="+id, http.StatusSeeOther)
+}
+
+func (s *Server) handleUIMarkRead(w http.ResponseWriter, r *http.Request) {
+	p, _, ok := s.requireUISessionOrBearer(w, r)
+	if !ok {
+		return
+	}
+	id := r.PathValue("id")
+	if s.apiSrv != nil {
+		if _, ok := s.apiSrv.ResolveSession(w, r, id, authz.VerbRead); !ok {
+			return
+		}
+	}
+	// On shared read-only sessions, skip the unread-clear instead of returning 403.
+	canClear := true
+	if row, rerr := s.mgr.DaemonStore().GetSessionIndex(id); rerr == nil {
+		if authz.Can(p, authz.VerbWrite, authz.Object{
+			Kind:           "session",
+			ID:             row.ID,
+			OwnerPrincipal: row.OwnerPrincipal,
+			Visibility:     row.Visibility,
+		}) != nil {
+			canClear = false
+		}
+	}
+	if canClear {
+		f := false
+		_, _ = s.mgr.UpdateSessionMeta(id, sessionmanager.SessionMetaPatch{Unread: &f})
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) handleUIArchive(w http.ResponseWriter, r *http.Request) {

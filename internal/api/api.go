@@ -149,6 +149,13 @@ func (s *Server) SetShellBackpressureConfig(queueCap int, wait time.Duration) {
 	s.authMu.Unlock()
 }
 
+func (s *Server) hasConfiguredAuthToken() bool {
+	s.authMu.RLock()
+	tok := s.authToken
+	s.authMu.RUnlock()
+	return tok != ""
+}
+
 func (s *Server) hasValidBearerToken(r *http.Request) bool {
 	s.authMu.RLock()
 	tok := s.authToken
@@ -203,107 +210,126 @@ func (s *Server) rejectIngestTokens(next http.Handler) http.Handler {
 
 // Route describes an HTTP route registered on Server.Handler().
 type Route struct {
-	Method  string
-	Pattern string
+	Method          string
+	Pattern         string
+	StrictTCPBearer bool
 }
 
 type routeEntry struct {
-	method  string
-	pattern string
-	handler http.HandlerFunc
+	method          string
+	pattern         string
+	handler         http.HandlerFunc
+	strictTCPBearer bool
 }
 
 func (s *Server) routeTable() []routeEntry {
 	return []routeEntry{
-		{http.MethodGet, "/v1/status", s.handleStatus},
-		{http.MethodGet, "/v1/sandboxes/orphans", s.handleOrphanSandboxes},
-		{http.MethodGet, "/v1/models", s.handleModels},
-		{http.MethodGet, "/v1/templates", s.handleTemplates},
-		{http.MethodGet, "/v1/providers", s.handleProviders},
-		{http.MethodPost, "/v1/providers/keys", s.handleSaveProviderKeys},
-		{http.MethodPost, "/v1/web/login-nonce", s.handleMintWebLoginNonce},
-		{http.MethodGet, "/v1/sessions", s.handleListSessions},
-		{http.MethodGet, "/v1/external-sessions", s.handleListExternalSessions},
-		{http.MethodGet, "/v1/external-agents", s.handleListExternalAgents},
-		{http.MethodGet, "/v1/topology", s.handleGetTopology},
-		{http.MethodPost, "/v1/sessions", s.handleCreateSession},
-		{http.MethodPost, "/v1/sessions/import", s.handleImportSession},
-		{http.MethodPost, "/v1/sessions/exports/{staging_id}/confirm", s.handleConfirmExportSession},
-		{http.MethodGet, "/v1/sessions/{id}", s.handleInspectSession},
-		{http.MethodPost, "/v1/sessions/{id}/export", s.handleExportSession},
-		{http.MethodPatch, "/v1/sessions/{id}", s.handlePatchSessionMeta},
-		{http.MethodPatch, "/v1/sessions/{id}/config", s.handlePatchSessionConfig},
-		{http.MethodPost, "/v1/sessions/{id}/submissions", s.handleSubmit},
-		{http.MethodPost, "/v1/sessions/{id}/submissions/{subID}/steer", s.handleSteerSubmission},
-		{http.MethodPost, "/v1/sessions/{id}/submissions/{subID}/withdraw", s.handleWithdrawSubmission},
-		{http.MethodPost, "/v1/sessions/{id}/resume", s.handleResume},
-		{http.MethodPost, "/v1/sessions/{id}/cancel", s.handleCancel},
-		{http.MethodPost, "/v1/sessions/{id}/compact", s.handleCompact},
-		{http.MethodPost, "/v1/sessions/{id}/archive", s.handleArchive},
-		{http.MethodGet, "/v1/sessions/{id}/events", s.handleEventsSSE},
-		{http.MethodGet, "/v1/schedules", s.handleListSchedules},
-		{http.MethodPost, "/v1/schedules", s.handleAddSchedule},
-		{http.MethodDelete, "/v1/schedules/{id}", s.handleDeleteSchedule},
-		{http.MethodGet, "/v1/agents", s.handleListAgents},
-		{http.MethodPost, "/v1/agents", s.handleRegisterAgent},
-		{http.MethodGet, "/v1/agents/{id}", s.handleGetAgent},
-		{http.MethodPatch, "/v1/agents/{id}", s.handleUpdateExternalAgent},
-		{http.MethodPost, "/v1/agents/{id}/inbox", s.handleAgentInbox},
-		{http.MethodPost, "/v1/agents/{id}/steer", s.handleAgentSteer},
-		{http.MethodPost, "/v1/agents/{id}/wake", s.handleAgentWake},
-		{http.MethodPost, "/v1/agents/{id}/rollover", s.handleAgentRollover},
-		{http.MethodGet, "/v1/agents/{id}/sessions", s.handleListAgentSessions},
-		{http.MethodGet, "/v1/agents/{id}/logs", s.handleAgentLogs},
-		{http.MethodGet, "/v1/agents/{id}/events", s.handleAgentEventsSSE},
-		{http.MethodPost, "/v1/agents/{id}/prewarm", s.handleAgentPrewarm},
-		{http.MethodPost, "/v1/agents/{id}/keepalive", s.handleAgentKeepAlive},
-		{http.MethodDelete, "/v1/agents/{id}/keepalive", s.handleAgentKeepAliveRelease},
-		{http.MethodPost, "/v1/agents/{id}/interrupt", s.handleAgentInterrupt},
-		{http.MethodPost, "/v1/agents/{id}/terminate", s.handleAgentTerminate},
-		{http.MethodPost, "/v1/agents/{id}/exec", s.handleAgentExec},
-		{http.MethodPost, "/v1/agents/{id}/shell", s.handleAgentShell},
-		{http.MethodPost, "/v1/agents/{id}/retire", s.handleRetireAgent},
-		{http.MethodGet, "/v1/agents/{id}/diff", s.handleDiffAgentWorkspace},
-		{http.MethodPost, "/v1/agents/{id}/promote", s.handlePromoteAgentWorkspace},
-		{http.MethodGet, "/v1/agents/{id}/rewind-points", s.handleAgentRewindPoints},
-		{http.MethodPost, "/v1/agents/{id}/rewind", s.handleAgentRewind},
-		{http.MethodPost, "/v1/agents/{id}/rewind/undo", s.handleAgentRewindUndo},
-		{http.MethodPost, "/v1/agents/{id}/hold", s.handleAcquireAgentHold},
-		{http.MethodPost, "/v1/agents/{id}/hold/heartbeat", s.handleHeartbeatAgentHold},
-		{http.MethodDelete, "/v1/agents/{id}/hold", s.handleReleaseAgentHold},
-		{http.MethodPost, "/v1/agents/{id}/hold/release", s.handleReleaseAgentHold},
-		{http.MethodGet, "/v1/agents/{id}/tree", s.handleGetAgentTree},
-		{http.MethodPost, "/v1/agents/{id}/tags", s.handleAddAgentTag},
-		{http.MethodDelete, "/v1/agents/{id}/tags/{tag...}", s.handleRemoveAgentTag},
-		{http.MethodPost, "/v1/agents/{id}/links", s.handleAddExternalLink},
-		{http.MethodDelete, "/v1/agents/{id}/links/{linkID}", s.handleRemoveExternalLink},
-		{http.MethodGet, "/v1/tasks", s.handleListTasks},
-		{http.MethodPost, "/v1/tasks/{id}/cancel", s.handleCancelTask},
-		{http.MethodGet, "/v1/approvals", s.handleListApprovals},
-		{http.MethodPost, "/v1/approvals/{nonce}", s.handleResolveApproval},
-		{http.MethodGet, "/v1/specs", s.handleListSpecs},
-		{http.MethodPost, "/v1/specs/compile", s.handleCompileSpec},
-		{http.MethodGet, "/v1/specs/{ref...}", s.handleGetSpec},
-		{http.MethodGet, "/v1/resolve/{ref...}", s.handleResolveRef},
-		{http.MethodPost, "/v1/hooks/wt/post-create", s.handleHookWTPostCreate},
-		{http.MethodPost, "/v1/hooks/wt/pre-remove", s.handleHookWTPreRemove},
+		{http.MethodGet, "/v1/status", s.handleStatus, false},
+		{http.MethodGet, "/v1/sandboxes/orphans", s.handleOrphanSandboxes, false},
+		{http.MethodGet, "/v1/models", s.handleModels, false},
+		{http.MethodGet, "/v1/templates", s.handleTemplates, false},
+		{http.MethodGet, "/v1/providers", s.handleProviders, false},
+		{http.MethodPost, "/v1/providers/keys", s.handleSaveProviderKeys, true},
+		{http.MethodPost, "/v1/web/login-nonce", s.handleMintWebLoginNonce, true},
+		{http.MethodGet, "/v1/sessions", s.handleListSessions, false},
+		{http.MethodGet, "/v1/external-sessions", s.handleListExternalSessions, false},
+		{http.MethodGet, "/v1/external-agents", s.handleListExternalAgents, false},
+		{http.MethodGet, "/v1/topology", s.handleGetTopology, false},
+		{http.MethodPost, "/v1/sessions", s.handleCreateSession, false},
+		{http.MethodPost, "/v1/sessions/import", s.handleImportSession, true},
+		{http.MethodPost, "/v1/sessions/exports/{staging_id}/confirm", s.handleConfirmExportSession, true},
+		{http.MethodGet, "/v1/sessions/{id}", s.handleInspectSession, false},
+		{http.MethodPost, "/v1/sessions/{id}/export", s.handleExportSession, true},
+		{http.MethodPatch, "/v1/sessions/{id}", s.handlePatchSessionMeta, false},
+		{http.MethodPatch, "/v1/sessions/{id}/config", s.handlePatchSessionConfig, false},
+		{http.MethodPost, "/v1/sessions/{id}/submissions", s.handleSubmit, false},
+		{http.MethodPost, "/v1/sessions/{id}/submissions/{subID}/steer", s.handleSteerSubmission, false},
+		{http.MethodPost, "/v1/sessions/{id}/submissions/{subID}/withdraw", s.handleWithdrawSubmission, false},
+		{http.MethodPost, "/v1/sessions/{id}/resume", s.handleResume, false},
+		{http.MethodPost, "/v1/sessions/{id}/cancel", s.handleCancel, false},
+		{http.MethodPost, "/v1/sessions/{id}/compact", s.handleCompact, false},
+		{http.MethodPost, "/v1/sessions/{id}/archive", s.handleArchive, false},
+		{http.MethodGet, "/v1/sessions/{id}/events", s.handleEventsSSE, false},
+		{http.MethodGet, "/v1/schedules", s.handleListSchedules, true},
+		{http.MethodPost, "/v1/schedules", s.handleAddSchedule, true},
+		{http.MethodDelete, "/v1/schedules/{id}", s.handleDeleteSchedule, true},
+		{http.MethodGet, "/v1/agents", s.handleListAgents, false},
+		{http.MethodPost, "/v1/agents", s.handleRegisterAgent, false},
+		{http.MethodGet, "/v1/agents/{id}", s.handleGetAgent, false},
+		{http.MethodPatch, "/v1/agents/{id}", s.handleUpdateExternalAgent, false},
+		{http.MethodPost, "/v1/agents/{id}/inbox", s.handleAgentInbox, false},
+		{http.MethodPost, "/v1/agents/{id}/steer", s.handleAgentSteer, false},
+		{http.MethodPost, "/v1/agents/{id}/wake", s.handleAgentWake, false},
+		{http.MethodPost, "/v1/agents/{id}/rollover", s.handleAgentRollover, false},
+		{http.MethodGet, "/v1/agents/{id}/sessions", s.handleListAgentSessions, false},
+		{http.MethodGet, "/v1/agents/{id}/logs", s.handleAgentLogs, false},
+		{http.MethodGet, "/v1/agents/{id}/events", s.handleAgentEventsSSE, false},
+		{http.MethodPost, "/v1/agents/{id}/prewarm", s.handleAgentPrewarm, false},
+		{http.MethodPost, "/v1/agents/{id}/keepalive", s.handleAgentKeepAlive, false},
+		{http.MethodDelete, "/v1/agents/{id}/keepalive", s.handleAgentKeepAliveRelease, false},
+		{http.MethodPost, "/v1/agents/{id}/interrupt", s.handleAgentInterrupt, false},
+		{http.MethodPost, "/v1/agents/{id}/terminate", s.handleAgentTerminate, false},
+		{http.MethodPost, "/v1/agents/{id}/exec", s.handleAgentExec, true},
+		{http.MethodPost, "/v1/agents/{id}/shell", s.handleAgentShell, true},
+		{http.MethodPost, "/v1/agents/{id}/retire", s.handleRetireAgent, false},
+		{http.MethodGet, "/v1/agents/{id}/diff", s.handleDiffAgentWorkspace, false},
+		{http.MethodPost, "/v1/agents/{id}/promote", s.handlePromoteAgentWorkspace, false},
+		{http.MethodGet, "/v1/agents/{id}/rewind-points", s.handleAgentRewindPoints, false},
+		{http.MethodPost, "/v1/agents/{id}/rewind", s.handleAgentRewind, true},
+		{http.MethodPost, "/v1/agents/{id}/rewind/undo", s.handleAgentRewindUndo, true},
+		{http.MethodPost, "/v1/agents/{id}/hold", s.handleAcquireAgentHold, false},
+		{http.MethodPost, "/v1/agents/{id}/hold/heartbeat", s.handleHeartbeatAgentHold, false},
+		{http.MethodDelete, "/v1/agents/{id}/hold", s.handleReleaseAgentHold, false},
+		{http.MethodPost, "/v1/agents/{id}/hold/release", s.handleReleaseAgentHold, false},
+		{http.MethodGet, "/v1/agents/{id}/tree", s.handleGetAgentTree, false},
+		{http.MethodPost, "/v1/agents/{id}/tags", s.handleAddAgentTag, false},
+		{http.MethodDelete, "/v1/agents/{id}/tags/{tag...}", s.handleRemoveAgentTag, false},
+		{http.MethodPost, "/v1/agents/{id}/links", s.handleAddExternalLink, false},
+		{http.MethodDelete, "/v1/agents/{id}/links/{linkID}", s.handleRemoveExternalLink, false},
+		{http.MethodGet, "/v1/tasks", s.handleListTasks, false},
+		{http.MethodPost, "/v1/tasks/{id}/cancel", s.handleCancelTask, false},
+		{http.MethodGet, "/v1/approvals", s.handleListApprovals, true},
+		{http.MethodPost, "/v1/approvals/{nonce}", s.handleResolveApproval, true},
+		{http.MethodGet, "/v1/specs", s.handleListSpecs, false},
+		{http.MethodPost, "/v1/specs/compile", s.handleCompileSpec, false},
+		{http.MethodGet, "/v1/specs/{ref...}", s.handleGetSpec, false},
+		{http.MethodGet, "/v1/resolve/{ref...}", s.handleResolveRef, false},
+		{http.MethodPost, "/v1/hooks/wt/post-create", s.handleHookWTPostCreate, false},
+		{http.MethodPost, "/v1/hooks/wt/pre-remove", s.handleHookWTPreRemove, false},
 	}
 }
 
-// RegisteredRoutes returns the method and path pattern of every route registered on Handler().
+// RegisteredRoutes returns the method, path pattern, and strict TCP Bearer flag
+// of every route registered on Handler().
 func (s *Server) RegisteredRoutes() []Route {
 	entries := s.routeTable()
 	out := make([]Route, len(entries))
 	for i, e := range entries {
-		out[i] = Route{Method: e.method, Pattern: e.pattern}
+		out[i] = Route{Method: e.method, Pattern: e.pattern, StrictTCPBearer: e.strictTCPBearer}
 	}
 	return out
 }
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
+	strictByPattern := make(map[string]bool)
 	for _, e := range s.routeTable() {
-		mux.HandleFunc(e.method+" "+e.pattern, e.handler)
+		pat := e.method + " " + e.pattern
+		strictByPattern[pat] = e.strictTCPBearer
+		isStrict := e.strictTCPBearer
+		next := e.handler
+		mux.HandleFunc(pat, func(w http.ResponseWriter, r *http.Request) {
+			if isStrict || strictByPattern[r.Pattern] {
+				peer, hasPeer := PeerInfoFromContext(r.Context())
+				if (hasPeer && peer.Transport == "tcp") || (!hasPeer && s.hasConfiguredAuthToken()) {
+					if !peer.AuthenticatedBearer && !s.hasValidBearerToken(r) {
+						writeErr(w, http.StatusUnauthorized, fmt.Errorf("unauthorized: sensitive control-plane routes over TCP require Authorization: Bearer"))
+						return
+					}
+				}
+			}
+			next(w, r)
+		})
 	}
 	return s.rejectIngestTokens(s.derivePrincipalMiddleware(mux))
 }

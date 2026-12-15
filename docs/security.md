@@ -112,20 +112,27 @@ Loopback (`127.0.0.1` / `::1`) and `trusted_cidrs` are NEVER implicitly trusted
 on the TCP listener. One outer authentication middleware guards all TCP traffic
 before any routing:
 
-- **Encoded-slash rejection**: any request targeting `/v1/` whose raw path or
-  request URI path contains `%2F` or `%2f` is rejected with `400 Bad Request`
-  before routing.
+- **Encoded path-segment rejection**: any request targeting `/v1/` whose raw
+  path or request URI path contains an encoded slash (`%2F` / `%2f`) or encoded
+  dot (`%2E` / `%2e`) is rejected with `400 Bad Request` before routing.
 - **Every `/v1/*` route over TCP** requires either:
   1. A valid `Authorization: Bearer <token>` header (the configured
-     `auth_token`, or a daemon-minted per-agent token for non-privileged agent
+     `auth_token`, or a daemon-minted per-agent token for non-strict `/v1/*`
      routes), OR
   2. A valid signed-in human Web UI session cookie (`yoke_ui_session`), paired
      with the matching `X-Yoke-UI-CSRF` header on every non-GET/HEAD/OPTIONS
      request (missing or mismatched CSRF returns `401 Unauthorized`).
-  Agent principals presenting a `yoke_ui_session` cookie are always rejected
-  with `403 Forbidden`. Unauthenticated loopback requests to any `/v1/*` route
-  receive `401 Unauthorized` (unauthenticated remote requests when `auth_token`
-  is unset fail closed with `403 Forbidden`).
+  An agent's Bearer token acts for its `owner_principal` on all non-strict
+  `/v1/*` routes (including `POST /v1/sessions` and lifecycle mutations such as
+  retire, terminate, and promote on same-owner agents); narrower per-agent
+  scoping is planned as part of future tenancy work. Agent Bearer tokens are
+  rejected with `401 Unauthorized` on strict Bearer `/v1/*` routes and `403
+  Forbidden` on Web UI routes (`/`, `/ui/login`, `/ui/*`). Agent principals
+  presenting a `yoke_ui_session` cookie are always rejected with `403
+  Forbidden`. When `auth_token` is unset, non-loopback requests outside
+  `trusted_cidrs` are refused with `403 Forbidden` before checking any session
+  cookie. Unauthenticated loopback requests to any `/v1/*` route receive `401
+  Unauthorized`.
 - **Unix domain socket (`api.sock`)**: unchanged. Local CLI calls authenticate
   via `0600`/`0700` filesystem permissions and OS `SO_PEERCRED` peer UID/PID
   without needing a TCP token.
@@ -135,13 +142,14 @@ before any routing:
 
 ### Sensitive Routes Restricted to Human Callers and Strict Bearer TCP
 
-The following routes reject all `agent:` callers with `403 Forbidden`
-regardless of owner, fail closed (`403 peercred_unavailable`) on Unix sockets
-when OS `SO_PEERCRED` is unavailable, and strictly require the configured
-`Authorization: Bearer <auth_token>` over TCP (neither UI session cookies nor
-agent tokens are accepted):
+The following routes strictly require the configured
+`Authorization: Bearer <auth_token>` over TCP (enforced per matched route in
+the API route table; neither UI session cookies nor agent tokens are accepted).
+All mutating routes below also reject `agent:` callers with `403 Forbidden`
+regardless of owner and fail closed (`403 peercred_unavailable`) on Unix
+sockets when OS `SO_PEERCRED` is unavailable:
 
-- `POST /v1/schedules` and `DELETE /v1/schedules/{id}`
+- `GET /v1/schedules`, `POST /v1/schedules`, and `DELETE /v1/schedules/{id}`
 - `POST /v1/providers/keys`
 - `POST /v1/web/login-nonce`
 - `GET /v1/approvals` and `POST /v1/approvals/{nonce}`
@@ -149,6 +157,7 @@ agent tokens are accepted):
   and `POST /v1/sessions/import`
 - `POST /v1/agents/{id}/exec`, `POST /v1/agents/{id}/shell`,
   `POST /v1/agents/{id}/rewind`, and `POST /v1/agents/{id}/rewind/undo`
+  (`GET /v1/agents/{id}/rewind-points` is read-only and is not strict Bearer)
 
 The embedded Web UI (`/`, `/ui/*`, `/static/*`) runs under the same outer
 middleware, principal derivation, and `authz.Can` enforcement and NEVER mints a
