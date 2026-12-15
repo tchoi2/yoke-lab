@@ -54,6 +54,11 @@ func (s *Server) RevokeUISession(sessionID string) {
 	s.auth.RevokeSession(sessionID)
 }
 
+// RevokeAllUISessions revokes all active Web UI browser sessions server-side.
+func (s *Server) RevokeAllUISessions() (int64, error) {
+	return s.auth.RevokeAllSessions()
+}
+
 // SetClockForTest overrides the UI auth store clock (intended for deterministic expiry tests).
 func (s *Server) SetClockForTest(fn func() time.Time) {
 	s.auth.mu.Lock()
@@ -62,6 +67,13 @@ func (s *Server) SetClockForTest(fn func() time.Time) {
 	} else {
 		s.auth.now = fn
 	}
+	s.auth.mu.Unlock()
+}
+
+// SetStreamExpiryCheckIntervalForTest overrides how frequently open SSE streams check session expiry.
+func (s *Server) SetStreamExpiryCheckIntervalForTest(d time.Duration) {
+	s.auth.mu.Lock()
+	s.auth.streamExpiryCheckInterval = d
 	s.auth.mu.Unlock()
 }
 
@@ -88,16 +100,24 @@ func NewServer(cfg config.Config, mgr *sessionmanager.Manager, apiSrv *api.Serve
 	if err != nil {
 		return nil, err
 	}
+	var uiStore store.Store
+	if mgr != nil {
+		uiStore = mgr.DaemonStore()
+	}
 	s := &Server{
 		cfg:    cfg,
 		mgr:    mgr,
 		apiSrv: apiSrv,
 		tmpl:   t,
 		hosts:  make(map[string]bool),
-		auth:   newUIAuthStore(),
+		auth:   newUIAuthStore(uiStore),
+	}
+	if err := s.auth.SyncAuthTokenHash(cfg.AuthToken); err != nil {
+		return nil, fmt.Errorf("sync web auth token metadata: %w", err)
 	}
 	if apiSrv != nil {
 		apiSrv.SetWebLoginNonceMinter(s.auth.MintLoginNonce)
+		apiSrv.SetWebSessionRevoker(s.auth.RevokeAllSessions)
 	}
 	// Always allow loopback hosts.
 	s.hosts["localhost"] = true
@@ -270,6 +290,16 @@ func isSafeHTTPMethod(method string) bool {
 	return method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions
 }
 
+func isSSERequest(r *http.Request, cleanPath string) bool {
+	if r == nil || r.Method != http.MethodGet {
+		return false
+	}
+	if strings.HasSuffix(cleanPath, "/events") {
+		return true
+	}
+	return strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream")
+}
+
 func checkUICSRF(r *http.Request, expected string) bool {
 	csrf := strings.TrimSpace(r.Header.Get("X-Yoke-UI-CSRF"))
 	if csrf == "" {
@@ -392,6 +422,11 @@ func (s *Server) tcpAuthGuard(next http.Handler) http.Handler {
 						return
 					}
 				}
+				if isSSERequest(r, cleanPath) {
+					streamCtx, releaseStream := s.auth.RegisterSessionContext(r.Context(), sess.ID)
+					defer releaseStream()
+					r = r.WithContext(streamCtx)
+				}
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -416,6 +451,11 @@ func (s *Server) tcpAuthGuard(next http.Handler) http.Handler {
 			if !isSafeHTTPMethod(r.Method) && !checkUICSRF(r, sess.CSRFToken) {
 				http.Error(w, "Unauthorized: missing or invalid UI CSRF token", http.StatusUnauthorized)
 				return
+			}
+			if isSSERequest(r, cleanPath) {
+				streamCtx, releaseStream := s.auth.RegisterSessionContext(r.Context(), sess.ID)
+				defer releaseStream()
+				r = r.WithContext(streamCtx)
 			}
 			next.ServeHTTP(w, r)
 			return

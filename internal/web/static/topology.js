@@ -198,8 +198,12 @@
     params.set('shells', opts.shells ? 'true' : 'false');
     if (opts.refresh) params.set('refresh', '1');
     const resp = await fetch('/v1/topology?' + params.toString(), {
+      credentials: 'same-origin',
       headers: { 'Accept': 'application/json' },
     });
+    if (resp.status === 401 && window.yokeEnterSignedOutState) {
+      window.yokeEnterSignedOutState();
+    }
     if (!resp.ok) {
       throw new Error(`HTTP ${resp.status}`);
     }
@@ -817,14 +821,27 @@
       clearInterval(state.topoAutoTimer);
       state.topoAutoTimer = null;
     }
+    if (window.yokeSignedOut) {
+      return;
+    }
     if (state.topoAutoRefresh && state.activeStage === 'topology') {
       state.topoAutoTimer = setInterval(() => {
+        if (window.yokeSignedOut) {
+          clearInterval(state.topoAutoTimer);
+          state.topoAutoTimer = null;
+          return;
+        }
         if (state.activeStage === 'topology' && !document.hidden) {
           loadTopoSnapshot(true, false);
         }
       }, 10000);
     }
   }
+
+  document.body.addEventListener('yoke:signedOut', () => {
+    state.topoAutoRefresh = false;
+    syncAutoRefreshTimer();
+  });
 
   // --- Topology Workspace Rendering ---
   function renderTopologyWorkspace() {

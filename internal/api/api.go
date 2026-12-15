@@ -75,6 +75,7 @@ type Server struct {
 	shellBackpressureWait time.Duration
 	shellOutQueueCap      int
 	webLoginMinter        WebLoginNonceMinter
+	webSessionRevoker     WebSessionRevoker
 
 	exportMu          sync.RWMutex
 	exportStaging     *sessionbundle.StagingStore
@@ -97,10 +98,25 @@ type WebLoginNonce struct {
 // WebLoginNonceMinter mints a single-use Web UI login nonce bound to ownerPrincipal.
 type WebLoginNonceMinter func(ownerPrincipal string) (WebLoginNonce, error)
 
+// WebLogoutAllResponse reports how many active Web UI sessions were revoked.
+type WebLogoutAllResponse struct {
+	Revoked int64 `json:"revoked"`
+}
+
+// WebSessionRevoker revokes all active Web UI browser sessions server-side.
+type WebSessionRevoker func() (int64, error)
+
 // SetWebLoginNonceMinter registers the Web UI login nonce minter (wired by web.NewServer).
 func (s *Server) SetWebLoginNonceMinter(fn WebLoginNonceMinter) {
 	s.authMu.Lock()
 	s.webLoginMinter = fn
+	s.authMu.Unlock()
+}
+
+// SetWebSessionRevoker registers the Web UI session-wide revoker (wired by web.NewServer).
+func (s *Server) SetWebSessionRevoker(fn WebSessionRevoker) {
+	s.authMu.Lock()
+	s.webSessionRevoker = fn
 	s.authMu.Unlock()
 }
 
@@ -231,6 +247,7 @@ func (s *Server) routeTable() []routeEntry {
 		{http.MethodGet, "/v1/providers", s.handleProviders, false},
 		{http.MethodPost, "/v1/providers/keys", s.handleSaveProviderKeys, true},
 		{http.MethodPost, "/v1/web/login-nonce", s.handleMintWebLoginNonce, true},
+		{http.MethodPost, "/v1/web/logout-all", s.handleWebLogoutAll, true},
 		{http.MethodGet, "/v1/sessions", s.handleListSessions, false},
 		{http.MethodGet, "/v1/external-sessions", s.handleListExternalSessions, false},
 		{http.MethodGet, "/v1/external-agents", s.handleListExternalAgents, false},
@@ -788,6 +805,53 @@ func (s *Server) handleMintWebLoginNonce(w http.ResponseWriter, r *http.Request)
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleWebLogoutAll(w http.ResponseWriter, r *http.Request) {
+	peer := peerInfoForRequest(r)
+	if peer.Transport != "unix" {
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error": "forbidden: revoking all Web UI sessions is only permitted over the local Unix socket",
+			"code":  "unix_socket_required",
+		})
+		return
+	}
+	if unixPeerCredUnavailable(peer) {
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error": "forbidden: Unix socket peer credentials unavailable on this host",
+			"code":  "peercred_unavailable",
+		})
+		return
+	}
+	p := s.principalFromRequest(r)
+	if p.IsAgent() {
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error": "forbidden: agent callers cannot revoke Web UI sessions",
+			"code":  "agent_forbidden",
+		})
+		return
+	}
+	if !p.IsSystem() && p.EffectiveOwner() != authz.DaemonOwner() {
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error": "forbidden: only the daemon owner UID may revoke all Web UI sessions",
+			"code":  "owner_required",
+		})
+		return
+	}
+	s.authMu.RLock()
+	revoker := s.webSessionRevoker
+	s.authMu.RUnlock()
+	if revoker == nil {
+		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("web UI session revoker is not configured"))
+		return
+	}
+	revoked, err := revoker()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, WebLogoutAllResponse{Revoked: revoked})
 }
 
 func (s *Server) handleSaveProviderKeys(w http.ResponseWriter, r *http.Request) {
@@ -3414,6 +3478,12 @@ func (c *Client) DeleteSchedule(ctx context.Context, id string) error {
 func (c *Client) MintWebLoginNonce(ctx context.Context) (WebLoginNonce, error) {
 	var out WebLoginNonce
 	err := c.doJSON(ctx, http.MethodPost, "/v1/web/login-nonce", nil, &out)
+	return out, err
+}
+
+func (c *Client) RevokeAllWebSessions(ctx context.Context) (WebLogoutAllResponse, error) {
+	var out WebLogoutAllResponse
+	err := c.doJSON(ctx, http.MethodPost, "/v1/web/logout-all", nil, &out)
 	return out, err
 }
 

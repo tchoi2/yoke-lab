@@ -754,6 +754,7 @@ func TestStrictTCPBearerRoutes_IncludesRewindEndpoints(t *testing.T) {
 		http.MethodDelete + " /v1/schedules/{id}",
 		http.MethodPost + " /v1/providers/keys",
 		http.MethodPost + " /v1/web/login-nonce",
+		http.MethodPost + " /v1/web/logout-all",
 	}
 	for _, pat := range mustBeStrict {
 		if !strict[pat] {

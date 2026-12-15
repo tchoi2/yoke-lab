@@ -360,6 +360,9 @@ func cmdBots(verb string, args []string) error {
 }
 
 func cmdWeb(args []string) error {
+	if len(args) > 0 && args[0] == "logout" {
+		return cmdWebLogout(args[1:])
+	}
 	if len(args) > 0 && args[0] == "login" {
 		args = args[1:]
 	}
@@ -371,7 +374,7 @@ func cmdWeb(args []string) error {
 		return err
 	}
 	if fs.NArg() > 0 {
-		return fmt.Errorf("unknown web subcommand %q (try: yoke web login [--open|--no-open] [--json])", fs.Arg(0))
+		return fmt.Errorf("unknown web subcommand %q (try: yoke web login [--open|--no-open] [--json] or yoke web logout --all [--json])", fs.Arg(0))
 	}
 	cfg, err := config.Load("")
 	if err != nil {
@@ -461,6 +464,44 @@ func cmdWeb(args []string) error {
 	}
 	fmt.Printf("YOKE Web UI (%s) - single-use login URL (expires in %ds):\n", mode, nonceResp.TTLSec)
 	fmt.Printf("  %s\n", loginURL)
+	return nil
+}
+
+func cmdWebLogout(args []string) error {
+	fs := flag.NewFlagSet("web logout", flag.ContinueOnError)
+	all := fs.Bool("all", false, "Revoke all active Web UI browser sessions")
+	asJSON := fs.Bool("json", false, "Output revocation result as JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected argument %q (usage: yoke web logout --all [--json])", fs.Arg(0))
+	}
+	if !*all {
+		return fmt.Errorf("usage: yoke web logout --all [--json] (specify --all to revoke all active Web UI sessions)")
+	}
+	cfg, err := config.Load("")
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(cfg.Server) != "" {
+		return fmt.Errorf("yoke web logout --all is only permitted over the local Unix socket (unset --server / YOKE_SERVER)")
+	}
+	if _, serr := os.Stat(cfg.SocketPath); serr != nil {
+		return fmt.Errorf("daemon Unix socket not found at %s: %w", cfg.SocketPath, serr)
+	}
+	ctx := context.Background()
+	cli := api.NewClient(cfg.SocketPath)
+	res, err := cli.RevokeAllWebSessions(ctx)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		b, _ := json.MarshalIndent(res, "", "  ")
+		fmt.Println(string(b))
+		return nil
+	}
+	fmt.Printf("Revoked %d Web UI session(s).\n", res.Revoked)
 	return nil
 }
 

@@ -232,3 +232,106 @@ func TestCLIOverTCPRequiresTokenWithActionableErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestWebLogoutAllCLIUnixSocketOnly(t *testing.T) {
+	const secret = "cli-logout-all-secret"
+	sockPath, tcpURL, tmp := startIsolatedWebAndUnixDaemon(t, secret)
+	t.Setenv("HOME", tmp)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "xdg"))
+	t.Setenv("YOKE_HOME", filepath.Join(tmp, "data"))
+	t.Setenv("YOKE_SOCKET", sockPath)
+	t.Setenv("YOKE_SERVER", "")
+	t.Setenv("YOKE_AUTH_TOKEN", "")
+	t.Setenv("YOKE_AUTH_TOKEN_FILE", "")
+
+	// Mint and establish two separate browser sessions.
+	loginSession := func() *http.Client {
+		out, err := captureStdout(t, func() error {
+			return run([]string{"web", "login", "--no-open", "--json"})
+		})
+		if err != nil {
+			t.Fatalf("web login failed: %v", err)
+		}
+		var payload struct {
+			LoginPath string `json:"login_path"`
+		}
+		if err := json.Unmarshal([]byte(out), &payload); err != nil {
+			t.Fatal(err)
+		}
+		jar, _ := cookiejar.New(nil)
+		browser := &http.Client{Jar: jar}
+		resp, err := browser.Get(tcpURL + payload.LoginPath)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET login URL failed: resp=%v err=%v", resp, err)
+		}
+		_ = resp.Body.Close()
+		return browser
+	}
+
+	b1 := loginSession()
+	b2 := loginSession()
+
+	checkStatus := func(c *http.Client) int {
+		resp, err := c.Get(tcpURL + "/ui/status")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+	if checkStatus(b1) != http.StatusOK || checkStatus(b2) != http.StatusOK {
+		t.Fatalf("expected both browser sessions to be signed in")
+	}
+
+	// 1. Missing --all flag is rejected with usage hint.
+	if err := run([]string{"web", "logout"}); err == nil || !strings.Contains(err.Error(), "--all") {
+		t.Fatalf("expected --all usage error, got %v", err)
+	}
+
+	// 2. TCP (--server) MUST be refused even with valid YOKE_AUTH_TOKEN.
+	t.Run("tcp_refused", func(t *testing.T) {
+		t.Setenv("YOKE_SERVER", "")
+		t.Setenv("YOKE_AUTH_TOKEN", secret)
+		err := run([]string{"--server", tcpURL, "web", "logout", "--all"})
+		if err == nil || !strings.Contains(strings.ToLower(err.Error()), "unix socket") {
+			t.Fatalf("expected Unix-socket-only refusal over TCP, got %v", err)
+		}
+	})
+
+	// 3. Agent process over Unix socket MUST be refused (403).
+	t.Run("agent_refused", func(t *testing.T) {
+		agTok := agentproc.GenerateToken()
+		agentproc.RegisterToken(agTok, "agt-test-logout-all")
+		t.Cleanup(func() { agentproc.UnregisterToken(agTok) })
+		t.Setenv(agentproc.EnvAgentProcess, "1")
+		t.Setenv(agentproc.EnvAgentToken, agTok)
+
+		err := run([]string{"web", "logout", "--all"})
+		if err == nil || (!strings.Contains(strings.ToLower(err.Error()), "forbidden") && !strings.Contains(strings.ToLower(err.Error()), "agent")) {
+			t.Fatalf("expected agent refusal, got %v", err)
+		}
+	})
+
+	// 4. Local Unix socket `yoke web logout --all --json` revokes all active browser sessions!
+	out, err := captureStdout(t, func() error {
+		return run([]string{"web", "logout", "--all", "--json"})
+	})
+	if err != nil {
+		t.Fatalf("yoke web logout --all --json failed: %v", err)
+	}
+	var res struct {
+		Revoked int64 `json:"revoked"`
+	}
+	if err := json.Unmarshal([]byte(out), &res); err != nil {
+		t.Fatalf("unmarshal logout output (%q): %v", out, err)
+	}
+	if res.Revoked != 2 {
+		t.Fatalf("expected 2 revoked sessions, got %d", res.Revoked)
+	}
+	if code := checkStatus(b1); code != http.StatusUnauthorized {
+		t.Fatalf("browser 1 after logout --all = %d, want 401", code)
+	}
+	if code := checkStatus(b2); code != http.StatusUnauthorized {
+		t.Fatalf("browser 2 after logout --all = %d, want 401", code)
+	}
+}

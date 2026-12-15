@@ -637,6 +637,7 @@ func TestOwnership_UnixPeerCredUnavailableFailsClosed(t *testing.T) {
 		{http.MethodDelete, "/v1/schedules/sch-nope", ""},
 		{http.MethodPost, "/v1/providers/keys", `{"skip_verify":true}`},
 		{http.MethodPost, "/v1/web/login-nonce", `{}`},
+		{http.MethodPost, "/v1/web/logout-all", `{}`},
 	} {
 		// Explicitly verify that PeerCred.Valid == false maps to HasPeerCred == false -> 403 peercred_unavailable.
 		invalidCred := agentproc.PeerCred{UID: 1000, GID: 1000, PID: 1234, Valid: false}

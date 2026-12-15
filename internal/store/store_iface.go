@@ -146,6 +146,16 @@ type Store interface {
 	GetSessionImport(sessionID string) (SessionImport, error)
 	UpdateAgentSpecPin(agentID, specRef, specPin string, now time.Time) error
 	DeleteSessionRollback(sessionID string) error
+
+	// Persistent hashed Web UI browser sessions and daemon metadata.
+	CreateUISession(sess UISession) error
+	GetUISession(tokenHash string) (UISession, error)
+	TouchUISession(tokenHash string, lastSeenAt, expiresAt time.Time) error
+	DeleteUISession(tokenHash string) error
+	DeleteAllUISessions() (int64, error)
+	PruneExpiredUISessions(now time.Time) (int64, error)
+	GetDaemonMeta(key string) (string, error)
+	SetDaemonMeta(key, value string) error
 }
 
 var _ Store = (*DaemonStore)(nil)
