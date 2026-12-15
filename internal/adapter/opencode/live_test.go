@@ -84,6 +84,21 @@ func emitMockToolCallResponse(w http.ResponseWriter, flusher http.Flusher, respI
 	})
 }
 
+const (
+	steerReleaseWaitMaxIters = 1500 // 1500 * 0.02s = 30s bounded wait
+	steerReleaseWaitSleepSec = "0.02"
+)
+
+// boundedReleaseWaitCommand returns a POSIX /bin/sh command that polls for
+// releasePath for at most maxIters * sleepSec seconds, exiting non-zero on
+// timeout rather than spinning forever if the test aborts before releasing it.
+func boundedReleaseWaitCommand(releasePath string, maxIters int, sleepSec, onReady string) string {
+	return fmt.Sprintf(
+		`i=0; while [ ! -f %q ] && [ "$i" -lt %d ]; do sleep %s; i=$((i + 1)); done; [ -f %q ] || exit 1; %s`,
+		releasePath, maxIters, sleepSec, releasePath, onReady,
+	)
+}
+
 // TestLiveOpenCodeV2AuthPolicySteerReportCapAndStandalone is an opt-in live test gated
 // behind YOKE_LIVE_OPENCODE_TEST=1 proving E1, B1, and E2 against the real installed
 // `opencode v2.2.6` binary using a local Go OpenAI Responses SSE mock (zero API keys, zero network).
@@ -162,7 +177,7 @@ func TestLiveOpenCodeV2AuthPolicySteerReportCapAndStandalone(t *testing.T) {
 		case strings.Contains(bodyStr, "SCENARIO_STEER_LIVE"):
 			if !hasToolOutput {
 				// Step 1: invoke shell waiting deterministically for releasePath created after Deliver(ModeSteer).
-				cmd := fmt.Sprintf("while [ ! -f %q ]; do sleep 0.02; done; echo STEP1_OK", releasePath)
+				cmd := boundedReleaseWaitCommand(releasePath, steerReleaseWaitMaxIters, steerReleaseWaitSleepSec, "echo STEP1_OK")
 				emitMockToolCallResponse(w, flusher, respID, itemID, "call_live_steer_step1", "shell", map[string]any{
 					"command": cmd,
 				})
@@ -528,4 +543,41 @@ func TestLiveOpenCodeV2AuthPolicySteerReportCapAndStandalone(t *testing.T) {
 		t.Fatalf("expected 0 owned PIDs and dead process after live Sleep, got pids=%v alive=%v", pids, procAlive(stdResp.PID))
 	}
 	t.Logf("[STANDALONE PASS] private real opencode PID %d enforced 401 unauth and dropped to 0 PIDs on Sleep", stdResp.PID)
+}
+
+func TestBoundedReleaseWaitCommand(t *testing.T) {
+	t.Run("exits_nonzero_on_timeout", func(t *testing.T) {
+		missing := filepath.Join(t.TempDir(), "never-created")
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		out, err := exec.CommandContext(ctx, "/bin/sh", "-c",
+			boundedReleaseWaitCommand(missing, 3, "0.02", "echo STEP1_OK"),
+		).CombinedOutput()
+		if err == nil {
+			t.Fatalf("expected non-zero exit on timeout, got nil (output=%q)", string(out))
+		}
+		if strings.Contains(string(out), "STEP1_OK") {
+			t.Fatalf("expected timeout to skip onReady command, got output=%q", string(out))
+		}
+	})
+
+	t.Run("succeeds_when_release_file_appears", func(t *testing.T) {
+		ready := filepath.Join(t.TempDir(), "release")
+		if err := os.WriteFile(ready, []byte("go"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		out, err := exec.CommandContext(ctx, "/bin/sh", "-c",
+			boundedReleaseWaitCommand(ready, 10, "0.02", "echo STEP1_OK"),
+		).CombinedOutput()
+		if err != nil {
+			t.Fatalf("expected exit 0 when release file exists, got err=%v output=%q", err, string(out))
+		}
+		if strings.TrimSpace(string(out)) != "STEP1_OK" {
+			t.Fatalf("expected STEP1_OK, got %q", string(out))
+		}
+	})
 }

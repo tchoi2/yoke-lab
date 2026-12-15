@@ -30,7 +30,10 @@ import (
 	"github.com/tchoi2/yoke/internal/wsd"
 )
 
-const jailProbeSubcmd = "__wsd-jail-probe"
+const (
+	jailProbeSubcmd     = "__wsd-jail-probe"
+	harnessWaitMaxIters = 600 // 600 * 0.05s = 30s bounded wait
+)
 
 func TestMain(m *testing.M) {
 	bwrap.MaybeRunJailExec()
@@ -306,6 +309,7 @@ func TestWSDRealKernelJailedLiveProof(t *testing.T) {
 	step2Trigger := filepath.Join(wsDir, "step2.trigger")
 	wsdKilledFlag := filepath.Join(wsDir, "wsd_killed.done")
 	harnessAliveLog := filepath.Join(wsDir, "harness.alive")
+	harnessStop := filepath.Join(wsDir, "harness.stop")
 	harnessCleanExit := filepath.Join(wsDir, "harness.clean_exit")
 	probeOut := filepath.Join(wsDir, "probe_result.json")
 	scriptPath := filepath.Join(wsDir, "run_proof.sh")
@@ -327,11 +331,12 @@ WSD_PID=$!
 # 2. Start a sibling harness process inside the same jail.
 (
   i=0
-  while [ ! -f "%s" ]; do
+  while [ ! -f "%s" ] && [ "$i" -lt %d ]; do
     i=$((i + 1))
     printf 'tick=%%d\n' "$i" >> "%s"
     sleep 0.05
   done
+  [ -f "%s" ] || exit 1
   printf 'clean_exit\n' > "%s"
 ) &
 HARNESS_PID=$!
@@ -391,8 +396,10 @@ touch "%s"
 wait "$HARNESS_PID"
 `,
 		wsd.Subcommand,
-		filepath.Join(wsDir, "harness.stop"),
+		harnessStop,
+		harnessWaitMaxIters,
 		harnessAliveLog,
+		harnessStop,
 		harnessCleanExit,
 		wsd.Subcommand,
 		wsd.Subcommand,
@@ -407,7 +414,7 @@ wait "$HARNESS_PID"
 		apiSock,
 		hostCfgFile,
 		probeOut,
-		filepath.Join(wsDir, "harness.stop"),
+		harnessStop,
 	)
 	if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
