@@ -1036,14 +1036,24 @@ func TestConcurrentWakeFreshDuringInFlightBootDoesNotSwallowRollover(t *testing.
 
 	// 3. Orchestrator MUST complete BOTH turns, ending with 3 sessions, claude-code active, and 0 queued inbox items!
 	waitDeadline := time.Now().Add(3 * time.Second)
+	ready := false
+	var lastSessions []store.AgentSession
+	var lastAgt store.Agent
+	var lastQueued int
 	for time.Now().Before(waitDeadline) {
 		sessions, _ := ds.ListAgentSessions("agt-boot-race", 10)
 		agt, _ := ds.GetAgent("agt-boot-race")
 		queued, _ := ds.CountQueuedInbox("agt-boot-race")
+		lastSessions, lastAgt, lastQueued = sessions, agt, queued
 		if len(sessions) == 3 && agt.Harness == "claude-code" && agt.State == store.AgentStateIdleWarm && queued == 0 {
+			ready = true
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatalf("timed out waiting for mid-boot fresh rollover to finish: sessions=%d harness=%q state=%s queued=%d",
+			len(lastSessions), lastAgt.Harness, lastAgt.State, lastQueued)
 	}
 
 	sessions, err := ds.ListAgentSessions("agt-boot-race", 10)
@@ -1163,14 +1173,24 @@ func TestConcurrentWakeFreshDuringSummaryGenerationPreservesRollover(t *testing.
 	close(releaseSummary)
 
 	waitDeadline := time.Now().Add(3 * time.Second)
+	ready := false
+	var lastSessions []store.AgentSession
+	var lastAgt store.Agent
+	var lastQueued int
 	for time.Now().Before(waitDeadline) {
 		sessions, _ := ds.ListAgentSessions("agt-sum-race", 10)
 		agt, _ := ds.GetAgent("agt-sum-race")
 		queued, _ := ds.CountQueuedInbox("agt-sum-race")
+		lastSessions, lastAgt, lastQueued = sessions, agt, queued
 		if len(sessions) == 3 && agt.Harness == "claude-code" && agt.State == store.AgentStateIdleWarm && queued == 0 {
+			ready = true
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatalf("timed out waiting for mid-summary fresh rollover to finish: sessions=%d harness=%q state=%s queued=%d",
+			len(lastSessions), lastAgt.Harness, lastAgt.State, lastQueued)
 	}
 
 	sessions, err := ds.ListAgentSessions("agt-sum-race", 10)

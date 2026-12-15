@@ -3,14 +3,9 @@
 package fakedriver
 
 import (
-	"errors"
 	"os/exec"
 	"syscall"
 )
-
-func isETXTBSY(err error) bool {
-	return errors.Is(err, syscall.ETXTBSY)
-}
 
 func setProcGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

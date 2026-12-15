@@ -295,7 +295,7 @@ func StartClient(ctx context.Context, cfg ClientConfig) (*Client, error) {
 
 	var cmd *exec.Cmd
 	env := BuildDriverSubprocessEnv(os.Environ(), normCfg.Env)
-	err = retryStartOnETXTBSY(ctx, func() error {
+	err = RetryStartOnETXTBSY(ctx, func() error {
 		c := exec.Command(normCfg.Command, normCfg.Args...)
 		if normCfg.Dir != "" {
 			c.Dir = normCfg.Dir
@@ -338,10 +338,10 @@ func StartClient(ctx context.Context, cfg ClientConfig) (*Client, error) {
 	return c, nil
 }
 
-// retryStartOnETXTBSY retries exec.Cmd.Start on transient Linux ETXTBSY errors,
+// RetryStartOnETXTBSY retries exec.Cmd.Start on transient Linux ETXTBSY errors,
 // which occur when another goroutine forks between a newly written script/binary's
 // open(O_WRONLY) and close() and the child has not yet completed execve().
-func retryStartOnETXTBSY(ctx context.Context, start func() error) error {
+func RetryStartOnETXTBSY(ctx context.Context, start func() error) error {
 	const maxAttempts = 20
 	delay := 5 * time.Millisecond
 	var lastErr error

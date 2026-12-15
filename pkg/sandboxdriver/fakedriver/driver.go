@@ -1077,7 +1077,7 @@ func (d *Driver) ExecRun(ctx context.Context, req sandboxdriver.ExecRunReq) (san
 	)
 	env := d.buildCleanSandboxEnv(sb, req.Env)
 	started := time.Now()
-	err = retryStartOnETXTBSY(execCtx, func() error {
+	err = sandboxdriver.RetryStartOnETXTBSY(execCtx, func() error {
 		c := exec.Command(req.Argv[0], req.Argv[1:]...)
 		c.Dir = runDir
 		c.Env = env
@@ -2232,7 +2232,7 @@ func (d *Driver) PTYOpen(_ context.Context, req sandboxdriver.PTYOpenReq, notify
 		stdoutW   *os.File
 	)
 	env := d.buildCleanSandboxEnv(sb, envOverlay)
-	err = retryStartOnETXTBSY(context.Background(), func() error {
+	err = sandboxdriver.RetryStartOnETXTBSY(context.Background(), func() error {
 		c := exec.Command(argv[0], argv[1:]...)
 		c.Dir = runDir
 		c.Env = env

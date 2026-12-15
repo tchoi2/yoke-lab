@@ -1137,6 +1137,12 @@ func TestInterruptDoesNotStealResultFromDoneCh(t *testing.T) {
 	}
 }
 
+// writeTestExecScript writes an executable test script via a temporary file in
+// the target directory (write -> close -> chmod -> rename) so concurrent
+// readers and executors never observe a half-written or truncated script.
+// Transient Linux ETXTBSY errors (when a concurrent fork inherits the temporary
+// write fd before execve completes) are resolved on the exec side by
+// sandboxdriver.RetryStartOnETXTBSY.
 func writeTestExecScript(t *testing.T, path, body string, perm os.FileMode) {
 	t.Helper()
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-exec-*")

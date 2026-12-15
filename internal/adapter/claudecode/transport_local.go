@@ -9,10 +9,10 @@ import (
 	"os/exec"
 	"sync"
 	"syscall"
-	"time"
 
 	"github.com/tchoi2/yoke/internal/adapter"
 	"github.com/tchoi2/yoke/internal/sandbox"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
 )
 
 // LocalTransport launches Claude Code processes locally, using the configured
@@ -103,12 +103,10 @@ func (t *LocalTransport) Start(ctx context.Context, spec adapter.ProcessSpec) (a
 		stdoutPipe io.ReadCloser
 		stderrR    *os.File
 		stderrW    *os.File
+		pipeErr    error
 	)
 	env := buildHeadlessEnv(spec.Env, spec.BlockedEnv, spec.AgentID, spec.AgentToken)
-	const maxETXTBSYAttempts = 20
-	delay := 5 * time.Millisecond
-	var startErr error
-	for attempt := 0; attempt < maxETXTBSYAttempts; attempt++ {
+	if err := sandboxdriver.RetryStartOnETXTBSY(ctx, func() error {
 		c := exec.Command(spec.Argv[0], args...)
 		if spec.WorkDir != "" {
 			c.Dir = spec.WorkDir
@@ -118,50 +116,42 @@ func (t *LocalTransport) Start(ctx context.Context, spec adapter.ProcessSpec) (a
 
 		inP, perr := c.StdinPipe()
 		if perr != nil {
-			return nil, fmt.Errorf("stdin pipe: %w", perr)
+			pipeErr = fmt.Errorf("stdin pipe: %w", perr)
+			return pipeErr
 		}
 		outP, perr := c.StdoutPipe()
 		if perr != nil {
 			_ = inP.Close()
-			return nil, fmt.Errorf("stdout pipe: %w", perr)
+			pipeErr = fmt.Errorf("stdout pipe: %w", perr)
+			return pipeErr
 		}
 		errR, errW, perr := os.Pipe()
 		if perr != nil {
 			_ = inP.Close()
 			_ = outP.Close()
-			return nil, fmt.Errorf("stderr pipe: %w", perr)
+			pipeErr = fmt.Errorf("stderr pipe: %w", perr)
+			return pipeErr
 		}
 		c.Stderr = errW
 
-		startErr = c.Start()
-		if startErr == nil {
-			cmd = c
-			stdinPipe = inP
-			stdoutPipe = outP
-			stderrR = errR
-			stderrW = errW
-			break
+		if serr := c.Start(); serr != nil {
+			_ = inP.Close()
+			_ = outP.Close()
+			_ = errR.Close()
+			_ = errW.Close()
+			return serr
 		}
-		_ = inP.Close()
-		_ = outP.Close()
-		_ = errR.Close()
-		_ = errW.Close()
-		if !errors.Is(startErr, syscall.ETXTBSY) || attempt == maxETXTBSYAttempts-1 {
-			return nil, fmt.Errorf("spawn claude worker: %w", startErr)
+		cmd = c
+		stdinPipe = inP
+		stdoutPipe = outP
+		stderrR = errR
+		stderrW = errW
+		return nil
+	}); err != nil {
+		if pipeErr != nil {
+			return nil, pipeErr
 		}
-		timer := time.NewTimer(delay)
-		select {
-		case <-timer.C:
-		case <-ctx.Done():
-			timer.Stop()
-			return nil, fmt.Errorf("spawn claude worker: %w", ctx.Err())
-		}
-		if delay < 50*time.Millisecond {
-			delay *= 2
-			if delay > 50*time.Millisecond {
-				delay = 50 * time.Millisecond
-			}
-		}
+		return nil, fmt.Errorf("spawn claude worker: %w", err)
 	}
 	_ = stderrW.Close()
 

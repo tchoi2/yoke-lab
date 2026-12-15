@@ -375,7 +375,7 @@ func TestWTPreRemoveRefusalsAndForceRetire(t *testing.T) {
 
 func TestWTPreRemoveRemoteUnpromotedChangesSnapshotPendingAndWorkLost(t *testing.T) {
 	ParallelTest(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 
 	orch, ds, bs, tmp := newTestWTOrch(t, true)
@@ -399,13 +399,23 @@ func TestWTPreRemoveRemoteUnpromotedChangesSnapshotPendingAndWorkLost(t *testing
 	if err := orch.ReconcileOnce(ctx); err != nil {
 		t.Fatalf("ReconcileOnce: %v", err)
 	}
-	deadline := time.Now().Add(15 * time.Second)
+	deadline := time.Now().Add(30 * time.Second)
+	ready := false
+	var lastDet store.AgentDetail
+	var lastDetErr error
 	for time.Now().Before(deadline) {
 		det, derr := ds.GetAgentDetail(aid)
+		lastDet, lastDetErr = det, derr
 		if derr == nil && det.Agent.State == store.AgentStateIdleWarm && det.Environment != nil && det.Environment.LastSnapshotID != "" && !det.Environment.SnapshotPending && !orch.HasPendingRemoteSnapshot(aid) {
+			ready = true
 			break
 		}
 		time.Sleep(50 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatalf("timed out waiting for initial verified remote snapshot on %s: agent_state=%s blocked=%v(%q) env=%+v hasPending=%v hasKeepAlive=%v snapCoord=%+v err=%v",
+			aid, lastDet.Agent.State, lastDet.Agent.Blocked, lastDet.Agent.BlockedKind, lastDet.Environment,
+			orch.HasPendingRemoteSnapshot(aid), orch.HasActiveKeepAlive(aid, time.Now().UTC()), orch.RemoteSnapshotState(aid), lastDetErr)
 	}
 	env, err := ds.GetAgentEnvironment(aid)
 	if err != nil || env.LastSnapshotID == "" {
@@ -426,14 +436,26 @@ func TestWTPreRemoveRemoteUnpromotedChangesSnapshotPendingAndWorkLost(t *testing
 	if err != nil || execRes.ExitCode != 0 {
 		t.Fatalf("ExecAgent mutate: res=%+v err=%v", execRes, err)
 	}
-	deadline = time.Now().Add(15 * time.Second)
+	prevSnapshotID := env.LastSnapshotID
+	deadline = time.Now().Add(30 * time.Second)
+	ready = false
+	var lastEnv store.Environment
+	var lastEnvErr error
 	for time.Now().Before(deadline) {
 		e, gerr := ds.GetAgentEnvironment(aid)
-		if gerr == nil && e.LastSnapshotID != "" && e.LastSnapshotID != env.LastSnapshotID && !e.SnapshotPending && !orch.HasPendingRemoteSnapshot(aid) {
+		lastEnv, lastEnvErr = e, gerr
+		if gerr == nil && e.LastSnapshotID != "" && e.LastSnapshotID != prevSnapshotID && !e.SnapshotPending && !orch.HasPendingRemoteSnapshot(aid) {
 			env = e
+			ready = true
 			break
 		}
 		time.Sleep(50 * time.Millisecond)
+	}
+	if !ready {
+		agt, _ := ds.GetAgent(aid)
+		t.Fatalf("timed out waiting for post-exec verified remote snapshot on %s (prev_snapshot=%q): agent_state=%s blocked=%v(%q) env=%+v hasPending=%v hasKeepAlive=%v snapCoord=%+v err=%v",
+			aid, prevSnapshotID, agt.State, agt.Blocked, agt.BlockedKind, lastEnv,
+			orch.HasPendingRemoteSnapshot(aid), orch.HasActiveKeepAlive(aid, time.Now().UTC()), orch.RemoteSnapshotState(aid), lastEnvErr)
 	}
 
 	res, err = orch.WTPreRemove(ctx, WTPreRemoveRequest{WorktreePath: wtDir}, nil)

@@ -9,10 +9,10 @@ import (
 	"os/exec"
 	"sync"
 	"syscall"
-	"time"
 
 	"github.com/tchoi2/yoke/internal/adapter"
 	"github.com/tchoi2/yoke/internal/sandbox"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
 )
 
 // LocalTransport launches agy processes locally, using the configured jailed
@@ -117,9 +117,7 @@ func (t *LocalTransport) Start(ctx context.Context, spec adapter.ProcessSpec) (a
 
 	var cmd *exec.Cmd
 	env := buildHeadlessEnv(spec.Env, spec.BlockedEnv, spec.AgentID, spec.AgentToken)
-	const maxETXTBSYAttempts = 20
-	delay := 5 * time.Millisecond
-	for attempt := 0; attempt < maxETXTBSYAttempts; attempt++ {
+	if err := sandboxdriver.RetryStartOnETXTBSY(ctx, func() error {
 		c := exec.Command(spec.Argv[0], args...)
 		if spec.WorkDir != "" {
 			c.Dir = spec.WorkDir
@@ -130,39 +128,19 @@ func (t *LocalTransport) Start(ctx context.Context, spec adapter.ProcessSpec) (a
 		c.Stdout = stdoutW
 		c.Stderr = stderrW
 
-		serr := c.Start()
-		if serr == nil {
-			cmd = c
-			break
+		if serr := c.Start(); serr != nil {
+			return serr
 		}
-		if !errors.Is(serr, syscall.ETXTBSY) || attempt == maxETXTBSYAttempts-1 {
-			_ = stdinR.Close()
-			_ = stdinW.Close()
-			_ = stdoutR.Close()
-			_ = stdoutW.Close()
-			_ = stderrR.Close()
-			_ = stderrW.Close()
-			return nil, fmt.Errorf("spawn agy worker: %w", serr)
-		}
-		timer := time.NewTimer(delay)
-		select {
-		case <-timer.C:
-		case <-ctx.Done():
-			timer.Stop()
-			_ = stdinR.Close()
-			_ = stdinW.Close()
-			_ = stdoutR.Close()
-			_ = stdoutW.Close()
-			_ = stderrR.Close()
-			_ = stderrW.Close()
-			return nil, fmt.Errorf("spawn agy worker: %w", ctx.Err())
-		}
-		if delay < 50*time.Millisecond {
-			delay *= 2
-			if delay > 50*time.Millisecond {
-				delay = 50 * time.Millisecond
-			}
-		}
+		cmd = c
+		return nil
+	}); err != nil {
+		_ = stdinR.Close()
+		_ = stdinW.Close()
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+		_ = stderrR.Close()
+		_ = stderrW.Close()
+		return nil, fmt.Errorf("spawn agy worker: %w", err)
 	}
 	_ = stdinR.Close()
 	_ = stdoutW.Close()

@@ -17,7 +17,7 @@ import (
 func TestRetryStartOnETXTBSY(t *testing.T) {
 	t.Run("retries_transient_etxtbsy_until_success", func(t *testing.T) {
 		attempts := 0
-		err := retryStartOnETXTBSY(context.Background(), func() error {
+		err := RetryStartOnETXTBSY(context.Background(), func() error {
 			attempts++
 			if attempts < 4 {
 				return &os.PathError{Op: "fork/exec", Path: "/tmp/driver.sh", Err: syscall.ETXTBSY}
@@ -35,7 +35,7 @@ func TestRetryStartOnETXTBSY(t *testing.T) {
 	t.Run("fails_immediately_on_non_etxtbsy_error", func(t *testing.T) {
 		attempts := 0
 		want := errors.New("permission denied")
-		err := retryStartOnETXTBSY(context.Background(), func() error {
+		err := RetryStartOnETXTBSY(context.Background(), func() error {
 			attempts++
 			return want
 		})
@@ -50,7 +50,7 @@ func TestRetryStartOnETXTBSY(t *testing.T) {
 	t.Run("honors_context_cancellation", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 		defer cancel()
-		err := retryStartOnETXTBSY(ctx, func() error {
+		err := RetryStartOnETXTBSY(ctx, func() error {
 			return syscall.ETXTBSY
 		})
 		if !errors.Is(err, context.DeadlineExceeded) {

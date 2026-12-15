@@ -78,9 +78,12 @@ func (o *Orchestrator) SetTestClaudeIntegrityExecErrHook(fn func(agentID string)
 	o.mu.Unlock()
 }
 
-// WriteExecFileAtomic writes an executable file atomically via a temporary file
-// in the target directory (write -> close -> chmod -> rename) so concurrent
-// readers/executors never observe a truncated or partially written executable.
+// WriteExecFileAtomic writes an executable file via a temporary file in the
+// target directory (write -> close -> chmod -> rename) so concurrent readers
+// and executors never observe a half-written or truncated executable. Transient
+// Linux ETXTBSY errors (when a concurrent fork inherits the temporary write fd
+// before execve completes) are resolved on the exec side by
+// sandboxdriver.RetryStartOnETXTBSY.
 func WriteExecFileAtomic(path string, data []byte, perm os.FileMode) error {
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-exec-*")
 	if err != nil {

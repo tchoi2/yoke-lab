@@ -91,7 +91,7 @@ func (d *Driver) ProcSpawn(_ context.Context, req sandboxdriver.ProcSpawnReq, no
 		stderrPipe io.ReadCloser
 	)
 	env := d.buildCleanSandboxEnv(sb, req.Env)
-	if err := retryStartOnETXTBSY(context.Background(), func() error {
+	if err := sandboxdriver.RetryStartOnETXTBSY(context.Background(), func() error {
 		c := exec.Command(req.Argv[0], req.Argv[1:]...)
 		c.Dir = runDir
 		c.Env = env
@@ -403,38 +403,4 @@ func closeFakeProc(p *fakeProc) {
 		killProcGroup(p.cmd)
 		<-p.done
 	}
-}
-
-func retryStartOnETXTBSY(ctx context.Context, start func() error) error {
-	const maxAttempts = 20
-	delay := 5 * time.Millisecond
-	var lastErr error
-	for attempt := 0; attempt < maxAttempts; attempt++ {
-		err := start()
-		if err == nil || !isETXTBSY(err) {
-			return err
-		}
-		lastErr = err
-		if attempt == maxAttempts-1 {
-			break
-		}
-		timer := time.NewTimer(delay)
-		if ctx != nil {
-			select {
-			case <-timer.C:
-			case <-ctx.Done():
-				timer.Stop()
-				return ctx.Err()
-			}
-		} else {
-			<-timer.C
-		}
-		if delay < 50*time.Millisecond {
-			delay *= 2
-			if delay > 50*time.Millisecond {
-				delay = 50 * time.Millisecond
-			}
-		}
-	}
-	return lastErr
 }

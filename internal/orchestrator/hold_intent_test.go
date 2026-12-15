@@ -95,11 +95,16 @@ func TestHoldIntent_TOCTOUTurnAdmissionAndRetireCleanup(t *testing.T) {
 	defer orch.Stop()
 
 	deadline := time.Now().Add(5 * time.Second)
+	leaderReady := false
 	for time.Now().Before(deadline) {
 		if orch.leader.IsReady() {
+			leaderReady = true
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+	if !leaderReady {
+		t.Fatalf("timed out waiting for orchestrator leader readiness (isLeader=%v isReady=%v)", orch.IsLeader(), orch.leader.IsReady())
 	}
 	fence, ok := orch.leader.Fence()
 	if !ok {

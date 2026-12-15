@@ -325,8 +325,12 @@ permission_mode = "bypassPermissions"
 		t.Fatalf("DeliverInbox Turn 3: %v", err)
 	}
 	deadline = time.Now().Add(10 * time.Second)
+	turn3Ready := false
+	var lastTurn3Det store.AgentDetail
+	var lastTurn3Err error
 	for time.Now().Before(deadline) {
 		det, gerr := st.GetAgentDetail(agentID)
+		lastTurn3Det, lastTurn3Err = det, gerr
 		if gerr == nil && !det.Agent.Blocked && det.Agent.State == store.AgentStateIdleWarm {
 			completed := 0
 			for _, tk := range det.Tasks {
@@ -335,10 +339,15 @@ permission_mode = "bypassPermissions"
 				}
 			}
 			if completed >= 1 {
+				turn3Ready = true
 				break
 			}
 		}
 		time.Sleep(25 * time.Millisecond)
+	}
+	if !turn3Ready {
+		t.Fatalf("timed out waiting for Turn 3 resume completion on %s: state=%s blocked=%v(%q) tasks=%+v err=%v",
+			agentID, lastTurn3Det.Agent.State, lastTurn3Det.Agent.Blocked, lastTurn3Det.Agent.BlockedKind, lastTurn3Det.Tasks, lastTurn3Err)
 	}
 	det3, err := st.GetAgentDetail(agentID)
 	if err != nil || det3.Agent.Blocked {

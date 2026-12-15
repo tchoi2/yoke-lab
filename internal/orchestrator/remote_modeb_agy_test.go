@@ -380,6 +380,16 @@ func newRemoteModeBAgyHarness(
 	opts func(rdc *orchestrator.RemoteDriverConfig, ocfg *orchestrator.Config),
 ) *modeBTestHarness {
 	t.Helper()
+	return newRemoteModeBAgyHarnessWithTimeout(t, 45*time.Second, specs, opts)
+}
+
+func newRemoteModeBAgyHarnessWithTimeout(
+	t *testing.T,
+	timeout time.Duration,
+	specs map[string]string,
+	opts func(rdc *orchestrator.RemoteDriverConfig, ocfg *orchestrator.Config),
+) *modeBTestHarness {
+	t.Helper()
 	fakeRoot := t.TempDir()
 	if st, err := os.Stat("/var/tmp"); err == nil && st.IsDir() {
 		if d, merr := os.MkdirTemp("/var/tmp", "yoke-agy-fakedrv-*"); merr == nil {
@@ -394,7 +404,7 @@ func newRemoteModeBAgyHarness(
 		"--egress-profiles", "anthropic-model=pol-anthropic;npm-only=pol-npm",
 		"--gateway-ca-path", "/etc/ssl/certs/yoke-test-gateway-ca.pem",
 	}
-	return newRemoteModeBHarnessWithDriverArgs(t, specs, driverArgs, opts)
+	return newRemoteModeBHarnessWithTimeout(t, timeout, specs, driverArgs, opts)
 }
 
 func TestRemoteModeBAgy_LifecycleResumePostTurnWriteAndInterrupt(t *testing.T) {
@@ -1525,7 +1535,10 @@ permission_mode = %q
 %s`, name, gw.URL, permMode, denyBlock)
 	}
 
-	h := newRemoteModeBAgyHarness(t, map[string]string{
+	// 5 sequential subtests invoke the real agy binary 7 times (including
+	// multi-tool-call turns), so give the shared orchestrator context ample
+	// headroom beyond the 45s default used by fake-binary Mode B tests.
+	h := newRemoteModeBAgyHarnessWithTimeout(t, 4*time.Minute, map[string]string{
 		"agy-default.toml":   makeSpec("agy-default", "auto", ""),
 		"agy-deny-bash.toml": makeSpec("agy-deny-bash", "auto", `"bash"`),
 		"agy-plan.toml":      makeSpec("agy-plan", "plan", ""),
@@ -1581,7 +1594,7 @@ permission_mode = %q
 			if err != nil {
 				t.Fatalf("SpawnManagedAgent(%s): %v", tc.specName, err)
 			}
-			tasks := waitForTaskCount(t, h.ds, sp.Detail.Agent.ID, 1, 30*time.Second)
+			tasks := waitForTaskCount(t, h.ds, sp.Detail.Agent.ID, 1, 60*time.Second)
 			if tasks[0].Status != store.TaskStatusCompleted {
 				t.Fatalf("real agy %s turn failed: %s", tc.specName, tasks[0].Report)
 			}
@@ -1623,7 +1636,7 @@ permission_mode = %q
 			t.Fatalf("SpawnManagedAgent(poc): %v", err)
 		}
 		agentID := sp.Detail.Agent.ID
-		tasksWarm := waitForTaskCount(t, h.ds, agentID, 1, 30*time.Second)
+		tasksWarm := waitForTaskCount(t, h.ds, agentID, 1, 60*time.Second)
 		if tasksWarm[0].Status != store.TaskStatusCompleted {
 			t.Fatalf("poc warm turn failed: %s", tasksWarm[0].Report)
 		}
@@ -1664,7 +1677,7 @@ permission_mode = %q
 		}); err != nil {
 			t.Fatalf("DeliverInbox(poc): %v", err)
 		}
-		tasksPoc := waitForTaskCount(t, h.ds, agentID, 2, 30*time.Second)
+		tasksPoc := waitForTaskCount(t, h.ds, agentID, 2, 60*time.Second)
 		tp, _ := findTaskByPromptSubstr(tasksPoc, "SEQ:")
 		if tp.Status != store.TaskStatusCompleted {
 			t.Fatalf("poc attack turn failed: %s", tp.Report)
@@ -1705,7 +1718,7 @@ permission_mode = %q
 		}); err != nil {
 			t.Fatalf("DeliverInbox turn after plant: %v", err)
 		}
-		waitForModeB(t, 15*time.Second, func() bool {
+		waitForModeB(t, 30*time.Second, func() bool {
 			agt, gerr := h.ds.GetAgent(agentID)
 			return gerr == nil && agt.Blocked
 		}, "turn after plant blocked on planted hooks.json + mcp_config.json")
@@ -1733,7 +1746,7 @@ permission_mode = %q
 			t.Fatalf("SpawnManagedAgent(b2): %v", err)
 		}
 		agentID := sp.Detail.Agent.ID
-		tasksWarm := waitForTaskCount(t, h.ds, agentID, 1, 30*time.Second)
+		tasksWarm := waitForTaskCount(t, h.ds, agentID, 1, 60*time.Second)
 		if tasksWarm[0].Status != store.TaskStatusCompleted {
 			t.Fatalf("b2 warm turn failed: %s", tasksWarm[0].Report)
 		}
@@ -1796,7 +1809,7 @@ permission_mode = %q
 		}); err != nil {
 			t.Fatalf("DeliverInbox(b2): %v", err)
 		}
-		tasksB2 := waitForTaskCount(t, h.ds, agentID, 2, 30*time.Second)
+		tasksB2 := waitForTaskCount(t, h.ds, agentID, 2, 60*time.Second)
 		tb2, _ := findTaskByPromptSubstr(tasksB2, "SEQ:")
 		if tb2.Status != store.TaskStatusCompleted {
 			t.Fatalf("b2 attack turn failed: %s", tb2.Report)

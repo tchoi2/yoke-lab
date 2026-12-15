@@ -489,7 +489,21 @@ func newRemoteModeBHarnessWithDriverArgs(
 	opts func(*orchestrator.RemoteDriverConfig, *orchestrator.Config),
 ) *modeBTestHarness {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	return newRemoteModeBHarnessWithTimeout(t, 45*time.Second, specs, driverArgs, opts)
+}
+
+func newRemoteModeBHarnessWithTimeout(
+	t *testing.T,
+	timeout time.Duration,
+	specs map[string]string,
+	driverArgs []string,
+	opts func(*orchestrator.RemoteDriverConfig, *orchestrator.Config),
+) *modeBTestHarness {
+	t.Helper()
+	if timeout <= 0 {
+		timeout = 45 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	t.Cleanup(cancel)
 
 	driverBin := buildFakeDriverBin(t)
@@ -639,25 +653,33 @@ func waitForModeB(t *testing.T, timeout time.Duration, pred func() bool, desc st
 
 func waitForTaskCount(t *testing.T, ds *store.DaemonStore, agentID string, want int, timeout time.Duration) []store.Task {
 	t.Helper()
-	var tasks []store.Task
-	waitForModeB(t, timeout, func() bool {
+	deadline := time.Now().Add(timeout)
+	var lastTasks []store.Task
+	var lastErr error
+	for time.Now().Before(deadline) {
 		ts, err := ds.ListTasks(store.TaskFilter{AgentID: agentID, Limit: 20})
-		if err != nil {
-			return false
-		}
-		done := 0
-		for _, tk := range ts {
-			if tk.Status == store.TaskStatusCompleted || tk.Status == store.TaskStatusFailed || tk.Status == store.TaskStatusCanceled {
-				done++
+		lastTasks, lastErr = ts, err
+		if err == nil {
+			done := 0
+			for _, tk := range ts {
+				if tk.Status == store.TaskStatusCompleted || tk.Status == store.TaskStatusFailed || tk.Status == store.TaskStatusCanceled {
+					done++
+				}
+			}
+			if done >= want {
+				return ts
 			}
 		}
-		if done >= want {
-			tasks = ts
-			return true
-		}
-		return false
-	}, fmt.Sprintf("agent %s completed %d tasks", agentID, want))
-	return tasks
+		time.Sleep(15 * time.Millisecond)
+	}
+	agt, aerr := ds.GetAgent(agentID)
+	var summaries []string
+	for _, tk := range lastTasks {
+		summaries = append(summaries, fmt.Sprintf("{id=%s status=%s report=%q}", tk.ID, tk.Status, tk.Report))
+	}
+	t.Fatalf("timed out after %v waiting for agent %s completed %d tasks (agent_state=%s blocked=%v(%q) agent_err=%v tasks=[%s] list_err=%v)",
+		timeout, agentID, want, agt.State, agt.Blocked, agt.BlockedKind, aerr, strings.Join(summaries, ", "), lastErr)
+	return nil
 }
 
 const remoteModeBCCSpec = `
