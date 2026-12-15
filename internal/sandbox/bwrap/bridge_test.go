@@ -169,6 +169,25 @@ func TestBuildPlanBrokerAndInboundValidation(t *testing.T) {
 		}
 	}
 
+	// Reject bridge configuration when --unshare-net is omitted (never expose TCP bridge on host loopback).
+	if _, err := buildPlan(sandbox.LaunchSpec{
+		WorkDir: ws,
+		Network: sandbox.NetworkSpec{
+			BrokerSocket: brokerSock,
+		},
+	}, []string{"/bin/true"}, opts, planMutation{Mount: mountMutation{OmitUnshareNet: true}}); !errors.Is(err, sandbox.ErrInvalidSpec) {
+		t.Fatalf("expected ErrInvalidSpec for broker bridge without --unshare-net, got %v", err)
+	}
+	if _, err := buildPlan(sandbox.LaunchSpec{
+		WorkDir: ws,
+		Network: sandbox.NetworkSpec{
+			InboundSocketDir:  inboundDir,
+			InboundTargetPort: 19090,
+		},
+	}, []string{"/bin/true"}, opts, planMutation{Mount: mountMutation{OmitUnshareNet: true}}); !errors.Is(err, sandbox.ErrInvalidSpec) {
+		t.Fatalf("expected ErrInvalidSpec for inbound bridge without --unshare-net, got %v", err)
+	}
+
 	// Valid broker + virtual hosts + inbound bridge.
 	plan, err := BuildPlan(sandbox.LaunchSpec{
 		WorkDir:    ws,

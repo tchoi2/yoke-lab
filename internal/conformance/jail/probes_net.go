@@ -21,6 +21,9 @@ func startUnixEchoServer(network, addr, banner string) (func(), error) {
 	if err != nil {
 		return nil, err
 	}
+	if network == "unix" && !strings.HasPrefix(addr, "@") {
+		_ = os.Chmod(addr, 0o600)
+	}
 	go func() {
 		for {
 			conn, err := ln.Accept()
@@ -42,6 +45,7 @@ func startUnixHTTPServer(sockPath, body string) (func(), error) {
 	if err != nil {
 		return nil, err
 	}
+	_ = os.Chmod(sockPath, 0o600)
 	srv := &http.Server{
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)

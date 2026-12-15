@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"syscall"
 
@@ -179,10 +180,17 @@ func ensurePrivateSocketDir(dir string) error {
 func listenUnixPrivate(sockPath string) (net.Listener, error) {
 	lc := net.ListenConfig{
 		Control: func(_, _ string, c syscall.RawConn) error {
-			_ = c.Control(func(fd uintptr) {
-				_ = unix.Fchmod(int(fd), 0o600)
-			})
-			return nil
+			var fchmodErr error
+			if err := c.Control(func(fd uintptr) {
+				if ferr := unix.Fchmod(int(fd), 0o600); ferr != nil {
+					if runtime.GOOS == "linux" || (!errors.Is(ferr, unix.EINVAL) && !errors.Is(ferr, unix.EOPNOTSUPP) && !errors.Is(ferr, unix.ENOTSUP)) {
+						fchmodErr = fmt.Errorf("fchmod 0600 unix socket: %w", ferr)
+					}
+				}
+			}); err != nil {
+				return err
+			}
+			return fchmodErr
 		},
 	}
 	return lc.Listen(context.Background(), "unix", sockPath)

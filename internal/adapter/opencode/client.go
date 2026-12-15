@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -346,7 +347,12 @@ func sanitizeSecret(s, secret string) string {
 	if secret == "" || s == "" {
 		return s
 	}
-	return strings.ReplaceAll(s, secret, "[REDACTED]")
+	out := strings.ReplaceAll(s, secret, "[REDACTED]")
+	basic := base64.StdEncoding.EncodeToString([]byte(serverAuthUser + ":" + secret))
+	if basic != "" {
+		out = strings.ReplaceAll(out, basic, "[REDACTED]")
+	}
+	return out
 }
 
 func appendLocationDirectoryQuery(rawURL, dir string) string {

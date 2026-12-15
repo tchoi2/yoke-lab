@@ -364,7 +364,7 @@ func TestBwrapEgressBrokerPolicyAndIsolationRealKernel(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	brokerSock := filepath.Join(root, "broker.sock")
+	brokerSock := filepath.Join(root, "sock", "broker.sock")
 	b, err := broker.StartEgressBroker(broker.Config{
 		SocketPath: brokerSock,
 		VirtualRoutes: map[string]*url.URL{
@@ -624,7 +624,7 @@ func TestBwrapBrokeredReplayModelThreeHarnessesRealKernel(t *testing.T) {
 		_ = os.MkdirAll(ws, 0o700)
 		_ = os.MkdirAll(isoHome, 0o700)
 
-		brokerSock := filepath.Join(root, "broker.sock")
+		brokerSock := filepath.Join(root, "sock", "broker.sock")
 		b, err := broker.StartEgressBroker(broker.Config{
 			SocketPath:      brokerSock,
 			DefaultUpstream: replayURL,
@@ -737,7 +737,7 @@ func TestBwrapBrokeredReplayModelThreeHarnessesRealKernel(t *testing.T) {
 			}
 		}
 
-		brokerSock := filepath.Join(root, "broker.sock")
+		brokerSock := filepath.Join(root, "sock", "broker.sock")
 		b, err := broker.StartEgressBroker(broker.Config{
 			SocketPath:      brokerSock,
 			DefaultUpstream: replayURL,
@@ -871,7 +871,7 @@ func TestBwrapBrokeredReplayModelThreeHarnessesRealKernel(t *testing.T) {
 			}
 		}
 
-		brokerSock := filepath.Join(root, "broker.sock")
+		brokerSock := filepath.Join(root, "sock", "broker.sock")
 		b, err := broker.StartEgressBroker(broker.Config{
 			SocketPath:      brokerSock,
 			DefaultUpstream: replayURL,

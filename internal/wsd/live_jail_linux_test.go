@@ -321,7 +321,7 @@ set -eu
 /run/yoke/jail-exec %s run \
   --ingest-socket "$YOKE_WSD_INGEST_SOCKET" \
   --session "$YOKE_WSD_SESSION_ID" \
-  --hook-socket /tmp/wsd-hook.sock \
+  --hook-socket /tmp/wsd/wsd-hook.sock \
   --outbox /tmp/wsd-outbox.ndjson \
   --flush-interval 20ms \
   --keepalive 50ms \
@@ -351,14 +351,14 @@ done
 
 # 3. Relay two C9 events, including one adversarially claiming trusted=true.
 /run/yoke/jail-exec %s emit \
-  --hook-socket /tmp/wsd-hook.sock \
+  --hook-socket /tmp/wsd/wsd-hook.sock \
   --type hook.PreToolUse \
   --harness claude-code \
   --trusted=true \
   --payload '{"tool":"bash","cmd":"uname -a"}'
 
 /run/yoke/jail-exec %s emit \
-  --hook-socket /tmp/wsd-hook.sock \
+  --hook-socket /tmp/wsd/wsd-hook.sock \
   --type hook.PostToolUse \
   --harness claude-code \
   --payload '{"tool":"bash","exit":0}'

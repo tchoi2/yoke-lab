@@ -191,6 +191,94 @@ session cookie on `GET /` or trusts loopback for `/ui/login`:
   all `agent:` callers (`403`) and require either `Authorization: Bearer` or a
   valid `yoke_ui_session` cookie paired with its matching per-login CSRF token.
 
+### Local Listener Inventory and Shared-Host Hardening
+
+Every non-test socket listener in `yoke` is hardened so another local UID on a
+shared multi-user Linux host cannot connect to, spoof, or drive any local
+service:
+
+- **Daemon HTTP / Web UI + `/v1/*` TCP (`internal/web`)**: guarded by outer
+  authentication middleware (`tcpAuthGuard`), Host/Origin checks, encoded
+  path-segment rejection, and strict per-route Bearer enforcement as described
+  above.
+- **Control-plane `api.sock` (`internal/api`)**: Unix domain socket bound with
+  pre-bind `fchmod(0600)` inside a validated non-group/world-writable `0700`
+  directory, with OS `SO_PEERCRED` / `LOCAL_PEERCRED` peer credential checks.
+- **Zone 1 C9 `ingest.sock` (`internal/c9ingest`)**: Unix domain socket bound
+  with pre-bind `fchmod(0600)` inside a validated `0700` directory, requiring a
+  per-workspace ingest Bearer token on every request.
+- **Host-side egress broker `broker.sock` (`internal/sandbox/broker`)**: listens
+  exclusively on a Unix domain socket (never host TCP) bound with pre-bind
+  `fchmod(0600)` inside a validated non-group/world-writable `0700` directory,
+  enforcing OS `SO_PEERCRED` / `LOCAL_PEERCRED` peer UID equality against the
+  daemon's UID on every accepted connection before reading HTTP bytes.
+- **In-jail `bwrap` bridge (`internal/sandbox/bwrap`, `yoke __jail-bridge`)**:
+  - The outbound TCP relay (`127.0.0.1:18080`) listens strictly inside `bwrap`'s
+    private `--unshare-net` network namespace (unreachable from host loopback;
+    `BuildPlan` fails closed if `--unshare-net` is omitted).
+  - The inbound UDS relay (`/run/yoke/inbound/serve.sock`) binds with pre-bind
+    `fchmod(0600)` inside a host `0700` directory and enforces Linux
+    `SO_PEERCRED` UID equality against the jailed owner UID on every accepted
+    connection before forwarding to jail-local `127.0.0.1`.
+- **Local `wsd` hook socket and FIFO (`internal/wsd`)**:
+  - `HookSocket` binds a Unix domain socket with pre-bind `fchmod(0600)` inside
+    a validated non-group/world-writable `0700` directory and enforces OS
+    `SO_PEERCRED` / `LOCAL_PEERCRED` peer UID equality on every accepted
+    connection before reading NDJSON hook lines.
+  - `HookFIFO` enforces the same private non-symlink `0700` parent-directory
+    check plus `O_NOFOLLOW` + `fstat` verification that the FIFO is a named pipe
+    owned by the current UID with mode `0600` (no group/other bits).
+  - Placing a hook socket or FIFO directly inside a group/world-writable or
+    `1777` sticky shared directory (such as `/tmp`) is refused by design,
+    matching the daemon Unix socket policy; place it in a private `0700`
+    subdirectory instead.
+- **Managed local `opencode serve` (`internal/adapter/opencode`)**:
+  - In **I2+ (`bwrap`)** mode, `opencode serve` runs inside `--unshare-net` on a
+    jail-private loopback port (`127.0.0.1:18081`), reachable from the host only
+    through the `0600` inbound UDS (`serve.sock`) with `SO_PEERCRED` UID
+    enforcement and a per-launch 256-bit random `OPENCODE_SERVER_PASSWORD`.
+  - In **I1 (unjailed)** mode, `opencode serve` is launched on host loopback
+    with `--hostname 127.0.0.1 --port 0` (atomic kernel port assignment, zero
+    allocate-then-close port-squatting TOCTOU), private `0700` `TMPDIR` inside
+    the isolated root, and a fresh per-attempt 256-bit `crypto/rand`
+    `OPENCODE_SERVER_PASSWORD` passed strictly via subprocess env (never CLI
+    argv; `OPENCODE_SERVER_USERNAME` is stripped and inherited passwords are
+    never leaked). Before trusting a newly started server or transmitting
+    credentials, the adapter verifies fail-closed that (1) an unauthenticated
+    `GET /api/info` returns `401 Unauthorized`, (2) on Linux, `/proc/net/tcp`
+    (and `/proc/net/tcp6`) plus `/proc/<pid>/fd/*` confirm that the spawned
+    process (or a descendant) actually owns the listening socket on
+    `127.0.0.1:<port>` before credentials are ever transmitted, and (3)
+    authenticated `GET /api/info` succeeds with a positive PID matching or
+    descending from the spawned server process (non-Linux hosts enforce steps 1
+    and 3 without `/proc/net/tcp` inode inspection). Both raw and Base64 Basic
+    forms of the password are scrubbed from error diagnostics.
+  - **Agent self-access residual:** `OPENCODE_SERVER_PASSWORD` protects the
+    local `opencode serve` loopback listener against **other local UIDs** on a
+    shared host, not against the agent itself. Shell tools spawned by `opencode`
+    inherit `OPENCODE_SERVER_PASSWORD` (or can read `/proc/*/environ` under the
+    same UID), so a prompt-injected agent can call its own `opencode` API.
+- **Conformance `replaymodel` loopback server (`internal/conformance/replaymodel`)**:
+  binds ephemeral `127.0.0.1:0` during `yoke conformance run` with an
+  auto-generated per-instance 256-bit random token checked with
+  `subtle.ConstantTimeCompare` on every request (via `/t/<token>/...` path
+  prefix stripped before routing/proxying/cassette persistence, or
+  `Authorization: Bearer` / `x-api-key` headers). Unauthenticated or wrong-token
+  requests receive `401 Unauthorized` before touching upstream URLs, cassettes,
+  or observations.
+- **Jail conformance probe canaries (`internal/conformance/jail`)**: temporary
+  stateless read-only echo listeners (`0600` UDS and ephemeral loopback
+  TCP/UDP) bound solely while `yoke conformance run --tier jail` verifies that
+  jailed processes cannot reach host sockets or host loopback. They hold no
+  secrets, mutate no state, perform no proxying, and close immediately when the
+  probe completes.
+
+A static AST inventory test (`cmd/yoke/listener_audit_test.go`) scans `cmd/`,
+`internal/` (excluding `internal/testutil/`), `pkg/`, and `drivers/` (excluding
+test fakes) per `(file, function, call kind)` with exact call counts and fails
+the test suite if any new or extra non-test listener or `opencode serve` spawn
+is introduced without being audited and hardened.
+
 ## Scheduler `check_cmd` Placement Execution
 
 Scheduled `check_cmd` gates execute under the owning session's placement rather

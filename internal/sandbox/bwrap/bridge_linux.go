@@ -3,6 +3,7 @@
 package bwrap
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -16,6 +17,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/tchoi2/yoke/internal/sandbox/broker"
 )
@@ -153,12 +156,17 @@ func runJailBridge(args []string) int {
 	if hasInbound {
 		inPath := strings.TrimSpace(*inboundSock)
 		if fi, lerr := os.Lstat(inPath); lerr == nil {
-			if fi.Mode()&os.ModeSocket != 0 {
-				_ = os.Remove(inPath)
+			if fi.Mode()&os.ModeSymlink != 0 || fi.Mode()&os.ModeSocket == 0 {
+				if tcpLn != nil {
+					_ = tcpLn.Close()
+				}
+				writeBridgeReadyError(*readyFD, fmt.Sprintf("refusing non-socket inbound path %s", inPath))
+				return 1
 			}
+			_ = os.Remove(inPath)
 		}
 		syscall.Umask(0o077)
-		unixLn, err = net.Listen("unix", inPath)
+		unixLn, err = listenInboundUnixPrivate(inPath)
 		if err != nil {
 			if tcpLn != nil {
 				_ = tcpLn.Close()
@@ -217,6 +225,10 @@ func runJailBridge(args []string) int {
 		go func() {
 			defer wg.Done()
 			serveAcceptLoop(unixLn, func(c net.Conn) {
+				if err := verifyInboundPeerUID(c); err != nil {
+					_ = c.Close()
+					return
+				}
 				up, derr := net.DialTimeout("tcp4", targetAddr, 2*time.Second)
 				if derr != nil {
 					_ = c.Close()
@@ -237,6 +249,50 @@ func runJailBridge(args []string) int {
 	}
 	wg.Wait()
 	return 0
+}
+
+func listenInboundUnixPrivate(inPath string) (net.Listener, error) {
+	lc := net.ListenConfig{
+		Control: func(_, _ string, c syscall.RawConn) error {
+			var fchmodErr error
+			if err := c.Control(func(fd uintptr) {
+				if ferr := unix.Fchmod(int(fd), 0o600); ferr != nil {
+					fchmodErr = fmt.Errorf("fchmod 0600 inbound unix socket: %w", ferr)
+				}
+			}); err != nil {
+				return err
+			}
+			return fchmodErr
+		},
+	}
+	return lc.Listen(context.Background(), "unix", inPath)
+}
+
+func verifyInboundPeerUID(c net.Conn) error {
+	uc, ok := c.(*net.UnixConn)
+	if !ok || uc == nil {
+		return fmt.Errorf("unexpected non-unix inbound connection %T", c)
+	}
+	rc, err := uc.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var (
+		ucred   *syscall.Ucred
+		sockErr error
+	)
+	if err := rc.Control(func(fd uintptr) {
+		ucred, sockErr = syscall.GetsockoptUcred(int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED)
+	}); err != nil {
+		return err
+	}
+	if sockErr != nil || ucred == nil {
+		return fmt.Errorf("read SO_PEERCRED: %w", sockErr)
+	}
+	if ucred.Uid != uint32(os.Getuid()) {
+		return fmt.Errorf("inbound peer UID %d != %d", ucred.Uid, os.Getuid())
+	}
+	return nil
 }
 
 func serveAcceptLoop(ln net.Listener, handle func(net.Conn)) {

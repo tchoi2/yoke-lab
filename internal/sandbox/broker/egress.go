@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -66,8 +67,9 @@ type Config struct {
 	MaxAuditEntries int
 
 	// Package-internal test hooks (nil in production).
-	lookupIP func(ctx context.Context, host string) ([]netip.Addr, error)
-	dialAddr func(ctx context.Context, network, addr string) (net.Conn, error)
+	lookupIP      func(ctx context.Context, host string) ([]netip.Addr, error)
+	dialAddr      func(ctx context.Context, network, addr string) (net.Conn, error)
+	verifyPeerUID func(net.Conn) error
 }
 
 // AuditEntry records one policy evaluation made by EgressBroker.
@@ -227,12 +229,44 @@ type EgressBroker struct {
 
 type validatedIPsCtxKey struct{}
 
+// peerUIDListener wraps a Unix domain socket listener and rejects any peer
+// connection whose OS peer UID does not match the broker process UID before
+// any HTTP bytes are read.
+type peerUIDListener struct {
+	net.Listener
+	verify func(net.Conn) error
+}
+
+func (l *peerUIDListener) Accept() (net.Conn, error) {
+	for {
+		c, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		if l.verify != nil {
+			if verr := l.verify(c); verr != nil {
+				_ = c.Close()
+				continue
+			}
+		}
+		return c, nil
+	}
+}
+
 // StartEgressBroker validates cfg, binds a 0600 Unix domain socket at
 // cfg.SocketPath, and starts serving HTTP/CONNECT egress requests.
 func StartEgressBroker(cfg Config) (*EgressBroker, error) {
 	sockPath := strings.TrimSpace(cfg.SocketPath)
 	if sockPath == "" {
 		return nil, fmt.Errorf("egress broker requires non-empty SocketPath")
+	}
+	absSock, err := filepath.Abs(sockPath)
+	if err != nil {
+		return nil, fmt.Errorf("resolve egress broker socket path %q: %w", sockPath, err)
+	}
+	sockPath = filepath.Clean(absSock)
+	if err := ensurePrivateSocketDir(filepath.Dir(sockPath)); err != nil {
+		return nil, err
 	}
 
 	vHost := cfg.VirtualHost
@@ -284,6 +318,9 @@ func StartEgressBroker(cfg Config) (*EgressBroker, error) {
 	}
 
 	if fi, err := os.Lstat(sockPath); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("egress broker refusing symlink socket path %q", sockPath)
+		}
 		if fi.Mode()&os.ModeSocket == 0 {
 			return nil, fmt.Errorf("egress broker socket path %q exists and is not a socket", sockPath)
 		}
@@ -292,14 +329,22 @@ func StartEgressBroker(cfg Config) (*EgressBroker, error) {
 		}
 	}
 
-	ln, err := net.Listen("unix", sockPath)
+	rawLn, err := listenUnixPrivate(sockPath)
 	if err != nil {
 		return nil, fmt.Errorf("listen egress broker unix %q: %w", sockPath, err)
 	}
 	if err := os.Chmod(sockPath, 0o600); err != nil {
-		_ = ln.Close()
+		_ = rawLn.Close()
 		_ = os.Remove(sockPath)
 		return nil, fmt.Errorf("chmod egress broker socket %q: %w", sockPath, err)
+	}
+	verifyPeer := cfg.verifyPeerUID
+	if verifyPeer == nil {
+		verifyPeer = verifyUnixPeerSameUID
+	}
+	ln := &peerUIDListener{
+		Listener: rawLn,
+		verify:   verifyPeer,
 	}
 
 	baseDialer := &net.Dialer{

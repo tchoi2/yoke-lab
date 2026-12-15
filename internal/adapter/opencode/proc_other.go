@@ -14,6 +14,17 @@ func configureCmdProcAttr(cmd *exec.Cmd) {
 	}
 }
 
+func isSameOrDescendantPID(pid, rootPID int) bool {
+	return pid > 0 && rootPID > 0 && pid == rootPID
+}
+
+// verifyLoopbackSocketOwner is a Linux-only /proc/net/tcp + /proc/<pid>/fd
+// kernel socket-inode check. On non-Linux hosts we rely on fail-closed
+// GET /api/info PID verification.
+func verifyLoopbackSocketOwner(_ int, _ int) error {
+	return nil
+}
+
 func signalProcessGroup(pid int, sig syscall.Signal) error {
 	if pid <= 0 {
 		return nil

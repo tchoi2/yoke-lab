@@ -308,6 +308,9 @@ func buildPlan(spec sandbox.LaunchSpec, argv []string, opts BuildOptions, mut pl
 	if hasBroker && hasInbound && brokerPort == inboundTargetPort {
 		return LaunchPlan{}, fmt.Errorf("network broker_port (%d) collides with inbound_target_port (%d): %w", brokerPort, inboundTargetPort, sandbox.ErrInvalidSpec)
 	}
+	if mut.Mount.OmitUnshareNet && (hasBroker || hasInbound) {
+		return LaunchPlan{}, fmt.Errorf("jail bridge requires --unshare-net isolation: %w", sandbox.ErrInvalidSpec)
+	}
 	if hasBroker || len(spec.Network.VirtualHosts) > 0 {
 		hosts := []string{"localhost"}
 		seenHost := map[string]bool{"localhost": true}

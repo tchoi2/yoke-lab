@@ -195,7 +195,7 @@ func TestEgressBrokerAllowlistVirtualRoutesAndStreaming(t *testing.T) {
 	httpSrvAddr := httpUpURL.Host
 	echoAddr := echoLn.Addr().String()
 
-	sockPath := filepath.Join(t.TempDir(), "broker.sock")
+	sockPath := filepath.Join(t.TempDir(), "sock", "broker.sock")
 	b, err := StartEgressBroker(Config{
 		SocketPath: sockPath,
 		AllowDomains: []string{
@@ -378,7 +378,7 @@ func TestEgressBrokerAllowlistVirtualRoutesAndStreaming(t *testing.T) {
 }
 
 func TestEgressBrokerDefaultDenyWithoutDefaultUpstream(t *testing.T) {
-	sockPath := filepath.Join(t.TempDir(), "broker.sock")
+	sockPath := filepath.Join(t.TempDir(), "sock", "broker.sock")
 	b, err := StartEgressBroker(Config{
 		SocketPath: sockPath,
 	})
@@ -396,9 +396,113 @@ func TestEgressBrokerDefaultDenyWithoutDefaultUpstream(t *testing.T) {
 	}
 }
 
+func TestEgressBrokerSocketPermissionsDirValidationAndPeerUID(t *testing.T) {
+	// 1. Reject pre-existing group/world-writable parent directory (mode & 0022 != 0).
+	for _, mode := range []os.FileMode{0o775, 0o777} {
+		dir := filepath.Join(t.TempDir(), fmt.Sprintf("open-%o", mode))
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dir, mode); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := StartEgressBroker(Config{SocketPath: filepath.Join(dir, "broker.sock")}); err == nil {
+			t.Fatalf("expected StartEgressBroker to reject mode %04o parent directory", mode)
+		}
+	}
+
+	// 2. Reject symlinked parent directory and symlinked socket path.
+	base := t.TempDir()
+	realDir := filepath.Join(base, "real")
+	if err := os.Mkdir(realDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(realDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	symDir := filepath.Join(base, "symdir")
+	if err := os.Symlink(realDir, symDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := StartEgressBroker(Config{SocketPath: filepath.Join(symDir, "broker.sock")}); err == nil {
+		t.Fatalf("expected StartEgressBroker to reject symlinked parent directory")
+	}
+	symSock := filepath.Join(realDir, "sym.sock")
+	if err := os.Symlink(filepath.Join(realDir, "target.sock"), symSock); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := StartEgressBroker(Config{SocketPath: symSock}); err == nil {
+		t.Fatalf("expected StartEgressBroker to reject symlinked socket path")
+	}
+
+	// 3. Missing parent dir is created 0700 and socket is 0600; real SO_PEERCRED allows same UID.
+	var upstreamHits atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "upstream-ok")
+	}))
+	defer up.Close()
+	upURL, _ := url.Parse(up.URL)
+
+	goodDir := filepath.Join(t.TempDir(), "priv")
+	goodSock := filepath.Join(goodDir, "broker.sock")
+	bGood, err := StartEgressBroker(Config{
+		SocketPath:      goodSock,
+		DefaultUpstream: upURL,
+	})
+	if err != nil {
+		t.Fatalf("StartEgressBroker good: %v", err)
+	}
+	defer func() { _ = bGood.Close() }()
+
+	if di, err := os.Lstat(goodDir); err != nil || di.Mode().Perm() != 0o700 {
+		t.Fatalf("private socket dir mode = %v (err=%v), want 0700", di, err)
+	}
+	if si, err := os.Lstat(goodSock); err != nil || si.Mode().Perm() != 0o600 {
+		t.Fatalf("broker socket mode = %v (err=%v), want 0600", si, err)
+	}
+	st, body := sendRawOverUnix(t, goodSock, "GET /ok HTTP/1.1\r\nHost: broker.yoke.internal:18080\r\nConnection: close\r\n\r\n")
+	if !strings.Contains(st, "200") || !strings.Contains(body, "upstream-ok") {
+		t.Fatalf("same-UID peer failed: status=%q body=%q", st, body)
+	}
+
+	// 4. Mismatched peer UID (simulating another local user on shared host) MUST be closed immediately
+	//    before any HTTP response, with zero upstream hits and zero audit entries.
+	upstreamHits.Store(0)
+	rejSock := filepath.Join(t.TempDir(), "rej", "broker.sock")
+	bRej, err := StartEgressBroker(Config{
+		SocketPath:      rejSock,
+		DefaultUpstream: upURL,
+		verifyPeerUID: func(_ net.Conn) error {
+			return fmt.Errorf("simulated foreign UID 65534")
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartEgressBroker rej: %v", err)
+	}
+	defer func() { _ = bRej.Close() }()
+
+	c, err := net.DialTimeout("unix", rejSock, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial rejSock: %v", err)
+	}
+	defer func() { _ = c.Close() }()
+	_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = io.WriteString(c, "GET /secret HTTP/1.1\r\nHost: broker.yoke.internal:18080\r\nConnection: close\r\n\r\n")
+	rawResp, _ := io.ReadAll(c)
+	if len(rawResp) != 0 {
+		t.Fatalf("expected immediate close with 0 bytes for foreign UID peer, got %q", string(rawResp))
+	}
+	if upstreamHits.Load() != 0 || bRej.AllowedCount() != 0 || bRej.DeniedCount() != 0 {
+		t.Fatalf("foreign UID peer reached broker handler: upstreamHits=%d allowed=%d denied=%d",
+			upstreamHits.Load(), bRej.AllowedCount(), bRej.DeniedCount())
+	}
+}
+
 func TestEgressBrokerSSRFAndDNSRebindingBlocked(t *testing.T) {
 	var dialAttempts atomic.Int32
-	sockPath := filepath.Join(t.TempDir(), "broker.sock")
+	sockPath := filepath.Join(t.TempDir(), "sock", "broker.sock")
 
 	rebindMap := map[string][]netip.Addr{
 		"rebind-imds.example":     {netip.MustParseAddr("169.254.169.254")},

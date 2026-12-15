@@ -1,13 +1,15 @@
 package opencode
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"net"
+	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,7 +30,15 @@ const (
 	serverBindRetries     = 3
 	healthPollInterval    = 25 * time.Millisecond
 	defaultServerStopWait = 2 * time.Second
+	// jailedOpencodePort is bound strictly inside bwrap's private --unshare-net
+	// network namespace (distinct from broker.DefaultBridgePort = 18080) and is
+	// never exposed on host loopback.
+	jailedOpencodePort = broker.DefaultBridgePort + 1
 )
+
+// ErrServerAuthNotEnforced is returned when a managed opencode serve process
+// accepts an unauthenticated GET /api/info request instead of returning HTTP 401.
+var ErrServerAuthNotEnforced = errors.New("opencode server did not enforce OPENCODE_SERVER_PASSWORD authentication")
 
 type cappedBuffer struct {
 	mu  sync.Mutex
@@ -80,6 +90,7 @@ func prepareIsolatedXDGEnv(root string) (map[string]string, string, error) {
 		"XDG_DATA_HOME":   filepath.Join(absRoot, "data"),
 		"XDG_STATE_HOME":  filepath.Join(absRoot, "state"),
 		"XDG_CACHE_HOME":  filepath.Join(absRoot, "cache"),
+		"TMPDIR":          filepath.Join(absRoot, "tmp"),
 	}
 	srvDir := filepath.Join(absRoot, "srv")
 	for _, d := range dirs {
@@ -119,12 +130,13 @@ func writeIsolatedConfig(root string, configJSON []byte) (string, error) {
 	return cfgPath, nil
 }
 
-// buildHeadlessEnv strips TMUX, TMUX_PANE, CLAUDECODE, OPENCODE_SERVER_PASSWORD, and all daemon
-// API discovery/credential env vars from headless subprocess env, injects agent process markers,
-// seals HOME/XDG_* + OPENCODE_DISABLE_PROJECT_CONFIG=true inside isolatedRoot,
-// and injects OPENCODE_SERVER_PASSWORD strictly via subprocess env (never CLI args).
+// buildHeadlessEnv strips TMUX, TMUX_PANE, CLAUDECODE, OPENCODE_SERVER_PASSWORD,
+// OPENCODE_SERVER_USERNAME, and all daemon API discovery/credential env vars from
+// headless subprocess env, injects agent process markers, seals HOME/XDG_* +
+// OPENCODE_DISABLE_PROJECT_CONFIG=true inside isolatedRoot, and injects
+// OPENCODE_SERVER_PASSWORD strictly via subprocess env (never CLI args).
 func buildHeadlessEnv(extra map[string]string, extraBlocked []string, isolatedRoot, serverPassword, agentID, agentToken string) ([]string, string, error) {
-	blocked := append([]string{"OPENCODE_SERVER_PASSWORD"}, extraBlocked...)
+	blocked := append([]string{"OPENCODE_SERVER_PASSWORD", "OPENCODE_SERVER_USERNAME"}, extraBlocked...)
 	baseSanitized := agentproc.SanitizeHarnessEnv(os.Environ(), extra, blocked, agentID, agentToken)
 	merged := make(map[string]string, len(baseSanitized)+8)
 	for _, kv := range baseSanitized {
@@ -162,10 +174,13 @@ func buildInteractiveEnv(extra map[string]string, isolatedRoot, serverPassword s
 		if !ok {
 			continue
 		}
+		if k == "OPENCODE_SERVER_PASSWORD" || k == "OPENCODE_SERVER_USERNAME" {
+			continue
+		}
 		merged[k] = v
 	}
 	for k, v := range extra {
-		if k == "OPENCODE_SERVER_PASSWORD" {
+		if k == "OPENCODE_SERVER_PASSWORD" || k == "OPENCODE_SERVER_USERNAME" {
 			continue
 		}
 		merged[k] = v
@@ -205,24 +220,35 @@ func sanitizeDirSegment(s string) string {
 	return b.String()
 }
 
-func allocateFreeLoopbackPort() (int, error) {
-	return allocateFreeLoopbackPortAvoiding(0)
-}
-
-func allocateFreeLoopbackPortAvoiding(avoid int) (int, error) {
-	for i := 0; i < 16; i++ {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			return 0, fmt.Errorf("allocate free loopback port: %w", err)
-		}
-		addr := ln.Addr().(*net.TCPAddr)
-		port := addr.Port
-		_ = ln.Close()
-		if avoid == 0 || port != avoid {
-			return port, nil
-		}
+// parseLoopbackListenURL extracts an http://127.0.0.1:<port> URL strictly from
+// an `opencode serve --hostname 127.0.0.1 --port 0` "server listening on ..."
+// stdout announcement line (ignoring any earlier log lines that merely mention
+// a loopback URL).
+func parseLoopbackListenURL(line string) (string, bool) {
+	const marker = "server listening on "
+	low := strings.ToLower(line)
+	mIdx := strings.Index(low, marker)
+	if mIdx < 0 {
+		return "", false
 	}
-	return 0, fmt.Errorf("allocate free loopback port avoiding %d: exhausted attempts", avoid)
+	after := strings.TrimSpace(line[mIdx+len(marker):])
+	if !strings.HasPrefix(after, "http://127.0.0.1:") {
+		return "", false
+	}
+	fields := strings.Fields(after)
+	if len(fields) == 0 {
+		return "", false
+	}
+	raw := strings.TrimRight(fields[0], ".,;)\"'")
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "http" || u.Hostname() != "127.0.0.1" {
+		return "", false
+	}
+	portNum, err := strconv.Atoi(u.Port())
+	if err != nil || portNum < 1 || portNum > 65535 {
+		return "", false
+	}
+	return fmt.Sprintf("http://127.0.0.1:%d", portNum), true
 }
 
 func configureCmdProcessGroupCancel(cmd *exec.Cmd) {
@@ -323,11 +349,6 @@ func startManagedServer(ctx context.Context, spec serverSpawnSpec) (*managedServ
 		return nil, err
 	}
 
-	password, err := generateServerPassword()
-	if err != nil {
-		return nil, err
-	}
-
 	serverKey := strings.TrimSpace(spec.AgentID)
 	if serverKey == "" {
 		serverKey = "opencode:" + filepath.Base(spec.IsolatedRoot)
@@ -338,12 +359,7 @@ func startManagedServer(ctx context.Context, spec serverSpawnSpec) (*managedServ
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		var port int
-		if jailed {
-			port, err = allocateFreeLoopbackPortAvoiding(broker.DefaultBridgePort)
-		} else {
-			port, err = allocateFreeLoopbackPort()
-		}
+		password, err := generateServerPassword()
 		if err != nil {
 			return nil, err
 		}
@@ -354,15 +370,15 @@ func startManagedServer(ctx context.Context, spec serverSpawnSpec) (*managedServ
 		}
 		var srv *managedServer
 		if jailed {
-			srv, err = spawnAndWaitServerJailed(ctx, spec, env, srvDir, password, serverKey, agentToken, port, brokerCfg)
+			srv, err = spawnAndWaitServerJailed(ctx, spec, env, srvDir, password, serverKey, agentToken, jailedOpencodePort, brokerCfg)
 		} else {
-			srv, err = spawnAndWaitServer(ctx, spec, env, srvDir, password, serverKey, agentToken, port)
+			srv, err = spawnAndWaitServer(ctx, spec, env, srvDir, password, serverKey, agentToken)
 		}
 		if err == nil {
 			return srv, nil
 		}
 		lastErr = err
-		if ctx.Err() != nil || errors.Is(err, sandbox.ErrInsufficientIsolation) {
+		if ctx.Err() != nil || errors.Is(err, sandbox.ErrInsufficientIsolation) || errors.Is(err, ErrServerAuthNotEnforced) {
 			return nil, err
 		}
 	}
@@ -526,45 +542,28 @@ func spawnAndWaitServerJailed(
 	readyCtx, cancel := context.WithTimeout(ctx, spec.StartupTimeout)
 	defer cancel()
 
-	ticker := time.NewTicker(healthPollInterval)
-	defer ticker.Stop()
-
-	for {
-		hctx, hcancel := context.WithTimeout(readyCtx, 500*time.Millisecond)
-		herr := ms.client.Health(hctx, ms.url, ms.password)
-		hcancel()
-		if herr == nil {
-			return ms, nil
-		}
-
-		select {
-		case <-ms.exitedCh:
-			ms.sigMu.Lock()
-			werr := ms.exitErr
-			ms.sigMu.Unlock()
-			return nil, fmt.Errorf("jailed opencode serve exited before ready: %v (stderr: %s)", werr, sanitizeSecret(ms.stderr.String(), ms.password))
-		case <-readyCtx.Done():
-			ms.Stop(defaultServerStopWait)
-			safeStderr := sanitizeSecret(ms.stderr.String(), ms.password)
-			if ctx.Err() != nil {
-				return nil, fmt.Errorf("jailed opencode serve canceled before ready: %w (stderr: %s)", ctx.Err(), safeStderr)
-			}
-			return nil, fmt.Errorf("jailed opencode serve did not become healthy within %s: %v (stderr: %s)", spec.StartupTimeout, herr, safeStderr)
-		case <-ticker.C:
-		}
+	if err := waitAndVerifyManagedServer(readyCtx, ctx, ms, false, "jailed opencode serve", spec.StartupTimeout); err != nil {
+		return nil, err
 	}
+	return ms, nil
 }
 
-func spawnAndWaitServer(ctx context.Context, spec serverSpawnSpec, env []string, srvDir, password, serverKey, agentToken string, port int) (*managedServer, error) {
+func spawnAndWaitServer(ctx context.Context, spec serverSpawnSpec, env []string, srvDir, password, serverKey, agentToken string) (*managedServer, error) {
 	// Password is NEVER passed on CLI args (strictly env OPENCODE_SERVER_PASSWORD).
-	args := []string{"serve", "--hostname", "127.0.0.1", "--port", strconv.Itoa(port)}
+	// Use --port 0 so the OS assigns an ephemeral port atomically to opencode serve
+	// with zero port-squatting TOCTOU window on shared multi-user Linux hosts.
+	args := []string{"serve", "--hostname", "127.0.0.1", "--port", "0"}
 	cmd := exec.Command(spec.Binary, args...)
 	cmd.Dir = srvDir
 	cmd.Env = env
 	configureCmdProcAttr(cmd)
 
 	stderrBuf := &cappedBuffer{max: maxStderrBytes}
-	cmd.Stdout = &cappedBuffer{max: 8 * 1024}
+	stdoutBuf := &cappedBuffer{max: 8 * 1024}
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, fmt.Errorf("create opencode serve stdout pipe: %w", err)
+	}
 	cmd.Stderr = stderrBuf
 
 	if err := cmd.Start(); err != nil {
@@ -574,7 +573,6 @@ func spawnAndWaitServer(ctx context.Context, spec serverSpawnSpec, env []string,
 	agentproc.RegisterToken(agentToken, serverKey)
 
 	ms := &managedServer{
-		url:          fmt.Sprintf("http://127.0.0.1:%d", port),
 		password:     password,
 		isolatedRoot: spec.IsolatedRoot,
 		workDir:      cleanAbsPath(spec.WorkDir),
@@ -587,7 +585,28 @@ func spawnAndWaitServer(ctx context.Context, spec serverSpawnSpec, env []string,
 		exitedCh:     make(chan struct{}),
 	}
 
+	listenURLCh := make(chan string, 1)
+	stdoutDone := make(chan struct{})
 	go func() {
+		defer close(stdoutDone)
+		sc := bufio.NewScanner(stdoutPipe)
+		sc.Buffer(make([]byte, 4096), 64*1024)
+		sentURL := false
+		for sc.Scan() {
+			line := sc.Text()
+			_, _ = stdoutBuf.Write([]byte(line + "\n"))
+			if !sentURL {
+				if u, ok := parseLoopbackListenURL(line); ok {
+					listenURLCh <- u
+					sentURL = true
+				}
+			}
+		}
+		_, _ = io.Copy(io.Discard, stdoutPipe)
+	}()
+
+	go func() {
+		<-stdoutDone
 		waitErr := cmd.Wait()
 		agentproc.UnregisterPID(ms.pid)
 		agentproc.UnregisterToken(ms.agentToken)
@@ -601,15 +620,105 @@ func spawnAndWaitServer(ctx context.Context, spec serverSpawnSpec, env []string,
 	readyCtx, cancel := context.WithTimeout(ctx, spec.StartupTimeout)
 	defer cancel()
 
+	select {
+	case boundURL := <-listenURLCh:
+		ms.url = boundURL
+	case <-ms.exitedCh:
+		ms.sigMu.Lock()
+		werr := ms.exitErr
+		ms.sigMu.Unlock()
+		return nil, fmt.Errorf("opencode serve exited before listening: %v (stderr: %s)", werr, sanitizeSecret(ms.stderr.String(), ms.password))
+	case <-readyCtx.Done():
+		ms.Stop(defaultServerStopWait)
+		safeStderr := sanitizeSecret(ms.stderr.String(), ms.password)
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("opencode serve canceled before listening: %w (stderr: %s)", ctx.Err(), safeStderr)
+		}
+		return nil, fmt.Errorf("opencode serve did not report listen address within %s (stderr: %s)", spec.StartupTimeout, safeStderr)
+	}
+
+	if err := waitAndVerifyManagedServer(readyCtx, ctx, ms, true, "opencode serve", spec.StartupTimeout); err != nil {
+		return nil, err
+	}
+	return ms, nil
+}
+
+// waitAndVerifyManagedServer waits until ms is serving GET /api/info and enforces
+// three fail-closed security invariants before returning:
+//  1. An UNAUTHENTICATED GET /api/info MUST be rejected with HTTP 401 (proving
+//     OPENCODE_SERVER_PASSWORD is active before credentials are ever transmitted).
+//  2. When verifyPID is true (unjailed host loopback), Linux /proc/net/tcp +
+//     /proc/<pid>/fd/* MUST confirm that ms.pid (or a descendant) actually owns
+//     the TCP_LISTEN socket on 127.0.0.1:<port> BEFORE transmitting ms.password.
+//  3. An authenticated GET /api/info MUST succeed and, when verifyPID is true,
+//     report a positive PID matching or descending from ms.pid (failing closed
+//     on missing/zero PID).
+func waitAndVerifyManagedServer(
+	readyCtx context.Context,
+	outerCtx context.Context,
+	ms *managedServer,
+	verifyPID bool,
+	label string,
+	timeout time.Duration,
+) error {
 	ticker := time.NewTicker(healthPollInterval)
 	defer ticker.Stop()
 
+	var expectedPort int
+	if verifyPID {
+		u, err := url.Parse(ms.url)
+		if err != nil {
+			ms.Stop(defaultServerStopWait)
+			return fmt.Errorf("%s: invalid listen URL %q: %w", label, ms.url, err)
+		}
+		p, err := strconv.Atoi(u.Port())
+		if err != nil || p < 1 || p > 65535 {
+			ms.Stop(defaultServerStopWait)
+			return fmt.Errorf("%s: invalid listen port in %q", label, ms.url)
+		}
+		expectedPort = p
+	}
+
+	authEnforced := false
+	socketVerified := !verifyPID
+	var lastErr error
+
 	for {
-		hctx, hcancel := context.WithTimeout(readyCtx, 500*time.Millisecond)
-		herr := spec.Client.Health(hctx, ms.url, ms.password)
-		hcancel()
-		if herr == nil {
-			return ms, nil
+		if !authEnforced {
+			hctx, hcancel := context.WithTimeout(readyCtx, 500*time.Millisecond)
+			_, uerr := ms.client.Info(hctx, ms.url, "")
+			hcancel()
+			if uerr == nil {
+				ms.Stop(defaultServerStopWait)
+				return fmt.Errorf("%s: %w", label, ErrServerAuthNotEnforced)
+			}
+			if errors.Is(uerr, ErrUnauthorized) {
+				authEnforced = true
+			} else {
+				lastErr = uerr
+			}
+		}
+
+		if authEnforced && !socketVerified {
+			if serr := verifyLoopbackSocketOwner(expectedPort, ms.pid); serr != nil {
+				ms.Stop(defaultServerStopWait)
+				return fmt.Errorf("%s: loopback socket ownership check failed on %s: %w", label, ms.url, serr)
+			}
+			socketVerified = true
+		}
+
+		if authEnforced && socketVerified {
+			hctx, hcancel := context.WithTimeout(readyCtx, 500*time.Millisecond)
+			info, herr := ms.client.Info(hctx, ms.url, ms.password)
+			hcancel()
+			if herr == nil {
+				if verifyPID && (info.PID <= 0 || !isSameOrDescendantPID(info.PID, ms.pid)) {
+					ms.Stop(defaultServerStopWait)
+					return fmt.Errorf("%s: PID mismatch on %s (reported pid=%d, spawned pid=%d)", label, ms.url, info.PID, ms.pid)
+				}
+				return nil
+			}
+			lastErr = herr
 		}
 
 		select {
@@ -617,14 +726,14 @@ func spawnAndWaitServer(ctx context.Context, spec serverSpawnSpec, env []string,
 			ms.sigMu.Lock()
 			werr := ms.exitErr
 			ms.sigMu.Unlock()
-			return nil, fmt.Errorf("opencode serve exited before ready: %v (stderr: %s)", werr, sanitizeSecret(ms.stderr.String(), ms.password))
+			return fmt.Errorf("%s exited before ready: %v (stderr: %s)", label, werr, sanitizeSecret(ms.stderr.String(), ms.password))
 		case <-readyCtx.Done():
 			ms.Stop(defaultServerStopWait)
 			safeStderr := sanitizeSecret(ms.stderr.String(), ms.password)
-			if ctx.Err() != nil {
-				return nil, fmt.Errorf("opencode serve canceled before ready: %w (stderr: %s)", ctx.Err(), safeStderr)
+			if outerCtx.Err() != nil {
+				return fmt.Errorf("%s canceled before ready: %w (stderr: %s)", label, outerCtx.Err(), safeStderr)
 			}
-			return nil, fmt.Errorf("opencode serve did not become healthy within %s: %v (stderr: %s)", spec.StartupTimeout, herr, safeStderr)
+			return fmt.Errorf("%s did not become healthy within %s: %v (stderr: %s)", label, timeout, lastErr, safeStderr)
 		case <-ticker.C:
 		}
 	}

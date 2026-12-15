@@ -97,6 +97,9 @@ type Config struct {
 	RequestTimeout    time.Duration
 	ReadyFile         string
 	Stderr            io.Writer
+
+	// Package-internal test hook (nil in production).
+	verifyPeerUID func(net.Conn) error
 }
 
 // RelayStats reports local Zone 3 relay counters.
@@ -298,7 +301,15 @@ func (r *Relay) Run(ctx context.Context) error {
 	}
 
 	if fifoPath := strings.TrimSpace(r.cfg.HookFIFO); fifoPath != "" {
-		go r.serveHookFIFO(ctx, fifoPath)
+		absFIFO, err := validateHookFIFOPath(fifoPath)
+		if err != nil {
+			return err
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r.serveHookFIFO(ctx, absFIFO)
+		}()
 	}
 
 	if r.cfg.Stdin != nil {
@@ -343,16 +354,24 @@ func (r *Relay) Run(ctx context.Context) error {
 }
 
 func listenLocalUnixSocket(sockPath string) (net.Listener, error) {
-	if err := os.MkdirAll(filepath.Dir(sockPath), 0o700); err != nil {
-		return nil, fmt.Errorf("wsd mkdir hook socket dir: %w", err)
+	absSock, err := filepath.Abs(sockPath)
+	if err != nil {
+		return nil, fmt.Errorf("wsd resolve hook socket %q: %w", sockPath, err)
+	}
+	sockPath = filepath.Clean(absSock)
+	if err := ensurePrivateHookSocketDir(filepath.Dir(sockPath)); err != nil {
+		return nil, err
 	}
 	if fi, err := os.Lstat(sockPath); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("wsd refusing symlink hook socket path %q", sockPath)
+		}
 		if fi.Mode()&os.ModeSocket == 0 {
 			return nil, fmt.Errorf("wsd refusing to overwrite non-socket hook path %q", sockPath)
 		}
 		_ = os.Remove(sockPath)
 	}
-	ln, err := net.Listen("unix", sockPath)
+	ln, err := listenUnixPrivate(sockPath)
 	if err != nil {
 		return nil, fmt.Errorf("wsd listen hook socket %s: %w", sockPath, err)
 	}
@@ -387,12 +406,21 @@ func (r *Relay) serveHookSocket(ctx context.Context, ln net.Listener) {
 		connWG.Wait()
 	}()
 
+	verifyPeer := r.cfg.verifyPeerUID
+	if verifyPeer == nil {
+		verifyPeer = verifyUnixPeerSameUID
+	}
+
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
 			if errors.Is(err, net.ErrClosed) || ctx.Err() != nil {
 				return
 			}
+			continue
+		}
+		if verr := verifyPeer(conn); verr != nil {
+			_ = conn.Close()
 			continue
 		}
 		connMu.Lock()
@@ -421,7 +449,7 @@ func (r *Relay) serveHookSocket(ctx context.Context, ln net.Listener) {
 
 func (r *Relay) serveHookFIFO(ctx context.Context, fifoPath string) {
 	for ctx.Err() == nil {
-		f, err := os.OpenFile(fifoPath, os.O_RDONLY, 0)
+		f, err := openValidatedHookFIFO(fifoPath)
 		if err != nil {
 			select {
 			case <-ctx.Done():
@@ -430,7 +458,7 @@ func (r *Relay) serveHookFIFO(ctx context.Context, fifoPath string) {
 				continue
 			}
 		}
-		r.readNDJSONStream(f)
+		r.readNDJSONStreamCtx(ctx, f)
 		_ = f.Close()
 		select {
 		case <-ctx.Done():

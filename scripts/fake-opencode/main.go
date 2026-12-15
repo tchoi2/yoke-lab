@@ -51,26 +51,6 @@ func runServe(args []string) int {
 	pw := os.Getenv("OPENCODE_SERVER_PASSWORD")
 	cwd, _ := os.Getwd()
 
-	// NEVER log OPENCODE_SERVER_PASSWORD value in invocations.jsonl — only record auth_enabled bool!
-	_ = fakeopencode.RecordInvocation(stateDir, map[string]any{
-		"mode":                            "serve",
-		"pid":                             os.Getpid(),
-		"cwd":                             cwd,
-		"hostname":                        *hostname,
-		"port":                            *port,
-		"home":                            envOrNil("HOME"),
-		"xdg_data_home":                   envOrNil("XDG_DATA_HOME"),
-		"xdg_config_home":                 envOrNil("XDG_CONFIG_HOME"),
-		"xdg_state_home":                  envOrNil("XDG_STATE_HOME"),
-		"xdg_cache_home":                  envOrNil("XDG_CACHE_HOME"),
-		"opencode_disable_project_config": envOrNil("OPENCODE_DISABLE_PROJECT_CONFIG"),
-		"auth_enabled":                    pw != "",
-		"tmux":                            envOrNil("TMUX"),
-		"tmux_pane":                       envOrNil("TMUX_PANE"),
-		"claudecode":                      envOrNil("CLAUDECODE"),
-		"args":                            os.Args[1:],
-	})
-
 	srv, err := fakeopencode.NewServer(fakeopencode.Options{
 		StateDir: stateDir,
 		Password: pw,
@@ -87,6 +67,33 @@ func runServe(args []string) int {
 		fmt.Fprintf(os.Stderr, "fake-opencode listen %s: %v\n", addr, err)
 		return 1
 	}
+
+	boundPort := *port
+	if ta, ok := ln.Addr().(*net.TCPAddr); ok && ta.Port > 0 {
+		boundPort = ta.Port
+	}
+
+	// NEVER log OPENCODE_SERVER_PASSWORD value in invocations.jsonl — only record auth_enabled bool!
+	_ = fakeopencode.RecordInvocation(stateDir, map[string]any{
+		"mode":                            "serve",
+		"pid":                             os.Getpid(),
+		"cwd":                             cwd,
+		"hostname":                        *hostname,
+		"port":                            boundPort,
+		"home":                            envOrNil("HOME"),
+		"xdg_data_home":                   envOrNil("XDG_DATA_HOME"),
+		"xdg_config_home":                 envOrNil("XDG_CONFIG_HOME"),
+		"xdg_state_home":                  envOrNil("XDG_STATE_HOME"),
+		"xdg_cache_home":                  envOrNil("XDG_CACHE_HOME"),
+		"opencode_disable_project_config": envOrNil("OPENCODE_DISABLE_PROJECT_CONFIG"),
+		"auth_enabled":                    pw != "",
+		"tmux":                            envOrNil("TMUX"),
+		"tmux_pane":                       envOrNil("TMUX_PANE"),
+		"claudecode":                      envOrNil("CLAUDECODE"),
+		"args":                            os.Args[1:],
+	})
+
+	fmt.Fprintf(os.Stdout, "server listening on http://%s\n", ln.Addr().String())
 
 	httpSrv := &http.Server{Handler: srv.Handler()}
 	sigCh := make(chan os.Signal, 2)

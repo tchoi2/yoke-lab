@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/tchoi2/yoke/internal/provider"
@@ -281,5 +282,137 @@ func TestReplayBashReadDeniedAndFileReadProtocols(t *testing.T) {
 	_ = r3.Body.Close()
 	if !strings.Contains(string(b3), `"name":"Bash"`) || !strings.Contains(string(b3), "cat '.secrets/token.txt'") {
 		t.Fatalf("unexpected anthropic BASH_READ_DENIED SSE: %s", string(b3))
+	}
+}
+
+func TestReplayModelRejectsUnauthenticatedAndWrongTokenAcrossAllModes(t *testing.T) {
+	// 1. Distinct 256-bit random tokens per server instance.
+	s1, err := Start(Config{Mode: ModeReplay, ModelID: "m1"})
+	if err != nil {
+		t.Fatalf("Start s1: %v", err)
+	}
+	defer func() { _ = s1.Close() }()
+	s2, err := Start(Config{Mode: ModeReplay, ModelID: "m2"})
+	if err != nil {
+		t.Fatalf("Start s2: %v", err)
+	}
+	defer func() { _ = s2.Close() }()
+	if len(s1.AuthToken()) != 64 || len(s2.AuthToken()) != 64 || s1.AuthToken() == s2.AuthToken() {
+		t.Fatalf("expected unique 64-hex random tokens per replaymodel server")
+	}
+
+	// 2. Unauthenticated and wrong-token requests MUST get 401 on replay mode with 0 recorded observations.
+	for _, tc := range []struct {
+		name   string
+		method string
+		url    string
+		header map[string]string
+	}{
+		{"unauth_models", http.MethodGet, s1.Origin() + "/v1/models", nil},
+		{"unauth_chat", http.MethodPost, s1.Origin() + "/v1/chat/completions", nil},
+		{"unauth_responses", http.MethodPost, s1.Origin() + "/v1/responses", nil},
+		{"unauth_messages", http.MethodPost, s1.Origin() + "/v1/messages", nil},
+		{"wrong_path_token", http.MethodGet, s1.Origin() + "/t/deadbeef/v1/models", nil},
+		{"wrong_bearer", http.MethodGet, s1.Origin() + "/v1/models", map[string]string{"Authorization": "Bearer wrong-token"}},
+		{"wrong_x_api_key", http.MethodGet, s1.Origin() + "/v1/models", map[string]string{"x-api-key": "wrong-token"}},
+	} {
+		req, _ := http.NewRequest(tc.method, tc.url, strings.NewReader(`{"model":"m1","messages":[]}`))
+		for k, v := range tc.header {
+			req.Header.Set(k, v)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("%s: status=%d, want 401", tc.name, resp.StatusCode)
+		}
+	}
+	if obs := s1.RecordedRequests(); len(obs) != 0 {
+		t.Fatalf("rejected requests recorded %d observations, want 0", len(obs))
+	}
+
+	// 3. Valid header auth on bare origin succeeds (Bearer and x-api-key).
+	for _, hdr := range []map[string]string{
+		{"Authorization": "Bearer " + s1.AuthToken()},
+		{"x-api-key": s1.AuthToken()},
+	} {
+		req, _ := http.NewRequest(http.MethodGet, s1.Origin()+"/v1/models", nil)
+		for k, v := range hdr {
+			req.Header.Set(k, v)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("valid header auth: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("valid header auth status=%d, want 200", resp.StatusCode)
+		}
+	}
+
+	// 4. ModeRecord/ModeLive MUST reject unauthenticated requests BEFORE proxying to UpstreamURL or writing cassettes,
+	//    and MUST strip /t/<token> from the forwarded upstream path and recorded cassette files.
+	var upstreamHits atomic.Int32
+	var lastUpstreamPath atomic.Value
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		lastUpstreamPath.Store(r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer upstream.Close()
+
+	cassDir := t.TempDir()
+	recSrv, err := Start(Config{
+		Mode:        ModeRecord,
+		UpstreamURL: upstream.URL,
+		CassetteDir: cassDir,
+	})
+	if err != nil {
+		t.Fatalf("Start record: %v", err)
+	}
+	defer func() { _ = recSrv.Close() }()
+
+	unauthRecResp, err := http.Post(recSrv.Origin()+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"gpt-5","messages":[]}`))
+	if err != nil {
+		t.Fatalf("unauth record POST: %v", err)
+	}
+	_ = unauthRecResp.Body.Close()
+	if unauthRecResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauth record POST status=%d, want 401", unauthRecResp.StatusCode)
+	}
+	if upstreamHits.Load() != 0 {
+		t.Fatalf("unauthenticated request hit UpstreamURL (%d hits), want 0", upstreamHits.Load())
+	}
+	if entries, _ := os.ReadDir(cassDir); len(entries) != 0 {
+		t.Fatalf("unauthenticated request wrote %d cassette files, want 0", len(entries))
+	}
+
+	// Authenticated request via /t/<token>/v1/chat/completions proxies clean /v1/chat/completions
+	// and never writes AuthToken into the cassette file on disk.
+	authRecResp, err := http.Post(recSrv.URL()+"/chat/completions", "application/json", strings.NewReader(`{"model":"gpt-5","messages":[]}`))
+	if err != nil {
+		t.Fatalf("auth record POST: %v", err)
+	}
+	_ = authRecResp.Body.Close()
+	if authRecResp.StatusCode != http.StatusOK {
+		t.Fatalf("auth record POST status=%d, want 200", authRecResp.StatusCode)
+	}
+	if gotPath, _ := lastUpstreamPath.Load().(string); gotPath != "/v1/chat/completions" {
+		t.Fatalf("upstream received path %q, want /v1/chat/completions (token must be stripped)", gotPath)
+	}
+	entries, err := os.ReadDir(cassDir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("expected 1 cassette file, got entries=%v err=%v", entries, err)
+	}
+	rawDisk, err := os.ReadFile(filepath.Join(cassDir, entries[0].Name()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawDisk), recSrv.AuthToken()) {
+		t.Fatalf("replaymodel AuthToken leaked into recorded cassette file on disk")
 	}
 }

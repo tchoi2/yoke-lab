@@ -2,7 +2,9 @@ package replaymodel
 
 import (
 	"bytes"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -36,6 +38,10 @@ type Config struct {
 	UpstreamURL string
 	CassetteDir string
 	HTTPClient  *http.Client
+	// AuthToken optionally specifies the per-server authentication token required
+	// on every HTTP request (via /t/<token>/... path prefix, Authorization: Bearer,
+	// or x-api-key header). When empty, Start generates a 256-bit random hex token.
+	AuthToken string
 }
 
 // RequestObservation records wire-level telemetry for every model request received.
@@ -80,7 +86,9 @@ type Server struct {
 	cfg        Config
 	ln         net.Listener
 	srv        *http.Server
+	origin     string
 	baseRoot   string
+	authToken  string
 	httpClient *http.Client
 
 	mu           sync.Mutex
@@ -107,8 +115,18 @@ func Start(cfg Config) (*Server, error) {
 		client = &http.Client{Timeout: 60 * time.Second}
 	}
 
+	authToken := strings.TrimSpace(cfg.AuthToken)
+	if authToken == "" {
+		var raw [32]byte
+		if _, err := rand.Read(raw[:]); err != nil {
+			return nil, fmt.Errorf("generate replaymodel auth token: %w", err)
+		}
+		authToken = hex.EncodeToString(raw[:])
+	}
+
 	s := &Server{
 		cfg:         cfg,
+		authToken:   authToken,
 		httpClient:  client,
 		prefixHits:  make(map[string]int),
 		cassettes:   make(map[string][]CassetteRecord),
@@ -126,7 +144,8 @@ func Start(cfg Config) (*Server, error) {
 		return nil, err
 	}
 	s.ln = ln
-	s.baseRoot = "http://" + ln.Addr().String()
+	s.origin = "http://" + ln.Addr().String()
+	s.baseRoot = s.origin + "/t/" + s.authToken
 	s.srv = &http.Server{Handler: s.Handler()}
 	go func() {
 		_ = s.srv.Serve(ln)
@@ -134,13 +153,26 @@ func Start(cfg Config) (*Server, error) {
 	return s, nil
 }
 
-// RootURL returns the server origin without /v1 (e.g. "http://127.0.0.1:<port>").
-// Suitable for ANTHROPIC_BASE_URL.
+// Origin returns the bare server origin without the authentication path prefix
+// (e.g. "http://127.0.0.1:<port>"). Requests to Origin require Authorization: Bearer
+// or x-api-key matching AuthToken().
+func (s *Server) Origin() string {
+	return s.origin
+}
+
+// AuthToken returns the per-instance secret token required on every request.
+func (s *Server) AuthToken() string {
+	return s.authToken
+}
+
+// RootURL returns the authenticated server root URL without /v1
+// (e.g. "http://127.0.0.1:<port>/t/<token>"). Suitable for ANTHROPIC_BASE_URL.
 func (s *Server) RootURL() string {
 	return s.baseRoot
 }
 
-// URL returns the OpenAI-compatible base URL including /v1 (e.g. "http://127.0.0.1:<port>/v1").
+// URL returns the authenticated OpenAI-compatible base URL including /v1
+// (e.g. "http://127.0.0.1:<port>/t/<token>/v1").
 func (s *Server) URL() string {
 	return s.baseRoot + "/v1"
 }
@@ -175,7 +207,8 @@ func (s *Server) ResetObservations() {
 	s.prefixHits = make(map[string]int)
 }
 
-// Handler returns the http.Handler serving all supported provider endpoints.
+// Handler returns the http.Handler serving all supported provider endpoints,
+// guarded by constant-time per-instance token authentication.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/models", s.handleModels)
@@ -183,7 +216,66 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/responses", s.handleResponses)
 	mux.HandleFunc("POST /v1/messages", s.handleAnthropicMessages)
 	mux.HandleFunc("POST /v1/messages/count_tokens", s.handleAnthropicCountTokens)
-	return mux
+	return s.authMiddleware(mux)
+}
+
+func constantTimeTokenEqual(cand, expected string) bool {
+	if expected == "" || cand == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(cand), []byte(expected)) == 1
+}
+
+func (s *Server) authMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.authToken == "" {
+			http.Error(w, "replaymodel: server auth token uninitialized", http.StatusInternalServerError)
+			return
+		}
+
+		// 1. Path-prefix capability token: /t/<token>/v1/...
+		// Strip the /t/<token> prefix before routing so downstream handlers,
+		// observations, cassettes, and upstream proxying never see the token.
+		if strings.HasPrefix(r.URL.Path, "/t/") {
+			rest := strings.TrimPrefix(r.URL.Path, "/t/")
+			cand, tail, ok := strings.Cut(rest, "/")
+			if ok && constantTimeTokenEqual(cand, s.authToken) {
+				if r.URL.RawPath != "" {
+					rawRest := strings.TrimPrefix(r.URL.RawPath, "/t/")
+					rawCand, _, rawOK := strings.Cut(rawRest, "/")
+					if !rawOK || !constantTimeTokenEqual(rawCand, s.authToken) {
+						http.Error(w, "replaymodel: unauthorized", http.StatusUnauthorized)
+						return
+					}
+				}
+				r2 := r.Clone(r.Context())
+				u2 := *r.URL
+				u2.Path = "/" + tail
+				u2.RawPath = ""
+				r2.URL = &u2
+				next.ServeHTTP(w, r2)
+				return
+			}
+			http.Error(w, "replaymodel: unauthorized", http.StatusUnauthorized)
+			return
+		}
+
+		// 2. Header authentication on bare origin: Authorization: Bearer <token> or x-api-key: <token>.
+		if auth := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(auth, "Bearer ") {
+			if constantTimeTokenEqual(strings.TrimSpace(strings.TrimPrefix(auth, "Bearer ")), s.authToken) {
+				next.ServeHTTP(w, r)
+				return
+			}
+		}
+		if apiKey := strings.TrimSpace(r.Header.Get("x-api-key")); apiKey != "" {
+			if constantTimeTokenEqual(apiKey, s.authToken) {
+				next.ServeHTTP(w, r)
+				return
+			}
+		}
+
+		http.Error(w, "replaymodel: unauthorized", http.StatusUnauthorized)
+	})
 }
 
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
@@ -1295,17 +1387,24 @@ func (s *Server) saveCassette(r *http.Request, reqBody []byte, status int, respH
 	seq := s.seq
 	s.mu.Unlock()
 
+	scrubToken := func(v string) string {
+		out := ScrubSecrets(v)
+		if s.authToken != "" {
+			out = strings.ReplaceAll(out, s.authToken, "[REDACTED]")
+		}
+		return out
+	}
 	rec := CassetteRecord{
 		Seq:             seq,
 		RecordedAt:      time.Now().UTC().Format(time.RFC3339Nano),
 		Method:          r.Method,
 		Path:            r.URL.Path,
-		RequestHash:     sha256Hex(r.URL.Path + "\n" + ScrubSecrets(string(reqBody))),
+		RequestHash:     sha256Hex(r.URL.Path + "\n" + scrubToken(string(reqBody))),
 		RequestHeaders:  ScrubHeaders(r.Header),
-		RequestBody:     ScrubSecrets(string(reqBody)),
+		RequestBody:     scrubToken(string(reqBody)),
 		StatusCode:      status,
 		ResponseHeaders: ScrubHeaders(respHeaders),
-		ResponseBody:    ScrubSecrets(string(respBody)),
+		ResponseBody:    scrubToken(string(respBody)),
 	}
 
 	if err := os.MkdirAll(s.cfg.CassetteDir, 0o700); err != nil {
