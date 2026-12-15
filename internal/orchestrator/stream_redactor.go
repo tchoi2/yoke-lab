@@ -445,18 +445,19 @@ func captureAuthTail(prev, line []byte) ([16]byte, uint8) {
 }
 
 func endsWithAuthKeywordWithTail(tail, curLine []byte) bool {
+	trimmed := bytes.TrimRight(curLine, " \t")
 	if len(tail) == 0 {
-		return endsWithSensitiveAuthKeywordBytes(curLine)
+		return endsWithSensitiveAuthKeywordBytes(trimmed)
 	}
-	if len(bytes.TrimRight(curLine, " \t")) == 0 {
+	if len(trimmed) == 0 {
 		return endsWithSensitiveAuthKeywordBytes(tail)
 	}
 	var combined [32]byte
-	if len(curLine) > len(combined)-len(tail) {
-		return endsWithSensitiveAuthKeywordBytes(curLine)
+	if len(trimmed) > len(combined)-len(tail) {
+		return endsWithSensitiveAuthKeywordBytes(trimmed)
 	}
 	n := copy(combined[:], tail)
-	n += copy(combined[n:], curLine)
+	n += copy(combined[n:], trimmed)
 	return endsWithSensitiveAuthKeywordBytes(combined[:n])
 }
 

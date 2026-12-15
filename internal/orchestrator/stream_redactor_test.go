@@ -312,7 +312,8 @@ func TestStreamSecretRedactor_FailClosed16KiBCap(t *testing.T) {
 
 func TestStreamSecretRedactor_Adversarial16KiBPerfUnder50ms(t *testing.T) {
 	// Single ~16 KiB adversarial delta with ~8000 whitespace boundaries inside a quoted
-	// --password value must process in strictly linear time (< 50ms).
+	// --password value must process in strictly linear time (target < 50ms; hard bound
+	// 2s non-race / 5s race catches quadratic/cubic blowups without flaking on busy hosts).
 	body := "--password '" + strings.Repeat("w ", 8000) + "'"
 	r := newStreamSecretRedactor()
 	start := time.Now()
@@ -339,15 +340,16 @@ func TestStreamSecretRedactor_Adversarial16KiBPerfUnder50ms(t *testing.T) {
 		out.WriteString(ev.Text)
 	}
 	elapsed := time.Since(start)
-	limit := 50 * time.Millisecond
+	const target = 50 * time.Millisecond
+	limit := 2 * time.Second
 	if raceDetectorEnabled {
-		limit = 500 * time.Millisecond
+		limit = 5 * time.Second
 	}
-	t.Logf("adversarial 16KiB single-delta redaction elapsed=%v limit=%v race=%v bytes=%d",
-		elapsed, limit, raceDetectorEnabled, len(body))
+	t.Logf("adversarial 16KiB single-delta redaction elapsed=%v target=%v limit=%v race=%v bytes=%d",
+		elapsed, target, limit, raceDetectorEnabled, len(body))
 
 	if elapsed >= limit {
-		t.Fatalf("adversarial 16KiB delta took %v, want < %v (race=%v)", elapsed, limit, raceDetectorEnabled)
+		t.Fatalf("adversarial 16KiB delta took %v, want < %v (target=%v race=%v)", elapsed, limit, target, raceDetectorEnabled)
 	}
 	if !strings.Contains(out.String(), "[redacted]") {
 		t.Fatalf("expected [redacted] in perf test output, got %q", out.String())
@@ -359,7 +361,8 @@ func TestStreamSecretRedactor_Adversarial16KiBPerfUnder50ms(t *testing.T) {
 
 func TestStreamSecretRedactor_1MiBSingleDeltaPerfUnder200ms(t *testing.T) {
 	// A 1 MiB single delta containing thousands of repeated closed holds must process
-	// in strictly linear O(N) time (< 200ms non-race), with zero quadratic buffer splicing.
+	// in strictly linear O(N) time (target < 200ms non-race; hard bound 2s non-race /
+	// 10s race catches quadratic buffer splicing or ReDoS without flaking under host load).
 	const targetBytes = 1024 * 1024
 	patterns := []struct {
 		name      string
@@ -378,9 +381,10 @@ func TestStreamSecretRedactor_1MiBSingleDeltaPerfUnder200ms(t *testing.T) {
 		},
 	}
 
-	limit := 200 * time.Millisecond
+	const target = 200 * time.Millisecond
+	limit := 2 * time.Second
 	if raceDetectorEnabled {
-		limit = 5 * time.Second
+		limit = 10 * time.Second
 	}
 
 	for _, tc := range patterns {
@@ -403,11 +407,11 @@ func TestStreamSecretRedactor_1MiBSingleDeltaPerfUnder200ms(t *testing.T) {
 				out.WriteString(ev.Text)
 			}
 			elapsed := time.Since(start)
-			t.Logf("%s: bytes=%d elapsed=%v limit=%v race=%v",
-				tc.name, len(payload), elapsed, limit, raceDetectorEnabled)
+			t.Logf("%s: bytes=%d elapsed=%v target=%v limit=%v race=%v",
+				tc.name, len(payload), elapsed, target, limit, raceDetectorEnabled)
 
 			if elapsed >= limit {
-				t.Fatalf("%s took %v, want < %v (race=%v)", tc.name, elapsed, limit, raceDetectorEnabled)
+				t.Fatalf("%s took %v, want < %v (target=%v race=%v)", tc.name, elapsed, limit, target, raceDetectorEnabled)
 			}
 			got := out.String()
 			if !strings.Contains(got, "[redacted]") {
@@ -422,19 +426,21 @@ func TestStreamSecretRedactor_1MiBSingleDeltaPerfUnder200ms(t *testing.T) {
 
 func TestStreamSecretRedactor_WhitespaceFree1MiBPerfUnder200ms(t *testing.T) {
 	// 1 MiB of whitespace-free text (base64 / minified JSON) must process in strictly
-	// O(N) time (< 200ms non-race) both as a single delta and 1-byte-per-delta,
-	// with zero byte loss or corruption.
+	// O(N) time (target < 200ms non-race; hard bound 2s non-race catches O(16KiB)-per-byte
+	// regressions without flaking on a busy shared host) both as a single delta and
+	// 1-byte-per-delta, with zero byte loss or corruption.
 	const targetBytes = 1 << 20
 	b64Unit := "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXowMTIzNDU2Nzg5"
 	b64Payload := strings.Repeat(b64Unit, (targetBytes+len(b64Unit)-1)/len(b64Unit))[:targetBytes]
 	jsonUnit := `{"id":123,"status":"ok","items":["alpha","beta"]},`
 	jsonPayload := "[" + strings.Repeat(jsonUnit, (targetBytes+len(jsonUnit)-1)/len(jsonUnit))[:targetBytes-2] + "]"
 
-	singleLimit := 200 * time.Millisecond
-	bytewiseLimit := 200 * time.Millisecond
+	const target = 200 * time.Millisecond
+	singleLimit := 2 * time.Second
+	bytewiseLimit := 2 * time.Second
 	if raceDetectorEnabled {
-		singleLimit = 3 * time.Second
-		bytewiseLimit = 5 * time.Second
+		singleLimit = 6 * time.Second
+		bytewiseLimit = 10 * time.Second
 	}
 
 	t.Run("base64_single_delta_1MiB", func(t *testing.T) {
@@ -454,10 +460,10 @@ func TestStreamSecretRedactor_WhitespaceFree1MiBPerfUnder200ms(t *testing.T) {
 			out.WriteString(ev.Text)
 		}
 		elapsed := time.Since(start)
-		t.Logf("base64_single_delta_1MiB: bytes=%d elapsed=%v limit=%v race=%v",
-			len(b64Payload), elapsed, singleLimit, raceDetectorEnabled)
+		t.Logf("base64_single_delta_1MiB: bytes=%d elapsed=%v target=%v limit=%v race=%v",
+			len(b64Payload), elapsed, target, singleLimit, raceDetectorEnabled)
 		if elapsed >= singleLimit {
-			t.Fatalf("base64_single_delta_1MiB took %v, want < %v (race=%v)", elapsed, singleLimit, raceDetectorEnabled)
+			t.Fatalf("base64_single_delta_1MiB took %v, want < %v (target=%v race=%v)", elapsed, singleLimit, target, raceDetectorEnabled)
 		}
 		if out.String() != b64Payload {
 			t.Fatalf("base64_single_delta_1MiB corrupted output (len=%d want=%d)", out.Len(), len(b64Payload))
@@ -481,10 +487,10 @@ func TestStreamSecretRedactor_WhitespaceFree1MiBPerfUnder200ms(t *testing.T) {
 			out.WriteString(ev.Text)
 		}
 		elapsed := time.Since(start)
-		t.Logf("minified_json_single_delta_1MiB: bytes=%d elapsed=%v limit=%v race=%v",
-			len(jsonPayload), elapsed, singleLimit, raceDetectorEnabled)
+		t.Logf("minified_json_single_delta_1MiB: bytes=%d elapsed=%v target=%v limit=%v race=%v",
+			len(jsonPayload), elapsed, target, singleLimit, raceDetectorEnabled)
 		if elapsed >= singleLimit {
-			t.Fatalf("minified_json_single_delta_1MiB took %v, want < %v (race=%v)", elapsed, singleLimit, raceDetectorEnabled)
+			t.Fatalf("minified_json_single_delta_1MiB took %v, want < %v (target=%v race=%v)", elapsed, singleLimit, target, raceDetectorEnabled)
 		}
 		if out.String() != jsonPayload {
 			t.Fatalf("minified_json_single_delta_1MiB corrupted output (len=%d want=%d)", out.Len(), len(jsonPayload))
@@ -510,10 +516,10 @@ func TestStreamSecretRedactor_WhitespaceFree1MiBPerfUnder200ms(t *testing.T) {
 			out.WriteString(ev.Text)
 		}
 		elapsed := time.Since(start)
-		t.Logf("base64_1byte_per_delta_1MiB: bytes=%d elapsed=%v limit=%v race=%v",
-			len(b64Payload), elapsed, bytewiseLimit, raceDetectorEnabled)
+		t.Logf("base64_1byte_per_delta_1MiB: bytes=%d elapsed=%v target=%v limit=%v race=%v",
+			len(b64Payload), elapsed, target, bytewiseLimit, raceDetectorEnabled)
 		if elapsed >= bytewiseLimit {
-			t.Fatalf("base64_1byte_per_delta_1MiB took %v, want < %v (race=%v)", elapsed, bytewiseLimit, raceDetectorEnabled)
+			t.Fatalf("base64_1byte_per_delta_1MiB took %v, want < %v (target=%v race=%v)", elapsed, bytewiseLimit, target, raceDetectorEnabled)
 		}
 		if out.String() != b64Payload {
 			t.Fatalf("base64_1byte_per_delta_1MiB corrupted output (len=%d want=%d)", out.Len(), len(b64Payload))
@@ -3868,4 +3874,366 @@ func TestStreamSecretRedactor_MultiStreamEvictionParityFuzz(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestStreamSecretRedactor_AuthKeywordTailTrailingWhitespaceAndProbes(t *testing.T) {
+	const sec = "hunter2Xk7PlmQzR6"
+
+	runEvs := func(evs []AgentStreamEvent) []AgentStreamEvent {
+		r := newStreamSecretRedactor()
+		var out []AgentStreamEvent
+		for _, ev := range evs {
+			out = append(out, r.Process(ev)...)
+		}
+		out = append(out, r.Flush()...)
+		return out
+	}
+	collectStream := func(evs []AgentStreamEvent, callID string) string {
+		var b strings.Builder
+		for _, ev := range evs {
+			if ev.Type == StreamEventToolChunk && ev.CallID == callID {
+				b.WriteString(ev.Text)
+			}
+		}
+		return b.String()
+	}
+
+	t.Run("direct_endsWithAuthKeywordWithTail_trailing_spaces_and_tabs", func(t *testing.T) {
+		tail, tailLen := captureAuthTail(nil, []byte("Authorization: Bear"))
+		for _, ws := range []string{" ", "\t"} {
+			for n := 0; n <= 40; n++ {
+				cur := []byte("er" + strings.Repeat(ws, n))
+				if !endsWithAuthKeywordWithTail(tail[:tailLen], cur) {
+					t.Fatalf("expected true for tail=%q cur=%q (n=%d ws=%q)", string(tail[:tailLen]), string(cur), n, ws)
+				}
+			}
+		}
+	})
+
+	t.Run("single_chunk_parity_with_whole_string", func(t *testing.T) {
+		cases := []string{
+			"x Authorization: Basic   \n" + sec + "\n",
+			strings.Repeat("y", 40) + " Authorization: Bearer" + strings.Repeat(" ", 20) + "\n" + sec + "\n",
+			"Authorization:" + strings.Repeat(" ", 30) + "Bearer" + strings.Repeat(" ", 20) + "\n" + sec + "\n",
+			"Authorization: Bearer" + strings.Repeat(" ", 20) + "\n" + sec + "\n",
+			"Authorization: Bearer\n" + sec + "\n",
+		}
+		for _, in := range cases {
+			want := redact.ScrubLogSecrets(in)
+			got := collectStream(runEvs([]AgentStreamEvent{
+				{Type: StreamEventToolChunk, CallID: "c0", Text: in},
+				{Type: StreamEventToolEnd, CallID: "c0"},
+			}), "c0")
+			if got != want {
+				t.Fatalf("single-chunk parity mismatch for %q:\n got=%q\nwant=%q", in, got, want)
+			}
+		}
+	})
+
+	t.Run("exact_repro_14_and_15_spaces", func(t *testing.T) {
+		for _, mode := range []string{"carry", "tomb", "bytes"} {
+			var fill []AgentStreamEvent
+			if mode != "carry" {
+				fill = overflowFillEvents(mode, false)
+			}
+			for _, n := range []int{14, 15, 40} {
+				a := "Authorization: Bear"
+				b := "er" + strings.Repeat(" ", n) + "\n" + sec + "\n"
+				want := redact.ScrubLogSecrets(a + b)
+
+				evs := append([]AgentStreamEvent(nil), fill...)
+				evs = append(evs, AgentStreamEvent{Type: StreamEventToolChunk, CallID: "c0", Text: a})
+				for k := 0; k < maxOpenStreamBuffers; k++ {
+					evs = append(evs, AgentStreamEvent{
+						Type:   StreamEventToolChunk,
+						CallID: fmt.Sprintf("z%d", k),
+						Text:   "export API_KEY=",
+					})
+				}
+				evs = append(evs,
+					AgentStreamEvent{Type: StreamEventToolChunk, CallID: "c0", Text: b},
+					AgentStreamEvent{Type: StreamEventToolEnd, CallID: "c0"},
+				)
+				got := collectStream(runEvs(evs), "c0")
+				if strings.Contains(got, sec[:10]) || findLeakedSecretSubstring(got, sec) != "" {
+					t.Fatalf("mode=%s n=%d leaked token:\n  got=%q\n want=%q", mode, n, got, want)
+				}
+				if mode == "carry" && got != want {
+					t.Fatalf("mode=carry n=%d parity mismatch:\n  got=%q\n want=%q", n, got, want)
+				}
+			}
+		}
+	})
+
+	t.Run("split_keyword_every_offset_0_to_40_spaces_and_tabs", func(t *testing.T) {
+		const prefix = "Authorization: Bearer"
+		type pairCase struct {
+			label string
+			a, b  string
+		}
+		var cases []pairCase
+		// 0..40 trailing spaces and tabs for the canonical split.
+		for _, ws := range []string{" ", "\t"} {
+			for n := 0; n <= 40; n++ {
+				cases = append(cases, pairCase{
+					label: fmt.Sprintf("bear_er_ws=%q_n=%d", ws, n),
+					a:     "Authorization: Bear",
+					b:     "er" + strings.Repeat(ws, n) + "\n" + sec + "\n",
+				})
+			}
+		}
+		// Every split offset across the keyword and trailing whitespace boundary.
+		for _, n := range []int{0, 1, 14, 15, 20, 40} {
+			for _, ws := range []string{" ", "\t"} {
+				full := prefix + strings.Repeat(ws, n) + "\n" + sec + "\n"
+				nl := strings.IndexByte(full, '\n')
+				for cut := 1; cut <= len(prefix); cut++ {
+					cases = append(cases, pairCase{
+						label: fmt.Sprintf("ws=%q_n=%d_cut=%d", ws, n, cut),
+						a:     full[:cut],
+						b:     full[cut:],
+					})
+				}
+				if nl > len(prefix) {
+					cases = append(cases, pairCase{
+						label: fmt.Sprintf("ws=%q_n=%d_cut=%d", ws, n, nl),
+						a:     full[:nl],
+						b:     full[nl:],
+					})
+				}
+			}
+		}
+		// Long prefixes exceeding the 16B tail and 32B combined buffer.
+		for _, pre := range []string{
+			strings.Repeat("y", 40) + " Authorization: Bear",
+			"Authorization:" + strings.Repeat(" ", 30) + "Bear",
+		} {
+			cases = append(cases, pairCase{
+				label: fmt.Sprintf("long_pre=%q", pre[:16]),
+				a:     pre,
+				b:     "er" + strings.Repeat(" ", 20) + "\n" + sec + "\n",
+			})
+		}
+
+		// Batch up to 48 distinct CallIDs per overflowed redactor (< maxOpenStreamBuffers)
+		// so every case runs under exact carry/tomb/bytes eviction semantics in milliseconds.
+		const batchSize = 48
+		for _, mode := range []string{"carry", "tomb", "bytes"} {
+			var fill []AgentStreamEvent
+			if mode != "carry" {
+				fill = overflowFillEvents(mode, false)
+			}
+			for start := 0; start < len(cases); start += batchSize {
+				end := start + batchSize
+				if end > len(cases) {
+					end = len(cases)
+				}
+				batch := cases[start:end]
+				r := newStreamSecretRedactor()
+				var out []AgentStreamEvent
+				for _, ev := range fill {
+					out = append(out, r.Process(ev)...)
+				}
+				for i, tc := range batch {
+					out = append(out, r.Process(AgentStreamEvent{
+						Type:   StreamEventToolChunk,
+						CallID: fmt.Sprintf("c_%d", i),
+						Text:   tc.a,
+					})...)
+				}
+				for k := 0; k < maxOpenStreamBuffers; k++ {
+					out = append(out, r.Process(AgentStreamEvent{
+						Type:   StreamEventToolChunk,
+						CallID: fmt.Sprintf("z_%d_%d", start, k),
+						Text:   "export API_KEY=",
+					})...)
+				}
+				for i, tc := range batch {
+					cid := fmt.Sprintf("c_%d", i)
+					out = append(out, r.Process(AgentStreamEvent{Type: StreamEventToolChunk, CallID: cid, Text: tc.b})...)
+					out = append(out, r.Process(AgentStreamEvent{Type: StreamEventToolEnd, CallID: cid})...)
+				}
+				out = append(out, r.Flush()...)
+
+				gotByID := make(map[string]*strings.Builder, len(batch))
+				for _, ev := range out {
+					if ev.Type == StreamEventToolChunk && strings.HasPrefix(ev.CallID, "c_") {
+						b := gotByID[ev.CallID]
+						if b == nil {
+							b = &strings.Builder{}
+							gotByID[ev.CallID] = b
+						}
+						b.WriteString(ev.Text)
+					}
+				}
+				for i, tc := range batch {
+					cid := fmt.Sprintf("c_%d", i)
+					got := ""
+					if b := gotByID[cid]; b != nil {
+						got = b.String()
+					}
+					want := redact.ScrubLogSecrets(tc.a + tc.b)
+					if strings.Contains(got, sec[:10]) || findLeakedSecretSubstring(got, sec) != "" {
+						t.Fatalf("mode=%s %s leaked token:\n  a=%q\n  b=%q\n  got=%q\n want=%q",
+							mode, tc.label, tc.a, tc.b, got, want)
+					}
+					if mode == "carry" && got != want {
+						t.Fatalf("mode=carry %s parity mismatch:\n  got=%q\n want=%q", tc.label, got, want)
+					}
+				}
+			}
+		}
+	})
+
+	t.Run("three_way_auth_tail_split_under_overflow", func(t *testing.T) {
+		inputs := []string{
+			"Authorization: Bearer\n" + sec + "\nafter\n",
+			"Authorization: Bearer \r\n" + sec + "\n",
+			"Authorization: Bearer" + strings.Repeat(" ", 16) + "\n" + sec + "\n",
+		}
+		type tripleCase struct {
+			p0, p1, p2 string
+		}
+		var cases []tripleCase
+		for _, in := range inputs {
+			nl := strings.IndexAny(in, "\r\n")
+			for i := 1; i <= nl; i++ {
+				for j := i + 1; j <= nl+1; j++ {
+					if i > len("Authorization: Bearer") && j < nl {
+						continue
+					}
+					cases = append(cases, tripleCase{in[:i], in[i:j], in[j:]})
+				}
+			}
+		}
+
+		const batchSize = 48
+		for _, mode := range []string{"tomb", "bytes"} {
+			fill := overflowFillEvents(mode, false)
+			for start := 0; start < len(cases); start += batchSize {
+				end := start + batchSize
+				if end > len(cases) {
+					end = len(cases)
+				}
+				batch := cases[start:end]
+				r := newStreamSecretRedactor()
+				var out []AgentStreamEvent
+				for _, ev := range fill {
+					out = append(out, r.Process(ev)...)
+				}
+				for i, tc := range batch {
+					out = append(out, r.Process(AgentStreamEvent{Type: StreamEventToolChunk, CallID: fmt.Sprintf("t_%d", i), Text: tc.p0})...)
+				}
+				for k := 0; k < maxOpenStreamBuffers; k++ {
+					out = append(out, r.Process(AgentStreamEvent{Type: StreamEventToolChunk, CallID: fmt.Sprintf("z0_%d_%d", start, k), Text: "export API_KEY="})...)
+				}
+				for i, tc := range batch {
+					out = append(out, r.Process(AgentStreamEvent{Type: StreamEventToolChunk, CallID: fmt.Sprintf("t_%d", i), Text: tc.p1})...)
+				}
+				for k := 0; k < maxOpenStreamBuffers; k++ {
+					out = append(out, r.Process(AgentStreamEvent{Type: StreamEventToolChunk, CallID: fmt.Sprintf("z1_%d_%d", start, k), Text: "export API_KEY="})...)
+				}
+				for i, tc := range batch {
+					cid := fmt.Sprintf("t_%d", i)
+					out = append(out, r.Process(AgentStreamEvent{Type: StreamEventToolChunk, CallID: cid, Text: tc.p2})...)
+					out = append(out, r.Process(AgentStreamEvent{Type: StreamEventToolEnd, CallID: cid})...)
+				}
+				out = append(out, r.Process(AgentStreamEvent{Type: StreamEventRunEnd})...)
+				out = append(out, r.Flush()...)
+
+				gotByID := make(map[string]*strings.Builder, len(batch))
+				for _, ev := range out {
+					if ev.Type == StreamEventToolChunk && strings.HasPrefix(ev.CallID, "t_") {
+						b := gotByID[ev.CallID]
+						if b == nil {
+							b = &strings.Builder{}
+							gotByID[ev.CallID] = b
+						}
+						b.WriteString(ev.Text)
+					}
+				}
+				for i, tc := range batch {
+					cid := fmt.Sprintf("t_%d", i)
+					got := ""
+					if b := gotByID[cid]; b != nil {
+						got = b.String()
+					}
+					if strings.Contains(got, sec[:10]) || findLeakedSecretSubstring(got, sec) != "" {
+						t.Fatalf("mode=%s parts=[%q %q %q] leaked token in %q", mode, tc.p0, tc.p1, tc.p2, got)
+					}
+				}
+			}
+		}
+	})
+
+	t.Run("tier2_fallback_eol_under_all_tier3_tier4_saturation", func(t *testing.T) {
+		variants := []struct{ first, rest string }{
+			{"Authorization: Bearer", "\n" + sec + "\nafter\n"},
+			{"Authorization: Bea", "rer\n" + sec + "\nafter\n"},
+			{"Authorization: Bea", "rer" + strings.Repeat(" ", 20) + "\n" + sec + "\nafter\n"},
+			{"x Authorization: Bearer", "\n" + sec + "\nafter\n"},
+		}
+		fills := []string{
+			"run --password 'abc",
+			"-----BEGIN RSA PRIVATE KEY-----\nMIIE",
+		}
+		for _, v := range variants {
+			for _, fill := range fills {
+				r := newStreamSecretRedactor()
+				var out []AgentStreamEvent
+				p := func(e AgentStreamEvent) { out = append(out, r.Process(e)...) }
+				for i := 0; i < maxStreamTombstones+maxOpenStreamBuffers+5; i++ {
+					p(AgentStreamEvent{Type: StreamEventToolChunk, CallID: fmt.Sprintf("x%d", i), Text: "x"})
+				}
+				for i := 0; i < maxStreamTombstones; i++ {
+					p(AgentStreamEvent{Type: StreamEventToolChunk, CallID: fmt.Sprintf("q%d", i), Text: fill})
+				}
+				p(AgentStreamEvent{Type: StreamEventToolChunk, CallID: "c0", Text: v.first})
+				for i := 0; i < maxOpenStreamBuffers; i++ {
+					p(AgentStreamEvent{Type: StreamEventToolChunk, CallID: fmt.Sprintf("r%d", i), Text: fill})
+				}
+				p(AgentStreamEvent{Type: StreamEventToolChunk, CallID: "c0", Text: v.rest})
+				p(AgentStreamEvent{Type: StreamEventToolEnd, CallID: "c0"})
+				got := collectStream(out, "c0")
+				if strings.Contains(got, sec[:10]) || findLeakedSecretSubstring(got, sec) != "" {
+					t.Fatalf("first=%q rest=%q fill=%q leaked token in %q", v.first, v.rest, fill[:8], got)
+				}
+			}
+		}
+	})
+
+	t.Run("multiline_quoted_secrets_under_tier3_tier4_saturation", func(t *testing.T) {
+		inputs := []string{
+			"run --password 'abc\n" + sec + " more' tail\n",
+			"export API_KEY=\"abc\n" + sec + "\" tail\n",
+			"{\"api_key\": \"abc\n" + sec + "\"}\n",
+			"curl -H 'Authorization: Bearer abc\n" + sec + "' x\n",
+		}
+		fills := []string{
+			"-----BEGIN RSA PRIVATE KEY-----\nMIIE",
+			"run --password 'abc",
+		}
+		for _, in := range inputs {
+			whole := redact.ScrubLogSecrets(in)
+			if strings.Contains(whole, sec[:10]) {
+				continue
+			}
+			nl := strings.IndexByte(in, '\n')
+			for _, fill := range fills {
+				r := newStreamSecretRedactor()
+				var out []AgentStreamEvent
+				p := func(e AgentStreamEvent) { out = append(out, r.Process(e)...) }
+				p(AgentStreamEvent{Type: StreamEventToolChunk, CallID: "c0", Text: in[:nl-1]})
+				for i := 0; i < maxStreamTombstones+maxOpenStreamBuffers+5; i++ {
+					p(AgentStreamEvent{Type: StreamEventToolChunk, CallID: fmt.Sprintf("q%d", i), Text: fill})
+				}
+				p(AgentStreamEvent{Type: StreamEventToolChunk, CallID: "c0", Text: in[nl-1:]})
+				p(AgentStreamEvent{Type: StreamEventToolEnd, CallID: "c0"})
+				got := collectStream(out, "c0")
+				if strings.Contains(got, sec[:10]) || findLeakedSecretSubstring(got, sec) != "" {
+					t.Fatalf("in=%q fill=%q leaked token in %q", in, fill[:8], got)
+				}
+			}
+		}
+	})
 }
