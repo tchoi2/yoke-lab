@@ -46,7 +46,7 @@ func TestAPISocketAndWebSecurityGuards(t *testing.T) {
 	t.Setenv("YOKE_HOME", tmp)
 	cfg := config.Default()
 	cfg.DataDir = filepath.Join(tmp, "data")
-	cfg.SocketPath = filepath.Join(tmp, "api.sock")
+	cfg.SocketPath = filepath.Join(tmp, "s", "api.sock")
 
 	ds, err := store.OpenDaemonStore(cfg.DaemonDBPath())
 	if err != nil {
@@ -387,7 +387,7 @@ func TestApprovalsResolveOverTCPRequiresBearerEvenOnLoopback(t *testing.T) {
 
 		cfg := config.Default()
 		cfg.DataDir = filepath.Join(tmp, "data")
-		cfg.SocketPath = filepath.Join(tmp, "api.sock")
+		cfg.SocketPath = filepath.Join(tmp, "s", "api.sock")
 		cfg.ListenAddr = "127.0.0.1:7070"
 		cfg.AuthToken = authToken
 
@@ -652,7 +652,7 @@ func TestModelSelectOptgroupsForLargeGatewayCatalog(t *testing.T) {
 
 	cfg := config.Default()
 	cfg.DataDir = filepath.Join(tmp, "data")
-	cfg.SocketPath = filepath.Join(tmp, "api.sock")
+	cfg.SocketPath = filepath.Join(tmp, "s", "api.sock")
 
 	ds, err := store.OpenDaemonStore(cfg.DaemonDBPath())
 	if err != nil {

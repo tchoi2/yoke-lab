@@ -1763,6 +1763,9 @@ func (s *GitWorktreeStore) captureSnapshot(ctx context.Context, ws *workspaceRec
 // the Zone 1 private object store (<privateGitDir>/info/yoke-source-exclude) so
 // historical --at-turn exports can still evaluate repository-local exclude rules
 // even if the live worktree or its .git directory is later removed.
+// If .git/info/exclude is a symlink, non-regular file, or unreadable, this skips
+// writing the snapshot rather than writing an empty file so a later gone-WorkDir
+// export fails closed.
 func snapshotSourceInfoExclude(gitCommonDir, gitDir, privateGitDir string) {
 	if strings.TrimSpace(privateGitDir) == "" {
 		return
@@ -1776,10 +1779,21 @@ func snapshotSourceInfoExclude(gitCommonDir, gitDir, privateGitDir string) {
 	}
 	var data []byte
 	src := filepath.Join(baseGitDir, "info", "exclude")
-	if fi, err := os.Lstat(src); err == nil && fi.Mode().IsRegular() {
-		if b, rerr := os.ReadFile(src); rerr == nil {
-			data = b
+	fi, err := os.Lstat(src)
+	switch {
+	case os.IsNotExist(err):
+		// Source repository genuinely has no .git/info/exclude file.
+		data = nil
+	case err != nil:
+		return
+	case !fi.Mode().IsRegular():
+		return
+	default:
+		b, rerr := os.ReadFile(src)
+		if rerr != nil {
+			return
 		}
+		data = b
 	}
 	dstInfo := filepath.Join(privateGitDir, "info")
 	if err := os.MkdirAll(dstInfo, 0o700); err != nil {

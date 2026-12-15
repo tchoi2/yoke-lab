@@ -159,7 +159,7 @@ func TestAgentRewindHTTPEndpointsAndExactTargetEnforcement(t *testing.T) {
 		}
 	}
 
-	srv := NewServer(mgr, filepath.Join(tmp, "api.sock"))
+	srv := NewServer(mgr, filepath.Join(tmp, "s", "api.sock"))
 	srv.SetOrchestrator(orch)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
@@ -256,7 +256,7 @@ func TestAgentRewindHTTPEndpointsAndExactTargetEnforcement(t *testing.T) {
 		t.Fatalf("StartUnixSocket: %v", err)
 	}
 	defer func() { _ = srv.Close() }()
-	udsCli := NewClient(filepath.Join(tmp, "api.sock"))
+	udsCli := NewClient(filepath.Join(tmp, "s", "api.sock"))
 
 	undoRes, err := udsCli.UndoRewindAgent(ctx, agentID, orchestrator.UndoRewindRequest{
 		Actor: "spoofed-uds-admin",

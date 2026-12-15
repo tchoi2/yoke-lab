@@ -32,10 +32,15 @@ func buildTestYokeBinary(t *testing.T) string {
 
 func makeIsolatedSocketPath(t *testing.T, name string) string {
 	t.Helper()
-	sock := filepath.Join(t.TempDir(), name)
-	// Keep Unix domain socket paths safely below Linux's 108-byte sun_path limit.
-	if len(sock) < 95 {
-		return sock
+	dir := filepath.Join(t.TempDir(), "s")
+	if len(filepath.Join(dir, name)) < 95 {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatalf("Mkdir: %v", err)
+		}
+		if err := os.Chmod(dir, 0o700); err != nil {
+			t.Fatalf("Chmod: %v", err)
+		}
+		return filepath.Join(dir, name)
 	}
 	shortDir, err := os.MkdirTemp("/tmp", "yoke-vp-*")
 	if err != nil {

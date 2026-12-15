@@ -81,6 +81,7 @@ type Server struct {
 	listener      net.Listener
 	boundSockPath string
 	boundSockInfo os.FileInfo
+	sockLock      *socketLock
 
 	accepted             atomic.Int64
 	deduplicated         atomic.Int64
@@ -190,80 +191,107 @@ func (s *Server) StartUnixSocket() error {
 	}
 
 	dir := filepath.Dir(absSock)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("c9ingest: mkdir %s: %w", dir, err)
+	if err := ensurePrivateSocketDir(dir); err != nil {
+		return err
 	}
-	realDir, rerr := filepath.EvalSymlinks(dir)
-	if rerr != nil {
-		return fmt.Errorf("c9ingest: resolve socket dir %s: %w", dir, rerr)
+
+	// Reject obvious control-plane path collisions before touching any lock or socket file.
+	checkCPCollision := func(existingFI os.FileInfo) error {
+		cp := strings.TrimSpace(rawCPPath)
+		if cp == "" {
+			return nil
+		}
+		absCP, cerr := filepath.Abs(cp)
+		if cerr != nil {
+			return nil
+		}
+		absCP = filepath.Clean(absCP)
+		cpCanonical := absCP
+		if rp, err := filepath.EvalSymlinks(absCP); err == nil && rp != "" {
+			cpCanonical = filepath.Clean(rp)
+		} else if rd, err := filepath.EvalSymlinks(filepath.Dir(absCP)); err == nil && rd != "" {
+			cpCanonical = filepath.Join(filepath.Clean(rd), filepath.Base(absCP))
+		}
+		if absSock == absCP || absSock == cpCanonical {
+			return fmt.Errorf("c9ingest: ingest socket %q must be separate from control-plane socket %q", absSock, cp)
+		}
+		if existingFI != nil {
+			if cpFI, serr := os.Stat(absCP); serr == nil && os.SameFile(existingFI, cpFI) {
+				return fmt.Errorf("c9ingest: ingest socket %q shares inode with control-plane socket %q", absSock, cp)
+			}
+			if cpFI, serr := os.Lstat(absCP); serr == nil && os.SameFile(existingFI, cpFI) {
+				return fmt.Errorf("c9ingest: ingest socket %q shares inode with control-plane socket %q", absSock, cp)
+			}
+		}
+		return nil
 	}
-	if filepath.Clean(realDir) != dir {
-		return fmt.Errorf("c9ingest: refusing symlinked ancestor directory %q (resolves to %q)", dir, realDir)
+	if err := checkCPCollision(nil); err != nil {
+		return err
 	}
-	_ = os.Chmod(dir, 0o700)
+
+	sockLock, err := acquireSocketLock(absSock)
+	if err != nil {
+		return err
+	}
+	releaseLockOnErr := func() {
+		if sockLock != nil {
+			_ = sockLock.Close()
+			sockLock = nil
+		}
+	}
 
 	existingFI, lerr := os.Lstat(absSock)
 	if lerr == nil {
 		if existingFI.Mode()&os.ModeSymlink != 0 {
+			releaseLockOnErr()
 			return fmt.Errorf("c9ingest: refusing symlink socket path %q", absSock)
 		}
 		if existingFI.Mode()&os.ModeSocket == 0 {
+			releaseLockOnErr()
 			return fmt.Errorf("c9ingest: refusing to overwrite non-socket path %q", absSock)
 		}
-	}
-
-	if cp := strings.TrimSpace(rawCPPath); cp != "" {
-		if absCP, cerr := filepath.Abs(cp); cerr == nil {
-			absCP = filepath.Clean(absCP)
-			cpCanonical := absCP
-			if rp, err := filepath.EvalSymlinks(absCP); err == nil && rp != "" {
-				cpCanonical = filepath.Clean(rp)
-			} else if rd, err := filepath.EvalSymlinks(filepath.Dir(absCP)); err == nil && rd != "" {
-				cpCanonical = filepath.Join(filepath.Clean(rd), filepath.Base(absCP))
-			}
-			if absSock == absCP || absSock == cpCanonical {
-				return fmt.Errorf("c9ingest: ingest socket %q must be separate from control-plane socket %q", absSock, cp)
-			}
-			if existingFI != nil {
-				if cpFI, serr := os.Stat(absCP); serr == nil && os.SameFile(existingFI, cpFI) {
-					return fmt.Errorf("c9ingest: ingest socket %q shares inode with control-plane socket %q", absSock, cp)
-				}
-				if cpFI, serr := os.Lstat(absCP); serr == nil && os.SameFile(existingFI, cpFI) {
-					return fmt.Errorf("c9ingest: ingest socket %q shares inode with control-plane socket %q", absSock, cp)
-				}
-			}
+		if err := checkCPCollision(existingFI); err != nil {
+			releaseLockOnErr()
+			return err
 		}
-	}
-
-	if lerr == nil {
 		conn, dialErr := net.DialTimeout("unix", absSock, 500*time.Millisecond)
 		if dialErr == nil {
 			_ = conn.Close()
+			releaseLockOnErr()
 			return fmt.Errorf("c9ingest: unix socket %q is already active (another listener is running)", absSock)
 		}
 		if !errors.Is(dialErr, syscall.ECONNREFUSED) && !errors.Is(dialErr, syscall.ENOENT) && !os.IsNotExist(dialErr) {
+			releaseLockOnErr()
 			return fmt.Errorf("c9ingest: probe existing socket %q: %w", absSock, dialErr)
 		}
 		if err := os.Remove(absSock); err != nil && !os.IsNotExist(err) {
+			releaseLockOnErr()
 			return fmt.Errorf("c9ingest: remove stale socket %q: %w", absSock, err)
 		}
+	} else if !os.IsNotExist(lerr) {
+		releaseLockOnErr()
+		return fmt.Errorf("c9ingest: stat socket %q: %w", absSock, lerr)
 	}
 
-	ln, err := net.Listen("unix", absSock)
+	ln, err := listenUnixPrivate(absSock)
 	if err != nil {
+		releaseLockOnErr()
 		return fmt.Errorf("c9ingest: listen unix %s: %w", absSock, err)
 	}
 	if ul, ok := ln.(*net.UnixListener); ok {
 		ul.SetUnlinkOnClose(false)
 	}
 	if err := os.Chmod(absSock, 0o600); err != nil {
-		_ = ln.Close()
 		_ = os.Remove(absSock)
+		_ = ln.Close()
+		releaseLockOnErr()
 		return fmt.Errorf("c9ingest: chmod 0600 %s: %w", absSock, err)
 	}
 	boundFI, statErr := os.Lstat(absSock)
 	if statErr != nil {
+		_ = os.Remove(absSock)
 		_ = ln.Close()
+		releaseLockOnErr()
 		return fmt.Errorf("c9ingest: stat bound socket %s: %w", absSock, statErr)
 	}
 
@@ -272,6 +300,7 @@ func (s *Server) StartUnixSocket() error {
 	s.listener = ln
 	s.boundSockPath = absSock
 	s.boundSockInfo = boundFI
+	s.sockLock = sockLock
 	s.mu.Unlock()
 
 	go func() {
@@ -307,11 +336,20 @@ func (s *Server) Close() error {
 	ln := s.listener
 	boundPath := s.boundSockPath
 	boundFI := s.boundSockInfo
+	sockLock := s.sockLock
 	s.listener = nil
 	s.boundSockPath = ""
 	s.boundSockInfo = nil
+	s.sockLock = nil
 	s.mu.Unlock()
 
+	// Check inode identity and unlink while still listening and holding sockLock so
+	// no racing listener can replace the path before Remove runs.
+	if boundPath != "" && boundFI != nil {
+		if curFI, err := os.Lstat(boundPath); err == nil && curFI.Mode()&os.ModeSocket != 0 && os.SameFile(boundFI, curFI) {
+			_ = os.Remove(boundPath)
+		}
+	}
 	var firstErr error
 	if srv != nil {
 		if err := srv.Close(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -321,10 +359,10 @@ func (s *Server) Close() error {
 	if ln != nil {
 		_ = ln.Close()
 	}
-	if boundPath != "" && boundFI != nil {
-		if curFI, err := os.Lstat(boundPath); err == nil && curFI.Mode()&os.ModeSocket != 0 && os.SameFile(boundFI, curFI) {
-			_ = os.Remove(boundPath)
-		}
+	if sockLock != nil {
+		_ = sockLock.Close()
+	}
+	if boundPath != "" {
 		removeEmptyInstDir(boundPath)
 	}
 	return firstErr

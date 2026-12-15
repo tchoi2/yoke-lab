@@ -141,7 +141,7 @@ func TestRedTeam_C9Ingest_AckSeqFIFOEvictionReplayBypass(t *testing.T) {
 // committing events (and keepalives) and return 403 Forbidden with 0 events stored.
 func TestRedTeam_C9Ingest_InFlightRevocationTOCTOU(t *testing.T) {
 	dir := t.TempDir()
-	sock := filepath.Join(dir, "ingest.sock")
+	sock := filepath.Join(dir, "s", "ingest.sock")
 	spy := &spyRecorder{}
 	srv := NewServer(Config{
 		SocketPath: sock,
@@ -258,7 +258,7 @@ func TestRedTeam_C9Ingest_DuplicateJSONKeysBypass403SpoofRejection(t *testing.T)
 
 // Regression test (F16): Concurrent SocketPath() reads with StartUnixSocket() MUST be race-free.
 func TestRedTeam_C9Ingest_SocketPathDataRace(t *testing.T) {
-	sock := filepath.Join(t.TempDir(), "ingest.sock")
+	sock := filepath.Join(t.TempDir(), "s", "ingest.sock")
 	srv := NewServer(Config{SocketPath: sock})
 	done := make(chan struct{})
 	go func() {

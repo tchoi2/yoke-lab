@@ -170,7 +170,7 @@ func TestExportImportRoundTripTwoDaemonsDifferentPrincipals(t *testing.T) {
 	repoA := initAPITestRepo(t)
 	cfgA := config.Default()
 	cfgA.DataDir = filepath.Join(tmpA, "data-a")
-	cfgA.SocketPath = filepath.Join(tmpA, "a.sock")
+	cfgA.SocketPath = filepath.Join(tmpA, "s", "a.sock")
 	cfgA.AuthToken = "daemon-a-secret-tok-887766"
 	cfgA.Model = "replay-gpt-5"
 
@@ -572,9 +572,15 @@ func TestAPIExportScrubsDaemonEnvAndEnvFileKnownSecrets(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	sockDir, err := os.MkdirTemp("/tmp", "yoke-exp-sk-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+
 	cfg := config.Default()
 	cfg.DataDir = filepath.Join(tmp, "data")
-	cfg.SocketPath = filepath.Join(tmp, "api.sock")
+	cfg.SocketPath = filepath.Join(sockDir, "api.sock")
 	cfg.AuthToken = authTok
 
 	// Plant stale crash-leftover dirs under DataDir temp roots to verify startup sweep.
@@ -649,6 +655,9 @@ func TestAPIExportScrubsDaemonEnvAndEnvFileKnownSecrets(t *testing.T) {
 	srv := NewServer(mgr, cfg.SocketPath)
 	srv.SetAuthToken(authTok)
 	srv.SetExportEnvFilePath(envFile)
+	if err := srv.StartUnixSocket(); err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { _ = srv.Close() })
 
 	// Verify startup swept stale .tmp directories under DataDir!

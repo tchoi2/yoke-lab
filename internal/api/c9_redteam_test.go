@@ -27,7 +27,7 @@ func TestRedTeam_API_C9TokenBypassCaseAndMultiHeaderResolvesApproval(t *testing.
 
 	cfg := config.Default()
 	cfg.DataDir = filepath.Join(tmp, "data")
-	cfg.SocketPath = filepath.Join(tmp, "api.sock")
+	cfg.SocketPath = filepath.Join(tmp, "s", "api.sock")
 	cfg.Normalize()
 
 	ds, err := store.OpenDaemonStore(cfg.DaemonDBPath())

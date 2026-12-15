@@ -16,7 +16,7 @@ func TestCLIExportPreviewGateWritesNothingBeforeConfirm(t *testing.T) {
 	tmp := t.TempDir()
 	cfg := config.Default()
 	cfg.DataDir = filepath.Join(tmp, "data")
-	cfg.SocketPath = filepath.Join(tmp, "api.sock")
+	cfg.SocketPath = filepath.Join(tmp, "s", "api.sock")
 
 	ds, err := store.OpenDaemonStore(cfg.DaemonDBPath())
 	if err != nil {

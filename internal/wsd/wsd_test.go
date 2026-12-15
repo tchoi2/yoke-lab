@@ -109,7 +109,7 @@ func TestOutboxBoundsPersistenceAndOverflow(t *testing.T) {
 
 func TestRelayDisconnectReconnectRetryAndKeepalive(t *testing.T) {
 	dir := t.TempDir()
-	ingestSock := filepath.Join(dir, "ingest.sock")
+	ingestSock := filepath.Join(dir, "s", "ingest.sock")
 	hookSock := filepath.Join(dir, "hook.sock")
 	outboxPath := filepath.Join(dir, "outbox.ndjson")
 	readyFile := filepath.Join(dir, "wsd.ready")
@@ -239,7 +239,7 @@ func TestRelayDisconnectReconnectRetryAndKeepalive(t *testing.T) {
 
 func TestRelayStdinMalformedLinesAndCLIEmit(t *testing.T) {
 	dir := t.TempDir()
-	ingestSock := filepath.Join(dir, "ingest.sock")
+	ingestSock := filepath.Join(dir, "s", "ingest.sock")
 
 	rec := &captureRecorder{}
 	srv := c9ingest.NewServer(c9ingest.Config{

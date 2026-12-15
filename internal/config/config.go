@@ -169,12 +169,17 @@ func defaultSocketPathForDataDir(dataDir string) string {
 // Default returns sane, safe-by-default YOKE configuration.
 func Default() Config {
 	home, _ := os.UserHomeDir()
-	dataDir := os.Getenv("YOKE_HOME")
+	dataDir := strings.TrimSpace(os.Getenv("YOKE_HOME"))
 	if dataDir == "" {
 		if xdgData := os.Getenv("XDG_DATA_HOME"); xdgData != "" {
 			dataDir = filepath.Join(xdgData, "yoke")
 		} else {
 			dataDir = filepath.Join(home, ".local", "share", "yoke")
+		}
+	}
+	if dataDir != "" {
+		if absData, err := filepath.Abs(dataDir); err == nil {
+			dataDir = filepath.Clean(absData)
 		}
 	}
 
@@ -438,8 +443,15 @@ func Load(path string) (Config, error) {
 		cfg.IngestSocketPath = v
 		ingestSocketExplicit = true
 	}
-	if v := os.Getenv("YOKE_HOME"); v != "" {
+	if v := strings.TrimSpace(os.Getenv("YOKE_HOME")); v != "" {
 		cfg.DataDir = v
+	}
+	if rawDataDir := strings.TrimSpace(cfg.DataDir); rawDataDir != "" {
+		absData, err := filepath.Abs(rawDataDir)
+		if err != nil {
+			return Config{}, fmt.Errorf("resolve data_dir %q: %w", cfg.DataDir, err)
+		}
+		cfg.DataDir = filepath.Clean(absData)
 	}
 	if !socketExplicit {
 		cfg.SocketPath = defaultSocketPathForDataDir(cfg.DataDir)
@@ -488,6 +500,11 @@ func Load(path string) (Config, error) {
 
 // Normalize clamps limits and ensures invariants (e.g. APIModelShare < ModelLimit).
 func (c *Config) Normalize() {
+	if rawDataDir := strings.TrimSpace(c.DataDir); rawDataDir != "" {
+		if absData, err := filepath.Abs(rawDataDir); err == nil {
+			c.DataDir = filepath.Clean(absData)
+		}
+	}
 	if c.ModelLimit < 1 {
 		c.ModelLimit = 1
 	}

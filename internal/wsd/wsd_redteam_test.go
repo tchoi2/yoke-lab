@@ -23,7 +23,7 @@ import (
 //     rotate relaySessionID and reset nextSeq = 1 instead of wrapping negative (math.MinInt64).
 func TestRedTeam_WSD_MaxInt64AckSeqOverflowsOutboxNextSeq(t *testing.T) {
 	dir := t.TempDir()
-	sock := filepath.Join(dir, "ingest.sock")
+	sock := filepath.Join(dir, "s", "ingest.sock")
 	rec := &captureRecorder{}
 	srv := c9ingest.NewServer(c9ingest.Config{
 		SocketPath: sock,
@@ -135,7 +135,7 @@ func TestRedTeam_WSD_MaxInt64AckSeqOverflowsOutboxNextSeq(t *testing.T) {
 //     permanently rejected head events individually and delivers subsequent valid events cleanly.
 func TestRedTeam_WSD_FlushOnceHeadOfLineDeadlockOnMultiMalformedBatch(t *testing.T) {
 	dir := t.TempDir()
-	sock := filepath.Join(dir, "ingest.sock")
+	sock := filepath.Join(dir, "s", "ingest.sock")
 	rec := &captureRecorder{}
 	srv := c9ingest.NewServer(c9ingest.Config{
 		SocketPath:    sock,

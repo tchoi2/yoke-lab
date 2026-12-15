@@ -28,7 +28,7 @@ build:
 # go vet + full test suite (what CI runs)
 check:
     go vet ./...
-    go test -count=1 ./...
+    go test -count=1 -timeout 30m ./...
 
 # gofmt + go vet + race tests for the nested drivers/arp module (inherits GOPRIVATE)
 driver-arp-check:
@@ -54,7 +54,11 @@ openrpc-check:
 
 # Run tests for one package, e.g. `just test ./internal/web/`
 test pkg="./...":
-    go test -count=1 {{pkg}}
+    go test -count=1 -timeout 30m {{pkg}}
+
+# Run race detector tests with explicit timeout (internal/sandbox/bwrap -race -count=3 exceeds Go's 10m default)
+test-race pkg="./..." count="3":
+    go test -race -count={{count}} -timeout 40m {{pkg}}
 
 # Build and run the dev server in the foreground (Ctrl-C to stop). YOKE_DEV_LISTEN=0.0.0.0:47171 just up  to expose it.
 up: build _config
@@ -95,7 +99,7 @@ install:
 _config:
     #!/usr/bin/env bash
     set -euo pipefail
-    mkdir -p {{dev}}
+    mkdir -m 0700 -p {{dev}}
     [ -f {{dev}}/config.toml ] && exit 0
     {
       echo '# Dev-server config written by `just up`. Delete it (or `just reset`) to regenerate.'

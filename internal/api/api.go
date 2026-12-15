@@ -55,6 +55,7 @@ type Server struct {
 	listener            net.Listener
 	boundSockPath       string
 	boundSockInfo       os.FileInfo
+	sockLock            *socketLock
 	dataDirLock         *DataDirLock
 	externalDataDirLock bool
 	exportLifecycleDone bool
@@ -103,36 +104,24 @@ func (s *Server) SetWebLoginNonceMinter(fn WebLoginNonceMinter) {
 	s.authMu.Unlock()
 }
 
+// NewServer constructs a control-plane API Server bound to mgr and sockPath.
+// Acquisition of the exclusive DataDir flock, socket flock, and startup export/import
+// lifecycle (.tmp sweep + staging sweeper goroutine) is deferred lazily until
+// StartUnixSocket succeeds so constructing a Server never leaks goroutines or
+// mutates DataDir before the listener is live.
 func NewServer(mgr *sessionmanager.Manager, sockPath string) *Server {
 	s := &Server{mgr: mgr, sockPath: sockPath}
 	s.httpSrv = &http.Server{Handler: s.Handler()}
-	// Acquire the DataDir flock before sweeping stale .tmp dirs so a second
-	// server instance can never wipe a live daemon's active temp directories.
-	if s.mgr != nil {
-		if dataDir := strings.TrimSpace(s.mgr.Config().DataDir); dataDir != "" {
-			if lock, err := AcquireDataDirLock(dataDir); err == nil {
-				s.dataDirLock = lock
-				s.initExportImportLifecycle()
-			}
-		}
-	}
 	return s
 }
 
 // SetDataDirLockHeld notifies Server that its caller (such as `yoke serve`)
-// already holds the exclusive DataDir flock for this process lifetime,
-// allowing the startup export/import .tmp sweep to run safely.
+// already holds the exclusive DataDir flock for this process lifetime so
+// StartUnixSocket skips re-acquiring <DataDir>/.daemon.lock.
 func (s *Server) SetDataDirLockHeld(held bool) {
 	s.sockMu.Lock()
 	s.externalDataDirLock = held
-	runLifecycle := held && !s.exportLifecycleDone
-	if runLifecycle {
-		s.exportLifecycleDone = true
-	}
 	s.sockMu.Unlock()
-	if runLifecycle {
-		s.runExportImportLifecycle()
-	}
 }
 
 func (s *Server) SetOrchestrator(o *orchestrator.Orchestrator) {
@@ -344,56 +333,64 @@ func (s *Server) StartUnixSocket() error {
 		return fmt.Errorf("unix socket path is required")
 	}
 
-	acquiredLockHere := false
+	var dataDir string
+	acquiredDataLockHere := false
 	if s.mgr != nil {
-		if dataDir := strings.TrimSpace(s.mgr.Config().DataDir); dataDir != "" {
-			if !s.externalDataDirLock && s.dataDirLock == nil {
-				lock, err := AcquireDataDirLock(dataDir)
-				if err != nil {
-					return err
-				}
-				s.dataDirLock = lock
-				acquiredLockHere = true
+		dataDir = strings.TrimSpace(s.mgr.Config().DataDir)
+		if dataDir != "" && !s.externalDataDirLock && s.dataDirLock == nil {
+			lock, err := AcquireDataDirLock(dataDir)
+			if err != nil {
+				return err
 			}
-			if !s.exportLifecycleDone {
-				s.exportLifecycleDone = true
-				s.runExportImportLifecycle()
-			}
+			s.dataDirLock = lock
+			acquiredDataLockHere = true
 		}
 	}
-	releaseLockOnErr := func() {
-		if acquiredLockHere && s.dataDirLock != nil {
+	var sockLock *socketLock
+	releaseLocksOnErr := func() {
+		if sockLock != nil {
+			_ = sockLock.Close()
+			sockLock = nil
+		}
+		if acquiredDataLockHere && s.dataDirLock != nil {
 			_ = s.dataDirLock.Close()
 			s.dataDirLock = nil
 		}
 	}
 
-	if err := os.MkdirAll(filepath.Dir(s.sockPath), 0o700); err != nil {
-		releaseLockOnErr()
+	if err := ensurePrivateSocketDir(filepath.Dir(s.sockPath)); err != nil {
+		releaseLocksOnErr()
+		return err
+	}
+	var err error
+	sockLock, err = acquireSocketLock(s.sockPath)
+	if err != nil {
+		releaseLocksOnErr()
 		return err
 	}
 	if err := prepareUnixSocketPath(s.sockPath); err != nil {
-		releaseLockOnErr()
+		releaseLocksOnErr()
 		return err
 	}
-	ln, err := net.Listen("unix", s.sockPath)
+	ln, err := listenUnixPrivate(s.sockPath)
 	if err != nil {
-		releaseLockOnErr()
+		releaseLocksOnErr()
 		return fmt.Errorf("listen unix %s: %w", s.sockPath, err)
 	}
 	if ul, ok := ln.(*net.UnixListener); ok {
 		ul.SetUnlinkOnClose(false)
 	}
 	if err := os.Chmod(s.sockPath, 0o600); err != nil {
-		_ = ln.Close()
 		_ = os.Remove(s.sockPath)
-		releaseLockOnErr()
+		_ = ln.Close()
+		releaseLocksOnErr()
 		return err
 	}
 	boundFI, err := os.Lstat(s.sockPath)
 	if err != nil {
+		_ = os.Remove(s.sockPath)
 		_ = ln.Close()
-		releaseLockOnErr()
+		releaseLocksOnErr()
 		return fmt.Errorf("stat bound unix socket %s: %w", s.sockPath, err)
 	}
 	s.httpSrv.ConnContext = func(ctx context.Context, c net.Conn) context.Context {
@@ -414,6 +411,11 @@ func (s *Server) StartUnixSocket() error {
 	s.listener = ln
 	s.boundSockPath = s.sockPath
 	s.boundSockInfo = boundFI
+	s.sockLock = sockLock
+	if s.mgr != nil && dataDir != "" && !s.exportLifecycleDone {
+		s.exportLifecycleDone = true
+		s.runExportImportLifecycle()
+	}
 	go func() {
 		_ = s.httpSrv.Serve(ln)
 	}()
@@ -421,6 +423,19 @@ func (s *Server) StartUnixSocket() error {
 }
 
 func (s *Server) Close() error {
+	s.sockMu.Lock()
+	ln := s.listener
+	boundPath := s.boundSockPath
+	boundFI := s.boundSockInfo
+	sockLock := s.sockLock
+	lock := s.dataDirLock
+	s.listener = nil
+	s.boundSockPath = ""
+	s.boundSockInfo = nil
+	s.sockLock = nil
+	s.dataDirLock = nil
+	s.sockMu.Unlock()
+
 	s.exportMu.Lock()
 	staging := s.exportStaging
 	s.exportMu.Unlock()
@@ -428,27 +443,24 @@ func (s *Server) Close() error {
 		staging.Stop()
 	}
 
-	s.sockMu.Lock()
-	ln := s.listener
-	boundPath := s.boundSockPath
-	boundFI := s.boundSockInfo
-	lock := s.dataDirLock
-	s.listener = nil
-	s.boundSockPath = ""
-	s.boundSockInfo = nil
-	s.dataDirLock = nil
-	s.sockMu.Unlock()
-
+	// Verify inode identity and unlink the socket while still listening and holding
+	// sockLock so no racing daemon can observe ECONNREFUSED and swap the socket path
+	// between Close and Remove.
+	if boundPath != "" && boundFI != nil {
+		if curFI, err := os.Lstat(boundPath); err == nil && curFI.Mode()&os.ModeSocket != 0 && os.SameFile(boundFI, curFI) {
+			_ = os.Remove(boundPath)
+		}
+	}
 	if s.httpSrv != nil {
 		_ = s.httpSrv.Close()
 	}
 	if ln != nil {
 		_ = ln.Close()
 	}
-	if boundPath != "" && boundFI != nil {
-		if curFI, err := os.Lstat(boundPath); err == nil && curFI.Mode()&os.ModeSocket != 0 && os.SameFile(boundFI, curFI) {
-			_ = os.Remove(boundPath)
-		}
+	if sockLock != nil {
+		_ = sockLock.Close()
+	}
+	if boundPath != "" {
 		removeEmptyInstDir(boundPath)
 	}
 	if lock != nil {

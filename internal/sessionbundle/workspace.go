@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -107,8 +108,10 @@ func runHardenedGitEnvStdin(ctx context.Context, dir string, extraEnv []string, 
 // resolveUserGlobalExcludesFile locates the user's configured global git excludes file
 // via `GIT_CONFIG_NOSYSTEM=1 git config --global --includes --type=path --get core.excludesfile`
 // (honoring [include] and [includeIf] directives while never reading repo-local .git/config),
-// falling back to $XDG_CONFIG_HOME/git/ignore or ~/.config/git/ignore when unset.
-func resolveUserGlobalExcludesFile(ctx context.Context, workDir string) string {
+// falling back to $XDG_CONFIG_HOME/git/ignore or ~/.config/git/ignore ONLY when the key is unset
+// (git exit code 1). Any other git failure (malformed ~/.gitconfig, timeout, missing git,
+// permission error, etc.) returns an error so callers fail closed.
+func resolveUserGlobalExcludesFile(ctx context.Context, workDir string) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -155,17 +158,45 @@ func resolveUserGlobalExcludesFile(ctx context.Context, workDir string) string {
 			cmd.Dir = home
 		}
 	}
-	var stdout bytes.Buffer
+	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
-	if err := cmd.Run(); err == nil {
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if err == nil {
 		configured := strings.TrimRight(stdout.String(), "\r\n")
-		if configured != "" {
-			cleaned := filepath.Clean(configured)
-			if info, serr := os.Stat(cleaned); serr == nil && info.Mode().IsRegular() {
-				return cleaned
-			}
-			return ""
+		if configured == "" {
+			return "", nil
 		}
+		cleaned := filepath.Clean(configured)
+		if cleaned == os.DevNull {
+			return "", nil
+		}
+		info, serr := os.Stat(cleaned)
+		if serr != nil {
+			if os.IsNotExist(serr) {
+				return "", nil
+			}
+			return "", fmt.Errorf("stat configured global git excludes file %q: %w", cleaned, serr)
+		}
+		if info.Mode().IsRegular() {
+			return cleaned, nil
+		}
+		return "", fmt.Errorf("configured global git excludes file %q is not a regular file", cleaned)
+	}
+
+	// Only exit code 1 means core.excludesfile is unset in global git config.
+	// Any other failure (e.g. exit 128 on malformed ~/.gitconfig, timeout, missing git)
+	// MUST fail closed rather than silently dropping the user's global excludes.
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = strings.TrimSpace(stdout.String())
+		}
+		if msg != "" {
+			return "", fmt.Errorf("resolve global git core.excludesfile: %s: %w", msg, err)
+		}
+		return "", fmt.Errorf("resolve global git core.excludesfile: %w", err)
 	}
 
 	var defaultIgnore string
@@ -175,11 +206,18 @@ func resolveUserGlobalExcludesFile(ctx context.Context, workDir string) string {
 		defaultIgnore = filepath.Join(home, ".config", "git", "ignore")
 	}
 	if defaultIgnore != "" {
-		if info, err := os.Stat(defaultIgnore); err == nil && info.Mode().IsRegular() {
-			return defaultIgnore
+		info, serr := os.Stat(defaultIgnore)
+		if serr == nil {
+			if info.Mode().IsRegular() {
+				return defaultIgnore, nil
+			}
+			return "", nil
+		}
+		if !os.IsNotExist(serr) {
+			return "", fmt.Errorf("stat default global git excludes file %q: %w", defaultIgnore, serr)
 		}
 	}
-	return ""
+	return "", nil
 }
 
 // isEnvLikePath reports whether a repo-relative path looks like a dotenv file
@@ -263,7 +301,14 @@ func exportWorkspaceBundle(ctx context.Context, params workspaceExportParams) (e
 	_ = os.Chmod(tmpStoreDir, 0o700)
 	defer func() { _ = os.RemoveAll(tmpStoreDir) }()
 
-	globalExcludes := resolveUserGlobalExcludesFile(ctx, params.WorkDir)
+	var globalExcludes string
+	if !params.IncludeIgnored {
+		var gerr error
+		globalExcludes, gerr = resolveUserGlobalExcludesFile(ctx, params.WorkDir)
+		if gerr != nil {
+			return exportedWorkspace{}, fmt.Errorf("resolve user global git excludes (pass --include-ignored or --no-workspace to override): %w", gerr)
+		}
+	}
 
 	var (
 		privateGitDir string
@@ -644,9 +689,12 @@ func listIgnoredPathsInCheckpointTree(
 		}
 	}
 
-	// Copy repository .git/info/exclude into scratch privateGitDir from the live repo
-	// when reachable, or fall back to the snapshotted copy recorded in origPrivateGitDir.
-	// If neither is available, fail closed instead of silently dropping .git/info/exclude.
+	// Collect repository .git/info/exclude rule sets to evaluate against the checkpoint tree.
+	// When WorkDir is reachable, evaluate BOTH the live .git/info/exclude and any saved
+	// yoke-source-exclude snapshot and take the set union of ignored paths so neither a
+	// removed/negated live rule nor a newly added live rule can leak ignored files.
+	// When WorkDir is no longer reachable, the saved snapshot is mandatory (fail closed).
+	var excludeRuleSets [][]byte
 	if repoRoot != "" {
 		infoDirOut, ierr := runHardenedGit(ctx, repoRoot, "rev-parse", "--git-path", "info/exclude")
 		if ierr != nil {
@@ -656,18 +704,26 @@ func listIgnoredPathsInCheckpointTree(
 		if !filepath.IsAbs(excSrc) {
 			excSrc = filepath.Join(repoRoot, excSrc)
 		}
-		data, rerr := os.ReadFile(excSrc)
+		liveData, rerr := os.ReadFile(excSrc)
 		if rerr != nil && !os.IsNotExist(rerr) {
 			return nil, fmt.Errorf("read repository info/exclude: %w", rerr)
 		}
-		if len(data) > 0 {
-			dstInfo := filepath.Join(privateGitDir, "info")
-			if merr := os.MkdirAll(dstInfo, 0o700); merr != nil {
-				return nil, merr
+		excludeRuleSets = append(excludeRuleSets, liveData)
+
+		snapExcPath := filepath.Join(origPrivateGitDir, "info", "yoke-source-exclude")
+		if fi, serr := os.Lstat(snapExcPath); serr == nil {
+			if !fi.Mode().IsRegular() {
+				return nil, fmt.Errorf("saved info/exclude snapshot %q is not a regular file", snapExcPath)
 			}
-			if werr := os.WriteFile(filepath.Join(dstInfo, "exclude"), data, 0o600); werr != nil {
-				return nil, werr
+			snapData, srerr := os.ReadFile(snapExcPath)
+			if srerr != nil {
+				return nil, fmt.Errorf("read saved info/exclude snapshot: %w", srerr)
 			}
+			if !bytes.Equal(snapData, liveData) {
+				excludeRuleSets = append(excludeRuleSets, snapData)
+			}
+		} else if !os.IsNotExist(serr) {
+			return nil, fmt.Errorf("stat saved info/exclude snapshot: %w", serr)
 		}
 	} else {
 		snapExcPath := filepath.Join(origPrivateGitDir, "info", "yoke-source-exclude")
@@ -675,19 +731,11 @@ func listIgnoredPathsInCheckpointTree(
 		if serr != nil || !fi.Mode().IsRegular() {
 			return nil, fmt.Errorf("workspace %q is no longer a readable git repository and checkpoint has no saved .git/info/exclude snapshot (pass --include-ignored or --no-workspace)", workDir)
 		}
-		data, rerr := os.ReadFile(snapExcPath)
+		snapData, rerr := os.ReadFile(snapExcPath)
 		if rerr != nil {
 			return nil, fmt.Errorf("read saved info/exclude snapshot: %w", rerr)
 		}
-		if len(data) > 0 {
-			dstInfo := filepath.Join(privateGitDir, "info")
-			if merr := os.MkdirAll(dstInfo, 0o700); merr != nil {
-				return nil, merr
-			}
-			if werr := os.WriteFile(filepath.Join(dstInfo, "exclude"), data, 0o600); werr != nil {
-				return nil, werr
-			}
-		}
+		excludeRuleSets = append(excludeRuleSets, snapData)
 	}
 
 	idxPath := filepath.Join(tmpDir, "ignore-eval.index")
@@ -698,16 +746,6 @@ func listIgnoredPathsInCheckpointTree(
 	}
 	if _, err := runHardenedGitEnvStdin(ctx, "", idxEnv, rawTree, "update-index", "-z", "--index-info"); err != nil {
 		return nil, fmt.Errorf("populate checkpoint ignore index: %w", err)
-	}
-
-	lsEnv := []string{
-		"GIT_DIR=" + privateGitDir,
-		"GIT_WORK_TREE=" + evalDir,
-		"GIT_INDEX_FILE=" + idxPath,
-	}
-	lsOut, err := runHardenedGitEnvStdin(ctx, evalDir, lsEnv, nil, "-c", "core.excludesFile="+excludesFileArg(globalExcludes), "ls-files", "-i", "-c", "--exclude-standard", "-z")
-	if err != nil {
-		return nil, fmt.Errorf("ls-files ignored on checkpoint tree: %w", err)
 	}
 
 	// Files that were already tracked in baseCommit are committed repository files, not untracked ignored files.
@@ -726,14 +764,33 @@ func listIgnoredPathsInCheckpointTree(
 		}
 	}
 
+	dstInfo := filepath.Join(privateGitDir, "info")
+	if merr := os.MkdirAll(dstInfo, 0o700); merr != nil {
+		return nil, merr
+	}
+	dstExclude := filepath.Join(dstInfo, "exclude")
+	lsEnv := []string{
+		"GIT_DIR=" + privateGitDir,
+		"GIT_WORK_TREE=" + evalDir,
+		"GIT_INDEX_FILE=" + idxPath,
+	}
 	ignored := make(map[string]bool)
-	for _, rec := range bytes.Split(lsOut, []byte{0}) {
-		if len(rec) == 0 {
-			continue
+	for _, rules := range excludeRuleSets {
+		if werr := os.WriteFile(dstExclude, rules, 0o600); werr != nil {
+			return nil, werr
 		}
-		p := strings.TrimPrefix(filepath.ToSlash(string(rec)), "./")
-		if p != "" && !trackedInBase[p] {
-			ignored[p] = true
+		lsOut, lerr := runHardenedGitEnvStdin(ctx, evalDir, lsEnv, nil, "-c", "core.excludesFile="+excludesFileArg(globalExcludes), "ls-files", "-i", "-c", "--exclude-standard", "-z")
+		if lerr != nil {
+			return nil, fmt.Errorf("ls-files ignored on checkpoint tree: %w", lerr)
+		}
+		for _, rec := range bytes.Split(lsOut, []byte{0}) {
+			if len(rec) == 0 {
+				continue
+			}
+			p := strings.TrimPrefix(filepath.ToSlash(string(rec)), "./")
+			if p != "" && !trackedInBase[p] {
+				ignored[p] = true
+			}
 		}
 	}
 	return ignored, nil

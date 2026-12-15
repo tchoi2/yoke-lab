@@ -782,3 +782,78 @@ func TestLoadIsolatesSocketFromEffectiveConfigDataDir(t *testing.T) {
 		t.Fatalf("expected YOKE_HOME=%q to derive distinct isolated socket from %q, both got %q", otherDataDir, customDataDir, cfgEnvHome.SocketPath)
 	}
 }
+
+func TestLoadAbsolutizesRelativeDataDirAndYokeHome(t *testing.T) {
+	xdgRun := t.TempDir()
+	t.Setenv("YOKE_SOCKET", "")
+	t.Setenv("YOKE_INGEST_SOCKET", "")
+	t.Setenv("YOKE_HOME", "")
+	t.Setenv("XDG_RUNTIME_DIR", xdgRun)
+
+	workDir := t.TempDir()
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(workDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	// 1. Relative data_dir in config.toml is absolutized and produces the same inst-<hash>
+	// as the equivalent absolute data_dir, unaffected by subsequent cwd changes.
+	cfgRelPath := filepath.Join(workDir, "rel.toml")
+	if err := os.WriteFile(cfgRelPath, []byte("data_dir = \"./rel-data\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wantAbs := filepath.Join(workDir, "rel-data")
+	cfgAbsPath := filepath.Join(workDir, "abs.toml")
+	if err := os.WriteFile(cfgAbsPath, []byte("data_dir = "+`"`+wantAbs+`"`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgRel, err := Load(cfgRelPath)
+	if err != nil {
+		t.Fatalf("Load(rel): %v", err)
+	}
+	cfgAbs, err := Load(cfgAbsPath)
+	if err != nil {
+		t.Fatalf("Load(abs): %v", err)
+	}
+	if !filepath.IsAbs(cfgRel.DataDir) || cfgRel.DataDir != wantAbs {
+		t.Fatalf("relative data_dir = %q, want absolute %q", cfgRel.DataDir, wantAbs)
+	}
+	if cfgRel.SocketPath != cfgAbs.SocketPath {
+		t.Fatalf("relative data_dir socket %q != absolute data_dir socket %q", cfgRel.SocketPath, cfgAbs.SocketPath)
+	}
+
+	// Changing cwd after Load must not alter the already-absolutized DataDir or its derived socket hash.
+	otherWD := t.TempDir()
+	if err := os.Chdir(otherWD); err != nil {
+		t.Fatal(err)
+	}
+	if got := defaultSocketPathForDataDir(cfgRel.DataDir); got != cfgAbs.SocketPath {
+		t.Fatalf("socket path drifted after Chdir: got %q, want %q", got, cfgAbs.SocketPath)
+	}
+
+	// 2. Relative YOKE_HOME is also absolutized by Default() and Load().
+	if err := os.Chdir(workDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("YOKE_HOME", "./env-rel-data")
+	wantEnvAbs := filepath.Join(workDir, "env-rel-data")
+	defCfg := Default()
+	if !filepath.IsAbs(defCfg.DataDir) || defCfg.DataDir != wantEnvAbs {
+		t.Fatalf("Default() with relative YOKE_HOME: DataDir=%q, want %q", defCfg.DataDir, wantEnvAbs)
+	}
+	loadedEnv, err := Load(filepath.Join(workDir, "missing.toml"))
+	if err != nil {
+		t.Fatalf("Load(relative YOKE_HOME): %v", err)
+	}
+	if !filepath.IsAbs(loadedEnv.DataDir) || loadedEnv.DataDir != wantEnvAbs {
+		t.Fatalf("Load() with relative YOKE_HOME: DataDir=%q, want %q", loadedEnv.DataDir, wantEnvAbs)
+	}
+	if loadedEnv.SocketPath != defaultSocketPathForDataDir(wantEnvAbs) {
+		t.Fatalf("Load() relative YOKE_HOME socket %q != want %q", loadedEnv.SocketPath, defaultSocketPathForDataDir(wantEnvAbs))
+	}
+}

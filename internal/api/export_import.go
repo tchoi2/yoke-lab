@@ -54,19 +54,6 @@ func (s *Server) SetBundleCaps(caps sessionbundle.BundleCaps) {
 	s.exportMu.Unlock()
 }
 
-// initExportImportLifecycle records that export/import lifecycle initialization
-// has run (caller must already hold the DataDir flock) and sweeps stale .tmp dirs.
-func (s *Server) initExportImportLifecycle() {
-	s.sockMu.Lock()
-	if s.exportLifecycleDone {
-		s.sockMu.Unlock()
-		return
-	}
-	s.exportLifecycleDone = true
-	s.sockMu.Unlock()
-	s.runExportImportLifecycle()
-}
-
 func (s *Server) runExportImportLifecycle() {
 	if s.mgr == nil {
 		return

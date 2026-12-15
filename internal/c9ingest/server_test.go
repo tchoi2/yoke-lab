@@ -665,3 +665,186 @@ func TestC9IngestSocketOwnershipAndInodeCheckedClose(t *testing.T) {
 		t.Fatalf("server C Close unlinked replacement socket with different inode: %v", err)
 	}
 }
+
+func TestC9IngestConcurrentStartSameSocket(t *testing.T) {
+	for _, withStale := range []bool{false, true} {
+		name := "fresh"
+		if withStale {
+			name = "over_stale_socket"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir, err := os.MkdirTemp("/tmp", "yoke-c9-race-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer os.RemoveAll(dir)
+			sock := filepath.Join(dir, "ingest.sock")
+
+			if withStale {
+				staleLn, err := net.Listen("unix", sock)
+				if err != nil {
+					t.Fatalf("listen stale: %v", err)
+				}
+				if ul, ok := staleLn.(*net.UnixListener); ok {
+					ul.SetUnlinkOnClose(false)
+				}
+				_ = staleLn.Close()
+			}
+
+			const workers = 12
+			servers := make([]*Server, workers)
+			for i := 0; i < workers; i++ {
+				servers[i] = NewServer(Config{SocketPath: sock})
+			}
+
+			startGate := make(chan struct{})
+			errs := make([]error, workers)
+			var wg sync.WaitGroup
+			for i := 0; i < workers; i++ {
+				wg.Add(1)
+				go func(idx int) {
+					defer wg.Done()
+					<-startGate
+					errs[idx] = servers[idx].StartUnixSocket()
+				}(i)
+			}
+			close(startGate)
+			wg.Wait()
+
+			winner := -1
+			for i, err := range errs {
+				if err == nil {
+					if winner != -1 {
+						t.Fatalf("multiple ingest servers bound same socket: %d and %d", winner, i)
+					}
+					winner = i
+				}
+			}
+			if winner == -1 {
+				t.Fatalf("expected exactly one ingest server to succeed, all %d failed: %v", workers, errs)
+			}
+
+			for i, srv := range servers {
+				if i != winner {
+					_ = srv.Close()
+				}
+			}
+			conn, err := net.Dial("unix", sock)
+			if err != nil {
+				_ = servers[winner].Close()
+				t.Fatalf("winning ingest socket unreachable after losers closed: %v", err)
+			}
+			_ = conn.Close()
+
+			if err := servers[winner].Close(); err != nil {
+				t.Fatalf("winner Close: %v", err)
+			}
+			if _, err := os.Lstat(sock); !os.IsNotExist(err) {
+				t.Fatalf("expected winning ingest socket %s removed on Close, stat err=%v", sock, err)
+			}
+			if _, err := os.Lstat(sock + ".lock"); !os.IsNotExist(err) {
+				t.Fatalf("expected winning ingest lock %s.lock removed on Close, stat err=%v", sock, err)
+			}
+		})
+	}
+}
+
+func TestC9IngestParentDirPermissionsPolicy(t *testing.T) {
+	t.Run("newly_created_dir_is_0700_and_socket_0600", func(t *testing.T) {
+		base, err := os.MkdirTemp("/tmp", "yoke-c9-perm-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer os.RemoveAll(base)
+
+		existingAnc := filepath.Join(base, "anc-0755")
+		if err := os.MkdirAll(existingAnc, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(existingAnc, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		newSub := filepath.Join(existingAnc, "new-priv")
+		sock := filepath.Join(newSub, "ingest.sock")
+
+		srv := NewServer(Config{SocketPath: sock})
+		if err := srv.StartUnixSocket(); err != nil {
+			t.Fatalf("StartUnixSocket: %v", err)
+		}
+		defer func() { _ = srv.Close() }()
+
+		if fi, err := os.Lstat(existingAnc); err != nil || fi.Mode().Perm() != 0o755 {
+			t.Fatalf("existing ancestor mode=%v err=%v, want 0755", fi.Mode().Perm(), err)
+		}
+		if fi, err := os.Lstat(newSub); err != nil || fi.Mode().Perm() != 0o700 {
+			t.Fatalf("new subdir mode=%v err=%v, want 0700", fi.Mode().Perm(), err)
+		}
+		if fi, err := os.Lstat(sock); err != nil || fi.Mode().Perm() != 0o600 {
+			t.Fatalf("socket mode=%v err=%v, want 0600", fi.Mode().Perm(), err)
+		}
+	})
+
+	t.Run("preexisting_0755_dir_preserved_untouched", func(t *testing.T) {
+		base, err := os.MkdirTemp("/tmp", "yoke-c9-perm-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer os.RemoveAll(base)
+
+		parent := filepath.Join(base, "existing-0755")
+		if err := os.MkdirAll(parent, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(parent, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		sock := filepath.Join(parent, "ingest.sock")
+
+		srv := NewServer(Config{SocketPath: sock})
+		if err := srv.StartUnixSocket(); err != nil {
+			t.Fatalf("StartUnixSocket in 0755 dir: %v", err)
+		}
+		defer func() { _ = srv.Close() }()
+
+		if fi, err := os.Lstat(parent); err != nil || fi.Mode().Perm() != 0o755 {
+			t.Fatalf("pre-existing dir mode=%04o err=%v, want 0755", fi.Mode().Perm(), err)
+		}
+		if fi, err := os.Lstat(sock); err != nil || fi.Mode().Perm() != 0o600 {
+			t.Fatalf("socket mode=%04o err=%v, want 0600", fi.Mode().Perm(), err)
+		}
+	})
+
+	for _, badMode := range []os.FileMode{0o770, 0o775, 0o777} {
+		t.Run(fmt.Sprintf("preexisting_%04o_dir_refused", badMode), func(t *testing.T) {
+			base, err := os.MkdirTemp("/tmp", "yoke-c9-perm-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer os.RemoveAll(base)
+
+			parent := filepath.Join(base, fmt.Sprintf("writable-%04o", badMode))
+			if err := os.MkdirAll(parent, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(parent, badMode); err != nil {
+				t.Fatal(err)
+			}
+			sock := filepath.Join(parent, "ingest.sock")
+
+			srv := NewServer(Config{SocketPath: sock})
+			if err := srv.StartUnixSocket(); err == nil {
+				_ = srv.Close()
+				t.Fatalf("expected c9ingest StartUnixSocket to refuse %04o parent dir", badMode)
+			}
+			if _, statErr := os.Lstat(sock); !os.IsNotExist(statErr) {
+				t.Fatalf("socket should not exist after refusal, statErr=%v", statErr)
+			}
+			if _, statErr := os.Lstat(sock + ".lock"); !os.IsNotExist(statErr) {
+				t.Fatalf("lock file should not exist after refusal, statErr=%v", statErr)
+			}
+			if fi, statErr := os.Lstat(parent); statErr != nil || fi.Mode().Perm() != badMode {
+				t.Fatalf("refused dir mode=%04o err=%v, want %04o", fi.Mode().Perm(), statErr, badMode)
+			}
+		})
+	}
+}

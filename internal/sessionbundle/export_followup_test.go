@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/tchoi2/yoke/internal/spec"
@@ -362,6 +363,121 @@ func TestGlobalExcludesViaIncludeAndHeaderComment(t *testing.T) {
 				res.PreviewSummary.WorkspaceIgnoredFiles, res.PreviewSummary.WorkspaceFiles)
 		}
 	})
+}
+
+// Malformed ~/.gitconfig causes `git config` to exit 128; export MUST fail closed
+// rather than falling back to XDG git/ignore and leaking globally ignored files.
+func TestGlobalExcludesMalformedGitconfigFailsClosed(t *testing.T) {
+	home := t.TempDir()
+	xdg := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+
+	if err := os.WriteFile(filepath.Join(home, ".gitconfig"), []byte("[core\n bad"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	repo := initTestGitRepo(t, map[string]string{"README": "r\n"})
+	if err := os.WriteFile(filepath.Join(repo, "prod.secret"), []byte("sensitive\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := exportCurrentTestRepo(t, repo, ExportRequest{}); err == nil {
+		t.Fatalf("expected current export to fail closed on malformed ~/.gitconfig, got nil")
+	} else if !strings.Contains(err.Error(), "core.excludesfile") {
+		t.Fatalf("expected error to reference core.excludesfile, got %v", err)
+	}
+
+	if _, err := atTurnExportRepo(t, repo, nil, ExportRequest{}); err == nil {
+		t.Fatalf("expected --at-turn export to fail closed on malformed ~/.gitconfig, got nil")
+	} else if !strings.Contains(err.Error(), "core.excludesfile") {
+		t.Fatalf("expected --at-turn error to reference core.excludesfile, got %v", err)
+	}
+
+	// Explicit --include-ignored still allows the operator to override.
+	res, err := exportCurrentTestRepo(t, repo, ExportRequest{IncludeIgnored: true})
+	if err != nil {
+		t.Fatalf("expected IncludeIgnored=true to succeed despite malformed ~/.gitconfig, got %v", err)
+	}
+	if !slices.Contains(res.PreviewSummary.WorkspaceFiles, "prod.secret") {
+		t.Fatalf("expected prod.secret in files with IncludeIgnored=true, got %v", res.PreviewSummary.WorkspaceFiles)
+	}
+}
+
+// When .git/info/exclude is a symlink at snapshot time, no empty snapshot is written so
+// a subsequent --at-turn export after WorkDir/.git is removed fails closed instead of failing open.
+func TestAtTurnInfoExcludeSymlinkSnapshotFailsClosedWhenWorkDirGone(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+
+	repo := initTestGitRepo(t, map[string]string{"README": "r\n"})
+	target := filepath.Join(t.TempDir(), "real-exclude")
+	if err := os.WriteFile(target, []byte("mine.key\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	excPath := filepath.Join(repo, ".git", "info", "exclude")
+	_ = os.Remove(excPath)
+	if err := os.Symlink(target, excPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "mine.key"), []byte("secret\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := atTurnExportRepo(t, repo, func(privateGitDir string) {
+		snapPath := filepath.Join(privateGitDir, "info", "yoke-source-exclude")
+		if _, serr := os.Lstat(snapPath); !os.IsNotExist(serr) {
+			t.Fatalf("expected symlinked .git/info/exclude not to write snapshot file %s, stat err=%v", snapPath, serr)
+		}
+		_ = os.RemoveAll(filepath.Join(repo, ".git"))
+	}, ExportRequest{})
+	if err == nil {
+		t.Fatalf("expected fail-closed error when .git/info/exclude was symlinked at snapshot time and WorkDir/.git is gone")
+	}
+}
+
+// For --at-turn exports when WorkDir is still present, the union of live .git/info/exclude
+// and the saved checkpoint snapshot rules is applied.
+func TestAtTurnInfoExcludeUnionLiveAndSnapshot(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+
+	repo := initTestGitRepo(t, map[string]string{"README": "r\n"})
+	excPath := filepath.Join(repo, ".git", "info", "exclude")
+	if err := os.WriteFile(excPath, []byte("snap-only.key\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range map[string]string{
+		"snap-only.key": "from turn 1\n",
+		"live-only.key": "added later\n",
+		"keep.txt":      "normal file\n",
+	} {
+		if err := os.WriteFile(filepath.Join(repo, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	res, err := atTurnExportRepo(t, repo, func(_ string) {
+		// Replace live .git/info/exclude after checkpoint snapshot: drop snap-only.key
+		// (and even negate it) while adding live-only.key.
+		if werr := os.WriteFile(excPath, []byte("live-only.key\n!snap-only.key\n"), 0o644); werr != nil {
+			t.Fatal(werr)
+		}
+	}, ExportRequest{})
+	if err != nil {
+		t.Fatalf("at-turn union export failed: %v", err)
+	}
+	for _, wantExcluded := range []string{"snap-only.key", "live-only.key"} {
+		if !slices.Contains(res.PreviewSummary.WorkspaceIgnoredFiles, wantExcluded) {
+			t.Fatalf("expected %q excluded by union of live+snapshot info/exclude, got ignored=%v files=%v",
+				wantExcluded, res.PreviewSummary.WorkspaceIgnoredFiles, res.PreviewSummary.WorkspaceFiles)
+		}
+		if slices.Contains(res.PreviewSummary.WorkspaceFiles, wantExcluded) {
+			t.Fatalf("%q leaked into exported files: %v", wantExcluded, res.PreviewSummary.WorkspaceFiles)
+		}
+	}
+	if !slices.Contains(res.PreviewSummary.WorkspaceFiles, "keep.txt") {
+		t.Fatalf("expected keep.txt in exported files, got %v", res.PreviewSummary.WorkspaceFiles)
+	}
 }
 
 func TestExportEnforcesMaxTotalRowsCap(t *testing.T) {

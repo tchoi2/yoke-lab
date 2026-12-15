@@ -58,7 +58,7 @@ func TestWebUIAndTUISessionSync(t *testing.T) {
 	t.Setenv("YOKE_CONFIG", filepath.Join(tmp, "config.toml"))
 	cfg := config.Default()
 	cfg.DataDir = filepath.Join(tmp, "data")
-	cfg.SocketPath = filepath.Join(tmp, "api.sock")
+	cfg.SocketPath = filepath.Join(tmp, "s", "api.sock")
 	cfg.ListenAddr = "127.0.0.1:0"
 
 	dstore, err := store.OpenDaemonStore(cfg.DaemonDBPath())
