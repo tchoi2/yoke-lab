@@ -81,6 +81,16 @@ func AcquireDataDirLock(dataDir string) (*DataDirLock, error) {
 	return &DataDirLock{f: f, path: lockPath}, nil
 }
 
+// Enforced reports whether this DataDirLock actively holds an OS-enforced exclusive flock.
+func (l *DataDirLock) Enforced() bool {
+	if l == nil {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.f != nil
+}
+
 // Close releases the flock and closes the lock file descriptor.
 // The lock file path itself is intentionally never unlinked to avoid flock inode races.
 func (l *DataDirLock) Close() error {

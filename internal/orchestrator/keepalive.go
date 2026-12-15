@@ -41,6 +41,9 @@ func (o *Orchestrator) AcquireOrRenewKeepAlive(agentID, leaseID, owner string, t
 	if err != nil {
 		return KeepAliveLease{}, err
 	}
+	if o.isLocalRecoveryPending(agt.ID) {
+		return KeepAliveLease{}, fmt.Errorf("agent %q cannot acquire keepalive while local crash recovery is in progress: %w", agt.ID, ErrCrashRecoveryInProgress)
+	}
 	if ttlSeconds <= 0 {
 		ttlSeconds = DefaultKeepAliveTTLSeconds
 	}
@@ -277,6 +280,9 @@ func (o *Orchestrator) PrewarmRemoteAgent(ctx context.Context, agentID string) (
 		}
 		return PrewarmResult{}, fmt.Errorf("agent %q is blocked (launch_failed): %w", agt.ID, store.ErrConflict)
 	}
+	if o.isLocalRecoveryPending(agt.ID) {
+		return PrewarmResult{}, fmt.Errorf("agent %q cannot prewarm while local crash recovery is in progress: %w", agt.ID, ErrCrashRecoveryInProgress)
+	}
 	if o.isRewinding(agt.ID) {
 		return PrewarmResult{}, fmt.Errorf("agent %q rewind is in progress: %w", agt.ID, ErrRewindActive)
 	}
@@ -324,6 +330,9 @@ func (o *Orchestrator) PrewarmRemoteAgent(ctx context.Context, agentID string) (
 		curFence := fence
 		if f, ok := o.leader.Fence(); ok {
 			curFence = f
+		}
+		if o.isLocalRecoveryPending(agt.ID) {
+			return
 		}
 		if o.isRewinding(agt.ID) {
 			return

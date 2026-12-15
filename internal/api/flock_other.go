@@ -20,6 +20,9 @@ func AcquireDataDirLock(string) (*DataDirLock, error) {
 	return &DataDirLock{}, nil
 }
 
+// Enforced reports whether this DataDirLock holds an OS-enforced exclusive lock.
+func (*DataDirLock) Enforced() bool { return false }
+
 // Close releases the DataDirLock.
 func (*DataDirLock) Close() error { return nil }
 

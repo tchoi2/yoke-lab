@@ -1101,15 +1101,20 @@ func cmdAgents(args []string) error {
 		return nil
 
 	case "wake":
-		pos, flagArgs := splitPositionalAndFlags(args[1:], map[string]bool{"json": true})
+		pos, flagArgs := splitPositionalAndFlags(args[1:], map[string]bool{"json": true, "force-recover": true, "skip-snapshot": true})
 		fs := flag.NewFlagSet("agents wake", flag.ContinueOnError)
 		mode := fs.String("mode", "auto", "Wake mode: auto|resume|fresh")
+		forceRecover := fs.Bool("force-recover", false, "Clear crash_recovery_stalled block and trigger a fresh local crash recovery attempt")
+		skipSnapshot := fs.Bool("skip-snapshot", false, "With --force-recover, recover stalled local agent to sleeping without taking a Zone 1 snapshot")
 		asJSON := fs.Bool("json", false, "Output JSON")
 		if err := fs.Parse(flagArgs); err != nil {
 			return err
 		}
 		if len(pos) < 1 || strings.TrimSpace(pos[0]) == "" {
-			return fmt.Errorf("usage: yoke agents wake <target> [--mode auto|resume|fresh] [--json]")
+			return fmt.Errorf("usage: yoke agents wake <target> [--mode auto|resume|fresh] [--force-recover [--skip-snapshot]] [--json]")
+		}
+		if *skipSnapshot && !*forceRecover {
+			return fmt.Errorf("--skip-snapshot requires --force-recover")
 		}
 		wakeMode := strings.ToLower(strings.TrimSpace(*mode))
 		switch wakeMode {
@@ -1118,7 +1123,9 @@ func cmdAgents(args []string) error {
 			return fmt.Errorf("invalid --mode %q (expected auto|resume|fresh)", *mode)
 		}
 		res, err := cli.WakeAgent(ctx, strings.TrimSpace(pos[0]), orchestrator.WakeRequest{
-			WakeMode: wakeMode,
+			WakeMode:     wakeMode,
+			ForceRecover: *forceRecover,
+			SkipSnapshot: *skipSnapshot,
 		})
 		if err != nil {
 			return err
@@ -1126,6 +1133,10 @@ func cmdAgents(args []string) error {
 		if *asJSON {
 			b, _ := json.MarshalIndent(res, "", "  ")
 			fmt.Println(string(b))
+			return nil
+		}
+		if res.Status == "recovery_scheduled" {
+			fmt.Printf("Scheduled crash recovery for agent %s (status=%s)\n", res.AgentID, res.Status)
 			return nil
 		}
 		fmt.Printf("Woke agent %s (mode=%s inbox_item=%d status=%s)\n", res.AgentID, res.WakeMode, res.InboxItemID, res.Status)

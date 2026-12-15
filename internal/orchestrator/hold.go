@@ -248,6 +248,9 @@ func (o *Orchestrator) AcquireAgentHold(ctx context.Context, req AcquireHoldRequ
 	if agentID == "" {
 		return AcquireHoldResult{}, fmt.Errorf("agent_id is required")
 	}
+	if o.isLocalRecoveryPending(agentID) {
+		return AcquireHoldResult{}, fmt.Errorf("agent %q cannot acquire hold while local crash recovery is in progress: %w", agentID, ErrCrashRecoveryInProgress)
+	}
 	daemonNS := o.currentPIDNamespace()
 	reqNS := strings.TrimSpace(req.PIDNSInode)
 	if reqNS != "" && daemonNS != "" && reqNS != daemonNS {
@@ -262,6 +265,10 @@ func (o *Orchestrator) AcquireAgentHold(ctx context.Context, req AcquireHoldRequ
 	agentMu := o.agentReconcileLock(agentID)
 	agentMu.Lock()
 	defer agentMu.Unlock()
+
+	if o.isLocalRecoveryPending(agentID) {
+		return AcquireHoldResult{}, fmt.Errorf("agent %q cannot acquire hold while local crash recovery is in progress: %w", agentID, ErrCrashRecoveryInProgress)
+	}
 
 	detail, err := o.cfg.Store.GetAgentDetail(agentID)
 	if err != nil {

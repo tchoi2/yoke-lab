@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/authz"
 	"github.com/tchoi2/yoke/internal/store"
 	"golang.org/x/sync/errgroup"
 )
@@ -57,6 +58,8 @@ type WakeRequest struct {
 	TargetHarness   string          `json:"target_harness,omitempty"`
 	Payload         json.RawMessage `json:"payload,omitempty"`
 	Body            string          `json:"body,omitempty"`
+	ForceRecover    bool            `json:"force_recover,omitempty"`
+	SkipSnapshot    bool            `json:"skip_snapshot,omitempty"`
 }
 
 // WakeResult confirms an accepted wake delivery.
@@ -189,6 +192,35 @@ func (o *Orchestrator) Wake(_ context.Context, req WakeRequest) (WakeResult, err
 	wakeMode, body := firstNonEmpty(strings.TrimSpace(req.WakeMode), "auto"), strings.TrimSpace(req.Body)
 	targetHarness := strings.TrimSpace(req.TargetHarness)
 	lowMode := strings.ToLower(wakeMode)
+	if req.SkipSnapshot && !req.ForceRecover {
+		return WakeResult{}, fmt.Errorf("skip_snapshot requires force_recover=true")
+	}
+	if req.ForceRecover || req.SkipSnapshot {
+		sp := strings.TrimSpace(req.SenderPrincipal)
+		if strings.HasPrefix(sp, authz.KindAgent+":") || sp == authz.KindAgent {
+			return WakeResult{}, fmt.Errorf("%w: agent principals cannot invoke force_recover or skip_snapshot", authz.ErrForbidden)
+		}
+	}
+	if !req.ForceRecover && agt.Blocked && agt.BlockedKind == BlockedKindCrashRecoveryStalled {
+		return WakeResult{}, fmt.Errorf(
+			"agent %q is blocked (%s); run `yoke agents wake --force-recover %s` to retry crash recovery: %w",
+			agt.ID, BlockedKindCrashRecoveryStalled, agt.ID, store.ErrConflict,
+		)
+	}
+	if req.ForceRecover {
+		scheduled, ferr := o.ForceRecoverLocalAgentWithOptions(agt.ID, req.SkipSnapshot, req.SenderPrincipal)
+		if ferr != nil {
+			return WakeResult{}, ferr
+		}
+		hasExplicitWork := body != "" ||
+			strings.TrimSpace(req.TriggerSource) != "" ||
+			strings.TrimSpace(req.ExternalLinkID) != "" ||
+			(len(req.Payload) > 0 && string(req.Payload) != "null") ||
+			lowMode == "rollover:summary" || lowMode == "fresh" || targetHarness != ""
+		if scheduled && !hasExplicitWork {
+			return WakeResult{AgentID: agt.ID, WakeMode: wakeMode, Status: "recovery_scheduled"}, nil
+		}
+	}
 	if lowMode == "rollover:summary" || lowMode == "fresh" || targetHarness != "" {
 		rollMode := "rollover:summary"
 		if lowMode == "fresh" {
@@ -284,6 +316,9 @@ func (o *Orchestrator) Terminate(ctx context.Context, agentID string) error {
 	if herr := o.checkNotHeld(agt.ID, agt.State); herr != nil {
 		return herr
 	}
+	if o.isLocalRecoveryPending(agt.ID) {
+		return fmt.Errorf("agent %q cannot terminate while local crash recovery is in progress: %w", agt.ID, ErrCrashRecoveryInProgress)
+	}
 	// B1: NEVER hold agentReconcileLock while cancelling opening shells (an opening shell may
 	// need agentReconcileLock inside ensureRemoteSandboxForTurn / markWokenRemoteAgentIdleWarm).
 	// R5: only cancel opening shells here; do NOT close already-open shells with skipSnapshot=true
@@ -311,6 +346,9 @@ func (o *Orchestrator) Terminate(ctx context.Context, agentID string) error {
 	}
 	if herr := o.checkNotHeld(agt.ID, agt.State); herr != nil {
 		return herr
+	}
+	if o.isLocalRecoveryPending(agt.ID) {
+		return fmt.Errorf("agent %q cannot terminate while local crash recovery is in progress: %w", agt.ID, ErrCrashRecoveryInProgress)
 	}
 	o.cancelOpeningShellsForAgent(agt.ID, "agent_terminated")
 
@@ -642,6 +680,8 @@ func (o *Orchestrator) RetireAgentWithOptions(
 	for _, tid := range targetIDs {
 		o.clearKeepAlives(tid)
 		o.clearHoldIntent(tid)
+		o.clearLocalRecoveryState(tid)
+		o.clearLeaseHeldSince(tid)
 		o.emitLifecyclePhase(tid, PhaseRetired, "agent retired", store.AgentStateRetired, "retired", "")
 		o.deleteAgentEventChannel(tid)
 	}

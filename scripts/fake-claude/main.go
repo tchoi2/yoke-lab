@@ -783,6 +783,15 @@ func runStreamJSON(stateDir string, cfg cliConfig) {
 				})
 			}
 
+			// Optional workspace file write before handling turn directives (used by crash-recovery tests).
+			if idx := strings.Index(prompt, "WRITE_FILE:"); idx >= 0 {
+				rel := firstPromptToken(prompt[idx+len("WRITE_FILE:"):])
+				if rel != "" && !filepath.IsAbs(rel) && !strings.Contains(rel, "..") {
+					_ = os.MkdirAll(filepath.Dir(rel), 0o755)
+					_ = os.WriteFile(rel, []byte(fmt.Sprintf("written by fake-claude turn %d\n", turnCounter)), 0o644)
+				}
+			}
+
 			// Crash simulation before result.
 			if strings.Contains(prompt, "CRASH_NOW") {
 				out.send(map[string]any{

@@ -90,26 +90,28 @@ type persistedSnapshotRecord struct {
 }
 
 type persistedWorkspaceManifest struct {
-	WorkspaceID           string                             `json:"workspace_id"`
-	EnvID                 string                             `json:"env_id,omitempty"`
-	RepoPath              string                             `json:"repo_path"`
-	WorktreePath          string                             `json:"worktree_path"`
-	CanonicalWorktreePath string                             `json:"canonical_worktree_path"`
-	RemoteWorkDir         string                             `json:"remote_work_dir"`
-	GitDir                string                             `json:"git_dir"`
-	GitCommonDir          string                             `json:"git_common_dir"`
-	PrivateGitDir         string                             `json:"private_git_dir"`
-	PrivateBaseCommitOID  string                             `json:"private_base_commit_oid"`
-	ObjectFormat          string                             `json:"object_format,omitempty"`
-	ManagedWorktree       bool                               `json:"managed_worktree"`
-	BoundPolicy           PathPolicy                         `json:"bound_policy"`
-	BoundSpecHash         string                             `json:"bound_spec_hash,omitempty"`
-	BoundSessionKey       string                             `json:"bound_session_key,omitempty"`
-	IgnoreInternalDirs    []string                           `json:"ignore_internal_dirs,omitempty"`
-	BaseSnapshotID        string                             `json:"base_snapshot_id"`
-	LatestSnapshotID      string                             `json:"latest_snapshot_id"`
-	CreatedAt             time.Time                          `json:"created_at"`
-	Snapshots             map[string]persistedSnapshotRecord `json:"snapshots"`
+	WorkspaceID           string                               `json:"workspace_id"`
+	EnvID                 string                               `json:"env_id,omitempty"`
+	RepoPath              string                               `json:"repo_path"`
+	WorktreePath          string                               `json:"worktree_path"`
+	CanonicalWorktreePath string                               `json:"canonical_worktree_path"`
+	WorktreeDev           uint64                               `json:"worktree_dev,omitempty"`
+	RemoteWorkDir         string                               `json:"remote_work_dir"`
+	GitDir                string                               `json:"git_dir"`
+	GitCommonDir          string                               `json:"git_common_dir"`
+	PrivateGitDir         string                               `json:"private_git_dir"`
+	PrivateBaseCommitOID  string                               `json:"private_base_commit_oid"`
+	ObjectFormat          string                               `json:"object_format,omitempty"`
+	ManagedWorktree       bool                                 `json:"managed_worktree"`
+	BoundPolicy           PathPolicy                           `json:"bound_policy"`
+	BoundSpecHash         string                               `json:"bound_spec_hash,omitempty"`
+	BoundSessionKey       string                               `json:"bound_session_key,omitempty"`
+	IgnoreInternalDirs    []string                             `json:"ignore_internal_dirs,omitempty"`
+	BaseSnapshotID        string                               `json:"base_snapshot_id"`
+	LatestSnapshotID      string                               `json:"latest_snapshot_id"`
+	ExportedGitEntries    map[string]persistedGitInternalEntry `json:"exported_git_entries,omitempty"`
+	CreatedAt             time.Time                            `json:"created_at"`
+	Snapshots             map[string]persistedSnapshotRecord   `json:"snapshots"`
 }
 
 // resetStaleWorkspaceBeforeMaterialize makes initial Materialize idempotent when a

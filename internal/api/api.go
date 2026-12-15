@@ -1836,8 +1836,17 @@ func (s *Server) handleAgentWake(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if req.SkipSnapshot && !req.ForceRecover {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("skip_snapshot requires force_recover=true"))
+		return
+	}
+	p := s.principalFromRequest(r)
+	if (req.ForceRecover || req.SkipSnapshot) && p.IsAgent() {
+		writeErr(w, http.StatusForbidden, fmt.Errorf("%w: agent principals cannot invoke force_recover or skip_snapshot", authz.ErrForbidden))
+		return
+	}
 	req.AgentID = id
-	req.SenderPrincipal = s.principalFromRequest(r).String()
+	req.SenderPrincipal = p.String()
 	res, err := s.orch.Wake(r.Context(), req)
 	if err != nil {
 		writeOrchestratorErr(w, err)

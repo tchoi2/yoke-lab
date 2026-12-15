@@ -205,6 +205,13 @@ func (o *Orchestrator) ensureLocalWorkspaceAttached(ctx context.Context, fence s
 	if strings.TrimSpace(env.WorkspaceID) == "" || strings.TrimSpace(env.RootPath) == "" {
 		return store.Environment{}, false
 	}
+	if env.RootDev == 0 {
+		if dev, ok := o.statPathDev(env.RootPath); ok && dev > 0 {
+			if uerr := o.cfg.Store.UpdateEnvironmentRootDevFenced(fence, env.ID, dev, o.now()); uerr == nil {
+				env.RootDev = dev
+			}
+		}
+	}
 	if checker, ok := o.cfg.WorkspaceStore.(workspaceExistenceChecker); ok && checker.HasWorkspace(env.WorkspaceID) {
 		return env, true
 	}
@@ -366,6 +373,9 @@ func (o *Orchestrator) validateRewindPreconditionsLocked(agentID string) (store.
 		return store.AgentDetail{}, store.LeaderFence{}, err
 	}
 	agt := detail.Agent
+	if o.isLocalRecoveryPending(agt.ID) {
+		return store.AgentDetail{}, store.LeaderFence{}, fmt.Errorf("agent %q cannot rewind while local crash recovery is in progress: %w", agt.ID, ErrCrashRecoveryInProgress)
+	}
 	if err := o.checkNotHeld(agt.ID, agt.State); err != nil {
 		return store.AgentDetail{}, store.LeaderFence{}, err
 	}
@@ -402,10 +412,8 @@ func (o *Orchestrator) validateRewindPreconditionsLocked(agentID string) (store.
 // RewindAgent rewinds a managed agent's workspace (Code), conversation transcript (Conversation),
 // or both atomically (Both). All modes are refused while a turn, exec, or shell is active, or
 // while the agent is held/retired, and every rewind persists a durable checkpoint for Undo.
-//
-// Note (N3): Local workspace snapshots are tracked in the daemon's Zone 1 in-memory snapshot
-// index and do not persist across daemon restarts; after a restart, local code rewind/undo
-// fails closed until new turn snapshots are captured. Remote workspace snapshots persist on disk.
+// Both local and remote Zone 1 workspace snapshots persist on disk across daemon restarts when
+// snapshot persistence is enabled on the workspace store.
 func (o *Orchestrator) RewindAgent(ctx context.Context, req RewindRequest) (RewindResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -413,6 +421,9 @@ func (o *Orchestrator) RewindAgent(ctx context.Context, req RewindRequest) (Rewi
 	aid := strings.TrimSpace(req.AgentID)
 	if aid == "" {
 		return RewindResult{}, fmt.Errorf("agent_id is required")
+	}
+	if o.isLocalRecoveryPending(aid) {
+		return RewindResult{}, fmt.Errorf("agent %q cannot rewind while local crash recovery is in progress: %w", aid, ErrCrashRecoveryInProgress)
 	}
 	mode, err := normalizeRewindMode(req.Mode, req.Target)
 	if err != nil {
@@ -724,6 +735,9 @@ func (o *Orchestrator) UndoRewindAgent(ctx context.Context, req UndoRewindReques
 	aid := strings.TrimSpace(req.AgentID)
 	if aid == "" {
 		return RewindResult{}, fmt.Errorf("agent_id is required")
+	}
+	if o.isLocalRecoveryPending(aid) {
+		return RewindResult{}, fmt.Errorf("agent %q cannot rewind while local crash recovery is in progress: %w", aid, ErrCrashRecoveryInProgress)
 	}
 
 	agentMu := o.agentReconcileLock(aid)

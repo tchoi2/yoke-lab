@@ -801,11 +801,13 @@ func cmdDirectOrREPL(args []string) error {
 }
 
 func newProductionWorkspaceStore(cfg config.Config, dstore store.Store) *workspace.GitWorktreeStore {
-	return workspace.NewGitWorktreeStore(workspace.GitWorktreeStoreConfig{
+	ws := workspace.NewGitWorktreeStore(workspace.GitWorktreeStoreConfig{
 		RootDir:         cfg.WorktreesDir(),
 		PrivateStoreDir: filepath.Join(cfg.DataDir, "workspace-objects"),
 		FenceValidator:  workspace.NewStoreFenceValidator(dstore),
 	})
+	ws.SetPersistSnapshots(true)
+	return ws
 }
 
 func newProductionBundleStore(cfg config.Config, dstore store.Store) *workspace.GitBundleStore {
@@ -968,6 +970,12 @@ func cmdServe(args []string) error {
 		return err
 	}
 	defer dstore.Close()
+	if dataLock.Enforced() {
+		// Exclusive flock proves any prior daemon process for this DataDir has exited;
+		// expire its stale leader lease (preserving monotonic fence_token) so startup
+		// crash recovery runs immediately instead of waiting out the old TTL.
+		_ = dstore.ExpireStaleLeaderLease()
+	}
 
 	prov := provider.NewRouter(cfg)
 	mgr, err := sessionmanager.New(cfg, dstore, prov)

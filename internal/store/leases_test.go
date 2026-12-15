@@ -269,3 +269,91 @@ func TestRecordCumulativeCostDeltaResetAndHarnessIsolation(t *testing.T) {
 		t.Fatalf("negative initial reset=true, want false")
 	}
 }
+
+func TestReapStaleHeadlessLeasesFenced(t *testing.T) {
+	ds := openTestDaemonStore(t)
+	now := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+
+	// Daemon 1 acquires leader (fence=1).
+	l1, err := ds.AcquireSessionLease(LeaderLeaseKey, "orchestrator:daemon-1", "orchestrator", time.Minute, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fence1 := LeaderFence{LeaseKey: LeaderLeaseKey, HolderID: l1.HolderID, FenceToken: l1.FenceToken}
+
+	// Expire leader and Daemon 2 acquires leader (fence=2).
+	if err := ds.ExpireStaleLeaderLease(); err != nil {
+		t.Fatal(err)
+	}
+	l2, err := ds.AcquireSessionLease(LeaderLeaseKey, "orchestrator:daemon-2", "orchestrator", time.Minute, now.Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fence2 := LeaderFence{LeaseKey: LeaderLeaseKey, HolderID: l2.HolderID, FenceToken: l2.FenceToken}
+	if fence2.FenceToken != fence1.FenceToken+1 {
+		t.Fatalf("expected monotonic fence token %d, got %d", fence1.FenceToken+1, fence2.FenceToken)
+	}
+
+	// Seed leases that MUST be reaped (prior daemon epoch & legacy daemon adapter formats across arbitrary key prefixes).
+	mustReap := map[string]string{
+		"yoke-native:ses_dead_1":  FormatDaemonHeadlessHolderID(fence1, "agt_1", "n1"),
+		"turn:agt_1":              FormatDaemonHeadlessHolderID(fence1, "agt_1", "n2"),
+		"future-harness:ses_dead": FormatDaemonHeadlessHolderID(fence1, "agt_2", "n3"),
+		"same-inst-old-epoch":     FormatDaemonHeadlessHolderID(LeaderFence{HolderID: fence2.HolderID, FenceToken: 1}, "agt_dead_same", "n4"),
+		"yoke-native:ses_legacy":  "native-6790c506-dead-beef",
+		"legacy-cc-uuid":          "headless:agt_cc_dead:abcd",
+		"legacy-orch-turn":        "orchestrator:daemon-0:rand-nonce",
+	}
+	for k, h := range mustReap {
+		if _, err := ds.AcquireSessionLeaseWithRole(k, h, "headless", "worker", time.Hour, now); err != nil {
+			t.Fatalf("seed stale lease %q: %v", k, err)
+		}
+	}
+
+	// Seed leases that MUST be preserved.
+	mustKeep := []struct {
+		key    string
+		holder string
+		mode   string
+	}{
+		{"yoke-native:ses_cur", FormatDaemonHeadlessHolderID(fence2, "agt_cur", "c1"), "headless"},
+		{"same-inst-live-agent", FormatDaemonHeadlessHolderID(LeaderFence{HolderID: fence2.HolderID, FenceToken: 1}, "agt_live", "c2"), "headless"},
+		{"ext-worker-ses", "ext-1", "headless"},
+		{"pty:interactive-1", "pty-holder-1", "pty"},
+	}
+	for _, mk := range mustKeep {
+		if _, err := ds.AcquireSessionLeaseWithRole(mk.key, mk.holder, mk.mode, "worker", time.Hour, now); err != nil {
+			t.Fatalf("seed keep lease %q: %v", mk.key, err)
+		}
+	}
+
+	// Stale leader fence MUST be rejected with ErrLeaseLost without deleting any row.
+	if _, err := ds.ReapStaleHeadlessLeasesFenced(fence1, nil, now.Add(2*time.Second)); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("expected ErrLeaseLost for stale fence, got %v", err)
+	}
+	if _, err := ds.GetSessionLease("yoke-native:ses_dead_1"); err != nil {
+		t.Fatalf("stale fence should not have deleted lease: %v", err)
+	}
+
+	// Active leader fence reaps ALL prior-epoch daemon headless leases across every key prefix.
+	reaped, err := ds.ReapStaleHeadlessLeasesFenced(fence2, []string{"agt_live"}, now.Add(2*time.Second))
+	if err != nil {
+		t.Fatalf("ReapStaleHeadlessLeasesFenced: %v", err)
+	}
+	if reaped != len(mustReap) {
+		t.Fatalf("reaped=%d want %d", reaped, len(mustReap))
+	}
+	for k := range mustReap {
+		if l, gerr := ds.GetSessionLease(k); !errors.Is(gerr, ErrNotFound) {
+			t.Fatalf("expected stale lease %q deleted, got lease=%+v err=%v", k, l, gerr)
+		}
+	}
+	for _, mk := range mustKeep {
+		if _, gerr := ds.GetSessionLease(mk.key); gerr != nil {
+			t.Fatalf("expected lease %q preserved, got err=%v", mk.key, gerr)
+		}
+	}
+	if _, gerr := ds.GetSessionLease(LeaderLeaseKey); gerr != nil {
+		t.Fatalf("expected orchestrator leader lease preserved, got err=%v", gerr)
+	}
+}

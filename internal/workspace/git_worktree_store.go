@@ -524,6 +524,13 @@ func (s *GitWorktreeStore) Materialize(ctx context.Context, req MaterializeReq) 
 		createdAt:             now,
 	}
 
+	if s.persistsSnapshots() {
+		if perr := s.pinSnapshotCommit(ctx, ws, baseSnapID, treeOID, now); perr != nil {
+			cleanupOnErr()
+			return MountHandle{}, fmt.Errorf("pin baseline snapshot commit: %w", perr)
+		}
+	}
+
 	s.mu.Lock()
 	if _, exists := s.workspaces[wsID]; exists {
 		s.mu.Unlock()
@@ -533,6 +540,17 @@ func (s *GitWorktreeStore) Materialize(ctx context.Context, req MaterializeReq) 
 	s.workspaces[wsID] = ws
 	s.snapshots[baseSnapID] = baseSnap
 	s.mu.Unlock()
+
+	if s.persistsSnapshots() {
+		if merr := s.saveWorkspaceManifest(wsID); merr != nil {
+			s.mu.Lock()
+			delete(s.workspaces, wsID)
+			delete(s.snapshots, baseSnapID)
+			s.mu.Unlock()
+			cleanupOnErr()
+			return MountHandle{}, fmt.Errorf("persist workspace manifest: %w", merr)
+		}
+	}
 
 	return MountHandle{
 		WorkspaceID:    wsID,
@@ -1388,6 +1406,9 @@ func (s *GitWorktreeStore) ExportGit(ctx context.Context, req ExportGitReq) (Exp
 			}
 			maps.Copy(ws.exportedGitEntries, exportedEntries)
 			s.mu.Unlock()
+			if s.persistsSnapshots() {
+				_ = s.saveWorkspaceManifest(ws.id)
+			}
 		}
 		res.CommitOID = commitOID
 		res.ExportedAt = now
@@ -1434,29 +1455,38 @@ func (s *GitWorktreeStore) transferTreeToWorkspaceRepo(ctx context.Context, ws *
 	return nil
 }
 
-// Cleanup removes a managed worktree and Zone 1-private object store created by Materialize
-// and unregisters the workspace.
+// Cleanup removes a managed worktree, Zone 1-private object store, and persisted manifest
+// created by Materialize and unregisters the workspace.
 func (s *GitWorktreeStore) Cleanup(ctx context.Context, workspaceID string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	wsID := strings.TrimSpace(workspaceID)
+	if s.persistsSnapshots() {
+		_ = s.ensureLoaded(wsID)
+	}
 	s.mu.Lock()
-	ws, ok := s.workspaces[workspaceID]
+	ws, ok := s.workspaces[wsID]
 	if ok {
-		delete(s.workspaces, workspaceID)
+		delete(s.workspaces, wsID)
 		for sid, snap := range s.snapshots {
-			if snap.meta.WorkspaceID == workspaceID {
+			if snap.meta.WorkspaceID == wsID {
 				delete(s.snapshots, sid)
 			}
 		}
 	}
 	s.mu.Unlock()
-	if !ok {
-		return nil
-	}
 	var firstErr error
+	if mp := s.manifestPath(wsID); mp != "" {
+		if rerr := os.Remove(mp); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			firstErr = rerr
+		}
+	}
+	if !ok {
+		return firstErr
+	}
 	if ws.privateGitDir != "" {
-		if err := os.RemoveAll(ws.privateGitDir); err != nil {
+		if err := os.RemoveAll(ws.privateGitDir); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
@@ -1472,8 +1502,20 @@ func (s *GitWorktreeStore) Cleanup(ctx context.Context, workspaceID string) erro
 	return firstErr
 }
 
-// Close cleans up all managed worktrees and Zone 1-private object stores registered in this store.
+// Close releases in-memory workspace registrations. When snapshot persistence is disabled
+// (the default), it also cleans up all managed worktrees and Zone 1-private object stores.
+// When SetPersistSnapshots(true) is enabled, Zone 1 private object stores and manifests remain
+// on disk across daemon restarts so local workspaces rehydrate cleanly.
 func (s *GitWorktreeStore) Close(ctx context.Context) error {
+	persist := s.persistsSnapshots()
+	persistSnapshotsByStore.Delete(s)
+	if persist {
+		s.mu.Lock()
+		s.workspaces = make(map[string]*workspaceRecord)
+		s.snapshots = make(map[string]*snapshotRecord)
+		s.mu.Unlock()
+		return nil
+	}
 	s.mu.RLock()
 	ids := make([]string, 0, len(s.workspaces))
 	for id := range s.workspaces {
@@ -1635,6 +1677,14 @@ func (s *GitWorktreeStore) getWorkspace(id string) (*workspaceRecord, error) {
 	s.mu.RLock()
 	ws, ok := s.workspaces[id]
 	s.mu.RUnlock()
+	if !ok && s.persistsSnapshots() {
+		if err := s.ensureLoaded(id); err != nil {
+			return nil, err
+		}
+		s.mu.RLock()
+		ws, ok = s.workspaces[id]
+		s.mu.RUnlock()
+	}
 	if !ok {
 		return nil, fmt.Errorf("%w: %q", ErrWorkspaceNotFound, id)
 	}
@@ -1728,6 +1778,12 @@ func (s *GitWorktreeStore) captureSnapshot(ctx context.Context, ws *workspaceRec
 	now := s.now()
 	snapID := "snap_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
 
+	if s.persistsSnapshots() {
+		if perr := s.pinSnapshotCommit(ctx, ws, snapID, treeOID, now); perr != nil {
+			return nil, fmt.Errorf("pin snapshot commit %q: %w", snapID, perr)
+		}
+	}
+
 	s.mu.Lock()
 	parentID := ws.latestSnapshotID
 	rec := &snapshotRecord{
@@ -1755,6 +1811,16 @@ func (s *GitWorktreeStore) captureSnapshot(ctx context.Context, ws *workspaceRec
 	s.snapshots[snapID] = rec
 	ws.latestSnapshotID = snapID
 	s.mu.Unlock()
+
+	if s.persistsSnapshots() {
+		if merr := s.saveWorkspaceManifest(ws.id); merr != nil {
+			s.mu.Lock()
+			delete(s.snapshots, snapID)
+			ws.latestSnapshotID = parentID
+			s.mu.Unlock()
+			return nil, fmt.Errorf("persist workspace manifest for snapshot %q: %w", snapID, merr)
+		}
+	}
 
 	return rec, nil
 }
@@ -1932,6 +1998,7 @@ func runGitBoundedWithOpts(ctx context.Context, dir string, extraEnv []string, d
 		"GIT_CONFIG_GLOBAL=/dev/null",
 		"GIT_GRAFT_FILE=/dev/null",
 		"GIT_TERMINAL_PROMPT=0",
+		"GIT_NO_LAZY_FETCH=1",
 		"LANG=C",
 		"LC_ALL=C",
 	}
@@ -1990,7 +2057,7 @@ func runGitBoundedWithOpts(ctx context.Context, dir string, extraEnv []string, d
 	return buf, truncated, nil
 }
 
-func runGitWithOpts(ctx context.Context, dir string, extraEnv []string, stdin []byte, disableNoReplace bool, args ...string) ([]byte, error) {
+func newSanitizedGitCmd(ctx context.Context, dir string, extraEnv []string, disableNoReplace bool, args ...string) *exec.Cmd {
 	baseArgs := []string{
 		"-c", "core.fsmonitor=false",
 		"-c", "core.hooksPath=/dev/null",
@@ -2020,6 +2087,7 @@ func runGitWithOpts(ctx context.Context, dir string, extraEnv []string, stdin []
 		"GIT_CONFIG_GLOBAL=/dev/null",
 		"GIT_GRAFT_FILE=/dev/null",
 		"GIT_TERMINAL_PROMPT=0",
+		"GIT_NO_LAZY_FETCH=1",
 		"LANG=C",
 		"LC_ALL=C",
 	}
@@ -2033,6 +2101,11 @@ func runGitWithOpts(ctx context.Context, dir string, extraEnv []string, stdin []
 	// Re-pin locale after extraEnv so callers cannot accidentally break English git error matching.
 	env = append(env, "LANG=C", "LC_ALL=C", "LANGUAGE=C")
 	cmd.Env = env
+	return cmd
+}
+
+func runGitWithOpts(ctx context.Context, dir string, extraEnv []string, stdin []byte, disableNoReplace bool, args ...string) ([]byte, error) {
+	cmd := newSanitizedGitCmd(ctx, dir, extraEnv, disableNoReplace, args...)
 
 	if stdin != nil {
 		cmd.Stdin = bytes.NewReader(stdin)
@@ -2703,7 +2776,7 @@ func validateWorktreeOnDisk(worktreePath, canonWorktree string, ignoreDirs []str
 		if typ&os.ModeSymlink != 0 {
 			tgt, lerr := os.Readlink(full)
 			if lerr != nil {
-				return fmt.Errorf("%w: readlink %q: %v", ErrUnsafeRestore, rel, lerr)
+				return fmt.Errorf("readlink %q: %w", rel, lerr)
 			}
 			symlinks[rel] = tgt
 			return nil

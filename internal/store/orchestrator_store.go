@@ -456,6 +456,7 @@ func migrateOrchestratorSchema(db *sql.DB) error {
 		`ALTER TABLE environments ADD COLUMN work_lost_kind TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE environments ADD COLUMN work_lost_summary TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE environments ADD COLUMN work_lost_at TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE environments ADD COLUMN root_dev INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE inbox ADD COLUMN task_id TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE agent_holds ADD COLUMN wrapper_start_time INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE agent_holds ADD COLUMN child_start_time INTEGER NOT NULL DEFAULT 0`,
@@ -967,13 +968,27 @@ func (d *DaemonStore) MarkInboxItemDelivered(id int64, now time.Time) (bool, err
 
 // ClaimDueTimers atomically marks due unfired wake_timers with fired_at = now under the leader fence.
 func (d *DaemonStore) ClaimDueTimers(fence LeaderFence, limit int, now time.Time) ([]WakeTimer, error) {
-	return d.ClaimDueTimersExcludingWakeAgents(fence, limit, now, nil)
+	return d.ClaimDueTimersFiltered(fence, limit, nil, nil, now)
 }
 
 // ClaimDueTimersExcludingWakeAgents atomically marks due unfired wake_timers with fired_at = now
 // under the leader fence, skipping wake-triggering timers ('wake', 'batch_flush') for agents in
 // excludeWakeAgentIDs so those timers stay due until the exclusion lifts.
 func (d *DaemonStore) ClaimDueTimersExcludingWakeAgents(fence LeaderFence, limit int, now time.Time, excludeWakeAgentIDs []string) ([]WakeTimer, error) {
+	return d.ClaimDueTimersFiltered(fence, limit, nil, excludeWakeAgentIDs, now)
+}
+
+// ClaimDueTimersExcluding atomically marks due unfired wake_timers with fired_at = now under
+// the leader fence while leaving timers for any agent in excludeAgentIDs unclaimed so pending
+// background crash recovery never loses due wake/reschedule timers.
+func (d *DaemonStore) ClaimDueTimersExcluding(fence LeaderFence, limit int, excludeAgentIDs []string, now time.Time) ([]WakeTimer, error) {
+	return d.ClaimDueTimersFiltered(fence, limit, excludeAgentIDs, nil, now)
+}
+
+// ClaimDueTimersFiltered atomically marks due unfired wake_timers with fired_at = now under
+// the leader fence while skipping all timers for agents in excludeAllAgentIDs and skipping
+// wake-triggering timers ('wake', 'batch_flush') for agents in excludeWakeAgentIDs.
+func (d *DaemonStore) ClaimDueTimersFiltered(fence LeaderFence, limit int, excludeAllAgentIDs, excludeWakeAgentIDs []string, now time.Time) ([]WakeTimer, error) {
 	if limit <= 0 {
 		limit = 64
 	}
@@ -982,10 +997,13 @@ func (d *DaemonStore) ClaimDueTimersExcludingWakeAgents(fence LeaderFence, limit
 	}
 	nowStr := formatLeaseTime(now)
 
-	cleanExcluded := make([]string, 0, len(excludeWakeAgentIDs))
-	if len(excludeWakeAgentIDs) > 0 {
-		seen := make(map[string]struct{}, len(excludeWakeAgentIDs))
-		for _, raw := range excludeWakeAgentIDs {
+	dedupeIDs := func(in []string) []string {
+		if len(in) == 0 {
+			return nil
+		}
+		out := make([]string, 0, len(in))
+		seen := make(map[string]struct{}, len(in))
+		for _, raw := range in {
 			id := strings.TrimSpace(raw)
 			if id == "" {
 				continue
@@ -994,9 +1012,12 @@ func (d *DaemonStore) ClaimDueTimersExcludingWakeAgents(fence LeaderFence, limit
 				continue
 			}
 			seen[id] = struct{}{}
-			cleanExcluded = append(cleanExcluded, id)
+			out = append(out, id)
 		}
+		return out
 	}
+	cleanExcludeAll := dedupeIDs(excludeAllAgentIDs)
+	cleanExcludeWake := dedupeIDs(excludeWakeAgentIDs)
 
 	tx, err := d.db.Begin()
 	if err != nil {
@@ -1008,35 +1029,34 @@ func (d *DaemonStore) ClaimDueTimersExcludingWakeAgents(fence LeaderFence, limit
 		return nil, err
 	}
 
-	var rows *sql.Rows
-	if len(cleanExcluded) == 0 {
-		rows, err = tx.Query(`
-			SELECT id
-			FROM wake_timers
-			WHERE fired_at = '' AND wake_at <= ?
-			ORDER BY wake_at ASC, id ASC
-			LIMIT ?`,
-			nowStr, limit,
-		)
-	} else {
-		placeholders := strings.Repeat("?,", len(cleanExcluded))
+	query := `
+		SELECT id
+		FROM wake_timers
+		WHERE fired_at = '' AND wake_at <= ?`
+	args := make([]any, 0, len(cleanExcludeAll)+len(cleanExcludeWake)+2)
+	args = append(args, nowStr)
+	if len(cleanExcludeAll) > 0 {
+		placeholders := strings.Repeat("?,", len(cleanExcludeAll))
 		placeholders = placeholders[:len(placeholders)-1]
-		args := make([]any, 0, len(cleanExcluded)+2)
-		args = append(args, nowStr)
-		for _, id := range cleanExcluded {
+		for _, id := range cleanExcludeAll {
 			args = append(args, id)
 		}
-		args = append(args, limit)
-		rows, err = tx.Query(`
-			SELECT id
-			FROM wake_timers
-			WHERE fired_at = '' AND wake_at <= ?
-			  AND NOT (agent_id IN (`+placeholders+`) AND kind IN ('wake', 'batch_flush'))
-			ORDER BY wake_at ASC, id ASC
-			LIMIT ?`,
-			args...,
-		)
+		query += ` AND agent_id NOT IN (` + placeholders + `)`
 	}
+	if len(cleanExcludeWake) > 0 {
+		placeholders := strings.Repeat("?,", len(cleanExcludeWake))
+		placeholders = placeholders[:len(placeholders)-1]
+		for _, id := range cleanExcludeWake {
+			args = append(args, id)
+		}
+		query += ` AND NOT (agent_id IN (` + placeholders + `) AND kind IN ('wake', 'batch_flush'))`
+	}
+	query += `
+		ORDER BY wake_at ASC, id ASC
+		LIMIT ?`
+	args = append(args, limit)
+
+	rows, err := tx.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1312,7 +1332,7 @@ func (d *DaemonStore) ListAgentsWithDueWork(now time.Time) ([]string, error) {
 			FROM agents a
 			JOIN inbox i ON i.agent_id = a.id
 			WHERE a.state NOT IN ('retired', 'active', 'rescheduling')
-			  AND NOT (a.blocked = 1 AND a.blocked_kind = 'rollover_failed')
+			  AND NOT (a.blocked = 1 AND a.blocked_kind IN ('rollover_failed', 'crash_recovery_stalled'))
 			  AND i.state = 'queued'
 			  AND i.urgency = 'immediate'
 			  AND (i.available_at = '' OR i.available_at <= ?)
@@ -1987,13 +2007,19 @@ func ensureManagedWorkspaceTx(
 	if kind == EnvKindRemoteSandbox && strings.TrimSpace(remoteRef) == "" {
 		envState = "sleeping"
 	}
+	var rootDev int64
+	if kind == EnvKindLocalDir && strings.TrimSpace(rootPath) != "" {
+		if dev, ok := StatPathDev(rootPath); ok {
+			rootDev = int64(dev)
+		}
+	}
 	if _, err := tx.Exec(`
 		INSERT INTO environments (
-			id, workspace_id, kind, root_path, owner_principal, remote_principal, driver_name, remote_ref,
+			id, workspace_id, kind, root_path, root_dev, owner_principal, remote_principal, driver_name, remote_ref,
 			egress_profile, repo_ref, last_snapshot_id, state, last_error, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, '', ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, '', ?, ?)
 		ON CONFLICT(id) DO NOTHING`,
-		envID, wsID, kind, rootPath, owner, strings.TrimSpace(remotePrincipal), strings.TrimSpace(driverName), strings.TrimSpace(remoteRef),
+		envID, wsID, kind, rootPath, rootDev, owner, strings.TrimSpace(remotePrincipal), strings.TrimSpace(driverName), strings.TrimSpace(remoteRef),
 		strings.TrimSpace(egressProfile), strings.TrimSpace(repoRef), envState, nowStr, nowStr,
 	); err != nil {
 		return err
@@ -3273,18 +3299,22 @@ func (d *DaemonStore) UpdateSessionNativeRef(fence LeaderFence, sessionID, nativ
 }
 
 const environmentSelectCols = `
-	id, workspace_id, kind, root_path, owner_principal, remote_principal, driver_name, sandbox_id, remote_ref,
+	id, workspace_id, kind, root_path, root_dev, owner_principal, remote_principal, driver_name, sandbox_id, remote_ref,
 	egress_profile, repo_ref, last_snapshot_id, snapshot_pending, state, last_error,
 	work_lost, work_lost_kind, work_lost_summary, work_lost_at, created_at, updated_at`
 
 func scanEnvironment(scanner interface{ Scan(...any) error }) (Environment, error) {
 	var e Environment
+	var rootDevInt int64
 	var snapshotPendingInt, workLostInt int
 	err := scanner.Scan(
-		&e.ID, &e.WorkspaceID, &e.Kind, &e.RootPath, &e.OwnerPrincipal, &e.RemotePrincipal, &e.DriverName, &e.SandboxID, &e.RemoteRef,
+		&e.ID, &e.WorkspaceID, &e.Kind, &e.RootPath, &rootDevInt, &e.OwnerPrincipal, &e.RemotePrincipal, &e.DriverName, &e.SandboxID, &e.RemoteRef,
 		&e.EgressProfile, &e.RepoRef, &e.LastSnapshotID, &snapshotPendingInt, &e.State, &e.LastError,
 		&workLostInt, &e.WorkLostKind, &e.WorkLostSummary, &e.WorkLostAt, &e.CreatedAt, &e.UpdatedAt,
 	)
+	if rootDevInt > 0 {
+		e.RootDev = uint64(rootDevInt)
+	}
 	e.SnapshotPending = snapshotPendingInt != 0
 	e.WorkLost = workLostInt != 0
 	return e, err
@@ -3302,7 +3332,7 @@ func (d *DaemonStore) getEnvironmentByID(envID string) (Environment, error) {
 // GetAgentEnvironment returns the active Environment row bound to agentID.
 func (d *DaemonStore) GetAgentEnvironment(agentID string) (Environment, error) {
 	row := d.db.QueryRow(`
-		SELECT e.id, e.workspace_id, e.kind, e.root_path, e.owner_principal, e.remote_principal, e.driver_name, e.sandbox_id, e.remote_ref,
+		SELECT e.id, e.workspace_id, e.kind, e.root_path, e.root_dev, e.owner_principal, e.remote_principal, e.driver_name, e.sandbox_id, e.remote_ref,
 		       e.egress_profile, e.repo_ref, e.last_snapshot_id, e.snapshot_pending, e.state, e.last_error,
 		       e.work_lost, e.work_lost_kind, e.work_lost_summary, e.work_lost_at, e.created_at, e.updated_at
 		FROM workspace_mounts wm
@@ -3554,7 +3584,7 @@ func (d *DaemonStore) ListRemoteAgentsForReconcile() ([]RemoteAgentEnvironment, 
 		       a.depth, a.budget_usd, a.allocated_child_budget_usd, a.total_cost_usd, a.cost_capacity_billed, a.cost_capacity_models, a.cost_untracked, a.cost_untracked_models,
 		       a.pending_rollover_mode, a.pending_rollover_harness, a.pending_rollover_reason,
 		       a.created_at, a.updated_at, a.retired_at,
-		       e.id, e.workspace_id, e.kind, e.root_path, e.owner_principal, e.remote_principal, e.driver_name, e.sandbox_id, e.remote_ref,
+		       e.id, e.workspace_id, e.kind, e.root_path, e.root_dev, e.owner_principal, e.remote_principal, e.driver_name, e.sandbox_id, e.remote_ref,
 		       e.egress_profile, e.repo_ref, e.last_snapshot_id, e.snapshot_pending, e.state, e.last_error,
 		       e.work_lost, e.work_lost_kind, e.work_lost_summary, e.work_lost_at, e.created_at, e.updated_at
 		FROM agents a
@@ -3586,7 +3616,7 @@ func (d *DaemonStore) ListRemoteEnvironmentsWithErrors() ([]RemoteAgentEnvironme
 		       a.depth, a.budget_usd, a.allocated_child_budget_usd, a.total_cost_usd, a.cost_capacity_billed, a.cost_capacity_models, a.cost_untracked, a.cost_untracked_models,
 		       a.pending_rollover_mode, a.pending_rollover_harness, a.pending_rollover_reason,
 		       a.created_at, a.updated_at, a.retired_at,
-		       e.id, e.workspace_id, e.kind, e.root_path, e.owner_principal, e.remote_principal, e.driver_name, e.sandbox_id, e.remote_ref,
+		       e.id, e.workspace_id, e.kind, e.root_path, e.root_dev, e.owner_principal, e.remote_principal, e.driver_name, e.sandbox_id, e.remote_ref,
 		       e.egress_profile, e.repo_ref, e.last_snapshot_id, e.snapshot_pending, e.state, e.last_error,
 		       e.work_lost, e.work_lost_kind, e.work_lost_summary, e.work_lost_at, e.created_at, e.updated_at
 		FROM agents a
@@ -3724,6 +3754,7 @@ func scanRemoteAgentEnvironments(rows *sql.Rows) ([]RemoteAgentEnvironment, erro
 		var stateStr string
 		var blocked, costCapacity, costUntracked int
 		var capacityModelsRaw, untrackedModelsRaw string
+		var rootDevInt int64
 		var snapshotPendingInt, workLostInt int
 		var e Environment
 		if err := rows.Scan(
@@ -3732,11 +3763,14 @@ func scanRemoteAgentEnvironments(rows *sql.Rows) ([]RemoteAgentEnvironment, erro
 			&a.Depth, &a.BudgetUSD, &a.AllocatedChildBudgetUSD, &a.TotalCostUSD, &costCapacity, &capacityModelsRaw, &costUntracked, &untrackedModelsRaw,
 			&a.PendingRolloverMode, &a.PendingRolloverHarness, &a.PendingRolloverReason,
 			&a.CreatedAt, &a.UpdatedAt, &a.RetiredAt,
-			&e.ID, &e.WorkspaceID, &e.Kind, &e.RootPath, &e.OwnerPrincipal, &e.RemotePrincipal, &e.DriverName, &e.SandboxID, &e.RemoteRef,
+			&e.ID, &e.WorkspaceID, &e.Kind, &e.RootPath, &rootDevInt, &e.OwnerPrincipal, &e.RemotePrincipal, &e.DriverName, &e.SandboxID, &e.RemoteRef,
 			&e.EgressProfile, &e.RepoRef, &e.LastSnapshotID, &snapshotPendingInt, &e.State, &e.LastError,
 			&workLostInt, &e.WorkLostKind, &e.WorkLostSummary, &e.WorkLostAt, &e.CreatedAt, &e.UpdatedAt,
 		); err != nil {
 			return nil, err
+		}
+		if rootDevInt > 0 {
+			e.RootDev = uint64(rootDevInt)
 		}
 		a.Visibility = authz.NormalizeVisibility(a.Visibility)
 		a.CostCapacityBilled = costCapacity != 0
@@ -4332,4 +4366,527 @@ func (d *DaemonStore) EnsureAgentSessionNativeRef(fence LeaderFence, agentID, ha
 		CreatedAt:       nowStr,
 		UpdatedAt:       nowStr,
 	}, nil
+}
+
+// ReconcileLocalAgentStartupReq describes an atomic fenced startup crash-recovery
+// reconciliation for a local managed agent left in a non-sleeping/in-flight state
+// after an abrupt daemon termination (e.g., SIGKILL).
+type ReconcileLocalAgentStartupReq struct {
+	AgentID            string
+	EnvID              string
+	InterruptedReason  string
+	RecoverySnapshotID string
+	WorkLost           bool
+	WorkLostKind       string
+	WorkLostSummary    string
+	EventKind          string
+	EventSummary       string
+	ActorPrincipal     string
+	RootDev            uint64
+	SessionLeaseKeys   []string
+}
+
+// ReconcileLocalAgentStartupResult summarizes the durable state mutations committed
+// by ReconcileLocalAgentOnStartup.
+type ReconcileLocalAgentStartupResult struct {
+	InterruptedTaskIDs []string
+	Transitioned       bool
+	Skipped            bool
+}
+
+// StartTurnTasksFenced atomically upserts one or more tasks as status='running' under
+// the active leader fence right before a turn executes so a mid-turn daemon crash leaves
+// durable running-task provenance for startup crash recovery.
+func (d *DaemonStore) StartTurnTasksFenced(fence LeaderFence, tasks []Task, now time.Time) error {
+	if len(tasks) == 0 {
+		return nil
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStr := formatLeaseTime(now)
+
+	tx, err := d.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := assertLeaderFenceTx(tx, fence, nowStr); err != nil {
+		return err
+	}
+
+	for _, t := range tasks {
+		t.ID = strings.TrimSpace(t.ID)
+		t.AgentID = strings.TrimSpace(t.AgentID)
+		if t.ID == "" || t.AgentID == "" {
+			continue
+		}
+		if t.CreatedAt == "" {
+			t.CreatedAt = nowStr
+		}
+		t.UpdatedAt = nowStr
+		t.Status = TaskStatusRunning
+		reqPrincipal := strings.TrimSpace(t.RequesterPrincipal)
+		if reqPrincipal == "" {
+			reqPrincipal = authz.DaemonOwner()
+		}
+		if _, err := tx.Exec(`
+			INSERT INTO tasks (
+				id, agent_id, session_id, requester_id, requester_principal, external_link_id, idempotency_key,
+				prompt, status, outcome, report, snapshot_id, created_at, updated_at, completed_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', ?, ?, '')
+			ON CONFLICT(id) DO UPDATE SET
+				session_id = CASE WHEN excluded.session_id <> '' THEN excluded.session_id ELSE tasks.session_id END,
+				status = 'running',
+				updated_at = excluded.updated_at
+			WHERE tasks.agent_id = excluded.agent_id AND tasks.status IN ('queued', 'running')`,
+			t.ID, t.AgentID, t.SessionID, t.RequesterID, reqPrincipal, nullStringPtr(t.ExternalLinkID),
+			t.IdempotencyKey, t.Prompt, string(TaskStatusRunning), t.CreatedAt, t.UpdatedAt,
+		); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// ReconcileLocalAgentOnStartup atomically verifies the leader fence, marks any in-flight
+// running/interrupted tasks failed with InterruptedReason, updates the local environment's
+// recovery snapshot (or durable work_lost flag), releases stale headless session leases,
+// transitions the agent to sleeping, schedules a wake timer if queued inbox work exists,
+// and records a durable agent event in ONE transaction.
+func (d *DaemonStore) ReconcileLocalAgentOnStartup(
+	fence LeaderFence,
+	req ReconcileLocalAgentStartupReq,
+	now time.Time,
+) (ReconcileLocalAgentStartupResult, error) {
+	aid := strings.TrimSpace(req.AgentID)
+	if aid == "" {
+		return ReconcileLocalAgentStartupResult{}, fmt.Errorf("reconcile local agent startup: agent_id is required")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStr := formatLeaseTime(now)
+
+	tx, err := d.db.Begin()
+	if err != nil {
+		return ReconcileLocalAgentStartupResult{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := assertLeaderFenceTx(tx, fence, nowStr); err != nil {
+		return ReconcileLocalAgentStartupResult{}, err
+	}
+
+	var curState, foundingTaskID string
+	if err := tx.QueryRow(`SELECT state, founding_task_id FROM agents WHERE id = ?`, aid).Scan(&curState, &foundingTaskID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ReconcileLocalAgentStartupResult{}, fmt.Errorf("agent %q: %w", aid, ErrNotFound)
+		}
+		return ReconcileLocalAgentStartupResult{}, err
+	}
+	if AgentState(curState) == AgentStateRetired || AgentState(curState) == AgentStateHeld {
+		if err := tx.Commit(); err != nil {
+			return ReconcileLocalAgentStartupResult{}, err
+		}
+		return ReconcileLocalAgentStartupResult{Skipped: true}, nil
+	}
+
+	var res ReconcileLocalAgentStartupResult
+	reason := strings.TrimSpace(req.InterruptedReason)
+	snapID := strings.TrimSpace(req.RecoverySnapshotID)
+	if reason != "" {
+		seen := make(map[string]bool)
+		var interruptedIDs []string
+		addTaskID := func(id string) {
+			id = strings.TrimSpace(id)
+			if id == "" || seen[id] {
+				return
+			}
+			seen[id] = true
+			interruptedIDs = append(interruptedIDs, id)
+		}
+
+		// 1. All explicitly running tasks for this agent.
+		rows, qerr := tx.Query(`SELECT id FROM tasks WHERE agent_id = ? AND status = 'running' ORDER BY created_at ASC, id ASC`, aid)
+		if qerr != nil {
+			return ReconcileLocalAgentStartupResult{}, qerr
+		}
+		for rows.Next() {
+			var tid string
+			if serr := rows.Scan(&tid); serr != nil {
+				_ = rows.Close()
+				return ReconcileLocalAgentStartupResult{}, serr
+			}
+			addTaskID(tid)
+		}
+		if rerr := rows.Err(); rerr != nil {
+			_ = rows.Close()
+			return ReconcileLocalAgentStartupResult{}, rerr
+		}
+		_ = rows.Close()
+
+		// 2. Queued tasks whose inbox item was already drained ('delivered') before the crash
+		//    and have no remaining 'queued' inbox item (handles crashes between DrainAgentInbox
+		//    and StartTurnTasksFenced or legacy pre-crash DB rows).
+		rows2, qerr := tx.Query(`
+			SELECT DISTINCT t.id
+			FROM tasks t
+			JOIN inbox i ON i.agent_id = t.agent_id AND i.task_id = t.id
+			WHERE t.agent_id = ?
+			  AND t.status = 'queued'
+			  AND i.state = 'delivered'
+			  AND NOT EXISTS (
+			      SELECT 1 FROM inbox q
+			      WHERE q.agent_id = t.agent_id AND q.task_id = t.id AND q.state = 'queued'
+			  )
+			ORDER BY t.created_at ASC, t.id ASC`, aid)
+		if qerr != nil {
+			return ReconcileLocalAgentStartupResult{}, qerr
+		}
+		for rows2.Next() {
+			var tid string
+			if serr := rows2.Scan(&tid); serr != nil {
+				_ = rows2.Close()
+				return ReconcileLocalAgentStartupResult{}, serr
+			}
+			addTaskID(tid)
+		}
+		if rerr := rows2.Err(); rerr != nil {
+			_ = rows2.Close()
+			return ReconcileLocalAgentStartupResult{}, rerr
+		}
+		_ = rows2.Close()
+
+		// 3. Founding task still in 'queued' when initial inbox work was already drained.
+		if ftID := strings.TrimSpace(foundingTaskID); ftID != "" && !seen[ftID] {
+			var ftStatus string
+			if ferr := tx.QueryRow(`SELECT status FROM tasks WHERE id = ? AND agent_id = ?`, ftID, aid).Scan(&ftStatus); ferr == nil && TaskStatus(ftStatus) == TaskStatusQueued {
+				var deliveredCnt int
+				_ = tx.QueryRow(`SELECT COUNT(1) FROM inbox WHERE agent_id = ? AND state = 'delivered'`, aid).Scan(&deliveredCnt)
+				var queuedRefCnt int
+				_ = tx.QueryRow(`SELECT COUNT(1) FROM inbox WHERE agent_id = ? AND task_id = ? AND state = 'queued'`, aid, ftID).Scan(&queuedRefCnt)
+				if deliveredCnt > 0 && queuedRefCnt == 0 {
+					addTaskID(ftID)
+				}
+			}
+		}
+
+		for _, tid := range interruptedIDs {
+			if _, uerr := tx.Exec(`
+				UPDATE tasks
+				SET status = ?,
+				    outcome = 'interrupted',
+				    report = CASE WHEN report <> '' THEN report || char(10) || ? ELSE ? END,
+				    snapshot_id = CASE WHEN ? <> '' THEN ? ELSE snapshot_id END,
+				    updated_at = ?,
+				    completed_at = ?
+				WHERE id = ? AND agent_id = ? AND status IN ('running', 'queued')`,
+				string(TaskStatusFailed), reason, reason, snapID, snapID, nowStr, nowStr, tid, aid,
+			); uerr != nil {
+				return ReconcileLocalAgentStartupResult{}, uerr
+			}
+		}
+		res.InterruptedTaskIDs = interruptedIDs
+	}
+
+	envID := strings.TrimSpace(req.EnvID)
+	if envID != "" {
+		if req.WorkLost {
+			wk := strings.TrimSpace(req.WorkLostKind)
+			if wk == "" {
+				wk = "work_lost"
+			}
+			ws := strings.TrimSpace(req.WorkLostSummary)
+			if _, uerr := tx.Exec(`
+				UPDATE environments
+				SET work_lost = 1,
+				    work_lost_kind = ?,
+				    work_lost_summary = ?,
+				    work_lost_at = ?,
+				    last_error = ?,
+				    updated_at = ?
+				WHERE id = ? AND kind = ? AND state <> 'retired'`,
+				wk, ws, nowStr, ws, nowStr, envID, EnvKindLocalDir,
+			); uerr != nil {
+				return ReconcileLocalAgentStartupResult{}, uerr
+			}
+		} else if snapID != "" {
+			if _, uerr := tx.Exec(`
+				UPDATE environments
+				SET last_snapshot_id = ?,
+				    root_dev = CASE WHEN ? > 0 THEN ? ELSE root_dev END,
+				    snapshot_pending = 0,
+				    work_lost = 0,
+				    work_lost_kind = '',
+				    work_lost_summary = '',
+				    work_lost_at = '',
+				    last_error = '',
+				    updated_at = ?
+				WHERE id = ? AND kind = ? AND state <> 'retired'`,
+				snapID, int64(req.RootDev), int64(req.RootDev), nowStr, envID, EnvKindLocalDir,
+			); uerr != nil {
+				return ReconcileLocalAgentStartupResult{}, uerr
+			}
+		} else if req.RootDev > 0 {
+			if _, uerr := tx.Exec(`
+				UPDATE environments
+				SET root_dev = ?, updated_at = ?
+				WHERE id = ? AND kind = ? AND state <> 'retired'`,
+				int64(req.RootDev), nowStr, envID, EnvKindLocalDir,
+			); uerr != nil {
+				return ReconcileLocalAgentStartupResult{}, uerr
+			}
+		}
+	}
+
+	// Release stale headless session leases held by the crashed daemon for this agent
+	// (strictly mode='headless'; never touches orchestrator or interactive pty leases).
+	seenLease := make(map[string]bool, len(req.SessionLeaseKeys))
+	for _, lk := range req.SessionLeaseKeys {
+		lk = strings.TrimSpace(lk)
+		if lk == "" || seenLease[lk] {
+			continue
+		}
+		seenLease[lk] = true
+		if _, derr := tx.Exec(`DELETE FROM session_leases WHERE session_key = ? AND mode = 'headless'`, lk); derr != nil {
+			return ReconcileLocalAgentStartupResult{}, derr
+		}
+	}
+
+	if AgentState(curState) != AgentStateSleeping {
+		if _, uerr := tx.Exec(`
+			UPDATE agents
+			SET state = ?,
+			    idle_warm_until = '',
+			    blocked = CASE WHEN blocked_kind = 'crash_recovery_stalled' THEN 0 ELSE blocked END,
+			    blocked_kind = CASE WHEN blocked_kind = 'crash_recovery_stalled' THEN '' ELSE blocked_kind END,
+			    blocked_payload_json = CASE WHEN blocked_kind = 'crash_recovery_stalled' THEN '' ELSE blocked_payload_json END,
+			    blocked_at = CASE WHEN blocked_kind = 'crash_recovery_stalled' THEN '' ELSE blocked_at END,
+			    updated_at = ?
+			WHERE id = ? AND state NOT IN (?, ?)`,
+			string(AgentStateSleeping), nowStr, aid, string(AgentStateRetired), string(AgentStateHeld),
+		); uerr != nil {
+			return ReconcileLocalAgentStartupResult{}, uerr
+		}
+		res.Transitioned = true
+	} else {
+		if _, uerr := tx.Exec(`
+			UPDATE agents
+			SET blocked = 0,
+			    blocked_kind = '',
+			    blocked_payload_json = '',
+			    blocked_at = '',
+			    updated_at = ?
+			WHERE id = ? AND blocked = 1 AND blocked_kind = 'crash_recovery_stalled' AND state NOT IN (?, ?)`,
+			nowStr, aid, string(AgentStateRetired), string(AgentStateHeld),
+		); uerr != nil {
+			return ReconcileLocalAgentStartupResult{}, uerr
+		}
+	}
+
+	// Ensure any non-passive queued inbox items trigger an immediate wake after recovery
+	// even if their original wake timer was claimed while the agent was active before the crash.
+	var queuedNonPassive int
+	if qerr := tx.QueryRow(`
+		SELECT COUNT(1)
+		FROM inbox
+		WHERE agent_id = ? AND state = 'queued' AND urgency <> 'passive'`, aid,
+	).Scan(&queuedNonPassive); qerr != nil {
+		return ReconcileLocalAgentStartupResult{}, qerr
+	}
+	if queuedNonPassive > 0 {
+		if terr := upsertWakeTimerTx(tx, aid, "wake", "crash_recovery:"+aid, "{}", nowStr, nowStr, true); terr != nil {
+			return ReconcileLocalAgentStartupResult{}, terr
+		}
+	}
+
+	if ek := strings.TrimSpace(req.EventKind); ek != "" && strings.TrimSpace(req.EventSummary) != "" {
+		actor := strings.TrimSpace(req.ActorPrincipal)
+		if actor == "" {
+			actor = authz.System().String()
+		}
+		if _, eerr := tx.Exec(`
+			INSERT INTO agent_events (agent_id, kind, summary, actor_principal, created_at)
+			VALUES (?, ?, ?, ?, ?)`,
+			aid, ek, strings.TrimSpace(req.EventSummary), actor, nowStr,
+		); eerr != nil {
+			return ReconcileLocalAgentStartupResult{}, eerr
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return ReconcileLocalAgentStartupResult{}, err
+	}
+	return res, nil
+}
+
+// MarkLocalAgentCrashRecoveryStalledFenced atomically verifies the leader fence, holds the
+// agent with blocked=1 and blocked_kind="crash_recovery_stalled" (without setting work_lost
+// or mutating its workspace), and emits a durable crash_recovery_stalled agent event.
+func (d *DaemonStore) MarkLocalAgentCrashRecoveryStalledFenced(
+	fence LeaderFence,
+	agentID, summary, payloadJSON string,
+	now time.Time,
+) error {
+	aid := strings.TrimSpace(agentID)
+	if aid == "" {
+		return fmt.Errorf("mark crash recovery stalled: agent_id is required")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStr := formatLeaseTime(now)
+	payloadJSON = strings.TrimSpace(payloadJSON)
+	if payloadJSON == "" {
+		payloadJSON = "{}"
+	}
+	summary = strings.TrimSpace(summary)
+	if summary == "" {
+		summary = "local crash recovery stalled after repeated timeouts; worktree preserved"
+	}
+
+	tx, err := d.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := assertLeaderFenceTx(tx, fence, nowStr); err != nil {
+		return err
+	}
+
+	res, err := tx.Exec(`
+		UPDATE agents
+		SET blocked = 1,
+		    blocked_kind = 'crash_recovery_stalled',
+		    blocked_payload_json = ?,
+		    blocked_at = ?,
+		    updated_at = ?
+		WHERE id = ? AND state NOT IN (?, ?)`,
+		payloadJSON, nowStr, nowStr, aid, string(AgentStateRetired), string(AgentStateHeld),
+	)
+	if err != nil {
+		return err
+	}
+	if n, rerr := res.RowsAffected(); rerr != nil {
+		return rerr
+	} else if n == 0 {
+		var curState string
+		if qerr := tx.QueryRow(`SELECT state FROM agents WHERE id = ?`, aid).Scan(&curState); errors.Is(qerr, sql.ErrNoRows) {
+			return fmt.Errorf("agent %q: %w", aid, ErrNotFound)
+		} else if qerr != nil {
+			return qerr
+		}
+		return tx.Commit()
+	}
+
+	if _, eerr := tx.Exec(`
+		INSERT INTO agent_events (agent_id, kind, summary, actor_principal, created_at)
+		VALUES (?, 'crash_recovery_stalled', ?, ?, ?)`,
+		aid, summary, authz.System().String(), nowStr,
+	); eerr != nil {
+		return eerr
+	}
+	return tx.Commit()
+}
+
+// ClearLocalAgentCrashRecoveryStalledFenced atomically verifies the leader fence and clears
+// a crash_recovery_stalled block on agentID so a fresh recovery pass can run.
+func (d *DaemonStore) ClearLocalAgentCrashRecoveryStalledFenced(
+	fence LeaderFence,
+	agentID, summary, actorPrincipal string,
+	now time.Time,
+) (bool, error) {
+	aid := strings.TrimSpace(agentID)
+	if aid == "" {
+		return false, fmt.Errorf("clear crash recovery stalled: agent_id is required")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStr := formatLeaseTime(now)
+	actor := strings.TrimSpace(actorPrincipal)
+	if actor == "" {
+		actor = authz.System().String()
+	}
+
+	tx, err := d.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := assertLeaderFenceTx(tx, fence, nowStr); err != nil {
+		return false, err
+	}
+
+	res, err := tx.Exec(`
+		UPDATE agents
+		SET blocked = 0,
+		    blocked_kind = '',
+		    blocked_payload_json = '',
+		    blocked_at = '',
+		    updated_at = ?
+		WHERE id = ? AND blocked = 1 AND blocked_kind = 'crash_recovery_stalled' AND state NOT IN (?, ?)`,
+		nowStr, aid, string(AgentStateRetired), string(AgentStateHeld),
+	)
+	if err != nil {
+		return false, err
+	}
+	n, rerr := res.RowsAffected()
+	if rerr != nil {
+		return false, rerr
+	}
+	if n > 0 && strings.TrimSpace(summary) != "" {
+		if _, eerr := tx.Exec(`
+			INSERT INTO agent_events (agent_id, kind, summary, actor_principal, created_at)
+			VALUES (?, 'crash_recovery_force_retry', ?, ?, ?)`,
+			aid, strings.TrimSpace(summary), actor, nowStr,
+		); eerr != nil {
+			return false, eerr
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+// UpdateEnvironmentRootDevFenced backfills the recorded st_dev (root_dev) for a local_dir
+// environment under the active leader fence.
+func (d *DaemonStore) UpdateEnvironmentRootDevFenced(
+	fence LeaderFence,
+	envID string,
+	rootDev uint64,
+	now time.Time,
+) error {
+	id := strings.TrimSpace(envID)
+	if id == "" || rootDev == 0 {
+		return nil
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStr := formatLeaseTime(now)
+
+	tx, err := d.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := assertLeaderFenceTx(tx, fence, nowStr); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`
+		UPDATE environments
+		SET root_dev = ?, updated_at = ?
+		WHERE id = ? AND kind = ? AND state <> 'retired'`,
+		int64(rootDev), nowStr, id, EnvKindLocalDir,
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

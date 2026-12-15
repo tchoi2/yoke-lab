@@ -50,6 +50,7 @@ type Store interface {
 	RenewSessionLease(sessionKey, holderID string, fenceToken int64, ttl time.Duration, now time.Time) (SessionLease, error)
 	ReleaseSessionLease(sessionKey, holderID string, fenceToken int64) error
 	GetSessionLease(sessionKey string) (SessionLease, error)
+	ReapStaleHeadlessLeasesFenced(fence LeaderFence, liveAgentIDs []string, now time.Time) (int, error)
 	CountActiveLeasesByRole(now time.Time) (map[string]int, error)
 	GetCostWatermark(harness, nativeSessionID string) (prevTotalUSD float64, found bool, err error)
 	RecordCumulativeCost(harness, nativeSessionID string, curTotalUSD float64, now time.Time) (deltaUSD float64, reset bool, err error)
@@ -69,6 +70,8 @@ type Store interface {
 	MarkInboxItemDelivered(id int64, now time.Time) (bool, error)
 	ClaimDueTimers(fence LeaderFence, limit int, now time.Time) ([]WakeTimer, error)
 	ClaimDueTimersExcludingWakeAgents(fence LeaderFence, limit int, now time.Time, excludeWakeAgentIDs []string) ([]WakeTimer, error)
+	ClaimDueTimersExcluding(fence LeaderFence, limit int, excludeAgentIDs []string, now time.Time) ([]WakeTimer, error)
+	ClaimDueTimersFiltered(fence LeaderFence, limit int, excludeAllAgentIDs, excludeWakeAgentIDs []string, now time.Time) ([]WakeTimer, error)
 	ScheduleWakeTimer(fence LeaderFence, agentID, kind, dedupeKey, payloadJSON string, wakeAt, now time.Time) error
 	CancelAgentTimers(fence LeaderFence, agentID, kind string, now time.Time) error
 	DrainAgentInbox(fence LeaderFence, agentID string, now time.Time) ([]InboxItem, error)
@@ -78,6 +81,7 @@ type Store interface {
 	CountQueuedInbox(agentID string) (int, error)
 	ListAgentsWithDueWork(now time.Time) ([]string, error)
 	CommitTurnOutcome(fence LeaderFence, req CommitTurnOutcomeReq, now time.Time) error
+	StartTurnTasksFenced(fence LeaderFence, tasks []Task, now time.Time) error
 	TransitionAgentState(fence LeaderFence, agentID string, state AgentState, idleWarmUntil string, outboxItems []OutboxItem, now time.Time) error
 	ClaimPendingOutbox(fence LeaderFence, limit int, now time.Time) ([]OutboxItem, error)
 	MarkOutboxSent(fence LeaderFence, id int64, now time.Time) error
@@ -116,6 +120,10 @@ type Store interface {
 	ListDriverRuns(driverName string) ([]string, error)
 	ListReapableDriverRuns(driverName string) ([]string, error)
 	ReconcileRemoteAgentOnStartup(fence LeaderFence, agentID, envID string, now time.Time) error
+	ReconcileLocalAgentOnStartup(fence LeaderFence, req ReconcileLocalAgentStartupReq, now time.Time) (ReconcileLocalAgentStartupResult, error)
+	MarkLocalAgentCrashRecoveryStalledFenced(fence LeaderFence, agentID, summary, payloadJSON string, now time.Time) error
+	ClearLocalAgentCrashRecoveryStalledFenced(fence LeaderFence, agentID, summary, actorPrincipal string, now time.Time) (bool, error)
+	UpdateEnvironmentRootDevFenced(fence LeaderFence, envID string, rootDev uint64, now time.Time) error
 	MarkRemoteEnvironmentReapPending(fence LeaderFence, agentID, envID, lastErr string, now time.Time) error
 	MarkEnvironmentWorkLost(fence LeaderFence, envID, kind, summary string, now time.Time) error
 	ListWorkLostNotices(agentID string, limit int) ([]WorkLostNotice, error)

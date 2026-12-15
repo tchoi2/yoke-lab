@@ -141,6 +141,9 @@ func (s *GitWorktreeStore) VerifySnapshot(ctx context.Context, workspaceID, snap
 	} else if !info.IsDir() {
 		return fmt.Errorf("%w: private git store %q is not a directory", ErrSnapshotNotFound, ws.privateGitDir)
 	}
+	if err := verifyStoreObjectFormat(ctx, ws.privateGitDir, ws.objectFormat, false); err != nil {
+		return err
+	}
 	if !isValidHexOID(treeOID, ws.objectFormat) {
 		return fmt.Errorf("%w: snapshot %q tree_oid %q invalid for format %q",
 			ErrObjectFormatMismatch, snapID, treeOID, ws.objectFormat)
@@ -409,6 +412,11 @@ func (s *GitWorktreeStore) Rewind(ctx context.Context, req RewindReq) (Snapshot,
 	s.mu.Lock()
 	ws.latestSnapshotID = target.meta.SnapshotID
 	s.mu.Unlock()
+	if s.persistsSnapshots() {
+		if merr := s.saveWorkspaceManifest(ws.id); merr != nil {
+			return Snapshot{}, fmt.Errorf("persist workspace manifest after rewind: %w", merr)
+		}
+	}
 
 	return target.meta, nil
 }

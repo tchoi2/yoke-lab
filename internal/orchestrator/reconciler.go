@@ -136,6 +136,16 @@ type Orchestrator struct {
 	ticks              atomic.Int64
 	reapPendingDirty   atomic.Bool
 
+	localRecMu       sync.Mutex
+	localRecQueue    map[string]*localRecoveryEntry
+	localRecEpoch    int64
+	localRecRunning  bool
+	localRecCancel   context.CancelFunc
+	localRecGen      uint64
+	localRecDoneGen  uint64
+	localRecPassCh   chan struct{}
+	localRecNotifyCh chan struct{}
+
 	mu                  sync.Mutex
 	inFlight            map[string]struct{}
 	held                map[string]struct{}
@@ -145,6 +155,7 @@ type Orchestrator struct {
 	awake               map[string]awakeHandle
 	interruptedAgents   map[string]struct{}
 	rescheduleAttempts  map[string]int
+	leaseHeldSince      map[string]time.Time
 	autoRetries         map[string]*agentAutoRetryState
 	remoteDrivers       map[string]*remoteDriverEntry
 	remoteSandboxes     map[string]*liveRemoteSandbox
@@ -205,6 +216,13 @@ type Orchestrator struct {
 	testRewindMidpointHook                            func(agentID string)
 	testFailRewindPersistHook                         func(agentID string) error
 	testFailMarkUndoneHook                            func(agentID string) error
+	testLocalRecoveryTimeout                          time.Duration
+	testLocalRecoveryBaseBackoff                      time.Duration
+	testLocalRecoveryMaxBackoff                       time.Duration
+	testLocalRecoverySnapshotHook                     func(ctx context.Context, agentID, workspaceID string) error
+	testLocalReconcileStoreErrHook                    func(agentID string) error
+	testBeforeExecRewindCheckHook                     func(agentID string)
+	testStatDevFn                                     func(path string) (uint64, bool)
 }
 
 func (o *Orchestrator) setTestSetPendingErrHook(fn func(envID string, pending bool) error) {
@@ -304,6 +322,9 @@ func New(cfg Config) (*Orchestrator, error) {
 		outboxNotifyCh:     make(chan struct{}, 1),
 		reapNotifyCh:       make(chan struct{}, 1),
 		orphanScanNotifyCh: make(chan struct{}, 1),
+		localRecQueue:      make(map[string]*localRecoveryEntry),
+		localRecPassCh:     make(chan struct{}),
+		localRecNotifyCh:   make(chan struct{}, 1),
 		inFlight:           make(map[string]struct{}),
 		held:               make(map[string]struct{}),
 		holdIntents:        make(map[string]holdIntentEntry),
@@ -311,6 +332,7 @@ func New(cfg Config) (*Orchestrator, error) {
 		awake:              make(map[string]awakeHandle),
 		interruptedAgents:  make(map[string]struct{}),
 		rescheduleAttempts: make(map[string]int),
+		leaseHeldSince:     make(map[string]time.Time),
 		autoRetries:        make(map[string]*agentAutoRetryState),
 		keepAliveLeases:    make(map[string]map[string]keepAliveEntry),
 		prewarming:         make(map[string]struct{}),
@@ -328,21 +350,32 @@ func New(cfg Config) (*Orchestrator, error) {
 	}
 	userOnAcquire := cfg.Leader.OnAcquire
 	userOnReady := cfg.Leader.OnReady
+	userOnLose := cfg.Leader.OnLose
 	leaderCfg.OnAcquire = func(fence store.LeaderFence, activeByRole map[string]int) {
 		o.wakeQueue.SeedActiveCounts(activeByRole)
-		// Always run fenced remote reconcile on leader acquisition (even when len(o.remoteDrivers)==0,
-		// so removing a driver from config marks its persisted sandboxes reap_pending rather than ignoring them).
-		recCtx, cancel := context.WithTimeout(o.ctx, 15*time.Second)
-		_, _ = o.reconcileRemoteAgentsWithFence(recCtx, fence)
-		_ = o.reconcileAgentHolds(fence, o.now())
+		// Recover any leftover local rewind backup directories before capturing crash-recovery snapshots.
 		o.reconcileLocalRewindBackupsOnStartup(o.now())
-		o.seedUnavailableDriversOnAcquire()
+		// Keep OnAcquire fast and bounded (well under leader LeaseTTL, where renewal is not running):
+		// 1. Reap prior-epoch daemon headless leases (DB-only).
+		// 2. Run bounded remote startup reconcile.
+		// 3. Scan DB for crash-left local agents and enqueue them for the dedicated post-ready
+		//    background recovery worker (snapshot I/O runs AFTER leadership is ready and renewing).
+		recCtx, cancel := context.WithTimeout(o.ctx, 15*time.Second)
+		_, _ = o.cfg.Store.ReapStaleHeadlessLeasesFenced(fence, o.liveInProcessAgentIDs(), o.now())
+		_, _ = o.reconcileRemoteAgentsWithFence(recCtx, fence)
 		cancel()
+		o.enqueueCrashLeftLocalAgentsOnAcquire()
+		_ = o.reconcileAgentHolds(fence, o.now())
+		o.seedUnavailableDriversOnAcquire()
+		if freshCounts, cerr := o.cfg.Store.CountActiveLeasesByRole(o.now()); cerr == nil {
+			o.wakeQueue.SeedActiveCounts(freshCounts)
+		}
 		if userOnAcquire != nil {
 			userOnAcquire(fence, activeByRole)
 		}
 	}
 	leaderCfg.OnReady = func() {
+		o.startLocalRecoveryWorker()
 		o.Notify()
 		o.notifyOutbox()
 		if o.reapPendingDirty.Load() {
@@ -353,6 +386,12 @@ func New(cfg Config) (*Orchestrator, error) {
 		}
 		if userOnReady != nil {
 			userOnReady()
+		}
+	}
+	leaderCfg.OnLose = func() {
+		o.resetLocalRecoveryOnLose()
+		if userOnLose != nil {
+			userOnLose()
 		}
 	}
 	o.leader = NewLeaderElector(cfg.Store, leaderCfg)
@@ -485,6 +524,7 @@ func (o *Orchestrator) Stop() {
 		if cancel != nil {
 			cancel()
 		}
+		o.cancelLocalRecoveryWorker()
 		o.cancelAllOpeningShells("daemon_shutdown")
 		o.cancelAllSnapshotCoordTimers()
 		o.wg.Wait()
@@ -533,8 +573,16 @@ func (o *Orchestrator) ReconcileTicks() int64  { return o.ticks.Load() }
 func (o *Orchestrator) now() time.Time         { return o.cfg.Now().UTC() }
 
 func (o *Orchestrator) checkLeaseLost(err error) bool {
-	if errors.Is(err, store.ErrLeaseLost) {
+	if errors.Is(err, store.ErrLeaseLost) || errors.Is(err, workspace.ErrStaleFence) {
 		o.leader.MarkLost()
+		return true
+	}
+	return false
+}
+
+func (o *Orchestrator) checkLeaseLostForFence(fence store.LeaderFence, err error) bool {
+	if errors.Is(err, store.ErrLeaseLost) || errors.Is(err, workspace.ErrStaleFence) {
+		o.leader.MarkLostIfFence(fence.FenceToken)
 		return true
 	}
 	return false
@@ -562,7 +610,8 @@ func (o *Orchestrator) ReconcileOnce(ctx context.Context) error {
 	o.reapExpiredOrIdleShells(now)
 
 	excludedWakeAgents := o.activeHoldIntentAgents(now)
-	timers, err := o.cfg.Store.ClaimDueTimersExcludingWakeAgents(fence, 64, now, excludedWakeAgents)
+	pendingRecIDs := o.pendingLocalRecoveryAgentIDs()
+	timers, err := o.cfg.Store.ClaimDueTimersFiltered(fence, 64, pendingRecIDs, excludedWakeAgents, now)
 	if err != nil {
 		o.checkLeaseLost(err)
 		return err
@@ -608,7 +657,7 @@ func (o *Orchestrator) ReconcileOnce(ctx context.Context) error {
 				continue
 			}
 			fetchedAgents[id] = agt
-			if agt.State == store.AgentStateHeld || o.isHeld(id) {
+			if agt.State == store.AgentStateHeld || o.isHeld(id) || o.isLocalRecoveryPending(id) {
 				continue
 			}
 			if agt.State == store.AgentStateIdleWarm && agt.IdleWarmUntil != "" && agt.IdleWarmUntil <= nowStr {
@@ -619,7 +668,7 @@ func (o *Orchestrator) ReconcileOnce(ctx context.Context) error {
 			}
 			if agt.State != store.AgentStateActive &&
 				agt.State != store.AgentStateRescheduling &&
-				!(agt.Blocked && agt.BlockedKind == "launch_failed") &&
+				!(agt.Blocked && (agt.BlockedKind == "launch_failed" || agt.BlockedKind == BlockedKindCrashRecoveryStalled)) &&
 				o.hasEligibleImmediate(id, nowStr) {
 				wakeSet[id] = true
 			}
@@ -631,7 +680,7 @@ func (o *Orchestrator) ReconcileOnce(ctx context.Context) error {
 	// across CommitTurnOutcome + clearInFlight, so checking o.isInFlight inside
 	// sleepIdleAgent under agentReconcileLock serializes cleanly with a finishing turn.
 	for id := range sleepSet {
-		if wakeSet[id] || o.isHeld(id) || o.isCreatingRemote(id) {
+		if wakeSet[id] || o.isHeld(id) || o.isCreatingRemote(id) || o.isLocalRecoveryPending(id) {
 			continue
 		}
 		if err := o.sleepIdleAgent(ctx, fence, id, now); o.checkLeaseLost(err) {
@@ -660,7 +709,7 @@ func (o *Orchestrator) ReconcileOnce(ctx context.Context) error {
 	}
 	candidates := make([]store.Agent, 0, len(wakeSet))
 	for id := range wakeSet {
-		if o.isInFlight(id) || o.isHeld(id) || o.hasActiveHoldIntent(id, now) {
+		if o.isInFlight(id) || o.isHeld(id) || o.hasActiveHoldIntent(id, now) || o.isLocalRecoveryPending(id) {
 			continue
 		}
 		if reapPendingAgents[id] {
@@ -675,6 +724,9 @@ func (o *Orchestrator) ReconcileOnce(ctx context.Context) error {
 			}
 		}
 		if agt.State == store.AgentStateRetired || agt.State == store.AgentStateActive || agt.State == store.AgentStateHeld {
+			continue
+		}
+		if agt.Blocked && agt.BlockedKind == BlockedKindCrashRecoveryStalled {
 			continue
 		}
 		if agt.Blocked && agt.BlockedKind == "launch_failed" && !timerWakeSet[id] {
@@ -967,8 +1019,9 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 		workDir = "."
 	}
 
+	turnHolderID := o.daemonHeadlessHolderID(curFence(), agent.ID)
 	wakeResp, err := adp.StartOrWake(ctx, adapter.StartOrWakeReq{
-		AgentID: agent.ID, SessionID: sessionID, NativeSessionID: plan.nativeSessionID,
+		AgentID: agent.ID, SessionID: sessionID, NativeSessionID: plan.nativeSessionID, HolderID: turnHolderID,
 		Title: agent.Name, WorkDir: workDir, WakeMode: plan.wakeMode, Policy: pol, BlockedEnv: plan.blockedEnv, Role: agent.Kind,
 		Executor: wakeExec, Transport: wakeTransport, MemoryDir: wakeMemDir,
 	})
@@ -984,7 +1037,7 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 
 	releaseTurnLease := func() {}
 	if wakeResp.LeaseToken == 0 {
-		lk, lh := "turn:"+agent.ID, o.leader.HolderID()+":"+uuid.NewString()
+		lk, lh := "turn:"+agent.ID, turnHolderID
 		if tl, lerr := o.cfg.Store.AcquireSessionLeaseWithRole(lk, lh, "headless", agent.Kind, o.cfg.LeaseTTL, o.now()); lerr == nil {
 			released := false
 			releaseTurnLease = func() {
@@ -1121,6 +1174,32 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 	}
 	defer clearAwakeMeta()
 	o.consumeInterrupted(agent.ID)
+
+	// Persist in-flight task(s) as running under the active leader fence before RunTask
+	// so a mid-turn daemon crash (e.g. SIGKILL) leaves durable running-task provenance.
+	runningTasks := make([]store.Task, 0, 1+len(extraTaskIDs))
+	turnPrompt := strings.Join(promptParts, "\n\n")
+	runningTasks = append(runningTasks, store.Task{
+		ID:        taskID,
+		AgentID:   agent.ID,
+		SessionID: sessionID,
+		Prompt:    turnPrompt,
+		Status:    store.TaskStatusRunning,
+	})
+	for _, etid := range extraTaskIDs {
+		runningTasks = append(runningTasks, store.Task{
+			ID:        etid,
+			AgentID:   agent.ID,
+			SessionID: sessionID,
+			Prompt:    turnPrompt,
+			Status:    store.TaskStatusRunning,
+		})
+	}
+	if serr := o.cfg.Store.StartTurnTasksFenced(curFence(), runningTasks, o.now()); serr != nil {
+		if o.checkLeaseLost(serr) {
+			return
+		}
+	}
 
 	turnCtx, turnCancel := context.WithCancel(ctx)
 	defer turnCancel()
@@ -1450,21 +1529,65 @@ func (o *Orchestrator) handlePreTurnFailure(fence store.LeaderFence, agent store
 		o.mu.Lock()
 		o.rescheduleAttempts[agent.ID]++
 		attempt := o.rescheduleAttempts[agent.ID]
+		var leaseFirstSeen time.Time
+		if cause == LaunchCauseLeaseHeld {
+			if o.leaseHeldSince == nil {
+				o.leaseHeldSince = make(map[string]time.Time)
+			}
+			leaseFirstSeen = o.leaseHeldSince[agent.ID]
+			if leaseFirstSeen.IsZero() {
+				leaseFirstSeen = now
+				o.leaseHeldSince[agent.ID] = leaseFirstSeen
+			}
+		} else {
+			delete(o.leaseHeldSince, agent.ID)
+		}
 		o.mu.Unlock()
 
-		fmt.Fprintf(os.Stderr, "yoke: agent %s pre-turn failure (attempt %d/%d): %v\n",
-			agent.ID, attempt, o.cfg.MaxRescheduleAttempts, launchErr)
-
-		if attempt <= o.cfg.MaxRescheduleAttempts {
-			delay := min(5*time.Minute, o.cfg.RescheduleBaseDelay*time.Duration(1<<min(attempt-1, 8)))
-			if err := o.cfg.Store.TransitionAgentState(fence, agent.ID, store.AgentStateRescheduling, "", nil, now); err != nil {
-				o.checkLeaseLost(err)
+		if cause == LaunchCauseLeaseHeld {
+			leaseWindow := o.cfg.LeaseTTL
+			if leaseWindow < o.cfg.RescheduleBaseDelay {
+				leaseWindow = o.cfg.RescheduleBaseDelay
+			}
+			deadline := leaseFirstSeen.Add(leaseWindow)
+			if now.Before(deadline) {
+				maxStep := max(o.cfg.RescheduleBaseDelay, min(5*time.Second, leaseWindow/3))
+				delay := min(maxStep, o.cfg.RescheduleBaseDelay*time.Duration(1<<min(attempt-1, 4)))
+				if remaining := deadline.Sub(now); delay > remaining {
+					// Clamp the final retry just past the lease TTL deadline so an expiring
+					// lease succeeds on the final retry while a continuously-renewed lease
+					// fails cleanly once now >= deadline.
+					grace := min(50*time.Millisecond, max(time.Millisecond, o.cfg.RescheduleBaseDelay/4))
+					delay = remaining + grace
+				}
+				fmt.Fprintf(os.Stderr, "yoke: agent %s pre-turn lease held (attempt %d, retry in %s, ttl_window=%s): %v\n",
+					agent.ID, attempt, delay.Round(time.Millisecond), leaseWindow, launchErr)
+				if err := o.cfg.Store.TransitionAgentState(fence, agent.ID, store.AgentStateRescheduling, "", nil, now); err != nil {
+					o.checkLeaseLost(err)
+					return
+				}
+				if err := o.cfg.Store.ScheduleWakeTimer(fence, agent.ID, "wake", "reschedule:"+agent.ID, "{}", now.Add(delay), now); err != nil {
+					o.checkLeaseLost(err)
+				}
 				return
 			}
-			if err := o.cfg.Store.ScheduleWakeTimer(fence, agent.ID, "wake", "reschedule:"+agent.ID, "{}", now.Add(delay), now); err != nil {
-				o.checkLeaseLost(err)
+			fmt.Fprintf(os.Stderr, "yoke: agent %s pre-turn lease still held past lease TTL (%s, attempts=%d): %v\n",
+				agent.ID, leaseWindow, attempt, launchErr)
+		} else {
+			fmt.Fprintf(os.Stderr, "yoke: agent %s pre-turn failure (attempt %d/%d): %v\n",
+				agent.ID, attempt, o.cfg.MaxRescheduleAttempts, launchErr)
+
+			if attempt <= o.cfg.MaxRescheduleAttempts {
+				delay := min(5*time.Minute, o.cfg.RescheduleBaseDelay*time.Duration(1<<min(attempt-1, 8)))
+				if err := o.cfg.Store.TransitionAgentState(fence, agent.ID, store.AgentStateRescheduling, "", nil, now); err != nil {
+					o.checkLeaseLost(err)
+					return
+				}
+				if err := o.cfg.Store.ScheduleWakeTimer(fence, agent.ID, "wake", "reschedule:"+agent.ID, "{}", now.Add(delay), now); err != nil {
+					o.checkLeaseLost(err)
+				}
+				return
 			}
-			return
 		}
 	} else if permanent {
 		fmt.Fprintf(os.Stderr, "yoke: agent %s permanent pre-turn failure (fail-fast, cause=%s): %v\n", agent.ID, cause, launchErr)
@@ -1719,7 +1842,35 @@ func (o *Orchestrator) isAwake(id string) bool {
 func (o *Orchestrator) resetReschedule(id string) {
 	o.mu.Lock()
 	delete(o.rescheduleAttempts, id)
+	delete(o.leaseHeldSince, id)
 	o.mu.Unlock()
+}
+
+func (o *Orchestrator) daemonHeadlessHolderID(fence store.LeaderFence, agentID string) string {
+	return store.FormatDaemonHeadlessHolderID(fence, agentID, uuid.NewString())
+}
+
+func (o *Orchestrator) liveInProcessAgentIDs() []string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	seen := make(map[string]bool, len(o.inFlight)+len(o.awake))
+	for id := range o.inFlight {
+		seen[id] = true
+	}
+	for id := range o.awake {
+		seen[id] = true
+	}
+	for id := range o.held {
+		seen[id] = true
+	}
+	for id := range o.rewinding {
+		seen[id] = true
+	}
+	out := make([]string, 0, len(seen))
+	for id := range seen {
+		out = append(out, id)
+	}
+	return out
 }
 func (o *Orchestrator) isRewinding(id string) bool {
 	o.mu.Lock()

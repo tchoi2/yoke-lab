@@ -192,6 +192,28 @@ func (l *LeaderElector) MarkLost() {
 	}
 }
 
+// MarkLostIfFence drops leadership ONLY when the current active leader fence token matches
+// expectedToken, preventing an already-superseded background worker from an earlier epoch
+// from spuriously dropping a newly acquired leader lease.
+func (l *LeaderElector) MarkLostIfFence(expectedToken int64) bool {
+	if expectedToken <= 0 {
+		return false
+	}
+	l.mu.Lock()
+	if !l.isLeader || l.fenceToken != expectedToken {
+		l.mu.Unlock()
+		return false
+	}
+	l.isLeader = false
+	l.acquiring = false
+	l.fenceToken = 0
+	l.mu.Unlock()
+	if l.cfg.OnLose != nil {
+		l.cfg.OnLose()
+	}
+	return true
+}
+
 // Release voluntarily gives up leadership and deletes our lease row if we still hold it.
 func (l *LeaderElector) Release() error {
 	l.mu.Lock()

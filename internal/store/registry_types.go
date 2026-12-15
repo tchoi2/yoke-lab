@@ -355,6 +355,7 @@ type Environment struct {
 	WorkspaceID     string `json:"workspace_id"`
 	Kind            string `json:"kind"`
 	RootPath        string `json:"root_path,omitempty"`
+	RootDev         uint64 `json:"root_dev,omitempty"`
 	OwnerPrincipal  string `json:"owner_principal,omitempty"`
 	RemotePrincipal string `json:"remote_principal,omitempty"`
 	DriverName      string `json:"driver_name,omitempty"`

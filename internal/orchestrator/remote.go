@@ -2759,8 +2759,9 @@ type DiffWorkspaceOptions struct {
 	MaxPatchBytes int
 }
 
-// DiffAgentWorkspace returns a read-only Layer 4 pre-promote DiffReport for a remote-placed
-// agent comparing its latest verified Zone 1 snapshot against its immutable baseline snapshot.
+// DiffAgentWorkspace returns a read-only Layer 4 pre-promote DiffReport for a managed
+// agent (local git worktree or remote sandbox) comparing its latest verified Zone 1
+// snapshot against its immutable baseline snapshot.
 func (o *Orchestrator) DiffAgentWorkspace(ctx context.Context, agentID string) (workspace.DiffReport, error) {
 	return o.DiffAgentWorkspaceWithOptions(ctx, agentID, DiffWorkspaceOptions{})
 }
@@ -2768,25 +2769,50 @@ func (o *Orchestrator) DiffAgentWorkspace(ctx context.Context, agentID string) (
 // DiffAgentWorkspaceWithOptions returns a strictly read-only Layer 4 DiffReport from verified
 // Zone 1 snapshots (NEVER creating a new snapshot), optionally including a size-capped unified patch.
 func (o *Orchestrator) DiffAgentWorkspaceWithOptions(ctx context.Context, agentID string, opts DiffWorkspaceOptions) (workspace.DiffReport, error) {
-	if o.cfg.BundleStore == nil {
-		return workspace.DiffReport{}, fmt.Errorf("remote workspace store is not configured")
-	}
 	aid := strings.TrimSpace(agentID)
-	if err := o.waitForSnapshotCoverage(ctx, aid, 0); err != nil {
-		return workspace.DiffReport{}, err
-	}
 	detail, err := o.cfg.Store.GetAgentDetail(aid)
 	if err != nil {
 		return workspace.DiffReport{}, err
 	}
-	if detail.Environment == nil || detail.Environment.Kind != store.EnvKindRemoteSandbox {
-		return workspace.DiffReport{}, fmt.Errorf("agent %q is not backed by a remote sandbox environment", detail.Agent.ID)
+	if detail.Environment == nil {
+		return workspace.DiffReport{}, fmt.Errorf("agent %q has no workspace environment: %w", detail.Agent.ID, workspace.ErrWorkspaceNotFound)
+	}
+
+	var wsStore workspace.WorkspaceStore
+	switch detail.Environment.Kind {
+	case store.EnvKindRemoteSandbox:
+		if o.cfg.BundleStore == nil {
+			return workspace.DiffReport{}, fmt.Errorf("remote workspace store is not configured")
+		}
+		if err := o.waitForSnapshotCoverage(ctx, aid, 0); err != nil {
+			return workspace.DiffReport{}, err
+		}
+		// Re-read detail after waiting for async snapshot coverage so LastSnapshotID is current.
+		detail, err = o.cfg.Store.GetAgentDetail(aid)
+		if err != nil {
+			return workspace.DiffReport{}, err
+		}
+		if detail.Environment == nil {
+			return workspace.DiffReport{}, fmt.Errorf("agent %q has no workspace environment: %w", detail.Agent.ID, workspace.ErrWorkspaceNotFound)
+		}
+		wsStore = o.cfg.BundleStore
+	case store.EnvKindLocalDir:
+		if o.cfg.WorkspaceStore == nil {
+			return workspace.DiffReport{}, fmt.Errorf("local workspace store is not configured")
+		}
+		wsStore = o.cfg.WorkspaceStore
+	default:
+		return workspace.DiffReport{}, fmt.Errorf("agent %q has unsupported workspace environment kind %q", detail.Agent.ID, detail.Environment.Kind)
+	}
+
+	if strings.TrimSpace(detail.Environment.WorkspaceID) == "" {
+		return workspace.DiffReport{}, fmt.Errorf("agent %q has no bound workspace: %w", detail.Agent.ID, workspace.ErrWorkspaceNotFound)
 	}
 	if strings.TrimSpace(detail.Environment.LastSnapshotID) == "" {
 		return workspace.DiffReport{}, fmt.Errorf("agent %q has no verified Zone 1 snapshot yet: %w", detail.Agent.ID, workspace.ErrSnapshotNotFound)
 	}
 	pathPol := buildWorkspacePathPolicy(detail.Mount)
-	return o.cfg.BundleStore.Diff(ctx, workspace.DiffReq{
+	return wsStore.Diff(ctx, workspace.DiffReq{
 		WorkspaceID:         detail.Environment.WorkspaceID,
 		CandidateSnapshotID: detail.Environment.LastSnapshotID,
 		IncludePatch:        opts.IncludePatch,
@@ -2802,26 +2828,51 @@ func (o *Orchestrator) DiffAgentWorkspaceWithOptions(ctx context.Context, agentI
 	})
 }
 
-// PromoteAgentWorkspace promotes a remote-placed agent's latest verified Zone 1 snapshot
-// back into the host git repository under the active leader lease fence and Layer 4 diff gate.
+// PromoteAgentWorkspace promotes a managed agent's (local git worktree or remote sandbox)
+// latest verified Zone 1 snapshot back into the host git repository under the active leader
+// lease fence and Layer 4 diff gate.
 func (o *Orchestrator) PromoteAgentWorkspace(ctx context.Context, agentID string, req PromoteWorkspaceReq) (workspace.ExportResult, error) {
-	if o.cfg.BundleStore == nil {
-		return workspace.ExportResult{}, fmt.Errorf("remote workspace store is not configured")
-	}
 	fence, ok := o.leader.Fence()
 	if !ok {
 		return workspace.ExportResult{}, store.ErrLeaseLost
 	}
 	aid := strings.TrimSpace(agentID)
-	if err := o.waitForSnapshotCoverage(ctx, aid, 0); err != nil {
-		return workspace.ExportResult{}, err
-	}
 	detail, err := o.cfg.Store.GetAgentDetail(aid)
 	if err != nil {
 		return workspace.ExportResult{}, err
 	}
-	if detail.Environment == nil || detail.Environment.Kind != store.EnvKindRemoteSandbox {
-		return workspace.ExportResult{}, fmt.Errorf("agent %q is not backed by a remote sandbox environment", detail.Agent.ID)
+	if detail.Environment == nil {
+		return workspace.ExportResult{}, fmt.Errorf("agent %q has no workspace environment: %w", detail.Agent.ID, workspace.ErrWorkspaceNotFound)
+	}
+
+	var wsStore workspace.WorkspaceStore
+	switch detail.Environment.Kind {
+	case store.EnvKindRemoteSandbox:
+		if o.cfg.BundleStore == nil {
+			return workspace.ExportResult{}, fmt.Errorf("remote workspace store is not configured")
+		}
+		if err := o.waitForSnapshotCoverage(ctx, aid, 0); err != nil {
+			return workspace.ExportResult{}, err
+		}
+		detail, err = o.cfg.Store.GetAgentDetail(aid)
+		if err != nil {
+			return workspace.ExportResult{}, err
+		}
+		if detail.Environment == nil {
+			return workspace.ExportResult{}, fmt.Errorf("agent %q has no workspace environment: %w", detail.Agent.ID, workspace.ErrWorkspaceNotFound)
+		}
+		wsStore = o.cfg.BundleStore
+	case store.EnvKindLocalDir:
+		if o.cfg.WorkspaceStore == nil {
+			return workspace.ExportResult{}, fmt.Errorf("local workspace store is not configured")
+		}
+		wsStore = o.cfg.WorkspaceStore
+	default:
+		return workspace.ExportResult{}, fmt.Errorf("agent %q has unsupported workspace environment kind %q", detail.Agent.ID, detail.Environment.Kind)
+	}
+
+	if strings.TrimSpace(detail.Environment.WorkspaceID) == "" {
+		return workspace.ExportResult{}, fmt.Errorf("agent %q has no bound workspace: %w", detail.Agent.ID, workspace.ErrWorkspaceNotFound)
 	}
 	if strings.TrimSpace(detail.Environment.LastSnapshotID) == "" {
 		return workspace.ExportResult{}, fmt.Errorf("agent %q has no verified Zone 1 snapshot yet: %w", detail.Agent.ID, workspace.ErrSnapshotNotFound)
@@ -2837,7 +2888,7 @@ func (o *Orchestrator) PromoteAgentWorkspace(ctx context.Context, agentID string
 	}
 
 	pathPol := buildWorkspacePathPolicy(detail.Mount)
-	res, err := o.cfg.BundleStore.ExportGit(ctx, workspace.ExportGitReq{
+	res, err := wsStore.ExportGit(ctx, workspace.ExportGitReq{
 		WorkspaceID:         detail.Environment.WorkspaceID,
 		CandidateSnapshotID: detail.Environment.LastSnapshotID,
 		Policy:              pathPol,

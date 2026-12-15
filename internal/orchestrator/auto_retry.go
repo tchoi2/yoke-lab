@@ -22,6 +22,7 @@ import (
 // Canonical pre-turn launch_failed cause labels recorded in blocked_payload_json.
 const (
 	LaunchCauseDriverUnavailable = "driver_unavailable"
+	LaunchCauseLeaseHeld         = "lease_held"
 	LaunchCauseTransient         = "transient"
 	LaunchCausePermanent         = "permanent"
 	LaunchCauseBadSpec           = "bad_spec"
@@ -64,6 +65,9 @@ type agentAutoRetryState struct {
 func classifyPreTurnError(err error) (cause string, permanent bool) {
 	if err == nil || errors.Is(err, ErrRemoteReapPending) {
 		return "", false
+	}
+	if errors.Is(err, store.ErrLeaseHeld) {
+		return LaunchCauseLeaseHeld, false
 	}
 	switch {
 	case errors.Is(err, store.ErrUntrackedModelBudgetBlocked),

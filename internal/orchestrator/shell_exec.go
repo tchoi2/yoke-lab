@@ -255,6 +255,9 @@ func (o *Orchestrator) validateShellExecTarget(agentID string) (store.AgentDetai
 	if err := o.checkNotHeld(agt.ID, agt.State); err != nil {
 		return store.AgentDetail{}, store.LeaderFence{}, nil, err
 	}
+	if o.isLocalRecoveryPending(agt.ID) {
+		return store.AgentDetail{}, store.LeaderFence{}, nil, fmt.Errorf("agent %q cannot run shell/exec while local crash recovery is in progress: %w", agt.ID, ErrCrashRecoveryInProgress)
+	}
 	if o.isRewinding(agt.ID) {
 		return store.AgentDetail{}, store.LeaderFence{}, nil, fmt.Errorf("agent %q is currently rewinding: %w", agt.ID, ErrRewindActive)
 	}
@@ -516,6 +519,9 @@ func (o *Orchestrator) ExecAgent(ctx context.Context, req ExecAgentRequest) (Exe
 		agt = detail.Agent
 		env = *detail.Environment
 	}
+	if o.testBeforeExecRewindCheckHook != nil {
+		o.testBeforeExecRewindCheckHook(agt.ID)
+	}
 	o.mu.Lock()
 	// Q1(c): refuse new execs once orchestrator shutdown has begun so a late exec cannot
 	// race shutdownRemoteSandboxes' final snapshot and destroy!
@@ -526,6 +532,7 @@ func (o *Orchestrator) ExecAgent(ctx context.Context, req ExecAgentRequest) (Exe
 	}
 	if _, rw := o.rewinding[agt.ID]; rw {
 		o.mu.Unlock()
+		agentMu.Unlock()
 		return ExecAgentResult{}, fmt.Errorf("agent %q is currently rewinding: %w", agt.ID, ErrRewindActive)
 	}
 	if o.activeExecs == nil {
