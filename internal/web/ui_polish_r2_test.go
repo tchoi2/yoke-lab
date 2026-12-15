@@ -1280,4 +1280,32 @@ func TestWebUI_OpenSSEStreamTerminatesOnLogoutAllAndExpiry(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatalf("open /v1/agents/{id}/events SSE stream did not close after UI session expiry")
 	}
+
+	// 3. Rendered managed-agent UI page includes plain per-epoch seq dedup so
+	// replayed SSE frames on reconnect never double-render tool blocks or text.
+	c3 := mintCookie()
+	pageReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/?agent="+agID, nil)
+	pageReq.AddCookie(c3)
+	pageResp, err := http.DefaultClient.Do(pageReq)
+	if err != nil {
+		t.Fatalf("GET managed agent page: %v", err)
+	}
+	pageBody, _ := io.ReadAll(pageResp.Body)
+	_ = pageResp.Body.Close()
+	if pageResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET managed agent page status=%d, want 200", pageResp.StatusCode)
+	}
+	html := string(pageBody)
+	for _, needle := range []string{
+		"shouldSkipDuplicateSeq",
+		"sseLastSeq",
+		"if (seq <= 0) return false;",
+		"markRetiredSSE",
+		"sseRetired",
+		"setSSEHealth('retired')",
+	} {
+		if !strings.Contains(html, needle) {
+			t.Fatalf("managed agent UI page missing SSE reconnect/retire helper %q", needle)
+		}
+	}
 }

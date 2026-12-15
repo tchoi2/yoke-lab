@@ -1,6 +1,7 @@
 package redact
 
 import (
+	"encoding/json"
 	"reflect"
 	"strings"
 	"testing"
@@ -53,6 +54,129 @@ func TestScrubLogSecrets_Patterns(t *testing.T) {
 			forbidden: []string{"xyz123", "hld_1234567890", "remote-workspace-objects"},
 			wantSub:   []string{"API_KEY=[redacted]", "[redacted-path]"},
 		},
+		{
+			name:      "json quoted sensitive keys preserve valid json",
+			in:        `{"api_key": "sk-secret123456", "password": "hunter2secret", "access_token": "tok_abc12345", "client_secret":"s3cr3tval", "access-token": "tok_hyphen99", "input_tokens": 123, "has_password": true, "secret": null}`,
+			forbidden: []string{"sk-secret123456", "hunter2secret", "tok_abc12345", "s3cr3tval", "tok_hyphen99"},
+			wantSub: []string{
+				`"api_key": "[redacted]"`,
+				`"password": "[redacted]"`,
+				`"access_token": "[redacted]"`,
+				`"client_secret":"[redacted]"`,
+				`"access-token": "[redacted]"`,
+				`"input_tokens": 123`,
+				`"has_password": true`,
+				`"secret": null`,
+			},
+		},
+		{
+			name:      "quoted env keys",
+			in:        `"API_KEY"="hunter2secret" 'SECRET_TOKEN'=hunter2secret2 "PASSWORD": "hunter2secret3"`,
+			forbidden: []string{"hunter2secret", "hunter2secret2", "hunter2secret3"},
+			wantSub:   []string{`"API_KEY"=[redacted]`, `'SECRET_TOKEN'=[redacted]`, `"PASSWORD": "[redacted]"`},
+		},
+		{
+			name:      "escaped quotes inside double quoted values",
+			in:        `cmd --password "abc\"def\"ghi" API_KEY="foo\"bar" {"password": "baz\"qux", "ok": "yes"} curl --user "bob:pa\"ss"`,
+			forbidden: []string{"abc", "def", "ghi", "foo", "bar", "baz", "qux", "pa\\\"ss"},
+			wantSub:   []string{`--password [redacted]`, `API_KEY=[redacted]`, `{"password": "[redacted]", "ok": "yes"}`, `--user [redacted]`},
+		},
+		{
+			name:      "escaped trailing backslash before closing quote",
+			in:        `{"password": "secretTail\\"} {"keep": "visible"}`,
+			forbidden: []string{"secretTail"},
+			wantSub:   []string{`{"password": "[redacted]"}`, `{"keep": "visible"}`},
+		},
+		{
+			name:      "yaml colon-space keys and normalized camelCase/kebab keys",
+			in:        "api_key: secretVal1\napi_key: \"secretVal2\"\n  - password: secretVal3\nx-api-key: tok_123456\nprivate-key: privVal1\nprivateKey: privVal2\nPRIVATEKEY: privVal3\npassphrase: correct horse battery staple\ndb_password: my multi word pass\nAuthorization: Basic dXNlcjpwYXNz\nAuthorization: ApiKey abc def\nAuthorization: AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/2024, SignedHeaders=host, Signature=deadbeef\nProxy-Authorization: Digest username=\"bob\", response=\"digestresp\"\ninput_tokens: 42\noutput_tokens: 10\nhas_password: true\npassword_min_length: 12\nsecret: null\ncredentials: {}\ncredentials:\n  user: alice",
+			forbidden: []string{"secretVal1", "secretVal2", "secretVal3", "tok_123456", "privVal1", "privVal2", "privVal3", "correct horse", "battery staple", "multi word pass", "dXNlcjpwYXNz", "abc def", "deadbeef", "digestresp"},
+			wantSub: []string{
+				"api_key: [redacted]",
+				"  - password: [redacted]",
+				"x-api-key: [redacted]",
+				"private-key: [redacted]",
+				"privateKey: [redacted]",
+				"PRIVATEKEY: [redacted]",
+				"passphrase: [redacted]",
+				"db_password: [redacted]",
+				"Authorization: [redacted]",
+				"Proxy-Authorization: [redacted]",
+				"input_tokens: 42",
+				"output_tokens: 10",
+				"has_password: true",
+				"password_min_length: 12",
+				"secret: null",
+				"credentials: {}",
+				"credentials:\n  user: alice",
+			},
+		},
+		{
+			name:      "mid-line prose with colon-space untouched",
+			in:        "The token: expired yesterday\nNote on the password: it's hashed with bcrypt.\nSee the secret: later\nCheck authorization: ok",
+			forbidden: []string{"[redacted]"},
+			wantSub: []string{
+				"The token: expired yesterday",
+				"Note on the password: it's hashed with bcrypt.",
+				"See the secret: later",
+				"Check authorization: ok",
+			},
+		},
+		{
+			name:      "json normalized kebab/camelCase and authorization/passphrase keys",
+			in:        `{"x-api-key":"s1","private-key":"s2","privateKey":"s3","PRIVATEKEY":"s4","Authorization":"Basic s5","passphrase":"s6","apiKey":"s7"}`,
+			forbidden: []string{"s1", "s2", "s3", "s4", "s5", "s6", "s7"},
+			wantSub: []string{
+				`"x-api-key":"[redacted]"`,
+				`"private-key":"[redacted]"`,
+				`"privateKey":"[redacted]"`,
+				`"PRIVATEKEY":"[redacted]"`,
+				`"Authorization":"[redacted]"`,
+				`"passphrase":"[redacted]"`,
+				`"apiKey":"[redacted]"`,
+			},
+		},
+		{
+			name: "curl -H --header and verbose >/< auth and x-api-key headers",
+			in: strings.Join([]string{
+				`curl -H "Authorization: Basic hunter2basic" https://example.com`,
+				`curl -H 'Authorization: Token hunter2tok' https://example.com`,
+				`curl -H "X-Api-Key: hunter2xak" https://example.com`,
+				`curl --header "Proxy-Authorization: Digest username=\"bob\", response=\"hunter2dig\"" https://example.com`,
+				`curl --header='X-Api-Key: hunter2xak2' https://example.com`,
+				`curl -H "Content-Type: application/json" https://example.com`,
+				"> Authorization: Basic hunter2v1",
+				"< Authorization: Basic hunter2v2",
+				"> X-Api-Key: hunter2v3",
+				"< X-Api-Key: hunter2v4",
+			}, "\n"),
+			forbidden: []string{"hunter2basic", "hunter2tok", "hunter2xak", "hunter2dig", "hunter2xak2", "hunter2v1", "hunter2v2", "hunter2v3", "hunter2v4"},
+			wantSub: []string{
+				`-H "Authorization: [redacted]"`,
+				`-H 'Authorization: [redacted]'`,
+				`-H "X-Api-Key: [redacted]"`,
+				`--header "Proxy-Authorization: [redacted]"`,
+				`--header='X-Api-Key: [redacted]'`,
+				`-H "Content-Type: application/json"`,
+				"> Authorization: [redacted]",
+				"< Authorization: [redacted]",
+				"> X-Api-Key: [redacted]",
+				"< X-Api-Key: [redacted]",
+			},
+		},
+		{
+			name:      "negative non-secret words and json usage metrics untouched",
+			in:        `BYPASS=1 COMPASS=north PASSAGE="hello" {"bypass":"1","compass":"north","passage":"hello","input_tokens":123,"output_tokens":45,"cache_read_input_tokens":0}`,
+			forbidden: []string{"[redacted]"},
+			wantSub: []string{
+				`BYPASS=1`,
+				`COMPASS=north`,
+				`PASSAGE="hello"`,
+				`"input_tokens":123`,
+				`"output_tokens":45`,
+				`"cache_read_input_tokens":0`,
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -69,6 +193,23 @@ func TestScrubLogSecrets_Patterns(t *testing.T) {
 				}
 			}
 		})
+	}
+
+	// Verify JSON-quoted key redaction preserves valid JSON structure.
+	jsonInputs := []string{
+		`{"api_key": "sk-secret123456"}`,
+		`{"password": "hunter2secret"}`,
+		`{"access_token": "tok_abc12345"}`,
+		`{"client_secret":"s3cr3tval"}`,
+		`{"password": "foo\"bar", "input_tokens": 42, "ok": true}`,
+		`{"password": "foo\\"}`,
+	}
+	for _, raw := range jsonInputs {
+		got := ScrubLogSecrets(raw)
+		var parsed map[string]any
+		if err := json.Unmarshal([]byte(got), &parsed); err != nil {
+			t.Fatalf("ScrubLogSecrets(%q) produced invalid JSON %q: %v", raw, got, err)
+		}
 	}
 }
 
@@ -129,15 +270,52 @@ func TestSharedSensitiveListsMatchRegexAlternatives(t *testing.T) {
 	if got := logSecretTokenRE.String(); got != wantToken {
 		t.Fatalf("logSecretTokenRE out of sync with SensitiveAuthKeywords:\n got: %s\nwant: %s", got, wantToken)
 	}
-	wantEnv := `(?i)\b([A-Z0-9_]*(?:` + joinRegexAlternation(SensitiveEnvKeySubstrings) + `)[A-Z0-9_]*)\s*=\s*([^\s"',;]+)`
+	envSubs := joinNormalizedEnvKeyAlternation(SensitiveEnvKeySubstrings)
+	wantEnv := `(?i)\b([A-Z0-9_]*(?:` + envSubs + `)[A-Z0-9_]*)\s*=\s*(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|[^\s"',;]+)`
 	if got := logSecretEnvRE.String(); got != wantEnv {
 		t.Fatalf("logSecretEnvRE out of sync with SensitiveEnvKeySubstrings:\n got: %s\nwant: %s", got, wantEnv)
 	}
-	wantLong := `(?i)(--(?:` + joinRegexAlternation(SensitiveLongFlags) + `))(=|\s+)(?:'[^']*'|"[^"]*"|[^\s"';]+)`
+	wantEnvDQ := `(?i)("[A-Z0-9_-]*(?:` + envSubs + `)[A-Z0-9_-]*")\s*=\s*(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|[^\s"',;]+)`
+	if got := logSecretEnvDQRE.String(); got != wantEnvDQ {
+		t.Fatalf("logSecretEnvDQRE out of sync with SensitiveEnvKeySubstrings:\n got: %s\nwant: %s", got, wantEnvDQ)
+	}
+	wantEnvSQ := `(?i)('[A-Z0-9_-]*(?:` + envSubs + `)[A-Z0-9_-]*')\s*=\s*(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|[^\s"',;]+)`
+	if got := logSecretEnvSQRE.String(); got != wantEnvSQ {
+		t.Fatalf("logSecretEnvSQRE out of sync with SensitiveEnvKeySubstrings:\n got: %s\nwant: %s", got, wantEnvSQ)
+	}
+	wantJSONDQ := `(?i)("[A-Z0-9_-]*(?:` + envSubs + `)[A-Z0-9_-]*"\s*:\s*)(?:"(?:\\[\s\S]|[^"\\])+"|'[^']+')`
+	if got := logSecretJSONKeyDQRE.String(); got != wantJSONDQ {
+		t.Fatalf("logSecretJSONKeyDQRE out of sync with SensitiveEnvKeySubstrings:\n got: %s\nwant: %s", got, wantJSONDQ)
+	}
+	wantJSONSQ := `(?i)('[A-Z0-9_-]*(?:` + envSubs + `)[A-Z0-9_-]*'\s*:\s*)(?:"(?:\\[\s\S]|[^"\\])+"|'[^']+')`
+	if got := logSecretJSONKeySQRE.String(); got != wantJSONSQ {
+		t.Fatalf("logSecretJSONKeySQRE out of sync with SensitiveEnvKeySubstrings:\n got: %s\nwant: %s", got, wantJSONSQ)
+	}
+	wantAuthHdr := `(?im)^([ \t]*(?:(?:-[ \t]+)|(?:[><][ \t]+))?(?:proxy-)?authorization:[ \t]+)([^\r\n]+)`
+	if got := logSecretAuthHeaderRE.String(); got != wantAuthHdr {
+		t.Fatalf("logSecretAuthHeaderRE mismatch:\n got: %s\nwant: %s", got, wantAuthHdr)
+	}
+	wantYAMLEOL := `(?im)^([ \t]*(?:(?:-[ \t]+)|(?:[><][ \t]+))?[A-Z0-9_-]*(?:PASSWORD|PASSPHRASE)[A-Z0-9_-]*:[ \t]+)(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|[^\r\n]+)`
+	if got := logSecretYAMLEOLRE.String(); got != wantYAMLEOL {
+		t.Fatalf("logSecretYAMLEOLRE mismatch:\n got: %s\nwant: %s", got, wantYAMLEOL)
+	}
+	wantYAML := `(?im)^([ \t]*(?:(?:-[ \t]+)|(?:[><][ \t]+))?[A-Z0-9_-]*(?:` + envSubs + `)[A-Z0-9_-]*:[ \t]+)(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|(?:basic|digest|token)[ \t]+[^\s"',;{}\[\]]+|[^\s"',;{}\[\]]+)`
+	if got := logSecretYAMLKeyRE.String(); got != wantYAML {
+		t.Fatalf("logSecretYAMLKeyRE out of sync with SensitiveEnvKeySubstrings:\n got: %s\nwant: %s", got, wantYAML)
+	}
+	wantHdrDQ := `(?i)((?:^|[\s;|&])(?:(?-i:-H)|--header)(?:=|\s+)"(?:(?:proxy-)?authorization|x-api-key):[ \t]*)((?:\\[^\r\n]|[^"\\\r\n])+)(")`
+	if got := logSecretHeaderFlagDQRE.String(); got != wantHdrDQ {
+		t.Fatalf("logSecretHeaderFlagDQRE mismatch:\n got: %s\nwant: %s", got, wantHdrDQ)
+	}
+	wantHdrSQ := `(?i)((?:^|[\s;|&])(?:(?-i:-H)|--header)(?:=|\s+)'(?:(?:proxy-)?authorization|x-api-key):[ \t]*)([^'\r\n]+)(')`
+	if got := logSecretHeaderFlagSQRE.String(); got != wantHdrSQ {
+		t.Fatalf("logSecretHeaderFlagSQRE mismatch:\n got: %s\nwant: %s", got, wantHdrSQ)
+	}
+	wantLong := `(?i)(--(?:` + joinRegexAlternation(SensitiveLongFlags) + `))(=|\s+)(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|[^\s"';]+)`
 	if got := logSecretLongFlagRE.String(); got != wantLong {
 		t.Fatalf("logSecretLongFlagRE out of sync with SensitiveLongFlags:\n got: %s\nwant: %s", got, wantLong)
 	}
-	wantUser := `(?i)(^|[\s;|&])(` + joinRegexAlternation(SensitiveUserFlags) + `)(=|\s+)(?:'[^']*:[^']*'|"[^"]*:[^"]*"|[^\s"';:]+:[^\s"';]+)`
+	wantUser := `(?i)(^|[\s;|&])(` + joinRegexAlternation(SensitiveUserFlags) + `)(=|\s+)(?:'[^']*:[^']*'|"(?:\\[\s\S]|[^"\\])*:(?:\\[\s\S]|[^"\\])*"|[^\s"';:]+:[^\s"';]+)`
 	if got := logSecretUserFlagRE.String(); got != wantUser {
 		t.Fatalf("logSecretUserFlagRE out of sync with SensitiveUserFlags:\n got: %s\nwant: %s", got, wantUser)
 	}
@@ -183,19 +361,45 @@ func TestSharedSensitiveListsMatchRegexAlternatives(t *testing.T) {
 		}
 	}
 
-	// Every sensitive env key substring must appear in logSecretEnvRE and be redacted.
+	// Every sensitive env key substring must appear in env/JSON/YAML regexes and be redacted.
 	envSrc := logSecretEnvRE.String()
+	jsonDQSrc := logSecretJSONKeyDQRE.String()
+	yamlSrc := logSecretYAMLKeyRE.String()
 	for _, sub := range SensitiveEnvKeySubstrings {
-		if !strings.Contains(envSrc, sub) {
-			t.Fatalf("SensitiveEnvKeySubstrings entry %q missing from logSecretEnvRE %q", sub, envSrc)
+		normPat := strings.ReplaceAll(sub, "_", "[_-]?")
+		if !strings.Contains(envSrc, normPat) {
+			t.Fatalf("SensitiveEnvKeySubstrings entry %q (%q) missing from logSecretEnvRE %q", sub, normPat, envSrc)
+		}
+		if !strings.Contains(jsonDQSrc, normPat) {
+			t.Fatalf("SensitiveEnvKeySubstrings entry %q (%q) missing from logSecretJSONKeyDQRE %q", sub, normPat, jsonDQSrc)
+		}
+		if !strings.Contains(yamlSrc, normPat) {
+			t.Fatalf("SensitiveEnvKeySubstrings entry %q (%q) missing from logSecretYAMLKeyRE %q", sub, normPat, yamlSrc)
 		}
 		if !ContainsSensitiveEnvKey("MY_" + sub + "_VAL") {
 			t.Fatalf("ContainsSensitiveEnvKey(MY_%s_VAL) = false, want true", sub)
 		}
-		in := "MY_" + sub + "=topsecret999"
-		got := ScrubLogSecrets(in)
-		if strings.Contains(got, "topsecret999") || !strings.Contains(got, "[redacted]") {
-			t.Fatalf("ScrubLogSecrets(%q) = %q, expected redaction", in, got)
+		kebab := strings.ToLower(strings.ReplaceAll(sub, "_", "-"))
+		noSep := strings.ToLower(strings.ReplaceAll(sub, "_", ""))
+		if !ContainsSensitiveEnvKey("x-" + kebab) {
+			t.Fatalf("ContainsSensitiveEnvKey(x-%s) = false, want true", kebab)
+		}
+		if !ContainsSensitiveEnvKey("my" + noSep) {
+			t.Fatalf("ContainsSensitiveEnvKey(my%s) = false, want true", noSep)
+		}
+		for _, in := range []string{
+			"MY_" + sub + "=topsecret999",
+			`"MY_` + sub + `"="topsecret999"`,
+			`'MY_` + sub + `'=topsecret999`,
+			`{"my_` + strings.ToLower(sub) + `": "topsecret999"}`,
+			`{"x-` + kebab + `": "topsecret999"}`,
+			`{"my` + noSep + `": "topsecret999"}`,
+			"x-" + kebab + ": topsecret999",
+		} {
+			got := ScrubLogSecrets(in)
+			if strings.Contains(got, "topsecret999") || !strings.Contains(got, "[redacted]") {
+				t.Fatalf("ScrubLogSecrets(%q) = %q, expected redaction", in, got)
+			}
 		}
 	}
 }
@@ -207,8 +411,17 @@ func scrubLogSecretsUnguarded(s string) string {
 	out := logSecretPEMRE.ReplaceAllString(s, "[redacted]")
 	out = logSecretURLUserRE.ReplaceAllString(out, "$1[redacted]@")
 	out = logSecretTokenRE.ReplaceAllString(out, "[redacted]")
-	out = logSecretEnvRE.ReplaceAllString(out, "$1=[redacted]")
 	out = logSecretLongFlagRE.ReplaceAllString(out, "$1$2[redacted]")
+	out = logSecretEnvRE.ReplaceAllString(out, "$1=[redacted]")
+	out = logSecretEnvDQRE.ReplaceAllString(out, "$1=[redacted]")
+	out = logSecretEnvSQRE.ReplaceAllString(out, "$1=[redacted]")
+	out = logSecretHeaderFlagDQRE.ReplaceAllString(out, "$1[redacted]$3")
+	out = logSecretHeaderFlagSQRE.ReplaceAllString(out, "$1[redacted]$3")
+	out = logSecretJSONKeyDQRE.ReplaceAllString(out, `$1"[redacted]"`)
+	out = logSecretJSONKeySQRE.ReplaceAllString(out, `$1"[redacted]"`)
+	out = replaceLogSecretAuthHeaders(out)
+	out = replaceLogSecretYAMLEOL(out)
+	out = replaceLogSecretYAMLKeys(out)
 	out = logSecretUserFlagRE.ReplaceAllString(out, "$1$2$3[redacted]")
 	out = logSecretUserAttRE.ReplaceAllString(out, "$1-u[redacted]")
 	out = logSecretShortPasRE.ReplaceAllString(out, "$1-p[redacted]")
@@ -243,6 +456,45 @@ func TestScrubLogSecrets_FastPathGuardsMatchUnguardedRegexes(t *testing.T) {
 		"https://alice:s3cr3t@github.com/org/repo.git",
 		"API_KEY=secret123",
 		"DB_PASSWORD = secret456",
+		`API_KEY="foo\"bar"`,
+		`"API_KEY"="hunter2secret"`,
+		`'SECRET_TOKEN'=hunter2secret`,
+		`"PASSWORD": "hunter2secret"`,
+		`{"api_key": "sk-secret123456"}`,
+		`{"password": "foo\"bar"}`,
+		`{"access_token": "tok_abc12345", "input_tokens": 99}`,
+		`{"client_secret":"s3cr3tval"}`,
+		`{"x-api-key":"s3cr3tval","privateKey":"pk123","Authorization":"Basic abc123","passphrase":"p123"}`,
+		"api_key: secret123",
+		`api_key: "secret123"`,
+		"password: secret456",
+		"x-api-key: tok_123",
+		"input_tokens: 42",
+		"Authorization: Basic dXNlcjpwYXNz",
+		"Authorization: ApiKey abc def",
+		"Authorization: AWS4-HMAC-SHA256 Credential=AKID/2024, Signature=deadbeef",
+		`Proxy-Authorization: Digest username="bob", response="abc"`,
+		"passphrase: correct horse battery staple",
+		"db_password: my multi word pass",
+		"  - password: secret value",
+		"The token: expired yesterday",
+		"Note on the password: it's hashed with bcrypt.",
+		`curl -H "Authorization: Basic hunter2secret" https://x`,
+		`curl -H 'Authorization: Token hunter2secret' https://x`,
+		`curl -H "X-Api-Key: hunter2secret" https://x`,
+		`curl --header "Proxy-Authorization: Digest username=\"bob\", response=\"hunter2\"" https://x`,
+		`curl --header='X-Api-Key: hunter2secret' https://x`,
+		`curl -H "Content-Type: application/json" https://x`,
+		"> Authorization: Basic hunter2secret\n",
+		"< Authorization: Basic hunter2secret\n",
+		"> X-Api-Key: hunter2secret\n",
+		"< X-Api-Key: hunter2secret\n",
+		`BYPASS=1 COMPASS=north PASSAGE="hello"`,
+		`{"api_\u212aey": "secret123"}`,
+		"\"\u017fECRET\"=\"val123\"",
+		"API_\u212aEY=secret123",
+		`run --password "abc\"def\"ghi"`,
+		`curl --user "bob:ab\"cd"`,
 		"run --token abc,secret123",
 		"run --password 'ab cd'",
 		"run --api-key=foo",

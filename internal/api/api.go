@@ -165,17 +165,20 @@ func (s *Server) SetShellBackpressureConfig(queueCap int, wait time.Duration) {
 	s.authMu.Unlock()
 }
 
-func (s *Server) hasConfiguredAuthToken() bool {
+// AuthToken returns the configured Bearer auth token (trimmed), or "" if unset.
+func (s *Server) AuthToken() string {
 	s.authMu.RLock()
 	tok := s.authToken
 	s.authMu.RUnlock()
-	return tok != ""
+	return tok
+}
+
+func (s *Server) hasConfiguredAuthToken() bool {
+	return s.AuthToken() != ""
 }
 
 func (s *Server) hasValidBearerToken(r *http.Request) bool {
-	s.authMu.RLock()
-	tok := s.authToken
-	s.authMu.RUnlock()
+	tok := s.AuthToken()
 	if tok == "" || r == nil {
 		return false
 	}
@@ -329,14 +332,11 @@ func (s *Server) RegisteredRoutes() []Route {
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	strictByPattern := make(map[string]bool)
 	for _, e := range s.routeTable() {
 		pat := e.method + " " + e.pattern
-		strictByPattern[pat] = e.strictTCPBearer
-		isStrict := e.strictTCPBearer
 		next := e.handler
-		mux.HandleFunc(pat, func(w http.ResponseWriter, r *http.Request) {
-			if isStrict || strictByPattern[r.Pattern] {
+		if e.strictTCPBearer {
+			mux.HandleFunc(pat, func(w http.ResponseWriter, r *http.Request) {
 				peer, hasPeer := PeerInfoFromContext(r.Context())
 				if (hasPeer && peer.Transport == "tcp") || (!hasPeer && s.hasConfiguredAuthToken()) {
 					if !peer.AuthenticatedBearer && !s.hasValidBearerToken(r) {
@@ -344,9 +344,11 @@ func (s *Server) Handler() http.Handler {
 						return
 					}
 				}
-			}
-			next(w, r)
-		})
+				next(w, r)
+			})
+		} else {
+			mux.HandleFunc(pat, next)
+		}
 	}
 	return s.rejectIngestTokens(s.derivePrincipalMiddleware(mux))
 }
@@ -1916,15 +1918,8 @@ func isSensitiveLogKey(k string) bool {
 	return redact.IsSensitiveKey(k)
 }
 
-// redactAgentStreamEvent applies the exact same secret/env/hold_id/bundle-path redaction
-// as status and logs before emitting an event onto GET /v1/agents/{id}/events.
 func redactAgentStreamEvent(ev orchestrator.AgentStreamEvent) orchestrator.AgentStreamEvent {
-	ev.Text = scrubLogSecrets(ev.Text)
-	if strings.TrimSpace(ev.ToolArgs) != "" {
-		ev.ToolArgs = redactPayloadJSON(ev.ToolArgs)
-	}
-	ev.Source = scrubLogSecrets(ev.Source)
-	return ev
+	return orchestrator.RedactAgentStreamEvent(ev)
 }
 
 func redactLogValue(v any) any {
@@ -2140,6 +2135,12 @@ func (s *Server) handleAgentEventsSSE(w http.ResponseWriter, r *http.Request) {
 	// M3: Send the initial lifecycle snapshot WITHOUT an id: line and with seq=0 so clients
 	// NEVER advance their replay cursor ahead of buffered replay events.
 	initPhase := s.orch.CurrentLifecyclePhase(id)
+	agentState := detail.Agent.State
+	isRetired := initPhase == orchestrator.PhaseRetired || agentState == store.AgentStateRetired || s.orch.IsAgentEventDeleted(id)
+	if isRetired {
+		initPhase = orchestrator.PhaseRetired
+		agentState = store.AgentStateRetired
+	}
 	envState := ""
 	snapID := ""
 	if detail.Environment != nil {
@@ -2154,7 +2155,7 @@ func (s *Server) handleAgentEventsSSE(w http.ResponseWriter, r *http.Request) {
 		SessionID:  detail.Agent.ActiveSessionID,
 		TurnSeq:    s.orch.CurrentTurnSeq(id),
 		Phase:      initPhase,
-		AgentState: detail.Agent.State,
+		AgentState: agentState,
 		EnvState:   envState,
 		SnapshotID: snapID,
 		Timestamp:  time.Now().UTC().Format(time.RFC3339Nano),
@@ -2167,29 +2168,31 @@ func (s *Server) handleAgentEventsSSE(w http.ResponseWriter, r *http.Request) {
 	if err := writeWithDeadline(initFrame.String()); err != nil {
 		return
 	}
+	if isRetired {
+		// Agent is already retired/deleted: terminal phase=retired lifecycle frame has been
+		// delivered so close the SSE response cleanly (clients close EventSource without retrying).
+		return
+	}
 
-	redactor := newStreamSecretRedactor()
-	emitEvents := func(evs []orchestrator.AgentStreamEvent) error {
-		for _, outEv := range evs {
-			b, merr := json.Marshal(outEv)
-			if merr != nil {
-				continue
-			}
-			var frame string
-			if curID := formatSSECursorID(outEv.Epoch, outEv.Seq); curID != "" {
-				frame = fmt.Sprintf("id: %s\nevent: agent\ndata: %s\n\n", curID, string(b))
-			} else {
-				frame = fmt.Sprintf("event: agent\ndata: %s\n\n", string(b))
-			}
-			if werr := writeWithDeadline(frame); werr != nil {
-				return werr
-			}
+	// Events arriving from the orchestrator event hub are already redacted once at publish
+	// time and assigned unique monotonic seqs, so every SSE frame always carries its id: cursor.
+	emitEvent := func(outEv orchestrator.AgentStreamEvent) error {
+		b, merr := json.Marshal(outEv)
+		if merr != nil {
+			return nil
 		}
-		return nil
+		var frame string
+		if curID := formatSSECursorID(outEv.Epoch, outEv.Seq); curID != "" {
+			frame = fmt.Sprintf("id: %s\nevent: agent\ndata: %s\n\n", curID, string(b))
+		} else {
+			frame = fmt.Sprintf("event: agent\ndata: %s\n\n", string(b))
+		}
+		return writeWithDeadline(frame)
 	}
 
 	keepalive := time.NewTicker(20 * time.Second)
 	defer keepalive.Stop()
+	sentRetired := false
 
 	for {
 		select {
@@ -2201,10 +2204,25 @@ func (s *Server) handleAgentEventsSSE(w http.ResponseWriter, r *http.Request) {
 			}
 		case ev, open := <-ch:
 			if !open {
-				_ = emitEvents(redactor.Flush())
+				if !sentRetired && (s.orch.CurrentLifecyclePhase(id) == orchestrator.PhaseRetired || s.orch.IsAgentEventDeleted(id)) {
+					_ = emitEvent(redactAgentStreamEvent(orchestrator.AgentStreamEvent{
+						Epoch:      s.orch.StreamEpoch(),
+						Seq:        0,
+						Type:       orchestrator.StreamEventLifecycle,
+						AgentID:    id,
+						SessionID:  detail.Agent.ActiveSessionID,
+						Phase:      orchestrator.PhaseRetired,
+						AgentState: store.AgentStateRetired,
+						EnvState:   "retired",
+						Timestamp:  time.Now().UTC().Format(time.RFC3339Nano),
+					}))
+				}
 				return
 			}
-			if werr := emitEvents(redactor.Process(ev)); werr != nil {
+			if ev.Type == orchestrator.StreamEventLifecycle && ev.Phase == orchestrator.PhaseRetired {
+				sentRetired = true
+			}
+			if werr := emitEvent(ev); werr != nil {
 				return
 			}
 		}

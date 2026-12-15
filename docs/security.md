@@ -188,8 +188,16 @@ session cookie on `GET /` or trusts loopback for `/ui/login`:
   block DNS rebinding.
 - **Sensitive UI mutations**: `POST /ui/providers/keys`,
   `POST /ui/sessions/{id}/schedules`, and `DELETE /ui/schedules/{id}` reject
-  all `agent:` callers (`403`) and require either `Authorization: Bearer` or a
-  valid `yoke_ui_session` cookie paired with its matching per-login CSRF token.
+  all `agent:` callers (`403`) and intentionally accept either
+  `Authorization: Bearer` or a valid signed-in human `yoke_ui_session` cookie
+  paired with its matching per-login CSRF token. This is an explicit design
+  choice: a Web UI login nonce can only be minted over the owner-UID Unix
+  socket (authenticated via OS peer credentials, refusing agents and
+  peercred-unavailable hosts) or over admin Bearer-authenticated TCP, so a
+  signed-in UI session already represents the human owner. Meanwhile, keeping
+  `/v1/schedules*` and `/v1/providers/keys` strict-Bearer over TCP ensures
+  that agent tokens and cookie-based API scripting stay off those `/v1`
+  control-plane routes.
 
 ### Local Listener Inventory and Shared-Host Hardening
 

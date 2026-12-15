@@ -26,7 +26,8 @@ var (
 	}
 
 	// SensitiveEnvKeySubstrings lists uppercase substrings identifying sensitive
-	// environment variable / key assignment names redacted by ScrubLogSecrets.
+	// environment variable / JSON / YAML key names redacted by ScrubLogSecrets.
+	// Underscores match '_', '-', or no separator (snake_case, kebab-case, camelCase).
 	SensitiveEnvKeySubstrings = []string{
 		"API_KEY",
 		"APIKEY",
@@ -34,8 +35,10 @@ var (
 		"TOKEN",
 		"PASSWORD",
 		"PASSWD",
+		"PASSPHRASE",
 		"CREDENTIAL",
 		"PRIVATE_KEY",
+		"AUTHORIZATION",
 	}
 
 	// SensitiveLongFlags lists long CLI flag names (without leading "--") whose
@@ -83,50 +86,126 @@ func joinRegexAlternation(items []string) string {
 	return strings.Join(escaped, "|")
 }
 
+func joinNormalizedEnvKeyAlternation(items []string) string {
+	seen := make(map[string]struct{}, len(items))
+	out := make([]string, 0, len(items))
+	for _, s := range items {
+		pat := strings.ReplaceAll(regexp.QuoteMeta(s), "_", "[_-]?")
+		if _, dup := seen[pat]; dup {
+			continue
+		}
+		seen[pat] = struct{}{}
+		out = append(out, pat)
+	}
+	return strings.Join(out, "|")
+}
+
 func buildLogSecretTokenPattern() string {
 	return `(?i)((?:` + joinRegexAlternation(SensitiveAuthKeywords) + `)\s+[A-Za-z0-9._~+/=-]{6,}|sk-(?:ant-|proj-)?[A-Za-z0-9_-]{6,}|AIza[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})`
 }
 
 func buildLogSecretEnvPattern() string {
-	return `(?i)\b([A-Z0-9_]*(?:` + joinRegexAlternation(SensitiveEnvKeySubstrings) + `)[A-Z0-9_]*)\s*=\s*([^\s"',;]+)`
+	envSubs := joinNormalizedEnvKeyAlternation(SensitiveEnvKeySubstrings)
+	return `(?i)\b([A-Z0-9_]*(?:` + envSubs + `)[A-Z0-9_]*)\s*=\s*(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|[^\s"',;]+)`
+}
+
+func buildLogSecretEnvDQPattern() string {
+	envSubs := joinNormalizedEnvKeyAlternation(SensitiveEnvKeySubstrings)
+	return `(?i)("[A-Z0-9_-]*(?:` + envSubs + `)[A-Z0-9_-]*")\s*=\s*(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|[^\s"',;]+)`
+}
+
+func buildLogSecretEnvSQPattern() string {
+	envSubs := joinNormalizedEnvKeyAlternation(SensitiveEnvKeySubstrings)
+	return `(?i)('[A-Z0-9_-]*(?:` + envSubs + `)[A-Z0-9_-]*')\s*=\s*(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|[^\s"',;]+)`
+}
+
+func buildLogSecretJSONKeyDQPattern() string {
+	envSubs := joinNormalizedEnvKeyAlternation(SensitiveEnvKeySubstrings)
+	return `(?i)("[A-Z0-9_-]*(?:` + envSubs + `)[A-Z0-9_-]*"\s*:\s*)(?:"(?:\\[\s\S]|[^"\\])+"|'[^']+')`
+}
+
+func buildLogSecretJSONKeySQPattern() string {
+	envSubs := joinNormalizedEnvKeyAlternation(SensitiveEnvKeySubstrings)
+	return `(?i)('[A-Z0-9_-]*(?:` + envSubs + `)[A-Z0-9_-]*'\s*:\s*)(?:"(?:\\[\s\S]|[^"\\])+"|'[^']+')`
+}
+
+func buildLogSecretAuthHeaderPattern() string {
+	return `(?im)^([ \t]*(?:(?:-[ \t]+)|(?:[><][ \t]+))?(?:proxy-)?authorization:[ \t]+)([^\r\n]+)`
+}
+
+func buildLogSecretYAMLEOLPattern() string {
+	return `(?im)^([ \t]*(?:(?:-[ \t]+)|(?:[><][ \t]+))?[A-Z0-9_-]*(?:PASSWORD|PASSPHRASE)[A-Z0-9_-]*:[ \t]+)(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|[^\r\n]+)`
+}
+
+func buildLogSecretYAMLKeyPattern() string {
+	envSubs := joinNormalizedEnvKeyAlternation(SensitiveEnvKeySubstrings)
+	return `(?im)^([ \t]*(?:(?:-[ \t]+)|(?:[><][ \t]+))?[A-Z0-9_-]*(?:` + envSubs + `)[A-Z0-9_-]*:[ \t]+)(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|(?:basic|digest|token)[ \t]+[^\s"',;{}\[\]]+|[^\s"',;{}\[\]]+)`
+}
+
+func buildLogSecretHeaderFlagDQPattern() string {
+	return `(?i)((?:^|[\s;|&])(?:(?-i:-H)|--header)(?:=|\s+)"(?:(?:proxy-)?authorization|x-api-key):[ \t]*)((?:\\[^\r\n]|[^"\\\r\n])+)(")`
+}
+
+func buildLogSecretHeaderFlagSQPattern() string {
+	return `(?i)((?:^|[\s;|&])(?:(?-i:-H)|--header)(?:=|\s+)'(?:(?:proxy-)?authorization|x-api-key):[ \t]*)([^'\r\n]+)(')`
 }
 
 func buildLogSecretLongFlagPattern() string {
-	return `(?i)(--(?:` + joinRegexAlternation(SensitiveLongFlags) + `))(=|\s+)(?:'[^']*'|"[^"]*"|[^\s"';]+)`
+	return `(?i)(--(?:` + joinRegexAlternation(SensitiveLongFlags) + `))(=|\s+)(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|[^\s"';]+)`
 }
 
 func buildLogSecretUserFlagPattern() string {
-	return `(?i)(^|[\s;|&])(` + joinRegexAlternation(SensitiveUserFlags) + `)(=|\s+)(?:'[^']*:[^']*'|"[^"]*:[^"]*"|[^\s"';:]+:[^\s"';]+)`
+	return `(?i)(^|[\s;|&])(` + joinRegexAlternation(SensitiveUserFlags) + `)(=|\s+)(?:'[^']*:[^']*'|"(?:\\[\s\S]|[^"\\])*:(?:\\[\s\S]|[^"\\])*"|[^\s"';:]+:[^\s"';]+)`
 }
 
 var (
-	logSecretTokenRE    = regexp.MustCompile(buildLogSecretTokenPattern())
-	logSecretPEMRE      = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
-	logSecretEnvRE      = regexp.MustCompile(buildLogSecretEnvPattern())
-	logSecretURLUserRE  = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@"'` + "`" + `]+@)`)
-	logSecretLongFlagRE = regexp.MustCompile(buildLogSecretLongFlagPattern())
-	logSecretUserFlagRE = regexp.MustCompile(buildLogSecretUserFlagPattern())
-	logSecretUserAttRE  = regexp.MustCompile(`(^|[\s;|&])-u([^\s"';:]+:[^\s"';]+)`)
-	logSecretShortPasRE = regexp.MustCompile(`(^|[\s;|&])-p([^\s"';-]+)`)
-	logSecretHoldIDRE   = regexp.MustCompile(`\bhld_[A-Za-z0-9-]{8,}\b`)
-	logHostBundlePathRE = regexp.MustCompile(`(?:/[^\s"',;)]*(?:remote-workspace-objects|workspace-objects|\.bundle|session\.db)[^\s"',;)]*)`)
+	logSecretTokenRE        = regexp.MustCompile(buildLogSecretTokenPattern())
+	logSecretPEMRE          = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+	logSecretEnvRE          = regexp.MustCompile(buildLogSecretEnvPattern())
+	logSecretEnvDQRE        = regexp.MustCompile(buildLogSecretEnvDQPattern())
+	logSecretEnvSQRE        = regexp.MustCompile(buildLogSecretEnvSQPattern())
+	logSecretJSONKeyDQRE    = regexp.MustCompile(buildLogSecretJSONKeyDQPattern())
+	logSecretJSONKeySQRE    = regexp.MustCompile(buildLogSecretJSONKeySQPattern())
+	logSecretAuthHeaderRE   = regexp.MustCompile(buildLogSecretAuthHeaderPattern())
+	logSecretYAMLEOLRE      = regexp.MustCompile(buildLogSecretYAMLEOLPattern())
+	logSecretYAMLKeyRE      = regexp.MustCompile(buildLogSecretYAMLKeyPattern())
+	logSecretHeaderFlagDQRE = regexp.MustCompile(buildLogSecretHeaderFlagDQPattern())
+	logSecretHeaderFlagSQRE = regexp.MustCompile(buildLogSecretHeaderFlagSQPattern())
+	logSecretURLUserRE      = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@"'` + "`" + `]+@)`)
+	logSecretLongFlagRE     = regexp.MustCompile(buildLogSecretLongFlagPattern())
+	logSecretUserFlagRE     = regexp.MustCompile(buildLogSecretUserFlagPattern())
+	logSecretUserAttRE      = regexp.MustCompile(`(^|[\s;|&])-u([^\s"';:]+:[^\s"';]+)`)
+	logSecretShortPasRE     = regexp.MustCompile(`(^|[\s;|&])-p([^\s"';-]+)`)
+	logSecretHoldIDRE       = regexp.MustCompile(`\bhld_[A-Za-z0-9-]{8,}\b`)
+	logHostBundlePathRE     = regexp.MustCompile(`(?:/[^\s"',;)]*(?:remote-workspace-objects|workspace-objects|\.bundle|session\.db)[^\s"',;)]*)`)
 )
 
-func containsASCIIFold(s, lowerSub string) bool {
-	n := len(lowerSub)
+func containsASCIIFold(s, sub string) bool {
+	n := len(sub)
 	if n == 0 || len(s) < n {
 		return false
 	}
-	first := lowerSub[0]
+	first := sub[0]
+	if first >= 'A' && first <= 'Z' {
+		first += 'a' - 'A'
+	}
+	firstIsAlpha := first >= 'a' && first <= 'z'
 	limit := len(s) - n
 	for i := 0; i <= limit; i++ {
-		if (s[i] | 0x20) != first {
+		if firstIsAlpha {
+			if (s[i] | 0x20) != first {
+				continue
+			}
+		} else if s[i] != first {
 			continue
 		}
 		match := true
 		for j := 1; j < n; j++ {
 			b := s[i+j]
-			c := lowerSub[j]
+			c := sub[j]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
 			if c >= 'a' && c <= 'z' {
 				if (b | 0x20) != c {
 					match = false
@@ -153,9 +232,259 @@ func hasNonASCII(s string) bool {
 	return false
 }
 
+func containsNormalizedASCIIFold(s, sub string) bool {
+	if len(sub) == 0 || len(s) == 0 {
+		return false
+	}
+	first := sub[0]
+	if first >= 'A' && first <= 'Z' {
+		first += 'a' - 'A'
+	}
+	firstIsAlpha := first >= 'a' && first <= 'z'
+	for i := 0; i < len(s); i++ {
+		if firstIsAlpha {
+			if (s[i] | 0x20) != first {
+				continue
+			}
+		} else if s[i] != first {
+			continue
+		}
+		si := i + 1
+		match := true
+		for j := 1; j < len(sub); j++ {
+			c := sub[j]
+			if c == '_' {
+				if si < len(s) && (s[si] == '_' || s[si] == '-') {
+					si++
+				}
+				continue
+			}
+			if si >= len(s) {
+				match = false
+				break
+			}
+			b := s[si]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c >= 'a' && c <= 'z' {
+				if (b | 0x20) != c {
+					match = false
+					break
+				}
+			} else if b != c {
+				match = false
+				break
+			}
+			si++
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
+func containsNormalizedASCIIFoldBytes(b []byte, sub string) bool {
+	if len(sub) == 0 || len(b) == 0 {
+		return false
+	}
+	first := sub[0]
+	if first >= 'A' && first <= 'Z' {
+		first += 'a' - 'A'
+	}
+	firstIsAlpha := first >= 'a' && first <= 'z'
+	for i := 0; i < len(b); i++ {
+		if firstIsAlpha {
+			if (b[i] | 0x20) != first {
+				continue
+			}
+		} else if b[i] != first {
+			continue
+		}
+		si := i + 1
+		match := true
+		for j := 1; j < len(sub); j++ {
+			c := sub[j]
+			if c == '_' {
+				if si < len(b) && (b[si] == '_' || b[si] == '-') {
+					si++
+				}
+				continue
+			}
+			if si >= len(b) {
+				match = false
+				break
+			}
+			bv := b[si]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c >= 'a' && c <= 'z' {
+				if (bv | 0x20) != c {
+					match = false
+					break
+				}
+			} else if bv != c {
+				match = false
+				break
+			}
+			si++
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
+func maybeContainsSensitiveEnvKey(s string) bool {
+	if hasNonASCII(s) {
+		// Conservative fallback for Unicode SimpleFold characters (e.g. U+212A Kelvin 'K', U+017F long 's').
+		return true
+	}
+	for _, sub := range SensitiveEnvKeySubstrings {
+		if containsNormalizedASCIIFold(s, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsSafeYAMLNonSecretScalar reports whether an unquoted YAML/colon-space value
+// is a non-secret numeric, boolean, null, empty container, or already-redacted
+// placeholder scalar (such as "input_tokens: 42" or "has_password: true").
+func IsSafeYAMLNonSecretScalar(val string) bool {
+	if val == "" || val == "[redacted]" || val == "{}" || val == "[]" {
+		return true
+	}
+	switch strings.ToLower(val) {
+	case "true", "false", "null", "none", "nil", "yes", "no":
+		return true
+	}
+	// Pure ASCII integer or decimal number (e.g. 0, 42, -1, 3.14).
+	i := 0
+	if val[0] == '-' || val[0] == '+' {
+		i = 1
+		if i == len(val) {
+			return false
+		}
+	}
+	sawDigit := false
+	sawDot := false
+	for ; i < len(val); i++ {
+		c := val[i]
+		if c >= '0' && c <= '9' {
+			sawDigit = true
+		} else if c == '.' && !sawDot {
+			sawDot = true
+		} else {
+			return false
+		}
+	}
+	return sawDigit
+}
+
+// IsAuthHeaderKeyBytes reports whether key is "Authorization" or "Proxy-Authorization"
+// (ASCII case-insensitive), whose line-start header values redact to end-of-line.
+func IsAuthHeaderKeyBytes(key []byte) bool {
+	if len(key) == len("authorization") {
+		return containsNormalizedASCIIFoldBytes(key, "AUTHORIZATION")
+	}
+	if len(key) == len("proxy-authorization") {
+		return containsNormalizedASCIIFoldBytes(key, "PROXY_AUTHORIZATION")
+	}
+	return false
+}
+
+// IsHeaderFlagSensitiveNameBytes reports whether name is a sensitive HTTP header
+// name redacted inside -H / --header flags ("Authorization", "Proxy-Authorization",
+// or "X-Api-Key", ASCII case-insensitive).
+func IsHeaderFlagSensitiveNameBytes(name []byte) bool {
+	return equalASCIIFoldBytes(name, "authorization") ||
+		equalASCIIFoldBytes(name, "proxy-authorization") ||
+		equalASCIIFoldBytes(name, "x-api-key")
+}
+
+func equalASCIIFoldBytes(b []byte, lower string) bool {
+	if len(b) != len(lower) {
+		return false
+	}
+	for i := 0; i < len(lower); i++ {
+		c := b[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lower[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// IsYAMLEOLPasswordKeyBytes reports whether a line-start YAML key name contains
+// PASSWORD or PASSPHRASE (ASCII case-insensitive), whose unquoted values redact to EOL.
+func IsYAMLEOLPasswordKeyBytes(key []byte) bool {
+	return containsNormalizedASCIIFoldBytes(key, "PASSWORD") ||
+		containsNormalizedASCIIFoldBytes(key, "PASSPHRASE")
+}
+
+func replaceLogSecretAuthHeaders(s string) string {
+	return logSecretAuthHeaderRE.ReplaceAllStringFunc(s, func(match string) string {
+		colon := strings.IndexByte(match, ':')
+		if colon < 0 {
+			return match
+		}
+		valStart := colon + 1
+		for valStart < len(match) && (match[valStart] == ' ' || match[valStart] == '\t') {
+			valStart++
+		}
+		if strings.TrimSpace(match[valStart:]) == "[redacted]" {
+			return match
+		}
+		return match[:valStart] + "[redacted]"
+	})
+}
+
+func replaceLogSecretYAMLEOL(s string) string {
+	return logSecretYAMLEOLRE.ReplaceAllStringFunc(s, func(match string) string {
+		colon := strings.IndexByte(match, ':')
+		if colon < 0 {
+			return match
+		}
+		valStart := colon + 1
+		for valStart < len(match) && (match[valStart] == ' ' || match[valStart] == '\t') {
+			valStart++
+		}
+		val := match[valStart:]
+		if len(val) > 0 && val[0] != '"' && val[0] != '\'' && IsSafeYAMLNonSecretScalar(strings.TrimSpace(val)) {
+			return match
+		}
+		return match[:valStart] + "[redacted]"
+	})
+}
+
+func replaceLogSecretYAMLKeys(s string) string {
+	return logSecretYAMLKeyRE.ReplaceAllStringFunc(s, func(match string) string {
+		colon := strings.IndexByte(match, ':')
+		if colon < 0 {
+			return match
+		}
+		valStart := colon + 1
+		for valStart < len(match) && (match[valStart] == ' ' || match[valStart] == '\t') {
+			valStart++
+		}
+		val := match[valStart:]
+		if len(val) > 0 && val[0] != '"' && val[0] != '\'' && IsSafeYAMLNonSecretScalar(val) {
+			return match
+		}
+		return match[:valStart] + "[redacted]"
+	})
+}
+
 func maybeContainsLogSecretToken(s string) bool {
 	for _, kw := range SensitiveAuthKeywords {
-		if containsASCIIFold(s, strings.ToLower(kw)) {
+		if containsASCIIFold(s, kw) {
 			return true
 		}
 	}
@@ -214,11 +543,44 @@ func ScrubLogSecrets(s string) string {
 	if maybeContainsLogSecretToken(out) {
 		out = logSecretTokenRE.ReplaceAllString(out, "[redacted]")
 	}
-	if strings.IndexByte(out, '=') >= 0 {
-		out = logSecretEnvRE.ReplaceAllString(out, "$1=[redacted]")
-	}
 	if strings.Contains(out, "--") {
 		out = logSecretLongFlagRE.ReplaceAllString(out, "$1$2[redacted]")
+	}
+	hasEq := strings.IndexByte(out, '=') >= 0
+	hasColon := strings.IndexByte(out, ':') >= 0
+	if (hasEq || hasColon) && maybeContainsSensitiveEnvKey(out) {
+		hasDQ := strings.IndexByte(out, '"') >= 0
+		hasSQ := strings.IndexByte(out, '\'') >= 0
+		if hasEq {
+			out = logSecretEnvRE.ReplaceAllString(out, "$1=[redacted]")
+			if hasDQ {
+				out = logSecretEnvDQRE.ReplaceAllString(out, "$1=[redacted]")
+			}
+			if hasSQ {
+				out = logSecretEnvSQRE.ReplaceAllString(out, "$1=[redacted]")
+			}
+		}
+		if hasColon {
+			if strings.IndexByte(out, '-') >= 0 {
+				if hasDQ {
+					out = logSecretHeaderFlagDQRE.ReplaceAllString(out, "$1[redacted]$3")
+				}
+				if hasSQ {
+					out = logSecretHeaderFlagSQRE.ReplaceAllString(out, "$1[redacted]$3")
+				}
+			}
+			if hasDQ {
+				out = logSecretJSONKeyDQRE.ReplaceAllString(out, `$1"[redacted]"`)
+			}
+			if hasSQ {
+				out = logSecretJSONKeySQRE.ReplaceAllString(out, `$1"[redacted]"`)
+			}
+			if strings.Contains(out, ": ") || strings.Contains(out, ":\t") {
+				out = replaceLogSecretAuthHeaders(out)
+				out = replaceLogSecretYAMLEOL(out)
+				out = replaceLogSecretYAMLKeys(out)
+			}
+		}
 	}
 	if strings.IndexByte(out, ':') >= 0 && strings.IndexByte(out, '-') >= 0 {
 		out = logSecretUserFlagRE.ReplaceAllString(out, "$1$2$3[redacted]")
@@ -317,15 +679,29 @@ func IsSensitiveCLIFlag(raw string) bool {
 	return false
 }
 
-// ContainsSensitiveEnvKey reports whether ident (case-insensitive) contains any
-// canonical sensitive environment variable / key substring redacted by ScrubLogSecrets.
+// ContainsSensitiveEnvKey reports whether ident (case-insensitive, normalizing
+// '-', '_', and camelCase/no-separator) contains any canonical sensitive key
+// substring redacted by ScrubLogSecrets.
 func ContainsSensitiveEnvKey(ident string) bool {
-	if ident == "" {
+	if len(ident) < 5 {
 		return false
 	}
-	up := strings.ToUpper(ident)
 	for _, sub := range SensitiveEnvKeySubstrings {
-		if strings.Contains(up, sub) {
+		if containsNormalizedASCIIFold(ident, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+// ContainsSensitiveEnvKeyBytes is the zero-allocation byte-slice equivalent of
+// ContainsSensitiveEnvKey used by streaming hold rules.
+func ContainsSensitiveEnvKeyBytes(ident []byte) bool {
+	if len(ident) < 5 {
+		return false
+	}
+	for _, sub := range SensitiveEnvKeySubstrings {
+		if containsNormalizedASCIIFoldBytes(ident, sub) {
 			return true
 		}
 	}

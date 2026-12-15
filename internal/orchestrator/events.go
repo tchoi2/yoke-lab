@@ -361,19 +361,30 @@ func (s *agentEventSub) pump() {
 }
 
 type agentEventChannel struct {
+	// redactMu guards redactor across both redaction and the h.mu seq++/append/enqueue step.
+	// Strict lock hierarchy: ch.redactMu -> h.mu -> sub.mu (never acquire ch.redactMu under h.mu).
+	redactMu sync.Mutex
+	redactor *streamSecretRedactor
+
+	// Protected by h.mu:
 	seq     int64
 	phase   AgentLifecyclePhase
 	history []AgentStreamEvent
 	subs    map[*agentEventSub]struct{}
+	closed  bool
 }
 
+const maxDeletedAgents = 16384
+
 type agentEventHub struct {
-	mu           sync.Mutex
-	epoch        string
-	historyLimit int
-	defaultBuf   int
-	closed       bool
-	channels     map[string]*agentEventChannel
+	mu            sync.Mutex
+	epoch         string
+	historyLimit  int
+	defaultBuf    int
+	closed        bool
+	channels      map[string]*agentEventChannel
+	deletedAgents map[string]struct{}
+	deletedOrder  []string
 }
 
 func newAgentEventHub(defaultBuf, historyLimit int) *agentEventHub {
@@ -384,11 +395,40 @@ func newAgentEventHub(defaultBuf, historyLimit int) *agentEventHub {
 		historyLimit = defaultAgentEventHistoryLimit
 	}
 	return &agentEventHub{
-		epoch:        strings.ReplaceAll(uuid.NewString(), "-", "")[:12],
-		historyLimit: historyLimit,
-		defaultBuf:   defaultBuf,
-		channels:     make(map[string]*agentEventChannel),
+		epoch:         strings.ReplaceAll(uuid.NewString(), "-", "")[:12],
+		historyLimit:  historyLimit,
+		defaultBuf:    defaultBuf,
+		channels:      make(map[string]*agentEventChannel),
+		deletedAgents: make(map[string]struct{}),
 	}
+}
+
+func (h *agentEventHub) isDeletedLocked(agentID string) bool {
+	if h.deletedAgents == nil {
+		return false
+	}
+	_, ok := h.deletedAgents[agentID]
+	return ok
+}
+
+// markDeletedLocked records agentID as retired/deleted so late publishes cannot
+// resurrect a fresh channel and redactor for it. NOTE: Agent IDs are currently
+// never reused; any future unretire or respawn-same-agent-ID feature MUST clear
+// the agentID entry from deletedAgents before publishing events for it again.
+func (h *agentEventHub) markDeletedLocked(agentID string) {
+	if h.deletedAgents == nil {
+		h.deletedAgents = make(map[string]struct{})
+	}
+	if _, exists := h.deletedAgents[agentID]; exists {
+		return
+	}
+	for len(h.deletedAgents) >= maxDeletedAgents && len(h.deletedOrder) > 0 {
+		oldest := h.deletedOrder[0]
+		h.deletedOrder = h.deletedOrder[1:]
+		delete(h.deletedAgents, oldest)
+	}
+	h.deletedAgents[agentID] = struct{}{}
+	h.deletedOrder = append(h.deletedOrder, agentID)
 }
 
 func (h *agentEventHub) Epoch() string {
@@ -399,20 +439,25 @@ func (h *agentEventHub) channelLocked(agentID string) *agentEventChannel {
 	ch, ok := h.channels[agentID]
 	if !ok {
 		ch = &agentEventChannel{
-			subs: make(map[*agentEventSub]struct{}),
+			redactor: newStreamSecretRedactor(),
+			subs:     make(map[*agentEventSub]struct{}),
 		}
 		h.channels[agentID] = ch
 	}
 	return ch
 }
 
-// publish assigns a monotonic seq + epoch and enqueues into every subscriber strictly
-// under h.mu (S1) so concurrent publishers can never reorder seqs or corrupt gap cursors.
-// Returns an error instead of panicking on an invalid AgentLifecyclePhase (S4).
+// publish redacts ev once per agent channel under ch.redactMu (outside h.mu so one
+// agent's redaction never stalls other agents), then acquires h.mu while still holding
+// ch.redactMu (strict lock order: ch.redactMu -> h.mu -> sub.mu) to assign monotonic
+// ch.seq++, append already-redacted frames to history, and enqueue into all subscribers.
+// When a delta is buffered inside the stream redactor (not yet emitted) or dropped because
+// the hub or agent channel is closed/deleted, publish returns a zero AgentStreamEvent (Seq == 0).
+// Returns an error instead of panicking on an invalid AgentLifecyclePhase.
 func (h *agentEventHub) publish(ev AgentStreamEvent) (AgentStreamEvent, error) {
 	agentID := strings.TrimSpace(ev.AgentID)
 	if agentID == "" {
-		return ev, fmt.Errorf("agent_id is required")
+		return AgentStreamEvent{}, fmt.Errorf("agent_id is required")
 	}
 	ev.AgentID = agentID
 	if ev.Timestamp == "" {
@@ -423,31 +468,53 @@ func (h *agentEventHub) publish(ev AgentStreamEvent) (AgentStreamEvent, error) {
 	}
 
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.closed {
-		return ev, nil
+	if h.closed || h.isDeletedLocked(agentID) {
+		h.mu.Unlock()
+		return AgentStreamEvent{}, nil
 	}
 	ch := h.channelLocked(agentID)
-	ch.seq++
-	ev.Epoch = h.epoch
-	ev.Seq = ch.seq
-	if ev.Type == StreamEventLifecycle && ev.Phase.Valid() {
-		ch.phase = ev.Phase
+	h.mu.Unlock()
+
+	ch.redactMu.Lock()
+	defer ch.redactMu.Unlock()
+	if ch.redactor == nil {
+		return AgentStreamEvent{}, nil
 	}
-	ch.history = append(ch.history, capEventForHistory(ev))
-	if len(ch.history) > h.historyLimit {
-		excess := len(ch.history) - h.historyLimit
-		copy(ch.history, ch.history[excess:])
-		for i := len(ch.history) - excess; i < len(ch.history); i++ {
-			ch.history[i] = AgentStreamEvent{}
+
+	emitted := ch.redactor.Process(ev)
+	if len(emitted) == 0 {
+		return AgentStreamEvent{}, nil
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed || ch.closed {
+		return AgentStreamEvent{}, nil
+	}
+	var last AgentStreamEvent
+	for _, outEv := range emitted {
+		ch.seq++
+		outEv.Epoch = h.epoch
+		outEv.Seq = ch.seq
+		if outEv.Type == StreamEventLifecycle && outEv.Phase.Valid() {
+			ch.phase = outEv.Phase
 		}
-		ch.history = ch.history[:h.historyLimit]
+		ch.history = append(ch.history, capEventForHistory(outEv))
+		if len(ch.history) > h.historyLimit {
+			excess := len(ch.history) - h.historyLimit
+			copy(ch.history, ch.history[excess:])
+			for i := len(ch.history) - excess; i < len(ch.history); i++ {
+				ch.history[i] = AgentStreamEvent{}
+			}
+			ch.history = ch.history[:h.historyLimit]
+		}
+		// Enqueue under h.mu (strict lock order: ch.redactMu -> h.mu -> sub.mu; sub.enqueue is O(1)).
+		for sub := range ch.subs {
+			sub.enqueue(outEv)
+		}
+		last = outEv
 	}
-	// Enqueue under h.mu (strict lock order: h.mu -> sub.mu; sub.enqueue is O(1) non-blocking).
-	for sub := range ch.subs {
-		sub.enqueue(ev)
-	}
-	return ev, nil
+	return last, nil
 }
 
 func (h *agentEventHub) subscribe(agentID, reqEpoch string, afterSeq int64, bufSize int) (<-chan AgentStreamEvent, func()) {
@@ -459,7 +526,7 @@ func (h *agentEventHub) subscribe(agentID, reqEpoch string, afterSeq int64, bufS
 	sub := newAgentEventSub(agentID, h.epoch, bufSize, afterSeq)
 
 	h.mu.Lock()
-	if h.closed {
+	if h.closed || h.isDeletedLocked(agentID) {
 		h.mu.Unlock()
 		sub.close()
 		return sub.out, func() {}
@@ -514,25 +581,59 @@ func (h *agentEventHub) subscribe(agentID, reqEpoch string, afterSeq int64, bufS
 	return sub.out, unsub
 }
 
-// deleteAgent removes the per-agent channel and history from memory (called on agent retire)
-// while allowing existing subscribers to drain any queued terminal event (e.g. PhaseRetired).
+// deleteAgent marks the agent ID as deleted (preventing late publishes from resurrecting
+// a fresh channel), flushes any remaining channel redactor bytes fail-closed, and removes
+// the per-agent channel and history from memory (called on agent retire) while allowing
+// existing subscribers to drain queued terminal events (e.g. PhaseRetired).
+// Strict lock order: ch.redactMu -> h.mu -> sub.mu.
 func (h *agentEventHub) deleteAgent(agentID string) {
 	aid := strings.TrimSpace(agentID)
 	if aid == "" {
 		return
 	}
 	h.mu.Lock()
+	if !h.closed {
+		h.markDeletedLocked(aid)
+	}
 	ch, ok := h.channels[aid]
+	h.mu.Unlock()
+	if !ok || ch == nil {
+		return
+	}
+
+	ch.redactMu.Lock()
+	var flushed []AgentStreamEvent
+	if ch.redactor != nil {
+		flushed = ch.redactor.Flush()
+		ch.redactor = nil
+	}
+
+	h.mu.Lock()
 	var subs []*agentEventSub
-	if ok {
+	if !ch.closed {
+		if !h.closed {
+			for _, outEv := range flushed {
+				ch.seq++
+				outEv.Epoch = h.epoch
+				outEv.Seq = ch.seq
+				for sub := range ch.subs {
+					sub.enqueue(outEv)
+				}
+			}
+		}
+		ch.closed = true
 		for sub := range ch.subs {
 			subs = append(subs, sub)
 		}
 		ch.subs = nil
 		ch.history = nil
-		delete(h.channels, aid)
+		if h.channels[aid] == ch {
+			delete(h.channels, aid)
+		}
 	}
 	h.mu.Unlock()
+	ch.redactMu.Unlock()
+
 	for _, sub := range subs {
 		sub.closeAfterDrain()
 	}
@@ -543,6 +644,12 @@ func (h *agentEventHub) hasChannel(agentID string) bool {
 	defer h.mu.Unlock()
 	_, ok := h.channels[strings.TrimSpace(agentID)]
 	return ok
+}
+
+func (h *agentEventHub) isDeleted(agentID string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.isDeletedLocked(strings.TrimSpace(agentID))
 }
 
 func (h *agentEventHub) currentSeq(agentID string) int64 {
@@ -570,8 +677,11 @@ func (h *agentEventHub) closeAll() {
 		return
 	}
 	h.closed = true
+	var channels []*agentEventChannel
 	var all []*agentEventSub
 	for _, ch := range h.channels {
+		channels = append(channels, ch)
+		ch.closed = true
 		for sub := range ch.subs {
 			all = append(all, sub)
 		}
@@ -579,7 +689,18 @@ func (h *agentEventHub) closeAll() {
 		ch.history = nil
 	}
 	h.channels = nil
+	h.deletedAgents = nil
+	h.deletedOrder = nil
 	h.mu.Unlock()
+
+	for _, ch := range channels {
+		ch.redactMu.Lock()
+		if ch.redactor != nil {
+			_ = ch.redactor.Flush()
+			ch.redactor = nil
+		}
+		ch.redactMu.Unlock()
+	}
 	for _, sub := range all {
 		sub.close()
 	}
@@ -631,6 +752,14 @@ func (o *Orchestrator) HasAgentEventChannel(agentID string) bool {
 		return false
 	}
 	return o.eventHub.hasChannel(agentID)
+}
+
+// IsAgentEventDeleted reports whether agentID's event hub channel has been deleted on retirement.
+func (o *Orchestrator) IsAgentEventDeleted(agentID string) bool {
+	if o.eventHub == nil {
+		return false
+	}
+	return o.eventHub.isDeleted(agentID)
 }
 
 func (o *Orchestrator) deleteAgentEventChannel(agentID string) {
@@ -698,6 +827,8 @@ func deriveLifecyclePhaseFromDetail(d store.AgentDetail) AgentLifecyclePhase {
 }
 
 // PublishAgentEvent publishes a sequence-numbered stream event to all non-blocking subscribers.
+// When a delta event is buffered inside the per-agent stream redactor (not yet emitted) or
+// dropped because the hub/agent channel is closed or deleted, it returns a zero event (Seq == 0).
 // Returns an error if a lifecycle event carries an invalid AgentLifecyclePhase.
 func (o *Orchestrator) PublishAgentEvent(ev AgentStreamEvent) (AgentStreamEvent, error) {
 	if o.eventHub == nil {

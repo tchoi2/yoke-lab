@@ -92,7 +92,7 @@ func TestLiveAttach_BoundedNonBlockingSubscriberAndGapMarker(t *testing.T) {
 	go func() {
 		n := 0
 		for ev := range fastCh {
-			if ev.Type == orchestrator.StreamEventTextDelta {
+			if ev.Type == orchestrator.StreamEventAudit {
 				n++
 			}
 			if ev.Seq >= 500 {
@@ -105,7 +105,7 @@ func TestLiveAttach_BoundedNonBlockingSubscriberAndGapMarker(t *testing.T) {
 	start := time.Now()
 	for i := 1; i <= 500; i++ {
 		ev, perr := orch.PublishAgentEvent(orchestrator.AgentStreamEvent{
-			Type:    orchestrator.StreamEventTextDelta,
+			Type:    orchestrator.StreamEventAudit,
 			AgentID: "agt_burst",
 			Text:    "delta",
 		})
@@ -585,7 +585,7 @@ func TestLiveAttach_PublishOrderMemoryCapRetireCleanupAndNoPanic(t *testing.T) {
 			defer pubWG.Done()
 			for i := 0; i < perWorker; i++ {
 				if _, perr := orch.PublishAgentEvent(orchestrator.AgentStreamEvent{
-					Type:    orchestrator.StreamEventTextDelta,
+					Type:    orchestrator.StreamEventAudit,
 					AgentID: "agt_order",
 					Text:    "x",
 				}); perr != nil {
@@ -623,8 +623,9 @@ func TestLiveAttach_PublishOrderMemoryCapRetireCleanupAndNoPanic(t *testing.T) {
 	replayUnsub()
 	// Publish a second event and replay from seq 0+1 -> wait: replay afterSeq = evHuge.Seq - 1 = 0 doesn't replay;
 	// publish one before huge so afterSeq=1 replays evHuge from ring history!
-	ev1, _ := orch.PublishAgentEvent(orchestrator.AgentStreamEvent{Type: orchestrator.StreamEventTextDelta, AgentID: "agt_cap2", Text: "first"})
+	ev1, _ := orch.PublishAgentEvent(orchestrator.AgentStreamEvent{Type: orchestrator.StreamEventRunStart, AgentID: "agt_cap2"})
 	_, _ = orch.PublishAgentEvent(orchestrator.AgentStreamEvent{Type: orchestrator.StreamEventTextDelta, AgentID: "agt_cap2", Text: hugeText})
+	_, _ = orch.PublishAgentEvent(orchestrator.AgentStreamEvent{Type: orchestrator.StreamEventRunEnd, AgentID: "agt_cap2"})
 	capCh, capUnsub := orch.SubscribeAgentEvents("agt_cap2", ev1.Seq)
 	defer capUnsub()
 	_ = evHuge

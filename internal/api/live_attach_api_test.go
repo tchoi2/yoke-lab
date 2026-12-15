@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -206,7 +207,7 @@ func TestAgentLiveAttach_SSERedactionResyncPrewarmAndKeepAlive(t *testing.T) {
 	<-streamDone
 
 	// 5. Resync using ?epoch=<ep>&after_seq=<seq> on SSE (hub ring) and /logs tail metadata!
-	pub2, err := orch.PublishAgentEvent(orchestrator.AgentStreamEvent{
+	_, err = orch.PublishAgentEvent(orchestrator.AgentStreamEvent{
 		Type:    orchestrator.StreamEventTextDelta,
 		AgentID: aid,
 		Text:    "resynced delta",
@@ -214,8 +215,8 @@ func TestAgentLiveAttach_SSERedactionResyncPrewarmAndKeepAlive(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PublishAgentEvent(pub2): %v", err)
 	}
-	// Publish run_end so the carry-over delta buffer flushes "resynced delta" cleanly!
-	_, err = orch.PublishAgentEvent(orchestrator.AgentStreamEvent{
+	// Publish run_end so the hub redactor flushes "resynced delta" with its own monotonic seq!
+	runEndEv, err := orch.PublishAgentEvent(orchestrator.AgentStreamEvent{
 		Type:    orchestrator.StreamEventRunEnd,
 		AgentID: aid,
 	})
@@ -235,11 +236,11 @@ func TestAgentLiveAttach_SSERedactionResyncPrewarmAndKeepAlive(t *testing.T) {
 	for !foundPub2 {
 		select {
 		case ev := <-resyncCh:
-			if ev.Seq == pub2.Seq && ev.Type == orchestrator.StreamEventTextDelta && ev.Text == "resynced delta" {
+			if ev.Seq > pub.Seq && ev.Type == orchestrator.StreamEventTextDelta && ev.Text == "resynced delta" {
 				foundPub2 = true
 			}
 		case <-dl:
-			t.Fatalf("did not receive replayed event seq=%d via after_seq=%d", pub2.Seq, pub.Seq)
+			t.Fatalf("did not receive replayed event after_seq=%d", pub.Seq)
 		}
 	}
 	cancelResync()
@@ -248,7 +249,7 @@ func TestAgentLiveAttach_SSERedactionResyncPrewarmAndKeepAlive(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetAgentLogs: %v", err)
 	}
-	if logsResp.StreamEpoch != orch.StreamEpoch() || logsResp.LastStreamSeq < pub2.Seq || !logsResp.LifecyclePhase.Valid() {
+	if logsResp.StreamEpoch != orch.StreamEpoch() || logsResp.LastStreamSeq < runEndEv.Seq || !logsResp.LifecyclePhase.Valid() {
 		t.Fatalf("unexpected logs metadata: epoch=%q last_stream_seq=%d phase=%q", logsResp.StreamEpoch, logsResp.LastStreamSeq, logsResp.LifecyclePhase)
 	}
 
@@ -638,5 +639,204 @@ func TestAgentLiveAttach_PrewarmLaunchFailedReturnsHTTP409(t *testing.T) {
 	var apiErr *api.APIError
 	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusConflict {
 		t.Fatalf("expected HTTP 409 Conflict on launch_failed prewarm, got err=%v", err)
+	}
+}
+
+func TestAgentLiveAttach_SSEReconnectZeroLossesZeroDuplicatesZeroLeaks(t *testing.T) {
+	// Because the orchestrator event hub redacts once at publish time and assigns a
+	// unique monotonic seq to every emitted frame, every SSE frame carries an `id:`
+	// cursor and reconnecting mid-turn with Last-Event-ID replays with 0 losses,
+	// 0 duplicates, and 0 secret leaks.
+	cli, orch, _, cleanup := setupLiveAttachAPITestServer(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	spawned, err := orch.SpawnManagedAgent(ctx, orchestrator.SpawnRequest{
+		Name:    "sse-publish-redacted-reconnect",
+		SpecRef: "coordinator",
+		Harness: "yoke-native",
+	})
+	if err != nil {
+		t.Fatalf("SpawnManagedAgent: %v", err)
+	}
+	aid := spawned.Detail.Agent.ID
+	epoch := orch.StreamEpoch()
+	secret := "hunter2Xk7PlmQzSSE99"
+
+	// Connection #1: connect live, wait for initial snapshot, then publish a turn with
+	// a split secret and concurrent tool chunks; drop mid-stream and reconnect with Last-Event-ID.
+	req1Ctx, cancel1 := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel1()
+	req1, _ := http.NewRequestWithContext(req1Ctx, http.MethodGet, cli.Target()+"/v1/agents/"+aid+"/events", nil)
+	resp1, err := http.DefaultClient.Do(req1)
+	if err != nil {
+		t.Fatalf("GET events #1: %v", err)
+	}
+
+	sc1 := bufio.NewScanner(resp1.Body)
+	var (
+		frameID      string
+		lastCursorID string
+		lastSeq      int64
+		sawInit      bool
+		part1        []orchestrator.AgentStreamEvent
+	)
+	for sc1.Scan() {
+		ln := sc1.Text()
+		if strings.HasPrefix(ln, "id:") {
+			frameID = strings.TrimSpace(strings.TrimPrefix(ln, "id:"))
+			continue
+		}
+		if !strings.HasPrefix(ln, "data:") {
+			continue
+		}
+		var ev orchestrator.AgentStreamEvent
+		if uerr := json.Unmarshal([]byte(strings.TrimSpace(strings.TrimPrefix(ln, "data:"))), &ev); uerr != nil {
+			resp1.Body.Close()
+			t.Fatalf("unmarshal SSE #1: %v", uerr)
+		}
+		curID := frameID
+		frameID = ""
+		if !sawInit {
+			sawInit = true
+			// Publish turn: split secret in text_delta -> tool_start -> large tool_chunks -> tool_end -> text_delta -> run_end.
+			_, _ = orch.PublishAgentEvent(orchestrator.AgentStreamEvent{Type: orchestrator.StreamEventTextDelta, AgentID: aid, Text: "Checking API_KEY=" + secret[:7]})
+			_, _ = orch.PublishAgentEvent(orchestrator.AgentStreamEvent{Type: orchestrator.StreamEventToolStart, AgentID: aid, CallID: "c1", ToolName: "bash"})
+			for i := 0; i < 3; i++ {
+				_, _ = orch.PublishAgentEvent(orchestrator.AgentStreamEvent{Type: orchestrator.StreamEventToolChunk, AgentID: aid, CallID: "c1", Text: strings.Repeat("log line output ", 20) + "\n"})
+			}
+			_, _ = orch.PublishAgentEvent(orchestrator.AgentStreamEvent{Type: orchestrator.StreamEventToolEnd, AgentID: aid, CallID: "c1", ToolName: "bash"})
+			_, _ = orch.PublishAgentEvent(orchestrator.AgentStreamEvent{Type: orchestrator.StreamEventTextDelta, AgentID: aid, Text: secret[7:] + " All green."})
+			_, _ = orch.PublishAgentEvent(orchestrator.AgentStreamEvent{Type: orchestrator.StreamEventRunEnd, AgentID: aid})
+			continue
+		}
+		wantID := fmt.Sprintf("%s:%d", epoch, ev.Seq)
+		if curID != wantID {
+			resp1.Body.Close()
+			t.Fatalf("every published SSE frame must carry id=%q, got %q", wantID, curID)
+		}
+		if ev.Seq != lastSeq+1 {
+			resp1.Body.Close()
+			t.Fatalf("non-contiguous seq on conn1: got %d after %d", ev.Seq, lastSeq)
+		}
+		lastSeq = ev.Seq
+		lastCursorID = curID
+		part1 = append(part1, ev)
+		if len(part1) == 3 {
+			// Drop mid-turn after 3 frames!
+			resp1.Body.Close()
+			break
+		}
+	}
+	if len(part1) != 3 {
+		t.Fatalf("expected 3 frames on conn1, got %d", len(part1))
+	}
+
+	// Reconnect with Last-Event-ID and receive the remaining frames through run_end.
+	req2Ctx, cancel2 := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel2()
+	req2, _ := http.NewRequestWithContext(req2Ctx, http.MethodGet, cli.Target()+"/v1/agents/"+aid+"/events", nil)
+	req2.Header.Set("Last-Event-ID", lastCursorID)
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatalf("GET events #2: %v", err)
+	}
+	defer resp2.Body.Close()
+
+	sc2 := bufio.NewScanner(resp2.Body)
+	all := append([]orchestrator.AgentStreamEvent(nil), part1...)
+	var frameID2 string
+	for sc2.Scan() {
+		ln := sc2.Text()
+		if strings.HasPrefix(ln, "id:") {
+			frameID2 = strings.TrimSpace(strings.TrimPrefix(ln, "id:"))
+			continue
+		}
+		if !strings.HasPrefix(ln, "data:") {
+			continue
+		}
+		var ev orchestrator.AgentStreamEvent
+		if json.Unmarshal([]byte(strings.TrimSpace(strings.TrimPrefix(ln, "data:"))), &ev) != nil || ev.Seq == 0 {
+			frameID2 = ""
+			continue
+		}
+		wantID := fmt.Sprintf("%s:%d", epoch, ev.Seq)
+		if frameID2 != wantID {
+			t.Fatalf("replayed frame id=%q, want %q", frameID2, wantID)
+		}
+		frameID2 = ""
+		if ev.Seq != lastSeq+1 {
+			t.Fatalf("non-contiguous seq on reconnect: got %d after %d", ev.Seq, lastSeq)
+		}
+		lastSeq = ev.Seq
+		all = append(all, ev)
+		if ev.Type == orchestrator.StreamEventRunEnd {
+			break
+		}
+	}
+
+	var combinedText strings.Builder
+	for _, ev := range all {
+		if strings.Contains(ev.Text, secret[:7]) || strings.Contains(ev.Text, secret[7:]) {
+			t.Fatalf("SSE frame leaked secret fragment: %+v", ev)
+		}
+		if ev.Type == orchestrator.StreamEventTextDelta {
+			combinedText.WriteString(ev.Text)
+		}
+	}
+	if !strings.Contains(combinedText.String(), "Checking API_KEY=[redacted]") || !strings.Contains(combinedText.String(), "All green.") {
+		t.Fatalf("unexpected combined text across reconnect: %q", combinedText.String())
+	}
+}
+
+func TestAgentLiveAttach_RetiredAgentSSEEmitsTerminalLifecycleAndCloses(t *testing.T) {
+	ctx := context.Background()
+	cli, orch, _, cleanup := setupLiveAttachAPITestServer(t)
+	defer cleanup()
+
+	spawned, err := orch.SpawnManagedAgent(ctx, orchestrator.SpawnRequest{
+		Name:    "retired-sse",
+		SpecRef: "coordinator",
+		Harness: "yoke-native",
+	})
+	if err != nil {
+		t.Fatalf("SpawnManagedAgent: %v", err)
+	}
+	aid := spawned.Detail.Agent.ID
+	if _, err := orch.RetireAgent(ctx, aid, store.RetireRejectIfActive); err != nil {
+		t.Fatalf("RetireAgent: %v", err)
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(reqCtx, http.MethodGet, cli.Target()+"/v1/agents/"+aid+"/events", nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET retired agent SSE: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status=%d, want 200", resp.StatusCode)
+	}
+	bodyBytes, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("ReadAll retired agent SSE (must close cleanly without blocking): %v", err)
+	}
+	body := string(bodyBytes)
+	sawRetiredLifecycle := false
+	for _, ln := range strings.Split(body, "\n") {
+		if !strings.HasPrefix(ln, "data:") {
+			continue
+		}
+		var ev orchestrator.AgentStreamEvent
+		if json.Unmarshal([]byte(strings.TrimSpace(strings.TrimPrefix(ln, "data:"))), &ev) != nil {
+			continue
+		}
+		if ev.Type == orchestrator.StreamEventLifecycle && ev.Phase == orchestrator.PhaseRetired {
+			sawRetiredLifecycle = true
+		}
+	}
+	if !sawRetiredLifecycle {
+		t.Fatalf("expected terminal lifecycle phase=retired SSE frame before clean close, got:\n%s", body)
 	}
 }

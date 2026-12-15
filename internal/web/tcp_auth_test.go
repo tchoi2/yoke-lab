@@ -1024,3 +1024,54 @@ func TestMarkReadRequiresPostWithCSRFNotGetQuery(t *testing.T) {
 		t.Fatalf("expected POST /ui/sessions/ses-unread/read to clear Unread")
 	}
 }
+
+func TestWebAndAPIShareSingleAuthTokenSource(t *testing.T) {
+	// Whitespace-only cfg.AuthToken must be treated as unset consistently across both
+	// remoteDisallowed and api.Server's strict-Bearer wrapper.
+	webSrv, apiSrv, _, _ := setupTCPAuthTestServer(t, "   ", nil)
+	webSrv.cfg.ListenAddr = "0.0.0.0:7070"
+	webSrv.loopbackListen = false
+	h := webSrv.Handler()
+
+	// Untrusted remote IP must get 403 from remoteDisallowed when token is blank/whitespace.
+	reqRemote := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7070/v1/schedules", nil)
+	reqRemote.RemoteAddr = "203.0.113.10:40000"
+	recRemote := httptest.NewRecorder()
+	h.ServeHTTP(recRemote, reqRemote)
+	if recRemote.Code != http.StatusForbidden {
+		t.Fatalf("whitespace auth_token remote IP status=%d, want 403", recRemote.Code)
+	}
+
+	// Loopback strict-Bearer route without Bearer must get 401.
+	reqLocal := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7070/v1/schedules", nil)
+	reqLocal.RemoteAddr = "127.0.0.1:40001"
+	recLocal := httptest.NewRecorder()
+	h.ServeHTTP(recLocal, reqLocal)
+	if recLocal.Code != http.StatusUnauthorized {
+		t.Fatalf("whitespace auth_token loopback /v1/schedules status=%d, want 401", recLocal.Code)
+	}
+
+	// Updating the single source via apiSrv.SetAuthToken must take effect simultaneously
+	// in both web.Server (remoteDisallowed + checkTCPBearer) and api.Server (strict-Bearer).
+	apiSrv.SetAuthToken("single-source-tok-987")
+
+	reqRemoteAuth := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7070/v1/schedules", nil)
+	reqRemoteAuth.RemoteAddr = "203.0.113.10:40002"
+	reqRemoteAuth.Header.Set("Authorization", "Bearer single-source-tok-987")
+	recRemoteAuth := httptest.NewRecorder()
+	h.ServeHTTP(recRemoteAuth, reqRemoteAuth)
+	if recRemoteAuth.Code != http.StatusOK {
+		t.Fatalf("single-source updated token remote /v1/schedules status=%d body=%q, want 200", recRemoteAuth.Code, recRemoteAuth.Body.String())
+	}
+
+	// Clearing the single source reverts remoteDisallowed back to 403 immediately.
+	apiSrv.SetAuthToken("")
+	reqRemoteCleared := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7070/v1/schedules", nil)
+	reqRemoteCleared.RemoteAddr = "203.0.113.10:40003"
+	reqRemoteCleared.Header.Set("Authorization", "Bearer single-source-tok-987")
+	recRemoteCleared := httptest.NewRecorder()
+	h.ServeHTTP(recRemoteCleared, reqRemoteCleared)
+	if recRemoteCleared.Code != http.StatusForbidden {
+		t.Fatalf("cleared single-source token remote /v1/schedules status=%d, want 403", recRemoteCleared.Code)
+	}
+}

@@ -104,6 +104,10 @@ func NewServer(cfg config.Config, mgr *sessionmanager.Manager, apiSrv *api.Serve
 	if mgr != nil {
 		uiStore = mgr.DaemonStore()
 	}
+	cfg.AuthToken = strings.TrimSpace(cfg.AuthToken)
+	if apiSrv != nil && cfg.AuthToken != "" && apiSrv.AuthToken() == "" {
+		apiSrv.SetAuthToken(cfg.AuthToken)
+	}
 	s := &Server{
 		cfg:    cfg,
 		mgr:    mgr,
@@ -112,7 +116,7 @@ func NewServer(cfg config.Config, mgr *sessionmanager.Manager, apiSrv *api.Serve
 		hosts:  make(map[string]bool),
 		auth:   newUIAuthStore(uiStore),
 	}
-	if err := s.auth.SyncAuthTokenHash(cfg.AuthToken); err != nil {
+	if err := s.auth.SyncAuthTokenHash(s.authToken()); err != nil {
 		return nil, fmt.Errorf("sync web auth token metadata: %w", err)
 	}
 	if apiSrv != nil {
@@ -233,7 +237,7 @@ func ListenWarning(cfg config.Config) string {
 	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
 		return ""
 	}
-	if host == "localhost" || cfg.AuthToken != "" || len(cfg.TrustedCIDRs) > 0 {
+	if host == "localhost" || strings.TrimSpace(cfg.AuthToken) != "" || len(cfg.TrustedCIDRs) > 0 {
 		return ""
 	}
 	return fmt.Sprintf("WARNING: listening on %s with no auth_token: remote clients will be refused. Set YOKE_AUTH_TOKEN (or auth_token in config) to allow remote access.", cfg.ListenAddr)
@@ -312,12 +316,22 @@ func checkUICSRF(r *http.Request, expected string) bool {
 	return csrfMatches(expected, csrf)
 }
 
-func (s *Server) checkTCPBearer(r *http.Request) (adminBearer bool, agentBearer bool) {
+// authToken returns the single canonical configured auth token shared across
+// Web TCP guards (remoteDisallowed, Bearer checks) and api.Server's strict-Bearer
+// route wrapper.
+func (s *Server) authToken() string {
+	if s.apiSrv != nil {
+		return s.apiSrv.AuthToken()
+	}
+	return strings.TrimSpace(s.cfg.AuthToken)
+}
+
+func checkTCPBearer(r *http.Request, authTok string) (adminBearer bool, agentBearer bool) {
 	for _, auth := range r.Header.Values("Authorization") {
 		fields := strings.Fields(strings.TrimSpace(auth))
 		if len(fields) == 2 && strings.EqualFold(fields[0], "bearer") {
 			tok := fields[1]
-			if s.cfg.AuthToken != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(s.cfg.AuthToken)) == 1 {
+			if authTok != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(authTok)) == 1 {
 				adminBearer = true
 			}
 			if _, ok := agentproc.LookupToken(tok); ok {
@@ -368,7 +382,8 @@ func (s *Server) hostAndPreAuthGuard(next http.Handler) http.Handler {
 // trusted to access /v1/* or data-rendering /ui/* routes.
 func (s *Server) tcpAuthGuard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		authedAdminBearer, authedAgentBearer := s.checkTCPBearer(r)
+		authTok := s.authToken()
+		authedAdminBearer, authedAgentBearer := checkTCPBearer(r, authTok)
 
 		r = r.WithContext(api.WithPeerInfo(r.Context(), api.PeerInfo{
 			Transport:           "tcp",
@@ -395,7 +410,7 @@ func (s *Server) tcpAuthGuard(next http.Handler) http.Handler {
 			(r.URL.Path == "/" || cleanPath == "/ui/login")
 		isLogout := r.Method == http.MethodPost && cleanPath == "/ui/logout"
 
-		remoteDisallowed := !s.isLoopbackOrTrustedCIDR(r.RemoteAddr) && s.cfg.AuthToken == ""
+		remoteDisallowed := !s.isLoopbackOrTrustedCIDR(r.RemoteAddr) && authTok == ""
 		if remoteDisallowed {
 			http.Error(w, "Forbidden untrusted client IP", http.StatusForbidden)
 			return

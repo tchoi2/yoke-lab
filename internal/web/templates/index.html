@@ -3752,6 +3752,7 @@
       let liveTimerId = null;
       let liveStatusLabel = '';
       let sseSignedOut = false;
+      let sseRetired = false;
       let sseAuthProbeInFlight = false;
 
       if (moreMenu) {
@@ -3816,6 +3817,9 @@
         if (state === 'live') {
           sseHealthBadge.className = 'badge green';
           sseHealthBadge.textContent = 'Live';
+        } else if (state === 'retired') {
+          sseHealthBadge.className = 'badge';
+          sseHealthBadge.textContent = 'Retired';
         } else if (state === 'signed_out') {
           sseHealthBadge.className = 'badge red';
           sseHealthBadge.textContent = 'Signed out';
@@ -3823,6 +3827,13 @@
           sseHealthBadge.className = 'badge amber';
           sseHealthBadge.textContent = 'Reconnecting...';
         }
+      }
+
+      function markRetiredSSE() {
+        if (sseRetired) return;
+        sseRetired = true;
+        try { es.close(); } catch (_) {}
+        setSSEHealth('retired');
       }
 
       function markSignedOut() {
@@ -3853,7 +3864,7 @@
 
       let agentStateSyncInFlight = false;
       function syncAgentStateFromAPI() {
-        if (sseSignedOut || agentStateSyncInFlight) return;
+        if (sseSignedOut || sseRetired || agentStateSyncInFlight) return;
         agentStateSyncInFlight = true;
         fetch('/v1/agents/' + encodeURIComponent(AGENT_ID), {
           method: 'GET',
@@ -4275,16 +4286,33 @@
       if (AGENT_STREAM_EPOCH) esParams.set('epoch', AGENT_STREAM_EPOCH);
       if (AGENT_STREAM_SEQ > 0) esParams.set('after_seq', String(AGENT_STREAM_SEQ));
       const esQuery = esParams.toString();
+      let sseCurrentEpoch = AGENT_STREAM_EPOCH || '';
+      let sseLastSeq = Number(AGENT_STREAM_SEQ || 0);
+      const shouldSkipDuplicateSeq = (ev) => {
+        if (!ev || ev.type === 'gap') return false;
+        const seq = Number(ev.seq || 0);
+        if (seq <= 0) return false;
+        const ep = String(ev.epoch || '');
+        if (ep && sseCurrentEpoch && ep !== sseCurrentEpoch) {
+          sseLastSeq = 0;
+        }
+        if (ep) sseCurrentEpoch = ep;
+        if (seq <= sseLastSeq) {
+          return true;
+        }
+        sseLastSeq = seq;
+        return false;
+      };
       const es = new EventSource('/v1/agents/' + encodeURIComponent(AGENT_ID) + '/events' + (esQuery ? '?' + esQuery : ''));
       es.onopen = function() {
-        if (sseSignedOut) {
+        if (sseSignedOut || sseRetired) {
           try { es.close(); } catch (_) {}
           return;
         }
         setSSEHealth('live');
       };
       es.onerror = function() {
-        if (sseSignedOut) {
+        if (sseSignedOut || sseRetired) {
           try { es.close(); } catch (_) {}
           return;
         }
@@ -4300,20 +4328,21 @@
             markSignedOut();
             return;
           }
-          if (!sseSignedOut && es.readyState !== EventSource.OPEN) {
+          if (!sseSignedOut && !sseRetired && es.readyState !== EventSource.OPEN) {
             setSSEHealth('reconnecting');
           }
         }).catch(() => {
           sseAuthProbeInFlight = false;
-          if (!sseSignedOut && es.readyState !== EventSource.OPEN) {
+          if (!sseSignedOut && !sseRetired && es.readyState !== EventSource.OPEN) {
             setSSEHealth('reconnecting');
           }
         });
       };
-      es.addEventListener('agent', (e) => {
-        if (sseSignedOut) return;
+      const handleAgentSSEEvent = (e) => {
+        if (sseSignedOut || sseRetired) return;
         setSSEHealth('live');
         const ev = JSON.parse(e.data);
+        if (shouldSkipDuplicateSeq(ev)) return;
         if (ev.type === 'lifecycle') {
           if (phaseBadge && ev.phase) {
             phaseBadge.textContent = ev.phase === 'degraded' ? 'Degraded' : ev.phase;
@@ -4327,7 +4356,7 @@
           if (stateText && ev.agent_state) stateText.textContent = ev.agent_state;
           if (ev.env_state) {
             updateEnvState(ev.env_state);
-          } else if (ev.phase === 'active' || ev.phase === 'idle_warm' || ev.phase === 'ready' || ev.phase === 'sleeping' || ev.phase === 'degraded' || ev.phase === 'error' || ev.phase === 'retired') {
+          } else if (ev.phase === 'active' || ev.phase === 'idle_warm' || ev.phase === 'ready' || ev.phase === 'sleeping' || ev.phase === 'degraded' || ev.phase === 'error') {
             syncAgentStateFromAPI();
           }
           if (snapBadge && ev.snapshot_id) {
@@ -4340,6 +4369,7 @@
           } else if (ev.phase === 'retired' || ev.agent_state === 'retired') {
             applyRetiredUIState();
             stopLiveWorking(!liveRawText.trim());
+            markRetiredSSE();
           } else if (ev.phase === 'idle_warm' || ev.phase === 'sleeping' || ev.phase === 'error' || ev.phase === 'degraded') {
             window.yokeAgentActive = false;
             if (!sawLiveTurn || ev.phase === 'error' || ev.phase === 'degraded') {
@@ -4455,7 +4485,9 @@
           syncAgentStateFromAPI();
           document.body.dispatchEvent(new CustomEvent('refreshSessionList'));
         }
-      });
+      };
+      es.addEventListener('agent', handleAgentSSEEvent);
+      es.addEventListener('lifecycle', handleAgentSSEEvent);
     })();
   </script>
   {{end}}
