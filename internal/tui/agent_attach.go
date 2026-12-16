@@ -632,7 +632,7 @@ func (a *AgentAttachApp) LoadHistory(logs api.AgentLogsResponse) {
 		a.appendEntryLocked(kind, m.Text)
 	}
 	if len(a.entries) == 0 && len(logs.Tasks) > 0 {
-		for _, tk := range logs.Tasks {
+		for _, tk := range store.SortTasksChronological(logs.Tasks) {
 			if strings.TrimSpace(tk.Prompt) != "" {
 				a.appendEntryLocked("user", tk.Prompt)
 			}
@@ -1526,7 +1526,7 @@ func runManagedAgentInline(
 		_, _ = fmt.Fprintf(out, "%s%s:%s %s\n", roleColor, roleLabel, ansiReset, safeTerm(m.Text))
 	}
 	if len(logsResp.Messages) == 0 && len(logsResp.Tasks) > 0 {
-		for _, tk := range logsResp.Tasks {
+		for _, tk := range store.SortTasksChronological(logsResp.Tasks) {
 			if strings.TrimSpace(tk.Prompt) != "" {
 				_, _ = fmt.Fprintf(out, "%suser:%s %s\n", ansiBold, ansiReset, safeTerm(tk.Prompt))
 			}
@@ -1559,7 +1559,7 @@ func runManagedAgentInline(
 			}
 			return
 		}
-		for _, tk := range resynced.Tasks {
+		for _, tk := range store.SortTasksChronological(resynced.Tasks) {
 			if strings.TrimSpace(tk.Prompt) != "" {
 				vp.PrintCommittedLine(fmt.Sprintf("%suser:%s %s", ansiBold, ansiReset, safeTerm(tk.Prompt)))
 			}

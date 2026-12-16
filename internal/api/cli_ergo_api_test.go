@@ -360,3 +360,95 @@ func TestAPIAgentLogsRedactsSensitivePayloadFields(t *testing.T) {
 		t.Fatalf("GET /logs must be strictly read-only and never create session dir, stat err=%v", serr)
 	}
 }
+
+func TestHandleAgentLogs_TailKeepsNewestTasksAndOrdersChronologically(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = tmp
+	cfg.SocketPath = filepath.Join(tmp, "api.sock")
+
+	ds, err := store.OpenDaemonStore(cfg.DaemonDBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ds.Close() })
+
+	mgr, err := sessionmanager.New(cfg, ds, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(mgr.Close)
+
+	base := time.Date(2026, 12, 16, 3, 0, 0, 0, time.UTC)
+	if err := ds.UpsertManagedAgent(store.Agent{
+		ID:      "agt_tail_order",
+		Name:    "tail-order",
+		Kind:    "worker",
+		Harness: "claude-code",
+		State:   store.AgentStateIdleWarm,
+	}, "", tmp, base); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed 5 tasks from oldest (tsk_1) to newest (tsk_5) and 5 events.
+	for i := 1; i <= 5; i++ {
+		at := base.Add(time.Duration(i) * time.Second)
+		ts := at.Format(time.RFC3339)
+		if err := ds.UpsertTask(store.Task{
+			ID:        fmt.Sprintf("tsk_%d", i),
+			AgentID:   "agt_tail_order",
+			Prompt:    fmt.Sprintf("prompt_%d", i),
+			Report:    fmt.Sprintf("report_%d", i),
+			Status:    store.TaskStatusCompleted,
+			Outcome:   "completed",
+			CreatedAt: ts,
+			UpdatedAt: ts,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ds.RecordAgentEvent("agt_tail_order", "turn", fmt.Sprintf("event_%d", i), at); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	srv := NewServer(mgr, cfg.SocketPath)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	cli := NewRemoteClient(ts.URL, "")
+
+	// tail=2 MUST keep the NEWEST 2 tasks (tsk_4, tsk_5), NOT the oldest 2, and return them chronologically.
+	tailed, err := cli.GetAgentLogs(ctx, "agt_tail_order", 2)
+	if err != nil {
+		t.Fatalf("GetAgentLogs(tail=2): %v", err)
+	}
+	if len(tailed.Tasks) != 2 {
+		t.Fatalf("expected 2 tailed tasks, got %d: %+v", len(tailed.Tasks), tailed.Tasks)
+	}
+	if tailed.Tasks[0].ID != "tsk_4" || tailed.Tasks[1].ID != "tsk_5" {
+		t.Fatalf("tail=2 tasks = [%s, %s], want [tsk_4, tsk_5] (newest 2 in chronological order)",
+			tailed.Tasks[0].ID, tailed.Tasks[1].ID)
+	}
+	if len(tailed.Events) != 2 {
+		t.Fatalf("expected 2 tailed events, got %d: %+v", len(tailed.Events), tailed.Events)
+	}
+	if tailed.Events[0].Summary != "event_4" || tailed.Events[1].Summary != "event_5" {
+		t.Fatalf("tail=2 events = [%s, %s], want [event_4, event_5]",
+			tailed.Events[0].Summary, tailed.Events[1].Summary)
+	}
+
+	// Larger tail returns all 5 tasks chronologically (oldest first, newest last).
+	allLogs, err := cli.GetAgentLogs(ctx, "agt_tail_order", 10)
+	if err != nil {
+		t.Fatalf("GetAgentLogs(tail=10): %v", err)
+	}
+	if len(allLogs.Tasks) != 5 {
+		t.Fatalf("expected 5 tasks, got %d", len(allLogs.Tasks))
+	}
+	for i := 0; i < 5; i++ {
+		wantID := fmt.Sprintf("tsk_%d", i+1)
+		if allLogs.Tasks[i].ID != wantID {
+			t.Fatalf("allLogs.Tasks[%d].ID = %q, want %q", i, allLogs.Tasks[i].ID, wantID)
+		}
+	}
+}

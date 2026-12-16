@@ -631,14 +631,16 @@ func writeAgentLogsWithOptions(w io.Writer, logs api.AgentLogsResponse, compact 
 	}
 	fmt.Fprintf(w, "Agent: %s  State: %s  Harness: %s\n", label, logs.State, sanitizeForTerminal(logs.Harness))
 	if len(logs.Events) > 0 {
-		fmt.Fprintf(w, "\nEvents (%d):\n", len(logs.Events))
-		for _, ev := range logs.Events {
+		events := store.SortAgentEventsChronological(logs.Events)
+		fmt.Fprintf(w, "\nEvents (%d):\n", len(events))
+		for _, ev := range events {
 			fmt.Fprintf(w, "  %s [%s] %s\n", sanitizeForTerminal(ev.CreatedAt), sanitizeForTerminal(ev.Kind), sanitizeForTerminal(ev.Summary))
 		}
 	}
 	if len(logs.Tasks) > 0 {
-		fmt.Fprintf(w, "\nTasks (%d):\n", len(logs.Tasks))
-		for _, tk := range logs.Tasks {
+		tasks := store.SortTasksChronological(logs.Tasks)
+		fmt.Fprintf(w, "\nTasks (%d):\n", len(tasks))
+		for _, tk := range tasks {
 			outcome := tk.Outcome
 			if outcome == "" {
 				outcome = string(tk.Status)

@@ -899,3 +899,225 @@ func TestAgentAttach_RenderExactRowCountWithMultilineErrorAndStatus(t *testing.T
 		}
 	}
 }
+
+func TestLoadHistory_TaskFallbackChronologicalOrder(t *testing.T) {
+	detail := store.AgentDetail{
+		Agent: store.Agent{
+			ID:      "agt_remote_modeb",
+			Name:    "remote-demo",
+			State:   store.AgentStateIdleWarm,
+			Harness: "claude-code",
+		},
+	}
+	app := NewAgentAttachApp(nil, detail, nil)
+
+	// Feed tasks in newest-first API order (with empty Messages, as on remote Mode B agents).
+	// Include identical CreatedAt tie-breaking and a failed task.
+	app.LoadHistory(api.AgentLogsResponse{
+		AgentID:        "agt_remote_modeb",
+		Name:           "remote-demo",
+		State:          store.AgentStateIdleWarm,
+		LifecyclePhase: orchestrator.PhaseIdleWarm,
+		Tasks: []store.Task{
+			{
+				ID:        "tsk_3",
+				Status:    store.TaskStatusCompleted,
+				CreatedAt: "2026-12-16T03:00:03Z",
+				Prompt:    "TURN_3_PROMPT",
+				Report:    "TURN_3_REPORT",
+			},
+			{
+				ID:        "tsk_2b",
+				Status:    store.TaskStatusFailed,
+				CreatedAt: "2026-12-16T03:00:02Z",
+				Prompt:    "TURN_2B_PROMPT",
+				Report:    "TURN_2B_ERROR",
+			},
+			{
+				ID:        "tsk_2a",
+				Status:    store.TaskStatusCompleted,
+				CreatedAt: "2026-12-16T03:00:02Z",
+				Prompt:    "TURN_2A_PROMPT",
+				Report:    "TURN_2A_REPORT",
+			},
+			{
+				ID:        "tsk_1",
+				Status:    store.TaskStatusCompleted,
+				CreatedAt: "2026-12-16T03:00:01Z",
+				Prompt:    "TURN_1_PROMPT",
+				Report:    "TURN_1_REPORT",
+			},
+		},
+	})
+
+	app.mu.Lock()
+	entries := append([]agentAttachEntry(nil), app.entries...)
+	app.mu.Unlock()
+
+	want := []agentAttachEntry{
+		{Kind: "user", Text: "TURN_1_PROMPT"},
+		{Kind: "assistant", Text: "TURN_1_REPORT"},
+		{Kind: "user", Text: "TURN_2A_PROMPT"},
+		{Kind: "assistant", Text: "TURN_2A_REPORT"},
+		{Kind: "user", Text: "TURN_2B_PROMPT"},
+		{Kind: "error", Text: "TURN_2B_ERROR"},
+		{Kind: "user", Text: "TURN_3_PROMPT"},
+		{Kind: "assistant", Text: "TURN_3_REPORT"},
+	}
+	if len(entries) != len(want) {
+		t.Fatalf("LoadHistory entries len=%d, want %d: %+v", len(entries), len(want), entries)
+	}
+	for i := range want {
+		if entries[i] != want[i] {
+			t.Fatalf("entry[%d] = %+v, want %+v", i, entries[i], want[i])
+		}
+	}
+
+	// Render in a tall viewport: oldest at top, newest at bottom right above composer.
+	fullFrame := app.Render(100, 20)
+	positions := []string{"TURN_1_PROMPT", "TURN_1_REPORT", "TURN_2A_PROMPT", "TURN_2B_ERROR", "TURN_3_PROMPT", "TURN_3_REPORT"}
+	lastIdx := -1
+	for _, tok := range positions {
+		idx := strings.Index(fullFrame, tok)
+		if idx < 0 {
+			t.Fatalf("fullFrame missing %q:\n%s", tok, fullFrame)
+		}
+		if idx <= lastIdx {
+			t.Fatalf("fullFrame out of chronological order at %q (idx=%d <= prev=%d):\n%s", tok, idx, lastIdx, fullFrame)
+		}
+		lastIdx = idx
+	}
+
+	// Render in a constrained viewport (viewH = 8 - 4 = 4 rows):
+	// the newest turn MUST stay visible right above the input box while oldest scrolls off top.
+	compactFrame := app.Render(100, 8)
+	if !strings.Contains(compactFrame, "TURN_3_PROMPT") || !strings.Contains(compactFrame, "TURN_3_REPORT") {
+		t.Fatalf("compact viewport must display newest turn (TURN_3) above input box:\n%s", compactFrame)
+	}
+	if strings.Contains(compactFrame, "TURN_1_PROMPT") {
+		t.Fatalf("compact viewport should scroll oldest turn (TURN_1) off top:\n%s", compactFrame)
+	}
+}
+
+func TestRunManagedAgentAttach_InlineTaskFallbackAndGapResyncChronologicalOrder(t *testing.T) {
+	var (
+		mu        sync.Mutex
+		logsCalls int
+		sseCalls  int
+	)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/agents/agt_inline_tasks":
+			_ = json.NewEncoder(w).Encode(store.AgentDetail{
+				Agent: store.Agent{ID: "agt_inline_tasks", Name: "inline-tasks", State: store.AgentStateIdleWarm, Harness: "claude-code"},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/agents/agt_inline_tasks/logs":
+			mu.Lock()
+			logsCalls++
+			callNum := logsCalls
+			mu.Unlock()
+			// Deliberately return tasks in newest-first order to prove inline catchup
+			// and gap-resync sort chronologically independent of API order.
+			tasks := []store.Task{
+				{ID: "tsk_3", Status: store.TaskStatusCompleted, CreatedAt: "2026-12-16T03:00:03Z", Prompt: "INIT_P3", Report: "INIT_R3"},
+				{ID: "tsk_2", Status: store.TaskStatusCompleted, CreatedAt: "2026-12-16T03:00:02Z", Prompt: "INIT_P2", Report: "INIT_R2"},
+				{ID: "tsk_1", Status: store.TaskStatusCompleted, CreatedAt: "2026-12-16T03:00:01Z", Prompt: "INIT_P1", Report: "INIT_R1"},
+			}
+			if callNum >= 2 {
+				tasks = []store.Task{
+					{ID: "tsk_5", Status: store.TaskStatusCompleted, CreatedAt: "2026-12-16T03:00:05Z", Prompt: "RESYNC_P5", Report: "RESYNC_R5"},
+					{ID: "tsk_4", Status: store.TaskStatusCompleted, CreatedAt: "2026-12-16T03:00:04Z", Prompt: "RESYNC_P4", Report: "RESYNC_R4"},
+				}
+			}
+			_ = json.NewEncoder(w).Encode(api.AgentLogsResponse{
+				AgentID:        "agt_inline_tasks",
+				Name:           "inline-tasks",
+				State:          store.AgentStateIdleWarm,
+				LifecyclePhase: orchestrator.PhaseIdleWarm,
+				StreamEpoch:    "ep_inline",
+				LastStreamSeq:  100,
+				Tasks:          tasks,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/agents/agt_inline_tasks/events":
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			mu.Lock()
+			sseCalls++
+			c := sseCalls
+			mu.Unlock()
+			if c == 1 {
+				ev, _ := json.Marshal(orchestrator.AgentStreamEvent{
+					Epoch:          "ep_inline",
+					Seq:            200,
+					Type:           orchestrator.StreamEventGap,
+					AgentID:        "agt_inline_tasks",
+					Reason:         orchestrator.GapReasonEvicted,
+					MissedAfterSeq: 100,
+					CurrentSeq:     200,
+				})
+				_, _ = fmt.Fprintf(w, "id: ep_inline:200\nevent: agent\ndata: %s\n\n", ev)
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}
+			<-r.Context().Done()
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	cli := api.NewRemoteClient(ts.URL, "")
+	pr, pw := newPipePair(t)
+	var outBuf bytes.Buffer
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- RunManagedAgentAttach(ctx, cli, ManagedAgentAttachOptions{
+			Target: "agt_inline_tasks",
+			Inline: true,
+			In:     pr,
+			Out:    &outBuf,
+		})
+	}()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := logsCalls
+		mu.Unlock()
+		if n >= 2 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	_, _ = pw.Write([]byte("/detach\n"))
+	_ = pw.Close()
+
+	if err := <-done; err != nil {
+		t.Fatalf("RunManagedAgentAttach: %v", err)
+	}
+
+	out := outBuf.String()
+	orderedTokens := []string{
+		"INIT_P1", "INIT_R1",
+		"INIT_P2", "INIT_R2",
+		"INIT_P3", "INIT_R3",
+		"RESYNC_P4", "RESYNC_R4",
+		"RESYNC_P5", "RESYNC_R5",
+	}
+	prev := -1
+	for _, tok := range orderedTokens {
+		idx := strings.Index(out, tok)
+		if idx < 0 {
+			t.Fatalf("inline output missing %q:\n%s", tok, out)
+		}
+		if idx <= prev {
+			t.Fatalf("inline output out of chronological order at %q (idx=%d <= prev=%d):\n%s", tok, idx, prev, out)
+		}
+		prev = idx
+	}
+}

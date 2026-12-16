@@ -2,11 +2,16 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
+	"fmt"
+	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/tchoi2/yoke/internal/api"
+	"github.com/tchoi2/yoke/internal/config"
 	"github.com/tchoi2/yoke/internal/sessionmanager"
 	"github.com/tchoi2/yoke/internal/store"
 )
@@ -426,5 +431,145 @@ func TestCLISanitizeViewAndSessionOutputs(t *testing.T) {
 		if strings.Contains(spawnOut, raw) {
 			t.Fatalf("writeAgentSpawn leaked raw control %q:\n%q", raw, spawnOut)
 		}
+	}
+}
+
+func TestWriteAgentLogs_ChronologicalOrderFromNewestFirstInput(t *testing.T) {
+	// Deliberately supply tasks and events in newest-first order to confirm
+	// writeAgentLogsWithOptions sorts chronologically without relying on API order.
+	logs := api.AgentLogsResponse{
+		AgentID: "agt_order_cli",
+		Name:    "order-worker",
+		State:   store.AgentStateIdleWarm,
+		Harness: "claude-code",
+		Events: []store.AgentEvent{
+			{ID: 3, Kind: "turn", Summary: "EV_3", CreatedAt: "2026-12-16T03:00:03Z"},
+			{ID: 2, Kind: "turn", Summary: "EV_2", CreatedAt: "2026-12-16T03:00:02Z"},
+			{ID: 1, Kind: "turn", Summary: "EV_1", CreatedAt: "2026-12-16T03:00:01Z"},
+		},
+		Tasks: []store.Task{
+			{ID: "tsk_3", Status: store.TaskStatusCompleted, CreatedAt: "2026-12-16T03:00:03Z", Prompt: "CLI_P3", Report: "CLI_R3"},
+			{ID: "tsk_2", Status: store.TaskStatusCompleted, CreatedAt: "2026-12-16T03:00:02Z", Prompt: "CLI_P2", Report: "CLI_R2"},
+			{ID: "tsk_1", Status: store.TaskStatusCompleted, CreatedAt: "2026-12-16T03:00:01Z", Prompt: "CLI_P1", Report: "CLI_R1"},
+		},
+	}
+
+	for _, compact := range []bool{false, true} {
+		var buf bytes.Buffer
+		writeAgentLogsWithOptions(&buf, logs, compact)
+		out := buf.String()
+
+		for _, seq := range [][]string{
+			{"EV_1", "EV_2", "EV_3"},
+			{"CLI_P1", "CLI_R1", "CLI_P2", "CLI_R2", "CLI_P3", "CLI_R3"},
+		} {
+			prev := -1
+			for _, tok := range seq {
+				idx := strings.Index(out, tok)
+				if idx < 0 {
+					t.Fatalf("compact=%v missing %q:\n%s", compact, tok, out)
+				}
+				if idx <= prev {
+					t.Fatalf("compact=%v out of chronological order at %q (idx=%d <= prev=%d):\n%s", compact, tok, idx, prev, out)
+				}
+				prev = idx
+			}
+		}
+	}
+}
+
+func TestCLI_AgentsLogsTailKeepsNewestNInChronologicalOrder(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = tmp
+	cfg.SocketPath = filepath.Join(tmp, "api.sock")
+
+	ds, err := store.OpenDaemonStore(cfg.DaemonDBPath())
+	if err != nil {
+		t.Fatalf("OpenDaemonStore: %v", err)
+	}
+	t.Cleanup(func() { _ = ds.Close() })
+
+	mgr, err := sessionmanager.New(cfg, ds, nil)
+	if err != nil {
+		t.Fatalf("sessionmanager.New: %v", err)
+	}
+	t.Cleanup(mgr.Close)
+
+	base := time.Date(2026, 12, 16, 3, 0, 0, 0, time.UTC)
+	if err := ds.UpsertManagedAgent(store.Agent{
+		ID:      "agt_cli_tail",
+		Name:    "cli-tail-worker",
+		Kind:    "worker",
+		Harness: "claude-code",
+		State:   store.AgentStateIdleWarm,
+	}, "", tmp, base); err != nil {
+		t.Fatalf("UpsertManagedAgent: %v", err)
+	}
+
+	for i := 1; i <= 5; i++ {
+		ts := fmt.Sprintf("2026-12-16T03:00:0%dZ", i)
+		if err := ds.UpsertTask(store.Task{
+			ID:        fmt.Sprintf("tsk_cli_%d", i),
+			AgentID:   "agt_cli_tail",
+			Prompt:    fmt.Sprintf("TAIL_PROMPT_%d", i),
+			Report:    fmt.Sprintf("TAIL_REPORT_%d", i),
+			Status:    store.TaskStatusCompleted,
+			Outcome:   "completed",
+			CreatedAt: ts,
+			UpdatedAt: ts,
+		}); err != nil {
+			t.Fatalf("UpsertTask(%d): %v", i, err)
+		}
+	}
+
+	srv := api.NewServer(mgr, cfg.SocketPath)
+	t.Cleanup(func() { _ = srv.Close() })
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	t.Setenv("HOME", tmp)
+	t.Setenv("YOKE_HOME", tmp)
+	t.Setenv("YOKE_SERVER", ts.URL)
+	t.Setenv("YOKE_AUTH_TOKEN", "test-cli-token")
+
+	// 1. Human-readable CLI output with --tail 2 keeps ONLY newest 2 tasks (4 and 5) in chronological order.
+	so, _, err := captureStdoutStderr(t, func() error {
+		return run([]string{"agents", "logs", "cli-tail-worker", "--tail", "2"})
+	})
+	if err != nil {
+		t.Fatalf("yoke agents logs --tail 2: %v", err)
+	}
+	for _, excluded := range []string{"tsk_cli_1", "tsk_cli_2", "tsk_cli_3", "TAIL_PROMPT_1", "TAIL_PROMPT_2", "TAIL_PROMPT_3"} {
+		if strings.Contains(so, excluded) {
+			t.Fatalf("yoke agents logs --tail 2 unexpectedly included older task %q:\n%s", excluded, so)
+		}
+	}
+	wantOrder := []string{"tsk_cli_4", "TAIL_PROMPT_4", "TAIL_REPORT_4", "tsk_cli_5", "TAIL_PROMPT_5", "TAIL_REPORT_5"}
+	prev := -1
+	for _, tok := range wantOrder {
+		idx := strings.Index(so, tok)
+		if idx < 0 {
+			t.Fatalf("yoke agents logs --tail 2 missing %q:\n%s", tok, so)
+		}
+		if idx <= prev {
+			t.Fatalf("yoke agents logs --tail 2 out of chronological order at %q (idx=%d <= prev=%d):\n%s", tok, idx, prev, so)
+		}
+		prev = idx
+	}
+
+	// 2. JSON output with --tail 2 returns ONLY newest 2 tasks in chronological order.
+	jsonOut, _, err := captureStdoutStderr(t, func() error {
+		return run([]string{"agents", "logs", "cli-tail-worker", "--tail", "2", "--json"})
+	})
+	if err != nil {
+		t.Fatalf("yoke agents logs --tail 2 --json: %v", err)
+	}
+	var parsed api.AgentLogsResponse
+	if err := json.Unmarshal([]byte(jsonOut), &parsed); err != nil {
+		t.Fatalf("unmarshal logs --json: %v\n%s", err, jsonOut)
+	}
+	if len(parsed.Tasks) != 2 || parsed.Tasks[0].ID != "tsk_cli_4" || parsed.Tasks[1].ID != "tsk_cli_5" {
+		t.Fatalf("logs --tail 2 --json tasks = %+v, want [tsk_cli_4, tsk_cli_5]", parsed.Tasks)
 	}
 }

@@ -1295,7 +1295,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 					agentBlocks = scrubTranscriptBlocks(buildTranscript(rawMsgs, nil))
 				}
 				if tasks, terr := s.mgr.ListTasks(store.TaskFilter{AgentID: agt.ID, Limit: 25}); terr == nil {
-					agentTasks = scrubAgentTasks(tasks)
+					agentTasks = scrubAgentTasks(store.SortTasksChronological(tasks))
 				}
 			}
 		}

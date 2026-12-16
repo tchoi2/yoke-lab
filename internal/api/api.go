@@ -1993,6 +1993,7 @@ func (s *Server) handleAgentLogs(w http.ResponseWriter, r *http.Request) {
 	if tasks == nil {
 		tasks = []store.Task{}
 	} else {
+		tasks = store.SortTasksChronological(tasks)
 		for i := range tasks {
 			tasks[i].Prompt = scrubLogSecrets(tasks[i].Prompt)
 			tasks[i].Report = scrubLogSecrets(tasks[i].Report)
@@ -2003,6 +2004,7 @@ func (s *Server) handleAgentLogs(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
+	events = store.SortAgentEventsChronological(events)
 	for i := range events {
 		events[i].Summary = scrubLogSecrets(events[i].Summary)
 	}

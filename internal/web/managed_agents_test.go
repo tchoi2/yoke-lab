@@ -1139,3 +1139,130 @@ func TestWebUI_ManagedAgentSSECursorAndNoReloadLoopOnRunEnd(t *testing.T) {
 		t.Fatalf("expected initial lifecycle snapshot event on SSE connect")
 	}
 }
+
+func TestManagedAgentWebView_TaskFallbackChronologicalOrder(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = tmp
+	cfg.SocketPath = filepath.Join(tmp, "api.sock")
+
+	ds, err := store.OpenDaemonStore(cfg.DaemonDBPath())
+	if err != nil {
+		t.Fatalf("OpenDaemonStore: %v", err)
+	}
+	t.Cleanup(func() { _ = ds.Close() })
+
+	mgr, err := sessionmanager.New(cfg, ds, nil)
+	if err != nil {
+		t.Fatalf("sessionmanager.New: %v", err)
+	}
+	t.Cleanup(mgr.Close)
+
+	agID := "agt_web_remote_order"
+	base := time.Date(2026, 12, 16, 3, 0, 0, 0, time.UTC)
+	if err := ds.UpsertManagedAgent(store.Agent{
+		ID:             agID,
+		Name:           "web-remote-order",
+		Kind:           "worker",
+		Harness:        "claude-code",
+		State:          store.AgentStateIdleWarm,
+		OwnerPrincipal: authz.DaemonOwner(),
+	}, "", tmp, base); err != nil {
+		t.Fatalf("UpsertManagedAgent: %v", err)
+	}
+
+	// Seed 4 tasks (oldest tsk_1 .. newest tsk_4) with no local session.db transcript
+	// so the Web UI agent view falls back to .AgentTasks (same path as remote Mode B).
+	for i := 1; i <= 4; i++ {
+		ts := fmt.Sprintf("2026-12-16T03:00:0%dZ", i)
+		if err := ds.UpsertTask(store.Task{
+			ID:        fmt.Sprintf("tsk_web_%d", i),
+			AgentID:   agID,
+			Prompt:    fmt.Sprintf("WEB_PROMPT_TURN_%d", i),
+			Report:    fmt.Sprintf("WEB_REPORT_TURN_%d", i),
+			Status:    store.TaskStatusCompleted,
+			Outcome:   "completed",
+			CreatedAt: ts,
+			UpdatedAt: ts,
+		}); err != nil {
+			t.Fatalf("UpsertTask(%d): %v", i, err)
+		}
+	}
+
+	apiSrv := api.NewServer(mgr, cfg.SocketPath)
+	t.Cleanup(func() { _ = apiSrv.Close() })
+	webSrv, err := web.NewServer(cfg, mgr, apiSrv)
+	if err != nil {
+		t.Fatalf("web.NewServer: %v", err)
+	}
+	ts := httptest.NewServer(webSrv.Handler())
+	t.Cleanup(ts.Close)
+
+	nonce, err := webSrv.MintLoginNonce(authz.DaemonOwner())
+	if err != nil {
+		t.Fatalf("MintLoginNonce: %v", err)
+	}
+	noRedirect := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	loginResp, err := noRedirect.Get(ts.URL + nonce.LoginPath)
+	if err != nil || loginResp.StatusCode != http.StatusSeeOther || len(loginResp.Cookies()) == 0 {
+		t.Fatalf("GET /ui/login failed: resp=%v err=%v", loginResp, err)
+	}
+	_ = loginResp.Body.Close()
+	uiCookie := loginResp.Cookies()[0]
+
+	// 1. Server-rendered agent view HTML must render task fallback chronologically
+	// (oldest at top, newest at bottom right above composer).
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/?agent="+agID, nil)
+	req.AddCookie(uiCookie)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /?agent=%s failed: resp=%v err=%v", agID, resp, err)
+	}
+	htmlBytes, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	html := string(htmlBytes)
+
+	orderedTokens := []string{
+		"WEB_PROMPT_TURN_1", "WEB_REPORT_TURN_1",
+		"WEB_PROMPT_TURN_2", "WEB_REPORT_TURN_2",
+		"WEB_PROMPT_TURN_3", "WEB_REPORT_TURN_3",
+		"WEB_PROMPT_TURN_4", "WEB_REPORT_TURN_4",
+	}
+	prev := -1
+	for _, tok := range orderedTokens {
+		idx := strings.Index(html, tok)
+		if idx < 0 {
+			t.Fatalf("rendered Web UI HTML missing %q", tok)
+		}
+		if idx <= prev {
+			t.Fatalf("rendered Web UI HTML out of chronological order at %q (idx=%d <= prev=%d)", tok, idx, prev)
+		}
+		prev = idx
+	}
+
+	// Verify client-side Logs drawer JS also sorts tasks and events chronologically.
+	for _, wantJS := range []string{"sortChronologicalTasks(data.tasks)", "sortChronologicalEvents(data.events)"} {
+		if !strings.Contains(html, wantJS) {
+			t.Fatalf("rendered Web UI HTML missing client-side chronological sort %q", wantJS)
+		}
+	}
+
+	// 2. GET /v1/agents/{id}/logs?tail=2 through Web UI keeps the NEWEST 2 tasks in chronological order.
+	logsReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/agents/"+agID+"/logs?tail=2", nil)
+	logsReq.AddCookie(uiCookie)
+	logsRespHTTP, err := http.DefaultClient.Do(logsReq)
+	if err != nil || logsRespHTTP.StatusCode != http.StatusOK {
+		t.Fatalf("GET /logs?tail=2 failed: resp=%v err=%v", logsRespHTTP, err)
+	}
+	var logsResp api.AgentLogsResponse
+	if err := json.NewDecoder(logsRespHTTP.Body).Decode(&logsResp); err != nil {
+		_ = logsRespHTTP.Body.Close()
+		t.Fatalf("decode /logs: %v", err)
+	}
+	_ = logsRespHTTP.Body.Close()
+	if len(logsResp.Tasks) != 2 || logsResp.Tasks[0].ID != "tsk_web_3" || logsResp.Tasks[1].ID != "tsk_web_4" {
+		t.Fatalf("GET /logs?tail=2 tasks = %+v, want [tsk_web_3, tsk_web_4]", logsResp.Tasks)
+	}
+}

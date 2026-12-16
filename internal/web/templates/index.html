@@ -4075,17 +4075,71 @@
             '  Phase: ' + (data.lifecycle_phase || '') +
             '  Harness: ' + (data.harness || '')
           );
+          const parseIsoSubsecNs = (s) => {
+            const m = /\.(\d+)/.exec(s);
+            if (!m) return 0;
+            const digits = (m[1] + '000000000').slice(0, 9);
+            return Number(digits);
+          };
+          const compareOptionalTs = (a, b) => {
+            const sa = String(a || '').trim();
+            const sb = String(b || '').trim();
+            const ta = sa ? Date.parse(sa) : NaN;
+            const tb = sb ? Date.parse(sb) : NaN;
+            const va = !Number.isNaN(ta);
+            const vb = !Number.isNaN(tb);
+            if (va && vb) {
+              if (ta !== tb) return ta - tb;
+              const na = parseIsoSubsecNs(sa);
+              const nb = parseIsoSubsecNs(sb);
+              if (na !== nb) return na - nb;
+              return 0;
+            }
+            if (va !== vb) return va ? -1 : 1;
+            if (!sa && !sb) return 0;
+            if (!sa) return 1;
+            if (!sb) return -1;
+            return sa < sb ? -1 : (sa > sb ? 1 : 0);
+          };
+          const sortChronologicalTasks = (items) => items
+            .map((item, idx) => ({ item, idx }))
+            .sort((a, b) => {
+              let c = compareOptionalTs(a.item && a.item.created_at, b.item && b.item.created_at);
+              if (c !== 0) return c;
+              c = compareOptionalTs(a.item && a.item.updated_at, b.item && b.item.updated_at);
+              if (c !== 0) return c;
+              c = compareOptionalTs(a.item && a.item.completed_at, b.item && b.item.completed_at);
+              if (c !== 0) return c;
+              const ia = String((a.item && a.item.id) || '');
+              const ib = String((b.item && b.item.id) || '');
+              if (ia !== ib) return ia < ib ? -1 : 1;
+              return a.idx - b.idx;
+            })
+            .map(entry => entry.item);
+          const sortChronologicalEvents = (items) => items
+            .map((item, idx) => ({ item, idx }))
+            .sort((a, b) => {
+              const c = compareOptionalTs(a.item && a.item.created_at, b.item && b.item.created_at);
+              if (c !== 0) return c;
+              const ia = Number((a.item && a.item.id) || 0);
+              const ib = Number((b.item && b.item.id) || 0);
+              if (ia !== ib) return ia - ib;
+              return a.idx - b.idx;
+            })
+            .map(entry => entry.item);
           if (Array.isArray(data.events) && data.events.length > 0) {
+            const orderedEvents = sortChronologicalEvents(data.events);
             lines.push('');
-            lines.push('--- Events (' + data.events.length + ') ---');
-            data.events.forEach(ev => {
+            lines.push('--- Events (' + orderedEvents.length + ') ---');
+            orderedEvents.forEach(ev => {
               lines.push('[' + (ev.created_at || '') + '] ' + (ev.kind || 'event') + ': ' + (ev.summary || ''));
             });
           }
           if (Array.isArray(data.tasks) && data.tasks.length > 0) {
+            const orderedTasks = sortChronologicalTasks(data.tasks);
             lines.push('');
-            lines.push('--- Tasks (' + data.tasks.length + ') ---');
-            data.tasks.forEach(tsk => {
+            lines.push('--- Tasks (' + orderedTasks.length + ') ---');
+            orderedTasks.forEach(tsk => {
               let row = '[' + (tsk.status || '') + '] ' + (tsk.id || '');
               if (tsk.outcome) row += ' (' + tsk.outcome + ')';
               if (tsk.prompt) row += ' prompt: ' + tsk.prompt;

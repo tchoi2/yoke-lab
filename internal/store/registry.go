@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/tchoi2/yoke/internal/authz"
@@ -1052,7 +1053,7 @@ func (d *DaemonStore) ListTasks(f TaskFilter) ([]Task, error) {
 	if len(where) > 0 {
 		q += ` WHERE ` + strings.Join(where, " AND ")
 	}
-	q += ` ORDER BY created_at DESC LIMIT ?`
+	q += ` ORDER BY created_at DESC, rowid DESC LIMIT ?`
 	args = append(args, f.Limit)
 
 	rows, err := d.db.Query(q, args...)
@@ -1685,4 +1686,108 @@ func (d *DaemonStore) ResolveRef(ref string) (ResolvedRef, error) {
 		return ResolvedRef{}, fmt.Errorf("ref %q matches %d entities: %w", ref, len(found), ErrAmbiguousRef)
 	}
 	return found[0], nil
+}
+
+func parseChronologicalTimestamp(raw string) (time.Time, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, false
+	}
+	if ts, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return ts, true
+	}
+	if ts, err := time.Parse(time.RFC3339, s); err == nil {
+		return ts, true
+	}
+	return time.Time{}, false
+}
+
+func compareOptionalTimestamps(a, b string) int {
+	ta, oka := parseChronologicalTimestamp(a)
+	tb, okb := parseChronologicalTimestamp(b)
+	if oka && okb {
+		if ta.Before(tb) {
+			return -1
+		}
+		if tb.Before(ta) {
+			return 1
+		}
+		return 0
+	}
+	if oka != okb {
+		if oka {
+			return -1
+		}
+		return 1
+	}
+	sa := strings.TrimSpace(a)
+	sb := strings.TrimSpace(b)
+	if sa == sb {
+		return 0
+	}
+	if sa == "" {
+		return 1
+	}
+	if sb == "" {
+		return -1
+	}
+	if sa < sb {
+		return -1
+	}
+	return 1
+}
+
+// SortTasksChronological returns a new slice with tasks ordered oldest-first
+// (created_at ascending) using deterministic tie-breaking (updated_at,
+// completed_at, id ascending) and stable ordering for exact ties.
+// It never mutates the input slice.
+func SortTasksChronological(tasks []Task) []Task {
+	if tasks == nil {
+		return nil
+	}
+	out := make([]Task, len(tasks))
+	copy(out, tasks)
+	if len(out) < 2 {
+		return out
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if cmp := compareOptionalTimestamps(out[i].CreatedAt, out[j].CreatedAt); cmp != 0 {
+			return cmp < 0
+		}
+		if cmp := compareOptionalTimestamps(out[i].UpdatedAt, out[j].UpdatedAt); cmp != 0 {
+			return cmp < 0
+		}
+		if cmp := compareOptionalTimestamps(out[i].CompletedAt, out[j].CompletedAt); cmp != 0 {
+			return cmp < 0
+		}
+		if out[i].ID != out[j].ID {
+			return out[i].ID < out[j].ID
+		}
+		return false
+	})
+	return out
+}
+
+// SortAgentEventsChronological returns a new slice with agent events ordered
+// oldest-first (created_at ascending, then id ascending) without mutating the
+// input slice.
+func SortAgentEventsChronological(events []AgentEvent) []AgentEvent {
+	if events == nil {
+		return nil
+	}
+	out := make([]AgentEvent, len(events))
+	copy(out, events)
+	if len(out) < 2 {
+		return out
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if cmp := compareOptionalTimestamps(out[i].CreatedAt, out[j].CreatedAt); cmp != 0 {
+			return cmp < 0
+		}
+		if out[i].ID != out[j].ID {
+			return out[i].ID < out[j].ID
+		}
+		return false
+	})
+	return out
 }

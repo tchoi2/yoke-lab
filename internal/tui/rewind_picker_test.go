@@ -298,3 +298,64 @@ func TestRewindPickerConversationOnlyUndoRedoHint(t *testing.T) {
 		t.Fatalf("Nit3: expected 'R' key to redo conversation rewind turn:2, got %+v", gotReq)
 	}
 }
+
+func TestRewindPicker_ReloadsTaskFallbackChronologically(t *testing.T) {
+	now := time.Date(2026, 12, 16, 4, 0, 0, 0, time.UTC)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/agents/agt_rwd_ord/rewind-points":
+			_ = json.NewEncoder(w).Encode(orchestrator.RewindPointsResponse{
+				AgentID: "agt_rwd_ord",
+				Points: []orchestrator.RewindPoint{
+					{TurnNumber: 2, TaskID: "tsk_2", PromptPreview: "Second turn", CreatedAt: now.Add(-1 * time.Minute).Format(time.RFC3339)},
+					{TurnNumber: 1, TaskID: "tsk_1", PromptPreview: "First turn", CreatedAt: now.Add(-2 * time.Minute).Format(time.RFC3339)},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/agents/agt_rwd_ord/rewind":
+			_ = json.NewEncoder(w).Encode(orchestrator.RewindResult{
+				AgentID:    "agt_rwd_ord",
+				Checkpoint: store.RewindCheckpoint{ID: "rwd_ord_1", Mode: "both", TargetTurn: 2},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/agents/agt_rwd_ord":
+			_ = json.NewEncoder(w).Encode(store.AgentDetail{
+				Agent: store.Agent{ID: "agt_rwd_ord", Name: "rwd-ord", State: store.AgentStateIdleWarm, Harness: "claude-code"},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/agents/agt_rwd_ord/logs":
+			// Deliberately return tasks newest-first to verify LoadHistory sorts chronologically after rewind.
+			_ = json.NewEncoder(w).Encode(api.AgentLogsResponse{
+				AgentID: "agt_rwd_ord",
+				Tasks: []store.Task{
+					{ID: "tsk_2", Status: store.TaskStatusCompleted, CreatedAt: "2026-12-16T03:59:00Z", Prompt: "REWIND_TURN_2_P", Report: "REWIND_TURN_2_R"},
+					{ID: "tsk_1", Status: store.TaskStatusCompleted, CreatedAt: "2026-12-16T03:58:00Z", Prompt: "REWIND_TURN_1_P", Report: "REWIND_TURN_1_R"},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	app := NewAgentAttachApp(api.NewRemoteClient(ts.URL, ""), store.AgentDetail{
+		Agent: store.Agent{ID: "agt_rwd_ord", Name: "rwd-ord", State: store.AgentStateIdleWarm, Harness: "claude-code"},
+	}, nil)
+	app.SetNowFunc(func() time.Time { return now })
+	app.onAsync = func(fn func()) { fn() }
+
+	app.HandleKey(KeyEvent{Kind: KeyEsc}) // Insert -> Normal
+	app.HandleKey(KeyEvent{Kind: KeyRune, Rune: 'u'})
+	app.HandleKey(KeyEvent{Kind: KeyEnter})
+
+	frame := app.Render(100, 20)
+	tokens := []string{"REWIND_TURN_1_P", "REWIND_TURN_1_R", "REWIND_TURN_2_P", "REWIND_TURN_2_R"}
+	prev := -1
+	for _, tok := range tokens {
+		idx := strings.Index(frame, tok)
+		if idx < 0 {
+			t.Fatalf("post-rewind render missing %q:\n%s", tok, frame)
+		}
+		if idx <= prev {
+			t.Fatalf("post-rewind render out of chronological order at %q (idx=%d <= prev=%d):\n%s", tok, idx, prev, frame)
+		}
+		prev = idx
+	}
+}
