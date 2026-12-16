@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -170,6 +171,7 @@ type ManagerStatus struct {
 	WorkLostNotices         []store.WorkLostNotice   `json:"work_lost_notices,omitempty"`
 	LocalIsolation          string                   `json:"local_isolation,omitempty"`
 	I1AgentCount            int                      `json:"i1_agent_count,omitempty"`
+	Goroutines              int                      `json:"goroutines,omitempty"`
 }
 
 type FullSessionDetails struct {
@@ -469,6 +471,7 @@ func (m *Manager) Status() ManagerStatus {
 		CostUntrackedModels: untrackedModels,
 		DailyBudgetUSD:      m.cfg.DailyBudgetUSD,
 		ActiveSessions:      actCnt,
+		Goroutines:          runtime.NumGoroutine(),
 	}
 }
 

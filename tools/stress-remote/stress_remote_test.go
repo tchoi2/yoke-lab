@@ -1,0 +1,88 @@
+//go:build stress_remote
+
+package main
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+// TestStressRemote_FakeDriverSmoke runs the full 6-scenario opt-in Remote Mode B
+// stress harness locally against yoke-fake-sandbox-driver with zero cloud access
+// and zero model spend. Excluded from normal `go test ./...` via //go:build stress_remote.
+func TestStressRemote_FakeDriverSmoke(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node runtime required for fake-claude replay harness")
+	}
+
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("resolve repo root: %v", err)
+	}
+	binDir := t.TempDir()
+	yokeBin := filepath.Join(binDir, "yoke")
+	fakeDrvBin := filepath.Join(binDir, "yoke-fake-sandbox-driver")
+
+	build := func(pkg, dst string) {
+		t.Helper()
+		cmd := exec.Command("go", "build", "-o", dst, pkg)
+		cmd.Dir = repoRoot
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("go build %s failed: %v\n%s", pkg, err, string(out))
+		}
+	}
+	build("./cmd/yoke", yokeBin)
+	build("./cmd/yoke-fake-sandbox-driver", fakeDrvBin)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
+	defer cancel()
+
+	cfg := HarnessConfig{
+		RunID:                 "smoke-" + randomHex(3),
+		YokeBin:               yokeBin,
+		DriverBin:             fakeDrvBin,
+		DriverName:            "fake-remote",
+		DriverArgs:            []string{"--no-suspend"},
+		MinIsolation:          "I3",
+		RemoteHarnessLocation: "host",
+		Tiers:                 []int{3},
+		Scenarios:             map[int]bool{1: true, 2: true, 3: true, 4: true, 5: true, 6: true},
+		SleepCycles:           2,
+		IdleTimeout:           "2s",
+		TurnTimeout:           60 * time.Second,
+		RecoveryTimeout:       90 * time.Second,
+		MaxErrorRate:          DefaultMaxErrorRate,
+		Logf:                  t.Logf,
+	}
+
+	rep, err := Run(ctx, cfg)
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	t.Log("\n" + formatMarkdownReport(rep))
+
+	if len(rep.Tiers) != 1 {
+		t.Fatalf("expected 1 tier report, got %d", len(rep.Tiers))
+	}
+	tr := rep.Tiers[0]
+	if tr.Status != "passed" {
+		t.Fatalf("smoke tier status=%q abort=%q errors=%v", tr.Status, tr.AbortReason, tr.ErrorByKind)
+	}
+	if tr.FinalActiveSandbox != 0 {
+		t.Fatalf("final active sandboxes=%d, want 0", tr.FinalActiveSandbox)
+	}
+	if len(tr.Leaks.SuspectedLeakFlags) > 0 {
+		t.Fatalf("unexpected leak flags: %v", tr.Leaks.SuspectedLeakFlags)
+	}
+	if tr.SpawnToReady.Count == 0 || tr.TurnLatency.Count == 0 || tr.SnapshotLatency.Count == 0 ||
+		tr.SnapshotBytes.Count == 0 || tr.WakeLatency.Count == 0 || tr.RehydrateLatency.Count == 0 {
+		t.Fatalf("expected non-zero telemetry samples across spawn(%d)/turn(%d)/snap(%d)/snapBytes(%d)/wake(%d)/rehydrate(%d)",
+			tr.SpawnToReady.Count, tr.TurnLatency.Count, tr.SnapshotLatency.Count,
+			tr.SnapshotBytes.Count, tr.WakeLatency.Count, tr.RehydrateLatency.Count)
+	}
+	_ = os.Stdout
+}
