@@ -33,6 +33,8 @@ type LeaderElector struct {
 	cfg      LeaderConfig
 	holderID string
 
+	releaseMu sync.Mutex
+
 	mu         sync.RWMutex
 	isLeader   bool
 	acquiring  bool
@@ -215,7 +217,10 @@ func (l *LeaderElector) MarkLostIfFence(expectedToken int64) bool {
 }
 
 // Release voluntarily gives up leadership and deletes our lease row if we still hold it.
+// Concurrent callers (for example Run's deferred Release racing an explicit Release) are
+// serialized so the store lease row is guaranteed released before any Release call returns.
 func (l *LeaderElector) Release() error {
+	l.releaseMu.Lock()
 	l.mu.Lock()
 	wasLeader := l.isLeader
 	tok := l.fenceToken
@@ -225,9 +230,12 @@ func (l *LeaderElector) Release() error {
 	l.mu.Unlock()
 
 	if !wasLeader {
+		l.releaseMu.Unlock()
 		return nil
 	}
 	err := l.st.ReleaseSessionLease(LeaderLeaseKey, l.holderID, tok)
+	l.releaseMu.Unlock()
+
 	if l.cfg.OnLose != nil {
 		l.cfg.OnLose()
 	}

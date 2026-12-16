@@ -361,15 +361,16 @@ func (s *Server) handleExportSession(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 	resolveTurnWS := func(ctx context.Context, turnSeq int) (*sessionbundle.WorkspaceCheckpoint, error) {
+		if unlockExportWS != nil {
+			unlockExportWS()
+			unlockExportWS = nil
+		}
 		cp, unlock, rerr := s.resolveExportTurnCheckpoint(ctx, ds, id, activeSessionID, agentRetired, turnSeq)
 		if rerr != nil {
 			if unlock != nil {
 				unlock()
 			}
 			return nil, rerr
-		}
-		if unlockExportWS != nil {
-			unlockExportWS()
 		}
 		unlockExportWS = unlock
 		return cp, nil

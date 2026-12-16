@@ -153,7 +153,7 @@ func runInteractive(args []string) int {
 
 	healthy := false
 	if *serverURL != "" {
-		client := &http.Client{Timeout: 2 * time.Second}
+		client := &http.Client{Timeout: 5 * time.Second}
 		req, err := http.NewRequest(http.MethodGet, strings.TrimRight(*serverURL, "/")+"/api/info", nil)
 		if err == nil {
 			if pw != "" {
@@ -163,6 +163,8 @@ func runInteractive(args []string) int {
 			if err == nil {
 				healthy = resp.StatusCode == http.StatusOK
 				_ = resp.Body.Close()
+			} else {
+				fmt.Fprintf(os.Stderr, "fake-opencode health check error: %v\n", err)
 			}
 		}
 	}

@@ -23,6 +23,7 @@ import (
 	"github.com/tchoi2/yoke/internal/agentproc"
 	"github.com/tchoi2/yoke/internal/sandbox"
 	"github.com/tchoi2/yoke/internal/sandbox/broker"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
 )
 
 const (
@@ -553,20 +554,37 @@ func spawnAndWaitServer(ctx context.Context, spec serverSpawnSpec, env []string,
 	// Use --port 0 so the OS assigns an ephemeral port atomically to opencode serve
 	// with zero port-squatting TOCTOU window on shared multi-user Linux hosts.
 	args := []string{"serve", "--hostname", "127.0.0.1", "--port", "0"}
-	cmd := exec.Command(spec.Binary, args...)
-	cmd.Dir = srvDir
-	cmd.Env = env
-	configureCmdProcAttr(cmd)
-
 	stderrBuf := &cappedBuffer{max: maxStderrBytes}
 	stdoutBuf := &cappedBuffer{max: 8 * 1024}
-	stdoutPipe, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, fmt.Errorf("create opencode serve stdout pipe: %w", err)
-	}
-	cmd.Stderr = stderrBuf
 
-	if err := cmd.Start(); err != nil {
+	var (
+		cmd        *exec.Cmd
+		stdoutPipe io.ReadCloser
+		pipeErr    error
+	)
+	if err := sandboxdriver.RetryStartOnETXTBSY(ctx, func() error {
+		c := exec.Command(spec.Binary, args...)
+		c.Dir = srvDir
+		c.Env = env
+		configureCmdProcAttr(c)
+
+		sp, perr := c.StdoutPipe()
+		if perr != nil {
+			pipeErr = fmt.Errorf("create opencode serve stdout pipe: %w", perr)
+			return pipeErr
+		}
+		c.Stderr = stderrBuf
+		if serr := c.Start(); serr != nil {
+			_ = sp.Close()
+			return serr
+		}
+		cmd = c
+		stdoutPipe = sp
+		return nil
+	}); err != nil {
+		if pipeErr != nil {
+			return nil, pipeErr
+		}
 		return nil, fmt.Errorf("spawn opencode serve: %w", err)
 	}
 	agentproc.RegisterPID(cmd.Process.Pid, serverKey)

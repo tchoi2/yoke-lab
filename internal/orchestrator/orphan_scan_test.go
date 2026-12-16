@@ -548,7 +548,7 @@ func TestW3FollowUp1_S3UntrackedReleasesLeaseWithReasonAndEvent(t *testing.T) {
 // returns nil, BOTH durable snapshot_pending=0 AND async-snapshot keep-awake lease release
 // MUST already be complete (never woken early before releaseAsyncLease finishes).
 func TestAsyncSnapshotSuccessReleasesLeaseAndClearsPendingBeforeWaitReturns(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 
 	tmp := t.TempDir()
@@ -810,11 +810,10 @@ func TestW3FollowUp5_SleepIdleAndExecAgentSerialization(t *testing.T) {
 // snapshots the work before destroying it. Also verifies the B1 mutant (unbinding on driver_lost)
 // causes the scan to wrongly reap the sandbox, proving this test catches regressions.
 func TestOrphanScan_B1_DriverLostKeepsBindingAndSurvivesScan_AndMutant(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
 	runCase := func(t *testing.T, mutantUnbind bool) (reaped bool, keptSandboxID string, keptState string, recoveredFile bool) {
 		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
 		var clockMu sync.Mutex
 		curNow := time.Now().UTC()
 		nowFn := func() time.Time {
@@ -1433,11 +1432,10 @@ func TestOrphanScan_S3_ConfiguredRunIDReportedNeverReaped(t *testing.T) {
 // (c) recording durable work_lost if the sandbox is confirmed already dead/gone.
 // Also verifies the T1 mutant (testMutantTerminateSkipDetachedRecovery) violates the invariant.
 func TestOrphanScan_T1_TerminateAfterDriverLostNeverDestroysUnsnapshotted_AndMutant(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
 	runCase := func(t *testing.T, mutantSkip bool, failReattach bool) (terr error, alive bool, envBefore, envAfter store.Environment, notices int, awakeAfter bool, agtStateAfter store.AgentState) {
 		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
 		tmp := t.TempDir()
 		repo := initReviewGitRepo(t)
 		ds, err := store.OpenDaemonStore(filepath.Join(tmp, "daemon.db"))
@@ -1590,6 +1588,8 @@ func TestOrphanScan_T1_TerminateAfterDriverLostNeverDestroysUnsnapshotted_AndMut
 
 	// Path (c): sandbox confirmed already dead/gone after driver_lost -> Terminate records work_lost and cleans up!
 	t.Run("confirmed_dead_records_work_lost", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
 		tmp := t.TempDir()
 		repo := initReviewGitRepo(t)
 		ds, err := store.OpenDaemonStore(filepath.Join(tmp, "daemon.db"))

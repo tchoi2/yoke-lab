@@ -247,20 +247,53 @@ func (p *rewindScriptedProvider) lastSeenHistory() []string {
 
 func waitForCompletedTurnCount(t *testing.T, o *Orchestrator, agentID string, want int, timeout time.Duration) {
 	t.Helper()
+	// Poll lightweight SQLite state instead of calling ListRewindPoints (which acquires
+	// the local workspace lock and invokes git verify subprocesses) on every 25ms tick.
+	// Only run ListRewindPoints once the recorded checkpoints, agent state, and inFlight
+	// flag all show the requested turns have settled.
+	settled := func() (bool, error) {
+		if o.isInFlight(agentID) {
+			return false, nil
+		}
+		agt, gerr := o.cfg.Store.GetAgent(agentID)
+		if gerr != nil || agt.State == store.AgentStateActive {
+			return false, gerr
+		}
+		cps, cerr := o.cfg.Store.ListTurnCheckpoints(agentID, agt.ActiveSessionID, 50)
+		if cerr != nil || len(cps) < want {
+			return false, cerr
+		}
+		pts, perr := o.ListRewindPoints(context.Background(), agentID, 50)
+		if perr != nil || len(pts.Points) < want {
+			return false, perr
+		}
+		return !o.isInFlight(agentID), nil
+	}
+
 	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		pts, err := o.ListRewindPoints(context.Background(), agentID, 50)
-		if err == nil && len(pts.Points) >= want && !o.isInFlight(agentID) {
-			if agt, gerr := o.cfg.Store.GetAgent(agentID); gerr == nil && agt.State != store.AgentStateActive {
-				return
-			}
+	var lastErr error
+	for {
+		ok, err := settled()
+		if ok {
+			return
+		}
+		lastErr = err
+		if !time.Now().Before(deadline) {
+			break
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	pts, _ := o.ListRewindPoints(context.Background(), agentID, 50)
 	agt, _ := o.cfg.Store.GetAgent(agentID)
-	t.Fatalf("timed out waiting for %d completed turns on %s (got %d, state=%s, inFlight=%v)",
-		want, agentID, len(pts.Points), agt.State, o.isInFlight(agentID))
+	cps, _ := o.cfg.Store.ListTurnCheckpoints(agentID, agt.ActiveSessionID, 50)
+	pts, ptsErr := o.ListRewindPoints(context.Background(), agentID, 50)
+	queued, _ := o.cfg.Store.CountQueuedInbox(agentID)
+	lastTaskSummary := "none"
+	if det, derr := o.cfg.Store.GetAgentDetail(agentID); derr == nil && len(det.Tasks) > 0 {
+		lt := det.Tasks[0]
+		lastTaskSummary = fmt.Sprintf("id=%s status=%s outcome=%s", lt.ID, lt.Status, lt.Outcome)
+	}
+	t.Fatalf("timed out waiting for %d completed turns on %s (points=%d checkpoints=%d state=%s inFlight=%v queuedInbox=%d lastTask=[%s] lastErr=%v ptsErr=%v)",
+		want, agentID, len(pts.Points), len(cps), agt.State, o.isInFlight(agentID), queued, lastTaskSummary, lastErr, ptsErr)
 }
 
 func setupLocalRewindOrchestrator(t *testing.T, prov provider.Provider) (*Orchestrator, *store.DaemonStore, string, string) {

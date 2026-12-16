@@ -1235,21 +1235,35 @@ func (o *Orchestrator) waitForSnapshotCoverage(ctx context.Context, agentID stri
 			c.mu.Unlock()
 			return fmt.Errorf("%w: snapshot coordinator closed before covering seq %d", ErrUnsnapshottedWork, targetSeq)
 		}
+		needsKickNow := !c.inFlight && !c.turnPending && c.queued && c.degradedSince.IsZero()
 		ch := c.changedCh
 		c.mu.Unlock()
+
+		if needsKickNow {
+			o.kickQueuedAsyncSnapshotIfAny(agentID)
+		}
 
 		select {
 		case <-ch:
 		case <-waitCtx.Done():
 			c.mu.Lock()
-			cov, mut, lastErr := c.coveredSeq, c.mutationSeq, c.lastErr
-			c.mu.Unlock()
-			if lastErr != "" {
-				return fmt.Errorf("timed out waiting for remote snapshot coverage (covered=%d < target=%d, mut=%d, last_error=%s): %w",
-					cov, targetSeq, mut, lastErr, waitCtx.Err())
+			if c.coveredSeq >= targetSeq {
+				c.mu.Unlock()
+				return nil
 			}
-			return fmt.Errorf("timed out waiting for remote snapshot coverage (covered=%d < target=%d, mut=%d): %w",
-				cov, targetSeq, mut, waitCtx.Err())
+			cov, mut, lastErr := c.coveredSeq, c.mutationSeq, c.lastErr
+			inFlight, queued, turnPending, closed := c.inFlight, c.queued, c.turnPending, c.closed
+			hasLease := c.leaseID != ""
+			degraded := !c.degradedSince.IsZero()
+			retryCount := c.retryCount
+			c.mu.Unlock()
+			liveSbID := o.LiveRemoteSandboxID(agentID)
+			if lastErr != "" {
+				return fmt.Errorf("timed out waiting for remote snapshot coverage (covered=%d < target=%d, mut=%d, in_flight=%v, queued=%v, turn_pending=%v, closed=%v, has_lease=%v, degraded=%v, retries=%d, live_sandbox=%q, last_error=%s): %w",
+					cov, targetSeq, mut, inFlight, queued, turnPending, closed, hasLease, degraded, retryCount, liveSbID, lastErr, waitCtx.Err())
+			}
+			return fmt.Errorf("timed out waiting for remote snapshot coverage (covered=%d < target=%d, mut=%d, in_flight=%v, queued=%v, turn_pending=%v, closed=%v, has_lease=%v, degraded=%v, retries=%d, live_sandbox=%q): %w",
+				cov, targetSeq, mut, inFlight, queued, turnPending, closed, hasLease, degraded, retryCount, liveSbID, waitCtx.Err())
 		}
 	}
 }

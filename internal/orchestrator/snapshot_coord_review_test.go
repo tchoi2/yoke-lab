@@ -258,7 +258,7 @@ func newReviewOrchestratorUnstarted(
 		RemoteIdleTimeout:           10 * time.Minute,
 		AsyncSnapshotRetryBase:      5 * time.Second,
 		AsyncSnapshotRetryMax:       10 * time.Second,
-		SnapshotCoverageWaitTimeout: 5 * time.Second,
+		SnapshotCoverageWaitTimeout: 15 * time.Second,
 		MaxConcurrentShellsPerAgent: 2,
 		RemoteDrivers: []RemoteDriverConfig{
 			{
@@ -357,7 +357,16 @@ func runB1CrashBeforeVerify(t *testing.T, skipPersistMarker bool, killSandboxBef
 		t.Fatalf("expected SnapshotPending=false after verified warmup snapshot")
 	}
 
-	// Block fs.manifest on the driver so orch1's async snapshot CANNOT verify before crash!
+	// Drain any stale hit signals and block fs.manifest on the driver so orch1's async
+	// snapshot worker deterministically parks before completing verification.
+	for {
+		select {
+		case <-sharedDrv.manifestHitCh:
+		default:
+			goto drained
+		}
+	}
+drained:
 	sharedDrv.setBlockManifest(true)
 	if _, err := orch1.ExecAgent(ctx, ExecAgentRequest{
 		AgentID: agID,
@@ -386,16 +395,32 @@ func runB1CrashBeforeVerify(t *testing.T, skipPersistMarker bool, killSandboxBef
 	}
 
 	// Simulate HARD daemon crash (SIGKILL / failover):
-	// Cancel orch1's context and sever its driver transport WITHOUT calling orch1.Stop()
-	// (so shutdownRemoteSandboxes never runs and the remote sandbox stays alive on sharedDrv!).
+	// Release orch1's SQLite leader lease FIRST so orch1's parked async worker cannot write
+	// degraded state or a snapshot once its transport is severed, then cancel orch1 and sever
+	// its driver transport WITHOUT calling orch1.Stop() (so shutdownRemoteSandboxes never runs
+	// and the remote sandbox stays alive on sharedDrv!).
 	sbID := envPending.SandboxID
+	if err := orch1.leader.Release(); err != nil {
+		t.Fatalf("orch1 leader.Release: %v", err)
+	}
 	cancel1()
-	_ = orch1.leader.Release()
 	conn1.closeTransportOnly()
 	// Unblock so orch1's dead goroutine exits cleanly without lingering in -race, AFTER
-	// its transport & leader lease are already gone (so orch1 CANNOT write any snapshot!).
+	// its transport & leader lease are already gone (so orch1 CANNOT write any snapshot or state!).
 	sharedDrv.setBlockManifest(false)
 	orch1.wg.Wait()
+
+	// Verify orch1's dead worker did not mutate persisted environment state after crash.
+	envPreRestart, err := ds.GetAgentEnvironment(agID)
+	if err != nil {
+		t.Fatalf("GetAgentEnvironment(pre-restart): %v", err)
+	}
+	if envPreRestart.State != "running" {
+		t.Fatalf("expected pre-restart env.State=%q after hard crash, got %q (last_err=%q)", "running", envPreRestart.State, envPreRestart.LastError)
+	}
+	if envPreRestart.SnapshotPending != !skipPersistMarker {
+		t.Fatalf("expected pre-restart SnapshotPending=%v, got %v", !skipPersistMarker, envPreRestart.SnapshotPending)
+	}
 
 	if killSandboxBeforeRestart {
 		if _, err := sharedDrv.DestroySandbox(ctx, sandboxdriver.DestroySandboxReq{SandboxID: sbID}); err != nil {

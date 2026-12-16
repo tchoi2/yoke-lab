@@ -13,12 +13,14 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/tchoi2/yoke/internal/adapter"
 	"github.com/tchoi2/yoke/internal/sandbox"
 	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
 )
 
 const (
@@ -681,6 +683,42 @@ func (a *Adapter) StartOrWake(ctx context.Context, req adapter.StartOrWakeReq) (
 		return adapter.StartOrWakeResp{}, err
 	}
 
+	// Keep the session lease alive while server startup, session creation, and SSE
+	// subscription run so short LeaseTTLs or heavy host load cannot expire the lease
+	// before w.runRenewer() starts.
+	startStartupRenewer := func(key, holder string, fenceToken int64) func() {
+		stopCh := make(chan struct{})
+		doneCh := make(chan struct{})
+		interval := a.cfg.LeaseTTL / 3
+		if interval < 25*time.Millisecond {
+			interval = 25 * time.Millisecond
+		}
+		go func() {
+			defer close(doneCh)
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stopCh:
+					return
+				case <-ticker.C:
+					_, rerr := a.cfg.Store.RenewSessionLease(key, holder, fenceToken, a.cfg.LeaseTTL, a.now())
+					if errors.Is(rerr, store.ErrLeaseLost) {
+						return
+					}
+				}
+			}
+		}()
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				close(stopCh)
+				<-doneCh
+			})
+		}
+	}
+	stopStartupRenewer := startStartupRenewer(sessionKey, holderID, lease.FenceToken)
+
 	var (
 		serverURL     string
 		serverPW      string
@@ -689,6 +727,7 @@ func (a *Adapter) StartOrWake(ctx context.Context, req adapter.StartOrWakeReq) (
 		standaloneSrv *managedServer
 	)
 	cleanupOnErr := func() {
+		stopStartupRenewer()
 		if standaloneSrv != nil {
 			standaloneSrv.Stop(a.cfg.SleepTimeout)
 		}
@@ -795,9 +834,11 @@ func (a *Adapter) StartOrWake(ctx context.Context, req adapter.StartOrWakeReq) (
 			cleanupOnErr()
 			return adapter.StartOrWakeResp{}, lerr
 		}
+		stopStartupRenewer()
 		_ = a.cfg.Store.ReleaseSessionLease(sessionKey, holderID, lease.FenceToken)
 		sessionKey = nativeSID
 		lease = newLease
+		stopStartupRenewer = startStartupRenewer(sessionKey, holderID, lease.FenceToken)
 	}
 
 	// Subscribe to /api/event BEFORE returning so zero fast events can ever be missed.
@@ -815,6 +856,16 @@ func (a *Adapter) StartOrWake(ctx context.Context, req adapter.StartOrWakeReq) (
 			return adapter.StartOrWakeResp{}, fmt.Errorf("subscribe opencode events: %w", err)
 		}
 		return adapter.StartOrWakeResp{}, ctx.Err()
+	}
+
+	stopStartupRenewer()
+	if _, rerr := a.cfg.Store.RenewSessionLease(sessionKey, holderID, lease.FenceToken, a.cfg.LeaseTTL, a.now()); rerr != nil {
+		if es != nil {
+			_ = es.Close()
+		}
+		streamCancel()
+		cleanupOnErr()
+		return adapter.StartOrWakeResp{}, rerr
 	}
 
 	readyCh := make(chan struct{})
@@ -1681,7 +1732,10 @@ func (a *Adapter) AttachPTY(ctx context.Context, req adapter.AttachPTYReq) error
 	return a.cfg.PTYRunner(ptyCtx, cmd, req)
 }
 
-func (a *Adapter) defaultPTYRunner(_ context.Context, cmd *exec.Cmd, req adapter.AttachPTYReq) error {
+func (a *Adapter) defaultPTYRunner(pctx context.Context, cmd *exec.Cmd, req adapter.AttachPTYReq) error {
+	if pctx == nil {
+		pctx = context.Background()
+	}
 	if req.Stdin != nil {
 		cmd.Stdin = req.Stdin
 	}
@@ -1691,10 +1745,47 @@ func (a *Adapter) defaultPTYRunner(_ context.Context, cmd *exec.Cmd, req adapter
 	if req.Stderr != nil {
 		cmd.Stderr = req.Stderr
 	}
-	if err := cmd.Start(); err != nil {
+
+	origPath := cmd.Path
+	var origArgs []string
+	if len(cmd.Args) > 1 {
+		origArgs = append([]string(nil), cmd.Args[1:]...)
+	}
+	origDir := cmd.Dir
+	origEnv := cmd.Env
+	origStdin := cmd.Stdin
+	origStdout := cmd.Stdout
+	origStderr := cmd.Stderr
+	origSysProcAttr := cmd.SysProcAttr
+	origWaitDelay := cmd.WaitDelay
+
+	startedCmd := cmd
+	attempt := 0
+	if err := sandboxdriver.RetryStartOnETXTBSY(pctx, func() error {
+		if attempt > 0 {
+			c := exec.CommandContext(pctx, origPath, origArgs...)
+			c.Dir = origDir
+			c.Env = origEnv
+			c.Stdin = origStdin
+			c.Stdout = origStdout
+			c.Stderr = origStderr
+			configureCmdProcessGroupCancel(c)
+			if origSysProcAttr != nil {
+				cp := *origSysProcAttr
+				c.SysProcAttr = &cp
+			}
+			if origWaitDelay > 0 {
+				c.WaitDelay = origWaitDelay
+			}
+			startedCmd = c
+		}
+		attempt++
+		return startedCmd.Start()
+	}); err != nil {
 		return err
 	}
-	pid := cmd.Process.Pid
+
+	pid := startedCmd.Process.Pid
 	a.mu.Lock()
 	a.ptyPIDs[pid] = struct{}{}
 	a.mu.Unlock()
@@ -1703,7 +1794,51 @@ func (a *Adapter) defaultPTYRunner(_ context.Context, cmd *exec.Cmd, req adapter
 		delete(a.ptyPIDs, pid)
 		a.mu.Unlock()
 	}()
-	return cmd.Wait()
+
+	waitDone := make(chan struct{})
+	watchDone := make(chan struct{})
+	var sigMu sync.Mutex
+	reaped := false
+	if pctx != nil && pctx.Done() != nil {
+		delay := startedCmd.WaitDelay
+		if delay <= 0 {
+			delay = 500 * time.Millisecond
+		}
+		escalateAfter := delay * 4 / 5
+		if escalateAfter < 50*time.Millisecond {
+			escalateAfter = 50 * time.Millisecond
+		}
+		go func() {
+			defer close(watchDone)
+			select {
+			case <-waitDone:
+				return
+			case <-pctx.Done():
+			}
+			timer := time.NewTimer(escalateAfter)
+			defer timer.Stop()
+			select {
+			case <-waitDone:
+				return
+			case <-timer.C:
+				sigMu.Lock()
+				if !reaped {
+					_ = signalProcessGroup(pid, syscall.SIGKILL)
+				}
+				sigMu.Unlock()
+			}
+		}()
+	} else {
+		close(watchDone)
+	}
+
+	waitErr := startedCmd.Wait()
+	sigMu.Lock()
+	reaped = true
+	sigMu.Unlock()
+	close(waitDone)
+	<-watchDone
+	return waitErr
 }
 
 // Fork forks an opencode session via POST /api/session/{id}/fork without mutating the source session.

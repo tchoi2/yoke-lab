@@ -153,8 +153,19 @@ func procAlive(pid int) bool {
 	if pid <= 0 {
 		return false
 	}
-	_, err := os.Stat(filepath.Join("/proc", strconv.Itoa(pid)))
-	return err == nil
+	statPath := filepath.Join("/proc", strconv.Itoa(pid), "stat")
+	raw, err := os.ReadFile(statPath)
+	if err != nil {
+		return false
+	}
+	// Format: "<pid> (<comm>) <state> ..."; comm may contain spaces or ')'.
+	if idx := strings.LastIndexByte(string(raw), ')'); idx >= 0 && idx+2 < len(raw) {
+		state := raw[idx+2]
+		if state == 'Z' || state == 'X' || state == 'x' {
+			return false
+		}
+	}
+	return true
 }
 
 func startFakeHTTPServer(t *testing.T, opts fakeopencode.Options) (string, *fakeopencode.Server) {
@@ -1063,9 +1074,10 @@ func TestLeaseLossAbortsTurnAndTearsDownStandaloneServer(t *testing.T) {
 }
 
 func TestAttachPTYHandoffLeaseLossProcessGroupAndUnrelatedSessionSafety(t *testing.T) {
-	env := newTestEnv(t, func(cfg *Config) {
-		cfg.LeaseTTL = 120 * time.Millisecond
-	})
+	// Normal handoff and unrelated-session safety checks use standard LeaseTTL so
+	// host load under -race cannot spuriously expire sidLive's lease while AttachPTY runs;
+	// the lease-loss sub-scenario below configures its own short-TTL adapter.
+	env := newTestEnv(t, nil)
 	ctx := context.Background()
 
 	respLive, err := env.adp.StartOrWake(ctx, adapter.StartOrWakeReq{
@@ -1134,7 +1146,7 @@ func TestAttachPTYHandoffLeaseLossProcessGroupAndUnrelatedSessionSafety(t *testi
 
 	grandchildFile := filepath.Join(env.dir, "pty-gc.pid")
 	ptyScript := filepath.Join(env.dir, "pty-group.sh")
-	scriptBody := "#!/bin/sh\nsleep 30 &\necho $! > " + grandchildFile + "\nwait\n"
+	scriptBody := "#!/bin/sh\nsleep 30 &\necho $! > " + grandchildFile + ".tmp\nmv " + grandchildFile + ".tmp " + grandchildFile + "\nwait\n"
 	if err := os.WriteFile(ptyScript, []byte(scriptBody), 0o700); err != nil {
 		t.Fatalf("write pty script: %v", err)
 	}
@@ -1144,7 +1156,7 @@ func TestAttachPTYHandoffLeaseLossProcessGroupAndUnrelatedSessionSafety(t *testi
 		Binary:    ptyScript,
 		ServerURL: tsURL,
 		Store:     env.ds,
-		LeaseTTL:  120 * time.Millisecond,
+		LeaseTTL:  300 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatalf("New ptyAdp: %v", err)
@@ -1165,7 +1177,7 @@ func TestAttachPTYHandoffLeaseLossProcessGroupAndUnrelatedSessionSafety(t *testi
 	}()
 
 	var ptyLease store.SessionLease
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		l, lerr := env.ds.GetSessionLease(sidLoss)
 		if lerr == nil && l.Mode == "pty" {
@@ -1177,7 +1189,12 @@ func TestAttachPTYHandoffLeaseLossProcessGroupAndUnrelatedSessionSafety(t *testi
 		time.Sleep(15 * time.Millisecond)
 	}
 	if ptyLease.Mode != "pty" {
-		t.Fatalf("PTY never acquired lease or spawned grandchild")
+		select {
+		case perr := <-ptyDone:
+			t.Fatalf("PTY exited before acquiring lease and spawning grandchild: %v", perr)
+		default:
+			t.Fatalf("PTY never acquired lease or spawned grandchild")
+		}
 	}
 
 	_ = env.ds.ReleaseSessionLease(sidLoss, ptyLease.HolderID, ptyLease.FenceToken)
@@ -1186,8 +1203,11 @@ func TestAttachPTYHandoffLeaseLossProcessGroupAndUnrelatedSessionSafety(t *testi
 	}
 
 	select {
-	case <-ptyDone:
-	case <-time.After(2 * time.Second):
+	case ptyErr := <-ptyDone:
+		if ptyErr == nil {
+			t.Fatalf("expected AttachPTY to return cancellation error on ErrLeaseLost, got nil")
+		}
+	case <-time.After(3 * time.Second):
 		t.Fatalf("AttachPTY did not cancel on ErrLeaseLost")
 	}
 

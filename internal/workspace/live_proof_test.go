@@ -7,8 +7,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -148,6 +150,8 @@ func newLiveNativeHarness(t *testing.T, ds *store.DaemonStore, sb sandbox.Provid
 	return adp, cleanup
 }
 
+var liveProofTaskSeq atomic.Int64
+
 func runNativeBashTurn(t *testing.T, ctx context.Context, adp *native.Adapter, agentID, workDir, bashCmd string) (adapter.StartOrWakeResp, adapter.TaskOutcome) {
 	t.Helper()
 	pol := adapter.PolicyProfile{
@@ -175,13 +179,32 @@ func runNativeBashTurn(t *testing.T, ctx context.Context, adp *native.Adapter, a
 	}
 
 	turnSink := &liveEventSink{}
+	taskID := "task-" + agentID + "-" + strconv.FormatInt(liveProofTaskSeq.Add(1), 10)
 	out, err := adp.RunTask(ctx, adapter.RunTaskReq{
 		AgentID: agentID,
-		TaskID:  "task-" + agentID,
+		TaskID:  taskID,
 		Prompt:  "BASH_EXEC:" + bashCmd,
 	}, turnSink)
 	if err != nil || out.Status != adapter.TaskCompleted {
 		t.Fatalf("RunTask(%s) failed: status=%s err=%v report=%q", agentID, out.Status, err, out.Report)
+	}
+	var sawBashResult bool
+	for _, ev := range turnSink.Events() {
+		if ev.Type != "tool.result" {
+			continue
+		}
+		toolName, _ := ev.Payload["tool_name"].(string)
+		if !strings.EqualFold(toolName, "bash") {
+			continue
+		}
+		sawBashResult = true
+		if isErr, _ := ev.Payload["is_error"].(bool); isErr {
+			content, _ := ev.Payload["content"].(string)
+			t.Fatalf("RunTask(%s) bash tool failed (cmd=%q): content=%q report=%q", agentID, bashCmd, content, out.Report)
+		}
+	}
+	if !sawBashResult {
+		t.Fatalf("RunTask(%s) emitted no bash tool.result event (cmd=%q, report=%q, events=%+v)", agentID, bashCmd, out.Report, turnSink.Events())
 	}
 	return wakeResp, out
 }
@@ -492,8 +515,28 @@ func TestLiveProofI2BwrapDefenseInDepthAndCleanBranchExport(t *testing.T) {
 
 	// Step B: Inside bwrap, plant symlinks inside writable src/ pointing to ../docs/guide.md and ../.git/hooks/pre-commit.
 	// The OS jail allows creating symlinks inside rw src/, so ONLY the Zone 1 Diff-Gate catches them!
-	_, _ = runNativeBashTurn(t, ctx, adp, "i2-defense", mhJail.WorktreePath,
-		`ln -s ../docs/guide.md src/leak_docs && ln -s ../.git/hooks/pre-commit src/leak_hook`)
+	_, stepBOut := runNativeBashTurn(t, ctx, adp, "i2-defense", mhJail.WorktreePath,
+		`ln -s ../docs/guide.md src/leak_docs && ln -s ../.git/hooks/pre-commit src/leak_hook && echo SYMLINKS_OK`)
+	if !strings.Contains(stepBOut.Report, "SYMLINKS_OK") {
+		t.Fatalf("I2 Step B symlink-planting turn did not report SYMLINKS_OK: status=%s report=%q", stepBOut.Status, stepBOut.Report)
+	}
+	for _, wantLink := range [][2]string{
+		{"src/leak_docs", "../docs/guide.md"},
+		{"src/leak_hook", "../.git/hooks/pre-commit"},
+	} {
+		linkPath := filepath.Join(mhJail.WorktreePath, filepath.FromSlash(wantLink[0]))
+		fi, lerr := os.Lstat(linkPath)
+		if lerr != nil {
+			t.Fatalf("I2 Step B expected planted symlink %q on disk before ExportGit: %v (report=%q)", wantLink[0], lerr, stepBOut.Report)
+		}
+		if fi.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("I2 Step B expected %q to be a symlink, got mode=%v", wantLink[0], fi.Mode())
+		}
+		target, rerr := os.Readlink(linkPath)
+		if rerr != nil || target != wantLink[1] {
+			t.Fatalf("I2 Step B symlink %q target=%q (err=%v), want %q", wantLink[0], target, rerr, wantLink[1])
+		}
+	}
 
 	jailFence := workspace.LeaseFence{
 		SessionKey: wakeJail.SessionKey,
