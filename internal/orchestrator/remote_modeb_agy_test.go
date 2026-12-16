@@ -573,7 +573,12 @@ func TestRemoteModeBAgy_LifecycleResumePostTurnWriteAndInterrupt(t *testing.T) {
 		t.Fatalf("expected both proof.txt and bg_post_turn.txt after sleep/wake, got %v", gotPaths)
 	}
 
-	// Turn 3: mid-turn interrupt completes cleanly within <= 1s!
+	// Turn 3: mid-turn interrupt. The yoke-side interrupt latency is the time from the
+	// Interrupt call until the adapter reports the turn ended (task.canceled lifecycle
+	// event, emitted once the agy process has exited). That window must stay <= 2s.
+	// The task row only turns terminal after the durable post-turn remote snapshot, which
+	// is real workspace-sync work that scales with host load and is not interrupt latency,
+	// so it is awaited separately below and never counted against the bound.
 	if _, err := h.orch.DeliverInbox(h.ctx, orchestrator.InboxDeliverRequest{
 		AgentID: agentID,
 		Mode:    "follow_up",
@@ -592,15 +597,37 @@ func TestRemoteModeBAgy_LifecycleResumePostTurnWriteAndInterrupt(t *testing.T) {
 	}, "turn 3 streaming WORKING")
 	time.Sleep(150 * time.Millisecond)
 
+	turnEnded := make(chan time.Time, 1)
+	h.sink.setOnEvent(func(ev adapter.Event) {
+		if ev.AgentID == agentID && ev.Type == "task.canceled" {
+			select {
+			case turnEnded <- time.Now():
+			default:
+			}
+		}
+	})
+	defer h.sink.setOnEvent(nil)
+
 	intStart := time.Now()
 	if err := h.orch.Interrupt(h.ctx, agentID, 0); err != nil {
 		t.Fatalf("Interrupt: %v", err)
 	}
-	tasks3 := waitForTaskCount(t, h.ds, agentID, 3, 10*time.Second)
-	intDur := time.Since(intStart)
-	if intDur > 2*time.Second {
-		t.Fatalf("interrupt took too long: %v", intDur)
+	callDur := time.Since(intStart)
+	var intDur time.Duration
+	select {
+	case endedAt := <-turnEnded:
+		intDur = endedAt.Sub(intStart)
+	case <-time.After(10 * time.Second):
+		t.Fatalf("turn 3 never reported task.canceled after Interrupt")
 	}
+	if callDur > 2*time.Second || intDur > 2*time.Second {
+		t.Fatalf("interrupt took too long: call=%v turn_ended=%v", callDur, intDur)
+	}
+	t.Logf("LAT interrupt_call=%v turn_ended=%v", callDur, intDur)
+
+	snapStart := time.Now()
+	tasks3 := waitForTaskCount(t, h.ds, agentID, 3, 30*time.Second)
+	t.Logf("LAT post_turn_commit=%v", time.Since(snapStart))
 	t3, ok := findTaskByPromptSubstr(tasks3, "SLOW_SLEEP")
 	if !ok || t3.Status == store.TaskStatusCompleted {
 		t.Fatalf("expected interrupted turn 3 to not complete normally, got status=%s outcome=%s", t3.Status, t3.Outcome)
