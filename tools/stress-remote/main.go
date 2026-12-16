@@ -95,7 +95,7 @@ func runCLI(args []string) int {
 	fs.StringVar(&remoteWorkDir, "remote-work-dir", "/workspace", "workspace path inside remote sandboxes")
 	fs.StringVar(&remoteHarnessLoc, "remote-harness-location", "auto", "fake replay harness location: auto, workspace, or host")
 	fs.StringVar(&tiersCSV, "tiers", "5,10,25", "comma-separated concurrency tiers (hard cap 25)")
-	fs.StringVar(&scenariosCSV, "scenarios", "all", "comma-separated scenario numbers 1..7 or 'all'")
+	fs.StringVar(&scenariosCSV, "scenarios", "all", "comma-separated scenario numbers 1..8 ('all' = 1..7; 8 is opt-in)")
 	fs.IntVar(&sleepCycles, "sleep-cycles", 5, "number of sleep/wake cycles per agent in Scenario 2")
 	fs.StringVar(&idleTimeout, "idle-timeout", "4s", "isolated daemon sandbox.idle_timeout")
 	fs.IntVar(&maxActive, "max-active", 0, "isolated daemon [orchestrator] max_active (0 keeps the daemon default of 8)")

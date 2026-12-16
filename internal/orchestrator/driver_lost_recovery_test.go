@@ -523,3 +523,188 @@ func TestDriverLostRecovery_SurvivesCoordinatorRetriesFailingOnDriverLoss(t *tes
 		return derr == nil && !d.Agent.Blocked
 	})
 }
+
+// parkAgentOnDriverLostSnapshotBlock spawns an agent whose first turn-boundary snapshot
+// fails with a typed driver loss and waits until it is parked on the transient block.
+func parkAgentOnDriverLostSnapshotBlock(t *testing.T, ctx context.Context, h *autoRetryHarness, agentID string) {
+	t.Helper()
+	if _, err := h.orch.SpawnManagedAgent(ctx, SpawnRequest{
+		ID: agentID, SpecRef: "remote-worker", WorkDir: h.hostRepo, Prompt: "p",
+	}); err != nil {
+		t.Fatalf("SpawnManagedAgent: %v", err)
+	}
+	if err := h.orch.ReconcileOnce(ctx); err != nil {
+		t.Fatalf("ReconcileOnce: %v", err)
+	}
+	waitAutoRetryCond(t, 20*time.Second, "agent parked on transient snapshot block", func() bool {
+		d, err := h.ds.GetAgentDetail(agentID)
+		return err == nil && d.Agent.Blocked && d.Agent.BlockedKind == "snapshot_failed"
+	})
+}
+
+// TestDriverLostRecovery_DaemonRestartClearsTransientBlock proves liveness across a daemon
+// restart: the leader-acquire reconcile snapshots, verifies and destroys the preserved
+// sandbox of an agent parked on a transient driver-lost block, and must then clear the
+// block (and backfill the rewind checkpoint) instead of leaving the agent blocked forever.
+func TestDriverLostRecovery_DaemonRestartClearsTransientBlock(t *testing.T) {
+	ParallelTest(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	var hookCalls atomic.Int32
+	h := newAutoRetryHarness(t, "", func(c *Config) {
+		c.AsyncSnapshotRetryBase = time.Hour
+		c.AsyncSnapshotRetryMax = time.Hour
+		c.RemoteSnapshotHook = func(_ context.Context, _, _ string) error {
+			if hookCalls.Add(1) == 1 {
+				return fmt.Errorf("snapshot rpc: %w", remote.ErrDriverLost)
+			}
+			return nil
+		}
+	})
+	const agentID = "agt_snap_restart"
+	parkAgentOnDriverLostSnapshotBlock(t, ctx, h, agentID)
+
+	// Daemon restart: in-memory sandbox tracking is gone, and the leader-acquire reconcile
+	// runs BEFORE any driver probe.
+	simulateDaemonRestartForgetsSandboxes(h)
+	if _, err := h.orch.ReconcileRemoteAgentsOnStartup(ctx); err != nil {
+		t.Fatalf("ReconcileRemoteAgentsOnStartup: %v", err)
+	}
+	d, err := h.ds.GetAgentDetail(agentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Agent.Blocked {
+		t.Fatalf("restart reconcile verified a snapshot and destroyed the sandbox; the transient block must be cleared, still blocked kind=%q", d.Agent.BlockedKind)
+	}
+	env, _ := h.ds.GetAgentEnvironment(agentID)
+	if strings.TrimSpace(env.LastSnapshotID) == "" {
+		t.Fatalf("restart reconcile must leave a verified snapshot recorded, env=%+v", env)
+	}
+	if verr := h.orch.cfg.BundleStore.VerifySnapshot(ctx, env.WorkspaceID, env.LastSnapshotID); verr != nil {
+		t.Fatalf("snapshot %q must verify: %v", env.LastSnapshotID, verr)
+	}
+	cps, cerr := h.ds.ListTurnCheckpoints(agentID, "", 10)
+	if cerr != nil || len(cps) == 0 || cps[0].SnapshotID == "" {
+		t.Fatalf("recovered turn checkpoint must be backfilled: err=%v cps=%+v", cerr, cps)
+	}
+}
+
+// TestDriverLostRecovery_DaemonRestartGenuineBlockStaysBlocked proves the restart path
+// never clears a non-transient snapshot_failed block.
+func TestDriverLostRecovery_DaemonRestartGenuineBlockStaysBlocked(t *testing.T) {
+	ParallelTest(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	var hookCalls atomic.Int32
+	h := newAutoRetryHarness(t, "", func(c *Config) {
+		c.AsyncSnapshotRetryBase = time.Hour
+		c.AsyncSnapshotRetryMax = time.Hour
+		c.RemoteSnapshotHook = func(_ context.Context, _, _ string) error {
+			if hookCalls.Add(1) == 1 {
+				return fmt.Errorf("capture failed: disk full")
+			}
+			return nil
+		}
+	})
+	const agentID = "agt_snap_restart_genuine"
+	parkAgentOnDriverLostSnapshotBlock(t, ctx, h, agentID)
+	simulateDaemonRestartForgetsSandboxes(h)
+	if _, err := h.orch.ReconcileRemoteAgentsOnStartup(ctx); err != nil {
+		t.Fatal(err)
+	}
+	d, _ := h.ds.GetAgentDetail(agentID)
+	if !d.Agent.Blocked || d.Agent.BlockedKind != "snapshot_failed" {
+		t.Fatalf("a genuine snapshot_failed block must survive restart reconcile, got blocked=%v kind=%q", d.Agent.Blocked, d.Agent.BlockedKind)
+	}
+}
+
+// TestDriverLostRecovery_StickyReasonDroppedForNonDriverLossWhenHealthy proves a later
+// degrade for a different cause drops the typed driver-lost reason once the provider is
+// healthy, while a typed driver loss still keeps it.
+func TestDriverLostRecovery_StickyReasonDroppedForNonDriverLossWhenHealthy(t *testing.T) {
+	ParallelTest(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	h := newAutoRetryHarness(t, "", func(c *Config) {
+		c.AsyncSnapshotRetryBase = time.Hour
+		c.AsyncSnapshotRetryMax = time.Hour
+		c.RemoteSnapshotHook = func(_ context.Context, _, _ string) error {
+			return fmt.Errorf("snapshot rpc: %w", remote.ErrDriverLost)
+		}
+	})
+	const agentID = "agt_snap_sticky"
+	parkAgentOnDriverLostSnapshotBlock(t, ctx, h, agentID)
+	agt, _ := h.ds.GetAgent(agentID)
+	env, _ := h.ds.GetAgentEnvironment(agentID)
+	fence, _ := h.orch.Leader().Fence()
+	reason := func() string {
+		r, _ := h.ds.GetEnvironmentDegradedReason(env.ID)
+		return r
+	}
+	if reason() != store.EnvDegradedReasonDriverLost {
+		t.Fatalf("precondition: typed reason must be set, got %q", reason())
+	}
+	if !h.orch.remoteDriverHealthy(env.DriverName) {
+		t.Fatalf("precondition: harness provider must be healthy")
+	}
+
+	// A typed driver loss keeps the reason even though the provider reports healthy.
+	h.orch.markRemoteEnvSnapshotDegraded(fence, agt, env, env.SandboxID, env.RemoteRef, fmt.Errorf("again: %w", remote.ErrDriverLost), h.now())
+	if reason() != store.EnvDegradedReasonDriverLost {
+		t.Fatalf("typed driver loss must keep the reason, got %q", reason())
+	}
+	// A different failure on a healthy provider is a genuine cause: drop the sticky reason.
+	h.orch.markRemoteEnvSnapshotDegraded(fence, agt, env, env.SandboxID, env.RemoteRef, fmt.Errorf("verify: manifest corrupt"), h.now())
+	if reason() != "" {
+		t.Fatalf("non-driver-loss failure on a healthy provider must drop the sticky reason, got %q", reason())
+	}
+}
+
+// TestDriverLostRecovery_NotStartedWhileRetiring proves recovery is never started for an
+// agent whose retire is in progress.
+func TestDriverLostRecovery_NotStartedWhileRetiring(t *testing.T) {
+	ParallelTest(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	h := newAutoRetryHarness(t, "", func(c *Config) {
+		c.AsyncSnapshotRetryBase = time.Hour
+		c.AsyncSnapshotRetryMax = time.Hour
+		c.RemoteSnapshotHook = func(_ context.Context, _, _ string) error {
+			return fmt.Errorf("snapshot rpc: %w", remote.ErrDriverLost)
+		}
+	})
+	const agentID = "agt_snap_retiring"
+	parkAgentOnDriverLostSnapshotBlock(t, ctx, h, agentID)
+	agt, _ := h.ds.GetAgent(agentID)
+	env, _ := h.ds.GetAgentEnvironment(agentID)
+
+	h.orch.mu.Lock()
+	h.orch.retiringAgents[agentID] = 1
+	h.orch.mu.Unlock()
+	if h.orch.startDriverLostSnapshotRecovery(agt, env, env.DriverName) {
+		t.Fatalf("recovery must not start while the agent is being retired")
+	}
+	h.orch.mu.Lock()
+	n := len(h.orch.snapshotRecoveries)
+	delete(h.orch.retiringAgents, agentID)
+	h.orch.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("no recovery handle may be registered while retiring, got %d", n)
+	}
+}
+
+// simulateDaemonRestartForgetsSandboxes drops the in-memory live-sandbox tracking a fresh
+// daemon process would not have.
+func simulateDaemonRestartForgetsSandboxes(h *autoRetryHarness) {
+	h.orch.mu.Lock()
+	defer h.orch.mu.Unlock()
+	for id, live := range h.orch.remoteSandboxes {
+		delete(h.orch.sandboxToAgent, live.driverName+":"+live.sandboxID)
+		delete(h.orch.remoteSandboxes, id)
+	}
+}

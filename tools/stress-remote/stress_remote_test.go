@@ -113,3 +113,28 @@ func TestPrivateTmuxSocketPathAndRemoval(t *testing.T) {
 		t.Fatalf("non-private socket must be left alone: %v", err)
 	}
 }
+
+func TestScenario8IsOptInAndDetectsTransientBlock(t *testing.T) {
+	all, err := parseScenarioSet("all")
+	if err != nil || all[8] {
+		t.Fatalf("scenario 8 must be opt-in (not in all): %v err=%v", all, err)
+	}
+	one, err := parseScenarioSet("8")
+	if err != nil || !one[8] || len(one) != 1 {
+		t.Fatalf("parseScenarioSet(8) = %v err=%v", one, err)
+	}
+	if _, err := parseScenarioSet("9"); err == nil {
+		t.Fatalf("scenario 9 must be rejected")
+	}
+	var det store.AgentDetail
+	det.Agent.Blocked = true
+	det.Agent.BlockedKind = "snapshot_failed"
+	det.Agent.BlockedPayloadJSON = `{"cause":"driver_unavailable","transient":true}`
+	if !isTransientDriverLostSnapshotBlock(det) {
+		t.Fatalf("transient driver-unavailable block must be detected")
+	}
+	det.Agent.BlockedPayloadJSON = `{"error":"disk full"}`
+	if isTransientDriverLostSnapshotBlock(det) {
+		t.Fatalf("genuine snapshot_failed must not be detected as transient")
+	}
+}

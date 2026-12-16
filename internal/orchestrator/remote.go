@@ -1057,6 +1057,11 @@ func (o *Orchestrator) reconcileOneRemoteAgent(
 			// Fix #4a: re-attached alive degraded/unsnapshotted sandbox MUST capture and
 			// verify a Zone 1 snapshot BEFORE any destroy!
 			snapOK := false
+			verifiedSnapID := ""
+			// Captured BEFORE any store write: a driver-lost transient snapshot block must be
+			// cleared here, or the agent stays blocked forever once this snapshot+destroy path
+			// has consumed the preserved sandbox that recovery would have re-attached.
+			recoveryEligible := o.agentNeedsDriverLostSnapshotRecovery(row.Agent, env)
 			var snapErr error
 			if o.cfg.BundleStore == nil {
 				snapErr = errors.New("BundleStore not configured")
@@ -1074,6 +1079,7 @@ func (o *Orchestrator) reconcileOneRemoteAgent(
 					snapErr = verr
 				} else {
 					snapOK = true
+					verifiedSnapID = snap.SnapshotID
 				}
 			}
 
@@ -1123,6 +1129,9 @@ func (o *Orchestrator) reconcileOneRemoteAgent(
 			// Verified snapshot now exists in Zone 1 -> clear durable snapshot_pending and destroy cleanly!
 			if perr := o.cfg.Store.SetEnvironmentSnapshotPendingFenced(fence, env.ID, false, now); perr != nil {
 				o.checkLeaseLost(perr)
+			}
+			if recoveryEligible {
+				o.clearDriverLostBlockAfterVerifiedSnapshot(fence, row.Agent, env, verifiedSnapID, now)
 			}
 			if derr := entry.cfg.Provider.DestroySandboxWithRef(opCtx, targetID, env.RemoteRef); derr != nil && !isTypedSandboxNotFound(derr) {
 				if merr := o.cfg.Store.MarkRemoteEnvironmentReapPending(fence, row.Agent.ID, env.ID, derr.Error(), now); merr != nil {
@@ -1678,7 +1687,7 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 			if env.State == "degraded" || env.SnapshotPending || !hasVerified {
 				// The binding update resets the typed degraded reason, so capture it first and
 				// re-apply it when this refusal is still driver loss (typed, never text).
-				driverLost := o.envDegradedByDriverLoss(env) || (pollErr != nil && errors.Is(pollErr, sandboxdriver.ErrDriverLost))
+				driverLost := (pollErr != nil && errors.Is(pollErr, sandboxdriver.ErrDriverLost)) || (o.envDegradedByDriverLoss(env) && !o.remoteDriverHealthy(env.DriverName))
 				o.degradeEnvBinding(fence, env.ID, exSandboxID, exRemoteRef, detailErr, driverLost, o.now())
 			}
 			return nil, errors.New(detailErr)

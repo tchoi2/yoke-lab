@@ -166,6 +166,7 @@ type Orchestrator struct {
 	leaseHeldSince               map[string]time.Time
 	autoRetries                  map[string]*agentAutoRetryState
 	snapshotRecoveries           map[string]*snapshotRecoveryHandle
+	retiringAgents               map[string]int
 	remoteDrivers                map[string]*remoteDriverEntry
 	remoteSandboxes              map[string]*liveRemoteSandbox
 	sandboxToAgent               map[string]string
@@ -348,6 +349,7 @@ func New(cfg Config) (*Orchestrator, error) {
 		leaseHeldSince:      make(map[string]time.Time),
 		autoRetries:         make(map[string]*agentAutoRetryState),
 		snapshotRecoveries:  make(map[string]*snapshotRecoveryHandle),
+		retiringAgents:      make(map[string]int),
 		keepAliveLeases:     make(map[string]map[string]keepAliveEntry),
 		prewarming:          make(map[string]struct{}),
 		activeShells:        make(map[string]map[string]*AgentShell),

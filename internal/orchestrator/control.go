@@ -488,8 +488,28 @@ func (o *Orchestrator) prepareRetireWithTargets(ctx context.Context, agentID str
 		}
 	}
 
-	// Stop any in-flight driver-lost snapshot recovery for the retire set BEFORE teardown so it
-	// can never re-register a sandbox or resurrect an agent after retire.
+	// Mark the retire set as retiring for the duration of the prepare (so a recovery can not be
+	// started behind the cancel below), then stop any in-flight driver-lost snapshot recovery
+	// BEFORE teardown so it can never re-register a sandbox or resurrect an agent after retire.
+	o.mu.Lock()
+	if o.retiringAgents == nil {
+		o.retiringAgents = make(map[string]int)
+	}
+	for _, t := range targets {
+		o.retiringAgents[t.ID]++
+	}
+	o.mu.Unlock()
+	defer func() {
+		o.mu.Lock()
+		for _, t := range targets {
+			if o.retiringAgents[t.ID] <= 1 {
+				delete(o.retiringAgents, t.ID)
+			} else {
+				o.retiringAgents[t.ID]--
+			}
+		}
+		o.mu.Unlock()
+	}()
 	for _, t := range targets {
 		o.cancelAndWaitSnapshotRecovery(t.ID)
 	}

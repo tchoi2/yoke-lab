@@ -64,10 +64,23 @@ func (o *Orchestrator) degradeEnvBinding(fence store.LeaderFence, envID, sandbox
 	}
 }
 
-// envKeepsDriverLost reports whether env already carries the typed driver-lost reason in the
-// store (read live: the env value a caller holds may predate the degrade).
+// remoteDriverHealthy reports whether the named driver's provider is currently connected
+// and healthy.
+func (o *Orchestrator) remoteDriverHealthy(driverName string) bool {
+	entry, ok := o.remoteDrivers[strings.TrimSpace(driverName)]
+	if !ok || entry == nil || entry.cfg.Provider == nil {
+		return false
+	}
+	return entry.cfg.Provider.Healthy()
+}
+
+// envKeepsDriverLost reports whether a NEW degraded write that is not itself a typed driver
+// loss should keep the env's existing driver-lost reason: only while the reason is recorded
+// (read live: the env value a caller holds may predate the degrade) AND the driver is still
+// not healthy. Once the provider is healthy again a different failure is a genuine degraded
+// cause, so the sticky reason is dropped and the env fails closed.
 func (o *Orchestrator) envKeepsDriverLost(env store.Environment) bool {
-	if env.ID == "" {
+	if env.ID == "" || o.remoteDriverHealthy(env.DriverName) {
 		return false
 	}
 	reason, err := o.cfg.Store.GetEnvironmentDegradedReason(env.ID)
@@ -87,6 +100,45 @@ func (o *Orchestrator) agentNeedsDriverLostSnapshotRecovery(agt store.Agent, env
 	return env.Kind == store.EnvKindRemoteSandbox && o.envDegradedByDriverLoss(env)
 }
 
+// clearDriverLostBlockAfterVerifiedSnapshot clears a transient driver-lost snapshot block
+// (compare-and-swap on the kind) once a Zone 1 snapshot has been captured AND verified by a
+// path other than the recovery loop (daemon-restart reconcile), and backfills the recovered
+// turn's rewind checkpoint. The caller must have verified snapID; it never runs otherwise.
+func (o *Orchestrator) clearDriverLostBlockAfterVerifiedSnapshot(fence store.LeaderFence, agt store.Agent, env store.Environment, snapID string, now time.Time) {
+	if strings.TrimSpace(snapID) == "" {
+		return
+	}
+	didClear, err := o.cfg.Store.ClearAgentBlockedKindFenced(fence, agt.ID, "snapshot_failed", now)
+	if err != nil {
+		o.checkLeaseLost(err)
+		return
+	}
+	if !didClear {
+		return
+	}
+	if tid := parseSnapshotFailedPayload(agt.BlockedPayloadJSON).TaskID; tid != "" {
+		if _, berr := o.cfg.Store.BackfillTurnSnapshotFenced(fence, agt.ID, tid, snapID, env.WorkspaceID, now); berr != nil {
+			o.checkLeaseLost(berr)
+		}
+	}
+	if o.cfg.EventSink != nil {
+		o.cfg.EventSink.EmitEvent(adapter.Event{
+			SchemaVersion: adapter.SchemaVersionC6,
+			Timestamp:     now,
+			Layer:         adapter.LayerWorkspace,
+			Type:          "remote.snapshot_recovered",
+			AgentID:       agt.ID,
+			Harness:       agt.Harness,
+			Trusted:       true,
+			Payload: map[string]any{
+				"workspace_id": env.WorkspaceID,
+				"snapshot_id":  snapID,
+				"via":          "leader_acquire_reconcile",
+			},
+		})
+	}
+}
+
 // startDriverLostSnapshotRecovery launches (at most one per agent) a bounded background
 // recovery for an agent blocked by a transient driver-loss snapshot failure. It reports
 // whether a recovery was started.
@@ -95,7 +147,7 @@ func (o *Orchestrator) startDriverLostSnapshotRecovery(agt store.Agent, env stor
 		return false
 	}
 	o.mu.Lock()
-	if _, busy := o.snapshotRecoveries[agt.ID]; busy || o.stopping {
+	if _, busy := o.snapshotRecoveries[agt.ID]; busy || o.stopping || o.retiringAgents[agt.ID] > 0 {
 		o.mu.Unlock()
 		return false
 	}

@@ -571,6 +571,19 @@ func runReplayTier(ctx context.Context, cfg HarnessConfig, n int) TierReport {
 		checkAbort()
 	}
 
+	// Scenario 8 (opt-in, not part of "all"): daemon restart while agents are parked on a
+	// transient driver-lost snapshot block.
+	if cfg.Scenarios[8] && !aborted && len(agents) > 0 {
+		cfg.logf("[%s] Scenario 8: Daemon restart while parked on transient driver-lost snapshot block", tierName)
+		obs.Stop()
+		scRes := runScenario8(ctx, cfg, daemon, client, metrics, agents)
+		tr.Scenarios = append(tr.Scenarios, scRes)
+		tel := sampleDaemonTelemetry(ctx, daemon, client, "after_s8")
+		metrics.observeSample(tel)
+		tr.Timeline = append(tr.Timeline, tel)
+		checkAbort()
+	}
+
 	// Scenario 6: Retire all N agents & verify every sandbox is destroyed cleanly.
 	obs.Stop()
 	if cfg.Scenarios[6] && len(agents) > 0 {
@@ -2108,13 +2121,13 @@ func parseScenarioSet(raw string) (map[int]bool, error) {
 	}
 	out := make(map[int]bool, len(nums))
 	for _, n := range nums {
-		if n < 1 || n > 7 {
-			return nil, fmt.Errorf("scenario number %d out of range (1..7)", n)
+		if n < 1 || n > 8 {
+			return nil, fmt.Errorf("scenario number %d out of range (1..8)", n)
 		}
 		out[n] = true
 	}
 	if len(out) == 0 {
-		return nil, errors.New("at least one scenario (1..7) must be selected")
+		return nil, errors.New("at least one scenario (1..8) must be selected")
 	}
 	return out, nil
 }
