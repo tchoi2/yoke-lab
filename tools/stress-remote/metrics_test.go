@@ -145,3 +145,15 @@ func TestRenderIsolatedConfigTOMLUsesEphemeralListenerAndIsolatedPaths(t *testin
 		}
 	}
 }
+
+func TestRenderIsolatedConfigTOMLOrchestratorMaxActive(t *testing.T) {
+	render := func(n int) string {
+		return renderIsolatedConfigTOML("/d", "/s", "/i", "/sp", "/vp", daemonConfigSpec{DriverName: "x", DriverBin: "/b", MaxActive: n})
+	}
+	if out := render(25); !strings.Contains(out, "[orchestrator]\nmax_active = 25\n") {
+		t.Fatalf("missing orchestrator max_active:\n%s", out)
+	}
+	if out := render(0); strings.Contains(out, "[orchestrator]") {
+		t.Fatalf("unexpected orchestrator block when unset:\n%s", render(0))
+	}
+}

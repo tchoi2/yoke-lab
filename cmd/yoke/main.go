@@ -829,6 +829,15 @@ func parseOptionalDuration(raw string) (time.Duration, error) {
 	return time.ParseDuration(raw)
 }
 
+// wakeQueueConfig maps the validated [orchestrator] settings onto the wake queue.
+func wakeQueueConfig(oc config.OrchestratorConfig) orchestrator.WakeQueueConfig {
+	return orchestrator.WakeQueueConfig{
+		MaxActive:       oc.EffectiveMaxActive(),
+		ColdBootsPerSec: oc.EffectiveColdBootsPerSec(),
+		Burst:           oc.EffectiveColdBootBurst(),
+	}
+}
+
 func newProductionRemoteDrivers(cfg config.Config) ([]orchestrator.RemoteDriverConfig, []*remote.Provider, error) {
 	if err := cfg.Sandbox.Validate(); err != nil {
 		return nil, nil, fmt.Errorf("invalid sandbox config: %w", err)
@@ -942,6 +951,9 @@ func cmdServe(args []string) error {
 		cfg.ArchiveAfter = *archiveAfter
 	}
 	cfg.Normalize()
+	if err := cfg.Orchestrator.Validate(); err != nil {
+		return fmt.Errorf("invalid orchestrator config: %w", err)
+	}
 
 	dataLock, err := api.AcquireDataDirLock(cfg.DataDir)
 	if err != nil {
@@ -1098,6 +1110,7 @@ func cmdServe(args []string) error {
 		mgr.SetSandbox(activeSandbox)
 	}
 	orch, err := orchestrator.New(orchestrator.Config{
+		WakeQueue:                wakeQueueConfig(cfg.Orchestrator),
 		Store:                    dstore,
 		Driver:                   drv,
 		WorkspaceStore:           wsStore,

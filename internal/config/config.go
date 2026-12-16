@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"math"
 	"net"
 	"net/url"
 	"os"
@@ -86,6 +87,9 @@ type Config struct {
 
 	// Remote sandbox drivers (yoke.sandbox.driver/v1)
 	Sandbox SandboxConfig `toml:"sandbox"`
+
+	// Orchestrator wake-queue admission limits ([orchestrator])
+	Orchestrator OrchestratorConfig `toml:"orchestrator"`
 
 	// Web Security
 	AuthToken    string   `toml:"auth_token"`
@@ -762,6 +766,68 @@ func (s SandboxConfig) OrphanGracePeriodDuration() (time.Duration, error) {
 		return 0, fmt.Errorf("sandbox.orphan_grace_period %q must be positive", s.OrphanGracePeriod)
 	}
 	return d, nil
+}
+
+// Wake-queue admission defaults and bounds for [orchestrator].
+const (
+	DefaultWakeMaxActive       = 8
+	MaxWakeMaxActive           = 256
+	DefaultWakeColdBootsPerSec = 4.0
+	MaxWakeColdBootsPerSec     = 1000.0
+	DefaultWakeColdBootBurst   = 6
+	MaxWakeColdBootBurst       = 1024
+)
+
+// OrchestratorConfig configures the orchestrator wake queue ([orchestrator]).
+// A zero value for any field selects its default; negative or out-of-range
+// values are rejected by Validate (fail closed).
+type OrchestratorConfig struct {
+	// MaxActive caps concurrently active (awake or booting) agents. Default 8, range 1..256.
+	MaxActive int `toml:"max_active"`
+	// ColdBootsPerSec is the sustained cold-boot admission rate. Default 4, range (0, 1000].
+	ColdBootsPerSec float64 `toml:"cold_boots_per_sec"`
+	// ColdBootBurst is the cold-boot token bucket size. When unset it is
+	// max(6, max_active) so a raised max_active is not throttled by the bucket.
+	ColdBootBurst int `toml:"cold_boot_burst"`
+}
+
+// Validate rejects negative and out-of-range wake-queue settings.
+func (o OrchestratorConfig) Validate() error {
+	if o.MaxActive < 0 || o.MaxActive > MaxWakeMaxActive {
+		return fmt.Errorf("orchestrator.max_active %d out of range (0 for default %d, or 1..%d)", o.MaxActive, DefaultWakeMaxActive, MaxWakeMaxActive)
+	}
+	if math.IsNaN(o.ColdBootsPerSec) || o.ColdBootsPerSec < 0 || o.ColdBootsPerSec > MaxWakeColdBootsPerSec {
+		return fmt.Errorf("orchestrator.cold_boots_per_sec %v out of range (0 for default %v, or up to %v)", o.ColdBootsPerSec, DefaultWakeColdBootsPerSec, MaxWakeColdBootsPerSec)
+	}
+	if o.ColdBootBurst < 0 || o.ColdBootBurst > MaxWakeColdBootBurst {
+		return fmt.Errorf("orchestrator.cold_boot_burst %d out of range (0 for default, or 1..%d)", o.ColdBootBurst, MaxWakeColdBootBurst)
+	}
+	return nil
+}
+
+// EffectiveMaxActive returns MaxActive with the default applied.
+func (o OrchestratorConfig) EffectiveMaxActive() int {
+	if o.MaxActive <= 0 {
+		return DefaultWakeMaxActive
+	}
+	return o.MaxActive
+}
+
+// EffectiveColdBootsPerSec returns ColdBootsPerSec with the default applied.
+func (o OrchestratorConfig) EffectiveColdBootsPerSec() float64 {
+	if o.ColdBootsPerSec <= 0 {
+		return DefaultWakeColdBootsPerSec
+	}
+	return o.ColdBootsPerSec
+}
+
+// EffectiveColdBootBurst returns ColdBootBurst, defaulting to
+// max(DefaultWakeColdBootBurst, effective max_active).
+func (o OrchestratorConfig) EffectiveColdBootBurst() int {
+	if o.ColdBootBurst > 0 {
+		return o.ColdBootBurst
+	}
+	return max(DefaultWakeColdBootBurst, o.EffectiveMaxActive())
 }
 
 // ValidateSandboxConfig validates the [sandbox] configuration block statically

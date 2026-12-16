@@ -54,6 +54,7 @@ type daemonConfigSpec struct {
 	MinIsolation             string
 	RequireAttestationSource string
 	IdleTimeout              string
+	MaxActive                int // optional [orchestrator] max_active (0 = daemon default)
 	AllowLoopbackReplay      bool
 	RemoteClaudeBinary       string
 	DefaultClaudeVersion     string
@@ -256,6 +257,9 @@ func renderIsolatedConfigTOML(dataDir, sockPath, ingestSock, specsDir, vpDir str
 	fmt.Fprintf(&b, "view_profiles_dir = %q\n", vpDir)
 	fmt.Fprintf(&b, "archive_after = \"0\"\n")
 	fmt.Fprintf(&b, "idle_close_after = \"30s\"\n")
+	if spec.MaxActive > 0 {
+		fmt.Fprintf(&b, "\n[orchestrator]\nmax_active = %d\n", spec.MaxActive)
+	}
 	fmt.Fprintf(&b, "\n[sandbox]\n")
 	fmt.Fprintf(&b, "default_driver = %q\n", spec.DriverName)
 	idle := strings.TrimSpace(spec.IdleTimeout)

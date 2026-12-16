@@ -66,6 +66,7 @@ func runCLI(args []string) int {
 		scenariosCSV           string
 		sleepCycles            int
 		idleTimeout            string
+		maxActive              int
 		turnTimeout            time.Duration
 		recoveryTimeout        time.Duration
 		maxErrorRate           float64
@@ -97,6 +98,7 @@ func runCLI(args []string) int {
 	fs.StringVar(&scenariosCSV, "scenarios", "all", "comma-separated scenario numbers 1..7 or 'all'")
 	fs.IntVar(&sleepCycles, "sleep-cycles", 5, "number of sleep/wake cycles per agent in Scenario 2")
 	fs.StringVar(&idleTimeout, "idle-timeout", "4s", "isolated daemon sandbox.idle_timeout")
+	fs.IntVar(&maxActive, "max-active", 0, "isolated daemon [orchestrator] max_active (0 keeps the daemon default of 8)")
 	fs.DurationVar(&turnTimeout, "turn-timeout", 4*time.Minute, "per-turn completion timeout")
 	fs.DurationVar(&recoveryTimeout, "recovery-timeout", 3*time.Minute, "crash/driver recovery timeout")
 	fs.Float64Var(&maxErrorRate, "max-error-rate", DefaultMaxErrorRate, "abort tier immediately when error rate exceeds this fraction (default 0.10)")
@@ -182,6 +184,7 @@ func runCLI(args []string) int {
 		Scenarios:                scenarios,
 		SleepCycles:              sleepCycles,
 		IdleTimeout:              idleTimeout,
+		MaxActive:                maxActive,
 		TurnTimeout:              turnTimeout,
 		RecoveryTimeout:          recoveryTimeout,
 		MaxErrorRate:             maxErrorRate,

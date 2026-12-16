@@ -39,6 +39,7 @@ type HarnessConfig struct {
 	Scenarios                map[int]bool
 	SleepCycles              int
 	IdleTimeout              string
+	MaxActive                int
 	TurnTimeout              time.Duration
 	RecoveryTimeout          time.Duration
 	MaxErrorRate             float64
@@ -414,6 +415,7 @@ func runReplayTier(ctx context.Context, cfg HarnessConfig, n int) TierReport {
 		MinIsolation:             cfg.MinIsolation,
 		RequireAttestationSource: cfg.RequireAttestationSource,
 		IdleTimeout:              cfg.IdleTimeout,
+		MaxActive:                cfg.MaxActive,
 		AllowLoopbackReplay:      true,
 		RemoteClaudeBinary:       remoteClaudeBin,
 		DefaultClaudeVersion:     fakeClaudeVersion,
@@ -1653,6 +1655,7 @@ func runRealismTier(ctx context.Context, cfg HarnessConfig) TierReport {
 		MinIsolation:             cfg.MinIsolation,
 		RequireAttestationSource: cfg.RequireAttestationSource,
 		IdleTimeout:              cfg.IdleTimeout,
+		MaxActive:                cfg.MaxActive,
 		AllowLoopbackReplay:      false,
 		DefaultClaudeVersion:     cfg.RealismHarnessVersion,
 		EgressProfile:            cfg.RealismEgressProfile,

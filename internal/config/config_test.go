@@ -857,3 +857,66 @@ func TestLoadAbsolutizesRelativeDataDirAndYokeHome(t *testing.T) {
 		t.Fatalf("Load() relative YOKE_HOME socket %q != want %q", loadedEnv.SocketPath, defaultSocketPathForDataDir(wantEnvAbs))
 	}
 }
+
+func TestOrchestratorConfigDefaultsAndTOML(t *testing.T) {
+	def := Default()
+	if err := def.Orchestrator.Validate(); err != nil {
+		t.Fatalf("default Validate: %v", err)
+	}
+	o := def.Orchestrator
+	if o.EffectiveMaxActive() != 8 || o.EffectiveColdBootsPerSec() != 4 || o.EffectiveColdBootBurst() != 8 {
+		t.Fatalf("defaults = %d/%v/%d, want 8/4/8", o.EffectiveMaxActive(), o.EffectiveColdBootsPerSec(), o.EffectiveColdBootBurst())
+	}
+
+	cfgFile := filepath.Join(t.TempDir(), "config.toml")
+	body := "[orchestrator]\nmax_active = 25\ncold_boots_per_sec = 10\n"
+	if err := os.WriteFile(cfgFile, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(cfgFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.Orchestrator.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	o = cfg.Orchestrator
+	if o.EffectiveMaxActive() != 25 || o.EffectiveColdBootsPerSec() != 10 {
+		t.Fatalf("got max_active=%d rate=%v", o.EffectiveMaxActive(), o.EffectiveColdBootsPerSec())
+	}
+	// Unset burst scales with max_active so the bucket does not throttle a full wave.
+	if o.EffectiveColdBootBurst() != 25 {
+		t.Fatalf("burst = %d, want 25", o.EffectiveColdBootBurst())
+	}
+	if (OrchestratorConfig{MaxActive: 25, ColdBootBurst: 3}).EffectiveColdBootBurst() != 3 {
+		t.Fatal("explicit burst must win")
+	}
+	if (OrchestratorConfig{MaxActive: 2}).EffectiveColdBootBurst() != 6 {
+		t.Fatal("small max_active keeps default burst 6")
+	}
+}
+
+func TestOrchestratorConfigValidateBounds(t *testing.T) {
+	ok := []OrchestratorConfig{
+		{}, {MaxActive: 1}, {MaxActive: 256}, {ColdBootsPerSec: 0.5}, {ColdBootsPerSec: 1000}, {ColdBootBurst: 1024},
+	}
+	for _, o := range ok {
+		if err := o.Validate(); err != nil {
+			t.Errorf("Validate(%+v) = %v, want nil", o, err)
+		}
+	}
+	bad := map[string]OrchestratorConfig{
+		"orchestrator.max_active":          {MaxActive: -1},
+		"orchestrator.max_active ":         {MaxActive: 257},
+		"orchestrator.cold_boots_per_sec":  {ColdBootsPerSec: -1},
+		"orchestrator.cold_boots_per_sec ": {ColdBootsPerSec: 1001},
+		"orchestrator.cold_boot_burst":     {ColdBootBurst: -2},
+		"orchestrator.cold_boot_burst ":    {ColdBootBurst: 1025},
+	}
+	for want, o := range bad {
+		err := o.Validate()
+		if err == nil || !strings.Contains(err.Error(), strings.TrimSpace(want)) {
+			t.Errorf("Validate(%+v) = %v, want error containing %q", o, err, want)
+		}
+	}
+}

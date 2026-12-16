@@ -134,6 +134,23 @@ yoke classifies model spend into three categories:
 
 These are set per session, not globally: `--depth` (subagent nesting, default 3), `--agents` (concurrent agents, 4), `--leaf` (concurrent OS tool calls, 8), `--max-rounds` (1024), `--timeout` (provider seconds, 600), `--max-output` (65536).
 
+## Wake queue concurrency (`[orchestrator]`)
+
+The orchestrator admits agent wakes and cold boots through a wake queue that caps concurrently active agents and rate-limits cold boots with a token bucket. All keys are optional; `0` or unset selects the default.
+
+| Config key | Default | Range | Meaning |
+|---|---|---|---|
+| `max_active` | `8` | `1..256` | Maximum agents awake or booting at once. Wakes beyond this wait in waves |
+| `cold_boots_per_sec` | `4` | `(0, 1000]` | Sustained cold-boot admission rate |
+| `cold_boot_burst` | `max(6, max_active)` | `1..1024` | Cold-boot token bucket size. Scales with `max_active` so a raised cap is not re-serialized by the bucket |
+
+Negative or out-of-range values fail daemon startup with an `invalid orchestrator config` error. Raise `max_active` when many remote sandboxes cold-boot together: with the default `8`, a burst of 25 wakes is admitted in four waves, so later agents wait for earlier boots to finish.
+
+```toml
+[orchestrator]
+max_active = 25
+```
+
 ## Remote sandbox drivers (`[sandbox]`)
 
 yoke can run Mode A (`yoke-native`) and Mode B (`claude-code`) managed agents inside remote `I3`/`I4` sandboxes by speaking the `yoke.sandbox.driver/v1` protocol to any configured out-of-process driver binary. See [docs/remote-mode-b.md](remote-mode-b.md) for Mode B transport, egress profile, harness home isolation, and budget details.
