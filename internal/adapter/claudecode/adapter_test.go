@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"os/exec"
@@ -13,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -868,8 +870,13 @@ func TestLeaseRenewerKeepsLeaseAliveAndStopsOnLeaseLoss(t *testing.T) {
 }
 
 func TestInterruptVsResultRaceDoesNotHangRunTask(t *testing.T) {
+	// Use an InterruptEscalateAfter longer than each turn's timeout: this test exercises the
+	// Interrupt vs result doneCh/finishedCh race (not SIGINT escalation, which is covered by
+	// TestInterruptFencingCancelTaskAndSIGINTEscalation). Under heavy CPU contention, a short
+	// escalation timer (e.g. 200ms) can legitimately fire SIGINT before fake-claude finishes
+	// emitting a fast turn's result, causing fake-claude to exit 0 mid-turn.
 	env := newTestEnv(t, func(cfg *Config) {
-		cfg.InterruptEscalateAfter = 200 * time.Millisecond
+		cfg.InterruptEscalateAfter = 10 * time.Second
 	})
 	ctx := context.Background()
 
@@ -882,20 +889,41 @@ func TestInterruptVsResultRaceDoesNotHangRunTask(t *testing.T) {
 	}
 	defer func() { _ = env.adp.Sleep(ctx, "agent-race") }()
 
+	// Warm up the freshly spawned fake-claude subprocess so cold-start latency does not
+	// skew iteration 1 of the race loop under heavy host load.
+	warmCtx, warmCancel := context.WithTimeout(ctx, 10*time.Second)
+	_, err := env.adp.RunTask(warmCtx, adapter.RunTaskReq{
+		AgentID: "agent-race",
+		TaskID:  "tsk-race-warmup",
+		Prompt:  "warm up",
+	}, nil)
+	warmCancel()
+	if err != nil {
+		t.Fatalf("warmup RunTask err=%v", err)
+	}
+
 	// Run multiple fast turns while racing Interrupt() right as assistant/result arrives.
 	// If Interrupt steals from doneCh instead of observing a separate closed finishedCh,
 	// RunTask will hang until the context timeout!
 	for i := 1; i <= 15; i++ {
-		turnCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		turnCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		var wg sync.WaitGroup
+		var onEvMu sync.Mutex
+		var onEvClosed bool
 		wg.Add(1)
-		turnNum := i
+		turnNum := i + 1 // turn 1 was the warmup turn
 		sink := &collectingSink{
 			onEv: func(ev adapter.Event) {
 				if ev.Type == "llm.response" {
-					go func() {
-						_ = env.adp.Interrupt(turnCtx, "agent-race", turnNum)
-					}()
+					onEvMu.Lock()
+					if !onEvClosed {
+						wg.Add(1)
+						go func() {
+							defer wg.Done()
+							_ = env.adp.Interrupt(turnCtx, "agent-race", turnNum)
+						}()
+					}
+					onEvMu.Unlock()
 				}
 			},
 		}
@@ -908,6 +936,9 @@ func TestInterruptVsResultRaceDoesNotHangRunTask(t *testing.T) {
 			TaskID:  "tsk-race",
 			Prompt:  "fast turn",
 		}, sink)
+		onEvMu.Lock()
+		onEvClosed = true
+		onEvMu.Unlock()
 		wg.Wait()
 		cancel()
 		if errors.Is(err, context.DeadlineExceeded) {
@@ -1134,6 +1165,80 @@ func TestInterruptDoesNotStealResultFromDoneCh(t *testing.T) {
 		}
 	case <-time.After(200 * time.Millisecond):
 		t.Fatalf("BUG: Interrupt stole turnDone from RunTask's doneCh!")
+	}
+}
+
+type signalSpyProc struct {
+	stdin   io.WriteCloser
+	signals atomic.Int32
+}
+
+func (s *signalSpyProc) PID() int              { return 0 }
+func (s *signalSpyProc) Stdin() io.WriteCloser { return s.stdin }
+func (s *signalSpyProc) Stdout() io.ReadCloser { return nil }
+func (s *signalSpyProc) Stderr() io.ReadCloser { return nil }
+func (s *signalSpyProc) Signal(string) error   { s.signals.Add(1); return nil }
+func (s *signalSpyProc) Kill() error           { s.signals.Add(1); return nil }
+func (s *signalSpyProc) Wait() (int, error)    { return 0, nil }
+func (s *signalSpyProc) Close() error          { return nil }
+
+func TestInterruptTimerExpiryDoesNotSignalFinishedTurn(t *testing.T) {
+	// With a 1ns escalation timer and an already-finished turn, both turnFinishedCh
+	// and timer.C are ready simultaneously in Interrupt's select. Without the re-check
+	// guard in case <-timer.C, Go's pseudo-random select picks timer.C ~50% of the time
+	// and sends a stray SIGINT to the worker.
+	env := newTestEnv(t, func(cfg *Config) {
+		cfg.InterruptEscalateAfter = time.Nanosecond
+	})
+	ctx := context.Background()
+
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	defer pr.Close()
+	defer pw.Close()
+	go func() {
+		_, _ = io.Copy(io.Discard, pr)
+	}()
+
+	spy := &signalSpyProc{stdin: pw}
+	for i := 0; i < 100; i++ {
+		finishedCh := make(chan struct{})
+		close(finishedCh)
+		turn := &activeTurn{
+			taskID:     "tsk-finished",
+			sessionID:  "ses-finished",
+			turnSeq:    1,
+			doneCh:     make(chan turnDone, 1),
+			finishedCh: finishedCh,
+		}
+		w := &worker{
+			adapter:          env.adp,
+			agentID:          "agent-timer-guard",
+			sessionID:        "ses-finished",
+			sessionKey:       "ses-finished",
+			nativeSessionID:  "ses-finished",
+			proc:             spy,
+			stdin:            pw,
+			turnActive:       true,
+			turnSeq:          1,
+			currentTask:      turn,
+			pendingPerms:     make(map[string]*pendingPerm),
+			interruptWaiters: make(map[string]chan struct{}),
+			exitedCh:         make(chan struct{}),
+		}
+		env.adp.mu.Lock()
+		env.adp.workers["agent-timer-guard"] = w
+		env.adp.mu.Unlock()
+
+		if err := env.adp.Interrupt(ctx, "agent-timer-guard", 1); err != nil {
+			t.Fatalf("iter %d: Interrupt err=%v", i, err)
+		}
+		env.adp.removeWorker(w)
+	}
+	if got := spy.signals.Load(); got != 0 {
+		t.Fatalf("expected 0 stray signals on already-finished turn, got %d", got)
 	}
 }
 

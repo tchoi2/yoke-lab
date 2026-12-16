@@ -354,8 +354,25 @@ func (s *Server) handleExportSession(w http.ResponseWriter, r *http.Request) {
 		activeSessionID = strings.TrimSpace(agt.ActiveSessionID)
 		agentRetired = agt.State == store.AgentStateRetired
 	}
+	var unlockExportWS func()
+	defer func() {
+		if unlockExportWS != nil {
+			unlockExportWS()
+		}
+	}()
 	resolveTurnWS := func(ctx context.Context, turnSeq int) (*sessionbundle.WorkspaceCheckpoint, error) {
-		return s.resolveExportTurnCheckpoint(ctx, ds, id, activeSessionID, agentRetired, turnSeq)
+		cp, unlock, rerr := s.resolveExportTurnCheckpoint(ctx, ds, id, activeSessionID, agentRetired, turnSeq)
+		if rerr != nil {
+			if unlock != nil {
+				unlock()
+			}
+			return nil, rerr
+		}
+		if unlockExportWS != nil {
+			unlockExportWS()
+		}
+		unlockExportWS = unlock
+		return cp, nil
 	}
 
 	res, err := sessionbundle.ExportToFile(r.Context(), sessionbundle.ExportOptions{
@@ -380,16 +397,23 @@ func (s *Server) handleExportSession(w http.ResponseWriter, r *http.Request) {
 		TempBaseDir:          stagingTmpBase,
 		ResolveTurnWorkspace: resolveTurnWS,
 	}, req)
+	if unlockExportWS != nil {
+		unlockExportWS()
+		unlockExportWS = nil
+	}
 	if err != nil {
-		if agentRetired && !req.NoWorkspace && req.AtTurn == 0 && !errors.Is(err, sessionbundle.ErrNoTurnCheckpoint) {
+		if !req.NoWorkspace && req.AtTurn == 0 && !errors.Is(err, sessionbundle.ErrNoTurnCheckpoint) {
 			workDirGone := strings.TrimSpace(workDir) == ""
 			if !workDirGone {
 				if _, serr := os.Stat(workDir); errors.Is(serr, os.ErrNotExist) {
 					workDirGone = true
 				}
 			}
-			if workDirGone || errors.Is(err, workspace.ErrWorkspaceNotFound) || errors.Is(err, workspace.ErrManifestNotFound) {
+			switch {
+			case agentRetired && (errors.Is(err, workspace.ErrWorkspaceNotFound) || errors.Is(err, workspace.ErrManifestNotFound)):
 				err = fmt.Errorf("%w: retired agent %q workspace is unavailable: workspace history purged on retire; use --no-workspace", sessionbundle.ErrNoTurnCheckpoint, id)
+			case workDirGone:
+				err = fmt.Errorf("%w: agent %q workspace is unavailable: workspace directory no longer exists on disk; use --no-workspace", sessionbundle.ErrNoTurnCheckpoint, id)
 			}
 		}
 		writeExportErr(w, err)
@@ -640,13 +664,13 @@ func sanitizeDownloadFilename(id string) string {
 	return s
 }
 
-func (s *Server) resolveExportTurnCheckpoint(ctx context.Context, ds store.Store, sessionOrAgentID, activeSessionID string, agentRetired bool, turnSeq int) (*sessionbundle.WorkspaceCheckpoint, error) {
+func (s *Server) resolveExportTurnCheckpoint(ctx context.Context, ds store.Store, sessionOrAgentID, activeSessionID string, agentRetired bool, turnSeq int) (*sessionbundle.WorkspaceCheckpoint, func(), error) {
 	if ds == nil || turnSeq <= 0 {
-		return nil, fmt.Errorf("%w: turn %d", sessionbundle.ErrNoTurnCheckpoint, turnSeq)
+		return nil, nil, fmt.Errorf("%w: turn %d", sessionbundle.ErrNoTurnCheckpoint, turnSeq)
 	}
 	checkpoints, err := ds.ListTurnCheckpoints(sessionOrAgentID, activeSessionID, 500)
 	if err != nil {
-		return nil, fmt.Errorf("%w: list turn checkpoints for %q: %v", sessionbundle.ErrNoTurnCheckpoint, sessionOrAgentID, err)
+		return nil, nil, fmt.Errorf("%w: list turn checkpoints for %q: %v", sessionbundle.ErrNoTurnCheckpoint, sessionOrAgentID, err)
 	}
 	var matched *store.TurnCheckpoint
 	for i := range checkpoints {
@@ -657,7 +681,7 @@ func (s *Server) resolveExportTurnCheckpoint(ctx context.Context, ds store.Store
 		}
 	}
 	if matched == nil {
-		return nil, fmt.Errorf("%w: turn %d has no recorded workspace snapshot checkpoint (use --no-workspace for transcript-only export or omit --at-turn)", sessionbundle.ErrNoTurnCheckpoint, turnSeq)
+		return nil, nil, fmt.Errorf("%w: turn %d has no recorded workspace snapshot checkpoint (use --no-workspace for transcript-only export or omit --at-turn)", sessionbundle.ErrNoTurnCheckpoint, turnSeq)
 	}
 	type snapshotInspector interface {
 		InspectVerifiedSnapshot(ctx context.Context, workspaceID, snapshotID string) (privateGitDir, treeOID, objectFormat, commitOID string, err error)
@@ -665,6 +689,7 @@ func (s *Server) resolveExportTurnCheckpoint(ctx context.Context, ds store.Store
 	if s.orch != nil {
 		if wsStore := s.orch.WorkspaceStore(); wsStore != nil {
 			if insp, ok := wsStore.(snapshotInspector); ok {
+				unlockWS := s.orch.LockLocalWorkspace(matched.WorkspaceID)
 				gitDir, treeOID, objFmt, commitOID, ierr := insp.InspectVerifiedSnapshot(ctx, matched.WorkspaceID, matched.SnapshotID)
 				if ierr == nil {
 					return &sessionbundle.WorkspaceCheckpoint{
@@ -675,19 +700,25 @@ func (s *Server) resolveExportTurnCheckpoint(ctx context.Context, ds store.Store
 						TreeOID:       treeOID,
 						ObjectFormat:  objFmt,
 						BaseCommit:    commitOID,
-					}, nil
+					}, unlockWS, nil
+				}
+				unlockWS()
+				if !agentRetired && (errors.Is(ierr, workspace.ErrWorkspaceNotFound) || errors.Is(ierr, workspace.ErrManifestNotFound) || errors.Is(ierr, workspace.ErrSnapshotNotFound)) {
+					if freshAgt, aerr := ds.GetAgent(sessionOrAgentID); aerr == nil && freshAgt.State == store.AgentStateRetired {
+						agentRetired = true
+					}
 				}
 				if agentRetired && (errors.Is(ierr, workspace.ErrWorkspaceNotFound) || errors.Is(ierr, workspace.ErrManifestNotFound) || errors.Is(ierr, workspace.ErrSnapshotNotFound)) {
-					return nil, fmt.Errorf("%w: turn %d snapshot %q for retired agent %q is unavailable: workspace history purged on retire; use --no-workspace", sessionbundle.ErrNoTurnCheckpoint, turnSeq, matched.SnapshotID, sessionOrAgentID)
+					return nil, nil, fmt.Errorf("%w: turn %d snapshot %q for retired agent %q is unavailable: workspace history purged on retire; use --no-workspace", sessionbundle.ErrNoTurnCheckpoint, turnSeq, matched.SnapshotID, sessionOrAgentID)
 				}
-				return nil, fmt.Errorf("%w: turn %d snapshot %q verification failed: %v", sessionbundle.ErrNoTurnCheckpoint, turnSeq, matched.SnapshotID, ierr)
+				return nil, nil, fmt.Errorf("%w: turn %d snapshot %q verification failed: %v", sessionbundle.ErrNoTurnCheckpoint, turnSeq, matched.SnapshotID, ierr)
 			}
 		}
 	}
 	if agentRetired {
-		return nil, fmt.Errorf("%w: turn %d snapshot %q for retired agent %q is unavailable: workspace history purged on retire; use --no-workspace", sessionbundle.ErrNoTurnCheckpoint, turnSeq, matched.SnapshotID, sessionOrAgentID)
+		return nil, nil, fmt.Errorf("%w: turn %d snapshot %q for retired agent %q is unavailable: workspace history purged on retire; use --no-workspace", sessionbundle.ErrNoTurnCheckpoint, turnSeq, matched.SnapshotID, sessionOrAgentID)
 	}
-	return nil, fmt.Errorf("%w: workspace store unavailable to verify turn %d snapshot %q (use --no-workspace or omit --at-turn)", sessionbundle.ErrNoTurnCheckpoint, turnSeq, matched.SnapshotID)
+	return nil, nil, fmt.Errorf("%w: workspace store unavailable to verify turn %d snapshot %q (use --no-workspace or omit --at-turn)", sessionbundle.ErrNoTurnCheckpoint, turnSeq, matched.SnapshotID)
 }
 
 func writeExportErr(w http.ResponseWriter, err error) {

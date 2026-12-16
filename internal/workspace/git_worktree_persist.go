@@ -250,11 +250,15 @@ func isPrivateStoreDirNameForWorkspace(base, wsID string) bool {
 	return strings.HasPrefix(base, prefix) && isAllASCIIDigits(base[len(prefix):])
 }
 
+var evalSymlinksForValidate = filepath.EvalSymlinks
+
 // validatePersistedPrivateGitDir verifies that privDir resolves to a direct child of
 // PrivateStoreDir whose base name strictly matches initPrivateObjectStore's naming
 // contract ("<wsID>-<all ASCII digits>"). Any path pointing outside PrivateStoreDir,
-// into a nested directory, or into another workspace's private store (including via
-// symlink) is rejected and returns "".
+// into a nested directory, into a non-directory, or into another workspace's private
+// store (including via symlink) is rejected and returns "".
+// Parent directory identity is checked via os.SameFile so bind-mounted data dirs
+// whose paths resolve differently still pass when they refer to the same directory inode.
 func (s *GitWorktreeStore) validatePersistedPrivateGitDir(wsID, privDir string) string {
 	parent := strings.TrimSpace(s.cfg.PrivateStoreDir)
 	privDir = strings.TrimSpace(privDir)
@@ -266,24 +270,78 @@ func (s *GitWorktreeStore) validatePersistedPrivateGitDir(wsID, privDir string) 
 		return ""
 	}
 	realParent := filepath.Clean(absParent)
-	if resolved, rerr := filepath.EvalSymlinks(realParent); rerr == nil {
+	if resolved, rerr := evalSymlinksForValidate(realParent); rerr == nil {
 		realParent = filepath.Clean(resolved)
+	}
+	parentInfo, err := os.Stat(realParent)
+	if err != nil || !parentInfo.IsDir() {
+		return ""
 	}
 	absPriv, err := filepath.Abs(privDir)
 	if err != nil {
 		return ""
 	}
-	realPriv := filepath.Clean(absPriv)
-	if resolved, rerr := filepath.EvalSymlinks(realPriv); rerr == nil {
-		realPriv = filepath.Clean(resolved)
+	linfo, err := os.Lstat(absPriv)
+	if err != nil || linfo.Mode()&os.ModeSymlink != 0 || !linfo.IsDir() {
+		return ""
 	}
-	if filepath.Dir(realPriv) != realParent {
+	resolvedPriv, err := evalSymlinksForValidate(absPriv)
+	if err != nil {
+		return ""
+	}
+	realPriv := filepath.Clean(resolvedPriv)
+	privInfo, err := os.Stat(realPriv)
+	if err != nil || !privInfo.IsDir() {
+		return ""
+	}
+	privParentInfo, err := os.Stat(filepath.Dir(realPriv))
+	if err != nil || !privParentInfo.IsDir() {
+		return ""
+	}
+	if !os.SameFile(privParentInfo, parentInfo) {
 		return ""
 	}
 	if !isPrivateStoreDirNameForWorkspace(filepath.Base(realPriv), wsID) {
 		return ""
 	}
 	return realPriv
+}
+
+func (s *GitWorktreeStore) isValidMissingPrivateGitDirPath(wsID, privDir string) bool {
+	parent := strings.TrimSpace(s.cfg.PrivateStoreDir)
+	privDir = strings.TrimSpace(privDir)
+	if parent == "" || privDir == "" || s.manifestPath(wsID) == "" {
+		return false
+	}
+	absParent, err := filepath.Abs(parent)
+	if err != nil {
+		return false
+	}
+	realParent := filepath.Clean(absParent)
+	if resolved, rerr := evalSymlinksForValidate(realParent); rerr == nil {
+		realParent = filepath.Clean(resolved)
+	}
+	parentInfo, err := os.Stat(realParent)
+	if err != nil || !parentInfo.IsDir() {
+		return false
+	}
+	absPriv, err := filepath.Abs(privDir)
+	if err != nil {
+		return false
+	}
+	cleanPriv := filepath.Clean(absPriv)
+	privParent := filepath.Dir(cleanPriv)
+	if resolvedParent, rerr := evalSymlinksForValidate(privParent); rerr == nil {
+		privParent = filepath.Clean(resolvedParent)
+	}
+	privParentInfo, err := os.Stat(privParent)
+	if err != nil || !privParentInfo.IsDir() {
+		return false
+	}
+	if !os.SameFile(privParentInfo, parentInfo) {
+		return false
+	}
+	return isPrivateStoreDirNameForWorkspace(filepath.Base(cleanPriv), wsID)
 }
 
 // readPersistedPrivateGitDirForCleanup extracts private_git_dir from an on-disk manifest
@@ -424,10 +482,10 @@ func (s *GitWorktreeStore) ensureLoaded(wsID string) error {
 		return fmt.Errorf("%w: workspace manifest %q missing base snapshot %q", ErrUnsafeRestore, wsID, m.BaseSnapshotID)
 	}
 	if s.validatePersistedPrivateGitDir(wsID, m.PrivateGitDir) == "" {
+		if _, lerr := os.Lstat(m.PrivateGitDir); errors.Is(lerr, os.ErrNotExist) && s.isValidMissingPrivateGitDirPath(wsID, m.PrivateGitDir) {
+			return fmt.Errorf("%w: private object store %q missing for workspace %q", ErrWorkspaceNotFound, m.PrivateGitDir, wsID)
+		}
 		return fmt.Errorf("%w: workspace manifest %q private_git_dir %q violates private store naming contract", ErrUnsafeRestore, wsID, m.PrivateGitDir)
-	}
-	if info, serr := os.Stat(m.PrivateGitDir); serr != nil || !info.IsDir() {
-		return fmt.Errorf("%w: private object store %q missing for workspace %q", ErrWorkspaceNotFound, m.PrivateGitDir, wsID)
 	}
 
 	objFmt := ObjectFormatSHA1

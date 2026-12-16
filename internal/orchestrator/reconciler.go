@@ -116,6 +116,11 @@ type Config struct {
 	Now                         func() time.Time
 }
 
+type refCountedMutex struct {
+	mu   sync.Mutex
+	refs int
+}
+
 type awakeHandle struct {
 	harness         string
 	nativeSessionID string
@@ -170,7 +175,7 @@ type Orchestrator struct {
 	creatingSandboxRefs          map[string]creatingSandboxRef
 	reapBackoff                  map[string]remoteReapBackoff
 	agentReconcileLocks          map[string]*agentMutex
-	localWorkspaceLocks          map[string]*sync.Mutex
+	localWorkspaceLocks          map[string]*refCountedMutex
 	keepAliveLeases              map[string]map[string]keepAliveEntry
 	prewarming                   map[string]struct{}
 	activeShells                 map[string]map[string]*AgentShell
@@ -345,7 +350,7 @@ func New(cfg Config) (*Orchestrator, error) {
 		prewarming:          make(map[string]struct{}),
 		activeShells:        make(map[string]map[string]*AgentShell),
 		activeExecs:         make(map[string]int),
-		localWorkspaceLocks: make(map[string]*sync.Mutex),
+		localWorkspaceLocks: make(map[string]*refCountedMutex),
 		eventHub:            newAgentEventHub(cfg.AgentEventBuffer, defaultAgentEventHistoryLimit),
 		ctx:                 ctx,
 		cancel:              cancel,
@@ -424,29 +429,69 @@ func (o *Orchestrator) WorkspaceStore() workspace.WorkspaceStore {
 	return o.cfg.WorkspaceStore
 }
 
-// localWorkspaceLock returns a per-workspace-ID mutex serializing retired local
-// workspace cleanup (workspaceHasNonRetiredAgent + WorkspaceStore.Cleanup) against
-// local workspace attach, materialize, rehydrate, snapshot, diff, rewind, and export.
+// acquireLocalWorkspaceLock acquires a ref-counted per-workspace-ID mutex serializing
+// retired local workspace cleanup (workspaceHasNonRetiredAgent + WorkspaceStore.Cleanup)
+// against local workspace attach, materialize, rehydrate, snapshot, diff, rewind, and export.
+// When the last holder releases its unlock callback, the map entry is pruned so
+// o.localWorkspaceLocks never grows unboundedly.
 //
 // Strict lock order (never invert):
 //
 //	agentReconcileLock(agentID) -> localWorkspaceLock(wsID) -> o.mu -> WorkspaceStore.mu
 //
-// Callers MUST NEVER hold o.mu when calling localWorkspaceLock or locking the returned
-// mutex, and MUST hold at most one localWorkspaceLock at a time.
-func (o *Orchestrator) localWorkspaceLock(workspaceID string) *sync.Mutex {
+// Callers MUST NEVER hold o.mu when calling acquireLocalWorkspaceLock or invoking unlock,
+// and MUST hold at most one local workspace lock at a time.
+func (o *Orchestrator) acquireLocalWorkspaceLock(workspaceID string) func() {
 	wsID := strings.TrimSpace(workspaceID)
 	o.mu.Lock()
-	defer o.mu.Unlock()
 	if o.localWorkspaceLocks == nil {
-		o.localWorkspaceLocks = make(map[string]*sync.Mutex)
+		o.localWorkspaceLocks = make(map[string]*refCountedMutex)
 	}
-	m, ok := o.localWorkspaceLocks[wsID]
+	entry, ok := o.localWorkspaceLocks[wsID]
 	if !ok {
-		m = &sync.Mutex{}
-		o.localWorkspaceLocks[wsID] = m
+		entry = &refCountedMutex{}
+		o.localWorkspaceLocks[wsID] = entry
 	}
-	return m
+	entry.refs++
+	o.mu.Unlock()
+
+	entry.mu.Lock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			// Release entry.mu BEFORE taking o.mu to strictly preserve lock order
+			// (localWorkspaceLock -> o.mu) and prevent deadlock with concurrent acquirers.
+			entry.mu.Unlock()
+			o.mu.Lock()
+			entry.refs--
+			if entry.refs == 0 && o.localWorkspaceLocks[wsID] == entry {
+				delete(o.localWorkspaceLocks, wsID)
+			}
+			o.mu.Unlock()
+		})
+	}
+}
+
+// LockLocalWorkspace acquires the per-workspace-ID local workspace lock and returns
+// an idempotent unlock function that releases the lock and prunes idle map entries.
+//
+// Strict lock order (never invert):
+//
+//	agentReconcileLock(agentID) -> LockLocalWorkspace(wsID) -> o.mu -> WorkspaceStore.mu
+func (o *Orchestrator) LockLocalWorkspace(workspaceID string) func() {
+	return o.acquireLocalWorkspaceLock(workspaceID)
+}
+
+// WithLocalWorkspaceLock runs fn while holding the per-workspace-ID local workspace lock.
+// If workspaceID is empty/whitespace, fn runs without acquiring a lock.
+func (o *Orchestrator) WithLocalWorkspaceLock(workspaceID string, fn func() error) error {
+	if strings.TrimSpace(workspaceID) == "" {
+		return fn()
+	}
+	unlock := o.acquireLocalWorkspaceLock(workspaceID)
+	defer unlock()
+	return fn()
 }
 
 // Start launches leadership election, reconciler loop, and outbox worker goroutines.

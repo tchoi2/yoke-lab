@@ -746,9 +746,8 @@ func (o *Orchestrator) cleanupRetiredLocalWorkspaces(ctx context.Context, agentI
 		}
 		seenWS[wsID] = true
 		func() {
-			wsMu := o.localWorkspaceLock(wsID)
-			wsMu.Lock()
-			defer wsMu.Unlock()
+			unlockWS := o.acquireLocalWorkspaceLock(wsID)
+			defer unlockWS()
 			if o.workspaceHasNonRetiredAgent(wsID) {
 				return
 			}

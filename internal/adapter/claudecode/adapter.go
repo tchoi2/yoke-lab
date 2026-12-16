@@ -866,8 +866,9 @@ func (a *Adapter) Interrupt(ctx context.Context, agentID string, expectedTurn in
 		w.mu.Unlock()
 		return nil
 	}
-	w.currentTask.interrupted = true
-	turnFinishedCh := w.currentTask.finishedCh
+	turn := w.currentTask
+	turn.interrupted = true
+	turnFinishedCh := turn.finishedCh
 	reqID := "int_" + uuid.NewString()
 	ackCh := make(chan struct{})
 	w.interruptWaiters[reqID] = ackCh
@@ -900,6 +901,25 @@ func (a *Adapter) Interrupt(ctx context.Context, agentID string, expectedTurn in
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-timer.C:
+		// Guard against spurious SIGINT escalation if ack, turn completion, worker exit,
+		// or caller cancellation raced with timer expiry (e.g., under CPU contention).
+		select {
+		case <-ackCh:
+			return nil
+		case <-turnFinishedCh:
+			return nil
+		case <-w.exitedCh:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+		w.mu.Lock()
+		stillSameTurn := !w.closed && w.turnActive && w.currentTask == turn
+		w.mu.Unlock()
+		if !stillSameTurn {
+			return nil
+		}
 		// Escalate to SIGINT if control_request interrupt was not acknowledged in time.
 		_ = w.signalGroup("INT")
 		return nil

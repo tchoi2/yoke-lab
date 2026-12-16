@@ -2876,9 +2876,8 @@ func (o *Orchestrator) DiffAgentWorkspaceWithOptions(ctx context.Context, agentI
 		return workspace.DiffReport{}, fmt.Errorf("agent %q has no verified Zone 1 snapshot yet: %w", detail.Agent.ID, workspace.ErrSnapshotNotFound)
 	}
 	if detail.Environment.Kind == store.EnvKindLocalDir {
-		wsMu := o.localWorkspaceLock(detail.Environment.WorkspaceID)
-		wsMu.Lock()
-		defer wsMu.Unlock()
+		unlockWS := o.acquireLocalWorkspaceLock(detail.Environment.WorkspaceID)
+		defer unlockWS()
 	}
 	pathPol := buildWorkspacePathPolicy(detail.Mount)
 	return wsStore.Diff(ctx, workspace.DiffReq{
@@ -2957,9 +2956,8 @@ func (o *Orchestrator) PromoteAgentWorkspace(ctx context.Context, agentID string
 	}
 
 	if detail.Environment.Kind == store.EnvKindLocalDir {
-		wsMu := o.localWorkspaceLock(detail.Environment.WorkspaceID)
-		wsMu.Lock()
-		defer wsMu.Unlock()
+		unlockWS := o.acquireLocalWorkspaceLock(detail.Environment.WorkspaceID)
+		defer unlockWS()
 	}
 	pathPol := buildWorkspacePathPolicy(detail.Mount)
 	res, err := wsStore.ExportGit(ctx, workspace.ExportGitReq{

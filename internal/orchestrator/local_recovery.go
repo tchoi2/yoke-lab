@@ -1034,10 +1034,9 @@ func (o *Orchestrator) reconcileOneLocalAgentWithOpts(
 			}
 			if wsID := strings.TrimSpace(detail.Environment.WorkspaceID); wsID != "" && strings.TrimSpace(detail.Environment.LastSnapshotID) != "" {
 				if rehyd, ok := o.cfg.WorkspaceStore.(workspaceRehydrator); ok {
-					wsMu := o.localWorkspaceLock(wsID)
-					wsMu.Lock()
+					unlockWS := o.acquireLocalWorkspaceLock(wsID)
 					_ = rehyd.RehydrateWorkspace(wsID)
-					wsMu.Unlock()
+					unlockWS()
 				}
 			}
 		}
@@ -1057,8 +1056,7 @@ func (o *Orchestrator) reconcileOneLocalAgentWithOpts(
 		outcome          localWorkspaceRecoveryOutcome
 		cleanupNewWSOnce = func() {
 			if outcome.createdWorkspace && wsID != "" && o.cfg.WorkspaceStore != nil {
-				wsMu := o.localWorkspaceLock(wsID)
-				wsMu.Lock()
+				unlockWS := o.acquireLocalWorkspaceLock(wsID)
 				if gc, ok := o.cfg.WorkspaceStore.(guardedWorkspaceCleaner); ok {
 					if strings.TrimSpace(outcome.createdPrivateGitDir) != "" {
 						_ = gc.CleanupUnmanagedIfPrivateDirMatches(context.Background(), wsID, outcome.createdPrivateGitDir)
@@ -1066,7 +1064,7 @@ func (o *Orchestrator) reconcileOneLocalAgentWithOpts(
 				} else if cl, ok := o.cfg.WorkspaceStore.(workspaceCleaner); ok {
 					_ = cl.Cleanup(context.Background(), wsID)
 				}
-				wsMu.Unlock()
+				unlockWS()
 				outcome.createdWorkspace = false
 				outcome.createdPrivateGitDir = ""
 			}
@@ -1142,10 +1140,9 @@ func (o *Orchestrator) reconcileOneLocalAgentWithOpts(
 			}
 		} else if wsID != "" && priorSnapID != "" {
 			if rehyd, ok := o.cfg.WorkspaceStore.(workspaceRehydrator); ok {
-				wsMu := o.localWorkspaceLock(wsID)
-				wsMu.Lock()
+				unlockWS := o.acquireLocalWorkspaceLock(wsID)
 				_ = rehyd.RehydrateWorkspace(wsID)
-				wsMu.Unlock()
+				unlockWS()
 			}
 		}
 	}
@@ -1388,9 +1385,8 @@ func (o *Orchestrator) recoverLocalWorkspaceOnCrash(
 				return "", herr
 			}
 		}
-		wsMu := o.localWorkspaceLock(wsID)
-		wsMu.Lock()
-		defer wsMu.Unlock()
+		unlockWS := o.acquireLocalWorkspaceLock(wsID)
+		defer unlockWS()
 		snap, serr := o.cfg.WorkspaceStore.Snapshot(ctx, workspace.SnapshotReq{
 			WorkspaceID: wsID,
 			Fence:       workspace.FromLeaderFence(fence),
@@ -1405,9 +1401,8 @@ func (o *Orchestrator) recoverLocalWorkspaceOnCrash(
 	}
 
 	rehydrate := func() error {
-		wsMu := o.localWorkspaceLock(wsID)
-		wsMu.Lock()
-		defer wsMu.Unlock()
+		unlockWS := o.acquireLocalWorkspaceLock(wsID)
+		defer unlockWS()
 		if rehyd, ok := o.cfg.WorkspaceStore.(workspaceRehydrator); ok {
 			return rehyd.RehydrateWorkspace(wsID)
 		}
@@ -1427,9 +1422,8 @@ func (o *Orchestrator) recoverLocalWorkspaceOnCrash(
 		if !ok {
 			return "", "", fmt.Errorf("workspace store does not support legacy HEAD attach")
 		}
-		wsMu := o.localWorkspaceLock(wsID)
-		wsMu.Lock()
-		defer wsMu.Unlock()
+		unlockWS := o.acquireLocalWorkspaceLock(wsID)
+		defer unlockWS()
 		mh, recSnap, merr := lm.MaterializeLegacyFromHEAD(ctx, materializeReq)
 		if merr != nil {
 			return "", "", merr
@@ -1448,9 +1442,8 @@ func (o *Orchestrator) recoverLocalWorkspaceOnCrash(
 		// Note: plain Materialize preserves all crash-left working-tree contents intact on
 		// disk and in the Zone 1 snapshot, folding them into the new baseline snapshot (so
 		// immediate post-recovery Diff against that baseline is empty).
-		wsMu := o.localWorkspaceLock(wsID)
-		wsMu.Lock()
-		defer wsMu.Unlock()
+		unlockWS := o.acquireLocalWorkspaceLock(wsID)
+		defer unlockWS()
 		mh, merr := o.cfg.WorkspaceStore.Materialize(ctx, materializeReq)
 		if merr != nil {
 			return "", "", merr
