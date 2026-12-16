@@ -2982,8 +2982,17 @@ func (o *Orchestrator) PromoteAgentWorkspace(ctx context.Context, agentID string
 	})
 	if err != nil {
 		o.checkLeaseLost(err)
+		return res, err
 	}
-	return res, err
+	// Record the exact snapshot that was exported, under the same leader fence, so later
+	// retire/wt-pre-remove checks diff against it instead of the workspace base. Only a
+	// successful export reaches this point; rejected or failed promotes never mark anything.
+	promotedID := firstNonEmpty(strings.TrimSpace(res.CandidateSnapshotID), strings.TrimSpace(detail.Environment.LastSnapshotID))
+	if perr := o.cfg.Store.SetEnvironmentLastPromotedSnapshotFenced(fence, detail.Environment.ID, promotedID, o.now()); perr != nil {
+		o.checkLeaseLost(perr)
+		return res, fmt.Errorf("promoted snapshot %q but failed to record it: %w", promotedID, perr)
+	}
+	return res, nil
 }
 
 // LiveRemoteSandboxID returns the currently active sandbox ID for agentID, if any (primarily for diagnostics/tests).

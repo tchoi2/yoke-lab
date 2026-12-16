@@ -113,6 +113,7 @@ type Store interface {
 	UpdateEnvironmentLastSnapshot(fence LeaderFence, envID, snapshotID string, now time.Time) error
 	UpdateEnvironmentLastSnapshotPreserveWorkLost(fence LeaderFence, envID, snapshotID string, now time.Time) error
 	SetEnvironmentSnapshotPendingFenced(fence LeaderFence, envID string, pending bool, now time.Time) error
+	SetEnvironmentLastPromotedSnapshotFenced(fence LeaderFence, envID, snapshotID string, now time.Time) error
 	ListRemoteAgentsForReconcile() ([]RemoteAgentEnvironment, error)
 	ListRemoteEnvironmentsWithErrors() ([]RemoteAgentEnvironment, error)
 	ListAllRemoteEnvironments() ([]Environment, error)

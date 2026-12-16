@@ -62,7 +62,7 @@ type WTBlockingAgent struct {
 type WTRetiredAgent struct {
 	AgentID  string `json:"agent_id"`
 	Name     string `json:"name,omitempty"`
-	WorkLost bool   `json:"work_lost,omitempty"`
+	WorkLost bool   `json:"work_lost"`
 }
 
 // WTPreRemoveResult reports whether worktree removal is safe or lists blocking / retired agents.
@@ -220,17 +220,43 @@ func (o *Orchestrator) WTPreRemove(
 		}
 		if len(res.Blocking) > 0 {
 			res.Allowed = false
+			return res, nil
+		}
+		// Every bound agent passed the checks (idle, nothing unpromoted or unsnapshotted):
+		// retire them cleanly so removing the worktree destroys their remote sandboxes and
+		// private stores instead of orphaning them. No work can be lost on this path.
+		retired, rerr := o.retireWorktreeAgents(ctx, agents, false, commitFnForAgent)
+		res.Retired = retired
+		if rerr != nil {
+			return WTPreRemoveResult{}, rerr
 		}
 		return res, nil
 	}
 
+	retired, rerr := o.retireWorktreeAgents(ctx, agents, true, commitFnForAgent)
+	res.Retired = retired
+	if rerr != nil {
+		return WTPreRemoveResult{}, rerr
+	}
+	return res, nil
+}
+
+// retireWorktreeAgents retires every still-live agent in agents through
+// RetireAgentWithOptions. discard selects DiscardUnsnapshotted (force path).
+func (o *Orchestrator) retireWorktreeAgents(
+	ctx context.Context,
+	agents []store.AgentDetail,
+	discard bool,
+	commitFnForAgent func(agentID string, policy store.RetireChildPolicy) (store.Agent, error),
+) ([]WTRetiredAgent, error) {
+	var retired []WTRetiredAgent
 	for _, det := range agents {
 		cur, gerr := o.cfg.Store.GetAgent(det.Agent.ID)
 		if gerr != nil {
 			if errors.Is(gerr, store.ErrNotFound) {
 				continue
 			}
-			return WTPreRemoveResult{}, gerr
+			return retired, gerr
 		}
 		if cur.State == store.AgentStateRetired {
 			continue
@@ -243,21 +269,21 @@ func (o *Orchestrator) WTPreRemove(
 			}
 		}
 		if _, rerr := o.RetireAgentWithOptions(ctx, det.Agent.ID, store.RetireCascade, RetireOptions{
-			DiscardUnsnapshotted: true,
+			DiscardUnsnapshotted: discard,
 		}, commitFn); rerr != nil {
-			return WTPreRemoveResult{}, fmt.Errorf("force-retire agent %s: %w", det.Agent.ID, rerr)
+			return retired, fmt.Errorf("retire agent %s: %w", det.Agent.ID, rerr)
 		}
 		workLost := false
 		if after, aerr := o.cfg.Store.GetAgentDetail(det.Agent.ID); aerr == nil {
 			workLost = after.WorkLost
 		}
-		res.Retired = append(res.Retired, WTRetiredAgent{
+		retired = append(retired, WTRetiredAgent{
 			AgentID:  det.Agent.ID,
 			Name:     det.Agent.Name,
 			WorkLost: workLost,
 		})
 	}
-	return res, nil
+	return retired, nil
 }
 
 func (o *Orchestrator) worktreeBlockingReasons(ctx context.Context, det store.AgentDetail, now time.Time) []string {
@@ -311,13 +337,23 @@ func (o *Orchestrator) worktreeBlockingReasons(ctx context.Context, det store.Ag
 	// 3. Unpromoted remote changes (read-only diff against baseline snapshot, never blocking on wait).
 	if env != nil && env.Kind == store.EnvKindRemoteSandbox && strings.TrimSpace(env.LastSnapshotID) != "" && o.cfg.BundleStore != nil {
 		pathPol := buildWorkspacePathPolicy(det.Mount)
-		rep, derr := o.cfg.BundleStore.Diff(ctx, workspace.DiffReq{
+		// Compare against the last promoted snapshot when one exists, so a promote followed by
+		// no further tree change (including a no-op turn with an identical tree) reports no
+		// unpromoted work; otherwise compare against the workspace base snapshot.
+		diffReq := workspace.DiffReq{
 			WorkspaceID:         env.WorkspaceID,
+			BaseSnapshotID:      strings.TrimSpace(env.LastPromotedSnapshotID),
 			CandidateSnapshotID: env.LastSnapshotID,
 			IncludePatch:        false,
 			Policy:              pathPol,
 			SpecHash:            strings.TrimSpace(det.Agent.SpecPin),
-		})
+		}
+		rep, derr := o.cfg.BundleStore.Diff(ctx, diffReq)
+		if derr != nil && diffReq.BaseSnapshotID != "" && errors.Is(derr, workspace.ErrSnapshotNotFound) {
+			// Promoted snapshot no longer resolvable: fail closed to the workspace base.
+			diffReq.BaseSnapshotID = ""
+			rep, derr = o.cfg.BundleStore.Diff(ctx, diffReq)
+		}
 		if derr != nil {
 			if !errors.Is(derr, workspace.ErrSnapshotNotFound) {
 				reasons = append(reasons, fmt.Sprintf("unable to verify remote diff: %v", derr))

@@ -618,6 +618,13 @@ func (o *Orchestrator) prepareRetireWithTargets(ctx context.Context, agentID str
 			continue
 		}
 		now := o.now()
+		// A sleeping agent's harness is already quiesced and its idle-sleep path took (and
+		// verified) the post-quiesce workspace + harness-home snapshots before suspending or
+		// destroying the sandbox, so there is nothing newer to capture. Skip the snapshot only
+		// when that is provable; pending, degraded, or unverified state still fails closed.
+		if !opts.DiscardUnsnapshotted && o.sleepingModeBSnapshotsClean(ctx, t, env) {
+			continue
+		}
 		if opts.DiscardUnsnapshotted {
 			if !workLostRecorded[t.ID] {
 				reason := "discard_unsnapshotted before remote Mode B post-quiesce snapshot"

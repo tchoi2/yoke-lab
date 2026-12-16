@@ -112,6 +112,23 @@ func TestRemoteEnvironmentMigrationIdempotentAndRoundTrip(t *testing.T) {
 		t.Fatalf("GetAgentEnvironment round-trip mismatch: %+v", env)
 	}
 
+	// 4b. last_promoted_snapshot_id is fenced, round-trips, and is untouched by snapshot updates.
+	if env.LastPromotedSnapshotID != "" {
+		t.Fatalf("fresh environment must have empty last_promoted_snapshot_id, got %q", env.LastPromotedSnapshotID)
+	}
+	if err := ds.SetEnvironmentLastPromotedSnapshotFenced(LeaderFence{}, env.ID, "snap_verified_1", now.Add(2*time.Second)); err != ErrLeaseLost {
+		t.Fatalf("SetEnvironmentLastPromotedSnapshotFenced(empty fence): want ErrLeaseLost, got %v", err)
+	}
+	if err := ds.SetEnvironmentLastPromotedSnapshotFenced(fence, env.ID, "snap_verified_1", now.Add(2*time.Second)); err != nil {
+		t.Fatalf("SetEnvironmentLastPromotedSnapshotFenced: %v", err)
+	}
+	if err := ds.UpdateEnvironmentLastSnapshot(fence, env.ID, "snap_verified_2", now.Add(3*time.Second)); err != nil {
+		t.Fatalf("UpdateEnvironmentLastSnapshot: %v", err)
+	}
+	if env, err = ds.GetAgentEnvironment("agt_remote_1"); err != nil || env.LastPromotedSnapshotID != "snap_verified_1" || env.LastSnapshotID != "snap_verified_2" {
+		t.Fatalf("promoted/last snapshot round-trip mismatch: %+v err=%v", env, err)
+	}
+
 	// 5. ListRemoteAgentsForReconcile returns ONLY the non-retired remote agent, not local.
 	reconcileList, err := ds.ListRemoteAgentsForReconcile()
 	if err != nil {
@@ -347,5 +364,27 @@ func TestListRemoteEnvironmentsWithErrors_IncludesPreSandboxFailFast(t *testing.
 	}
 	if len(errRows) != 1 || errRows[0].Agent.ID != "agt_s1_failfast" || errRows[0].Environment.State != "error" || errRows[0].Environment.SandboxID != "" || errRows[0].Environment.LastError != "invalid git ref: refs/heads/missing" {
 		t.Fatalf("S1: ListRemoteEnvironmentsWithErrors missing fail-fast agent, got %+v", errRows)
+	}
+}
+
+func TestOpenDaemonStoreAddsLastPromotedSnapshotColumnToLegacyDB(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "daemon.db")
+	ds, err := OpenDaemonStore(path)
+	if err != nil {
+		t.Fatalf("OpenDaemonStore: %v", err)
+	}
+	if _, err := ds.db.Exec(`ALTER TABLE environments DROP COLUMN last_promoted_snapshot_id`); err != nil {
+		t.Fatalf("simulate legacy schema: %v", err)
+	}
+	if err := ds.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ds2, err := OpenDaemonStore(path)
+	if err != nil {
+		t.Fatalf("reopen legacy DB: %v", err)
+	}
+	defer ds2.Close()
+	if _, err := ds2.db.Exec(`SELECT last_promoted_snapshot_id FROM environments LIMIT 1`); err != nil {
+		t.Fatalf("column missing after upgrade: %v", err)
 	}
 }

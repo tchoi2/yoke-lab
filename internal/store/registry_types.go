@@ -351,29 +351,30 @@ const (
 )
 
 type Environment struct {
-	ID              string `json:"id"`
-	WorkspaceID     string `json:"workspace_id"`
-	Kind            string `json:"kind"`
-	RootPath        string `json:"root_path,omitempty"`
-	RootDev         uint64 `json:"root_dev,omitempty"`
-	OwnerPrincipal  string `json:"owner_principal,omitempty"`
-	RemotePrincipal string `json:"remote_principal,omitempty"`
-	DriverName      string `json:"driver_name,omitempty"`
-	SandboxID       string `json:"sandbox_id,omitempty"`
-	RemoteRef       string `json:"remote_ref,omitempty"`
-	EgressProfile   string `json:"egress_profile,omitempty"`
-	RepoRef         string `json:"repo_ref,omitempty"`
-	LastSnapshotID  string `json:"last_snapshot_id,omitempty"`
-	SnapshotPending bool   `json:"snapshot_pending,omitempty"`
-	State           string `json:"state"`
-	DegradedSince   string `json:"degraded_since,omitempty"`
-	LastError       string `json:"last_error,omitempty"`
-	WorkLost        bool   `json:"work_lost,omitempty"`
-	WorkLostKind    string `json:"work_lost_kind,omitempty"`
-	WorkLostSummary string `json:"work_lost_summary,omitempty"`
-	WorkLostAt      string `json:"work_lost_at,omitempty"`
-	CreatedAt       string `json:"created_at"`
-	UpdatedAt       string `json:"updated_at"`
+	ID                     string `json:"id"`
+	WorkspaceID            string `json:"workspace_id"`
+	Kind                   string `json:"kind"`
+	RootPath               string `json:"root_path,omitempty"`
+	RootDev                uint64 `json:"root_dev,omitempty"`
+	OwnerPrincipal         string `json:"owner_principal,omitempty"`
+	RemotePrincipal        string `json:"remote_principal,omitempty"`
+	DriverName             string `json:"driver_name,omitempty"`
+	SandboxID              string `json:"sandbox_id,omitempty"`
+	RemoteRef              string `json:"remote_ref,omitempty"`
+	EgressProfile          string `json:"egress_profile,omitempty"`
+	RepoRef                string `json:"repo_ref,omitempty"`
+	LastSnapshotID         string `json:"last_snapshot_id,omitempty"`
+	LastPromotedSnapshotID string `json:"last_promoted_snapshot_id,omitempty"`
+	SnapshotPending        bool   `json:"snapshot_pending,omitempty"`
+	State                  string `json:"state"`
+	DegradedSince          string `json:"degraded_since,omitempty"`
+	LastError              string `json:"last_error,omitempty"`
+	WorkLost               bool   `json:"work_lost,omitempty"`
+	WorkLostKind           string `json:"work_lost_kind,omitempty"`
+	WorkLostSummary        string `json:"work_lost_summary,omitempty"`
+	WorkLostAt             string `json:"work_lost_at,omitempty"`
+	CreatedAt              string `json:"created_at"`
+	UpdatedAt              string `json:"updated_at"`
 }
 
 // RemoteAgentEnvironment pairs a non-retired remote-placed Agent with its active Environment.

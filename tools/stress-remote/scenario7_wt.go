@@ -328,6 +328,23 @@ func runScenario7(
 		res.Notes = append(res.Notes, fmt.Sprintf("promoted to %s", promBranch))
 	}
 
+	// 7b. Let the idle agent go to sleep (sandbox destroyed after verified snapshots) so the
+	// final wt-pre-remove exercises retire of a Sleeping remote agent with no live executor.
+	sleepDeadline := time.Now().Add(90 * time.Second)
+	asleep := false
+	for time.Now().Before(sleepDeadline) {
+		if det, gerr := client.GetAgent(ctx, aid); gerr == nil && det.Agent.State == store.AgentStateSleeping {
+			asleep = true
+			break
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	if asleep {
+		res.Notes = append(res.Notes, "agent was asleep at final wt-pre-remove")
+	} else {
+		addErr("other", "s7 agent did not reach sleeping before final wt-pre-remove (idle timeout too long?)")
+	}
+
 	// 8. Run `yoke hook wt-pre-remove <wtDir>` again asserting it SUCCEEDS and destroys sandbox cleanly.
 	metrics.recordOp()
 	res.Operations++

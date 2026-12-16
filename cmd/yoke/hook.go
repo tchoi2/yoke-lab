@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -189,17 +190,23 @@ func runHookWTPreRemove(ctx context.Context, cli *api.Client, args []string) err
 		return err
 	}
 
-	if *asJSON {
+	return writeWTPreRemoveResult(os.Stdout, os.Stderr, res, *asJSON)
+}
+
+// writeWTPreRemoveResult renders an allowed pre-remove result: JSON on stdout, or one human
+// line per retired agent (ID, name, work_lost) on stderr.
+func writeWTPreRemoveResult(stdout, stderr io.Writer, res orchestrator.WTPreRemoveResult, asJSON bool) error {
+	if asJSON {
 		b, _ := json.MarshalIndent(res, "", "  ")
-		fmt.Println(string(b))
+		fmt.Fprintln(stdout, string(b))
 		return nil
 	}
-
 	for _, r := range res.Retired {
+		id, name := sanitizeForTerminal(r.AgentID), sanitizeForTerminal(r.Name)
 		if r.WorkLost {
-			fmt.Fprintf(os.Stderr, "Retired %s (WARNING: work_lost=true; unsnapshotted remote work discarded)\n", sanitizeForTerminal(r.AgentID))
+			fmt.Fprintf(stderr, "Retired %s (name=%s work_lost=true; WARNING: unsnapshotted remote work discarded)\n", id, name)
 		} else {
-			fmt.Fprintf(os.Stderr, "Retired %s\n", sanitizeForTerminal(r.AgentID))
+			fmt.Fprintf(stderr, "Retired %s (name=%s work_lost=false)\n", id, name)
 		}
 	}
 	return nil

@@ -428,6 +428,9 @@ func TestLocalAgentCrashRecovery_RehydratesWorkspaceDiffPromoteQueuedTurnAndCont
 	if err != nil || promRes.CommitOID == "" {
 		t.Fatalf("PromoteAgentWorkspace: res=%+v err=%v", promRes, err)
 	}
+	if pe, perr := ds.GetAgentEnvironment(det.Agent.ID); perr != nil || pe.LastPromotedSnapshotID == "" || pe.LastPromotedSnapshotID != promRes.CandidateSnapshotID {
+		t.Fatalf("local promote must record last_promoted_snapshot_id=%q, got env=%+v err=%v", promRes.CandidateSnapshotID, pe, perr)
+	}
 	showOut, err := exec.Command("git", "-C", repo, "show", "yoke/recovered-turn1:uncommitted.txt").CombinedOutput()
 	if err != nil || strings.TrimSpace(string(showOut)) != "turn 1 partial work" {
 		t.Fatalf("expected promoted branch to contain uncommitted.txt, got %q err=%v", string(showOut), err)

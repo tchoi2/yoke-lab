@@ -117,10 +117,35 @@ each blocking agent ID and reason) if any bound agent:
   session, or active keep-awake lease);
 - has **`snapshot_pending`** set or a **degraded** / **`reap_pending`**
   environment; or
-- has **unpromoted remote changes** (a read-only diff against the remote
-  baseline snapshot reports modified, added, or deleted files).
+- has **unpromoted remote changes**: a read-only diff from the last promoted
+  snapshot (or the workspace baseline snapshot when the agent was never
+  promoted) to the latest verified snapshot reports modified, added, or deleted
+  files. A snapshot whose tree equals the promoted tree, such as the result of
+  a no-op turn, counts as clean; any later edit counts as unpromoted again.
 
-Resolve a refusal by promoting and retiring the agent:
+When every bound agent passes these checks, the hook also retires them
+(idle, sleeping, or idle-warm agents with nothing unpromoted), so removing the
+worktree destroys their remote sandboxes and private stores instead of
+orphaning them. If any agent blocks, nothing is retired.
+
+A sleeping remote agent whose idle-sleep snapshots are verified (nothing pending or
+degraded) retires without needing a reachable sandbox; any pending, degraded, or
+unverified state still refuses.
+
+Retirement happens inside the pre-remove hook, before `wt` removes anything.
+If `wt`'s own removal fails afterwards, the agents are already retired: the
+worktree files survive, but the agents' yoke history and remote sandboxes do
+not. Retiring purges each agent's private workspace history, so it can no
+longer be exported or promoted afterwards. Promote (or export) anything you
+want to keep before removing the worktree.
+
+On success the hook lists every retired agent with its ID, name, and
+`work_lost` flag: one `Retired <id> (name=<name> work_lost=<bool>)` line each on
+stderr, or the `retired` array with `agent_id`, `name`, and `work_lost` under
+`--json`.
+
+Resolve a refusal by promoting (which records the promoted snapshot) and then
+re-running the hook, or by promoting and retiring the agent explicitly:
 
 ```sh
 yoke agents diff <agent-id> --patch

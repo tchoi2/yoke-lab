@@ -291,17 +291,11 @@ func TestWTPreRemoveRefusalsAndForceRetire(t *testing.T) {
 		t.Fatal("missing leader fence")
 	}
 
-	// Idle sleeping agent with no active work -> allowed.
-	res, err := orch.WTPreRemove(ctx, WTPreRemoveRequest{WorktreePath: wtDir}, nil)
-	if err != nil || !res.Allowed {
-		t.Fatalf("idle agent should be allowed: res=%+v err=%v", res, err)
-	}
-
 	// 1. Active turn (inFlight) -> refused.
 	orch.mu.Lock()
 	orch.inFlight[aid] = struct{}{}
 	orch.mu.Unlock()
-	res, err = orch.WTPreRemove(ctx, WTPreRemoveRequest{WorktreePath: wtDir}, nil)
+	res, err := orch.WTPreRemove(ctx, WTPreRemoveRequest{WorktreePath: wtDir}, nil)
 	if err != nil || res.Allowed || len(res.Blocking) != 1 || !strings.Contains(strings.Join(res.Blocking[0].Reasons, ","), "active turn") {
 		t.Fatalf("expected refusal for active turn, got res=%+v err=%v", res, err)
 	}
@@ -422,12 +416,6 @@ func TestWTPreRemoveRemoteUnpromotedChangesSnapshotPendingAndWorkLost(t *testing
 		t.Fatalf("expected verified remote snapshot after initial turn, got env=%+v err=%v", env, err)
 	}
 
-	// 1. Clean remote agent with 0 changes vs baseline -> pre-remove allowed.
-	res, err := orch.WTPreRemove(ctx, WTPreRemoveRequest{WorktreePath: wtDir}, nil)
-	if err != nil || !res.Allowed {
-		t.Fatalf("expected allowed when remote has 0 unpromoted changes, got res=%+v err=%v", res, err)
-	}
-
 	// 2. Mutate remote sandbox via ExecAgent (writes unpromoted.txt & triggers verified snapshot) -> unpromoted remote changes MUST refuse!
 	execRes, err := orch.ExecAgent(ctx, ExecAgentRequest{
 		AgentID: aid,
@@ -458,7 +446,7 @@ func TestWTPreRemoveRemoteUnpromotedChangesSnapshotPendingAndWorkLost(t *testing
 			orch.HasPendingRemoteSnapshot(aid), orch.HasActiveKeepAlive(aid, time.Now().UTC()), orch.RemoteSnapshotState(aid), lastEnvErr)
 	}
 
-	res, err = orch.WTPreRemove(ctx, WTPreRemoveRequest{WorktreePath: wtDir}, nil)
+	res, err := orch.WTPreRemove(ctx, WTPreRemoveRequest{WorktreePath: wtDir}, nil)
 	if err != nil || res.Allowed || len(res.Blocking) != 1 || !strings.Contains(strings.Join(res.Blocking[0].Reasons, ","), "unpromoted remote changes") {
 		t.Fatalf("expected refusal for unpromoted remote changes, got res=%+v err=%v", res, err)
 	}
@@ -512,3 +500,21 @@ func TestWTPreRemoveRemoteUnpromotedChangesSnapshotPendingAndWorkLost(t *testing
 }
 
 var _ adapter.HarnessAdapter
+
+func TestWTPreRemoveLocalIdleAgentIsRetired(t *testing.T) {
+	ctx := context.Background()
+	orch, ds, _, tmp := newTestWTOrch(t, false)
+	_, wtDir := makeTestGitWorktree(t, tmp, "local-idle", "feat/local-idle")
+	post, err := orch.WTPostCreate(ctx, WTPostCreateRequest{WorktreePath: wtDir, SpawnSpec: "worker"})
+	if err != nil {
+		t.Fatalf("WTPostCreate: %v", err)
+	}
+	aid := post.Agent.Agent.ID
+	res, err := orch.WTPreRemove(ctx, WTPreRemoveRequest{WorktreePath: wtDir}, nil)
+	if err != nil || !res.Allowed || len(res.Retired) != 1 || res.Retired[0].AgentID != aid {
+		t.Fatalf("idle local agent should be allowed and retired: res=%+v err=%v", res, err)
+	}
+	if a, gerr := ds.GetAgent(aid); gerr != nil || a.State != store.AgentStateRetired {
+		t.Fatalf("expected retired agent, got %+v err=%v", a, gerr)
+	}
+}

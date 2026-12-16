@@ -461,6 +461,7 @@ func migrateOrchestratorSchema(db *sql.DB) error {
 		`ALTER TABLE environments ADD COLUMN egress_profile TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE environments ADD COLUMN repo_ref TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE environments ADD COLUMN last_snapshot_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE environments ADD COLUMN last_promoted_snapshot_id TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE environments ADD COLUMN snapshot_pending INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE environments ADD COLUMN last_error TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE environments ADD COLUMN work_lost INTEGER NOT NULL DEFAULT 0`,
@@ -3313,7 +3314,7 @@ func (d *DaemonStore) UpdateSessionNativeRef(fence LeaderFence, sessionID, nativ
 
 const environmentSelectCols = `
 	id, workspace_id, kind, root_path, root_dev, owner_principal, remote_principal, driver_name, sandbox_id, remote_ref,
-	egress_profile, repo_ref, last_snapshot_id, snapshot_pending, state, last_error,
+	egress_profile, repo_ref, last_snapshot_id, last_promoted_snapshot_id, snapshot_pending, state, last_error,
 	work_lost, work_lost_kind, work_lost_summary, work_lost_at, created_at, updated_at`
 
 func scanEnvironment(scanner interface{ Scan(...any) error }) (Environment, error) {
@@ -3322,7 +3323,7 @@ func scanEnvironment(scanner interface{ Scan(...any) error }) (Environment, erro
 	var snapshotPendingInt, workLostInt int
 	err := scanner.Scan(
 		&e.ID, &e.WorkspaceID, &e.Kind, &e.RootPath, &rootDevInt, &e.OwnerPrincipal, &e.RemotePrincipal, &e.DriverName, &e.SandboxID, &e.RemoteRef,
-		&e.EgressProfile, &e.RepoRef, &e.LastSnapshotID, &snapshotPendingInt, &e.State, &e.LastError,
+		&e.EgressProfile, &e.RepoRef, &e.LastSnapshotID, &e.LastPromotedSnapshotID, &snapshotPendingInt, &e.State, &e.LastError,
 		&workLostInt, &e.WorkLostKind, &e.WorkLostSummary, &e.WorkLostAt, &e.CreatedAt, &e.UpdatedAt,
 	)
 	if rootDevInt > 0 {
@@ -3346,7 +3347,7 @@ func (d *DaemonStore) getEnvironmentByID(envID string) (Environment, error) {
 func (d *DaemonStore) GetAgentEnvironment(agentID string) (Environment, error) {
 	row := d.db.QueryRow(`
 		SELECT e.id, e.workspace_id, e.kind, e.root_path, e.root_dev, e.owner_principal, e.remote_principal, e.driver_name, e.sandbox_id, e.remote_ref,
-		       e.egress_profile, e.repo_ref, e.last_snapshot_id, e.snapshot_pending, e.state, e.last_error,
+		       e.egress_profile, e.repo_ref, e.last_snapshot_id, e.last_promoted_snapshot_id, e.snapshot_pending, e.state, e.last_error,
 		       e.work_lost, e.work_lost_kind, e.work_lost_summary, e.work_lost_at, e.created_at, e.updated_at
 		FROM workspace_mounts wm
 		JOIN environments e ON e.id = wm.environment_id
@@ -3540,6 +3541,43 @@ func (d *DaemonStore) updateEnvironmentLastSnapshot(fence LeaderFence, envID, sn
 	return tx.Commit()
 }
 
+// SetEnvironmentLastPromotedSnapshotFenced atomically verifies the leader fence and records
+// snapshotID as the most recent snapshot successfully exported (promoted) from envID's
+// workspace. It never touches last_snapshot_id or work_lost state.
+func (d *DaemonStore) SetEnvironmentLastPromotedSnapshotFenced(fence LeaderFence, envID, snapshotID string, now time.Time) error {
+	id := strings.TrimSpace(envID)
+	snap := strings.TrimSpace(snapshotID)
+	if id == "" || snap == "" {
+		return fmt.Errorf("set environment last_promoted_snapshot_id: empty env_id or snapshot_id")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStr := formatLeaseTime(now)
+	tx, err := d.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := assertLeaderFenceTx(tx, fence, nowStr); err != nil {
+		return err
+	}
+	res, err := tx.Exec(`
+		UPDATE environments
+		SET last_promoted_snapshot_id = ?, updated_at = ?
+		WHERE id = ? AND state <> 'retired'`, snap, nowStr, id)
+	if err != nil {
+		return err
+	}
+	if n, rerr := res.RowsAffected(); rerr == nil && n == 0 {
+		var exists int
+		if qerr := tx.QueryRow(`SELECT COUNT(1) FROM environments WHERE id = ?`, id).Scan(&exists); qerr != nil || exists == 0 {
+			return fmt.Errorf("environment %q: %w", id, ErrNotFound)
+		}
+	}
+	return tx.Commit()
+}
+
 // SetEnvironmentSnapshotPendingFenced atomically verifies the leader fence and updates
 // the durable snapshot_pending marker on envID so daemon crashes or leadership failovers
 // while an asynchronous snapshot is queued/in-flight never destroy unsnapshotted work.
@@ -3598,7 +3636,7 @@ func (d *DaemonStore) ListRemoteAgentsForReconcile() ([]RemoteAgentEnvironment, 
 		       a.pending_rollover_mode, a.pending_rollover_harness, a.pending_rollover_reason,
 		       a.created_at, a.updated_at, a.retired_at,
 		       e.id, e.workspace_id, e.kind, e.root_path, e.root_dev, e.owner_principal, e.remote_principal, e.driver_name, e.sandbox_id, e.remote_ref,
-		       e.egress_profile, e.repo_ref, e.last_snapshot_id, e.snapshot_pending, e.state, e.last_error,
+		       e.egress_profile, e.repo_ref, e.last_snapshot_id, e.last_promoted_snapshot_id, e.snapshot_pending, e.state, e.last_error,
 		       e.work_lost, e.work_lost_kind, e.work_lost_summary, e.work_lost_at, e.created_at, e.updated_at
 		FROM agents a
 		JOIN workspace_mounts wm ON wm.agent_id = a.id AND wm.active = 1
@@ -3630,7 +3668,7 @@ func (d *DaemonStore) ListRemoteEnvironmentsWithErrors() ([]RemoteAgentEnvironme
 		       a.pending_rollover_mode, a.pending_rollover_harness, a.pending_rollover_reason,
 		       a.created_at, a.updated_at, a.retired_at,
 		       e.id, e.workspace_id, e.kind, e.root_path, e.root_dev, e.owner_principal, e.remote_principal, e.driver_name, e.sandbox_id, e.remote_ref,
-		       e.egress_profile, e.repo_ref, e.last_snapshot_id, e.snapshot_pending, e.state, e.last_error,
+		       e.egress_profile, e.repo_ref, e.last_snapshot_id, e.last_promoted_snapshot_id, e.snapshot_pending, e.state, e.last_error,
 		       e.work_lost, e.work_lost_kind, e.work_lost_summary, e.work_lost_at, e.created_at, e.updated_at
 		FROM agents a
 		JOIN workspace_mounts wm ON wm.agent_id = a.id AND wm.active = 1
@@ -3777,7 +3815,7 @@ func scanRemoteAgentEnvironments(rows *sql.Rows) ([]RemoteAgentEnvironment, erro
 			&a.PendingRolloverMode, &a.PendingRolloverHarness, &a.PendingRolloverReason,
 			&a.CreatedAt, &a.UpdatedAt, &a.RetiredAt,
 			&e.ID, &e.WorkspaceID, &e.Kind, &e.RootPath, &rootDevInt, &e.OwnerPrincipal, &e.RemotePrincipal, &e.DriverName, &e.SandboxID, &e.RemoteRef,
-			&e.EgressProfile, &e.RepoRef, &e.LastSnapshotID, &snapshotPendingInt, &e.State, &e.LastError,
+			&e.EgressProfile, &e.RepoRef, &e.LastSnapshotID, &e.LastPromotedSnapshotID, &snapshotPendingInt, &e.State, &e.LastError,
 			&workLostInt, &e.WorkLostKind, &e.WorkLostSummary, &e.WorkLostAt, &e.CreatedAt, &e.UpdatedAt,
 		); err != nil {
 			return nil, err

@@ -3571,6 +3571,23 @@ func (o *Orchestrator) verifyRemoteAgentSnapshots(ctx context.Context, agentID s
 	return true
 }
 
+// sleepingModeBSnapshotsClean reports whether a remote Mode B agent is Sleeping with no pending
+// or degraded snapshot state and a verified latest workspace + harness-home snapshot, i.e. no
+// newer workspace state can exist to capture before destroying its sandbox.
+func (o *Orchestrator) sleepingModeBSnapshotsClean(ctx context.Context, agent store.Agent, env store.Environment) bool {
+	cur, err := o.cfg.Store.GetAgent(agent.ID)
+	if err != nil || cur.State != store.AgentStateSleeping {
+		return false
+	}
+	if env.SnapshotPending || env.WorkLost || env.State == "degraded" || env.State == "reap_pending" {
+		return false
+	}
+	if o.HasPendingRemoteSnapshot(agent.ID) || cur.Blocked {
+		return false
+	}
+	return o.verifyRemoteAgentSnapshots(ctx, agent.ID, env)
+}
+
 func (o *Orchestrator) snapshotAndVerifyRemoteHarnessHome(ctx context.Context, agentID string, env store.Environment) error {
 	if o.cfg.BundleStore == nil {
 		return errors.New("BundleStore is not configured")
