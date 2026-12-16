@@ -454,6 +454,29 @@ func (o *Orchestrator) PrepareRetire(ctx context.Context, agentID string, childP
 }
 
 func (o *Orchestrator) prepareRetireWithTargets(ctx context.Context, agentID string, childPolicy store.RetireChildPolicy, opts RetireOptions) (store.RetireChildPolicy, []string, error) {
+	policy, ids, hold, err := o.prepareRetireHeld(ctx, agentID, childPolicy, opts)
+	// A standalone prepare has no commit to wait for: release at once (restarting any recovery
+	// it cancelled, since nothing was retired).
+	o.releaseRetireHold(hold, true)
+	return policy, ids, err
+}
+
+// prepareRetireHeld runs the retire prepare and, on success, keeps the retiring marks set so the
+// caller holds them through the retire commit (release with releaseRetireHold). On failure it
+// releases the hold itself and restarts the driver-lost recoveries the retire cancelled.
+func (o *Orchestrator) prepareRetireHeld(ctx context.Context, agentID string, childPolicy store.RetireChildPolicy, opts RetireOptions) (store.RetireChildPolicy, []string, *retireHold, error) {
+	var hold *retireHold
+	policy, ids, err := o.prepareRetireBody(ctx, agentID, childPolicy, opts, func(targetIDs []string) {
+		hold = o.acquireRetireHold(targetIDs)
+	})
+	if err != nil {
+		o.releaseRetireHold(hold, true)
+		return "", nil, nil, err
+	}
+	return policy, ids, hold, nil
+}
+
+func (o *Orchestrator) prepareRetireBody(ctx context.Context, agentID string, childPolicy store.RetireChildPolicy, opts RetireOptions, acquireHold func([]string)) (store.RetireChildPolicy, []string, error) {
 	policy, err := store.ValidateRetireChildPolicy(childPolicy)
 	if err != nil {
 		return "", nil, err
@@ -488,31 +511,15 @@ func (o *Orchestrator) prepareRetireWithTargets(ctx context.Context, agentID str
 		}
 	}
 
-	// Mark the retire set as retiring for the duration of the prepare (so a recovery can not be
-	// started behind the cancel below), then stop any in-flight driver-lost snapshot recovery
-	// BEFORE teardown so it can never re-register a sandbox or resurrect an agent after retire.
-	o.mu.Lock()
-	if o.retiringAgents == nil {
-		o.retiringAgents = make(map[string]int)
-	}
+	// Mark the retire set as retiring (so a recovery can not be started behind the cancel) and
+	// stop any in-flight driver-lost snapshot recovery BEFORE teardown so it can never
+	// re-register a sandbox or resurrect an agent after retire. The hold outlives this prepare:
+	// the caller releases it after the commit.
+	retireIDs := make([]string, 0, len(targets))
 	for _, t := range targets {
-		o.retiringAgents[t.ID]++
+		retireIDs = append(retireIDs, t.ID)
 	}
-	o.mu.Unlock()
-	defer func() {
-		o.mu.Lock()
-		for _, t := range targets {
-			if o.retiringAgents[t.ID] <= 1 {
-				delete(o.retiringAgents, t.ID)
-			} else {
-				o.retiringAgents[t.ID]--
-			}
-		}
-		o.mu.Unlock()
-	}()
-	for _, t := range targets {
-		o.cancelAndWaitSnapshotRecovery(t.ID)
-	}
+	acquireHold(retireIDs)
 
 	// Amendment A4: before destroying any remote sandbox in the retire set, ensure all
 	// remote mutations are covered by a verified Zone 1 snapshot (waiting a bounded duration
@@ -713,10 +720,14 @@ func (o *Orchestrator) RetireAgentWithOptions(
 	opts RetireOptions,
 	commitFn func(store.RetireChildPolicy) (store.Agent, error),
 ) (store.Agent, error) {
-	policy, targetIDs, err := o.prepareRetireWithTargets(ctx, agentID, childPolicy, opts)
+	policy, targetIDs, hold, err := o.prepareRetireHeld(ctx, agentID, childPolicy, opts)
 	if err != nil {
 		return store.Agent{}, err
 	}
+	committed := false
+	// Keep the retiring marks through the commit; if the commit does not land, put back any
+	// driver-lost recovery the retire cancelled.
+	defer func() { o.releaseRetireHold(hold, !committed) }()
 	if commitFn == nil {
 		commitFn = func(p store.RetireChildPolicy) (store.Agent, error) {
 			return o.cfg.Store.RetireAgent(strings.TrimSpace(agentID), p, o.now())
@@ -726,6 +737,7 @@ func (o *Orchestrator) RetireAgentWithOptions(
 	if err != nil {
 		return store.Agent{}, err
 	}
+	committed = true
 	for _, tid := range targetIDs {
 		o.clearLocalRecoveryState(tid)
 	}

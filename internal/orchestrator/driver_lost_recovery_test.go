@@ -708,3 +708,104 @@ func simulateDaemonRestartForgetsSandboxes(h *autoRetryHarness) {
 		delete(h.orch.remoteSandboxes, id)
 	}
 }
+
+// TestDriverLostRecovery_FailedRetireRestartsCancelledRecovery proves a retire that fails
+// closed (a parked agent without --discard-unsnapshotted) puts back the driver-lost recovery
+// it cancelled, so the agent still unblocks once the snapshot can be verified.
+func TestDriverLostRecovery_FailedRetireRestartsCancelledRecovery(t *testing.T) {
+	ParallelTest(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	var hookCalls atomic.Int32
+	inRecovery := make(chan struct{})
+	h := newAutoRetryHarness(t, "", func(c *Config) {
+		c.AsyncSnapshotRetryBase = time.Hour
+		c.AsyncSnapshotRetryMax = time.Hour
+		c.RemoteSnapshotHook = func(hctx context.Context, _, _ string) error {
+			switch hookCalls.Add(1) {
+			case 1:
+				return fmt.Errorf("snapshot rpc: %w", remote.ErrDriverLost)
+			case 2:
+				// First recovery attempt: hold it in flight until the retire cancels it.
+				close(inRecovery)
+				<-hctx.Done()
+				return hctx.Err()
+			}
+			return nil
+		}
+	})
+	const agentID = "agt_snap_retire_restart"
+	parkAgentOnDriverLostSnapshotBlock(t, ctx, h, agentID)
+	if _, err := h.orch.ProbeRemoteDriversOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-inRecovery:
+	case <-time.After(20 * time.Second):
+		t.Fatal("recovery never started")
+	}
+
+	if _, err := h.orch.RetireAgent(ctx, agentID, store.RetireRejectIfActive); err == nil {
+		t.Fatalf("retire of a parked agent without discard must fail closed")
+	}
+	if a, _ := h.ds.GetAgent(agentID); a.State == store.AgentStateRetired {
+		t.Fatalf("agent must not be retired")
+	}
+	// The cancelled recovery must have been restarted and must now finish the unblock.
+	waitAutoRetryCond(t, 30*time.Second, "restarted recovery unblocks the agent", func() bool {
+		d, err := h.ds.GetAgentDetail(agentID)
+		return err == nil && !d.Agent.Blocked
+	})
+	h.orch.mu.Lock()
+	retiring := len(h.orch.retiringAgents)
+	h.orch.mu.Unlock()
+	if retiring != 0 {
+		t.Fatalf("retiring marks must be released after a failed retire, got %d", retiring)
+	}
+}
+
+// TestDriverLostRecovery_RetiringHeldThroughCommit proves the retiring mark stays set while the
+// retire commit runs, so a recovery cannot start between prepare and commit.
+func TestDriverLostRecovery_RetiringHeldThroughCommit(t *testing.T) {
+	ParallelTest(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	h := newAutoRetryHarness(t, "", func(c *Config) {
+		c.AsyncSnapshotRetryBase = time.Hour
+		c.AsyncSnapshotRetryMax = time.Hour
+	})
+	const agentID = "agt_retiring_commit"
+	if _, err := h.orch.SpawnManagedAgent(ctx, SpawnRequest{
+		ID: agentID, SpecRef: "remote-worker", WorkDir: h.hostRepo, Prompt: "p",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.orch.ReconcileOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitAutoRetryCond(t, 20*time.Second, "turn done", func() bool {
+		d, err := h.ds.GetAgentDetail(agentID)
+		return err == nil && len(d.Tasks) > 0
+	})
+	var heldDuringCommit int
+	_, err := h.orch.RetireAgentWithCommit(ctx, agentID, store.RetireRejectIfActive, func(p store.RetireChildPolicy) (store.Agent, error) {
+		h.orch.mu.Lock()
+		heldDuringCommit = h.orch.retiringAgents[agentID]
+		h.orch.mu.Unlock()
+		return h.ds.RetireAgent(agentID, p, h.now())
+	})
+	if err != nil {
+		t.Fatalf("retire: %v", err)
+	}
+	if heldDuringCommit != 1 {
+		t.Fatalf("retiring mark must be held through the commit, got %d", heldDuringCommit)
+	}
+	h.orch.mu.Lock()
+	left := len(h.orch.retiringAgents)
+	h.orch.mu.Unlock()
+	if left != 0 {
+		t.Fatalf("retiring marks must be released after commit, got %d", left)
+	}
+}

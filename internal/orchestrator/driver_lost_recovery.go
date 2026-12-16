@@ -177,15 +177,75 @@ type snapshotRecoveryHandle struct {
 // cancelAndWaitSnapshotRecovery cancels agentID's driver-lost snapshot recovery (if any)
 // and blocks until it has fully stopped. It must be called WITHOUT holding
 // agentReconcileLock (the recovery takes that lock).
-func (o *Orchestrator) cancelAndWaitSnapshotRecovery(agentID string) {
+// It reports whether a recovery was actually cancelled.
+func (o *Orchestrator) cancelAndWaitSnapshotRecovery(agentID string) bool {
 	o.mu.Lock()
 	h := o.snapshotRecoveries[strings.TrimSpace(agentID)]
 	o.mu.Unlock()
 	if h == nil {
-		return
+		return false
 	}
 	h.cancel()
 	<-h.done
+	return true
+}
+
+// retireHold marks a retire set as retiring (so no driver-lost recovery can start behind the
+// cancel) and remembers which in-flight recoveries the retire cancelled, so a retire that
+// fails closed can put them back.
+type retireHold struct {
+	ids       []string
+	cancelled []string
+}
+
+// acquireRetireHold marks ids retiring and cancels+waits any in-flight recovery for them.
+func (o *Orchestrator) acquireRetireHold(ids []string) *retireHold {
+	h := &retireHold{ids: ids}
+	o.mu.Lock()
+	if o.retiringAgents == nil {
+		o.retiringAgents = make(map[string]int)
+	}
+	for _, id := range ids {
+		o.retiringAgents[id]++
+	}
+	o.mu.Unlock()
+	for _, id := range ids {
+		if o.cancelAndWaitSnapshotRecovery(id) {
+			h.cancelled = append(h.cancelled, id)
+		}
+	}
+	return h
+}
+
+// releaseRetireHold clears the retiring marks. When restart is true (the retire did not
+// commit), every recovery the retire cancelled is started again for agents that still need it.
+func (o *Orchestrator) releaseRetireHold(h *retireHold, restart bool) {
+	if h == nil {
+		return
+	}
+	o.mu.Lock()
+	for _, id := range h.ids {
+		if o.retiringAgents[id] <= 1 {
+			delete(o.retiringAgents, id)
+		} else {
+			o.retiringAgents[id]--
+		}
+	}
+	o.mu.Unlock()
+	if !restart {
+		return
+	}
+	for _, id := range h.cancelled {
+		agt, err := o.cfg.Store.GetAgent(id)
+		if err != nil || agt.State == store.AgentStateRetired {
+			continue
+		}
+		env, isRemote, eerr := o.agentRemoteEnv(id)
+		if eerr != nil || !isRemote {
+			continue
+		}
+		o.startDriverLostSnapshotRecovery(agt, env, env.DriverName)
+	}
 }
 
 func (o *Orchestrator) runDriverLostSnapshotRecovery(ctx context.Context, h *snapshotRecoveryHandle, agentID, driverName string) {

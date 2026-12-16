@@ -153,3 +153,76 @@ func TestRemoteModeB_WTPreRemoveSleepingAgent(t *testing.T) {
 		})
 	}
 }
+
+// blockSleepingAgent parks a sleeping agent on a block of the given kind, as a failed launch
+// (launch_failed) or a failed snapshot (snapshot_failed) would.
+func blockSleepingAgent(t *testing.T, h *modeBTestHarness, aid, kind string) {
+	t.Helper()
+	fence, ok := h.orch.Leader().Fence()
+	if !ok {
+		t.Fatal("missing leader fence")
+	}
+	if err := h.ds.CommitTurnOutcome(fence, store.CommitTurnOutcomeReq{
+		AgentID:            aid,
+		State:              store.AgentStateSleeping,
+		Blocked:            true,
+		BlockedKind:        kind,
+		BlockedPayloadJSON: `{"kind":"` + kind + `"}`,
+		BlockedAt:          time.Now().UTC(),
+	}, time.Now().UTC()); err != nil {
+		t.Fatalf("CommitTurnOutcome(block %s): %v", kind, err)
+	}
+}
+
+// An agent whose launch attempts were exhausted (launch_failed) holds nothing trusted that is
+// newer than its last verified snapshots: clean retire must succeed without a live executor,
+// exactly like the plain sleeping case.
+func TestRemoteModeB_RetireLaunchFailedSleepingCleanAgent(t *testing.T) {
+	orchestrator.ParallelTest(t)
+	h, aid := newSleepingModeBAgent(t, true)
+	blockSleepingAgent(t, h, aid, "launch_failed")
+	if _, err := h.orch.RetireAgent(h.ctx, aid, store.RetireRejectIfActive); err != nil {
+		t.Fatalf("retire of clean launch_failed sleeping agent: %v", err)
+	}
+	if a, err := h.ds.GetAgent(aid); err != nil || a.State != store.AgentStateRetired {
+		t.Fatalf("expected retired, got %+v err=%v", a, err)
+	}
+}
+
+// Only launch_failed is provably clean; other blocks, and a launch_failed agent whose snapshots
+// are degraded or unverified, still fail closed with the discard hint.
+func TestRemoteModeB_RetireBlockedSleepingStillFailsClosed(t *testing.T) {
+	orchestrator.ParallelTest(t)
+	for _, tc := range []string{"snapshot_failed", "launch_failed_degraded", "launch_failed_unverified"} {
+		t.Run(tc, func(t *testing.T) {
+			h, aid := newSleepingModeBAgent(t, true)
+			env, _ := h.ds.GetAgentEnvironment(aid)
+			fence, _ := h.orch.Leader().Fence()
+			now := time.Now().UTC()
+			switch tc {
+			case "snapshot_failed":
+				blockSleepingAgent(t, h, aid, "snapshot_failed")
+			case "launch_failed_degraded":
+				blockSleepingAgent(t, h, aid, "launch_failed")
+				if err := h.ds.UpdateEnvironmentBindingFenced(fence, env.ID, env.SandboxID, env.RemoteRef, "degraded", "boom", now); err != nil {
+					t.Fatal(err)
+				}
+			case "launch_failed_unverified":
+				blockSleepingAgent(t, h, aid, "launch_failed")
+				if err := h.ds.UpdateEnvironmentLastSnapshot(fence, env.ID, "snap_does_not_exist", now); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, err := h.orch.RetireAgent(h.ctx, aid, store.RetireRejectIfActive)
+			if err == nil {
+				t.Fatalf("%s: retire must fail closed", tc)
+			}
+			if !errors.Is(err, orchestrator.ErrUnsnapshottedWork) {
+				t.Fatalf("%s: want ErrUnsnapshottedWork with the discard hint, got %v", tc, err)
+			}
+			if a, gerr := h.ds.GetAgent(aid); gerr != nil || a.State == store.AgentStateRetired {
+				t.Fatalf("%s: agent must not be retired, got %+v err=%v", tc, a, gerr)
+			}
+		})
+	}
+}

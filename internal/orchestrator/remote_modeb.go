@@ -3573,16 +3573,27 @@ func (o *Orchestrator) verifyRemoteAgentSnapshots(ctx context.Context, agentID s
 
 // sleepingModeBSnapshotsClean reports whether a remote Mode B agent is Sleeping with no pending
 // or degraded snapshot state and a verified latest workspace + harness-home snapshot, i.e. no
-// newer workspace state can exist to capture before destroying its sandbox.
+// newer workspace state can exist to capture before destroying its sandbox. A launch_failed
+// block does not change that: the agent holds nothing trusted that is newer than its last
+// verified snapshots (pre-turn setup-script output is reproducible and is dropped on retire, and
+// an integrity-tamper launch failure is by design not preserved). Every other block kind (for
+// example snapshot_failed) still fails closed.
 func (o *Orchestrator) sleepingModeBSnapshotsClean(ctx context.Context, agent store.Agent, env store.Environment) bool {
 	cur, err := o.cfg.Store.GetAgent(agent.ID)
 	if err != nil || cur.State != store.AgentStateSleeping {
 		return false
 	}
+	// Judge the environment as it is now, not the caller's possibly stale copy; fail closed if
+	// it cannot be re-read.
+	detail, derr := o.cfg.Store.GetAgentDetail(agent.ID)
+	if derr != nil || detail.Environment == nil {
+		return false
+	}
+	env = *detail.Environment
 	if env.SnapshotPending || env.WorkLost || env.State == "degraded" || env.State == "reap_pending" {
 		return false
 	}
-	if o.HasPendingRemoteSnapshot(agent.ID) || cur.Blocked {
+	if o.HasPendingRemoteSnapshot(agent.ID) || (cur.Blocked && cur.BlockedKind != "launch_failed") {
 		return false
 	}
 	return o.verifyRemoteAgentSnapshots(ctx, agent.ID, env)
