@@ -184,7 +184,10 @@ func CompilePolicyForWorkDir(p adapter.PolicyProfile, workDir string) (CompiledP
 // `opencode run` evaluates `permissions[]` directly from opencode.json, so this embeds the
 // compiled session permissions (tool allow/deny, MCP boundaries, and workspace_policy
 // ro_paths/denied_paths) directly into the config document. When providerBaseURL is non-empty,
-// it configures providers.<providerID>.settings.baseURL (never forwarding host daemon defaults).
+// it configures providers.<providerID>.settings.baseURL (never forwarding host daemon defaults)
+// and registers the session model ID under providers.<providerID>.models so an ID that is not in
+// opencode's built-in catalog (a custom model served by the gateway) is accepted instead of
+// failing with "Model unavailable".
 func CompilePolicyForRemoteRun(p adapter.PolicyProfile, workDir, providerID, providerBaseURL string) (CompiledPolicy, error) {
 	return compilePolicyInternal(p, workDir, true, providerID, providerBaseURL)
 }
@@ -231,7 +234,7 @@ func compilePolicyInternal(p adapter.PolicyProfile, workDir string, embedSession
 	}
 
 	if pid := strings.TrimSpace(providerID); pid != "" && strings.TrimSpace(providerBaseURL) != "" {
-		providers = applyRemoteProviderBaseURL(providers, pid, strings.TrimSpace(providerBaseURL))
+		providers = applyRemoteProviderBaseURL(providers, pid, strings.TrimSpace(providerBaseURL), remoteSessionModelID(p.Model))
 	}
 
 	doc := opencodeConfigDoc{
@@ -260,7 +263,20 @@ func compilePolicyInternal(p adapter.PolicyProfile, workDir string, embedSession
 	}, nil
 }
 
-func applyRemoteProviderBaseURL(existing map[string]any, providerID, baseURL string) map[string]any {
+// remoteSessionModelID returns the bare model ID from a "provider/model[#variant]" reference
+// (or a bare "model[#variant]"), or "" when none is present.
+func remoteSessionModelID(model string) string {
+	id := strings.TrimSpace(model)
+	if _, rest, ok := strings.Cut(id, "/"); ok {
+		id = rest
+	}
+	if i := strings.Index(id, "#"); i >= 0 {
+		id = id[:i]
+	}
+	return strings.TrimSpace(id)
+}
+
+func applyRemoteProviderBaseURL(existing map[string]any, providerID, baseURL, modelID string) map[string]any {
 	out := make(map[string]any, len(existing)+1)
 	for k, v := range existing {
 		out[k] = v
@@ -284,6 +300,22 @@ func applyRemoteProviderBaseURL(existing map[string]any, providerID, baseURL str
 		}
 	}
 	provDoc["settings"] = settings
+	if modelID != "" {
+		// opencode rejects a model ID missing from its catalog ("Model unavailable"). An empty
+		// entry registers a custom ID with defaults and merges into (does not replace) a
+		// built-in entry, so catalog capabilities are preserved. Never overwrite an entry that
+		// settings_json already defines.
+		models := map[string]any{}
+		if prevModels, ok := provDoc["models"].(map[string]any); ok {
+			for k, v := range prevModels {
+				models[k] = v
+			}
+		}
+		if _, exists := models[modelID]; !exists {
+			models[modelID] = map[string]any{}
+		}
+		provDoc["models"] = models
+	}
 	out[providerID] = provDoc
 	return out
 }

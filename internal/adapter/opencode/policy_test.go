@@ -353,3 +353,90 @@ func TestCompilePolicyForWorkDirWorkspacePolicyRulesAndStripConfig(t *testing.T)
 		t.Fatalf("expected error on malformed workspace_policy")
 	}
 }
+
+func compileRemoteProviders(t *testing.T, model, settingsJSON, providerID, baseURL string) map[string]map[string]any {
+	t.Helper()
+	cp, err := CompilePolicyForRemoteRun(adapter.PolicyProfile{
+		Model:          model,
+		PermissionMode: "bypassPermissions",
+		SettingsJSON:   settingsJSON,
+	}, "/workspace", providerID, baseURL)
+	if err != nil {
+		t.Fatalf("CompilePolicyForRemoteRun: %v", err)
+	}
+	var doc struct {
+		Providers map[string]map[string]any `json:"providers"`
+	}
+	if err := json.Unmarshal(cp.ConfigJSON, &doc); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	return doc.Providers
+}
+
+func TestCompilePolicyForRemoteRunRegistersCustomModel(t *testing.T) {
+	cases := []struct {
+		provider, model, wantID string
+	}{
+		{"openai", "openai/custom-gateway-model-1", "custom-gateway-model-1"},
+		{"anthropic", "anthropic/custom-gateway-model-1", "custom-gateway-model-1"},
+		{"google", "google/custom-gateway-model-1", "custom-gateway-model-1"},
+		{"openai", "openai/custom-gateway-model-1#high", "custom-gateway-model-1"},
+		{"openai", "custom-gateway-model-1", "custom-gateway-model-1"},
+		{"openrouter", "openrouter/vendor/custom-gateway-model-1", "vendor/custom-gateway-model-1"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.model, func(t *testing.T) {
+			provs := compileRemoteProviders(t, tc.model, "", tc.provider, "https://gateway.example.test")
+			models, _ := provs[tc.provider]["models"].(map[string]any)
+			if _, ok := models[tc.wantID]; !ok {
+				t.Fatalf("model %q not registered under providers.%s.models: %+v", tc.wantID, tc.provider, provs[tc.provider])
+			}
+			if _, ok := provs[tc.provider]["settings"].(map[string]any); !ok {
+				t.Fatalf("settings missing: %+v", provs[tc.provider])
+			}
+		})
+	}
+}
+
+func TestCompilePolicyForRemoteRunKeepsExistingModelDefinitions(t *testing.T) {
+	settings := `{"providers":{"openai":{"models":{"custom-gateway-model-1":{"name":"Keep Me","limit":{"context":1234}},"other-model":{"name":"Other"}}}}}`
+	provs := compileRemoteProviders(t, "openai/custom-gateway-model-1", settings, "openai", "https://gateway.example.test")
+	models, _ := provs["openai"]["models"].(map[string]any)
+	got, _ := models["custom-gateway-model-1"].(map[string]any)
+	if got["name"] != "Keep Me" {
+		t.Fatalf("existing model definition was clobbered: %+v", models)
+	}
+	if _, ok := models["other-model"]; !ok {
+		t.Fatalf("sibling model dropped: %+v", models)
+	}
+
+	// A different session model is added alongside, leaving existing entries untouched.
+	provs = compileRemoteProviders(t, "openai/custom-gateway-model-2", settings, "openai", "https://gateway.example.test")
+	models, _ = provs["openai"]["models"].(map[string]any)
+	if len(models) != 3 {
+		t.Fatalf("expected 3 models, got %+v", models)
+	}
+	if m, _ := models["custom-gateway-model-1"].(map[string]any); m["name"] != "Keep Me" {
+		t.Fatalf("existing model definition changed: %+v", models)
+	}
+}
+
+func TestCompilePolicyForRemoteRunNoModelRegistrationWithoutBaseURL(t *testing.T) {
+	provs := compileRemoteProviders(t, "openai/custom-gateway-model-1", "", "openai", "")
+	if _, ok := provs["openai"]; ok {
+		t.Fatalf("no provider block expected without provider base URL: %+v", provs)
+	}
+	provs = compileRemoteProviders(t, "", "", "openai", "https://gateway.example.test")
+	if _, ok := provs["openai"]["models"]; ok {
+		t.Fatalf("no models expected for an empty model: %+v", provs["openai"])
+	}
+
+	// Local (non-remote) compile never registers models.
+	cp, err := CompilePolicy(adapter.PolicyProfile{Model: "openai/custom-gateway-model-1", PermissionMode: "bypassPermissions"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(cp.ConfigJSON), "custom-gateway-model-1") {
+		t.Fatalf("local compile leaked model registration: %s", cp.ConfigJSON)
+	}
+}
