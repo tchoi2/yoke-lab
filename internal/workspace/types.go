@@ -135,6 +135,12 @@ type MaterializeReq struct {
 	// ".git" is NEVER ignored from `.git/` internals checks even if listed here.
 	IgnoreInternalDirs []string `json:"ignore_internal_dirs,omitempty"`
 
+	// SnapshotIgnore lists directories excluded from snapshots. An entry without "/" matches a
+	// directory of that name at any depth; an entry containing "/" is anchored at the workspace
+	// root. Entries that match a path tracked in the baseline HEAD are dropped (with a warning)
+	// so tracked source is never silently excluded.
+	SnapshotIgnore []string `json:"snapshot_ignore,omitempty"`
+
 	// Policy is the compiled Layer 4 PathPolicy bound immutably to this workspace
 	// at Materialize time. Must be non-empty unless AllowEmptyPolicyForTesting is set.
 	Policy PathPolicy `json:"policy"`

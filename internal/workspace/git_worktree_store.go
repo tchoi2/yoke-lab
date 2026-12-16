@@ -95,6 +95,8 @@ type snapshotRecord struct {
 	allTreePaths            []string
 	forbiddenGitPaths       map[string]string
 	forbiddenBackslashPaths map[string]string
+	// pinned marks a snapshot used as an export/promote candidate; retention never prunes it.
+	pinned bool
 }
 
 // GitWorktreeStore is the local Contract C3 WorkspaceStore backend using git
@@ -434,6 +436,7 @@ func (s *GitWorktreeStore) Materialize(ctx context.Context, req MaterializeReq) 
 	if len(req.IgnoreInternalDirs) == 0 && len(s.cfg.DefaultIgnoreInternalDirs) > 0 {
 		ignoreDirs = normalizeIgnoreDirs(s.cfg.DefaultIgnoreInternalDirs)
 	}
+	ignoreDirs, ignoreWarnings := mergeSnapshotIgnore(ctx, absWorktree, ignoreDirs, req.SnapshotIgnore)
 
 	// Post-checkout / attach restore hardening on disk (device nodes, FIFOs, escaping symlinks).
 	if err := validateWorktreeOnDisk(absWorktree, canonWorktree, ignoreDirs); err != nil {
@@ -567,6 +570,7 @@ func (s *GitWorktreeStore) Materialize(ctx context.Context, req MaterializeReq) 
 		BoundPolicy:    boundPol,
 		BoundSpecHash:  boundSpecHash,
 		CreatedAt:      now,
+		Warnings:       ignoreWarnings,
 	}, nil
 }
 
@@ -1270,6 +1274,7 @@ func (s *GitWorktreeStore) ExportGit(ctx context.Context, req ExportGitReq) (Exp
 		s.emitPromoteRejected(req.EventSink, diffRep, req.EventMeta)
 		return res, fmt.Errorf("%w: %d violation(s)", ErrPromotionRejected, len(diffRep.Violations))
 	}
+	s.markSnapshotPinned(diffRep.CandidateSnapshotID)
 	if !req.AllowHarnessConfig {
 		var hcPaths []string
 		for _, ch := range diffRep.Changes {
@@ -2979,11 +2984,100 @@ func shouldIgnoreInternalDir(rel string, ignoreDirs []string) bool {
 		return true
 	}
 	for _, d := range ignoreDirs {
+		if name, ok := strings.CutPrefix(d, anyDepthPrefix); ok {
+			if rel == name || strings.HasPrefix(rel, name+"/") ||
+				strings.HasSuffix(rel, "/"+name) || strings.Contains(rel, "/"+name+"/") {
+				return true
+			}
+			continue
+		}
 		if rel == d || strings.HasPrefix(rel, d+"/") {
 			return true
 		}
 	}
 	return false
+}
+
+// anyDepthPrefix marks a snapshot-ignore entry that matches a directory name at any depth.
+const anyDepthPrefix = "**/"
+
+// encodeSnapshotIgnore converts user-facing snapshot ignore entries into internal ignore
+// entries: a bare name becomes an any-depth entry, a path containing "/" stays root-anchored.
+// Entries that are unsafe (absolute, traversal, wildcard, .git) are dropped.
+func encodeSnapshotIgnore(raw []string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, r := range raw {
+		p := strings.TrimSpace(strings.ReplaceAll(r, "\\", "/"))
+		if p == "" || strings.HasPrefix(p, "/") || strings.ContainsAny(p, "*?[") {
+			continue
+		}
+		p = path.Clean(p)
+		p = strings.TrimSuffix(strings.TrimPrefix(p, "./"), "/")
+		if p == "" || p == "." || p == ".." || strings.HasPrefix(p, "../") || IsGitInternalPath(p) {
+			continue
+		}
+		if !strings.Contains(p, "/") {
+			p = anyDepthPrefix + p
+		}
+		if !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// driverIgnoreDirs returns the ignore entries understood by remote sandbox drivers
+// (root-anchored paths). Any-depth entries are sent in their root form; nested matches are
+// filtered host-side after download.
+func driverIgnoreDirs(dirs []string) []string {
+	if len(dirs) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(dirs))
+	for _, d := range dirs {
+		if name, ok := strings.CutPrefix(d, anyDepthPrefix); ok {
+			out = append(out, name)
+			continue
+		}
+		out = append(out, d)
+	}
+	return out
+}
+
+// mergeSnapshotIgnore appends encoded snapshot-ignore entries to base, dropping (with a
+// warning) every entry that matches a path tracked in the worktree HEAD.
+func mergeSnapshotIgnore(ctx context.Context, worktree string, base, snapshotIgnore []string) ([]string, []string) {
+	enc := encodeSnapshotIgnore(snapshotIgnore)
+	if len(enc) == 0 {
+		return base, nil
+	}
+	var tracked []string
+	if out, err := runGit(ctx, worktree, nil, nil, "ls-tree", "-r", "--name-only", "-z", "HEAD"); err == nil {
+		for _, t := range strings.Split(string(out), "\x00") {
+			if t != "" {
+				tracked = append(tracked, t)
+			}
+		}
+	}
+	merged := append([]string(nil), base...)
+	var warnings []string
+	for _, e := range enc {
+		conflict := ""
+		for _, t := range tracked {
+			if shouldIgnoreInternalDir(t, []string{e}) {
+				conflict = t
+				break
+			}
+		}
+		if conflict != "" {
+			warnings = append(warnings, fmt.Sprintf("snapshot ignore %q not applied: tracked path %q matches it", strings.TrimPrefix(e, anyDepthPrefix), conflict))
+			continue
+		}
+		merged = append(merged, e)
+	}
+	return merged, warnings
 }
 
 func sortChanges(changes []FileChange) {

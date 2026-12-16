@@ -87,6 +87,7 @@ type persistedSnapshotRecord struct {
 	AllTreePaths            []string               `json:"all_tree_paths,omitempty"`
 	ForbiddenGitPaths       map[string]string      `json:"forbidden_git_paths,omitempty"`
 	ForbiddenBackslashPaths map[string]string      `json:"forbidden_backslash_paths,omitempty"`
+	Pinned                  bool                   `json:"pinned,omitempty"`
 }
 
 type persistedWorkspaceManifest struct {
@@ -2208,6 +2209,7 @@ func toPersistedSnapshot(rec *snapshotRecord) persistedSnapshotRecord {
 		AllTreePaths:            append([]string(nil), rec.allTreePaths...),
 		ForbiddenGitPaths:       copyStringMap(rec.forbiddenGitPaths),
 		ForbiddenBackslashPaths: copyStringMap(rec.forbiddenBackslashPaths),
+		Pinned:                  rec.pinned,
 	}
 	if rec.gitInternals != nil {
 		entries := make(map[string]persistedGitInternalEntry, len(rec.gitInternals.Entries))
@@ -2238,6 +2240,7 @@ func fromPersistedSnapshot(ps persistedSnapshotRecord) *snapshotRecord {
 		allTreePaths:            append([]string(nil), ps.AllTreePaths...),
 		forbiddenGitPaths:       copyStringMap(ps.ForbiddenGitPaths),
 		forbiddenBackslashPaths: copyStringMap(ps.ForbiddenBackslashPaths),
+		pinned:                  ps.Pinned,
 	}
 	if ps.GitInternals != nil {
 		entries := make(map[string]gitInternalEntry, len(ps.GitInternals.Entries))

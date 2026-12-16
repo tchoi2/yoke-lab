@@ -187,6 +187,8 @@ if "MULTISTEP_COST:" in prompt:
 
 for line in prompt.splitlines():
     line = line.strip()
+    # Multi-message batches are coalesced as "[n] body"; drop the index prefix.
+    line = __import__("re").sub(r"^\[\d+\] ", "", line)
     if line.startswith("WRITE:"):
         _, fname, content = line.split(":", 2)
         with open(fname, "w") as f:

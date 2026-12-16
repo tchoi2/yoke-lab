@@ -134,6 +134,9 @@ type liveRemoteSandbox struct {
 	priorPolicies               []remotePolicyPosture
 	recycleRequired             bool
 	recycleReason               string
+	// wakeNotice is the one-shot context notice delivered on the first turn after this
+	// sandbox was recreated from a workspace snapshot (guarded by Orchestrator.mu).
+	wakeNotice string
 }
 
 type remoteReapBackoff struct {
@@ -1544,6 +1547,8 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 	}
 	isModeB := o.isRemoteModeBHarness(agent.Harness)
 	pathPol := buildWorkspacePathPolicy(detail.Mount)
+	execSpec := o.executionSpecFor(agent)
+	snapshotIgnore := execSpec.Snapshot.EffectiveIgnore()
 
 	// Fix #8b: re-check denied_paths against the driver's current path_policy and current
 	// allow_unenforced_denied_paths config opt-in on EVERY wake / new sandbox creation!
@@ -1937,6 +1942,8 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 			Policy:      pathPol,
 			SpecHash:    specHash,
 			Fence:       wsFence,
+
+			SnapshotIgnore: snapshotIgnore,
 		})
 		if perr != nil {
 			wrapped := fmt.Errorf("materialize remote workspace %q: %w", env.WorkspaceID, perr)
@@ -2171,8 +2178,27 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 		remoteWorkDir = resolveRemoteWorkDir(ctx, remoteExec)
 	}
 
+	// Declared per-agent setup script: runs on every fresh create and rehydrate, before the
+	// harness starts, and fails closed (the new sandbox is torn down) on any failure.
+	setupRan := false
+	if strings.TrimSpace(execSpec.Sandbox.SetupScript) != "" {
+		o.emitLifecyclePhase(agent.ID, PhaseHydrating, "running sandbox setup script", agent.State, "hydrating", env.LastSnapshotID)
+		ran, serr := o.runRemoteSetupScript(ctx, agent, remoteExec, inst.SandboxID, execSpec.Sandbox, prepReh != nil)
+		if serr != nil {
+			cleanupNewSandbox(serr.Error())
+			o.emitLifecyclePhase(agent.ID, PhaseError, serr.Error(), agent.State, "error", env.LastSnapshotID)
+			return nil, serr
+		}
+		setupRan = ran
+	}
+	wakeNotice := ""
+	if prepReh != nil {
+		wakeNotice = buildWakeNotice(snapshotIgnore, setupRan)
+	}
+
 	remoteRef := firstNonEmpty(strings.TrimSpace(inst.RemoteRef), inst.SandboxID)
 	live := &liveRemoteSandbox{
+		wakeNotice:                  wakeNotice,
 		driverName:                  entry.name,
 		envID:                       env.ID,
 		workspaceID:                 env.WorkspaceID,
@@ -2273,6 +2299,9 @@ func (o *Orchestrator) snapshotRemoteTurnBoundary(
 		live.lastSnapshotID = snap.SnapshotID
 	}
 	o.mu.Unlock()
+	pruneEnv := env
+	pruneEnv.LastSnapshotID = snap.SnapshotID
+	o.pruneRemoteSnapshots(ctx, agentID, pruneEnv)
 	return snap, nil
 }
 

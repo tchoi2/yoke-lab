@@ -1368,6 +1368,9 @@ func (o *Orchestrator) recoverLocalWorkspaceOnCrash(
 		Policy:         buildWorkspacePathPolicy(detail.Mount),
 		SpecHash:       strings.TrimSpace(detail.Agent.SpecPin),
 		Fence:          workspace.FromLeaderFence(fence),
+		// Local workspaces attach the operator checkout, so only explicitly declared
+		// execution.snapshot.ignore entries apply (built-in defaults are remote-only).
+		SnapshotIgnore: o.executionSpecFor(detail.Agent).Snapshot.Ignore,
 	}
 
 	verifySnap := func(snapID string) error {

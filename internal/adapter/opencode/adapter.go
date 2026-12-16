@@ -1732,6 +1732,64 @@ func (a *Adapter) AttachPTY(ctx context.Context, req adapter.AttachPTYReq) error
 	return a.cfg.PTYRunner(ptyCtx, cmd, req)
 }
 
+// ptyCmdTemplate captures every caller-configured exec.Cmd field that must survive the
+// rebuild of a command after a transient ETXTBSY start failure (a started or failed
+// exec.Cmd cannot be reused).
+type ptyCmdTemplate struct {
+	path        string
+	args        []string
+	dir         string
+	env         []string
+	stdin       io.Reader
+	stdout      io.Writer
+	stderr      io.Writer
+	extraFiles  []*os.File
+	sysProcAttr *syscall.SysProcAttr
+	waitDelay   time.Duration
+}
+
+func snapshotPTYCmd(cmd *exec.Cmd) ptyCmdTemplate {
+	t := ptyCmdTemplate{
+		path:        cmd.Path,
+		dir:         cmd.Dir,
+		env:         cmd.Env,
+		stdin:       cmd.Stdin,
+		stdout:      cmd.Stdout,
+		stderr:      cmd.Stderr,
+		extraFiles:  append([]*os.File(nil), cmd.ExtraFiles...),
+		sysProcAttr: cmd.SysProcAttr,
+		waitDelay:   cmd.WaitDelay,
+	}
+	if len(cmd.Args) > 1 {
+		t.args = append([]string(nil), cmd.Args[1:]...)
+	}
+	return t
+}
+
+// rebuild returns a fresh exec.Cmd with the captured configuration. A caller-set Cancel is
+// deliberately not carried over: it is bound to the old, never-started command (its Process is
+// nil), so the process-group cancel bound to the new command is always installed instead.
+func (t ptyCmdTemplate) rebuild(ctx context.Context) *exec.Cmd {
+	c := exec.CommandContext(ctx, t.path, t.args...)
+	c.Dir = t.dir
+	c.Env = t.env
+	c.Stdin = t.stdin
+	c.Stdout = t.stdout
+	c.Stderr = t.stderr
+	if len(t.extraFiles) > 0 {
+		c.ExtraFiles = append([]*os.File(nil), t.extraFiles...)
+	}
+	configureCmdProcessGroupCancel(c)
+	if t.sysProcAttr != nil {
+		cp := *t.sysProcAttr
+		c.SysProcAttr = &cp
+	}
+	if t.waitDelay > 0 {
+		c.WaitDelay = t.waitDelay
+	}
+	return c
+}
+
 func (a *Adapter) defaultPTYRunner(pctx context.Context, cmd *exec.Cmd, req adapter.AttachPTYReq) error {
 	if pctx == nil {
 		pctx = context.Background()
@@ -1746,38 +1804,13 @@ func (a *Adapter) defaultPTYRunner(pctx context.Context, cmd *exec.Cmd, req adap
 		cmd.Stderr = req.Stderr
 	}
 
-	origPath := cmd.Path
-	var origArgs []string
-	if len(cmd.Args) > 1 {
-		origArgs = append([]string(nil), cmd.Args[1:]...)
-	}
-	origDir := cmd.Dir
-	origEnv := cmd.Env
-	origStdin := cmd.Stdin
-	origStdout := cmd.Stdout
-	origStderr := cmd.Stderr
-	origSysProcAttr := cmd.SysProcAttr
-	origWaitDelay := cmd.WaitDelay
+	tmpl := snapshotPTYCmd(cmd)
 
 	startedCmd := cmd
 	attempt := 0
 	if err := sandboxdriver.RetryStartOnETXTBSY(pctx, func() error {
 		if attempt > 0 {
-			c := exec.CommandContext(pctx, origPath, origArgs...)
-			c.Dir = origDir
-			c.Env = origEnv
-			c.Stdin = origStdin
-			c.Stdout = origStdout
-			c.Stderr = origStderr
-			configureCmdProcessGroupCancel(c)
-			if origSysProcAttr != nil {
-				cp := *origSysProcAttr
-				c.SysProcAttr = &cp
-			}
-			if origWaitDelay > 0 {
-				c.WaitDelay = origWaitDelay
-			}
-			startedCmd = c
+			startedCmd = tmpl.rebuild(pctx)
 		}
 		attempt++
 		return startedCmd.Start()

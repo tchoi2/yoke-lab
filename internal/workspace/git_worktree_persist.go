@@ -665,6 +665,7 @@ func (s *GitWorktreeStore) MaterializeLegacyFromHEAD(ctx context.Context, req Ma
 	if len(req.IgnoreInternalDirs) == 0 && len(s.cfg.DefaultIgnoreInternalDirs) > 0 {
 		ignoreDirs = normalizeIgnoreDirs(s.cfg.DefaultIgnoreInternalDirs)
 	}
+	ignoreDirs, _ = mergeSnapshotIgnore(ctx, absWorktree, ignoreDirs, req.SnapshotIgnore)
 	if err := validateWorktreeOnDisk(absWorktree, canonWorktree, ignoreDirs); err != nil {
 		return MountHandle{}, Snapshot{}, err
 	}

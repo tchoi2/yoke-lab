@@ -244,6 +244,8 @@ if "SLOW_SLEEP" in prompt:
 report_parts = []
 for line in prompt.splitlines():
     line = line.strip()
+    # Multi-message batches are coalesced as "[n] body"; drop the index prefix.
+    line = __import__("re").sub(r"^\[\d+\] ", "", line)
     if line.startswith("WRITE:"):
         _, fname, content = line.split(":", 2)
         full = os.path.join(os.getcwd(), fname)

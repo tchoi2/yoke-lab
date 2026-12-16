@@ -249,6 +249,9 @@ func (o *Orchestrator) ensureLocalWorkspaceAttachedLocked(ctx context.Context, f
 		Policy:         pathPol,
 		SpecHash:       strings.TrimSpace(detail.Agent.SpecPin),
 		Fence:          workspace.FromLeaderFence(fence),
+		// Local workspaces attach the operator checkout, so only explicitly declared
+		// execution.snapshot.ignore entries apply (built-in defaults are remote-only).
+		SnapshotIgnore: o.executionSpecFor(detail.Agent).Snapshot.Ignore,
 	})
 	if err != nil {
 		return store.Environment{}, false

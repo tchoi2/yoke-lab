@@ -407,7 +407,7 @@ func (b *GitBundleStore) captureRemoteTreeIncremental(
 	mResp, merr := mex.Manifest(ctx, executor.ManifestReq{
 		Paths:               paths,
 		IncludeGitInternals: true,
-		IgnoreDirs:          ws.ignoreInternalDirs,
+		IgnoreDirs:          driverIgnoreDirs(ws.ignoreInternalDirs),
 		MaxEntries:          maxEntries,
 	})
 	if merr != nil {
@@ -663,7 +663,7 @@ func (b *GitBundleStore) captureRemoteTreeIncremental(
 				Paths:               chunk,
 				AsGitBundle:         false,
 				IncludeGitInternals: false,
-				IgnoreDirs:          ws.ignoreInternalDirs,
+				IgnoreDirs:          driverIgnoreDirs(ws.ignoreInternalDirs),
 				MaxBytes:            remBudget,
 			})
 			if derr != nil {

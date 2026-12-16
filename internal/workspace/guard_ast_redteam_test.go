@@ -42,7 +42,7 @@ func TestRedTeam_GuardAST_Bypass_ElidedCompositeLitInSliceArrayMap(t *testing.T)
 	}
 
 	reqFromMap := map[int]MaterializeReq{
-		0: {"", "", "", "", "", false, nil, nil, PathPolicy{}, "", true, LeaseFence{}},
+		0: {"", "", "", "", "", false, nil, nil, nil, PathPolicy{}, "", true, LeaseFence{}},
 	}[0]
 	if !reqFromMap.AllowEmptyPolicyForTesting {
 		t.Fatalf("sanity check failed: map elided literal did not set AllowEmptyPolicyForTesting=true")
@@ -131,7 +131,7 @@ func TestRedTeam_GuardAST_Bypass_TypeAliasPositionalLiteral(t *testing.T) {
 	if !st.allowUnfenced {
 		t.Fatalf("sanity check failed: type alias GitWorktreeStoreConfig")
 	}
-	req := matReq{"", "", "", "", "", false, nil, nil, PathPolicy{}, "", true, LeaseFence{}}
+	req := matReq{"", "", "", "", "", false, nil, nil, nil, PathPolicy{}, "", true, LeaseFence{}}
 	if !req.AllowEmptyPolicyForTesting {
 		t.Fatalf("sanity check failed: type alias MaterializeReq")
 	}
@@ -421,9 +421,13 @@ func TestRedTeam_GuardAST_Bypass_StructConversionAndReflect(t *testing.T) {
 		t.Fatalf("sanity check failed: reflect Field(3) on GitWorktreeStoreConfig")
 	}
 	var req MaterializeReq
-	reflect.ValueOf(&req).Elem().Field(10).SetBool(true)
+	allowEmptyField, ok := reflect.TypeOf(req).FieldByName("AllowEmptyPolicyForTesting")
+	if !ok {
+		t.Fatalf("MaterializeReq.AllowEmptyPolicyForTesting field missing")
+	}
+	reflect.ValueOf(&req).Elem().Field(allowEmptyField.Index[0]).SetBool(true)
 	if !req.AllowEmptyPolicyForTesting {
-		t.Fatalf("sanity check failed: reflect Field(10) on MaterializeReq")
+		t.Fatalf("sanity check failed: reflect Field(%d) on MaterializeReq", allowEmptyField.Index[0])
 	}
 
 	cases := []struct {

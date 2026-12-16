@@ -648,6 +648,55 @@ func TruncateForkedSessionDBAtTurn(dstPath, dstSessionID string, atTurn int) err
 	return nil
 }
 
+// ListReferencedSnapshotIDs returns every workspace snapshot ID still referenced by durable
+// control-plane state for agentID: the environment's last snapshot, every turn checkpoint,
+// every rewind checkpoint (target, from, to, and pre-undo), and every task snapshot.
+// Snapshot retention must never prune an ID returned here.
+func (d *DaemonStore) ListReferencedSnapshotIDs(agentID string) ([]string, error) {
+	aid := strings.TrimSpace(agentID)
+	if aid == "" {
+		return nil, fmt.Errorf("list referenced snapshots: agent_id is required")
+	}
+	queries := []string{
+		`SELECT e.last_snapshot_id FROM environments e
+		   JOIN workspace_mounts m ON m.environment_id = e.id WHERE m.agent_id = ?1`,
+		`SELECT e.last_promoted_snapshot_id FROM environments e
+		   JOIN workspace_mounts m ON m.environment_id = e.id WHERE m.agent_id = ?1`,
+		`SELECT snapshot_id FROM agent_turn_checkpoints WHERE agent_id = ?1`,
+		`SELECT target_snapshot_id FROM agent_rewinds WHERE agent_id = ?1`,
+		`SELECT from_snapshot_id FROM agent_rewinds WHERE agent_id = ?1`,
+		`SELECT to_snapshot_id FROM agent_rewinds WHERE agent_id = ?1`,
+		`SELECT pre_undo_snapshot_id FROM agent_rewinds WHERE agent_id = ?1`,
+		`SELECT snapshot_id FROM tasks WHERE agent_id = ?1`,
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, q := range queries {
+		rows, err := d.db.Query(q, aid)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var id string
+			if serr := rows.Scan(&id); serr != nil {
+				_ = rows.Close()
+				return nil, serr
+			}
+			id = strings.TrimSpace(id)
+			if id != "" && !seen[id] {
+				seen[id] = true
+				out = append(out, id)
+			}
+		}
+		if rerr := rows.Err(); rerr != nil {
+			_ = rows.Close()
+			return nil, rerr
+		}
+		_ = rows.Close()
+	}
+	return out, nil
+}
+
 // BackfillTurnSnapshotFenced records a late-verified snapshot on the turn checkpoint and task
 // row of taskID that were committed without one (a turn whose boundary snapshot was
 // deferred by a transient driver loss), so /rewind can target that turn. It only fills

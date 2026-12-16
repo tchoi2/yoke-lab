@@ -1264,6 +1264,19 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 			Mode: adapter.ModeFollowUp, Urgency: adapter.UrgencyImmediate, Body: plan.seedEnvelope,
 		})
 	}
+	// One-shot wake notice, delivered as its own control_plane message (never spliced into a
+	// sender's body). It is peeked here and cleared only after RunTask has been invoked with it,
+	// so a turn that fails before dispatch does not lose it.
+	wakeNotice := ""
+	if isRemote {
+		wakeNotice = o.peekWakeNotice(liveRemote)
+	}
+	if wakeNotice != "" {
+		batch = append(batch, adapter.InboxMessage{
+			ID: "wake-notice:" + sessionID, SenderID: "control_plane",
+			Mode: adapter.ModeFollowUp, Urgency: adapter.UrgencyImmediate, Body: wakeNotice,
+		})
+	}
 	var promptParts []string
 	var inboxTaskIDs []string
 	seenTaskIDs := make(map[string]bool)
@@ -1350,6 +1363,9 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 	outcome, runErr := adp.RunTask(turnCtx, adapter.RunTaskReq{
 		AgentID: agent.ID, TaskID: taskID, SessionID: sessionID, InboxBatch: batch,
 	}, sink)
+	if wakeNotice != "" {
+		o.clearWakeNotice(liveRemote, wakeNotice)
+	}
 	if nsid := strings.TrimSpace(outcome.NativeSessionID); nsid != "" && nsid != wakeResp.NativeSessionID {
 		wakeResp.NativeSessionID = nsid
 		_ = o.cfg.Store.UpdateSessionNativeRef(curFence(), sessionID, nsid, o.now())

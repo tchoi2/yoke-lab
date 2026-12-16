@@ -1031,7 +1031,7 @@ func (b *GitBundleStore) downloadAndHashRemote(
 		Paths:               paths,
 		AsGitBundle:         false,
 		IncludeGitInternals: true,
-		IgnoreDirs:          ws.ignoreInternalDirs,
+		IgnoreDirs:          driverIgnoreDirs(ws.ignoreInternalDirs),
 		MaxBytes:            b.cfg.MaxDownloadBytes,
 	})
 	if err != nil {

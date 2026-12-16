@@ -92,6 +92,82 @@ type WorkspacePolicy struct {
 	DeniedPaths []string `toml:"denied_paths" json:"denied_paths,omitempty"`
 }
 
+const (
+	// DefaultSnapshotRetain is the number of verified snapshots kept per workspace
+	// when execution.snapshot.retain is unset.
+	DefaultSnapshotRetain = 20
+	// DefaultSetupTimeout bounds the declared sandbox setup script when
+	// execution.sandbox.setup_timeout is unset.
+	DefaultSetupTimeout = 10 * time.Minute
+	// MaxSetupTimeout is the Zone 1 ceiling for execution.sandbox.setup_timeout.
+	MaxSetupTimeout = time.Hour
+	// MaxSetupScriptBytes bounds execution.sandbox.setup_script.
+	MaxSetupScriptBytes = 16 * 1024
+)
+
+// DefaultSnapshotIgnore lists heavy, reproducible directories that are excluded from
+// workspace snapshots (at any depth) unless execution.snapshot.no_default_ignore is set.
+// Directories that commonly hold real source (target, build, dist) are opt-in only.
+var DefaultSnapshotIgnore = []string{"node_modules", ".venv"}
+
+// SnapshotPolicy declares which workspace paths are excluded from snapshots and
+// how many verified snapshots are retained per workspace.
+type SnapshotPolicy struct {
+	// Ignore lists directories excluded from snapshots. An entry without "/" matches a
+	// directory of that name at any depth; an entry with "/" is anchored at the workspace root.
+	Ignore []string `toml:"ignore" json:"ignore,omitempty"`
+	// NoDefaultIgnore disables DefaultSnapshotIgnore.
+	NoDefaultIgnore bool `toml:"no_default_ignore" json:"no_default_ignore,omitempty"`
+	// Retain is the number of newest verified snapshots kept per workspace
+	// (0 selects DefaultSnapshotRetain). Referenced snapshots are always kept.
+	Retain int `toml:"retain" json:"retain,omitempty"`
+}
+
+// EffectiveIgnore returns the deduplicated ignore list: defaults (unless disabled) plus Ignore.
+func (p SnapshotPolicy) EffectiveIgnore() []string {
+	var raw []string
+	if !p.NoDefaultIgnore {
+		raw = append(raw, DefaultSnapshotIgnore...)
+	}
+	raw = append(raw, p.Ignore...)
+	seen := make(map[string]bool, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, r := range raw {
+		r = strings.TrimSpace(r)
+		if r == "" || seen[r] {
+			continue
+		}
+		seen[r] = true
+		out = append(out, r)
+	}
+	return out
+}
+
+// EffectiveRetain returns Retain, or DefaultSnapshotRetain when unset.
+func (p SnapshotPolicy) EffectiveRetain() int {
+	if p.Retain <= 0 {
+		return DefaultSnapshotRetain
+	}
+	return p.Retain
+}
+
+// SandboxPolicy declares per-agent sandbox preparation for remote placement.
+type SandboxPolicy struct {
+	// SetupScript is a shell script run inside the remote workspace each time a sandbox is
+	// freshly created or rehydrated, before the harness starts.
+	SetupScript string `toml:"setup_script" json:"setup_script,omitempty"`
+	// SetupTimeout bounds SetupScript (Go duration; default DefaultSetupTimeout).
+	SetupTimeout string `toml:"setup_timeout" json:"setup_timeout,omitempty"`
+}
+
+// EffectiveSetupTimeout returns the parsed SetupTimeout or DefaultSetupTimeout.
+func (p SandboxPolicy) EffectiveSetupTimeout() time.Duration {
+	if d, err := time.ParseDuration(strings.TrimSpace(p.SetupTimeout)); err == nil && d > 0 {
+		return d
+	}
+	return DefaultSetupTimeout
+}
+
 // AgyExecutionPolicy declares agy-specific execution options.
 type AgyExecutionPolicy struct {
 	TrustWorkspaceExtensions bool     `toml:"trust_workspace_extensions" json:"trust_workspace_extensions,omitempty"`
@@ -112,6 +188,8 @@ type ExecutionContract struct {
 	BlockedRouting  BlockedRoutingPolicy `toml:"blocked_routing" json:"blocked_routing,omitempty"`
 	ContextPolicy   ContextPolicy        `toml:"context_policy" json:"context_policy,omitempty"`
 	WorkspacePolicy WorkspacePolicy      `toml:"workspace_policy" json:"workspace_policy,omitempty"`
+	Snapshot        SnapshotPolicy       `toml:"snapshot" json:"snapshot,omitempty"`
+	Sandbox         SandboxPolicy        `toml:"sandbox" json:"sandbox,omitempty"`
 	Agy             AgyExecutionPolicy   `toml:"agy" json:"agy,omitempty"`
 	Egress          string               `toml:"egress" json:"egress,omitempty"`
 	Capabilities    []string             `toml:"capabilities" json:"capabilities,omitempty"`
@@ -162,6 +240,7 @@ func (s AgentSpec) Clone() AgentSpec {
 	out.Execution.WorkspacePolicy.ROPaths = cloneStrings(s.Execution.WorkspacePolicy.ROPaths)
 	out.Execution.WorkspacePolicy.DeniedPaths = cloneStrings(s.Execution.WorkspacePolicy.DeniedPaths)
 	out.Execution.Agy.GatewayModels = cloneStrings(s.Execution.Agy.GatewayModels)
+	out.Execution.Snapshot.Ignore = cloneStrings(s.Execution.Snapshot.Ignore)
 	if s.ContextRecipe != nil {
 		out.ContextRecipe = make([]ContextSource, len(s.ContextRecipe))
 		copy(out.ContextRecipe, s.ContextRecipe)
@@ -294,6 +373,10 @@ func (s AgentSpec) Validate() error {
 		}
 	}
 
+	if err := validateSnapshotAndSandbox(exec); err != nil {
+		return err
+	}
+
 	cp := exec.ContextPolicy
 	if cp.ReportCapBytes != 0 && (cp.ReportCapBytes < MinReportCapBytes || cp.ReportCapBytes > MaxReportCapBytes) {
 		return fmt.Errorf("execution.context_policy.report_cap_bytes %d must be between %d and %d when set: %w",
@@ -339,6 +422,39 @@ func (s AgentSpec) Validate() error {
 	for i, src := range s.ContextRecipe {
 		if strings.TrimSpace(src.Source) == "" {
 			return fmt.Errorf("context_recipe[%d].source must not be empty: %w", i, ErrInvalidSpec)
+		}
+	}
+	return nil
+}
+
+func validateSnapshotAndSandbox(exec ExecutionContract) error {
+	if exec.Snapshot.Retain < 0 {
+		return fmt.Errorf("execution.snapshot.retain must be non-negative: %w", ErrInvalidSpec)
+	}
+	for _, ig := range exec.Snapshot.Ignore {
+		v := strings.TrimSpace(ig)
+		norm := strings.Trim(strings.ReplaceAll(v, "\\", "/"), "/")
+		if v == "" || norm == "" || norm == "." || norm == ".." || strings.HasPrefix(norm, "../") ||
+			strings.Contains(norm, "/../") || strings.HasPrefix(v, "/") || strings.ContainsAny(v, "*?[\x00") {
+			return fmt.Errorf("execution.snapshot.ignore entry %q must be a relative directory name or path without wildcards: %w", ig, ErrInvalidSpec)
+		}
+		first := strings.SplitN(norm, "/", 2)[0]
+		if strings.EqualFold(first, ".git") {
+			return fmt.Errorf("execution.snapshot.ignore entry %q must not target .git: %w", ig, ErrInvalidSpec)
+		}
+	}
+	if len(exec.Sandbox.SetupScript) > MaxSetupScriptBytes {
+		return fmt.Errorf("execution.sandbox.setup_script exceeds %d bytes: %w", MaxSetupScriptBytes, ErrInvalidSpec)
+	}
+	if strings.ContainsRune(exec.Sandbox.SetupScript, 0) {
+		return fmt.Errorf("execution.sandbox.setup_script contains a NUL byte: %w", ErrInvalidSpec)
+	}
+	if err := validateOptionalDuration("execution.sandbox.setup_timeout", exec.Sandbox.SetupTimeout); err != nil {
+		return err
+	}
+	if t := strings.TrimSpace(exec.Sandbox.SetupTimeout); t != "" && t != "0" {
+		if d, _ := time.ParseDuration(t); d > MaxSetupTimeout {
+			return fmt.Errorf("execution.sandbox.setup_timeout %q exceeds %s: %w", t, MaxSetupTimeout, ErrInvalidSpec)
 		}
 	}
 	return nil
