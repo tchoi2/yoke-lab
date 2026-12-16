@@ -86,3 +86,30 @@ func TestStressRemote_FakeDriverSmoke(t *testing.T) {
 	}
 	_ = os.Stdout
 }
+
+func TestPrivateTmuxSocketPathAndRemoval(t *testing.T) {
+	dir := t.TempDir()
+	env := []string{"TMUX_TMPDIR=" + dir}
+	const name = "yoke-stress-wt-run-1"
+	sockDir := filepath.Dir(privateTmuxSocketPath(env, name))
+	if err := os.MkdirAll(sockDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sock := privateTmuxSocketPath(env, name)
+	if err := os.WriteFile(sock, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	removePrivateTmuxSocket(env, name)
+	if _, err := os.Stat(sock); !os.IsNotExist(err) {
+		t.Fatalf("private socket must be removed, stat err=%v", err)
+	}
+	// Never removes a socket that is not one of this harness' private sockets.
+	other := filepath.Join(sockDir, "default")
+	if err := os.WriteFile(other, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	removePrivateTmuxSocket(env, "default")
+	if _, err := os.Stat(other); err != nil {
+		t.Fatalf("non-private socket must be left alone: %v", err)
+	}
+}

@@ -165,6 +165,7 @@ type Orchestrator struct {
 	consecutiveIntegrityFailures map[string]int
 	leaseHeldSince               map[string]time.Time
 	autoRetries                  map[string]*agentAutoRetryState
+	snapshotRecoveries           map[string]*snapshotRecoveryHandle
 	remoteDrivers                map[string]*remoteDriverEntry
 	remoteSandboxes              map[string]*liveRemoteSandbox
 	sandboxToAgent               map[string]string
@@ -346,6 +347,7 @@ func New(cfg Config) (*Orchestrator, error) {
 		rescheduleAttempts:  make(map[string]int),
 		leaseHeldSince:      make(map[string]time.Time),
 		autoRetries:         make(map[string]*agentAutoRetryState),
+		snapshotRecoveries:  make(map[string]*snapshotRecoveryHandle),
 		keepAliveLeases:     make(map[string]map[string]keepAliveEntry),
 		prewarming:          make(map[string]struct{}),
 		activeShells:        make(map[string]map[string]*AgentShell),
@@ -1449,6 +1451,9 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 	var (
 		turnSnapID      string
 		turnWorkspaceID string
+
+		transientSnapshotDriver string
+		transientSnapshotErr    string
 	)
 	if isRemote && liveRemote != nil {
 		if latest, gerr := o.cfg.Store.GetAgent(agent.ID); gerr == nil && latest.State == store.AgentStateRetired {
@@ -1473,7 +1478,7 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 			o.clearAwake(agent.ID)
 			o.notifySessionEnded(sessionID)
 			if loss.uncertain && !o.testMutantUnbindOnDriverLost {
-				_ = o.cfg.Store.UpdateEnvironmentBindingFenced(curFence(), remoteEnv.ID, liveSbID, liveRef, "degraded", lossDetail, finishNow)
+				o.degradeEnvBinding(curFence(), remoteEnv.ID, liveSbID, liveRef, lossDetail, true, finishNow)
 			} else {
 				_ = o.cfg.Store.UpdateEnvironmentBindingFenced(curFence(), remoteEnv.ID, "", "", "sleeping", lossDetail, finishNow)
 			}
@@ -1505,8 +1510,8 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 			// Failed-snapshot degraded posture: NEVER destroy the sandbox; keep it alive
 			// and surface clear degraded status/event so remote work is not lost.
 			errMsg := snapErr.Error()
-			_ = o.cfg.Store.UpdateEnvironmentBindingFenced(curFence(), remoteEnv.ID, liveSbID, liveRef, "degraded", errMsg, finishNow)
-			payload, _ := json.Marshal(map[string]any{
+			o.degradeEnvBinding(curFence(), remoteEnv.ID, liveSbID, liveRef, errMsg, isSnapshotDriverLostError(snapErr), finishNow)
+			payloadMap := map[string]any{
 				"kind":         "snapshot_failed",
 				"agent_id":     agent.ID,
 				"task_id":      taskID,
@@ -1514,7 +1519,20 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 				"sandbox_id":   liveSbID,
 				"remote_ref":   liveRef,
 				"error":        errMsg,
-			})
+			}
+			if isSnapshotDriverLostError(snapErr) {
+				// The driver (not the snapshot itself) failed: the sandbox is preserved and the
+				// block is transient. Recovery re-runs a VERIFIED snapshot once the driver is
+				// back and only then clears the block (see recoverDriverLostSnapshot).
+				payloadMap["transient"] = true
+				payloadMap["cause"] = LaunchCauseDriverUnavailable
+				payloadMap["driver"] = strings.TrimSpace(remoteEnv.DriverName)
+				o.consumeLostSandbox(liveSbID)
+				// Marked AFTER the block commits (see below): marking first would let a health
+				// probe reconnect and schedule recovery before the agent is blocked, stranding it.
+				transientSnapshotDriver, transientSnapshotErr = strings.TrimSpace(remoteEnv.DriverName), errMsg
+			}
+			payload, _ := json.Marshal(payloadMap)
 			commitReq.Blocked = true
 			commitReq.BlockedKind = "snapshot_failed"
 			commitReq.BlockedPayloadJSON = string(payload)
@@ -1542,6 +1560,7 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 						"sandbox_id":   liveSbID,
 						"remote_ref":   liveRef,
 						"error":        errMsg,
+						"transient":    payloadMap["transient"] == true,
 					},
 				})
 			}
@@ -1692,6 +1711,9 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 	if o.checkLeaseLost(err) || err != nil {
 		agentMu.Unlock()
 		return
+	}
+	if transientSnapshotDriver != "" {
+		o.markRemoteDriverUnavailableByName(transientSnapshotDriver, transientSnapshotErr)
 	}
 	if scheduleNextAfterIntegrityRecycle {
 		if cnt, cerr := o.cfg.Store.CountQueuedInbox(agent.ID); cerr == nil && cnt > 0 {

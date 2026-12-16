@@ -110,6 +110,7 @@ type Store interface {
 	GetAgentEnvironment(agentID string) (Environment, error)
 	UpdateEnvironmentRemoteRef(envID, remoteRef, state, lastErr string, now time.Time) error
 	UpdateEnvironmentBindingFenced(fence LeaderFence, envID, sandboxID, remoteRef, state, lastErr string, now time.Time) error
+	UpdateEnvironmentBindingReasonFenced(fence LeaderFence, envID, sandboxID, remoteRef, state, lastErr, degradedReason string, now time.Time) error
 	UpdateEnvironmentLastSnapshot(fence LeaderFence, envID, snapshotID string, now time.Time) error
 	UpdateEnvironmentLastSnapshotPreserveWorkLost(fence LeaderFence, envID, snapshotID string, now time.Time) error
 	SetEnvironmentSnapshotPendingFenced(fence LeaderFence, envID string, pending bool, now time.Time) error
@@ -124,6 +125,9 @@ type Store interface {
 	ReconcileLocalAgentOnStartup(fence LeaderFence, req ReconcileLocalAgentStartupReq, now time.Time) (ReconcileLocalAgentStartupResult, error)
 	MarkLocalAgentCrashRecoveryStalledFenced(fence LeaderFence, agentID, summary, payloadJSON string, now time.Time) error
 	ClearLocalAgentCrashRecoveryStalledFenced(fence LeaderFence, agentID, summary, actorPrincipal string, now time.Time) (bool, error)
+	SetEnvironmentDegradedReasonFenced(fence LeaderFence, envID, reason string, now time.Time) error
+	GetEnvironmentDegradedReason(envID string) (string, error)
+	ClearAgentBlockedKindFenced(fence LeaderFence, agentID, kind string, now time.Time) (bool, error)
 	UpdateEnvironmentRootDevFenced(fence LeaderFence, envID string, rootDev uint64, now time.Time) error
 	MarkRemoteEnvironmentReapPending(fence LeaderFence, agentID, envID, lastErr string, now time.Time) error
 	MarkEnvironmentWorkLost(fence LeaderFence, envID, kind, summary string, now time.Time) error
@@ -144,6 +148,7 @@ type Store interface {
 	EnsureWorktreeWorkspaceForOwner(canonicalPath, name, branch, ownerPrincipal string, now time.Time) (Workspace, bool, error)
 	ListAgentsByWorktreePath(canonicalPath string, includeRetired bool) ([]AgentDetail, error)
 	// Rewind turn checkpoints, session switching, and durable undo checkpoints.
+	BackfillTurnSnapshotFenced(fence LeaderFence, agentID, taskID, snapshotID, workspaceID string, now time.Time) (int64, error)
 	RecordTurnCheckpoint(fence LeaderFence, cp TurnCheckpoint, now time.Time) (TurnCheckpoint, error)
 	ListTurnCheckpoints(agentID, sessionID string, limit int) ([]TurnCheckpoint, error)
 	SwitchAgentSessionFenced(fence LeaderFence, req SwitchSessionReq, now time.Time) (AgentSession, error)

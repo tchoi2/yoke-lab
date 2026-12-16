@@ -1880,7 +1880,12 @@ func waitForTaskCompletion(
 				if det.Agent.BlockedKind == "launch_failed" && strings.Contains(payloadLower, `"permanent":true`) {
 					return store.Task{}, det, fmt.Errorf("permanent launch_failed: %s", truncateStr(det.Agent.BlockedPayloadJSON, 240))
 				}
-				if det.Agent.BlockedKind == "snapshot_failed" || det.Agent.BlockedKind == "untrusted_harness_config" {
+				// A transient driver-unavailable snapshot block is recovered automatically after
+				// the driver reconnects; keep waiting (the overall timeout still bounds it).
+				transientSnapshot := det.Agent.BlockedKind == "snapshot_failed" &&
+					strings.Contains(payloadLower, `"transient":true`) &&
+					strings.Contains(payloadLower, `"cause":"driver_unavailable"`)
+				if (det.Agent.BlockedKind == "snapshot_failed" && !transientSnapshot) || det.Agent.BlockedKind == "untrusted_harness_config" {
 					return store.Task{}, det, fmt.Errorf("agent blocked (%s): %s", det.Agent.BlockedKind, truncateStr(det.Agent.BlockedPayloadJSON, 240))
 				}
 			}

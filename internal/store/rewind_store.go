@@ -647,3 +647,42 @@ func TruncateForkedSessionDBAtTurn(dstPath, dstSessionID string, atTurn int) err
 	}
 	return nil
 }
+
+// BackfillTurnSnapshotFenced records a late-verified snapshot on the turn checkpoint and task
+// row of taskID that were committed without one (a turn whose boundary snapshot was
+// deferred by a transient driver loss), so /rewind can target that turn. It only fills
+// rows whose snapshot_id is still empty and reports how many checkpoints were updated.
+func (d *DaemonStore) BackfillTurnSnapshotFenced(fence LeaderFence, agentID, taskID, snapshotID, workspaceID string, now time.Time) (int64, error) {
+	aid, tid, sid := strings.TrimSpace(agentID), strings.TrimSpace(taskID), strings.TrimSpace(snapshotID)
+	if aid == "" || tid == "" || sid == "" {
+		return 0, nil
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStr := formatLeaseTime(now)
+	tx, err := d.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := assertLeaderFenceTx(tx, fence, nowStr); err != nil {
+		return 0, err
+	}
+	res, err := tx.Exec(`
+		UPDATE agent_turn_checkpoints
+		SET snapshot_id = ?, workspace_id = CASE WHEN workspace_id = '' THEN ? ELSE workspace_id END
+		WHERE agent_id = ? AND task_id = ? AND snapshot_id = ''`,
+		sid, strings.TrimSpace(workspaceID), aid, tid)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	if _, err := tx.Exec(`UPDATE tasks SET snapshot_id = ? WHERE id = ? AND agent_id = ? AND snapshot_id = ''`, sid, tid, aid); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return n, nil
+}

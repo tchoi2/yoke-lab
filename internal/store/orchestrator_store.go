@@ -469,6 +469,7 @@ func migrateOrchestratorSchema(db *sql.DB) error {
 		`ALTER TABLE environments ADD COLUMN work_lost_summary TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE environments ADD COLUMN work_lost_at TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE environments ADD COLUMN root_dev INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE environments ADD COLUMN degraded_reason TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE inbox ADD COLUMN task_id TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE agent_holds ADD COLUMN wrapper_start_time INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE agent_holds ADD COLUMN child_start_time INTEGER NOT NULL DEFAULT 0`,
@@ -1645,8 +1646,8 @@ func (d *DaemonStore) TransitionAgentState(fence LeaderFence, agentID string, st
 	res, err := tx.Exec(`
 		UPDATE agents
 		SET state = ?, idle_warm_until = ?, updated_at = ?
-		WHERE id = ? AND state <> 'held'`,
-		string(state), idleWarmUntil, nowStr, agentID,
+		WHERE id = ? AND state <> 'held' AND (state <> 'retired' OR ? = 'retired')`,
+		string(state), idleWarmUntil, nowStr, agentID, string(state),
 	)
 	if err != nil {
 		return err
@@ -1662,6 +1663,9 @@ func (d *DaemonStore) TransitionAgentState(fence LeaderFence, agentID string, st
 		}
 		if AgentState(curState) == AgentStateHeld {
 			return fmt.Errorf("agent %q: %w", agentID, ErrAgentHeld)
+		}
+		if AgentState(curState) == AgentStateRetired {
+			return fmt.Errorf("agent %q is retired and cannot transition to %q: %w", agentID, state, ErrConflict)
 		}
 		return fmt.Errorf("agent %q: %w", agentID, ErrNotFound)
 	}
@@ -3379,7 +3383,7 @@ func (d *DaemonStore) UpdateEnvironmentRemoteRef(envID, remoteRef, state, lastEr
 		if state == "retired" {
 			res, err = d.db.Exec(`
 				UPDATE environments
-				SET sandbox_id = '', remote_ref = ?, state = ?, last_error = ?, updated_at = ?
+				SET sandbox_id = '', remote_ref = ?, state = ?, last_error = ?, degraded_reason = '', updated_at = ?
 				WHERE id = ?`,
 				strings.TrimSpace(remoteRef), state, strings.TrimSpace(lastErr), nowStr, id,
 			)
@@ -3387,7 +3391,7 @@ func (d *DaemonStore) UpdateEnvironmentRemoteRef(envID, remoteRef, state, lastEr
 			res, err = d.db.Exec(`
 				UPDATE environments
 				SET sandbox_id = CASE WHEN ? = '' THEN '' ELSE sandbox_id END,
-				    remote_ref = ?, state = ?, last_error = ?, updated_at = ?
+				    remote_ref = ?, state = ?, last_error = ?, degraded_reason = '', updated_at = ?
 				WHERE id = ? AND state <> 'retired'`,
 				strings.TrimSpace(remoteRef), strings.TrimSpace(remoteRef), state, strings.TrimSpace(lastErr), nowStr, id,
 			)
@@ -3396,7 +3400,7 @@ func (d *DaemonStore) UpdateEnvironmentRemoteRef(envID, remoteRef, state, lastEr
 		res, err = d.db.Exec(`
 			UPDATE environments
 			SET sandbox_id = CASE WHEN ? = '' THEN '' ELSE sandbox_id END,
-			    remote_ref = ?, last_error = ?, updated_at = ?
+			    remote_ref = ?, last_error = ?, degraded_reason = '', updated_at = ?
 			WHERE id = ? AND state <> 'retired'`,
 			strings.TrimSpace(remoteRef), strings.TrimSpace(remoteRef), strings.TrimSpace(lastErr), nowStr, id,
 		)
@@ -3418,6 +3422,13 @@ func (d *DaemonStore) UpdateEnvironmentRemoteRef(envID, remoteRef, state, lastEr
 // sandbox_id, remote_ref, state, and last_error on envID (ignoring non-retired writes
 // on an already-retired environment).
 func (d *DaemonStore) UpdateEnvironmentBindingFenced(fence LeaderFence, envID, sandboxID, remoteRef, state, lastErr string, now time.Time) error {
+	return d.UpdateEnvironmentBindingReasonFenced(fence, envID, sandboxID, remoteRef, state, lastErr, "", now)
+}
+
+// UpdateEnvironmentBindingReasonFenced is UpdateEnvironmentBindingFenced that also records a
+// typed degraded reason in the SAME transaction (kept only when state is "degraded"), so no
+// reader can observe a degraded environment without its reason.
+func (d *DaemonStore) UpdateEnvironmentBindingReasonFenced(fence LeaderFence, envID, sandboxID, remoteRef, state, lastErr, degradedReason string, now time.Time) error {
 	id := strings.TrimSpace(envID)
 	if id == "" {
 		return fmt.Errorf("update environment binding: empty env_id")
@@ -3427,6 +3438,10 @@ func (d *DaemonStore) UpdateEnvironmentBindingFenced(fence LeaderFence, envID, s
 	}
 	nowStr := formatLeaseTime(now)
 	state = strings.TrimSpace(state)
+	reasonVal := ""
+	if state == "degraded" {
+		reasonVal = strings.TrimSpace(degradedReason)
+	}
 
 	tx, err := d.db.Begin()
 	if err != nil {
@@ -3442,24 +3457,24 @@ func (d *DaemonStore) UpdateEnvironmentBindingFenced(fence LeaderFence, envID, s
 		if state == "retired" {
 			res, err = tx.Exec(`
 				UPDATE environments
-				SET sandbox_id = ?, remote_ref = ?, state = ?, last_error = ?, updated_at = ?
+				SET sandbox_id = ?, remote_ref = ?, state = ?, last_error = ?, degraded_reason = ?, updated_at = ?
 				WHERE id = ?`,
-				strings.TrimSpace(sandboxID), strings.TrimSpace(remoteRef), state, strings.TrimSpace(lastErr), nowStr, id,
+				strings.TrimSpace(sandboxID), strings.TrimSpace(remoteRef), state, strings.TrimSpace(lastErr), reasonVal, nowStr, id,
 			)
 		} else {
 			res, err = tx.Exec(`
 				UPDATE environments
-				SET sandbox_id = ?, remote_ref = ?, state = ?, last_error = ?, updated_at = ?
+				SET sandbox_id = ?, remote_ref = ?, state = ?, last_error = ?, degraded_reason = ?, updated_at = ?
 				WHERE id = ? AND state <> 'retired'`,
-				strings.TrimSpace(sandboxID), strings.TrimSpace(remoteRef), state, strings.TrimSpace(lastErr), nowStr, id,
+				strings.TrimSpace(sandboxID), strings.TrimSpace(remoteRef), state, strings.TrimSpace(lastErr), reasonVal, nowStr, id,
 			)
 		}
 	} else {
 		res, err = tx.Exec(`
 			UPDATE environments
-			SET sandbox_id = ?, remote_ref = ?, last_error = ?, updated_at = ?
+			SET sandbox_id = ?, remote_ref = ?, last_error = ?, degraded_reason = ?, updated_at = ?
 			WHERE id = ? AND state <> 'retired'`,
-			strings.TrimSpace(sandboxID), strings.TrimSpace(remoteRef), strings.TrimSpace(lastErr), nowStr, id,
+			strings.TrimSpace(sandboxID), strings.TrimSpace(remoteRef), strings.TrimSpace(lastErr), reasonVal, nowStr, id,
 		)
 	}
 	if err != nil {
@@ -5008,4 +5023,95 @@ func (d *DaemonStore) GetAgyConversationGuard(convID string) (AgyConversationGua
 		return AgyConversationGuard{}, false, err
 	}
 	return g, true, nil
+}
+
+// ClearAgentBlockedKindFenced atomically verifies the leader fence and clears the agent's
+// blocked state ONLY when its current blocked_kind equals kind (compare-and-swap). It
+// reports whether a row was cleared. Callers must have independently established the
+// condition that justifies clearing (for example a verified snapshot).
+func (d *DaemonStore) ClearAgentBlockedKindFenced(
+	fence LeaderFence,
+	agentID, kind string,
+	now time.Time,
+) (bool, error) {
+	aid := strings.TrimSpace(agentID)
+	k := strings.TrimSpace(kind)
+	if aid == "" || k == "" {
+		return false, fmt.Errorf("clear blocked kind: agent_id and kind are required")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStr := formatLeaseTime(now)
+
+	tx, err := d.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := assertLeaderFenceTx(tx, fence, nowStr); err != nil {
+		return false, err
+	}
+	res, err := tx.Exec(`
+		UPDATE agents
+		SET blocked = 0,
+		    blocked_kind = '',
+		    blocked_payload_json = '',
+		    blocked_at = '',
+		    updated_at = ?
+		WHERE id = ? AND blocked = 1 AND blocked_kind = ? AND state NOT IN (?, ?)`,
+		nowStr, aid, k, string(AgentStateRetired), string(AgentStateHeld),
+	)
+	if err != nil {
+		return false, err
+	}
+	n, rerr := res.RowsAffected()
+	if rerr != nil {
+		return false, rerr
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+// EnvDegradedReasonDriverLost marks an environment as degraded specifically because the
+// driver process was lost. It is a typed code, never derived from error text.
+const EnvDegradedReasonDriverLost = "driver_lost"
+
+// SetEnvironmentDegradedReasonFenced records a typed degraded reason for envID under the
+// leader fence, only while the environment is still degraded. Every later binding update
+// resets the reason, so a reason never outlives the degradation it describes.
+func (d *DaemonStore) SetEnvironmentDegradedReasonFenced(fence LeaderFence, envID, reason string, now time.Time) error {
+	id := strings.TrimSpace(envID)
+	if id == "" {
+		return fmt.Errorf("set environment degraded reason: empty env_id")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStr := formatLeaseTime(now)
+	tx, err := d.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := assertLeaderFenceTx(tx, fence, nowStr); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE environments SET degraded_reason = ? WHERE id = ? AND state = 'degraded'`, strings.TrimSpace(reason), id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// GetEnvironmentDegradedReason returns the typed degraded reason recorded for envID ("" if none).
+func (d *DaemonStore) GetEnvironmentDegradedReason(envID string) (string, error) {
+	var r string
+	err := d.db.QueryRow(`SELECT degraded_reason FROM environments WHERE id = ?`, strings.TrimSpace(envID)).Scan(&r)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", fmt.Errorf("environment %q: %w", envID, ErrNotFound)
+	}
+	return r, err
 }

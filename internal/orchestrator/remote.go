@@ -677,7 +677,11 @@ func (o *Orchestrator) handleRemoteStateEvent(entry *remoteDriverEntry, ev remot
 					nextRef = firstNonEmpty(strings.TrimSpace(liveRef), liveSbID)
 				}
 			}
-			_ = o.cfg.Store.UpdateEnvironmentBindingFenced(fence, liveEnvID, nextSbID, nextRef, envState, detailMsg, now)
+			if isUncertain && envState == "degraded" && nextSbID != "" {
+				o.degradeEnvBinding(fence, liveEnvID, nextSbID, nextRef, detailMsg, true, now)
+			} else {
+				_ = o.cfg.Store.UpdateEnvironmentBindingFenced(fence, liveEnvID, nextSbID, nextRef, envState, detailMsg, now)
+			}
 			if agtErr == nil && agt.State != store.AgentStateRetired {
 				if adp, aerr := o.cfg.Driver.AdapterFor(agt.Harness); aerr == nil {
 					sleepCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -1667,7 +1671,10 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 			detailErr := fmt.Sprintf("refusing to destroy remote sandbox %q (disposition=%s status=%q poll_err=%v)",
 				exSandboxID, disp, statusEv.State, pollErr)
 			if env.State == "degraded" || env.SnapshotPending || !hasVerified {
-				_ = o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, exSandboxID, exRemoteRef, "degraded", detailErr, o.now())
+				// The binding update resets the typed degraded reason, so capture it first and
+				// re-apply it when this refusal is still driver loss (typed, never text).
+				driverLost := o.envDegradedByDriverLoss(env) || (pollErr != nil && errors.Is(pollErr, sandboxdriver.ErrDriverLost))
+				o.degradeEnvBinding(fence, env.ID, exSandboxID, exRemoteRef, detailErr, driverLost, o.now())
 			}
 			return nil, errors.New(detailErr)
 
@@ -2417,16 +2424,23 @@ func (o *Orchestrator) markRemoteSnapshotDegraded(
 	now time.Time,
 ) {
 	errMsg := snapErr.Error()
-	_ = o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, sandboxID, remoteRef, "degraded", errMsg, now)
+	o.degradeEnvBinding(fence, env.ID, sandboxID, remoteRef, errMsg, isSnapshotDriverLostError(snapErr) || o.envKeepsDriverLost(env), now)
 
-	payload, _ := json.Marshal(map[string]any{
+	payloadMap := map[string]any{
 		"kind":         "snapshot_failed",
 		"agent_id":     agt.ID,
 		"workspace_id": env.WorkspaceID,
 		"sandbox_id":   sandboxID,
 		"remote_ref":   remoteRef,
 		"error":        errMsg,
-	})
+	}
+	if isSnapshotDriverLostError(snapErr) {
+		// Typed driver loss stays transient so driver-lost recovery remains eligible.
+		payloadMap["transient"] = true
+		payloadMap["cause"] = LaunchCauseDriverUnavailable
+		payloadMap["driver"] = strings.TrimSpace(env.DriverName)
+	}
+	payload, _ := json.Marshal(payloadMap)
 	_ = o.cfg.Store.CommitTurnOutcome(fence, store.CommitTurnOutcomeReq{
 		AgentID:            agt.ID,
 		State:              store.AgentStateIdleWarm,

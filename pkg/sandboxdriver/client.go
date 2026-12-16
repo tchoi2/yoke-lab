@@ -1117,6 +1117,11 @@ func (c *Client) waitLoop() {
 		cause = fmt.Errorf("driver process exited: %w", err)
 	}
 	c.markLost(cause)
+	// The driver process is gone (e.g. SIGKILL): release the stdin write end now rather
+	// than holding it until a later Close/Reconnect. Closing twice is harmless.
+	if c.closer != nil {
+		_ = c.closer.Close()
+	}
 	if c.readR != nil {
 		_ = c.readR.Close()
 	}

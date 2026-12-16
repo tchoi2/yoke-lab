@@ -488,6 +488,12 @@ func (o *Orchestrator) prepareRetireWithTargets(ctx context.Context, agentID str
 		}
 	}
 
+	// Stop any in-flight driver-lost snapshot recovery for the retire set BEFORE teardown so it
+	// can never re-register a sandbox or resurrect an agent after retire.
+	for _, t := range targets {
+		o.cancelAndWaitSnapshotRecovery(t.ID)
+	}
+
 	// Amendment A4: before destroying any remote sandbox in the retire set, ensure all
 	// remote mutations are covered by a verified Zone 1 snapshot (waiting a bounded duration
 	// and attempting recovery if degraded). If still uncovered and !DiscardUnsnapshotted, fail

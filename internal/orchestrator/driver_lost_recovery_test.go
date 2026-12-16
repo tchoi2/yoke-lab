@@ -1,0 +1,525 @@
+package orchestrator
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/tchoi2/yoke/internal/sandbox/remote"
+	"github.com/tchoi2/yoke/internal/store"
+)
+
+// TestDriverLostDuringTurnBoundarySnapshot_RecoversAfterReconnect proves that losing
+// the driver while the turn-boundary snapshot RPC is in flight is a transient block:
+// the sandbox stays preserved and degraded until the driver returns, a fresh snapshot
+// is captured AND verified, and only then are the block and degraded posture cleared.
+func TestDriverLostDuringTurnBoundarySnapshot_RecoversAfterReconnect(t *testing.T) {
+	ParallelTest(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	var hookCalls atomic.Int32
+	h := newAutoRetryHarness(t, "", func(c *Config) {
+		// Keep the coordinator's own async retry out of the way so only the
+		// driver-reconnect recovery can unblock the agent.
+		c.AsyncSnapshotRetryBase = time.Hour
+		c.AsyncSnapshotRetryMax = time.Hour
+		c.RemoteSnapshotHook = func(_ context.Context, _, _ string) error {
+			if hookCalls.Add(1) == 1 {
+				return fmt.Errorf("snapshot rpc: %w", remote.ErrDriverLost)
+			}
+			return nil
+		}
+	})
+
+	const agentID = "agt_snap_driver_lost"
+	if _, err := h.orch.SpawnManagedAgent(ctx, SpawnRequest{
+		ID: agentID, SpecRef: "remote-worker", WorkDir: h.hostRepo, Prompt: "work then lose driver during snapshot",
+	}); err != nil {
+		t.Fatalf("SpawnManagedAgent: %v", err)
+	}
+	if err := h.orch.ReconcileOnce(ctx); err != nil {
+		t.Fatalf("ReconcileOnce: %v", err)
+	}
+	waitAutoRetryCond(t, 20*time.Second, "agent blocked by driver-lost snapshot", func() bool {
+		d, err := h.ds.GetAgentDetail(agentID)
+		return err == nil && d.Agent.Blocked && d.Agent.BlockedKind == "snapshot_failed"
+	})
+
+	det, err := h.ds.GetAgentDetail(agentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := parseSnapshotFailedPayload(det.Agent.BlockedPayloadJSON)
+	if !p.Transient || p.Cause != LaunchCauseDriverUnavailable {
+		t.Fatalf("driver-lost snapshot block must be transient driver_unavailable, got %+v", p)
+	}
+	env, err := h.ds.GetAgentEnvironment(agentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if env.State != "degraded" || env.SandboxID == "" {
+		t.Fatalf("sandbox must stay preserved and degraded, got state=%q sandbox=%q", env.State, env.SandboxID)
+	}
+	preservedSandbox := env.SandboxID
+
+	// Driver reconnects (health probe) -> verified snapshot -> unblock.
+	if rec, perr := h.orch.ProbeRemoteDriversOnce(ctx); perr != nil || rec != 1 {
+		t.Fatalf("ProbeRemoteDriversOnce: rec=%d err=%v, want 1,nil", rec, perr)
+	}
+	waitAutoRetryCond(t, 20*time.Second, "agent auto-recovers with a verified snapshot", func() bool {
+		d, derr := h.ds.GetAgentDetail(agentID)
+		return derr == nil && !d.Agent.Blocked
+	})
+
+	after, err := h.ds.GetAgentEnvironment(agentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.State == "degraded" {
+		t.Fatalf("degraded posture must clear after verified snapshot, got %+v", after)
+	}
+	if strings.TrimSpace(after.LastSnapshotID) == "" {
+		t.Fatalf("recovery must record a snapshot id")
+	}
+	if verr := h.orch.cfg.BundleStore.VerifySnapshot(ctx, after.WorkspaceID, after.LastSnapshotID); verr != nil {
+		t.Fatalf("recorded snapshot %q must verify in Zone 1: %v", after.LastSnapshotID, verr)
+	}
+	cps, cerr := h.ds.ListTurnCheckpoints(agentID, "", 10)
+	if cerr != nil || len(cps) == 0 || cps[0].SnapshotID != after.LastSnapshotID {
+		t.Fatalf("recovered turn checkpoint must be backfilled for /rewind: err=%v cps=%+v want snapshot %q", cerr, cps, after.LastSnapshotID)
+	}
+	if hookCalls.Load() < 2 {
+		t.Fatalf("snapshot must be re-run during recovery, hook calls=%d", hookCalls.Load())
+	}
+	if after.SandboxID != "" && after.SandboxID != preservedSandbox {
+		t.Fatalf("recovery must not replace the preserved sandbox: %q -> %q", preservedSandbox, after.SandboxID)
+	}
+}
+
+// TestDriverLostSnapshotRecovery_NeverClearsWithoutVerifiedSnapshot proves the block
+// stays in place while the re-run snapshot keeps failing.
+func TestDriverLostSnapshotRecovery_NeverClearsWithoutVerifiedSnapshot(t *testing.T) {
+	ParallelTest(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	var failAll atomic.Bool
+	failAll.Store(true)
+	h := newAutoRetryHarness(t, "", func(c *Config) {
+		c.AsyncSnapshotRetryBase = time.Hour
+		c.AsyncSnapshotRetryMax = time.Hour
+		c.AutoRetryBaseBackoff = time.Hour
+		c.RemoteSnapshotHook = func(_ context.Context, _, _ string) error {
+			if failAll.Load() {
+				return fmt.Errorf("snapshot rpc: %w", remote.ErrDriverLost)
+			}
+			return nil
+		}
+	})
+	const agentID = "agt_snap_unverified"
+	if _, err := h.orch.SpawnManagedAgent(ctx, SpawnRequest{
+		ID: agentID, SpecRef: "remote-worker", WorkDir: h.hostRepo, Prompt: "p",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.orch.ReconcileOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitAutoRetryCond(t, 20*time.Second, "blocked", func() bool {
+		d, err := h.ds.GetAgentDetail(agentID)
+		return err == nil && d.Agent.Blocked && d.Agent.BlockedKind == "snapshot_failed"
+	})
+	if _, err := h.orch.ProbeRemoteDriversOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(500 * time.Millisecond)
+	d, err := h.ds.GetAgentDetail(agentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !d.Agent.Blocked || d.Agent.BlockedKind != "snapshot_failed" {
+		t.Fatalf("block must persist while snapshots still fail, got blocked=%v kind=%q", d.Agent.Blocked, d.Agent.BlockedKind)
+	}
+	env, _ := h.ds.GetAgentEnvironment(agentID)
+	if env.State != "degraded" || env.SandboxID == "" {
+		t.Fatalf("sandbox must stay degraded+preserved, got %+v", env)
+	}
+}
+
+// TestGenuineSnapshotFailureStaysFailClosed proves a snapshot that ran and failed (not a
+// driver loss) is a hard block that no driver reconnect clears.
+func TestGenuineSnapshotFailureStaysFailClosed(t *testing.T) {
+	ParallelTest(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	h := newAutoRetryHarness(t, "", func(c *Config) {
+		c.AsyncSnapshotRetryBase = time.Hour
+		c.AsyncSnapshotRetryMax = time.Hour
+		c.RemoteSnapshotHook = func(_ context.Context, _, _ string) error {
+			return fmt.Errorf("workspace tree verification failed: corrupt object")
+		}
+	})
+	const agentID = "agt_snap_genuine"
+	if _, err := h.orch.SpawnManagedAgent(ctx, SpawnRequest{
+		ID: agentID, SpecRef: "remote-worker", WorkDir: h.hostRepo, Prompt: "p",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.orch.ReconcileOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitAutoRetryCond(t, 20*time.Second, "blocked", func() bool {
+		d, err := h.ds.GetAgentDetail(agentID)
+		return err == nil && d.Agent.Blocked && d.Agent.BlockedKind == "snapshot_failed"
+	})
+	d, _ := h.ds.GetAgentDetail(agentID)
+	if p := parseSnapshotFailedPayload(d.Agent.BlockedPayloadJSON); p.Transient {
+		t.Fatalf("genuine snapshot failure must not be transient: %+v", p)
+	}
+	h.orch.markRemoteDriverUnavailableByName("cloud", "simulated outage")
+	_, _ = h.orch.ProbeRemoteDriversOnce(ctx)
+	time.Sleep(300 * time.Millisecond)
+	d, _ = h.ds.GetAgentDetail(agentID)
+	if !d.Agent.Blocked || d.Agent.BlockedKind != "snapshot_failed" {
+		t.Fatalf("genuine snapshot failure must stay blocked, got blocked=%v kind=%q", d.Agent.Blocked, d.Agent.BlockedKind)
+	}
+	env, _ := h.ds.GetAgentEnvironment(agentID)
+	if env.State != "degraded" {
+		t.Fatalf("env must stay degraded, got %q", env.State)
+	}
+}
+
+// degradeAgentAsLaunchFailed drives agentID through one successful turn, then rewrites
+// its durable state to "launch_failed (driver unavailable)" with a preserved sandbox
+// whose degraded cause is lastError, and queues a fresh message.
+func degradeAgentAsLaunchFailed(t *testing.T, ctx context.Context, h *autoRetryHarness, agentID, lastError string, typedDriverLost bool) {
+	t.Helper()
+	if _, err := h.orch.SpawnManagedAgent(ctx, SpawnRequest{
+		ID: agentID, SpecRef: "remote-worker", WorkDir: h.hostRepo, Prompt: "first prompt",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.orch.ReconcileOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitAutoRetryCond(t, 20*time.Second, "first turn", func() bool {
+		d, err := h.ds.GetAgentDetail(agentID)
+		return err == nil && d.Agent.State == store.AgentStateIdleWarm && !d.Agent.Blocked
+	})
+	env, err := h.ds.GetAgentEnvironment(agentID)
+	if err != nil || env.SandboxID == "" {
+		t.Fatalf("env after first turn: %+v err=%v", env, err)
+	}
+	fence, ok := h.orch.Leader().Fence()
+	if !ok {
+		t.Fatal("no leader fence")
+	}
+	now := h.now()
+	if err := h.ds.UpdateEnvironmentBindingFenced(fence, env.ID, env.SandboxID, firstNonEmpty(env.RemoteRef, env.SandboxID), "degraded", lastError, now); err != nil {
+		t.Fatal(err)
+	}
+	if typedDriverLost {
+		if err := h.ds.SetEnvironmentDegradedReasonFenced(fence, env.ID, store.EnvDegradedReasonDriverLost, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	payload := fmt.Sprintf(`{"kind":"launch_failed","permanent":false,"cause":%q,"driver":"cloud"}`, LaunchCauseDriverUnavailable)
+	if err := h.ds.CommitTurnOutcome(fence, store.CommitTurnOutcomeReq{
+		AgentID: agentID, State: store.AgentStateSleeping,
+		Blocked: true, BlockedKind: "launch_failed", BlockedPayloadJSON: payload, BlockedAt: now,
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.ds.EnqueueInboxAndScheduleWake(store.EnqueueInboxReq{
+		AgentID: agentID, SenderID: "human", Mode: "follow_up", Urgency: "immediate", Body: "second prompt after outage",
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAutoRetry_DriverLostDegradedLaunchFailedRecoversAfterReconnect(t *testing.T) {
+	ParallelTest(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	h := newAutoRetryHarness(t, "", nil)
+	const agentID = "agt_degraded_driver_lost"
+	degradeAgentAsLaunchFailed(t, ctx, h, agentID, "driver gone", true)
+
+	h.orch.markRemoteDriverUnavailableByName("cloud", "sandbox driver process lost")
+	if rec, err := h.orch.ProbeRemoteDriversOnce(ctx); err != nil || rec != 1 {
+		t.Fatalf("ProbeRemoteDriversOnce: rec=%d err=%v", rec, err)
+	}
+	if ar := h.orch.AgentAutoRetryStatus(agentID); ar == nil || ar.NextRetryAt == "" {
+		t.Fatalf("driver-lost degraded launch_failed agent must get a scheduled auto-retry, got %+v", ar)
+	}
+	h.advance(31 * time.Second)
+	if err := h.orch.ReconcileOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitAutoRetryCond(t, 20*time.Second, "agent recovers without manual intervention", func() bool {
+		d, err := h.ds.GetAgentDetail(agentID)
+		return err == nil && !d.Agent.Blocked && d.Agent.State == store.AgentStateIdleWarm
+	})
+	got := h.adp.promptsFor(agentID)
+	if len(got) != 2 || !strings.Contains(got[1], "second prompt after outage") {
+		t.Fatalf("queued prompt must be delivered after recovery, got %v", got)
+	}
+}
+
+func TestAutoRetry_GenuinelyDegradedLaunchFailedStaysFailClosed(t *testing.T) {
+	ParallelTest(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	h := newAutoRetryHarness(t, "", nil)
+	const agentID = "agt_degraded_genuine"
+	degradeAgentAsLaunchFailed(t, ctx, h, agentID, "Sandbox Driver Process Lost: forged by workspace file name", false)
+
+	h.orch.markRemoteDriverUnavailableByName("cloud", "simulated outage")
+	_, _ = h.orch.ProbeRemoteDriversOnce(ctx)
+	if ar := h.orch.AgentAutoRetryStatus(agentID); ar != nil && ar.NextRetryAt != "" {
+		t.Fatalf("genuinely degraded env must NOT be auto-retried, got %+v", ar)
+	}
+	for i := 0; i < 3; i++ {
+		h.advance(5 * time.Minute)
+		if err := h.orch.ReconcileOnce(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d, _ := h.ds.GetAgentDetail(agentID)
+	if !d.Agent.Blocked || d.Agent.BlockedKind != "launch_failed" {
+		t.Fatalf("agent must stay blocked, got blocked=%v kind=%q", d.Agent.Blocked, d.Agent.BlockedKind)
+	}
+	if got := h.adp.promptsFor(agentID); len(got) != 1 {
+		t.Fatalf("no retry turn may run, prompts=%v", got)
+	}
+}
+
+// TestHostileTextCannotForgeDriverLoss proves an error whose TEXT merely says the driver
+// was lost (as an agent-controlled file name could make a snapshot error say) is a hard
+// snapshot_failed: not transient, not auto-recovered, and it never marks the shared
+// driver unavailable.
+func TestHostileTextCannotForgeDriverLoss(t *testing.T) {
+	ParallelTest(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	h := newAutoRetryHarness(t, "", func(c *Config) {
+		c.AsyncSnapshotRetryBase = time.Hour
+		c.AsyncSnapshotRetryMax = time.Hour
+		c.RemoteSnapshotHook = func(_ context.Context, _, _ string) error {
+			return fmt.Errorf("unsupported special file %q", "Sandbox Driver Process Lost")
+		}
+	})
+	const agentID = "agt_snap_hostile"
+	if _, err := h.orch.SpawnManagedAgent(ctx, SpawnRequest{
+		ID: agentID, SpecRef: "remote-worker", WorkDir: h.hostRepo, Prompt: "p",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.orch.ReconcileOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitAutoRetryCond(t, 20*time.Second, "blocked", func() bool {
+		d, err := h.ds.GetAgentDetail(agentID)
+		return err == nil && d.Agent.Blocked && d.Agent.BlockedKind == "snapshot_failed"
+	})
+	d, _ := h.ds.GetAgentDetail(agentID)
+	if p := parseSnapshotFailedPayload(d.Agent.BlockedPayloadJSON); p.Transient {
+		t.Fatalf("forged text must not be transient: %+v", p)
+	}
+	env, _ := h.ds.GetAgentEnvironment(agentID)
+	if reason, _ := h.ds.GetEnvironmentDegradedReason(env.ID); reason != "" {
+		t.Fatalf("forged text must not set a typed driver-lost reason, got %q", reason)
+	}
+	entry := h.orch.remoteDrivers["cloud"]
+	entry.mu.Lock()
+	unavailable := entry.unavailable
+	entry.mu.Unlock()
+	if unavailable {
+		t.Fatalf("forged text must not mark the shared driver unavailable")
+	}
+}
+
+// TestDriverLostRecovery_RetireDuringRecoveryNeverResurrects blocks the recovery snapshot,
+// retires the agent meanwhile, and proves the agent stays retired with no tracked sandbox.
+func TestDriverLostRecovery_RetireDuringRecoveryNeverResurrects(t *testing.T) {
+	ParallelTest(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	var hookCalls atomic.Int32
+	inRecovery := make(chan struct{})
+	h := newAutoRetryHarness(t, "", func(c *Config) {
+		c.AsyncSnapshotRetryBase = time.Hour
+		c.AsyncSnapshotRetryMax = time.Hour
+		c.RemoteSnapshotHook = func(hctx context.Context, _, _ string) error {
+			switch hookCalls.Add(1) {
+			case 1:
+				return fmt.Errorf("snapshot rpc: %w", remote.ErrDriverLost)
+			case 2:
+				close(inRecovery)
+				<-hctx.Done() // recovery snapshot hangs until cancelled by retire
+				return hctx.Err()
+			}
+			return nil
+		}
+	})
+	const agentID = "agt_snap_retire_race"
+	if _, err := h.orch.SpawnManagedAgent(ctx, SpawnRequest{
+		ID: agentID, SpecRef: "remote-worker", WorkDir: h.hostRepo, Prompt: "p",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.orch.ReconcileOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitAutoRetryCond(t, 20*time.Second, "blocked", func() bool {
+		d, err := h.ds.GetAgentDetail(agentID)
+		return err == nil && d.Agent.Blocked && d.Agent.BlockedKind == "snapshot_failed"
+	})
+	if _, err := h.orch.ProbeRemoteDriversOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-inRecovery:
+	case <-time.After(20 * time.Second):
+		t.Fatal("recovery snapshot never started")
+	}
+	if _, err := h.orch.RetireAgentWithOptions(ctx, agentID, store.RetireRejectIfActive, RetireOptions{DiscardUnsnapshotted: true}, nil); err != nil {
+		t.Fatalf("retire: %v", err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	d, err := h.ds.GetAgentDetail(agentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Agent.State != store.AgentStateRetired {
+		t.Fatalf("retired agent must stay retired, got %q", d.Agent.State)
+	}
+	if id := h.orch.LiveRemoteSandboxID(agentID); id != "" {
+		t.Fatalf("retire must not leave a tracked sandbox, got %q", id)
+	}
+	h.orch.mu.Lock()
+	n := len(h.orch.snapshotRecoveries)
+	h.orch.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("recovery handle must be released, %d left", n)
+	}
+}
+
+// TestDriverLostRecovery_UnblockedMidRecoveryTouchesNothing proves that when the block is
+// gone by the time the verified snapshot lands (cleared == false), recovery changes neither
+// the environment nor the agent state.
+func TestDriverLostRecovery_UnblockedMidRecoveryTouchesNothing(t *testing.T) {
+	ParallelTest(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	var hookCalls atomic.Int32
+	inRecovery := make(chan struct{})
+	release := make(chan struct{})
+	h := newAutoRetryHarness(t, "", func(c *Config) {
+		c.AsyncSnapshotRetryBase = time.Hour
+		c.AsyncSnapshotRetryMax = time.Hour
+		c.RemoteSnapshotHook = func(_ context.Context, _, _ string) error {
+			switch hookCalls.Add(1) {
+			case 1:
+				return fmt.Errorf("snapshot rpc: %w", remote.ErrDriverLost)
+			case 2:
+				close(inRecovery)
+				<-release
+			}
+			return nil
+		}
+	})
+	const agentID = "agt_snap_unblocked"
+	if _, err := h.orch.SpawnManagedAgent(ctx, SpawnRequest{
+		ID: agentID, SpecRef: "remote-worker", WorkDir: h.hostRepo, Prompt: "p",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.orch.ReconcileOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitAutoRetryCond(t, 20*time.Second, "blocked", func() bool {
+		d, err := h.ds.GetAgentDetail(agentID)
+		return err == nil && d.Agent.Blocked && d.Agent.BlockedKind == "snapshot_failed"
+	})
+	if _, err := h.orch.ProbeRemoteDriversOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	<-inRecovery
+	fence, _ := h.orch.Leader().Fence()
+	if cleared, err := h.ds.ClearAgentBlockedKindFenced(fence, agentID, "snapshot_failed", h.now()); err != nil || !cleared {
+		t.Fatalf("external clear: cleared=%v err=%v", cleared, err)
+	}
+	if err := h.ds.TransitionAgentState(fence, agentID, store.AgentStateSleeping, "", nil, h.now()); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	waitAutoRetryCond(t, 20*time.Second, "recovery handle released", func() bool {
+		h.orch.mu.Lock()
+		defer h.orch.mu.Unlock()
+		return len(h.orch.snapshotRecoveries) == 0
+	})
+	d, _ := h.ds.GetAgentDetail(agentID)
+	if d.Agent.State != store.AgentStateSleeping {
+		t.Fatalf("recovery must not touch agent state when it did not clear the block, got %q", d.Agent.State)
+	}
+}
+
+// TestDriverLostRecovery_SurvivesCoordinatorRetriesFailingOnDriverLoss proves the snapshot
+// coordinator's own background retries (which also fail while the driver is lost) do not
+// erase the typed driver-lost reason, so recovery still unblocks the agent afterwards.
+func TestDriverLostRecovery_SurvivesCoordinatorRetriesFailingOnDriverLoss(t *testing.T) {
+	ParallelTest(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	var hookCalls atomic.Int32
+	var driverBack atomic.Bool
+	h := newAutoRetryHarness(t, "", func(c *Config) {
+		c.AsyncSnapshotRetryBase = 30 * time.Millisecond
+		c.AsyncSnapshotRetryMax = 60 * time.Millisecond
+		c.RemoteSnapshotHook = func(_ context.Context, _, _ string) error {
+			hookCalls.Add(1)
+			if driverBack.Load() {
+				return nil
+			}
+			return fmt.Errorf("snapshot rpc: %w", remote.ErrDriverLost)
+		}
+	})
+	const agentID = "agt_snap_coord_retries"
+	if _, err := h.orch.SpawnManagedAgent(ctx, SpawnRequest{
+		ID: agentID, SpecRef: "remote-worker", WorkDir: h.hostRepo, Prompt: "p",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.orch.ReconcileOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitAutoRetryCond(t, 20*time.Second, "blocked", func() bool {
+		d, err := h.ds.GetAgentDetail(agentID)
+		return err == nil && d.Agent.Blocked && d.Agent.BlockedKind == "snapshot_failed"
+	})
+	// Let the coordinator retry (and fail on driver loss) several times.
+	waitAutoRetryCond(t, 20*time.Second, "coordinator retries", func() bool { return hookCalls.Load() >= 4 })
+	env, _ := h.ds.GetAgentEnvironment(agentID)
+	if reason, _ := h.ds.GetEnvironmentDegradedReason(env.ID); env.State == "degraded" && reason != store.EnvDegradedReasonDriverLost {
+		t.Fatalf("typed driver-lost reason must survive coordinator retries, got %q (state %q)", reason, env.State)
+	}
+
+	driverBack.Store(true)
+	h.orch.markRemoteDriverUnavailableByName("cloud", "simulated outage")
+	if _, err := h.orch.ProbeRemoteDriversOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitAutoRetryCond(t, 20*time.Second, "agent unblocks", func() bool {
+		d, derr := h.ds.GetAgentDetail(agentID)
+		return derr == nil && !d.Agent.Blocked
+	})
+}

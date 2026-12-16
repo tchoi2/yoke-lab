@@ -448,7 +448,18 @@ func (o *Orchestrator) seedUnavailableDriversOnAcquire() {
 	if err != nil {
 		return
 	}
+	probeDrivers := make(map[string]struct{})
+	defer func() { o.probeDriversForSnapshotRecovery(probeDrivers) }()
 	for _, agt := range agents {
+		if agt.Blocked && agt.BlockedKind == "snapshot_failed" && agt.State != store.AgentStateRetired && agt.State != store.AgentStateHeld {
+			if env, isRemote, eerr := o.agentRemoteEnv(agt.ID); eerr == nil && isRemote && o.agentNeedsDriverLostSnapshotRecovery(agt, env) {
+				// Probe (never blindly mark unavailable): the driver may be perfectly healthy.
+				if drvName := strings.TrimSpace(env.DriverName); drvName != "" {
+					probeDrivers[drvName] = struct{}{}
+				}
+			}
+			continue
+		}
 		if !agt.Blocked || agt.BlockedKind != "launch_failed" {
 			continue
 		}
@@ -620,6 +631,16 @@ func (o *Orchestrator) scheduleAutoRetriesForDriver(fence store.LeaderFence, dri
 		if o.isHeld(agt.ID) || o.isInFlight(agt.ID) {
 			continue
 		}
+		if agt.Blocked && agt.BlockedKind == "snapshot_failed" {
+			// Transient driver-loss snapshot block: re-run a verified snapshot against the
+			// preserved sandbox now that the driver is back (no queued inbox required).
+			if env, isRemote, eerr := o.agentRemoteEnv(agt.ID); eerr == nil && isRemote && strings.TrimSpace(env.DriverName) == drvName {
+				if o.startDriverLostSnapshotRecovery(agt, env, drvName) {
+					scheduled++
+				}
+			}
+			continue
+		}
 		if !agt.Blocked || agt.BlockedKind != "launch_failed" {
 			continue
 		}
@@ -627,7 +648,7 @@ func (o *Orchestrator) scheduleAutoRetriesForDriver(fence store.LeaderFence, dri
 		if eerr != nil || !isRemote || strings.TrimSpace(env.DriverName) != drvName {
 			continue
 		}
-		if env.State == "reap_pending" || env.State == "degraded" || env.State == "retired" {
+		if env.State == "reap_pending" || env.State == "retired" || (env.State == "degraded" && !o.envDegradedByDriverLoss(env)) {
 			continue
 		}
 		payload := parseLaunchFailedPayload(agt.BlockedPayloadJSON)
@@ -722,7 +743,7 @@ func (o *Orchestrator) prepareAutoRetryWake(tm store.WakeTimer, now time.Time) b
 	if eerr != nil || !isRemote {
 		return false
 	}
-	if env.State == "reap_pending" || env.State == "degraded" || env.State == "retired" {
+	if env.State == "reap_pending" || env.State == "retired" || (env.State == "degraded" && !o.envDegradedByDriverLoss(env)) {
 		o.cancelAutoRetrySchedule(aid)
 		return false
 	}
@@ -795,4 +816,41 @@ func (o *Orchestrator) prepareAutoRetryWake(tm store.WakeTimer, now time.Time) b
 		Text:       fmt.Sprintf("auto-retry %d/%d (%s)", attempt, maxAttempts, cause),
 	})
 	return true
+}
+
+// probeDriversForSnapshotRecovery health-probes each named driver once, in the background,
+// after leadership is ready; a healthy driver immediately schedules recovery for agents
+// parked on a transient driver-loss snapshot block.
+func (o *Orchestrator) probeDriversForSnapshotRecovery(names map[string]struct{}) {
+	if len(names) == 0 {
+		return
+	}
+	o.spawnTracked(func() {
+		for i := 0; i < 60 && !o.leader.IsReady(); i++ {
+			select {
+			case <-o.ctx.Done():
+				return
+			case <-time.After(500 * time.Millisecond):
+			}
+		}
+		fence, ok := o.leader.Fence()
+		if !ok {
+			return
+		}
+		for name := range names {
+			entry := o.remoteDrivers[name]
+			if entry == nil || entry.cfg.Provider == nil {
+				continue
+			}
+			pctx, cancel := context.WithTimeout(o.ctx, 10*time.Second)
+			perr := entry.cfg.Provider.ProbeHealth(pctx)
+			cancel()
+			if perr != nil {
+				o.markRemoteDriverUnavailable(entry, perr.Error())
+				continue
+			}
+			o.ensureDriverWatchAttached(entry)
+			o.scheduleAutoRetriesForDriver(fence, name, "startup_probe")
+		}
+	})
 }

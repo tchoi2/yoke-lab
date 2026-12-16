@@ -100,6 +100,9 @@ func runScenario7(
 		killCmd := exec.Command("tmux", "-L", tmuxSock, "kill-server")
 		killCmd.Env = stripTmuxEnv(daemon.isolatedEnv())
 		_ = killCmd.Run()
+		// kill-server leaves the (now dead) socket file behind; remove it so repeated
+		// stress runs do not accumulate stale sockets.
+		removePrivateTmuxSocket(daemon.isolatedEnv(), tmuxSock)
 	}()
 
 	if out, err := runPrivateTmux(ctx, daemon.isolatedEnv(), tmuxSock, "new-session", "-d", "-s", tmuxSession, "-c", wtDir, "sleep", "600"); err != nil {
@@ -401,6 +404,28 @@ func runGitInDir(ctx context.Context, dir string, args ...string) (string, error
 	}
 	out, err := cmd.CombinedOutput()
 	return string(out), err
+}
+
+// privateTmuxSocketPath returns the filesystem path tmux uses for the named private
+// socket (-L name): $TMUX_TMPDIR (default /tmp) / tmux-<uid> / name.
+func privateTmuxSocketPath(env []string, sockName string) string {
+	base := "/tmp"
+	for _, kv := range env {
+		if v, ok := strings.CutPrefix(kv, "TMUX_TMPDIR="); ok && strings.TrimSpace(v) != "" {
+			base = v
+		}
+	}
+	return filepath.Join(base, fmt.Sprintf("tmux-%d", os.Getuid()), sockName)
+}
+
+// removePrivateTmuxSocket deletes the leftover socket file of a private stress tmux
+// server. It refuses any name that is not one of this harness' private sockets so it can
+// never remove a user's live tmux socket.
+func removePrivateTmuxSocket(env []string, sockName string) {
+	if !strings.HasPrefix(sockName, "yoke-stress-wt-") {
+		return
+	}
+	_ = os.Remove(privateTmuxSocketPath(env, sockName))
 }
 
 func runPrivateTmux(ctx context.Context, baseEnv []string, sockName string, args ...string) (string, error) {

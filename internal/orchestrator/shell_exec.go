@@ -355,7 +355,9 @@ func (o *Orchestrator) markRemoteEnvSnapshotDegraded(
 	now time.Time,
 ) {
 	errMsg := snapErr.Error()
-	_ = o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, sandboxID, remoteRef, "degraded", errMsg, now)
+	// The binding update resets the typed degraded reason, so it is carried through the same
+	// write: a coordinator retry that fails while the driver is still lost keeps recovery eligible.
+	o.degradeEnvBinding(fence, env.ID, sandboxID, remoteRef, errMsg, isSnapshotDriverLostError(snapErr) || o.envKeepsDriverLost(env), now)
 
 	// Only emit a non-active degraded phase when no turn is currently active; never touch
 	// agent.State or commit a blocked turn outcome while a turn is running.
