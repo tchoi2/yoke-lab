@@ -1314,7 +1314,9 @@ func (o *Orchestrator) applyRemoteCodeRestoreLocked(
 					if hasLive && o.remoteSandboxes[agt.ID] == live {
 						delete(o.remoteSandboxes, agt.ID)
 					}
+					o.markSandboxReapedLocked(targetSbID)
 					o.mu.Unlock()
+					o.drainAndStopSnapshotCoord(ctx, agt.ID)
 					o.bindBundleExecutor(firstNonEmpty(liveWsID, env.WorkspaceID), targetSbID, nil)
 					if persistedOnly {
 						entry.cfg.Provider.DetachSandbox(targetSbID)
@@ -1347,7 +1349,9 @@ func (o *Orchestrator) applyRemoteCodeRestoreLocked(
 		if hasLive && o.remoteSandboxes[agt.ID] == live {
 			delete(o.remoteSandboxes, agt.ID)
 		}
+		o.markSandboxReapedLocked(targetSbID)
 		o.mu.Unlock()
+		o.drainAndStopSnapshotCoord(ctx, agt.ID)
 		o.bindBundleExecutor(firstNonEmpty(liveWsID, env.WorkspaceID), targetSbID, nil)
 
 		if !isTypedSandboxNotFound(pollErr) {

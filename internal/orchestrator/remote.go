@@ -1794,6 +1794,7 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 				}
 				o.mu.Lock()
 				o.remoteSandboxes[agent.ID] = reattached
+				delete(o.reapedSandboxes, reattached.sandboxID)
 				o.sandboxToAgent[entry.name+":"+persistedID] = agent.ID
 				o.mu.Unlock()
 				if stateLabel != "" {
@@ -2233,6 +2234,7 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 	// so a concurrent reaper can never observe a persisted sandbox_id missing from the in-memory map.
 	o.mu.Lock()
 	o.remoteSandboxes[agent.ID] = live
+	delete(o.reapedSandboxes, live.sandboxID)
 	o.sandboxToAgent[entry.name+":"+inst.SandboxID] = agent.ID
 	o.mu.Unlock()
 
@@ -2756,6 +2758,27 @@ func (o *Orchestrator) reapRemoteSandbox(ctx context.Context, agentID string, cl
 	o.reapRemoteSandboxWithNote(ctx, agentID, cleanupWorkspace, reason, "")
 }
 
+// reapedSandboxRetention bounds how long a reaped sandbox ID is remembered; a stale scheduler
+// can only be descheduled for a tiny window, so a short retention is ample.
+const reapedSandboxRetention = 10 * time.Minute
+
+// markSandboxReapedLocked records sandboxID as deliberately reaped. Caller holds o.mu.
+func (o *Orchestrator) markSandboxReapedLocked(sandboxID string) {
+	if sandboxID == "" {
+		return
+	}
+	now := o.now()
+	if o.reapedSandboxes == nil {
+		o.reapedSandboxes = make(map[string]time.Time)
+	}
+	for id, at := range o.reapedSandboxes {
+		if now.Sub(at) > reapedSandboxRetention {
+			delete(o.reapedSandboxes, id)
+		}
+	}
+	o.reapedSandboxes[sandboxID] = now
+}
+
 func (o *Orchestrator) reapRemoteSandboxWithNote(ctx context.Context, agentID string, cleanupWorkspace bool, reason, note string) {
 	o.mu.Lock()
 	live := o.remoteSandboxes[agentID]
@@ -2772,6 +2795,7 @@ func (o *Orchestrator) reapRemoteSandboxWithNote(ctx context.Context, agentID st
 		liveWsID = live.workspaceID
 		delete(o.sandboxToAgent, liveDriver+":"+liveSbID)
 		delete(o.remoteSandboxes, agentID)
+		o.markSandboxReapedLocked(liveSbID)
 		if reason != "" {
 			// Nit 1: only record deliberateReap while a turn for agentID is actively in flight;
 			// when not in flight, clean up immediately to prevent unbounded map growth.

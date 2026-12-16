@@ -2087,3 +2087,261 @@ func TestSnapshotCoord_StoppingSkipsQueuedFollowUpCycle(t *testing.T) {
 		t.Fatal("expected durable snapshot_pending=true preserved when follow-up skipped on shutdown")
 	}
 }
+
+// TestTerminate_LateAsyncSnapshotBeforeReapReleasesKeepAlive pins the window between
+// Terminate's final coordinator drain and the sandbox reap: a cancelled shell open that
+// unwinds there schedules an async snapshot whose keep-awake lease must not outlive Terminate.
+func TestTerminate_LateAsyncSnapshotBeforeReapReleasesKeepAlive(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	tmp := t.TempDir()
+	repo := initReviewGitRepo(t)
+	ds, err := store.OpenDaemonStore(filepath.Join(tmp, "daemon.db"))
+	if err != nil {
+		t.Fatalf("OpenDaemonStore: %v", err)
+	}
+	t.Cleanup(func() { _ = ds.Close() })
+
+	drv := newReviewControllableDriver(t)
+	conn := connectReviewProvider(t, drv)
+	t.Cleanup(func() {
+		_ = conn.prov.Close()
+		conn.closeTransportOnly()
+	})
+	orch, ocancel := newReviewOrchestrator(t, ds, tmp, filepath.Join(tmp, "shadows"), filepath.Join(tmp, "objects"), conn.prov, nil)
+	t.Cleanup(func() {
+		ocancel()
+		orch.Stop()
+	})
+
+	spawned, err := orch.SpawnManagedAgent(ctx, SpawnRequest{
+		Name:       "term-late-async-snap",
+		SpecRef:    "worker",
+		Harness:    "yoke-native",
+		WorkDir:    repo,
+		Remote:     true,
+		DriverName: "fake-remote",
+	})
+	if err != nil {
+		t.Fatalf("SpawnManagedAgent: %v", err)
+	}
+	agID := spawned.Detail.Agent.ID
+	if _, err := orch.ExecAgent(ctx, ExecAgentRequest{AgentID: agID, Command: "true"}); err != nil {
+		t.Fatalf("warmup ExecAgent: %v", err)
+	}
+	if err := orch.waitForSnapshotCoverage(ctx, agID, 0); err != nil {
+		t.Fatalf("warmup coverage: %v", err)
+	}
+
+	// Simulate the unwinding shell open scheduling its snapshot while the sandbox is still live.
+	orch.testBeforeTerminateReapHook = func(id string) {
+		sbID := orch.LiveRemoteSandboxID(id)
+		if sbID == "" {
+			t.Errorf("expected live sandbox in hook")
+			return
+		}
+		orch.scheduleAsyncSnapshot(id, sbID, "", "clearing pending snapshot after aborted shell open")
+	}
+	if err := orch.Terminate(ctx, agID); err != nil {
+		t.Fatalf("Terminate: %v", err)
+	}
+	if got := orch.ActiveKeepAliveCount(agID); got != 0 {
+		t.Fatalf("leaked keep-alive leases after Terminate: %d", got)
+	}
+	if c := orch.getSnapshotCoord(agID); c != nil {
+		t.Fatalf("leaked snapshot coordinator after Terminate")
+	}
+}
+
+func newWarmRemoteAgentForSnapRace(t *testing.T, ctx context.Context, name string, mut func(*Config)) (*Orchestrator, string) {
+	t.Helper()
+	tmp := t.TempDir()
+	repo := initReviewGitRepo(t)
+	ds, err := store.OpenDaemonStore(filepath.Join(tmp, "daemon.db"))
+	if err != nil {
+		t.Fatalf("OpenDaemonStore: %v", err)
+	}
+	t.Cleanup(func() { _ = ds.Close() })
+	drv := newReviewControllableDriver(t)
+	conn := connectReviewProvider(t, drv)
+	t.Cleanup(func() {
+		_ = conn.prov.Close()
+		conn.closeTransportOnly()
+	})
+	orch, ocancel := newReviewOrchestrator(t, ds, tmp, filepath.Join(tmp, "shadows"), filepath.Join(tmp, "objects"), conn.prov, mut)
+	t.Cleanup(func() {
+		ocancel()
+		orch.Stop()
+	})
+	spawned, err := orch.SpawnManagedAgent(ctx, SpawnRequest{
+		Name:       name,
+		SpecRef:    "worker",
+		Harness:    "yoke-native",
+		WorkDir:    repo,
+		Remote:     true,
+		DriverName: "fake-remote",
+	})
+	if err != nil {
+		t.Fatalf("SpawnManagedAgent: %v", err)
+	}
+	agID := spawned.Detail.Agent.ID
+	if _, err := orch.ExecAgent(ctx, ExecAgentRequest{AgentID: agID, Command: "true"}); err != nil {
+		t.Fatalf("warmup ExecAgent: %v", err)
+	}
+	if err := orch.waitForSnapshotCoverage(ctx, agID, 0); err != nil {
+		t.Fatalf("warmup coverage: %v", err)
+	}
+	return orch, agID
+}
+
+// TestScheduleAsyncSnapshot_RefusedAfterSandboxReaped pins the interleaving where a caller
+// read the live sandbox id, was descheduled, and Terminate reaped and drained before the
+// caller scheduled: the schedule must be refused with no coordinator and no lease.
+func TestScheduleAsyncSnapshot_RefusedAfterSandboxReaped(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	orch, agID := newWarmRemoteAgentForSnapRace(t, ctx, "snap-refused-after-reap", nil)
+
+	staleSbID := orch.LiveRemoteSandboxID(agID) // the caller's liveness read
+	if staleSbID == "" {
+		t.Fatalf("expected live sandbox before Terminate")
+	}
+	if err := orch.Terminate(ctx, agID); err != nil {
+		t.Fatalf("Terminate: %v", err)
+	}
+	// The descheduled caller resumes only now.
+	if seq := orch.scheduleAsyncSnapshot(agID, staleSbID, "", "clearing pending snapshot after aborted shell open"); seq != 0 {
+		t.Fatalf("schedule against reaped sandbox must be refused, got seq=%d", seq)
+	}
+	if got := orch.ActiveKeepAliveCount(agID); got != 0 {
+		t.Fatalf("leaked keep-alive leases: %d", got)
+	}
+	if c := orch.getSnapshotCoord(agID); c != nil {
+		t.Fatalf("leaked snapshot coordinator after refused schedule")
+	}
+}
+
+// TestScheduleAsyncSnapshot_DrainBetweenLeaseReserveAndAcquire pins the gap between
+// ensureAsyncLeaseLocked and startOrRenewAsyncLease: a drain landing there must leave no
+// lease or heartbeat behind and must not block.
+func TestScheduleAsyncSnapshot_DrainBetweenLeaseReserveAndAcquire(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	orch, agID := newWarmRemoteAgentForSnapRace(t, ctx, "snap-lease-gap", nil)
+
+	sbID := orch.LiveRemoteSandboxID(agID)
+	drainDone := make(chan struct{})
+	orch.testAfterAsyncLeaseReservedHook = func(id string) {
+		c := orch.getSnapshotCoord(id)
+		if c == nil {
+			t.Errorf("expected coordinator in lease gap")
+			close(drainDone)
+			return
+		}
+		// A concurrent drain takes the reserved lease and then waits for its heartbeat, which
+		// only the schedule call (resuming after this hook) can finish or abandon.
+		go func() {
+			defer close(drainDone)
+			orch.drainAndStopSnapshotCoord(ctx, id)
+		}()
+		for i := 0; i < 5000; i++ {
+			c.mu.Lock()
+			d := c.drained
+			c.mu.Unlock()
+			if d {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+		t.Errorf("drain never took the coordinator")
+	}
+	done := make(chan uint64, 1)
+	go func() { done <- orch.scheduleAsyncSnapshot(agID, sbID, "", "gap") }()
+	select {
+	case seq := <-done:
+		if seq != 0 {
+			t.Fatalf("schedule drained mid-flight must report refusal, got seq=%d", seq)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("scheduleAsyncSnapshot/drain deadlocked in lease gap")
+	}
+	orch.testAfterAsyncLeaseReservedHook = nil
+	select {
+	case <-drainDone:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("drain deadlocked waiting for an abandoned heartbeat")
+	}
+	if got := orch.ActiveKeepAliveCount(agID); got != 0 {
+		t.Fatalf("leaked keep-alive leases: %d", got)
+	}
+	if c := orch.getSnapshotCoord(agID); c != nil {
+		t.Fatalf("leaked snapshot coordinator")
+	}
+}
+
+// TestRetire_LateAsyncSnapshotBeforeReapReleasesKeepAliveAndCoord pins the Retire window: an exec
+// or cancelled shell open scheduling a snapshot after Retire's early drain but before its Step C
+// reap must not leave a self-renewing keep-awake lease or a coordinator on the retired agent.
+func TestRetire_LateAsyncSnapshotBeforeReapReleasesKeepAliveAndCoord(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+	const ttl = 200 * time.Millisecond
+	orch, agID := newWarmRemoteAgentForSnapRace(t, ctx, "retire-late-async-snap", func(cfg *Config) {
+		cfg.AsyncSnapshotLeaseTTL = ttl
+	})
+	orch.testBeforeRetireReapHook = func(id string) {
+		sbID := orch.LiveRemoteSandboxID(id)
+		if sbID == "" {
+			t.Errorf("expected live sandbox in hook")
+			return
+		}
+		orch.scheduleAsyncSnapshot(id, sbID, "", "capturing post-exec snapshot")
+	}
+	if _, err := orch.RetireAgent(ctx, agID, store.RetireRejectIfActive); err != nil {
+		t.Fatalf("RetireAgent: %v", err)
+	}
+	time.Sleep(3 * ttl) // a leaked heartbeat would have re-acquired the lease by now
+	if got := orch.ActiveKeepAliveCount(agID); got != 0 {
+		t.Fatalf("retired agent holds %d keep-alive lease(s)", got)
+	}
+	if c := orch.getSnapshotCoord(agID); c != nil {
+		t.Fatalf("retired agent still has a snapshot coordinator")
+	}
+}
+
+// TestRetire_QueuedLateAsyncSnapshotBeforeReapReleasesHeartbeatLease covers the queued case: a
+// schedule landing while a turn is in flight queues instead of starting a worker, so only the
+// heartbeat-renewed lease keeps the retired agent awake. The Retire post-reap drain must stop it.
+func TestRetire_QueuedLateAsyncSnapshotBeforeReapReleasesHeartbeatLease(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+	const ttl = 600 * time.Millisecond
+	orch, agID := newWarmRemoteAgentForSnapRace(t, ctx, "retire-queued-late-async-snap", func(cfg *Config) {
+		cfg.AsyncSnapshotLeaseTTL = ttl
+	})
+	orch.testBeforeRetireReapHook = func(id string) {
+		sbID := orch.LiveRemoteSandboxID(id)
+		if sbID == "" {
+			t.Errorf("expected live sandbox in hook")
+			return
+		}
+		orch.mu.Lock()
+		orch.inFlight[id] = struct{}{}
+		orch.mu.Unlock()
+		orch.scheduleAsyncSnapshot(id, sbID, "", "capturing post-exec snapshot")
+		orch.mu.Lock()
+		delete(orch.inFlight, id)
+		orch.mu.Unlock()
+	}
+	if _, err := orch.RetireAgent(ctx, agID, store.RetireRejectIfActive); err != nil {
+		t.Fatalf("RetireAgent: %v", err)
+	}
+	time.Sleep(5 * ttl) // a leaked heartbeat keeps renewing the lease across several TTLs
+	if got := orch.ActiveKeepAliveCount(agID); got != 0 {
+		t.Fatalf("retired agent holds %d keep-alive lease(s)", got)
+	}
+	if c := orch.getSnapshotCoord(agID); c != nil {
+		t.Fatalf("retired agent still has a snapshot coordinator")
+	}
+}

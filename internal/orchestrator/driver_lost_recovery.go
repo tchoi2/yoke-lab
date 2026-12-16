@@ -408,6 +408,7 @@ func (o *Orchestrator) recoverDriverLostSnapshotLocked(parent context.Context, f
 	}
 	o.mu.Lock()
 	o.remoteSandboxes[agentID] = live
+	delete(o.reapedSandboxes, live.sandboxID)
 	o.sandboxToAgent[entry.name+":"+persistedID] = agentID
 	o.mu.Unlock()
 

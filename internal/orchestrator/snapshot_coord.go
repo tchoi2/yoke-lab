@@ -78,6 +78,9 @@ type remoteSnapshotCoord struct {
 	nextRetryAt   time.Time
 	retryTimer    *time.Timer
 	closed        bool
+	// drained is set (under mu) once the coordinator has been removed from o.snapshotCoords by
+	// drainAndStopSnapshotCoord/stopSnapshotCoord. A drained coordinator is never revived.
+	drained bool
 }
 
 func newRemoteSnapshotCoord(agentID string) *remoteSnapshotCoord {
@@ -161,6 +164,30 @@ func (o *Orchestrator) getOrCreateSnapshotCoord(agentID string) *remoteSnapshotC
 		o.snapshotCoords[aid] = c
 	}
 	return c
+}
+
+// getLiveSnapshotCoord refuses sandboxID if it was deliberately reaped, and otherwise gets or
+// creates the coordinator, both inside ONE o.mu critical section. The reap records the ID
+// under o.mu together with deleting remoteSandboxes, and the drain removes the coordinator
+// under o.mu, so against any schedule either the schedule wins (the drain then releases its
+// lease) or it loses and is refused here without creating a coordinator or lease. Untracked
+// or replaced (not reaped) sandboxes still schedule so pending/degraded handling is preserved.
+func (o *Orchestrator) getLiveSnapshotCoord(agentID, sandboxID string) (*remoteSnapshotCoord, bool) {
+	aid := strings.TrimSpace(agentID)
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if _, reaped := o.reapedSandboxes[sandboxID]; reaped {
+		return nil, false
+	}
+	if o.snapshotCoords == nil {
+		o.snapshotCoords = make(map[string]*remoteSnapshotCoord)
+	}
+	c, ok := o.snapshotCoords[aid]
+	if !ok {
+		c = newRemoteSnapshotCoord(aid)
+		o.snapshotCoords[aid] = c
+	}
+	return c, true
 }
 
 // persistSnapshotPending writes the durable B1/R2/R3 snapshot_pending marker on the
@@ -312,7 +339,7 @@ func (o *Orchestrator) clearPendingIfCoveredOpts(fence store.LeaderFence, agentI
 }
 
 // ensureAsyncLeaseLocked reserves a fresh keep-awake lease ID on c if none is active.
-// The caller MUST invoke startOrRenewAsyncLease(agentID, leaseID, stopCh, doneCh, startedNew)
+// The caller MUST invoke startOrRenewAsyncLease(c, agentID, leaseID, stopCh, doneCh, startedNew)
 // immediately AFTER unlocking c.mu.
 func (c *remoteSnapshotCoord) ensureAsyncLeaseLocked() (leaseID string, stopCh chan struct{}, doneCh chan struct{}, startedNew bool) {
 	if c.leaseID != "" {
@@ -334,16 +361,38 @@ func (c *remoteSnapshotCoord) takeAsyncLeaseForReleaseLocked() (leaseID string, 
 	return leaseID, stopCh, doneCh
 }
 
-func (o *Orchestrator) startOrRenewAsyncLease(agentID, leaseID string, stopCh, doneCh chan struct{}, startedNew bool) {
+// startOrRenewAsyncLease returns false when a concurrent drain took leaseID off c (or drained c)
+// before the lease could be acquired; in that case no lease or heartbeat is left behind.
+func (o *Orchestrator) startOrRenewAsyncLease(c *remoteSnapshotCoord, agentID, leaseID string, stopCh, doneCh chan struct{}, startedNew bool) bool {
 	if leaseID == "" {
-		return
+		return true
+	}
+	stillOwned := func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return !c.drained && c.leaseID == leaseID
+	}
+	abandon := func() bool {
+		// The drain already took (or will take) the lease and waits on doneCh/stopCh for a
+		// heartbeat that will never start: finish them so it cannot block, then drop any lease.
+		if startedNew && doneCh != nil {
+			close(doneCh)
+		}
+		o.ReleaseKeepAlive(agentID, leaseID)
+		return false
+	}
+	if !stillOwned() {
+		return abandon()
 	}
 	ttl := o.asyncSnapshotLeaseTTL()
 	// Acquire/renew synchronously BEFORE returning so there is zero window where
 	// sleepIdleAgent can observe no active keep-awake lease (Constraint #1).
 	o.acquireInternalKeepAlive(agentID, leaseID, "async-snapshot", ttl)
+	if !stillOwned() {
+		return abandon()
+	}
 	if !startedNew {
-		return
+		return true
 	}
 	renewEvery := ttl / 3
 	if renewEvery < minAsyncSnapshotLeaseRenewInterval {
@@ -372,6 +421,7 @@ func (o *Orchestrator) startOrRenewAsyncLease(agentID, leaseID string, stopCh, d
 	}) {
 		close(doneCh)
 	}
+	return true
 }
 
 func (o *Orchestrator) releaseAsyncLease(agentID, leaseID string, stopCh, doneCh chan struct{}) {
@@ -392,11 +442,21 @@ func (o *Orchestrator) releaseAsyncLease(agentID, leaseID string, stopCh, doneCh
 // starts a single background snapshot worker or coalesces into at most 1 queued follow-up
 // snapshot (Constraints #1, #2 & Amendment A5).
 func (o *Orchestrator) scheduleAsyncSnapshot(agentID, sandboxID, remoteRef, detail string) uint64 {
-	c := o.getOrCreateSnapshotCoord(agentID)
+	c, live := o.getLiveSnapshotCoord(agentID, sandboxID)
+	if !live {
+		fmt.Fprintf(os.Stderr, "yoke: skipping async snapshot for agent=%s: sandbox %q was reaped\n", agentID, sandboxID)
+		return 0
+	}
 	turnActive := o.isInFlight(agentID)
 
 	c.pendingDBMu.Lock()
 	c.mu.Lock()
+	if c.drained {
+		// A drain removed this coordinator between the liveness gate and here: never revive it.
+		c.mu.Unlock()
+		c.pendingDBMu.Unlock()
+		return 0
+	}
 	if c.closed {
 		c.closed = false
 	}
@@ -436,8 +496,20 @@ func (o *Orchestrator) scheduleAsyncSnapshot(agentID, sandboxID, remoteRef, deta
 	}
 	c.pendingDBMu.Unlock()
 
+	if o.testAfterAsyncLeaseReservedHook != nil {
+		o.testAfterAsyncLeaseReservedHook(agentID)
+	}
 	// Synchronously acquire/renew keep-awake lease BEFORE returning to caller!
-	o.startOrRenewAsyncLease(agentID, leaseID, stopCh, doneCh, startedNew)
+	if !o.startOrRenewAsyncLease(c, agentID, leaseID, stopCh, doneCh, startedNew) {
+		// A drain took the lease between reservation and acquisition: nothing was leaked.
+		c.mu.Lock()
+		if startWorker {
+			c.inFlight = false
+		}
+		c.broadcastLocked()
+		c.mu.Unlock()
+		return 0
+	}
 
 	if startWorker {
 		if !o.spawnTracked(func() {
@@ -950,7 +1022,7 @@ func (o *Orchestrator) kickQueuedAsyncSnapshotIfAny(agentID string) {
 	c.broadcastLocked()
 	c.mu.Unlock()
 
-	o.startOrRenewAsyncLease(agentID, leaseID, stopCh, doneCh, startedNew)
+	_ = o.startOrRenewAsyncLease(c, agentID, leaseID, stopCh, doneCh, startedNew)
 	if !o.spawnTracked(func() {
 		o.runAsyncSnapshotWorker(c, sbID, ref, detail)
 	}) {
@@ -989,7 +1061,7 @@ func (o *Orchestrator) kickImmediateRecoverySnapshotIfDegraded(agentID string) {
 	c.broadcastLocked()
 	c.mu.Unlock()
 
-	o.startOrRenewAsyncLease(agentID, leaseID, stopCh, doneCh, startedNew)
+	_ = o.startOrRenewAsyncLease(c, agentID, leaseID, stopCh, doneCh, startedNew)
 	if !o.spawnTracked(func() {
 		o.runAsyncSnapshotWorker(c, sbID, ref, "capturing recovery snapshot before retire")
 	}) {
@@ -1032,7 +1104,7 @@ func (o *Orchestrator) snapshotRemoteTurnBoundarySynced(
 	_ = o.persistSnapshotPending(agentID, true)
 	c.pendingDBMu.Unlock()
 
-	o.startOrRenewAsyncLease(agentID, leaseID, stopCh, doneCh, startedNew)
+	_ = o.startOrRenewAsyncLease(c, agentID, leaseID, stopCh, doneCh, startedNew)
 
 	// Wait ONLY for any single already-in-flight snapshot to finish, then immediately claim the slot.
 	for {
@@ -1332,6 +1404,7 @@ func (o *Orchestrator) drainAndStopSnapshotCoord(ctx context.Context, agentID st
 	}
 	c.mu.Lock()
 	c.closed = true
+	c.drained = true
 	c.queued = false
 	c.cancelRetryTimerLocked()
 	relID, relStop, relDone := c.takeAsyncLeaseForReleaseLocked()
@@ -1373,6 +1446,7 @@ func (o *Orchestrator) stopSnapshotCoord(agentID string) {
 	}
 	c.mu.Lock()
 	c.closed = true
+	c.drained = true
 	c.queued = false
 	c.cancelRetryTimerLocked()
 	relID, relStop, relDone := c.takeAsyncLeaseForReleaseLocked()

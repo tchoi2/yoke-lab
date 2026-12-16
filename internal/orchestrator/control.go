@@ -408,7 +408,15 @@ func (o *Orchestrator) Terminate(ctx context.Context, agentID string) error {
 		reapNote = "terminate snapshot failed (unsnapshotted work may be lost): " + snapErr.Error()
 	}
 	o.clearAwake(agt.ID)
+	if o.testBeforeTerminateReapHook != nil {
+		o.testBeforeTerminateReapHook(agt.ID)
+	}
 	o.reapRemoteSandboxWithNote(ctx, agt.ID, false, "terminate", reapNote)
+	// A cancelled shell open can unwind between the drain above and the reap, see the
+	// sandbox as still live, and schedule an async snapshot (new coordinator + keep-awake
+	// lease). Once the reap has removed the live sandbox no further snapshot can be
+	// scheduled, so drain once more to release that lease instead of leaking it.
+	o.drainAndStopSnapshotCoord(ctx, agt.ID)
 	o.notifySessionEnded(agt.ActiveSessionID)
 	if fence, ok := o.leader.Fence(); ok && agt.State != store.AgentStateRetired {
 		var outboxItems []store.OutboxItem
@@ -706,7 +714,14 @@ func (o *Orchestrator) prepareRetireBody(ctx context.Context, agentID string, ch
 	targetIDs := make([]string, 0, len(targets))
 	for _, t := range targets {
 		targetIDs = append(targetIDs, t.ID)
+		if o.testBeforeRetireReapHook != nil {
+			o.testBeforeRetireReapHook(t.ID)
+		}
 		o.reapRemoteSandbox(ctx, t.ID, false, "retire")
+		// Retire drained earlier but then spent time in quiesce and the Step B snapshot; an exec or
+		// cancelled shell open unwinding in that gap may have scheduled a new coordinator and lease.
+		// The reap has now recorded the sandbox as reaped, so drain once more to release them.
+		o.drainAndStopSnapshotCoord(ctx, t.ID)
 		o.notifySessionEnded(t.ActiveSessionID)
 	}
 	return policy, targetIDs, nil

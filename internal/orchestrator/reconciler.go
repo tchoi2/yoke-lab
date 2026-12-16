@@ -170,23 +170,29 @@ type Orchestrator struct {
 	remoteDrivers                map[string]*remoteDriverEntry
 	remoteSandboxes              map[string]*liveRemoteSandbox
 	sandboxToAgent               map[string]string
-	bundleExecutors              map[string]executor.WorkspaceExecutor
-	deliberateReap               map[string]string
-	lostSandboxes                map[string]lostSandboxRecord
-	creatingRemote               map[string]struct{}
-	creatingSandboxRefs          map[string]creatingSandboxRef
-	reapBackoff                  map[string]remoteReapBackoff
-	agentReconcileLocks          map[string]*agentMutex
-	localWorkspaceLocks          map[string]*refCountedMutex
-	keepAliveLeases              map[string]map[string]keepAliveEntry
-	prewarming                   map[string]struct{}
-	activeShells                 map[string]map[string]*AgentShell
-	activeExecs                  map[string]int
-	snapshotCoords               map[string]*remoteSnapshotCoord
-	lastOrphanScanAt             time.Time
-	lastOrphanReaped             int
-	remoteWatchWG                sync.WaitGroup
-	eventHub                     *agentEventHub
+	// reapedSandboxes records sandbox IDs deliberately torn down by reapRemoteSandboxWithNote
+	// (terminate/retire) and the rewind recycle paths, written under o.mu in the same critical
+	// section that deletes remoteSandboxes. The sleep destroy path does not record here.
+	// scheduleAsyncSnapshot refuses them so a caller that read the live ID before the reap can
+	// never recreate a coordinator or lease. Entries are cleared when that ID is registered live again.
+	reapedSandboxes     map[string]time.Time
+	bundleExecutors     map[string]executor.WorkspaceExecutor
+	deliberateReap      map[string]string
+	lostSandboxes       map[string]lostSandboxRecord
+	creatingRemote      map[string]struct{}
+	creatingSandboxRefs map[string]creatingSandboxRef
+	reapBackoff         map[string]remoteReapBackoff
+	agentReconcileLocks map[string]*agentMutex
+	localWorkspaceLocks map[string]*refCountedMutex
+	keepAliveLeases     map[string]map[string]keepAliveEntry
+	prewarming          map[string]struct{}
+	activeShells        map[string]map[string]*AgentShell
+	activeExecs         map[string]int
+	snapshotCoords      map[string]*remoteSnapshotCoord
+	lastOrphanScanAt    time.Time
+	lastOrphanReaped    int
+	remoteWatchWG       sync.WaitGroup
+	eventHub            *agentEventHub
 
 	ctx          context.Context
 	cancel       context.CancelFunc
@@ -235,6 +241,9 @@ type Orchestrator struct {
 	testLocalRecoverySnapshotHook                     func(ctx context.Context, agentID, workspaceID string) error
 	testLocalReconcileStoreErrHook                    func(agentID string) error
 	testBeforeExecRewindCheckHook                     func(agentID string)
+	testBeforeTerminateReapHook                       func(agentID string)
+	testAfterAsyncLeaseReservedHook                   func(agentID string)
+	testBeforeRetireReapHook                          func(agentID string)
 	testAfterWorkspaceHasNonRetiredCheckHook          func(workspaceID string)
 	testStatDevFn                                     func(path string) (uint64, bool)
 }
