@@ -86,6 +86,24 @@ func TestVerifyZeroSecretEnvExemptionIsExact(t *testing.T) {
 	}
 }
 
+func TestVerifyZeroSecretEnvExemptVarCarryingDifferentSecretIsRefused(t *testing.T) {
+	exempt := map[string]string{"AGY_LLM_GATEWAY_API_KEY": testSecretA}
+	secrets := []string{testSecretA, testSecretB}
+
+	// The exempt variable holds a DIFFERENT daemon secret than the one it may carry.
+	err := VerifyZeroSecretEnv("agy", map[string]string{"AGY_LLM_GATEWAY_API_KEY": testSecretB}, secrets, exempt)
+	if err == nil {
+		t.Fatal("exempt var carrying a different daemon secret must be refused")
+	}
+	if !strings.Contains(err.Error(), "AGY_LLM_GATEWAY_API_KEY") || strings.Contains(err.Error(), testSecretB) {
+		t.Fatalf("error must name the var and never the secret: %v", err)
+	}
+	// Its expected value with extra material around it is not the exempt value.
+	if err := VerifyZeroSecretEnv("agy", map[string]string{"AGY_LLM_GATEWAY_API_KEY": "x-" + testSecretA}, secrets, exempt); err == nil {
+		t.Error("exempt secret embedded in a larger value must be refused")
+	}
+}
+
 func TestDaemonSecretSourceDefaultsEmpty(t *testing.T) {
 	SetDaemonSecretSource(nil)
 	if got := CurrentDaemonSecrets(); len(got.EnvNames) != 0 || len(got.Values) != 0 {

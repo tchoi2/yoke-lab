@@ -54,9 +54,14 @@ func CurrentDaemonSecrets() DaemonSecrets {
 //   - matching is a substring check, so a secret embedded in a larger value
 //     (a URL, a header, a JSON blob) is caught too;
 //   - exempt maps a variable name to the one secret value that variable is
-//     explicitly allowed to carry (a documented, deliberately injected key).
-//     Only that exact secret is skipped for that variable; every other secret is
-//     still checked there, and the exempt secret is still refused everywhere else.
+//     explicitly allowed to carry (a documented, deliberately injected key). The
+//     expected value must come from a source independent of env (the host
+//     environment the adapter forwards), never from env itself. The exemption
+//     applies only while the variable's whole value equals that expected value and
+//     only for that one secret: any other value in the variable (for example a
+//     different daemon secret stuffed in through Policy.Env) gets the full check,
+//     every other secret is still checked there, and the exempt secret is still
+//     refused everywhere else.
 //
 // The returned error names the offending variable but never contains any secret
 // value. adapterName prefixes the error (for example "claude").
@@ -84,7 +89,7 @@ func VerifyZeroSecretEnv(adapterName string, env map[string]string, secrets []st
 			continue
 		}
 		for _, s := range active {
-			if ex, ok := exempt[k]; ok && ex == s {
+			if ex, ok := exempt[k]; ok && ex == s && v == ex {
 				continue
 			}
 			if strings.Contains(v, s) {

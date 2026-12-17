@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/tchoi2/yoke/internal/sandbox"
@@ -41,4 +42,31 @@ func buildSystemdScopePrefix(unitName string, limits sandbox.ResourceLimits, hos
 	}
 	args = append(args, "--")
 	return args
+}
+
+// launcherEnvAllowlist is the ONLY set of daemon variables the systemd-run / bwrap
+// launcher process inherits: PATH to resolve helpers, and the two variables
+// `systemd-run --user` needs to find the user manager's bus. The launcher (and the
+// in-jail init that stays PID 1 of the jail) therefore never holds daemon secrets
+// in /proc/<pid>/environ. The target's own environment is delivered separately
+// (bwrap --clearenv plus LaunchSpec.Env), not through this variable set.
+var launcherEnvAllowlist = []string{"PATH", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"}
+
+// minimalLauncherEnv filters hostEnv (normally os.Environ()) down to
+// launcherEnvAllowlist, in allowlist order. It never returns an unset-nil slice, so
+// assigning it to exec.Cmd.Env can not fall back to inheriting the daemon env.
+func minimalLauncherEnv(hostEnv []string) []string {
+	out := make([]string, 0, len(launcherEnvAllowlist))
+	for _, name := range launcherEnvAllowlist {
+		val, found := "", false
+		for _, kv := range hostEnv {
+			if k, v, ok := strings.Cut(kv, "="); ok && k == name {
+				val, found = v, true
+			}
+		}
+		if found {
+			out = append(out, name+"="+val)
+		}
+	}
+	return out
 }

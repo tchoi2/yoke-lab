@@ -272,6 +272,13 @@ func (p *Provider) launchPlatform(
 	}
 
 	cmd := exec.Command(cmdBin, cmdArgs...)
+	cmd.Env = minimalLauncherEnv(os.Environ())
+	if mut.Mount.OmitClearEnv {
+		// P7 control mutant only: reproduce the weakness the ambient-credential probe
+		// must detect (bwrap without --clearenv inheriting the daemon environment).
+		// Never reachable outside the conformance control run.
+		cmd.Env = os.Environ()
+	}
 	cmd.WaitDelay = 300 * time.Millisecond
 	cmd.ExtraFiles = extraFiles
 	stdoutBuf, stderrBuf, readDiagStderr := configureLaunchStdio(cmd, effectiveSpec)
@@ -400,6 +407,7 @@ func (p *Provider) launchNoMntNSFault(
 	cmdArgs := append(prefix[1:], execPath, JailExecSubcommand, strconv.Itoa(DefaultCfgFD), strconv.Itoa(DefaultSyncFD), "--")
 
 	cmd := exec.Command(prefix[0], cmdArgs...)
+	cmd.Env = minimalLauncherEnv(os.Environ())
 	cmd.WaitDelay = 300 * time.Millisecond
 	cmd.ExtraFiles = []*os.File{sp.childF, cfgFD}
 	stdoutBuf, stderrBuf, readDiagStderr := configureLaunchStdio(cmd, spec)

@@ -45,6 +45,12 @@ var (
 // a full stdout buffer so cross-sandbox isolation tests can verify mutant detection.
 var unsafeBlockingProcStdoutMutant atomic.Bool
 
+// unsafeBlockingProcStdoutMutantEngaged counts how many times the mutant path has
+// actually parked the notifLoop on a full stdout buffer. It is a test-only
+// synchronization signal (never read in production) that lets a test wait for the
+// blocking to really be in effect instead of guessing with a sleep.
+var unsafeBlockingProcStdoutMutantEngaged atomic.Int64
+
 // ProcStreamOptions configures optional tuning for OpenProcWithOptions and OpenProcStream.
 type ProcStreamOptions struct {
 	// StdinWriteTimeout bounds each Stdin().Write call's proc.write RPC(s).
@@ -824,6 +830,9 @@ func (b *boundedByteBuffer) pushBlockingForTest(ctx context.Context, data []byte
 
 	b.mu.Lock()
 	for !b.closed && !b.aborted && ctx.Err() == nil && (b.queued+len(data) > b.maxBytes || (b.maxChunks > 0 && len(b.chunks) >= b.maxChunks)) {
+		// Signalled under b.mu immediately before cond.Wait releases it, so an
+		// observer that sees the count rise knows this goroutine is parked.
+		unsafeBlockingProcStdoutMutantEngaged.Add(1)
 		b.cond.Wait()
 	}
 	if b.closed || b.aborted || ctx.Err() != nil {

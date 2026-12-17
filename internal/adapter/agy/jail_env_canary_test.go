@@ -137,24 +137,49 @@ func TestJailedLaunchRefusesDaemonSecretUnderAnyVarName(t *testing.T) {
 }
 
 // AGY_LLM_GATEWAY_API_KEY is a documented remaining Zone 1 gap: the one variable that
-// may carry the operator-supplied gateway key into the jail. Exactly that key in
-// exactly that variable is allowed; the same key anywhere else is still refused.
+// may carry the operator-supplied gateway key into the jail. Exactly the host's key in
+// exactly that variable is allowed; the same key anywhere else is still refused, and a
+// DIFFERENT daemon secret stuffed into that variable (via Policy.Env) is refused too.
 func TestJailedLaunchAgyGatewayKeyExemptionIsExact(t *testing.T) {
+	const gwKey = "host-gateway-key-0123456789"
 	setCanaryDaemonEnv(t)
+	t.Setenv("AGY_LLM_GATEWAY_API_KEY", gwKey)
+	agentproc.SetDaemonSecretSource(func() agentproc.DaemonSecrets {
+		return agentproc.DaemonSecrets{EnvNames: []string{"CUSTOM_PROVIDER_KEY"}, Values: []string{canaryProviderKey, gwKey}}
+	})
 	adp := newCanaryAdapter(t)
 
-	pj, err := adp.prepareJailedLaunch(t.TempDir(), "{}", nil, map[string]string{"AGY_LLM_GATEWAY_API_KEY": canaryProviderKey}, nil, "agt_1", "tok_1", false)
+	pj, err := adp.prepareJailedLaunch(t.TempDir(), "{}", nil, nil, nil, "agt_1", "tok_1", false)
 	if err != nil {
 		t.Fatalf("documented gateway key passthrough refused: %v", err)
 	}
-	if pj.spec.Env["AGY_LLM_GATEWAY_API_KEY"] != canaryProviderKey {
+	if pj.spec.Env["AGY_LLM_GATEWAY_API_KEY"] != gwKey {
 		t.Errorf("gateway key not forwarded")
 	}
 	pj.cleanup()
 
-	_, err = adp.prepareJailedLaunch(t.TempDir(), "{}", nil, map[string]string{"AGY_LLM_GATEWAY_API_KEY": canaryProviderKey, "FOO_MISC": canaryProviderKey}, nil, "agt_1", "tok_1", false)
+	_, err = adp.prepareJailedLaunch(t.TempDir(), "{}", nil, map[string]string{"FOO_MISC": gwKey}, nil, "agt_1", "tok_1", false)
 	if err == nil {
 		t.Fatal("the gateway key duplicated in another var must be refused")
+	}
+
+	// A different daemon secret in the exempt variable is not the expected value.
+	_, err = adp.prepareJailedLaunch(t.TempDir(), "{}", nil, map[string]string{"AGY_LLM_GATEWAY_API_KEY": canaryProviderKey}, nil, "agt_1", "tok_1", false)
+	if err == nil {
+		t.Fatal("a different daemon secret in the exempt var must be refused")
+	}
+	if strings.Contains(err.Error(), canaryProviderKey) || !strings.Contains(err.Error(), "AGY_LLM_GATEWAY_API_KEY") {
+		t.Fatalf("error must name the var and never the value: %v", err)
+	}
+}
+
+func TestJailedAgyKeyExemptionsComeFromHostEnvOnly(t *testing.T) {
+	if got := jailedAgyKeyExemptions([]string{"PATH=/bin"}); len(got) != 0 {
+		t.Errorf("no host key must mean no exemption, got %v", got)
+	}
+	got := jailedAgyKeyExemptions([]string{"AGY_LLM_GATEWAY_API_KEY=k-host-0123456789", "OTHER=x"})
+	if len(got) != 1 || got["AGY_LLM_GATEWAY_API_KEY"] != "k-host-0123456789" {
+		t.Errorf("unexpected exemptions %v", got)
 	}
 }
 

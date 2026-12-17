@@ -297,7 +297,7 @@ func (a *Adapter) prepareJailedLaunch(
 
 	// Fail closed BEFORE spawning if any daemon secret would reach the jail in an
 	// env var other than the documented AGY_LLM_GATEWAY_API_KEY passthrough.
-	if err := agentproc.VerifyZeroSecretEnv("agy", envMap, agentproc.CurrentDaemonSecrets().Values, jailedAgyKeyExemptions(envMap)); err != nil {
+	if err := agentproc.VerifyZeroSecretEnv("agy", envMap, agentproc.CurrentDaemonSecrets().Values, jailedAgyKeyExemptions(os.Environ())); err != nil {
 		return nil, err
 	}
 
@@ -721,11 +721,25 @@ var jailedAgyGatewayEnv = []string{
 	"SSL_CERT_FILE",
 }
 
-// jailedAgyKeyExemptions lets exactly the current AGY_LLM_GATEWAY_API_KEY value sit in
+// jailedAgyKeyExemptions lets exactly the host's AGY_LLM_GATEWAY_API_KEY value sit in
 // exactly that variable; it and every other daemon secret stay forbidden elsewhere.
-func jailedAgyKeyExemptions(env map[string]string) map[string]string {
-	if v := env["AGY_LLM_GATEWAY_API_KEY"]; v != "" {
+// The expected value is read from the host environment, not from the jail env, so a
+// different daemon secret stuffed into that variable (for example via Policy.Env) is
+// not exempt and fails closed.
+func jailedAgyKeyExemptions(hostEnv []string) map[string]string {
+	if v := hostEnvValue(hostEnv, "AGY_LLM_GATEWAY_API_KEY"); v != "" {
 		return map[string]string{"AGY_LLM_GATEWAY_API_KEY": v}
 	}
 	return nil
+}
+
+// hostEnvValue returns the last value of name in a KEY=VALUE slice, or "".
+func hostEnvValue(hostEnv []string, name string) string {
+	val := ""
+	for _, kv := range hostEnv {
+		if k, v, ok := strings.Cut(kv, "="); ok && k == name {
+			val = v
+		}
+	}
+	return val
 }

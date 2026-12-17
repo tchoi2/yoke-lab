@@ -489,7 +489,7 @@ func spawnAndWaitServerJailed(
 
 	// Fail closed BEFORE spawning if any daemon secret would reach the jail in an
 	// env var other than a documented provider-key passthrough (a remaining Zone 1 gap).
-	if err := agentproc.VerifyZeroSecretEnv("opencode", envMap, agentproc.CurrentDaemonSecrets().Values, jailedOpencodeKeyExemptions(envMap)); err != nil {
+	if err := agentproc.VerifyZeroSecretEnv("opencode", envMap, agentproc.CurrentDaemonSecrets().Values, jailedOpencodeKeyExemptions(os.Environ())); err != nil {
 		_ = eb.Close()
 		_ = os.RemoveAll(socketDir)
 		return nil, err

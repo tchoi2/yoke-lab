@@ -109,6 +109,32 @@ func TestJailedLaunchOpencodeForwardsDocumentedProviderKeyOnly(t *testing.T) {
 	}
 }
 
+// A different daemon secret stuffed into a passthrough variable (via Policy.Env) is
+// not the host's expected value for that variable, so it fails closed.
+func TestJailedLaunchOpencodeRefusesDifferentSecretInPassthroughVar(t *testing.T) {
+	const openaiKey = "sk-openai-real-0123456789abcdef"
+	setCanaryDaemonEnv(t, openaiKey)
+	t.Setenv("OPENAI_API_KEY", openaiKey)
+
+	_, err := launchJailed(t, map[string]string{"OPENAI_API_KEY": canaryProviderKey})
+	if err == nil || errors.Is(err, errRecordedLaunch) {
+		t.Fatalf("expected fail-closed refusal, got %v", err)
+	}
+	if strings.Contains(err.Error(), canaryProviderKey) || !strings.Contains(err.Error(), "OPENAI_API_KEY") {
+		t.Fatalf("error must name the var and never the value: %v", err)
+	}
+}
+
+func TestJailedOpencodeKeyExemptionsComeFromHostEnvOnly(t *testing.T) {
+	if got := jailedOpencodeKeyExemptions([]string{"FOO_SECRET=abcdefghijkl", "OPENAI_API_KEY="}); len(got) != 0 {
+		t.Errorf("non-passthrough or empty host vars must not be exempt: %v", got)
+	}
+	got := jailedOpencodeKeyExemptions([]string{"OPENAI_API_KEY=sk-host-0123456789"})
+	if len(got) != 1 || got["OPENAI_API_KEY"] != "sk-host-0123456789" {
+		t.Errorf("unexpected exemptions %v", got)
+	}
+}
+
 func TestJailedLaunchRefusesNonPassthroughDaemonSecret(t *testing.T) {
 	setCanaryDaemonEnv(t)
 	_, err := launchJailed(t, map[string]string{"FOO_MISC": canaryProviderKey})

@@ -407,12 +407,18 @@ var jailedOpencodeProviderKeyEnv = []string{
 }
 
 // jailedOpencodeKeyExemptions maps each documented passthrough variable present in
-// env to its current value, so the zero-secret check lets exactly that value sit in
-// exactly that variable and nowhere else.
-func jailedOpencodeKeyExemptions(env map[string]string) map[string]string {
-	ex := make(map[string]string, len(jailedOpencodeProviderKeyEnv))
+// the host environment to its host value, so the zero-secret check lets exactly that
+// value sit in exactly that variable and nowhere else. The expected value comes from
+// the host, not from the jail env: a different daemon secret placed in one of these
+// variables (for example via Policy.Env) is not exempt and fails closed.
+func jailedOpencodeKeyExemptions(hostEnv []string) map[string]string {
+	want := make(map[string]bool, len(jailedOpencodeProviderKeyEnv))
 	for _, k := range jailedOpencodeProviderKeyEnv {
-		if v, ok := env[k]; ok && v != "" {
+		want[k] = true
+	}
+	ex := make(map[string]string, len(want))
+	for _, kv := range hostEnv {
+		if k, v, ok := strings.Cut(kv, "="); ok && want[k] && v != "" {
 			ex[k] = v
 		}
 	}

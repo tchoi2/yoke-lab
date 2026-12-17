@@ -483,3 +483,22 @@ func TestBwrapProviderFullJailConformanceRealKernel(t *testing.T) {
 		}
 	})
 }
+
+func TestMinimalLauncherEnvOmitsDaemonSecrets(t *testing.T) {
+	const canary = "canary-daemon-secret-0123456789ab"
+	host := []string{
+		"PATH=/usr/bin", "XDG_RUNTIME_DIR=/run/user/1000", "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus",
+		"HOME=/home/x", "FOO_SECRET=" + canary, "ANTHROPIC_API_KEY=" + canary, "AWS_SECRET_ACCESS_KEY=" + canary,
+		"SSH_AUTH_SOCK=/tmp/agent", "LC_SECRET=" + canary,
+	}
+	got := minimalLauncherEnv(host)
+	if len(got) != 3 {
+		t.Fatalf("want exactly PATH, XDG_RUNTIME_DIR, DBUS_SESSION_BUS_ADDRESS, got %v", got)
+	}
+	if strings.Contains(strings.Join(got, "\n"), canary) {
+		t.Fatalf("daemon secret canary reached the launcher env: %v", got)
+	}
+	if got := minimalLauncherEnv(nil); got == nil || len(got) != 0 {
+		t.Fatalf("empty host env must yield an empty non-nil slice, got %#v", got)
+	}
+}

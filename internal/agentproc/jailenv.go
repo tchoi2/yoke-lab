@@ -6,15 +6,15 @@ import (
 )
 
 // jailHostEnvAllowlist is the ONLY set of daemon (host) environment variables a
-// jailed harness inherits, besides names matching jailHostEnvPrefixAllowlist.
-// Everything else the daemon happens to hold (cloud credentials, provider keys,
+// jailed harness inherits. Everything else the daemon happens to hold (cloud credentials, provider keys,
 // custom gateway keys, FOO_SECRET-style variables, ...) is dropped.
 var jailHostEnvAllowlist = []string{
 	"PATH", "LANG", "TERM", "COLORTERM", "TZ", "USER", "LOGNAME", "SHELL", "NO_COLOR",
+	// The fixed set of standard POSIX locale variables. This is deliberately an
+	// explicit list and not an LC_ prefix match, so LC_SECRET or LC_API_KEY style
+	// names are never inherited.
+	"LC_ALL", "LC_CTYPE", "LC_MESSAGES", "LC_COLLATE", "LC_NUMERIC", "LC_TIME", "LC_MONETARY",
 }
-
-// jailHostEnvPrefixAllowlist lists prefixes of inherited host variables (locale).
-var jailHostEnvPrefixAllowlist = []string{"LC_"}
 
 // JailEnvSpec describes the inputs of JailHarnessEnv.
 type JailEnvSpec struct {
@@ -43,8 +43,8 @@ type JailEnvSpec struct {
 // JailHarnessEnv builds the child environment for a jailed (isolation >= I2) harness
 // launch. It never inherits the daemon environment wholesale. Layers, later wins:
 //
-//  1. host variables on the strict allowlist (PATH, LANG, LC_*, TERM, COLORTERM, TZ,
-//     USER, LOGNAME, SHELL, NO_COLOR) and the adapter's HostPassthrough names;
+//  1. host variables on the strict allowlist (PATH, LANG, the fixed POSIX LC_ set, TERM,
+//     COLORTERM, TZ, USER, LOGNAME, SHELL, NO_COLOR) and the adapter's HostPassthrough names;
 //  2. PolicyEnv;
 //  3. SealedEnv (adapter-controlled isolation variables);
 //  4. the YOKE_AGENT_PROCESS / YOKE_AGENT_TOKEN / YOKE_AGENT_ID markers.
@@ -70,7 +70,7 @@ func JailHarnessEnv(s JailEnvSpec) []string {
 		if !ok || blocked[k] {
 			continue
 		}
-		if allow[k] || hasAnyPrefix(k, jailHostEnvPrefixAllowlist) {
+		if allow[k] {
 			merged[k] = v
 		}
 	}
@@ -97,15 +97,6 @@ func JailHarnessEnv(s JailEnvSpec) []string {
 	}
 	sort.Strings(out)
 	return out
-}
-
-func hasAnyPrefix(k string, prefixes []string) bool {
-	for _, p := range prefixes {
-		if strings.HasPrefix(k, p) {
-			return true
-		}
-	}
-	return false
 }
 
 // blockedSet merges BlockedHarnessEnvVars, the configured provider api_key_env

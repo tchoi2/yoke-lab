@@ -340,6 +340,7 @@ func TestProcStreamCreditRestoreRetryAndPersistentFailure(t *testing.T) {
 func TestProcStreamHostileFloodCrossSandboxIsolation_WithMutant(t *testing.T) {
 	runProbe := func(t *testing.T, blockingMutant bool) (healthyOK bool, hostileErr error, detail string) {
 		t.Helper()
+		unsafeBlockingProcStdoutMutantEngaged.Store(0)
 		unsafeBlockingProcStdoutMutant.Store(blockingMutant)
 		t.Cleanup(func() {
 			unsafeBlockingProcStdoutMutant.Store(false)
@@ -429,8 +430,21 @@ func TestProcStreamHostileFloodCrossSandboxIsolation_WithMutant(t *testing.T) {
 		}
 		defer func() { _ = hostile.Close() }()
 
-		// Give the hostile flood a moment to fill and hit the 64 KiB client buffer.
-		time.Sleep(200 * time.Millisecond)
+		if blockingMutant {
+			// Wait until the mutant has ACTUALLY parked the shared notifLoop on the
+			// full 64 KiB buffer, then probe. A fixed sleep here was load-sensitive:
+			// on a starved host the flood had not yet reached the client when the
+			// probes ran, so the probes passed before the block took effect and the
+			// mutant survived. The probe assertions and their 1.5 s limits below are
+			// unchanged; the deadline here only bounds the setup wait.
+			deadline := time.Now().Add(60 * time.Second)
+			for unsafeBlockingProcStdoutMutantEngaged.Load() == 0 {
+				if time.Now().After(deadline) {
+					t.Fatal("mutant never engaged: flood did not reach the client stdout buffer")
+				}
+				time.Sleep(2 * time.Millisecond)
+			}
+		}
 
 		if !blockingMutant {
 			// In production mode, hostile proc MUST tear down automatically with ErrProcStdoutOverflow.

@@ -64,9 +64,36 @@ func TestJailedLaunchDropsDaemonCanaries(t *testing.T) {
 	if pr := bwrap.NewProvider().Prerequisites(context.Background()); !pr.Supported {
 		t.Skipf("host lacks Linux I2 bwrap prerequisites: %s", pr.Detail)
 	}
-	dump := runJailProbe(t, adp, pj, `for f in /proc/[0-9]*/environ; do tr '\0' '\n' < "$f" 2>/dev/null; done`)
+	// Every /proc/<pid>/environ must either be unreadable (the probe prints an explicit
+	// UNREADABLE marker with the reason, never swallowed) or readable and canary-free.
+	// PID 1 is the in-jail init: it is the process the launcher environment lands in,
+	// so it is reported on its own line and asserted explicitly.
+	dump := runJailProbe(t, adp, pj, `for f in /proc/[0-9]*/environ; do
+  if out=$({ tr '\0' '\n' < "$f"; } 2>&1); then
+    printf '%s\n' "$out"
+    case "$f" in /proc/1/environ) echo "PID1_ENVIRON=READABLE";; esac
+  else
+    case "$f" in /proc/1/environ) echo "PID1_ENVIRON=UNREADABLE: $out";; esac
+    echo "UNREADABLE $f: $out"
+  fi
+done`)
 	if !strings.Contains(dump, "ANTHROPIC_API_KEY="+testPH) {
 		t.Fatalf("probe did not read the jail environ: %q", dump)
+	}
+	switch {
+	case strings.Contains(dump, "PID1_ENVIRON=READABLE"):
+		// Readable: the canary-free assertion below covers its content.
+	case strings.Contains(dump, "PID1_ENVIRON=UNREADABLE:"):
+		line := dump[strings.Index(dump, "PID1_ENVIRON=UNREADABLE:"):]
+		if i := strings.IndexByte(line, '\n'); i >= 0 {
+			line = line[:i]
+		}
+		low := strings.ToLower(line)
+		if !strings.Contains(low, "permission denied") && !strings.Contains(low, "operation not permitted") && !strings.Contains(low, "no such file") {
+			t.Fatalf("/proc/1/environ unreadable for an unexpected reason (want EACCES/EPERM/ENOENT): %s", line)
+		}
+	default:
+		t.Fatalf("probe printed no /proc/1/environ verdict; the PID 1 check was skipped: %q", dump)
 	}
 	assertNoCanary(t, "jail /proc/<pid>/environ", dump)
 }

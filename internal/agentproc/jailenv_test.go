@@ -135,3 +135,26 @@ func TestSanitizeHarnessEnvBlocksConfiguredProviderKeyEnv(t *testing.T) {
 		t.Fatalf("unrelated vars dropped: %v", out)
 	}
 }
+
+func TestJailHarnessEnvLocaleIsFixedSetNotPrefix(t *testing.T) {
+	allowed := []string{"LC_ALL", "LC_CTYPE", "LC_MESSAGES", "LC_COLLATE", "LC_NUMERIC", "LC_TIME", "LC_MONETARY"}
+	denied := []string{"LC_SECRET", "LC_API_KEY", "LC_TOKEN", "LC_PAPER", "LC_"}
+	var host []string
+	for _, k := range allowed {
+		host = append(host, k+"=C")
+	}
+	for _, k := range denied {
+		host = append(host, k+"=canary-"+k)
+	}
+	got := envToMap(t, JailHarnessEnv(JailEnvSpec{HostEnv: host}))
+	for _, k := range allowed {
+		if got[k] != "C" {
+			t.Errorf("standard locale var %s must be inherited", k)
+		}
+	}
+	for _, k := range denied {
+		if _, ok := got[k]; ok {
+			t.Errorf("%s must not be inherited (fixed locale set, not an LC_ prefix match)", k)
+		}
+	}
+}
