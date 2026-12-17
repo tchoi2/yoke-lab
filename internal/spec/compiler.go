@@ -285,6 +285,11 @@ func Compile(sp IndexedSpec, desc adapter.HarnessDescriptor, overrides BoundedOv
 	if sp.Spec.Execution.Egress != "" {
 		env["YOKE_EGRESS_PROFILE"] = sp.Spec.Execution.Egress
 	}
+	// Local jailed claude-code routes model traffic through the egress broker gateway
+	// at the spec's upstream. Remote Mode B resolves its own base URL and is unchanged.
+	if bu := strings.TrimSpace(sp.Spec.Execution.ProviderBaseURL); bu != "" && !opts.RemotePlacement && desc.HarnessID == HarnessClaudeCode {
+		env[claudecode.SpecProviderBaseURLEnv] = bu
+	}
 	if sp.Spec.Execution.ContextPolicy.CacheTTL != "" {
 		env["YOKE_CACHE_TTL"] = sp.Spec.Execution.ContextPolicy.CacheTTL
 	}

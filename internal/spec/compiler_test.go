@@ -755,3 +755,59 @@ func TestCompileAuthModeThreadingAndFailClosed(t *testing.T) {
 		t.Fatalf("Compile(unknown auth_mode): want ErrInvalidSpec, got %v", err)
 	}
 }
+
+func TestCompileProviderBaseURLCarriedOnlyForLocalClaudeCode(t *testing.T) {
+	cat := DefaultDescriptorCatalog()
+	ccDesc, _ := cat.Get(HarnessClaudeCode)
+	ocDesc, _ := cat.Get(HarnessOpenCode)
+
+	mk := func(baseURL string) IndexedSpec {
+		return IndexedSpec{
+			Name: "base-url-test",
+			Ref:  "spec:base-url-test@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			Spec: AgentSpec{
+				APIVersion: DefaultAPIVersion,
+				Kind:       DefaultKind,
+				Metadata:   Metadata{Name: "base-url-test"},
+				Execution: ExecutionContract{
+					MinIsolation:    "I2",
+					ProviderBaseURL: baseURL,
+				},
+				Payload: OpaquePayload{PermissionMode: "bypassPermissions"},
+			},
+		}
+	}
+	const key = "YOKE_PROVIDER_BASE_URL"
+
+	out, err := Compile(mk(" https://gw.example.test/prefix "), ccDesc, BoundedOverrides{}, CompileOptions{RuntimeIsolation: "I2"})
+	if err != nil {
+		t.Fatalf("Compile(local claude-code): %v", err)
+	}
+	if got := out.Profile.Env[key]; got != "https://gw.example.test/prefix" {
+		t.Fatalf("local claude-code Env[%s] = %q, want trimmed spec provider_base_url", key, got)
+	}
+
+	out, err = Compile(mk(""), ccDesc, BoundedOverrides{}, CompileOptions{RuntimeIsolation: "I2"})
+	if err != nil {
+		t.Fatalf("Compile(unset): %v", err)
+	}
+	if _, ok := out.Profile.Env[key]; ok {
+		t.Fatalf("Env[%s] must be absent when provider_base_url is unset", key)
+	}
+
+	out, err = Compile(mk("https://gw.example.test"), ocDesc, BoundedOverrides{}, CompileOptions{RuntimeIsolation: "I2"})
+	if err != nil {
+		t.Fatalf("Compile(opencode): %v", err)
+	}
+	if _, ok := out.Profile.Env[key]; ok {
+		t.Fatalf("Env[%s] must not be set for non claude-code harnesses", key)
+	}
+
+	out, err = Compile(mk("https://gw.example.test"), ccDesc, BoundedOverrides{}, CompileOptions{RemotePlacement: true, RemoteProcSpawn: true, RuntimeIsolation: "I3"})
+	if err != nil {
+		t.Fatalf("Compile(remote claude-code): %v", err)
+	}
+	if _, ok := out.Profile.Env[key]; ok {
+		t.Fatalf("Env[%s] must not be set for remote Mode B (unchanged)", key)
+	}
+}

@@ -437,14 +437,20 @@ func setupHarnessEnv(ctx context.Context, cfg RunConfig, hid, root string) (*har
 			extraEnv["FAKE_CLAUDE_STATE_DIR"] = stateDir
 		}
 
-		adp, err := claudecode.New(claudecode.Config{
+		ccCfg := claudecode.Config{
 			Binary:                 binPath,
 			Store:                  ds,
 			Sandbox:                activeSandbox,
 			LeaseTTL:               20 * time.Second,
 			InterruptEscalateAfter: 2 * time.Second,
 			SleepTimeout:           8 * time.Second,
-		})
+		}
+		if !isReal {
+			// The scripted fake binary never calls a model, but a jailed launch to the
+			// default upstream still requires a Zone 1 credential for the broker gateway.
+			ccCfg.GatewayCredential = func() string { return "sk-ant-conformance-zone1-stub" }
+		}
+		adp, err := claudecode.New(ccCfg)
 		if err != nil {
 			if replaySrv != nil {
 				_ = replaySrv.Close()

@@ -3,6 +3,7 @@ package claudecode
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -45,6 +46,21 @@ type Config struct {
 	Now                    func() time.Time
 	// PTYRunner optionally overrides interactive PTY execution for testability.
 	PTYRunner func(ctx context.Context, cmd *exec.Cmd, req adapter.AttachPTYReq) error
+
+	// GatewayCredential returns the Zone 1 model API key that the local egress
+	// broker gateway swaps in for the in-jail placeholder. It is read per launch
+	// and handed only to the broker, never to the jail. When nil the daemon's
+	// ANTHROPIC_API_KEY environment variable is used.
+	GatewayCredential func() string
+
+	// GatewayRootCAs optionally replaces the system roots used by the broker
+	// gateway to verify the upstream TLS certificate (test CA injection only).
+	GatewayRootCAs *x509.CertPool
+
+	// GatewayAllowInsecureCredential is an explicit opt-in that lets the broker
+	// gateway send the real Zone 1 key to a loopback upstream (tests only). Without
+	// it a loopback upstream receives only the placeholder.
+	GatewayAllowInsecureCredential bool
 }
 
 // Adapter implements adapter.HarnessAdapter for Claude Code using long-lived stream-json workers.
@@ -1129,6 +1145,11 @@ func (a *Adapter) stopWorkerForce(w *worker) error {
 // launches interactive `claude --resume <uuid>` WITHOUT `--disable-slash-commands`,
 // and releases the "pty" lease on exit (D6.2 / D8.7).
 func (a *Adapter) AttachPTY(ctx context.Context, req adapter.AttachPTYReq) error {
+	if a.hasJailedSandbox() {
+		// The interactive PTY runs claude with the daemon environment (which can hold the
+		// real model key) and no jail, so it must not run while a jail is configured.
+		return fmt.Errorf("attach pty: refused: an I2+ jail is configured and the interactive PTY runs unjailed with the daemon environment")
+	}
 	nativeSID := req.NativeSessionID
 	if nativeSID == "" && req.AgentID != "" {
 		if w := a.getWorker(req.AgentID); w != nil {

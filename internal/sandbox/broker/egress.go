@@ -60,6 +60,20 @@ type Config struct {
 	// Only registered VirtualRoutes and DefaultUpstream may reach local host upstreams.
 	VirtualRoutes map[string]*url.URL
 
+	// Gateway optionally enables the credential-injecting model gateway route.
+	// When set, jail requests addressed to the broker itself (origin-form, or
+	// proxy-form for the broker virtual host) are terminated here, the placeholder
+	// credential is verified and swapped for the Zone 1 credential, and the request
+	// is forwarded over verified TLS. Gateway mode replaces DefaultUpstream and
+	// VirtualRoutes for model traffic, and the gateway upstream host is removed
+	// from the CONNECT allowlist so model traffic cannot bypass the route.
+	Gateway *GatewayConfig
+
+	// OnAudit optionally receives every audit entry as it is recorded (called
+	// synchronously outside the broker lock; must not block). Entries never contain
+	// credential values.
+	OnAudit func(AuditEntry)
+
 	// DialTimeout bounds outbound TCP dials (default 10s).
 	DialTimeout time.Duration
 
@@ -209,6 +223,8 @@ type EgressBroker struct {
 	rules           []domainRule
 	defaultUpstream *url.URL
 	virtualRoutes   map[string]*url.URL
+	gw              *gateway
+	onAudit         func(AuditEntry)
 	dialTimeout     time.Duration
 	maxAuditEntries int
 
@@ -308,6 +324,22 @@ func StartEgressBroker(cfg Config) (*EgressBroker, error) {
 		vRoutes[NormalizeHost(k)] = u
 	}
 
+	if cfg.Gateway != nil {
+		if defaultUp != nil || len(vRoutes) > 0 {
+			return nil, fmt.Errorf("egress broker gateway is mutually exclusive with DefaultUpstream and VirtualRoutes")
+		}
+		gwUp, gerr := cloneUpstreamURL(cfg.Gateway.Upstream, "gateway")
+		if gerr != nil {
+			return nil, gerr
+		}
+		rules = dropRulesCoveringHost(rules, NormalizeHost(gwUp.Hostname()))
+		for _, h := range cfg.Gateway.ProtectedHosts {
+			if nh := NormalizeHost(h); nh != "" {
+				rules = dropRulesCoveringHost(rules, nh)
+			}
+		}
+	}
+
 	dialTimeout := cfg.DialTimeout
 	if dialTimeout <= 0 {
 		dialTimeout = defaultDialTimeout
@@ -361,6 +393,7 @@ func StartEgressBroker(cfg Config) (*EgressBroker, error) {
 		virtualRoutes:   vRoutes,
 		dialTimeout:     dialTimeout,
 		maxAuditEntries: maxAudit,
+		onAudit:         cfg.OnAudit,
 		lookupIPFn:      cfg.lookupIP,
 		dialAddrFn:      cfg.dialAddr,
 		activeConns:     make(map[net.Conn]struct{}),
@@ -370,6 +403,15 @@ func StartEgressBroker(cfg Config) (*EgressBroker, error) {
 	}
 	if b.dialAddrFn == nil {
 		b.dialAddrFn = baseDialer.DialContext
+	}
+	if cfg.Gateway != nil {
+		gw, gerr := newGateway(cfg.Gateway, b)
+		if gerr != nil {
+			_ = rawLn.Close()
+			_ = os.Remove(sockPath)
+			return nil, fmt.Errorf("egress broker gateway: %w", gerr)
+		}
+		b.gw = gw
 	}
 
 	b.localTransport = &http.Transport{
@@ -510,14 +552,17 @@ func (b *EgressBroker) recordAudit(entry AuditEntry) {
 		entry.Timestamp = time.Now().UTC()
 	}
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	if len(b.audit) >= b.maxAuditEntries {
 		// Retain the newest entries within the ring bound.
 		copy(b.audit, b.audit[1:])
 		b.audit[len(b.audit)-1] = entry
-		return
+	} else {
+		b.audit = append(b.audit, entry)
 	}
-	b.audit = append(b.audit, entry)
+	b.mu.Unlock()
+	if b.onAudit != nil {
+		b.onAudit(entry)
+	}
 }
 
 func (b *EgressBroker) deny(w http.ResponseWriter, method, target, reason string) {
@@ -681,6 +726,12 @@ func (b *EgressBroker) handleForwardHTTP(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	// 1b. Gateway route: proxy-form request addressed to the broker's own virtual host.
+	if b.gw != nil && reqHost == b.virtualHost {
+		b.serveGateway(w, r)
+		return
+	}
+
 	// 2. Proxy-form request targeting the broker's own virtual host when DefaultUpstream is configured
 	// (e.g. client sets both ANTHROPIC_BASE_URL=http://broker.yoke.internal:18080 and HTTP_PROXY=http://broker.yoke.internal:18080).
 	if b.defaultUpstream != nil && reqHost == b.virtualHost {
@@ -732,6 +783,15 @@ func (b *EgressBroker) handleForwardHTTP(w http.ResponseWriter, r *http.Request)
 
 func (b *EgressBroker) handleOriginHTTP(w http.ResponseWriter, r *http.Request) {
 	host := NormalizeHost(extractHostOnly(r.Host))
+
+	if b.gw != nil {
+		if host == b.virtualHost {
+			b.serveGateway(w, r)
+			return
+		}
+		b.deny(w, r.Method, host+r.URL.RequestURI(), "origin-form destination forbidden (gateway serves only the broker virtual host)")
+		return
+	}
 
 	if host != "" {
 		if vUp, ok := b.virtualRoutes[host]; ok {
@@ -894,6 +954,23 @@ func (b *EgressBroker) Close() error {
 	_ = b.ln.Close()
 	b.localTransport.CloseIdleConnections()
 	b.forwardTransport.CloseIdleConnections()
+	if b.gw != nil {
+		b.gw.transport.CloseIdleConnections()
+	}
 	_ = os.Remove(b.sockPath)
 	return err
+}
+
+// dropRulesCoveringHost removes every allowlist rule (any port) that matches host,
+// so a gateway upstream host can never be reached through CONNECT or proxy-form
+// forwarding.
+func dropRulesCoveringHost(rules []domainRule, host string) []domainRule {
+	out := make([]domainRule, 0, len(rules))
+	for _, r := range rules {
+		if r.matches(host, r.port) {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
 }

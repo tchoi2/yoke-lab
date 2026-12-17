@@ -145,6 +145,8 @@ func TestLocalAgentCrashRecovery_RealSIGKILLMidTurnAndRestart(t *testing.T) {
 		)
 		cmd.Env = append(os.Environ(),
 			"YOKE_CLAUDE_BIN="+fakeClaudeBin,
+			// Zone 1 stand-in: the jailed launch needs a broker gateway credential.
+			"ANTHROPIC_API_KEY=sk-ant-crash-test-zone1-stub",
 			"HOME="+tmp,
 		)
 		cmd.Stdout = buf

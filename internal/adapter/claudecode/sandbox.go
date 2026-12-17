@@ -1,17 +1,38 @@
 package claudecode
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
+	pathpkg "path"
 	"path/filepath"
 	"strings"
 
+	"github.com/tchoi2/yoke/internal/adapter"
 	"github.com/tchoi2/yoke/internal/sandbox"
 	"github.com/tchoi2/yoke/internal/sandbox/broker"
 )
+
+const (
+	// SpecProviderBaseURLEnv carries the spec's execution.provider_base_url through
+	// Policy.Env to the local jail launcher. It is stripped from the jail env.
+	SpecProviderBaseURLEnv = "YOKE_PROVIDER_BASE_URL"
+
+	defaultAnthropicUpstream = "https://api.anthropic.com"
+)
+
+// jailedCredentialEnvVars are the model credential variables that must never reach
+// a jailed claude process from the daemon environment or Policy.Env. The jail gets
+// only ANTHROPIC_API_KEY=<placeholder>, set after filtering.
+var jailedCredentialEnvVars = []string{
+	"ANTHROPIC_API_KEY",
+	"ANTHROPIC_AUTH_TOKEN",
+	"CLAUDE_CODE_OAUTH_TOKEN",
+}
 
 type preparedJail struct {
 	absBin       string
@@ -97,10 +118,32 @@ func (a *Adapter) prepareJailedLaunch(
 	roPaths := anchorSandboxPaths(absWorkDir, roRaw)
 	deniedPaths := anchorSandboxPaths(absWorkDir, deniedRaw)
 
-	// Inspect ANTHROPIC_BASE_URL from Policy.Env (falling back to host env only when absent).
-	rawBaseURL := strings.TrimSpace(policyEnv["ANTHROPIC_BASE_URL"])
-	if rawBaseURL == "" {
-		rawBaseURL = strings.TrimSpace(os.Getenv("ANTHROPIC_BASE_URL"))
+	// Resolve the model upstream. Precedence: spec execution.provider_base_url
+	// (carried as SpecProviderBaseURLEnv), then Policy.Env ANTHROPIC_BASE_URL, then the
+	// daemon ANTHROPIC_BASE_URL, then the default Anthropic API.
+	upstreamRaw := strings.TrimSpace(policyEnv[SpecProviderBaseURLEnv])
+	if upstreamRaw == "" {
+		upstreamRaw = strings.TrimSpace(policyEnv["ANTHROPIC_BASE_URL"])
+	}
+	if upstreamRaw == "" {
+		upstreamRaw = strings.TrimSpace(os.Getenv("ANTHROPIC_BASE_URL"))
+	}
+	if upstreamRaw == "" {
+		upstreamRaw = defaultAnthropicUpstream
+	}
+	upstream, err := parseGatewayUpstream(upstreamRaw)
+	if err != nil {
+		return nil, err
+	}
+	loopbackUpstream := isLocalUpstreamURL(upstream)
+
+	// Zone 1 credential: held only by the broker, never placed in the jail env.
+	realCred := strings.TrimSpace(a.gatewayCredential())
+	if realCred == "" && !loopbackUpstream {
+		return nil, fmt.Errorf("claude jail refused: no Zone 1 credential configured for broker gateway injection (set the Anthropic provider key on the daemon)")
+	}
+	if realCred == adapter.RemotePlaceholderAPIKey {
+		return nil, fmt.Errorf("claude jail refused: Zone 1 credential must not equal the in-jail placeholder")
 	}
 
 	brokerOrigin, err := broker.ProxyURL(broker.DefaultVirtualHost, broker.DefaultBridgePort)
@@ -112,59 +155,53 @@ func (a *Adapter) prepareJailedLaunch(
 		return nil, fmt.Errorf("build broker proxy env: %w", err)
 	}
 
-	var (
-		defaultUpstream  *url.URL
-		virtualRoutes    map[string]*url.URL
-		rewrittenBaseURL string
-		allowDomains     []string
-	)
+	// The gateway upstream host is deliberately NOT on the CONNECT allowlist (the
+	// broker also strips any matching operator-supplied rule), so model traffic can
+	// only take the credential-injecting gateway route.
+	var allowDomains []string
 	seenDomain := make(map[string]bool)
-	addDomain := func(d string) {
+	for _, d := range a.cfg.AllowDomains {
 		s := strings.TrimSpace(d)
 		if s == "" || seenDomain[strings.ToLower(s)] {
-			return
+			continue
 		}
 		seenDomain[strings.ToLower(s)] = true
 		allowDomains = append(allowDomains, s)
 	}
-	addDomain("api.anthropic.com")
-	for _, d := range a.cfg.AllowDomains {
-		addDomain(d)
-	}
+	pathSuffix := strings.TrimSuffix(upstream.EscapedPath(), "/")
+	rewrittenBaseURL := brokerOrigin + pathSuffix
 
-	if rawBaseURL != "" {
-		if u, uerr := url.Parse(rawBaseURL); uerr == nil && u.Scheme != "" && u.Host != "" {
-			scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
-			if isLocalUpstreamURL(u) {
-				origin := &url.URL{Scheme: scheme, Host: u.Host}
-				defaultUpstream = origin
-				virtualRoutes = map[string]*url.URL{
-					"replay.yoke.internal": origin,
-				}
-				pathSuffix := u.EscapedPath()
-				if pathSuffix == "/" {
-					pathSuffix = ""
-				}
-				rewrittenBaseURL = brokerOrigin + pathSuffix
-			} else if scheme == "https" || scheme == "http" {
-				addDomain(u.Host)
-			}
-		}
+	// Never send the real key to a loopback upstream (another local user could bind
+	// the port) unless explicitly opted in; it then receives only the placeholder.
+	brokerCred := realCred
+	insecureOK := loopbackUpstream && a.cfg.GatewayAllowInsecureCredential
+	if loopbackUpstream && !insecureOK {
+		brokerCred = ""
 	}
 
 	brokerSock := filepath.Join(jailTmpDir, "broker.sock")
 	eb, err := broker.StartEgressBroker(broker.Config{
-		SocketPath:      brokerSock,
-		AllowDomains:    allowDomains,
-		DefaultUpstream: defaultUpstream,
-		VirtualRoutes:   virtualRoutes,
+		SocketPath:   brokerSock,
+		AllowDomains: allowDomains,
+		Gateway: &broker.GatewayConfig{
+			Upstream:                &url.URL{Scheme: upstream.Scheme, Host: upstream.Host},
+			Placeholder:             adapter.RemotePlaceholderAPIKey,
+			Credential:              brokerCred,
+			AllowLoopbackUpstream:   loopbackUpstream,
+			AllowInsecureCredential: insecureOK,
+			PathPrefix:              pathSuffix,
+			ProtectedHosts:          []string{"api.anthropic.com"},
+			RootCAs:                 a.cfg.GatewayRootCAs,
+		},
+		OnAudit: logGatewayDenial,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("start claude egress broker: %w", err)
 	}
 	pj.egressBroker = eb
 
-	sanitizedSlice := buildHeadlessEnv(policyEnv, blockedEnv, agentID, agentToken)
+	blocked := append(append([]string(nil), blockedEnv...), jailedCredentialEnvVars...)
+	sanitizedSlice := buildHeadlessEnv(policyEnv, blocked, agentID, agentToken)
 	envMap := make(map[string]string, len(sanitizedSlice)+16)
 	for _, kv := range sanitizedSlice {
 		if k, v, cutOK := strings.Cut(kv, "="); cutOK {
@@ -180,6 +217,7 @@ func (a *Adapter) prepareJailedLaunch(
 		"GPG_AGENT_INFO",
 		"DISPLAY",
 		"WAYLAND_DISPLAY",
+		SpecProviderBaseURLEnv,
 	} {
 		delete(envMap, hostLeak)
 	}
@@ -213,8 +251,12 @@ func (a *Adapter) prepareJailedLaunch(
 	for k, v := range proxyEnv {
 		envMap[k] = v
 	}
-	if rewrittenBaseURL != "" {
-		envMap["ANTHROPIC_BASE_URL"] = rewrittenBaseURL
+	envMap["ANTHROPIC_BASE_URL"] = rewrittenBaseURL
+	envMap["ANTHROPIC_API_KEY"] = adapter.RemotePlaceholderAPIKey
+
+	// Fail closed BEFORE spawning if any real credential would still reach the jail.
+	if err := verifyZeroSecretJailEnv(envMap, realCred); err != nil {
+		return nil, err
 	}
 
 	pj.spec = sandbox.LaunchSpec{
@@ -234,7 +276,6 @@ func (a *Adapter) prepareJailedLaunch(
 			BrokerSocket:      brokerSock,
 			BrokerHost:        broker.DefaultVirtualHost,
 			BrokerPort:        broker.DefaultBridgePort,
-			VirtualHosts:      []string{"replay.yoke.internal"},
 		},
 		Seccomp: sandbox.SeccompSpec{
 			Enabled:             true,
@@ -250,8 +291,10 @@ func isLocalUpstreamURL(u *url.URL) bool {
 	if u == nil {
 		return false
 	}
-	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
-	return host == "127.0.0.1" || host == "localhost" || host == "::1" || strings.HasSuffix(host, ".localhost")
+	// IP literals only: hostnames (including "localhost" and "*.localhost") are resolved
+	// by the system resolver and are not trusted as loopback.
+	addr, err := netip.ParseAddr(strings.TrimSpace(u.Hostname()))
+	return err == nil && addr.Unmap().IsLoopback()
 }
 
 func extractWorkspacePolicyPaths(settingsJSON string) (roPaths, deniedPaths []string) {
@@ -457,4 +500,66 @@ func pathWithin(p, dir string) bool {
 		return true
 	}
 	return strings.HasPrefix(p, dir+string(filepath.Separator))
+}
+
+// gatewayCredential returns the Zone 1 model API key for broker injection.
+func (a *Adapter) gatewayCredential() string {
+	if a.cfg.GatewayCredential != nil {
+		return a.cfg.GatewayCredential()
+	}
+	return os.Getenv("ANTHROPIC_API_KEY")
+}
+
+// parseGatewayUpstream validates the model upstream the broker gateway will talk to.
+func parseGatewayUpstream(raw string) (*url.URL, error) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return nil, fmt.Errorf("claude jail refused: invalid model upstream base URL")
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return nil, fmt.Errorf("claude jail refused: model upstream base URL must be http(s)")
+	}
+	if u.User != nil {
+		return nil, fmt.Errorf("claude jail refused: model upstream base URL must not contain userinfo")
+	}
+	if p := strings.TrimSuffix(u.EscapedPath(), "/"); p != "" {
+		if strings.ContainsAny(p, "%\\;") || pathpkg.Clean(p) != p || p[0] != '/' {
+			return nil, fmt.Errorf("claude jail refused: model upstream base URL path must be a clean absolute path")
+		}
+	}
+	if u.Scheme == "http" && !isLocalUpstreamURL(u) {
+		return nil, fmt.Errorf("claude jail refused: non-loopback model upstream must use https")
+	}
+	return u, nil
+}
+
+// verifyZeroSecretJailEnv fails closed if the jail env could carry a real model
+// credential. It never includes any value in the returned error.
+func verifyZeroSecretJailEnv(env map[string]string, realCredential string) error {
+	if subtle.ConstantTimeCompare([]byte(env["ANTHROPIC_API_KEY"]), []byte(adapter.RemotePlaceholderAPIKey)) != 1 {
+		return fmt.Errorf("claude jail refused: ANTHROPIC_API_KEY in jail env is not the placeholder")
+	}
+	for _, k := range []string{"ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"} {
+		if v, ok := env[k]; ok && v != "" {
+			return fmt.Errorf("claude jail refused: %s must not be set in jail env", k)
+		}
+	}
+	if realCredential != "" {
+		for k, v := range env {
+			if strings.Contains(v, realCredential) {
+				return fmt.Errorf("claude jail refused: real credential would reach jail env var %s", k)
+			}
+		}
+	}
+	return nil
+}
+
+// logGatewayDenial surfaces gateway denials to the daemon log. It never prints
+// credential values (broker audit entries do not contain them).
+func logGatewayDenial(e broker.AuditEntry) {
+	if e.Route != "gateway" || e.Allowed {
+		return
+	}
+	fmt.Fprintf(os.Stderr, "yoke: claude broker gateway audit: denied %s %s: %s\n", e.Method, e.Target, e.Reason)
 }

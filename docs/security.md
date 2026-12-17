@@ -220,6 +220,49 @@ service:
   `fchmod(0600)` inside a validated non-group/world-writable `0700` directory,
   enforcing OS `SO_PEERCRED` / `LOCAL_PEERCRED` peer UID equality against the
   daemon's UID on every accepted connection before reading HTTP bytes.
+  - *Credential-injecting model gateway (local jailed Claude Code)*: the jail
+    env carries only `ANTHROPIC_API_KEY=yoke-placeholder`; the real key is held
+    only in the broker (read from the daemon provider-key store per launch).
+    `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, and `CLAUDE_CODE_OAUTH_TOKEN`
+    are blocked from the daemon env and `Policy.Env` for jailed launches, and
+    `verifyZeroSecretJailEnv` fails the launch before spawn if any real key
+    would reach the jail env (including via substring). The broker terminates
+    the jail's plain-HTTP request, accepts it only when every present
+    `x-api-key` / `Authorization: Bearer` value equals the exact placeholder
+    (constant-time compare, one header each), swaps in the Zone 1 key, and
+    forwards over verified TLS (system roots; never `InsecureSkipVerify`) with
+    the SSRF/DNS-rebinding guard. Only `POST {prefix}/v1/messages`,
+    `POST {prefix}/v1/messages/count_tokens`, and `GET {prefix}/v1/models[/<id>]` (one path segment)
+    are forwarded, where `{prefix}` is the path of the base URL; every other
+    method (TRACE, PUT, DELETE, OPTIONS, ...) or path, any `Upgrade` request,
+    and any non-canonical path (`..`, `//`, percent-encoding, `;`, trailing
+    slash) returns 403 and an audit entry. A missing, empty, or non-placeholder
+    credential also returns 403 and an audit entry (credential values are never
+    logged). The broker also redacts the key from upstream responses: the raw
+    key, `Bearer <key>`, and their base64 (std/url, padded/unpadded, any
+    alignment) forms are removed from response headers and bodies (streamed
+    SSE is scrubbed with a boundary-spanning hold-back), trailers are never forwarded (cleared at body EOF/close), only `beta=true` (messages) or
+    `limit`/`after_id`/`before_id` simple tokens (model list) survive from the query string,
+    1xx informational responses (for example 103 Early Hints) are dropped, method-override headers are stripped,
+    compression is not negotiated, and a compressed response is refused
+    because it cannot be scrubbed. The upstream origin (spec
+    `execution.provider_base_url`, else `https://api.anthropic.com`) is removed
+    from the `CONNECT`/proxy-form allowlist, so model traffic cannot bypass
+    injection or auditing. A jail with no Zone 1 key configured is refused.
+    The real key is never sent to a loopback upstream (another local user could
+    bind the port) unless a separate programmatic opt-in
+    (`GatewayAllowInsecureCredential`, tests only) is set; a loopback replay
+    upstream otherwise receives only the placeholder. Loopback means an IP
+    literal; `localhost` and `*.localhost` are not trusted. Launches below `I2`
+    (no jail) and remote Mode B are unchanged, and `AttachPTY` refuses to run
+    while an `I2`+ jail is configured because it would run unjailed with the
+    daemon environment.
+  - *Trust in `provider_base_url`*: a spec's `execution.provider_base_url` (or
+    the daemon `ANTHROPIC_BASE_URL` when the spec sets none) receives the Zone 1
+    Anthropic key for the allowed model routes, so a spec author is trusted on
+    par with the key itself. Only specs from trusted authors should set it; the
+    gateway limits the blast radius (fixed routes, https, scrubbed responses)
+    but cannot make an untrusted upstream safe.
 - **In-jail `bwrap` bridge (`internal/sandbox/bwrap`, `yoke __jail-bridge`)**:
   - The outbound TCP relay (`127.0.0.1:18080`) listens strictly inside `bwrap`'s
     private `--unshare-net` network namespace (unreachable from host loopback;
@@ -485,9 +528,9 @@ and promotion lifecycle:
   explicitly passed.
 - **Residual threats and uncovered surfaces**:
   - *Local Mode A gateway credential*: in local Mode A, the real
-    `AGY_LLM_GATEWAY_API_KEY` is passed into the local `bwrap` jail (the same
-    posture as local Claude Code; broker-side credential injection is a planned
-    follow-up).
+    `AGY_LLM_GATEWAY_API_KEY` is passed into the local `bwrap` jail (local
+    Claude Code no longer does this, see the broker gateway above; the `agy`
+    broker-side credential injection is a planned follow-up).
   - *Other conversation DB tables*: `yoke` pins the exact SQLite DDL of every
     table in `conversations/<id>.db`, scrubs `steps.permissions`, and strictly
     verifies `trajectory_metadata_blob` row `'main'`, but the contents of other

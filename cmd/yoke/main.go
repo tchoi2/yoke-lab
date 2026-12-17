@@ -1043,6 +1043,14 @@ func cmdServe(args []string) error {
 		Binary:  strings.TrimSpace(os.Getenv("YOKE_CLAUDE_BIN")),
 		Store:   dstore,
 		Sandbox: activeSandbox,
+		// Zone 1 model key for the local jail's broker gateway; the jail itself only
+		// ever sees the placeholder. Re-read per launch so Settings updates apply.
+		GatewayCredential: func() string {
+			if c, lerr := config.Load(""); lerr == nil && c.AnthropicAPIKey != "" {
+				return c.AnthropicAPIKey
+			}
+			return cfg.AnthropicAPIKey
+		},
 	})
 	if err != nil {
 		return err
