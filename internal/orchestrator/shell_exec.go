@@ -574,6 +574,7 @@ func (o *Orchestrator) ExecAgent(ctx context.Context, req ExecAgentRequest) (Exe
 			"duration_ms":     max(int64(0), o.now().Sub(started).Milliseconds()),
 			"error":           redact.ScrubLogSecrets(err.Error()),
 		})
+		o.recordRootPolicyLaunchBlock(fence, agt, err)
 		return ExecAgentResult{}, err
 	}
 	o.markWokenRemoteAgentIdleWarm(fence, agt.ID, lr)
@@ -1003,6 +1004,7 @@ func (o *Orchestrator) OpenAgentShell(ctx context.Context, req OpenShellRequest,
 		if cerr := sh.checkCancelled(); cerr != nil {
 			return nil, cerr
 		}
+		o.recordRootPolicyLaunchBlock(fence, agt, err)
 		return nil, err
 	}
 	if err := sh.checkCancelled(); err != nil {

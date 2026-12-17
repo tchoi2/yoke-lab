@@ -1513,6 +1513,21 @@ func buildWorkspacePathPolicy(mount *store.WorkspaceMount) workspace.PathPolicy 
 	return pol
 }
 
+// recordRootPolicyLaunchBlock parks the agent in a fail-closed, non-retryable launch_failed
+// block when a sandbox creation entrypoint other than a turn (shell exec, PTY open, prewarm)
+// was refused by execution.sandbox.root_policy. It uses the same path as a refused turn, so
+// later attempts are rejected by the launch_failed gate before any sandbox is created instead
+// of each retry creating and destroying another root sandbox. Other errors are ignored.
+func (o *Orchestrator) recordRootPolicyLaunchBlock(fence store.LeaderFence, agent store.Agent, err error) {
+	if !errors.Is(err, ErrRemoteRootPolicyViolation) {
+		return
+	}
+	if f, ok := o.leader.Fence(); ok {
+		fence = f
+	}
+	o.handlePreTurnFailure(fence, agent, err)
+}
+
 func (o *Orchestrator) ensureRemoteSandboxForTurn(
 	ctx context.Context,
 	fence store.LeaderFence,
@@ -1562,7 +1577,9 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 		// silently degrade to the default warn policy.
 		if pin := strings.TrimSpace(agent.SpecPin); pin != "" && o.cfg.SpecIndex != nil {
 			if _, perr := o.resolvePinnedSpec(pin); perr != nil {
-				return nil, recordPreCreateErr(fmt.Errorf("%w: cannot resolve pinned spec %q to read execution.sandbox.root_policy: %v", ErrRemoteRootPolicyViolation, pin, perr))
+				// This is a spec-resolution failure, not a root_policy decision: it must classify as a
+				// bad-spec launch failure (fail fast) whatever root_policy is set to.
+				return nil, recordPreCreateErr(fmt.Errorf("cannot resolve pinned spec %q, so execution.sandbox.root_policy cannot be read: %w: %w", pin, spec.ErrInvalidSpec, perr))
 			}
 		}
 	}

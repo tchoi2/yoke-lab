@@ -126,3 +126,9 @@ func OpencodePinnedSchemaV226DDL() []string {
 	copy(out, opencodePinnedSchemaV226DDL)
 	return out
 }
+
+// ClassifyPreTurnErrorForTest exposes classifyPreTurnError to external tests.
+func ClassifyPreTurnErrorForTest(err error) (string, bool) { return classifyPreTurnError(err) }
+
+// LaunchCauseBadSpecForTest exposes the bad-spec launch cause label to external tests.
+const LaunchCauseBadSpecForTest = LaunchCauseBadSpec

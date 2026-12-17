@@ -339,6 +339,7 @@ func (o *Orchestrator) PrewarmRemoteAgent(ctx context.Context, agentID string) (
 		}
 		lr, err := o.ensureRemoteSandboxForTurn(runCtx, curFence, agt, adp, env)
 		if err != nil {
+			o.recordRootPolicyLaunchBlock(curFence, agt, err)
 			if runCtx.Err() == nil {
 				o.emitLifecyclePhase(agt.ID, PhaseError, err.Error(), agt.State, "error", env.LastSnapshotID)
 			}
