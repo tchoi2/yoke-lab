@@ -35,6 +35,11 @@ const (
 )
 
 var (
+	// ErrRemoteRootPolicyViolation is returned fail-closed when execution.sandbox.root_policy
+	// refuses a remote Mode B sandbox (root or unverifiable UID under require_non_root, or an
+	// unresolvable pinned spec). It is a configuration problem, so launches fail fast.
+	ErrRemoteRootPolicyViolation = errors.New("remote sandbox violates execution.sandbox.root_policy")
+
 	// ErrRemoteModeBEgressProfileRequired is returned fail-closed when spawning or waking
 	// a remote Mode B agent without an egress profile that grants model access.
 	// Never falls back to passing a real API key in sandbox env.

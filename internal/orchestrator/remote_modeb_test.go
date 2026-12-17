@@ -525,13 +525,20 @@ func newRemoteModeBHarnessWithTimeout(
 			"--gateway-ca-path", "/etc/ssl/certs/yoke-test-gateway-ca.pem",
 		}
 	}
-	prov, err := remote.NewProvider(remote.Config{
+	provCfg := remote.Config{
 		Name:             "cloud",
 		DriverBin:        driverBin,
 		DriverArgs:       driverArgs,
 		MinIsolation:     "I3",
 		DisableKeepalive: true,
-	})
+	}
+	if liveBin := strings.TrimSpace(os.Getenv("YOKE_LIVE_DRIVER_BIN")); liveBin != "" {
+		// Opt-in live proof (see remote_modeb_live_test.go): swap the fake driver for a real one.
+		provCfg.DriverBin = liveBin
+		provCfg.DriverArgs = strings.Fields(os.Getenv("YOKE_LIVE_DRIVER_ARGS"))
+		provCfg.DriverEnv = append([]string{"PATH=" + os.Getenv("PATH")}, strings.Split(strings.TrimSpace(os.Getenv("YOKE_LIVE_DRIVER_ENV")), "\n")...)
+	}
+	prov, err := remote.NewProvider(provCfg)
 	if err != nil {
 		t.Fatalf("remote.NewProvider: %v", err)
 	}

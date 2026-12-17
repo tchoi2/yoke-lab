@@ -1557,6 +1557,15 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 	isModeB := o.isRemoteModeBHarness(agent.Harness)
 	pathPol := buildWorkspacePathPolicy(detail.Mount)
 	execSpec := o.executionSpecFor(agent)
+	if isModeB {
+		// root_policy is a security setting: a pinned spec that cannot be resolved must not
+		// silently degrade to the default warn policy.
+		if pin := strings.TrimSpace(agent.SpecPin); pin != "" && o.cfg.SpecIndex != nil {
+			if _, perr := o.resolvePinnedSpec(pin); perr != nil {
+				return nil, recordPreCreateErr(fmt.Errorf("%w: cannot resolve pinned spec %q to read execution.sandbox.root_policy: %v", ErrRemoteRootPolicyViolation, pin, perr))
+			}
+		}
+	}
 	snapshotIgnore := execSpec.Snapshot.EffectiveIgnore()
 
 	// Fix #8b: re-check denied_paths against the driver's current path_policy and current
@@ -1985,6 +1994,7 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 		egressProfile = ""
 	}
 	o.emitLifecyclePhase(agent.ID, PhaseBooting, "creating remote sandbox", agent.State, "booting", env.LastSnapshotID)
+	timing := newRemoteSetupTiming()
 	inst, err := entry.cfg.Provider.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{
 		MinIsolation: mountIso,
 		ROPaths:      append([]string(nil), pathPol.ROPaths...),
@@ -2003,6 +2013,7 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 		o.emitLifecyclePhase(agent.ID, PhaseError, err.Error(), agent.State, "error", env.LastSnapshotID)
 		return nil, fmt.Errorf("create remote sandbox on driver %q: %w", entry.name, err)
 	}
+	timing.mark(timingCreate)
 
 	// S1: record the newly created sandbox ID/ref immediately after CreateSandbox returns so
 	// an orphan scan running during slow hydration (> OrphanGracePeriod) sees it as referenced
@@ -2055,6 +2066,14 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 		_ = o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, "", "", nextState, reason, o.now())
 	}
 
+	if isModeB {
+		if uerr := o.enforceRemoteRootPolicy(agent, entry.name, inst.SandboxID, inst.EffectiveUID, execSpec.Sandbox.EffectiveRootPolicy()); uerr != nil {
+			cleanupNewSandbox(uerr.Error())
+			o.emitLifecyclePhase(agent.ID, PhaseError, uerr.Error(), agent.State, "error", env.LastSnapshotID)
+			return nil, uerr
+		}
+	}
+
 	remoteExec, err := entry.cfg.Provider.Executor(inst.SandboxID)
 	if err != nil {
 		wrapped := fmt.Errorf("acquire remote executor for sandbox %q: %w", inst.SandboxID, err)
@@ -2063,6 +2082,7 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 	}
 
 	o.bindBundleExecutor(env.WorkspaceID, inst.SandboxID, remoteExec)
+	timing.mark(timingOther)
 
 	if prepMat != nil {
 		o.emitLifecyclePhase(agent.ID, PhaseHydrating, "hydrating remote workspace", agent.State, "hydrating", env.LastSnapshotID)
@@ -2105,6 +2125,8 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 		}
 	}
 
+	timing.mark(timingWorkspaceUpload)
+
 	var (
 		harnessHomeDir              string
 		remoteHarnessBin            string
@@ -2136,12 +2158,14 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 		}
 		// Run harness probe / fallback pinned install BEFORE rehydrating the
 		// agent-controlled harness home so no restored ~/.npmrc can influence npm.
+		timing.mark(timingOther)
 		hBase, cerr := o.ensureRemoteModeBHarness(ctx, remoteExec, entry, agent, hd, gatewayCAPath)
 		if cerr != nil {
 			cleanupNewSandbox(cerr.Error())
 			o.emitLifecyclePhase(agent.ID, PhaseError, cerr.Error(), agent.State, "error", env.LastSnapshotID)
 			return nil, cerr
 		}
+		timing.mark(timingHarnessInstall)
 		if canonicalHarnessName(agent.Harness) == "claude-code" {
 			managedDir := o.claudeManagedSettingsDir()
 			mb, merr := workspace.BaselineClaudeManagedSettings(ctx, remoteExec, managedDir)
@@ -2179,6 +2203,7 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 			o.emitLifecyclePhase(agent.ID, PhaseError, wrapped.Error(), agent.State, "error", env.LastSnapshotID)
 			return nil, wrapped
 		}
+		timing.mark(timingHarnessHome)
 		harnessHomeDir = hd
 		remoteHarnessBin = hBase.Bin
 		remoteHarnessBinSHA256 = hBase.BinSHA256
@@ -2200,6 +2225,7 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 			return nil, serr
 		}
 		setupRan = ran
+		timing.mark(timingSetupScript)
 	}
 	wakeNotice := ""
 	if prepReh != nil {
@@ -2261,6 +2287,7 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 	}
 	o.emitLifecyclePhase(agent.ID, PhaseReady, "remote sandbox ready", agent.State, "running", env.LastSnapshotID)
 	o.recordRemoteDriverRPCSuccess(entry)
+	o.emitRemoteSetupTiming(agent, entry.name, inst.SandboxID, isModeB, prepReh != nil, timing)
 	return live, nil
 }
 

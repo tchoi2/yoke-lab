@@ -158,6 +158,25 @@ type SandboxPolicy struct {
 	SetupScript string `toml:"setup_script" json:"setup_script,omitempty"`
 	// SetupTimeout bounds SetupScript (Go duration; default DefaultSetupTimeout).
 	SetupTimeout string `toml:"setup_timeout" json:"setup_timeout,omitempty"`
+	// RootPolicy controls what happens when a remote Mode B sandbox reports effective UID 0
+	// after create: "warn" (default) logs a warning and proceeds, "require_non_root" fails
+	// closed and destroys the new sandbox, "allow_root" proceeds silently.
+	RootPolicy string `toml:"root_policy" json:"root_policy,omitempty"`
+}
+
+// Remote Mode B root policies for execution.sandbox.root_policy.
+const (
+	RootPolicyWarn           = "warn"
+	RootPolicyRequireNonRoot = "require_non_root"
+	RootPolicyAllowRoot      = "allow_root"
+)
+
+// EffectiveRootPolicy returns the normalized RootPolicy, defaulting to RootPolicyWarn.
+func (p SandboxPolicy) EffectiveRootPolicy() string {
+	if v := strings.TrimSpace(p.RootPolicy); v != "" {
+		return v
+	}
+	return RootPolicyWarn
 }
 
 // EffectiveSetupTimeout returns the parsed SetupTimeout or DefaultSetupTimeout.
@@ -448,6 +467,27 @@ func validateSnapshotAndSandbox(exec ExecutionContract) error {
 	}
 	if strings.ContainsRune(exec.Sandbox.SetupScript, 0) {
 		return fmt.Errorf("execution.sandbox.setup_script contains a NUL byte: %w", ErrInvalidSpec)
+	}
+	switch strings.TrimSpace(exec.Sandbox.RootPolicy) {
+	case "":
+	case RootPolicyWarn, RootPolicyRequireNonRoot, RootPolicyAllowRoot:
+		// root_policy applies only to remote Mode B harnesses; reject a spec that lists
+		// harnesses and none of them is one, so the setting cannot silently do nothing.
+		if len(exec.Harnesses) > 0 {
+			modeB := false
+			for _, h := range exec.Harnesses {
+				switch strings.TrimSpace(h) {
+				case "claude-code", "opencode", "agy":
+					modeB = true
+				}
+			}
+			if !modeB {
+				return fmt.Errorf("execution.sandbox.root_policy only applies to remote Mode B harnesses (claude-code, opencode, agy) but execution.harnesses lists none: %w", ErrInvalidSpec)
+			}
+		}
+	default:
+		return fmt.Errorf("execution.sandbox.root_policy %q must be one of %q, %q, %q: %w", exec.Sandbox.RootPolicy,
+			RootPolicyWarn, RootPolicyRequireNonRoot, RootPolicyAllowRoot, ErrInvalidSpec)
 	}
 	if err := validateOptionalDuration("execution.sandbox.setup_timeout", exec.Sandbox.SetupTimeout); err != nil {
 		return err

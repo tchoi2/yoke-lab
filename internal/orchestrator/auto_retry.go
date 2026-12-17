@@ -101,6 +101,7 @@ func classifyPreTurnError(err error) (cause string, permanent bool) {
 		errors.Is(err, ErrUnenforcedDeniedPaths),
 		errors.Is(err, ErrRemoteDriverNotFound),
 		errors.Is(err, ErrEgressPolicyMismatch),
+		errors.Is(err, ErrRemoteRootPolicyViolation),
 		errors.Is(err, ErrRemoteModeBEgressProfileRequired),
 		errors.Is(err, ErrRemoteModeBGatewayCARequired),
 		errors.Is(err, ErrUnpinnedHarnessInstall),

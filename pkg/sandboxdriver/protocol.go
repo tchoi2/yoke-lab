@@ -487,6 +487,9 @@ type CreateSandboxResp struct {
 	WorkDir           string           `json:"work_dir,omitempty"`
 	Attestation       *Attestation     `json:"attestation,omitempty"`
 	EffectiveEgress   *EffectiveEgress `json:"effective_egress,omitempty"`
+	// EffectiveUID is the guest UID commands run as, probed by the driver after create.
+	// Nil means the driver did not report it (unknown); 0 means root.
+	EffectiveUID *int `json:"effective_uid,omitempty"`
 }
 
 // StatusSandboxReq queries authoritative sandbox state (sandbox.status).

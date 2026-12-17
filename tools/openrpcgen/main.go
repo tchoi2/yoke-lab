@@ -177,6 +177,7 @@ func applyProtocolConstraints(schemas map[string]any) {
 	setProp("CreateSandboxReq", "min_isolation", map[string]any{"enum": isoLevels})
 	setProp("CreateSandboxResp", "realized_isolation", map[string]any{"enum": isoLevels})
 	setProp("CreateSandboxResp", "state", map[string]any{"enum": states})
+	setProp("CreateSandboxResp", "effective_uid", map[string]any{"minimum": 0})
 	setProp("StatusSandboxResp", "state", map[string]any{"enum": states})
 	setProp("StatusSandboxResp", "exit_code", map[string]any{"type": []string{"integer", "null"}})
 	setProp("StreamAttachResp", "exit_code", map[string]any{"type": []string{"integer", "null"}})

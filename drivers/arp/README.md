@@ -63,13 +63,28 @@ teardown of all active sandboxes created during the session (30 s budget).
   until that sandbox is destroyed.
 - **Control-plane attestation:** Isolation tier and runtime are derived strictly
   from control-plane readback via `scalesandbox.AttestFromControlPlane` and
-  `scalesandbox.Reattest` (zero guest probes). Containers require
+  `scalesandbox.Reattest` (zero guest probes). Separately, once attestation has
+  succeeded and sandboxd is connected, `sandbox.create` runs one `id -u` probe and
+  reports the result as `effective_uid` (parsed strictly as a non-negative
+  integer; any failure or other output reports it as unknown; the value is produced by a binary
+  the image controls, so it is a misconfiguration guard, not a defense against a hostile image). Containers require
   `security_profile=untrusted` (`I3`/`gvisor`); VMs require
   `guest_service=sandboxd` (`I4`/`kvm`).
 - **Default `work_dir`:** `/workspace` for containers and
   `/home/sandbox/workspace` for Linux VMs (Linux VMs run `sandboxd` as non-root
   `sandbox`), overridable via `YOKE_ARP_WORK_DIR` / `--work-dir` or per-request
   `sandbox.create` `work_dir`.
+- **Non-root images:** the container runs as the image `USER` (the control plane
+  sets no `securityContext`), so images without a `USER` line, such as
+  `node:22-bookworm` and `python:3.12`, run as `uid=0`. A non-root image
+  (verified on staging: `cimg/node:22.12`, `uid=1001`) cannot create the default
+  `/workspace`; `sandbox.create` then fails, reaps the sandbox, and names
+  `YOKE_ARP_WORK_DIR`. Set it to a directory that user can write, for example
+  `YOKE_ARP_IMAGE=cimg/node:22.12 YOKE_ARP_WORK_DIR=/home/circleci/workspace`.
+  `HOME` and `/tmp` are writable for that user, and yoke's Mode B harness home
+  and installs live under `/tmp/.yoke`. Pair it with
+  `execution.sandbox.root_policy = "require_non_root"` to refuse root sandboxes.
+  `defaultContainerImage` stays `python:3.12` for backwards compatibility.
 
 ## Environment Variables and CLI Flags
 

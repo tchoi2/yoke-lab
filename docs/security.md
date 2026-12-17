@@ -565,8 +565,10 @@ turns).
     lifetime when a shell tool is enabled, a lingering same-UID process could
     still swap the DB, custom main agent file, `hooks.json`, `settings.json`,
     or `agy` binary in the window after `BeforeStart` verification (point-in-time
-    check). A hard OS boundary inside the sandbox awaits per-process non-root
-    UID support in the sandbox driver. Zone 1 still enforces the pre-turn and
+    check). A hard OS boundary inside the sandbox awaits per-process UID
+    separation between the harness and agent tools; a non-root image
+    (`execution.sandbox.root_policy`) narrows what that UID can modify but does
+    not separate them. Zone 1 still enforces the pre-turn and
     post-turn remote workspace extension scan against the verified git
     baseline, the strict `conversations/<id>.db*` harness-home snapshot
     allowlist, and the Layer 4 pre-promote diff gate.

@@ -48,6 +48,7 @@ type Config struct {
 	DriverVersion                   string
 	IsolationLevels                 []string
 	ReportedIsolation               string // Optional override for sandbox.create realized_isolation (fault testing).
+	EffectiveUID                    *int   // Optional guest UID reported in sandbox.create effective_uid (nil = not reported).
 	KeepaliveIntervalSec            int
 	SupportSuspendResume            bool
 	SupportPushState                bool
@@ -302,6 +303,7 @@ func RunCLI(args []string, in io.Reader, out io.Writer, errOut io.Writer) error 
 	enableEgressCreds := fs.Bool("enable-egress-credential-injection", false, "Advertise egress_credential_injection=true and accept delegate_egress_credentials=true")
 	egressProfilesRaw := fs.String("egress-profiles", "", "Optional named egress profile map (profile=ref[,ref...];...)")
 	gatewayCAPath := fs.String("gateway-ca-path", "", "Optional gateway CA certificate bundle path reported in EffectiveEgress.GatewayCAPath")
+	effectiveUID := fs.Int("effective-uid", -1, "Guest UID reported as effective_uid on sandbox.create (negative = not reported)")
 	faultStatusErr := fs.Bool("fault-status-error", false, "Fault injection: return RPC error on sandbox.status")
 	faultStatusMalformed := fs.Bool("fault-status-malformed", false, "Fault injection: return invalid state on sandbox.status")
 	faultStatusUnknown := fs.Bool("fault-status-unknown", false, "Fault injection: return valid RPC success with state=unknown on sandbox.status")
@@ -361,6 +363,10 @@ func RunCLI(args []string, in io.Reader, out io.Writer, errOut io.Writer) error 
 	cfg.RunID = strings.TrimSpace(*runID)
 	cfg.EnableEgressCredentialInjection = *enableEgressCreds
 	cfg.GatewayCAPath = strings.TrimSpace(*gatewayCAPath)
+	if *effectiveUID >= 0 {
+		uid := *effectiveUID
+		cfg.EffectiveUID = &uid
+	}
 	if raw := strings.TrimSpace(*egressProfilesRaw); raw != "" {
 		parsed, perr := parseFakeEgressProfiles(raw)
 		if perr != nil {
@@ -595,6 +601,7 @@ func (d *Driver) CreateSandbox(_ context.Context, req sandboxdriver.CreateSandbo
 		WorkDir:           ".",
 		Attestation:       att,
 		EffectiveEgress:   effEgress,
+		EffectiveUID:      cloneIntPtr(d.cfg.EffectiveUID),
 	}, nil
 }
 
@@ -2895,4 +2902,12 @@ func policyRefsMatch(want, got []string) bool {
 		}
 	}
 	return true
+}
+
+func cloneIntPtr(p *int) *int {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
 }

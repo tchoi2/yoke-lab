@@ -1621,6 +1621,11 @@
           "effective_egress": {
             "$ref": "#/components/schemas/EffectiveEgress"
           },
+          "effective_uid": {
+            "description": "EffectiveUID is the guest UID commands run as, probed by the driver after create.\nNil means the driver did not report it (unknown); 0 means root.",
+            "minimum": 0,
+            "type": "integer"
+          },
           "realized_isolation": {
             "enum": [
               "I0",

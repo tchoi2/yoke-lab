@@ -26,6 +26,35 @@ Remote Mode B placement fails closed at spawn, wake, and rollover unless all of 
 3. **Gateway CA discovery (required for egress profiles)**: Node, OpenCode, `agy`, and git clients inside sandboxes require explicit CA configuration to trust an egress gateway CA. When launching with an `egress_profile`, the driver must report the injected egress gateway CA bundle path in `effective_egress.gateway_ca_path` (yoke never hardcodes a CA path). yoke sets `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `AGY_LLM_GATEWAY_CA_CERT`, and `GIT_SSL_CAINFO` to that path in the remote harness environment (and in fallback harness installs), and also sets `GIT_SSL_CAINFO` on Mode A remote `exec` and interactive shell (`pty.open`) sessions whenever `effective_egress.gateway_ca_path` is reported. If the driver reports an empty or invalid `gateway_ca_path`, launch fails closed with an actionable error.
 4. **Loopback replay opt-in (testing only)**: setting `allow_loopback_replay = true` on a `[[sandbox.drivers]]` entry permits omitting `egress_profile` (and does not require `gateway_ca_path`) strictly when `execution.provider_base_url` is a loopback HTTP URL (`http://127.0.0.1:<port>`, `http://[::1]:<port>`, or `http://localhost:<port>`) pointing at a scripted replay server running inside the same sandbox. Non-loopback URLs still require an egress profile.
 
+## Sandbox user and `root_policy`
+
+Remote sandboxes run commands as the user of the container image (`USER`); the sandbox control plane does not override it. Common images such as `node:22-bookworm` and `python:3.12` declare no `USER`, so commands run as `uid=0`. After `sandbox.create`, a driver may report the guest UID it observed in the optional `effective_uid` response field (the ARP driver probes `id -u` once the data plane connects; an absent value means unknown and is never treated as root).
+
+`execution.sandbox.root_policy` decides what a reported UID `0` means for remote Mode B (`claude-code`, `opencode`, `agy`):
+
+| Value | Behavior on `effective_uid == 0` |
+| --- | --- |
+| `warn` (default) | Log a warning to the daemon's stderr, emit a trusted `remote.root_sandbox_warning` event, and continue. |
+| `require_non_root` | Fail closed before any workspace upload or harness install unless the driver reported a UID greater than `0`: a root, negative, or unreported UID is refused, the new sandbox is destroyed (a failed destroy is recorded as `reap_pending`), and the launch fails fast as a bad-spec error instead of being retried. |
+| `allow_root` | Continue silently. |
+
+Under `warn` and `allow_root` an unreported UID is accepted, so drivers that do not implement the probe keep working. Under `require_non_root` it is refused. The UID comes from a command run by the image itself, so it guards against misconfiguration (a root image where a non-root one was intended), not against a hostile image that lies about its UID. `root_policy` applies only to remote Mode B harnesses, and a spec that lists only other harnesses is rejected; a pinned spec that cannot be resolved at launch fails closed.
+
+To run Mode B as a non-root user, point the driver at an image whose `USER` is non-root and give it a work directory that user can create (a non-root user cannot create `/workspace` at the filesystem root, and the ARP driver reports that failure with a hint). Harness homes, npm fallback installs, and per-turn config directories live under `/tmp/.yoke`, so they are writable for any UID. Example for the ARP driver with a public Node image whose user is `circleci`:
+
+```toml
+[sandbox.drivers.env]
+YOKE_ARP_IMAGE = "cimg/node:22.12"
+YOKE_ARP_WORK_DIR = "/home/circleci/workspace"
+```
+
+```toml
+[execution.sandbox]
+root_policy = "require_non_root"
+```
+
+Running as non-root keeps the agent out of root-owned paths (for example the Claude Code managed-settings directory), but the harness and every tool the agent runs still share one UID inside the sandbox, so the same-UID residual described in `docs/security.md` is unchanged.
+
 ## Zero-credential remote environment
 
 `RemoteProcTransport` never inherits host `os.Environ()` and strips host API keys, control-plane authority variables, `OPENCODE_CONFIG*` overrides, `NODE_PATH`, and host home/XDG paths before overlaying transport-enforced variables (including `NODE_PATH=""` for Mode B):
@@ -68,7 +97,7 @@ In local Mode A (I2+), yoke uses `bwrap` inside the host sandbox to mount read-o
 - `unshare -m true`: exited `1` (`unshare: unshare failed: Operation not permitted`).
 - `bwrap`: not preinstalled in standard `node:22-bookworm` images (`exit 127`, `bwrap: not found`).
 
-Because standard remote sandbox images run as `uid=0` without `bwrap` preinstalled (and without per-process non-root UID isolation in the sandbox driver), remote Mode B `agy` enforces its in-sandbox boundary through the custom main-agent `tools:` whitelist, the global `PreToolUse` deny hook, sibling-directory write denies, Zone 1 conversation DB verification, and pre/post-turn remote workspace extension scans rather than `bwrap` read-only masks. See `docs/security.md` for the explicit security residual.
+Because standard remote sandbox images run as `uid=0` by default (see `execution.sandbox.root_policy`) without `bwrap` preinstalled, and the harness and agent tools share one UID even on a non-root image, remote Mode B `agy` enforces its in-sandbox boundary through the custom main-agent `tools:` whitelist, the global `PreToolUse` deny hook, sibling-directory write denies, Zone 1 conversation DB verification, and pre/post-turn remote workspace extension scans rather than `bwrap` read-only masks. See `docs/security.md` for the explicit security residual.
 
 ## Claude Code authentication modes
 
@@ -116,6 +145,16 @@ RUN set -eu \
 ```
 
 3. **Unpinned installs refused**: missing versions, tags (`latest`, `next`), and semver ranges (`^`, `~`, `*`) are rejected. For `agy`, missing `agy_install_url` or `agy_install_sha512` also fails closed.
+
+### Setup timing breakdown
+
+Each remote sandbox create or rehydrate prints one stderr line and emits a trusted `remote.setup_timing` event splitting wall time into `create` (driver `sandbox.create`, including image pull and readiness), `workspace_upload` (workspace materialize or rehydrate), `harness_install` (binary probe, plus the pinned install when the image lacks the harness), `harness_home`, `setup_script`, and `other`; the `*_ms` fields sum to `total_ms`:
+
+```
+yoke: remote setup timing agent=<id> harness=<name> mode_b=true kind=fresh create=5087ms workspace_upload=465ms harness_install=4935ms harness_home=78ms setup_script=0ms other=31ms total=10596ms
+```
+
+`TestRemoteModeBAgy_SetupTimingBreakdown` adds `first_turn` (sandbox ready to first completed task) for `agy`. The opt-in `TestLiveDriver_*` tests run the same path against a real driver when `YOKE_LIVE_DRIVER_BIN` (plus `YOKE_LIVE_DRIVER_ARGS` and a newline-separated `YOKE_LIVE_DRIVER_ENV`) is set.
 
 ## Isolated harness home snapshot and rehydrate
 

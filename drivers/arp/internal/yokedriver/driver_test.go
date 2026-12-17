@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"connectrpc.com/connect"
 	sandboxv1 "github.com/scaleapi/agent-resource-plane/packages/sandboxd-client-go/gen/sandbox/v1"
 	scalesandbox "github.com/scaleapi/agent-resource-plane/packages/scale-sandbox-sdk-go"
 	"github.com/tchoi2/yoke/drivers/arp/internal/testfake"
@@ -260,8 +261,13 @@ func TestRealizedIsolationFailClosed(t *testing.T) {
 		if err != nil {
 			t.Fatalf("CreateSandbox(container): %v", err)
 		}
-		if got := dp.StartCalls(); got != 0 {
-			t.Fatalf("CreateSandbox MUST execute zero guest probe Process.Start RPCs, got %d", got)
+		// Attestation is control-plane only; the single Process.Start is the post-attestation
+		// `id -u` effective-UID probe.
+		if got := dp.StartCalls(); got != 1 {
+			t.Fatalf("CreateSandbox MUST execute exactly one Process.Start (the id -u UID probe), got %d", got)
+		}
+		if resp.EffectiveUID == nil || *resp.EffectiveUID != os.Getuid() {
+			t.Fatalf("EffectiveUID = %v, want %d", resp.EffectiveUID, os.Getuid())
 		}
 		if resp.RealizedIsolation != "I3" || resp.State != sandboxdriver.StateRunning {
 			t.Fatalf("unexpected container create resp: %+v", resp)
@@ -363,8 +369,8 @@ func TestRealizedIsolationFailClosed(t *testing.T) {
 		if err != nil {
 			t.Fatalf("VM CreateSandbox: %v", err)
 		}
-		if got := dp.StartCalls(); got != 0 {
-			t.Fatalf("VM CreateSandbox MUST execute zero guest probe Process.Start RPCs, got %d", got)
+		if got := dp.StartCalls(); got != 1 {
+			t.Fatalf("VM CreateSandbox MUST execute exactly one Process.Start (the id -u UID probe), got %d", got)
 		}
 		if resp.RealizedIsolation != "I4" || resp.State != sandboxdriver.StateRunning {
 			t.Fatalf("unexpected VM create resp: %+v", resp)
@@ -2897,5 +2903,72 @@ func TestARPDriver_Q3_WorkDirOver45BytesFailsLoudly(t *testing.T) {
 	sb, err := drv2.lookupSandbox(cr.SandboxID)
 	if err != nil || sb.workDir != path45 {
 		t.Fatalf("reattached 45-byte workDir = %q (err=%v), want %q", sb.workDir, err, path45)
+	}
+}
+
+func TestParseUID(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want int
+		ok   bool
+	}{
+		{"0\n", 0, true}, {"1000\n", 1000, true}, {"1000", 1000, true},
+		{"", 0, false}, {"\n", 0, false}, {"-1\n", 0, false}, {"root\n", 0, false},
+		{" 5\n", 0, false}, {"5\n\n", 0, false}, {"1 2\n", 0, false}, {"99999999999\n", 0, false},
+	} {
+		got := parseUID(tc.in)
+		if tc.ok != (got != nil) || (got != nil && *got != tc.want) {
+			t.Errorf("parseUID(%q) = %v, want ok=%v val=%d", tc.in, got, tc.ok, tc.want)
+		}
+	}
+}
+
+func TestCreateSandboxEffectiveUIDProbe(t *testing.T) {
+	ctx := context.Background()
+	script := func(stdout string, exit int32) testfake.StartHook {
+		return func(_ context.Context, _ *connect.Request[sandboxv1.StartRequest], stream *connect.ServerStream[sandboxv1.ProcessEvent]) error {
+			_ = stream.Send(&sandboxv1.ProcessEvent{Event: &sandboxv1.ProcessEvent_Start{Start: &sandboxv1.StartEvent{Pid: 7}}})
+			_ = stream.Send(&sandboxv1.ProcessEvent{Event: &sandboxv1.ProcessEvent_Data{Data: &sandboxv1.DataEvent{Source: sandboxv1.DataEvent_STDOUT, Data: []byte(stdout)}}})
+			_ = stream.Send(&sandboxv1.ProcessEvent{Event: &sandboxv1.ProcessEvent_End{End: &sandboxv1.EndEvent{ExitCode: exit}}})
+			return nil
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		out    string
+		exit   int32
+		want   int
+		wantOK bool
+	}{
+		{"root", "0\n", 0, 0, true},
+		{"nonroot", "1000\n", 0, 1000, true},
+		{"garbage_is_unknown", "uid=1000(node)\n", 0, 0, false},
+		{"failed_probe_is_unknown", "", 127, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dp := testfake.NewFakeSandboxd(t)
+			dp.SetStartHook(script(tc.out, tc.exit))
+			cp := testfake.NewFakeCP(t, dp.URL())
+			drv := newTestDriver(t, cp, nil)
+			resp, err := drv.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I3"}, nil)
+			if err != nil {
+				t.Fatalf("CreateSandbox: %v", err)
+			}
+			if tc.wantOK != (resp.EffectiveUID != nil) || (resp.EffectiveUID != nil && *resp.EffectiveUID != tc.want) {
+				t.Fatalf("EffectiveUID = %v, want ok=%v val=%d", resp.EffectiveUID, tc.wantOK, tc.want)
+			}
+		})
+	}
+}
+
+func TestWorkDirPermissionHint(t *testing.T) {
+	if h := workDirPermissionHint(errors.New("internal: mkdir /workspace: permission denied"), "/workspace"); !strings.Contains(h, "YOKE_ARP_WORK_DIR") || !strings.Contains(h, "/workspace") {
+		t.Fatalf("hint = %q", h)
+	}
+	if h := workDirPermissionHint(errors.New("connection refused"), "/workspace"); h != "" {
+		t.Fatalf("unrelated error must not get a hint: %q", h)
+	}
+	if h := workDirPermissionHint(nil, "/workspace"); h != "" {
+		t.Fatalf("nil error hint = %q", h)
 	}
 }

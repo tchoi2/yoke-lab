@@ -81,17 +81,19 @@ func TestSnapshotAndSandboxPolicyDefaults(t *testing.T) {
 
 func TestSnapshotAndSandboxPolicyRejectsInvalid(t *testing.T) {
 	cases := map[string]string{
-		"negative retain":        "[execution.snapshot]\nretain = -1\n",
-		"absolute ignore":        "[execution.snapshot]\nignore = [\"/etc\"]\n",
-		"traversal ignore":       "[execution.snapshot]\nignore = [\"../x\"]\n",
-		"wildcard ignore":        "[execution.snapshot]\nignore = [\"*.o\"]\n",
-		"git ignore":             "[execution.snapshot]\nignore = [\".git\"]\n",
-		"nested git ignore":      "[execution.snapshot]\nignore = [\".GIT/hooks\"]\n",
-		"blank ignore":           "[execution.snapshot]\nignore = [\"  \"]\n",
-		"bad setup timeout":      "[execution.sandbox]\nsetup_timeout = \"soon\"\n",
-		"huge setup timeout":     "[execution.sandbox]\nsetup_timeout = \"48h\"\n",
-		"oversized setup":        "[execution.sandbox]\nsetup_script = \"" + strings.Repeat("a", MaxSetupScriptBytes+1) + "\"\n",
-		"negative setup timeout": "[execution.sandbox]\nsetup_timeout = \"-5s\"\n",
+		"negative retain":                    "[execution.snapshot]\nretain = -1\n",
+		"absolute ignore":                    "[execution.snapshot]\nignore = [\"/etc\"]\n",
+		"traversal ignore":                   "[execution.snapshot]\nignore = [\"../x\"]\n",
+		"wildcard ignore":                    "[execution.snapshot]\nignore = [\"*.o\"]\n",
+		"git ignore":                         "[execution.snapshot]\nignore = [\".git\"]\n",
+		"nested git ignore":                  "[execution.snapshot]\nignore = [\".GIT/hooks\"]\n",
+		"blank ignore":                       "[execution.snapshot]\nignore = [\"  \"]\n",
+		"root policy on native-only harness": "[execution.sandbox]\nroot_policy = \"require_non_root\"\n",
+		"bad root policy":                    "[execution.sandbox]\nroot_policy = \"sometimes\"\n",
+		"bad setup timeout":                  "[execution.sandbox]\nsetup_timeout = \"soon\"\n",
+		"huge setup timeout":                 "[execution.sandbox]\nsetup_timeout = \"48h\"\n",
+		"oversized setup":                    "[execution.sandbox]\nsetup_script = \"" + strings.Repeat("a", MaxSetupScriptBytes+1) + "\"\n",
+		"negative setup timeout":             "[execution.sandbox]\nsetup_timeout = \"-5s\"\n",
 	}
 	for name, tail := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -110,5 +112,24 @@ func TestSnapshotPolicyCloneDoesNotAlias(t *testing.T) {
 	cl.Execution.Snapshot.Ignore[0] = "z"
 	if sp.Execution.Snapshot.Ignore[0] != "a" {
 		t.Fatalf("Clone aliased Snapshot.Ignore")
+	}
+}
+
+func TestSandboxPolicyEffectiveRootPolicy(t *testing.T) {
+	for in, want := range map[string]string{"": RootPolicyWarn, " ": RootPolicyWarn, "warn": "warn", "require_non_root": "require_non_root", "allow_root": "allow_root"} {
+		if got := (SandboxPolicy{RootPolicy: in}).EffectiveRootPolicy(); got != want {
+			t.Errorf("EffectiveRootPolicy(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestRootPolicyAcceptedForModeBHarness(t *testing.T) {
+	doc := strings.Replace(snapshotSandboxBase, `["yoke-native"]`, `["claude-code"]`, 1) + "\n[execution.sandbox]\nroot_policy = \"require_non_root\"\n"
+	sp, err := ParseBytes([]byte(doc), ".toml")
+	if err != nil {
+		t.Fatalf("ParseBytes: %v", err)
+	}
+	if got := sp.Execution.Sandbox.EffectiveRootPolicy(); got != RootPolicyRequireNonRoot {
+		t.Fatalf("policy = %q", got)
 	}
 }

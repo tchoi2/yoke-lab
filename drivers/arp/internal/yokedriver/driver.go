@@ -623,8 +623,10 @@ func (d *ARPDriver) CreateSandbox(ctx context.Context, req sandboxdriver.CreateS
 		return sandboxdriver.CreateSandboxResp{}, fmt.Errorf("connect sandboxd data plane: %w", err)
 	}
 	if err := dp.MakeDir(ctx, workDir); err != nil {
-		return sandboxdriver.CreateSandboxResp{}, fmt.Errorf("create workspace dir %q: %w", workDir, mapConnectError(err))
+		return sandboxdriver.CreateSandboxResp{}, fmt.Errorf("create workspace dir %q: %w%s", workDir, mapConnectError(err), workDirPermissionHint(err, workDir))
 	}
+
+	effectiveUID := probeEffectiveUID(ctx, dp)
 
 	gatewayCAPath := d.cfg.GatewayCAPath
 	if effectiveEgress != nil {
@@ -665,6 +667,7 @@ func (d *ARPDriver) CreateSandbox(ctx context.Context, req sandboxdriver.CreateS
 		WorkDir:           workDir,
 		Attestation:       wireAttestation(sdkAtt),
 		EffectiveEgress:   effectiveEgress,
+		EffectiveUID:      effectiveUID,
 	}, nil
 }
 
@@ -915,6 +918,54 @@ func (d *ARPDriver) evaluateStatusEgress(profile string, targetType scalesandbox
 		PolicyRefs:    gotRefs,
 		GatewayCAPath: d.cfg.GatewayCAPath,
 	}
+}
+
+// workDirPermissionHint explains the common non-root image failure: the image USER cannot
+// create the default absolute work_dir (for example /workspace) at the filesystem root.
+func workDirPermissionHint(err error, workDir string) string {
+	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "permission denied") {
+		return ""
+	}
+	return fmt.Sprintf(" (the sandbox image USER cannot create %q; for a non-root image set work_dir / YOKE_ARP_WORK_DIR to a directory that user can write, for example under its home or /tmp)", workDir)
+}
+
+// probeEffectiveUID runs `id -u` inside the sandbox after sandboxd connects and returns the
+// parsed UID. The control-plane isolation attestation stays zero-guest-probe; this probe is
+// separate and runs only after attestation succeeds. Any failure or non-strict output
+// (anything other than a non-negative decimal integer) yields nil (unknown), never a guess.
+func probeEffectiveUID(ctx context.Context, dp *scalesandbox.DataPlane) *int {
+	if dp == nil {
+		return nil
+	}
+	pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	res, err := dp.Exec(pctx, scalesandbox.ExecRequest{
+		Argv:           []string{"id", "-u"},
+		Timeout:        5 * time.Second,
+		MaxOutputBytes: 64,
+	})
+	if err != nil || res.ExitCode != 0 {
+		return nil
+	}
+	return parseUID(string(res.Stdout))
+}
+
+// parseUID strictly parses `id -u` output: optional trailing newline, decimal digits only.
+func parseUID(out string) *int {
+	v := strings.TrimSuffix(out, "\n")
+	if v == "" || len(v) > 10 {
+		return nil
+	}
+	for _, r := range v {
+		if r < '0' || r > '9' {
+			return nil
+		}
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
+		return nil
+	}
+	return &n
 }
 
 // discoverSandboxGatewayCAPath inspects only the sandbox's own runtime-injected

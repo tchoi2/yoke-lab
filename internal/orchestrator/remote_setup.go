@@ -19,6 +19,9 @@ import (
 const (
 	// EventTypeRemoteSetupScript is the trusted event describing a sandbox setup script run.
 	EventTypeRemoteSetupScript = "remote.setup_script"
+	// EventTypeRemoteRootSandboxWarning is the trusted event emitted when a Mode B sandbox
+	// reports effective UID 0 under root_policy=warn.
+	EventTypeRemoteRootSandboxWarning = "remote.root_sandbox_warning"
 	// EventTypeRemoteSnapshotPruned is the trusted event describing a snapshot retention pass.
 	EventTypeRemoteSnapshotPruned = "remote.snapshot_pruned"
 
@@ -231,4 +234,148 @@ func (o *Orchestrator) pruneRemoteSnapshots(ctx context.Context, agentID string,
 			Payload:       payload,
 		})
 	}
+}
+
+// enforceRemoteRootPolicy applies execution.sandbox.root_policy to the effective guest UID
+// the driver reported after create. The UID is produced by a binary the image controls, so
+// it guards against misconfiguration, not a hostile image.
+//
+// Under require_non_root only a reported UID > 0 passes: a nil (unknown), negative, or zero
+// UID is refused. Under warn and allow_root an unknown UID is accepted so older drivers keep
+// working; a reported 0 warns (and emits an audit event) or passes silently respectively.
+// A non-nil error (wrapping ErrRemoteRootPolicyViolation) means the caller must destroy the
+// newly created sandbox.
+func (o *Orchestrator) enforceRemoteRootPolicy(agent store.Agent, driverName, sandboxID string, uid *int, policy string) error {
+	switch policy {
+	case spec.RootPolicyRequireNonRoot:
+		if uid != nil && *uid > 0 {
+			return nil
+		}
+		got := "unknown (the driver did not report effective_uid or the probe failed)"
+		if uid != nil {
+			got = fmt.Sprintf("%d", *uid)
+		}
+		return fmt.Errorf("%w: sandbox %q on driver %q has effective uid %s but root_policy is %q: use an image with a non-root USER (and a writable work_dir) or set root_policy to %q",
+			ErrRemoteRootPolicyViolation, sandboxID, driverName, got, policy, spec.RootPolicyAllowRoot)
+	case spec.RootPolicyAllowRoot:
+		return nil
+	default:
+		if uid == nil || *uid != 0 {
+			return nil
+		}
+		fmt.Fprintf(os.Stderr, "yoke: WARNING: agent %s remote sandbox %s on driver %s runs as root (effective uid 0); use a non-root sandbox image or set execution.sandbox.root_policy=require_non_root to fail closed\n",
+			agent.ID, sandboxID, driverName)
+		if o.cfg.EventSink != nil {
+			o.cfg.EventSink.EmitEvent(adapter.Event{
+				SchemaVersion: adapter.SchemaVersionC6,
+				Timestamp:     o.now(),
+				Layer:         adapter.LayerWorkspace,
+				Type:          EventTypeRemoteRootSandboxWarning,
+				AgentID:       agent.ID,
+				SessionID:     agent.ActiveSessionID,
+				Harness:       agent.Harness,
+				Trusted:       true,
+				Payload: map[string]any{
+					"agent_id":      agent.ID,
+					"driver":        driverName,
+					"sandbox_id":    sandboxID,
+					"effective_uid": 0,
+					"root_policy":   spec.RootPolicyWarn,
+				},
+			})
+		}
+		return nil
+	}
+}
+
+// Remote setup phases attributed by remoteSetupTiming. Each mark() charges the wall time since
+// the previous mark to the named phase.
+const (
+	timingCreate          = "create"
+	timingWorkspaceUpload = "workspace_upload"
+	timingHarnessInstall  = "harness_install"
+	timingHarnessHome     = "harness_home"
+	timingSetupScript     = "setup_script"
+	timingOther           = "other"
+
+	// EventTypeRemoteSetupTiming is the trusted event carrying the per-phase remote setup
+	// wall-time breakdown (milliseconds) for one sandbox create or rehydrate.
+	EventTypeRemoteSetupTiming = "remote.setup_timing"
+)
+
+var remoteSetupTimingOrder = []string{
+	timingCreate, timingWorkspaceUpload, timingHarnessInstall, timingHarnessHome, timingSetupScript, timingOther,
+}
+
+// remoteSetupTiming accumulates wall-clock time per remote setup phase. Diagnostics only; it
+// uses the real monotonic clock, never the orchestrator's injectable clock.
+type remoteSetupTiming struct {
+	start  time.Time
+	last   time.Time
+	phases map[string]time.Duration
+}
+
+func newRemoteSetupTiming() *remoteSetupTiming {
+	now := time.Now()
+	return &remoteSetupTiming{start: now, last: now, phases: map[string]time.Duration{}}
+}
+
+func (t *remoteSetupTiming) mark(phase string) {
+	now := time.Now()
+	t.phases[phase] += now.Sub(t.last)
+	t.last = now
+}
+
+// totalMS is the sum of the per-phase millisecond values so the printed phases always add up.
+func (t *remoteSetupTiming) totalMS() int64 {
+	var sum int64
+	for _, d := range t.phases {
+		sum += d.Milliseconds()
+	}
+	return sum
+}
+
+// line renders the single-line breakdown, for example
+// "create=5012ms workspace_upload=840ms harness_install=21003ms ... total=27011ms".
+func (t *remoteSetupTiming) line() string {
+	parts := make([]string, 0, len(remoteSetupTimingOrder)+1)
+	for _, k := range remoteSetupTimingOrder {
+		parts = append(parts, fmt.Sprintf("%s=%dms", k, t.phases[k].Milliseconds()))
+	}
+	parts = append(parts, fmt.Sprintf("total=%dms", t.totalMS()))
+	return strings.Join(parts, " ")
+}
+
+func (o *Orchestrator) emitRemoteSetupTiming(agent store.Agent, driverName, sandboxID string, isModeB, rehydrate bool, t *remoteSetupTiming) {
+	t.mark(timingOther)
+	kind := "fresh"
+	if rehydrate {
+		kind = "rehydrate"
+	}
+	fmt.Fprintf(os.Stderr, "yoke: remote setup timing agent=%s harness=%s mode_b=%t kind=%s %s\n",
+		agent.ID, canonicalHarnessName(agent.Harness), isModeB, kind, t.line())
+	if o.cfg.EventSink == nil {
+		return
+	}
+	payload := map[string]any{
+		"agent_id":   agent.ID,
+		"driver":     driverName,
+		"sandbox_id": sandboxID,
+		"kind":       kind,
+		"mode_b":     isModeB,
+		"total_ms":   t.totalMS(),
+	}
+	for _, k := range remoteSetupTimingOrder {
+		payload[k+"_ms"] = t.phases[k].Milliseconds()
+	}
+	o.cfg.EventSink.EmitEvent(adapter.Event{
+		SchemaVersion: adapter.SchemaVersionC6,
+		Timestamp:     o.now(),
+		Layer:         adapter.LayerWorkspace,
+		Type:          EventTypeRemoteSetupTiming,
+		AgentID:       agent.ID,
+		Harness:       agent.Harness,
+		Trusted:       true,
+		Payload:       payload,
+	})
 }

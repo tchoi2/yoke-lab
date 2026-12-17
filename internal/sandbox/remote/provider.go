@@ -131,7 +131,9 @@ type SandboxInstance struct {
 	CreatedAt         time.Time                      `json:"created_at"`
 	Attestation       *sandboxdriver.Attestation     `json:"attestation,omitempty"`
 	EffectiveEgress   *sandboxdriver.EffectiveEgress `json:"effective_egress,omitempty"`
-	PolicyRecord      PlacementPolicyRecord          `json:"policy_record"`
+	// EffectiveUID is the guest UID reported by the driver at create (nil = not reported).
+	EffectiveUID *int                  `json:"effective_uid,omitempty"`
+	PolicyRecord PlacementPolicyRecord `json:"policy_record"`
 }
 
 type trackedSandbox struct {
@@ -871,6 +873,10 @@ func (p *Provider) CreateSandbox(ctx context.Context, req sandboxdriver.CreateSa
 	ret := inst
 	ret.Attestation = cloneAttestation(resp.Attestation)
 	ret.EffectiveEgress = cloneEffectiveEgress(resp.EffectiveEgress)
+	if resp.EffectiveUID != nil {
+		uid := *resp.EffectiveUID
+		ret.EffectiveUID = &uid
+	}
 
 	pollCtx, pollCancel := context.WithCancel(context.Background())
 	ts := &trackedSandbox{
