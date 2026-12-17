@@ -49,9 +49,10 @@ type Config struct {
 
 	// GatewayCredential returns the Zone 1 model API key that the local egress
 	// broker gateway swaps in for the in-jail placeholder. It is read per launch
-	// and handed only to the broker, never to the jail. When nil the daemon's
-	// ANTHROPIC_API_KEY environment variable is used.
-	GatewayCredential func() string
+	// and handed only to the broker, never to the jail. It receives the resolved
+	// upstream base URL so a per-origin credential can be chosen. When nil the
+	// daemon's ANTHROPIC_API_KEY environment variable is used.
+	GatewayCredential func(upstream string) string
 
 	// GatewayRootCAs optionally replaces the system roots used by the broker
 	// gateway to verify the upstream TLS certificate (test CA injection only).

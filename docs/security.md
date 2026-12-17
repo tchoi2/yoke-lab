@@ -248,7 +248,17 @@ service:
     because it cannot be scrubbed. The upstream origin (spec
     `execution.provider_base_url`, else `https://api.anthropic.com`) is removed
     from the `CONNECT`/proxy-form allowlist, so model traffic cannot bypass
-    injection or auditing. A jail with no Zone 1 key configured is refused.
+    injection or auditing. A jail with no Zone 1 key configured is refused; the
+    refusal names both ways to supply one (never a value). The key is selected
+    per launch from the resolved upstream: a `[[providers]]` entry with
+    `kind = "anthropic"` whose normalized `base_url` (scheme/host case, default
+    port, trailing slash ignored; no fuzzy matching across hosts or paths)
+    equals the upstream supplies its `api_key` / `api_key_env`. A matching entry
+    whose key resolves empty (for example an unset `api_key_env`) is refused and
+    never falls back to `anthropic_api_key`, so the default key cannot reach a
+    gateway the operator configured separately. Entries of another kind never
+    supply this key. With no matching entry, top-level `anthropic_api_key` /
+    `ANTHROPIC_API_KEY` applies.
     The real key is never sent to a loopback upstream (another local user could
     bind the port) unless a separate programmatic opt-in
     (`GatewayAllowInsecureCredential`, tests only) is set; a loopback replay

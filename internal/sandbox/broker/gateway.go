@@ -452,7 +452,11 @@ func (b *EgressBroker) serveGateway(w http.ResponseWriter, r *http.Request) {
 			h.Del("X-HTTP-Method")
 			h.Del("X-Method-Override")
 			// Only Claude Code's own query parameter survives.
-			pr.Out.URL.RawQuery = filterGatewayQuery(strings.HasPrefix(pr.Out.URL.EscapedPath()[len(g.prefix):], "/v1/models"), pr.Out.URL.Query())
+			modelsRoute := false
+			if rest, ok := strings.CutPrefix(pr.Out.URL.EscapedPath(), g.prefix); ok {
+				modelsRoute = strings.HasPrefix(rest, "/v1/models")
+			}
+			pr.Out.URL.RawQuery = filterGatewayQuery(modelsRoute, pr.Out.URL.Query())
 			h.Del("Forwarded")
 			h.Del("X-Forwarded-For")
 			h.Del("X-Forwarded-Host")

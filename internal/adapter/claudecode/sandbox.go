@@ -138,9 +138,9 @@ func (a *Adapter) prepareJailedLaunch(
 	loopbackUpstream := isLocalUpstreamURL(upstream)
 
 	// Zone 1 credential: held only by the broker, never placed in the jail env.
-	realCred := strings.TrimSpace(a.gatewayCredential())
+	realCred := strings.TrimSpace(a.gatewayCredential(upstream.String()))
 	if realCred == "" && !loopbackUpstream {
-		return nil, fmt.Errorf("claude jail refused: no Zone 1 credential configured for broker gateway injection (set the Anthropic provider key on the daemon)")
+		return nil, fmt.Errorf("claude jail refused: no Zone 1 credential configured for broker gateway injection (configure a [[providers]] entry with kind = \"anthropic\" and a base_url matching the model upstream, with api_key or api_key_env, or set top-level anthropic_api_key / ANTHROPIC_API_KEY)")
 	}
 	if realCred == adapter.RemotePlaceholderAPIKey {
 		return nil, fmt.Errorf("claude jail refused: Zone 1 credential must not equal the in-jail placeholder")
@@ -503,9 +503,9 @@ func pathWithin(p, dir string) bool {
 }
 
 // gatewayCredential returns the Zone 1 model API key for broker injection.
-func (a *Adapter) gatewayCredential() string {
+func (a *Adapter) gatewayCredential(upstream string) string {
 	if a.cfg.GatewayCredential != nil {
-		return a.cfg.GatewayCredential()
+		return a.cfg.GatewayCredential(upstream)
 	}
 	return os.Getenv("ANTHROPIC_API_KEY")
 }

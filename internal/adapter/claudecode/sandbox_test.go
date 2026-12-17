@@ -75,7 +75,7 @@ func newJailTestAdapter(t *testing.T, cred string, pool *x509.CertPool, allow []
 		Store:             ds,
 		Sandbox:           bwrap.NewProvider(),
 		AllowDomains:      allow,
-		GatewayCredential: func() string { return cred },
+		GatewayCredential: func(string) string { return cred },
 		GatewayRootCAs:    pool,
 
 		GatewayAllowInsecureCredential: len(optIn) > 0 && optIn[0],
@@ -220,6 +220,8 @@ func TestPrepareJailedLaunchFailsClosed(t *testing.T) {
 		want   string
 	}{
 		{"no zone1 credential for default upstream", "", nil, "no Zone 1 credential"},
+		{"refusal names providers and anthropic key", "", nil, "[[providers]]"},
+		{"refusal names kind anthropic", "", nil, "anthropic_api_key"},
 		{"credential equals placeholder", testPH, nil, "must not equal"},
 		{"plain http remote upstream", testRealKey, map[string]string{SpecProviderBaseURLEnv: "http://gw.example.test"}, "must use https"},
 		{"userinfo upstream", testRealKey, map[string]string{SpecProviderBaseURLEnv: "https://u:p@gw.example.test"}, "userinfo"},

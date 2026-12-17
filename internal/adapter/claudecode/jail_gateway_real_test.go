@@ -159,7 +159,7 @@ func TestRealClaudeLocalI2JailBrokerGatewayCredentialIsolation(t *testing.T) {
 		InterruptEscalateAfter: 2 * time.Second,
 		SleepTimeout:           5 * time.Second,
 		AllowDomains:           []string{"api.anthropic.com", "127.0.0.1"},
-		GatewayCredential:      func() string { return realKey },
+		GatewayCredential:      func(string) string { return realKey },
 		GatewayRootCAs:         pool,
 		// The fake gateway is loopback: explicit opt-in to inject the real key there.
 		GatewayAllowInsecureCredential: true,

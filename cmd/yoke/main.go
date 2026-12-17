@@ -1045,11 +1045,13 @@ func cmdServe(args []string) error {
 		Sandbox: activeSandbox,
 		// Zone 1 model key for the local jail's broker gateway; the jail itself only
 		// ever sees the placeholder. Re-read per launch so Settings updates apply.
-		GatewayCredential: func() string {
-			if c, lerr := config.Load(""); lerr == nil && c.AnthropicAPIKey != "" {
-				return c.AnthropicAPIKey
+		GatewayCredential: func(upstream string) string {
+			c := cfg
+			if fresh, lerr := config.Load(""); lerr == nil {
+				c = fresh
 			}
-			return cfg.AnthropicAPIKey
+			k, _ := c.GatewayCredentialForUpstream(upstream)
+			return k
 		},
 	})
 	if err != nil {
