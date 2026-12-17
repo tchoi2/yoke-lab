@@ -397,7 +397,7 @@ func hashRemoteAgyBinarySHA256(ctx context.Context, remoteExec executor.Workspac
 // fallback install policy for remote Mode B agy sandboxes:
 //  1. Probes remote_agy_binary (default "agy") and <base>/agy/bin/agy using an
 //     isolated temp HOME.
-//  2. If present, verifies pinnedVer (and agy.PinnedAgyVersion) and returns its
+//  2. If present, verifies pinnedVer (and that it is in agy.SupportedAgyVersions) and returns its
 //     path, version, and realpath SHA-256 baseline.
 //  3. If missing, refuses unpinned installs unless pinnedVer, agy_install_url,
 //     and agy_install_sha512 are all configured; verifies glibc; downloads the
@@ -470,9 +470,9 @@ fi
 		gotVer, perr := agy.ParseAgyVersion(verRaw)
 		if perr != nil {
 			return remoteModeBHarnessBaseline{}, &agy.AgyVersionUnsupportedError{
-				Binary: foundPath,
-				Pinned: agy.PinnedAgyVersion,
-				Cause:  perr,
+				Binary:    foundPath,
+				Supported: agy.SupportedAgyVersionsString(),
+				Cause:     perr,
 			}
 		}
 		if verr := agy.VerifyAgyVersionString(foundPath, gotVer); verr != nil {
@@ -568,9 +568,9 @@ fi
 	gotVer, perr := agy.ParseAgyVersion(verRes.Stdout)
 	if perr != nil {
 		return remoteModeBHarnessBaseline{}, &agy.AgyVersionUnsupportedError{
-			Binary: agyInstallBin,
-			Pinned: agy.PinnedAgyVersion,
-			Cause:  perr,
+			Binary:    agyInstallBin,
+			Supported: agy.SupportedAgyVersionsString(),
+			Cause:     perr,
 		}
 	}
 	if verr := agy.VerifyAgyVersionString(agyInstallBin, gotVer); verr != nil {
@@ -1902,7 +1902,7 @@ func (e *agySiblingDirCapExceededError) Error() string {
 //  1. Symlink-safely wipes HOME to retain ONLY .gemini/antigravity-cli/conversations/<pinnedConvID>.db{,-wal,-shm}
 //     and re-enumerates outside-workspace sibling directories along `/` -> workDir.
 //  2. When resuming, pulls .db (+ optional .db-wal) into a private Zone 1 temp dir,
-//     runs canonical Go agy.ScrubAndVerifyConversationDB (exact 1.5.31 DDL pin,
+//     runs canonical Go agy.ScrubAndVerifyConversationDB (exact 1.5.32 DDL pin,
 //     PRAGMA trusted_schema=OFF, wal_checkpoint, quick_check, exact remote IsoHome
 //     agent-source URI, strict protobuf allowlist, SHA-256 byte-pin, permission scrub),
 //     and unconditionally pushes the verified DB bytes back atomically with post-rename

@@ -85,13 +85,22 @@ func testRewritePB(t *testing.T, msg []byte, path []uint64, fn func([]byte) []by
 	return out
 }
 
+// loadRealFixtureBlob loads the real trajectory_metadata_blob captured from the
+// newest supported agy version.
 func loadRealFixtureBlob(t *testing.T) ([]byte, ConversationGuardExpectation) {
 	t.Helper()
-	blob, err := os.ReadFile(filepath.Join("testdata", "trajectory_main_1_5_31.bin"))
+	return loadRealFixtureBlobFor(t, "1_5_32")
+}
+
+// loadRealFixtureBlobFor loads the real blob fixture captured from the agy
+// version encoded as verTag (for example "1_5_31").
+func loadRealFixtureBlobFor(t *testing.T, verTag string) ([]byte, ConversationGuardExpectation) {
+	t.Helper()
+	blob, err := os.ReadFile(filepath.Join("testdata", "trajectory_main_"+verTag+".bin"))
 	if err != nil {
 		t.Fatalf("read fixture bin: %v", err)
 	}
-	metaRaw, err := os.ReadFile(filepath.Join("testdata", "trajectory_main_1_5_31.bin.meta.json"))
+	metaRaw, err := os.ReadFile(filepath.Join("testdata", "trajectory_main_"+verTag+".bin.meta.json"))
 	if err != nil {
 		t.Fatalf("read fixture meta: %v", err)
 	}
@@ -105,14 +114,26 @@ func loadRealFixtureBlob(t *testing.T) ([]byte, ConversationGuardExpectation) {
 	if err := json.Unmarshal(metaRaw, &meta); err != nil {
 		t.Fatalf("unmarshal fixture meta: %v", err)
 	}
-	if meta.AgyVersion != PinnedAgyVersion {
-		t.Fatalf("fixture version %q != PinnedAgyVersion %q", meta.AgyVersion, PinnedAgyVersion)
+	if !IsSupportedAgyVersion(meta.AgyVersion) {
+		t.Fatalf("fixture version %q not in SupportedAgyVersions %v", meta.AgyVersion, SupportedAgyVersions)
 	}
 	return blob, ConversationGuardExpectation{
 		ConversationID:  meta.ConversationID,
 		CustomAgentName: meta.CustomAgentName,
 		ToolWhitelist:   meta.Tools,
 		IsoHome:         meta.IsoHome,
+	}
+}
+
+// TestVerifyTrajectoryMetadataBlob_AllSupportedVersionFixtures proves the same
+// strict recursive allowlist accepts the real blob captured from EVERY supported
+// agy version, which is what justifies cross-version resume.
+func TestVerifyTrajectoryMetadataBlob_AllSupportedVersionFixtures(t *testing.T) {
+	for _, tag := range []string{"1_5_31", "1_5_32"} {
+		blob, exp := loadRealFixtureBlobFor(t, tag)
+		if err := VerifyTrajectoryMetadataBlob(blob, exp); err != nil {
+			t.Fatalf("real agy fixture %s failed strict verification: %v", tag, err)
+		}
 	}
 }
 
@@ -323,7 +344,7 @@ func TestVerifyTrajectoryMetadataBlob_RealFixtureAndStrictAllowlist(t *testing.T
 	origBlob, exp := loadRealFixtureBlob(t)
 
 	if err := VerifyTrajectoryMetadataBlob(origBlob, exp); err != nil {
-		t.Fatalf("real agy 1.5.31 fixture blob failed strict verification: %v", err)
+		t.Fatalf("real agy 1.5.32 fixture blob failed strict verification: %v", err)
 	}
 	expNoHome := exp
 	expNoHome.IsoHome = ""
@@ -512,9 +533,9 @@ func TestAgyVersionPinningFailsClosedOnMismatch(t *testing.T) {
 		in   string
 		want string
 	}{
-		{"1.5.31\n", "1.5.31"},
-		{"agy 1.5.31", "1.5.31"},
-		{"antigravity-cli v1.5.31-rc1\n", "1.5.31-rc1"},
+		{"1.5.32\n", "1.5.32"},
+		{"agy 1.5.32", "1.5.32"},
+		{"antigravity-cli v1.5.32-rc1\n", "1.5.32-rc1"},
 	} {
 		got, err := ParseAgyVersion(tc.in)
 		if err != nil || got != tc.want {
@@ -525,11 +546,11 @@ func TestAgyVersionPinningFailsClosedOnMismatch(t *testing.T) {
 		t.Fatal("expected ParseAgyVersion to reject non-version output")
 	}
 
-	// Stub binary reporting 1.5.32 MUST fail closed with ErrAgyVersionUnsupported
+	// Stub binary reporting 1.5.30 MUST fail closed with ErrAgyVersionUnsupported
 	// without ever running a turn.
 	ranMarker := filepath.Join(t.TempDir(), "should-not-run")
 	badBin := filepath.Join(t.TempDir(), "agy-bad-ver.sh")
-	script := "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"1.5.32\"; exit 0; fi\ntouch " + ranMarker + "\nexit 0\n"
+	script := "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"1.5.30\"; exit 0; fi\ntouch " + ranMarker + "\nexit 0\n"
 	if err := os.WriteFile(badBin, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -549,7 +570,7 @@ func TestAgyVersionPinningFailsClosedOnMismatch(t *testing.T) {
 	}
 	_, runErr := adp.RunTask(ctx, adapter.RunTaskReq{AgentID: "agt-ver", TaskID: "t1", Prompt: "hi"}, nil)
 	if !errors.Is(runErr, ErrAgyVersionUnsupported) {
-		t.Fatalf("expected ErrAgyVersionUnsupported for 1.5.32, got %v", runErr)
+		t.Fatalf("expected ErrAgyVersionUnsupported for 1.5.30, got %v", runErr)
 	}
 	if _, err := os.Stat(ranMarker); !os.IsNotExist(err) {
 		t.Fatal("unsupported agy binary was launched for a turn despite version mismatch")
@@ -559,7 +580,7 @@ func TestAgyVersionPinningFailsClosedOnMismatch(t *testing.T) {
 func TestAgyGuardMissingResetsConversationAndAgentIDMismatchFailsClosed(t *testing.T) {
 	stub := filepath.Join(t.TempDir(), "agy-stub-guard.sh")
 	script := `#!/bin/sh
-if [ "$1" = "--version" ]; then echo "1.5.31"; exit 0; fi
+if [ "$1" = "--version" ]; then echo "1.5.32"; exit 0; fi
 read -r LINE
 printf '{"event":"init","conversation_id":"conv-fresh-after-missing","init":{"model":"gemini-2.5-pro"}}\n'
 printf '{"event":"step_update","step_update":{"conversation_id":"conv-fresh-after-missing","step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"fresh-ok","usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}}\n'
@@ -632,9 +653,9 @@ printf '{"event":"result","result":{"conversation_id":"conv-fresh-after-missing"
 		}
 		// New guard MUST be persisted in Zone 1 with matching agent_id and pinned version.
 		g, found, gerr := st.GetAgyConversationGuard("conv-fresh-after-missing")
-		if gerr != nil || !found || g.AgentID != agentID || g.AgyVersion != PinnedAgyVersion {
-			t.Fatalf("expected new Zone 1 guard with agent=%q version=%q, got found=%v guard=%+v err=%v",
-				agentID, PinnedAgyVersion, found, g, gerr)
+		if gerr != nil || !found || g.AgentID != agentID || !IsSupportedAgyVersion(g.AgyVersion) {
+			t.Fatalf("expected new Zone 1 guard with agent=%q version in %v, got found=%v guard=%+v err=%v",
+				agentID, SupportedAgyVersions, found, g, gerr)
 		}
 		mu.Lock()
 		defer mu.Unlock()
@@ -657,7 +678,7 @@ printf '{"event":"result","result":{"conversation_id":"conv-fresh-after-missing"
 			AgentID:           "agt-owner-a",
 			CustomAgentName:   "0123456789abcdef0123456789abcdef",
 			ToolWhitelistJSON: wlJSON,
-			AgyVersion:        PinnedAgyVersion,
+			AgyVersion:        "1.5.32",
 		}, time.Now().UTC()); err != nil {
 			t.Fatal(err)
 		}

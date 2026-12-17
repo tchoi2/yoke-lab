@@ -184,9 +184,9 @@ func (a *Adapter) verifyLocalAgyVersion(ctx context.Context) (string, error) {
 	resolved, err := exec.LookPath(a.cfg.Binary)
 	if err != nil {
 		return "", &AgyVersionUnsupportedError{
-			Binary: a.cfg.Binary,
-			Pinned: PinnedAgyVersion,
-			Cause:  err,
+			Binary:    a.cfg.Binary,
+			Supported: SupportedAgyVersionsString(),
+			Cause:     err,
 		}
 	}
 	info, statErr := os.Stat(resolved)
@@ -195,7 +195,7 @@ func (a *Adapter) verifyLocalAgyVersion(ctx context.Context) (string, error) {
 		if a.verifiedBinPath == resolved &&
 			a.verifiedBinSize == info.Size() &&
 			a.verifiedBinMod == info.ModTime().UnixNano() &&
-			a.verifiedVersion == PinnedAgyVersion {
+			IsSupportedAgyVersion(a.verifiedVersion) {
 			v := a.verifiedVersion
 			a.mu.Unlock()
 			return v, nil
@@ -635,7 +635,7 @@ func (a *Adapter) RunTask(ctx context.Context, req adapter.RunTaskReq, sink adap
 		})
 	}
 
-	// Pin local agy binary version to PinnedAgyVersion before preparing or launching
+	// Require the local agy binary version to be in SupportedAgyVersions before preparing or launching
 	// a turn so SQLite DDL and protobuf schema drift fails closed immediately.
 	verifiedVersion := ""
 	if _, isLocal := transport.(*LocalTransport); isLocal {
@@ -725,11 +725,11 @@ func (a *Adapter) RunTask(ctx context.Context, req adapter.RunTaskReq, sink adap
 				}
 				return adapter.TaskOutcome{Status: adapter.TaskFailed, TurnSeq: turnSeq, NativeSessionID: pinnedConvID, Error: terr.Error()}, terr
 			}
-			if recGuard.AgyVersion != "" && recGuard.AgyVersion != PinnedAgyVersion {
+			if recGuard.AgyVersion != "" && !IsSupportedAgyVersion(recGuard.AgyVersion) {
 				verr := &AgyVersionUnsupportedError{
-					Binary:   a.cfg.Binary,
-					Detected: recGuard.AgyVersion,
-					Pinned:   PinnedAgyVersion,
+					Binary:    a.cfg.Binary,
+					Detected:  recGuard.AgyVersion,
+					Supported: SupportedAgyVersionsString(),
 				}
 				return adapter.TaskOutcome{Status: adapter.TaskFailed, TurnSeq: turnSeq, NativeSessionID: pinnedConvID, Error: verr.Error()}, verr
 			}
@@ -806,9 +806,9 @@ func (a *Adapter) RunTask(ctx context.Context, req adapter.RunTaskReq, sink adap
 				bresp.Cleanup()
 			}
 			verr := &AgyVersionUnsupportedError{
-				Binary:   a.cfg.Binary,
-				Detected: "",
-				Pinned:   PinnedAgyVersion,
+				Binary:    a.cfg.Binary,
+				Detected:  "",
+				Supported: SupportedAgyVersionsString(),
 			}
 			return adapter.TaskOutcome{Status: adapter.TaskFailed, TurnSeq: turnSeq, NativeSessionID: pinnedConvID, Error: verr.Error()}, verr
 		}

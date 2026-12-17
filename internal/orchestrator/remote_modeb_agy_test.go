@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha512"
 	"database/sql"
 	"encoding/base64"
@@ -507,8 +508,8 @@ func TestRemoteModeBAgy_LifecycleResumePostTurnWriteAndInterrupt(t *testing.T) {
 	if gerr != nil || !foundGuard {
 		t.Fatalf("expected Zone 1 agy_conversation_guards record for %q (found=%v err=%v)", check.ConvID, foundGuard, gerr)
 	}
-	if guardRec.AgyVersion != agy.PinnedAgyVersion {
-		t.Fatalf("guard AgyVersion = %q, want %q", guardRec.AgyVersion, agy.PinnedAgyVersion)
+	if guardRec.AgyVersion != "1.5.31" {
+		t.Fatalf("guard AgyVersion = %q, want 1.5.31", guardRec.AgyVersion)
 	}
 	if len(guardRec.MainBlobSHA256) != 64 {
 		t.Fatalf("expected 64-hex MainBlobSHA256 pinned after Turn 1, got %q", guardRec.MainBlobSHA256)
@@ -1397,6 +1398,55 @@ rw_paths = ["**"]
 	}
 }
 
+// TestRemoteModeBAgy_PreinstalledSupportedVersionAllowlist proves a preinstalled
+// remote agy reporting either supported version (1.5.31 and 1.5.32, which have
+// identical audited schemas) runs a full turn, while neighbouring unsupported
+// versions are blocked with agy_version_unsupported.
+func TestRemoteModeBAgy_PreinstalledSupportedVersionAllowlist(t *testing.T) {
+	cases := []struct {
+		ver       string
+		supported bool
+	}{
+		{"1.5.30", false}, {"1.5.31", true}, {"1.5.32", true}, {"1.5.33", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.ver, func(t *testing.T) {
+			fakeAgy := writeFakeAgyBinary(t, tc.ver)
+			spec := strings.Replace(remoteModeBAgySpec, `harness_version = "1.5.31"`, `harness_version = "`+tc.ver+`"`, 1)
+			h := newRemoteModeBAgyHarness(t, map[string]string{"remote-agy.toml": spec}, func(rdc *orchestrator.RemoteDriverConfig, _ *orchestrator.Config) {
+				rdc.RemoteAgyBinary = fakeAgy
+				rdc.AllowUnenforcedDeniedPaths = true
+			})
+			sp, err := h.orch.SpawnManagedAgent(h.ctx, orchestrator.SpawnRequest{
+				ID: "agt_allow_" + strings.ReplaceAll(tc.ver, ".", "_"), Name: "allow", SpecRef: "remote-agy", Harness: "agy",
+				DriverName: "cloud", EgressProfile: "anthropic-model", WorkDir: h.repo, Prompt: "WRITE:allow.txt:ok",
+			})
+			if !tc.supported {
+				if err == nil {
+					waitForModeB(t, 15*time.Second, func() bool {
+						agt, gerr := h.ds.GetAgent(sp.Detail.Agent.ID)
+						return gerr == nil && agt.Blocked
+					}, "blocked on unsupported remote agy version")
+					agt, gerr := h.ds.GetAgent(sp.Detail.Agent.ID)
+					if gerr != nil || agt.BlockedKind != orchestrator.LaunchCauseAgyVersionUnsupported {
+						t.Fatalf("BlockedKind = %q (err=%v), want %q", agt.BlockedKind, gerr, orchestrator.LaunchCauseAgyVersionUnsupported)
+					}
+				} else if !errors.Is(err, agy.ErrAgyVersionUnsupported) {
+					t.Fatalf("expected agy_version_unsupported, got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("SpawnManagedAgent: %v", err)
+			}
+			tasks := waitForTaskCount(t, h.ds, sp.Detail.Agent.ID, 1, 20*time.Second)
+			if tasks[0].Status != store.TaskStatusCompleted || !strings.Contains(tasks[0].Report, "WROTE:allow.txt") {
+				t.Fatalf("supported remote agy %s turn failed: status=%s report=%s", tc.ver, tasks[0].Status, tasks[0].Report)
+			}
+		})
+	}
+}
+
 // TestRemoteModeBAgy_RealBinarySubagentReloadAndMCPBlocked exercises the REAL
 // `agy` binary over RemoteProcTransport (fakedriver) against a local fake OpenAI
 // SSE gateway to prove:
@@ -1538,7 +1588,8 @@ func TestRemoteModeBAgy_RealBinarySubagentReloadAndMCPBlocked(t *testing.T) {
 	}))
 	t.Cleanup(gw.Close)
 
-	makeSpec := func(name, permMode, denyLine string) string {
+	makeSpecRaw := func(name, permMode, denyLine string) string {
+
 		denyBlock := ""
 		if denyLine != "" {
 			denyBlock = fmt.Sprintf("\n[payload.tools]\ndeny = [%s]\n", denyLine)
@@ -1562,6 +1613,14 @@ rw_paths = ["**"]
 [payload]
 permission_mode = %q
 %s`, name, gw.URL, permMode, denyBlock)
+	}
+	// The host's real agy may be any supported version; pin the spec to it.
+	hostAgyVer, verr := agy.DetectAndVerifyAgyVersion(context.Background(), realAgy)
+	if verr != nil {
+		t.Fatalf("real agy %q is not a supported version: %v", realAgy, verr)
+	}
+	makeSpec := func(name, permMode, denyLine string) string {
+		return strings.Replace(makeSpecRaw(name, permMode, denyLine), `harness_version = "1.5.31"`, `harness_version = "`+hostAgyVer+`"`, 1)
 	}
 
 	// 5 sequential subtests invoke the real agy binary 7 times (including

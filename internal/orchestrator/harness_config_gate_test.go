@@ -499,7 +499,7 @@ recovered:
 		t.Fatalf("expected poisoned conv-gate-1.db to be wiped on fresh wake, stat err=%v", err)
 	}
 	g2, okG2, gerr2 := st.GetAgyConversationGuard("conv-gate-2")
-	if gerr2 != nil || !okG2 || g2.AgentID != agentID || g2.AgyVersion != agy.PinnedAgyVersion {
+	if gerr2 != nil || !okG2 || g2.AgentID != agentID || !agy.IsSupportedAgyVersion(g2.AgyVersion) {
 		t.Fatalf("expected fresh Zone 1 guard for conv-gate-2, got found=%v guard=%+v err=%v", okG2, g2, gerr2)
 	}
 }
@@ -514,7 +514,7 @@ func TestAgyVersionUnsupportedBlockNotBypassedByWakeFresh(t *testing.T) {
 	defer func() { _ = st.Close() }()
 
 	badStub := filepath.Join(t.TempDir(), "bad-ver-agy.sh")
-	WriteTestExecFile(t, badStub, []byte("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"1.5.32\"; exit 0; fi\nexit 0\n"), 0o755)
+	WriteTestExecFile(t, badStub, []byte("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"1.5.30\"; exit 0; fi\nexit 0\n"), 0o755)
 	agyAdp, err := agy.New(agy.Config{Binary: badStub, Store: st, HomeRootDir: filepath.Join(t.TempDir(), "homes")})
 	if err != nil {
 		t.Fatal(err)

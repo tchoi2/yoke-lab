@@ -145,8 +145,8 @@ func (o *Orchestrator) RequestRollover(ctx context.Context, req RolloverRequest)
 			return RolloverResult{}, fmt.Errorf("%w: agent principals may not invoke rollover mode=fresh", authz.ErrForbidden)
 		}
 		if agt.Blocked && agt.BlockedKind == LaunchCauseAgyVersionUnsupported {
-			return RolloverResult{}, fmt.Errorf("%w: agent %q is blocked by unsupported agy version; install pinned agy %s before waking",
-				agy.ErrAgyVersionUnsupported, agt.ID, agy.PinnedAgyVersion)
+			return RolloverResult{}, fmt.Errorf("%w: agent %q is blocked by unsupported agy version; install a supported agy (one of: %s) before waking",
+				agy.ErrAgyVersionUnsupported, agt.ID, agy.SupportedAgyVersionsString())
 		}
 	}
 	target := firstNonEmpty(strings.TrimSpace(req.TargetHarness), agt.Harness)

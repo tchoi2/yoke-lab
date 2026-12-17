@@ -206,8 +206,8 @@ func (o *Orchestrator) Wake(ctx context.Context, req WakeRequest) (WakeResult, e
 			return WakeResult{}, fmt.Errorf("%w: agent principals may not invoke wake --mode fresh", authz.ErrForbidden)
 		}
 		if agt.Blocked && agt.BlockedKind == LaunchCauseAgyVersionUnsupported {
-			return WakeResult{}, fmt.Errorf("%w: agent %q is blocked by unsupported agy version; install pinned agy %s before waking",
-				agy.ErrAgyVersionUnsupported, agt.ID, agy.PinnedAgyVersion)
+			return WakeResult{}, fmt.Errorf("%w: agent %q is blocked by unsupported agy version; install a supported agy (one of: %s) before waking",
+				agy.ErrAgyVersionUnsupported, agt.ID, agy.SupportedAgyVersionsString())
 		}
 	}
 	if req.SkipSnapshot && !req.ForceRecover {

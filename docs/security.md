@@ -379,7 +379,7 @@ and promotion lifecycle:
     referencing the superseded `previous_conversation_id` dangle after a
     conversation reset.
   - *Version pin and resume integrity verification*: `yoke` pins the local `agy`
-    binary to version `1.5.31` (failing closed with `agy_version_unsupported` on
+    binary to one of the audited versions `1.5.31` or `1.5.32` (failing closed with `agy_version_unsupported` on
     mismatch) so SQLite DDL and protobuf schema assumptions cannot silently
     drift. After Turn 1 completes, `yoke` strictly verifies
     `trajectory_metadata_blob` row `'main'` and pins its SHA-256 digest in Zone
@@ -387,7 +387,7 @@ and promotion lifecycle:
     the Zone 1 guard's `agent_id` ownership, opens `conversations/<id>.db` with
     `PRAGMA trusted_schema = OFF`, runs `PRAGMA wal_checkpoint(TRUNCATE)`
     requiring `busy == 0` followed by `PRAGMA quick_check` requiring `"ok"`,
-    pins every `sqlite_master` table and index DDL to the exact `agy 1.5.31`
+    pins every `sqlite_master` table and index DDL to the exact `agy 1.5.31`/`1.5.32`
     schema, verifies strictly one TEXT `'main'` row exists in
     `trajectory_metadata_blob`, and validates the blob via the SHA-256 byte-pin
     fast-path or (on pin absence or mismatch) a strict recursive protobuf
@@ -463,7 +463,7 @@ and promotion lifecycle:
   regenerating the per-conversation custom main agent and PreToolUse hook files.
   Before resuming an existing conversation DB, `yoke` opens it with
   `PRAGMA trusted_schema = OFF`, checkpoints WAL (`busy == 0`), pins every
-  `sqlite_master` table and index DDL to the exact `agy 1.5.31` schema (failing
+  `sqlite_master` table and index DDL to the exact `agy 1.5.31`/`1.5.32` schema (identical across both; failing
   closed on any trigger, view, virtual table, unexpected object, or altered
   DDL), verifies `trajectory_metadata_blob` row `'main'` against Zone 1's
   SHA-256 byte-pin and strict recursive protobuf allowlist, and scrubs
@@ -700,7 +700,7 @@ Before every turn, `BeforeStart` wipes all non-allowlisted paths under
 the `/` -> `workDir` chain, pulls the pinned conversation DB (and optional
 `.db-wal`, never `.db-shm`) into Zone 1 for canonical Go
 `ScrubAndVerifyConversationDB` verification against Zone 1's
-`agy_conversation_guards` (`1.5.31` exact DDL pin, `PRAGMA quick_check`,
+`agy_conversation_guards` (`1.5.31`/`1.5.32` exact DDL pin, `PRAGMA quick_check`,
 exact remote `IsoHome` agent-source URI pin, strict recursive protobuf
 allowlist, `MainBlobSHA256` byte-pin, and `steps.permissions` scrub),
 unconditionally pushes the verified DB bytes back atomically

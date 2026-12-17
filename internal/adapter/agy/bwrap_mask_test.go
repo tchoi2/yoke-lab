@@ -1110,7 +1110,7 @@ func TestAgyBwrapPlaceholderLedgerKill9CrashRecovery(t *testing.T) {
 	}
 }
 
-// TestAgyRealBinaryConversationDBTamperBlocksTurn2 runs real agy 1.5.31 for
+// TestAgyRealBinaryConversationDBTamperBlocksTurn2 runs real agy 1.5.32 for
 // Turn 1, then tampers with `trajectory_metadata_blob` row 'main' in
 // conversations/<id>.db (delete-row, swap-tools, and swap-agent-name variants)
 // and proves Turn 2 fails closed with workspace.ErrUntrustedHarnessConfig and
@@ -1387,9 +1387,9 @@ func TestAgyRealBinaryConversationDBTamperBlocksTurn2(t *testing.T) {
 			if err != nil || out1.Status != adapter.TaskCompleted || out1.NativeSessionID == "" {
 				t.Fatalf("Turn 1 failed: status=%s conv=%q err=%v", out1.Status, out1.NativeSessionID, err)
 			}
-			// Verify Turn 1 pinned main_blob_sha256 (64-hex) and agy_version (1.5.31) in Zone 1!
+			// Verify Turn 1 pinned main_blob_sha256 (64-hex) and agy_version (1.5.32) in Zone 1!
 			g1, okG1, gerr1 := st.GetAgyConversationGuard(out1.NativeSessionID)
-			if gerr1 != nil || !okG1 || len(g1.MainBlobSHA256) != 64 || g1.AgyVersion != PinnedAgyVersion {
+			if gerr1 != nil || !okG1 || len(g1.MainBlobSHA256) != 64 || !IsSupportedAgyVersion(g1.AgyVersion) {
 				t.Fatalf("expected Zone 1 byte-pin + version after Turn 1, got found=%v guard=%+v err=%v", okG1, g1, gerr1)
 			}
 			mu.Lock()
@@ -1422,7 +1422,7 @@ func TestAgyRealBinaryConversationDBTamperBlocksTurn2(t *testing.T) {
 	}
 }
 
-// TestAgyRealBinaryPolicyChangeStartsFreshConversation runs real agy 1.5.31
+// TestAgyRealBinaryPolicyChangeStartsFreshConversation runs real agy 1.5.32
 // across a policy change (deny-bash -> plan -> default) and proves:
 //   - Policy change that alters the compiled tool whitelist starts a fresh agy
 //     conversation ID with the new toolset and emits harness.conversation_reset.
