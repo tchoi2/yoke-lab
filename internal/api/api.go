@@ -575,6 +575,12 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	// While the local I2 jail is unverified/unavailable the orchestrator still advertises
+	// I2 placement (launches are refused fail-closed); report the real state instead of a
+	// misleading plain "I2".
+	if iso := st.SandboxIsolation; iso != nil && iso.FailClosed {
+		st.LocalIsolation = iso.Summary
+	}
 	if ds := s.mgr.DaemonStore(); ds != nil {
 		if agents, aerr := ds.ListAgents(store.AgentFilter{IncludeRetired: false}); aerr == nil {
 			i1Count := 0

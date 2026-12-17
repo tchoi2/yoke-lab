@@ -16,6 +16,13 @@ var (
 	// ErrInsufficientIsolation indicates the host or sandbox provider cannot satisfy
 	// a required isolation level. Re-exported by internal/spec as spec.ErrInsufficientIsolation.
 	ErrInsufficientIsolation = errors.New("placement isolation level is below spec min_isolation")
+
+	// ErrIsolationUnverified indicates the local I2 jail is not currently verified (a
+	// prerequisite probe is pending or failing) but may recover without a restart.
+	// Launches are still refused fail-closed (the error also wraps
+	// ErrInsufficientIsolation); callers may retry later rather than treat the
+	// failure as a permanently bad spec.
+	ErrIsolationUnverified = errors.New("local sandbox isolation not verified")
 )
 
 // Provider launches and supervises processes inside an OS isolation boundary.
@@ -170,8 +177,13 @@ func (v VerifySpec) AllForbiddenPaths() []string {
 
 // PrereqReport describes whether the host satisfies a Provider's prerequisites.
 type PrereqReport struct {
-	Supported bool            `json:"supported"`
-	Missing   []string        `json:"missing,omitempty"`
+	Supported bool     `json:"supported"`
+	Missing   []string `json:"missing,omitempty"`
+	// Transient is true when Supported is false ONLY because a probe could not
+	// complete (timeout, cancelled context, host-load stall) and no prerequisite
+	// was deterministically found unsupported. A transient report means "unverified",
+	// never "unsupported": callers must not downgrade isolation on it.
+	Transient bool            `json:"transient,omitempty"`
 	Host      HostFingerprint `json:"host"`
 	Detail    string          `json:"detail,omitempty"`
 }

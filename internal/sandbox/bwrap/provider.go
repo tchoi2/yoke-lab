@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/tchoi2/yoke/internal/sandbox"
 )
@@ -38,6 +39,18 @@ func WithPrereqFunc(fn func(context.Context) sandbox.PrereqReport) ProviderOptio
 	}
 }
 
+// DefaultLaunchProbeTimeout bounds the whole prerequisite re-probe done on every
+// Launch (all checks together).
+const DefaultLaunchProbeTimeout = 45 * time.Second
+
+// WithProbeOptions overrides the per-check prerequisite probe budget and timeout
+// retry policy (defaults: 15s per check, 2 attempts).
+func WithProbeOptions(opts ProbeOptions) ProviderOption {
+	return func(p *Provider) {
+		p.probeOpts = opts
+	}
+}
+
 // WithForbiddenSockets registers additional host Unix socket paths (such as the
 // active daemon's control-plane SocketPath) that must never be mounted inside
 // a jail as an ingest socket.
@@ -59,6 +72,7 @@ type Provider struct {
 	bwrapPath        string
 	execPath         string
 	prereqFn         func(context.Context) sandbox.PrereqReport
+	probeOpts        ProbeOptions
 	forbiddenSockets []string
 }
 
@@ -85,7 +99,7 @@ func (p *Provider) Prerequisites(ctx context.Context) sandbox.PrereqReport {
 	if p.prereqFn != nil {
 		return p.prereqFn(ctx)
 	}
-	_, rep := CheckPrerequisites(ctx, p.bwrapPath)
+	_, rep, _, _ := probePrerequisitesOpts(ctx, p.bwrapPath, p.probeOpts)
 	return rep
 }
 
@@ -106,7 +120,11 @@ func (p *Provider) Launch(ctx context.Context, spec sandbox.LaunchSpec, argv []s
 	if p.prereqFn != nil {
 		prereqs = p.prereqFn(ctx)
 	} else {
-		_, prereqs, resolvedBwrap, bwrapVer = probePrerequisites(ctx, p.bwrapPath)
+		// Cap the whole per-launch probe so a stalled host cannot hold a launch for
+		// checks x attempts x per-check budget; an unfinished probe is transient.
+		pctx, pcancel := context.WithTimeout(ctx, DefaultLaunchProbeTimeout)
+		_, prereqs, resolvedBwrap, bwrapVer = probePrerequisitesOpts(pctx, p.bwrapPath, p.probeOpts)
+		pcancel()
 	}
 
 	if err := enforceFailClosed(p.Name(), p.IsolationLevel(), prereqs, spec); err != nil {
@@ -134,6 +152,12 @@ func enforceFailClosed(provName, provLevel string, prereqs sandbox.PrereqReport,
 		missing := strings.Join(prereqs.Missing, ", ")
 		if missing == "" {
 			missing = prereqs.Detail
+		}
+		if prereqs.Transient {
+			// Retryable: the same refusal type the Guard uses, so callers do not treat a
+			// stalled probe as a permanently bad spec.
+			return fmt.Errorf("%s: host prerequisites could not be verified, probe incomplete (%s); refusing launch fail-closed: %w: %w",
+				provName, missing, sandbox.ErrIsolationUnverified, sandbox.ErrInsufficientIsolation)
 		}
 		return fmt.Errorf("%s: host prerequisites not met (%s): %w",
 			provName, missing, sandbox.ErrInsufficientIsolation)

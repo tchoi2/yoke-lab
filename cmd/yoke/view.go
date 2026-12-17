@@ -19,6 +19,7 @@ import (
 	"github.com/tchoi2/yoke/internal/api"
 	"github.com/tchoi2/yoke/internal/config"
 	"github.com/tchoi2/yoke/internal/engine"
+	"github.com/tchoi2/yoke/internal/sandbox"
 	"github.com/tchoi2/yoke/internal/sessionmanager"
 	"github.com/tchoi2/yoke/internal/store"
 	"github.com/tchoi2/yoke/internal/viewprofile"
@@ -169,6 +170,35 @@ func formatCostDisplay(costUSD float64, capacityBilled bool, capacityModels []st
 	return strings.Join(parts, " + ")
 }
 
+// writeSandboxIsolationText prints the live local runtime isolation state: the
+// verified/unverified/advisory state, configured [sandbox] require mode, and the last
+// host prerequisite probe.
+func writeSandboxIsolationText(w io.Writer, iso *sandbox.IsolationStatus) {
+	if iso == nil {
+		return
+	}
+	fmt.Fprintf(w, "Sandbox:         %s (require=%s)\n", sanitizeForTerminal(iso.Summary), sanitizeForTerminal(iso.Require))
+	if iso.FailClosed {
+		fmt.Fprintf(w, "                 jailed launches are REFUSED fail-closed until the I2 jail verifies\n")
+	}
+	if iso.Reason != "" {
+		fmt.Fprintf(w, "  reason:        %s\n", sanitizeForTerminal(iso.Reason))
+	}
+	if lp := iso.LastProbe; lp != nil {
+		line := fmt.Sprintf("%s at %s", sanitizeForTerminal(lp.Outcome), lp.At.UTC().Format(time.RFC3339))
+		if len(lp.Missing) > 0 {
+			line += " missing=" + sanitizeForTerminal(strings.Join(lp.Missing, ","))
+		}
+		fmt.Fprintf(w, "  last probe:    %s (%d probe(s))\n", line, iso.Probes)
+		if lp.Detail != "" && lp.Outcome != sandbox.ProbeOutcomeSupported {
+			fmt.Fprintf(w, "  probe detail:  %s\n", sanitizeForTerminal(lp.Detail))
+		}
+	}
+	if iso.NextProbeAt != nil {
+		fmt.Fprintf(w, "  next probe:    %s\n", iso.NextProbeAt.UTC().Format(time.RFC3339))
+	}
+}
+
 func writeStatusText(w io.Writer, st sessionmanager.ManagerStatus) {
 	fmt.Fprintf(w, "Active sessions: %d\n", st.ActiveSessions)
 	fmt.Fprintf(w, "Model slots:     %d/%d (API share %d/%d)\n", st.ModelInFlight, st.ModelLimit, st.APIShareUsed, st.APIModelShare)
@@ -181,6 +211,7 @@ func writeStatusText(w io.Writer, st sessionmanager.ManagerStatus) {
 			fmt.Fprintf(w, "Local isolation: %s\n", sanitizeForTerminal(st.LocalIsolation))
 		}
 	}
+	writeSandboxIsolationText(w, st.SandboxIsolation)
 	if len(st.WebURLs) > 0 {
 		fmt.Fprintf(w, "Web URLs:        %s\n", strings.Join(st.WebURLs, ", "))
 	}

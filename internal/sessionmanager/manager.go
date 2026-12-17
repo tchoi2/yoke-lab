@@ -172,6 +172,10 @@ type ManagerStatus struct {
 	LocalIsolation          string                   `json:"local_isolation,omitempty"`
 	I1AgentCount            int                      `json:"i1_agent_count,omitempty"`
 	Goroutines              int                      `json:"goroutines,omitempty"`
+	// SandboxIsolation is the live local runtime isolation state: configured
+	// [sandbox] require mode, verified/unverified/advisory state, and the last
+	// host prerequisite probe (timestamp, outcome, missing checks).
+	SandboxIsolation *sandbox.IsolationStatus `json:"sandbox_isolation,omitempty"`
 }
 
 type FullSessionDetails struct {
@@ -307,6 +311,7 @@ type Manager struct {
 	crossHarnessSpawner func(ctx context.Context, req tools.CrossHarnessWorkerReq) (tools.CrossHarnessWorkerResp, error)
 	sessionTokenRevoker func(sessionID string) int
 	sandbox             sandbox.Provider
+	isolationStatus     func() sandbox.IsolationStatus
 	remoteCheckRunner   RemoteCheckCmdRunner
 
 	// Optional hooks for deterministic concurrency & crash-recovery tests (nil in production).
@@ -454,7 +459,16 @@ func (m *Manager) Status() ManagerStatus {
 	m.mu.Unlock()
 	untrackedModels := m.daemon.TodayUntrackedModels()
 	capacityModels := m.daemon.TodayCapacityBilledModels()
+	var iso *sandbox.IsolationStatus
+	m.mu.Lock()
+	isoFn := m.isolationStatus
+	m.mu.Unlock()
+	if isoFn != nil {
+		st := isoFn()
+		iso = &st
+	}
 	return ManagerStatus{
+		SandboxIsolation:    iso,
 		ListenAddr:          m.cfg.ListenAddr,
 		WebURLs:             m.cfg.WebURLs(),
 		ArchiveAfter:        m.cfg.ArchiveAfter,

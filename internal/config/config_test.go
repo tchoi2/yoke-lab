@@ -920,3 +920,46 @@ func TestOrchestratorConfigValidateBounds(t *testing.T) {
 		}
 	}
 }
+
+func TestSandboxRequireModeDefaultsToAutoAndAcceptsKnownValues(t *testing.T) {
+	if got, err := Default().Sandbox.SandboxRequireMode(); err != nil || got != SandboxRequireAuto {
+		t.Fatalf("default require = (%q, %v), want auto", got, err)
+	}
+	for in, want := range map[string]string{
+		"": "auto", "auto": "auto", "AUTO": "auto", " bwrap ": "bwrap", "Bwrap": "bwrap", "none": "none",
+	} {
+		got, err := SandboxConfig{Require: in}.SandboxRequireMode()
+		if err != nil || got != want {
+			t.Fatalf("require %q = (%q, %v), want %q", in, got, err, want)
+		}
+	}
+}
+
+func TestSandboxRequireModeRejectsUnknownValuesFailClosed(t *testing.T) {
+	for _, bad := range []string{"off", "false", "required", "bubblewrap", "i1", "auto,bwrap", "0"} {
+		cfg := Default()
+		cfg.Sandbox.Require = bad
+		err := cfg.ValidateSandboxConfig()
+		if err == nil || !strings.Contains(err.Error(), "sandbox.require") {
+			t.Fatalf("require %q: ValidateSandboxConfig = %v, want sandbox.require error", bad, err)
+		}
+		if _, merr := cfg.Sandbox.SandboxRequireMode(); merr == nil {
+			t.Fatalf("require %q: SandboxRequireMode accepted an invalid value", bad)
+		}
+	}
+}
+
+func TestLoadSandboxRequireFromConfigTOML(t *testing.T) {
+	tmp := t.TempDir()
+	p := filepath.Join(tmp, "config.toml")
+	if err := os.WriteFile(p, []byte("data_dir = \""+tmp+"/data\"\n[sandbox]\nrequire = \"bwrap\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := cfg.Sandbox.SandboxRequireMode(); err != nil || got != "bwrap" {
+		t.Fatalf("loaded require = (%q, %v), want bwrap", got, err)
+	}
+}

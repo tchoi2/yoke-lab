@@ -4554,6 +4554,7 @@
   <span>LLM <strong>{{.ModelInFlight}}/{{.ModelLimit}}</strong></span>
   <span>Tools <strong>{{.ToolInFlight}}/{{.ToolLimit}}</strong></span>
   <span>Today <strong>${{printf "%.3f" .TodaySpendUSD}}</strong></span>
+  {{with .SandboxIsolation}}<span class="sandbox-iso" data-state="{{.State}}" title="sandbox.require={{.Require}}{{if .Reason}}; {{.Reason}}{{end}}{{with .LastProbe}}; last probe: {{.Outcome}} at {{.At.UTC.Format "2006-01-02T15:04:05Z"}}{{if .Missing}} missing={{range $i, $m := .Missing}}{{if $i}},{{end}}{{$m}}{{end}}{{end}}{{end}}">Sandbox <strong{{if .FailClosed}} style="color:var(--red,#d33);"{{else if eq .State "advisory"}} style="color:var(--amber,#b80);"{{end}}>{{.Summary}}</strong></span>{{end}}
 {{end}}
 
 {{define "session_item"}}

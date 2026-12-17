@@ -32,6 +32,10 @@ const (
 	LaunchCauseQuota                 = "quota"
 	LaunchCauseBudgetBlocked         = "budget_blocked"
 	LaunchCauseAgyVersionUnsupported = "agy_version_unsupported"
+	// LaunchCauseSandboxUnverified marks a launch refused fail-closed because the local
+	// I2 jail is not (yet) verified; it is retried with backoff and succeeds once the
+	// background re-probe verifies the jail.
+	LaunchCauseSandboxUnverified = "sandbox_unverified"
 )
 
 const (
@@ -72,6 +76,10 @@ func classifyPreTurnError(err error) (cause string, permanent bool) {
 		return LaunchCauseLeaseHeld, false
 	}
 	switch {
+	case errors.Is(err, sandbox.ErrIsolationUnverified):
+		// Must precede the ErrInsufficientIsolation case: the same error wraps both.
+		return LaunchCauseSandboxUnverified, false
+
 	case errors.Is(err, workspace.ErrUntrustedHarnessConfig):
 		return workspace.BlockedKindUntrustedHarnessConfig, true
 

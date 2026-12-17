@@ -654,6 +654,9 @@ const DefaultSandboxOrphanGracePeriod = 15 * time.Minute
 // SandboxConfig configures vendor-neutral out-of-process remote sandbox drivers
 // speaking yoke.sandbox.driver/v1.
 type SandboxConfig struct {
+	// Require selects how the daemon treats the local I2 bwrap jail: "auto"
+	// (default), "bwrap" or "none". See SandboxRequireMode.
+	Require            string                `toml:"require"`
 	DefaultDriver      string                `toml:"default_driver"`
 	DefaultSpec        string                `toml:"default_spec"`
 	IdleTimeout        string                `toml:"idle_timeout"`
@@ -711,6 +714,34 @@ func (d SandboxDriverConfig) EffectiveMinIsolation() string {
 		return "I3"
 	}
 	return v
+}
+
+// Valid [sandbox] require values.
+const (
+	// SandboxRequireAuto enforces the local I2 bwrap jail when the host supports it,
+	// falls back to advisory I1 only on a deterministic "unsupported" result, and
+	// never downgrades on a transient probe failure (default).
+	SandboxRequireAuto = "auto"
+	// SandboxRequireBwrap never downgrades to I1: jailed launches refuse fail-closed
+	// until the host prerequisites are verified.
+	SandboxRequireBwrap = "bwrap"
+	// SandboxRequireNone explicitly selects advisory I1 (no local jail enforcement).
+	SandboxRequireNone = "none"
+)
+
+// SandboxRequireMode returns the normalized [sandbox] require value ("auto" when
+// unset). Unknown values fail closed with an error rather than defaulting.
+func (s SandboxConfig) SandboxRequireMode() (string, error) {
+	v := strings.ToLower(strings.TrimSpace(s.Require))
+	switch v {
+	case "", SandboxRequireAuto:
+		return SandboxRequireAuto, nil
+	case SandboxRequireBwrap, SandboxRequireNone:
+		return v, nil
+	default:
+		return "", fmt.Errorf("sandbox.require %q is invalid (expected %q, %q, or %q)",
+			s.Require, SandboxRequireAuto, SandboxRequireBwrap, SandboxRequireNone)
+	}
 }
 
 // IdleTimeoutDuration parses SandboxConfig.IdleTimeout (default 15m when unset;
@@ -842,6 +873,9 @@ func (c Config) ValidateSandboxConfig() error {
 
 // Validate checks sandbox defaults and every [[sandbox.drivers]] entry statically.
 func (s SandboxConfig) Validate() error {
+	if _, err := s.SandboxRequireMode(); err != nil {
+		return err
+	}
 	if _, err := s.IdleTimeoutDuration(); err != nil {
 		return err
 	}

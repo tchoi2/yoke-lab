@@ -30,3 +30,7 @@ func probePrerequisites(ctx context.Context, bwrapPath string) ([]PrereqCheck, s
 	checks, rep := checkPrerequisites(ctx, bwrapPath)
 	return checks, rep, "", BwrapVersion{}
 }
+
+func probePrerequisitesOpts(ctx context.Context, bwrapPath string, _ ProbeOptions) ([]PrereqCheck, sandbox.PrereqReport, string, BwrapVersion) {
+	return probePrerequisites(ctx, bwrapPath)
+}

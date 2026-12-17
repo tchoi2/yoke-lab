@@ -28,6 +28,14 @@ func (m *Manager) SetSandbox(p sandbox.Provider) {
 	m.mu.Unlock()
 }
 
+// SetIsolationStatusFunc registers the live local runtime isolation status source
+// surfaced in Status() (GET /v1/status, `yoke status`, Web UI).
+func (m *Manager) SetIsolationStatusFunc(fn func() sandbox.IsolationStatus) {
+	m.mu.Lock()
+	m.isolationStatus = fn
+	m.mu.Unlock()
+}
+
 // SetRemoteCheckCmdRunner configures the remote placement runner used for scheduler check_cmd
 // on remote-sandbox-backed sessions.
 func (m *Manager) SetRemoteCheckCmdRunner(fn RemoteCheckCmdRunner) {

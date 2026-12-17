@@ -955,6 +955,10 @@ func cmdServe(args []string) error {
 	if err := cfg.Orchestrator.Validate(); err != nil {
 		return fmt.Errorf("invalid orchestrator config: %w", err)
 	}
+	requireMode, err := cfg.Sandbox.SandboxRequireMode()
+	if err != nil {
+		return fmt.Errorf("invalid sandbox config: %w", err)
+	}
 
 	dataLock, err := api.AcquireDataDirLock(cfg.DataDir)
 	if err != nil {
@@ -1008,25 +1012,26 @@ func cmdServe(args []string) error {
 	serveCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	var (
-		activeSandbox sandbox.Provider
-		runtimeIso    = "I1"
-	)
-	bwrapProv := bwrap.NewProvider(bwrap.WithForbiddenSockets(cfg.SocketPath))
-	prereqCtx, prereqCancel := context.WithTimeout(serveCtx, 5*time.Second)
-	prereqs := bwrapProv.Prerequisites(prereqCtx)
-	prereqCancel()
-	if prereqs.Supported {
-		activeSandbox = bwrapProv
-		runtimeIso = bwrapProv.IsolationLevel()
-		fmt.Fprintf(os.Stderr, "yoke serve: isolation=%s sandbox=%s enabled (%s)\n", runtimeIso, bwrapProv.Name(), prereqs.Detail)
-	} else {
-		missing := strings.Join(prereqs.Missing, ", ")
-		if missing == "" {
-			missing = prereqs.Detail
-		}
-		fmt.Fprintf(os.Stderr, "yoke serve: isolation=I1 advisory mode (I2 bwrap unavailable: %s)\n", missing)
+	// The Guard owns the local I2 jail lifecycle. A transient prerequisite probe
+	// failure (timeout under host load) never downgrades to I1: the jail stays the
+	// active provider, unverified and fail-closed, while a background loop re-probes.
+	// Only a deterministic "unsupported" result under require=auto (or an explicit
+	// require=none) yields advisory I1.
+	var bwrapInner sandbox.Provider
+	if requireMode != config.SandboxRequireNone {
+		bwrapInner = bwrap.NewProvider(bwrap.WithForbiddenSockets(cfg.SocketPath))
 	}
+	isoGuard, err := bwrap.NewGuard(bwrap.GuardConfig{Require: requireMode, Inner: bwrapInner})
+	if err != nil {
+		return err
+	}
+	isoGuard.Start(serveCtx)
+	defer isoGuard.Close()
+	mgr.SetIsolationStatusFunc(isoGuard.IsolationStatus)
+	var (
+		activeSandbox = isoGuard.Sandbox()
+		runtimeIso    = isoGuard.IsolationStatus().Level
+	)
 
 	natAdp, err := native.New(native.Config{
 		Store:       dstore,

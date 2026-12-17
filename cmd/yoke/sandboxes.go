@@ -170,6 +170,10 @@ func writeDoctorText(w io.Writer, st sessionmanager.ManagerStatus, rep orchestra
 		fmt.Fprintf(w, "\nWARNING: local daemon default isolation is %s. At I1, agents run as the same OS user and can read daemon files directly; full isolation requires I2 (bwrap) or higher.\n", localIso)
 		issues = append(issues, fmt.Sprintf("local isolation fallback to %s (requires I2+ for OS isolation)", localIso))
 	}
+	if iso := st.SandboxIsolation; iso != nil && iso.FailClosed {
+		fmt.Fprintf(w, "\nWARNING: local I2 jail is %s; jailed launches are refused fail-closed (%s).\n", sanitizeForTerminal(iso.Summary), sanitizeForTerminal(iso.Reason))
+		issues = append(issues, "local I2 jail "+iso.State+" (jailed launches refused fail-closed)")
+	}
 	if st.I1AgentCount > 0 {
 		fmt.Fprintf(w, "\nWARNING: %d non-retired local agent(s) are running at I0/I1 (same OS user as daemon); full isolation requires I2 (bwrap) or higher.\n", st.I1AgentCount)
 		issues = append(issues, fmt.Sprintf("%d agent(s) running at I0/I1", st.I1AgentCount))

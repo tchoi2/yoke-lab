@@ -161,6 +161,7 @@ At daemon startup (`yoke serve`), yoke validates `[sandbox]` and statically chec
 
 | Config key | Default | Meaning |
 |---|---|---|
+| `require` | `auto` | Local I2 `bwrap` jail policy: `auto`, `bwrap`, or `none` (see [Local I2 jail (`require`)](#local-i2-jail-require)); any other value fails daemon startup |
 | `default_driver` | unset | Default `[[sandbox.drivers]]` name used when spawning a remote (`--remote` or `I3`/`I4`) agent without `--driver` |
 | `default_spec` | unset | Default agent spec reference used when spawning a remote agent with `--remote` and no explicit `--spec` |
 | `idle_timeout` | `15m` | Duration before an idle remote agent snapshots and sleeps (`0`, `off`, or `disabled` disables idle sleep) |
@@ -198,6 +199,23 @@ At daemon startup (`yoke serve`), yoke validates `[sandbox]` and statically chec
 | `poll_interval` | driver default | Background sandbox status poll interval (Go duration string, e.g. `"15s"`) |
 | `status_timeout` | driver default | Timeout for each sandbox status poll (Go duration string, e.g. `"10s"`) |
 | `reject_secret_env` | `false` | Fail closed if a sandbox exec environment contains secret-like variable names |
+
+### Local I2 jail (`require`)
+
+The daemon-level key is `require` in the top-level `[sandbox]` table of `config.toml` (there is no `[execution.sandbox]` table; the per-agent spec `execution` block does not control daemon startup isolation).
+
+| Value | Behaviour |
+|---|---|
+| `auto` (default) | Enforce the I2 `bwrap` jail when the host supports it. Fall back to advisory I1 only when the startup probe hits a **permanent** cause (`bwrap` missing, user namespaces denied by EPERM/AppArmor/`max_user_namespaces=0`, Landlock ABI too low, no cgroup v2, systemd tools missing or user manager offline). Any other failure (timeout, `EAGAIN`, `ENOSPC` from an exhausted limit, `ENOMEM`, fork failure, unknown error) never falls back: the jail stays the active provider, unverified, and jailed launches are refused fail-closed while a background re-probe retries |
+| `bwrap` | Never fall back to I1. Even a deterministic failure leaves the jail unavailable: jailed launches are refused with a clear error and the host is re-probed in the background (5 minute cap), so fixing the host recovers without a restart |
+| `none` | Explicit advisory I1: no probe, no jail enforcement, logged at startup |
+
+Each subprocess prerequisite check (`bwrap --version`, user-namespace smoke test, `systemctl --user`, `systemd-run --user --scope`) has its own 15 s budget and one retry on timeout; the startup probe as a whole is bounded at 45 s and anything unfinished is reported transient and re-probed in the background (2 s backoff doubling to 60 s). `yoke status` prints the live state, for example `Sandbox: I2 unverified (fail-closed) (require=auto)` followed by the last probe (timestamp, outcome, missing checks). `GET /v1/status` exposes the same data as `sandbox_isolation`.
+
+```toml
+[sandbox]
+require = "bwrap"
+```
 
 ### Example: Remote sandbox driver
 

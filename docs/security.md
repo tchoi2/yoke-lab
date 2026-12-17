@@ -450,6 +450,49 @@ Additional I1 residuals (not isolated without I2+):
 Note: `yoke acp` opens `session.db` directly as a human-only local developer
 tool and is not exposed to remote or agent callers.
 
+### Local I2 jail startup verification is fail-closed
+
+At `yoke serve` startup the daemon probes the host's I2 (`bwrap`) prerequisites
+(`bwrap --version`, the user-namespace smoke test, the `systemctl --user`
+manager, a `systemd-run --user --scope` transient scope, Landlock ABI, cgroup
+v2 delegation). Each subprocess check has its own 15 s budget and one bounded
+retry, and every failed check is classified:
+
+- **Deterministic unsupported** (a short allowlist of permanent causes; only
+  these can ever lead to advisory I1): the `bwrap` binary is absent or not
+  executable; unprivileged user namespaces are denied (EPERM, "Operation not
+  permitted", "Permission denied", an AppArmor denial, kernel policy, or
+  `max_user_namespaces=0`); Landlock ABI below the minimum; cgroup v2 missing or
+  without the `memory`/`pids` delegation; `systemd-run`/`systemctl` missing, the
+  user manager reported `offline`, or a permanent bus refusal (no user bus, access
+  denied, authentication required).
+- **Transient**: everything else. That includes timeouts, a cancelled context,
+  host-load stalls, `EAGAIN` ("Resource temporarily unavailable"), `ENOSPC` when
+  the namespace limit is merely exhausted (jails left from before a restart),
+  `ENOMEM`, fork/exec failures, a user manager that is still starting, and any
+  unknown error. A transient result means *unverified*, never *unsupported*.
+
+A transient failure never downgrades to I1. The jail stays the active sandbox
+provider in an **unverified** state: every jailed launch is refused with
+`placement isolation level is below spec min_isolation` and the last probe
+detail, and a background loop re-probes with bounded exponential backoff (2 s
+doubling to a 60 s cap, cancelled on daemon shutdown) until the jail verifies,
+after which launches proceed without a restart. A managed agent whose launch was refused this way is recorded as `launch_failed` with the retryable cause `sandbox_unverified` (not a permanent bad spec) and is auto-retried with backoff. The `[sandbox] require` setting
+controls what a deterministic result does:
+
+| `require` | Deterministic unsupported | Transient | Notes |
+|---|---|---|---|
+| `auto` (default) | Advisory I1, logged with the missing checks | Unverified I2, launches refused, re-probe | A deterministic failure seen only by a later re-probe (after the jail was wired) stays fail-closed, never I1 |
+| `bwrap` | Unavailable I2, launches refused, re-probe continues (5 min cap) | Unverified I2, launches refused, re-probe | Never downgrades to I1 |
+| `none` | Explicit advisory I1, nothing probed | n/a | Use only when running without an OS jail is intended |
+
+An unknown `require` value fails daemon startup. The live state (`verified`,
+`unverified`, `unavailable` or `advisory`), the configured `require` mode, and
+the last probe (timestamp, `supported`/`transient`/`deterministic` outcome,
+missing checks, detail) appear in `yoke status`, `yoke doctor`,
+`GET /v1/status` (`sandbox_isolation`) and the Web UI status bar. Every state
+transition is logged to stderr.
+
 ## Workspace Executable Harness Config Gate
 
 Some external harnesses (such as `agy`) automatically discover and execute
