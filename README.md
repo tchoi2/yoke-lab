@@ -1,4 +1,4 @@
-# YOKE — Terminal Agentic Workflow Loop
+# YOKE: a harness of harnesses for coding agents
 
 **YOKE** is a single-binary **Go** (`CGO_ENABLED=0`) agentic runtime, Claude-style Web UI, inline scrollback-preserving TUI, and multi-session control plane ("harness of harnesses").
 

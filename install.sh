@@ -38,7 +38,7 @@ install_yoke() {
       --purge)          PURGE=1; shift ;;
       -h|--help)
         cat <<'EOF'
-YOKE Installer — Single-binary Agentic Workflow Loop, Web UI & Synced TUI
+YOKE Installer: a harness of harnesses for coding agents (single binary, Web UI, synced TUI)
 
 Usage:
   curl -fsSL https://raw.githubusercontent.com/tchoi2/yoke/main/install.sh | bash
@@ -81,7 +81,7 @@ EOF
   warn()  { printf "  %s⚠%s %s\n" "$YELLOW" "$RESET" "$*"; }
   fail()  { printf "  %s✗ Error:%s %s\n" "$RED" "$RESET" "$*" >&2; exit 1; }
 
-  printf "\n%s✶ YOKE%s — Agentic Workflow Loop, Web UI & Synced TUI\n\n" "$BOLD$ORANGE" "$RESET"
+  printf "\n%s* YOKE%s: a harness of harnesses for coding agents\n\n" "$BOLD$ORANGE" "$RESET"
 
   # Handle --uninstall cleanly
   if [[ "$UNINSTALL" -eq 1 ]]; then

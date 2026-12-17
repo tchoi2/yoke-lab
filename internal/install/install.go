@@ -54,7 +54,7 @@ func renderUnitBody(exe, home, envFile string, userMode bool) string {
 	}
 	pathEnv := fmt.Sprintf("%s/.local/go/bin:%s/miniforge3/envs/m/bin:%s/.local/bin:/usr/local/bin:/usr/bin:/bin", home, home, home)
 	return fmt.Sprintf(`[Unit]
-Description=YOKE Agentic Workflow Loop & Multi-Session Control Plane
+Description=YOKE: a harness of harnesses for coding agents (multi-session control plane)
 After=network-online.target
 
 [Service]
