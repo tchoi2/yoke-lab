@@ -586,11 +586,27 @@ func TestAsyncSnapshotCoord_S1_NoLostWakeupAgainstConcurrentClearInFlight(t *tes
 		}(i)
 		wg.Wait()
 
-		waitCtx, wcancel := context.WithTimeout(ctx, 5*time.Second)
-		err := orch.waitForSnapshotCoverage(waitCtx, agID, seq)
-		wcancel()
-		if err != nil {
-			t.Fatalf("S1 lost wakeup on iter %d: %v (state=%+v)", i, err, orch.RemoteSnapshotState(agID))
+		// The invariant is "never observed idle while uncovered", not "covered within N seconds":
+		// a real snapshot that is still running under host load is progress, not a lost wakeup.
+		// RemoteSnapshotState reads every field under one coordinator lock, so the idle check
+		// below cannot see a torn (inFlight, queued, covered) combination.
+		// The wait deliberately does not call the production kick safety net, so a dropped
+		// kick is observable here rather than masked.
+		for {
+			st := orch.RemoteSnapshotState(agID)
+			if st.CoveredSeq >= seq {
+				break
+			}
+			// No worker, no pending turn, no turn in flight, no backoff: nothing can ever advance
+			// coverage, whether or not a follow-up is still marked queued (a stranded queue).
+			if !st.InFlight && !st.TurnPending && st.DegradedSince.IsZero() && !orch.isInFlight(agID) {
+				t.Fatalf("S1 lost wakeup on iter %d: coordinator idle/stranded with covered=%d < target=%d (state=%+v)", i, st.CoveredSeq, seq, st)
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatalf("S1 iter %d: test context done while snapshot still progressing (covered=%d < target=%d, state=%+v)", i, st.CoveredSeq, seq, st)
+			case <-time.After(time.Millisecond):
+			}
 		}
 	}
 	st := orch.RemoteSnapshotState(agID)
