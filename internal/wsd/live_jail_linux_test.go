@@ -317,6 +317,9 @@ func TestWSDRealKernelJailedLiveProof(t *testing.T) {
 	script := fmt.Sprintf(`#!/bin/sh
 set -eu
 
+# Every failed check names itself on stderr so the proof can never exit non-zero silently.
+fail() { printf 'run_proof: FAIL: %%s\n' "$*" >&2; exit 1; }
+
 # 1. Start Zone 3 wsd relay inside the same jail using the read-only mounted binary.
 /run/yoke/jail-exec %s run \
   --ingest-socket "$YOKE_WSD_INGEST_SOCKET" \
@@ -336,7 +339,7 @@ WSD_PID=$!
     printf 'tick=%%d\n' "$i" >> "%s"
     sleep 0.05
   done
-  [ -f "%s" ] || exit 1
+  [ -f "%s" ] || { printf 'run_proof: FAIL: harness hit its tick cap before stop\n' >&2; exit 1; }
   printf 'clean_exit\n' > "%s"
 ) &
 HARNESS_PID=$!
@@ -347,7 +350,7 @@ while [ ! -f /tmp/wsd.ready ] && [ "$tries" -lt 200 ]; do
   tries=$((tries + 1))
   sleep 0.02
 done
-[ -f /tmp/wsd.ready ]
+[ -f /tmp/wsd.ready ] || fail "wsd never wrote /tmp/wsd.ready"
 
 # 3. Relay two C9 events, including one adversarially claiming trusted=true.
 /run/yoke/jail-exec %s emit \
@@ -369,17 +372,24 @@ while [ ! -f "%s" ] && [ "$tries" -lt 300 ]; do
   tries=$((tries + 1))
   sleep 0.05
 done
-[ -f "%s" ]
+[ -f "%s" ] || fail "host never released step 2"
 
 # 4. SIGKILL wsd inside the jail; verify sibling harness stays alive and keeps ticking!
 kill -9 "$WSD_PID" 2>/dev/null || true
 wait "$WSD_PID" 2>/dev/null || true
 
 before_ticks=$(wc -l < "%s")
-sleep 0.2
-kill -0 "$HARNESS_PID"
-after_ticks=$(wc -l < "%s")
-[ "$after_ticks" -gt "$before_ticks" ]
+# Progress is awaited as a condition, not sampled in a fixed window: on a heavily
+# loaded host the sibling can legitimately miss a short window without being broken.
+tries=0
+after_ticks=$before_ticks
+while [ "$after_ticks" -le "$before_ticks" ] && [ "$tries" -lt 600 ]; do
+  kill -0 "$HARNESS_PID" 2>/dev/null || fail "sibling harness died after wsd SIGKILL (ticks=$after_ticks)"
+  tries=$((tries + 1))
+  sleep 0.05
+  after_ticks=$(wc -l < "%s")
+done
+[ "$after_ticks" -gt "$before_ticks" ] || fail "sibling harness stopped ticking after wsd SIGKILL (before=$before_ticks after=$after_ticks)"
 printf 'alive_after_wsd_kill=1 before=%%s after=%%s\n' "$before_ticks" "$after_ticks" > "%s"
 
 # 5. Run adversarial in-jail probes (forged approval, cross-session, host api.sock/config visibility, env hygiene).

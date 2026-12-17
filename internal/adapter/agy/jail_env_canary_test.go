@@ -103,22 +103,33 @@ func TestJailedLaunchDropsDaemonCanaries(t *testing.T) {
 		_ = w.Close()
 		t.Fatalf("launch jail probe: %v", err)
 	}
-	_ = w.Close()
-	buf := new(strings.Builder)
-	b := make([]byte, 4096)
-	for {
-		n, rerr := r.Read(b)
-		buf.Write(b[:n])
-		if rerr != nil {
-			break
+	// The provider copies the jail's stderr into w from its own goroutine until the
+	// jail exits, so w must stay open until Wait returns; closing it early made the
+	// next stderr line (the probe's "cannot open /proc/1/environ") raise SIGPIPE in
+	// the jail under load. Drain concurrently so the pipe never fills.
+	var (
+		buf     = new(strings.Builder)
+		drained = make(chan struct{})
+	)
+	go func() {
+		defer close(drained)
+		b := make([]byte, 4096)
+		for {
+			n, rerr := r.Read(b)
+			buf.Write(b[:n])
+			if rerr != nil {
+				return
+			}
 		}
-	}
-	_ = r.Close()
-	_, _ = h.Wait(ctx)
+	}()
+	res, werr := h.Wait(ctx)
 	_ = h.Terminate(context.Background())
+	_ = w.Close()
+	<-drained
+	_ = r.Close()
 	dump := buf.String()
 	if !strings.Contains(dump, "AGY_CLI_DISABLE_AUTO_UPDATE=true") {
-		t.Fatalf("probe did not read the jail environ: %q", dump)
+		t.Fatalf("probe did not read the jail environ: %q (exit=%d signal=%q wait_err=%v stderr=%q)", dump, res.ExitCode, res.Signal, werr, res.Stderr)
 	}
 	assertNoCanary(t, "jail /proc/<pid>/environ", dump)
 }

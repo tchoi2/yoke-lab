@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"runtime"
@@ -50,26 +49,55 @@ func (c *cappedDiagBuffer) String() string {
 	return c.buf.String()
 }
 
-func configureLaunchStdio(cmd *exec.Cmd, spec sandbox.LaunchSpec) (stdoutBuf, stderrBuf *bytes.Buffer, readDiagStderr func() string) {
+// launchStdio describes the streams configured on an exec.Cmd by configureLaunchStdio.
+type launchStdio struct {
+	stdoutBuf, stderrBuf *bytes.Buffer
+	// readDiagStderr returns the bounded stderr captured from the launcher and jail.
+	readDiagStderr func() string
+	// sinkFailure reports, in words, a caller-supplied stdout/stderr sink that
+	// stopped accepting bytes; it is empty while every sink is healthy.
+	sinkFailure func() string
+}
+
+func configureLaunchStdio(cmd *exec.Cmd, spec sandbox.LaunchSpec) launchStdio {
+	var ls launchStdio
+	var outSink, errSink *sinkWriter
 	if spec.Stdin != nil {
 		cmd.Stdin = spec.Stdin
 	}
-	if spec.Stdout != nil {
-		cmd.Stdout = spec.Stdout
-	} else {
-		stdoutBuf = &bytes.Buffer{}
-		cmd.Stdout = stdoutBuf
+	switch f := spec.Stdout.(type) {
+	case nil:
+		ls.stdoutBuf = &bytes.Buffer{}
+		cmd.Stdout = ls.stdoutBuf
+	case *os.File:
+		cmd.Stdout = f
+	default:
+		outSink = newSinkWriter("stdout", spec.Stdout, nil)
+		cmd.Stdout = outSink
 	}
 	if spec.Stderr != nil {
 		diag := &cappedDiagBuffer{max: maxDiagStderrBytes}
-		cmd.Stderr = io.MultiWriter(spec.Stderr, diag)
-		readDiagStderr = func() string { return strings.TrimSpace(diag.String()) }
+		errSink = newSinkWriter("stderr", spec.Stderr, diag)
+		cmd.Stderr = errSink
+		ls.readDiagStderr = func() string { return strings.TrimSpace(diag.String()) }
 	} else {
-		stderrBuf = &bytes.Buffer{}
-		cmd.Stderr = stderrBuf
-		readDiagStderr = func() string { return strings.TrimSpace(stderrBuf.String()) }
+		ls.stderrBuf = &bytes.Buffer{}
+		cmd.Stderr = ls.stderrBuf
+		ls.readDiagStderr = func() string { return strings.TrimSpace(ls.stderrBuf.String()) }
 	}
-	return stdoutBuf, stderrBuf, readDiagStderr
+	ls.sinkFailure = func() string {
+		var parts []string
+		for _, s := range []*sinkWriter{outSink, errSink} {
+			if s == nil {
+				continue
+			}
+			if err := s.sinkErr(); err != nil {
+				parts = append(parts, fmt.Sprintf("%s sink failed: %v", s.name, err))
+			}
+		}
+		return strings.Join(parts, "; ")
+	}
+	return ls
 }
 
 func waitTimeoutForCtx(ctx context.Context, fallback time.Duration) time.Duration {
@@ -281,7 +309,8 @@ func (p *Provider) launchPlatform(
 	}
 	cmd.WaitDelay = 300 * time.Millisecond
 	cmd.ExtraFiles = extraFiles
-	stdoutBuf, stderrBuf, readDiagStderr := configureLaunchStdio(cmd, effectiveSpec)
+	ls := configureLaunchStdio(cmd, effectiveSpec)
+	readDiagStderr := ls.readDiagStderr
 
 	startedAt := time.Now()
 	if err := startCmdSingleCPU(cmd); err != nil {
@@ -356,8 +385,10 @@ func (p *Provider) launchPlatform(
 		cgPath:       rb.Cgroup.Path,
 		disableP9:    disableP9,
 		startedAt:    startedAt,
-		stdout:       stdoutBuf,
-		stderr:       stderrBuf,
+		stdout:       ls.stdoutBuf,
+		stderr:       ls.stderrBuf,
+		sinkFailure:  ls.sinkFailure,
+		diagStderr:   readDiagStderr,
 		seccompHash:  rb.SeccompFilterSHA256,
 		landlockOn:   plan.LandlockEnabled,
 		landlockHash: plan.LandlockHash,
@@ -410,7 +441,8 @@ func (p *Provider) launchNoMntNSFault(
 	cmd.Env = minimalLauncherEnv(os.Environ())
 	cmd.WaitDelay = 300 * time.Millisecond
 	cmd.ExtraFiles = []*os.File{sp.childF, cfgFD}
-	stdoutBuf, stderrBuf, readDiagStderr := configureLaunchStdio(cmd, spec)
+	ls := configureLaunchStdio(cmd, spec)
+	readDiagStderr := ls.readDiagStderr
 
 	startedAt := time.Now()
 	if err := startCmdSingleCPU(cmd); err != nil {
@@ -455,15 +487,17 @@ func (p *Provider) launchNoMntNSFault(
 	}
 
 	return &bwrapHandle{
-		cmd:       cmd,
-		childPID:  childPID,
-		unitName:  unitName,
-		cgPath:    rb.Cgroup.Path,
-		startedAt: startedAt,
-		stdout:    stdoutBuf,
-		stderr:    stderrBuf,
-		cachedRB:  &rb,
-		done:      make(chan struct{}),
+		cmd:         cmd,
+		childPID:    childPID,
+		unitName:    unitName,
+		cgPath:      rb.Cgroup.Path,
+		startedAt:   startedAt,
+		stdout:      ls.stdoutBuf,
+		stderr:      ls.stderrBuf,
+		sinkFailure: ls.sinkFailure,
+		diagStderr:  readDiagStderr,
+		cachedRB:    &rb,
+		done:        make(chan struct{}),
 	}, nil
 }
 
@@ -479,6 +513,11 @@ type bwrapHandle struct {
 	seccompHash  string
 	landlockOn   bool
 	landlockHash string
+
+	// sinkFailure and diagStderr keep stream diagnostics reachable when a
+	// caller-supplied sink stops accepting bytes (see sinkWriter).
+	sinkFailure func() string
+	diagStderr  func() string
 
 	mu       sync.Mutex
 	cachedRB *sandbox.ProcReadback
@@ -544,6 +583,11 @@ func (h *bwrapHandle) startWait() {
 			}
 			if h.stderr != nil {
 				res.Stderr = h.stderr.String()
+			}
+			if h.sinkFailure != nil && res.Stderr == "" {
+				if msg := h.sinkFailure(); msg != "" {
+					res.Stderr = "yoke: " + msg + "; captured stderr: " + h.diagStderr()
+				}
 			}
 			var retErr error
 			if err != nil {
