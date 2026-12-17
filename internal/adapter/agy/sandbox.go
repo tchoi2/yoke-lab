@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/tchoi2/yoke/internal/agentproc"
 	"github.com/tchoi2/yoke/internal/sandbox"
 	"github.com/tchoi2/yoke/internal/sandbox/broker"
 	"github.com/tchoi2/yoke/internal/workspace"
@@ -236,7 +237,26 @@ func (a *Adapter) prepareJailedLaunch(
 	}
 	pj.egressBroker = eb
 
-	sanitizedSlice := buildHeadlessEnv(policyEnv, blockedEnv, agentID, agentToken)
+	// The jail env is built from a strict host allowlist, never from the daemon
+	// environment wholesale (see agentproc.JailHarnessEnv). Only the documented
+	// jailedAgyGatewayEnv names are additionally forwarded from the host.
+	sealed := map[string]string{
+		"AGY_CLI_DISABLE_AUTO_UPDATE":    "true",
+		"ANTIGRAVITY_SENTRY_SAMPLE_RATE": "0",
+	}
+	if caPath != "" {
+		sealed["SSL_CERT_FILE"] = caPath
+		sealed["AGY_LLM_GATEWAY_CA_CERT"] = caPath
+	}
+	sanitizedSlice := agentproc.JailHarnessEnv(agentproc.JailEnvSpec{
+		HostEnv:         os.Environ(),
+		HostPassthrough: jailedAgyGatewayEnv,
+		PolicyEnv:       policyEnv,
+		SealedEnv:       sealed,
+		ExtraBlocked:    append(append([]string(nil), foreignCredentialEnvVars...), blockedEnv...),
+		AgentID:         agentID,
+		AgentToken:      agentToken,
+	})
 	envMap := make(map[string]string, len(sanitizedSlice)+16)
 	for _, kv := range sanitizedSlice {
 		if k, v, cutOK := strings.Cut(kv, "="); cutOK {
@@ -273,6 +293,12 @@ func (a *Adapter) prepareJailedLaunch(
 	}
 	if rewrittenGatewayURL != "" {
 		envMap["AGY_LLM_GATEWAY_URL"] = rewrittenGatewayURL
+	}
+
+	// Fail closed BEFORE spawning if any daemon secret would reach the jail in an
+	// env var other than the documented AGY_LLM_GATEWAY_API_KEY passthrough.
+	if err := agentproc.VerifyZeroSecretEnv("agy", envMap, agentproc.CurrentDaemonSecrets().Values, jailedAgyKeyExemptions(envMap)); err != nil {
+		return nil, err
 	}
 
 	pj.spec = sandbox.LaunchSpec{
@@ -678,4 +704,28 @@ func pathWithin(p, dir string) bool {
 		return true
 	}
 	return strings.HasPrefix(p, dir+string(filepath.Separator))
+}
+
+// jailedAgyGatewayEnv are the host variables a jailed agy still receives from the
+// daemon environment (or Policy.Env): the gateway endpoint settings and
+// AGY_LLM_GATEWAY_API_KEY. The API key is a documented, remaining Zone 1 gap: agy
+// authenticates to its LLM gateway itself, so until a broker gateway injects it the
+// jail holds whatever key the operator supplied (a yoke-placeholder when the gateway
+// is a local replay). Every other daemon variable is dropped by agentproc.JailHarnessEnv.
+var jailedAgyGatewayEnv = []string{
+	"AGY_LLM_GATEWAY_URL",
+	"AGY_LLM_GATEWAY_API_KEY",
+	"AGY_LLM_GATEWAY_WIRE_PROTOCOL",
+	"AGY_LLM_GATEWAY_MODELS",
+	"AGY_LLM_GATEWAY_CA_CERT",
+	"SSL_CERT_FILE",
+}
+
+// jailedAgyKeyExemptions lets exactly the current AGY_LLM_GATEWAY_API_KEY value sit in
+// exactly that variable; it and every other daemon secret stay forbidden elsewhere.
+func jailedAgyKeyExemptions(env map[string]string) map[string]string {
+	if v := env["AGY_LLM_GATEWAY_API_KEY"]; v != "" {
+		return map[string]string{"AGY_LLM_GATEWAY_API_KEY": v}
+	}
+	return nil
 }

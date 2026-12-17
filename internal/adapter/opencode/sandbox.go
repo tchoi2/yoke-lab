@@ -385,3 +385,36 @@ func cleanAbsPath(raw string) string {
 	}
 	return filepath.Clean(s)
 }
+
+// jailedOpencodeProviderKeyEnv are the provider API key variables a jailed opencode
+// server still receives from the daemon environment (or Policy.Env). This is a
+// documented, remaining Zone 1 gap: opencode talks to its providers itself, so until
+// a broker gateway can inject these keys the jail holds them. They are the ONLY host
+// secrets forwarded; every other daemon variable is dropped by agentproc.JailHarnessEnv,
+// and configured [[providers]].api_key_env names stay blocked even if listed here.
+var jailedOpencodeProviderKeyEnv = []string{
+	"ANTHROPIC_API_KEY",
+	"OPENAI_API_KEY",
+	"GEMINI_API_KEY",
+	"GOOGLE_GENERATIVE_AI_API_KEY",
+	"OPENROUTER_API_KEY",
+	"GROQ_API_KEY",
+	"MISTRAL_API_KEY",
+	"XAI_API_KEY",
+	"DEEPSEEK_API_KEY",
+	"TOGETHER_API_KEY",
+	"FIREWORKS_API_KEY",
+}
+
+// jailedOpencodeKeyExemptions maps each documented passthrough variable present in
+// env to its current value, so the zero-secret check lets exactly that value sit in
+// exactly that variable and nowhere else.
+func jailedOpencodeKeyExemptions(env map[string]string) map[string]string {
+	ex := make(map[string]string, len(jailedOpencodeProviderKeyEnv))
+	for _, k := range jailedOpencodeProviderKeyEnv {
+		if v, ok := env[k]; ok && v != "" {
+			ex[k] = v
+		}
+	}
+	return ex
+}

@@ -225,8 +225,9 @@ service:
     only in the broker (read from the daemon provider-key store per launch).
     `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, and `CLAUDE_CODE_OAUTH_TOKEN`
     are blocked from the daemon env and `Policy.Env` for jailed launches, and
-    `verifyZeroSecretJailEnv` fails the launch before spawn if any real key
-    would reach the jail env (including via substring). The broker terminates
+    `verifyZeroSecretJailEnv` fails the launch before spawn if the placeholder
+    is wrong or any resolved daemon secret would reach the jail env under any
+    variable name (shared value check, see *Jailed launch env* below). The broker terminates
     the jail's plain-HTTP request, accepts it only when every present
     `x-api-key` / `Authorization: Bearer` value equals the exact placeholder
     (constant-time compare, one header each), swaps in the Zone 1 key, and
@@ -273,6 +274,43 @@ service:
     par with the key itself. Only specs from trusted authors should set it; the
     gateway limits the blast radius (fixed routes, https, scrubbed responses)
     but cannot make an untrusted upstream safe.
+- **Jailed launch env (`internal/agentproc`, all local `I2`+ harness launches)**:
+  - *Strict host allowlist*: a jailed `claude-code`, `opencode`, or `agy` child
+    never inherits the daemon environment. `agentproc.JailHarnessEnv` copies only
+    `PATH`, `LANG`, `LC_*`, `TERM`, `COLORTERM`, `TZ`, `USER`, `LOGNAME`, `SHELL`,
+    and `NO_COLOR` from the host, then layers `Policy.Env` (explicit operator
+    intent), then the adapter's sealed isolation variables (`HOME`, config dirs,
+    base URL, placeholder key, proxy/CA vars), then the `YOKE_AGENT_*` markers.
+    Sealed variables win over `Policy.Env` so a spec cannot escape isolation.
+    Custom gateway keys, cloud credentials, and arbitrary `FOO_SECRET`-style
+    daemon variables therefore never reach a jail.
+  - *Configured provider keys are blocked everywhere*: every non-empty
+    `[[providers]].api_key_env` name is stripped from every harness launch,
+    jailed or not (`SanitizeHarnessEnv`), re-read from config per launch through
+    `agentproc.SetDaemonSecretSource`.
+  - *Shared value-based check*: before a jailed launch, `VerifyZeroSecretEnv`
+    refuses if any env value contains any resolved daemon secret (every
+    `[[providers]]` key, the top-level Gemini/OpenAI/Anthropic/local keys, the
+    daemon auth token, and for `claude-code` the gateway credential), whatever the
+    variable is called, including as a substring. Secrets shorter than 8 bytes,
+    empty values, and the dummy default `local_api_key` (`local-ai-lab`) are
+    ignored to avoid false positives. The error names the variable and never a
+    value.
+  - *Remaining Zone 1 gaps (jailed `opencode` and `agy` still hold a real key)*:
+    `claude-code` is exempt from nothing: its jail holds only
+    `yoke-placeholder`. The other two have no broker gateway yet, so exactly
+    these variables are still forwarded into the jail, and the value check lets
+    that one value sit in that one variable only (the same key in any other
+    variable, or any other secret anywhere, is still refused):
+    `opencode` receives `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`,
+    `GOOGLE_GENERATIVE_AI_API_KEY`, `OPENROUTER_API_KEY`, `GROQ_API_KEY`,
+    `MISTRAL_API_KEY`, `XAI_API_KEY`, `DEEPSEEK_API_KEY`, `TOGETHER_API_KEY`, and
+    `FIREWORKS_API_KEY` when set in the daemon env or `Policy.Env` (and not
+    configured as a `[[providers]].api_key_env`, which stays blocked); `agy`
+    receives `AGY_LLM_GATEWAY_API_KEY` (plus the non-secret
+    `AGY_LLM_GATEWAY_URL`, `_WIRE_PROTOCOL`, `_MODELS`, `_CA_CERT`, and
+    `SSL_CERT_FILE`) from the daemon env or `Policy.Env`. Closing these gaps
+    needs a broker gateway per harness.
 - **In-jail `bwrap` bridge (`internal/sandbox/bwrap`, `yoke __jail-bridge`)**:
   - The outbound TCP relay (`127.0.0.1:18080`) listens strictly inside `bwrap`'s
     private `--unshare-net` network namespace (unreachable from host loopback;

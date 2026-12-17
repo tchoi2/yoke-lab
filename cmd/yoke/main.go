@@ -25,6 +25,7 @@ import (
 	"github.com/tchoi2/yoke/internal/adapter/claudecode"
 	"github.com/tchoi2/yoke/internal/adapter/native"
 	"github.com/tchoi2/yoke/internal/adapter/opencode"
+	"github.com/tchoi2/yoke/internal/agentproc"
 	"github.com/tchoi2/yoke/internal/api"
 	"github.com/tchoi2/yoke/internal/c9ingest"
 	"github.com/tchoi2/yoke/internal/config"
@@ -1038,6 +1039,13 @@ func cmdServe(args []string) error {
 		return err
 	}
 	defer natAdp.Close()
+
+	// Tell every harness launcher which env names and values are daemon secrets so
+	// configured [[providers]].api_key_env variables are never inherited and jailed
+	// launches can verify no secret value reaches the jail. Re-read from disk (cached
+	// briefly: this runs on every tool launch) so Settings updates apply.
+	agentproc.SetDaemonSecretSource(newDaemonSecretSource(cfg))
+	defer agentproc.SetDaemonSecretSource(nil)
 
 	ccAdp, err := claudecode.New(claudecode.Config{
 		Binary:  strings.TrimSpace(os.Getenv("YOKE_CLAUDE_BIN")),

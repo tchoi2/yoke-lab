@@ -448,15 +448,19 @@ func buildForkArgs(req adapter.ForkReq) []string {
 // buildHeadlessEnv strips TMUX, TMUX_PANE, CLAUDECODE, foreign harness credentials, and all daemon
 // API discovery/credential env vars from headless worker env (D6.5 + S1) and injects agent markers.
 func buildHeadlessEnv(extra map[string]string, extraBlocked []string, agentID, agentToken string) []string {
-	blocked := append([]string{
-		"OPENCODE_SERVER_PASSWORD",
-		"OPENAI_API_KEY",
-		"GEMINI_API_KEY",
-		"GOOGLE_API_KEY",
-		"LOCAL_API_KEY",
-		"AGY_LLM_GATEWAY_API_KEY",
-	}, extraBlocked...)
+	blocked := append(append([]string(nil), foreignCredentialEnvVars...), extraBlocked...)
 	return agentproc.SanitizeHarnessEnv(os.Environ(), extra, blocked, agentID, agentToken)
+}
+
+// foreignCredentialEnvVars are other harnesses' credentials and the daemon's top-level
+// provider keys. They are stripped from every claude launch (jailed or not).
+var foreignCredentialEnvVars = []string{
+	"OPENCODE_SERVER_PASSWORD",
+	"OPENAI_API_KEY",
+	"GEMINI_API_KEY",
+	"GOOGLE_API_KEY",
+	"LOCAL_API_KEY",
+	"AGY_LLM_GATEWAY_API_KEY",
 }
 
 func buildInteractiveEnv(extra map[string]string) []string {

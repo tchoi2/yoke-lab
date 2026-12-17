@@ -132,12 +132,40 @@ func writeIsolatedConfig(root string, configJSON []byte) (string, error) {
 }
 
 // buildHeadlessEnv strips TMUX, TMUX_PANE, CLAUDECODE, OPENCODE_SERVER_PASSWORD,
-// OPENCODE_SERVER_USERNAME, and all daemon API discovery/credential env vars from
-// headless subprocess env, injects agent process markers, seals HOME/XDG_* +
-// OPENCODE_DISABLE_PROJECT_CONFIG=true inside isolatedRoot, and injects
-// OPENCODE_SERVER_PASSWORD strictly via subprocess env (never CLI args).
-func buildHeadlessEnv(extra map[string]string, extraBlocked []string, isolatedRoot, serverPassword, agentID, agentToken string) ([]string, string, error) {
+// OPENCODE_SERVER_USERNAME, configured [[providers]].api_key_env variables, and all
+// daemon API discovery/credential env vars from headless subprocess env, injects agent
+// process markers, seals HOME/XDG_* + OPENCODE_DISABLE_PROJECT_CONFIG=true inside
+// isolatedRoot, and injects OPENCODE_SERVER_PASSWORD strictly via subprocess env
+// (never CLI args).
+//
+// When jailed is true the child env is built from the strict host allowlist
+// (agentproc.JailHarnessEnv) instead of the whole daemon environment; the only host
+// secrets still forwarded are the documented jailedOpencodeProviderKeyEnv names.
+func buildHeadlessEnv(extra map[string]string, extraBlocked []string, isolatedRoot, serverPassword, agentID, agentToken string, jailed bool) ([]string, string, error) {
 	blocked := append([]string{"OPENCODE_SERVER_PASSWORD", "OPENCODE_SERVER_USERNAME"}, extraBlocked...)
+	isoEnv, srvDir, err := prepareIsolatedXDGEnv(isolatedRoot)
+	if err != nil {
+		return nil, "", err
+	}
+	if jailed {
+		// Sealed XDG/HOME/disable-project-config come after Policy.Env so it cannot escape isolation.
+		sealed := make(map[string]string, len(isoEnv)+1)
+		for k, v := range isoEnv {
+			sealed[k] = v
+		}
+		if serverPassword != "" {
+			sealed["OPENCODE_SERVER_PASSWORD"] = serverPassword
+		}
+		return agentproc.JailHarnessEnv(agentproc.JailEnvSpec{
+			HostEnv:         os.Environ(),
+			HostPassthrough: jailedOpencodeProviderKeyEnv,
+			PolicyEnv:       extra,
+			SealedEnv:       sealed,
+			ExtraBlocked:    blocked,
+			AgentID:         agentID,
+			AgentToken:      agentToken,
+		}), srvDir, nil
+	}
 	baseSanitized := agentproc.SanitizeHarnessEnv(os.Environ(), extra, blocked, agentID, agentToken)
 	merged := make(map[string]string, len(baseSanitized)+8)
 	for _, kv := range baseSanitized {
@@ -146,10 +174,6 @@ func buildHeadlessEnv(extra map[string]string, extraBlocked []string, isolatedRo
 			continue
 		}
 		merged[k] = v
-	}
-	isoEnv, srvDir, err := prepareIsolatedXDGEnv(isolatedRoot)
-	if err != nil {
-		return nil, "", err
 	}
 	// Apply sealed XDG/HOME/disable-project-config AFTER extra so Policy.Env cannot escape isolation.
 	for k, v := range isoEnv {
@@ -365,7 +389,7 @@ func startManagedServer(ctx context.Context, spec serverSpawnSpec) (*managedServ
 			return nil, err
 		}
 		agentToken := agentproc.GenerateToken()
-		env, srvDir, err := buildHeadlessEnv(extraEnv, spec.BlockedEnv, spec.IsolatedRoot, password, serverKey, agentToken)
+		env, srvDir, err := buildHeadlessEnv(extraEnv, spec.BlockedEnv, spec.IsolatedRoot, password, serverKey, agentToken, jailed)
 		if err != nil {
 			return nil, err
 		}
@@ -461,6 +485,14 @@ func spawnAndWaitServerJailed(
 	}
 	for k, v := range proxyEnv {
 		envMap[k] = v
+	}
+
+	// Fail closed BEFORE spawning if any daemon secret would reach the jail in an
+	// env var other than a documented provider-key passthrough (a remaining Zone 1 gap).
+	if err := agentproc.VerifyZeroSecretEnv("opencode", envMap, agentproc.CurrentDaemonSecrets().Values, jailedOpencodeKeyExemptions(envMap)); err != nil {
+		_ = eb.Close()
+		_ = os.RemoveAll(socketDir)
+		return nil, err
 	}
 
 	stderrBuf := &cappedBuffer{max: maxStderrBytes}

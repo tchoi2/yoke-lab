@@ -1832,18 +1832,22 @@ func buildHeadlessEnv(extra map[string]string, extraBlocked []string, agentID, a
 		merged["AGY_LLM_GATEWAY_CA_CERT"] = caPath
 	}
 
-	blocked := append([]string{
-		"ANTHROPIC_API_KEY",
-		"ANTHROPIC_AUTH_TOKEN",
-		"CLAUDE_CODE_OAUTH_TOKEN",
-		"OPENCODE_SERVER_PASSWORD",
-		"OPENAI_API_KEY",
-		"GEMINI_API_KEY",
-		"GOOGLE_API_KEY",
-		"LOCAL_API_KEY",
-		"ANTIGRAVITY_OTEL_ENABLED",
-	}, extraBlocked...)
+	blocked := append(append([]string(nil), foreignCredentialEnvVars...), extraBlocked...)
 	return agentproc.SanitizeHarnessEnv(os.Environ(), merged, blocked, agentID, agentToken)
+}
+
+// foreignCredentialEnvVars are other harnesses' credentials, the daemon's top-level
+// provider keys and the telemetry opt-in, stripped from every agy launch (jailed or not).
+var foreignCredentialEnvVars = []string{
+	"ANTHROPIC_API_KEY",
+	"ANTHROPIC_AUTH_TOKEN",
+	"CLAUDE_CODE_OAUTH_TOKEN",
+	"OPENCODE_SERVER_PASSWORD",
+	"OPENAI_API_KEY",
+	"GEMINI_API_KEY",
+	"GOOGLE_API_KEY",
+	"LOCAL_API_KEY",
+	"ANTIGRAVITY_OTEL_ENABLED",
 }
 
 func resolveSessionKey(sessionKey, nativeSID, sessionID, agentID string) string {

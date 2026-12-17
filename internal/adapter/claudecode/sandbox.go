@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/agentproc"
 	"github.com/tchoi2/yoke/internal/sandbox"
 	"github.com/tchoi2/yoke/internal/sandbox/broker"
 )
@@ -200,8 +201,16 @@ func (a *Adapter) prepareJailedLaunch(
 	}
 	pj.egressBroker = eb
 
-	blocked := append(append([]string(nil), blockedEnv...), jailedCredentialEnvVars...)
-	sanitizedSlice := buildHeadlessEnv(policyEnv, blocked, agentID, agentToken)
+	// The jail env is built from a strict host allowlist, never from the daemon
+	// environment wholesale (see agentproc.JailHarnessEnv).
+	blocked := append(append(append([]string(nil), blockedEnv...), jailedCredentialEnvVars...), foreignCredentialEnvVars...)
+	sanitizedSlice := agentproc.JailHarnessEnv(agentproc.JailEnvSpec{
+		HostEnv:      os.Environ(),
+		PolicyEnv:    policyEnv,
+		ExtraBlocked: blocked,
+		AgentID:      agentID,
+		AgentToken:   agentToken,
+	})
 	envMap := make(map[string]string, len(sanitizedSlice)+16)
 	for _, kv := range sanitizedSlice {
 		if k, v, cutOK := strings.Cut(kv, "="); cutOK {
@@ -255,7 +264,10 @@ func (a *Adapter) prepareJailedLaunch(
 	envMap["ANTHROPIC_API_KEY"] = adapter.RemotePlaceholderAPIKey
 
 	// Fail closed BEFORE spawning if any real credential would still reach the jail.
-	if err := verifyZeroSecretJailEnv(envMap, realCred); err != nil {
+	// Claude gets ZERO real keys: no exemptions, every resolved daemon secret and the
+	// gateway credential are forbidden in every variable.
+	secrets := append(append([]string(nil), agentproc.CurrentDaemonSecrets().Values...), realCred)
+	if err := verifyZeroSecretJailEnv(envMap, secrets); err != nil {
 		return nil, err
 	}
 
@@ -535,8 +547,10 @@ func parseGatewayUpstream(raw string) (*url.URL, error) {
 }
 
 // verifyZeroSecretJailEnv fails closed if the jail env could carry a real model
-// credential. It never includes any value in the returned error.
-func verifyZeroSecretJailEnv(env map[string]string, realCredential string) error {
+// credential: ANTHROPIC_API_KEY must be the placeholder, no other Anthropic auth
+// variable may be set, and (shared value check) no env value may contain any daemon
+// secret. It never includes any value in the returned error.
+func verifyZeroSecretJailEnv(env map[string]string, secrets []string) error {
 	if subtle.ConstantTimeCompare([]byte(env["ANTHROPIC_API_KEY"]), []byte(adapter.RemotePlaceholderAPIKey)) != 1 {
 		return fmt.Errorf("claude jail refused: ANTHROPIC_API_KEY in jail env is not the placeholder")
 	}
@@ -545,14 +559,7 @@ func verifyZeroSecretJailEnv(env map[string]string, realCredential string) error
 			return fmt.Errorf("claude jail refused: %s must not be set in jail env", k)
 		}
 	}
-	if realCredential != "" {
-		for k, v := range env {
-			if strings.Contains(v, realCredential) {
-				return fmt.Errorf("claude jail refused: real credential would reach jail env var %s", k)
-			}
-		}
-	}
-	return nil
+	return agentproc.VerifyZeroSecretEnv("claude", env, secrets, nil)
 }
 
 // logGatewayDenial surfaces gateway denials to the daemon log. It never prints

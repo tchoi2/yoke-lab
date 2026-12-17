@@ -21,6 +21,10 @@ import (
 	"github.com/tchoi2/yoke/pkg/sandboxdriver"
 )
 
+// DefaultLocalAPIKey is the dummy key used for local OpenAI-compatible servers that
+// do not check one. It is not a secret.
+const DefaultLocalAPIKey = "local-ai-lab"
+
 type ProviderConfig struct {
 	Name           string `toml:"name" json:"name"` // e.g. "local", "openrouter", "groq"
 	Kind           string `toml:"kind" json:"kind"` // "gemini" | "openai" | "anthropic"
@@ -214,7 +218,7 @@ func Default() Config {
 		OpenAIBase:            "https://api.openai.com/v1",
 		AnthropicAPIKey:       os.Getenv("ANTHROPIC_API_KEY"),
 		AnthropicBase:         "https://api.anthropic.com",
-		LocalAPIKey:           "local-ai-lab",
+		LocalAPIKey:           DefaultLocalAPIKey,
 		LocalBase:             "http://127.0.0.1:8000/v1",
 		ReloadPrompt:          true,
 		MemoryFile:            "MEMORY.md",

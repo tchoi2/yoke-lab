@@ -200,19 +200,12 @@ func SnapshotTokens() []string {
 // SanitizeHarnessEnv constructs a clean subprocess environment that:
 //  1. Strips all BlockedHarnessEnvVars (YOKE_SOCKET, YOKE_TOKEN, YOKE_AUTH_TOKEN, YOKE_CONFIG,
 //     YOKE_HOME, YOKE_DATA_DIR, YOKE_SERVER, TMUX, TMUX_PANE, CLAUDECODE) and extraBlocked from
-//     both baseEnv and extra.
+//     both baseEnv and extra. The configured [[providers]].api_key_env names (see
+//     SetDaemonSecretSource) are always part of the blocked set.
 //  2. Injects YOKE_AGENT_PROCESS=1, YOKE_AGENT_TOKEN, and YOKE_AGENT_ID AFTER extra so Policy.Env
 //     cannot strip or spoof the marker env vars.
 func SanitizeHarnessEnv(baseEnv []string, extra map[string]string, extraBlocked []string, agentID, agentToken string) []string {
-	blocked := make(map[string]bool, len(BlockedHarnessEnvVars)+len(extraBlocked))
-	for _, k := range BlockedHarnessEnvVars {
-		blocked[k] = true
-	}
-	for _, k := range extraBlocked {
-		if tk := strings.TrimSpace(k); tk != "" {
-			blocked[tk] = true
-		}
-	}
+	blocked := blockedSet(extraBlocked)
 
 	merged := make(map[string]string, len(baseEnv)+len(extra)+3)
 	for _, kv := range baseEnv {

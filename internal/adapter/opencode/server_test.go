@@ -419,7 +419,7 @@ func TestParseLoopbackListenURLAndIsolatedTmpDir(t *testing.T) {
 
 	// Headless env for unjailed (I1) spawns must pin TMPDIR inside isolatedRoot (mode 0700).
 	isoRoot := filepath.Join(t.TempDir(), "iso-tmp")
-	env, _, err := buildHeadlessEnv(map[string]string{"TMPDIR": "/tmp"}, nil, isoRoot, "pw", "agt-1", "tok-1")
+	env, _, err := buildHeadlessEnv(map[string]string{"TMPDIR": "/tmp"}, nil, isoRoot, "pw", "agt-1", "tok-1", false)
 	if err != nil {
 		t.Fatalf("buildHeadlessEnv: %v", err)
 	}

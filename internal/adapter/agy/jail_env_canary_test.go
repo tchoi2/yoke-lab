@@ -1,0 +1,189 @@
+package agy
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/tchoi2/yoke/internal/agentproc"
+	"github.com/tchoi2/yoke/internal/sandbox/bwrap"
+	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/workspace"
+)
+
+const (
+	canaryProviderKey = "canary-provider-key-7f3a91c2d8e04b65"
+	canaryFooSecret   = "canary-foo-secret-1b2c3d4e5f607182"
+	canaryBarToken    = "canary-bar-token-9a8b7c6d5e4f3021"
+)
+
+func setCanaryDaemonEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv("CUSTOM_PROVIDER_KEY", canaryProviderKey)
+	t.Setenv("FOO_SECRET", canaryFooSecret)
+	t.Setenv("BAR_TOKEN", canaryBarToken)
+	agentproc.SetDaemonSecretSource(func() agentproc.DaemonSecrets {
+		return agentproc.DaemonSecrets{EnvNames: []string{"CUSTOM_PROVIDER_KEY"}, Values: []string{canaryProviderKey}}
+	})
+	t.Cleanup(func() { agentproc.SetDaemonSecretSource(nil) })
+}
+
+func assertNoCanary(t *testing.T, where, dump string) {
+	t.Helper()
+	for _, c := range []string{canaryProviderKey, canaryFooSecret, canaryBarToken, "CUSTOM_PROVIDER_KEY", "FOO_SECRET", "BAR_TOKEN"} {
+		if strings.Contains(dump, c) {
+			t.Errorf("%s: canary %q reached the jail", where, c)
+		}
+	}
+}
+
+func newCanaryAdapter(t *testing.T) *Adapter {
+	t.Helper()
+	ds, err := store.OpenDaemonStore(filepath.Join(t.TempDir(), "daemon.db"))
+	if err != nil {
+		t.Fatalf("OpenDaemonStore: %v", err)
+	}
+	t.Cleanup(func() { _ = ds.Close() })
+	ledger, err := workspace.OpenPlaceholderLedger(filepath.Join(t.TempDir(), "ledger.json"))
+	if err != nil {
+		t.Fatalf("ledger: %v", err)
+	}
+	adp, err := New(Config{
+		Binary:            "/bin/sh",
+		Store:             ds,
+		Sandbox:           bwrap.NewProvider(),
+		HomeRootDir:       filepath.Join(t.TempDir(), "homes"),
+		PlaceholderLedger: ledger,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = adp.Close() })
+	return adp
+}
+
+func TestJailedLaunchDropsDaemonCanaries(t *testing.T) {
+	setCanaryDaemonEnv(t)
+	adp := newCanaryAdapter(t)
+
+	pj, err := adp.prepareJailedLaunch(t.TempDir(), "{}", nil, map[string]string{"KEEP_ME": "explicit-intent"}, nil, "agt_1", "tok_1", false)
+	if err != nil {
+		t.Fatalf("prepareJailedLaunch: %v", err)
+	}
+	defer pj.cleanup()
+
+	var sb strings.Builder
+	for k, v := range pj.spec.Env {
+		sb.WriteString(k + "=" + v + "\n")
+	}
+	assertNoCanary(t, "launch spec env", sb.String())
+	if pj.spec.Env["KEEP_ME"] != "explicit-intent" {
+		t.Errorf("Policy.Env must still layer in: %v", pj.spec.Env)
+	}
+
+	if pr := bwrap.NewProvider().Prerequisites(context.Background()); !pr.Supported {
+		t.Skipf("host lacks Linux I2 bwrap prerequisites: %s", pr.Detail)
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	devnull, _ := os.Open(os.DevNull)
+	defer func() { _ = devnull.Close() }()
+	spec := pj.spec
+	spec.Stdin, spec.Stdout, spec.Stderr = devnull, w, w
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	h, err := adp.cfg.Sandbox.Launch(ctx, spec, []string{"/bin/sh", "-c", `for f in /proc/[0-9]*/environ; do tr '\0' '\n' < "$f" 2>/dev/null; done`})
+	if err != nil {
+		_ = r.Close()
+		_ = w.Close()
+		t.Fatalf("launch jail probe: %v", err)
+	}
+	_ = w.Close()
+	buf := new(strings.Builder)
+	b := make([]byte, 4096)
+	for {
+		n, rerr := r.Read(b)
+		buf.Write(b[:n])
+		if rerr != nil {
+			break
+		}
+	}
+	_ = r.Close()
+	_, _ = h.Wait(ctx)
+	_ = h.Terminate(context.Background())
+	dump := buf.String()
+	if !strings.Contains(dump, "AGY_CLI_DISABLE_AUTO_UPDATE=true") {
+		t.Fatalf("probe did not read the jail environ: %q", dump)
+	}
+	assertNoCanary(t, "jail /proc/<pid>/environ", dump)
+}
+
+func TestJailedLaunchRefusesDaemonSecretUnderAnyVarName(t *testing.T) {
+	setCanaryDaemonEnv(t)
+	adp := newCanaryAdapter(t)
+
+	_, err := adp.prepareJailedLaunch(t.TempDir(), "{}", nil, map[string]string{"FOO_MISC": "x-" + canaryProviderKey}, nil, "agt_1", "tok_1", false)
+	if err == nil {
+		t.Fatal("expected fail-closed refusal")
+	}
+	if strings.Contains(err.Error(), canaryProviderKey) || !strings.Contains(err.Error(), "FOO_MISC") {
+		t.Fatalf("error must name the var and never the value: %v", err)
+	}
+}
+
+// AGY_LLM_GATEWAY_API_KEY is a documented remaining Zone 1 gap: the one variable that
+// may carry the operator-supplied gateway key into the jail. Exactly that key in
+// exactly that variable is allowed; the same key anywhere else is still refused.
+func TestJailedLaunchAgyGatewayKeyExemptionIsExact(t *testing.T) {
+	setCanaryDaemonEnv(t)
+	adp := newCanaryAdapter(t)
+
+	pj, err := adp.prepareJailedLaunch(t.TempDir(), "{}", nil, map[string]string{"AGY_LLM_GATEWAY_API_KEY": canaryProviderKey}, nil, "agt_1", "tok_1", false)
+	if err != nil {
+		t.Fatalf("documented gateway key passthrough refused: %v", err)
+	}
+	if pj.spec.Env["AGY_LLM_GATEWAY_API_KEY"] != canaryProviderKey {
+		t.Errorf("gateway key not forwarded")
+	}
+	pj.cleanup()
+
+	_, err = adp.prepareJailedLaunch(t.TempDir(), "{}", nil, map[string]string{"AGY_LLM_GATEWAY_API_KEY": canaryProviderKey, "FOO_MISC": canaryProviderKey}, nil, "agt_1", "tok_1", false)
+	if err == nil {
+		t.Fatal("the gateway key duplicated in another var must be refused")
+	}
+}
+
+// Host-env fallback: a daemon AGY_LLM_GATEWAY_API_KEY is forwarded (documented gap),
+// every other daemon variable is not.
+func TestJailedLaunchAgyForwardsOnlyDocumentedHostGatewayVars(t *testing.T) {
+	setCanaryDaemonEnv(t)
+	t.Setenv("AGY_LLM_GATEWAY_API_KEY", "host-gateway-key-0123456789")
+	adp := newCanaryAdapter(t)
+
+	pj, err := adp.prepareJailedLaunch(t.TempDir(), "{}", nil, nil, nil, "agt_1", "tok_1", false)
+	if err != nil {
+		t.Fatalf("prepareJailedLaunch: %v", err)
+	}
+	defer pj.cleanup()
+	if pj.spec.Env["AGY_LLM_GATEWAY_API_KEY"] != "host-gateway-key-0123456789" {
+		t.Errorf("documented host gateway key passthrough missing")
+	}
+	var sb strings.Builder
+	for k, v := range pj.spec.Env {
+		sb.WriteString(k + "=" + v + "\n")
+	}
+	assertNoCanary(t, "launch spec env", sb.String())
+}
+
+func TestNonJailedHeadlessEnvBlocksConfiguredProviderKeyEnv(t *testing.T) {
+	setCanaryDaemonEnv(t)
+	env := strings.Join(buildHeadlessEnv(nil, nil, "agt", "tok"), "\n")
+	if strings.Contains(env, "CUSTOM_PROVIDER_KEY") || strings.Contains(env, canaryProviderKey) {
+		t.Fatalf("configured provider api_key_env leaked into a headless launch")
+	}
+}

@@ -282,7 +282,7 @@ func TestVerifyZeroSecretJailEnv(t *testing.T) {
 	good := func() map[string]string {
 		return map[string]string{"ANTHROPIC_API_KEY": testPH, "ANTHROPIC_BASE_URL": "http://broker.yoke.internal:18080", "HOME": "/h"}
 	}
-	if err := verifyZeroSecretJailEnv(good(), testRealKey); err != nil {
+	if err := verifyZeroSecretJailEnv(good(), []string{testRealKey}); err != nil {
 		t.Fatalf("good env refused: %v", err)
 	}
 	bad := map[string]func(map[string]string){
@@ -298,7 +298,7 @@ func TestVerifyZeroSecretJailEnv(t *testing.T) {
 	for name, mut := range bad {
 		m := good()
 		mut(m)
-		err := verifyZeroSecretJailEnv(m, testRealKey)
+		err := verifyZeroSecretJailEnv(m, []string{testRealKey})
 		if err == nil {
 			t.Fatalf("%s: expected refusal", name)
 		}
