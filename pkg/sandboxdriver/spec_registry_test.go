@@ -302,6 +302,7 @@ func (h *fullDispatchStubHandler) Handshake(_ context.Context, _ sandboxdriver.H
 			PathPolicy:                sandboxdriver.PathPolicyEnforced,
 			GitWorkspace:              sandboxdriver.BoolPtr(true),
 			EgressCredentialInjection: true,
+			SleepTiers:                fullSleepCap(),
 		},
 		KeepaliveIntervalSec: 60,
 	}, nil

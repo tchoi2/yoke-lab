@@ -201,6 +201,25 @@ func applyProtocolConstraints(schemas map[string]any) {
 		}
 	}
 
+	// Sleep-tier enums. Request and advert tiers must be a known tier; the empty
+	// string is not a wire value (absent means "driver default"), so it is omitted.
+	sleepTiers := []string{sandboxdriver.SleepTierHot, sandboxdriver.SleepTierWarm, sandboxdriver.SleepTierCold}
+	survives := []string{sandboxdriver.SurvivesDriverRestart, sandboxdriver.SurvivesNodeReboot, sandboxdriver.SurvivesNodeLoss}
+	demotionStates := []string{sandboxdriver.DemotionStateInProgress, sandboxdriver.DemotionStateCommitted}
+	demotionReasons := []string{sandboxdriver.DemotionReasonMemoryPressure, sandboxdriver.DemotionReasonNodeDrain}
+	setProp("SleepTierAdvert", "tier", map[string]any{"enum": sleepTiers})
+	setProp("SleepTierAdvert", "survives", map[string]any{"enum": survives})
+	setProp("SuspendSandboxReq", "tier", map[string]any{"enum": sleepTiers})
+	setProp("SuspendSandboxResp", "tier", map[string]any{"enum": sleepTiers})
+	setProp("ResumeSandboxResp", "resumed_from_tier", map[string]any{"enum": sleepTiers})
+	for _, name := range []string{"StatusSandboxResp", "ListedSandbox", "SandboxStateNotif"} {
+		setProp(name, "tier", map[string]any{"enum": sleepTiers})
+		setProp(name, "demotion_target_tier", map[string]any{"enum": sleepTiers})
+		setProp(name, "demotion_state", map[string]any{"enum": demotionStates})
+	}
+	setProp("SandboxStateNotif", "reason", map[string]any{"enum": demotionReasons})
+	setProp("StateErrorData", "tier", map[string]any{"enum": sleepTiers})
+
 	// Normalize boolean schema `true` on RPCError.data to a portable object schema.
 	setProp("RPCError", "data", map[string]any{"description": "Optional structured error payload."})
 
@@ -331,6 +350,8 @@ func GenerateOpenRPC(yokeRepoRoot string) ([]byte, error) {
 	for _, extra := range []any{
 		sandboxdriver.WireMessage{},
 		sandboxdriver.RPCError{},
+		// Shape of the data member of STATE_LOST, STATE_CORRUPT, and STATE_UNCLEAN.
+		sandboxdriver.StateErrorData{},
 	} {
 		if _, err := collect(extra); err != nil {
 			return nil, err

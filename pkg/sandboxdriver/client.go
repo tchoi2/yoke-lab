@@ -495,6 +495,7 @@ func (c *Client) KeepaliveCount() int64 {
 func cloneHandshakeResp(h HandshakeResp) HandshakeResp {
 	cp := h
 	cp.IsolationLevels = append([]string(nil), h.IsolationLevels...)
+	cp.Capabilities.SleepTiers = cloneSleepTiersCapability(h.Capabilities.SleepTiers)
 	if h.Capabilities.GitWorkspace != nil {
 		cp.Capabilities.GitWorkspace = BoolPtr(*h.Capabilities.GitWorkspace)
 	}
@@ -1750,6 +1751,11 @@ func (c *Client) dispatchNotification(method string, params json.RawMessage, enq
 		if err := json.Unmarshal(params, &n); err != nil {
 			return
 		}
+		// Malformed optional sleep-tier fields are dropped, not the state
+		// transition itself: the state change stays authoritative.
+		if err := ValidateSandboxStateNotif(n); err != nil {
+			n = stripSleepFields(n)
+		}
 		if c.cfg.OnSandboxState != nil {
 			c.cfg.OnSandboxState(n)
 		}
@@ -1929,6 +1935,9 @@ func (c *Client) HandshakeVersion(ctx context.Context, protocolVersion string) (
 	if !IsValidPathPolicy(resp.Capabilities.PathPolicy) {
 		return resp, fmt.Errorf("malformed driver.handshake capabilities.path_policy %q", resp.Capabilities.PathPolicy)
 	}
+	if err := ValidateSleepTiersCapability(resp.Capabilities.SleepTiers); err != nil {
+		return resp, fmt.Errorf("malformed driver.handshake capabilities.sleep_tiers: %w", err)
+	}
 	c.handshakeMu.Lock()
 	cp := cloneHandshakeResp(resp)
 	c.handshake = &cp
@@ -2009,6 +2018,9 @@ func (c *Client) SandboxStatusWithProfile(ctx context.Context, sandboxID, remote
 	if err := validateAttestation(resp.Attestation, MethodSandboxStatus); err != nil {
 		return resp, err
 	}
+	if err := ValidateStatusSandboxResp(resp); err != nil {
+		return StatusSandboxResp{}, err
+	}
 	return resp, nil
 }
 
@@ -2040,13 +2052,39 @@ func (c *Client) ListSandboxes(ctx context.Context, req ListSandboxesReq) (ListS
 	if err := c.Call(ctx, MethodSandboxList, req, &resp); err != nil {
 		return ListSandboxesResp{}, err
 	}
+	// One malformed entry must not blind the orphan scan: drop only that entry's
+	// optional sleep fields and keep its identity, status and labels.
+	for i, l := range resp.Sandboxes {
+		if err := ValidateListedSandbox(l); err != nil {
+			resp.Sandboxes[i] = stripListedSleepFields(l)
+		}
+	}
 	return resp, nil
 }
 
-// SuspendSandbox suspends a remote sandbox (returns ErrNotSupported if unsupported).
+// SuspendSandbox suspends a remote sandbox with the driver's default tier
+// (returns ErrNotSupported if unsupported).
 func (c *Client) SuspendSandbox(ctx context.Context, sandboxID string) (SuspendSandboxResp, error) {
+	return c.SuspendSandboxWith(ctx, SuspendSandboxReq{SandboxID: sandboxID})
+}
+
+// SuspendSandboxWith suspends (or, on an already suspended sandbox, demotes) a
+// remote sandbox into the requested sleep tier. The request tier is validated
+// before anything is sent, a tier the handshake did not advertise is refused with
+// ErrNotSupported (never substituted), and the response is validated against the
+// request.
+func (c *Client) SuspendSandboxWith(ctx context.Context, req SuspendSandboxReq) (SuspendSandboxResp, error) {
+	if err := ValidateSuspendReq(req); err != nil {
+		return SuspendSandboxResp{}, err
+	}
+	if err := c.checkTierAdvertised(req.Tier); err != nil {
+		return SuspendSandboxResp{}, err
+	}
 	var resp SuspendSandboxResp
-	if err := c.Call(ctx, MethodSandboxSuspend, SuspendSandboxReq{SandboxID: sandboxID}, &resp); err != nil {
+	if err := c.Call(ctx, MethodSandboxSuspend, req, &resp); err != nil {
+		return SuspendSandboxResp{}, err
+	}
+	if err := ValidateSuspendResp(req, resp); err != nil {
 		return SuspendSandboxResp{}, err
 	}
 	return resp, nil
@@ -2054,11 +2092,41 @@ func (c *Client) SuspendSandbox(ctx context.Context, sandboxID string) (SuspendS
 
 // ResumeSandbox resumes a suspended remote sandbox (returns ErrNotSupported if unsupported).
 func (c *Client) ResumeSandbox(ctx context.Context, sandboxID string) (ResumeSandboxResp, error) {
+	return c.ResumeSandboxWith(ctx, ResumeSandboxReq{SandboxID: sandboxID})
+}
+
+// ResumeSandboxWith resumes a suspended remote sandbox, optionally pinning the
+// expected filesystem generation and opting in to an unclean-shutdown repair. The
+// response is validated against the request: a repair the request did not allow
+// is rejected.
+func (c *Client) ResumeSandboxWith(ctx context.Context, req ResumeSandboxReq) (ResumeSandboxResp, error) {
+	if err := ValidateResumeReq(req); err != nil {
+		return ResumeSandboxResp{}, err
+	}
 	var resp ResumeSandboxResp
-	if err := c.Call(ctx, MethodSandboxResume, ResumeSandboxReq{SandboxID: sandboxID}, &resp); err != nil {
+	if err := c.Call(ctx, MethodSandboxResume, req, &resp); err != nil {
+		return ResumeSandboxResp{}, err
+	}
+	if err := ValidateResumeResp(req, resp); err != nil {
 		return ResumeSandboxResp{}, err
 	}
 	return resp, nil
+}
+
+// checkTierAdvertised refuses a non-empty tier that a completed handshake did not
+// advertise. Without a cached handshake the driver itself decides.
+func (c *Client) checkTierAdvertised(tier string) error {
+	if tier == "" {
+		return nil
+	}
+	hs, ok := c.HandshakeInfo()
+	if !ok {
+		return nil
+	}
+	if !hs.Capabilities.SleepTiers.Advertises(tier) {
+		return fmt.Errorf("driver %q does not advertise sleep tier %q: %w", hs.Name, tier, ErrNotSupported)
+	}
+	return nil
 }
 
 // ExecRun runs a bounded command inside a remote sandbox after enforcing zero-secret env scrubbing.

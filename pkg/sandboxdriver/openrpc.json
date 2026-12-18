@@ -293,6 +293,18 @@
           "schema": {
             "type": "string"
           }
+        },
+        {
+          "name": "tier",
+          "schema": {
+            "description": "Tier is the requested sleep tier (hot, warm, or cold). Empty means \"driver\ndefault\", which is what a pre-tier client sends. On an already suspended\nsandbox a lower tier requests demotion.",
+            "enum": [
+              "hot",
+              "warm",
+              "cold"
+            ],
+            "type": "string"
+          }
         }
       ],
       "result": {
@@ -313,6 +325,12 @@
           "$ref": "#/components/errors/NotFound"
         },
         {
+          "$ref": "#/components/errors/StateLost"
+        },
+        {
+          "$ref": "#/components/errors/LimitExceeded"
+        },
+        {
           "$ref": "#/components/errors/Internal"
         }
       ],
@@ -324,6 +342,20 @@
       "summary": "Resume a suspended sandbox.",
       "paramStructure": "by-name",
       "params": [
+        {
+          "name": "allow_fsck_recovery",
+          "schema": {
+            "description": "AllowFSCKRecovery is opt-in permission to repair an uncleanly sealed\nfilesystem. Default false: the driver must return STATE_UNCLEAN and change\nnothing.",
+            "type": "boolean"
+          }
+        },
+        {
+          "name": "expected_filesystem_generation_id",
+          "schema": {
+            "description": "ExpectedFilesystemGenerationID is the generation the caller recorded at\nsuspend; it lets the driver fail fast with STATE_LOST. The caller still\ncompares the returned generation itself.",
+            "type": "string"
+          }
+        },
         {
           "name": "sandbox_id",
           "required": true,
@@ -348,6 +380,15 @@
         },
         {
           "$ref": "#/components/errors/NotFound"
+        },
+        {
+          "$ref": "#/components/errors/StateLost"
+        },
+        {
+          "$ref": "#/components/errors/StateCorrupt"
+        },
+        {
+          "$ref": "#/components/errors/StateUnclean"
         },
         {
           "$ref": "#/components/errors/Internal"
@@ -1540,6 +1581,10 @@
           "sandbox_list": {
             "type": "boolean"
           },
+          "sleep_tiers": {
+            "$ref": "#/components/schemas/SleepTiersCapability",
+            "description": "SleepTiers advertises optional sleep-tier suspend/resume support. Nil (the\nfield absent on the wire) means the driver supports no tier and behaves\nexactly as a pre-tier driver."
+          },
           "stream_resume": {
             "type": "boolean"
           },
@@ -2275,11 +2320,42 @@
             "format": "date-time",
             "type": "string"
           },
+          "demotion_started_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "demotion_state": {
+            "enum": [
+              "in_progress",
+              "committed"
+            ],
+            "type": "string"
+          },
+          "demotion_target_tier": {
+            "enum": [
+              "hot",
+              "warm",
+              "cold"
+            ],
+            "type": "string"
+          },
+          "filesystem_generation_id": {
+            "type": "string"
+          },
+          "held_disk_bytes": {
+            "type": "integer"
+          },
+          "held_memory_bytes": {
+            "type": "integer"
+          },
           "labels": {
             "additionalProperties": {
               "type": "string"
             },
             "type": "object"
+          },
+          "placement_key": {
+            "type": "string"
           },
           "remote_ref": {
             "type": "string"
@@ -2287,7 +2363,19 @@
           "sandbox_id": {
             "type": "string"
           },
+          "standby_slots_free": {
+            "type": "integer"
+          },
           "status": {
+            "type": "string"
+          },
+          "tier": {
+            "description": "Optional sleep-tier fields (same meaning as on StatusSandboxResp).",
+            "enum": [
+              "hot",
+              "warm",
+              "cold"
+            ],
             "type": "string"
           }
         },
@@ -2779,6 +2867,14 @@
       "ResumeSandboxReq": {
         "description": "ResumeSandboxReq requests resuming a suspended sandbox (sandbox.resume).",
         "properties": {
+          "allow_fsck_recovery": {
+            "description": "AllowFSCKRecovery is opt-in permission to repair an uncleanly sealed\nfilesystem. Default false: the driver must return STATE_UNCLEAN and change\nnothing.",
+            "type": "boolean"
+          },
+          "expected_filesystem_generation_id": {
+            "description": "ExpectedFilesystemGenerationID is the generation the caller recorded at\nsuspend; it lets the driver fail fast with STATE_LOST. The caller still\ncompares the returned generation itself.",
+            "type": "string"
+          },
           "sandbox_id": {
             "type": "string"
           }
@@ -2791,8 +2887,35 @@
       "ResumeSandboxResp": {
         "description": "ResumeSandboxResp reports post-resume state.",
         "properties": {
+          "clock_residual_skew_us": {
+            "type": "integer"
+          },
+          "clock_resynced": {
+            "type": "boolean"
+          },
+          "filesystem_generation_id": {
+            "type": "string"
+          },
+          "placement_key": {
+            "type": "string"
+          },
+          "recovered_from_unclean_shutdown": {
+            "type": "boolean"
+          },
+          "resumed_from_tier": {
+            "description": "Optional sleep-tier fields. ResumedFromTier may be lower than the tier last\nrequested (demotion) and never higher.",
+            "enum": [
+              "hot",
+              "warm",
+              "cold"
+            ],
+            "type": "string"
+          },
           "sandbox_id": {
             "type": "string"
+          },
+          "standby_slot_used": {
+            "type": "boolean"
           },
           "state": {
             "enum": [
@@ -2814,6 +2937,25 @@
       "SandboxStateNotif": {
         "description": "SandboxStateNotif is a server-to-client authoritative sandbox state transition (sandbox.state).",
         "properties": {
+          "demotion_started_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "demotion_state": {
+            "enum": [
+              "in_progress",
+              "committed"
+            ],
+            "type": "string"
+          },
+          "demotion_target_tier": {
+            "enum": [
+              "hot",
+              "warm",
+              "cold"
+            ],
+            "type": "string"
+          },
           "detail": {
             "type": "string"
           },
@@ -2823,8 +2965,27 @@
               "null"
             ]
           },
+          "filesystem_generation_id": {
+            "type": "string"
+          },
+          "held_disk_bytes": {
+            "type": "integer"
+          },
+          "held_memory_bytes": {
+            "type": "integer"
+          },
           "observed_at": {
             "format": "date-time",
+            "type": "string"
+          },
+          "placement_key": {
+            "type": "string"
+          },
+          "reason": {
+            "enum": [
+              "memory_pressure",
+              "node_drain"
+            ],
             "type": "string"
           },
           "sandbox_id": {
@@ -2839,6 +3000,15 @@
               "unknown"
             ],
             "type": "string"
+          },
+          "tier": {
+            "description": "Optional sleep-tier fields carried by a driver-initiated demotion. A demotion\nis announced twice: DemotionState in_progress (tier and generation unchanged)\nand later committed (new tier and generation). Reason is memory_pressure or\nnode_drain.",
+            "enum": [
+              "hot",
+              "warm",
+              "cold"
+            ],
+            "type": "string"
           }
         },
         "required": [
@@ -2846,6 +3016,122 @@
           "state",
           "observed_at"
         ],
+        "type": "object"
+      },
+      "SleepTierAdvert": {
+        "description": "SleepTierAdvert describes one sleep tier a driver implements.",
+        "properties": {
+          "held_disk_bytes_per_gib": {
+            "type": "integer"
+          },
+          "held_memory_bytes_per_gib": {
+            "type": "integer"
+          },
+          "measured_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "resume_p50_ms": {
+            "type": "number"
+          },
+          "resume_p95_ms": {
+            "type": "number"
+          },
+          "sample_count": {
+            "type": "integer"
+          },
+          "standby": {
+            "$ref": "#/components/schemas/StandbyAdvert",
+            "description": "warm only"
+          },
+          "survives": {
+            "enum": [
+              "driver_restart",
+              "node_reboot",
+              "node_loss"
+            ],
+            "type": "string"
+          },
+          "suspend_p50_ms": {
+            "type": "number"
+          },
+          "tier": {
+            "enum": [
+              "hot",
+              "warm",
+              "cold"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "tier"
+        ],
+        "type": "object"
+      },
+      "SleepTiersCapability": {
+        "description": "SleepTiersCapability is the optional capabilities.sleep_tiers object.",
+        "properties": {
+          "clock_resync": {
+            "type": "boolean"
+          },
+          "demote_without_resume": {
+            "type": "boolean"
+          },
+          "fsck_recovery": {
+            "type": "boolean"
+          },
+          "reports_held_cost": {
+            "type": "boolean"
+          },
+          "reports_placement": {
+            "type": "boolean"
+          },
+          "tiers": {
+            "items": {
+              "$ref": "#/components/schemas/SleepTierAdvert"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "tiers"
+        ],
+        "type": "object"
+      },
+      "StandbyAdvert": {
+        "description": "StandbyAdvert describes the driver's warm standby-slot pool.",
+        "properties": {
+          "replenish_p50_ms": {
+            "type": "number"
+          },
+          "slots_per_node": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "slots_per_node"
+        ],
+        "type": "object"
+      },
+      "StateErrorData": {
+        "description": "StateErrorData is the structured data payload of STATE_LOST, STATE_CORRUPT, and STATE_UNCLEAN errors.",
+        "properties": {
+          "detail": {
+            "type": "string"
+          },
+          "filesystem_generation_id": {
+            "type": "string"
+          },
+          "tier": {
+            "enum": [
+              "hot",
+              "warm",
+              "cold"
+            ],
+            "type": "string"
+          }
+        },
         "type": "object"
       },
       "StatusSandboxReq": {
@@ -2874,6 +3160,25 @@
           "attestation": {
             "$ref": "#/components/schemas/Attestation"
           },
+          "demotion_started_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "demotion_state": {
+            "enum": [
+              "in_progress",
+              "committed"
+            ],
+            "type": "string"
+          },
+          "demotion_target_tier": {
+            "enum": [
+              "hot",
+              "warm",
+              "cold"
+            ],
+            "type": "string"
+          },
           "detail": {
             "type": "string"
           },
@@ -2886,12 +3191,27 @@
               "null"
             ]
           },
+          "filesystem_generation_id": {
+            "type": "string"
+          },
+          "held_disk_bytes": {
+            "type": "integer"
+          },
+          "held_memory_bytes": {
+            "type": "integer"
+          },
           "observed_at": {
             "format": "date-time",
             "type": "string"
           },
+          "placement_key": {
+            "type": "string"
+          },
           "sandbox_id": {
             "type": "string"
+          },
+          "standby_slots_free": {
+            "type": "integer"
           },
           "state": {
             "enum": [
@@ -2900,6 +3220,15 @@
               "crashed",
               "suspended",
               "unknown"
+            ],
+            "type": "string"
+          },
+          "tier": {
+            "description": "Optional sleep-tier fields. The held_* values are valid for running sandboxes\ntoo (a warm copy-on-write resume keeps the snapshot file mapped).",
+            "enum": [
+              "hot",
+              "warm",
+              "cold"
             ],
             "type": "string"
           }
@@ -2972,6 +3301,15 @@
         "properties": {
           "sandbox_id": {
             "type": "string"
+          },
+          "tier": {
+            "description": "Tier is the requested sleep tier (hot, warm, or cold). Empty means \"driver\ndefault\", which is what a pre-tier client sends. On an already suspended\nsandbox a lower tier requests demotion.",
+            "enum": [
+              "hot",
+              "warm",
+              "cold"
+            ],
+            "type": "string"
           }
         },
         "required": [
@@ -2982,8 +3320,23 @@
       "SuspendSandboxResp": {
         "description": "SuspendSandboxResp reports post-suspend state.",
         "properties": {
+          "filesystem_generation_id": {
+            "type": "string"
+          },
+          "held_disk_bytes": {
+            "type": "integer"
+          },
+          "held_memory_bytes": {
+            "type": "integer"
+          },
+          "placement_key": {
+            "type": "string"
+          },
           "sandbox_id": {
             "type": "string"
+          },
+          "standby_slots_free": {
+            "type": "integer"
           },
           "state": {
             "enum": [
@@ -2992,6 +3345,15 @@
               "crashed",
               "suspended",
               "unknown"
+            ],
+            "type": "string"
+          },
+          "tier": {
+            "description": "Optional sleep-tier fields. Tier is the tier actually entered and must equal\na non-empty request tier.",
+            "enum": [
+              "hot",
+              "warm",
+              "cold"
             ],
             "type": "string"
           }
@@ -3183,6 +3545,18 @@
       "SecretRejected": {
         "code": -32007,
         "message": "forbidden credential environment variable rejected"
+      },
+      "StateCorrupt": {
+        "code": -32010,
+        "message": "sandbox suspended state corrupt"
+      },
+      "StateLost": {
+        "code": -32009,
+        "message": "sandbox suspended state lost"
+      },
+      "StateUnclean": {
+        "code": -32011,
+        "message": "sandbox filesystem not cleanly sealed"
       },
       "Timeout": {
         "code": -32008,
@@ -3395,9 +3769,37 @@
     },
     {
       "name": "sandbox.state",
-      "summary": "Authoritative sandbox state transition.",
+      "summary": "Authoritative sandbox state transition, including announced driver-initiated sleep-tier demotion.",
       "paramStructure": "by-name",
       "params": [
+        {
+          "name": "demotion_started_at",
+          "schema": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        {
+          "name": "demotion_state",
+          "schema": {
+            "enum": [
+              "in_progress",
+              "committed"
+            ],
+            "type": "string"
+          }
+        },
+        {
+          "name": "demotion_target_tier",
+          "schema": {
+            "enum": [
+              "hot",
+              "warm",
+              "cold"
+            ],
+            "type": "string"
+          }
+        },
         {
           "name": "detail",
           "schema": {
@@ -3414,10 +3816,44 @@
           }
         },
         {
+          "name": "filesystem_generation_id",
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "held_disk_bytes",
+          "schema": {
+            "type": "integer"
+          }
+        },
+        {
+          "name": "held_memory_bytes",
+          "schema": {
+            "type": "integer"
+          }
+        },
+        {
           "name": "observed_at",
           "required": true,
           "schema": {
             "format": "date-time",
+            "type": "string"
+          }
+        },
+        {
+          "name": "placement_key",
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "reason",
+          "schema": {
+            "enum": [
+              "memory_pressure",
+              "node_drain"
+            ],
             "type": "string"
           }
         },
@@ -3438,6 +3874,18 @@
               "crashed",
               "suspended",
               "unknown"
+            ],
+            "type": "string"
+          }
+        },
+        {
+          "name": "tier",
+          "schema": {
+            "description": "Optional sleep-tier fields carried by a driver-initiated demotion. A demotion\nis announced twice: DemotionState in_progress (tier and generation unchanged)\nand later committed (new tier and generation). Reason is memory_pressure or\nnode_drain.",
+            "enum": [
+              "hot",
+              "warm",
+              "cold"
             ],
             "type": "string"
           }

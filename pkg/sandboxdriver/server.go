@@ -365,6 +365,8 @@ func (s *Server) dispatch(ctx context.Context, msg WireMessage, notify Notifier)
 		resp, err := s.handler.Handshake(ctx, req)
 		if err == nil {
 			capsCopy := resp.Capabilities
+			// Deep-copy so the server never shares mutable state with the handler.
+			capsCopy.SleepTiers = cloneSleepTiersCapability(resp.Capabilities.SleepTiers)
 			if resp.Capabilities.GitWorkspace != nil {
 				capsCopy.GitWorkspace = BoolPtr(*resp.Capabilities.GitWorkspace)
 			}
@@ -432,12 +434,27 @@ func (s *Server) dispatch(ctx context.Context, msg WireMessage, notify Notifier)
 		if perr != nil {
 			return nil, perr
 		}
+		if err := ValidateSuspendReq(req); err != nil {
+			return nil, err
+		}
+		if req.Tier != "" {
+			s.capsMu.RLock()
+			caps := s.handshakeCaps
+			s.capsMu.RUnlock()
+			// A tier the driver did not advertise is refused, never substituted.
+			if caps == nil || !caps.SleepTiers.Advertises(req.Tier) {
+				return nil, fmt.Errorf("%w: sleep tier %q is not advertised", ErrNotSupported, req.Tier)
+			}
+		}
 		return s.handler.SuspendSandbox(ctx, req)
 
 	case MethodSandboxResume:
 		req, perr := decodeParams[ResumeSandboxReq](msg.Params)
 		if perr != nil {
 			return nil, perr
+		}
+		if err := ValidateResumeReq(req); err != nil {
+			return nil, err
 		}
 		return s.handler.ResumeSandbox(ctx, req)
 

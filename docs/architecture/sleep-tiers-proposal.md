@@ -95,6 +95,11 @@ sandbox.resume
 | `held_memory_bytes`, `held_disk_bytes` | What this suspended sandbox costs the node right now. | Feeds the hot cap (4.3) and the harness (section 7). Zero is a valid answer (`cold` holds no node memory). |
 | `allow_fsck_recovery` | Opt-in permission to repair an uncleanly shut down filesystem during resume. | Default `false`. Without it the driver must return `STATE_UNCLEAN` and change nothing (3.3). |
 | `recovered_from_unclean_shutdown` | The resume succeeded only after a repair. | When `true`, `filesystem_generation_id` is a **new** generation (the repaired one). |
+| `clock_resynced`, `clock_residual_skew_us` (resume response) | Driver attestation that the guest clock was stepped and verified before `running`, and the residual it measured (provider requirement P0.4). | Informational; Zone 1 still probes the clock itself. |
+| `placement_key`, `standby_slot_used` (resume response) | The placement the sandbox restored on, and whether it woke into a standby slot. | Lets Zone 1 see a restore that landed on a different placement than recorded. |
+| `held_memory_bytes`, `held_disk_bytes` (status and list, running sandboxes) | Valid for **running** sandboxes too. | After a `warm` `copyonwrite` resume the snapshot file stays privately mapped for the life of the running guest, so the sandbox still holds node disk. |
+| `demotion_state` (`in_progress` or `committed`), `demotion_target_tier`, `demotion_started_at` (status, list, `sandbox.state`) | A provider-initiated demotion is not instant (a `warm` to `cold` upload of an 8 GiB guest can take minutes). | The driver announces the start (`in_progress`, tier and generation unchanged, target strictly lower) and later the commit (`committed`, new tier equal to the target, new generation). Provider requirement P2.2 (1 s) is measured from the commit, not from the start of data movement. |
+| `held_memory_bytes`, `held_disk_bytes`, `placement_key` (`sandbox.state`) | Keeps the hot cap exact after a provider-initiated demotion. | No follow-up `sandbox.status` needed. |
 
 **Tier contracts a driver signs up to:**
 
@@ -147,6 +152,7 @@ capabilities.sleep_tiers = {
 | `demote_without_resume` | Whether `sandbox.suspend` with a lower tier is accepted on an already suspended sandbox (3.4). |
 | `fsck_recovery` | Whether `allow_fsck_recovery` is honoured. If `false`, `STATE_UNCLEAN` always leads to rehydrate. |
 | `tiers[].standby` | `warm` only: the driver's standby-slot pool (4.6). `slots_per_node` is the pool size per `placement_key`; `replenish_p50_ms` is how long a consumed slot takes to come back. Absent or `slots_per_node: 0` means every `warm` wake pays a fresh launcher start, and `yoke` does not treat that driver's `warm` as sub-second. |
+| `reports_placement`, `reports_held_cost` | The driver reports `placement_key` and the `held_*` values, so `yoke` can pick a byte cap or a count-only cap at handshake time instead of after the first suspend (4.3). |
 | `clock_resync` | The driver guarantees the guest wall clock is real time when it reports `running`. For `hot` this can be the VMM's own kvmclock behaviour (measured, 4.5). For `warm` it **must** be an explicit in-guest `CLOCK_REALTIME` step, verified before ready, because restore measurably leaves the clock wrong (3.1); advertising it means the driver passes the 60 s `warm` test criterion in 3.1. `yoke` refuses `hot` and `warm` on a driver that does not advertise it. |
 
 Advertised numbers are informational, in the same way `path_policy` is (`pkg/sandboxdriver/protocol.go:90-92`): a driver that lies about latency gets worse policy, not a correctness bug.

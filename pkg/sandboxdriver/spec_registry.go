@@ -91,7 +91,7 @@ var protocolMethods = []MethodSpec{
 		Summary:    "Suspend a running sandbox.",
 		ParamsType: SuspendSandboxReq{},
 		ResultType: SuspendSandboxResp{},
-		Errors:     []string{"InvalidParams", "NotSupported", "NotFound", "Internal"},
+		Errors:     []string{"InvalidParams", "NotSupported", "NotFound", "StateLost", "LimitExceeded", "Internal"},
 		Capability: "suspend_resume",
 	},
 	{
@@ -100,7 +100,7 @@ var protocolMethods = []MethodSpec{
 		Summary:    "Resume a suspended sandbox.",
 		ParamsType: ResumeSandboxReq{},
 		ResultType: ResumeSandboxResp{},
-		Errors:     []string{"InvalidParams", "NotSupported", "NotFound", "Internal"},
+		Errors:     []string{"InvalidParams", "NotSupported", "NotFound", "StateLost", "StateCorrupt", "StateUnclean", "Internal"},
 		Capability: "suspend_resume",
 	},
 	{
@@ -302,7 +302,7 @@ var protocolNotifications = []NotificationSpec{
 	{
 		Name:        NotifySandboxState,
 		Direction:   DirectionServerToClient,
-		Summary:     "Authoritative sandbox state transition.",
+		Summary:     "Authoritative sandbox state transition, including announced driver-initiated sleep-tier demotion.",
 		PayloadType: SandboxStateNotif{},
 		Capability:  "push_state",
 	},
@@ -328,6 +328,9 @@ var protocolErrors = []ErrorSpec{
 	{Code: ErrCodeLimitExceeded, Name: "LimitExceeded", Summary: ErrLimitExceeded.Error()},
 	{Code: ErrCodeSecretRejected, Name: "SecretRejected", Summary: ErrSecretRejected.Error()},
 	{Code: ErrCodeTimeout, Name: "Timeout", Summary: ErrTimeout.Error()},
+	{Code: ErrCodeStateLost, Name: "StateLost", Summary: ErrStateLost.Error()},
+	{Code: ErrCodeStateCorrupt, Name: "StateCorrupt", Summary: ErrStateCorrupt.Error()},
+	{Code: ErrCodeStateUnclean, Name: "StateUnclean", Summary: ErrStateUnclean.Error()},
 }
 
 // ProtocolMethods returns a defensive copy of the canonical RPC method registry

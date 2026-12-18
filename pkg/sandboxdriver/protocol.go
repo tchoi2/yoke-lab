@@ -140,6 +140,11 @@ const (
 	ErrCodeLimitExceeded         = -32006
 	ErrCodeSecretRejected        = -32007
 	ErrCodeTimeout               = -32008
+
+	// Sleep-tier typed state errors (additive to yoke.sandbox.driver/v1).
+	ErrCodeStateLost    = -32009
+	ErrCodeStateCorrupt = -32010
+	ErrCodeStateUnclean = -32011
 )
 
 // Sentinel errors returned by protocol helpers, clients, and servers.
@@ -170,6 +175,19 @@ var (
 
 	// ErrTimeout indicates a sandbox RPC operation (such as exec.run) exceeded its timeout.
 	ErrTimeout = errors.New("sandbox operation timed out")
+
+	// ErrStateLost indicates the suspended state for the expected generation no
+	// longer exists (node gone, snapshot consumed or evicted, or a different
+	// generation is stored). The driver must not create an empty sandbox instead.
+	ErrStateLost = errors.New("sandbox suspended state lost")
+
+	// ErrStateCorrupt indicates suspended state exists but failed the driver's
+	// integrity check; it must never be resumed.
+	ErrStateCorrupt = errors.New("sandbox suspended state corrupt")
+
+	// ErrStateUnclean indicates the filesystem was not cleanly sealed and resuming
+	// needs a repair pass that the request did not authorize.
+	ErrStateUnclean = errors.New("sandbox filesystem not cleanly sealed")
 
 	// ErrDriverLost indicates the driver subprocess exited or closed its RPC transport.
 	ErrDriverLost = errors.New("sandbox driver process lost")
@@ -217,6 +235,12 @@ func (e *RPCError) Unwrap() error {
 		return ErrSecretRejected
 	case ErrCodeTimeout:
 		return ErrTimeout
+	case ErrCodeStateLost:
+		return ErrStateLost
+	case ErrCodeStateCorrupt:
+		return ErrStateCorrupt
+	case ErrCodeStateUnclean:
+		return ErrStateUnclean
 	default:
 		return nil
 	}
@@ -231,7 +255,17 @@ func ErrorToRPC(err error) *RPCError {
 	if errors.As(err, &rpcErr) {
 		return rpcErr
 	}
+	var stErr *StateError
+	if errors.As(err, &stErr) {
+		return stateErrorToRPC(err, stErr)
+	}
 	switch {
+	case errors.Is(err, ErrStateLost):
+		return &RPCError{Code: ErrCodeStateLost, Message: err.Error()}
+	case errors.Is(err, ErrStateCorrupt):
+		return &RPCError{Code: ErrCodeStateCorrupt, Message: err.Error()}
+	case errors.Is(err, ErrStateUnclean):
+		return &RPCError{Code: ErrCodeStateUnclean, Message: err.Error()}
 	case errors.Is(err, ErrInvalidParams):
 		return &RPCError{Code: ErrCodeInvalidParams, Message: err.Error()}
 	case errors.Is(err, ErrUnsupportedVersion):
@@ -395,6 +429,11 @@ type Capabilities struct {
 	PathPolicy                string `json:"path_policy,omitempty"`
 	GitWorkspace              *bool  `json:"git_workspace,omitempty"`
 	EgressCredentialInjection bool   `json:"egress_credential_injection,omitempty"`
+
+	// SleepTiers advertises optional sleep-tier suspend/resume support. Nil (the
+	// field absent on the wire) means the driver supports no tier and behaves
+	// exactly as a pre-tier driver.
+	SleepTiers *SleepTiersCapability `json:"sleep_tiers,omitempty"`
 }
 
 // SupportsGitWorkspace reports whether the driver supports git workspace
@@ -512,6 +551,18 @@ type StatusSandboxResp struct {
 	ObservedAt      time.Time        `json:"observed_at"`
 	Attestation     *Attestation     `json:"attestation,omitempty"`
 	EffectiveEgress *EffectiveEgress `json:"effective_egress,omitempty"`
+
+	// Optional sleep-tier fields. The held_* values are valid for running sandboxes
+	// too (a warm copy-on-write resume keeps the snapshot file mapped).
+	SleepTier              string    `json:"tier,omitempty"`
+	FilesystemGenerationID string    `json:"filesystem_generation_id,omitempty"`
+	HeldMemoryBytes        int64     `json:"held_memory_bytes,omitempty"`
+	HeldDiskBytes          int64     `json:"held_disk_bytes,omitempty"`
+	PlacementKey           string    `json:"placement_key,omitempty"`
+	StandbySlotsFree       *int      `json:"standby_slots_free,omitempty"`
+	DemotionState          string    `json:"demotion_state,omitempty"`
+	DemotionTargetTier     string    `json:"demotion_target_tier,omitempty"`
+	DemotionStartedAt      time.Time `json:"demotion_started_at,omitempty,omitzero"`
 }
 
 // DestroySandboxReq tears down a remote sandbox cleanly (sandbox.destroy).
@@ -541,6 +592,17 @@ type ListedSandbox struct {
 	Status    string            `json:"status"`
 	CreatedAt time.Time         `json:"created_at"`
 	Labels    map[string]string `json:"labels,omitempty"`
+
+	// Optional sleep-tier fields (same meaning as on StatusSandboxResp).
+	SleepTier              string    `json:"tier,omitempty"`
+	FilesystemGenerationID string    `json:"filesystem_generation_id,omitempty"`
+	HeldMemoryBytes        int64     `json:"held_memory_bytes,omitempty"`
+	HeldDiskBytes          int64     `json:"held_disk_bytes,omitempty"`
+	PlacementKey           string    `json:"placement_key,omitempty"`
+	StandbySlotsFree       *int      `json:"standby_slots_free,omitempty"`
+	DemotionState          string    `json:"demotion_state,omitempty"`
+	DemotionTargetTier     string    `json:"demotion_target_tier,omitempty"`
+	DemotionStartedAt      time.Time `json:"demotion_started_at,omitempty,omitzero"`
 }
 
 // ListSandboxesResp returns remote sandboxes observed by sandbox.list.
@@ -551,23 +613,54 @@ type ListSandboxesResp struct {
 // SuspendSandboxReq requests suspending a sandbox (sandbox.suspend).
 type SuspendSandboxReq struct {
 	SandboxID string `json:"sandbox_id"`
+	// Tier is the requested sleep tier (hot, warm, or cold). Empty means "driver
+	// default", which is what a pre-tier client sends. On an already suspended
+	// sandbox a lower tier requests demotion.
+	Tier string `json:"tier,omitempty"`
 }
 
 // SuspendSandboxResp reports post-suspend state.
 type SuspendSandboxResp struct {
 	SandboxID string `json:"sandbox_id"`
 	State     string `json:"state"`
+
+	// Optional sleep-tier fields. Tier is the tier actually entered and must equal
+	// a non-empty request tier.
+	Tier                   string `json:"tier,omitempty"`
+	FilesystemGenerationID string `json:"filesystem_generation_id,omitempty"`
+	HeldMemoryBytes        int64  `json:"held_memory_bytes,omitempty"`
+	HeldDiskBytes          int64  `json:"held_disk_bytes,omitempty"`
+	PlacementKey           string `json:"placement_key,omitempty"`
+	StandbySlotsFree       *int   `json:"standby_slots_free,omitempty"`
 }
 
 // ResumeSandboxReq requests resuming a suspended sandbox (sandbox.resume).
 type ResumeSandboxReq struct {
 	SandboxID string `json:"sandbox_id"`
+	// ExpectedFilesystemGenerationID is the generation the caller recorded at
+	// suspend; it lets the driver fail fast with STATE_LOST. The caller still
+	// compares the returned generation itself.
+	ExpectedFilesystemGenerationID string `json:"expected_filesystem_generation_id,omitempty"`
+	// AllowFSCKRecovery is opt-in permission to repair an uncleanly sealed
+	// filesystem. Default false: the driver must return STATE_UNCLEAN and change
+	// nothing.
+	AllowFSCKRecovery bool `json:"allow_fsck_recovery,omitempty"`
 }
 
 // ResumeSandboxResp reports post-resume state.
 type ResumeSandboxResp struct {
 	SandboxID string `json:"sandbox_id"`
 	State     string `json:"state"`
+
+	// Optional sleep-tier fields. ResumedFromTier may be lower than the tier last
+	// requested (demotion) and never higher.
+	ResumedFromTier              string `json:"resumed_from_tier,omitempty"`
+	FilesystemGenerationID       string `json:"filesystem_generation_id,omitempty"`
+	RecoveredFromUncleanShutdown bool   `json:"recovered_from_unclean_shutdown,omitempty"`
+	ClockResynced                *bool  `json:"clock_resynced,omitempty"`
+	ClockResidualSkewUs          *int64 `json:"clock_residual_skew_us,omitempty"`
+	PlacementKey                 string `json:"placement_key,omitempty"`
+	StandbySlotUsed              *bool  `json:"standby_slot_used,omitempty"`
 }
 
 // ExecRunReq executes a bounded command inside a sandbox (exec.run).
@@ -809,6 +902,20 @@ type SandboxStateNotif struct {
 	ExitCode   *int      `json:"exit_code,omitempty"`
 	Detail     string    `json:"detail,omitempty"`
 	ObservedAt time.Time `json:"observed_at"`
+
+	// Optional sleep-tier fields carried by a driver-initiated demotion. A demotion
+	// is announced twice: DemotionState in_progress (tier and generation unchanged)
+	// and later committed (new tier and generation). Reason is memory_pressure or
+	// node_drain.
+	SleepTier              string    `json:"tier,omitempty"`
+	FilesystemGenerationID string    `json:"filesystem_generation_id,omitempty"`
+	Reason                 string    `json:"reason,omitempty"`
+	PlacementKey           string    `json:"placement_key,omitempty"`
+	HeldMemoryBytes        int64     `json:"held_memory_bytes,omitempty"`
+	HeldDiskBytes          int64     `json:"held_disk_bytes,omitempty"`
+	DemotionState          string    `json:"demotion_state,omitempty"`
+	DemotionTargetTier     string    `json:"demotion_target_tier,omitempty"`
+	DemotionStartedAt      time.Time `json:"demotion_started_at,omitempty,omitzero"`
 }
 
 // KeepaliveReq is an application-level keepalive heartbeat (stream.keepalive).

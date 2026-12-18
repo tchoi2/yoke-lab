@@ -133,3 +133,90 @@ func TestOpenRPCCoversAllExportedWireStructsAndPosture(t *testing.T) {
 	}
 	walk("components.schemas", schemas)
 }
+
+func TestOpenRPCSleepTierSchemas(t *testing.T) {
+	repoRoot, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := GenerateOpenRPC(repoRoot)
+	if err != nil {
+		t.Fatalf("GenerateOpenRPC: %v", err)
+	}
+	var parsed struct {
+		Components struct {
+			Schemas map[string]struct {
+				Properties map[string]map[string]any `json:"properties"`
+				Required   []string                  `json:"required"`
+			} `json:"schemas"`
+		} `json:"components"`
+	}
+	if err := json.Unmarshal(got, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	schemas := parsed.Components.Schemas
+
+	enumOf := func(schema, prop string) []any {
+		t.Helper()
+		sc, ok := schemas[schema]
+		if !ok {
+			t.Fatalf("schema %s missing", schema)
+		}
+		p, ok := sc.Properties[prop]
+		if !ok {
+			t.Fatalf("%s.%s missing", schema, prop)
+		}
+		e, _ := p["enum"].([]any)
+		return e
+	}
+	for _, c := range []struct {
+		schema, prop string
+		want         int
+	}{
+		{"SuspendSandboxReq", "tier", 3},
+		{"SuspendSandboxResp", "tier", 3},
+		{"ResumeSandboxResp", "resumed_from_tier", 3},
+		{"SleepTierAdvert", "tier", 3},
+		{"SleepTierAdvert", "survives", 3},
+		{"StatusSandboxResp", "demotion_state", 2},
+		{"ListedSandbox", "demotion_target_tier", 3},
+		{"SandboxStateNotif", "reason", 2},
+		{"SandboxStateNotif", "demotion_state", 2},
+		{"StateErrorData", "tier", 3},
+	} {
+		if n := len(enumOf(c.schema, c.prop)); n != c.want {
+			t.Errorf("%s.%s enum has %d values, want %d", c.schema, c.prop, n, c.want)
+		}
+	}
+
+	// Additive v1: every sleep-tier field is optional on every existing schema.
+	optional := map[string][]string{
+		"Capabilities":       {"sleep_tiers"},
+		"SuspendSandboxReq":  {"tier"},
+		"SuspendSandboxResp": {"tier", "filesystem_generation_id", "held_memory_bytes", "held_disk_bytes", "placement_key", "standby_slots_free"},
+		"ResumeSandboxReq":   {"expected_filesystem_generation_id", "allow_fsck_recovery"},
+		"ResumeSandboxResp":  {"resumed_from_tier", "filesystem_generation_id", "recovered_from_unclean_shutdown", "clock_resynced", "clock_residual_skew_us", "placement_key", "standby_slot_used"},
+		"StatusSandboxResp":  {"tier", "filesystem_generation_id", "held_memory_bytes", "held_disk_bytes", "placement_key", "standby_slots_free", "demotion_state", "demotion_target_tier", "demotion_started_at"},
+		"ListedSandbox":      {"tier", "filesystem_generation_id", "held_memory_bytes", "held_disk_bytes", "placement_key", "standby_slots_free", "demotion_state", "demotion_target_tier", "demotion_started_at"},
+		"SandboxStateNotif":  {"tier", "filesystem_generation_id", "reason", "placement_key", "held_memory_bytes", "held_disk_bytes", "demotion_state", "demotion_target_tier", "demotion_started_at"},
+	}
+	for schema, props := range optional {
+		sc, ok := schemas[schema]
+		if !ok {
+			t.Errorf("schema %s missing", schema)
+			continue
+		}
+		req := map[string]bool{}
+		for _, r := range sc.Required {
+			req[r] = true
+		}
+		for _, p := range props {
+			if _, ok := sc.Properties[p]; !ok {
+				t.Errorf("%s.%s missing from generated schema", schema, p)
+			}
+			if req[p] {
+				t.Errorf("%s.%s must be optional (additive v1)", schema, p)
+			}
+		}
+	}
+}
