@@ -6,7 +6,7 @@ status: active
 audience: eng
 scope: public
 drafted: 2026-12-07
-updated: 2026-12-16
+updated: 2026-12-18
 ---
 
 # `yoke` architecture overview
@@ -174,6 +174,7 @@ Every environment- or organization-specific integration sits behind one of six n
 | [local-jail-i2.md](./local-jail-i2.md) | Active - Zones 1-3 | Linux `I2` `bwrap` + Landlock + seccomp + cgroup v2 + UDS `EgressBroker` architecture, fail-closed prerequisites, explicit limits, and conformance verification commands. |
 | [remote-sandbox-driver.md](./remote-sandbox-driver.md) | Active - Zones 1-3 | Published `yoke.sandbox.driver/v1` stdio JSON-RPC 2.0 driver protocol (`pkg/sandboxdriver`), fail-closed `I3`/`I4` remote provider, Zone 1 liveness supervision, zero-secret env boundary, and driver conformance suite. |
 | [sleep-tiers-proposal.md](./sleep-tiers-proposal.md) | Proposal - Layer B, Zones 1-3 | Sub-second wake for remote agents: `hot` / `warm` / `cold` sleep tiers on `yoke.sandbox.driver/v1` suspend/resume, capability advertisement, filesystem generation checks, typed lost/corrupt/unclean errors, the policy ladder and per-node hot cap, and the stress-harness measurement plan. |
+| [sleep-tiers-implementation-plan.md](./sleep-tiers-implementation-plan.md) | Plan - Layer B, Zones 1-3 | PR-by-PR `yoke`-side implementation plan for the sleep tiers proposal, proven against the fake driver: twelve phases grouped into three provider deliveries (`hot` + `cold`, including the harness kept alive across `hot`; `warm` with a fresh launcher start; sub-second `warm`), the Zone 1 single-use generation fence, wake outcome classification, demotion policy, observability, and the stress-harness extension. |
 | [runtime-and-adapters.md](./runtime-and-adapters.md) | Target - Zones 1-3 | Mode A native engine (C4), Mode B `HarnessAdapter` (C1), long-lived `stream-json` pattern, `wsd` relay (C9), `ModelGateway` caching, Trajectory log (C6), delta usage (C8), Insights. |
 | [surfaces-and-seams.md](./surfaces-and-seams.md) | Target - Layers A & C | Contract C5 API & address grammar (`GET /v1/resolve/{ref}`), peer CLI/multiplexer surfaces, thin attach, Approval Bridge, one-way `TrackerLink` seam. |
 
