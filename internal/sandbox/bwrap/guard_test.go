@@ -70,6 +70,25 @@ func (l *logSink) joined() string {
 	return strings.Join(l.lines, "\n")
 }
 
+// waitForLog blocks until a logged line contains sub. Guard logs transition lines
+// after releasing its lock, so a state flip is visible before its log line is; tests
+// that assert on a transition log must wait for it rather than read the sink right
+// after waitForState returns.
+func (l *logSink) waitForLog(t *testing.T, sub string) string {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		logs := l.joined()
+		if strings.Contains(logs, sub) {
+			return logs
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("transition log never contained %q:\n%s", sub, logs)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func newTestGuard(t *testing.T, require string, inner sandbox.Provider, sink *logSink) *Guard {
 	t.Helper()
 	g, err := NewGuard(GuardConfig{
@@ -167,6 +186,8 @@ func TestGuardTransientProbeStaysFailClosedThenRecovers(t *testing.T) {
 	if _, launches := inner.counts(); launches != 1 {
 		t.Fatalf("inner launches = %d, want 1", launches)
 	}
+	// The VERIFIED line is logged after the state flips (outside the guard lock).
+	sink.waitForLog(t, "VERIFIED after background re-probe")
 	logs := sink.joined()
 	for _, want := range []string{"UNVERIFIED", "NOT downgrading to I1", "VERIFIED after background re-probe"} {
 		if !strings.Contains(logs, want) {
