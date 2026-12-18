@@ -19,6 +19,8 @@ the ARP control plane and `sandboxd` data plane on top of
   escape hatch for `proc.spawn` bidirectional non-PTY streaming (zero direct
   `net/http` or `gen/cpapi` imports).
 
+Sleep tier (suspend/resume) requirements for ARP: [`docs/sleep-tier-requirements.md`](docs/sleep-tier-requirements.md).
+
 ## Building
 
 Requires access to private `github.com/scaleapi/*` Go modules:
