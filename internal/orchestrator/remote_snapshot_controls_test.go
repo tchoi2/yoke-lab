@@ -23,6 +23,7 @@ import (
 )
 
 const wakeNoticeMarker = "[environment notice]"
+const wakeNoticeBlockOpen = `<yoke-notice kind="wake">`
 
 type snapshotControlsStack struct {
 	ds    *store.DaemonStore
@@ -104,8 +105,10 @@ func newSnapshotControlsStack(t *testing.T, specName, specTOML, probe string, wr
 				for _, m := range req.Messages {
 					for _, p := range m.Parts {
 						noticeCount += strings.Count(p.Text, wakeNoticeMarker)
-						// The notice must be its own message, never spliced into another body.
-						if strings.Contains(p.Text, wakeNoticeMarker) && !strings.HasPrefix(strings.TrimSpace(p.Text), wakeNoticeMarker) {
+						// The notice must be its own delimited block, never spliced into another body:
+						// it opens the text and the delimiter closes before any user text.
+						if strings.Contains(p.Text, wakeNoticeMarker) && (!strings.HasPrefix(strings.TrimSpace(p.Text), wakeNoticeBlockOpen+"\n"+wakeNoticeMarker) ||
+							!strings.Contains(p.Text, "</yoke-notice>")) {
 							s.mu.Lock()
 							s.splicedNotice = true
 							s.mu.Unlock()
@@ -286,6 +289,17 @@ setup_timeout = "30s"
 	s.mu.Unlock()
 	if spliced {
 		t.Fatalf("wake notice was spliced into another message body")
+	}
+
+	// The wake notice is recorded exactly once as its own structured entry, not as user text.
+	recorded, err := s.ds.ListAgentNotices(agentID, 10)
+	if err != nil || len(recorded) != 1 {
+		t.Fatalf("ListAgentNotices: want exactly 1 wake notice, got %d err=%v", len(recorded), err)
+	}
+	if n := recorded[0]; n.Kind != adapter.MessageKindEnvironmentNotice || n.Sender != "control_plane" ||
+		n.Subkind != "wake" || n.Tier != "cold" || !n.SnapshotRestored || !n.SetupRan ||
+		!strings.Contains(n.Text, wakeNoticeMarker) || n.TaskID == "" {
+		t.Fatalf("wake notice record has wrong structured fields: %+v", n)
 	}
 
 	evs := s.eventsOfType(orchestrator.EventTypeRemoteSetupScript)

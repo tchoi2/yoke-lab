@@ -1605,6 +1605,7 @@ type AgentLogsResponse struct {
 	LastStreamSeq    int64                            `json:"last_stream_seq,omitempty"`
 	Tasks            []store.Task                     `json:"tasks"`
 	Events           []store.AgentEvent               `json:"events,omitempty"`
+	Notices          []store.AgentNotice              `json:"notices,omitempty"`
 	Messages         []AgentLogMessage                `json:"messages,omitempty"`
 	TrajectoryEvents []store.TrajectoryEvent          `json:"trajectory_events,omitempty"`
 }
@@ -1929,6 +1930,22 @@ func ScrubLogSecrets(s string) string {
 	return redact.ScrubLogSecrets(s)
 }
 
+// RedactAgentNotices returns notices oldest-first with secrets scrubbed from every text field.
+func RedactAgentNotices(in []store.AgentNotice) []store.AgentNotice {
+	out := make([]store.AgentNotice, 0, len(in))
+	for i := len(in) - 1; i >= 0; i-- {
+		n := in[i]
+		n.Text = scrubLogSecrets(n.Text)
+		dirs := make([]string, len(n.IgnoredDirs))
+		for j, d := range n.IgnoredDirs {
+			dirs[j] = scrubLogSecrets(d)
+		}
+		n.IgnoredDirs = dirs
+		out = append(out, n)
+	}
+	return out
+}
+
 func scrubLogSecrets(s string) string {
 	return redact.ScrubLogSecrets(s)
 }
@@ -2014,11 +2031,21 @@ func (s *Server) handleAgentLogs(w http.ResponseWriter, r *http.Request) {
 	for i := range events {
 		events[i].Summary = scrubLogSecrets(events[i].Summary)
 	}
+	notices, nerr := s.mgr.DaemonStore().ListAgentNotices(id, tail)
+	if nerr != nil {
+		notices = nil
+	}
+	notices = RedactAgentNotices(notices)
 	// M1: fetch recent transcript/trajectory strictly by tail count (never compare SSE hub seq against session.db seq).
 	rawMsgs, rawTraj, _ := s.mgr.ReadAgentSessionTranscript(id, tail)
 	msgs := make([]AgentLogMessage, 0, len(rawMsgs))
 	for _, m := range rawMsgs {
-		txt := scrubLogSecrets(formatLogMessageText(m.Parts))
+		raw := formatLogMessageText(m.Parts)
+		if m.Role == "user" {
+			// Control-plane notices are reported via Notices, never inside a user message.
+			raw = adapter.StripNoticeBlocks(raw)
+		}
+		txt := scrubLogSecrets(raw)
 		if txt == "" {
 			continue
 		}
@@ -2057,6 +2084,7 @@ func (s *Server) handleAgentLogs(w http.ResponseWriter, r *http.Request) {
 		LastStreamSeq:    lastStreamSeq,
 		Tasks:            tasks,
 		Events:           events,
+		Notices:          notices,
 		Messages:         msgs,
 		TrajectoryEvents: traj,
 	})

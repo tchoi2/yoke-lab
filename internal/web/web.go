@@ -17,6 +17,7 @@ import (
 	"unicode"
 
 	"github.com/google/uuid"
+	"github.com/tchoi2/yoke/internal/adapter"
 	"github.com/tchoi2/yoke/internal/agentproc"
 	"github.com/tchoi2/yoke/internal/api"
 	"github.com/tchoi2/yoke/internal/authz"
@@ -506,8 +507,24 @@ type ToolCallView struct {
 	IsError    bool
 }
 
+// NoticeView is a control-plane notice rendered as a compact system chip, never a user bubble.
+type NoticeView struct {
+	Kind             string
+	Subkind          string
+	Sender           string
+	TaskID           string
+	CreatedAt        string
+	Label            string // one-line summary
+	Text             string // full (redacted) text
+	Tier             string
+	SnapshotRestored bool
+	SetupRan         bool
+	IgnoredDirs      []string
+}
+
 type TranscriptBlock struct {
-	Kind            string // "user" | "summary" | "model"
+	Kind            string // "user" | "summary" | "model" | "notice"
+	Notice          *NoticeView
 	CreatedAt       string
 	RunID           string
 	UserTexts       []string
@@ -678,7 +695,10 @@ func oneLineThoughtPreview(s string) string {
 	return ""
 }
 
-func buildTranscript(msgs []store.Message, failedRuns map[string]string) []TranscriptBlock {
+// buildTranscript turns stored messages into display blocks. stripNotices removes yoke-emitted
+// <yoke-notice> blocks and is set only for managed-agent transcripts, the only place yoke
+// injects them; plain session messages are shown verbatim so user text is never hidden.
+func buildTranscript(msgs []store.Message, failedRuns map[string]string, stripNotices bool) []TranscriptBlock {
 	var blocks []TranscriptBlock
 	toolIdx := map[string]*struct{ bIdx, tIdx int }{}
 
@@ -719,6 +739,10 @@ func buildTranscript(msgs []store.Message, failedRuns map[string]string) []Trans
 					txt := p.Text
 					if idx := strings.LastIndex(txt, "</memory_reloaded>"); idx >= 0 {
 						txt = strings.TrimSpace(txt[idx+len("</memory_reloaded>"):])
+					}
+					// A control-plane notice delimiter must never leak into a user bubble.
+					if stripNotices {
+						txt = adapter.StripNoticeBlocks(txt)
 					}
 					if txt != "" {
 						userTexts = append(userTexts, txt)
@@ -887,6 +911,8 @@ type indexViewData struct {
 	ActiveAgent           *ManagedAgentView
 	AgentTranscript       []TranscriptBlock
 	AgentTasks            []store.Task
+	AgentNotices          []NoticeView
+	AgentTaskNotices      map[string][]NoticeView
 	Models                []provider.ModelSpec
 	ModelGroups           []ModelGroup
 	Templates             []templates.TemplateInfo
@@ -984,6 +1010,80 @@ func (s *Server) buildManagedAgentView(d store.AgentDetail) ManagedAgentView {
 		TotalCostUSD:    d.Agent.TotalCostUSD,
 		Detail:          d,
 	}
+}
+
+// noticeLabel is the one-line chip summary for a notice.
+func noticeLabel(n store.AgentNotice) string {
+	switch n.Kind {
+	case adapter.MessageKindEnvironmentNotice:
+		parts := []string{"Sandbox recreated"}
+		if n.Tier != "" {
+			parts[0] += " (" + n.Tier + " wake)"
+		}
+		if n.SnapshotRestored {
+			parts = append(parts, "snapshot restored")
+		}
+		if n.SetupRan {
+			parts = append(parts, "setup re-run")
+		}
+		if len(n.IgnoredDirs) > 0 {
+			parts = append(parts, pluralCount(len(n.IgnoredDirs), "dir", "dirs")+" not restored")
+		}
+		return strings.Join(parts, " - ")
+	case adapter.MessageKindRolloverNotice:
+		return "Session rolled over - prior context supplied as untrusted summary"
+	default:
+		return "System notice"
+	}
+}
+
+// buildNoticeViews converts stored notices (already redacted) into chip views, oldest first.
+func buildNoticeViews(notices []store.AgentNotice) []NoticeView {
+	notices = api.RedactAgentNotices(notices)
+	out := make([]NoticeView, 0, len(notices))
+	for _, n := range notices {
+		out = append(out, NoticeView{
+			Kind: n.Kind, Subkind: n.Subkind, Sender: n.Sender, TaskID: n.TaskID, CreatedAt: n.CreatedAt,
+			Label: noticeLabel(n), Text: n.Text, Tier: n.Tier, SnapshotRestored: n.SnapshotRestored,
+			SetupRan: n.SetupRan, IgnoredDirs: n.IgnoredDirs,
+		})
+	}
+	return out
+}
+
+func parseBlockTime(s string) (time.Time, bool) {
+	t, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(s))
+	return t, err == nil
+}
+
+// mergeNoticeBlocks interleaves notice chips into blocks chronologically: each notice goes
+// before the first block created strictly after it (notices are recorded just before the turn
+// they precede). Blocks with unparseable times keep their order; notices that fit nowhere
+// trail the transcript.
+func mergeNoticeBlocks(blocks []TranscriptBlock, notices []NoticeView) []TranscriptBlock {
+	if len(notices) == 0 {
+		return blocks
+	}
+	out := make([]TranscriptBlock, 0, len(blocks)+len(notices))
+	ni := 0
+	for _, b := range blocks {
+		bt, bok := parseBlockTime(b.CreatedAt)
+		for bok && ni < len(notices) {
+			nt, nok := parseBlockTime(notices[ni].CreatedAt)
+			if !nok || nt.After(bt) {
+				break
+			}
+			nv := notices[ni]
+			out = append(out, TranscriptBlock{Kind: "notice", Notice: &nv, CreatedAt: nv.CreatedAt})
+			ni++
+		}
+		out = append(out, b)
+	}
+	for ; ni < len(notices); ni++ {
+		nv := notices[ni]
+		out = append(out, TranscriptBlock{Kind: "notice", Notice: &nv, CreatedAt: nv.CreatedAt})
+	}
+	return out
 }
 
 func scrubTranscriptBlocks(blocks []TranscriptBlock) []TranscriptBlock {
@@ -1276,6 +1376,8 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		activeAgentID string
 		agentBlocks   []TranscriptBlock
 		agentTasks    []store.Task
+		agentNotices  []NoticeView
+		taskNotices   map[string][]NoticeView
 	)
 	if activeAgentRef != "" {
 		if s.apiSrv != nil {
@@ -1291,8 +1393,18 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 				activeAgent = &v
 				activeAgentID = agt.ID
 				activeID = ""
+				if ns, nerr := s.mgr.DaemonStore().ListAgentNotices(agt.ID, 50); nerr == nil {
+					agentNotices = buildNoticeViews(ns)
+				}
 				if rawMsgs, _, merr := s.mgr.ReadAgentSessionTranscript(agt.ID, 150); merr == nil {
-					agentBlocks = scrubTranscriptBlocks(buildTranscript(rawMsgs, nil))
+					agentBlocks = scrubTranscriptBlocks(buildTranscript(rawMsgs, nil, true))
+					if len(agentBlocks) > 0 {
+						agentBlocks = mergeNoticeBlocks(agentBlocks, agentNotices)
+					}
+				}
+				taskNotices = map[string][]NoticeView{}
+				for _, nv := range agentNotices {
+					taskNotices[nv.TaskID] = append(taskNotices[nv.TaskID], nv)
 				}
 				if tasks, terr := s.mgr.ListTasks(store.TaskFilter{AgentID: agt.ID, Limit: 25}); terr == nil {
 					agentTasks = scrubAgentTasks(store.SortTasksChronological(tasks))
@@ -1348,6 +1460,8 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		ActiveAgent:           activeAgent,
 		AgentTranscript:       agentBlocks,
 		AgentTasks:            agentTasks,
+		AgentNotices:          agentNotices,
+		AgentTaskNotices:      taskNotices,
 		Models:                models,
 		ModelGroups:           groupModelsByProvider(models),
 		Templates:             s.mgr.ListTemplates(),
@@ -1363,7 +1477,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	if activeID != "" {
 		if det, err := s.mgr.InspectSessionFull(activeID, 150); err == nil {
 			data.Details = &det
-			data.Transcript = buildTranscript(det.Messages, det.FailedRuns)
+			data.Transcript = buildTranscript(det.Messages, det.FailedRuns, false)
 		}
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")

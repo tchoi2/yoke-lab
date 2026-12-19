@@ -1,3 +1,18 @@
+{{define "noticeChip"}}<details class="msg-notice" data-notice-kind="{{.Kind}}">
+  <summary><span class="badge accent">system</span><span class="msg-notice-label">{{.Label}}</span></summary>
+  <div class="msg-notice-body">
+    <div class="msg-notice-text">{{.Text}}</div>
+    <dl class="msg-notice-meta">
+      <dt>kind</dt><dd>{{.Kind}}</dd>
+      <dt>sender</dt><dd>{{.Sender}}</dd>
+      {{if .Tier}}<dt>tier</dt><dd>{{.Tier}}</dd>{{end}}
+      <dt>snapshot_restored</dt><dd>{{.SnapshotRestored}}</dd>
+      <dt>setup_ran</dt><dd>{{.SetupRan}}</dd>
+      {{if .IgnoredDirs}}<dt>ignored_dirs</dt><dd>{{range $i, $d := .IgnoredDirs}}{{if $i}}, {{end}}{{$d}}{{end}}</dd>{{end}}
+      {{if .CreatedAt}}<dt>at</dt><dd>{{.CreatedAt}}</dd>{{end}}
+    </dl>
+  </div>
+</details>{{end}}
 <!DOCTYPE html>
 <html lang="en" data-theme="light">
 <head>
@@ -494,6 +509,26 @@
       border-left: 3px solid var(--accent);
       color: var(--muted);
     }
+    .msg-notice {
+      align-self: center;
+      max-width: 92%;
+      border: 1px dashed var(--border-strong);
+      border-radius: 999px;
+      padding: 3px 12px;
+      font-size: 12px;
+      color: var(--muted);
+      background: var(--panel);
+    }
+    .msg-notice[open] { border-radius: 12px; padding: 6px 12px 10px; }
+    .msg-notice > summary { cursor: pointer; display: flex; align-items: center; gap: 8px; list-style: none; }
+    .msg-notice > summary::-webkit-details-marker { display: none; }
+    .msg-notice-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .msg-notice[open] .msg-notice-label { white-space: normal; }
+    .msg-notice-body { margin-top: 8px; }
+    .msg-notice-text { white-space: pre-wrap; word-break: break-word; line-height: 1.5; }
+    .msg-notice-meta { display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px; margin: 8px 0 0; font-size: 11px; color: var(--faint); }
+    .msg-notice-meta dt { font-weight: 600; }
+    .msg-notice-meta dd { margin: 0; }
     .msg-summary {
       background: var(--accent-soft);
       border: 1px solid var(--border);
@@ -2053,6 +2088,8 @@
                 {{range .UserTexts}}
                   <div class="msg-user">{{.}}</div>
                 {{end}}
+              {{else if eq .Kind "notice"}}
+                {{template "noticeChip" .Notice}}
               {{else if eq .Kind "model"}}
                 {{range .ModelTexts}}
                   <div class="msg-assistant"><div class="md-content">{{.}}</div></div>
@@ -2061,6 +2098,7 @@
             {{end}}
           {{else if .AgentTasks}}
             {{range .AgentTasks}}
+              {{range (index $.AgentTaskNotices .ID)}}{{template "noticeChip" .}}{{end}}
               {{if .Prompt}}<div class="msg-user">{{.Prompt}}</div>{{end}}
               {{if .Report}}<div class="msg-assistant"><div class="md-content">{{.Report}}</div></div>{{end}}
             {{end}}

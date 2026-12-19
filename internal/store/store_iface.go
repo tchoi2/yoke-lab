@@ -135,6 +135,8 @@ type Store interface {
 	RecordAgentEvent(agentID, kind, summary string, now time.Time) (AgentEvent, error)
 	RecordAgentEventWithActor(agentID, kind, summary, actorPrincipal string, now time.Time) (AgentEvent, error)
 	ListAgentEvents(agentID string, limit int) ([]AgentEvent, error)
+	RecordAgentNotice(n AgentNotice, now time.Time) (AgentNotice, bool, error)
+	ListAgentNotices(agentID string, limit int) ([]AgentNotice, error)
 	AcquireAgentHold(fence LeaderFence, hold AgentHold, now time.Time) (AgentHold, error)
 	HeartbeatAgentHold(fence LeaderFence, agentID, holdID string, childPID int, childStartTime uint64, now time.Time) (AgentHold, error)
 	ReleaseAgentHold(fence LeaderFence, agentID, holdID string, now time.Time) (AgentHold, bool, error)

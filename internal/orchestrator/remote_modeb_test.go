@@ -106,6 +106,11 @@ while True:
 
     interrupted = False
     prompt = frame.get("message", {}).get("content", "")
+    content_blocks = 0
+    if isinstance(prompt, list):
+        # stream-json accepts a content-block array; a control-plane notice arrives as its own block.
+        content_blocks = len(prompt)
+        prompt = "\n".join(b.get("text", "") for b in prompt if isinstance(b, dict) and b.get("type") == "text")
     prior = []
     if os.path.exists(sess_file):
         with open(sess_file, "r") as sf:
@@ -121,6 +126,10 @@ while True:
     reply_parts = []
     if resumed and prior:
         reply_parts.append("RESUMED_PRIOR=" + "|".join(p.get("text", "") for p in prior))
+    if content_blocks:
+        reply_parts.append("CONTENT_BLOCKS=%d" % content_blocks)
+        if prompt.startswith('<yoke-notice kind="wake">'):
+            reply_parts.append("NOTICE_BLOCK_FIRST")
 
     if "PLANT_HOSTILE_HOME" in prompt:
         def _plant(rel, content, mode=0o600):
@@ -3055,6 +3064,11 @@ func TestRemoteModeB_ClaudeHarnessHomeAllowlistAndBeforeStartScrub(t *testing.T)
 		}
 		if !strings.Contains(tasks[0].Report, "CODEWORD_ZEPHYR_88") {
 			t.Fatalf("turn 2 failed to resume Turn 1 codeword: %q", tasks[0].Report)
+		}
+		// The wake notice reaches the claude-code harness as its own content block ahead of
+		// the user block (two blocks), not spliced into the user text.
+		if !strings.Contains(tasks[0].Report, "CONTENT_BLOCKS=2") || !strings.Contains(tasks[0].Report, "NOTICE_BLOCK_FIRST") {
+			t.Fatalf("wake notice must be a separate leading content block: %q", tasks[0].Report)
 		}
 		if !strings.Contains(tasks[0].Report, "HOSTILE_CLEAN") || strings.Contains(tasks[0].Report, "HOSTILE_FOUND=") {
 			t.Fatalf("planted hostile files survived sleep/wake into sandbox 2: %q", tasks[0].Report)

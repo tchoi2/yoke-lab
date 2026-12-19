@@ -1899,20 +1899,7 @@ func resolveSessionKey(sessionKey, nativeSID, sessionID, agentID string) string 
 }
 
 func coalescePrompt(req adapter.RunTaskReq) string {
-	var parts []string
-	if strings.TrimSpace(req.Prompt) != "" {
-		parts = append(parts, req.Prompt)
-	}
-	if len(req.InboxBatch) == 1 && len(parts) == 0 {
-		return req.InboxBatch[0].Body
-	}
-	for i, msg := range req.InboxBatch {
-		if strings.TrimSpace(msg.Body) == "" {
-			continue
-		}
-		parts = append(parts, fmt.Sprintf("[%d] %s", i+1, msg.Body))
-	}
-	return strings.Join(parts, "\n")
+	return adapter.CoalescePrompt(req)
 }
 
 func inferProviderFromModel(model string) string {

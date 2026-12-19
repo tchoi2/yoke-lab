@@ -107,6 +107,10 @@ type InboxMessage struct {
 	Body           string          `json:"body"`
 	IdempotencyKey string          `json:"idempotency_key,omitempty"`
 	DedupeKey      string          `json:"dedupe_key,omitempty"`
+	// Kind is empty for user/peer messages and MessageKind* for control-plane notices.
+	Kind string `json:"kind,omitempty"`
+	// Notice carries the structured fields of a control-plane notice (Kind != "").
+	Notice *NoticeMeta `json:"notice,omitempty"`
 }
 
 // RunTaskReq starts one turn on an awake agent worker.

@@ -74,6 +74,25 @@ type AgentEvent struct {
 	CreatedAt      string `json:"created_at"`
 }
 
+// AgentNotice is a control-plane notice (sandbox wake, session rollover) recorded as its own
+// structured entry. It is never part of a user message.
+type AgentNotice struct {
+	ID               int64    `json:"id"`
+	AgentID          string   `json:"agent_id"`
+	NoticeKey        string   `json:"notice_key,omitempty"`
+	Kind             string   `json:"kind"`
+	Subkind          string   `json:"subkind,omitempty"`
+	Sender           string   `json:"sender"`
+	SessionID        string   `json:"session_id,omitempty"`
+	TaskID           string   `json:"task_id,omitempty"`
+	Text             string   `json:"text"`
+	Tier             string   `json:"tier,omitempty"`
+	SnapshotRestored bool     `json:"snapshot_restored"`
+	SetupRan         bool     `json:"setup_ran"`
+	IgnoredDirs      []string `json:"ignored_dirs"`
+	CreatedAt        string   `json:"created_at"`
+}
+
 const (
 	AgentOriginManaged  = "managed"
 	AgentOriginExternal = "external"

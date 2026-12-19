@@ -103,3 +103,32 @@ func TestWireEncoders(t *testing.T) {
 		t.Fatalf("unexpected deny response: %s", string(denyBytes))
 	}
 }
+
+func TestEncodeUserMessageBlocksSendsNoticeAsSeparateContentBlock(t *testing.T) {
+	notice := adapter.RenderNoticeBlock("wake", "recreated")
+	b, err := EncodeUserMessageBlocks([]string{notice, "do the thing"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Type    string `json:"type"`
+		Message struct {
+			Role    string `json:"role"`
+			Content []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"message"`
+	}
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatalf("not a content-block array: %v (%s)", err, b)
+	}
+	c := got.Message.Content
+	if got.Type != "user" || len(c) != 2 || c[0].Type != "text" || c[0].Text != notice || c[1].Text != "do the thing" {
+		t.Fatalf("notice must be its own text block ahead of the user block: %s", b)
+	}
+	single, err := EncodeUserMessageBlocks([]string{"plain"})
+	if err != nil || !strings.Contains(string(single), `"content":"plain"`) {
+		t.Fatalf("a single block keeps the string form: %s err=%v", single, err)
+	}
+}

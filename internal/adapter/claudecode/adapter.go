@@ -698,20 +698,7 @@ func (a *Adapter) removeWorker(w *worker) {
 }
 
 func coalescePrompt(req adapter.RunTaskReq) string {
-	var parts []string
-	if strings.TrimSpace(req.Prompt) != "" {
-		parts = append(parts, req.Prompt)
-	}
-	if len(req.InboxBatch) == 1 && len(parts) == 0 {
-		return req.InboxBatch[0].Body
-	}
-	for i, msg := range req.InboxBatch {
-		if strings.TrimSpace(msg.Body) == "" {
-			continue
-		}
-		parts = append(parts, fmt.Sprintf("[%d] %s", i+1, msg.Body))
-	}
-	return strings.Join(parts, "\n")
+	return adapter.CoalescePrompt(req)
 }
 
 // RunTask executes one turn on an awake worker, streaming normalized C6 events and C8 usage.
@@ -775,7 +762,7 @@ func (a *Adapter) RunTask(ctx context.Context, req adapter.RunTaskReq, sink adap
 		})
 	}
 
-	frameBytes, err := EncodeUserMessage(prompt)
+	frameBytes, err := EncodeUserMessageBlocks(adapter.PromptBlocks(req))
 	if err != nil {
 		w.clearTurnIfMatches(turn)
 		return adapter.TaskOutcome{Status: adapter.TaskFailed, TurnSeq: turnSeq, NativeSessionID: nativeSID, Error: err.Error()}, err
@@ -1795,8 +1782,14 @@ func (w *worker) handleUser(wf WireFrame) {
 	}
 	var blocks []ContentBlock
 	if json.Unmarshal(uf.Message.Content, &blocks) == nil && len(blocks) > 0 {
+		var userText []string
+		sawToolResult := false
 		for _, b := range blocks {
+			if b.Type == "text" {
+				userText = append(userText, b.Text)
+			}
 			if b.Type == "tool_result" {
+				sawToolResult = true
 				sink.EmitEvent(adapter.Event{
 					SchemaVersion: adapter.SchemaVersionC6,
 					Timestamp:     w.adapter.now(),
@@ -1816,6 +1809,13 @@ func (w *worker) handleUser(wf WireFrame) {
 					},
 					RawPayload: wf.Raw,
 				})
+			}
+		}
+		if !sawToolResult {
+			// A user echo delivered as content blocks (a control-plane notice block plus the user
+			// block): report only the user's text, never the notice delimiter.
+			if joined := adapter.StripNoticeBlocks(strings.Join(userText, "\n")); strings.TrimSpace(joined) != "" {
+				w.emitMessageReceived(sink, taskID, sessionID, nativeSID, turnSeq, wf, joined)
 			}
 		}
 		return
@@ -1838,6 +1838,24 @@ func (w *worker) handleUser(wf WireFrame) {
 			RawPayload:    wf.Raw,
 		})
 	}
+}
+
+func (w *worker) emitMessageReceived(sink adapter.EventSink, taskID, sessionID, nativeSID string, turnSeq int, wf WireFrame, content string) {
+	sink.EmitEvent(adapter.Event{
+		SchemaVersion: adapter.SchemaVersionC6,
+		Timestamp:     w.adapter.now(),
+		Layer:         adapter.LayerTrajectory,
+		Type:          "message.received",
+		AgentID:       w.agentID,
+		TaskID:        taskID,
+		SessionID:     sessionID,
+		TurnSeq:       turnSeq,
+		Harness:       HarnessID,
+		NativeRef:     nativeSID,
+		Trusted:       true,
+		Payload:       map[string]any{"content": content},
+		RawPayload:    wf.Raw,
+	})
 }
 
 func (w *worker) handleControlRequest(wf WireFrame) {

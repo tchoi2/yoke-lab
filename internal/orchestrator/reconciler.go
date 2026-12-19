@@ -1268,24 +1268,29 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 		_, _ = o.ensureLocalWorkspaceAttached(ctx, curFence(), agent)
 	}
 
-	batch := make([]adapter.InboxMessage, 0, len(items)+1)
+	batch := make([]adapter.InboxMessage, 0, len(items)+2)
 	if plan.seedEnvelope != "" {
 		batch = append(batch, adapter.InboxMessage{
-			ID: "rollover:" + sessionID, SenderID: "control_plane",
+			ID: "rollover:" + sessionID, SenderID: adapter.NoticeSenderControlPlane,
 			Mode: adapter.ModeFollowUp, Urgency: adapter.UrgencyImmediate, Body: plan.seedEnvelope,
+			Kind:   adapter.MessageKindRolloverNotice,
+			Notice: &adapter.NoticeMeta{Subkind: adapter.NoticeSubkindRollover},
 		})
 	}
 	// One-shot wake notice, delivered as its own control_plane message (never spliced into a
 	// sender's body). It is peeked here and cleared only after RunTask has been invoked with it,
 	// so a turn that fails before dispatch does not lose it.
-	wakeNotice := ""
+	var wake pendingWakeNotice
 	if isRemote {
-		wakeNotice = o.peekWakeNotice(liveRemote)
+		wake = o.peekWakeNotice(liveRemote)
 	}
+	wakeNotice := wake.Text
 	if wakeNotice != "" {
+		meta := wake.Meta
 		batch = append(batch, adapter.InboxMessage{
-			ID: "wake-notice:" + sessionID, SenderID: "control_plane",
+			ID: "wake-notice:" + sessionID, SenderID: adapter.NoticeSenderControlPlane,
 			Mode: adapter.ModeFollowUp, Urgency: adapter.UrgencyImmediate, Body: wakeNotice,
+			Kind: adapter.MessageKindEnvironmentNotice, Notice: &meta,
 		})
 	}
 	var promptParts []string
@@ -1370,6 +1375,9 @@ func (o *Orchestrator) executeTurn(initialFence store.LeaderFence, agent store.A
 		priorCostUSD:    agent.TotalCostUSD,
 		onBudgetOverrun: func(_ string) { turnCancel() },
 	}
+	// Record each control-plane notice as its own structured entry (never as user text)
+	// before dispatch so it is visible while the turn runs; idempotent on a retried dispatch.
+	o.recordTurnNotices(agent.ID, sessionID, taskID, batch, wake.ID)
 	// Execute opaque turn; once started, failures NEVER auto-replay.
 	outcome, runErr := adp.RunTask(turnCtx, adapter.RunTaskReq{
 		AgentID: agent.ID, TaskID: taskID, SessionID: sessionID, InboxBatch: batch,

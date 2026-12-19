@@ -13,6 +13,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/tchoi2/yoke/internal/adapter"
 	"github.com/tchoi2/yoke/internal/config"
 	"github.com/tchoi2/yoke/internal/executor"
@@ -137,6 +139,10 @@ type liveRemoteSandbox struct {
 	// wakeNotice is the one-shot context notice delivered on the first turn after this
 	// sandbox was recreated from a workspace snapshot (guarded by Orchestrator.mu).
 	wakeNotice string
+	// wakeNoticeMeta is the structured form of wakeNotice (tier, snapshot_restored, ...).
+	wakeNoticeMeta adapter.NoticeMeta
+	// wakeNoticeID makes recording the delivered notice idempotent across a retried dispatch.
+	wakeNoticeID string
 }
 
 type remoteReapBackoff struct {
@@ -2259,14 +2265,18 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 		setupRan = ran
 		timing.mark(timingSetupScript)
 	}
-	wakeNotice := ""
+	wakeNotice, wakeNoticeMeta, wakeNoticeID := "", adapter.NoticeMeta{}, ""
 	if prepReh != nil {
 		wakeNotice = buildWakeNotice(snapshotIgnore, setupRan)
+		wakeNoticeMeta = buildWakeNoticeMeta(snapshotIgnore, setupRan)
+		wakeNoticeID = "wake:" + uuid.NewString()
 	}
 
 	remoteRef := firstNonEmpty(strings.TrimSpace(inst.RemoteRef), inst.SandboxID)
 	live := &liveRemoteSandbox{
 		wakeNotice:                  wakeNotice,
+		wakeNoticeMeta:              wakeNoticeMeta,
+		wakeNoticeID:                wakeNoticeID,
 		driverName:                  entry.name,
 		envID:                       env.ID,
 		workspaceID:                 env.WorkspaceID,

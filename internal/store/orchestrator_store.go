@@ -346,6 +346,27 @@ CREATE TABLE IF NOT EXISTS agent_events (
 );
 CREATE INDEX IF NOT EXISTS idx_agent_events_agent ON agent_events(agent_id, id DESC);
 
+-- agent_notices records control-plane notices (wake/environment, rollover) as their own
+-- structured entries, never as user text. notice_key makes a re-dispatched notice idempotent.
+CREATE TABLE IF NOT EXISTS agent_notices (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    agent_id          TEXT NOT NULL REFERENCES agents(id),
+    notice_key        TEXT NOT NULL,
+    kind              TEXT NOT NULL,
+    subkind           TEXT NOT NULL DEFAULT '',
+    sender            TEXT NOT NULL DEFAULT 'control_plane',
+    session_id        TEXT NOT NULL DEFAULT '',
+    task_id           TEXT NOT NULL DEFAULT '',
+    text              TEXT NOT NULL,
+    tier              TEXT NOT NULL DEFAULT '',
+    snapshot_restored INTEGER NOT NULL DEFAULT 0,
+    setup_ran         INTEGER NOT NULL DEFAULT 0,
+    ignored_dirs_json TEXT NOT NULL DEFAULT '[]',
+    created_at        TEXT NOT NULL,
+    UNIQUE(agent_id, notice_key)
+);
+CREATE INDEX IF NOT EXISTS idx_agent_notices_agent ON agent_notices(agent_id, id DESC);
+
 CREATE TABLE IF NOT EXISTS agy_conversation_guards (
     conversation_id     TEXT PRIMARY KEY,
     agent_id            TEXT NOT NULL DEFAULT '',
@@ -4097,6 +4118,97 @@ func (d *DaemonStore) ListAgentEvents(agentID string, limit int) ([]AgentEvent, 
 		out = append(out, ev)
 	}
 	return out, rows.Err()
+}
+
+// RecordAgentNotice persists a control-plane notice for n.AgentID. It is idempotent on
+// (agent_id, notice_key): a repeat returns the existing row with created=false.
+func (d *DaemonStore) RecordAgentNotice(n AgentNotice, now time.Time) (AgentNotice, bool, error) {
+	n.AgentID = strings.TrimSpace(n.AgentID)
+	n.Kind = strings.TrimSpace(n.Kind)
+	n.NoticeKey = strings.TrimSpace(n.NoticeKey)
+	if n.AgentID == "" || n.Kind == "" || strings.TrimSpace(n.Text) == "" {
+		return AgentNotice{}, false, fmt.Errorf("agent_id, kind, and text are required")
+	}
+	if n.NoticeKey == "" {
+		n.NoticeKey = n.Kind + ":" + n.SessionID + ":" + n.TaskID
+	}
+	if strings.TrimSpace(n.Sender) == "" {
+		n.Sender = "control_plane"
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	dirs := n.IgnoredDirs
+	if dirs == nil {
+		dirs = []string{}
+	}
+	dirsJSON, err := json.Marshal(dirs)
+	if err != nil {
+		return AgentNotice{}, false, err
+	}
+	res, err := d.db.Exec(`
+		INSERT OR IGNORE INTO agent_notices
+		  (agent_id, notice_key, kind, subkind, sender, session_id, task_id, text, tier,
+		   snapshot_restored, setup_ran, ignored_dirs_json, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		n.AgentID, n.NoticeKey, n.Kind, n.Subkind, n.Sender, n.SessionID, n.TaskID, n.Text, n.Tier,
+		boolToInt(n.SnapshotRestored), boolToInt(n.SetupRan), string(dirsJSON), formatLeaseTime(now))
+	if err != nil {
+		return AgentNotice{}, false, err
+	}
+	affected, _ := res.RowsAffected()
+	row := d.db.QueryRow(agentNoticeSelect+` WHERE agent_id = ? AND notice_key = ?`, n.AgentID, n.NoticeKey)
+	out, err := scanAgentNotice(row)
+	return out, affected > 0, err
+}
+
+// ListAgentNotices returns the most recent control-plane notices for agentID (newest first).
+func (d *DaemonStore) ListAgentNotices(agentID string, limit int) ([]AgentNotice, error) {
+	aid := strings.TrimSpace(agentID)
+	if aid == "" {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 50
+	}
+	rows, err := d.db.Query(agentNoticeSelect+` WHERE agent_id = ? ORDER BY id DESC LIMIT ?`, aid, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []AgentNotice{}
+	for rows.Next() {
+		n, err := scanAgentNotice(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	return out, rows.Err()
+}
+
+const agentNoticeSelect = `SELECT id, agent_id, notice_key, kind, subkind, sender, session_id, task_id, text, tier,
+	snapshot_restored, setup_ran, ignored_dirs_json, created_at FROM agent_notices`
+
+func scanAgentNotice(sc interface{ Scan(...any) error }) (AgentNotice, error) {
+	var n AgentNotice
+	var snap, setup int
+	var dirsJSON string
+	if err := sc.Scan(&n.ID, &n.AgentID, &n.NoticeKey, &n.Kind, &n.Subkind, &n.Sender, &n.SessionID, &n.TaskID,
+		&n.Text, &n.Tier, &snap, &setup, &dirsJSON, &n.CreatedAt); err != nil {
+		return AgentNotice{}, err
+	}
+	n.SnapshotRestored, n.SetupRan = snap != 0, setup != 0
+	n.IgnoredDirs = []string{}
+	_ = json.Unmarshal([]byte(dirsJSON), &n.IgnoredDirs)
+	return n, nil
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 const agentHoldSelectCols = `agent_id, hold_id, wrapper_pid, wrapper_start_time, child_pid, child_start_time, pid_ns_inode, native_session_id, workdir, ttl_seconds, held_at, heartbeat_at`

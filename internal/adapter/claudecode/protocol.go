@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 
 	"github.com/tchoi2/yoke/internal/adapter"
 )
@@ -211,6 +212,44 @@ func EncodeUserMessage(content string) ([]byte, error) {
 	}{
 		Type: "user",
 	}
+	payload.Message.Role = "user"
+	payload.Message.Content = content
+	b, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	return append(b, '\n'), nil
+}
+
+// EncodeUserMessageBlocks encodes a user NDJSON line whose content is one text content block
+// per entry in blocks (the stream-json input accepts the Anthropic content-block array), so a
+// control-plane notice reaches the model as its own block. A single block keeps the plain
+// string form.
+func EncodeUserMessageBlocks(blocks []string) ([]byte, error) {
+	var texts []string
+	for _, b := range blocks {
+		if strings.TrimSpace(b) != "" {
+			texts = append(texts, b)
+		}
+	}
+	if len(texts) <= 1 {
+		return EncodeUserMessage(strings.Join(texts, ""))
+	}
+	type textBlock struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	content := make([]textBlock, 0, len(texts))
+	for _, t := range texts {
+		content = append(content, textBlock{Type: "text", Text: t})
+	}
+	payload := struct {
+		Type    string `json:"type"`
+		Message struct {
+			Role    string      `json:"role"`
+			Content []textBlock `json:"content"`
+		} `json:"message"`
+	}{Type: "user"}
 	payload.Message.Role = "user"
 	payload.Message.Content = content
 	b, err := json.Marshal(payload)

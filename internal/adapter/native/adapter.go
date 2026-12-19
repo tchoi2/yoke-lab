@@ -776,16 +776,23 @@ func (a *Adapter) StartOrWake(ctx context.Context, req adapter.StartOrWakeReq) (
 }
 
 func buildPromptFromRunReq(req adapter.RunTaskReq) string {
-	var parts []string
+	var notices, parts []string
 	if p := strings.TrimSpace(req.Prompt); p != "" {
-		parts = append(parts, p)
+		parts = append(parts, adapter.NeutralizeNoticeTags(p))
 	}
 	for _, msg := range req.InboxBatch {
-		if b := strings.TrimSpace(msg.Body); b != "" {
-			parts = append(parts, b)
+		b := strings.TrimSpace(msg.Body)
+		if b == "" {
+			continue
 		}
+		if msg.IsNotice() {
+			// The engine takes one prompt string, so a notice is a clearly delimited prefix.
+			notices = append(notices, adapter.RenderNoticeBlock(msg.NoticeSubkind(), b))
+			continue
+		}
+		parts = append(parts, adapter.NeutralizeNoticeTags(b))
 	}
-	return strings.Join(parts, "\n\n")
+	return strings.Join(append(notices, parts...), "\n\n")
 }
 
 // RunTask executes one root turn on an awake Mode A worker, emitting C6 trajectory/lifecycle events

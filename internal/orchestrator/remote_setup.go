@@ -156,14 +156,34 @@ func buildWakeNotice(snapshotIgnore []string, setupRan bool) string {
 	return b.String()
 }
 
+// buildWakeNoticeMeta is the structured form of buildWakeNotice. A wake notice exists only
+// when the sandbox was recreated from a workspace snapshot, which is the "cold" wake tier.
+func buildWakeNoticeMeta(snapshotIgnore []string, setupRan bool) adapter.NoticeMeta {
+	dirs := append([]string(nil), snapshotIgnore...)
+	return adapter.NoticeMeta{
+		Subkind:          adapter.NoticeSubkindWake,
+		Tier:             adapter.NoticeTierCold,
+		SnapshotRestored: true,
+		SetupRan:         setupRan,
+		IgnoredDirs:      dirs,
+	}
+}
+
+// pendingWakeNotice is a wake notice peeked (not consumed) from a live remote sandbox.
+type pendingWakeNotice struct {
+	ID   string
+	Text string
+	Meta adapter.NoticeMeta
+}
+
 // peekWakeNotice returns the pending wake notice for lr without consuming it.
-func (o *Orchestrator) peekWakeNotice(lr *liveRemoteSandbox) string {
+func (o *Orchestrator) peekWakeNotice(lr *liveRemoteSandbox) pendingWakeNotice {
 	if lr == nil {
-		return ""
+		return pendingWakeNotice{}
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	return lr.wakeNotice
+	return pendingWakeNotice{ID: lr.wakeNoticeID, Text: lr.wakeNotice, Meta: lr.wakeNoticeMeta}
 }
 
 // clearWakeNotice clears the pending notice once it has been delivered to the harness.
@@ -378,4 +398,31 @@ func (o *Orchestrator) emitRemoteSetupTiming(agent store.Agent, driverName, sand
 		Trusted:       true,
 		Payload:       payload,
 	})
+}
+
+// recordTurnNotices persists every control-plane notice in batch as its own agent_notices
+// row (kind, sender=control_plane, structured tier/snapshot_restored/setup_ran/ignored_dirs).
+// It is best-effort: a store failure never blocks the turn. wakeID keys the wake notice so a
+// re-dispatched turn does not record it twice.
+func (o *Orchestrator) recordTurnNotices(agentID, sessionID, taskID string, batch []adapter.InboxMessage, wakeID string) {
+	for _, m := range batch {
+		if !m.IsNotice() || strings.TrimSpace(m.Body) == "" {
+			continue
+		}
+		n := store.AgentNotice{
+			AgentID: agentID, Kind: m.Kind, Subkind: m.NoticeSubkind(), Sender: firstNonEmpty(m.SenderID, adapter.NoticeSenderControlPlane),
+			SessionID: sessionID, TaskID: taskID, Text: m.Body,
+		}
+		if m.Notice != nil {
+			n.Tier, n.SnapshotRestored, n.SetupRan = m.Notice.Tier, m.Notice.SnapshotRestored, m.Notice.SetupRan
+			n.IgnoredDirs = m.Notice.IgnoredDirs
+		}
+		switch m.Kind {
+		case adapter.MessageKindEnvironmentNotice:
+			n.NoticeKey = firstNonEmpty(wakeID, "wake:"+sessionID+":"+taskID)
+		default:
+			n.NoticeKey = m.ID
+		}
+		_, _, _ = o.cfg.Store.RecordAgentNotice(n, o.now())
+	}
 }
