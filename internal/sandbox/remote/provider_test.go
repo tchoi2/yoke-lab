@@ -1,7 +1,9 @@
 package remote_test
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -527,4 +529,277 @@ func TestRemoteProvider_ExecutorInjectsGitSSLCAInfoFromEffectiveEgress(t *testin
 		}
 		_ = prov.DestroySandbox(ctx, sb.SandboxID)
 	})
+}
+
+// TestSuspendedSandboxReceivesNoOtherRPC enforces proposal 6.2(a): while a
+// sandbox is suspended, Provider MUST refuse every RPC other than
+// sandbox.status, sandbox.list, sandbox.destroy, demotion sandbox.suspend,
+// and sandbox.resume -- including calls through pre-vended RemoteExecutor and
+// ProcStream handles, and after detaching and reattaching to a suspended
+// sandbox. Verified directly against the fake driver's wire request log.
+func TestSuspendedSandboxReceivesNoOtherRPC(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	bin := buildFakeDriverBin(t)
+	reqLog := filepath.Join(t.TempDir(), "requests.jsonl")
+
+	prov, err := remote.NewProvider(remote.Config{
+		DriverBin: bin,
+		DriverArgs: []string{
+			"--isolation", "I3,I4",
+			"--attestation-source", "driver_probe",
+			"--request-log", reqLog,
+			"--sleep-tiers", "hot,cold",
+			"--sleep-demote-without-resume",
+			"--sleep-memory-bytes", "8388608",
+			"--sleep-placement-keys", "2",
+		},
+		MinIsolation:     "I3",
+		DisableKeepalive: true,
+		PollInterval:     time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("NewProvider: %v", err)
+	}
+	defer func() { _ = prov.Close() }()
+
+	type loggedRPC struct {
+		Method string          `json:"method"`
+		Params json.RawMessage `json:"params"`
+	}
+	readLog := func() []loggedRPC {
+		f, err := os.Open(reqLog)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			t.Fatalf("open request log: %v", err)
+		}
+		defer f.Close()
+		var out []loggedRPC
+		sc := bufio.NewScanner(f)
+		for sc.Scan() {
+			var r loggedRPC
+			if err := json.Unmarshal(sc.Bytes(), &r); err != nil {
+				t.Fatalf("parse request log line %q: %v", sc.Text(), err)
+			}
+			out = append(out, r)
+		}
+		if err := sc.Err(); err != nil {
+			t.Fatalf("scan request log: %v", err)
+		}
+		return out
+	}
+
+	sb, err := prov.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I3"})
+	if err != nil {
+		t.Fatalf("CreateSandbox: %v", err)
+	}
+
+	// Grab live Executor and ProcStream handles BEFORE suspending so we also
+	// prove pre-vended handles cannot leak RPCs once the sandbox is suspended.
+	preExec, err := prov.Executor(sb.SandboxID)
+	if err != nil {
+		t.Fatalf("Executor(running): %v", err)
+	}
+	if _, err := preExec.Write(ctx, executor.WriteReq{Path: "hello.txt", Data: []byte("hi\n")}); err != nil {
+		t.Fatalf("Write(running): %v", err)
+	}
+	preProc, err := prov.OpenProc(ctx, sb.SandboxID, sandboxdriver.ProcSpawnReq{
+		Argv: []string{"/bin/cat"},
+	})
+	if err != nil {
+		t.Fatalf("OpenProc(running): %v", err)
+	}
+	defer func() { _ = preProc.Close() }()
+
+	// Suspend at hot tier.
+	suspResp, err := prov.SuspendSandboxTier(ctx, sb.SandboxID, sandboxdriver.SleepTierHot)
+	if err != nil {
+		t.Fatalf("SuspendSandboxTier(hot): %v", err)
+	}
+	if suspResp.Tier != sandboxdriver.SleepTierHot {
+		t.Fatalf("SuspendSandboxTier(hot) tier = %q", suspResp.Tier)
+	}
+
+	// Record request-log watermark AFTER entering suspended state.
+	watermark := len(readLog())
+
+	// Every disallowed operation must fail closed with ErrSandboxSuspended and
+	// MUST NOT transmit any wire RPC.
+	if _, err := prov.Executor(sb.SandboxID); !errors.Is(err, remote.ErrSandboxSuspended) {
+		t.Fatalf("Executor(suspended) err = %v, want ErrSandboxSuspended", err)
+	}
+	if _, err := preExec.Exec(ctx, executor.ExecReq{Argv: []string{"/bin/true"}}); !errors.Is(err, remote.ErrSandboxSuspended) {
+		t.Fatalf("preExec.Exec(suspended) err = %v, want ErrSandboxSuspended", err)
+	}
+	if _, err := preExec.Read(ctx, executor.ReadReq{Path: "hello.txt"}); !errors.Is(err, remote.ErrSandboxSuspended) {
+		t.Fatalf("preExec.Read(suspended) err = %v, want ErrSandboxSuspended", err)
+	}
+	if _, err := preExec.Write(ctx, executor.WriteReq{Path: "x.txt", Data: []byte("nope")}); !errors.Is(err, remote.ErrSandboxSuspended) {
+		t.Fatalf("preExec.Write(suspended) err = %v, want ErrSandboxSuspended", err)
+	}
+	if _, err := preExec.Edit(ctx, executor.EditReq{Path: "hello.txt", Edits: []executor.EditOp{{OldText: "hi", NewText: "bye"}}}); !errors.Is(err, remote.ErrSandboxSuspended) {
+		t.Fatalf("preExec.Edit(suspended) err = %v, want ErrSandboxSuspended", err)
+	}
+	if _, err := preExec.Upload(ctx, executor.UploadReq{DestPath: "u.txt", Data: []byte("data"), Mode: 0o600}); !errors.Is(err, remote.ErrSandboxSuspended) {
+		t.Fatalf("preExec.Upload(suspended) err = %v, want ErrSandboxSuspended", err)
+	}
+	if _, err := preExec.Download(ctx, executor.DownloadReq{Paths: []string{"hello.txt"}}); !errors.Is(err, remote.ErrSandboxSuspended) {
+		t.Fatalf("preExec.Download(suspended) err = %v, want ErrSandboxSuspended", err)
+	}
+	if _, err := preExec.Manifest(ctx, executor.ManifestReq{Paths: []string{"."}}); !errors.Is(err, remote.ErrSandboxSuspended) {
+		t.Fatalf("preExec.Manifest(suspended) err = %v, want ErrSandboxSuspended", err)
+	}
+	if _, err := preExec.PTYAttach(ctx, executor.PTYAttachReq{Argv: []string{"/bin/sh"}}); !errors.Is(err, remote.ErrSandboxSuspended) {
+		t.Fatalf("preExec.PTYAttach(suspended) err = %v, want ErrSandboxSuspended", err)
+	}
+	if _, err := prov.OpenProc(ctx, sb.SandboxID, sandboxdriver.ProcSpawnReq{Argv: []string{"/bin/true"}}); !errors.Is(err, remote.ErrSandboxSuspended) {
+		t.Fatalf("OpenProc(suspended) err = %v, want ErrSandboxSuspended", err)
+	}
+	if err := preProc.Signal("TERM"); !errors.Is(err, remote.ErrSandboxSuspended) {
+		t.Fatalf("preProc.Signal(suspended) err = %v, want ErrSandboxSuspended", err)
+	}
+	if err := preProc.CloseStdin(); !errors.Is(err, remote.ErrSandboxSuspended) {
+		t.Fatalf("preProc.CloseStdin(suspended) err = %v, want ErrSandboxSuspended", err)
+	}
+	if _, err := preProc.Stdin().Write([]byte("blocked")); !errors.Is(err, remote.ErrSandboxSuspended) {
+		t.Fatalf("preProc.Stdin().Write(suspended) err = %v, want ErrSandboxSuspended", err)
+	}
+	if err := prov.SuspendSandbox(ctx, sb.SandboxID); !errors.Is(err, remote.ErrSandboxSuspended) {
+		t.Fatalf("SuspendSandbox(already suspended) err = %v, want ErrSandboxSuspended", err)
+	}
+	if _, err := prov.SuspendSandboxTier(ctx, sb.SandboxID, sandboxdriver.SleepTierHot); !errors.Is(err, remote.ErrSandboxSuspended) {
+		t.Fatalf("SuspendSandboxTier(hot->hot) err = %v, want ErrSandboxSuspended", err)
+	}
+
+	if afterForbidden := readLog()[watermark:]; len(afterForbidden) != 0 {
+		t.Fatalf("forbidden operations sent %d RPC(s) to suspended sandbox: %+v", len(afterForbidden), afterForbidden)
+	}
+
+	// Allowed RPCs while suspended: sandbox.status, sandbox.list, demotion sandbox.suspend (hot -> cold)
+	// via P6's fenced DemoteSandboxTier carrying expected_filesystem_generation_id.
+	ev, err := prov.PollStatus(ctx, sb.SandboxID)
+	if err != nil || ev.State != sandboxdriver.StateSuspended {
+		t.Fatalf("PollStatus(suspended) = (%+v, %v), want suspended", ev, err)
+	}
+	list, err := prov.ListSandboxes(ctx, sandboxdriver.ListSandboxesReq{})
+	if err != nil || len(list.Sandboxes) != 1 {
+		t.Fatalf("ListSandboxes(suspended) = (%d, %v), want 1", len(list.Sandboxes), err)
+	}
+	demoteResp, err := prov.DemoteSandboxTier(ctx, sb.SandboxID, sandboxdriver.SleepTierCold, suspResp.FilesystemGenerationID)
+	if err != nil || demoteResp.Tier != sandboxdriver.SleepTierCold || demoteResp.FilesystemGenerationID == "" || demoteResp.FilesystemGenerationID == suspResp.FilesystemGenerationID {
+		t.Fatalf("DemoteSandboxTier(hot->cold) = (%+v, %v), want cold with new generation", demoteResp, err)
+	}
+	// Promotion (cold -> hot) and duplicate cold -> cold MUST be rejected without sending an RPC
+	// on both SuspendSandboxTier and DemoteSandboxTier.
+	afterDemoteLogLen := len(readLog())
+	if _, err := prov.SuspendSandboxTier(ctx, sb.SandboxID, sandboxdriver.SleepTierHot); !errors.Is(err, remote.ErrSandboxSuspended) {
+		t.Fatalf("SuspendSandboxTier(cold->hot promotion) err = %v, want ErrSandboxSuspended", err)
+	}
+	if _, err := prov.SuspendSandboxTier(ctx, sb.SandboxID, sandboxdriver.SleepTierCold); !errors.Is(err, remote.ErrSandboxSuspended) {
+		t.Fatalf("SuspendSandboxTier(cold->cold) err = %v, want ErrSandboxSuspended", err)
+	}
+	if _, err := prov.DemoteSandboxTier(ctx, sb.SandboxID, sandboxdriver.SleepTierHot, demoteResp.FilesystemGenerationID); !errors.Is(err, remote.ErrSandboxSuspended) {
+		t.Fatalf("DemoteSandboxTier(cold->hot promotion) err = %v, want ErrSandboxSuspended", err)
+	}
+	if _, err := prov.DemoteSandboxTier(ctx, sb.SandboxID, sandboxdriver.SleepTierCold, demoteResp.FilesystemGenerationID); !errors.Is(err, remote.ErrSandboxSuspended) {
+		t.Fatalf("DemoteSandboxTier(cold->cold) err = %v, want ErrSandboxSuspended", err)
+	}
+	if extra := readLog()[afterDemoteLogLen:]; len(extra) != 0 {
+		t.Fatalf("rejected demotion/promotion calls sent %d RPC(s): %+v", len(extra), extra)
+	}
+
+	// Detach and reattach to a suspended sandbox: allowlist must STILL hold.
+	prov.DetachSandbox(sb.SandboxID)
+	reEv, err := prov.AttachSandboxWithProfile(ctx, sb.SandboxID, sb.RemoteRef, "")
+	if err != nil || reEv.State != sandboxdriver.StateSuspended {
+		t.Fatalf("AttachSandboxWithProfile(suspended) = (%+v, %v)", reEv, err)
+	}
+	if _, err := prov.Executor(sb.SandboxID); !errors.Is(err, remote.ErrSandboxSuspended) {
+		t.Fatalf("Executor(reattached suspended) err = %v, want ErrSandboxSuspended", err)
+	}
+
+	// Destroy while suspended is allowed (and must not require resume).
+	if err := prov.DestroySandbox(ctx, sb.SandboxID); err != nil {
+		t.Fatalf("DestroySandbox(suspended): %v", err)
+	}
+
+	allowed := map[string]bool{
+		sandboxdriver.MethodSandboxStatus:  true,
+		sandboxdriver.MethodSandboxList:    true,
+		sandboxdriver.MethodSandboxSuspend: true,
+		sandboxdriver.MethodSandboxDestroy: true,
+	}
+	seen := readLog()[watermark:]
+	if len(seen) == 0 {
+		t.Fatalf("expected allowed RPCs to be recorded in request log")
+	}
+	sawDemoteWithExpectedGen := false
+	for _, r := range seen {
+		if !allowed[r.Method] {
+			t.Fatalf("disallowed RPC %q sent for suspended sandbox (params=%s)", r.Method, string(r.Params))
+		}
+		if r.Method == sandboxdriver.MethodSandboxSuspend {
+			var params sandboxdriver.SuspendSandboxReq
+			if err := json.Unmarshal(r.Params, &params); err != nil {
+				t.Fatalf("unmarshal sandbox.suspend params: %v", err)
+			}
+			if params.Tier == sandboxdriver.SleepTierCold && params.ExpectedFilesystemGenerationID == suspResp.FilesystemGenerationID {
+				sawDemoteWithExpectedGen = true
+			}
+		}
+	}
+	if !sawDemoteWithExpectedGen {
+		t.Fatalf("expected demotion sandbox.suspend RPC with expected_filesystem_generation_id=%q in wire log", suspResp.FilesystemGenerationID)
+	}
+}
+
+// TestRVSuspendedAllowlistAfterFailedPoll verifies that after a suspended
+// sandbox has a failed status poll, the tracked state becomes "unknown" and
+// the suspended-RPC allowlist still holds (no fail-open).
+func TestRVSuspendedAllowlistAfterFailedPoll(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	bin := buildFakeDriverBin(t)
+	reqLog := filepath.Join(t.TempDir(), "requests.jsonl")
+	prov, err := remote.NewProvider(remote.Config{
+		DriverBin:        bin,
+		DriverArgs:       []string{"--isolation", "I3,I4", "--attestation-source", "driver_probe", "--request-log", reqLog, "--sleep-tiers", "hot,cold", "--sleep-memory-bytes", "8388608", "--sleep-placement-keys", "2"},
+		MinIsolation:     "I3",
+		DisableKeepalive: true,
+		PollInterval:     time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = prov.Close() }()
+	sb, err := prov.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I3"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	preExec, err := prov.Executor(sb.SandboxID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := prov.SuspendSandboxTier(ctx, sb.SandboxID, sandboxdriver.SleepTierHot); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := preExec.Exec(ctx, executor.ExecReq{Argv: []string{"/bin/true"}}); !errors.Is(err, remote.ErrSandboxSuspended) {
+		t.Fatalf("baseline: want ErrSandboxSuspended, got %v", err)
+	}
+	// Transient poll failure (cancelled context).
+	cctx, ccancel := context.WithCancel(ctx)
+	ccancel()
+	_, perr := prov.PollStatus(cctx, sb.SandboxID)
+	t.Logf("failed poll err=%v", perr)
+	before, _ := os.ReadFile(reqLog)
+	_, xerr := preExec.Exec(ctx, executor.ExecReq{Argv: []string{"/bin/true"}})
+	_, eerr := prov.Executor(sb.SandboxID)
+	after, _ := os.ReadFile(reqLog)
+	sent := strings.TrimPrefix(string(after), string(before))
+	t.Logf("exec err=%v executor err=%v wire-after=%q", xerr, eerr, sent)
+	if !errors.Is(xerr, remote.ErrSandboxSuspended) || !errors.Is(eerr, remote.ErrSandboxSuspended) || strings.Contains(sent, "exec.run") {
+		t.Fatalf("ALLOWLIST FAIL-OPEN: after failed poll, exec on suspended sandbox not refused (exec err=%v, executor err=%v, wire=%q)", xerr, eerr, sent)
+	}
 }

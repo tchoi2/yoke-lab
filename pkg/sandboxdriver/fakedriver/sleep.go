@@ -33,13 +33,15 @@ import (
 
 // SleepFault kinds (see SleepFault.Kind).
 const (
-	SleepFaultStateLost             = "state_lost"
-	SleepFaultStateCorrupt          = "state_corrupt"
-	SleepFaultStateUnclean          = "state_unclean"
-	SleepFaultStateUncleanRepairBad = "state_unclean_repair_fails"
-	SleepFaultStaleGeneration       = "stale_generation"
-	SleepFaultCrashMidSuspend       = "crash_mid_suspend"
-	SleepFaultDemote                = "demote"
+	SleepFaultStateLost                 = "state_lost"
+	SleepFaultStateCorrupt              = "state_corrupt"
+	SleepFaultStateUnclean              = "state_unclean"
+	SleepFaultStateUncleanRepairBad     = "state_unclean_repair_fails"
+	SleepFaultStaleGeneration           = "stale_generation"
+	SleepFaultCrashMidSuspend           = "crash_mid_suspend"
+	SleepFaultDemote                    = "demote"
+	SleepFaultEgressMismatchAfterResume = "egress_mismatch_after_resume"
+	SleepFaultOmitEgressAfterResume     = "omit_egress_after_resume"
 )
 
 // Demote-resume policies for a resume that arrives while a provider-initiated
@@ -110,7 +112,8 @@ func (f *SleepFault) UnmarshalJSON(b []byte) error {
 func (f SleepFault) validate() error {
 	switch f.Kind {
 	case SleepFaultStateLost, SleepFaultStateCorrupt, SleepFaultStateUnclean,
-		SleepFaultStateUncleanRepairBad, SleepFaultStaleGeneration, SleepFaultCrashMidSuspend:
+		SleepFaultStateUncleanRepairBad, SleepFaultStaleGeneration, SleepFaultCrashMidSuspend,
+		SleepFaultEgressMismatchAfterResume, SleepFaultOmitEgressAfterResume:
 		return nil
 	case SleepFaultDemote:
 		if !sandboxdriver.IsValidSleepTier(f.ToTier) {
@@ -1084,6 +1087,8 @@ func (d *Driver) sleepResume(ctx context.Context, sb *fakeSandbox, req sandboxdr
 	_, corrupt := sb.takeFault(SleepFaultStateCorrupt)
 	uncleanFault, unclean := sb.takeFault(SleepFaultStateUnclean, SleepFaultStateUncleanRepairBad)
 	_, stale := sb.takeFault(SleepFaultStaleGeneration)
+	_, egressDrift := sb.takeFault(SleepFaultEgressMismatchAfterResume)
+	_, omitEgress := sb.takeFault(SleepFaultOmitEgressAfterResume)
 
 	if lost && j != nil {
 		d.removeJournalFiles(sb.id)
@@ -1129,6 +1134,16 @@ func (d *Driver) sleepResume(ctx context.Context, sb *fakeSandbox, req sandboxdr
 		if j.RepairFails {
 			return sandboxdriver.ResumeSandboxResp{}, stateErr(sandboxdriver.ErrStateCorrupt, j.Tier, j.Generation, "repair failed")
 		}
+		if egressDrift || omitEgress {
+			sb.mu.Lock()
+			if egressDrift {
+				sb.effectivePolicyRefs = []string{"tampered-policy@999"}
+			}
+			if omitEgress {
+				sb.omitEgressOnStatus = true
+			}
+			sb.mu.Unlock()
+		}
 		return d.repairResume(ctx, sb, j)
 	}
 
@@ -1138,6 +1153,12 @@ func (d *Driver) sleepResume(ctx context.Context, sb *fakeSandbox, req sandboxdr
 	d.applyResumeEffects(sb, j.Tier)
 	sb.mu.Lock()
 	sb.state = sandboxdriver.StateRunning
+	if egressDrift {
+		sb.effectivePolicyRefs = []string{"tampered-policy@999"}
+	}
+	if omitEgress {
+		sb.omitEgressOnStatus = true
+	}
 	sb.mu.Unlock()
 	d.pushState(sb, sandboxdriver.SandboxStateNotif{SandboxID: sb.id, State: sandboxdriver.StateRunning, ObservedAt: time.Now().UTC()})
 	gen := j.Generation

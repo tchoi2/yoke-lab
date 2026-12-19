@@ -66,10 +66,12 @@ type sleepStack struct {
 }
 
 type sleepStackCfg struct {
-	tiers         []string // [sandbox.sleep].tiers
-	resumeTimeout time.Duration
-	driverArgs    []string // extra fake-driver args
-	driverTiers   string   // fake --sleep-tiers (default "hot,cold")
+	tiers             []string // [sandbox.sleep].tiers
+	resumeTimeout     time.Duration
+	allowFSCKRecovery *bool
+	orphanGracePeriod time.Duration
+	driverArgs        []string // extra fake-driver args
+	driverTiers       string   // fake --sleep-tiers (default "hot,cold")
 
 	// Sleep ladder (P6).
 	coldAfter     time.Duration
@@ -104,9 +106,17 @@ echo run >> .setup_runs
 setup_timeout = "30s"
 `)
 	s := newSnapshotControlsStackOpts(t, name, specTOML, sleepProbe, true, snapshotStackOpts{
-		DriverArgs: args, SleepTiers: c.tiers, SleepResumeTimeout: c.resumeTimeout,
-		SleepColdAfter: c.coldAfter, SleepHotMaxCount: c.hotMaxCount, SleepHotMaxBytes: c.hotMaxBytes,
-		SleepDemoteTimeout: c.demoteTimeout, ExtraSpecs: c.extraSpecs, LeaseTTL: c.leaseTTL,
+		DriverArgs:             args,
+		SleepTiers:             c.tiers,
+		SleepResumeTimeout:     c.resumeTimeout,
+		SleepAllowFSCKRecovery: c.allowFSCKRecovery,
+		OrphanGracePeriod:      c.orphanGracePeriod,
+		SleepColdAfter:         c.coldAfter,
+		SleepHotMaxCount:       c.hotMaxCount,
+		SleepHotMaxBytes:       c.hotMaxBytes,
+		SleepDemoteTimeout:     c.demoteTimeout,
+		ExtraSpecs:             c.extraSpecs,
+		LeaseTTL:               c.leaseTTL,
 	})
 	// Each sleep test runs several full turns on a shared, often heavily loaded
 	// host; the per-turn wait bounds a hang, not latency.

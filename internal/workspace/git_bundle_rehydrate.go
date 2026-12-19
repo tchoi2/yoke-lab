@@ -687,6 +687,46 @@ func (b *GitBundleStore) ApplyPreparedRehydrate(
 	}, nil
 }
 
+// OverwritePreparedRehydrate wipes the existing remote working directory on a
+// kept sandbox (leaving HOME and the rest of the sandbox filesystem intact) and
+// materializes the host-verified snapshot into it via ApplyPreparedRehydrate.
+// Used on opt-in unclean-shutdown recovery (proposal I4) so any post-snapshot
+// workspace writes are guaranteed removed before verification and execution.
+func (b *GitBundleStore) OverwritePreparedRehydrate(
+	ctx context.Context,
+	prep *PreparedRehydrate,
+	execClient executor.WorkspaceExecutor,
+) (MountHandle, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if prep == nil || prep.ws == nil || prep.snapRec == nil || prep.baseSnap == nil {
+		return MountHandle{}, fmt.Errorf("%w: nil PreparedRehydrate", ErrInvalidRequest)
+	}
+	if execClient == nil {
+		return MountHandle{}, fmt.Errorf("%w: executor is required", ErrInvalidRequest)
+	}
+	remoteWorkDir := prep.remoteWorkDir
+	if remoteWorkDir == "" {
+		remoteWorkDir = "."
+	}
+	resp, err := execClient.Exec(ctx, executor.ExecReq{
+		Cwd: remoteWorkDir,
+		Argv: []string{
+			"/bin/sh", "-c",
+			"chmod -R u+rwx . 2>/dev/null || true; find . -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +",
+		},
+	})
+	if err != nil {
+		return MountHandle{}, fmt.Errorf("clean remote workspace %q before overwrite: %w", remoteWorkDir, err)
+	}
+	if resp.ExitCode != 0 {
+		return MountHandle{}, fmt.Errorf("clean remote workspace %q before overwrite exited %d: %s",
+			remoteWorkDir, resp.ExitCode, strings.TrimSpace(resp.Stderr+resp.Stdout))
+	}
+	return b.ApplyPreparedRehydrate(ctx, prep, execClient)
+}
+
 // Rehydrate hydrates a fresh remote sandbox from a verified Zone 1 snapshot captured
 // on an earlier turn, preserving git commits/branches and uncommitted/untracked working-tree
 // state when git history was captured, verifies the hydrated remote tree matches the

@@ -671,11 +671,15 @@ type SandboxConfig struct {
 // SandboxSleepConfig is the [sandbox.sleep] table. Tiers lists the sleep tiers
 // Zone 1 may ask a driver to suspend into, highest first: ["hot"], ["cold"] or the
 // ladder ["hot", "cold"]. ResumeTimeout bounds every tiered resume and is required
-// when Tiers is non-empty. No default duration or budget is invented: every key a
-// configured tier needs is required and validation fails closed.
+// when Tiers is non-empty. AllowFSCKRecovery permits a single opt-in
+// unclean-shutdown repair retry when a driver returns STATE_UNCLEAN and advertises
+// fsck_recovery; unset (nil) defaults to true. No default duration or budget is
+// invented: every key a configured tier needs is required and validation fails
+// closed.
 type SandboxSleepConfig struct {
-	Tiers         []string `toml:"tiers"`
-	ResumeTimeout string   `toml:"resume_timeout"`
+	Tiers             []string `toml:"tiers"`
+	ResumeTimeout     string   `toml:"resume_timeout"`
+	AllowFSCKRecovery *bool    `toml:"allow_fsck_recovery,omitempty"`
 
 	// ColdAfter (T3) is how long a sandbox stays in the tier above cold before the
 	// ladder demotes it to cold. Required when cold follows another tier.
@@ -706,6 +710,15 @@ func (c SandboxSleepConfig) hasTier(t string) bool {
 		}
 	}
 	return false
+}
+
+// AllowFSCKRecoveryEnabled reports whether opt-in unclean-shutdown repair is
+// allowed (proposal I4). Nil (unset) defaults to true.
+func (c SandboxSleepConfig) AllowFSCKRecoveryEnabled() bool {
+	if c.AllowFSCKRecovery == nil {
+		return true
+	}
+	return *c.AllowFSCKRecovery
 }
 
 // ResumeTimeoutDuration parses ResumeTimeout. It returns 0 when sleep tiers are

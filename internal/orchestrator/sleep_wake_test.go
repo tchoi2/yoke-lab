@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tchoi2/yoke/internal/sandbox/remote"
+	"github.com/tchoi2/yoke/internal/store"
 	"github.com/tchoi2/yoke/pkg/sandboxdriver"
 )
 
@@ -32,6 +34,42 @@ func TestClassifyWakeTable(t *testing.T) {
 		{"hot clean", wakeInput{RecordedTier: "hot", ExpectedGeneration: "g1", AdvertisedTiers: both, Resp: running("hot", "g1")}, WakePathHot, "", false},
 		{"cold clean", wakeInput{RecordedTier: "cold", ExpectedGeneration: "g1", AdvertisedTiers: both, Resp: running("cold", "g1")}, WakePathCold, "", false},
 		{"cold after announced demotion from hot", wakeInput{RecordedTier: "hot", ExpectedGeneration: "g2", AdvertisedTiers: both, Resp: running("cold", "g2")}, WakePathCold, "", true},
+
+		// P5 I4 opt-in unclean recovery rows (AllowedRepair == true).
+		{"unclean recovered clean", wakeInput{RecordedTier: "cold", ExpectedGeneration: "g1", AdvertisedTiers: both, AllowedRepair: true, Resp: func() sandboxdriver.ResumeSandboxResp {
+			r := running("cold", "g2")
+			r.RecoveredFromUncleanShutdown = true
+			return r
+		}()}, WakePathUncleanRecovered, "", false},
+		{"unclean recovered from hot recorded tier", wakeInput{RecordedTier: "hot", ExpectedGeneration: "g1", AdvertisedTiers: both, AllowedRepair: true, Resp: func() sandboxdriver.ResumeSandboxResp {
+			r := running("cold", "g2")
+			r.RecoveredFromUncleanShutdown = true
+			return r
+		}()}, WakePathUncleanRecovered, "", false},
+		{"repair error", wakeInput{RecordedTier: "cold", ExpectedGeneration: "g1", AdvertisedTiers: both, AllowedRepair: true, Err: stateErr(sandboxdriver.ErrStateCorrupt)}, WakePathRehydrateFallback, FallbackRepairFailed, false},
+		{"repair timeout", wakeInput{RecordedTier: "cold", ExpectedGeneration: "g1", AdvertisedTiers: both, AllowedRepair: true, TimedOut: true, Err: context.DeadlineExceeded}, WakePathRehydrateFallback, FallbackRepairFailed, false},
+		{"repair missing recovered flag", wakeInput{RecordedTier: "cold", ExpectedGeneration: "g1", AdvertisedTiers: both, AllowedRepair: true, Resp: running("cold", "g2")}, WakePathRehydrateFallback, FallbackRepairFailed, false},
+		{"repair returned same generation", wakeInput{RecordedTier: "cold", ExpectedGeneration: "g1", AdvertisedTiers: both, AllowedRepair: true, Resp: func() sandboxdriver.ResumeSandboxResp {
+			r := running("cold", "g1")
+			r.RecoveredFromUncleanShutdown = true
+			return r
+		}()}, WakePathRehydrateFallback, FallbackRepairFailed, false},
+		{"repair returned empty generation", wakeInput{RecordedTier: "cold", ExpectedGeneration: "g1", AdvertisedTiers: both, AllowedRepair: true, Resp: func() sandboxdriver.ResumeSandboxResp {
+			r := running("cold", "")
+			r.RecoveredFromUncleanShutdown = true
+			return r
+		}()}, WakePathRehydrateFallback, FallbackRepairFailed, false},
+		{"repair returned hot instead of cold", wakeInput{RecordedTier: "hot", ExpectedGeneration: "g1", AdvertisedTiers: both, AllowedRepair: true, Resp: func() sandboxdriver.ResumeSandboxResp {
+			r := running("hot", "g2")
+			r.RecoveredFromUncleanShutdown = true
+			return r
+		}()}, WakePathRehydrateFallback, FallbackRepairFailed, false},
+		{"repair cold not advertised", wakeInput{RecordedTier: "hot", ExpectedGeneration: "g1", AdvertisedTiers: []string{"hot"}, AllowedRepair: true, Resp: func() sandboxdriver.ResumeSandboxResp {
+			r := running("cold", "g2")
+			r.RecoveredFromUncleanShutdown = true
+			return r
+		}()}, WakePathRehydrateFallback, FallbackRepairFailed, false},
+		{"repair not running", wakeInput{RecordedTier: "cold", ExpectedGeneration: "g1", AdvertisedTiers: both, AllowedRepair: true, Resp: sandboxdriver.ResumeSandboxResp{State: sandboxdriver.StateSuspended, ResumedFromTier: "cold", FilesystemGenerationID: "g2", RecoveredFromUncleanShutdown: true}}, WakePathRehydrateFallback, FallbackRepairFailed, false},
 
 		// Typed errors and transport outcomes.
 		{"STATE_LOST", wakeInput{RecordedTier: "hot", ExpectedGeneration: "g1", AdvertisedTiers: both, Err: stateErr(sandboxdriver.ErrStateLost)}, WakePathRehydrateFallback, FallbackStateLost, false},
@@ -114,12 +152,33 @@ func TestWakeNoticeWordings(t *testing.T) {
 	if got := buildFallbackWakeNotice(nil, false, ""); got != buildWakeNotice(nil, false) {
 		t.Fatalf("no-tier recreated notice changed: %q", got)
 	}
-	for _, n := range []string{cold, buildColdWakeNotice(true), fb, fbRec} {
+	for _, n := range []string{
+		cold,
+		buildColdWakeNotice(true),
+		fb,
+		fbRec,
+		buildRecoveryWakeNotice([]string{"node_modules"}, true),
+		buildRecoveryWakeNotice(nil, false),
+		buildFallbackWakeNotice(nil, false, FallbackRepairFailed),
+		buildFallbackWakeNotice(nil, false, FallbackAdvertLost),
+		buildFallbackWakeNotice(nil, false, FallbackMismatch),
+		buildFallbackWakeNotice(nil, false, FallbackEgressMismatch),
+	} {
 		for i := 0; i < len(n); i++ {
 			if n[i] > 0x7e || (n[i] < 0x20 && n[i] != '\n') {
 				t.Fatalf("notice not ASCII: %q", n)
 			}
 		}
+	}
+	rec := buildRecoveryWakeNotice([]string{"node_modules"}, true)
+	if !strings.HasPrefix(rec, "[environment notice]") || !strings.Contains(rec, "unclean shutdown") || !strings.Contains(rec, "workspace was restored from the last verified snapshot") {
+		t.Fatalf("recovery notice = %q", rec)
+	}
+	recMeta := buildRecoveryWakeNoticeMeta([]string{"node_modules"}, true)
+	if recMeta.Subkind != "wake" || recMeta.Tier != "cold" || recMeta.WakePath != WakePathUncleanRecovered ||
+		recMeta.FallbackReason != "" || !recMeta.SnapshotRestored || !recMeta.SetupRan ||
+		len(recMeta.IgnoredDirs) != 1 || recMeta.IgnoredDirs[0] != "node_modules" {
+		t.Fatalf("buildRecoveryWakeNoticeMeta = %+v", recMeta)
 	}
 
 	// Structured notice metadata must distinguish a real cold-tier wake from a
@@ -175,5 +234,77 @@ func TestValidateSleepTierConfig(t *testing.T) {
 		if err := validateSleepTierConfig(c.tiers, c.to, c.drv); err == nil {
 			t.Fatalf("bad case %d (%+v) accepted", i, c)
 		}
+	}
+}
+
+func TestReconcileSuspendedSleepCheck(t *testing.T) {
+	active := store.SleepGeneration{GenerationID: "g1", Tier: "hot", State: store.SleepGenerationActive}
+	both := []string{"hot", "cold"}
+	cases := []struct {
+		name           string
+		active         store.SleepGeneration
+		poll           remote.StateEvent
+		effectiveTiers []string
+		want           string
+	}{
+		{
+			name:           "valid_hot",
+			active:         active,
+			poll:           remote.StateEvent{State: sandboxdriver.StateSuspended, SleepTier: "hot", FilesystemGenerationID: "g1"},
+			effectiveTiers: both,
+			want:           "",
+		},
+		{
+			name:           "recorded_tier_advert_lost",
+			active:         active,
+			poll:           remote.StateEvent{State: sandboxdriver.StateSuspended, SleepTier: "hot", FilesystemGenerationID: "g1"},
+			effectiveTiers: []string{"cold"},
+			want:           FallbackAdvertLost,
+		},
+		{
+			name:           "no_tiers_advertised",
+			active:         active,
+			poll:           remote.StateEvent{State: sandboxdriver.StateSuspended, SleepTier: "hot", FilesystemGenerationID: "g1"},
+			effectiveTiers: nil,
+			want:           FallbackAdvertLost,
+		},
+		{
+			name:           "reported_tier_changed_after_driver_restart",
+			active:         active,
+			poll:           remote.StateEvent{State: sandboxdriver.StateSuspended, SleepTier: "cold", FilesystemGenerationID: "g1"},
+			effectiveTiers: both,
+			want:           FallbackMismatch,
+		},
+		{
+			name:           "reported_generation_changed_after_driver_restart",
+			active:         active,
+			poll:           remote.StateEvent{State: sandboxdriver.StateSuspended, SleepTier: "hot", FilesystemGenerationID: "g2"},
+			effectiveTiers: both,
+			want:           FallbackMismatch,
+		},
+		{
+			name:           "reported_generation_empty",
+			active:         active,
+			poll:           remote.StateEvent{State: sandboxdriver.StateSuspended, SleepTier: "hot", FilesystemGenerationID: ""},
+			effectiveTiers: both,
+			want:           FallbackMismatch,
+		},
+		{
+			name:           "reported_tier_empty",
+			active:         active,
+			poll:           remote.StateEvent{State: sandboxdriver.StateSuspended, SleepTier: "", FilesystemGenerationID: "g1"},
+			effectiveTiers: both,
+			want:           FallbackMismatch,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := reconcileSuspendedSleepCheck(&tc.active, tc.poll, tc.effectiveTiers); got != tc.want {
+				t.Fatalf("reconcileSuspendedSleepCheck = %q, want %q", got, tc.want)
+			}
+		})
+	}
+	if got := reconcileSuspendedSleepCheck(nil, remote.StateEvent{State: sandboxdriver.StateSuspended}, both); got != "" {
+		t.Fatalf("reconcileSuspendedSleepCheck(nil) = %q, want empty", got)
 	}
 }

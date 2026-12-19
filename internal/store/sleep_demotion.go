@@ -99,7 +99,7 @@ func (d *DaemonStore) ListSleepingEnvironments() ([]SleepingEnvironment, error) 
 		                 WHERE wm.environment_id = environments.id AND wm.active = 1 LIMIT 1), ''),
 		       ` + environmentSelectCols + `
 		FROM environments
-		WHERE sleep_tier <> '' AND state = 'suspended'
+		WHERE sleep_tier <> '' AND state = 'suspended' AND sleep_fallback_reason = ''
 		ORDER BY id ASC`)
 	if err != nil {
 		return nil, err
@@ -117,7 +117,7 @@ func (d *DaemonStore) ListSleepingEnvironments() ([]SleepingEnvironment, error) 
 			&workLostInt, &e.WorkLostKind, &e.WorkLostSummary, &e.WorkLostAt, &e.CreatedAt, &e.UpdatedAt,
 			&e.SleepTier, &e.FilesystemGenerationID, &e.SuspendedSnapshotID, &e.SuspendedAt, &e.TierEnteredAt,
 			&e.HeldMemoryBytes, &e.HeldDiskBytes, &e.PlacementKey, &e.SleepSeq, &e.LastWakePath, &e.DemotionReason,
-			&e.DemotionState, &e.DemotionTargetTier, &e.DemotionStartedAt, &e.DemotionGenerationID, &e.DemotionInProgressReason,
+			&e.DemotionState, &e.DemotionTargetTier, &e.DemotionStartedAt, &e.DemotionGenerationID, &e.DemotionInProgressReason, &e.SleepFallbackReason,
 		); err != nil {
 			return nil, err
 		}

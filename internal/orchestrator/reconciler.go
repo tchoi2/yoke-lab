@@ -98,7 +98,10 @@ type Config struct {
 	SleepDemoteTimeout time.Duration
 	// SleepResumeTimeout bounds every tiered resume ([sandbox.sleep].resume_timeout);
 	// required when SleepTiers is non-empty.
-	SleepResumeTimeout          time.Duration
+	SleepResumeTimeout time.Duration
+	// SleepAllowFSCKRecovery controls whether Zone 1 may authorize a single opt-in
+	// unclean-shutdown repair retry (proposal I4). Nil (unset) defaults to true.
+	SleepAllowFSCKRecovery      *bool
 	OrphanScanInterval          time.Duration
 	DisableOrphanScan           bool
 	OrphanGracePeriod           time.Duration
@@ -225,6 +228,7 @@ type Orchestrator struct {
 	sleepPolicy                                       sleepPolicyState
 	testMutantDropR1ClosedGuard                       bool
 	testMutantR2PendingAfterExec                      bool
+	testBeforeShellExecRPC                            func(sandboxID, method string)
 	testMutantQ1SkipReplaceWorkLost                   bool
 	testMutantQ1IgnoreTerminateUncover                bool
 	testMutantSkipOrphanRunIDCheck                    bool

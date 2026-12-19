@@ -795,3 +795,480 @@ func TestRedteam_RemoteProviderDriverSubprocessEnvAllowlistAndYokeStrip(t *testi
 		}
 	})
 }
+
+// TestRedteam_StickySuspendedAllowlistSurvivesUnknownTransitions verifies that
+// the suspended-RPC allowlist relies on a sticky suspended flag that survives
+// every transition into StateUnknown (malformed resume reply, malformed suspend
+// reply, unknown/malformed push, driver_lost) and clears ONLY on a positive
+// running observation or destroy.
+func TestRedteam_StickySuspendedAllowlistSurvivesUnknownTransitions(t *testing.T) {
+	newTieredMock := func(t *testing.T) (*fakedriver.Driver, string) {
+		t.Helper()
+		reqLog := filepath.Join(t.TempDir(), "requests.jsonl")
+		cfg := fakedriver.DefaultConfig()
+		cfg.IsolationLevels = []string{"I3", "I4"}
+		cfg.RequestLogPath = reqLog
+		cfg.SleepTiers = []string{"hot", "cold"}
+		cfg.SleepDemoteWithoutResume = true
+		cfg.SleepMemoryBytes = 8 * 1024 * 1024
+		cfg.SleepPlacementKeys = 2
+		drv, err := fakedriver.New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return drv, reqLog
+	}
+
+	assertForbiddenRefused := func(t *testing.T, ctx context.Context, prov *remote.Provider, sbID string, preExec *executor.RemoteExecutor, reqLog string) {
+		t.Helper()
+		before, _ := os.ReadFile(reqLog)
+		if _, err := preExec.Exec(ctx, executor.ExecReq{Argv: []string{"/bin/true"}}); !errors.Is(err, remote.ErrSandboxSuspended) {
+			t.Fatalf("preExec.Exec err = %v, want ErrSandboxSuspended", err)
+		}
+		if _, err := prov.Executor(sbID); !errors.Is(err, remote.ErrSandboxSuspended) {
+			t.Fatalf("Provider.Executor err = %v, want ErrSandboxSuspended", err)
+		}
+		if _, err := prov.OpenProcWithOptions(ctx, sbID, sandboxdriver.ProcSpawnReq{Argv: []string{"/bin/true"}}, remote.ProcStreamOptions{}); !errors.Is(err, remote.ErrSandboxSuspended) {
+			t.Fatalf("Provider.OpenProcWithOptions err = %v, want ErrSandboxSuspended", err)
+		}
+		if err := prov.CheckRPCAllowed(sbID, sandboxdriver.MethodExecRun); !errors.Is(err, remote.ErrSandboxSuspended) {
+			t.Fatalf("CheckRPCAllowed(exec.run) err = %v, want ErrSandboxSuspended", err)
+		}
+		if err := prov.CheckRPCAllowed(sbID, sandboxdriver.MethodPTYOpen); !errors.Is(err, remote.ErrSandboxSuspended) {
+			t.Fatalf("CheckRPCAllowed(pty.open) err = %v, want ErrSandboxSuspended", err)
+		}
+		after, _ := os.ReadFile(reqLog)
+		sent := strings.TrimPrefix(string(after), string(before))
+		if sent != "" {
+			t.Fatalf("forbidden RPC(s) reached driver wire while sticky suspended: %q", sent)
+		}
+	}
+
+	t.Run("malformed_resume_reply", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		baseDrv, reqLog := newTieredMock(t)
+		h := &mockHandler{
+			Driver: baseDrv,
+			onResume: func(_ context.Context, req sandboxdriver.ResumeSandboxReq) (sandboxdriver.ResumeSandboxResp, error) {
+				return sandboxdriver.ResumeSandboxResp{SandboxID: req.SandboxID, State: "corrupt-resume"}, nil
+			},
+		}
+		prov, cleanup := startInProcProvider(t, h, remote.Config{MinIsolation: "I3", PollInterval: time.Hour})
+		defer cleanup()
+
+		sb, err := prov.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I3"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		preExec, err := prov.Executor(sb.SandboxID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := prov.SuspendSandboxTier(ctx, sb.SandboxID, sandboxdriver.SleepTierHot); err != nil {
+			t.Fatal(err)
+		}
+		if err := prov.ResumeSandbox(ctx, sb.SandboxID); err == nil {
+			t.Fatalf("expected malformed ResumeSandbox reply to fail")
+		}
+		if got := prov.SandboxState(sb.SandboxID); got != sandboxdriver.StateUnknown {
+			t.Fatalf("SandboxState after malformed resume = %q, want unknown", got)
+		}
+		assertForbiddenRefused(t, ctx, prov, sb.SandboxID, preExec, reqLog)
+	})
+
+	t.Run("malformed_suspend_reply", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		baseDrv, reqLog := newTieredMock(t)
+		var corruptSuspend atomic.Bool
+		h := &mockHandler{
+			Driver: baseDrv,
+			onSuspend: func(ctx context.Context, req sandboxdriver.SuspendSandboxReq) (sandboxdriver.SuspendSandboxResp, error) {
+				if corruptSuspend.Load() {
+					return sandboxdriver.SuspendSandboxResp{
+						SandboxID:              req.SandboxID,
+						State:                  "corrupt-suspend",
+						Tier:                   sandboxdriver.SleepTierCold,
+						FilesystemGenerationID: "gen_corrupt_reply",
+					}, nil
+				}
+				return baseDrv.SuspendSandbox(ctx, req)
+			},
+		}
+		prov, cleanup := startInProcProvider(t, h, remote.Config{MinIsolation: "I3", PollInterval: time.Hour})
+		defer cleanup()
+
+		sb, err := prov.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I3"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		preExec, err := prov.Executor(sb.SandboxID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		suspResp, err := prov.SuspendSandboxTier(ctx, sb.SandboxID, sandboxdriver.SleepTierHot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		corruptSuspend.Store(true)
+		if _, err := prov.DemoteSandboxTier(ctx, sb.SandboxID, sandboxdriver.SleepTierCold, suspResp.FilesystemGenerationID); err == nil {
+			t.Fatalf("expected malformed DemoteSandboxTier reply to fail")
+		}
+		if got := prov.SandboxState(sb.SandboxID); got == sandboxdriver.StateRunning {
+			t.Fatalf("SandboxState after malformed demote unexpectedly became running")
+		}
+		assertForbiddenRefused(t, ctx, prov, sb.SandboxID, preExec, reqLog)
+	})
+
+	t.Run("malformed_poll_reply", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		baseDrv, reqLog := newTieredMock(t)
+		var corruptStatus atomic.Bool
+		h := &mockHandler{
+			Driver: baseDrv,
+			onStatus: func(ctx context.Context, req sandboxdriver.StatusSandboxReq) (sandboxdriver.StatusSandboxResp, error) {
+				if corruptStatus.Load() {
+					return sandboxdriver.StatusSandboxResp{
+						SandboxID:  req.SandboxID,
+						State:      "garbage-status",
+						ObservedAt: time.Now().UTC(),
+					}, nil
+				}
+				return baseDrv.SandboxStatus(ctx, req)
+			},
+		}
+		prov, cleanup := startInProcProvider(t, h, remote.Config{MinIsolation: "I3", PollInterval: time.Hour})
+		defer cleanup()
+
+		sb, err := prov.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I3"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		preExec, err := prov.Executor(sb.SandboxID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := prov.SuspendSandboxTier(ctx, sb.SandboxID, sandboxdriver.SleepTierHot); err != nil {
+			t.Fatal(err)
+		}
+		corruptStatus.Store(true)
+		if _, err := prov.PollStatus(ctx, sb.SandboxID); err == nil {
+			t.Fatalf("expected malformed PollStatus reply to fail")
+		}
+		if got := prov.SandboxState(sb.SandboxID); got != sandboxdriver.StateUnknown {
+			t.Fatalf("SandboxState after malformed poll = %q, want unknown", got)
+		}
+		assertForbiddenRefused(t, ctx, prov, sb.SandboxID, preExec, reqLog)
+	})
+
+	t.Run("unknown_and_malformed_push", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		baseDrv, reqLog := newTieredMock(t)
+		var savedNotify sandboxdriver.Notifier
+		h := &mockHandler{
+			Driver: baseDrv,
+			onCreate: func(ctx context.Context, req sandboxdriver.CreateSandboxReq, notify sandboxdriver.Notifier) (sandboxdriver.CreateSandboxResp, error) {
+				savedNotify = notify
+				return baseDrv.CreateSandbox(ctx, req, notify)
+			},
+		}
+		prov, cleanup := startInProcProvider(t, h, remote.Config{MinIsolation: "I3", PollInterval: time.Hour})
+		defer cleanup()
+
+		sb, err := prov.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I3"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		preExec, err := prov.Executor(sb.SandboxID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := prov.SuspendSandboxTier(ctx, sb.SandboxID, sandboxdriver.SleepTierHot); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, pushState := range []string{sandboxdriver.StateUnknown, "bogus-state-token"} {
+			if err := savedNotify.NotifySandboxState(sandboxdriver.SandboxStateNotif{
+				SandboxID:  sb.SandboxID,
+				State:      pushState,
+				ObservedAt: time.Now().UTC(),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) && prov.SandboxState(sb.SandboxID) != sandboxdriver.StateUnknown {
+				time.Sleep(10 * time.Millisecond)
+			}
+			if got := prov.SandboxState(sb.SandboxID); got != sandboxdriver.StateUnknown {
+				t.Fatalf("push %q did not set SandboxState=unknown (got %q)", pushState, got)
+			}
+			assertForbiddenRefused(t, ctx, prov, sb.SandboxID, preExec, reqLog)
+		}
+	})
+
+	t.Run("driver_lost_preserves_sticky_suspended", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		baseDrv, _ := newTieredMock(t)
+		srvCtx, srvCancel := context.WithCancel(context.Background())
+		srv := sandboxdriver.NewServer(baseDrv)
+		c2sR, c2sW := io.Pipe()
+		s2cR, s2cW := io.Pipe()
+		srvDone := make(chan struct{})
+		go func() {
+			defer close(srvDone)
+			_ = srv.Serve(srvCtx, c2sR, s2cW)
+			_ = s2cW.Close()
+		}()
+		cli, err := sandboxdriver.NewClientFromStreams(s2cR, c2sW, sandboxdriver.ClientConfig{DisableKeepalive: true})
+		if err != nil {
+			srvCancel()
+			t.Fatal(err)
+		}
+		prov, err := remote.NewProviderWithClient(remote.Config{MinIsolation: "I3", DisableKeepalive: true, PollInterval: time.Hour}, cli)
+		if err != nil {
+			_ = cli.Close()
+			srvCancel()
+			<-srvDone
+			t.Fatal(err)
+		}
+		defer func() {
+			_ = prov.Close()
+			srvCancel()
+			<-srvDone
+		}()
+
+		sb, err := prov.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I3"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := prov.SuspendSandboxTier(ctx, sb.SandboxID, sandboxdriver.SleepTierHot); err != nil {
+			t.Fatal(err)
+		}
+		// Force driver_lost by shutting down server stream.
+		srvCancel()
+		_ = s2cW.Close()
+		_ = c2sR.Close()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) && prov.SandboxState(sb.SandboxID) != sandboxdriver.StateUnknown {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if got := prov.SandboxState(sb.SandboxID); got != sandboxdriver.StateUnknown {
+			t.Fatalf("expected StateUnknown after driver_lost, got %q", got)
+		}
+		if err := prov.CheckRPCAllowed(sb.SandboxID, sandboxdriver.MethodExecRun); !errors.Is(err, remote.ErrSandboxSuspended) {
+			t.Fatalf("CheckRPCAllowed after driver_lost err = %v, want ErrSandboxSuspended", err)
+		}
+	})
+
+	t.Run("clears_only_on_positive_running_or_destroy", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		baseDrv, _ := newTieredMock(t)
+		var savedNotify sandboxdriver.Notifier
+		h := &mockHandler{
+			Driver: baseDrv,
+			onCreate: func(ctx context.Context, req sandboxdriver.CreateSandboxReq, notify sandboxdriver.Notifier) (sandboxdriver.CreateSandboxResp, error) {
+				savedNotify = notify
+				return baseDrv.CreateSandbox(ctx, req, notify)
+			},
+		}
+		prov, cleanup := startInProcProvider(t, h, remote.Config{MinIsolation: "I3", PollInterval: time.Hour})
+		defer cleanup()
+
+		sb, err := prov.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I3"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		preExec, err := prov.Executor(sb.SandboxID)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Positive ResumeSandboxVerified clears sticky suspended after failed poll.
+		susp1, err := prov.SuspendSandboxTier(ctx, sb.SandboxID, sandboxdriver.SleepTierHot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cctx, ccancel := context.WithCancel(ctx)
+		ccancel()
+		_, _ = prov.PollStatus(cctx, sb.SandboxID)
+		if err := prov.CheckRPCAllowed(sb.SandboxID, sandboxdriver.MethodExecRun); !errors.Is(err, remote.ErrSandboxSuspended) {
+			t.Fatalf("expected sticky suspended before resume, got %v", err)
+		}
+		if _, err := prov.ResumeSandboxVerified(ctx, sandboxdriver.ResumeSandboxReq{
+			SandboxID:                      sb.SandboxID,
+			ExpectedFilesystemGenerationID: susp1.FilesystemGenerationID,
+		}); err != nil {
+			t.Fatalf("ResumeSandboxVerified: %v", err)
+		}
+		if err := prov.CheckRPCAllowed(sb.SandboxID, sandboxdriver.MethodExecRun); err != nil {
+			t.Fatalf("CheckRPCAllowed after positive resume err = %v, want nil", err)
+		}
+		if _, err := preExec.Exec(ctx, executor.ExecReq{Argv: []string{"/bin/true"}}); err != nil {
+			t.Fatalf("Exec after positive resume err = %v, want nil", err)
+		}
+
+		// 2. Positive PollStatus(running) clears sticky suspended after failed poll.
+		susp2, err := prov.SuspendSandboxTier(ctx, sb.SandboxID, sandboxdriver.SleepTierHot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cctx2, ccancel2 := context.WithCancel(ctx)
+		ccancel2()
+		_, _ = prov.PollStatus(cctx2, sb.SandboxID)
+		if err := prov.CheckRPCAllowed(sb.SandboxID, sandboxdriver.MethodExecRun); !errors.Is(err, remote.ErrSandboxSuspended) {
+			t.Fatalf("expected sticky suspended before poll(running), got %v", err)
+		}
+		if _, err := baseDrv.ResumeSandbox(ctx, sandboxdriver.ResumeSandboxReq{
+			SandboxID:                      sb.SandboxID,
+			ExpectedFilesystemGenerationID: susp2.FilesystemGenerationID,
+		}); err != nil {
+			t.Fatalf("baseDrv.ResumeSandbox: %v", err)
+		}
+		ev, err := prov.PollStatus(ctx, sb.SandboxID)
+		if err != nil || ev.State != sandboxdriver.StateRunning {
+			t.Fatalf("PollStatus after external resume = (%+v, %v)", ev, err)
+		}
+		if err := prov.CheckRPCAllowed(sb.SandboxID, sandboxdriver.MethodExecRun); err != nil {
+			t.Fatalf("CheckRPCAllowed after PollStatus(running) err = %v, want nil", err)
+		}
+
+		// 3. Positive push(running) clears sticky suspended after failed poll.
+		if _, err := prov.SuspendSandboxTier(ctx, sb.SandboxID, sandboxdriver.SleepTierHot); err != nil {
+			t.Fatal(err)
+		}
+		cctx3, ccancel3 := context.WithCancel(ctx)
+		ccancel3()
+		_, _ = prov.PollStatus(cctx3, sb.SandboxID)
+		if err := savedNotify.NotifySandboxState(sandboxdriver.SandboxStateNotif{
+			SandboxID:  sb.SandboxID,
+			State:      sandboxdriver.StateRunning,
+			ObservedAt: time.Now().UTC(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) && prov.SandboxState(sb.SandboxID) != sandboxdriver.StateRunning {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if err := prov.CheckRPCAllowed(sb.SandboxID, sandboxdriver.MethodExecRun); err != nil {
+			t.Fatalf("CheckRPCAllowed after push(running) err = %v, want nil", err)
+		}
+
+		// 4. DestroySandbox after failed poll removes tracking (fails closed with ErrSandboxNotFound).
+		if _, err := prov.SuspendSandboxTier(ctx, sb.SandboxID, sandboxdriver.SleepTierHot); err != nil {
+			t.Fatal(err)
+		}
+		cctx4, ccancel4 := context.WithCancel(ctx)
+		ccancel4()
+		_, _ = prov.PollStatus(cctx4, sb.SandboxID)
+		if err := prov.DestroySandbox(ctx, sb.SandboxID); err != nil {
+			t.Fatalf("DestroySandbox(sticky suspended): %v", err)
+		}
+		if err := prov.CheckRPCAllowed(sb.SandboxID, sandboxdriver.MethodExecRun); !errors.Is(err, remote.ErrSandboxNotFound) {
+			t.Fatalf("CheckRPCAllowed after destroy err = %v, want ErrSandboxNotFound", err)
+		}
+	})
+}
+
+// TestRedteam_UntrackedSandboxFailsClosed verifies that OpenProcWithOptions,
+// Executor, pre-vended RemoteExecutor, CheckRPCAllowed, and non-demotion
+// suspend fail closed with ErrSandboxNotFound (and send 0 wire RPCs) for both
+// never-tracked sandbox IDs and detached suspended sandbox IDs, while still
+// allowing generation-fenced DemoteSandboxTier after detach.
+func TestRedteam_UntrackedSandboxFailsClosed(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	reqLog := filepath.Join(t.TempDir(), "requests.jsonl")
+	cfg := fakedriver.DefaultConfig()
+	cfg.IsolationLevels = []string{"I3", "I4"}
+	cfg.RequestLogPath = reqLog
+	cfg.SleepTiers = []string{"hot", "cold"}
+	cfg.SleepDemoteWithoutResume = true
+	cfg.SleepMemoryBytes = 8 * 1024 * 1024
+	cfg.SleepPlacementKeys = 2
+	baseDrv, err := fakedriver.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prov, cleanup := startInProcProvider(t, baseDrv, remote.Config{MinIsolation: "I3", PollInterval: time.Hour})
+	defer cleanup()
+	if _, err := prov.Connect(ctx); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+
+	// 1. Never-tracked sandbox ID fails closed with 0 wire RPCs.
+	const ghostID = "sb_never_tracked_id"
+	if _, err := prov.OpenProcWithOptions(ctx, ghostID, sandboxdriver.ProcSpawnReq{Argv: []string{"/bin/true"}}, remote.ProcStreamOptions{}); !errors.Is(err, remote.ErrSandboxNotFound) {
+		t.Fatalf("OpenProcWithOptions(untracked) err = %v, want ErrSandboxNotFound", err)
+	}
+	if raw, _ := os.ReadFile(reqLog); len(raw) != 0 {
+		t.Fatalf("OpenProcWithOptions(untracked) sent RPC on the wire: %q", string(raw))
+	}
+	if _, err := prov.Executor(ghostID); !errors.Is(err, remote.ErrSandboxNotFound) {
+		t.Fatalf("Executor(untracked) err = %v, want ErrSandboxNotFound", err)
+	}
+	if err := prov.CheckRPCAllowed(ghostID, sandboxdriver.MethodExecRun); !errors.Is(err, remote.ErrSandboxNotFound) {
+		t.Fatalf("CheckRPCAllowed(untracked, exec.run) err = %v, want ErrSandboxNotFound", err)
+	}
+	if err := prov.CheckRPCAllowed(ghostID, sandboxdriver.MethodPTYOpen); !errors.Is(err, remote.ErrSandboxNotFound) {
+		t.Fatalf("CheckRPCAllowed(untracked, pty.open) err = %v, want ErrSandboxNotFound", err)
+	}
+	if err := prov.SuspendSandbox(ctx, ghostID); !errors.Is(err, remote.ErrSandboxNotFound) {
+		t.Fatalf("SuspendSandbox(untracked) err = %v, want ErrSandboxNotFound", err)
+	}
+	if _, err := prov.SuspendSandboxTier(ctx, ghostID, sandboxdriver.SleepTierHot); !errors.Is(err, remote.ErrSandboxNotFound) {
+		t.Fatalf("SuspendSandboxTier(untracked) err = %v, want ErrSandboxNotFound", err)
+	}
+	if raw, _ := os.ReadFile(reqLog); len(raw) != 0 {
+		t.Fatalf("untracked sandbox calls sent RPCs on the wire: %q", string(raw))
+	}
+
+	// 2. Detached suspended sandbox fails closed for proc/exec/pty/check,
+	//    while still permitting generation-fenced DemoteSandboxTier.
+	sb, err := prov.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I3"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	preExec, err := prov.Executor(sb.SandboxID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	suspResp, err := prov.SuspendSandboxTier(ctx, sb.SandboxID, sandboxdriver.SleepTierHot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prov.DetachSandbox(sb.SandboxID)
+
+	before, _ := os.ReadFile(reqLog)
+	if _, err := prov.OpenProcWithOptions(ctx, sb.SandboxID, sandboxdriver.ProcSpawnReq{Argv: []string{"/bin/true"}}, remote.ProcStreamOptions{}); !errors.Is(err, remote.ErrSandboxNotFound) {
+		t.Fatalf("OpenProcWithOptions(detached suspended) err = %v, want ErrSandboxNotFound", err)
+	}
+	if _, err := preExec.Exec(ctx, executor.ExecReq{Argv: []string{"/bin/true"}}); !errors.Is(err, remote.ErrSandboxNotFound) {
+		t.Fatalf("preExec.Exec(detached suspended) err = %v, want ErrSandboxNotFound", err)
+	}
+	if _, err := prov.Executor(sb.SandboxID); !errors.Is(err, remote.ErrSandboxNotFound) {
+		t.Fatalf("Executor(detached suspended) err = %v, want ErrSandboxNotFound", err)
+	}
+	if err := prov.CheckRPCAllowed(sb.SandboxID, sandboxdriver.MethodExecRun); !errors.Is(err, remote.ErrSandboxNotFound) {
+		t.Fatalf("CheckRPCAllowed(detached suspended, exec.run) err = %v, want ErrSandboxNotFound", err)
+	}
+	if err := prov.CheckRPCAllowed(sb.SandboxID, sandboxdriver.MethodPTYClose); !errors.Is(err, remote.ErrSandboxNotFound) {
+		t.Fatalf("CheckRPCAllowed(detached suspended, pty.close) err = %v, want ErrSandboxNotFound", err)
+	}
+	after, _ := os.ReadFile(reqLog)
+	if sent := strings.TrimPrefix(string(after), string(before)); sent != "" {
+		t.Fatalf("detached suspended sandbox calls sent RPCs on the wire: %q", sent)
+	}
+
+	// Generation-fenced DemoteSandboxTier remains allowed after detach (post-restart P6 demotion).
+	demResp, err := prov.DemoteSandboxTier(ctx, sb.SandboxID, sandboxdriver.SleepTierCold, suspResp.FilesystemGenerationID)
+	if err != nil || demResp.Tier != sandboxdriver.SleepTierCold {
+		t.Fatalf("DemoteSandboxTier(detached suspended) = (%+v, %v), want cold", demResp, err)
+	}
+}

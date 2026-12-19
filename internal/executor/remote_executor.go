@@ -44,6 +44,16 @@ func WithGatewayCAPath(caPath string) RemoteExecutorOption {
 	}
 }
 
+// WithBeforeRPCCheck installs a pre-flight guard called before every RPC sent
+// by RemoteExecutor and any PTYStream it opens. Returning a non-nil error fails
+// the call closed without putting any bytes on the wire (used by remote.Provider
+// to enforce the suspended-sandbox RPC allowlist, proposal 6.2).
+func WithBeforeRPCCheck(fn func(method string) error) RemoteExecutorOption {
+	return func(r *RemoteExecutor) {
+		r.beforeRPC = fn
+	}
+}
+
 // RemoteExecutor implements Contract C2 (WorkspaceExecutor) over an out-of-process
 // pkg/sandboxdriver.Client. Keepalives (60–120s in production) are maintained by the
 // underlying client, and every operation fails closed with ErrDriverLost if the driver
@@ -53,6 +63,7 @@ type RemoteExecutor struct {
 	sandboxID        string
 	defaultOutputCap int
 	gatewayCAPath    string
+	beforeRPC        func(method string) error
 }
 
 var (
@@ -159,8 +170,18 @@ func (r *RemoteExecutor) checkAlive() error {
 	return nil
 }
 
-func (r *RemoteExecutor) Read(ctx context.Context, req ReadReq) (ReadResp, error) {
+func (r *RemoteExecutor) checkRPC(method string) error {
 	if err := r.checkAlive(); err != nil {
+		return err
+	}
+	if r.beforeRPC != nil {
+		return r.beforeRPC(method)
+	}
+	return nil
+}
+
+func (r *RemoteExecutor) Read(ctx context.Context, req ReadReq) (ReadResp, error) {
+	if err := r.checkRPC(sandboxdriver.MethodFSRead); err != nil {
 		return ReadResp{}, err
 	}
 	resp, err := r.client.FSRead(ctx, sandboxdriver.FSReadReq{
@@ -189,7 +210,7 @@ func (r *RemoteExecutor) Read(ctx context.Context, req ReadReq) (ReadResp, error
 }
 
 func (r *RemoteExecutor) Write(ctx context.Context, req WriteReq) (WriteResp, error) {
-	if err := r.checkAlive(); err != nil {
+	if err := r.checkRPC(sandboxdriver.MethodFSWrite); err != nil {
 		return WriteResp{}, err
 	}
 	resp, err := r.client.FSWrite(ctx, sandboxdriver.FSWriteReq{
@@ -209,7 +230,7 @@ func (r *RemoteExecutor) Write(ctx context.Context, req WriteReq) (WriteResp, er
 }
 
 func (r *RemoteExecutor) Edit(ctx context.Context, req EditReq) (EditResp, error) {
-	if err := r.checkAlive(); err != nil {
+	if err := r.checkRPC(sandboxdriver.MethodFSEdit); err != nil {
 		return EditResp{}, err
 	}
 	ops := make([]sandboxdriver.FSEditOp, len(req.Edits))
@@ -236,7 +257,7 @@ func (r *RemoteExecutor) Edit(ctx context.Context, req EditReq) (EditResp, error
 }
 
 func (r *RemoteExecutor) Exec(ctx context.Context, req ExecReq) (ExecResp, error) {
-	if err := r.checkAlive(); err != nil {
+	if err := r.checkRPC(sandboxdriver.MethodExecRun); err != nil {
 		return ExecResp{}, err
 	}
 	if len(req.Argv) == 0 || strings.TrimSpace(req.Argv[0]) == "" {
@@ -301,7 +322,7 @@ func (r *RemoteExecutor) Exec(ctx context.Context, req ExecReq) (ExecResp, error
 }
 
 func (r *RemoteExecutor) Upload(ctx context.Context, req UploadReq) (UploadResp, error) {
-	if err := r.checkAlive(); err != nil {
+	if err := r.checkRPC(sandboxdriver.MethodFSUpload); err != nil {
 		return UploadResp{}, err
 	}
 	if req.IsBundle && !r.SupportsGitWorkspace() {
@@ -335,7 +356,7 @@ func (r *RemoteExecutor) Upload(ctx context.Context, req UploadReq) (UploadResp,
 }
 
 func (r *RemoteExecutor) Download(ctx context.Context, req DownloadReq) (DownloadResp, error) {
-	if err := r.checkAlive(); err != nil {
+	if err := r.checkRPC(sandboxdriver.MethodFSDownload); err != nil {
 		return DownloadResp{}, err
 	}
 	if (req.AsGitBundle || req.IncludeGitInternals) && !r.SupportsGitWorkspace() {
@@ -418,7 +439,7 @@ func (r *RemoteExecutor) Download(ctx context.Context, req DownloadReq) (Downloa
 // Manifest executes a capability-gated metadata-only workspace walk (fs.manifest)
 // returning entry metadata and SHA-256 digests without file payload bytes.
 func (r *RemoteExecutor) Manifest(ctx context.Context, req ManifestReq) (ManifestResp, error) {
-	if err := r.checkAlive(); err != nil {
+	if err := r.checkRPC(sandboxdriver.MethodFSManifest); err != nil {
 		return ManifestResp{}, err
 	}
 	if !r.SupportsManifest() {
@@ -457,7 +478,7 @@ func (r *RemoteExecutor) Manifest(ctx context.Context, req ManifestReq) (Manifes
 }
 
 func (r *RemoteExecutor) PTYAttach(ctx context.Context, req PTYAttachReq) (PTYStream, error) {
-	if err := r.checkAlive(); err != nil {
+	if err := r.checkRPC(sandboxdriver.MethodPTYOpen); err != nil {
 		return nil, err
 	}
 	resp, err := r.client.PTYOpen(ctx, sandboxdriver.PTYOpenReq{
@@ -480,6 +501,7 @@ func (r *RemoteExecutor) PTYAttach(ctx context.Context, req PTYAttachReq) (PTYSt
 		sandboxID: r.sandboxID,
 		ptyID:     resp.PTYID,
 		streamID:  resp.StreamID,
+		beforeRPC: r.beforeRPC,
 		exitCh:    make(chan struct{}),
 	}
 	st.cond = sync.NewCond(&st.mu)
@@ -574,6 +596,7 @@ type remotePTYStream struct {
 	sandboxID string
 	ptyID     string
 	streamID  string
+	beforeRPC func(method string) error
 	unsub     func()
 
 	mu        sync.Mutex
@@ -623,6 +646,11 @@ func (s *remotePTYStream) Write(p []byte) (int, error) {
 		}
 		return 0, ErrDriverLost
 	}
+	if s.beforeRPC != nil {
+		if err := s.beforeRPC(sandboxdriver.MethodPTYWrite); err != nil {
+			return 0, err
+		}
+	}
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -652,6 +680,11 @@ func (s *remotePTYStream) Resize(ctx context.Context, cols, rows int) error {
 			return err
 		}
 		return ErrDriverLost
+	}
+	if s.beforeRPC != nil {
+		if err := s.beforeRPC(sandboxdriver.MethodPTYResize); err != nil {
+			return err
+		}
 	}
 	_, err := s.client.PTYResize(ctx, sandboxdriver.PTYResizeReq{
 		SandboxID: s.sandboxID,
@@ -692,6 +725,11 @@ func (s *remotePTYStream) Close() error {
 			s.unsub()
 		}
 		if s.client.Alive() {
+			if s.beforeRPC != nil {
+				if err := s.beforeRPC(sandboxdriver.MethodPTYClose); err != nil {
+					return
+				}
+			}
 			closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
 			_, retErr = s.client.PTYClose(closeCtx, sandboxdriver.PTYCloseReq{

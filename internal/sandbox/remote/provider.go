@@ -42,6 +42,10 @@ var (
 
 	// ErrInvalidParams indicates invalid or malformed remote sandbox parameters.
 	ErrInvalidParams = sandboxdriver.ErrInvalidParams
+
+	// ErrSandboxSuspended is returned fail-closed when an RPC forbidden for a
+	// suspended sandbox is attempted (proposal 6.2).
+	ErrSandboxSuspended = errors.New("remote sandbox is suspended")
 )
 
 // PlacementPolicyRecord records the effective Zone 1 / Zone 2 security posture
@@ -145,6 +149,7 @@ type SandboxInstance struct {
 	RealizedIsolation string                         `json:"realized_isolation"`
 	WorkDir           string                         `json:"work_dir,omitempty"`
 	State             string                         `json:"state"`
+	SleepTier         string                         `json:"sleep_tier,omitempty"`
 	CreatedAt         time.Time                      `json:"created_at"`
 	Attestation       *sandboxdriver.Attestation     `json:"attestation,omitempty"`
 	EffectiveEgress   *sandboxdriver.EffectiveEgress `json:"effective_egress,omitempty"`
@@ -155,6 +160,7 @@ type SandboxInstance struct {
 
 type trackedSandbox struct {
 	instance          SandboxInstance
+	suspended         bool // sticky suspended flag (proposal 6.2a); cleared ONLY by positive running observation or destroy
 	requiredMinRank   int
 	realizedRank      int
 	attestationFailed bool
@@ -898,6 +904,7 @@ func (p *Provider) CreateSandbox(ctx context.Context, req sandboxdriver.CreateSa
 	pollCtx, pollCancel := context.WithCancel(context.Background())
 	ts := &trackedSandbox{
 		instance:        inst,
+		suspended:       inst.State == sandboxdriver.StateSuspended,
 		requiredMinRank: reqRank,
 		realizedRank:    realizedRank,
 		pollCancel:      pollCancel,
@@ -1124,6 +1131,15 @@ func (p *Provider) AttachSandboxWithProfile(ctx context.Context, sandboxID, remo
 		if ev.EffectiveEgress != nil {
 			existing.instance.EffectiveEgress = cloneEffectiveEgress(ev.EffectiveEgress)
 		}
+		if ev.State == sandboxdriver.StateSuspended {
+			existing.suspended = true
+			if ev.SleepTier != "" {
+				existing.instance.SleepTier = ev.SleepTier
+			}
+		} else if ev.State == sandboxdriver.StateRunning && (ev.EffectiveEgress == nil || !ev.EffectiveEgress.Mismatch) {
+			existing.suspended = false
+			existing.instance.SleepTier = ""
+		}
 		p.mu.Unlock()
 		return ev, nil
 	}
@@ -1139,9 +1155,11 @@ func (p *Provider) AttachSandboxWithProfile(ctx context.Context, sandboxID, remo
 			RemoteRef:         strings.TrimSpace(remoteRef),
 			RealizedIsolation: p.maxIsolation,
 			State:             ev.State,
+			SleepTier:         ev.SleepTier,
 			CreatedAt:         time.Now().UTC(),
 			EffectiveEgress:   cloneEffectiveEgress(ev.EffectiveEgress),
 		},
+		suspended:       ev.State == sandboxdriver.StateSuspended,
 		requiredMinRank: minRank,
 		realizedRank:    realizedRank,
 		pollCancel:      pollCancel,
@@ -1155,9 +1173,70 @@ func (p *Provider) AttachSandboxWithProfile(ctx context.Context, sandboxID, remo
 	return ev, nil
 }
 
+// CheckRPCAllowed enforces proposal 6.2(a) for callers dispatching raw client
+// RPCs (such as orchestrator shell/exec helpers): while a sandbox is suspended
+// (tracked via a sticky flag that is never cleared by StateUnknown), ONLY
+// sandbox.status, sandbox.list, sandbox.destroy, demotion sandbox.suspend, and
+// sandbox.resume are permitted. Untracked sandbox IDs fail closed with
+// ErrSandboxNotFound.
+func (p *Provider) CheckRPCAllowed(sandboxID, method string) error {
+	return p.checkSuspendedRPCAllowed(sandboxID, method, "", false)
+}
+
+// checkSuspendedRPCAllowed enforces proposal 6.2(a): while a sandbox is
+// suspended, ONLY sandbox.status, sandbox.list, sandbox.destroy, demotion
+// sandbox.suspend (strictly lower tier rank), and sandbox.resume may be sent
+// for it. Every other RPC fails closed with ErrSandboxSuspended before any
+// bytes are put on the wire. Untracked sandbox IDs fail closed with
+// ErrSandboxNotFound (except allowlisted lifecycle RPCs and fenced demotions
+// carrying expected_filesystem_generation_id on detached suspended sandboxes).
+func (p *Provider) checkSuspendedRPCAllowed(sandboxID, method, targetTier string, allowUntrackedDemotion bool) error {
+	sandboxID = strings.TrimSpace(sandboxID)
+	switch method {
+	case sandboxdriver.MethodSandboxStatus,
+		sandboxdriver.MethodSandboxList,
+		sandboxdriver.MethodSandboxDestroy,
+		sandboxdriver.MethodSandboxResume:
+		return nil
+	}
+	p.mu.RLock()
+	ts, ok := p.sandboxes[sandboxID]
+	suspended := ok && ts != nil && ts.suspended
+	currentTier := ""
+	if ok && ts != nil {
+		currentTier = ts.instance.SleepTier
+	}
+	p.mu.RUnlock()
+	if !ok || ts == nil {
+		if allowUntrackedDemotion && method == sandboxdriver.MethodSandboxSuspend &&
+			targetTier != "" && sandboxdriver.IsValidSleepTier(targetTier) {
+			return nil
+		}
+		return fmt.Errorf("%w: sandbox %q", ErrSandboxNotFound, sandboxID)
+	}
+	if !suspended {
+		return nil
+	}
+	if method == sandboxdriver.MethodSandboxSuspend {
+		if targetTier != "" && currentTier != "" &&
+			sandboxdriver.IsValidSleepTier(targetTier) &&
+			sandboxdriver.IsValidSleepTier(currentTier) &&
+			sandboxdriver.SleepTierRank(targetTier) < sandboxdriver.SleepTierRank(currentTier) {
+			return nil
+		}
+		return fmt.Errorf("%w: non-demotion %s (current tier %q, requested %q) refused for sandbox %q",
+			ErrSandboxSuspended, method, currentTier, targetTier, sandboxID)
+	}
+	return fmt.Errorf("%w: RPC %q is forbidden while sandbox %q is suspended",
+		ErrSandboxSuspended, method, sandboxID)
+}
+
 // SuspendSandbox requests suspending a remote sandbox (returns ErrNotSupported if unsupported).
 func (p *Provider) SuspendSandbox(ctx context.Context, sandboxID string) error {
 	if err := p.checkHealthy(); err != nil {
+		return err
+	}
+	if err := p.checkSuspendedRPCAllowed(sandboxID, sandboxdriver.MethodSandboxSuspend, "", false); err != nil {
 		return err
 	}
 	p.mu.RLock()
@@ -1195,8 +1274,25 @@ func (p *Provider) ResumeSandbox(ctx context.Context, sandboxID string) error {
 		p.recordObservedState(sandboxID, sandboxdriver.StateUnknown, nil, errMsg, "lifecycle", now, true)
 		return errors.New(errMsg)
 	}
+	p.setTrackedSleepTier(sandboxID, "")
 	p.recordObservedState(sandboxID, resp.State, nil, "", "lifecycle", now, true)
 	return nil
+}
+
+// SupportsFSCKRecovery reports whether the connected driver advertised
+// capabilities.sleep_tiers.fsck_recovery in its handshake (proposal I4).
+func (p *Provider) SupportsFSCKRecovery() bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.handshake != nil && p.handshake.Capabilities.SleepTiers != nil && p.handshake.Capabilities.SleepTiers.FSCKRecovery
+}
+
+func (p *Provider) setTrackedSleepTier(sandboxID, tier string) {
+	p.mu.Lock()
+	if ts, ok := p.sandboxes[sandboxID]; ok && ts != nil {
+		ts.instance.SleepTier = tier
+	}
+	p.mu.Unlock()
 }
 
 // EffectiveSleepTiers returns the sleep tiers the connected driver advertised in
@@ -1279,6 +1375,10 @@ func (p *Provider) suspendSandboxWith(ctx context.Context, req sandboxdriver.Sus
 	if err := p.checkHealthy(); err != nil {
 		return sandboxdriver.SuspendSandboxResp{}, err
 	}
+	allowUntrackedDemotion := strings.TrimSpace(req.ExpectedFilesystemGenerationID) != ""
+	if err := p.checkSuspendedRPCAllowed(req.SandboxID, sandboxdriver.MethodSandboxSuspend, req.Tier, allowUntrackedDemotion); err != nil {
+		return sandboxdriver.SuspendSandboxResp{}, err
+	}
 	p.mu.RLock()
 	cli := p.client
 	p.mu.RUnlock()
@@ -1292,6 +1392,7 @@ func (p *Provider) suspendSandboxWith(ctx context.Context, req sandboxdriver.Sus
 		p.recordObservedState(req.SandboxID, sandboxdriver.StateUnknown, nil, errMsg, "lifecycle", now, true)
 		return sandboxdriver.SuspendSandboxResp{}, errors.New(errMsg)
 	}
+	p.setTrackedSleepTier(req.SandboxID, resp.Tier)
 	p.recordObservedState(req.SandboxID, resp.State, nil, "", "lifecycle", now, true)
 	return resp, nil
 }
@@ -1317,6 +1418,7 @@ func (p *Provider) ResumeSandboxVerified(ctx context.Context, req sandboxdriver.
 		p.recordObservedState(req.SandboxID, sandboxdriver.StateUnknown, nil, errMsg, "lifecycle", now, true)
 		return sandboxdriver.ResumeSandboxResp{}, errors.New(errMsg)
 	}
+	p.setTrackedSleepTier(req.SandboxID, "")
 	p.recordObservedState(req.SandboxID, resp.State, nil, "", "lifecycle", now, true)
 	return resp, nil
 }
@@ -1458,6 +1560,7 @@ func (p *Provider) pollStatus(ctx context.Context, sandboxID, remoteRef, egressP
 		}
 	}
 
+	egressMismatch := resp.EffectiveEgress != nil && resp.EffectiveEgress.Mismatch
 	p.mu.Lock()
 	if ts, ok := p.sandboxes[sandboxID]; ok {
 		if resp.Attestation != nil {
@@ -1469,6 +1572,15 @@ func (p *Provider) pollStatus(ctx context.Context, sandboxID, remoteRef, egressP
 		}
 		if resp.EffectiveEgress != nil {
 			ts.instance.EffectiveEgress = cloneEffectiveEgress(resp.EffectiveEgress)
+		}
+		if resp.State == sandboxdriver.StateSuspended {
+			ts.suspended = true
+			if resp.SleepTier != "" {
+				ts.instance.SleepTier = resp.SleepTier
+			}
+		} else if resp.State == sandboxdriver.StateRunning && !egressMismatch {
+			ts.suspended = false
+			ts.instance.SleepTier = ""
 		}
 	}
 	p.mu.Unlock()
@@ -1492,7 +1604,11 @@ func (p *Provider) pollStatus(ctx context.Context, sandboxID, remoteRef, egressP
 		DemotionTargetTier: resp.DemotionTargetTier,
 		DemotionStartedAt:  resp.DemotionStartedAt,
 	}
-	p.recordObservedState(sandboxID, resp.State, resp.ExitCode, resp.Detail, "poll", obsAt, false)
+	obsState := resp.State
+	if egressMismatch && obsState == sandboxdriver.StateRunning {
+		obsState = sandboxdriver.StateUnknown
+	}
+	p.recordObservedState(sandboxID, obsState, resp.ExitCode, resp.Detail, "poll", obsAt, false)
 	return ev, nil
 }
 
@@ -1547,7 +1663,11 @@ func (p *Provider) SubscribeState(sandboxID string) (<-chan StateEvent, func()) 
 
 // Executor returns a Contract C2 RemoteExecutor bound to sandboxID.
 func (p *Provider) Executor(sandboxID string) (*executor.RemoteExecutor, error) {
+	sandboxID = strings.TrimSpace(sandboxID)
 	if err := p.checkHealthy(); err != nil {
+		return nil, err
+	}
+	if err := p.checkSuspendedRPCAllowed(sandboxID, "executor", "", false); err != nil {
 		return nil, err
 	}
 	p.mu.RLock()
@@ -1561,7 +1681,11 @@ func (p *Provider) Executor(sandboxID string) (*executor.RemoteExecutor, error) 
 	if !exists {
 		return nil, fmt.Errorf("%w: sandbox %q", ErrSandboxNotFound, sandboxID)
 	}
-	var opts []executor.RemoteExecutorOption
+	opts := []executor.RemoteExecutorOption{
+		executor.WithBeforeRPCCheck(func(method string) error {
+			return p.checkSuspendedRPCAllowed(sandboxID, method, "", false)
+		}),
+	}
 	if gatewayCAPath != "" {
 		opts = append(opts, executor.WithGatewayCAPath(gatewayCAPath))
 	}
@@ -1860,6 +1984,15 @@ func (p *Provider) handlePushState(n sandboxdriver.SandboxStateNotif) {
 		shouldEmit = true
 	}
 	ts.instance.State = state
+	if state == sandboxdriver.StateSuspended {
+		ts.suspended = true
+		if n.SleepTier != "" {
+			ts.instance.SleepTier = n.SleepTier
+		}
+	} else if state == sandboxdriver.StateRunning {
+		ts.suspended = false
+		ts.instance.SleepTier = ""
+	}
 	if ts.lastEmitted != state {
 		ts.lastEmitted = state
 		shouldEmit = true
@@ -1952,6 +2085,12 @@ func (p *Provider) recordObservedState(sandboxID, state string, exitCode *int, d
 	shouldEmit := forceEmit
 	if ts, ok := p.sandboxes[sandboxID]; ok {
 		ts.instance.State = state
+		switch state {
+		case sandboxdriver.StateSuspended:
+			ts.suspended = true
+		case sandboxdriver.StateRunning:
+			ts.suspended = false
+		}
 		if ts.lastEmitted != state {
 			ts.lastEmitted = state
 			shouldEmit = true

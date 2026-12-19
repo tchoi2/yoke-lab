@@ -488,6 +488,17 @@ func (o *Orchestrator) shutdownOneRemoteSandbox(
 		return
 	}
 
+	// Cleanly suspended remote sandboxes with verified snapshots stay suspended
+	// across daemon restarts (QS.5): detach from Provider so Provider.Close() does
+	// not destroy them, and preserve their binding, tier, and generation untouched.
+	if disp == dispositionKeep && pollErr == nil && pollEv.State == sandboxdriver.StateSuspended &&
+		!untrustedSleep && snapshotVerified && !env.SnapshotPending && env.State == "suspended" {
+		if entry != nil && entry.cfg.Provider != nil {
+			entry.cfg.Provider.DetachSandbox(ls.sandboxID)
+		}
+		return
+	}
+
 	// dispositionKeep, dispositionSnapshotThenDestroy (snapshot failed), or dispositionReapPending:
 	// NEVER destroy on shutdown! Detach from Provider so Provider.Close() skips sandbox.destroy,
 	// preserve sandbox_id/remote_ref in SQLite, and emit an explicit loud warning + C6 event.
@@ -710,21 +721,32 @@ func (o *Orchestrator) handleRemoteStateEvent(entry *remoteDriverEntry, ev remot
 			envState := "sleeping"
 			nextSbID := ""
 			nextRef := ""
+			preserveSuspended := false
 			if isUncertain {
-				envState = "degraded"
-				if !o.testMutantUnbindOnDriverLost {
-					// B1: on driver_lost / StateUnknown the remote sandbox may still be alive
-					// with unsnapshotted work. Keep sandbox_id and remote_ref bound on the
-					// degraded row so reconcile/reattach (#52 R7) can snapshot before destroying,
-					// and so the leftover-sandbox scan never mistakes it for an orphan.
-					nextSbID = liveSbID
-					nextRef = firstNonEmpty(strings.TrimSpace(liveRef), liveSbID)
+				if curEnv, isRem, eerr := o.agentRemoteEnv(agentID); eerr == nil && isRem &&
+					curEnv.State == "suspended" && envHasSleepRecord(curEnv) && !curEnv.SnapshotPending && !o.envHasUntrustedSleepMarker(curEnv) {
+					// A cleanly suspended sandbox already has an I1 verified snapshot:
+					// keep its suspended binding, tier, and generation intact so
+					// reconnect/startup reconcile can validate it under QS.5.
+					preserveSuspended = true
+				} else {
+					envState = "degraded"
+					if !o.testMutantUnbindOnDriverLost {
+						// B1: on driver_lost / StateUnknown the remote sandbox may still be alive
+						// with unsnapshotted work. Keep sandbox_id and remote_ref bound on the
+						// degraded row so reconcile/reattach (#52 R7) can snapshot before destroying,
+						// and so the leftover-sandbox scan never mistakes it for an orphan.
+						nextSbID = liveSbID
+						nextRef = firstNonEmpty(strings.TrimSpace(liveRef), liveSbID)
+					}
 				}
 			}
-			if isUncertain && envState == "degraded" && nextSbID != "" {
-				o.degradeEnvBinding(fence, liveEnvID, nextSbID, nextRef, detailMsg, true, now)
-			} else {
-				_ = o.cfg.Store.UpdateEnvironmentBindingFenced(fence, liveEnvID, nextSbID, nextRef, envState, detailMsg, now)
+			if !preserveSuspended {
+				if isUncertain && envState == "degraded" && nextSbID != "" {
+					o.degradeEnvBinding(fence, liveEnvID, nextSbID, nextRef, detailMsg, true, now)
+				} else {
+					_ = o.cfg.Store.UpdateEnvironmentBindingFenced(fence, liveEnvID, nextSbID, nextRef, envState, detailMsg, now)
+				}
 			}
 			if agtErr == nil && agt.State != store.AgentStateRetired {
 				if adp, aerr := o.cfg.Driver.AdapterFor(agt.Harness); aerr == nil {
@@ -1018,9 +1040,7 @@ func (o *Orchestrator) reconcileOneRemoteAgent(
 				o.checkLeaseLost(err)
 				return false, fmt.Errorf("finalize retired remote agent %q reap: %w", row.Agent.ID, err)
 			}
-			if envHasSleepRecord(env) {
-				_ = o.cfg.Store.ClearSleepStateFenced(fence, env.ID, WakePathRehydrateFallback, now)
-			}
+			_ = o.cfg.Store.DestroyAllSleepGenerationsFenced(fence, env.ID, now)
 			o.mu.Lock()
 			delete(o.reapBackoff, row.Agent.ID)
 			o.mu.Unlock()
@@ -1028,7 +1048,20 @@ func (o *Orchestrator) reconcileOneRemoteAgent(
 		}
 
 		snapshotVerified := o.verifyRemoteAgentSnapshots(ctx, row.Agent.ID, env)
-		untrustedSleep := o.envHasUntrustedSleepMarker(env)
+		reconcileMarked := envHasSleepRecord(env) && strings.TrimSpace(env.SleepFallbackReason) != ""
+		var (
+			activeSleepGen *store.SleepGeneration
+			untrustedSleep bool
+		)
+		if envHasSleepRecord(env) && o.cfg.Store != nil {
+			if ag, aerr := o.cfg.Store.ActiveSleepGeneration(env.ID); aerr == nil {
+				activeSleepGen = &ag
+			} else if !reconcileMarked {
+				untrustedSleep = true
+			}
+		} else if envHasSleepRecord(env) && !reconcileMarked {
+			untrustedSleep = true
+		}
 
 		var (
 			pollEv  remote.StateEvent
@@ -1066,7 +1099,20 @@ func (o *Orchestrator) reconcileOneRemoteAgent(
 		}
 
 		disp := decideDisposition(env, pollEv, pollErr, snapshotVerified)
-		if untrustedSleep {
+		if pollErr == nil && pollEv.State == sandboxdriver.StateSuspended && !untrustedSleep && activeSleepGen != nil {
+			markedFallback, rerr := o.reconcileSuspendedSleepObservationLocked(fence, entry, row.Agent, env, targetID, activeSleepGen, pollEv, now)
+			if rerr != nil {
+				return false, rerr
+			}
+			if !markedFallback && env.State == "degraded" && o.envDegradedByDriverLoss(env) && snapshotVerified && !env.SnapshotPending {
+				_ = o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, targetID, firstNonEmpty(env.RemoteRef, targetID), "suspended", "", now)
+			}
+			disp = dispositionKeep
+		} else if reconcileMarked && pollErr == nil && pollEv.State == sandboxdriver.StateSuspended {
+			// Already marked for next-wake rehydrate_fallback (advert_lost/mismatch);
+			// keep suspended during reconcile so next wake executes the fallback.
+			disp = dispositionKeep
+		} else if untrustedSleep || (reconcileMarked && (isTypedSandboxNotFound(pollErr) || (pollErr == nil && pollEv.State != sandboxdriver.StateUnknown))) {
 			// Never snapshot a sandbox carrying the untrusted sleep marker (a
 			// fallback abandoned its generations, or a crash landed between
 			// consume and FinishSleepWakeFenced). Force plain destroy whenever
@@ -1251,6 +1297,161 @@ func (o *Orchestrator) reconcileOneRemoteAgent(
 	o.mu.Unlock()
 	o.cfg.Driver.TrackActive(row.Agent.ID, false)
 	return true, nil
+}
+
+// reconcileSuspendedSleepObservationLocked applies proposal QS.5 + I6 to a
+// suspended sandbox observed via sandbox.status during startup reconcile or
+// driver reconnect. It adopts a completed in-flight P6 demotion when the
+// driver reports a committed strictly-lower advertised tier, then compares the
+// driver-reported tier and filesystem_generation_id against activeSleepGen and
+// effective advertised tiers. NEVER calls sandbox.resume.
+// Caller MUST hold agentReconcileLock(agt.ID).
+func (o *Orchestrator) reconcileSuspendedSleepObservationLocked(
+	fence store.LeaderFence,
+	entry *remoteDriverEntry,
+	agt store.Agent,
+	env store.Environment,
+	targetID string,
+	activeSleepGen *store.SleepGeneration,
+	pollEv remote.StateEvent,
+	now time.Time,
+) (bool, error) {
+	effectiveTiers := o.sleepWakeTiers(entry)
+	// If a P6 demotion was in progress for activeSleepGen before restart or
+	// driver reconnect and the driver now reports a committed strictly-lower
+	// advertised tier with a new generation, adopt it through G6 before QS.5
+	// validation so a completed in-flight demotion is not misclassified as a
+	// mismatch.
+	if env.Demoting() &&
+		sandboxdriver.IsValidSleepTier(pollEv.SleepTier) &&
+		sandboxdriver.SleepTierRank(pollEv.SleepTier) < sandboxdriver.SleepTierRank(activeSleepGen.Tier) &&
+		strings.TrimSpace(pollEv.FilesystemGenerationID) != "" &&
+		pollEv.FilesystemGenerationID != activeSleepGen.GenerationID {
+		lowerAdvertised := false
+		for _, t := range effectiveTiers {
+			if t == pollEv.SleepTier {
+				lowerAdvertised = true
+				break
+			}
+		}
+		if lowerAdvertised {
+			if res := o.applyPolledDemotionStatusLocked(fence, entry, agt.ID, activeSleepGen.GenerationID, firstNonEmpty(env.DemotionInProgressReason, DemotionReasonPolicy), pollEv); res == polledCommitted {
+				if updated, uerr := o.cfg.Store.ActiveSleepGeneration(env.ID); uerr == nil {
+					activeSleepGen = &updated
+				}
+			}
+		}
+	}
+	// Proposal QS.5 + I6: compare driver-reported tier & generation against
+	// the active row and advertised tiers. NEVER resume during reconcile.
+	if reason := reconcileSuspendedSleepCheck(activeSleepGen, pollEv, effectiveTiers); reason != "" {
+		if merr := o.cfg.Store.MarkSleepReconcileFallbackFenced(fence, env.ID, reason, now); merr != nil {
+			o.checkLeaseLost(merr)
+			return false, merr
+		}
+		o.emitSleepEvent("remote.sleep_reconcile_fallback_marked", agt, map[string]any{
+			"sandbox_id":          targetID,
+			"fallback_reason":     reason,
+			"recorded_tier":       activeSleepGen.Tier,
+			"recorded_generation": activeSleepGen.GenerationID,
+			"reported_tier":       pollEv.SleepTier,
+			"reported_generation": pollEv.FilesystemGenerationID,
+		})
+		return true, nil
+	}
+	return false, nil
+}
+
+// reconcileSuspendedAgentsForDriver runs proposal QS.5 status-only validation
+// for all non-retired suspended environments bound to entry after a driver
+// reconnect. It NEVER calls sandbox.resume and leaves missing/non-suspended
+// sandboxes untouched for next wake's state-mismatch classification.
+func (o *Orchestrator) reconcileSuspendedAgentsForDriver(ctx context.Context, fence store.LeaderFence, entry *remoteDriverEntry) {
+	if o.cfg.Store == nil || entry == nil || entry.cfg.Provider == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rows, err := o.cfg.Store.ListRemoteAgentsForReconcile()
+	if err != nil {
+		return
+	}
+	for _, row := range rows {
+		if ctx.Err() != nil {
+			return
+		}
+		if row.Agent.State == store.AgentStateRetired {
+			continue
+		}
+		if strings.TrimSpace(row.Environment.DriverName) != entry.name {
+			continue
+		}
+		if !envHasSleepRecord(row.Environment) || strings.TrimSpace(row.Environment.SleepFallbackReason) != "" {
+			continue
+		}
+		if firstNonEmpty(strings.TrimSpace(row.Environment.SandboxID), strings.TrimSpace(row.Environment.RemoteRef)) == "" {
+			continue
+		}
+		o.reconcileOneSuspendedAgentOnDriver(ctx, fence, entry, row.Agent.ID)
+	}
+}
+
+func (o *Orchestrator) reconcileOneSuspendedAgentOnDriver(ctx context.Context, fence store.LeaderFence, entry *remoteDriverEntry, agentID string) {
+	agentMu := o.agentReconcileLock(agentID)
+	agentMu.Lock()
+	defer agentMu.Unlock()
+
+	detail, err := o.cfg.Store.GetAgentDetail(agentID)
+	if err != nil || detail.Environment == nil {
+		return
+	}
+	agt := detail.Agent
+	env := *detail.Environment
+	if agt.State == store.AgentStateRetired || strings.TrimSpace(env.DriverName) != entry.name {
+		return
+	}
+	if !envHasSleepRecord(env) || strings.TrimSpace(env.SleepFallbackReason) != "" {
+		return
+	}
+	if o.isAgentActivelyRunningOrCreating(agt.ID, env.SandboxID, env.RemoteRef, env.State) {
+		return
+	}
+	targetID := firstNonEmpty(strings.TrimSpace(env.SandboxID), strings.TrimSpace(env.RemoteRef))
+	if targetID == "" {
+		return
+	}
+	activeGen, err := o.cfg.Store.ActiveSleepGeneration(env.ID)
+	if err != nil {
+		return
+	}
+
+	opCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	pollEv, pollErr := entry.cfg.Provider.AttachSandboxWithProfile(opCtx, targetID, env.RemoteRef, env.EgressProfile)
+	if pollErr != nil {
+		return
+	}
+	defer entry.cfg.Provider.DetachSandbox(targetID)
+
+	now := o.now()
+	if pollEv.EffectiveEgress != nil && pollEv.EffectiveEgress.Mismatch {
+		reason := firstNonEmpty(
+			strings.TrimSpace(pollEv.EffectiveEgress.MismatchReason),
+			strings.TrimSpace(pollEv.Detail),
+			fmt.Sprintf("reattach egress policy mismatch for profile %q", env.EgressProfile),
+		)
+		if uerr := o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, targetID, firstNonEmpty(env.RemoteRef, targetID), "degraded", reason, now); uerr != nil {
+			o.checkLeaseLost(uerr)
+			return
+		}
+		o.emitLifecyclePhase(agt.ID, PhaseDegraded, reason, store.AgentStateSleeping, "degraded", env.LastSnapshotID)
+		return
+	}
+	if pollEv.State != sandboxdriver.StateSuspended {
+		return
+	}
+	_, _ = o.reconcileSuspendedSleepObservationLocked(fence, entry, agt, env, targetID, &activeGen, pollEv, now)
 }
 
 func (o *Orchestrator) recordCrashUnsnapshottedIfPending(
@@ -1770,12 +1971,12 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 		var sw sleepWakeOutcome
 		if sleepFallbackReason == "" && pollErr == nil && statusEv.State == sandboxdriver.StateSuspended {
 			var werr error
-			if sw, werr = o.tieredWake(ctx, fence, agent, env, entry, exSandboxID, exRemoteRef, statusEv); werr != nil {
+			if sw, werr = o.tieredWake(ctx, fence, agent, env, entry, exSandboxID, exRemoteRef, statusEv, true); werr != nil {
 				return nil, werr
 			}
 			if sw.handled && sw.decision.clean() {
-				ca := ""
-				if statusEv.EffectiveEgress != nil {
+				ca := sw.gatewayCAPath
+				if ca == "" && statusEv.EffectiveEgress != nil {
 					ca = strings.TrimSpace(statusEv.EffectiveEgress.GatewayCAPath)
 				}
 				o.mu.Lock()
@@ -1794,14 +1995,51 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 				o.recordRemoteDriverRPCSuccess(entry)
 				return existing, nil
 			}
-			if sw.handled {
+			if sw.handled && sw.decision.recovered() {
+				setupRan, resolvedHome, fbReason, rerr := o.completeUncleanRecovery(
+					ctx, fence, agent, env, entry, exSandboxID, exRemoteRef,
+					existing.exec, isModeB, execSpec, pathPol, existing.harnessHomeDir, sw,
+				)
+				if rerr != nil {
+					return nil, rerr
+				}
+				if fbReason == "" {
+					ca := sw.gatewayCAPath
+					if ca == "" && statusEv.EffectiveEgress != nil {
+						ca = strings.TrimSpace(statusEv.EffectiveEgress.GatewayCAPath)
+					}
+					o.mu.Lock()
+					if cur := o.remoteSandboxes[agent.ID]; cur == existing {
+						cur.suspended = false
+						if ca != "" {
+							cur.gatewayCAPath = ca
+						}
+						if resolvedHome != "" {
+							cur.harnessHomeDir = resolvedHome
+						}
+						cur.wakeNotice = buildRecoveryWakeNotice(snapshotIgnore, setupRan)
+						cur.wakeNoticeMeta = buildRecoveryWakeNoticeMeta(snapshotIgnore, setupRan)
+						cur.wakeNoticeID = "wake:" + uuid.NewString()
+					}
+					o.mu.Unlock()
+					o.recordRemoteDriverRPCSuccess(entry)
+					return existing, nil
+				}
+				sleepFallbackReason = fbReason
+			} else if sw.handled {
 				sleepFallbackReason = sw.decision.Reason
 			}
 		}
 		if !sw.handled && sleepFallbackReason == "" && pollErr == nil && statusEv.State == sandboxdriver.StateSuspended {
 			if rerr := entry.cfg.Provider.ResumeSandbox(ctx, exSandboxID); rerr == nil {
+				postEv, egErr := o.verifyPostResumeEgressNonTiered(ctx, fence, agent, env, entry, exSandboxID, exRemoteRef)
+				if egErr != nil {
+					return nil, egErr
+				}
 				ca := ""
-				if statusEv.EffectiveEgress != nil {
+				if postEv.EffectiveEgress != nil {
+					ca = strings.TrimSpace(postEv.EffectiveEgress.GatewayCAPath)
+				} else if statusEv.EffectiveEgress != nil {
 					ca = strings.TrimSpace(statusEv.EffectiveEgress.GatewayCAPath)
 				}
 				o.mu.Lock()
@@ -1985,11 +2223,18 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 			var psw sleepWakeOutcome
 			if sleepFallbackReason == "" && pollErr == nil && statusEv.State == sandboxdriver.StateSuspended {
 				var werr error
-				if psw, werr = o.tieredWake(ctx, fence, agent, env, entry, persistedID, persistedRef, statusEv); werr != nil {
+				if psw, werr = o.tieredWake(ctx, fence, agent, env, entry, persistedID, persistedRef, statusEv, true); werr != nil {
 					entry.cfg.Provider.DetachSandbox(persistedID)
 					return nil, werr
 				}
 				if psw.handled && psw.decision.clean() {
+					if psw.gatewayCAPath != "" {
+						if statusEv.EffectiveEgress == nil {
+							statusEv.EffectiveEgress = &sandboxdriver.EffectiveEgress{GatewayCAPath: psw.gatewayCAPath}
+						} else {
+							statusEv.EffectiveEgress.GatewayCAPath = psw.gatewayCAPath
+						}
+					}
 					reused, uerr := reusePersisted("running")
 					if uerr == nil {
 						if psw.decision.Path == WakePathCold {
@@ -2003,13 +2248,61 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 					}
 					return reused, uerr
 				}
-				if psw.handled {
+				if psw.handled && psw.decision.recovered() {
+					reExec, eerr := entry.cfg.Provider.Executor(persistedID)
+					if eerr != nil {
+						failOut := psw
+						failOut.decision = fallback(FallbackRepairFailed)
+						if ferr := o.finishSleepFallback(fence, agent, env, persistedID, failOut); ferr != nil {
+							entry.cfg.Provider.DetachSandbox(persistedID)
+							return nil, ferr
+						}
+						sleepFallbackReason = FallbackRepairFailed
+					} else {
+						setupRan, _, fbReason, rerr := o.completeUncleanRecovery(
+							ctx, fence, agent, env, entry, persistedID, persistedRef,
+							reExec, isModeB, execSpec, pathPol, "", psw,
+						)
+						if rerr != nil {
+							entry.cfg.Provider.DetachSandbox(persistedID)
+							return nil, rerr
+						}
+						if fbReason == "" {
+							if psw.gatewayCAPath != "" {
+								if statusEv.EffectiveEgress == nil {
+									statusEv.EffectiveEgress = &sandboxdriver.EffectiveEgress{GatewayCAPath: psw.gatewayCAPath}
+								} else {
+									statusEv.EffectiveEgress.GatewayCAPath = psw.gatewayCAPath
+								}
+							}
+							reused, uerr := reusePersisted("running")
+							if uerr == nil {
+								o.mu.Lock()
+								reused.wakeNotice = buildRecoveryWakeNotice(snapshotIgnore, setupRan)
+								reused.wakeNoticeMeta = buildRecoveryWakeNoticeMeta(snapshotIgnore, setupRan)
+								reused.wakeNoticeID = "wake:" + uuid.NewString()
+								o.mu.Unlock()
+								o.recordRemoteDriverRPCSuccess(entry)
+							}
+							return reused, uerr
+						}
+						sleepFallbackReason = fbReason
+					}
+				} else if psw.handled {
 					sleepFallbackReason = psw.decision.Reason
 				}
 			}
 			if !psw.handled && sleepFallbackReason == "" && pollErr == nil && statusEv.State == sandboxdriver.StateSuspended {
 				o.emitLifecyclePhase(agent.ID, PhaseBooting, "resuming suspended remote sandbox", agent.State, "suspended", env.LastSnapshotID)
 				if rerr := entry.cfg.Provider.ResumeSandbox(ctx, persistedID); rerr == nil {
+					postEv, egErr := o.verifyPostResumeEgressNonTiered(ctx, fence, agent, env, entry, persistedID, persistedRef)
+					if egErr != nil {
+						entry.cfg.Provider.DetachSandbox(persistedID)
+						return nil, egErr
+					}
+					if postEv.EffectiveEgress != nil {
+						statusEv.EffectiveEgress = postEv.EffectiveEgress
+					}
 					reused, uerr := reusePersisted("running")
 					if uerr == nil {
 						o.emitLifecyclePhase(agent.ID, PhaseReady, "resumed remote sandbox", agent.State, "running", env.LastSnapshotID)
@@ -3147,7 +3440,9 @@ func (o *Orchestrator) reapRemoteSandboxWithNote(ctx context.Context, agentID st
 				o.notifyReap()
 			} else {
 				_ = o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, "", "", nextState, note, o.now())
-				if envHasSleepRecord(env) {
+				if reason == "retire" || cleanupWorkspace {
+					_ = o.cfg.Store.DestroyAllSleepGenerationsFenced(fence, env.ID, o.now())
+				} else if envHasSleepRecord(env) {
 					_ = o.cfg.Store.ClearSleepStateFenced(fence, env.ID, WakePathRehydrateFallback, o.now())
 				}
 			}
@@ -3177,6 +3472,7 @@ func (o *Orchestrator) cleanupRetiredRemoteWorkspaces(ctx context.Context, agent
 		if hasFence && env.State != "reap_pending" &&
 			strings.TrimSpace(env.SandboxID) == "" && strings.TrimSpace(env.RemoteRef) == "" {
 			_ = o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, "", "", "retired", "", o.now())
+			_ = o.cfg.Store.DestroyAllSleepGenerationsFenced(fence, env.ID, o.now())
 		}
 		if o.cfg.BundleStore != nil && strings.TrimSpace(env.WorkspaceID) != "" {
 			_ = o.cfg.BundleStore.Cleanup(ctx, env.WorkspaceID)

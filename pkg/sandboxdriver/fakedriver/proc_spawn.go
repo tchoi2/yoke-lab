@@ -51,6 +51,7 @@ func (p *fakeProc) closeStdinOutOfBand() {
 // ProcSpawn spawns a long-lived, binary-safe, non-PTY process with bidirectional stdio
 // and credit-window stdout flow control.
 func (d *Driver) ProcSpawn(_ context.Context, req sandboxdriver.ProcSpawnReq, notify sandboxdriver.ProcNotifier) (sandboxdriver.ProcSpawnResp, error) {
+	d.logRequest(sandboxdriver.MethodProcSpawn, map[string]any{"sandbox_id": req.SandboxID, "argv": req.Argv})
 	if d.cfg.DisableProcSpawn {
 		return sandboxdriver.ProcSpawnResp{}, fmt.Errorf("%w: proc_spawn capability is disabled", sandboxdriver.ErrNotSupported)
 	}
@@ -263,6 +264,7 @@ func (d *Driver) ProcSpawn(_ context.Context, req sandboxdriver.ProcSpawnReq, no
 // ProcWrite writes decoded binary bytes to an active proc's stdin with a bounded
 // driver-side deadline so a non-reading child cannot wedge the RPC indefinitely.
 func (d *Driver) ProcWrite(ctx context.Context, req sandboxdriver.ProcWriteReq) (sandboxdriver.ProcWriteResp, error) {
+	d.logRequest(sandboxdriver.MethodProcWrite, map[string]any{"sandbox_id": req.SandboxID, "proc_id": req.ProcID})
 	if d.cfg.DisableProcSpawn {
 		return sandboxdriver.ProcWriteResp{}, fmt.Errorf("%w: proc_spawn capability is disabled", sandboxdriver.ErrNotSupported)
 	}
@@ -303,6 +305,7 @@ func (d *Driver) ProcWrite(ctx context.Context, req sandboxdriver.ProcWriteReq) 
 // ProcCloseStdin closes stdin on an active proc idempotently without blocking
 // behind any stalled ProcWrite.
 func (d *Driver) ProcCloseStdin(_ context.Context, req sandboxdriver.ProcCloseStdinReq) (sandboxdriver.ProcCloseStdinResp, error) {
+	d.logRequest(sandboxdriver.MethodProcCloseStdin, map[string]any{"sandbox_id": req.SandboxID, "proc_id": req.ProcID})
 	if d.cfg.DisableProcSpawn {
 		return sandboxdriver.ProcCloseStdinResp{}, fmt.Errorf("%w: proc_spawn capability is disabled", sandboxdriver.ErrNotSupported)
 	}
@@ -318,6 +321,7 @@ func (d *Driver) ProcCloseStdin(_ context.Context, req sandboxdriver.ProcCloseSt
 // forwarding so processes that trap SIGINT or flush final output on SIGTERM
 // keep streaming until exit; SIGKILL stops stdout forwarding immediately.
 func (d *Driver) ProcKill(_ context.Context, req sandboxdriver.ProcKillReq) (sandboxdriver.ProcKillResp, error) {
+	d.logRequest(sandboxdriver.MethodProcKill, map[string]any{"sandbox_id": req.SandboxID, "proc_id": req.ProcID, "signal": req.Signal})
 	if d.cfg.DisableProcSpawn {
 		return sandboxdriver.ProcKillResp{}, fmt.Errorf("%w: proc_spawn capability is disabled", sandboxdriver.ErrNotSupported)
 	}
@@ -342,6 +346,7 @@ func (d *Driver) ProcKill(_ context.Context, req sandboxdriver.ProcKillReq) (san
 
 // ProcCredit grants additional stdout flow-control credit bytes to an active proc.
 func (d *Driver) ProcCredit(_ context.Context, req sandboxdriver.ProcCreditReq) (sandboxdriver.ProcCreditResp, error) {
+	d.logRequest(sandboxdriver.MethodProcCredit, map[string]any{"sandbox_id": req.SandboxID, "proc_id": req.ProcID, "bytes": req.Bytes})
 	if d.cfg.DisableProcSpawn {
 		return sandboxdriver.ProcCreditResp{}, fmt.Errorf("%w: proc_spawn capability is disabled", sandboxdriver.ErrNotSupported)
 	}

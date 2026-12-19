@@ -1142,8 +1142,9 @@ func (o *Orchestrator) applyRemoteCodeRestoreLocked(
 			pollEv.State = sandboxdriver.StateStopped
 		}
 		if pollErr == nil && pollEv.State == sandboxdriver.StateSuspended {
-			// Tiered sleep goes through the same fenced, single-use resume as a turn.
-			sw, werr := o.tieredWake(ctx, fence, agt, env, entry, targetSbID, targetRef, pollEv)
+			// Tiered sleep goes through the same fenced, single-use resume as a turn
+			// (without opt-in fsck repair since rewind replaces the workspace anyway).
+			sw, werr := o.tieredWake(ctx, fence, agt, env, entry, targetSbID, targetRef, pollEv, false)
 			switch {
 			case werr != nil:
 				if persistedOnly {
@@ -1161,6 +1162,12 @@ func (o *Orchestrator) applyRemoteCodeRestoreLocked(
 				pollEv.State = sandboxdriver.StateStopped
 			default:
 				if rerr := entry.cfg.Provider.ResumeSandbox(ctx, targetSbID); rerr == nil {
+					if _, egErr := o.verifyPostResumeEgressNonTiered(ctx, fence, agt, env, entry, targetSbID, targetRef); egErr != nil {
+						if persistedOnly {
+							entry.cfg.Provider.DetachSandbox(targetSbID)
+						}
+						return "", "", false, nil, egErr
+					}
 					pollEv.State = sandboxdriver.StateRunning
 				} else if isTypedSandboxNotFound(rerr) {
 					pollErr = rerr

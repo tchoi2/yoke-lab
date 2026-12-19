@@ -52,10 +52,12 @@ type snapshotControlsStack struct {
 
 // snapshotStackOpts customizes newSnapshotControlsStackOpts (sleep-tier tests).
 type snapshotStackOpts struct {
-	DriverArgs         []string // replaces the default fake-driver args when set
-	SleepTiers         []string
-	SleepResumeTimeout time.Duration
-	DriverSleepTiers   []string
+	DriverArgs             []string // replaces the default fake-driver args when set
+	SleepTiers             []string
+	SleepResumeTimeout     time.Duration
+	SleepAllowFSCKRecovery *bool
+	DriverSleepTiers       []string
+	OrphanGracePeriod      time.Duration
 
 	// Sleep ladder (P6).
 	SleepColdAfter     time.Duration
@@ -194,12 +196,17 @@ func newSnapshotControlsStackOpts(t *testing.T, specName, specTOML, probe string
 	s.orch, err = orchestrator.New(orchestrator.Config{
 		Store: s.ds, Driver: orchestrator.NewLocalPlacementDriver(s.ds, tmp, adp), BundleStore: s.bs, SpecIndex: specIdx,
 		DefaultRemoteDriver: "cloud", RemoteIdleTimeout: 2 * time.Minute, MemoryRootDir: filepath.Join(tmp, "mem"),
-		Leader:             orchestrator.LeaderConfig{LeaseTTL: leaseTTL, Now: s.clock},
-		RemoteDrivers:      []orchestrator.RemoteDriverConfig{{Name: "cloud", Provider: s.prov, MinIsolation: "I3", SleepTiers: opts.DriverSleepTiers}},
-		SleepTiers:         opts.SleepTiers,
-		SleepResumeTimeout: opts.SleepResumeTimeout,
-		SleepColdAfter:     opts.SleepColdAfter, SleepHotMaxCount: opts.SleepHotMaxCount,
-		SleepHotMaxBytes: opts.SleepHotMaxBytes, SleepDemoteTimeout: opts.SleepDemoteTimeout,
+		Leader:                 orchestrator.LeaderConfig{LeaseTTL: leaseTTL, Now: s.clock},
+		RemoteDrivers:          []orchestrator.RemoteDriverConfig{{Name: "cloud", Provider: s.prov, MinIsolation: "I3", SleepTiers: opts.DriverSleepTiers}},
+		SleepTiers:             opts.SleepTiers,
+		SleepResumeTimeout:     opts.SleepResumeTimeout,
+		SleepAllowFSCKRecovery: opts.SleepAllowFSCKRecovery,
+		SleepColdAfter:         opts.SleepColdAfter,
+		SleepHotMaxCount:       opts.SleepHotMaxCount,
+		SleepHotMaxBytes:       opts.SleepHotMaxBytes,
+		SleepDemoteTimeout:     opts.SleepDemoteTimeout,
+		OrphanGracePeriod:      opts.OrphanGracePeriod,
+		DisableOrphanScan:      opts.OrphanGracePeriod > 0,
 		EventSink: adapter.CallbackSink{OnEvent: func(ev adapter.Event) {
 			s.mu.Lock()
 			s.events = append(s.events, ev)

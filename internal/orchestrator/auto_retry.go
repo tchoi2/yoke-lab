@@ -427,14 +427,21 @@ func (o *Orchestrator) recordRemoteDriverRPCSuccess(entry *remoteDriverEntry) {
 	entry.unavailable = false
 	entry.state = "ok"
 	entry.lastErr = ""
+	var runID, runIDOrigin string
 	if hs, ok := entry.cfg.Provider.Handshake(); ok {
 		hsCopy := hs
 		if hsCopy.Capabilities.GitWorkspace != nil {
 			hsCopy.Capabilities.GitWorkspace = sandboxdriver.BoolPtr(*hsCopy.Capabilities.GitWorkspace)
 		}
 		entry.handshake = &hsCopy
+		runID = strings.TrimSpace(hs.DriverRunID)
+		runIDOrigin = hs.DriverRunIDOrigin
 	}
 	entry.mu.Unlock()
+
+	if runID != "" && o.cfg.Store != nil {
+		_ = o.cfg.Store.RecordDriverRun(entry.name, runID, runIDOrigin, o.now())
+	}
 
 	if !o.leader.IsReady() {
 		return
@@ -444,6 +451,13 @@ func (o *Orchestrator) recordRemoteDriverRPCSuccess(entry *remoteDriverEntry) {
 		return
 	}
 	o.scheduleAutoRetriesForDriver(fence, entry.name, "rpc_success")
+	o.spawnTracked(func() {
+		rctx := o.ctx
+		if rctx == nil {
+			rctx = context.Background()
+		}
+		o.reconcileSuspendedAgentsForDriver(rctx, fence, entry)
+	})
 }
 
 // seedUnavailableDriversOnAcquire runs under leader OnAcquire so that if the daemon
@@ -579,23 +593,37 @@ func (o *Orchestrator) ProbeRemoteDriversOnce(ctx context.Context) (int, error) 
 		}
 
 		o.ensureDriverWatchAttached(entry)
-		entry.mu.Lock()
-		if hs, hasHS := entry.cfg.Provider.Handshake(); hasHS {
-			hsCopy := hs
-			if hsCopy.Capabilities.GitWorkspace != nil {
-				hsCopy.Capabilities.GitWorkspace = sandboxdriver.BoolPtr(*hsCopy.Capabilities.GitWorkspace)
-			}
-			entry.handshake = &hsCopy
-		}
-		entry.unavailable = false
-		entry.state = "ok"
-		entry.lastErr = ""
-		entry.mu.Unlock()
+		o.refreshConnectedDriverHandshake(entry)
 
+		o.reconcileSuspendedAgentsForDriver(ctx, fence, entry)
 		o.scheduleAutoRetriesForDriver(fence, entry.name, "health_probe")
 		recovered++
 	}
 	return recovered, nil
+}
+
+func (o *Orchestrator) refreshConnectedDriverHandshake(entry *remoteDriverEntry) {
+	if entry == nil || entry.cfg.Provider == nil {
+		return
+	}
+	var runID, runIDOrigin string
+	entry.mu.Lock()
+	if hs, hasHS := entry.cfg.Provider.Handshake(); hasHS {
+		hsCopy := hs
+		if hsCopy.Capabilities.GitWorkspace != nil {
+			hsCopy.Capabilities.GitWorkspace = sandboxdriver.BoolPtr(*hsCopy.Capabilities.GitWorkspace)
+		}
+		entry.handshake = &hsCopy
+		runID = strings.TrimSpace(hs.DriverRunID)
+		runIDOrigin = hs.DriverRunIDOrigin
+	}
+	entry.unavailable = false
+	entry.state = "ok"
+	entry.lastErr = ""
+	entry.mu.Unlock()
+	if runID != "" && o.cfg.Store != nil {
+		_ = o.cfg.Store.RecordDriverRun(entry.name, runID, runIDOrigin, o.now())
+	}
 }
 
 func (o *Orchestrator) ensureDriverWatchAttached(entry *remoteDriverEntry) {
@@ -859,6 +887,8 @@ func (o *Orchestrator) probeDriversForSnapshotRecovery(names map[string]struct{}
 				continue
 			}
 			o.ensureDriverWatchAttached(entry)
+			o.refreshConnectedDriverHandshake(entry)
+			o.reconcileSuspendedAgentsForDriver(o.ctx, fence, entry)
 			o.scheduleAutoRetriesForDriver(fence, name, "startup_probe")
 		}
 	})

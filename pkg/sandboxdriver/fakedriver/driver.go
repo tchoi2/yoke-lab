@@ -81,6 +81,7 @@ type Config struct {
 	FaultEgressReadbackMismatch bool
 	FaultEgressReadbackRefs     []string
 	FaultStatusEgressMismatch   bool
+	FaultResumeEgressMismatch   bool
 	FaultCrashAfterCalls        int
 	FaultCrashOnMethod          string
 	FaultProtocolVersion        string
@@ -112,9 +113,10 @@ type Config struct {
 	FaultDestroyKeepsGeneration          bool // Destroy leaves the sleep journal and durable disk behind.
 	FaultDemoteIgnoresExpectedGeneration bool // Suspend ignores expected_filesystem_generation_id and suspends even if running or mismatched.
 
-	// RequestLogPath, when set, appends one JSON line per sandbox.suspend and
-	// sandbox.resume request received ({"method":..., "params":...}) before the
-	// request is handled. Test helper for asserting exactly what Zone 1 sent.
+	// RequestLogPath, when set, appends one JSON line per sandbox RPC request
+	// received ({"method":..., "params":...}, with bulk file/stream payloads
+	// elided) before the request is handled. Test helper for asserting exactly
+	// what Zone 1 sent.
 	RequestLogPath string
 }
 
@@ -191,12 +193,13 @@ type fakeSandbox struct {
 	createdAt                 time.Time
 	notify                    sandboxdriver.Notifier
 
-	mu      sync.Mutex
-	state   string
-	ptys    map[string]*fakePTY
-	streams map[string]*fakePTY
-	procs   map[string]*fakeProc
-	sleep   sleepState
+	mu                 sync.Mutex
+	state              string
+	omitEgressOnStatus bool
+	ptys               map[string]*fakePTY
+	streams            map[string]*fakePTY
+	procs              map[string]*fakeProc
+	sleep              sleepState
 }
 
 // Driver implements sandboxdriver.Handler using isolated local temp directories.
@@ -401,6 +404,7 @@ func RunCLI(args []string, in io.Reader, out io.Writer, errOut io.Writer) error 
 	faultUploadErr := fs.Bool("fault-upload-error", false, "Fault injection: return RPC error on fs.upload")
 	faultEgressReadback := fs.Bool("fault-egress-readback-mismatch", false, "Fault injection: simulate egress readback mismatch on sandbox.create")
 	faultStatusEgress := fs.Bool("fault-status-egress-mismatch", false, "Fault injection: simulate egress policy mismatch on sandbox.status")
+	faultResumeEgress := fs.Bool("fault-resume-egress-mismatch", false, "Fault injection: mutate effective egress policy refs on tier-less sandbox.resume")
 	faultCrashAfter := fs.Int("fault-crash-after", 0, "Fault injection: exit abruptly after N RPC requests")
 	faultCrashMethod := fs.String("fault-crash-on-method", "", "Fault injection: exit abruptly when receiving method")
 	faultProtoVer := fs.String("fault-protocol-version", "", "Fault injection: return mismatched protocol_version in handshake")
@@ -425,7 +429,7 @@ func RunCLI(args []string, in io.Reader, out io.Writer, errOut io.Writer) error 
 	faultRepairNoOptIn := fs.Bool("fault-repair-without-optin", false, "Fault injection: an unclean resume repairs without allow_fsck_recovery")
 	faultDestroyKeepsGen := fs.Bool("fault-destroy-keeps-generation", false, "Fault injection: destroy leaves the sleep journal behind")
 	faultDemoteIgnoresGen := fs.Bool("fault-demote-ignores-expected-generation", false, "Fault injection: sandbox.suspend ignores expected_filesystem_generation_id")
-	requestLog := fs.String("request-log", "", "Test helper: append every sandbox.suspend and sandbox.resume request as a JSON line to this file")
+	requestLog := fs.String("request-log", "", "Test helper: append every sandbox RPC request as a JSON line to this file")
 
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -492,6 +496,7 @@ func RunCLI(args []string, in io.Reader, out io.Writer, errOut io.Writer) error 
 	cfg.FaultUploadError = *faultUploadErr
 	cfg.FaultEgressReadbackMismatch = *faultEgressReadback
 	cfg.FaultStatusEgressMismatch = *faultStatusEgress
+	cfg.FaultResumeEgressMismatch = *faultResumeEgress
 	cfg.FaultCrashAfterCalls = *faultCrashAfter
 	cfg.FaultCrashOnMethod = strings.TrimSpace(*faultCrashMethod)
 	cfg.FaultProtocolVersion = strings.TrimSpace(*faultProtoVer)
@@ -817,6 +822,7 @@ func (d *Driver) getSandbox(id string) (*fakeSandbox, bool, error) {
 }
 
 func (d *Driver) SandboxStatus(_ context.Context, req sandboxdriver.StatusSandboxReq) (sandboxdriver.StatusSandboxResp, error) {
+	d.logRequest(sandboxdriver.MethodSandboxStatus, req)
 	if d.cfg.FaultStatusError {
 		return sandboxdriver.StatusSandboxResp{}, errors.New("simulated sandbox status read error")
 	}
@@ -849,6 +855,8 @@ func (d *Driver) SandboxStatus(_ context.Context, req sandboxdriver.StatusSandbo
 	}
 	sb.mu.Lock()
 	st := sb.state
+	omitEgress := sb.omitEgressOnStatus
+	policyRefs := cloneNonNilStrings(sb.effectivePolicyRefs)
 	sb.mu.Unlock()
 	var att *sandboxdriver.Attestation
 	attSrc := d.cfg.AttestationSource
@@ -869,8 +877,8 @@ func (d *Driver) SandboxStatus(_ context.Context, req sandboxdriver.StatusSandbo
 	if checkProfile == "" {
 		checkProfile = sb.egressProfile
 	}
-	if checkProfile != "" || d.cfg.FaultStatusEgressMismatch {
-		gotRefs := cloneNonNilStrings(sb.effectivePolicyRefs)
+	if !omitEgress && (checkProfile != "" || d.cfg.FaultStatusEgressMismatch) {
+		gotRefs := policyRefs
 		effEgress = &sandboxdriver.EffectiveEgress{
 			Profile:       checkProfile,
 			Mode:          "node_gateway",
@@ -936,6 +944,7 @@ func (d *Driver) SandboxStatus(_ context.Context, req sandboxdriver.StatusSandbo
 }
 
 func (d *Driver) DestroySandbox(_ context.Context, req sandboxdriver.DestroySandboxReq) (sandboxdriver.DestroySandboxResp, error) {
+	d.logRequest(sandboxdriver.MethodSandboxDestroy, req)
 	if d.cfg.FaultDestroyError || (d.cfg.FaultDestroyErrorCount > 0 && d.faultDestroyRemaining.Add(-1) >= 0) {
 		return sandboxdriver.DestroySandboxResp{}, errors.New("simulated sandbox destroy error")
 	}
@@ -1019,6 +1028,7 @@ func (d *Driver) SeedSandboxForTest(sbID, remoteRef, state string, createdAt tim
 
 // ListSandboxes returns all currently tracked sandboxes in the fake driver matching req.Labels.
 func (d *Driver) ListSandboxes(_ context.Context, req sandboxdriver.ListSandboxesReq) (sandboxdriver.ListSandboxesResp, error) {
+	d.logRequest(sandboxdriver.MethodSandboxList, req)
 	if d.cfg.DisableSandboxList {
 		return sandboxdriver.ListSandboxesResp{}, sandboxdriver.ErrNotSupported
 	}
@@ -1172,6 +1182,9 @@ func (d *Driver) ResumeSandbox(ctx context.Context, req sandboxdriver.ResumeSand
 	}
 	sb.mu.Lock()
 	sb.state = sandboxdriver.StateRunning
+	if d.cfg.FaultResumeEgressMismatch {
+		sb.effectivePolicyRefs = []string{"tampered-policy@999"}
+	}
 	sb.mu.Unlock()
 	if d.cfg.SupportPushState && sb.notify != nil {
 		_ = sb.notify.NotifySandboxState(sandboxdriver.SandboxStateNotif{
@@ -1215,6 +1228,7 @@ func (d *Driver) buildCleanSandboxEnv(sb *fakeSandbox, extra map[string]string) 
 }
 
 func (d *Driver) ExecRun(ctx context.Context, req sandboxdriver.ExecRunReq) (sandboxdriver.ExecRunResp, error) {
+	d.logRequest(sandboxdriver.MethodExecRun, map[string]any{"sandbox_id": req.SandboxID, "argv": req.Argv})
 	sb, wasDestroyed, err := d.getSandbox(req.SandboxID)
 	if err != nil {
 		return sandboxdriver.ExecRunResp{}, err
@@ -1450,6 +1464,7 @@ func (w *boundedHeadTailWriter) Bytes() ([]byte, bool) {
 }
 
 func (d *Driver) FSRead(_ context.Context, req sandboxdriver.FSReadReq) (sandboxdriver.FSReadResp, error) {
+	d.logRequest(sandboxdriver.MethodFSRead, map[string]any{"sandbox_id": req.SandboxID, "path": req.Path})
 	sb, wasDestroyed, err := d.getSandbox(req.SandboxID)
 	if err != nil {
 		return sandboxdriver.FSReadResp{}, err
@@ -1519,6 +1534,7 @@ func (d *Driver) FSRead(_ context.Context, req sandboxdriver.FSReadReq) (sandbox
 }
 
 func (d *Driver) FSWrite(_ context.Context, req sandboxdriver.FSWriteReq) (sandboxdriver.FSWriteResp, error) {
+	d.logRequest(sandboxdriver.MethodFSWrite, map[string]any{"sandbox_id": req.SandboxID, "path": req.Path})
 	sb, wasDestroyed, err := d.getSandbox(req.SandboxID)
 	if err != nil {
 		return sandboxdriver.FSWriteResp{}, err
@@ -1554,6 +1570,7 @@ func (d *Driver) FSWrite(_ context.Context, req sandboxdriver.FSWriteReq) (sandb
 }
 
 func (d *Driver) FSEdit(_ context.Context, req sandboxdriver.FSEditReq) (sandboxdriver.FSEditResp, error) {
+	d.logRequest(sandboxdriver.MethodFSEdit, map[string]any{"sandbox_id": req.SandboxID, "path": req.Path})
 	sb, wasDestroyed, err := d.getSandbox(req.SandboxID)
 	if err != nil {
 		return sandboxdriver.FSEditResp{}, err
@@ -1645,6 +1662,7 @@ func (d *Driver) FSEdit(_ context.Context, req sandboxdriver.FSEditReq) (sandbox
 }
 
 func (d *Driver) FSUpload(_ context.Context, req sandboxdriver.FSUploadReq) (sandboxdriver.FSUploadResp, error) {
+	d.logRequest(sandboxdriver.MethodFSUpload, map[string]any{"sandbox_id": req.SandboxID, "dest_path": req.DestPath})
 	if d.cfg.FaultUploadError {
 		return sandboxdriver.FSUploadResp{}, &sandboxdriver.RPCError{Code: sandboxdriver.ErrCodeInternal, Message: "simulated fs.upload error"}
 	}
@@ -1697,6 +1715,7 @@ func (d *Driver) FSUpload(_ context.Context, req sandboxdriver.FSUploadReq) (san
 }
 
 func (d *Driver) FSDownload(ctx context.Context, req sandboxdriver.FSDownloadReq) (sandboxdriver.FSDownloadResp, error) {
+	d.logRequest(sandboxdriver.MethodFSDownload, map[string]any{"sandbox_id": req.SandboxID, "paths": req.Paths})
 	if d.cfg.DisableGitWorkspace && (req.AsGitBundle || req.IncludeGitInternals) {
 		return sandboxdriver.FSDownloadResp{}, fmt.Errorf("%w: git_workspace capability is disabled", sandboxdriver.ErrNotSupported)
 	}
@@ -1880,6 +1899,7 @@ func (d *Driver) FSDownload(ctx context.Context, req sandboxdriver.FSDownloadReq
 // FSManifest performs a non-symlink-following workspace walk returning metadata and
 // SHA-256 digests with zero file payload bytes.
 func (d *Driver) FSManifest(_ context.Context, req sandboxdriver.FSManifestReq) (sandboxdriver.FSManifestResp, error) {
+	d.logRequest(sandboxdriver.MethodFSManifest, map[string]any{"sandbox_id": req.SandboxID, "paths": req.Paths})
 	if d.cfg.DisableManifest {
 		return sandboxdriver.FSManifestResp{}, fmt.Errorf("%w: manifest capability is disabled", sandboxdriver.ErrNotSupported)
 	}
@@ -2385,6 +2405,7 @@ func digestDownloadEntries(entries []sandboxdriver.DownloadEntry) string {
 }
 
 func (d *Driver) PTYOpen(_ context.Context, req sandboxdriver.PTYOpenReq, notify sandboxdriver.Notifier) (sandboxdriver.PTYOpenResp, error) {
+	d.logRequest(sandboxdriver.MethodPTYOpen, map[string]any{"sandbox_id": req.SandboxID})
 	sb, wasDestroyed, err := d.getSandbox(req.SandboxID)
 	if err != nil {
 		return sandboxdriver.PTYOpenResp{}, err
@@ -2644,6 +2665,7 @@ func (d *Driver) StreamAttach(_ context.Context, req sandboxdriver.StreamAttachR
 }
 
 func (d *Driver) PTYWrite(_ context.Context, req sandboxdriver.PTYWriteReq) (sandboxdriver.PTYWriteResp, error) {
+	d.logRequest(sandboxdriver.MethodPTYWrite, map[string]any{"sandbox_id": req.SandboxID, "pty_id": req.PTYID})
 	p, err := d.getPTY(req.SandboxID, req.PTYID)
 	if err != nil {
 		return sandboxdriver.PTYWriteResp{}, err
@@ -2660,6 +2682,7 @@ func (d *Driver) PTYWrite(_ context.Context, req sandboxdriver.PTYWriteReq) (san
 }
 
 func (d *Driver) PTYResize(_ context.Context, req sandboxdriver.PTYResizeReq) (sandboxdriver.PTYResizeResp, error) {
+	d.logRequest(sandboxdriver.MethodPTYResize, map[string]any{"sandbox_id": req.SandboxID, "pty_id": req.PTYID})
 	p, err := d.getPTY(req.SandboxID, req.PTYID)
 	if err != nil {
 		return sandboxdriver.PTYResizeResp{}, err
@@ -2675,6 +2698,7 @@ func (d *Driver) PTYResize(_ context.Context, req sandboxdriver.PTYResizeReq) (s
 }
 
 func (d *Driver) PTYClose(_ context.Context, req sandboxdriver.PTYCloseReq) (sandboxdriver.PTYCloseResp, error) {
+	d.logRequest(sandboxdriver.MethodPTYClose, map[string]any{"sandbox_id": req.SandboxID, "pty_id": req.PTYID})
 	sb, wasDestroyed, err := d.getSandbox(req.SandboxID)
 	if err != nil || wasDestroyed {
 		return sandboxdriver.PTYCloseResp{}, nil
@@ -2745,6 +2769,16 @@ func (d *Driver) Close() error {
 		d.baseCancel()
 		d.wg.Wait()
 		for _, sb := range sbs {
+			sb.mu.Lock()
+			suspended := sb.state == sandboxdriver.StateSuspended
+			sb.mu.Unlock()
+			if suspended && !d.ownedRootDir && d.sleepEnabled() {
+				// Clean driver exit/restart with persistent --root and sleep tiers:
+				// preserve durable suspended disk + journal on disk (only sandbox.destroy
+				// deletes them), while tearing down any live process handles.
+				d.detachSuspendedSandboxOnClose(sb)
+				continue
+			}
 			d.cleanupSandbox(sb)
 		}
 		if d.ownedRootDir && d.rootDir != "" {
@@ -2752,6 +2786,31 @@ func (d *Driver) Close() error {
 		}
 	})
 	return nil
+}
+
+func (d *Driver) detachSuspendedSandboxOnClose(sb *fakeSandbox) {
+	sb.mu.Lock()
+	ptys := make([]*fakePTY, 0, len(sb.ptys))
+	for _, p := range sb.ptys {
+		ptys = append(ptys, p)
+	}
+	procs := make([]*fakeProc, 0, len(sb.procs))
+	for _, p := range sb.procs {
+		procs = append(procs, p)
+	}
+	sb.ptys = make(map[string]*fakePTY)
+	sb.streams = make(map[string]*fakePTY)
+	sb.procs = make(map[string]*fakeProc)
+	sb.mu.Unlock()
+
+	for _, p := range ptys {
+		closeFakePTY(p)
+	}
+	for _, p := range procs {
+		closeFakeProc(p)
+	}
+	sb.sleep.closeStop()
+	d.killStopped(sb)
 }
 
 // --- Path validation and filesystem helpers ---

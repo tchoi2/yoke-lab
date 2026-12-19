@@ -421,6 +421,7 @@ type Environment struct {
 	DemotionStartedAt        string `json:"demotion_started_at,omitempty"`
 	DemotionGenerationID     string `json:"demotion_generation_id,omitempty"`
 	DemotionInProgressReason string `json:"demotion_in_progress_reason,omitempty"`
+	SleepFallbackReason      string `json:"sleep_fallback_reason,omitempty"`
 }
 
 // RemoteAgentEnvironment pairs a non-retired remote-placed Agent with its active Environment.

@@ -583,7 +583,24 @@ func (o *Orchestrator) ExecAgent(ctx context.Context, req ExecAgentRequest) (Exe
 	sandboxID := lr.sandboxID
 	remoteRef := lr.remoteRef
 	gatewayCAPath := strings.TrimSpace(lr.gatewayCAPath)
+	beforeRPCHook := o.testBeforeShellExecRPC
 	o.mu.Unlock()
+
+	if beforeRPCHook != nil {
+		beforeRPCHook(sandboxID, sandboxdriver.MethodExecRun)
+	}
+	if err := entry.cfg.Provider.CheckRPCAllowed(sandboxID, sandboxdriver.MethodExecRun); err != nil {
+		o.recordAuditEvent(agt.ID, "exec", map[string]any{
+			"actor":           actor,
+			"actor_principal": req.ActorPrincipal,
+			"argv":            redact.ScrubArgv(argv),
+			"cwd":             cwd,
+			"exit_code":       -1,
+			"duration_ms":     max(int64(0), o.now().Sub(started).Milliseconds()),
+			"error":           redact.ScrubLogSecrets(err.Error()),
+		})
+		return ExecAgentResult{}, err
+	}
 
 	cli := entry.cfg.Provider.Client()
 	if cli == nil || !cli.Alive() {
@@ -616,6 +633,20 @@ func (o *Orchestrator) ExecAgent(ctx context.Context, req ExecAgentRequest) (Exe
 			return ExecAgentResult{}, fmt.Errorf("persist snapshot_pending before exec: %w", perr)
 		}
 		markedPending = true
+	}
+
+	// Re-check the suspended-sandbox RPC allowlist right before putting exec.run on the wire.
+	if err := entry.cfg.Provider.CheckRPCAllowed(sandboxID, sandboxdriver.MethodExecRun); err != nil {
+		o.recordAuditEvent(agt.ID, "exec", map[string]any{
+			"actor":           actor,
+			"actor_principal": req.ActorPrincipal,
+			"argv":            redact.ScrubArgv(argv),
+			"cwd":             cwd,
+			"exit_code":       -1,
+			"duration_ms":     max(int64(0), o.now().Sub(started).Milliseconds()),
+			"error":           redact.ScrubLogSecrets(err.Error()),
+		})
+		return ExecAgentResult{}, err
 	}
 
 	// Give the Go RPC context slight slack beyond TimeoutMS so the sandbox driver can
@@ -954,7 +985,7 @@ func (o *Orchestrator) OpenAgentShell(ctx context.Context, req OpenShellRequest,
 		if unsub != nil {
 			unsub()
 		}
-		if ptyID != "" && sbID != "" {
+		if ptyID != "" && sbID != "" && entry.cfg.Provider.CheckRPCAllowed(sbID, sandboxdriver.MethodPTYClose) == nil {
 			if cli := entry.cfg.Provider.Client(); cli != nil && cli.Alive() {
 				cctx, ccancel := context.WithTimeout(context.Background(), shellCloseTimeout)
 				_, _ = cli.PTYClose(cctx, sandboxdriver.PTYCloseReq{
@@ -1028,6 +1059,7 @@ func (o *Orchestrator) OpenAgentShell(ctx context.Context, req OpenShellRequest,
 	sbID := lr.sandboxID
 	remRef := lr.remoteRef
 	gatewayCAPath := strings.TrimSpace(lr.gatewayCAPath)
+	beforeRPCHook := o.testBeforeShellExecRPC
 	o.mu.Unlock()
 	sh.mu.Lock()
 	sh.SandboxID = sbID
@@ -1035,6 +1067,12 @@ func (o *Orchestrator) OpenAgentShell(ctx context.Context, req OpenShellRequest,
 	sh.mu.Unlock()
 
 	if err := sh.checkCancelled(); err != nil {
+		return nil, err
+	}
+	if beforeRPCHook != nil {
+		beforeRPCHook(sbID, sandboxdriver.MethodPTYOpen)
+	}
+	if err := entry.cfg.Provider.CheckRPCAllowed(sbID, sandboxdriver.MethodPTYOpen); err != nil {
 		return nil, err
 	}
 
@@ -1045,6 +1083,10 @@ func (o *Orchestrator) OpenAgentShell(ctx context.Context, req OpenShellRequest,
 			return nil, fmt.Errorf("persist snapshot_pending before shell open: %w", perr)
 		}
 		markedPending = true
+	}
+
+	if err := entry.cfg.Provider.CheckRPCAllowed(sbID, sandboxdriver.MethodPTYOpen); err != nil {
+		return nil, err
 	}
 
 	// Host env is NEVER forwarded into the PTY: only GIT_SSL_CAINFO is injected when
@@ -1085,7 +1127,8 @@ func (o *Orchestrator) OpenAgentShell(ctx context.Context, req OpenShellRequest,
 	case <-openCtx.Done():
 		go func() {
 			out := <-ptyDone
-			if out.err == nil && out.resp.PTYID != "" && cli.Alive() {
+			if out.err == nil && out.resp.PTYID != "" && cli.Alive() &&
+				entry.cfg.Provider.CheckRPCAllowed(sbID, sandboxdriver.MethodPTYClose) == nil {
 				cctx, ccancel := context.WithTimeout(context.Background(), shellCloseTimeout)
 				_, _ = cli.PTYClose(cctx, sandboxdriver.PTYCloseReq{
 					SandboxID: sbID,
@@ -1268,6 +1311,9 @@ func (s *AgentShell) Write(ctx context.Context, data []byte) error {
 	ptyID := s.PTYID
 	s.mu.Unlock()
 
+	if err := s.provider.CheckRPCAllowed(sbID, sandboxdriver.MethodPTYWrite); err != nil {
+		return err
+	}
 	cli := s.provider.Client()
 	if cli == nil || !cli.Alive() {
 		return remote.ErrDriverLost
@@ -1294,6 +1340,9 @@ func (s *AgentShell) Resize(ctx context.Context, cols, rows int) error {
 	ptyID := s.PTYID
 	s.mu.Unlock()
 
+	if err := s.provider.CheckRPCAllowed(sbID, sandboxdriver.MethodPTYResize); err != nil {
+		return err
+	}
 	cli := s.provider.Client()
 	if cli == nil || !cli.Alive() {
 		return remote.ErrDriverLost
@@ -1361,13 +1410,15 @@ func (s *AgentShell) closeWithOptions(reason string, skipSnapshot bool) (snapsho
 		if unsub != nil {
 			unsub()
 		}
-		if cli := s.provider.Client(); cli != nil && cli.Alive() && ptyID != "" {
-			closeCtx, cancel := context.WithTimeout(context.Background(), shellCloseTimeout)
-			_, _ = cli.PTYClose(closeCtx, sandboxdriver.PTYCloseReq{
-				SandboxID: sbID,
-				PTYID:     ptyID,
-			})
-			cancel()
+		if ptyID != "" && s.provider.CheckRPCAllowed(sbID, sandboxdriver.MethodPTYClose) == nil {
+			if cli := s.provider.Client(); cli != nil && cli.Alive() {
+				closeCtx, cancel := context.WithTimeout(context.Background(), shellCloseTimeout)
+				_, _ = cli.PTYClose(closeCtx, sandboxdriver.PTYCloseReq{
+					SandboxID: sbID,
+					PTYID:     ptyID,
+				})
+				cancel()
+			}
 		}
 
 		// 2. Schedule an asynchronous coalesced Zone 1 snapshot BEFORE releasing the shell's

@@ -1183,6 +1183,7 @@ func cmdServe(args []string) error {
 		SleepHotMaxCount:         cfg.Sandbox.Sleep.HotMaxPerNode,
 		SleepAdvertMaxAge:        sleepAdvertMaxAge,
 		SleepDemoteTimeout:       sleepDemoteTimeout,
+		SleepAllowFSCKRecovery:   cfg.Sandbox.Sleep.AllowFSCKRecovery,
 		OrphanScanInterval:       orphanScanInterval,
 		DisableOrphanScan:        disableOrphanScan,
 		OrphanGracePeriod:        orphanGracePeriod,

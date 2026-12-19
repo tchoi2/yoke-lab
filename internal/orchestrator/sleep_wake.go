@@ -9,8 +9,11 @@ import (
 	"time"
 
 	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/executor"
 	"github.com/tchoi2/yoke/internal/sandbox/remote"
+	"github.com/tchoi2/yoke/internal/spec"
 	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/workspace"
 	"github.com/tchoi2/yoke/pkg/sandboxdriver"
 )
 
@@ -51,6 +54,10 @@ const (
 	FallbackUnexpectedState      = "unexpected_state"
 	FallbackUnrecordedGeneration = "unrecorded_generation"
 	FallbackRecordFailed         = "record_failed"
+	FallbackRepairFailed         = "repair_failed"
+	FallbackAdvertLost           = "advert_lost"
+	FallbackMismatch             = "mismatch"
+	FallbackEgressMismatch       = "egress_mismatch"
 )
 
 const (
@@ -70,7 +77,8 @@ type wakeInput struct {
 	// AdvertisedTiers are the tiers the driver's handshake advertised that Zone 1
 	// may use (remote.Provider.EffectiveSleepTiers).
 	AdvertisedTiers []string
-	// AllowedRepair is whether the request set allow_fsck_recovery (never in P4).
+	// AllowedRepair is whether the request set allow_fsck_recovery (true only on
+	// the single fenced I4 retry after STATE_UNCLEAN).
 	AllowedRepair bool
 
 	Resp     sandboxdriver.ResumeSandboxResp
@@ -96,6 +104,10 @@ func (d wakeDecision) clean() bool {
 	return d.Path == WakePathHot || d.Path == WakePathCold
 }
 
+func (d wakeDecision) recovered() bool {
+	return d.Path == WakePathUncleanRecovered
+}
+
 // runsSetupScript reports whether the declared setup script must run (I5): only
 // when the environment was recreated or repaired, never on a clean resume.
 func (d wakeDecision) runsSetupScript() bool {
@@ -112,10 +124,41 @@ func fallback(reason string) wakeDecision {
 //     equal to the expected one, is a generation mismatch (never accepted);
 //   - a resumed_from_tier that the handshake did not advertise is never trusted;
 //   - a resumed_from_tier higher than the recorded tier is never trusted;
-//   - a repair the request did not allow is never trusted.
+//   - a repair the request did not allow is never trusted;
+//   - an authorized repair (AllowedRepair=true) is accepted only when the driver
+//     answers running at cold (advertised), recovered_from_unclean_shutdown=true,
+//     and a non-empty NEW filesystem_generation_id different from ExpectedGeneration;
+//     any error or unexpected response on the repair retry is repair_failed.
 //
-// Every one of those, and every error, is rehydrate_fallback.
+// Every refusal and every error is rehydrate_fallback.
 func classifyWake(in wakeInput) wakeDecision {
+	if in.AllowedRepair {
+		if in.Err != nil || in.TimedOut {
+			return fallback(FallbackRepairFailed)
+		}
+		resp := in.Resp
+		if resp.State != sandboxdriver.StateRunning || !resp.RecoveredFromUncleanShutdown {
+			return fallback(FallbackRepairFailed)
+		}
+		if resp.FilesystemGenerationID == "" || resp.FilesystemGenerationID == in.ExpectedGeneration {
+			return fallback(FallbackRepairFailed)
+		}
+		if resp.ResumedFromTier != sandboxdriver.SleepTierCold {
+			return fallback(FallbackRepairFailed)
+		}
+		coldAdvertised := false
+		for _, t := range in.AdvertisedTiers {
+			if t == sandboxdriver.SleepTierCold {
+				coldAdvertised = true
+				break
+			}
+		}
+		if !coldAdvertised {
+			return fallback(FallbackRepairFailed)
+		}
+		return wakeDecision{Path: WakePathUncleanRecovered}
+	}
+
 	if in.Err != nil || in.TimedOut {
 		switch {
 		case in.TimedOut, errors.Is(in.Err, context.DeadlineExceeded), errors.Is(in.Err, sandboxdriver.ErrTimeout):
@@ -125,7 +168,6 @@ func classifyWake(in wakeInput) wakeDecision {
 		case errors.Is(in.Err, sandboxdriver.ErrStateCorrupt):
 			return fallback(FallbackStateCorrupt)
 		case errors.Is(in.Err, sandboxdriver.ErrStateUnclean):
-			// P4 never sends the opt-in repair; P5 adds the single retry.
 			return fallback(FallbackStateUnclean)
 		case isTypedSandboxNotFound(in.Err):
 			return fallback(FallbackStateLost)
@@ -138,7 +180,6 @@ func classifyWake(in wakeInput) wakeDecision {
 		return fallback(FallbackInvalidResponse)
 	}
 	if resp.RecoveredFromUncleanShutdown {
-		// A repaired resume is only ever accepted through the opt-in path (P5).
 		return fallback(FallbackUnrequestedRepair)
 	}
 	switch {
@@ -202,6 +243,38 @@ func coldWakeNoticeMeta() adapter.NoticeMeta {
 	}
 }
 
+// buildRecoveryWakeNotice is the notice delivered after an opt-in unclean
+// shutdown recovery (proposal I4, I5): the sandbox environment was kept, the
+// workspace was overwritten from the last verified snapshot, and any services
+// must be re-checked. ASCII only.
+func buildRecoveryWakeNotice(snapshotIgnore []string, setupRan bool) string {
+	var b strings.Builder
+	b.WriteString("[environment notice] Your sandbox recovered after an unclean shutdown. ")
+	b.WriteString("The sandbox environment was kept, your workspace was restored from the last verified snapshot")
+	if len(snapshotIgnore) > 0 {
+		b.WriteString(" (ignored directories such as ")
+		b.WriteString(strings.Join(snapshotIgnore, ", "))
+		b.WriteString(" were not in the snapshot)")
+	}
+	b.WriteString(", and all prior processes were stopped. Re-check any running services you need.")
+	if setupRan {
+		b.WriteString(" Your setup script has been re-run.")
+	}
+	return b.String()
+}
+
+// buildRecoveryWakeNoticeMeta is the structured form of buildRecoveryWakeNotice.
+func buildRecoveryWakeNoticeMeta(snapshotIgnore []string, setupRan bool) adapter.NoticeMeta {
+	return adapter.NoticeMeta{
+		Subkind:          adapter.NoticeSubkindWake,
+		Tier:             adapter.NoticeTierCold,
+		WakePath:         WakePathUncleanRecovered,
+		SnapshotRestored: true,
+		SetupRan:         setupRan,
+		IgnoredDirs:      append([]string(nil), snapshotIgnore...),
+	}
+}
+
 // fallbackReasonLine is the one-line reason appended to the recreated notice.
 func fallbackReasonLine(reason string) string {
 	var why string
@@ -212,6 +285,14 @@ func fallbackReasonLine(reason string) string {
 		why = "the sleeping sandbox's saved state failed the driver's integrity check"
 	case FallbackStateUnclean:
 		why = "the sleeping sandbox's filesystem was not cleanly sealed"
+	case FallbackRepairFailed:
+		why = "attempting to repair the sleeping sandbox's unclean filesystem failed"
+	case FallbackAdvertLost:
+		why = "the driver no longer advertises the sleep tier recorded at suspend"
+	case FallbackMismatch:
+		why = "the driver reported a different sleep tier or generation than recorded at suspend"
+	case FallbackEgressMismatch:
+		why = "the resumed sandbox failed egress policy verification"
 	case FallbackGenerationMismatch, FallbackUnrecordedGeneration:
 		why = "the driver returned a different saved state than the one recorded at sleep"
 	case FallbackTimeout:
@@ -326,6 +407,15 @@ func (o *Orchestrator) configuredSleepTiers(entry *remoteDriverEntry) []string {
 // on an unrecorded sandbox treated as untrusted (I6).
 func (o *Orchestrator) sleepEnabledFor(entry *remoteDriverEntry) bool {
 	return len(o.configuredSleepTiers(entry)) > 0
+}
+
+// sleepAllowFSCKRecovery reports whether opt-in unclean-shutdown repair is
+// allowed by config (proposal I4). Nil (unset) defaults to true.
+func (o *Orchestrator) sleepAllowFSCKRecovery() bool {
+	if o.cfg.SleepAllowFSCKRecovery == nil {
+		return true
+	}
+	return *o.cfg.SleepAllowFSCKRecovery
 }
 
 // sleepWakeTiers is the set classifyWake trusts: configured tiers the handshake
@@ -502,10 +592,13 @@ func (o *Orchestrator) sleepMutants() sleepMutantFlags {
 type sleepWakeOutcome struct {
 	// handled is false when the environment has no tiered sleep state: the caller
 	// keeps today's path unchanged.
-	handled  bool
-	decision wakeDecision
-	tier     string
-	gen      string
+	handled       bool
+	decision      wakeDecision
+	tier          string
+	gen           string
+	held          store.SleepHeld
+	gatewayCAPath string
+	swappedLease  store.SessionLease
 }
 
 // tieredWake runs the fenced wake for a sandbox that sandbox.status reports as
@@ -514,19 +607,30 @@ type sleepWakeOutcome struct {
 // driver reports no generation for it (today's tier-less resume).
 //
 // Order of operations, all before the sandbox is unpaused:
-//  1. read the active generation (the record is the only authority, G7);
-//  2. refuse a tier that is no longer configured and advertised (no RPC);
-//  3. G3: consume the generation under the leader fence, swapping a hot hold for
+//  1. honor any reconcile-marked fallback reason (advert_lost / mismatch) with
+//     zero resume RPCs (QS.5);
+//  2. read the active generation (the record is the only authority, G7);
+//  3. refuse a tier that is no longer configured and advertised (no RPC);
+//  4. G3: consume the generation under the leader fence, swapping a hot hold for
 //     a headless lease with a new fence token in the same transaction; a refused
 //     consume or a lost hold sends no RPC;
-//  4. resume with expected_filesystem_generation_id and allow_fsck_recovery
+//  5. resume with expected_filesystem_generation_id and allow_fsck_recovery
 //     false, bounded by resume_timeout;
-//  5. classifyWake.
+//  6. on STATE_UNCLEAN, if allowRecovery && allow_fsck_recovery && driver
+//     advertises fsck_recovery, authorize exactly ONE retry via
+//     BeginSleepRecoveryFenced (consumed -> recovering), send
+//     allow_fsck_recovery: true, and record the new generation under G1
+//     (minted_by='recover', immediately consumed);
+//  7. classifyWake;
+//  8. on any accepted resume, run post-resume egress readback (proposal 6.2)
+//     and fail closed on mismatch before FinishSleepWakeFenced or any turn.
 //
 // A clean decision records the wake (FinishSleepWakeFenced) and the binding as
-// running. Any other decision clears the sleep state (every row destroyed, holds
-// released) before returning, so the caller only destroys and rehydrates. The
-// consumed generation is never retried (G4).
+// running. An unclean_recovered decision leaves the untrusted sleep marker and
+// swapped lease in place for completeUncleanRecovery to finalize ONLY after
+// workspace overwrite, Mode B harness-home allowlist re-application, and the
+// setup script all succeed. Any other decision abandons generations so the
+// caller destroys and rehydrates. The consumed generation is never retried (G4).
 func (o *Orchestrator) tieredWake(
 	ctx context.Context,
 	fence store.LeaderFence,
@@ -535,11 +639,16 @@ func (o *Orchestrator) tieredWake(
 	entry *remoteDriverEntry,
 	sandboxID, remoteRef string,
 	statusEv remote.StateEvent,
+	allowRecovery bool,
 ) (sleepWakeOutcome, error) {
 	enabled := o.sleepEnabledFor(entry)
 	hasRecord := envHasSleepRecord(env)
 	if !enabled && !hasRecord {
 		return sleepWakeOutcome{}, nil
+	}
+	if reason := strings.TrimSpace(env.SleepFallbackReason); reason != "" {
+		out := sleepWakeOutcome{handled: true, decision: fallback(reason), tier: env.SleepTier, gen: env.FilesystemGenerationID}
+		return out, o.finishSleepFallback(fence, agt, env, sandboxID, out)
 	}
 	gen, gerr := o.cfg.Store.ActiveSleepGeneration(env.ID)
 	if gerr != nil && !errors.Is(gerr, store.ErrNotFound) {
@@ -586,16 +695,16 @@ func (o *Orchestrator) tieredWake(
 	if !mut.skipConsume { // the skip exists only as a mutation check
 		_, swapped, cerr = o.cfg.Store.ConsumeSleepGenerationFenced(fence, env.ID, gen.GenerationID, swap, o.now())
 	}
-	cleanWake := false
+	releaseSwapped := false
 	if swapped.HolderID != "" {
 		// The swapped lease guards the key while the sandbox is unpaused and the
 		// wake is classified. On a clean wake it is released when this returns and
-		// the worker takes its own lease (the window between the two is a P4b
-		// precondition, see the implementation plan). On a fallback or an error it
-		// is kept: it is recorded on the generation row and released only by the
-		// final ClearSleepStateFenced after the sandbox is destroyed.
+		// the worker takes its own lease. On unclean_recovered, ownership moves to
+		// completeUncleanRecovery (released only once FinishSleepWakeFenced commits).
+		// On a fallback or an error it is kept and released only by the final
+		// ClearSleepStateFenced after the sandbox is destroyed.
 		defer func() {
-			if cleanWake {
+			if releaseSwapped {
 				_ = o.cfg.Store.ReleaseSessionLease(swapped.SessionKey, swapped.HolderID, swapped.FenceToken)
 			}
 		}()
@@ -642,21 +751,101 @@ func (o *Orchestrator) tieredWake(
 		mutantSkipGenerationCompare: mut.skipGenerationCompare,
 	}
 	out.decision = classifyWake(in)
-	if !out.decision.clean() {
+
+	// Proposal I4: on STATE_UNCLEAN, authorize at most ONE opt-in repair retry
+	// via consumed -> recovering on the same sleep_generations row when both
+	// config allow_fsck_recovery and driver capability fsck_recovery are true.
+	if allowRecovery && !timedOut && ctx.Err() == nil && errors.Is(rerr, sandboxdriver.ErrStateUnclean) &&
+		o.sleepAllowFSCKRecovery() && entry.cfg.Provider.SupportsFSCKRecovery() {
+		if _, berr := o.cfg.Store.BeginSleepRecoveryFenced(fence, env.ID, gen.GenerationID, o.now()); berr != nil {
+			if errors.Is(berr, store.ErrLeaseLost) {
+				o.checkLeaseLost(berr)
+				return sleepWakeOutcome{}, berr
+			}
+			out.decision = fallback(FallbackRepairFailed)
+			return out, o.finishSleepFallback(fence, agt, env, sandboxID, out)
+		}
+		rctx2, cancel2 := context.WithTimeout(ctx, timeout)
+		req2 := sandboxdriver.ResumeSandboxReq{
+			SandboxID:                      sandboxID,
+			ExpectedFilesystemGenerationID: expected,
+			AllowFSCKRecovery:              true,
+		}
+		resp2, rerr2 := entry.cfg.Provider.ResumeSandboxVerified(rctx2, req2)
+		timedOut2 := errors.Is(rctx2.Err(), context.DeadlineExceeded) && ctx.Err() == nil
+		cancel2()
+		if rerr2 != nil && ctx.Err() != nil {
+			return sleepWakeOutcome{}, fmt.Errorf("tiered recovery resume of sandbox %q interrupted: %w", sandboxID, ctx.Err())
+		}
+		out.decision = classifyWake(wakeInput{
+			RecordedTier:       gen.Tier,
+			ExpectedGeneration: expected,
+			AdvertisedTiers:    entry.cfg.Provider.EffectiveSleepTiers(),
+			AllowedRepair:      true,
+			Resp:               resp2,
+			Err:                rerr2,
+			TimedOut:           timedOut2,
+		})
+		if !out.decision.recovered() {
+			return out, o.finishSleepFallback(fence, agt, env, sandboxID, out)
+		}
+		if _, recErr := o.cfg.Store.RecordRecoveredSleepGenerationFenced(
+			fence, env.ID, gen.GenerationID,
+			store.SleepGeneration{
+				GenerationID: resp2.FilesystemGenerationID,
+				Tier:         resp2.ResumedFromTier,
+				MintedBy:     store.SleepMintedByRecover,
+			},
+			o.now(),
+		); recErr != nil {
+			if errors.Is(recErr, store.ErrLeaseLost) {
+				o.checkLeaseLost(recErr)
+				return sleepWakeOutcome{}, recErr
+			}
+			out.decision = fallback(FallbackRepairFailed)
+			return out, o.finishSleepFallback(fence, agt, env, sandboxID, out)
+		}
+		out.tier = resp2.ResumedFromTier
+		out.gen = resp2.FilesystemGenerationID
+		resp = resp2
+	}
+
+	if !out.decision.clean() && !out.decision.recovered() {
 		return out, o.finishSleepFallback(fence, agt, env, sandboxID, out)
+	}
+
+	// Proposal 6.2(b): after EVERY resume before FinishSleepWakeFenced, any
+	// workspace overwrite/setup, or the first turn, run egress readback via
+	// sandbox.status with egress_profile and fail closed on mismatch.
+	postEv, postErr := o.verifyPostResumeEgressTiered(ctx, fence, agt, env, entry, sandboxID, remoteRef, out)
+	if postErr != nil {
+		return sleepWakeOutcome{}, postErr
+	}
+	held := store.SleepHeld{PlacementKey: resp.PlacementKey}
+	if postEv.State == sandboxdriver.StateRunning {
+		held.MemoryBytes, held.DiskBytes = postEv.HeldMemoryBytes, postEv.HeldDiskBytes
+		held.PlacementKey = firstNonEmpty(postEv.PlacementKey, held.PlacementKey)
+		if held.MemoryBytes < 0 || held.DiskBytes < 0 {
+			held.MemoryBytes, held.DiskBytes = 0, 0
+		}
+	}
+	if postEv.EffectiveEgress != nil {
+		out.gatewayCAPath = strings.TrimSpace(postEv.EffectiveEgress.GatewayCAPath)
+	}
+	out.held = held
+
+	if out.decision.recovered() {
+		// Leave the untrusted sleep marker and swapped lease intact until
+		// completeUncleanRecovery finishes overwriting the workspace from
+		// suspended_snapshot_id, re-applying the harness-home allowlist, and
+		// running the setup script.
+		out.swappedLease = swapped
+		return out, nil
 	}
 
 	if hook := mut.beforeFinishWake; hook != nil {
 		if herr := hook(agt.ID); herr != nil { // test-only crash point
 			return sleepWakeOutcome{}, herr
-		}
-	}
-	held := store.SleepHeld{PlacementKey: resp.PlacementKey}
-	if ev, perr := entry.cfg.Provider.PollStatus(ctx, sandboxID); perr == nil && ev.State == sandboxdriver.StateRunning {
-		held.MemoryBytes, held.DiskBytes = ev.HeldMemoryBytes, ev.HeldDiskBytes
-		held.PlacementKey = firstNonEmpty(ev.PlacementKey, held.PlacementKey)
-		if held.MemoryBytes < 0 || held.DiskBytes < 0 {
-			held.MemoryBytes, held.DiskBytes = 0, 0
 		}
 	}
 	if ferr := o.cfg.Store.FinishSleepWakeFenced(fence, env.ID, out.decision.Path, held, o.now()); ferr != nil {
@@ -685,9 +874,208 @@ func (o *Orchestrator) tieredWake(
 		fmt.Fprintf(os.Stderr, "yoke: WARNING: mark resumed environment running for agent %s (sandbox=%s): %v\n",
 			agt.ID, sandboxID, uerr)
 	}
-	cleanWake = true
+	releaseSwapped = true
 	o.emitSleepWakeEvent(agt, sandboxID, out)
 	return out, nil
+}
+
+// verifyPostResumeEgressTiered enforces proposal 6.2(b) immediately after a
+// tiered resume RPC: it runs sandbox.status with env.EgressProfile and fails
+// closed on mismatch (or missing/failed readback when an egress profile is
+// configured), revoking the resumed sandbox through destroy.
+func (o *Orchestrator) verifyPostResumeEgressTiered(
+	ctx context.Context,
+	fence store.LeaderFence,
+	agt store.Agent,
+	env store.Environment,
+	entry *remoteDriverEntry,
+	sandboxID, remoteRef string,
+	out sleepWakeOutcome,
+) (remote.StateEvent, error) {
+	ev, perr := entry.cfg.Provider.PollStatusWithProfile(ctx, sandboxID, env.EgressProfile)
+	profile := strings.TrimSpace(env.EgressProfile)
+	mismatchReason := ""
+	switch {
+	case perr == nil && ev.EffectiveEgress != nil && ev.EffectiveEgress.Mismatch:
+		mismatchReason = firstNonEmpty(
+			strings.TrimSpace(ev.EffectiveEgress.MismatchReason),
+			strings.TrimSpace(ev.Detail),
+			fmt.Sprintf("post-resume egress policy mismatch for profile %q", profile),
+		)
+	case profile != "" && perr != nil:
+		mismatchReason = fmt.Sprintf("post-resume egress readback failed for profile %q: %v", profile, perr)
+	case profile != "" && ev.EffectiveEgress == nil:
+		mismatchReason = fmt.Sprintf("post-resume status omitted effective_egress readback for profile %q", profile)
+	}
+	if mismatchReason == "" {
+		return ev, nil
+	}
+
+	failOut := out
+	failOut.decision = fallback(FallbackEgressMismatch)
+	if aerr := o.finishSleepFallback(fence, agt, env, sandboxID, failOut); aerr != nil && errors.Is(aerr, store.ErrLeaseLost) {
+		return remote.StateEvent{}, aerr
+	}
+
+	o.mu.Lock()
+	delete(o.sandboxToAgent, entry.name+":"+sandboxID)
+	if cur := o.remoteSandboxes[agt.ID]; cur != nil && cur.sandboxID == sandboxID {
+		delete(o.remoteSandboxes, agt.ID)
+	}
+	o.mu.Unlock()
+	o.bindBundleExecutor(env.WorkspaceID, sandboxID, nil)
+
+	destroyCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	derr := entry.cfg.Provider.DestroySandboxWithRef(destroyCtx, sandboxID, remoteRef)
+	cancel()
+	now := o.now()
+	if derr != nil && !isTypedSandboxNotFound(derr) {
+		_ = o.cfg.Store.MarkRemoteEnvironmentReapPending(fence, agt.ID, env.ID, mismatchReason, now)
+		o.notifyReap()
+	} else {
+		_ = o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, "", "", "sleeping", mismatchReason, now)
+		_ = o.cfg.Store.ClearSleepStateFenced(fence, env.ID, WakePathRehydrateFallback, now)
+	}
+	o.emitLifecyclePhase(agt.ID, PhaseDegraded, mismatchReason, agt.State, "degraded", env.LastSnapshotID)
+	return remote.StateEvent{}, fmt.Errorf("refusing to use resumed remote sandbox %q: %s: %w", sandboxID, mismatchReason, ErrEgressPolicyMismatch)
+}
+
+// verifyPostResumeEgressNonTiered enforces proposal 6.2(b) immediately after a
+// tier-less ResumeSandbox RPC before any turn runs.
+func (o *Orchestrator) verifyPostResumeEgressNonTiered(
+	ctx context.Context,
+	fence store.LeaderFence,
+	agt store.Agent,
+	env store.Environment,
+	entry *remoteDriverEntry,
+	sandboxID, remoteRef string,
+) (remote.StateEvent, error) {
+	ev, perr := entry.cfg.Provider.PollStatusWithProfile(ctx, sandboxID, env.EgressProfile)
+	profile := strings.TrimSpace(env.EgressProfile)
+	mismatchReason := ""
+	switch {
+	case perr == nil && ev.EffectiveEgress != nil && ev.EffectiveEgress.Mismatch:
+		mismatchReason = firstNonEmpty(
+			strings.TrimSpace(ev.EffectiveEgress.MismatchReason),
+			strings.TrimSpace(ev.Detail),
+			fmt.Sprintf("post-resume egress policy mismatch for profile %q", profile),
+		)
+	case profile != "" && perr != nil:
+		mismatchReason = fmt.Sprintf("post-resume egress readback failed for profile %q: %v", profile, perr)
+	case profile != "" && ev.EffectiveEgress == nil:
+		mismatchReason = fmt.Sprintf("post-resume status omitted effective_egress readback for profile %q", profile)
+	}
+	if mismatchReason == "" {
+		return ev, nil
+	}
+	if uerr := o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, sandboxID, remoteRef, "degraded", mismatchReason, o.now()); uerr != nil {
+		o.checkLeaseLost(uerr)
+	}
+	o.emitLifecyclePhase(agt.ID, PhaseDegraded, mismatchReason, agt.State, "degraded", env.LastSnapshotID)
+	return remote.StateEvent{}, fmt.Errorf("refusing to use resumed remote sandbox %q: %s: %w", sandboxID, mismatchReason, ErrEgressPolicyMismatch)
+}
+
+// completeUncleanRecovery finishes proposal I4 step 4 on an uncleanly recovered
+// sandbox before any turn runs: overwrite the workspace from
+// suspended_snapshot_id, re-apply the Mode B harness-home allowlist, run the
+// declared setup script, and only then commit FinishSleepWakeFenced and release
+// the swapped lease. On any failure (other than ErrLeaseLost) it abandons the
+// generations and returns fallbackReason = FallbackRepairFailed so the caller
+// destroys the sandbox and takes rehydrate_fallback.
+func (o *Orchestrator) completeUncleanRecovery(
+	ctx context.Context,
+	fence store.LeaderFence,
+	agt store.Agent,
+	env store.Environment,
+	entry *remoteDriverEntry,
+	sandboxID, remoteRef string,
+	remoteExec *executor.RemoteExecutor,
+	isModeB bool,
+	execSpec spec.ExecutionContract,
+	pathPol workspace.PathPolicy,
+	harnessHomeDir string,
+	sw sleepWakeOutcome,
+) (setupRan bool, resolvedHomeDir string, fallbackReason string, err error) {
+	failRepair := func(cause error) (bool, string, string, error) {
+		fmt.Fprintf(os.Stderr, "yoke: WARNING: unclean recovery post-resume steps failed for agent %s (sandbox=%s): %v; falling back to rehydrate\n",
+			agt.ID, sandboxID, cause)
+		failOut := sw
+		failOut.decision = fallback(FallbackRepairFailed)
+		if ferr := o.finishSleepFallback(fence, agt, env, sandboxID, failOut); ferr != nil {
+			return false, "", "", ferr
+		}
+		return false, "", FallbackRepairFailed, nil
+	}
+
+	snapID := firstNonEmpty(strings.TrimSpace(env.SuspendedSnapshotID), strings.TrimSpace(env.LastSnapshotID))
+	if snapID == "" {
+		return failRepair(errors.New("missing suspended_snapshot_id for unclean recovery workspace overwrite"))
+	}
+	prepReh, perr := o.cfg.BundleStore.PrepareRehydrate(ctx, workspace.RehydrateReq{
+		WorkspaceID: env.WorkspaceID,
+		EnvID:       sandboxID,
+		SnapshotID:  snapID,
+		Policy:      pathPol,
+		SpecHash:    strings.TrimSpace(agt.SpecPin),
+		Fence:       workspace.FromLeaderFence(fence),
+	})
+	if perr != nil {
+		return failRepair(fmt.Errorf("prepare workspace overwrite from snapshot %q: %w", snapID, perr))
+	}
+	o.bindBundleExecutor(env.WorkspaceID, sandboxID, remoteExec)
+	if _, oerr := o.cfg.BundleStore.OverwritePreparedRehydrate(ctx, prepReh, remoteExec); oerr != nil {
+		return failRepair(fmt.Errorf("overwrite workspace from snapshot %q: %w", snapID, oerr))
+	}
+
+	resolvedHomeDir = strings.TrimSpace(harnessHomeDir)
+	if isModeB {
+		if strings.TrimSpace(env.EgressProfile) != "" {
+			if cerr := validateGatewayCAPath(agt.ID, entry.name, env.EgressProfile, sw.gatewayCAPath); cerr != nil {
+				return failRepair(cerr)
+			}
+		}
+		if resolvedHomeDir == "" {
+			hd, herr := o.cfg.BundleStore.ResolveRemoteHarnessHomeDir(ctx, remoteExec)
+			if herr != nil {
+				return failRepair(fmt.Errorf("resolve harness home on recovered sandbox %q: %w", sandboxID, herr))
+			}
+			resolvedHomeDir = hd
+		}
+		hhOpts := harnessHomeOptionsForHarness(agt.Harness)
+		if _, rerr := o.cfg.BundleStore.InitOrRehydrateHarnessHome(ctx, agt.ID, remoteExec, resolvedHomeDir, hhOpts...); rerr != nil {
+			return failRepair(fmt.Errorf("re-apply harness home allowlist on recovered sandbox %q: %w", sandboxID, rerr))
+		}
+	}
+
+	if strings.TrimSpace(execSpec.Sandbox.SetupScript) != "" {
+		o.emitLifecyclePhase(agt.ID, PhaseHydrating, "running sandbox setup script after unclean recovery", agt.State, "hydrating", snapID)
+		ran, serr := o.runRemoteSetupScript(ctx, agt, remoteExec, sandboxID, execSpec.Sandbox, true)
+		if serr != nil {
+			return failRepair(fmt.Errorf("run setup script after unclean recovery: %w", serr))
+		}
+		setupRan = ran
+	}
+
+	if ferr := o.cfg.Store.FinishSleepWakeFenced(fence, env.ID, WakePathUncleanRecovered, sw.held, o.now()); ferr != nil {
+		if errors.Is(ferr, store.ErrLeaseLost) {
+			o.checkLeaseLost(ferr)
+			return false, "", "", ferr
+		}
+		return failRepair(fmt.Errorf("finish unclean recovery wake record: %w", ferr))
+	}
+	if uerr := o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, sandboxID, remoteRef, "running", "", o.now()); uerr != nil {
+		if errors.Is(uerr, store.ErrLeaseLost) {
+			o.checkLeaseLost(uerr)
+			return false, "", "", uerr
+		}
+		fmt.Fprintf(os.Stderr, "yoke: WARNING: mark recovered environment running for agent %s (sandbox=%s): %v\n",
+			agt.ID, sandboxID, uerr)
+	}
+	if sw.swappedLease.HolderID != "" {
+		_ = o.cfg.Store.ReleaseSessionLease(sw.swappedLease.SessionKey, sw.swappedLease.HolderID, sw.swappedLease.FenceToken)
+	}
+	o.emitSleepWakeEvent(agt, sandboxID, sw)
+	return setupRan, resolvedHomeDir, "", nil
 }
 
 // envHasSleepRecord reports whether the environment carries tiered sleep state
@@ -729,13 +1117,13 @@ func (o *Orchestrator) sleepRecordStateMismatch(fence store.LeaderFence, agt sto
 	reason := ""
 	switch {
 	case pollErr != nil && isTypedSandboxNotFound(pollErr):
-		reason = FallbackStateLost
+		reason = firstNonEmpty(strings.TrimSpace(env.SleepFallbackReason), FallbackStateLost)
 	case pollErr != nil:
 		return "", nil
 	case statusEv.State == sandboxdriver.StateSuspended || statusEv.State == sandboxdriver.StateUnknown:
 		return "", nil
 	default:
-		reason = FallbackUnexpectedState
+		reason = firstNonEmpty(strings.TrimSpace(env.SleepFallbackReason), FallbackUnexpectedState)
 	}
 	out := sleepWakeOutcome{handled: true, decision: fallback(reason), tier: env.SleepTier, gen: env.FilesystemGenerationID}
 	if err := o.finishSleepFallback(fence, agt, env, sandboxID, out); err != nil {
@@ -795,7 +1183,9 @@ func (o *Orchestrator) emitSleepWakeEvent(agt store.Agent, sandboxID string, out
 	o.emitSleepEvent(EventTypeRemoteSleepWake, agt, payload)
 	phase, detail := PhaseReady, "resumed remote sandbox from sleep tier "+out.tier
 	envState := "running"
-	if !out.decision.clean() {
+	if out.decision.recovered() {
+		detail = "recovered remote sandbox after unclean shutdown; workspace restored from snapshot"
+	} else if !out.decision.clean() {
 		phase, detail, envState = PhaseBooting, "sleep tier resume refused ("+out.decision.Reason+"); recreating from verified snapshot", "hydrating"
 	}
 	o.emitSleepLifecycle(agt.ID, phase, detail, agt.State, envState, "", sleepLifecycleFields{

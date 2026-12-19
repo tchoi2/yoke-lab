@@ -24,6 +24,7 @@ type OrphanSandbox struct {
 	SandboxID  string            `json:"sandbox_id"`
 	RemoteRef  string            `json:"remote_ref"`
 	Status     string            `json:"status"`
+	SleepTier  string            `json:"sleep_tier,omitempty"`
 	CreatedAt  time.Time         `json:"created_at"`
 	AgeSeconds int64             `json:"age_seconds"`
 	RunID      string            `json:"run_id,omitempty"`
@@ -490,6 +491,7 @@ func (o *Orchestrator) scanOrphanSandboxesWithFence(
 				SandboxID:  sbID,
 				RemoteRef:  remoteRef,
 				Status:     sb.Status,
+				SleepTier:  sb.SleepTier,
 				CreatedAt:  sb.CreatedAt.UTC(),
 				AgeSeconds: int64(age / time.Second),
 				RunID:      runID,
@@ -546,6 +548,7 @@ func (o *Orchestrator) scanOrphanSandboxesWithFence(
 						"remote_ref":  remoteRef,
 						"run_id":      runID,
 						"status":      sb.Status,
+						"sleep_tier":  sb.SleepTier,
 						"created_at":  sb.CreatedAt.UTC().Format(time.RFC3339Nano),
 						"age_seconds": item.AgeSeconds,
 						"labels":      lbls,

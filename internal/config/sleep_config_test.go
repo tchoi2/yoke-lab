@@ -129,3 +129,72 @@ func TestSandboxSleepValidateFailsClosed(t *testing.T) {
 		t.Fatalf("valid hot config rejected: %v", err)
 	}
 }
+
+func TestSandboxSleepAllowFSCKRecoveryDefaultAndTOML(t *testing.T) {
+	// Unset (nil) defaults to true per proposal 4.4.
+	var zero SandboxSleepConfig
+	if zero.AllowFSCKRecovery != nil {
+		t.Fatalf("zero AllowFSCKRecovery = %v, want nil", zero.AllowFSCKRecovery)
+	}
+	if !zero.AllowFSCKRecoveryEnabled() {
+		t.Fatalf("zero AllowFSCKRecoveryEnabled() = false, want true")
+	}
+	def := Default()
+	if !def.Sandbox.Sleep.AllowFSCKRecoveryEnabled() {
+		t.Fatalf("Default().Sandbox.Sleep.AllowFSCKRecoveryEnabled() = false, want true")
+	}
+
+	bTrue, bFalse := true, false
+	if !(SandboxSleepConfig{AllowFSCKRecovery: &bTrue}).AllowFSCKRecoveryEnabled() {
+		t.Fatalf("explicit true returned false")
+	}
+	if (SandboxSleepConfig{AllowFSCKRecovery: &bFalse}).AllowFSCKRecoveryEnabled() {
+		t.Fatalf("explicit false returned true")
+	}
+
+	for _, tc := range []struct {
+		name     string
+		body     string
+		wantNil  bool
+		wantBool bool
+	}{
+		{
+			name:     "omitted_defaults_true",
+			body:     "[sandbox.sleep]\ntiers = [\"cold\"]\nresume_timeout = \"30s\"\n",
+			wantNil:  true,
+			wantBool: true,
+		},
+		{
+			name:     "explicit_false",
+			body:     "[sandbox.sleep]\ntiers = [\"cold\"]\nresume_timeout = \"30s\"\nallow_fsck_recovery = false\n",
+			wantNil:  false,
+			wantBool: false,
+		},
+		{
+			name:     "explicit_true",
+			body:     "[sandbox.sleep]\ntiers = [\"cold\"]\nresume_timeout = \"30s\"\nallow_fsck_recovery = true\n",
+			wantNil:  false,
+			wantBool: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "config.toml")
+			if err := os.WriteFile(p, []byte(tc.body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := Load(p)
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			if err := cfg.ValidateSandboxConfig(); err != nil {
+				t.Fatalf("ValidateSandboxConfig: %v", err)
+			}
+			if (cfg.Sandbox.Sleep.AllowFSCKRecovery == nil) != tc.wantNil {
+				t.Fatalf("AllowFSCKRecovery nil=%v, want %v", cfg.Sandbox.Sleep.AllowFSCKRecovery == nil, tc.wantNil)
+			}
+			if got := cfg.Sandbox.Sleep.AllowFSCKRecoveryEnabled(); got != tc.wantBool {
+				t.Fatalf("AllowFSCKRecoveryEnabled() = %v, want %v", got, tc.wantBool)
+			}
+		})
+	}
+}

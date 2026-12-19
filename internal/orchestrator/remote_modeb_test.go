@@ -2399,7 +2399,11 @@ func TestRemoteModeB_R2B1_ShutdownAndRecoveryPreservePostTurnWrites(t *testing.T
 				}
 			}
 		}
-		_, rerr := ex.Read(h.ctx, executor.ReadReq{Path: "bg.txt"})
+		probeExec, perr := executor.NewRemoteExecutor(h.prov.Client(), sb1)
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		_, rerr := probeExec.Read(h.ctx, executor.ReadReq{Path: "bg.txt"})
 		sandboxStillAlive := (rerr == nil)
 		if !sandboxStillAlive && !hasBG && !env.WorkLost {
 			t.Fatalf("R2-B1 VIOLATION: Mode B sandbox destroyed on daemon shutdown with stale snapshot %s (bg.txt lost) and work_lost=false!", env.LastSnapshotID)
@@ -2437,7 +2441,13 @@ func TestRemoteModeB_R2B1_ShutdownAndRecoveryPreservePostTurnWrites(t *testing.T
 		h.orch.Stop()
 
 		// Sandbox must STILL be alive (detached, NOT destroyed) so bg_nofence.txt is preserved!
-		if got, rerr := ex.Read(h.ctx, executor.ReadReq{Path: "bg_nofence.txt"}); rerr != nil || !strings.Contains(string(got.Data), "after-turn-1") {
+		// Stop() detached sb1 from h.prov (whose Executor fails closed once untracked);
+		// probe the remote driver directly to confirm sb1 was preserved alive.
+		probeExec, perr := executor.NewRemoteExecutor(h.prov.Client(), sb1)
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		if got, rerr := probeExec.Read(h.ctx, executor.ReadReq{Path: "bg_nofence.txt"}); rerr != nil || !strings.Contains(string(got.Data), "after-turn-1") {
 			t.Fatalf("R2-B1 VIOLATION: without leader fence, shutdown MUST preserve Mode B sandbox (not plain Destroy), read err=%v data=%q", rerr, string(got.Data))
 		}
 	})
@@ -2647,7 +2657,7 @@ func TestRemoteModeB_F1_ShutdownParallelBoundedAndIsolatesFailures(t *testing.T)
 			})
 
 		agentIDs := make([]string, numAgents)
-		execs := make([]*executor.RemoteExecutor, numAgents)
+		sbIDs := make([]string, numAgents)
 		for i := 0; i < numAgents; i++ {
 			aid := fmt.Sprintf("agt_f1_%d", i)
 			bgName := fmt.Sprintf("bg_%d.txt", i)
@@ -2671,11 +2681,11 @@ func TestRemoteModeB_F1_ShutdownParallelBoundedAndIsolatesFailures(t *testing.T)
 			if sbID == "" {
 				t.Fatalf("agent %s missing live sandbox", aid)
 			}
+			sbIDs[i] = sbID
 			ex, err := h.prov.Executor(sbID)
 			if err != nil {
 				t.Fatalf("Executor(%s): %v", aid, err)
 			}
-			execs[i] = ex
 			bgName := fmt.Sprintf("bg_%d.txt", i)
 			waitForModeB(t, 5*time.Second, func() bool {
 				_, rerr := ex.Read(h.ctx, executor.ReadReq{Path: bgName})
@@ -2712,8 +2722,14 @@ func TestRemoteModeB_F1_ShutdownParallelBoundedAndIsolatesFailures(t *testing.T)
 				t.Fatalf("GetAgentEnvironment(%s): %v", aid, err)
 			}
 			bgName := fmt.Sprintf("bg_%d.txt", i)
+			// Stop() detached or destroyed each sandbox from h.prov (whose Executor fails
+			// closed once untracked); probe the driver directly to verify real driver state.
+			probeExec, perr := executor.NewRemoteExecutor(h.prov.Client(), sbIDs[i])
+			if perr != nil {
+				t.Fatalf("NewRemoteExecutor(%s): %v", aid, perr)
+			}
 			if i == failIdx {
-				if got, rerr := execs[i].Read(h.ctx, executor.ReadReq{Path: bgName}); rerr != nil || !strings.Contains(string(got.Data), fmt.Sprintf("post-turn-%d", i)) {
+				if got, rerr := probeExec.Read(h.ctx, executor.ReadReq{Path: bgName}); rerr != nil || !strings.Contains(string(got.Data), fmt.Sprintf("post-turn-%d", i)) {
 					t.Fatalf("F1/#52 VIOLATION: failing agent %s sandbox must be kept alive, read err=%v data=%q", aid, rerr, string(got.Data))
 				}
 				if env.State != "degraded" || !env.WorkLost || env.SandboxID == "" {
@@ -2724,7 +2740,7 @@ func TestRemoteModeB_F1_ShutdownParallelBoundedAndIsolatesFailures(t *testing.T)
 			if env.SandboxID != "" || env.State != "sleeping" {
 				t.Fatalf("expected healthy sibling %s cleaned up (sleeping, unbound), got %+v", aid, env)
 			}
-			if _, rerr := execs[i].Read(h.ctx, executor.ReadReq{Path: bgName}); rerr == nil {
+			if _, rerr := probeExec.Read(h.ctx, executor.ReadReq{Path: bgName}); rerr == nil {
 				t.Fatalf("expected healthy sibling %s sandbox to be destroyed after verified snapshot", aid)
 			}
 			d, derr := h.bs.Diff(h.ctx, workspace.DiffReq{WorkspaceID: env.WorkspaceID, CandidateSnapshotID: env.LastSnapshotID})
@@ -2784,7 +2800,11 @@ func TestRemoteModeB_F1_ShutdownParallelBoundedAndIsolatesFailures(t *testing.T)
 
 		readCtx, readCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer readCancel()
-		if got, rerr := ex.Read(readCtx, executor.ReadReq{Path: "bg_ctx.txt"}); rerr != nil || !strings.Contains(string(got.Data), "after-turn-ctx") {
+		probeExec, perr := executor.NewRemoteExecutor(h.prov.Client(), sb1)
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		if got, rerr := probeExec.Read(readCtx, executor.ReadReq{Path: "bg_ctx.txt"}); rerr != nil || !strings.Contains(string(got.Data), "after-turn-ctx") {
 			t.Fatalf("F1/#52 VIOLATION: cancelled leaderCtx must preserve running Mode B sandbox, read err=%v data=%q", rerr, string(got.Data))
 		}
 	})
@@ -2922,8 +2942,13 @@ func TestRemoteModeB_F2_SleepErrorRecordedBeforePostQuiesceSnapshot(t *testing.T
 		failSnap.Store(true)
 		h.orch.Stop()
 
-		// #52 invariant: sandbox MUST be preserved (still readable) when post-quiesce snapshot fails!
-		if got, rerr := ex.Read(h.ctx, executor.ReadReq{Path: "bg_f2_fail.txt"}); rerr != nil || !strings.Contains(string(got.Data), "preserve-me") {
+		// Stop() detached sb1 from h.prov (whose Executor fails closed once untracked);
+		// probe the remote driver directly to confirm sb1 was preserved alive.
+		probeExec, perr := executor.NewRemoteExecutor(h.prov.Client(), sb1)
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		if got, rerr := probeExec.Read(h.ctx, executor.ReadReq{Path: "bg_f2_fail.txt"}); rerr != nil || !strings.Contains(string(got.Data), "preserve-me") {
 			t.Fatalf("F2/#52 VIOLATION: sandbox must be preserved when snapshot fails after Sleep error, read err=%v data=%q", rerr, string(got.Data))
 		}
 

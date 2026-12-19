@@ -22,7 +22,7 @@ CREATE TABLE IF NOT EXISTS sleep_generations (
     tier             TEXT NOT NULL CHECK (tier IN ('hot','warm','cold')),
     minted_seq       INTEGER NOT NULL,
     minted_by        TEXT NOT NULL CHECK (minted_by IN ('suspend','demote','notify','recover')),
-    state            TEXT NOT NULL CHECK (state IN ('active','consumed','superseded','destroyed')),
+    state            TEXT NOT NULL CHECK (state IN ('active','consumed','recovering','superseded','destroyed')),
     consumed_seq     INTEGER NOT NULL DEFAULT 0,
     hold_session_key TEXT NOT NULL DEFAULT '',
     hold_holder_id   TEXT NOT NULL DEFAULT '',
@@ -34,10 +34,65 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_sleep_generations_one_active
     ON sleep_generations(env_id) WHERE state = 'active';
 `
 
+// migrateSleepGenerationsSchema upgrades pre-P5 SQLite databases whose
+// sleep_generations CHECK constraint omitted 'recovering'. It is idempotent and
+// atomic (table rebuild inside one transaction preserving all rows and the
+// one-active partial unique index).
+func migrateSleepGenerationsSchema(db *sql.DB) error {
+	var ddl string
+	err := db.QueryRow(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'sleep_generations'`).Scan(&ddl)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if strings.Contains(ddl, "'recovering'") {
+		return nil
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	const rebuildSQL = `
+CREATE TABLE sleep_generations_v2 (
+    env_id           TEXT NOT NULL,
+    generation_id    TEXT NOT NULL,
+    tier             TEXT NOT NULL CHECK (tier IN ('hot','warm','cold')),
+    minted_seq       INTEGER NOT NULL,
+    minted_by        TEXT NOT NULL CHECK (minted_by IN ('suspend','demote','notify','recover')),
+    state            TEXT NOT NULL CHECK (state IN ('active','consumed','recovering','superseded','destroyed')),
+    consumed_seq     INTEGER NOT NULL DEFAULT 0,
+    hold_session_key TEXT NOT NULL DEFAULT '',
+    hold_holder_id   TEXT NOT NULL DEFAULT '',
+    minted_at        TEXT NOT NULL,
+    updated_at       TEXT NOT NULL,
+    PRIMARY KEY (env_id, generation_id)
+);
+INSERT INTO sleep_generations_v2 (
+    env_id, generation_id, tier, minted_seq, minted_by, state, consumed_seq,
+    hold_session_key, hold_holder_id, minted_at, updated_at
+)
+SELECT env_id, generation_id, tier, minted_seq, minted_by, state, consumed_seq,
+       hold_session_key, hold_holder_id, minted_at, updated_at
+FROM sleep_generations;
+DROP TABLE sleep_generations;
+ALTER TABLE sleep_generations_v2 RENAME TO sleep_generations;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_sleep_generations_one_active
+    ON sleep_generations(env_id) WHERE state = 'active';
+`
+	if _, err := tx.Exec(rebuildSQL); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // Sleep generation row states.
 const (
 	SleepGenerationActive     = "active"
 	SleepGenerationConsumed   = "consumed"
+	SleepGenerationRecovering = "recovering"
 	SleepGenerationSuperseded = "superseded"
 	SleepGenerationDestroyed  = "destroyed"
 )
@@ -66,6 +121,11 @@ var (
 	// generation: the bound sandbox failed the generation check and must be
 	// destroyed before any new generation may be recorded for it.
 	ErrSleepStateUntrusted = errors.New("environment carries an untrusted sleep record; its sandbox must be destroyed first")
+
+	// ErrRecoveryNotAuthorized reports that the single-use consumed -> recovering
+	// repair transition did not move exactly one consumed row (invariant I4).
+	// No allow_fsck_recovery=true resume RPC may be sent.
+	ErrRecoveryNotAuthorized = errors.New("sleep generation is not authorized for unclean recovery")
 )
 
 // SleepGeneration is one row of sleep_generations.
@@ -299,7 +359,9 @@ func (d *DaemonStore) RecordSleepGenerationFenced(fence LeaderFence, envID strin
 	q := `UPDATE environments SET sleep_tier = ?, filesystem_generation_id = ?,
 		suspended_snapshot_id = CASE WHEN ? = '' THEN suspended_snapshot_id ELSE ? END,
 		suspended_at = ` + suspendedAtExpr + `, tier_entered_at = ?,
-		held_memory_bytes = ?, held_disk_bytes = ?, placement_key = ?, sleep_seq = ?, demotion_reason = ?`
+		held_memory_bytes = ?, held_disk_bytes = ?, placement_key = ?, sleep_seq = ?, demotion_reason = ?,
+		demotion_state = '', demotion_target_tier = '', demotion_started_at = '', demotion_generation_id = '',
+		demotion_in_progress_reason = '', sleep_fallback_reason = ''`
 	args = append(args, upd.SuspendedSnapshotID, strings.TrimSpace(upd.SuspendedSnapshotID))
 	if gen.MintedBy == SleepMintedBySuspend {
 		args = append(args, nowStr)
@@ -459,15 +521,271 @@ func (d *DaemonStore) FinishSleepWakeFenced(fence LeaderFence, envID, wakePath s
 	return d.clearSleepState(fence, envID, wakePath, &held, now)
 }
 
+// BeginSleepRecoveryFenced authorizes the single opt-in unclean-shutdown repair
+// retry (proposal I4) via one fenced compare-and-swap moving generationID from
+// "consumed" to "recovering" on the same sleep_generations row and advancing
+// environments.sleep_seq. It binds recovery to the generation currently
+// consumed by this wake (environments.filesystem_generation_id == generationID,
+// with no reconcile fallback reason set and consumed_seq > 0) and refuses any
+// row that is not "consumed" or that was itself minted by "recover",
+// guaranteeing that at most one repair attempt can ever be authorized for the
+// consumed generation.
+func (d *DaemonStore) BeginSleepRecoveryFenced(fence LeaderFence, envID, generationID string, now time.Time) (int64, error) {
+	id := strings.TrimSpace(envID)
+	if id == "" || generationID == "" {
+		return 0, fmt.Errorf("begin sleep recovery: %w", ErrRecoveryNotAuthorized)
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStr := formatLeaseTime(now)
+
+	tx, err := d.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := assertLeaderFenceTx(tx, fence, nowStr); err != nil {
+		return 0, err
+	}
+	var seq int64
+	var envGenID, fallbackReason string
+	if err := tx.QueryRow(`SELECT sleep_seq, filesystem_generation_id, sleep_fallback_reason FROM environments WHERE id = ? AND state <> 'retired'`, id).Scan(&seq, &envGenID, &fallbackReason); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, fmt.Errorf("begin sleep recovery: environment %q: %w", id, ErrRecoveryNotAuthorized)
+		}
+		return 0, err
+	}
+	if envGenID == "" || envGenID != generationID || strings.TrimSpace(fallbackReason) != "" {
+		return 0, fmt.Errorf("environment %q generation %q (current=%q, fallback=%q): %w", id, generationID, envGenID, fallbackReason, ErrRecoveryNotAuthorized)
+	}
+	newSeq := seq + 1
+	res, err := tx.Exec(`
+		UPDATE sleep_generations SET state = 'recovering', updated_at = ?
+		WHERE env_id = ? AND generation_id = ? AND state = 'consumed' AND minted_by <> 'recover' AND consumed_seq > 0`,
+		nowStr, id, generationID)
+	if err != nil {
+		return 0, err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return 0, fmt.Errorf("environment %q generation %q: %w", id, generationID, ErrRecoveryNotAuthorized)
+	}
+	if _, err := tx.Exec(`UPDATE environments SET sleep_seq = ?, updated_at = ? WHERE id = ?`, newSeq, nowStr, id); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return newSeq, nil
+}
+
+// RecordRecoveredSleepGenerationFenced records the new generation returned by a
+// successful opt-in unclean-shutdown repair (proposal I4) in one fenced
+// transaction: it verifies fromGenID is currently "recovering", enforces G1
+// uniqueness (ErrGenerationReused if gen.GenerationID was ever seen for envID),
+// advances sleep_seq, moves fromGenID to "superseded" (transferring any held
+// lease to the new row so final cleanup still releases it), inserts gen with
+// minted_by = 'recover' and state = 'consumed' (immediately consumed), and
+// updates environments.sleep_tier / filesystem_generation_id / sleep_seq while
+// keeping the untrusted sleep marker (no active row) until workspace overwrite,
+// harness-home re-application, setup script, and FinishSleepWakeFenced succeed.
+func (d *DaemonStore) RecordRecoveredSleepGenerationFenced(fence LeaderFence, envID, fromGenID string, gen SleepGeneration, now time.Time) (int64, error) {
+	id := strings.TrimSpace(envID)
+	genID := gen.GenerationID
+	if id == "" || fromGenID == "" {
+		return 0, fmt.Errorf("record recovered sleep generation: %w", ErrRecoveryNotAuthorized)
+	}
+	if genID == "" || strings.TrimSpace(genID) != genID {
+		return 0, fmt.Errorf("record recovered sleep generation: invalid generation_id %q", genID)
+	}
+	if genID == fromGenID {
+		return 0, fmt.Errorf("environment %q generation %q: %w", id, genID, ErrGenerationReused)
+	}
+	if !validSleepTiers[gen.Tier] {
+		return 0, fmt.Errorf("record recovered sleep generation: invalid tier %q", gen.Tier)
+	}
+	if gen.MintedBy != SleepMintedByRecover {
+		return 0, fmt.Errorf("record recovered sleep generation: minted_by must be %q, got %q", SleepMintedByRecover, gen.MintedBy)
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStr := formatLeaseTime(now)
+
+	tx, err := d.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := assertLeaderFenceTx(tx, fence, nowStr); err != nil {
+		return 0, err
+	}
+	var seq int64
+	var envState, envGenID string
+	if err := tx.QueryRow(`SELECT sleep_seq, state, filesystem_generation_id FROM environments WHERE id = ?`, id).Scan(&seq, &envState, &envGenID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, fmt.Errorf("environment %q: %w", id, ErrNotFound)
+		}
+		return 0, err
+	}
+	if envState == "retired" {
+		return 0, fmt.Errorf("record recovered sleep generation on retired environment %q", id)
+	}
+	if envGenID == "" || envGenID != fromGenID {
+		return 0, fmt.Errorf("environment %q generation %q (current=%q): %w", id, fromGenID, envGenID, ErrRecoveryNotAuthorized)
+	}
+	var fromState, holdKey, holdHolder string
+	if err := tx.QueryRow(`
+		SELECT state, hold_session_key, hold_holder_id FROM sleep_generations
+		WHERE env_id = ? AND generation_id = ?`, id, fromGenID).Scan(&fromState, &holdKey, &holdHolder); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, fmt.Errorf("environment %q generation %q: %w", id, fromGenID, ErrRecoveryNotAuthorized)
+		}
+		return 0, err
+	}
+	if fromState != SleepGenerationRecovering {
+		return 0, fmt.Errorf("environment %q generation %q state %q: %w", id, fromGenID, fromState, ErrRecoveryNotAuthorized)
+	}
+	var exists int
+	if err := tx.QueryRow(`SELECT COUNT(1) FROM sleep_generations WHERE env_id = ? AND generation_id = ?`, id, genID).Scan(&exists); err != nil {
+		return 0, err
+	}
+	if exists > 0 {
+		return 0, fmt.Errorf("environment %q generation %q: %w", id, genID, ErrGenerationReused)
+	}
+	newSeq := seq + 1
+	res, err := tx.Exec(`
+		UPDATE sleep_generations SET state = 'superseded', hold_session_key = '', hold_holder_id = '', updated_at = ?
+		WHERE env_id = ? AND generation_id = ? AND state = 'recovering'`,
+		nowStr, id, fromGenID)
+	if err != nil {
+		return 0, err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return 0, fmt.Errorf("environment %q generation %q: %w", id, fromGenID, ErrRecoveryNotAuthorized)
+	}
+	if _, err := tx.Exec(`
+		INSERT INTO sleep_generations (env_id, generation_id, tier, minted_seq, minted_by, state, consumed_seq,
+		                               hold_session_key, hold_holder_id, minted_at, updated_at)
+		VALUES (?, ?, ?, ?, 'recover', 'consumed', ?, ?, ?, ?, ?)`,
+		id, genID, gen.Tier, newSeq, newSeq, holdKey, holdHolder, nowStr, nowStr,
+	); err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "unique") || strings.Contains(strings.ToLower(err.Error()), "constraint") {
+			return 0, fmt.Errorf("environment %q generation %q: %w", id, genID, ErrGenerationReused)
+		}
+		return 0, err
+	}
+	if _, err := tx.Exec(`
+		UPDATE environments
+		SET sleep_tier = ?, filesystem_generation_id = ?, sleep_seq = ?,
+		    demotion_state = '', demotion_target_tier = '', demotion_started_at = '', demotion_generation_id = '',
+		    demotion_in_progress_reason = '', updated_at = ?
+		WHERE id = ? AND state <> 'retired'`,
+		gen.Tier, genID, newSeq, nowStr, id); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return newSeq, nil
+}
+
+// MarkSleepReconcileFallbackFenced marks an environment whose suspended sandbox
+// failed startup/reconnect validation (proposal QS.5: recorded tier no longer
+// advertised, or driver-reported tier/generation differs from the active row) so
+// the next wake takes rehydrate_fallback with reason ("advert_lost" or "mismatch")
+// without resuming during reconcile. Active/superseded/recovering generation rows
+// are marked destroyed so the generation can never be resumed, while the sleep
+// record columns, binding, and holds are kept until the next wake destroys the
+// suspended sandbox.
+func (d *DaemonStore) MarkSleepReconcileFallbackFenced(fence LeaderFence, envID, reason string, now time.Time) error {
+	id := strings.TrimSpace(envID)
+	r := strings.TrimSpace(reason)
+	if id == "" || r == "" {
+		return fmt.Errorf("mark sleep reconcile fallback: env_id and reason are required")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStr := formatLeaseTime(now)
+	tx, err := d.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := assertLeaderFenceTx(tx, fence, nowStr); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`
+		UPDATE sleep_generations SET state = 'destroyed', updated_at = ?
+		WHERE env_id = ? AND state IN ('active','superseded','recovering')`, nowStr, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`
+		UPDATE environments
+		SET sleep_fallback_reason = ?,
+		    demotion_state = '', demotion_target_tier = '', demotion_started_at = '', demotion_generation_id = '',
+		    demotion_in_progress_reason = '', updated_at = ?
+		WHERE id = ? AND state <> 'retired'`, r, nowStr, id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// DestroyAllSleepGenerationsFenced is the retire-time terminal sleep cleanup
+// (proposal 6.4): it releases every recorded hold, marks EVERY sleep_generations
+// row for envID (including consumed and recovering rows) as "destroyed", and
+// clears the environment's sleep columns while preserving sleep_seq.
+func (d *DaemonStore) DestroyAllSleepGenerationsFenced(fence LeaderFence, envID string, now time.Time) error {
+	id := strings.TrimSpace(envID)
+	if id == "" {
+		return fmt.Errorf("destroy all sleep generations: empty env_id")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStr := formatLeaseTime(now)
+	tx, err := d.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := assertLeaderFenceTx(tx, fence, nowStr); err != nil {
+		return err
+	}
+	if err := releaseSleepHoldsTx(tx, id, ""); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`
+		UPDATE sleep_generations SET state = 'destroyed', updated_at = ?
+		WHERE env_id = ? AND state <> 'destroyed'`, nowStr, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`
+		UPDATE environments
+		SET sleep_tier = '', filesystem_generation_id = '', suspended_snapshot_id = '', suspended_at = '',
+		    tier_entered_at = '', held_memory_bytes = 0, held_disk_bytes = 0, placement_key = '',
+		    demotion_reason = '', demotion_state = '', demotion_target_tier = '', demotion_started_at = '',
+		    demotion_generation_id = '', demotion_in_progress_reason = '', sleep_fallback_reason = '', updated_at = ?
+		WHERE id = ?`,
+		nowStr, id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // AbandonSleepGenerationsFenced is the first half of a rehydrate fallback: every
-// generation row still active or superseded becomes "destroyed" (consumed rows
-// stay consumed), so nothing can ever be resumed, while the environment's sleep
-// columns and every recorded hold are deliberately KEPT. Those columns are the
-// durable "untrusted, must destroy" marker: until ClearSleepStateFenced runs after
-// the bound sandbox is destroyed, any later wake sees a sleep record with no
-// active generation and falls back again (destroy, never adopt), and no new
-// generation can be recorded for the environment (ErrSleepStateUntrusted). The
-// holds keep other writers off the session key until the destroy.
+// generation row still active, superseded, or recovering becomes "destroyed"
+// (consumed rows stay consumed), so nothing can ever be resumed, while the
+// environment's sleep columns and every recorded hold are deliberately KEPT.
+// Those columns are the durable "untrusted, must destroy" marker: until
+// ClearSleepStateFenced runs after the bound sandbox is destroyed, any later
+// wake sees a sleep record with no active generation and falls back again
+// (destroy, never adopt), and no new generation can be recorded for the
+// environment (ErrSleepStateUntrusted). The holds keep other writers off the
+// session key until the destroy.
 func (d *DaemonStore) AbandonSleepGenerationsFenced(fence LeaderFence, envID string, now time.Time) error {
 	id := strings.TrimSpace(envID)
 	if id == "" {
@@ -487,16 +805,16 @@ func (d *DaemonStore) AbandonSleepGenerationsFenced(fence LeaderFence, envID str
 	}
 	if _, err := tx.Exec(`
 		UPDATE sleep_generations SET state = 'destroyed', updated_at = ?
-		WHERE env_id = ? AND state IN ('active','superseded')`, nowStr, id); err != nil {
+		WHERE env_id = ? AND state IN ('active','superseded','recovering')`, nowStr, id); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
 // ClearSleepStateFenced abandons every sleep generation of the environment: rows
-// still active or superseded become "destroyed" (consumed rows stay consumed),
-// every recorded hold is released, and the sleep columns are cleared. wakePath,
-// when non-empty, is recorded as last_wake_path. sleep_seq is never reset.
+// still active, superseded, or recovering become "destroyed" (consumed rows stay
+// consumed), every recorded hold is released, and the sleep columns are cleared.
+// wakePath, when non-empty, is recorded as last_wake_path. sleep_seq is never reset.
 func (d *DaemonStore) ClearSleepStateFenced(fence LeaderFence, envID, wakePath string, now time.Time) error {
 	return d.clearSleepState(fence, envID, wakePath, nil, now)
 }
@@ -524,7 +842,7 @@ func (d *DaemonStore) clearSleepState(fence LeaderFence, envID, wakePath string,
 		}
 		if _, err := tx.Exec(`
 			UPDATE sleep_generations SET state = 'destroyed', updated_at = ?
-			WHERE env_id = ? AND state IN ('active','superseded')`, nowStr, id); err != nil {
+			WHERE env_id = ? AND state IN ('active','superseded','recovering')`, nowStr, id); err != nil {
 			return err
 		}
 	} else {
@@ -545,7 +863,9 @@ func (d *DaemonStore) clearSleepState(fence LeaderFence, envID, wakePath string,
 	if _, err := tx.Exec(`
 		UPDATE environments
 		SET sleep_tier = '', filesystem_generation_id = '', suspended_snapshot_id = '', suspended_at = '',
-		    tier_entered_at = '', held_memory_bytes = ?, held_disk_bytes = ?, placement_key = ?, demotion_reason = '',
+		    tier_entered_at = '', held_memory_bytes = ?, held_disk_bytes = ?, placement_key = ?,
+		    demotion_reason = '', demotion_state = '', demotion_target_tier = '', demotion_started_at = '',
+		    demotion_generation_id = '', demotion_in_progress_reason = '', sleep_fallback_reason = '',
 		    last_wake_path = CASE WHEN ? = '' THEN last_wake_path ELSE ? END, updated_at = ?
 		WHERE id = ?`,
 		mem, disk, placement, strings.TrimSpace(wakePath), strings.TrimSpace(wakePath), nowStr, id); err != nil {

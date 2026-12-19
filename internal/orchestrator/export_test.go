@@ -336,6 +336,14 @@ func (o *Orchestrator) SetTestBeforeRetireReapHook(fn func(agentID string)) {
 	o.testBeforeRetireReapHook = fn
 }
 
+// SetTestBeforeShellExecRPCHook installs a callback invoked right before the
+// suspended-RPC allowlist check in ExecAgent and OpenAgentShell (test-only).
+func (o *Orchestrator) SetTestBeforeShellExecRPCHook(fn func(sandboxID, method string)) {
+	o.mu.Lock()
+	o.testBeforeShellExecRPC = fn
+	o.mu.Unlock()
+}
+
 // SetTestSleepPolicyLogf captures sleep policy log lines (test-only).
 func (o *Orchestrator) SetTestSleepPolicyLogf(fn func(format string, args ...any)) {
 	o.sleepPolicy.mu.Lock()

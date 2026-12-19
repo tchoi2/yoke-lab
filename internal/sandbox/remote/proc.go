@@ -72,6 +72,9 @@ type ProcStreamOptions struct {
 	// ProcCreditHook optionally intercepts proc.credit RPCs (used by tests to inject
 	// transient or persistent credit grant failures).
 	ProcCreditHook func(ctx context.Context, req sandboxdriver.ProcCreditReq) error
+	// beforeRPC is an internal pre-flight RPC guard set by Provider.OpenProcWithOptions
+	// to enforce the suspended-sandbox RPC allowlist (proposal 6.2).
+	beforeRPC func(method string) error
 }
 
 // OpenProc spawns a long-lived, binary-safe, non-PTY process inside sandboxID
@@ -92,22 +95,33 @@ func (p *Provider) OpenProcWithOptions(ctx context.Context, sandboxID string, re
 	if err := p.checkHealthy(); err != nil {
 		return nil, err
 	}
+	if err := p.checkSuspendedRPCAllowed(sandboxID, sandboxdriver.MethodProcSpawn, "", false); err != nil {
+		return nil, err
+	}
 	p.mu.RLock()
 	cli := p.client
 	hs := p.handshake
-	_, exists := p.sandboxes[sandboxID]
+	ts, exists := p.sandboxes[sandboxID]
+	suspended := exists && ts != nil && ts.suspended
 	p.mu.RUnlock()
 
+	if !exists || ts == nil {
+		return nil, fmt.Errorf("%w: sandbox %q", ErrSandboxNotFound, sandboxID)
+	}
+	if suspended {
+		return nil, fmt.Errorf("%w: RPC %q is forbidden while sandbox %q is suspended",
+			ErrSandboxSuspended, sandboxdriver.MethodProcSpawn, sandboxID)
+	}
 	if hs == nil || !hs.Capabilities.ProcSpawn {
 		return nil, fmt.Errorf("remote driver does not advertise proc_spawn capability: %w", sandboxdriver.ErrNotSupported)
-	}
-	if !exists {
-		return nil, fmt.Errorf("%w: sandbox %q", ErrSandboxNotFound, sandboxID)
 	}
 	if cli == nil || !cli.Alive() {
 		return nil, p.driverLostErr()
 	}
 	req.SandboxID = sandboxID
+	opts.beforeRPC = func(method string) error {
+		return p.checkSuspendedRPCAllowed(sandboxID, method, "", false)
+	}
 	return OpenProcStream(ctx, cli, req, opts)
 }
 
@@ -183,6 +197,7 @@ func OpenProcStream(ctx context.Context, client *sandboxdriver.Client, req sandb
 		client:            client,
 		sandboxID:         sbID,
 		procID:            procID,
+		beforeRPC:         opts.beforeRPC,
 		ctx:               procCtx,
 		cancel:            procCancel,
 		stdinWriteTimeout: stdinTimeout,
@@ -199,6 +214,11 @@ func OpenProcStream(ctx context.Context, client *sandboxdriver.Client, req sandb
 	}
 
 	grantCredit := func(cCtx context.Context, cReq sandboxdriver.ProcCreditReq) error {
+		if s.beforeRPC != nil {
+			if err := s.beforeRPC(sandboxdriver.MethodProcCredit); err != nil {
+				return err
+			}
+		}
 		if opts.ProcCreditHook != nil {
 			return opts.ProcCreditHook(cCtx, cReq)
 		}
@@ -251,8 +271,8 @@ func OpenProcStream(ctx context.Context, client *sandboxdriver.Client, req sandb
 					})
 					cCancel()
 					if cerr != nil {
-						if procCtx.Err() != nil || s.exited.Load() || errors.Is(cerr, sandboxdriver.ErrNotFound) {
-							// Process already exited on the driver side; leave any unread
+						if procCtx.Err() != nil || s.exited.Load() || errors.Is(cerr, sandboxdriver.ErrNotFound) || errors.Is(cerr, ErrSandboxSuspended) {
+							// Process already exited on the driver side (or sandbox suspended); leave any unread
 							// stdout tail intact so Readers drain cleanly to EOF.
 							return
 						}
@@ -346,6 +366,7 @@ type ProcStream struct {
 	client            *sandboxdriver.Client
 	sandboxID         string
 	procID            string
+	beforeRPC         func(method string) error
 	ctx               context.Context
 	cancel            context.CancelFunc
 	stdinWriteTimeout time.Duration
@@ -435,6 +456,11 @@ func (s *ProcStream) Signal(sig string) error {
 	if err != nil {
 		return err
 	}
+	if s.beforeRPC != nil {
+		if err := s.beforeRPC(sandboxdriver.MethodProcKill); err != nil {
+			return err
+		}
+	}
 	if s.exited.Load() {
 		return nil
 	}
@@ -463,6 +489,11 @@ func (s *ProcStream) Kill() error {
 func (s *ProcStream) CloseStdin() error {
 	if s == nil {
 		return nil
+	}
+	if s.beforeRPC != nil {
+		if err := s.beforeRPC(sandboxdriver.MethodProcCloseStdin); err != nil {
+			return err
+		}
 	}
 	s.stdinCloseOnce.Do(func() {
 		s.stdinClosed.Store(true)
@@ -528,6 +559,10 @@ func (s *ProcStream) Close() error {
 		if !confirmed {
 			if s.client == nil || !s.client.Alive() {
 				killFailErr = ErrDriverLost
+			} else if s.beforeRPC != nil && s.beforeRPC(sandboxdriver.MethodProcKill) != nil {
+				// Sandbox is suspended; driver has already terminated spawned processes on suspend
+				// and proc.* RPCs are forbidden while suspended (proposal 6.2).
+				confirmed = true
 			} else {
 				// Best-effort close_stdin with its own short timeout so a stalled
 				// stdin write can never starve SIGTERM / SIGKILL delivery.
@@ -689,6 +724,11 @@ func (w *procStreamStdin) Write(p []byte) (int, error) {
 		return 0, nil
 	}
 	s := w.stream
+	if s.beforeRPC != nil {
+		if err := s.beforeRPC(sandboxdriver.MethodProcWrite); err != nil {
+			return 0, err
+		}
+	}
 	if s.stdinClosed.Load() {
 		return 0, io.ErrClosedPipe
 	}
@@ -700,6 +740,11 @@ func (w *procStreamStdin) Write(p []byte) (int, error) {
 
 	written := 0
 	for written < len(p) {
+		if s.beforeRPC != nil {
+			if err := s.beforeRPC(sandboxdriver.MethodProcWrite); err != nil {
+				return written, err
+			}
+		}
 		end := written + defaultProcWriteChunkBytes
 		if end > len(p) {
 			end = len(p)

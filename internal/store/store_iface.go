@@ -122,9 +122,13 @@ type Store interface {
 	// Sleep-tier single-use generation fence (sleep_generations.go).
 	RecordSleepGenerationFenced(fence LeaderFence, envID string, gen SleepGeneration, upd SleepEnvUpdate, hold *SleepHold, now time.Time) (int64, error)
 	ConsumeSleepGenerationFenced(fence LeaderFence, envID, generationID string, swap *SleepHoldSwap, now time.Time) (int64, SessionLease, error)
+	BeginSleepRecoveryFenced(fence LeaderFence, envID, generationID string, now time.Time) (int64, error)
+	RecordRecoveredSleepGenerationFenced(fence LeaderFence, envID, fromGenID string, gen SleepGeneration, now time.Time) (int64, error)
 	ActiveSleepGeneration(envID string) (SleepGeneration, error)
 	ListSleepGenerations(envID string) ([]SleepGeneration, error)
 	FinishSleepWakeFenced(fence LeaderFence, envID, wakePath string, held SleepHeld, now time.Time) error
+	MarkSleepReconcileFallbackFenced(fence LeaderFence, envID, reason string, now time.Time) error
+	DestroyAllSleepGenerationsFenced(fence LeaderFence, envID string, now time.Time) error
 	AbandonSleepGenerationsFenced(fence LeaderFence, envID string, now time.Time) error
 	ClearSleepStateFenced(fence LeaderFence, envID, wakePath string, now time.Time) error
 	RenewSleepHoldsFenced(fence LeaderFence, ttl time.Duration, now time.Time) (int, error)

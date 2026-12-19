@@ -844,7 +844,13 @@ func TestRemoteModeBOpencode_PostTurnWritePoC_SleepShutdownAndRecovery(t *testin
 		_ = h.orch.Leader().Release()
 		h.orch.Stop()
 
-		if got, rerr := ex.Read(h.ctx, executor.ReadReq{Path: "recovery_bg.txt"}); rerr != nil || !strings.Contains(string(got.Data), "SURVIVED_RECOVERY") {
+		// Stop() detached sbID from h.prov (whose Executor fails closed once untracked);
+		// probe the remote driver directly to confirm sbID was preserved alive.
+		probeExec, err := executor.NewRemoteExecutor(h.prov.Client(), sbID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, rerr := probeExec.Read(h.ctx, executor.ReadReq{Path: "recovery_bg.txt"}); rerr != nil || !strings.Contains(string(got.Data), "SURVIVED_RECOVERY") {
 			t.Fatalf("fence-lost Stop() must preserve opencode sandbox, read err=%v data=%q", rerr, string(got.Data))
 		}
 

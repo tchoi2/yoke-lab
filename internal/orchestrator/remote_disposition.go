@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"errors"
+	"strings"
 
 	"github.com/tchoi2/yoke/internal/sandbox/remote"
 	"github.com/tchoi2/yoke/internal/store"
@@ -100,4 +101,41 @@ func decideDisposition(
 		}
 		return dispositionKeep
 	}
+}
+
+// reconcileSuspendedSleepCheck validates a sandbox that sandbox.status reports
+// as StateSuspended during startup or driver-reconnect reconcile against Zone 1's
+// active sleep generation and the driver's currently effective sleep tiers
+// (proposal QS.5, invariant I6).
+//
+// It returns:
+//   - "" when no active generation exists, pollResult is not StateSuspended, or
+//     the recorded tier is still advertised and matches the driver's reported
+//     tier and filesystem generation;
+//   - FallbackAdvertLost when the recorded tier is no longer in effectiveTiers;
+//   - FallbackMismatch when the driver reports a different sleep tier or
+//     filesystem_generation_id than activeGen.
+func reconcileSuspendedSleepCheck(
+	activeGen *store.SleepGeneration,
+	pollResult remote.StateEvent,
+	effectiveTiers []string,
+) string {
+	if activeGen == nil || pollResult.State != sandboxdriver.StateSuspended {
+		return ""
+	}
+	tierAdvertised := false
+	for _, t := range effectiveTiers {
+		if t == activeGen.Tier {
+			tierAdvertised = true
+			break
+		}
+	}
+	if !tierAdvertised {
+		return FallbackAdvertLost
+	}
+	if strings.TrimSpace(pollResult.SleepTier) != activeGen.Tier ||
+		strings.TrimSpace(pollResult.FilesystemGenerationID) != activeGen.GenerationID {
+		return FallbackMismatch
+	}
+	return ""
 }
