@@ -1,0 +1,15 @@
+{"phase":"PH3","op":"exec","argv":["git","clone","--branch","bench-base","${CORPUS_MIRROR}/git/py-small-click.git","${WORKDIR}/repo"],"cwd":"${WORKDIR}","timeout_s":300,"expect":{"exit_code":0}}
+{"phase":"PH3","op":"exec","argv":["git","fetch","origin","bench-pin"],"cwd":"${WORKDIR}/repo","timeout_s":120,"expect":{"exit_code":0}}
+{"phase":"PH3","op":"exec","argv":["git","checkout","--detach","874ca2bc1c30d93a4ac6e36a15ed685eafe89097"],"cwd":"${WORKDIR}/repo","timeout_s":60,"expect":{"exit_code":0}}
+{"phase":"PH3","op":"exec","argv":["git","rev-parse","HEAD"],"cwd":"${WORKDIR}/repo","timeout_s":30,"expect":{"exit_code":0,"stdout_contains":"874ca2bc1c30d93a4ac6e36a15ed685eafe89097"}}
+{"phase":"PH4","op":"exec","argv":["uv","venv","--python","python3","--no-project","${WORKDIR}/.venv"],"cwd":"${WORKDIR}/repo","env":{"UV_CACHE_DIR":"${WORKDIR}/.uv-cache","UV_NO_PROGRESS":"1","UV_PYTHON_DOWNLOADS":"never"},"timeout_s":180,"expect":{"exit_code":0}}
+{"phase":"PH4","op":"exec","argv":["uv","pip","install","--python","${WORKDIR}/.venv/bin/python","--no-deps","--default-index","${CORPUS_MIRROR}/pypi/simple/","-r","${WORKDIR}/.bench-lock.txt"],"cwd":"${WORKDIR}/repo","env":{"UV_CACHE_DIR":"${WORKDIR}/.uv-cache","UV_NO_PROGRESS":"1","UV_PYTHON_DOWNLOADS":"never"},"timeout_s":300,"expect":{"exit_code":0}}
+{"phase":"PH5","op":"exec","argv":["${WORKDIR}/.venv/bin/python","-m","compileall","-q","src/click"],"cwd":"${WORKDIR}/repo","env":{"PYTHONPATH":"${WORKDIR}/repo/src","PYTHONDONTWRITEBYTECODE":"0"},"timeout_s":180,"expect":{"exit_code":0}}
+{"phase":"PH6a","op":"read","path":"${WORKDIR}/repo/src/click/core.py","limit":4096}
+{"phase":"PH6a","op":"edit","path":"${WORKDIR}/repo/src/click/core.py","edits":[{"old_text":"import enum\n","new_text":"# bench-edit-marker\nimport enum\n"}]}
+{"phase":"PH6a","op":"exec","argv":["${WORKDIR}/.venv/bin/pytest","-q","tests/test_basic.py","-k","test_basic_functionality"],"cwd":"${WORKDIR}/repo","env":{"PYTHONPATH":"${WORKDIR}/repo/src","PYTHONHASHSEED":"0"},"timeout_s":180,"expect":{"exit_code":0}}
+{"phase":"PH6a","op":"edit","path":"${WORKDIR}/repo/src/click/core.py","edits":[{"old_text":"# bench-edit-marker\nimport enum\n","new_text":"import enum\n"}]}
+{"phase":"PH6b","op":"exec","argv":["${WORKDIR}/.venv/bin/pytest","-q"],"cwd":"${WORKDIR}/repo","env":{"PYTHONPATH":"${WORKDIR}/repo/src","PYTHONHASHSEED":"0"},"timeout_s":600,"expect":{"exit_code":0}}
+{"phase":"PH7","op":"exec","argv":["ruff","check","--select","E,F","--ignore","E501","--cache-dir","${WORKDIR}/.ruff_cache","src/click"],"cwd":"${WORKDIR}/repo","timeout_s":180,"expect":{"exit_code":0}}
+{"phase":"PH7","op":"exec","argv":["ruff","check","--select","E,F","--ignore","E501","--cache-dir","${WORKDIR}/.ruff_cache","src/click"],"cwd":"${WORKDIR}/repo","timeout_s":180,"expect":{"exit_code":0}}
+{"phase":"PH9","op":"model_call","route":"gateway","fixture":"stream-64k-200ms","timeout_s":60,"expect":{"status":200}}

@@ -634,7 +634,15 @@ func (b *EgressBroker) serveGateway(w http.ResponseWriter, r *http.Request) {
 			http.Error(rw, "egress broker: gateway upstream request failed", http.StatusBadGateway)
 		},
 	}
-	rp.ServeHTTP(&noInformationalWriter{ResponseWriter: w}, r)
+	if r.Body != nil && r.Body != http.NoBody {
+		r = r.Clone(r.Context())
+		r.Body = &countingReadCloser{rc: r.Body, counter: &b.bytesOut}
+	}
+	cw := &countingResponseWriter{
+		ResponseWriter: &noInformationalWriter{ResponseWriter: w},
+		counter:        &b.bytesIn,
+	}
+	rp.ServeHTTP(cw, r)
 }
 
 // filterQuery keeps only the query parameters the protocol's client sends on the

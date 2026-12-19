@@ -1,0 +1,15 @@
+{"phase":"PH3","op":"exec","argv":["git","clone","--branch","bench-base","${CORPUS_MIRROR}/git/go-small-cobra.git","${WORKDIR}/repo"],"cwd":"${WORKDIR}","timeout_s":300,"expect":{"exit_code":0}}
+{"phase":"PH3","op":"exec","argv":["git","fetch","origin","bench-pin"],"cwd":"${WORKDIR}/repo","timeout_s":120,"expect":{"exit_code":0}}
+{"phase":"PH3","op":"exec","argv":["git","checkout","--detach","e94f6d0dd9a5e5738dca6bce03c4b1207ffbc0ec"],"cwd":"${WORKDIR}/repo","timeout_s":60,"expect":{"exit_code":0}}
+{"phase":"PH3","op":"exec","argv":["git","rev-parse","HEAD"],"cwd":"${WORKDIR}/repo","timeout_s":30,"expect":{"exit_code":0,"stdout_contains":"e94f6d0dd9a5e5738dca6bce03c4b1207ffbc0ec"}}
+{"phase":"PH4","op":"exec","argv":["go","mod","download"],"cwd":"${WORKDIR}/repo","env":{"GOPROXY":"${CORPUS_MIRROR}/gomod","GOSUMDB":"off","GOMODCACHE":"${WORKDIR}/.gomodcache","GOCACHE":"${WORKDIR}/.gocache","GOTOOLCHAIN":"local","GOTELEMETRY":"off"},"timeout_s":300,"expect":{"exit_code":0}}
+{"phase":"PH4","op":"exec","argv":["git","status","--porcelain","go.mod","go.sum"],"cwd":"${WORKDIR}/repo","timeout_s":30,"expect":{"exit_code":0,"stdout_equals":""}}
+{"phase":"PH5","op":"exec","argv":["go","build","-mod=readonly","./..."],"cwd":"${WORKDIR}/repo","env":{"GOPROXY":"off","GOSUMDB":"off","GOMODCACHE":"${WORKDIR}/.gomodcache","GOCACHE":"${WORKDIR}/.gocache","GOTOOLCHAIN":"local","GOTELEMETRY":"off"},"timeout_s":300,"expect":{"exit_code":0}}
+{"phase":"PH6a","op":"read","path":"${WORKDIR}/repo/command.go","limit":4096}
+{"phase":"PH6a","op":"edit","path":"${WORKDIR}/repo/command.go","edits":[{"old_text":"package cobra\n","new_text":"// bench-edit-marker\npackage cobra\n"}]}
+{"phase":"PH6a","op":"exec","argv":["go","test","-mod=readonly","-count=1","-run","^TestSingleCommand$","."],"cwd":"${WORKDIR}/repo","env":{"GOPROXY":"off","GOSUMDB":"off","GOMODCACHE":"${WORKDIR}/.gomodcache","GOCACHE":"${WORKDIR}/.gocache","GOTOOLCHAIN":"local","GOTELEMETRY":"off"},"timeout_s":180,"expect":{"exit_code":0}}
+{"phase":"PH6a","op":"edit","path":"${WORKDIR}/repo/command.go","edits":[{"old_text":"// bench-edit-marker\npackage cobra\n","new_text":"package cobra\n"}]}
+{"phase":"PH6b","op":"exec","argv":["go","test","-mod=readonly","-count=1","./..."],"cwd":"${WORKDIR}/repo","env":{"GOPROXY":"off","GOSUMDB":"off","GOMODCACHE":"${WORKDIR}/.gomodcache","GOCACHE":"${WORKDIR}/.gocache","GOTOOLCHAIN":"local","GOTELEMETRY":"off"},"timeout_s":600,"expect":{"exit_code":0}}
+{"phase":"PH7","op":"exec","argv":["go","vet","-mod=readonly","./..."],"cwd":"${WORKDIR}/repo","env":{"GOPROXY":"off","GOSUMDB":"off","GOMODCACHE":"${WORKDIR}/.gomodcache","GOCACHE":"${WORKDIR}/.gocache","GOTOOLCHAIN":"local","GOTELEMETRY":"off"},"timeout_s":300,"expect":{"exit_code":0}}
+{"phase":"PH7","op":"exec","argv":["go","vet","-mod=readonly","./..."],"cwd":"${WORKDIR}/repo","env":{"GOPROXY":"off","GOSUMDB":"off","GOMODCACHE":"${WORKDIR}/.gomodcache","GOCACHE":"${WORKDIR}/.gocache","GOTOOLCHAIN":"local","GOTELEMETRY":"off"},"timeout_s":300,"expect":{"exit_code":0}}
+{"phase":"PH9","op":"model_call","route":"gateway","fixture":"stream-64k-200ms","timeout_s":60,"expect":{"status":200}}

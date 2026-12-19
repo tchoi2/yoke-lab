@@ -1,0 +1,37 @@
+# Public workload benchmark corpus manifest (Phase P0 starters).
+# Public open-source repositories only, pinned to exact commit SHAs.
+# Schema follows docs/architecture/workload-benchmark-proposal.md Section 4.1.
+
+[[repo]]
+id        = "go-small-cobra"
+url       = "https://github.com/spf13/cobra"
+tag       = "v1.8.1"
+sha       = "e94f6d0dd9a5e5738dca6bce03c4b1207ffbc0ec"
+base_sha  = "8003b74a10ef0d0d84fe3c408d3939d86fdeb210"
+ecosystem = "go"
+tier      = "small"
+trace     = "traces/go-small-cobra.jsonl"
+toolchain = { go = "1.27.4" }
+build     = ["go", "build", "-mod=readonly", "./..."]
+test_one  = ["go", "test", "-mod=readonly", "-count=1", "-run", "^TestSingleCommand$", "."]
+test_all  = ["go", "test", "-mod=readonly", "-count=1", "./..."]
+lint      = ["go", "vet", "-mod=readonly", "./..."]
+measured  = { tree_bytes = 660684, objects = 4599, deps = 6, suite_s = "TBD" }
+
+[[repo]]
+id              = "py-small-click"
+url             = "https://github.com/pallets/click"
+tag             = "8.1.7"
+sha             = "874ca2bc1c30d93a4ac6e36a15ed685eafe89097"
+base_sha        = "6e1f6d3052b6459fa3e43392d728376c423a7d4c"
+ecosystem       = "python"
+tier            = "small"
+trace           = "traces/py-small-click.jsonl"
+lockfile        = "locks/py-small-click.txt"
+lockfile_sha256 = "08827af2d089bf052f2a71fa021b8fdc1a543532c9be18d1b23febcce73f7032"
+toolchain       = { python = "3.10", uv = "0.11.19", ruff = "0.15" }
+build           = ["python", "-m", "compileall", "-q", "src/click"]
+test_one        = ["pytest", "-q", "tests/test_basic.py", "-k", "test_basic_functionality"]
+test_all        = ["pytest", "-q"]
+lint            = ["ruff", "check", "--select", "E,F", "--ignore", "E501", "src/click"]
+measured        = { tree_bytes = 933410, objects = 16216, deps = 6, suite_s = "TBD" }

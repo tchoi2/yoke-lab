@@ -707,3 +707,47 @@ func TestInboundUnixClientStreamingAndWaitReady(t *testing.T) {
 		t.Fatal("expected timeout error for missing inbound socket")
 	}
 }
+
+func TestEgressBrokerByteCounters(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("echo:"))
+		_, _ = w.Write(body)
+	}))
+	defer upstream.Close()
+	upURL, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sock := filepath.Join(t.TempDir(), "sock", "broker.sock")
+	b, err := StartEgressBroker(Config{
+		SocketPath: sock,
+		VirtualRoutes: map[string]*url.URL{
+			"mirror.yoke.internal": upURL,
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartEgressBroker: %v", err)
+	}
+	defer func() { _ = b.Close() }()
+
+	cli := NewUnixHTTPClient(sock, 5*time.Second)
+	payload := "hello-workload-bench"
+	resp, err := cli.Post("http://mirror.yoke.internal/data", "text/plain", strings.NewReader(payload))
+	if err != nil {
+		t.Fatalf("Post through broker: %v", err)
+	}
+	gotBody, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(gotBody) != "echo:"+payload {
+		t.Fatalf("unexpected response: status=%d body=%q", resp.StatusCode, string(gotBody))
+	}
+	if b.BytesOut() != int64(len(payload)) {
+		t.Fatalf("BytesOut=%d, want %d", b.BytesOut(), len(payload))
+	}
+	if b.BytesIn() != int64(len("echo:"+payload)) {
+		t.Fatalf("BytesIn=%d, want %d", b.BytesIn(), len("echo:"+payload))
+	}
+}

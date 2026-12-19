@@ -234,8 +234,10 @@ type EgressBroker struct {
 	lookupIPFn func(ctx context.Context, host string) ([]netip.Addr, error)
 	dialAddrFn func(ctx context.Context, network, addr string) (net.Conn, error)
 
-	allowed atomic.Int64
-	denied  atomic.Int64
+	allowed  atomic.Int64
+	denied   atomic.Int64
+	bytesIn  atomic.Int64
+	bytesOut atomic.Int64
 
 	mu          sync.Mutex
 	audit       []AuditEntry
@@ -686,7 +688,7 @@ func (b *EgressBroker) handleConnect(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		defer b.untrackConn(clientConn)
 		defer b.untrackConn(upConn)
-		tunnelWithBufferedReader(clientConn, brw, upConn)
+		tunnelWithBufferedReader(clientConn, brw, upConn, &b.bytesIn, &b.bytesOut)
 	}()
 }
 
@@ -827,6 +829,11 @@ func (b *EgressBroker) handleOriginHTTP(w http.ResponseWriter, r *http.Request) 
 }
 
 func (b *EgressBroker) proxyToUpstream(w http.ResponseWriter, r *http.Request, target *url.URL, tr *http.Transport) {
+	if r.Body != nil && r.Body != http.NoBody {
+		r = r.Clone(r.Context())
+		r.Body = &countingReadCloser{rc: r.Body, counter: &b.bytesOut}
+	}
+	cw := &countingResponseWriter{ResponseWriter: w, counter: &b.bytesIn}
 	rp := &httputil.ReverseProxy{
 		Transport:     tr,
 		FlushInterval: -1, // Unbuffered streaming for SSE responses.
@@ -843,7 +850,7 @@ func (b *EgressBroker) proxyToUpstream(w http.ResponseWriter, r *http.Request, t
 			http.Error(rw, "egress broker: upstream request failed", http.StatusBadGateway)
 		},
 	}
-	rp.ServeHTTP(w, r)
+	rp.ServeHTTP(cw, r)
 }
 
 func extractHostOnly(hostPort string) string {
@@ -862,7 +869,56 @@ type closeWriter interface {
 	CloseWrite() error
 }
 
-func tunnelWithBufferedReader(clientConn net.Conn, brw *bufio.ReadWriter, upConn net.Conn) {
+type countingReader struct {
+	r       io.Reader
+	counter *atomic.Int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	if n > 0 && c.counter != nil {
+		c.counter.Add(int64(n))
+	}
+	return n, err
+}
+
+type countingReadCloser struct {
+	rc      io.ReadCloser
+	counter *atomic.Int64
+}
+
+func (c *countingReadCloser) Read(p []byte) (int, error) {
+	n, err := c.rc.Read(p)
+	if n > 0 && c.counter != nil {
+		c.counter.Add(int64(n))
+	}
+	return n, err
+}
+
+func (c *countingReadCloser) Close() error { return c.rc.Close() }
+
+type countingResponseWriter struct {
+	http.ResponseWriter
+	counter *atomic.Int64
+}
+
+func (w *countingResponseWriter) Write(p []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(p)
+	if n > 0 && w.counter != nil {
+		w.counter.Add(int64(n))
+	}
+	return n, err
+}
+
+func (w *countingResponseWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (w *countingResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func tunnelWithBufferedReader(clientConn net.Conn, brw *bufio.ReadWriter, upConn net.Conn, bytesIn, bytesOut *atomic.Int64) {
 	defer func() {
 		_ = upConn.Close()
 		_ = clientConn.Close()
@@ -872,6 +928,8 @@ func tunnelWithBufferedReader(clientConn net.Conn, brw *bufio.ReadWriter, upConn
 	if brw != nil && brw.Reader != nil && brw.Reader.Buffered() > 0 {
 		clientSrc = io.MultiReader(io.LimitReader(brw.Reader, int64(brw.Reader.Buffered())), clientConn)
 	}
+	clientSrc = &countingReader{r: clientSrc, counter: bytesOut}
+	upSrc := &countingReader{r: upConn, counter: bytesIn}
 
 	done := make(chan struct{}, 2)
 	go func() {
@@ -882,7 +940,7 @@ func tunnelWithBufferedReader(clientConn net.Conn, brw *bufio.ReadWriter, upConn
 		done <- struct{}{}
 	}()
 	go func() {
-		_, _ = io.Copy(clientConn, upConn)
+		_, _ = io.Copy(clientConn, upSrc)
 		if cw, ok := clientConn.(closeWriter); ok {
 			_ = cw.CloseWrite()
 		}
@@ -918,6 +976,12 @@ func (b *EgressBroker) AllowedCount() int64 { return b.allowed.Load() }
 
 // DeniedCount returns the total number of denied (403) requests.
 func (b *EgressBroker) DeniedCount() int64 { return b.denied.Load() }
+
+// BytesIn returns total payload bytes forwarded from upstreams to clients.
+func (b *EgressBroker) BytesIn() int64 { return b.bytesIn.Load() }
+
+// BytesOut returns total payload bytes forwarded from clients to upstreams.
+func (b *EgressBroker) BytesOut() int64 { return b.bytesOut.Load() }
 
 // AuditLog returns a snapshot copy of the broker's policy decision audit log.
 func (b *EgressBroker) AuditLog() []AuditEntry {
