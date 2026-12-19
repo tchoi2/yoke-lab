@@ -132,3 +132,6 @@ func ClassifyPreTurnErrorForTest(err error) (string, bool) { return classifyPreT
 
 // LaunchCauseBadSpecForTest exposes the bad-spec launch cause label to external tests.
 const LaunchCauseBadSpecForTest = LaunchCauseBadSpec
+
+// AgentInFlight reports whether a turn is currently in flight for agentID.
+func (o *Orchestrator) AgentInFlight(agentID string) bool { return o.isInFlight(agentID) }

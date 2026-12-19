@@ -689,6 +689,90 @@ func waitForTaskCount(t *testing.T, ds *store.DaemonStore, agentID string, want 
 	return nil
 }
 
+// progressWaitHardCap bounds waitForTaskCountProgress as a last-resort backstop;
+// harnesses that use it must outlive it (see progressWaitHarnessTimeout) so the
+// waiter, not the harness context deadline, decides when a run has failed.
+const (
+	progressWaitHardCap        = 5 * time.Minute
+	progressWaitHarnessTimeout = progressWaitHardCap + time.Minute
+)
+
+// waitForTaskCountProgress waits until want tasks are terminal. Unlike
+// waitForTaskCount it has no fixed wall-clock budget for the work itself:
+// remote setup, snapshot and rehydrate steps are slow under host load, so the
+// wait only gives up when the agent stops making observable progress (task,
+// agent state, sandbox, inbox or timer changes) for stallLimit, and it fails
+// immediately when the agent is provably stuck: blocked, or at rest with fewer
+// terminal tasks than wanted, nothing left that could run another turn (no
+// queued inbox item, no pending wake timer, no turn in flight) and no state
+// change for a few seconds.
+func waitForTaskCountProgress(t *testing.T, h *modeBTestHarness, agentID string, want int, stallLimit time.Duration) []store.Task {
+	t.Helper()
+	const stuckHold = 5 * time.Second
+	hardCap := progressWaitHardCap
+	start := time.Now()
+	lastProgress := start
+	var (
+		lastFP     string
+		stuckSince time.Time
+	)
+	describe := func(ts []store.Task, agt store.Agent, queued, timers int, sb string) string {
+		var parts []string
+		for _, tk := range ts {
+			parts = append(parts, fmt.Sprintf("{id=%s status=%s report=%q}", tk.ID, tk.Status, tk.Report))
+		}
+		return fmt.Sprintf("agent_state=%s blocked=%v(%q) queued_inbox=%d pending_wake_timers=%d sandbox=%q tasks=[%s]",
+			agt.State, agt.Blocked, agt.BlockedKind, queued, timers, sb, strings.Join(parts, ", "))
+	}
+	for {
+		ts, terr := h.ds.ListTasks(store.TaskFilter{AgentID: agentID, Limit: 20})
+		agt, aerr := h.ds.GetAgent(agentID)
+		queued, qerr := h.ds.CountQueuedInbox(agentID)
+		timers, werr := h.ds.CountPendingWakeTimers(agentID)
+		if terr == nil && aerr == nil && qerr == nil && werr == nil {
+			done := 0
+			var fp strings.Builder
+			for _, tk := range ts {
+				fmt.Fprintf(&fp, "%s:%s;", tk.ID, tk.Status)
+				if tk.Status == store.TaskStatusCompleted || tk.Status == store.TaskStatusFailed || tk.Status == store.TaskStatusCanceled {
+					done++
+				}
+			}
+			sb := h.orch.LiveRemoteSandboxID(agentID)
+			fmt.Fprintf(&fp, "%s|%v|%d|%d|%s|%d", agt.State, agt.Blocked, queued, timers, sb, len(h.sink.snapshotEvents()))
+			if done >= want {
+				return ts
+			}
+			if fp.String() != lastFP {
+				lastFP, lastProgress = fp.String(), time.Now()
+				stuckSince = time.Time{}
+			}
+			inFlight := h.orch.AgentInFlight(agentID)
+			switch {
+			case agt.Blocked:
+				t.Fatalf("agent %s blocked before %d tasks completed: %s", agentID, want, describe(ts, agt, queued, timers, sb))
+			case queued == 0 && timers == 0 && !inFlight && agt.State != store.AgentStateActive:
+				if stuckSince.IsZero() {
+					stuckSince = time.Now()
+				} else if time.Since(stuckSince) >= stuckHold {
+					t.Fatalf("agent %s stuck at rest with %d/%d tasks terminal and nothing able to run the rest: %s",
+						agentID, done, want, describe(ts, agt, queued, timers, sb))
+				}
+			default:
+				stuckSince = time.Time{}
+			}
+			if time.Since(lastProgress) >= stallLimit {
+				t.Fatalf("agent %s made no progress for %v (%d/%d tasks terminal): %s",
+					agentID, stallLimit, done, want, describe(ts, agt, queued, timers, sb))
+			}
+		}
+		if time.Since(start) >= hardCap {
+			t.Fatalf("agent %s exceeded hard cap %v waiting for %d tasks", agentID, hardCap, want)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+}
+
 const remoteModeBCCSpec = `
 api_version = "fabric.yoke/v1"
 kind = "AgentSpec"
@@ -3759,7 +3843,7 @@ func TestRemoteModeBClaude_Chmod000DuringVerifyTriggersTamperAndRecycle(t *testi
 		t.Fatal(err)
 	}
 
-	h := newRemoteModeBHarness(t, map[string]string{"remote-cc.toml": remoteModeBCCSpec}, nil)
+	h := newRemoteModeBHarnessWithTimeout(t, progressWaitHarnessTimeout, map[string]string{"remote-cc.toml": remoteModeBCCSpec}, nil, nil)
 	h.orch.SetTestClaudeManagedSettingsDir(managedDir)
 
 	// Turn 1 succeeds and takes clean baseline of managedDir.
@@ -3772,7 +3856,7 @@ func TestRemoteModeBClaude_Chmod000DuringVerifyTriggersTamperAndRecycle(t *testi
 		t.Fatalf("SpawnManagedAgent: %v", err)
 	}
 	aid := sp.Detail.Agent.ID
-	if tasks := waitForTaskCount(t, h.ds, aid, 1, 15*time.Second); tasks[0].Status != store.TaskStatusCompleted {
+	if tasks := waitForTaskCountProgress(t, h, aid, 1, 60*time.Second); tasks[0].Status != store.TaskStatusCompleted {
 		t.Fatalf("turn 1 failed: %s", tasks[0].Report)
 	}
 	sb1 := h.orch.LiveRemoteSandboxID(aid)
@@ -3802,7 +3886,7 @@ func TestRemoteModeBClaude_Chmod000DuringVerifyTriggersTamperAndRecycle(t *testi
 	}); err != nil {
 		t.Fatalf("DeliverInbox turn 3: %v", err)
 	}
-	tasks3 := waitForTaskCount(t, h.ds, aid, 3, 20*time.Second)
+	tasks3 := waitForTaskCountProgress(t, h, aid, 3, 60*time.Second)
 	var t2, t3 *store.Task
 	for i := range tasks3 {
 		switch {

@@ -1251,3 +1251,48 @@ func TestClaimDueTimersExcludingWakeAgents(t *testing.T) {
 		t.Fatalf("expected wake and batch_flush timers, got %+v", after)
 	}
 }
+
+func TestCountPendingWakeTimers(t *testing.T) {
+	ds, err := OpenDaemonStore(filepath.Join(t.TempDir(), "daemon.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ds.Close()
+
+	t0 := time.Date(2026, 12, 15, 16, 0, 0, 0, time.UTC)
+	lease, err := ds.AcquireSessionLease(LeaderLeaseKey, "orchestrator:node-1", "orchestrator", 30*time.Second, t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fence := LeaderFence{HolderID: lease.HolderID, FenceToken: lease.FenceToken}
+	for _, id := range []string{"agt-a", "agt-b"} {
+		if err := ds.UpsertManagedAgent(Agent{
+			ID: id, Name: id, Kind: "worker", Harness: "claude-code", State: AgentStateSleeping,
+		}, "", t.TempDir(), t0); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if n, err := ds.CountPendingWakeTimers("agt-a"); err != nil || n != 0 {
+		t.Fatalf("CountPendingWakeTimers before schedule = %d, %v; want 0", n, err)
+	}
+	due := t0.Add(time.Second)
+	if err := ds.ScheduleWakeTimer(fence, "agt-a", "wake", "k1", "{}", due, t0); err != nil {
+		t.Fatal(err)
+	}
+	if err := ds.ScheduleWakeTimer(fence, "agt-a", "idle_sleep", "k2", "{}", due, t0); err != nil {
+		t.Fatal(err)
+	}
+	if err := ds.ScheduleWakeTimer(fence, "agt-b", "wake", "k3", "{}", due, t0); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := ds.CountPendingWakeTimers("agt-a"); err != nil || n != 2 {
+		t.Fatalf("CountPendingWakeTimers(agt-a) = %d, %v; want 2", n, err)
+	}
+	if _, err := ds.ClaimDueTimers(fence, 10, due); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := ds.CountPendingWakeTimers("agt-a"); err != nil || n != 0 {
+		t.Fatalf("CountPendingWakeTimers after claim = %d, %v; want 0 (fired timers are not pending)", n, err)
+	}
+}

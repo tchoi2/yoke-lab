@@ -5115,3 +5115,10 @@ func (d *DaemonStore) GetEnvironmentDegradedReason(envID string) (string, error)
 	}
 	return r, err
 }
+
+// CountPendingWakeTimers returns the number of unfired wake_timers rows for agentID.
+func (d *DaemonStore) CountPendingWakeTimers(agentID string) (int, error) {
+	var cnt int
+	err := d.db.QueryRow(`SELECT COUNT(*) FROM wake_timers WHERE agent_id = ? AND fired_at = ''`, agentID).Scan(&cnt)
+	return cnt, err
+}
