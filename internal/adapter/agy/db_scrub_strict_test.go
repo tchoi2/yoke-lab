@@ -89,7 +89,7 @@ func testRewritePB(t *testing.T, msg []byte, path []uint64, fn func([]byte) []by
 // newest supported agy version.
 func loadRealFixtureBlob(t *testing.T) ([]byte, ConversationGuardExpectation) {
 	t.Helper()
-	return loadRealFixtureBlobFor(t, "1_5_32")
+	return loadRealFixtureBlobFor(t, "1_6_1")
 }
 
 // loadRealFixtureBlobFor loads the real blob fixture captured from the agy
@@ -129,7 +129,7 @@ func loadRealFixtureBlobFor(t *testing.T, verTag string) ([]byte, ConversationGu
 // strict recursive allowlist accepts the real blob captured from EVERY supported
 // agy version, which is what justifies cross-version resume.
 func TestVerifyTrajectoryMetadataBlob_AllSupportedVersionFixtures(t *testing.T) {
-	for _, tag := range []string{"1_5_31", "1_5_32"} {
+	for _, tag := range []string{"1_5_31", "1_5_32", "1_6_1"} {
 		blob, exp := loadRealFixtureBlobFor(t, tag)
 		if err := VerifyTrajectoryMetadataBlob(blob, exp); err != nil {
 			t.Fatalf("real agy fixture %s failed strict verification: %v", tag, err)
@@ -344,7 +344,7 @@ func TestVerifyTrajectoryMetadataBlob_RealFixtureAndStrictAllowlist(t *testing.T
 	origBlob, exp := loadRealFixtureBlob(t)
 
 	if err := VerifyTrajectoryMetadataBlob(origBlob, exp); err != nil {
-		t.Fatalf("real agy 1.5.32 fixture blob failed strict verification: %v", err)
+		t.Fatalf("real agy 1.6.1 fixture blob failed strict verification: %v", err)
 	}
 	expNoHome := exp
 	expNoHome.IsoHome = ""

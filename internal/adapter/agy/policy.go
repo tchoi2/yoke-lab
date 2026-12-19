@@ -69,7 +69,7 @@ func GenerateRandomAgentName() (string, error) {
 // run_command when command(*) is denied, drops write_file and edit_file in plan
 // mode (or when write/edit is denied), optionally adds search_web/ask_question
 // only when explicitly permitted, omits manage_task from the agent frontmatter
-// (note: agy 1.5.31/1.5.32 still offers its internal manage_task tool alongside
+// (note: agy 1.5.31/1.5.32/1.6.1 still offers its internal manage_task tool alongside
 // run_command, where it is inert and also denied in settings.json whenever
 // plan mode or command(*) deny is active), and NEVER includes define_subagent,
 // invoke_subagent, manage_subagents, swarm, or run_workflow.

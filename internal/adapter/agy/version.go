@@ -21,11 +21,16 @@ import (
 // Cross-version resume between the listed versions (a conversation whose Zone 1
 // guard recorded one supported version resumed by another) is allowed ONLY
 // because the audited sqlite_master DDL and protobuf field/wire-type tree are
-// byte-for-byte identical across them. Before adding a version, capture a real
-// conversation DB from it and diff both against db_scrub.go and the testdata
-// fixtures; if either differs, db_scrub.go must change first and the resume
-// rule must be revisited.
-var SupportedAgyVersions = []string{"1.5.31", "1.5.32"}
+// identical across all of them. 1.6.1 was audited against a real conversation
+// database captured from the real binary (see testdata/trajectory_main_1_6_1.bin
+// and testdata/conversation_schema_*.txt): every table, index and autoindex
+// DDL string, the PRAGMA user_version, and the full trajectory_metadata_blob
+// field/wire-type tree match 1.5.32 exactly, so no db_scrub.go change was
+// needed. Before adding a version, capture a real conversation DB from it and
+// diff both against db_scrub.go and the testdata fixtures; if either differs,
+// db_scrub.go must change first and the resume rule must be revisited. Any
+// version not listed here (for example 1.6.0 or 1.6.2) stays refused.
+var SupportedAgyVersions = []string{"1.5.31", "1.5.32", "1.6.1"}
 
 // IsSupportedAgyVersion reports whether v (after trimming whitespace) is in
 // SupportedAgyVersions. The empty string is never supported.
@@ -154,4 +159,26 @@ func DetectAndVerifyAgyVersion(ctx context.Context, binary string) (string, erro
 		return "", err
 	}
 	return ver, nil
+}
+
+// AgyVersionAtLeast reports whether the numeric major.minor.patch core of v is
+// >= major.minor.patch. A version that does not parse (including the empty
+// string) is never "at least" anything, so callers keep the oldest argv.
+func AgyVersionAtLeast(v string, major, minor, patch int) bool {
+	m := semverExtractRe.FindStringSubmatch(strings.TrimSpace(v))
+	if len(m) < 2 {
+		return false
+	}
+	core := strings.SplitN(m[1], "-", 2)[0]
+	var a, b, c int
+	if n, err := fmt.Sscanf(core, "%d.%d.%d", &a, &b, &c); err != nil || n != 3 {
+		return false
+	}
+	if a != major {
+		return a > major
+	}
+	if b != minor {
+		return b > minor
+	}
+	return c >= patch
 }

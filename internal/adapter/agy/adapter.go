@@ -872,7 +872,7 @@ func (a *Adapter) RunTask(ctx context.Context, req adapter.RunTaskReq, sink adap
 	}
 
 	// Build agy launch arguments (always launching with --agent <agentName>).
-	args := BuildHeadlessArgsWithAgent(pol, pinnedConvID, settingsPath, agentName)
+	args := BuildHeadlessArgsForVersion(pol, pinnedConvID, settingsPath, agentName, verifiedVersion)
 
 	// Build process env (never mutating pol.Env).
 	procEnv := make(map[string]string, len(pol.Env)+8)
@@ -1788,7 +1788,20 @@ func BuildHeadlessArgs(pol adapter.PolicyProfile, pinnedConvID, settingsPath str
 
 // BuildHeadlessArgsWithAgent constructs the CLI argv (excluding binary) for a
 // single agy turn, optionally binding a yoke-generated custom main agent via --agent.
+//
+// This form targets the agy 1.5.x flag set; callers that know the agy version
+// must use BuildHeadlessArgsForVersion so 1.6+ also gets --no-server.
 func BuildHeadlessArgsWithAgent(pol adapter.PolicyProfile, pinnedConvID, settingsPath, agentName string) []string {
+	return BuildHeadlessArgsForVersion(pol, pinnedConvID, settingsPath, agentName, "")
+}
+
+// BuildHeadlessArgsForVersion is BuildHeadlessArgsWithAgent for a known agy
+// version. From agy 1.6.0 on it appends --no-server so a headless turn always
+// runs its own embedded server and can never attach to a shared CLI server,
+// instead of relying only on the wiped isolated HOME hiding the server's
+// discovery files. --no-server is unknown on 1.5.x, so older versions (and an
+// empty or unparsable version) keep the unchanged argv.
+func BuildHeadlessArgsForVersion(pol adapter.PolicyProfile, pinnedConvID, settingsPath, agentName, agyVersion string) []string {
 	agyMode, skipPerms := MapPermissionMode(pol.PermissionMode)
 	args := []string{
 		"-p=",
@@ -1796,6 +1809,9 @@ func BuildHeadlessArgsWithAgent(pol adapter.PolicyProfile, pinnedConvID, setting
 		"--output-format", "stream-json",
 		"--mode", agyMode,
 		"--disable-slash-commands",
+	}
+	if AgyVersionAtLeast(agyVersion, 1, 6, 0) {
+		args = append(args, "--no-server")
 	}
 	if skipPerms {
 		args = append(args, "--dangerously-skip-permissions")

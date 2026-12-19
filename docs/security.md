@@ -533,7 +533,7 @@ and promotion lifecycle:
     referencing the superseded `previous_conversation_id` dangle after a
     conversation reset.
   - *Version pin and resume integrity verification*: `yoke` pins the local `agy`
-    binary to one of the audited versions `1.5.31` or `1.5.32` (failing closed with `agy_version_unsupported` on
+    binary to one of the audited versions `1.5.31`, `1.5.32` or `1.6.1` (failing closed with `agy_version_unsupported` on
     mismatch) so SQLite DDL and protobuf schema assumptions cannot silently
     drift. After Turn 1 completes, `yoke` strictly verifies
     `trajectory_metadata_blob` row `'main'` and pins its SHA-256 digest in Zone
@@ -541,7 +541,7 @@ and promotion lifecycle:
     the Zone 1 guard's `agent_id` ownership, opens `conversations/<id>.db` with
     `PRAGMA trusted_schema = OFF`, runs `PRAGMA wal_checkpoint(TRUNCATE)`
     requiring `busy == 0` followed by `PRAGMA quick_check` requiring `"ok"`,
-    pins every `sqlite_master` table and index DDL to the exact `agy 1.5.31`/`1.5.32`
+    pins every `sqlite_master` table and index DDL to the exact `agy 1.5.31`/`1.5.32`/`1.6.1`
     schema, verifies strictly one TEXT `'main'` row exists in
     `trajectory_metadata_blob`, and validates the blob via the SHA-256 byte-pin
     fast-path or (on pin absence or mismatch) a strict recursive protobuf
@@ -555,6 +555,41 @@ and promotion lifecycle:
     conversation via `yoke agents wake <agent> --mode fresh` (or `--fresh`;
     agent principals are denied `403`, and `agy_version_unsupported` blocks
     cannot be bypassed by `--mode fresh`).
+  - *`agy 1.6.1` audit result*: a real `agy 1.6.1` conversation database was
+    captured from the real binary (isolated `$HOME`, local fake gateway) and
+    compared with a real `1.5.32` capture. Unchanged, so `db_scrub.go` needed no
+    edit: all 7 table DDL strings, the 2 user indexes, the 2 autoindexes, the
+    absence of triggers and views, `PRAGMA user_version` (`1`), the complete
+    `trajectory_metadata_blob` protobuf field and wire-type tree (only
+    timestamps and path-string lengths differ), the `--help` flags that yoke passes (all still present: `-p=`, `--input-format`, `--output-format`, `--mode`,
+    `--disable-slash-commands`, `--dangerously-skip-permissions`, `--agent`,
+    `--conversation`, `--model`, `--effort`, `--settings`, plus `--no-server` on 1.6+), the 60-tool
+    unrestricted tool set (including `define_subagent`, `invoke_subagent`,
+    `manage_subagents`, `browser_subagent`, `run_workflow`, `schedule`,
+    `send_message`, `call_mcp_tool`), the generated custom-agent and hook
+    contract, `agy --version` output (a bare semver), and which workspace paths
+    agy honors (only `.agents`, `.agent`, `_agents`, `_agent`; plugin or hook
+    manifests at the workspace root, under `.antigravity/`, `.claude/`,
+    `.gemini/`, or in a non-dot `plugins/` directory are ignored, exactly as in
+    `1.5.32`). New in `1.6.x` and handled: (1) Agent Plugins 1.1.0 plugins and
+    portable `hooks.json` files now load, but only from a `plugins/` directory
+    inside the same four customization roots that the read-only masks and the
+    workspace extension scan already cover, and yoke's main agent sets
+    `inheritCustomizations: false`; (2) the shared local server
+    (`agy server`, `--server`, `--no-server`) defaults to "attach if one is
+    already running" for interactive sessions, so yoke explicitly passes
+    `--no-server` on every headless turn of agy 1.6.0 or later (local and
+    remote Mode B, chosen from the verified agy version; the flag is unknown on
+    1.5.x, whose argv is unchanged) and never passes `--server`; as a second
+    layer the server discovery files live under the per-agent isolated `$HOME`
+    that yoke wipes before every turn, and a real-binary test asserts no
+    `cli-server*` file appears; (3) new built-in assets
+    (`media_cas/`, a built-in `memory` skill) land only under the isolated
+    `$HOME`, which is wiped to the conversation database before the next
+    turn. A conversation recorded under any supported version resumes under any
+    other supported version (verified with real `1.5.32` and `1.6.1` binaries
+    alternating on one conversation); `1.6.0`, `1.6.2` and every other version
+    stay refused.
   - *Second layer*: `yoke` writes an unconditional `PreToolUse` deny hook at
     `$HOME/.gemini/config/hooks.json` (pointing to a read-only static script
     outside `$HOME` and the workspace) matching
@@ -617,7 +652,7 @@ and promotion lifecycle:
   regenerating the per-conversation custom main agent and PreToolUse hook files.
   Before resuming an existing conversation DB, `yoke` opens it with
   `PRAGMA trusted_schema = OFF`, checkpoints WAL (`busy == 0`), pins every
-  `sqlite_master` table and index DDL to the exact `agy 1.5.31`/`1.5.32` schema (identical across both; failing
+  `sqlite_master` table and index DDL to the exact `agy 1.5.31`/`1.5.32`/`1.6.1` schema (identical across all three; failing
   closed on any trigger, view, virtual table, unexpected object, or altered
   DDL), verifies `trajectory_metadata_blob` row `'main'` against Zone 1's
   SHA-256 byte-pin and strict recursive protobuf allowlist, and scrubs
@@ -856,7 +891,7 @@ Before every turn, `BeforeStart` wipes all non-allowlisted paths under
 the `/` -> `workDir` chain, pulls the pinned conversation DB (and optional
 `.db-wal`, never `.db-shm`) into Zone 1 for canonical Go
 `ScrubAndVerifyConversationDB` verification against Zone 1's
-`agy_conversation_guards` (`1.5.31`/`1.5.32` exact DDL pin, `PRAGMA quick_check`,
+`agy_conversation_guards` (`1.5.31`/`1.5.32`/`1.6.1` exact DDL pin, `PRAGMA quick_check`,
 exact remote `IsoHome` agent-source URI pin, strict recursive protobuf
 allowlist, `MainBlobSHA256` byte-pin, and `steps.permissions` scrub),
 unconditionally pushes the verified DB bytes back atomically

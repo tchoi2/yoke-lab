@@ -1,0 +1,13 @@
+{
+  "agy_version": "1.6.1",
+  "conversation_id": "97a8846e-8f4c-4656-b403-212733b42531",
+  "custom_agent_name": "0d2e9e28fca1dbc621154ff2c41686d7",
+  "iso_home": "/tmp/yoke-agy-fixture-161/home/agt-cap-e0386aa9cc17",
+  "tools": [
+    "read_file",
+    "write_file",
+    "edit_file",
+    "run_command",
+    "update_steps"
+  ]
+}

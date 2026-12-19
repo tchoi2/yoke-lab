@@ -186,7 +186,7 @@ At daemon startup (`yoke serve`), yoke validates `[sandbox]` and statically chec
 | `remote_opencode_binary` | `"opencode"` | Binary name or path checked first inside remote sandboxes for Mode B `opencode` |
 | `default_opencode_version` | unset | Optional default exact pinned semver for `@opencode/cli` (installed via the platform-specific `@opencode/cli-linux-<arch>` package with `--ignore-scripts`) when a spec omits `execution.harness_version` |
 | `remote_agy_binary` | `"agy"` | Binary name or path checked first inside remote sandboxes for Mode B `agy` |
-| `default_agy_version` | unset | Optional default exact pinned semver for `agy` (must be one of yoke's supported versions, `1.5.31` or `1.5.32`; any other value is rejected) when a spec omits `execution.harness_version` |
+| `default_agy_version` | unset | Optional default exact pinned semver for `agy` (must be one of yoke's supported versions, `1.5.31`, `1.5.32` or `1.6.1`; any other value is rejected when the agent launches) when a spec omits `execution.harness_version` |
 | `agy_install_url` | unset | Optional `http(s)` tarball URL for pinned SHA-512-verified `agy` fallback installation inside glibc Linux sandboxes (must be paired with `agy_install_sha512`) |
 | `agy_install_sha512` | unset | Optional 128-hex SHA-512 digest verified before extracting `agy_install_url` (must be paired with `agy_install_url`) |
 | `agy_gateway_url` | unset | Optional default `http(s)` LLM gateway base URL for remote Mode B `agy` when a spec omits `execution.provider_base_url` |
