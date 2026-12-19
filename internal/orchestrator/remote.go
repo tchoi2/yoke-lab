@@ -1321,8 +1321,23 @@ func validateGitRepo(ctx context.Context, dir string) error {
 	cmd := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "--is-inside-work-tree")
 	cmd.Env = gitEnvC("GIT_TERMINAL_PROMPT=0")
 	out, err := cmd.CombinedOutput()
-	if err != nil || strings.TrimSpace(string(out)) != "true" {
-		return fmt.Errorf("work_dir %q is not a git repository (remote placement requires a git repo in v1): %w", dir, ErrGitRepoRequired)
+	if err != nil {
+		// Only a git exit status means "git ran and said this is not a repository".
+		// A cancelled/expired context, a missing git binary or a failed fork are
+		// execution failures: reporting them as ErrGitRepoRequired would mislead the
+		// operator and be classified as a permanent launch failure.
+		var exitErr *exec.ExitError
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return fmt.Errorf("work_dir %q: git rev-parse interrupted: %w", dir, ctxErr)
+		}
+		if !errors.As(err, &exitErr) {
+			return fmt.Errorf("work_dir %q: run git rev-parse: %w", dir, err)
+		}
+		return fmt.Errorf("work_dir %q is not a git repository (remote placement requires a git repo in v1): %s: %w",
+			dir, strings.TrimSpace(string(out)), ErrGitRepoRequired)
+	}
+	if strings.TrimSpace(string(out)) != "true" {
+		return fmt.Errorf("work_dir %q is not a git work tree (remote placement requires a git repo in v1): %w", dir, ErrGitRepoRequired)
 	}
 	return nil
 }

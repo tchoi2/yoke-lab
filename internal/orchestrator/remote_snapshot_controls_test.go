@@ -197,8 +197,6 @@ func (s *snapshotControlsStack) out(step int) (string, int) {
 const setupProbe = `echo "runs=$(cat .setup_runs 2>/dev/null | wc -l) marker=$(cat .setup_marker 2>/dev/null | wc -l)"; ls -d node_modules 2>&1 | head -1`
 
 func TestRemoteSetupScriptAndWakeNoticeAcrossSleepWake(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Second)
-	defer cancel()
 	specTOML := specWithSections("setup-wake", `[execution.sandbox]
 setup_script = """
 echo run >> .setup_runs
@@ -210,6 +208,10 @@ echo x > node_modules/dep/index.js
 setup_timeout = "30s"
 `)
 	s := newSnapshotControlsStack(t, "setup-wake", specTOML, setupProbe, false)
+	// Start the deadline only after the (semaphore-gated, load-sensitive) stack setup so
+	// queueing behind other parallel tests cannot consume the test's time budget.
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Second)
+	defer cancel()
 	const agentID = "agt_setup-wake"
 
 	// Turn 1: fresh create. Setup ran before the harness turn; no wake notice (first turn ever).
@@ -302,9 +304,11 @@ setup_timeout = "30s"
 }
 
 func TestRemoteWakeNoticeWithoutSetupScript(t *testing.T) {
+	s := newSnapshotControlsStack(t, "wake-only", specWithSections("wake-only", ""), setupProbe, false)
+	// Start the deadline only after the (semaphore-gated, load-sensitive) stack setup so
+	// queueing behind other parallel tests cannot consume the test's time budget.
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Second)
 	defer cancel()
-	s := newSnapshotControlsStack(t, "wake-only", specWithSections("wake-only", ""), setupProbe, false)
 	const agentID = "agt_wake-only"
 	s.runTurn(t, ctx, agentID, 1, true, "turn one")
 	s.adv(3 * time.Minute)
@@ -323,12 +327,14 @@ func TestRemoteWakeNoticeWithoutSetupScript(t *testing.T) {
 }
 
 func TestRemoteSetupScriptFailsClosedBeforeHarnessStarts(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
 	specTOML := specWithSections("setup-fail", `[execution.sandbox]
 setup_script = "echo boom-detail >&2; exit 3"
 `)
 	s := newSnapshotControlsStack(t, "setup-fail", specTOML, setupProbe, false)
+	// Start the deadline only after the (semaphore-gated, load-sensitive) stack setup so
+	// queueing behind other parallel tests cannot consume the test's time budget.
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
 	const agentID = "agt_setup-fail"
 	if _, err := s.orch.SpawnManagedAgent(ctx, orchestrator.SpawnRequest{
 		ID: agentID, Name: agentID, SpecRef: "setup-fail", WorkDir: s.repo, Prompt: "go",
@@ -365,10 +371,12 @@ setup_script = "echo boom-detail >&2; exit 3"
 }
 
 func TestRemoteSnapshotRetentionPrunesUnreferencedKeepsReferenced(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Second)
-	defer cancel()
 	specTOML := specWithSections("retain", "[execution.snapshot]\nretain = 2\n")
 	s := newSnapshotControlsStack(t, "retain", specTOML, "ls src", true)
+	// Start the deadline only after the (semaphore-gated, load-sensitive) stack setup so
+	// queueing behind other parallel tests cannot consume the test's time budget.
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Second)
+	defer cancel()
 	const agentID = "agt_retain"
 
 	s.runTurn(t, ctx, agentID, 1, true, "turn one")
