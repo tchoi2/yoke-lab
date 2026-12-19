@@ -450,3 +450,38 @@ func TestAsyncSnapshotCoord_ConcurrentRaceLoopExecSleepDiffPromote(t *testing.T)
 	// Ensure adapter type unused warning doesn't occur.
 	var _ adapter.Event
 }
+
+// A snapshot that is genuinely in flight but slower than SnapshotCoverageWaitTimeout (the
+// normal case under host load) must not make the coverage wait fail: the wait is a stall
+// limit, and an in-flight worker is bounded by its own snapshot timeout.
+func TestAsyncSnapshotCoord_SlowInFlightSnapshotOutlastsCoverageWaitTimeout(t *testing.T) {
+	orchestrator.ParallelTest(t)
+	var slow atomic.Bool
+	h := setupShellExecHarness(t, func(cfg *orchestrator.Config) {
+		cfg.SnapshotCoverageWaitTimeout = 150 * time.Millisecond
+		cfg.RemoteSnapshotHook = func(_ context.Context, _, _ string) error {
+			if slow.Load() {
+				time.Sleep(700 * time.Millisecond)
+			}
+			return nil
+		}
+	}, nil)
+	defer h.cleanup()
+	ctx := context.Background()
+
+	agt := spawnRemoteTestAgent(t, h, "remote-slow-inflight")
+	slow.Store(true)
+	if _, err := h.orch.ExecAgent(ctx, orchestrator.ExecAgentRequest{
+		AgentID: agt.ID,
+		Command: "echo slow > slow.txt",
+	}); err != nil {
+		t.Fatalf("ExecAgent: %v", err)
+	}
+	start := time.Now()
+	if _, err := h.orch.DiffAgentWorkspace(ctx, agt.ID); err != nil {
+		t.Fatalf("DiffAgentWorkspace with slow in-flight snapshot: %v (after %v)", err, time.Since(start))
+	}
+	if time.Since(start) < 150*time.Millisecond {
+		t.Logf("snapshot finished before the stall limit (%v); test did not exercise the slow path", time.Since(start))
+	}
+}

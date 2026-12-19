@@ -1284,8 +1284,14 @@ func (o *Orchestrator) waitForSnapshotCoverage(ctx context.Context, agentID stri
 		o.kickQueuedAsyncSnapshotIfAny(agentID)
 	}
 
-	waitCtx, cancel := context.WithTimeout(ctx, o.snapshotCoverageWaitTimeout())
-	defer cancel()
+	// The wait is a stall limit, not a total budget: it re-arms on every coordinator state
+	// change, and while a snapshot worker is in flight (itself bounded by
+	// shellExecSnapshotTimeout, and always broadcasting when it finishes) it is never
+	// shorter than that bound. A slow-but-live snapshot under host load therefore is not
+	// cut off, while an idle uncovered coordinator still fails after the configured timeout.
+	stall := o.snapshotCoverageWaitTimeout()
+	stallTimer := time.NewTimer(stall)
+	defer stallTimer.Stop()
 
 	for {
 		c.mu.Lock()
@@ -1309,15 +1315,28 @@ func (o *Orchestrator) waitForSnapshotCoverage(ctx context.Context, agentID stri
 		}
 		needsKickNow := !c.inFlight && !c.turnPending && c.queued && c.degradedSince.IsZero()
 		ch := c.changedCh
+		limit := o.snapshotCoverageWaitTimeout()
+		if c.inFlight && limit < shellExecSnapshotTimeout {
+			limit = shellExecSnapshotTimeout
+		}
 		c.mu.Unlock()
 
 		if needsKickNow {
 			o.kickQueuedAsyncSnapshotIfAny(agentID)
 		}
+		if !stallTimer.Stop() {
+			select {
+			case <-stallTimer.C:
+			default:
+			}
+		}
+		stallTimer.Reset(limit)
 
 		select {
 		case <-ch:
-		case <-waitCtx.Done():
+		case <-ctx.Done():
+			return fmt.Errorf("waiting for remote snapshot coverage: %w", ctx.Err())
+		case <-stallTimer.C:
 			c.mu.Lock()
 			if c.coveredSeq >= targetSeq {
 				c.mu.Unlock()
@@ -1334,10 +1353,10 @@ func (o *Orchestrator) waitForSnapshotCoverage(ctx context.Context, agentID stri
 			c.mu.Unlock()
 			if lastErr != "" {
 				return fmt.Errorf("timed out waiting for remote snapshot coverage (covered=%d < target=%d, mut=%d, in_flight=%v, queued=%v, turn_pending=%v, closed=%v, has_lease=%v, degraded=%v, retries=%d, live_sandbox=%q, last_error=%s): %w",
-					cov, targetSeq, mut, inFlight, queued, turnPending, closed, hasLease, degraded, retryCount, liveSbID, lastErr, waitCtx.Err())
+					cov, targetSeq, mut, inFlight, queued, turnPending, closed, hasLease, degraded, retryCount, liveSbID, lastErr, context.DeadlineExceeded)
 			}
 			return fmt.Errorf("timed out waiting for remote snapshot coverage (covered=%d < target=%d, mut=%d, in_flight=%v, queued=%v, turn_pending=%v, closed=%v, has_lease=%v, degraded=%v, retries=%d, live_sandbox=%q): %w",
-				cov, targetSeq, mut, inFlight, queued, turnPending, closed, hasLease, degraded, retryCount, liveSbID, waitCtx.Err())
+				cov, targetSeq, mut, inFlight, queued, turnPending, closed, hasLease, degraded, retryCount, liveSbID, context.DeadlineExceeded)
 		}
 	}
 }
