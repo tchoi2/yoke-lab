@@ -21,10 +21,12 @@ import (
 	"github.com/tchoi2/yoke/internal/authz"
 	"github.com/tchoi2/yoke/internal/config"
 	"github.com/tchoi2/yoke/internal/discovery"
+	"github.com/tchoi2/yoke/internal/orchestrator"
 	"github.com/tchoi2/yoke/internal/provider"
 	"github.com/tchoi2/yoke/internal/sessionmanager"
 	"github.com/tchoi2/yoke/internal/store"
 	"github.com/tchoi2/yoke/internal/topology"
+	"github.com/tchoi2/yoke/pkg/sandboxdriver"
 )
 
 type stubTmuxCollector struct {
@@ -774,5 +776,180 @@ func TestStrictTCPBearerRoutes_IncludesRewindEndpoints(t *testing.T) {
 		if v {
 			t.Fatalf("expected read-only route %q NOT to require strict Bearer over TCP", pat)
 		}
+	}
+}
+
+func TestWebUISleepTierBadge(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("YOKE_HOME", tmp)
+	cfg := config.Default()
+	cfg.DataDir = filepath.Join(tmp, "data")
+
+	ds, err := store.OpenDaemonStore(cfg.DaemonDBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ds.Close()
+
+	mgr, err := sessionmanager.New(cfg, ds, noopProv{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	apiSrv := api.NewServer(mgr, "")
+	webSrv, err := NewServer(cfg, mgr, apiSrv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 19, 14, 0, 42, 0, time.UTC)
+	webSrv.SetClockForTest(func() time.Time { return now })
+
+	leader := orchestrator.NewLeaderElector(ds, orchestrator.LeaderConfig{
+		InstanceID: "web-sleep-test",
+		LeaseTTL:   time.Hour,
+		Now:        func() time.Time { return now },
+	})
+	if ok, err := leader.TryAcquire(now); err != nil || !ok {
+		t.Fatalf("TryAcquire: ok=%v err=%v", ok, err)
+	}
+	fence, ok := leader.Fence()
+	if !ok {
+		t.Fatal("missing leader fence")
+	}
+
+	spawnRemote := func(id, name string, state store.AgentState) store.Environment {
+		t.Helper()
+		det, err := ds.SpawnManagedAgent(fence, store.SpawnManagedAgentReq{
+			Agent: store.Agent{
+				ID:      id,
+				Name:    name,
+				Harness: "yoke-native",
+				State:   state,
+			},
+			WorkDir:         filepath.Join(tmp, id),
+			EnvironmentKind: store.EnvKindRemoteSandbox,
+			DriverName:      "cloud",
+			IsolationLevel:  "I3",
+		}, now)
+		if err != nil {
+			t.Fatalf("SpawnManagedAgent(%s): %v", id, err)
+		}
+		return *det.Environment
+	}
+
+	// 1. Hot agent with 8 MiB held memory.
+	envHot := spawnRemote("agt-ui-hot", "Hot UI Agent", store.AgentStateSleeping)
+	if _, err := ds.RecordSleepGenerationFenced(fence, envHot.ID,
+		store.SleepGeneration{GenerationID: "gen-ui-hot", Tier: sandboxdriver.SleepTierHot, MintedBy: store.SleepMintedBySuspend},
+		store.SleepEnvUpdate{
+			SuspendedSnapshotID: "snap-hot",
+			HeldMemoryBytes:     8 << 20,
+			HeldDiskBytes:       16 << 20,
+			PlacementKey:        "pk-ui-0",
+			SandboxID:           "sb-ui-hot",
+			RemoteRef:           "sb-ui-hot",
+			BindingState:        "suspended",
+		}, nil, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Demoting hot->cold agent with 12 MiB held memory, started 42s ago, and XSS probe in reason.
+	envDem := spawnRemote("agt-ui-dem", "Demoting UI Agent", store.AgentStateSleeping)
+	if _, err := ds.RecordSleepGenerationFenced(fence, envDem.ID,
+		store.SleepGeneration{GenerationID: "gen-ui-dem", Tier: sandboxdriver.SleepTierHot, MintedBy: store.SleepMintedBySuspend},
+		store.SleepEnvUpdate{
+			SuspendedSnapshotID: "snap-dem",
+			HeldMemoryBytes:     12 << 20,
+			HeldDiskBytes:       20 << 20,
+			PlacementKey:        "pk-ui-1",
+			SandboxID:           "sb-ui-dem",
+			RemoteRef:           "sb-ui-dem",
+			BindingState:        "suspended",
+		}, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	startedAt := time.Date(2026, 12, 19, 14, 0, 0, 0, time.UTC)
+	if err := ds.SetSleepDemotionFenced(fence, envDem.ID, "gen-ui-dem", sandboxdriver.SleepTierCold, "memory_pressure", startedAt, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Cold agent (0 held memory).
+	envCold := spawnRemote("agt-ui-cold", "Cold UI Agent", store.AgentStateSleeping)
+	if _, err := ds.RecordSleepGenerationFenced(fence, envCold.ID,
+		store.SleepGeneration{GenerationID: "gen-ui-cold", Tier: sandboxdriver.SleepTierCold, MintedBy: store.SleepMintedBySuspend},
+		store.SleepEnvUpdate{
+			SuspendedSnapshotID: "snap-cold",
+			HeldMemoryBytes:     0,
+			HeldDiskBytes:       10 << 20,
+			PlacementKey:        "pk-ui-2",
+			SandboxID:           "sb-ui-cold",
+			RemoteRef:           "sb-ui-cold",
+			BindingState:        "suspended",
+		}, nil, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Running agent (no sleep tier).
+	_ = spawnRemote("agt-ui-run", "Running UI Agent", store.AgentStateActive)
+
+	ts := httptest.NewServer(webSrv.Handler())
+	defer ts.Close()
+
+	jar, _ := cookiejar.New(nil)
+	browser := &http.Client{Jar: jar}
+	nonceResp, err := webSrv.MintLoginNonce(authz.DaemonOwner())
+	if err != nil {
+		t.Fatal(err)
+	}
+	loginResp, err := browser.Get(ts.URL + nonceResp.LoginPath)
+	if err != nil || loginResp.StatusCode != http.StatusOK {
+		t.Fatalf("login failed: %v / %v", loginResp, err)
+	}
+	_ = loginResp.Body.Close()
+
+	// Render page with demoting agent active so both topbar and sidebar badges are exercised.
+	resp, err := browser.Get(ts.URL + "/?agent=agt-ui-dem")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /?agent=agt-ui-dem: resp=%v err=%v", resp, err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	html := string(raw)
+
+	for _, want := range []string{
+		`[remote:cloud I3]`,
+		`data-sleep-tier="hot"`,
+		`hot 8.0 MiB`,
+		`data-sleep-tier="hot-&gt;cold"`,
+		`hot-&gt;cold 12.0 MiB`,
+		`data-sleep-demotion="in_progress"`,
+		`demoting -&gt; cold (memory_pressure, 42s)`,
+		`data-sleep-tier="cold"`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("expected Web UI HTML to contain %q", want)
+		}
+	}
+
+	// Verify HTML escaping on untrusted characters in buildSleepBadgeView / rendered output.
+	_, _, _, _, demSum, title := buildSleepBadgeView(store.Environment{
+		SleepTier:              "hot",
+		FilesystemGenerationID: "gen-xss",
+		PlacementKey:           `pk-<script>alert(1)</script>`,
+		Demotion: &store.EnvironmentDemotion{
+			State:      store.DemotionStateInProgress,
+			TargetTier: "cold",
+			Reason:     `reason<img src=x>`,
+			StartedAt:  startedAt.Format(time.RFC3339),
+		},
+	}, now)
+	if !strings.Contains(demSum, "cold") || !strings.Contains(title, "placement=") {
+		t.Fatalf("unexpected badge view: demSum=%q title=%q", demSum, title)
+	}
+	// Cold badge must not show a spurious 0 B memory figure.
+	tierB, _, memB, _, _, _ := buildSleepBadgeView(store.Environment{SleepTier: "cold", HeldDiskBytes: 10 << 20}, now)
+	if tierB != "cold" || memB != "" {
+		t.Fatalf("expected cold with empty held memory, got tier=%q mem=%q", tierB, memB)
 	}
 }

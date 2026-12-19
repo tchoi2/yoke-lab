@@ -1072,7 +1072,7 @@ func (o *Orchestrator) reconcileOneRemoteAgent(
 		} else if _, cerr := o.ensureDriverConnected(opCtx, entry); cerr != nil {
 			pollErr = cerr
 		} else {
-			pollEv, pollErr = entry.cfg.Provider.AttachSandboxWithProfile(opCtx, targetID, env.RemoteRef, env.EgressProfile)
+			pollEv, pollErr = entry.cfg.Provider.AttachSandboxWithOptions(opCtx, targetID, env.RemoteRef, attachOptionsForEnv(env))
 		}
 
 		// Reattach egress verification: never silently adopt or blindly destroy a sandbox
@@ -1428,7 +1428,7 @@ func (o *Orchestrator) reconcileOneSuspendedAgentOnDriver(ctx context.Context, f
 
 	opCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	pollEv, pollErr := entry.cfg.Provider.AttachSandboxWithProfile(opCtx, targetID, env.RemoteRef, env.EgressProfile)
+	pollEv, pollErr := entry.cfg.Provider.AttachSandboxWithOptions(opCtx, targetID, env.RemoteRef, attachOptionsForEnv(env))
 	if pollErr != nil {
 		return
 	}
@@ -2120,7 +2120,7 @@ func (o *Orchestrator) ensureRemoteSandboxForTurn(
 		// or apply decideDisposition so a preserved sandbox and its unsnapshotted work are NEVER orphaned.
 		if persistedID := firstNonEmpty(strings.TrimSpace(env.SandboxID), strings.TrimSpace(env.RemoteRef)); persistedID != "" {
 			persistedRef := firstNonEmpty(strings.TrimSpace(env.RemoteRef), persistedID)
-			statusEv, pollErr := entry.cfg.Provider.AttachSandboxWithProfile(ctx, persistedID, persistedRef, env.EgressProfile)
+			statusEv, pollErr := entry.cfg.Provider.AttachSandboxWithOptions(ctx, persistedID, persistedRef, attachOptionsForEnv(env))
 			if pollErr == nil && statusEv.EffectiveEgress != nil && statusEv.EffectiveEgress.Mismatch {
 				entry.cfg.Provider.DetachSandbox(persistedID)
 				reason := firstNonEmpty(
@@ -3254,7 +3254,7 @@ func (o *Orchestrator) recoverDetachedBeforeTerminate(
 	if _, cerr := o.ensureDriverConnected(opCtx, entry); cerr != nil {
 		return refuse(cerr.Error())
 	}
-	pollEv, pollErr := entry.cfg.Provider.AttachSandboxWithProfile(opCtx, persistedID, persistedRef, env.EgressProfile)
+	pollEv, pollErr := entry.cfg.Provider.AttachSandboxWithOptions(opCtx, persistedID, persistedRef, attachOptionsForEnv(env))
 	if pollErr == nil && pollEv.EffectiveEgress != nil && pollEv.EffectiveEgress.Mismatch {
 		entry.cfg.Provider.DetachSandbox(persistedID)
 		reason := firstNonEmpty(
@@ -3334,6 +3334,14 @@ func (o *Orchestrator) recoverDetachedBeforeTerminate(
 		reason = pollErr.Error()
 	}
 	return refuse(firstNonEmpty(strings.TrimSpace(reason), "sandbox state unknown"))
+}
+
+func attachOptionsForEnv(env store.Environment) remote.AttachOptions {
+	return remote.AttachOptions{
+		EgressProfile:      env.EgressProfile,
+		PersistedSuspended: env.State == "suspended" || envHasSleepRecord(env),
+		PersistedSleepTier: strings.TrimSpace(env.SleepTier),
+	}
 }
 
 func (o *Orchestrator) reapRemoteSandbox(ctx context.Context, agentID string, cleanupWorkspace bool, reason string) {

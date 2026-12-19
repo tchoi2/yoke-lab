@@ -146,6 +146,27 @@ type HeldAgentStatus struct {
 	TTLSeconds  int    `json:"ttl_seconds"`
 }
 
+type SleepWakePathCounts struct {
+	HotWake           int64 `json:"hot_wake"`
+	WarmWake          int64 `json:"warm_wake"`
+	ColdWake          int64 `json:"cold_wake"`
+	RehydrateFallback int64 `json:"rehydrate_fallback"`
+	UncleanRecovered  int64 `json:"unclean_recovered"`
+}
+
+type SleepPlacementStatus struct {
+	PlacementKey       string `json:"placement_key"`
+	HotCount           int    `json:"hot_count"`
+	HotHeldMemoryBytes int64  `json:"hot_held_memory_bytes"`
+	HotCapBytes        int64  `json:"hot_cap_bytes"`
+}
+
+type SleepStatus struct {
+	TiersEnabled []string               `json:"tiers_enabled"`
+	WakePaths    SleepWakePathCounts    `json:"wake_paths"`
+	Placements   []SleepPlacementStatus `json:"placements"`
+}
+
 type ManagerStatus struct {
 	ListenAddr              string                   `json:"listen_addr,omitempty"`
 	WebURLs                 []string                 `json:"web_urls,omitempty"`
@@ -176,6 +197,9 @@ type ManagerStatus struct {
 	// [sandbox] require mode, verified/unverified/advisory state, and the last
 	// host prerequisite probe (timestamp, outcome, missing checks).
 	SandboxIsolation *sandbox.IsolationStatus `json:"sandbox_isolation,omitempty"`
+	// Sleep holds read-only tiered sleep counters and per-placement hot totals
+	// when tiered sleep is enabled or has recorded activity.
+	Sleep *SleepStatus `json:"sleep,omitempty"`
 }
 
 type FullSessionDetails struct {

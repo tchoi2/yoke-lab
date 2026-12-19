@@ -43,6 +43,7 @@ type Server struct {
 	loopbackListen bool
 	httpSrv        *http.Server
 	auth           *uiAuthStore
+	now            func() time.Time
 }
 
 // MintLoginNonce mints a single-use 60s Web UI login nonce bound to ownerPrincipal.
@@ -60,15 +61,29 @@ func (s *Server) RevokeAllUISessions() (int64, error) {
 	return s.auth.RevokeAllSessions()
 }
 
-// SetClockForTest overrides the UI auth store clock (intended for deterministic expiry tests).
+// SetClockForTest overrides the UI auth store and view clock (intended for deterministic tests).
 func (s *Server) SetClockForTest(fn func() time.Time) {
 	s.auth.mu.Lock()
 	if fn == nil {
 		s.auth.now = time.Now
+		s.now = time.Now
 	} else {
 		s.auth.now = fn
+		s.now = fn
 	}
 	s.auth.mu.Unlock()
+}
+
+func (s *Server) nowTime() time.Time {
+	if s != nil && s.auth != nil {
+		s.auth.mu.Lock()
+		fn := s.now
+		s.auth.mu.Unlock()
+		if fn != nil {
+			return fn().UTC()
+		}
+	}
+	return time.Now().UTC()
 }
 
 // SetStreamExpiryCheckIntervalForTest overrides how frequently open SSE streams check session expiry.
@@ -877,27 +892,33 @@ func groupModelsByProvider(models []provider.ModelSpec) []ModelGroup {
 }
 
 type ManagedAgentView struct {
-	ID              string
-	Name            string
-	State           string
-	Phase           string
-	StreamEpoch     string
-	LastStreamSeq   int64
-	Harness         string
-	PlacementBadge  string
-	IsRemote        bool
-	IsHeld          bool
-	HasError        bool
-	IsDegraded      bool
-	Blocked         bool
-	BlockedKind     string
-	EnvState        string
-	SnapshotPending bool
-	LastError       string
-	SnapshotID      string
-	SandboxID       string
-	TotalCostUSD    float64
-	Detail          store.AgentDetail
+	ID                 string
+	Name               string
+	State              string
+	Phase              string
+	StreamEpoch        string
+	LastStreamSeq      int64
+	Harness            string
+	PlacementBadge     string
+	IsRemote           bool
+	SleepTierBadge     string
+	SleepTierClass     string
+	SleepHeldMemory    string
+	SleepDemoting      bool
+	SleepDemoteSummary string
+	SleepTitle         string
+	IsHeld             bool
+	HasError           bool
+	IsDegraded         bool
+	Blocked            bool
+	BlockedKind        string
+	EnvState           string
+	SnapshotPending    bool
+	LastError          string
+	SnapshotID         string
+	SandboxID          string
+	TotalCostUSD       float64
+	Detail             store.AgentDetail
 }
 
 type indexViewData struct {
@@ -974,6 +995,12 @@ func (s *Server) buildManagedAgentView(d store.AgentDetail) ManagedAgentView {
 	sbID := ""
 	envState := ""
 	snapshotPending := false
+	sleepTierBadge := ""
+	sleepTierClass := ""
+	sleepHeldMemory := ""
+	sleepDemoting := false
+	sleepDemoteSummary := ""
+	sleepTitle := ""
 	blocked := d.Agent.Blocked
 	blockedKind := api.ScrubLogSecrets(strings.TrimSpace(d.Agent.BlockedKind))
 	hasErr := d.Agent.Blocked && (d.Agent.BlockedKind == "launch_failed" || d.Agent.BlockedKind == "untrusted_harness_config" || d.Agent.BlockedKind == "rollover_failed")
@@ -990,30 +1017,153 @@ func (s *Server) buildManagedAgentView(d store.AgentDetail) ManagedAgentView {
 		if d.Environment.State == "degraded" {
 			isDeg = true
 		}
+		sleepTierBadge, sleepTierClass, sleepHeldMemory, sleepDemoting, sleepDemoteSummary, sleepTitle = buildSleepBadgeView(*d.Environment, s.nowTime())
 	}
 	return ManagedAgentView{
-		ID:              d.Agent.ID,
-		Name:            name,
-		State:           string(d.Agent.State),
-		Phase:           string(phase),
-		StreamEpoch:     streamEpoch,
-		LastStreamSeq:   lastStreamSeq,
-		Harness:         d.Agent.Harness,
-		PlacementBadge:  badge,
-		IsRemote:        isRemote,
-		IsHeld:          d.Agent.State == store.AgentStateHeld || d.Hold != nil,
-		HasError:        hasErr,
-		IsDegraded:      isDeg,
-		Blocked:         blocked,
-		BlockedKind:     blockedKind,
-		EnvState:        envState,
-		SnapshotPending: snapshotPending,
-		LastError:       lastErr,
-		SnapshotID:      snapID,
-		SandboxID:       sbID,
-		TotalCostUSD:    d.Agent.TotalCostUSD,
-		Detail:          d,
+		ID:                 d.Agent.ID,
+		Name:               name,
+		State:              string(d.Agent.State),
+		Phase:              string(phase),
+		StreamEpoch:        streamEpoch,
+		LastStreamSeq:      lastStreamSeq,
+		Harness:            d.Agent.Harness,
+		PlacementBadge:     badge,
+		IsRemote:           isRemote,
+		SleepTierBadge:     sleepTierBadge,
+		SleepTierClass:     sleepTierClass,
+		SleepHeldMemory:    sleepHeldMemory,
+		SleepDemoting:      sleepDemoting,
+		SleepDemoteSummary: sleepDemoteSummary,
+		SleepTitle:         sleepTitle,
+		IsHeld:             d.Agent.State == store.AgentStateHeld || d.Hold != nil,
+		HasError:           hasErr,
+		IsDegraded:         isDeg,
+		Blocked:            blocked,
+		BlockedKind:        blockedKind,
+		EnvState:           envState,
+		SnapshotPending:    snapshotPending,
+		LastError:          lastErr,
+		SnapshotID:         snapID,
+		SandboxID:          sbID,
+		TotalCostUSD:       d.Agent.TotalCostUSD,
+		Detail:             d,
 	}
+}
+
+func formatSleepBytesUI(b int64) string {
+	if b <= 0 {
+		return "0 B"
+	}
+	const (
+		kib = 1024
+		mib = 1024 * kib
+		gib = 1024 * mib
+		tib = 1024 * gib
+	)
+	switch {
+	case b >= tib:
+		return fmt.Sprintf("%.1f TiB", float64(b)/float64(tib))
+	case b >= gib:
+		return fmt.Sprintf("%.1f GiB", float64(b)/float64(gib))
+	case b >= mib:
+		return fmt.Sprintf("%.1f MiB", float64(b)/float64(mib))
+	case b >= kib:
+		return fmt.Sprintf("%.1f KiB", float64(b)/float64(kib))
+	default:
+		return fmt.Sprintf("%d B", b)
+	}
+}
+
+func formatSleepElapsedUI(raw string, now time.Time) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	ts, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		ts, err = time.Parse(time.RFC3339, s)
+		if err != nil {
+			return ""
+		}
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	d := now.Sub(ts)
+	if d < 0 {
+		d = 0
+	}
+	switch {
+	case d < time.Minute:
+		return fmt.Sprintf("%ds", int(d.Seconds()))
+	case d < time.Hour:
+		return fmt.Sprintf("%dm", int(d.Minutes()))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("%dh", int(d.Hours()))
+	default:
+		return fmt.Sprintf("%dd", int(d.Hours()/24))
+	}
+}
+
+func buildSleepBadgeView(env store.Environment, now time.Time) (tierBadge, tierClass, heldMem string, demoting bool, demoteSummary, title string) {
+	tier := strings.TrimSpace(env.SleepTier)
+	dem := env.EffectiveDemotion()
+	if dem != nil && tier != "" && strings.TrimSpace(dem.TargetTier) != "" {
+		target := strings.TrimSpace(dem.TargetTier)
+		demoting = true
+		tierBadge = tier + "->" + target
+		tierClass = "amber"
+		var meta []string
+		if reason := api.ScrubLogSecrets(strings.TrimSpace(dem.Reason)); reason != "" {
+			meta = append(meta, reason)
+		}
+		if elapsed := formatSleepElapsedUI(dem.StartedAt, now); elapsed != "" {
+			meta = append(meta, elapsed)
+		}
+		if len(meta) > 0 {
+			demoteSummary = fmt.Sprintf("demoting -> %s (%s)", target, strings.Join(meta, ", "))
+		} else {
+			demoteSummary = "demoting -> " + target
+		}
+	} else if tier != "" {
+		tierBadge = tier
+		switch tier {
+		case "hot":
+			tierClass = "green"
+		case "warm":
+			tierClass = "accent"
+		default:
+			tierClass = ""
+		}
+	}
+	if env.HeldMemoryBytes > 0 {
+		heldMem = formatSleepBytesUI(env.HeldMemoryBytes)
+	}
+
+	var parts []string
+	if tierBadge != "" {
+		parts = append(parts, "tier="+tierBadge)
+	}
+	if gen := strings.TrimSpace(env.FilesystemGenerationID); gen != "" {
+		parts = append(parts, "gen="+gen)
+	}
+	if env.HeldMemoryBytes > 0 {
+		parts = append(parts, "mem="+heldMem)
+	}
+	if env.HeldDiskBytes > 0 {
+		parts = append(parts, "disk="+formatSleepBytesUI(env.HeldDiskBytes))
+	}
+	if pk := strings.TrimSpace(env.PlacementKey); pk != "" {
+		parts = append(parts, "placement="+pk)
+	}
+	if wp := strings.TrimSpace(env.LastWakePath); wp != "" {
+		parts = append(parts, "last_wake="+wp)
+	}
+	if dr := api.ScrubLogSecrets(strings.TrimSpace(env.DemotionReason)); dr != "" {
+		parts = append(parts, "demotion_reason="+dr)
+	}
+	title = strings.Join(parts, " | ")
+	return tierBadge, tierClass, heldMem, demoting, demoteSummary, title
 }
 
 // noticeLabel is the one-line chip summary for a notice.

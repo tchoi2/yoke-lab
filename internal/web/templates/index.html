@@ -1819,6 +1819,14 @@
         {{else if .ActiveAgent}}
           <span class="topbar-title" title="{{.ActiveAgent.Name}}">{{.ActiveAgent.Name}}</span>
           <span class="badge {{if .ActiveAgent.IsRemote}}accent{{end}}">[{{.ActiveAgent.PlacementBadge}}]</span>
+          {{- if .ActiveAgent.SleepTierBadge}}
+          <span class="badge {{.ActiveAgent.SleepTierClass}}" data-sleep-tier="{{.ActiveAgent.SleepTierBadge}}"{{if .ActiveAgent.SleepTitle}} title="{{.ActiveAgent.SleepTitle}}"{{end}}>{{.ActiveAgent.SleepTierBadge}}{{if .ActiveAgent.SleepHeldMemory}} {{.ActiveAgent.SleepHeldMemory}}{{end}}</span>
+          {{- else if .ActiveAgent.SleepHeldMemory}}
+          <span class="badge" data-sleep-memory="{{.ActiveAgent.SleepHeldMemory}}"{{if .ActiveAgent.SleepTitle}} title="{{.ActiveAgent.SleepTitle}}"{{end}}>{{.ActiveAgent.SleepHeldMemory}}</span>
+          {{- end}}
+          {{- if .ActiveAgent.SleepDemoteSummary}}
+          <span class="badge amber" data-sleep-demotion="in_progress">{{.ActiveAgent.SleepDemoteSummary}}</span>
+          {{- end}}
           <span class="badge {{if eq .ActiveAgent.Phase "active"}}green{{else if .ActiveAgent.HasError}}red{{else if or .ActiveAgent.IsDegraded .ActiveAgent.IsHeld .ActiveAgent.Blocked}}amber{{end}}" id="agent-phase-badge">{{if eq .ActiveAgent.Phase "degraded"}}Degraded{{else}}{{.ActiveAgent.Phase}}{{end}}</span>
           <span style="font-size:11.5px;color:var(--muted);white-space:nowrap;flex-shrink:0;">${{printf "%.4f" .ActiveAgent.TotalCostUSD}}</span>
         {{end}}
@@ -4971,6 +4979,14 @@
         </div>
         <div class="sess-row2">
           <span class="badge {{if .IsRemote}}accent{{end}}">[{{.PlacementBadge}}]</span>
+          {{- if .SleepTierBadge}}
+          <span class="badge {{.SleepTierClass}}" data-sleep-tier="{{.SleepTierBadge}}"{{if .SleepTitle}} title="{{.SleepTitle}}"{{end}}>{{.SleepTierBadge}}{{if .SleepHeldMemory}} {{.SleepHeldMemory}}{{end}}</span>
+          {{- else if .SleepHeldMemory}}
+          <span class="badge" data-sleep-memory="{{.SleepHeldMemory}}"{{if .SleepTitle}} title="{{.SleepTitle}}"{{end}}>{{.SleepHeldMemory}}</span>
+          {{- end}}
+          {{- if .SleepDemoteSummary}}
+          <span class="badge amber" data-sleep-demotion="in_progress">{{.SleepDemoteSummary}}</span>
+          {{- end}}
           <span>&bull; {{.Harness}}</span>
         </div>
       </a>

@@ -161,6 +161,7 @@ type Orchestrator struct {
 	orphanScanMu       sync.Mutex
 	ticks              atomic.Int64
 	reapPendingDirty   atomic.Bool
+	sleepMetrics       sleepMetrics
 
 	localRecMu       sync.Mutex
 	localRecQueue    map[string]*localRecoveryEntry

@@ -574,6 +574,30 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 				})
 			}
 		}
+		if ss := s.orch.SleepStatus(); ss != nil {
+			placements := make([]sessionmanager.SleepPlacementStatus, 0, len(ss.Placements))
+			for _, pl := range ss.Placements {
+				placements = append(placements, sessionmanager.SleepPlacementStatus{
+					PlacementKey:       pl.PlacementKey,
+					HotCount:           pl.HotCount,
+					HotHeldMemoryBytes: pl.HotHeldMemoryBytes,
+					HotCapBytes:        pl.HotCapBytes,
+				})
+			}
+			tiers := make([]string, len(ss.TiersEnabled))
+			copy(tiers, ss.TiersEnabled)
+			st.Sleep = &sessionmanager.SleepStatus{
+				TiersEnabled: tiers,
+				WakePaths: sessionmanager.SleepWakePathCounts{
+					HotWake:           ss.WakePaths.HotWake,
+					WarmWake:          ss.WakePaths.WarmWake,
+					ColdWake:          ss.WakePaths.ColdWake,
+					RehydrateFallback: ss.WakePaths.RehydrateFallback,
+					UncleanRecovered:  ss.WakePaths.UncleanRecovered,
+				},
+				Placements: placements,
+			}
+		}
 	}
 	// While the local I2 jail is unverified/unavailable the orchestrator still advertises
 	// I2 placement (launches are refused fail-closed); report the real state instead of a
@@ -2903,8 +2927,15 @@ func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, details)
 		return
 	}
+	ds := s.mgr.DaemonStore()
 	for i := range agents {
 		agents[i].BlockedPayloadJSON = redactPayloadJSON(agents[i].BlockedPayloadJSON)
+		if ds != nil {
+			if env, eerr := ds.GetAgentEnvironment(agents[i].ID); eerr == nil {
+				projected := redactEnvironmentForAPI(env)
+				agents[i].Environment = &projected
+			}
+		}
 	}
 	writeJSON(w, http.StatusOK, agents)
 }
@@ -3014,8 +3045,25 @@ func redactResolvedRefForAPI(res store.ResolvedRef) store.ResolvedRef {
 	return res
 }
 
+func redactEnvironmentForAPI(env store.Environment) store.Environment {
+	env.LastError = scrubLogSecrets(env.LastError)
+	env.WorkLostSummary = scrubLogSecrets(env.WorkLostSummary)
+	env.Demotion = env.ActiveDemotion()
+	if env.Demotion != nil {
+		env.Demotion.Reason = scrubLogSecrets(env.Demotion.Reason)
+	} else {
+		env.DemotionState = ""
+		env.DemotionTargetTier = ""
+		env.DemotionStartedAt = ""
+		env.DemotionGenerationID = ""
+		env.DemotionInProgressReason = ""
+	}
+	return env
+}
+
 func redactAgentDetailForAPI(d store.AgentDetail) store.AgentDetail {
 	d.Agent.BlockedPayloadJSON = redactPayloadJSON(d.Agent.BlockedPayloadJSON)
+	d.Agent.Environment = nil
 	d.WorkLostSummary = scrubLogSecrets(d.WorkLostSummary)
 	if d.Hold != nil {
 		h := *d.Hold
@@ -3023,9 +3071,7 @@ func redactAgentDetailForAPI(d store.AgentDetail) store.AgentDetail {
 		d.Hold = &h
 	}
 	if d.Environment != nil {
-		env := *d.Environment
-		env.LastError = scrubLogSecrets(env.LastError)
-		env.WorkLostSummary = scrubLogSecrets(env.WorkLostSummary)
+		env := redactEnvironmentForAPI(*d.Environment)
 		d.Environment = &env
 	}
 	if len(d.Tasks) > 0 {

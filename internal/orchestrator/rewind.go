@@ -1124,7 +1124,7 @@ func (o *Orchestrator) applyRemoteCodeRestoreLocked(
 			currentSnapVerifyDefinite bool
 		)
 		if persistedOnly {
-			pollEv, pollErr = entry.cfg.Provider.AttachSandbox(ctx, targetSbID, targetRef)
+			pollEv, pollErr = entry.cfg.Provider.AttachSandboxWithOptions(ctx, targetSbID, targetRef, attachOptionsForEnv(env))
 		} else {
 			pollEv, pollErr = entry.cfg.Provider.PollStatus(ctx, targetSbID)
 		}

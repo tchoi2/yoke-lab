@@ -1088,6 +1088,22 @@ func (p *Provider) DetachSandbox(sandboxID string) bool {
 	return existed
 }
 
+// AttachOptions configures how AttachSandboxWithOptions seeds a tracked sandbox
+// entry from Zone 1's own persisted environment state.
+type AttachOptions struct {
+	EgressProfile string
+	// PersistedSuspended reports Zone 1's persisted knowledge that the
+	// environment is suspended (for example env.State == "suspended" or an
+	// active sleep record). When true, Attach seeds the sticky suspended flag
+	// to true even if the driver reports StateUnknown or a stale StateRunning
+	// on the initial status poll, so a stale or misbehaving driver cannot
+	// bypass suspended-RPC protection on Attach.
+	PersistedSuspended bool
+	// PersistedSleepTier optionally seeds SleepTier when PersistedSuspended is
+	// true and the driver omits sleep_tier on the initial status poll.
+	PersistedSleepTier string
+}
+
 // AttachSandbox queries authoritative sandbox.status for an existing/detached sandboxID
 // and, if the sandbox is alive (running, suspended, or creating), registers it for Zone 1
 // tracking and C2 Executor vending so a newly elected leader can snapshot or supervise it.
@@ -1099,6 +1115,16 @@ func (p *Provider) AttachSandbox(ctx context.Context, sandboxID, remoteRef strin
 // sandboxID, verifying live egress readback against egressProfile when non-empty. If an
 // egress mismatch is reported, it does NOT register the sandbox for reuse.
 func (p *Provider) AttachSandboxWithProfile(ctx context.Context, sandboxID, remoteRef, egressProfile string) (StateEvent, error) {
+	return p.AttachSandboxWithOptions(ctx, sandboxID, remoteRef, AttachOptions{
+		EgressProfile: egressProfile,
+	})
+}
+
+// AttachSandboxWithOptions queries authoritative sandbox.status for an existing/detached
+// sandboxID and seeds the tracked entry's sticky suspended flag from both the driver's
+// observed state and Zone 1's persisted environment state (opts.PersistedSuspended).
+// If an egress mismatch is reported, it does NOT register the sandbox for reuse.
+func (p *Provider) AttachSandboxWithOptions(ctx context.Context, sandboxID, remoteRef string, opts AttachOptions) (StateEvent, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1109,7 +1135,7 @@ func (p *Provider) AttachSandboxWithProfile(ctx context.Context, sandboxID, remo
 	if _, err := p.Connect(ctx); err != nil {
 		return StateEvent{}, err
 	}
-	ev, err := p.pollStatus(ctx, sandboxID, remoteRef, egressProfile)
+	ev, err := p.pollStatus(ctx, sandboxID, remoteRef, opts.EgressProfile)
 	if err != nil {
 		return ev, err
 	}
@@ -1118,10 +1144,15 @@ func (p *Provider) AttachSandboxWithProfile(ctx context.Context, sandboxID, remo
 	}
 	switch ev.State {
 	case sandboxdriver.StateRunning, sandboxdriver.StateSuspended:
+	case sandboxdriver.StateUnknown:
+		if !opts.PersistedSuspended {
+			return ev, nil
+		}
 	default:
 		return ev, nil
 	}
 
+	persistedTier := strings.TrimSpace(opts.PersistedSleepTier)
 	p.mu.Lock()
 	if p.unhealthy || p.closed {
 		p.mu.Unlock()
@@ -1131,10 +1162,12 @@ func (p *Provider) AttachSandboxWithProfile(ctx context.Context, sandboxID, remo
 		if ev.EffectiveEgress != nil {
 			existing.instance.EffectiveEgress = cloneEffectiveEgress(ev.EffectiveEgress)
 		}
-		if ev.State == sandboxdriver.StateSuspended {
+		if ev.State == sandboxdriver.StateSuspended || opts.PersistedSuspended {
 			existing.suspended = true
 			if ev.SleepTier != "" {
 				existing.instance.SleepTier = ev.SleepTier
+			} else if existing.instance.SleepTier == "" && persistedTier != "" {
+				existing.instance.SleepTier = persistedTier
 			}
 		} else if ev.State == sandboxdriver.StateRunning && (ev.EffectiveEgress == nil || !ev.EffectiveEgress.Mismatch) {
 			existing.suspended = false
@@ -1148,6 +1181,11 @@ func (p *Provider) AttachSandboxWithProfile(ctx context.Context, sandboxID, remo
 	if realizedRank < minRank {
 		realizedRank = minRank
 	}
+	seededSuspended := ev.State == sandboxdriver.StateSuspended || opts.PersistedSuspended
+	sleepTier := ev.SleepTier
+	if seededSuspended && sleepTier == "" {
+		sleepTier = persistedTier
+	}
 	pollCtx, pollCancel := context.WithCancel(context.Background())
 	ts := &trackedSandbox{
 		instance: SandboxInstance{
@@ -1155,11 +1193,11 @@ func (p *Provider) AttachSandboxWithProfile(ctx context.Context, sandboxID, remo
 			RemoteRef:         strings.TrimSpace(remoteRef),
 			RealizedIsolation: p.maxIsolation,
 			State:             ev.State,
-			SleepTier:         ev.SleepTier,
+			SleepTier:         sleepTier,
 			CreatedAt:         time.Now().UTC(),
 			EffectiveEgress:   cloneEffectiveEgress(ev.EffectiveEgress),
 		},
-		suspended:       ev.State == sandboxdriver.StateSuspended,
+		suspended:       seededSuspended,
 		requiredMinRank: minRank,
 		realizedRank:    realizedRank,
 		pollCancel:      pollCancel,

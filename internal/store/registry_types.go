@@ -135,39 +135,40 @@ const (
 )
 
 type Agent struct {
-	ID                      string     `json:"id"`
-	Name                    string     `json:"name"`
-	Kind                    string     `json:"kind"`
-	SpecRef                 string     `json:"spec_ref,omitempty"`
-	SpecPin                 string     `json:"spec_pin,omitempty"`
-	Charter                 string     `json:"charter,omitempty"`
-	FoundingTaskID          string     `json:"founding_task_id,omitempty"`
-	ActiveSessionID         string     `json:"active_session_id,omitempty"`
-	Harness                 string     `json:"harness"`
-	Origin                  string     `json:"origin"`
-	OwnerPrincipal          string     `json:"owner_principal,omitempty"`
-	Visibility              string     `json:"visibility,omitempty"`
-	StateSource             string     `json:"state_source"`
-	State                   AgentState `json:"state"`
-	Blocked                 bool       `json:"blocked"`
-	BlockedKind             string     `json:"blocked_kind,omitempty"`
-	BlockedPayloadJSON      string     `json:"blocked_payload_json,omitempty"`
-	BlockedAt               string     `json:"blocked_at,omitempty"`
-	IdleWarmUntil           string     `json:"idle_warm_until,omitempty"`
-	Depth                   int        `json:"depth,omitempty"`
-	BudgetUSD               float64    `json:"budget_usd,omitempty"`
-	AllocatedChildBudgetUSD float64    `json:"allocated_child_budget_usd,omitempty"`
-	TotalCostUSD            float64    `json:"total_cost_usd"`
-	CostCapacityBilled      bool       `json:"cost_capacity_billed,omitempty"`
-	CostCapacityModels      []string   `json:"cost_capacity_models,omitempty"`
-	CostUntracked           bool       `json:"cost_untracked,omitempty"`
-	CostUntrackedModels     []string   `json:"cost_untracked_models,omitempty"`
-	PendingRolloverMode     string     `json:"pending_rollover_mode,omitempty"`
-	PendingRolloverHarness  string     `json:"pending_rollover_harness,omitempty"`
-	PendingRolloverReason   string     `json:"pending_rollover_reason,omitempty"`
-	CreatedAt               string     `json:"created_at"`
-	UpdatedAt               string     `json:"updated_at"`
-	RetiredAt               string     `json:"retired_at,omitempty"`
+	ID                      string       `json:"id"`
+	Name                    string       `json:"name"`
+	Kind                    string       `json:"kind"`
+	SpecRef                 string       `json:"spec_ref,omitempty"`
+	SpecPin                 string       `json:"spec_pin,omitempty"`
+	Charter                 string       `json:"charter,omitempty"`
+	FoundingTaskID          string       `json:"founding_task_id,omitempty"`
+	ActiveSessionID         string       `json:"active_session_id,omitempty"`
+	Harness                 string       `json:"harness"`
+	Origin                  string       `json:"origin"`
+	OwnerPrincipal          string       `json:"owner_principal,omitempty"`
+	Visibility              string       `json:"visibility,omitempty"`
+	StateSource             string       `json:"state_source"`
+	State                   AgentState   `json:"state"`
+	Blocked                 bool         `json:"blocked"`
+	BlockedKind             string       `json:"blocked_kind,omitempty"`
+	BlockedPayloadJSON      string       `json:"blocked_payload_json,omitempty"`
+	BlockedAt               string       `json:"blocked_at,omitempty"`
+	IdleWarmUntil           string       `json:"idle_warm_until,omitempty"`
+	Depth                   int          `json:"depth,omitempty"`
+	BudgetUSD               float64      `json:"budget_usd,omitempty"`
+	AllocatedChildBudgetUSD float64      `json:"allocated_child_budget_usd,omitempty"`
+	TotalCostUSD            float64      `json:"total_cost_usd"`
+	CostCapacityBilled      bool         `json:"cost_capacity_billed,omitempty"`
+	CostCapacityModels      []string     `json:"cost_capacity_models,omitempty"`
+	CostUntracked           bool         `json:"cost_untracked,omitempty"`
+	CostUntrackedModels     []string     `json:"cost_untracked_models,omitempty"`
+	PendingRolloverMode     string       `json:"pending_rollover_mode,omitempty"`
+	PendingRolloverHarness  string       `json:"pending_rollover_harness,omitempty"`
+	PendingRolloverReason   string       `json:"pending_rollover_reason,omitempty"`
+	CreatedAt               string       `json:"created_at"`
+	UpdatedAt               string       `json:"updated_at"`
+	RetiredAt               string       `json:"retired_at,omitempty"`
+	Environment             *Environment `json:"environment,omitempty"`
 }
 
 type AgentFilter struct {
@@ -416,12 +417,22 @@ type Environment struct {
 	// commit. It only counts while DemotionGenerationID equals
 	// FilesystemGenerationID (generations are never reused, so a leftover marker
 	// from an earlier generation never reads as live); see Demoting.
-	DemotionState            string `json:"demotion_state,omitempty"`
-	DemotionTargetTier       string `json:"demotion_target_tier,omitempty"`
-	DemotionStartedAt        string `json:"demotion_started_at,omitempty"`
-	DemotionGenerationID     string `json:"demotion_generation_id,omitempty"`
-	DemotionInProgressReason string `json:"demotion_in_progress_reason,omitempty"`
-	SleepFallbackReason      string `json:"sleep_fallback_reason,omitempty"`
+	DemotionState            string               `json:"demotion_state,omitempty"`
+	DemotionTargetTier       string               `json:"demotion_target_tier,omitempty"`
+	DemotionStartedAt        string               `json:"demotion_started_at,omitempty"`
+	DemotionGenerationID     string               `json:"demotion_generation_id,omitempty"`
+	DemotionInProgressReason string               `json:"demotion_in_progress_reason,omitempty"`
+	Demotion                 *EnvironmentDemotion `json:"demotion,omitempty"`
+	SleepFallbackReason      string               `json:"sleep_fallback_reason,omitempty"`
+}
+
+// EnvironmentDemotion is the read-only API projection of an in-progress sleep
+// demotion on Environment (present only while Environment.Demoting() is true).
+type EnvironmentDemotion struct {
+	State      string `json:"state"`
+	TargetTier string `json:"target_tier"`
+	Reason     string `json:"reason,omitempty"`
+	StartedAt  string `json:"started_at,omitempty"`
 }
 
 // RemoteAgentEnvironment pairs a non-retired remote-placed Agent with its active Environment.

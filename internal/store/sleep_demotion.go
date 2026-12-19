@@ -43,6 +43,30 @@ func (e Environment) Demoting() bool {
 		e.DemotionGenerationID == e.FilesystemGenerationID
 }
 
+// ActiveDemotion returns the projected in-progress demotion view when e.Demoting()
+// is true, or nil when no live demotion is in progress.
+func (e Environment) ActiveDemotion() *EnvironmentDemotion {
+	if !e.Demoting() {
+		return nil
+	}
+	return &EnvironmentDemotion{
+		State:      e.DemotionState,
+		TargetTier: e.DemotionTargetTier,
+		Reason:     e.DemotionInProgressReason,
+		StartedAt:  e.DemotionStartedAt,
+	}
+}
+
+// EffectiveDemotion returns the active in-progress demotion projection from
+// either the pre-projected Demotion wire field or the persisted flat columns.
+func (e Environment) EffectiveDemotion() *EnvironmentDemotion {
+	if e.Demotion != nil && e.Demotion.State == DemotionStateInProgress {
+		cp := *e.Demotion
+		return &cp
+	}
+	return e.ActiveDemotion()
+}
+
 // DemotionExpired reports whether a live in_progress marker has passed its
 // lease (demotion_started_at + lease <= now). A missing or unparseable
 // demotion_started_at on a live marker is treated as expired so a crashed or

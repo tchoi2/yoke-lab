@@ -251,6 +251,30 @@ func writeStatusText(w io.Writer, st sessionmanager.ManagerStatus) {
 			fmt.Fprintln(w, line)
 		}
 	}
+	if st.Sleep != nil {
+		fmt.Fprintln(w, "Sleep:")
+		tiers := "none"
+		if len(st.Sleep.TiersEnabled) > 0 {
+			tiers = strings.Join(st.Sleep.TiersEnabled, ", ")
+		}
+		fmt.Fprintf(w, "  Tiers enabled: %s\n", sanitizeForTerminal(tiers))
+		wp := st.Sleep.WakePaths
+		fmt.Fprintf(w, "  Wake paths:    hot_wake=%d warm_wake=%d cold_wake=%d rehydrate_fallback=%d unclean_recovered=%d\n",
+			wp.HotWake, wp.WarmWake, wp.ColdWake, wp.RehydrateFallback, wp.UncleanRecovered)
+		if len(st.Sleep.Placements) == 0 {
+			fmt.Fprintln(w, "  Placements:    none")
+		} else {
+			fmt.Fprintln(w, "  Placements:")
+			for _, pl := range st.Sleep.Placements {
+				capStr := "none"
+				if pl.HotCapBytes > 0 {
+					capStr = formatSleepBytes(pl.HotCapBytes)
+				}
+				fmt.Fprintf(w, "    %s: hot_count=%d held_memory=%s cap=%s\n",
+					sanitizeForTerminal(pl.PlacementKey), pl.HotCount, formatSleepBytes(pl.HotHeldMemoryBytes), capStr)
+			}
+		}
+	}
 	if len(st.ReapPendingEnvironments) > 0 {
 		fmt.Fprintf(w, "Reap-pending environments (%d):\n", len(st.ReapPendingEnvironments))
 		for _, rp := range st.ReapPendingEnvironments {

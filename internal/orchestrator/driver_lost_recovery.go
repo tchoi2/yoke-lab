@@ -357,7 +357,7 @@ func (o *Orchestrator) recoverDriverLostSnapshotLocked(parent context.Context, f
 	o.mu.Unlock()
 	prov.DetachSandbox(persistedID)
 
-	statusEv, perr := prov.AttachSandboxWithProfile(ctx, persistedID, persistedRef, env.EgressProfile)
+	statusEv, perr := prov.AttachSandboxWithOptions(ctx, persistedID, persistedRef, attachOptionsForEnv(env))
 	if perr != nil {
 		prov.DetachSandbox(persistedID)
 		if isTypedSandboxNotFound(perr) {

@@ -54,8 +54,48 @@ func parsePositionalAndFlags(fs *flag.FlagSet, args []string) (string, error) {
 	return "", nil
 }
 
+func formatAgentTierCell(env *store.Environment) string {
+	if env == nil {
+		return "-"
+	}
+	tier := strings.TrimSpace(env.SleepTier)
+	if dem := env.EffectiveDemotion(); dem != nil && tier != "" {
+		if target := strings.TrimSpace(dem.TargetTier); target != "" {
+			return tier + "->" + target
+		}
+	}
+	if tier != "" {
+		return tier
+	}
+	return "-"
+}
+
+func formatSleepBytes(b int64) string {
+	if b <= 0 {
+		return "0 B"
+	}
+	const (
+		kib = 1024
+		mib = 1024 * kib
+		gib = 1024 * mib
+		tib = 1024 * gib
+	)
+	switch {
+	case b >= tib:
+		return fmt.Sprintf("%.1f TiB", float64(b)/float64(tib))
+	case b >= gib:
+		return fmt.Sprintf("%.1f GiB", float64(b)/float64(gib))
+	case b >= mib:
+		return fmt.Sprintf("%.1f MiB", float64(b)/float64(mib))
+	case b >= kib:
+		return fmt.Sprintf("%.1f KiB", float64(b)/float64(kib))
+	default:
+		return fmt.Sprintf("%d B", b)
+	}
+}
+
 func writeAgentsTable(w io.Writer, agents []store.Agent) {
-	fmt.Fprintf(w, "%-22s %-9s %-11s %-10s %-10s %-11s %-10s %s\n", "ID", "ORIGIN", "SOURCE", "KIND", "STATE", "HARNESS", "COST", "NAME")
+	fmt.Fprintf(w, "%-22s %-9s %-11s %-10s %-10s %-11s %-11s %-10s %s\n", "ID", "ORIGIN", "SOURCE", "KIND", "STATE", "TIER", "HARNESS", "COST", "NAME")
 	for _, a := range agents {
 		origin := a.Origin
 		if origin == "" {
@@ -65,7 +105,8 @@ func writeAgentsTable(w io.Writer, agents []store.Agent) {
 		if source == "" {
 			source = store.StateSourceSupervised
 		}
-		fmt.Fprintf(w, "%-22s %-9s %-11s %-10s %-10s %-11s $%-9.4f %s\n", a.ID, origin, source, a.Kind, a.State, a.Harness, a.TotalCostUSD, sanitizeForTerminal(a.Name))
+		tier := formatAgentTierCell(a.Environment)
+		fmt.Fprintf(w, "%-22s %-9s %-11s %-10s %-10s %-11s %-11s $%-9.4f %s\n", a.ID, origin, source, a.Kind, a.State, sanitizeForTerminal(tier), a.Harness, a.TotalCostUSD, sanitizeForTerminal(a.Name))
 	}
 }
 
@@ -398,6 +439,49 @@ func writeAgentInspectWithOptions(w io.Writer, d store.AgentDetail, opts agentIn
 					}
 					fmt.Fprintf(w, "  Repo ref:      %s\n", sanitizeForTerminal(repoRef))
 				}
+			}
+			dem := env.EffectiveDemotion()
+			if tier := strings.TrimSpace(env.SleepTier); tier != "" {
+				tierLabel := tier
+				if dem != nil && strings.TrimSpace(dem.TargetTier) != "" {
+					tierLabel = tier + "->" + strings.TrimSpace(dem.TargetTier)
+				}
+				fmt.Fprintf(w, "  Sleep tier:    %s\n", sanitizeForTerminal(tierLabel))
+			}
+			if gen := strings.TrimSpace(env.FilesystemGenerationID); gen != "" {
+				fmt.Fprintf(w, "  Generation:    %s\n", sanitizeForTerminal(gen))
+			}
+			if env.HeldMemoryBytes > 0 {
+				fmt.Fprintf(w, "  Held memory:   %s\n", formatSleepBytes(env.HeldMemoryBytes))
+			}
+			if env.HeldDiskBytes > 0 {
+				fmt.Fprintf(w, "  Held disk:     %s\n", formatSleepBytes(env.HeldDiskBytes))
+			}
+			if pk := strings.TrimSpace(env.PlacementKey); pk != "" {
+				fmt.Fprintf(w, "  Placement key: %s\n", sanitizeForTerminal(pk))
+			}
+			if wp := strings.TrimSpace(env.LastWakePath); wp != "" {
+				fmt.Fprintf(w, "  Last wake:     %s\n", sanitizeForTerminal(wp))
+			}
+			if dr := strings.TrimSpace(env.DemotionReason); dr != "" {
+				fmt.Fprintf(w, "  Demotion reason: %s\n", sanitizeForTerminal(dr))
+			}
+			if dem != nil {
+				demLine := sanitizeForTerminal(dem.State)
+				if target := strings.TrimSpace(dem.TargetTier); target != "" {
+					demLine += " -> " + sanitizeForTerminal(target)
+				}
+				var meta []string
+				if reason := strings.TrimSpace(dem.Reason); reason != "" {
+					meta = append(meta, "reason="+sanitizeForTerminal(reason))
+				}
+				if elapsed := formatAgeDuration(dem.StartedAt, now); elapsed != "" {
+					meta = append(meta, "elapsed="+elapsed)
+				}
+				if len(meta) > 0 {
+					demLine += " (" + strings.Join(meta, ", ") + ")"
+				}
+				fmt.Fprintf(w, "  Demotion:      %s\n", demLine)
 			}
 			if env.State == "degraded" && opts.Verbose {
 				degradedAt := env.DegradedSince
@@ -1529,7 +1613,7 @@ func cmdAgents(args []string) error {
 		writeAgentTree(os.Stdout, tree, "", true, true)
 		return nil
 
-	case "inspect":
+	case "inspect", "show":
 		pos, flagArgs := splitPositionalAndFlags(args[1:], map[string]bool{"json": true, "verbose": true, "v": true})
 		fs := flag.NewFlagSet("agents inspect", flag.ContinueOnError)
 		verbose := fs.Bool("verbose", false, "Show full internal IDs, full commit OIDs, and RFC3339 timestamps")
@@ -1543,7 +1627,7 @@ func cmdAgents(args []string) error {
 			target = strings.TrimSpace(pos[0])
 		}
 		if target == "" {
-			return fmt.Errorf("usage: yoke agents inspect <id|ref> [--verbose] [--json]")
+			return fmt.Errorf("usage: yoke agents inspect|show <id|ref> [--verbose] [--json]")
 		}
 		agentID := target
 		var detail store.AgentDetail
@@ -1662,7 +1746,7 @@ func cmdAgents(args []string) error {
 		}
 
 	default:
-		return fmt.Errorf("unknown agents subcommand %q (expected ls|spawn|send|steer|wake|interrupt|logs|diff|promote|rewind|attach|shell|exec|open|tree|inspect|register|update|retire|tag|link)", args[0])
+		return fmt.Errorf("unknown agents subcommand %q (expected ls|spawn|send|steer|wake|interrupt|logs|diff|promote|rewind|attach|shell|exec|open|tree|inspect|show|register|update|retire|tag|link)", args[0])
 	}
 }
 

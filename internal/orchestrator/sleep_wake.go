@@ -1167,6 +1167,7 @@ func (o *Orchestrator) sleepFallbackBeforeDestroy(agentID string) error {
 }
 
 func (o *Orchestrator) emitSleepWakeEvent(agt store.Agent, sandboxID string, out sleepWakeOutcome) {
+	o.sleepMetrics.recordWakePath(out.decision.Path)
 	payload := map[string]any{
 		"sandbox_id":               sandboxID,
 		"sleep_tier":               out.tier,
