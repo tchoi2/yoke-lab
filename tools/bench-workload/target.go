@@ -21,15 +21,43 @@ import (
 
 const mirrorVirtualHost = "mirror.yoke.internal"
 
-// SessionConfig configures a single sandbox session created for one (repo, rep) execution.
+var globalSessionSeq atomic.Uint64
+
+// SessionConfig configures a single sandbox session created for one (repo, rep, worker) execution.
 type SessionConfig struct {
-	RepoID  string
-	Rep     int
-	Toggles ToggleSet
-	ROPaths []string
+	Repo        RepoEntry
+	RepoID      string
+	Rep         int
+	WorkerIndex int
+	Toggles     ToggleSet
+	ROPaths     []string
+	HomeDir     string
 }
 
-// Target represents a benchmark execution backend ("fake" or "bwrap").
+// SleepWakeSample records one PH2 suspend + resume + first-exec wake cycle.
+type SleepWakeSample struct {
+	Tier              string
+	ResumedFromTier   string
+	SuspendMS         float64
+	ResumeMS          float64
+	FirstExecMS       float64
+	TotalWakeMS       float64
+	HeldMemoryBytes   int64
+	HeldDiskBytes     int64
+	PlacementKey      string
+	StandbySlotUsed   *bool
+	GenerationMatched bool
+}
+
+// CredProbeResult is the JSON object emitted by the in-sandbox PH10 credential probe.
+type CredProbeResult struct {
+	Status           int     `json:"status"`
+	Bytes            int64   `json:"bytes"`
+	TotalMS          float64 `json:"total_ms"`
+	LeakedCredential bool    `json:"leaked_credential"`
+}
+
+// Target represents a benchmark execution backend ("fake", "bwrap", or "driver").
 type Target interface {
 	Name() string
 	DriverInfo() DriverInfo
@@ -44,11 +72,17 @@ type SandboxSession interface {
 	HomeDir() string
 	HostWorkDir() string
 	MirrorBaseURL() string
+	ReferenceGitBarePath(repoID string) string
 	PH1WallMS() float64
 	PH1ExecMS() float64
+	SupportsModelCall() (bool, string)
 	ExecModelCall(ctx context.Context, fixture string, timeout time.Duration) (ModelProbeResult, time.Duration, time.Duration, error)
+	SupportsCredCall() (bool, string)
+	ExecCredCall(ctx context.Context, route string, timeout time.Duration) (CredProbeResult, time.Duration, time.Duration, error)
+	ExecSleepWake(ctx context.Context, tier string, timeout time.Duration) (SleepWakeSample, error)
+	MeasureWorkspaceDiskBytes(ctx context.Context) int64
 	ResetPhaseMetrics()
-	SnapshotPhaseMetrics() (netIn, netOut, guestPeakRSS, hostPeakRSS int64)
+	SnapshotPhaseMetrics(ctx context.Context) (netIn, netOut, guestPeakRSS, hostPeakRSS int64)
 	Close(ctx context.Context) error
 }
 
@@ -57,18 +91,20 @@ type SandboxSession interface {
 type fakeTarget struct {
 	driverBin     string
 	tempDriverBin string
+	driverArgs    []string
 	client        *sandboxdriver.Client
 	driverInfo    DriverInfo
 	mirrorServer  *MirrorServer
 	fakeModel     *FakeModelServer
 	gatewayBroker *broker.EgressBroker
+	credCallURL   string
 	extraBinPath  string
 }
 
 // NewFakeTarget launches the fake sandbox driver over pkg/sandboxdriver.Client
 // (building ./cmd/yoke-fake-sandbox-driver into a temp binary if driverBin is empty)
 // and completes driver.handshake.
-func NewFakeTarget(ctx context.Context, driverBin string, ms *MirrorServer, fm *FakeModelServer, gw *broker.EgressBroker) (Target, error) {
+func NewFakeTarget(ctx context.Context, driverBin string, driverArgs []string, credCallURL string, ms *MirrorServer, fm *FakeModelServer, gw *broker.EgressBroker) (Target, error) {
 	var tempBin string
 	bin := strings.TrimSpace(driverBin)
 	if bin == "" {
@@ -81,7 +117,7 @@ func NewFakeTarget(ctx context.Context, driverBin string, ms *MirrorServer, fm *
 	}
 
 	// Ensure PATH passed to driver subprocess includes discovered host toolchain dirs
-	// (go, uv, ruff) so fake-driver commands find the exact same toolchain as bwrap.
+	// (go, uv, ruff, node, pnpm, cargo) so fake-driver commands find the same toolchains.
 	_, extraBins, _ := DiscoverHostToolchains()
 	extraPath := os.Getenv("PATH")
 	if len(extraBins) > 0 {
@@ -90,10 +126,11 @@ func NewFakeTarget(ctx context.Context, driverBin string, ms *MirrorServer, fm *
 
 	client, err := sandboxdriver.StartClient(ctx, sandboxdriver.ClientConfig{
 		Command:          bin,
+		Args:             append([]string(nil), driverArgs...),
 		Env:              []string{"PATH=" + extraPath},
 		DisableKeepalive: true,
 		ClientName:       "yoke-bench-workload",
-		ClientVersion:    "p0",
+		ClientVersion:    "p1",
 	})
 	if err != nil {
 		if tempBin != "" {
@@ -111,6 +148,23 @@ func NewFakeTarget(ctx context.Context, driverBin string, ms *MirrorServer, fm *
 		return nil, fmt.Errorf("driver.handshake: %w", err)
 	}
 
+	info := driverInfoFromHandshake(hs, "", "controlled", "")
+
+	return &fakeTarget{
+		driverBin:     bin,
+		tempDriverBin: tempBin,
+		driverArgs:    append([]string(nil), driverArgs...),
+		client:        client,
+		driverInfo:    info,
+		mirrorServer:  ms,
+		fakeModel:     fm,
+		gatewayBroker: gw,
+		credCallURL:   strings.TrimSpace(credCallURL),
+		extraBinPath:  extraPath,
+	}, nil
+}
+
+func driverInfoFromHandshake(hs sandboxdriver.HandshakeResp, imageRef, nodeContention, nodeLoadSample string) DriverInfo {
 	iso, _ := sandboxdriver.MaxIsolationLevel(hs.IsolationLevels)
 	if iso == "" {
 		iso = "I1"
@@ -121,8 +175,7 @@ func NewFakeTarget(ctx context.Context, driverBin string, ms *MirrorServer, fm *
 			sleepTiers = append(sleepTiers, st.Tier)
 		}
 	}
-
-	info := DriverInfo{
+	return DriverInfo{
 		Name:      hs.Name,
 		Version:   hs.DriverVersion,
 		Protocol:  hs.ProtocolVersion,
@@ -132,18 +185,10 @@ func NewFakeTarget(ctx context.Context, driverBin string, ms *MirrorServer, fm *
 			EgressCredentialInjection: hs.Capabilities.EgressCredentialInjection,
 			SleepTiers:                sleepTiers,
 		},
+		ImageRef:       strings.TrimSpace(imageRef),
+		NodeContention: nodeContention,
+		NodeLoadSample: strings.TrimSpace(nodeLoadSample),
 	}
-
-	return &fakeTarget{
-		driverBin:     bin,
-		tempDriverBin: tempBin,
-		client:        client,
-		driverInfo:    info,
-		mirrorServer:  ms,
-		fakeModel:     fm,
-		gatewayBroker: gw,
-		extraBinPath:  extraPath,
-	}, nil
 }
 
 func buildFakeDriverBinary(ctx context.Context) (string, error) {
@@ -168,11 +213,28 @@ func (t *fakeTarget) NewSession(ctx context.Context, cfg SessionConfig) (Sandbox
 	if err != nil {
 		return nil, err
 	}
+	vcpus := max(1, limits.MaxCPUPercent/100)
+	vcpuStr := fmt.Sprintf("%d", vcpus)
+	seq := globalSessionSeq.Add(1)
+
+	envMap := map[string]string{
+		"PATH":              t.extraBinPath,
+		"GOTOOLCHAIN":       "local",
+		"GOMAXPROCS":        vcpuStr,
+		"CARGO_BUILD_JOBS":  vcpuStr,
+		"RAYON_NUM_THREADS": vcpuStr,
+		"UV_CONCURRENCY":    vcpuStr,
+		"TZ":                "UTC",
+		"LANG":              "C.UTF-8",
+	}
+	if cfg.Toggles.Image == "bare" {
+		envMap["PATH"] = "/usr/local/bin:/usr/bin:/bin"
+	}
 
 	// PH1: wall time from sandbox.create through first exec.run(["true"]) returning exit 0.
 	ph1Start := time.Now()
 	createResp, err := t.client.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{
-		SandboxID:    fmt.Sprintf("bench-%s-r%d-%d", cfg.RepoID, cfg.Rep, time.Now().UnixNano()),
+		SandboxID:    fmt.Sprintf("bench-%s-r%d-w%d-%d", cfg.RepoID, cfg.Rep, cfg.WorkerIndex, seq),
 		MinIsolation: t.driverInfo.Isolation,
 		Limits: sandboxdriver.ResourceLimits{
 			MaxPIDs:          limits.MaxPIDs,
@@ -181,11 +243,7 @@ func (t *fakeTarget) NewSession(ctx context.Context, cfg SessionConfig) (Sandbox
 			MaxFileSizeBytes: limits.MaxFileSizeBytes,
 			TmpfsSizeBytes:   limits.TmpfsSizeBytes,
 		},
-		Env: map[string]string{
-			"PATH":        t.extraBinPath,
-			"GOTOOLCHAIN": "local",
-			"GOMAXPROCS":  fmt.Sprintf("%d", max(1, limits.MaxCPUPercent/100)),
-		},
+		Env: envMap,
 		Labels: map[string]string{
 			"bench_repo": cfg.RepoID,
 		},
@@ -280,8 +338,22 @@ func (s *fakeSession) WorkDir() string                      { return s.workDir }
 func (s *fakeSession) HomeDir() string                      { return s.homeDir }
 func (s *fakeSession) HostWorkDir() string                  { return s.hostWorkDir }
 func (s *fakeSession) MirrorBaseURL() string                { return s.target.mirrorServer.URL() }
-func (s *fakeSession) PH1WallMS() float64                   { return s.ph1WallMS }
-func (s *fakeSession) PH1ExecMS() float64                   { return s.ph1ExecMS }
+func (s *fakeSession) ReferenceGitBarePath(repoID string) string {
+	return MirrorGitBarePath(s.target.mirrorServer.MirrorDir(), repoID)
+}
+func (s *fakeSession) PH1WallMS() float64                { return s.ph1WallMS }
+func (s *fakeSession) PH1ExecMS() float64                { return s.ph1ExecMS }
+func (s *fakeSession) SupportsModelCall() (bool, string) { return true, "" }
+
+func (s *fakeSession) SupportsCredCall() (bool, string) {
+	if !s.target.driverInfo.Capabilities.EgressCredentialInjection {
+		return false, "driver does not advertise egress_credential_injection"
+	}
+	if s.target.credCallURL == "" {
+		return false, "no --cred-call-url configured"
+	}
+	return true, ""
+}
 
 func (s *fakeSession) ResetPhaseMetrics() {
 	s.baseMirrorIn = s.target.mirrorServer.BytesIn()
@@ -296,7 +368,7 @@ func (s *fakeSession) ResetPhaseMetrics() {
 	}
 }
 
-func (s *fakeSession) SnapshotPhaseMetrics() (netIn, netOut, guestPeakRSS, hostPeakRSS int64) {
+func (s *fakeSession) SnapshotPhaseMetrics(_ context.Context) (netIn, netOut, guestPeakRSS, hostPeakRSS int64) {
 	netIn = (s.target.mirrorServer.BytesIn() - s.baseMirrorIn) + (s.target.gatewayBroker.BytesIn() - s.baseGWIn)
 	netOut = (s.target.mirrorServer.BytesOut() - s.baseMirrorOut) + (s.target.gatewayBroker.BytesOut() - s.baseGWOut)
 	if pid := s.target.client.PID(); pid > 0 {
@@ -308,6 +380,13 @@ func (s *fakeSession) SnapshotPhaseMetrics() (netIn, netOut, guestPeakRSS, hostP
 	_, selfHWM := ReadProcessRSSBytes(os.Getpid())
 	hostPeakRSS = selfHWM
 	return netIn, netOut, guestPeakRSS, hostPeakRSS
+}
+
+func (s *fakeSession) MeasureWorkspaceDiskBytes(_ context.Context) int64 {
+	if s.hostWorkDir != "" {
+		return DirSizeBytes(s.hostWorkDir)
+	}
+	return 0
 }
 
 func (s *fakeSession) ExecModelCall(ctx context.Context, fixture string, timeout time.Duration) (ModelProbeResult, time.Duration, time.Duration, error) {
@@ -340,6 +419,14 @@ func (s *fakeSession) ExecModelCall(ctx context.Context, fixture string, timeout
 	return pr, wall, resp.Duration, nil
 }
 
+func (s *fakeSession) ExecCredCall(ctx context.Context, _ string, timeout time.Duration) (CredProbeResult, time.Duration, time.Duration, error) {
+	return execHTTPURLCredProbe(ctx, s.exec, s.target.credCallURL, BenchGatewayPlaceholder, timeout)
+}
+
+func (s *fakeSession) ExecSleepWake(ctx context.Context, tier string, timeout time.Duration) (SleepWakeSample, error) {
+	return runDriverSleepWake(ctx, s.target.client, s.sandboxID, s.exec, tier, timeout)
+}
+
 func (s *fakeSession) Close(ctx context.Context) error {
 	if s.hostWorkDir != "" {
 		_ = filepath.WalkDir(s.hostWorkDir, func(p string, d os.DirEntry, err error) error {
@@ -364,6 +451,7 @@ type bwrapTarget struct {
 	mirrorBroker  *broker.EgressBroker
 	fakeModel     *FakeModelServer
 	gatewayBroker *broker.EgressBroker
+	credCallURL   string
 	brokerDir     string
 	toolchainRO   []string
 	extraBins     []string
@@ -372,7 +460,7 @@ type bwrapTarget struct {
 
 // NewBwrapTarget verifies Linux I2 bwrap prerequisites fail-closed once and starts
 // the corpus-mirror EgressBroker for jailed PH3-PH7 traffic.
-func NewBwrapTarget(ctx context.Context, ms *MirrorServer, fm *FakeModelServer, gw *broker.EgressBroker) (Target, error) {
+func NewBwrapTarget(ctx context.Context, credCallURL string, ms *MirrorServer, fm *FakeModelServer, gw *broker.EgressBroker) (Target, error) {
 	probeProvider := bwrap.NewProvider()
 	prereqs := probeProvider.Prerequisites(ctx)
 	if !prereqs.Supported {
@@ -426,6 +514,7 @@ func NewBwrapTarget(ctx context.Context, ms *MirrorServer, fm *FakeModelServer, 
 			SuspendResume:             false,
 			EgressCredentialInjection: true,
 		},
+		NodeContention: "controlled",
 	}
 
 	return &bwrapTarget{
@@ -435,6 +524,7 @@ func NewBwrapTarget(ctx context.Context, ms *MirrorServer, fm *FakeModelServer, 
 		mirrorBroker:  mirrorBroker,
 		fakeModel:     fm,
 		gatewayBroker: gw,
+		credCallURL:   strings.TrimSpace(credCallURL),
 		brokerDir:     brokerDir,
 		toolchainRO:   tcRO,
 		extraBins:     extraBins,
@@ -452,12 +542,16 @@ func (t *bwrapTarget) NewSession(ctx context.Context, cfg SessionConfig) (Sandbo
 	}
 
 	ph1Start := time.Now()
-	rootDir, err := os.MkdirTemp("", fmt.Sprintf("bench-bwrap-%s-r%d-*", cfg.RepoID, cfg.Rep))
+	seq := globalSessionSeq.Add(1)
+	rootDir, err := os.MkdirTemp("", fmt.Sprintf("bench-bwrap-%s-r%d-w%d-%d-*", cfg.RepoID, cfg.Rep, cfg.WorkerIndex, seq))
 	if err != nil {
 		return nil, err
 	}
 	workDir := filepath.Join(rootDir, "work")
 	homeDir := filepath.Join(rootDir, "home")
+	if strings.TrimSpace(cfg.HomeDir) != "" {
+		homeDir = cfg.HomeDir
+	}
 
 	mirrorNet := sandbox.NetworkSpec{
 		BlockDirectEgress: true,
@@ -468,16 +562,28 @@ func (t *bwrapTarget) NewSession(ctx context.Context, cfg SessionConfig) (Sandbo
 		VirtualHosts:      []string{mirrorVirtualHost},
 	}
 
+	tcRO := t.toolchainRO
+	extraBins := t.extraBins
+	goRoot := t.goRoot
+	allowEmpty := false
+	if cfg.Toggles.Image == "bare" {
+		tcRO = nil
+		extraBins = nil
+		goRoot = ""
+		allowEmpty = true
+	}
+
 	bx, err := NewBwrapExecutor(BwrapExecutorConfig{
-		Provider:    t.provider,
-		WorkDir:     workDir,
-		HomeDir:     homeDir,
-		ROPaths:     cfg.ROPaths,
-		ToolchainRO: t.toolchainRO,
-		ExtraBins:   t.extraBins,
-		GOROOT:      t.goRoot,
-		Limits:      limits,
-		Network:     mirrorNet,
+		Provider:            t.provider,
+		WorkDir:             workDir,
+		HomeDir:             homeDir,
+		ROPaths:             cfg.ROPaths,
+		ToolchainRO:         tcRO,
+		ExtraBins:           extraBins,
+		GOROOT:              goRoot,
+		AllowEmptyToolchain: allowEmpty,
+		Limits:              limits,
+		Network:             mirrorNet,
 	})
 	if err != nil {
 		_ = os.RemoveAll(rootDir)
@@ -539,8 +645,19 @@ func (s *bwrapSession) HostWorkDir() string                  { return s.exec.Wor
 func (s *bwrapSession) MirrorBaseURL() string {
 	return fmt.Sprintf("http://%s:%d", mirrorVirtualHost, broker.DefaultBridgePort)
 }
-func (s *bwrapSession) PH1WallMS() float64 { return s.ph1WallMS }
-func (s *bwrapSession) PH1ExecMS() float64 { return s.ph1ExecMS }
+func (s *bwrapSession) ReferenceGitBarePath(repoID string) string {
+	return MirrorGitBarePath(s.target.mirrorServer.MirrorDir(), repoID)
+}
+func (s *bwrapSession) PH1WallMS() float64                { return s.ph1WallMS }
+func (s *bwrapSession) PH1ExecMS() float64                { return s.ph1ExecMS }
+func (s *bwrapSession) SupportsModelCall() (bool, string) { return true, "" }
+
+func (s *bwrapSession) SupportsCredCall() (bool, string) {
+	if s.target.credCallURL == "" {
+		return false, "local credentialed git/registry injection scheduled for P2; set --cred-call-url to probe an external endpoint"
+	}
+	return true, ""
+}
 
 func (s *bwrapSession) ResetPhaseMetrics() {
 	s.exec.ResetPeakRSS()
@@ -550,13 +667,17 @@ func (s *bwrapSession) ResetPhaseMetrics() {
 	s.baseGWOut = s.target.gatewayBroker.BytesOut()
 }
 
-func (s *bwrapSession) SnapshotPhaseMetrics() (netIn, netOut, guestPeakRSS, hostPeakRSS int64) {
+func (s *bwrapSession) SnapshotPhaseMetrics(_ context.Context) (netIn, netOut, guestPeakRSS, hostPeakRSS int64) {
 	netIn = (s.target.mirrorBroker.BytesIn() - s.baseMirrorIn) + (s.target.gatewayBroker.BytesIn() - s.baseGWIn)
 	netOut = (s.target.mirrorBroker.BytesOut() - s.baseMirrorOut) + (s.target.gatewayBroker.BytesOut() - s.baseGWOut)
 	guestPeakRSS = s.exec.PeakRSSBytes()
 	_, selfHWM := ReadProcessRSSBytes(os.Getpid())
 	hostPeakRSS = selfHWM
 	return netIn, netOut, guestPeakRSS, hostPeakRSS
+}
+
+func (s *bwrapSession) MeasureWorkspaceDiskBytes(_ context.Context) int64 {
+	return DirSizeBytes(s.exec.WorkDir())
 }
 
 func (s *bwrapSession) ExecModelCall(ctx context.Context, fixture string, timeout time.Duration) (ModelProbeResult, time.Duration, time.Duration, error) {
@@ -592,6 +713,14 @@ func (s *bwrapSession) ExecModelCall(ctx context.Context, fixture string, timeou
 		return ModelProbeResult{}, wall, resp.Duration, fmt.Errorf("parse bwrap PH9 probe output %q: %w", strings.TrimSpace(resp.Stdout), err)
 	}
 	return pr, wall, resp.Duration, nil
+}
+
+func (s *bwrapSession) ExecCredCall(ctx context.Context, _ string, timeout time.Duration) (CredProbeResult, time.Duration, time.Duration, error) {
+	return execHTTPURLCredProbe(ctx, s.exec, s.target.credCallURL, BenchGatewayPlaceholder, timeout)
+}
+
+func (s *bwrapSession) ExecSleepWake(_ context.Context, _ string, _ time.Duration) (SleepWakeSample, error) {
+	return SleepWakeSample{}, fmt.Errorf("bwrap target does not support PH2 sleep/wake: %w", executor.ErrNotSupported)
 }
 
 func (s *bwrapSession) Close(_ context.Context) error {

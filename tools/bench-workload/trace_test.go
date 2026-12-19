@@ -125,8 +125,11 @@ func TestRealBenchCorpusAndTracesValid(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadCorpusManifest(%q): %v", corpusPath, err)
 	}
-	if len(m.Repos) < 2 {
-		t.Fatalf("expected at least 2 starter repos, got %d", len(m.Repos))
+	if len(m.Repos) != 13 {
+		t.Fatalf("expected 13 frozen corpus repos, got %d", len(m.Repos))
+	}
+	if len(m.Changelog) < 4 {
+		t.Fatalf("expected corpus freeze changelog entries, got %d", len(m.Changelog))
 	}
 
 	cobra, ok := m.FindRepo("go-small-cobra")
@@ -137,6 +140,10 @@ func TestRealBenchCorpusAndTracesValid(t *testing.T) {
 	if !ok || click.SHA != "874ca2bc1c30d93a4ac6e36a15ed685eafe89097" {
 		t.Fatalf("missing or wrong pinned SHA for py-small-click: %+v", click)
 	}
+	ra, ok := m.FindRepo("rust-large-rust-analyzer")
+	if !ok || ra.SHA != "ff273878e4617eb21b16406673b1fa4faa5b6632" {
+		t.Fatalf("missing or wrong replacement SHA for rust-large-rust-analyzer: %+v", ra)
+	}
 
 	for _, r := range m.Repos {
 		tp := m.ResolveTracePath(r, "")
@@ -145,7 +152,11 @@ func TestRealBenchCorpusAndTracesValid(t *testing.T) {
 			t.Fatalf("LoadTraceFile(%q) for %s: %v", tp, r.ID, err)
 		}
 		_, byPhase := tr.StepsByPhase()
-		for _, wantPhase := range []string{"PH3", "PH4", "PH5", "PH6a", "PH6b", "PH7", "PH9"} {
+		wantPhases := []string{"PH3", "PH4", "PH5", "PH6a", "PH6b", "PH7", "PH9"}
+		if r.Ecosystem == "git" {
+			wantPhases = []string{"PH3", "PH8", "PH9"}
+		}
+		for _, wantPhase := range wantPhases {
 			if len(byPhase[wantPhase]) == 0 {
 				t.Fatalf("repo %s trace missing phase %s", r.ID, wantPhase)
 			}

@@ -1,22 +1,65 @@
-# Public workload benchmark corpus manifest (Phase P0 starters).
+# Public workload benchmark corpus manifest (Phase P1 frozen full corpus).
 # Public open-source repositories only, pinned to exact commit SHAs.
 # Schema follows docs/architecture/workload-benchmark-proposal.md Section 4.1.
+# Measured sizes (tree_bytes, objects, deps, suite_s) were collected at freeze.
+
+# ---- Go ----
 
 [[repo]]
-id        = "go-small-cobra"
-url       = "https://github.com/spf13/cobra"
-tag       = "v1.8.1"
-sha       = "e94f6d0dd9a5e5738dca6bce03c4b1207ffbc0ec"
-base_sha  = "8003b74a10ef0d0d84fe3c408d3939d86fdeb210"
-ecosystem = "go"
-tier      = "small"
-trace     = "traces/go-small-cobra.jsonl"
-toolchain = { go = "1.27.4" }
-build     = ["go", "build", "-mod=readonly", "./..."]
-test_one  = ["go", "test", "-mod=readonly", "-count=1", "-run", "^TestSingleCommand$", "."]
-test_all  = ["go", "test", "-mod=readonly", "-count=1", "./..."]
-lint      = ["go", "vet", "-mod=readonly", "./..."]
-measured  = { tree_bytes = 660684, objects = 4599, deps = 6, suite_s = "TBD" }
+id           = "go-small-cobra"
+url          = "https://github.com/spf13/cobra"
+tag          = "v1.8.1"
+sha          = "e94f6d0dd9a5e5738dca6bce03c4b1207ffbc0ec"
+base_sha     = "8003b74a10ef0d0d84fe3c408d3939d86fdeb210"
+ecosystem    = "go"
+tier         = "small"
+trace        = "traces/go-small-cobra.jsonl"
+sparse_paths = ["doc"]
+toolchain    = { go = "1.27.4" }
+build        = ["go", "build", "-mod=readonly", "./..."]
+test_one     = ["go", "test", "-mod=readonly", "-count=1", "-run", "^TestSingleCommand$", "."]
+test_all     = ["go", "test", "-mod=readonly", "-count=1", "-skip", "^TestFailGenFishCompletionFile$", "./..."]
+lint         = ["go", "vet", "-mod=readonly", "./..."]
+measured     = { tree_bytes = 660684, objects = 4599, deps = 6, suite_s = 0.85 }
+notes        = "go.mod + go.sum verified offline; sparse_paths skips site/ docs while keeping root and doc/ tests; PH6b skips TestFailGenFishCompletionFile (chmod 0400 EACCES test that panics under uid=0 containers)."
+
+[[repo]]
+id           = "go-medium-prometheus"
+url          = "https://github.com/prometheus/prometheus"
+tag          = "v2.53.0"
+sha          = "4c35b9250afefede41c5f5acd76191f90f625898"
+base_sha     = "604287400cd02b64783011e63ef2d060eb795274"
+ecosystem    = "go"
+tier         = "medium"
+trace        = "traces/go-medium-prometheus.jsonl"
+sparse_paths = ["model", "promql", "storage", "tsdb", "util", "config", "scrape", "schema", "discovery"]
+toolchain    = { go = "1.27.4" }
+build        = ["go", "build", "-mod=readonly", "./model/...", "./promql/...", "./storage/...", "./tsdb/..."]
+test_one     = ["go", "test", "-mod=readonly", "-count=1", "-run", "^TestLabels", "./model/labels/..."]
+test_all     = ["go", "test", "-mod=readonly", "-count=1", "./model/labels/...", "./promql/parser/..."]
+lint         = ["go", "vet", "-mod=readonly", "-stdmethods=false", "./model/labels/...", "./promql/parser/...", "./tsdb/..."]
+measured     = { tree_bytes = 27100295, objects = 166059, deps = 415, suite_s = 3.04 }
+notes        = "go.mod + go.sum verified offline; pinned offline test subset ./model/labels/... and ./promql/parser/...; vet uses -stdmethods=false to avoid generated/Seek signature warnings."
+
+[[repo]]
+id           = "go-large-kubernetes"
+url          = "https://github.com/kubernetes/kubernetes"
+tag          = "v1.31.0"
+sha          = "9edcffcde5595e8a5b1a35f88c421764e575afce"
+base_sha     = "57846e1f1f1618b1c0c8e49667c3633762d866ac"
+ecosystem    = "go"
+tier         = "large"
+trace        = "traces/go-large-kubernetes.jsonl"
+sparse_paths = ["pkg", "staging", "vendor"]
+toolchain    = { go = "1.27.4" }
+build        = ["go", "build", "-mod=vendor", "./pkg/util/slice/...", "./pkg/apis/core/..."]
+test_one     = ["go", "test", "-mod=vendor", "-count=1", "./pkg/util/slice/..."]
+test_all     = ["go", "test", "-mod=vendor", "-count=1", "./pkg/util/slice/...", "./pkg/util/parsers/...", "./pkg/util/pod/..."]
+lint         = ["go", "vet", "-mod=vendor", "./pkg/util/slice/...", "./pkg/util/parsers/...", "./pkg/util/pod/..."]
+measured     = { tree_bytes = 230701362, objects = 1280688, deps = 214, suite_s = 2.92 }
+notes        = "Vendored Go monorepo (214 modules in vendor/modules.txt); uses -mod=vendor with pinned offline unit subset ./pkg/util/{slice,parsers,pod}/...; object count from shallow/partial pack snapshot."
+
+# ---- Python (uv) ----
 
 [[repo]]
 id              = "py-small-click"
@@ -29,9 +72,215 @@ tier            = "small"
 trace           = "traces/py-small-click.jsonl"
 lockfile        = "locks/py-small-click.txt"
 lockfile_sha256 = "08827af2d089bf052f2a71fa021b8fdc1a543532c9be18d1b23febcce73f7032"
-toolchain       = { python = "3.10", uv = "0.11.19", ruff = "0.15" }
+sparse_paths    = ["src", "tests"]
+toolchain       = { python = "3.10", uv = "0.11.19", ruff = "0.0.278" }
 build           = ["python", "-m", "compileall", "-q", "src/click"]
 test_one        = ["pytest", "-q", "tests/test_basic.py", "-k", "test_basic_functionality"]
 test_all        = ["pytest", "-q"]
 lint            = ["ruff", "check", "--select", "E,F", "--ignore", "E501", "src/click"]
-measured        = { tree_bytes = 933410, objects = 16216, deps = 6, suite_s = "TBD" }
+measured        = { tree_bytes = 933410, objects = 16216, deps = 6, suite_s = 1.80 }
+notes           = "No upstream uv.lock at 8.1.7; frozen lockfile bench/locks/py-small-click.txt generated and SHA-256 pinned for Python 3.10."
+
+[[repo]]
+id              = "py-medium-pydantic"
+url             = "https://github.com/pydantic/pydantic"
+tag             = "v2.8.2"
+sha             = "4978ee235bf5f0fa11159b2dfe46068ef3deba0a"
+base_sha        = "03459290582af49a7dd09464a584fe315438c3fc"
+ecosystem       = "python"
+tier            = "medium"
+trace           = "traces/py-medium-pydantic.jsonl"
+lockfile        = "locks/py-medium-pydantic.txt"
+lockfile_sha256 = "c7b001b90bd7fafb502a59c9b41faf5b340cb2afabb14fd8c1724d383698b501"
+sparse_paths    = ["pydantic", "tests"]
+toolchain       = { python = "3.10", uv = "0.11.19", ruff = "0.0.278" }
+build           = ["python", "-m", "compileall", "-q", "pydantic"]
+test_one        = ["pytest", "-o", "addopts=", "-q", "tests/test_aliases.py", "-k", "test_alias_generator"]
+test_all        = ["pytest", "-o", "addopts=", "-q", "tests/test_validators.py", "tests/test_aliases.py"]
+lint            = ["ruff", "check", "--isolated", "--select", "E,F", "--ignore", "E501", "pydantic/fields.py"]
+measured        = { tree_bytes = 6654038, objects = 134160, deps = 12, suite_s = 1.40 }
+notes           = "No upstream uv.lock at v2.8.2; frozen lockfile bench/locks/py-medium-pydantic.txt pins prebuilt pydantic-core==2.20.1 wheel for Python 3.10; offline subset runs 227 tests."
+
+[[repo]]
+id              = "py-large-django"
+url             = "https://github.com/django/django"
+tag             = "5.0.7"
+sha             = "deec9b933ee8496274e4c53217a38f31cb59a27f"
+base_sha        = "3a7bf7fb6cf621cf99931b8c4a23b92ccdee713e"
+ecosystem       = "python"
+tier            = "large"
+trace           = "traces/py-large-django.jsonl"
+lockfile        = "locks/py-large-django.txt"
+lockfile_sha256 = "5fae12179935ec22685ff801cec0584c7533c12c58698ee284356eca62cc8903"
+sparse_paths    = ["django", "tests"]
+toolchain       = { python = "3.10", uv = "0.11.19", ruff = "0.0.278" }
+build           = ["python", "-m", "compileall", "-q", "django"]
+test_one        = ["python", "tests/runtests.py", "--parallel", "1", "shortcuts"]
+test_all        = ["python", "tests/runtests.py", "--parallel", "1", "auth_tests.test_hashers", "basic", "shortcuts"]
+lint            = ["ruff", "check", "--isolated", "--select", "E,F", "--ignore", "E501", "django/shortcuts.py", "django/utils/text.py"]
+measured        = { tree_bytes = 43437025, objects = 571743, deps = 4, suite_s = 13.49 }
+notes           = "No upstream uv.lock at 5.0.7; frozen lockfile bench/locks/py-large-django.txt pins 4 pure-Python runtime wheels; offline subset runs 119 SQLite-backed tests."
+
+# ---- Node/TS (pnpm) ----
+
+[[repo]]
+id           = "node-small-ni"
+url          = "https://github.com/antfu-collective/ni"
+tag          = "v0.21.12"
+sha          = "1fbd357dc65fd2239cc637f0d8f3e4123b5352ab"
+base_sha     = "3599d7ab24cbbed05cad445948558feba5b3496a"
+ecosystem    = "node"
+tier         = "small"
+trace        = "traces/node-small-ni.jsonl"
+sparse_paths = ["src", "test"]
+toolchain    = { node = "22.16.0", pnpm = "8.11.0" }
+build        = ["pnpm", "run", "build"]
+test_one     = ["pnpm", "exec", "vitest", "run", "test/ni/pnpm.spec.ts"]
+test_all     = ["pnpm", "exec", "vitest", "run"]
+lint         = ["pnpm", "exec", "tsc", "--noEmit", "--skipLibCheck"]
+measured     = { tree_bytes = 215836, objects = 2776, deps = 556, suite_s = 53.04 }
+notes        = "Upstream pnpm-lock.yaml (v6.0) verified with pnpm@8.11.0; full offline vitest suite (33 files, 323 tests) passes."
+
+[[repo]]
+id           = "node-medium-vite"
+url          = "https://github.com/vitejs/vite"
+tag          = "v5.3.3"
+sha          = "22b299429599834bf1855b53264a28ae5ff8f888"
+base_sha     = "012490ca8682e2b560737cb54dbb465ab4f36471"
+ecosystem    = "node"
+tier         = "medium"
+trace        = "traces/node-medium-vite.jsonl"
+sparse_paths = ["packages/vite", "scripts"]
+toolchain    = { node = "22.16.0", pnpm = "9.4.0" }
+build        = ["pnpm", "--filter", "vite", "run", "build-bundle"]
+test_one     = ["pnpm", "exec", "vitest", "run", "packages/vite/src/node/__tests__/utils.spec.ts", "-t", "flattenId"]
+test_all     = ["pnpm", "exec", "vitest", "run", "packages/vite/src/node/__tests__/utils.spec.ts"]
+lint         = ["pnpm", "--filter", "vite", "exec", "tsc", "--noEmit"]
+measured     = { tree_bytes = 13245664, objects = 126970, deps = 1255, suite_s = 45.70 }
+notes        = "Upstream pnpm-lock.yaml (v9.0) verified with pnpm@9.4.0; offline unit subset utils.spec.ts (44 tests) passes."
+
+[[repo]]
+id           = "node-large-astro"
+url          = "https://github.com/withastro/astro"
+tag          = "astro@4.11.5"
+sha          = "75d118bf7f06f11df05b2337bf615e83c3681d0e"
+base_sha     = "b9e906f8e75444739aa259b62489d9f5749260b9"
+ecosystem    = "node"
+tier         = "large"
+trace        = "traces/node-large-astro.jsonl"
+sparse_paths = ["packages"]
+toolchain    = { node = "22.16.0", pnpm = "9.3.0" }
+build        = ["pnpm", "--filter", "astro...", "run", "build"]
+test_one     = ["node", "--test", "packages/astro/test/units/cookies/get.test.js"]
+test_all     = ["node", "--test", "packages/astro/test/units/cookies/delete.test.js", "packages/astro/test/units/cookies/error.test.js", "packages/astro/test/units/cookies/get.test.js", "packages/astro/test/units/cookies/has.test.js", "packages/astro/test/units/cookies/set.test.js", "packages/astro/test/units/logger/locale.test.js"]
+lint         = ["pnpm", "--filter", "astro", "exec", "tsc", "-p", "tsconfig.json", "--emitDeclarationOnly", "false", "--noEmit"]
+measured     = { tree_bytes = 53208290, objects = 314519, deps = 1425, suite_s = 0.36 }
+notes        = "Upstream pnpm-lock.yaml (v9.0) verified with pnpm@9.3.0; offline node --test unit subset (37 tests across cookies and logger) passes."
+
+# ---- Rust (cargo) ----
+
+[[repo]]
+id              = "rust-small-anyhow"
+url             = "https://github.com/dtolnay/anyhow"
+tag             = "1.0.86"
+sha             = "8ea1819c4c7829d0eb09e54a52806f382b8d445b"
+base_sha        = "0a1b405631348f38b780255ac78c86a87536feb6"
+ecosystem       = "rust"
+tier            = "small"
+trace           = "traces/rust-small-anyhow.jsonl"
+lockfile        = "locks/rust-small-anyhow.lock"
+lockfile_sha256 = "3e90ff390313a900ea5b9ef0525c8de29014b604e7a1df14c6edc85997140a88"
+sparse_paths    = ["src", "tests"]
+toolchain       = { rustc = "1.100.1", cargo = "1.100.1" }
+build           = ["cargo", "build", "--locked", "--offline"]
+test_one        = ["cargo", "test", "--locked", "--offline", "--test", "test_chain"]
+test_all        = ["cargo", "test", "--locked", "--offline", "--test", "test_chain", "--test", "test_context", "--test", "test_convert", "--test", "test_downcast", "--test", "test_fmt", "--test", "test_macros", "--test", "test_repr", "--test", "test_source"]
+lint            = ["cargo", "clippy", "--locked", "--offline", "--lib"]
+measured        = { tree_bytes = 226237, objects = 3905, deps = 49, suite_s = 0.47 }
+notes           = "Library crate omits Cargo.lock upstream; frozen Cargo.lock committed in bench/locks/rust-small-anyhow.lock (49 resolved packages); excludes trybuild compile-fail UI tests."
+
+[[repo]]
+id           = "rust-medium-ripgrep"
+url          = "https://github.com/BurntSushi/ripgrep"
+tag          = "14.1.0"
+sha          = "e50df40a1967708b9781486b1c017e48040bceb0"
+base_sha     = "1fa76d2a42f05509a01c3e50a9424d16cfa8726d"
+ecosystem    = "rust"
+tier         = "medium"
+trace        = "traces/rust-medium-ripgrep.jsonl"
+sparse_paths = ["crates", "tests"]
+toolchain    = { rustc = "1.100.1", cargo = "1.100.1" }
+build        = ["cargo", "build", "--locked", "--offline"]
+test_one     = ["cargo", "test", "--locked", "--offline", "-p", "grep-matcher"]
+test_all     = ["cargo", "test", "--locked", "--offline", "-p", "grep-matcher", "-p", "grep-regex", "-p", "globset", "-p", "ignore"]
+lint         = ["cargo", "clippy", "--locked", "--offline", "-p", "grep-matcher", "-p", "grep-regex", "-p", "globset"]
+measured     = { tree_bytes = 3032176, objects = 14736, deps = 56, suite_s = 2.44 }
+notes        = "Upstream Cargo.lock verified offline (56 packages); offline library unit subset runs 474 tests across grep-matcher, grep-regex, globset, and ignore."
+
+[[repo]]
+id           = "rust-large-rust-analyzer"
+url          = "https://github.com/rust-lang/rust-analyzer"
+tag          = "2026-12-14"
+sha          = "ff273878e4617eb21b16406673b1fa4faa5b6632"
+base_sha     = "d083d38a3c3413be205042d9041a72a7a775f0ac"
+ecosystem    = "rust"
+tier         = "large"
+trace        = "traces/rust-large-rust-analyzer.jsonl"
+sparse_paths = ["crates/parser", "crates/syntax", "crates/stdx", "crates/rowan", "crates/intern", "crates/span", "crates/edition", "crates/limit", "crates/text-edit", "crates/profile", "crates/rustc_lexer", "crates/syntax-bridge", "xtask"]
+toolchain    = { rustc = "1.100.1", cargo = "1.100.1" }
+build        = ["cargo", "build", "--locked", "--offline", "-p", "parser", "-p", "syntax"]
+test_one     = ["cargo", "test", "--locked", "--offline", "-p", "parser"]
+test_all     = ["cargo", "test", "--locked", "--offline", "-p", "parser", "-p", "syntax"]
+lint         = ["cargo", "clippy", "--locked", "--offline", "-p", "parser"]
+measured     = { tree_bytes = 22252120, objects = 344863, deps = 373, suite_s = 1.59 }
+notes        = "Pin updated from 2024-07-01 to 2026-12-14 (see [[changelog]]); upstream Cargo.lock verified offline (373 packages); offline parser+syntax subset runs 56 tests."
+
+# ---- Git ops only (PH8) ----
+
+[[repo]]
+id           = "git-verylarge-linux"
+url          = "https://github.com/torvalds/linux"
+tag          = "v6.10"
+sha          = "0c3836482481200ead7b416ca80c68a29cfdaabd"
+base_sha     = "882ddcd1bf63c2984221dfa8c435f8eeb3d9b6f7"
+ecosystem    = "git"
+tier         = "very-large"
+trace        = "traces/git-verylarge-linux.jsonl"
+sparse_paths = ["Documentation", "scripts"]
+toolchain    = { git = "2.56.0" }
+measured     = { tree_bytes = 1428611553, objects = 8802775, shallow_objects = 90008, files = 84965, deps = 0, suite_s = 0 }
+notes        = "PH3 + PH8 git-operations corpus only (no build/test/lint); measured 84965 files / 1.43 GB tree at v6.10 and 8.80M blobless-clone objects (90008 shallow objects)."
+
+# ---- Corpus freeze change log (Proposal Section 4.1) ----
+
+[[changelog]]
+date        = "2026-12-19"
+repo_id     = "rust-large-rust-analyzer"
+action      = "replace-pin"
+previous    = "rust-lang/rust-analyzer @ 2024-07-01 (ea7fdada6a0940b239ddbde2048a4d7dac1efe1e)"
+replacement = "rust-lang/rust-analyzer @ 2026-12-14 (ff273878e4617eb21b16406673b1fa4faa5b6632)"
+reason      = "Pinned 2024-07-01 commit fails to compile on current rustc 1.100.1 (error[E0804]: unsupported cast in crates/stdx impl_clone!); replaced with current public tag 2026-12-14 which builds, passes parser+syntax tests, and passes clippy offline with its committed Cargo.lock."
+
+[[changelog]]
+date        = "2026-12-19"
+repo_id     = "py-medium-pydantic"
+action      = "freeze-lockfile"
+previous    = "no upstream uv.lock at v2.8.2"
+replacement = "bench/locks/py-medium-pydantic.txt (sha256:c7b001b90bd7fafb502a59c9b41faf5b340cb2afabb14fd8c1724d383698b501)"
+reason      = "Upstream tag v2.8.2 does not ship uv.lock; generated and SHA-256 pinned Python 3.10 wheel-only lockfile (including prebuilt pydantic-core==2.20.1) via uv pip compile."
+
+[[changelog]]
+date        = "2026-12-19"
+repo_id     = "py-large-django"
+action      = "freeze-lockfile"
+previous    = "no upstream uv.lock at 5.0.7"
+replacement = "bench/locks/py-large-django.txt (sha256:5fae12179935ec22685ff801cec0584c7533c12c58698ee284356eca62cc8903)"
+reason      = "Upstream tag 5.0.7 does not ship uv.lock; generated and SHA-256 pinned Python 3.10 pure-Python runtime lockfile via uv pip compile."
+
+[[changelog]]
+date        = "2026-12-19"
+repo_id     = "rust-small-anyhow"
+action      = "freeze-lockfile"
+previous    = "no upstream Cargo.lock at 1.0.86"
+replacement = "bench/locks/rust-small-anyhow.lock (sha256:3e90ff390313a900ea5b9ef0525c8de29014b604e7a1df14c6edc85997140a88)"
+reason      = "Library crate dtolnay/anyhow omits Cargo.lock; generated and SHA-256 pinned Cargo.lock for deterministic --locked --offline builds."

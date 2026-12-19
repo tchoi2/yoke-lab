@@ -15,21 +15,27 @@ import (
 
 // ValidPhases lists all workload benchmark phase identifiers defined in proposal Section 3.
 var ValidPhases = map[string]bool{
-	"PH1":  true,
-	"PH2":  true,
-	"PH3":  true,
-	"PH4":  true,
-	"PH5":  true,
-	"PH6a": true,
-	"PH6b": true,
-	"PH7":  true,
-	"PH8":  true,
-	"PH9":  true,
-	"PH10": true,
+	"PH1":      true,
+	"PH2":      true,
+	"PH2:hot":  true,
+	"PH2:warm": true,
+	"PH2:cold": true,
+	"PH3":      true,
+	"PH4":      true,
+	"PH5":      true,
+	"PH6a":     true,
+	"PH6b":     true,
+	"PH7":      true,
+	"PH8":      true,
+	"PH9":      true,
+	"PH10":     true,
 }
 
 // DefaultP0Phases is the ordered phase list executed in Phase P0.
 var DefaultP0Phases = []string{"PH1", "PH3", "PH4", "PH5", "PH6a", "PH6b", "PH7", "PH9"}
+
+// DefaultP1Phases is the ordered phase list executed in Phase P1.
+var DefaultP1Phases = []string{"PH1", "PH2", "PH3", "PH4", "PH5", "PH6a", "PH6b", "PH7", "PH8", "PH9", "PH10"}
 
 // ValidOps lists all trace step operations defined in proposal Section 4.2.
 var ValidOps = map[string]bool{

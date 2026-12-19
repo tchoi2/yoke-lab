@@ -1,7 +1,9 @@
 package main
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -47,14 +49,15 @@ func MirrorGitBarePath(mirrorDir, repoID string) string {
 }
 
 // PrepMirror populates a self-contained local corpus mirror under mirrorDir
-// (bare git repos, GOPROXY v1 tree, and PEP 503 wheel index) so benchmark runs
-// execute with zero public internet traffic (proposal Section 4.1).
+// (bare git repos, GOPROXY v1 tree, PEP 503 wheel index, pnpm offline store
+// archives, and cargo vendor archives) so benchmark runs execute with zero
+// public internet traffic (proposal Section 4.1).
 func PrepMirror(ctx context.Context, manifest *CorpusManifest, mirrorDir string, repoFilter map[string]bool) (*MirrorManifest, error) {
 	absMirror, err := filepath.Abs(mirrorDir)
 	if err != nil {
 		return nil, fmt.Errorf("resolve mirror dir %q: %w", mirrorDir, err)
 	}
-	for _, sub := range []string{"git", "gomod", filepath.Join("pypi", "wheels"), filepath.Join("pypi", "simple")} {
+	for _, sub := range []string{"git", "gomod", filepath.Join("pypi", "wheels"), filepath.Join("pypi", "simple"), "pnpm", "cargo"} {
 		if err := os.MkdirAll(filepath.Join(absMirror, sub), 0o755); err != nil {
 			return nil, fmt.Errorf("create mirror dir %s: %w", sub, err)
 		}
@@ -90,8 +93,14 @@ func PrepMirror(ctx context.Context, manifest *CorpusManifest, mirrorDir string,
 func prepSingleRepoMirror(ctx context.Context, manifest *CorpusManifest, r RepoEntry, mirrorDir string) (MirrorRepoStats, error) {
 	bareDir := MirrorGitBarePath(mirrorDir, r.ID)
 	if _, err := os.Stat(filepath.Join(bareDir, "HEAD")); err != nil {
-		if err := runHostCmd(ctx, "", nil, "git", "clone", "--bare", r.URL, bareDir); err != nil {
-			return MirrorRepoStats{}, fmt.Errorf("git clone --bare %s: %w", r.URL, err)
+		if r.Ecosystem == "git" && r.Tier == "very-large" {
+			if err := initShallowBareMirror(ctx, bareDir, r.URL, r.SHA); err != nil {
+				return MirrorRepoStats{}, err
+			}
+		} else {
+			if err := runHostCmd(ctx, "", nil, "git", "clone", "--bare", r.URL, bareDir); err != nil {
+				return MirrorRepoStats{}, fmt.Errorf("git clone --bare %s: %w", r.URL, err)
+			}
 		}
 	} else {
 		// Ensure pinned SHAs exist; fetch only if missing.
@@ -112,7 +121,8 @@ func prepSingleRepoMirror(ctx context.Context, manifest *CorpusManifest, r RepoE
 		return MirrorRepoStats{}, fmt.Errorf("pinned base_sha %s missing in %s: %w", baseSHA, bareDir, err)
 	}
 
-	// Deterministic local refs for PH3 clone (bench-base) + fetch (bench-pin).
+	// Deterministic local refs for PH3 clone (bench-base) + fetch (bench-pin),
+	// and enable partial-clone upload-pack filters for --git=partial-sparse.
 	if err := runHostCmd(ctx, bareDir, nil, "git", "update-ref", "refs/heads/bench-base", baseSHA); err != nil {
 		return MirrorRepoStats{}, err
 	}
@@ -120,6 +130,9 @@ func prepSingleRepoMirror(ctx context.Context, manifest *CorpusManifest, r RepoE
 		return MirrorRepoStats{}, err
 	}
 	if err := runHostCmd(ctx, bareDir, nil, "git", "symbolic-ref", "HEAD", "refs/heads/bench-base"); err != nil {
+		return MirrorRepoStats{}, err
+	}
+	if err := EnableGitPartialClone(ctx, bareDir); err != nil {
 		return MirrorRepoStats{}, err
 	}
 	if err := runHostCmd(ctx, bareDir, nil, "git", "update-server-info"); err != nil {
@@ -151,6 +164,16 @@ func prepSingleRepoMirror(ctx context.Context, manifest *CorpusManifest, r RepoE
 		if err != nil {
 			return MirrorRepoStats{}, err
 		}
+	case "node":
+		deps, err = prepNodePnpmMirror(ctx, bareDir, r.ID, r.SHA, filepath.Join(mirrorDir, "pnpm"))
+		if err != nil {
+			return MirrorRepoStats{}, err
+		}
+	case "rust":
+		deps, err = prepRustCargoMirror(ctx, bareDir, r.ID, r.SHA, manifest.ResolveLockfilePath(r), filepath.Join(mirrorDir, "cargo"))
+		if err != nil {
+			return MirrorRepoStats{}, err
+		}
 	}
 
 	return MirrorRepoStats{
@@ -162,6 +185,25 @@ func prepSingleRepoMirror(ctx context.Context, manifest *CorpusManifest, r RepoE
 		Objects:   objects,
 		Deps:      deps,
 	}, nil
+}
+
+// EnableGitPartialClone enables git uploadpack.allowFilter on a bare mirror so
+// --git=partial-sparse (--filter=blob:none) works over HTTP and file:// transports.
+func EnableGitPartialClone(ctx context.Context, bareDir string) error {
+	return runHostCmd(ctx, bareDir, nil, "git", "config", "uploadpack.allowFilter", "true")
+}
+
+func initShallowBareMirror(ctx context.Context, bareDir, repoURL, sha string) error {
+	if err := runHostCmd(ctx, "", nil, "git", "init", "--bare", bareDir); err != nil {
+		return fmt.Errorf("git init --bare %s: %w", bareDir, err)
+	}
+	if err := runHostCmd(ctx, bareDir, nil, "git", "remote", "add", "origin", repoURL); err != nil {
+		return fmt.Errorf("git remote add origin: %w", err)
+	}
+	if err := runHostCmd(ctx, bareDir, nil, "git", "fetch", "--depth=2", "origin", sha); err != nil {
+		return fmt.Errorf("git fetch --depth=2 %s %s: %w", repoURL, sha, err)
+	}
+	return nil
 }
 
 func verifyGitCommit(ctx context.Context, bareDir, sha string) error {
@@ -236,6 +278,19 @@ func prepGoModuleMirror(ctx context.Context, bareDir, sha, gomodDir string) (int
 	tarCmd.Stdin = bytes.NewReader(tarBytes)
 	if out, err := tarCmd.CombinedOutput(); err != nil {
 		return 0, fmt.Errorf("extract git archive: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+
+	// Vendored Go repos (such as kubernetes) already carry all dependencies
+	// under vendor/modules.txt and build offline with -mod=vendor.
+	vendorMods := filepath.Join(srcDir, "vendor", "modules.txt")
+	if rawVendor, verr := os.ReadFile(vendorMods); verr == nil {
+		deps := 0
+		for _, line := range strings.Split(string(rawVendor), "\n") {
+			if strings.HasPrefix(line, "# ") {
+				deps++
+			}
+		}
+		return deps, nil
 	}
 
 	env := append(os.Environ(),
@@ -316,6 +371,294 @@ func prepPythonWheelMirror(ctx context.Context, lockPath, pypiDir string) (int, 
 		return 0, fmt.Errorf("generate PEP 503 simple index: %w", err)
 	}
 	return deps, nil
+}
+
+func prepNodePnpmMirror(ctx context.Context, bareDir, repoID, sha, pnpmMirrorDir string) (int, error) {
+	tmpRoot, err := os.MkdirTemp("", "bench-pnpm-*")
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = os.RemoveAll(tmpRoot) }()
+
+	srcDir := filepath.Join(tmpRoot, "src")
+	storeDir := filepath.Join(tmpRoot, "store")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		return 0, err
+	}
+	if err := extractGitArchive(ctx, bareDir, sha, srcDir); err != nil {
+		return 0, err
+	}
+
+	env := append(os.Environ(),
+		"PNPM_STORE_DIR="+storeDir,
+		"CI=true",
+		"COREPACK_ENABLE_DOWNLOAD_PROMPT=0",
+	)
+	if err := runHostCmd(ctx, srcDir, env, "pnpm", "fetch", "--frozen-lockfile"); err != nil {
+		return 0, fmt.Errorf("pnpm fetch: %w", err)
+	}
+
+	if err := os.MkdirAll(pnpmMirrorDir, 0o755); err != nil {
+		return 0, err
+	}
+	outTar := filepath.Join(pnpmMirrorDir, repoID+".tar.gz")
+	if err := archiveDirToTarGz(storeDir, outTar); err != nil {
+		return 0, fmt.Errorf("archive pnpm store: %w", err)
+	}
+	deps := countPnpmLockPackages(filepath.Join(srcDir, "pnpm-lock.yaml"))
+	return deps, nil
+}
+
+func prepRustCargoMirror(ctx context.Context, bareDir, repoID, sha, lockPath, cargoMirrorDir string) (int, error) {
+	tmpRoot, err := os.MkdirTemp("", "bench-cargo-*")
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = os.RemoveAll(tmpRoot) }()
+
+	srcDir := filepath.Join(tmpRoot, "src")
+	vendorDir := filepath.Join(tmpRoot, "vendor")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		return 0, err
+	}
+	if err := extractGitArchive(ctx, bareDir, sha, srcDir); err != nil {
+		return 0, err
+	}
+	if lockPath != "" {
+		rawLock, err := os.ReadFile(lockPath)
+		if err != nil {
+			return 0, fmt.Errorf("read frozen Cargo.lock %q: %w", lockPath, err)
+		}
+		if err := os.WriteFile(filepath.Join(srcDir, "Cargo.lock"), rawLock, 0o644); err != nil {
+			return 0, err
+		}
+	}
+
+	if err := runHostCmd(ctx, srcDir, os.Environ(), "cargo", "vendor", "--locked", vendorDir); err != nil {
+		return 0, fmt.Errorf("cargo vendor: %w", err)
+	}
+	if err := os.MkdirAll(cargoMirrorDir, 0o755); err != nil {
+		return 0, err
+	}
+	outTar := filepath.Join(cargoMirrorDir, repoID+".tar.gz")
+	if err := archiveDirToTarGz(vendorDir, outTar); err != nil {
+		return 0, fmt.Errorf("archive cargo vendor: %w", err)
+	}
+	deps := countCargoLockPackages(filepath.Join(srcDir, "Cargo.lock"))
+	return deps, nil
+}
+
+func extractGitArchive(ctx context.Context, bareDir, sha, dstDir string) error {
+	archCmd := exec.CommandContext(ctx, "git", "archive", "--format=tar", sha)
+	archCmd.Dir = bareDir
+	tarBytes, err := archCmd.Output()
+	if err != nil {
+		return fmt.Errorf("git archive %s: %w", sha, err)
+	}
+	tarCmd := exec.CommandContext(ctx, "tar", "-xf", "-", "-C", dstDir)
+	tarCmd.Stdin = bytes.NewReader(tarBytes)
+	if out, err := tarCmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("extract git archive: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func countPnpmLockPackages(lockFile string) int {
+	raw, err := os.ReadFile(lockFile)
+	if err != nil {
+		return 0
+	}
+	inPackages := false
+	count := 0
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.HasPrefix(line, "packages:") {
+			inPackages = true
+			continue
+		}
+		if inPackages {
+			if line != "" && !strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "\t") {
+				break
+			}
+			if strings.HasPrefix(line, "  ") && !strings.HasPrefix(line, "   ") && strings.HasSuffix(strings.TrimSpace(line), ":") {
+				count++
+			}
+		}
+	}
+	return count
+}
+
+func countCargoLockPackages(lockFile string) int {
+	raw, err := os.ReadFile(lockFile)
+	if err != nil {
+		return 0
+	}
+	count := 0
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.TrimSpace(line) == "[[package]]" {
+			count++
+		}
+	}
+	return count
+}
+
+func archiveDirToTarGz(srcDir, outPath string) error {
+	f, err := os.Create(outPath)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	gz := gzip.NewWriter(f)
+	tw := tar.NewWriter(gz)
+	if err := addDirToTar(tw, srcDir, ""); err != nil {
+		_ = tw.Close()
+		_ = gz.Close()
+		return err
+	}
+	if err := tw.Close(); err != nil {
+		_ = gz.Close()
+		return err
+	}
+	return gz.Close()
+}
+
+// BuildRepoMirrorArchive packages the subset of mirrorDir required to run repo
+// completely offline inside a remote external sandbox (bare git repo plus its
+// ecosystem mirror artifacts) into a deterministic gzipped tar archive.
+func BuildRepoMirrorArchive(mirrorDir string, repo RepoEntry) ([]byte, error) {
+	absMirror, err := filepath.Abs(mirrorDir)
+	if err != nil {
+		return nil, err
+	}
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+
+	bareRel := filepath.Join("git", repo.ID+".git")
+	bareFull := filepath.Join(absMirror, bareRel)
+	if _, err := os.Stat(filepath.Join(bareFull, "HEAD")); err != nil {
+		return nil, fmt.Errorf("missing bare git mirror %q: %w", bareFull, err)
+	}
+	if err := addDirToTar(tw, bareFull, filepath.ToSlash(bareRel)); err != nil {
+		return nil, err
+	}
+
+	switch repo.Ecosystem {
+	case "go":
+		gomodDir := filepath.Join(absMirror, "gomod")
+		if fi, serr := os.Stat(gomodDir); serr == nil && fi.IsDir() {
+			if err := addDirToTar(tw, gomodDir, "gomod"); err != nil {
+				return nil, err
+			}
+		}
+	case "python":
+		pypiDir := filepath.Join(absMirror, "pypi")
+		if fi, serr := os.Stat(pypiDir); serr == nil && fi.IsDir() {
+			if err := addDirToTar(tw, pypiDir, "pypi"); err != nil {
+				return nil, err
+			}
+		}
+	case "node":
+		pnpmTar := filepath.Join(absMirror, "pnpm", repo.ID+".tar.gz")
+		if fi, serr := os.Stat(pnpmTar); serr == nil && !fi.IsDir() {
+			if err := addFileToTar(tw, pnpmTar, "pnpm/"+repo.ID+".tar.gz"); err != nil {
+				return nil, err
+			}
+		}
+	case "rust":
+		cargoTar := filepath.Join(absMirror, "cargo", repo.ID+".tar.gz")
+		if fi, serr := os.Stat(cargoTar); serr == nil && !fi.IsDir() {
+			if err := addFileToTar(tw, cargoTar, "cargo/"+repo.ID+".tar.gz"); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	if err := tw.Close(); err != nil {
+		return nil, err
+	}
+	if err := gz.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func addDirToTar(tw *tar.Writer, srcDir, tarPrefix string) error {
+	return filepath.WalkDir(srcDir, func(cur string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(srcDir, cur)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			if tarPrefix != "" {
+				return tw.WriteHeader(&tar.Header{
+					Name:     strings.TrimSuffix(tarPrefix, "/") + "/",
+					Mode:     0o755,
+					Typeflag: tar.TypeDir,
+				})
+			}
+			return nil
+		}
+		name := filepath.ToSlash(rel)
+		if tarPrefix != "" {
+			name = strings.TrimSuffix(tarPrefix, "/") + "/" + name
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return tw.WriteHeader(&tar.Header{
+				Name:     name + "/",
+				Mode:     0o755,
+				Typeflag: tar.TypeDir,
+			})
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			target, err := os.Readlink(cur)
+			if err != nil {
+				return err
+			}
+			return tw.WriteHeader(&tar.Header{
+				Name:     name,
+				Linkname: target,
+				Mode:     0o777,
+				Typeflag: tar.TypeSymlink,
+			})
+		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+		return addFileToTar(tw, cur, name)
+	})
+}
+
+func addFileToTar(tw *tar.Writer, srcFile, tarName string) error {
+	fi, err := os.Stat(srcFile)
+	if err != nil {
+		return err
+	}
+	mode := int64(fi.Mode().Perm())
+	if mode == 0 {
+		mode = 0o644
+	}
+	if err := tw.WriteHeader(&tar.Header{
+		Name:     tarName,
+		Size:     fi.Size(),
+		Mode:     mode,
+		Typeflag: tar.TypeReg,
+	}); err != nil {
+		return err
+	}
+	f, err := os.Open(srcFile)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	_, err = io.Copy(tw, f)
+	return err
 }
 
 var pep503NormRE = regexp.MustCompile(`[-_.]+`)
@@ -481,6 +824,15 @@ func StartMirrorServer(mirrorDir string) (*MirrorServer, error) {
 		url:       "http://" + ln.Addr().String(),
 	}
 
+	// Ensure partial-clone filters are allowed on all bare mirrors in gitRoot.
+	if ents, derr := os.ReadDir(gitRoot); derr == nil {
+		for _, ent := range ents {
+			if ent.IsDir() && strings.HasSuffix(ent.Name(), ".git") {
+				_ = EnableGitPartialClone(context.Background(), filepath.Join(gitRoot, ent.Name()))
+			}
+		}
+	}
+
 	mux := http.NewServeMux()
 	gitCGI := &cgi.Handler{
 		Path: gitBackend,
@@ -500,6 +852,8 @@ func StartMirrorServer(mirrorDir string) (*MirrorServer, error) {
 	})
 	mux.Handle("/gomod/", http.StripPrefix("/gomod/", http.FileServer(http.Dir(filepath.Join(absMirror, "gomod")))))
 	mux.Handle("/pypi/", http.StripPrefix("/pypi/", http.FileServer(http.Dir(filepath.Join(absMirror, "pypi")))))
+	mux.Handle("/pnpm/", http.StripPrefix("/pnpm/", http.FileServer(http.Dir(filepath.Join(absMirror, "pnpm")))))
+	mux.Handle("/cargo/", http.StripPrefix("/cargo/", http.FileServer(http.Dir(filepath.Join(absMirror, "cargo")))))
 
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Body != nil {

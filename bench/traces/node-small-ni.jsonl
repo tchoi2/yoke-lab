@@ -1,0 +1,15 @@
+{"phase":"PH3","op":"exec","argv":["git","clone","--branch","bench-base","${CORPUS_MIRROR}/git/node-small-ni.git","${WORKDIR}/repo"],"cwd":"${WORKDIR}","timeout_s":300,"expect":{"exit_code":0}}
+{"phase":"PH3","op":"exec","argv":["git","fetch","origin","bench-pin"],"cwd":"${WORKDIR}/repo","timeout_s":120,"expect":{"exit_code":0}}
+{"phase":"PH3","op":"exec","argv":["git","checkout","--detach","1fbd357dc65fd2239cc637f0d8f3e4123b5352ab"],"cwd":"${WORKDIR}/repo","timeout_s":60,"expect":{"exit_code":0}}
+{"phase":"PH3","op":"exec","argv":["git","rev-parse","HEAD"],"cwd":"${WORKDIR}/repo","timeout_s":30,"expect":{"exit_code":0,"stdout_contains":"1fbd357dc65fd2239cc637f0d8f3e4123b5352ab"}}
+{"phase":"PH4","op":"exec","argv":["python3","-c","import io,os,sys,tarfile,urllib.request; dst=os.environ['PNPM_STORE_DIR']; os.makedirs(dst,exist_ok=True); m=os.path.join(dst,'.bench-seeded'); (None if os.path.exists(m) else (tarfile.open(fileobj=io.BytesIO(urllib.request.urlopen(sys.argv[1]).read()),mode='r:gz').extractall(dst), open(m,'w').close()))","${CORPUS_MIRROR}/pnpm/node-small-ni.tar.gz"],"cwd":"${WORKDIR}/repo","env":{"PNPM_STORE_DIR":"${WORKDIR}/.pnpm-store"},"timeout_s":300,"expect":{"exit_code":0}}
+{"phase":"PH4","op":"exec","argv":["pnpm","install","--frozen-lockfile","--offline"],"cwd":"${WORKDIR}/repo","env":{"PNPM_STORE_DIR":"${WORKDIR}/.pnpm-store","CI":"true","COREPACK_ENABLE_DOWNLOAD_PROMPT":"0"},"timeout_s":600,"expect":{"exit_code":0}}
+{"phase":"PH5","op":"exec","argv":["pnpm","run","build"],"cwd":"${WORKDIR}/repo","env":{"PNPM_STORE_DIR":"${WORKDIR}/.pnpm-store","CI":"true"},"timeout_s":300,"expect":{"exit_code":0}}
+{"phase":"PH6a","op":"read","path":"${WORKDIR}/repo/src/parse.ts","limit":4096}
+{"phase":"PH6a","op":"edit","path":"${WORKDIR}/repo/src/parse.ts","edits":[{"old_text":"import type { Agent, Command } from './agents'\n","new_text":"// bench-edit-marker\nimport type { Agent, Command } from './agents'\n"}]}
+{"phase":"PH6a","op":"exec","argv":["pnpm","exec","vitest","run","test/ni/pnpm.spec.ts"],"cwd":"${WORKDIR}/repo","env":{"CI":"true"},"timeout_s":300,"expect":{"exit_code":0}}
+{"phase":"PH6a","op":"edit","path":"${WORKDIR}/repo/src/parse.ts","edits":[{"old_text":"// bench-edit-marker\nimport type { Agent, Command } from './agents'\n","new_text":"import type { Agent, Command } from './agents'\n"}]}
+{"phase":"PH6b","op":"exec","argv":["pnpm","exec","vitest","run"],"cwd":"${WORKDIR}/repo","env":{"CI":"true"},"timeout_s":600,"expect":{"exit_code":0}}
+{"phase":"PH7","op":"exec","argv":["pnpm","exec","tsc","--noEmit","--skipLibCheck"],"cwd":"${WORKDIR}/repo","env":{"CI":"true"},"timeout_s":300,"expect":{"exit_code":0}}
+{"phase":"PH7","op":"exec","argv":["pnpm","exec","tsc","--noEmit","--skipLibCheck"],"cwd":"${WORKDIR}/repo","env":{"CI":"true"},"timeout_s":300,"expect":{"exit_code":0}}
+{"phase":"PH9","op":"model_call","route":"gateway","fixture":"stream-64k-200ms","timeout_s":60,"expect":{"status":200}}

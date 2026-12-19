@@ -1,0 +1,16 @@
+{"phase":"PH3","op":"exec","argv":["git","clone","--branch","bench-base","${CORPUS_MIRROR}/git/git-verylarge-linux.git","${WORKDIR}/repo"],"cwd":"${WORKDIR}","timeout_s":1200,"expect":{"exit_code":0}}
+{"phase":"PH3","op":"exec","argv":["git","fetch","origin","bench-pin"],"cwd":"${WORKDIR}/repo","timeout_s":300,"expect":{"exit_code":0}}
+{"phase":"PH3","op":"exec","argv":["git","checkout","--detach","0c3836482481200ead7b416ca80c68a29cfdaabd"],"cwd":"${WORKDIR}/repo","timeout_s":300,"expect":{"exit_code":0}}
+{"phase":"PH3","op":"exec","argv":["git","rev-parse","HEAD"],"cwd":"${WORKDIR}/repo","timeout_s":30,"expect":{"exit_code":0,"stdout_contains":"0c3836482481200ead7b416ca80c68a29cfdaabd"}}
+{"phase":"PH8","op":"exec","argv":["git","status","--porcelain"],"cwd":"${WORKDIR}/repo","timeout_s":180,"expect":{"exit_code":0,"stdout_equals":""}}
+{"phase":"PH8","op":"exec","argv":["git","init","--bare","${WORKDIR}/.push-target.git"],"cwd":"${WORKDIR}","timeout_s":60,"expect":{"exit_code":0}}
+{"phase":"PH8","op":"exec","argv":["git","remote","add","local-push","${WORKDIR}/.push-target.git"],"cwd":"${WORKDIR}/repo","timeout_s":30,"expect":{"exit_code":0}}
+{"phase":"PH8","op":"read","path":"${WORKDIR}/repo/README","limit":4096}
+{"phase":"PH8","op":"edit","path":"${WORKDIR}/repo/README","edits":[{"old_text":"Linux kernel\n","new_text":"Linux kernel\n# bench-ph8-marker\n"}]}
+{"phase":"PH8","op":"exec","argv":["git","status","--porcelain"],"cwd":"${WORKDIR}/repo","timeout_s":180,"expect":{"exit_code":0,"stdout_contains":"README"}}
+{"phase":"PH8","op":"exec","argv":["git","diff","--stat"],"cwd":"${WORKDIR}/repo","timeout_s":180,"expect":{"exit_code":0,"stdout_contains":"README"}}
+{"phase":"PH8","op":"exec","argv":["git","add","README"],"cwd":"${WORKDIR}/repo","timeout_s":180,"expect":{"exit_code":0}}
+{"phase":"PH8","op":"exec","argv":["git","-c","user.name=bench","-c","user.email=bench@example.invalid","commit","-m","bench ph8 commit"],"cwd":"${WORKDIR}/repo","timeout_s":180,"expect":{"exit_code":0}}
+{"phase":"PH8","op":"exec","argv":["git","push","local-push","HEAD:refs/heads/bench-ph8"],"cwd":"${WORKDIR}/repo","timeout_s":300,"expect":{"exit_code":0}}
+{"phase":"PH8","op":"exec","argv":["git","status","--porcelain"],"cwd":"${WORKDIR}/repo","timeout_s":180,"expect":{"exit_code":0,"stdout_equals":""}}
+{"phase":"PH9","op":"model_call","route":"gateway","fixture":"stream-64k-200ms","timeout_s":60,"expect":{"status":200}}

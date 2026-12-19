@@ -143,22 +143,40 @@ func isFixedGovernor(g string) bool {
 	}
 }
 
+// MaxSmokeConcurrency caps --concurrency in --smoke mode on a loaded host so
+// smoke toggle checks cannot turn into a heavy load burst without --dedicated-host.
+const MaxSmokeConcurrency = 4
+
 // CheckExecutionMode enforces Section 6.5 item 3 fail-closed:
 //   - Smoke mode (--smoke) allows at most a single smoke cell (1 repo, 1 repetition),
 //     even when preflight does not pass.
 //   - Matrix mode requires either a passing preflight or an explicit --dedicated-host flag;
 //     otherwise it refuses fail-closed before running any cell.
 func CheckExecutionMode(pf PreflightResult, isSmoke, dedicatedHost bool, repoCount, reps int) error {
+	return CheckExecutionModeWithConcurrency(pf, isSmoke, dedicatedHost, repoCount, reps, 1)
+}
+
+// CheckExecutionModeWithConcurrency extends CheckExecutionMode to also bound
+// concurrency in --smoke mode on loaded hosts while refusing heavy concurrency
+// sweeps fail-closed unless preflight passes or --dedicated-host is set.
+func CheckExecutionModeWithConcurrency(pf PreflightResult, isSmoke, dedicatedHost bool, repoCount, reps, concurrency int) error {
 	if repoCount <= 0 {
 		return fmt.Errorf("no corpus repos selected")
 	}
 	if reps <= 0 {
 		return fmt.Errorf("reps must be >= 1, got %d", reps)
 	}
+	if concurrency <= 0 {
+		return fmt.Errorf("concurrency must be >= 1, got %d", concurrency)
+	}
 	if isSmoke {
 		if repoCount > 1 || reps > 1 {
 			return fmt.Errorf("quiet-host rule: --smoke mode executes at most a single smoke cell (1 repo, 1 repetition); got repos=%d reps=%d",
 				repoCount, reps)
+		}
+		if !pf.Passed && !dedicatedHost && concurrency > MaxSmokeConcurrency {
+			return fmt.Errorf("quiet-host rule: --smoke mode on a loaded host caps --concurrency at %d (got %d); pass --dedicated-host on a reserved node",
+				MaxSmokeConcurrency, concurrency)
 		}
 		return nil
 	}

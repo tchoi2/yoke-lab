@@ -1,0 +1,15 @@
+{"phase":"PH3","op":"exec","argv":["git","clone","--branch","bench-base","${CORPUS_MIRROR}/git/node-medium-vite.git","${WORKDIR}/repo"],"cwd":"${WORKDIR}","timeout_s":600,"expect":{"exit_code":0}}
+{"phase":"PH3","op":"exec","argv":["git","fetch","origin","bench-pin"],"cwd":"${WORKDIR}/repo","timeout_s":180,"expect":{"exit_code":0}}
+{"phase":"PH3","op":"exec","argv":["git","checkout","--detach","22b299429599834bf1855b53264a28ae5ff8f888"],"cwd":"${WORKDIR}/repo","timeout_s":120,"expect":{"exit_code":0}}
+{"phase":"PH3","op":"exec","argv":["git","rev-parse","HEAD"],"cwd":"${WORKDIR}/repo","timeout_s":30,"expect":{"exit_code":0,"stdout_contains":"22b299429599834bf1855b53264a28ae5ff8f888"}}
+{"phase":"PH4","op":"exec","argv":["python3","-c","import io,os,sys,tarfile,urllib.request; dst=os.environ['PNPM_STORE_DIR']; os.makedirs(dst,exist_ok=True); m=os.path.join(dst,'.bench-seeded'); (None if os.path.exists(m) else (tarfile.open(fileobj=io.BytesIO(urllib.request.urlopen(sys.argv[1]).read()),mode='r:gz').extractall(dst), open(m,'w').close()))","${CORPUS_MIRROR}/pnpm/node-medium-vite.tar.gz"],"cwd":"${WORKDIR}/repo","env":{"PNPM_STORE_DIR":"${WORKDIR}/.pnpm-store"},"timeout_s":600,"expect":{"exit_code":0}}
+{"phase":"PH4","op":"exec","argv":["pnpm","install","--frozen-lockfile","--offline"],"cwd":"${WORKDIR}/repo","env":{"PNPM_STORE_DIR":"${WORKDIR}/.pnpm-store","CI":"true","COREPACK_ENABLE_DOWNLOAD_PROMPT":"0"},"timeout_s":900,"expect":{"exit_code":0}}
+{"phase":"PH5","op":"exec","argv":["pnpm","--filter","vite","run","build-bundle"],"cwd":"${WORKDIR}/repo","env":{"PNPM_STORE_DIR":"${WORKDIR}/.pnpm-store","CI":"true"},"timeout_s":600,"expect":{"exit_code":0}}
+{"phase":"PH6a","op":"read","path":"${WORKDIR}/repo/packages/vite/src/node/utils.ts","limit":4096}
+{"phase":"PH6a","op":"edit","path":"${WORKDIR}/repo/packages/vite/src/node/utils.ts","edits":[{"old_text":"import fs from 'node:fs'\n","new_text":"// bench-edit-marker\nimport fs from 'node:fs'\n"}]}
+{"phase":"PH6a","op":"exec","argv":["pnpm","exec","vitest","run","packages/vite/src/node/__tests__/utils.spec.ts","-t","flattenId"],"cwd":"${WORKDIR}/repo","env":{"CI":"true"},"timeout_s":300,"expect":{"exit_code":0}}
+{"phase":"PH6a","op":"edit","path":"${WORKDIR}/repo/packages/vite/src/node/utils.ts","edits":[{"old_text":"// bench-edit-marker\nimport fs from 'node:fs'\n","new_text":"import fs from 'node:fs'\n"}]}
+{"phase":"PH6b","op":"exec","argv":["pnpm","exec","vitest","run","packages/vite/src/node/__tests__/utils.spec.ts"],"cwd":"${WORKDIR}/repo","env":{"CI":"true"},"timeout_s":600,"expect":{"exit_code":0}}
+{"phase":"PH7","op":"exec","argv":["pnpm","--filter","vite","exec","tsc","--noEmit"],"cwd":"${WORKDIR}/repo","env":{"CI":"true"},"timeout_s":300,"expect":{"exit_code":0}}
+{"phase":"PH7","op":"exec","argv":["pnpm","--filter","vite","exec","tsc","--noEmit"],"cwd":"${WORKDIR}/repo","env":{"CI":"true"},"timeout_s":300,"expect":{"exit_code":0}}
+{"phase":"PH9","op":"model_call","route":"gateway","fixture":"stream-64k-200ms","timeout_s":60,"expect":{"status":200}}

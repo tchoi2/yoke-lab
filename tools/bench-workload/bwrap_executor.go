@@ -32,16 +32,17 @@ const (
 // BwrapExecutorConfig configures the benchmark-side WorkspaceExecutor adapter
 // over a sandbox.Provider (proposal decision D3).
 type BwrapExecutorConfig struct {
-	Provider    sandbox.Provider
-	WorkDir     string
-	HomeDir     string
-	ROPaths     []string
-	DeniedPaths []string
-	ToolchainRO []string
-	ExtraBins   []string
-	GOROOT      string
-	Limits      sandbox.ResourceLimits
-	Network     sandbox.NetworkSpec
+	Provider            sandbox.Provider
+	WorkDir             string
+	HomeDir             string
+	ROPaths             []string
+	DeniedPaths         []string
+	ToolchainRO         []string
+	ExtraBins           []string
+	GOROOT              string
+	AllowEmptyToolchain bool
+	Limits              sandbox.ResourceLimits
+	Network             sandbox.NetworkSpec
 }
 
 // BwrapExecutor implements executor.WorkspaceExecutor for the workload benchmark
@@ -101,7 +102,7 @@ func NewBwrapExecutor(cfg BwrapExecutorConfig) (*BwrapExecutor, error) {
 	tcRO := append([]string(nil), cfg.ToolchainRO...)
 	extraBins := append([]string(nil), cfg.ExtraBins...)
 	goRoot := strings.TrimSpace(cfg.GOROOT)
-	if len(tcRO) == 0 && len(extraBins) == 0 && goRoot == "" {
+	if !cfg.AllowEmptyToolchain && len(tcRO) == 0 && len(extraBins) == 0 && goRoot == "" {
 		tcRO, extraBins, goRoot = DiscoverHostToolchains()
 	}
 
@@ -162,7 +163,7 @@ func ResourceLimitsForSize(size string) (sandbox.ResourceLimits, error) {
 	case "S":
 		return sandbox.ResourceLimits{
 			MaxCPUPercent:    200,
-			MaxMemoryBytes:   2 << 30,
+			MaxMemoryBytes:   4 << 30,
 			MaxPIDs:          maxInt64(512, int64(3*nproc)),
 			MaxFileSizeBytes: 512 << 20,
 			TmpfsSizeBytes:   512 << 20,
@@ -170,7 +171,7 @@ func ResourceLimitsForSize(size string) (sandbox.ResourceLimits, error) {
 	case "", "M":
 		return sandbox.ResourceLimits{
 			MaxCPUPercent:    400,
-			MaxMemoryBytes:   4 << 30,
+			MaxMemoryBytes:   8 << 30,
 			MaxPIDs:          maxInt64(1024, int64(4*nproc)),
 			MaxFileSizeBytes: 1 << 30,
 			TmpfsSizeBytes:   1 << 30,
@@ -178,7 +179,7 @@ func ResourceLimitsForSize(size string) (sandbox.ResourceLimits, error) {
 	case "L":
 		return sandbox.ResourceLimits{
 			MaxCPUPercent:    800,
-			MaxMemoryBytes:   8 << 30,
+			MaxMemoryBytes:   16 << 30,
 			MaxPIDs:          maxInt64(2048, int64(6*nproc)),
 			MaxFileSizeBytes: 2 << 30,
 			TmpfsSizeBytes:   2 << 30,
@@ -241,8 +242,8 @@ func DiscoverHostToolchains() (toolchainRO []string, extraBinDirs []string, goRo
 		}
 	}
 
-	// Discover standalone CLI tools (uv, ruff) outside /usr by exact file path.
-	for _, tool := range []string{"uv", "ruff", "pytest"} {
+	// Discover standalone CLI tools outside /usr by exact file path.
+	for _, tool := range []string{"uv", "ruff", "pytest", "node", "pnpm", "corepack", "cargo", "rustc"} {
 		lp, err := exec.LookPath(tool)
 		if err != nil {
 			continue
@@ -735,7 +736,11 @@ func (e *BwrapExecutor) buildExecEnv(overrides map[string]string, netSpec sandbo
 		env["GOROOT"] = e.goRoot
 	}
 	if vcpus := e.limits.MaxCPUPercent / 100; vcpus > 0 {
-		env["GOMAXPROCS"] = fmt.Sprintf("%d", vcpus)
+		v := fmt.Sprintf("%d", vcpus)
+		env["GOMAXPROCS"] = v
+		env["CARGO_BUILD_JOBS"] = v
+		env["RAYON_NUM_THREADS"] = v
+		env["UV_CONCURRENCY"] = v
 	}
 	if strings.TrimSpace(netSpec.BrokerSocket) != "" {
 		if pEnv, err := broker.ProxyEnv(netSpec.BrokerHost, netSpec.BrokerPort); err == nil {

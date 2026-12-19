@@ -1,0 +1,6 @@
+# Frozen runtime/test dependency lockfile for django/django @ deec9b933ee8496274e4c53217a38f31cb59a27f
+# Generated via uv pip compile targeting Python 3.10 (pure-Python wheels for offline tests/runtests.py).
+asgiref==3.12.1
+sqlparse==0.6.1
+typing-extensions==4.16.0
+tzdata==2026.6

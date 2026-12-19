@@ -5,19 +5,32 @@ const ResultsSchemaVersion = "yoke.bench.results/v1"
 
 // ResultsReport is the top-level JSON document produced by bench-workload run.
 type ResultsReport struct {
-	Schema               string        `json:"schema"`
-	RunID                string        `json:"run_id"`
-	StartedAt            string        `json:"started_at"`
-	Seed                 int64         `json:"seed"`
-	YokeCommit           string        `json:"yoke_commit"`
-	Host                 HostInfo      `json:"host"`
-	Driver               DriverInfo    `json:"driver"`
-	CorpusManifestSHA256 string        `json:"corpus_manifest_sha256"`
-	SmokeOnly            bool          `json:"smoke_only,omitempty"`
-	DedicatedHost        bool          `json:"dedicated_host,omitempty"`
-	HostCacheState       string        `json:"host_cache_state,omitempty"`
-	TraceSummaries       []TraceRunSum `json:"trace_summaries,omitempty"`
-	Cells                []CellResult  `json:"cells"`
+	Schema               string              `json:"schema"`
+	RunID                string              `json:"run_id"`
+	StartedAt            string              `json:"started_at"`
+	Seed                 int64               `json:"seed"`
+	YokeCommit           string              `json:"yoke_commit"`
+	Host                 HostInfo            `json:"host"`
+	Driver               DriverInfo          `json:"driver"`
+	CorpusManifestSHA256 string              `json:"corpus_manifest_sha256"`
+	SmokeOnly            bool                `json:"smoke_only,omitempty"`
+	DedicatedHost        bool                `json:"dedicated_host,omitempty"`
+	HostCacheState       string              `json:"host_cache_state,omitempty"`
+	ConcurrencySummary   *ConcurrencySummary `json:"concurrency_summary,omitempty"`
+	TraceSummaries       []TraceRunSum       `json:"trace_summaries,omitempty"`
+	Cells                []CellResult        `json:"cells"`
+}
+
+// ConcurrencySummary captures aggregate throughput and peak resources when running
+// N sandboxes concurrently (proposal Section 5.7).
+type ConcurrencySummary struct {
+	Concurrency            int     `json:"concurrency"`
+	TotalSandboxes         int     `json:"total_sandboxes"`
+	SucceededSandboxes     int     `json:"succeeded_sandboxes"`
+	AggregateWallMS        float64 `json:"aggregate_wall_ms"`
+	ThroughputSandboxesSec float64 `json:"throughput_sandboxes_per_sec"`
+	PeakGuestRSSBytes      int64   `json:"peak_guest_rss_bytes"`
+	PeakHostRSSBytes       int64   `json:"peak_host_rss_bytes"`
 }
 
 // HostInfo describes the benchmark host hardware and quiet-host preflight snapshot.
@@ -43,11 +56,19 @@ type PreflightResult struct {
 
 // DriverInfo records target driver identity, protocol, isolation tier, and capabilities.
 type DriverInfo struct {
-	Name         string             `json:"name"`
-	Version      string             `json:"version"`
-	Protocol     string             `json:"protocol"`
-	Isolation    string             `json:"isolation"`
-	Capabilities DriverCapabilities `json:"capabilities"`
+	Name               string             `json:"name"`
+	Version            string             `json:"version"`
+	Protocol           string             `json:"protocol"`
+	Isolation          string             `json:"isolation"`
+	Capabilities       DriverCapabilities `json:"capabilities"`
+	ImageRef           string             `json:"image_ref,omitempty"`
+	PlacementKey       string             `json:"placement_key,omitempty"`
+	AttestationSource  string             `json:"attestation_source,omitempty"`
+	AttestationRuntime string             `json:"attestation_runtime,omitempty"`
+	NodeContention     string             `json:"node_contention,omitempty"`
+	NodeLoadSample     string             `json:"node_load_sample,omitempty"`
+	RequestedCPUPct    int                `json:"requested_cpu_percent,omitempty"`
+	RequestedMemBytes  int64              `json:"requested_memory_bytes,omitempty"`
 }
 
 // DriverCapabilities records benchmark-relevant driver capability flags.
@@ -97,7 +118,22 @@ type CellResult struct {
 	RSS              RSSMetrics          `json:"rss"`
 	RPCOverheadMSP50 float64             `json:"rpc_overhead_ms_p50"`
 	GatewayStream    *GatewayStreamStats `json:"gateway_stream,omitempty"`
+	SleepWake        *SleepWakeMetrics   `json:"sleep_wake,omitempty"`
 	InvalidReason    string              `json:"invalid_reason"`
+}
+
+// SleepWakeMetrics summarizes PH2 suspend/resume cycle measurements for one sleep tier.
+type SleepWakeMetrics struct {
+	Tier              string  `json:"tier"`
+	ResumedFromTier   string  `json:"resumed_from_tier,omitempty"`
+	SuspendMSP50      float64 `json:"suspend_ms_p50"`
+	ResumeMSP50       float64 `json:"resume_ms_p50"`
+	FirstExecMSP50    float64 `json:"first_exec_ms_p50"`
+	HeldMemoryBytes   int64   `json:"held_memory_bytes"`
+	HeldDiskBytes     int64   `json:"held_disk_bytes"`
+	PlacementKey      string  `json:"placement_key,omitempty"`
+	StandbySlotUsed   *bool   `json:"standby_slot_used,omitempty"`
+	GenerationMatched bool    `json:"generation_matched"`
 }
 
 // SampleBuckets separates repetition 1 (cold) from repetitions 2..N (warm).

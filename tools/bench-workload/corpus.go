@@ -15,12 +15,23 @@ import (
 
 // CorpusManifest represents bench/corpus.toml (proposal Section 4.1).
 type CorpusManifest struct {
-	Repos []RepoEntry `toml:"repo"`
+	Repos     []RepoEntry      `toml:"repo"`
+	Changelog []ChangelogEntry `toml:"changelog"`
 
 	// Derived metadata populated by LoadCorpusManifest.
 	ManifestPath   string `toml:"-"`
 	ManifestDir    string `toml:"-"`
 	ManifestSHA256 string `toml:"-"`
+}
+
+// ChangelogEntry records candidate replacements or corpus freeze decisions (proposal Section 4.1).
+type ChangelogEntry struct {
+	Date        string `toml:"date"`
+	RepoID      string `toml:"repo_id"`
+	Action      string `toml:"action"`
+	Previous    string `toml:"previous,omitempty"`
+	Replacement string `toml:"replacement,omitempty"`
+	Reason      string `toml:"reason"`
 }
 
 // RepoEntry describes one pinned public open-source corpus repository.
@@ -35,12 +46,14 @@ type RepoEntry struct {
 	Trace          string            `toml:"trace"`
 	Lockfile       string            `toml:"lockfile"`
 	LockfileSHA256 string            `toml:"lockfile_sha256"`
+	SparsePaths    []string          `toml:"sparse_paths"`
 	Toolchain      map[string]string `toml:"toolchain"`
 	Build          []string          `toml:"build"`
 	TestOne        []string          `toml:"test_one"`
 	TestAll        []string          `toml:"test_all"`
 	Lint           []string          `toml:"lint"`
 	Measured       map[string]any    `toml:"measured"`
+	Notes          string            `toml:"notes"`
 }
 
 var allowedPublicHosts = map[string]bool{
@@ -93,6 +106,12 @@ func (m *CorpusManifest) Validate() error {
 			return fmt.Errorf("duplicate corpus repo id %q", r.ID)
 		}
 		seen[r.ID] = true
+	}
+	for i, ch := range m.Changelog {
+		if strings.TrimSpace(ch.Date) == "" || strings.TrimSpace(ch.RepoID) == "" ||
+			strings.TrimSpace(ch.Action) == "" || strings.TrimSpace(ch.Reason) == "" {
+			return fmt.Errorf("corpus changelog[%d] requires date, repo_id, action, and reason", i)
+		}
 	}
 	return nil
 }
@@ -157,6 +176,11 @@ func validateRepoEntry(r RepoEntry, manifestDir string) error {
 	if r.Trace != "" {
 		if filepath.IsAbs(r.Trace) || strings.Contains(r.Trace, "..") {
 			return fmt.Errorf("trace path %q must be a clean manifest-relative path", r.Trace)
+		}
+	}
+	for _, sp := range r.SparsePaths {
+		if strings.TrimSpace(sp) == "" || filepath.IsAbs(sp) || strings.Contains(sp, "..") {
+			return fmt.Errorf("sparse_paths entry %q must be a clean repo-relative path", sp)
 		}
 	}
 	if r.Lockfile != "" {

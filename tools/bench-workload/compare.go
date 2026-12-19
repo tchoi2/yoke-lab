@@ -58,6 +58,7 @@ type CompareReport struct {
 	CandidateRunID  string       `json:"candidate_run_id"`
 	BaselineDriver  string       `json:"baseline_driver"`
 	CandidateDriver string       `json:"candidate_driver"`
+	TogglesDiff     []string     `json:"toggles_diff,omitempty"`
 	CrossSession    bool         `json:"cross_session"`
 	Alpha           float64      `json:"alpha"`
 	MinEffect       float64      `json:"min_effect"`
@@ -244,6 +245,7 @@ func CompareResults(base, cand *ResultsReport, opts CompareOptions) (*CompareRep
 		CandidateRunID:  cand.RunID,
 		BaselineDriver:  base.Driver.Name,
 		CandidateDriver: cand.Driver.Name,
+		TogglesDiff:     diffToggleSets(pairs[0].base.Toggles, pairs[0].cand.Toggles),
 		CrossSession:    base.RunID != cand.RunID,
 		Alpha:           opts.Alpha,
 		MinEffect:       opts.MinEffect,
@@ -252,6 +254,32 @@ func CompareResults(base, cand *ResultsReport, opts CompareOptions) (*CompareRep
 		BootstrapIters:  opts.BootstrapIters,
 		Rows:            rows,
 	}, nil
+}
+
+func diffToggleSets(a, b ToggleSet) []string {
+	var diffs []string
+	if a.Image != b.Image {
+		diffs = append(diffs, fmt.Sprintf("image: %s -> %s", a.Image, b.Image))
+	}
+	if a.DepCache != b.DepCache {
+		diffs = append(diffs, fmt.Sprintf("depcache: %s -> %s", a.DepCache, b.DepCache))
+	}
+	if a.Git != b.Git {
+		diffs = append(diffs, fmt.Sprintf("git: %s -> %s", a.Git, b.Git))
+	}
+	if a.BuildCache != b.BuildCache {
+		diffs = append(diffs, fmt.Sprintf("buildcache: %s -> %s", a.BuildCache, b.BuildCache))
+	}
+	if a.Cred != b.Cred {
+		diffs = append(diffs, fmt.Sprintf("cred: %s -> %s", a.Cred, b.Cred))
+	}
+	if a.Size != b.Size {
+		diffs = append(diffs, fmt.Sprintf("size: %s -> %s", a.Size, b.Size))
+	}
+	if a.Concurrency != b.Concurrency {
+		diffs = append(diffs, fmt.Sprintf("concurrency: %d -> %d", a.Concurrency, b.Concurrency))
+	}
+	return diffs
 }
 
 func verifyComparablePins(base, cand CellResult) error {
@@ -280,29 +308,35 @@ func toolchainEqual(a, b map[string]string) bool {
 func phaseOrderRank(phase string) int {
 	switch phase {
 	case "PH1":
-		return 1
-	case "PH2":
-		return 2
-	case "PH3":
-		return 3
-	case "PH4":
-		return 4
-	case "PH5":
-		return 5
-	case "PH6a":
-		return 6
-	case "PH6b":
-		return 7
-	case "PH7":
-		return 8
-	case "PH8":
-		return 9
-	case "PH9":
 		return 10
+	case "PH2":
+		return 20
+	case "PH2:hot":
+		return 21
+	case "PH2:warm":
+		return 22
+	case "PH2:cold":
+		return 23
+	case "PH3":
+		return 30
+	case "PH4":
+		return 40
+	case "PH5":
+		return 50
+	case "PH6a":
+		return 60
+	case "PH6b":
+		return 65
+	case "PH7":
+		return 70
+	case "PH8":
+		return 80
+	case "PH9":
+		return 90
 	case "PH10":
-		return 11
+		return 100
 	default:
-		return 99
+		return 999
 	}
 }
 
@@ -312,6 +346,9 @@ func FormatCompareMarkdown(rep *CompareReport) string {
 	fmt.Fprintf(&sb, "# Workload Benchmark Comparison\n\n")
 	fmt.Fprintf(&sb, "- Baseline: `%s` (driver: `%s`)\n", rep.BaselineRunID, rep.BaselineDriver)
 	fmt.Fprintf(&sb, "- Candidate: `%s` (driver: `%s`)\n", rep.CandidateRunID, rep.CandidateDriver)
+	if len(rep.TogglesDiff) > 0 {
+		fmt.Fprintf(&sb, "- Toggle delta: `%s`\n", strings.Join(rep.TogglesDiff, "`, `"))
+	}
 	if rep.CrossSession {
 		fmt.Fprintf(&sb, "- Session mode: **cross-session** (separate runs)\n")
 	} else {

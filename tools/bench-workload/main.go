@@ -14,6 +14,14 @@ import (
 	"github.com/tchoi2/yoke/internal/sandbox/bwrap"
 )
 
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string { return strings.Join(*s, ",") }
+func (s *stringSliceFlag) Set(v string) error {
+	*s = append(*s, v)
+	return nil
+}
+
 func main() {
 	// Must execute first so this binary serves as bwrap's __jail-exec and __jail-bridge
 	// entrypoint when launching Linux I2 bubblewrap sandboxes.
@@ -50,10 +58,10 @@ func runCLI(args []string) int {
 }
 
 func printUsage() {
-	_, _ = fmt.Fprintf(os.Stderr, `bench-workload: opt-in workload benchmark suite for yoke sandboxes (Phase P0)
+	_, _ = fmt.Fprintf(os.Stderr, `bench-workload: opt-in workload benchmark suite for yoke sandboxes (Phase P1)
 
 Usage:
-  bench-workload prep-mirror [flags]               Prepare local git/gomod/pypi corpus mirror
+  bench-workload prep-mirror [flags]               Prepare local git/gomod/pypi/pnpm/cargo corpus mirror
   bench-workload run [flags]                       Run workload benchmark cells and emit yoke.bench.results/v1 JSON
   bench-workload compare [flags] <base> <cand>     Compare two results JSON files (Mann-Whitney U + Holm-Bonferroni)
   bench-workload validate [flags]                  Validate corpus manifest, lockfile SHA-256s, and JSONL traces
@@ -98,29 +106,54 @@ func cmdPrepMirror(ctx context.Context, args []string) int {
 
 func cmdRun(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
-	target := fs.String("target", "fake", "Target backend: fake | bwrap")
-	driverBin := fs.String("driver-bin", "", "Optional path to yoke.sandbox.driver/v1 binary for fake target")
+	target := fs.String("target", "fake", "Target backend: fake | bwrap | driver")
+	driverBin := fs.String("driver-bin", "", "Path to yoke.sandbox.driver/v1 binary (for fake or driver target)")
+	driverProfile := fs.String("driver-profile", "", "Named [[sandbox.drivers]] profile from yoke config.toml (for driver target)")
+	yokeConfig := fs.String("yoke-config", "", "Optional path to yoke config.toml when using --driver-profile")
+	minIsolation := fs.String("min-isolation", "", "Minimum isolation floor for external driver target (I1|I2|I3|I4)")
+	egressProfile := fs.String("egress-profile", "", "Optional named egress profile for external driver target")
+	delegateCreds := fs.Bool("delegate-egress-credentials", false, "Request delegated egress credentials on external driver target")
+	remoteWorkDir := fs.String("remote-work-dir", "", "Optional remote workspace dir hint for external driver target")
+	imageRef := fs.String("image-ref", "", "Opaque image reference recorded in results metadata")
+	mirrorURL := fs.String("mirror-url", "", "Optional externally reachable mirror base URL for driver target (empty stages archive via fs.upload)")
+	gatewayURL := fs.String("gateway-url", "", "Optional reachable model gateway URL for PH9 on external driver target")
+	gatewayPlaceholder := fs.String("gateway-placeholder", "", "Optional placeholder token for PH9/PH10 probes")
+	credCallURL := fs.String("cred-call-url", "", "Optional URL for PH10 cred_call when driver advertises egress_credential_injection")
+	netBytesCmd := fs.String("net-bytes-cmd", "", "Optional read-only command printing '<bytes_in> <bytes_out>' for external driver network accounting")
+	nodeLoadCmd := fs.String("node-load-cmd", "", "Optional read-only command sampling external driver node contention")
+
+	var driverArgs, driverEnv, driverEnvFrom stringSliceFlag
+	fs.Var(&driverArgs, "driver-arg", "Repeatable argument passed to the sandbox driver binary")
+	fs.Var(&driverEnv, "driver-env", "Repeatable KEY=VALUE env override for external driver subprocess (never logged)")
+	fs.Var(&driverEnvFrom, "driver-env-from", "Repeatable allowlisted env var name forwarded to external driver subprocess")
+
 	corpusPath := fs.String("corpus", "bench/corpus.toml", "Path to corpus manifest TOML")
 	tracesDir := fs.String("traces-dir", "", "Optional override directory for JSONL trace files")
-	mirrorDir := fs.String("mirror-dir", "", "Path to prepared local corpus mirror directory (required)")
+	mirrorDir := fs.String("mirror-dir", "", "Path to prepared local corpus mirror directory (required unless --mirror-url is set)")
+	cacheDir := fs.String("cache-dir", "", "Optional persistent host cache directory for local-cache / tenant-volume / hardlink-store toggles")
+	remoteCacheDir := fs.String("remote-cache-dir", "", "Optional persistent in-sandbox cache directory on external driver target")
 	reposFlag := fs.String("repo", "", "Comma-separated corpus repo IDs (empty = all)")
-	phasesFlag := fs.String("phases", strings.Join(DefaultP0Phases, ","), "Comma-separated benchmark phases")
+	phasesFlag := fs.String("phases", strings.Join(DefaultP1Phases, ","), "Comma-separated benchmark phases")
 	reps := fs.Int("reps", 0, "Repetitions per cell (default 5; 1 in --smoke mode)")
 	seed := fs.Int64("seed", 1234, "Deterministic PRNG seed for schedule shuffling and bootstrap CIs")
 	smoke := fs.Bool("smoke", false, "Run a single smoke cell (1 repo x 1 rep); allowed on loaded host")
 	dedicatedHost := fs.Bool("dedicated-host", false, "Explicitly authorize full matrix run when quiet-host preflight thresholds are exceeded")
 	allowDynGov := fs.Bool("allow-dynamic-governor", false, "Allow non-fixed CPU scaling governor")
-	gitToggle := fs.String("git", "full", "Git checkout toggle: full | reference | partial-sparse")
-	depCache := fs.String("depcache", "none", "Dependency cache toggle: none | tenant-volume")
+
+	imageToggle := fs.String("image", "toolchain", "Image toggle: bare | toolchain | harness")
+	gitToggle := fs.String("git", "full", "Git checkout toggle: full | partial-sparse | worktree | reference")
+	depCache := fs.String("depcache", "none", "Dependency cache toggle: none | tenant-volume | hardlink-store")
 	buildCache := fs.String("buildcache", "none", "Build cache toggle: none | local-cache")
+	credToggle := fs.String("cred", "header-swap", "Credential path toggle: header-swap | short-lived-mint | local-broker")
 	sizeProfile := fs.String("size", "M", "Resource profile toggle: S | M | L")
+	concurrency := fs.Int("concurrency", 1, "Concurrent identical sandboxes per wave (e.g. 1, 4, 8, 16)")
 	outPath := fs.String("out", "", "Output file path for yoke.bench.results/v1 JSON (empty or '-' prints to stdout)")
 
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	if strings.TrimSpace(*mirrorDir) == "" {
-		_, _ = fmt.Fprintln(os.Stderr, "run: --mirror-dir is required")
+	if strings.TrimSpace(*mirrorDir) == "" && strings.TrimSpace(*mirrorURL) == "" {
+		_, _ = fmt.Fprintln(os.Stderr, "run: --mirror-dir is required (or specify --mirror-url for external driver)")
 		return 2
 	}
 
@@ -134,17 +167,44 @@ func cmdRun(ctx context.Context, args []string) int {
 	}
 
 	toggles := DefaultToggleSet()
-	toggles.Git = *gitToggle
-	toggles.DepCache = *depCache
-	toggles.BuildCache = *buildCache
+	toggles.Image = strings.ToLower(strings.TrimSpace(*imageToggle))
+	toggles.Git = strings.ToLower(strings.TrimSpace(*gitToggle))
+	toggles.DepCache = strings.ToLower(strings.TrimSpace(*depCache))
+	toggles.BuildCache = strings.ToLower(strings.TrimSpace(*buildCache))
+	toggles.Cred = strings.ToLower(strings.TrimSpace(*credToggle))
 	toggles.Size = strings.ToUpper(strings.TrimSpace(*sizeProfile))
+	toggles.Concurrency = *concurrency
 
 	cfg := RunConfig{
-		TargetName:           *target,
-		DriverBin:            *driverBin,
+		TargetName: *target,
+		DriverBin:  *driverBin,
+		DriverArgs: []string(driverArgs),
+		ExternalDriver: ExternalDriverConfig{
+			ProfileName:               *driverProfile,
+			YokeConfigPath:            *yokeConfig,
+			Bin:                       *driverBin,
+			Args:                      []string(driverArgs),
+			Env:                       []string(driverEnv),
+			EnvFrom:                   []string(driverEnvFrom),
+			MinIsolation:              *minIsolation,
+			EgressProfile:             *egressProfile,
+			DelegateEgressCredentials: *delegateCreds,
+			RemoteWorkDir:             *remoteWorkDir,
+			ImageRef:                  *imageRef,
+			MirrorURL:                 *mirrorURL,
+			MirrorDir:                 *mirrorDir,
+			GatewayURL:                *gatewayURL,
+			GatewayPlaceholder:        *gatewayPlaceholder,
+			CredCallURL:               *credCallURL,
+			NetBytesCmd:               *netBytesCmd,
+			NodeLoadCmd:               *nodeLoadCmd,
+		},
 		CorpusPath:           *corpusPath,
 		TracesDir:            *tracesDir,
 		MirrorDir:            *mirrorDir,
+		CacheDir:             *cacheDir,
+		RemoteCacheDir:       *remoteCacheDir,
+		CredCallURL:          *credCallURL,
 		Repos:                splitCSV(*reposFlag),
 		Phases:               splitCSV(*phasesFlag),
 		Reps:                 effReps,
