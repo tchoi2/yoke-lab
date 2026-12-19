@@ -1111,6 +1111,9 @@ func (d *Driver) cleanupSandbox(sb *fakeSandbox) {
 	if d.sleepEnabled() {
 		sb.sleep.closeStop()
 		d.killStopped(sb)
+	}
+	killSandboxProcesses(sb.baseDir)
+	if d.sleepEnabled() {
 		if d.cfg.FaultDestroyKeepsGeneration {
 			// Mutation: leave the sleep journal and the durable disk behind, so a
 			// restarted driver resurrects the destroyed sandbox as suspended.

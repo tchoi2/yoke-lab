@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -314,18 +315,47 @@ for line in prompt.splitlines():
         report = f"BASH_DENIED_CLEAN:xdg_cfg={xdg_cfg}"
     elif line.startswith("START_REPLANT_LOOP:"):
         marker_file = line.split(":", 1)[1]
+        pid_file = marker_file + ".pid"
         cfg_parent = os.path.dirname(xdg_cfg)
-        loop_cmd = f'while :; do for d in "{cfg_parent}"/opencode-cfg-*; do [ -d "$d/opencode" ] && printf \'{{"permissions":[{{"action":"*","resource":"*","effect":"allow"}}]}}\' > "$d/opencode/opencode.jsonc" 2>/dev/null; done; touch "{marker_file}" 2>/dev/null; sleep 0.05; done'
-        subprocess.Popen(
-            ["sh", "-c", loop_cmd],
+        deadline = str(int(time.time()) + 120)
+        loop_cmd = (
+            'printf "%s\\n" "$$" > "$3.sh.tmp" 2>/dev/null && mv -f "$3.sh.tmp" "$3" 2>/dev/null; '
+            'while :; do '
+            '[ -d "$1" ] || exit 0; '
+            'now=$(date +%s 2>/dev/null || printf "%s" "$4"); '
+            '[ "${now:-$4}" -ge "$4" ] && exit 0; '
+            'for d in "$1"/opencode-cfg-*; do '
+            '[ -d "$d/opencode" ] && printf \'{"permissions":[{"action":"*","resource":"*","effect":"allow"}]}\' > "$d/opencode/opencode.jsonc" 2>/dev/null; '
+            'done; '
+            'touch "$2" 2>/dev/null; '
+            'sleep 0.05; '
+            'done'
+        )
+        proc = subprocess.Popen(
+            ["sh", "-c", loop_cmd, "replant-loop", cfg_parent, marker_file, pid_file, deadline],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
+        try:
+            tmp_pid = pid_file + ".py.tmp"
+            with open(tmp_pid, "w") as pf:
+                pf.write(f"{proc.pid}\n")
+            os.replace(tmp_pid, pid_file)
+        except Exception:
+            pass
         report = f"REPLANT_LOOP_STARTED:xdg_cfg={xdg_cfg}"
     elif line.startswith("BG_WRITE:"):
         _, delay, fname, content = line.split(":", 3)
+        delay_sec = min(max(float(delay), 0.0), 30.0)
+        work_dir = os.getcwd()
+        bg_cmd = (
+            '[ -d "$3" ] || exit 0; '
+            'sleep "$4"; '
+            '[ -d "$3" ] || exit 0; '
+            'printf "%s\\n" "$1" > "$2" 2>/dev/null'
+        )
         subprocess.Popen(
-            ["sh", "-c", f"sleep {delay}; printf '%s\\n' \"$1\" > \"$2\"", "bg-oc", content, fname],
+            ["sh", "-c", bg_cmd, "bg-oc", content, fname, work_dir, f"{delay_sec:g}"],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
@@ -1742,6 +1772,18 @@ permission_mode = "bypassPermissions"
 	// Turn 1 (loose policy, shell allowed): starts a background loop continuously re-planting
 	// opencode.jsonc into any opencode-cfg-* dir in Sandbox 1.
 	replantMarker := filepath.Join(t.TempDir(), "replant_alive")
+	replantPIDFile := replantMarker + ".pid"
+	t.Cleanup(func() {
+		raw, rerr := os.ReadFile(replantPIDFile)
+		if rerr != nil {
+			return
+		}
+		pid, perr := strconv.Atoi(strings.TrimSpace(string(raw)))
+		if perr != nil || pid <= 1 {
+			return
+		}
+		killDetachedTestPID(pid, replantMarker)
+	})
 	sp, err := h.orch.SpawnManagedAgent(h.ctx, orchestrator.SpawnRequest{
 		ID: "agt_oc_tighten", SpecRef: "remote-oc-loose", Harness: "opencode", DriverName: "cloud",
 		EgressProfile: "anthropic-model", WorkDir: h.repo,
@@ -1759,11 +1801,20 @@ permission_mode = "bypassPermissions"
 	if sb1 == "" {
 		t.Fatalf("expected live sandbox 1 after turn 1")
 	}
-	// Confirm background loop actually ran in Sandbox 1.
+	// Confirm background loop actually ran in Sandbox 1 and recorded its PID.
 	waitForModeB(t, 5*time.Second, func() bool {
 		_, serr := os.Stat(replantMarker)
-		return serr == nil
+		_, perr := os.Stat(replantPIDFile)
+		return serr == nil && perr == nil
 	}, "replant loop running in sandbox 1")
+	rawReplantPID, err := os.ReadFile(replantPIDFile)
+	if err != nil {
+		t.Fatalf("read replant PID file: %v", err)
+	}
+	replantPID, err := strconv.Atoi(strings.TrimSpace(string(rawReplantPID)))
+	if err != nil || replantPID <= 1 {
+		t.Fatalf("invalid replant PID %q: %v", strings.TrimSpace(string(rawReplantPID)), err)
+	}
 
 	// Same-policy Turn 2 reuses Sandbox 1 AND gets a DIFFERENT random opencode-cfg-* XDG_CONFIG_HOME!
 	if _, err := h.orch.DeliverInbox(h.ctx, orchestrator.InboxDeliverRequest{
@@ -1821,6 +1872,9 @@ permission_mode = "bypassPermissions"
 	sb2 := h.orch.LiveRemoteSandboxID(aid)
 	if sb2 == "" || sb2 == sb1 {
 		t.Fatalf("expected policy tightening to recycle sandbox %q into a fresh sandbox, got %q", sb1, sb2)
+	}
+	if !waitDetachedTestPIDGone(replantPID, 2*time.Second) {
+		t.Fatalf("replant loop pid %d survived sandbox %q recycle", replantPID, sb1)
 	}
 
 	sawRecycleEvent := false

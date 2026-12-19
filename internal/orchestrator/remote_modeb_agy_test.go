@@ -305,8 +305,16 @@ for line in prompt.splitlines():
         report_parts.append("PLANTED_WS_EXT")
     elif line.startswith("BG_WRITE:"):
         _, delay, fname, content = line.split(":", 3)
+        delay_sec = min(max(float(delay), 0.0), 30.0)
+        work_dir = os.getcwd()
+        bg_cmd = (
+            '[ -d "$3" ] || exit 0; '
+            'sleep "$4"; '
+            '[ -d "$3" ] || exit 0; '
+            'printf "%%s\\n" "$1" > "$2" 2>/dev/null'
+        )
         subprocess.Popen(
-            ["sh", "-c", f"sleep {delay}; printf '%%s\n' \"$1\" > \"$2\"", "bg-agy", content, fname],
+            ["sh", "-c", bg_cmd, "bg-agy", content, fname, work_dir, f"{delay_sec:g}"],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             start_new_session=True,
         )

@@ -205,16 +205,20 @@ while True:
                     content = parts[2] if len(parts) == 3 else "post-turn-bg"
                     # Simulate a background Bash / hook process that writes to the
                     # workspace AFTER the turn ends and snapshot_pending clears.
+                    work_dir = os.getcwd()
                     bg_code = (
                         "import os, sys, time; "
-                        "time.sleep(float(sys.argv[3])); "
+                        "wd = sys.argv[4]; "
+                        "os.path.isdir(wd) or sys.exit(0); "
+                        "time.sleep(min(max(float(sys.argv[3]), 0.0), 30.0)); "
+                        "os.path.isdir(wd) or sys.exit(0); "
                         "p = sys.argv[1]; "
                         "d = os.path.dirname(p); "
                         "d and os.makedirs(d, exist_ok=True); "
                         "open(p, 'w').write(sys.argv[2] + '\\n')"
                     )
                     subprocess.Popen(
-                        [sys.executable, "-c", bg_code, rel_path, content, "0.6"],
+                        [sys.executable, "-c", bg_code, rel_path, content, "0.6", work_dir],
                         stdin=subprocess.DEVNULL,
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
