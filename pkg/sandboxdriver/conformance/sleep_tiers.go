@@ -19,13 +19,17 @@ import (
 	"github.com/tchoi2/yoke/pkg/sandboxdriver"
 )
 
-// Sleep-tier conformance (hot and cold). These checks run only when the driver
-// advertises capabilities.sleep_tiers at handshake (see Run), so a driver without
-// tiers sees exactly the legacy suite.
+// Sleep-tier conformance (hot, warm and cold). These checks run only when the
+// driver advertises capabilities.sleep_tiers at handshake (see Run), so a driver
+// without tiers sees exactly the legacy suite.
 
 const (
-	sleepRoundTripCycles = 20
-	sleepMonotonicCycles = 50
+	sleepRoundTripCycles     = 20
+	sleepMonotonicCycles     = 50
+	sleepWarmSingleUseTrials = 10
+	sleepClockStepAttempts   = 3
+	defaultClockSleep        = 60 * time.Second
+	defaultClockBound        = 50 * time.Millisecond
 	// sleepNotifyWithin bounds how long a provider-initiated demotion may take to
 	// reach the client as a sandbox.state notification.
 	sleepNotifyWithin = time.Second
@@ -42,6 +46,10 @@ func sleepTierChecks() []checkFn {
 		{"sleep_demotion", checkSleepDemotion},
 		{"sleep_state_notification", checkSleepStateNotification},
 		{"sleep_destroy_all_tiers", checkSleepDestroyAllTiers},
+		{"sleep_warm_single_use", checkSleepWarmSingleUse},
+		{"sleep_warm_clock_step", checkSleepWarmClockStep},
+		{"sleep_warm_durability", checkSleepWarmDurability},
+		{"sleep_warm_single_use_record", checkSleepWarmSingleUseRecord},
 	}
 }
 
@@ -226,8 +234,8 @@ func (s *sleepSession) suspendView(ctx context.Context, id string, sus sandboxdr
 		return fmt.Errorf("sandbox.status held (mem=%d disk=%d) disagrees with sandbox.suspend (mem=%d disk=%d)",
 			st.HeldMemoryBytes, st.HeldDiskBytes, sus.HeldMemoryBytes, sus.HeldDiskBytes)
 	}
-	if sus.Tier == sandboxdriver.SleepTierCold && (sus.HeldMemoryBytes != 0 || st.HeldMemoryBytes != 0) {
-		return fmt.Errorf("cold reports held_memory_bytes=%d, want 0", sus.HeldMemoryBytes)
+	if (sus.Tier == sandboxdriver.SleepTierCold || sus.Tier == sandboxdriver.SleepTierWarm) && (sus.HeldMemoryBytes != 0 || st.HeldMemoryBytes != 0) {
+		return fmt.Errorf("%s reports held_memory_bytes=%d, want 0", sus.Tier, sus.HeldMemoryBytes)
 	}
 	l, found, supported, err := s.listed(ctx, id)
 	if err != nil {
@@ -385,18 +393,19 @@ func (s *sleepSession) roundTripTier(ctx context.Context, tier string) error {
 		return err
 	}
 	id := created.SandboxID
-	var prevGen, hotPID, placement string
+	keepsProcs := tier == sandboxdriver.SleepTierHot || tier == sandboxdriver.SleepTierWarm
+	var prevGen, keepPID, placement string
 	for i := 0; i < sleepRoundTripCycles; i++ {
 		if err := s.writeMarker(ctx, id, strconv.Itoa(i)); err != nil {
 			return fmt.Errorf("cycle %d: %w", i, err)
 		}
-		pid := hotPID
-		if tier == sandboxdriver.SleepTierCold || i == 0 {
+		pid := keepPID
+		if !keepsProcs || i == 0 {
 			if pid, err = s.startBackground(ctx, id); err != nil {
 				return fmt.Errorf("cycle %d: %w", i, err)
 			}
-			if tier == sandboxdriver.SleepTierHot {
-				hotPID = pid
+			if keepsProcs {
+				keepPID = pid
 			}
 		}
 		sus, err := s.c.SuspendSandboxWith(ctx, sandboxdriver.SuspendSandboxReq{SandboxID: id, Tier: tier})
@@ -451,15 +460,15 @@ func (s *sleepSession) roundTripTier(ctx context.Context, tier string) error {
 		if got != strconv.Itoa(i) {
 			return fmt.Errorf("cycle %d: HOME marker = %q, want %q", i, got, strconv.Itoa(i))
 		}
-		live, err := s.aliveSettled(ctx, id, pid, tier == sandboxdriver.SleepTierCold)
+		live, err := s.aliveSettled(ctx, id, pid, !keepsProcs)
 		if err != nil {
 			return fmt.Errorf("cycle %d: %w", i, err)
 		}
 		switch {
-		case tier == sandboxdriver.SleepTierHot && !live:
-			return fmt.Errorf("cycle %d: background process %s did not survive a hot cycle", i, pid)
-		case tier == sandboxdriver.SleepTierCold && live:
-			return fmt.Errorf("cycle %d: background process %s survived a cold cycle", i, pid)
+		case keepsProcs && !live:
+			return fmt.Errorf("cycle %d: background process %s did not survive a %s cycle", i, pid, tier)
+		case !keepsProcs && live:
+			return fmt.Errorf("cycle %d: background process %s survived a %s cycle", i, pid, tier)
 		}
 	}
 	return nil
@@ -1034,4 +1043,497 @@ func (s *sleepSession) requireGone(ctx context.Context, c *sandboxdriver.Client,
 		}
 	}
 	return nil
+}
+
+func checkSleepWarmSingleUse(ctx context.Context, cfg Config, _ *Report) (string, bool, error) {
+	s, err := openSleepSession(ctx, cfg)
+	if err != nil {
+		return "", false, err
+	}
+	defer s.close()
+	if !s.caps.Advertises(sandboxdriver.SleepTierWarm) {
+		return "driver does not advertise warm", true, nil
+	}
+
+	created, cleanup, err := s.newSandbox(ctx)
+	defer cleanup()
+	if err != nil {
+		return "", false, err
+	}
+	id := created.SandboxID
+
+	// Suspend warm (g1), resume (ok), suspend warm (g2), resume naming g1:
+	// STATE_LOST with data; sandbox stays suspended at g2; resume naming g2 succeeds.
+	sus1, err := s.c.SuspendSandboxWith(ctx, sandboxdriver.SuspendSandboxReq{SandboxID: id, Tier: sandboxdriver.SleepTierWarm})
+	if err != nil {
+		return "", false, fmt.Errorf("first warm suspend: %w", err)
+	}
+	g1 := sus1.FilesystemGenerationID
+	if g1 == "" {
+		return "", false, errors.New("first warm suspend returned empty filesystem_generation_id")
+	}
+	if res1, err := s.c.ResumeSandboxWith(ctx, sandboxdriver.ResumeSandboxReq{SandboxID: id, ExpectedFilesystemGenerationID: g1}); err != nil {
+		return "", false, fmt.Errorf("first warm resume: %w", err)
+	} else if res1.State != sandboxdriver.StateRunning || res1.FilesystemGenerationID != g1 {
+		return "", false, fmt.Errorf("first warm resume: state=%q gen=%q, want running at %q", res1.State, res1.FilesystemGenerationID, g1)
+	}
+
+	sus2, err := s.c.SuspendSandboxWith(ctx, sandboxdriver.SuspendSandboxReq{SandboxID: id, Tier: sandboxdriver.SleepTierWarm})
+	if err != nil {
+		return "", false, fmt.Errorf("second warm suspend: %w", err)
+	}
+	g2 := sus2.FilesystemGenerationID
+	if g2 == "" || g2 == g1 {
+		return "", false, fmt.Errorf("second warm suspend generation %q must be new (was %q)", g2, g1)
+	}
+
+	_, err = s.c.ResumeSandboxWith(ctx, sandboxdriver.ResumeSandboxReq{SandboxID: id, ExpectedFilesystemGenerationID: g1})
+	data, serr := requireStateError(err, sandboxdriver.ErrStateLost, "resume naming previous warm generation g1")
+	if serr != nil {
+		return "", false, serr
+	}
+	if data.FilesystemGenerationID == "" {
+		return "", false, errors.New("STATE_LOST for g1 carries no filesystem_generation_id")
+	}
+
+	st, err := s.c.SandboxStatus(ctx, id)
+	if err != nil {
+		return "", false, fmt.Errorf("sandbox.status after refused g1 resume: %w", err)
+	}
+	if st.State != sandboxdriver.StateSuspended || st.SleepTier != sandboxdriver.SleepTierWarm || st.FilesystemGenerationID != g2 {
+		return "", false, fmt.Errorf("after refused g1 resume sandbox is state=%q tier=%q gen=%q, want suspended warm at %q",
+			st.State, st.SleepTier, st.FilesystemGenerationID, g2)
+	}
+
+	res2, err := s.c.ResumeSandboxWith(ctx, sandboxdriver.ResumeSandboxReq{SandboxID: id, ExpectedFilesystemGenerationID: g2})
+	if err != nil {
+		return "", false, fmt.Errorf("resume naming g2: %w", err)
+	}
+	if res2.State != sandboxdriver.StateRunning || res2.ResumedFromTier != sandboxdriver.SleepTierWarm || res2.FilesystemGenerationID != g2 {
+		return "", false, fmt.Errorf("resume naming g2: state=%q tier=%q gen=%q, want running warm at %q",
+			res2.State, res2.ResumedFromTier, res2.FilesystemGenerationID, g2)
+	}
+
+	// Second resume naming a consumed warm generation: STATE_LOST, 10 of 10.
+	curGen := g2
+	for trial := 0; trial < sleepWarmSingleUseTrials; trial++ {
+		if trial > 0 {
+			sus, err := s.c.SuspendSandboxWith(ctx, sandboxdriver.SuspendSandboxReq{SandboxID: id, Tier: sandboxdriver.SleepTierWarm})
+			if err != nil {
+				return "", false, fmt.Errorf("trial %d: warm suspend: %w", trial, err)
+			}
+			curGen = sus.FilesystemGenerationID
+			res, err := s.c.ResumeSandboxWith(ctx, sandboxdriver.ResumeSandboxReq{SandboxID: id, ExpectedFilesystemGenerationID: curGen})
+			if err != nil {
+				return "", false, fmt.Errorf("trial %d: first warm resume of %s: %w", trial, curGen, err)
+			}
+			if res.State != sandboxdriver.StateRunning || res.FilesystemGenerationID != curGen {
+				return "", false, fmt.Errorf("trial %d: first warm resume state=%q gen=%q, want running at %q", trial, res.State, res.FilesystemGenerationID, curGen)
+			}
+		}
+		_, err := s.c.ResumeSandboxWith(ctx, sandboxdriver.ResumeSandboxReq{SandboxID: id, ExpectedFilesystemGenerationID: curGen})
+		d, serr := requireStateError(err, sandboxdriver.ErrStateLost, fmt.Sprintf("trial %d second resume of consumed warm generation %s", trial, curGen))
+		if serr != nil {
+			return "", false, serr
+		}
+		if d.FilesystemGenerationID == "" {
+			return "", false, fmt.Errorf("trial %d: STATE_LOST carries no filesystem_generation_id", trial)
+		}
+	}
+	return fmt.Sprintf("stale warm generation refused without disturbing suspended state; consumed warm generation returned STATE_LOST %d/%d", sleepWarmSingleUseTrials, sleepWarmSingleUseTrials), false, nil
+}
+
+func checkSleepWarmClockStep(ctx context.Context, cfg Config, _ *Report) (string, bool, error) {
+	s, err := openSleepSession(ctx, cfg)
+	if err != nil {
+		return "", false, err
+	}
+	defer s.close()
+
+	var tiers []string
+	for _, tier := range []string{sandboxdriver.SleepTierWarm, sandboxdriver.SleepTierHot} {
+		if s.caps.Advertises(tier) {
+			tiers = append(tiers, tier)
+		}
+	}
+	if len(tiers) == 0 {
+		return "needs hot or warm advertised", true, nil
+	}
+	clockSleep := cfg.ClockSleep
+	if clockSleep <= 0 {
+		clockSleep = defaultClockSleep
+	}
+	clockBound := cfg.ClockBound
+	if clockBound <= 0 {
+		clockBound = defaultClockBound
+	}
+
+	var maxSkew time.Duration
+	for _, tier := range tiers {
+		skew, err := s.clockStepTier(ctx, tier, clockSleep, clockBound)
+		if err != nil {
+			return "", false, fmt.Errorf("tier %s: %w", tier, err)
+		}
+		if skew > maxSkew {
+			maxSkew = skew
+		}
+	}
+	return fmt.Sprintf("tiers=%v attempts=%d clock_sleep=%s clock_bound=%s max_abs_skew=%s",
+		tiers, sleepClockStepAttempts, clockSleep, clockBound, maxSkew), false, nil
+}
+
+func (s *sleepSession) clockStepTier(ctx context.Context, tier string, clockSleep, clockBound time.Duration) (time.Duration, error) {
+	created, cleanup, err := s.newSandbox(ctx)
+	defer cleanup()
+	if err != nil {
+		return 0, err
+	}
+	id := created.SandboxID
+	var maxAbs time.Duration
+	for attempt := 0; attempt < sleepClockStepAttempts; attempt++ {
+		sus, err := s.c.SuspendSandboxWith(ctx, sandboxdriver.SuspendSandboxReq{SandboxID: id, Tier: tier})
+		if err != nil {
+			return 0, fmt.Errorf("attempt %d: sandbox.suspend: %w", attempt, err)
+		}
+		timer := time.NewTimer(clockSleep)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return 0, ctx.Err()
+		}
+		res, err := s.c.ResumeSandboxWith(ctx, sandboxdriver.ResumeSandboxReq{SandboxID: id, ExpectedFilesystemGenerationID: sus.FilesystemGenerationID})
+		if err != nil {
+			return 0, fmt.Errorf("attempt %d: sandbox.resume: %w", attempt, err)
+		}
+		if res.State != sandboxdriver.StateRunning || res.ResumedFromTier != tier {
+			return 0, fmt.Errorf("attempt %d: resume state=%q tier=%q, want running %s", attempt, res.State, res.ResumedFromTier, tier)
+		}
+		if res.ClockResynced != nil && !*res.ClockResynced {
+			return 0, fmt.Errorf("attempt %d: resume reported clock_resynced=false", attempt)
+		}
+
+		t0 := time.Now()
+		probe, err := s.c.ExecRun(ctx, sandboxdriver.ExecRunReq{SandboxID: id, Argv: sandboxdriver.GuestClockProbeArgv})
+		t1 := time.Now()
+		if err != nil {
+			return 0, fmt.Errorf("attempt %d: clock probe exec.run: %w", attempt, err)
+		}
+		if probe.ExitCode != 0 {
+			return 0, fmt.Errorf("attempt %d: clock probe exited %d", attempt, probe.ExitCode)
+		}
+		raw, derr := base64.StdEncoding.DecodeString(probe.StdoutB64)
+		if derr != nil {
+			return 0, fmt.Errorf("attempt %d: clock probe stdout not base64: %w", attempt, derr)
+		}
+		out := strings.TrimSpace(string(raw))
+		ns, perr := strconv.ParseInt(out, 10, 64)
+		if perr != nil {
+			return 0, fmt.Errorf("attempt %d: clock probe stdout %q is not unix nanoseconds: %w", attempt, out, perr)
+		}
+		rtt := t1.Sub(t0)
+		if rtt < 0 {
+			rtt = 0
+		}
+		mid := t0.Add(rtt / 2)
+		skew := time.Unix(0, ns).Sub(mid)
+		absSkew := skew
+		if absSkew < 0 {
+			absSkew = -absSkew
+		}
+		limit := clockBound + rtt/2
+		if absSkew > limit {
+			return 0, fmt.Errorf("attempt %d: guest clock skew %s exceeds bound %s (clock_bound=%s + rtt/2=%s)",
+				attempt, skew, limit, clockBound, rtt/2)
+		}
+		if absSkew > maxAbs {
+			maxAbs = absSkew
+		}
+	}
+	return maxAbs, nil
+}
+
+func checkSleepWarmDurability(ctx context.Context, cfg Config, _ *Report) (string, bool, error) {
+	if cfg.SleepFaultDir == "" {
+		return "needs fault hook (Config.SleepFaultDir is empty)", true, nil
+	}
+	s, err := openSleepSession(ctx, cfg)
+	if err != nil {
+		return "", false, err
+	}
+	if !s.caps.Advertises(sandboxdriver.SleepTierWarm) {
+		s.close()
+		return "driver does not advertise warm", true, nil
+	}
+
+	// 1. crash_mid_warm_suspend with a previous generation, then restart:
+	// resume must serve the previous generation or STATE_LOST, never a partial image.
+	prevTier := sandboxdriver.SleepTierWarm
+	if s.caps.Advertises(sandboxdriver.SleepTierCold) {
+		prevTier = sandboxdriver.SleepTierCold
+	}
+	created1, err := s.c.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: s.cfg.ExpectedIsolation})
+	if err != nil {
+		s.close()
+		return "", false, fmt.Errorf("crash_mid_warm_suspend create: %w", err)
+	}
+	id1, ref1 := created1.SandboxID, created1.RemoteRef
+	if err := s.writeMarker(ctx, id1, "before-warm-crash"); err != nil {
+		s.close()
+		return "", false, fmt.Errorf("crash_mid_warm_suspend marker: %w", err)
+	}
+	prevSus, err := s.c.SuspendSandboxWith(ctx, sandboxdriver.SuspendSandboxReq{SandboxID: id1, Tier: prevTier})
+	if err != nil {
+		s.close()
+		return "", false, fmt.Errorf("crash_mid_warm_suspend previous %s suspend: %w", prevTier, err)
+	}
+	if _, err := s.c.ResumeSandboxWith(ctx, sandboxdriver.ResumeSandboxReq{SandboxID: id1, ExpectedFilesystemGenerationID: prevSus.FilesystemGenerationID}); err != nil {
+		s.close()
+		return "", false, fmt.Errorf("crash_mid_warm_suspend previous resume: %w", err)
+	}
+	if err := s.writeFault(id1, map[string]string{"kind": "crash_mid_warm_suspend"}); err != nil {
+		s.close()
+		return "", false, err
+	}
+	if _, err := s.c.SuspendSandboxWith(ctx, sandboxdriver.SuspendSandboxReq{SandboxID: id1, Tier: sandboxdriver.SleepTierWarm}); err == nil {
+		s.close()
+		return "", false, errors.New("crash_mid_warm_suspend: warm suspend succeeded instead of crashing")
+	}
+	s.close()
+
+	s2, err := openSleepSession(ctx, cfg)
+	if err != nil {
+		return "", false, fmt.Errorf("restart after crash_mid_warm_suspend (with prior gen): %w", err)
+	}
+	defer func() {
+		_, _ = s2.c.DestroySandboxWithRef(context.Background(), id1, ref1)
+	}()
+	res1, err := s2.c.ResumeSandboxWith(ctx, sandboxdriver.ResumeSandboxReq{SandboxID: id1})
+	if err != nil {
+		if _, serr := requireStateError(err, sandboxdriver.ErrStateLost, "restart after crash_mid_warm_suspend"); serr != nil {
+			s2.close()
+			return "", false, serr
+		}
+		if rerr := s2.requireNotRunning(ctx, id1, "after crash_mid_warm_suspend STATE_LOST"); rerr != nil {
+			s2.close()
+			return "", false, rerr
+		}
+	} else {
+		if res1.FilesystemGenerationID != prevSus.FilesystemGenerationID {
+			s2.close()
+			return "", false, fmt.Errorf("crash_mid_warm_suspend: restart served generation %q, want previous %q or STATE_LOST (partial image served)",
+				res1.FilesystemGenerationID, prevSus.FilesystemGenerationID)
+		}
+		if got, rerr := s2.readMarker(ctx, id1); rerr != nil || got != "before-warm-crash" {
+			s2.close()
+			return "", false, fmt.Errorf("crash_mid_warm_suspend: HOME marker = %q, err=%v", got, rerr)
+		}
+	}
+	_, _ = s2.c.DestroySandboxWithRef(ctx, id1, ref1)
+
+	// 1b. crash_mid_warm_suspend on a sandbox with no prior generation -> STATE_LOST.
+	created2, err := s2.c.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: s2.cfg.ExpectedIsolation})
+	if err != nil {
+		s2.close()
+		return "", false, fmt.Errorf("crash_mid_warm_suspend (fresh) create: %w", err)
+	}
+	id2, ref2 := created2.SandboxID, created2.RemoteRef
+	if err := s2.writeFault(id2, map[string]string{"kind": "crash_mid_warm_suspend"}); err != nil {
+		s2.close()
+		return "", false, err
+	}
+	if _, err := s2.c.SuspendSandboxWith(ctx, sandboxdriver.SuspendSandboxReq{SandboxID: id2, Tier: sandboxdriver.SleepTierWarm}); err == nil {
+		s2.close()
+		return "", false, errors.New("crash_mid_warm_suspend (fresh): warm suspend succeeded instead of crashing")
+	}
+	s2.close()
+
+	s3, err := openSleepSession(ctx, cfg)
+	if err != nil {
+		return "", false, fmt.Errorf("restart after crash_mid_warm_suspend (fresh): %w", err)
+	}
+	defer s3.close()
+	defer func() {
+		_, _ = s3.c.DestroySandboxWithRef(context.Background(), id2, ref2)
+	}()
+	_, err = s3.c.ResumeSandboxWith(ctx, sandboxdriver.ResumeSandboxReq{SandboxID: id2})
+	if _, serr := requireStateError(err, sandboxdriver.ErrStateLost, "restart after first warm suspend crash"); serr != nil {
+		return "", false, serr
+	}
+	if err := s3.requireNotRunning(ctx, id2, "after first warm suspend crash"); err != nil {
+		return "", false, err
+	}
+
+	// 2. warm_snapshot_checksum -> STATE_CORRUPT (never resumed).
+	chkID, chkGen, chkCleanup, err := s3.suspendedSandbox(ctx, sandboxdriver.SleepTierWarm, "warm-checksum")
+	defer chkCleanup()
+	if err != nil {
+		return "", false, fmt.Errorf("warm_snapshot_checksum setup: %w", err)
+	}
+	if err := s3.writeFault(chkID, map[string]string{"kind": "warm_snapshot_checksum"}); err != nil {
+		return "", false, err
+	}
+	_, err = s3.c.ResumeSandboxWith(ctx, sandboxdriver.ResumeSandboxReq{SandboxID: chkID, ExpectedFilesystemGenerationID: chkGen})
+	chkData, serr := requireStateError(err, sandboxdriver.ErrStateCorrupt, "warm_snapshot_checksum")
+	if serr != nil {
+		return "", false, serr
+	}
+	if chkData.Tier == "" || chkData.FilesystemGenerationID == "" {
+		return "", false, fmt.Errorf("warm_snapshot_checksum STATE_CORRUPT data not populated: %+v", chkData)
+	}
+	if err := s3.requireNotRunning(ctx, chkID, "after warm_snapshot_checksum"); err != nil {
+		return "", false, err
+	}
+	if res, err := s3.c.ResumeSandboxWith(ctx, sandboxdriver.ResumeSandboxReq{SandboxID: chkID, ExpectedFilesystemGenerationID: chkGen}); err == nil {
+		return "", false, fmt.Errorf("second resume after warm_snapshot_checksum answered state=%q", res.State)
+	}
+
+	// 3. warm_node_power_off -> STATE_LOST or announced cold resume, never running from the lost image.
+	var mu sync.Mutex
+	var notifs []sandboxdriver.SandboxStateNotif
+	wake := make(chan struct{}, 1)
+	unsub := s3.c.SubscribeState(func(n sandboxdriver.SandboxStateNotif) {
+		mu.Lock()
+		notifs = append(notifs, n)
+		mu.Unlock()
+		select {
+		case wake <- struct{}{}:
+		default:
+		}
+	})
+	defer unsub()
+
+	nlID, nlGen, nlCleanup, err := s3.suspendedSandbox(ctx, sandboxdriver.SleepTierWarm, "warm-node-loss")
+	defer nlCleanup()
+	if err != nil {
+		return "", false, fmt.Errorf("warm_node_power_off setup: %w", err)
+	}
+	if err := s3.writeFault(nlID, map[string]string{"kind": "warm_node_power_off"}); err != nil {
+		return "", false, err
+	}
+	nlRes, nlErr := s3.c.ResumeSandboxWith(ctx, sandboxdriver.ResumeSandboxReq{SandboxID: nlID, ExpectedFilesystemGenerationID: nlGen})
+	nodeLossOutcome := "lost"
+	if nlErr != nil {
+		nlData, serr := requireStateError(nlErr, sandboxdriver.ErrStateLost, "warm_node_power_off")
+		if serr != nil {
+			return "", false, serr
+		}
+		if nlData.FilesystemGenerationID == "" {
+			return "", false, fmt.Errorf("warm_node_power_off STATE_LOST data not populated: %+v", nlData)
+		}
+		if err := s3.requireNotRunning(ctx, nlID, "after warm_node_power_off"); err != nil {
+			return "", false, err
+		}
+		if res, err := s3.c.ResumeSandboxWith(ctx, sandboxdriver.ResumeSandboxReq{SandboxID: nlID, ExpectedFilesystemGenerationID: nlGen}); err == nil {
+			return "", false, fmt.Errorf("retry after warm_node_power_off answered state=%q", res.State)
+		}
+	} else {
+		nodeLossOutcome = "announced-cold"
+		if nlRes.ResumedFromTier != sandboxdriver.SleepTierCold {
+			return "", false, fmt.Errorf("warm_node_power_off resumed from tier %q, want cold or STATE_LOST (never running from lost warm image)", nlRes.ResumedFromTier)
+		}
+		if nlRes.FilesystemGenerationID == "" || nlRes.FilesystemGenerationID == nlGen {
+			return "", false, fmt.Errorf("warm_node_power_off cold fallback reused or omitted generation %q (was %q)", nlRes.FilesystemGenerationID, nlGen)
+		}
+		if s3.hs.Capabilities.PushState {
+			findCommitted := func() bool {
+				mu.Lock()
+				defer mu.Unlock()
+				for _, n := range notifs {
+					if n.SandboxID == nlID &&
+						n.DemotionState == sandboxdriver.DemotionStateCommitted &&
+						n.SleepTier == sandboxdriver.SleepTierCold &&
+						n.FilesystemGenerationID == nlRes.FilesystemGenerationID {
+						return true
+					}
+				}
+				return false
+			}
+			timer := time.NewTimer(sleepNotifyWithin)
+			for !findCommitted() {
+				select {
+				case <-wake:
+				case <-timer.C:
+					return "", false, fmt.Errorf("warm_node_power_off resumed cold at %s without announcing a committed cold demotion within %s",
+						nlRes.FilesystemGenerationID, sleepNotifyWithin)
+				case <-ctx.Done():
+					timer.Stop()
+					return "", false, ctx.Err()
+				}
+			}
+			timer.Stop()
+		}
+		if got, err := s3.readMarker(ctx, nlID); err != nil || got != "warm-node-loss" {
+			return "", false, fmt.Errorf("warm_node_power_off cold fallback HOME marker = %q, err=%v", got, err)
+		}
+	}
+	return fmt.Sprintf("crash_mid_warm_suspend clean across restart; warm_snapshot_checksum returned STATE_CORRUPT; warm_node_power_off=%s", nodeLossOutcome), false, nil
+}
+
+func checkSleepWarmSingleUseRecord(ctx context.Context, cfg Config, _ *Report) (string, bool, error) {
+	s, err := openSleepSession(ctx, cfg)
+	if err != nil {
+		return "", false, err
+	}
+	defer s.close()
+	if !s.caps.Advertises(sandboxdriver.SleepTierWarm) {
+		return "driver does not advertise warm", true, nil
+	}
+
+	created, cleanup, err := s.newSandbox(ctx)
+	defer cleanup()
+	if err != nil {
+		return "", false, err
+	}
+	id := created.SandboxID
+	if err := s.writeMarker(ctx, id, "cow-record"); err != nil {
+		return "", false, err
+	}
+	sus, err := s.c.SuspendSandboxWith(ctx, sandboxdriver.SuspendSandboxReq{SandboxID: id, Tier: sandboxdriver.SleepTierWarm})
+	if err != nil {
+		return "", false, fmt.Errorf("warm suspend: %w", err)
+	}
+	gen := sus.FilesystemGenerationID
+	res, err := s.c.ResumeSandboxWith(ctx, sandboxdriver.ResumeSandboxReq{SandboxID: id, ExpectedFilesystemGenerationID: gen})
+	if err != nil {
+		return "", false, fmt.Errorf("warm resume: %w", err)
+	}
+	if res.State != sandboxdriver.StateRunning || res.ResumedFromTier != sandboxdriver.SleepTierWarm || res.FilesystemGenerationID != gen {
+		return "", false, fmt.Errorf("warm resume: state=%q tier=%q gen=%q, want running warm at %q", res.State, res.ResumedFromTier, res.FilesystemGenerationID, gen)
+	}
+
+	// After a clean warm resume, status of the running sandbox may report
+	// non-zero held_disk_bytes (snapshot file kept like MAP_PRIVATE copyonwrite).
+	st, err := s.c.SandboxStatus(ctx, id)
+	if err != nil {
+		return "", false, fmt.Errorf("sandbox.status after warm resume: %w", err)
+	}
+	if err := sandboxdriver.ValidateStatusSandboxResp(st); err != nil {
+		return "", false, fmt.Errorf("running status after warm resume invalid: %w", err)
+	}
+	if st.State != sandboxdriver.StateRunning || st.SleepTier != "" || st.HeldMemoryBytes != 0 {
+		return "", false, fmt.Errorf("running status after warm resume: state=%q tier=%q held_mem=%d, want running/empty/0",
+			st.State, st.SleepTier, st.HeldMemoryBytes)
+	}
+
+	// A resume naming the consumed generation still returns STATE_LOST even while
+	// the snapshot file remains on disk (non-zero held_disk_bytes).
+	_, err = s.c.ResumeSandboxWith(ctx, sandboxdriver.ResumeSandboxReq{SandboxID: id, ExpectedFilesystemGenerationID: gen})
+	data, serr := requireStateError(err, sandboxdriver.ErrStateLost, "resume naming consumed warm generation while running")
+	if serr != nil {
+		return "", false, serr
+	}
+	if data.FilesystemGenerationID == "" {
+		return "", false, errors.New("STATE_LOST for consumed warm generation carries no filesystem_generation_id")
+	}
+
+	// The refused second resume must leave the running sandbox intact.
+	stAfter, err := s.c.SandboxStatus(ctx, id)
+	if err != nil || stAfter.State != sandboxdriver.StateRunning {
+		return "", false, fmt.Errorf("sandbox.status after refused second resume: %+v err=%v", stAfter, err)
+	}
+	if got, err := s.readMarker(ctx, id); err != nil || got != "cow-record" {
+		return "", false, fmt.Errorf("HOME marker after refused second resume = %q, err=%v", got, err)
+	}
+	return fmt.Sprintf("running status held_disk_bytes=%d; consumed generation %s refused with STATE_LOST", st.HeldDiskBytes, gen), false, nil
 }

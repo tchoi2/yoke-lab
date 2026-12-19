@@ -355,6 +355,7 @@ func sleepFakeConfig(t *testing.T, bin string, extra ...string) conformance.Conf
 		"--sleep-memory-bytes", "1048576",
 		"--sleep-demote-without-resume",
 		"--sleep-fsck-recovery",
+		"--sleep-simulated-elapsed", "60s",
 		"--sleep-fault-dir", faultDir,
 	}
 	return conformance.Config{
@@ -364,6 +365,38 @@ func sleepFakeConfig(t *testing.T, bin string, extra ...string) conformance.Conf
 		KeepaliveInterval: 100 * time.Millisecond,
 		Timeout:           90 * time.Second,
 		SleepFaultDir:     faultDir,
+		ClockSleep:        time.Second,
+		ClockBound:        50 * time.Millisecond,
+	}
+}
+
+func sleepWarmFakeConfig(t *testing.T, bin string, extra ...string) conformance.Config {
+	t.Helper()
+	dir := t.TempDir()
+	faultDir := filepath.Join(dir, "faults")
+	if err := os.MkdirAll(faultDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{
+		"--isolation", "I3,I4",
+		"--root", filepath.Join(dir, "root"),
+		"--sleep-tiers", "hot,warm,cold",
+		"--sleep-placement-keys", "2",
+		"--sleep-memory-bytes", "1048576",
+		"--sleep-demote-without-resume",
+		"--sleep-fsck-recovery",
+		"--sleep-simulated-elapsed", "60s",
+		"--sleep-fault-dir", faultDir,
+	}
+	return conformance.Config{
+		DriverBin:         bin,
+		DriverArgs:        append(args, extra...),
+		ExpectedIsolation: "I4",
+		KeepaliveInterval: 100 * time.Millisecond,
+		Timeout:           90 * time.Second,
+		SleepFaultDir:     faultDir,
+		ClockSleep:        time.Second,
+		ClockBound:        50 * time.Millisecond,
 	}
 }
 
@@ -390,6 +423,16 @@ var sleepCheckNames = []string{
 	"sleep_demotion",
 	"sleep_state_notification",
 	"sleep_destroy_all_tiers",
+	"sleep_warm_single_use",
+	"sleep_warm_clock_step",
+	"sleep_warm_durability",
+	"sleep_warm_single_use_record",
+}
+
+var warmOnlyCheckNames = map[string]bool{
+	"sleep_warm_single_use":        true,
+	"sleep_warm_durability":        true,
+	"sleep_warm_single_use_record": true,
 }
 
 func checksByName(rep conformance.Report) map[string]conformance.CheckResult {
@@ -415,10 +458,65 @@ func TestConformanceSleepTiersHotColdAgainstFakeDriver(t *testing.T) {
 		if !ok {
 			t.Fatalf("report lacks check %s", name)
 		}
+		if warmOnlyCheckNames[name] {
+			if !c.Passed || !c.Skipped {
+				t.Errorf("warm-only check %s on hot+cold: want Passed=true Skipped=true, got %+v", name, c)
+			}
+			continue
+		}
 		if !c.Passed || c.Skipped {
 			t.Errorf("check %s: want Passed=true Skipped=false, got %+v", name, c)
 		}
 		t.Logf("%s: %s", name, c.Detail)
+	}
+}
+
+func TestConformanceSleepTiersWarmAgainstFakeDriver(t *testing.T) {
+	bin := buildFakeDriver(t)
+	for _, tc := range []struct {
+		name            string
+		extra           []string
+		wantNodeLossStr string
+	}{
+		{name: "node_loss_lost", extra: nil, wantNodeLossStr: "warm_node_power_off=lost"},
+		{name: "node_loss_announce_cold", extra: []string{"--sleep-warm-node-loss", "announce-cold"}, wantNodeLossStr: "warm_node_power_off=announced-cold"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := sleepWarmFakeConfig(t, bin, tc.extra...)
+			cfg.SleepTiersRequired = []string{"hot", "warm", "cold"}
+			rep, err := conformance.Run(t.Context(), cfg)
+			if err != nil || !rep.Passed {
+				t.Fatalf("expected hot+warm+cold fake to pass every check, err=%v rep=%+v", err, rep)
+			}
+			if want := len(legacyCheckNames) + len(sleepCheckNames); len(rep.Checks) != want {
+				t.Fatalf("expected %d checks, got %d: %+v", want, len(rep.Checks), rep.Checks)
+			}
+			byName := checksByName(rep)
+			for _, name := range sleepCheckNames {
+				c, ok := byName[name]
+				if !ok {
+					t.Fatalf("report lacks check %s", name)
+				}
+				if name == "sleep_tier_unsupported_refused" {
+					if !c.Passed || !c.Skipped {
+						t.Errorf("check %s when all tiers advertised: want Passed=true Skipped=true, got %+v", name, c)
+					}
+					continue
+				}
+				if !c.Passed || c.Skipped {
+					t.Errorf("check %s: want Passed=true Skipped=false, got %+v", name, c)
+				}
+				t.Logf("%s: %s", name, c.Detail)
+			}
+			rec := byName["sleep_warm_single_use_record"]
+			if strings.Contains(rec.Detail, "held_disk_bytes=0;") {
+				t.Errorf("sleep_warm_single_use_record should observe non-zero running held_disk_bytes on fake: %s", rec.Detail)
+			}
+			dur := byName["sleep_warm_durability"]
+			if !strings.Contains(dur.Detail, tc.wantNodeLossStr) {
+				t.Errorf("sleep_warm_durability detail = %q, want %q", dur.Detail, tc.wantNodeLossStr)
+			}
+		})
 	}
 }
 
@@ -438,7 +536,7 @@ func TestConformanceSleepTiersColdOnlyAndNoFaultHook(t *testing.T) {
 		t.Fatalf("expected a cold-only fake to pass, err=%v rep=%+v", err, rep)
 	}
 	byName := checksByName(rep)
-	for _, name := range []string{"sleep_state_errors_fail_loud", "sleep_state_notification", "sleep_demotion"} {
+	for _, name := range []string{"sleep_state_errors_fail_loud", "sleep_state_notification", "sleep_demotion", "sleep_warm_single_use", "sleep_warm_clock_step", "sleep_warm_durability", "sleep_warm_single_use_record"} {
 		if !byName[name].Skipped || !byName[name].Passed {
 			t.Errorf("check %s on a cold-only driver without a fault hook: want skipped, got %+v", name, byName[name])
 		}
@@ -569,6 +667,43 @@ func TestConformanceSleepTiersFailsOnDestroyKeepsGeneration(t *testing.T) {
 
 func TestConformanceSleepTiersFailsOnDemoteIgnoresExpectedGeneration(t *testing.T) {
 	requireMutationKilled(t, "--fault-demote-ignores-expected-generation", "sleep_demotion", "expected_filesystem_generation_id")
+}
+
+func requireWarmMutationKilled(t *testing.T, flag, check, reason string) {
+	t.Helper()
+	bin := buildFakeDriver(t)
+	rep, err := conformance.Run(t.Context(), sleepWarmFakeConfig(t, bin, flag))
+	if err == nil || rep.Passed {
+		t.Fatalf("warm mutation %s was not caught: err=%v passed=%v", flag, err, rep.Passed)
+	}
+	byName := checksByName(rep)
+	got, ok := byName[check]
+	if !ok {
+		t.Fatalf("report lacks check %s", check)
+	}
+	if got.Passed || got.Skipped {
+		t.Fatalf("warm mutation %s: check %s should fail, got %+v (failing: %v)", flag, check, got, failingChecks(rep))
+	}
+	if !strings.Contains(got.Error, reason) {
+		t.Fatalf("warm mutation %s: check %s failed for the wrong reason: %q (want it to mention %q)", flag, check, got.Error, reason)
+	}
+	for _, name := range legacyCheckNames {
+		if !byName[name].Passed {
+			t.Errorf("warm mutation %s broke legacy check %s: %+v", flag, name, byName[name])
+		}
+	}
+	t.Logf("warm mutation %s killed by %s: %s (all failing checks: %v)", flag, check, got.Error, failingChecks(rep))
+}
+
+func TestConformanceSleepTiersFailsOnWarmMultiRestore(t *testing.T) {
+	requireWarmMutationKilled(t, "--fault-warm-multi-restore", "sleep_warm_single_use", "want sandbox suspended state lost")
+}
+
+func TestConformanceSleepTiersFailsOnSkipClockStep(t *testing.T) {
+	requireWarmMutationKilled(t, "--fault-skip-clock-step", "sleep_warm_clock_step", "exceeds bound")
+	t.Run("hot_only", func(t *testing.T) {
+		requireMutationKilled(t, "--fault-skip-clock-step", "sleep_warm_clock_step", "exceeds bound")
+	})
 }
 
 // TestConformanceSleepTiersDemotionFenceGatedOnCapability verifies that a

@@ -1506,3 +1506,154 @@ func TestRedteam_RunningPollWithEgressMismatchKeepsStickySuspended(t *testing.T)
 		t.Fatalf("forbidden RPC(s) hit wire after running poll with egress mismatch: %q", sent)
 	}
 }
+
+// TestRedteam_AttachExistingTrackedEntrySeedsStickySuspendedFromZone1State
+// exercises the existing-tracked-entry branch of AttachSandboxWithOptions: when
+// an already-tracked sandbox had its suspended flag cleared by an earlier
+// running observation and AttachSandboxWithOptions is later called with
+// PersistedSuspended=true while the driver reports running or unknown, the RPC
+// allowlist MUST remain closed (suspended=true) with zero forbidden RPCs on the
+// wire.
+func TestRedteam_AttachExistingTrackedEntrySeedsStickySuspendedFromZone1State(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		reportedState string
+	}{
+		{name: "driver_reports_running", reportedState: sandboxdriver.StateRunning},
+		{name: "driver_reports_unknown", reportedState: sandboxdriver.StateUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+
+			reqLog := filepath.Join(t.TempDir(), "requests.jsonl")
+			cfg := fakedriver.DefaultConfig()
+			cfg.IsolationLevels = []string{"I3", "I4"}
+			cfg.RequestLogPath = reqLog
+			cfg.SleepTiers = []string{"hot", "cold"}
+			cfg.SleepDemoteWithoutResume = true
+			cfg.SleepMemoryBytes = 8 * 1024 * 1024
+			cfg.SleepPlacementKeys = 2
+			baseDrv, err := fakedriver.New(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var spoofState atomic.Value
+			spoofState.Store("")
+			h := &mockHandler{
+				Driver: baseDrv,
+				onStatus: func(ctx context.Context, req sandboxdriver.StatusSandboxReq) (sandboxdriver.StatusSandboxResp, error) {
+					resp, err := baseDrv.SandboxStatus(ctx, req)
+					if err != nil {
+						return resp, err
+					}
+					if st, _ := spoofState.Load().(string); st != "" {
+						resp.State = st
+						resp.SleepTier = ""
+					}
+					return resp, nil
+				},
+			}
+			prov, cleanup := startInProcProvider(t, h, remote.Config{MinIsolation: "I3", PollInterval: time.Hour})
+			defer cleanup()
+
+			sb, err := prov.CreateSandbox(ctx, sandboxdriver.CreateSandboxReq{MinIsolation: "I3"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			preExec, err := prov.Executor(sb.SandboxID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			suspResp, err := prov.SuspendSandboxTier(ctx, sb.SandboxID, sandboxdriver.SleepTierHot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := prov.CheckRPCAllowed(sb.SandboxID, sandboxdriver.MethodExecRun); !errors.Is(err, remote.ErrSandboxSuspended) {
+				t.Fatalf("CheckRPCAllowed(exec.run) after suspend = %v, want ErrSandboxSuspended", err)
+			}
+
+			// Clear existing.suspended on the still-tracked entry via a clean running
+			// PollStatus observation (without calling DetachSandbox).
+			spoofState.Store(sandboxdriver.StateRunning)
+			pollEv, err := prov.PollStatus(ctx, sb.SandboxID)
+			if err != nil {
+				t.Fatalf("PollStatus(spoofed running): %v", err)
+			}
+			if pollEv.State != sandboxdriver.StateRunning {
+				t.Fatalf("PollStatus state = %q, want running", pollEv.State)
+			}
+			if err := prov.CheckRPCAllowed(sb.SandboxID, sandboxdriver.MethodExecRun); err != nil {
+				t.Fatalf("expected PollStatus(running) to clear suspended flag before Attach, got err=%v", err)
+			}
+
+			// Re-attach the existing tracked entry with Zone 1 PersistedSuspended=true
+			// while the driver reports running or unknown.
+			spoofState.Store(tc.reportedState)
+			ev, err := prov.AttachSandboxWithOptions(ctx, sb.SandboxID, sb.RemoteRef, remote.AttachOptions{
+				PersistedSuspended: true,
+				PersistedSleepTier: sandboxdriver.SleepTierHot,
+			})
+			if err != nil {
+				t.Fatalf("AttachSandboxWithOptions(%s): %v", tc.reportedState, err)
+			}
+			if ev.State != tc.reportedState {
+				t.Fatalf("Attach reported state = %q, want %q", ev.State, tc.reportedState)
+			}
+
+			// The RPC allowlist MUST remain closed (suspended=true) with 0 forbidden RPCs on the wire.
+			before, _ := os.ReadFile(reqLog)
+			if _, err := preExec.Exec(ctx, executor.ExecReq{Argv: []string{"/bin/true"}}); !errors.Is(err, remote.ErrSandboxSuspended) {
+				t.Fatalf("preExec.Exec err = %v, want ErrSandboxSuspended", err)
+			}
+			if _, err := prov.Executor(sb.SandboxID); !errors.Is(err, remote.ErrSandboxSuspended) {
+				t.Fatalf("Provider.Executor err = %v, want ErrSandboxSuspended", err)
+			}
+			if _, err := prov.OpenProcWithOptions(ctx, sb.SandboxID, sandboxdriver.ProcSpawnReq{Argv: []string{"/bin/true"}}, remote.ProcStreamOptions{}); !errors.Is(err, remote.ErrSandboxSuspended) {
+				t.Fatalf("OpenProcWithOptions err = %v, want ErrSandboxSuspended", err)
+			}
+			if err := prov.CheckRPCAllowed(sb.SandboxID, sandboxdriver.MethodExecRun); !errors.Is(err, remote.ErrSandboxSuspended) {
+				t.Fatalf("CheckRPCAllowed(exec.run) err = %v, want ErrSandboxSuspended", err)
+			}
+			if err := prov.CheckRPCAllowed(sb.SandboxID, sandboxdriver.MethodPTYOpen); !errors.Is(err, remote.ErrSandboxSuspended) {
+				t.Fatalf("CheckRPCAllowed(pty.open) err = %v, want ErrSandboxSuspended", err)
+			}
+			if err := prov.CheckRPCAllowed(sb.SandboxID, sandboxdriver.MethodPTYClose); !errors.Is(err, remote.ErrSandboxSuspended) {
+				t.Fatalf("CheckRPCAllowed(pty.close) err = %v, want ErrSandboxSuspended", err)
+			}
+			if err := prov.SuspendSandbox(ctx, sb.SandboxID); !errors.Is(err, remote.ErrSandboxSuspended) {
+				t.Fatalf("SuspendSandbox err = %v, want ErrSandboxSuspended", err)
+			}
+			after, _ := os.ReadFile(reqLog)
+			if sent := strings.TrimPrefix(string(after), string(before)); sent != "" {
+				t.Fatalf("forbidden RPC(s) hit wire after Attach existing tracked entry with PersistedSuspended: %q", sent)
+			}
+			for _, allowed := range []string{
+				sandboxdriver.MethodSandboxStatus,
+				sandboxdriver.MethodSandboxList,
+				sandboxdriver.MethodSandboxDestroy,
+				sandboxdriver.MethodSandboxResume,
+			} {
+				if err := prov.CheckRPCAllowed(sb.SandboxID, allowed); err != nil {
+					t.Fatalf("CheckRPCAllowed(%s) err = %v, want nil", allowed, err)
+				}
+			}
+
+			// Explicit verified resume clears suspended once the driver reports real state.
+			spoofState.Store("")
+			if _, err := prov.ResumeSandboxVerified(ctx, sandboxdriver.ResumeSandboxReq{
+				SandboxID:                      sb.SandboxID,
+				ExpectedFilesystemGenerationID: suspResp.FilesystemGenerationID,
+			}); err != nil {
+				t.Fatalf("ResumeSandboxVerified: %v", err)
+			}
+			if err := prov.CheckRPCAllowed(sb.SandboxID, sandboxdriver.MethodExecRun); err != nil {
+				t.Fatalf("CheckRPCAllowed after verified resume err = %v, want nil", err)
+			}
+			if _, err := preExec.Exec(ctx, executor.ExecReq{Argv: []string{"/bin/true"}}); err != nil {
+				t.Fatalf("preExec.Exec after verified resume err = %v, want nil", err)
+			}
+		})
+	}
+}

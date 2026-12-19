@@ -91,9 +91,9 @@ type Config struct {
 	// Sleep tiers (opt-in; see sleep.go). With SleepTiers empty the fake keeps its
 	// original tier-less suspend and resume, and every field below must be zero
 	// (SleepClockResync and SleepDemotionFence are ignored).
-	SleepTiers               []string                 // Tiers advertised and served: "hot" and/or "cold".
+	SleepTiers               []string                 // Tiers advertised and served: "hot", "warm" and/or "cold".
 	SleepPlacementKeys       int                      // Simulated placements, assigned round-robin; 0 reports none.
-	SleepMemoryBytes         int64                    // Simulated guest memory; hot reports it as held_memory_bytes.
+	SleepMemoryBytes         int64                    // Simulated guest memory; hot reports it as held_memory_bytes, warm adds it to held_disk_bytes.
 	SleepResumeLatency       map[string]time.Duration // Per-tier deterministic sleep inside resume.
 	SleepSuspendLatency      map[string]time.Duration // Per-tier deterministic sleep inside suspend and demotion.
 	SleepDemoteWithoutResume bool                     // Advertise and accept demotion of a suspended sandbox.
@@ -103,6 +103,8 @@ type Config struct {
 	SleepFaultDir            string                   // One-shot fault files: <dir>/<sandbox_id>.json.
 	SleepStateDir            string                   // Sleep journal directory; defaults to the root dir.
 	SleepDemoteResumePolicy  string                   // Resume during an in-progress demotion: "wait" (default) or "lost".
+	SleepWarmNodeLoss        string                   // Behaviour of warm_node_power_off: "lost" (default) or "announce-cold".
+	SleepSimulatedElapsed    time.Duration            // Simulated elapsed wall time added to each suspend for virtual guest clock testing.
 	SleepHotLimit            int                      // A hot suspend is refused with LimitExceeded while this many sandboxes are held hot (0 = no limit).
 
 	// Negative mutations for conformance: each breaks one sleep rule on purpose.
@@ -112,6 +114,8 @@ type Config struct {
 	FaultRepairWithoutOptIn              bool // An unclean resume repairs without allow_fsck_recovery.
 	FaultDestroyKeepsGeneration          bool // Destroy leaves the sleep journal and durable disk behind.
 	FaultDemoteIgnoresExpectedGeneration bool // Suspend ignores expected_filesystem_generation_id and suspends even if running or mismatched.
+	FaultWarmMultiRestore                bool // Allow a consumed warm generation to be restored more than once.
+	FaultSkipClockStep                   bool // Skip stepping the virtual guest clock on resume while still answering clock_resynced=true.
 
 	// RequestLogPath, when set, appends one JSON line per sandbox RPC request
 	// received ({"method":..., "params":...}, with bulk file/stream payloads
@@ -410,11 +414,11 @@ func RunCLI(args []string, in io.Reader, out io.Writer, errOut io.Writer) error 
 	faultProtoVer := fs.String("fault-protocol-version", "", "Fault injection: return mismatched protocol_version in handshake")
 	faultExecDelay := fs.Int("fault-exec-delay-ms", 0, "Fault injection: artificial delay in ms on exec.run")
 	dumpEnvFile := fs.String("dump-env-file", "", "Test helper: write the driver process environment (os.Environ) to path on startup")
-	sleepTiersCSV := fs.String("sleep-tiers", "", "Sleep tiers to advertise and serve (comma-separated hot,cold); empty keeps the tier-less suspend")
+	sleepTiersCSV := fs.String("sleep-tiers", "", "Sleep tiers to advertise and serve (comma-separated hot,warm,cold); empty keeps the tier-less suspend")
 	sleepPlacementKeys := fs.Int("sleep-placement-keys", 0, "Number of simulated placements assigned round-robin (0 reports no placement)")
-	sleepMemoryBytes := fs.Int64("sleep-memory-bytes", 0, "Simulated guest memory per sandbox, reported by hot as held_memory_bytes")
-	sleepResumeLatency := fs.String("sleep-resume-latency", "", "Per-tier simulated resume latency (for example hot=2ms,cold=300ms)")
-	sleepSuspendLatency := fs.String("sleep-suspend-latency", "", "Per-tier simulated suspend and demotion latency (for example hot=2ms,cold=300ms)")
+	sleepMemoryBytes := fs.Int64("sleep-memory-bytes", 0, "Simulated guest memory per sandbox, reported by hot as held_memory_bytes and added by warm to held_disk_bytes")
+	sleepResumeLatency := fs.String("sleep-resume-latency", "", "Per-tier simulated resume latency (for example hot=2ms,warm=50ms,cold=300ms)")
+	sleepSuspendLatency := fs.String("sleep-suspend-latency", "", "Per-tier simulated suspend and demotion latency (for example hot=2ms,warm=50ms,cold=300ms)")
 	sleepDemoteWithoutResume := fs.Bool("sleep-demote-without-resume", false, "Advertise and accept demotion of a suspended sandbox")
 	sleepNoDemotionFence := fs.Bool("sleep-no-demotion-fence", false, "Do not advertise demotion_fence (simulates a pre-fence driver)")
 	sleepFSCKRecovery := fs.Bool("sleep-fsck-recovery", false, "Advertise and honour allow_fsck_recovery")
@@ -422,6 +426,8 @@ func RunCLI(args []string, in io.Reader, out io.Writer, errOut io.Writer) error 
 	sleepFaultDir := fs.String("sleep-fault-dir", "", "Directory of one-shot sleep fault files (<sandbox_id>.json)")
 	sleepStateDir := fs.String("sleep-state-dir", "", "Sleep journal directory (default: the --root directory)")
 	sleepDemoteResumePolicy := fs.String("sleep-demote-resume-policy", "", "Resume during an in-progress demotion: wait (default) or lost")
+	sleepWarmNodeLoss := fs.String("sleep-warm-node-loss", "", "Behaviour of warm_node_power_off: lost (default) or announce-cold")
+	sleepSimulatedElapsed := fs.Duration("sleep-simulated-elapsed", 0, "Simulated elapsed wall time added to each suspend for virtual guest clock testing (for example 60s)")
 	sleepHotLimit := fs.Int("sleep-hot-limit", 0, "Refuse a hot suspend with LimitExceeded while this many sandboxes are held hot (0 = no limit)")
 	faultSubstituteTier := fs.Bool("fault-substitute-tier", false, "Fault injection: suspend enters and reports a tier other than the one requested")
 	faultReuseGeneration := fs.Bool("fault-reuse-generation", false, "Fault injection: a new generation reuses the previous generation ID")
@@ -429,6 +435,8 @@ func RunCLI(args []string, in io.Reader, out io.Writer, errOut io.Writer) error 
 	faultRepairNoOptIn := fs.Bool("fault-repair-without-optin", false, "Fault injection: an unclean resume repairs without allow_fsck_recovery")
 	faultDestroyKeepsGen := fs.Bool("fault-destroy-keeps-generation", false, "Fault injection: destroy leaves the sleep journal behind")
 	faultDemoteIgnoresGen := fs.Bool("fault-demote-ignores-expected-generation", false, "Fault injection: sandbox.suspend ignores expected_filesystem_generation_id")
+	faultWarmMultiRestore := fs.Bool("fault-warm-multi-restore", false, "Fault injection: allow a consumed warm generation to be restored more than once")
+	faultSkipClockStep := fs.Bool("fault-skip-clock-step", false, "Fault injection: skip stepping the virtual guest clock on resume")
 	requestLog := fs.String("request-log", "", "Test helper: append every sandbox RPC request as a JSON line to this file")
 
 	if err := fs.Parse(args); err != nil {
@@ -522,6 +530,8 @@ func RunCLI(args []string, in io.Reader, out io.Writer, errOut io.Writer) error 
 	cfg.SleepFaultDir = strings.TrimSpace(*sleepFaultDir)
 	cfg.SleepStateDir = strings.TrimSpace(*sleepStateDir)
 	cfg.SleepDemoteResumePolicy = strings.TrimSpace(*sleepDemoteResumePolicy)
+	cfg.SleepWarmNodeLoss = strings.TrimSpace(*sleepWarmNodeLoss)
+	cfg.SleepSimulatedElapsed = *sleepSimulatedElapsed
 	cfg.SleepHotLimit = *sleepHotLimit
 	cfg.FaultSubstituteTier = *faultSubstituteTier
 	cfg.FaultReuseGeneration = *faultReuseGeneration
@@ -529,6 +539,8 @@ func RunCLI(args []string, in io.Reader, out io.Writer, errOut io.Writer) error 
 	cfg.FaultRepairWithoutOptIn = *faultRepairNoOptIn
 	cfg.FaultDestroyKeepsGeneration = *faultDestroyKeepsGen
 	cfg.FaultDemoteIgnoresExpectedGeneration = *faultDemoteIgnoresGen
+	cfg.FaultWarmMultiRestore = *faultWarmMultiRestore
+	cfg.FaultSkipClockStep = *faultSkipClockStep
 	cfg.RequestLogPath = strings.TrimSpace(*requestLog)
 
 	drv, err := New(cfg)
@@ -1115,11 +1127,17 @@ func (d *Driver) cleanupSandbox(sb *fakeSandbox) {
 	killSandboxProcesses(sb.baseDir)
 	if d.sleepEnabled() {
 		if d.cfg.FaultDestroyKeepsGeneration {
-			// Mutation: leave the sleep journal and the durable disk behind, so a
-			// restarted driver resurrects the destroyed sandbox as suspended.
+			// Mutation: leave the sleep journal, warm snapshot, and durable disk
+			// behind, so a restarted driver resurrects the destroyed sandbox as
+			// suspended.
 			return
 		}
+		sb.mu.Lock()
+		sb.sleep.runningHeldDisk = 0
+		sb.sleep.runningSnapFile = ""
+		sb.mu.Unlock()
 		d.removeJournalFiles(sb.id)
+		d.removeWarmSnapshotFiles(sb.id)
 	}
 	_ = os.RemoveAll(sb.baseDir)
 }
@@ -1281,13 +1299,17 @@ func (d *Driver) ExecRun(ctx context.Context, req sandboxdriver.ExecRunReq) (san
 		maxOut = defaultExecMaxOutBytes
 	}
 
+	started := time.Now()
+	if d.sleepEnabled() && isGuestClockProbe(req.Argv) {
+		return d.execGuestClockProbe(sb, started), nil
+	}
+
 	var (
 		cmd       *exec.Cmd
 		stdoutBuf *boundedHeadTailWriter
 		stderrBuf *boundedHeadTailWriter
 	)
 	env := d.buildCleanSandboxEnv(sb, req.Env)
-	started := time.Now()
 	err = sandboxdriver.RetryStartOnETXTBSY(execCtx, func() error {
 		c := exec.Command(req.Argv[0], req.Argv[1:]...)
 		c.Dir = runDir

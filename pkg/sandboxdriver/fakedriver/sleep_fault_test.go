@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -809,6 +810,300 @@ func TestFakeSleepNegativeMutations(t *testing.T) {
 			t.Fatalf("expected running sandbox to be frozen by mutation, got %+v", st)
 		}
 	})
+	t.Run("warm_multi_restore", func(t *testing.T) {
+		cfg := sleepCfg(t, "warm", "cold")
+		cfg.FaultWarmMultiRestore = true
+		drv := newSleepDriver(t, cfg)
+		createSB(t, drv, "sb")
+		s, err := drv.SuspendSandbox(bg, sandboxdriver.SuspendSandboxReq{SandboxID: "sb", Tier: "warm"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := drv.ResumeSandbox(bg, sandboxdriver.ResumeSandboxReq{SandboxID: "sb", ExpectedFilesystemGenerationID: s.FilesystemGenerationID}); err != nil {
+			t.Fatal(err)
+		}
+		rr, err := drv.ResumeSandbox(bg, sandboxdriver.ResumeSandboxReq{SandboxID: "sb", ExpectedFilesystemGenerationID: s.FilesystemGenerationID})
+		if err != nil || rr.State != sandboxdriver.StateRunning || rr.FilesystemGenerationID != s.FilesystemGenerationID {
+			t.Fatalf("mutation should allow restoring consumed warm generation twice: %+v %v", rr, err)
+		}
+	})
+	t.Run("skip_clock_step", func(t *testing.T) {
+		cfg := sleepCfg(t, "hot", "warm", "cold")
+		cfg.SleepSimulatedElapsed = 60 * time.Second
+		cfg.FaultSkipClockStep = true
+		drv := newSleepDriver(t, cfg)
+		createSB(t, drv, "sb")
+		for _, tier := range []string{"warm", "hot"} {
+			s, err := drv.SuspendSandbox(bg, sandboxdriver.SuspendSandboxReq{SandboxID: "sb", Tier: tier})
+			if err != nil {
+				t.Fatalf("suspend %s: %v", tier, err)
+			}
+			rr, err := drv.ResumeSandbox(bg, sandboxdriver.ResumeSandboxReq{SandboxID: "sb", ExpectedFilesystemGenerationID: s.FilesystemGenerationID})
+			if err != nil {
+				t.Fatalf("resume %s: %v", tier, err)
+			}
+			if rr.ClockResynced == nil || !*rr.ClockResynced {
+				t.Fatalf("mutation should still answer clock_resynced=true for %s: %+v", tier, rr)
+			}
+			out := drvExec(t, drv, "sb", sandboxdriver.GuestClockProbeArgv...)
+			ns, err := strconv.ParseInt(out, 10, 64)
+			if err != nil {
+				t.Fatalf("parse guest clock %q: %v", out, err)
+			}
+			skew := time.Unix(0, ns).Sub(time.Now())
+			if skew > -50*time.Second {
+				t.Fatalf("skip_clock_step on %s: guest skew = %v, want <= -50s", tier, skew)
+			}
+		}
+	})
+}
+
+func TestFakeSleepWarmFaults(t *testing.T) {
+	rows := []struct {
+		name         string
+		warmNodeLoss string
+		run          func(h *faultHarness, states *stateCollector)
+	}{
+		{
+			name: "warm_snapshot_checksum",
+			run: func(h *faultHarness, _ *stateCollector) {
+				t := h.t
+				h.writeNote("sb", "intact")
+				s := h.suspend("sb", "warm")
+				jd := readWarmJournalDisk(t, h.cfg.RootDir, "sb")
+				snapPath := filepath.Join(h.cfg.RootDir, jd.SnapshotFile)
+				before, err := os.ReadFile(snapPath)
+				if err != nil || len(before) == 0 {
+					t.Fatalf("read warm snapshot before fault: %v len=%d", err, len(before))
+				}
+				h.inject("sb", fakedriver.SleepFault{Kind: fakedriver.SleepFaultWarmSnapshotChecksum})
+				for i := 0; i < 2; i++ {
+					_, err := h.cli.ResumeSandboxWith(bg, sandboxdriver.ResumeSandboxReq{SandboxID: "sb", ExpectedFilesystemGenerationID: s.FilesystemGenerationID})
+					data := wantStateErr(t, err, sandboxdriver.ErrStateCorrupt)
+					if data.Tier != "warm" || data.FilesystemGenerationID != s.FilesystemGenerationID {
+						t.Fatalf("attempt %d STATE_CORRUPT data: %+v", i, data)
+					}
+				}
+				after, err := os.ReadFile(snapPath)
+				if err != nil || len(after) != len(before) || after[0] == before[0] {
+					t.Fatalf("expected flipped byte in warm snapshot file (before[0]=%v after[0]=%v err=%v)", before[0], after[0], err)
+				}
+				if !fileExists(journalFile(h.cfg.RootDir, "sb")) {
+					t.Fatal("journal artefact must be kept on warm_snapshot_checksum")
+				}
+				if st := h.status("sb"); st.State != sandboxdriver.StateSuspended || st.SleepTier != "warm" {
+					t.Fatalf("corrupt warm sandbox status: %+v", st)
+				}
+			},
+		},
+		{
+			name: "crash_mid_warm_suspend",
+			run: func(h *faultHarness, _ *stateCollector) {
+				t := h.t
+				s := h.suspend("sb", "cold")
+				if _, err := h.cli.ResumeSandboxWith(bg, sandboxdriver.ResumeSandboxReq{SandboxID: "sb", ExpectedFilesystemGenerationID: s.FilesystemGenerationID}); err != nil {
+					t.Fatal(err)
+				}
+				h.inject("sb", fakedriver.SleepFault{Kind: fakedriver.SleepFaultCrashMidWarmSuspend})
+				if _, err := h.cli.SuspendSandboxWith(bg, sandboxdriver.SuspendSandboxReq{SandboxID: "sb", Tier: "warm"}); err == nil {
+					t.Fatal("warm suspend should fail when driver crashes mid warm suspend")
+				}
+				if h.crashed.Load() != 1 {
+					t.Fatalf("CrashFunc calls = %d, want 1", h.crashed.Load())
+				}
+				if st := h.status("sb"); st.State != sandboxdriver.StateRunning {
+					t.Fatalf("status after crashed warm suspend: %+v", st)
+				}
+				if fileExists(journalFile(h.cfg.RootDir, "sb") + ".tmp") {
+					t.Fatal("temp journal left behind after in-process crash")
+				}
+				if snaps, _ := filepath.Glob(filepath.Join(h.cfg.RootDir, "sb.*.warm.snap")); len(snaps) != 0 {
+					t.Fatalf("uncommitted warm snapshots left behind: %v", snaps)
+				}
+				b, err := os.ReadFile(journalFile(h.cfg.RootDir, "sb"))
+				if err != nil || !strings.Contains(string(b), s.FilesystemGenerationID) {
+					t.Fatalf("committed journal must still be previous generation: %s %v", b, err)
+				}
+				// One-shot: next warm suspend succeeds with a fresh generation.
+				again := h.suspend("sb", "warm")
+				if again.Tier != "warm" || again.FilesystemGenerationID == s.FilesystemGenerationID {
+					t.Fatalf("next warm suspend after crash: %+v", again)
+				}
+			},
+		},
+		{
+			name: "warm_node_power_off_lost",
+			run: func(h *faultHarness, _ *stateCollector) {
+				t := h.t
+				pid := startBackground(t, h.drv, "sb")
+				s := h.suspend("sb", "warm")
+				jd := readWarmJournalDisk(t, h.cfg.RootDir, "sb")
+				snapPath := filepath.Join(h.cfg.RootDir, jd.SnapshotFile)
+				waitProcState(t, pid, "T")
+
+				h.inject("sb", fakedriver.SleepFault{Kind: fakedriver.SleepFaultWarmNodePowerOff})
+				_, err := h.cli.ResumeSandboxWith(bg, sandboxdriver.ResumeSandboxReq{SandboxID: "sb", ExpectedFilesystemGenerationID: s.FilesystemGenerationID})
+				data := wantStateErr(t, err, sandboxdriver.ErrStateLost)
+				if data.Tier != "warm" || data.FilesystemGenerationID != s.FilesystemGenerationID {
+					t.Fatalf("warm_node_power_off STATE_LOST data: %+v", data)
+				}
+				if fileExists(snapPath) {
+					t.Fatalf("node-local warm snapshot %s survived warm_node_power_off", snapPath)
+				}
+				if fileExists(journalFile(h.cfg.RootDir, "sb")) {
+					t.Fatal("journal survived warm_node_power_off")
+				}
+				waitProcGone(t, pid)
+				// Retry stays STATE_LOST.
+				_, err = h.cli.ResumeSandboxWith(bg, sandboxdriver.ResumeSandboxReq{SandboxID: "sb", ExpectedFilesystemGenerationID: s.FilesystemGenerationID})
+				wantStateErr(t, err, sandboxdriver.ErrStateLost)
+			},
+		},
+		{
+			name:         "warm_node_power_off_announce_cold",
+			warmNodeLoss: fakedriver.SleepWarmNodeLossAnnounceCold,
+			run: func(h *faultHarness, states *stateCollector) {
+				t := h.t
+				h.writeNote("sb", "survives-node-drain")
+				pid := startBackground(t, h.drv, "sb")
+				s := h.suspend("sb", "warm")
+				jd := readWarmJournalDisk(t, h.cfg.RootDir, "sb")
+				snapPath := filepath.Join(h.cfg.RootDir, jd.SnapshotFile)
+				waitProcState(t, pid, "T")
+
+				h.inject("sb", fakedriver.SleepFault{Kind: fakedriver.SleepFaultWarmNodePowerOff})
+				rr, err := h.cli.ResumeSandboxWith(bg, sandboxdriver.ResumeSandboxReq{SandboxID: "sb", ExpectedFilesystemGenerationID: s.FilesystemGenerationID})
+				if err != nil {
+					t.Fatalf("announce-cold resume: %v", err)
+				}
+				dem := states.waitFor(t, "committed node_drain demotion", func(n sandboxdriver.SandboxStateNotif) bool {
+					return n.DemotionState == sandboxdriver.DemotionStateCommitted && n.SleepTier == sandboxdriver.SleepTierCold
+				})
+				if dem.Reason != sandboxdriver.DemotionReasonNodeDrain || dem.DemotionTargetTier != sandboxdriver.SleepTierCold ||
+					dem.FilesystemGenerationID == "" || dem.FilesystemGenerationID == s.FilesystemGenerationID {
+					t.Fatalf("announce-cold committed demotion notif: %+v", dem)
+				}
+				if rr.ResumedFromTier != sandboxdriver.SleepTierCold || rr.FilesystemGenerationID != dem.FilesystemGenerationID {
+					t.Fatalf("announce-cold resume resp = %+v, want cold at %s", rr, dem.FilesystemGenerationID)
+				}
+				if fileExists(snapPath) {
+					t.Fatalf("warm snapshot %s survived demotion to cold", snapPath)
+				}
+				waitProcGone(t, pid)
+				if got := h.note("sb"); got != "survives-node-drain" {
+					t.Fatalf("workspace note after cold fallback = %q", got)
+				}
+			},
+		},
+		{
+			name: "warm_clock_not_stepped",
+			run: func(h *faultHarness, _ *stateCollector) {
+				t := h.t
+				s := h.suspend("sb", "warm")
+				h.inject("sb", fakedriver.SleepFault{Kind: fakedriver.SleepFaultWarmClockNotStepped})
+				rr, err := h.cli.ResumeSandboxWith(bg, sandboxdriver.ResumeSandboxReq{SandboxID: "sb", ExpectedFilesystemGenerationID: s.FilesystemGenerationID})
+				if err != nil {
+					t.Fatal(err)
+				}
+				// Lying-driver case: still claims clock_resynced=true while virtual clock is -68s.
+				if rr.ClockResynced == nil || !*rr.ClockResynced {
+					t.Fatalf("warm_clock_not_stepped should still answer clock_resynced=true: %+v", rr)
+				}
+				out := drvExec(t, h.drv, "sb", sandboxdriver.GuestClockProbeArgv...)
+				ns, err := strconv.ParseInt(out, 10, 64)
+				if err != nil {
+					t.Fatalf("parse guest clock %q: %v", out, err)
+				}
+				skew := time.Unix(0, ns).Sub(time.Now())
+				if skew > -60*time.Second || skew < -75*time.Second {
+					t.Fatalf("warm_clock_not_stepped skew = %v, want around -68s", skew)
+				}
+				// One-shot: next clean warm resume steps virtual clock back to 0.
+				s2 := h.suspend("sb", "warm")
+				if _, err := h.cli.ResumeSandboxWith(bg, sandboxdriver.ResumeSandboxReq{SandboxID: "sb", ExpectedFilesystemGenerationID: s2.FilesystemGenerationID}); err != nil {
+					t.Fatal(err)
+				}
+				out2 := drvExec(t, h.drv, "sb", sandboxdriver.GuestClockProbeArgv...)
+				ns2, err := strconv.ParseInt(out2, 10, 64)
+				if err != nil {
+					t.Fatalf("parse guest clock %q: %v", out2, err)
+				}
+				skew2 := time.Unix(0, ns2).Sub(time.Now())
+				if skew2 < -time.Second || skew2 > time.Second {
+					t.Fatalf("post-clean warm resume skew = %v, want near 0", skew2)
+				}
+			},
+		},
+	}
+
+	for _, row := range rows {
+		for _, viaFile := range []bool{false, true} {
+			name := row.name + "/inproc"
+			if viaFile {
+				name = row.name + "/file"
+			}
+			t.Run(name, func(t *testing.T) {
+				h := &faultHarness{t: t, viaFile: viaFile}
+				h.cfg = sleepCfg(t, "hot", "warm", "cold")
+				h.cfg.SleepMemoryBytes = 4 << 20
+				h.cfg.SleepFSCKRecovery = true
+				h.cfg.SleepWarmNodeLoss = row.warmNodeLoss
+				h.cfg.SleepFaultDir = t.TempDir()
+				h.cfg.CrashFunc = func() { h.crashed.Add(1) }
+				h.cli, h.drv = startInProcessFakeClient(t, h.cfg)
+				if _, err := h.cli.Handshake(bg); err != nil {
+					t.Fatal(err)
+				}
+				states := collectStates(h.cli)
+				if _, err := h.cli.CreateSandbox(bg, sandboxdriver.CreateSandboxReq{SandboxID: "sb", MinIsolation: "I3"}); err != nil {
+					t.Fatal(err)
+				}
+				row.run(h, states)
+				if viaFile {
+					if left, _ := filepath.Glob(filepath.Join(h.cfg.SleepFaultDir, "*.json")); len(left) != 0 {
+						t.Fatalf("fault file not deleted after use: %v", left)
+					}
+				}
+			})
+		}
+	}
+}
+
+// TestFakeSleepCrashMidWarmSuspendOrder proves crash_mid_warm_suspend fires
+// strictly after the warm snapshot file is written and fsynced and before the
+// journal rename commits.
+func TestFakeSleepCrashMidWarmSuspendOrder(t *testing.T) {
+	cfg := sleepCfg(t, "warm", "cold")
+	cfg.SleepMemoryBytes = 1 << 20
+	var sawSnap, sawTmp, sawOldCommitted bool
+	var prevGen string
+	cfg.CrashFunc = func() {
+		snaps, _ := filepath.Glob(filepath.Join(cfg.RootDir, "sb.*.warm.snap"))
+		sawSnap = len(snaps) == 1
+		sawTmp = fileExists(journalFile(cfg.RootDir, "sb") + ".tmp")
+		if b, err := os.ReadFile(journalFile(cfg.RootDir, "sb")); err == nil && strings.Contains(string(b), prevGen) {
+			sawOldCommitted = true
+		}
+	}
+	drv := newSleepDriver(t, cfg)
+	createSB(t, drv, "sb")
+	prev, err := drv.SuspendSandbox(bg, sandboxdriver.SuspendSandboxReq{SandboxID: "sb", Tier: "cold"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prevGen = prev.FilesystemGenerationID
+	if _, err := drv.ResumeSandbox(bg, sandboxdriver.ResumeSandboxReq{SandboxID: "sb", ExpectedFilesystemGenerationID: prevGen}); err != nil {
+		t.Fatal(err)
+	}
+	if err := drv.InjectSleepFault("sb", fakedriver.SleepFault{Kind: fakedriver.SleepFaultCrashMidWarmSuspend}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := drv.SuspendSandbox(bg, sandboxdriver.SuspendSandboxReq{SandboxID: "sb", Tier: "warm"}); err == nil {
+		t.Fatal("expected crash_mid_warm_suspend to fail suspend")
+	}
+	if !sawSnap || !sawTmp || !sawOldCommitted {
+		t.Fatalf("crash order violated: sawSnap=%v sawTmp=%v sawOldCommitted=%v", sawSnap, sawTmp, sawOldCommitted)
+	}
 }
 
 func TestFakeSleepDemotionExpectedGenerationFence(t *testing.T) {

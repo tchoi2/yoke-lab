@@ -54,9 +54,9 @@ type Config struct {
 	// SleepTiersRequired lists tiers the driver must advertise; the
 	// sleep_tiers_advertisement check fails if any is missing.
 	SleepTiersRequired []string
-	// ClockSleep and ClockBound are the suspended wait and the allowed guest
-	// clock error for the clock-step check that arrives with the warm tier. The
-	// hot and cold checks do not read them.
+	// ClockSleep and ClockBound are the suspended wait (default 60s) and the
+	// allowed guest clock error (default 50ms) for the sleep_warm_clock_step
+	// check (run for warm and hot).
 	ClockSleep time.Duration
 	ClockBound time.Duration
 }

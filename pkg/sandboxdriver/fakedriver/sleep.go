@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -42,6 +43,10 @@ const (
 	SleepFaultDemote                    = "demote"
 	SleepFaultEgressMismatchAfterResume = "egress_mismatch_after_resume"
 	SleepFaultOmitEgressAfterResume     = "omit_egress_after_resume"
+	SleepFaultWarmNodePowerOff          = "warm_node_power_off"
+	SleepFaultWarmSnapshotChecksum      = "warm_snapshot_checksum"
+	SleepFaultCrashMidWarmSuspend       = "crash_mid_warm_suspend"
+	SleepFaultWarmClockNotStepped       = "warm_clock_not_stepped"
 )
 
 // Demote-resume policies for a resume that arrives while a provider-initiated
@@ -51,9 +56,16 @@ const (
 	SleepDemoteResumeLost = "lost"
 )
 
+// Warm node-loss policies for the warm_node_power_off fault.
+const (
+	SleepWarmNodeLossLost         = "lost"
+	SleepWarmNodeLossAnnounceCold = "announce-cold"
+)
+
 const (
 	sleepJournalVersion = 1
 	sleepJournalSuffix  = ".sleep.json"
+	warmSnapshotSuffix  = ".warm.snap"
 	sleepHistoryMax     = 8
 	// sleepArmedDemoteDelay is how long an armed (suspend-time) demote fault
 	// waits after the suspend commit before announcing the demotion, so the
@@ -62,6 +74,9 @@ const (
 	// sleepStaleGenerationFloor is answered by stale_generation when the
 	// sandbox has no earlier generation; sequence 0 is never minted.
 	sleepStaleGenerationFloor = "g0-00000000"
+	// warmClockNotSteppedOffset is the simulated guest wall-clock skew left by
+	// the warm_clock_not_stepped lying-driver fault (matches Phase 1 measurement).
+	warmClockNotSteppedOffset = -68 * time.Second
 )
 
 // SleepFault is one deterministic, one-shot sleep fault. It is injected
@@ -113,7 +128,9 @@ func (f SleepFault) validate() error {
 	switch f.Kind {
 	case SleepFaultStateLost, SleepFaultStateCorrupt, SleepFaultStateUnclean,
 		SleepFaultStateUncleanRepairBad, SleepFaultStaleGeneration, SleepFaultCrashMidSuspend,
-		SleepFaultEgressMismatchAfterResume, SleepFaultOmitEgressAfterResume:
+		SleepFaultEgressMismatchAfterResume, SleepFaultOmitEgressAfterResume,
+		SleepFaultWarmNodePowerOff, SleepFaultWarmSnapshotChecksum,
+		SleepFaultCrashMidWarmSuspend, SleepFaultWarmClockNotStepped:
 		return nil
 	case SleepFaultDemote:
 		if !sandboxdriver.IsValidSleepTier(f.ToTier) {
@@ -155,8 +172,12 @@ type sleepJournal struct {
 	Seq             int64     `json:"seq"`
 	Placement       string    `json:"placement_key,omitempty"`
 	Sealed          bool      `json:"sealed"`
+	Consumed        bool      `json:"consumed,omitempty"`
 	Corrupt         bool      `json:"corrupt,omitempty"`
 	RepairFails     bool      `json:"repair_fails,omitempty"`
+	SnapshotFile    string    `json:"snapshot_file,omitempty"`
+	SnapshotSHA256  string    `json:"snapshot_sha256,omitempty"`
+	SuspendedAt     time.Time `json:"suspended_at,omitempty,omitzero"`
 	History         []string  `json:"history,omitempty"`
 	HeldMemoryBytes int64     `json:"held_memory_bytes,omitempty"`
 	HeldDiskBytes   int64     `json:"held_disk_bytes,omitempty"`
@@ -177,14 +198,18 @@ type demotionState struct {
 type sleepState struct {
 	opMu sync.Mutex
 
-	placement string
-	journal   *sleepJournal
-	seq       int64
-	lastGen   string
-	tracked   map[int]struct{} // process groups started by exec.run
-	stopped   []int            // process groups frozen by a hot suspend
-	pending   []SleepFault
-	demo      *demotionState
+	placement       string
+	journal         *sleepJournal
+	seq             int64
+	lastGen         string
+	tracked         map[int]struct{} // process groups started by exec.run
+	stopped         []int            // process groups frozen by a hot or warm suspend
+	pending         []SleepFault
+	demo            *demotionState
+	runningHeldDisk int64         // non-zero while running after a warm copy-on-write resume
+	runningSnapFile string        // warm snapshot file kept while running until next suspend or destroy
+	clockOffset     time.Duration // virtual guest wall-clock offset from host clock (0 = resynced)
+	suspendedAt     time.Time     // host wall clock when current suspend started
 
 	stop     chan struct{}
 	stopOnce sync.Once
@@ -220,10 +245,12 @@ func validateSleepConfig(cfg *Config) error {
 		case cfg.SleepPlacementKeys != 0, cfg.SleepMemoryBytes != 0,
 			len(cfg.SleepResumeLatency) != 0, len(cfg.SleepSuspendLatency) != 0,
 			cfg.SleepDemoteWithoutResume, cfg.SleepFSCKRecovery,
-			cfg.SleepFaultDir != "", cfg.SleepStateDir != "", cfg.SleepDemoteResumePolicy != "", cfg.SleepHotLimit != 0,
+			cfg.SleepFaultDir != "", cfg.SleepStateDir != "", cfg.SleepDemoteResumePolicy != "",
+			cfg.SleepWarmNodeLoss != "", cfg.SleepSimulatedElapsed != 0, cfg.SleepHotLimit != 0,
 			cfg.FaultSubstituteTier, cfg.FaultReuseGeneration, cfg.FaultSilentFreshSandbox,
 			cfg.FaultRepairWithoutOptIn, cfg.FaultDestroyKeepsGeneration,
-			cfg.FaultDemoteIgnoresExpectedGeneration:
+			cfg.FaultDemoteIgnoresExpectedGeneration,
+			cfg.FaultWarmMultiRestore, cfg.FaultSkipClockStep:
 			return errors.New("sleep options require sleep tiers (--sleep-tiers)")
 		}
 		return nil
@@ -234,9 +261,7 @@ func validateSleepConfig(cfg *Config) error {
 	seen := map[string]bool{}
 	for _, t := range cfg.SleepTiers {
 		switch t {
-		case sandboxdriver.SleepTierHot, sandboxdriver.SleepTierCold:
-		case sandboxdriver.SleepTierWarm:
-			return errors.New("sleep tier \"warm\" is not simulated by the fake driver")
+		case sandboxdriver.SleepTierHot, sandboxdriver.SleepTierWarm, sandboxdriver.SleepTierCold:
 		default:
 			return fmt.Errorf("unknown sleep tier %q", t)
 		}
@@ -250,6 +275,9 @@ func validateSleepConfig(cfg *Config) error {
 	}
 	if cfg.SleepMemoryBytes < 0 {
 		return errors.New("sleep memory bytes must be non-negative")
+	}
+	if cfg.SleepSimulatedElapsed < 0 {
+		return errors.New("sleep simulated elapsed must be non-negative")
 	}
 	for name, m := range map[string]map[string]time.Duration{"resume": cfg.SleepResumeLatency, "suspend": cfg.SleepSuspendLatency} {
 		for tier, dur := range m {
@@ -267,6 +295,17 @@ func validateSleepConfig(cfg *Config) error {
 	case SleepDemoteResumeWait, SleepDemoteResumeLost:
 	default:
 		return fmt.Errorf("sleep demote resume policy %q must be %q or %q", cfg.SleepDemoteResumePolicy, SleepDemoteResumeWait, SleepDemoteResumeLost)
+	}
+	switch cfg.SleepWarmNodeLoss {
+	case "":
+		cfg.SleepWarmNodeLoss = SleepWarmNodeLossLost
+	case SleepWarmNodeLossLost:
+	case SleepWarmNodeLossAnnounceCold:
+		if !seen[sandboxdriver.SleepTierCold] {
+			return errors.New("sleep warm node loss policy \"announce-cold\" requires cold tier")
+		}
+	default:
+		return fmt.Errorf("sleep warm node loss policy %q must be %q or %q", cfg.SleepWarmNodeLoss, SleepWarmNodeLossLost, SleepWarmNodeLossAnnounceCold)
 	}
 	return nil
 }
@@ -294,6 +333,9 @@ func (d *Driver) sleepCapability() *sandboxdriver.SleepTiersCapability {
 		switch tier {
 		case sandboxdriver.SleepTierHot:
 			adv.HeldMemoryBytesPerGiB = gib
+		case sandboxdriver.SleepTierWarm:
+			adv.HeldDiskBytesPerGiB = gib
+			adv.Survives = sandboxdriver.SurvivesNodeReboot
 		case sandboxdriver.SleepTierCold:
 			adv.HeldDiskBytesPerGiB = gib
 			// The fake's durable disk is the sandbox directory; it models a disk
@@ -309,8 +351,10 @@ func (d *Driver) sleepCapability() *sandboxdriver.SleepTiersCapability {
 // means the driver default: the lowest tier served.
 func (d *Driver) resolveSuspendTier(req string) (string, error) {
 	if req == "" {
-		if d.servesTier(sandboxdriver.SleepTierCold) {
-			return sandboxdriver.SleepTierCold, nil
+		for _, cand := range []string{sandboxdriver.SleepTierCold, sandboxdriver.SleepTierWarm, sandboxdriver.SleepTierHot} {
+			if d.servesTier(cand) {
+				return cand, nil
+			}
 		}
 		return d.cfg.SleepTiers[0], nil
 	}
@@ -418,6 +462,199 @@ func (d *Driver) removeJournalFiles(id string) {
 	_ = os.Remove(p + ".tmp")
 }
 
+// readJournal reads and decodes the persisted journal record for id. The
+// single-use check for warm reads only this record (G7), never whether the
+// simulated snapshot file exists on disk.
+func (d *Driver) readJournal(id string) (*sleepJournal, error) {
+	raw, err := os.ReadFile(d.journalPath(id))
+	if err != nil {
+		return nil, err
+	}
+	var j sleepJournal
+	if err := json.Unmarshal(raw, &j); err != nil {
+		return nil, err
+	}
+	if j.Version != sleepJournalVersion || j.SandboxID != id {
+		return nil, errors.New("malformed sleep journal")
+	}
+	return &j, nil
+}
+
+func (d *Driver) warmSnapshotPath(filename string) string {
+	return filepath.Join(d.sleepStateDir(), filename)
+}
+
+func warmSnapshotFilename(sandboxID, gen string) string {
+	return sandboxID + "." + gen + warmSnapshotSuffix
+}
+
+// writeWarmSnapshot writes a simulated warm memory snapshot file with fsync
+// before the journal rename and returns its filename, hex SHA-256, and byte size.
+func (d *Driver) writeWarmSnapshot(sb *fakeSandbox, gen string, seq int64) (string, string, int64, error) {
+	filename := warmSnapshotFilename(sb.id, gen)
+	final := d.warmSnapshotPath(filename)
+	if err := os.MkdirAll(filepath.Dir(final), 0o700); err != nil {
+		return "", "", 0, fmt.Errorf("warm snapshot dir: %w", err)
+	}
+	payload, err := json.Marshal(struct {
+		Version              int    `json:"version"`
+		SandboxID            string `json:"sandbox_id"`
+		Generation           string `json:"filesystem_generation_id"`
+		Seq                  int64  `json:"seq"`
+		SimulatedMemoryBytes int64  `json:"simulated_memory_bytes"`
+		DirSizeBytes         int64  `json:"dir_size_bytes"`
+	}{
+		Version:              sleepJournalVersion,
+		SandboxID:            sb.id,
+		Generation:           gen,
+		Seq:                  seq,
+		SimulatedMemoryBytes: d.cfg.SleepMemoryBytes,
+		DirSizeBytes:         dirSize(sb.baseDir),
+	})
+	if err != nil {
+		return "", "", 0, err
+	}
+	sum := sha256.Sum256(payload)
+	shaHex := hex.EncodeToString(sum[:])
+
+	tmp := final + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return "", "", 0, fmt.Errorf("warm snapshot temp: %w", err)
+	}
+	if _, err := f.Write(payload); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return "", "", 0, err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return "", "", 0, err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return "", "", 0, err
+	}
+	if err := os.Rename(tmp, final); err != nil {
+		_ = os.Remove(tmp)
+		return "", "", 0, fmt.Errorf("warm snapshot rename: %w", err)
+	}
+	if dir, derr := os.Open(filepath.Dir(final)); derr == nil {
+		_ = dir.Sync()
+		_ = dir.Close()
+	}
+	return filename, shaHex, int64(len(payload)), nil
+}
+
+// verifyWarmSnapshot checks that j's simulated snapshot file is present and
+// matches j.SnapshotSHA256.
+func (d *Driver) verifyWarmSnapshot(j *sleepJournal) (missing, badChecksum bool, err error) {
+	if j == nil || j.SnapshotFile == "" || j.SnapshotSHA256 == "" {
+		return true, false, nil
+	}
+	raw, rerr := os.ReadFile(d.warmSnapshotPath(j.SnapshotFile))
+	if rerr != nil {
+		if errors.Is(rerr, fs.ErrNotExist) {
+			return true, false, nil
+		}
+		return false, false, rerr
+	}
+	sum := sha256.Sum256(raw)
+	if hex.EncodeToString(sum[:]) != j.SnapshotSHA256 {
+		return false, true, nil
+	}
+	return false, false, nil
+}
+
+// corruptWarmSnapshotFile flips a byte in j's simulated snapshot file on disk
+// so the SHA-256 verification catches corruption (warm_snapshot_checksum fault).
+func (d *Driver) corruptWarmSnapshotFile(j *sleepJournal) error {
+	if j == nil || j.SnapshotFile == "" {
+		return nil
+	}
+	p := d.warmSnapshotPath(j.SnapshotFile)
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return err
+	}
+	if len(raw) == 0 {
+		raw = []byte{0xff}
+	} else {
+		raw[0] ^= 0xff
+	}
+	f, err := os.OpenFile(p, os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+func (d *Driver) removeWarmSnapshotFile(filename string) {
+	if filename == "" {
+		return
+	}
+	p := d.warmSnapshotPath(filename)
+	_ = os.Remove(p)
+	_ = os.Remove(p + ".tmp")
+}
+
+func (d *Driver) removeWarmSnapshotFiles(sandboxID string) {
+	dir := d.sleepStateDir()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	prefix := sandboxID + "."
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasPrefix(name, prefix) {
+			continue
+		}
+		if strings.HasSuffix(name, warmSnapshotSuffix) || strings.HasSuffix(name, warmSnapshotSuffix+".tmp") {
+			_ = os.Remove(filepath.Join(dir, name))
+		}
+	}
+}
+
+// isGuestClockProbe reports whether argv is exactly sandboxdriver.GuestClockProbeArgv.
+func isGuestClockProbe(argv []string) bool {
+	if len(argv) != len(sandboxdriver.GuestClockProbeArgv) {
+		return false
+	}
+	for i, a := range sandboxdriver.GuestClockProbeArgv {
+		if argv[i] != a {
+			return false
+		}
+	}
+	return true
+}
+
+// execGuestClockProbe answers exec.run of sandboxdriver.GuestClockProbeArgv from
+// the sandbox's virtual guest wall clock (host clock + virtual clock offset).
+func (d *Driver) execGuestClockProbe(sb *fakeSandbox, started time.Time) sandboxdriver.ExecRunResp {
+	sb.mu.Lock()
+	offset := sb.sleep.clockOffset
+	sb.mu.Unlock()
+	guestNow := d.cfg.Now().Add(offset)
+	outBytes := []byte(strconv.FormatInt(guestNow.UnixNano(), 10) + "\n")
+	return sandboxdriver.ExecRunResp{
+		ExitCode:   0,
+		StdoutB64:  base64.StdEncoding.EncodeToString(outBytes),
+		StderrB64:  "",
+		Truncated:  false,
+		DurationMS: time.Since(started).Milliseconds(),
+	}
+}
+
 func randomSuffix() string {
 	b := make([]byte, 4)
 	_, _ = rand.Read(b)
@@ -472,14 +709,32 @@ func dirSize(root string) int64 {
 }
 
 // held returns the held memory and disk of tier for sb.
-func (d *Driver) held(sb *fakeSandbox, tier string) (mem, disk int64) {
+func (d *Driver) held(sb *fakeSandbox, tier string, snapFileSize int64) (mem, disk int64) {
 	switch tier {
 	case sandboxdriver.SleepTierHot:
 		return d.cfg.SleepMemoryBytes, 0
+	case sandboxdriver.SleepTierWarm:
+		disk = d.cfg.SleepMemoryBytes + dirSize(sb.baseDir)
+		if disk == 0 {
+			disk = snapFileSize
+		}
+		return 0, disk
 	case sandboxdriver.SleepTierCold:
 		return 0, dirSize(sb.baseDir)
 	}
 	return 0, 0
+}
+
+func (d *Driver) substituteTier(req string) string {
+	for _, cand := range []string{sandboxdriver.SleepTierCold, sandboxdriver.SleepTierHot, sandboxdriver.SleepTierWarm} {
+		if cand != req && d.servesTier(cand) {
+			return cand
+		}
+	}
+	if req == sandboxdriver.SleepTierHot {
+		return sandboxdriver.SleepTierCold
+	}
+	return sandboxdriver.SleepTierHot
 }
 
 func appendHistory(h []string, gen string) []string {
@@ -697,6 +952,7 @@ func (d *Driver) sleepSuspend(ctx context.Context, sb *fakeSandbox, req sandboxd
 	suspended := sb.state == sandboxdriver.StateSuspended
 	cur := sb.sleep.journal
 	lastGen := sb.sleep.lastGen
+	prevRunningSnap := sb.sleep.runningSnapFile
 	sb.mu.Unlock()
 	if suspended {
 		return d.suspendWhileSuspended(ctx, sb, req, tier, cur)
@@ -708,19 +964,20 @@ func (d *Driver) sleepSuspend(ctx context.Context, sb *fakeSandbox, req sandboxd
 		)
 	}
 
+	effective := tier
+	if d.cfg.FaultSubstituteTier {
+		effective = d.substituteTier(tier)
+	}
+
 	_, crash := sb.takeFault(SleepFaultCrashMidSuspend)
+	var crashWarm bool
+	if effective == sandboxdriver.SleepTierWarm {
+		_, crashWarm = sb.takeFault(SleepFaultCrashMidWarmSuspend)
+	}
 	_, stale := sb.takeFault(SleepFaultStaleGeneration)
 	uncleanFault, unclean := sb.takeFault(SleepFaultStateUnclean, SleepFaultStateUncleanRepairBad)
 	demoFault, demote := sb.takeFault(SleepFaultDemote)
 
-	effective := tier
-	if d.cfg.FaultSubstituteTier {
-		if tier == sandboxdriver.SleepTierHot {
-			effective = sandboxdriver.SleepTierCold
-		} else {
-			effective = sandboxdriver.SleepTierHot
-		}
-	}
 	if effective == sandboxdriver.SleepTierHot && d.cfg.SleepHotLimit > 0 && d.heldHotCount() >= d.cfg.SleepHotLimit {
 		return sandboxdriver.SuspendSandboxResp{}, fmt.Errorf("%w: %d sandboxes already held hot", sandboxdriver.ErrLimitExceeded, d.cfg.SleepHotLimit)
 	}
@@ -732,7 +989,16 @@ func (d *Driver) sleepSuspend(ctx context.Context, sb *fakeSandbox, req sandboxd
 	if d.cfg.FaultReuseGeneration && cur != nil {
 		gen = cur.Generation
 	}
-	mem, disk := d.held(sb, effective)
+	var snapFile, snapSHA string
+	var snapSize int64
+	if effective == sandboxdriver.SleepTierWarm {
+		snapFile, snapSHA, snapSize, err = d.writeWarmSnapshot(sb, gen, seq)
+		if err != nil {
+			return sandboxdriver.SuspendSandboxResp{}, err
+		}
+	}
+	mem, disk := d.held(sb, effective, snapSize)
+	now := d.cfg.Now().UTC()
 	next := &sleepJournal{
 		Version:         sleepJournalVersion,
 		SandboxID:       sb.id,
@@ -742,6 +1008,9 @@ func (d *Driver) sleepSuspend(ctx context.Context, sb *fakeSandbox, req sandboxd
 		Placement:       sb.sleep.placement,
 		Sealed:          !unclean,
 		RepairFails:     unclean && uncleanFault.Kind == SleepFaultStateUncleanRepairBad,
+		SnapshotFile:    snapFile,
+		SnapshotSHA256:  snapSHA,
+		SuspendedAt:     now,
 		HeldMemoryBytes: mem,
 		HeldDiskBytes:   disk,
 		Meta:            sb.meta(),
@@ -749,10 +1018,20 @@ func (d *Driver) sleepSuspend(ctx context.Context, sb *fakeSandbox, req sandboxd
 	if cur != nil {
 		next.History = appendHistory(cur.History, cur.Generation)
 	}
-	// Journal first, then process effects: a crash before the rename leaves the
-	// previous journal (or none) and a still-running sandbox.
-	if err := d.writeJournal(next, crash); err != nil {
+	// Journal first (after the warm snapshot file is fsynced), then process
+	// effects: a crash before the rename leaves the previous journal (or none)
+	// and a still-running sandbox.
+	if err := d.writeJournal(next, crash || crashWarm); err != nil {
+		// In-process crash hooks return; remove the uncommitted snapshot file.
+		d.removeWarmSnapshotFile(snapFile)
 		return sandboxdriver.SuspendSandboxResp{}, err
+	}
+
+	if prevRunningSnap != "" && prevRunningSnap != snapFile {
+		d.removeWarmSnapshotFile(prevRunningSnap)
+	}
+	if cur != nil && cur.SnapshotFile != "" && cur.SnapshotFile != snapFile && cur.SnapshotFile != prevRunningSnap {
+		d.removeWarmSnapshotFile(cur.SnapshotFile)
 	}
 
 	d.applySuspendEffects(sb, effective)
@@ -760,6 +1039,9 @@ func (d *Driver) sleepSuspend(ctx context.Context, sb *fakeSandbox, req sandboxd
 	sb.state = sandboxdriver.StateSuspended
 	sb.sleep.journal = next
 	sb.sleep.lastGen = next.Generation
+	sb.sleep.suspendedAt = now
+	sb.sleep.runningHeldDisk = 0
+	sb.sleep.runningSnapFile = ""
 	sb.mu.Unlock()
 	d.pushState(sb, sandboxdriver.SandboxStateNotif{SandboxID: sb.id, State: sandboxdriver.StateSuspended, ObservedAt: time.Now().UTC()})
 
@@ -775,8 +1057,9 @@ func (d *Driver) sleepSuspend(ctx context.Context, sb *fakeSandbox, req sandboxd
 
 // applySuspendEffects stops the sandbox's processes for the entered tier. Spawned
 // proc.* processes are terminated at every tier (the existing suspend contract);
-// exec.run process groups are frozen (hot) or killed (cold).
+// exec.run process groups are frozen (hot and warm) or killed (cold).
 func (d *Driver) applySuspendEffects(sb *fakeSandbox, tier string) {
+	keepsProcs := tier == sandboxdriver.SleepTierHot || tier == sandboxdriver.SleepTierWarm
 	sb.mu.Lock()
 	procs := make([]*fakeProc, 0, len(sb.procs))
 	for _, p := range sb.procs {
@@ -787,7 +1070,7 @@ func (d *Driver) applySuspendEffects(sb *fakeSandbox, tier string) {
 	for p := range sb.sleep.tracked {
 		groups = append(groups, p)
 	}
-	if tier == sandboxdriver.SleepTierCold {
+	if !keepsProcs {
 		sb.sleep.tracked = make(map[int]struct{})
 	}
 	sb.mu.Unlock()
@@ -796,18 +1079,17 @@ func (d *Driver) applySuspendEffects(sb *fakeSandbox, tier string) {
 	}
 	var stopped []int
 	for _, g := range groups {
-		switch tier {
-		case sandboxdriver.SleepTierHot:
+		if keepsProcs {
 			if stopPGID(g) {
 				stopped = append(stopped, g)
 			}
-		default:
+		} else {
 			killPGID(g)
 		}
 	}
 	sb.mu.Lock()
 	sb.sleep.stopped = stopped
-	if tier == sandboxdriver.SleepTierHot {
+	if keepsProcs {
 		live := make(map[int]struct{}, len(stopped))
 		for _, g := range stopped {
 			live[g] = struct{}{}
@@ -877,18 +1159,34 @@ func (d *Driver) commitDemotionLocked(sb *fakeSandbox, cur *sleepJournal, target
 	if d.cfg.FaultReuseGeneration {
 		gen = cur.Generation
 	}
-	mem, disk := d.held(sb, target)
+	var snapFile, snapSHA string
+	var snapSize int64
+	if target == sandboxdriver.SleepTierWarm {
+		var err error
+		snapFile, snapSHA, snapSize, err = d.writeWarmSnapshot(sb, gen, seq)
+		if err != nil {
+			return nil, err
+		}
+	}
+	mem, disk := d.held(sb, target, snapSize)
 	next := *cur
 	next.Tier = target
 	next.Generation = gen
 	next.Seq = seq
+	next.Consumed = false
+	next.SnapshotFile = snapFile
+	next.SnapshotSHA256 = snapSHA
 	next.History = appendHistory(cur.History, cur.Generation)
 	next.HeldMemoryBytes = mem
 	next.HeldDiskBytes = disk
 	if err := d.writeJournal(&next, false); err != nil {
+		d.removeWarmSnapshotFile(snapFile)
 		return nil, err
 	}
-	if cur.Tier == sandboxdriver.SleepTierHot {
+	if cur.SnapshotFile != "" && cur.SnapshotFile != snapFile {
+		d.removeWarmSnapshotFile(cur.SnapshotFile)
+	}
+	if target == sandboxdriver.SleepTierCold && (cur.Tier == sandboxdriver.SleepTierHot || cur.Tier == sandboxdriver.SleepTierWarm) {
 		d.killStopped(sb)
 	}
 	sb.mu.Lock()
@@ -1080,25 +1378,113 @@ func (d *Driver) sleepResume(ctx context.Context, sb *fakeSandbox, req sandboxdr
 	lastGen := sb.sleep.lastGen
 	sb.mu.Unlock()
 	if st != sandboxdriver.StateSuspended {
+		if j != nil && j.Tier == sandboxdriver.SleepTierWarm {
+			// Single use (G7): decide from the persisted journal record alone,
+			// never from whether the simulated snapshot file is still on disk.
+			diskJ := j
+			if rj, rerr := d.readJournal(sb.id); rerr == nil && rj != nil {
+				diskJ = rj
+			}
+			if d.cfg.FaultWarmMultiRestore {
+				if req.ExpectedFilesystemGenerationID == "" || req.ExpectedFilesystemGenerationID == diskJ.Generation {
+					return d.resumeResp(sb, diskJ.Tier, diskJ.Generation, diskJ.Placement, false), nil
+				}
+				return d.lostResume(sb, diskJ.Tier, diskJ.Generation, req,
+					fmt.Sprintf("expected generation %s, sealed generation %s", req.ExpectedFilesystemGenerationID, diskJ.Generation))
+			}
+			if diskJ.Consumed {
+				return sandboxdriver.ResumeSandboxResp{}, stateErr(sandboxdriver.ErrStateLost, diskJ.Tier, diskJ.Generation, "warm generation already consumed")
+			}
+		}
 		return sandboxdriver.ResumeSandboxResp{SandboxID: sb.id, State: sandboxdriver.StateRunning}, nil
 	}
 
+	if j != nil && j.Tier == sandboxdriver.SleepTierWarm {
+		// Single use (G7) when suspended/restarted from a consumed journal record.
+		diskJ := j
+		if rj, rerr := d.readJournal(sb.id); rerr == nil && rj != nil {
+			diskJ = rj
+		}
+		if diskJ.Consumed && !d.cfg.FaultWarmMultiRestore {
+			return sandboxdriver.ResumeSandboxResp{}, stateErr(sandboxdriver.ErrStateLost, diskJ.Tier, diskJ.Generation, "warm generation already consumed")
+		}
+	}
+
 	_, lost := sb.takeFault(SleepFaultStateLost)
+	_, warmNodeLoss := sb.takeFault(SleepFaultWarmNodePowerOff)
 	_, corrupt := sb.takeFault(SleepFaultStateCorrupt)
+	_, warmChecksum := sb.takeFault(SleepFaultWarmSnapshotChecksum)
 	uncleanFault, unclean := sb.takeFault(SleepFaultStateUnclean, SleepFaultStateUncleanRepairBad)
 	_, stale := sb.takeFault(SleepFaultStaleGeneration)
+	_, warmClockLie := sb.takeFault(SleepFaultWarmClockNotStepped)
 	_, egressDrift := sb.takeFault(SleepFaultEgressMismatchAfterResume)
 	_, omitEgress := sb.takeFault(SleepFaultOmitEgressAfterResume)
 
 	if lost && j != nil {
+		d.killStopped(sb)
+		d.removeWarmSnapshotFiles(sb.id)
 		d.removeJournalFiles(sb.id)
 		sb.mu.Lock()
 		sb.sleep.journal = nil
+		sb.sleep.runningHeldDisk = 0
+		sb.sleep.runningSnapFile = ""
 		sb.mu.Unlock()
 		return d.lostResume(sb, j.Tier, j.Generation, req, "state lost (injected)")
 	}
 	if j == nil {
 		return d.lostResume(sb, "", lastGen, req, "no sealed state for sandbox")
+	}
+	if warmNodeLoss && j.Tier == sandboxdriver.SleepTierWarm {
+		if req.ExpectedFilesystemGenerationID != "" && req.ExpectedFilesystemGenerationID != j.Generation {
+			return d.lostResume(sb, j.Tier, j.Generation, req,
+				fmt.Sprintf("expected generation %s, sealed generation %s", req.ExpectedFilesystemGenerationID, j.Generation))
+		}
+		if d.cfg.SleepWarmNodeLoss == SleepWarmNodeLossAnnounceCold && d.servesTier(sandboxdriver.SleepTierCold) {
+			next, err := d.commitDemotionLocked(sb, j, sandboxdriver.SleepTierCold)
+			if err != nil {
+				return sandboxdriver.ResumeSandboxResp{}, err
+			}
+			d.pushState(sb, sandboxdriver.SandboxStateNotif{
+				SandboxID:              sb.id,
+				State:                  sandboxdriver.StateSuspended,
+				ObservedAt:             d.cfg.Now().UTC(),
+				SleepTier:              next.Tier,
+				FilesystemGenerationID: next.Generation,
+				Reason:                 sandboxdriver.DemotionReasonNodeDrain,
+				PlacementKey:           next.Placement,
+				HeldMemoryBytes:        next.HeldMemoryBytes,
+				HeldDiskBytes:          next.HeldDiskBytes,
+				DemotionState:          sandboxdriver.DemotionStateCommitted,
+				DemotionTargetTier:     next.Tier,
+			})
+			if err := sleepWait(ctx, d.cfg.SleepResumeLatency[sandboxdriver.SleepTierCold]); err != nil {
+				return sandboxdriver.ResumeSandboxResp{}, err
+			}
+			sb.mu.Lock()
+			sb.state = sandboxdriver.StateRunning
+			sb.sleep.clockOffset = 0
+			sb.sleep.suspendedAt = time.Time{}
+			sb.sleep.runningHeldDisk = 0
+			sb.sleep.runningSnapFile = ""
+			if egressDrift {
+				sb.effectivePolicyRefs = []string{"tampered-policy@999"}
+			}
+			if omitEgress {
+				sb.omitEgressOnStatus = true
+			}
+			sb.mu.Unlock()
+			d.pushState(sb, sandboxdriver.SandboxStateNotif{SandboxID: sb.id, State: sandboxdriver.StateRunning, ObservedAt: d.cfg.Now().UTC()})
+			return d.resumeResp(sb, sandboxdriver.SleepTierCold, next.Generation, next.Placement, false), nil
+		}
+		d.killStopped(sb)
+		d.removeWarmSnapshotFile(j.SnapshotFile)
+		d.removeJournalFiles(sb.id)
+		sb.mu.Lock()
+		sb.sleep.journal = nil
+		sb.sleep.runningHeldDisk = 0
+		sb.sleep.runningSnapFile = ""
+		sb.mu.Unlock()
+		return d.lostResume(sb, j.Tier, j.Generation, req, "warm node power off: node-local snapshot lost")
 	}
 	if corrupt && !j.Corrupt {
 		c := *j
@@ -1109,6 +1495,9 @@ func (d *Driver) sleepResume(ctx context.Context, sb *fakeSandbox, req sandboxdr
 			sb.sleep.journal = j
 			sb.mu.Unlock()
 		}
+	}
+	if warmChecksum && j.Tier == sandboxdriver.SleepTierWarm {
+		_ = d.corruptWarmSnapshotFile(j)
 	}
 	if j.Corrupt {
 		return sandboxdriver.ResumeSandboxResp{}, stateErr(sandboxdriver.ErrStateCorrupt, j.Tier, j.Generation, "sealed state failed integrity check")
@@ -1147,12 +1536,68 @@ func (d *Driver) sleepResume(ctx context.Context, sb *fakeSandbox, req sandboxdr
 		return d.repairResume(ctx, sb, j)
 	}
 
+	if j.Tier == sandboxdriver.SleepTierWarm {
+		missing, badChecksum, verr := d.verifyWarmSnapshot(j)
+		if verr != nil {
+			return sandboxdriver.ResumeSandboxResp{}, verr
+		}
+		if missing {
+			d.killStopped(sb)
+			d.removeJournalFiles(sb.id)
+			sb.mu.Lock()
+			sb.sleep.journal = nil
+			sb.sleep.runningHeldDisk = 0
+			sb.sleep.runningSnapFile = ""
+			sb.mu.Unlock()
+			return d.lostResume(sb, j.Tier, j.Generation, req, "warm snapshot file missing")
+		}
+		if badChecksum {
+			return sandboxdriver.ResumeSandboxResp{}, stateErr(sandboxdriver.ErrStateCorrupt, j.Tier, j.Generation, "warm snapshot checksum mismatch")
+		}
+	}
+
 	if err := sleepWait(ctx, d.cfg.SleepResumeLatency[j.Tier]); err != nil {
 		return sandboxdriver.ResumeSandboxResp{}, err
 	}
+
+	consumedJ := *j
+	if j.Tier == sandboxdriver.SleepTierWarm && !d.cfg.FaultWarmMultiRestore {
+		consumedJ.Consumed = true
+		if err := d.writeJournal(&consumedJ, false); err != nil {
+			return sandboxdriver.ResumeSandboxResp{}, err
+		}
+	}
+
 	d.applyResumeEffects(sb, j.Tier)
 	sb.mu.Lock()
+	elapsed := d.cfg.SleepSimulatedElapsed
+	susAt := sb.sleep.suspendedAt
+	if susAt.IsZero() {
+		susAt = j.SuspendedAt
+	}
+	if !susAt.IsZero() {
+		if real := d.cfg.Now().Sub(susAt); real > 0 {
+			elapsed += real
+		}
+	}
+	switch {
+	case j.Tier == sandboxdriver.SleepTierWarm && warmClockLie:
+		sb.sleep.clockOffset = warmClockNotSteppedOffset
+	case d.cfg.FaultSkipClockStep && (j.Tier == sandboxdriver.SleepTierWarm || j.Tier == sandboxdriver.SleepTierHot):
+		sb.sleep.clockOffset -= elapsed
+	default:
+		sb.sleep.clockOffset = 0
+	}
+	sb.sleep.suspendedAt = time.Time{}
 	sb.state = sandboxdriver.StateRunning
+	if j.Tier == sandboxdriver.SleepTierWarm {
+		sb.sleep.journal = &consumedJ
+		sb.sleep.runningHeldDisk = consumedJ.HeldDiskBytes
+		sb.sleep.runningSnapFile = consumedJ.SnapshotFile
+	} else {
+		sb.sleep.runningHeldDisk = 0
+		sb.sleep.runningSnapFile = ""
+	}
 	if egressDrift {
 		sb.effectivePolicyRefs = []string{"tampered-policy@999"}
 	}
@@ -1186,7 +1631,7 @@ func (d *Driver) resumeResp(sb *fakeSandbox, tier, gen, placement string, recove
 }
 
 func (d *Driver) applyResumeEffects(sb *fakeSandbox, tier string) {
-	if tier != sandboxdriver.SleepTierHot {
+	if tier != sandboxdriver.SleepTierHot && tier != sandboxdriver.SleepTierWarm {
 		return
 	}
 	sb.mu.Lock()
@@ -1211,6 +1656,7 @@ func (d *Driver) lostResume(sb *fakeSandbox, tier, gen string, req sandboxdriver
 		_ = os.MkdirAll(dir, 0o700)
 	}
 	d.removeJournalFiles(sb.id)
+	d.removeWarmSnapshotFiles(sb.id)
 	if tier == "" {
 		tier = sandboxdriver.SleepTierCold
 	}
@@ -1223,6 +1669,10 @@ func (d *Driver) lostResume(sb *fakeSandbox, tier, gen string, req sandboxdriver
 	sb.mu.Lock()
 	sb.state = sandboxdriver.StateRunning
 	sb.sleep.journal = nil
+	sb.sleep.clockOffset = 0
+	sb.sleep.suspendedAt = time.Time{}
+	sb.sleep.runningHeldDisk = 0
+	sb.sleep.runningSnapFile = ""
 	sb.mu.Unlock()
 	d.pushState(sb, sandboxdriver.SandboxStateNotif{SandboxID: sb.id, State: sandboxdriver.StateRunning, ObservedAt: time.Now().UTC()})
 	return d.resumeResp(sb, tier, gen, sb.sleep.placement, false), nil
@@ -1240,18 +1690,26 @@ func (d *Driver) repairResume(ctx context.Context, sb *fakeSandbox, j *sleepJour
 	next.Generation = gen
 	next.Seq = seq
 	next.Sealed = true
+	next.Consumed = false
 	next.RepairFails = false
+	next.SnapshotFile = ""
+	next.SnapshotSHA256 = ""
 	next.History = appendHistory(j.History, j.Generation)
 	next.HeldMemoryBytes = 0
 	next.HeldDiskBytes = dirSize(sb.baseDir)
 	if err := d.writeJournal(&next, false); err != nil {
 		return sandboxdriver.ResumeSandboxResp{}, err
 	}
+	d.removeWarmSnapshotFile(j.SnapshotFile)
 	d.killStopped(sb)
 	sb.mu.Lock()
 	sb.state = sandboxdriver.StateRunning
 	sb.sleep.journal = &next
 	sb.sleep.lastGen = gen
+	sb.sleep.clockOffset = 0
+	sb.sleep.suspendedAt = time.Time{}
+	sb.sleep.runningHeldDisk = 0
+	sb.sleep.runningSnapFile = ""
 	sb.mu.Unlock()
 	d.pushState(sb, sandboxdriver.SandboxStateNotif{SandboxID: sb.id, State: sandboxdriver.StateRunning, ObservedAt: time.Now().UTC()})
 	return d.resumeResp(sb, sandboxdriver.SleepTierCold, gen, next.Placement, true), nil
@@ -1266,7 +1724,9 @@ type sleepView struct {
 }
 
 // sleepViewOf reports the optional sleep fields of sb. It is the zero value when
-// sleep tiers are disabled.
+// sleep tiers are disabled. For a running sandbox after a clean warm resume,
+// held_disk_bytes stays non-zero until the next suspend or destroy because the
+// simulated copy-on-write snapshot file remains kept.
 func (d *Driver) sleepViewOf(sb *fakeSandbox) sleepView {
 	if !d.sleepEnabled() {
 		return sleepView{}
@@ -1275,6 +1735,9 @@ func (d *Driver) sleepViewOf(sb *fakeSandbox) sleepView {
 	defer sb.mu.Unlock()
 	v := sleepView{placement: sb.sleep.placement}
 	if sb.state != sandboxdriver.StateSuspended || sb.sleep.journal == nil {
+		if sb.state == sandboxdriver.StateRunning {
+			v.disk = sb.sleep.runningHeldDisk
+		}
 		return v
 	}
 	j := sb.sleep.journal
@@ -1293,7 +1756,9 @@ func (d *Driver) sleepViewOf(sb *fakeSandbox) sleepView {
 // loadSleepJournals re-creates suspended sandboxes from journals left by an
 // earlier fake process. A hot journal cannot survive a driver restart (its
 // frozen processes are gone from this process's point of view), so it is
-// rewritten as cold under a new generation.
+// rewritten as cold under a new generation. A warm journal keeps its sealed
+// snapshot and consumed record across restart; unreferenced warm snapshots
+// (for example from crash_mid_warm_suspend) are cleaned up.
 func (d *Driver) loadSleepJournals() error {
 	dir := d.sleepStateDir()
 	entries, err := os.ReadDir(dir)
@@ -1303,9 +1768,10 @@ func (d *Driver) loadSleepJournals() error {
 		}
 		return err
 	}
+	keptSnaps := make(map[string]bool)
 	for _, e := range entries {
 		name := e.Name()
-		if strings.HasSuffix(name, sleepJournalSuffix+".tmp") {
+		if strings.HasSuffix(name, sleepJournalSuffix+".tmp") || strings.HasSuffix(name, warmSnapshotSuffix+".tmp") {
 			_ = os.Remove(filepath.Join(dir, name))
 			continue
 		}
@@ -1353,22 +1819,39 @@ func (d *Driver) loadSleepJournals() error {
 			sb.labels = map[string]string{}
 		}
 		sb.sleep.placement = j.Placement
+		sb.sleep.suspendedAt = j.SuspendedAt
 		if j.Tier == sandboxdriver.SleepTierHot || !d.servesTier(j.Tier) {
+			oldSnap := j.SnapshotFile
 			j.Seq++
 			j.History = appendHistory(j.History, j.Generation)
 			j.Generation = fmt.Sprintf("g%d-%s", j.Seq, randomSuffix())
 			j.Tier = sandboxdriver.SleepTierCold
+			j.Consumed = false
+			j.SnapshotFile = ""
+			j.SnapshotSHA256 = ""
 			j.HeldMemoryBytes = 0
 			j.HeldDiskBytes = dirSize(baseDir)
 			if werr := d.writeJournal(&j, false); werr != nil {
 				continue
 			}
+			d.removeWarmSnapshotFile(oldSnap)
+		} else if j.SnapshotFile != "" {
+			keptSnaps[j.SnapshotFile] = true
 		}
 		jj := j
 		sb.sleep.journal = &jj
 		sb.sleep.seq = jj.Seq
 		sb.sleep.lastGen = jj.Generation
 		d.sandboxes[sb.id] = sb
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, warmSnapshotSuffix) {
+			continue
+		}
+		if !keptSnaps[name] {
+			_ = os.Remove(filepath.Join(dir, name))
+		}
 	}
 	return nil
 }
