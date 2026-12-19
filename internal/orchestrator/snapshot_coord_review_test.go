@@ -520,11 +520,121 @@ func TestAsyncSnapshotCoord_B1_MutantDropsPendingMarkerLosesWork(t *testing.T) {
 	}
 }
 
+const (
+	// s1ProgressStallLimit bounds how long waitForS1SnapshotCoverage tolerates zero
+	// observable coordinator state or coverage change before treating a worker as wedged.
+	// Exceeds shellExecSnapshotTimeout (30s) so a slow-but-live snapshot under host load
+	// is bounded by its own production snapshot timeout first.
+	s1ProgressStallLimit = 60 * time.Second
+	// s1ProgressIterHardCap caps a single S1 wait iteration as a last-resort backstop.
+	s1ProgressIterHardCap = 5 * time.Minute
+	// s1ProgressTotalHardCap caps the full 40-iteration S1 loop so healthy slow runs
+	// under heavy host load are never cut off by a short fixed total budget.
+	s1ProgressTotalHardCap = 15 * time.Minute
+)
+
+// waitForS1SnapshotCoverage waits on coordinator change broadcasts until agentID's
+// CoveredSeq reaches targetSeq. It deliberately does NOT call the production kick
+// safety net so a dropped kick is observable rather than masked.
+//
+// Invariants enforced:
+//   - Progress-driven: healthy in-flight snapshots re-arm stallLimit on every observable
+//     coordinator state or coverage change, bounded by iterHardCap and totalHardCap.
+//   - Lost-wakeup fail-fast: fails immediately when the coordinator is observed
+//     idle/stranded with CoveredSeq < targetSeq (no worker, no pending turn, no active
+//     turn, not degraded).
+//   - Unrecoverable state fail-fast: fails immediately when the coordinator is missing
+//     or closed, degraded with no worker/retry timer armed, or remains degraded across
+//     a backoff retry without recovering.
+func waitForS1SnapshotCoverage(
+	orch *Orchestrator,
+	agentID string,
+	targetSeq uint64,
+	iter int,
+	stallLimit time.Duration,
+	iterHardCap time.Duration,
+	loopStart time.Time,
+	totalHardCap time.Duration,
+) error {
+	if targetSeq == 0 {
+		return fmt.Errorf("S1 iter %d: invalid targetSeq=0 (scheduleAsyncSnapshot refused or returned 0)", iter)
+	}
+	start := time.Now()
+	lastProgress := start
+	lastFP := ""
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		// Read turnInFlightBefore BEFORE RemoteSnapshotStateAndChanged so observing
+		// !turnInFlightBefore && !orch.isInFlight(agentID) cannot tear against a turn
+		// clearing inFlight right before kicking.
+		turnInFlightBefore := orch.isInFlight(agentID)
+		st, ch := orch.RemoteSnapshotStateAndChanged(agentID)
+		if st.CoveredSeq >= targetSeq {
+			return nil
+		}
+		if ch == nil {
+			return fmt.Errorf("S1 iter %d: snapshot coordinator missing with covered=%d < target=%d (state=%+v)",
+				iter, st.CoveredSeq, targetSeq, st)
+		}
+		if st.Closed {
+			return fmt.Errorf("S1 iter %d: snapshot coordinator closed with covered=%d < target=%d (state=%+v)",
+				iter, st.CoveredSeq, targetSeq, st)
+		}
+		// Lost-wakeup invariant: no worker, no pending turn, no turn in flight, no backoff:
+		// nothing can ever advance coverage, whether or not a follow-up is still marked queued
+		// (a stranded queue). RemoteSnapshotStateAndChanged reads every coordinator field under
+		// one lock, so this check cannot observe a torn (inFlight, queued, covered) combination.
+		if !st.InFlight && !st.TurnPending && st.DegradedSince.IsZero() && !turnInFlightBefore && !orch.isInFlight(agentID) {
+			return fmt.Errorf("S1 lost wakeup on iter %d: coordinator idle/stranded with covered=%d < target=%d (state=%+v)",
+				iter, st.CoveredSeq, targetSeq, st)
+		}
+		// Degraded without recovery: either no worker/retry timer is armed to recover,
+		// or a backoff retry already failed without clearing degraded posture.
+		if !st.DegradedSince.IsZero() {
+			if !st.InFlight && !st.TurnPending && !st.HasRetryTimer && !turnInFlightBefore && !orch.isInFlight(agentID) {
+				return fmt.Errorf("S1 iter %d: snapshot coordinator degraded with no retry armed (covered=%d < target=%d, state=%+v)",
+					iter, st.CoveredSeq, targetSeq, st)
+			}
+			if st.RetryCount >= 2 {
+				return fmt.Errorf("S1 iter %d: snapshot coordinator remained degraded without recovery (covered=%d < target=%d, state=%+v)",
+					iter, st.CoveredSeq, targetSeq, st)
+			}
+		}
+
+		fp := fmt.Sprintf("mut=%d|cov=%d|inf=%v|q=%v|qseq=%d|tp=%v|rt=%v|rc=%d|deg=%v|lease=%v|closed=%v",
+			st.MutationSeq, st.CoveredSeq, st.InFlight, st.Queued, st.QueuedSeq,
+			st.TurnPending, st.HasRetryTimer, st.RetryCount, !st.DegradedSince.IsZero(), st.HasLease, st.Closed)
+		if fp != lastFP {
+			lastFP = fp
+			lastProgress = time.Now()
+		}
+		if time.Since(lastProgress) >= stallLimit {
+			return fmt.Errorf("S1 iter %d: snapshot coordinator made no progress for %v (covered=%d < target=%d, state=%+v)",
+				iter, stallLimit, st.CoveredSeq, targetSeq, st)
+		}
+		if time.Since(start) >= iterHardCap {
+			return fmt.Errorf("S1 iter %d: exceeded per-iteration hard cap %v (covered=%d < target=%d, state=%+v)",
+				iter, iterHardCap, st.CoveredSeq, targetSeq, st)
+		}
+		if totalHardCap > 0 && !loopStart.IsZero() && time.Since(loopStart) >= totalHardCap {
+			return fmt.Errorf("S1 iter %d: exceeded total hard cap %v after %s (covered=%d < target=%d, state=%+v)",
+				iter, totalHardCap, time.Since(loopStart).Truncate(time.Millisecond), st.CoveredSeq, targetSeq, st)
+		}
+
+		select {
+		case <-ch:
+		case <-ticker.C:
+		}
+	}
+}
+
 // TestAsyncSnapshotCoord_S1_NoLostWakeupAgainstConcurrentClearInFlight pins S1:
 // racing scheduleAsyncSnapshot against clearInFlight + kickQueuedAsyncSnapshotIfAny
-// across 100 iterations must NEVER strand a queued snapshot with no worker and a stuck lease.
+// across 40 iterations must NEVER strand a queued snapshot with no worker and a stuck lease.
 func TestAsyncSnapshotCoord_S1_NoLostWakeupAgainstConcurrentClearInFlight(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), s1ProgressTotalHardCap+time.Minute)
 	defer cancel()
 
 	tmp := t.TempDir()
@@ -570,6 +680,7 @@ func TestAsyncSnapshotCoord_S1_NoLostWakeupAgainstConcurrentClearInFlight(t *tes
 	sbID := orch.LiveRemoteSandboxID(agID)
 
 	// Hammer concurrent (markInFlight -> clearInFlight + kick) vs scheduleAsyncSnapshot!
+	loopStart := time.Now()
 	for i := 0; i < 40; i++ {
 		orch.markInFlight(agID)
 		var wg sync.WaitGroup
@@ -586,33 +697,151 @@ func TestAsyncSnapshotCoord_S1_NoLostWakeupAgainstConcurrentClearInFlight(t *tes
 		}(i)
 		wg.Wait()
 
-		// The invariant is "never observed idle while uncovered", not "covered within N seconds":
-		// a real snapshot that is still running under host load is progress, not a lost wakeup.
-		// RemoteSnapshotState reads every field under one coordinator lock, so the idle check
-		// below cannot see a torn (inFlight, queued, covered) combination.
-		// The wait deliberately does not call the production kick safety net, so a dropped
-		// kick is observable here rather than masked.
-		for {
-			st := orch.RemoteSnapshotState(agID)
-			if st.CoveredSeq >= seq {
-				break
-			}
-			// No worker, no pending turn, no turn in flight, no backoff: nothing can ever advance
-			// coverage, whether or not a follow-up is still marked queued (a stranded queue).
-			if !st.InFlight && !st.TurnPending && st.DegradedSince.IsZero() && !orch.isInFlight(agID) {
-				t.Fatalf("S1 lost wakeup on iter %d: coordinator idle/stranded with covered=%d < target=%d (state=%+v)", i, st.CoveredSeq, seq, st)
-			}
-			select {
-			case <-ctx.Done():
-				t.Fatalf("S1 iter %d: test context done while snapshot still progressing (covered=%d < target=%d, state=%+v)", i, st.CoveredSeq, seq, st)
-			case <-time.After(time.Millisecond):
-			}
+		if err := waitForS1SnapshotCoverage(orch, agID, seq, i, s1ProgressStallLimit, s1ProgressIterHardCap, loopStart, s1ProgressTotalHardCap); err != nil {
+			t.Fatal(err)
 		}
 	}
 	st := orch.RemoteSnapshotState(agID)
 	if st.HasLease || st.InFlight || st.Queued || st.CoveredSeq < st.MutationSeq {
 		t.Fatalf("S1 expected clean idle state with lease released, got %+v", st)
 	}
+}
+
+// TestAsyncSnapshotCoord_S1ProgressWaiterFailFast verifies that waitForS1SnapshotCoverage
+// fails fast on lost-wakeup, closed/missing, and degraded-without-recovery states, and
+// bounds genuinely wedged workers at stallLimit rather than hanging until hard cap.
+func TestAsyncSnapshotCoord_S1ProgressWaiterFailFast(t *testing.T) {
+	ParallelTest(t)
+
+	newTestCoordOrch := func(agID string, initFn func(*remoteSnapshotCoord)) (*Orchestrator, *remoteSnapshotCoord) {
+		c := newRemoteSnapshotCoord(agID)
+		if initFn != nil {
+			initFn(c)
+		}
+		orch := &Orchestrator{
+			inFlight:       make(map[string]struct{}),
+			snapshotCoords: map[string]*remoteSnapshotCoord{agID: c},
+		}
+		return orch, c
+	}
+
+	assertFastFail := func(t *testing.T, err error, wantSubstr string) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("expected immediate failure containing %q, got nil", wantSubstr)
+		}
+		if strings.Contains(err.Error(), "made no progress") || strings.Contains(err.Error(), "hard cap") {
+			t.Fatalf("waiter hit stall/hard-cap instead of failing fast: %v", err)
+		}
+		if !strings.Contains(err.Error(), wantSubstr) {
+			t.Fatalf("unexpected error %q, want substring %q", err.Error(), wantSubstr)
+		}
+	}
+
+	t.Run("lost_wakeup_stranded_queue", func(t *testing.T) {
+		orch, _ := newTestCoordOrch("ag-s1", func(c *remoteSnapshotCoord) {
+			c.mutationSeq = 5
+			c.coveredSeq = 4
+			c.queued = true
+			c.queuedSeq = 5
+		})
+		err := waitForS1SnapshotCoverage(orch, "ag-s1", 5, 3, s1ProgressStallLimit, s1ProgressIterHardCap, time.Now(), s1ProgressTotalHardCap)
+		assertFastFail(t, err, "S1 lost wakeup")
+	})
+
+	t.Run("lost_wakeup_idle_uncovered", func(t *testing.T) {
+		orch, _ := newTestCoordOrch("ag-s1", func(c *remoteSnapshotCoord) {
+			c.mutationSeq = 5
+			c.coveredSeq = 4
+		})
+		err := waitForS1SnapshotCoverage(orch, "ag-s1", 5, 3, s1ProgressStallLimit, s1ProgressIterHardCap, time.Now(), s1ProgressTotalHardCap)
+		assertFastFail(t, err, "S1 lost wakeup")
+	})
+
+	t.Run("closed_coordinator", func(t *testing.T) {
+		orch, _ := newTestCoordOrch("ag-s1", func(c *remoteSnapshotCoord) {
+			c.mutationSeq = 5
+			c.coveredSeq = 4
+			c.inFlight = true
+			c.closed = true
+		})
+		err := waitForS1SnapshotCoverage(orch, "ag-s1", 5, 3, s1ProgressStallLimit, s1ProgressIterHardCap, time.Now(), s1ProgressTotalHardCap)
+		assertFastFail(t, err, "coordinator closed")
+	})
+
+	t.Run("missing_coordinator", func(t *testing.T) {
+		orch := &Orchestrator{
+			inFlight:       make(map[string]struct{}),
+			snapshotCoords: make(map[string]*remoteSnapshotCoord),
+		}
+		err := waitForS1SnapshotCoverage(orch, "ag-missing", 5, 3, s1ProgressStallLimit, s1ProgressIterHardCap, time.Now(), s1ProgressTotalHardCap)
+		assertFastFail(t, err, "coordinator missing")
+	})
+
+	t.Run("degraded_no_retry_armed", func(t *testing.T) {
+		orch, _ := newTestCoordOrch("ag-s1", func(c *remoteSnapshotCoord) {
+			c.mutationSeq = 5
+			c.coveredSeq = 4
+			c.degradedSince = time.Now()
+			c.lastErr = "sandbox untracked"
+			c.retryCount = 1
+		})
+		err := waitForS1SnapshotCoverage(orch, "ag-s1", 5, 3, s1ProgressStallLimit, s1ProgressIterHardCap, time.Now(), s1ProgressTotalHardCap)
+		assertFastFail(t, err, "degraded with no retry armed")
+	})
+
+	t.Run("degraded_without_recovery", func(t *testing.T) {
+		rt := time.NewTimer(time.Hour)
+		defer rt.Stop()
+		orch, _ := newTestCoordOrch("ag-s1", func(c *remoteSnapshotCoord) {
+			c.mutationSeq = 5
+			c.coveredSeq = 4
+			c.degradedSince = time.Now()
+			c.lastErr = "persistent outage"
+			c.retryCount = 2
+			c.retryTimer = rt
+		})
+		err := waitForS1SnapshotCoverage(orch, "ag-s1", 5, 3, s1ProgressStallLimit, s1ProgressIterHardCap, time.Now(), s1ProgressTotalHardCap)
+		assertFastFail(t, err, "degraded without recovery")
+	})
+
+	t.Run("wedged_worker_hits_stall_limit", func(t *testing.T) {
+		orch, _ := newTestCoordOrch("ag-s1", func(c *remoteSnapshotCoord) {
+			c.mutationSeq = 5
+			c.coveredSeq = 4
+			c.inFlight = true
+		})
+		err := waitForS1SnapshotCoverage(orch, "ag-s1", 5, 3, 60*time.Millisecond, 30*time.Second, time.Now(), 30*time.Second)
+		if err == nil || !strings.Contains(err.Error(), "made no progress") {
+			t.Fatalf("expected stall limit error, got: %v", err)
+		}
+	})
+
+	t.Run("progress_broadcast_completes_coverage", func(t *testing.T) {
+		orch, c := newTestCoordOrch("ag-s1", func(c *remoteSnapshotCoord) {
+			c.mutationSeq = 5
+			c.coveredSeq = 3
+			c.inFlight = true
+		})
+		done := make(chan error, 1)
+		go func() {
+			done <- waitForS1SnapshotCoverage(orch, "ag-s1", 5, 3, s1ProgressStallLimit, s1ProgressIterHardCap, time.Now(), s1ProgressTotalHardCap)
+		}()
+		c.mu.Lock()
+		c.coveredSeq = 4
+		c.broadcastLocked()
+		c.mu.Unlock()
+
+		c.mu.Lock()
+		c.coveredSeq = 5
+		c.inFlight = false
+		c.broadcastLocked()
+		c.mu.Unlock()
+
+		if err := <-done; err != nil {
+			t.Fatalf("expected coverage completion after progress broadcasts, got: %v", err)
+		}
+	})
 }
 
 // TestAsyncSnapshotCoord_S2_TerminateDrainsAsyncWorkerNoDoubleSnapshotNoDegradedOverwrite pins S2:
