@@ -1,3 +1,43 @@
+{{define "agentTrace"}}<div id="agent-trace" class="agent-trace" data-source="{{.Source}}"{{if .Running}} hx-get="/ui/agents/{{.AgentID}}/trace{{if .All}}?all=1{{end}}" hx-trigger="every {{.PollSecs}}s" hx-swap="outerHTML"{{end}}>
+{{range .Turns}}
+  <details class="trace-turn" {{if or .Running .HasError}}open{{end}}>
+    <summary class="trace-turn-summary">
+      <span>Trace</span>
+      <span class="trace-meta">{{.Summary}}</span>
+      {{if .Running}}<span class="badge amber">running</span>{{end}}
+      {{if .HasError}}<span class="badge red">error</span>{{end}}
+    </summary>
+    <div class="trace-items">
+      {{if .EarlierN}}<div class="trace-earlier">{{.EarlierN}} earlier items hidden &middot; <a href="/?agent={{$.AgentID}}&amp;trace=all" hx-get="/ui/agents/{{$.AgentID}}/trace?all=1" hx-target="#agent-trace" hx-swap="outerHTML">show all</a></div>{{end}}
+      {{range .Items}}
+        {{if eq .Kind "thinking"}}
+          <details class="trace-thinking">
+            <summary><span class="badge accent">thinking</span><span class="tool-sum-arg">{{.Preview}}</span></summary>
+            <div class="tool-io-box">{{.Text}}</div>
+          </details>
+        {{else if eq .Kind "error"}}
+          <div class="trace-error"><span class="badge red">error</span> {{.Text}}</div>
+        {{else}}
+          <details class="trace-tool trace-{{.Status}}" data-call-id="{{.CallID}}" {{if eq .Status "error"}}open{{end}}>
+            <summary>
+              <span class="badge {{if eq .Status "error"}}red{{else if eq .Status "ok"}}green{{else}}amber{{end}}">{{.Status}}</span>
+              <strong>{{.Name}}</strong>
+              {{if .Summary}}<span class="tool-sum-arg">{{.Summary}}</span>{{end}}
+              {{if .Duration}}<span class="trace-meta">{{.Duration}}</span>{{end}}
+            </summary>
+            <div class="tool-io-box"><strong>Input:</strong>
+{{.ArgsPretty}}{{if .ResultHead}}
+
+<strong>Result:</strong>
+{{.ResultHead}}{{end}}</div>
+            {{if .HasMore}}<details class="trace-full"><summary>Full result</summary><div class="tool-io-box">{{.Result}}</div></details>{{end}}
+          </details>
+        {{end}}
+      {{end}}
+    </div>
+  </details>
+{{end}}
+</div>{{end}}
 {{define "noticeChip"}}<details class="msg-notice" data-notice-kind="{{.Kind}}">
   <summary><span class="badge accent">system</span><span class="msg-notice-label">{{.Label}}</span></summary>
   <div class="msg-notice-body">
@@ -509,6 +549,16 @@
       border-left: 3px solid var(--accent);
       color: var(--muted);
     }
+    .agent-trace { display: flex; flex-direction: column; gap: 6px; }
+    .trace-turn { border: 1px solid var(--border); border-radius: 10px; background: var(--panel); padding: 4px 10px; font-size: 12.5px; }
+    .trace-turn-summary { cursor: pointer; display: flex; align-items: center; gap: 8px; color: var(--muted); font-weight: 600; }
+    .trace-meta { color: var(--faint); font-weight: 400; font-size: 11px; }
+    .trace-items { display: flex; flex-direction: column; gap: 4px; margin: 6px 0 4px; max-height: 480px; overflow: auto; }
+    .trace-tool, .trace-thinking { border: 1px solid var(--border); border-radius: 8px; padding: 3px 8px; background: var(--card); }
+    .trace-tool.trace-error { border-color: var(--red); background: var(--red-soft); }
+    .trace-tool > summary, .trace-thinking > summary { cursor: pointer; display: flex; align-items: center; gap: 8px; }
+    .trace-error { border: 1px solid var(--red); background: var(--red-soft); color: var(--red); border-radius: 8px; padding: 4px 8px; white-space: pre-wrap; word-break: break-word; }
+    .trace-earlier { font-size: 11px; color: var(--muted); }
     .msg-notice {
       align-self: center;
       max-width: 92%;
@@ -2107,6 +2157,7 @@
               Connected live to managed agent <code>{{.ActiveAgent.ID}}</code>. Send a prompt below to wake or steer it.
             </div>
           {{end}}
+          {{if .AgentTrace}}{{if or .AgentTrace.Turns .AgentTrace.Running}}{{template "agentTrace" .AgentTrace}}{{end}}{{end}}
           <div id="agent-live-card" class="msg-assistant" style="{{if eq .ActiveAgent.State "active"}}display:block;{{else}}display:none;{{end}}border-left:3px solid var(--accent);padding-left:12px;">
             <div style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted);margin-bottom:6px;">
               <span id="agent-live-spinner" class="agent-pulse-dot" aria-hidden="true"></span>

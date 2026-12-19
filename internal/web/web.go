@@ -165,6 +165,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /ui/logout", s.handleUILogout)
 	mux.HandleFunc("GET /ui/status", s.handleStatusPartial)
 	mux.HandleFunc("GET /ui/sessions-list", s.handleSessionsPartial)
+	mux.HandleFunc("GET /ui/agents/{id}/trace", s.handleAgentTracePartial)
 	mux.HandleFunc("POST /ui/sessions/create", s.handleUICreate)
 	mux.HandleFunc("POST /ui/sessions/{id}/send", s.handleUISend)
 	mux.HandleFunc("POST /ui/sessions/{id}/read", s.handleUIMarkRead)
@@ -912,6 +913,7 @@ type indexViewData struct {
 	AgentTranscript       []TranscriptBlock
 	AgentTasks            []store.Task
 	AgentNotices          []NoticeView
+	AgentTrace            *AgentTrace
 	AgentTaskNotices      map[string][]NoticeView
 	Models                []provider.ModelSpec
 	ModelGroups           []ModelGroup
@@ -1413,6 +1415,12 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	var agentTrace *AgentTrace
+	if activeAgent != nil && s.apiSrv != nil {
+		tr := s.buildAgentTrace(activeAgentID, activeAgent.State == string(store.AgentStateActive), false)
+		agentTrace = &tr
+	}
+
 	if activeID == "" && activeAgent == nil {
 		switch {
 		case len(groups.Pinned) > 0:
@@ -1461,6 +1469,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		AgentTranscript:       agentBlocks,
 		AgentTasks:            agentTasks,
 		AgentNotices:          agentNotices,
+		AgentTrace:            agentTrace,
 		AgentTaskNotices:      taskNotices,
 		Models:                models,
 		ModelGroups:           groupModelsByProvider(models),

@@ -1930,6 +1930,15 @@ func ScrubLogSecrets(s string) string {
 	return redact.ScrubLogSecrets(s)
 }
 
+// AgentEventHistory returns the bounded in-memory normalized event history for agentID (nil
+// without an orchestrator). Callers must still scrub text before rendering.
+func (s *Server) AgentEventHistory(agentID string) []orchestrator.AgentStreamEvent {
+	if s.orch == nil {
+		return nil
+	}
+	return s.orch.AgentEventHistory(agentID)
+}
+
 // RedactAgentNotices returns notices oldest-first with secrets scrubbed from every text field.
 func RedactAgentNotices(in []store.AgentNotice) []store.AgentNotice {
 	out := make([]store.AgentNotice, 0, len(in))

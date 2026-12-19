@@ -739,6 +739,25 @@ func (o *Orchestrator) SubscribeAgentEventsWithCursor(agentID, epoch string, aft
 	return o.eventHub.subscribe(agentID, epoch, afterSeq, bufSize)
 }
 
+// AgentEventHistory returns a copy of the (already stream-redacted) bounded event history
+// the hub retains for agentID, oldest first. It is empty after a daemon restart.
+func (o *Orchestrator) AgentEventHistory(agentID string) []AgentStreamEvent {
+	if o.eventHub == nil {
+		return nil
+	}
+	return o.eventHub.historyCopy(agentID)
+}
+
+func (h *agentEventHub) historyCopy(agentID string) []AgentStreamEvent {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	ch, ok := h.channels[agentID]
+	if !ok {
+		return nil
+	}
+	return append([]AgentStreamEvent(nil), ch.history...)
+}
+
 // LastAgentEventSeq returns the latest monotonic stream sequence number emitted for agentID.
 func (o *Orchestrator) LastAgentEventSeq(agentID string) int64 {
 	if o.eventHub == nil {
@@ -950,7 +969,7 @@ func (o *Orchestrator) publishAdapterEvent(ev adapter.Event) {
 		}
 	case "tool.called":
 		base.Type = StreamEventToolStart
-		base.CallID = strField("call_id")
+		base.CallID = strField("call_id", "tool_use_id")
 		base.ToolName = strField("tool_name", "tool")
 		if rawArgs := strField("tool_args"); rawArgs != "" {
 			base.ToolArgs = rawArgs
@@ -972,9 +991,17 @@ func (o *Orchestrator) publishAdapterEvent(ev adapter.Event) {
 		}
 	case "tool.result":
 		base.Type = StreamEventToolEnd
-		base.CallID = strField("call_id")
+		base.CallID = strField("call_id", "tool_use_id")
 		base.ToolName = strField("tool_name", "tool")
 		base.Text = strField("content", "output")
+		if base.Text == "" {
+			// Some harnesses (claude-code) report structured result content.
+			if c, ok := p["content"]; ok && c != nil {
+				if b, err := json.Marshal(c); err == nil {
+					base.Text = string(b)
+				}
+			}
+		}
 		base.IsError = boolField("is_error")
 		base.DurationMs = int64Field("duration_ms")
 		_, _ = o.eventHub.publish(base)
