@@ -135,3 +135,16 @@ const LaunchCauseBadSpecForTest = LaunchCauseBadSpec
 
 // AgentInFlight reports whether a turn is currently in flight for agentID.
 func (o *Orchestrator) AgentInFlight(agentID string) bool { return o.isInFlight(agentID) }
+
+// RemoteSnapshotStateAndChanged returns agentID's current snapshot coordinator status
+// together with a channel that closes on the next coordinator state transition (or nil
+// when no coordinator exists). Both are captured atomically under the coordinator lock.
+func (o *Orchestrator) RemoteSnapshotStateAndChanged(agentID string) (RemoteSnapshotCoordStatus, <-chan struct{}) {
+	c := o.getSnapshotCoord(agentID)
+	if c == nil {
+		return RemoteSnapshotCoordStatus{}, nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.statusLocked(), c.changedCh
+}

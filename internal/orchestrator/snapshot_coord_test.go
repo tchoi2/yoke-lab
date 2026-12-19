@@ -131,17 +131,19 @@ func TestAsyncSnapshotCoord_TurnBoundarySupersedesBurstOfExecsInExactOneSnapshot
 	agt := spawnRemoteTestAgent(t, h, "remote-a5-supersede")
 
 	// Start a turn and wait until it is actively running inside the remote sandbox.
+	startEvCh, unsubStart := h.orch.SubscribeAgentEvents(agt.ID, 0)
+	defer unsubStart()
 	if _, err := h.orch.DeliverInbox(ctx, orchestrator.InboxDeliverRequest{
 		AgentID: agt.ID,
 		Body:    "active turn for A5",
 	}); err != nil {
 		t.Fatalf("DeliverInbox: %v", err)
 	}
-	select {
-	case <-blk.startedCh:
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for active turn to start")
+	baseTick := h.orch.ReconcileTicks()
+	if err := waitForActiveTurnStart(h, agt.ID, blk.startedCh, startEvCh, baseTick); err != nil {
+		t.Fatal(err)
 	}
+	unsubStart()
 
 	// Run a burst of 6 execs during the active turn!
 	for i := 1; i <= 6; i++ {
@@ -155,12 +157,13 @@ func TestAsyncSnapshotCoord_TurnBoundarySupersedesBurstOfExecsInExactOneSnapshot
 
 	// Complete the turn -> synchronous turn-boundary snapshot MUST supersede all queued execs
 	// and cover both the burst of execs and the turn in EXACTLY ONE snapshot (Amendment A5)!
+	settleEvCh, unsubSettle := h.orch.SubscribeAgentEvents(agt.ID, 0)
+	defer unsubSettle()
 	close(blk.releaseCh)
 
-	waitForCondition(t, 10*time.Second, "turn completes and settles to idle_warm", func() bool {
-		a, err := h.ds.GetAgent(agt.ID)
-		return err == nil && a.State == store.AgentStateIdleWarm
-	})
+	if err := waitForTurnSettlesIdleWarm(h, agt.ID, settleEvCh); err != nil {
+		t.Fatal(err)
+	}
 
 	if got := snapCount.Load(); got != 1 {
 		t.Fatalf("Amendment A5 violation: burst of 6 execs during turn + turn end produced %d snapshots, want exact 1", got)
@@ -278,18 +281,22 @@ func TestAsyncSnapshotCoord_DegradedBackoffLeaseHeldAndDiscardUnsnapshottedRetir
 
 func TestAsyncSnapshotCoord_DegradedRecoversOnBackoffRetryAndAllowsCleanSleep(t *testing.T) {
 	orchestrator.ParallelTest(t)
+	const blipErr = "temporary blip"
+	const idleTimeout = 100 * time.Millisecond
 	var failSnap atomic.Bool
+	var postClearAttempts atomic.Int32
 	failSnap.Store(true)
 
 	h := setupShellExecHarness(t, func(cfg *orchestrator.Config) {
-		cfg.RemoteIdleTimeout = 100 * time.Millisecond
+		cfg.RemoteIdleTimeout = idleTimeout
 		cfg.AsyncSnapshotRetryBase = 40 * time.Millisecond
 		cfg.AsyncSnapshotRetryMax = 100 * time.Millisecond
 		cfg.TickInterval = 25 * time.Millisecond
 		cfg.RemoteSnapshotHook = func(_ context.Context, _, _ string) error {
 			if failSnap.Load() {
-				return errors.New("temporary blip")
+				return errors.New(blipErr)
 			}
+			postClearAttempts.Add(1)
 			return nil
 		}
 	}, nil)
@@ -304,18 +311,16 @@ func TestAsyncSnapshotCoord_DegradedRecoversOnBackoffRetryAndAllowsCleanSleep(t 
 		t.Fatalf("ExecAgent: %v", err)
 	}
 
-	waitForCondition(t, 5*time.Second, "enters degraded state", func() bool {
-		return !h.orch.RemoteSnapshotDegradedSince(agt.ID).IsZero()
-	})
+	if err := waitForSnapshotDegraded(h, agt.ID); err != nil {
+		t.Fatal(err)
+	}
 
 	// Clear the outage -> backoff retry succeeds, clears degraded, releases lease, and idle sleep destroys pod!
 	failSnap.Store(false)
 
-	waitForCondition(t, 5*time.Second, "recovers from degraded and sleeps cleanly", func() bool {
-		st := h.orch.RemoteSnapshotState(agt.ID)
-		a, err := h.ds.GetAgent(agt.ID)
-		return err == nil && st.DegradedSince.IsZero() && st.CoveredSeq == st.MutationSeq && !st.HasLease && a.State == store.AgentStateSleeping
-	})
+	if err := waitForDegradedRecoveryAndCleanSleep(h, agt.ID, blipErr, &postClearAttempts, idleTimeout); err != nil {
+		t.Fatal(err)
+	}
 
 	// Verify edit survived idle sleep in Zone 1!
 	diffRep, err := h.orch.DiffAgentWorkspaceWithOptions(ctx, agt.ID, orchestrator.DiffWorkspaceOptions{IncludePatch: true})
@@ -484,4 +489,686 @@ func TestAsyncSnapshotCoord_SlowInFlightSnapshotOutlastsCoverageWaitTimeout(t *t
 	if time.Since(start) < 150*time.Millisecond {
 		t.Logf("snapshot finished before the stall limit (%v); test did not exercise the slow path", time.Since(start))
 	}
+}
+
+const (
+	// snapshotProgressStallLimit bounds how long a progress waiter tolerates zero
+	// observable coordinator/lifecycle change before treating a worker or reconciler
+	// as wedged. Exceeds shellExecSnapshotTimeout (30s) so a slow-but-live snapshot
+	// under host load is bounded by its own snapshot timeout first.
+	snapshotProgressStallLimit = 60 * time.Second
+	snapshotProgressHardCap    = 5 * time.Minute
+)
+
+func loadInt32OrZero(v *atomic.Int32) int32 {
+	if v == nil {
+		return 0
+	}
+	return v.Load()
+}
+
+// waitForSnapshotDegraded waits on coordinator state transitions until agentID enters
+// degraded snapshot posture. It fails immediately if the coordinator is closed/missing,
+// covers its pending mutations without degrading, or goes idle with no worker/retry armed.
+func waitForSnapshotDegraded(h *shellExecTestHarness, agentID string) error {
+	evCh, unsub := h.orch.SubscribeAgentEvents(agentID, 0)
+	defer unsub()
+
+	start := time.Now()
+	lastProgress := start
+	lastFP := ""
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		st, ch := h.orch.RemoteSnapshotStateAndChanged(agentID)
+		if !st.DegradedSince.IsZero() {
+			return nil
+		}
+		if st.Closed || st.MutationSeq == 0 {
+			return fmt.Errorf("snapshot coordinator closed or missing before entering degraded state: state=%+v", st)
+		}
+		if st.CoveredSeq >= st.MutationSeq {
+			return fmt.Errorf("snapshot covered seq %d without entering degraded state: state=%+v", st.MutationSeq, st)
+		}
+		if !st.InFlight && !st.Queued && !st.TurnPending && !st.HasRetryTimer {
+			return fmt.Errorf("snapshot coordinator idle while uncovered without degrading: state=%+v", st)
+		}
+		if agt, err := h.ds.GetAgent(agentID); err == nil &&
+			(agt.State == store.AgentStateSleeping || agt.State == store.AgentStateRetired) {
+			if st2 := h.orch.RemoteSnapshotState(agentID); !st2.DegradedSince.IsZero() {
+				return nil
+			}
+			return fmt.Errorf("agent entered %s before snapshot degraded: state=%+v", agt.State, h.orch.RemoteSnapshotState(agentID))
+		}
+
+		fp := fmt.Sprintf("mut=%d|cov=%d|inf=%v|q=%v|tp=%v|rt=%v|rc=%d|ev=%d",
+			st.MutationSeq, st.CoveredSeq, st.InFlight, st.Queued, st.TurnPending, st.HasRetryTimer, st.RetryCount, h.orch.LastAgentEventSeq(agentID))
+		if fp != lastFP {
+			lastFP = fp
+			lastProgress = time.Now()
+		}
+		if time.Since(lastProgress) >= snapshotProgressStallLimit {
+			return fmt.Errorf("snapshot coordinator made no progress toward degraded state for %v: state=%+v", snapshotProgressStallLimit, st)
+		}
+		if time.Since(start) >= snapshotProgressHardCap {
+			return fmt.Errorf("exceeded hard cap %v waiting for degraded state: state=%+v", snapshotProgressHardCap, st)
+		}
+
+		select {
+		case <-ch:
+		case _, ok := <-evCh:
+			if !ok {
+				evCh = nil
+			}
+		case <-ticker.C:
+		}
+	}
+}
+
+// waitForDegradedRecoveryAndCleanSleep waits on coordinator and lifecycle transitions for
+// a degraded remote agent to (1) recover via backoff retry (clearing degraded, covering
+// all mutations, and releasing its keep-awake lease) and (2) transition idle_warm ->
+// sleeping once its idle deadline elapses. It tolerates slow in-flight snapshots and
+// pre-sleep verifications under host load, while failing immediately when the coordinator
+// is closed/idle without a retry timer, continues failing after the outage cleared, leaves
+// degraded/pending/lease state behind, or skips sleeping across eligible reconcile ticks.
+func waitForDegradedRecoveryAndCleanSleep(
+	h *shellExecTestHarness,
+	agentID string,
+	expectedBlipErr string,
+	postClearAttempts *atomic.Int32,
+	idleGrace time.Duration,
+) error {
+	evCh, unsub := h.orch.SubscribeAgentEvents(agentID, 0)
+	defer unsub()
+
+	retryCountAtClear := h.orch.RemoteSnapshotState(agentID).RetryCount
+	start := time.Now()
+	lastProgress := start
+	lastFP := ""
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+
+	// Phase 1: wait for backoff retry to clear degraded posture and cover all mutations.
+	for {
+		// Read postClearAttempts BEFORE RemoteSnapshotStateAndChanged so observing
+		// postClearBefore >= 1 happens-after c.inFlight was set true for that attempt,
+		// preventing any torn read with a pre-retry !st.InFlight state.
+		postClearBefore := loadInt32OrZero(postClearAttempts)
+		st, ch := h.orch.RemoteSnapshotStateAndChanged(agentID)
+		if st.DegradedSince.IsZero() && st.MutationSeq > 0 && st.CoveredSeq == st.MutationSeq && !st.HasLease && !st.InFlight {
+			break
+		}
+		if st.Closed || st.MutationSeq == 0 {
+			return fmt.Errorf("snapshot coordinator closed or removed before recovery: state=%+v", st)
+		}
+		if st.CoveredSeq >= st.MutationSeq && !st.InFlight && (!st.DegradedSince.IsZero() || st.HasLease) {
+			return fmt.Errorf("snapshot covered seq %d without clearing degraded/lease: state=%+v", st.MutationSeq, st)
+		}
+		if st.CoveredSeq < st.MutationSeq && !st.InFlight && !st.Queued && !st.TurnPending && !st.HasRetryTimer {
+			return fmt.Errorf("degraded snapshot coordinator stuck idle with no retry armed: state=%+v", st)
+		}
+		if st.LastErr != "" && expectedBlipErr != "" && st.LastErr != expectedBlipErr {
+			return fmt.Errorf("snapshot recovery failed with unexpected error %q: state=%+v", st.LastErr, st)
+		}
+		if postClearBefore >= 2 || (postClearBefore >= 1 && !st.InFlight && !st.DegradedSince.IsZero()) {
+			return fmt.Errorf("snapshot recovery attempt after outage cleared remained degraded (post_clear_attempts=%d): state=%+v",
+				postClearBefore, st)
+		}
+		if st.RetryCount >= retryCountAtClear+2 {
+			return fmt.Errorf("snapshot kept failing retries after outage cleared (retries=%d, at_clear=%d): state=%+v",
+				st.RetryCount, retryCountAtClear, st)
+		}
+		if agt, err := h.ds.GetAgent(agentID); err == nil {
+			if agt.State == store.AgentStateRetired {
+				return fmt.Errorf("agent retired before snapshot recovery: state=%+v", st)
+			}
+			if agt.State == store.AgentStateSleeping || h.orch.LiveRemoteSandboxID(agentID) == "" {
+				// Re-read coordinator state after observing sleeping/empty sandbox to avoid a torn read.
+				st2 := h.orch.RemoteSnapshotState(agentID)
+				if !st2.DegradedSince.IsZero() || st2.CoveredSeq < st2.MutationSeq {
+					return fmt.Errorf("sandbox destroyed or agent slept while snapshot still degraded/uncovered: agent_state=%s live_sandbox=%q state=%+v",
+						agt.State, h.orch.LiveRemoteSandboxID(agentID), st2)
+				}
+			}
+		}
+
+		fp := fmt.Sprintf("mut=%d|cov=%d|inf=%v|q=%v|tp=%v|rt=%v|rc=%d|deg=%v|lease=%v|hook=%d|ev=%d",
+			st.MutationSeq, st.CoveredSeq, st.InFlight, st.Queued, st.TurnPending, st.HasRetryTimer,
+			st.RetryCount, !st.DegradedSince.IsZero(), st.HasLease, postClearBefore, h.orch.LastAgentEventSeq(agentID))
+		if fp != lastFP {
+			lastFP = fp
+			lastProgress = time.Now()
+		}
+		if time.Since(lastProgress) >= snapshotProgressStallLimit {
+			return fmt.Errorf("snapshot coordinator made no recovery progress for %v: state=%+v", snapshotProgressStallLimit, st)
+		}
+		if time.Since(start) >= snapshotProgressHardCap {
+			return fmt.Errorf("exceeded hard cap %v waiting for snapshot recovery: state=%+v", snapshotProgressHardCap, st)
+		}
+
+		select {
+		case <-ch:
+		case _, ok := <-evCh:
+			if !ok {
+				evCh = nil
+			}
+		case <-ticker.C:
+		}
+	}
+
+	// Phase 2: coordinator recovered; wait for idle_warm -> sleeping via reconcile.
+	var (
+		dueRecorded bool
+		baseTick    int64
+	)
+	lastProgress = time.Now()
+	lastFP = ""
+
+	for {
+		// Read ReconcileTicks BEFORE GetAgentDetail so observing ticksBefore >= baseTick+3
+		// proves at least two eligible reconcile passes completed before GetAgentDetail ran.
+		ticksBefore := h.orch.ReconcileTicks()
+		det, err := h.ds.GetAgentDetail(agentID)
+		if err != nil {
+			return fmt.Errorf("GetAgentDetail(%s) while waiting for clean sleep: %w", agentID, err)
+		}
+		st, ch := h.orch.RemoteSnapshotStateAndChanged(agentID)
+
+		if det.Agent.State == store.AgentStateSleeping {
+			if !st.DegradedSince.IsZero() || st.CoveredSeq != st.MutationSeq || st.HasLease {
+				return fmt.Errorf("agent slept with inconsistent snapshot coordinator state: state=%+v", st)
+			}
+			return nil
+		}
+
+		if det.Agent.Blocked {
+			return fmt.Errorf("agent became blocked instead of sleeping cleanly: blocked_kind=%q env=%+v coord=%+v",
+				det.Agent.BlockedKind, det.Environment, st)
+		}
+		if det.Agent.State != store.AgentStateIdleWarm {
+			return fmt.Errorf("unexpected agent state %s while waiting for clean sleep (want idle_warm -> sleeping): env=%+v coord=%+v",
+				det.Agent.State, det.Environment, st)
+		}
+		if det.Agent.IdleWarmUntil == "" {
+			return fmt.Errorf("idle_warm agent has empty IdleWarmUntil deadline and will never sleep: agent=%+v coord=%+v",
+				det.Agent, st)
+		}
+		if det.Environment == nil {
+			return fmt.Errorf("remote agent %s missing environment while waiting for clean sleep: coord=%+v", agentID, st)
+		}
+		if det.Environment.State == "degraded" || det.Environment.State == "reap_pending" || det.Environment.State == "error" {
+			return fmt.Errorf("environment in %q state after recovery prevents clean sleep: env=%+v coord=%+v",
+				det.Environment.State, det.Environment, st)
+		}
+		if det.Environment.SnapshotPending {
+			return fmt.Errorf("environment still has snapshot_pending=true after recovery: env=%+v coord=%+v",
+				det.Environment, st)
+		}
+		if !st.DegradedSince.IsZero() || st.HasLease || h.orch.HasPendingRemoteSnapshot(agentID) || h.orch.HasActiveKeepAlive(agentID, time.Now().UTC()) {
+			return fmt.Errorf("snapshot pending/degraded/lease remained active after recovery: coord=%+v has_pending=%v has_keepalive=%v",
+				st, h.orch.HasPendingRemoteSnapshot(agentID), h.orch.HasActiveKeepAlive(agentID, time.Now().UTC()))
+		}
+
+		idleUntil, perr := time.Parse(time.RFC3339Nano, det.Agent.IdleWarmUntil)
+		if perr != nil {
+			return fmt.Errorf("invalid IdleWarmUntil %q: %w", det.Agent.IdleWarmUntil, perr)
+		}
+		if idleGrace > 0 && idleUntil.After(start.Add(idleGrace+time.Second)) {
+			return fmt.Errorf("IdleWarmUntil %s exceeds configured idle grace %v from recovery start %s",
+				det.Agent.IdleWarmUntil, idleGrace, start.UTC().Format(time.RFC3339Nano))
+		}
+		if !dueRecorded && time.Now().UTC().After(idleUntil) {
+			dueRecorded = true
+			baseTick = h.orch.ReconcileTicks()
+		}
+		if dueRecorded && ticksBefore >= baseTick+3 {
+			return fmt.Errorf("agent remained %s across %d eligible reconcile ticks after recovery and idle deadline %s: env=%+v coord=%+v",
+				det.Agent.State, ticksBefore-baseTick, det.Agent.IdleWarmUntil, det.Environment, st)
+		}
+
+		fp := fmt.Sprintf("state=%s|env=%s|sb=%s|due=%v|ev=%d",
+			det.Agent.State, det.Environment.State, h.orch.LiveRemoteSandboxID(agentID), dueRecorded, h.orch.LastAgentEventSeq(agentID))
+		if fp != lastFP {
+			lastFP = fp
+			lastProgress = time.Now()
+		}
+		if time.Since(lastProgress) >= snapshotProgressStallLimit {
+			return fmt.Errorf("agent made no progress toward sleeping for %v (reconcile_ticks=%d): state=%s env=%+v coord=%+v",
+				snapshotProgressStallLimit, ticksBefore, det.Agent.State, det.Environment, st)
+		}
+		if time.Since(start) >= snapshotProgressHardCap {
+			return fmt.Errorf("exceeded hard cap %v waiting for clean sleep: state=%s env=%+v coord=%+v",
+				snapshotProgressHardCap, det.Agent.State, det.Environment, st)
+		}
+
+		select {
+		case <-ch:
+		case _, ok := <-evCh:
+			if !ok {
+				evCh = nil
+			}
+		case <-ticker.C:
+		}
+	}
+}
+
+// waitForActiveTurnStart waits for startedCh to signal that the adapter's RunTask has
+// started executing inside the remote sandbox. Instead of a fixed wall-clock budget, it
+// listens to orchestrator lifecycle events and fails immediately if the agent becomes
+// blocked, retired/held, emits a lifecycle error, reaches a terminal task without
+// signaling startedCh, settles at rest with no pending work, or stays queued across
+// eligible reconcile ticks without being admitted.
+func waitForActiveTurnStart(
+	h *shellExecTestHarness,
+	agentID string,
+	startedCh <-chan struct{},
+	evCh <-chan orchestrator.AgentStreamEvent,
+	baseTick int64,
+) error {
+	start := time.Now()
+	lastProgress := start
+	lastFP := ""
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+
+	checkStarted := func() bool {
+		select {
+		case <-startedCh:
+			return true
+		default:
+			return false
+		}
+	}
+
+	describe := func(agt store.Agent, queued, timers int, inFlight bool, sb string, phase orchestrator.AgentLifecyclePhase, tasks []store.Task, ticks int64) string {
+		var parts []string
+		for _, tk := range tasks {
+			parts = append(parts, fmt.Sprintf("{id=%s status=%s report=%q}", tk.ID, tk.Status, tk.Report))
+		}
+		return fmt.Sprintf("agent_state=%s blocked=%v(%q) phase=%s in_flight=%v queued_inbox=%d pending_wake_timers=%d sandbox=%q reconcile_ticks=%d tasks=[%s]",
+			agt.State, agt.Blocked, agt.BlockedKind, phase, inFlight, queued, timers, sb, ticks, strings.Join(parts, ", "))
+	}
+
+	for {
+		if checkStarted() {
+			return nil
+		}
+
+		// Read ticksBefore and queued BEFORE inFlight so:
+		//   - markInFlight happens-before DrainAgentInbox (queued=0 then inFlight=false cannot tear),
+		//   - ticksBefore >= baseTick+3 happens-before inFlight=false proves two full passes missed admission.
+		ticksBefore := h.orch.ReconcileTicks()
+		agt, aerr := h.ds.GetAgent(agentID)
+		queued, qerr := h.ds.CountQueuedInbox(agentID)
+		timers, werr := h.ds.CountPendingWakeTimers(agentID)
+		tasks, terr := h.ds.ListTasks(store.TaskFilter{AgentID: agentID, Limit: 10})
+		inFlight := h.orch.AgentInFlight(agentID)
+		phase := h.orch.CurrentLifecyclePhase(agentID)
+		sb := h.orch.LiveRemoteSandboxID(agentID)
+		evSeq := h.orch.LastAgentEventSeq(agentID)
+
+		if aerr == nil && qerr == nil && werr == nil && terr == nil {
+			if checkStarted() {
+				return nil
+			}
+			if agt.Blocked {
+				return fmt.Errorf("agent became blocked before active turn started: %s",
+					describe(agt, queued, timers, inFlight, sb, phase, tasks, ticksBefore))
+			}
+			if agt.State == store.AgentStateRetired || agt.State == store.AgentStateHeld {
+				return fmt.Errorf("agent entered %s before active turn started: %s",
+					agt.State, describe(agt, queued, timers, inFlight, sb, phase, tasks, ticksBefore))
+			}
+			if phase == orchestrator.PhaseError || phase == orchestrator.PhaseDegraded {
+				return fmt.Errorf("agent entered lifecycle phase %s before active turn started: %s",
+					phase, describe(agt, queued, timers, inFlight, sb, phase, tasks, ticksBefore))
+			}
+			for _, tk := range tasks {
+				if tk.Status == store.TaskStatusCompleted || tk.Status == store.TaskStatusFailed || tk.Status == store.TaskStatusCanceled {
+					if checkStarted() {
+						return nil
+					}
+					return fmt.Errorf("task %s reached terminal status %s before active turn signaled startedCh: %s",
+						tk.ID, tk.Status, describe(agt, queued, timers, inFlight, sb, phase, tasks, ticksBefore))
+				}
+			}
+			if !inFlight && queued == 0 && timers == 0 {
+				if checkStarted() {
+					return nil
+				}
+				queued2, _ := h.ds.CountQueuedInbox(agentID)
+				timers2, _ := h.ds.CountPendingWakeTimers(agentID)
+				inFlight2 := h.orch.AgentInFlight(agentID)
+				if !inFlight2 && queued2 == 0 && timers2 == 0 {
+					return fmt.Errorf("agent at rest with no queued inbox, wake timer, or in-flight turn before turn started: %s",
+						describe(agt, queued2, timers2, inFlight2, sb, phase, tasks, ticksBefore))
+				}
+			}
+			if !inFlight && queued > 0 && timers == 0 && ticksBefore >= baseTick+3 {
+				if checkStarted() {
+					return nil
+				}
+				if !h.orch.AgentInFlight(agentID) {
+					return fmt.Errorf("queued inbox item unadmitted across %d reconcile ticks: %s",
+						ticksBefore-baseTick, describe(agt, queued, timers, false, sb, phase, tasks, ticksBefore))
+				}
+			}
+
+			fp := fmt.Sprintf("state=%s|phase=%s|inf=%v|q=%d|tm=%d|sb=%s|tasks=%d|ev=%d",
+				agt.State, phase, inFlight, queued, timers, sb, len(tasks), evSeq)
+			if fp != lastFP {
+				lastFP = fp
+				lastProgress = time.Now()
+			}
+			if time.Since(lastProgress) >= snapshotProgressStallLimit {
+				return fmt.Errorf("active turn made no startup progress for %v: %s",
+					snapshotProgressStallLimit, describe(agt, queued, timers, inFlight, sb, phase, tasks, ticksBefore))
+			}
+		}
+
+		if time.Since(start) >= snapshotProgressHardCap {
+			return fmt.Errorf("exceeded hard cap %v waiting for active turn to start", snapshotProgressHardCap)
+		}
+
+		select {
+		case <-startedCh:
+			return nil
+		case ev, ok := <-evCh:
+			if !ok {
+				if checkStarted() {
+					return nil
+				}
+				return fmt.Errorf("agent event stream closed before active turn started")
+			}
+			if checkStarted() {
+				return nil
+			}
+			if ev.Type == orchestrator.StreamEventLifecycle &&
+				(ev.Phase == orchestrator.PhaseError || ev.Phase == orchestrator.PhaseDegraded || ev.Phase == orchestrator.PhaseRetired) {
+				return fmt.Errorf("agent emitted lifecycle phase %s (%q) before active turn started", ev.Phase, ev.Text)
+			}
+			lastProgress = time.Now()
+		case <-ticker.C:
+		}
+	}
+}
+
+// waitForTurnSettlesIdleWarm waits on coordinator and lifecycle transitions for an
+// already-released active turn to finish its synchronous turn-boundary snapshot and
+// settle to idle_warm. It fails immediately if the agent blocks, degrades, closes its
+// coordinator, enters another terminal/sleeping state, or clears in-flight without
+// committing idle_warm.
+func waitForTurnSettlesIdleWarm(
+	h *shellExecTestHarness,
+	agentID string,
+	evCh <-chan orchestrator.AgentStreamEvent,
+) error {
+	start := time.Now()
+	lastProgress := start
+	lastFP := ""
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		// Read AgentInFlight BEFORE GetAgent: CommitTurnOutcome commits idle_warm under
+		// agentReconcileLock before clearInFlight, so !inFlightBefore happens-after commit.
+		inFlightBefore := h.orch.AgentInFlight(agentID)
+		agt, aerr := h.ds.GetAgent(agentID)
+		st, ch := h.orch.RemoteSnapshotStateAndChanged(agentID)
+		phase := h.orch.CurrentLifecyclePhase(agentID)
+		evSeq := h.orch.LastAgentEventSeq(agentID)
+
+		if aerr == nil {
+			if agt.Blocked {
+				return fmt.Errorf("agent became blocked while settling to idle_warm: blocked_kind=%q phase=%s coord=%+v",
+					agt.BlockedKind, phase, st)
+			}
+			if st.Closed {
+				return fmt.Errorf("snapshot coordinator closed before turn settled to idle_warm: agent_state=%s coord=%+v",
+					agt.State, st)
+			}
+			if !st.DegradedSince.IsZero() {
+				return fmt.Errorf("turn-boundary snapshot degraded before turn settled to idle_warm: agent_state=%s coord=%+v",
+					agt.State, st)
+			}
+			if agt.State == store.AgentStateRetired || agt.State == store.AgentStateSleeping || agt.State == store.AgentStateHeld {
+				return fmt.Errorf("agent entered %s instead of settling to idle_warm: phase=%s coord=%+v",
+					agt.State, phase, st)
+			}
+			if agt.State == store.AgentStateIdleWarm && (!inFlightBefore || !h.orch.AgentInFlight(agentID)) {
+				return nil
+			}
+			if !inFlightBefore {
+				return fmt.Errorf("turn exited in-flight without settling agent to idle_warm: agent_state=%s phase=%s coord=%+v",
+					agt.State, phase, st)
+			}
+
+			fp := fmt.Sprintf("state=%s|phase=%s|inf=%v|mut=%d|cov=%d|sinf=%v|tp=%v|q=%v|lease=%v|ev=%d",
+				agt.State, phase, inFlightBefore, st.MutationSeq, st.CoveredSeq, st.InFlight, st.TurnPending, st.Queued, st.HasLease, evSeq)
+			if fp != lastFP {
+				lastFP = fp
+				lastProgress = time.Now()
+			}
+			if time.Since(lastProgress) >= snapshotProgressStallLimit {
+				return fmt.Errorf("turn made no progress toward idle_warm for %v: agent_state=%s phase=%s coord=%+v",
+					snapshotProgressStallLimit, agt.State, phase, st)
+			}
+		}
+
+		if time.Since(start) >= snapshotProgressHardCap {
+			return fmt.Errorf("exceeded hard cap %v waiting for turn to settle to idle_warm", snapshotProgressHardCap)
+		}
+
+		select {
+		case <-ch:
+		case _, ok := <-evCh:
+			if !ok {
+				evCh = nil
+			}
+		case <-ticker.C:
+		}
+	}
+}
+
+// TestAsyncSnapshotCoord_ProgressWaitersFailFast verifies that the progress- and
+// event-driven waiters fail immediately on real failure states rather than hanging
+// until the stall limit or hard cap.
+func TestAsyncSnapshotCoord_ProgressWaitersFailFast(t *testing.T) {
+	orchestrator.ParallelTest(t)
+
+	assertFastFail := func(t *testing.T, err error, wantAnySubstr ...string) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("expected immediate failure matching one of %q, got nil", wantAnySubstr)
+		}
+		if strings.Contains(err.Error(), "no progress") || strings.Contains(err.Error(), "hard cap") {
+			t.Fatalf("waiter hit stall/hard-cap instead of failing fast: %v", err)
+		}
+		for _, sub := range wantAnySubstr {
+			if strings.Contains(err.Error(), sub) {
+				return
+			}
+		}
+		t.Fatalf("unexpected fail-fast error %q, want one of %q", err.Error(), wantAnySubstr)
+	}
+
+	t.Run("turn_start_and_settle_fail_fast", func(t *testing.T) {
+		var failTurnSnap atomic.Bool
+		blk := &blockingRemoteAdapter{
+			startedCh: make(chan struct{}, 2),
+			releaseCh: make(chan struct{}),
+		}
+		h := setupShellExecHarness(t, func(cfg *orchestrator.Config) {
+			cfg.RemoteSnapshotHook = func(_ context.Context, _, _ string) error {
+				if failTurnSnap.Load() {
+					return errors.New("injected turn snapshot outage")
+				}
+				return nil
+			}
+		}, blk)
+		defer func() {
+			select {
+			case <-blk.releaseCh:
+			default:
+				close(blk.releaseCh)
+			}
+			h.cleanup()
+		}()
+		ctx := context.Background()
+
+		// 1. Agent at rest with no queued inbox -> immediate failure.
+		agtRest := spawnRemoteTestAgent(t, h, "remote-ff-no-inbox")
+		evRest, unsubRest := h.orch.SubscribeAgentEvents(agtRest.ID, 0)
+		err := waitForActiveTurnStart(h, agtRest.ID, blk.startedCh, evRest, h.orch.ReconcileTicks())
+		unsubRest()
+		assertFastFail(t, err, "agent at rest")
+
+		// 2. Turn-boundary snapshot degrades after release -> waitForTurnSettlesIdleWarm fails fast.
+		agtSettleErr := spawnRemoteTestAgent(t, h, "remote-ff-settle-degraded")
+		evStart, unsubStart := h.orch.SubscribeAgentEvents(agtSettleErr.ID, 0)
+		if _, derr := h.orch.DeliverInbox(ctx, orchestrator.InboxDeliverRequest{
+			AgentID: agtSettleErr.ID,
+			Body:    "active turn whose boundary snapshot fails",
+		}); derr != nil {
+			unsubStart()
+			t.Fatalf("DeliverInbox: %v", derr)
+		}
+		if serr := waitForActiveTurnStart(h, agtSettleErr.ID, blk.startedCh, evStart, h.orch.ReconcileTicks()); serr != nil {
+			unsubStart()
+			t.Fatalf("waitForActiveTurnStart: %v", serr)
+		}
+		unsubStart()
+
+		failTurnSnap.Store(true)
+		evSettle, unsubSettle := h.orch.SubscribeAgentEvents(agtSettleErr.ID, 0)
+		close(blk.releaseCh)
+		err = waitForTurnSettlesIdleWarm(h, agtSettleErr.ID, evSettle)
+		unsubSettle()
+		assertFastFail(t, err, "turn-boundary snapshot degraded", "became blocked")
+
+		// 3. Sandbox create fault -> immediate failure via lifecycle error / block.
+		h.handler.setFaults(0, 0, errors.New("injected create failure"), nil, nil)
+		agtCreateErr := spawnRemoteTestAgent(t, h, "remote-ff-create-err")
+		evCreateErr, unsubCreateErr := h.orch.SubscribeAgentEvents(agtCreateErr.ID, 0)
+		if _, derr := h.orch.DeliverInbox(ctx, orchestrator.InboxDeliverRequest{
+			AgentID: agtCreateErr.ID,
+			Body:    "trigger create error",
+		}); derr != nil {
+			unsubCreateErr()
+			t.Fatalf("DeliverInbox: %v", derr)
+		}
+		err = waitForActiveTurnStart(h, agtCreateErr.ID, blk.startedCh, evCreateErr, h.orch.ReconcileTicks())
+		unsubCreateErr()
+		assertFastFail(t, err, "phase error", "became blocked", "reached terminal status")
+	})
+
+	t.Run("snapshot_degrade_and_recovery_fail_fast", func(t *testing.T) {
+		const blipErr = "persistent blip"
+		var hookMu sync.Mutex
+		hookByAgent := make(map[string]func() error)
+		setHook := func(agentID string, fn func() error) {
+			hookMu.Lock()
+			hookByAgent[agentID] = fn
+			hookMu.Unlock()
+		}
+
+		h := setupShellExecHarness(t, func(cfg *orchestrator.Config) {
+			cfg.RemoteIdleTimeout = 100 * time.Millisecond
+			cfg.AsyncSnapshotRetryBase = 30 * time.Millisecond
+			cfg.AsyncSnapshotRetryMax = 60 * time.Millisecond
+			cfg.TickInterval = 25 * time.Millisecond
+			cfg.RemoteSnapshotHook = func(_ context.Context, agentID, _ string) error {
+				hookMu.Lock()
+				fn := hookByAgent[agentID]
+				hookMu.Unlock()
+				if fn != nil {
+					return fn()
+				}
+				return nil
+			}
+		}, nil)
+		defer h.cleanup()
+		ctx := context.Background()
+
+		// 1. Snapshot succeeds instead of degrading -> waitForSnapshotDegraded fails fast.
+		agtOK := spawnRemoteTestAgent(t, h, "remote-ff-no-degrade")
+		if _, err := h.orch.ExecAgent(ctx, orchestrator.ExecAgentRequest{
+			AgentID: agtOK.ID,
+			Command: "echo ok > ok.txt",
+		}); err != nil {
+			t.Fatalf("ExecAgent (ok): %v", err)
+		}
+		assertFastFail(t, waitForSnapshotDegraded(h, agtOK.ID), "without entering degraded state")
+
+		// 2. Outage never clears -> waitForDegradedRecoveryAndCleanSleep fails fast on retry count.
+		agtStuck := spawnRemoteTestAgent(t, h, "remote-ff-degraded-stuck")
+		setHook(agtStuck.ID, func() error { return errors.New(blipErr) })
+		if _, err := h.orch.ExecAgent(ctx, orchestrator.ExecAgentRequest{
+			AgentID: agtStuck.ID,
+			Command: "echo stuck > stuck.txt",
+		}); err != nil {
+			t.Fatalf("ExecAgent (stuck): %v", err)
+		}
+		if err := waitForSnapshotDegraded(h, agtStuck.ID); err != nil {
+			t.Fatalf("waitForSnapshotDegraded (stuck): %v", err)
+		}
+		assertFastFail(t, waitForDegradedRecoveryAndCleanSleep(h, agtStuck.ID, blipErr, nil, 100*time.Millisecond), "kept failing retries")
+
+		// 3. Recovery fails with a different error after outage clears -> immediate failure.
+		var recoveryPhase atomic.Bool
+		agtNewErr := spawnRemoteTestAgent(t, h, "remote-ff-recovery-new-err")
+		setHook(agtNewErr.ID, func() error {
+			if recoveryPhase.Load() {
+				return errors.New("storage quota exceeded")
+			}
+			return errors.New(blipErr)
+		})
+		if _, err := h.orch.ExecAgent(ctx, orchestrator.ExecAgentRequest{
+			AgentID: agtNewErr.ID,
+			Command: "echo err > err.txt",
+		}); err != nil {
+			t.Fatalf("ExecAgent (new-err): %v", err)
+		}
+		if err := waitForSnapshotDegraded(h, agtNewErr.ID); err != nil {
+			t.Fatalf("waitForSnapshotDegraded (new-err): %v", err)
+		}
+		recoveryPhase.Store(true)
+		assertFastFail(t, waitForDegradedRecoveryAndCleanSleep(h, agtNewErr.ID, blipErr, nil, 100*time.Millisecond),
+			"unexpected error", "kept failing retries")
+	})
+
+	t.Run("degraded_recovers_but_idle_sleep_disabled", func(t *testing.T) {
+		const blipErr = "temporary blip"
+		var failSnap atomic.Bool
+		var postClear atomic.Int32
+		failSnap.Store(true)
+		h := setupShellExecHarness(t, func(cfg *orchestrator.Config) {
+			cfg.DisableRemoteIdleTimeout = true
+			cfg.AsyncSnapshotRetryBase = 30 * time.Millisecond
+			cfg.AsyncSnapshotRetryMax = 60 * time.Millisecond
+			cfg.TickInterval = 25 * time.Millisecond
+			cfg.RemoteSnapshotHook = func(_ context.Context, _, _ string) error {
+				if failSnap.Load() {
+					return errors.New(blipErr)
+				}
+				postClear.Add(1)
+				return nil
+			}
+		}, nil)
+		defer h.cleanup()
+		agt := spawnRemoteTestAgent(t, h, "remote-ff-no-sleep")
+		if _, err := h.orch.ExecAgent(context.Background(), orchestrator.ExecAgentRequest{
+			AgentID: agt.ID,
+			Command: "echo nosleep > nosleep.txt",
+		}); err != nil {
+			t.Fatalf("ExecAgent: %v", err)
+		}
+		if err := waitForSnapshotDegraded(h, agt.ID); err != nil {
+			t.Fatalf("waitForSnapshotDegraded: %v", err)
+		}
+		failSnap.Store(false)
+		assertFastFail(t, waitForDegradedRecoveryAndCleanSleep(h, agt.ID, blipErr, &postClear, 0), "empty IdleWarmUntil")
+	})
 }

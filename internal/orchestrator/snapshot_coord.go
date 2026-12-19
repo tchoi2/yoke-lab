@@ -47,6 +47,8 @@ type RemoteSnapshotCoordStatus struct {
 	RetryCount    int
 	NextRetryAt   time.Time
 	HasLease      bool
+	HasRetryTimer bool
+	Closed        bool
 }
 
 type remoteSnapshotCoord struct {
@@ -1386,14 +1388,7 @@ func (o *Orchestrator) RemoteSnapshotDegradedSince(agentID string) time.Time {
 	return c.degradedSince
 }
 
-// RemoteSnapshotState returns a copy of agentID's coordinator state for diagnostics and tests.
-func (o *Orchestrator) RemoteSnapshotState(agentID string) RemoteSnapshotCoordStatus {
-	c := o.getSnapshotCoord(agentID)
-	if c == nil {
-		return RemoteSnapshotCoordStatus{}
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
+func (c *remoteSnapshotCoord) statusLocked() RemoteSnapshotCoordStatus {
 	return RemoteSnapshotCoordStatus{
 		MutationSeq:   c.mutationSeq,
 		CoveredSeq:    c.coveredSeq,
@@ -1406,7 +1401,20 @@ func (o *Orchestrator) RemoteSnapshotState(agentID string) RemoteSnapshotCoordSt
 		RetryCount:    c.retryCount,
 		NextRetryAt:   c.nextRetryAt,
 		HasLease:      c.leaseID != "",
+		HasRetryTimer: c.retryTimer != nil,
+		Closed:        c.closed,
 	}
+}
+
+// RemoteSnapshotState returns a copy of agentID's coordinator state for diagnostics and tests.
+func (o *Orchestrator) RemoteSnapshotState(agentID string) RemoteSnapshotCoordStatus {
+	c := o.getSnapshotCoord(agentID)
+	if c == nil {
+		return RemoteSnapshotCoordStatus{}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.statusLocked()
 }
 
 // drainAndStopSnapshotCoord marks agentID's coordinator closed, cancels retry timers,
