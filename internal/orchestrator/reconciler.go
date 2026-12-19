@@ -83,10 +83,19 @@ type Config struct {
 	DefaultRemoteSpec        string
 	RemoteIdleTimeout        time.Duration
 	DisableRemoteIdleTimeout bool
-	// SleepTiers is [sandbox.sleep].tiers (validated by the config package; this
-	// release accepts at most one of "hot" or "cold"). Empty keeps today's
+	// SleepTiers is [sandbox.sleep].tiers (validated by the config package), highest
+	// first: "hot", "cold" or the ladder "hot","cold". Empty keeps today's
 	// destroy-on-sleep behaviour exactly.
 	SleepTiers []string
+	// Sleep ladder and hot-cap policy ([sandbox.sleep], validated by the config
+	// package). Zero values disable the matching rule: no cold_after means no
+	// timed demotion, no hot cap means no cap enforcement (the config package
+	// refuses hot without a cap, so only a directly built Config can omit one).
+	SleepColdAfter     time.Duration
+	SleepHotMaxBytes   int64
+	SleepHotMaxCount   int
+	SleepAdvertMaxAge  time.Duration
+	SleepDemoteTimeout time.Duration
 	// SleepResumeTimeout bounds every tiered resume ([sandbox.sleep].resume_timeout);
 	// required when SleepTiers is non-empty.
 	SleepResumeTimeout          time.Duration
@@ -213,6 +222,7 @@ type Orchestrator struct {
 	// Unexported test-only seams for mutant & fault-injection verification (never exported in Config).
 	testMutantSkipPersistPending                      bool
 	testSleepMutants                                  sleepMutantFlags
+	sleepPolicy                                       sleepPolicyState
 	testMutantDropR1ClosedGuard                       bool
 	testMutantR2PendingAfterExec                      bool
 	testMutantQ1SkipReplaceWorkLost                   bool
@@ -389,6 +399,7 @@ func New(cfg Config) (*Orchestrator, error) {
 	userOnReady := cfg.Leader.OnReady
 	userOnLose := cfg.Leader.OnLose
 	leaderCfg.OnAcquire = func(fence store.LeaderFence, activeByRole map[string]int) {
+		o.sleepPolicyOnAcquire()
 		o.wakeQueue.SeedActiveCounts(activeByRole)
 		// Recover any leftover local rewind backup directories before capturing crash-recovery snapshots.
 		o.reconcileLocalRewindBackupsOnStartup(o.now())
@@ -397,12 +408,13 @@ func New(cfg Config) (*Orchestrator, error) {
 		}
 		// Keep OnAcquire fast and bounded (well under leader LeaseTTL, where renewal is not running):
 		// 1. Reap prior-epoch daemon headless leases (DB-only).
-		// 2. Run bounded remote startup reconcile.
+		// 2. Run bounded remote startup reconcile and reclaim any expired sleep demotion markers.
 		// 3. Scan DB for crash-left local agents and enqueue them for the dedicated post-ready
 		//    background recovery worker (snapshot I/O runs AFTER leadership is ready and renewing).
 		recCtx, cancel := context.WithTimeout(o.ctx, 15*time.Second)
 		_, _ = o.cfg.Store.ReapStaleHeadlessLeasesFenced(fence, o.liveInProcessAgentIDs(), o.now())
 		_, _ = o.reconcileRemoteAgentsWithFence(recCtx, fence)
+		o.reclaimExpiredSleepDemotions(recCtx, fence, o.now())
 		cancel()
 		o.enqueueCrashLeftLocalAgentsOnAcquire()
 		_ = o.reconcileAgentHolds(fence, o.now())
@@ -429,6 +441,7 @@ func New(cfg Config) (*Orchestrator, error) {
 		}
 	}
 	leaderCfg.OnLose = func() {
+		o.sleepPolicyOnLose()
 		o.resetLocalRecoveryOnLose()
 		if userOnLose != nil {
 			userOnLose()
@@ -629,6 +642,7 @@ func (o *Orchestrator) Stop() {
 		if cancel != nil {
 			cancel()
 		}
+		o.sleepPolicyOnLose()
 		o.cancelLocalRecoveryWorker()
 		o.cancelAllOpeningShells("daemon_shutdown")
 		o.cancelAllSnapshotCoordTimers()
@@ -647,6 +661,7 @@ func (o *Orchestrator) Stop() {
 			leaderCancel()
 		}
 		o.leaderWG.Wait()
+		o.sleepPolicy.wg.Wait()
 		_ = o.leader.Release()
 	})
 }
@@ -719,6 +734,7 @@ func (o *Orchestrator) ReconcileOnce(ctx context.Context) error {
 			return rerr
 		}
 	}
+	o.sleepPolicyTick(fence, now)
 	o.reapExpiredOrIdleShells(now)
 
 	excludedWakeAgents := o.activeHoldIntentAgents(now)

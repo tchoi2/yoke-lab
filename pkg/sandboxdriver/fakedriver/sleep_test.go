@@ -112,13 +112,21 @@ func TestFakeSleepCLIFlags(t *testing.T) {
 		t.Fatalf("RunCLI: %v (%s)", err, errOut.String())
 	}
 	body := out.String()
-	for _, want := range []string{`"sleep_tiers"`, `"tier":"hot"`, `"tier":"cold"`, `"demote_without_resume":true`, `"fsck_recovery":true`, `"reports_placement":true`, `"reports_held_cost":true`} {
+	for _, want := range []string{`"sleep_tiers"`, `"tier":"hot"`, `"tier":"cold"`, `"demote_without_resume":true`, `"demotion_fence":true`, `"fsck_recovery":true`, `"reports_placement":true`, `"reports_held_cost":true`} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("handshake missing %s: %s", want, body)
 		}
 	}
 	if strings.Contains(body, `"clock_resync":true`) {
 		t.Fatalf("--sleep-no-clock-resync still advertises clock_resync: %s", body)
+	}
+	var outNoFence, errNoFence bytes.Buffer
+	inNoFence := strings.NewReader(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"driver.handshake","params":{"protocol_version":%q}}`+"\n", sandboxdriver.ProtocolVersion))
+	if err := fakedriver.RunCLI([]string{"--root", t.TempDir(), "--sleep-tiers", "hot,cold", "--sleep-demote-without-resume", "--sleep-no-demotion-fence"}, inNoFence, &outNoFence, &errNoFence); err != nil {
+		t.Fatalf("RunCLI(--sleep-no-demotion-fence): %v (%s)", err, errNoFence.String())
+	}
+	if !strings.Contains(outNoFence.String(), `"demote_without_resume":true`) || strings.Contains(outNoFence.String(), `"demotion_fence":true`) {
+		t.Fatalf("--sleep-no-demotion-fence handshake: %s", outNoFence.String())
 	}
 	for _, bad := range [][]string{
 		{"--sleep-tiers", "warm"},
@@ -148,7 +156,7 @@ func TestFakeSleepHandshakeAndPlacement(t *testing.T) {
 	if st == nil || !st.Advertises("hot") || !st.Advertises("cold") || st.Advertises("warm") {
 		t.Fatalf("tiers: %+v", st)
 	}
-	if !st.DemoteWithoutResume || !st.FSCKRecovery || !st.ClockResync || !st.ReportsPlacement || !st.ReportsHeldCost {
+	if !st.DemoteWithoutResume || !st.DemotionFence || !st.FSCKRecovery || !st.ClockResync || !st.ReportsPlacement || !st.ReportsHeldCost {
 		t.Fatalf("capability flags: %+v", st)
 	}
 	pk := regexp.MustCompile(`^pk-[0-9a-f]{12}$`)

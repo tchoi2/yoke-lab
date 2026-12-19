@@ -783,6 +783,79 @@ func TestFakeSleepNegativeMutations(t *testing.T) {
 			t.Fatal("mutation should leave the journal behind")
 		}
 	})
+	t.Run("demote_ignores_expected_generation", func(t *testing.T) {
+		cfg := sleepCfg(t, "hot", "cold")
+		cfg.SleepDemoteWithoutResume = true
+		cfg.FaultDemoteIgnoresExpectedGeneration = true
+		drv := newSleepDriver(t, cfg)
+		createSB(t, drv, "sb")
+		s, err := drv.SuspendSandbox(bg, sandboxdriver.SuspendSandboxReq{SandboxID: "sb", Tier: "hot"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := drv.ResumeSandbox(bg, sandboxdriver.ResumeSandboxReq{SandboxID: "sb", ExpectedFilesystemGenerationID: s.FilesystemGenerationID}); err != nil {
+			t.Fatal(err)
+		}
+		// With the fault flag, a late demotion pinned to the old generation freezes the running sandbox.
+		if _, err := drv.SuspendSandbox(bg, sandboxdriver.SuspendSandboxReq{
+			SandboxID:                      "sb",
+			Tier:                           "cold",
+			ExpectedFilesystemGenerationID: s.FilesystemGenerationID,
+		}); err != nil {
+			t.Fatalf("mutation should ignore expected_filesystem_generation_id, got %v", err)
+		}
+		st, _ := drv.SandboxStatus(bg, sandboxdriver.StatusSandboxReq{SandboxID: "sb"})
+		if st.State != sandboxdriver.StateSuspended || st.SleepTier != "cold" {
+			t.Fatalf("expected running sandbox to be frozen by mutation, got %+v", st)
+		}
+	})
+}
+
+func TestFakeSleepDemotionExpectedGenerationFence(t *testing.T) {
+	cfg := sleepCfg(t, "hot", "cold")
+	cfg.SleepDemoteWithoutResume = true
+	drv := newSleepDriver(t, cfg)
+	createSB(t, drv, "sb")
+	hot, err := drv.SuspendSandbox(bg, sandboxdriver.SuspendSandboxReq{SandboxID: "sb", Tier: "hot"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Wrong expected generation while suspended is refused with STATE_LOST and changes nothing.
+	if _, err := drv.SuspendSandbox(bg, sandboxdriver.SuspendSandboxReq{
+		SandboxID:                      "sb",
+		Tier:                           "cold",
+		ExpectedFilesystemGenerationID: "wrong-gen",
+	}); !errors.Is(err, sandboxdriver.ErrStateLost) {
+		t.Fatalf("wrong expected generation: want ErrStateLost, got %v", err)
+	}
+	st, _ := drv.SandboxStatus(bg, sandboxdriver.StatusSandboxReq{SandboxID: "sb"})
+	if st.State != sandboxdriver.StateSuspended || st.SleepTier != "hot" || st.FilesystemGenerationID != hot.FilesystemGenerationID {
+		t.Fatalf("wrong expected generation altered sandbox: %+v", st)
+	}
+	// Matching expected generation demotes cleanly.
+	dem, err := drv.SuspendSandbox(bg, sandboxdriver.SuspendSandboxReq{
+		SandboxID:                      "sb",
+		Tier:                           "cold",
+		ExpectedFilesystemGenerationID: hot.FilesystemGenerationID,
+	})
+	if err != nil || dem.Tier != "cold" || dem.FilesystemGenerationID == hot.FilesystemGenerationID {
+		t.Fatalf("pinned demotion failed: resp=%+v err=%v", dem, err)
+	}
+	// Resume to running, then send a late demotion pinned to the old generation: must refuse without suspending.
+	if _, err := drv.ResumeSandbox(bg, sandboxdriver.ResumeSandboxReq{SandboxID: "sb", ExpectedFilesystemGenerationID: dem.FilesystemGenerationID}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := drv.SuspendSandbox(bg, sandboxdriver.SuspendSandboxReq{
+		SandboxID:                      "sb",
+		Tier:                           "cold",
+		ExpectedFilesystemGenerationID: dem.FilesystemGenerationID,
+	}); !errors.Is(err, sandboxdriver.ErrStateLost) {
+		t.Fatalf("late demotion on running sandbox: want ErrStateLost, got %v", err)
+	}
+	st, _ = drv.SandboxStatus(bg, sandboxdriver.StatusSandboxReq{SandboxID: "sb"})
+	if st.State != sandboxdriver.StateRunning {
+		t.Fatalf("late demotion suspended running sandbox: %+v", st)
+	}
 }
 
 // TestFakeSleepRestartHotBecomesCold covers a driver restart over a persistent

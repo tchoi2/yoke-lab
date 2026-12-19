@@ -76,10 +76,17 @@ type StandbyAdvert struct {
 type SleepTiersCapability struct {
 	Tiers               []SleepTierAdvert `json:"tiers"`
 	DemoteWithoutResume bool              `json:"demote_without_resume,omitempty"`
-	FSCKRecovery        bool              `json:"fsck_recovery,omitempty"`
-	ClockResync         bool              `json:"clock_resync,omitempty"`
-	ReportsPlacement    bool              `json:"reports_placement,omitempty"`
-	ReportsHeldCost     bool              `json:"reports_held_cost,omitempty"`
+	// DemotionFence reports that sandbox.suspend enforces
+	// expected_filesystem_generation_id on demotion requests, refusing running
+	// or mismatched-generation sandboxes with STATE_LOST instead of suspending
+	// them. Zone 1 requires both demote_without_resume and demotion_fence before
+	// issuing yoke-initiated demotions so older drivers that ignore unknown
+	// fields cannot freeze a woken sandbox.
+	DemotionFence    bool `json:"demotion_fence,omitempty"`
+	FSCKRecovery     bool `json:"fsck_recovery,omitempty"`
+	ClockResync      bool `json:"clock_resync,omitempty"`
+	ReportsPlacement bool `json:"reports_placement,omitempty"`
+	ReportsHeldCost  bool `json:"reports_held_cost,omitempty"`
 }
 
 // StateErrorData is the structured data payload of STATE_LOST, STATE_CORRUPT,
@@ -380,10 +387,14 @@ func validateCommonHeld(mem, disk int64, placement string, standbyFree *int) err
 }
 
 // ValidateSuspendReq checks the request side of sandbox.suspend: an empty tier
-// ("driver default") or exactly one known tier.
+// ("driver default") or exactly one known tier, and an optional bounded
+// expected_filesystem_generation_id when used as a fenced demotion.
 func ValidateSuspendReq(req SuspendSandboxReq) error {
 	if req.Tier != "" && !IsValidSleepTier(req.Tier) {
 		return fmt.Errorf("%w: unknown sleep tier %q", ErrInvalidParams, req.Tier)
+	}
+	if err := validateOptionalOpaqueID("expected_filesystem_generation_id", req.ExpectedFilesystemGenerationID, MaxFilesystemGenerationIDLen); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidParams, err)
 	}
 	return nil
 }
@@ -515,6 +526,9 @@ func (v sleepView) validate() error {
 		}
 		if v.demotionState == DemotionStateInProgress && v.demotionStarted.IsZero() {
 			return errors.New("in_progress demotion requires demotion_started_at")
+		}
+		if v.demotionState == DemotionStateInProgress && v.generation == "" {
+			return errors.New("in_progress demotion requires filesystem_generation_id")
 		}
 		if v.demotionState == DemotionStateCommitted && v.generation == "" {
 			return errors.New("committed demotion requires filesystem_generation_id")

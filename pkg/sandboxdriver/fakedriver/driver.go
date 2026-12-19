@@ -89,25 +89,28 @@ type Config struct {
 
 	// Sleep tiers (opt-in; see sleep.go). With SleepTiers empty the fake keeps its
 	// original tier-less suspend and resume, and every field below must be zero
-	// (SleepClockResync is ignored).
+	// (SleepClockResync and SleepDemotionFence are ignored).
 	SleepTiers               []string                 // Tiers advertised and served: "hot" and/or "cold".
 	SleepPlacementKeys       int                      // Simulated placements, assigned round-robin; 0 reports none.
 	SleepMemoryBytes         int64                    // Simulated guest memory; hot reports it as held_memory_bytes.
 	SleepResumeLatency       map[string]time.Duration // Per-tier deterministic sleep inside resume.
 	SleepSuspendLatency      map[string]time.Duration // Per-tier deterministic sleep inside suspend and demotion.
 	SleepDemoteWithoutResume bool                     // Advertise and accept demotion of a suspended sandbox.
+	SleepDemotionFence       bool                     // Advertise demotion_fence (DefaultConfig sets true).
 	SleepFSCKRecovery        bool                     // Advertise and honour allow_fsck_recovery.
 	SleepClockResync         bool                     // Advertise clock_resync (DefaultConfig sets true).
 	SleepFaultDir            string                   // One-shot fault files: <dir>/<sandbox_id>.json.
 	SleepStateDir            string                   // Sleep journal directory; defaults to the root dir.
 	SleepDemoteResumePolicy  string                   // Resume during an in-progress demotion: "wait" (default) or "lost".
+	SleepHotLimit            int                      // A hot suspend is refused with LimitExceeded while this many sandboxes are held hot (0 = no limit).
 
 	// Negative mutations for conformance: each breaks one sleep rule on purpose.
-	FaultSubstituteTier         bool // Suspend enters and reports a tier other than the one requested.
-	FaultReuseGeneration        bool // A mint answers the previous generation again.
-	FaultSilentFreshSandbox     bool // Resume of lost state answers running with an empty sandbox.
-	FaultRepairWithoutOptIn     bool // An unclean resume repairs without allow_fsck_recovery.
-	FaultDestroyKeepsGeneration bool // Destroy leaves the sleep journal and durable disk behind.
+	FaultSubstituteTier                  bool // Suspend enters and reports a tier other than the one requested.
+	FaultReuseGeneration                 bool // A mint answers the previous generation again.
+	FaultSilentFreshSandbox              bool // Resume of lost state answers running with an empty sandbox.
+	FaultRepairWithoutOptIn              bool // An unclean resume repairs without allow_fsck_recovery.
+	FaultDestroyKeepsGeneration          bool // Destroy leaves the sleep journal and durable disk behind.
+	FaultDemoteIgnoresExpectedGeneration bool // Suspend ignores expected_filesystem_generation_id and suspends even if running or mismatched.
 
 	// RequestLogPath, when set, appends one JSON line per sandbox.suspend and
 	// sandbox.resume request received ({"method":..., "params":...}) before the
@@ -139,6 +142,7 @@ func DefaultConfig() Config {
 		StreamReplayCapacity: defaultStreamReplayCapacity,
 		EgressProfiles:       defaultEgressProfiles(),
 		SleepClockResync:     true,
+		SleepDemotionFence:   true,
 	}
 }
 
@@ -408,16 +412,19 @@ func RunCLI(args []string, in io.Reader, out io.Writer, errOut io.Writer) error 
 	sleepResumeLatency := fs.String("sleep-resume-latency", "", "Per-tier simulated resume latency (for example hot=2ms,cold=300ms)")
 	sleepSuspendLatency := fs.String("sleep-suspend-latency", "", "Per-tier simulated suspend and demotion latency (for example hot=2ms,cold=300ms)")
 	sleepDemoteWithoutResume := fs.Bool("sleep-demote-without-resume", false, "Advertise and accept demotion of a suspended sandbox")
+	sleepNoDemotionFence := fs.Bool("sleep-no-demotion-fence", false, "Do not advertise demotion_fence (simulates a pre-fence driver)")
 	sleepFSCKRecovery := fs.Bool("sleep-fsck-recovery", false, "Advertise and honour allow_fsck_recovery")
 	sleepNoClockResync := fs.Bool("sleep-no-clock-resync", false, "Do not advertise clock_resync")
 	sleepFaultDir := fs.String("sleep-fault-dir", "", "Directory of one-shot sleep fault files (<sandbox_id>.json)")
 	sleepStateDir := fs.String("sleep-state-dir", "", "Sleep journal directory (default: the --root directory)")
 	sleepDemoteResumePolicy := fs.String("sleep-demote-resume-policy", "", "Resume during an in-progress demotion: wait (default) or lost")
+	sleepHotLimit := fs.Int("sleep-hot-limit", 0, "Refuse a hot suspend with LimitExceeded while this many sandboxes are held hot (0 = no limit)")
 	faultSubstituteTier := fs.Bool("fault-substitute-tier", false, "Fault injection: suspend enters and reports a tier other than the one requested")
 	faultReuseGeneration := fs.Bool("fault-reuse-generation", false, "Fault injection: a new generation reuses the previous generation ID")
 	faultSilentFresh := fs.Bool("fault-silent-fresh-sandbox", false, "Fault injection: resume of lost state answers running with an empty sandbox")
 	faultRepairNoOptIn := fs.Bool("fault-repair-without-optin", false, "Fault injection: an unclean resume repairs without allow_fsck_recovery")
 	faultDestroyKeepsGen := fs.Bool("fault-destroy-keeps-generation", false, "Fault injection: destroy leaves the sleep journal behind")
+	faultDemoteIgnoresGen := fs.Bool("fault-demote-ignores-expected-generation", false, "Fault injection: sandbox.suspend ignores expected_filesystem_generation_id")
 	requestLog := fs.String("request-log", "", "Test helper: append every sandbox.suspend and sandbox.resume request as a JSON line to this file")
 
 	if err := fs.Parse(args); err != nil {
@@ -504,16 +511,19 @@ func RunCLI(args []string, in io.Reader, out io.Writer, errOut io.Writer) error 
 		return fmt.Errorf("--sleep-suspend-latency: %w", latErr)
 	}
 	cfg.SleepDemoteWithoutResume = *sleepDemoteWithoutResume
+	cfg.SleepDemotionFence = !*sleepNoDemotionFence
 	cfg.SleepFSCKRecovery = *sleepFSCKRecovery
 	cfg.SleepClockResync = !*sleepNoClockResync
 	cfg.SleepFaultDir = strings.TrimSpace(*sleepFaultDir)
 	cfg.SleepStateDir = strings.TrimSpace(*sleepStateDir)
 	cfg.SleepDemoteResumePolicy = strings.TrimSpace(*sleepDemoteResumePolicy)
+	cfg.SleepHotLimit = *sleepHotLimit
 	cfg.FaultSubstituteTier = *faultSubstituteTier
 	cfg.FaultReuseGeneration = *faultReuseGeneration
 	cfg.FaultSilentFreshSandbox = *faultSilentFresh
 	cfg.FaultRepairWithoutOptIn = *faultRepairNoOptIn
 	cfg.FaultDestroyKeepsGeneration = *faultDestroyKeepsGen
+	cfg.FaultDemoteIgnoresExpectedGeneration = *faultDemoteIgnoresGen
 	cfg.RequestLogPath = strings.TrimSpace(*requestLog)
 
 	drv, err := New(cfg)

@@ -567,6 +567,31 @@ func TestConformanceSleepTiersFailsOnDestroyKeepsGeneration(t *testing.T) {
 	requireMutationKilled(t, "--fault-destroy-keeps-generation", "sleep_destroy_all_tiers", "after a driver restart")
 }
 
+func TestConformanceSleepTiersFailsOnDemoteIgnoresExpectedGeneration(t *testing.T) {
+	requireMutationKilled(t, "--fault-demote-ignores-expected-generation", "sleep_demotion", "expected_filesystem_generation_id")
+}
+
+// TestConformanceSleepTiersDemotionFenceGatedOnCapability verifies that a
+// pre-fence driver advertising demote_without_resume without demotion_fence
+// still passes sleep_demotion (fence checks are gated on demotion_fence),
+// while advertising demotion_fence=true enforces the fence.
+func TestConformanceSleepTiersDemotionFenceGatedOnCapability(t *testing.T) {
+	bin := buildFakeDriver(t)
+	rep, err := conformance.Run(t.Context(), sleepFakeConfig(t, bin, "--sleep-no-demotion-fence", "--fault-demote-ignores-expected-generation"))
+	if err != nil || !rep.Passed {
+		t.Fatalf("expected pre-fence driver (demotion_fence=false) to pass sleep_demotion with fence checks gated, err=%v rep=%+v", err, rep)
+	}
+	byName := checksByName(rep)
+	adv := byName["sleep_tiers_advertisement"]
+	if !adv.Passed || !strings.Contains(adv.Detail, "demotion_fence=false") {
+		t.Fatalf("sleep_tiers_advertisement should report demotion_fence=false, got %+v", adv)
+	}
+	dem := byName["sleep_demotion"]
+	if !dem.Passed || dem.Skipped || !strings.Contains(dem.Detail, "demotion_fence not advertised") {
+		t.Fatalf("sleep_demotion should pass with fence checks skipped when demotion_fence=false, got %+v", dem)
+	}
+}
+
 // TestConformanceSleepTiersRequiredButNotAdvertisedFails pins that requiring tiers
 // from a driver that advertises none fails, instead of passing as a legacy run.
 func TestConformanceSleepTiersRequiredButNotAdvertisedFails(t *testing.T) {

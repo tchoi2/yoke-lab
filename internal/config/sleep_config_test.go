@@ -105,16 +105,15 @@ func TestSandboxSleepValidateFailsClosed(t *testing.T) {
 		{"surrounding_space", SandboxConfig{Sleep: SandboxSleepConfig{Tiers: []string{" hot"}, ResumeTimeout: "30s"}}, "without surrounding spaces"},
 		{"blank", SandboxConfig{Sleep: SandboxSleepConfig{Tiers: []string{""}, ResumeTimeout: "30s"}}, "non-blank"},
 		{"duplicate", SandboxConfig{Sleep: SandboxSleepConfig{Tiers: []string{"hot", "hot"}, ResumeTimeout: "30s"}}, "duplicate sleep tier"},
-		{"two_tiers", SandboxConfig{Sleep: SandboxSleepConfig{Tiers: []string{"hot", "cold"}, ResumeTimeout: "30s"}}, "at most 1 tier"},
-		{"missing_resume_timeout", SandboxConfig{Sleep: SandboxSleepConfig{Tiers: []string{"hot"}}}, "resume_timeout is required"},
-		{"bad_resume_timeout", SandboxConfig{Sleep: SandboxSleepConfig{Tiers: []string{"hot"}, ResumeTimeout: "soon"}}, "resume_timeout"},
-		{"zero_resume_timeout", SandboxConfig{Sleep: SandboxSleepConfig{Tiers: []string{"hot"}, ResumeTimeout: "0s"}}, "positive duration"},
-		{"negative_resume_timeout", SandboxConfig{Sleep: SandboxSleepConfig{Tiers: []string{"hot"}, ResumeTimeout: "-1s"}}, "positive duration"},
+		{"missing_resume_timeout", SandboxConfig{Sleep: SandboxSleepConfig{Tiers: []string{"hot"}, HotMaxPerNode: 4}}, "resume_timeout is required"},
+		{"bad_resume_timeout", SandboxConfig{Sleep: SandboxSleepConfig{Tiers: []string{"hot"}, HotMaxPerNode: 4, ResumeTimeout: "soon"}}, "resume_timeout"},
+		{"zero_resume_timeout", SandboxConfig{Sleep: SandboxSleepConfig{Tiers: []string{"hot"}, HotMaxPerNode: 4, ResumeTimeout: "0s"}}, "positive duration"},
+		{"negative_resume_timeout", SandboxConfig{Sleep: SandboxSleepConfig{Tiers: []string{"hot"}, HotMaxPerNode: 4, ResumeTimeout: "-1s"}}, "positive duration"},
 		{"bad_resume_timeout_while_disabled", SandboxConfig{Sleep: SandboxSleepConfig{ResumeTimeout: "soon"}}, "resume_timeout"},
 		{"driver_tier_not_global", SandboxConfig{Sleep: SandboxSleepConfig{Tiers: []string{"cold"}, ResumeTimeout: "30s"}, Drivers: drv("hot")}, "may only narrow"},
 		{"driver_tier_with_sleep_disabled", SandboxConfig{Drivers: drv("hot")}, "may only narrow"},
-		{"driver_tier_unknown", SandboxConfig{Sleep: SandboxSleepConfig{Tiers: []string{"hot"}, ResumeTimeout: "30s"}, Drivers: drv("lukewarm")}, "unknown sleep tier"},
-		{"driver_tier_duplicate", SandboxConfig{Sleep: SandboxSleepConfig{Tiers: []string{"hot"}, ResumeTimeout: "30s"}, Drivers: drv("hot", "hot")}, "duplicate sleep tier"},
+		{"driver_tier_unknown", SandboxConfig{Sleep: SandboxSleepConfig{Tiers: []string{"hot"}, HotMaxPerNode: 4, ResumeTimeout: "30s"}, Drivers: drv("lukewarm")}, "unknown sleep tier"},
+		{"driver_tier_duplicate", SandboxConfig{Sleep: SandboxSleepConfig{Tiers: []string{"hot"}, HotMaxPerNode: 4, ResumeTimeout: "30s"}, Drivers: drv("hot", "hot")}, "duplicate sleep tier"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -125,7 +124,7 @@ func TestSandboxSleepValidateFailsClosed(t *testing.T) {
 		})
 	}
 
-	ok := SandboxConfig{Sleep: SandboxSleepConfig{Tiers: []string{"hot"}, ResumeTimeout: "30s"}, Drivers: drv("hot")}
+	ok := SandboxConfig{Sleep: SandboxSleepConfig{Tiers: []string{"hot"}, HotMaxPerNode: 4, ResumeTimeout: "30s"}, Drivers: drv("hot")}
 	if err := ok.Validate(); err != nil {
 		t.Fatalf("valid hot config rejected: %v", err)
 	}

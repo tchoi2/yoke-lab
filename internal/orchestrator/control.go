@@ -528,6 +528,13 @@ func (o *Orchestrator) prepareRetireBody(ctx context.Context, agentID string, ch
 		retireIDs = append(retireIDs, t.ID)
 	}
 	acquireHold(retireIDs)
+	// Rule R4: cancel and wait (bounded) for any in-flight sleep demotion BEFORE
+	// quiesce, snapshot, and Step C sandbox reap so a demotion RPC cannot race
+	// teardown. retiringAgents is already set by acquireHold, so no new demotion
+	// can start behind the cancel.
+	for _, id := range retireIDs {
+		o.sleepPolicyCancelAndWaitAgent(ctx, id)
+	}
 
 	// Amendment A4: before destroying any remote sandbox in the retire set, ensure all
 	// remote mutations are covered by a verified Zone 1 snapshot (waiting a bounded duration
@@ -755,6 +762,7 @@ func (o *Orchestrator) RetireAgentWithOptions(
 	committed = true
 	for _, tid := range targetIDs {
 		o.clearLocalRecoveryState(tid)
+		o.sleepPolicyCancelAgent(tid)
 	}
 	o.cleanupRetiredRemoteWorkspaces(ctx, targetIDs)
 	o.cleanupRetiredLocalWorkspaces(ctx, targetIDs)
@@ -870,7 +878,9 @@ func (o *Orchestrator) clearAwake(id string) {
 	o.mu.Lock()
 	delete(o.awake, id)
 	o.mu.Unlock()
-	o.cfg.Driver.TrackActive(id, false)
+	if o.cfg.Driver != nil {
+		o.cfg.Driver.TrackActive(id, false)
+	}
 }
 
 func (o *Orchestrator) beginAwakeTurn(id, taskID string) int {

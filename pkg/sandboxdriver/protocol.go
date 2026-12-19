@@ -566,6 +566,9 @@ type StatusSandboxResp struct {
 }
 
 // DestroySandboxReq tears down a remote sandbox cleanly (sandbox.destroy).
+// Drivers supporting sleep tiers must serialize sandbox.destroy behind any
+// in-flight demotion so teardown never races a demotion commit or leaves
+// lower-tier artifacts behind.
 type DestroySandboxReq struct {
 	SandboxID string `json:"sandbox_id"`
 	// RemoteRef optionally carries the driver-returned control-plane reference so a freshly
@@ -617,6 +620,12 @@ type SuspendSandboxReq struct {
 	// default", which is what a pre-tier client sends. On an already suspended
 	// sandbox a lower tier requests demotion.
 	Tier string `json:"tier,omitempty"`
+	// ExpectedFilesystemGenerationID, when set, fences a demotion request to a
+	// specific suspended generation: the driver must refuse with STATE_LOST
+	// unless the sandbox is currently suspended at this exact generation (in
+	// particular, a late demotion arriving after a wake resumed the sandbox must
+	// never suspend the running sandbox).
+	ExpectedFilesystemGenerationID string `json:"expected_filesystem_generation_id,omitempty"`
 }
 
 // SuspendSandboxResp reports post-suspend state.

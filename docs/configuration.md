@@ -235,17 +235,35 @@ Sleep tiers are **disabled by default**. With `tiers = []` (or no `[sandbox.slee
 
 | Config key | Default | Meaning |
 |---|---|---|
-| `tiers` | `[]` | Sleep tier an idle remote sandbox is suspended into instead of being destroyed. This release accepts at most one tier, `"hot"` (memory, processes and file system kept; processes resume where they stopped) or `"cold"` (file system kept; every process is stopped). `"warm"`, unknown names, duplicates and entries with surrounding spaces are rejected at startup |
+| `tiers` | `[]` | Sleep tiers an idle remote sandbox is suspended into instead of being destroyed, highest first: `["hot"]`, `["cold"]` or `["hot", "cold"]`. `"hot"` keeps memory, processes and file system (processes resume where they stopped); `"cold"` keeps the file system and stops every process. `"warm"`, unknown names, duplicates, entries with surrounding spaces and a `cold`-before-`hot` order are rejected at startup |
 | `resume_timeout` | none | Bound on each tiered resume (Go duration, positive). Required whenever `tiers` is non-empty; a resume that does not answer in time takes the rehydrate fallback |
+| `cold_after` | none | Ladder timer: how long a sandbox stays `hot` before the controller demotes it to `cold` (Go duration, positive). Required when `tiers = ["hot", "cold"]`, rejected otherwise. A per-agent `execution.sleep.cold_after` overrides it for that agent; built-in presets' `execution.lifecycle.sleep_to_hibernate` (`"24h"`) does not override `cold_after`. The effective `cold_after` is logged per agent |
+| `warm_after` | none | Reserved. `warm` is not available, so any value is rejected at startup |
+| `hot_max_bytes_per_node` | none | Byte cap (for example `"32GiB"`) on held `hot` memory per `placement_key`. Enforced only when the driver reports both held cost and placement; otherwise only `hot_max_per_node` applies. Requires `hot` in `tiers` |
+| `hot_max_per_node` | none | Count cap on `hot` sandboxes per `placement_key` (or per driver when the driver reports no placement). `hot` in `tiers` needs at least one of the two caps or startup fails |
+| `advert_max_age` | none | Maximum age of a driver's placement advertisement (Go duration, positive). It is parsed, validated and carried to the orchestrator; nothing consumes it yet. Requires `tiers` |
+| `demote_timeout` | none | Bound on one yoke-initiated demotion request (Go duration, positive). Required when `tiers = ["hot", "cold"]`, rejected otherwise. Also sizes the `in_progress` marker lease (`demote_timeout + grace`); after a timeout or crash, yoke polls `sandbox.status` to adopt any committed lower tier through the generation fence or clear the stale marker so the old generation stays expected on wake |
 
 A tier is used only when it is configured here, not narrowed away by the driver's `sleep_tiers`, and advertised by the driver's handshake (`hot` additionally needs the driver to advertise `clock_resync`). When sleep is enabled but no tier is usable for a driver, that driver gets today's destroy path, never an unfenced suspend.
 
 Every tiered suspend records a filesystem generation in the Zone 1 store. Every wake consumes that generation exactly once, under the leader fence, before the resume request is sent. The resume is accepted only when the driver answers with the same generation and a tier that was advertised. A clean `hot` wake skips the setup script and the wake notice. A clean `cold` wake skips the setup script and sends a short notice that processes were stopped. Any other answer takes the rehydrate fallback, which destroys the sandbox, rehydrates from the verified snapshot, runs the setup script and sends the full wake notice. Those answers are: state lost or corrupt, an unclean shutdown, an empty or different generation, a tier that was not advertised, a timeout, or a sandbox that is no longer suspended. If the destroy fails, the environment is marked `reap_pending` and the turn fails instead of running next to the old sandbox. A `hot` sandbox also holds the agent's session lease while it sleeps, so no PTY open or second writer can race the wake. The leader renews that lease on every reconcile.
 
+#### Ladder, hot cap and demotion
+
+With `tiers = ["hot", "cold"]` an idle agent suspends into `hot` and the controller moves it to `cold` once `cold_after` has passed (the existing idle timeout is the first step). A spec can narrow this per agent with `execution.lifecycle.min_sleep_tier` and `max_sleep_tier` (`"hot"` or `"cold"`; the minimum may not rank above the maximum), and override the timer with `execution.sleep.cold_after`. `max_sleep_tier = "cold"` skips `hot`; `min_sleep_tier = "hot"` keeps the agent out of `cold`, so the cap demotes it last. Yoke-initiated demotion requires the driver to advertise both `demote_without_resume` and `demotion_fence` in `capabilities.sleep_tiers`; without both nothing is demoted and the sandbox stays in its entry tier.
+
+The `hot` caps are per `placement_key` (or per driver when the driver reports no placement). Admission never blocks the reconcile loop on a cold upload: a sandbox that alone fits the cap enters `hot` optimistically, and the post-suspend cap pass (and each reconcile tick) asynchronously demotes the least recently suspended `hot` sandboxes on that key to `cold` until usage is back under the cap. If the driver refuses a `hot` suspend with `-32006` (limit exceeded), yoke starts an asynchronous demotion of one LRU peer on the same key and falls straight back to `cold` for the new suspend.
+
+A demotion is never instant. It first records a leased `in_progress` marker (`demote_timeout + grace`); the tier and generation stay as they were until the driver confirms, and the sandbox still counts against the `hot` cap at its old tier. Yoke sends `expected_filesystem_generation_id` on every demotion `sandbox.suspend` (gated on `demotion_fence`) so a wake that resumes the sandbox first causes a late demotion to be refused with `STATE_LOST` rather than freezing a running sandbox; as belt and braces, a superseded demotion also polls `sandbox.status` and routes any suspended-but-recorded-running environment to recovery. On commit the new generation is recorded and the old one is marked superseded. On timeout, crash, lost lock or a provider `in_progress` without commit, expired markers are reclaimed via `sandbox.status` on leader acquire (skipping agents with a live run), on each tick and before starting a new demotion (adopting any committed lower tier through the generation fence, refreshing the marker stamped with yoke's time whenever the driver still reports `in_progress` for the same generation, or clearing the marker). Both yoke-initiated and driver-initiated demotions (a `sandbox.state` notification with a reason such as `memory_pressure` or `node_drain`) go through the same generation fence: a notification that names a consumed, superseded, retired or unknown generation is ignored and never becomes active. Retiring an agent cancels and waits (up to 5 s, logging a warning if the wait times out) for its demotion work before reaping the sandbox; drivers must serialize `sandbox.destroy` behind any in-flight demotion. Each demotion emits a `remote.sleep_demotion` event with status `started`, `committed`, `superseded`, `failed`, `timed_out` or `ignored`, and a reason.
+
 ```toml
 [sandbox.sleep]
-tiers = ["cold"]
+tiers = ["hot", "cold"]
 resume_timeout = "60s"
+cold_after = "30m"
+demote_timeout = "5m"
+hot_max_per_node = 8
+hot_max_bytes_per_node = "32GiB"
 ```
 
 ### Local I2 jail (`require`)

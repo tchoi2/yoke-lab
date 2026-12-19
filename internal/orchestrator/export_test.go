@@ -6,8 +6,10 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/sandbox/remote"
 	"github.com/tchoi2/yoke/internal/store"
 )
 
@@ -269,4 +271,80 @@ func (o *Orchestrator) RemoteSnapshotStateAndChanged(agentID string) (RemoteSnap
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.statusLocked(), c.changedCh
+}
+
+// SetTestSleepMutantNoLRUSort makes hot-cap eviction ignore LRU order (mutation
+// check only).
+func (o *Orchestrator) SetTestSleepMutantNoLRUSort(skip bool) {
+	o.mu.Lock()
+	o.testSleepMutants.noLRUSort = skip
+	o.mu.Unlock()
+}
+
+// TestSleepPolicyTick runs one controller tick with the current leader fence.
+func (o *Orchestrator) TestSleepPolicyTick() error {
+	fence, ok := o.leader.Fence()
+	if !ok {
+		return errors.New("not leader")
+	}
+	o.sleepPolicyTick(fence, o.now())
+	return nil
+}
+
+// TestWaitSleepPolicyIdle waits until no demotion or notification is in flight.
+func (o *Orchestrator) TestWaitSleepPolicyIdle(timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		o.sleepPolicy.mu.Lock()
+		idle := len(o.sleepPolicy.runs) == 0 && len(o.sleepPolicy.noticeQueues) == 0
+		o.sleepPolicy.mu.Unlock()
+		if idle {
+			return true
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return false
+}
+
+// TestReclaimExpiredSleepDemotions triggers leader-acquire expired marker
+// reclaim synchronously using the current leader fence.
+func (o *Orchestrator) TestReclaimExpiredSleepDemotions(ctx context.Context) error {
+	fence, ok := o.leader.Fence()
+	if !ok {
+		return errors.New("not leader")
+	}
+	o.reclaimExpiredSleepDemotions(ctx, fence, o.now())
+	return nil
+}
+
+// TestSleepDemotionLease exposes the computed in_progress marker lease duration.
+func (o *Orchestrator) TestSleepDemotionLease() time.Duration {
+	return o.sleepDemotionLease()
+}
+
+// TestSleepDemotionInFlight reports whether agentID currently has an active
+// demotion or reclaim run in the sleep policy controller.
+func (o *Orchestrator) TestSleepDemotionInFlight(agentID string) bool {
+	o.sleepPolicy.mu.Lock()
+	defer o.sleepPolicy.mu.Unlock()
+	return o.sleepPolicy.runs[agentID] != nil
+}
+
+// SetTestBeforeRetireReapHook installs a callback invoked right before Step C
+// reapRemoteSandbox in prepareRetireBody (test-only).
+func (o *Orchestrator) SetTestBeforeRetireReapHook(fn func(agentID string)) {
+	o.testBeforeRetireReapHook = fn
+}
+
+// SetTestSleepPolicyLogf captures sleep policy log lines (test-only).
+func (o *Orchestrator) SetTestSleepPolicyLogf(fn func(format string, args ...any)) {
+	o.sleepPolicy.mu.Lock()
+	o.sleepPolicy.logf = fn
+	o.sleepPolicy.mu.Unlock()
+}
+
+// TestIngestSleepNotice applies one provider demotion notification synchronously
+// for the driver named driverName.
+func (o *Orchestrator) TestIngestSleepNotice(driverName string, ev remote.StateEvent) {
+	o.ingestSleepNotice(&remoteDriverEntry{name: driverName}, ev)
 }

@@ -359,8 +359,8 @@ func checkSleepTiersAdvertisement(ctx context.Context, cfg Config, rep *Report) 
 			}
 		}
 	}
-	return fmt.Sprintf("tiers=%v demote_without_resume=%v fsck_recovery=%v clock_resync=%v reports_placement=%v reports_held_cost=%v",
-		names, caps.DemoteWithoutResume, caps.FSCKRecovery, caps.ClockResync, caps.ReportsPlacement, caps.ReportsHeldCost), false, nil
+	return fmt.Sprintf("tiers=%v demote_without_resume=%v demotion_fence=%v fsck_recovery=%v clock_resync=%v reports_placement=%v reports_held_cost=%v",
+		names, caps.DemoteWithoutResume, caps.DemotionFence, caps.FSCKRecovery, caps.ClockResync, caps.ReportsPlacement, caps.ReportsHeldCost), false, nil
 }
 
 func checkSleepTierRoundTrip(ctx context.Context, cfg Config, _ *Report) (string, bool, error) {
@@ -757,14 +757,52 @@ func checkSleepDemotion(ctx context.Context, cfg Config, _ *Report) (string, boo
 	if err != nil {
 		return "", false, err
 	}
-	// Demotion is a suspend to a lower tier on an already suspended sandbox.
-	dem, err := s.c.SuspendSandboxWith(ctx, sandboxdriver.SuspendSandboxReq{SandboxID: id, Tier: sandboxdriver.SleepTierCold})
 	if !s.caps.DemoteWithoutResume {
+		req := sandboxdriver.SuspendSandboxReq{
+			SandboxID: id,
+			Tier:      sandboxdriver.SleepTierCold,
+		}
+		if s.caps.DemotionFence {
+			req.ExpectedFilesystemGenerationID = gen
+		}
+		dem, err := s.c.SuspendSandboxWith(ctx, req)
 		if !errors.Is(err, sandboxdriver.ErrNotSupported) {
 			return "", false, fmt.Errorf("demotion without demote_without_resume: want -32002, got %v (resp %+v)", err, dem)
 		}
 		return "demotion refused with -32002 (demote_without_resume not advertised)", false, nil
 	}
+	if s.caps.DemotionFence {
+		// A demotion pinned to a mismatched generation must be refused with STATE_LOST
+		// and leave the suspended sandbox untouched.
+		wrongGen := gen + "-wrong"
+		if resp, err := s.c.SuspendSandboxWith(ctx, sandboxdriver.SuspendSandboxReq{
+			SandboxID:                      id,
+			Tier:                           sandboxdriver.SleepTierCold,
+			ExpectedFilesystemGenerationID: wrongGen,
+		}); !errors.Is(err, sandboxdriver.ErrStateLost) {
+			return "", false, fmt.Errorf("demotion with wrong expected_filesystem_generation_id: want %v, got err=%v resp=%+v", sandboxdriver.ErrStateLost, err, resp)
+		} else if data, ok := sandboxdriver.DecodeStateErrorData(err); !ok || data.Tier != sandboxdriver.SleepTierHot || data.FilesystemGenerationID != gen {
+			return "", false, fmt.Errorf("demotion with wrong expected_filesystem_generation_id: bad StateErrorData ok=%v data=%+v (want tier=hot gen=%q)", ok, data, gen)
+		}
+		st, err := s.c.SandboxStatus(ctx, id)
+		if err != nil {
+			return "", false, fmt.Errorf("sandbox.status after refused wrong-generation demotion: %w", err)
+		}
+		if st.State != sandboxdriver.StateSuspended || st.SleepTier != sandboxdriver.SleepTierHot || st.FilesystemGenerationID != gen {
+			return "", false, fmt.Errorf("refused wrong-generation demotion changed sandbox: state=%q tier=%q generation=%q", st.State, st.SleepTier, st.FilesystemGenerationID)
+		}
+	}
+
+	// Demotion is a suspend to a lower tier on an already suspended sandbox;
+	// fence it with expected_filesystem_generation_id when demotion_fence is advertised.
+	demReq := sandboxdriver.SuspendSandboxReq{
+		SandboxID: id,
+		Tier:      sandboxdriver.SleepTierCold,
+	}
+	if s.caps.DemotionFence {
+		demReq.ExpectedFilesystemGenerationID = gen
+	}
+	dem, err := s.c.SuspendSandboxWith(ctx, demReq)
 	if err != nil {
 		return "", false, fmt.Errorf("hot to cold demotion: %w", err)
 	}
@@ -798,7 +836,31 @@ func checkSleepDemotion(ctx context.Context, cfg Config, _ *Report) (string, boo
 	if got, err := s.readMarker(ctx, id); err != nil || got != "demote" {
 		return "", false, fmt.Errorf("HOME marker after demotion = %q, err=%v", got, err)
 	}
-	return "hot to cold demotion minted a new generation; promotion refused with -32002", false, nil
+	if !s.caps.DemotionFence {
+		return "hot to cold demotion minted a new generation; promotion refused with -32002 (demotion_fence not advertised; fence checks skipped)", false, nil
+	}
+	// A late demotion pinned to an old generation arriving after resume must be
+	// refused with STATE_LOST and must never suspend the running sandbox.
+	if resp, err := s.c.SuspendSandboxWith(ctx, sandboxdriver.SuspendSandboxReq{
+		SandboxID:                      id,
+		Tier:                           sandboxdriver.SleepTierCold,
+		ExpectedFilesystemGenerationID: dem.FilesystemGenerationID,
+	}); !errors.Is(err, sandboxdriver.ErrStateLost) {
+		return "", false, fmt.Errorf("late demotion on running sandbox: want %v, got err=%v resp=%+v", sandboxdriver.ErrStateLost, err, resp)
+	} else if _, ok := sandboxdriver.DecodeStateErrorData(err); !ok {
+		return "", false, fmt.Errorf("late demotion on running sandbox: missing StateErrorData on %v", err)
+	}
+	st, err = s.c.SandboxStatus(ctx, id)
+	if err != nil {
+		return "", false, fmt.Errorf("sandbox.status after refused late demotion: %w", err)
+	}
+	if st.State != sandboxdriver.StateRunning {
+		return "", false, fmt.Errorf("refused late demotion altered running sandbox: state=%q tier=%q", st.State, st.SleepTier)
+	}
+	if got, err := s.readMarker(ctx, id); err != nil || got != "demote" {
+		return "", false, fmt.Errorf("HOME marker after refused late demotion = %q, err=%v", got, err)
+	}
+	return "hot to cold demotion minted a new generation; wrong/late expected_filesystem_generation_id refused with STATE_LOST; promotion refused with -32002", false, nil
 }
 
 func checkSleepStateNotification(ctx context.Context, cfg Config, _ *Report) (string, bool, error) {

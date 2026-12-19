@@ -980,6 +980,22 @@ func cmdServe(args []string) error {
 	if err != nil {
 		return err
 	}
+	sleepColdAfter, err := cfg.Sandbox.Sleep.ColdAfterDuration()
+	if err != nil {
+		return err
+	}
+	sleepHotMaxBytes, err := cfg.Sandbox.Sleep.HotMaxBytes()
+	if err != nil {
+		return err
+	}
+	sleepAdvertMaxAge, err := cfg.Sandbox.Sleep.AdvertMaxAgeDuration()
+	if err != nil {
+		return err
+	}
+	sleepDemoteTimeout, err := cfg.Sandbox.Sleep.DemoteTimeoutDuration()
+	if err != nil {
+		return err
+	}
 	remoteIdleTimeout, err := cfg.Sandbox.IdleTimeoutDuration()
 	if err != nil {
 		return err
@@ -1162,6 +1178,11 @@ func cmdServe(args []string) error {
 		DisableRemoteIdleTimeout: disableRemoteIdle,
 		SleepTiers:               append([]string(nil), cfg.Sandbox.Sleep.Tiers...),
 		SleepResumeTimeout:       sleepResumeTimeout,
+		SleepColdAfter:           sleepColdAfter,
+		SleepHotMaxBytes:         sleepHotMaxBytes,
+		SleepHotMaxCount:         cfg.Sandbox.Sleep.HotMaxPerNode,
+		SleepAdvertMaxAge:        sleepAdvertMaxAge,
+		SleepDemoteTimeout:       sleepDemoteTimeout,
 		OrphanScanInterval:       orphanScanInterval,
 		DisableOrphanScan:        disableOrphanScan,
 		OrphanGracePeriod:        orphanGracePeriod,

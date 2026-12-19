@@ -669,16 +669,44 @@ type SandboxConfig struct {
 }
 
 // SandboxSleepConfig is the [sandbox.sleep] table. Tiers lists the sleep tiers
-// Zone 1 may ask a driver to suspend into; this release accepts at most one of
-// "hot" or "cold". ResumeTimeout bounds every tiered resume and is required when
-// Tiers is non-empty (no default is invented: validation fails closed).
+// Zone 1 may ask a driver to suspend into, highest first: ["hot"], ["cold"] or the
+// ladder ["hot", "cold"]. ResumeTimeout bounds every tiered resume and is required
+// when Tiers is non-empty. No default duration or budget is invented: every key a
+// configured tier needs is required and validation fails closed.
 type SandboxSleepConfig struct {
 	Tiers         []string `toml:"tiers"`
 	ResumeTimeout string   `toml:"resume_timeout"`
+
+	// ColdAfter (T3) is how long a sandbox stays in the tier above cold before the
+	// ladder demotes it to cold. Required when cold follows another tier.
+	ColdAfter string `toml:"cold_after"`
+	// WarmAfter (T2) is reserved for the warm tier and rejected until it is supported.
+	WarmAfter string `toml:"warm_after"`
+	// HotMaxBytesPerNode caps the memory held by hot sandboxes per placement key
+	// (size string such as "16GiB"). It is enforced only when the driver advertises
+	// both reports_held_cost and reports_placement.
+	HotMaxBytesPerNode string `toml:"hot_max_bytes_per_node"`
+	// HotMaxPerNode caps the number of hot sandboxes per placement key. It is the
+	// only cap enforced for a driver that does not report placement or held cost.
+	HotMaxPerNode int `toml:"hot_max_per_node"`
+	// AdvertMaxAge ignores a handshake advert older than this for UI and policy.
+	AdvertMaxAge string `toml:"advert_max_age"`
+	// DemoteTimeout bounds one yoke-initiated demotion RPC. Required whenever a
+	// demotion can be sent (hot and cold both configured).
+	DemoteTimeout string `toml:"demote_timeout"`
 }
 
 // Enabled reports whether any sleep tier is configured.
 func (c SandboxSleepConfig) Enabled() bool { return len(c.Tiers) > 0 }
+
+func (c SandboxSleepConfig) hasTier(t string) bool {
+	for _, x := range c.Tiers {
+		if x == t {
+			return true
+		}
+	}
+	return false
+}
 
 // ResumeTimeoutDuration parses ResumeTimeout. It returns 0 when sleep tiers are
 // disabled and an error when they are enabled and the value is missing or not a
@@ -701,6 +729,98 @@ func (c SandboxSleepConfig) ResumeTimeoutDuration() (time.Duration, error) {
 	return d, nil
 }
 
+// optionalSleepDuration parses an optional positive duration key. It returns 0
+// for an empty value and an error naming the key otherwise.
+func optionalSleepDuration(key, v string) (time.Duration, error) {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		return 0, fmt.Errorf("sandbox.sleep.%s %q: %w", key, v, err)
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("sandbox.sleep.%s %q must be a positive duration", key, v)
+	}
+	return d, nil
+}
+
+// ColdAfterDuration parses ColdAfter (0 when unset).
+func (c SandboxSleepConfig) ColdAfterDuration() (time.Duration, error) {
+	return optionalSleepDuration("cold_after", c.ColdAfter)
+}
+
+// AdvertMaxAgeDuration parses AdvertMaxAge (0 when unset).
+func (c SandboxSleepConfig) AdvertMaxAgeDuration() (time.Duration, error) {
+	return optionalSleepDuration("advert_max_age", c.AdvertMaxAge)
+}
+
+// DemoteTimeoutDuration parses DemoteTimeout (0 when unset).
+func (c SandboxSleepConfig) DemoteTimeoutDuration() (time.Duration, error) {
+	return optionalSleepDuration("demote_timeout", c.DemoteTimeout)
+}
+
+// HotMaxBytes parses HotMaxBytesPerNode (0 when unset).
+func (c SandboxSleepConfig) HotMaxBytes() (int64, error) {
+	v := strings.TrimSpace(c.HotMaxBytesPerNode)
+	if v == "" {
+		return 0, nil
+	}
+	n, err := ParseByteSize(v)
+	if err != nil {
+		return 0, fmt.Errorf("sandbox.sleep.hot_max_bytes_per_node %q: %w", v, err)
+	}
+	if n <= 0 {
+		return 0, fmt.Errorf("sandbox.sleep.hot_max_bytes_per_node %q must be positive", v)
+	}
+	return n, nil
+}
+
+// ParseByteSize parses a size string such as "16GiB", "512MiB" or "1073741824".
+// Binary suffixes (KiB, MiB, GiB, TiB) and decimal suffixes (KB, MB, GB, TB) are
+// accepted; a bare integer is bytes.
+func ParseByteSize(s string) (int64, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, fmt.Errorf("empty size")
+	}
+	units := []struct {
+		suffix string
+		mult   int64
+	}{
+		{"KiB", 1 << 10}, {"MiB", 1 << 20}, {"GiB", 1 << 30}, {"TiB", 1 << 40},
+		{"KB", 1000}, {"MB", 1000 * 1000}, {"GB", 1000 * 1000 * 1000}, {"TB", 1000 * 1000 * 1000 * 1000},
+		{"B", 1},
+	}
+	mult := int64(1)
+	num := s
+	for _, u := range units {
+		if strings.HasSuffix(s, u.suffix) {
+			mult = u.mult
+			num = strings.TrimSpace(strings.TrimSuffix(s, u.suffix))
+			break
+		}
+	}
+	if num == "" {
+		return 0, fmt.Errorf("missing number in size %q", s)
+	}
+	var n int64
+	for _, r := range num {
+		if r < '0' || r > '9' {
+			return 0, fmt.Errorf("size %q must be a whole number with an optional unit (B, KiB, MiB, GiB, TiB)", s)
+		}
+		if n > (1<<62)/10 {
+			return 0, fmt.Errorf("size %q is too large", s)
+		}
+		n = n*10 + int64(r-'0')
+	}
+	if n > (1<<62)/mult {
+		return 0, fmt.Errorf("size %q is too large", s)
+	}
+	return n * mult, nil
+}
+
 // supportedSleepTiers are the tiers this release can drive end to end. "warm"
 // is a known protocol tier but has no Zone 1 support yet (single-use restore and
 // clock verification), so configuring it fails closed.
@@ -708,10 +828,6 @@ var supportedSleepTiers = map[string]bool{
 	sandboxdriver.SleepTierHot:  true,
 	sandboxdriver.SleepTierCold: true,
 }
-
-// maxConfiguredSleepTiers is the number of tiers this release accepts: a single
-// target tier. A multi-tier ladder needs the demotion policy, which is not built.
-const maxConfiguredSleepTiers = 1
 
 // validateSleepTierList checks one configured tier list: known, supported,
 // unique, non-blank entries. field names the key in error messages.
@@ -741,11 +857,59 @@ func (c SandboxSleepConfig) Validate() error {
 	if err := validateSleepTierList("sandbox.sleep.tiers", c.Tiers); err != nil {
 		return err
 	}
-	if len(c.Tiers) > maxConfiguredSleepTiers {
-		return fmt.Errorf("sandbox.sleep.tiers: at most %d tier may be configured in this release, got %d (%v)", maxConfiguredSleepTiers, len(c.Tiers), c.Tiers)
+	for i := 1; i < len(c.Tiers); i++ {
+		if sandboxdriver.SleepTierRank(c.Tiers[i]) >= sandboxdriver.SleepTierRank(c.Tiers[i-1]) {
+			return fmt.Errorf("sandbox.sleep.tiers: tiers must be listed highest first (hot, then cold), got %v", c.Tiers)
+		}
 	}
 	if _, err := c.ResumeTimeoutDuration(); err != nil {
 		return err
+	}
+	coldAfter, err := c.ColdAfterDuration()
+	if err != nil {
+		return err
+	}
+	if _, err := c.AdvertMaxAgeDuration(); err != nil {
+		return err
+	}
+	demoteTimeout, err := c.DemoteTimeoutDuration()
+	if err != nil {
+		return err
+	}
+	hotBytes, err := c.HotMaxBytes()
+	if err != nil {
+		return err
+	}
+	if c.HotMaxPerNode < 0 {
+		return fmt.Errorf("sandbox.sleep.hot_max_per_node %d must not be negative", c.HotMaxPerNode)
+	}
+	if strings.TrimSpace(c.WarmAfter) != "" {
+		return fmt.Errorf("sandbox.sleep.warm_after is not supported by this release (the warm tier is not available)")
+	}
+	hasHot, hasCold := c.hasTier(sandboxdriver.SleepTierHot), c.hasTier(sandboxdriver.SleepTierCold)
+	if hasHot && hotBytes == 0 && c.HotMaxPerNode == 0 {
+		return fmt.Errorf("sandbox.sleep.tiers contains %q: set sandbox.sleep.hot_max_bytes_per_node or sandbox.sleep.hot_max_per_node (hot memory must be bounded)", sandboxdriver.SleepTierHot)
+	}
+	if !hasHot && (hotBytes != 0 || c.HotMaxPerNode != 0) {
+		return fmt.Errorf("sandbox.sleep.hot_max_bytes_per_node and hot_max_per_node require %q in sandbox.sleep.tiers", sandboxdriver.SleepTierHot)
+	}
+	if hasHot && hasCold {
+		if coldAfter == 0 {
+			return fmt.Errorf("sandbox.sleep.cold_after is required when %q follows %q", sandboxdriver.SleepTierCold, sandboxdriver.SleepTierHot)
+		}
+		if demoteTimeout == 0 {
+			return fmt.Errorf("sandbox.sleep.demote_timeout is required when a demotion can be sent (tiers %v)", c.Tiers)
+		}
+	} else {
+		if coldAfter != 0 {
+			return fmt.Errorf("sandbox.sleep.cold_after requires both %q and %q in sandbox.sleep.tiers", sandboxdriver.SleepTierHot, sandboxdriver.SleepTierCold)
+		}
+		if demoteTimeout != 0 {
+			return fmt.Errorf("sandbox.sleep.demote_timeout requires both %q and %q in sandbox.sleep.tiers", sandboxdriver.SleepTierHot, sandboxdriver.SleepTierCold)
+		}
+	}
+	if !c.Enabled() && strings.TrimSpace(c.AdvertMaxAge) != "" {
+		return fmt.Errorf("sandbox.sleep.advert_max_age requires sandbox.sleep.tiers")
 	}
 	return nil
 }

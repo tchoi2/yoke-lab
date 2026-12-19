@@ -275,3 +275,48 @@ func TestParseAuthModeValidation(t *testing.T) {
 		t.Fatalf("expected ErrInvalidSpec for oauth with opencode, got %v", err)
 	}
 }
+
+func TestParseSleepColdAfterValidationAndPresetsUnset(t *testing.T) {
+	validTOML := `api_version = "fabric.yoke/v1"
+kind = "AgentSpec"
+[metadata]
+name = "sleep-override"
+[execution.sleep]
+cold_after = "45m"
+`
+	sp, err := ParseBytes([]byte(validTOML), ".toml")
+	if err != nil {
+		t.Fatalf("ParseBytes(valid execution.sleep.cold_after): %v", err)
+	}
+	if sp.Execution.Sleep.ColdAfter != "45m" {
+		t.Fatalf("ColdAfter = %q, want 45m", sp.Execution.Sleep.ColdAfter)
+	}
+
+	jsonSpec := `{"api_version":"fabric.yoke/v1","kind":"AgentSpec","metadata":{"name":"sleep-json"},"execution":{"sleep":{"cold_after":"12m"}}}`
+	spJSON, err := ParseBytes([]byte(jsonSpec), ".json")
+	if err != nil {
+		t.Fatalf("ParseBytes(json execution.sleep.cold_after): %v", err)
+	}
+	if spJSON.Execution.Sleep.ColdAfter != "12m" {
+		t.Fatalf("json ColdAfter = %q, want 12m", spJSON.Execution.Sleep.ColdAfter)
+	}
+
+	for _, bad := range []string{"-5m", "soon"} {
+		raw := "api_version = \"fabric.yoke/v1\"\nkind = \"AgentSpec\"\n[metadata]\nname = \"bad-sleep\"\n[execution.sleep]\ncold_after = \"" + bad + "\"\n"
+		if _, err := ParseBytes([]byte(raw), ".toml"); !errors.Is(err, ErrInvalidSpec) {
+			t.Fatalf("cold_after=%q: expected ErrInvalidSpec, got %v", bad, err)
+		}
+	}
+
+	// Built-in presets must never set execution.sleep.cold_after, so an operator's
+	// global [sandbox.sleep].cold_after applies to preset-pinned agents.
+	for _, p := range builtinPresets {
+		parsed, err := ParseBytes([]byte(p.toml), ".toml")
+		if err != nil {
+			t.Fatalf("builtin preset %q failed to parse: %v", p.name, err)
+		}
+		if parsed.Execution.Sleep.ColdAfter != "" {
+			t.Fatalf("builtin preset %q sets execution.sleep.cold_after = %q; presets must leave it unset", p.name, parsed.Execution.Sleep.ColdAfter)
+		}
+	}
+}

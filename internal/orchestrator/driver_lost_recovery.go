@@ -309,7 +309,10 @@ func (o *Orchestrator) recoverDriverLostSnapshot(ctx context.Context, agentID st
 	finished, cleared := o.recoverDriverLostSnapshotLocked(ctx, fence, agentID)
 	agentMu.Unlock()
 	if cleared {
-		// Hand the (now verified) sandbox to the normal idle-sleep path.
+		// Hand the (now verified) sandbox to the normal idle-sleep path. When
+		// tiered sleep admits hot optimistically, suspendRemoteLadder runs the
+		// asynchronous post-suspend hot-cap pass immediately after committing
+		// hot so any transient cap+1 is evicted without blocking recovery.
 		_ = o.sleepIdleAgent(context.Background(), fence, agentID, o.now())
 	}
 	return finished

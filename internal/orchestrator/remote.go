@@ -633,6 +633,9 @@ func (o *Orchestrator) watchDriverState(entry *remoteDriverEntry, ch <-chan remo
 }
 
 func (o *Orchestrator) handleRemoteStateEvent(entry *remoteDriverEntry, ev remote.StateEvent) {
+	if o.sleepNoticeRelevant(ev) {
+		o.enqueueSleepNotice(entry, ev)
+	}
 	if ev.Source == "driver_lost" {
 		o.markRemoteDriverUnavailable(entry, firstNonEmpty(ev.Detail, remote.ErrDriverLost.Error()))
 		if strings.TrimSpace(ev.SandboxID) == "" {
@@ -2656,12 +2659,12 @@ func (o *Orchestrator) sleepIdleRemoteAgent(
 		}
 		entry.mu.Unlock()
 
-		if tier := o.remoteSleepTier(entry); supportsSuspend && tier != "" && !untrustedSleep {
+		if tier := o.sleepEntryTier(agt, entry); supportsSuspend && tier != "" && !untrustedSleep {
 			// Tiered suspend: record the generation (and the hot hold) in the same
 			// fenced write that marks the binding suspended. Unsupported tier,
 			// limit, any other error, or an unrecordable generation falls through
 			// to today's destroy below (a verified snapshot exists).
-			if handled, terr := o.suspendRemoteTiered(ctx, fence, agt, env, entry, live, liveSbID, liveRef, tier, now); handled {
+			if handled, terr := o.suspendRemoteLadder(ctx, fence, agt, env, entry, live, liveSbID, liveRef, tier, now); handled {
 				return terr
 			}
 		} else if supportsSuspend && !o.sleepEnabledFor(entry) && !untrustedSleep {

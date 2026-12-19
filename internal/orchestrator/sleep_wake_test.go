@@ -107,10 +107,14 @@ func TestWakeNoticeWordings(t *testing.T) {
 	if !strings.HasPrefix(fb, buildWakeNotice([]string{"node_modules"}, true)) || !strings.HasSuffix(fb, "(state_corrupt).") {
 		t.Fatalf("fallback notice = %q", fb)
 	}
+	fbRec := buildFallbackWakeNotice([]string{"node_modules"}, true, FallbackRecordFailed)
+	if !strings.HasPrefix(fbRec, buildWakeNotice([]string{"node_modules"}, true)) || !strings.HasSuffix(fbRec, "(record_failed).") {
+		t.Fatalf("record_failed notice = %q", fbRec)
+	}
 	if got := buildFallbackWakeNotice(nil, false, ""); got != buildWakeNotice(nil, false) {
 		t.Fatalf("no-tier recreated notice changed: %q", got)
 	}
-	for _, n := range []string{cold, buildColdWakeNotice(true), fb} {
+	for _, n := range []string{cold, buildColdWakeNotice(true), fb, fbRec} {
 		for i := 0; i < len(n); i++ {
 			if n[i] > 0x7e || (n[i] < 0x20 && n[i] != '\n') {
 				t.Fatalf("notice not ASCII: %q", n)
@@ -147,6 +151,7 @@ func TestValidateSleepTierConfig(t *testing.T) {
 		{nil, 0, nil},
 		{[]string{"hot"}, time.Second, nil},
 		{[]string{"cold"}, time.Second, []RemoteDriverConfig{{Name: "a", SleepTiers: []string{"cold"}}}},
+		{[]string{"hot", "cold"}, time.Second, nil},
 	}
 	for i, c := range ok {
 		if err := validateSleepTierConfig(c.tiers, c.to, c.drv); err != nil {
@@ -160,7 +165,7 @@ func TestValidateSleepTierConfig(t *testing.T) {
 	}{
 		{[]string{"warm"}, time.Second, nil},
 		{[]string{"lukewarm"}, time.Second, nil},
-		{[]string{"hot", "cold"}, time.Second, nil},
+		{[]string{"cold", "hot"}, time.Second, nil},
 		{[]string{"hot", "hot"}, time.Second, nil},
 		{[]string{"hot"}, 0, nil},
 		{[]string{"hot"}, time.Second, []RemoteDriverConfig{{Name: "a", SleepTiers: []string{"cold"}}}},

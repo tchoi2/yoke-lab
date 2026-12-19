@@ -191,14 +191,15 @@ func TestOpenRPCSleepTierSchemas(t *testing.T) {
 
 	// Additive v1: every sleep-tier field is optional on every existing schema.
 	optional := map[string][]string{
-		"Capabilities":       {"sleep_tiers"},
-		"SuspendSandboxReq":  {"tier"},
-		"SuspendSandboxResp": {"tier", "filesystem_generation_id", "held_memory_bytes", "held_disk_bytes", "placement_key", "standby_slots_free"},
-		"ResumeSandboxReq":   {"expected_filesystem_generation_id", "allow_fsck_recovery"},
-		"ResumeSandboxResp":  {"resumed_from_tier", "filesystem_generation_id", "recovered_from_unclean_shutdown", "clock_resynced", "clock_residual_skew_us", "placement_key", "standby_slot_used"},
-		"StatusSandboxResp":  {"tier", "filesystem_generation_id", "held_memory_bytes", "held_disk_bytes", "placement_key", "standby_slots_free", "demotion_state", "demotion_target_tier", "demotion_started_at"},
-		"ListedSandbox":      {"tier", "filesystem_generation_id", "held_memory_bytes", "held_disk_bytes", "placement_key", "standby_slots_free", "demotion_state", "demotion_target_tier", "demotion_started_at"},
-		"SandboxStateNotif":  {"tier", "filesystem_generation_id", "reason", "placement_key", "held_memory_bytes", "held_disk_bytes", "demotion_state", "demotion_target_tier", "demotion_started_at"},
+		"Capabilities":         {"sleep_tiers"},
+		"SleepTiersCapability": {"demote_without_resume", "demotion_fence", "fsck_recovery", "clock_resync", "reports_placement", "reports_held_cost"},
+		"SuspendSandboxReq":    {"tier", "expected_filesystem_generation_id"},
+		"SuspendSandboxResp":   {"tier", "filesystem_generation_id", "held_memory_bytes", "held_disk_bytes", "placement_key", "standby_slots_free"},
+		"ResumeSandboxReq":     {"expected_filesystem_generation_id", "allow_fsck_recovery"},
+		"ResumeSandboxResp":    {"resumed_from_tier", "filesystem_generation_id", "recovered_from_unclean_shutdown", "clock_resynced", "clock_residual_skew_us", "placement_key", "standby_slot_used"},
+		"StatusSandboxResp":    {"tier", "filesystem_generation_id", "held_memory_bytes", "held_disk_bytes", "placement_key", "standby_slots_free", "demotion_state", "demotion_target_tier", "demotion_started_at"},
+		"ListedSandbox":        {"tier", "filesystem_generation_id", "held_memory_bytes", "held_disk_bytes", "placement_key", "standby_slots_free", "demotion_state", "demotion_target_tier", "demotion_started_at"},
+		"SandboxStateNotif":    {"tier", "filesystem_generation_id", "reason", "placement_key", "held_memory_bytes", "held_disk_bytes", "demotion_state", "demotion_target_tier", "demotion_started_at"},
 	}
 	for schema, props := range optional {
 		sc, ok := schemas[schema]

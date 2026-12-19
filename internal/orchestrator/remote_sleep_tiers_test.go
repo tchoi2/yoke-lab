@@ -61,6 +61,7 @@ type sleepStack struct {
 	faultDir string
 	reqLog   string
 	agentID  string
+	specName string
 	ctx      context.Context
 }
 
@@ -69,6 +70,14 @@ type sleepStackCfg struct {
 	resumeTimeout time.Duration
 	driverArgs    []string // extra fake-driver args
 	driverTiers   string   // fake --sleep-tiers (default "hot,cold")
+
+	// Sleep ladder (P6).
+	coldAfter     time.Duration
+	hotMaxCount   int
+	hotMaxBytes   int64
+	demoteTimeout time.Duration
+	extraSpecs    map[string]string
+	leaseTTL      time.Duration
 }
 
 func newSleepStack(t *testing.T, name string, c sleepStackCfg) *sleepStack {
@@ -96,13 +105,15 @@ setup_timeout = "30s"
 `)
 	s := newSnapshotControlsStackOpts(t, name, specTOML, sleepProbe, true, snapshotStackOpts{
 		DriverArgs: args, SleepTiers: c.tiers, SleepResumeTimeout: c.resumeTimeout,
+		SleepColdAfter: c.coldAfter, SleepHotMaxCount: c.hotMaxCount, SleepHotMaxBytes: c.hotMaxBytes,
+		SleepDemoteTimeout: c.demoteTimeout, ExtraSpecs: c.extraSpecs, LeaseTTL: c.leaseTTL,
 	})
 	// Each sleep test runs several full turns on a shared, often heavily loaded
 	// host; the per-turn wait bounds a hang, not latency.
 	s.turnWait = 120 * time.Second
 	ctx, cancel := context.WithTimeout(context.Background(), 600*time.Second)
 	t.Cleanup(cancel)
-	return &sleepStack{snapshotControlsStack: s, faultDir: faultDir, reqLog: reqLog, agentID: "agt_" + name, ctx: ctx}
+	return &sleepStack{snapshotControlsStack: s, faultDir: faultDir, reqLog: reqLog, agentID: "agt_" + name, specName: name, ctx: ctx}
 }
 
 func (s *sleepStack) turn(t *testing.T, n int) probeOut {
@@ -1519,6 +1530,9 @@ func TestRemoteSleepFinishWakeFailureFallsBackAndPreservesTurnWork(t *testing.T)
 	}
 	if env2.SleepTier != "" || env2.FilesystemGenerationID != "" || env2.SnapshotPending || env2.State != "running" || env2.WorkLost {
 		t.Fatalf("after turn 2 env must be clean and unmarked: %+v", env2)
+	}
+	if w := s.wakeEvents(); len(w) == 0 || w[0]["wake_path"] != orchestrator.WakePathRehydrateFallback || w[0]["fallback_reason"] != orchestrator.FallbackRecordFailed {
+		t.Fatalf("failed FinishSleepWakeFenced wake events = %v, want rehydrate_fallback with fallback_reason=%q", w, orchestrator.FallbackRecordFailed)
 	}
 
 	p3 := s.turn(t, 3)

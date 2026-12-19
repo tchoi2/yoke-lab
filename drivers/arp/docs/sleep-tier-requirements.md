@@ -152,8 +152,9 @@ then `warm` through a new pod, then sub-second `warm` through standby slots.
   - A `cold` resume boots that disk on **any** eligible node; it does not need
     the original node.
   - Retire (`sandbox.destroy`) removes the durable disk and every older
-    generation left by demotion, and returns typed not-found once nothing
-    remains (proposal 6.4).
+    generation left by demotion, serializes behind any in-flight demotion so
+    teardown never races a demotion commit or leaks lower-tier artifacts, and
+    returns typed not-found once nothing remains (proposal 6.4).
 - **Acceptance criterion:** suspend **10** sandboxes to `cold`, permanently
   remove their node, resume all 10: **10 of 10** resume on another node;
   SHA-256 of every file in the workspace and of a 1 GiB marker file in `HOME`
@@ -454,7 +455,15 @@ then `warm` through a new pod, then sub-second `warm` through standby slots.
   (`memory_pressure` or `node_drain`). Never promote, never drop state on its
   own (proposal 3.4). A demotion commits only once the lower tier's data is
   durable (for `node_drain`, the `cold` upload inside the drain grace period,
-  P1.2); the notification follows that commit.
+  P1.2); the notification follows that commit. For `yoke`-initiated demotions
+  (advertising both `demote_without_resume: true` and `demotion_fence: true`),
+  `sandbox.suspend` accepts `expected_filesystem_generation_id` and must refuse
+  with `STATE_LOST` (`-32009`, with populated `data`) unless the sandbox is
+  currently `suspended` at that exact generation; in particular, a late
+  demotion arriving after a wake resumed the sandbox must never suspend the
+  running sandbox. Drivers must also serialize `sandbox.destroy` behind any
+  in-flight demotion so teardown never races a demotion commit or leaves
+  lower-tier artifacts behind.
 - **Acceptance criterion:** forced memory pressure and a node drain each
   demote **20** sandboxes: **20 of 20** notifications arrive within **1 s** of
   the demotion commit (the 1 s covers notification delivery only, not data
@@ -546,8 +555,8 @@ driver that omits them behaves as today. Line anchors are current
 
 | Surface | Today (`protocol.go`) | Delta | Required by |
 | --- | --- | --- | --- |
-| `driver.handshake` `Capabilities` | `suspend_resume` bool at `:391`; struct at `:383-398`; returned in `HandshakeResp` at `:437-447` | Set `suspend_resume: true`; add optional `sleep_tiers` object: `tiers[]` of `{ tier, resume_p50_ms, resume_p95_ms, suspend_p50_ms, held_memory_bytes_per_gib, held_disk_bytes_per_gib, survives, measured_at, sample_count }`, plus `standby: { slots_per_node, replenish_p50_ms }` on `warm`; and top-level `demote_without_resume`, `fsck_recovery`, `clock_resync` | P0.1a, P0.1b (`tiers`), P0.3 (`survives: "node_loss"` on `cold`), P0.4 (`clock_resync`), P0.7 (`fsck_recovery`), P1.1 (`standby`), P2.2 (`demote_without_resume`), P2.4 (latencies) |
-| `sandbox.suspend` request | `SuspendSandboxReq{sandbox_id}` at `:552-554`; method at `:57` | Add `tier` (`"hot"`, `"warm"`, `"cold"`; omitted = driver default). Unsupported tier: `-32002`, no substitution. Lower tier on a suspended sandbox = demotion | P0.1a, P0.1b, P0.3 |
+| `driver.handshake` `Capabilities` | `suspend_resume` bool at `:391`; struct at `:383-398`; returned in `HandshakeResp` at `:437-447` | Set `suspend_resume: true`; add optional `sleep_tiers` object: `tiers[]` of `{ tier, resume_p50_ms, resume_p95_ms, suspend_p50_ms, held_memory_bytes_per_gib, held_disk_bytes_per_gib, survives, measured_at, sample_count }`, plus `standby: { slots_per_node, replenish_p50_ms }` on `warm`; and top-level `demote_without_resume`, `demotion_fence`, `fsck_recovery`, `clock_resync` | P0.1a, P0.1b (`tiers`), P0.3 (`survives: "node_loss"` on `cold`), P0.4 (`clock_resync`), P0.7 (`fsck_recovery`), P1.1 (`standby`), P2.2 (`demote_without_resume`, `demotion_fence`), P2.4 (latencies) |
+| `sandbox.suspend` request | `SuspendSandboxReq{sandbox_id}` at `:552-554`; method at `:57` | Add `tier` (`"hot"`, `"warm"`, `"cold"`; omitted = driver default) and optional `expected_filesystem_generation_id` for fenced demotions. Unsupported tier: `-32002`, no substitution. Lower tier on a suspended sandbox = demotion; when `expected_filesystem_generation_id` is set (gated by `demotion_fence: true`), the driver must refuse with `STATE_LOST` (`-32009`, populated `data`) unless the sandbox is currently `suspended` at that exact generation (a late demotion must never suspend a running sandbox) | P0.1a, P0.1b, P0.3, P2.2 |
 | `sandbox.suspend` response | `SuspendSandboxResp{sandbox_id, state}` at `:557-560` | Add `tier` (must equal request), `filesystem_generation_id`, `held_memory_bytes`, `held_disk_bytes`, `placement_key`. Sent only after fsync | P0.1a, P0.1b, P0.2, P2.1 |
 | `sandbox.resume` request | `ResumeSandboxReq{sandbox_id}` at `:563-565`; method at `:58` | Add `expected_filesystem_generation_id`, `allow_fsck_recovery` (default `false`) | P0.2, P0.7, P0.8 |
 | `sandbox.resume` response | `ResumeSandboxResp{sandbox_id, state}` at `:568-571` | Add `resumed_from_tier` (never higher than requested), `filesystem_generation_id`, `recovered_from_unclean_shutdown` (default `false`) | P0.7, P2.2 |
@@ -556,7 +565,7 @@ driver that omits them behaves as today. Line anchors are current
 | `sandbox.state` notification | `NotifySandboxState` at `:114`; `SandboxStateNotif` at `:806-812` | On provider-initiated demotion add `tier`, `filesystem_generation_id`, `reason` (`memory_pressure` or `node_drain`) | P2.2 |
 | Error codes | `-32001`..`-32008` at `:135-142` (`-32002` not supported at `:136`, `-32006` limit exceeded at `:140`) | Add `STATE_LOST = -32009`, `STATE_CORRUPT = -32010`, `STATE_UNCLEAN = -32011`, each with a sentinel error and `data: { tier, filesystem_generation_id, detail }`. A resume of an already consumed `warm` generation returns `STATE_LOST`. `-32006` (`ErrLimitExceeded` at `:166`) on a `hot` suspend applies **only** when the node enforces a separate suspended-`hot` quota: `running` to `hot` allocates no new RAM, so with no such quota a `hot` suspend never returns `-32006` | P0.1a, P0.1b, P0.2, P0.7, P0.8 |
 | Lifecycle states | `StateSuspended` at `:123` | Unchanged | -- |
-| `sandbox.destroy` | `DestroySandboxReq` at `:518-524` | No shape change; contract: removes paused memory, node-local snapshots, durable disks, and all older generations | P0.3 |
+| `sandbox.destroy` | `DestroySandboxReq` at `:518-524` | No shape change; contract: serializes behind any in-flight demotion and removes paused memory, node-local snapshots, durable disks, and all older generations | P0.3, P2.2 |
 
 Items with **no wire delta**, delivered as behavior behind the fields above:
 P0.4 (gated by `clock_resync`), P0.5 and P0.6 (preconditions of advertising

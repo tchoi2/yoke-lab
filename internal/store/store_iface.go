@@ -128,6 +128,13 @@ type Store interface {
 	AbandonSleepGenerationsFenced(fence LeaderFence, envID string, now time.Time) error
 	ClearSleepStateFenced(fence LeaderFence, envID, wakePath string, now time.Time) error
 	RenewSleepHoldsFenced(fence LeaderFence, ttl time.Duration, now time.Time) (int, error)
+
+	// Sleep demotion (sleep_demotion.go).
+	ListSleepingEnvironments() ([]SleepingEnvironment, error)
+	SleepEnvironmentBySandbox(driverName, sandboxID string) (SleepingEnvironment, error)
+	SetSleepDemotionFenced(fence LeaderFence, envID, expectedGen, target, reason string, startedAt, now time.Time) error
+	ClearSleepDemotionFenced(fence LeaderFence, envID, expectedGen string, now time.Time) error
+	CommitSleepDemotionFenced(fence LeaderFence, envID, expectedGen string, gen SleepGeneration, upd SleepEnvUpdate, recordSuperseded bool, now time.Time) (SleepDemotionOutcome, int64, error)
 	RecordDriverRun(driverName, runID, origin string, now time.Time) error
 	ListDriverRuns(driverName string) ([]string, error)
 	ListReapableDriverRuns(driverName string) ([]string, error)

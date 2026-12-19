@@ -203,6 +203,7 @@ type StandbyAdvert struct {
 type SleepTiersCapability struct {
     Tiers               []SleepTierAdvert `json:"tiers"`
     DemoteWithoutResume bool              `json:"demote_without_resume,omitempty"`
+    DemotionFence       bool              `json:"demotion_fence,omitempty"`
     FSCKRecovery        bool              `json:"fsck_recovery,omitempty"`
     ClockResync         bool              `json:"clock_resync,omitempty"`
     ReportsPlacement    bool              `json:"reports_placement,omitempty"`
@@ -212,7 +213,8 @@ type SleepTiersCapability struct {
 //   SleepTiers *SleepTiersCapability `json:"sleep_tiers,omitempty"`
 
 // SuspendSandboxReq (pkg/sandboxdriver/protocol.go:552-554) gains:
-//   Tier string `json:"tier,omitempty"`
+//   Tier                           string `json:"tier,omitempty"`
+//   ExpectedFilesystemGenerationID string `json:"expected_filesystem_generation_id,omitempty"`
 // SuspendSandboxResp (pkg/sandboxdriver/protocol.go:557-560) gains:
 //   Tier, FilesystemGenerationID string; HeldMemoryBytes, HeldDiskBytes int64;
 //   PlacementKey string; StandbySlotsFree *int   (all omitempty)
@@ -344,7 +346,7 @@ Negative mutation flags for P3 (each makes the fake break one rule on purpose): 
 | `sleep_generation_monotonic` | any tier | Generations across 50 cycles are pairwise distinct. |
 | `sleep_stale_generation_refused` | any tier | Resume with a previous cycle's generation returns `STATE_LOST` with `data.filesystem_generation_id` set; the sandbox stays suspended at its current generation; a resume with the current one then succeeds. |
 | `sleep_state_errors_fail_loud` | `SleepFaultDir` set (fault-capable driver) | For `state_lost`, `state_corrupt`, `state_unclean`: matching typed error with populated `data`, never `running`; `STATE_UNCLEAN` without the opt-in leaves an `fs.manifest` hash of the workspace and `HOME` identical; with the opt-in (when `fsck_recovery`) answers recovered, new generation, `resumed_from_tier: cold`. |
-| `sleep_demotion` | `demote_without_resume` | `hot` to `cold` mints a new generation with new held values; promotion (`cold` to `hot` on a suspended sandbox) is refused. Without the capability: `-32002`. |
+| `sleep_demotion` | `demote_without_resume` | `hot` to `cold` mints a new generation with new held values; promotion (`cold` to `hot` on a suspended sandbox) is refused. When `demotion_fence` is also advertised, wrong-generation and running-sandbox demotions pinned with `expected_filesystem_generation_id` must return `STATE_LOST` without disturbing sandbox state. Without `demote_without_resume`: `-32002`. |
 | `sleep_state_notification` | `push_state` and `SleepFaultDir` | An injected `demote` arrives as `sandbox.state` with tier, generation, and `reason` within 1 s; the next resume returns that generation. |
 | `sleep_destroy_all_tiers` | any tier | Destroying a suspended sandbox at each tier, then `status` returns `-32003` and `list` omits it. |
 
@@ -550,7 +552,7 @@ S is still the source of truth (proposal I1): nothing in the frozen guest is pro
 | Modify | `internal/orchestrator/remote.go` | `sleepIdleRemoteAgent` asks the controller for the entry tier and runs the pre-`hot` cap check. |
 | Modify | `internal/orchestrator/auto_retry.go` | The existing global state subscription (`internal/orchestrator/auto_retry.go:610`) forwards demotion notifications to the controller. |
 | Modify | `internal/config/config.go` | Remaining `[sandbox.sleep]` keys and validation. |
-| Modify | `internal/spec/spec.go` | `LifecyclePolicy` (`internal/spec/spec.go:65-69`) gains `MinSleepTier`, `MaxSleepTier`; `SleepToHibernate` (`internal/spec/spec.go:67`) becomes the per-agent `cold_after` override. |
+| Modify | `internal/spec/spec.go` | `LifecyclePolicy` (`internal/spec/spec.go:65-77`) gains `MinSleepTier`, `MaxSleepTier`; `ExecutionContract` gains `SleepPolicy` (`execution.sleep.cold_after`) for the explicit per-agent `cold_after` override (built-in presets' `lifecycle.sleep_to_hibernate` is not reused). |
 | Modify | `docs/configuration.md` | Keys below. |
 
 **Config.**
@@ -571,20 +573,22 @@ Validation (fail closed): `hot` without any cap is rejected (no unbounded RAM); 
 **Schema (P6).** Added through the same idempotent alter list as P4, written only by the controller and the notification handler:
 
 ```sql
-ALTER TABLE environments ADD COLUMN demotion_state TEXT NOT NULL DEFAULT '';        -- '' | in_progress
+ALTER TABLE environments ADD COLUMN demotion_state TEXT NOT NULL DEFAULT '';              -- '' | in_progress
 ALTER TABLE environments ADD COLUMN demotion_target_tier TEXT NOT NULL DEFAULT '';
 ALTER TABLE environments ADD COLUMN demotion_started_at TEXT NOT NULL DEFAULT '';
+ALTER TABLE environments ADD COLUMN demotion_generation_id TEXT NOT NULL DEFAULT '';      -- binds marker to active generation
+ALTER TABLE environments ADD COLUMN demotion_in_progress_reason TEXT NOT NULL DEFAULT ''; -- keeps committed demotion_reason intact on clear
 ```
 
-**Controller.** One goroutine on the leader, ticking with the existing 5 s scheduler loop. For each suspended environment it computes the due tier from `tier_entered_at` and the ladder, clamped by spec pins and the effective tier set, and issues demotion (`sandbox.suspend` with the lower tier) only when the driver advertises `demote_without_resume`; otherwise it leaves the sandbox until the next wake (proposal 3.4). Per `placement_key` it keeps `sum(held_memory_bytes)` and the count over `hot` environments, rebuilt from the store on leader election. Before a `hot` suspend, and after any response or notification that pushes a key over its cap, it demotes `hot` environments on that key in LRU order (oldest `last_active_at` first, `min_sleep_tier = "hot"` last) until under the cap; a `-32006` refusal demotes one LRU environment and retries once, then the new one enters the next lower tier. A driver that does not report placement or held cost gets the count cap only, with every sandbox treated as sharing one key.
+**Controller.** One goroutine on the leader, ticking with the existing 5 s scheduler loop. For each suspended environment it computes the due tier from `tier_entered_at` and the ladder, clamped by spec pins and the effective tier set, and issues demotion (`sandbox.suspend` with the lower tier and `expected_filesystem_generation_id`) only when the driver advertises both `demote_without_resume` and `demotion_fence`; otherwise it leaves the sandbox until the next wake (proposal 3.4). Per `placement_key` it keeps `sum(held_memory_bytes)` and the count over `hot` environments, rebuilt from the store on leader election. On `hot` admission it never blocks the reconcile loop on a cold upload: a sandbox that alone fits the cap enters `hot` optimistically, and the post-suspend cap pass (plus each reconcile tick) asynchronously demotes `hot` environments on that key in LRU order (oldest `environments.suspended_at` first; agent rows do not carry a separate `last_active_at` column, and under uniform idle grace `suspended_at = last_active_at + idle_warm_grace`, with `min_sleep_tier = "hot"` last) until under the cap; a `-32006` refusal starts an asynchronous demotion of one LRU peer and immediately enters the next lower tier. A driver that does not report placement or held cost gets the count cap only, with every sandbox treated as sharing one key.
 
 **Race rules.** All controller actions take the per-agent lifecycle serialisation the wake path uses and the leader fence:
 
-- R1. A demotion and a wake for the same agent never interleave: whichever takes the agent first wins; the other re-reads and no-ops.
+- R1. A demotion and a wake for the same agent never interleave: whichever takes the agent first wins; the other re-reads and no-ops. On the wire, a demotion `sandbox.suspend` carries `expected_filesystem_generation_id` (gated on `demotion_fence`) so a late demotion arriving after a wake is refused with `STATE_LOST` rather than freezing a running sandbox; as belt and braces, a superseded demotion also polls `sandbox.status` and routes any suspended-but-recorded-running environment to recovery.
 - R2. A wake consumes the active generation (G3); a demotion response arriving after that consume is recorded as `superseded` and never becomes active.
-- R3. A provider `sandbox.state` demotion is applied through G6 only; one arriving after retire or after a consume is ignored and logged.
-- R4. Retire cancels pending controller work for the agent before destroying.
-- R5. **Demotion is never assumed instant.** A `yoke`-initiated demotion RPC runs off the scheduler loop with its own bound (`demote_timeout`, required when `demote_without_resume` is used), and the environment shows `demoting` (target tier, reason `policy` or `hot_cap`, started at) until the response commits a new generation. A provider `in_progress` notification sets the same fields with the provider's reason. Until a commit arrives, the expected generation stays the old one, the hot-cap accounting keeps counting the sandbox at its old tier, and a wake proceeds normally against the old generation: the driver's answer (old tier, target tier, or `STATE_LOST`) is classified by 2.3 like any other. A demotion RPC that times out records nothing new; the next `sandbox.status` decides (I6).
+- R3. A provider `sandbox.state` demotion is applied through G6 only; one arriving after retire or after a consume is ignored and logged. Note: commit lineage (a "demoted-from" generation ID) is not in the wire protocol; G6 relies on the current active generation plus strictly lower tier and a new generation ID.
+- R4. Retire cancels and waits (bounded to 5 s, logging a warning if the wait times out) for pending controller work for the agent before destroying; drivers must serialize `sandbox.destroy` behind any in-flight demotion.
+- R5. **Demotion is never assumed instant.** A `yoke`-initiated demotion RPC runs off the scheduler loop with its own bound (`demote_timeout`, required when `demote_without_resume` is used), and the environment shows `demoting` (target tier, in-progress reason `policy` or `hot_cap`, started at, bound to `demotion_generation_id`) until the response commits a new generation. A provider `in_progress` notification sets the same fields with the provider's reason (requiring a non-empty generation). Until a commit arrives, the expected generation stays the old one, the hot-cap accounting keeps counting the sandbox at its old tier, and a wake proceeds normally against the old generation: the driver's answer (old tier, target tier, or `STATE_LOST`) is classified by 2.3 like any other. Each `in_progress` marker carries a lease (`demotion_started_at + demote_timeout + grace`); after a timeout, crash, lost lock or stalled provider `in_progress`, yoke polls `sandbox.status` on leader acquire (skipping agents with a live run), on each tick and before starting a new demotion, adopting any committed lower tier through `CommitSleepDemotionFenced` (G1/G6), refreshing the marker stamped with yoke's time whenever the driver still reports `in_progress` for the same generation, or clearing the expired marker (I6).
 
 **Tests.** `TestSleepPolicyLadderOrder` (fake clock); `TestHotCapLRUKeepsMostRecentK`; `TestHotCapPinnedHotLast`; `TestHotCapLimitExceededRetryOnce`; `TestHotCapCountOnlyWithoutPlacement`; `TestNoDemotionWithoutCapability`; `TestProviderDemotionNotificationApplied`; `TestStaleDemotionNotificationIgnored` (G6); `TestProviderDemotionInProgressThenCommitted` (fake `demote` with `duration=30s` on a fake clock: environment shows `demoting` for the whole window, accounting unchanged until commit); `TestWakeDuringProviderDemotion` (both `--sleep-demote-resume-policy` values: `cold_wake` with the node-lost wording, or `rehydrate_fallback` with a notice); `TestYokeDemotionTimeoutRecordsNothing`; `TestDemotionVsWakeRace`, `TestDemotionVsRetireRace`, `TestNotificationVsWakeRace` (each 200 iterations with injected latency, `-race`); `TestSleepConfigValidationFailsClosed` (one row per rule). Mutation: dropping the LRU sort must fail `TestHotCapLRUKeepsMostRecentK`.
 

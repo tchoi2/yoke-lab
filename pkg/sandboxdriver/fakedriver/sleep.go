@@ -217,9 +217,10 @@ func validateSleepConfig(cfg *Config) error {
 		case cfg.SleepPlacementKeys != 0, cfg.SleepMemoryBytes != 0,
 			len(cfg.SleepResumeLatency) != 0, len(cfg.SleepSuspendLatency) != 0,
 			cfg.SleepDemoteWithoutResume, cfg.SleepFSCKRecovery,
-			cfg.SleepFaultDir != "", cfg.SleepStateDir != "", cfg.SleepDemoteResumePolicy != "",
+			cfg.SleepFaultDir != "", cfg.SleepStateDir != "", cfg.SleepDemoteResumePolicy != "", cfg.SleepHotLimit != 0,
 			cfg.FaultSubstituteTier, cfg.FaultReuseGeneration, cfg.FaultSilentFreshSandbox,
-			cfg.FaultRepairWithoutOptIn, cfg.FaultDestroyKeepsGeneration:
+			cfg.FaultRepairWithoutOptIn, cfg.FaultDestroyKeepsGeneration,
+			cfg.FaultDemoteIgnoresExpectedGeneration:
 			return errors.New("sleep options require sleep tiers (--sleep-tiers)")
 		}
 		return nil
@@ -275,6 +276,7 @@ func (d *Driver) sleepCapability() *sandboxdriver.SleepTiersCapability {
 	const gib = int64(1) << 30
 	capab := &sandboxdriver.SleepTiersCapability{
 		DemoteWithoutResume: d.cfg.SleepDemoteWithoutResume,
+		DemotionFence:       d.cfg.SleepDemotionFence,
 		FSCKRecovery:        d.cfg.SleepFSCKRecovery,
 		ClockResync:         d.cfg.SleepClockResync,
 		ReportsPlacement:    d.cfg.SleepPlacementKeys > 0,
@@ -691,9 +693,16 @@ func (d *Driver) sleepSuspend(ctx context.Context, sb *fakeSandbox, req sandboxd
 	sb.mu.Lock()
 	suspended := sb.state == sandboxdriver.StateSuspended
 	cur := sb.sleep.journal
+	lastGen := sb.sleep.lastGen
 	sb.mu.Unlock()
 	if suspended {
-		return d.suspendWhileSuspended(ctx, sb, req.Tier, tier, cur)
+		return d.suspendWhileSuspended(ctx, sb, req, tier, cur)
+	}
+	if req.ExpectedFilesystemGenerationID != "" && !d.cfg.FaultDemoteIgnoresExpectedGeneration {
+		return sandboxdriver.SuspendSandboxResp{}, stateErr(
+			sandboxdriver.ErrStateLost, "", lastGen,
+			fmt.Sprintf("sandbox is running, not suspended at expected generation %q", req.ExpectedFilesystemGenerationID),
+		)
 	}
 
 	_, crash := sb.takeFault(SleepFaultCrashMidSuspend)
@@ -708,6 +717,9 @@ func (d *Driver) sleepSuspend(ctx context.Context, sb *fakeSandbox, req sandboxd
 		} else {
 			effective = sandboxdriver.SleepTierHot
 		}
+	}
+	if effective == sandboxdriver.SleepTierHot && d.cfg.SleepHotLimit > 0 && d.heldHotCount() >= d.cfg.SleepHotLimit {
+		return sandboxdriver.SuspendSandboxResp{}, fmt.Errorf("%w: %d sandboxes already held hot", sandboxdriver.ErrLimitExceeded, d.cfg.SleepHotLimit)
 	}
 	if err := sleepWait(ctx, d.cfg.SleepSuspendLatency[effective]); err != nil {
 		return sandboxdriver.SuspendSandboxResp{}, err
@@ -818,11 +830,17 @@ func (d *Driver) killStopped(sb *fakeSandbox) {
 	}
 }
 
-func (d *Driver) suspendWhileSuspended(ctx context.Context, sb *fakeSandbox, reqTier, tier string, cur *sleepJournal) (sandboxdriver.SuspendSandboxResp, error) {
+func (d *Driver) suspendWhileSuspended(ctx context.Context, sb *fakeSandbox, req sandboxdriver.SuspendSandboxReq, tier string, cur *sleepJournal) (sandboxdriver.SuspendSandboxResp, error) {
 	if cur == nil {
 		return sandboxdriver.SuspendSandboxResp{}, stateErr(sandboxdriver.ErrStateLost, "", sb.sleep.lastGen, "no sealed state for suspended sandbox")
 	}
-	if reqTier == "" || sandboxdriver.SleepTierRank(tier) == sandboxdriver.SleepTierRank(cur.Tier) {
+	if req.ExpectedFilesystemGenerationID != "" && !d.cfg.FaultDemoteIgnoresExpectedGeneration && cur.Generation != req.ExpectedFilesystemGenerationID {
+		return sandboxdriver.SuspendSandboxResp{}, stateErr(
+			sandboxdriver.ErrStateLost, cur.Tier, cur.Generation,
+			fmt.Sprintf("expected generation %q does not match suspended generation %q", req.ExpectedFilesystemGenerationID, cur.Generation),
+		)
+	}
+	if req.Tier == "" || sandboxdriver.SleepTierRank(tier) == sandboxdriver.SleepTierRank(cur.Tier) {
 		return suspendResp(sb, cur, cur.Generation), nil
 	}
 	if sandboxdriver.SleepTierRank(tier) > sandboxdriver.SleepTierRank(cur.Tier) {
@@ -1357,4 +1375,23 @@ func parseSleepLatencies(raw string) (map[string]time.Duration, error) {
 		out[tier] = dur
 	}
 	return out, nil
+}
+
+// heldHotCount counts the sandboxes currently suspended and held at the hot tier.
+func (d *Driver) heldHotCount() int {
+	d.mu.Lock()
+	all := make([]*fakeSandbox, 0, len(d.sandboxes))
+	for _, sb := range d.sandboxes {
+		all = append(all, sb)
+	}
+	d.mu.Unlock()
+	n := 0
+	for _, sb := range all {
+		sb.mu.Lock()
+		if sb.state == sandboxdriver.StateSuspended && sb.sleep.journal != nil && sb.sleep.journal.Tier == sandboxdriver.SleepTierHot {
+			n++
+		}
+		sb.mu.Unlock()
+	}
+	return n
 }

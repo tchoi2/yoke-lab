@@ -56,6 +56,18 @@ type snapshotStackOpts struct {
 	SleepTiers         []string
 	SleepResumeTimeout time.Duration
 	DriverSleepTiers   []string
+
+	// Sleep ladder (P6).
+	SleepColdAfter     time.Duration
+	SleepHotMaxCount   int
+	SleepHotMaxBytes   int64
+	SleepDemoteTimeout time.Duration
+	// ExtraSpecs are additional committed specs, by file name (for example
+	// "pinned.toml"), next to the stack's main spec.
+	ExtraSpecs map[string]string
+	// LeaseTTL overrides the leader lease TTL (default 10 minutes) for tests that
+	// advance the fake clock a long way.
+	LeaseTTL time.Duration
 }
 
 func (s *snapshotControlsStack) eventsOfType(typ string) []adapter.Event {
@@ -95,7 +107,11 @@ func newSnapshotControlsStackOpts(t *testing.T, specName, specTOML, probe string
 
 	s := &snapshotControlsStack{bashOut: map[int]string{}, notices: map[int]int{}, noticeTexts: map[int][]string{}}
 	s.repo = initTestGitRepo(t)
-	specIdx := initCommittedSpecIndex(t, map[string]string{specName + ".toml": specTOML}, nil)
+	specFiles := map[string]string{specName + ".toml": specTOML}
+	for name, body := range opts.ExtraSpecs {
+		specFiles[name] = body
+	}
+	specIdx := initCommittedSpecIndex(t, specFiles, nil)
 
 	var clockMu sync.Mutex
 	cur := time.Now().UTC()
@@ -103,6 +119,10 @@ func newSnapshotControlsStackOpts(t *testing.T, specName, specTOML, probe string
 	s.adv = func(d time.Duration) { clockMu.Lock(); cur = cur.Add(d); clockMu.Unlock() }
 
 	var err error
+	leaseTTL := 10 * time.Minute
+	if opts.LeaseTTL > 0 {
+		leaseTTL = opts.LeaseTTL
+	}
 	s.dbPath = filepath.Join(tmp, "daemon.db")
 	s.ds, err = store.OpenDaemonStore(s.dbPath)
 	if err != nil {
@@ -174,10 +194,12 @@ func newSnapshotControlsStackOpts(t *testing.T, specName, specTOML, probe string
 	s.orch, err = orchestrator.New(orchestrator.Config{
 		Store: s.ds, Driver: orchestrator.NewLocalPlacementDriver(s.ds, tmp, adp), BundleStore: s.bs, SpecIndex: specIdx,
 		DefaultRemoteDriver: "cloud", RemoteIdleTimeout: 2 * time.Minute, MemoryRootDir: filepath.Join(tmp, "mem"),
-		Leader:             orchestrator.LeaderConfig{LeaseTTL: 10 * time.Minute, Now: s.clock},
+		Leader:             orchestrator.LeaderConfig{LeaseTTL: leaseTTL, Now: s.clock},
 		RemoteDrivers:      []orchestrator.RemoteDriverConfig{{Name: "cloud", Provider: s.prov, MinIsolation: "I3", SleepTiers: opts.DriverSleepTiers}},
 		SleepTiers:         opts.SleepTiers,
 		SleepResumeTimeout: opts.SleepResumeTimeout,
+		SleepColdAfter:     opts.SleepColdAfter, SleepHotMaxCount: opts.SleepHotMaxCount,
+		SleepHotMaxBytes: opts.SleepHotMaxBytes, SleepDemoteTimeout: opts.SleepDemoteTimeout,
 		EventSink: adapter.CallbackSink{OnEvent: func(ev adapter.Event) {
 			s.mu.Lock()
 			s.events = append(s.events, ev)

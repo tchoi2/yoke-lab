@@ -411,6 +411,16 @@ type Environment struct {
 	SleepSeq               int64  `json:"sleep_seq,omitempty"`
 	LastWakePath           string `json:"last_wake_path,omitempty"`
 	DemotionReason         string `json:"demotion_reason,omitempty"`
+	// DemotionState is "in_progress" while a demotion (yoke- or provider-initiated)
+	// is moving data; the recorded tier and generation stay unchanged until the
+	// commit. It only counts while DemotionGenerationID equals
+	// FilesystemGenerationID (generations are never reused, so a leftover marker
+	// from an earlier generation never reads as live); see Demoting.
+	DemotionState            string `json:"demotion_state,omitempty"`
+	DemotionTargetTier       string `json:"demotion_target_tier,omitempty"`
+	DemotionStartedAt        string `json:"demotion_started_at,omitempty"`
+	DemotionGenerationID     string `json:"demotion_generation_id,omitempty"`
+	DemotionInProgressReason string `json:"demotion_in_progress_reason,omitempty"`
 }
 
 // RemoteAgentEnvironment pairs a non-retired remote-placed Agent with its active Environment.

@@ -504,6 +504,11 @@ func migrateOrchestratorSchema(db *sql.DB) error {
 		`ALTER TABLE environments ADD COLUMN sleep_seq INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE environments ADD COLUMN last_wake_path TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE environments ADD COLUMN demotion_reason TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE environments ADD COLUMN demotion_state TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE environments ADD COLUMN demotion_target_tier TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE environments ADD COLUMN demotion_started_at TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE environments ADD COLUMN demotion_generation_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE environments ADD COLUMN demotion_in_progress_reason TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE inbox ADD COLUMN task_id TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE agent_holds ADD COLUMN wrapper_start_time INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE agent_holds ADD COLUMN child_start_time INTEGER NOT NULL DEFAULT 0`,
@@ -3360,7 +3365,8 @@ const environmentSelectCols = `
 	egress_profile, repo_ref, last_snapshot_id, last_promoted_snapshot_id, snapshot_pending, state, last_error,
 	work_lost, work_lost_kind, work_lost_summary, work_lost_at, created_at, updated_at,
 	sleep_tier, filesystem_generation_id, suspended_snapshot_id, suspended_at, tier_entered_at,
-	held_memory_bytes, held_disk_bytes, placement_key, sleep_seq, last_wake_path, demotion_reason`
+	held_memory_bytes, held_disk_bytes, placement_key, sleep_seq, last_wake_path, demotion_reason,
+	demotion_state, demotion_target_tier, demotion_started_at, demotion_generation_id, demotion_in_progress_reason`
 
 func scanEnvironment(scanner interface{ Scan(...any) error }) (Environment, error) {
 	var e Environment
@@ -3372,6 +3378,7 @@ func scanEnvironment(scanner interface{ Scan(...any) error }) (Environment, erro
 		&workLostInt, &e.WorkLostKind, &e.WorkLostSummary, &e.WorkLostAt, &e.CreatedAt, &e.UpdatedAt,
 		&e.SleepTier, &e.FilesystemGenerationID, &e.SuspendedSnapshotID, &e.SuspendedAt, &e.TierEnteredAt,
 		&e.HeldMemoryBytes, &e.HeldDiskBytes, &e.PlacementKey, &e.SleepSeq, &e.LastWakePath, &e.DemotionReason,
+		&e.DemotionState, &e.DemotionTargetTier, &e.DemotionStartedAt, &e.DemotionGenerationID, &e.DemotionInProgressReason,
 	)
 	if rootDevInt > 0 {
 		e.RootDev = uint64(rootDevInt)
@@ -3397,7 +3404,8 @@ func (d *DaemonStore) GetAgentEnvironment(agentID string) (Environment, error) {
 		       e.egress_profile, e.repo_ref, e.last_snapshot_id, e.last_promoted_snapshot_id, e.snapshot_pending, e.state, e.last_error,
 		       e.work_lost, e.work_lost_kind, e.work_lost_summary, e.work_lost_at, e.created_at, e.updated_at,
 		       e.sleep_tier, e.filesystem_generation_id, e.suspended_snapshot_id, e.suspended_at, e.tier_entered_at,
-		       e.held_memory_bytes, e.held_disk_bytes, e.placement_key, e.sleep_seq, e.last_wake_path, e.demotion_reason
+		       e.held_memory_bytes, e.held_disk_bytes, e.placement_key, e.sleep_seq, e.last_wake_path, e.demotion_reason,
+		       e.demotion_state, e.demotion_target_tier, e.demotion_started_at, e.demotion_generation_id, e.demotion_in_progress_reason
 		FROM workspace_mounts wm
 		JOIN environments e ON e.id = wm.environment_id
 		WHERE wm.agent_id = ? AND wm.active = 1
@@ -3699,7 +3707,8 @@ func (d *DaemonStore) ListRemoteAgentsForReconcile() ([]RemoteAgentEnvironment, 
 		       e.egress_profile, e.repo_ref, e.last_snapshot_id, e.last_promoted_snapshot_id, e.snapshot_pending, e.state, e.last_error,
 		       e.work_lost, e.work_lost_kind, e.work_lost_summary, e.work_lost_at, e.created_at, e.updated_at,
 		       e.sleep_tier, e.filesystem_generation_id, e.suspended_snapshot_id, e.suspended_at, e.tier_entered_at,
-		       e.held_memory_bytes, e.held_disk_bytes, e.placement_key, e.sleep_seq, e.last_wake_path, e.demotion_reason
+		       e.held_memory_bytes, e.held_disk_bytes, e.placement_key, e.sleep_seq, e.last_wake_path, e.demotion_reason,
+		       e.demotion_state, e.demotion_target_tier, e.demotion_started_at, e.demotion_generation_id, e.demotion_in_progress_reason
 		FROM agents a
 		JOIN workspace_mounts wm ON wm.agent_id = a.id AND wm.active = 1
 		JOIN environments e ON e.id = wm.environment_id
@@ -3733,7 +3742,8 @@ func (d *DaemonStore) ListRemoteEnvironmentsWithErrors() ([]RemoteAgentEnvironme
 		       e.egress_profile, e.repo_ref, e.last_snapshot_id, e.last_promoted_snapshot_id, e.snapshot_pending, e.state, e.last_error,
 		       e.work_lost, e.work_lost_kind, e.work_lost_summary, e.work_lost_at, e.created_at, e.updated_at,
 		       e.sleep_tier, e.filesystem_generation_id, e.suspended_snapshot_id, e.suspended_at, e.tier_entered_at,
-		       e.held_memory_bytes, e.held_disk_bytes, e.placement_key, e.sleep_seq, e.last_wake_path, e.demotion_reason
+		       e.held_memory_bytes, e.held_disk_bytes, e.placement_key, e.sleep_seq, e.last_wake_path, e.demotion_reason,
+		       e.demotion_state, e.demotion_target_tier, e.demotion_started_at, e.demotion_generation_id, e.demotion_in_progress_reason
 		FROM agents a
 		JOIN workspace_mounts wm ON wm.agent_id = a.id AND wm.active = 1
 		JOIN environments e ON e.id = wm.environment_id
@@ -3883,6 +3893,7 @@ func scanRemoteAgentEnvironments(rows *sql.Rows) ([]RemoteAgentEnvironment, erro
 			&workLostInt, &e.WorkLostKind, &e.WorkLostSummary, &e.WorkLostAt, &e.CreatedAt, &e.UpdatedAt,
 			&e.SleepTier, &e.FilesystemGenerationID, &e.SuspendedSnapshotID, &e.SuspendedAt, &e.TierEnteredAt,
 			&e.HeldMemoryBytes, &e.HeldDiskBytes, &e.PlacementKey, &e.SleepSeq, &e.LastWakePath, &e.DemotionReason,
+			&e.DemotionState, &e.DemotionTargetTier, &e.DemotionStartedAt, &e.DemotionGenerationID, &e.DemotionInProgressReason,
 		); err != nil {
 			return nil, err
 		}

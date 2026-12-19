@@ -88,7 +88,7 @@ var protocolMethods = []MethodSpec{
 	{
 		Name:       MethodSandboxSuspend,
 		Direction:  DirectionClientToServer,
-		Summary:    "Suspend a running sandbox.",
+		Summary:    "Suspend a running sandbox, or demote a suspended sandbox to a lower sleep tier.",
 		ParamsType: SuspendSandboxReq{},
 		ResultType: SuspendSandboxResp{},
 		Errors:     []string{"InvalidParams", "NotSupported", "NotFound", "StateLost", "LimitExceeded", "Internal"},

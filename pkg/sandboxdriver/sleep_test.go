@@ -29,7 +29,7 @@ func fullSleepCap() *sandboxdriver.SleepTiersCapability {
 			{Tier: "warm", Survives: sandboxdriver.SurvivesNodeReboot, Standby: &sandboxdriver.StandbyAdvert{SlotsPerNode: 4, ReplenishP50Ms: 3500}},
 			{Tier: "cold", Survives: sandboxdriver.SurvivesNodeLoss, HeldDiskBytesPerGiB: 1 << 20},
 		},
-		DemoteWithoutResume: true, FSCKRecovery: true, ClockResync: true, ReportsPlacement: true, ReportsHeldCost: true,
+		DemoteWithoutResume: true, DemotionFence: true, FSCKRecovery: true, ClockResync: true, ReportsPlacement: true, ReportsHeldCost: true,
 	}
 }
 
@@ -51,7 +51,7 @@ func roundTrip[T any](t *testing.T, in T) T {
 
 func TestSleepTierWireRoundTrip(t *testing.T) {
 	roundTrip(t, sandboxdriver.Capabilities{Exec: true, SuspendResume: true, SleepTiers: fullSleepCap()})
-	roundTrip(t, sandboxdriver.SuspendSandboxReq{SandboxID: "sb", Tier: "warm"})
+	roundTrip(t, sandboxdriver.SuspendSandboxReq{SandboxID: "sb", Tier: "warm", ExpectedFilesystemGenerationID: "g1"})
 	roundTrip(t, sandboxdriver.SuspendSandboxResp{SandboxID: "sb", State: "suspended", Tier: "hot", FilesystemGenerationID: "g1",
 		HeldMemoryBytes: 10, HeldDiskBytes: 20, PlacementKey: "node-a", StandbySlotsFree: intPtr(0)})
 	roundTrip(t, sandboxdriver.ResumeSandboxReq{SandboxID: "sb", ExpectedFilesystemGenerationID: "g1", AllowFSCKRecovery: true})
@@ -315,6 +315,7 @@ func TestValidateSuspendResumeResp(t *testing.T) {
 		{"negative standby", sandboxdriver.SuspendSandboxReq{Tier: "warm"}, func() sandboxdriver.SuspendSandboxResp { r := okSus; r.StandbySlotsFree = intPtr(-1); return r }(), false},
 		{"bad placement", sandboxdriver.SuspendSandboxReq{Tier: "warm"}, func() sandboxdriver.SuspendSandboxResp { r := okSus; r.PlacementKey = "a\x00b"; return r }(), false},
 		{"generation without tier bad", sandboxdriver.SuspendSandboxReq{}, sandboxdriver.SuspendSandboxResp{State: "suspended", FilesystemGenerationID: "a b"}, false},
+		{"bad expected generation in request", sandboxdriver.SuspendSandboxReq{Tier: "cold", ExpectedFilesystemGenerationID: "g 1"}, sandboxdriver.SuspendSandboxResp{State: "suspended", Tier: "cold", FilesystemGenerationID: "g2"}, false},
 	}
 	for _, c := range susCases {
 		if err := sandboxdriver.ValidateSuspendResp(c.req, c.resp); (err == nil) != c.ok {
@@ -401,6 +402,12 @@ func TestValidateSleepViews(t *testing.T) {
 			r.DemotionState = "in_progress"
 			r.DemotionTargetTier = "cold"
 		}), false},
+		{"in progress no generation", status(func(r *sandboxdriver.StatusSandboxResp) {
+			r.FilesystemGenerationID = ""
+			r.DemotionState = "in_progress"
+			r.DemotionTargetTier = "cold"
+			r.DemotionStartedAt = now
+		}), false},
 		{"committed target != tier", status(func(r *sandboxdriver.StatusSandboxResp) { r.DemotionState = "committed"; r.DemotionTargetTier = "cold" }), false},
 		{"committed no generation", status(func(r *sandboxdriver.StatusSandboxResp) {
 			r.FilesystemGenerationID = ""
@@ -437,6 +444,12 @@ func TestValidateSleepViews(t *testing.T) {
 func TestValidateRequestsBounds(t *testing.T) {
 	if err := sandboxdriver.ValidateSuspendReq(sandboxdriver.SuspendSandboxReq{Tier: "Hot"}); !errors.Is(err, sandboxdriver.ErrInvalidParams) {
 		t.Errorf("case-variant tier: %v", err)
+	}
+	if err := sandboxdriver.ValidateSuspendReq(sandboxdriver.SuspendSandboxReq{Tier: "cold", ExpectedFilesystemGenerationID: strings.Repeat("a", 257)}); !errors.Is(err, sandboxdriver.ErrInvalidParams) {
+		t.Errorf("oversized suspend expected generation: %v", err)
+	}
+	if err := sandboxdriver.ValidateSuspendReq(sandboxdriver.SuspendSandboxReq{Tier: "cold", ExpectedFilesystemGenerationID: "g 1"}); !errors.Is(err, sandboxdriver.ErrInvalidParams) {
+		t.Errorf("whitespace suspend expected generation: %v", err)
 	}
 	if err := sandboxdriver.ValidateResumeReq(sandboxdriver.ResumeSandboxReq{ExpectedFilesystemGenerationID: strings.Repeat("a", 257)}); !errors.Is(err, sandboxdriver.ErrInvalidParams) {
 		t.Errorf("oversized expected generation: %v", err)

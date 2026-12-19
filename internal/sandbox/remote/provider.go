@@ -128,6 +128,14 @@ type StateEvent struct {
 	HeldMemoryBytes        int64  `json:"held_memory_bytes,omitempty"`
 	HeldDiskBytes          int64  `json:"held_disk_bytes,omitempty"`
 	PlacementKey           string `json:"placement_key,omitempty"`
+
+	// Provider-initiated demotion progress (sandbox.state / sandbox.status): Reason
+	// is memory_pressure or node_drain; DemotionState is in_progress (tier and
+	// generation unchanged) or committed (new tier and generation).
+	Reason             string    `json:"reason,omitempty"`
+	DemotionState      string    `json:"demotion_state,omitempty"`
+	DemotionTargetTier string    `json:"demotion_target_tier,omitempty"`
+	DemotionStartedAt  time.Time `json:"demotion_started_at,omitempty,omitzero"`
 }
 
 // SandboxInstance summarizes a provisioned remote sandbox supervised by Provider.
@@ -1246,23 +1254,45 @@ func (p *Provider) SuspendSandboxTier(ctx context.Context, sandboxID, tier strin
 	if tier == "" || !sandboxdriver.IsValidSleepTier(tier) {
 		return sandboxdriver.SuspendSandboxResp{}, fmt.Errorf("suspend sandbox %q: invalid sleep tier %q: %w", sandboxID, tier, ErrInvalidParams)
 	}
+	return p.suspendSandboxWith(ctx, sandboxdriver.SuspendSandboxReq{SandboxID: sandboxID, Tier: tier})
+}
+
+// DemoteSandboxTier demotes an already-suspended sandbox into a lower sleep tier,
+// pinning expectedGen as expected_filesystem_generation_id so a late demotion
+// arriving after a wake resumed the sandbox is refused with ErrStateLost instead
+// of suspending the running sandbox.
+func (p *Provider) DemoteSandboxTier(ctx context.Context, sandboxID, tier, expectedGen string) (sandboxdriver.SuspendSandboxResp, error) {
+	if tier == "" || !sandboxdriver.IsValidSleepTier(tier) {
+		return sandboxdriver.SuspendSandboxResp{}, fmt.Errorf("demote sandbox %q: invalid sleep tier %q: %w", sandboxID, tier, ErrInvalidParams)
+	}
+	if strings.TrimSpace(expectedGen) == "" {
+		return sandboxdriver.SuspendSandboxResp{}, fmt.Errorf("demote sandbox %q: expected_filesystem_generation_id is required: %w", sandboxID, ErrInvalidParams)
+	}
+	return p.suspendSandboxWith(ctx, sandboxdriver.SuspendSandboxReq{
+		SandboxID:                      sandboxID,
+		Tier:                           tier,
+		ExpectedFilesystemGenerationID: expectedGen,
+	})
+}
+
+func (p *Provider) suspendSandboxWith(ctx context.Context, req sandboxdriver.SuspendSandboxReq) (sandboxdriver.SuspendSandboxResp, error) {
 	if err := p.checkHealthy(); err != nil {
 		return sandboxdriver.SuspendSandboxResp{}, err
 	}
 	p.mu.RLock()
 	cli := p.client
 	p.mu.RUnlock()
-	resp, err := cli.SuspendSandboxWith(ctx, sandboxdriver.SuspendSandboxReq{SandboxID: sandboxID, Tier: tier})
+	resp, err := cli.SuspendSandboxWith(ctx, req)
 	if err != nil {
 		return sandboxdriver.SuspendSandboxResp{}, err
 	}
 	now := time.Now().UTC()
 	if resp.State != sandboxdriver.StateSuspended {
-		errMsg := fmt.Sprintf("malformed suspend state %q for sandbox %q (expected %q)", resp.State, sandboxID, sandboxdriver.StateSuspended)
-		p.recordObservedState(sandboxID, sandboxdriver.StateUnknown, nil, errMsg, "lifecycle", now, true)
+		errMsg := fmt.Sprintf("malformed suspend state %q for sandbox %q (expected %q)", resp.State, req.SandboxID, sandboxdriver.StateSuspended)
+		p.recordObservedState(req.SandboxID, sandboxdriver.StateUnknown, nil, errMsg, "lifecycle", now, true)
 		return sandboxdriver.SuspendSandboxResp{}, errors.New(errMsg)
 	}
-	p.recordObservedState(sandboxID, resp.State, nil, "", "lifecycle", now, true)
+	p.recordObservedState(req.SandboxID, resp.State, nil, "", "lifecycle", now, true)
 	return resp, nil
 }
 
@@ -1457,6 +1487,10 @@ func (p *Provider) pollStatus(ctx context.Context, sandboxID, remoteRef, egressP
 		HeldMemoryBytes:        resp.HeldMemoryBytes,
 		HeldDiskBytes:          resp.HeldDiskBytes,
 		PlacementKey:           resp.PlacementKey,
+
+		DemotionState:      resp.DemotionState,
+		DemotionTargetTier: resp.DemotionTargetTier,
+		DemotionStartedAt:  resp.DemotionStartedAt,
 	}
 	p.recordObservedState(sandboxID, resp.State, resp.ExitCode, resp.Detail, "poll", obsAt, false)
 	return ev, nil
@@ -1820,6 +1854,11 @@ func (p *Provider) handlePushState(n sandboxdriver.SandboxStateNotif) {
 		ts.lastPushAt = time.Now()
 	}
 	shouldEmit := state == sandboxdriver.StateUnknown
+	// A demotion announcement carries the same state (suspended) as the suspend it
+	// follows; it must still reach subscribers (in_progress, then committed).
+	if state == sandboxdriver.StateSuspended && (n.DemotionState != "" || n.Reason != "") {
+		shouldEmit = true
+	}
 	ts.instance.State = state
 	if ts.lastEmitted != state {
 		ts.lastEmitted = state
@@ -1840,6 +1879,11 @@ func (p *Provider) handlePushState(n sandboxdriver.SandboxStateNotif) {
 			HeldMemoryBytes:        n.HeldMemoryBytes,
 			HeldDiskBytes:          n.HeldDiskBytes,
 			PlacementKey:           n.PlacementKey,
+
+			Reason:             n.Reason,
+			DemotionState:      n.DemotionState,
+			DemotionTargetTier: n.DemotionTargetTier,
+			DemotionStartedAt:  n.DemotionStartedAt,
 		})
 	}
 }

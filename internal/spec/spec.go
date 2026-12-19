@@ -66,6 +66,21 @@ type LifecyclePolicy struct {
 	IdleWarmGrace    string `toml:"idle_warm_grace" json:"idle_warm_grace,omitempty"`
 	SleepToHibernate string `toml:"sleep_to_hibernate" json:"sleep_to_hibernate,omitempty"`
 	WakeMode         string `toml:"wake_mode" json:"wake_mode,omitempty"`
+	// MinSleepTier pins the lowest tier the ladder may demote this agent to; it is
+	// also evicted last when a hot cap forces a demotion. MaxSleepTier caps the
+	// highest tier the agent may enter. Each is "", "hot" or "cold".
+	MinSleepTier string `toml:"min_sleep_tier" json:"min_sleep_tier,omitempty"`
+	MaxSleepTier string `toml:"max_sleep_tier" json:"max_sleep_tier,omitempty"`
+}
+
+// SleepPolicy declares explicit per-agent overrides for tiered remote sleep.
+// Built-in presets leave this unset so an operator's global [sandbox.sleep]
+// settings apply unless explicitly overridden on the agent spec.
+type SleepPolicy struct {
+	// ColdAfter overrides [sandbox.sleep].cold_after for this agent: how long
+	// its sandbox stays in hot before the ladder demotes it to cold. Empty or
+	// "0" inherits the global [sandbox.sleep].cold_after.
+	ColdAfter string `toml:"cold_after" json:"cold_after,omitempty"`
 }
 
 // BlockedRoutingPolicy declares how input, approval, and auth blockers route.
@@ -204,6 +219,7 @@ type ExecutionContract struct {
 	MaxFanout       FanoutLimits         `toml:"max_fanout" json:"max_fanout,omitempty"`
 	Budget          BudgetPolicy         `toml:"budget" json:"budget,omitempty"`
 	Lifecycle       LifecyclePolicy      `toml:"lifecycle" json:"lifecycle,omitempty"`
+	Sleep           SleepPolicy          `toml:"sleep" json:"sleep,omitempty"`
 	BlockedRouting  BlockedRoutingPolicy `toml:"blocked_routing" json:"blocked_routing,omitempty"`
 	ContextPolicy   ContextPolicy        `toml:"context_policy" json:"context_policy,omitempty"`
 	WorkspacePolicy WorkspacePolicy      `toml:"workspace_policy" json:"workspace_policy,omitempty"`
@@ -382,6 +398,12 @@ func (s AgentSpec) Validate() error {
 		return err
 	}
 	if err := validateOptionalDuration("execution.lifecycle.sleep_to_hibernate", exec.Lifecycle.SleepToHibernate); err != nil {
+		return err
+	}
+	if err := validateOptionalDuration("execution.sleep.cold_after", exec.Sleep.ColdAfter); err != nil {
+		return err
+	}
+	if err := validateSleepTierPins(exec.Lifecycle.MinSleepTier, exec.Lifecycle.MaxSleepTier); err != nil {
 		return err
 	}
 	if wm := strings.TrimSpace(exec.Lifecycle.WakeMode); wm != "" {
@@ -567,4 +589,35 @@ func NormalizeAuthMode(raw string) (string, error) {
 	default:
 		return "", fmt.Errorf("unsupported auth_mode %q (expected %q or %q)", raw, AuthModeAPIKey, AuthModeOAuth)
 	}
+}
+
+// sleepTierPinRank orders the pinnable sleep tiers (hot above cold).
+func sleepTierPinRank(t string) (int, bool) {
+	switch t {
+	case "":
+		return 0, true
+	case "cold":
+		return 1, true
+	case "hot":
+		return 3, true
+	default:
+		return 0, false
+	}
+}
+
+// validateSleepTierPins checks execution.lifecycle.min_sleep_tier and
+// max_sleep_tier: each is empty, "hot" or "cold", and min must not rank above max.
+func validateSleepTierPins(minTier, maxTier string) error {
+	minR, ok := sleepTierPinRank(minTier)
+	if !ok {
+		return fmt.Errorf("execution.lifecycle.min_sleep_tier %q must be \"hot\" or \"cold\": %w", minTier, ErrInvalidSpec)
+	}
+	maxR, ok := sleepTierPinRank(maxTier)
+	if !ok {
+		return fmt.Errorf("execution.lifecycle.max_sleep_tier %q must be \"hot\" or \"cold\": %w", maxTier, ErrInvalidSpec)
+	}
+	if minTier != "" && maxTier != "" && minR > maxR {
+		return fmt.Errorf("execution.lifecycle.min_sleep_tier %q ranks above max_sleep_tier %q: %w", minTier, maxTier, ErrInvalidSpec)
+	}
+	return nil
 }

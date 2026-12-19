@@ -50,6 +50,7 @@ const (
 	FallbackResumeError          = "resume_error"
 	FallbackUnexpectedState      = "unexpected_state"
 	FallbackUnrecordedGeneration = "unrecorded_generation"
+	FallbackRecordFailed         = "record_failed"
 )
 
 const (
@@ -217,6 +218,8 @@ func fallbackReasonLine(reason string) string {
 		why = "resuming the sleeping sandbox timed out"
 	case FallbackTierNotAdvertised, FallbackTierUnsupported, FallbackTierPromoted:
 		why = "the driver could not resume the sleeping sandbox from a supported sleep tier"
+	case FallbackRecordFailed:
+		why = "the control plane could not persist the sleep wake record"
 	default:
 		why = "the sleeping sandbox could not be resumed safely"
 	}
@@ -247,7 +250,8 @@ func buildFallbackWakeNoticeMeta(snapshotIgnore []string, setupRan bool, reason 
 
 // validateSleepTierConfig fails closed on a sleep-tier configuration this
 // release cannot drive: unknown or unsupported tiers, duplicates, more than one
-// tier, a missing resume timeout, or a per-driver list that is not a subset.
+// tiers out of ladder order, a missing resume timeout, or a per-driver list that
+// is not a subset.
 func validateSleepTierConfig(tiers []string, resumeTimeout time.Duration, drivers []RemoteDriverConfig) error {
 	seen := map[string]bool{}
 	for _, t := range tiers {
@@ -259,8 +263,10 @@ func validateSleepTierConfig(tiers []string, resumeTimeout time.Duration, driver
 		}
 		seen[t] = true
 	}
-	if len(tiers) > 1 {
-		return fmt.Errorf("orchestrator: at most one sleep tier may be configured, got %v", tiers)
+	for i := 1; i < len(tiers); i++ {
+		if sandboxdriver.SleepTierRank(tiers[i]) >= sandboxdriver.SleepTierRank(tiers[i-1]) {
+			return fmt.Errorf("orchestrator: sleep tiers must be listed highest first, got %v", tiers)
+		}
 	}
 	if len(tiers) > 0 && resumeTimeout <= 0 {
 		return fmt.Errorf("orchestrator: sleep resume timeout must be positive when sleep tiers are configured")
@@ -388,7 +394,9 @@ func (o *Orchestrator) emitSleepEvent(typ string, agt store.Agent, payload map[s
 // path: unsupported tier, limit exceeded, any other suspend error, an invalid
 // response, a reused generation, or a refused hold. A verified snapshot exists
 // (I1), so destroying is always safe. A lost leader fence returns handled=true
-// with the error and touches nothing else.
+// with the error and touches nothing else. limited is true only when the driver
+// refused the tier with a limit error (the hot-cap ladder then demotes a peer and
+// retries once).
 func (o *Orchestrator) suspendRemoteTiered(
 	ctx context.Context,
 	fence store.LeaderFence,
@@ -398,7 +406,7 @@ func (o *Orchestrator) suspendRemoteTiered(
 	live *liveRemoteSandbox,
 	sandboxID, remoteRef, tier string,
 	now time.Time,
-) (bool, error) {
+) (handled, limited bool, err error) {
 	req := sandboxdriver.SuspendSandboxReq{SandboxID: sandboxID, Tier: tier}
 	resp, err := entry.cfg.Provider.SuspendSandboxTier(ctx, sandboxID, tier)
 	if err == nil {
@@ -414,7 +422,7 @@ func (o *Orchestrator) suspendRemoteTiered(
 			"sandbox_id": sandboxID, "sleep_tier": tier, "status": "failed", "error": err.Error(),
 			"not_supported": errors.Is(err, remote.ErrNotSupported) || errors.Is(err, sandboxdriver.ErrLimitExceeded),
 		})
-		return false, nil
+		return false, errors.Is(err, sandboxdriver.ErrLimitExceeded), nil
 	}
 
 	var hold *store.SleepHold
@@ -439,7 +447,7 @@ func (o *Orchestrator) suspendRemoteTiered(
 	if rerr != nil {
 		if errors.Is(rerr, store.ErrLeaseLost) {
 			o.checkLeaseLost(rerr)
-			return true, rerr
+			return true, false, rerr
 		}
 		// Reused generation (G1: treated as STATE_LOST), refused hold, or a store
 		// error: nothing was recorded, so the suspended sandbox is never adopted.
@@ -447,7 +455,7 @@ func (o *Orchestrator) suspendRemoteTiered(
 			"sandbox_id": sandboxID, "sleep_tier": tier, "status": "not_recorded", "error": rerr.Error(),
 			"filesystem_generation_id": resp.FilesystemGenerationID,
 		})
-		return false, nil
+		return false, false, nil
 	}
 
 	o.mu.Lock()
@@ -456,7 +464,7 @@ func (o *Orchestrator) suspendRemoteTiered(
 	}
 	o.mu.Unlock()
 	if terr := o.cfg.Store.TransitionAgentState(fence, agt.ID, store.AgentStateSleeping, "", nil, now); terr != nil {
-		return true, terr
+		return true, false, terr
 	}
 	o.emitSleepEvent(EventTypeRemoteSleepSuspend, agt, map[string]any{
 		"sandbox_id": sandboxID, "sleep_tier": resp.Tier, "status": "suspended",
@@ -466,7 +474,7 @@ func (o *Orchestrator) suspendRemoteTiered(
 	})
 	o.emitSleepLifecycle(agt.ID, PhaseSleeping, fmt.Sprintf("remote sandbox suspended at tier %s on idle timeout", resp.Tier),
 		store.AgentStateSleeping, "suspended", env.LastSnapshotID, sleepLifecycleFields{Tier: resp.Tier, Generation: resp.FilesystemGenerationID})
-	return true, nil
+	return true, false, nil
 }
 
 // sleepMutantFlags are mutation-check switches set only by tests (export_test.go).
@@ -476,6 +484,7 @@ type sleepMutantFlags struct {
 	skipGenerationCompare bool
 	skipStateMismatch     bool
 	clearOnFallback       bool // the pre-fix behaviour: clear the record before the destroy
+	noLRUSort             bool // P6: hot-cap eviction ignores LRU order
 
 	// Test-only crash points: a non-nil hook returning an error makes the
 	// operation stop there, as a daemon crash at that point would.
@@ -661,7 +670,7 @@ func (o *Orchestrator) tieredWake(
 		// fall back so the caller destroys and rehydrates before any turn runs.
 		fmt.Fprintf(os.Stderr, "yoke: WARNING: record clean sleep wake failed for agent %s (sandbox=%s generation=%s); falling back to rehydrate: %v\n",
 			agt.ID, sandboxID, gen.GenerationID, ferr)
-		out.decision = fallback(FallbackFence)
+		out.decision = fallback(FallbackRecordFailed)
 		return out, o.finishSleepFallback(fence, agt, env, sandboxID, out)
 	}
 	if uerr := o.cfg.Store.UpdateEnvironmentBindingFenced(fence, env.ID, sandboxID, remoteRef, "running", "", o.now()); uerr != nil {
@@ -669,6 +678,10 @@ func (o *Orchestrator) tieredWake(
 			o.checkLeaseLost(uerr)
 			return sleepWakeOutcome{}, uerr
 		}
+		// Non-lease binding update failures only warn: FinishSleepWakeFenced
+		// has already cleared the sleep marker (so turn-boundary snapshots will
+		// not be refused), the sandbox is already resumed and verified, and the
+		// running binding state is re-derived on the next turn.
 		fmt.Fprintf(os.Stderr, "yoke: WARNING: mark resumed environment running for agent %s (sandbox=%s): %v\n",
 			agt.ID, sandboxID, uerr)
 	}

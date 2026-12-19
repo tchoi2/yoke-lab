@@ -284,9 +284,16 @@
     },
     {
       "name": "sandbox.suspend",
-      "summary": "Suspend a running sandbox.",
+      "summary": "Suspend a running sandbox, or demote a suspended sandbox to a lower sleep tier.",
       "paramStructure": "by-name",
       "params": [
+        {
+          "name": "expected_filesystem_generation_id",
+          "schema": {
+            "description": "ExpectedFilesystemGenerationID, when set, fences a demotion request to a\nspecific suspended generation: the driver must refuse with STATE_LOST\nunless the sandbox is currently suspended at this exact generation (in\nparticular, a late demotion arriving after a wake resumed the sandbox must\nnever suspend the running sandbox).",
+            "type": "string"
+          }
+        },
         {
           "name": "sandbox_id",
           "required": true,
@@ -3078,6 +3085,10 @@
           "demote_without_resume": {
             "type": "boolean"
           },
+          "demotion_fence": {
+            "description": "DemotionFence reports that sandbox.suspend enforces\nexpected_filesystem_generation_id on demotion requests, refusing running\nor mismatched-generation sandboxes with STATE_LOST instead of suspending\nthem. Zone 1 requires both demote_without_resume and demotion_fence before\nissuing yoke-initiated demotions so older drivers that ignore unknown\nfields cannot freeze a woken sandbox.",
+            "type": "boolean"
+          },
           "fsck_recovery": {
             "type": "boolean"
           },
@@ -3299,6 +3310,10 @@
       "SuspendSandboxReq": {
         "description": "SuspendSandboxReq requests suspending a sandbox (sandbox.suspend).",
         "properties": {
+          "expected_filesystem_generation_id": {
+            "description": "ExpectedFilesystemGenerationID, when set, fences a demotion request to a\nspecific suspended generation: the driver must refuse with STATE_LOST\nunless the sandbox is currently suspended at this exact generation (in\nparticular, a late demotion arriving after a wake resumed the sandbox must\nnever suspend the running sandbox).",
+            "type": "string"
+          },
           "sandbox_id": {
             "type": "string"
           },
