@@ -7,6 +7,7 @@ import (
 
 	"github.com/tchoi2/yoke/internal/agentproc"
 	"github.com/tchoi2/yoke/internal/sandbox/bwrap"
+	"github.com/tchoi2/yoke/internal/testutil/testenv"
 )
 
 const (
@@ -38,8 +39,8 @@ func assertNoCanary(t *testing.T, where, dump string) {
 }
 
 func TestJailedLaunchDropsDaemonCanaries(t *testing.T) {
+	testenv.ClearClaudeGateway(t)
 	setCanaryDaemonEnv(t)
-	t.Setenv("ANTHROPIC_BASE_URL", "")
 	adp := newJailTestAdapter(t, testRealKey, nil, nil)
 
 	pj, err := adp.prepareJailedLaunch(t.TempDir(), "{}", map[string]string{"KEEP_ME": "explicit-intent"}, nil, "agt_1", "tok_1")
@@ -99,8 +100,8 @@ done`)
 }
 
 func TestJailedLaunchRefusesDaemonSecretUnderAnyVarName(t *testing.T) {
+	testenv.ClearClaudeGateway(t)
 	setCanaryDaemonEnv(t)
-	t.Setenv("ANTHROPIC_BASE_URL", "")
 	adp := newJailTestAdapter(t, testRealKey, nil, nil)
 
 	// Spec Policy.Env is explicit intent, but it may never smuggle a daemon secret.
@@ -117,6 +118,7 @@ func TestJailedLaunchRefusesDaemonSecretUnderAnyVarName(t *testing.T) {
 }
 
 func TestNonJailedHeadlessEnvBlocksConfiguredProviderKeyEnv(t *testing.T) {
+	testenv.ClearClaudeGateway(t)
 	setCanaryDaemonEnv(t)
 	env := strings.Join(buildHeadlessEnv(nil, nil, "agt", "tok"), "\n")
 	if strings.Contains(env, "CUSTOM_PROVIDER_KEY") || strings.Contains(env, canaryProviderKey) {

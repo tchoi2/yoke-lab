@@ -8,6 +8,7 @@ import (
 
 	"github.com/tchoi2/yoke/internal/agentproc"
 	"github.com/tchoi2/yoke/internal/sandbox"
+	"github.com/tchoi2/yoke/internal/testutil/testenv"
 )
 
 const (
@@ -59,6 +60,7 @@ func launchJailed(t *testing.T, extra map[string]string) (sandbox.LaunchSpec, er
 }
 
 func TestJailedLaunchDropsDaemonCanaries(t *testing.T) {
+	testenv.ClearOpenCodeHost(t)
 	setCanaryDaemonEnv(t)
 	spec, err := launchJailed(t, map[string]string{"KEEP_ME": "explicit-intent"})
 	if !errors.Is(err, errRecordedLaunch) {
@@ -85,6 +87,7 @@ func TestJailedLaunchDropsDaemonCanaries(t *testing.T) {
 // forwarded from the daemon env, but only in their own variable.
 func TestJailedLaunchOpencodeForwardsDocumentedProviderKeyOnly(t *testing.T) {
 	const openaiKey = "sk-openai-real-0123456789abcdef"
+	testenv.ClearOpenCodeHost(t)
 	setCanaryDaemonEnv(t, openaiKey)
 	t.Setenv("OPENAI_API_KEY", openaiKey)
 
@@ -113,6 +116,7 @@ func TestJailedLaunchOpencodeForwardsDocumentedProviderKeyOnly(t *testing.T) {
 // not the host's expected value for that variable, so it fails closed.
 func TestJailedLaunchOpencodeRefusesDifferentSecretInPassthroughVar(t *testing.T) {
 	const openaiKey = "sk-openai-real-0123456789abcdef"
+	testenv.ClearOpenCodeHost(t)
 	setCanaryDaemonEnv(t, openaiKey)
 	t.Setenv("OPENAI_API_KEY", openaiKey)
 
@@ -136,6 +140,7 @@ func TestJailedOpencodeKeyExemptionsComeFromHostEnvOnly(t *testing.T) {
 }
 
 func TestJailedLaunchRefusesNonPassthroughDaemonSecret(t *testing.T) {
+	testenv.ClearOpenCodeHost(t)
 	setCanaryDaemonEnv(t)
 	_, err := launchJailed(t, map[string]string{"FOO_MISC": canaryProviderKey})
 	if err == nil || errors.Is(err, errRecordedLaunch) {
@@ -147,6 +152,7 @@ func TestJailedLaunchRefusesNonPassthroughDaemonSecret(t *testing.T) {
 }
 
 func TestNonJailedHeadlessEnvBlocksConfiguredProviderKeyEnv(t *testing.T) {
+	testenv.ClearOpenCodeHost(t)
 	setCanaryDaemonEnv(t)
 	env, _, err := buildHeadlessEnv(nil, nil, t.TempDir(), "pw", "agt", "tok", false)
 	if err != nil {

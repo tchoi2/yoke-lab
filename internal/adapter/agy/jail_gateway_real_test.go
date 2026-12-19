@@ -170,12 +170,13 @@ func TestRealAgyLocalI2JailBrokerGatewayCredentialIsolation(t *testing.T) {
 			realKey := "sk-zone1-REAL-agy-" + tc.wire + "-key-never-in-jail-0123456789"
 			const staleKey = "stale-REAL-agy-env-key-never-in-jail-0123456789"
 			wantReply := "hello from the agy broker gateway " + tc.wire
-			// The daemon still exports a stale real AGY key and other gateway vars;
-			// none of them may cross (the [[providers]] key below is authoritative).
+			// Clear any ambient gateway/CA env vars (e.g. from a developer shell
+			// configured for an LLM gateway) before planting the test's own stale
+			// daemon gateway key and URL; none of them may cross (the [[providers]]
+			// key below is authoritative).
+			clearAgyHostEnv(t)
 			t.Setenv("AGY_LLM_GATEWAY_API_KEY", staleKey)
 			t.Setenv("AGY_LLM_GATEWAY_URL", "http://127.0.0.1:9")
-			t.Setenv("AGY_LLM_GATEWAY_WIRE_PROTOCOL", "")
-			t.Setenv("AGY_LLM_GATEWAY_MODELS", "")
 
 			srv, pool, seen := fakeAgyTLSGateway(t, wantReply)
 			upstream := srv.URL + tc.prefix

@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/tchoi2/yoke/internal/testutil/testenv"
 )
 
 func gwProv(kind, base, key string) ProviderConfig {
@@ -39,11 +41,11 @@ func TestGatewayCredentialForUpstream(t *testing.T) {
 }
 
 func TestGatewayCredentialForUpstreamEnvPerLaunch(t *testing.T) {
+	testenv.ClearProviderAndYokeConfig(t)
+	testenv.Unset(t, "MY_GW_KEY")
 	dir := t.TempDir()
 	t.Setenv("YOKE_CONFIG", filepath.Join(dir, "config.toml"))
 	t.Setenv("HOME", dir)
-	t.Setenv("ANTHROPIC_API_KEY", "")
-	t.Setenv("MY_GW_KEY", "")
 	toml := "[[providers]]\nname = \"gw\"\nkind = \"anthropic\"\nbase_url = \"https://gw.example.com/\"\napi_key_env = \"MY_GW_KEY\"\n"
 	if err := os.WriteFile(filepath.Join(dir, "config.toml"), []byte(toml), 0o600); err != nil {
 		t.Fatal(err)

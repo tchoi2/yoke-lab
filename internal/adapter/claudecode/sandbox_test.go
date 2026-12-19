@@ -18,6 +18,7 @@ import (
 	"github.com/tchoi2/yoke/internal/adapter"
 	"github.com/tchoi2/yoke/internal/sandbox/bwrap"
 	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/testutil/testenv"
 )
 
 func TestIsLocalUpstreamURLRejectsNonLoopbackHTTP(t *testing.T) {
@@ -102,10 +103,10 @@ func brokerStatus(t *testing.T, sock, raw string) (string, string) {
 }
 
 func TestPrepareJailedLaunchNeverPutsRealCredentialInJailEnv(t *testing.T) {
+	testenv.ClearClaudeGateway(t)
 	t.Setenv("ANTHROPIC_API_KEY", testRealKey)
 	t.Setenv("ANTHROPIC_AUTH_TOKEN", "auth-token-secret-xyz")
 	t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", "oauth-token-secret-xyz")
-	t.Setenv("ANTHROPIC_BASE_URL", "")
 	adp := newJailTestAdapter(t, testRealKey, nil, nil)
 
 	pj, err := adp.prepareJailedLaunch(t.TempDir(), "{}", map[string]string{
@@ -143,7 +144,7 @@ func TestPrepareJailedLaunchNeverPutsRealCredentialInJailEnv(t *testing.T) {
 }
 
 func TestPrepareJailedLaunchModelHostNotConnectable(t *testing.T) {
-	t.Setenv("ANTHROPIC_BASE_URL", "")
+	testenv.ClearClaudeGateway(t)
 	// Operator allowlist even names the default API host; it must still be refused.
 	adp := newJailTestAdapter(t, testRealKey, nil, []string{"api.anthropic.com", "example.org"})
 	pj, err := adp.prepareJailedLaunch(t.TempDir(), "{}", nil, nil, "agt_1", "tok_1")
@@ -177,6 +178,7 @@ func TestPrepareJailedLaunchSpecProviderBaseURLOverridesDaemonEnv(t *testing.T) 
 	pool := x509.NewCertPool()
 	pool.AddCert(specSrv.Certificate())
 
+	testenv.ClearClaudeGateway(t)
 	t.Setenv("ANTHROPIC_BASE_URL", daemonSrv.URL)
 	adp := newJailTestAdapter(t, testRealKey, pool, nil, true)
 	pj, err := adp.prepareJailedLaunch(t.TempDir(), "{}", map[string]string{
@@ -210,7 +212,7 @@ func TestPrepareJailedLaunchSpecProviderBaseURLOverridesDaemonEnv(t *testing.T) 
 }
 
 func TestPrepareJailedLaunchFailsClosed(t *testing.T) {
-	t.Setenv("ANTHROPIC_BASE_URL", "")
+	testenv.ClearClaudeGateway(t)
 	tmpBefore := globJailTmp(t)
 
 	cases := []struct {
@@ -259,6 +261,7 @@ func TestPrepareJailedLaunchLoopbackReplayWithoutCredential(t *testing.T) {
 		_, _ = io.WriteString(w, "{}")
 	}))
 	defer srv.Close()
+	testenv.ClearClaudeGateway(t)
 	t.Setenv("ANTHROPIC_BASE_URL", srv.URL)
 	adp := newJailTestAdapter(t, "", nil, nil)
 	pj, err := adp.prepareJailedLaunch(t.TempDir(), "{}", nil, nil, "agt_1", "tok_1")
@@ -315,8 +318,8 @@ func TestPrepareJailedLaunchLoopbackUpstreamNeverGetsRealKeyWithoutOptIn(t *test
 		_, _ = io.WriteString(w, "{}")
 	}))
 	defer srv.Close()
+	testenv.ClearClaudeGateway(t)
 	t.Setenv("ANTHROPIC_API_KEY", testRealKey)
-	t.Setenv("ANTHROPIC_BASE_URL", "")
 	raw := "POST /v1/messages HTTP/1.1\r\nHost: broker.yoke.internal:18080\r\nx-api-key: " + testPH + "\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
 
 	// Real key configured, loopback http upstream, no opt-in: upstream sees only the placeholder.
@@ -349,7 +352,7 @@ func TestPrepareJailedLaunchLoopbackUpstreamNeverGetsRealKeyWithoutOptIn(t *test
 }
 
 func TestPrepareJailedLaunchRejectsUnsafeUpstreamPaths(t *testing.T) {
-	t.Setenv("ANTHROPIC_BASE_URL", "")
+	testenv.ClearClaudeGateway(t)
 	adp := newJailTestAdapter(t, testRealKey, nil, nil)
 	for _, base := range []string{
 		"https://gw.example.test/a/../b",

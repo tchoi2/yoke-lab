@@ -799,6 +799,7 @@ func makeSelfSignedLoopbackCA(t *testing.T) (caPEMPath string, serverCert tls.Ce
 func TestFakeGatewayPlaceholderAuthCAAndEnvIsolation(t *testing.T) {
 	// 1. Deterministic env + settings verification with a stub binary (always runs in CI).
 	t.Run("env_and_ca_propagation_stub", func(t *testing.T) {
+		clearAgyHostEnv(t)
 		stub := filepath.Join(t.TempDir(), "fake-agy.sh")
 		envDump := filepath.Join(t.TempDir(), "env.txt")
 		script := fmt.Sprintf(`#!/bin/sh
@@ -849,29 +850,40 @@ printf '{"event":"result","result":{"conversation_id":"conv-stub-1","status":"SU
 			t.Fatal(err)
 		}
 		envStr := string(rawEnv)
+		envLines := strings.Split(envStr, "\n")
+		lineSet := make(map[string]bool, len(envLines))
+		for _, ln := range envLines {
+			lineSet[ln] = true
+		}
 		for _, want := range []string{
-			"AGY_CLI_DISABLE_AUTO_UPDATE=true\n",
-			"ANTIGRAVITY_SENTRY_SAMPLE_RATE=0\n",
-			"SSL_CERT_FILE=" + caFile + "\n",
-			"AGY_LLM_GATEWAY_CA_CERT=" + caFile + "\n",
-			"AGY_LLM_GATEWAY_API_KEY=yoke-placeholder\n",
+			"AGY_CLI_DISABLE_AUTO_UPDATE=true",
+			"ANTIGRAVITY_SENTRY_SAMPLE_RATE=0",
+			"SSL_CERT_FILE=" + caFile,
+			"AGY_LLM_GATEWAY_CA_CERT=" + caFile,
+			"AGY_LLM_GATEWAY_API_KEY=yoke-placeholder",
 		} {
-			if !strings.Contains(envStr, want) {
-				t.Errorf("missing expected env %q in:\n%s", strings.TrimSpace(want), envStr)
+			if !lineSet[want] {
+				t.Errorf("missing expected env %q in:\n%s", want, envStr)
 			}
 		}
 		for _, forbid := range []string{
 			"ANTIGRAVITY_OTEL_ENABLED=",
 			"ANTHROPIC_API_KEY=",
 		} {
-			if strings.Contains(envStr, forbid) {
-				t.Errorf("forbidden env %q leaked into agy process", forbid)
+			for _, ln := range envLines {
+				if strings.HasPrefix(ln, forbid) {
+					t.Errorf("forbidden env %q leaked into agy process", forbid)
+				}
 			}
+		}
+		if strings.Contains(envStr, "sk-ant-should-be-stripped") {
+			t.Errorf("stripped ANTHROPIC_API_KEY value leaked into agy process env")
 		}
 	})
 
 	// 2. Real agy binary against a local loopback HTTPS fake gateway with self-signed CA.
 	t.Run("real_agy_https_fake_gateway_auth_ca_no_egress", func(t *testing.T) {
+		clearAgyHostEnv(t)
 		agyBin, err := exec.LookPath("agy")
 		if err != nil {
 			t.Skip("agy binary not found on PATH; skipping real-binary fake-gateway test")
@@ -1141,6 +1153,7 @@ func TestScrubConversationDBPermissionsAndSchemaFailClosed(t *testing.T) {
 	})
 
 	t.Run("real_agy_conversation_db_matches_allowed_schema", func(t *testing.T) {
+		clearAgyHostEnv(t)
 		agyBin, err := exec.LookPath("agy")
 		if err != nil {
 			t.Skip("agy binary not found on PATH")

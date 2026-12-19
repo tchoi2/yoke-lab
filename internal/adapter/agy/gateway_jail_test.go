@@ -14,6 +14,7 @@ import (
 
 	"github.com/tchoi2/yoke/internal/adapter"
 	"github.com/tchoi2/yoke/internal/agentproc"
+	"github.com/tchoi2/yoke/internal/testutil/testenv"
 )
 
 const (
@@ -44,9 +45,7 @@ func withResolver(adp *Adapter, base, kind, key string, matched bool) *[]credCal
 
 func clearAgyHostEnv(t *testing.T) {
 	t.Helper()
-	for _, k := range []string{"AGY_LLM_GATEWAY_API_KEY", "AGY_LLM_GATEWAY_URL", "AGY_LLM_GATEWAY_WIRE_PROTOCOL", "AGY_LLM_GATEWAY_MODELS"} {
-		t.Setenv(k, "")
-	}
+	testenv.ClearAgyGateway(t)
 }
 
 func envDump(env map[string]string) string {
@@ -132,7 +131,7 @@ func TestJailedAgyGatewayKindFollowsWireProtocol(t *testing.T) {
 	for _, bad := range []string{"bogus", "gemini", "anthropic"} {
 		for _, src := range []string{"policy", "daemon"} {
 			pe := map[string]string{SpecProviderBaseURLEnv: "https://gw.example.com"}
-			t.Setenv("AGY_LLM_GATEWAY_WIRE_PROTOCOL", "")
+			testenv.Unset(t, "AGY_LLM_GATEWAY_WIRE_PROTOCOL")
 			if src == "policy" {
 				pe["AGY_LLM_GATEWAY_WIRE_PROTOCOL"] = bad
 			} else {
@@ -144,7 +143,7 @@ func TestJailedAgyGatewayKindFollowsWireProtocol(t *testing.T) {
 			}
 		}
 	}
-	t.Setenv("AGY_LLM_GATEWAY_WIRE_PROTOCOL", "")
+	testenv.Unset(t, "AGY_LLM_GATEWAY_WIRE_PROTOCOL")
 }
 
 // The architect's migration rule: a user who still exports a real
@@ -165,8 +164,12 @@ func TestJailedAgyRealGatewayKeyWithoutProviderFailsClosed(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			clearAgyHostEnv(t)
-			t.Setenv("AGY_LLM_GATEWAY_API_KEY", tc.hostKey)
-			t.Setenv("AGY_LLM_GATEWAY_URL", tc.url)
+			if tc.hostKey != "" {
+				t.Setenv("AGY_LLM_GATEWAY_API_KEY", tc.hostKey)
+			}
+			if tc.url != "" {
+				t.Setenv("AGY_LLM_GATEWAY_URL", tc.url)
+			}
 			adp := newCanaryAdapter(t)
 			withResolver(adp, "https://unrelated.example.com", "openai", testZone1Key, true)
 			pe := map[string]string{}

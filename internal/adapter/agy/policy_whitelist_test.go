@@ -309,6 +309,7 @@ func TestPreToolUseWriteGuard_FailClosedOnMalformedInputs(t *testing.T) {
 }
 
 func TestPreToolUseWriteGuard_RealAgyCrashingAndMissingHookBackstop(t *testing.T) {
+	clearAgyHostEnv(t)
 	realAgy := strings.TrimSpace(os.Getenv("YOKE_TEST_AGY"))
 	if realAgy == "" {
 		realAgy = strings.TrimSpace(os.Getenv("YOKE_TEST_AGY_BIN"))

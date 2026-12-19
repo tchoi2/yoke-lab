@@ -17,6 +17,7 @@ import (
 
 	"github.com/tchoi2/yoke/internal/config"
 	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/testutil/testenv"
 )
 
 func TestGeminiStreamRetryAndThoughtSignature(t *testing.T) {
@@ -88,9 +89,8 @@ func TestGeminiStreamRetryAndThoughtSignature(t *testing.T) {
 }
 
 func TestOpenAIVLLMRoutingAndDiscovery(t *testing.T) {
+	testenv.ClearProviderAndYokeConfig(t)
 	t.Setenv("YOKE_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
-	t.Setenv("GEMINI_API_KEY", "")
-	t.Setenv("GOOGLE_API_KEY", "")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/models":
@@ -349,7 +349,7 @@ func TestGeminiAuthHeaderModes(t *testing.T) {
 			defer srv.Close()
 
 			// 1. Streaming via Router (top-level gemini_auth)
-			cfg := config.Default()
+			cfg := isolatedConfig(t)
 			cfg.GeminiAPIKey = "k-secret"
 			cfg.GeminiBase = srv.URL
 			cfg.GeminiAuth = tc.authMode
@@ -367,7 +367,7 @@ func TestGeminiAuthHeaderModes(t *testing.T) {
 
 			// 2. Streaming via custom [[providers]] kind=gemini
 			streamAuthz, streamGoog = "", ""
-			cfgCustom := config.Default()
+			cfgCustom := isolatedConfig(t)
 			cfgCustom.Providers = []config.ProviderConfig{{
 				Name:    "gateway-gemini",
 				Kind:    "gemini",
@@ -411,13 +411,8 @@ func closedTestBaseURL(t *testing.T) string {
 
 func isolatedConfig(t *testing.T) config.Config {
 	t.Helper()
+	testenv.ClearProviderAndYokeConfig(t)
 	t.Setenv("YOKE_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
-	t.Setenv("YOKE_MODEL", "")
-	t.Setenv("GEMINI_API_KEY", "")
-	t.Setenv("GOOGLE_API_KEY", "")
-	t.Setenv("ANTHROPIC_API_KEY", "")
-	t.Setenv("OPENAI_API_KEY", "")
-	t.Setenv("LOCAL_API_KEY", "")
 
 	cfg := config.Default()
 	cfg.GeminiAPIKey = ""

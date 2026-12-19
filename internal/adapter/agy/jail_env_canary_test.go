@@ -66,6 +66,7 @@ func newCanaryAdapter(t *testing.T) *Adapter {
 }
 
 func TestJailedLaunchDropsDaemonCanaries(t *testing.T) {
+	clearAgyHostEnv(t)
 	setCanaryDaemonEnv(t)
 	adp := newCanaryAdapter(t)
 
@@ -135,6 +136,7 @@ func TestJailedLaunchDropsDaemonCanaries(t *testing.T) {
 }
 
 func TestJailedLaunchRefusesDaemonSecretUnderAnyVarName(t *testing.T) {
+	clearAgyHostEnv(t)
 	setCanaryDaemonEnv(t)
 	adp := newCanaryAdapter(t)
 
@@ -148,6 +150,7 @@ func TestJailedLaunchRefusesDaemonSecretUnderAnyVarName(t *testing.T) {
 }
 
 func TestNonJailedHeadlessEnvBlocksConfiguredProviderKeyEnv(t *testing.T) {
+	clearAgyHostEnv(t)
 	setCanaryDaemonEnv(t)
 	env := strings.Join(buildHeadlessEnv(nil, nil, "agt", "tok"), "\n")
 	if strings.Contains(env, "CUSTOM_PROVIDER_KEY") || strings.Contains(env, canaryProviderKey) {

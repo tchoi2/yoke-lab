@@ -81,6 +81,7 @@ func TestLocalAgyVersionAllowlistViaStubBinary(t *testing.T) {
 // launching agy. Resume across supported versions is safe only because the
 // audited DDL and protobuf tree are identical (see SupportedAgyVersions).
 func TestAgyRealBinaryCrossVersionGuardResume(t *testing.T) {
+	clearAgyHostEnv(t)
 	agyBin, err := exec.LookPath("agy")
 	if err != nil {
 		t.Skip("agy binary not found on PATH")
@@ -189,6 +190,7 @@ func TestAgyRealBinaryCrossVersionGuardResume(t *testing.T) {
 // directions. It needs two supported binaries: the host `agy` and a second one
 // named by YOKE_TEST_AGY_OTHER; it is skipped when the second is not provided.
 func TestAgyRealBinaryCrossBinaryResume(t *testing.T) {
+	clearAgyHostEnv(t)
 	hostBin, err := exec.LookPath("agy")
 	if err != nil {
 		t.Skip("agy binary not found on PATH")

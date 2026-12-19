@@ -21,6 +21,7 @@ import (
 	"github.com/tchoi2/yoke/internal/adapter"
 	"github.com/tchoi2/yoke/internal/sandbox/bwrap"
 	"github.com/tchoi2/yoke/internal/store"
+	"github.com/tchoi2/yoke/internal/testutil/testenv"
 	"github.com/tchoi2/yoke/internal/workspace"
 )
 
@@ -33,6 +34,9 @@ func TestMain(m *testing.M) {
 func maybeRunKill9Helper() {
 	if os.Getenv("YOKE_AGY_KILL9_HELPER") != "1" {
 		return
+	}
+	for _, k := range testenv.AgyGatewayVars {
+		_ = os.Unsetenv(k)
 	}
 	ws := os.Getenv("YOKE_AGY_KILL9_WS")
 	ledgerPath := os.Getenv("YOKE_AGY_KILL9_LEDGER")
@@ -90,6 +94,7 @@ func maybeRunKill9Helper() {
 }
 
 func TestPlanModeDeniesAllMutatingTools(t *testing.T) {
+	clearAgyHostEnv(t)
 	// Even with empty DisallowedTools, permission_mode = "plan" must compile
 	// explicit permissions.deny rules for every mutating agy tool.
 	raw, err := CompileSettingsJSON(adapter.PolicyProfile{
@@ -244,6 +249,7 @@ func TestPlanModeDeniesAllMutatingTools(t *testing.T) {
 }
 
 func TestSubagentInvocationMarksTurnCostUntracked(t *testing.T) {
+	clearAgyHostEnv(t)
 	stream := strings.Join([]string{
 		`{"event":"init","conversation_id":"conv-sub-1","init":{"model":"gemini-2.5-pro"}}`,
 		`{"event":"step_update","step_update":{"conversation_id":"conv-sub-1","step_index":1,"state":"DONE","step_type":"tool","tool_name":"define_subagent","tool_info":{"name":"define_subagent"}}}`,
@@ -403,6 +409,7 @@ func TestMaskWorkspaceExtensionSurfacesAndCleanup(t *testing.T) {
 // blocked by the jail's read-only extension masks (0 direct command markers,
 // 0 hook markers, and clean workspace after turn exit).
 func TestAgyBwrapExtensionMaskBlocksSameTurnSubagentReload(t *testing.T) {
+	clearAgyHostEnv(t)
 	agyBin, err := exec.LookPath("agy")
 	if err != nil {
 		t.Skip("agy binary not found on PATH")
@@ -716,6 +723,7 @@ func TestCompileToolWhitelistAndHomeLiteralDenies(t *testing.T) {
 //  3. Literal-dir HOME/.gemini write_file denial
 //  4. Read-only empty mask verification over $HOME/.gemini/antigravity-cli/worktrees
 func TestAgyBwrapNestedBranchSubagentAndMCPBlocked(t *testing.T) {
+	clearAgyHostEnv(t)
 	agyBin, err := exec.LookPath("agy")
 	if err != nil {
 		t.Skip("agy binary not found on PATH")
@@ -938,6 +946,7 @@ func TestAgyBwrapNestedBranchSubagentAndMCPBlocked(t *testing.T) {
 // startup recovery + the next turn succeed with zero manual cleanup and zero
 // leaked placeholders.
 func TestAgyBwrapPlaceholderLedgerKill9CrashRecovery(t *testing.T) {
+	clearAgyHostEnv(t)
 	agyBin, err := exec.LookPath("agy")
 	if err != nil {
 		t.Skip("agy binary not found on PATH")
@@ -1116,6 +1125,7 @@ func TestAgyBwrapPlaceholderLedgerKill9CrashRecovery(t *testing.T) {
 // and proves Turn 2 fails closed with workspace.ErrUntrustedHarnessConfig and
 // zero gateway requests (agy is never launched).
 func TestAgyRealBinaryConversationDBTamperBlocksTurn2(t *testing.T) {
+	clearAgyHostEnv(t)
 	agyBin, err := exec.LookPath("agy")
 	if err != nil {
 		t.Skip("agy binary not found on PATH")
@@ -1429,6 +1439,7 @@ func TestAgyRealBinaryConversationDBTamperBlocksTurn2(t *testing.T) {
 //   - Subsequent turn under the unchanged policy resumes the new conversation ID
 //     with the same per-conversation custom agent name and passes DB guard verification.
 func TestAgyRealBinaryPolicyChangeStartsFreshConversation(t *testing.T) {
+	clearAgyHostEnv(t)
 	agyBin, err := exec.LookPath("agy")
 	if err != nil {
 		t.Skip("agy binary not found on PATH")

@@ -21,6 +21,7 @@ import (
 // explicitly. After a real turn (run with exactly that argv) there must be no
 // cli-server.* publication file in the isolated HOME.
 func TestAgyRealBinaryHeadlessTurnStaysStandalone(t *testing.T) {
+	clearAgyHostEnv(t)
 	agyBin, err := exec.LookPath("agy")
 	if err != nil {
 		t.Skip("agy binary not found on PATH")

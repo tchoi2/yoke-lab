@@ -529,6 +529,7 @@ func TestVerifyTrajectoryMetadataBlob_RealFixtureAndStrictAllowlist(t *testing.T
 }
 
 func TestAgyVersionPinningFailsClosedOnMismatch(t *testing.T) {
+	clearAgyHostEnv(t)
 	for _, tc := range []struct {
 		in   string
 		want string
@@ -578,6 +579,7 @@ func TestAgyVersionPinningFailsClosedOnMismatch(t *testing.T) {
 }
 
 func TestAgyGuardMissingResetsConversationAndAgentIDMismatchFailsClosed(t *testing.T) {
+	clearAgyHostEnv(t)
 	stub := filepath.Join(t.TempDir(), "agy-stub-guard.sh")
 	script := `#!/bin/sh
 if [ "$1" = "--version" ]; then echo "1.5.32"; exit 0; fi

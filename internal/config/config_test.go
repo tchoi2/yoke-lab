@@ -7,9 +7,12 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/tchoi2/yoke/internal/testutil/testenv"
 )
 
 func TestLoadAndNormalize(t *testing.T) {
+	testenv.ClearProviderAndYokeConfig(t)
 	tmp := t.TempDir()
 	cfgFile := filepath.Join(tmp, "config.toml")
 	err := os.WriteFile(cfgFile, []byte(`
@@ -42,6 +45,7 @@ trusted_cidrs = ["192.168.1.0/24", "192.168.9.0/24"]
 }
 
 func TestRemoteServersAndYokeServerEnv(t *testing.T) {
+	testenv.ClearProviderAndYokeConfig(t)
 	dir := t.TempDir()
 	p := filepath.Join(dir, "config.toml")
 	if err := os.WriteFile(p, []byte(`
@@ -67,6 +71,7 @@ token_env = "DEVBOX_YOKE_TOKEN"
 }
 
 func TestGeminiAuthConfig(t *testing.T) {
+	testenv.ClearProviderAndYokeConfig(t)
 	dir := t.TempDir()
 	p := filepath.Join(dir, "config.toml")
 	if err := os.WriteFile(p, []byte(`
@@ -93,6 +98,7 @@ auth = "bearer"
 }
 
 func TestExternalHeartbeatTTLConfig(t *testing.T) {
+	testenv.ClearProviderAndYokeConfig(t)
 	def := Default()
 	if def.ExternalHeartbeatTTL != "5m" || def.ExternalHeartbeatTTLDuration().Seconds() != 300 {
 		t.Fatalf("default ExternalHeartbeatTTL=%q (%v), want 5m", def.ExternalHeartbeatTTL, def.ExternalHeartbeatTTLDuration())
@@ -122,6 +128,7 @@ func TestExternalHeartbeatTTLConfig(t *testing.T) {
 }
 
 func TestProviderDiscoverModelsConfig(t *testing.T) {
+	testenv.ClearProviderAndYokeConfig(t)
 	dir := t.TempDir()
 	p := filepath.Join(dir, "config.toml")
 	if err := os.WriteFile(p, []byte(`
@@ -196,12 +203,12 @@ discover_models = true
 }
 
 func TestViewProfilesDirConfig(t *testing.T) {
+	testenv.ClearProviderAndYokeConfig(t)
 	dir := t.TempDir()
 	p := filepath.Join(dir, "config.toml")
 	if err := os.WriteFile(p, []byte("model = \"gemini-4-neon\"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("YOKE_VIEW_PROFILES_DIR", "")
 
 	// Default resolves to <configDir>/views when unset in config.toml.
 	cfg, err := Load(p)
@@ -239,6 +246,7 @@ func TestViewProfilesDirConfig(t *testing.T) {
 }
 
 func TestSandboxConfigTOMLAndDefaults(t *testing.T) {
+	testenv.ClearProviderAndYokeConfig(t)
 	def := Default()
 	if def.Sandbox.IdleTimeout != "15m" {
 		t.Fatalf("default Sandbox.IdleTimeout=%q, want 15m", def.Sandbox.IdleTimeout)
@@ -603,6 +611,7 @@ func TestResolveDriverEnv(t *testing.T) {
 }
 
 func TestSandboxDriverAllowUnenforcedDeniedPathsTOML(t *testing.T) {
+	testenv.ClearProviderAndYokeConfig(t)
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.toml")
 	raw := `
@@ -640,6 +649,7 @@ allow_unenforced_denied_paths = true
 }
 
 func TestReadAuthTokenFileAndLoadFromEnv(t *testing.T) {
+	testenv.ClearProviderAndYokeConfig(t)
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.toml")
 	if err := os.WriteFile(cfgPath, []byte(""), 0o600); err != nil {
@@ -696,8 +706,8 @@ func TestReadAuthTokenFileAndLoadFromEnv(t *testing.T) {
 }
 
 func TestDefaultSocketPathIsolatedPerDataDir(t *testing.T) {
+	testenv.ClearProviderAndYokeConfig(t)
 	xdgRun := t.TempDir()
-	t.Setenv("YOKE_SOCKET", "")
 	t.Setenv("XDG_RUNTIME_DIR", xdgRun)
 
 	homeA := t.TempDir()
@@ -725,10 +735,8 @@ func TestDefaultSocketPathIsolatedPerDataDir(t *testing.T) {
 }
 
 func TestLoadIsolatesSocketFromEffectiveConfigDataDir(t *testing.T) {
+	testenv.ClearProviderAndYokeConfig(t)
 	xdgRun := t.TempDir()
-	t.Setenv("YOKE_SOCKET", "")
-	t.Setenv("YOKE_INGEST_SOCKET", "")
-	t.Setenv("YOKE_HOME", "")
 	t.Setenv("XDG_RUNTIME_DIR", xdgRun)
 
 	// 1. config.toml setting data_dir without socket_path MUST isolate SocketPath & IngestSocketPath
@@ -784,10 +792,8 @@ func TestLoadIsolatesSocketFromEffectiveConfigDataDir(t *testing.T) {
 }
 
 func TestLoadAbsolutizesRelativeDataDirAndYokeHome(t *testing.T) {
+	testenv.ClearProviderAndYokeConfig(t)
 	xdgRun := t.TempDir()
-	t.Setenv("YOKE_SOCKET", "")
-	t.Setenv("YOKE_INGEST_SOCKET", "")
-	t.Setenv("YOKE_HOME", "")
 	t.Setenv("XDG_RUNTIME_DIR", xdgRun)
 
 	workDir := t.TempDir()
@@ -859,6 +865,7 @@ func TestLoadAbsolutizesRelativeDataDirAndYokeHome(t *testing.T) {
 }
 
 func TestOrchestratorConfigDefaultsAndTOML(t *testing.T) {
+	testenv.ClearProviderAndYokeConfig(t)
 	def := Default()
 	if err := def.Orchestrator.Validate(); err != nil {
 		t.Fatalf("default Validate: %v", err)
@@ -950,6 +957,7 @@ func TestSandboxRequireModeRejectsUnknownValuesFailClosed(t *testing.T) {
 }
 
 func TestLoadSandboxRequireFromConfigTOML(t *testing.T) {
+	testenv.ClearProviderAndYokeConfig(t)
 	tmp := t.TempDir()
 	p := filepath.Join(tmp, "config.toml")
 	if err := os.WriteFile(p, []byte("data_dir = \""+tmp+"/data\"\n[sandbox]\nrequire = \"bwrap\"\n"), 0o600); err != nil {
