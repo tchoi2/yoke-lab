@@ -291,7 +291,9 @@ func (d *Driver) sleepCapability() *sandboxdriver.SleepTiersCapability {
 			adv.HeldMemoryBytesPerGiB = gib
 		case sandboxdriver.SleepTierCold:
 			adv.HeldDiskBytesPerGiB = gib
-			adv.Survives = sandboxdriver.SurvivesNodeReboot
+			// The fake's durable disk is the sandbox directory; it models a disk
+			// that outlives the node (the cold contract), not a node-local one.
+			adv.Survives = sandboxdriver.SurvivesNodeLoss
 		}
 		capab.Tiers = append(capab.Tiers, adv)
 	}

@@ -105,7 +105,7 @@ type Config struct {
 	FaultReuseGeneration        bool // A mint answers the previous generation again.
 	FaultSilentFreshSandbox     bool // Resume of lost state answers running with an empty sandbox.
 	FaultRepairWithoutOptIn     bool // An unclean resume repairs without allow_fsck_recovery.
-	FaultDestroyKeepsGeneration bool // Destroy leaves the sleep journal behind.
+	FaultDestroyKeepsGeneration bool // Destroy leaves the sleep journal and durable disk behind.
 }
 
 func defaultEgressProfiles() map[string][]string {
@@ -1050,9 +1050,12 @@ func (d *Driver) cleanupSandbox(sb *fakeSandbox) {
 	if d.sleepEnabled() {
 		sb.sleep.closeStop()
 		d.killStopped(sb)
-		if !d.cfg.FaultDestroyKeepsGeneration {
-			d.removeJournalFiles(sb.id)
+		if d.cfg.FaultDestroyKeepsGeneration {
+			// Mutation: leave the sleep journal and the durable disk behind, so a
+			// restarted driver resurrects the destroyed sandbox as suspended.
+			return
 		}
+		d.removeJournalFiles(sb.id)
 	}
 	_ = os.RemoveAll(sb.baseDir)
 }

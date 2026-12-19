@@ -45,6 +45,20 @@ type Config struct {
 	// advertises those capabilities. If empty, the suite uses the first profile
 	// advertised in HandshakeResp.EgressProfiles or falls back to "offline".
 	KnownEgressProfile string
+
+	// SleepFaultDir is the directory the driver reads one-shot sleep fault files
+	// from (<sandbox_id>.json). When set, the suite injects faults by writing
+	// there; when empty, the fault-driven sleep checks report skipped ("needs
+	// fault hook"). Only used when the driver advertises capabilities.sleep_tiers.
+	SleepFaultDir string
+	// SleepTiersRequired lists tiers the driver must advertise; the
+	// sleep_tiers_advertisement check fails if any is missing.
+	SleepTiersRequired []string
+	// ClockSleep and ClockBound are the suspended wait and the allowed guest
+	// clock error for the clock-step check that arrives with the warm tier. The
+	// hot and cold checks do not read them.
+	ClockSleep time.Duration
+	ClockBound time.Duration
 }
 
 // CheckResult records the outcome of one conformance check.
@@ -67,6 +81,16 @@ type Report struct {
 	Checks          []CheckResult `json:"checks"`
 	StartedAt       time.Time     `json:"started_at"`
 	FinishedAt      time.Time     `json:"finished_at"`
+
+	// sleepCaps is the sleep_tiers capability seen at handshake. It is nil for a
+	// driver that advertises no tiers, in which case the sleep-tier checks are
+	// not part of the run at all and the report is the legacy one.
+	sleepCaps *sandboxdriver.SleepTiersCapability
+}
+
+type checkFn struct {
+	name string
+	fn   func(context.Context, Config, *Report) (string, bool, error)
 }
 
 // Run executes the full yoke.sandbox.driver/v1 conformance suite against cfg.DriverBin.
@@ -98,10 +122,6 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	runCtx, cancel := context.WithTimeout(ctx, cfg.Timeout)
 	defer cancel()
 
-	type checkFn struct {
-		name string
-		fn   func(context.Context, Config, *Report) (string, bool, error)
-	}
 	checks := []checkFn{
 		{"handshake_version_compatibility", checkHandshakeVersionCompatibility},
 		{"sandbox_lifecycle_and_isolation", checkSandboxLifecycleAndIsolation},
@@ -117,24 +137,37 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 
 	allPassed := true
 	var firstErr error
-	for _, chk := range checks {
-		cStart := time.Now()
-		detail, skipped, err := chk.fn(runCtx, cfg, &rep)
-		res := CheckResult{
-			Name:     chk.name,
-			Passed:   err == nil,
-			Skipped:  skipped,
-			Duration: time.Since(cStart),
-			Detail:   detail,
-		}
-		if err != nil {
-			res.Error = err.Error()
-			allPassed = false
-			if firstErr == nil {
-				firstErr = fmt.Errorf("conformance check %q failed: %w", chk.name, err)
+	runChecks := func(list []checkFn) {
+		for _, chk := range list {
+			cStart := time.Now()
+			detail, skipped, err := chk.fn(runCtx, cfg, &rep)
+			res := CheckResult{
+				Name:     chk.name,
+				Passed:   err == nil,
+				Skipped:  skipped,
+				Duration: time.Since(cStart),
+				Detail:   detail,
 			}
+			if err != nil {
+				res.Error = err.Error()
+				allPassed = false
+				if firstErr == nil {
+					firstErr = fmt.Errorf("conformance check %q failed: %w", chk.name, err)
+				}
+			}
+			rep.Checks = append(rep.Checks, res)
 		}
-		rep.Checks = append(rep.Checks, res)
+	}
+	runChecks(checks)
+	// The sleep-tier checks join the run only for a driver that advertised
+	// capabilities.sleep_tiers at handshake; every other driver's run and report
+	// are exactly the legacy ones.
+	if rep.sleepCaps != nil {
+		runChecks(sleepTierChecks())
+	} else if len(cfg.SleepTiersRequired) > 0 {
+		// A driver required to serve tiers must not pass by advertising none: the
+		// advertisement check records the failure.
+		runChecks(sleepTierChecks()[:1])
 	}
 
 	rep.Passed = allPassed
@@ -226,6 +259,7 @@ func checkHandshakeVersionCompatibility(ctx context.Context, cfg Config, rep *Re
 	rep.DriverVersion = hs.DriverVersion
 	rep.ProtocolVersion = hs.ProtocolVersion
 	rep.IsolationLevels = append([]string(nil), hs.IsolationLevels...)
+	rep.sleepCaps = hs.Capabilities.SleepTiers
 
 	// Mismatched protocol version MUST be rejected cleanly with ErrUnsupportedVersion.
 	if _, merr := c.HandshakeVersion(ctx, "yoke.sandbox.driver/v999"); !errors.Is(merr, sandboxdriver.ErrUnsupportedVersion) {

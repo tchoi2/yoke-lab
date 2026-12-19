@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -322,4 +323,273 @@ func TestConformanceSuiteWithCustomEgressProfiles(t *testing.T) {
 
 func writeTestFile(path, content string) error {
 	return os.WriteFile(path, []byte(content), 0o600)
+}
+
+// buildFakeDriver compiles the fake driver binary for a test.
+func buildFakeDriver(t *testing.T) string {
+	t.Helper()
+	bin := filepath.Join(t.TempDir(), "yoke-fake-sandbox-driver")
+	cmd := exec.Command("go", "build", "-o", bin, "../../../cmd/yoke-fake-sandbox-driver")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build fake driver binary: %v\n%s", err, string(out))
+	}
+	return bin
+}
+
+// sleepFakeConfig returns a conformance config for a fake driver serving hot and
+// cold with every optional sleep capability on, a persistent root (so a driver
+// restart sees earlier state) and a fault directory. extra driver flags (for
+// example a negative mutation flag) are appended.
+func sleepFakeConfig(t *testing.T, bin string, extra ...string) conformance.Config {
+	t.Helper()
+	dir := t.TempDir()
+	faultDir := filepath.Join(dir, "faults")
+	if err := os.MkdirAll(faultDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{
+		"--isolation", "I3,I4",
+		"--root", filepath.Join(dir, "root"),
+		"--sleep-tiers", "hot,cold",
+		"--sleep-placement-keys", "2",
+		"--sleep-memory-bytes", "1048576",
+		"--sleep-demote-without-resume",
+		"--sleep-fsck-recovery",
+		"--sleep-fault-dir", faultDir,
+	}
+	return conformance.Config{
+		DriverBin:         bin,
+		DriverArgs:        append(args, extra...),
+		ExpectedIsolation: "I4",
+		KeepaliveInterval: 100 * time.Millisecond,
+		Timeout:           90 * time.Second,
+		SleepFaultDir:     faultDir,
+	}
+}
+
+var legacyCheckNames = []string{
+	"handshake_version_compatibility",
+	"sandbox_lifecycle_and_isolation",
+	"c2_exec_fs_upload_download_pty",
+	"git_internals_download",
+	"stream_keepalive",
+	"secret_env_scrubbing",
+	"stream_resume",
+	"named_egress_profiles",
+	"egress_credential_injection",
+	"proc_spawn",
+}
+
+var sleepCheckNames = []string{
+	"sleep_tiers_advertisement",
+	"sleep_tier_round_trip",
+	"sleep_tier_unsupported_refused",
+	"sleep_generation_monotonic",
+	"sleep_stale_generation_refused",
+	"sleep_state_errors_fail_loud",
+	"sleep_demotion",
+	"sleep_state_notification",
+	"sleep_destroy_all_tiers",
+}
+
+func checksByName(rep conformance.Report) map[string]conformance.CheckResult {
+	m := make(map[string]conformance.CheckResult, len(rep.Checks))
+	for _, c := range rep.Checks {
+		m[c.Name] = c
+	}
+	return m
+}
+
+func TestConformanceSleepTiersHotColdAgainstFakeDriver(t *testing.T) {
+	bin := buildFakeDriver(t)
+	rep, err := conformance.Run(t.Context(), sleepFakeConfig(t, bin))
+	if err != nil || !rep.Passed {
+		t.Fatalf("expected the hot+cold fake to pass every check, err=%v rep=%+v", err, rep)
+	}
+	if want := len(legacyCheckNames) + len(sleepCheckNames); len(rep.Checks) != want {
+		t.Fatalf("expected %d checks, got %d: %+v", want, len(rep.Checks), rep.Checks)
+	}
+	byName := checksByName(rep)
+	for _, name := range sleepCheckNames {
+		c, ok := byName[name]
+		if !ok {
+			t.Fatalf("report lacks check %s", name)
+		}
+		if !c.Passed || c.Skipped {
+			t.Errorf("check %s: want Passed=true Skipped=false, got %+v", name, c)
+		}
+		t.Logf("%s: %s", name, c.Detail)
+	}
+}
+
+func TestConformanceSleepTiersColdOnlyAndNoFaultHook(t *testing.T) {
+	bin := buildFakeDriver(t)
+	cfg := sleepFakeConfig(t, bin)
+	cfg.SleepFaultDir = "" // a driver without a fault hook
+	cfg.DriverArgs = append([]string(nil), cfg.DriverArgs...)
+	for i, a := range cfg.DriverArgs {
+		if a == "hot,cold" {
+			cfg.DriverArgs[i] = "cold"
+		}
+	}
+	cfg.SleepTiersRequired = []string{"cold"}
+	rep, err := conformance.Run(t.Context(), cfg)
+	if err != nil || !rep.Passed {
+		t.Fatalf("expected a cold-only fake to pass, err=%v rep=%+v", err, rep)
+	}
+	byName := checksByName(rep)
+	for _, name := range []string{"sleep_state_errors_fail_loud", "sleep_state_notification", "sleep_demotion"} {
+		if !byName[name].Skipped || !byName[name].Passed {
+			t.Errorf("check %s on a cold-only driver without a fault hook: want skipped, got %+v", name, byName[name])
+		}
+	}
+	if !strings.Contains(byName["sleep_state_errors_fail_loud"].Detail, "needs fault hook") {
+		t.Errorf("sleep_state_errors_fail_loud skip reason = %q", byName["sleep_state_errors_fail_loud"].Detail)
+	}
+	for _, name := range []string{"sleep_tier_round_trip", "sleep_tier_unsupported_refused", "sleep_generation_monotonic", "sleep_stale_generation_refused", "sleep_destroy_all_tiers"} {
+		if byName[name].Skipped || !byName[name].Passed {
+			t.Errorf("check %s: want it to run and pass, got %+v", name, byName[name])
+		}
+	}
+}
+
+func TestConformanceSleepTiersRequiredTierMissing(t *testing.T) {
+	bin := buildFakeDriver(t)
+	cfg := sleepFakeConfig(t, bin)
+	cfg.SleepTiersRequired = []string{"warm"}
+	rep, err := conformance.Run(t.Context(), cfg)
+	if err == nil || rep.Passed {
+		t.Fatalf("expected a missing required tier to fail, got err=%v passed=%v", err, rep.Passed)
+	}
+	if c := checksByName(rep)["sleep_tiers_advertisement"]; c.Passed || !strings.Contains(c.Error, `"warm"`) {
+		t.Fatalf("sleep_tiers_advertisement should fail naming warm, got %+v", c)
+	}
+}
+
+func TestConformanceSleepTiersHotWithoutClockResyncFails(t *testing.T) {
+	bin := buildFakeDriver(t)
+	rep, err := conformance.Run(t.Context(), sleepFakeConfig(t, bin, "--sleep-no-clock-resync"))
+	if err == nil || rep.Passed {
+		t.Fatalf("expected hot without clock_resync to fail, got err=%v passed=%v", err, rep.Passed)
+	}
+	if c := checksByName(rep)["sleep_tiers_advertisement"]; c.Passed || !strings.Contains(c.Error, "clock_resync") {
+		t.Fatalf("sleep_tiers_advertisement should fail on clock_resync, got %+v", c)
+	}
+}
+
+// TestConformanceSuiteTierlessFakeKeepsLegacyReport pins that a driver
+// advertising no tiers gets exactly the ten legacy checks and no sleep check.
+func TestConformanceSuiteTierlessFakeKeepsLegacyReport(t *testing.T) {
+	bin := buildFakeDriver(t)
+	rep, err := conformance.Run(t.Context(), conformance.Config{
+		DriverBin:         bin,
+		DriverArgs:        []string{"--isolation", "I3,I4"},
+		ExpectedIsolation: "I4",
+		KeepaliveInterval: 100 * time.Millisecond,
+		Timeout:           45 * time.Second,
+		// The fault directory is inert for a driver without tiers.
+		SleepFaultDir: t.TempDir(),
+	})
+	if err != nil || !rep.Passed {
+		t.Fatalf("tier-less fake should pass the legacy suite, err=%v rep=%+v", err, rep)
+	}
+	if len(rep.Checks) != len(legacyCheckNames) {
+		t.Fatalf("want exactly %d legacy checks, got %d: %+v", len(legacyCheckNames), len(rep.Checks), rep.Checks)
+	}
+	for i, c := range rep.Checks {
+		if c.Name != legacyCheckNames[i] {
+			t.Fatalf("check %d = %s, want %s", i, c.Name, legacyCheckNames[i])
+		}
+		if strings.HasPrefix(c.Name, "sleep_") {
+			t.Fatalf("unexpected sleep check %s on a tier-less driver", c.Name)
+		}
+	}
+}
+
+// failingChecks returns the names of failed checks, in report order.
+func failingChecks(rep conformance.Report) []string {
+	var out []string
+	for _, c := range rep.Checks {
+		if !c.Passed {
+			out = append(out, c.Name)
+		}
+	}
+	return out
+}
+
+// requireMutationKilled runs the conformance suite against the fake with one
+// negative mutation flag and requires the named check to fail with the expected
+// reason, while every legacy check still passes (the mutation breaks a sleep
+// rule only).
+func requireMutationKilled(t *testing.T, flag, check, reason string) {
+	t.Helper()
+	bin := buildFakeDriver(t)
+	rep, err := conformance.Run(t.Context(), sleepFakeConfig(t, bin, flag))
+	if err == nil || rep.Passed {
+		t.Fatalf("mutation %s was not caught: err=%v passed=%v", flag, err, rep.Passed)
+	}
+	byName := checksByName(rep)
+	got, ok := byName[check]
+	if !ok {
+		t.Fatalf("report lacks check %s", check)
+	}
+	if got.Passed || got.Skipped {
+		t.Fatalf("mutation %s: check %s should fail, got %+v (failing: %v)", flag, check, got, failingChecks(rep))
+	}
+	if !strings.Contains(got.Error, reason) {
+		t.Fatalf("mutation %s: check %s failed for the wrong reason: %q (want it to mention %q)", flag, check, got.Error, reason)
+	}
+	for _, name := range legacyCheckNames {
+		if !byName[name].Passed {
+			t.Errorf("mutation %s broke legacy check %s: %+v", flag, name, byName[name])
+		}
+	}
+	t.Logf("mutation %s killed by %s: %s (all failing checks: %v)", flag, check, got.Error, failingChecks(rep))
+}
+
+func TestConformanceSleepTiersFailsOnSubstituteTier(t *testing.T) {
+	requireMutationKilled(t, "--fault-substitute-tier", "sleep_tier_round_trip", "does not equal requested tier")
+}
+
+func TestConformanceSleepTiersFailsOnReuseGeneration(t *testing.T) {
+	requireMutationKilled(t, "--fault-reuse-generation", "sleep_generation_monotonic", "was already minted")
+}
+
+func TestConformanceSleepTiersFailsOnSilentFreshSandbox(t *testing.T) {
+	requireMutationKilled(t, "--fault-silent-fresh-sandbox", "sleep_state_errors_fail_loud", "want sandbox suspended state lost")
+}
+
+func TestConformanceSleepTiersFailsOnRepairWithoutOptIn(t *testing.T) {
+	requireMutationKilled(t, "--fault-repair-without-optin", "sleep_state_errors_fail_loud", "unclean-shutdown repair the request did not allow")
+}
+
+func TestConformanceSleepTiersFailsOnDestroyKeepsGeneration(t *testing.T) {
+	requireMutationKilled(t, "--fault-destroy-keeps-generation", "sleep_destroy_all_tiers", "after a driver restart")
+}
+
+// TestConformanceSleepTiersRequiredButNotAdvertisedFails pins that requiring tiers
+// from a driver that advertises none fails, instead of passing as a legacy run.
+func TestConformanceSleepTiersRequiredButNotAdvertisedFails(t *testing.T) {
+	bin := buildFakeDriver(t)
+	rep, err := conformance.Run(t.Context(), conformance.Config{
+		DriverBin:          bin,
+		DriverArgs:         []string{"--isolation", "I3,I4"},
+		ExpectedIsolation:  "I4",
+		KeepaliveInterval:  100 * time.Millisecond,
+		Timeout:            45 * time.Second,
+		SleepTiersRequired: []string{"hot", "cold"},
+	})
+	if err == nil || rep.Passed {
+		t.Fatalf("required tiers with no advertisement must fail, got err=%v passed=%v", err, rep.Passed)
+	}
+	if got := failingChecks(rep); len(got) != 1 || got[0] != "sleep_tiers_advertisement" {
+		t.Fatalf("want exactly sleep_tiers_advertisement failing, got %v", got)
+	}
+	c := checksByName(rep)["sleep_tiers_advertisement"]
+	if !strings.Contains(c.Error, "advertises no sleep_tiers") || !strings.Contains(c.Error, "hot") {
+		t.Fatalf("unexpected failure text %q", c.Error)
+	}
+	if len(rep.Checks) != len(legacyCheckNames)+1 {
+		t.Fatalf("want legacy checks plus the advertisement failure, got %d checks", len(rep.Checks))
+	}
 }
