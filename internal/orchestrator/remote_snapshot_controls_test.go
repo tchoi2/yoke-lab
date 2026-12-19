@@ -40,8 +40,22 @@ type snapshotControlsStack struct {
 	turns    atomic.Int32
 	bashOut  map[int]string
 	notices  map[int]int
+	// noticeTexts holds every wake-notice message seen in the context of a step.
+	noticeTexts map[int][]string
 
 	splicedNotice bool
+
+	// dbPath is the daemon store file; turnWait overrides the 20s turn wait.
+	dbPath   string
+	turnWait time.Duration
+}
+
+// snapshotStackOpts customizes newSnapshotControlsStackOpts (sleep-tier tests).
+type snapshotStackOpts struct {
+	DriverArgs         []string // replaces the default fake-driver args when set
+	SleepTiers         []string
+	SleepResumeTimeout time.Duration
+	DriverSleepTiers   []string
 }
 
 func (s *snapshotControlsStack) eventsOfType(typ string) []adapter.Event {
@@ -66,11 +80,20 @@ func specWithSections(name, sections string) string {
 // context, and (when writeStep is set) writes src/step<N>.txt so the turn mutates the workspace.
 func newSnapshotControlsStack(t *testing.T, specName, specTOML, probe string, writeStep bool) *snapshotControlsStack {
 	t.Helper()
+	return newSnapshotControlsStackOpts(t, specName, specTOML, probe, writeStep, snapshotStackOpts{})
+}
+
+func newSnapshotControlsStackOpts(t *testing.T, specName, specTOML, probe string, writeStep bool, opts snapshotStackOpts) *snapshotControlsStack {
+	t.Helper()
 	orchestrator.ParallelTest(t)
 	driverBin := buildFakeDriverBin(t)
 	tmp := t.TempDir()
+	driverArgs := []string{"--isolation", "I3,I4", "--no-suspend", "--attestation-source", "driver_probe"}
+	if len(opts.DriverArgs) > 0 {
+		driverArgs = opts.DriverArgs
+	}
 
-	s := &snapshotControlsStack{bashOut: map[int]string{}, notices: map[int]int{}}
+	s := &snapshotControlsStack{bashOut: map[int]string{}, notices: map[int]int{}, noticeTexts: map[int][]string{}}
 	s.repo = initTestGitRepo(t)
 	specIdx := initCommittedSpecIndex(t, map[string]string{specName + ".toml": specTOML}, nil)
 
@@ -80,13 +103,14 @@ func newSnapshotControlsStack(t *testing.T, specName, specTOML, probe string, wr
 	s.adv = func(d time.Duration) { clockMu.Lock(); cur = cur.Add(d); clockMu.Unlock() }
 
 	var err error
-	s.ds, err = store.OpenDaemonStore(filepath.Join(tmp, "daemon.db"))
+	s.dbPath = filepath.Join(tmp, "daemon.db")
+	s.ds, err = store.OpenDaemonStore(s.dbPath)
 	if err != nil {
 		t.Fatalf("OpenDaemonStore: %v", err)
 	}
 	s.prov, err = remote.NewProvider(remote.Config{
 		Name: "cloud", DriverBin: driverBin,
-		DriverArgs:   []string{"--isolation", "I3,I4", "--no-suspend", "--attestation-source", "driver_probe"},
+		DriverArgs:   driverArgs,
 		MinIsolation: "I3", DisableKeepalive: true, PollInterval: 200 * time.Millisecond,
 	})
 	if err != nil {
@@ -102,9 +126,13 @@ func newSnapshotControlsStack(t *testing.T, specName, specTOML, probe string, wr
 			}
 			if part.FunctionResponse.Name == "bash" {
 				noticeCount := 0
+				var texts []string
 				for _, m := range req.Messages {
 					for _, p := range m.Parts {
 						noticeCount += strings.Count(p.Text, wakeNoticeMarker)
+						if strings.Contains(p.Text, wakeNoticeMarker) {
+							texts = append(texts, p.Text)
+						}
 						// The notice must be its own delimited block, never spliced into another body:
 						// it opens the text and the delimiter closes before any user text.
 						if strings.Contains(p.Text, wakeNoticeMarker) && (!strings.HasPrefix(strings.TrimSpace(p.Text), wakeNoticeBlockOpen+"\n"+wakeNoticeMarker) ||
@@ -118,6 +146,7 @@ func newSnapshotControlsStack(t *testing.T, specName, specTOML, probe string, wr
 				s.mu.Lock()
 				s.bashOut[step] = fmt.Sprintf("%v", part.FunctionResponse.Response)
 				s.notices[step] = noticeCount
+				s.noticeTexts[step] = texts
 				s.mu.Unlock()
 				if writeStep {
 					args, _ := json.Marshal(map[string]string{"path": fmt.Sprintf("src/step%d.txt", step), "content": fmt.Sprintf("step-%d\n", step)})
@@ -145,8 +174,10 @@ func newSnapshotControlsStack(t *testing.T, specName, specTOML, probe string, wr
 	s.orch, err = orchestrator.New(orchestrator.Config{
 		Store: s.ds, Driver: orchestrator.NewLocalPlacementDriver(s.ds, tmp, adp), BundleStore: s.bs, SpecIndex: specIdx,
 		DefaultRemoteDriver: "cloud", RemoteIdleTimeout: 2 * time.Minute, MemoryRootDir: filepath.Join(tmp, "mem"),
-		Leader:        orchestrator.LeaderConfig{LeaseTTL: 10 * time.Minute, Now: s.clock},
-		RemoteDrivers: []orchestrator.RemoteDriverConfig{{Name: "cloud", Provider: s.prov, MinIsolation: "I3"}},
+		Leader:             orchestrator.LeaderConfig{LeaseTTL: 10 * time.Minute, Now: s.clock},
+		RemoteDrivers:      []orchestrator.RemoteDriverConfig{{Name: "cloud", Provider: s.prov, MinIsolation: "I3", SleepTiers: opts.DriverSleepTiers}},
+		SleepTiers:         opts.SleepTiers,
+		SleepResumeTimeout: opts.SleepResumeTimeout,
 		EventSink: adapter.CallbackSink{OnEvent: func(ev adapter.Event) {
 			s.mu.Lock()
 			s.events = append(s.events, ev)
@@ -184,7 +215,11 @@ func (s *snapshotControlsStack) runTurn(t *testing.T, ctx context.Context, agent
 	if err := s.orch.ReconcileOnce(ctx); err != nil {
 		t.Fatalf("ReconcileOnce(turn %d): %v", n, err)
 	}
-	waitForCondition(t, 20*time.Second, fmt.Sprintf("turn %d done", n), func() bool {
+	wait := 20 * time.Second
+	if s.turnWait > 0 {
+		wait = s.turnWait
+	}
+	waitForCondition(t, wait, fmt.Sprintf("turn %d done", n), func() bool {
 		det, err := s.ds.GetAgentDetail(agentID)
 		return int(s.turns.Load()) >= n && err == nil && det.Agent.State == store.AgentStateIdleWarm &&
 			det.Environment != nil && det.Environment.LastSnapshotID != ""

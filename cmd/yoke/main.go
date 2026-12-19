@@ -919,6 +919,7 @@ func newProductionRemoteDrivers(cfg config.Config) ([]orchestrator.RemoteDriverC
 			AgyGatewayURL:              strings.TrimSpace(d.AgyGatewayURL),
 			AgyGatewayWireProtocol:     strings.ToLower(strings.TrimSpace(d.AgyGatewayWireProtocol)),
 			AgyGatewayModels:           append([]string(nil), d.AgyGatewayModels...),
+			SleepTiers:                 append([]string(nil), d.SleepTiers...),
 		})
 	}
 	return driverCfgs, provs, nil
@@ -975,6 +976,10 @@ func cmdServe(args []string) error {
 			_ = p.Close()
 		}
 	}()
+	sleepResumeTimeout, err := cfg.Sandbox.Sleep.ResumeTimeoutDuration()
+	if err != nil {
+		return err
+	}
 	remoteIdleTimeout, err := cfg.Sandbox.IdleTimeoutDuration()
 	if err != nil {
 		return err
@@ -1155,6 +1160,8 @@ func cmdServe(args []string) error {
 		DefaultRemoteSpec:        strings.TrimSpace(cfg.Sandbox.DefaultSpec),
 		RemoteIdleTimeout:        remoteIdleTimeout,
 		DisableRemoteIdleTimeout: disableRemoteIdle,
+		SleepTiers:               append([]string(nil), cfg.Sandbox.Sleep.Tiers...),
+		SleepResumeTimeout:       sleepResumeTimeout,
 		OrphanScanInterval:       orphanScanInterval,
 		DisableOrphanScan:        disableOrphanScan,
 		OrphanGracePeriod:        orphanGracePeriod,

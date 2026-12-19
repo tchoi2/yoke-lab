@@ -14,6 +14,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -75,6 +76,7 @@ type Config struct {
 	FaultStatusMalformed        bool
 	FaultStatusUnknown          bool
 	FaultDestroyError           bool
+	FaultDestroyErrorCount      int
 	FaultUploadError            bool
 	FaultEgressReadbackMismatch bool
 	FaultEgressReadbackRefs     []string
@@ -106,6 +108,11 @@ type Config struct {
 	FaultSilentFreshSandbox     bool // Resume of lost state answers running with an empty sandbox.
 	FaultRepairWithoutOptIn     bool // An unclean resume repairs without allow_fsck_recovery.
 	FaultDestroyKeepsGeneration bool // Destroy leaves the sleep journal and durable disk behind.
+
+	// RequestLogPath, when set, appends one JSON line per sandbox.suspend and
+	// sandbox.resume request received ({"method":..., "params":...}) before the
+	// request is handled. Test helper for asserting exactly what Zone 1 sent.
+	RequestLogPath string
 }
 
 func defaultEgressProfiles() map[string][]string {
@@ -208,6 +215,33 @@ type Driver struct {
 	faultMu       sync.Mutex
 	placementNext int                    // guarded by mu
 	lastNotify    sandboxdriver.Notifier // guarded by mu
+
+	requestLogMu          sync.Mutex
+	faultDestroyRemaining atomic.Int32
+}
+
+// logRequest appends one request to cfg.RequestLogPath (best effort).
+func (d *Driver) logRequest(method string, params any) {
+	p := strings.TrimSpace(d.cfg.RequestLogPath)
+	if p == "" {
+		return
+	}
+	line, err := json.Marshal(struct {
+		Method string `json:"method"`
+		Params any    `json:"params"`
+	}{method, params})
+	if err != nil {
+		return
+	}
+	d.requestLogMu.Lock()
+	defer d.requestLogMu.Unlock()
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	_, _ = f.Write(append(line, '\n'))
+	_ = f.Sync()
+	_ = f.Close()
 }
 
 var (
@@ -286,6 +320,9 @@ func New(cfg Config) (*Driver, error) {
 		baseCtx:        baseCtx,
 		baseCancel:     baseCancel,
 	}
+	if cfg.FaultDestroyErrorCount > 0 {
+		d.faultDestroyRemaining.Store(int32(cfg.FaultDestroyErrorCount))
+	}
 	if d.sleepEnabled() {
 		if err := d.loadSleepJournals(); err != nil {
 			baseCancel()
@@ -356,6 +393,7 @@ func RunCLI(args []string, in io.Reader, out io.Writer, errOut io.Writer) error 
 	faultStatusMalformed := fs.Bool("fault-status-malformed", false, "Fault injection: return invalid state on sandbox.status")
 	faultStatusUnknown := fs.Bool("fault-status-unknown", false, "Fault injection: return valid RPC success with state=unknown on sandbox.status")
 	faultDestroyErr := fs.Bool("fault-destroy-error", false, "Fault injection: return RPC error on sandbox.destroy")
+	faultDestroyCount := fs.Int("fault-destroy-count", 0, "Fault injection: fail the first N sandbox.destroy RPCs, then succeed")
 	faultUploadErr := fs.Bool("fault-upload-error", false, "Fault injection: return RPC error on fs.upload")
 	faultEgressReadback := fs.Bool("fault-egress-readback-mismatch", false, "Fault injection: simulate egress readback mismatch on sandbox.create")
 	faultStatusEgress := fs.Bool("fault-status-egress-mismatch", false, "Fault injection: simulate egress policy mismatch on sandbox.status")
@@ -380,6 +418,7 @@ func RunCLI(args []string, in io.Reader, out io.Writer, errOut io.Writer) error 
 	faultSilentFresh := fs.Bool("fault-silent-fresh-sandbox", false, "Fault injection: resume of lost state answers running with an empty sandbox")
 	faultRepairNoOptIn := fs.Bool("fault-repair-without-optin", false, "Fault injection: an unclean resume repairs without allow_fsck_recovery")
 	faultDestroyKeepsGen := fs.Bool("fault-destroy-keeps-generation", false, "Fault injection: destroy leaves the sleep journal behind")
+	requestLog := fs.String("request-log", "", "Test helper: append every sandbox.suspend and sandbox.resume request as a JSON line to this file")
 
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -442,6 +481,7 @@ func RunCLI(args []string, in io.Reader, out io.Writer, errOut io.Writer) error 
 	cfg.FaultStatusMalformed = *faultStatusMalformed
 	cfg.FaultStatusUnknown = *faultStatusUnknown
 	cfg.FaultDestroyError = *faultDestroyErr
+	cfg.FaultDestroyErrorCount = *faultDestroyCount
 	cfg.FaultUploadError = *faultUploadErr
 	cfg.FaultEgressReadbackMismatch = *faultEgressReadback
 	cfg.FaultStatusEgressMismatch = *faultStatusEgress
@@ -474,6 +514,7 @@ func RunCLI(args []string, in io.Reader, out io.Writer, errOut io.Writer) error 
 	cfg.FaultSilentFreshSandbox = *faultSilentFresh
 	cfg.FaultRepairWithoutOptIn = *faultRepairNoOptIn
 	cfg.FaultDestroyKeepsGeneration = *faultDestroyKeepsGen
+	cfg.RequestLogPath = strings.TrimSpace(*requestLog)
 
 	drv, err := New(cfg)
 	if err != nil {
@@ -885,7 +926,7 @@ func (d *Driver) SandboxStatus(_ context.Context, req sandboxdriver.StatusSandbo
 }
 
 func (d *Driver) DestroySandbox(_ context.Context, req sandboxdriver.DestroySandboxReq) (sandboxdriver.DestroySandboxResp, error) {
-	if d.cfg.FaultDestroyError {
+	if d.cfg.FaultDestroyError || (d.cfg.FaultDestroyErrorCount > 0 && d.faultDestroyRemaining.Add(-1) >= 0) {
 		return sandboxdriver.DestroySandboxResp{}, errors.New("simulated sandbox destroy error")
 	}
 	id := strings.TrimSpace(req.SandboxID)
@@ -1061,6 +1102,7 @@ func (d *Driver) cleanupSandbox(sb *fakeSandbox) {
 }
 
 func (d *Driver) SuspendSandbox(ctx context.Context, req sandboxdriver.SuspendSandboxReq) (sandboxdriver.SuspendSandboxResp, error) {
+	d.logRequest(sandboxdriver.MethodSandboxSuspend, req)
 	if !d.cfg.SupportSuspendResume {
 		return sandboxdriver.SuspendSandboxResp{}, sandboxdriver.ErrNotSupported
 	}
@@ -1099,6 +1141,7 @@ func (d *Driver) SuspendSandbox(ctx context.Context, req sandboxdriver.SuspendSa
 }
 
 func (d *Driver) ResumeSandbox(ctx context.Context, req sandboxdriver.ResumeSandboxReq) (sandboxdriver.ResumeSandboxResp, error) {
+	d.logRequest(sandboxdriver.MethodSandboxResume, req)
 	if !d.cfg.SupportSuspendResume {
 		return sandboxdriver.ResumeSandboxResp{}, sandboxdriver.ErrNotSupported
 	}

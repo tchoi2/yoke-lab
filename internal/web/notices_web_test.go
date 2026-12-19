@@ -151,3 +151,104 @@ func TestAgentLogsAPIReturnsStructuredNoticesRedacted(t *testing.T) {
 		t.Fatalf("ignored_dirs must serialize as [] not null")
 	}
 }
+
+func TestWebUI_DistinguishesColdWakeAndFallbackNotices(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = tmp
+	cfg.ListenAddr = "127.0.0.1:0"
+	cfg.Normalize()
+	ds, err := store.OpenDaemonStore(filepath.Join(tmp, "daemon.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ds.Close()
+	mgr, err := sessionmanager.New(cfg, ds, provider.NewRouter(cfg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	now := time.Now().UTC()
+	lease, err := ds.AcquireSessionLease(store.LeaderLeaseKey, "holder-dist", "orchestrator", 30*time.Second, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fence := store.LeaderFence{HolderID: lease.HolderID, FenceToken: lease.FenceToken}
+	agentID := "agt_notice_dist"
+	if _, err := ds.SpawnManagedAgent(fence, store.SpawnManagedAgentReq{
+		Agent:           store.Agent{ID: agentID, Name: "notice-dist", Origin: store.AgentOriginManaged, Kind: "worker", State: store.AgentStateIdleWarm, Harness: "claude-code"},
+		WorkDir:         tmp,
+		EnvironmentKind: "local_dir", IsolationLevel: "I2", AccessMode: "rw",
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := ds.CommitTurnOutcome(fence, store.CommitTurnOutcomeReq{
+		AgentID: agentID, State: store.AgentStateIdleWarm,
+		Task: &store.Task{ID: "tsk_dist_1", AgentID: agentID, Prompt: "turn 1 after cold wake", Status: store.TaskStatusCompleted, Outcome: "completed", Report: "ok", CompletedAt: now.Format(time.RFC3339Nano)},
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := ds.CommitTurnOutcome(fence, store.CommitTurnOutcomeReq{
+		AgentID: agentID, State: store.AgentStateIdleWarm,
+		Task: &store.Task{ID: "tsk_dist_2", AgentID: agentID, Prompt: "turn 2 after fallback", Status: store.TaskStatusCompleted, Outcome: "completed", Report: "ok", CompletedAt: now.Add(time.Second).Format(time.RFC3339Nano)},
+	}, now.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := ds.RecordAgentNotice(store.AgentNotice{
+		AgentID: agentID, NoticeKey: "wake:cold_tier", Kind: "environment_notice", Subkind: "wake", Sender: "control_plane", TaskID: "tsk_dist_1",
+		Text: "[environment notice] every process was stopped", Tier: "cold", WakePath: "cold_wake",
+		SnapshotRestored: false, SetupRan: false,
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := ds.RecordAgentNotice(store.AgentNotice{
+		AgentID: agentID, NoticeKey: "wake:fallback", Kind: "environment_notice", Subkind: "wake", Sender: "control_plane", TaskID: "tsk_dist_2",
+		Text: "[environment notice] recreated. Reason: state_corrupt.", Tier: "cold",
+		WakePath: "rehydrate_fallback", FallbackReason: "state_corrupt",
+		SnapshotRestored: true, SetupRan: true,
+	}, now.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	webSrv, err := web.NewServer(cfg, mgr, api.NewServer(mgr, filepath.Join(tmp, "api.sock")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := webSrv.Handler()
+	n, err := webSrv.MintLoginNonce(authz.DaemonOwner())
+	if err != nil {
+		t.Fatal(err)
+	}
+	lr := httptest.NewRequest(http.MethodGet, "http://127.0.0.1"+n.LoginPath, nil)
+	lr.RemoteAddr = "127.0.0.1:4242"
+	lrec := httptest.NewRecorder()
+	h.ServeHTTP(lrec, lr)
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/?agent="+agentID, nil)
+	req.RemoteAddr = "127.0.0.1:4242"
+	req.AddCookie(lrec.Result().Cookies()[0])
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d", rec.Code)
+	}
+	body := rec.Body.String()
+	chips := regexp.MustCompile(`(?s)<details class="msg-notice" data-notice-kind="environment_notice">.*?</details>`).FindAllString(body, -1)
+	if len(chips) != 2 {
+		t.Fatalf("want 2 notice chips, got %d", len(chips))
+	}
+	coldChip, fbChip := chips[0], chips[1]
+	for _, want := range []string{"Sandbox resumed (cold_wake)", "processes stopped", "<dt>wake_path</dt><dd>cold_wake</dd>", "<dt>snapshot_restored</dt><dd>false</dd>"} {
+		if !strings.Contains(coldChip, want) {
+			t.Errorf("cold_wake chip missing %q\n%s", want, coldChip)
+		}
+	}
+	if strings.Contains(coldChip, "Sandbox recreated") || strings.Contains(coldChip, "<dt>fallback_reason</dt>") {
+		t.Errorf("cold_wake chip must not look like a fallback:\n%s", coldChip)
+	}
+	for _, want := range []string{"Sandbox recreated (rehydrate_fallback: state_corrupt)", "<dt>wake_path</dt><dd>rehydrate_fallback</dd>", "<dt>fallback_reason</dt><dd>state_corrupt</dd>", "<dt>snapshot_restored</dt><dd>true</dd>"} {
+		if !strings.Contains(fbChip, want) {
+			t.Errorf("fallback chip missing %q\n%s", want, fbChip)
+		}
+	}
+}

@@ -46,6 +46,8 @@
       <dt>kind</dt><dd>{{.Kind}}</dd>
       <dt>sender</dt><dd>{{.Sender}}</dd>
       {{if .Tier}}<dt>tier</dt><dd>{{.Tier}}</dd>{{end}}
+      {{if .WakePath}}<dt>wake_path</dt><dd>{{.WakePath}}</dd>{{end}}
+      {{if .FallbackReason}}<dt>fallback_reason</dt><dd>{{.FallbackReason}}</dd>{{end}}
       <dt>snapshot_restored</dt><dd>{{.SnapshotRestored}}</dd>
       <dt>setup_ran</dt><dd>{{.SetupRan}}</dd>
       {{if .IgnoredDirs}}<dt>ignored_dirs</dt><dd>{{range $i, $d := .IgnoredDirs}}{{if $i}}, {{end}}{{$d}}{{end}}</dd>{{end}}

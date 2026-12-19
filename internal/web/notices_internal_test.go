@@ -57,6 +57,21 @@ func TestNoticeLabelSummarizesStructuredFields(t *testing.T) {
 			t.Fatalf("label %q missing %q", l, want)
 		}
 	}
+
+	cold := noticeLabel(store.AgentNotice{Kind: adapter.MessageKindEnvironmentNotice, Tier: "cold", WakePath: "cold_wake", SnapshotRestored: false, SetupRan: false})
+	if !strings.Contains(cold, "Sandbox resumed (cold_wake)") || !strings.Contains(cold, "processes stopped") || strings.Contains(cold, "recreated") {
+		t.Fatalf("cold_wake label = %q", cold)
+	}
+
+	fb := noticeLabel(store.AgentNotice{Kind: adapter.MessageKindEnvironmentNotice, Tier: "cold", WakePath: "rehydrate_fallback", FallbackReason: "state_corrupt", SnapshotRestored: true, SetupRan: true})
+	for _, want := range []string{"Sandbox recreated (rehydrate_fallback: state_corrupt)", "snapshot restored", "setup re-run"} {
+		if !strings.Contains(fb, want) {
+			t.Fatalf("fallback label %q missing %q", fb, want)
+		}
+	}
+	if cold == fb {
+		t.Fatalf("cold_wake and rehydrate_fallback labels collided: %q", cold)
+	}
 }
 
 func TestBuildTranscriptShowsForgedNoticeTextInsteadOfHidingIt(t *testing.T) {

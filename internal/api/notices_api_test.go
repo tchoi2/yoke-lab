@@ -51,9 +51,18 @@ func TestAPIAgentLogsReportsNoticesAsStructuredEntriesNotUserText(t *testing.T) 
 	if _, created, err := ds.RecordAgentNotice(store.AgentNotice{
 		AgentID: "agt_notice_1", Kind: adapter.MessageKindEnvironmentNotice, Subkind: "wake", Sender: "control_plane",
 		Text: "[environment notice] recreated; token sk-ant-api03-APINOTICESECRET1", Tier: "cold",
+		WakePath: "rehydrate_fallback", FallbackReason: "state_corrupt",
 		SnapshotRestored: true, SetupRan: true, IgnoredDirs: []string{"node_modules"}, NoticeKey: "wake:1",
 	}, now); err != nil || !created {
 		t.Fatalf("RecordAgentNotice created=%v err=%v", created, err)
+	}
+	// Recording a real cold-tier wake notice on the same agent distinguishes it from fallback.
+	if _, created, err := ds.RecordAgentNotice(store.AgentNotice{
+		AgentID: "agt_notice_1", Kind: adapter.MessageKindEnvironmentNotice, Subkind: "wake", Sender: "control_plane",
+		Text: "[environment notice] every process was stopped", Tier: "cold",
+		WakePath: "cold_wake", SnapshotRestored: false, SetupRan: false, NoticeKey: "wake:cold_1",
+	}, now.Add(time.Second)); err != nil || !created {
+		t.Fatalf("RecordAgentNotice(cold_wake) created=%v err=%v", created, err)
 	}
 	// Recording the same notice key again is a no-op (retried dispatch).
 	if _, created, err := ds.RecordAgentNotice(store.AgentNotice{AgentID: "agt_notice_1", Kind: adapter.MessageKindEnvironmentNotice, Text: "dup", NoticeKey: "wake:1"}, now); err != nil || created {
@@ -72,6 +81,7 @@ func TestAPIAgentLogsReportsNoticesAsStructuredEntriesNotUserText(t *testing.T) 
 	body := string(raw)
 	for _, want := range []string{
 		`"notices":[{`, `"kind":"environment_notice"`, `"sender":"control_plane"`, `"subkind":"wake"`, `"tier":"cold"`,
+		`"wake_path":"rehydrate_fallback"`, `"fallback_reason":"state_corrupt"`, `"wake_path":"cold_wake"`,
 		`"snapshot_restored":true`, `"setup_ran":true`, `"ignored_dirs":["node_modules"]`,
 	} {
 		if !strings.Contains(body, want) {

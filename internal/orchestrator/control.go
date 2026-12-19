@@ -663,7 +663,7 @@ func (o *Orchestrator) prepareRetireBody(ctx context.Context, agentID string, ch
 		// verified) the post-quiesce workspace + harness-home snapshots before suspending or
 		// destroying the sandbox, so there is nothing newer to capture. Skip the snapshot only
 		// when that is provable; pending, degraded, or unverified state still fails closed.
-		if !opts.DiscardUnsnapshotted && o.sleepingModeBSnapshotsClean(ctx, t, env) {
+		if !opts.DiscardUnsnapshotted && (o.sleepingModeBSnapshotsClean(ctx, t, env) || o.envHasUntrustedSleepMarker(env)) {
 			continue
 		}
 		if opts.DiscardUnsnapshotted {

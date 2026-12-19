@@ -39,8 +39,25 @@ func TestAgentNoticesRoundTripStructuredFieldsAndIdempotency(t *testing.T) {
 	if _, _, err := ds.RecordAgentNotice(AgentNotice{AgentID: "agt_n1", Kind: "rollover_notice", Subkind: "rollover", Text: "seed", NoticeKey: "rollover:ses_2"}, now.Add(2*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
+	coldGot, created, err := ds.RecordAgentNotice(AgentNotice{
+		AgentID: "agt_n1", NoticeKey: "wake:cold_tier", Kind: "environment_notice", Subkind: "wake",
+		Text: "[environment notice] processes stopped", Tier: "cold", WakePath: "cold_wake",
+		SnapshotRestored: false, SetupRan: false,
+	}, now.Add(3*time.Minute))
+	if err != nil || !created || coldGot.WakePath != "cold_wake" || coldGot.FallbackReason != "" || coldGot.SnapshotRestored {
+		t.Fatalf("cold_wake notice round-trip: %+v created=%v err=%v", coldGot, created, err)
+	}
+	fbGot, created, err := ds.RecordAgentNotice(AgentNotice{
+		AgentID: "agt_n1", NoticeKey: "wake:fallback", Kind: "environment_notice", Subkind: "wake",
+		Text: "[environment notice] recreated (state_corrupt)", Tier: "cold",
+		WakePath: "rehydrate_fallback", FallbackReason: "state_corrupt",
+		SnapshotRestored: true, SetupRan: true,
+	}, now.Add(4*time.Minute))
+	if err != nil || !created || fbGot.WakePath != "rehydrate_fallback" || fbGot.FallbackReason != "state_corrupt" || !fbGot.SnapshotRestored || !fbGot.SetupRan {
+		t.Fatalf("rehydrate_fallback notice round-trip: %+v created=%v err=%v", fbGot, created, err)
+	}
 	list, err := ds.ListAgentNotices("agt_n1", 10)
-	if err != nil || len(list) != 2 || list[0].Kind != "rollover_notice" || list[0].IgnoredDirs == nil {
+	if err != nil || len(list) != 4 || list[0].NoticeKey != "wake:fallback" || list[1].NoticeKey != "wake:cold_tier" || list[2].Kind != "rollover_notice" || list[2].IgnoredDirs == nil {
 		t.Fatalf("list newest first with non-nil ignored_dirs: %+v err=%v", list, err)
 	}
 	if _, _, err := ds.RecordAgentNotice(AgentNotice{AgentID: "agt_n1", Kind: "environment_notice"}, now); err == nil {

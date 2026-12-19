@@ -42,47 +42,54 @@ type ParentReportPayload struct {
 
 // Config configures the singleton level-triggered fleet orchestrator.
 type Config struct {
-	Store                       store.Store
-	Driver                      PlacementDriver
-	WorkspaceStore              workspace.WorkspaceStore
-	Tracker                     tracker.TrackerLink
-	OutboxDispatcher            OutboxDispatcher
-	Leader                      LeaderConfig
-	WakeQueue                   WakeQueueConfig
-	TickInterval                time.Duration
-	OwnerIdleWarmGrace          time.Duration
-	WorkerIdleWarmGrace         time.Duration
-	RescheduleBaseDelay         time.Duration
-	MaxRescheduleAttempts       int
-	OutboxBaseBackoff           time.Duration
-	OutboxMaxBackoff            time.Duration
-	LeaseTTL                    time.Duration
-	ParentReportBatchWindow     time.Duration
-	ParentReportBatchQuorum     int
-	ReportCapBytes              int
-	PolicyForAgent              func(agent store.Agent) adapter.PolicyProfile
-	OnBlockedNotice             func(ctx context.Context, payload json.RawMessage) error
-	EventSink                   adapter.EventSink
-	SpecIndex                   *spec.Index
-	Descriptors                 *spec.DescriptorCatalog
-	RuntimeIsolation            string
-	DailyBudgetUSD              float64
-	AllowUntrackedCost          bool
-	DefaultModel                string
-	MaxSpawnsPerMin             int
-	BlockedTimeout              time.Duration
-	CredentialBroker            func(ctx context.Context, agentID string, payload json.RawMessage) error
-	Provider                    provider.Provider
-	RolloverModel               string
-	RolloverTokenThreshold      int64
-	RolloverSummaryCapBytes     int
-	OnParentInboxEnqueued       func(parentID string)
-	OnSessionEnded              func(sessionID string)
-	RemoteDrivers               []RemoteDriverConfig
-	DefaultRemoteDriver         string
-	DefaultRemoteSpec           string
-	RemoteIdleTimeout           time.Duration
-	DisableRemoteIdleTimeout    bool
+	Store                    store.Store
+	Driver                   PlacementDriver
+	WorkspaceStore           workspace.WorkspaceStore
+	Tracker                  tracker.TrackerLink
+	OutboxDispatcher         OutboxDispatcher
+	Leader                   LeaderConfig
+	WakeQueue                WakeQueueConfig
+	TickInterval             time.Duration
+	OwnerIdleWarmGrace       time.Duration
+	WorkerIdleWarmGrace      time.Duration
+	RescheduleBaseDelay      time.Duration
+	MaxRescheduleAttempts    int
+	OutboxBaseBackoff        time.Duration
+	OutboxMaxBackoff         time.Duration
+	LeaseTTL                 time.Duration
+	ParentReportBatchWindow  time.Duration
+	ParentReportBatchQuorum  int
+	ReportCapBytes           int
+	PolicyForAgent           func(agent store.Agent) adapter.PolicyProfile
+	OnBlockedNotice          func(ctx context.Context, payload json.RawMessage) error
+	EventSink                adapter.EventSink
+	SpecIndex                *spec.Index
+	Descriptors              *spec.DescriptorCatalog
+	RuntimeIsolation         string
+	DailyBudgetUSD           float64
+	AllowUntrackedCost       bool
+	DefaultModel             string
+	MaxSpawnsPerMin          int
+	BlockedTimeout           time.Duration
+	CredentialBroker         func(ctx context.Context, agentID string, payload json.RawMessage) error
+	Provider                 provider.Provider
+	RolloverModel            string
+	RolloverTokenThreshold   int64
+	RolloverSummaryCapBytes  int
+	OnParentInboxEnqueued    func(parentID string)
+	OnSessionEnded           func(sessionID string)
+	RemoteDrivers            []RemoteDriverConfig
+	DefaultRemoteDriver      string
+	DefaultRemoteSpec        string
+	RemoteIdleTimeout        time.Duration
+	DisableRemoteIdleTimeout bool
+	// SleepTiers is [sandbox.sleep].tiers (validated by the config package; this
+	// release accepts at most one of "hot" or "cold"). Empty keeps today's
+	// destroy-on-sleep behaviour exactly.
+	SleepTiers []string
+	// SleepResumeTimeout bounds every tiered resume ([sandbox.sleep].resume_timeout);
+	// required when SleepTiers is non-empty.
+	SleepResumeTimeout          time.Duration
 	OrphanScanInterval          time.Duration
 	DisableOrphanScan           bool
 	OrphanGracePeriod           time.Duration
@@ -205,6 +212,7 @@ type Orchestrator struct {
 
 	// Unexported test-only seams for mutant & fault-injection verification (never exported in Config).
 	testMutantSkipPersistPending                      bool
+	testSleepMutants                                  sleepMutantFlags
 	testMutantDropR1ClosedGuard                       bool
 	testMutantR2PendingAfterExec                      bool
 	testMutantQ1SkipReplaceWorkLost                   bool
@@ -270,6 +278,9 @@ func New(cfg Config) (*Orchestrator, error) {
 	}
 	if cfg.Driver == nil {
 		return nil, fmt.Errorf("orchestrator: placement driver is required")
+	}
+	if err := validateSleepTierConfig(cfg.SleepTiers, cfg.SleepResumeTimeout, cfg.RemoteDrivers); err != nil {
+		return nil, err
 	}
 	if cfg.Tracker == nil {
 		cfg.Tracker = tracker.Noop{}
@@ -699,6 +710,13 @@ func (o *Orchestrator) ReconcileOnce(ctx context.Context) error {
 	if herr := o.reconcileAgentHolds(fence, now); herr != nil {
 		if o.checkLeaseLost(herr) {
 			return herr
+		}
+	}
+	if len(o.cfg.SleepTiers) > 0 {
+		// The leader (never anything inside a sandbox) keeps every hot sleep
+		// hold alive while its generation is active.
+		if _, rerr := o.cfg.Store.RenewSleepHoldsFenced(fence, o.sleepHoldTTL(), now); rerr != nil && o.checkLeaseLost(rerr) {
+			return rerr
 		}
 	}
 	o.reapExpiredOrIdleShells(now)

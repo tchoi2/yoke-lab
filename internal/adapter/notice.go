@@ -37,6 +37,8 @@ const (
 type NoticeMeta struct {
 	Subkind          string   `json:"subkind"`
 	Tier             string   `json:"tier,omitempty"`
+	WakePath         string   `json:"wake_path,omitempty"`
+	FallbackReason   string   `json:"fallback_reason,omitempty"`
 	SnapshotRestored bool     `json:"snapshot_restored"`
 	SetupRan         bool     `json:"setup_ran"`
 	IgnoredDirs      []string `json:"ignored_dirs,omitempty"`

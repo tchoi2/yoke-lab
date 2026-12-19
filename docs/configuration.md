@@ -227,6 +227,26 @@ At daemon startup (`yoke serve`), yoke validates `[sandbox]` and statically chec
 | `poll_interval` | driver default | Background sandbox status poll interval (Go duration string, e.g. `"15s"`) |
 | `status_timeout` | driver default | Timeout for each sandbox status poll (Go duration string, e.g. `"10s"`) |
 | `reject_secret_env` | `false` | Fail closed if a sandbox exec environment contains secret-like variable names |
+| `sleep_tiers` | `[]` (use `[sandbox.sleep].tiers`) | Optional per-driver narrowing of `[sandbox.sleep].tiers`; every entry must also be in the global list, so this can only turn a tier off for one driver, never on |
+
+### Sleep tiers (`[sandbox.sleep]`)
+
+Sleep tiers are **disabled by default**. With `tiers = []` (or no `[sandbox.sleep]` table) an idle remote agent sleeps exactly as before: snapshot to the Zone 1 store, then destroy the sandbox (or the driver's plain suspend when it supports one), and the next turn rehydrates from the verified snapshot, re-runs the setup script and receives the full wake notice. No sleep column is written and no sleep field is sent to the driver.
+
+| Config key | Default | Meaning |
+|---|---|---|
+| `tiers` | `[]` | Sleep tier an idle remote sandbox is suspended into instead of being destroyed. This release accepts at most one tier, `"hot"` (memory, processes and file system kept; processes resume where they stopped) or `"cold"` (file system kept; every process is stopped). `"warm"`, unknown names, duplicates and entries with surrounding spaces are rejected at startup |
+| `resume_timeout` | none | Bound on each tiered resume (Go duration, positive). Required whenever `tiers` is non-empty; a resume that does not answer in time takes the rehydrate fallback |
+
+A tier is used only when it is configured here, not narrowed away by the driver's `sleep_tiers`, and advertised by the driver's handshake (`hot` additionally needs the driver to advertise `clock_resync`). When sleep is enabled but no tier is usable for a driver, that driver gets today's destroy path, never an unfenced suspend.
+
+Every tiered suspend records a filesystem generation in the Zone 1 store. Every wake consumes that generation exactly once, under the leader fence, before the resume request is sent. The resume is accepted only when the driver answers with the same generation and a tier that was advertised. A clean `hot` wake skips the setup script and the wake notice. A clean `cold` wake skips the setup script and sends a short notice that processes were stopped. Any other answer takes the rehydrate fallback, which destroys the sandbox, rehydrates from the verified snapshot, runs the setup script and sends the full wake notice. Those answers are: state lost or corrupt, an unclean shutdown, an empty or different generation, a tier that was not advertised, a timeout, or a sandbox that is no longer suspended. If the destroy fails, the environment is marked `reap_pending` and the turn fails instead of running next to the old sandbox. A `hot` sandbox also holds the agent's session lease while it sleeps, so no PTY open or second writer can race the wake. The leader renews that lease on every reconcile.
+
+```toml
+[sandbox.sleep]
+tiers = ["cold"]
+resume_timeout = "60s"
+```
 
 ### Local I2 jail (`require`)
 

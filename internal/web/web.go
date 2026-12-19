@@ -518,6 +518,8 @@ type NoticeView struct {
 	Label            string // one-line summary
 	Text             string // full (redacted) text
 	Tier             string
+	WakePath         string
+	FallbackReason   string
 	SnapshotRestored bool
 	SetupRan         bool
 	IgnoredDirs      []string
@@ -1018,9 +1020,23 @@ func (s *Server) buildManagedAgentView(d store.AgentDetail) ManagedAgentView {
 func noticeLabel(n store.AgentNotice) string {
 	switch n.Kind {
 	case adapter.MessageKindEnvironmentNotice:
-		parts := []string{"Sandbox recreated"}
-		if n.Tier != "" {
-			parts[0] += " (" + n.Tier + " wake)"
+		var parts []string
+		switch n.WakePath {
+		case "cold_wake":
+			parts = []string{"Sandbox resumed (cold_wake)", "processes stopped"}
+		case "rehydrate_fallback":
+			head := "Sandbox recreated (rehydrate_fallback"
+			if n.FallbackReason != "" {
+				head += ": " + n.FallbackReason
+			}
+			head += ")"
+			parts = []string{head}
+		default:
+			head := "Sandbox recreated"
+			if n.Tier != "" {
+				head += " (" + n.Tier + " wake)"
+			}
+			parts = []string{head}
 		}
 		if n.SnapshotRestored {
 			parts = append(parts, "snapshot restored")
@@ -1046,8 +1062,8 @@ func buildNoticeViews(notices []store.AgentNotice) []NoticeView {
 	for _, n := range notices {
 		out = append(out, NoticeView{
 			Kind: n.Kind, Subkind: n.Subkind, Sender: n.Sender, TaskID: n.TaskID, CreatedAt: n.CreatedAt,
-			Label: noticeLabel(n), Text: n.Text, Tier: n.Tier, SnapshotRestored: n.SnapshotRestored,
-			SetupRan: n.SetupRan, IgnoredDirs: n.IgnoredDirs,
+			Label: noticeLabel(n), Text: n.Text, Tier: n.Tier, WakePath: n.WakePath, FallbackReason: n.FallbackReason,
+			SnapshotRestored: n.SnapshotRestored, SetupRan: n.SetupRan, IgnoredDirs: n.IgnoredDirs,
 		})
 	}
 	return out

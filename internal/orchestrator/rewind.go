@@ -1131,11 +1131,40 @@ func (o *Orchestrator) applyRemoteCodeRestoreLocked(
 
 		// If the sandbox is suspended, resume it so we can capture a verified pre-rewind snapshot
 		// of its live state before recycling (never blindly destroy a suspended sandbox!).
+		// A sandbox recorded asleep at a tier but reported in another definite state
+		// is never adopted (I6): its generations are abandoned; it is destroyed below.
+		if r, serr := o.sleepRecordStateMismatch(fence, agt, env, targetSbID, pollEv, pollErr); serr != nil {
+			if persistedOnly {
+				entry.cfg.Provider.DetachSandbox(targetSbID)
+			}
+			return "", "", false, nil, serr
+		} else if r != "" && pollErr == nil {
+			pollEv.State = sandboxdriver.StateStopped
+		}
 		if pollErr == nil && pollEv.State == sandboxdriver.StateSuspended {
-			if rerr := entry.cfg.Provider.ResumeSandbox(ctx, targetSbID); rerr == nil {
+			// Tiered sleep goes through the same fenced, single-use resume as a turn.
+			sw, werr := o.tieredWake(ctx, fence, agt, env, entry, targetSbID, targetRef, pollEv)
+			switch {
+			case werr != nil:
+				if persistedOnly {
+					entry.cfg.Provider.DetachSandbox(targetSbID)
+				}
+				return "", "", false, nil, werr
+			case sw.handled && sw.decision.clean():
 				pollEv.State = sandboxdriver.StateRunning
-			} else if isTypedSandboxNotFound(rerr) {
-				pollErr = rerr
+				if refreshed, rerr := o.cfg.Store.GetAgentEnvironment(agt.ID); rerr == nil {
+					env = refreshed
+				}
+			case sw.handled:
+				// Untrusted remains: never snapshot them. The verified snapshot taken
+				// before the suspend (I1) is the pre-rewind state; destroy below.
+				pollEv.State = sandboxdriver.StateStopped
+			default:
+				if rerr := entry.cfg.Provider.ResumeSandbox(ctx, targetSbID); rerr == nil {
+					pollEv.State = sandboxdriver.StateRunning
+				} else if isTypedSandboxNotFound(rerr) {
+					pollErr = rerr
+				}
 			}
 		}
 
@@ -1362,6 +1391,15 @@ func (o *Orchestrator) applyRemoteCodeRestoreLocked(
 				_ = o.cfg.Store.MarkRemoteEnvironmentReapPending(fence, agt.ID, env.ID, derr.Error(), now)
 				o.notifyReap()
 				return "", "", workLostRecorded, warnings, fmt.Errorf("destroy remote sandbox %q during %s (%w): %v", targetSbID, opLabel, ErrRemoteReapPending, derr)
+			}
+		}
+		// The sandbox is destroyed (or already gone): only now is a sleep record
+		// it carried (an abandoned fallback generation) cleared. An early return
+		// above keeps it, so the next wake destroys instead of adopting.
+		if envHasSleepRecord(env) {
+			if cerr := o.cfg.Store.ClearSleepStateFenced(fence, env.ID, WakePathRehydrateFallback, now); cerr != nil {
+				o.checkLeaseLost(cerr)
+				return "", "", workLostRecorded, warnings, cerr
 			}
 		}
 		recycledSandboxID = targetSbID

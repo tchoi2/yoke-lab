@@ -87,6 +87,8 @@ type AgentNotice struct {
 	TaskID           string   `json:"task_id,omitempty"`
 	Text             string   `json:"text"`
 	Tier             string   `json:"tier,omitempty"`
+	WakePath         string   `json:"wake_path,omitempty"`
+	FallbackReason   string   `json:"fallback_reason,omitempty"`
 	SnapshotRestored bool     `json:"snapshot_restored"`
 	SetupRan         bool     `json:"setup_ran"`
 	IgnoredDirs      []string `json:"ignored_dirs"`
@@ -394,6 +396,21 @@ type Environment struct {
 	WorkLostAt             string `json:"work_lost_at,omitempty"`
 	CreatedAt              string `json:"created_at"`
 	UpdatedAt              string `json:"updated_at"`
+
+	// Sleep-tier state (all empty or zero unless [sandbox.sleep].tiers is set).
+	// FilesystemGenerationID mirrors the active sleep_generations row; the row,
+	// never this column or any driver-side file, is the single-use authority.
+	SleepTier              string `json:"sleep_tier,omitempty"`
+	FilesystemGenerationID string `json:"filesystem_generation_id,omitempty"`
+	SuspendedSnapshotID    string `json:"suspended_snapshot_id,omitempty"`
+	SuspendedAt            string `json:"suspended_at,omitempty"`
+	TierEnteredAt          string `json:"tier_entered_at,omitempty"`
+	HeldMemoryBytes        int64  `json:"held_memory_bytes,omitempty"`
+	HeldDiskBytes          int64  `json:"held_disk_bytes,omitempty"`
+	PlacementKey           string `json:"placement_key,omitempty"`
+	SleepSeq               int64  `json:"sleep_seq,omitempty"`
+	LastWakePath           string `json:"last_wake_path,omitempty"`
+	DemotionReason         string `json:"demotion_reason,omitempty"`
 }
 
 // RemoteAgentEnvironment pairs a non-retired remote-placed Agent with its active Environment.

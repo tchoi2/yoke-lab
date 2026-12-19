@@ -1,12 +1,134 @@
 package orchestrator
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/store"
 )
+
+// SetTestSleepMutantSkipConsume removes the G3 consume step (mutation check only).
+func (o *Orchestrator) SetTestSleepMutantSkipConsume(skip bool) {
+	o.mu.Lock()
+	o.testSleepMutants.skipConsume = skip
+	o.mu.Unlock()
+}
+
+// SetTestSleepMutantSkipGenerationCompare makes classifyWake skip the generation
+// comparison (mutation check only).
+func (o *Orchestrator) SetTestSleepMutantSkipGenerationCompare(skip bool) {
+	o.mu.Lock()
+	o.testSleepMutants.skipGenerationCompare = skip
+	o.mu.Unlock()
+}
+
+// SetTestSleepMutantSkipStateMismatch turns sleepRecordStateMismatch into a no-op
+// (mutation check only).
+func (o *Orchestrator) SetTestSleepMutantSkipStateMismatch(skip bool) {
+	o.mu.Lock()
+	o.testSleepMutants.skipStateMismatch = skip
+	o.mu.Unlock()
+}
+
+// SetTestSleepMutantClearOnFallback restores the pre-fix fallback that cleared
+// the sleep record before the destroy (mutation check only).
+func (o *Orchestrator) SetTestSleepMutantClearOnFallback(on bool) {
+	o.mu.Lock()
+	o.testSleepMutants.clearOnFallback = on
+	o.mu.Unlock()
+}
+
+// SetTestSleepBeforeFinishWakeHook installs a crash point after a clean resume
+// and before the wake is recorded.
+func (o *Orchestrator) SetTestSleepBeforeFinishWakeHook(fn func(agentID string) error) {
+	o.mu.Lock()
+	o.testSleepMutants.beforeFinishWake = fn
+	o.mu.Unlock()
+}
+
+// SetTestSleepFallbackBeforeDestroyHook installs a crash point after a fallback
+// decision and before the untrusted sandbox is destroyed.
+func (o *Orchestrator) SetTestSleepFallbackBeforeDestroyHook(fn func(agentID string) error) {
+	o.mu.Lock()
+	o.testSleepMutants.fallbackBeforeDestroy = fn
+	o.mu.Unlock()
+}
+
+// SetTestVerifyCurrentSnapHook overrides rewind's current-snapshot verification.
+func (o *Orchestrator) SetTestVerifyCurrentSnapHook(fn func(ctx context.Context, workspaceID, snapshotID string) error) {
+	o.testVerifyCurrentSnapHook = fn
+}
+
+// TestEnsureRemoteSandbox runs the remote wake path for agt outside a turn and
+// returns the live sandbox ID.
+func (o *Orchestrator) TestEnsureRemoteSandbox(ctx context.Context, agt store.Agent) (string, error) {
+	fence, ok := o.leader.Fence()
+	if !ok {
+		return "", errors.New("not leader")
+	}
+	adp, _ := o.cfg.Driver.AdapterFor(agt.Harness)
+	env, err := o.cfg.Store.GetAgentEnvironment(agt.ID)
+	if err != nil {
+		return "", err
+	}
+	lr, err := o.ensureRemoteSandboxForTurn(ctx, fence, agt, adp, env)
+	if lr == nil {
+		return "", err
+	}
+	return lr.sandboxID, err
+}
+
+// TestSnapshotRemoteTurnBoundary invokes snapshotRemoteTurnBoundary directly
+// under the active leader fence (used to test defense-in-depth guards).
+func (o *Orchestrator) TestSnapshotRemoteTurnBoundary(ctx context.Context, agentID string) error {
+	fence, ok := o.leader.Fence()
+	if !ok {
+		return errors.New("not leader")
+	}
+	env, err := o.cfg.Store.GetAgentEnvironment(agentID)
+	if err != nil {
+		return err
+	}
+	_, err = o.snapshotRemoteTurnBoundary(ctx, fence, agentID, env)
+	return err
+}
+
+// TestSnapshotRemoteWorkspace invokes snapshotRemoteWorkspace directly under
+// the active leader fence (used to test defense-in-depth backstop guards).
+func (o *Orchestrator) TestSnapshotRemoteWorkspace(ctx context.Context, agentID string) error {
+	fence, ok := o.leader.Fence()
+	if !ok {
+		return errors.New("not leader")
+	}
+	env, err := o.cfg.Store.GetAgentEnvironment(agentID)
+	if err != nil {
+		return err
+	}
+	_, err = o.snapshotRemoteWorkspace(ctx, fence, agentID, env, "test")
+	return err
+}
+
+// TestSleepIdleRemoteAgent invokes sleepIdleRemoteAgent directly under the
+// active leader fence for agentID.
+func (o *Orchestrator) TestSleepIdleRemoteAgent(ctx context.Context, agentID string) error {
+	fence, ok := o.leader.Fence()
+	if !ok {
+		return errors.New("not leader")
+	}
+	agt, err := o.cfg.Store.GetAgent(agentID)
+	if err != nil {
+		return err
+	}
+	env, err := o.cfg.Store.GetAgentEnvironment(agentID)
+	if err != nil {
+		return err
+	}
+	return o.sleepIdleRemoteAgent(ctx, fence, agt, env, o.now())
+}
 
 // maxParallelTests caps concurrent heavy integration tests in this package so
 // high-core hosts (where go test defaults -parallel to GOMAXPROCS, e.g. 64-192)

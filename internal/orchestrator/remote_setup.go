@@ -414,7 +414,8 @@ func (o *Orchestrator) recordTurnNotices(agentID, sessionID, taskID string, batc
 			SessionID: sessionID, TaskID: taskID, Text: m.Body,
 		}
 		if m.Notice != nil {
-			n.Tier, n.SnapshotRestored, n.SetupRan = m.Notice.Tier, m.Notice.SnapshotRestored, m.Notice.SetupRan
+			n.Tier, n.WakePath, n.FallbackReason = m.Notice.Tier, m.Notice.WakePath, m.Notice.FallbackReason
+			n.SnapshotRestored, n.SetupRan = m.Notice.SnapshotRestored, m.Notice.SetupRan
 			n.IgnoredDirs = m.Notice.IgnoredDirs
 		}
 		switch m.Kind {

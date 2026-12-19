@@ -1599,6 +1599,15 @@ func (o *Orchestrator) snapshotRemoteWorkspace(
 	if o.cfg.BundleStore == nil {
 		return workspace.Snapshot{}, fmt.Errorf("BundleStore is not configured")
 	}
+	checkEnv := env
+	if o.cfg.Store != nil {
+		if latestEnv, lerr := o.cfg.Store.GetAgentEnvironment(agentID); lerr == nil && latestEnv.ID == env.ID {
+			checkEnv = latestEnv
+		}
+	}
+	if o.envHasUntrustedSleepMarker(checkEnv) {
+		return workspace.Snapshot{}, fmt.Errorf("refusing to snapshot environment %q carrying untrusted sleep marker", checkEnv.ID)
+	}
 	curState := store.AgentStateIdleWarm
 	if o.isInFlight(agentID) {
 		curState = store.AgentStateActive

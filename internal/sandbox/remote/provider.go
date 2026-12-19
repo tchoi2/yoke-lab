@@ -119,6 +119,15 @@ type StateEvent struct {
 	Source          string                         `json:"source"` // "poll" | "push" | "driver_lost" | "lifecycle"
 	ObservedAt      time.Time                      `json:"observed_at"`
 	EffectiveEgress *sandboxdriver.EffectiveEgress `json:"effective_egress,omitempty"`
+
+	// Optional sleep-tier observations reported by sandbox.status or a
+	// sandbox.state notification. They are driver assertions: Zone 1 reconciles
+	// them against its own generation record and never adopts them as-is.
+	SleepTier              string `json:"sleep_tier,omitempty"`
+	FilesystemGenerationID string `json:"filesystem_generation_id,omitempty"`
+	HeldMemoryBytes        int64  `json:"held_memory_bytes,omitempty"`
+	HeldDiskBytes          int64  `json:"held_disk_bytes,omitempty"`
+	PlacementKey           string `json:"placement_key,omitempty"`
 }
 
 // SandboxInstance summarizes a provisioned remote sandbox supervised by Provider.
@@ -1182,6 +1191,106 @@ func (p *Provider) ResumeSandbox(ctx context.Context, sandboxID string) error {
 	return nil
 }
 
+// EffectiveSleepTiers returns the sleep tiers the connected driver advertised in
+// its handshake that Zone 1 may use: every advertised tier, except that "hot" and
+// "warm" are dropped when the driver does not advertise clock_resync (proposal
+// 3.2). It returns nil before a handshake or when the driver advertises none.
+func (p *Provider) EffectiveSleepTiers() []string {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.handshake == nil || p.handshake.Capabilities.SleepTiers == nil {
+		return nil
+	}
+	c := p.handshake.Capabilities.SleepTiers
+	var out []string
+	for _, adv := range c.Tiers {
+		t := adv.Tier
+		if !sandboxdriver.IsValidSleepTier(t) {
+			continue
+		}
+		if (t == sandboxdriver.SleepTierHot || t == sandboxdriver.SleepTierWarm) && !c.ClockResync {
+			continue
+		}
+		dup := false
+		for _, o := range out {
+			if o == t {
+				dup = true
+			}
+		}
+		if !dup {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// AdvertisesSleepTier reports whether the cached handshake advertises tier and
+// Zone 1 may use it (see EffectiveSleepTiers).
+func (p *Provider) AdvertisesSleepTier(tier string) bool {
+	if tier == "" {
+		return false
+	}
+	for _, t := range p.EffectiveSleepTiers() {
+		if t == tier {
+			return true
+		}
+	}
+	return false
+}
+
+// SuspendSandboxTier suspends a sandbox into an explicit sleep tier. The request
+// tier must be non-empty, and the response is validated by the client (the tier
+// equals the request, the generation is non-empty, held values are non-negative).
+// A driver that does not serve the tier returns ErrNotSupported.
+func (p *Provider) SuspendSandboxTier(ctx context.Context, sandboxID, tier string) (sandboxdriver.SuspendSandboxResp, error) {
+	if tier == "" || !sandboxdriver.IsValidSleepTier(tier) {
+		return sandboxdriver.SuspendSandboxResp{}, fmt.Errorf("suspend sandbox %q: invalid sleep tier %q: %w", sandboxID, tier, ErrInvalidParams)
+	}
+	if err := p.checkHealthy(); err != nil {
+		return sandboxdriver.SuspendSandboxResp{}, err
+	}
+	p.mu.RLock()
+	cli := p.client
+	p.mu.RUnlock()
+	resp, err := cli.SuspendSandboxWith(ctx, sandboxdriver.SuspendSandboxReq{SandboxID: sandboxID, Tier: tier})
+	if err != nil {
+		return sandboxdriver.SuspendSandboxResp{}, err
+	}
+	now := time.Now().UTC()
+	if resp.State != sandboxdriver.StateSuspended {
+		errMsg := fmt.Sprintf("malformed suspend state %q for sandbox %q (expected %q)", resp.State, sandboxID, sandboxdriver.StateSuspended)
+		p.recordObservedState(sandboxID, sandboxdriver.StateUnknown, nil, errMsg, "lifecycle", now, true)
+		return sandboxdriver.SuspendSandboxResp{}, errors.New(errMsg)
+	}
+	p.recordObservedState(sandboxID, resp.State, nil, "", "lifecycle", now, true)
+	return resp, nil
+}
+
+// ResumeSandboxVerified resumes a sandbox pinning the expected filesystem
+// generation. The response is returned for Zone 1 to classify (the client checks
+// shape only); a non-running response is an error. Typed STATE_LOST,
+// STATE_CORRUPT, and STATE_UNCLEAN errors are returned unchanged.
+func (p *Provider) ResumeSandboxVerified(ctx context.Context, req sandboxdriver.ResumeSandboxReq) (sandboxdriver.ResumeSandboxResp, error) {
+	if err := p.checkHealthy(); err != nil {
+		return sandboxdriver.ResumeSandboxResp{}, err
+	}
+	p.mu.RLock()
+	cli := p.client
+	p.mu.RUnlock()
+	resp, err := cli.ResumeSandboxWith(ctx, req)
+	if err != nil {
+		return sandboxdriver.ResumeSandboxResp{}, err
+	}
+	now := time.Now().UTC()
+	if resp.State != sandboxdriver.StateRunning {
+		errMsg := fmt.Sprintf("malformed resume state %q for sandbox %q (expected %q)", resp.State, req.SandboxID, sandboxdriver.StateRunning)
+		p.recordObservedState(req.SandboxID, sandboxdriver.StateUnknown, nil, errMsg, "lifecycle", now, true)
+		return sandboxdriver.ResumeSandboxResp{}, errors.New(errMsg)
+	}
+	p.recordObservedState(req.SandboxID, resp.State, nil, "", "lifecycle", now, true)
+	return resp, nil
+}
+
 // PollStatus queries sandbox.status as the Zone 1 supervisor of record.
 // Whenever status cannot be read (RPC error, timeout, malformed state, or driver loss),
 // it records and emits StateUnknown ("unknown") — NEVER "running".
@@ -1342,6 +1451,12 @@ func (p *Provider) pollStatus(ctx context.Context, sandboxID, remoteRef, egressP
 		Source:          "poll",
 		ObservedAt:      obsAt,
 		EffectiveEgress: cloneEffectiveEgress(resp.EffectiveEgress),
+
+		SleepTier:              resp.SleepTier,
+		FilesystemGenerationID: resp.FilesystemGenerationID,
+		HeldMemoryBytes:        resp.HeldMemoryBytes,
+		HeldDiskBytes:          resp.HeldDiskBytes,
+		PlacementKey:           resp.PlacementKey,
 	}
 	p.recordObservedState(sandboxID, resp.State, resp.ExitCode, resp.Detail, "poll", obsAt, false)
 	return ev, nil
@@ -1719,6 +1834,12 @@ func (p *Provider) handlePushState(n sandboxdriver.SandboxStateNotif) {
 			Detail:     detail,
 			Source:     "push",
 			ObservedAt: obsAt,
+
+			SleepTier:              n.SleepTier,
+			FilesystemGenerationID: n.FilesystemGenerationID,
+			HeldMemoryBytes:        n.HeldMemoryBytes,
+			HeldDiskBytes:          n.HeldDiskBytes,
+			PlacementKey:           n.PlacementKey,
 		})
 	}
 }

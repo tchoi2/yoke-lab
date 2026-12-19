@@ -359,6 +359,8 @@ CREATE TABLE IF NOT EXISTS agent_notices (
     task_id           TEXT NOT NULL DEFAULT '',
     text              TEXT NOT NULL,
     tier              TEXT NOT NULL DEFAULT '',
+    wake_path         TEXT NOT NULL DEFAULT '',
+    fallback_reason   TEXT NOT NULL DEFAULT '',
     snapshot_restored INTEGER NOT NULL DEFAULT 0,
     setup_ran         INTEGER NOT NULL DEFAULT 0,
     ignored_dirs_json TEXT NOT NULL DEFAULT '[]',
@@ -491,6 +493,17 @@ func migrateOrchestratorSchema(db *sql.DB) error {
 		`ALTER TABLE environments ADD COLUMN work_lost_at TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE environments ADD COLUMN root_dev INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE environments ADD COLUMN degraded_reason TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE environments ADD COLUMN sleep_tier TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE environments ADD COLUMN filesystem_generation_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE environments ADD COLUMN suspended_snapshot_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE environments ADD COLUMN suspended_at TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE environments ADD COLUMN tier_entered_at TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE environments ADD COLUMN held_memory_bytes INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE environments ADD COLUMN held_disk_bytes INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE environments ADD COLUMN placement_key TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE environments ADD COLUMN sleep_seq INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE environments ADD COLUMN last_wake_path TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE environments ADD COLUMN demotion_reason TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE inbox ADD COLUMN task_id TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE agent_holds ADD COLUMN wrapper_start_time INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE agent_holds ADD COLUMN child_start_time INTEGER NOT NULL DEFAULT 0`,
@@ -500,6 +513,8 @@ func migrateOrchestratorSchema(db *sql.DB) error {
 		`ALTER TABLE driver_runs ADD COLUMN origin TEXT NOT NULL DEFAULT 'configured'`,
 		`ALTER TABLE agy_conversation_guards ADD COLUMN main_blob_sha256 TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE agy_conversation_guards ADD COLUMN agy_version TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE agent_notices ADD COLUMN wake_path TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE agent_notices ADD COLUMN fallback_reason TEXT NOT NULL DEFAULT ''`,
 	}
 	for _, stmt := range postAlterStmts {
 		if _, err := db.Exec(stmt); err != nil {
@@ -516,6 +531,9 @@ func migrateOrchestratorSchema(db *sql.DB) error {
 	}
 	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_environments_work_lost ON environments(work_lost) WHERE work_lost <> 0`); err != nil {
 		return fmt.Errorf("create environments work_lost index: %w", err)
+	}
+	if _, err := db.Exec(sleepGenerationsSchemaSQL); err != nil {
+		return fmt.Errorf("create sleep_generations schema: %w", err)
 	}
 	return nil
 }
@@ -3340,7 +3358,9 @@ func (d *DaemonStore) UpdateSessionNativeRef(fence LeaderFence, sessionID, nativ
 const environmentSelectCols = `
 	id, workspace_id, kind, root_path, root_dev, owner_principal, remote_principal, driver_name, sandbox_id, remote_ref,
 	egress_profile, repo_ref, last_snapshot_id, last_promoted_snapshot_id, snapshot_pending, state, last_error,
-	work_lost, work_lost_kind, work_lost_summary, work_lost_at, created_at, updated_at`
+	work_lost, work_lost_kind, work_lost_summary, work_lost_at, created_at, updated_at,
+	sleep_tier, filesystem_generation_id, suspended_snapshot_id, suspended_at, tier_entered_at,
+	held_memory_bytes, held_disk_bytes, placement_key, sleep_seq, last_wake_path, demotion_reason`
 
 func scanEnvironment(scanner interface{ Scan(...any) error }) (Environment, error) {
 	var e Environment
@@ -3350,6 +3370,8 @@ func scanEnvironment(scanner interface{ Scan(...any) error }) (Environment, erro
 		&e.ID, &e.WorkspaceID, &e.Kind, &e.RootPath, &rootDevInt, &e.OwnerPrincipal, &e.RemotePrincipal, &e.DriverName, &e.SandboxID, &e.RemoteRef,
 		&e.EgressProfile, &e.RepoRef, &e.LastSnapshotID, &e.LastPromotedSnapshotID, &snapshotPendingInt, &e.State, &e.LastError,
 		&workLostInt, &e.WorkLostKind, &e.WorkLostSummary, &e.WorkLostAt, &e.CreatedAt, &e.UpdatedAt,
+		&e.SleepTier, &e.FilesystemGenerationID, &e.SuspendedSnapshotID, &e.SuspendedAt, &e.TierEnteredAt,
+		&e.HeldMemoryBytes, &e.HeldDiskBytes, &e.PlacementKey, &e.SleepSeq, &e.LastWakePath, &e.DemotionReason,
 	)
 	if rootDevInt > 0 {
 		e.RootDev = uint64(rootDevInt)
@@ -3373,7 +3395,9 @@ func (d *DaemonStore) GetAgentEnvironment(agentID string) (Environment, error) {
 	row := d.db.QueryRow(`
 		SELECT e.id, e.workspace_id, e.kind, e.root_path, e.root_dev, e.owner_principal, e.remote_principal, e.driver_name, e.sandbox_id, e.remote_ref,
 		       e.egress_profile, e.repo_ref, e.last_snapshot_id, e.last_promoted_snapshot_id, e.snapshot_pending, e.state, e.last_error,
-		       e.work_lost, e.work_lost_kind, e.work_lost_summary, e.work_lost_at, e.created_at, e.updated_at
+		       e.work_lost, e.work_lost_kind, e.work_lost_summary, e.work_lost_at, e.created_at, e.updated_at,
+		       e.sleep_tier, e.filesystem_generation_id, e.suspended_snapshot_id, e.suspended_at, e.tier_entered_at,
+		       e.held_memory_bytes, e.held_disk_bytes, e.placement_key, e.sleep_seq, e.last_wake_path, e.demotion_reason
 		FROM workspace_mounts wm
 		JOIN environments e ON e.id = wm.environment_id
 		WHERE wm.agent_id = ? AND wm.active = 1
@@ -3673,7 +3697,9 @@ func (d *DaemonStore) ListRemoteAgentsForReconcile() ([]RemoteAgentEnvironment, 
 		       a.created_at, a.updated_at, a.retired_at,
 		       e.id, e.workspace_id, e.kind, e.root_path, e.root_dev, e.owner_principal, e.remote_principal, e.driver_name, e.sandbox_id, e.remote_ref,
 		       e.egress_profile, e.repo_ref, e.last_snapshot_id, e.last_promoted_snapshot_id, e.snapshot_pending, e.state, e.last_error,
-		       e.work_lost, e.work_lost_kind, e.work_lost_summary, e.work_lost_at, e.created_at, e.updated_at
+		       e.work_lost, e.work_lost_kind, e.work_lost_summary, e.work_lost_at, e.created_at, e.updated_at,
+		       e.sleep_tier, e.filesystem_generation_id, e.suspended_snapshot_id, e.suspended_at, e.tier_entered_at,
+		       e.held_memory_bytes, e.held_disk_bytes, e.placement_key, e.sleep_seq, e.last_wake_path, e.demotion_reason
 		FROM agents a
 		JOIN workspace_mounts wm ON wm.agent_id = a.id AND wm.active = 1
 		JOIN environments e ON e.id = wm.environment_id
@@ -3705,7 +3731,9 @@ func (d *DaemonStore) ListRemoteEnvironmentsWithErrors() ([]RemoteAgentEnvironme
 		       a.created_at, a.updated_at, a.retired_at,
 		       e.id, e.workspace_id, e.kind, e.root_path, e.root_dev, e.owner_principal, e.remote_principal, e.driver_name, e.sandbox_id, e.remote_ref,
 		       e.egress_profile, e.repo_ref, e.last_snapshot_id, e.last_promoted_snapshot_id, e.snapshot_pending, e.state, e.last_error,
-		       e.work_lost, e.work_lost_kind, e.work_lost_summary, e.work_lost_at, e.created_at, e.updated_at
+		       e.work_lost, e.work_lost_kind, e.work_lost_summary, e.work_lost_at, e.created_at, e.updated_at,
+		       e.sleep_tier, e.filesystem_generation_id, e.suspended_snapshot_id, e.suspended_at, e.tier_entered_at,
+		       e.held_memory_bytes, e.held_disk_bytes, e.placement_key, e.sleep_seq, e.last_wake_path, e.demotion_reason
 		FROM agents a
 		JOIN workspace_mounts wm ON wm.agent_id = a.id AND wm.active = 1
 		JOIN environments e ON e.id = wm.environment_id
@@ -3853,6 +3881,8 @@ func scanRemoteAgentEnvironments(rows *sql.Rows) ([]RemoteAgentEnvironment, erro
 			&e.ID, &e.WorkspaceID, &e.Kind, &e.RootPath, &rootDevInt, &e.OwnerPrincipal, &e.RemotePrincipal, &e.DriverName, &e.SandboxID, &e.RemoteRef,
 			&e.EgressProfile, &e.RepoRef, &e.LastSnapshotID, &e.LastPromotedSnapshotID, &snapshotPendingInt, &e.State, &e.LastError,
 			&workLostInt, &e.WorkLostKind, &e.WorkLostSummary, &e.WorkLostAt, &e.CreatedAt, &e.UpdatedAt,
+			&e.SleepTier, &e.FilesystemGenerationID, &e.SuspendedSnapshotID, &e.SuspendedAt, &e.TierEnteredAt,
+			&e.HeldMemoryBytes, &e.HeldDiskBytes, &e.PlacementKey, &e.SleepSeq, &e.LastWakePath, &e.DemotionReason,
 		); err != nil {
 			return nil, err
 		}
@@ -4149,10 +4179,10 @@ func (d *DaemonStore) RecordAgentNotice(n AgentNotice, now time.Time) (AgentNoti
 	res, err := d.db.Exec(`
 		INSERT OR IGNORE INTO agent_notices
 		  (agent_id, notice_key, kind, subkind, sender, session_id, task_id, text, tier,
-		   snapshot_restored, setup_ran, ignored_dirs_json, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		   wake_path, fallback_reason, snapshot_restored, setup_ran, ignored_dirs_json, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		n.AgentID, n.NoticeKey, n.Kind, n.Subkind, n.Sender, n.SessionID, n.TaskID, n.Text, n.Tier,
-		boolToInt(n.SnapshotRestored), boolToInt(n.SetupRan), string(dirsJSON), formatLeaseTime(now))
+		n.WakePath, n.FallbackReason, boolToInt(n.SnapshotRestored), boolToInt(n.SetupRan), string(dirsJSON), formatLeaseTime(now))
 	if err != nil {
 		return AgentNotice{}, false, err
 	}
@@ -4188,14 +4218,14 @@ func (d *DaemonStore) ListAgentNotices(agentID string, limit int) ([]AgentNotice
 }
 
 const agentNoticeSelect = `SELECT id, agent_id, notice_key, kind, subkind, sender, session_id, task_id, text, tier,
-	snapshot_restored, setup_ran, ignored_dirs_json, created_at FROM agent_notices`
+	wake_path, fallback_reason, snapshot_restored, setup_ran, ignored_dirs_json, created_at FROM agent_notices`
 
 func scanAgentNotice(sc interface{ Scan(...any) error }) (AgentNotice, error) {
 	var n AgentNotice
 	var snap, setup int
 	var dirsJSON string
 	if err := sc.Scan(&n.ID, &n.AgentID, &n.NoticeKey, &n.Kind, &n.Subkind, &n.Sender, &n.SessionID, &n.TaskID,
-		&n.Text, &n.Tier, &snap, &setup, &dirsJSON, &n.CreatedAt); err != nil {
+		&n.Text, &n.Tier, &n.WakePath, &n.FallbackReason, &snap, &setup, &dirsJSON, &n.CreatedAt); err != nil {
 		return AgentNotice{}, err
 	}
 	n.SnapshotRestored, n.SetupRan = snap != 0, setup != 0

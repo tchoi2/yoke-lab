@@ -139,7 +139,12 @@ type AgentStreamEvent struct {
 	Reason         string               `json:"reason,omitempty"`
 	MissedAfterSeq int64                `json:"missed_after_seq,omitempty"`
 	CurrentSeq     int64                `json:"current_seq,omitempty"`
-	Timestamp      string               `json:"timestamp"`
+	// Sleep-tier lifecycle fields (set only on tiered suspend and wake events).
+	SleepTier              string `json:"sleep_tier,omitempty"`
+	FilesystemGenerationID string `json:"filesystem_generation_id,omitempty"`
+	WakePath               string `json:"wake_path,omitempty"`
+	FallbackReason         string `json:"fallback_reason,omitempty"`
+	Timestamp              string `json:"timestamp"`
 }
 
 const (
@@ -861,19 +866,36 @@ func (o *Orchestrator) PublishAgentEvent(ev AgentStreamEvent) (AgentStreamEvent,
 }
 
 func (o *Orchestrator) emitLifecyclePhase(agentID string, phase AgentLifecyclePhase, detail string, agentState store.AgentState, envState, snapshotID string) {
+	o.emitSleepLifecycle(agentID, phase, detail, agentState, envState, snapshotID, sleepLifecycleFields{})
+}
+
+// sleepLifecycleFields are the optional sleep-tier fields of a lifecycle event.
+type sleepLifecycleFields struct {
+	Tier           string
+	Generation     string
+	WakePath       string
+	FallbackReason string
+}
+
+// emitSleepLifecycle is emitLifecyclePhase with the sleep-tier payload fields.
+func (o *Orchestrator) emitSleepLifecycle(agentID string, phase AgentLifecyclePhase, detail string, agentState store.AgentState, envState, snapshotID string, sl sleepLifecycleFields) {
 	if !phase.Valid() || o.eventHub == nil || strings.TrimSpace(agentID) == "" {
 		return
 	}
 	_, _ = o.eventHub.publish(AgentStreamEvent{
-		Type:       StreamEventLifecycle,
-		AgentID:    agentID,
-		TurnSeq:    o.CurrentTurnSeq(agentID),
-		Phase:      phase,
-		AgentState: agentState,
-		EnvState:   envState,
-		SnapshotID: snapshotID,
-		Text:       strings.TrimSpace(detail),
-		Timestamp:  o.now().Format(time.RFC3339Nano),
+		Type:                   StreamEventLifecycle,
+		AgentID:                agentID,
+		TurnSeq:                o.CurrentTurnSeq(agentID),
+		Phase:                  phase,
+		AgentState:             agentState,
+		EnvState:               envState,
+		SnapshotID:             snapshotID,
+		Text:                   strings.TrimSpace(detail),
+		SleepTier:              sl.Tier,
+		FilesystemGenerationID: sl.Generation,
+		WakePath:               sl.WakePath,
+		FallbackReason:         sl.FallbackReason,
+		Timestamp:              o.now().Format(time.RFC3339Nano),
 	})
 }
 

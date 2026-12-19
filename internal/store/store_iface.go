@@ -118,6 +118,16 @@ type Store interface {
 	ListRemoteAgentsForReconcile() ([]RemoteAgentEnvironment, error)
 	ListRemoteEnvironmentsWithErrors() ([]RemoteAgentEnvironment, error)
 	ListAllRemoteEnvironments() ([]Environment, error)
+
+	// Sleep-tier single-use generation fence (sleep_generations.go).
+	RecordSleepGenerationFenced(fence LeaderFence, envID string, gen SleepGeneration, upd SleepEnvUpdate, hold *SleepHold, now time.Time) (int64, error)
+	ConsumeSleepGenerationFenced(fence LeaderFence, envID, generationID string, swap *SleepHoldSwap, now time.Time) (int64, SessionLease, error)
+	ActiveSleepGeneration(envID string) (SleepGeneration, error)
+	ListSleepGenerations(envID string) ([]SleepGeneration, error)
+	FinishSleepWakeFenced(fence LeaderFence, envID, wakePath string, held SleepHeld, now time.Time) error
+	AbandonSleepGenerationsFenced(fence LeaderFence, envID string, now time.Time) error
+	ClearSleepStateFenced(fence LeaderFence, envID, wakePath string, now time.Time) error
+	RenewSleepHoldsFenced(fence LeaderFence, ttl time.Duration, now time.Time) (int, error)
 	RecordDriverRun(driverName, runID, origin string, now time.Time) error
 	ListDriverRuns(driverName string) ([]string, error)
 	ListReapableDriverRuns(driverName string) ([]string, error)

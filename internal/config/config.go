@@ -663,6 +663,91 @@ type SandboxConfig struct {
 	OrphanScanInterval string                `toml:"orphan_scan_interval"`
 	OrphanGracePeriod  string                `toml:"orphan_grace_period"`
 	Drivers            []SandboxDriverConfig `toml:"drivers"`
+	// Sleep configures driver-side sleep tiers for idle remote sandboxes. The zero
+	// value (tiers = []) keeps today's destroy-on-sleep behaviour exactly.
+	Sleep SandboxSleepConfig `toml:"sleep"`
+}
+
+// SandboxSleepConfig is the [sandbox.sleep] table. Tiers lists the sleep tiers
+// Zone 1 may ask a driver to suspend into; this release accepts at most one of
+// "hot" or "cold". ResumeTimeout bounds every tiered resume and is required when
+// Tiers is non-empty (no default is invented: validation fails closed).
+type SandboxSleepConfig struct {
+	Tiers         []string `toml:"tiers"`
+	ResumeTimeout string   `toml:"resume_timeout"`
+}
+
+// Enabled reports whether any sleep tier is configured.
+func (c SandboxSleepConfig) Enabled() bool { return len(c.Tiers) > 0 }
+
+// ResumeTimeoutDuration parses ResumeTimeout. It returns 0 when sleep tiers are
+// disabled and an error when they are enabled and the value is missing or not a
+// positive duration.
+func (c SandboxSleepConfig) ResumeTimeoutDuration() (time.Duration, error) {
+	v := strings.TrimSpace(c.ResumeTimeout)
+	if v == "" {
+		if c.Enabled() {
+			return 0, fmt.Errorf("sandbox.sleep.resume_timeout is required when sandbox.sleep.tiers is non-empty")
+		}
+		return 0, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		return 0, fmt.Errorf("sandbox.sleep.resume_timeout %q: %w", c.ResumeTimeout, err)
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("sandbox.sleep.resume_timeout %q must be a positive duration", c.ResumeTimeout)
+	}
+	return d, nil
+}
+
+// supportedSleepTiers are the tiers this release can drive end to end. "warm"
+// is a known protocol tier but has no Zone 1 support yet (single-use restore and
+// clock verification), so configuring it fails closed.
+var supportedSleepTiers = map[string]bool{
+	sandboxdriver.SleepTierHot:  true,
+	sandboxdriver.SleepTierCold: true,
+}
+
+// maxConfiguredSleepTiers is the number of tiers this release accepts: a single
+// target tier. A multi-tier ladder needs the demotion policy, which is not built.
+const maxConfiguredSleepTiers = 1
+
+// validateSleepTierList checks one configured tier list: known, supported,
+// unique, non-blank entries. field names the key in error messages.
+func validateSleepTierList(field string, tiers []string) error {
+	seen := make(map[string]bool, len(tiers))
+	for _, raw := range tiers {
+		t := strings.TrimSpace(raw)
+		if t != raw || t == "" {
+			return fmt.Errorf("%s: tier %q must be a non-blank lowercase tier name without surrounding spaces", field, raw)
+		}
+		if !sandboxdriver.IsValidSleepTier(t) {
+			return fmt.Errorf("%s: unknown sleep tier %q (expected %q or %q)", field, t, sandboxdriver.SleepTierHot, sandboxdriver.SleepTierCold)
+		}
+		if !supportedSleepTiers[t] {
+			return fmt.Errorf("%s: sleep tier %q is not supported by this release (supported: %q, %q)", field, t, sandboxdriver.SleepTierHot, sandboxdriver.SleepTierCold)
+		}
+		if seen[t] {
+			return fmt.Errorf("%s: duplicate sleep tier %q", field, t)
+		}
+		seen[t] = true
+	}
+	return nil
+}
+
+// Validate checks [sandbox.sleep] fail closed.
+func (c SandboxSleepConfig) Validate() error {
+	if err := validateSleepTierList("sandbox.sleep.tiers", c.Tiers); err != nil {
+		return err
+	}
+	if len(c.Tiers) > maxConfiguredSleepTiers {
+		return fmt.Errorf("sandbox.sleep.tiers: at most %d tier may be configured in this release, got %d (%v)", maxConfiguredSleepTiers, len(c.Tiers), c.Tiers)
+	}
+	if _, err := c.ResumeTimeoutDuration(); err != nil {
+		return err
+	}
+	return nil
 }
 
 // SandboxDriverConfig defines a single [[sandbox.drivers]] entry mapping cleanly
@@ -704,6 +789,32 @@ type SandboxDriverConfig struct {
 	PollInterval           string   `toml:"poll_interval"`
 	StatusTimeout          string   `toml:"status_timeout"`
 	RejectSecretEnv        bool     `toml:"reject_secret_env"`
+	// SleepTiers optionally narrows [sandbox.sleep].tiers for this driver. Nil or
+	// empty means "use the global list"; a non-empty list must be a subset of it.
+	SleepTiers []string `toml:"sleep_tiers"`
+}
+
+// EffectiveSleepTiers returns the configured sleep tiers for this driver: the
+// global list narrowed by the driver's own list when one is set. It does not
+// consult the driver's handshake; Zone 1 intersects with that at use time.
+func (d SandboxDriverConfig) EffectiveSleepTiers(global SandboxSleepConfig) []string {
+	if len(global.Tiers) == 0 {
+		return nil
+	}
+	if len(d.SleepTiers) == 0 {
+		return append([]string(nil), global.Tiers...)
+	}
+	allowed := make(map[string]bool, len(d.SleepTiers))
+	for _, t := range d.SleepTiers {
+		allowed[t] = true
+	}
+	var out []string
+	for _, t := range global.Tiers {
+		if allowed[t] {
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 // EffectiveMinIsolation returns the driver's normalized minimum isolation level,
@@ -888,6 +999,13 @@ func (s SandboxConfig) Validate() error {
 	if strings.ContainsRune(s.DefaultSpec, 0) {
 		return fmt.Errorf("sandbox.default_spec must not contain NUL bytes")
 	}
+	if err := s.Sleep.Validate(); err != nil {
+		return err
+	}
+	globalSleep := make(map[string]bool, len(s.Sleep.Tiers))
+	for _, t := range s.Sleep.Tiers {
+		globalSleep[t] = true
+	}
 
 	seen := make(map[string]bool, len(s.Drivers))
 	for i, drv := range s.Drivers {
@@ -983,6 +1101,17 @@ func (s SandboxConfig) Validate() error {
 			d, err := time.ParseDuration(kt)
 			if err != nil || d <= 0 {
 				return fmt.Errorf("sandbox.drivers[%q]: keepalive_timeout %q must be a positive duration", name, drv.KeepaliveTimeout)
+			}
+		}
+		if len(drv.SleepTiers) > 0 {
+			field := fmt.Sprintf("sandbox.drivers[%q].sleep_tiers", name)
+			if err := validateSleepTierList(field, drv.SleepTiers); err != nil {
+				return err
+			}
+			for _, t := range drv.SleepTiers {
+				if !globalSleep[t] {
+					return fmt.Errorf("%s: tier %q is not in sandbox.sleep.tiers %v (a driver list may only narrow the global list)", field, t, s.Sleep.Tiers)
+				}
 			}
 		}
 		if drv.MaxMissedKeepalives < 0 {
