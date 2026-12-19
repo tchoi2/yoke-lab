@@ -67,3 +67,39 @@ func TestGatewayCredentialForUpstreamEnvPerLaunch(t *testing.T) {
 		t.Fatal("unreachable")
 	}
 }
+
+func TestProviderCredentialForUpstreamKindAndBaseURL(t *testing.T) {
+	const up = "https://gw.example.com/openai/v1"
+	cases := []struct {
+		name        string
+		cfg         Config
+		upstream    string
+		kind        string
+		wantKey     string
+		wantMatched bool
+	}{
+		{"exact openai match", Config{Providers: []ProviderConfig{gwProv("openai", up, "prov")}}, up, "openai", "prov", true},
+		{"kind case and space", Config{Providers: []ProviderConfig{gwProv(" OpenAI ", up, "prov")}}, up, "openai", "prov", true},
+		{"trailing slash host case default port", Config{Providers: []ProviderConfig{gwProv("openai", "HTTPS://GW.example.com:443/openai/v1/", "prov")}}, up, "openai", "prov", true},
+		{"gemini kind for genai", Config{Providers: []ProviderConfig{gwProv("gemini", up, "g")}}, up, "gemini", "g", true},
+		{"wrong kind never matches", Config{Providers: []ProviderConfig{gwProv("anthropic", up, "a"), gwProv("gemini", up, "g")}}, up, "openai", "", false},
+		{"empty kind never matches", Config{Providers: []ProviderConfig{gwProv("", up, "x")}}, up, "openai", "", false},
+		{"empty wanted kind", Config{Providers: []ProviderConfig{gwProv("openai", up, "x")}}, up, "", "", false},
+		{"different host", Config{Providers: []ProviderConfig{gwProv("openai", "https://other.example.com/openai/v1", "x")}}, up, "openai", "", false},
+		{"different scheme", Config{Providers: []ProviderConfig{gwProv("openai", "http://gw.example.com/openai/v1", "x")}}, up, "openai", "", false},
+		{"different port", Config{Providers: []ProviderConfig{gwProv("openai", "https://gw.example.com:8443/openai/v1", "x")}}, up, "openai", "", false},
+		{"path prefix is not a match", Config{Providers: []ProviderConfig{gwProv("openai", "https://gw.example.com/openai", "x")}}, up, "openai", "", false},
+		{"longer path is not a match", Config{Providers: []ProviderConfig{gwProv("openai", up+"/x", "x")}}, up, "openai", "", false},
+		{"userinfo never matches", Config{Providers: []ProviderConfig{gwProv("openai", "https://u@gw.example.com/openai/v1", "x")}}, up, "openai", "", false},
+		{"top-level openai key never used", Config{OpenAIAPIKey: "top", GeminiAPIKey: "top"}, up, "openai", "", false},
+		{"matched entry without key fails closed, no fallthrough to later key-bearing entry of other kind", Config{Providers: []ProviderConfig{{Name: "a", Kind: "openai", BaseURL: up, APIKeyEnv: "UNSET"}, gwProv("gemini", up, "g")}}, up, "openai", "", true},
+		{"second matching entry with key wins over keyless first", Config{Providers: []ProviderConfig{{Name: "a", Kind: "openai", BaseURL: up}, gwProv("openai", up, "second")}}, up, "openai", "second", true},
+		{"invalid upstream", Config{Providers: []ProviderConfig{gwProv("openai", up, "x")}}, "not a url", "openai", "", false},
+	}
+	for _, tc := range cases {
+		key, _, matched := tc.cfg.ProviderCredentialForUpstream(tc.upstream, tc.kind)
+		if key != tc.wantKey || matched != tc.wantMatched {
+			t.Errorf("%s: got (%q,%v) want (%q,%v)", tc.name, key, matched, tc.wantKey, tc.wantMatched)
+		}
+	}
+}

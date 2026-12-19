@@ -20,6 +20,22 @@ import (
 	"time"
 )
 
+// GatewayProtocol selects the model API surface the gateway route serves: the
+// method + path allowlist, the accepted credential headers and the query filter.
+type GatewayProtocol string
+
+const (
+	// GatewayProtocolAnthropic (the zero value) is the Anthropic Messages API as
+	// used by Claude Code: x-api-key or Authorization: Bearer.
+	GatewayProtocolAnthropic GatewayProtocol = ""
+	// GatewayProtocolOpenAI is the OpenAI Chat Completions surface used by agy with
+	// AGY_LLM_GATEWAY_WIRE_PROTOCOL=openai: Authorization: Bearer only.
+	GatewayProtocolOpenAI GatewayProtocol = "openai"
+	// GatewayProtocolGenAI is the Gemini generateContent surface used by agy with
+	// AGY_LLM_GATEWAY_WIRE_PROTOCOL=genai: Authorization: Bearer only.
+	GatewayProtocolGenAI GatewayProtocol = "genai"
+)
+
 // GatewayConfig configures the credential-injecting model gateway route of an
 // EgressBroker. The jail only ever holds Placeholder; the real credential lives
 // in this struct (Zone 1, broker memory) and is swapped into the upstream
@@ -46,9 +62,26 @@ type GatewayConfig struct {
 	AllowLoopbackUpstream bool
 
 	// PathPrefix is the base-URL path prefix of the upstream (for example "/anthropic");
-	// "" for none. Only POST {prefix}/v1/messages, POST {prefix}/v1/messages/count_tokens
-	// and GET {prefix}/v1/models[/...] are forwarded.
+	// "" for none. Only the Protocol's routes under it are forwarded:
+	//   anthropic: POST {prefix}/v1/messages, POST {prefix}/v1/messages/count_tokens,
+	//              GET {prefix}/v1/models[/{id}]
+	//   openai:    POST {root}/chat/completions, GET {root}/models
+	//   genai:     POST {root}/models/{id}:streamGenerateContent, GET {root}/models
+	// where {root} is the prefix itself when it already ends in the protocol's
+	// version segment ("/v1" for openai, "/v1beta" for genai) and the prefix plus
+	// that segment otherwise (the exact URL construction of agy 1.6.1).
 	PathPrefix string
+
+	// Protocol selects the served API surface; the zero value is Anthropic.
+	Protocol GatewayProtocol
+
+	// AcceptLoopbackBridgeHost additionally routes origin-form requests whose Host
+	// is the IPv4 loopback literal 127.0.0.1 to the gateway. Inside the jail that
+	// address is the loopback bridge listener, which forwards exclusively to this
+	// broker's socket, so it names the broker itself. It is needed by clients that
+	// refuse plain-http base URLs on non-loopback hostnames (agy). The request still
+	// passes every gateway check; nothing else is reachable through that name.
+	AcceptLoopbackBridgeHost bool
 
 	// AllowInsecureCredential is a separate explicit opt-in that permits injecting
 	// the real Credential toward a loopback upstream. It is refused by default
@@ -71,6 +104,9 @@ type gateway struct {
 	placeholder string
 	credential  string
 	prefix      string
+	protocol    GatewayProtocol
+	apiRoot     string // version root under prefix for openai/genai
+	bridgeHost  bool
 	needles     [][]byte
 	loopbackOK  bool
 	transport   *http.Transport
@@ -107,6 +143,16 @@ func newGateway(cfg *GatewayConfig, b *EgressBroker) (*gateway, error) {
 			return nil, fmt.Errorf("gateway path prefix is not a clean absolute path")
 		}
 	}
+	apiRoot := ""
+	switch cfg.Protocol {
+	case GatewayProtocolAnthropic:
+	case GatewayProtocolOpenAI:
+		apiRoot = versionRoot(prefix, "/v1")
+	case GatewayProtocolGenAI:
+		apiRoot = versionRoot(prefix, "/v1beta")
+	default:
+		return nil, fmt.Errorf("gateway protocol %q is not supported", cfg.Protocol)
+	}
 	// Strip path/query: the jail request path (under the prefix) is preserved verbatim.
 	origin := &url.URL{Scheme: up.Scheme, Host: up.Host}
 
@@ -115,6 +161,9 @@ func newGateway(cfg *GatewayConfig, b *EgressBroker) (*gateway, error) {
 		placeholder: cfg.Placeholder,
 		credential:  cfg.Credential,
 		prefix:      prefix,
+		protocol:    cfg.Protocol,
+		apiRoot:     apiRoot,
+		bridgeHost:  cfg.AcceptLoopbackBridgeHost,
 		needles:     credentialNeedles(cfg.Credential),
 		loopbackOK:  cfg.AllowLoopbackUpstream,
 	}
@@ -131,6 +180,20 @@ func newGateway(cfg *GatewayConfig, b *EgressBroker) (*gateway, error) {
 		DisableCompression:    true,
 	}
 	return g, nil
+}
+
+// versionRoot mirrors agy's base URL handling: the version segment is appended
+// unless the base path already ends with it.
+func versionRoot(prefix, version string) string {
+	if strings.HasSuffix(prefix, version) {
+		return prefix
+	}
+	return prefix + version
+}
+
+// servesHost reports whether an origin-form Host names this gateway.
+func (g *gateway) servesHost(host, virtualHost string) bool {
+	return host == virtualHost || (g.bridgeHost && host == "127.0.0.1")
 }
 
 // dial applies SSRF / DNS-rebinding validation to the upstream unless the
@@ -169,9 +232,31 @@ func ctEqual(a, b string) bool {
 	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }
 
-// classify inspects x-api-key and Authorization. Every present credential header
-// must equal the placeholder; absent or empty headers are not credentials.
+// classify inspects the credential headers. Every present credential header must
+// equal the placeholder; absent or empty headers are not credentials. The openai
+// and genai protocols accept exactly one Authorization: Bearer <placeholder> and
+// refuse any other credential-bearing header (x-api-key, x-goog-api-key, api-key).
 func (g *gateway) classify(h http.Header) gatewayAuth {
+	if g.protocol != GatewayProtocolAnthropic {
+		for _, k := range []string{"X-Api-Key", "X-Goog-Api-Key", "Api-Key"} {
+			if len(h.Values(k)) > 0 {
+				return authInvalid
+			}
+		}
+		auths := h.Values("Authorization")
+		switch {
+		case len(auths) == 0:
+			return authMissing
+		case len(auths) > 1:
+			return authInvalid
+		}
+		const prefix = "Bearer "
+		v := auths[0]
+		if len(v) < len(prefix) || !strings.EqualFold(v[:len(prefix)], prefix) || !ctEqual(v[len(prefix):], g.placeholder) {
+			return authInvalid
+		}
+		return authBearer
+	}
 	keys := h.Values("X-Api-Key")
 	auths := h.Values("Authorization")
 	if len(keys) == 0 && len(auths) == 0 {
@@ -237,6 +322,29 @@ func (g *gateway) routeAllowed(r *http.Request) bool {
 	if !strings.HasPrefix(p, g.prefix) {
 		return false
 	}
+	switch g.protocol {
+	case GatewayProtocolOpenAI:
+		switch r.Method {
+		case http.MethodPost:
+			return p == g.apiRoot+"/chat/completions"
+		case http.MethodGet:
+			return p == g.apiRoot+"/models"
+		}
+		return false
+	case GatewayProtocolGenAI:
+		switch r.Method {
+		case http.MethodPost:
+			id, ok := strings.CutPrefix(p, g.apiRoot+"/models/")
+			if !ok {
+				return false
+			}
+			id, ok = strings.CutSuffix(id, ":streamGenerateContent")
+			return ok && genaiModelID(id)
+		case http.MethodGet:
+			return p == g.apiRoot+"/models"
+		}
+		return false
+	}
 	rest := p[len(g.prefix):]
 	switch r.Method {
 	case http.MethodPost:
@@ -250,6 +358,20 @@ func (g *gateway) routeAllowed(r *http.Request) bool {
 		return ok && id != "" && !strings.Contains(id, "/")
 	}
 	return false
+}
+
+// genaiModelID accepts one non-empty path segment of model-name characters.
+func genaiModelID(id string) bool {
+	if id == "" || len(id) > 128 || id[0] == '.' {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.') {
+			return false
+		}
+	}
+	return true
 }
 
 func hasUpgrade(h http.Header) bool {
@@ -451,12 +573,8 @@ func (b *EgressBroker) serveGateway(w http.ResponseWriter, r *http.Request) {
 			h.Del("X-HTTP-Method-Override")
 			h.Del("X-HTTP-Method")
 			h.Del("X-Method-Override")
-			// Only Claude Code's own query parameter survives.
-			modelsRoute := false
-			if rest, ok := strings.CutPrefix(pr.Out.URL.EscapedPath(), g.prefix); ok {
-				modelsRoute = strings.HasPrefix(rest, "/v1/models")
-			}
-			pr.Out.URL.RawQuery = filterGatewayQuery(modelsRoute, pr.Out.URL.Query())
+			// Only the harness's own query parameters survive.
+			pr.Out.URL.RawQuery = g.filterQuery(r.Method, pr.Out.URL.EscapedPath(), pr.Out.URL.Query())
 			h.Del("Forwarded")
 			h.Del("X-Forwarded-For")
 			h.Del("X-Forwarded-Host")
@@ -467,6 +585,8 @@ func (b *EgressBroker) serveGateway(w http.ResponseWriter, r *http.Request) {
 				return // loopback replay: placeholder is forwarded unchanged.
 			}
 			h.Del("X-Api-Key")
+			h.Del("X-Goog-Api-Key")
+			h.Del("Api-Key")
 			h.Del("Authorization")
 			if kind == authBearer {
 				h.Set("Authorization", "Bearer "+g.credential)
@@ -515,6 +635,43 @@ func (b *EgressBroker) serveGateway(w http.ResponseWriter, r *http.Request) {
 		},
 	}
 	rp.ServeHTTP(&noInformationalWriter{ResponseWriter: w}, r)
+}
+
+// filterQuery keeps only the query parameters the protocol's client sends on the
+// (already allowlisted) route: none for openai; pageSize/pageToken on the genai
+// model listing and alt=sse on streamGenerateContent; and the Anthropic set below.
+func (g *gateway) filterQuery(method, escapedPath string, q url.Values) string {
+	switch g.protocol {
+	case GatewayProtocolOpenAI:
+		return ""
+	case GatewayProtocolGenAI:
+		out := url.Values{}
+		if method == http.MethodGet {
+			if v := q.Get("pageSize"); v != "" && len(v) <= 4 && allDigits(v) {
+				out.Set("pageSize", v)
+			}
+			if v := q.Get("pageToken"); v != "" && len(v) <= 512 && simpleToken(v) {
+				out.Set("pageToken", v)
+			}
+		} else if q.Get("alt") == "sse" {
+			out.Set("alt", "sse")
+		}
+		return out.Encode()
+	}
+	modelsRoute := false
+	if rest, ok := strings.CutPrefix(escapedPath, g.prefix); ok {
+		modelsRoute = strings.HasPrefix(rest, "/v1/models")
+	}
+	return filterGatewayQuery(modelsRoute, q)
+}
+
+func allDigits(v string) bool {
+	for i := 0; i < len(v); i++ {
+		if v[i] < '0' || v[i] > '9' {
+			return false
+		}
+	}
+	return v != ""
 }
 
 // filterGatewayQuery keeps only the query parameters Claude Code uses: beta=true on

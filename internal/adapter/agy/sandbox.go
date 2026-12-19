@@ -3,13 +3,13 @@ package agy
 import (
 	"encoding/json"
 	"fmt"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/tchoi2/yoke/internal/adapter"
 	"github.com/tchoi2/yoke/internal/agentproc"
 	"github.com/tchoi2/yoke/internal/sandbox"
 	"github.com/tchoi2/yoke/internal/sandbox/broker"
@@ -173,64 +173,35 @@ func (a *Adapter) prepareJailedLaunch(
 		roPaths = appendUniquePath(roPaths, hooksFile)
 	}
 
-	rawGatewayURL := strings.TrimSpace(policyEnv["AGY_LLM_GATEWAY_URL"])
-	if rawGatewayURL == "" {
-		rawGatewayURL = strings.TrimSpace(os.Getenv("AGY_LLM_GATEWAY_URL"))
-	}
-
 	proxyEnv, err := broker.ProxyEnv(broker.DefaultVirtualHost, broker.DefaultBridgePort)
 	if err != nil {
 		return nil, fmt.Errorf("build broker proxy env: %w", err)
 	}
 
-	var (
-		defaultUpstream     *url.URL
-		virtualRoutes       map[string]*url.URL
-		rewrittenGatewayURL string
-		allowDomains        []string
-	)
+	var allowDomains []string
 	seenDomain := make(map[string]bool)
-	addDomain := func(d string) {
+	for _, d := range a.cfg.AllowDomains {
 		s := strings.TrimSpace(d)
 		if s == "" || seenDomain[strings.ToLower(s)] {
-			return
+			continue
 		}
 		seenDomain[strings.ToLower(s)] = true
 		allowDomains = append(allowDomains, s)
 	}
-	for _, d := range a.cfg.AllowDomains {
-		addDomain(d)
-	}
 
-	if rawGatewayURL != "" {
-		if u, uerr := url.Parse(rawGatewayURL); uerr == nil && u.Scheme != "" && u.Host != "" {
-			scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
-			if isLocalUpstreamURL(u) {
-				origin := &url.URL{Scheme: scheme, Host: u.Host}
-				defaultUpstream = origin
-				virtualRoutes = map[string]*url.URL{
-					"replay.yoke.internal": origin,
-				}
-				pathSuffix := u.EscapedPath()
-				if pathSuffix == "/" {
-					pathSuffix = ""
-				}
-				// agy refuses plain http:// for non-loopback hostnames, so target the
-				// jailed namespace's local bridge listener (127.0.0.1:DefaultBridgePort),
-				// which forwards exclusively over broker.sock to DefaultUpstream.
-				rewrittenGatewayURL = fmt.Sprintf("http://127.0.0.1:%d%s", broker.DefaultBridgePort, pathSuffix)
-			} else if scheme == "https" || scheme == "http" {
-				addDomain(u.Host)
-			}
-		}
+	// Model gateway: the jail only ever holds the placeholder; the Zone 1 key is
+	// resolved here from [[providers]] and handed to the broker alone.
+	gw, err := a.resolveJailGateway(policyEnv, caPath)
+	if err != nil {
+		return nil, err
 	}
 
 	brokerSock := filepath.Join(jailTmpDir, "broker.sock")
 	eb, err := broker.StartEgressBroker(broker.Config{
-		SocketPath:      brokerSock,
-		AllowDomains:    allowDomains,
-		DefaultUpstream: defaultUpstream,
-		VirtualRoutes:   virtualRoutes,
+		SocketPath:   brokerSock,
+		AllowDomains: allowDomains,
+		Gateway:      gw.brokerConfig, // nil when no gateway URL is configured
+		OnAudit:      logGatewayDenial,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("start agy egress broker: %w", err)
@@ -238,8 +209,10 @@ func (a *Adapter) prepareJailedLaunch(
 	pj.egressBroker = eb
 
 	// The jail env is built from a strict host allowlist, never from the daemon
-	// environment wholesale (see agentproc.JailHarnessEnv). Only the documented
-	// jailedAgyGatewayEnv names are additionally forwarded from the host.
+	// environment wholesale (see agentproc.JailHarnessEnv). Only the documented,
+	// non-secret jailedAgyGatewayEnv names are additionally forwarded from the
+	// host; AGY_LLM_GATEWAY_API_KEY is never forwarded (it is set to the
+	// placeholder below), and the gateway URL / wire protocol are rewritten.
 	sealed := map[string]string{
 		"AGY_CLI_DISABLE_AUTO_UPDATE":    "true",
 		"ANTIGRAVITY_SENTRY_SAMPLE_RATE": "0",
@@ -248,12 +221,13 @@ func (a *Adapter) prepareJailedLaunch(
 		sealed["SSL_CERT_FILE"] = caPath
 		sealed["AGY_LLM_GATEWAY_CA_CERT"] = caPath
 	}
+	blocked := append(append(append([]string(nil), foreignCredentialEnvVars...), blockedEnv...), jailedAgyRewrittenEnv...)
 	sanitizedSlice := agentproc.JailHarnessEnv(agentproc.JailEnvSpec{
 		HostEnv:         os.Environ(),
 		HostPassthrough: jailedAgyGatewayEnv,
 		PolicyEnv:       policyEnv,
 		SealedEnv:       sealed,
-		ExtraBlocked:    append(append([]string(nil), foreignCredentialEnvVars...), blockedEnv...),
+		ExtraBlocked:    blocked,
 		AgentID:         agentID,
 		AgentToken:      agentToken,
 	})
@@ -275,6 +249,9 @@ func (a *Adapter) prepareJailedLaunch(
 	} {
 		delete(envMap, hostLeak)
 	}
+	for _, k := range jailedAgyRewrittenEnv {
+		delete(envMap, k)
+	}
 
 	envMap["HOME"] = isoHome
 	envMap["TMPDIR"] = "/tmp"
@@ -291,13 +268,23 @@ func (a *Adapter) prepareJailedLaunch(
 	for k, v := range proxyEnv {
 		envMap[k] = v
 	}
-	if rewrittenGatewayURL != "" {
-		envMap["AGY_LLM_GATEWAY_URL"] = rewrittenGatewayURL
+	if gw.brokerConfig != nil {
+		envMap["AGY_LLM_GATEWAY_URL"] = gw.jailURL
+		envMap["AGY_LLM_GATEWAY_WIRE_PROTOCOL"] = gw.wireProtocol
+		envMap["AGY_LLM_GATEWAY_API_KEY"] = adapter.RemotePlaceholderAPIKey
 	}
 
-	// Fail closed BEFORE spawning if any daemon secret would reach the jail in an
-	// env var other than the documented AGY_LLM_GATEWAY_API_KEY passthrough.
-	if err := agentproc.VerifyZeroSecretEnv("agy", envMap, agentproc.CurrentDaemonSecrets().Values, jailedAgyKeyExemptions(os.Environ())); err != nil {
+	// Fail closed BEFORE spawning if any real credential would still reach the
+	// jail. agy gets ZERO real keys: no exemptions; every resolved daemon secret
+	// and the gateway credential are forbidden in every variable.
+	// A real AGY_LLM_GATEWAY_API_KEY the operator still supplies is forbidden too.
+	forbidden := append(append([]string(nil), agentproc.CurrentDaemonSecrets().Values...), gw.realCred)
+	for _, v := range []string{policyEnv["AGY_LLM_GATEWAY_API_KEY"], os.Getenv("AGY_LLM_GATEWAY_API_KEY")} {
+		if v = strings.TrimSpace(v); v != "" && v != adapter.RemotePlaceholderAPIKey {
+			forbidden = append(forbidden, v)
+		}
+	}
+	if err := verifyZeroSecretJailEnv(envMap, forbidden); err != nil {
 		return nil, err
 	}
 
@@ -318,7 +305,6 @@ func (a *Adapter) prepareJailedLaunch(
 			BrokerSocket:      brokerSock,
 			BrokerHost:        broker.DefaultVirtualHost,
 			BrokerPort:        broker.DefaultBridgePort,
-			VirtualHosts:      []string{"replay.yoke.internal"},
 		},
 		Seccomp: sandbox.SeccompSpec{
 			Enabled:             true,
@@ -492,14 +478,6 @@ func appendUniquePath(list []string, p string) []string {
 		}
 	}
 	return append(list, c)
-}
-
-func isLocalUpstreamURL(u *url.URL) bool {
-	if u == nil {
-		return false
-	}
-	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
-	return host == "127.0.0.1" || host == "localhost" || host == "::1" || strings.HasSuffix(host, ".localhost")
 }
 
 func extractWorkspacePolicyPaths(settingsJSON string) (roPaths, deniedPaths []string) {
@@ -706,40 +684,24 @@ func pathWithin(p, dir string) bool {
 	return strings.HasPrefix(p, dir+string(filepath.Separator))
 }
 
-// jailedAgyGatewayEnv are the host variables a jailed agy still receives from the
-// daemon environment (or Policy.Env): the gateway endpoint settings and
-// AGY_LLM_GATEWAY_API_KEY. The API key is a documented, remaining Zone 1 gap: agy
-// authenticates to its LLM gateway itself, so until a broker gateway injects it the
-// jail holds whatever key the operator supplied (a yoke-placeholder when the gateway
-// is a local replay). Every other daemon variable is dropped by agentproc.JailHarnessEnv.
+// jailedAgyGatewayEnv are the non-secret host variables a jailed agy may still
+// receive from the daemon environment (or Policy.Env). AGY_LLM_GATEWAY_URL and
+// AGY_LLM_GATEWAY_WIRE_PROTOCOL are read in Zone 1 and rewritten (see
+// jailedAgyRewrittenEnv); every other daemon variable is dropped by
+// agentproc.JailHarnessEnv.
 var jailedAgyGatewayEnv = []string{
-	"AGY_LLM_GATEWAY_URL",
-	"AGY_LLM_GATEWAY_API_KEY",
-	"AGY_LLM_GATEWAY_WIRE_PROTOCOL",
 	"AGY_LLM_GATEWAY_MODELS",
 	"AGY_LLM_GATEWAY_CA_CERT",
 	"SSL_CERT_FILE",
 }
 
-// jailedAgyKeyExemptions lets exactly the host's AGY_LLM_GATEWAY_API_KEY value sit in
-// exactly that variable; it and every other daemon secret stay forbidden elsewhere.
-// The expected value is read from the host environment, not from the jail env, so a
-// different daemon secret stuffed into that variable (for example via Policy.Env) is
-// not exempt and fails closed.
-func jailedAgyKeyExemptions(hostEnv []string) map[string]string {
-	if v := hostEnvValue(hostEnv, "AGY_LLM_GATEWAY_API_KEY"); v != "" {
-		return map[string]string{"AGY_LLM_GATEWAY_API_KEY": v}
-	}
-	return nil
-}
-
-// hostEnvValue returns the last value of name in a KEY=VALUE slice, or "".
-func hostEnvValue(hostEnv []string, name string) string {
-	val := ""
-	for _, kv := range hostEnv {
-		if k, v, ok := strings.Cut(kv, "="); ok && k == name {
-			val = v
-		}
-	}
-	return val
+// jailedAgyRewrittenEnv are never copied into the jail from the daemon
+// environment or Policy.Env: the gateway endpoint and wire protocol are
+// rewritten to the broker's loopback bridge, the key is always the placeholder,
+// and the spec base URL carrier is Zone 1 only.
+var jailedAgyRewrittenEnv = []string{
+	"AGY_LLM_GATEWAY_URL",
+	"AGY_LLM_GATEWAY_API_KEY",
+	"AGY_LLM_GATEWAY_WIRE_PROTOCOL",
+	SpecProviderBaseURLEnv,
 }

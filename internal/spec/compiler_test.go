@@ -811,3 +811,83 @@ func TestCompileProviderBaseURLCarriedOnlyForLocalClaudeCode(t *testing.T) {
 		t.Fatalf("Env[%s] must not be set for remote Mode B (unchanged)", key)
 	}
 }
+
+func TestCompileAgyGatewayEnvCarriedOnlyForLocalAgy(t *testing.T) {
+	cat := DefaultDescriptorCatalog()
+	agyDesc, _ := cat.Get(HarnessAgy)
+	ocDesc, _ := cat.Get(HarnessOpenCode)
+
+	mk := func(baseURL, wp string, models []string, def string) IndexedSpec {
+		return IndexedSpec{
+			Name: "agy-gw",
+			Ref:  "spec:agy-gw@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			Spec: AgentSpec{
+				APIVersion: DefaultAPIVersion,
+				Kind:       DefaultKind,
+				Metadata:   Metadata{Name: "agy-gw"},
+				Execution: ExecutionContract{
+					MinIsolation:    "I2",
+					Harnesses:       []string{HarnessAgy},
+					ProviderBaseURL: baseURL,
+					DefaultModel:    def,
+					Agy:             AgyExecutionPolicy{GatewayWireProtocol: wp, GatewayModels: models},
+				},
+				Payload: OpaquePayload{PermissionMode: "bypassPermissions"},
+			},
+		}
+	}
+
+	out, err := Compile(mk(" https://gw.example.test/pfx ", "GenAI", []string{"a, b", "a"}, "c"), agyDesc, BoundedOverrides{}, CompileOptions{RuntimeIsolation: "I2"})
+	if err != nil {
+		t.Fatalf("Compile(local agy): %v", err)
+	}
+	want := map[string]string{
+		"YOKE_PROVIDER_BASE_URL":        "https://gw.example.test/pfx",
+		"AGY_LLM_GATEWAY_WIRE_PROTOCOL": "genai",
+		"AGY_LLM_GATEWAY_MODELS":        "a,b,c",
+	}
+	for k, v := range want {
+		if got := out.Profile.Env[k]; got != v {
+			t.Fatalf("local agy Env[%s] = %q, want %q", k, got, v)
+		}
+	}
+	for k := range out.Profile.Env {
+		if k == "AGY_LLM_GATEWAY_API_KEY" || k == "AGY_LLM_GATEWAY_URL" {
+			t.Fatalf("compiler must never set %s", k)
+		}
+	}
+
+	// Base URL alone: the default model is the gateway model list (as remote Mode B).
+	out, _ = Compile(mk("https://gw.example.test", "", nil, "m1"), agyDesc, BoundedOverrides{}, CompileOptions{RuntimeIsolation: "I2"})
+	if out.Profile.Env["AGY_LLM_GATEWAY_MODELS"] != "m1" {
+		t.Fatalf("models = %q, want default model", out.Profile.Env["AGY_LLM_GATEWAY_MODELS"])
+	}
+	if _, ok := out.Profile.Env["AGY_LLM_GATEWAY_WIRE_PROTOCOL"]; ok {
+		t.Fatal("unset wire protocol must not be invented by the compiler")
+	}
+
+	// Nothing configured: nothing carried (host-env gateways keep working).
+	out, _ = Compile(mk("", "", nil, "m1"), agyDesc, BoundedOverrides{}, CompileOptions{RuntimeIsolation: "I2"})
+	for _, k := range []string{"YOKE_PROVIDER_BASE_URL", "AGY_LLM_GATEWAY_MODELS", "AGY_LLM_GATEWAY_WIRE_PROTOCOL"} {
+		if _, ok := out.Profile.Env[k]; ok {
+			t.Fatalf("Env[%s] set without spec gateway settings", k)
+		}
+	}
+
+	// Remote Mode B agy and other harnesses are unchanged.
+	out, err = Compile(mk("https://gw.example.test", "openai", []string{"x"}, "m"), agyDesc, BoundedOverrides{}, CompileOptions{RemotePlacement: true, RemoteProcSpawn: true, RuntimeIsolation: "I3"})
+	if err != nil {
+		t.Fatalf("Compile(remote agy): %v", err)
+	}
+	for _, k := range []string{"YOKE_PROVIDER_BASE_URL", "AGY_LLM_GATEWAY_MODELS", "AGY_LLM_GATEWAY_WIRE_PROTOCOL"} {
+		if _, ok := out.Profile.Env[k]; ok {
+			t.Fatalf("remote agy Env[%s] must not be set (remote path unchanged)", k)
+		}
+	}
+	out, _ = Compile(mk("https://gw.example.test", "openai", []string{"x"}, "m"), ocDesc, BoundedOverrides{}, CompileOptions{RuntimeIsolation: "I2"})
+	for _, k := range []string{"YOKE_PROVIDER_BASE_URL", "AGY_LLM_GATEWAY_MODELS", "AGY_LLM_GATEWAY_WIRE_PROTOCOL"} {
+		if _, ok := out.Profile.Env[k]; ok {
+			t.Fatalf("opencode Env[%s] must not be set", k)
+		}
+	}
+}

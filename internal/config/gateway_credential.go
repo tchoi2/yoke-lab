@@ -50,24 +50,45 @@ func normalizeBaseURL(raw string) string {
 // matching provider ("" when none matched) for error messages; it never
 // carries a credential value.
 func (c Config) GatewayCredentialForUpstream(upstream string) (key, providerName string) {
-	want := normalizeBaseURL(upstream)
-	if want != "" {
-		matched := false
-		for _, p := range c.Providers {
-			if strings.ToLower(strings.TrimSpace(p.Kind)) != "anthropic" || normalizeBaseURL(p.BaseURL) != want {
-				continue
-			}
-			matched = true
-			if providerName == "" {
-				providerName = p.Name
-			}
-			if k := strings.TrimSpace(p.APIKey); k != "" {
-				return k, p.Name
-			}
-		}
-		if matched {
-			return "", providerName
-		}
+	k, name, matched := c.ProviderCredentialForUpstream(upstream, "anthropic")
+	if matched {
+		return k, name
 	}
 	return strings.TrimSpace(c.AnthropicAPIKey), ""
 }
+
+// ProviderCredentialForUpstream returns the Zone 1 key of the [[providers]] entry
+// whose kind equals kind (case-insensitive, surrounding space ignored) and whose
+// normalized base_url equals the normalized upstream. It never consults a
+// top-level key or any other kind.
+//
+// matched reports whether at least one entry of that kind names the upstream.
+// A matched entry is authoritative: when its api_key (or the value of
+// api_key_env) is empty the key is "" and matched is true, so the caller fails
+// closed instead of trying another credential. providerName names the first
+// matching entry for error messages; it never carries a credential value.
+func (c Config) ProviderCredentialForUpstream(upstream, kind string) (key, providerName string, matched bool) {
+	want := normalizeBaseURL(upstream)
+	wantKind := strings.ToLower(strings.TrimSpace(kind))
+	if want == "" || wantKind == "" {
+		return "", "", false
+	}
+	for _, p := range c.Providers {
+		if strings.ToLower(strings.TrimSpace(p.Kind)) != wantKind || normalizeBaseURL(p.BaseURL) != want {
+			continue
+		}
+		if !matched {
+			matched = true
+			providerName = p.Name
+		}
+		if k := strings.TrimSpace(p.APIKey); k != "" {
+			return k, p.Name, true
+		}
+	}
+	return "", providerName, matched
+}
+
+// NormalizeProviderBaseURL exposes the canonical base URL form used for
+// [[providers]] matching (for error messages); "" when raw is not a plain
+// http(s) origin+path.
+func NormalizeProviderBaseURL(raw string) string { return normalizeBaseURL(raw) }

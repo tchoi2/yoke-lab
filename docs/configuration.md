@@ -95,6 +95,34 @@ gemini_auth = "bearer"          # if the gateway expects Authorization: Bearer
 
 Then export `GEMINI_API_KEY` with the gateway's key. For the dev server, set `YOKE_DEV_GEMINI_BASE_URL` and `YOKE_DEV_GEMINI_AUTH` instead and `just up` writes this config.
 
+### Example: local jailed `agy` through a model gateway
+
+In the local `I2` jail, `agy` never holds the gateway key: it sees only `AGY_LLM_GATEWAY_API_KEY=yoke-placeholder` and the egress broker's in-jail URL, and the broker swaps in the real key (see [security.md](security.md)). The key comes from the `[[providers]]` entry whose `base_url` matches the spec's `execution.provider_base_url` (scheme, host and path; host case, default port and a trailing slash are ignored) and whose `kind` matches the wire protocol: `kind = "openai"` for `gateway_wire_protocol = "openai"` (the default), `kind = "gemini"` for `"genai"`.
+
+```toml
+# config.toml
+[[providers]]
+name        = "team-gateway"
+kind        = "openai"
+base_url    = "https://llm-gateway.example.com/openai/v1"
+api_key_env = "TEAM_GATEWAY_KEY"   # read from the daemon env per launch; never reaches the jail
+```
+
+```toml
+# agent spec
+[execution]
+harnesses         = ["agy"]
+min_isolation     = "I2"
+default_model     = "gemini-2.5-pro"
+provider_base_url = "https://llm-gateway.example.com/openai/v1"
+
+[execution.agy]
+gateway_wire_protocol = "openai"            # or "genai" (needs a kind = "gemini" entry)
+gateway_models        = ["gemini-2.5-pro"]  # optional; the default model is always included
+```
+
+Without a `provider_base_url`, the daemon's `AGY_LLM_GATEWAY_URL` / `AGY_LLM_GATEWAY_WIRE_PROTOCOL` are used the same way. Top-level `openai_api_key` / `gemini_api_key` are never sent to a gateway upstream, and `AGY_LLM_GATEWAY_API_KEY` is no longer forwarded into the jail: a jailed launch that still finds a real (non-placeholder) `AGY_LLM_GATEWAY_API_KEY` in the daemon env or `Policy.Env` and no matching `[[providers]]` key fails closed with an error naming the entry to add. A matching entry whose key is empty (for example an unset `api_key_env`) also fails closed and never falls back to another key. Move the key into `[[providers]]` as above. Remote Mode B `agy` is unaffected (see [remote-mode-b.md](remote-mode-b.md)).
+
 ## Prompt, compaction and lifecycle
 
 | Config key | Flag | Default | Meaning |

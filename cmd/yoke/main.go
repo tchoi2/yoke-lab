@@ -1100,6 +1100,17 @@ func cmdServe(args []string) error {
 		Sandbox:           activeSandbox,
 		HomeRootDir:       filepath.Join(cfg.DataDir, "agy-homes"),
 		PlaceholderLedger: placeholderLedger,
+		// Zone 1 model key for the local jail's broker gateway, from the
+		// [[providers]] entry matching the upstream and the wire protocol's kind;
+		// the jail itself only ever sees the placeholder. Re-read per launch so
+		// Settings updates apply. Top-level keys are never used here.
+		GatewayCredential: func(upstream, kind string) (string, string, bool) {
+			c := cfg
+			if fresh, lerr := config.Load(""); lerr == nil {
+				c = fresh
+			}
+			return c.ProviderCredentialForUpstream(upstream, kind)
+		},
 	})
 	if err != nil {
 		return err

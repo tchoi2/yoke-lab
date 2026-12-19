@@ -268,12 +268,64 @@ service:
     (no jail) and remote Mode B are unchanged, and `AttachPTY` refuses to run
     while an `I2`+ jail is configured because it would run unjailed with the
     daemon environment.
+  - *Credential-injecting model gateway (local jailed `agy`)*: the same broker
+    gateway serves `agy` with the same guarantees. The jail env carries only
+    `AGY_LLM_GATEWAY_API_KEY=yoke-placeholder` and
+    `AGY_LLM_GATEWAY_URL=http://127.0.0.1:18080/<prefix>` (the jail's loopback
+    bridge listener, which forwards only to `broker.sock`; `agy` ignores a
+    plain-http gateway URL on a non-loopback hostname, so the broker accepts the
+    origin-form `Host: 127.0.0.1` as its own name for this route only, never
+    another loopback spelling). `AGY_LLM_GATEWAY_URL`, `AGY_LLM_GATEWAY_API_KEY`,
+    `AGY_LLM_GATEWAY_WIRE_PROTOCOL` and the spec base URL carrier are never
+    copied into the jail from the daemon env or `Policy.Env`; they are read in
+    Zone 1 and rewritten. The upstream is the spec's
+    `execution.provider_base_url`, else `AGY_LLM_GATEWAY_URL` (`Policy.Env`, then
+    daemon env); the wire protocol is `execution.agy.gateway_wire_protocol`, else
+    `AGY_LLM_GATEWAY_WIRE_PROTOCOL`, else `openai` (as in remote Mode B), and
+    the jail is always told the protocol explicitly so `agy` and the broker
+    agree. The Zone 1 key comes only from the `[[providers]]` entry whose
+    normalized `base_url` equals the upstream and whose `kind` matches the wire
+    protocol (`openai` for `openai`, `gemini` for `genai`); top-level
+    `openai_api_key` / `gemini_api_key` are never sent to a gateway upstream,
+    and `AGY_LLM_GATEWAY_API_KEY` is never used as a credential. The launch fails
+    closed, naming the fix (`[[providers]]` with `kind`, `base_url` and
+    `api_key` / `api_key_env`) and never a value, when a matching entry resolves
+    no key (no fallback to any other key), when no key is configured for a
+    non-loopback upstream, or when a real (non-placeholder)
+    `AGY_LLM_GATEWAY_API_KEY` is still supplied in the daemon env or `Policy.Env`
+    without a backing `[[providers]]` key, so a pre-broker setup gets a clear
+    error instead of an unauthenticated turn. Such a stale key is also added to
+    the forbidden-value set of the zero-secret check. Each protocol forwards only
+    the exact HTTP surface real `agy 1.6.1` calls under `{root}` (the base URL
+    path, plus `/v1` for `openai` or `/v1beta` for `genai` unless it already ends
+    with that segment, as `agy` builds its URLs): `openai` forwards
+    `POST {root}/chat/completions` and `GET {root}/models` with no query
+    parameters; `genai` forwards
+    `POST {root}/models/<model>:streamGenerateContent` (one model-name segment;
+    only `alt=sse` kept) and `GET {root}/models` (only numeric `pageSize` and a
+    simple-token `pageToken` kept). Both accept exactly one
+    `Authorization: Bearer <placeholder>` (constant-time compare) and refuse
+    any `x-api-key`, `x-goog-api-key` or `api-key` header, a duplicate
+    `Authorization`, or a wrong, empty or missing value with 403 and an audit
+    entry. Every other method, path, non-canonical path and `Upgrade` request is
+    refused the same way, and method-override headers, response-header / body /
+    SSE / trailer reflections, 1xx responses and compression are handled exactly
+    as for Claude Code above. The upstream host and both vendor default hosts
+    (`api.openai.com`, `generativelanguage.googleapis.com`) are removed from the
+    `CONNECT`/proxy-form allowlist even when an operator rule names or wildcards
+    them. The real key is never sent to a loopback upstream without the
+    test-only `GatewayAllowInsecureCredential` opt-in. Because the broker, not
+    `agy`, now terminates TLS to the gateway, a configured
+    `AGY_LLM_GATEWAY_CA_CERT` / `SSL_CERT_FILE` CA is added to the system roots
+    the broker verifies the upstream with. Launches below `I2` and remote Mode B
+    `agy` are unchanged.
   - *Trust in `provider_base_url`*: a spec's `execution.provider_base_url` (or
-    the daemon `ANTHROPIC_BASE_URL` when the spec sets none) receives the Zone 1
-    Anthropic key for the allowed model routes, so a spec author is trusted on
-    par with the key itself. Only specs from trusted authors should set it; the
-    gateway limits the blast radius (fixed routes, https, scrubbed responses)
-    but cannot make an untrusted upstream safe.
+    the daemon `ANTHROPIC_BASE_URL` / `AGY_LLM_GATEWAY_URL` when the spec sets
+    none) receives the Zone 1 key of the matching provider for the allowed model
+    routes, so a spec author is trusted on par with the key itself. Only specs
+    from trusted authors should set it; the gateway limits the blast radius
+    (fixed routes, https, scrubbed responses) but cannot make an untrusted
+    upstream safe.
 - **Jailed launch env (`internal/agentproc`, all local `I2`+ harness launches)**:
   - *Strict host allowlist*: a jailed `claude-code`, `opencode`, or `agy` child
     never inherits the daemon environment. `agentproc.JailHarnessEnv` copies only
@@ -299,7 +351,7 @@ service:
   - *Shared value-based check*: before a jailed launch, `VerifyZeroSecretEnv`
     refuses if any env value contains any resolved daemon secret (every
     `[[providers]]` key, the top-level Gemini/OpenAI/Anthropic/local keys, the
-    daemon auth token, and for `claude-code` the gateway credential), whatever the
+    daemon auth token, and for `claude-code` and `agy` the gateway credential), whatever the
     variable is called, including as a substring. Secrets shorter than 8 bytes,
     empty values, and the dummy default `local_api_key` (`local-ai-lab`) are
     ignored to avoid false positives. The error names the variable and never a
@@ -311,10 +363,10 @@ service:
     independent of the kernel `NoNewPrivs` + seccomp ptrace check that also hides
     it. The target's own environment is delivered separately (`--clearenv` plus
     `LaunchSpec.Env`).
-  - *Remaining Zone 1 gaps (jailed `opencode` and `agy` still hold a real key)*:
-    `claude-code` is exempt from nothing: its jail holds only
-    `yoke-placeholder`. The other two have no broker gateway yet, so exactly
-    these variables are still forwarded into the jail, and the value check lets
+  - *Remaining Zone 1 gap (jailed `opencode` still holds a real key)*:
+    `claude-code` and `agy` are exempt from nothing: their jails hold only
+    `yoke-placeholder`. `opencode` has no broker gateway yet, so exactly
+    these variables are still forwarded into its jail, and the value check lets
     that one value sit in that one variable only. The expected value is the one
     the daemon host environment holds for that variable, never a value read back
     from the jail env, so a different daemon secret placed in an exempt variable
@@ -326,11 +378,10 @@ service:
     `FIREWORKS_API_KEY` when set in the daemon env (a `Policy.Env` value for one of
     these names is also passed through but gets the full value check, so it is
     refused if it is a daemon secret; and not
-    configured as a `[[providers]].api_key_env`, which stays blocked); `agy`
-    receives `AGY_LLM_GATEWAY_API_KEY` (plus the non-secret
-    `AGY_LLM_GATEWAY_URL`, `_WIRE_PROTOCOL`, `_MODELS`, `_CA_CERT`, and
-    `SSL_CERT_FILE`) from the daemon env. Closing these gaps
-    needs a broker gateway per harness.
+    configured as a `[[providers]].api_key_env`, which stays blocked). A jailed
+    `agy` still receives only the non-secret `AGY_LLM_GATEWAY_MODELS`,
+    `AGY_LLM_GATEWAY_CA_CERT` and `SSL_CERT_FILE` from the daemon env. Closing
+    the `opencode` gap needs a broker gateway for it.
 - **In-jail `bwrap` bridge (`internal/sandbox/bwrap`, `yoke __jail-bridge`)**:
   - The outbound TCP relay (`127.0.0.1:18080`) listens strictly inside `bwrap`'s
     private `--unshare-net` network namespace (unreachable from host loopback;
@@ -673,10 +724,6 @@ and promotion lifecycle:
   while any labeled path is in the diff unless `--allow-harness-config` is
   explicitly passed.
 - **Residual threats and uncovered surfaces**:
-  - *Local Mode A gateway credential*: in local Mode A, the real
-    `AGY_LLM_GATEWAY_API_KEY` is passed into the local `bwrap` jail (local
-    Claude Code no longer does this, see the broker gateway above; the `agy`
-    broker-side credential injection is a planned follow-up).
   - *Other conversation DB tables*: `yoke` pins the exact SQLite DDL of every
     table in `conversations/<id>.db`, scrubs `steps.permissions`, and strictly
     verifies `trajectory_metadata_blob` row `'main'`, but the contents of other

@@ -290,6 +290,24 @@ func Compile(sp IndexedSpec, desc adapter.HarnessDescriptor, overrides BoundedOv
 	if bu := strings.TrimSpace(sp.Spec.Execution.ProviderBaseURL); bu != "" && !opts.RemotePlacement && desc.HarnessID == HarnessClaudeCode {
 		env[claudecode.SpecProviderBaseURLEnv] = bu
 	}
+	// Local jailed agy does the same: the jail launcher resolves the Zone 1 key for
+	// this upstream from [[providers]] (kind from the wire protocol) and hands the
+	// jail only the placeholder and the broker URL. The wire protocol and model
+	// list are non-secret and configure agy itself.
+	if !opts.RemotePlacement && desc.HarnessID == HarnessAgy {
+		bu := strings.TrimSpace(sp.Spec.Execution.ProviderBaseURL)
+		if bu != "" {
+			env[agy.SpecProviderBaseURLEnv] = bu
+		}
+		if wp := strings.ToLower(strings.TrimSpace(sp.Spec.Execution.Agy.GatewayWireProtocol)); wp != "" {
+			env["AGY_LLM_GATEWAY_WIRE_PROTOCOL"] = wp
+		}
+		if bu != "" || len(sp.Spec.Execution.Agy.GatewayModels) > 0 {
+			if models := agyGatewayModels(sp.Spec.Execution.Agy.GatewayModels, sp.Spec.Execution.DefaultModel); models != "" {
+				env["AGY_LLM_GATEWAY_MODELS"] = models
+			}
+		}
+	}
 	if sp.Spec.Execution.ContextPolicy.CacheTTL != "" {
 		env["YOKE_CACHE_TTL"] = sp.Spec.Execution.ContextPolicy.CacheTTL
 	}
@@ -691,4 +709,25 @@ func dedupePreserveOrder(in []string) []string {
 		}
 	}
 	return out
+}
+
+// agyGatewayModels joins the spec's execution.agy.gateway_models and default
+// model into agy's comma-separated AGY_LLM_GATEWAY_MODELS (deduplicated, order
+// kept), matching remote Mode B; "" when both are empty, so agy then discovers
+// models through the gateway's model listing.
+func agyGatewayModels(listed []string, defaultModel string) string {
+	raw := append(append([]string(nil), listed...), defaultModel)
+	seen := make(map[string]bool, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, entry := range raw {
+		for _, part := range strings.Split(entry, ",") {
+			m := strings.TrimSpace(part)
+			if m == "" || seen[m] {
+				continue
+			}
+			seen[m] = true
+			out = append(out, m)
+		}
+	}
+	return strings.Join(out, ",")
 }

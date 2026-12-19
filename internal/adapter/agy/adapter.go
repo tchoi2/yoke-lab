@@ -3,6 +3,7 @@ package agy
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -105,6 +106,24 @@ type Config struct {
 	// clean up unchanged leftovers after a hard crash.
 	PlaceholderLedger *workspace.PlaceholderLedger
 	Now               func() time.Time
+
+	// GatewayCredential resolves the Zone 1 model key that the local egress broker
+	// gateway swaps in for the in-jail placeholder, from the [[providers]] entry
+	// whose kind ("openai" or "gemini", from the wire protocol) and normalized
+	// base_url match the upstream. matched reports that such an entry exists even
+	// when it resolved no key (the launch then fails closed). It is read per
+	// launch and handed only to the broker, never to the jail. When nil no
+	// credential is available; AGY_LLM_GATEWAY_API_KEY is never used as one.
+	GatewayCredential func(upstream, kind string) (key, providerName string, matched bool)
+
+	// GatewayRootCAs optionally replaces the roots used by the broker gateway to
+	// verify the upstream TLS certificate (test CA injection only).
+	GatewayRootCAs *x509.CertPool
+
+	// GatewayAllowInsecureCredential is an explicit opt-in that lets the broker
+	// gateway send the real Zone 1 key to a loopback upstream (tests only).
+	// Without it a loopback upstream receives only the placeholder.
+	GatewayAllowInsecureCredential bool
 }
 
 // Adapter implements adapter.HarnessAdapter for the Antigravity CLI (agy).

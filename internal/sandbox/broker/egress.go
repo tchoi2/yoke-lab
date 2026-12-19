@@ -727,7 +727,7 @@ func (b *EgressBroker) handleForwardHTTP(w http.ResponseWriter, r *http.Request)
 	}
 
 	// 1b. Gateway route: proxy-form request addressed to the broker's own virtual host.
-	if b.gw != nil && reqHost == b.virtualHost {
+	if b.gw != nil && b.gw.servesHost(reqHost, b.virtualHost) {
 		b.serveGateway(w, r)
 		return
 	}
@@ -785,7 +785,7 @@ func (b *EgressBroker) handleOriginHTTP(w http.ResponseWriter, r *http.Request) 
 	host := NormalizeHost(extractHostOnly(r.Host))
 
 	if b.gw != nil {
-		if host == b.virtualHost {
+		if b.gw.servesHost(host, b.virtualHost) {
 			b.serveGateway(w, r)
 			return
 		}
