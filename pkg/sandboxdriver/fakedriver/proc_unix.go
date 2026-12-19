@@ -41,3 +41,20 @@ func signalProcGroup(cmd *exec.Cmd, sigName string) {
 		_ = cmd.Process.Kill()
 	}
 }
+
+// signalPGID sends sig to every process in group pgid. It reports whether the
+// group still had members (false once the group is gone).
+func signalPGID(pgid int, sig syscall.Signal) bool {
+	if pgid <= 1 {
+		return false
+	}
+	err := syscall.Kill(-pgid, sig)
+	return err == nil || err == syscall.EPERM
+}
+
+func stopPGID(pgid int) bool { return signalPGID(pgid, syscall.SIGSTOP) }
+func contPGID(pgid int) bool { return signalPGID(pgid, syscall.SIGCONT) }
+func killPGID(pgid int) bool { return signalPGID(pgid, syscall.SIGKILL) }
+
+// pgidAlive reports whether group pgid still has at least one member.
+func pgidAlive(pgid int) bool { return signalPGID(pgid, 0) }

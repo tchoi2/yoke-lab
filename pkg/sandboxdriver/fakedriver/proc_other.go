@@ -16,3 +16,8 @@ func killProcGroup(cmd *exec.Cmd) {
 func signalProcGroup(cmd *exec.Cmd, _ string) {
 	killProcGroup(cmd)
 }
+
+func stopPGID(_ int) bool  { return false }
+func contPGID(_ int) bool  { return false }
+func killPGID(_ int) bool  { return false }
+func pgidAlive(_ int) bool { return false }

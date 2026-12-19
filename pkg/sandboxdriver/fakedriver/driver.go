@@ -84,6 +84,28 @@ type Config struct {
 	FaultProtocolVersion        string
 	FaultExecDelayMS            int
 	CrashFunc                   func() // Defaults to os.Exit(137).
+
+	// Sleep tiers (opt-in; see sleep.go). With SleepTiers empty the fake keeps its
+	// original tier-less suspend and resume, and every field below must be zero
+	// (SleepClockResync is ignored).
+	SleepTiers               []string                 // Tiers advertised and served: "hot" and/or "cold".
+	SleepPlacementKeys       int                      // Simulated placements, assigned round-robin; 0 reports none.
+	SleepMemoryBytes         int64                    // Simulated guest memory; hot reports it as held_memory_bytes.
+	SleepResumeLatency       map[string]time.Duration // Per-tier deterministic sleep inside resume.
+	SleepSuspendLatency      map[string]time.Duration // Per-tier deterministic sleep inside suspend and demotion.
+	SleepDemoteWithoutResume bool                     // Advertise and accept demotion of a suspended sandbox.
+	SleepFSCKRecovery        bool                     // Advertise and honour allow_fsck_recovery.
+	SleepClockResync         bool                     // Advertise clock_resync (DefaultConfig sets true).
+	SleepFaultDir            string                   // One-shot fault files: <dir>/<sandbox_id>.json.
+	SleepStateDir            string                   // Sleep journal directory; defaults to the root dir.
+	SleepDemoteResumePolicy  string                   // Resume during an in-progress demotion: "wait" (default) or "lost".
+
+	// Negative mutations for conformance: each breaks one sleep rule on purpose.
+	FaultSubstituteTier         bool // Suspend enters and reports a tier other than the one requested.
+	FaultReuseGeneration        bool // A mint answers the previous generation again.
+	FaultSilentFreshSandbox     bool // Resume of lost state answers running with an empty sandbox.
+	FaultRepairWithoutOptIn     bool // An unclean resume repairs without allow_fsck_recovery.
+	FaultDestroyKeepsGeneration bool // Destroy leaves the sleep journal behind.
 }
 
 func defaultEgressProfiles() map[string][]string {
@@ -109,6 +131,7 @@ func DefaultConfig() Config {
 		PathPolicy:           sandboxdriver.PathPolicyNone,
 		StreamReplayCapacity: defaultStreamReplayCapacity,
 		EgressProfiles:       defaultEgressProfiles(),
+		SleepClockResync:     true,
 	}
 }
 
@@ -162,6 +185,7 @@ type fakeSandbox struct {
 	ptys    map[string]*fakePTY
 	streams map[string]*fakePTY
 	procs   map[string]*fakeProc
+	sleep   sleepState
 }
 
 // Driver implements sandboxdriver.Handler using isolated local temp directories.
@@ -176,6 +200,14 @@ type Driver struct {
 	destroyed      map[string]bool
 	closed         bool
 	closeOnce      sync.Once
+
+	// Sleep-tier state (sleep.go).
+	baseCtx       context.Context
+	baseCancel    context.CancelFunc
+	wg            sync.WaitGroup
+	faultMu       sync.Mutex
+	placementNext int                    // guarded by mu
+	lastNotify    sandboxdriver.Notifier // guarded by mu
 }
 
 var (
@@ -217,6 +249,9 @@ func New(cfg Config) (*Driver, error) {
 	if cfg.EgressProfiles == nil && !cfg.DisableNamedEgressProfiles {
 		cfg.EgressProfiles = defaultEgressProfiles()
 	}
+	if err := validateSleepConfig(&cfg); err != nil {
+		return nil, err
+	}
 	root := strings.TrimSpace(cfg.RootDir)
 	owned := false
 	if root == "" {
@@ -240,14 +275,27 @@ func New(cfg Config) (*Driver, error) {
 		root = filepath.Clean(resolved)
 	}
 	profiles := cloneProfileMap(cfg.EgressProfiles)
-	return &Driver{
+	baseCtx, baseCancel := context.WithCancel(context.Background())
+	d := &Driver{
 		cfg:            cfg,
 		rootDir:        root,
 		ownedRootDir:   owned,
 		egressProfiles: profiles,
 		sandboxes:      make(map[string]*fakeSandbox),
 		destroyed:      make(map[string]bool),
-	}, nil
+		baseCtx:        baseCtx,
+		baseCancel:     baseCancel,
+	}
+	if d.sleepEnabled() {
+		if err := d.loadSleepJournals(); err != nil {
+			baseCancel()
+			if owned {
+				_ = os.RemoveAll(root)
+			}
+			return nil, fmt.Errorf("load sleep journals: %w", err)
+		}
+	}
+	return d, nil
 }
 
 // NewServer wraps this Driver in a configured sandboxdriver.Server including any
@@ -316,6 +364,22 @@ func RunCLI(args []string, in io.Reader, out io.Writer, errOut io.Writer) error 
 	faultProtoVer := fs.String("fault-protocol-version", "", "Fault injection: return mismatched protocol_version in handshake")
 	faultExecDelay := fs.Int("fault-exec-delay-ms", 0, "Fault injection: artificial delay in ms on exec.run")
 	dumpEnvFile := fs.String("dump-env-file", "", "Test helper: write the driver process environment (os.Environ) to path on startup")
+	sleepTiersCSV := fs.String("sleep-tiers", "", "Sleep tiers to advertise and serve (comma-separated hot,cold); empty keeps the tier-less suspend")
+	sleepPlacementKeys := fs.Int("sleep-placement-keys", 0, "Number of simulated placements assigned round-robin (0 reports no placement)")
+	sleepMemoryBytes := fs.Int64("sleep-memory-bytes", 0, "Simulated guest memory per sandbox, reported by hot as held_memory_bytes")
+	sleepResumeLatency := fs.String("sleep-resume-latency", "", "Per-tier simulated resume latency (for example hot=2ms,cold=300ms)")
+	sleepSuspendLatency := fs.String("sleep-suspend-latency", "", "Per-tier simulated suspend and demotion latency (for example hot=2ms,cold=300ms)")
+	sleepDemoteWithoutResume := fs.Bool("sleep-demote-without-resume", false, "Advertise and accept demotion of a suspended sandbox")
+	sleepFSCKRecovery := fs.Bool("sleep-fsck-recovery", false, "Advertise and honour allow_fsck_recovery")
+	sleepNoClockResync := fs.Bool("sleep-no-clock-resync", false, "Do not advertise clock_resync")
+	sleepFaultDir := fs.String("sleep-fault-dir", "", "Directory of one-shot sleep fault files (<sandbox_id>.json)")
+	sleepStateDir := fs.String("sleep-state-dir", "", "Sleep journal directory (default: the --root directory)")
+	sleepDemoteResumePolicy := fs.String("sleep-demote-resume-policy", "", "Resume during an in-progress demotion: wait (default) or lost")
+	faultSubstituteTier := fs.Bool("fault-substitute-tier", false, "Fault injection: suspend enters and reports a tier other than the one requested")
+	faultReuseGeneration := fs.Bool("fault-reuse-generation", false, "Fault injection: a new generation reuses the previous generation ID")
+	faultSilentFresh := fs.Bool("fault-silent-fresh-sandbox", false, "Fault injection: resume of lost state answers running with an empty sandbox")
+	faultRepairNoOptIn := fs.Bool("fault-repair-without-optin", false, "Fault injection: an unclean resume repairs without allow_fsck_recovery")
+	faultDestroyKeepsGen := fs.Bool("fault-destroy-keeps-generation", false, "Fault injection: destroy leaves the sleep journal behind")
 
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -385,6 +449,31 @@ func RunCLI(args []string, in io.Reader, out io.Writer, errOut io.Writer) error 
 	cfg.FaultCrashOnMethod = strings.TrimSpace(*faultCrashMethod)
 	cfg.FaultProtocolVersion = strings.TrimSpace(*faultProtoVer)
 	cfg.FaultExecDelayMS = *faultExecDelay
+	for _, tok := range strings.Split(*sleepTiersCSV, ",") {
+		if t := strings.TrimSpace(tok); t != "" {
+			cfg.SleepTiers = append(cfg.SleepTiers, t)
+		}
+	}
+	cfg.SleepPlacementKeys = *sleepPlacementKeys
+	cfg.SleepMemoryBytes = *sleepMemoryBytes
+	var latErr error
+	if cfg.SleepResumeLatency, latErr = parseSleepLatencies(*sleepResumeLatency); latErr != nil {
+		return fmt.Errorf("--sleep-resume-latency: %w", latErr)
+	}
+	if cfg.SleepSuspendLatency, latErr = parseSleepLatencies(*sleepSuspendLatency); latErr != nil {
+		return fmt.Errorf("--sleep-suspend-latency: %w", latErr)
+	}
+	cfg.SleepDemoteWithoutResume = *sleepDemoteWithoutResume
+	cfg.SleepFSCKRecovery = *sleepFSCKRecovery
+	cfg.SleepClockResync = !*sleepNoClockResync
+	cfg.SleepFaultDir = strings.TrimSpace(*sleepFaultDir)
+	cfg.SleepStateDir = strings.TrimSpace(*sleepStateDir)
+	cfg.SleepDemoteResumePolicy = strings.TrimSpace(*sleepDemoteResumePolicy)
+	cfg.FaultSubstituteTier = *faultSubstituteTier
+	cfg.FaultReuseGeneration = *faultReuseGeneration
+	cfg.FaultSilentFreshSandbox = *faultSilentFresh
+	cfg.FaultRepairWithoutOptIn = *faultRepairNoOptIn
+	cfg.FaultDestroyKeepsGeneration = *faultDestroyKeepsGen
 
 	drv, err := New(cfg)
 	if err != nil {
@@ -431,6 +520,7 @@ func (d *Driver) Handshake(_ context.Context, req sandboxdriver.HandshakeReq) (s
 			PathPolicy:                d.cfg.PathPolicy,
 			GitWorkspace:              gitWorkspace,
 			EgressCredentialInjection: d.cfg.EnableEgressCredentialInjection,
+			SleepTiers:                d.sleepCapability(),
 		},
 		KeepaliveIntervalSec: d.cfg.KeepaliveIntervalSec,
 		DriverRunID:          d.cfg.RunID,
@@ -560,7 +650,9 @@ func (d *Driver) CreateSandbox(_ context.Context, req sandboxdriver.CreateSandbo
 		streams:                   make(map[string]*fakePTY),
 		procs:                     make(map[string]*fakeProc),
 	}
+	d.initSleep(sb)
 	d.sandboxes[sbID] = sb
+	d.lastNotify = notify
 	delete(d.destroyed, sbID)
 	d.mu.Unlock()
 
@@ -774,12 +866,21 @@ func (d *Driver) SandboxStatus(_ context.Context, req sandboxdriver.StatusSandbo
 			}
 		}
 	}
+	sv := d.sleepViewOf(sb)
 	return sandboxdriver.StatusSandboxResp{
-		SandboxID:       sb.id,
-		State:           st,
-		ObservedAt:      time.Now().UTC(),
-		Attestation:     att,
-		EffectiveEgress: effEgress,
+		SandboxID:              sb.id,
+		State:                  st,
+		ObservedAt:             time.Now().UTC(),
+		Attestation:            att,
+		EffectiveEgress:        effEgress,
+		SleepTier:              sv.tier,
+		FilesystemGenerationID: sv.generation,
+		HeldMemoryBytes:        sv.mem,
+		HeldDiskBytes:          sv.disk,
+		PlacementKey:           sv.placement,
+		DemotionState:          sv.demoState,
+		DemotionTargetTier:     sv.demoTarget,
+		DemotionStartedAt:      sv.demoStarted,
 	}, nil
 }
 
@@ -893,12 +994,21 @@ func (d *Driver) ListSandboxes(_ context.Context, req sandboxdriver.ListSandboxe
 		for k, v := range sb.labels {
 			lbls[k] = v
 		}
+		sv := d.sleepViewOf(sb)
 		out = append(out, sandboxdriver.ListedSandbox{
-			SandboxID: sb.id,
-			RemoteRef: sb.remoteRef,
-			Status:    st,
-			CreatedAt: sb.createdAt,
-			Labels:    lbls,
+			SandboxID:              sb.id,
+			RemoteRef:              sb.remoteRef,
+			Status:                 st,
+			CreatedAt:              sb.createdAt,
+			Labels:                 lbls,
+			SleepTier:              sv.tier,
+			FilesystemGenerationID: sv.generation,
+			HeldMemoryBytes:        sv.mem,
+			HeldDiskBytes:          sv.disk,
+			PlacementKey:           sv.placement,
+			DemotionState:          sv.demoState,
+			DemotionTargetTier:     sv.demoTarget,
+			DemotionStartedAt:      sv.demoStarted,
 		})
 	}
 	d.mu.Unlock()
@@ -937,10 +1047,17 @@ func (d *Driver) cleanupSandbox(sb *fakeSandbox) {
 	for _, p := range procs {
 		closeFakeProc(p)
 	}
+	if d.sleepEnabled() {
+		sb.sleep.closeStop()
+		d.killStopped(sb)
+		if !d.cfg.FaultDestroyKeepsGeneration {
+			d.removeJournalFiles(sb.id)
+		}
+	}
 	_ = os.RemoveAll(sb.baseDir)
 }
 
-func (d *Driver) SuspendSandbox(_ context.Context, req sandboxdriver.SuspendSandboxReq) (sandboxdriver.SuspendSandboxResp, error) {
+func (d *Driver) SuspendSandbox(ctx context.Context, req sandboxdriver.SuspendSandboxReq) (sandboxdriver.SuspendSandboxResp, error) {
 	if !d.cfg.SupportSuspendResume {
 		return sandboxdriver.SuspendSandboxResp{}, sandboxdriver.ErrNotSupported
 	}
@@ -950,6 +1067,12 @@ func (d *Driver) SuspendSandbox(_ context.Context, req sandboxdriver.SuspendSand
 	}
 	if wasDestroyed {
 		return sandboxdriver.SuspendSandboxResp{}, fmt.Errorf("%w: sandbox %q destroyed", sandboxdriver.ErrNotFound, req.SandboxID)
+	}
+	if d.sleepEnabled() {
+		return d.sleepSuspend(ctx, sb, req)
+	}
+	if req.Tier != "" {
+		return sandboxdriver.SuspendSandboxResp{}, fmt.Errorf("%w: sleep tier %q is not served", sandboxdriver.ErrNotSupported, req.Tier)
 	}
 	sb.mu.Lock()
 	sb.state = sandboxdriver.StateSuspended
@@ -972,16 +1095,24 @@ func (d *Driver) SuspendSandbox(_ context.Context, req sandboxdriver.SuspendSand
 	return sandboxdriver.SuspendSandboxResp{SandboxID: sb.id, State: sandboxdriver.StateSuspended}, nil
 }
 
-func (d *Driver) ResumeSandbox(_ context.Context, req sandboxdriver.ResumeSandboxReq) (sandboxdriver.ResumeSandboxResp, error) {
+func (d *Driver) ResumeSandbox(ctx context.Context, req sandboxdriver.ResumeSandboxReq) (sandboxdriver.ResumeSandboxResp, error) {
 	if !d.cfg.SupportSuspendResume {
 		return sandboxdriver.ResumeSandboxResp{}, sandboxdriver.ErrNotSupported
 	}
 	sb, wasDestroyed, err := d.getSandbox(req.SandboxID)
 	if err != nil {
+		if d.sleepEnabled() && errors.Is(err, sandboxdriver.ErrNotFound) {
+			// A driver that never sealed this sandbox (for example a restart that
+			// lost it mid-suspend) must say so, not claim it does not exist.
+			return sandboxdriver.ResumeSandboxResp{}, stateErr(sandboxdriver.ErrStateLost, "", "", "no sealed state for sandbox")
+		}
 		return sandboxdriver.ResumeSandboxResp{}, err
 	}
 	if wasDestroyed {
 		return sandboxdriver.ResumeSandboxResp{}, fmt.Errorf("%w: sandbox %q destroyed", sandboxdriver.ErrNotFound, req.SandboxID)
+	}
+	if d.sleepEnabled() {
+		return d.sleepResume(ctx, sb, req)
 	}
 	sb.mu.Lock()
 	sb.state = sandboxdriver.StateRunning
@@ -1107,6 +1238,8 @@ func (d *Driver) ExecRun(ctx context.Context, req sandboxdriver.ExecRunReq) (san
 	if err != nil {
 		return sandboxdriver.ExecRunResp{}, fmt.Errorf("exec start %q: %w", req.Argv[0], err)
 	}
+
+	d.trackExecGroup(sb, cmd.Process.Pid)
 
 	waitCh := make(chan error, 1)
 	go func() {
@@ -2553,6 +2686,8 @@ func (d *Driver) Close() error {
 		d.sandboxes = make(map[string]*fakeSandbox)
 		d.mu.Unlock()
 
+		d.baseCancel()
+		d.wg.Wait()
 		for _, sb := range sbs {
 			d.cleanupSandbox(sb)
 		}
