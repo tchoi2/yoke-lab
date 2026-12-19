@@ -112,9 +112,10 @@ Loopback (`127.0.0.1` / `::1`) and `trusted_cidrs` are NEVER implicitly trusted
 on the TCP listener. One outer authentication middleware guards all TCP traffic
 before any routing:
 
-- **Encoded path-segment rejection**: any request targeting `/v1/` whose raw
-  path or request URI path contains an encoded slash (`%2F` / `%2f`) or encoded
-  dot (`%2E` / `%2e`) is rejected with `400 Bad Request` before routing.
+- **Encoded path-segment rejection**: any request targeting `/v1/` or
+  `/ui/agents/` whose raw path or request URI path contains an encoded slash
+  (`%2F` / `%2f`) or encoded dot (`%2E` / `%2e`) is rejected with
+  `400 Bad Request` before routing.
 - **Every `/v1/*` route over TCP** requires either:
   1. A valid `Authorization: Bearer <token>` header (the configured
      `auth_token`, or a daemon-minted per-agent token for non-strict `/v1/*`
@@ -187,17 +188,21 @@ session cookie on `GET /` or trusts loopback for `/ui/login`:
   explicitly configured `allowed_hosts` are rejected with `403 Forbidden` to
   block DNS rebinding.
 - **Sensitive UI mutations**: `POST /ui/providers/keys`,
-  `POST /ui/sessions/{id}/schedules`, and `DELETE /ui/schedules/{id}` reject
-  all `agent:` callers (`403`) and intentionally accept either
-  `Authorization: Bearer` or a valid signed-in human `yoke_ui_session` cookie
-  paired with its matching per-login CSRF token. This is an explicit design
-  choice: a Web UI login nonce can only be minted over the owner-UID Unix
-  socket (authenticated via OS peer credentials, refusing agents and
-  peercred-unavailable hosts) or over admin Bearer-authenticated TCP, so a
-  signed-in UI session already represents the human owner. Meanwhile, keeping
-  `/v1/schedules*` and `/v1/providers/keys` strict-Bearer over TCP ensures
-  that agent tokens and cookie-based API scripting stay off those `/v1`
-  control-plane routes.
+  `POST /ui/sessions/{id}/schedules`, `DELETE /ui/schedules/{id}`,
+  `POST /ui/agents/{id}/exec`, `POST /ui/agents/{id}/rewind`, and
+  `POST /ui/agents/{id}/rewind/undo` reject all `agent:` callers (`403`) and
+  intentionally accept either `Authorization: Bearer` or a valid signed-in
+  human `yoke_ui_session` cookie paired with its matching per-login CSRF token
+  over TCP. This is an explicit design choice: a Web UI login nonce can only be
+  minted over the owner-UID Unix socket (authenticated via OS peer credentials,
+  refusing agents and peercred-unavailable hosts) or over admin
+  Bearer-authenticated TCP, so a signed-in UI session already represents the
+  human owner. Over TCP, `/ui/agents/{id}/exec`, `/ui/agents/{id}/rewind`, and
+  `/ui/agents/{id}/rewind/undo` are intentionally reachable with a browser
+  session plus CSRF, while the `/v1/agents/{id}/exec`, `/v1/agents/{id}/rewind`,
+  and `/v1/agents/{id}/rewind/undo` forms (like `/v1/schedules*` and
+  `/v1/providers/keys`) stay strict Bearer-only so agent tokens and
+  cookie-based API scripting stay off those `/v1` control-plane routes.
 
 ### Local Listener Inventory and Shared-Host Hardening
 

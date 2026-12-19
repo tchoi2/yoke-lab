@@ -116,6 +116,37 @@ func (s *Server) handleAgentExec(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	s.execAgentAuthorized(w, r, actor, actorPrincipal, nil, false)
+}
+
+// HandleAgentExecForUI exposes the managed-agent remote exec handler for same-origin
+// authenticated Web UI routes (after they verify human UI session + CSRF or admin Bearer).
+// It enforces the exact same requireExact ResolveAgentID(VerbWrite) check, server-derived
+// audit actor, and remote-only ErrShellExecLocalUnsupported gate as POST /v1/agents/{id}/exec.
+func (s *Server) HandleAgentExecForUI(
+	w http.ResponseWriter,
+	r *http.Request,
+	actor string,
+	actorPrincipal string,
+	transform func(cmd string, res orchestrator.ExecAgentResult) any,
+) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "no-store")
+	if s.orch == nil {
+		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("orchestrator is not configured"))
+		return
+	}
+	s.execAgentAuthorized(w, r, actor, actorPrincipal, transform, true)
+}
+
+func (s *Server) execAgentAuthorized(
+	w http.ResponseWriter,
+	r *http.Request,
+	actor string,
+	actorPrincipal string,
+	transform func(cmd string, res orchestrator.ExecAgentResult) any,
+	scrubErrors bool,
+) {
 	// Require exact agent ID or exact agent name (never prefix or ses_ ID) and check authz.Can.
 	id, ok := s.resolveAgentID(w, r, r.PathValue("id"), true, authz.VerbWrite)
 	if !ok {
@@ -124,7 +155,11 @@ func (s *Server) handleAgentExec(w http.ResponseWriter, r *http.Request) {
 	var req orchestrator.ExecAgentRequest
 	if r.Body != nil {
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
-			writeErr(w, http.StatusBadRequest, err)
+			if scrubErrors {
+				writeErrScrubbed(w, http.StatusBadRequest, err)
+			} else {
+				writeErr(w, http.StatusBadRequest, err)
+			}
 			return
 		}
 	}
@@ -135,7 +170,22 @@ func (s *Server) handleAgentExec(w http.ResponseWriter, r *http.Request) {
 
 	res, err := s.orch.ExecAgent(r.Context(), req)
 	if err != nil {
+		if scrubErrors {
+			if errors.Is(err, orchestrator.ErrShellExecLocalUnsupported) {
+				writeJSON(w, http.StatusBadRequest, map[string]string{
+					"error": scrubLogSecrets(err.Error()),
+					"code":  "shell_exec_local_unsupported",
+				})
+				return
+			}
+			writeOrchestratorErrScrubbed(w, err)
+			return
+		}
 		writeOrchestratorErr(w, err)
+		return
+	}
+	if transform != nil {
+		writeJSON(w, http.StatusOK, transform(req.Command, res))
 		return
 	}
 	writeJSON(w, http.StatusOK, res)

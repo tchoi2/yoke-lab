@@ -1686,6 +1686,106 @@
       opacity: 1;
       transform: translateX(-50%) translateY(0);
     }
+
+    /* Managed-agent composer command & ephemeral shell cards */
+    .composer-card {
+      background: var(--card);
+      border: 1px solid var(--border-strong);
+      border-left: 3px solid var(--accent);
+      border-radius: 10px;
+      padding: 10px 12px;
+      font-size: 12.5px;
+      color: var(--text);
+    }
+    .composer-card.is-shell {
+      border-left-color: var(--text);
+    }
+    .composer-card.is-success {
+      border-left-color: var(--green);
+    }
+    .composer-card.is-error {
+      background: var(--red-soft);
+      border-color: var(--red);
+      border-left-color: var(--red);
+      color: var(--red);
+    }
+    .composer-card-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      justify-content: space-between;
+    }
+    .composer-card-title {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      font-weight: 600;
+      word-break: break-word;
+    }
+    .composer-card-meta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+    .composer-card-note {
+      margin-top: 6px;
+      font-size: 12px;
+      color: var(--muted);
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .composer-card.is-error .composer-card-note {
+      color: var(--red);
+    }
+    .composer-card-label {
+      margin-top: 8px;
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.3px;
+      color: var(--muted);
+    }
+    .composer-card-pre {
+      margin: 4px 0 0 0;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11.5px;
+      line-height: 1.45;
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 360px;
+      overflow: auto;
+      color: var(--text);
+    }
+    .composer-card-pre.is-stderr {
+      border-color: var(--red);
+      color: var(--red);
+    }
+    .composer-card-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 8px;
+    }
+    #agent-cmd-confirm {
+      display: none;
+      background: var(--card);
+      border: 1px solid var(--amber);
+      border-left: 3px solid var(--amber);
+      border-radius: 10px;
+      padding: 10px 12px;
+      margin-bottom: 8px;
+      font-size: 12.5px;
+      color: var(--text);
+    }
+    #agent-cmd-confirm.is-danger {
+      border-color: var(--red);
+      border-left-color: var(--red);
+    }
   </style>
 </head>
 <body>
@@ -2184,11 +2284,22 @@
       </div>
       <div class="composer-wrap">
         <div id="agent-composer-error" role="alert" style="display:none;background:var(--red-soft);border:1px solid var(--red);border-radius:10px;padding:7px 11px;margin-bottom:6px;font-size:12px;color:var(--red);"></div>
+        <div id="agent-cmd-confirm" role="region" aria-label="Confirm destructive command">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;">
+            <strong id="agent-cmd-confirm-title">Confirm command</strong>
+            <span class="badge amber" id="agent-cmd-confirm-badge">Confirmation required</span>
+          </div>
+          <div id="agent-cmd-confirm-msg" style="margin-bottom:8px;color:var(--text);"></div>
+          <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+            <button type="button" class="sm-btn danger" id="agent-cmd-confirm-btn">Confirm</button>
+            <button type="button" class="sm-btn" id="agent-cmd-cancel-btn">Cancel</button>
+          </div>
+        </div>
         <form id="agent-composer-form" class="composer-box" onsubmit="return submitManagedAgentPrompt(event)">
-          <textarea id="agent-prompt-input" class="composer-input" rows="2" {{if eq .ActiveAgent.State "retired"}}disabled placeholder="Agent is retired — messaging disabled"{{else}}placeholder="Message managed agent (auto-steers if active; wakes &amp; rehydrates if sleeping)..."{{end}} onkeydown="if(event.key==='Enter' && !event.shiftKey){event.preventDefault();submitManagedAgentPrompt(event);}"></textarea>
+          <textarea id="agent-prompt-input" class="composer-input" rows="2" {{if eq .ActiveAgent.State "retired"}}disabled placeholder="Agent is retired - messaging disabled"{{else}}placeholder="Message managed agent, /help for commands, or !<cmd> for remote exec..."{{end}} onkeydown="if(event.key==='Enter' && !event.shiftKey){event.preventDefault();submitManagedAgentPrompt(event);}"></textarea>
           <div class="composer-bar">
             <div class="composer-left" style="font-size:11.5px;color:var(--muted);" id="agent-composer-hint">
-              {{if eq .ActiveAgent.State "retired"}}Agent is retired{{else}}Enter to send &bull; auto-steers during active turn{{end}}
+              {{if eq .ActiveAgent.State "retired"}}Agent is retired{{else}}Enter to send (auto-steers active turn) | /help for commands | !&lt;cmd&gt; remote exec | // escapes /{{end}}
             </div>
             <div class="composer-right">
               <button type="submit" class="send-btn" id="agent-send-btn" {{if eq .ActiveAgent.State "retired"}}disabled{{end}}>
@@ -4087,6 +4198,11 @@
       const AGENT_NAME = {{json .ActiveAgent.Name}};
       const AGENT_STREAM_EPOCH = {{json .ActiveAgent.StreamEpoch}};
       const AGENT_STREAM_SEQ = {{json .ActiveAgent.LastStreamSeq}};
+      const AGENT_COMMANDS = {{json .AgentCommands}};
+      const AGENT_SYNTAX = {{json .AgentSyntax}};
+      const COMPOSER_DIFF_MAX_BYTES = 16384;
+      const KEEPALIVE_TTL_SECONDS = 60;
+      const KEEPALIVE_RENEW_MS = 20000;
       window.yokeAgentActive = {{if eq .ActiveAgent.State "active"}}true{{else}}false{{end}};
       window.yokeAgentRetired = {{if eq .ActiveAgent.State "retired"}}true{{else}}false{{end}};
       const pane = document.getElementById('agent-messages-pane');
@@ -4111,6 +4227,15 @@
       const retireConfirmEl = document.getElementById('agent-retire-confirm');
       const retireConfirmMsg = document.getElementById('agent-retire-confirm-msg');
       const retireConfirmBtn = document.getElementById('agent-retire-confirm-btn');
+      const cmdConfirmEl = document.getElementById('agent-cmd-confirm');
+      const cmdConfirmTitle = document.getElementById('agent-cmd-confirm-title');
+      const cmdConfirmBadge = document.getElementById('agent-cmd-confirm-badge');
+      const cmdConfirmMsg = document.getElementById('agent-cmd-confirm-msg');
+      const cmdConfirmBtn = document.getElementById('agent-cmd-confirm-btn');
+      const cmdCancelBtn = document.getElementById('agent-cmd-cancel-btn');
+      let pendingCmdConfirm = null;
+      let keepAliveLeaseId = '';
+      let keepAliveTimerId = null;
       let retireDiscardPending = false;
       let liveRawText = '';
       let sawLiveTurn = false;
@@ -4203,9 +4328,17 @@
         setSSEHealth('retired');
       }
 
+      function stopKeepAliveTimer() {
+        if (keepAliveTimerId) {
+          window.clearInterval(keepAliveTimerId);
+          keepAliveTimerId = null;
+        }
+      }
+
       function markSignedOut() {
         if (sseSignedOut) return;
         sseSignedOut = true;
+        stopKeepAliveTimer();
         try { es.close(); } catch (_) {}
         setSSEHealth('signed_out');
         if (signedOutBanner) signedOutBanner.style.display = 'flex';
@@ -4215,12 +4348,14 @@
       document.body.addEventListener('yoke:signedOut', () => {
         if (!sseSignedOut) {
           sseSignedOut = true;
+          stopKeepAliveTimer();
           try { es.close(); } catch (_) {}
           setSSEHealth('signed_out');
           if (signedOutBanner) signedOutBanner.style.display = 'flex';
           stopLiveWorking(false);
         }
       });
+      window.addEventListener('beforeunload', stopKeepAliveTimer);
 
       function updateEnvState(val) {
         const v = String(val || '').trim();
@@ -4266,24 +4401,34 @@
       }
       window.yokeTranscriptScroll.initPane(pane);
 
-      async function readAPIError(resp) {
-        let msg = 'HTTP ' + resp.status;
+      async function readAPIErrorDetails(resp) {
+        let message = 'HTTP ' + resp.status;
+        let code = '';
+        let parsed = null;
         try {
           const raw = await resp.text();
           if (raw) {
             try {
-              const parsed = JSON.parse(raw);
+              parsed = JSON.parse(raw);
               if (parsed && typeof parsed.error === 'string' && parsed.error.trim()) {
-                msg = parsed.error.trim();
+                message = parsed.error.trim();
               } else if (raw.trim()) {
-                msg = raw.trim();
+                message = raw.trim();
+              }
+              if (parsed && typeof parsed.code === 'string') {
+                code = parsed.code.trim();
               }
             } catch (_) {
-              if (raw.trim()) msg = raw.trim();
+              if (raw.trim()) message = raw.trim();
             }
           }
         } catch (_) {}
-        return msg;
+        return { message: message, code: code, parsed: parsed };
+      }
+
+      async function readAPIError(resp) {
+        const info = await readAPIErrorDetails(resp);
+        return info.message;
       }
 
       function setActionStatus(kind, msg) {
@@ -4322,6 +4467,9 @@
       }
 
       function applyRetiredUIState() {
+        stopKeepAliveTimer();
+        keepAliveLeaseId = '';
+        closeCommandConfirm();
         window.yokeAgentRetired = true;
         window.yokeAgentActive = false;
         syncSendMode();
@@ -4356,13 +4504,1056 @@
         if (sendLabel) sendLabel.textContent = window.yokeAgentActive ? 'Steer' : 'Send';
       }
 
+      function closeCommandConfirm() {
+        pendingCmdConfirm = null;
+        if (cmdConfirmEl) {
+          cmdConfirmEl.style.display = 'none';
+          cmdConfirmEl.classList.remove('is-danger');
+        }
+        if (cmdConfirmBtn) {
+          cmdConfirmBtn.disabled = false;
+        }
+      }
+
+      function openCommandConfirm(opts) {
+        if (!cmdConfirmEl || !cmdConfirmTitle || !cmdConfirmMsg || !cmdConfirmBtn) return;
+        pendingCmdConfirm = opts || null;
+        cmdConfirmTitle.textContent = (opts && opts.title) ? opts.title : 'Confirm command';
+        if (cmdConfirmBadge) {
+          cmdConfirmBadge.textContent = (opts && opts.badge) ? opts.badge : 'Confirmation required';
+          cmdConfirmBadge.className = 'badge ' + ((opts && opts.danger) ? 'red' : 'amber');
+        }
+        cmdConfirmMsg.textContent = (opts && opts.message) ? opts.message : '';
+        cmdConfirmBtn.textContent = (opts && opts.confirmLabel) ? opts.confirmLabel : 'Confirm';
+        cmdConfirmBtn.disabled = false;
+        cmdConfirmEl.classList.toggle('is-danger', Boolean(opts && opts.danger));
+        cmdConfirmEl.style.display = 'block';
+        cmdConfirmBtn.focus();
+      }
+
+      if (cmdConfirmBtn) {
+        cmdConfirmBtn.addEventListener('click', async function() {
+          if (!pendingCmdConfirm || typeof pendingCmdConfirm.onConfirm !== 'function') {
+            closeCommandConfirm();
+            return;
+          }
+          const fn = pendingCmdConfirm.onConfirm;
+          cmdConfirmBtn.disabled = true;
+          closeCommandConfirm();
+          await fn();
+        });
+      }
+      if (cmdCancelBtn) {
+        cmdCancelBtn.addEventListener('click', function() {
+          closeCommandConfirm();
+        });
+      }
+      document.addEventListener('keydown', function(ev) {
+        if (ev.key === 'Escape' && cmdConfirmEl && cmdConfirmEl.style.display === 'block') {
+          closeCommandConfirm();
+        }
+      });
+
+      // All ephemeral composer command and shell cards MUST be constructed strictly
+      // via document.createElement + textContent (never innerHTML / Markdown).
+      function appendComposerCard(opts) {
+        if (!col || !liveCard) return null;
+        const card = document.createElement('div');
+        const variant = opts && opts.variant ? String(opts.variant) : '';
+        card.className = 'composer-card' + (variant ? (' is-' + variant) : '');
+        card.setAttribute('data-ephemeral', 'true');
+        card.setAttribute('data-card-kind', (opts && opts.cardKind) ? String(opts.cardKind) : 'command');
+        if (variant === 'error') {
+          card.setAttribute('role', 'alert');
+        } else {
+          card.setAttribute('role', 'status');
+        }
+
+        const head = document.createElement('div');
+        head.className = 'composer-card-head';
+
+        const titleEl = document.createElement('span');
+        titleEl.className = 'composer-card-title';
+        titleEl.textContent = (opts && opts.title) ? String(opts.title) : 'Command';
+        head.appendChild(titleEl);
+
+        const meta = document.createElement('div');
+        meta.className = 'composer-card-meta';
+        const badges = Array.isArray(opts && opts.badges) ? opts.badges : [];
+        badges.forEach(function(b) {
+          const span = document.createElement('span');
+          if (typeof b === 'string') {
+            span.className = 'badge';
+            span.textContent = b;
+          } else if (b && b.text) {
+            span.className = 'badge' + (b.tone ? (' ' + b.tone) : '');
+            span.textContent = String(b.text);
+          }
+          meta.appendChild(span);
+        });
+        const dismissBtn = document.createElement('button');
+        dismissBtn.type = 'button';
+        dismissBtn.className = 'icon-btn';
+        dismissBtn.setAttribute('aria-label', 'Dismiss ephemeral card');
+        dismissBtn.textContent = 'x';
+        dismissBtn.addEventListener('click', function() {
+          card.remove();
+        });
+        meta.appendChild(dismissBtn);
+        head.appendChild(meta);
+        card.appendChild(head);
+
+        const notes = Array.isArray(opts && opts.notes) ? opts.notes : [];
+        notes.forEach(function(noteText) {
+          if (!noteText) return;
+          const n = document.createElement('div');
+          n.className = 'composer-card-note';
+          n.textContent = String(noteText);
+          card.appendChild(n);
+        });
+
+        const blocks = Array.isArray(opts && opts.blocks) ? opts.blocks : [];
+        blocks.forEach(function(blk) {
+          if (!blk || !blk.text) return;
+          if (blk.label) {
+            const lbl = document.createElement('div');
+            lbl.className = 'composer-card-label';
+            lbl.textContent = String(blk.label);
+            card.appendChild(lbl);
+          }
+          const pre = document.createElement('pre');
+          pre.className = 'composer-card-pre' + (blk.isStderr ? ' is-stderr' : '');
+          pre.textContent = String(blk.text);
+          card.appendChild(pre);
+        });
+
+        const actions = Array.isArray(opts && opts.actions) ? opts.actions : [];
+        if (actions.length > 0) {
+          const row = document.createElement('div');
+          row.className = 'composer-card-actions';
+          actions.forEach(function(act) {
+            if (!act || !act.label || typeof act.onClick !== 'function') return;
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'sm-btn' + (act.danger ? ' danger' : '');
+            btn.textContent = String(act.label);
+            btn.addEventListener('click', act.onClick);
+            row.appendChild(btn);
+          });
+          card.appendChild(row);
+        }
+
+        window.yokeTranscriptScroll.withStickyScroll(pane, function() {
+          col.insertBefore(card, liveCard);
+        });
+        window.yokeTranscriptScroll.scrollToBottom(pane);
+        return card;
+      }
+
+      function renderComposerErrorCard(rawCmd, message, extraBadges) {
+        const badges = Array.isArray(extraBadges) ? extraBadges.slice() : [];
+        badges.push({ text: 'ephemeral' }, { text: '0 model tokens' });
+        appendComposerCard({
+          cardKind: 'command-error',
+          variant: 'error',
+          title: rawCmd ? String(rawCmd) : 'Command error',
+          badges: badges,
+          notes: [String(message || 'Command failed')]
+        });
+      }
+
+      function lookupWebCommandSpec(rawToken) {
+        const key = String(rawToken || '').replace(/^\/+/, '').trim();
+        if (!key || !Array.isArray(AGENT_COMMANDS)) return null;
+        for (let i = 0; i < AGENT_COMMANDS.length; i++) {
+          const c = AGENT_COMMANDS[i];
+          if (c && c.name === key) return c;
+          if (c && Array.isArray(c.aliases)) {
+            for (let j = 0; j < c.aliases.length; j++) {
+              if (c.aliases[j] === key) return c;
+            }
+          }
+        }
+        return null;
+      }
+
+      function parseRewindArgsJS(rawArgs) {
+        const usage = 'Usage: /rewind <turn:N|snap:ID> [--code|--conversation|--both] | /rewind undo';
+        const trimmed = String(rawArgs || '').trim();
+        if (!trimmed) {
+          return { ok: true, value: { listOnly: true, isUndo: false, target: '', mode: '', discardUnsnapshotted: false } };
+        }
+        const fields = trimmed.split(/\s+/);
+        const out = { listOnly: false, isUndo: false, target: '', mode: '', discardUnsnapshotted: false };
+        let modeSet = 0;
+        for (let i = 0; i < fields.length; i++) {
+          const f = fields[i];
+          if (f === 'undo' || f === '--undo') {
+            out.isUndo = true;
+          } else if (f === '--code') {
+            out.mode = 'code';
+            modeSet++;
+          } else if (f === '--conversation') {
+            out.mode = 'conversation';
+            modeSet++;
+          } else if (f === '--both') {
+            out.mode = 'both';
+            modeSet++;
+          } else if (f === '--discard-unsnapshotted') {
+            out.discardUnsnapshotted = true;
+          } else if (f === '--to') {
+            if (i + 1 >= fields.length || out.target) {
+              return { ok: false, error: usage };
+            }
+            i++;
+            out.target = fields[i];
+          } else if (f.startsWith('--to=')) {
+            const val = f.slice(5);
+            if (!val || out.target) {
+              return { ok: false, error: usage };
+            }
+            out.target = val;
+          } else if (f.startsWith('-')) {
+            return { ok: false, error: 'Unknown /rewind option "' + f + '"' };
+          } else if (!out.target) {
+            out.target = f;
+          } else {
+            return { ok: false, error: usage };
+          }
+        }
+        if (modeSet > 1) {
+          return { ok: false, error: 'Specify at most one of --code, --conversation, or --both' };
+        }
+        if (out.isUndo) {
+          if (out.target || modeSet > 0) {
+            return { ok: false, error: usage };
+          }
+          return { ok: true, value: out };
+        }
+        if (!out.target) {
+          return { ok: false, error: usage };
+        }
+        return { ok: true, value: out };
+      }
+
+      // Mirrors internal/agentcmd.Parse(raw, SurfaceWeb) 1-to-1.
+      function parseComposerInput(raw) {
+        const line = String(raw || '').trim();
+        if (!line) return { kind: 'empty' };
+
+        // Literal slash escape: //foo sends "/foo" to the model.
+        if (line.startsWith('//')) {
+          return { kind: 'prompt', text: line.slice(1), escapedSlash: true };
+        }
+
+        // Bang commands: !<cmd> runs ephemeral remote sandbox exec (never sent to model).
+        if (line.startsWith('!')) {
+          if (line.startsWith('!!')) {
+            return {
+              kind: 'error',
+              rawToken: '!!',
+              error: '!!<cmd> is not supported yet; use !<cmd> for ephemeral remote sandbox exec'
+            };
+          }
+          const cmdStr = line.slice(1).trim();
+          if (!cmdStr) {
+            return { kind: 'error', rawToken: '!', error: 'Usage: !<command>' };
+          }
+          return { kind: 'bang', rawToken: '!', command: cmdStr };
+        }
+
+        // Slash commands: /<cmd> [args] (unknown /<cmd> NEVER falls through to prompt).
+        if (line.startsWith('/')) {
+          const match = /^(\S+)(?:\s+([\s\S]*))?$/.exec(line);
+          const rawTok = match ? match[1] : line;
+          const rest = match && match[2] ? match[2].trim() : '';
+          const spec = lookupWebCommandSpec(rawTok);
+          if (!spec) {
+            return {
+              kind: 'error',
+              rawToken: rawTok,
+              error: 'Unknown command "' + rawTok + '" (type /help for commands)'
+            };
+          }
+          if (!spec.accepts_args && rest) {
+            return {
+              kind: 'error',
+              rawToken: rawTok,
+              error: 'Usage: ' + spec.usage
+            };
+          }
+          if (spec.name === 'promote') {
+            const fields = rest ? rest.split(/\s+/) : [];
+            if (fields.length > 1) {
+              return { kind: 'error', rawToken: rawTok, error: 'Usage: /promote [branch]' };
+            }
+            return {
+              kind: 'slash',
+              command: 'promote',
+              rawToken: rawTok,
+              args: rest,
+              branch: fields[0] || '',
+              requiresConfirm: true
+            };
+          }
+          if (spec.name === 'retire') {
+            return {
+              kind: 'slash',
+              command: 'retire',
+              rawToken: rawTok,
+              args: '',
+              requiresConfirm: true
+            };
+          }
+          if (spec.name === 'keepalive') {
+            const arg = rest.toLowerCase();
+            let action = '';
+            if (arg === '') action = 'toggle';
+            else if (arg === 'on' || arg === 'true' || arg === '1') action = 'on';
+            else if (arg === 'off' || arg === 'false' || arg === '0') action = 'off';
+            else return { kind: 'error', rawToken: rawTok, error: 'Usage: /keepalive [on|off]' };
+            return {
+              kind: 'slash',
+              command: 'keepalive',
+              rawToken: rawTok,
+              args: rest,
+              keepAliveAction: action,
+              requiresConfirm: false
+            };
+          }
+          if (spec.name === 'rewind') {
+            const rw = parseRewindArgsJS(rest);
+            if (!rw.ok) {
+              return { kind: 'error', rawToken: rawTok, error: rw.error };
+            }
+            return {
+              kind: 'slash',
+              command: 'rewind',
+              rawToken: rawTok,
+              args: rest,
+              rewind: rw.value,
+              requiresConfirm: !rw.value.listOnly
+            };
+          }
+          return {
+            kind: 'slash',
+            command: spec.name,
+            rawToken: rawTok,
+            args: rest,
+            requiresConfirm: Boolean(spec.destructive)
+          };
+        }
+
+        return { kind: 'prompt', text: line, escapedSlash: false };
+      }
+      window.yokeParseComposerInput = parseComposerInput;
+
+      function renderHelpCard() {
+        const lines = [];
+        lines.push('Managed-agent composer commands:');
+        const cmds = Array.isArray(AGENT_COMMANDS) ? AGENT_COMMANDS : [];
+        const syns = Array.isArray(AGENT_SYNTAX) ? AGENT_SYNTAX : [];
+        let maxUsage = 0;
+        cmds.forEach(function(c) {
+          if (c && c.usage && c.usage.length > maxUsage) maxUsage = c.usage.length;
+        });
+        syns.forEach(function(s) {
+          if (s && s.usage && s.usage.length > maxUsage) maxUsage = s.usage.length;
+        });
+        cmds.forEach(function(c) {
+          if (!c || !c.usage) return;
+          const pad = ' '.repeat(Math.max(2, maxUsage - c.usage.length + 2));
+          const suffix = c.destructive ? ' [requires confirmation]' : '';
+          lines.push('  ' + c.usage + pad + (c.summary || '') + suffix);
+        });
+        syns.forEach(function(s) {
+          if (!s || !s.usage) return;
+          const pad = ' '.repeat(Math.max(2, maxUsage - s.usage.length + 2));
+          lines.push('  ' + s.usage + pad + (s.summary || ''));
+        });
+        lines.push('');
+        lines.push('Note: /<cmd> and !<cmd> never send tokens to the model. Use //foo to send literal /foo.');
+        appendComposerCard({
+          cardKind: 'command-help',
+          title: '/help',
+          badges: [{ text: 'ephemeral' }, { text: '0 model tokens' }],
+          blocks: [{ text: lines.join('\n') }]
+        });
+      }
+
+      async function executeStatusCommand() {
+        try {
+          const resp = await fetch('/v1/agents/' + encodeURIComponent(AGENT_ID), {
+            method: 'GET',
+            credentials: 'same-origin',
+            cache: 'no-store'
+          });
+          if (resp.status === 401) {
+            markSignedOut();
+            renderComposerErrorCard('/status', 'Signed out (HTTP 401). Run yoke web login.');
+            return;
+          }
+          if (!resp.ok) {
+            const errMsg = await readAPIError(resp);
+            renderComposerErrorCard('/status', 'Status failed (HTTP ' + resp.status + '): ' + errMsg);
+            return;
+          }
+          const data = await resp.json();
+          const agt = data.agent || {};
+          const env = data.environment || null;
+          const mount = data.mount || null;
+          if (stateText && agt.state) stateText.textContent = agt.state;
+          if (env && env.state) updateEnvState(env.state);
+          if (snapBadge && env && env.last_snapshot_id) {
+            snapBadge.style.display = '';
+            snapBadge.textContent = 'snap: ' + env.last_snapshot_id;
+          }
+          const lines = [];
+          lines.push('Agent:      ' + (agt.name || agt.id || AGENT_ID) + ' (' + (agt.id || AGENT_ID) + ')');
+          lines.push('State:      ' + (agt.state || 'unknown'));
+          lines.push('Harness:    ' + (agt.harness || 'unknown'));
+          if (env) {
+            const placement = env.driver_name ? ('remote:' + env.driver_name) : (env.kind || 'local');
+            lines.push('Placement:  ' + placement + (mount && mount.isolation_level ? (' (' + mount.isolation_level + ')') : ''));
+            if (env.state) lines.push('Env State:  ' + env.state);
+            if (env.sandbox_id) lines.push('Sandbox:    ' + env.sandbox_id);
+            if (env.last_snapshot_id) lines.push('Snapshot:   ' + env.last_snapshot_id);
+            if (env.snapshot_pending) lines.push('Pending:    unsnapshotted changes present');
+            if (env.last_error) lines.push('Last Error: ' + env.last_error);
+          } else {
+            lines.push('Placement:  local');
+          }
+          if (agt.blocked) {
+            lines.push('Blocked:    ' + (agt.blocked_kind || 'blocked'));
+          }
+          if (typeof data.current_turn_seq === 'number') {
+            lines.push('Turn Seq:   ' + data.current_turn_seq);
+          }
+          lines.push('Keep-Alive: ' + (keepAliveLeaseId ? ('on (lease ' + keepAliveLeaseId + ')') : 'off'));
+          if (typeof agt.total_cost_usd === 'number') {
+            lines.push('Total Cost: $' + agt.total_cost_usd.toFixed(4));
+          }
+          appendComposerCard({
+            cardKind: 'command-status',
+            title: '/status',
+            badges: [
+              { text: agt.state || 'status', tone: agt.state === 'active' ? 'green' : '' },
+              { text: 'ephemeral' },
+              { text: '0 model tokens' }
+            ],
+            blocks: [{ text: lines.join('\n') }]
+          });
+        } catch (e) {
+          renderComposerErrorCard('/status', 'Status error: ' + String(e));
+        }
+      }
+
+      async function executeDiffCommand() {
+        try {
+          const resp = await fetch('/v1/agents/' + encodeURIComponent(AGENT_ID) + '/diff?patch=1', {
+            method: 'GET',
+            credentials: 'same-origin',
+            cache: 'no-store'
+          });
+          if (resp.status === 401) {
+            markSignedOut();
+            renderComposerErrorCard('/diff', 'Signed out (HTTP 401). Run yoke web login.');
+            return;
+          }
+          if (!resp.ok) {
+            const errMsg = await readAPIError(resp);
+            renderComposerErrorCard('/diff', 'Diff failed (HTTP ' + resp.status + '): ' + errMsg);
+            return;
+          }
+          const data = await resp.json();
+          const lines = [];
+          lines.push(
+            'Workspace: ' + (data.workspace_id || '') +
+            '  Base: ' + (data.base_snapshot_id || '') +
+            '  Candidate: ' + (data.candidate_snapshot_id || '') +
+            '  Blocked: ' + String(Boolean(data.blocked))
+          );
+          if (Array.isArray(data.violations) && data.violations.length > 0) {
+            lines.push('Violations (' + data.violations.length + '):');
+            data.violations.forEach(function(v) {
+              lines.push('  [' + (v.rule || v.code || 'policy') + '] ' + (v.path || '') + ' ' + (v.message || ''));
+            });
+          }
+          if (Array.isArray(data.changes) && data.changes.length > 0) {
+            lines.push('Changes (' + data.changes.length + '):');
+            data.changes.forEach(function(ch) {
+              lines.push('  ' + (ch.action || '') + '  ' + (ch.path || ''));
+            });
+          } else {
+            lines.push('Changes: (none)');
+          }
+          let patchText = String(data.patch || '');
+          let truncated = false;
+          if (patchText.length > COMPOSER_DIFF_MAX_BYTES) {
+            patchText = patchText.slice(0, COMPOSER_DIFF_MAX_BYTES) + '\n... [diff truncated at ' + COMPOSER_DIFF_MAX_BYTES + ' bytes]';
+            truncated = true;
+          }
+          const blocks = [{ text: lines.join('\n') }];
+          if (patchText) {
+            blocks.push({ label: 'Patch', text: patchText });
+          }
+          const badges = [{ text: 'ephemeral' }, { text: '0 model tokens' }];
+          if (data.blocked) badges.unshift({ text: 'blocked', tone: 'red' });
+          if (truncated) badges.unshift({ text: 'truncated', tone: 'amber' });
+          appendComposerCard({
+            cardKind: 'command-diff',
+            title: '/diff',
+            badges: badges,
+            blocks: blocks
+          });
+        } catch (e) {
+          renderComposerErrorCard('/diff', 'Diff error: ' + String(e));
+        }
+      }
+
+      async function executeInterruptCommand() {
+        try {
+          const resp = await fetch('/v1/agents/' + encodeURIComponent(AGENT_ID) + '/interrupt', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: window.yokeCSRFHeaders({ 'Content-Type': 'application/json' }),
+            body: '{}'
+          });
+          if (resp.status === 401) {
+            markSignedOut();
+            renderComposerErrorCard('/interrupt', 'Signed out (HTTP 401). Run yoke web login.');
+            return;
+          }
+          if (!resp.ok) {
+            const errMsg = await readAPIError(resp);
+            renderComposerErrorCard('/interrupt', 'Interrupt failed (HTTP ' + resp.status + '): ' + errMsg);
+            return;
+          }
+          appendComposerCard({
+            cardKind: 'command-interrupt',
+            variant: 'success',
+            title: '/interrupt',
+            badges: [{ text: 'sent', tone: 'green' }, { text: 'ephemeral' }, { text: '0 model tokens' }],
+            notes: ['Interrupt requested for agent ' + AGENT_ID + '.']
+          });
+        } catch (e) {
+          renderComposerErrorCard('/interrupt', 'Interrupt error: ' + String(e));
+        }
+      }
+
+      async function renewKeepAliveTick() {
+        if (!keepAliveLeaseId || sseSignedOut || window.yokeAgentRetired) {
+          stopKeepAliveTimer();
+          return;
+        }
+        try {
+          const resp = await fetch('/v1/agents/' + encodeURIComponent(AGENT_ID) + '/keepalive', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: window.yokeCSRFHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify({ lease_id: keepAliveLeaseId, owner: 'web-ui', ttl_seconds: KEEPALIVE_TTL_SECONDS })
+          });
+          if (resp.status === 401) {
+            markSignedOut();
+            return;
+          }
+          if (!resp.ok) {
+            stopKeepAliveTimer();
+          }
+        } catch (_) {}
+      }
+
+      async function executeKeepAliveCommand(action) {
+        let wantOn = false;
+        if (action === 'on') wantOn = true;
+        else if (action === 'off') wantOn = false;
+        else wantOn = !keepAliveLeaseId;
+
+        if (!wantOn) {
+          stopKeepAliveTimer();
+          const prevLease = keepAliveLeaseId;
+          keepAliveLeaseId = '';
+          if (!prevLease) {
+            appendComposerCard({
+              cardKind: 'command-keepalive',
+              title: '/keepalive off',
+              badges: [{ text: 'off' }, { text: 'ephemeral' }, { text: '0 model tokens' }],
+              notes: ['Keep-awake lease is already off.']
+            });
+            return;
+          }
+          try {
+            const resp = await fetch('/v1/agents/' + encodeURIComponent(AGENT_ID) + '/keepalive', {
+              method: 'DELETE',
+              credentials: 'same-origin',
+              headers: window.yokeCSRFHeaders({ 'Content-Type': 'application/json' }),
+              body: JSON.stringify({ lease_id: prevLease })
+            });
+            if (resp.status === 401) {
+              markSignedOut();
+              renderComposerErrorCard('/keepalive off', 'Signed out (HTTP 401). Run yoke web login.');
+              return;
+            }
+            if (!resp.ok) {
+              const errMsg = await readAPIError(resp);
+              renderComposerErrorCard('/keepalive off', 'Release failed (HTTP ' + resp.status + '): ' + errMsg);
+              return;
+            }
+            appendComposerCard({
+              cardKind: 'command-keepalive',
+              variant: 'success',
+              title: '/keepalive off',
+              badges: [{ text: 'off' }, { text: 'ephemeral' }, { text: '0 model tokens' }],
+              notes: ['Released keep-awake lease ' + prevLease + '.']
+            });
+          } catch (e) {
+            renderComposerErrorCard('/keepalive off', 'Keepalive release error: ' + String(e));
+          }
+          return;
+        }
+
+        try {
+          const reqBody = { owner: 'web-ui', ttl_seconds: KEEPALIVE_TTL_SECONDS };
+          if (keepAliveLeaseId) reqBody.lease_id = keepAliveLeaseId;
+          const resp = await fetch('/v1/agents/' + encodeURIComponent(AGENT_ID) + '/keepalive', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: window.yokeCSRFHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify(reqBody)
+          });
+          if (resp.status === 401) {
+            markSignedOut();
+            renderComposerErrorCard('/keepalive on', 'Signed out (HTTP 401). Run yoke web login.');
+            return;
+          }
+          if (!resp.ok) {
+            const errMsg = await readAPIError(resp);
+            renderComposerErrorCard('/keepalive on', 'Keepalive failed (HTTP ' + resp.status + '): ' + errMsg);
+            return;
+          }
+          const lease = await resp.json();
+          keepAliveLeaseId = String(lease.lease_id || keepAliveLeaseId || '');
+          stopKeepAliveTimer();
+          if (keepAliveLeaseId) {
+            keepAliveTimerId = window.setInterval(renewKeepAliveTick, KEEPALIVE_RENEW_MS);
+          }
+          appendComposerCard({
+            cardKind: 'command-keepalive',
+            variant: 'success',
+            title: '/keepalive on',
+            badges: [{ text: 'active', tone: 'green' }, { text: 'ephemeral' }, { text: '0 model tokens' }],
+            notes: [
+              'Keep-awake lease active: ' + keepAliveLeaseId +
+              ' (ttl ' + (lease.ttl_seconds || KEEPALIVE_TTL_SECONDS) + 's' +
+              (lease.expires_at ? (', expires ' + lease.expires_at) : '') + ').'
+            ]
+          });
+        } catch (e) {
+          renderComposerErrorCard('/keepalive on', 'Keepalive error: ' + String(e));
+        }
+      }
+
+      async function runPromoteConfirmed(branch) {
+        const title = branch ? ('/promote ' + branch) : '/promote';
+        const payload = branch ? { branch: branch } : {};
+        try {
+          const resp = await fetch('/v1/agents/' + encodeURIComponent(AGENT_ID) + '/promote', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: window.yokeCSRFHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify(payload)
+          });
+          if (resp.status === 401) {
+            markSignedOut();
+            renderComposerErrorCard(title, 'Signed out (HTTP 401). Run yoke web login.');
+            return;
+          }
+          if (!resp.ok) {
+            const info = await readAPIErrorDetails(resp);
+            const lines = [info.message];
+            if (info.parsed && Array.isArray(info.parsed.violations) && info.parsed.violations.length > 0) {
+              info.parsed.violations.forEach(function(v) {
+                lines.push('  [' + (v.rule || v.code || 'policy') + '] ' + (v.path || '') + ' ' + (v.message || ''));
+              });
+            }
+            renderComposerErrorCard(title, 'Promote failed (HTTP ' + resp.status + '):\n' + lines.join('\n'), info.code ? [{ text: info.code, tone: 'red' }] : []);
+            return;
+          }
+          const res = await resp.json();
+          const lines = [];
+          if (res.target_ref) lines.push('Target Ref:  ' + res.target_ref);
+          if (res.commit_oid) lines.push('Commit OID:  ' + res.commit_oid);
+          if (res.candidate_snapshot_id) lines.push('Snapshot ID: ' + res.candidate_snapshot_id);
+          if (res.verified_tree_oid) lines.push('Tree OID:    ' + res.verified_tree_oid);
+          appendComposerCard({
+            cardKind: 'command-promote',
+            variant: 'success',
+            title: title,
+            badges: [{ text: 'promoted', tone: 'green' }, { text: 'ephemeral' }, { text: '0 model tokens' }],
+            blocks: [{ text: lines.join('\n') || 'Promotion completed.' }]
+          });
+        } catch (e) {
+          renderComposerErrorCard(title, 'Promote error: ' + String(e));
+        }
+      }
+
+      function confirmAndPromoteCommand(branch) {
+        const targetDesc = branch ? ('branch "' + branch + '"') : 'the default promotion branch';
+        openCommandConfirm({
+          title: 'Confirm /promote',
+          badge: 'Destructive action',
+          danger: false,
+          message: 'Promote the verified workspace snapshot of agent "' + AGENT_NAME + '" (' + AGENT_ID + ') to ' + targetDesc + '?',
+          confirmLabel: 'Confirm Promote',
+          onConfirm: function() {
+            return runPromoteConfirmed(branch);
+          }
+        });
+      }
+
+      async function runRewindConfirmed(rw) {
+        const title = rw.isUndo
+          ? '/rewind undo'
+          : ('/rewind ' + rw.target + (rw.mode ? (' --' + rw.mode) : ''));
+        const rewindEndpoint = rw.isUndo
+          ? ('/ui/agents/' + encodeURIComponent(AGENT_ID) + '/rewind/undo')
+          : ('/ui/agents/' + encodeURIComponent(AGENT_ID) + '/rewind');
+        const payload = rw.isUndo
+          ? { discard_unsnapshotted: Boolean(rw.discardUnsnapshotted) }
+          : { target: rw.target, mode: rw.mode || 'both', discard_unsnapshotted: Boolean(rw.discardUnsnapshotted) };
+        try {
+          const resp = await fetch(rewindEndpoint, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: window.yokeCSRFHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify(payload)
+          });
+          if (resp.status === 401) {
+            markSignedOut();
+            renderComposerErrorCard(title, 'Signed out (HTTP 401). Run yoke web login.');
+            return;
+          }
+          if (!resp.ok) {
+            const info = await readAPIErrorDetails(resp);
+            if (resp.status === 409 && !rw.discardUnsnapshotted && isUnsnapshottedRetireConflict(info.message)) {
+              openCommandConfirm({
+                title: 'Confirm /rewind (discard unsnapshotted changes)',
+                badge: 'Work loss warning',
+                danger: true,
+                message: info.message + ' Confirm to discard unsnapshotted changes and proceed with rewind?',
+                confirmLabel: 'Discard & Rewind',
+                onConfirm: function() {
+                  return runRewindConfirmed({
+                    listOnly: false,
+                    isUndo: rw.isUndo,
+                    target: rw.target,
+                    mode: rw.mode,
+                    discardUnsnapshotted: true
+                  });
+                }
+              });
+              return;
+            }
+            renderComposerErrorCard(title, 'Rewind failed (HTTP ' + resp.status + '): ' + info.message);
+            return;
+          }
+          const res = await resp.json();
+          const lines = [];
+          if (res.checkpoint && res.checkpoint.id) lines.push('Checkpoint: ' + res.checkpoint.id);
+          if (res.restored_snapshot_id) lines.push('Snapshot:   ' + res.restored_snapshot_id);
+          if (res.restored_session_id) lines.push('Session:    ' + res.restored_session_id);
+          if (res.pre_undo_snapshot_id) lines.push('Pre-Undo:   ' + res.pre_undo_snapshot_id);
+          if (res.work_lost_recorded) lines.push('Notice:     unsnapshotted work loss recorded');
+          if (Array.isArray(res.warnings) && res.warnings.length > 0) {
+            res.warnings.forEach(function(w) { lines.push('Warning:    ' + w); });
+          }
+          appendComposerCard({
+            cardKind: 'command-rewind',
+            variant: 'success',
+            title: title,
+            badges: [{ text: res.undone ? 'undone' : 'rewound', tone: 'green' }, { text: 'ephemeral' }, { text: '0 model tokens' }],
+            blocks: [{ text: lines.join('\n') || 'Rewind completed.' }]
+          });
+          syncAgentStateFromAPI();
+        } catch (e) {
+          renderComposerErrorCard(title, 'Rewind error: ' + String(e));
+        }
+      }
+
+      function confirmRewindAction(rw) {
+        const desc = rw.isUndo
+          ? 'undo the latest rewind checkpoint'
+          : ('rewind to "' + rw.target + '" (mode: ' + (rw.mode || 'both') + ')');
+        const extra = rw.discardUnsnapshotted ? ' Unsnapshotted changes will be discarded.' : '';
+        openCommandConfirm({
+          title: 'Confirm /rewind',
+          badge: 'Destructive action',
+          danger: true,
+          message: 'Agent "' + AGENT_NAME + '" (' + AGENT_ID + '): ' + desc + '?' + extra,
+          confirmLabel: rw.isUndo ? 'Confirm Undo Rewind' : 'Confirm Rewind',
+          onConfirm: function() {
+            return runRewindConfirmed(rw);
+          }
+        });
+      }
+
+      async function executeRewindListCommand() {
+        try {
+          const resp = await fetch('/v1/agents/' + encodeURIComponent(AGENT_ID) + '/rewind-points?limit=50', {
+            method: 'GET',
+            credentials: 'same-origin',
+            cache: 'no-store'
+          });
+          if (resp.status === 401) {
+            markSignedOut();
+            renderComposerErrorCard('/rewind', 'Signed out (HTTP 401). Run yoke web login.');
+            return;
+          }
+          if (!resp.ok) {
+            const errMsg = await readAPIError(resp);
+            renderComposerErrorCard('/rewind', 'Rewind points failed (HTTP ' + resp.status + '): ' + errMsg);
+            return;
+          }
+          const data = await resp.json();
+          const pts = Array.isArray(data.points) ? data.points : [];
+          const lines = [];
+          lines.push('Current Snapshot: ' + (data.current_snapshot_id || '(none)'));
+          if (pts.length === 0) {
+            lines.push('No rewind points available yet.');
+          } else {
+            lines.push('Turn boundaries (' + pts.length + '):');
+            pts.forEach(function(pt) {
+              const snap = pt.snapshot_id ? (' snap:' + pt.snapshot_id + (pt.snapshot_verified ? ' [verified]' : ' [unverified]')) : '';
+              lines.push('  turn:' + pt.turn_number + snap + '  ' + (pt.prompt_preview || ''));
+            });
+          }
+          lines.push('');
+          lines.push('Run /rewind turn:N [--code|--conversation|--both] or /rewind undo (confirmation required).');
+          const actions = [];
+          pts.slice(-5).reverse().forEach(function(pt) {
+            actions.push({
+              label: 'Rewind turn:' + pt.turn_number,
+              danger: true,
+              onClick: function() {
+                confirmRewindAction({ listOnly: false, isUndo: false, target: 'turn:' + pt.turn_number, mode: 'both', discardUnsnapshotted: false });
+              }
+            });
+          });
+          if (data.latest_undoable) {
+            actions.push({
+              label: 'Undo latest rewind',
+              danger: true,
+              onClick: function() {
+                confirmRewindAction({ listOnly: false, isUndo: true, target: '', mode: '', discardUnsnapshotted: false });
+              }
+            });
+          }
+          appendComposerCard({
+            cardKind: 'command-rewind-points',
+            title: '/rewind',
+            badges: [{ text: pts.length + ' points' }, { text: 'ephemeral' }, { text: '0 model tokens' }],
+            blocks: [{ text: lines.join('\n') }],
+            actions: actions
+          });
+        } catch (e) {
+          renderComposerErrorCard('/rewind', 'Rewind list error: ' + String(e));
+        }
+      }
+
+      async function runRetireConfirmed(discardUnsnapshotted) {
+        const payload = { child_policy: 'reject_if_active' };
+        if (discardUnsnapshotted) {
+          payload.discard_unsnapshotted = true;
+        }
+        try {
+          const resp = await fetch('/v1/agents/' + encodeURIComponent(AGENT_ID) + '/retire', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: window.yokeCSRFHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify(payload)
+          });
+          if (resp.status === 401) {
+            markSignedOut();
+            renderComposerErrorCard('/retire', 'Signed out (HTTP 401). Run yoke web login.');
+            return;
+          }
+          if (resp.ok) {
+            applyRetiredUIState();
+            appendComposerCard({
+              cardKind: 'command-retire',
+              variant: 'success',
+              title: '/retire',
+              badges: [{ text: 'retired', tone: 'green' }, { text: 'ephemeral' }, { text: '0 model tokens' }],
+              notes: ['Agent "' + AGENT_NAME + '" (' + AGENT_ID + ') has been retired.']
+            });
+            document.body.dispatchEvent(new CustomEvent('refreshSessionList'));
+            return;
+          }
+          const errMsg = await readAPIError(resp);
+          if (resp.status === 409 && !discardUnsnapshotted && isUnsnapshottedRetireConflict(errMsg)) {
+            const detailReason = cleanRetireConflictReason(errMsg);
+            const reasonSuffix = detailReason ? (' Reason: ' + detailReason) : '';
+            openCommandConfirm({
+              title: 'Confirm /retire (unsnapshotted changes)',
+              badge: 'Work loss warning',
+              danger: true,
+              message: 'This agent has unsnapshotted changes. Click "Discard changes & retire" to retire anyway and record work lost.' + reasonSuffix,
+              confirmLabel: 'Discard changes & retire',
+              onConfirm: function() {
+                return runRetireConfirmed(true);
+              }
+            });
+            return;
+          }
+          renderComposerErrorCard('/retire', 'Retire failed (HTTP ' + resp.status + '): ' + errMsg);
+        } catch (e) {
+          renderComposerErrorCard('/retire', 'Retire error: ' + String(e));
+        }
+      }
+
+      function confirmAndRetireCommand() {
+        openCommandConfirm({
+          title: 'Confirm /retire',
+          badge: 'Destructive action',
+          danger: true,
+          message: 'Retire agent "' + AGENT_NAME + '" (' + AGENT_ID + ')? Active child agents will block retirement.',
+          confirmLabel: 'Confirm Retire',
+          onConfirm: function() {
+            return runRetireConfirmed(false);
+          }
+        });
+      }
+
+      async function executeSlashCommand(parsed) {
+        switch (parsed.command) {
+          case 'help':
+            renderHelpCard();
+            return;
+          case 'status':
+            await executeStatusCommand();
+            return;
+          case 'diff':
+            await executeDiffCommand();
+            return;
+          case 'interrupt':
+            await executeInterruptCommand();
+            return;
+          case 'keepalive':
+            await executeKeepAliveCommand(parsed.keepAliveAction);
+            return;
+          case 'promote':
+            confirmAndPromoteCommand(parsed.branch || '');
+            return;
+          case 'rewind':
+            if (parsed.rewind && parsed.rewind.listOnly) {
+              await executeRewindListCommand();
+            } else if (parsed.rewind) {
+              confirmRewindAction(parsed.rewind);
+            }
+            return;
+          case 'retire':
+            confirmAndRetireCommand();
+            return;
+          default:
+            renderComposerErrorCard(parsed.rawToken || ('/' + parsed.command), 'Unsupported command "' + (parsed.rawToken || parsed.command) + '" (type /help for commands)');
+        }
+      }
+
+      async function executeBangCommand(cmdStr) {
+        try {
+          const resp = await fetch('/ui/agents/' + encodeURIComponent(AGENT_ID) + '/exec', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: window.yokeCSRFHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify({ command: cmdStr })
+          });
+          if (resp.status === 401) {
+            markSignedOut();
+            renderComposerErrorCard('! ' + cmdStr, 'Signed out (HTTP 401). Run yoke web login.');
+            return;
+          }
+          if (!resp.ok) {
+            const info = await readAPIErrorDetails(resp);
+            const badges = [{ text: 'HTTP ' + resp.status, tone: 'red' }];
+            if (info.code) badges.push({ text: info.code, tone: 'red' });
+            badges.push({ text: 'ephemeral' }, { text: '0 model tokens' });
+            appendComposerCard({
+              cardKind: 'shell-exec-error',
+              variant: 'error',
+              title: '! ' + (info.code === 'shell_exec_local_unsupported' ? 'remote sandbox exec only' : cmdStr),
+              badges: badges,
+              notes: [info.message]
+            });
+            return;
+          }
+          const data = await resp.json();
+          const exitCode = typeof data.exit_code === 'number' ? data.exit_code : 0;
+          const durationMs = typeof data.duration_ms === 'number' ? data.duration_ms : 0;
+          const badges = [
+            { text: 'exit ' + exitCode, tone: exitCode === 0 ? 'green' : 'red' },
+            { text: durationMs + 'ms' }
+          ];
+          if (data.truncated) badges.push({ text: 'truncated', tone: 'amber' });
+          badges.push({ text: 'ephemeral' }, { text: '0 model tokens' });
+
+          const notes = [];
+          if (data.active_turn_warning) notes.push(String(data.active_turn_warning));
+          if (data.snapshot_id) notes.push('Snapshot: ' + String(data.snapshot_id));
+
+          const blocks = [];
+          if (data.stdout) blocks.push({ label: 'stdout', text: String(data.stdout) });
+          if (data.stderr) blocks.push({ label: 'stderr', text: String(data.stderr), isStderr: true });
+          if (blocks.length === 0) notes.push('(no output)');
+          if (data.truncated) {
+            notes.push(
+              'Output capped for display (max ' + (data.display_max_bytes || 16384) +
+              ' bytes per stream; raw stdout=' + (data.stdout_bytes || 0) +
+              'B stderr=' + (data.stderr_bytes || 0) + 'B).'
+            );
+          }
+          appendComposerCard({
+            cardKind: 'shell-exec',
+            variant: exitCode === 0 ? 'shell' : 'error',
+            title: '$ ' + (data.command || cmdStr),
+            badges: badges,
+            notes: notes,
+            blocks: blocks
+          });
+        } catch (e) {
+          appendComposerCard({
+            cardKind: 'shell-exec-error',
+            variant: 'error',
+            title: '! ' + cmdStr,
+            badges: [{ text: 'ephemeral' }, { text: '0 model tokens' }],
+            notes: ['Exec error: ' + String(e)]
+          });
+        }
+      }
+
       window.submitManagedAgentPrompt = async function(ev) {
         if (ev) ev.preventDefault();
         if (window.yokeAgentRetired) return false;
         const inp = document.getElementById('agent-prompt-input');
-        const body = (inp && inp.value ? inp.value : '').trim();
-        if (!body) return false;
+        const raw = inp && inp.value ? inp.value : '';
+        const parsed = parseComposerInput(raw);
+        if (parsed.kind === 'empty') return false;
         setComposerError('');
+        if (parsed.kind === 'error') {
+          if (inp) inp.value = '';
+          renderComposerErrorCard(parsed.rawToken || raw.trim(), parsed.error);
+          return false;
+        }
+        if (parsed.kind === 'bang') {
+          if (inp) inp.value = '';
+          await executeBangCommand(parsed.command);
+          return false;
+        }
+        if (parsed.kind === 'slash') {
+          if (inp) inp.value = '';
+          await executeSlashCommand(parsed);
+          return false;
+        }
+        const body = parsed.text;
         const endpoint = window.yokeAgentActive
           ? '/v1/agents/' + encodeURIComponent(AGENT_ID) + '/steer'
           : '/v1/agents/' + encodeURIComponent(AGENT_ID) + '/inbox';

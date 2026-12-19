@@ -15,6 +15,7 @@ import (
 
 	"golang.org/x/term"
 
+	"github.com/tchoi2/yoke/internal/agentcmd"
 	"github.com/tchoi2/yoke/internal/api"
 	"github.com/tchoi2/yoke/internal/orchestrator"
 	"github.com/tchoi2/yoke/internal/store"
@@ -261,19 +262,7 @@ type managedCommandOutcome struct {
 	ReloadLogs bool
 }
 
-const managedAttachHelpText = `Managed-agent attach commands:
-  /status               Show agent, placement, sandbox, snapshot, cost, and error summary
-  /diff                 Show read-only verified snapshot diff + patch
-  /promote [branch]     Promote verified snapshot to host git branch (exact canonical ID)
-  /rewind [turn:N|undo] Open rewind picker or rewind Code/Conversation/Both (Normal: u or Esc Esc)
-  /steer <msg>          Steer active turn at next tool boundary
-  /interrupt | /cancel  Interrupt active turn
-  /keepalive [on|off]   Toggle TTL heartbeat keep-awake lease
-  /retire               Retire agent and exit attach
-  /detach | /quit       Detach safely (agent keeps running in yoke serve)
-  !<cmd>                Run a one-shot command in the remote sandbox (sanitized; never steers)
-  /help                 Show this help
-Tip: typing + Enter while a turn is busy steers at the next tool boundary; !<cmd> runs an independent sandbox exec.`
+var managedAttachHelpText = agentcmd.HelpText(agentcmd.SurfaceTUI)
 
 func executeManagedAgentLine(
 	ctx context.Context,
@@ -285,20 +274,21 @@ func executeManagedAgentLine(
 	ka *keepAliveController,
 	rawLine string,
 ) managedCommandOutcome {
-	line := strings.TrimSpace(rawLine)
-	if line == "" {
+	parsed := agentcmd.Parse(rawLine, agentcmd.SurfaceTUI)
+	if parsed.Kind == agentcmd.KindEmpty {
 		return managedCommandOutcome{}
 	}
 
 	aid := detail.Agent.ID
 
-	// !<cmd> runs a separate daemon POST /v1/agents/{id}/exec call (using the exact canonical
-	// agent ID) with sanitized output; it is NEVER a steer and does not interrupt active turns.
-	if strings.HasPrefix(line, "!") {
-		cmdStr := strings.TrimSpace(strings.TrimPrefix(line, "!"))
-		if cmdStr == "" {
-			return managedCommandOutcome{Output: "Usage: !<command>", IsError: true}
-		}
+	switch parsed.Kind {
+	case agentcmd.KindUnsupportedBang, agentcmd.KindUnknownSlash, agentcmd.KindSlashError:
+		return managedCommandOutcome{Output: safeTerm(parsed.Error), IsError: true}
+
+	case agentcmd.KindBang:
+		// !<cmd> runs a separate daemon POST /v1/agents/{id}/exec call (using the exact canonical
+		// agent ID) with sanitized output; it is NEVER a steer and does not interrupt active turns.
+		cmdStr := parsed.Args
 		res, err := cli.ExecAgent(ctx, aid, orchestrator.ExecAgentRequest{
 			Actor:   "tui",
 			Command: cmdStr,
@@ -331,128 +321,118 @@ func executeManagedAgentLine(
 			IsError: res.ExitCode != 0,
 			Refresh: true,
 		}
-	}
 
-	switch {
-	case line == "/quit" || line == "/exit" || line == "/detach":
-		return managedCommandOutcome{Detach: true}
+	case agentcmd.KindSlash:
+		switch parsed.Command {
+		case "detach":
+			return managedCommandOutcome{Detach: true}
 
-	case line == "/help":
-		return managedCommandOutcome{Output: managedAttachHelpText}
+		case "help":
+			return managedCommandOutcome{Output: managedAttachHelpText}
 
-	case line == "/status":
-		fresh, err := cli.GetAgent(ctx, aid)
-		if err != nil {
-			return managedCommandOutcome{Output: "Status error: " + safeTerm(err.Error()), IsError: true}
-		}
-		return managedCommandOutcome{
-			Output:  formatManagedAgentStatusSummary(fresh, phase, ka != nil && ka.Active()),
-			Refresh: true,
-		}
-
-	case line == "/diff":
-		rep, err := cli.DiffAgentWorkspaceWithOptions(ctx, aid, true)
-		if err != nil {
-			return managedCommandOutcome{Output: "Diff error: " + safeTerm(err.Error()), IsError: true}
-		}
-		return managedCommandOutcome{Output: formatManagedAgentDiff(rep)}
-
-	case line == "/promote" || strings.HasPrefix(line, "/promote "):
-		branch := strings.TrimSpace(strings.TrimPrefix(line, "/promote"))
-		res, err := cli.PromoteAgentWorkspace(ctx, aid, api.PromoteAgentRequest{
-			Branch: branch,
-			Format: workspace.ExportFormatBranch,
-		})
-		if err != nil {
-			return managedCommandOutcome{Output: "Promote error: " + safeTerm(err.Error()), IsError: true}
-		}
-		return managedCommandOutcome{
-			Output:  fmt.Sprintf("Promoted workspace %s -> %s (commit %s, %d file(s))", safeTerm(res.WorkspaceID), safeTerm(res.TargetRef), safeTerm(res.CommitOID), len(res.Diff.Changes)),
-			Refresh: true,
-		}
-
-	case line == "/rewind" || strings.HasPrefix(line, "/rewind "):
-		return executeRewindSlashCommand(ctx, cli, aid, strings.TrimPrefix(line, "/rewind"))
-
-	case line == "/interrupt" || line == "/cancel":
-		if err := cli.InterruptAgent(ctx, aid, expectedTurn); err != nil {
-			return managedCommandOutcome{Output: "Interrupt error: " + safeTerm(err.Error()), IsError: true}
-		}
-		return managedCommandOutcome{Output: "Interrupted active turn on " + safeTerm(aid), Refresh: true}
-
-	case line == "/keepalive" || strings.HasPrefix(line, "/keepalive "):
-		if ka == nil {
-			return managedCommandOutcome{Output: "KeepAlive controller unavailable", IsError: true}
-		}
-		arg := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(line, "/keepalive")))
-		wantOn := !ka.Active()
-		switch arg {
-		case "":
-		case "on", "true", "1":
-			wantOn = true
-		case "off", "false", "0":
-			wantOn = false
-		default:
-			return managedCommandOutcome{Output: "Usage: /keepalive [on|off]", IsError: true}
-		}
-		if wantOn {
-			lease, err := ka.Enable(ctx)
+		case "status":
+			fresh, err := cli.GetAgent(ctx, aid)
 			if err != nil {
-				return managedCommandOutcome{Output: "KeepAlive error: " + safeTerm(err.Error()), IsError: true}
+				return managedCommandOutcome{Output: "Status error: " + safeTerm(err.Error()), IsError: true}
 			}
 			return managedCommandOutcome{
-				Output: fmt.Sprintf("KeepAlive ON (lease %s, TTL %ds; auto-renews while attached and expires if disconnected)", safeTerm(lease.LeaseID), lease.TTLSeconds),
+				Output:  formatManagedAgentStatusSummary(fresh, phase, ka != nil && ka.Active()),
+				Refresh: true,
 			}
-		}
-		ka.Disable()
-		return managedCommandOutcome{Output: "KeepAlive OFF (agent will sleep after configured idle_timeout)"}
 
-	case line == "/retire":
-		if _, err := cli.RetireAgent(ctx, aid, store.RetireRejectIfActive); err != nil {
-			return managedCommandOutcome{Output: "Retire error: " + safeTerm(err.Error()), IsError: true}
-		}
-		return managedCommandOutcome{
-			Output:  fmt.Sprintf("Retired agent %s", formatAgentDisplayName(detail.Agent)),
-			Detach:  true,
-			Retired: true,
-		}
+		case "diff":
+			rep, err := cli.DiffAgentWorkspaceWithOptions(ctx, aid, true)
+			if err != nil {
+				return managedCommandOutcome{Output: "Diff error: " + safeTerm(err.Error()), IsError: true}
+			}
+			return managedCommandOutcome{Output: formatManagedAgentDiff(rep)}
 
-	case strings.HasPrefix(line, "/steer "):
-		msg := strings.TrimSpace(strings.TrimPrefix(line, "/steer "))
-		if msg == "" {
-			return managedCommandOutcome{Output: "Usage: /steer <message>", IsError: true}
-		}
-		res, err := cli.SteerAgent(ctx, aid, "tui", msg, "")
-		if err != nil {
-			return managedCommandOutcome{Output: "Steer error: " + safeTerm(err.Error()), IsError: true}
-		}
-		if res.DeliveredMidTurn {
-			return managedCommandOutcome{Output: "↳ [steered active turn at next tool boundary]"}
-		}
-		return managedCommandOutcome{Output: fmt.Sprintf("↳ [queued as %s; waking agent]", safeTerm(res.EffectiveMode))}
+		case "promote":
+			res, err := cli.PromoteAgentWorkspace(ctx, aid, api.PromoteAgentRequest{
+				Branch: parsed.Args,
+				Format: workspace.ExportFormatBranch,
+			})
+			if err != nil {
+				return managedCommandOutcome{Output: "Promote error: " + safeTerm(err.Error()), IsError: true}
+			}
+			return managedCommandOutcome{
+				Output:  fmt.Sprintf("Promoted workspace %s -> %s (commit %s, %d file(s))", safeTerm(res.WorkspaceID), safeTerm(res.TargetRef), safeTerm(res.CommitOID), len(res.Diff.Changes)),
+				Refresh: true,
+			}
 
-	case strings.HasPrefix(line, "/"):
-		return managedCommandOutcome{Output: fmt.Sprintf("Unknown command %q (type /help for commands)", safeTerm(line)), IsError: true}
+		case "rewind":
+			return executeRewindSlashCommand(ctx, cli, aid, parsed.Args)
+
+		case "interrupt":
+			if err := cli.InterruptAgent(ctx, aid, expectedTurn); err != nil {
+				return managedCommandOutcome{Output: "Interrupt error: " + safeTerm(err.Error()), IsError: true}
+			}
+			return managedCommandOutcome{Output: "Interrupted active turn on " + safeTerm(aid), Refresh: true}
+
+		case "keepalive":
+			if ka == nil {
+				return managedCommandOutcome{Output: "KeepAlive controller unavailable", IsError: true}
+			}
+			wantOn := !ka.Active()
+			switch parsed.KeepAlive {
+			case agentcmd.KeepAliveOn:
+				wantOn = true
+			case agentcmd.KeepAliveOff:
+				wantOn = false
+			}
+			if wantOn {
+				lease, err := ka.Enable(ctx)
+				if err != nil {
+					return managedCommandOutcome{Output: "KeepAlive error: " + safeTerm(err.Error()), IsError: true}
+				}
+				return managedCommandOutcome{
+					Output: fmt.Sprintf("KeepAlive ON (lease %s, TTL %ds; auto-renews while attached and expires if disconnected)", safeTerm(lease.LeaseID), lease.TTLSeconds),
+				}
+			}
+			ka.Disable()
+			return managedCommandOutcome{Output: "KeepAlive OFF (agent will sleep after configured idle_timeout)"}
+
+		case "retire":
+			if _, err := cli.RetireAgent(ctx, aid, store.RetireRejectIfActive); err != nil {
+				return managedCommandOutcome{Output: "Retire error: " + safeTerm(err.Error()), IsError: true}
+			}
+			return managedCommandOutcome{
+				Output:  fmt.Sprintf("Retired agent %s", formatAgentDisplayName(detail.Agent)),
+				Detach:  true,
+				Retired: true,
+			}
+
+		case "steer":
+			res, err := cli.SteerAgent(ctx, aid, "tui", parsed.Args, "")
+			if err != nil {
+				return managedCommandOutcome{Output: "Steer error: " + safeTerm(err.Error()), IsError: true}
+			}
+			if res.DeliveredMidTurn {
+				return managedCommandOutcome{Output: "-> [steered active turn at next tool boundary]"}
+			}
+			return managedCommandOutcome{Output: fmt.Sprintf("-> [queued as %s; waking agent]", safeTerm(res.EffectiveMode))}
+		}
 	}
 
-	// Regular prompt input:
+	// Regular prompt input (including // literal slash escapes):
 	// - While a turn is busy -> steer at the next tool boundary (POST /v1/agents/{id}/steer).
 	// - When idle/sleeping -> deliver normally (POST /v1/agents/{id}/inbox, auto-rehydrating if sleeping).
+	promptText := parsed.Text
 	if busy {
-		res, err := cli.SteerAgent(ctx, aid, "tui", line, "")
+		res, err := cli.SteerAgent(ctx, aid, "tui", promptText, "")
 		if err != nil {
 			return managedCommandOutcome{Output: "Steer error: " + safeTerm(err.Error()), IsError: true}
 		}
 		if res.DeliveredMidTurn {
-			return managedCommandOutcome{Output: "↳ [steered active turn at next tool boundary]"}
+			return managedCommandOutcome{Output: "-> [steered active turn at next tool boundary]"}
 		}
-		return managedCommandOutcome{Output: fmt.Sprintf("↳ [queued as %s]", safeTerm(res.EffectiveMode))}
+		return managedCommandOutcome{Output: fmt.Sprintf("-> [queued as %s]", safeTerm(res.EffectiveMode))}
 	}
 	if _, err := cli.DeliverAgentInbox(ctx, aid, orchestrator.InboxDeliverRequest{
 		SenderID: "tui",
 		Mode:     "follow_up",
 		Urgency:  "immediate",
-		Body:     line,
+		Body:     promptText,
 	}); err != nil {
 		return managedCommandOutcome{Output: "Send error: " + safeTerm(err.Error()), IsError: true}
 	}

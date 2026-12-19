@@ -156,6 +156,9 @@ func TestAllRegisteredV1RoutesRejectUnauthenticatedLoopbackTCP(t *testing.T) {
 				{http.MethodPost, "/ui/sessions/s1/schedules"},
 				{http.MethodDelete, "/ui/schedules/sch1"},
 				{http.MethodPost, "/ui/providers/keys"},
+				{http.MethodPost, "/ui/agents/a1/exec"},
+				{http.MethodPost, "/ui/agents/a1/rewind"},
+				{http.MethodPost, "/ui/agents/a1/rewind/undo"},
 			}
 			for _, u := range uiProtected {
 				req := httptest.NewRequest(u.method, "http://127.0.0.1:7070"+u.path, nil)
@@ -929,6 +932,9 @@ func TestAgentBearerTokenStrictRoutes401AndWebUI403(t *testing.T) {
 		{http.MethodPost, "/ui/sessions/ses-agent-only/schedules"},
 		{http.MethodDelete, "/ui/schedules/sch1"},
 		{http.MethodPost, "/ui/providers/keys"},
+		{http.MethodPost, "/ui/agents/a1/exec"},
+		{http.MethodPost, "/ui/agents/a1/rewind"},
+		{http.MethodPost, "/ui/agents/a1/rewind/undo"},
 	}
 	for _, u := range uiRoutes {
 		req := httptest.NewRequest(u.method, "http://127.0.0.1:7070"+u.path, nil)

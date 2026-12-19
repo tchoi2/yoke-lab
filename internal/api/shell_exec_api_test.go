@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/tchoi2/yoke/internal/api"
+	"github.com/tchoi2/yoke/internal/authz"
 	"github.com/tchoi2/yoke/internal/config"
 	"github.com/tchoi2/yoke/internal/orchestrator"
 	"github.com/tchoi2/yoke/internal/provider"
@@ -719,5 +720,150 @@ func TestAgentShellAPI_S4_BackpressureNoSilentDropsAndSlowClientClose(t *testing
 			t.Fatalf("active shell did not clean up after slow_client close")
 		}
 		time.Sleep(25 * time.Millisecond)
+	}
+}
+
+func TestHandleAgentExecAndRewindForUI(t *testing.T) {
+	env := setupShellExecAPITestEnv(t)
+	defer env.cleanup()
+	ctx := context.Background()
+
+	remSpawn, err := env.orch.SpawnManagedAgent(ctx, orchestrator.SpawnRequest{
+		Name:       "ui-exec-remote",
+		SpecRef:    "worker",
+		Harness:    "yoke-native",
+		WorkDir:    env.repoDir,
+		Remote:     true,
+		DriverName: "fake-remote",
+	})
+	if err != nil {
+		t.Fatalf("spawn remote: %v", err)
+	}
+	localSpawn, err := env.orch.SpawnManagedAgent(ctx, orchestrator.SpawnRequest{
+		Name:    "ui-exec-local",
+		SpecRef: "coordinator",
+		Harness: "claude-code",
+		WorkDir: env.repoDir,
+	})
+	if err != nil {
+		t.Fatalf("spawn local: %v", err)
+	}
+
+	// 1. Local agent refused with HTTP 400 + code="shell_exec_local_unsupported" + nosniff.
+	reqLocal := httptest.NewRequest(http.MethodPost, "/ui/agents/"+localSpawn.Detail.Agent.ID+"/exec", strings.NewReader(`{"command":"echo nope"}`))
+	reqLocal.SetPathValue("id", localSpawn.Detail.Agent.ID)
+	recLocal := httptest.NewRecorder()
+	env.srv.HandleAgentExecForUI(recLocal, reqLocal, "web-ui", "local:uid=1000", nil)
+	if recLocal.Code != http.StatusBadRequest {
+		t.Fatalf("local HandleAgentExecForUI status=%d want 400 body=%s", recLocal.Code, recLocal.Body.String())
+	}
+	if recLocal.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("missing nosniff header")
+	}
+	if !strings.Contains(recLocal.Body.String(), `"shell_exec_local_unsupported"`) {
+		t.Fatalf("expected shell_exec_local_unsupported code in body=%s", recLocal.Body.String())
+	}
+
+	// 2. Prefix target refused with HTTP 400 on both exec and rewind UI bridges.
+	prefix := remSpawn.Detail.Agent.ID[:12]
+	reqPrefix := httptest.NewRequest(http.MethodPost, "/ui/agents/"+prefix+"/exec", strings.NewReader(`{"command":"echo hi"}`))
+	reqPrefix.SetPathValue("id", prefix)
+	recPrefix := httptest.NewRecorder()
+	env.srv.HandleAgentExecForUI(recPrefix, reqPrefix, "web-ui", "local:uid=1000", nil)
+	if recPrefix.Code != http.StatusBadRequest {
+		t.Fatalf("prefix HandleAgentExecForUI status=%d want 400 body=%s", recPrefix.Code, recPrefix.Body.String())
+	}
+
+	reqRwPrefix := httptest.NewRequest(http.MethodPost, "/ui/agents/"+prefix+"/rewind", strings.NewReader(`{"target":"turn:1"}`))
+	reqRwPrefix.SetPathValue("id", prefix)
+	recRwPrefix := httptest.NewRecorder()
+	env.srv.HandleAgentRewindForUI(recRwPrefix, reqRwPrefix, "web-ui", "local:uid=1000")
+	if recRwPrefix.Code != http.StatusBadRequest {
+		t.Fatalf("prefix HandleAgentRewindForUI status=%d want 400 body=%s", recRwPrefix.Code, recRwPrefix.Body.String())
+	}
+
+	// 3. Remote agent HandleAgentExecForUI invokes transform callback and returns 200.
+	transformed := false
+	reqRem := httptest.NewRequest(http.MethodPost, "/ui/agents/"+remSpawn.Detail.Agent.ID+"/exec", strings.NewReader(`{"command":"echo hello-ui"}`))
+	reqRem.SetPathValue("id", remSpawn.Detail.Agent.ID)
+	recRem := httptest.NewRecorder()
+	env.srv.HandleAgentExecForUI(recRem, reqRem, "web-ui", "local:uid=1000", func(cmd string, res orchestrator.ExecAgentResult) any {
+		transformed = true
+		return map[string]any{"command": cmd, "stdout": res.Stdout, "exit_code": res.ExitCode}
+	})
+	if recRem.Code != http.StatusOK || !transformed {
+		t.Fatalf("remote HandleAgentExecForUI status=%d transformed=%v body=%s", recRem.Code, transformed, recRem.Body.String())
+	}
+
+	// 4. HandleAgentRewindUndoForUI with no checkpoint returns 409 Conflict + nosniff.
+	reqUndo := httptest.NewRequest(http.MethodPost, "/ui/agents/"+remSpawn.Detail.Agent.ID+"/rewind/undo", strings.NewReader(`{}`))
+	reqUndo.SetPathValue("id", remSpawn.Detail.Agent.ID)
+	recUndo := httptest.NewRecorder()
+	env.srv.HandleAgentRewindUndoForUI(recUndo, reqUndo, "web-ui", "local:uid=1000")
+	if recUndo.Code != http.StatusConflict {
+		t.Fatalf("HandleAgentRewindUndoForUI status=%d want 409 body=%s", recUndo.Code, recUndo.Body.String())
+	}
+}
+
+func TestAgentShellExecAPI_SharedROCrossOwnerExecDenied(t *testing.T) {
+	env := setupShellExecAPITestEnv(t)
+	defer env.cleanup()
+	ctx := context.Background()
+
+	sharedRO, err := env.orch.SpawnManagedAgent(ctx, orchestrator.SpawnRequest{
+		Name:           "shared-ro-other-owner",
+		SpecRef:        "worker",
+		Harness:        "yoke-native",
+		WorkDir:        env.repoDir,
+		Remote:         true,
+		DriverName:     "fake-remote",
+		OwnerPrincipal: "local:uid=999999",
+		Visibility:     authz.VisibilitySharedRO,
+	})
+	if err != nil {
+		t.Fatalf("spawn shared_ro remote: %v", err)
+	}
+	agentID := sharedRO.Detail.Agent.ID
+
+	// Read is allowed on another owner's shared_ro agent (200).
+	getReq, err := http.NewRequest(http.MethodGet, env.ts.URL+"/v1/agents/"+agentID, nil)
+	if err != nil {
+		t.Fatalf("NewRequest GET: %v", err)
+	}
+	getReq.Header.Set("Authorization", "Bearer test-shell-bearer")
+	getResp, err := http.DefaultClient.Do(getReq)
+	if err != nil {
+		t.Fatalf("GET /v1/agents/%s: %v", agentID, err)
+	}
+	getBody, _ := io.ReadAll(getResp.Body)
+	getResp.Body.Close()
+	if getResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/agents/%s status=%d want 200 body=%s", agentID, getResp.StatusCode, string(getBody))
+	}
+
+	// Write via POST /v1/agents/{id}/exec with bearer MUST be denied with 403 (kills VerbWrite->VerbRead mutant).
+	execReq, err := http.NewRequest(http.MethodPost, env.ts.URL+"/v1/agents/"+agentID+"/exec", strings.NewReader(`{"command":"echo should-not-run"}`))
+	if err != nil {
+		t.Fatalf("NewRequest POST exec: %v", err)
+	}
+	execReq.Header.Set("Authorization", "Bearer test-shell-bearer")
+	execReq.Header.Set("Content-Type", "application/json")
+	execResp, err := http.DefaultClient.Do(execReq)
+	if err != nil {
+		t.Fatalf("POST /v1/agents/%s/exec: %v", agentID, err)
+	}
+	execBody, _ := io.ReadAll(execResp.Body)
+	execResp.Body.Close()
+	if execResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("POST /v1/agents/%s/exec on shared_ro status=%d want 403 body=%s", agentID, execResp.StatusCode, string(execBody))
+	}
+
+	// Write via HandleAgentExecForUI MUST also be denied with 403.
+	uiReq := httptest.NewRequest(http.MethodPost, "/ui/agents/"+agentID+"/exec", strings.NewReader(`{"command":"echo should-not-run"}`))
+	uiReq.SetPathValue("id", agentID)
+	uiRec := httptest.NewRecorder()
+	env.srv.HandleAgentExecForUI(uiRec, uiReq, "web-ui", authz.DaemonOwner(), nil)
+	if uiRec.Code != http.StatusForbidden {
+		t.Fatalf("HandleAgentExecForUI on shared_ro status=%d want 403 body=%s", uiRec.Code, uiRec.Body.String())
 	}
 }

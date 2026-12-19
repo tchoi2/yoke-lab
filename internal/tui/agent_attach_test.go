@@ -1121,3 +1121,62 @@ func TestRunManagedAgentAttach_InlineTaskFallbackAndGapResyncChronologicalOrder(
 		prev = idx
 	}
 }
+
+func TestAgentAttach_SharedCommandTableAndDoubleSlashEscape(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		inboxReq []string
+	)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/agents/agt_cmd_esc/inbox":
+			var req struct {
+				Body string `json:"body"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			inboxReq = append(inboxReq, req.Body)
+			mu.Unlock()
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "queued"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	cli := api.NewRemoteClient(ts.URL, "")
+	det := store.AgentDetail{
+		Agent: store.Agent{ID: "agt_cmd_esc", Name: "esc-worker", State: store.AgentStateIdleWarm, Harness: "yoke-native"},
+	}
+	app := NewAgentAttachApp(cli, det, nil)
+	app.onAsync = func(fn func()) { fn() }
+
+	typeLine := func(s string) {
+		for _, r := range s {
+			app.HandleKey(KeyEvent{Kind: KeyRune, Rune: r})
+		}
+		app.HandleKey(KeyEvent{Kind: KeyEnter})
+	}
+
+	// Unknown slash command must NEVER reach /inbox.
+	typeLine("/bogus")
+	// /help renders canonical shared help text (including //<text> escape).
+	typeLine("/help")
+	// //foo unescapes to literal "/foo" and posts to /inbox.
+	typeLine("//foo")
+
+	mu.Lock()
+	got := append([]string(nil), inboxReq...)
+	mu.Unlock()
+	if len(got) != 1 || got[0] != "/foo" {
+		t.Fatalf("inbox bodies = %v, want [\"/foo\"]", got)
+	}
+	frame := app.Render(120, 40)
+	if !strings.Contains(frame, "Unknown command") {
+		t.Fatalf("expected unknown command notice in TUI render:\n%s", frame)
+	}
+	if !strings.Contains(frame, "//<text>") {
+		t.Fatalf("expected shared //<text> help entry in TUI render:\n%s", frame)
+	}
+}

@@ -1441,28 +1441,44 @@ func writeStoreErr(w http.ResponseWriter, err error) {
 	}
 }
 
+func writeErrScrubbed(w http.ResponseWriter, code int, err error) {
+	writeJSON(w, code, map[string]string{"error": scrubLogSecrets(err.Error())})
+}
+
 func writeOrchestratorErr(w http.ResponseWriter, err error) {
+	writeOrchestratorErrWithScrub(w, err, false)
+}
+
+func writeOrchestratorErrScrubbed(w http.ResponseWriter, err error) {
+	writeOrchestratorErrWithScrub(w, err, true)
+}
+
+func writeOrchestratorErrWithScrub(w http.ResponseWriter, err error, scrub bool) {
+	emit := writeErr
+	if scrub {
+		emit = writeErrScrubbed
+	}
 	switch {
 	case errors.Is(err, store.ErrLeaseLost):
-		writeErr(w, http.StatusServiceUnavailable, err)
+		emit(w, http.StatusServiceUnavailable, err)
 	case errors.Is(err, authz.ErrForbidden),
 		errors.Is(err, store.ErrSpawnForbidden),
 		errors.Is(err, store.ErrApprovalForbidden):
-		writeErr(w, http.StatusForbidden, err)
+		emit(w, http.StatusForbidden, err)
 	case errors.Is(err, store.ErrMaxDepthExceeded),
 		errors.Is(err, store.ErrFanoutExceeded),
 		errors.Is(err, store.ErrBudgetExceeded),
 		errors.Is(err, store.ErrUntrackedModelBudgetBlocked),
 		errors.Is(err, orchestrator.ErrUnenforcedDeniedPaths),
 		errors.Is(err, agy.ErrAgyVersionUnsupported):
-		writeErr(w, http.StatusUnprocessableEntity, err)
+		emit(w, http.StatusUnprocessableEntity, err)
 	case errors.Is(err, store.ErrSpawnRateLimited):
-		writeErr(w, http.StatusTooManyRequests, err)
+		emit(w, http.StatusTooManyRequests, err)
 	case errors.Is(err, store.ErrApprovalNotFound),
 		errors.Is(err, store.ErrNotFound),
 		errors.Is(err, spec.ErrNotFound),
 		errors.Is(err, spec.ErrUnknownHarness):
-		writeErr(w, http.StatusNotFound, err)
+		emit(w, http.StatusNotFound, err)
 	case errors.Is(err, store.ErrApprovalConsumed),
 		errors.Is(err, store.ErrActiveChildren),
 		errors.Is(err, store.ErrArchiveRequiresSettled),
@@ -1487,13 +1503,13 @@ func writeOrchestratorErr(w http.ResponseWriter, err error) {
 		errors.Is(err, workspace.ErrWorkspaceNotFound),
 		errors.Is(err, workspace.ErrPromotionRejected),
 		errors.Is(err, workspace.ErrBundleExists):
-		writeErr(w, http.StatusConflict, err)
+		emit(w, http.StatusConflict, err)
 	case errors.Is(err, store.ErrExactTargetRequired),
 		errors.Is(err, store.ErrInvalidAgentName),
 		errors.Is(err, store.ErrHoldTokenRequired):
-		writeErr(w, http.StatusBadRequest, err)
+		emit(w, http.StatusBadRequest, err)
 	case errors.Is(err, store.ErrApprovalExpired):
-		writeErr(w, http.StatusGone, err)
+		emit(w, http.StatusGone, err)
 	case errors.Is(err, orchestrator.ErrGitRepoRequired),
 		errors.Is(err, workspace.ErrNotGitWorktree),
 		errors.Is(err, orchestrator.ErrInvalidRepoRef),
@@ -1507,17 +1523,17 @@ func writeOrchestratorErr(w http.ResponseWriter, err error) {
 		errors.Is(err, orchestrator.ErrRewindInvalidMode),
 		errors.Is(err, sandboxdriver.ErrInvalidParams),
 		errors.Is(err, sandboxdriver.ErrPathViolation):
-		writeErr(w, http.StatusBadRequest, err)
+		emit(w, http.StatusBadRequest, err)
 	case errors.Is(err, sandboxdriver.ErrNotSupported),
 		errors.Is(err, adapter.ErrUnsupportedCapability):
-		writeErr(w, http.StatusNotImplemented, err)
+		emit(w, http.StatusNotImplemented, err)
 	case errors.Is(err, sandboxdriver.ErrTimeout),
 		errors.Is(err, context.DeadlineExceeded):
-		writeErr(w, http.StatusGatewayTimeout, err)
+		emit(w, http.StatusGatewayTimeout, err)
 	case errors.Is(err, orchestrator.ErrRemoteModeBEgressProfileRequired),
 		errors.Is(err, orchestrator.ErrUnpinnedHarnessInstall),
 		errors.Is(err, orchestrator.ErrHarnessVersionMismatch):
-		writeErr(w, http.StatusBadRequest, err)
+		emit(w, http.StatusBadRequest, err)
 	case errors.Is(err, spec.ErrDirtySpecRemote),
 		errors.Is(err, spec.ErrOverrideRequiresIdle),
 		errors.Is(err, spec.ErrOverrideWeakensPolicy),
@@ -1527,9 +1543,9 @@ func writeOrchestratorErr(w http.ResponseWriter, err error) {
 		errors.Is(err, spec.ErrUnsupportedRemoteHarness),
 		errors.Is(err, spec.ErrInvalidSpec),
 		errors.Is(err, spec.ErrExtendsUnsupported):
-		writeSpecErr(w, err)
+		writeSpecErrWithScrub(w, err, scrub)
 	default:
-		writeErr(w, http.StatusBadRequest, err)
+		emit(w, http.StatusBadRequest, err)
 	}
 }
 
@@ -3237,15 +3253,23 @@ func (s *Server) handleResolveRef(w http.ResponseWriter, r *http.Request) {
 }
 
 func writeSpecErr(w http.ResponseWriter, err error) {
+	writeSpecErrWithScrub(w, err, false)
+}
+
+func writeSpecErrWithScrub(w http.ResponseWriter, err error, scrub bool) {
+	emit := writeErr
+	if scrub {
+		emit = writeErrScrubbed
+	}
 	switch {
 	case errors.Is(err, spec.ErrNotFound), errors.Is(err, spec.ErrUnknownHarness):
-		writeErr(w, http.StatusNotFound, err)
+		emit(w, http.StatusNotFound, err)
 	case errors.Is(err, spec.ErrAmbiguousHash):
-		writeErr(w, http.StatusConflict, err)
+		emit(w, http.StatusConflict, err)
 	case errors.Is(err, orchestrator.ErrRemoteModeBEgressProfileRequired),
 		errors.Is(err, orchestrator.ErrUnpinnedHarnessInstall),
 		errors.Is(err, orchestrator.ErrHarnessVersionMismatch):
-		writeErr(w, http.StatusBadRequest, err)
+		emit(w, http.StatusBadRequest, err)
 	case errors.Is(err, spec.ErrDirtySpecRemote),
 		errors.Is(err, spec.ErrOverrideRequiresIdle),
 		errors.Is(err, spec.ErrOverrideWeakensPolicy),
@@ -3255,9 +3279,9 @@ func writeSpecErr(w http.ResponseWriter, err error) {
 		errors.Is(err, spec.ErrUnsupportedRemoteHarness),
 		errors.Is(err, spec.ErrInvalidSpec),
 		errors.Is(err, spec.ErrExtendsUnsupported):
-		writeErr(w, http.StatusBadRequest, err)
+		emit(w, http.StatusBadRequest, err)
 	default:
-		writeErr(w, http.StatusInternalServerError, err)
+		emit(w, http.StatusInternalServerError, err)
 	}
 }
 

@@ -18,6 +18,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/tchoi2/yoke/internal/adapter"
+	"github.com/tchoi2/yoke/internal/agentcmd"
 	"github.com/tchoi2/yoke/internal/agentproc"
 	"github.com/tchoi2/yoke/internal/api"
 	"github.com/tchoi2/yoke/internal/authz"
@@ -181,6 +182,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /ui/status", s.handleStatusPartial)
 	mux.HandleFunc("GET /ui/sessions-list", s.handleSessionsPartial)
 	mux.HandleFunc("GET /ui/agents/{id}/trace", s.handleAgentTracePartial)
+	mux.HandleFunc("POST /ui/agents/{id}/exec", s.handleUIAgentExec)
+	mux.HandleFunc("POST /ui/agents/{id}/rewind", s.handleUIAgentRewind)
+	mux.HandleFunc("POST /ui/agents/{id}/rewind/undo", s.handleUIAgentRewindUndo)
 	mux.HandleFunc("POST /ui/sessions/create", s.handleUICreate)
 	mux.HandleFunc("POST /ui/sessions/{id}/send", s.handleUISend)
 	mux.HandleFunc("POST /ui/sessions/{id}/read", s.handleUIMarkRead)
@@ -307,6 +311,31 @@ func hasDisallowedV1PathEncoding(r *http.Request) (string, bool) {
 	return "", false
 }
 
+// hasDisallowedUIAgentPathEncoding rejects encoded slashes (%2F / %2f) and encoded dots
+// (%2E / %2e) in /ui/agents/ paths before routing or authorization.
+func hasDisallowedUIAgentPathEncoding(r *http.Request) (string, bool) {
+	if r == nil || r.URL == nil {
+		return "", false
+	}
+	cleanPath := path.Clean(r.URL.Path)
+	rawLower := strings.ToLower(r.URL.RawPath)
+	uriLower := strings.ToLower(rawRequestURIPath(r.RequestURI))
+	isUIAgents := cleanPath == "/ui/agents" || strings.HasPrefix(cleanPath, "/ui/agents/") ||
+		r.URL.Path == "/ui/agents" || strings.HasPrefix(r.URL.Path, "/ui/agents/") ||
+		strings.HasPrefix(rawLower, "/ui/agents/") || strings.HasPrefix(rawLower, "/ui%2fagents") ||
+		strings.HasPrefix(uriLower, "/ui/agents/") || strings.HasPrefix(uriLower, "/ui%2fagents")
+	if !isUIAgents {
+		return "", false
+	}
+	if strings.Contains(rawLower, "%2f") || strings.Contains(uriLower, "%2f") {
+		return "encoded slash is not permitted in /ui/agents/ paths", true
+	}
+	if strings.Contains(rawLower, "%2e") || strings.Contains(uriLower, "%2e") {
+		return "encoded dot is not permitted in /ui/agents/ paths", true
+	}
+	return "", false
+}
+
 func isSafeHTTPMethod(method string) bool {
 	return method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions
 }
@@ -383,9 +412,13 @@ func (s *Server) hostAndPreAuthGuard(next http.Handler) http.Handler {
 			return
 		}
 
-		// Reject encoded slashes (%2F / %2f) and encoded dots (%2E / %2e) in /v1/ paths
+		// Reject encoded slashes (%2F / %2f) and encoded dots (%2E / %2e) in /v1/ and /ui/agents/ paths
 		// before any routing or auth matching.
 		if reason, bad := hasDisallowedV1PathEncoding(r); bad {
+			http.Error(w, "Bad Request: "+reason, http.StatusBadRequest)
+			return
+		}
+		if reason, bad := hasDisallowedUIAgentPathEncoding(r); bad {
 			http.Error(w, "Bad Request: "+reason, http.StatusBadRequest)
 			return
 		}
@@ -938,6 +971,8 @@ type indexViewData struct {
 	AgentNotices          []NoticeView
 	AgentTrace            *AgentTrace
 	AgentTaskNotices      map[string][]NoticeView
+	AgentCommands         []agentcmd.CommandSpec
+	AgentSyntax           []agentcmd.SyntaxSpec
 	Models                []provider.ModelSpec
 	ModelGroups           []ModelGroup
 	Templates             []templates.TemplateInfo
@@ -1637,6 +1672,8 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		AgentNotices:          agentNotices,
 		AgentTrace:            agentTrace,
 		AgentTaskNotices:      taskNotices,
+		AgentCommands:         agentcmd.CommandsForSurface(agentcmd.SurfaceWeb),
+		AgentSyntax:           agentcmd.SyntaxForSurface(agentcmd.SurfaceWeb),
 		Models:                models,
 		ModelGroups:           groupModelsByProvider(models),
 		Templates:             s.mgr.ListTemplates(),

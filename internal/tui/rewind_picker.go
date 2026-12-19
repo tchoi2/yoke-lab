@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tchoi2/yoke/internal/agentcmd"
 	"github.com/tchoi2/yoke/internal/api"
 	"github.com/tchoi2/yoke/internal/orchestrator"
 	"github.com/tchoi2/yoke/internal/store"
@@ -191,62 +192,20 @@ func formatRewindOutcomeLine(res orchestrator.RewindResult) string {
 }
 
 func executeRewindSlashCommand(ctx context.Context, cli *api.Client, aid, rawArgs string) managedCommandOutcome {
-	fields := strings.Fields(strings.TrimSpace(rawArgs))
-	if len(fields) == 0 {
+	rw, err := agentcmd.ParseRewindArgs(rawArgs)
+	if err != nil {
+		return managedCommandOutcome{Output: safeTerm(err.Error()), IsError: true}
+	}
+	if rw.ListOnly {
 		pts, err := cli.ListRewindPoints(ctx, aid, 50)
 		if err != nil {
 			return managedCommandOutcome{Output: "Rewind error: " + safeTerm(err.Error()), IsError: true}
 		}
 		return managedCommandOutcome{Output: formatRewindPointsInline(pts, time.Now().UTC())}
 	}
-
-	var (
-		isUndo        bool
-		target        string
-		mode          orchestrator.RewindMode
-		modeSet       int
-		discardUnsnap bool
-	)
-	for i := 0; i < len(fields); i++ {
-		f := fields[i]
-		switch f {
-		case "undo", "--undo":
-			isUndo = true
-		case "--code":
-			mode = orchestrator.RewindModeCode
-			modeSet++
-		case "--conversation":
-			mode = orchestrator.RewindModeConversation
-			modeSet++
-		case "--both":
-			mode = orchestrator.RewindModeBoth
-			modeSet++
-		case "--discard-unsnapshotted":
-			discardUnsnap = true
-		case "--to":
-			if i+1 >= len(fields) {
-				return managedCommandOutcome{Output: "Usage: /rewind <turn:N|snap:ID> [--code|--conversation|--both] | /rewind undo", IsError: true}
-			}
-			i++
-			target = fields[i]
-		default:
-			if strings.HasPrefix(f, "--to=") {
-				target = strings.TrimPrefix(f, "--to=")
-			} else if strings.HasPrefix(f, "-") {
-				return managedCommandOutcome{Output: fmt.Sprintf("Unknown /rewind option %q", safeTerm(f)), IsError: true}
-			} else if target == "" {
-				target = f
-			} else {
-				return managedCommandOutcome{Output: "Usage: /rewind <turn:N|snap:ID> [--code|--conversation|--both] | /rewind undo", IsError: true}
-			}
-		}
-	}
-	if modeSet > 1 {
-		return managedCommandOutcome{Output: "Specify at most one of --code, --conversation, or --both", IsError: true}
-	}
-	if isUndo {
+	if rw.IsUndo {
 		res, err := cli.UndoRewindAgent(ctx, aid, orchestrator.UndoRewindRequest{
-			DiscardUnsnapshotted: discardUnsnap,
+			DiscardUnsnapshotted: rw.DiscardUnsnapshotted,
 			Actor:                "tui",
 		})
 		if err != nil {
@@ -258,13 +217,10 @@ func executeRewindSlashCommand(ctx context.Context, cli *api.Client, aid, rawArg
 			ReloadLogs: true,
 		}
 	}
-	if target == "" {
-		return managedCommandOutcome{Output: "Usage: /rewind <turn:N|snap:ID> [--code|--conversation|--both] | /rewind undo", IsError: true}
-	}
 	res, err := cli.RewindAgent(ctx, aid, orchestrator.RewindRequest{
-		Target:               target,
-		Mode:                 mode,
-		DiscardUnsnapshotted: discardUnsnap,
+		Target:               rw.Target,
+		Mode:                 orchestrator.RewindMode(rw.Mode),
+		DiscardUnsnapshotted: rw.DiscardUnsnapshotted,
 		Actor:                "tui",
 	})
 	if err != nil {

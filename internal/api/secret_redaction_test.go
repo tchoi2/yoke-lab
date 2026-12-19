@@ -3,12 +3,16 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/tchoi2/yoke/internal/engine"
 	"github.com/tchoi2/yoke/internal/sessionmanager"
+	"github.com/tchoi2/yoke/internal/spec"
 	"github.com/tchoi2/yoke/internal/store"
 )
 
@@ -247,5 +251,52 @@ func TestSessionInspectAndEventsSSESecretRedaction(t *testing.T) {
 	}
 	if !strings.Contains(scrubbedEv.Text, "[redacted]") || !strings.Contains(scrubbedEv.ToolArgs, "[redacted]") {
 		t.Fatalf("redactEngineEventForAPI missing [redacted] marker: %+v", scrubbedEv)
+	}
+}
+
+func TestWriteOrchestratorErrScrubbed_SpecErrors(t *testing.T) {
+	const (
+		secretAnt    = "sk-ant-api03-SPECERRSECRET999"
+		secretAWS    = "AKIAIOSFODNN7EXAMPLE"
+		secretBearer = "Bearer specerrbearertoken7777"
+	)
+
+	cases := []struct {
+		name       string
+		sentinel   error
+		wantStatus int
+	}{
+		{"dirty_spec_remote", spec.ErrDirtySpecRemote, http.StatusBadRequest},
+		{"override_requires_idle", spec.ErrOverrideRequiresIdle, http.StatusBadRequest},
+		{"override_weakens_policy", spec.ErrOverrideWeakensPolicy, http.StatusBadRequest},
+		{"security_policy_gap", spec.ErrSecurityPolicyGap, http.StatusBadRequest},
+		{"insufficient_isolation", spec.ErrInsufficientIsolation, http.StatusBadRequest},
+		{"harness_not_allowed", spec.ErrHarnessNotAllowed, http.StatusBadRequest},
+		{"unsupported_remote_harness", spec.ErrUnsupportedRemoteHarness, http.StatusBadRequest},
+		{"invalid_spec", spec.ErrInvalidSpec, http.StatusBadRequest},
+		{"extends_unsupported", spec.ErrExtendsUnsupported, http.StatusBadRequest},
+		{"not_found", spec.ErrNotFound, http.StatusNotFound},
+		{"unknown_harness", spec.ErrUnknownHarness, http.StatusNotFound},
+		{"ambiguous_hash", spec.ErrAmbiguousHash, http.StatusConflict},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := fmt.Errorf("spec detail %s %s %s: %w", secretAnt, secretAWS, secretBearer, tc.sentinel)
+			rec := httptest.NewRecorder()
+			writeOrchestratorErrScrubbed(rec, err)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("writeOrchestratorErrScrubbed(%s) status=%d want %d body=%s", tc.name, rec.Code, tc.wantStatus, rec.Body.String())
+			}
+			body := rec.Body.String()
+			for _, raw := range []string{secretAnt, secretAWS, "specerrbearertoken7777"} {
+				if strings.Contains(body, raw) {
+					t.Fatalf("writeOrchestratorErrScrubbed(%s) leaked secret %q in body: %s", tc.name, raw, body)
+				}
+			}
+			if !strings.Contains(body, "[redacted]") {
+				t.Fatalf("writeOrchestratorErrScrubbed(%s) missing [redacted] marker in body: %s", tc.name, body)
+			}
+		})
 	}
 }

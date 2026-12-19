@@ -55,6 +55,22 @@ func (s *Server) handleAgentRewind(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	s.rewindAgentAuthorized(w, r, actor, actorPrincipal, false)
+}
+
+// HandleAgentRewindForUI exposes the managed-agent rewind handler for same-origin
+// authenticated Web UI routes (after they verify human UI session + CSRF or admin Bearer).
+func (s *Server) HandleAgentRewindForUI(w http.ResponseWriter, r *http.Request, actor, actorPrincipal string) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "no-store")
+	if s.orch == nil {
+		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("orchestrator is not configured"))
+		return
+	}
+	s.rewindAgentAuthorized(w, r, actor, actorPrincipal, true)
+}
+
+func (s *Server) rewindAgentAuthorized(w http.ResponseWriter, r *http.Request, actor, actorPrincipal string, scrub bool) {
 	// Mutating/destructive operation: strictly require exact agent ID or exact agent name.
 	agentID, ok := s.resolveAgentID(w, r, r.PathValue("id"), true, authz.VerbWrite)
 	if !ok {
@@ -63,7 +79,11 @@ func (s *Server) handleAgentRewind(w http.ResponseWriter, r *http.Request) {
 	var req orchestrator.RewindRequest
 	if r.Body != nil {
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
-			writeErr(w, http.StatusBadRequest, err)
+			if scrub {
+				writeErrScrubbed(w, http.StatusBadRequest, err)
+			} else {
+				writeErr(w, http.StatusBadRequest, err)
+			}
 			return
 		}
 	}
@@ -73,8 +93,17 @@ func (s *Server) handleAgentRewind(w http.ResponseWriter, r *http.Request) {
 	req.ActorPrincipal = actorPrincipal
 	res, err := s.orch.RewindAgent(r.Context(), req)
 	if err != nil {
-		writeOrchestratorErr(w, err)
+		if scrub {
+			writeOrchestratorErrScrubbed(w, err)
+		} else {
+			writeOrchestratorErr(w, err)
+		}
 		return
+	}
+	if scrub {
+		for i := range res.Warnings {
+			res.Warnings[i] = scrubLogSecrets(res.Warnings[i])
+		}
 	}
 	writeJSON(w, http.StatusOK, res)
 }
@@ -90,6 +119,22 @@ func (s *Server) handleAgentRewindUndo(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	s.rewindUndoAgentAuthorized(w, r, actor, actorPrincipal, false)
+}
+
+// HandleAgentRewindUndoForUI exposes the managed-agent rewind undo handler for same-origin
+// authenticated Web UI routes (after they verify human UI session + CSRF or admin Bearer).
+func (s *Server) HandleAgentRewindUndoForUI(w http.ResponseWriter, r *http.Request, actor, actorPrincipal string) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "no-store")
+	if s.orch == nil {
+		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("orchestrator is not configured"))
+		return
+	}
+	s.rewindUndoAgentAuthorized(w, r, actor, actorPrincipal, true)
+}
+
+func (s *Server) rewindUndoAgentAuthorized(w http.ResponseWriter, r *http.Request, actor, actorPrincipal string, scrub bool) {
 	// Mutating/destructive operation: strictly require exact agent ID or exact agent name.
 	agentID, ok := s.resolveAgentID(w, r, r.PathValue("id"), true, authz.VerbWrite)
 	if !ok {
@@ -98,7 +143,11 @@ func (s *Server) handleAgentRewindUndo(w http.ResponseWriter, r *http.Request) {
 	var req orchestrator.UndoRewindRequest
 	if r.Body != nil {
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
-			writeErr(w, http.StatusBadRequest, err)
+			if scrub {
+				writeErrScrubbed(w, http.StatusBadRequest, err)
+			} else {
+				writeErr(w, http.StatusBadRequest, err)
+			}
 			return
 		}
 	}
@@ -108,8 +157,17 @@ func (s *Server) handleAgentRewindUndo(w http.ResponseWriter, r *http.Request) {
 	req.ActorPrincipal = actorPrincipal
 	res, err := s.orch.UndoRewindAgent(r.Context(), req)
 	if err != nil {
-		writeOrchestratorErr(w, err)
+		if scrub {
+			writeOrchestratorErrScrubbed(w, err)
+		} else {
+			writeOrchestratorErr(w, err)
+		}
 		return
+	}
+	if scrub {
+		for i := range res.Warnings {
+			res.Warnings[i] = scrubLogSecrets(res.Warnings[i])
+		}
 	}
 	writeJSON(w, http.StatusOK, res)
 }
