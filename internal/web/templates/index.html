@@ -91,6 +91,9 @@
         b.closest('pre') ? b.closest('pre').replaceWith(div) : b.replaceWith(div);
       }
       try { await window.__mermaid.run({ querySelector: '.mermaid:not([data-processed])' }); } catch (_) {}
+      if (window.yokeTranscriptScroll) {
+        window.yokeTranscriptScroll.onContentUpdate(el);
+      }
     };
     window.yokeRenderMermaid(document.body);
   </script>
@@ -549,7 +552,7 @@
       border-left: 3px solid var(--accent);
       color: var(--muted);
     }
-    .agent-trace { display: flex; flex-direction: column; gap: 6px; }
+    .agent-trace { display: flex; flex-direction: column; gap: 6px; overflow-anchor: none; }
     .trace-turn { border: 1px solid var(--border); border-radius: 10px; background: var(--panel); padding: 4px 10px; font-size: 12.5px; }
     .trace-turn-summary { cursor: pointer; display: flex; align-items: center; gap: 8px; color: var(--muted); font-weight: 600; }
     .trace-meta { color: var(--faint); font-weight: 400; font-size: 11px; }
@@ -2906,6 +2909,272 @@
         window.yokeEnterSignedOutState();
       }
     });
+    (function() {
+      const NEAR_BOTTOM_PX = 80;
+      const paneState = new WeakMap();
+      const swapSnapshots = new WeakMap();
+
+      function isTranscriptPane(el) {
+        return !!(el && el.nodeType === 1 && el.classList && el.classList.contains('messages-scroll'));
+      }
+
+      function findTranscriptPane(root) {
+        if (!root || root.nodeType !== 1) return null;
+        if (isTranscriptPane(root)) return root;
+        if (typeof root.querySelector === 'function') {
+          return root.querySelector('.messages-scroll');
+        }
+        return null;
+      }
+
+      function closestTranscriptPane(el) {
+        if (!el || el.nodeType !== 1 || typeof el.closest !== 'function') return null;
+        return el.closest('.messages-scroll');
+      }
+
+      function distanceFromBottom(pane) {
+        if (!pane || pane.clientHeight <= 0) return Infinity;
+        return pane.scrollHeight - pane.scrollTop - pane.clientHeight;
+      }
+
+      function isNearBottom(pane) {
+        return distanceFromBottom(pane) <= NEAR_BOTTOM_PX;
+      }
+
+      function getState(pane) {
+        let st = paneState.get(pane);
+        if (!st) {
+          st = {
+            pinned: true,
+            programmaticTop: null,
+            lastBottomTop: null,
+            initialized: false,
+            batchDepth: 0,
+            activeSwap: null
+          };
+          paneState.set(pane, st);
+          pane.addEventListener('scroll', function() {
+            if (pane.clientHeight <= 0) return;
+            if (st.programmaticTop !== null && Math.abs(pane.scrollTop - st.programmaticTop) <= 2) {
+              st.programmaticTop = null;
+              return;
+            }
+            st.programmaticTop = null;
+            st.pinned = isNearBottom(pane);
+            if (st.activeSwap) {
+              st.activeSwap.userScrolled = true;
+            }
+          }, { passive: true });
+        }
+        return st;
+      }
+
+      function setScrollTop(pane, top, keepPinned) {
+        if (!pane) return;
+        const st = getState(pane);
+        const prev = pane.scrollTop;
+        pane.scrollTop = top;
+        const applied = pane.scrollTop;
+        if (applied !== prev) {
+          st.programmaticTop = applied;
+        }
+        if (keepPinned !== undefined) {
+          st.pinned = !!keepPinned;
+        }
+        if (st.pinned) {
+          st.lastBottomTop = applied;
+        }
+      }
+
+      function scrollToBottom(pane) {
+        if (!pane) return;
+        setScrollTop(pane, pane.scrollHeight, true);
+      }
+
+      function initPane(pane) {
+        if (!pane) return;
+        const st = getState(pane);
+        st.initialized = true;
+        scrollToBottom(pane);
+        if (typeof window.requestAnimationFrame === 'function') {
+          window.requestAnimationFrame(function() {
+            followIfPinned(pane);
+          });
+        }
+      }
+
+      function shouldFollow(pane) {
+        if (!pane) return false;
+        const st = getState(pane);
+        if (pane.clientHeight <= 0) return st.pinned;
+        if (!isNearBottom(pane)) {
+          st.pinned = false;
+          return false;
+        }
+        st.pinned = true;
+        return true;
+      }
+
+      function followIfPinned(pane) {
+        if (!pane) return;
+        const st = getState(pane);
+        if (!st.pinned) return;
+        if (pane.clientHeight > 0 && st.lastBottomTop !== null && pane.scrollTop < st.lastBottomTop - 2) {
+          st.pinned = isNearBottom(pane);
+          if (!st.pinned) return;
+        }
+        scrollToBottom(pane);
+      }
+
+      function withStickyScroll(pane, mutateFn) {
+        if (!pane) {
+          if (typeof mutateFn === 'function') mutateFn();
+          return;
+        }
+        const st = getState(pane);
+        if (st.batchDepth > 0) {
+          if (typeof mutateFn === 'function') mutateFn();
+          return;
+        }
+        const shouldPin = shouldFollow(pane);
+        const prevHeight = pane.scrollHeight;
+        const gapBefore = distanceFromBottom(pane);
+        st.batchDepth++;
+        try {
+          if (typeof mutateFn === 'function') mutateFn();
+        } finally {
+          st.batchDepth--;
+        }
+        if (shouldPin && (pane.scrollHeight !== prevHeight || gapBefore <= 2)) {
+          scrollToBottom(pane);
+        }
+      }
+
+      function onContentUpdate(root) {
+        const pane = closestTranscriptPane(root) || findTranscriptPane(root) || findTranscriptPane(document.body);
+        if (pane) followIfPinned(pane);
+      }
+
+      function clearSwapSnapshot(xhr, snap) {
+        if (xhr) swapSnapshots.delete(xhr);
+        if (snap && snap.pane) {
+          const st = paneState.get(snap.pane);
+          if (st && st.activeSwap === snap) {
+            st.activeSwap = null;
+          }
+        }
+      }
+
+      // Preserve scroll position on descendant swaps inside a transcript pane (e.g., #agent-trace
+      // outerHTML polling every 2s), and scroll to bottom when a transcript container itself swaps in.
+      document.body.addEventListener('htmx:beforeSwap', function(ev) {
+        if (ev.detail && ev.detail.shouldSwap === false) return;
+        const target = (ev.detail && ev.detail.target) || ev.target;
+        if (!target || target.nodeType !== 1) return;
+        const pane = closestTranscriptPane(target);
+        if (!pane || pane === target) return;
+        const st = getState(pane);
+        const gap = distanceFromBottom(pane);
+        const snap = {
+          pane: pane,
+          scrollTop: pane.scrollTop,
+          scrollHeight: pane.scrollHeight,
+          gap: gap,
+          wasNearBottom: pane.clientHeight > 0 ? gap <= NEAR_BOTTOM_PX : st.pinned,
+          userScrolled: false
+        };
+        st.activeSwap = snap;
+        if (ev.detail && ev.detail.xhr) {
+          swapSnapshots.set(ev.detail.xhr, snap);
+        }
+      });
+
+      function handleAfterSwapOrSettle(ev, isSettle) {
+        const xhr = ev.detail && ev.detail.xhr;
+        let snap = xhr ? swapSnapshots.get(xhr) : null;
+        if (!snap && !xhr) {
+          const p = closestTranscriptPane(ev.target);
+          const st = p ? paneState.get(p) : null;
+          if (st && st.activeSwap) {
+            snap = st.activeSwap;
+          }
+        }
+        if (snap) {
+          const pane = snap.pane;
+          if (pane && document.body.contains(pane) && !snap.userScrolled) {
+            if (snap.wasNearBottom) {
+              if (pane.scrollHeight !== snap.scrollHeight || snap.gap <= 2) {
+                scrollToBottom(pane);
+              } else {
+                setScrollTop(pane, snap.scrollTop, true);
+              }
+            } else {
+              setScrollTop(pane, snap.scrollTop, false);
+            }
+          }
+          if (isSettle) {
+            clearSwapSnapshot(xhr, snap);
+          }
+          return;
+        }
+
+        const swappedEl = ev.target;
+        if (!swappedEl || swappedEl.nodeType !== 1) return;
+        const swappedPane = isTranscriptPane(swappedEl) ? swappedEl : findTranscriptPane(swappedEl);
+        if (swappedPane) {
+          const st = getState(swappedPane);
+          if (!isSettle || !st.initialized) {
+            initPane(swappedPane);
+          } else {
+            followIfPinned(swappedPane);
+          }
+        }
+      }
+
+      document.body.addEventListener('htmx:afterSwap', function(ev) {
+        handleAfterSwapOrSettle(ev, false);
+      });
+      document.body.addEventListener('htmx:afterSettle', function(ev) {
+        handleAfterSwapOrSettle(ev, true);
+      });
+      document.body.addEventListener('htmx:swapError', function(ev) {
+        const xhr = ev.detail && ev.detail.xhr;
+        const snap = xhr ? swapSnapshots.get(xhr) : null;
+        clearSwapSnapshot(xhr, snap);
+      });
+
+      document.addEventListener('DOMContentLoaded', function() {
+        const pane = findTranscriptPane(document.body);
+        if (!pane) return;
+        const st = getState(pane);
+        if (!st.initialized) {
+          initPane(pane);
+        } else {
+          followIfPinned(pane);
+        }
+      });
+      window.addEventListener('load', function() {
+        const pane = findTranscriptPane(document.body);
+        if (pane) followIfPinned(pane);
+      });
+      if (document.fonts && document.fonts.ready && typeof document.fonts.ready.then === 'function') {
+        document.fonts.ready.then(function() {
+          const pane = findTranscriptPane(document.body);
+          if (pane) followIfPinned(pane);
+        }).catch(function() {});
+      }
+
+      window.yokeTranscriptScroll = {
+        NEAR_BOTTOM_PX: NEAR_BOTTOM_PX,
+        isNearBottom: isNearBottom,
+        scrollToBottom: scrollToBottom,
+        initPane: initPane,
+        shouldFollow: shouldFollow,
+        followIfPinned: followIfPinned,
+        withStickyScroll: withStickyScroll,
+        onContentUpdate: onContentUpdate
+      };
+    })();
     if (localStorage.getItem('yoke_right_collapsed') === '1') {
       document.getElementById('right-drawer')?.classList.add('collapsed');
       document.getElementById('right-toggle-btn')?.classList.remove('active-pane');
@@ -3078,7 +3347,6 @@
     const liveText = document.getElementById('live-text');
     const liveTools = document.getElementById('live-tools');
     const queuedContainer = document.getElementById('queued-container');
-    if (pane) pane.scrollTop = pane.scrollHeight;
 
     const inputEl = document.getElementById('composer-input');
     inputEl?.addEventListener('keydown', (e) => {
@@ -3106,8 +3374,9 @@
           <button type="button" class="sm-btn" onclick="withdrawSubmission(${subId})">✕</button>
         </div>`;
       card.querySelector('div > div:nth-child(2)').textContent = text;
-      queuedContainer.appendChild(card);
-      pane.scrollTop = pane.scrollHeight;
+      window.yokeTranscriptScroll.withStickyScroll(pane, function() {
+        queuedContainer.appendChild(card);
+      });
     }
 
     async function submitComposer(ev) {
@@ -3637,6 +3906,7 @@
         }
       });
     }
+    window.yokeTranscriptScroll.initPane(pane);
 
     // Live SSE Stream (syncs Web UI <-> TUI in real time!)
     let sawLiveSessionTurn = false;
@@ -3673,6 +3943,7 @@
     };
     es.addEventListener('yoke', (e) => {
       const ev = JSON.parse(e.data);
+      window.yokeTranscriptScroll.withStickyScroll(pane, function() {
       if (ev.type === 'submission') {
         if (ev.source === 'steer_promote') return;
         sawLiveSessionTurn = true;
@@ -3683,7 +3954,6 @@
           u.className = 'msg-user';
           u.textContent = ev.text || '';
           col.insertBefore(u, liveCard);
-          pane.scrollTop = pane.scrollHeight;
         }
       } else if (ev.type === 'run_start') {
         sawLiveSessionTurn = true;
@@ -3704,7 +3974,6 @@
         if (thoughtPreview) thoughtPreview.textContent = '';
         liveText.innerHTML = '';
         liveTools.innerHTML = '';
-        pane.scrollTop = pane.scrollHeight;
       } else if (ev.type === 'thought_delta') {
         sawLiveSessionTurn = true;
         window.yokeSessionRunning = true;
@@ -3732,7 +4001,6 @@
         if (liveMdRaw.includes('```mermaid') && window.yokeRenderMermaid) {
           window.yokeRenderMermaid(liveText);
         }
-        pane.scrollTop = pane.scrollHeight;
       } else if (ev.type === 'tool_start') {
         sawLiveSessionTurn = true;
         window.yokeSessionRunning = true;
@@ -3742,7 +4010,6 @@
         const sum = summarizeToolJS(ev.tool_name, ev.tool_args);
         setLiveStatus(`Running ${prefix}${ev.tool_name}: ${sum}`);
         upsertLiveToolCard(ev);
-        pane.scrollTop = pane.scrollHeight;
       } else if (ev.type === 'tool_chunk') {
         const el = document.getElementById('live-call-' + ev.call_id);
         const outWrap = el?.querySelector('.call-out-wrap');
@@ -3796,10 +4063,10 @@
             col.insertBefore(msgEl, liveCard);
             liveMdRaw = '';
             liveCard.style.display = 'none';
-            pane.scrollTop = pane.scrollHeight;
           }
         }
       }
+      });
     });
   </script>
   {{end}}
@@ -3875,15 +4142,16 @@
       }
 
       function startLiveWorking(label) {
-        if (liveCard) liveCard.style.display = 'block';
-        if (liveSpinner) liveSpinner.style.display = 'inline-block';
-        if (label) liveStatusLabel = label;
-        if (!liveWorkingStartMs) liveWorkingStartMs = Date.now();
-        if (!liveTimerId) {
-          liveTimerId = window.setInterval(renderLiveStatus, 1000);
-        }
-        renderLiveStatus();
-        if (pane) pane.scrollTop = pane.scrollHeight;
+        window.yokeTranscriptScroll.withStickyScroll(pane, function() {
+          if (liveCard) liveCard.style.display = 'block';
+          if (liveSpinner) liveSpinner.style.display = 'inline-block';
+          if (label) liveStatusLabel = label;
+          if (!liveWorkingStartMs) liveWorkingStartMs = Date.now();
+          if (!liveTimerId) {
+            liveTimerId = window.setInterval(renderLiveStatus, 1000);
+          }
+          renderLiveStatus();
+        });
       }
 
       function stopLiveWorking(hideCard) {
@@ -3986,6 +4254,7 @@
       if (window.yokeAgentActive) {
         startLiveWorking('Working...');
       }
+      window.yokeTranscriptScroll.initPane(pane);
 
       async function readAPIError(resp) {
         let msg = 'HTTP ' + resp.status;
@@ -4486,6 +4755,7 @@
         setSSEHealth('live');
         const ev = JSON.parse(e.data);
         if (shouldSkipDuplicateSeq(ev)) return;
+        window.yokeTranscriptScroll.withStickyScroll(pane, function() {
         if (ev.type === 'lifecycle') {
           if (phaseBadge && ev.phase) {
             phaseBadge.textContent = ev.phase === 'degraded' ? 'Degraded' : ev.phase;
@@ -4617,7 +4887,6 @@
               }
               msgEl.appendChild(mdEl);
               col.insertBefore(msgEl, liveCard);
-              pane.scrollTop = pane.scrollHeight;
             }
             liveRawText = '';
             liveText.textContent = '';
@@ -4628,6 +4897,7 @@
           syncAgentStateFromAPI();
           document.body.dispatchEvent(new CustomEvent('refreshSessionList'));
         }
+        });
       };
       es.addEventListener('agent', handleAgentSSEEvent);
       es.addEventListener('lifecycle', handleAgentSSEEvent);
