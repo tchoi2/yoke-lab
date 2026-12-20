@@ -200,9 +200,17 @@
       html = '<span class="ailab-pill" title="Click to sign in with Google AI Ultra">☁️ AI Ultra: ' + esc(u.status || "sign in") + '</span>';
     } else {
       for (const grp of g) {
-        const shortName = /claude|gpt/i.test(grp.label || "") ? "Claude/GPT" : "Gemini";
-        const b5 = grp.bucket_5h_remaining_pct;
-        const bwk = grp.bucket_weekly_remaining_pct;
+        const grpTitle = grp.name || grp.label || "";
+        const shortName = /claude|gpt/i.test(grpTitle) ? "Claude/GPT" : "Gemini";
+        let b5 = grp.bucket_5h_remaining_pct;
+        let bwk = grp.bucket_weekly_remaining_pct;
+        if (Array.isArray(grp.buckets)) {
+          for (const bk of grp.buckets) {
+            const pct = bk.remaining_fraction != null ? Math.round(bk.remaining_fraction * 1000) / 10 : null;
+            if (bk.window === "5h" && pct != null) b5 = pct;
+            if (bk.window === "weekly" && pct != null) bwk = pct;
+          }
+        }
         if ((b5 != null && b5 <= r5) || (bwk != null && bwk <= rwk)) anyBgPaused = true;
         html += '<div class="ailab-quota-group" data-open-policy="1">';
         html += '<strong style="font-size:11px;color:#cbd5e1">' + esc(shortName) + '</strong>';

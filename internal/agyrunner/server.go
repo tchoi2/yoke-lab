@@ -49,6 +49,7 @@ type Config struct {
 	AllowedWorkRoots  []string
 	TrustedYokeUID    int // uid of yoke-<user>; -1 disables
 	TrustedAirlockUID int // uid of mrdelfin (lab-tools); -1 disables
+	TrustedGatewayUID int // uid of yoke-gateway; -1 disables (read-only usage + OAuth login)
 	LeaseBaseURL      string
 	LeaseKey          string
 	Reserve5h         float64 // default 0.15
@@ -143,11 +144,13 @@ func NewServer(cfg Config) *Server {
 // Handler returns the HTTP handler enforcing SO_PEERCRED on every route.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /health", s.requireAuthorized(s.handleHealth))
-	mux.HandleFunc("GET /usage", s.requireAuthorized(s.handleUsage))
-	mux.HandleFunc("GET /auth/status", s.requireYokeOnly(s.handleAuthStatus))
-	mux.HandleFunc("POST /auth/login/start", s.requireYokeOnly(s.handleLoginStart))
-	mux.HandleFunc("POST /auth/login/complete", s.requireYokeOnly(s.handleLoginComplete))
+	mux.HandleFunc("GET /health", s.requireAnyTrusted(s.handleHealth))
+	mux.HandleFunc("GET /usage", s.requireAnyTrusted(s.handleUsage))
+	mux.HandleFunc("GET /auth/status", s.requireYokeOrGateway(s.handleAuthStatus))
+	mux.HandleFunc("POST /auth/login/start", s.requireYokeOrGateway(s.handleLoginStart))
+	mux.HandleFunc("POST /auth/login/complete", s.requireYokeOrGateway(s.handleLoginComplete))
+	mux.HandleFunc("POST /login/start", s.requireYokeOrGateway(s.handleLoginStart))
+	mux.HandleFunc("POST /login/complete", s.requireYokeOrGateway(s.handleLoginComplete))
 	mux.HandleFunc("POST /turn", s.requireYokeOnly(s.handleTurn))
 	mux.HandleFunc("POST /airlock-turn", s.requireAuthorized(s.handleAirlockTurn))
 	return mux
@@ -228,6 +231,32 @@ func (s *Server) isYokePeer(uid int) bool {
 
 func (s *Server) isAirlockPeer(uid int) bool {
 	return s.cfg.TrustedAirlockUID >= 0 && uid == s.cfg.TrustedAirlockUID
+}
+
+func (s *Server) isGatewayPeer(uid int) bool {
+	return s.cfg.TrustedGatewayUID >= 0 && uid == s.cfg.TrustedGatewayUID
+}
+
+func (s *Server) requireAnyTrusted(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		uid, ok := callerUID(r)
+		if !ok || (!s.isYokePeer(uid) && !s.isAirlockPeer(uid) && !s.isGatewayPeer(uid)) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"status": "forbidden", "error": "unauthorized SO_PEERCRED uid"})
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) requireYokeOrGateway(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		uid, ok := callerUID(r)
+		if !ok || (!s.isYokePeer(uid) && !s.isGatewayPeer(uid)) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"status": "forbidden", "error": "route restricted to owning yoke-<user> or yoke-gateway uid"})
+			return
+		}
+		next(w, r)
+	}
 }
 
 func (s *Server) requireAuthorized(next http.HandlerFunc) http.HandlerFunc {

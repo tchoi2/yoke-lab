@@ -42,6 +42,7 @@ func main() {
 	allowedRoots := flag.String("allowed-work-roots", "", "Comma-separated allowed work root directories")
 	yokeUser := flag.String("trusted-yoke-user", "", "Trusted yoke-<user> Linux username or UID")
 	airlockUser := flag.String("trusted-airlock-user", "mrdelfin", "Trusted lab-tools Airlock Linux username or UID")
+	gatewayUser := flag.String("trusted-gateway-user", "yoke-gateway", "Trusted yoke-gateway Linux username or UID")
 	leaseURL := flag.String("lease-url", "http://127.0.0.1:8002", "Host lab-tools base URL for /agy/lease")
 	leaseKeyFile := flag.String("lease-key-file", "", "Optional 0600 file containing X-Lab-User-Key for /agy/lease")
 	reserve5h := flag.Float64("reserve-5h", 0.15, "5-hour quota reserve floor for background agy turns (0.15 = 15%)")
@@ -78,6 +79,7 @@ func main() {
 		AllowedWorkRoots:  roots,
 		TrustedYokeUID:    lookupUID(*yokeUser),
 		TrustedAirlockUID: lookupUID(*airlockUser),
+		TrustedGatewayUID: lookupUID(*gatewayUser),
 		LeaseBaseURL:      *leaseURL,
 		LeaseKey:          leaseKey,
 		Reserve5h:         *reserve5h,
