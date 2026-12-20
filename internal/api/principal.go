@@ -31,6 +31,15 @@ func (s *Server) resolveAgentOwner(agentID string) string {
 // generalized agent caller detection into one canonical server-derived Principal.
 func (s *Server) deriveRequestPrincipal(r *http.Request) authz.Principal {
 	peer := peerInfoForRequest(r)
+	// Trusted yoke-gateway runs under its own dedicated system UID (so /proc/<pid>/environ
+	// is 0400 to the gateway UID and unreadable by yoke-<user>). Kernel SO_PEERCRED proves
+	// the peer is yoke-gateway itself — check it BEFORE detectAgentCaller so unreadable
+	// cross-UID /proc/<pid>/environ never fails closed as an unresolved agent!
+	if peer.Transport == "unix" && peer.HasPeerCred && peer.UID >= 0 {
+		if gwUID := s.TrustedGatewayUID(); gwUID >= 0 && peer.UID == gwUID {
+			return authz.LocalUID(os.Getuid())
+		}
+	}
 	if agentID, reason, isAgent := s.detectAgentCaller(r, peer); isAgent {
 		owner := s.resolveAgentOwner(agentID)
 		if owner == "" && peer.Transport == "unix" && peer.HasPeerCred && peer.UID >= 0 &&
@@ -43,9 +52,6 @@ func (s *Server) deriveRequestPrincipal(r *http.Request) authz.Principal {
 		return authz.Agent(agentID, owner, reason)
 	}
 	if peer.Transport == "unix" && peer.HasPeerCred && peer.UID >= 0 {
-		if gwUID := s.TrustedGatewayUID(); gwUID >= 0 && peer.UID == gwUID {
-			return authz.LocalUID(os.Getuid())
-		}
 		return authz.LocalUID(peer.UID)
 	}
 	// Single-user mode: TCP bearer and loopback/trusted TCP map to the daemon's local UID.

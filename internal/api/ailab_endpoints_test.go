@@ -271,15 +271,20 @@ func TestAILabTreePolicyAndTrustedGatewayUID(t *testing.T) {
 		t.Fatalf("unexpected policy reserve values: %+v", pol)
 	}
 
-	// Verify trusted gateway UID mapping via deriveRequestPrincipal.
+	// Verify trusted gateway UID mapping via deriveRequestPrincipal even when
+	// peer.PID is cross-UID/unreadable in /proc/<pid>/environ (must NOT classify as agent!).
 	r := httptest.NewRequest(http.MethodGet, "/v1/status", nil)
 	ctx := context.WithValue(r.Context(), peerInfoCtxKey{}, PeerInfo{
 		Transport:   "unix",
 		HasPeerCred: true,
 		UID:         9999,
 		GID:         9999,
+		PID:         999999999, // unreadable/non-existent PID simulating cross-UID /proc/environ EACCES
 	})
 	p := srv.deriveRequestPrincipal(r.WithContext(ctx))
+	if p.IsAgent() {
+		t.Fatalf("trusted gateway UID must never be misclassified as agent: got %s", p)
+	}
 	if p.String() != authz.LocalUID(os.Getuid()).String() {
 		t.Fatalf("expected trusted gateway UID 9999 to map to daemon UID %s, got %s", authz.LocalUID(os.Getuid()), p)
 	}
