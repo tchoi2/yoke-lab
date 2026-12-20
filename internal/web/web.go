@@ -1395,6 +1395,18 @@ func (s *Server) isAuthenticatedBearer(r *http.Request) bool {
 	return hasPeer && peer.AuthenticatedBearer
 }
 
+func (s *Server) isTrustedUnixGateway(r *http.Request) bool {
+	if s == nil || s.apiSrv == nil || r == nil {
+		return false
+	}
+	gwUID := s.apiSrv.TrustedGatewayUID()
+	if gwUID < 0 {
+		return false
+	}
+	peer, hasPeer := api.PeerInfoFromContext(r.Context())
+	return hasPeer && peer.Transport == "unix" && peer.HasPeerCred && peer.UID == gwUID
+}
+
 func (s *Server) isRequestTLS(r *http.Request) bool {
 	return r != nil && (r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https"))
 }
@@ -1411,7 +1423,7 @@ func (s *Server) requireUISessionOrBearer(w http.ResponseWriter, r *http.Request
 		http.Error(w, "Forbidden: agent callers cannot access Web UI without authorization", http.StatusForbidden)
 		return p, nil, false
 	}
-	if s.isAuthenticatedBearer(r) {
+	if s.isAuthenticatedBearer(r) || s.isTrustedUnixGateway(r) {
 		return p, nil, true
 	}
 	if sess, ok := s.validUISession(r); ok {
@@ -1431,7 +1443,7 @@ func (s *Server) authorizeSensitiveUIHuman(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "Forbidden: agent callers cannot perform this operation", http.StatusForbidden)
 		return p, false
 	}
-	if s.isAuthenticatedBearer(r) {
+	if s.isAuthenticatedBearer(r) || s.isTrustedUnixGateway(r) {
 		return p, true
 	}
 	sess, ok := s.validUISession(r)
@@ -1567,7 +1579,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sess, hasSession := s.validUISession(r)
-	if !hasSession && !s.isAuthenticatedBearer(r) {
+	if !hasSession && !s.isAuthenticatedBearer(r) && !s.isTrustedUnixGateway(r) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)
