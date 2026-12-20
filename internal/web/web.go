@@ -32,7 +32,7 @@ import (
 	"github.com/tchoi2/yoke/internal/tools"
 )
 
-//go:embed templates/*.html static/*
+//go:embed templates/*.html static
 var templateFS embed.FS
 
 type Server struct {

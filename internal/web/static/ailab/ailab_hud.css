@@ -1,0 +1,223 @@
+/* yoke-lab standalone HUD, Quota Guard, Airlock Gate-3 Banner & Upload Overlays */
+#ailab-hud {
+  position: sticky;
+  top: 0;
+  z-index: 9500;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 14px;
+  background: linear-gradient(90deg, #0d1320 0%, #121a2b 60%, #0f1625 100%);
+  border-bottom: 1px solid #24324c;
+  color: #e2e8f0;
+  font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+  font-size: 12px;
+}
+
+.ailab-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid #2a3a57;
+  background: #162033;
+  color: #dbe7ff;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.ailab-pill.lock-local { background: rgba(16, 185, 129, 0.14); border-color: rgba(16, 185, 129, 0.45); color: #6ee7b7; }
+.ailab-pill.lock-default { background: rgba(59, 130, 246, 0.14); border-color: rgba(59, 130, 246, 0.45); color: #93c5fd; }
+.ailab-pill.lock-cloud { background: rgba(168, 85, 247, 0.16); border-color: rgba(168, 85, 247, 0.48); color: #d8b4fe; }
+.ailab-pill.warn { background: rgba(245, 158, 11, 0.18); border-color: rgba(245, 158, 11, 0.65); color: #fcd34d; font-weight: 700; }
+.ailab-pill.danger { background: rgba(239, 68, 68, 0.18); border-color: rgba(239, 68, 68, 0.65); color: #fca5a5; font-weight: 700; }
+
+.ailab-btn {
+  padding: 3px 9px;
+  border-radius: 6px;
+  border: 1px solid #33476b;
+  background: #1b2840;
+  color: #e2e8f0;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.ailab-btn:hover { background: #243656; border-color: #4b6799; }
+.ailab-btn.primary { background: #2563eb; border-color: #3b82f6; color: #fff; font-weight: 600; }
+.ailab-btn.emerald { background: #059669; border-color: #10b981; color: #fff; font-weight: 600; }
+.ailab-btn.red { background: #b91c1c; border-color: #ef4444; color: #fff; font-weight: 600; }
+
+.ailab-quota-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 8px;
+  border-radius: 8px;
+  background: #11192a;
+  border: 1px solid #24344f;
+  cursor: pointer;
+}
+.ailab-meter-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.ailab-bar {
+  position: relative;
+  width: 54px;
+  height: 8px;
+  border-radius: 999px;
+  background: #1e293b;
+  overflow: visible;
+  border: 1px solid #2e3e59;
+}
+.ailab-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #22c55e, #3b82f6);
+  transition: width 0.3s ease;
+}
+.ailab-bar-fill.low { background: linear-gradient(90deg, #ef4444, #f59e0b); }
+.ailab-bar-tick {
+  position: absolute;
+  top: -3px;
+  bottom: -3px;
+  width: 2px;
+  background: #f59e0b;
+  box-shadow: 0 0 4px rgba(245, 158, 11, 0.9);
+  pointer-events: none;
+}
+
+.ailab-spacer { flex: 1 1 auto; }
+
+/* Gate-3 Airlock Banner */
+#ailab-airlock-banner {
+  position: sticky;
+  top: 40px;
+  z-index: 9400;
+  display: none;
+  padding: 10px 16px;
+  background: linear-gradient(90deg, #2d180a, #3b1d0c);
+  border-bottom: 2px solid #f59e0b;
+  color: #fef3c7;
+  font-family: ui-sans-serif, system-ui, sans-serif;
+  font-size: 12.5px;
+}
+#ailab-airlock-banner.open { display: block; }
+.ailab-airlock-card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.ailab-airlock-preview {
+  margin-top: 6px;
+  padding: 7px 10px;
+  border-radius: 6px;
+  background: rgba(0,0,0,0.35);
+  border: 1px solid rgba(245,158,11,0.35);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+  max-height: 120px;
+  overflow: auto;
+  white-space: pre-wrap;
+}
+
+/* Inline Policy / Quota Toast Stack */
+#ailab-toast-stack {
+  position: fixed;
+  bottom: 84px;
+  right: 18px;
+  z-index: 9800;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: min(460px, 92vw);
+}
+.ailab-toast {
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid #3b4f73;
+  background: #131b2c;
+  color: #e2e8f0;
+  box-shadow: 0 12px 30px rgba(0,0,0,0.5);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.ailab-toast.warn { border-color: #f59e0b; background: #261b0a; color: #fef3c7; }
+.ailab-toast.danger { border-color: #ef4444; background: #2b1014; color: #fee2e2; }
+.ailab-toast.ok { border-color: #10b981; background: #0c261d; color: #d1fae5; }
+
+/* Modal Backdrop */
+.ailab-modal-bg {
+  position: fixed;
+  inset: 0;
+  z-index: 9900;
+  background: rgba(4, 8, 16, 0.72);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+.ailab-modal {
+  width: min(520px, 95vw);
+  max-height: 86vh;
+  overflow: auto;
+  background: #121826;
+  border: 1px solid #2d3f61;
+  border-radius: 12px;
+  padding: 20px;
+  color: #e2e8f0;
+  font-family: ui-sans-serif, system-ui, sans-serif;
+  box-shadow: 0 24px 60px rgba(0,0,0,0.6);
+}
+.ailab-modal h3 { margin: 0 0 8px; font-size: 16px; }
+.ailab-modal p { margin: 0 0 12px; color: #94a3b8; font-size: 12.5px; line-height: 1.5; }
+.ailab-modal input[type="text"], .ailab-modal select {
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid #304469;
+  background: #0b101b;
+  color: #e2e8f0;
+  font-size: 13px;
+  margin-bottom: 10px;
+}
+
+/* Drag-and-drop overlay */
+#ailab-drop-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 9700;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  background: rgba(15, 23, 42, 0.82);
+  border: 3px dashed #3b82f6;
+  color: #e2e8f0;
+  font-size: 20px;
+  font-weight: 600;
+  pointer-events: none;
+}
+#ailab-drop-overlay.active { display: flex; }
+
+#ailab-upload-fab {
+  position: fixed;
+  bottom: 18px;
+  right: 18px;
+  z-index: 9300;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 13px;
+  border-radius: 999px;
+  background: #1e293b;
+  border: 1px solid #3b82f6;
+  color: #e2e8f0;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: 0 6px 20px rgba(0,0,0,0.4);
+}
+#ailab-upload-fab:hover { background: #2563eb; color: #fff; }

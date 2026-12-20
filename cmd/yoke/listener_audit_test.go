@@ -80,6 +80,14 @@ var auditedProductionListeners = map[listenerSiteKey]int{
 	{File: "internal/conformance/jail/probes_net.go", Func: "runP06BrokerOnlyEgress", Kind: "net.Listen"}:        2,
 	{File: "internal/conformance/jail/probes_net.go", Func: "runP06BrokerOnlyEgress", Kind: "net.ListenPacket"}:  1,
 	{File: "internal/conformance/jail/probes_net.go", Func: "runP06BrokerOnlyEgress", Kind: "http.Server.Serve"}: 1,
+
+	// AI-Lab per-user agy-runner UDS (0660, SO_PEERCRED allowlist of owner + lab-tools + yoke-gateway UIDs; tested in internal/agyrunner/server_test.go).
+	{File: "cmd/agy-runner/main.go", Func: "main", Kind: "http.Server.Serve"}:                  1,
+	{File: "internal/agyrunner/server.go", Func: "(*Server).Serve", Kind: "net.Listen"}:        1,
+	{File: "internal/agyrunner/server.go", Func: "(*Server).Serve", Kind: "http.Server.Serve"}: 1,
+
+	// AI-Lab multi-user yoke-gateway loopback listener (127.0.0.1:4001 behind webui-proxy, Argon2id auth, Origin + X-Yoke-CSRF; tested in internal/gateway/gateway_test.go).
+	{File: "cmd/yoke-gateway/main.go", Func: "main", Kind: "http.Server.ListenAndServe"}: 1,
 }
 
 func scanGoSourceListeners(relSlash, src string) ([]detectedListener, error) {
