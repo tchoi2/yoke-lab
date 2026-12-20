@@ -154,8 +154,22 @@
     const banner = document.createElement("div");
     banner.id = "ailab-airlock-banner";
 
-    document.body.insertBefore(banner, document.body.firstChild);
-    document.body.insertBefore(hud, banner);
+    // Mount horizontally inside main.chat-stage (right below .top-bar) so body's horizontal
+    // flex layout ([aside.left-nav] [main.chat-stage]) stays intact!
+    const stage = document.querySelector("main.chat-stage") || document.querySelector("main");
+    if (stage) {
+      const topBar = stage.querySelector(".top-bar");
+      if (topBar && topBar.nextSibling) {
+        stage.insertBefore(hud, topBar.nextSibling);
+        stage.insertBefore(banner, hud.nextSibling);
+      } else {
+        stage.insertBefore(banner, stage.firstChild);
+        stage.insertBefore(hud, banner);
+      }
+    } else {
+      document.body.insertBefore(banner, document.body.firstChild);
+      document.body.insertBefore(hud, banner);
+    }
 
     document.getElementById("ailab-policy-btn").addEventListener("click", openPolicyModal);
     document.getElementById("ailab-oauth-btn").addEventListener("click", openOAuthModal);
@@ -171,12 +185,12 @@
     const isLow = val <= reservePct;
     return (
       '<span class="ailab-meter-wrap" title="' + esc(label) + ': ' + val + '% remaining (background workers auto-pause at ≤' + reservePct + '%)">' +
-      '<span style="color:#94a3b8;font-size:11px">' + esc(label) + '</span>' +
+      '<span style="color:var(--muted);font-size:11px">' + esc(label) + '</span>' +
       '<span class="ailab-bar">' +
       '<span class="ailab-bar-fill ' + (isLow ? "low" : "") + '" style="width:' + val + '%"></span>' +
       '<span class="ailab-bar-tick" style="left:' + reservePct + '%"></span>' +
       '</span>' +
-      '<span style="font-size:11px;font-weight:600;color:' + (isLow ? "#fca5a5" : "#e2e8f0") + '">' + val + '%</span>' +
+      '<span style="font-size:11px;font-weight:600;color:' + (isLow ? "var(--red)" : "var(--text)") + '">' + val + '%</span>' +
       '</span>'
     );
   }
@@ -213,7 +227,7 @@
         }
         if ((b5 != null && b5 <= r5) || (bwk != null && bwk <= rwk)) anyBgPaused = true;
         html += '<div class="ailab-quota-group" data-open-policy="1">';
-        html += '<strong style="font-size:11px;color:#cbd5e1">' + esc(shortName) + '</strong>';
+        html += '<strong style="font-size:11px;color:var(--text)">' + esc(shortName) + '</strong>';
         if (b5 != null) html += renderQuotaMeter("5h", b5, r5);
         if (bwk != null) html += renderQuotaMeter("Wk", bwk, rwk);
         html += '</div> ';

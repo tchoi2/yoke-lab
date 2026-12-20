@@ -1,62 +1,67 @@
-/* yoke-lab standalone HUD, Quota Guard, Airlock Gate-3 Banner & Upload Overlays */
+/* yoke-lab HUD, Quota Guard, Airlock Gate-3 Banner & Upload Overlays
+ * Styled natively using YOKE's Claude.ai Warm Paper (Light) & Warm Charcoal (Dark) CSS variables.
+ */
 #ailab-hud {
-  position: sticky;
-  top: 0;
-  z-index: 9500;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
-  padding: 6px 14px;
-  background: linear-gradient(90deg, #0d1320 0%, #121a2b 60%, #0f1625 100%);
-  border-bottom: 1px solid #24324c;
-  color: #e2e8f0;
-  font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
-  font-size: 12px;
+  gap: 7px;
+  padding: 6px 16px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+  color: var(--text);
+  font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+  font-size: 11.5px;
+  flex-shrink: 0;
 }
 
 .ailab-pill {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 3px 9px;
+  gap: 5px;
+  padding: 2px 8px;
   border-radius: 999px;
-  border: 1px solid #2a3a57;
-  background: #162033;
-  color: #dbe7ff;
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--text);
   font-weight: 500;
   white-space: nowrap;
 }
-.ailab-pill.lock-local { background: rgba(16, 185, 129, 0.14); border-color: rgba(16, 185, 129, 0.45); color: #6ee7b7; }
-.ailab-pill.lock-default { background: rgba(59, 130, 246, 0.14); border-color: rgba(59, 130, 246, 0.45); color: #93c5fd; }
-.ailab-pill.lock-cloud { background: rgba(168, 85, 247, 0.16); border-color: rgba(168, 85, 247, 0.48); color: #d8b4fe; }
-.ailab-pill.warn { background: rgba(245, 158, 11, 0.18); border-color: rgba(245, 158, 11, 0.65); color: #fcd34d; font-weight: 700; }
-.ailab-pill.danger { background: rgba(239, 68, 68, 0.18); border-color: rgba(239, 68, 68, 0.65); color: #fca5a5; font-weight: 700; }
+.ailab-pill.lock-local { background: var(--green-soft); border-color: var(--green); color: var(--green); }
+.ailab-pill.lock-default { background: var(--blue-soft); border-color: var(--blue); color: var(--blue); }
+.ailab-pill.lock-cloud { background: var(--purple-soft); border-color: var(--purple); color: var(--purple); }
+.ailab-pill.warn { background: var(--amber-soft); border-color: var(--amber); color: var(--amber); font-weight: 700; }
+.ailab-pill.danger { background: var(--red-soft); border-color: var(--red); color: var(--red); font-weight: 700; }
 
 .ailab-btn {
   padding: 3px 9px;
-  border-radius: 6px;
-  border: 1px solid #33476b;
-  background: #1b2840;
-  color: #e2e8f0;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--text);
   font-size: 11.5px;
+  font-weight: 500;
   cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease;
 }
-.ailab-btn:hover { background: #243656; border-color: #4b6799; }
-.ailab-btn.primary { background: #2563eb; border-color: #3b82f6; color: #fff; font-weight: 600; }
-.ailab-btn.emerald { background: #059669; border-color: #10b981; color: #fff; font-weight: 600; }
-.ailab-btn.red { background: #b91c1c; border-color: #ef4444; color: #fff; font-weight: 600; }
+.ailab-btn:hover { background: var(--hover); border-color: var(--border-strong); }
+.ailab-btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+.ailab-btn.primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+.ailab-btn.emerald { background: var(--green); border-color: var(--green); color: #fff; font-weight: 600; }
+.ailab-btn.emerald:hover { filter: brightness(1.06); }
+.ailab-btn.red { background: var(--red); border-color: var(--red); color: #fff; font-weight: 600; }
 
 .ailab-quota-group {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
   padding: 2px 8px;
   border-radius: 8px;
-  background: #11192a;
-  border: 1px solid #24344f;
+  background: var(--card);
+  border: 1px solid var(--border);
   cursor: pointer;
 }
+.ailab-quota-group:hover { border-color: var(--border-strong); background: var(--hover); }
 .ailab-meter-wrap {
   display: inline-flex;
   align-items: center;
@@ -64,27 +69,26 @@
 }
 .ailab-bar {
   position: relative;
-  width: 54px;
-  height: 8px;
+  width: 48px;
+  height: 7px;
   border-radius: 999px;
-  background: #1e293b;
+  background: var(--hover);
   overflow: visible;
-  border: 1px solid #2e3e59;
+  border: 1px solid var(--border);
 }
 .ailab-bar-fill {
   height: 100%;
   border-radius: 999px;
-  background: linear-gradient(90deg, #22c55e, #3b82f6);
+  background: var(--green);
   transition: width 0.3s ease;
 }
-.ailab-bar-fill.low { background: linear-gradient(90deg, #ef4444, #f59e0b); }
+.ailab-bar-fill.low { background: var(--amber); }
 .ailab-bar-tick {
   position: absolute;
   top: -3px;
   bottom: -3px;
   width: 2px;
-  background: #f59e0b;
-  box-shadow: 0 0 4px rgba(245, 158, 11, 0.9);
+  background: var(--amber);
   pointer-events: none;
 }
 
@@ -92,16 +96,13 @@
 
 /* Gate-3 Airlock Banner */
 #ailab-airlock-banner {
-  position: sticky;
-  top: 40px;
-  z-index: 9400;
   display: none;
   padding: 10px 16px;
-  background: linear-gradient(90deg, #2d180a, #3b1d0c);
-  border-bottom: 2px solid #f59e0b;
-  color: #fef3c7;
-  font-family: ui-sans-serif, system-ui, sans-serif;
+  background: var(--amber-soft);
+  border-bottom: 1.5px solid var(--amber);
+  color: var(--text);
   font-size: 12.5px;
+  flex-shrink: 0;
 }
 #ailab-airlock-banner.open { display: block; }
 .ailab-airlock-card {
@@ -113,10 +114,11 @@
 }
 .ailab-airlock-preview {
   margin-top: 6px;
-  padding: 7px 10px;
-  border-radius: 6px;
-  background: rgba(0,0,0,0.35);
-  border: 1px solid rgba(245,158,11,0.35);
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  color: var(--text);
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 11.5px;
   max-height: 120px;
@@ -127,34 +129,35 @@
 /* Inline Policy / Quota Toast Stack */
 #ailab-toast-stack {
   position: fixed;
-  bottom: 84px;
+  bottom: 72px;
   right: 18px;
   z-index: 9800;
   display: flex;
   flex-direction: column;
   gap: 8px;
-  max-width: min(460px, 92vw);
+  max-width: min(440px, 92vw);
 }
 .ailab-toast {
   padding: 12px 14px;
   border-radius: 10px;
-  border: 1px solid #3b4f73;
-  background: #131b2c;
-  color: #e2e8f0;
-  box-shadow: 0 12px 30px rgba(0,0,0,0.5);
+  border: 1px solid var(--border-strong);
+  background: var(--card);
+  color: var(--text);
+  box-shadow: var(--composer-shadow);
   font-size: 12.5px;
   line-height: 1.45;
 }
-.ailab-toast.warn { border-color: #f59e0b; background: #261b0a; color: #fef3c7; }
-.ailab-toast.danger { border-color: #ef4444; background: #2b1014; color: #fee2e2; }
-.ailab-toast.ok { border-color: #10b981; background: #0c261d; color: #d1fae5; }
+.ailab-toast.warn { border-color: var(--amber); background: var(--amber-soft); }
+.ailab-toast.danger { border-color: var(--red); background: var(--red-soft); }
+.ailab-toast.ok { border-color: var(--green); background: var(--green-soft); }
 
 /* Modal Backdrop */
 .ailab-modal-bg {
   position: fixed;
   inset: 0;
   z-index: 9900;
-  background: rgba(4, 8, 16, 0.72);
+  background: rgba(31, 30, 29, 0.45);
+  backdrop-filter: blur(2px);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -164,23 +167,35 @@
   width: min(520px, 95vw);
   max-height: 86vh;
   overflow: auto;
-  background: #121826;
-  border: 1px solid #2d3f61;
-  border-radius: 12px;
-  padding: 20px;
-  color: #e2e8f0;
-  font-family: ui-sans-serif, system-ui, sans-serif;
-  box-shadow: 0 24px 60px rgba(0,0,0,0.6);
+  background: var(--card);
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  padding: 20px 22px;
+  color: var(--text);
+  box-shadow: var(--composer-shadow);
 }
-.ailab-modal h3 { margin: 0 0 8px; font-size: 16px; }
-.ailab-modal p { margin: 0 0 12px; color: #94a3b8; font-size: 12.5px; line-height: 1.5; }
+.ailab-modal h3 {
+  margin: 0 0 8px;
+  font-family: Georgia, "Iowan Old Style", "Times New Roman", serif;
+  font-size: 17px;
+  color: var(--text);
+}
+.ailab-modal p { margin: 0 0 12px; color: var(--muted); font-size: 13px; line-height: 1.5; }
+.ailab-modal code {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 1px 5px;
+  font-size: 12px;
+  color: var(--text);
+}
 .ailab-modal input[type="text"], .ailab-modal select {
   width: 100%;
   padding: 8px 10px;
-  border-radius: 7px;
-  border: 1px solid #304469;
-  background: #0b101b;
-  color: #e2e8f0;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg);
+  color: var(--text);
   font-size: 13px;
   margin-bottom: 10px;
 }
@@ -193,31 +208,38 @@
   display: none;
   align-items: center;
   justify-content: center;
-  background: rgba(15, 23, 42, 0.82);
-  border: 3px dashed #3b82f6;
-  color: #e2e8f0;
-  font-size: 20px;
+  background: rgba(250, 249, 245, 0.88);
+  border: 3px dashed var(--accent);
+  color: var(--text);
+  font-size: 19px;
   font-weight: 600;
   pointer-events: none;
+}
+html[data-theme="dark"] #ailab-drop-overlay {
+  background: rgba(31, 30, 27, 0.88);
 }
 #ailab-drop-overlay.active { display: flex; }
 
 #ailab-upload-fab {
   position: fixed;
-  bottom: 18px;
+  bottom: 16px;
   right: 18px;
   z-index: 9300;
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 8px 13px;
+  padding: 7px 12px;
   border-radius: 999px;
-  background: #1e293b;
-  border: 1px solid #3b82f6;
-  color: #e2e8f0;
+  background: var(--card);
+  border: 1px solid var(--border-strong);
+  color: var(--text);
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 500;
   cursor: pointer;
-  box-shadow: 0 6px 20px rgba(0,0,0,0.4);
+  box-shadow: var(--shadow);
 }
-#ailab-upload-fab:hover { background: #2563eb; color: #fff; }
+#ailab-upload-fab:hover {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}

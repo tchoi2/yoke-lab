@@ -579,18 +579,18 @@ func renderLoginHTML(errMsg string) string {
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>yoke-lab — Sign In</title>
 <style>
-  :root{--bg:#0b0e14;--card:#141924;--border:#253047;--text:#e6edf7;--muted:#8b9bb4;--accent:#3b82f6;--red:#f87171;}
+  :root{--bg:#FAF9F5;--panel:#F3F1EA;--card:#FFFFFF;--border:#E2DED3;--border-strong:#CFC9BA;--text:#1F1E1D;--muted:#6E6A63;--accent:#C96442;--accent-hover:#B55636;--red:#C0392B;--red-soft:#FBEAE8;}
   *{box-sizing:border-box}
-  body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:radial-gradient(circle at top,#141d31,#0b0e14 60%);color:var(--text);font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
-  .card{width:min(380px,92vw);background:var(--card);border:1px solid var(--border);border-radius:14px;padding:28px;box-shadow:0 20px 50px rgba(0,0,0,.45)}
-  h1{margin:0 0 6px;font-size:20px;display:flex;align-items:center;gap:8px}
-  p{margin:0 0 20px;color:var(--muted);font-size:13px;line-height:1.45}
-  label{display:block;font-size:12px;color:var(--muted);margin:12px 0 6px}
-  input{width:100%;padding:10px 12px;border-radius:8px;border:1px solid var(--border);background:#0d111a;color:var(--text);font-size:14px}
+  body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:var(--bg);color:var(--text);font-family:ui-sans-serif,-apple-system,BlinkMacSystemFont,"Inter","Segoe UI",Roboto,sans-serif}
+  .card{width:min(390px,92vw);background:var(--card);border:1px solid var(--border);border-radius:14px;padding:28px 30px;box-shadow:0 4px 20px rgba(31,30,29,.08)}
+  h1{margin:0 0 6px;font-family:Georgia,"Iowan Old Style","Times New Roman",serif;font-size:22px;display:flex;align-items:center;gap:8px;color:var(--text)}
+  p{margin:0 0 18px;color:var(--muted);font-size:13px;line-height:1.5}
+  label{display:block;font-size:12px;font-weight:500;color:var(--muted);margin:12px 0 6px}
+  input{width:100%;padding:10px 12px;border-radius:9px;border:1px solid var(--border-strong);background:var(--bg);color:var(--text);font-size:14px}
   input:focus{outline:none;border-color:var(--accent)}
-  button{margin-top:18px;width:100%;padding:11px;border:0;border-radius:8px;background:var(--accent);color:#fff;font-weight:600;font-size:14px;cursor:pointer}
-  button:hover{filter:brightness(1.1)}
-  .err{margin-bottom:14px;padding:10px 12px;border-radius:8px;background:rgba(248,113,113,.12);border:1px solid rgba(248,113,113,.35);color:var(--red);font-size:13px}
+  button{margin-top:18px;width:100%;padding:11px;border:0;border-radius:9px;background:var(--accent);color:#fff;font-weight:600;font-size:14px;cursor:pointer}
+  button:hover{background:var(--accent-hover)}
+  .err{margin-bottom:14px;padding:10px 12px;border-radius:8px;background:var(--red-soft);border:1px solid var(--red);color:var(--red);font-size:13px}
   .foot{margin-top:16px;font-size:11.5px;color:var(--muted);text-align:center}
 </style>
 </head>

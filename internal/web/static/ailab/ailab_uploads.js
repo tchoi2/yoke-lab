@@ -90,7 +90,7 @@
       const opts = vaults.map((v) => '<option value="' + hud.esc(v) + '">' + hud.esc(v) + '</option>').join("");
       ingestHTML =
         '<div style="margin-top:8px;display:flex;gap:6px;align-items:center">' +
-        '<select class="ailab-ingest-sel" style="background:#0b101b;color:#e2e8f0;border:1px solid #304469;border-radius:5px;padding:3px 6px;font-size:11.5px">' + opts + '</select>' +
+        '<select class="ailab-ingest-sel" style="background:var(--bg);color:var(--text);border:1px solid var(--border-strong);border-radius:6px;padding:3px 6px;font-size:11.5px">' + opts + '</select>' +
         '<button class="ailab-btn emerald ailab-ingest-btn">🗄️ Archive to Vault Inbox</button>' +
         '</div>';
     }
@@ -139,7 +139,7 @@
     const canOverride = data.code === "scanned_pdf_requires_local_or_override";
     const bg = hud.openModal("🛑 Sensitive Document Blocked from Cloud Session (HTTP 422)",
       '<p><strong>' + hud.esc(file.name) + '</strong> was <strong>blocked and deleted</strong> before entering this <code>🌐 CLOUD AGY</code> session so it cannot leak to external cloud APIs.</p>' +
-      '<p style="color:#fca5a5"><strong>Reason:</strong> ' + hud.esc(reason) + '</p>' +
+      '<p style="color:var(--red)"><strong>Reason:</strong> ' + hud.esc(reason) + '</p>' +
       '<div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:14px">' +
       '<button class="ailab-btn emerald" id="ailab-422-local">🔒 Open in Local-Only Airlock Session</button>' +
       (canOverride ? '<button class="ailab-btn" id="ailab-422-override">Confirm Non-Sensitive &amp; Upload Anyway</button>' : '') +
