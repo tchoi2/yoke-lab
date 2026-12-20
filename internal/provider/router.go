@@ -211,8 +211,31 @@ func NewRouter(cfg config.Config) *RouterProvider {
 		customInFlight: make(map[string]chan struct{}),
 	}
 	r.agy = NewAgyCLIProvider(func() bool {
-		return r.liveConfig().AgyUseHostOAuth || r.initCfg.AgyUseHostOAuth
+		live := r.liveConfig()
+		if live.AILab.Enabled && live.AILab.LocalOnly {
+			return false
+		}
+		if r.initCfg.AILab.Enabled && r.initCfg.AILab.LocalOnly {
+			return false
+		}
+		if live.AILab.Enabled && strings.TrimSpace(live.AILab.AgyRunnerSocket) != "" {
+			return true
+		}
+		if r.initCfg.AILab.Enabled && strings.TrimSpace(r.initCfg.AILab.AgyRunnerSocket) != "" {
+			return true
+		}
+		return live.AgyUseHostOAuth || r.initCfg.AgyUseHostOAuth
 	})
+	r.agy.RunnerSocketFn = func() string {
+		live := r.liveConfig()
+		if live.AILab.Enabled && !live.AILab.LocalOnly && strings.TrimSpace(live.AILab.AgyRunnerSocket) != "" {
+			return strings.TrimSpace(live.AILab.AgyRunnerSocket)
+		}
+		if r.initCfg.AILab.Enabled && !r.initCfg.AILab.LocalOnly && strings.TrimSpace(r.initCfg.AILab.AgyRunnerSocket) != "" {
+			return strings.TrimSpace(r.initCfg.AILab.AgyRunnerSocket)
+		}
+		return ""
+	}
 	for _, pc := range cfg.Providers {
 		r.getOrCreateCustomDriver(pc)
 	}
@@ -597,7 +620,9 @@ func (r *RouterProvider) CatalogModels() []ModelSpec {
 	}
 
 	// 3.5. Subscription-backed headless Antigravity CLI (agy/*) models when enabled
-	if cfg.AgyUseHostOAuth || r.initCfg.AgyUseHostOAuth {
+	agyViaRunner := (cfg.AILab.Enabled && !cfg.AILab.LocalOnly && strings.TrimSpace(cfg.AILab.AgyRunnerSocket) != "") ||
+		(r.initCfg.AILab.Enabled && !r.initCfg.AILab.LocalOnly && strings.TrimSpace(r.initCfg.AILab.AgyRunnerSocket) != "")
+	if cfg.AgyUseHostOAuth || r.initCfg.AgyUseHostOAuth || agyViaRunner {
 		agyReady, _ := r.agy.IsReady()
 		for _, am := range AgyBuiltinModels {
 			key := strings.ToLower(am.ID)
@@ -689,7 +714,9 @@ func (r *RouterProvider) ProviderStatuses() []ProviderStatus {
 			Configured: cfg.OpenAIAPIKey != "" || r.initCfg.OpenAIAPIKey != "",
 		},
 	}
-	if cfg.AgyUseHostOAuth || r.initCfg.AgyUseHostOAuth {
+	agyViaRunner := (cfg.AILab.Enabled && !cfg.AILab.LocalOnly && strings.TrimSpace(cfg.AILab.AgyRunnerSocket) != "") ||
+		(r.initCfg.AILab.Enabled && !r.initCfg.AILab.LocalOnly && strings.TrimSpace(r.initCfg.AILab.AgyRunnerSocket) != "")
+	if cfg.AgyUseHostOAuth || r.initCfg.AgyUseHostOAuth || agyViaRunner {
 		agyOK, agyDetail := r.agy.IsReady()
 		statuses = append(statuses, ProviderStatus{
 			Name:       "agy",

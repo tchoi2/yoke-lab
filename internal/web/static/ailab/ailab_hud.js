@@ -301,26 +301,35 @@
       '<button class="ailab-btn emerald" id="ailab-oauth-complete">Complete Sign-In</button>' +
       '<div id="ailab-oauth-status" style="margin-top:10px;font-size:12px"></div>'
     );
+    let activeLoginNonce = "";
     bg.querySelector("#ailab-oauth-start").addEventListener("click", async () => {
       const box = bg.querySelector("#ailab-oauth-url-box");
       box.textContent = "Starting headless OAuth flow…";
       const r = await fetch("/api/agy/login/start", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
       const data = await r.json().catch(() => ({}));
+      if (data.login_nonce) activeLoginNonce = data.login_nonce;
       if (data.auth_url) {
-        box.innerHTML = 'Open in a new tab: <a href="' + esc(data.auth_url) + '" target="_blank" rel="noopener" style="color:#60a5fa">' + esc(data.auth_url) + '</a>';
+        box.innerHTML = 'Open in a new tab: <a href="' + esc(data.auth_url) + '" target="_blank" rel="noopener" style="color:var(--blue)">' + esc(data.auth_url) + '</a>';
       } else {
         box.textContent = data.output || data.error || "Check agy-runner status.";
       }
     });
     bg.querySelector("#ailab-oauth-complete").addEventListener("click", async () => {
       const st = bg.querySelector("#ailab-oauth-status");
-      const cb = bg.querySelector("#ailab-oauth-callback").value.trim();
-      if (!cb) { st.textContent = "Paste the callback URL or code first."; return; }
+      let raw = bg.querySelector("#ailab-oauth-callback").value.trim();
+      if (!raw) { st.textContent = "Paste the redirected URL or authorization code first."; return; }
+      let code = raw;
+      if (/^https?:\/\//i.test(raw)) {
+        try {
+          const parsed = new URL(raw);
+          code = parsed.searchParams.get("code") || raw;
+        } catch (_) {}
+      }
       st.textContent = "Completing OAuth sign-in…";
       const r = await fetch("/api/agy/login/complete", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ callback_url: cb }),
+        body: JSON.stringify({ login_nonce: activeLoginNonce, code }),
       });
       const data = await r.json().catch(() => ({}));
       st.textContent = r.ok ? "✅ Signed in! Refreshing quota…" : ("Error: " + (data.error || r.status));

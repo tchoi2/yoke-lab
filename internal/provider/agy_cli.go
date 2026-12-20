@@ -85,9 +85,10 @@ var AgyBuiltinModels = []ModelSpec{
 // AgyCLIProvider executes YOKE model turns over headless `agy -p=` using the host's
 // Antigravity subscription OAuth credentials inside an ephemeral isolated HOME.
 type AgyCLIProvider struct {
-	BinaryFn      func() string
-	HostHomeDirFn func() string
-	EnabledFn     func() bool
+	BinaryFn       func() string
+	HostHomeDirFn  func() string
+	EnabledFn      func() bool
+	RunnerSocketFn func() string // optional isolated agy-runner Unix socket (/run/yoke-agy/<user>.sock)
 }
 
 func NewAgyCLIProvider(enabledFn func() bool) *AgyCLIProvider {
@@ -135,6 +136,9 @@ func (p *AgyCLIProvider) IsReady() (bool, string) {
 	}
 	if p.EnabledFn != nil && !p.EnabledFn() {
 		return false, "disabled (set agy_use_host_oauth = true)"
+	}
+	if sock := p.resolveRunnerSocket(); sock != "" {
+		return p.isRunnerReady(sock)
 	}
 	bin := p.resolveBinary()
 	if bin == "" {
@@ -258,6 +262,9 @@ func (p *AgyCLIProvider) GenerateStream(ctx context.Context, req GenerateRequest
 	ok, detail := p.IsReady()
 	if !ok {
 		return GenerateResult{}, fmt.Errorf("agy provider unavailable: %s", detail)
+	}
+	if sock := p.resolveRunnerSocket(); sock != "" {
+		return p.generateViaRunnerSocket(ctx, sock, req, cb)
 	}
 	bin := p.resolveBinary()
 	hostHome := p.resolveHostHome()

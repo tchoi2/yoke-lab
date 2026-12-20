@@ -57,3 +57,42 @@ All users and background bots share your Dual AMD Radeon AI PRO R9700 (`64 GiB` 
 | **`P2`** (Cyan) | **Michael & All Background/Cron Bots** | Runs immediately on the already-warm model (up to 8 parallel streams on `qwen3-moe` / `qwen3-coder`), and yields cleanly to any eligible `P0` or `P1` model switch. |
 
 *(Note: `qwen3.8-27b` and `qwen3.8-flash-next` serialize to 1 active stream at a time for RDNA4 stability, so an already-in-flight turn finishes before the next starts; `qwen3-moe` and `qwen3-coder` batch up to 8 streams in parallel with 0s wait.)*
+
+---
+
+## 4. Mode 1 (Airlock-Gated Headless `agy`) vs Mode 2 (Direct `agy/*`)
+
+| Aspect | Mode 1: `🔒 LOCAL + AIRLOCK` | Mode 2: `🌐 CLOUD AGY` |
+| :--- | :--- | :--- |
+| **Primary Brain** | Local Dual-R9700 (`local/*`); cloud models blocked (`HTTP 403`) | Direct `agy/*` (`agy/gemini-4-neon`, `agy/claude-sonnet-5-5`, `agy/claude-opus-5-5`, etc.) via your personal `agy-runner` socket |
+| **How Headless `agy` Runs** | Local model calls `ask_cloud_counsel` → Gate 1/2 deterministic PII scrub → **Gate 3 human Approve/Deny banner** → `lab-tools` calls `POST /run/yoke-agy/<user>.sock/airlock-turn` which spawns a **stateless, sandboxed `agy-1.6.1 --no-server --sandbox --disable-slash-commands`** in an empty `0700 /tmp` directory (deleted immediately after) | Direct `POST /run/yoke-agy/<user>.sock/turn` using your personal Google AI Ultra OAuth token (`15% 5h / 7.5% weekly` background guard + host `/agy/lease` concurrency cap) |
+| **Vault / File Access** | Local R9700 reads authorized vaults via `lab-tools` (`/mcp/vault`); headless `agy` has **zero** vault/transcript/home access (Linux kernel `EACCES`) | Cloud-safe workspaces & `research_datasets` only; W-2/1099/SSN/scanned uploads blocked pre-stage (`HTTP 422`) |
+| **Cross-Session Seal** | Two-way enclave seal blocks `cloud_agy ↔ local_only_airlock` inspection/messaging | Cannot inspect or message any `local_only_airlock` session |
+
+---
+
+## 5. Multi-User OS Isolation & Staging Operations (`:4000`)
+
+### Process & Account Isolation
+- **`webui-proxy` (`:4000`)**: Inherits WireGuard/10GbE-safe `mtu 1040`, `tso/gso/tx off`, and `fq` pacing; forwards to `yoke-gateway` (`:4001`, `iptables`-restricted to loopback + Docker bridge).
+- **`yoke-gateway` (`uid=yoke-gateway`)**: Authenticates browsers against `/etc/yoke-lab/users.json` (accepts both Argon2id and imported Open WebUI `$2b$12$` bcrypt hashes; accepts username or email), enforces `Origin == Host` + `X-Yoke-CSRF`, and routes each user strictly to their own `0660` Unix socket (`/run/yoke-lab/<user>/api.sock`).
+- **`yoke-lab@{tomas,lingnan,michael}`**: Dedicated unprivileged OS daemons (`NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `IPAddressDeny=any`, `IPAddressAllow=localhost`, `MemoryMax=2G`, zero TCP listeners, host shell/file tools disabled).
+- **`agy-runner@{tomas,lingnan}`**: Separate OS daemons (`MemoryMax=6G`, `TasksMax=512`, `SO_PEERCRED` allowlist) holding each user's private Google AI Ultra OAuth credentials and lease-only key (never a vault key). Michael has no `agy-runner` and no vault keys (`local_only = true`).
+
+### Day-to-Day Admin Commands (on `mrdelfin-lab`)
+```bash
+# 1. One-time OS user, key, systemd & config provisioning:
+sudo ~/repos/ai-lab/bin/setup-yoke-lab-users.sh
+
+# 2. Import existing Open WebUI passwords (zero password resets; or pass --interactive for fresh Argon2id):
+sudo ~/repos/ai-lab/bin/create-yoke-users.sh
+
+# 3. Rebuild & redeploy updated Go binaries + systemd units:
+sudo ~/repos/ai-lab/bin/deploy-yoke-lab.sh
+
+# 4. Link personal Google AI Ultra OAuth (CLI or via browser HUD '🔑 AI Ultra' modal):
+sudo -u agy-tomas HOME=/var/lib/yoke-agy/tomas/home /opt/yoke-lab/bin/agy-1.6.1 login --no-browser
+
+# 5. Verify all 10 live security & stability invariants:
+~/repos/ai-lab/airlock_mcp/.venv/bin/python ~/repos/ai-lab/bin/verify-lab-invariants.py
+```
