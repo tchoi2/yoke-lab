@@ -394,3 +394,216 @@ func sanitizeAgentDirName(agentID string) string {
 	sum := sha256.Sum256([]byte(id))
 	return sb.String() + "-" + hex.EncodeToString(sum[:6])
 }
+
+const (
+	relAgyCLIDir     = ".gemini/antigravity-cli"
+	oauthTokenFile   = "antigravity-oauth-token"
+	installIDFile    = "installation_id"
+	jetskiStateFile  = "jetski_state.pbtxt"
+	maxOAuthFileSize = 64 * 1024
+)
+
+// SeedIsolatedHomeOAuth symlink-safely copies the host user's Antigravity OAuth
+// session files (`antigravity-oauth-token`, and optional `installation_id` /
+// `jetski_state.pbtxt`) into `<isolatedHome>/.gemini/antigravity-cli/` with mode
+// 0600 so local headless `agy` runs can use personal/Workspace subscription quota
+// without exposing the rest of the host $HOME.
+func SeedIsolatedHomeOAuth(hostHomeDir, isolatedHome string) error {
+	cleanHost := cleanAbsPath(hostHomeDir)
+	if cleanHost == "" || cleanHost == "/" {
+		h, err := os.UserHomeDir()
+		if err != nil || strings.TrimSpace(h) == "" {
+			return fmt.Errorf("seed agy host oauth: resolve host home: %w", err)
+		}
+		cleanHost = cleanAbsPath(h)
+	}
+	cleanIso := cleanAbsPath(isolatedHome)
+	if cleanIso == "" || cleanIso == "/" || cleanIso == cleanHost {
+		return fmt.Errorf("seed agy host oauth: unsafe isolated home %q", isolatedHome)
+	}
+
+	srcDir := filepath.Join(cleanHost, filepath.FromSlash(relAgyCLIDir))
+	dstDir := filepath.Join(cleanIso, filepath.FromSlash(relAgyCLIDir))
+	if err := os.MkdirAll(dstDir, 0o700); err != nil {
+		return fmt.Errorf("seed agy host oauth: mkdir %q: %w", dstDir, err)
+	}
+
+	for _, entry := range []struct {
+		name     string
+		required bool
+	}{
+		{oauthTokenFile, true},
+		{installIDFile, false},
+		{jetskiStateFile, false},
+	} {
+		srcPath := filepath.Join(srcDir, entry.name)
+		data, err := readRegularNoSymlink(srcPath, maxOAuthFileSize)
+		if err != nil {
+			if os.IsNotExist(err) && !entry.required {
+				continue
+			}
+			return fmt.Errorf("seed agy host oauth (%s): %w", entry.name, err)
+		}
+		if entry.required && len(strings.TrimSpace(string(data))) == 0 {
+			return fmt.Errorf("seed agy host oauth: %s is empty", srcPath)
+		}
+		dstPath := filepath.Join(dstDir, entry.name)
+		if linfo, lerr := os.Lstat(dstPath); lerr == nil && linfo.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("seed agy host oauth: destination %q is a symlink", dstPath)
+		}
+		if err := os.WriteFile(dstPath, data, 0o600); err != nil {
+			return fmt.Errorf("seed agy host oauth: write %q: %w", dstPath, err)
+		}
+		_ = os.Chmod(dstPath, 0o600)
+	}
+	return nil
+}
+
+// SyncBackRefreshedOAuthToken atomically copies `<isolatedHome>/.gemini/antigravity-cli/antigravity-oauth-token`
+// back to `<hostHomeDir>/.gemini/antigravity-cli/antigravity-oauth-token` when `agy`
+// refreshed the OAuth token during a turn, so subsequent turns and interactive CLI
+// sessions do not see a stale refresh token.
+func SyncBackRefreshedOAuthToken(hostHomeDir, isolatedHome string) error {
+	cleanHost := cleanAbsPath(hostHomeDir)
+	if cleanHost == "" || cleanHost == "/" {
+		h, err := os.UserHomeDir()
+		if err != nil || strings.TrimSpace(h) == "" {
+			return err
+		}
+		cleanHost = cleanAbsPath(h)
+	}
+	cleanIso := cleanAbsPath(isolatedHome)
+	if cleanIso == "" || cleanIso == "/" || cleanIso == cleanHost {
+		return nil
+	}
+
+	isoTokPath := filepath.Join(cleanIso, filepath.FromSlash(relAgyCLIDir), oauthTokenFile)
+	newBytes, err := readRegularNoSymlink(isoTokPath, maxOAuthFileSize)
+	if err != nil || len(strings.TrimSpace(string(newBytes))) == 0 {
+		return nil
+	}
+
+	hostDir := filepath.Join(cleanHost, filepath.FromSlash(relAgyCLIDir))
+	hostTokPath := filepath.Join(hostDir, oauthTokenFile)
+	if linfo, lerr := os.Lstat(hostTokPath); lerr == nil && linfo.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("sync agy oauth token: host token %q is a symlink", hostTokPath)
+	}
+	if oldBytes, rerr := readRegularNoSymlink(hostTokPath, maxOAuthFileSize); rerr == nil && string(oldBytes) == string(newBytes) {
+		return nil
+	}
+
+	tmp, err := os.CreateTemp(hostDir, ".antigravity-oauth-token.tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(newBytes); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, hostTokPath); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func readRegularNoSymlink(p string, maxBytes int64) ([]byte, error) {
+	info, err := os.Lstat(p)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("refusing symlink %q", p)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("not a regular file %q", p)
+	}
+	if maxBytes > 0 && info.Size() > maxBytes {
+		return nil, fmt.Errorf("file %q exceeds %d bytes", p, maxBytes)
+	}
+	return os.ReadFile(p)
+}
+
+// NormalizeOAuthModelID translates YOKE / AgentSpec model shorthands (such as
+// "sonnet", "opus", "gemini-4-neon", or "agy/gemini-4-carbon") + effort into the
+// canonical Antigravity CLI model IDs accepted by first-party OAuth sessions.
+// Already-qualified Antigravity model IDs pass through unchanged.
+func NormalizeOAuthModelID(model, effort string) string {
+	m := strings.TrimSpace(model)
+	if lower := strings.ToLower(m); strings.HasPrefix(lower, "agy/") {
+		m = strings.TrimSpace(m[4:])
+	}
+	low := strings.ToLower(m)
+	eff := normalizeAgyEffortTier(effort)
+
+	clampLowMedHigh := func(def string) string {
+		switch eff {
+		case "low", "medium", "high":
+			return eff
+		case "xhigh":
+			return "high"
+		default:
+			return def
+		}
+	}
+	clampNeon := func(def string) string {
+		switch eff {
+		case "low", "medium", "high", "xhigh":
+			return eff
+		default:
+			return def
+		}
+	}
+
+	switch low {
+	case "", "neon", "gemini-4-neon":
+		return "gemini-4-neon-" + clampNeon("high")
+	case "carbon", "gemini-4-carbon":
+		return "gemini-4-carbon-" + clampLowMedHigh("high")
+	case "hydrogen", "gemini-4-hydrogen", "flash", "gemini-3.8-flash", "gemini-2.5-flash":
+		return "gemini-4-hydrogen-" + clampNeon("medium")
+	case "helium", "gemini-helium":
+		return "gemini-helium-" + clampNeon("high")
+	case "orchestrator-neon", "gemini-pro-orchestrator-neon":
+		return "gemini-pro-orchestrator-neon"
+	case "orchestrator", "orchestrator-carbon", "gemini-pro-orchestrator":
+		return "gemini-pro-orchestrator"
+	case "sonnet", "claude-sonnet", "claude-sonnet-4-6", "anthropic/claude-sonnet-4-6", "claude-sonnet-5-5":
+		return "claude-sonnet-5-5-" + clampLowMedHigh("high")
+	case "opus", "claude-opus", "claude-opus-4-6", "anthropic/claude-opus-4-6", "claude-opus-5-5":
+		return "claude-opus-5-5-" + clampLowMedHigh("high")
+	case "gemini-3.1-pro", "gemini-2.5-pro":
+		return "gemini-4-neon-" + clampNeon("high")
+	default:
+		return m
+	}
+}
+
+func normalizeAgyEffortTier(effort string) string {
+	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "minimal", "none", "low":
+		return "low"
+	case "med", "medium":
+		return "medium"
+	case "high":
+		return "high"
+	case "xhigh", "extra", "max":
+		return "xhigh"
+	default:
+		return ""
+	}
+}

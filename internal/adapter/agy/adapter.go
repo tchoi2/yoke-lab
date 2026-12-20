@@ -105,7 +105,14 @@ type Config struct {
 	// placeholders under DataDir so daemon startup and pre-turn scans safely
 	// clean up unchanged leftovers after a hard crash.
 	PlaceholderLedger *workspace.PlaceholderLedger
-	Now               func() time.Time
+	// UseHostOAuth enables seeding the host user's Antigravity CLI OAuth token
+	// (`~/.gemini/antigravity-cli/antigravity-oauth-token`) into each agent's
+	// isolated HOME on local runs when no AGY_LLM_GATEWAY_URL is configured, and
+	// syncing refreshed tokens back after each turn.
+	UseHostOAuth bool
+	// HostHomeDir optionally overrides os.UserHomeDir() when UseHostOAuth is true.
+	HostHomeDir string
+	Now         func() time.Time
 
 	// GatewayCredential resolves the Zone 1 model key that the local egress broker
 	// gateway swaps in for the in-jail placeholder, from the [[providers]] entry
@@ -854,6 +861,14 @@ func (a *Adapter) RunTask(ctx context.Context, req adapter.RunTaskReq, sink adap
 		if werr := WipeIsolatedHomeAllowlist(isoHome, pinnedConvID); werr != nil {
 			return adapter.TaskOutcome{Status: adapter.TaskFailed, TurnSeq: turnSeq, NativeSessionID: pinnedConvID, Error: werr.Error()}, werr
 		}
+		if a.shouldUseHostOAuth(transport, pol.Env) {
+			if oerr := SeedIsolatedHomeOAuth(a.cfg.HostHomeDir, isoHome); oerr != nil {
+				return adapter.TaskOutcome{Status: adapter.TaskFailed, TurnSeq: turnSeq, NativeSessionID: pinnedConvID, Error: oerr.Error()}, oerr
+			}
+			defer func() {
+				_ = SyncBackRefreshedOAuthToken(a.cfg.HostHomeDir, isoHome)
+			}()
+		}
 		if pinnedConvID != "" {
 			dbPath, derr := ConversationDBPath(isoHome, pinnedConvID)
 			if derr != nil {
@@ -891,7 +906,11 @@ func (a *Adapter) RunTask(ctx context.Context, req adapter.RunTaskReq, sink adap
 	}
 
 	// Build agy launch arguments (always launching with --agent <agentName>).
-	args := BuildHeadlessArgsForVersion(pol, pinnedConvID, settingsPath, agentName, verifiedVersion)
+	launchPol := pol
+	if a.shouldUseHostOAuth(transport, pol.Env) {
+		launchPol.Model = NormalizeOAuthModelID(pol.Model, pol.Env["YOKE_EFFORT"])
+	}
+	args := BuildHeadlessArgsForVersion(launchPol, pinnedConvID, settingsPath, agentName, verifiedVersion)
 
 	// Build process env (never mutating pol.Env).
 	procEnv := make(map[string]string, len(pol.Env)+8)
@@ -1803,6 +1822,22 @@ func (a *Adapter) Fork(_ context.Context, _ adapter.ForkReq) (adapter.ForkResp, 
 // BuildHeadlessArgs constructs the CLI argv (excluding binary) for a single agy turn.
 func BuildHeadlessArgs(pol adapter.PolicyProfile, pinnedConvID, settingsPath string) []string {
 	return BuildHeadlessArgsWithAgent(pol, pinnedConvID, settingsPath, "")
+}
+
+func (a *Adapter) shouldUseHostOAuth(transport adapter.HarnessTransport, polEnv map[string]string) bool {
+	if a == nil || !a.cfg.UseHostOAuth {
+		return false
+	}
+	if transport != nil && transport.IsRemote() {
+		return false
+	}
+	if strings.TrimSpace(polEnv["AGY_LLM_GATEWAY_URL"]) != "" {
+		return false
+	}
+	if strings.TrimSpace(os.Getenv("AGY_LLM_GATEWAY_URL")) != "" {
+		return false
+	}
+	return true
 }
 
 // BuildHeadlessArgsWithAgent constructs the CLI argv (excluding binary) for a

@@ -1121,6 +1121,7 @@ func cmdServe(args []string) error {
 		Sandbox:           activeSandbox,
 		HomeRootDir:       filepath.Join(cfg.DataDir, "agy-homes"),
 		PlaceholderLedger: placeholderLedger,
+		UseHostOAuth:      cfg.AgyUseHostOAuth,
 		// Zone 1 model key for the local jail's broker gateway, from the
 		// [[providers]] entry matching the upstream and the wire protocol's kind;
 		// the jail itself only ever sees the placeholder. Re-read per launch so
@@ -1206,11 +1207,14 @@ func cmdServe(args []string) error {
 		if specRef == "" {
 			specRef = "worker"
 		}
-		senderPrincipal := ""
-		if pid := strings.TrimSpace(req.ParentID); pid != "" {
-			senderPrincipal = "agent:" + pid
+		senderPrincipal := strings.TrimSpace(req.SenderPrincipal)
+		if senderPrincipal == "" {
+			if pid := strings.TrimSpace(req.ParentID); pid != "" {
+				senderPrincipal = "agent:" + pid
+			}
 		}
 		res, err := orch.SpawnManagedAgent(ctx, orchestrator.SpawnRequest{
+			ID:              req.ID,
 			Name:            req.Title,
 			SpecRef:         specRef,
 			Harness:         req.Harness,
@@ -1218,6 +1222,7 @@ func cmdServe(args []string) error {
 			WorkDir:         req.Cwd,
 			BudgetUSD:       req.BudgetUSD,
 			Prompt:          req.Prompt,
+			OwnerPrincipal:  req.OwnerPrincipal,
 			SenderID:        req.ParentID,
 			SenderPrincipal: senderPrincipal,
 		})

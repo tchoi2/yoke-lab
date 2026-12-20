@@ -195,6 +195,14 @@ func (a *Adapter) prepareJailedLaunch(
 	if err != nil {
 		return nil, err
 	}
+	if gw.brokerConfig == nil && a.cfg.UseHostOAuth {
+		for _, d := range []string{"*.googleapis.com", "*.google.com", "antigravity.google"} {
+			if !seenDomain[strings.ToLower(d)] {
+				seenDomain[strings.ToLower(d)] = true
+				allowDomains = append(allowDomains, d)
+			}
+		}
+	}
 
 	brokerSock := filepath.Join(jailTmpDir, "broker.sock")
 	eb, err := broker.StartEgressBroker(broker.Config{

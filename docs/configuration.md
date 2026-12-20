@@ -82,6 +82,8 @@ Configure the client-side token for `--server` / `YOKE_SERVER` calls in any of f
 | OpenAI key / base | `openai_api_key` / `openai_base_url` | `OPENAI_API_KEY` | — | — / `https://api.openai.com/v1` |
 | Anthropic key / base | `anthropic_api_key` / `anthropic_base_url` | `ANTHROPIC_API_KEY` | — | — / `https://api.anthropic.com` |
 | Local (OpenAI-compatible) key / base | `local_api_key` / `local_base_url` | `LOCAL_API_KEY` | — | `local-ai-lab` / `http://127.0.0.1:8000/v1` |
+| Headless `agy` local OAuth | `agy_use_host_oauth` | `YOKE_AGY_USE_HOST_OAUTH` | — | `false` (when `true`, seeds `~/.gemini/antigravity-cli/antigravity-oauth-token` into local `agy` isolated homes and enables `agy/*` subscription models) |
+| Default worker harness | `default_worker_harness` | `YOKE_DEFAULT_WORKER_HARNESS` | — | `""` (`"yoke"` native loop; set `"agy"` to route `session_create` workers to headless `agy` by default) |
 | Extra providers | `[[providers]]`: `name`, `kind` (`gemini\|openai\|anthropic`), `base_url`, `api_key` or `api_key_env`, `auth` (`"bearer"` for gemini kinds). A non-empty `api_key_env` name is blocked from every harness launch, jailed or not, so a standard name such as `ANTHROPIC_API_KEY` is also stripped from unjailed harnesses (see [security.md](security.md)) | - | - | none |
 | Extra models | `[[models]]`: `id`, `provider`, `label`, `context_window`, `default_max_output`, `efforts`, `default_effort` | — | — | built-in list (`yoke models`) |
 

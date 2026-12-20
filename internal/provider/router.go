@@ -169,6 +169,7 @@ type RouterProvider struct {
 	local   *OpenAIProvider
 	openai  *OpenAIProvider
 	anth    *AnthropicProvider
+	agy     *AgyCLIProvider
 	nowFn   func() time.Time
 
 	mu              sync.Mutex
@@ -209,6 +210,9 @@ func NewRouter(cfg config.Config) *RouterProvider {
 		customCache:    make(map[string]cachedDiscovery),
 		customInFlight: make(map[string]chan struct{}),
 	}
+	r.agy = NewAgyCLIProvider(func() bool {
+		return r.liveConfig().AgyUseHostOAuth || r.initCfg.AgyUseHostOAuth
+	})
 	for _, pc := range cfg.Providers {
 		r.getOrCreateCustomDriver(pc)
 	}
@@ -592,6 +596,21 @@ func (r *RouterProvider) CatalogModels() []ModelSpec {
 		out = append(out, m)
 	}
 
+	// 3.5. Subscription-backed headless Antigravity CLI (agy/*) models when enabled
+	if cfg.AgyUseHostOAuth || r.initCfg.AgyUseHostOAuth {
+		agyReady, _ := r.agy.IsReady()
+		for _, am := range AgyBuiltinModels {
+			key := strings.ToLower(am.ID)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			m := am
+			m.Available = agyReady
+			out = append(out, m)
+		}
+	}
+
 	// 4. Built-in Gemini, Anthropic, OpenAI (and fallback Local) catalog
 	for _, bm := range BuiltinModels {
 		if bm.Provider == "local" && localOK {
@@ -669,6 +688,16 @@ func (r *RouterProvider) ProviderStatuses() []ProviderStatus {
 			BaseURL:    cfg.OpenAIBase,
 			Configured: cfg.OpenAIAPIKey != "" || r.initCfg.OpenAIAPIKey != "",
 		},
+	}
+	if cfg.AgyUseHostOAuth || r.initCfg.AgyUseHostOAuth {
+		agyOK, agyDetail := r.agy.IsReady()
+		statuses = append(statuses, ProviderStatus{
+			Name:       "agy",
+			Kind:       "agy",
+			BaseURL:    "agy://oauth",
+			Configured: agyOK,
+			Detail:     agyDetail,
+		})
 	}
 	for _, cp := range cfg.Providers {
 		name := strings.ToLower(strings.TrimSpace(cp.Name))
@@ -755,6 +784,10 @@ func (r *RouterProvider) PreferredModel(configured string) string {
 		}
 	case "local":
 		return configured
+	case "agy":
+		if ok, _ := r.agy.IsReady(); ok {
+			return configured
+		}
 	default:
 		ready, exists := r.isCustomProviderReady(cfg, provName)
 		if ready || !exists {
@@ -765,6 +798,9 @@ func (r *RouterProvider) PreferredModel(configured string) string {
 	// Configured provider has no API key yet — pick the best available live provider!
 	if localSpecs, localOK := r.probeLocalModels(); localOK && len(localSpecs) > 0 {
 		return localSpecs[0].ID // Loaded local GPU model comes first (e.g. local/qwen3.8-27b ●)!
+	}
+	if ok, _ := r.agy.IsReady(); ok {
+		return "agy/gemini-4-neon"
 	}
 	if hasGemini {
 		return "gemini-4-neon"
@@ -812,6 +848,8 @@ func (r *RouterProvider) resolveDriver(model string) Provider {
 		switch provName {
 		case "local":
 			return r.local
+		case "agy":
+			return r.agy
 		case "anthropic":
 			return r.anth
 		case "openai":
@@ -828,6 +866,8 @@ func (r *RouterProvider) resolveDriver(model string) Provider {
 	switch provName {
 	case "local":
 		return r.local
+	case "agy":
+		return r.agy
 	case "anthropic":
 		return r.anth
 	case "openai":

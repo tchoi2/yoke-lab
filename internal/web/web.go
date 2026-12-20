@@ -29,6 +29,7 @@ import (
 	"github.com/tchoi2/yoke/internal/sessionmanager"
 	"github.com/tchoi2/yoke/internal/store"
 	"github.com/tchoi2/yoke/internal/templates"
+	"github.com/tchoi2/yoke/internal/tools"
 )
 
 //go:embed templates/*.html static/*
@@ -880,6 +881,8 @@ func formatProviderGroupLabel(prov string, count int) string {
 		base = "Anthropic"
 	case "local":
 		base = "Local"
+	case "agy":
+		base = "Antigravity CLI"
 	default:
 		var b strings.Builder
 		b.Grow(len(key))
@@ -1742,6 +1745,24 @@ func (s *Server) handleUICreate(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = r.ParseForm()
 	isBot := r.FormValue("is_bot") == "1"
+	harness := strings.ToLower(strings.TrimSpace(r.FormValue("harness")))
+	if !isBot && harness != "" && harness != "yoke" && harness != "native" {
+		resp, err := s.mgr.SpawnManagedWorker(r.Context(), tools.CrossHarnessWorkerReq{
+			ID:              strings.TrimSpace(r.FormValue("id")),
+			Title:           strings.TrimSpace(r.FormValue("title")),
+			Cwd:             strings.TrimSpace(r.FormValue("cwd")),
+			Prompt:          strings.TrimSpace(r.FormValue("prompt")),
+			Harness:         harness,
+			OwnerPrincipal:  p.EffectiveOwner(),
+			SenderPrincipal: p.String(),
+		})
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		http.Redirect(w, r, "/?agent="+resp.AgentID, http.StatusSeeOther)
+		return
+	}
 	req := sessionmanager.CreateSessionReq{
 		ID:               strings.TrimSpace(r.FormValue("id")),
 		Title:            strings.TrimSpace(r.FormValue("title")),

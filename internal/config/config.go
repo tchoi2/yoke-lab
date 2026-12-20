@@ -115,6 +115,10 @@ type Config struct {
 	Providers       []ProviderConfig `toml:"providers"`
 	Models          []ModelConfig    `toml:"models"`
 
+	// Headless Antigravity CLI (agy) local OAuth & worker harness flexibility
+	AgyUseHostOAuth      bool   `toml:"agy_use_host_oauth"`     // seed ~/.gemini/antigravity-cli OAuth token for local agy runs & enable agy/* models
+	DefaultWorkerHarness string `toml:"default_worker_harness"` // "" | "yoke" | "agy" (default harness when session_create omits harness)
+
 	// Prompt, Compaction & Lifecycle Defaults
 	ReloadPrompt          bool   `toml:"reload_prompt"`
 	MemoryFile            string `toml:"memory_file"`
@@ -433,6 +437,12 @@ func Load(path string) (Config, error) {
 	}
 	if v := os.Getenv("LOCAL_API_KEY"); v != "" {
 		cfg.LocalAPIKey = v
+	}
+	if v := strings.ToLower(strings.TrimSpace(os.Getenv("YOKE_AGY_USE_HOST_OAUTH"))); v != "" {
+		cfg.AgyUseHostOAuth = v == "1" || v == "true" || v == "yes"
+	}
+	if v := strings.TrimSpace(os.Getenv("YOKE_DEFAULT_WORKER_HARNESS")); v != "" {
+		cfg.DefaultWorkerHarness = v
 	}
 	for i := range cfg.Providers {
 		p := &cfg.Providers[i]

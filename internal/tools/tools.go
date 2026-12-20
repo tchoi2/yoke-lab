@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/tchoi2/yoke/internal/agentproc"
+	"github.com/tchoi2/yoke/internal/config"
 	"github.com/tchoi2/yoke/internal/executor"
 	"github.com/tchoi2/yoke/internal/provider"
 	"github.com/tchoi2/yoke/internal/sandbox"
@@ -31,13 +32,16 @@ type SubagentRunner interface {
 
 // CrossHarnessWorkerReq describes a cross-harness managed worker delegation request.
 type CrossHarnessWorkerReq struct {
-	ParentID  string
-	Title     string
-	Cwd       string
-	Prompt    string
-	Harness   string
-	SpecRef   string
-	BudgetUSD float64
+	ID              string
+	ParentID        string
+	Title           string
+	Cwd             string
+	Prompt          string
+	Harness         string
+	SpecRef         string
+	BudgetUSD       float64
+	OwnerPrincipal  string
+	SenderPrincipal string
 }
 
 // CrossHarnessWorkerResp describes a managed worker spawned by CrossHarnessController.
@@ -1167,7 +1171,20 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 		if args.Cwd != "" {
 			targetCwd = r.resolvePath(args.Cwd)
 		}
-		if strings.TrimSpace(args.Harness) != "" || strings.TrimSpace(args.SpecRef) != "" {
+		harness := strings.TrimSpace(args.Harness)
+		specRef := strings.TrimSpace(args.SpecRef)
+		if harness == "" && specRef == "" && args.Template == "" {
+			if liveCfg, cerr := config.Load(""); cerr == nil {
+				defH := strings.ToLower(strings.TrimSpace(liveCfg.DefaultWorkerHarness))
+				if defH != "" && defH != "yoke" && defH != "native" && defH != "yoke-native" {
+					harness = defH
+				}
+			}
+		}
+		if strings.EqualFold(harness, "yoke") || strings.EqualFold(harness, "native") {
+			harness = ""
+		}
+		if harness != "" || specRef != "" {
 			chc, ok := r.Sessions.(CrossHarnessController)
 			if !ok {
 				return ExecOutput{}, errors.New("cross-harness delegation requires an active orchestrator")
@@ -1177,8 +1194,8 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 				Title:     args.Title,
 				Cwd:       targetCwd,
 				Prompt:    args.Prompt,
-				Harness:   strings.TrimSpace(args.Harness),
-				SpecRef:   strings.TrimSpace(args.SpecRef),
+				Harness:   harness,
+				SpecRef:   specRef,
 				BudgetUSD: args.BudgetUSD,
 			})
 			if err != nil {

@@ -1823,6 +1823,10 @@
         <input class="field-input" name="title" placeholder="Session title (e.g. Refactor API)" required />
         <input class="field-input" name="id" placeholder="Optional ID slug" />
         <input class="field-input" name="cwd" placeholder="Working directory" value="{{.DefaultCwd}}" />
+        <select class="field-input" name="harness" title="Execution harness">
+          <option value="yoke" selected>Harness: YOKE Native (API / Local / AGY model)</option>
+          <option value="agy">Harness: Headless AGY Worker (Managed Agent)</option>
+        </select>
         <div class="field-grid">
           <select class="field-input" name="model">
             {{range .ModelGroups}}
