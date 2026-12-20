@@ -6147,6 +6147,13 @@
 {{end}}
 
 {{define "sessions_partial"}}
+  {{if .Groups.Pinned}}
+    <div class="nav-group-title"><span>Pinned</span><span>{{len .Groups.Pinned}}</span></div>
+    {{range .Groups.Pinned}}
+      {{template "session_item" (dictRow . $.ActiveID $.ShowArchived)}}
+    {{end}}
+  {{end}}
+
   {{if .ManagedAgents}}
     <div class="nav-group-title"><span>Managed Agents</span><span>{{len .ManagedAgents}}</span></div>
     {{range .ManagedAgents}}
@@ -6181,13 +6188,6 @@
           <span>&bull; {{.Harness}}</span>
         </div>
       </a>
-    {{end}}
-  {{end}}
-
-  {{if .Groups.Pinned}}
-    <div class="nav-group-title"><span>Pinned</span><span>{{len .Groups.Pinned}}</span></div>
-    {{range .Groups.Pinned}}
-      {{template "session_item" (dictRow . $.ActiveID $.ShowArchived)}}
     {{end}}
   {{end}}
 
