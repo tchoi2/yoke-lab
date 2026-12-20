@@ -102,6 +102,11 @@ type Registry struct {
 	Executor          executor.WorkspaceExecutor // Optional Contract C2 remote executor; when non-nil, OS tools execute strictly through Executor.
 	PermissionPrompt  func(ctx context.Context, toolName string, args json.RawMessage) (allow bool, reason string, err error)
 
+	// yoke-lab Vault MCP & two-way sealed enclave hooks
+	VaultMCP           *VaultMCPClient
+	SessionEgress      string
+	CheckEnclaveAccess func(targetSessionID string) error
+
 	mu              sync.Mutex
 	readHashes      map[string]string
 	hasModelHint    bool
@@ -663,6 +668,12 @@ func (r *Registry) Specs() []provider.ToolSpec {
 		}
 	}
 
+	if r.VaultMCP != nil {
+		if mcpSpecs, err := r.VaultMCP.ListTools(context.Background()); err == nil && len(mcpSpecs) > 0 {
+			specs = append(specs, mcpSpecs...)
+		}
+	}
+
 	if len(r.AllowedTools) == 0 && len(r.DisallowedTools) == 0 {
 		return specs
 	}
@@ -1163,6 +1174,12 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 		if err := json.Unmarshal(rawArgs, &args); err != nil || args.Prompt == "" {
 			return ExecOutput{}, errors.New("session_create requires 'title' and 'prompt'")
 		}
+		if r.SessionEgress == store.EngineClassLocalOnlyAirlock {
+			h := strings.ToLower(strings.TrimSpace(args.Harness))
+			if (h != "" && h != "yoke" && h != "native") || (strings.TrimSpace(args.Model) != "" && !store.IsLocalModelID(args.Model)) {
+				return ExecOutput{}, errors.New("sealed local_only_airlock sessions cannot spawn cloud workers; use ask_cloud_counsel (3-Gate Privacy Airlock)")
+			}
+		}
 		wt := true
 		if args.Worktree != nil {
 			wt = *args.Worktree
@@ -1228,6 +1245,11 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 		if err := json.Unmarshal(rawArgs, &args); err != nil || args.SessionID == "" || args.Message == "" {
 			return ExecOutput{}, errors.New("session_send requires 'session_id' and 'message'")
 		}
+		if r.CheckEnclaveAccess != nil {
+			if err := r.CheckEnclaveAccess(args.SessionID); err != nil {
+				return ExecOutput{}, err
+			}
+		}
 		mode := store.DeliveryFollowUp
 		if args.Mode == string(store.DeliverySteer) {
 			mode = store.DeliverySteer
@@ -1254,6 +1276,11 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 		if err := json.Unmarshal(rawArgs, &args); err != nil || args.SessionID == "" || args.Message == "" {
 			return ExecOutput{}, errors.New("session_message requires 'session_id' and 'message'")
 		}
+		if r.CheckEnclaveAccess != nil {
+			if err := r.CheckEnclaveAccess(args.SessionID); err != nil {
+				return ExecOutput{}, err
+			}
+		}
 		mode := store.DeliveryPark
 		if args.Steer {
 			mode = store.DeliverySteer
@@ -1276,6 +1303,11 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 		}
 		if err := json.Unmarshal(rawArgs, &args); err != nil || args.SessionID == "" || args.Message == "" {
 			return ExecOutput{}, errors.New("session_followup requires 'session_id' and 'message'")
+		}
+		if r.CheckEnclaveAccess != nil {
+			if err := r.CheckEnclaveAccess(args.SessionID); err != nil {
+				return ExecOutput{}, err
+			}
 		}
 		if err := r.Sessions.SendToSession(ctx, r.SessionID, args.SessionID, args.Message, store.DeliveryFollowUp); err != nil {
 			return ExecOutput{}, err
@@ -1307,6 +1339,11 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 		if err := json.Unmarshal(rawArgs, &args); err != nil || args.SessionID == "" {
 			return ExecOutput{}, fmt.Errorf("%s requires 'session_id'", name)
 		}
+		if r.CheckEnclaveAccess != nil {
+			if err := r.CheckEnclaveAccess(args.SessionID); err != nil {
+				return ExecOutput{}, err
+			}
+		}
 		if args.TailMessages <= 0 {
 			args.TailMessages = 5
 		}
@@ -1335,6 +1372,11 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 		if err := json.Unmarshal(rawArgs, &args); err != nil || args.SessionID == "" {
 			return ExecOutput{}, fmt.Errorf("%s requires 'session_id'", name)
 		}
+		if r.CheckEnclaveAccess != nil {
+			if err := r.CheckEnclaveAccess(args.SessionID); err != nil {
+				return ExecOutput{}, err
+			}
+		}
 		if err := r.Sessions.CancelSessionRun(ctx, r.SessionID, args.SessionID); err != nil {
 			return ExecOutput{}, err
 		}
@@ -1359,6 +1401,9 @@ func (r *Registry) executeInner(ctx context.Context, callID, name string, rawArg
 		return ExecOutput{OutputText: fmt.Sprintf("Archived settled session %s", args.SessionID)}, nil
 
 	default:
+		if r.VaultMCP != nil && r.VaultMCP.HasTool(ctx, name) {
+			return r.VaultMCP.CallTool(ctx, name, rawArgs)
+		}
 		return ExecOutput{}, fmt.Errorf("unknown tool %q", name)
 	}
 }

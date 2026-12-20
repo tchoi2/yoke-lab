@@ -43,6 +43,9 @@ func (s *Server) deriveRequestPrincipal(r *http.Request) authz.Principal {
 		return authz.Agent(agentID, owner, reason)
 	}
 	if peer.Transport == "unix" && peer.HasPeerCred && peer.UID >= 0 {
+		if gwUID := s.TrustedGatewayUID(); gwUID >= 0 && peer.UID == gwUID {
+			return authz.LocalUID(os.Getuid())
+		}
 		return authz.LocalUID(peer.UID)
 	}
 	// Single-user mode: TCP bearer and loopback/trusted TCP map to the daemon's local UID.

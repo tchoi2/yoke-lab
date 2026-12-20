@@ -64,6 +64,8 @@ type CreateSessionReq struct {
 	CompactMode            string            `json:"compact_mode,omitempty"`
 	CompactTokens          int               `json:"compact_tokens,omitempty"`
 	CompactPercent         int               `json:"compact_percent,omitempty"`
+	VaultIDs               []string          `json:"vault_ids,omitempty"`
+	EngineClass            string            `json:"engine_class,omitempty"`
 	OwnerPrincipal         string            `json:"-"` // server-derived only
 	Visibility             string            `json:"visibility,omitempty"`
 	SenderPrincipal        string            `json:"-"` // server-derived only
@@ -90,9 +92,11 @@ type SessionConfigPatch struct {
 	MaxToolRounds      *int    `json:"max_tool_rounds,omitempty"`
 	ProviderTimeoutSec *int    `json:"provider_timeout_sec,omitempty"`
 	MaxOutputTokens    *int    `json:"max_output_tokens,omitempty"`
-	MaxDepth           *int    `json:"max_depth,omitempty"`
-	MaxAgents          *int    `json:"max_agents,omitempty"`
-	MaxLeafTools       *int    `json:"max_leaf_tools,omitempty"`
+	MaxDepth           *int      `json:"max_depth,omitempty"`
+	MaxAgents          *int      `json:"max_agents,omitempty"`
+	MaxLeafTools       *int      `json:"max_leaf_tools,omitempty"`
+	VaultIDs           *[]string `json:"vault_ids,omitempty"`
+	EngineClass        *string   `json:"engine_class,omitempty"`
 }
 
 // SandboxDriverStatus summarizes one configured remote sandbox driver's lazy
@@ -1143,20 +1147,53 @@ func (m *Manager) CreateSession(req CreateSessionReq, fromAgentAPI bool) (store.
 
 	catalog := m.CatalogModels()
 	parentModel, parentEffort := "", ""
+	parentEngineClass := ""
+	var parentVaultIDs []string
 	if req.ParentSessionID != "" {
-		m.mu.Lock()
-		pAct, ok := m.actors[req.ParentSessionID]
-		m.mu.Unlock()
-		if ok {
-			if psc, perr := pAct.store.GetSessionConfig(); perr == nil {
-				parentModel = psc.Model
-				parentEffort = psc.Effort
-			}
+		if psc, perr := m.GetSessionConfig(req.ParentSessionID); perr == nil {
+			parentModel = psc.Model
+			parentEffort = psc.Effort
+			parentEngineClass = psc.EngineClass
+			parentVaultIDs = psc.VaultIDs
 		}
 		if parentModel == "" {
 			if pRow, perr := m.daemon.GetSessionIndex(req.ParentSessionID); perr == nil {
 				parentModel = pRow.Model
 				parentEffort = pRow.Effort
+			}
+		}
+	}
+
+	vaultIDs := store.NormalizeVaultIDs(req.VaultIDs)
+	engineClass := strings.ToLower(strings.TrimSpace(req.EngineClass))
+	if parentEngineClass == store.EngineClassLocalOnlyAirlock {
+		// Child sessions spawned from a local_only_airlock enclave MUST remain sealed inside the enclave.
+		if engineClass != "" && engineClass != store.EngineClassLocalOnlyAirlock {
+			return store.SessionMeta{}, fmt.Errorf("%w: child of local_only_airlock session cannot downgrade engine_class to %q", store.ErrPolicyViolation, engineClass)
+		}
+		engineClass = store.EngineClassLocalOnlyAirlock
+		if len(vaultIDs) == 0 && len(parentVaultIDs) > 0 {
+			vaultIDs = append([]string(nil), parentVaultIDs...)
+		}
+	}
+	if m.cfg.AILab.Enabled {
+		if len(vaultIDs) > 0 {
+			if err := m.validateAllowedVaults(vaultIDs); err != nil {
+				return store.SessionMeta{}, err
+			}
+			if engineClass == "" {
+				engineClass = store.EngineClassLocalOnlyAirlock
+			}
+			if engineClass == store.EngineClassCloudAgy {
+				return store.SessionMeta{}, fmt.Errorf("%w: vault-bound sessions cannot use engine_class %q; use local_only_airlock or local_default", store.ErrPolicyViolation, engineClass)
+			}
+		}
+		if m.cfg.AILab.LocalOnly {
+			if engineClass == store.EngineClassCloudAgy {
+				return store.SessionMeta{}, fmt.Errorf("%w: cloud_agy engine_class is disabled for this local-only account", store.ErrPolicyViolation)
+			}
+			if engineClass == "" {
+				engineClass = store.EngineClassLocalDefault
 			}
 		}
 	}
@@ -1168,6 +1205,9 @@ func (m *Manager) CreateSession(req CreateSessionReq, fromAgentAPI bool) (store.
 		} else {
 			model = m.preferredDefaultModel()
 		}
+		if (engineClass == store.EngineClassLocalOnlyAirlock || m.cfg.AILab.LocalOnly) && !store.IsLocalModelID(model) {
+			model = m.preferredLocalModel(catalog)
+		}
 	} else {
 		model = provider.ResolveModelID(model, catalog)
 		if fromAgentAPI {
@@ -1176,6 +1216,11 @@ func (m *Manager) CreateSession(req CreateSessionReq, fromAgentAPI bool) (store.
 					return store.SessionMeta{}, fmt.Errorf("cannot create session with model %q: %s API key is not configured yet (add via Web UI 🔑 Add API Keys or `yoke setup`)", model, strings.ToUpper(spec.Provider))
 				}
 			}
+		}
+	}
+	if m.cfg.AILab.Enabled || engineClass != "" {
+		if err := store.ValidateModelForEngineClass(engineClass, model, m.cfg.AILab.LocalOnly); err != nil {
+			return store.SessionMeta{}, err
 		}
 	}
 
@@ -1245,6 +1290,8 @@ func (m *Manager) CreateSession(req CreateSessionReq, fromAgentAPI bool) (store.
 	if req.MaxOutputTokens > 0 {
 		scfg.MaxOutputTokens = req.MaxOutputTokens
 	}
+	scfg.VaultIDs = vaultIDs
+	scfg.EngineClass = engineClass
 	scfg.Normalize()
 
 	wtPath, wtBranch := strings.TrimSpace(req.ExistingWorktreePath), strings.TrimSpace(req.ExistingWorktreeBranch)
@@ -1850,7 +1897,8 @@ func (m *Manager) UpdateSessionConfig(sessionID string, patch SessionConfigPatch
 		return store.SessionConfig{}, err
 	}
 	catalog := m.CatalogModels()
-	cur, _ := act.store.GetSessionConfig()
+	existing, _ := act.store.GetSessionConfig()
+	cur := existing
 	if patch.Model != nil && strings.TrimSpace(*patch.Model) != "" {
 		cur.Model = provider.ResolveModelID(strings.TrimSpace(*patch.Model), catalog)
 	}
@@ -1858,6 +1906,20 @@ func (m *Manager) UpdateSessionConfig(sessionID string, patch SessionConfigPatch
 		cur.Effort = provider.NormalizeEffort(cur.Model, *patch.Effort, catalog)
 	} else {
 		cur.Effort = provider.NormalizeEffort(cur.Model, cur.Effort, catalog)
+	}
+	if patch.EngineClass != nil {
+		cur.EngineClass = strings.ToLower(strings.TrimSpace(*patch.EngineClass))
+	}
+	if patch.VaultIDs != nil {
+		cur.VaultIDs = store.NormalizeVaultIDs(*patch.VaultIDs)
+	}
+	if err := store.ValidateImmutableVaultBinding(existing, cur); err != nil {
+		return store.SessionConfig{}, err
+	}
+	if m.cfg.AILab.Enabled || cur.EngineClass != "" {
+		if err := store.ValidateModelForEngineClass(cur.EngineClass, cur.Model, m.cfg.AILab.LocalOnly); err != nil {
+			return store.SessionConfig{}, err
+		}
 	}
 	if patch.CompactMode != nil {
 		cur.CompactMode = *patch.CompactMode

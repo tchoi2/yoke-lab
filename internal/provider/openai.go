@@ -584,6 +584,27 @@ func (p *OpenAIProvider) GenerateStream(ctx context.Context, req GenerateRequest
 		}
 	}
 
+	anyRequestImage := false
+	for _, m := range msgs {
+		if parts, ok := m.Content.([]map[string]any); ok {
+			for _, pt := range parts {
+				if pt["type"] == "image_url" {
+					anyRequestImage = true
+					break
+				}
+			}
+		}
+		if anyRequestImage {
+			break
+		}
+	}
+
+	// Vision guard: text-only `qwen3-coder` has no vision tower and returns HTTP 400 on image_url.
+	// Auto-route image turns to vision-capable `qwen3-moe` so transcripts are never poisoned.
+	if p.isLocal && anyRequestImage && strings.Contains(strings.ToLower(wireModel), "coder") {
+		wireModel = "qwen3-moe"
+	}
+
 	payload := map[string]any{
 		"model":          wireModel,
 		"messages":       msgs,
@@ -596,8 +617,35 @@ func (p *OpenAIProvider) GenerateStream(ctx context.Context, req GenerateRequest
 		if maxOut <= 0 || maxOut > 16_384 {
 			maxOut = 16_384
 		}
-		enableThink := req.Effort != "minimal" && req.Effort != "none"
-		payload["chat_template_kwargs"] = map[string]any{"enable_thinking": enableThink}
+		eff := strings.ToLower(strings.TrimSpace(req.Effort))
+		enableThink := eff != "off" && eff != "minimal" && eff != "none"
+		lowM := strings.ToLower(wireModel)
+		ctKwargs := map[string]any{"enable_thinking": enableThink}
+		if strings.HasPrefix(lowM, "qwen3") && !strings.Contains(lowM, "coder") {
+			payload["top_k"] = 20
+			if !enableThink {
+				payload["temperature"] = 0.55
+				payload["top_p"] = 0.85
+				payload["presence_penalty"] = 0.1
+			} else {
+				payload["temperature"] = 0.6
+				payload["top_p"] = 0.95
+				if strings.Contains(lowM, "3.8") {
+					normEff := "medium"
+					switch eff {
+					case "low":
+						normEff = "low"
+					case "high", "xhigh", "max":
+						normEff = "xhigh"
+					}
+					ctKwargs["reasoning_effort"] = normEff
+					payload["presence_penalty"] = 0.25
+				} else {
+					payload["presence_penalty"] = 0.1
+				}
+			}
+		}
+		payload["chat_template_kwargs"] = ctKwargs
 		payload["max_tokens"] = maxOut
 	} else {
 		if maxOut > 32_768 {

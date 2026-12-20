@@ -73,6 +73,7 @@ type Server struct {
 
 	authMu                sync.RWMutex
 	authToken             string
+	trustedGatewayUID     int
 	shellBackpressureWait time.Duration
 	shellOutQueueCap      int
 	webLoginMinter        WebLoginNonceMinter
@@ -127,9 +128,36 @@ func (s *Server) SetWebSessionRevoker(fn WebSessionRevoker) {
 // StartUnixSocket succeeds so constructing a Server never leaks goroutines or
 // mutates DataDir before the listener is live.
 func NewServer(mgr *sessionmanager.Manager, sockPath string) *Server {
-	s := &Server{mgr: mgr, sockPath: sockPath}
+	gwUID := -1
+	if mgr != nil && mgr.Config().AILab.Enabled && mgr.Config().AILab.TrustedGatewayUID >= 0 {
+		gwUID = mgr.Config().AILab.TrustedGatewayUID
+	}
+	s := &Server{mgr: mgr, sockPath: sockPath, trustedGatewayUID: gwUID}
 	s.httpSrv = &http.Server{Handler: s.Handler()}
 	return s
+}
+
+// SetTrustedGatewayUID configures a Linux UID (e.g. `yoke-gateway`) trusted over
+// SO_PEERCRED on this daemon's Unix socket (chmod 0660) and mapped to the daemon's UID.
+func (s *Server) SetTrustedGatewayUID(uid int) {
+	s.authMu.Lock()
+	s.trustedGatewayUID = uid
+	s.authMu.Unlock()
+}
+
+func (s *Server) TrustedGatewayUID() int {
+	s.authMu.RLock()
+	uid := s.trustedGatewayUID
+	s.authMu.RUnlock()
+	return uid
+}
+
+// SetUnixHandler overrides the root http.Handler served on the Unix socket (e.g. with
+// web.Server.UnixHandler(), which mounts /v1/*, /ui/*, /static/*, and /).
+func (s *Server) SetUnixHandler(h http.Handler) {
+	if s.httpSrv != nil && h != nil {
+		s.httpSrv.Handler = h
+	}
 }
 
 // SetDataDirLockHeld notifies Server that its caller (such as `yoke serve`)
@@ -270,7 +298,11 @@ func (s *Server) routeTable() []routeEntry {
 		{http.MethodPost, "/v1/sessions/{id}/cancel", s.handleCancel, false},
 		{http.MethodPost, "/v1/sessions/{id}/compact", s.handleCompact, false},
 		{http.MethodPost, "/v1/sessions/{id}/archive", s.handleArchive, false},
+		{http.MethodPost, "/v1/sessions/{id}/attachments", s.handleUploadAttachment, false},
+		{http.MethodPost, "/v1/sessions/{id}/attachments/{sha}/ingest", s.handleIngestAttachment, false},
 		{http.MethodGet, "/v1/sessions/{id}/events", s.handleEventsSSE, false},
+		{http.MethodGet, "/v1/ailab/tree", s.handleAILabTree, false},
+		{http.MethodGet, "/v1/ailab/policy", s.handleAILabPolicy, false},
 		{http.MethodGet, "/v1/schedules", s.handleListSchedules, true},
 		{http.MethodPost, "/v1/schedules", s.handleAddSchedule, true},
 		{http.MethodDelete, "/v1/schedules/{id}", s.handleDeleteSchedule, true},
@@ -456,7 +488,11 @@ func (s *Server) StartUnixSocket() error {
 	if ul, ok := ln.(*net.UnixListener); ok {
 		ul.SetUnlinkOnClose(false)
 	}
-	if err := os.Chmod(s.sockPath, 0o600); err != nil {
+	sockMode := os.FileMode(0o600)
+	if s.TrustedGatewayUID() >= 0 {
+		sockMode = 0o660
+	}
+	if err := os.Chmod(s.sockPath, sockMode); err != nil {
 		_ = os.Remove(s.sockPath)
 		_ = ln.Close()
 		releaseLocksOnErr()
@@ -1014,6 +1050,10 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	req.SenderPrincipal = p.String()
 	meta, err := s.mgr.CreateSession(req, false)
 	if err != nil {
+		if errors.Is(err, store.ErrPolicyViolation) {
+			writeErr(w, http.StatusForbidden, err)
+			return
+		}
 		if errors.Is(err, sessionmanager.ErrSessionExists) {
 			writeErr(w, http.StatusConflict, err)
 			return
@@ -1110,6 +1150,10 @@ func (s *Server) handlePatchSessionConfig(w http.ResponseWriter, r *http.Request
 	}
 	cfg, err := s.mgr.UpdateSessionConfig(id, patch)
 	if err != nil {
+		if errors.Is(err, store.ErrPolicyViolation) {
+			writeErr(w, http.StatusForbidden, err)
+			return
+		}
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
@@ -1150,7 +1194,14 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		if req.Effort != "" {
 			patch.Effort = &req.Effort
 		}
-		_, _ = s.mgr.UpdateSessionConfig(id, patch)
+		if _, uerr := s.mgr.UpdateSessionConfig(id, patch); uerr != nil {
+			if errors.Is(uerr, store.ErrPolicyViolation) {
+				writeErr(w, http.StatusForbidden, uerr)
+				return
+			}
+			writeErr(w, http.StatusBadRequest, uerr)
+			return
+		}
 	}
 	src := req.Source
 	if src == "" {

@@ -130,10 +130,12 @@ type SessionConfig struct {
 	MaxToolRounds      int    `json:"max_tool_rounds"`      // default 1024
 	ProviderTimeoutSec int    `json:"provider_timeout_sec"` // default 600
 	MaxOutputTokens    int    `json:"max_output_tokens"`    // default 65536
-	MaxDepth           int    `json:"max_depth"`            // depth: max nesting depth for subagents (root = 0)
-	MaxAgents          int    `json:"max_agents"`           // agents: max concurrently running agents in session
-	MaxLeafTools       int    `json:"max_leaf_tools"`       // leaf: max concurrent leaf OS tool calls in session
-	UpdatedAt          string `json:"updated_at,omitempty"`
+	MaxDepth           int      `json:"max_depth"`            // depth: max nesting depth for subagents (root = 0)
+	MaxAgents          int      `json:"max_agents"`           // agents: max concurrently running agents in session
+	MaxLeafTools       int      `json:"max_leaf_tools"`       // leaf: max concurrent leaf OS tool calls in session
+	VaultIDs           []string `json:"vault_ids,omitempty"`  // immutable session-bound TrueNAS vault IDs
+	EngineClass        string   `json:"engine_class,omitempty"` // immutable: local_only_airlock | local_default | cloud_agy
+	UpdatedAt          string   `json:"updated_at,omitempty"`
 }
 
 func DefaultSessionConfig(model string) SessionConfig {

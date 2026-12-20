@@ -173,7 +173,7 @@ func NewServer(cfg config.Config, mgr *sessionmanager.Manager, apiSrv *api.Serve
 	return s, nil
 }
 
-func (s *Server) Handler() http.Handler {
+func (s *Server) buildMux() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.Handle("GET /static/", http.FileServerFS(templateFS))
 	mux.Handle("/v1/", s.apiSrv.Handler())
@@ -193,13 +193,28 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /ui/sessions/{id}/schedules", s.handleUIAddSchedule)
 	mux.HandleFunc("DELETE /ui/schedules/{id}", s.handleUIDeleteSchedule)
 	mux.HandleFunc("POST /ui/providers/keys", s.handleUISaveProviderKeys)
+	return mux
+}
 
+func (s *Server) Handler() http.Handler {
+	mux := s.buildMux()
 	cop := http.NewCrossOriginProtection()
 	var h http.Handler = mux
 	if s.apiSrv != nil {
 		h = s.apiSrv.DerivePrincipalMiddleware(h)
 	}
 	return s.hostAndPreAuthGuard(cop.Handler(s.tcpAuthGuard(h)))
+}
+
+// UnixHandler serves the Web UI (/, /ui/*, /static/*) over the daemon's SO_PEERCRED-protected
+// Unix domain socket when fronted by yoke-gateway (which handles Argon2id auth, Host, and CSRF).
+func (s *Server) UnixHandler() http.Handler {
+	mux := s.buildMux()
+	var h http.Handler = mux
+	if s.apiSrv != nil {
+		h = s.apiSrv.DerivePrincipalMiddleware(h)
+	}
+	return h
 }
 
 func (s *Server) Start() error {

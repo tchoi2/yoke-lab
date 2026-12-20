@@ -196,11 +196,44 @@ func New(sessionID, cwd string, kind store.SessionKind, cfg config.Config, st *s
 	reg.Executor = e.Executor
 	reg.Subagents = depthSubagentAdapter{eng: e, parentID: "root", depth: 0}
 	reg.Sessions = sc
+	e.applyAILabToolPolicy(reg)
 	reg.OnBashChunk = func(callID, chunk string) {
 		e.emit(Event{Type: EventToolChunk, CallID: callID, ToolName: "bash", Text: chunk})
 	}
 	e.toolReg = reg
 	return e
+}
+
+type enclaveChecker interface {
+	CheckSessionEnclaveAccess(callerSessionID, callerEgress, targetSessionID string) error
+}
+
+func (e *Engine) applyAILabToolPolicy(reg *tools.Registry) {
+	if e == nil || reg == nil || !e.Cfg.AILab.Enabled {
+		return
+	}
+	if len(e.Cfg.AILab.DisabledTools) > 0 {
+		reg.DisallowedTools = append(reg.DisallowedTools, e.Cfg.AILab.DisabledTools...)
+	}
+	scfg := e.activeSessionConfig()
+	reg.SessionEgress = scfg.EngineClass
+	if len(scfg.VaultIDs) > 0 {
+		if vkey := e.Cfg.AILab.LoadVaultKey(); vkey != "" {
+			reg.VaultMCP = tools.NewVaultMCPClient(
+				e.Cfg.AILab.EffectiveLabToolsURL(),
+				vkey,
+				e.SessionID,
+				scfg.VaultIDs,
+				scfg.EngineClass,
+			)
+		}
+	}
+	if ec, ok := e.SessionController.(enclaveChecker); ok {
+		callerEgress := scfg.EngineClass
+		reg.CheckEnclaveAccess = func(targetSessionID string) error {
+			return ec.CheckSessionEnclaveAccess(e.SessionID, callerEgress, targetSessionID)
+		}
+	}
 }
 
 func (e *Engine) activeSessionConfig() store.SessionConfig {
@@ -817,6 +850,11 @@ func (e *Engine) RunSubagentAtDepth(ctx context.Context, parentAgentID string, d
 	} else if eff := strings.TrimSpace(effortOverride); eff != "" {
 		sc.Effort = provider.NormalizeEffort(sc.Model, eff, catalog)
 	}
+	if e.Cfg.AILab.Enabled {
+		if verr := store.ValidateModelForEngineClass(sc.EngineClass, sc.Model, e.Cfg.AILab.LocalOnly); verr != nil {
+			return "", verr
+		}
+	}
 
 	// Enforce per-session max concurrent subagents (`agents` limit) with spin-free backoff wait
 	for {
@@ -854,6 +892,9 @@ func (e *Engine) RunSubagentAtDepth(ctx context.Context, parentAgentID string, d
 		subReg.AllowedMCPServers = append([]string(nil), e.toolReg.AllowedMCPServers...)
 		subReg.Sandbox = e.toolReg.Sandbox
 		subReg.Executor = e.toolReg.Executor
+		subReg.VaultMCP = e.toolReg.VaultMCP
+		subReg.SessionEgress = e.toolReg.SessionEgress
+		subReg.CheckEnclaveAccess = e.toolReg.CheckEnclaveAccess
 	}
 	subReg.OnBashChunk = func(callID, chunk string) {
 		e.emit(Event{Type: EventToolChunk, AgentID: subID, AgentRole: role, CallID: callID, ToolName: "bash", Text: chunk})

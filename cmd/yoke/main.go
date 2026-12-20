@@ -932,6 +932,8 @@ func cmdServe(args []string) error {
 	sock := fs.String("socket", "", "Unix socket path for api.sock")
 	ingestSock := fs.String("ingest-socket", "", "Unix socket path for C9 ingest.sock")
 	archiveAfter := fs.String("archive-after", "", "Auto-archive settled unpinned idle sessions after duration (default 720h = 30d; 0 disables)")
+	noWeb := fs.Bool("no-web", false, "Disable TCP Web UI listener and serve Web UI + API exclusively over the Unix domain socket")
+	trustedGatewayUID := fs.Int("trusted-gateway-uid", -1, "Linux UID of yoke-gateway trusted over SO_PEERCRED on api.sock (-1 disables)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -939,6 +941,9 @@ func cmdServe(args []string) error {
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
 		return err
+	}
+	if *trustedGatewayUID >= 0 {
+		cfg.AILab.TrustedGatewayUID = *trustedGatewayUID
 	}
 	if *listen != "" {
 		cfg.ListenAddr = *listen
@@ -1277,6 +1282,9 @@ func cmdServe(args []string) error {
 	apiSrv.SetDataDirLockHeld(true)
 	apiSrv.SetOrchestrator(orch)
 	apiSrv.SetAuthToken(cfg.AuthToken)
+	if cfg.AILab.TrustedGatewayUID >= 0 {
+		apiSrv.SetTrustedGatewayUID(cfg.AILab.TrustedGatewayUID)
+	}
 	apiSrv.SetIngestTokenChecker(ingestTokens.IsKnownToken)
 	apiSrv.SetIngestTokenLister(ingestTokens.ActiveTokens)
 	apiSrv.SetYokeVersion(version)
@@ -1285,25 +1293,32 @@ func cmdServe(args []string) error {
 		cfgEnvPath = filepath.Join(filepath.Dir(strings.TrimSpace(*cfgPath)), "env")
 	}
 	apiSrv.SetExportEnvFilePath(cfgEnvPath)
-	if err := apiSrv.StartUnixSocket(); err != nil {
-		return err
-	}
-	defer apiSrv.Close()
 
 	webSrv, err := web.NewServer(cfg, mgr, apiSrv)
 	if err != nil {
 		return err
 	}
-	if err := webSrv.Start(); err != nil {
+	disableTCPWeb := *noWeb || strings.EqualFold(strings.TrimSpace(cfg.ListenAddr), "none")
+	if disableTCPWeb {
+		apiSrv.SetUnixHandler(webSrv.UnixHandler())
+	}
+	if err := apiSrv.StartUnixSocket(); err != nil {
 		return err
 	}
-	defer webSrv.Close()
+	defer apiSrv.Close()
 
-	if w := web.ListenWarning(cfg); w != "" {
-		fmt.Fprintln(os.Stderr, w)
+	if !disableTCPWeb {
+		if err := webSrv.Start(); err != nil {
+			return err
+		}
+		defer webSrv.Close()
+		if w := web.ListenWarning(cfg); w != "" {
+			fmt.Fprintln(os.Stderr, w)
+		}
+		fmt.Printf("⚡ YOKE server listening:\n  Web UI   : http://%s\n  API Sock : %s\n  Ingest   : %s\n  Data Dir : %s\n", cfg.ListenAddr, cfg.SocketPath, cfg.IngestSocketPath, cfg.DataDir)
+	} else {
+		fmt.Printf("⚡ YOKE-LAB server listening (Unix-only, no TCP):\n  API+UI   : %s\n  Ingest   : %s\n  Data Dir : %s\n", cfg.SocketPath, cfg.IngestSocketPath, cfg.DataDir)
 	}
-
-	fmt.Printf("⚡ YOKE server listening:\n  Web UI   : http://%s\n  API Sock : %s\n  Ingest   : %s\n  Data Dir : %s\n", cfg.ListenAddr, cfg.SocketPath, cfg.IngestSocketPath, cfg.DataDir)
 
 	<-serveCtx.Done()
 	fmt.Println("\nShutting down YOKE cleanly...")

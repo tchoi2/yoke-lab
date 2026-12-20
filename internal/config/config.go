@@ -119,6 +119,9 @@ type Config struct {
 	AgyUseHostOAuth      bool   `toml:"agy_use_host_oauth"`     // seed ~/.gemini/antigravity-cli OAuth token for local agy runs & enable agy/* models
 	DefaultWorkerHarness string `toml:"default_worker_harness"` // "" | "yoke" | "agy" (default harness when session_create omits harness)
 
+	// yoke-lab hardened multi-user vault & gateway extensions ([ailab])
+	AILab AILabConfig `toml:"ailab"`
+
 	// Prompt, Compaction & Lifecycle Defaults
 	ReloadPrompt          bool   `toml:"reload_prompt"`
 	MemoryFile            string `toml:"memory_file"`

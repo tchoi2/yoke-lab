@@ -82,6 +82,8 @@ CREATE TABLE IF NOT EXISTS session_config (
     max_depth            INTEGER NOT NULL DEFAULT 3 CHECK (max_depth >= 0),
     max_agents           INTEGER NOT NULL DEFAULT 4 CHECK (max_agents >= 1),
     max_leaf_tools       INTEGER NOT NULL DEFAULT 8 CHECK (max_leaf_tools >= 1),
+    vault_ids_json       TEXT NOT NULL DEFAULT '[]',
+    engine_class         TEXT NOT NULL DEFAULT '',
     updated_at           TEXT NOT NULL
 );
 
@@ -426,11 +428,13 @@ func OpenSessionStore(dbPath string) (*SessionStore, error) {
 	for _, stmt := range []string{
 		`ALTER TABLE session_meta ADD COLUMN owner_principal TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE session_meta ADD COLUMN origin TEXT NOT NULL DEFAULT 'native'`,
+		`ALTER TABLE session_config ADD COLUMN vault_ids_json TEXT NOT NULL DEFAULT '[]'`,
+		`ALTER TABLE session_config ADD COLUMN engine_class TEXT NOT NULL DEFAULT ''`,
 	} {
 		if _, err := db.Exec(stmt); err != nil {
 			if !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
 				_ = db.Close()
-				return nil, fmt.Errorf("migrate session_meta (%s): %w", stmt, err)
+				return nil, fmt.Errorf("migrate session schema (%s): %w", stmt, err)
 			}
 		}
 	}
@@ -621,18 +625,39 @@ func (s *SessionStore) UpdateMetaFields(title *string, pinned *bool, unread *boo
 func (s *SessionStore) GetSessionConfig() (SessionConfig, error) {
 	var c SessionConfig
 	var reload int
+	var vaultsJSON string
 	err := s.db.QueryRow(`
 		SELECT model, effort, compact_mode, compact_tokens, compact_percent, reload_prompt,
 		       memory_file, compact_prompt_path, max_tool_rounds, provider_timeout_sec,
-		       max_output_tokens, max_depth, max_agents, max_leaf_tools, updated_at
+		       max_output_tokens, max_depth, max_agents, max_leaf_tools,
+		       vault_ids_json, engine_class, updated_at
 		FROM session_config WHERE singleton_id = 1`).Scan(
 		&c.Model, &c.Effort, &c.CompactMode, &c.CompactTokens, &c.CompactPercent, &reload,
 		&c.MemoryFile, &c.CompactPromptPath, &c.MaxToolRounds, &c.ProviderTimeoutSec,
-		&c.MaxOutputTokens, &c.MaxDepth, &c.MaxAgents, &c.MaxLeafTools, &c.UpdatedAt,
+		&c.MaxOutputTokens, &c.MaxDepth, &c.MaxAgents, &c.MaxLeafTools,
+		&vaultsJSON, &c.EngineClass, &c.UpdatedAt,
 	)
+	if err != nil && strings.Contains(strings.ToLower(err.Error()), "no such column") {
+		err = s.db.QueryRow(`
+			SELECT model, effort, compact_mode, compact_tokens, compact_percent, reload_prompt,
+			       memory_file, compact_prompt_path, max_tool_rounds, provider_timeout_sec,
+			       max_output_tokens, max_depth, max_agents, max_leaf_tools, updated_at
+			FROM session_config WHERE singleton_id = 1`).Scan(
+			&c.Model, &c.Effort, &c.CompactMode, &c.CompactTokens, &c.CompactPercent, &reload,
+			&c.MemoryFile, &c.CompactPromptPath, &c.MaxToolRounds, &c.ProviderTimeoutSec,
+			&c.MaxOutputTokens, &c.MaxDepth, &c.MaxAgents, &c.MaxLeafTools, &c.UpdatedAt,
+		)
+	}
 	if err != nil {
 		return DefaultSessionConfig(""), err
 	}
+	if strings.TrimSpace(vaultsJSON) != "" {
+		var ids []string
+		if jerr := json.Unmarshal([]byte(vaultsJSON), &ids); jerr == nil {
+			c.VaultIDs = NormalizeVaultIDs(ids)
+		}
+	}
+	c.EngineClass = strings.TrimSpace(c.EngineClass)
 	c.ReloadPrompt = reload != 0
 	c.Normalize()
 	return c, nil
@@ -641,12 +666,18 @@ func (s *SessionStore) GetSessionConfig() (SessionConfig, error) {
 func (s *SessionStore) SaveSessionConfig(c SessionConfig) error {
 	c.Normalize()
 	c.UpdatedAt = nowUTC()
+	c.VaultIDs = NormalizeVaultIDs(c.VaultIDs)
+	vaultsBytes, _ := json.Marshal(c.VaultIDs)
+	if len(c.VaultIDs) == 0 {
+		vaultsBytes = []byte("[]")
+	}
 	_, err := s.db.Exec(`
 		INSERT INTO session_config (
 			singleton_id, model, effort, compact_mode, compact_tokens, compact_percent,
 			reload_prompt, memory_file, compact_prompt_path, max_tool_rounds,
-			provider_timeout_sec, max_output_tokens, max_depth, max_agents, max_leaf_tools, updated_at
-		) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			provider_timeout_sec, max_output_tokens, max_depth, max_agents, max_leaf_tools,
+			vault_ids_json, engine_class, updated_at
+		) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(singleton_id) DO UPDATE SET
 			model = excluded.model,
 			effort = excluded.effort,
@@ -662,10 +693,13 @@ func (s *SessionStore) SaveSessionConfig(c SessionConfig) error {
 			max_depth = excluded.max_depth,
 			max_agents = excluded.max_agents,
 			max_leaf_tools = excluded.max_leaf_tools,
+			vault_ids_json = excluded.vault_ids_json,
+			engine_class = excluded.engine_class,
 			updated_at = excluded.updated_at`,
 		c.Model, c.Effort, c.CompactMode, c.CompactTokens, c.CompactPercent,
 		boolInt(c.ReloadPrompt), c.MemoryFile, c.CompactPromptPath, c.MaxToolRounds,
-		c.ProviderTimeoutSec, c.MaxOutputTokens, c.MaxDepth, c.MaxAgents, c.MaxLeafTools, c.UpdatedAt,
+		c.ProviderTimeoutSec, c.MaxOutputTokens, c.MaxDepth, c.MaxAgents, c.MaxLeafTools,
+		string(vaultsBytes), strings.TrimSpace(c.EngineClass), c.UpdatedAt,
 	)
 	return err
 }
