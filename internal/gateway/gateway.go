@@ -206,6 +206,22 @@ func (s *Server) handleLoginPage(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.WriteString(w, renderLoginHTML(errMsg))
 }
 
+func (s *Server) lookupUser(identifier string) (UserRecord, bool) {
+	id := strings.ToLower(strings.TrimSpace(identifier))
+	if id == "" {
+		return UserRecord{}, false
+	}
+	if u, ok := s.cfg.Users[id]; ok {
+		return u, true
+	}
+	for _, u := range s.cfg.Users {
+		if u.Email != "" && strings.EqualFold(strings.TrimSpace(u.Email), id) {
+			return u, true
+		}
+	}
+	return UserRecord{}, false
+}
+
 func (s *Server) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
 	clientIP := clientIPFromRequest(r)
 	if !s.limiter.Allow("ip:" + clientIP) {
@@ -235,7 +251,7 @@ func (s *Server) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "Too many login attempts for account; wait 5 minutes."})
 		return
 	}
-	user, exists := s.cfg.Users[username]
+	user, exists := s.lookupUser(username)
 	if !exists || !VerifyPassword(password, user.PasswordHash) {
 		if strings.Contains(ct, "application/json") {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Invalid username or password."})
@@ -583,8 +599,8 @@ func renderLoginHTML(errMsg string) string {
     <h1>⚡ yoke-lab</h1>
     <p>Isolated per-user workspace for Dual-R9700 local models, 3-Gate Airlock vaults, and personal Google AI Ultra quotas.</p>
     ` + errBlock + `
-    <label for="u">Username</label>
-    <input id="u" name="username" autocomplete="username" placeholder="tomas / lingnan / michael" required autofocus>
+    <label for="u">Username or Email</label>
+    <input id="u" name="username" autocomplete="username" placeholder="tomas / lingnan / michael or email" required autofocus>
     <label for="p">Password</label>
     <input id="p" name="password" type="password" autocomplete="current-password" required>
     <button type="submit">Sign In</button>

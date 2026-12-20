@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"golang.org/x/crypto/bcrypt"
 )
 
 func startUnixEchoServer(t *testing.T, sockPath, label string) {
@@ -68,7 +70,12 @@ func TestGatewayAuthCSRFIsolationAndProxies(t *testing.T) {
 		t.Fatal(err)
 	}
 	hashL, _ := HashPassword("lingnan-secret-pw")
-	hashM, _ := HashPassword("michael-secret-pw")
+	// Simulate Michael's imported Open WebUI bcrypt hash
+	hashMBytes, err := bcrypt.GenerateFromPassword([]byte("michael-existing-owui-pw"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hashM := string(hashMBytes)
 
 	gw := New(Config{
 		YokeRunDir:    yokeRun,
@@ -84,7 +91,7 @@ func TestGatewayAuthCSRFIsolationAndProxies(t *testing.T) {
 		Users: map[string]UserRecord{
 			"tomas":   {Username: "tomas", Role: "admin", Priority: "P0", PasswordHash: hashT, AgyEnabled: true},
 			"lingnan": {Username: "lingnan", Role: "member", Priority: "P1", PasswordHash: hashL, AgyEnabled: true},
-			"michael": {Username: "michael", Role: "guest", Priority: "P2", PasswordHash: hashM, LocalOnly: true},
+			"michael": {Username: "michael", Email: "michael2choi@gmail.com", Role: "guest", Priority: "P2", PasswordHash: hashM, LocalOnly: true},
 		},
 	})
 	h := gw.Handler()
@@ -117,7 +124,8 @@ func TestGatewayAuthCSRFIsolationAndProxies(t *testing.T) {
 
 	tomasCookie, tomasCSRF := login("tomas", "tomas-secret-pw")
 	lingnanCookie, _ := login("lingnan", "lingnan-secret-pw")
-	michaelCookie, _ := login("michael", "michael-secret-pw")
+	// Verify Michael can sign in using his Open WebUI email + existing bcrypt password!
+	michaelCookie, _ := login("michael2choi@gmail.com", "michael-existing-owui-pw")
 
 	// 2. Tomas routes ONLY to yoke-tomas and spoofed X-Lab-Tools-Key is stripped.
 	req := httptest.NewRequest(http.MethodGet, "/v1/status", nil)

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"golang.org/x/crypto/argon2"
+	"golang.org/x/crypto/bcrypt"
 )
 
 const (
@@ -30,13 +31,14 @@ const (
 
 // UserRecord describes one human account in `/etc/yoke-lab/users.json`.
 type UserRecord struct {
-	Username     string   `json:"username"`
-	DisplayName  string   `json:"display_name,omitempty"`
-	Role         string   `json:"role"`          // "admin" | "member" | "guest"
-	Priority     string   `json:"priority"`      // "P0" | "P1" | "P2"
-	PasswordHash string   `json:"password_hash"` // PHC Argon2id string
-	LocalOnly    bool     `json:"local_only,omitempty"`
-	AgyEnabled   bool     `json:"agy_enabled,omitempty"`
+	Username      string   `json:"username"`
+	Email         string   `json:"email,omitempty"`
+	DisplayName   string   `json:"display_name,omitempty"`
+	Role          string   `json:"role"`          // "admin" | "member" | "guest"
+	Priority      string   `json:"priority"`      // "P0" | "P1" | "P2"
+	PasswordHash  string   `json:"password_hash"` // PHC Argon2id or Open WebUI bcrypt ($2a$/$2b$)
+	LocalOnly     bool     `json:"local_only,omitempty"`
+	AgyEnabled    bool     `json:"agy_enabled,omitempty"`
 	AllowedVaults []string `json:"allowed_vaults,omitempty"`
 }
 
@@ -61,9 +63,14 @@ func HashPassword(password string) (string, error) {
 	), nil
 }
 
-// VerifyPassword verifies plaintext password against a PHC-formatted Argon2id hash.
+// VerifyPassword verifies plaintext password against either a PHC Argon2id hash
+// or an imported Open WebUI bcrypt ($2a$/$2b$/$2y$) hash.
 func VerifyPassword(password, encoded string) bool {
-	parts := strings.Split(strings.TrimSpace(encoded), "$")
+	enc := strings.TrimSpace(encoded)
+	if strings.HasPrefix(enc, "$2a$") || strings.HasPrefix(enc, "$2b$") || strings.HasPrefix(enc, "$2y$") {
+		return bcrypt.CompareHashAndPassword([]byte(enc), []byte(password)) == nil
+	}
+	parts := strings.Split(enc, "$")
 	if len(parts) != 6 || parts[1] != "argon2id" {
 		return false
 	}
